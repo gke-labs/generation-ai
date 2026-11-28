@@ -77,13 +77,19 @@ class SegmentRunnerUnitTest(unittest.TestCase):
 
         calls: list[str] = []
 
-        def fn0(*args: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        def fn0(*args: segment_runner.SlotValue) -> tuple[torch.Tensor, torch.Tensor]:
             x, w, c = args
+            assert isinstance(x, torch.Tensor) and isinstance(w, torch.Tensor) and isinstance(c, torch.Tensor)
             calls.append("submod_0")
             return x * w, c + 1.0
 
-        def fn1(*args: torch.Tensor) -> torch.Tensor:
+        def fn1(*args: segment_runner.SlotValue) -> torch.Tensor:
             h1, old_c, new_c = args
+            assert (
+                isinstance(h1, torch.Tensor)
+                and isinstance(old_c, torch.Tensor)
+                and isinstance(new_c, torch.Tensor)
+            )
             calls.append("submod_1")
             return h1 + old_c + new_c
 
@@ -194,7 +200,7 @@ class SegmentRunnerUnitTest(unittest.TestCase):
 
     def test_run_segment_arity_errors(self) -> None:
         """run_segment fails fast when callable output arity disagrees with output_slots."""
-        env = [torch.tensor([1.0]), torch.empty(0), torch.empty(0)]
+        env: list[segment_runner.SlotValue] = [torch.tensor([1.0]), torch.empty(0), torch.empty(0)]
         seg_expect_one = segment_runner.SegmentExecution(
             name="s0",
             host=False,
@@ -226,8 +232,9 @@ class SegmentRunnerUnitTest(unittest.TestCase):
         # seg.reads lists "second" before "first", reversed from split.graph's (first, second).
         sub0 = _make_submod(["second", "first"], ["out"])
 
-        def fn0(*args: torch.Tensor) -> torch.Tensor:
+        def fn0(*args: segment_runner.SlotValue) -> torch.Tensor:
             second, first = args
+            assert isinstance(second, torch.Tensor) and isinstance(first, torch.Tensor)
             return first * 10.0 + second
 
         pf = plan_pb2.PlanFile(
@@ -281,11 +288,15 @@ class SegmentRunnerUnitTest(unittest.TestCase):
         host_calls = 0
         remote_calls = 0
 
-        def dense_fn(*args: torch.Tensor) -> torch.Tensor:
-            return args[0] + 1.0
+        def dense_fn(*args: segment_runner.SlotValue) -> torch.Tensor:
+            x = args[0]
+            assert isinstance(x, torch.Tensor)
+            return x + 1.0
 
-        def local_hot_fn(*args: torch.Tensor) -> torch.Tensor:
-            return args[0] * 2.0
+        def local_hot_fn(*args: segment_runner.SlotValue) -> torch.Tensor:
+            x = args[0]
+            assert isinstance(x, torch.Tensor)
+            return x * 2.0
 
         def local_host_recorded(*args: torch.Tensor) -> segment_runner.HostCallResult:
             nonlocal host_calls
@@ -294,8 +305,10 @@ class SegmentRunnerUnitTest(unittest.TestCase):
             body = "cpu-fused" if x.shape[0] == 1 else "cpu-grouped"
             return segment_runner.HostCallResult(output=x * 2.0, body=body, rows=int(x.shape[0]))
 
-        def remote_hot_fn(*args: torch.Tensor) -> torch.Tensor:
-            return args[0] + 3.0
+        def remote_hot_fn(*args: segment_runner.SlotValue) -> torch.Tensor:
+            x = args[0]
+            assert isinstance(x, torch.Tensor)
+            return x + 3.0
 
         def remote_host_recorded(*args: torch.Tensor) -> segment_runner.HostCallResult:
             nonlocal remote_calls
@@ -381,6 +394,163 @@ class SegmentRunnerUnitTest(unittest.TestCase):
         self.assertEqual(zero_summary.site_measurements, {})
         self.assertEqual(zero_summary.site_executed_bodies, {"moe_experts": []})
 
+    def test_run_and_capture_snapshots_requested_segments(self) -> None:
+        """run_and_capture returns the step output and detached snapshots of requested segments."""
+        class _Sub0(torch.nn.Module):
+            def forward(self, x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+                return x + w
+
+        class _Sub1(torch.nn.Module):
+            def forward(self, add: torch.Tensor) -> torch.Tensor:
+                return add * 2.0
+
+        sub0 = torch.fx.symbolic_trace(_Sub0())
+        sub1 = torch.fx.symbolic_trace(_Sub1())
+        top = torch.fx.Graph()
+        px = top.placeholder("x")
+        pw = top.get_attr("w")
+        h = top.call_module("submod_0", (px, pw))
+        y = top.call_module("submod_1", (h,))
+        top.output((y,))
+        root = torch.nn.Module()
+        root.register_buffer("w", torch.tensor([1.0, 1.0, 1.0, 1.0]))
+        root.add_module("submod_0", sub0)
+        root.add_module("submod_1", sub1)
+        split = torch.fx.GraphModule(root, top)
+        pf = plan_pb2.PlanFile(
+            segments=[
+                plan_pb2.Segment(
+                    name="submod_0",
+                    host=False,
+                    reads=[
+                        plan_pb2.Value(name="x", kind=plan_pb2.VALUE_KIND_STEP_INPUT),
+                        plan_pb2.Value(name="w", kind=plan_pb2.VALUE_KIND_RESIDENT, resident="w"),
+                    ],
+                    writes=[plan_pb2.Value(name="add", kind=plan_pb2.VALUE_KIND_INTERMEDIATE)],
+                ),
+                plan_pb2.Segment(
+                    name="submod_1",
+                    host=True,
+                    reads=[plan_pb2.Value(name="add", kind=plan_pb2.VALUE_KIND_INTERMEDIATE)],
+                    writes=[plan_pb2.Value(name="mul", kind=plan_pb2.VALUE_KIND_STEP_OUTPUT)],
+                ),
+            ]
+        )
+        runner = segment_runner.build_segment_runner(
+            split=split,
+            plan_file=pf,
+            callables={"submod_0": sub0, "submod_1": sub1},
+            submodules={"submod_0": sub0, "submod_1": sub1},
+            attr_targets={"w": "w"},
+            loaded=0,
+        )
+        x = torch.tensor([1.0, 2.0, 3.0, 4.0])
+        w = root.get_buffer("w")
+        expected = runner(x)
+        out, captured = runner.run_and_capture({"submod_1"}, x)
+        assert isinstance(expected, torch.Tensor) and isinstance(out, torch.Tensor)
+        self.assertTrue(torch.equal(out, expected))
+        self.assertEqual(set(captured.keys()), {"submod_1"})
+        seg_inputs, seg_out = captured["submod_1"]
+        self.assertEqual(len(seg_inputs), 1)
+        assert isinstance(seg_inputs[0], torch.Tensor) and isinstance(seg_out, torch.Tensor)
+        self.assertTrue(torch.equal(seg_inputs[0], x + w))
+        self.assertTrue(torch.equal(seg_out, (x + w) * 2.0))
+
+    def test_build_segment_runner_from_graph_supports_slices_and_int_values(self) -> None:
+        """build_segment_runner_from_graph executes full and sliced graphs including int scalars."""
+        from dataclasses import dataclass
+        from . import dataflow
+
+        class _Sub0(torch.nn.Module):
+            def forward(self, x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+                return x + w
+
+        class _Sub1(torch.nn.Module):
+            def forward(self, h: torch.Tensor) -> torch.Tensor:
+                return h * 2.0
+
+        sub0 = torch.fx.symbolic_trace(_Sub0())
+        sub1 = torch.fx.symbolic_trace(_Sub1())
+        top = torch.fx.Graph()
+        px = top.placeholder("x")
+        pw = top.get_attr("w")
+        h = top.call_module("submod_0", (px, pw))
+        y = top.call_module("submod_1", (h,))
+        top.output((y,))
+        root = torch.nn.Module()
+        root.register_buffer("w", torch.tensor([1.0, 1.0, 1.0, 1.0]))
+        root.add_module("submod_0", sub0)
+        root.add_module("submod_1", sub1)
+        split = torch.fx.GraphModule(root, top)
+
+        graph = dataflow.Graph.from_split(split)
+        full_runner = segment_runner.build_segment_runner_from_graph(split, graph)
+        x = torch.tensor([2.0, 4.0, 6.0, 8.0])
+        w = root.get_buffer("w")
+        full_out = full_runner(x)
+        assert isinstance(full_out, torch.Tensor)
+        self.assertTrue(torch.equal(full_out, (x + w) * 2.0))
+
+        first_slice = graph.slice(0, 1)
+        second_slice = graph.slice(1, 2)
+        r0 = segment_runner.build_segment_runner_from_graph(split, first_slice)
+        r1 = segment_runner.build_segment_runner_from_graph(split, second_slice)
+        recorded_indices: list[int] = []
+
+        class _Recorder:
+            def begin_step(self) -> None:
+                pass
+
+            def after_segment(self, index: int) -> None:
+                recorded_indices.append(index)
+
+            def end_step(self) -> None:
+                pass
+
+        r1.set_recorder(_Recorder())
+        mid = r0(x)
+        assert isinstance(mid, dict)
+        sliced_out = r1(**mid)
+        assert isinstance(sliced_out, torch.Tensor)
+        self.assertTrue(torch.equal(sliced_out, full_out))
+        self.assertEqual(recorded_indices, [1])
+
+        # Verify scalar int pass-through as produced by SymInt prefill slices.
+        class _AddScalar(torch.nn.Module):
+            def forward(self, t: torch.Tensor, n: int) -> torch.Tensor:
+                return t + n
+
+        @dataclass
+        class _FakeNode:
+            name: str
+            args: list[segment_runner.GraphRef]
+            kwargs: dict[str, object]
+            host: tuple[str, int] | None = None
+
+        @dataclass
+        class _FakeGraph:
+            nodes: list[_FakeNode]
+            inputs: list[str]
+            output: tuple[segment_runner.GraphRef, ...]
+            output_names: list[str] | None
+
+        sub = torch.fx.symbolic_trace(_AddScalar())
+        scalar_split = torch.fx.GraphModule(torch.nn.Module(), torch.fx.Graph())
+        scalar_split.add_module("submod_0", sub)
+        fake_graph = _FakeGraph(
+            nodes=[_FakeNode("submod_0", [dataflow.Ref("input", name="x"), dataflow.Ref("input", name="n")], {})],
+            inputs=["x", "n"],
+            output=(dataflow.Ref("edge", node="submod_0"), dataflow.Ref("input", name="n")),
+            output_names=["out", "n_pass"],
+        )
+        scalar_runner = segment_runner.build_segment_runner_from_graph(scalar_split, fake_graph)
+        res = scalar_runner(x, 3)
+        assert isinstance(res, dict)
+        self.assertEqual(res["n_pass"], 3)
+        assert isinstance(res["out"], torch.Tensor)
+        self.assertTrue(torch.equal(res["out"], x + 3))
+
 
 def _vxpu_cmd(*subargs: str) -> tuple[list[str], str | None]:
     """Resolves the vxpu CLI command using the installed binary or `go run`."""
@@ -446,10 +616,10 @@ def _explain_analyze_tree(artifact_dir: str, plan_path: str, record_path: str) -
 
 
 class TinyDeepSeekSegmentRunnerTest(unittest.TestCase):
-    """End-to-end equivalence between SegmentRunner and segments.Split on tiny DeepSeek."""
+    """End-to-end equivalence and run-record checks for SegmentRunner on tiny DeepSeek."""
 
     def test_matches_split_bit_identically_on_cpu(self) -> None:
-        """SegmentRunner produces bit-identical logits and greedy tokens as Split on tiny DeepSeek."""
+        """SegmentRunner produces bit-identical logits and greedy tokens as direct FX split execution."""
         try:
             art = tiny_deepseek_v41.get_artifact_dir()
         except Exception as e:
@@ -506,14 +676,22 @@ class TinyDeepSeekSegmentRunnerTest(unittest.TestCase):
                         repeat_tokens.extend(ev["token_ids"])
             self.assertEqual(repeat_tokens, loop_tokens)
 
-            # Compare against legacy Split over the exact same split module and resident state.
-            split_module_runner = segments.Split(runner.split, *runner.vxpu_segments)
+            # Compare against calling the split FX GraphModule directly over the same resident state.
+            class _DirectSplit(torch.nn.Module):
+                def forward(self, *args: torch.Tensor, **kwargs: torch.Tensor) -> torch.Tensor:
+                    out = runner.split(*args, **kwargs)
+                    if isinstance(out, (tuple, list)) and len(out) == 1:
+                        out = out[0]
+                    assert isinstance(out, torch.Tensor)
+                    return out.clone()
+
+            direct_split = _DirectSplit()
             split_logits: list[torch.Tensor] = []
             split_tokens: list[int] = []
             sess_b = eng.new_session()
             with (
-                mock.patch.object(eng, "_decode_run", split_module_runner),
-                mock.patch.object(eng, "_decode_split", split_module_runner),
+                mock.patch.object(eng, "_decode_run", direct_split),
+                mock.patch.object(eng, "_decode_split", direct_split),
                 eng.external_scope(),
             ):
                 for ev in eng.generate(
@@ -664,11 +842,15 @@ class SegmentRunnerCUDATest(unittest.TestCase):
         host_calls = 0
         remote_calls = 0
 
-        def dense_fn(*args: torch.Tensor) -> torch.Tensor:
-            return args[0] @ weight
+        def dense_fn(*args: segment_runner.SlotValue) -> torch.Tensor:
+            x = args[0]
+            assert isinstance(x, torch.Tensor)
+            return x @ weight
 
-        def local_hot_fn(*args: torch.Tensor) -> torch.Tensor:
-            return (args[0].cpu() + 1.0).to(device)
+        def local_hot_fn(*args: segment_runner.SlotValue) -> torch.Tensor:
+            x = args[0]
+            assert isinstance(x, torch.Tensor)
+            return (x.cpu() + 1.0).to(device)
 
         def local_host_recorded(*args: torch.Tensor) -> segment_runner.HostCallResult:
             nonlocal host_calls
@@ -677,8 +859,10 @@ class SegmentRunnerCUDATest(unittest.TestCase):
             body = "cpu-fused" if x.shape[0] == 1 else "cpu-grouped"
             return segment_runner.HostCallResult(output=(x.cpu() + 1.0).to(device), body=body, rows=int(x.shape[0]))
 
-        def remote_hot_fn(*args: torch.Tensor) -> torch.Tensor:
-            return args[0] + 3.0
+        def remote_hot_fn(*args: segment_runner.SlotValue) -> torch.Tensor:
+            x = args[0]
+            assert isinstance(x, torch.Tensor)
+            return x + 3.0
 
         def remote_host_recorded(*args: torch.Tensor) -> segment_runner.HostCallResult:
             nonlocal remote_calls

@@ -12,32 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The decode step as a dataflow graph of nodes connected by mailboxes (#372).
+"""The decode step as a dataflow graph of nodes and edges (#372).
 
-A decode step split at its host ops (segments.py) is already a graph:
-the dense segments and the host ops (the routed experts, the n-gram
-lookup) are its nodes, the tensors one passes to the next are its edges.
-Here that graph is made explicit, so that where each node runs, and how
-each edge travels, become the executor's choices:
+A decode step split at its host ops (segments.py) is a graph whose nodes are
+dense segments and host ops (routed experts and n-gram lookups), and whose
+edges are the values passed between them:
 
-  node       a segment: dense (compiled or eager), experts or engram,
+  node       a segment: dense (compiled or eager), experts, or engram,
              with the decoder layers it covers
-  edge       one output of a node read by another node: shape, dtype,
-             bytes per step
-  inbox      a buffer at the consumer, allocated once (fixed address):
-             the producer writes its output into it, and the consumer
-             fires when all of its inboxes are full
-  resident   what a node reads that does not travel: the weights and the
-             session state (caches), bound where the node runs
-  placement  the device each node runs on
+  edge       one output of a node read by another node
+  resident   a weight or session state tensor that stays bound where the node runs
 
-The Runner here is the reference: one thread, firing nodes in the order
-their inboxes fill, every edge copied into its inbox. It computes what
-the split module computes (the same segments, the same arguments), so
-the engine can run its decode through it (plan choice dataflow) and the
-selftest checks it token for token. The native runner (no Python inside
-a step), the experts as nodes of their own, and transports between
-devices and machines build on the same graph and inbox plan (#372).
+StepGraph (stepgraph.py), layer-range slicing (cuts.py, rangeserver.py), and
+step graph description output (StepGraphDescription) read this graph
+representation. Step execution itself runs through SegmentRunner and
+run_segment (segment_runner.py) or captured CUDA graph replay (stepgraph.py).
 """
 
 import collections
@@ -385,168 +374,6 @@ class Graph:
         kinds = collections.Counter(n.kind for n in self.nodes)
         return (f"dataflow: {len(self.nodes)} nodes ("
                 + ", ".join(f"{v} {k}" for k, v in sorted(kinds.items())) + f"), {len(self.edges())} edges")
-
-
-class Runner(torch.nn.Module):
-    """The reference dataflow runner for one split decode step: inboxes
-    allocated on the first step (at the consumer's device), then every
-    step each node's outputs are written into its consumers' inboxes, and
-    a node fires once all of them are full.
-
-    Stands in for segments.Split in the engine (the same split, the same
-    recorder hooks and calling convention)."""
-
-    def __init__(self, split, total, compiled, placement=None, device=None, graph=None):
-        super().__init__()
-        self.split = split  # the modules and the resident tensors live here
-        self.vxpu_segments = (total, compiled)
-        self.graph = graph if graph is not None else Graph.from_split(split)  # or a slice of it
-        self.placement = dict(placement or {})  # node name -> device; default: where its resident tensors are (place)
-        self.device = torch.device(device) if device is not None else None
-        self.recorder = None
-        self.inboxes = {}  # {(producer, index, device): tensor}, each allocated the first time it is written
-        self.returned = {}  # the nodes that fed the last step's output, and what they made
-        self._index = {name: i for i, (name, _) in enumerate(segments.segments_of(split))}
-        self.place(self.placement)
-
-    def place(self, placement):
-        """Run each node of placement ({node name: device}) there, the rest
-        where their resident tensors are. The inboxes are allocated again
-        by the next step, at the new consumers' devices. A node's resident
-        tensors are not moved: placing a node away from its weights is for
-        nodes that hold none of their own (the host ops)."""
-        self.placement = dict(placement)
-        self.inboxes = {}
-        self._devices = {n.name: self._device_of(n) for n in self.graph.nodes}
-        # per producer: [(index, consumer devices, [(consumer, uses)])]
-        uses = collections.Counter()
-        for node in self.graph.nodes:
-            for r in _flat(node.refs()):
-                if isinstance(r, Ref) and r.kind == "edge":
-                    uses[(r.node, r.index, node.name)] += 1
-        self._waiting = collections.Counter()
-        self._fanout = collections.defaultdict(list)
-        for (producer, index), consumers in self.graph.edges().items():
-            consumers = list(dict.fromkeys(consumers))
-            devices = list(dict.fromkeys(self._devices[c] for c in consumers))
-            self._fanout[producer].append((index, devices, [(c, uses[(producer, index, c)]) for c in consumers]))
-            for c in consumers:
-                self._waiting[c] += uses[(producer, index, c)]
-        self._returns = {r.node for r in _flat([self.graph.output]) if isinstance(r, Ref) and r.kind == "edge"}
-
-    def set_recorder(self, recorder):
-        """Time every node into recorder (telemetry.Recorder), as Split does."""
-        self.recorder = recorder
-
-    def _device_of(self, node):
-        if node.name in self.placement:
-            return torch.device(self.placement[node.name])
-        for r in _flat(node.refs()):
-            if isinstance(r, Ref) and r.kind == "resident":
-                t = _attr(self.split, r.name)
-                if isinstance(t, torch.Tensor):
-                    return t.device
-        return self.device or torch.device("cpu")
-
-    def inbox_plan(self):
-        """[{producer, index, device, shape, dtype, bytes}] for every
-        inbox allocated so far (all of them after a step)."""
-        return [{"producer": p, "index": i, "device": str(d), "shape": list(t.shape), "dtype": str(t.dtype),
-                 "bytes": t.numel() * t.element_size()} for (p, i, d), t in self.inboxes.items()]
-
-    def forward(self, *args, **kwargs):
-        torch.compiler.cudagraph_mark_step_begin()  # as Split: a CUDA-graph replay may reuse its outputs
-        recorder = self.recorder
-        if recorder is not None:
-            recorder.begin_step()
-        inputs = dict(zip(self.graph.inputs, args), **kwargs)
-        waiting = collections.Counter(self._waiting)
-        ready = collections.deque(n.name for n in self.graph.nodes if not waiting[n.name])
-        returned = {}
-        fired = 0
-        while ready:
-            node = self.graph.by_name[ready.popleft()]
-            dev = self._devices[node.name]
-            out = getattr(self.split, node.name)(*[self._arg(r, dev, inputs) for r in node.args],
-                                                 **{k: self._arg(r, dev, inputs) for k, r in node.kwargs.items()})
-            fired += 1
-            if recorder is not None:
-                recorder.after_segment(self._index[node.name])
-            if node.name in self._returns:
-                returned[node.name] = out
-            for index, devices, consumers in self._fanout[node.name]:
-                value = out if index is None else out[index]
-                for d in devices:  # one inbox per consumer device
-                    key = (node.name, index, d)
-                    if not isinstance(value, torch.Tensor):  # a number a segment computed (a prefill's length)
-                        self.inboxes[key] = value
-                        continue
-                    # allocated once, then the same address every step (a decode step's shapes never
-                    # change; a prefill's, its length, do: then again)
-                    if key not in self.inboxes or self.inboxes[key].shape != value.shape:
-                        self.inboxes[key] = torch.empty_like(value, device=d)
-                    self.inboxes[key].copy_(value)
-                for consumer, n in consumers:
-                    waiting[consumer] -= n
-                    if not waiting[consumer]:
-                        ready.append(consumer)
-        if fired != len(self.graph.nodes):
-            raise RuntimeError(f"dataflow: {len(self.graph.nodes) - fired} nodes never had all their inputs")
-        if recorder is not None:
-            recorder.end_step()
-        self.returned = returned  # what fed the step's output: shapes for a node with no inbox (a slice's last)
-        result = self._resolve(self.graph.output, returned, inputs)
-        if self.graph.output_names is not None:  # a slice: its outputs by name, for the next
-            return dict(zip(self.graph.output_names, result))
-        result = result[0] if isinstance(result, (tuple, list)) and len(result) == 1 else result
-        return result.clone() if isinstance(result, torch.Tensor) else result
-
-    def _arg(self, r, device, inputs):
-        if isinstance(r, (tuple, list)):
-            return type(r)(self._arg(x, device, inputs) for x in r)
-        if not isinstance(r, Ref):
-            return r
-        if r.kind == "input":
-            return inputs[r.name]
-        if r.kind == "resident":
-            return _attr(self.split, r.name)
-        return self.inboxes[(r.node, r.index, device)]
-
-    def _resolve(self, out, returned, inputs):
-        if isinstance(out, (tuple, list)):
-            return type(out)(self._resolve(o, returned, inputs) for o in out)
-        if isinstance(out, Ref) and out.kind == "edge":
-            value = returned[out.node]
-            return value if out.index is None else value[out.index]
-        if isinstance(out, Ref) and out.kind == "input":  # a value passing through a slice
-            return inputs[out.name]
-        return out
-
-
-class Chain(torch.nn.Module):
-    """A step run as ranges of whole layers in turn (#387), each a slice of
-    one split graph: the first range takes the step's inputs, each next one
-    the step's inputs and what the ranges before it made for it, the last
-    returns the step's output. In one process here; a range on another
-    machine takes the same inputs and returns the same outputs. starts: the
-    layers the ranges after the first begin at (where cuts.py allows)."""
-
-    def __init__(self, split, starts, device=None):
-        super().__init__()
-        graph = Graph.from_split(split)
-        bounds = [0] + [graph.cut_position(layer) for layer in starts] + [len(graph.nodes)]
-        self.split, self.inputs = split, graph.inputs
-        self.runners = torch.nn.ModuleList(Runner(split, len(graph.nodes), 0, device=device, graph=graph.slice(a, b))
-                                           for a, b in zip(bounds, bounds[1:]))
-
-    def forward(self, *args, **kwargs):
-        step = dict(zip(self.inputs, args), **kwargs)
-        made = {}
-        for runner in self.runners:
-            out = runner(**{name: step[name] if name in step else made[name] for name in runner.graph.inputs})
-            if isinstance(out, dict):
-                made.update(out)
-        return out
 
 
 def _flat(refs):
