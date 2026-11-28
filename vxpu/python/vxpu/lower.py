@@ -71,14 +71,18 @@ also respect:
     producer, skipping the rounding to x's dtype the eager path does:
     a kernel loads its inputs' own dtype and widens in registers.
 And inductor's on-disk caches did not notice a changed kernel source
-(#341), so while lowering the cache directory is keyed on triton_ops.py.
+(#341), so while lowering the cache directory is keyed on triton_ops.py
+and every lowerable kernel module.
 """
 
 import collections
 import hashlib
+import importlib
+import importlib.util
 import inspect
 import operator
 import os
+import sys
 from typing import Any, Sequence
 
 import torch
@@ -264,10 +268,48 @@ def _outside_segments(knob: str) -> bool:
     return not is_compiled_in_knob(knob)
 
 
+def _lowerable_kernel_sources() -> list[tuple[str, bytes]]:
+    """Returns sorted (module_name, source_bytes) pairs for lowerable kernel modules outside triton_ops.
+
+    Reads sibling ``_triton_kernel`` files through their module spec when not
+    already imported so CPU-only hosts without Triton compute the exact same
+    digest as CUDA hosts.
+    """
+    seen: dict[str, bytes] = {}
+    for impls in plan.REGISTRY.values():
+        for impl in impls:
+            if not impl.lowerable:
+                continue
+            mod_name = getattr(impl.fn, "__module__", "")
+            if not mod_name or mod_name in ("vxpu.ops", "vxpu.triton_ops") or mod_name in seen:
+                continue
+            mod = sys.modules.get(mod_name) or importlib.import_module(mod_name)
+            seen[mod_name] = inspect.getsource(mod).encode()
+            pkg = mod_name.rsplit(".", 1)[0] if "." in mod_name else ""
+            if not pkg:
+                continue
+            kern_name = f"{pkg}._triton_kernel"
+            if kern_name in seen:
+                continue
+            kern_mod = sys.modules.get(kern_name)
+            if kern_mod is not None:
+                seen[kern_name] = inspect.getsource(kern_mod).encode()
+            else:
+                spec = importlib.util.find_spec(kern_name)
+                if spec is not None and spec.origin is not None and os.path.isfile(spec.origin):
+                    with open(spec.origin, "rb") as f:
+                        seen[kern_name] = f.read()
+    return sorted(seen.items())
+
+
 def kernel_digest() -> str:
-    """Returns a 16-hex-digit SHA256 digest of triton_ops' source plus
-    the sorted in-segment knobs from effective_knobs()."""
+    """Returns a 16-hex-digit SHA256 digest of triton_ops, all lowerable
+    kernel implementation and backing _triton_kernel modules, and the
+    sorted in-segment knobs from effective_knobs()."""
     h = hashlib.sha256(inspect.getsource(triton_ops).encode())
+    for mod_name, src in _lowerable_kernel_sources():
+        h.update(f"\n# {mod_name}\n".encode())
+        h.update(src)
     for name, value in sorted(plan.effective_knobs().items()):
         if value is not None and is_compiled_in_knob(name):
             h.update(f"{name}={value};".encode())
