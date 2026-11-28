@@ -28,6 +28,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from . import ops
+from .rehydrate import repack_int4
+
 MODEL_TYPE: str = "qwen3_moe"
 _DTYPES: dict[str, torch.dtype] = {
     "bfloat16": torch.bfloat16, "BF16": torch.bfloat16,
@@ -190,7 +193,7 @@ class RMSNorm(nn.Module):
 
 
 class Int4Linear(nn.Module):
-    """Linear projection backed by packed INT4 AWQ or GPTQ safetensors weights."""
+    """Linear projection backed by canonical packed INT4 weights dispatching through vxpu::int4_linear."""
 
     def __init__(
         self,
@@ -206,15 +209,13 @@ class Int4Linear(nn.Module):
         self.layout = layout
         self.checkpoint_format = checkpoint_format
         n_groups = in_features // group_size
-        qw_shape = (in_features, out_features // 8) if layout == "awq" else (in_features // 8, out_features)
-        self.qweight = nn.Parameter(torch.empty(qw_shape, dtype=torch.int32), requires_grad=False)
+        self.qweight = nn.Parameter(torch.empty((in_features // 8, out_features), dtype=torch.int32), requires_grad=False)
         self.qzeros = nn.Parameter(torch.empty((n_groups, out_features // 8), dtype=torch.int32), requires_grad=False)
         self.scales = nn.Parameter(torch.empty((n_groups, out_features), dtype=scales_dtype), requires_grad=False)
         self.bias: nn.Parameter | None = nn.Parameter(torch.empty(out_features, dtype=scales_dtype), requires_grad=False) if bias else None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        weight = unpack_int4(self.qweight, self.scales, self.qzeros, self.layout, self.checkpoint_format)
-        out = torch.matmul(x.float(), weight).to(x.dtype)
+        out = cast(torch.Tensor, ops.int4_linear(x, self.qweight, self.scales, self.qzeros))
         return out + self.bias.to(x.dtype) if self.bias is not None else out
 
 
@@ -351,7 +352,7 @@ class DenseMoeExperts(nn.Module):
 
 
 class Int4MoeExperts(nn.Module):
-    """Stacked 3D packed INT4 expert bank using grouped_mm on prefill and active-only gather on decode."""
+    """Stacked 3D packed INT4 expert bank dispatching through vxpu::int4_moe."""
 
     def __init__(
         self, cfg: Qwen3MoeConfig, layout: str, group_size: int, scales_dtype: torch.dtype, checkpoint_format: str
@@ -362,28 +363,34 @@ class Int4MoeExperts(nn.Module):
         self.checkpoint_format = checkpoint_format
         self.grouped = False
         e, h, i = cfg.num_experts, cfg.hidden_size, cfg.moe_intermediate_size
-        self.gate_up_qweight = nn.Parameter(torch.empty((e, h, (2 * i) // 8) if layout == "awq" else (e, h // 8, 2 * i), dtype=torch.int32), requires_grad=False)
-        self.gate_up_qzeros = nn.Parameter(torch.empty((e, h // group_size, (2 * i) // 8), dtype=torch.int32), requires_grad=False)
-        self.gate_up_scales = nn.Parameter(torch.empty((e, h // group_size, 2 * i), dtype=scales_dtype), requires_grad=False)
-        self.down_qweight = nn.Parameter(torch.empty((e, i, h // 8) if layout == "awq" else (e, i // 8, h), dtype=torch.int32), requires_grad=False)
+        self.gate_qweight = nn.Parameter(torch.empty((e, h // 8, i), dtype=torch.int32), requires_grad=False)
+        self.gate_qzeros = nn.Parameter(torch.empty((e, h // group_size, i // 8), dtype=torch.int32), requires_grad=False)
+        self.gate_scales = nn.Parameter(torch.empty((e, h // group_size, i), dtype=scales_dtype), requires_grad=False)
+        self.up_qweight = nn.Parameter(torch.empty((e, h // 8, i), dtype=torch.int32), requires_grad=False)
+        self.up_qzeros = nn.Parameter(torch.empty((e, h // group_size, i // 8), dtype=torch.int32), requires_grad=False)
+        self.up_scales = nn.Parameter(torch.empty((e, h // group_size, i), dtype=scales_dtype), requires_grad=False)
+        self.down_qweight = nn.Parameter(torch.empty((e, i // 8, h), dtype=torch.int32), requires_grad=False)
         self.down_qzeros = nn.Parameter(torch.empty((e, i // group_size, h // 8), dtype=torch.int32), requires_grad=False)
         self.down_scales = nn.Parameter(torch.empty((e, i // group_size, h), dtype=scales_dtype), requires_grad=False)
 
     def forward(self, hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor) -> torch.Tensor:
-        if self.grouped:
-            # Unpack each projection bank once across num_experts so peak weight memory is independent of T.
-            x_g, tok_idx, weights_g, offsets = _grouped_routing(hidden_states, top_k_index, top_k_weights, self.num_experts)
-            w_gu = unpack_int4(self.gate_up_qweight, self.gate_up_scales, self.gate_up_qzeros, self.layout, self.checkpoint_format)
-            gate, up = _grouped_mm_bf16(x_g, w_gu, offsets).chunk(2, dim=-1)
-            w_dn = unpack_int4(self.down_qweight, self.down_scales, self.down_qzeros, self.layout, self.checkpoint_format)
-            out_g = _grouped_mm_bf16((F.silu(gate) * up).contiguous(), w_dn, offsets)
-            out = torch.zeros_like(hidden_states)
-            out.index_add_(0, tok_idx, out_g * weights_g.unsqueeze(-1))
-            return out
-        idx = top_k_index.reshape(-1)
-        w_gu = unpack_int4(self.gate_up_qweight.index_select(0, idx), self.gate_up_scales.index_select(0, idx), self.gate_up_qzeros.index_select(0, idx), self.layout, self.checkpoint_format)
-        w_dn = unpack_int4(self.down_qweight.index_select(0, idx), self.down_scales.index_select(0, idx), self.down_qzeros.index_select(0, idx), self.layout, self.checkpoint_format)
-        return _eval_batched_experts(hidden_states, top_k_weights, w_gu, w_dn)
+        return cast(
+            torch.Tensor,
+            ops.int4_moe(
+                hidden_states,
+                top_k_index,
+                top_k_weights,
+                self.gate_qweight,
+                self.gate_scales,
+                self.gate_qzeros,
+                self.up_qweight,
+                self.up_scales,
+                self.up_qzeros,
+                self.down_qweight,
+                self.down_scales,
+                self.down_qzeros,
+            ),
+        )
 
 
 class Qwen3MoeSparseMoeBlock(nn.Module):
@@ -485,6 +492,63 @@ def build(manifest: dict[str, Any], max_cache_len: int) -> tuple[Qwen3MoeForCaus
     return model, buffers, cfg
 
 
+def _repack_kind(layout: str, checkpoint_format: str, tensor_kind: str) -> str | None:
+    """Returns the load-time repack tag needed to convert a checkpoint tensor to vxpu::int4_linear layout."""
+    if layout == "awq" and tensor_kind in ("qweight", "qzeros"):
+        return f"awq_{tensor_kind}"
+    if layout == "gptq" and checkpoint_format != "gptq_v2" and tensor_kind == "qzeros":
+        return "gptq_v1_qzeros"
+    return None
+
+
+def annotate_binding_repacks(
+    model: Qwen3MoeForCausalLM,
+    bound: dict[str, Any],
+    stacked: dict[str, Any],
+) -> None:
+    """Tags bound and stacked INT4 entries that require load-time repacking into canonical layout.
+
+    Copies each modified bound entry before adding the repack field so the caller's
+    manifest tensor metadata stays unchanged.
+    """
+    modules: list[tuple[str, nn.Module]] = list(cast(Any, model.named_modules()))
+    for prefix, mod in modules:
+        if isinstance(mod, Int4Linear):
+            for kind in ("qweight", "qzeros"):
+                rk = _repack_kind(mod.layout, mod.checkpoint_format, kind)
+                fqn = f"{prefix}.{kind}" if prefix else kind
+                if rk is not None and fqn in bound:
+                    bound[fqn] = {**bound[fqn], "repack": rk}
+        elif isinstance(mod, Int4MoeExperts):
+            for stem in ("gate", "up", "down"):
+                for kind in ("qweight", "qzeros"):
+                    rk = _repack_kind(mod.layout, mod.checkpoint_format, kind)
+                    fqn = f"{prefix}.{stem}_{kind}" if prefix else f"{stem}_{kind}"
+                    if rk is not None and fqn in stacked:
+                        stacked[fqn] = {**stacked[fqn], "repack": rk}
+
+
+def canonicalize_state_dict(model: Qwen3MoeForCausalLM, state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """Repacks AWQ or GPTQ v1 tensors in an eager state dict into canonical vxpu::int4_linear layout."""
+    out = dict(state)
+    modules: list[tuple[str, nn.Module]] = list(cast(Any, model.named_modules()))
+    for prefix, mod in modules:
+        if isinstance(mod, Int4Linear):
+            for kind in ("qweight", "qzeros"):
+                rk = _repack_kind(mod.layout, mod.checkpoint_format, kind)
+                fqn = f"{prefix}.{kind}" if prefix else kind
+                if rk is not None and fqn in out:
+                    out[fqn] = repack_int4(out[fqn], rk)
+        elif isinstance(mod, Int4MoeExperts):
+            for stem in ("gate", "up", "down"):
+                for kind in ("qweight", "qzeros"):
+                    rk = _repack_kind(mod.layout, mod.checkpoint_format, kind)
+                    fqn = f"{prefix}.{stem}_{kind}" if prefix else f"{stem}_{kind}"
+                    if rk is not None and fqn in out:
+                        out[fqn] = repack_int4(out[fqn], rk)
+    return out
+
+
 def checkpoint_view(manifest_tensors: dict[str, Any]) -> tuple[dict[str, str], dict[str, Any]]:
     """Maps model parameter names to checkpoint safetensors names and stacked expert specs."""
     direct: dict[str, str] = {name: name for name in manifest_tensors}
@@ -503,9 +567,9 @@ def checkpoint_view(manifest_tensors: dict[str, Any]) -> tuple[dict[str, str], d
         merged[f"{p}.gate_up_proj"] = {"parts": [[dense[(p, "gate_proj")][e], dense[(p, "up_proj")][e]] for e in ex], "cat_dim": 0, "stack": True}
         merged[f"{p}.down_proj"] = {"parts": [[dense[(p, "down_proj")][e]] for e in ex], "cat_dim": 0, "stack": True}
     for p, kind in sorted({(p, k) for p, _, k in int4}):
-        ex = sorted(int4[(p, "gate_proj", kind)])
-        merged[f"{p}.gate_up_{kind}"] = {"parts": [[int4[(p, "gate_proj", kind)][e], int4[(p, "up_proj", kind)][e]] for e in ex], "cat_dim": 1, "stack": True}
-        merged[f"{p}.down_{kind}"] = {"parts": [[int4[(p, "down_proj", kind)][e]] for e in ex], "cat_dim": 0, "stack": True}
+        for proj, stem in (("gate_proj", "gate"), ("up_proj", "up"), ("down_proj", "down")):
+            ex = sorted(int4[(p, proj, kind)])
+            merged[f"{p}.{stem}_{kind}"] = {"parts": [[int4[(p, proj, kind)][e]] for e in ex], "cat_dim": 0, "stack": True}
     return direct, merged
 
 

@@ -452,7 +452,56 @@ def fetch_tensor(ref, files, cas_dir=None, mmap_dir=None, stop_event=None):
                 f.write(view)
     commit()
     tensor = buf.view(DTYPES[ref["dtype"]]).view(ref["shape"])
+    if ref.get("repack"):
+        tensor = repack_int4(tensor, ref["repack"])
     return tensor, downloaded
+
+
+def repack_int4(tensor: torch.Tensor, kind: str) -> torch.Tensor:
+    """Converts AWQ or GPTQ v1 packed int32 weights or zero points into the canonical
+    vxpu::int4_linear layout (little-endian nibbles along K for qweight and along N
+    for qzeros, with raw unsigned zero points).
+    """
+    if kind == "gptq_v1_qzeros":
+        # GPTQ v1 stores zero_point - 1 in each 4-bit nibble; add 1 to each nibble without
+        # carry across nibbles, refusing values that would overflow 4 bits.
+        lo_sum = (tensor & 0x0F0F0F0F) + 0x01010101
+        hi_sum = ((tensor >> 4) & 0x0F0F0F0F) + 0x01010101
+        if bool((((lo_sum | hi_sum) & 0x10101010) != 0).any().item()):
+            raise ValueError("repack_int4: GPTQ v1 qzeros nibble 15 overflows 4-bit unsigned zero point")
+        return (lo_sum | (hi_sum << 4)).contiguous()
+
+    shifts = torch.arange(0, 32, 4, device=tensor.device, dtype=torch.int32)
+    even = torch.arange(0, 16, 4, device=tensor.device, dtype=torch.int32)
+    odd = torch.arange(16, 32, 4, device=tensor.device, dtype=torch.int32)
+    awq_shifts = torch.stack((even, odd), dim=1).reshape(8)
+    prefix = tensor.shape[:-2]
+
+    if kind == "awq_qweight":
+        k_dim = int(tensor.shape[-2])
+        n_pack = int(tensor.shape[-1])
+        if k_dim % 8 != 0:
+            raise ValueError(f"repack_int4: awq_qweight K ({k_dim}) must be divisible by 8")
+        w_q = ((tensor.unsqueeze(-1) >> awq_shifts) & 0xF).reshape(*prefix, k_dim // 8, 8, n_pack * 8)
+        return torch.sum(w_q << shifts.view(8, 1), dim=-2, dtype=torch.int32).contiguous()
+
+    if kind == "awq_qzeros":
+        n_groups = int(tensor.shape[-2])
+        n_pack = int(tensor.shape[-1])
+        z_q = ((tensor.unsqueeze(-1) >> awq_shifts) & 0xF).reshape(*prefix, n_groups, n_pack, 8)
+        return torch.sum(z_q << shifts, dim=-1, dtype=torch.int32).contiguous()
+
+    raise ValueError(f"repack_int4: unknown repack kind {kind!r}")
+
+
+def _repacked_shape(shape: list[int], repack: str | None) -> list[int]:
+    """Returns the tensor shape after applying repack_int4."""
+    if repack == "awq_qweight":
+        out = list(shape)
+        out[-2] = out[-2] // 8
+        out[-1] = out[-1] * 8
+        return out
+    return list(shape)
 
 
 def fetch_stacked(spec, manifest_tensors, files, cas_dir=None, workers=16):
@@ -471,11 +520,14 @@ def fetch_stacked(spec, manifest_tensors, files, cas_dir=None, workers=16):
     Returns (tensor, bytes_downloaded).
     """
     rows, cat_dim, stack = spec["parts"], spec["cat_dim"], spec.get("stack", True)
+    repack = spec.get("repack")
     # Shapes and dtype come from the manifest, so the result can be
     # allocated before anything is fetched.
     first = manifest_tensors[rows[0][0]]
-    row_shape = list(first["shape"])
-    row_shape[cat_dim] = sum(manifest_tensors[n]["shape"][cat_dim] for n in rows[0])
+    row_shape = _repacked_shape(list(first["shape"]), repack)
+    row_shape[cat_dim] = sum(
+        _repacked_shape(list(manifest_tensors[n]["shape"]), repack)[cat_dim] for n in rows[0]
+    )
     out_shape = ([len(rows)] if stack else []) + row_shape
     dtype = DTYPES[first["dtype"]]
     out = torch.empty(out_shape, dtype=dtype)
@@ -488,7 +540,7 @@ def fetch_stacked(spec, manifest_tensors, files, cas_dir=None, workers=16):
         offset = 0
         for n in row:
             slots.append((r, offset, n))
-            offset += manifest_tensors[n]["shape"][cat_dim]
+            offset += _repacked_shape(list(manifest_tensors[n]["shape"]), repack)[cat_dim]
     downloaded = 0
     with ThreadPoolExecutor(max_workers=workers) as pool:
         pending = {}
@@ -496,10 +548,10 @@ def fetch_stacked(spec, manifest_tensors, files, cas_dir=None, workers=16):
             pending[i] = pool.submit(fetch_tensor, manifest_tensors[n], files, cas_dir)
             if len(pending) >= 2 * workers:
                 j = min(pending)
-                _place_part(out, slots[j], pending.pop(j).result(), cat_dim, stack)
+                _place_part(out, slots[j], pending.pop(j).result(), cat_dim, stack, repack=repack)
                 downloaded += _last_bytes
         for j in sorted(pending):
-            _place_part(out, slots[j], pending.pop(j).result(), cat_dim, stack)
+            _place_part(out, slots[j], pending.pop(j).result(), cat_dim, stack, repack=repack)
             downloaded += _last_bytes
     return out, downloaded
 
@@ -507,10 +559,12 @@ def fetch_stacked(spec, manifest_tensors, files, cas_dir=None, workers=16):
 _last_bytes = 0
 
 
-def _place_part(out, slot, fetched, cat_dim, stack):
+def _place_part(out, slot, fetched, cat_dim, stack, repack=None):
     global _last_bytes
     r, offset, _ = slot
     part, _last_bytes = fetched
+    if repack:
+        part = repack_int4(part, repack)
     target = out[r] if stack else out
     target.narrow(cat_dim, offset, part.shape[cat_dim]).copy_(part)
 
