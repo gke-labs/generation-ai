@@ -39,6 +39,7 @@ import threading
 import time
 import weakref
 from concurrent.futures import ThreadPoolExecutor
+from typing import Any
 
 import requests
 import torch
@@ -504,7 +505,13 @@ def _repacked_shape(shape: list[int], repack: str | None) -> list[int]:
     return list(shape)
 
 
-def fetch_stacked(spec, manifest_tensors, files, cas_dir=None, workers=16):
+def fetch_stacked(
+    spec: dict[str, Any],
+    manifest_tensors: dict[str, dict[str, Any]],
+    files: dict[str, dict[str, Any]],
+    cas_dir: str | None = None,
+    workers: int = 16,
+) -> tuple[torch.Tensor, int]:
     """Assemble a parameter from several checkpoint tensors.
 
     ``spec["parts"]`` is a list of rows; each row is a list of manifest
@@ -520,7 +527,7 @@ def fetch_stacked(spec, manifest_tensors, files, cas_dir=None, workers=16):
     Returns (tensor, bytes_downloaded).
     """
     rows, cat_dim, stack = spec["parts"], spec["cat_dim"], spec.get("stack", True)
-    repack = spec.get("repack")
+    repack: str | None = spec.get("repack")
     # Shapes and dtype come from the manifest, so the result can be
     # allocated before anything is fetched.
     first = manifest_tensors[rows[0][0]]
@@ -535,7 +542,7 @@ def fetch_stacked(spec, manifest_tensors, files, cas_dir=None, workers=16):
     # (row, offset, name) in assembly order; fetched through a bounded
     # window so at most `workers` parts are in flight (a sharded 50 GB
     # table must not be held twice).
-    slots = []
+    slots: list[tuple[int, int, str]] = []
     for r, row in enumerate(rows):
         offset = 0
         for n in row:
@@ -559,7 +566,14 @@ def fetch_stacked(spec, manifest_tensors, files, cas_dir=None, workers=16):
 _last_bytes = 0
 
 
-def _place_part(out, slot, fetched, cat_dim, stack, repack=None):
+def _place_part(
+    out: torch.Tensor,
+    slot: tuple[int, int, str],
+    fetched: tuple[torch.Tensor, int],
+    cat_dim: int,
+    stack: bool,
+    repack: str | None = None,
+) -> None:
     global _last_bytes
     r, offset, _ = slot
     part, _last_bytes = fetched

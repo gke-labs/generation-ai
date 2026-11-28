@@ -135,7 +135,7 @@ def active_decode_bytes(artifact_dir: str) -> int:
         binding = cast(dict[str, Any], json.load(f))
 
     cfg = cast(dict[str, Any], manifest.get("config", {}))
-    num_experts = int(cfg.get("num_experts", 1) or 1)
+    num_experts = int(cfg.get("num_experts") or cfg.get("num_local_experts") or 1)
     top_k = int(cfg.get("num_experts_per_tok", 1) or 1)
     tensors = cast(dict[str, dict[str, Any]], manifest.get("tensors", {}))
 
@@ -176,6 +176,223 @@ def _greedy_generate(engine: Engine, prompt: list[int], max_new_tokens: int) -> 
     return tokens
 
 
+def _release_device_memory(device: str) -> None:
+    """Reclaims Python objects and cached CUDA memory between steps."""
+    gc.collect()
+    if device.startswith("cuda"):
+        torch.cuda.empty_cache()
+
+
+def _export_step(model_path: str, artifact_dir: str, max_cache_len: int) -> tuple[float, list[str], list[str]]:
+    """Step 1: exports a weightless artifact and returns (export_s, int4_linear_nodes, int4_moe_nodes)."""
+    t0 = time.perf_counter()
+    export_artifact(model_path, artifact_dir, max_cache_len=max_cache_len)
+    export_s = time.perf_counter() - t0
+
+    decode_prog = torch.export.load(os.path.join(artifact_dir, "decode.pt2"))
+    sites = lower.call_sites(decode_prog.module())
+    int4_linear_nodes = [rec.node for _, rec, _, _ in sites if rec.op == "vxpu::int4_linear"]
+    int4_moe_nodes = [rec.node for _, rec, _, _ in sites if rec.op == "vxpu::int4_moe"]
+    if not int4_linear_nodes or not int4_moe_nodes:
+        raise RuntimeError(
+            f"expected vxpu::int4_linear and vxpu::int4_moe call sites in decode.pt2, "
+            f"got int4_linear={len(int4_linear_nodes)}, int4_moe={len(int4_moe_nodes)}"
+        )
+    del decode_prog
+    return export_s, int4_linear_nodes, int4_moe_nodes
+
+
+def _passthrough_step(
+    artifact_dir: str,
+    work_root: str,
+    prompt: list[int],
+    max_new_tokens: int,
+    device: str,
+) -> tuple[list[int], float]:
+    """Step 2: executes eager reference INT4 kernels and returns (tokens, median_ms_per_tok)."""
+    ref_table_json = json.dumps(
+        {
+            "sites": [
+                {"op": "vxpu::int4_linear", "impl": "reference"},
+                {"op": "vxpu::int4_moe", "impl": "reference"},
+            ]
+        }
+    )
+    record_path = os.path.join(work_root, "record_passthrough.pb")
+    engine = Engine(
+        artifact_dir,
+        device=device,
+        plan_given={"VXPU_PLAN_TABLE": ref_table_json},
+        run_record_file=record_path,
+    )
+    _ = _greedy_generate(engine, prompt, min(2, max_new_tokens))
+    tokens = _greedy_generate(engine, prompt, max_new_tokens)
+    record = physplan.read_plan_file(record_path)
+    ms_per_tok = float(record.stats.median_step_ms)
+    del engine
+    _release_device_memory(device)
+    return tokens, ms_per_tok
+
+
+def _emit_and_validate_speed_plan(
+    vxpu_cli: str,
+    artifact_dir: str,
+    opt_plan_path: str,
+    expected_triton_nodes: Sequence[str],
+    machine_kind: str,
+    tree_commit: str,
+) -> tuple[plan_pb2.PlanFile, list[plan_pb2.Package], str]:
+    """Emits a --goal=speed plan via the Go CLI and verifies gpu_triton selection."""
+    emit_res = subprocess.run(
+        [
+            vxpu_cli,
+            "plan",
+            "emit",
+            "--artifact",
+            artifact_dir,
+            "--goal=speed",
+            f"--machine-kind={machine_kind}",
+            f"--tree-commit={tree_commit}",
+            "--out",
+            opt_plan_path,
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if emit_res.returncode != 0:
+        raise RuntimeError(f"vxpu plan emit failed: {emit_res.stderr.strip()}")
+    opt_plan = physplan.read_plan_file(opt_plan_path)
+    if opt_plan.goal != plan_pb2.PLAN_GOAL_SPEED:
+        raise RuntimeError(f"expected PLAN_GOAL_SPEED, got {opt_plan.goal}")
+
+    body_by_id = {s.id: s.body for s in opt_plan.sites}
+    for node_id in expected_triton_nodes:
+        if body_by_id.get(node_id) != "gpu_triton":
+            raise RuntimeError(f"speed plan chose {body_by_id.get(node_id)!r} for {node_id}, want 'gpu_triton'")
+
+    pkgs = [plan_pb2.Package(name=seg.name, key=seg.package_key) for seg in opt_plan.segments if seg.package_key]
+    if not pkgs:
+        raise RuntimeError("speed plan emitted no compiled packages")
+    return opt_plan, pkgs, plan_pb2.SegmentRun.Name(opt_plan.segments[0].run)
+
+
+def _optimized_step(
+    artifact_dir: str,
+    work_root: str,
+    vxpu_cli: str,
+    expected_triton_nodes: Sequence[str],
+    prompt: list[int],
+    max_new_tokens: int,
+    machine_kind: str,
+    tree_commit: str,
+    device: str,
+) -> tuple[list[int], float, float, str, str, str]:
+    """Step 3: emits a speed plan, builds AOTInductor packages, and runs CUDA-graph decode."""
+    opt_plan_path = os.path.join(work_root, "plan_speed.pb")
+    opt_plan, pkgs, seg_run = _emit_and_validate_speed_plan(
+        vxpu_cli, artifact_dir, opt_plan_path, expected_triton_nodes, machine_kind, tree_commit
+    )
+
+    t_compile = time.perf_counter()
+    opt_runtime_plan = plan_mod.Plan(device, plan_file=opt_plan)
+    aoti_cache_dir = cast(str, opt_runtime_plan["aoti_cache_dir"])
+    os.makedirs(aoti_cache_dir, exist_ok=True)
+    _, failures = compile_package.compile_packages(
+        artifact_dir=artifact_dir,
+        out_dir=aoti_cache_dir,
+        packages=pkgs,
+        plan=opt_runtime_plan,
+        machine_kind=machine_kind,
+        software_version=tree_commit,
+        device=device,
+        parallel_builds=1,
+    )
+    compile_s = time.perf_counter() - t_compile
+    if failures:
+        reasons = "; ".join(f"{f.package.name}: {f.reason}" for f in failures)
+        raise RuntimeError(f"AOTInductor compile failed: {reasons}")
+    _release_device_memory(device)
+
+    opt_record_path = os.path.join(work_root, "record_speed.pb")
+    opt_engine = Engine(artifact_dir, device=device, plan=opt_plan, run_record_file=opt_record_path)
+    _ = _greedy_generate(opt_engine, prompt, min(2, max_new_tokens))
+    opt_tokens = _greedy_generate(opt_engine, prompt, max_new_tokens)
+    opt_ms = float(physplan.read_plan_file(opt_record_path).stats.median_step_ms)
+    del opt_engine
+    _release_device_memory(device)
+    return opt_tokens, opt_ms, compile_s, seg_run, opt_plan_path, opt_record_path
+
+
+def _explain_and_report_step(
+    *,
+    vxpu_cli: str,
+    model_path: str,
+    artifact_dir: str,
+    opt_plan_path: str,
+    opt_record_path: str,
+    card: str,
+    bandwidth_gbs: float,
+    export_s: float,
+    num_int4_linear: int,
+    num_int4_moe: int,
+    pt_tokens: list[int],
+    pt_ms: float,
+    opt_tokens: list[int],
+    opt_ms: float,
+    compile_s: float,
+    seg_run: str,
+) -> HeroReport:
+    """Step 4: runs vxpu plan tree (EXPLAIN ANALYZE) and assembles the bandwidth-floor HeroReport."""
+    tree_res = subprocess.run(
+        [
+            vxpu_cli,
+            "plan",
+            "tree",
+            "--artifact",
+            artifact_dir,
+            "--plan",
+            opt_plan_path,
+            "--record",
+            opt_record_path,
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if tree_res.returncode != 0:
+        raise RuntimeError(f"vxpu plan tree failed: {tree_res.stderr.strip()}")
+    tree_doc = cast(dict[str, Any], json.loads(tree_res.stdout))
+
+    active_bytes = active_decode_bytes(artifact_dir)
+    floor_ms = active_bytes / (bandwidth_gbs * 1e6) if bandwidth_gbs > 0 else 0.0
+    floor_fraction = (floor_ms / opt_ms) if opt_ms > 0 else 0.0
+    speedup = (pt_ms / opt_ms) if opt_ms > 0 else 0.0
+    planned_sites = int(tree_doc.get("planned_call_sites", 0))
+    total_sites = int(tree_doc.get("total_call_sites", 0))
+    return HeroReport(
+        model=model_path,
+        card=card,
+        bandwidth_gbs=bandwidth_gbs,
+        export_s=export_s,
+        num_int4_linear=num_int4_linear,
+        num_int4_moe=num_int4_moe,
+        passthrough_tokens=pt_tokens,
+        passthrough_ms_per_tok=pt_ms,
+        optimized_tokens=opt_tokens,
+        optimized_ms_per_tok=opt_ms,
+        compile_s=compile_s,
+        tokens_match=(pt_tokens == opt_tokens),
+        speedup=speedup,
+        active_bytes_per_tok=active_bytes,
+        floor_ms_per_tok=floor_ms,
+        floor_fraction=floor_fraction,
+        explain_planned_sites=planned_sites,
+        explain_differing_sites=int(tree_doc.get("differing_call_sites", 0)),
+        explain_unmatched_sites=max(0, total_sites - planned_sites),
+        segment_run=seg_run,
+    )
+
+
 def run_hero_journey(
     model_path: str,
     *,
@@ -206,171 +423,36 @@ def run_hero_journey(
         vxpu_cli = resolve_vxpu_binary(vxpu_bin, work_root)
         artifact_dir = os.path.join(work_root, "artifact")
 
-        # Step 1: Upload / Export weightless artifact.
-        t0 = time.perf_counter()
-        export_artifact(model_path, artifact_dir, max_cache_len=max_cache_len)
-        export_s = time.perf_counter() - t0
-
-        decode_prog = torch.export.load(os.path.join(artifact_dir, "decode.pt2"))
-        sites = lower.call_sites(decode_prog.module())
-        int4_linear_nodes = [rec.node for _, rec, _, _ in sites if rec.op == "vxpu::int4_linear"]
-        int4_moe_nodes = [rec.node for _, rec, _, _ in sites if rec.op == "vxpu::int4_moe"]
-        if not int4_linear_nodes or not int4_moe_nodes:
-            raise RuntimeError(
-                f"expected vxpu::int4_linear and vxpu::int4_moe call sites in decode.pt2, "
-                f"got int4_linear={len(int4_linear_nodes)}, int4_moe={len(int4_moe_nodes)}"
-            )
-        del decode_prog
-
-        # Step 2: Pass-through (reference INT4 kernels, plain PyTorch eager).
-        ref_table_json = json.dumps(
-            {
-                "sites": [
-                    {"op": "vxpu::int4_linear", "impl": "reference"},
-                    {"op": "vxpu::int4_moe", "impl": "reference"},
-                ]
-            }
-        )
-        pt_record_path = os.path.join(work_root, "record_passthrough.pb")
-        pt_engine = Engine(
+        export_s, int4_linear_nodes, int4_moe_nodes = _export_step(model_path, artifact_dir, max_cache_len)
+        pt_tokens, pt_ms = _passthrough_step(artifact_dir, work_root, prompt, max_new_tokens, device)
+        opt_tokens, opt_ms, compile_s, seg_run, opt_plan_path, opt_record_path = _optimized_step(
             artifact_dir,
-            device=device,
-            plan_given={"VXPU_PLAN_TABLE": ref_table_json},
-            run_record_file=pt_record_path,
+            work_root,
+            vxpu_cli,
+            int4_linear_nodes + int4_moe_nodes,
+            prompt,
+            max_new_tokens,
+            machine_kind,
+            tree_commit,
+            device,
         )
-        # Warm up once, then run the timed greedy decode pass.
-        _ = _greedy_generate(pt_engine, prompt, min(2, max_new_tokens))
-        pt_tokens = _greedy_generate(pt_engine, prompt, max_new_tokens)
-        pt_record = physplan.read_plan_file(pt_record_path)
-        pt_ms = float(pt_record.stats.median_step_ms)
-        del pt_engine
-        gc.collect()
-        if device.startswith("cuda"):
-            torch.cuda.empty_cache()
-
-        # Step 3: Optimized (--goal=speed with fused Triton INT4 kernels + CUDA graph capture).
-        opt_plan_path = os.path.join(work_root, "plan_speed.pb")
-        emit_res = subprocess.run(
-            [
-                vxpu_cli,
-                "plan",
-                "emit",
-                "--artifact",
-                artifact_dir,
-                "--goal=speed",
-                f"--machine-kind={machine_kind}",
-                f"--tree-commit={tree_commit}",
-                "--out",
-                opt_plan_path,
-            ],
-            capture_output=True,
-            text=True,
-        )
-        if emit_res.returncode != 0:
-            raise RuntimeError(f"vxpu plan emit failed: {emit_res.stderr.strip()}")
-        opt_plan = physplan.read_plan_file(opt_plan_path)
-        if opt_plan.goal != plan_pb2.PLAN_GOAL_SPEED:
-            raise RuntimeError(f"expected PLAN_GOAL_SPEED, got {opt_plan.goal}")
-
-        body_by_id = {s.id: s.body for s in opt_plan.sites}
-        for node_id in int4_linear_nodes + int4_moe_nodes:
-            if body_by_id.get(node_id) != "gpu_triton":
-                raise RuntimeError(f"speed plan chose {body_by_id.get(node_id)!r} for {node_id}, want 'gpu_triton'")
-
-        pkgs = [plan_pb2.Package(name=seg.name, key=seg.package_key) for seg in opt_plan.segments if seg.package_key]
-        if not pkgs:
-            raise RuntimeError("speed plan emitted no compiled packages")
-        seg_run = plan_pb2.SegmentRun.Name(opt_plan.segments[0].run)
-
-        t_compile = time.perf_counter()
-        opt_runtime_plan = plan_mod.Plan(device, plan_file=opt_plan)
-        aoti_cache_dir = cast(str, opt_runtime_plan["aoti_cache_dir"])
-        os.makedirs(aoti_cache_dir, exist_ok=True)
-        _, failures = compile_package.compile_packages(
+        return _explain_and_report_step(
+            vxpu_cli=vxpu_cli,
+            model_path=model_path,
             artifact_dir=artifact_dir,
-            out_dir=aoti_cache_dir,
-            packages=pkgs,
-            plan=opt_runtime_plan,
-            machine_kind=machine_kind,
-            software_version=tree_commit,
-            device=device,
-            parallel_builds=1,
-        )
-        compile_s = time.perf_counter() - t_compile
-        if failures:
-            reasons = "; ".join(f"{f.package.name}: {f.reason}" for f in failures)
-            raise RuntimeError(f"AOTInductor compile failed: {reasons}")
-        gc.collect()
-        if device.startswith("cuda"):
-            torch.cuda.empty_cache()
-
-        opt_record_path = os.path.join(work_root, "record_speed.pb")
-        opt_engine = Engine(
-            artifact_dir,
-            device=device,
-            plan=opt_plan,
-            run_record_file=opt_record_path,
-        )
-        # Warm up to capture the CUDA graph, then measure replay latency.
-        _ = _greedy_generate(opt_engine, prompt, min(2, max_new_tokens))
-        opt_tokens = _greedy_generate(opt_engine, prompt, max_new_tokens)
-        opt_record = physplan.read_plan_file(opt_record_path)
-        opt_ms = float(opt_record.stats.median_step_ms)
-        del opt_engine
-        gc.collect()
-        if device.startswith("cuda"):
-            torch.cuda.empty_cache()
-
-        # Step 4: Comparison & EXPLAIN ANALYZE bandwidth-floor report.
-        tree_res = subprocess.run(
-            [
-                vxpu_cli,
-                "plan",
-                "tree",
-                "--artifact",
-                artifact_dir,
-                "--plan",
-                opt_plan_path,
-                "--record",
-                opt_record_path,
-                "--json",
-            ],
-            capture_output=True,
-            text=True,
-        )
-        if tree_res.returncode != 0:
-            raise RuntimeError(f"vxpu plan tree failed: {tree_res.stderr.strip()}")
-        tree_doc = cast(dict[str, Any], json.loads(tree_res.stdout))
-
-        active_bytes = active_decode_bytes(artifact_dir)
-        floor_ms = active_bytes / (bandwidth_gbs * 1e6) if bandwidth_gbs > 0 else 0.0
-        floor_fraction = (floor_ms / opt_ms) if opt_ms > 0 else 0.0
-        speedup = (pt_ms / opt_ms) if opt_ms > 0 else 0.0
-
-        planned_sites = int(tree_doc.get("planned_call_sites", 0))
-        total_sites = int(tree_doc.get("total_call_sites", 0))
-        differing_sites = int(tree_doc.get("differing_call_sites", 0))
-        return HeroReport(
-            model=model_path,
+            opt_plan_path=opt_plan_path,
+            opt_record_path=opt_record_path,
             card=card,
             bandwidth_gbs=bandwidth_gbs,
             export_s=export_s,
             num_int4_linear=len(int4_linear_nodes),
             num_int4_moe=len(int4_moe_nodes),
-            passthrough_tokens=pt_tokens,
-            passthrough_ms_per_tok=pt_ms,
-            optimized_tokens=opt_tokens,
-            optimized_ms_per_tok=opt_ms,
+            pt_tokens=pt_tokens,
+            pt_ms=pt_ms,
+            opt_tokens=opt_tokens,
+            opt_ms=opt_ms,
             compile_s=compile_s,
-            tokens_match=(pt_tokens == opt_tokens),
-            speedup=speedup,
-            active_bytes_per_tok=active_bytes,
-            floor_ms_per_tok=floor_ms,
-            floor_fraction=floor_fraction,
-            explain_planned_sites=planned_sites,
-            explain_differing_sites=differing_sites,
-            explain_unmatched_sites=max(0, total_sites - planned_sites),
-            segment_run=seg_run,
+            seg_run=seg_run,
         )
     finally:
         if tmp_ctx is not None:

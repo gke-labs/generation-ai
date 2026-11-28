@@ -300,6 +300,36 @@ class Qwen3MoeAdapterTest(unittest.TestCase):
             atol=0.0,
         )
 
+    def test_active_decode_bytes_supports_num_experts_and_num_local_experts(self) -> None:
+        """Verifies active_decode_bytes scales stacked experts identically under num_experts and num_local_experts."""
+        tensors = {
+            "model.embed_tokens.weight": {"shape": [256, 128], "dtype": "BF16"},
+            "lm_head.weight": {"shape": [256, 128], "dtype": "BF16"},
+            **{f"e{i}.gate": {"shape": [16, 64], "dtype": "I32"} for i in range(8)},
+        }
+        binding = {
+            "bound": {
+                "model.embed_tokens.weight": tensors["model.embed_tokens.weight"],
+                "lm_head.weight": tensors["lm_head.weight"],
+            },
+            "stacked": {
+                "model.layers.0.mlp.experts.gate_qweight": {
+                    "parts": [[f"e{i}.gate"] for i in range(8)],
+                    "cat_dim": 0,
+                    "stack": True,
+                }
+            },
+        }
+        expected = 128 * 2 + (256 * 128 * 2) + 2 * (16 * 64 * 4)
+        for key in ("num_experts", "num_local_experts"):
+            with tempfile.TemporaryDirectory() as tmp:
+                manifest = {"config": {key: 8, "num_experts_per_tok": 2}, "tensors": tensors}
+                with open(os.path.join(tmp, "manifest.json"), "w", encoding="utf-8") as f:
+                    json.dump(manifest, f)
+                with open(os.path.join(tmp, "binding.json"), "w", encoding="utf-8") as f:
+                    json.dump(binding, f)
+                self.assertEqual(hero_int4_moe.active_decode_bytes(tmp), expected, f"failed for config key {key!r}")
+
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_int4_hero_journey_passthrough_vs_speed_cuda(self) -> None:
         """Verifies 4-bit tiny Qwen3-MoE pass-through vs --goal=speed with fused INT4 Triton + CUDA graph."""
