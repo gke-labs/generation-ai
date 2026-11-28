@@ -14,14 +14,14 @@
 
 """The whole decode step in one CUDA graph, host ops through mailboxes (#372).
 
-With the split decode run through the dataflow runner (dataflow.py) and
-its dense segments as AOTInductor packages (aoti.py, segment_runtime
-aoti), every dense node is native code that a CUDA graph can capture.
-What still breaks a step into pieces is the host ops: today Python waits
-for the GPU before each, runs it, and launches the next segment after,
-and the GPU waits for Python in between (on DeepSeek-V4.1-Flash, 43 dense
-segments take 20.7 ms a step in the engine and 11.3 ms replayed back to
-back, #277).
+With the decode step running through SegmentRunner and run_segment
+(segment_runner.py) and its dense segments compiled as AOTInductor
+packages (aoti.py), every dense node is native code that a CUDA graph
+can capture. What still breaks a step into pieces is the host ops:
+without capture, Python waits for the GPU before each host op, runs it,
+and launches the next segment after, and the GPU waits for Python in
+between (on DeepSeek-V4.1-Flash, 43 dense segments take 20.7 ms a step
+in the engine and 11.3 ms replayed back to back, #277).
 
 Here a host op is a mailbox inside the graph instead:
 
@@ -58,12 +58,13 @@ the mailboxes do (mailboxes.py). The step host answers such a node's
 other pairs with nodes.py's cold lowering, reading the pools' slot maps
 in place.
 
-The first decode step after a load runs through the dataflow runner
-(allocating the inboxes); the second captures the step and replays it;
-later steps replay. Telemetry records the host ops from the step host's clock (when
-it saw each flag, when the reply was ready, when it raised the flag back)
+The first decode step after a load runs through SegmentRunner.run_and_capture
+(executing every segment via run_segment and snapshotting exchange-node shapes,
+dtypes, and indices); the second step captures the CUDA graph and replays it;
+later steps replay. Telemetry records the host ops from the step host's clock
+(when it saw each flag, when the reply was ready, when it raised the flag back)
 after the step, and the steps; the segments' own times, which only a
-node-by-node run can take, are left out.
+segment-by-segment run can take, are left out.
 """
 
 import ctypes
@@ -405,19 +406,30 @@ def _exchange(
 
 
 class StepGraph(torch.nn.Module):
-    """A dataflow runner's step as one CUDA graph (module docstring)."""
+    """Captures and replays a decode step as one CUDA graph.
+
+    Runs step 1 through SegmentRunner.run_and_capture to execute every segment
+    via run_segment and collect exchange-node shapes, dtypes, and indices.
+    Step 2 captures the CUDA graph, and subsequent steps replay it.
+    """
 
     def __init__(
         self,
-        runner,
+        step_runner: Any,
         plan: stepgraph_pb2.StepPlan | None = None,
         phase_trace: bool | None = None,
         aoti_cache_dir: str | None = None,
-    ):
+        device: str | torch.device | None = None,
+        dataflow_graph: dataflow.Graph | None = None,
+    ) -> None:
         super().__init__()
-        self.runner = runner  # dataflow.Runner over a split whose dense segments are aoti.Segment/GraphedSegment
-        self.split = runner.split
-        self.vxpu_segments = runner.vxpu_segments
+        self.step_runner = step_runner
+        self.dataflow_graph: dataflow.Graph = (
+            dataflow_graph if dataflow_graph is not None else step_runner.graph
+        )
+        self.split = step_runner.split
+        self.vxpu_segments = step_runner.vxpu_segments
+        self._device = torch.device(device) if device is not None else getattr(step_runner, "device", None)
         self.plan = plan
         self.phase_trace = phase_trace if phase_trace is not None else PHASE_TRACE
         self._aoti_cache_dir = aoti_cache_dir
@@ -432,10 +444,11 @@ class StepGraph(torch.nn.Module):
         self.phase_replays = 0
         self._branched = 0
         self._answers = None
+        self._exchange_examples: dict[str, tuple[tuple[Any, ...], Any]] = {}
 
     @property
     def device(self) -> torch.device:
-        dev = self.runner.device
+        dev = self._device
         if dev is None:
             return torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else torch.device("cpu")
         if dev.index is None and dev.type == "cuda":
@@ -448,16 +461,20 @@ class StepGraph(torch.nn.Module):
 
     def set_recorder(self, recorder):
         self.recorder = recorder
-        self.runner.set_recorder(recorder)
+        self.step_runner.set_recorder(recorder)
 
     def forward(self, *args, **kwargs):
+        if self.steps == 0:
+            exchange_names = {n.name for n in self.dataflow_graph.nodes if n.execution == "exchange"}
+            out, self._exchange_examples = self.step_runner.run_and_capture(exchange_names, *args, **kwargs)
+            self.steps = 1
+            return out
         self.steps += 1
-        if self.steps == 1:
-            return self.runner(*args, **kwargs)  # the first step allocates the inboxes; the second captures the step and replays it
         if self.graph is None:
             gc.disable()  # a collection inside a capture can unload a kernel's module, which a capture forbids
             try:
                 self._capture(args, kwargs)
+                self._exchange_examples = {}
             finally:
                 gc.enable()
         for buf, a in zip(self._inputs, self._input_values(args, kwargs)):
@@ -481,18 +498,18 @@ class StepGraph(torch.nn.Module):
             raise RuntimeError(f"step graph: {error}")
         self._record()
         out = self._output
-        if self.runner.graph.output_names is not None:  # a range's slice (#387): its outputs by name
-            return {name: o.clone() for name, o in zip(self.runner.graph.output_names, out)}
+        if self.dataflow_graph.output_names is not None:  # a range's slice (#387): its outputs by name
+            return {name: o.clone() for name, o in zip(self.dataflow_graph.output_names, out)}
         out = out[0] if isinstance(out, (tuple, list)) and len(out) == 1 else out
         return out.clone() if isinstance(out, torch.Tensor) else out
 
     def _input_values(self, args, kwargs):
-        values = dict(zip(self.runner.graph.inputs, args), **kwargs)
-        return [values[name] for name in self.runner.graph.inputs]
+        values = dict(zip(self.dataflow_graph.inputs, args), **kwargs)
+        return [values[name] for name in self.dataflow_graph.inputs]
 
     def _capture(self, args, kwargs):
         from . import ops
-        graph, runner = self.runner.graph, self.runner
+        graph = self.dataflow_graph
         driver = _Driver()
         self._inputs = [v.clone() for v in self._input_values(args, kwargs)]
         inputs = dict(zip(graph.inputs, self._inputs))
@@ -513,18 +530,14 @@ class StepGraph(torch.nn.Module):
             out = produced[r.node]
             return out if r.index is None else out[r.index]
 
-        # Every pinned buffer before the captures (allocating pinned memory
-        # while a stream captures is not allowed), shaped like the inboxes
-        # the runner's first step allocated. An experts node whose layer
-        # has pools gets per-pair outboxes: one the CPU fills, one per
-        # other GPU holding some of its experts.
+        # Allocate every pinned buffer before capture (allocating pinned memory
+        # while a stream captures is forbidden), shaped from step 1's captured
+        # exchange inputs and outputs. An experts node whose layer has pools
+        # gets per-pair outboxes: one the CPU fills, one per peer GPU holding
+        # some of its experts.
         boxes, pooled, peers = {}, {}, []
         for node in exchange_nodes:
-            dev_ = runner._devices[node.name]
-            example = [runner._arg(r, dev_, inputs) for r in node.args]
-            like = next((t for (p, _, _), t in runner.inboxes.items() if p == node.name), None)
-            if like is None:  # its output only leaves the slice (#387): no inbox, shaped as returned
-                like = runner.returned[node.name]
+            example, like = self._exchange_examples[node.name]
             out_like, peer_boxes = like, {}
             layer, where, here, peer_pools = _experts_pools(external, getattr(self.split, node.name), dev)
             if here or peer_pools:
@@ -559,7 +572,7 @@ class StepGraph(torch.nn.Module):
         if self._answers is None:
             raise RuntimeError("step graph: exchange packages have not been built")
         answers = self._answers
-        self._warm(pooled, runner, inputs, dev)
+        self._warm(pooled, dev)
         torch.cuda.synchronize()
         if triton_ops.capture_scratch is not None:
             raise RuntimeError("capture_scratch is already active; concurrent captures are forbidden")
@@ -572,13 +585,14 @@ class StepGraph(torch.nn.Module):
             triton_ops.capture_scratch = None
             keep.clear()
 
-    def _warm(self, pooled, runner, inputs, dev):
-        """Every kernel the captures will launch, run once first on the
-        runner's inboxes: Triton compiles (and loads) a kernel on its first
-        call, which a capture forbids."""
+    def _warm(self, pooled: dict[str, Any], dev: torch.device) -> None:
+        """Runs each Triton kernel once on step 1's captured inputs before capture.
+
+        Triton compiles and loads a kernel on its first call, which CUDA graph
+        capture forbids.
+        """
         for name, (moe, here, peer_boxes, where, _) in pooled.items():
-            node = self.runner.graph.by_name[name]
-            example = [runner._arg(r, runner._devices[name], inputs) for r in node.args]
+            example, _ = self._exchange_examples[name]
             x_, w_, i_ = (example[k] for k in where)
             start = moe.experts_start_idx
             local = None
@@ -606,7 +620,7 @@ class StepGraph(torch.nn.Module):
         the engine reports ready."""
         if kernels.load() is None:
             raise RuntimeError(f"step graph: the step host needs the CPU kernels: {kernels.why_not()}")
-        graph_nodes = [n for n in self.runner.graph.nodes if n.execution == "graph"]
+        graph_nodes = [n for n in self.dataflow_graph.nodes if n.execution == "graph"]
         if (
             self._aoti_cache_dir is not None
             and all(isinstance(getattr(self.split, n.name), aoti.Segment) for n in graph_nodes)
@@ -619,7 +633,7 @@ class StepGraph(torch.nn.Module):
         answers = {}
         exchange_tasks = []
         local_nodes = []
-        for node in self.runner.graph.nodes:
+        for node in self.dataflow_graph.nodes:
             if node.execution != "exchange":
                 continue
             sub = getattr(self.split, node.name)

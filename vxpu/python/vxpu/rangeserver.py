@@ -67,7 +67,7 @@ def serve(engine, port=0):
 
     def fallback(node, tensors):
         if node == 3:  # describe: inputs per phase, and for a middle range the outputs the next range needs (sorted by name)
-            graph = getattr(engine._decode_run, "runner", engine._decode_run).graph
+            graph = engine._phase_graph("decode")
             doc = {"inputs": names, "outputs": sorted(graph.output_names) if graph.output_names is not None else None}
             return [torch.tensor(list(json.dumps(doc).encode()), dtype=torch.uint8)]
         session = _session_of(tensors[0])
@@ -96,8 +96,8 @@ def _arm_native(engine, server):
         return
     out = sg._output
     outs = [out[n] for n in sorted(out)] if isinstance(out, dict) else (list(out) if isinstance(out, (tuple, list)) else [out])
-    if sg.runner.graph.output_names is not None:  # a middle range: outputs sorted by name, as the Python fallback sends them
-        outs = [o for _, o in sorted(zip(sg.runner.graph.output_names, out))]
+    if sg.dataflow_graph.output_names is not None:  # a middle range: outputs sorted by name, as the Python fallback sends them
+        outs = [o for _, o in sorted(zip(sg.dataflow_graph.output_names, out))]
     dev = engine.device if isinstance(engine.device, torch.device) else torch.device(engine.device)
     index = dev.index if dev.index is not None else torch.cuda.current_device()
     execs = [sg.graph.raw_cuda_graph_exec()] + [g.raw_cuda_graph_exec() for _, g in sg._peer_graphs]

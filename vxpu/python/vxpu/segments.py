@@ -154,25 +154,6 @@ def segments_of(split):
             if name.startswith("submod_") and isinstance(getattr(sub, "_orig_mod", sub), torch.fx.GraphModule)]
 
 
-class Split(torch.nn.Module):
-    """The split module behind the original's calling convention (the
-    original returned a tensor; split_module returns a one-tuple)."""
-
-    def __init__(self, split, total, compiled):
-        super().__init__()
-        self.split = split
-        self.vxpu_segments = (total, compiled)
-
-    def forward(self, *args, **kwargs):
-        # One call is one decode step: a CUDA-graph replay reuses its output
-        # buffers, so mark the step boundary (earlier steps' outputs may be
-        # recycled from here) and hand back a copy of what the caller keeps.
-        torch.compiler.cudagraph_mark_step_begin()
-        out = self.split(*args, **kwargs)
-        out = out[0] if isinstance(out, (tuple, list)) and len(out) == 1 else out
-        return out.clone() if isinstance(out, torch.Tensor) else out
-
-
 def call_host_ops_directly(sub):
     """In an eager host-op segment, call each host op's Python
     implementation instead of going through the dispatcher: the segment

@@ -583,7 +583,7 @@ class Engine:
         self._next_id = 0
         self._lock = threading.Lock()
         self._decode_split = None
-        self._dataflow_runner = None
+        self._dataflow_graph = None
         self._resident = None  # set when the split decode keeps one bound state
         self._resident_owner = None
         self._ranges = []  # the ranges of layers after this engine's, on other engines (attach_ranges)
@@ -1039,7 +1039,7 @@ class Engine:
                 for tensor in scratch.values():
                     torch._dynamo.mark_static_address(tensor)
         if self.plan["dataflow"]:
-            self._run_as_dataflow(scratch)
+            self._configure_step_execution(scratch)
         if self.plan["remote_ranges"]:  # other executors run the layers after this engine's range (#387)
             from .rangeserver import RemoteRange
             ranges = []
@@ -1050,65 +1050,60 @@ class Engine:
             self.attach_ranges(ranges)
         self._timing_graph = time.time() - t_start
 
-    def _run_as_dataflow(self, scratch):
-        """Run decode through the dataflow runner (dataflow.py): over the
-        planned split when there is one, else over the split alone (the
-        segments eager). Either way the graphs stay bound to one resident
-        state (see _bind)."""
+    def _configure_step_execution(self, scratch) -> None:
+        """Configures step graph metadata, layer-range slicing, and CUDA graph capture."""
         from . import dataflow
-        split = self._decode_split
-        if split is None:
+        decode_runner = self._decode_split
+        if decode_runner is None:
             split_mod, host = segments.split_at_host_ops(self._decode)
             if self.plan["direct_host_ops"]:
                 for name in host:
                     segments.call_host_ops_directly(getattr(split_mod, name))
-            split = segments.Split(split_mod, len(segments.segments_of(split_mod)), 0)
-            self._resident = scratch
-            self._resident_owner = None
-        runner = dataflow.Runner(split.split, *split.vxpu_segments, device=self.device)
+            decode_graph = dataflow.Graph.from_split(split_mod)
+            decode_runner = segment_runner.build_segment_runner_from_graph(split_mod, decode_graph)
+            self._resident, self._resident_owner = scratch, None
+        else:
+            split_mod = decode_runner.split
+            decode_graph = dataflow.Graph.from_split(split_mod)
+            decode_runner.graph = decode_graph
         if self.plan["layer_range"]:  # only this engine's range of layers, decode and prefill (#387)
-            runner = dataflow.Runner(split.split, *split.vxpu_segments, device=self.device,
-                                     graph=self._range_slice(runner.graph))
+            decode_graph = self._range_slice(decode_graph)
+            _, loaded = decode_runner.vxpu_segments
+            decode_runner = segment_runner.build_segment_runner_from_graph(split_mod, decode_graph, loaded)
             prefill, _ = segments.split_at_host_ops(self._prefill)
-            graph = self._range_slice(dataflow.Graph.from_split(prefill))
-            self._prefill_run = dataflow.Runner(prefill, len(graph.nodes), 0, device=self.device, graph=graph)
-            print(f"[vxpu] layers {self._range_text()}: decode {len(runner.graph.nodes)} nodes, "
-                  f"prefill {len(graph.nodes)}", flush=True)
-        if self.plan["dataflow_placement"]:
-            kinds = dict(item.split("=", 1) for item in self.plan["dataflow_placement"].split(","))
-            runner.place({n.name: kinds[n.kind] for n in runner.graph.nodes if n.kind in kinds})
-        self._decode_split = runner
-        self._dataflow_runner = runner
+            prefill_graph = self._range_slice(dataflow.Graph.from_split(prefill))
+            self._prefill_run = segment_runner.build_segment_runner_from_graph(prefill, prefill_graph)
+            print(f"[vxpu] layers {self._range_text()}: decode {len(decode_graph.nodes)} nodes, "
+                  f"prefill {len(prefill_graph.nodes)}", flush=True)
+        self._dataflow_graph = decode_graph
+        self._decode_split = decode_runner
         if self.plan["step_graph"]:
             from .stepgraph import StepGraph, read_step_plan
-            step_plan = None
-            if self.step_plan_file:
-                step_plan = read_step_plan(self.step_plan_file)
+            step_plan = read_step_plan(self.step_plan_file) if self.step_plan_file else None
             self._decode_split = StepGraph(
-                runner,
-                plan=step_plan,
-                phase_trace=self.plan["phase_trace"],
-                aoti_cache_dir=self.plan["aoti_cache_dir"],
+                decode_runner, plan=step_plan, phase_trace=self.plan["phase_trace"],
+                aoti_cache_dir=self.plan["aoti_cache_dir"], device=self.device,
+                dataflow_graph=decode_graph,
             )
         self._segment_info = segment_info(self._decode_split.split)
         self._decode_run = self._decode_split
-        msg = runner.graph.describe() + (", the step one CUDA graph" if self.plan["step_graph"] else "")
+        msg = decode_graph.describe() + (", the step one CUDA graph" if self.plan["step_graph"] else "")
         print(f"[vxpu] {msg}", flush=True)
         self.plan.note(msg)
 
-    def _write_step_graph(self):
+    def _write_step_graph(self) -> None:
         """Write the step graph description file with declared host mappings and exchange handlers."""
         if not self.plan["step_graph_file"]:
             return
         from . import dataflow
-        runner = self._dataflow_runner
-        if runner is None:
+        graph = self._dataflow_graph
+        if graph is None:
             return
         host_mappings = self.external.host_mappings()
-        for n in runner.graph.nodes:
+        for n in graph.nodes:
             if n.execution == "exchange" and n.host is not None:
                 n.answer = self.external.answer_for(n.host[0], n.host[1], self.device)
-        dataflow.write_step_graph(self.plan["step_graph_file"], runner.graph.description(host_mappings=host_mappings))
+        dataflow.write_step_graph(self.plan["step_graph_file"], graph.description(host_mappings=host_mappings))
 
     def _release_host_mappings(self):
         """Release file-backed host mappings named by the step plan."""
@@ -1153,24 +1148,29 @@ class Engine:
         first, end = self.plan["layer_range"]
         return f"{first}-" + (str(end - 1) if end is not None else "last")
 
-    def range_inputs(self, phase):
+    def _phase_graph(self, phase: str):
+        """Returns the dataflow.Graph for phase ("decode" or "prefill")."""
+        run = self._decode_run if phase == "decode" else self._prefill_run
+        if isinstance(run, StepGraph):
+            return run.dataflow_graph
+        return run.graph
+
+    def range_inputs(self, phase: str) -> list[str]:
         """The names of the values this engine's range takes in a step of
         phase ("decode" or "prefill"): step inputs, and what earlier
         ranges made for it (cross:...)."""
-        run = self._decode_run if phase == "decode" else self._prefill_run
-        graph = getattr(run, "runner", run).graph
-        return list(graph.inputs)
+        return list(self._phase_graph(phase).inputs)
 
-    def range_numbers(self, phase):
+    def range_numbers(self, phase: str) -> set[str]:
         """The names of this range's inputs that are plain numbers rather than
         tensors, such as a prefill's length. The wire format carries only
         tensors, so the range server turns these back into numbers when they
         arrive."""
         run = self._decode_run if phase == "decode" else self._prefill_run
-        runner = getattr(run, "runner", run)
+        graph = self._phase_graph(phase)
         numbers = set()
-        for node in runner.graph.nodes:
-            sub = getattr(runner.split, node.name)
+        for node in graph.nodes:
+            sub = getattr(run.split, node.name)
             phs = [n for n in getattr(sub, "_orig_mod", sub).graph.nodes if n.op == "placeholder"]
             for r, ph in zip(node.args, phs):
                 if getattr(r, "kind", None) == "input" and not isinstance(ph.meta.get("val"), torch.Tensor):

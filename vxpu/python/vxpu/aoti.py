@@ -48,7 +48,7 @@ aoti):
 A replay's outputs are the graph's own buffers, rewritten by the next
 replay of the same segment, one step later: the host ops and the next
 segments read them within the step, and the step's result is cloned
-(segments.Split).
+(segment_runner.SegmentRunner).
 """
 
 import collections

@@ -22,7 +22,7 @@ table strictly from those declarations and runs a decode step by iterating
 through the plan's segments in order through run_segment.
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 import operator
 import statistics
@@ -37,11 +37,50 @@ from . import plan_pb2
 _UNSET: torch.Tensor = torch.empty(0)
 _CUDA_DRAIN_EVERY: int = 8
 
+SlotValue = torch.Tensor | int
+SegmentOutput = SlotValue | tuple[SlotValue, ...]
+StepOutput = SlotValue | tuple[SlotValue, ...] | dict[str, SlotValue]
+CapturedExample = tuple[tuple[SlotValue, ...], SegmentOutput]
+
 
 class SegmentCallable(Protocol):
-    """Callable that executes one segment from positional tensor inputs."""
+    """Callable that executes one segment from positional inputs."""
 
-    def __call__(self, *args: torch.Tensor) -> torch.Tensor | tuple[torch.Tensor, ...]: ...
+    def __call__(self, *args: SlotValue) -> SegmentOutput: ...
+
+
+class GraphRef(Protocol):
+    """Read-only view of a dataflow.Ref."""
+
+    kind: str
+    name: str | None
+    node: str | None
+    index: int | None
+
+
+class GraphNode(Protocol):
+    """Read-only view of one node in a dataflow.Graph."""
+
+    name: str
+    host: tuple[str, int] | None
+
+    @property
+    def args(self) -> Sequence[GraphRef]: ...
+    @property
+    def kwargs(self) -> Mapping[str, object]: ...
+
+
+class StepGraphView(Protocol):
+    """Read-only view of a dataflow.Graph used to wire SegmentRunner for slices or step graphs."""
+
+    @property
+    def nodes(self) -> Sequence[GraphNode]: ...
+    @property
+    def inputs(self) -> Sequence[str]: ...
+    @property
+    def output(self) -> GraphRef | Sequence[GraphRef]: ...
+    @property
+    def output_names(self) -> Sequence[str] | None: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -221,11 +260,26 @@ class SegmentExecution:
     host_key: tuple[str, int] | None = None
 
 
+def _clone_value(val: SlotValue) -> SlotValue:
+    return val.detach().clone() if isinstance(val, torch.Tensor) else val
+
+
+def _clone_segment_output(out: SegmentOutput) -> SegmentOutput:
+    return tuple(_clone_value(v) for v in out) if isinstance(out, tuple) else _clone_value(out)
+
+
+def _tensor_inputs(seg_name: str, inputs: Sequence[SlotValue]) -> list[torch.Tensor]:
+    tensors = [v for v in inputs if isinstance(v, torch.Tensor)]
+    if len(tensors) != len(inputs):
+        raise TypeError(f"host segment {seg_name!r}: expected tensor inputs")
+    return tensors
+
+
 def _run_segment_recorded(
     segment: SegmentExecution,
-    env: list[torch.Tensor],
+    env: list[SlotValue],
     record: ExecutionRecord,
-) -> torch.Tensor | tuple[torch.Tensor, ...]:
+) -> SegmentOutput:
     """Executes one segment while recording elapsed time and host call-site facts."""
     inputs = [env[i] for i in segment.input_slots]
     stream = torch.cuda.current_stream(record.device) if record.cuda else None
@@ -240,8 +294,8 @@ def _run_segment_recorded(
     body: str | None = None
     rows: int | None = None
     if segment.host_callable is not None:
-        host_res = segment.host_callable(*inputs)
-        out: torch.Tensor | tuple[torch.Tensor, ...] = host_res.output
+        host_res = segment.host_callable(*_tensor_inputs(segment.name, inputs))
+        out: SegmentOutput = host_res.output
         body, rows = host_res.body, host_res.rows
     else:
         out = segment.callable(*inputs)
@@ -256,9 +310,9 @@ def _run_segment_recorded(
 
 def run_segment(
     segment: SegmentExecution,
-    env: list[torch.Tensor],
+    env: list[SlotValue],
     record: ExecutionRecord | None = None,
-) -> torch.Tensor | tuple[torch.Tensor, ...]:
+) -> SegmentOutput:
     """Runs one segment, reading inputs from env and writing outputs into env.
 
     When record is provided, measures elapsed time and records which
@@ -276,7 +330,7 @@ def run_segment(
             )
         env[out_slots[0]] = out
     elif len(out_slots) > 1:
-        if isinstance(out, torch.Tensor):
+        if not isinstance(out, tuple):
             raise RuntimeError(
                 f"segment {segment.name!r}: expected {len(out_slots)} outputs, got single tensor"
             )
@@ -290,32 +344,43 @@ def run_segment(
 
 
 class SegmentRunner(torch.nn.Module):
-    """Executes PlanFile.segments sequentially through run_segment."""
+    """Executes segments sequentially through run_segment."""
 
     def __init__(
         self,
         split: torch.fx.GraphModule,
         segments: tuple[SegmentExecution, ...],
-        env: list[torch.Tensor],
+        env: list[SlotValue],
         step_input_slots: tuple[int, ...],
         step_input_by_name: dict[str, int],
         step_output_slots: tuple[int, ...],
         resident_commits: tuple[tuple[int, torch.Tensor], ...],
         transient_slots: tuple[int, ...],
         loaded: int,
+        step_output_names: tuple[str, ...] | None = None,
+        graph: StepGraphView | None = None,
     ) -> None:
         super().__init__()
         self.split: torch.fx.GraphModule = split
         self.segments: tuple[SegmentExecution, ...] = segments
         self.vxpu_segments: tuple[int, int] = (len(segments), loaded)
-        self._env: list[torch.Tensor] = env
+        self.graph: StepGraphView | None = graph
+        self._env: list[SlotValue] = env
         self._step_input_slots: tuple[int, ...] = step_input_slots
         self._step_input_by_name: dict[str, int] = step_input_by_name
         self._step_output_slots: tuple[int, ...] = step_output_slots
+        self._step_output_names: tuple[str, ...] | None = step_output_names
         self._resident_commits: tuple[tuple[int, torch.Tensor], ...] = resident_commits
         self._transient_slots: tuple[int, ...] = transient_slots
         self._recorder: SegmentRecorder | None = None
         self._execution_record: ExecutionRecord | None = None
+        self._capture: tuple[Collection[str], dict[str, CapturedExample]] | None = None
+        split_order = [
+            name for name, sub in split.named_children()
+            if name.startswith("submod_") and isinstance(getattr(sub, "_orig_mod", sub), torch.fx.GraphModule)
+        ]
+        full_index = {name: i for i, name in enumerate(split_order)}
+        self._recorder_indices: tuple[int, ...] = tuple(full_index.get(seg.name, i) for i, seg in enumerate(segments))
 
     def set_recorder(self, recorder: SegmentRecorder | None) -> None:
         """Installs or clears a per-segment telemetry recorder."""
@@ -336,14 +401,28 @@ class SegmentRunner(torch.nn.Module):
             sites.append(segment.host_site_id)
         return tuple(sites)
 
+    def run_and_capture(
+        self,
+        capture_names: Collection[str],
+        *args: SlotValue,
+        **kwargs: SlotValue,
+    ) -> tuple[StepOutput, dict[str, CapturedExample]]:
+        """Runs one step through run_segment and snapshots inputs and outputs for capture_names."""
+        captured: dict[str, CapturedExample] = {}
+        self._capture = (capture_names, captured)
+        try:
+            return self(*args, **kwargs), captured
+        finally:
+            self._capture = None
+
     def forward(
         self,
-        *args: torch.Tensor,
-        **kwargs: torch.Tensor,
-    ) -> torch.Tensor | tuple[torch.Tensor, ...]:
-        """Runs one decode step by executing each plan segment in order."""
-        # One call is one decode step: a CUDA-graph replay reuses its output
-        # buffers, so mark the step boundary and return a cloned output.
+        *args: SlotValue,
+        **kwargs: SlotValue,
+    ) -> StepOutput:
+        """Runs one step by executing each segment in order through run_segment."""
+        # One call is one step: a CUDA-graph replay reuses its output buffers,
+        # so mark the step boundary and return a cloned output.
         torch.compiler.cudagraph_mark_step_begin()
         if len(args) + len(kwargs) != len(self._step_input_slots):
             raise TypeError(
@@ -367,27 +446,41 @@ class SegmentRunner(torch.nn.Module):
 
             recorder = self._recorder
             exec_record = self._execution_record
-            if recorder is None and exec_record is None:
+            capture = self._capture
+            if recorder is None and exec_record is None and capture is None:
                 for segment in self.segments:
                     run_segment(segment, env)
             else:
                 if recorder is not None:
                     recorder.begin_step()
                 for index, segment in enumerate(self.segments):
-                    run_segment(segment, env, exec_record)
+                    seg_inputs: tuple[SlotValue, ...] | None = None
+                    if capture is not None and segment.name in capture[0]:
+                        seg_inputs = tuple(_clone_value(env[i]) for i in segment.input_slots)
+                    out = run_segment(segment, env, exec_record)
+                    if capture is not None and seg_inputs is not None:
+                        capture[1][segment.name] = (seg_inputs, _clone_segment_output(out))
                     if recorder is not None:
-                        recorder.after_segment(index)
+                        recorder.after_segment(self._recorder_indices[index])
                 if exec_record is not None:
                     exec_record.end_step()
                 if recorder is not None:
                     recorder.end_step()
 
             for slot, dst in self._resident_commits:
-                dst.copy_(env[slot])
+                val = env[slot]
+                if not isinstance(val, torch.Tensor):
+                    raise RuntimeError(f"resident commit slot {slot}: expected Tensor, got {type(val).__name__}")
+                dst.copy_(val)
 
+            if self._step_output_names is not None:
+                return {
+                    name: _clone_value(env[slot])
+                    for name, slot in zip(self._step_output_names, self._step_output_slots)
+                }
             if len(self._step_output_slots) == 1:
-                return env[self._step_output_slots[0]].clone()
-            return tuple(env[slot].clone() for slot in self._step_output_slots)
+                return _clone_value(env[self._step_output_slots[0]])
+            return tuple(_clone_value(env[slot]) for slot in self._step_output_slots)
         finally:
             for slot in self._transient_slots:
                 env[slot] = _UNSET
@@ -435,7 +528,7 @@ class _SlotTable:
 
     def __init__(self) -> None:
         self.slot_by_name: dict[str, int] = {}
-        self.env: list[torch.Tensor] = []
+        self.env: list[SlotValue] = []
         self.written_names: set[str] = set()
         self.first_seen_step_input_slots: list[int] = []
         self.step_input_by_name: dict[str, int] = {}
@@ -624,4 +717,70 @@ def build_segment_runner(
         resident_commits=tuple(table.resident_commits),
         transient_slots=tuple(table.transient_slots),
         loaded=loaded,
+    )
+
+
+def build_segment_runner_from_graph(
+    split: torch.fx.GraphModule,
+    graph: StepGraphView,
+    loaded: int = 0,
+) -> SegmentRunner:
+    """Builds a SegmentRunner from a dataflow.Graph (full step or layer-range slice)."""
+    env: list[SlotValue] = []
+    transient_slots: list[int] = []
+
+    def _alloc() -> int:
+        slot = len(env)
+        env.append(_UNSET)
+        transient_slots.append(slot)
+        return slot
+
+    step_input_by_name: dict[str, int] = {name: _alloc() for name in graph.inputs}
+    step_input_slots = tuple(step_input_by_name[name] for name in graph.inputs)
+    resident_slots: dict[str, int] = {}
+    edge_slots: dict[tuple[str, int | None], int] = {}
+
+    def _resolve_ref(ref: GraphRef, context: str) -> int:
+        if ref.kind == "input":
+            if ref.name is None or ref.name not in step_input_by_name:
+                raise ValueError(f"{context}: unknown step input {ref.name!r}")
+            return step_input_by_name[ref.name]
+        if ref.kind == "resident":
+            if ref.name is None:
+                raise ValueError(f"{context}: resident ref has no name")
+            slot = resident_slots.get(ref.name)
+            if slot is None:
+                slot = len(env)
+                env.append(_resolve_tensor(split, ref.name))
+                resident_slots[ref.name] = slot
+            return slot
+        if ref.node is None or (ref.node, ref.index) not in edge_slots:
+            raise ValueError(f"{context}: edge {(ref.node, ref.index)!r} read before producer ran")
+        return edge_slots[(ref.node, ref.index)]
+
+    executions: list[SegmentExecution] = []
+    for node in graph.nodes:
+        if node.kwargs:
+            raise ValueError(f"segment {node.name!r}: keyword arguments are not supported")
+        mod: object = getattr(split, node.name)
+        orig: object = getattr(mod, "_orig_mod", mod)
+        if not isinstance(mod, torch.nn.Module) or not isinstance(orig, torch.fx.GraphModule):
+            raise ValueError(f"segment {node.name!r}: expected callable GraphModule")
+        in_slots = tuple(_resolve_ref(arg, f"segment {node.name!r}") for arg in node.args)
+        out_count = len(_submodule_output_names(orig, node.name))
+        out_slots = tuple(_alloc() for _ in range(out_count))
+        if out_count == 1:
+            edge_slots[(node.name, None)] = out_slots[0]
+        else:
+            for idx, slot in enumerate(out_slots):
+                edge_slots[(node.name, idx)] = slot
+        executions.append(SegmentExecution(node.name, node.host is not None, mod, in_slots, out_slots))
+
+    raw_output = graph.output
+    output_refs: Sequence[GraphRef] = raw_output if isinstance(raw_output, Sequence) else (raw_output,)
+    step_output_slots = tuple(_resolve_ref(ref, "graph output") for ref in output_refs)
+    step_output_names = tuple(graph.output_names) if graph.output_names is not None else None
+    return SegmentRunner(
+        split, tuple(executions), env, step_input_slots, step_input_by_name,
+        step_output_slots, (), tuple(transient_slots), loaded, step_output_names, graph,
     )

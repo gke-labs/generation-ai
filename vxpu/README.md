@@ -177,7 +177,7 @@ doesn't understand: `VXPU_KERNELS`, `VXPU_FUSED_EXPERTS`,
 `VXPU_SEGMENT_RUNTIME`, `VXPU_BF16_WEIGHT_CACHE`,
 `VXPU_BF16_CACHE_HEADROOM_GB`, `VXPU_GPU_EXPERTS_MOVES`,
 `VXPU_GPU_EXPERTS_REQUEST_WEIGHT`, `VXPU_EXPERT_MAILBOXES`, `VXPU_DATAFLOW`,
-`VXPU_DATAFLOW_PLACE`, `VXPU_STEP_GRAPH`; and `VXPU_EXTERNAL_DIR`,
+`VXPU_STEP_GRAPH`; and `VXPU_EXTERNAL_DIR`,
 `VXPU_AOTI_CACHE_DIR`, `VXPU_GPU_EXPERTS` and `VXPU_REMOTE_NODES`, taken as
 given. `vxpu machines [NAME]` shows the machine database (`pkg/machines`).
 
@@ -225,11 +225,10 @@ A decode step split at its host ops is a dataflow graph (#372,
 On DeepSeek-V4.1-Flash the graph is 85 nodes (43 dense, 40 experts,
 2 engram) and 418 edges.
 
-- **`VXPU_DATAFLOW=1`** runs decode through the reference runner: one
-  inbox per edge at the consumer's device, allocated once, and a node
-  fires when its inboxes are full. `VXPU_DATAFLOW_PLACE=experts=cpu,engram=cpu`
-  places nodes by kind. The runner computes exactly what the split
-  module computes.
+- **`VXPU_DATAFLOW=1`** builds the explicit `dataflow.Graph` metadata for
+  step-graph capture (`VXPU_STEP_GRAPH=1`), step-graph description output,
+  and layer-range slicing (`VXPU_LAYER_RANGE`); uncaptured decode steps
+  execute through `SegmentRunner` and `run_segment` (`python/vxpu/segment_runner.py`).
 - **`VXPU_EXPERT_MAILBOXES=1`** answers decode's routed experts through
   mailboxes (`python/vxpu/mailboxes.py`):
   - each (token, k) pair goes to its expert's owner: the CPU kernels, a

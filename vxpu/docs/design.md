@@ -1051,24 +1051,32 @@ measured, so we can see how far the predictions are off.
 
 ## 6. Executing a step
 
-A decode step's graph is split at its host ops, the calls that leave the
-GPU: the routed experts, the n-gram lookups (`segments.py`). The dense
-segments between them compile and replay in CUDA graphs. The host ops run
-eagerly, called directly rather than through torch's dispatcher. Each
-host op is where the GPU waits for the CPU, and where Python launches the
-next segment.
+The executor runs a decode step in one of two ways:
 
-The split step is also an explicit dataflow graph (`dataflow.py`,
-`VXPU_DATAFLOW=1`):
+1. **Sequential segment execution (`segment_runner.py`):** `SegmentRunner`
+   iterates through the plan's segments in order and calls `run_segment` on
+   each one. It passes tensors through a pre-allocated slot table wired
+   from `Segment.reads` and `Segment.writes`, or from a sliced
+   `dataflow.Graph` when running a layer range. Dense segments call their
+   AOTInductor packages or eager PyTorch modules. Host ops such as routed
+   experts and n-gram lookups run eagerly, and the engine calls them
+   directly rather than through torch's dispatcher. CPU execution,
+   uncaptured GPU execution, layer-range slices, and step 1 of CUDA graph
+   capture all run through this single loop.
+2. **Whole-step CUDA graph replay (`stepgraph.py`, `VXPU_STEP_GRAPH=1`):**
+   On CUDA with packaged dense segments and the CPU kernels, `StepGraph`
+   runs step 1 through `SegmentRunner.run_and_capture`. That warmup step
+   executes every segment via `run_segment` and snapshots exchange-node
+   shapes, dtypes, and runtime indices. Step 2 captures the whole step into
+   one CUDA graph, and subsequent steps replay that graph without a
+   per-segment Python loop.
+
+`dataflow.Graph` (`dataflow.py`, enabled by `VXPU_DATAFLOW=1`) describes the
+step's structure for `StepGraph`, layer-range slicing, and
+`StepGraphDescription`:
 - **nodes:** the segments (dense, experts, engram);
 - **edges:** the tensors one segment passes to another;
 - **resident tensors:** weights and caches, which never travel.
-
-The reference runner gives every edge an inbox at its consumer's device,
-allocated once at a fixed address, and fires a node when its inboxes are
-full. A placement maps node names to devices; the host-op nodes can run
-away from the engine's device. It computes exactly what the split module
-computes.
 
 **Direction: a dataflow executor with mailboxes (#372).**
 - Every node is placed by the planner on a GPU, the CPU or another
@@ -1094,8 +1102,8 @@ computes.
   residents loaded once and passed by address (so every layer's experts
   node is the same package, compiled once), answering its mailbox over TCP (`tcp://`, a
   small binary framing) with no Python per message. The engine's side is
-  a native client: the step host calls it directly, and node by node,
-  the dataflow runner and prefill reach it from the host op. The
+  a native client: the step host calls it directly, and `SegmentRunner`
+  and prefill reach it from the host op. The
   coordinator places nodes by name: an executor describes the decode
   step's nodes (`DescribeNodes`) and serves those it is given
   (`ServeNodes`). Remote nodes are bit-identical to local ones. RDMA

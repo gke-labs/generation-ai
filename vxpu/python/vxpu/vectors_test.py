@@ -1279,7 +1279,7 @@ def _check_step_graph(model, prompts, settings, artifact, workdir):
         return True
     pf, aoti_dir = _gpu_speed_plan(artifact, workdir)
     base = {"VXPU_DATAFLOW": "1", "VXPU_AOTI_CACHE_DIR": aoti_dir,
-            "VXPU_DATAFLOW_PLACE": None, "VXPU_EXPERT_MAILBOXES": None, "VXPU_GPU_EXPERTS": None}
+            "VXPU_EXPERT_MAILBOXES": None, "VXPU_GPU_EXPERTS": None}
     ref = _with_env({**base, "VXPU_STEP_GRAPH": None}, record_vxpu_engine, model, "main", prompts, settings, artifact,
                     device="cuda", plan=pf)
     keep = []
@@ -1326,7 +1326,7 @@ def _check_step_graph_pools(model, prompts, settings, artifact, workdir):
                    "gpus": [{"layers": {layer: held[g::gpus] for layer in experts}} for g in range(gpus)]}, f)
     pf, aoti_dir = _gpu_speed_plan(artifact, workdir)
     base = {"VXPU_DATAFLOW": "1", "VXPU_AOTI_CACHE_DIR": aoti_dir,
-            "VXPU_DATAFLOW_PLACE": None, "VXPU_EXPERT_MAILBOXES": "1", "VXPU_GPU_EXPERTS": path}
+            "VXPU_EXPERT_MAILBOXES": "1", "VXPU_GPU_EXPERTS": path}
     ref = _with_env({**base, "VXPU_STEP_GRAPH": None}, record_vxpu_engine, model, "main", prompts, settings, artifact,
                     device="cuda", plan=pf, telemetry=vxpu_pb2.TELEMETRY_SUMMARY)
     keep = []
@@ -1348,34 +1348,21 @@ def _check_step_graph_pools(model, prompts, settings, artifact, workdir):
 
 
 def _check_dataflow(model, prompts, settings, artifact, plain):
-    """The engine's decode run as a dataflow graph (dataflow.py): the same
-    tokens and logits as the plain run, every edge through an inbox. On a
-    GPU also with the host-op nodes placed on the CPU: their inputs and
-    outputs then cross devices through the inboxes (the GPU run first
-    without, as the reference)."""
-    import torch
+    """The engine's decode with VXPU_DATAFLOW=1 runs through SegmentRunner and
+    produces tokens and logits matching the plain run while exposing the
+    dataflow.Graph descriptor."""
+    from . import segment_runner
     keep = []
-    got = _with_env({"VXPU_DATAFLOW": "1", "VXPU_DATAFLOW_PLACE": None}, record_vxpu_engine,
+    got = _with_env({"VXPU_DATAFLOW": "1"}, record_vxpu_engine,
                     model, "main", prompts, settings, artifact, keep=keep)
     runner = keep[0]._decode_split
     rows, ok = compare(plain, got, strict_tokens=True)
-    plan = runner.inbox_plan()
-    print(f"{runner.graph.describe()}, {len(plan)} inboxes, {sum(i['bytes'] for i in plan)} bytes a step, "
-          "against the plain engine:")
+    if not isinstance(runner, segment_runner.SegmentRunner) or runner.graph is None:
+        print(f"dataflow check: expected SegmentRunner with graph, got {type(runner).__name__}")
+        return False
+    print(f"{runner.graph.describe()}, against the plain engine:")
     print(table(plain, got, rows))
-    if not torch.cuda.is_available() or not any(n.kind != "dense" for n in runner.graph.nodes):
-        return ok
-    ref = _with_env({"VXPU_DATAFLOW": None}, record_vxpu_engine, model, "main", prompts, settings, artifact,
-                    device="cuda")
-    keep = []
-    placed = _with_env({"VXPU_DATAFLOW": "1", "VXPU_DATAFLOW_PLACE": "experts=cpu,engram=cpu"}, record_vxpu_engine,
-                       model, "main", prompts, settings, artifact, device="cuda", keep=keep)
-    crossing = sum(i["bytes"] for i in keep[0]._decode_split.inbox_plan() if not i["device"].startswith("cuda"))
-    rows2, ok2 = compare(ref, placed, strict_tokens=True)
-    print(f"dataflow on the GPU with the host-op nodes on the CPU ({crossing} bytes a step into CPU inboxes), "
-          "against the plain GPU engine:")
-    print(table(ref, placed, rows2))
-    return ok and ok2
+    return ok
 
 
 def _with_env(env, fn, *args, **kwargs):
@@ -1415,22 +1402,43 @@ def _check_cuts(artifact):
 
 
 def _check_slices(model, prompts, settings, artifact, plain):
-    """The step as ranges of whole layers (dataflow.Chain, #387): decode and
-    prefill each cut where cuts.py allows (the tiny DeepSeek's: before
-    layers 1 and 3), the ranges run in turn, each taking only the step's
-    inputs and what the ranges before it made for it. The same segments
-    on the same arguments: tokens and logits bit-identical to the plain
+    """The step as ranges of whole layers (#387): decode and prefill each cut
+    where cuts.py allows (the tiny DeepSeek's: before layers 1 and 3), each
+    range executed by SegmentRunner in turn with only the step's inputs and
+    earlier ranges' outputs. Tokens and logits are bit-identical to the plain
     engine's."""
-    from . import cuts, dataflow, segments
+    import torch
+    from . import cuts, dataflow, segment_runner, segments
     starts = cuts.describe(artifact)["legal"]
     graphs = {}
 
-    def chained(engine):
-        engine._decode_run = graphs["decode"] = dataflow.Chain(engine._decode_split.split, starts)
-        prefill, _ = segments.split_at_host_ops(engine._prefill)
-        engine._prefill = engine._prefill_run = graphs["prefill"] = dataflow.Chain(prefill, starts)
+    class _SliceChain(torch.nn.Module):
+        def __init__(self, split, cut_starts):
+            super().__init__()
+            graph = dataflow.Graph.from_split(split)
+            bounds = [0] + [graph.cut_position(layer) for layer in cut_starts] + [len(graph.nodes)]
+            self.split, self.inputs = split, graph.inputs
+            self.runners = torch.nn.ModuleList(
+                segment_runner.build_segment_runner_from_graph(split, graph.slice(a, b))
+                for a, b in zip(bounds, bounds[1:])
+            )
 
-    got = _with_env({"VXPU_DATAFLOW": "1", "VXPU_DATAFLOW_PLACE": None, "VXPU_EXPERT_MAILBOXES": None,
+        def forward(self, *args, **kwargs):
+            step = dict(zip(self.inputs, args), **kwargs)
+            made = {}
+            out = None
+            for runner in self.runners:
+                out = runner(**{name: step[name] if name in step else made[name] for name in runner.graph.inputs})
+                if isinstance(out, dict):
+                    made.update(out)
+            return out
+
+    def chained(engine):
+        engine._decode_run = graphs["decode"] = _SliceChain(engine._decode_split.split, starts)
+        prefill, _ = segments.split_at_host_ops(engine._prefill)
+        engine._prefill = engine._prefill_run = graphs["prefill"] = _SliceChain(prefill, starts)
+
+    got = _with_env({"VXPU_DATAFLOW": "1", "VXPU_EXPERT_MAILBOXES": None,
                      "VXPU_GPU_EXPERTS": None}, record_vxpu_engine, model, "main", prompts, settings, artifact,
                     prepare=chained)
     same = ([p["generated_ids"] for p in got["prompts"]] == [p["generated_ids"] for p in plain["prompts"]]
@@ -1446,7 +1454,7 @@ def _check_slices(model, prompts, settings, artifact, plain):
 
     overlap = shared(graphs["decode"]) + shared(graphs["prefill"])
     illegal = sorted(set(range(1, max(starts) + 1)) - set(starts))
-    wrong = shared(dataflow.Chain(graphs["decode"].split, illegal)) if illegal else ["(no illegal cut to try)"]
+    wrong = shared(_SliceChain(graphs["decode"].split, illegal)) if illegal else ["(no illegal cut to try)"]
     if overlap or not wrong:
         print(f"layer ranges check: state read by two ranges: {overlap}; at the illegal cuts {illegal}: {wrong}")
         same = False
@@ -1472,7 +1480,7 @@ def _check_engine_ranges(model, prompts, settings, artifact, plain):
     from . import cuts
     from .engine import Engine, LocalRange
     cut = cuts.describe(artifact)["legal"][-1]
-    base = {"VXPU_DATAFLOW": "1", "VXPU_DATAFLOW_PLACE": None, "VXPU_EXPERT_MAILBOXES": None, "VXPU_GPU_EXPERTS": None}
+    base = {"VXPU_DATAFLOW": "1", "VXPU_EXPERT_MAILBOXES": None, "VXPU_GPU_EXPERTS": None}
     tail = _with_env({**base, "VXPU_LAYER_RANGE": f"{cut}:"}, Engine, artifact)
     keep = []
     got = _with_env({**base, "VXPU_LAYER_RANGE": f"0:{cut}"}, record_vxpu_engine, model, "main", prompts, settings,
@@ -1528,7 +1536,7 @@ def _check_range_server(model, prompts, settings, artifact, plain, device="cpu",
     from . import cuts, plan_pb2, vxpu_pb2
     from .engine import Engine, SamplingParams
     cut = cuts.describe(artifact)["legal"][-1]
-    base = {"VXPU_DATAFLOW": "1", "VXPU_DATAFLOW_PLACE": None, "VXPU_EXPERT_MAILBOXES": None, "VXPU_GPU_EXPERTS": None}
+    base = {"VXPU_DATAFLOW": "1", "VXPU_EXPERT_MAILBOXES": None, "VXPU_GPU_EXPERTS": None}
     kw = {}
     pf = plan_pb2.PlanFile()
     if device != "cpu":
@@ -1628,7 +1636,7 @@ def _check_native_nodes(model, prompts, settings, artifact, workdir):
     from . import nodes, nodeserver
     from .engine import SamplingParams
     keep = []
-    _with_env({"VXPU_DATAFLOW": "1", "VXPU_DATAFLOW_PLACE": None, "VXPU_EXPERT_MAILBOXES": None,
+    _with_env({"VXPU_DATAFLOW": "1", "VXPU_EXPERT_MAILBOXES": None,
                "VXPU_GPU_EXPERTS": None}, record_vxpu_engine, model, "main", prompts, settings, artifact, keep=keep)
     engine = keep[0]
     split = engine._decode_split.split
@@ -1775,7 +1783,7 @@ def _check_step_graph_remote(model, prompts, settings, artifact, workdir, spec):
         return True
     pf, aoti_dir = _gpu_speed_plan(artifact, workdir)
     base = {"VXPU_DATAFLOW": "1", "VXPU_AOTI_CACHE_DIR": aoti_dir,
-            "VXPU_STEP_GRAPH": "1", "VXPU_DATAFLOW_PLACE": None, "VXPU_EXPERT_MAILBOXES": None, "VXPU_GPU_EXPERTS": None}
+            "VXPU_STEP_GRAPH": "1", "VXPU_EXPERT_MAILBOXES": None, "VXPU_GPU_EXPERTS": None}
     here = _with_env(base, record_vxpu_engine, model, "main", prompts, settings, artifact, device="cuda",
                      plan=pf)
     there = _with_env({**base, "VXPU_REMOTE_NODES": spec}, record_vxpu_engine, model, "main", prompts, settings,
@@ -1841,7 +1849,7 @@ def _check_plan_given():
         raise SystemExit(f"plan: LoadModel answered a missing plan_file with {ctx.code} ({ctx.details})")
     ctx = Context()
     servicer.LoadModel(
-        vxpu_pb2.LoadModelRequest(plan={"VXPU_DATAFLOW_PLACE": "experts"}, plan_file=plan_pb2.PlanFile()), ctx)
+        vxpu_pb2.LoadModelRequest(plan={"VXPU_LAYER_RANGE": "not-a-range"}, plan_file=plan_pb2.PlanFile()), ctx)
     if ctx.code != grpc.StatusCode.INVALID_ARGUMENT:
         raise SystemExit(f"plan: LoadModel answered a refused plan with {ctx.code} ({ctx.details})")
     print("plan check: the coordinator's switches win over the environment's; others, empty ones and paths are refused")

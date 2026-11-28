@@ -609,7 +609,7 @@ class StepPlanGPUTest(unittest.TestCase):
             with patch.dict(os.environ, env_desc):
                 eng_desc = Engine(artifact, device="cuda", plan=pf)
                 self.assertTrue(os.path.exists(desc_file))
-                graph_names = {n.name for n in eng_desc._decode_split.runner.graph.nodes if n.execution == "graph"}
+                graph_names = {n.name for n in eng_desc._decode_split.dataflow_graph.nodes if n.execution == "graph"}
                 self.assertEqual(len(graph_names), 6)
 
             # 2. Compute plan with vxpu plan step (every node on main stream)
@@ -898,6 +898,48 @@ class AOTICacheKeyCPUTest(unittest.TestCase):
             with self.assertRaises(RuntimeError) as cm:
                 sg_plain.build_packages(external)
             self.assertIn("no AOTInductor packages cache found", str(cm.exception))
+
+    def test_step_graph_preserves_retry_on_step1_and_capture_errors(self):
+        """A failure during step 1 or step 2 capture leaves StepGraph retryable."""
+        from types import SimpleNamespace
+
+        ex_node = SimpleNamespace(name="submod_1", execution="exchange")
+        fake_graph = SimpleNamespace(nodes=[ex_node], inputs=["x"], output_names=None)
+        attempts = {"step1": 0, "capture": 0}
+        examples = {"submod_1": ((torch.tensor([1.0]),), torch.tensor([2.0]))}
+
+        class _FakeRunner:
+            split = torch.nn.Module()
+            vxpu_segments = (1, 0)
+            device = torch.device("cpu")
+            graph = fake_graph
+
+            def run_and_capture(self, names, *args, **kwargs):
+                attempts["step1"] += 1
+                if attempts["step1"] == 1:
+                    raise RuntimeError("transient step 1 error")
+                return torch.tensor([9.0]), dict(examples)
+
+        sg = stepgraph.StepGraph(_FakeRunner())
+        with self.assertRaisesRegex(RuntimeError, "transient step 1 error"):
+            sg(torch.tensor([1.0]))
+        self.assertEqual(sg.steps, 0)
+
+        out = sg(torch.tensor([1.0]))
+        self.assertTrue(torch.equal(out, torch.tensor([9.0])))
+        self.assertEqual(sg.steps, 1)
+        self.assertEqual(set(sg._exchange_examples.keys()), {"submod_1"})
+
+        def _failing_capture(args, kwargs):
+            attempts["capture"] += 1
+            raise RuntimeError("transient capture error")
+
+        sg._capture = _failing_capture
+        with self.assertRaisesRegex(RuntimeError, "transient capture error"):
+            sg(torch.tensor([1.0]))
+        self.assertIsNone(sg.graph)
+        # Exchange examples stay intact so a subsequent call can retry capture.
+        self.assertEqual(set(sg._exchange_examples.keys()), {"submod_1"})
 
 
 if __name__ == "__main__":

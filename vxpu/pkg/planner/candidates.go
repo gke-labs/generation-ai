@@ -164,7 +164,7 @@ func machineName(p *pb.Probe) string {
 func graphSwitches(p *pb.Probe) map[string]string {
 	if p != nil && p.Gpu != "" && p.GpuCount > 0 {
 		// Request the step graph wherever there is a GPU; without packaged
-		// dense segments the engine turns it off and runs the dataflow runner in Python.
+		// dense segments the engine turns it off and runs SegmentRunner in Python.
 		return map[string]string{"VXPU_STEP_GRAPH": "1", "VXPU_DATAFLOW": "1"}
 	}
 	return map[string]string{}

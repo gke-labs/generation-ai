@@ -21,7 +21,7 @@ hooks are installed for the call and removed after it.
 
 What it records:
 
-  segments    with the split decode (segments.py): each segment's time
+  segments    with SegmentRunner (segment_runner.py): each segment's time
               per decode step. On a GPU a CUDA event is recorded after
               every segment and read back in batches, so timing adds no
               synchronization; a segment's time is the GPU timeline
@@ -72,7 +72,7 @@ class Recorder:
         self._step = None
         self._t = None
 
-    # ---- segments (called by segments.Split while installed)
+    # ---- segments (called by segment_runner.SegmentRunner while installed)
 
     def begin_step(self):
         if self.cuda:

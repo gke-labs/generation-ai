@@ -83,7 +83,7 @@ COORDINATOR_SWITCHES = frozenset({
     "VXPU_FUSED_EXPERTS", "VXPU_DIRECT_HOST_OPS",
     "VXPU_EXPERT_MAILBOXES", "VXPU_REMOTE_NODES", "VXPU_DATAFLOW",
     "VXPU_STEP_GRAPH", "VXPU_LAYER_RANGE", "VXPU_REMOTE_RANGES",
-    "VXPU_DATAFLOW_PLACE", "VXPU_GPU_EXPERTS", "VXPU_GPU_EXPERTS_MOVES", "VXPU_GPU_EXPERTS_REQUEST_WEIGHT",
+    "VXPU_GPU_EXPERTS", "VXPU_GPU_EXPERTS_MOVES", "VXPU_GPU_EXPERTS_REQUEST_WEIGHT",
     "VXPU_BF16_WEIGHT_CACHE", "VXPU_BF16_CACHE_HEADROOM_GB", "VXPU_PLAN_TABLE",
 })
 
@@ -673,8 +673,8 @@ class Plan:
                   "on to them (rangeserver.py, #387)")
         on, src = env_flag("VXPU_DATAFLOW", False)
         self._set("dataflow", on, src, (True, False),
-                  "run the decode step as a dataflow graph: its segments as nodes, each fired when the inboxes "
-                  "its inputs are written into are full (dataflow.py, the reference runner; #372)")
+                  "build the step graph metadata (dataflow.Graph) for step-graph capture, step-graph description "
+                  "output, and layer-range slicing; steps execute through SegmentRunner/run_segment or CUDA graph replay")
         if self["layer_range"] is not None and not on:  # a range is a slice of the dataflow graph
             raise ConfigError("VXPU_LAYER_RANGE requires VXPU_DATAFLOW=1")
         if self["remote_ranges"] and not on:
@@ -702,21 +702,6 @@ class Plan:
         phase_on = raw_phase in ("1", "all", "true", "on", "yes") if raw_phase else False
         self._set("phase_trace", phase_on, phase_src if raw_phase else "default", (True, False),
                   "record in-graph device phase stamps at node start and end")
-        place, src = env_text("VXPU_DATAFLOW_PLACE", None)
-        if place:
-            try:
-                kinds = dict(item.split("=", 1) for item in place.split(","))
-            except ValueError:
-                raise ValueError(f"VXPU_DATAFLOW_PLACE={place!r}: expected kind=device[,kind=device...]") from None
-            unknown = set(kinds) - {"experts", "engram"}  # a dense node's weights are not moved, so it stays put
-            if unknown:
-                raise ValueError(f"VXPU_DATAFLOW_PLACE: kinds {sorted(unknown)} cannot be placed (experts, engram can)")
-            place = ",".join(f"{k}={v}" for k, v in sorted(kinds.items()))
-        if place and not self["dataflow"]:
-            place, src = None, "requires dataflow"
-        self._set("dataflow_placement", place, src, (),
-                  "where the dataflow graph's nodes run, by kind (e.g. experts=cpu,engram=cpu); unnamed kinds run "
-                  "where their resident tensors are")
         # the kernel table: the planner's choice of body per call site and the kernels' knobs
         text, src = env_text("VXPU_PLAN_TABLE", None)
         self.table = load_table(text) if text else None
