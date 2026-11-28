@@ -37,7 +37,7 @@ from concurrent import futures
 import grpc
 import torch
 
-from . import physplan, plan_pb2, segments, vxpu_pb2, vxpu_pb2_grpc
+from . import mtls, physplan, plan_pb2, segments, vxpu_pb2, vxpu_pb2_grpc
 from .engine import Engine, SamplingParams
 from .plan import ConfigError, Plan, probe_hardware
 
@@ -564,7 +564,7 @@ class ExecutorServicer(vxpu_pb2_grpc.ExecutorServicer):
             context.abort(grpc.StatusCode.INTERNAL, str(e))
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", default="[::]", help="host address to bind")
     parser.add_argument("--port", type=int, default=50051)
@@ -573,11 +573,20 @@ def main():
         default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--keep-alive", type=int, default=3600,
                         help="seconds to keep an idle model loaded")
+    parser.add_argument(
+        "--tls-dir",
+        default="",
+        help="directory containing ca.crt, tls.crt, and tls.key for coordinator mTLS; empty serves plaintext",
+    )
     args = parser.parse_args()
 
+    server_mtls: mtls.ServerMTLS | None = (
+        mtls.load_server_mtls(args.tls_dir) if args.tls_dir else None
+    )
     print(f"[vxpu] executor on {args.host}:{args.port} (device={args.device}, "
           f"keep-alive={args.keep_alive}s, "
-          f"threads={torch.get_num_threads()})",
+          f"threads={torch.get_num_threads()}, "
+          f"mtls={server_mtls is not None})",
           flush=True)
     options = [
         ("grpc.max_receive_message_length", MAX_MESSAGE_BYTES),
@@ -588,16 +597,22 @@ def main():
         ("grpc.keepalive_permit_without_calls", 1),
         ("grpc.http2.max_pings_without_data", 0),
     ]
+    interceptors = [server_mtls.interceptor] if server_mtls is not None else None
     server = grpc.server(
-        futures.ThreadPoolExecutor(max_workers=10), options=options)
+        futures.ThreadPoolExecutor(max_workers=10),
+        interceptors=interceptors,
+        options=options,
+    )
     vxpu_pb2_grpc.add_ExecutorServicer_to_server(
         ExecutorServicer(device=args.device,
                          keep_alive_s=args.keep_alive), server)
     bind_addr = f"{args.host}:{args.port}"
-    port = server.add_insecure_port(bind_addr)
+    port = mtls.bind_port(server, bind_addr, server_mtls)
     if port == 0:
         bind_addr = f"[::]:{args.port}"
-        server.add_insecure_port(bind_addr)
+        port = mtls.bind_port(server, bind_addr, server_mtls)
+    if port == 0:
+        raise RuntimeError(f"failed to bind executor server on {bind_addr}")
     server.start()
     server.wait_for_termination()
 

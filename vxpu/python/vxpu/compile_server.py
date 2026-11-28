@@ -36,7 +36,7 @@ import grpc
 from grpc_health.v1 import health, health_pb2, health_pb2_grpc
 import requests
 
-from . import compile_package, physplan, plan as plan_mod, plan_pb2, vxpu_pb2, vxpu_pb2_grpc
+from . import compile_package, mtls, physplan, plan as plan_mod, plan_pb2, vxpu_pb2, vxpu_pb2_grpc
 
 MAX_MESSAGE_BYTES: int = 128 * 1024 * 1024
 
@@ -164,6 +164,7 @@ def create_server(
     artifact_dir: str = "",
     artifact_ref: str = "",
     software_version: str = "",
+    server_mtls: mtls.ServerMTLS | None = None,
 ) -> grpc.Server:
     """Creates a configured gRPC server with the Compiler and Health services."""
     servicer = CompilerServicer(modelstore, artifact_dir, artifact_ref, software_version)
@@ -174,7 +175,12 @@ def create_server(
         ("grpc.keepalive_permit_without_calls", 1),
         ("grpc.http2.max_pings_without_data", 0),
     ]
-    server = grpc.server(futures.ThreadPoolExecutor(max_workers=max_workers), options=options)
+    interceptors = [server_mtls.interceptor] if server_mtls is not None else None
+    server = grpc.server(
+        futures.ThreadPoolExecutor(max_workers=max_workers),
+        interceptors=interceptors,
+        options=options,
+    )
     vxpu_pb2_grpc.add_CompilerServicer_to_server(servicer, server)
 
     health_servicer = health.HealthServicer()
@@ -192,23 +198,29 @@ def main() -> None:
     parser.add_argument("--artifact", required=True, help="path to staged artifact directory")
     parser.add_argument("--artifact-ref", required=True, help="store reference of the staged artifact")
     parser.add_argument("--software-version", required=True, help="executor software version reported by the agent")
+    parser.add_argument(
+        "--tls-dir",
+        default="",
+        help="directory containing ca.crt, tls.crt, and tls.key for coordinator mTLS; empty serves plaintext",
+    )
     args = parser.parse_args()
 
+    server_mtls: mtls.ServerMTLS | None = (
+        mtls.load_server_mtls(args.tls_dir) if args.tls_dir else None
+    )
     server = create_server(
         modelstore=args.modelstore,
         artifact_dir=args.artifact,
         artifact_ref=args.artifact_ref,
         software_version=args.software_version,
+        server_mtls=server_mtls,
     )
-    # Connections between coordinator and executor will be authenticated with
-    # mTLS under #662. For now, bind insecurely; server credentials will plug into
-    # server.add_secure_port(...) once #662 lands.
     bind_addr = f"{args.host}:{args.port}"
-    port = server.add_insecure_port(bind_addr)
+    port = mtls.bind_port(server, bind_addr, server_mtls)
     if port == 0:
         raise RuntimeError(f"failed to bind compiler server on {bind_addr}")
     server.start()
-    print(f"[vxpu] compiler serving on {bind_addr}", flush=True)
+    print(f"[vxpu] compiler serving on {bind_addr} (mtls={server_mtls is not None})", flush=True)
     server.wait_for_termination()
 
 
