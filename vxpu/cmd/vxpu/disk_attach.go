@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"k8s.io/klog/v2"
 
@@ -120,14 +121,22 @@ func cmdDiskDetach(ctx context.Context, args []string) error {
 
 // dialAgent connects to a machine's agent using mTLS when tlsDir is set; done closes the connection.
 func dialAgent(ctx context.Context, addr, tlsDir string) (pb.AgentClient, func(), error) {
-	log := klog.FromContext(ctx)
-	creds := insecure.NewCredentials()
+	var creds credentials.TransportCredentials
 	if tlsDir != "" {
 		var err error
 		creds, err = mtls.LoadCoordinatorClientCredentials(ctx, tlsDir)
 		if err != nil {
 			return nil, nil, fmt.Errorf("loading agent mTLS credentials: %w", err)
 		}
+	}
+	return dialAgentWithCredentials(ctx, addr, creds)
+}
+
+// dialAgentWithCredentials connects to a machine's agent using creds, or plaintext when creds is nil.
+func dialAgentWithCredentials(ctx context.Context, addr string, creds credentials.TransportCredentials) (pb.AgentClient, func(), error) {
+	log := klog.FromContext(ctx)
+	if creds == nil {
+		creds = insecure.NewCredentials()
 	}
 	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(creds))
 	if err != nil {

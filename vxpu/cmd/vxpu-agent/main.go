@@ -107,6 +107,7 @@ func run(ctx context.Context, opts agentOptions) error {
 	srv := agent.NewServer(opts.mountRoot, opts.workRoot, store)
 	srv.Host = opts.host
 	srv.SoftwareVersion = version
+	srv.TLSDir = opts.tlsDir
 	srv.Start()
 	defer srv.Stop()
 	pb.RegisterAgentServer(s, srv)

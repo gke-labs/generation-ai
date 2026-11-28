@@ -795,20 +795,35 @@ standard `crypto/tls` and `crypto/x509` packages:
   missing, unreadable, expired, or invalid credentials, `vxpu-agent` fails
   startup without binding its listening port. The agent logs every refused
   handshake through `klog` with the peer address, presented URI SAN (or
-  `none`), and refusal reason, and never logs key material.
+  `none`), and refusal reason, and never logs key material. When configured,
+  `vxpu-agent` also passes `--tls-dir <dir>` to every serving child process
+  (`executor` and `compiler`).
+- Passing `--tls-dir <dir>` to `vxpu.server` or `vxpu.compile_server` loads
+  `ca.crt`, `tls.crt`, and `tls.key` through the shared Python helper
+  (`vxpu/python/vxpu/mtls.py`). The helper validates the certificate and key
+  pair on startup, verifies that `tls.crt` carries one agent SPIFFE URI SAN,
+  and derives the expected coordinator identity
+  `spiffe://<trust-domain>/ns/<ns>/sa/vxpu-router`. Both servers bind gRPC with
+  `grpc.ssl_server_credentials(..., require_client_auth=True)` and attach a
+  server interceptor that requires TLS 1.3 and verifies that the caller's
+  `peer_uri` equals the exact coordinator SPIFFE URI SAN before any RPC handler
+  runs. The interceptor logs refused calls to stderr with peer address and
+  presented identity and never logs key material.
 - Passing `--tls-dir <dir>` to `vxpu-router`, `vxpu disk attach`,
-  `vxpu disk detach`, or `vxpu plan packages --build` configures the agent gRPC
-  client with coordinator mTLS. Because SPIFFE certificates carry only a URI
-  SAN and no DNS or IP SANs, the client verifies the server certificate chain
+  `vxpu disk detach`, or `vxpu plan packages --build` configures coordinator
+  mTLS for the agent, executor, and compiler gRPC clients (`pkg/router` and
+  `pkg/kernelplan.CompilerClient`). Because SPIFFE certificates carry only a URI
+  SAN and no DNS or IP SANs, each client verifies the server certificate chain
   against `ca.crt` with `ServerAuth` extended key usage in `VerifyConnection`
   and accepts only `spiffe://<trust-domain>/ns/<ns>/sa/vxpu-agent` or
   `spiffe://<trust-domain>/ns/<ns>/vm/<name>` in its own trust domain and
   namespace.
-- When `--tls-dir` is omitted, `vxpu-agent`, `vxpu-router`, and `vxpu` keep
-  plaintext gRPC for local single-machine `--agent` workflows and unit tests.
+- When `--tls-dir` is omitted, `vxpu-agent`, `vxpu.server`,
+  `vxpu.compile_server`, `vxpu-router`, and `vxpu` keep plaintext gRPC for
+  local single-machine workflows and unit tests.
 
-In Kubernetes, cluster manifests wire mTLS between `vxpu-router` and
-`vxpu-agent`:
+In Kubernetes, cluster manifests wire mTLS across `vxpu-router`, `vxpu-agent`,
+and the Python serving children (`executor` and `compiler`):
 - Operators run the `vxpu-pki-init` Job (`k8s/pki-init.yaml`) before starting
   the router and executor pods so ConfigMap `vxpu-ca-bundle` and Secrets
   `vxpu-coordinator-tls` and `vxpu-agent-tls` exist in the workload namespace.
@@ -824,7 +839,9 @@ In Kubernetes, cluster manifests wire mTLS between `vxpu-router` and
   read-only into each executor Pod as a projected volume containing `ca.crt`
   from ConfigMap `vxpu-ca-bundle` and `tls.crt` and `tls.key` (mode `0400`)
   from Secret `vxpu-agent-tls`, and starts `vxpu-agent` with
-  `--tls-dir=/var/run/vxpu/tls`.
+  `--tls-dir=/var/run/vxpu/tls`. `vxpu-agent` forwards that `--tls-dir` flag to
+  its `executor` and `compiler` child processes, and `vxpu-router` dials both
+  the agent and executor ports with coordinator mTLS.
 
 Known limits and work not done yet:
 - One shared leaf certificate (`vxpu-agent-tls`) serves every executor pod
@@ -832,8 +849,8 @@ Known limits and work not done yet:
   impersonate another pod agent.
 - Certificate renewal currently deletes the leaf Secret (or lets it expire),
   re-runs `vxpu-pki-init`, and restarts affected pods.
-- Python serving children (`executor`, `compiler`) and VM certificate delivery
-  (`vxpu/dev/vm/`) remain unauthenticated until Moves 4 and 5 wire them.
+- VM certificate delivery (`vxpu/dev/vm/`) remains unauthenticated until Move 5
+  wires it.
 
 ## 3. Where weights live
 

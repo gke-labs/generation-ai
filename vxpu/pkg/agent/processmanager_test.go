@@ -1770,3 +1770,67 @@ func TestStartProcess_SoftwareVersion(t *testing.T) {
 		t.Errorf("child args output = %q, want '--software-version abc123def456'", out)
 	}
 }
+
+func TestStartProcess_TLSDir(t *testing.T) {
+	ctx := t.Context()
+
+	waitOutput := func(srv *Server, id string) string {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			st, err := srv.GetProcess(ctx, &pb.GetProcessRequest{Id: id})
+			if err != nil {
+				t.Fatalf("GetProcess(%s): %v", id, err)
+			}
+			if st.GetStatus().GetState() != "running" {
+				return st.GetStatus().GetOutput()
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for process %s", id)
+		return ""
+	}
+
+	// Serving process receives --tls-dir when TLSDir is configured; non-serving process does not.
+	withTLS := NewServer("", t.TempDir(), nil)
+	defer withTLS.Stop()
+	withTLS.Host = "127.0.0.1"
+	withTLS.TLSDir = "/var/run/vxpu/tls"
+	withTLS.Processes = map[string]ProcessConfig{
+		"serving":    {Binary: "sh", Args: []string{"-c", "echo \"$@\"", "--"}, Serves: true},
+		"nonserving": {Binary: "sh", Args: []string{"-c", "echo \"$@\"", "--"}, Serves: false},
+		"bad":        {Binary: "sh", Args: []string{"--tls-dir", "/other"}, Serves: true},
+	}
+
+	if _, err := withTLS.StartProcess(ctx, &pb.StartProcessRequest{Id: "s1", Process: "serving"}); err != nil {
+		t.Fatalf("StartProcess(serving): %v", err)
+	}
+	if out := waitOutput(withTLS, "s1"); !strings.Contains(out, "--tls-dir /var/run/vxpu/tls") {
+		t.Errorf("serving child args = %q, want '--tls-dir /var/run/vxpu/tls'", out)
+	}
+
+	if _, err := withTLS.StartProcess(ctx, &pb.StartProcessRequest{Id: "ns1", Process: "nonserving"}); err != nil {
+		t.Fatalf("StartProcess(nonserving): %v", err)
+	}
+	if out := waitOutput(withTLS, "ns1"); strings.Contains(out, "--tls-dir") {
+		t.Errorf("non-serving child args = %q, want no --tls-dir", out)
+	}
+
+	if _, err := withTLS.StartProcess(ctx, &pb.StartProcessRequest{Id: "bad1", Process: "bad"}); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("StartProcess(bad) code = %v, want %v (err: %v)", status.Code(err), codes.InvalidArgument, err)
+	}
+
+	// Serving process omits --tls-dir when TLSDir is empty.
+	plain := NewServer("", t.TempDir(), nil)
+	defer plain.Stop()
+	plain.Host = "127.0.0.1"
+	plain.Processes = map[string]ProcessConfig{
+		"serving": {Binary: "sh", Args: []string{"-c", "echo \"$@\"", "--"}, Serves: true},
+	}
+	if _, err := plain.StartProcess(ctx, &pb.StartProcessRequest{Id: "s2", Process: "serving"}); err != nil {
+		t.Fatalf("StartProcess(serving plain): %v", err)
+	}
+	if out := waitOutput(plain, "s2"); strings.Contains(out, "--tls-dir") {
+		t.Errorf("plain serving child args = %q, want no --tls-dir", out)
+	}
+}

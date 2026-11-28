@@ -21,16 +21,23 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
+	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/status"
 
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/mtls"
@@ -410,9 +417,329 @@ func testAgentMTLS(t *testing.T, podName, coordTLSDir string) {
 		t.Fatalf("reading executor pod logs: %v (%s)", err, podLogs)
 	}
 	logsStr := string(podLogs)
-	for _, want := range []string{"mtls=true", "Loaded agent mTLS credentials", "Refused agent mTLS connection", "client didn't provide a certificate"} {
+	for _, want := range []string{"Loaded agent mTLS credentials", "Refused agent mTLS connection", "client didn't provide a certificate"} {
 		if !strings.Contains(logsStr, want) {
 			t.Errorf("executor pod %s logs missing %q:\n%s", podName, want, logsStr)
 		}
+	}
+}
+
+// mintAgentIdentityClientCreds mints a CA-signed ClientAuth certificate carrying
+// the agent SPIFFE identity (not the coordinator identity) so tests can prove
+// that Python serving children reject wrong-identity callers in the interceptor.
+func mintAgentIdentityClientCreds(t *testing.T) credentials.TransportCredentials {
+	t.Helper()
+	caData := getSecretData(t, pki.DefaultCANamespace, pki.CASecretName)
+	ca, err := pki.ParseKeyPair(caData["ca.crt"], caData["ca.key"])
+	if err != nil {
+		t.Fatalf("parsing cluster CA key pair: %v", err)
+	}
+	wrongLeaf, err := pki.MintLeaf(
+		ca,
+		pki.AgentSPIFFEID(pki.DefaultTrustDomain, pki.DefaultWorkloadNamespace),
+		x509.ExtKeyUsageClientAuth,
+		time.Hour,
+	)
+	if err != nil {
+		t.Fatalf("minting wrong-identity ClientAuth leaf: %v", err)
+	}
+	pair, err := tls.X509KeyPair(wrongLeaf.CertPEM, wrongLeaf.KeyPEM)
+	if err != nil {
+		t.Fatalf("loading wrong-identity X509KeyPair: %v", err)
+	}
+	return credentials.NewTLS(&tls.Config{
+		MinVersion:         tls.VersionTLS13,
+		Certificates:       []tls.Certificate{pair},
+		InsecureSkipVerify: true,
+	})
+}
+
+const podTCPBridgeScript = `import os, socket, sys, threading
+s = socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=10)
+os.write(1, b"\x00")
+def pump_in():
+    try:
+        while data := os.read(0, 65536):
+            s.sendall(data)
+    except OSError:
+        pass
+    try:
+        s.shutdown(socket.SHUT_WR)
+    except OSError:
+        pass
+threading.Thread(target=pump_in, daemon=True).start()
+try:
+    while data := s.recv(65536):
+        mv = memoryview(data)
+        while mv:
+            n = os.write(1, mv)
+            mv = mv[n:]
+except OSError:
+    pass
+s.close()
+`
+
+type execAddr string
+
+func (a execAddr) Network() string { return "kubectl-exec" }
+func (a execAddr) String() string  { return string(a) }
+
+// execConn adapts a kubectl exec -i TCP tunnel to net.Conn so Go gRPC clients
+// can dial pod-IP-bound serving children (which bind POD_IP rather than
+// loopback and therefore cannot be reached via kubectl port-forward).
+type execConn struct {
+	cmd    *exec.Cmd
+	stdin  io.WriteCloser
+	stdout io.ReadCloser
+	addr   execAddr
+	once   sync.Once
+}
+
+func (c *execConn) Read(b []byte) (int, error)       { return c.stdout.Read(b) }
+func (c *execConn) Write(b []byte) (int, error)      { return c.stdin.Write(b) }
+func (c *execConn) LocalAddr() net.Addr              { return execAddr("local") }
+func (c *execConn) RemoteAddr() net.Addr             { return c.addr }
+func (c *execConn) SetDeadline(time.Time) error      { return nil }
+func (c *execConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *execConn) SetWriteDeadline(time.Time) error { return nil }
+
+func (c *execConn) Close() error {
+	c.once.Do(func() {
+		_ = c.stdin.Close()
+		_ = c.stdout.Close()
+		if c.cmd.Process != nil {
+			_ = c.cmd.Process.Kill()
+		}
+		_ = c.cmd.Wait()
+	})
+	return nil
+}
+
+// dialPodEndpoint opens a gRPC client connection to endpoint (host:port, such
+// as POD_IP:port) inside podName over a binary-clean kubectl exec TCP tunnel.
+func dialPodEndpoint(podName, endpoint string, creds credentials.TransportCredentials) (*grpc.ClientConn, error) {
+	host, port, err := net.SplitHostPort(endpoint)
+	if err != nil {
+		return nil, fmt.Errorf("parsing endpoint %q: %w", endpoint, err)
+	}
+	dialer := func(ctx context.Context, _ string) (net.Conn, error) {
+		cmd := exec.Command("kubectl", "exec", "-i", podName, "--", "python3", "-u", "-c", podTCPBridgeScript, host, port)
+		stdin, err := cmd.StdinPipe()
+		if err != nil {
+			return nil, err
+		}
+		stdout, err := cmd.StdoutPipe()
+		if err != nil {
+			_ = stdin.Close()
+			return nil, err
+		}
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		if err := cmd.Start(); err != nil {
+			return nil, err
+		}
+		conn := &execConn{cmd: cmd, stdin: stdin, stdout: stdout, addr: execAddr(endpoint)}
+
+		// Wait for the 1-byte sentinel written after socket.create_connection succeeds.
+		readyCh := make(chan error, 1)
+		go func() {
+			var b [1]byte
+			_, readErr := io.ReadFull(stdout, b[:])
+			readyCh <- readErr
+		}()
+		select {
+		case readErr := <-readyCh:
+			if readErr != nil {
+				_ = conn.Close()
+				return nil, fmt.Errorf("connecting to %s in pod %s: %w (stderr: %s)", endpoint, podName, readErr, strings.TrimSpace(stderr.String()))
+			}
+			return conn, nil
+		case <-ctx.Done():
+			_ = conn.Close()
+			return nil, ctx.Err()
+		}
+	}
+	return grpc.NewClient(
+		"passthrough:///"+endpoint,
+		grpc.WithTransportCredentials(creds),
+		grpc.WithContextDialer(dialer),
+	)
+}
+
+// testExecutorMTLS verifies that the running vxpu.server child process inside
+// podName accepts coordinator mTLS and rejects plaintext, client-certless TLS,
+// and CA-signed wrong-identity (agent-identity) callers.
+func testExecutorMTLS(t *testing.T, podName, coordTLSDir string) {
+	t.Helper()
+	coordCreds, err := mtls.LoadCoordinatorClientCredentials(t.Context(), coordTLSDir)
+	if err != nil {
+		t.Fatalf("LoadCoordinatorClientCredentials: %v", err)
+	}
+
+	agentAddr, stopAgent := startPortForward(t, "default", "pod/"+podName, 50052)
+	agentConn, err := grpc.NewClient(agentAddr, grpc.WithTransportCredentials(coordCreds))
+	if err != nil {
+		stopAgent()
+		t.Fatalf("dialing agent on %s: %v", podName, err)
+	}
+	listCtx, listCancel := context.WithTimeout(t.Context(), 10*time.Second)
+	listResp, err := pb.NewAgentClient(agentConn).ListProcesses(listCtx, &pb.ListProcessesRequest{})
+	listCancel()
+	_ = agentConn.Close()
+	stopAgent()
+	if err != nil {
+		t.Fatalf("ListProcesses on %s: %v", podName, err)
+	}
+
+	var execEndpoint string
+	for _, p := range listResp.GetProcesses() {
+		if p.GetProcess() == "executor" && p.GetState() == "running" && p.GetEndpoint() != "" {
+			execEndpoint = p.GetEndpoint()
+			break
+		}
+	}
+	if execEndpoint == "" {
+		t.Fatalf("no running executor process with endpoint found on %s: %+v", podName, listResp.GetProcesses())
+	}
+
+	callDescribe := func(creds credentials.TransportCredentials) error {
+		conn, err := dialPodEndpoint(podName, execEndpoint, creds)
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		_, err = pb.NewExecutorClient(conn).Describe(ctx, &pb.DescribeRequest{})
+		return err
+	}
+
+	// Coordinator cert succeeds.
+	if err := callDescribe(coordCreds); err != nil {
+		t.Fatalf("coordinator mTLS Describe on executor %s (%s) failed: %v", podName, execEndpoint, err)
+	}
+
+	// Plaintext is rejected.
+	if err := callDescribe(insecure.NewCredentials()); err == nil {
+		t.Fatalf("plaintext Describe on executor %s (%s) succeeded; want refusal", podName, execEndpoint)
+	}
+
+	// TLS without client cert is rejected.
+	noCertCreds := credentials.NewTLS(&tls.Config{
+		MinVersion:         tls.VersionTLS13,
+		InsecureSkipVerify: true,
+	})
+	if err := callDescribe(noCertCreds); err == nil {
+		t.Fatalf("client-certless TLS Describe on executor %s (%s) succeeded; want refusal", podName, execEndpoint)
+	}
+
+	// CA-signed wrong-identity (agent-identity) ClientAuth cert is rejected by the Python interceptor.
+	wrongErr := callDescribe(mintAgentIdentityClientCreds(t))
+	if status.Code(wrongErr) != codes.PermissionDenied {
+		t.Fatalf("wrong-identity Describe on executor %s (%s) err = %v (code %v), want PermissionDenied", podName, execEndpoint, wrongErr, status.Code(wrongErr))
+	}
+}
+
+// testCompilerMTLS starts a compiler child process on podName via vxpu-agent
+// and verifies its gRPC port accepts coordinator mTLS and rejects plaintext,
+// client-certless TLS, and CA-signed wrong-identity (agent-identity) callers.
+func testCompilerMTLS(t *testing.T, podName, coordTLSDir, artifactRef string) {
+	t.Helper()
+	coordCreds, err := mtls.LoadCoordinatorClientCredentials(t.Context(), coordTLSDir)
+	if err != nil {
+		t.Fatalf("LoadCoordinatorClientCredentials: %v", err)
+	}
+
+	agentAddr, stopAgent := startPortForward(t, "default", "pod/"+podName, 50052)
+	defer stopAgent()
+	agentConn, err := grpc.NewClient(agentAddr, grpc.WithTransportCredentials(coordCreds))
+	if err != nil {
+		t.Fatalf("dialing agent on %s: %v", podName, err)
+	}
+	defer agentConn.Close()
+	agentClient := pb.NewAgentClient(agentConn)
+
+	procID := "compiler-mtls-e2e"
+	startCtx, startCancel := context.WithTimeout(t.Context(), 30*time.Second)
+	_, err = agentClient.StartProcess(startCtx, &pb.StartProcessRequest{
+		Id:       procID,
+		Process:  "compiler",
+		Artifact: artifactRef,
+	})
+	startCancel()
+	if err != nil {
+		t.Fatalf("StartProcess(compiler) on %s failed: %v", podName, err)
+	}
+	defer func() {
+		stopCtx, stopCancel := context.WithTimeout(context.WithoutCancel(t.Context()), 10*time.Second)
+		defer stopCancel()
+		_, _ = agentClient.StopProcess(stopCtx, &pb.StopProcessRequest{Id: procID})
+	}()
+
+	getCtx, getCancel := context.WithTimeout(t.Context(), 10*time.Second)
+	stResp, err := agentClient.GetProcess(getCtx, &pb.GetProcessRequest{Id: procID})
+	getCancel()
+	if err != nil {
+		t.Fatalf("GetProcess(%s) on %s failed: %v", procID, podName, err)
+	}
+	compEndpoint := stResp.GetStatus().GetEndpoint()
+	if compEndpoint == "" {
+		t.Fatalf("compiler process %s published empty endpoint: %+v", procID, stResp.GetStatus())
+	}
+
+	callHealth := func(creds credentials.TransportCredentials) error {
+		conn, err := dialPodEndpoint(podName, compEndpoint, creds)
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		resp, err := grpc_health_v1.NewHealthClient(conn).Check(ctx, &grpc_health_v1.HealthCheckRequest{})
+		if err != nil {
+			return err
+		}
+		if resp.GetStatus() != grpc_health_v1.HealthCheckResponse_SERVING {
+			return fmt.Errorf("unexpected health status %v", resp.GetStatus())
+		}
+		return nil
+	}
+
+	// Wait for the compiler server to serve Health.Check over coordinator mTLS.
+	var ready bool
+	var lastErr error
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		if lastErr = callHealth(coordCreds); lastErr == nil {
+			ready = true
+			break
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	if !ready {
+		stCtx, stCancel := context.WithTimeout(t.Context(), 5*time.Second)
+		st, _ := agentClient.GetProcess(stCtx, &pb.GetProcessRequest{Id: procID})
+		stCancel()
+		t.Fatalf("compiler on %s (%s) never became SERVING over coordinator mTLS (lastErr=%v, status=%+v)", podName, compEndpoint, lastErr, st.GetStatus())
+	}
+
+	// Plaintext is rejected.
+	if err := callHealth(insecure.NewCredentials()); err == nil {
+		t.Fatalf("plaintext Health.Check on compiler %s (%s) succeeded; want refusal", podName, compEndpoint)
+	}
+
+	// TLS without client cert is rejected.
+	noCertCreds := credentials.NewTLS(&tls.Config{
+		MinVersion:         tls.VersionTLS13,
+		InsecureSkipVerify: true,
+	})
+	if err := callHealth(noCertCreds); err == nil {
+		t.Fatalf("client-certless TLS Health.Check on compiler %s (%s) succeeded; want refusal", podName, compEndpoint)
+	}
+
+	// CA-signed wrong-identity (agent-identity) ClientAuth cert is rejected by the Python interceptor.
+	wrongErr := callHealth(mintAgentIdentityClientCreds(t))
+	if status.Code(wrongErr) != codes.PermissionDenied {
+		t.Fatalf("wrong-identity Health.Check on compiler %s (%s) err = %v (code %v), want PermissionDenied", podName, compEndpoint, wrongErr, status.Code(wrongErr))
 	}
 }

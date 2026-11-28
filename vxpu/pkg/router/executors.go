@@ -24,6 +24,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"k8s.io/klog/v2"
@@ -301,14 +302,18 @@ const executorServiceConfig = `{
 	}]
 }`
 
-// dialExecutor connects to the executor at addr, with room for an
-// artifact's graphs in one message. It configures retries for methods that are
-// safe to repeat if an executor restarts.
-func dialExecutor(addr string) (*grpc.ClientConn, error) {
+// dialExecutor connects to the executor at addr using creds (or plaintext when
+// creds is nil), with room for an artifact's graphs in one message. It
+// configures retries for methods that are safe to repeat if an executor
+// restarts.
+func dialExecutor(addr string, creds credentials.TransportCredentials) (*grpc.ClientConn, error) {
+	if creds == nil {
+		creds = insecure.NewCredentials()
+	}
 	maxMsgSize := 128 * 1024 * 1024
 	return grpc.NewClient(
 		addr,
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithTransportCredentials(creds),
 		grpc.WithDefaultCallOptions(
 			grpc.MaxCallRecvMsgSize(maxMsgSize),
 			grpc.MaxCallSendMsgSize(maxMsgSize),

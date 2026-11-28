@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health/grpc_health_v1"
 	"k8s.io/klog/v2"
@@ -34,10 +35,13 @@ import (
 	"github.com/gke-labs/generation-ai/vxpu/pkg/collections"
 )
 
-// dialCompiler connects to the compiler endpoint.
-// Connections will be authenticated with mTLS under #662; credentials plug in here.
-func dialCompiler(endpoint string) (*grpc.ClientConn, pb.CompilerClient, error) {
-	conn, err := grpc.NewClient(endpoint, grpc.WithTransportCredentials(insecure.NewCredentials()))
+// dialCompiler connects to the compiler endpoint using creds, or plaintext when
+// creds is nil.
+func dialCompiler(endpoint string, creds credentials.TransportCredentials) (*grpc.ClientConn, pb.CompilerClient, error) {
+	if creds == nil {
+		creds = insecure.NewCredentials()
+	}
+	conn, err := grpc.NewClient(endpoint, grpc.WithTransportCredentials(creds))
 	if err != nil {
 		return nil, nil, fmt.Errorf("dialing compiler on %s: %w", endpoint, err)
 	}
@@ -52,6 +56,9 @@ type CompilerClient struct {
 
 	// store records compilation outcomes and clears successes.
 	store PackageStore
+
+	// creds holds gRPC transport credentials for dialing the compiler endpoint, or nil for plaintext.
+	creds credentials.TransportCredentials
 
 	// dedup deduplicates concurrent requests for the same compilation inputs.
 	dedup *collections.Deduplicator[string, *planpb.PackageReport]
@@ -70,6 +77,12 @@ func NewCompilerClient(agent pb.AgentClient, store PackageStore) *CompilerClient
 		store: store,
 		dedup: collections.NewDeduplicator[string, *planpb.PackageReport](),
 	}
+}
+
+// UseCredentials sets the gRPC transport credentials used when dialing the
+// compiler endpoint. When creds is nil, CompilerClient dials over plaintext.
+func (c *CompilerClient) UseCredentials(creds credentials.TransportCredentials) {
+	c.creds = creds
 }
 
 // Compile compiles requested packages for an artifact under a plan by asking the agent
@@ -153,7 +166,7 @@ func (c *CompilerClient) compileDirect(ctx context.Context, model string, req *p
 	}
 
 	// 4. Connect to published endpoint.
-	conn, compClient, err := dialCompiler(endpoint)
+	conn, compClient, err := dialCompiler(endpoint, c.creds)
 	if err != nil {
 		return nil, cleanupErr, fmt.Errorf("dialing compiler on %s: %w", endpoint, err)
 	}
