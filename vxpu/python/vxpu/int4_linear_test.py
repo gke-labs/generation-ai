@@ -130,7 +130,7 @@ class Int4LinearKernelTest(unittest.TestCase):
         names = [im.name for im in impls]
         self.assertIn("reference", names)
         self.assertIn("gpu_triton", names)
-        self.assertGreater(names.index("gpu_triton"), names.index("reference"))
+        self.assertLess(names.index("gpu_triton"), names.index("reference"))
 
         ref_impl = next(im for im in impls if im.name == "reference")
         self.assertTrue(ref_impl.reference)
@@ -142,6 +142,7 @@ class Int4LinearKernelTest(unittest.TestCase):
         self.assertEqual(triton_impl.numerics, "rounding")
         self.assertEqual(triton_impl.devices, ("cuda",))
         self.assertEqual(triton_impl.kind, plan_pb2.SITE_KIND_DENSE_GEMV)
+        self.assertTrue(triton_impl.lowerable)
         self.assertIsNotNone(triton_impl.condition)
         assert triton_impl.condition is not None
         self.assertEqual(triton_impl.condition.max_rows, INT4_GEMV_MAX_ROWS)

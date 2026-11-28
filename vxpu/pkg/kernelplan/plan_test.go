@@ -15,6 +15,7 @@
 package kernelplan
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"os"
@@ -1613,5 +1614,134 @@ func TestAttachPlan_BodyAndBodyReason(t *testing.T) {
 	}
 	if cs.BodyReason == nil || *cs.BodyReason != reason {
 		t.Errorf("cs.BodyReason = %v, want %q", cs.BodyReason, reason)
+	}
+}
+
+func TestPlanArtifact_Int4LinearAndMoeSelectsGpuTriton(t *testing.T) {
+	manifestBytes := []byte(`{"tensors": {}}`)
+	bindingBytes := []byte(`{"bound": {}, "stacked": {}}`)
+
+	modelJSON := `{
+		"schema_version": {"major": 8, "minor": 20},
+		"graph_module": {
+			"graph": {
+				"tensor_values": {
+					"x_lin": {"sizes": [{"as_int": 1}, {"as_int": 1}, {"as_int": 2048}]},
+					"sc_lin": {"sizes": [{"as_int": 16}, {"as_int": 2048}]},
+					"x_moe": {"sizes": [{"as_int": 1}, {"as_int": 2048}]},
+					"ids_moe": {"sizes": [{"as_int": 1}, {"as_int": 8}]},
+					"sc_moe": {"sizes": [{"as_int": 128}, {"as_int": 16}, {"as_int": 768}]}
+				},
+				"nodes": [
+					{
+						"name": "int4_linear",
+						"target": "torch.ops.vxpu.int4_linear.default",
+						"inputs": [
+							{"name": "x", "arg": {"as_tensor": {"name": "x_lin"}}},
+							{"name": "scales", "arg": {"as_tensor": {"name": "sc_lin"}}}
+						],
+						"outputs": [{"as_tensor": {"name": "int4_linear"}}],
+						"metadata": {"nn_module_stack": "L['self'].model.layers[0].self_attn.q_proj,model.layers.0.self_attn.q_proj"}
+					},
+					{
+						"name": "int4_moe",
+						"target": "torch.ops.vxpu.int4_moe.default",
+						"inputs": [
+							{"name": "x", "arg": {"as_tensor": {"name": "x_moe"}}},
+							{"name": "topk_ids", "arg": {"as_tensor": {"name": "ids_moe"}}},
+							{"name": "gate_scales", "arg": {"as_tensor": {"name": "sc_moe"}}}
+						],
+						"outputs": [{"as_tensor": {"name": "int4_moe"}}],
+						"metadata": {"nn_module_stack": "L['self'].model.layers[0].mlp.experts,model.layers.0.mlp.experts"}
+					}
+				]
+			},
+			"signature": {
+				"input_specs": [
+					{"user_input": {"arg": {"as_tensor": {"name": "x_lin"}}}},
+					{"parameter": {"arg": {"name": "sc_lin"}, "parameter_name": "model.layers.0.self_attn.q_proj.scales"}},
+					{"user_input": {"arg": {"as_tensor": {"name": "x_moe"}}}},
+					{"user_input": {"arg": {"as_tensor": {"name": "ids_moe"}}}},
+					{"parameter": {"arg": {"name": "sc_moe"}, "parameter_name": "model.layers.0.mlp.experts.gate_scales"}}
+				],
+				"output_specs": [
+					{"user_output": {"arg": {"as_tensor": {"name": "int4_linear"}}}},
+					{"user_output": {"arg": {"as_tensor": {"name": "int4_moe"}}}}
+				]
+			}
+		}
+	}`
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for name, content := range map[string]string{
+		"archive_format":    ExpectedArchiveFormat,
+		"archive_version":   ExpectedArchiveVersion,
+		"models/model.json": modelJSON,
+	} {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatalf("zip create %s: %v", name, err)
+		}
+		if _, err := w.Write([]byte(content)); err != nil {
+			t.Fatalf("zip write %s: %v", name, err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("zip close: %v", err)
+	}
+
+	plan, err := PlanArtifact(t.Context(), EmitOptions{
+		ManifestBytes: manifestBytes,
+		BindingBytes:  bindingBytes,
+		DecodeGraph:   buf.Bytes(),
+		MachineKind:   "gpu:nvidia l4",
+		TreeCommit:    testTreeCommit,
+		Goal:          planpb.PlanGoal_PLAN_GOAL_SPEED,
+	})
+	if err != nil {
+		t.Fatalf("PlanArtifact speed L4 failed: %v", err)
+	}
+
+	if plan.Goal != planpb.PlanGoal_PLAN_GOAL_SPEED {
+		t.Errorf("plan.Goal = %v, want PLAN_GOAL_SPEED", plan.Goal)
+	}
+	if len(plan.Segments) != 1 || plan.Segments[0].Run != planpb.SegmentRun_SEGMENT_RUN_CAPTURED {
+		t.Fatalf("plan.Segments = %v, want 1 SEGMENT_RUN_CAPTURED segment", plan.Segments)
+	}
+	if plan.Segments[0].PackageKey == "" {
+		t.Error("expected non-empty PackageKey on captured segment")
+	}
+
+	byID := make(map[string]*planpb.PlanSite, len(plan.Sites))
+	for _, s := range plan.Sites {
+		byID[s.Id] = s
+	}
+	for _, id := range []string{"int4_linear", "int4_moe"} {
+		ps, ok := byID[id]
+		if !ok {
+			t.Fatalf("missing PlanSite %q", id)
+		}
+		if ps.Body != "gpu_triton" {
+			t.Errorf("site %q body = %q, want gpu_triton", id, ps.Body)
+		}
+	}
+
+	// RowCounts exceeding max_rows=8 must fall back to reference.
+	prefillPlan, err := PlanArtifact(t.Context(), EmitOptions{
+		ManifestBytes: manifestBytes,
+		BindingBytes:  bindingBytes,
+		DecodeGraph:   buf.Bytes(),
+		MachineKind:   "gpu:nvidia l4",
+		TreeCommit:    testTreeCommit,
+		Goal:          planpb.PlanGoal_PLAN_GOAL_SPEED,
+		RowCounts:     []int{16},
+	})
+	if err != nil {
+		t.Fatalf("PlanArtifact rows=16 failed: %v", err)
+	}
+	for _, s := range prefillPlan.Sites {
+		if (s.Id == "int4_linear" || s.Id == "int4_moe") && s.Body != "reference" {
+			t.Errorf("rows=16 site %q body = %q, want reference", s.Id, s.Body)
+		}
 	}
 }
