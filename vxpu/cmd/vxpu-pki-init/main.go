@@ -16,7 +16,9 @@
 // coordinator and agent SPIFFE certificates. By default it runs as a
 // Kubernetes Job that reconciles Secrets and ConfigMaps. With --out-dir, it
 // writes the certificates to a local directory for a single machine with no
-// cluster.
+// cluster. With --vm, it mints a per-VM agent leaf certificate from an existing
+// CA and writes ca.crt, tls.crt, and tls.key (mode 0600) to --out-dir or as a
+// tar archive on stdout with --out-tar.
 package main
 
 import (
@@ -25,6 +27,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 
 	"k8s.io/client-go/kubernetes"
@@ -37,7 +40,7 @@ import (
 
 func main() {
 	ctx := context.Background()
-	if err := run(ctx, os.Args[1:]); err != nil {
+	if err := run(ctx, os.Args[1:], os.Stdout); err != nil {
 		klog.FromContext(ctx).Error(err, "vxpu-pki-init failed")
 		klog.Flush()
 		os.Exit(1)
@@ -45,7 +48,7 @@ func main() {
 	klog.Flush()
 }
 
-func run(ctx context.Context, args []string) error {
+func run(ctx context.Context, args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("vxpu-pki-init", flag.ContinueOnError)
 	klog.InitFlags(fs)
 
@@ -55,7 +58,10 @@ func run(ctx context.Context, args []string) error {
 	fs.StringVar(&opts.TrustDomain, "trust-domain", pki.DefaultTrustDomain, "SPIFFE trust domain for leaf certificates")
 	fs.DurationVar(&opts.CATTL, "ca-ttl", pki.DefaultCATTL, "lifetime of a newly minted CA certificate")
 	fs.DurationVar(&opts.LeafTTL, "leaf-ttl", pki.DefaultLeafTTL, "lifetime of newly minted leaf certificates")
-	outDir := fs.String("out-dir", "", "write CA, coordinator, and agent files to this directory instead of Kubernetes")
+	outDir := fs.String("out-dir", "", "write certificates to this local directory (CA, coordinator, and agent without --vm; VM bundle with --vm)")
+	outTar := fs.Bool("out-tar", false, "write a per-VM certificate bundle (ca.crt, tls.crt, tls.key) as a tar stream to stdout (requires --vm)")
+	vmName := fs.String("vm", "", "mint a per-VM agent leaf certificate for this VM name from an existing CA")
+	caDir := fs.String("ca-dir", "", "directory containing existing ca.crt and ca.key for --vm (such as <out-dir>/ca)")
 	kubeconfig := fs.String("kubeconfig", "", "path to a kubeconfig file (uses in-cluster config when empty)")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -67,28 +73,88 @@ func run(ctx context.Context, args []string) error {
 		return fmt.Errorf("unexpected arguments: %v", fs.Args())
 	}
 
-	outDirSet := false
+	setFlags := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "out-dir" {
-			outDirSet = true
-		}
+		setFlags[f.Name] = true
 	})
-	if outDirSet {
+
+	if setFlags["vm"] {
+		return runMintVM(ctx, *vmName, *caDir, *outDir, *kubeconfig, setFlags["ca-dir"], setFlags["out-dir"], *outTar, opts, stdout)
+	}
+	if setFlags["ca-dir"] {
+		return fmt.Errorf("--ca-dir requires --vm")
+	}
+	if *outTar {
+		return fmt.Errorf("--out-tar requires --vm")
+	}
+
+	if setFlags["out-dir"] {
 		if *kubeconfig != "" {
 			return fmt.Errorf("--out-dir and --kubeconfig cannot be used together")
 		}
 		return pki.EnsureDir(ctx, *outDir, opts)
 	}
 
-	cfg, err := loadRestConfig(*kubeconfig)
+	client, err := newK8sClient(*kubeconfig)
 	if err != nil {
 		return err
 	}
+	return pki.EnsureK8s(ctx, client, opts)
+}
+
+func runMintVM(ctx context.Context, vmName, caDir, outDir, kubeconfig string, caDirSet, outDirSet, outTar bool, opts pki.Options, stdout io.Writer) error {
+	if err := pki.ValidateVMName(vmName); err != nil {
+		return err
+	}
+	if outDirSet && outTar {
+		return fmt.Errorf("--out-dir and --out-tar cannot be used together")
+	}
+	if !outDirSet && !outTar {
+		return fmt.Errorf("--vm requires --out-dir or --out-tar")
+	}
+	if outDirSet && outDir == "" {
+		return fmt.Errorf("output directory must not be empty")
+	}
+
+	var ca *pki.KeyPair
+	var err error
+	if caDirSet {
+		if kubeconfig != "" {
+			return fmt.Errorf("--ca-dir and --kubeconfig cannot be used together")
+		}
+		ca, err = pki.ReadCAFromDir(caDir)
+	} else {
+		var client kubernetes.Interface
+		client, err = newK8sClient(kubeconfig)
+		if err != nil {
+			return err
+		}
+		ca, err = pki.ReadCAFromK8s(ctx, client, opts.CANamespace)
+	}
+	if err != nil {
+		return err
+	}
+
+	leaf, err := pki.MintVMLeaf(ctx, ca, vmName, opts)
+	if err != nil {
+		return err
+	}
+	if outTar {
+		return pki.WriteVMBundleTar(stdout, ca.CertPEM, leaf)
+	}
+	return pki.WriteVMBundleDir(outDir, ca.CertPEM, leaf)
+}
+
+func newK8sClient(kubeconfig string) (kubernetes.Interface, error) {
+	cfg, err := loadRestConfig(kubeconfig)
+	if err != nil {
+		return nil, err
+	}
 	client, err := kubernetes.NewForConfig(cfg)
 	if err != nil {
-		return fmt.Errorf("creating Kubernetes client: %w", err)
+		return nil, fmt.Errorf("creating Kubernetes client: %w", err)
 	}
-	return pki.EnsureK8s(ctx, client, opts)
+	return client, nil
 }
 
 func loadRestConfig(kubeconfig string) (*rest.Config, error) {

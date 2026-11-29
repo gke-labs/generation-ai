@@ -64,15 +64,40 @@ vxpu ask --model deepseek-ai/DeepSeek-V4.1-Flash "Is the sky blue?"
 
 Where SSH to the VM is not possible (a project whose security policy
 removes custom firewall rules, so neither direct SSH nor IAP reaches
-port 22), `boot.sh` does the same without SSH: it uploads the code and a
-bootstrap script to `gs://BUCKET/_dev/$VM/`, sets the VM's startup script
-to run it, and resets the VM; the bootstrap runs the setup
-(`remote/setup-vm.sh`, the steps `setup.sh` runs over SSH) and starts the
-executor as a systemd service, logging to the serial console, which
-`boot.sh` follows until the executor listens. Re-run it after a code
-change; a reset keeps the local SSDs. The
-VM's code comes from `sync.sh`, not an image, so keep it at the commit
-of the executor image the router compiles with.
+port 22), `boot.sh` does the same without SSH: it uploads the code,
+`vxpu-agent`, and a bootstrap script to `gs://BUCKET/_dev/$VM/`, streams
+a per-VM mTLS certificate bundle into a single-use version of a per-VM
+Secret Manager secret (`vxpu-vm-tls-$VM`), sets the VM's startup script
+to run the bootstrap, and resets the VM. On boot, the bootstrap mounts
+RAM-backed `/run/vxpu/tls` (`tmpfs`), extracts `ca.crt`, `tls.crt`, and
+`tls.key` (`0600`, root-owned) from that Secret Manager version straight
+into `tmpfs`, starts `vxpu-agent --tls-dir=/run/vxpu/tls`, and starts
+the executor as a systemd service. `boot.sh` destroys prior secret
+versions on re-run and destroys the single-use version once the VM
+installs the bundle into `tmpfs` (or on exit). Re-run `boot.sh` after a
+code change or to refresh the VM's certificate; a reset keeps the local
+SSDs. For `boot.sh`, create the VM with `SCOPES=storage-ro,cloud-platform`
+so the VM can read Secret Manager, and pass a dedicated `SERVICE_ACCOUNT`
+per VM if you need strict VM-to-VM key isolation during the boot window
+(otherwise VMs sharing the default Compute Engine service account can
+read each other's active boot-window version). `setup.sh` avoids Secret
+Manager altogether by streaming certificates directly over SSH into
+`tmpfs`.
+
+## Agent mTLS certificates
+
+Both `setup.sh` and `boot.sh` mint a per-VM SPIFFE leaf certificate
+(`spiffe://<trust-domain>/ns/<ns>/vm/<vm-name>`, `ServerAuth` EKU) using
+`vxpu-pki-init --vm`. By default, `vxpu-pki-init` reads `vxpu-ca` from
+the `vxpu-pki` namespace in Kubernetes. Set `CA_DIR=/path/to/pki/ca` to
+sign from a local CA directory created by `vxpu-pki-init --out-dir`
+instead.
+
+The scripts write `ca.crt`, `tls.crt`, and `tls.key` (`0600`,
+root-owned) only to RAM-backed `/run/vxpu/tls` (`tmpfs`) and start
+`vxpu-agent` with `--tls-dir=/run/vxpu/tls`. Private keys never touch
+persistent disk, GCS, VM metadata, or container images. Re-run
+`setup.sh` or `boot.sh` to deliver a fresh leaf and restart `vxpu-agent`.
 
 ## Notes
 

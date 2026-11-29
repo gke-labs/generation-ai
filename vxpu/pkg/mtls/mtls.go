@@ -109,6 +109,36 @@ func LoadAgentServerCredentials(ctx context.Context, tlsDir string) (credentials
 // certificate over TLS 1.3 and verify that the peer is a pod or VM agent in
 // the same trust domain and namespace.
 func LoadCoordinatorClientCredentials(ctx context.Context, tlsDir string) (credentials.TransportCredentials, error) {
+	return loadCoordinatorClientCredentials(ctx, tlsDir, "", isAgentIdentity)
+}
+
+// LoadCoordinatorVMClientCredentials loads coordinator mTLS credentials from
+// tlsDir and requires the server to present the exact VM SPIFFE identity
+// spiffe://<trust-domain>/ns/<namespace>/vm/<vmName>.
+func LoadCoordinatorVMClientCredentials(ctx context.Context, tlsDir, vmName string) (credentials.TransportCredentials, error) {
+	if !validVMName(vmName) {
+		return nil, fmt.Errorf("invalid VM name %q", vmName)
+	}
+	return loadCoordinatorClientCredentials(ctx, tlsDir, vmName, func(kind, name string) bool {
+		return kind == "vm" && name == vmName
+	})
+}
+
+func validVMName(vmName string) bool {
+	if !validSPIFFESegment(vmName) {
+		return false
+	}
+	for i := 0; i < len(vmName); i++ {
+		c := vmName[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func loadCoordinatorClientCredentials(ctx context.Context, tlsDir, expectedVM string, matchPeer func(kind, name string) bool) (credentials.TransportCredentials, error) {
 	bundle, err := loadDirBundle(tlsDir, x509.ExtKeyUsageClientAuth, isCoordinatorIdentity)
 	if err != nil {
 		return nil, err
@@ -122,13 +152,17 @@ func LoadCoordinatorClientCredentials(ctx context.Context, tlsDir string) (crede
 		// validates the X.509 chain, ServerAuth EKU, validity window, and SPIFFE ID.
 		InsecureSkipVerify: true,
 		VerifyConnection: func(cs tls.ConnectionState) error {
-			return verifyAgentPeer(cs.PeerCertificates, bundle.caPool, bundle.trustDomain, bundle.namespace)
+			return verifyAgentPeer(cs.PeerCertificates, bundle.caPool, bundle.trustDomain, bundle.namespace, matchPeer)
 		},
 	}
-	klog.FromContext(ctx).Info("Loaded coordinator mTLS credentials",
+	logArgs := []any{
 		"identity", bundle.identity,
 		"expires", bundle.cert.Leaf.NotAfter.UTC().Format(time.RFC3339),
-	)
+	}
+	if expectedVM != "" {
+		logArgs = append(logArgs, "expectedVM", expectedVM)
+	}
+	klog.FromContext(ctx).Info("Loaded coordinator mTLS credentials", logArgs...)
 	return credentials.NewTLS(tlsCfg), nil
 }
 
@@ -231,7 +265,7 @@ func verifyCoordinatorPeer(certs []*x509.Certificate, expectedSPIFFEID string) e
 	return nil
 }
 
-func verifyAgentPeer(certs []*x509.Certificate, roots *x509.CertPool, trustDomain, namespace string) error {
+func verifyAgentPeer(certs []*x509.Certificate, roots *x509.CertPool, trustDomain, namespace string, matchPeer func(kind, name string) bool) error {
 	if len(certs) == 0 {
 		return errors.New("agent presented no certificate")
 	}
@@ -257,7 +291,7 @@ func verifyAgentPeer(certs []*x509.Certificate, roots *x509.CertPool, trustDomai
 		return fmt.Errorf("agent certificate must carry exactly 1 URI SAN, got %d", len(leaf.URIs))
 	}
 	td, ns, kind, name, ok := parseSPIFFEID(leaf.URIs[0])
-	if !ok || td != trustDomain || ns != namespace || !isAgentIdentity(kind, name) {
+	if !ok || td != trustDomain || ns != namespace || !matchPeer(kind, name) {
 		return fmt.Errorf("unexpected agent SPIFFE ID %q for trust domain %q and namespace %q",
 			leaf.URIs[0].String(), trustDomain, namespace)
 	}
