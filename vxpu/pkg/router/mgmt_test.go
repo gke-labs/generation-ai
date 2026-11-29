@@ -17,6 +17,7 @@ package router
 import (
 	"context"
 	stderrors "errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -52,6 +53,7 @@ func newTestMgmtServer(t *testing.T) (*Server, *fake.Clientset) {
 		executors:        make(map[string]executorInfo),
 		models:           make(map[string]modelState),
 		vocabs:           make(map[string]*pb.GetVocabResponse),
+		liveStats:        newLiveStatsStore(),
 	}
 	s.reconciler = NewModelReconciler(s)
 	return s, cs
@@ -427,6 +429,107 @@ func TestManagementHandler(t *testing.T) {
 			path:       "/instances/inst-gpu-key-111111/plan",
 			wantStatus: http.StatusMethodNotAllowed,
 		},
+		{
+			name:       "POST to model page returns 405",
+			populate:   true,
+			method:     http.MethodPost,
+			path:       "/models/org/model",
+			wantStatus: http.StatusMethodNotAllowed,
+		},
+		{
+			name:            "model page HTML shows plan-independent summary, separate instances, and logical plan",
+			populate:        true,
+			method:          http.MethodGet,
+			path:            "/models/org/model",
+			wantStatus:      http.StatusOK,
+			wantContentType: "text/html",
+			wantContains: []string{
+				"org/model",
+				"1 / 2 serving",
+				"gpu:nvidia l4",
+				"cpu:intel xeon avx512:",
+				"Logical Plan",
+				"submod_0",
+				"fp8_linear_0",
+				"/instances/inst-gpu-key-111111/plan",
+			},
+			wantNotContains: []string{
+				"VXPU_SECRET_SWITCH",
+				"must-not-leak",
+				"triton_fp8",
+			},
+		},
+		{
+			name:            "model page JSON returns ModelStatus with logical plan and separate physical instances",
+			populate:        true,
+			method:          http.MethodGet,
+			path:            "/models/org/model",
+			accept:          "application/json",
+			wantStatus:      http.StatusOK,
+			wantContentType: "application/json",
+			checkJSON: func(t *testing.T, body []byte) {
+				var ms pb.ModelStatus
+				if err := protojson.Unmarshal(body, &ms); err != nil {
+					t.Fatalf("protojson.Unmarshal ModelStatus: %v\n%s", err, body)
+				}
+				if ms.Model == nil || ms.Model.Model != "org/model" {
+					t.Fatalf("unexpected model: %+v", ms.Model)
+				}
+				if ms.Model.InstanceCount != 2 || ms.Model.ServingInstances != 1 {
+					t.Errorf("model counts = %d/%d, want 1/2", ms.Model.ServingInstances, ms.Model.InstanceCount)
+				}
+				if len(ms.Model.MachineKinds) != 2 {
+					t.Errorf("MachineKinds = %v, want 2 distinct kinds", ms.Model.MachineKinds)
+				}
+				if ms.LogicalPlan == nil || ms.LogicalPlan.HasPlan || ms.LogicalPlan.HasMeasurements {
+					t.Fatalf("LogicalPlan must be purely logical (HasPlan=false, HasMeasurements=false), got: %+v", ms.LogicalPlan)
+				}
+				if len(ms.LogicalPlan.Segments) != 1 || len(ms.LogicalPlan.Segments[0].CallSites) != 1 {
+					t.Fatalf("unexpected LogicalPlan segments: %+v", ms.LogicalPlan.Segments)
+				}
+				if len(ms.Instances) != 2 {
+					t.Fatalf("len(Instances) = %d, want 2", len(ms.Instances))
+				}
+			},
+		},
+		{
+			name:            "model page supports percent-encoded slash in model name",
+			populate:        true,
+			method:          http.MethodGet,
+			path:            "/models/org%2Fmodel",
+			accept:          "application/json",
+			wantStatus:      http.StatusOK,
+			wantContentType: "application/json",
+			checkJSON: func(t *testing.T, body []byte) {
+				var ms pb.ModelStatus
+				if err := protojson.Unmarshal(body, &ms); err != nil {
+					t.Fatalf("protojson.Unmarshal ModelStatus: %v", err)
+				}
+				if ms.Model == nil || ms.Model.Model != "org/model" {
+					t.Errorf("Model = %+v, want org/model", ms.Model)
+				}
+			},
+		},
+		{
+			name:            "registered-only model page renders without instances or logical plan",
+			populate:        true,
+			method:          http.MethodGet,
+			path:            "/models/org/registered-only",
+			wantStatus:      http.StatusOK,
+			wantContentType: "text/html",
+			wantContains: []string{
+				"org/registered-only",
+				"0 / 0 serving",
+				"No physical instances currently tracked for this model.",
+			},
+		},
+		{
+			name:       "unknown model returns 404",
+			populate:   true,
+			method:     http.MethodGet,
+			path:       "/models/org/does-not-exist",
+			wantStatus: http.StatusNotFound,
+		},
 	}
 
 	for _, tc := range tests {
@@ -540,5 +643,341 @@ func TestManagementHandler_LiveReconcilerPlan(t *testing.T) {
 	}
 	if !strings.Contains(planRec.Body.String(), "org/live-model") || !strings.Contains(planRec.Body.String(), "fp8_linear_0") {
 		t.Errorf("EXPLAIN HTML missing expected model/site content")
+	}
+}
+
+func TestLiveStatsStore_HighRateNoSaturation(t *testing.T) {
+	st := newLiveStatsStore()
+	now := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
+	st.now = func() time.Time { return now }
+
+	// Record 600 requests (well above liveStatsMaxSamples=256) in the same 60s window.
+	for range 600 {
+		st.Record("inst-fast", "plan-a", 10, 5.0, 2.0, "")
+	}
+
+	snap := st.Snapshot("inst-fast", "plan-a")
+	if snap == nil {
+		t.Fatal("expected non-nil snapshot")
+	}
+	if snap.TotalRequests != 600 || snap.TotalTokens != 6000 {
+		t.Errorf("totals = %d/%d, want 600/6000", snap.TotalRequests, snap.TotalTokens)
+	}
+	if snap.RequestsPerSecond != 10.0 {
+		t.Errorf("RequestsPerSecond = %v, want 10.0 (600/60s, must not cap at 256/60s)", snap.RequestsPerSecond)
+	}
+	if snap.TokensPerSecond != 100.0 {
+		t.Errorf("TokensPerSecond = %v, want 100.0 (6000/60s)", snap.TokensPerSecond)
+	}
+}
+
+func TestLiveStatsStore_PlanHashIsolationAndStaleRecord(t *testing.T) {
+	st := newLiveStatsStore()
+	now := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
+	st.now = func() time.Time { return now }
+
+	// Start an in-flight request under plan-a, then reload to plan-b and serve under plan-b.
+	doneA := st.Begin("inst-1", "plan-a")
+	st.Record("inst-1", "plan-a", 50, 10.0, 5.0, `{"step_ms":{"p50":5.0}}`)
+
+	doneB := st.Begin("inst-1", "plan-b")
+	st.Record("inst-1", "plan-b", 20, 4.0, 2.0, `{"step_ms":{"p50":2.0}}`)
+	doneB()
+
+	// Late completion from the superseded plan-a must not clobber plan-b's counters or timings.
+	st.Record("inst-1", "plan-a", 999, 99.0, 99.0, `{"step_ms":{"p50":99.0}}`)
+	doneA()
+
+	snapB := st.Snapshot("inst-1", "plan-b")
+	if snapB == nil {
+		t.Fatal("expected non-nil snapshot for plan-b")
+	}
+	if snapB.PlanHash != "plan-b" || snapB.TotalRequests != 1 || snapB.TotalTokens != 20 {
+		t.Errorf("plan-b stats clobbered by stale plan-a completion: %+v", snapB)
+	}
+	if snapB.MedianStepMs == nil || *snapB.MedianStepMs != 2.0 {
+		t.Errorf("plan-b MedianStepMs = %v, want 2.0", snapB.MedianStepMs)
+	}
+	if snapC := st.Snapshot("inst-1", "plan-c"); snapC != nil {
+		t.Errorf("expected nil snapshot for unseen plan-c, got %+v", snapC)
+	}
+}
+
+func TestLiveStatsStore_WindowExpiry(t *testing.T) {
+	st := newLiveStatsStore()
+	now := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
+	st.now = func() time.Time { return now }
+
+	st.Record("inst-1", "plan-a", 60, 12.0, 4.0, `{"step_ms":{"p50":4.2},"segments":[{"name":"submod_0","ms_per_step":3.5}]}`)
+	now = now.Add(61 * time.Second)
+
+	expired := st.Snapshot("inst-1", "plan-a")
+	if expired == nil {
+		t.Fatal("expected snapshot with historical totals after window expiry")
+	}
+	if expired.RequestsPerSecond != 0 || expired.TokensPerSecond != 0 || expired.MedianStepMs != nil || len(expired.SegmentTimes) != 0 {
+		t.Errorf("expected zeroed rates and cleared window timings after 61s, got %+v", expired)
+	}
+	if expired.TotalRequests != 1 || expired.TotalTokens != 60 {
+		t.Errorf("expected preserved totals (1/60), got %d/%d", expired.TotalRequests, expired.TotalTokens)
+	}
+}
+
+func TestManagementHandler_ModelCountsAcrossArtifacts(t *testing.T) {
+	s, _ := newTestMgmtServer(t)
+	s.keyModel["inst-v1"] = modelRef{Model: "org/multi", Commit: "1111", Artifact: "vxpu-org-multi:v1"}
+	s.keyModel["inst-v2"] = modelRef{Model: "org/multi", Commit: "2222", Artifact: "vxpu-org-multi:v2"}
+	s.reconciler.instances.Store("inst-v1", &instanceState{
+		desired: &InstanceDesired{Key: "inst-v1", Model: "org/multi", Generation: 1, Request: &pb.LoadModelRequest{}},
+		status:  InstanceStatus{Phase: InstancePhasePassed, ObservedGeneration: 1},
+	})
+	s.reconciler.instances.Store("inst-v2", &instanceState{
+		desired: &InstanceDesired{Key: "inst-v2", Model: "org/multi", Generation: 1, Request: &pb.LoadModelRequest{}},
+		status:  InstanceStatus{Phase: InstancePhasePassed, ObservedGeneration: 1},
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/models/org/multi", nil)
+	req.Header.Set("Accept", "application/json")
+	rec := httptest.NewRecorder()
+	s.ManagementHandler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body:\n%s", rec.Code, rec.Body.String())
+	}
+	var ms pb.ModelStatus
+	if err := protojson.Unmarshal(rec.Body.Bytes(), &ms); err != nil {
+		t.Fatalf("protojson.Unmarshal ModelStatus: %v", err)
+	}
+	if len(ms.Instances) != 2 {
+		t.Fatalf("len(Instances) = %d, want 2", len(ms.Instances))
+	}
+	if ms.Model.InstanceCount != 2 || ms.Model.ServingInstances != 2 {
+		t.Errorf("Model counts = %d/%d, want 2/2 matching len(Instances)", ms.Model.ServingInstances, ms.Model.InstanceCount)
+	}
+}
+
+func TestManagementHandler_LiveStatsModelAndPlanView(t *testing.T) {
+	s, _ := newTestMgmtServer(t)
+	now := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
+	s.liveStats.now = func() time.Time { return now }
+
+	plan, decodeGraph, manifestJSON, bindingJSON := testMgmtPlan(t)
+	gpuKey := "inst-gpu-live"
+	cpuKey := "inst-cpu-idle"
+
+	s.reconciler.instances.Store(gpuKey, &instanceState{
+		desired: &InstanceDesired{
+			Key: gpuKey, Model: "org/model", Generation: 1,
+			Request: &pb.LoadModelRequest{ManifestJson: manifestJSON, BindingJson: bindingJSON, DecodeGraph: decodeGraph},
+		},
+		status:   InstanceStatus{Phase: InstancePhasePassed, ObservedGeneration: 1, PlanHash: plan.PlanHash},
+		endpoint: "10.0.0.10:35001",
+		plan:     plan,
+	})
+	s.reconciler.instances.Store(cpuKey, &instanceState{
+		desired:  &InstanceDesired{Key: cpuKey, Model: "org/model", Generation: 1, Request: &pb.LoadModelRequest{ManifestJson: manifestJSON}},
+		status:   InstanceStatus{Phase: InstancePhasePassed, ObservedGeneration: 1, PlanHash: "different-plan-hash"},
+		endpoint: "10.0.0.11:35002",
+	})
+
+	done1 := s.liveStats.Begin(gpuKey, plan.PlanHash)
+	done2 := s.liveStats.Begin(gpuKey, plan.PlanHash)
+	defer done1()
+	defer done2()
+
+	s.liveStats.Record(gpuKey, plan.PlanHash, 30, 12.0, 4.3, `{"format":"vxpu-telemetry/1","step_ms":{"p50":4.2},"segments":[{"name":"submod_0","ms_per_step":3.5}]}`)
+	s.liveStats.Record(gpuKey, plan.PlanHash, 30, 16.0, 4.7, `{"format":"vxpu-telemetry/1","step_ms":{"p50":4.6},"segments":[{"name":"submod_0","ms_per_step":4.1}]}`)
+
+	// Model JSON keeps live stats strictly on gpuKey and nil on cpuKey.
+	req := httptest.NewRequest(http.MethodGet, "/models/org/model", nil)
+	req.Header.Set("Accept", "application/json")
+	rec := httptest.NewRecorder()
+	s.ManagementHandler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /models/org/model JSON status = %d", rec.Code)
+	}
+	var ms pb.ModelStatus
+	if err := protojson.Unmarshal(rec.Body.Bytes(), &ms); err != nil {
+		t.Fatalf("protojson.Unmarshal ModelStatus: %v", err)
+	}
+	byKey := make(map[string]*pb.FleetInstance, len(ms.Instances))
+	for _, inst := range ms.Instances {
+		byKey[inst.Key] = inst
+	}
+	gpu := byKey[gpuKey]
+	if gpu == nil || gpu.LiveStats == nil || gpu.LiveStats.Queued != 1 || !gpu.HasLiveMeasurements {
+		t.Fatalf("unexpected gpu live stats: %+v", gpu)
+	}
+	if gpu.LiveStats.MedianStepMs == nil || *gpu.LiveStats.MedianStepMs != 4.4 || len(gpu.LiveStats.SegmentTimes) != 1 || gpu.LiveStats.SegmentTimes[0].MsPerStep != 3.8 {
+		t.Errorf("unexpected gpu timings: %+v", gpu.LiveStats)
+	}
+	if cpu := byKey[cpuKey]; cpu == nil || cpu.LiveStats != nil {
+		t.Errorf("expected nil LiveStats on idle instance, got %+v", cpu)
+	}
+
+	// Model HTML renders queue badge and segment timing bar.
+	htmlRec := httptest.NewRecorder()
+	s.ManagementHandler().ServeHTTP(htmlRec, httptest.NewRequest(http.MethodGet, "/models/org/model", nil))
+	for _, want := range []string{"1 queued", "EXPLAIN ANALYZE", "3.800 ms [measured]", "100.0%"} {
+		if !strings.Contains(htmlRec.Body.String(), want) {
+			t.Errorf("model HTML missing %q", want)
+		}
+	}
+
+	// Instance plan page attaches live measurements as EXPLAIN ANALYZE with zero false unmatched plan sites.
+	planReq := httptest.NewRequest(http.MethodGet, "/instances/"+gpuKey+"/plan", nil)
+	planReq.Header.Set("Accept", "application/json")
+	planRec := httptest.NewRecorder()
+	s.ManagementHandler().ServeHTTP(planRec, planReq)
+	var tree planpb.ModelTree
+	if err := protojson.Unmarshal(planRec.Body.Bytes(), &tree); err != nil {
+		t.Fatalf("protojson.Unmarshal ModelTree: %v", err)
+	}
+	if !tree.HasPlan || !tree.HasMeasurements || len(tree.UnmatchedPlanSites) != 0 {
+		t.Errorf("HasPlan=%v HasMeasurements=%v Unmatched=%d", tree.HasPlan, tree.HasMeasurements, len(tree.UnmatchedPlanSites))
+	}
+	if tree.Segments[0].TotalMeasuredTimeUs == nil || *tree.Segments[0].TotalMeasuredTimeUs != 3800.0 {
+		t.Errorf("segment TotalMeasuredTimeUs = %+v, want 3800.0", tree.Segments[0].TotalMeasuredTimeUs)
+	}
+
+	planHTMLRec := httptest.NewRecorder()
+	s.ManagementHandler().ServeHTTP(planHTMLRec, httptest.NewRequest(http.MethodGet, "/instances/"+gpuKey+"/plan", nil))
+	for _, want := range []string{"MODEL PLAN (EXPLAIN ANALYZE)", `href="/models/org/model"`} {
+		if !strings.Contains(planHTMLRec.Body.String(), want) {
+			t.Errorf("plan HTML missing %q", want)
+		}
+	}
+
+	// Reloading to a new plan_hash reverts the plan view to EXPLAIN without stale measurements.
+	s.reconciler.mu.Lock()
+	if inst := s.reconciler.get(gpuKey); inst != nil {
+		inst.status.PlanHash = "new-physical-plan-hash"
+	}
+	s.reconciler.mu.Unlock()
+	reloadedTree, err := s.InstanceModelTree(gpuKey)
+	if err != nil {
+		t.Fatalf("InstanceModelTree after reload: %v", err)
+	}
+	if reloadedTree.HasMeasurements {
+		t.Errorf("expected HasMeasurements=false after plan_hash change")
+	}
+}
+
+type liveTelemetryExecutor struct {
+	pb.UnimplementedExecutorServer
+	gotTelemetry pb.Telemetry
+	telemetry    string
+}
+
+func (e *liveTelemetryExecutor) ExecuteChat(_ context.Context, req *pb.ExecuteChatRequest) (*pb.ExecuteChatResponse, error) {
+	e.gotTelemetry = req.GetTelemetry()
+	resp := &pb.ExecuteChatResponse{
+		Response: &pb.ChatResponse{
+			Text:       "ok",
+			Generated:  12,
+			PrefillMs:  8.5,
+			MsPerToken: 2.5,
+		},
+	}
+	if req.GetTelemetry() != pb.Telemetry_TELEMETRY_NONE {
+		resp.TelemetryJson = e.telemetry
+	}
+	return resp, nil
+}
+
+func TestManagementHandler_ProxyTrafficRecordsLiveStats(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	exec := &liveTelemetryExecutor{
+		telemetry: `{"format":"vxpu-telemetry/1","step_ms":{"p50":2.4},"segments":[{"name":"submod_0","ms_per_step":1.9}]}`,
+	}
+	grpcSrv := grpc.NewServer()
+	pb.RegisterExecutorServer(grpcSrv, exec)
+	go func() { _ = grpcSrv.Serve(lis) }()
+	defer grpcSrv.Stop()
+
+	s, _ := newTestMgmtServer(t)
+	s.UseStats(1)
+
+	plan, decodeGraph, manifestJSON, bindingJSON := testMgmtPlan(t)
+	key := "inst-proxy-live"
+	s.modelEndpoint[key] = lis.Addr().String()
+	s.models[key] = modelState{standing: standingPassed}
+	s.reconciler.instances.Store(key, &instanceState{
+		desired: &InstanceDesired{
+			Key:        key,
+			Model:      "org/live-stats-model",
+			Generation: 1,
+			Request: &pb.LoadModelRequest{
+				ManifestJson: manifestJSON,
+				BindingJson:  bindingJSON,
+				DecodeGraph:  decodeGraph,
+			},
+		},
+		status: InstanceStatus{
+			Phase:              InstancePhasePassed,
+			ObservedGeneration: 1,
+			PlanHash:           plan.PlanHash,
+		},
+		endpoint: lis.Addr().String(),
+		plan:     plan,
+	})
+
+	chatResp, err := s.Chat(ctx, &pb.ChatRequest{
+		SessionId: key + ":s0",
+		Text:      "hello",
+	})
+	if err != nil {
+		t.Fatalf("Chat: %v", err)
+	}
+	if chatResp.Generated != 12 {
+		t.Fatalf("Chat Generated = %d, want 12", chatResp.Generated)
+	}
+	if exec.gotTelemetry != pb.Telemetry_TELEMETRY_SUMMARY {
+		t.Errorf("executor Telemetry = %v, want TELEMETRY_SUMMARY when UseStats(1) is active", exec.gotTelemetry)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/models/org/live-stats-model", nil)
+	req.Header.Set("Accept", "application/json")
+	rec := httptest.NewRecorder()
+	s.ManagementHandler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET model JSON status = %d; body:\n%s", rec.Code, rec.Body.String())
+	}
+	var ms pb.ModelStatus
+	if err := protojson.Unmarshal(rec.Body.Bytes(), &ms); err != nil {
+		t.Fatalf("protojson.Unmarshal ModelStatus: %v", err)
+	}
+	if len(ms.Instances) != 1 || ms.Instances[0].LiveStats == nil {
+		t.Fatalf("expected 1 instance with LiveStats, got %+v", ms.Instances)
+	}
+	ls := ms.Instances[0].LiveStats
+	if ls.TotalRequests != 1 || ls.TotalTokens != 12 {
+		t.Errorf("totals = %d/%d, want 1/12", ls.TotalRequests, ls.TotalTokens)
+	}
+	if ls.MedianStepMs == nil || *ls.MedianStepMs != 2.4 {
+		t.Errorf("MedianStepMs = %v, want 2.4", ls.MedianStepMs)
+	}
+	if len(ls.SegmentTimes) != 1 || ls.SegmentTimes[0].Name != "submod_0" || ls.SegmentTimes[0].MsPerStep != 1.9 {
+		t.Errorf("SegmentTimes = %+v, want submod_0 1.9", ls.SegmentTimes)
+	}
+
+	planReq := httptest.NewRequest(http.MethodGet, "/instances/"+key+"/plan", nil)
+	planReq.Header.Set("Accept", "application/json")
+	planRec := httptest.NewRecorder()
+	s.ManagementHandler().ServeHTTP(planRec, planReq)
+	if planRec.Code != http.StatusOK {
+		t.Fatalf("GET plan JSON status = %d", planRec.Code)
+	}
+	var tree planpb.ModelTree
+	if err := protojson.Unmarshal(planRec.Body.Bytes(), &tree); err != nil {
+		t.Fatalf("protojson.Unmarshal ModelTree: %v", err)
+	}
+	if !tree.HasPlan || !tree.HasMeasurements {
+		t.Errorf("HasPlan=%v HasMeasurements=%v, want true/true", tree.HasPlan, tree.HasMeasurements)
 	}
 }

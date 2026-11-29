@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{.Model.Model}} &middot; vXPU Router</title>
+<style>
+{{commonCSS}}
+  nav.breadcrumb { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--text-muted); margin-bottom: 14px; }
+  h1 { font-family: var(--mono); }
+  .section-note { margin: 0 0 12px 0; color: var(--text-muted); font-size: 13px; }
+  .meta-strip { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 20px; }
+  .meta-card { background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 10px 14px; min-width: 150px; }
+  .meta-label, .stat-label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-muted); }
+  .meta-value { margin-top: 2px; font-family: var(--mono); font-size: 13px; font-weight: 600; }
+  .instance-list { display: flex; flex-direction: column; gap: 14px; }
+  .instance-card { background: var(--surface); border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
+  .instance-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 16px; background: var(--surface-2); border-bottom: 1px solid var(--border); }
+  .instance-title { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+  .instance-body { padding: 14px 16px; display: flex; flex-direction: column; gap: 14px; }
+  .kv-row { display: flex; flex-wrap: wrap; gap: 18px; font-size: 13px; }
+  .kv-label { color: var(--text-muted); margin-right: 6px; }
+  .badge-plan { background: rgba(88, 166, 255, 0.14); color: var(--accent); border: 1px solid rgba(88, 166, 255, 0.4); }
+  .badge-analyze { background: var(--green-bg); color: var(--green); border: 1px solid rgba(63, 185, 80, 0.4); }
+  .badge-host { background: var(--amber-bg); color: var(--amber); border: 1px solid rgba(210, 153, 34, 0.4); }
+  .badge-seg { background: var(--surface-2); color: var(--text-muted); border: 1px solid var(--border); }
+  .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; }
+  .stat-box { background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 10px 12px; }
+  .stat-val { margin-top: 2px; font-family: var(--mono); font-size: 14px; font-weight: 600; }
+  .stat-sub { margin-top: 2px; font-size: 11px; color: var(--text-muted); font-family: var(--mono); }
+  .bar-track { width: 140px; height: 8px; background: var(--surface-2); border-radius: 4px; overflow: hidden; display: inline-block; vertical-align: middle; }
+  .bar-fill { height: 100%; background: var(--green); }
+  .logical-controls { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
+  button { background: var(--surface-2); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 4px 10px; font-size: 12px; cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  details.segment { border-bottom: 1px solid var(--border); }
+  details.segment:last-child { border-bottom: none; }
+  summary.seg-summary { list-style: none; cursor: pointer; padding: 10px 14px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; background: var(--surface); }
+  summary.seg-summary:hover { background: var(--surface-2); }
+  .seg-body { padding: 8px 14px 12px 24px; background: var(--bg); border-top: 1px solid var(--border); }
+  .callsite-list { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 6px; }
+  .callsite-item { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; font-family: var(--mono); font-size: 12px; }
+  .cs-op { color: var(--accent); font-weight: 600; }
+</style>
+</head>
+<body>
+<div class="container">
+  <nav class="breadcrumb">
+    <a href="/">vXPU Router</a>
+    <span>/</span>
+    <span>{{.Model.Model}}</span>
+  </nav>
+
+  <header>
+    <h1>{{.Model.Model}}</h1>
+    <div class="subtitle">Logical plan and per-instance physical status &amp; live statistics</div>
+  </header>
+
+  <div class="meta-strip">
+    <div class="meta-card">
+      <div class="meta-label">Instances</div>
+      <div class="meta-value">{{.Model.ServingInstances}} / {{.Model.InstanceCount}} serving</div>
+    </div>
+    <div class="meta-card">
+      <div class="meta-label">Machines</div>
+      <div class="meta-value">{{if .Model.MachineKinds}}{{join .Model.MachineKinds ", "}}{{else}}<span class="muted">&mdash;</span>{{end}}</div>
+    </div>
+    <div class="meta-card">
+      <div class="meta-label">Commit</div>
+      <div class="meta-value">{{if .Model.Commit}}<span title="{{.Model.Commit}}">{{shortHash .Model.Commit}}</span>{{else}}<span class="muted">&mdash;</span>{{end}}</div>
+    </div>
+    <div class="meta-card">
+      <div class="meta-label">Artifact</div>
+      <div class="meta-value">{{if .Model.Artifact}}{{.Model.Artifact}}{{else}}<span class="muted">&mdash;</span>{{end}}</div>
+    </div>
+  </div>
+
+  <h2>Physical Instances ({{len .Instances}})</h2>
+  <p class="section-note">Status and live execution statistics belong strictly to each physical instance and its physical plan identity (<code>plan_hash</code>). Numbers are never aggregated across different physical plans.</p>
+  {{if .Instances}}
+  <div class="instance-list">
+    {{range .Instances}}
+    <div class="instance-card">
+      <div class="instance-header">
+        <div class="instance-title">
+          <code title="{{.Key}}">{{shortHash .Key}}</code>
+          <span class="badge {{phaseClass .Phase}}">{{formatPhase .Phase}}</span>
+          {{if .MachineKind}}<code class="muted">{{.MachineKind}}</code>{{end}}
+          {{if .Executor}}<code class="muted">{{.Executor}}</code>{{end}}
+        </div>
+        <div>
+          {{if .HasPlan}}
+            <a class="badge {{if .HasLiveMeasurements}}badge-analyze{{else}}badge-plan{{end}}" href="/instances/{{pathEscape .Key}}/plan">
+              {{if .HasLiveMeasurements}}EXPLAIN ANALYZE{{else}}EXPLAIN{{end}}{{if .PlanHash}} &middot; {{shortHash .PlanHash}}{{end}}
+            </a>
+          {{else if .PlanHash}}
+            <code title="{{.PlanHash}}">plan {{shortHash .PlanHash}}</code>
+          {{end}}
+        </div>
+      </div>
+
+      <div class="instance-body">
+        <div class="kv-row">
+          <div><span class="kv-label">Generation:</span>{{if or .Generation .ObservedGeneration}}<code>{{.ObservedGeneration}} / {{.Generation}}</code>{{else}}<span class="muted">&mdash;</span>{{end}}</div>
+          <div><span class="kv-label">Plan Hash:</span>{{if .PlanHash}}<code title="{{.PlanHash}}">{{shortHash .PlanHash}}</code>{{else}}<span class="muted">&mdash;</span>{{end}}</div>
+          {{if .Artifact}}<div><span class="kv-label">Artifact:</span><code>{{.Artifact}}</code></div>{{end}}
+        </div>
+
+        {{if .LiveStats}}
+        <div class="stats-grid">
+          <div class="stat-box">
+            <div class="stat-label">Queue Depth</div>
+            <div class="stat-val">
+              {{if gt .LiveStats.Queued 0}}
+                <span class="badge badge-queue">{{.LiveStats.Queued}} queued</span>
+              {{else if gt .LiveStats.InFlight 0}}
+                <span class="badge phase-active">{{.LiveStats.InFlight}} active</span>
+              {{else}}
+                <span class="muted">0 (idle)</span>
+              {{end}}
+            </div>
+            <div class="stat-sub">{{.LiveStats.InFlight}} in flight</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-label">Requests / sec</div>
+            <div class="stat-val">{{formatFloat .LiveStats.RequestsPerSecond 2}} req/s</div>
+            <div class="stat-sub">{{.LiveStats.TotalRequests}} total ({{formatFloat .LiveStats.WindowSeconds 0}}s window)</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-label">Tokens / sec</div>
+            <div class="stat-val">{{formatFloat .LiveStats.TokensPerSecond 1}} tok/s</div>
+            <div class="stat-sub">{{.LiveStats.TotalTokens}} total tokens</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-label">Step Latency [measured]</div>
+            <div class="stat-val">
+              {{if .LiveStats.MedianStepMs}}
+                {{formatFloat .LiveStats.GetMedianStepMs 2}} ms/step
+              {{else if .LiveStats.MedianMsPerToken}}
+                {{formatFloat .LiveStats.GetMedianMsPerToken 1}} ms/tok
+              {{else}}
+                <span class="muted">&mdash;</span>
+              {{end}}
+            </div>
+            <div class="stat-sub">
+              {{if .LiveStats.MedianPrefillMs}}prefill {{formatFloat .LiveStats.GetMedianPrefillMs 1}} ms{{else if .LiveStats.LastRequestRfc3339}}last {{.LiveStats.LastRequestRfc3339}}{{end}}
+            </div>
+          </div>
+        </div>
+
+        {{if .LiveStats.SegmentTimes}}
+        <div class="card">
+          <table>
+            <thead>
+              <tr>
+                <th>Segment</th>
+                <th>Measured Time / Step</th>
+                <th>Share of Step</th>
+              </tr>
+            </thead>
+            <tbody>
+              {{range .LiveStats.SegmentTimes}}
+              <tr>
+                <td><code>{{.Name}}</code></td>
+                <td><code>{{formatFloat .MsPerStep 3}} ms [measured]</code></td>
+                <td>
+                  <span class="bar-track"><span class="bar-fill" style="width: {{formatFloat .Percent 1}}%;"></span></span>
+                  <code>{{formatFloat .Percent 1}}%</code>
+                </td>
+              </tr>
+              {{end}}
+            </tbody>
+          </table>
+        </div>
+        {{end}}
+        {{else}}
+        <div class="muted">No live requests recorded for this physical plan yet.</div>
+        {{end}}
+
+        {{if .LastError}}
+        <div class="err">Last error: {{.LastError}}{{if .NextAttemptRfc3339}} (next attempt: {{.NextAttemptRfc3339}}){{end}}</div>
+        {{end}}
+      </div>
+    </div>
+    {{end}}
+  </div>
+  {{else}}
+  <div class="card"><div class="empty">No physical instances currently tracked for this model.</div></div>
+  {{end}}
+
+  <h2>Logical Plan</h2>
+  {{if .LogicalPlan}}
+  <div class="logical-controls">
+    <div class="subtitle">
+      {{len .LogicalPlan.Segments}} Segments &middot; {{.LogicalPlan.TotalCallSites}} CallSites (structure shared across physical plans)
+    </div>
+    <div>
+      <button type="button" onclick="setLogicalSegments(true)">Expand all</button>
+      <button type="button" onclick="setLogicalSegments(false)">Collapse all</button>
+    </div>
+  </div>
+  <div class="card">
+    {{range .LogicalPlan.Segments}}
+    <details class="segment" open>
+      <summary class="seg-summary">
+        <code>{{.Name}}</code>
+        {{if .Host}}
+          <span class="badge badge-host">Host Segment</span>
+        {{else}}
+          <span class="badge badge-seg">Segment</span>
+        {{end}}
+        <span class="muted">{{len .CallSites}} CallSite{{if ne (len .CallSites) 1}}s{{end}}</span>
+      </summary>
+      <div class="seg-body">
+        {{if .CallSites}}
+        <ul class="callsite-list">
+          {{range .CallSites}}
+          <li class="callsite-item">
+            <span class="cs-op">{{.Op}}</span>
+            <span class="muted">node={{.Node}}</span>
+            {{if .Site}}<span class="muted">site={{.Site}}</span>{{end}}
+          </li>
+          {{end}}
+        </ul>
+        {{else}}
+        <div class="muted">No CallSites</div>
+        {{end}}
+      </div>
+    </details>
+    {{end}}
+  </div>
+  {{else}}
+  <div class="card"><div class="empty">Logical plan is not yet available (no instance has loaded the model's decode graph).</div></div>
+  {{end}}
+
+  <footer>
+    Send <code>Accept: application/json</code> to this URL for the <code>ModelStatus</code> protobuf JSON representation.
+  </footer>
+</div>
+<script>
+  function setLogicalSegments(open) {
+    var segs = document.querySelectorAll('details.segment');
+    for (var i = 0; i < segs.length; i++) {
+      segs[i].open = open;
+    }
+  }
+</script>
+</body>
+</html>

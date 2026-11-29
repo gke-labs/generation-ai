@@ -1424,6 +1424,9 @@ func testManagementUI(t *testing.T) {
 	if passedInst.Generation < 1 || passedInst.ObservedGeneration != passedInst.Generation {
 		t.Errorf("passed instance generation = %d/%d, want >=1 and equal", passedInst.ObservedGeneration, passedInst.Generation)
 	}
+	if passedInst.LiveStats == nil || passedInst.LiveStats.TotalRequests < 1 {
+		t.Errorf("expected passed instance live_stats with >= 1 request after inference, got: %+v", passedInst.LiveStats)
+	}
 
 	// Verify landing page HTML lists the instance and links to its EXPLAIN plan page.
 	indexHTML, ct := fetch("/", "")
@@ -1438,7 +1441,36 @@ func testManagementUI(t *testing.T) {
 		t.Errorf("landing HTML missing passed badge")
 	}
 
-	// Verify clicking through to the instance's plan renders EXPLAIN HTML and ModelTree JSON.
+	// Verify model detail page (/models/{model}) renders ModelStatus HTML and JSON.
+	if passedInst.Model != "" {
+		modelPath := "/models/" + passedInst.Model
+		modelHTML, ct := fetch(modelPath, "")
+		if !strings.Contains(ct, "text/html") {
+			t.Errorf("GET %s HTML Content-Type = %q, want text/html", modelPath, ct)
+		}
+		if !strings.Contains(string(modelHTML), passedInst.Model) || !strings.Contains(string(modelHTML), "Logical Plan") {
+			t.Errorf("model HTML missing model name or Logical Plan section")
+		}
+		modelJSON, ct := fetch(modelPath, "application/json")
+		if !strings.Contains(ct, "application/json") {
+			t.Errorf("GET %s JSON Content-Type = %q, want application/json", modelPath, ct)
+		}
+		var ms pb.ModelStatus
+		if err := protojson.Unmarshal(modelJSON, &ms); err != nil {
+			t.Fatalf("protojson.Unmarshal ModelStatus: %v\n%s", err, string(modelJSON))
+		}
+		if ms.Model == nil || ms.Model.InstanceCount < 1 || ms.Model.ServingInstances < 1 {
+			t.Errorf("expected ModelStatus with >=1 serving instance, got: %+v", ms.Model)
+		}
+		if ms.LogicalPlan == nil || len(ms.LogicalPlan.Segments) == 0 {
+			t.Errorf("expected ModelStatus with non-empty logical_plan, got: %+v", ms.LogicalPlan)
+		}
+		if len(ms.Instances) == 0 {
+			t.Errorf("expected ModelStatus with at least one instance")
+		}
+	}
+
+	// Verify clicking through to the instance's plan renders EXPLAIN / EXPLAIN ANALYZE HTML and ModelTree JSON.
 	planHTML, ct := fetch(planPath, "")
 	if !strings.Contains(ct, "text/html") {
 		t.Errorf("GET %s HTML Content-Type = %q, want text/html", planPath, ct)

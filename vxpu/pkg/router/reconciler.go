@@ -484,6 +484,24 @@ func (r *ModelReconciler) Snapshot() []InstanceSnapshot {
 	return out
 }
 
+// PlanHash returns the current observed plan hash for key, falling back to the
+// reconciler's emitted plan hash when the executor has not reported one yet.
+func (r *ModelReconciler) PlanHash(key string) string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	inst := r.get(key)
+	if inst == nil || inst.desired == nil {
+		return ""
+	}
+	if inst.status.PlanHash != "" {
+		return inst.status.PlanHash
+	}
+	if inst.plan != nil {
+		return inst.plan.GetPlanHash()
+	}
+	return inst.desired.Request.GetPlanFile().GetPlanHash()
+}
+
 // InstancePlan returns the execution plan and graph inputs for one instance key.
 // It returns false when key is not an active desired instance in the reconciler.
 func (r *ModelReconciler) InstancePlan(key string) (InstancePlanData, bool) {

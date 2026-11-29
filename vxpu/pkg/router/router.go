@@ -115,6 +115,8 @@ type Server struct {
 	vocabs map[string]*pb.GetVocabResponse
 	// stats records statistics for models served by name, or is nil when modelstore is not configured.
 	stats *statsStore
+	// liveStats records in-memory live serving statistics per physical instance and plan_hash.
+	liveStats *liveStatsStore
 	// externalModelstoreURL is modelstore's address for external executors
 	// (VMs outside the cluster, which cannot resolve its Service).
 	externalModelstoreURL string
@@ -175,6 +177,7 @@ func NewServer(clientset kubernetes.Interface, namespace, imageName, accelerator
 		registeredModels:     make(map[string]modelRef),
 		models:               make(map[string]modelState),
 		vocabs:               make(map[string]*pb.GetVocabResponse),
+		liveStats:            newLiveStatsStore(),
 		flights:              collections.NewDeduplicator[string, string](),
 		compileResources:     defaultCompileResources(),
 		compilePoll:          5 * time.Second,
@@ -1253,6 +1256,13 @@ func (s *Server) NewSession(ctx context.Context, req *pb.NewSessionRequest) (*pb
 	}, nil
 }
 
+func (s *Server) instancePlanHash(modelKey string) string {
+	if s.reconciler == nil {
+		return ""
+	}
+	return s.reconciler.PlanHash(modelKey)
+}
+
 // proxyChat forwards a ChatRequest to the executor via ExecuteChat, sampling telemetry
 // for stats if configured.
 func (s *Server) proxyChat(ctx context.Context, modelKey, backendSessionID string, chatReq *pb.ChatRequest, telemetry pb.Telemetry) (*pb.ExecuteChatResponse, error) {
@@ -1266,6 +1276,10 @@ func (s *Server) proxyChat(ctx context.Context, modelKey, backendSessionID strin
 	}
 	client := pb.NewExecutorClient(conn)
 
+	planHash := s.instancePlanHash(modelKey)
+	finishLive := s.liveStats.Begin(modelKey, planHash)
+	defer finishLive()
+
 	backend := &pb.ExecuteChatRequest{
 		Request:   proto.Clone(chatReq).(*pb.ChatRequest),
 		Telemetry: telemetry,
@@ -1273,7 +1287,7 @@ func (s *Server) proxyChat(ctx context.Context, modelKey, backendSessionID strin
 	backend.Request.SessionId = backendSessionID
 	ref, executor, recorded := s.statsTarget(modelKey)
 	asked := backend.GetTelemetry() != pb.Telemetry_TELEMETRY_NONE
-	if recorded && !asked && s.stats.sampleTelemetry() {
+	if !asked && ((recorded && s.stats.sampleTelemetry()) || (!recorded && s.liveStats.SampleTelemetry())) {
 		backend.Telemetry = pb.Telemetry_TELEMETRY_SUMMARY
 	}
 	resp, err := client.ExecuteChat(ctx, backend)
@@ -1283,11 +1297,14 @@ func (s *Server) proxyChat(ctx context.Context, modelKey, backendSessionID strin
 	if s.reconciler != nil {
 		s.reconciler.Touch(modelKey)
 	}
+	innerResp := resp.GetResponse()
+	if innerResp != nil {
+		s.liveStats.Record(modelKey, planHash, innerResp.Generated, innerResp.PrefillMs, innerResp.MsPerToken, resp.TelemetryJson)
+	}
 	if !recorded {
 		return resp, nil
 	}
 	r := newRecord(ref, executor, "chat")
-	innerResp := resp.GetResponse()
 	if innerResp != nil {
 		r.PromptTokens, r.PrefilledTokens = innerResp.SessionTokens-innerResp.Generated, innerResp.NewPromptTokens
 		r.Generated, r.PrefillMs, r.MsPerToken = innerResp.Generated, innerResp.PrefillMs, innerResp.MsPerToken
@@ -1352,6 +1369,10 @@ func (s *Server) proxyGenerate(ctx context.Context, modelKey, backendSessionID s
 	}
 	client := pb.NewExecutorClient(conn)
 
+	planHash := s.instancePlanHash(modelKey)
+	finishLive := s.liveStats.Begin(modelKey, planHash)
+	defer finishLive()
+
 	backend := &pb.ExecuteRequest{
 		Request:   proto.Clone(genReq).(*pb.GenerateRequest),
 		Telemetry: telemetry,
@@ -1359,7 +1380,7 @@ func (s *Server) proxyGenerate(ctx context.Context, modelKey, backendSessionID s
 	backend.Request.SessionId = backendSessionID
 	ref, executor, recorded := s.statsTarget(modelKey)
 	asked := backend.GetTelemetry() != pb.Telemetry_TELEMETRY_NONE
-	if recorded && !asked && s.stats.sampleTelemetry() {
+	if !asked && ((recorded && s.stats.sampleTelemetry()) || (!recorded && s.liveStats.SampleTelemetry())) {
 		backend.Telemetry = pb.Telemetry_TELEMETRY_SUMMARY
 	}
 	upstream, err := client.Execute(ctx, backend)
@@ -1378,14 +1399,17 @@ func (s *Server) proxyGenerate(ctx context.Context, modelKey, backendSessionID s
 			s.reconciler.Touch(modelKey)
 		}
 		innerResp := resp.GetResponse()
-		if innerResp != nil && innerResp.Done && recorded {
-			r := newRecord(ref, executor, "generate")
-			r.PromptTokens, r.PrefilledTokens, r.Generated = innerResp.PromptTokens, innerResp.PrefilledTokens, innerResp.Generated
-			r.PrefillMs, r.MsPerToken, r.FinishReason = innerResp.PrefillMs, innerResp.MsPerToken, innerResp.FinishReason
-			if resp.TelemetryJson != "" {
-				r.Telemetry = json.RawMessage(resp.TelemetryJson)
+		if innerResp != nil && innerResp.Done {
+			s.liveStats.Record(modelKey, planHash, innerResp.Generated, innerResp.PrefillMs, innerResp.MsPerToken, resp.TelemetryJson)
+			if recorded {
+				r := newRecord(ref, executor, "generate")
+				r.PromptTokens, r.PrefilledTokens, r.Generated = innerResp.PromptTokens, innerResp.PrefilledTokens, innerResp.Generated
+				r.PrefillMs, r.MsPerToken, r.FinishReason = innerResp.PrefillMs, innerResp.MsPerToken, innerResp.FinishReason
+				if resp.TelemetryJson != "" {
+					r.Telemetry = json.RawMessage(resp.TelemetryJson)
+				}
+				s.stats.record(ctx, r)
 			}
-			s.stats.record(ctx, r)
 		}
 		if err := send(resp); err != nil {
 			return err

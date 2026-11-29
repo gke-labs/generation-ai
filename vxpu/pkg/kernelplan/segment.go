@@ -381,7 +381,7 @@ func AttachPlan(tree *planpb.ModelTree, artifactDir string, plan *planpb.PlanFil
 		for _, s := range plan.Sites {
 			if !matchedPlanSites[s.Id] {
 				tree.UnmatchedPlanSites = append(tree.UnmatchedPlanSites, s)
-			} else if record != nil {
+			} else if record != nil && len(recordSitesByID) > 0 {
 				if _, ok := recordSitesByID[s.Id]; !ok {
 					tree.UnmatchedPlanSites = append(tree.UnmatchedPlanSites, s)
 				}
