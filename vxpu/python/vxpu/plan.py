@@ -604,7 +604,8 @@ class Plan:
     """The physical plan of one engine. See the module docstring."""
 
     def __init__(self, device, external_dir=None, triton_available=None, given=None,
-                 plan_file: plan_pb2.PlanFile | None = None):
+                 plan_file: plan_pb2.PlanFile | None = None,
+                 apply_process_knobs: bool = True):
         """given: the switches the coordinator set ({VXPU_NAME: value}),
         read ahead of the environment."""
         given = dict(given or {})
@@ -625,11 +626,13 @@ class Plan:
                     raise ConfigError(f"the coordinator's {inline} must be a JSON object, not a path")
         token = _given.set(given)
         try:
-            self._choose(device, external_dir, triton_available, plan_file)
+            self._choose(device, external_dir, triton_available, plan_file,
+                         apply_process_knobs=apply_process_knobs)
         finally:
             _given.reset(token)
 
-    def _choose(self, device, external_dir, triton_available, plan_file=None):
+    def _choose(self, device, external_dir, triton_available, plan_file=None,
+                apply_process_knobs: bool = True):
         self.device = str(device)
         self.device_type = self.device.split(":")[0]
         self.hardware = probe_hardware(device)
@@ -718,8 +721,9 @@ class Plan:
             if wanted and self.hardware.get("gpu") and wanted != self.hardware["gpu"]:
                 raise ConfigError(f"VXPU_PLAN_TABLE: the table is for {wanted!r}, this engine runs on "
                                   f"{self.hardware['gpu']!r}")
-            apply_knobs(self.table.get("knobs"))
-        else:
+            if apply_process_knobs:
+                apply_knobs(self.table.get("knobs"))
+        elif apply_process_knobs:
             apply_knobs(None)
         sites = len(self.table.get("sites") or []) if self.table else 0
         knobs = len(self.table.get("knobs") or {}) if self.table else 0

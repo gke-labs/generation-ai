@@ -190,6 +190,20 @@ if ! grep -F -q -e "--- PASS: TestMultiShardInt4PlanAndExecute" /tmp/multishard_
 fi
 rm -f /tmp/multishard_int4_test.out
 
+# Run Go-driven separate draft-model speculation exactness and refusal test on CPU.
+# In this job a skip or failure is fatal.
+if ! (cd "${REPO_ROOT}/vxpu" && go test -v -count=1 -run "^TestSeparateDraftSpeculationOverGRPC$" ./pkg/kernelplan) > /tmp/separate_draft_spec_test.out 2>&1; then
+  cat /tmp/separate_draft_spec_test.out
+  echo "Error: TestSeparateDraftSpeculationOverGRPC did not pass" >&2
+  exit 1
+fi
+cat /tmp/separate_draft_spec_test.out
+if ! grep -F -q -e "--- PASS: TestSeparateDraftSpeculationOverGRPC" /tmp/separate_draft_spec_test.out; then
+  echo "Error: TestSeparateDraftSpeculationOverGRPC skipped or did not pass" >&2
+  exit 1
+fi
+rm -f /tmp/separate_draft_spec_test.out
+
 # Pin pyright version so upstream releases do not break unrelated PRs; bump in its own change.
 uv pip install "pyright==1.1.414"
 pyright -p vxpu/python

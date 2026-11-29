@@ -416,5 +416,19 @@ if ! grep -F -q -e "--- PASS: TestVerifyPlanEquivalence_GPU_Int4Linear" /tmp/pla
 fi
 rm -f /tmp/plan_equivalence_gpu_test.out
 
+# Run Go-driven separate draft-model speculation exactness and refusal test on L4 GPU.
+# In this job a skip or failure is fatal.
+if ! (cd "${REPO_ROOT}/vxpu" && VXPU_TEST_DEVICE=cuda go test -v -count=1 -run "^TestSeparateDraftSpeculationOverGRPC$" ./pkg/kernelplan) > /tmp/separate_draft_spec_gpu_test.out 2>&1; then
+  cat /tmp/separate_draft_spec_gpu_test.out
+  echo "Error: TestSeparateDraftSpeculationOverGRPC on GPU did not pass" >&2
+  exit 1
+fi
+cat /tmp/separate_draft_spec_gpu_test.out
+if ! grep -F -q -e "--- PASS: TestSeparateDraftSpeculationOverGRPC" /tmp/separate_draft_spec_gpu_test.out; then
+  echo "Error: TestSeparateDraftSpeculationOverGRPC on GPU skipped or did not pass" >&2
+  exit 1
+fi
+rm -f /tmp/separate_draft_spec_gpu_test.out
+
 # Print the read op's kernel-check line on the runner's GPU card.
 python -m vxpu.kernel_tools.check vxpu::read gpu_triton --shapes 268435456 --device cuda

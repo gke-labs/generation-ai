@@ -60,7 +60,7 @@ INSTANCE_PHASE_REFUSED: InstancePhase
 INSTANCE_PHASE_FAILED: InstancePhase
 
 class LoadModelRequest(_message.Message):
-    __slots__ = ("manifest_json", "binding_json", "prefill_graph", "decode_graph", "plan", "plan_file", "goal")
+    __slots__ = ("manifest_json", "binding_json", "prefill_graph", "decode_graph", "plan", "plan_file", "goal", "verify_graph")
     class PlanEntry(_message.Message):
         __slots__ = ("key", "value")
         KEY_FIELD_NUMBER: _ClassVar[int]
@@ -75,6 +75,7 @@ class LoadModelRequest(_message.Message):
     PLAN_FIELD_NUMBER: _ClassVar[int]
     PLAN_FILE_FIELD_NUMBER: _ClassVar[int]
     GOAL_FIELD_NUMBER: _ClassVar[int]
+    VERIFY_GRAPH_FIELD_NUMBER: _ClassVar[int]
     manifest_json: str
     binding_json: str
     prefill_graph: bytes
@@ -82,7 +83,8 @@ class LoadModelRequest(_message.Message):
     plan: _containers.ScalarMap[str, str]
     plan_file: _plan_pb2.PlanFile
     goal: _plan_pb2.PlanGoal
-    def __init__(self, manifest_json: _Optional[str] = ..., binding_json: _Optional[str] = ..., prefill_graph: _Optional[bytes] = ..., decode_graph: _Optional[bytes] = ..., plan: _Optional[_Mapping[str, str]] = ..., plan_file: _Optional[_Union[_plan_pb2.PlanFile, _Mapping]] = ..., goal: _Optional[_Union[_plan_pb2.PlanGoal, str]] = ...) -> None: ...
+    verify_graph: bytes
+    def __init__(self, manifest_json: _Optional[str] = ..., binding_json: _Optional[str] = ..., prefill_graph: _Optional[bytes] = ..., decode_graph: _Optional[bytes] = ..., plan: _Optional[_Mapping[str, str]] = ..., plan_file: _Optional[_Union[_plan_pb2.PlanFile, _Mapping]] = ..., goal: _Optional[_Union[_plan_pb2.PlanGoal, str]] = ..., verify_graph: _Optional[bytes] = ...) -> None: ...
 
 class LoadModelResponse(_message.Message):
     __slots__ = ("success",)

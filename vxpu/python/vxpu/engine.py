@@ -455,19 +455,23 @@ class Engine:
                  _copy_worker_hook=None, progress_callback=None,
                  plan: plan_pb2.PlanFile | None = None,
                  run_record_file=None, step_plan_file=None,
-                 step_plan_out_file=None):
+                 step_plan_out_file=None,
+                 apply_process_knobs: bool = True):
         from transformers import AutoTokenizer
         from transformers.models.auto.configuration_auto import (
             CONFIG_MAPPING)
 
         self.artifact_dir = artifact_dir
         self.device = device
+        self._cas_dir = cas_dir
         self._copy_worker_hook = _copy_worker_hook or self._copy_worker_hook
         self.progress_callback = progress_callback
 
         merged_given = dict(plan_given or {})
         run_record_path, _ = env_text("VXPU_RUN_RECORD", None)
-        self.run_record_file = run_record_file or run_record_path
+        self.run_record_file = (
+            run_record_path if run_record_file is None else (run_record_file or None)
+        )
         self.checks = {}
 
         self._plan_file: plan_pb2.PlanFile | None = plan
@@ -501,7 +505,13 @@ class Engine:
 
         # The physical plan: every choice about how this engine runs the
         # artifact, made here once and reported by explain() (plan.py).
-        self.plan = Plan(device, external_dir=external_dir, given=merged_given, plan_file=plan)
+        self.plan = Plan(
+            device,
+            external_dir=external_dir,
+            given=merged_given,
+            plan_file=plan,
+            apply_process_knobs=apply_process_knobs,
+        )
         speculation.check_plan_compatibility(self._plan_file, self.plan)
         if self._plan_file is not None and self._plan_file.segments:
             segments.check_plan(self._plan_file, self.device, self.plan["aoti_cache_dir"])
@@ -524,7 +534,7 @@ class Engine:
         with open(os.path.join(artifact_dir, "binding.json")) as f:
             self.binding = json.load(f)
         self._speculation = speculation.resolve_speculation(
-            self._plan_file, self.artifact_dir, self.binding
+            self._plan_file, self.artifact_dir, self.binding, self.manifest
         )
         if cas_dir:
             os.makedirs(cas_dir, exist_ok=True)
@@ -592,6 +602,7 @@ class Engine:
         self._next_id = 0
         self._lock = threading.Lock()
         self._draft = None
+        self._drafter: speculation.DraftRuntime | None = None
         self._verify = None
         self._decode_split = None
         self._dataflow_graph = None
@@ -1031,18 +1042,23 @@ class Engine:
         assert shared > 0, "prefill/decode share no cache state"
         if self._speculation is not None:
             spec = self._speculation.spec
-            self._draft = load_program(
-                os.path.join(self.artifact_dir, spec.draft_program),
-                tensors, self.device).module()
             self._verify = load_program(
                 os.path.join(self.artifact_dir, spec.verify_program),
                 tensors, self.device).module()
             verify_shared = share_state(
                 self._prefill, self._verify, self.binding["state"])
             assert verify_shared > 0, "prefill/verify share no cache state"
-            draft_shared = share_state(
-                self._prefill, self._draft, self.binding["state"])
-            assert draft_shared > 0, "prefill/draft share no cache state"
+            if spec.is_separate_model:
+                self._drafter = self._speculation.adapter.load_draft_runtime(
+                    spec, self.device, cas_dir=self._cas_dir
+                )
+            else:
+                self._draft = load_program(
+                    os.path.join(self.artifact_dir, spec.draft_program),
+                    tensors, self.device).module()
+                draft_shared = share_state(
+                    self._prefill, self._draft, self.binding["state"])
+                assert draft_shared > 0, "prefill/draft share no cache state"
         self._bind(scratch)  # aliases -> the canonical tensors, all graphs
         self._decode_run = self._decode
         self._prefill_run = self._prefill
@@ -1263,6 +1279,26 @@ class Engine:
         if self._resident is not None and self._resident_owner is session["state"]:
             for tensor in self._resident.values():
                 tensor.zero_()
+        if self._drafter is not None and session.get("draft_session_id") is not None:
+            self._drafter.reset_session(session["draft_session_id"])
+
+    def reset_session(self, session_id: str) -> None:
+        """Zeroes the KV cache state and cached token history for session_id."""
+        session = self.sessions[session_id]
+        self._reset_state(session)
+        session["cached_ids"] = []
+
+    def bind_session(self, session_id: str) -> None:
+        """Binds this engine's graphs to session_id's KV cache state."""
+        self._bind(self.sessions[session_id]["state"])
+
+    def prefill_step(self, input_ids: torch.Tensor, cache_position: torch.Tensor) -> torch.Tensor:
+        """Runs one prefill graph invocation on the currently bound session state."""
+        return self._prefill_run(input_ids=input_ids, cache_position=cache_position)
+
+    def decode_step(self, input_ids: torch.Tensor, cache_position: torch.Tensor) -> torch.Tensor:
+        """Runs one decode graph invocation on the currently bound session state."""
+        return self._decode_run(input_ids=input_ids, cache_position=cache_position)
 
     def _bind(self, state):
         """Make `state` the one the graphs read and write.
@@ -1328,6 +1364,9 @@ class Engine:
                 # stream never leaves it describing a cache that is not
                 # there.
                 "cached_ids": [],
+                "draft_session_id": (
+                    self._drafter.new_session() if self._drafter is not None else None
+                ),
             }
         return session_id
 
@@ -1712,13 +1751,18 @@ class Engine:
                 pos = len(cached)
                 step_started = time.perf_counter() if record_steps else 0.0
                 # Fall back to single-token decode when speculation is off, when
-                # only one token remains, or when verify would pass max_cache_len.
+                # only one token remains, or when verify would pass the cache limit.
+                spec_max_cache = (
+                    min(self.max_cache_len, spec_cfg.spec.draft_max_cache_len)
+                    if spec_cfg is not None and spec_cfg.spec.draft_max_cache_len > 0
+                    else self.max_cache_len
+                )
                 if (
                     spec_cfg is not None
                     and remaining > 1
-                    and pos + spec_cfg.spec.step_span <= self.max_cache_len
+                    and pos + spec_cfg.spec.step_span <= spec_max_cache
                 ):
-                    assert self._draft is not None and self._verify is not None
+                    assert self._verify is not None
                     accepted_drafts, verified_next = speculation.step_fixed(
                         spec_cfg,
                         self._draft,
@@ -1728,6 +1772,8 @@ class Engine:
                         cached,
                         sampler,
                         self.device,
+                        draft_runtime=self._drafter,
+                        draft_session_id=session.get("draft_session_id"),
                         logits_sink=logits_sink,
                         logits_start_pos=len(token_ids),
                         max_emit=remaining,

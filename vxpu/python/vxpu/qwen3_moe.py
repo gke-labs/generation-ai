@@ -20,6 +20,7 @@ Keeps Qwen3-MoE architecture, Hugging Face safetensors naming, and packed INT4
 lower.py, stepgraph.py, kernels/, and the Go planner stay model-agnostic.
 """
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import json
 import os
@@ -32,8 +33,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from . import ops
+from . import ops, speculation
 from .rehydrate import repack_int4
+from .speculation import DrafterSpec, DraftRuntime, ProgramCallable, SeparateModelDrafter
 
 MODEL_TYPE: str = "qwen3_moe"
 _DTYPES: dict[str, torch.dtype] = {
@@ -854,11 +856,16 @@ def load_checkpoint(model_dir: str, max_cache_len: int, device: str = "cpu") -> 
 
 
 def export_graphs(
-    model: Qwen3MoeForCausalLM, max_cache_len: int, min_prefill_len: int
-) -> tuple[torch.export.ExportedProgram, torch.export.ExportedProgram]:
-    """Exports grouped_mm prefill and batched 1-token decode programs on the meta device."""
+    model: Qwen3MoeForCausalLM,
+    max_cache_len: int,
+    min_prefill_len: int,
+    step_tokens: int | None = None,
+) -> tuple[torch.export.ExportedProgram, torch.export.ExportedProgram, torch.export.ExportedProgram | None]:
+    """Exports grouped_mm prefill, 1-token decode, and optional multi-row verify programs."""
     import torch.fx.experimental._config as fx_config
 
+    if step_tokens is not None and (step_tokens < 1 or step_tokens > max_cache_len):
+        raise ValueError(f"step_tokens ({step_tokens}) must be in [1, {max_cache_len}]")
     fx_config.backed_size_oblivious = True
     seq = torch.export.Dim("seq", min=min_prefill_len, max=max_cache_len)
     ex_len = min(max(min_prefill_len, 4), max_cache_len)
@@ -873,21 +880,123 @@ def export_graphs(
             model, (), kwargs={"input_ids": torch.zeros(1, 1, dtype=torch.long), "cache_position": torch.zeros(1, dtype=torch.long)},
             strict=False,
         )
-    return prefill, decode
+        verify: torch.export.ExportedProgram | None = None
+        if step_tokens is not None and step_tokens > 1:
+            verify = torch.export.export(
+                model,
+                (),
+                kwargs={
+                    "input_ids": torch.zeros(1, step_tokens, dtype=torch.long),
+                    "cache_position": torch.arange(step_tokens, dtype=torch.long),
+                },
+                strict=False,
+            )
+    return prefill, decode, verify
 
 
-def drafter_adapter() -> None:
-    """Returns None because Qwen3-MoE exports no speculative drafter."""
-    return None
+class Qwen3MoeDrafterAdapter:
+    """Separate-model drafter contract for Qwen3-MoE artifacts with multi-row verify.pt2."""
+
+    def drafter_spec(
+        self,
+        artifact_dir: str,
+        binding: Mapping[str, object],
+        manifest: Mapping[str, object] | None = None,
+        draft_artifact: str = "",
+        has_verify_graph: bool = False,
+    ) -> DrafterSpec | None:
+        """Validates target verify.pt2 and separate draft_artifact compatibility."""
+        if not draft_artifact:
+            raise ValueError(
+                "qwen3_moe has no embedded drafter; specify PlanFile.speculation.draft_artifact"
+            )
+        step_tokens_raw = binding.get("step_tokens")
+        if (
+            not isinstance(step_tokens_raw, int)
+            or isinstance(step_tokens_raw, bool)
+            or step_tokens_raw <= 1
+        ):
+            raise ValueError(
+                f"artifact {artifact_dir!r} does not export multi-row verify "
+                f"(step_tokens={step_tokens_raw!r})"
+            )
+        verify_path = os.path.join(artifact_dir, "verify.pt2")
+        if not has_verify_graph and not os.path.isfile(verify_path):
+            raise ValueError(f"artifact {artifact_dir!r} is missing verify.pt2")
+        draft_max_cache_len = speculation.validate_separate_draft_artifact(
+            draft_artifact, manifest, step_tokens_raw
+        )
+        return DrafterSpec(
+            draft_program="",
+            verify_program="verify.pt2",
+            draft_block=0,
+            verify_step_tokens=step_tokens_raw,
+            draft_artifact=draft_artifact,
+            draft_max_cache_len=draft_max_cache_len,
+        )
+
+    def load_draft_runtime(
+        self,
+        spec: DrafterSpec,
+        device: str,
+        *,
+        cas_dir: str | None = None,
+    ) -> DraftRuntime | None:
+        """Loads the separate draft-model runtime for spec.draft_artifact."""
+        return SeparateModelDrafter(spec.draft_artifact, device=device, cas_dir=cas_dir)
+
+    def draft_tokens(
+        self,
+        draft_module: ProgramCallable,
+        token_id: int,
+        position: int,
+        depth: int,
+        device: str,
+    ) -> list[int]:
+        """Unused because Qwen3-MoE drafts through SeparateModelDrafter."""
+        raise RuntimeError(
+            "Qwen3MoeDrafterAdapter uses a separate draft model runtime, not draft.pt2"
+        )
+
+    def verify_logits(
+        self,
+        verify_module: ProgramCallable,
+        token_id: int,
+        draft_ids: Sequence[int],
+        position: int,
+        step_tokens: int,
+        device: str,
+    ) -> torch.Tensor:
+        """Runs multi-row verify.pt2 on [token_id, *draft_ids] padded to step_tokens rows."""
+        row = [token_id, *draft_ids]
+        if len(row) < step_tokens:
+            row.extend([row[-1]] * (step_tokens - len(row)))
+        return verify_module(
+            input_ids=torch.tensor([row], dtype=torch.long, device=device),
+            cache_position=torch.arange(
+                position, position + step_tokens, dtype=torch.long, device=device
+            ),
+        )
 
 
-def binding_extras(cfg: Qwen3MoeConfig, model: Qwen3MoeForCausalLM) -> dict[str, Any]:
+def drafter_adapter() -> Qwen3MoeDrafterAdapter:
+    """Returns the Qwen3-MoE separate-model drafter adapter."""
+    return Qwen3MoeDrafterAdapter()
+
+
+def binding_extras(
+    cfg: Qwen3MoeConfig,
+    model: Qwen3MoeForCausalLM,
+    *,
+    step_tokens: int | None = None,
+) -> dict[str, Any]:
     """Builds model-specific metadata recorded in binding.json."""
+    extras: dict[str, Any] = {"model_type": MODEL_TYPE}
+    if step_tokens is not None and step_tokens > 1:
+        extras["step_tokens"] = step_tokens
     int4_modules = sum(isinstance(m, (Int4Linear, Int4MoeExperts)) for m in model.modules())
-    if cfg.quant is None and int4_modules == 0:
-        return {}
-    return {
-        "quantization": {
+    if cfg.quant is not None or int4_modules > 0:
+        extras["quantization"] = {
             "quant_method": cfg.quant.quant_method if cfg.quant is not None else "int4",
             "bits": 4,
             "group_size": cfg.quant.group_size if cfg.quant is not None else 128,
@@ -896,4 +1005,4 @@ def binding_extras(cfg: Qwen3MoeConfig, model: Qwen3MoeForCausalLM) -> dict[str,
             "checkpoint_format": cfg.quant.checkpoint_format if cfg.quant is not None else "",
             "int4_modules": int4_modules,
         }
-    }
+    return extras

@@ -1361,6 +1361,26 @@ func TestPlanHash_ComputesDeterministicIdentity(t *testing.T) {
 	if hSpec3 == hSpec2 {
 		t.Errorf("different speculation depths produced the same hash: %s", hSpec3)
 	}
+
+	withDraftA := proto.Clone(withSpec3).(*planpb.PlanFile)
+	withDraftA.Speculation.DraftArtifact = "/artifacts/qwen3-0.6b"
+	hDraftA, err := PlanHash(withDraftA)
+	if err != nil {
+		t.Fatalf("PlanHash with draft_artifact A: %v", err)
+	}
+	if hDraftA == hSpec3 {
+		t.Errorf("adding draft_artifact produced the same hash: %s", hDraftA)
+	}
+
+	withDraftB := proto.Clone(withDraftA).(*planpb.PlanFile)
+	withDraftB.Speculation.DraftArtifact = "/artifacts/qwen3-1.7b"
+	hDraftB, err := PlanHash(withDraftB)
+	if err != nil {
+		t.Fatalf("PlanHash with draft_artifact B: %v", err)
+	}
+	if hDraftB == hDraftA {
+		t.Errorf("different draft_artifact values produced the same hash: %s", hDraftB)
+	}
 }
 
 func TestEnsurePlanIdentity(t *testing.T) {

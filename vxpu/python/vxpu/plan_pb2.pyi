@@ -260,12 +260,14 @@ class PlanSite(_message.Message):
     def __init__(self, id: _Optional[str] = ..., kind: _Optional[_Union[SiteKind, str]] = ..., shape: _Optional[_Iterable[int]] = ..., row_counts: _Optional[_Iterable[int]] = ..., strategy: _Optional[str] = ..., stats: _Optional[_Union[SiteExecutionStats, _Mapping]] = ..., body: _Optional[str] = ..., executed_bodies: _Optional[_Iterable[_Union[ExecutedBody, _Mapping]]] = ..., measured: _Optional[bool] = ..., body_reason: _Optional[str] = ...) -> None: ...
 
 class SpeculationPlan(_message.Message):
-    __slots__ = ("policy", "depth")
+    __slots__ = ("policy", "depth", "draft_artifact")
     POLICY_FIELD_NUMBER: _ClassVar[int]
     DEPTH_FIELD_NUMBER: _ClassVar[int]
+    DRAFT_ARTIFACT_FIELD_NUMBER: _ClassVar[int]
     policy: SpeculationPolicy
     depth: int
-    def __init__(self, policy: _Optional[_Union[SpeculationPolicy, str]] = ..., depth: _Optional[int] = ...) -> None: ...
+    draft_artifact: str
+    def __init__(self, policy: _Optional[_Union[SpeculationPolicy, str]] = ..., depth: _Optional[int] = ..., draft_artifact: _Optional[str] = ...) -> None: ...
 
 class PlanFile(_message.Message):
     __slots__ = ("artifact_md5", "tree_commit", "sites", "stats", "knobs", "segments", "goal", "plan_hash", "speculation")

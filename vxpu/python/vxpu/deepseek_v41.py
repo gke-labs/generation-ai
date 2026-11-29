@@ -447,8 +447,16 @@ class DeepSeekDrafterAdapter:
         self,
         artifact_dir: str,
         binding: Mapping[str, object],
+        manifest: Mapping[str, object] | None = None,
+        draft_artifact: str = "",
+        has_verify_graph: bool = False,
     ) -> DrafterSpec | None:
         """Reads DSpark drafter and verify program facts from binding.json and artifact_dir."""
+        del manifest
+        if draft_artifact:
+            raise ValueError(
+                "deepseek_v41 uses its embedded DSpark drafter and does not accept draft_artifact"
+            )
         draft_meta = binding.get("draft")
         step_tokens_raw = binding.get("step_tokens")
         draft_path = os.path.join(artifact_dir, "draft.pt2")
@@ -456,6 +464,7 @@ class DeepSeekDrafterAdapter:
         if (
             draft_meta is None
             and not os.path.isfile(draft_path)
+            and not has_verify_graph
             and not os.path.isfile(verify_path)
         ):
             return None
@@ -478,7 +487,7 @@ class DeepSeekDrafterAdapter:
             )
         if not os.path.isfile(draft_path):
             raise ValueError(f"artifact {artifact_dir!r} is missing draft.pt2")
-        if not os.path.isfile(verify_path):
+        if not has_verify_graph and not os.path.isfile(verify_path):
             raise ValueError(f"artifact {artifact_dir!r} is missing verify.pt2")
         return DrafterSpec(
             draft_program="draft.pt2",
@@ -486,6 +495,17 @@ class DeepSeekDrafterAdapter:
             draft_block=block,
             verify_step_tokens=step_tokens_raw,
         )
+
+    def load_draft_runtime(
+        self,
+        spec: DrafterSpec,
+        device: str,
+        *,
+        cas_dir: str | None = None,
+    ) -> None:
+        """Returns None because DeepSeek-V4.1 uses its embedded draft.pt2 program."""
+        del spec, device, cas_dir
+        return None
 
     def draft_tokens(
         self,

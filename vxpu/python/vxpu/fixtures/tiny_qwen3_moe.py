@@ -21,6 +21,7 @@ INT4 AWQ, or packed INT4 GPTQ format without downloading any external weights.
 """
 
 import argparse
+from collections.abc import Mapping
 import json
 import os
 from typing import Any
@@ -274,6 +275,92 @@ def write(
         json.dump(config, f, indent=2, sort_keys=True)
     _write_safetensors(out_dir, state, num_shards)
     with open(os.path.join(out_dir, "generation_config.json"), "w", encoding="utf-8") as f:
+        json.dump({"do_sample": False}, f)
+    return out_dir
+
+
+def write_draft(
+    out_dir: str,
+    *,
+    vocab_size: int = VOCAB_SIZE,
+    dtype: torch.dtype = torch.bfloat16,
+    seed: int = 29,
+    transitions: Mapping[int, int] | None = None,
+) -> str:
+    """Writes a tiny deterministic dense Qwen3 draft checkpoint and returns its path.
+
+    When transitions maps token IDs (src -> dst), embeds strong orthogonal
+    residual features in embed_tokens and lm_head so the draft model proposes
+    those transitions while still running real attention and KV cache layers.
+    """
+    os.makedirs(out_dir, exist_ok=True)
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    hidden = 64
+    intermediate = 128
+    heads = 2
+    kv_heads = 1
+    head_dim = 32
+    q_dim = heads * head_dim
+    kv_dim = kv_heads * head_dim
+
+    config: dict[str, Any] = {
+        "architectures": ["Qwen3ForCausalLM"],
+        "model_type": "qwen3",
+        "vocab_size": vocab_size,
+        "hidden_size": hidden,
+        "intermediate_size": intermediate,
+        "num_hidden_layers": 1,
+        "num_attention_heads": heads,
+        "num_key_value_heads": kv_heads,
+        "head_dim": head_dim,
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 1000000.0,
+        "rope_parameters": {"rope_type": "default", "rope_theta": 1000000.0},
+        "hidden_act": "silu",
+        "attention_bias": False,
+        "tie_word_embeddings": False,
+        "max_position_embeddings": 1024,
+        "torch_dtype": _dtype_name(dtype),
+        "dtype": _dtype_name(dtype),
+    }
+
+    embed = _rand_weight((vocab_size, hidden), gen, dtype, std=0.04)
+    lm_head = _rand_weight((vocab_size, hidden), gen, dtype, std=0.04)
+    if transitions:
+        embed_f = embed.float()
+        head_f = lm_head.float()
+        for slot, (src, dst) in enumerate(transitions.items()):
+            if slot >= hidden or src < 0 or src >= vocab_size or dst < 0 or dst >= vocab_size:
+                continue
+            embed_f[src].zero_()
+            embed_f[src, slot] = 2.5
+            head_f[:, slot] = -2.0
+            head_f[dst, slot] = 20.0
+        embed = embed_f.to(dtype)
+        lm_head = head_f.to(dtype)
+
+    state: dict[str, torch.Tensor] = {
+        "model.embed_tokens.weight": embed,
+        "model.layers.0.input_layernorm.weight": torch.ones((hidden,), dtype=dtype),
+        "model.layers.0.post_attention_layernorm.weight": torch.ones((hidden,), dtype=dtype),
+        "model.layers.0.self_attn.q_norm.weight": torch.ones((head_dim,), dtype=dtype),
+        "model.layers.0.self_attn.k_norm.weight": torch.ones((head_dim,), dtype=dtype),
+        "model.layers.0.self_attn.q_proj.weight": _rand_weight((q_dim, hidden), gen, dtype, std=0.03),
+        "model.layers.0.self_attn.k_proj.weight": _rand_weight((kv_dim, hidden), gen, dtype, std=0.03),
+        "model.layers.0.self_attn.v_proj.weight": _rand_weight((kv_dim, hidden), gen, dtype, std=0.03),
+        "model.layers.0.self_attn.o_proj.weight": _rand_weight((hidden, q_dim), gen, dtype, std=0.01),
+        "model.layers.0.mlp.gate_proj.weight": _rand_weight((intermediate, hidden), gen, dtype, std=0.03),
+        "model.layers.0.mlp.up_proj.weight": _rand_weight((intermediate, hidden), gen, dtype, std=0.03),
+        "model.layers.0.mlp.down_proj.weight": _rand_weight((hidden, intermediate), gen, dtype, std=0.01),
+        "model.norm.weight": torch.ones((hidden,), dtype=dtype),
+        "lm_head.weight": lm_head,
+    }
+
+    with open(os.path.join(out_dir, "config.json"), "w") as f:
+        json.dump(config, f, indent=2, sort_keys=True)
+    save_file_fn: Any = getattr(safetensors.torch, "save_file")
+    save_file_fn(state, os.path.join(out_dir, "model.safetensors"))
+    with open(os.path.join(out_dir, "generation_config.json"), "w") as f:
         json.dump({"do_sample": False}, f)
     return out_dir
 
