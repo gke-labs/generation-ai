@@ -1675,6 +1675,7 @@ func TestPlanArtifact_Int4LinearAndMoeSelectsGpuTriton(t *testing.T) {
 					"x_lin": {"sizes": [{"as_int": 1}, {"as_int": 1}, {"as_int": 2048}]},
 					"sc_lin": {"sizes": [{"as_int": 16}, {"as_int": 2048}]},
 					"x_moe": {"sizes": [{"as_int": 1}, {"as_int": 2048}]},
+					"logits_moe": {"sizes": [{"as_int": 1}, {"as_int": 128}]},
 					"ids_moe": {"sizes": [{"as_int": 1}, {"as_int": 8}]},
 					"sc_moe": {"sizes": [{"as_int": 128}, {"as_int": 16}, {"as_int": 768}]}
 				},
@@ -1688,6 +1689,17 @@ func TestPlanArtifact_Int4LinearAndMoeSelectsGpuTriton(t *testing.T) {
 						],
 						"outputs": [{"as_tensor": {"name": "int4_linear"}}],
 						"metadata": {"nn_module_stack": "L['self'].model.layers[0].self_attn.q_proj,model.layers.0.self_attn.q_proj"}
+					},
+					{
+						"name": "moe_topk_softmax",
+						"target": "torch.ops.vxpu.moe_topk_softmax.default",
+						"inputs": [
+							{"name": "logits", "arg": {"as_tensor": {"name": "logits_moe"}}},
+							{"name": "top_k", "arg": {"as_int": 8}},
+							{"name": "renormalize", "arg": {"as_bool": true}}
+						],
+						"outputs": [{"as_tensor": {"name": "moe_topk_softmax"}}],
+						"metadata": {"nn_module_stack": "L['self'].model.layers[0].mlp,model.layers.0.mlp"}
 					},
 					{
 						"name": "int4_moe",
@@ -1718,11 +1730,13 @@ func TestPlanArtifact_Int4LinearAndMoeSelectsGpuTriton(t *testing.T) {
 					{"user_input": {"arg": {"as_tensor": {"name": "x_lin"}}}},
 					{"parameter": {"arg": {"name": "sc_lin"}, "parameter_name": "model.layers.0.self_attn.q_proj.scales"}},
 					{"user_input": {"arg": {"as_tensor": {"name": "x_moe"}}}},
+					{"user_input": {"arg": {"as_tensor": {"name": "logits_moe"}}}},
 					{"user_input": {"arg": {"as_tensor": {"name": "ids_moe"}}}},
 					{"parameter": {"arg": {"name": "sc_moe"}, "parameter_name": "model.layers.0.mlp.experts.gate_scales"}}
 				],
 				"output_specs": [
 					{"user_output": {"arg": {"as_tensor": {"name": "int4_linear"}}}},
+					{"user_output": {"arg": {"as_tensor": {"name": "moe_topk_softmax"}}}},
 					{"user_output": {"arg": {"as_tensor": {"name": "int4_moe"}}}},
 					{"user_output": {"arg": {"as_tensor": {"name": "int4_moe_swiglu"}}}}
 				]
@@ -1774,7 +1788,7 @@ func TestPlanArtifact_Int4LinearAndMoeSelectsGpuTriton(t *testing.T) {
 	for _, s := range plan.Sites {
 		byID[s.Id] = s
 	}
-	for _, id := range []string{"int4_linear", "int4_moe", "int4_moe_swiglu"} {
+	for _, id := range []string{"int4_linear", "moe_topk_softmax", "int4_moe", "int4_moe_swiglu"} {
 		ps, ok := byID[id]
 		if !ok {
 			t.Fatalf("missing PlanSite %q", id)
@@ -1798,7 +1812,7 @@ func TestPlanArtifact_Int4LinearAndMoeSelectsGpuTriton(t *testing.T) {
 		t.Fatalf("PlanArtifact rows=16 failed: %v", err)
 	}
 	for _, s := range prefillPlan.Sites {
-		if (s.Id == "int4_linear" || s.Id == "int4_moe" || s.Id == "int4_moe_swiglu") && s.Body != "reference" {
+		if (s.Id == "int4_linear" || s.Id == "moe_topk_softmax" || s.Id == "int4_moe" || s.Id == "int4_moe_swiglu") && s.Body != "reference" {
 			t.Errorf("rows=16 site %q body = %q, want reference", s.Id, s.Body)
 		}
 	}

@@ -395,7 +395,7 @@ func clonePlainTorchPlan(t *testing.T, src *planpb.PlanFile) *planpb.PlanFile {
 	return out
 }
 
-func assertSpeedPlanInt4Sites(t *testing.T, plan *planpb.PlanFile, device string) (int, int) {
+func assertSpeedPlanInt4Sites(t *testing.T, plan *planpb.PlanFile, device string) (int, int, int) {
 	t.Helper()
 	siteBody := make(map[string]string, len(plan.Sites))
 	for _, s := range plan.Sites {
@@ -403,7 +403,7 @@ func assertSpeedPlanInt4Sites(t *testing.T, plan *planpb.PlanFile, device string
 			siteBody[s.GetId()] = s.GetBody()
 		}
 	}
-	var linearSites, moeSites int
+	var linearSites, moeSites, routerSites int
 	for _, seg := range plan.Segments {
 		for _, cs := range seg.GetCallSites() {
 			body := siteBody[cs.GetNode()]
@@ -422,13 +422,18 @@ func assertSpeedPlanInt4Sites(t *testing.T, plan *planpb.PlanFile, device string
 				if device == "cuda" && body != "gpu_triton" {
 					t.Fatalf("speed plan selected body %q for %s site %s on CUDA, want gpu_triton", body, cs.GetOp(), cs.GetNode())
 				}
+			case "vxpu::moe_topk_softmax":
+				routerSites++
+				if device == "cuda" && body != "gpu_triton" {
+					t.Fatalf("speed plan selected body %q for vxpu::moe_topk_softmax site %s on CUDA, want gpu_triton", body, cs.GetNode())
+				}
 			}
 		}
 	}
-	if linearSites == 0 || moeSites == 0 {
-		t.Fatalf("expected both vxpu::int4_linear and vxpu::int4_moe sites in speed plan, got linear=%d moe=%d", linearSites, moeSites)
+	if linearSites == 0 || moeSites == 0 || routerSites == 0 {
+		t.Fatalf("expected vxpu::int4_linear, vxpu::int4_moe, and vxpu::moe_topk_softmax sites in speed plan, got linear=%d moe=%d router=%d", linearSites, moeSites, routerSites)
 	}
-	return linearSites, moeSites
+	return linearSites, moeSites, routerSites
 }
 
 func emitPlansForMultiShardCase(
@@ -439,7 +444,7 @@ func emitPlansForMultiShardCase(
 	aotiDir string,
 	machineKind string,
 	device string,
-) (*planpb.PlanFile, *planpb.PlanFile, int, int) {
+) (*planpb.PlanFile, *planpb.PlanFile, int, int, int) {
 	t.Helper()
 	const treeCommit = "test-multishard-int4"
 	refTable := &planpb.KernelTable{
@@ -448,6 +453,7 @@ func emitPlansForMultiShardCase(
 			{Op: "vxpu::int4_moe", Impl: "reference"},
 			{Op: "vxpu::fused_add_rmsnorm", Impl: "reference"},
 			{Op: "vxpu::fused_qk_norm_rope", Impl: "reference"},
+			{Op: "vxpu::moe_topk_softmax", Impl: "reference"},
 		},
 	}
 	passPlan, err := kernelplan.PlanArtifact(ctx, kernelplan.EmitOptions{
@@ -475,7 +481,7 @@ func emitPlansForMultiShardCase(
 	if err != nil {
 		t.Fatalf("PlanArtifact(speed) failed: %v", err)
 	}
-	linearSites, moeSites := assertSpeedPlanInt4Sites(t, speedPlan, device)
+	linearSites, moeSites, routerSites := assertSpeedPlanInt4Sites(t, speedPlan, device)
 
 	pkgs, err := kernelplan.RequiredPackages(speedPlan, speedPlan.Segments, machineKind)
 	if err != nil {
@@ -490,7 +496,7 @@ func emitPlansForMultiShardCase(
 		// On CPU, run segments in plain torch so CI does not require a C++ AOTI toolchain.
 		speedPlan = clonePlainTorchPlan(t, speedPlan)
 	}
-	return passPlan, speedPlan, linearSites, moeSites
+	return passPlan, speedPlan, linearSites, moeSites, routerSites
 }
 
 func runMultiShardInt4Case(
@@ -515,12 +521,12 @@ func runMultiShardInt4Case(
 	}
 
 	aotiDir := filepath.Join(t.TempDir(), "aoti")
-	passPlan, speedPlan, linearSites, moeSites := emitPlansForMultiShardCase(t, ctx, pythonExe, art, aotiDir, machineKind, device)
+	passPlan, speedPlan, linearSites, moeSites, routerSites := emitPlansForMultiShardCase(t, ctx, pythonExe, art, aotiDir, machineKind, device)
 
 	prompt := []int32{3, 11, 27, 42}
 	const maxNewTokens = int32(6)
 	passRes := runPlanThroughExecutor(t, ctx, pythonExe, device, "", art, passPlan, prompt, maxNewTokens)
-	for _, op := range []string{"vxpu::int4_linear", "vxpu::int4_moe", "vxpu::fused_add_rmsnorm", "vxpu::fused_qk_norm_rope"} {
+	for _, op := range []string{"vxpu::int4_linear", "vxpu::int4_moe", "vxpu::fused_add_rmsnorm", "vxpu::fused_qk_norm_rope", "vxpu::moe_topk_softmax"} {
 		if got := passRes.observedBodies[op]; !reflect.DeepEqual(got, []string{"reference"}) {
 			t.Fatalf("reference run observed bodies %v for %s, want [reference]", got, op)
 		}
@@ -539,8 +545,8 @@ func runMultiShardInt4Case(
 		vramOverheadBytes = speedRes.peakGPUBytes - artifact.DenseBytes
 	}
 	t.Logf(
-		"device=%s case=%s sites(int4_linear=%d,int4_moe=%d) weight_bytes=%d hydrated_bytes=%d pass_peak_gpu_bytes=%d speed_peak_gpu_bytes=%d speed_vram_overhead_bytes=%d pass_ms=%.3f speed_ms=%.3f tokens=%v",
-		device, caseName, linearSites, moeSites, artifact.DenseBytes, speedRes.bytesHydrated,
+		"device=%s case=%s sites(int4_linear=%d,int4_moe=%d,moe_topk_softmax=%d) weight_bytes=%d hydrated_bytes=%d pass_peak_gpu_bytes=%d speed_peak_gpu_bytes=%d speed_vram_overhead_bytes=%d pass_ms=%.3f speed_ms=%.3f tokens=%v",
+		device, caseName, linearSites, moeSites, routerSites, artifact.DenseBytes, speedRes.bytesHydrated,
 		passRes.peakGPUBytes, speedRes.peakGPUBytes, vramOverheadBytes,
 		passRes.medianStepMs, speedRes.medianStepMs, speedRes.tokens,
 	)
