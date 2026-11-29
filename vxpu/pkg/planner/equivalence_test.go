@@ -621,8 +621,9 @@ else:
 }
 
 // exportMultiOpFixtureScript exports a single compact model containing
-// vxpu::int4_linear, vxpu::int4_moe, and vxpu::int4_moe_swiglu layers, reused
-// across single-op isolation and full-plan equivalence tests.
+// vxpu::int4_linear, vxpu::int4_moe, vxpu::int4_moe_swiglu,
+// vxpu::fused_add_rmsnorm, and vxpu::fused_qk_norm_rope layers, reused across
+// single-op isolation and full-plan equivalence tests.
 const exportMultiOpFixtureScript = `
 import json, os, sys
 import safetensors.torch
@@ -639,6 +640,7 @@ os.makedirs(ckpt_dir, exist_ok=True)
 os.makedirs(art_dir, exist_ok=True)
 
 vocab_size, hidden, inter = 64, 512, 512
+num_heads, num_kv_heads, head_dim = 8, 2, 64
 num_experts, top_k, num_layers = 8, 2, 2
 max_cache_len, min_prefill_len, group_size = 64, 2, 128
 dtype = torch.bfloat16
@@ -661,6 +663,10 @@ for i in range(num_layers):
     state[f"layers.{i}.proj_qweight"] = qw
     state[f"layers.{i}.proj_scales"] = sc
     state[f"layers.{i}.proj_qzeros"] = qz
+    state[f"layers.{i}.norm_weight"] = (1.0 + 0.05 * torch.randn((hidden,), generator=gen)).to(dtype)
+    state[f"layers.{i}.q_norm_weight"] = (1.0 + 0.05 * torch.randn((head_dim,), generator=gen)).to(dtype)
+    state[f"layers.{i}.k_norm_weight"] = (1.0 + 0.05 * torch.randn((head_dim,), generator=gen)).to(dtype)
+    state[f"layers.{i}.k_proj.weight"] = (torch.randn((num_kv_heads * head_dim, hidden), generator=gen) * 0.1).to(dtype)
     state[f"layers.{i}.gate.weight"] = (torch.randn((num_experts, hidden), generator=gen) * 0.2).to(dtype)
     for name, k_d, n_d in (("gate", hidden, inter), ("up", hidden, inter), ("down", inter, hidden)):
         parts = [make_int4(k_d, n_d) for _ in range(num_experts)]
@@ -679,23 +685,37 @@ class MultiOpInt4Model(nn.Module):
             m.register_buffer("proj_qweight", torch.empty((hidden // 8, hidden), dtype=torch.int32))
             m.register_buffer("proj_scales", torch.empty((hidden // group_size, hidden), dtype=dtype))
             m.register_buffer("proj_qzeros", torch.empty((hidden // group_size, hidden // 8), dtype=torch.int32))
+            m.register_buffer("norm_weight", torch.empty((hidden,), dtype=dtype))
+            m.register_buffer("q_norm_weight", torch.empty((head_dim,), dtype=dtype))
+            m.register_buffer("k_norm_weight", torch.empty((head_dim,), dtype=dtype))
+            m.k_proj = nn.Linear(hidden, num_kv_heads * head_dim, bias=False)
             m.gate = nn.Linear(hidden, num_experts, bias=False)
             for name, k_d, n_d in (("gate", hidden, inter), ("up", hidden, inter), ("down", inter, hidden)):
                 m.register_buffer(f"{name}_qweight", torch.empty((num_experts, k_d // 8, n_d), dtype=torch.int32))
                 m.register_buffer(f"{name}_scales", torch.empty((num_experts, k_d // group_size, n_d), dtype=dtype))
                 m.register_buffer(f"{name}_qzeros", torch.empty((num_experts, k_d // group_size, n_d // 8), dtype=torch.int32))
             self.layers.append(m)
+        self.register_buffer("inv_freq", 1.0 / (10000.0 ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim)), persistent=False)
         self.register_buffer("kv_state", torch.zeros((1, max_cache_len, hidden), dtype=dtype), persistent=False)
 
     def forward(self, input_ids: torch.Tensor, cache_position: torch.Tensor) -> torch.Tensor:
         h = self.embed(input_ids).to(dtype)
+        bsz, seq_len, _ = h.shape
+        freqs = torch.outer(cache_position.float(), self.inv_freq)
+        emb = torch.cat((freqs, freqs), dim=-1)
+        cos = emb.cos().to(dtype).unsqueeze(0)
+        sin = emb.sin().to(dtype).unsqueeze(0)
         for m in self.layers:
-            h = h + 0.1 * torch.ops.vxpu.int4_linear(h, m.proj_qweight, m.proj_scales, m.proj_qzeros)
-            probs = F.softmax(m.gate(h).float(), dim=-1)
+            q_raw = torch.ops.vxpu.int4_linear(h, m.proj_qweight, m.proj_scales, m.proj_qzeros).view(bsz, seq_len, num_heads, head_dim)
+            k_raw = m.k_proj(h).view(bsz, seq_len, num_kv_heads, head_dim)
+            q_rot, k_rot = torch.ops.vxpu.fused_qk_norm_rope(q_raw, k_raw, m.q_norm_weight, m.k_norm_weight, cos, sin, 1e-6)
+            attn_delta = 0.1 * q_rot.reshape(bsz, seq_len, hidden) + 0.05 * k_rot.mean(dim=2, keepdim=True).expand(bsz, seq_len, num_heads, head_dim).reshape(bsz, seq_len, hidden)
+            normed, h = torch.ops.vxpu.fused_add_rmsnorm(attn_delta, h, m.norm_weight, 1e-6)
+            probs = F.softmax(m.gate(normed).float(), dim=-1)
             topk_w, topk_i = torch.topk(probs, k=top_k, dim=-1)
             topk_w = (topk_w / topk_w.sum(dim=-1, keepdim=True)).to(dtype)
             h = h + 0.1 * torch.ops.vxpu.int4_moe(
-                h, topk_i, topk_w,
+                normed, topk_i, topk_w,
                 m.gate_qweight, m.gate_scales, m.gate_qzeros,
                 m.up_qweight, m.up_scales, m.up_qzeros,
                 m.down_qweight, m.down_scales, m.down_qzeros,
@@ -907,6 +927,14 @@ func TestVerifyPlanEquivalence_GPU_Int4MoE(t *testing.T) {
 
 func TestVerifyPlanEquivalence_GPU_Int4MoESwiGLU(t *testing.T) {
 	runRealGPUOpEquivalenceTest(t, "vxpu::int4_moe_swiglu")
+}
+
+func TestVerifyPlanEquivalence_GPU_FusedAddRMSNorm(t *testing.T) {
+	runRealGPUOpEquivalenceTest(t, "vxpu::fused_add_rmsnorm")
+}
+
+func TestVerifyPlanEquivalence_GPU_FusedQKNormRope(t *testing.T) {
+	runRealGPUOpEquivalenceTest(t, "vxpu::fused_qk_norm_rope")
 }
 
 func TestVerifyPlanEquivalence_GPU_FullPlan(t *testing.T) {

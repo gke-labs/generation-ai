@@ -183,8 +183,8 @@ def _release_device_memory(device: str) -> None:
         torch.cuda.empty_cache()
 
 
-def _export_step(model_path: str, artifact_dir: str, max_cache_len: int) -> tuple[float, list[str], list[str]]:
-    """Step 1: exports a weightless artifact and returns (export_s, int4_linear_nodes, int4_moe_nodes)."""
+def _export_step(model_path: str, artifact_dir: str, max_cache_len: int) -> tuple[float, list[str], list[str], list[str]]:
+    """Step 1: exports a weightless artifact and returns (export_s, int4_linear_nodes, int4_moe_nodes, fused_norm_rope_nodes)."""
     t0 = time.perf_counter()
     export_artifact(model_path, artifact_dir, max_cache_len=max_cache_len)
     export_s = time.perf_counter() - t0
@@ -193,13 +193,16 @@ def _export_step(model_path: str, artifact_dir: str, max_cache_len: int) -> tupl
     sites = lower.call_sites(decode_prog.module())
     int4_linear_nodes = [rec.node for _, rec, _, _ in sites if rec.op == "vxpu::int4_linear"]
     int4_moe_nodes = [rec.node for _, rec, _, _ in sites if rec.op == "vxpu::int4_moe"]
+    fused_norm_rope_nodes = [
+        rec.node for _, rec, _, _ in sites if rec.op in ("vxpu::fused_add_rmsnorm", "vxpu::fused_qk_norm_rope")
+    ]
     if not int4_linear_nodes or not int4_moe_nodes:
         raise RuntimeError(
             f"expected vxpu::int4_linear and vxpu::int4_moe call sites in decode.pt2, "
             f"got int4_linear={len(int4_linear_nodes)}, int4_moe={len(int4_moe_nodes)}"
         )
     del decode_prog
-    return export_s, int4_linear_nodes, int4_moe_nodes
+    return export_s, int4_linear_nodes, int4_moe_nodes, fused_norm_rope_nodes
 
 
 def _passthrough_step(
@@ -209,12 +212,14 @@ def _passthrough_step(
     max_new_tokens: int,
     device: str,
 ) -> tuple[list[int], float]:
-    """Step 2: executes eager reference INT4 kernels and returns (tokens, median_ms_per_tok)."""
+    """Step 2: executes eager reference kernels and returns (tokens, median_ms_per_tok)."""
     ref_table_json = json.dumps(
         {
             "sites": [
                 {"op": "vxpu::int4_linear", "impl": "reference"},
                 {"op": "vxpu::int4_moe", "impl": "reference"},
+                {"op": "vxpu::fused_add_rmsnorm", "impl": "reference"},
+                {"op": "vxpu::fused_qk_norm_rope", "impl": "reference"},
             ]
         }
     )
@@ -423,13 +428,15 @@ def run_hero_journey(
         vxpu_cli = resolve_vxpu_binary(vxpu_bin, work_root)
         artifact_dir = os.path.join(work_root, "artifact")
 
-        export_s, int4_linear_nodes, int4_moe_nodes = _export_step(model_path, artifact_dir, max_cache_len)
+        export_s, int4_linear_nodes, int4_moe_nodes, fused_norm_rope_nodes = _export_step(
+            model_path, artifact_dir, max_cache_len
+        )
         pt_tokens, pt_ms = _passthrough_step(artifact_dir, work_root, prompt, max_new_tokens, device)
         opt_tokens, opt_ms, compile_s, seg_run, opt_plan_path, opt_record_path = _optimized_step(
             artifact_dir,
             work_root,
             vxpu_cli,
-            int4_linear_nodes + int4_moe_nodes,
+            int4_linear_nodes + int4_moe_nodes + fused_norm_rope_nodes,
             prompt,
             max_new_tokens,
             machine_kind,
