@@ -938,62 +938,8 @@ func readSegmentsFromArchive(files []*zip.File, manifestBytes, bindingBytes []by
 				}
 			}
 
-			if (op == "vxpu::int4_linear" || op == "vxpu::int4_moe" || op == "vxpu::int4_moe_swiglu" ||
-				op == "vxpu::fused_add_rmsnorm" || op == "vxpu::fused_qk_norm_rope" || op == "vxpu::moe_topk_softmax") &&
-				len(model.GraphModule.Graph.TensorValues) > 0 {
-				inputShape := func(name string) ([]int, bool) {
-					for _, inp := range node.Inputs {
-						if inp.Name == name && inp.Arg.AsTensor != nil {
-							if tv, ok := model.GraphModule.Graph.TensorValues[inp.Arg.AsTensor.Name]; ok {
-								return tv.staticShape()
-							}
-						}
-					}
-					return nil, false
-				}
-				if op == "vxpu::fused_qk_norm_rope" {
-					if qShape, ok := inputShape("q"); ok && len(qShape) == 4 {
-						cs.Rows = int32(qShape[0] * qShape[1])
-						if kShape, ok := inputShape("k"); ok && len(kShape) == 4 {
-							cs.Shapes = fmt.Sprintf("%dx%dx%d+%dx%d", qShape[0], qShape[1], qShape[2], kShape[2], qShape[3])
-						}
-					}
-				} else if op == "vxpu::moe_topk_softmax" {
-					if logitsShape, ok := inputShape("logits"); ok && len(logitsShape) >= 2 {
-						rows := 1
-						for _, d := range logitsShape[:len(logitsShape)-1] {
-							rows *= d
-						}
-						cs.Rows = int32(rows)
-						eDim := logitsShape[len(logitsShape)-1]
-						for _, inp := range node.Inputs {
-							if inp.Name == "top_k" && inp.Arg.AsInt != nil {
-								cs.Shapes = fmt.Sprintf("%dx%d k=%d", rows, eDim, *inp.Arg.AsInt)
-								break
-							}
-						}
-					}
-				} else if xShape, ok := inputShape("x"); ok && (len(xShape) >= 2 || (op == "vxpu::fused_add_rmsnorm" && len(xShape) >= 1)) {
-					rows := 1
-					for _, d := range xShape[:len(xShape)-1] {
-						rows *= d
-					}
-					cs.Rows = int32(rows)
-					kDim := xShape[len(xShape)-1]
-					if op == "vxpu::fused_add_rmsnorm" {
-						cs.Shapes = fmt.Sprintf("%dx%d", rows, kDim)
-					} else if op == "vxpu::int4_linear" {
-						if scShape, ok := inputShape("scales"); ok && len(scShape) == 2 {
-							cs.Shapes = fmt.Sprintf("%dx%d->%d", rows, kDim, scShape[1])
-						}
-					} else if op == "vxpu::int4_moe" || op == "vxpu::int4_moe_swiglu" {
-						if scShape, ok := inputShape("gate_scales"); ok && len(scShape) == 3 {
-							if idsShape, ok := inputShape("topk_ids"); ok && len(idsShape) >= 1 {
-								cs.Shapes = fmt.Sprintf("%dx%d->%d e=%d k=%d", rows, kDim, scShape[2], scShape[0], idsShape[len(idsShape)-1])
-							}
-						}
-					}
-				}
+			if len(model.GraphModule.Graph.TensorValues) > 0 {
+				populateCallSiteShapes(cs, op, node, model.GraphModule.Graph.TensorValues)
 			}
 			seg.CallSites = append(seg.CallSites, cs)
 		}
@@ -1120,6 +1066,86 @@ func ReadCallSites(artifactDir string) ([]*planpb.CallSite, error) {
 		sites = append(sites, seg.CallSites...)
 	}
 	return sites, nil
+}
+
+func tensorInputShape(node pt2Node, tensorValues map[string]pt2TensorValue, name string) ([]int, bool) {
+	for _, inp := range node.Inputs {
+		if inp.Name == name && inp.Arg.AsTensor != nil {
+			if tv, ok := tensorValues[inp.Arg.AsTensor.Name]; ok {
+				return tv.staticShape()
+			}
+		}
+	}
+	return nil, false
+}
+
+func primaryActivationShape(node pt2Node, tensorValues map[string]pt2TensorValue) ([]int, bool) {
+	if shape, ok := tensorInputShape(node, tensorValues, "x"); ok {
+		return shape, true
+	}
+	for _, inp := range node.Inputs {
+		if inp.Arg.AsTensor == nil {
+			continue
+		}
+		if tv, ok := tensorValues[inp.Arg.AsTensor.Name]; ok {
+			if shape, ok := tv.staticShape(); ok {
+				return shape, true
+			}
+		}
+	}
+	return nil, false
+}
+
+func productInts(dims []int) int {
+	p := 1
+	for _, d := range dims {
+		p *= d
+	}
+	return p
+}
+
+// populateCallSiteShapes derives row counts and a default shape string from
+// exported tensor metadata. Standard custom ops pass their primary activation
+// tensor as "x" or as the first tensor input, with rows equal to the product
+// of its leading dimensions. Only ops with non-standard signatures override
+// this default.
+func populateCallSiteShapes(cs *planpb.CallSite, op string, node pt2Node, tensorValues map[string]pt2TensorValue) {
+	switch op {
+	case "vxpu::rotary", "vxpu::hc_sinkhorn", "vxpu::engram_rows", "vxpu::allreduce", "vxpu::read":
+		return
+	case "vxpu::fused_qk_norm_rope":
+		if qShape, ok := tensorInputShape(node, tensorValues, "q"); ok && len(qShape) == 4 {
+			cs.Rows = int32(qShape[0] * qShape[1])
+			if kShape, ok := tensorInputShape(node, tensorValues, "k"); ok && len(kShape) == 4 {
+				cs.Shapes = fmt.Sprintf("%dx%dx%d+%dx%d", qShape[0], qShape[1], qShape[2], kShape[2], qShape[3])
+			}
+		}
+		return
+	case "vxpu::moe_experts":
+		if xShape, ok := primaryActivationShape(node, tensorValues); ok && len(xShape) > 0 {
+			rows := 1
+			if len(xShape) > 1 {
+				rows = xShape[0]
+			}
+			cs.Rows = int32(rows)
+		}
+		return
+	case "vxpu::fp8_grouped_linear":
+		if oShape, ok := primaryActivationShape(node, tensorValues); ok && len(oShape) >= 3 {
+			cs.Rows = int32(productInts(oShape[:len(oShape)-2]))
+		}
+		return
+	}
+
+	xShape, ok := primaryActivationShape(node, tensorValues)
+	if !ok || len(xShape) < 1 {
+		return
+	}
+	rows := productInts(xShape[:len(xShape)-1])
+	cs.Rows = int32(rows)
+	if cs.Shapes == "" {
+		cs.Shapes = fmt.Sprintf("%dx%d", rows, xShape[len(xShape)-1])
+	}
 }
 
 func readZipEntry(f *zip.File) (_ []byte, err error) {
