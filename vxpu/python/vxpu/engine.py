@@ -1459,6 +1459,7 @@ class Engine:
             "generated": stats["generated"],
             "prefill_ms": stats["prefill_ms"],
             "ms_per_token": stats["ms_per_token"],
+            "peak_gpu_bytes": stats.get("peak_gpu_bytes", 0),
             **({"telemetry": stats["telemetry"]} if "telemetry" in stats else {}),
         }
 
@@ -1680,6 +1681,11 @@ class Engine:
     def _generate_scoped(self, session, ids, max_new_tokens, params,
                          extra_eos_ids, logits_sink, recorder=None,
                          ignore_eos=False, record_run=False):
+        cuda_idx: int | None = None
+        if self.device.startswith("cuda") and torch.cuda.is_available():
+            dev = torch.device(self.device)
+            cuda_idx = dev.index if dev.index is not None else 0
+            torch.cuda.reset_peak_memory_stats(cuda_idx)
         self._bind(session["state"])
         self._current = session
         total_len = len(ids)
@@ -1874,6 +1880,10 @@ class Engine:
             if execution_record is not None and isinstance(self._decode_split, segment_runner.SegmentRunner):
                 self._decode_split.set_execution_record(None)
         loop_s = time.perf_counter() - loop_started
+        peak_gpu_bytes = (
+            int(torch.cuda.max_memory_allocated(cuda_idx))
+            if cuda_idx is not None else 0
+        )
 
         done = {
             "token_ids": [],
@@ -1885,7 +1895,8 @@ class Engine:
             "decode_steps": decode_steps,
             "prefill_ms": round(prefill_s * 1e3),
             "ms_per_token": round(
-                loop_s / max(len(token_ids), 1) * 1e3, 1),
+                loop_s / max(len(token_ids), 1) * 1e3, 3),
+            "peak_gpu_bytes": peak_gpu_bytes,
         }
         if recorder is not None:
             done["telemetry"] = recorder.result(plan_record(self.explain()))
