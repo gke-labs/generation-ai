@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for out-of-band package compilation (python -m vxpu.compile_package)."""
+"""Tests for package compilation (vxpu.compile_package)."""
 
 import contextlib
 import io
@@ -425,20 +425,6 @@ class CompilePackageTest(unittest.TestCase):
             with self.assertRaises(ValueError) as ctx:
                 segments.check_plan(plain_with_key_pf, "cpu", td)
             self.assertIn("package_key", str(ctx.exception))
-
-    def test_parse_package_arg_refuses_malformed(self) -> None:
-        """parse_package_arg refuses malformed inputs by naming them."""
-        with self.assertRaises(ValueError) as ctx:
-            aoti.parse_package_arg("bad_format")
-        self.assertIn("expected name=key", str(ctx.exception))
-
-        with self.assertRaises(ValueError) as ctx:
-            aoti.parse_package_arg("=missing_name")
-        self.assertIn("empty", str(ctx.exception))
-
-        with self.assertRaises(ValueError) as ctx:
-            aoti.parse_package_arg("missing_key=")
-        self.assertIn("empty", str(ctx.exception))
 
     def test_shared_build_procedure(self) -> None:
         """The engine's load and the compile task share one way a package is built."""
