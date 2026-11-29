@@ -303,21 +303,6 @@ def build_segment_package(
     compile_package(ep, pt2_path)
 
 
-def parse_package_arg(arg: str) -> tuple[str, str]:
-    """Parses a single package argument in the form 'name=key'.
-
-    Refuses any argument that is empty or does not follow 'name=key'.
-    """
-    if not isinstance(arg, str) or "=" not in arg:
-        raise ValueError(f"malformed package argument {arg!r}: expected name=key")
-    name, key = arg.split("=", 1)
-    name = name.strip()
-    key = key.strip()
-    if not name or not key:
-        raise ValueError(f"malformed package argument {arg!r}: name and key must not be empty")
-    return name, key
-
-
 class Packages:
     """The package cache: a directory of <key>.pt2 and extracted <key>.d."""
 
