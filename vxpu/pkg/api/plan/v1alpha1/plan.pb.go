@@ -3403,6 +3403,336 @@ func (x *ModelTree) GetGoal() PlanGoal {
 	return PlanGoal_PLAN_GOAL_PASS_THROUGH
 }
 
+// PromptEquivalence records the token comparison result for one deterministic prompt.
+type PromptEquivalence struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// PromptIndex is the zero-based index of the prompt in the verification input list.
+	PromptIndex int32 `protobuf:"varint,1,opt,name=prompt_index,json=promptIndex,proto3" json:"prompt_index,omitempty"`
+	// InputIds holds the prompt's input token ids.
+	InputIds []int32 `protobuf:"varint,2,rep,packed,name=input_ids,json=inputIds,proto3" json:"input_ids,omitempty"`
+	// ReferenceTokens holds the token ids produced by the reference plan.
+	ReferenceTokens []int32 `protobuf:"varint,3,rep,packed,name=reference_tokens,json=referenceTokens,proto3" json:"reference_tokens,omitempty"`
+	// OptimizedTokens holds the token ids produced by the optimized plan.
+	OptimizedTokens []int32 `protobuf:"varint,4,rep,packed,name=optimized_tokens,json=optimizedTokens,proto3" json:"optimized_tokens,omitempty"`
+	// Equivalent is true when reference_tokens and optimized_tokens match exactly.
+	Equivalent bool `protobuf:"varint,5,opt,name=equivalent,proto3" json:"equivalent,omitempty"`
+	// MismatchPosition is the zero-based index of the first differing token when equivalent is false.
+	MismatchPosition *int32 `protobuf:"varint,6,opt,name=mismatch_position,json=mismatchPosition,proto3,oneof" json:"mismatch_position,omitempty"`
+	// ReferenceToken is the token id produced by the reference plan at mismatch_position.
+	ReferenceToken *int32 `protobuf:"varint,7,opt,name=reference_token,json=referenceToken,proto3,oneof" json:"reference_token,omitempty"`
+	// OptimizedToken is the token id produced by the optimized plan at mismatch_position.
+	OptimizedToken *int32 `protobuf:"varint,8,opt,name=optimized_token,json=optimizedToken,proto3,oneof" json:"optimized_token,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *PromptEquivalence) Reset() {
+	*x = PromptEquivalence{}
+	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[28]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PromptEquivalence) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PromptEquivalence) ProtoMessage() {}
+
+func (x *PromptEquivalence) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[28]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PromptEquivalence.ProtoReflect.Descriptor instead.
+func (*PromptEquivalence) Descriptor() ([]byte, []int) {
+	return file_proto_plan_v1alpha1_plan_proto_rawDescGZIP(), []int{28}
+}
+
+func (x *PromptEquivalence) GetPromptIndex() int32 {
+	if x != nil {
+		return x.PromptIndex
+	}
+	return 0
+}
+
+func (x *PromptEquivalence) GetInputIds() []int32 {
+	if x != nil {
+		return x.InputIds
+	}
+	return nil
+}
+
+func (x *PromptEquivalence) GetReferenceTokens() []int32 {
+	if x != nil {
+		return x.ReferenceTokens
+	}
+	return nil
+}
+
+func (x *PromptEquivalence) GetOptimizedTokens() []int32 {
+	if x != nil {
+		return x.OptimizedTokens
+	}
+	return nil
+}
+
+func (x *PromptEquivalence) GetEquivalent() bool {
+	if x != nil {
+		return x.Equivalent
+	}
+	return false
+}
+
+func (x *PromptEquivalence) GetMismatchPosition() int32 {
+	if x != nil && x.MismatchPosition != nil {
+		return *x.MismatchPosition
+	}
+	return 0
+}
+
+func (x *PromptEquivalence) GetReferenceToken() int32 {
+	if x != nil && x.ReferenceToken != nil {
+		return *x.ReferenceToken
+	}
+	return 0
+}
+
+func (x *PromptEquivalence) GetOptimizedToken() int32 {
+	if x != nil && x.OptimizedToken != nil {
+		return *x.OptimizedToken
+	}
+	return 0
+}
+
+// EquivalenceTiming records measured execution latencies and speedup between the reference and optimized plans.
+type EquivalenceTiming struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// ReferenceMsPerToken is the mean decode latency per generated token for the reference plan, in milliseconds.
+	ReferenceMsPerToken float64 `protobuf:"fixed64,1,opt,name=reference_ms_per_token,json=referenceMsPerToken,proto3" json:"reference_ms_per_token,omitempty"`
+	// OptimizedMsPerToken is the mean decode latency per generated token for the optimized plan, in milliseconds.
+	OptimizedMsPerToken float64 `protobuf:"fixed64,2,opt,name=optimized_ms_per_token,json=optimizedMsPerToken,proto3" json:"optimized_ms_per_token,omitempty"`
+	// ReferencePrefillMs is the mean prefill latency for the reference plan, in milliseconds.
+	ReferencePrefillMs float64 `protobuf:"fixed64,3,opt,name=reference_prefill_ms,json=referencePrefillMs,proto3" json:"reference_prefill_ms,omitempty"`
+	// OptimizedPrefillMs is the mean prefill latency for the optimized plan, in milliseconds.
+	OptimizedPrefillMs float64 `protobuf:"fixed64,4,opt,name=optimized_prefill_ms,json=optimizedPrefillMs,proto3" json:"optimized_prefill_ms,omitempty"`
+	// Speedup is the ratio of reference decode latency to optimized decode latency.
+	// Values greater than 1.0 indicate that the optimized plan ran faster than the reference plan.
+	Speedup       float64 `protobuf:"fixed64,5,opt,name=speedup,proto3" json:"speedup,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *EquivalenceTiming) Reset() {
+	*x = EquivalenceTiming{}
+	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[29]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *EquivalenceTiming) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*EquivalenceTiming) ProtoMessage() {}
+
+func (x *EquivalenceTiming) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[29]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use EquivalenceTiming.ProtoReflect.Descriptor instead.
+func (*EquivalenceTiming) Descriptor() ([]byte, []int) {
+	return file_proto_plan_v1alpha1_plan_proto_rawDescGZIP(), []int{29}
+}
+
+func (x *EquivalenceTiming) GetReferenceMsPerToken() float64 {
+	if x != nil {
+		return x.ReferenceMsPerToken
+	}
+	return 0
+}
+
+func (x *EquivalenceTiming) GetOptimizedMsPerToken() float64 {
+	if x != nil {
+		return x.OptimizedMsPerToken
+	}
+	return 0
+}
+
+func (x *EquivalenceTiming) GetReferencePrefillMs() float64 {
+	if x != nil {
+		return x.ReferencePrefillMs
+	}
+	return 0
+}
+
+func (x *EquivalenceTiming) GetOptimizedPrefillMs() float64 {
+	if x != nil {
+		return x.OptimizedPrefillMs
+	}
+	return 0
+}
+
+func (x *EquivalenceTiming) GetSpeedup() float64 {
+	if x != nil {
+		return x.Speedup
+	}
+	return 0
+}
+
+// PlanEquivalenceReport records the verdict, measured discrepancies, and timing comparison from
+// verifying an optimized execution plan against an unoptimized reference plan.
+// Go computes this report from executor outputs and facts and serializes it with protojson.
+type PlanEquivalenceReport struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Equivalent is true when all compared outputs meet the equivalence criteria.
+	Equivalent bool `protobuf:"varint,1,opt,name=equivalent,proto3" json:"equivalent,omitempty"`
+	// Discrepancy describes why equivalence failed. It is empty when equivalent is true.
+	Discrepancy string `protobuf:"bytes,2,opt,name=discrepancy,proto3" json:"discrepancy,omitempty"`
+	// ReferencePlanHash is the content hash of the unoptimized reference plan.
+	ReferencePlanHash string `protobuf:"bytes,3,opt,name=reference_plan_hash,json=referencePlanHash,proto3" json:"reference_plan_hash,omitempty"`
+	// OptimizedPlanHash is the content hash of the optimized plan.
+	OptimizedPlanHash string `protobuf:"bytes,4,opt,name=optimized_plan_hash,json=optimizedPlanHash,proto3" json:"optimized_plan_hash,omitempty"`
+	// TargetOp names the custom operator toggled between the reference and optimized plans.
+	TargetOp string `protobuf:"bytes,5,opt,name=target_op,json=targetOp,proto3" json:"target_op,omitempty"`
+	// ReferenceBody names the kernel body selected for target_op in the reference plan.
+	ReferenceBody string `protobuf:"bytes,6,opt,name=reference_body,json=referenceBody,proto3" json:"reference_body,omitempty"`
+	// OptimizedBody names the kernel body selected for target_op in the optimized plan.
+	OptimizedBody string `protobuf:"bytes,7,opt,name=optimized_body,json=optimizedBody,proto3" json:"optimized_body,omitempty"`
+	// ReferenceObservedBodies lists the kernel bodies the executor reported running for target_op under the reference plan.
+	ReferenceObservedBodies []string `protobuf:"bytes,8,rep,name=reference_observed_bodies,json=referenceObservedBodies,proto3" json:"reference_observed_bodies,omitempty"`
+	// OptimizedObservedBodies lists the kernel bodies the executor reported running for target_op under the optimized plan.
+	OptimizedObservedBodies []string `protobuf:"bytes,9,rep,name=optimized_observed_bodies,json=optimizedObservedBodies,proto3" json:"optimized_observed_bodies,omitempty"`
+	// Prompts holds the per-prompt token comparison results.
+	Prompts []*PromptEquivalence `protobuf:"bytes,10,rep,name=prompts,proto3" json:"prompts,omitempty"`
+	// Timing holds the measured execution latencies and speedup between the two plans.
+	Timing        *EquivalenceTiming `protobuf:"bytes,11,opt,name=timing,proto3" json:"timing,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PlanEquivalenceReport) Reset() {
+	*x = PlanEquivalenceReport{}
+	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[30]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PlanEquivalenceReport) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PlanEquivalenceReport) ProtoMessage() {}
+
+func (x *PlanEquivalenceReport) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[30]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PlanEquivalenceReport.ProtoReflect.Descriptor instead.
+func (*PlanEquivalenceReport) Descriptor() ([]byte, []int) {
+	return file_proto_plan_v1alpha1_plan_proto_rawDescGZIP(), []int{30}
+}
+
+func (x *PlanEquivalenceReport) GetEquivalent() bool {
+	if x != nil {
+		return x.Equivalent
+	}
+	return false
+}
+
+func (x *PlanEquivalenceReport) GetDiscrepancy() string {
+	if x != nil {
+		return x.Discrepancy
+	}
+	return ""
+}
+
+func (x *PlanEquivalenceReport) GetReferencePlanHash() string {
+	if x != nil {
+		return x.ReferencePlanHash
+	}
+	return ""
+}
+
+func (x *PlanEquivalenceReport) GetOptimizedPlanHash() string {
+	if x != nil {
+		return x.OptimizedPlanHash
+	}
+	return ""
+}
+
+func (x *PlanEquivalenceReport) GetTargetOp() string {
+	if x != nil {
+		return x.TargetOp
+	}
+	return ""
+}
+
+func (x *PlanEquivalenceReport) GetReferenceBody() string {
+	if x != nil {
+		return x.ReferenceBody
+	}
+	return ""
+}
+
+func (x *PlanEquivalenceReport) GetOptimizedBody() string {
+	if x != nil {
+		return x.OptimizedBody
+	}
+	return ""
+}
+
+func (x *PlanEquivalenceReport) GetReferenceObservedBodies() []string {
+	if x != nil {
+		return x.ReferenceObservedBodies
+	}
+	return nil
+}
+
+func (x *PlanEquivalenceReport) GetOptimizedObservedBodies() []string {
+	if x != nil {
+		return x.OptimizedObservedBodies
+	}
+	return nil
+}
+
+func (x *PlanEquivalenceReport) GetPrompts() []*PromptEquivalence {
+	if x != nil {
+		return x.Prompts
+	}
+	return nil
+}
+
+func (x *PlanEquivalenceReport) GetTiming() *EquivalenceTiming {
+	if x != nil {
+		return x.Timing
+	}
+	return nil
+}
+
 var file_proto_plan_v1alpha1_plan_proto_extTypes = []protoimpl.ExtensionInfo{
 	{
 		ExtendedType:  (*descriptorpb.FieldOptions)(nil),
@@ -3815,7 +4145,42 @@ const file_proto_plan_v1alpha1_plan_proto_rawDesc = "" +
 	"\x15unmeasured_call_sites\x18\x11 \x01(\x05R\x13unmeasuredCallSites\x120\n" +
 	"\x04goal\x18\x12 \x01(\x0e2\x1c.vxpu.plan.v1alpha1.PlanGoalR\x04goalB\b\n" +
 	"\x06_statsB\x19\n" +
-	"\x17_total_measured_time_us*\xa0\x01\n" +
+	"\x17_total_measured_time_us\"\x95\x03\n" +
+	"\x11PromptEquivalence\x12!\n" +
+	"\fprompt_index\x18\x01 \x01(\x05R\vpromptIndex\x12\x1b\n" +
+	"\tinput_ids\x18\x02 \x03(\x05R\binputIds\x12)\n" +
+	"\x10reference_tokens\x18\x03 \x03(\x05R\x0freferenceTokens\x12)\n" +
+	"\x10optimized_tokens\x18\x04 \x03(\x05R\x0foptimizedTokens\x12\x1e\n" +
+	"\n" +
+	"equivalent\x18\x05 \x01(\bR\n" +
+	"equivalent\x120\n" +
+	"\x11mismatch_position\x18\x06 \x01(\x05H\x00R\x10mismatchPosition\x88\x01\x01\x12,\n" +
+	"\x0freference_token\x18\a \x01(\x05H\x01R\x0ereferenceToken\x88\x01\x01\x12,\n" +
+	"\x0foptimized_token\x18\b \x01(\x05H\x02R\x0eoptimizedToken\x88\x01\x01B\x14\n" +
+	"\x12_mismatch_positionB\x12\n" +
+	"\x10_reference_tokenB\x12\n" +
+	"\x10_optimized_token\"\xfb\x01\n" +
+	"\x11EquivalenceTiming\x123\n" +
+	"\x16reference_ms_per_token\x18\x01 \x01(\x01R\x13referenceMsPerToken\x123\n" +
+	"\x16optimized_ms_per_token\x18\x02 \x01(\x01R\x13optimizedMsPerToken\x120\n" +
+	"\x14reference_prefill_ms\x18\x03 \x01(\x01R\x12referencePrefillMs\x120\n" +
+	"\x14optimized_prefill_ms\x18\x04 \x01(\x01R\x12optimizedPrefillMs\x12\x18\n" +
+	"\aspeedup\x18\x05 \x01(\x01R\aspeedup\"\x9c\x04\n" +
+	"\x15PlanEquivalenceReport\x12\x1e\n" +
+	"\n" +
+	"equivalent\x18\x01 \x01(\bR\n" +
+	"equivalent\x12 \n" +
+	"\vdiscrepancy\x18\x02 \x01(\tR\vdiscrepancy\x12.\n" +
+	"\x13reference_plan_hash\x18\x03 \x01(\tR\x11referencePlanHash\x12.\n" +
+	"\x13optimized_plan_hash\x18\x04 \x01(\tR\x11optimizedPlanHash\x12\x1b\n" +
+	"\ttarget_op\x18\x05 \x01(\tR\btargetOp\x12%\n" +
+	"\x0ereference_body\x18\x06 \x01(\tR\rreferenceBody\x12%\n" +
+	"\x0eoptimized_body\x18\a \x01(\tR\roptimizedBody\x12:\n" +
+	"\x19reference_observed_bodies\x18\b \x03(\tR\x17referenceObservedBodies\x12:\n" +
+	"\x19optimized_observed_bodies\x18\t \x03(\tR\x17optimizedObservedBodies\x12?\n" +
+	"\aprompts\x18\n" +
+	" \x03(\v2%.vxpu.plan.v1alpha1.PromptEquivalenceR\aprompts\x12=\n" +
+	"\x06timing\x18\v \x01(\v2%.vxpu.plan.v1alpha1.EquivalenceTimingR\x06timing*\xa0\x01\n" +
 	"\bSiteKind\x12\x19\n" +
 	"\x15SITE_KIND_UNSPECIFIED\x10\x00\x12\x18\n" +
 	"\x14SITE_KIND_DENSE_GEMV\x10\x01\x12\x17\n" +
@@ -3858,7 +4223,7 @@ func file_proto_plan_v1alpha1_plan_proto_rawDescGZIP() []byte {
 }
 
 var file_proto_plan_v1alpha1_plan_proto_enumTypes = make([]protoimpl.EnumInfo, 5)
-var file_proto_plan_v1alpha1_plan_proto_msgTypes = make([]protoimpl.MessageInfo, 30)
+var file_proto_plan_v1alpha1_plan_proto_msgTypes = make([]protoimpl.MessageInfo, 33)
 var file_proto_plan_v1alpha1_plan_proto_goTypes = []any{
 	(SiteKind)(0),                     // 0: vxpu.plan.v1alpha1.SiteKind
 	(PlanGoal)(0),                     // 1: vxpu.plan.v1alpha1.PlanGoal
@@ -3893,9 +4258,12 @@ var file_proto_plan_v1alpha1_plan_proto_goTypes = []any{
 	(*PlanKnob)(nil),                  // 30: vxpu.plan.v1alpha1.PlanKnob
 	(*SlowestCallSite)(nil),           // 31: vxpu.plan.v1alpha1.SlowestCallSite
 	(*ModelTree)(nil),                 // 32: vxpu.plan.v1alpha1.ModelTree
-	nil,                               // 33: vxpu.plan.v1alpha1.PlanExecutionStats.ChecksEntry
-	nil,                               // 34: vxpu.plan.v1alpha1.PlanExecutionStats.PerClassDeviceTimesEntry
-	(*descriptorpb.FieldOptions)(nil), // 35: google.protobuf.FieldOptions
+	(*PromptEquivalence)(nil),         // 33: vxpu.plan.v1alpha1.PromptEquivalence
+	(*EquivalenceTiming)(nil),         // 34: vxpu.plan.v1alpha1.EquivalenceTiming
+	(*PlanEquivalenceReport)(nil),     // 35: vxpu.plan.v1alpha1.PlanEquivalenceReport
+	nil,                               // 36: vxpu.plan.v1alpha1.PlanExecutionStats.ChecksEntry
+	nil,                               // 37: vxpu.plan.v1alpha1.PlanExecutionStats.PerClassDeviceTimesEntry
+	(*descriptorpb.FieldOptions)(nil), // 38: google.protobuf.FieldOptions
 }
 var file_proto_plan_v1alpha1_plan_proto_depIdxs = []int32{
 	8,  // 0: vxpu.plan.v1alpha1.KernelTable.knobs:type_name -> vxpu.plan.v1alpha1.Knobs
@@ -3913,8 +4281,8 @@ var file_proto_plan_v1alpha1_plan_proto_depIdxs = []int32{
 	1,  // 12: vxpu.plan.v1alpha1.PlanFile.goal:type_name -> vxpu.plan.v1alpha1.PlanGoal
 	12, // 13: vxpu.plan.v1alpha1.PlanFile.speculation:type_name -> vxpu.plan.v1alpha1.SpeculationPlan
 	8,  // 14: vxpu.plan.v1alpha1.PlanExecutionStats.knobs:type_name -> vxpu.plan.v1alpha1.Knobs
-	33, // 15: vxpu.plan.v1alpha1.PlanExecutionStats.checks:type_name -> vxpu.plan.v1alpha1.PlanExecutionStats.ChecksEntry
-	34, // 16: vxpu.plan.v1alpha1.PlanExecutionStats.per_class_device_times:type_name -> vxpu.plan.v1alpha1.PlanExecutionStats.PerClassDeviceTimesEntry
+	36, // 15: vxpu.plan.v1alpha1.PlanExecutionStats.checks:type_name -> vxpu.plan.v1alpha1.PlanExecutionStats.ChecksEntry
+	37, // 16: vxpu.plan.v1alpha1.PlanExecutionStats.per_class_device_times:type_name -> vxpu.plan.v1alpha1.PlanExecutionStats.PerClassDeviceTimesEntry
 	15, // 17: vxpu.plan.v1alpha1.GoldenFile.prompts:type_name -> vxpu.plan.v1alpha1.GoldenPrompt
 	17, // 18: vxpu.plan.v1alpha1.SiteRecord.bytes:type_name -> vxpu.plan.v1alpha1.SiteBytes
 	0,  // 19: vxpu.plan.v1alpha1.KernelBody.kind:type_name -> vxpu.plan.v1alpha1.SiteKind
@@ -3943,12 +4311,14 @@ var file_proto_plan_v1alpha1_plan_proto_depIdxs = []int32{
 	11, // 42: vxpu.plan.v1alpha1.ModelTree.unmatched_measurements:type_name -> vxpu.plan.v1alpha1.PlanSite
 	31, // 43: vxpu.plan.v1alpha1.ModelTree.slowest_call_sites:type_name -> vxpu.plan.v1alpha1.SlowestCallSite
 	1,  // 44: vxpu.plan.v1alpha1.ModelTree.goal:type_name -> vxpu.plan.v1alpha1.PlanGoal
-	35, // 45: vxpu.plan.v1alpha1.compiled_in:extendee -> google.protobuf.FieldOptions
-	46, // [46:46] is the sub-list for method output_type
-	46, // [46:46] is the sub-list for method input_type
-	46, // [46:46] is the sub-list for extension type_name
-	45, // [45:46] is the sub-list for extension extendee
-	0,  // [0:45] is the sub-list for field type_name
+	33, // 45: vxpu.plan.v1alpha1.PlanEquivalenceReport.prompts:type_name -> vxpu.plan.v1alpha1.PromptEquivalence
+	34, // 46: vxpu.plan.v1alpha1.PlanEquivalenceReport.timing:type_name -> vxpu.plan.v1alpha1.EquivalenceTiming
+	38, // 47: vxpu.plan.v1alpha1.compiled_in:extendee -> google.protobuf.FieldOptions
+	48, // [48:48] is the sub-list for method output_type
+	48, // [48:48] is the sub-list for method input_type
+	48, // [48:48] is the sub-list for extension type_name
+	47, // [47:48] is the sub-list for extension extendee
+	0,  // [0:47] is the sub-list for field type_name
 }
 
 func init() { file_proto_plan_v1alpha1_plan_proto_init() }
@@ -3969,13 +4339,14 @@ func file_proto_plan_v1alpha1_plan_proto_init() {
 	file_proto_plan_v1alpha1_plan_proto_msgTypes[22].OneofWrappers = []any{}
 	file_proto_plan_v1alpha1_plan_proto_msgTypes[24].OneofWrappers = []any{}
 	file_proto_plan_v1alpha1_plan_proto_msgTypes[27].OneofWrappers = []any{}
+	file_proto_plan_v1alpha1_plan_proto_msgTypes[28].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_plan_v1alpha1_plan_proto_rawDesc), len(file_proto_plan_v1alpha1_plan_proto_rawDesc)),
 			NumEnums:      5,
-			NumMessages:   30,
+			NumMessages:   33,
 			NumExtensions: 1,
 			NumServices:   0,
 		},
