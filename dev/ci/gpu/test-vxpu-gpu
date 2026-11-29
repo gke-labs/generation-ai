@@ -306,10 +306,9 @@ stop_hero_services
 rm -rf "${HERO_TMP}"
 HERO_TMP=""
 
-# Run test discovery from the repository root.
-# The test runner prints each test as it starts and summarizes skipped tests with their reasons.
-# Tests that skip without CUDA now run.
-python -u dev/ci/test_runner.py
+# Run GPU-exercising Python tests from the repository root.
+# test-vxpu-python runs CPU-only tests. Any skipped GPU test fails this job.
+python -u dev/ci/test_runner.py --gpu-only --fail-on-skip
 
 # Run acceptance test for CompilerClient through real agent and service on L4 GPU.
 # In this job a skip or failure is fatal.
@@ -384,20 +383,6 @@ if ! grep -F -q -e "--- PASS: TestMultiShardInt4PlanAndExecute" /tmp/multishard_
   exit 1
 fi
 rm -f /tmp/multishard_int4_gpu_test.out
-
-# Run fixed-depth speculative decoding exactness check on the runner's GPU card.
-# In this job a skip or failure is fatal.
-if ! python -u -m unittest -v vxpu.speculation_test.SpeculationEngineCUDATest > /tmp/speculation_gpu_test.out 2>&1; then
-  cat /tmp/speculation_gpu_test.out
-  echo "Error: SpeculationEngineCUDATest on GPU did not pass" >&2
-  exit 1
-fi
-cat /tmp/speculation_gpu_test.out
-if grep -q "skipped" /tmp/speculation_gpu_test.out || ! grep -q "OK" /tmp/speculation_gpu_test.out; then
-  echo "Error: SpeculationEngineCUDATest on GPU skipped or did not pass" >&2
-  exit 1
-fi
-rm -f /tmp/speculation_gpu_test.out
 
 # Run Go plan-equivalence acceptance tests for vxpu::int4_linear, vxpu::int4_moe, and vxpu::int4_moe_swiglu on GPU.
 # In this job a skip or failure is fatal.

@@ -73,8 +73,8 @@ start_hf_mirror "${REPO_ROOT}/.cache/hf-mirror" python
 
 # Run test discovery from the repository root.
 # The test runner prints each test as it starts and summarizes skipped tests with their reasons.
-# Tests that need C++ CPU kernels must build them in the job or skip with a reason that names them.
-python -u dev/ci/test_runner.py
+# Fail if a test skips for CUDA, GPU, or Triton without a GPU test marker.
+python -u dev/ci/test_runner.py --require-skipped-gpu
 
 # Run acceptance test from the agent through the process table to a built package.
 # In this job a skip or failure is fatal.
@@ -208,3 +208,4 @@ rm -f /tmp/separate_draft_spec_test.out
 uv pip install "pyright==1.1.414"
 pyright -p vxpu/python
 pyright dev/ci/hf_mirror.py
+pyright dev/ci/test_runner.py
