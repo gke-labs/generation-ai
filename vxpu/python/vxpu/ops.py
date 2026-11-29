@@ -41,6 +41,7 @@ from torch.library import custom_op
 from . import experts_cpu, kernels, triton_ops
 from .kernels.int4_linear import validate_int4_linear_args
 from .kernels.int4_moe import validate_int4_moe_args
+from .kernels.int4_moe_swiglu import validate_int4_moe_swiglu_args
 from .plan import default_plan, implementation
 
 
@@ -1214,6 +1215,154 @@ def _(
     return x.new_empty(x.shape)
 
 
+# ---------------------------------------------------------------------------
+# int4_moe_swiglu: fused top-k grouped 4-bit MoE gate+up+SiLU-multiply
+
+
+@custom_op("vxpu::int4_moe_swiglu", mutates_args=())  # pure tensor work on every device: capturable
+def int4_moe_swiglu(
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    gate_qweight: torch.Tensor,
+    gate_scales: torch.Tensor,
+    gate_qzeros: torch.Tensor,
+    up_qweight: torch.Tensor,
+    up_scales: torch.Tensor,
+    up_qzeros: torch.Tensor,
+) -> torch.Tensor:
+    """Computes fused top-k grouped packed 4-bit MoE gate, up, and SiLU-multiply.
+
+    Accepts activations x [..., K], routing indices topk_ids [..., top_k], and E
+    stacked packed 4-bit expert gate and up projections (K -> I) in the
+    vxpu::int4_linear layout. Returns silu(x @ W_gate) * (x @ W_up) with shape
+    [..., top_k, I] in x.dtype using float32 accumulation.
+    """
+    _, _, I, _, _, _ = validate_int4_moe_swiglu_args(
+        x,
+        topk_ids,
+        gate_qweight,
+        gate_scales,
+        gate_qzeros,
+        up_qweight,
+        up_scales,
+        up_qzeros,
+    )
+    if x.is_meta:
+        return x.new_empty(tuple(topk_ids.shape) + (I,))
+    return select(
+        "vxpu::int4_moe_swiglu",
+        x,
+        topk_ids,
+        gate_qweight,
+        gate_scales,
+        gate_qzeros,
+        up_qweight,
+        up_scales,
+        up_qzeros,
+    ).fn(
+        x,
+        topk_ids,
+        gate_qweight,
+        gate_scales,
+        gate_qzeros,
+        up_qweight,
+        up_scales,
+        up_qzeros,
+    )
+
+
+def _int4_moe_swiglu_context(
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    gate_qweight: torch.Tensor,
+    gate_scales: torch.Tensor,
+    gate_qzeros: torch.Tensor,
+    up_qweight: torch.Tensor,
+    up_scales: torch.Tensor,
+    up_qzeros: torch.Tensor,
+) -> tuple[str, str, dict[str, Any]]:
+    rows = x.numel() // x.shape[-1]
+    K = int(x.shape[-1])
+    E = int(gate_scales.shape[0])
+    I = int(gate_scales.shape[2])
+    top_k = int(topk_ids.shape[-1])
+    return x.device.type, f"{rows}x{K}->{I} e={E} k={top_k}", {"rows": rows}
+
+
+@implementation(
+    "vxpu::int4_moe_swiglu",
+    "reference",
+    ("cpu", "cuda"),
+    "bit-identical",
+    "loops over active experts, unpacks 4-bit gate and up weights, and computes silu(gate) * up in float32",
+    reference=True,
+)
+def _int4_moe_swiglu_reference(
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    gate_qweight: torch.Tensor,
+    gate_scales: torch.Tensor,
+    gate_qzeros: torch.Tensor,
+    up_qweight: torch.Tensor,
+    up_scales: torch.Tensor,
+    up_qzeros: torch.Tensor,
+) -> torch.Tensor:
+    E, K, I, top_k, n_groups_k, group_size_k = validate_int4_moe_swiglu_args(
+        x,
+        topk_ids,
+        gate_qweight,
+        gate_scales,
+        gate_qzeros,
+        up_qweight,
+        up_scales,
+        up_qzeros,
+    )
+    out_shape = tuple(topk_ids.shape) + (I,)
+    x2 = x.reshape(-1, K)
+    M = x2.shape[0]
+    if M == 0:
+        return x.new_empty(out_shape)
+
+    ids2 = topk_ids.reshape(M, top_k)
+    pair_out = torch.empty((M, top_k, I), dtype=torch.float32, device=x.device)
+
+    active_experts: list[int] = torch.unique(ids2).tolist()
+    for e in active_experts:
+        if e < 0 or e >= E:
+            raise ValueError(f"int4_moe_swiglu: expert index {e} out of range [0, {E})")
+        tok_idx, k_idx = (ids2 == e).nonzero(as_tuple=True)
+        w_gate = _dequant_int4(gate_qweight[e], gate_scales[e], gate_qzeros[e], K, I, n_groups_k, group_size_k)
+        w_up = _dequant_int4(up_qweight[e], up_scales[e], up_qzeros[e], K, I, n_groups_k, group_size_k)
+        x_e = x2[tok_idx].to(torch.float32)
+        pair_out[tok_idx, k_idx] = torch.nn.functional.silu(torch.matmul(x_e, w_gate)) * torch.matmul(x_e, w_up)
+
+    return pair_out.reshape(out_shape).to(x.dtype)
+
+
+@int4_moe_swiglu.register_fake
+def _(
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    gate_qweight: torch.Tensor,
+    gate_scales: torch.Tensor,
+    gate_qzeros: torch.Tensor,
+    up_qweight: torch.Tensor,
+    up_scales: torch.Tensor,
+    up_qzeros: torch.Tensor,
+) -> torch.Tensor:
+    _, _, I, _, _, _ = validate_int4_moe_swiglu_args(
+        x,
+        topk_ids,
+        gate_qweight,
+        gate_scales,
+        gate_qzeros,
+        up_qweight,
+        up_scales,
+        up_qzeros,
+    )
+    return x.new_empty(tuple(topk_ids.shape) + (I,))
+
+
 @implementation("vxpu::read", "reference", ("cpu", "cuda"), "bit-identical",
                 "reads every byte into registers and sums to a scalar", reference=True)
 def _read_reference(x):
@@ -1243,6 +1392,7 @@ SELECTION = {
     "vxpu::head_linear": _head_context,
     "vxpu::int4_linear": _int4_linear_context,
     "vxpu::int4_moe": _int4_moe_context,
+    "vxpu::int4_moe_swiglu": _int4_moe_swiglu_context,
     "vxpu::rotary": _rotary_context,
     "vxpu::read": _read_context,
     "vxpu::moe_experts": _moe_context,

@@ -208,6 +208,21 @@ MoE reads only active experts rather than all `E` experts in the bank,
 `vxpu.kernels.int4_moe.active_bytes` reports the active expert weight and
 activation bytes for `kernel-check` and `kernel-score`.
 
+**Packed INT4 MoE SwiGLU (`vxpu::int4_moe_swiglu`).** `vxpu::int4_moe_swiglu`
+fuses the top-k grouped packed 4-bit gate projection, up projection, and
+SiLU-multiply into one op. The op takes activations `[..., K]`, routing indices
+`topk_ids` `[..., top_k]`, and stacked `[E, ...]` packed 4-bit gate and up
+weights, scales, and zero points, returning `silu(x @ W_gate) * (x @ W_up)`
+with shape `[..., top_k, I]` in the input data type.
+
+The `gpu_triton` variant targets decode on CUDA (`M <= 8`) and lowers through
+`vxpu_triton::int4_moe_swiglu` into AOTInductor and CUDA graph packages. It
+reads each activation vector once per quantization group, accumulates both gate
+and up projections in registers, and writes only the final SwiGLU output to
+HBM. `vxpu::int4_moe` shares this fused Triton kernel for its gate+up+SwiGLU
+stage, and `vxpu.kernels.int4_moe_swiglu.active_bytes` accounts for active
+expert bytes during `kernel-check` and `kernel-score`.
+
 The coordinator can set the plan's switches. A model registered with
 `vxpu register --plan VXPU_NAME=VALUE` keeps that plan in modelstore, and
 the router sends it with every load of the model (`LoadModelRequest.plan`,
