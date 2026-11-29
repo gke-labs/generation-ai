@@ -165,7 +165,8 @@ class ExecutorServicer(vxpu_pb2_grpc.ExecutorServicer):
                 request.manifest_json.encode()
                 + request.binding_json.encode()
                 + request.prefill_graph
-                + request.decode_graph).hexdigest()
+                + request.decode_graph
+                + request.verify_graph).hexdigest()
             artifact_dir = os.path.join(self.work_dir, artifact_digest[:16])
             try:  # a plan this executor refuses fails the call, not the load behind it
                 merged_given = dict(plan_given)
@@ -175,11 +176,26 @@ class ExecutorServicer(vxpu_pb2_grpc.ExecutorServicer):
                             f"plan switch {k}={v} conflicts with coordinator switch {k}={merged_given[k]}"
                         )
                     merged_given[k] = v
-                plan_cfg = Plan(self.device, given=merged_given, plan_file=plan_file)
+                plan_cfg = Plan(
+                    self.device,
+                    given=merged_given,
+                    plan_file=plan_file,
+                    apply_process_knobs=False,
+                )
                 speculation.check_plan_compatibility(plan_file, plan_cfg)
                 if plan_file.segments:
                     segments.check_plan(plan_file, self.device, plan_cfg["aoti_cache_dir"])
                 if speculation.validate_plan(plan_file) > 0:
+                    try:
+                        manifest_doc = (
+                            json.loads(request.manifest_json)
+                            if request.manifest_json
+                            else {}
+                        )
+                    except json.JSONDecodeError as e:
+                        raise ValueError(f"invalid manifest_json: {e}") from e
+                    if not isinstance(manifest_doc, dict):
+                        raise ValueError("manifest_json must be a JSON object")
                     try:
                         binding = (
                             json.loads(request.binding_json)
@@ -190,7 +206,13 @@ class ExecutorServicer(vxpu_pb2_grpc.ExecutorServicer):
                         raise ValueError(f"invalid binding_json: {e}") from e
                     if not isinstance(binding, dict):
                         raise ValueError("binding_json must be a JSON object")
-                    speculation.resolve_speculation(plan_file, artifact_dir, binding)
+                    speculation.resolve_speculation(
+                        plan_file,
+                        artifact_dir,
+                        binding,
+                        manifest=manifest_doc,
+                        has_verify_graph=bool(request.verify_graph),
+                    )
             except ValueError as e:  # ConfigError, and the plain ValueErrors of a switch's or plan's own checks
                 context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
                 context.set_details(f"plan refused: {e}")
@@ -224,11 +246,15 @@ class ExecutorServicer(vxpu_pb2_grpc.ExecutorServicer):
                     torch.cuda.empty_cache()
 
                 os.makedirs(artifact_dir, exist_ok=True)
-                for name, data in (
-                        ("manifest.json", request.manifest_json.encode()),
-                        ("binding.json", request.binding_json.encode()),
-                        ("prefill.pt2", request.prefill_graph),
-                        ("decode.pt2", request.decode_graph)):
+                artifact_files = [
+                    ("manifest.json", request.manifest_json.encode()),
+                    ("binding.json", request.binding_json.encode()),
+                    ("prefill.pt2", request.prefill_graph),
+                    ("decode.pt2", request.decode_graph),
+                ]
+                if request.verify_graph:
+                    artifact_files.append(("verify.pt2", request.verify_graph))
+                for name, data in artifact_files:
                     with open(os.path.join(artifact_dir, name), "wb") as f:
                         f.write(data)
 

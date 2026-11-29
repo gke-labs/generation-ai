@@ -167,6 +167,15 @@ class SpeculationValidationTest(unittest.TestCase):
                     )
                 )
             )
+        with self.assertRaisesRegex(ValueError, "unspecified policy"):
+            _ = speculation.validate_plan(
+                plan_pb2.PlanFile(
+                    speculation=plan_pb2.SpeculationPlan(
+                        policy=plan_pb2.SPECULATION_POLICY_UNSPECIFIED,
+                        draft_artifact="/tmp/draft",
+                    )
+                )
+            )
         for bad_depth in (0, -1):
             with self.assertRaisesRegex(ValueError, "depth > 0"):
                 _ = speculation.validate_plan(_fixed_plan(bad_depth))
@@ -177,11 +186,15 @@ class SpeculationValidationTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             with self.assertRaisesRegex(ValueError, "no drafter adapter"):
                 _ = speculation.resolve_speculation(
-                    _fixed_plan(1), td, {"model_type": "qwen3_moe"}
+                    _fixed_plan(1), td, {"model_type": "gemma4"}
                 )
             with self.assertRaisesRegex(ValueError, "no drafter adapter"):
                 _ = speculation.resolve_speculation(
                     _fixed_plan(1), td, {"model_type": "llama"}
+                )
+            with self.assertRaisesRegex(ValueError, "draft_artifact"):
+                _ = speculation.resolve_speculation(
+                    _fixed_plan(1), td, {"model_type": "qwen3_moe"}
                 )
             with self.assertRaisesRegex(ValueError, "does not export a drafter"):
                 _ = speculation.resolve_speculation(
@@ -319,28 +332,82 @@ class SpeculationValidationTest(unittest.TestCase):
                 "step_tokens": 4,
             }
         )
-        qwen_binding = json.dumps({"model_type": "qwen3_moe"})
+        unsupported_binding = json.dumps({"model_type": "gemma4"})
+        qwen_binding = json.dumps({"model_type": "qwen3_moe", "step_tokens": 4})
+        target_manifest = json.dumps({"config": {"vocab_size": 256}})
 
         with tempfile.TemporaryDirectory() as td:
+            bad_vocab_draft = os.path.join(td, "bad_vocab_draft")
+            os.makedirs(bad_vocab_draft)
+            with open(os.path.join(bad_vocab_draft, "manifest.json"), "w") as f:
+                json.dump({"config": {"model_type": "qwen3", "vocab_size": 128}}, f)
+            with open(os.path.join(bad_vocab_draft, "binding.json"), "w") as f:
+                json.dump({"max_cache_len": 64}, f)
+            open(os.path.join(bad_vocab_draft, "prefill.pt2"), "wb").close()
+            open(os.path.join(bad_vocab_draft, "decode.pt2"), "wb").close()
+
             servicer: Any = server_mod.ExecutorServicer(device="cpu", work_dir=td)
             sentinel = object()
             servicer.engine = sentinel
             servicer.digest = "resident-digest"
 
-            cases: list[tuple[str, plan_pb2.PlanFile, str, dict[str, str], str]] = [
+            cases: list[tuple[str, plan_pb2.PlanFile, str, str, bytes, dict[str, str], str]] = [
                 (
                     "missing draft.pt2 in gRPC LoadModel",
                     _fixed_plan(2),
+                    "{}",
                     deepseek_binding,
+                    b"",
                     {},
                     "missing draft.pt2",
                 ),
                 (
                     "model without drafter adapter",
                     _fixed_plan(1),
-                    qwen_binding,
+                    "{}",
+                    unsupported_binding,
+                    b"",
                     {},
                     "no drafter adapter",
+                ),
+                (
+                    "qwen3_moe without draft_artifact",
+                    _fixed_plan(2),
+                    target_manifest,
+                    qwen_binding,
+                    b"v",
+                    {},
+                    "draft_artifact",
+                ),
+                (
+                    "qwen3_moe missing verify.pt2",
+                    plan_pb2.PlanFile(
+                        speculation=plan_pb2.SpeculationPlan(
+                            policy=plan_pb2.SPECULATION_POLICY_FIXED,
+                            depth=2,
+                            draft_artifact=bad_vocab_draft,
+                        )
+                    ),
+                    target_manifest,
+                    qwen_binding,
+                    b"",
+                    {},
+                    "missing verify.pt2",
+                ),
+                (
+                    "qwen3_moe draft vocab mismatch",
+                    plan_pb2.PlanFile(
+                        speculation=plan_pb2.SpeculationPlan(
+                            policy=plan_pb2.SPECULATION_POLICY_FIXED,
+                            depth=2,
+                            draft_artifact=bad_vocab_draft,
+                        )
+                    ),
+                    target_manifest,
+                    qwen_binding,
+                    b"v",
+                    {},
+                    "vocab_size",
                 ),
                 (
                     "speculation combined with PlanFile.segments",
@@ -356,34 +423,49 @@ class SpeculationValidationTest(unittest.TestCase):
                             )
                         ],
                     ),
+                    "{}",
                     deepseek_binding,
+                    b"",
                     {},
                     "PlanFile.segments",
                 ),
                 (
                     "speculation combined with dataflow switch",
                     _fixed_plan(2),
+                    "{}",
                     deepseek_binding,
+                    b"",
                     {"VXPU_DATAFLOW": "1"},
                     "dataflow",
                 ),
                 (
                     "speculation combined with layer_range switch",
                     _fixed_plan(2),
+                    "{}",
                     deepseek_binding,
+                    b"",
                     {"VXPU_DATAFLOW": "1", "VXPU_LAYER_RANGE": "0:2"},
                     "dataflow|layer_range",
                 ),
             ]
 
-            for label, plan_msg, binding_json, plan_switches, expected_re in cases:
+            for (
+                label,
+                plan_msg,
+                manifest_json,
+                binding_json,
+                verify_graph,
+                plan_switches,
+                expected_re,
+            ) in cases:
                 with self.subTest(label=label):
                     ctx = _FakeContext()
                     req = vxpu_pb2.LoadModelRequest(
-                        manifest_json="{}",
+                        manifest_json=manifest_json,
                         binding_json=binding_json,
                         prefill_graph=b"p",
                         decode_graph=b"d",
+                        verify_graph=verify_graph,
                         plan=plan_switches,
                         plan_file=plan_msg,
                     )
@@ -420,6 +502,93 @@ class SpeculationValidationTest(unittest.TestCase):
             self.assertIs(servicer.engine, sentinel)
             self.assertEqual(servicer.digest, "resident-digest")
             self.assertIsNone(servicer.loading)
+
+    @unittest.skipUnless(_HAS_TORCH, "torch is not installed")
+    def test_separate_draft_preserves_target_process_knobs(self) -> None:
+        import json
+
+        import grpc
+
+        from . import engine as engine_mod
+        from . import export as export_mod
+        from . import plan as plan_mod
+        from . import server as server_mod
+        from . import vxpu_pb2
+        from .fixtures import tiny_qwen3_moe
+
+        class _FakeContext:
+            def __init__(self) -> None:
+                self.code: object = None
+                self.details: str = ""
+
+            def set_code(self, code: object) -> None:
+                self.code = code
+
+            def set_details(self, details: str) -> None:
+                self.details = details
+
+        table_json = json.dumps(
+            {
+                "knobs": {
+                    "GEMV_ROWS_MAX": 32,
+                    "SHARED_FFN_GEMM_MIN_ROWS": 17,
+                }
+            }
+        )
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                target_model = tiny_qwen3_moe.write(
+                    os.path.join(td, "target_model"), quant_method="gptq"
+                )
+                target_art = os.path.join(td, "target_art")
+                _ = export_mod.export_artifact(
+                    target_model, target_art, max_cache_len=64, step_tokens=4
+                )
+                draft_model = tiny_qwen3_moe.write_draft(os.path.join(td, "draft_model"))
+                draft_art = os.path.join(td, "draft_art")
+                _ = export_mod.export_artifact(draft_model, draft_art, max_cache_len=64)
+
+                spec_plan = plan_pb2.PlanFile(
+                    speculation=plan_pb2.SpeculationPlan(
+                        policy=plan_pb2.SPECULATION_POLICY_FIXED,
+                        depth=3,
+                        draft_artifact=draft_art,
+                    )
+                )
+                eng: Any = engine_mod.Engine(
+                    target_art,
+                    device="cpu",
+                    plan=spec_plan,
+                    plan_given={"VXPU_PLAN_TABLE": table_json},
+                )
+                self.assertIsNotNone(eng._drafter)
+
+                knobs = cast(dict[str, object], plan_mod.effective_knobs())
+                self.assertEqual(knobs["GEMV_ROWS_MAX"], 32)
+                self.assertEqual(knobs["SHARED_FFN_GEMM_MIN_ROWS"], 17)
+
+                # A refused LoadModel request must also leave resident knobs intact.
+                servicer: Any = server_mod.ExecutorServicer(device="cpu", work_dir=td)
+                servicer.engine = eng
+                servicer.digest = "resident-digest"
+                ctx = _FakeContext()
+                bad_req = vxpu_pb2.LoadModelRequest(
+                    manifest_json=json.dumps({"config": {"vocab_size": 256}}),
+                    binding_json=json.dumps({"model_type": "qwen3_moe", "step_tokens": 4}),
+                    prefill_graph=b"p",
+                    decode_graph=b"d",
+                    verify_graph=b"",
+                    plan_file=spec_plan,
+                )
+                resp = cast(vxpu_pb2.LoadModelResponse, servicer.LoadModel(bad_req, ctx))
+                self.assertFalse(resp.success)
+                self.assertEqual(ctx.code, grpc.StatusCode.INVALID_ARGUMENT)
+
+                knobs_after_refusal = cast(dict[str, object], plan_mod.effective_knobs())
+                self.assertEqual(knobs_after_refusal["GEMV_ROWS_MAX"], 32)
+                self.assertEqual(knobs_after_refusal["SHARED_FFN_GEMM_MIN_ROWS"], 17)
+        finally:
+            plan_mod.apply_knobs(None)
 
 
 @unittest.skipUnless(_HAS_TORCH, "torch is not installed")

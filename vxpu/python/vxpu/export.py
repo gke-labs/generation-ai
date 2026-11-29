@@ -546,7 +546,8 @@ def export_artifact(repo_id: str, out_dir: str, max_cache_len: int = 1024, revis
             step_tokens=step_tokens, draft=draft)
     from . import qwen3_moe
     if qwen3_moe.handles(manifest):
-        return export_qwen3_moe(out_dir, manifest, max_cache_len)
+        return export_qwen3_moe(
+            out_dir, manifest, max_cache_len, step_tokens=step_tokens)
     config = AutoConfig.from_pretrained(repo_id, revision=revision)
 
     quantization = fp8_config(config)
@@ -708,16 +709,21 @@ def export_deepseek_v41(repo_id: str, out_dir: str, manifest: dict[str, Any], ma
 
 
 def export_qwen3_moe(
-    out_dir: str, manifest: dict[str, Any], max_cache_len: int
+    out_dir: str,
+    manifest: dict[str, Any],
+    max_cache_len: int,
+    *,
+    step_tokens: int | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Builds a weightless artifact for a Qwen3-MoE checkpoint through qwen3_moe."""
     from . import qwen3_moe
 
     model, buffers, cfg = qwen3_moe.build(manifest, max_cache_len)
     view = qwen3_moe.checkpoint_view(manifest["tensors"])
-    prefill, decode = qwen3_moe.export_graphs(model, max_cache_len, MIN_PREFILL_LEN)
+    prefill, decode, verify = qwen3_moe.export_graphs(
+        model, max_cache_len, MIN_PREFILL_LEN, step_tokens=step_tokens)
 
-    programs = (prefill, decode)
+    programs = [p for p in (prefill, decode, verify) if p is not None]
     aliases = constant_aliases(model, *programs)
     state_fqns = set().union(*(mutated_fqns(p) for p in programs))
     state_fqns |= {a for a, c in aliases.items() if c in state_fqns}
@@ -729,9 +735,13 @@ def export_qwen3_moe(
     aliases = deduplicate_constants(aliases, *programs)
     torch.export.save(prefill, os.path.join(out_dir, "prefill.pt2"))
     torch.export.save(decode, os.path.join(out_dir, "decode.pt2"))
+    if verify is not None:
+        torch.export.save(verify, os.path.join(out_dir, "verify.pt2"))
 
+    extra_used: set[str] = used_fqns_of(verify) if verify is not None else set()
     bound, derived, state, stacked, unbound, unused, constant = classify(
-        decode, manifest, view, aliases=aliases, also_mutated=mutated_fqns(prefill))
+        decode, manifest, view, aliases=aliases, also_mutated=mutated_fqns(prefill),
+        also_used=extra_used)
     if unbound:
         raise RuntimeError(
             f"unbound tensors (artifact would be incomplete): {unbound}")
@@ -746,7 +756,7 @@ def export_qwen3_moe(
         "constant": constant,
         "max_cache_len": max_cache_len,
         "min_prefill_len": MIN_PREFILL_LEN,
-        **qwen3_moe.binding_extras(cfg, model),
+        **qwen3_moe.binding_extras(cfg, model, step_tokens=step_tokens),
     }
     with open(os.path.join(out_dir, "manifest.json"), "w") as f:
         json.dump(manifest, f, indent=1, sort_keys=True)

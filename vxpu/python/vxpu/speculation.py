@@ -16,19 +16,29 @@
 """Fixed-depth speculative decoding execution driven strictly by PlanFile.
 
 This module executes only what the plan states: it never chooses a speculation
-policy or draft depth. Model-specific drafter and verify program contracts live
-behind DrafterAdapter implementations in the model adapters.
+policy, draft model, or draft depth. Model-specific drafter and verify program
+contracts live behind DrafterAdapter implementations in the model adapters.
 """
 
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
-from typing import Protocol
+import json
+import os
+from typing import Protocol, cast
 
 import torch
 
 from . import plan_pb2
 
 LogitsSink = Callable[[int, torch.Tensor], None]
+
+_DRAFT_ARTIFACT_FILES: tuple[str, ...] = (
+    "manifest.json",
+    "binding.json",
+    "prefill.pt2",
+    "decode.pt2",
+)
 
 
 @dataclass(frozen=True)
@@ -39,6 +49,13 @@ class DrafterSpec:
     verify_program: str
     draft_block: int
     verify_step_tokens: int
+    draft_artifact: str = ""
+    draft_max_cache_len: int = 0
+
+    @property
+    def is_separate_model(self) -> bool:
+        """Reports whether proposals come from a separate draft-model artifact."""
+        return bool(self.draft_artifact)
 
     @property
     def step_span(self) -> int:
@@ -57,6 +74,26 @@ class ProgramCallable(Protocol):
     ) -> torch.Tensor: ...
 
 
+class DraftRuntime(Protocol):
+    """Stateful runtime for a separate draft model with per-session KV cache."""
+
+    def new_session(self) -> str: ...
+
+    def reset_session(self, session_id: str) -> None: ...
+
+    def draft_tokens(
+        self,
+        session_id: str,
+        cached_prefix: Sequence[int],
+        token_id: int,
+        position: int,
+        depth: int,
+        device: str,
+    ) -> list[int]: ...
+
+    def rollback(self, session_id: str, valid_len: int) -> None: ...
+
+
 class DrafterAdapter(Protocol):
     """Model-specific boundary for reading drafter facts and invoking programs."""
 
@@ -64,7 +101,18 @@ class DrafterAdapter(Protocol):
         self,
         artifact_dir: str,
         binding: Mapping[str, object],
+        manifest: Mapping[str, object] | None = None,
+        draft_artifact: str = "",
+        has_verify_graph: bool = False,
     ) -> DrafterSpec | None: ...
+
+    def load_draft_runtime(
+        self,
+        spec: DrafterSpec,
+        device: str,
+        *,
+        cas_dir: str | None = None,
+    ) -> DraftRuntime | None: ...
 
     def draft_tokens(
         self,
@@ -100,6 +148,29 @@ class PlanSwitches(Protocol):
     def __getitem__(self, name: str, /) -> object: ...
 
 
+class _DraftEngine(Protocol):
+    """Minimal Engine surface used by SeparateModelDrafter."""
+
+    binding: Mapping[str, object]
+    min_prefill_len: int
+
+    def new_session(self) -> str: ...
+
+    def external_scope(self) -> AbstractContextManager[object]: ...
+
+    def reset_session(self, session_id: str) -> None: ...
+
+    def bind_session(self, session_id: str) -> None: ...
+
+    def prefill_step(
+        self, input_ids: torch.Tensor, cache_position: torch.Tensor
+    ) -> torch.Tensor: ...
+
+    def decode_step(
+        self, input_ids: torch.Tensor, cache_position: torch.Tensor
+    ) -> torch.Tensor: ...
+
+
 @dataclass(frozen=True)
 class FixedSpeculation:
     """Validated fixed-depth speculation configuration ready to execute."""
@@ -107,6 +178,218 @@ class FixedSpeculation:
     depth: int
     spec: DrafterSpec
     adapter: DrafterAdapter
+
+
+def _positive_int(value: object) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return None
+
+
+def _as_mapping(value: object) -> Mapping[str, object] | None:
+    if isinstance(value, Mapping):
+        return cast(Mapping[str, object], value)
+    return None
+
+
+def manifest_vocab_size(manifest: Mapping[str, object] | None) -> int | None:
+    """Extracts config.vocab_size (or text_config.vocab_size) from manifest.json."""
+    if manifest is None:
+        return None
+    config = _as_mapping(manifest.get("config"))
+    if config is None:
+        return None
+    vocab = _positive_int(config.get("vocab_size"))
+    if vocab is not None:
+        return vocab
+    text_cfg = _as_mapping(config.get("text_config"))
+    if text_cfg is not None:
+        return _positive_int(text_cfg.get("vocab_size"))
+    return None
+
+
+def _manifest_model_type(manifest: Mapping[str, object] | None) -> str | None:
+    if manifest is None:
+        return None
+    config = _as_mapping(manifest.get("config"))
+    if config is None:
+        return None
+    model_type = config.get("model_type")
+    if isinstance(model_type, str) and model_type:
+        return model_type
+    return None
+
+
+def validate_separate_draft_artifact(
+    draft_artifact: str,
+    target_manifest: Mapping[str, object] | None,
+    min_cache_len: int,
+) -> int:
+    """Validates a separate draft-model artifact directory and returns its max_cache_len."""
+    if not os.path.isdir(draft_artifact):
+        raise ValueError(
+            f"draft artifact {draft_artifact!r} does not exist or is not a directory"
+        )
+    for fname in _DRAFT_ARTIFACT_FILES:
+        path = os.path.join(draft_artifact, fname)
+        if not os.path.isfile(path):
+            raise ValueError(
+                f"draft artifact {draft_artifact!r} is missing {fname}"
+            )
+    try:
+        with open(os.path.join(draft_artifact, "manifest.json")) as f:
+            draft_manifest_raw: object = json.load(f)
+    except (OSError, json.JSONDecodeError) as e:
+        raise ValueError(
+            f"draft artifact {draft_artifact!r} has invalid manifest.json: {e}"
+        ) from e
+    if not isinstance(draft_manifest_raw, Mapping):
+        raise ValueError(
+            f"draft artifact {draft_artifact!r} manifest.json must be a JSON object"
+        )
+    draft_manifest = cast(Mapping[str, object], draft_manifest_raw)
+
+    try:
+        with open(os.path.join(draft_artifact, "binding.json")) as f:
+            draft_binding_raw: object = json.load(f)
+    except (OSError, json.JSONDecodeError) as e:
+        raise ValueError(
+            f"draft artifact {draft_artifact!r} has invalid binding.json: {e}"
+        ) from e
+    if not isinstance(draft_binding_raw, Mapping):
+        raise ValueError(
+            f"draft artifact {draft_artifact!r} binding.json must be a JSON object"
+        )
+    draft_binding = cast(Mapping[str, object], draft_binding_raw)
+
+    target_vocab = manifest_vocab_size(target_manifest)
+    if target_vocab is None:
+        raise ValueError("target manifest is missing config.vocab_size")
+    draft_vocab = manifest_vocab_size(draft_manifest)
+    if draft_vocab is None:
+        raise ValueError(
+            f"draft artifact {draft_artifact!r} manifest is missing config.vocab_size"
+        )
+    if draft_vocab != target_vocab:
+        raise ValueError(
+            f"draft artifact vocab_size ({draft_vocab}) does not match "
+            f"target vocab_size ({target_vocab})"
+        )
+
+    draft_max_cache = _positive_int(draft_binding.get("max_cache_len"))
+    if draft_max_cache is None:
+        raise ValueError(
+            f"draft artifact {draft_artifact!r} binding.json has invalid max_cache_len"
+        )
+    if draft_max_cache < min_cache_len:
+        raise ValueError(
+            f"draft artifact max_cache_len ({draft_max_cache}) is smaller than "
+            f"required verify step_tokens ({min_cache_len})"
+        )
+    return draft_max_cache
+
+
+class SeparateModelDrafter:
+    """Stateful drafter backed by a separate exported draft-model artifact.
+
+    Maintains an independent per-session KV cache, synchronizes it to the
+    target's accepted prefix before proposing tokens, and rolls back rejected
+    positions after verification.
+    """
+
+    def __init__(
+        self,
+        artifact_dir: str,
+        device: str,
+        *,
+        cas_dir: str | None = None,
+    ) -> None:
+        from . import engine as engine_mod
+
+        self._engine: _DraftEngine = cast(
+            _DraftEngine,
+            engine_mod.Engine(
+                artifact_dir,
+                device=device,
+                cas_dir=cas_dir,
+                plan_given={},
+                plan=None,
+                run_record_file="",
+                apply_process_knobs=False,
+            ),
+        )
+        self._cached_ids: dict[str, list[int]] = {}
+
+    def new_session(self) -> str:
+        """Creates a new draft KV cache session and returns its identifier."""
+        session_id = self._engine.new_session()
+        self._cached_ids[session_id] = []
+        return session_id
+
+    def reset_session(self, session_id: str) -> None:
+        """Zeroes the draft KV cache and clears cached token history for session_id."""
+        self._engine.reset_session(session_id)
+        self._cached_ids[session_id] = []
+
+    def rollback(self, session_id: str, valid_len: int) -> None:
+        """Rolls the draft session's logical KV position back to valid_len."""
+        cached = self._cached_ids[session_id]
+        if valid_len < len(cached):
+            self._cached_ids[session_id] = cached[:valid_len]
+
+    def draft_tokens(
+        self,
+        session_id: str,
+        cached_prefix: Sequence[int],
+        token_id: int,
+        position: int,
+        depth: int,
+        device: str,
+    ) -> list[int]:
+        """Syncs the draft KV cache to cached_prefix and proposes depth greedy tokens."""
+        draft_cached = self._cached_ids[session_id]
+        common = 0
+        limit = min(len(draft_cached), position)
+        while common < limit and draft_cached[common] == cached_prefix[common]:
+            common += 1
+
+        with torch.inference_mode(), self._engine.external_scope():
+            self._engine.bind_session(session_id)
+            if self._engine.binding.get("prefill_from_zero") and (
+                common < len(draft_cached)
+                or (common > 0 and position - common >= self._engine.min_prefill_len)
+            ):
+                self._engine.reset_session(session_id)
+                common = 0
+
+            if position > common:
+                delta = list(cached_prefix[common:position])
+                if len(delta) >= self._engine.min_prefill_len:
+                    _ = self._engine.prefill_step(
+                        torch.tensor([delta], dtype=torch.long, device=device),
+                        torch.arange(common, position, dtype=torch.long, device=device),
+                    )
+                else:
+                    for offset, tok in enumerate(delta):
+                        _ = self._engine.decode_step(
+                            torch.tensor([[tok]], dtype=torch.long, device=device),
+                            torch.tensor([common + offset], dtype=torch.long, device=device),
+                        )
+
+            next_cached = list(cached_prefix[:position])
+            proposals: list[int] = []
+            cur = token_id
+            for step in range(depth):
+                logits = self._engine.decode_step(
+                    torch.tensor([[cur]], dtype=torch.long, device=device),
+                    torch.tensor([position + step], dtype=torch.long, device=device),
+                )
+                next_cached.append(cur)
+                cur = int(logits[0, -1].argmax(dim=-1).item())
+                proposals.append(cur)
+
+        self._cached_ids[session_id] = next_cached
+        return proposals
 
 
 def validate_plan(plan_file: plan_pb2.PlanFile | None) -> int:
@@ -118,6 +401,11 @@ def validate_plan(plan_file: plan_pb2.PlanFile | None) -> int:
         if sp.depth != 0:
             raise ValueError(
                 f"speculation plan sets depth={sp.depth} with unspecified policy"
+            )
+        if sp.draft_artifact:
+            raise ValueError(
+                f"speculation plan sets draft_artifact={sp.draft_artifact!r} "
+                f"with unspecified policy"
             )
         return 0
     if sp.policy == plan_pb2.SPECULATION_POLICY_FIXED:
@@ -151,9 +439,14 @@ def check_plan_compatibility(
         )
 
 
-def resolve_adapter(binding: Mapping[str, object]) -> DrafterAdapter | None:
+def resolve_adapter(
+    binding: Mapping[str, object],
+    manifest: Mapping[str, object] | None = None,
+) -> DrafterAdapter | None:
     """Returns the model-specific drafter adapter for the artifact's model_type."""
     model_type = binding.get("model_type")
+    if not isinstance(model_type, str) or not model_type:
+        model_type = _manifest_model_type(manifest)
     if model_type == "deepseek_v41":
         from . import deepseek_v41
 
@@ -169,39 +462,52 @@ def resolve_speculation(
     plan_file: plan_pb2.PlanFile | None,
     artifact_dir: str,
     binding: Mapping[str, object],
+    manifest: Mapping[str, object] | None = None,
+    *,
+    has_verify_graph: bool = False,
 ) -> FixedSpeculation | None:
     """Validates PlanFile.speculation against artifact facts and returns execution config."""
     depth = validate_plan(plan_file)
     if depth == 0:
         return None
+    assert plan_file is not None
+    draft_artifact = plan_file.speculation.draft_artifact
 
-    adapter = resolve_adapter(binding)
+    adapter = resolve_adapter(binding, manifest)
     if adapter is None:
+        model_type = binding.get("model_type") or _manifest_model_type(manifest)
         raise ValueError(
             f"plan requests fixed speculation (depth={depth}), but model_type="
-            f"{binding.get('model_type')!r} has no drafter adapter"
+            f"{model_type!r} has no drafter adapter"
         )
 
-    spec = adapter.drafter_spec(artifact_dir, binding)
+    spec = adapter.drafter_spec(
+        artifact_dir,
+        binding,
+        manifest=manifest,
+        draft_artifact=draft_artifact,
+        has_verify_graph=has_verify_graph,
+    )
     if spec is None:
         raise ValueError(
             f"plan requests fixed speculation (depth={depth}), but artifact "
             f"{artifact_dir!r} does not export a drafter and verify program"
         )
 
-    if spec.draft_block <= 0:
-        raise ValueError(
-            f"artifact {artifact_dir!r} reports invalid drafter block size {spec.draft_block}"
-        )
     if spec.verify_step_tokens <= 1:
         raise ValueError(
             f"artifact {artifact_dir!r} reports invalid verify step_tokens {spec.verify_step_tokens}"
         )
-    if depth > spec.draft_block:
-        raise ValueError(
-            f"plan requests fixed speculation depth={depth}, which exceeds "
-            f"artifact drafter block size {spec.draft_block}"
-        )
+    if not spec.is_separate_model:
+        if spec.draft_block <= 0:
+            raise ValueError(
+                f"artifact {artifact_dir!r} reports invalid drafter block size {spec.draft_block}"
+            )
+        if depth > spec.draft_block:
+            raise ValueError(
+                f"plan requests fixed speculation depth={depth}, which exceeds "
+                f"artifact drafter block size {spec.draft_block}"
+            )
     if depth + 1 > spec.verify_step_tokens:
         raise ValueError(
             f"plan requests fixed speculation depth={depth} (requires {depth + 1} "
@@ -227,7 +533,7 @@ def accept_prefix(draft_ids: Sequence[int], target_ids: Sequence[int]) -> int:
 
 def step_fixed(
     cfg: FixedSpeculation,
-    draft_module: ProgramCallable,
+    draft_module: ProgramCallable | None,
     verify_module: ProgramCallable,
     token_id: int,
     position: int,
@@ -235,6 +541,8 @@ def step_fixed(
     sampler: TokenSampler,
     device: str,
     *,
+    draft_runtime: DraftRuntime | None = None,
+    draft_session_id: str | None = None,
     logits_sink: LogitsSink | None = None,
     logits_start_pos: int = 0,
     max_emit: int = 1,
@@ -245,11 +553,27 @@ def step_fixed(
     Returns (accepted_drafts, verified_next) where accepted_drafts contains the
     accepted drafted tokens (up to cfg.depth) and verified_next is the verified
     token following them. Stops early without evaluating trailing positions if
-    an accepted draft matches eos_ids or reaches max_emit.
+    an accepted draft matches eos_ids or reaches max_emit. Rolls back a separate
+    draft model's KV position to match the accepted prefix before returning.
     """
-    draft_ids = cfg.adapter.draft_tokens(
-        draft_module, token_id, position, cfg.depth, device
-    )
+    if draft_runtime is not None:
+        if draft_session_id is None:
+            raise ValueError("separate draft runtime requires a draft_session_id")
+        draft_ids = draft_runtime.draft_tokens(
+            draft_session_id,
+            cached_history,
+            token_id,
+            position,
+            cfg.depth,
+            device,
+        )
+    else:
+        if draft_module is None:
+            raise ValueError("in-model speculation requires a loaded draft_module")
+        draft_ids = cfg.adapter.draft_tokens(
+            draft_module, token_id, position, cfg.depth, device
+        )
+
     verify_logits = cfg.adapter.verify_logits(
         verify_module,
         token_id,
@@ -259,13 +583,43 @@ def step_fixed(
         device,
     )
 
+    accepted_drafts, verified_next = _accept_verified(
+        cfg.depth,
+        draft_ids,
+        verify_logits,
+        token_id,
+        cached_history,
+        sampler,
+        logits_sink=logits_sink,
+        logits_start_pos=logits_start_pos,
+        max_emit=max_emit,
+        eos_ids=eos_ids,
+    )
+    if draft_runtime is not None and draft_session_id is not None:
+        draft_runtime.rollback(draft_session_id, position + 1 + len(accepted_drafts))
+    return accepted_drafts, verified_next
+
+
+def _accept_verified(
+    depth: int,
+    draft_ids: Sequence[int],
+    verify_logits: torch.Tensor,
+    token_id: int,
+    cached_history: Sequence[int],
+    sampler: TokenSampler,
+    *,
+    logits_sink: LogitsSink | None,
+    logits_start_pos: int,
+    max_emit: int,
+    eos_ids: frozenset[int] | None,
+) -> tuple[list[int], int]:
     accepted_drafts: list[int] = []
     # This initial implementation compares drafts on the host. A later step
     # moves acceptance to the device.
     if sampler.repetition_penalty == 1.0:
-        argmax_row = verify_logits[0, : cfg.depth + 1].argmax(dim=-1).cpu()
-        target_ids = [int(argmax_row[i].item()) for i in range(cfg.depth + 1)]
-        accepted = accept_prefix(draft_ids, target_ids[: cfg.depth])
+        argmax_row = verify_logits[0, : depth + 1].argmax(dim=-1).cpu()
+        target_ids = [int(argmax_row[i].item()) for i in range(depth + 1)]
+        accepted = accept_prefix(draft_ids, target_ids[:depth])
         for j in range(accepted + 1):
             if logits_sink is not None:
                 logits_sink(logits_start_pos + j, verify_logits[0, j])
@@ -281,7 +635,7 @@ def step_fixed(
 
     history = list(cached_history)
     history.append(token_id)
-    for j in range(cfg.depth):
+    for j in range(depth):
         if logits_sink is not None:
             logits_sink(logits_start_pos + j, verify_logits[0, j])
         chosen = sampler.pick(verify_logits[0, j], history)
@@ -295,6 +649,6 @@ def step_fixed(
             return accepted_drafts, chosen
 
     if logits_sink is not None:
-        logits_sink(logits_start_pos + cfg.depth, verify_logits[0, cfg.depth])
-    bonus = sampler.pick(verify_logits[0, cfg.depth], history)
+        logits_sink(logits_start_pos + depth, verify_logits[0, depth])
+    bonus = sampler.pick(verify_logits[0, depth], history)
     return accepted_drafts, bonus
