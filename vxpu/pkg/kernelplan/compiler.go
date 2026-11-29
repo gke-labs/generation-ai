@@ -210,7 +210,250 @@ func (c *CompilerClient) compileDirect(ctx context.Context, model string, req *p
 		}
 	}
 
+	// 8. Record per-body outcomes for present packages and isolate distinct
+	//    unrecorded bodies from failed packages on the still-running compiler.
+	if err := c.recordAndIsolateBodyOutcomes(ctx, compClient, req, rep); err != nil {
+		return nil, cleanupErr, err
+	}
+
 	return rep, cleanupErr, nil
+}
+
+// segmentBodyTargets returns the distinct (op, body) pairs chosen in segName,
+// each paired with the graph node name of its first call site in segment order.
+// It skips call sites without a chosen body in plan.Sites.
+func segmentBodyTargets(plan *planpb.PlanFile, segName string) []*pb.BodyCompileTarget {
+	if plan == nil || segName == "" {
+		return nil
+	}
+	siteBody := make(map[string]string, len(plan.GetSites()))
+	for _, s := range plan.GetSites() {
+		if s.GetId() != "" && s.GetBody() != "" {
+			siteBody[s.GetId()] = s.GetBody()
+		}
+	}
+	if len(siteBody) == 0 {
+		return nil
+	}
+	var seg *planpb.Segment
+	for _, candidate := range plan.GetSegments() {
+		if candidate.GetName() == segName {
+			seg = candidate
+			break
+		}
+	}
+	if seg == nil {
+		return nil
+	}
+	seen := make(map[opBodyKey]bool)
+	var targets []*pb.BodyCompileTarget
+	for _, cs := range seg.GetCallSites() {
+		op := cs.GetOp()
+		node := cs.GetNode()
+		body := siteBody[node]
+		if op == "" || node == "" || body == "" {
+			continue
+		}
+		k := opBodyKey{op: op, body: body}
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		targets = append(targets, &pb.BodyCompileTarget{
+			Op:   op,
+			Body: body,
+			Node: node,
+		})
+	}
+	return targets
+}
+
+// collectPackageBodyTargets extracts distinct (op, body) targets for each
+// present and failed package in rep from plan.
+func collectPackageBodyTargets(
+	plan *planpb.PlanFile,
+	rep *planpb.PackageReport,
+) (map[string][]*pb.BodyCompileTarget, map[string][]*pb.BodyCompileTarget, bool) {
+	presentTargets := make(map[string][]*pb.BodyCompileTarget, len(rep.GetPresent()))
+	failedTargets := make(map[string][]*pb.BodyCompileTarget, len(rep.GetFailed()))
+	hasAny := false
+	for _, p := range rep.GetPresent() {
+		if targets := segmentBodyTargets(plan, p.GetName()); len(targets) > 0 {
+			presentTargets[p.GetName()] = targets
+			hasAny = true
+		}
+	}
+	for _, f := range rep.GetFailed() {
+		name := f.GetPackage().GetName()
+		if targets := segmentBodyTargets(plan, name); len(targets) > 0 {
+			failedTargets[name] = targets
+			hasAny = true
+		}
+	}
+	return presentTargets, failedTargets, hasAny
+}
+
+// recordPresentBodyOutcomes records every distinct body in present packages as
+// compiling unless known already records it as compiling.
+func (c *CompilerClient) recordPresentBodyOutcomes(
+	ctx context.Context,
+	rep *planpb.PackageReport,
+	presentTargets map[string][]*pb.BodyCompileTarget,
+	known map[opBodyKey]*planpb.BodyCompileOutcome,
+	machineKind string,
+	softwareVersion string,
+) error {
+	for _, p := range rep.GetPresent() {
+		for _, t := range presentTargets[p.GetName()] {
+			k := opBodyKey{op: t.GetOp(), body: t.GetBody()}
+			if prev, ok := known[k]; ok && prev.GetCompiled() {
+				continue
+			}
+			outcome := &planpb.BodyCompileOutcome{
+				Op:              t.GetOp(),
+				Body:            t.GetBody(),
+				MachineKind:     machineKind,
+				SoftwareVersion: softwareVersion,
+				Compiled:        true,
+			}
+			if err := c.store.RecordBodyCompileOutcome(ctx, outcome); err != nil {
+				return fmt.Errorf("recording body compile outcome for %s/%s: %w", outcome.Op, outcome.Body, err)
+			}
+			known[k] = outcome
+			rep.BodyOutcomes = append(rep.BodyOutcomes, outcome)
+		}
+	}
+	return nil
+}
+
+// isolateFailedBodyOutcomes asks compClient to compile each distinct unrecorded
+// body from failed packages in isolation and records the returned outcomes.
+func (c *CompilerClient) isolateFailedBodyOutcomes(
+	ctx context.Context,
+	compClient pb.CompilerClient,
+	req *pb.CompileRequest,
+	rep *planpb.PackageReport,
+	failedTargets map[string][]*pb.BodyCompileTarget,
+	known map[opBodyKey]*planpb.BodyCompileOutcome,
+) error {
+	queued := make(map[opBodyKey]bool)
+	var toIsolate []*pb.BodyCompileTarget
+	for _, f := range rep.GetFailed() {
+		for _, t := range failedTargets[f.GetPackage().GetName()] {
+			k := opBodyKey{op: t.GetOp(), body: t.GetBody()}
+			if _, ok := known[k]; ok || queued[k] {
+				continue
+			}
+			queued[k] = true
+			toIsolate = append(toIsolate, t)
+		}
+	}
+	if len(toIsolate) == 0 {
+		return nil
+	}
+	bodiesResp, err := compClient.CompileBodies(ctx, &pb.CompileBodiesRequest{
+		Artifact:        req.GetArtifact(),
+		Plan:            req.GetPlan(),
+		MachineKind:     req.GetMachineKind(),
+		SoftwareVersion: req.GetSoftwareVersion(),
+		Device:          req.GetDevice(),
+		Targets:         toIsolate,
+	})
+	if err != nil {
+		return fmt.Errorf("isolating body compile outcomes: %w", err)
+	}
+	for _, outcome := range bodiesResp.GetOutcomes() {
+		if err := c.store.RecordBodyCompileOutcome(ctx, outcome); err != nil {
+			return fmt.Errorf("recording body compile outcome for %s/%s: %w", outcome.GetOp(), outcome.GetBody(), err)
+		}
+		known[opBodyKey{op: outcome.GetOp(), body: outcome.GetBody()}] = outcome
+		rep.BodyOutcomes = append(rep.BodyOutcomes, outcome)
+	}
+	return nil
+}
+
+// logUnattributedPackageFailures logs each failed package whose distinct bodies
+// all compiled in isolation, indicating a combination or non-body failure.
+func logUnattributedPackageFailures(
+	ctx context.Context,
+	rep *planpb.PackageReport,
+	failedTargets map[string][]*pb.BodyCompileTarget,
+	known map[opBodyKey]*planpb.BodyCompileOutcome,
+	machineKind string,
+	softwareVersion string,
+) {
+	log := klog.FromContext(ctx)
+	for _, f := range rep.GetFailed() {
+		targets := failedTargets[f.GetPackage().GetName()]
+		if len(targets) == 0 {
+			continue
+		}
+		allCompiled := true
+		for _, t := range targets {
+			outcome, ok := known[opBodyKey{op: t.GetOp(), body: t.GetBody()}]
+			if !ok || !outcome.GetCompiled() {
+				allCompiled = false
+				break
+			}
+		}
+		if allCompiled {
+			log.Info("all bodies in failed package compiled in isolation; failure is not attributable to a single body",
+				"package", f.GetPackage().GetName(),
+				"machineKind", machineKind,
+				"softwareVersion", softwareVersion,
+				"bodies", len(targets),
+			)
+		}
+	}
+}
+
+// recordAndIsolateBodyOutcomes records compiling bodies from present packages
+// and isolates distinct unrecorded bodies from failed packages by calling
+// CompileBodies on compClient. Bodies already recorded for the request's
+// machine kind and software version cost no new isolated builds.
+func (c *CompilerClient) recordAndIsolateBodyOutcomes(
+	ctx context.Context,
+	compClient pb.CompilerClient,
+	req *pb.CompileRequest,
+	rep *planpb.PackageReport,
+) error {
+	for _, outcome := range rep.GetBodyOutcomes() {
+		if err := c.store.RecordBodyCompileOutcome(ctx, outcome); err != nil {
+			return fmt.Errorf("recording body compile outcome for %s/%s: %w", outcome.GetOp(), outcome.GetBody(), err)
+		}
+	}
+
+	plan := req.GetPlan()
+	machineKind := req.GetMachineKind()
+	softwareVersion := req.GetSoftwareVersion()
+	if plan == nil || machineKind == "" || softwareVersion == "" {
+		return nil
+	}
+
+	presentTargets, failedTargets, hasAny := collectPackageBodyTargets(plan, rep)
+	if !hasAny {
+		return nil
+	}
+
+	existing, err := c.store.ListBodyCompileOutcomes(ctx, machineKind)
+	if err != nil {
+		return fmt.Errorf("listing body compile outcomes: %w", err)
+	}
+	known := make(map[opBodyKey]*planpb.BodyCompileOutcome, len(existing))
+	for _, o := range existing {
+		if o.GetMachineKind() == machineKind && o.GetSoftwareVersion() == softwareVersion {
+			known[opBodyKey{op: o.GetOp(), body: o.GetBody()}] = o
+		}
+	}
+
+	if err := c.recordPresentBodyOutcomes(ctx, rep, presentTargets, known, machineKind, softwareVersion); err != nil {
+		return err
+	}
+	if err := c.isolateFailedBodyOutcomes(ctx, compClient, req, rep, failedTargets, known); err != nil {
+		return err
+	}
+	logUnattributedPackageFailures(ctx, rep, failedTargets, known, machineKind, softwareVersion)
+	return nil
 }
 
 func (c *CompilerClient) waitForReady(ctx context.Context, procID string, conn *grpc.ClientConn) error {

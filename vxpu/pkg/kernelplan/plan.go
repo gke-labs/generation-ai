@@ -659,7 +659,7 @@ func PlanSites(
 		}
 		outcomes, err := opts.Store.ListBodyCompileOutcomes(ctx, opts.MachineKind)
 		if err != nil {
-			return nil, fmt.Errorf("listing body compile outcomes: %w", err)
+			return nil, fmt.Errorf("%w: listing body compile outcomes: %w", ErrOutcomeStore, err)
 		}
 		for _, o := range outcomes {
 			if !o.Compiled && o.MachineKind == opts.MachineKind && o.SoftwareVersion == opts.SoftwareVersion {
@@ -927,7 +927,7 @@ func PlanArtifact(ctx context.Context, opts EmitOptions) (*planpb.PlanFile, erro
 			return nil, errors.New("software version is required when querying compile outcomes from store")
 		}
 		if _, err := opts.Store.ListBodyCompileOutcomes(ctx, opts.MachineKind); err != nil {
-			return nil, fmt.Errorf("listing body compile outcomes: %w", err)
+			return nil, fmt.Errorf("%w: listing body compile outcomes: %w", ErrOutcomeStore, err)
 		}
 	}
 

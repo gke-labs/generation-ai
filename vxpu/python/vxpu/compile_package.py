@@ -23,12 +23,16 @@ from collections.abc import Sequence
 import argparse
 import os
 import sys
+import tempfile
 import time
 from typing import Any, TypedDict
 
 import torch
+import torch.utils._pytree as pytree
+from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.fx.experimental.proxy_tensor import make_fx
 
-from . import aoti, engine, plan as plan_mod, plan_pb2, segments
+from . import aoti, engine, lower, ops, plan as plan_mod, plan_pb2, rehydrate, segments, vxpu_pb2
 
 
 class CompiledPackage(TypedDict):
@@ -142,6 +146,185 @@ def compile_packages(
         size = os.path.getsize(pt2_path)
         results.append(CompiledPackage(name=name, key=key, path=pt2_path, bytes=size))
     return results, failures
+
+
+def _validate_body_targets(
+    targets: Sequence[vxpu_pb2.BodyCompileTarget],
+    machine_kind: str,
+    software_version: str,
+) -> tuple[str, str, list[tuple[str, str, str]]]:
+    """Validates compile_bodies inputs and returns trimmed metadata and target tuples."""
+    if not machine_kind or not machine_kind.strip():
+        raise ValueError("machine_kind is required")
+    if not software_version or not software_version.strip():
+        raise ValueError("software_version is required")
+    if not targets:
+        raise ValueError("no body targets specified to compile")
+
+    validated: list[tuple[str, str, str]] = []
+    for target in targets:
+        op = target.op.strip()
+        body = target.body.strip()
+        node_name = target.node.strip()
+        if not op:
+            raise ValueError("body compile target has empty op")
+        if not body:
+            raise ValueError(f"body compile target for {op!r} has empty body")
+        if not node_name:
+            raise ValueError(f"body compile target for {op!r}/{body!r} has empty node")
+        validated.append((op, body, node_name))
+    return machine_kind.strip(), software_version.strip(), validated
+
+
+def _build_body_module(
+    fx_node: torch.fx.Node,
+    op: str,
+    impl: plan_mod.Impl,
+    args: Any,
+    device: str,
+) -> tuple[torch.fx.GraphModule, tuple[torch.Tensor, ...], Any]:
+    """Builds a standalone GraphModule, concrete tensor inputs, and unflattened call args for one body."""
+    leaves, spec = pytree.tree_flatten(args)
+    tensor_positions = [i for i, v in enumerate(leaves) if isinstance(v, torch.Tensor)]
+    concrete_args = tuple(
+        torch.zeros(leaves[i].shape, dtype=leaves[i].dtype, device=device)
+        for i in tensor_positions
+    )
+    concrete_vals = list(leaves)
+    for pos, tensor in zip(tensor_positions, concrete_args):
+        concrete_vals[pos] = tensor
+    concrete_call_args = pytree.tree_unflatten(concrete_vals, spec)
+
+    if impl.lowerable:
+        fn = lower.implementation(op, impl)
+
+        def flat(*tensors: torch.Tensor) -> Any:
+            vals = list(leaves)
+            for pos, tensor in zip(tensor_positions, tensors):
+                vals[pos] = tensor
+            return fn(*pytree.tree_unflatten(vals, spec))
+
+        with FakeTensorMode():
+            fake_examples = [
+                torch.empty(t.shape, dtype=t.dtype, device=t.device) for t in concrete_args
+            ]
+        traced = make_fx(flat, tracing_mode="fake")(*fake_examples)
+        return traced, concrete_args, concrete_call_args
+
+    if not callable(fx_node.target):
+        raise ValueError(f"call site node {fx_node.name!r} target is not callable")
+    graph = torch.fx.Graph()
+    placeholders = [graph.placeholder(f"arg_{k}") for k in range(len(tensor_positions))]
+    vals = list(leaves)
+    for ph, pos in zip(placeholders, tensor_positions):
+        vals[pos] = ph
+    call_args = pytree.tree_unflatten(vals, spec)
+    out = graph.call_function(fx_node.target, args=call_args)
+    graph.output(out)
+    return torch.fx.GraphModule(torch.nn.Module(), graph), concrete_args, concrete_call_args
+
+
+def _compile_one_body(
+    fx_node: torch.fx.Node,
+    op: str,
+    body: str,
+    impl: plan_mod.Impl,
+    args: Any,
+    machine_kind: str,
+    software_version: str,
+    device: str,
+    pt2_path: str,
+) -> plan_pb2.BodyCompileOutcome:
+    """Compiles one operator body in isolation and returns its BodyCompileOutcome.
+
+    For lowerable bodies, this traces lower.implementation(op, impl) and
+    compiles the resulting graph with AOTInductor. For non-lowerable bodies,
+    AOTInductor only emits an opaque custom-op shim that does not inspect impl,
+    so this first invokes impl.fn on the concrete inputs to verify the requested
+    body itself loads and runs on device, then compiles the custom-op shim.
+    """
+    try:
+        body_mod, concrete_args, concrete_call_args = _build_body_module(
+            fx_node, op, impl, args, device
+        )
+        if not impl.lowerable:
+            with torch.no_grad():
+                ops.call(op, impl.fn, *concrete_call_args)
+        aoti.build_segment_package(body_mod, concrete_args, pt2_path)
+    except Exception as e:
+        if aoti.is_toolchain_compile_error(e):
+            return plan_pb2.BodyCompileOutcome(
+                op=op,
+                body=body,
+                machine_kind=machine_kind,
+                software_version=software_version,
+                compiled=False,
+                reason=str(e),
+            )
+        raise RuntimeError(f"compiling body {op}/{body} at {fx_node.name}: {e}") from e
+
+    return plan_pb2.BodyCompileOutcome(
+        op=op,
+        body=body,
+        machine_kind=machine_kind,
+        software_version=software_version,
+        compiled=True,
+    )
+
+
+def compile_bodies(
+    artifact_dir: str,
+    targets: Sequence[vxpu_pb2.BodyCompileTarget],
+    plan: plan_mod.Plan,
+    machine_kind: str,
+    software_version: str,
+    device: str = "cpu",
+) -> list[plan_pb2.BodyCompileOutcome]:
+    """Compiles each requested operator body in isolation on device.
+
+    Returns one BodyCompileOutcome per requested target in request order.
+    Reports toolchain compilation errors with compiled=False and the toolchain
+    diagnostic in reason; raises ValueError for invalid targets and RuntimeError
+    for unexpected non-toolchain errors.
+    """
+    machine_kind, software_version, validated = _validate_body_targets(
+        targets, machine_kind, software_version
+    )
+
+    gm = engine.load_dense_decode_artifact(artifact_dir, plan, device=device)
+    rehydrate.strip_asserts(gm)
+    lower.key_cache_dir()
+
+    sites_by_node: dict[str, tuple[torch.fx.Node, plan_pb2.SiteRecord, Any]] = {}
+    for fx_node, rec, args, _ctx in lower.call_sites(gm):
+        sites_by_node[rec.node] = (fx_node, rec, args)
+
+    outcomes: list[plan_pb2.BodyCompileOutcome] = []
+    with tempfile.TemporaryDirectory(prefix="vxpu-compile-bodies-") as tmp_dir:
+        for idx, (op, body, node_name) in enumerate(validated):
+            if node_name not in sites_by_node:
+                raise ValueError(f"cannot compile body {op!r}/{body!r}: unknown call site node {node_name!r}")
+            fx_node, rec, args = sites_by_node[node_name]
+            if str(fx_node.target) in segments.HOST_OPS:
+                raise ValueError(f"cannot compile body {op!r}/{body!r}: {op!r} is a host op")
+            if rec.op != op:
+                raise ValueError(
+                    f"cannot compile body {op!r}/{body!r}: node {node_name!r} invokes {rec.op!r}, not {op!r}"
+                )
+            if args is None:
+                raise ValueError(f"cannot compile body {op!r}/{body!r}: node {node_name!r} has no tensor shapes")
+
+            impl = next((cand for cand in plan_mod.REGISTRY.get(op, []) if cand.name == body), None)
+            if impl is None:
+                raise ValueError(f"cannot compile body {op!r}/{body!r}: unknown body {body!r} for {op!r}")
+
+            pt2_path = os.path.join(tmp_dir, f"body_{idx}.pt2")
+            outcomes.append(
+                _compile_one_body(
+                    fx_node, op, body, impl, args, machine_kind, software_version, device, pt2_path
+                )
+            )
+    return outcomes
 
 
 def main() -> None:

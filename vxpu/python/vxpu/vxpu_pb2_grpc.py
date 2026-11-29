@@ -1082,6 +1082,11 @@ class CompilerStub:
                 request_serializer=vxpu__pb2.CompileRequest.SerializeToString,
                 response_deserializer=vxpu__pb2.CompileResponse.FromString,
                 _registered_method=True)
+        self.CompileBodies = channel.unary_unary(
+                '/vxpu.Compiler/CompileBodies',
+                request_serializer=vxpu__pb2.CompileBodiesRequest.SerializeToString,
+                response_deserializer=vxpu__pb2.CompileBodiesResponse.FromString,
+                _registered_method=True)
 
 
 class CompilerServicer:
@@ -1097,6 +1102,14 @@ class CompilerServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def CompileBodies(self, request, context):
+        """CompileBodies builds each requested operator body in isolation on the target device
+        and reports one BodyCompileOutcome per requested target.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_CompilerServicer_to_server(servicer: CompilerServicer, server: grpc.Server) -> None:
     rpc_method_handlers = {
@@ -1104,6 +1117,11 @@ def add_CompilerServicer_to_server(servicer: CompilerServicer, server: grpc.Serv
                     servicer.Compile,
                     request_deserializer=vxpu__pb2.CompileRequest.FromString,
                     response_serializer=vxpu__pb2.CompileResponse.SerializeToString,
+            ),
+            'CompileBodies': grpc.unary_unary_rpc_method_handler(
+                    servicer.CompileBodies,
+                    request_deserializer=vxpu__pb2.CompileBodiesRequest.FromString,
+                    response_serializer=vxpu__pb2.CompileBodiesResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -1136,6 +1154,33 @@ class Compiler:
             '/vxpu.Compiler/Compile',
             vxpu__pb2.CompileRequest.SerializeToString,
             vxpu__pb2.CompileResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def CompileBodies(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/vxpu.Compiler/CompileBodies',
+            vxpu__pb2.CompileBodiesRequest.SerializeToString,
+            vxpu__pb2.CompileBodiesResponse.FromString,
             options,
             channel_credentials,
             insecure,

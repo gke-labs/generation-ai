@@ -34,6 +34,16 @@ class LoadState(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     LOAD_STATE_LOADING: _ClassVar[LoadState]
     LOAD_STATE_READY: _ClassVar[LoadState]
     LOAD_STATE_FAILED: _ClassVar[LoadState]
+
+class InstancePhase(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    INSTANCE_PHASE_UNSPECIFIED: _ClassVar[InstancePhase]
+    INSTANCE_PHASE_NOT_LOADED: _ClassVar[InstancePhase]
+    INSTANCE_PHASE_LOADING: _ClassVar[InstancePhase]
+    INSTANCE_PHASE_CHECKING: _ClassVar[InstancePhase]
+    INSTANCE_PHASE_PASSED: _ClassVar[InstancePhase]
+    INSTANCE_PHASE_REFUSED: _ClassVar[InstancePhase]
+    INSTANCE_PHASE_FAILED: _ClassVar[InstancePhase]
 TELEMETRY_NONE: Telemetry
 TELEMETRY_SUMMARY: Telemetry
 TELEMETRY_TRACE: Telemetry
@@ -41,6 +51,13 @@ LOAD_STATE_NONE: LoadState
 LOAD_STATE_LOADING: LoadState
 LOAD_STATE_READY: LoadState
 LOAD_STATE_FAILED: LoadState
+INSTANCE_PHASE_UNSPECIFIED: InstancePhase
+INSTANCE_PHASE_NOT_LOADED: InstancePhase
+INSTANCE_PHASE_LOADING: InstancePhase
+INSTANCE_PHASE_CHECKING: InstancePhase
+INSTANCE_PHASE_PASSED: InstancePhase
+INSTANCE_PHASE_REFUSED: InstancePhase
+INSTANCE_PHASE_FAILED: InstancePhase
 
 class LoadModelRequest(_message.Message):
     __slots__ = ("manifest_json", "binding_json", "prefill_graph", "decode_graph", "plan", "plan_file", "goal")
@@ -405,3 +422,81 @@ class CompileResponse(_message.Message):
     REPORT_FIELD_NUMBER: _ClassVar[int]
     report: _plan_pb2.PackageReport
     def __init__(self, report: _Optional[_Union[_plan_pb2.PackageReport, _Mapping]] = ...) -> None: ...
+
+class BodyCompileTarget(_message.Message):
+    __slots__ = ("op", "body", "node")
+    OP_FIELD_NUMBER: _ClassVar[int]
+    BODY_FIELD_NUMBER: _ClassVar[int]
+    NODE_FIELD_NUMBER: _ClassVar[int]
+    op: str
+    body: str
+    node: str
+    def __init__(self, op: _Optional[str] = ..., body: _Optional[str] = ..., node: _Optional[str] = ...) -> None: ...
+
+class CompileBodiesRequest(_message.Message):
+    __slots__ = ("artifact", "plan", "machine_kind", "software_version", "device", "targets")
+    ARTIFACT_FIELD_NUMBER: _ClassVar[int]
+    PLAN_FIELD_NUMBER: _ClassVar[int]
+    MACHINE_KIND_FIELD_NUMBER: _ClassVar[int]
+    SOFTWARE_VERSION_FIELD_NUMBER: _ClassVar[int]
+    DEVICE_FIELD_NUMBER: _ClassVar[int]
+    TARGETS_FIELD_NUMBER: _ClassVar[int]
+    artifact: str
+    plan: _plan_pb2.PlanFile
+    machine_kind: str
+    software_version: str
+    device: str
+    targets: _containers.RepeatedCompositeFieldContainer[BodyCompileTarget]
+    def __init__(self, artifact: _Optional[str] = ..., plan: _Optional[_Union[_plan_pb2.PlanFile, _Mapping]] = ..., machine_kind: _Optional[str] = ..., software_version: _Optional[str] = ..., device: _Optional[str] = ..., targets: _Optional[_Iterable[_Union[BodyCompileTarget, _Mapping]]] = ...) -> None: ...
+
+class CompileBodiesResponse(_message.Message):
+    __slots__ = ("outcomes",)
+    OUTCOMES_FIELD_NUMBER: _ClassVar[int]
+    outcomes: _containers.RepeatedCompositeFieldContainer[_plan_pb2.BodyCompileOutcome]
+    def __init__(self, outcomes: _Optional[_Iterable[_Union[_plan_pb2.BodyCompileOutcome, _Mapping]]] = ...) -> None: ...
+
+class FleetModel(_message.Message):
+    __slots__ = ("model", "commit", "artifact")
+    MODEL_FIELD_NUMBER: _ClassVar[int]
+    COMMIT_FIELD_NUMBER: _ClassVar[int]
+    ARTIFACT_FIELD_NUMBER: _ClassVar[int]
+    model: str
+    commit: str
+    artifact: str
+    def __init__(self, model: _Optional[str] = ..., commit: _Optional[str] = ..., artifact: _Optional[str] = ...) -> None: ...
+
+class FleetInstance(_message.Message):
+    __slots__ = ("key", "model", "artifact", "phase", "executor", "machine_kind", "generation", "observed_generation", "plan_hash", "has_plan", "last_error", "next_attempt_rfc3339")
+    KEY_FIELD_NUMBER: _ClassVar[int]
+    MODEL_FIELD_NUMBER: _ClassVar[int]
+    ARTIFACT_FIELD_NUMBER: _ClassVar[int]
+    PHASE_FIELD_NUMBER: _ClassVar[int]
+    EXECUTOR_FIELD_NUMBER: _ClassVar[int]
+    MACHINE_KIND_FIELD_NUMBER: _ClassVar[int]
+    GENERATION_FIELD_NUMBER: _ClassVar[int]
+    OBSERVED_GENERATION_FIELD_NUMBER: _ClassVar[int]
+    PLAN_HASH_FIELD_NUMBER: _ClassVar[int]
+    HAS_PLAN_FIELD_NUMBER: _ClassVar[int]
+    LAST_ERROR_FIELD_NUMBER: _ClassVar[int]
+    NEXT_ATTEMPT_RFC3339_FIELD_NUMBER: _ClassVar[int]
+    key: str
+    model: str
+    artifact: str
+    phase: InstancePhase
+    executor: str
+    machine_kind: str
+    generation: int
+    observed_generation: int
+    plan_hash: str
+    has_plan: bool
+    last_error: str
+    next_attempt_rfc3339: str
+    def __init__(self, key: _Optional[str] = ..., model: _Optional[str] = ..., artifact: _Optional[str] = ..., phase: _Optional[_Union[InstancePhase, str]] = ..., executor: _Optional[str] = ..., machine_kind: _Optional[str] = ..., generation: _Optional[int] = ..., observed_generation: _Optional[int] = ..., plan_hash: _Optional[str] = ..., has_plan: _Optional[bool] = ..., last_error: _Optional[str] = ..., next_attempt_rfc3339: _Optional[str] = ...) -> None: ...
+
+class RouterStatus(_message.Message):
+    __slots__ = ("models", "instances")
+    MODELS_FIELD_NUMBER: _ClassVar[int]
+    INSTANCES_FIELD_NUMBER: _ClassVar[int]
+    models: _containers.RepeatedCompositeFieldContainer[FleetModel]
+    instances: _containers.RepeatedCompositeFieldContainer[FleetInstance]
+    def __init__(self, models: _Optional[_Iterable[_Union[FleetModel, _Mapping]]] = ..., instances: _Optional[_Iterable[_Union[FleetInstance, _Mapping]]] = ...) -> None: ...
