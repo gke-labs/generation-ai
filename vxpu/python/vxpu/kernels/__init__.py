@@ -116,19 +116,20 @@ def why_not() -> str | None:
 
 
 def variant(
-    devices: tuple[str, ...],
-    numerics: Numerics,
-    when: str,
+    devices: tuple[str, ...] | None = None,
+    numerics: Numerics | None = None,
+    when: str = "",
     applies: Applies | None = None,
     site_applies: Callable[..., bool] | None = None,
-    lowerable: bool = False,
+    lowerable: bool | None = None,
     condition: plan_pb2.KernelCondition | dict[str, Any] | None = None,
     prefer: bool = False,
 ) -> Callable[[F], F]:
-    """Decorates a kernel variant function to register it with the op registry.
+    """Decorates a kernel variant function to bind it to the op registry.
 
     Derives the op and variant name from the decorated function's module path
-    (vxpu.kernels.<op>.<variant>). Calls plan.implementation to register it.
+    (vxpu.kernels.<op>.<variant>). Metadata declared in kernel_catalog.json is
+    read automatically by plan.implementation().
     """
     def register(fn: F) -> F:
         parts = fn.__module__.split(".")
@@ -155,9 +156,9 @@ def variant(
 
 
 def discover() -> list[str]:
-    """Imports every variant module under vxpu.kernels.<op>.<variant>."""
+    """Imports every variant module under vxpu.kernels.<op>.<variant> in sorted order."""
     imported: list[str] = []
-    for op_info in pkgutil.iter_modules(__path__):
+    for op_info in sorted(pkgutil.iter_modules(__path__), key=lambda info: info.name):
         if not op_info.ispkg or op_info.name.startswith("_"):
             continue
         op_pkg_name = f"{__name__}.{op_info.name}"
@@ -165,7 +166,7 @@ def discover() -> list[str]:
         op_path = getattr(op_pkg, "__path__", None)
         if op_path is None:
             continue
-        for mod_info in pkgutil.iter_modules(op_path):
+        for mod_info in sorted(pkgutil.iter_modules(op_path), key=lambda info: info.name):
             if mod_info.ispkg or mod_info.name.startswith("_"):
                 continue
             mod_name = f"{op_pkg_name}.{mod_info.name}"

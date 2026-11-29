@@ -227,6 +227,64 @@ class ScoreTest(unittest.TestCase):
         self.assertEqual(output[-2], "kernel-score vxpu::test_op_ctx best=bf16_var speedup=2.00 shape=1x10")
         self.assertEqual(output[-1], "1.000")
 
+    def test_variant_applies_with_default_context(self) -> None:
+        """Verifies score_op passes default_context rows to applies() when no SELECTION override exists."""
+        default_op = "vxpu::test_op_default_ctx"
+        mod_name = "vxpu.kernels.test_op_default_ctx"
+        self.register_cleanup(default_op, mod_name)
+
+        fake_mod = types.ModuleType(mod_name)
+
+        def _inputs(shapes: str, device: str, seed: int = 0) -> tuple[torch.Tensor, ...]:
+            dims = tuple(int(part) for part in shapes.split("x"))
+            return (torch.ones(dims, dtype=torch.bfloat16, device=device),)
+
+        setattr(fake_mod, "inputs", _inputs)
+        setattr(fake_mod, "SCORE_SHAPES", ("2x8x10",))
+        sys.modules[mod_name] = fake_mod
+
+        @plan.implementation(default_op, "reference", ("cpu",), "bit-identical", "reference", reference=True)
+        def _ref(x: torch.Tensor) -> torch.Tensor:
+            return x.clone()
+
+        def _decode_only(plan: object, rows: int = 0, **_: object) -> bool:
+            return 0 < rows <= 8
+
+        @plan.implementation(
+            default_op,
+            "decode_var",
+            ("cpu",),
+            "bit-identical",
+            "decode rows <= 8",
+            applies=_decode_only,
+        )
+        def _decode_fn(x: torch.Tensor) -> torch.Tensor:
+            return x.clone()
+
+        # 2x8x10 has 16 rows, so decode_var must be skipped rather than receiving rows=0.
+        buf_prefill = io.StringIO()
+        exit_prefill = score_all(
+            ops={default_op: ("2x8x10",)},
+            out=buf_prefill,
+            timer=self._make_timer({"reference": 100.0, "decode_var": 50.0}),
+        )
+        self.assertEqual(exit_prefill, 0)
+        prefill_out = buf_prefill.getvalue()
+        self.assertIn("kernel-score vxpu::test_op_default_ctx skipped=decode_var", prefill_out)
+        self.assertNotIn("kernel-check vxpu::test_op_default_ctx decode_var", prefill_out)
+
+        # 4x10 has 4 rows, so decode_var applies and is scored.
+        buf_decode = io.StringIO()
+        exit_decode = score_all(
+            ops={default_op: ("4x10",)},
+            out=buf_decode,
+            timer=self._make_timer({"reference": 100.0, "decode_var": 50.0}),
+        )
+        self.assertEqual(exit_decode, 0)
+        decode_lines = buf_decode.getvalue().splitlines()
+        self.assertTrue(any("kernel-check vxpu::test_op_default_ctx decode_var 4x10" in line for line in decode_lines))
+        self.assertEqual(decode_lines[-2], "kernel-score vxpu::test_op_default_ctx best=decode_var speedup=2.00 shape=4x10")
+
     def test_variant_skipped_when_not_applicable(self) -> None:
         skip_op = "vxpu::test_op_skip"
         mod_name = "vxpu.kernels.test_op_skip"

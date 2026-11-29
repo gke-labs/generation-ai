@@ -133,16 +133,11 @@ if _triton is not None:
 
 
 @variant(
-    devices=("cuda",),
-    numerics="rounding",
     when=(
         "fused Triton CUDA MoE router fp32 softmax, deterministic top-k selection, "
         f"and optional weight renormalization for decode (M <= {MOE_TOPK_SOFTMAX_MAX_ROWS})"
     ),
     applies=_applies,
-    lowerable=True,
-    condition={"max_rows": MOE_TOPK_SOFTMAX_MAX_ROWS},
-    prefer=True,
 )
 def gpu_triton(
     logits: torch.Tensor,

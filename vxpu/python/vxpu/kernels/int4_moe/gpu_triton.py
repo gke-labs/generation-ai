@@ -304,16 +304,11 @@ if _triton is not None:
 
 
 @variant(
-    devices=("cuda",),
-    numerics="rounding",
     when=(
         "fused Triton CUDA grouped INT4 MoE unpacking gate/up/down weights in registers "
         f"for decode (M <= {INT4_MOE_MAX_ROWS})"
     ),
     applies=_applies,
-    lowerable=True,
-    condition={"max_rows": INT4_MOE_MAX_ROWS},
-    prefer=True,
 )
 def gpu_triton(
     x: torch.Tensor,

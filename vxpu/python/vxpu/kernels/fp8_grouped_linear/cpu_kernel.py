@@ -30,11 +30,8 @@ def _applies(plan: Any, rows: int = 0, **_: Any) -> bool:
 
 
 @variant(
-    devices=("cpu",),
-    numerics="rounding",
     when=f"fused CPU GEMV reading the fp8 weight directly without dequantization, at most {FP8_GROUPED_MAX_ROWS} rows",
     applies=_applies,
-    condition={"max_rows": FP8_GROUPED_MAX_ROWS, "require_external_fact": "cpu_kernels"},
 )
 def cpu_kernel(o: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     """Computes grouped fp8 linear using the fused CPU kernel."""

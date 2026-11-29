@@ -128,7 +128,7 @@ class LowerTest(unittest.TestCase):
             triton_ops.GEMV_ROWS_MAX = 16
             triton_ops.FP4_NATIVE = False
             digest = lower.kernel_digest()
-            self.assertEqual(digest, "ed42254076e9cbfd")
+            self.assertEqual(digest, "8e47b637cda6f3c1")
 
             # Outside-segment knobs do not alter the kernel digest.
             triton_ops.ALLREDUCE_BLOCK = 1024
@@ -398,8 +398,8 @@ def throwaway_test_cand(x: torch.Tensor, weight: torch.Tensor, scale: torch.Tens
         self.assertEqual(
             json_format.MessageToDict(current),
             json_format.MessageToDict(expected),
-            "build_catalog() output differs from checked-in catalog/kernel_catalog.json; "
-            "regenerate with: python -m vxpu.lower --json --catalog vxpu/pkg/kernelplan/catalog/kernel_catalog.json",
+            "registered Python implementations do not match vxpu/pkg/kernelplan/catalog/kernel_catalog.json; "
+            "ensure every catalog entry has a bound Python implementation and vice versa",
         )
 
     def test_tiny_deepseek_plan_sites_agree_with_lowering(self):

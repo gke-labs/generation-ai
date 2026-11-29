@@ -21,10 +21,7 @@ from .. import variant
 
 
 @variant(
-    devices=("cpu", "cuda"),
-    numerics="rounding",
     when="approximation: narrows wire format to bf16 and accumulates without fp32 promotion",
-    condition={"require_external_fact": "approximate"},
 )
 def narrow(buffers: torch.Tensor) -> torch.Tensor:
     """Sums partials after narrowing wire precision to bfloat16.

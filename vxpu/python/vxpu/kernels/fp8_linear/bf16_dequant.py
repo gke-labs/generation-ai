@@ -25,8 +25,6 @@ from .. import variant
 
 
 @variant(
-    devices=("cpu", "cuda"),
-    numerics="rounding",
     when="torch's GEMM over the weight dequantized to bf16 for this call (exact), "
          "the activation quantized by the fork's act_quant",
 )
