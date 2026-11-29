@@ -28,6 +28,7 @@ checkpoint when present (test fixtures), else from the fork's
 ``inference/config.json``, which is the released model's.
 """
 
+from collections.abc import Mapping, Sequence
 import contextlib
 import json
 import os
@@ -38,6 +39,7 @@ from typing import Any
 import torch
 
 from .plan import require_model_source
+from .speculation import DrafterSpec, ProgramCallable
 
 FORK = os.path.join(os.path.dirname(__file__), "..", "..", "third_party", "deepseek_v41", "inference")
 MODEL_TYPE = "deepseek_v41"
@@ -436,3 +438,93 @@ def binding_extras(args: Any, step_tokens: int = 1, drafter: bool = False) -> di
         "quantization": {"quant_method": "fp8", "block_size": [32, 32],
                          "expert_dtype": args.expert_dtype or "fp8", "scale_fmt": "ue8m0"},
     }
+
+
+class DeepSeekDrafterAdapter:
+    """Model-specific drafter contract for DeepSeek-V4.1 DSpark artifacts."""
+
+    def drafter_spec(
+        self,
+        artifact_dir: str,
+        binding: Mapping[str, object],
+    ) -> DrafterSpec | None:
+        """Reads DSpark drafter and verify program facts from binding.json and artifact_dir."""
+        draft_meta = binding.get("draft")
+        step_tokens_raw = binding.get("step_tokens")
+        draft_path = os.path.join(artifact_dir, "draft.pt2")
+        verify_path = os.path.join(artifact_dir, "verify.pt2")
+        if (
+            draft_meta is None
+            and not os.path.isfile(draft_path)
+            and not os.path.isfile(verify_path)
+        ):
+            return None
+        if not isinstance(draft_meta, Mapping):
+            raise ValueError(
+                f"artifact {artifact_dir!r} has malformed draft metadata in binding.json"
+            )
+        block = draft_meta.get("block")
+        if not isinstance(block, int) or isinstance(block, bool) or block <= 0:
+            raise ValueError(
+                f"artifact {artifact_dir!r} has invalid draft.block={block!r} in binding.json"
+            )
+        if (
+            not isinstance(step_tokens_raw, int)
+            or isinstance(step_tokens_raw, bool)
+            or step_tokens_raw <= 1
+        ):
+            raise ValueError(
+                f"artifact {artifact_dir!r} has invalid step_tokens={step_tokens_raw!r} in binding.json"
+            )
+        if not os.path.isfile(draft_path):
+            raise ValueError(f"artifact {artifact_dir!r} is missing draft.pt2")
+        if not os.path.isfile(verify_path):
+            raise ValueError(f"artifact {artifact_dir!r} is missing verify.pt2")
+        return DrafterSpec(
+            draft_program="draft.pt2",
+            verify_program="verify.pt2",
+            draft_block=block,
+            verify_step_tokens=step_tokens_raw,
+        )
+
+    def draft_tokens(
+        self,
+        draft_module: ProgramCallable,
+        token_id: int,
+        position: int,
+        depth: int,
+        device: str,
+    ) -> list[int]:
+        """Runs draft.pt2 and returns the first depth proposed token IDs."""
+        proposals = draft_module(
+            input_ids=torch.tensor([[token_id]], dtype=torch.long, device=device),
+            cache_position=torch.tensor([position], dtype=torch.long, device=device),
+        )
+        if proposals.ndim != 2 or proposals.shape[0] != 1 or proposals.shape[1] < depth:
+            raise ValueError(
+                f"draft.pt2 returned shape {tuple(proposals.shape)}, expected [1, >= {depth}]"
+            )
+        return [int(t) for t in proposals[0, :depth].tolist()]
+
+    def verify_logits(
+        self,
+        verify_module: ProgramCallable,
+        token_id: int,
+        draft_ids: Sequence[int],
+        position: int,
+        step_tokens: int,
+        device: str,
+    ) -> torch.Tensor:
+        """Runs verify.pt2 on [token_id, *draft_ids] padded to step_tokens rows."""
+        row = [token_id, *draft_ids]
+        if len(row) < step_tokens:
+            row.extend([0] * (step_tokens - len(row)))
+        return verify_module(
+            input_ids=torch.tensor([row], dtype=torch.long, device=device),
+            cache_position=torch.tensor([position], dtype=torch.long, device=device),
+        )
+
+
+def drafter_adapter() -> DeepSeekDrafterAdapter:
+    """Returns the DeepSeek-V4.1 DSpark drafter adapter."""
+    return DeepSeekDrafterAdapter()

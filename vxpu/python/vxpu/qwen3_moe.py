@@ -596,6 +596,11 @@ def export_graphs(
     return prefill, decode
 
 
+def drafter_adapter() -> None:
+    """Returns None because Qwen3-MoE exports no speculative drafter."""
+    return None
+
+
 def binding_extras(cfg: Qwen3MoeConfig, model: Qwen3MoeForCausalLM) -> dict[str, Any]:
     """Builds model-specific metadata recorded in binding.json."""
     int4_modules = sum(isinstance(m, (Int4Linear, Int4MoeExperts)) for m in model.modules())
