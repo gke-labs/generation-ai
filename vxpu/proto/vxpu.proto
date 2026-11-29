@@ -147,6 +147,9 @@ message LoadModelRequest {
   // Goal states what the caller wants when the router plans this load.
   // When unset, the default goal is pass-through. Ignored when plan_file is supplied.
   vxpu.plan.v1alpha1.PlanGoal goal = 7;
+  // OptimizerOptions locks individual physical optimizations off when the
+  // router plans this load. Ignored when plan_file is supplied.
+  vxpu.plan.v1alpha1.OptimizerOptions optimizer_options = 8;
 }
 
 message LoadModelResponse {
