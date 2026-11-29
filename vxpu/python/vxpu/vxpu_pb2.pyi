@@ -60,7 +60,7 @@ INSTANCE_PHASE_REFUSED: InstancePhase
 INSTANCE_PHASE_FAILED: InstancePhase
 
 class LoadModelRequest(_message.Message):
-    __slots__ = ("manifest_json", "binding_json", "prefill_graph", "decode_graph", "plan", "plan_file", "goal", "verify_graph")
+    __slots__ = ("manifest_json", "binding_json", "prefill_graph", "decode_graph", "plan", "plan_file", "goal", "verify_graph", "draft_graph")
     class PlanEntry(_message.Message):
         __slots__ = ("key", "value")
         KEY_FIELD_NUMBER: _ClassVar[int]
@@ -76,6 +76,7 @@ class LoadModelRequest(_message.Message):
     PLAN_FILE_FIELD_NUMBER: _ClassVar[int]
     GOAL_FIELD_NUMBER: _ClassVar[int]
     VERIFY_GRAPH_FIELD_NUMBER: _ClassVar[int]
+    DRAFT_GRAPH_FIELD_NUMBER: _ClassVar[int]
     manifest_json: str
     binding_json: str
     prefill_graph: bytes
@@ -84,7 +85,8 @@ class LoadModelRequest(_message.Message):
     plan_file: _plan_pb2.PlanFile
     goal: _plan_pb2.PlanGoal
     verify_graph: bytes
-    def __init__(self, manifest_json: _Optional[str] = ..., binding_json: _Optional[str] = ..., prefill_graph: _Optional[bytes] = ..., decode_graph: _Optional[bytes] = ..., plan: _Optional[_Mapping[str, str]] = ..., plan_file: _Optional[_Union[_plan_pb2.PlanFile, _Mapping]] = ..., goal: _Optional[_Union[_plan_pb2.PlanGoal, str]] = ..., verify_graph: _Optional[bytes] = ...) -> None: ...
+    draft_graph: bytes
+    def __init__(self, manifest_json: _Optional[str] = ..., binding_json: _Optional[str] = ..., prefill_graph: _Optional[bytes] = ..., decode_graph: _Optional[bytes] = ..., plan: _Optional[_Mapping[str, str]] = ..., plan_file: _Optional[_Union[_plan_pb2.PlanFile, _Mapping]] = ..., goal: _Optional[_Union[_plan_pb2.PlanGoal, str]] = ..., verify_graph: _Optional[bytes] = ..., draft_graph: _Optional[bytes] = ...) -> None: ...
 
 class LoadModelResponse(_message.Message):
     __slots__ = ("success",)
@@ -238,20 +240,24 @@ class GenerateResponse(_message.Message):
     def __init__(self, token_ids: _Optional[_Iterable[int]] = ..., done: _Optional[bool] = ..., finish_reason: _Optional[str] = ..., prompt_tokens: _Optional[int] = ..., prefilled_tokens: _Optional[int] = ..., generated: _Optional[int] = ..., prefill_ms: _Optional[float] = ..., ms_per_token: _Optional[float] = ...) -> None: ...
 
 class ExecuteRequest(_message.Message):
-    __slots__ = ("request", "telemetry")
+    __slots__ = ("request", "telemetry", "record_run")
     REQUEST_FIELD_NUMBER: _ClassVar[int]
     TELEMETRY_FIELD_NUMBER: _ClassVar[int]
+    RECORD_RUN_FIELD_NUMBER: _ClassVar[int]
     request: GenerateRequest
     telemetry: Telemetry
-    def __init__(self, request: _Optional[_Union[GenerateRequest, _Mapping]] = ..., telemetry: _Optional[_Union[Telemetry, str]] = ...) -> None: ...
+    record_run: bool
+    def __init__(self, request: _Optional[_Union[GenerateRequest, _Mapping]] = ..., telemetry: _Optional[_Union[Telemetry, str]] = ..., record_run: _Optional[bool] = ...) -> None: ...
 
 class ExecuteResponse(_message.Message):
-    __slots__ = ("response", "telemetry_json")
+    __slots__ = ("response", "telemetry_json", "run_record")
     RESPONSE_FIELD_NUMBER: _ClassVar[int]
     TELEMETRY_JSON_FIELD_NUMBER: _ClassVar[int]
+    RUN_RECORD_FIELD_NUMBER: _ClassVar[int]
     response: GenerateResponse
     telemetry_json: str
-    def __init__(self, response: _Optional[_Union[GenerateResponse, _Mapping]] = ..., telemetry_json: _Optional[str] = ...) -> None: ...
+    run_record: _plan_pb2.PlanFile
+    def __init__(self, response: _Optional[_Union[GenerateResponse, _Mapping]] = ..., telemetry_json: _Optional[str] = ..., run_record: _Optional[_Union[_plan_pb2.PlanFile, _Mapping]] = ...) -> None: ...
 
 class GetModelStatsRequest(_message.Message):
     __slots__ = ("model", "records")
