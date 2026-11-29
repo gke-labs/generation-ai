@@ -293,6 +293,27 @@ class Qwen3MoeMLP(nn.Module):
         self.down_proj = _make_linear(f"{p}.down_proj", cfg.intermediate_size, cfg.hidden_size, False, cfg.dtype, tensors, cfg.quant)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if (
+            isinstance(self.gate_proj, Int4Linear)
+            and isinstance(self.up_proj, Int4Linear)
+            and self.gate_proj.bias is None
+            and self.up_proj.bias is None
+        ):
+            topk_ids = torch.zeros_like(x[..., :1], dtype=torch.int32)
+            h = cast(
+                torch.Tensor,
+                ops.int4_moe_swiglu(
+                    x,
+                    topk_ids,
+                    self.gate_proj.qweight.unsqueeze(0),
+                    self.gate_proj.scales.unsqueeze(0),
+                    self.gate_proj.qzeros.unsqueeze(0),
+                    self.up_proj.qweight.unsqueeze(0),
+                    self.up_proj.scales.unsqueeze(0),
+                    self.up_proj.qzeros.unsqueeze(0),
+                ),
+            ).squeeze(-2)
+            return cast(torch.Tensor, self.down_proj(h))
         return cast(torch.Tensor, self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x)))
 
 
