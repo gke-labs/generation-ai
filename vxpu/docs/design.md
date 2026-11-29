@@ -679,7 +679,7 @@ In an executor pod, the agent is process 1. As process 1, the agent reaps
 orphaned children that reparent to it, and passes termination signals on to the
 runtime so it stops within the pod's grace period. The router asks the pod's agent
 to start the runtime process, waits for it to serve, and dials the runtime for
-inference execution. The agent in a pod accepts any caller on the pod network.
+inference execution.
 
 The agent only runs a small set of known-safe tasks (such as `executor`,
 `nodeserver`, and `compiler`), and does not run arbitrary commands. The
@@ -736,121 +736,111 @@ once placed, the agent treats the file as the complete blob.
 
 The agent only reports facts; decisions belong to the coordinator.
 
-**Agent authentication and mutual TLS (#662).** Every control-plane and
-serving connection between the coordinator and an agent or runtime will require
-mutual TLS with SPIFFE identities. Using SPIFFE URI Subject Alternative Names
-with no IP or DNS SANs lets the system replace its initial issuer with SPIRE or
-another workload identity issuer later without changing verification code.
+**Trust model and mutual TLS (#662).** Only the coordinator may call
+`vxpu-agent` and its serving children (`executor` and `compiler`). The
+coordinator is `vxpu-router` or an operator CLI command holding the coordinator
+certificate. Both sides negotiate TLS 1.3 and verify a single SPIFFE URI Subject
+Alternative Name chained to the deployment certificate authority (`vxpu-ca`).
+Certificates carry no DNS or IP Subject Alternative Names, so each side checks
+cryptographic identity rather than network addresses.
 
-The `vxpu-pki-init` Job (`cmd/vxpu-pki-init`, `pkg/pki`, `k8s/pki-init.yaml`)
-bootstraps this trust root inside a cluster:
-- It runs in a dedicated `vxpu-pki` namespace and stores the ECDSA P-256 CA
-  certificate and private key in Secret `vxpu-ca`. Isolating `vxpu-ca` in
-  `vxpu-pki` prevents the router from mounting the CA key onto pods in the
-  workload namespace. Neither the router nor executor service accounts hold
-  Kubernetes RBAC to read Secrets in `vxpu-pki`.
-- In the workload namespace, the Job writes ConfigMap `vxpu-ca-bundle`
-  containing only `ca.crt`, Secret `vxpu-coordinator-tls` carrying
+*How each side proves its identity.*
+- **Trust root.** The `vxpu-pki-init` Job runs in a dedicated `vxpu-pki`
+  namespace and stores the deployment CA certificate and private key in Secret
+  `vxpu-ca`. Isolating `vxpu-ca` in `vxpu-pki` prevents the router from mounting
+  the CA private key onto workload pods. Neither the router nor executor service
+  accounts hold Kubernetes RBAC to read Secrets in `vxpu-pki`. In the workload
+  namespace, the Job writes ConfigMap `vxpu-ca-bundle` with `ca.crt` only,
+  Secret `vxpu-coordinator-tls`, and Secret `vxpu-agent-tls`. Re-running the Job
+  keeps valid objects unchanged, updates stale bundles, and re-mints missing or
+  invalid leaves from `vxpu-ca`. For single-machine development without a
+  cluster, `vxpu-pki-init --out-dir` writes the same SPIFFE identities to a
+  local directory with mode `0600` private keys and keeps `ca.key` out of the
+  workload directories.
+- **Coordinator.** The coordinator presents
   `spiffe://<trust-domain>/ns/<ns>/sa/vxpu-router` with `ClientAuth` extended
-  key usage, and Secret `vxpu-agent-tls` carrying
-  `spiffe://<trust-domain>/ns/<ns>/sa/vxpu-agent` with `ServerAuth` extended
-  key usage.
-- The Job is idempotent and leaves a consistent certificate set. Re-running it
-  keeps valid objects unchanged, updates `vxpu-ca-bundle` if the CA changed,
-  and re-mints any missing, expired, or non-verifying leaf Secret from
-  `vxpu-ca`. The Job logs every certificate's identity, expiry timestamp, and
-  whether it was created, kept, or re-minted (with the reason), and never logs
-  private key material.
+  key usage. In Kubernetes, the router mounts `vxpu-coordinator-tls` and
+  `vxpu-ca-bundle` read-only at `/var/run/vxpu/tls` and runs with
+  `--tls-dir=/var/run/vxpu/tls`. When dialing an agent, executor, or compiler,
+  the coordinator verifies the server chain against `ca.crt` with `ServerAuth`
+  extended key usage and accepts only
+  `spiffe://<trust-domain>/ns/<ns>/sa/vxpu-agent` or
+  `spiffe://<trust-domain>/ns/<ns>/vm/<vm-name>` in its own trust domain and
+  namespace. When targeting a named VM, the coordinator can require that exact
+  `vm/<vm-name>` identity.
+- **Pod agent and serving children.** Every executor pod runs under the
+  zero-RBAC `vxpu-agent` ServiceAccount with `automountServiceAccountToken:
+  false`. The router mounts `vxpu-agent-tls` and `vxpu-ca-bundle` read-only at
+  `/var/run/vxpu/tls` and starts `vxpu-agent` with
+  `--tls-dir=/var/run/vxpu/tls`. The pod agent presents
+  `spiffe://<trust-domain>/ns/<ns>/sa/vxpu-agent` with `ServerAuth` extended key
+  usage. `vxpu-agent` forwards `--tls-dir` to its serving child processes
+  (`executor` and `compiler`), which present the same certificate and enforce
+  the same coordinator SPIFFE check.
+- **VM agent.** A VM agent presents a per-VM leaf
+  `spiffe://<trust-domain>/ns/<ns>/vm/<vm-name>` with `ServerAuth` extended key
+  usage. The VM scripts (`vxpu/dev/vm/setup.sh` and `boot.sh`) mint that leaf
+  from `vxpu-ca` or a local CA directory using `vxpu-pki-init --vm`. Both
+  scripts deliver `ca.crt`, `tls.crt`, and `tls.key` with mode `0600` and root
+  ownership exclusively to RAM-backed `/run/vxpu/tls` (`tmpfs`) and start
+  `vxpu-agent` with `--tls-dir=/run/vxpu/tls`. Private keys never touch
+  persistent disk, GCS, VM metadata, or container images. `setup.sh` streams the
+  bundle straight into `tmpfs` over SSH. `boot.sh` stages a single-use Secret
+  Manager version for the boot window, destroys prior versions on re-run, and
+  destroys the new version once the VM extracts it into `tmpfs`. Strict
+  VM-to-VM isolation during that boot window requires a dedicated service
+  account per VM.
+- **Enforcement.** When an operator passes `--tls-dir`, `vxpu-agent`,
+  `executor`, and `compiler` each validate their own certificate at startup and
+  exit without binding a port if any credential is missing, unreadable, expired,
+  or invalid. During every TLS 1.3 handshake, each server requires a client
+  certificate chained to `ca.crt` with `ClientAuth` extended key usage and the
+  exact coordinator SPIFFE ID before any RPC handler runs, which guards future
+  methods automatically. Each server logs every refused connection with the peer
+  address and presented identity and never logs private key material.
 
-For a laptop or a single machine with no cluster, `vxpu-pki-init --out-dir
-<dir>` runs the same minting code without connecting to Kubernetes. It writes
-`ca.crt` and `ca.key` under `<dir>/ca`, and writes `ca.crt`, `tls.crt`, and
-`tls.key` under `<dir>/coordinator` and `<dir>/agent`. The command deliberately
-uses the same cluster service-account SPIFFE identities with no separate
-per-machine form so single-machine runs exercise the same verification rules as
-a cluster. Because no Kubernetes cluster exists on one machine,
-`--workload-namespace` is only the `/ns/<ns>/` label embedded in those SPIFFE
-URIs and defaults to `default`. The command writes private keys with mode
-`0600` so only their owner can read them, places files atomically through
-temporary files, publishes the CA certificate and key together so an
-interrupted first run leaves no half-written CA, and keeps `ca.key` out of both
-workload directories. Re-running the command keeps valid files unchanged,
-updates stale CA bundles, re-mints expired or non-verifying leaves, refuses a
-malformed CA without overwriting existing files, and logs what it created,
-kept, or re-minted without logging key material.
+*What an attacker on the same network can and cannot do.*
+- **Cannot do.** An attacker without the coordinator private key cannot invoke
+  any RPC on `vxpu-agent`, `executor`, or `compiler`, so the attacker cannot
+  mount disks, stage blobs, start or stop agent-managed processes, run
+  inference, or compile packages. An attacker without an agent private key
+  signed by `vxpu-ca` cannot impersonate an agent or serving child to the
+  coordinator. An attacker on the wire cannot read or tamper with mTLS traffic
+  because TLS 1.3 encrypts and authenticates every connection. An attacker with
+  access to VM disks, GCS buckets, VM metadata, or container images cannot
+  recover a VM agent private key because keys live only in `tmpfs` on the VM
+  and briefly in a single-use Secret Manager version during `boot.sh`. A
+  compromised router or executor pod cannot mint new certificates because
+  `vxpu-ca` lives in `vxpu-pki`. A compromised agent cannot call another agent
+  or serving child because its leaf carries `ServerAuth` rather than
+  `ClientAuth` and an agent SPIFFE ID rather than the coordinator ID.
+- **Can do.** An attacker on the same network can reach open TCP ports to force
+  TLS handshakes, observe connection timing and packet sizes, and reach raw TCP
+  data-plane ports (`nodeserver` and `rangeserver`) that do not yet use mTLS. A
+  compromised coordinator can command every agent and serving child in its trust
+  domain and namespace. A compromised VM holds only its own `vm/<vm-name>` leaf
+  and cannot impersonate another VM, provided VMs bootstrapped with `boot.sh`
+  run under dedicated per-VM service accounts.
 
-The `pkg/mtls` package loads `ca.crt`, `tls.crt`, and `tls.key` from a
-credential directory and builds gRPC TLS 1.3 transport credentials using Go's
-standard `crypto/tls` and `crypto/x509` packages:
-- On startup, each side verifies that its own leaf certificate chains to
-  `ca.crt`, has not expired, carries the expected extended key usage
-  (`ServerAuth` for an agent, `ClientAuth` for a coordinator), and carries one
-  valid SPIFFE URI SAN. Each side derives the expected peer trust domain and
-  namespace from its own leaf SPIFFE ID.
-- Passing `--tls-dir <dir>` to `vxpu-agent` enables server-side mTLS with
-  `RequireAndVerifyClientCert`. Before any RPC handler runs, the agent verifies
-  the client certificate against `ca.crt` with `ClientAuth` extended key usage
-  and requires the peer's single URI SAN to equal
-  `spiffe://<trust-domain>/ns/<ns>/sa/vxpu-router`. If `--tls-dir` points to
-  missing, unreadable, expired, or invalid credentials, `vxpu-agent` fails
-  startup without binding its listening port. The agent logs every refused
-  handshake through `klog` with the peer address, presented URI SAN (or
-  `none`), and refusal reason, and never logs key material. When configured,
-  `vxpu-agent` also passes `--tls-dir <dir>` to every serving child process
-  (`executor` and `compiler`).
-- Passing `--tls-dir <dir>` to `vxpu.server` or `vxpu.compile_server` loads
-  `ca.crt`, `tls.crt`, and `tls.key` through the shared Python helper
-  (`vxpu/python/vxpu/mtls.py`). The helper validates the certificate and key
-  pair on startup, verifies that `tls.crt` carries one agent SPIFFE URI SAN,
-  and derives the expected coordinator identity
-  `spiffe://<trust-domain>/ns/<ns>/sa/vxpu-router`. Both servers bind gRPC with
-  `grpc.ssl_server_credentials(..., require_client_auth=True)` and attach a
-  server interceptor that requires TLS 1.3 and verifies that the caller's
-  `peer_uri` equals the exact coordinator SPIFFE URI SAN before any RPC handler
-  runs. The interceptor logs refused calls to stderr with peer address and
-  presented identity and never logs key material.
-- Passing `--tls-dir <dir>` to `vxpu-router`, `vxpu disk attach`,
-  `vxpu disk detach`, or `vxpu plan packages --build` configures coordinator
-  mTLS for the agent, executor, and compiler gRPC clients (`pkg/router` and
-  `pkg/kernelplan.CompilerClient`). Because SPIFFE certificates carry only a URI
-  SAN and no DNS or IP SANs, each client verifies the server certificate chain
-  against `ca.crt` with `ServerAuth` extended key usage in `VerifyConnection`
-  and accepts only `spiffe://<trust-domain>/ns/<ns>/sa/vxpu-agent` or
-  `spiffe://<trust-domain>/ns/<ns>/vm/<name>` in its own trust domain and
-  namespace.
-- When `--tls-dir` is omitted, `vxpu-agent`, `vxpu.server`,
-  `vxpu.compile_server`, `vxpu-router`, and `vxpu` keep plaintext gRPC for
-  local single-machine workflows and unit tests.
+*Known current limits.*
+- Every executor pod shares one leaf certificate (`vxpu-agent-tls`) until
+  per-pod identities replace it, so one compromised executor pod can impersonate
+  another pod agent.
+- VMs bootstrapped with `boot.sh` that share the default Compute Engine service
+  account can read another VM's single-use Secret Manager version during its
+  boot window unless each VM uses a dedicated service account.
+- Certificate renewal is manual. An operator deletes the leaf Secret or lets it
+  expire, re-runs `vxpu-pki-init`, and restarts affected pods, or re-runs
+  `setup.sh` or `boot.sh` to deliver a fresh leaf to `/run/vxpu/tls` and restart
+  `vxpu-agent`.
+- Omitting `--tls-dir` keeps plaintext gRPC for local single-machine workflows
+  and unit tests.
 
-In Kubernetes, cluster manifests wire mTLS across `vxpu-router`, `vxpu-agent`,
-and the Python serving children (`executor` and `compiler`):
-- Operators run the `vxpu-pki-init` Job (`k8s/pki-init.yaml`) before starting
-  the router and executor pods so ConfigMap `vxpu-ca-bundle` and Secrets
-  `vxpu-coordinator-tls` and `vxpu-agent-tls` exist in the workload namespace.
-- `cmd/vxpu/router.yaml` defines the zero-RBAC `vxpu-agent` ServiceAccount with
-  `automountServiceAccountToken: false`. It mounts `/var/run/vxpu/tls`
-  read-only into `vxpu-router` as a projected volume containing `ca.crt` from
-  ConfigMap `vxpu-ca-bundle` and `tls.crt` and `tls.key` (mode `0400`) from
-  Secret `vxpu-coordinator-tls`, and starts `vxpu-router` with
-  `--tls-dir=/var/run/vxpu/tls`.
-- `vxpu-router` (`pkg/router`) binds every executor Pod to the zero-RBAC
-  `vxpu-agent` ServiceAccount with `automountServiceAccountToken: false`. When
-  `vxpu-router` runs with agent mTLS credentials, it mounts `/var/run/vxpu/tls`
-  read-only into each executor Pod as a projected volume containing `ca.crt`
-  from ConfigMap `vxpu-ca-bundle` and `tls.crt` and `tls.key` (mode `0400`)
-  from Secret `vxpu-agent-tls`, and starts `vxpu-agent` with
-  `--tls-dir=/var/run/vxpu/tls`. `vxpu-agent` forwards that `--tls-dir` flag to
-  its `executor` and `compiler` child processes, and `vxpu-router` dials both
-  the agent and executor ports with coordinator mTLS.
-
-Known limits and work not done yet:
-- One shared leaf certificate (`vxpu-agent-tls`) serves every executor pod
-  until per-pod identities replace it, so one compromised executor pod can
-  impersonate another pod agent.
-- Certificate renewal currently deletes the leaf Secret (or lets it expire),
-  re-runs `vxpu-pki-init`, and restarts affected pods.
-- VM certificate delivery (`vxpu/dev/vm/`) remains unauthenticated until Move 5
-  wires it.
+*Open items.*
+- Automatic certificate rotation without restarting pods or VMs.
+- Swapping the issuer from `vxpu-pki-init` to SPIRE or another SPIFFE workload
+  identity provider without changing verification code.
+- Securing raw TCP `nodeserver` and `rangeserver` data-plane connections.
 
 ## 3. Where weights live
 

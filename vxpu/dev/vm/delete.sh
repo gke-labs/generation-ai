@@ -13,12 +13,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Delete the dev VM (and with it the local SSD copy of the weights).
+# Delete the dev VM (and with it the local SSD copy of the weights)
+# and remove any per-VM TLS Secret Manager secret.
 
 set -euo pipefail
 . "$(dirname "$0")/common.sh"
 
 z=$(zone)
 gcloud compute instances delete "$VM" --zone "$z" --project "$PROJECT" --quiet
+gcloud secrets delete "$TLS_SECRET" --project "$PROJECT" --quiet 2>/dev/null || true
 rm -f "$ZONE_FILE"
 echo "deleted $VM"

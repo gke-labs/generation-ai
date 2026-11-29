@@ -21,6 +21,9 @@ REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
 # VXPU_DIR=... syncs or reads pins from another checkout of the repo
 VXPU_DIR=${VXPU_DIR:-$REPO_ROOT/vxpu}
 ZONE_FILE=${ZONE_FILE:-$HOME/.vxpu-dev-zone}
+AGENT_PORT=${AGENT_PORT:-50052}
+TLS_DIR=/run/vxpu/tls
+TLS_SECRET=${TLS_SECRET:-vxpu-vm-tls-$VM}
 
 zone() {
   if [ -n "${ZONE:-}" ]; then echo "$ZONE"; return; fi
@@ -43,6 +46,12 @@ vm_ssh() {  # vm_ssh 'command'
   gcloud compute ssh "$VM" --zone "$z" --project "$PROJECT" $(iap_flag) --quiet --command "$1"
 }
 
+vm_ssh_stdin() {  # vm_ssh_stdin 'command' < stream
+  local z
+  z=$(zone) || return 1
+  gcloud compute ssh "$VM" --zone "$z" --project "$PROJECT" $(iap_flag) --quiet --command "$1" -- -T
+}
+
 vm_scp() {  # vm_scp LOCAL REMOTE
   local z
   z=$(zone) || return 1
@@ -52,4 +61,30 @@ vm_scp() {  # vm_scp LOCAL REMOTE
 # The executor image's pins, so the VM runs what the cluster runs.
 pin() {  # pin ARG_NAME
   sed -n "s/^ARG $1=//p" "$VXPU_DIR/images/executor/Dockerfile"
+}
+
+# Cross-compile vxpu-agent for Linux amd64 with the current tree commit stamped.
+build_vxpu_agent() {  # build_vxpu_agent OUTPUT_PATH
+  local commit
+  commit=$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || true)
+  (cd "$VXPU_DIR" && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+    go build -ldflags "-X main.softwareVersion=$commit" -o "$1" ./cmd/vxpu-agent)
+}
+
+# Mint a per-VM SPIFFE certificate bundle (ca.crt, tls.crt, tls.key, mode 0600)
+# as a tar stream on stdout without writing private key material to local disk.
+# Uses CA_DIR when set (single-machine dev), otherwise reads vxpu-ca from Kubernetes.
+mint_vm_tls_tar() {
+  local args=(--vm "$VM" --out-tar
+              --trust-domain "${TRUST_DOMAIN:-cluster.local}"
+              --workload-namespace "${WORKLOAD_NAMESPACE:-default}")
+  if [ -n "${CA_DIR:-}" ]; then
+    args+=(--ca-dir "$CA_DIR")
+  else
+    args+=(--ca-namespace "${CA_NAMESPACE:-vxpu-pki}")
+    if [ -n "${KUBECONFIG:-}" ]; then
+      args+=(--kubeconfig "$KUBECONFIG")
+    fi
+  fi
+  (cd "$VXPU_DIR" && go run ./cmd/vxpu-pki-init "${args[@]}")
 }
