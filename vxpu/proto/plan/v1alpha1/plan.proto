@@ -311,6 +311,12 @@ message SpeculationPlan {
   // the artifact's exported drafter block size and verify step_tokens, and
   // refuses the plan if Depth is out of range or the artifact lacks a drafter.
   int32 depth = 2;
+
+  // DraftArtifact names the optional separate draft-model artifact path or
+  // identifier used to propose draft tokens when the target artifact does not
+  // embed an in-model drafter. Leaving DraftArtifact empty instructs the
+  // executor to use the target artifact's embedded drafter.
+  string draft_artifact = 3;
 }
 
 // PlanFile is the physical execution plan emitted for an artifact, and the

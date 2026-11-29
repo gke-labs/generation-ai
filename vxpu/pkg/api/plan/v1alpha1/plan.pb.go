@@ -1349,7 +1349,12 @@ type SpeculationPlan struct {
 	// Policy is SPECULATION_POLICY_FIXED. The executor validates Depth against
 	// the artifact's exported drafter block size and verify step_tokens, and
 	// refuses the plan if Depth is out of range or the artifact lacks a drafter.
-	Depth         int32 `protobuf:"varint,2,opt,name=depth,proto3" json:"depth,omitempty"`
+	Depth int32 `protobuf:"varint,2,opt,name=depth,proto3" json:"depth,omitempty"`
+	// DraftArtifact names the optional separate draft-model artifact path or
+	// identifier used to propose draft tokens when the target artifact does not
+	// embed an in-model drafter. Leaving DraftArtifact empty instructs the
+	// executor to use the target artifact's embedded drafter.
+	DraftArtifact string `protobuf:"bytes,3,opt,name=draft_artifact,json=draftArtifact,proto3" json:"draft_artifact,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1396,6 +1401,13 @@ func (x *SpeculationPlan) GetDepth() int32 {
 		return x.Depth
 	}
 	return 0
+}
+
+func (x *SpeculationPlan) GetDraftArtifact() string {
+	if x != nil {
+		return x.DraftArtifact
+	}
+	return ""
 }
 
 // PlanFile is the physical execution plan emitted for an artifact, and the
@@ -3937,10 +3949,11 @@ const file_proto_plan_v1alpha1_plan_proto_rawDesc = "" +
 	"\vbody_reason\x18\n" +
 	" \x01(\tH\x00R\n" +
 	"bodyReason\x88\x01\x01B\x0e\n" +
-	"\f_body_reason\"f\n" +
+	"\f_body_reason\"\x8d\x01\n" +
 	"\x0fSpeculationPlan\x12=\n" +
 	"\x06policy\x18\x01 \x01(\x0e2%.vxpu.plan.v1alpha1.SpeculationPolicyR\x06policy\x12\x14\n" +
-	"\x05depth\x18\x02 \x01(\x05R\x05depth\"\xc0\x03\n" +
+	"\x05depth\x18\x02 \x01(\x05R\x05depth\x12%\n" +
+	"\x0edraft_artifact\x18\x03 \x01(\tR\rdraftArtifact\"\xc0\x03\n" +
 	"\bPlanFile\x12!\n" +
 	"\fartifact_md5\x18\x01 \x01(\tR\vartifactMd5\x12\x1f\n" +
 	"\vtree_commit\x18\x02 \x01(\tR\n" +

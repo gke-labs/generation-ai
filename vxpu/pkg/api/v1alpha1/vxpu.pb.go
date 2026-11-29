@@ -229,7 +229,10 @@ type LoadModelRequest struct {
 	PlanFile *v1alpha1.PlanFile `protobuf:"bytes,6,opt,name=plan_file,json=planFile,proto3" json:"plan_file,omitempty"`
 	// Goal states what the caller wants when the router plans this load.
 	// When unset, the default goal is pass-through. Ignored when plan_file is supplied.
-	Goal          v1alpha1.PlanGoal `protobuf:"varint,7,opt,name=goal,proto3,enum=vxpu.plan.v1alpha1.PlanGoal" json:"goal,omitempty"`
+	Goal v1alpha1.PlanGoal `protobuf:"varint,7,opt,name=goal,proto3,enum=vxpu.plan.v1alpha1.PlanGoal" json:"goal,omitempty"`
+	// VerifyGraph carries the target artifact's optional multi-row verify.pt2
+	// program bytes when the plan enables speculative decoding.
+	VerifyGraph   []byte `protobuf:"bytes,8,opt,name=verify_graph,json=verifyGraph,proto3" json:"verify_graph,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -311,6 +314,13 @@ func (x *LoadModelRequest) GetGoal() v1alpha1.PlanGoal {
 		return x.Goal
 	}
 	return v1alpha1.PlanGoal(0)
+}
+
+func (x *LoadModelRequest) GetVerifyGraph() []byte {
+	if x != nil {
+		return x.VerifyGraph
+	}
+	return nil
 }
 
 type LoadModelResponse struct {
@@ -2911,7 +2921,7 @@ var File_proto_vxpu_proto protoreflect.FileDescriptor
 
 const file_proto_vxpu_proto_rawDesc = "" +
 	"\n" +
-	"\x10proto/vxpu.proto\x12\x04vxpu\x1a\x1eproto/plan/v1alpha1/plan.proto\"\xfe\x02\n" +
+	"\x10proto/vxpu.proto\x12\x04vxpu\x1a\x1eproto/plan/v1alpha1/plan.proto\"\xa1\x03\n" +
 	"\x10LoadModelRequest\x12#\n" +
 	"\rmanifest_json\x18\x01 \x01(\tR\fmanifestJson\x12!\n" +
 	"\fbinding_json\x18\x02 \x01(\tR\vbindingJson\x12#\n" +
@@ -2919,7 +2929,8 @@ const file_proto_vxpu_proto_rawDesc = "" +
 	"\fdecode_graph\x18\x04 \x01(\fR\vdecodeGraph\x124\n" +
 	"\x04plan\x18\x05 \x03(\v2 .vxpu.LoadModelRequest.PlanEntryR\x04plan\x129\n" +
 	"\tplan_file\x18\x06 \x01(\v2\x1c.vxpu.plan.v1alpha1.PlanFileR\bplanFile\x120\n" +
-	"\x04goal\x18\a \x01(\x0e2\x1c.vxpu.plan.v1alpha1.PlanGoalR\x04goal\x1a7\n" +
+	"\x04goal\x18\a \x01(\x0e2\x1c.vxpu.plan.v1alpha1.PlanGoalR\x04goal\x12!\n" +
+	"\fverify_graph\x18\b \x01(\fR\vverifyGraph\x1a7\n" +
 	"\tPlanEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"-\n" +

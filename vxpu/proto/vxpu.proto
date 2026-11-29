@@ -150,6 +150,9 @@ message LoadModelRequest {
   // Goal states what the caller wants when the router plans this load.
   // When unset, the default goal is pass-through. Ignored when plan_file is supplied.
   vxpu.plan.v1alpha1.PlanGoal goal = 7;
+  // VerifyGraph carries the target artifact's optional multi-row verify.pt2
+  // program bytes when the plan enables speculative decoding.
+  bytes verify_graph = 8;
 }
 
 message LoadModelResponse {
