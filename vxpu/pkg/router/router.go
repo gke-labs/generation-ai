@@ -270,7 +270,8 @@ func (s *Server) forgetLocalModel(modelKey string) {
 }
 
 // UseAgentCredentials sets the gRPC transport credentials used when dialing
-// vxpu-agent. When creds is nil, the router dials agents over plaintext.
+// vxpu-agent and executor gRPC servers. When creds is nil, the router dials
+// agents and executors over plaintext.
 func (s *Server) UseAgentCredentials(creds credentials.TransportCredentials) {
 	s.agentCreds = creds
 }
@@ -346,7 +347,7 @@ func (s *Server) executorConn(endpoint string) (*grpc.ClientConn, error) {
 	if conn, ok := s.conns[endpoint]; ok {
 		return conn, nil
 	}
-	conn, err := dialExecutor(endpoint)
+	conn, err := dialExecutor(endpoint, s.agentCreds)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "failed to connect to executor: %v", err)
 	}

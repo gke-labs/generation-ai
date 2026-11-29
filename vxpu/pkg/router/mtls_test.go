@@ -224,3 +224,96 @@ func TestGetOrStartPod_AgentMTLS(t *testing.T) {
 		}
 	}
 }
+
+type mtlsTestExecutor struct {
+	pb.UnimplementedExecutorServer
+}
+
+func (mtlsTestExecutor) Describe(_ context.Context, _ *pb.DescribeRequest) (*pb.DescribeResponse, error) {
+	return &pb.DescribeResponse{HardwareJson: `{"device":"cpu"}`}, nil
+}
+
+func TestRouterExecutorMTLS(t *testing.T) {
+	pkiDir := t.TempDir()
+	if err := pki.EnsureDir(t.Context(), pkiDir, pki.Options{}); err != nil {
+		t.Fatalf("pki.EnsureDir: %v", err)
+	}
+
+	serverCreds, err := mtls.LoadAgentServerCredentials(t.Context(), filepath.Join(pkiDir, "agent"))
+	if err != nil {
+		t.Fatalf("LoadAgentServerCredentials: %v", err)
+	}
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	gs := grpc.NewServer(grpc.Creds(serverCreds))
+	pb.RegisterExecutorServer(gs, mtlsTestExecutor{})
+	go func() {
+		_ = gs.Serve(lis)
+	}()
+	t.Cleanup(func() {
+		gs.Stop()
+		_ = lis.Close()
+	})
+	endpoint := lis.Addr().String()
+
+	// Valid coordinator credentials connect to the mTLS executor.
+	coordCreds, err := mtls.LoadCoordinatorClientCredentials(t.Context(), filepath.Join(pkiDir, "coordinator"))
+	if err != nil {
+		t.Fatalf("LoadCoordinatorClientCredentials: %v", err)
+	}
+	srv := NewServer(fake.NewClientset(), "default", "img:v1", "")
+	t.Cleanup(func() { _ = srv.Close() })
+	srv.UseAgentCredentials(coordCreds)
+
+	conn, err := srv.executorConn(endpoint)
+	if err != nil {
+		t.Fatalf("executorConn: %v", err)
+	}
+	callCtx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	desc, err := pb.NewExecutorClient(conn).Describe(callCtx, &pb.DescribeRequest{})
+	if err != nil {
+		t.Fatalf("Describe over router executor mTLS failed: %v", err)
+	}
+	if desc.GetHardwareJson() != `{"device":"cpu"}` {
+		t.Errorf("Describe hardware_json = %q, want %q", desc.GetHardwareJson(), `{"device":"cpu"}`)
+	}
+
+	// Plaintext router is rejected by the mTLS executor.
+	plainSrv := NewServer(fake.NewClientset(), "default", "img:v1", "")
+	t.Cleanup(func() { _ = plainSrv.Close() })
+	plainConn, err := plainSrv.executorConn(endpoint)
+	if err != nil {
+		t.Fatalf("plain executorConn: %v", err)
+	}
+	plainCtx, plainCancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer plainCancel()
+	if _, err := pb.NewExecutorClient(plainConn).Describe(plainCtx, &pb.DescribeRequest{}); err == nil {
+		t.Fatalf("expected plaintext router connection to be rejected by mTLS executor")
+	}
+
+	// Router with wrong-CA coordinator credentials is rejected by the mTLS executor.
+	otherPKIDir := t.TempDir()
+	if err := pki.EnsureDir(t.Context(), otherPKIDir, pki.Options{}); err != nil {
+		t.Fatalf("pki.EnsureDir(other): %v", err)
+	}
+	wrongCreds, err := mtls.LoadCoordinatorClientCredentials(t.Context(), filepath.Join(otherPKIDir, "coordinator"))
+	if err != nil {
+		t.Fatalf("LoadCoordinatorClientCredentials(other): %v", err)
+	}
+	wrongSrv := NewServer(fake.NewClientset(), "default", "img:v1", "")
+	t.Cleanup(func() { _ = wrongSrv.Close() })
+	wrongSrv.UseAgentCredentials(wrongCreds)
+	wrongConn, err := wrongSrv.executorConn(endpoint)
+	if err != nil {
+		t.Fatalf("wrong executorConn: %v", err)
+	}
+	wrongCtx, wrongCancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer wrongCancel()
+	if _, err := pb.NewExecutorClient(wrongConn).Describe(wrongCtx, &pb.DescribeRequest{}); err == nil {
+		t.Fatalf("expected wrong-CA router connection to be rejected by mTLS executor")
+	}
+}

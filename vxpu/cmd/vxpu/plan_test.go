@@ -45,6 +45,8 @@ import (
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/kernelplan"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/machines"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/mtls"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/pki"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/stepplan"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/weightstore"
 )
@@ -3806,13 +3808,13 @@ func (m *mockAgentServer) StopProcess(ctx context.Context, req *pb.StopProcessRe
 	return &pb.StopProcessResponse{}, nil
 }
 
-func startMockCompilerAgent(t *testing.T, srv pb.CompilerServer) (string, func()) {
+func startMockCompilerAgent(t *testing.T, srv pb.CompilerServer, opts ...grpc.ServerOption) (string, func()) {
 	t.Helper()
 	compLis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen compiler: %v", err)
 	}
-	compGrpc := grpc.NewServer()
+	compGrpc := grpc.NewServer(opts...)
 	pb.RegisterCompilerServer(compGrpc, srv)
 	hs := health.NewServer()
 	hs.SetServingStatus("", grpc_health_v1.HealthCheckResponse_SERVING)
@@ -3833,7 +3835,7 @@ func startMockCompilerAgent(t *testing.T, srv pb.CompilerServer) (string, func()
 	if err != nil {
 		t.Fatalf("listen agent: %v", err)
 	}
-	agentGrpc := grpc.NewServer()
+	agentGrpc := grpc.NewServer(opts...)
 	pb.RegisterAgentServer(agentGrpc, mockAgent)
 	go func() {
 		_ = agentGrpc.Serve(agentLis)
@@ -3846,6 +3848,108 @@ func startMockCompilerAgent(t *testing.T, srv pb.CompilerServer) (string, func()
 		_ = compLis.Close()
 	}
 	return agentLis.Addr().String(), cleanup
+}
+
+func TestCmdPlanPackages_BuildWithMTLS(t *testing.T) {
+	ctx := t.Context()
+	tmpDir := t.TempDir()
+
+	pkiDir := t.TempDir()
+	if err := pki.EnsureDir(ctx, pkiDir, pki.Options{}); err != nil {
+		t.Fatalf("pki.EnsureDir: %v", err)
+	}
+	serverCreds, err := mtls.LoadAgentServerCredentials(ctx, filepath.Join(pkiDir, "agent"))
+	if err != nil {
+		t.Fatalf("LoadAgentServerCredentials: %v", err)
+	}
+
+	createArtifactWithNodes(t, tmpDir, []string{
+		`{"name": "s0", "target": "torch.ops.vxpu.fp8_linear.default", "outputs": [{"as_tensor": {"name": "s0"}}]}`,
+	})
+	plan := &planpb.PlanFile{
+		ArtifactMd5: "cc56a287aa327e84649b8737b964449e",
+		TreeCommit:  "commit123",
+		Sites: []*planpb.PlanSite{
+			{Id: "s0", Body: "reference"},
+		},
+		Segments: []*planpb.Segment{
+			{Name: "submod_0", Run: planpb.SegmentRun_SEGMENT_RUN_PACKAGE},
+		},
+	}
+	planBytes, err := proto.Marshal(plan)
+	if err != nil {
+		t.Fatalf("marshal plan: %v", err)
+	}
+	planPath := filepath.Join(tmpDir, "plan.pb")
+	if err := os.WriteFile(planPath, planBytes, 0644); err != nil {
+		t.Fatalf("write plan: %v", err)
+	}
+
+	ts := fakeModelstoreServer(t)
+	defer ts.Close()
+	artRef := fakePutArtifact(t, ts.URL, weightstore.ArtifactRepository("test-model"), "commit123", tmpDir)
+
+	compSrv := &mockCompilerService{
+		compileFunc: func(req *pb.CompileRequest) (*pb.CompileResponse, error) {
+			var present []*planpb.Package
+			for _, p := range req.Packages {
+				present = append(present, p)
+				fakePutPackageManifest(t, ts.URL, req.Model, p.Key)
+			}
+			return &pb.CompileResponse{
+				Report: &planpb.PackageReport{
+					Present:     present,
+					MachineKind: req.MachineKind,
+				},
+			}, nil
+		},
+	}
+	agentAddr, cleanup := startMockCompilerAgent(t, compSrv, grpc.Creds(serverCreds))
+	defer cleanup()
+
+	// Omitting --tls-dir fails against mTLS agent and compiler.
+	if err := cmdPlan(ctx, []string{
+		"packages",
+		"--plan", planPath,
+		"--artifact", artRef,
+		"--machine", "c3d-standard-60",
+		"--model", "test-model",
+		"--modelstore", ts.URL,
+		"--build",
+		"--agent", agentAddr,
+	}); err == nil {
+		t.Fatalf("expected plaintext vxpu plan packages --build to fail against mTLS servers")
+	}
+
+	// Passing coordinator --tls-dir succeeds across both agent and compiler mTLS connections.
+	outJSON := filepath.Join(tmpDir, "report.json")
+	if err := cmdPlan(ctx, []string{
+		"packages",
+		"--plan", planPath,
+		"--artifact", artRef,
+		"--machine", "c3d-standard-60",
+		"--model", "test-model",
+		"--modelstore", ts.URL,
+		"--build",
+		"--agent", agentAddr,
+		"--tls-dir", filepath.Join(pkiDir, "coordinator"),
+		"--out", outJSON,
+		"--json",
+	}); err != nil {
+		t.Fatalf("cmdPlan packages --build --tls-dir failed: %v", err)
+	}
+
+	data, err := os.ReadFile(outJSON)
+	if err != nil {
+		t.Fatalf("read report.json: %v", err)
+	}
+	var rep planpb.PackageReport
+	if err := protojson.Unmarshal(data, &rep); err != nil {
+		t.Fatalf("unmarshal report: %v", err)
+	}
+	if len(rep.Present) != 1 || len(rep.Missing) != 0 {
+		t.Fatalf("expected 1 present and 0 missing packages, got present=%d missing=%d", len(rep.Present), len(rep.Missing))
+	}
 }
 
 func TestCmdPlanPackages_BuildThroughMockAgent(t *testing.T) {

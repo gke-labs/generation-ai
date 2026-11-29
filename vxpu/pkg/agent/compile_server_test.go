@@ -18,6 +18,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -34,12 +36,15 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/status"
 
 	planpb "github.com/gke-labs/generation-ai/vxpu/pkg/api/plan/v1alpha1"
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/mtls"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/pki"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/weightstore"
 )
 
@@ -493,5 +498,158 @@ func TestCompilerServingOverGRPC(t *testing.T) {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("mismatched software_version error %q does not name %q", err.Error(), want)
 		}
+	}
+}
+
+func TestCompilerServingOverGRPC_MTLS(t *testing.T) {
+	root := findGitRoot()
+	pyBin := findPythonBin(root)
+
+	checkCmd := exec.Command(pyBin, "-c", "import vxpu.compile_server")
+	if root != "" {
+		checkCmd.Env = append(os.Environ(), "PYTHONPATH="+filepath.Join(root, "vxpu/python"))
+	}
+	if out, err := checkCmd.CombinedOutput(); err != nil {
+		t.Skipf("python vxpu.compile_server unavailable: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+
+	ctx := t.Context()
+	pkiDir := t.TempDir()
+	if err := pki.EnsureDir(ctx, pkiDir, pki.Options{}); err != nil {
+		t.Fatalf("pki.EnsureDir: %v", err)
+	}
+
+	// Stage a minimal artifact so fakePutArtifact and vxpu-agent can start the compiler process.
+	artDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(artDir, "decode.pt2"), []byte("stub"), 0o644); err != nil {
+		t.Fatalf("writing decode.pt2: %v", err)
+	}
+	ts := fakeRegistry(t)
+	defer ts.Close()
+	artRepo := weightstore.ArtifactRepository("mtls-test-model")
+	fakePutArtifact(t, ts.URL, artRepo, "v1", artDir)
+
+	procs := DefaultProcesses()
+	cfg := procs["compiler"]
+	cfg.Binary = pyBin
+	if root != "" {
+		cfg.Env = append(cfg.Env, "PYTHONPATH="+filepath.Join(root, "vxpu/python"))
+		venvBin := filepath.Join(root, ".venv/bin")
+		if _, err := os.Stat(venvBin); err == nil {
+			cfg.Env = append(cfg.Env, "PATH="+venvBin+":"+os.Getenv("PATH"))
+		}
+	}
+	procs["compiler"] = cfg
+
+	s := NewServer("", t.TempDir(), weightstore.New(ts.URL))
+	s.Host = "127.0.0.1"
+	s.SoftwareVersion = "test-software-v1"
+	s.TLSDir = filepath.Join(pkiDir, "agent")
+	s.Processes = procs
+
+	if _, err := s.StartProcess(ctx, &pb.StartProcessRequest{
+		Id:       "compiler-mtls",
+		Process:  "compiler",
+		Artifact: artRepo + ":v1",
+	}); err != nil {
+		t.Fatalf("StartProcess(compiler) with mTLS failed: %v", err)
+	}
+	defer func() {
+		stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_, _ = s.StopProcess(stopCtx, &pb.StopProcessRequest{Id: "compiler-mtls"})
+	}()
+
+	stResp, err := s.GetProcess(ctx, &pb.GetProcessRequest{Id: "compiler-mtls"})
+	if err != nil {
+		t.Fatalf("GetProcess: %v", err)
+	}
+	endpoint := stResp.GetStatus().GetEndpoint()
+	if endpoint == "" {
+		t.Fatalf("compiler published empty endpoint: %+v", stResp.GetStatus())
+	}
+
+	coordCreds, err := mtls.LoadCoordinatorClientCredentials(ctx, filepath.Join(pkiDir, "coordinator"))
+	if err != nil {
+		t.Fatalf("LoadCoordinatorClientCredentials: %v", err)
+	}
+	coordConn, err := grpc.NewClient(endpoint, grpc.WithTransportCredentials(coordCreds))
+	if err != nil {
+		t.Fatalf("dialing compiler with coordinator mTLS: %v", err)
+	}
+	defer coordConn.Close()
+
+	// 1. Coordinator mTLS succeeds.
+	healthClient := grpc_health_v1.NewHealthClient(coordConn)
+	var ready bool
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		resp, checkErr := healthClient.Check(checkCtx, &grpc_health_v1.HealthCheckRequest{})
+		cancel()
+		if checkErr == nil && resp.GetStatus() == grpc_health_v1.HealthCheckResponse_SERVING {
+			ready = true
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !ready {
+		st, _ := s.GetProcess(ctx, &pb.GetProcessRequest{Id: "compiler-mtls"})
+		t.Fatalf("mTLS compiler never became SERVING (status=%+v)", st.GetStatus())
+	}
+
+	callCheck := func(creds credentials.TransportCredentials) error {
+		conn, err := grpc.NewClient(endpoint, grpc.WithTransportCredentials(creds))
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		callCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		_, err = grpc_health_v1.NewHealthClient(conn).Check(callCtx, &grpc_health_v1.HealthCheckRequest{})
+		return err
+	}
+
+	// 2. Plaintext is rejected.
+	if err := callCheck(insecure.NewCredentials()); err == nil {
+		t.Fatalf("plaintext Health.Check succeeded against mTLS compiler; want refusal")
+	}
+
+	// 3. TLS without client cert is rejected.
+	if err := callCheck(credentials.NewTLS(&tls.Config{
+		MinVersion:         tls.VersionTLS13,
+		InsecureSkipVerify: true,
+	})); err == nil {
+		t.Fatalf("client-certless TLS Health.Check succeeded against mTLS compiler; want refusal")
+	}
+
+	// 4. CA-signed ClientAuth cert with agent identity is rejected by the Python interceptor.
+	caCert, err := os.ReadFile(filepath.Join(pkiDir, "ca", "ca.crt"))
+	if err != nil {
+		t.Fatalf("reading ca.crt: %v", err)
+	}
+	caKey, err := os.ReadFile(filepath.Join(pkiDir, "ca", "ca.key"))
+	if err != nil {
+		t.Fatalf("reading ca.key: %v", err)
+	}
+	ca, err := pki.ParseKeyPair(caCert, caKey)
+	if err != nil {
+		t.Fatalf("parsing CA: %v", err)
+	}
+	wrongLeaf, err := pki.MintLeaf(ca, pki.AgentSPIFFEID(pki.DefaultTrustDomain, pki.DefaultWorkloadNamespace), x509.ExtKeyUsageClientAuth, time.Hour)
+	if err != nil {
+		t.Fatalf("minting wrong-identity leaf: %v", err)
+	}
+	wrongPair, err := tls.X509KeyPair(wrongLeaf.CertPEM, wrongLeaf.KeyPEM)
+	if err != nil {
+		t.Fatalf("loading wrong-identity pair: %v", err)
+	}
+	wrongErr := callCheck(credentials.NewTLS(&tls.Config{
+		MinVersion:         tls.VersionTLS13,
+		Certificates:       []tls.Certificate{wrongPair},
+		InsecureSkipVerify: true,
+	}))
+	if status.Code(wrongErr) != codes.PermissionDenied {
+		t.Fatalf("wrong-identity Health.Check err = %v (code %v), want PermissionDenied", wrongErr, status.Code(wrongErr))
 	}
 }

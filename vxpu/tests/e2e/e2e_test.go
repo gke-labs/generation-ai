@@ -42,6 +42,7 @@ import (
 	"github.com/gke-labs/generation-ai/vxpu/pkg/kernelplan"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/machines"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/mtls"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/weightstore"
 )
 
 func TestE2E(t *testing.T) {
@@ -355,7 +356,7 @@ roleRef:
 	t.Logf("Executor pod processes:\n%s", psStr)
 
 	lines := strings.Split(strings.TrimSpace(psStr), "\n")
-	var foundAgentPID1, foundRuntimeChild bool
+	var foundAgentPID1, foundRuntimeChild, foundRuntimeTLSDir bool
 	for _, l := range lines {
 		fields := strings.Fields(l)
 		if len(fields) < 3 {
@@ -367,6 +368,9 @@ roleRef:
 		}
 		if ppid == "1" && (strings.Contains(comm, "vxpu.server") || strings.Contains(comm, "python")) {
 			foundRuntimeChild = true
+			if strings.Contains(comm, "--tls-dir /var/run/vxpu/tls") {
+				foundRuntimeTLSDir = true
+			}
 		}
 	}
 	if !foundAgentPID1 {
@@ -374,6 +378,9 @@ roleRef:
 	}
 	if !foundRuntimeChild {
 		t.Errorf("executor pod runtime is not child of PID 1:\n%s", psStr)
+	}
+	if !foundRuntimeTLSDir {
+		t.Errorf("executor pod runtime child missing --tls-dir /var/run/vxpu/tls:\n%s", psStr)
 	}
 
 	// Verify the agent in the executor pod logged the tree commit the image was built from.
@@ -388,6 +395,10 @@ roleRef:
 
 	t.Run("agent_mtls", func(t *testing.T) {
 		testAgentMTLS(t, podName, coordTLSDir)
+	})
+
+	t.Run("executor_mtls", func(t *testing.T) {
+		testExecutorMTLS(t, podName, coordTLSDir)
 	})
 
 	machineKind, softwareVersion := probeExecutorAgent(t, podName, coordTLSDir)
@@ -415,6 +426,15 @@ roleRef:
 
 	t.Run("hero_journey", func(t *testing.T) {
 		testHeroJourney(t, h, gitRoot, artifactDir, vxpuBin, hostMirrorURL, machineKind, softwareVersion, coordTLSDir)
+	})
+
+	t.Run("compiler_mtls", func(t *testing.T) {
+		curPodOut, err := exec.Command("kubectl", "get", "pod", "-l", "app=vxpu-executor", "-o", "jsonpath={.items[0].metadata.name}").CombinedOutput()
+		if err != nil || strings.TrimSpace(string(curPodOut)) == "" {
+			t.Fatalf("finding running executor pod for compiler_mtls: %v (%s)", err, curPodOut)
+		}
+		heroArtRef := weightstore.ArtifactRepository("trl-internal-testing/tiny-random-LlamaForCausalLM") + ":hero"
+		testCompilerMTLS(t, strings.TrimSpace(string(curPodOut)), coordTLSDir, heroArtRef)
 	})
 
 	testByName(t, h, gitRoot, vxpuBin, cmd.Env)
@@ -472,19 +492,43 @@ metadata:
   labels:
     app: vxpu-external-executor
 spec:
+  serviceAccountName: vxpu-agent
+  automountServiceAccountToken: false
   containers:
     - name: executor
       image: vxpu-executor:e2e-mirror
       imagePullPolicy: Never
-      command: ["python3", "-m", "vxpu.server", "--port", "50051", "--keep-alive", "3600"]
+      command: ["python3", "-m", "vxpu.server", "--port", "50051", "--keep-alive", "3600", "--tls-dir", "/var/run/vxpu/tls"]
       ports:
         - name: executor
           containerPort: 50051
+      volumeMounts:
+        - name: vxpu-tls
+          mountPath: /var/run/vxpu/tls
+          readOnly: true
       readinessProbe:
         tcpSocket:
           port: 50051
         initialDelaySeconds: 1
         periodSeconds: 1
+  volumes:
+    - name: vxpu-tls
+      projected:
+        sources:
+          - configMap:
+              name: vxpu-ca-bundle
+              items:
+                - key: ca.crt
+                  path: ca.crt
+          - secret:
+              name: vxpu-agent-tls
+              items:
+                - key: tls.crt
+                  path: tls.crt
+                  mode: 0400
+                - key: tls.key
+                  path: tls.key
+                  mode: 0400
 ---
 apiVersion: v1
 kind: Service

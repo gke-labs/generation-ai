@@ -141,6 +141,9 @@ type Server struct {
 	// SoftwareVersion is the git tree commit stamped into the executor image at build time, or empty when unstamped.
 	SoftwareVersion string
 
+	// TLSDir is the directory containing ca.crt, tls.crt, and tls.key passed to serving child processes for mTLS, or empty for plaintext.
+	TLSDir string
+
 	// allocatePort overrides the default port allocation function for testing.
 	allocatePort func() (int, error)
 }
@@ -636,6 +639,7 @@ func (s *Server) procMgr() *processManager {
 			s.procs.packageDir = pkgDir
 		}
 		s.procs.softwareVersion = s.SoftwareVersion
+		s.procs.tlsDir = s.TLSDir
 		if s.Store != nil {
 			s.procs.storeURL = s.Store.BaseURL()
 		}

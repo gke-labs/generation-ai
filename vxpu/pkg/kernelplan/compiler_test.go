@@ -42,6 +42,8 @@ import (
 	"github.com/gke-labs/generation-ai/vxpu/pkg/agent"
 	planpb "github.com/gke-labs/generation-ai/vxpu/pkg/api/plan/v1alpha1"
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/mtls"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/pki"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/weightstore"
 )
 
@@ -790,13 +792,13 @@ func (s *fakeTestCompiler) calls() int32 {
 	return atomic.LoadInt32(&s.compileCalls)
 }
 
-func startFakeCompilerServer(t *testing.T, srv *fakeTestCompiler) (string, func()) {
+func startFakeCompilerServer(t *testing.T, srv *fakeTestCompiler, opts ...grpc.ServerOption) (string, func()) {
 	t.Helper()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen failed: %v", err)
 	}
-	s := grpc.NewServer()
+	s := grpc.NewServer(opts...)
 	pb.RegisterCompilerServer(s, srv)
 	h := health.NewServer()
 	h.SetServingStatus("", grpc_health_v1.HealthCheckResponse_SERVING)
@@ -811,6 +813,84 @@ func startFakeCompilerServer(t *testing.T, srv *fakeTestCompiler) (string, func(
 		_ = lis.Close()
 	}
 	return lis.Addr().String(), cleanup
+}
+
+func TestCompilerClient_MTLS(t *testing.T) {
+	pkiDir := t.TempDir()
+	if err := pki.EnsureDir(t.Context(), pkiDir, pki.Options{}); err != nil {
+		t.Fatalf("pki.EnsureDir: %v", err)
+	}
+	serverCreds, err := mtls.LoadAgentServerCredentials(t.Context(), filepath.Join(pkiDir, "agent"))
+	if err != nil {
+		t.Fatalf("LoadAgentServerCredentials: %v", err)
+	}
+	coordCreds, err := mtls.LoadCoordinatorClientCredentials(t.Context(), filepath.Join(pkiDir, "coordinator"))
+	if err != nil {
+		t.Fatalf("LoadCoordinatorClientCredentials: %v", err)
+	}
+
+	fakeComp := &fakeTestCompiler{}
+	endpoint, cleanup := startFakeCompilerServer(t, fakeComp, grpc.Creds(serverCreds))
+	defer cleanup()
+
+	agentMock := newMockAgent()
+	agentMock.startHook = func(id string) (*pb.ProcessStatus, error) {
+		return &pb.ProcessStatus{
+			Id:       id,
+			Process:  "compiler",
+			State:    "running",
+			Endpoint: endpoint,
+		}, nil
+	}
+
+	req := &pb.CompileRequest{
+		Artifact:        "vxpu-artifacts/test-model:v1",
+		Plan:            &planpb.PlanFile{},
+		MachineKind:     "cpu:test",
+		SoftwareVersion: "v1",
+		Device:          "cpu",
+		Packages: []*planpb.Package{
+			{Name: "submod_0", Key: "pkg_mtls_key"},
+		},
+	}
+
+	// Valid coordinator credentials compile successfully.
+	client := NewCompilerClient(agentMock, newTestStore())
+	client.UseCredentials(coordCreds)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	rep, err := client.Compile(ctx, "test-model", req)
+	if err != nil {
+		t.Fatalf("Compile over mTLS failed: %v", err)
+	}
+	if len(rep.GetPresent()) != 1 || rep.GetPresent()[0].GetKey() != "pkg_mtls_key" {
+		t.Errorf("unexpected report: %+v", rep)
+	}
+
+	// Plaintext CompilerClient fails against the mTLS compiler.
+	plainClient := NewCompilerClient(agentMock, newTestStore())
+	plainCtx, plainCancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer plainCancel()
+	if _, err := plainClient.Compile(plainCtx, "test-model", req); err == nil {
+		t.Fatalf("expected plaintext CompilerClient to fail against mTLS compiler")
+	}
+
+	// Wrong-CA coordinator credentials fail against the mTLS compiler.
+	otherPKIDir := t.TempDir()
+	if err := pki.EnsureDir(t.Context(), otherPKIDir, pki.Options{}); err != nil {
+		t.Fatalf("pki.EnsureDir(other): %v", err)
+	}
+	wrongCreds, err := mtls.LoadCoordinatorClientCredentials(t.Context(), filepath.Join(otherPKIDir, "coordinator"))
+	if err != nil {
+		t.Fatalf("LoadCoordinatorClientCredentials(other): %v", err)
+	}
+	wrongClient := NewCompilerClient(agentMock, newTestStore())
+	wrongClient.UseCredentials(wrongCreds)
+	wrongCtx, wrongCancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer wrongCancel()
+	if _, err := wrongClient.Compile(wrongCtx, "test-model", req); err == nil {
+		t.Fatalf("expected wrong-CA CompilerClient to fail against mTLS compiler")
+	}
 }
 
 func (s *fakeTestCompiler) Compile(ctx context.Context, req *pb.CompileRequest) (*pb.CompileResponse, error) {

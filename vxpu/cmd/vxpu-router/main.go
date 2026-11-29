@@ -98,7 +98,7 @@ func run(ctx context.Context) error {
 	agentFlag := flag.String("agent", "",
 		"host:port of a local vxpu-agent to run without Kubernetes (default: VXPU_AGENT)")
 	tlsDirFlag := flag.String("tls-dir", "",
-		"directory containing ca.crt, tls.crt, and tls.key for coordinator mTLS when dialing agents; empty dials plaintext")
+		"directory containing ca.crt, tls.crt, and tls.key for coordinator mTLS when dialing agents and executors; empty dials plaintext")
 	flag.Parse()
 
 	log := klog.FromContext(ctx)

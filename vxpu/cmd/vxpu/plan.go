@@ -27,6 +27,7 @@ import (
 	"strconv"
 	"strings"
 
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 
@@ -34,6 +35,7 @@ import (
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/kernelplan"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/machines"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/mtls"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/stepplan"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/weightstore"
 )
@@ -122,7 +124,7 @@ func cmdPlanPackages(ctx context.Context, args []string) error {
 	storeURL := flags.String("modelstore", os.Getenv("VXPU_MODELSTORE_URL"), "modelstore URL (required, default: $VXPU_MODELSTORE_URL)")
 	buildMissing := flags.Bool("build", false, "build missing packages through the compile service on the agent")
 	agentAddr := flags.String("agent", "", "agent endpoint (host:port) to run compilation on")
-	tlsDir := flags.String("tls-dir", "", "directory containing ca.crt, tls.crt, and tls.key for agent mTLS; empty dials plaintext")
+	tlsDir := flags.String("tls-dir", "", "directory containing ca.crt, tls.crt, and tls.key for agent and compiler mTLS; empty dials plaintext")
 	reportPath := flags.String("report", "", "path to compilation package report file (.json or .pb)")
 	clearPkg := flags.String("clear", "", "clear recorded compile failure for one package key the plan names, by segment name or key")
 	outPath := flags.String("out", "", "output file path (default: stdout)")
@@ -247,7 +249,15 @@ func cmdPlanPackages(ctx context.Context, args []string) error {
 		return fmt.Errorf("checking packages: %w", err)
 	}
 	if *buildMissing && len(report.Missing) > 0 {
-		agentClient, done, err := dialAgent(ctx, *agentAddr, *tlsDir)
+		var creds credentials.TransportCredentials
+		if *tlsDir != "" {
+			var err error
+			creds, err = mtls.LoadCoordinatorClientCredentials(ctx, *tlsDir)
+			if err != nil {
+				return fmt.Errorf("loading coordinator mTLS credentials: %w", err)
+			}
+		}
+		agentClient, done, err := dialAgentWithCredentials(ctx, *agentAddr, creds)
 		if err != nil {
 			return fmt.Errorf("dialing agent at %s: %w", *agentAddr, err)
 		}
@@ -258,6 +268,7 @@ func cmdPlanPackages(ctx context.Context, args []string) error {
 		}
 
 		compiler := kernelplan.NewCompilerClient(agentClient, store)
+		compiler.UseCredentials(creds)
 		req := &pb.CompileRequest{
 			Artifact:        *artifact,
 			Plan:            pf,

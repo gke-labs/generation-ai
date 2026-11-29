@@ -116,6 +116,9 @@ type processManager struct {
 	// softwareVersion is the executor software version passed to processes that accept it.
 	softwareVersion string
 
+	// tlsDir is the mTLS credential directory passed to serving child processes, or empty for plaintext.
+	tlsDir string
+
 	// configs defines the permitted processes by name.
 	configs map[string]ProcessConfig
 
@@ -192,6 +195,9 @@ func (m *processManager) StartProcess(ctx context.Context, req *pb.StartProcessR
 			}
 			if a == "--host" || strings.HasPrefix(a, "--host=") {
 				return nil, status.Errorf(codes.InvalidArgument, "configured process %q carries --host in its arguments; the agent adds --host itself", req.GetProcess())
+			}
+			if a == "--tls-dir" || strings.HasPrefix(a, "--tls-dir=") {
+				return nil, status.Errorf(codes.InvalidArgument, "configured process %q carries --tls-dir in its arguments; the agent adds --tls-dir itself", req.GetProcess())
 			}
 		}
 		if m.host == "" {
@@ -282,6 +288,9 @@ func (m *processManager) StartProcess(ctx context.Context, req *pb.StartProcessR
 		assignedPort = p
 		endpoint = net.JoinHostPort(m.host, strconv.Itoa(assignedPort))
 		args = append(args, "--host", m.host, "--port", strconv.Itoa(assignedPort))
+		if m.tlsDir != "" {
+			args = append(args, "--tls-dir", m.tlsDir)
+		}
 	}
 	if planPath != "" {
 		args = append(args, "--plan-file", planPath)
