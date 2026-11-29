@@ -735,6 +735,7 @@ def export_qwen3_moe(
     if unbound:
         raise RuntimeError(
             f"unbound tensors (artifact would be incomplete): {unbound}")
+    qwen3_moe.annotate_binding_repacks(model, bound, stacked)
     binding = {
         "bound": bound,
         "derived": derived,

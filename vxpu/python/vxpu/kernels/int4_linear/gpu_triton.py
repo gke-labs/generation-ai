@@ -16,7 +16,7 @@
 """Fused Triton CUDA GEMV variant (gpu_triton) of vxpu::int4_linear."""
 
 import importlib
-from typing import Any
+from typing import Any, cast
 
 import torch
 
@@ -87,11 +87,15 @@ def _launch_int4_linear(
     K: int,
     n_groups: int,
     group_pack: int,
+    traced: bool = False,
 ) -> None:
     """Launches the appropriate Triton kernel for M=1 GEMV or M>1 Tensor Core decode."""
+    wrap_triton: Any = getattr(torch.library, "wrap_triton")
+    m1_kernel: Any = wrap_triton(_m1_kernel) if traced else _m1_kernel
+    tc_kernel: Any = wrap_triton(_tc_kernel) if traced else _tc_kernel
     if M == 1:
         block_n, bk_pack, num_warps, num_stages = _select_m1_config(N, group_pack)
-        _m1_kernel[((N + block_n - 1) // block_n,)](
+        m1_kernel[((N + block_n - 1) // block_n,)](
             x2,
             qw_c,
             sc_c,
@@ -109,7 +113,7 @@ def _launch_int4_linear(
         block_n, bk_pack, num_warps, num_stages = _select_m1_config(N, group_pack)
         grid_m1 = ((N + block_n - 1) // block_n,)
         for m in range(M):
-            _m1_kernel[grid_m1](
+            m1_kernel[grid_m1](
                 x2[m],
                 qw_c,
                 sc_c,
@@ -127,7 +131,7 @@ def _launch_int4_linear(
         block_n, bk_pack, num_warps = _select_tc_config(N, group_pack)
         block_m = 16
         grid_tc = ((N + block_n - 1) // block_n, (M + block_m - 1) // block_m)
-        _tc_kernel[grid_tc](
+        tc_kernel[grid_tc](
             x2,
             qw_c,
             sc_c,
@@ -145,20 +149,15 @@ def _launch_int4_linear(
         )
 
 
-@variant(
-    devices=("cuda",),
-    numerics="rounding",
-    when=f"fused Triton CUDA GEMV unpacking INT4 weights and zero points in registers for decode (M <= {INT4_GEMV_MAX_ROWS})",
-    applies=_applies,
-    condition={"max_rows": INT4_GEMV_MAX_ROWS},
-)
-def gpu_triton(
+def _run_int4_linear(
     x: torch.Tensor,
     qweight: torch.Tensor,
     scales: torch.Tensor,
     qzeros: torch.Tensor,
+    *,
+    traced: bool = False,
 ) -> torch.Tensor:
-    """Computes packed INT4 linear on CUDA by fusing 4-bit unpack, dequant, and accumulation in registers."""
+    """Validates inputs and executes packed INT4 linear eagerly or through wrap_triton."""
     if _m1_kernel is None or _tc_kernel is None:
         raise RuntimeError("Triton is not available")
     if not x.is_cuda:
@@ -170,7 +169,7 @@ def gpu_triton(
     x2 = x if is_2d else x.reshape(-1, K)
     if not x2.is_contiguous():
         x2 = x2.contiguous()
-    M = x2.shape[0]
+    M = int(x2.shape[0])
     y = torch.empty((M, N), dtype=x.dtype, device=x.device)
     if M == 0:
         return y if is_2d else y.reshape(tuple(x.shape[:-1]) + (N,))
@@ -180,9 +179,46 @@ def gpu_triton(
     qz_c = qzeros if qzeros.is_contiguous() else qzeros.contiguous()
     group_pack = group_size >> 3
 
-    if x.device.index == torch.cuda.current_device():
-        _launch_int4_linear(x2, qw_c, sc_c, qz_c, y, M, N, K, n_groups, group_pack)
+    if traced or x.device.index == torch.cuda.current_device():
+        _launch_int4_linear(x2, qw_c, sc_c, qz_c, y, M, N, K, n_groups, group_pack, traced=traced)
     else:
         with torch.cuda.device(x.device):
-            _launch_int4_linear(x2, qw_c, sc_c, qz_c, y, M, N, K, n_groups, group_pack)
+            _launch_int4_linear(x2, qw_c, sc_c, qz_c, y, M, N, K, n_groups, group_pack, traced=False)
     return y if is_2d else y.reshape(tuple(x.shape[:-1]) + (N,))
+
+
+if _triton is not None:
+    _triton_op: Any = getattr(torch.library, "triton_op")
+
+    @_triton_op("vxpu_triton::int4_linear", mutates_args=())
+    def _int4_linear_triton_op(
+        x: torch.Tensor,
+        qweight: torch.Tensor,
+        scales: torch.Tensor,
+        qzeros: torch.Tensor,
+    ) -> torch.Tensor:
+        return _run_int4_linear(x, qweight, scales, qzeros, traced=True)
+
+
+@variant(
+    devices=("cuda",),
+    numerics="rounding",
+    when=f"fused Triton CUDA GEMV unpacking INT4 weights and zero points in registers for decode (M <= {INT4_GEMV_MAX_ROWS})",
+    applies=_applies,
+    lowerable=True,
+    condition={"max_rows": INT4_GEMV_MAX_ROWS},
+    prefer=True,
+)
+def gpu_triton(
+    x: torch.Tensor,
+    qweight: torch.Tensor,
+    scales: torch.Tensor,
+    qzeros: torch.Tensor,
+    *,
+    tk: Any = None,
+) -> torch.Tensor:
+    """Computes packed INT4 linear on CUDA by fusing 4-bit unpack, dequant, and accumulation in registers."""
+    if tk is not None:
+        op_ns: Any = getattr(torch.ops, "vxpu_triton")
+        return cast(torch.Tensor, op_ns.int4_linear(x, qweight, scales, qzeros))
+    return _run_int4_linear(x, qweight, scales, qzeros, traced=False)

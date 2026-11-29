@@ -25,10 +25,11 @@ import safetensors.torch
 import torch
 import transformers
 
-from . import qwen3_moe
+from . import hero_int4_moe, lower, qwen3_moe
 from .engine import Engine, SamplingParams
 from .export import export_artifact
 from .fixtures import tiny_qwen3_moe
+from .rehydrate import repack_int4
 
 _DTYPE_NAMES: dict[torch.dtype, str] = {
     torch.bfloat16: "BF16",
@@ -57,6 +58,7 @@ def _load_eager(model_dir: str, max_cache_len: int, device: str = "cpu") -> qwen
         )
     if "lm_head.weight" not in assembled and "model.embed_tokens.weight" in assembled:
         assembled["lm_head.weight"] = assembled["model.embed_tokens.weight"]
+    assembled = qwen3_moe.canonicalize_state_dict(model, assembled)
     _ = model.load_state_dict(assembled, strict=False)
     return model.to(device)
 
@@ -155,6 +157,17 @@ def _assert_prefill_uses_grouped_mm_without_expert_gather(test: unittest.TestCas
     test.assertEqual(decode_bmm_count, num_moe_layers * 2)
 
 
+def _assert_int4_dispatches_custom_ops(test: unittest.TestCase, art_dir: str, num_layers: int) -> None:
+    """Asserts prefill.pt2 and decode.pt2 dispatch INT4 projections through vxpu::int4_linear and vxpu::int4_moe."""
+    for graph_name in ("prefill.pt2", "decode.pt2"):
+        prog = torch.export.load(os.path.join(art_dir, graph_name))
+        sites = lower.call_sites(prog.module())
+        lin_sites = [rec for _, rec, _, _ in sites if rec.op == "vxpu::int4_linear"]
+        moe_sites = [rec for _, rec, _, _ in sites if rec.op == "vxpu::int4_moe"]
+        test.assertEqual(len(lin_sites), num_layers * 4, f"{graph_name}: expected 4 int4_linear sites per layer")
+        test.assertEqual(len(moe_sites), num_layers, f"{graph_name}: expected 1 int4_moe site per layer")
+
+
 class Qwen3MoeAdapterTest(unittest.TestCase):
     """Verifies Qwen3-MoE export, Engine execution, INT4 layouts, and boundary isolation."""
 
@@ -242,13 +255,13 @@ class Qwen3MoeAdapterTest(unittest.TestCase):
             self.assertEqual(quant_meta["bits"], 4)
             self.assertEqual(quant_meta["group_size"], tiny_qwen3_moe.GROUP_SIZE)
             self.assertGreater(quant_meta["int4_modules"], 0)
-            _assert_prefill_uses_grouped_mm_without_expert_gather(self, art_dir, tiny_qwen3_moe.NUM_LAYERS)
+            _assert_int4_dispatches_custom_ops(self, art_dir, tiny_qwen3_moe.NUM_LAYERS)
 
-            # Packed int32 weights stay packed in bound and stacked tables.
+            # Packed int32 weights stay packed in bound and stacked tables (gate, up, down per layer).
             bound_qweights = [k for k in binding["bound"] if k.endswith(".qweight")]
             stacked_qweights = [k for k in binding["stacked"] if k.endswith("_qweight")]
             self.assertEqual(len(bound_qweights), tiny_qwen3_moe.NUM_LAYERS * 4)
-            self.assertEqual(len(stacked_qweights), tiny_qwen3_moe.NUM_LAYERS * 2)
+            self.assertEqual(len(stacked_qweights), tiny_qwen3_moe.NUM_LAYERS * 3)
             for k in bound_qweights:
                 self.assertEqual(binding["bound"][k]["dtype"], "I32")
 
@@ -261,6 +274,93 @@ class Qwen3MoeAdapterTest(unittest.TestCase):
             self.assertEqual(eng_tokens, eager_tokens)
             for got, want in zip(eng_logits, eager_logits):
                 torch.testing.assert_close(got, want, rtol=0.0, atol=0.0)
+
+    def test_repack_int4_matches_unpack_int4(self) -> None:
+        """Verifies load-time repack_int4 converts AWQ and GPTQ v1 into canonical GPTQ v2 bit-identically."""
+        gen = torch.Generator(device="cpu").manual_seed(101)
+        k_dim, n_dim, group_size = 64, 32, 32
+        n_groups = k_dim // group_size
+        w_q = torch.randint(0, 16, (k_dim, n_dim), generator=gen, dtype=torch.int32)
+        z_q = torch.randint(1, 16, (n_groups, n_dim), generator=gen, dtype=torch.int32)
+        scales = torch.empty((n_groups, n_dim), dtype=torch.float32).uniform_(0.01, 0.1, generator=gen).to(torch.bfloat16)
+
+        qw_v2, qz_v2 = tiny_qwen3_moe.pack_int4(w_q, z_q, "gptq", checkpoint_format="gptq_v2")
+        qw_v1, qz_v1 = tiny_qwen3_moe.pack_int4(w_q, z_q, "gptq", checkpoint_format="gptq")
+        qw_awq, qz_awq = tiny_qwen3_moe.pack_int4(w_q, z_q, "awq")
+
+        self.assertTrue(torch.equal(qw_v1, qw_v2))
+        self.assertTrue(torch.equal(repack_int4(qz_v1, "gptq_v1_qzeros"), qz_v2))
+        self.assertTrue(torch.equal(repack_int4(qw_awq, "awq_qweight"), qw_v2))
+        self.assertTrue(torch.equal(repack_int4(qz_awq, "awq_qzeros"), qz_v2))
+        want = qwen3_moe.unpack_int4(qw_v2, scales, qz_v2, "gptq", "gptq_v2")
+        torch.testing.assert_close(
+            qwen3_moe.unpack_int4(repack_int4(qw_awq, "awq_qweight"), scales, repack_int4(qz_awq, "awq_qzeros"), "gptq", "gptq_v2"),
+            want,
+            rtol=0.0,
+            atol=0.0,
+        )
+
+    def test_active_decode_bytes_supports_num_experts_and_num_local_experts(self) -> None:
+        """Verifies active_decode_bytes scales stacked experts identically under num_experts and num_local_experts."""
+        tensors = {
+            "model.embed_tokens.weight": {"shape": [256, 128], "dtype": "BF16"},
+            "lm_head.weight": {"shape": [256, 128], "dtype": "BF16"},
+            **{f"e{i}.gate": {"shape": [16, 64], "dtype": "I32"} for i in range(8)},
+        }
+        binding = {
+            "bound": {
+                "model.embed_tokens.weight": tensors["model.embed_tokens.weight"],
+                "lm_head.weight": tensors["lm_head.weight"],
+            },
+            "stacked": {
+                "model.layers.0.mlp.experts.gate_qweight": {
+                    "parts": [[f"e{i}.gate"] for i in range(8)],
+                    "cat_dim": 0,
+                    "stack": True,
+                }
+            },
+        }
+        expected = 128 * 2 + (256 * 128 * 2) + 2 * (16 * 64 * 4)
+        for key in ("num_experts", "num_local_experts"):
+            with tempfile.TemporaryDirectory() as tmp:
+                manifest = {"config": {key: 8, "num_experts_per_tok": 2}, "tensors": tensors}
+                with open(os.path.join(tmp, "manifest.json"), "w", encoding="utf-8") as f:
+                    json.dump(manifest, f)
+                with open(os.path.join(tmp, "binding.json"), "w", encoding="utf-8") as f:
+                    json.dump(binding, f)
+                self.assertEqual(hero_int4_moe.active_decode_bytes(tmp), expected, f"failed for config key {key!r}")
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_int4_hero_journey_passthrough_vs_speed_cuda(self) -> None:
+        """Verifies 4-bit tiny Qwen3-MoE pass-through vs --goal=speed with fused INT4 Triton + CUDA graph."""
+        prompt = [11, 22, 33, 44, 55]
+        with tempfile.TemporaryDirectory(prefix="vxpu-qwen3-hero-test-") as tmp:
+            model_dir = tiny_qwen3_moe.write(
+                os.path.join(tmp, "model_gptq_v2"),
+                dtype=torch.bfloat16,
+                quant_method="gptq",
+                checkpoint_format="gptq_v2",
+                seed=1,
+            )
+            report = hero_int4_moe.run_hero_journey(
+                model_dir,
+                prompt=prompt,
+                max_new_tokens=16,
+                max_cache_len=128,
+                work_dir=os.path.join(tmp, "work"),
+                device="cuda",
+            )
+            print("\n" + hero_int4_moe.format_report(report), flush=True)
+            self.assertTrue(report.tokens_match, f"greedy tokens diverged: {report}")
+            self.assertEqual(report.num_int4_linear, tiny_qwen3_moe.NUM_LAYERS * 4)
+            self.assertEqual(report.num_int4_moe, tiny_qwen3_moe.NUM_LAYERS)
+            self.assertEqual(report.segment_run, "SEGMENT_RUN_CAPTURED")
+            self.assertEqual(report.explain_planned_sites, tiny_qwen3_moe.NUM_LAYERS * 5)
+            self.assertEqual(report.explain_differing_sites, 0)
+            self.assertEqual(report.explain_unmatched_sites, 0)
+            self.assertGreater(report.passthrough_ms_per_tok, 0.0)
+            self.assertGreater(report.optimized_ms_per_tok, 0.0)
+            self.assertGreater(report.floor_fraction, 0.0)
 
     def test_unpack_int4_hardcoded_packed_literals(self) -> None:
         """Verifies unpack_int4 against literal packed hex words for GPTQ v1, GPTQ v2, and AWQ."""

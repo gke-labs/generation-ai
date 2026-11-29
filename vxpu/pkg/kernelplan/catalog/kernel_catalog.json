@@ -329,6 +329,19 @@
     },
     {
       "op": "vxpu::int4_linear",
+      "name": "gpu_triton",
+      "devices": [
+        "cuda"
+      ],
+      "numerics": "rounding",
+      "lowerable": true,
+      "kind": "SITE_KIND_DENSE_GEMV",
+      "condition": {
+        "max_rows": 8
+      }
+    },
+    {
+      "op": "vxpu::int4_linear",
       "name": "reference",
       "devices": [
         "cpu",
@@ -338,13 +351,14 @@
       "kind": "SITE_KIND_DENSE_GEMV"
     },
     {
-      "op": "vxpu::int4_linear",
+      "op": "vxpu::int4_moe",
       "name": "gpu_triton",
       "devices": [
         "cuda"
       ],
       "numerics": "rounding",
-      "kind": "SITE_KIND_DENSE_GEMV",
+      "lowerable": true,
+      "kind": "SITE_KIND_EXPERT_OP",
       "condition": {
         "max_rows": 8
       }
@@ -358,18 +372,6 @@
       ],
       "numerics": "bit-identical",
       "kind": "SITE_KIND_EXPERT_OP"
-    },
-    {
-      "op": "vxpu::int4_moe",
-      "name": "gpu_triton",
-      "devices": [
-        "cuda"
-      ],
-      "numerics": "rounding",
-      "kind": "SITE_KIND_EXPERT_OP",
-      "condition": {
-        "max_rows": 8
-      }
     },
     {
       "op": "vxpu::read",

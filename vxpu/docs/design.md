@@ -180,7 +180,9 @@ registers, unpacks and dequantizes each 4-bit nibble in place, and accumulates
 in float32 before writing the output. Because it never materializes the full
 unpacked weight matrix in HBM, memory traffic stays proportional to the packed
 4-bit weights. It declares the `rounding` numerics class because parallel
-accumulation reassociates additions relative to the reference matrix multiply.
+accumulation reassociates additions relative to the reference matrix multiply,
+and lowers through `vxpu_triton::int4_linear` so AOTInductor and CUDA graph
+capture compile and replay it directly.
 
 **Packed INT4 MoE (`vxpu::int4_moe`).** `vxpu::int4_moe` executes a top-k
 grouped SwiGLU sparse MoE block over `E` experts whose gate, up, and down
@@ -197,7 +199,8 @@ down projection, and accumulates the weighted sum per token in float32.
 
 The `gpu_triton` variant targets single-token and small-batch decode on CUDA
 (`M <= 8`) with zero host-device synchronization so it remains CUDA-graph
-capturable. It dispatches all active `(token, top_k)` pairs in a fused
+capturable, and lowers through `vxpu_triton::int4_moe` into AOTInductor
+packages. It dispatches all active `(token, top_k)` pairs in a fused
 gate+up+SwiGLU Triton kernel followed by a fused down-projection and
 deterministic weighted top-k reduction kernel, unpacking 4-bit weights in
 registers without materializing FP16 or BF16 weights in HBM. Because sparse
@@ -608,10 +611,11 @@ weight-layout knowledge behind `export.py`. The Qwen3-MoE adapter
 (`vxpu/python/vxpu/qwen3_moe.py`) handles `model_type: "qwen3_moe"` checkpoints
 in BF16, FP16, and packed INT4 (AWQ and GPTQ) safetensors layouts while leaving
 FP8 checkpoints on the existing `fp8.py` path. It stacks per-expert checkpoint
-tensors into 3D expert banks, keeps packed `int32` weights untouched in
-`binding.json`, and exports standard `prefill.pt2` and `decode.pt2` graphs so
-`engine.py`, `ops.py`, `stepgraph.py`, `lower.py`, `kernels/`, and the Go
-planner remain model-agnostic.
+tensors into 3D expert banks, dispatches quantized projections through
+`vxpu::int4_linear` and `vxpu::int4_moe`, tags AWQ and GPTQ v1 entries for
+generic load-time repacking in `rehydrate.py`, and exports standard
+`prefill.pt2` and `decode.pt2` graphs so `engine.py`, `ops.py`, `stepgraph.py`,
+`lower.py`, `kernels/`, and the Go planner remain model-agnostic.
 
 Executors are of two kinds today:
 - pods the router creates;

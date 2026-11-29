@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 from google.protobuf import json_format
 import torch
@@ -127,7 +128,7 @@ class LowerTest(unittest.TestCase):
             triton_ops.GEMV_ROWS_MAX = 16
             triton_ops.FP4_NATIVE = False
             digest = lower.kernel_digest()
-            self.assertEqual(digest, "ac5ba01f41af2ccc")
+            self.assertEqual(digest, "5372f923b4dfef24")
 
             # Outside-segment knobs do not alter the kernel digest.
             triton_ops.ALLREDUCE_BLOCK = 1024
@@ -141,6 +142,30 @@ class LowerTest(unittest.TestCase):
                         delattr(triton_ops, k)
                 else:
                     setattr(triton_ops, k, v)
+
+    def test_kernel_digest_covers_lowerable_int4_modules(self):
+        """Verifies kernel_digest includes all lowerable INT4 Triton implementation and kernel modules."""
+        sources = lower._lowerable_kernel_sources()
+        names = [name for name, _ in sources]
+        self.assertEqual(names, sorted(names))
+        expected = [
+            "vxpu.kernels.int4_linear._triton_kernel",
+            "vxpu.kernels.int4_linear.gpu_triton",
+            "vxpu.kernels.int4_moe._triton_kernel",
+            "vxpu.kernels.int4_moe.gpu_triton",
+        ]
+        for mod_name in expected:
+            self.assertIn(mod_name, names)
+
+        base_digest = lower.kernel_digest()
+        for target in expected:
+            mutated = [(n, src + b"\n# edit\n" if n == target else src) for n, src in sources]
+            with mock.patch.object(lower, "_lowerable_kernel_sources", return_value=mutated):
+                self.assertNotEqual(
+                    lower.kernel_digest(),
+                    base_digest,
+                    f"editing {target} did not invalidate kernel_digest()",
+                )
 
     def test_is_compiled_in_knob_unknown_refused(self):
         with self.assertRaises(KeyError):

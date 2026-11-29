@@ -439,6 +439,26 @@ func AttachPlan(tree *planpb.ModelTree, artifactDir string, plan *planpb.PlanFil
 	return nil
 }
 
+type pt2TensorValue struct {
+	Sizes []struct {
+		AsInt *int `json:"as_int"`
+	} `json:"sizes"`
+}
+
+func (tv pt2TensorValue) staticShape() ([]int, bool) {
+	if len(tv.Sizes) == 0 {
+		return nil, false
+	}
+	dims := make([]int, len(tv.Sizes))
+	for i, d := range tv.Sizes {
+		if d.AsInt == nil || *d.AsInt <= 0 {
+			return nil, false
+		}
+		dims[i] = *d.AsInt
+	}
+	return dims, true
+}
+
 type pt2Model struct {
 	SchemaVersion struct {
 		Major int `json:"major"`
@@ -446,7 +466,8 @@ type pt2Model struct {
 	} `json:"schema_version"`
 	GraphModule struct {
 		Graph struct {
-			Nodes []pt2Node `json:"nodes"`
+			Nodes        []pt2Node                 `json:"nodes"`
+			TensorValues map[string]pt2TensorValue `json:"tensor_values"`
 		} `json:"graph"`
 		Signature pt2Signature `json:"signature"`
 	} `json:"graph_module"`
@@ -906,6 +927,38 @@ func readSegmentsFromArchive(files []*zip.File, manifestBytes, bindingBytes []by
 					cs.Shapes = fmt.Sprintf("hc=%d", mult)
 				} else if inp.Name == "table" && inp.Arg.AsInt != nil {
 					cs.Shapes = fmt.Sprintf("table=%d", *inp.Arg.AsInt)
+				}
+			}
+
+			if (op == "vxpu::int4_linear" || op == "vxpu::int4_moe") && len(model.GraphModule.Graph.TensorValues) > 0 {
+				inputShape := func(name string) ([]int, bool) {
+					for _, inp := range node.Inputs {
+						if inp.Name == name && inp.Arg.AsTensor != nil {
+							if tv, ok := model.GraphModule.Graph.TensorValues[inp.Arg.AsTensor.Name]; ok {
+								return tv.staticShape()
+							}
+						}
+					}
+					return nil, false
+				}
+				if xShape, ok := inputShape("x"); ok && len(xShape) >= 2 {
+					rows := 1
+					for _, d := range xShape[:len(xShape)-1] {
+						rows *= d
+					}
+					cs.Rows = int32(rows)
+					kDim := xShape[len(xShape)-1]
+					if op == "vxpu::int4_linear" {
+						if scShape, ok := inputShape("scales"); ok && len(scShape) == 2 {
+							cs.Shapes = fmt.Sprintf("%dx%d->%d", rows, kDim, scShape[1])
+						}
+					} else if op == "vxpu::int4_moe" {
+						if scShape, ok := inputShape("gate_scales"); ok && len(scShape) == 3 {
+							if idsShape, ok := inputShape("topk_ids"); ok && len(idsShape) >= 1 {
+								cs.Shapes = fmt.Sprintf("%dx%d->%d e=%d k=%d", rows, kDim, scShape[2], scShape[0], idsShape[len(idsShape)-1])
+							}
+						}
+					}
 				}
 			}
 			seg.CallSites = append(seg.CallSites, cs)

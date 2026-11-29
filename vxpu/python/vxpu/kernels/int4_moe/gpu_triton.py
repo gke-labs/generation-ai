@@ -16,7 +16,7 @@
 """Fused Triton CUDA grouped INT4 MoE variant (gpu_triton) of vxpu::int4_moe."""
 
 import importlib
-from typing import Any
+from typing import Any, cast
 
 import torch
 
@@ -81,14 +81,19 @@ def _launch_int4_moe(
     group_pack_k: int,
     n_groups_i: int,
     group_pack_i: int,
+    traced: bool = False,
 ) -> None:
     """Launches fused gate+up+SwiGLU followed by fused down projection and weighted reduction."""
+    wrap_triton: Any = getattr(torch.library, "wrap_triton")
+    gate_up_kernel: Any = wrap_triton(_gate_up_kernel) if traced else _gate_up_kernel
+    down_reduce_kernel: Any = wrap_triton(_down_reduce_kernel) if traced else _down_reduce_kernel
+
     pairs = M * top_k
     h = torch.empty((pairs, I), dtype=torch.float32, device=x2.device)
 
     bn = 32
     bk_pack_k = _largest_pow2_divisor(group_pack_k, 16)
-    _gate_up_kernel[((I + bn - 1) // bn, pairs)](
+    gate_up_kernel[((I + bn - 1) // bn, pairs)](
         x2,
         ids_flat,
         gate_qw,
@@ -111,7 +116,7 @@ def _launch_int4_moe(
     )
 
     bk_pack_i = _largest_pow2_divisor(group_pack_i, 16)
-    _down_reduce_kernel[((K + bn - 1) // bn, M)](
+    down_reduce_kernel[((K + bn - 1) // bn, M)](
         h,
         ids_flat,
         weights_flat,
@@ -132,17 +137,7 @@ def _launch_int4_moe(
     )
 
 
-@variant(
-    devices=("cuda",),
-    numerics="rounding",
-    when=(
-        "fused Triton CUDA grouped INT4 MoE unpacking gate/up/down weights in registers "
-        f"for decode (M <= {INT4_MOE_MAX_ROWS})"
-    ),
-    applies=_applies,
-    condition={"max_rows": INT4_MOE_MAX_ROWS},
-)
-def gpu_triton(
+def _run_int4_moe(
     x: torch.Tensor,
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
@@ -155,8 +150,10 @@ def gpu_triton(
     down_qweight: torch.Tensor,
     down_scales: torch.Tensor,
     down_qzeros: torch.Tensor,
+    *,
+    traced: bool = False,
 ) -> torch.Tensor:
-    """Computes fused grouped INT4 SwiGLU MoE on CUDA without materializing unpacked weights."""
+    """Validates inputs and executes fused grouped INT4 MoE eagerly or through wrap_triton."""
     if _gate_up_kernel is None or _down_reduce_kernel is None:
         raise RuntimeError("Triton is not available")
     if not x.is_cuda:
@@ -181,7 +178,7 @@ def gpu_triton(
     x2 = x if is_2d else x.reshape(-1, K)
     if not x2.is_contiguous():
         x2 = x2.contiguous()
-    M = x2.shape[0]
+    M = int(x2.shape[0])
     y = torch.empty((M, K), dtype=x.dtype, device=x.device)
     if M == 0:
         return y if is_2d else y.reshape(x.shape)
@@ -206,7 +203,7 @@ def gpu_triton(
     group_pack_k = group_size_k >> 3
     group_pack_i = group_size_i >> 3
 
-    with torch.cuda.device(x.device):
+    if traced or x.device.index == torch.cuda.current_device():
         _launch_int4_moe(
             x2,
             ids_flat,
@@ -230,5 +227,133 @@ def gpu_triton(
             group_pack_k,
             n_groups_i,
             group_pack_i,
+            traced=traced,
         )
+    else:
+        with torch.cuda.device(x.device):
+            _launch_int4_moe(
+                x2,
+                ids_flat,
+                weights_flat,
+                gate_qw,
+                gate_sc,
+                gate_qz,
+                up_qw,
+                up_sc,
+                up_qz,
+                down_qw,
+                down_sc,
+                down_qz,
+                y,
+                M,
+                E,
+                K,
+                I,
+                top_k,
+                n_groups_k,
+                group_pack_k,
+                n_groups_i,
+                group_pack_i,
+                traced=False,
+            )
     return y if is_2d else y.reshape(x.shape)
+
+
+if _triton is not None:
+    _triton_op: Any = getattr(torch.library, "triton_op")
+
+    @_triton_op("vxpu_triton::int4_moe", mutates_args=())
+    def _int4_moe_triton_op(
+        x: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+        gate_qweight: torch.Tensor,
+        gate_scales: torch.Tensor,
+        gate_qzeros: torch.Tensor,
+        up_qweight: torch.Tensor,
+        up_scales: torch.Tensor,
+        up_qzeros: torch.Tensor,
+        down_qweight: torch.Tensor,
+        down_scales: torch.Tensor,
+        down_qzeros: torch.Tensor,
+    ) -> torch.Tensor:
+        return _run_int4_moe(
+            x,
+            topk_ids,
+            topk_weights,
+            gate_qweight,
+            gate_scales,
+            gate_qzeros,
+            up_qweight,
+            up_scales,
+            up_qzeros,
+            down_qweight,
+            down_scales,
+            down_qzeros,
+            traced=True,
+        )
+
+
+@variant(
+    devices=("cuda",),
+    numerics="rounding",
+    when=(
+        "fused Triton CUDA grouped INT4 MoE unpacking gate/up/down weights in registers "
+        f"for decode (M <= {INT4_MOE_MAX_ROWS})"
+    ),
+    applies=_applies,
+    lowerable=True,
+    condition={"max_rows": INT4_MOE_MAX_ROWS},
+    prefer=True,
+)
+def gpu_triton(
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    gate_qweight: torch.Tensor,
+    gate_scales: torch.Tensor,
+    gate_qzeros: torch.Tensor,
+    up_qweight: torch.Tensor,
+    up_scales: torch.Tensor,
+    up_qzeros: torch.Tensor,
+    down_qweight: torch.Tensor,
+    down_scales: torch.Tensor,
+    down_qzeros: torch.Tensor,
+    *,
+    tk: Any = None,
+) -> torch.Tensor:
+    """Computes fused grouped INT4 SwiGLU MoE on CUDA without materializing unpacked weights."""
+    if tk is not None:
+        op_ns: Any = getattr(torch.ops, "vxpu_triton")
+        return cast(
+            torch.Tensor,
+            op_ns.int4_moe(
+                x,
+                topk_ids,
+                topk_weights,
+                gate_qweight,
+                gate_scales,
+                gate_qzeros,
+                up_qweight,
+                up_scales,
+                up_qzeros,
+                down_qweight,
+                down_scales,
+                down_qzeros,
+            ),
+        )
+    return _run_int4_moe(
+        x,
+        topk_ids,
+        topk_weights,
+        gate_qweight,
+        gate_scales,
+        gate_qzeros,
+        up_qweight,
+        up_scales,
+        up_qzeros,
+        down_qweight,
+        down_scales,
+        down_qzeros,
+        traced=False,
+    )

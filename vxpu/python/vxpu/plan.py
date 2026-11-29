@@ -303,13 +303,16 @@ def implementation(
     host: bool = False,
     lowerable: bool = False,
     condition: plan_pb2.KernelCondition | dict[str, Any] | None = None,
+    prefer: bool = False,
 ) -> Callable[[F], F]:
     """Register fn as an implementation of op. Registration order is the
     preference order: the first one that applies is selected. host=True
     marks an op that runs where its data is (on the host for host-placed
     banks and tables), whatever the engine's device. lowerable=True marks
     one whose fn takes its Triton kernels as tk= and, given the traced
-    ones, is pure tensor work a compiler can trace through."""
+    ones, is pure tensor work a compiler can trace through. prefer=True
+    inserts the implementation ahead of any reference fallback already
+    registered for op."""
     kind = OP_KINDS.get(op, plan_pb2.SITE_KIND_UNSPECIFIED)
     cond_msg = None
     if isinstance(condition, dict):
@@ -320,23 +323,27 @@ def implementation(
         site_applies = _condition_predicate(cond_msg)
 
     def register(fn: F) -> F:
-        REGISTRY[op].append(
-            Impl(
-                op,
-                name,
-                fn,
-                tuple(devices),
-                numerics,
-                when,
-                applies,
-                site_applies,
-                reference,
-                host,
-                lowerable,
-                kind,
-                cond_msg,
-            )
+        impl = Impl(
+            op,
+            name,
+            fn,
+            tuple(devices),
+            numerics,
+            when,
+            applies,
+            site_applies,
+            reference,
+            host,
+            lowerable,
+            kind,
+            cond_msg,
         )
+        entries = REGISTRY[op]
+        if prefer and not reference:
+            ref_idx = next((i for i, e in enumerate(entries) if e.reference), len(entries))
+            entries.insert(ref_idx, impl)
+        else:
+            entries.append(impl)
         return fn
 
     return register

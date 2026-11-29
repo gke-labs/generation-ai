@@ -123,6 +123,7 @@ def variant(
     site_applies: Callable[..., bool] | None = None,
     lowerable: bool = False,
     condition: plan_pb2.KernelCondition | dict[str, Any] | None = None,
+    prefer: bool = False,
 ) -> Callable[[F], F]:
     """Decorates a kernel variant function to register it with the op registry.
 
@@ -146,6 +147,7 @@ def variant(
             site_applies=site_applies,
             lowerable=lowerable,
             condition=condition,
+            prefer=prefer,
         )(fn)
         return fn
 
