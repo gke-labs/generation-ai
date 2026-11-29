@@ -204,6 +204,20 @@ if ! grep -F -q -e "--- PASS: TestSeparateDraftSpeculationOverGRPC" /tmp/separat
 fi
 rm -f /tmp/separate_draft_spec_test.out
 
+# Run Go-driven fixed-depth speculative decoding exactness check through the executor on CPU.
+# In this job a skip or failure is fatal.
+if ! (cd "${REPO_ROOT}/vxpu" && go test -v -count=1 -run "^TestSpeculationExactnessThroughExecutor$" ./pkg/kernelplan) > /tmp/speculation_cpu_test.out 2>&1; then
+  cat /tmp/speculation_cpu_test.out
+  echo "Error: TestSpeculationExactnessThroughExecutor did not pass" >&2
+  exit 1
+fi
+cat /tmp/speculation_cpu_test.out
+if ! grep -F -q -e "--- PASS: TestSpeculationExactnessThroughExecutor" /tmp/speculation_cpu_test.out; then
+  echo "Error: TestSpeculationExactnessThroughExecutor skipped or did not pass" >&2
+  exit 1
+fi
+rm -f /tmp/speculation_cpu_test.out
+
 # Pin pyright version so upstream releases do not break unrelated PRs; bump in its own change.
 uv pip install "pyright==1.1.414"
 pyright -p vxpu/python
