@@ -12,18 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Compiles native packages as a task apart from an engine.
+"""Compiles native packages for the compiler service.
 
 The planner determines which compiled packages are needed on a machine kind.
-Given an artifact, a plan, and the packages named by the planner, this task
-compiles exactly those packages and saves each to <out_dir>/<key>.pt2.
+Given an artifact, a plan, and the packages named by the planner,
+compile_packages compiles those packages and writes each to <out_dir>/<key>.pt2.
 """
 
 from collections.abc import Sequence
-import argparse
 import os
-import sys
-import time
 from typing import Any, TypedDict
 
 import torch
@@ -37,32 +34,6 @@ class CompiledPackage(TypedDict):
     key: str
     path: str
     bytes: int
-
-
-def read_package_report(path: str) -> plan_pb2.PackageReport:
-    """Reads a PackageReport from a JSON or protobuf file."""
-    report = plan_pb2.PackageReport()
-    if path.endswith(".json"):
-        from google.protobuf import json_format
-
-        with open(path, "r", encoding="utf-8") as f:
-            json_format.Parse(f.read(), report)
-    else:
-        with open(path, "rb") as f:
-            report.ParseFromString(f.read())
-    return report
-
-
-def write_package_report(path: str, report: plan_pb2.PackageReport) -> None:
-    """Writes a PackageReport to a JSON or protobuf file."""
-    if path.endswith(".json"):
-        from google.protobuf import json_format
-
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(json_format.MessageToJson(report, indent=2))
-    else:
-        with open(path, "wb") as f:
-            f.write(report.SerializeToString())
 
 
 def compile_packages(
@@ -142,74 +113,3 @@ def compile_packages(
         size = os.path.getsize(pt2_path)
         results.append(CompiledPackage(name=name, key=key, path=pt2_path, bytes=size))
     return results, failures
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(
-        description="Compile native packages for a model from its artifact and plan.",
-    )
-    parser.add_argument("--artifact", required=True, help="path to artifact directory")
-    parser.add_argument("--plan", required=True, help="path to plan.pb file")
-    parser.add_argument("--out", required=True, help="output directory for compiled .pt2 packages")
-    parser.add_argument("--device", default="cpu", help="compilation device (e.g. cpu, cuda:0)")
-    parser.add_argument("--machine-kind", required=True, help="machine kind compilation is targeting")
-    parser.add_argument("--software-version", required=True, help="software version of the executor")
-    parser.add_argument("--packages-file", help="path to package report file (.json or .pb)")
-    parser.add_argument("--parallel-builds", type=int, default=None, help="maximum parallel compilation workers")
-    parser.add_argument("--out-report", help="path to write output package report (.json or .pb)")
-    parser.add_argument("packages", nargs="*", help="packages to compile as name=key pairs")
-
-    args = parser.parse_args()
-
-    pkgs: list[plan_pb2.Package] = []
-    if args.packages_file:
-        report = read_package_report(args.packages_file)
-        pkgs.extend(report.missing)
-    for arg in args.packages:
-        name, key = aoti.parse_package_arg(arg)
-        pkgs.append(plan_pb2.Package(name=name, key=key))
-
-    if not pkgs:
-        print("[vxpu] error: no packages specified (use --packages-file or name=key arguments)", file=sys.stderr)
-        sys.exit(1)
-
-    from . import physplan
-
-    pf = physplan.read_plan_file(args.plan)
-    plan_given = physplan.apply_env(pf)
-    plan = plan_mod.Plan(args.device, given=plan_given)
-
-    machine_kind = args.machine_kind
-    software_version = args.software_version
-
-    t0 = time.perf_counter()
-    results, failures = compile_packages(
-        args.artifact,
-        args.out,
-        pkgs,
-        plan,
-        machine_kind=machine_kind,
-        software_version=software_version,
-        device=args.device,
-        parallel_builds=args.parallel_builds,
-    )
-    elapsed = time.perf_counter() - t0
-    for r in results:
-        print(f"[vxpu] compiled package {r['name']} -> {r['key']}.pt2 ({r['bytes']} bytes)")
-    for f in failures:
-        print(f"[vxpu] failed to compile package {f.package.name} ({f.package.key}): {f.reason}")
-    print(f"[vxpu] compiled {len(results)} package(s), {len(failures)} failed in {elapsed:.1f} s into {args.out}", flush=True)
-
-    if args.out_report:
-        out_report = plan_pb2.PackageReport(
-            required=pkgs,
-            present=[plan_pb2.Package(name=r["name"], key=r["key"]) for r in results],
-            missing=[],
-            failed=failures,
-            machine_kind=machine_kind,
-        )
-        write_package_report(args.out_report, out_report)
-
-
-if __name__ == "__main__":
-    main()

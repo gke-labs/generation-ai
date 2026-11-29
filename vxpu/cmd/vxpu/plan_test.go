@@ -2978,36 +2978,48 @@ func TestCmdPlanPackagesWithFailures(t *testing.T) {
 		t.Fatal("submod_6 package not found")
 	}
 
-	failureReport := &planpb.PackageReport{
-		Failed: []*planpb.CompileFailure{
-			{
-				Package:         submod6Pkg,
-				MachineKind:     mk,
-				SoftwareVersion: "commit123",
-				Reason:          "Float8_e8m0fnu in namespace at does not name a type",
-			},
-		},
-		BodyOutcomes: []*planpb.BodyCompileOutcome{
-			{
-				Op:              "vxpu::fp8_linear",
-				Body:            "ref_linear",
-				MachineKind:     mk,
-				SoftwareVersion: "commit123",
-				Compiled:        false,
-				Reason:          "Float8_e8m0fnu in namespace at does not name a type",
-			},
-		},
-	}
-	failuresJSON, err := protojson.Marshal(failureReport)
-	if err != nil {
-		t.Fatalf("protojson.Marshal failureReport: %v", err)
-	}
-	failuresPath := filepath.Join(tmpDir, "failures.json")
-	if err := os.WriteFile(failuresPath, failuresJSON, 0644); err != nil {
-		t.Fatalf("WriteFile failures: %v", err)
+	store := weightstore.New(ts.URL)
+	if err := store.RecordBodyCompileOutcome(ctx, &planpb.BodyCompileOutcome{
+		Op:              "vxpu::fp8_linear",
+		Body:            "ref_linear",
+		MachineKind:     mk,
+		SoftwareVersion: "commit123",
+		Compiled:        false,
+		Reason:          "Float8_e8m0fnu in namespace at does not name a type",
+	}); err != nil {
+		t.Fatalf("RecordBodyCompileOutcome: %v", err)
 	}
 
 	artRef := fakePutArtifact(t, ts.URL, weightstore.ArtifactRepository("test-model"), "v1", tmpDir)
+
+	compSrv := &mockCompilerService{
+		compileFunc: func(req *pb.CompileRequest) (*pb.CompileResponse, error) {
+			var present []*planpb.Package
+			var failed []*planpb.CompileFailure
+			for _, p := range req.Packages {
+				if p.Name == "submod_6" {
+					failed = append(failed, &planpb.CompileFailure{
+						Package:         submod6Pkg,
+						MachineKind:     mk,
+						SoftwareVersion: "commit123",
+						Reason:          "Float8_e8m0fnu in namespace at does not name a type",
+					})
+					continue
+				}
+				present = append(present, p)
+				fakePutPackageManifest(t, ts.URL, req.Model, p.Key)
+			}
+			return &pb.CompileResponse{
+				Report: &planpb.PackageReport{
+					Present:     present,
+					Failed:      failed,
+					MachineKind: req.MachineKind,
+				},
+			}, nil
+		},
+	}
+	agentAddr, cleanup := startMockCompilerAgent(t, compSrv)
+	defer cleanup()
 
 	outReportPath := filepath.Join(tmpDir, "report.json")
 	cmdArgs := []string{
@@ -3017,7 +3029,8 @@ func TestCmdPlanPackagesWithFailures(t *testing.T) {
 		"--machine", "c3d-standard-60",
 		"--model", "test-model",
 		"--modelstore", ts.URL,
-		"--report", failuresPath,
+		"--build",
+		"--agent", agentAddr,
 		"--out", outReportPath,
 		"--json",
 	}
@@ -3051,7 +3064,7 @@ func TestCmdPlanPackagesWithFailures(t *testing.T) {
 		t.Errorf("rep.BodyOutcomes = %+v, want 1 item with ref_linear compiled=false", rep.BodyOutcomes)
 	}
 
-	// Second request without --report reads from the store, does not ask again in Missing,
+	// Second request without --build reads from the store, does not ask again in Missing,
 	// and exits non-zero because a required package is known to fail.
 	outReport2Path := filepath.Join(tmpDir, "report2.json")
 	cmdArgs2 := []string{
@@ -3146,94 +3159,6 @@ func TestCmdPlanPackagesWithFailures(t *testing.T) {
 	}
 }
 
-func TestCmdPlanPackagesZeroFailures(t *testing.T) {
-	ctx := t.Context()
-	tmpDir := t.TempDir()
-
-	createArtifactWithNodes(t, tmpDir, []string{
-		`{"name": "s0", "target": "torch.ops.vxpu.fp8_linear.default", "outputs": [{"as_tensor": {"name": "s0"}}]}`,
-	})
-
-	ts := fakeModelstoreServer(t)
-	defer ts.Close()
-	artRef := fakePutArtifact(t, ts.URL, weightstore.ArtifactRepository("test-model"), "v1", tmpDir)
-
-	plan := &planpb.PlanFile{
-		TreeCommit:  "commit123",
-		ArtifactMd5: "artifactmd5",
-		Sites: []*planpb.PlanSite{
-			{Id: "s0", Body: "ref_linear"},
-		},
-		Segments: []*planpb.Segment{
-			{Name: "submod_0", Run: planpb.SegmentRun_SEGMENT_RUN_PACKAGE},
-		},
-	}
-	planBytes, err := proto.Marshal(plan)
-	if err != nil {
-		t.Fatalf("proto.Marshal plan: %v", err)
-	}
-	planPath := filepath.Join(tmpDir, "plan.pb")
-	if err := os.WriteFile(planPath, planBytes, 0644); err != nil {
-		t.Fatalf("WriteFile plan: %v", err)
-	}
-
-	cleanReport := &planpb.PackageReport{
-		Required: []*planpb.Package{
-			{Name: "submod_0", Key: "key0"},
-		},
-		Present: []*planpb.Package{
-			{Name: "submod_0", Key: "key0"},
-		},
-		Failed: []*planpb.CompileFailure{},
-	}
-
-	// 1. Test clean report in JSON
-	jsonBytes, err := protojson.Marshal(cleanReport)
-	if err != nil {
-		t.Fatalf("protojson.Marshal cleanReport: %v", err)
-	}
-	jsonReportPath := filepath.Join(tmpDir, "clean_report.json")
-	if err := os.WriteFile(jsonReportPath, jsonBytes, 0644); err != nil {
-		t.Fatalf("WriteFile json clean report: %v", err)
-	}
-
-	cmdArgsJSON := []string{
-		"packages",
-		"--plan", planPath,
-		"--artifact", artRef,
-		"--machine", "c3d-standard-60",
-		"--model", "test-model",
-		"--modelstore", ts.URL,
-		"--report", jsonReportPath,
-	}
-	if err := cmdPlan(ctx, cmdArgsJSON); err != nil {
-		t.Fatalf("cmdPlan with clean JSON report failed: %v", err)
-	}
-
-	// 2. Test clean report in binary protobuf
-	pbBytes, err := proto.Marshal(cleanReport)
-	if err != nil {
-		t.Fatalf("proto.Marshal cleanReport: %v", err)
-	}
-	pbReportPath := filepath.Join(tmpDir, "clean_report.pb")
-	if err := os.WriteFile(pbReportPath, pbBytes, 0644); err != nil {
-		t.Fatalf("WriteFile pb clean report: %v", err)
-	}
-
-	cmdArgsPB := []string{
-		"packages",
-		"--plan", planPath,
-		"--artifact", artRef,
-		"--machine", "c3d-standard-60",
-		"--model", "test-model",
-		"--modelstore", ts.URL,
-		"--report", pbReportPath,
-	}
-	if err := cmdPlan(ctx, cmdArgsPB); err != nil {
-		t.Fatalf("cmdPlan with clean binary protobuf report failed: %v", err)
-	}
-}
-
 func TestCmdPlanPackages(t *testing.T) {
 	ctx := t.Context()
 
@@ -3317,6 +3242,11 @@ func TestCmdPlanPackages(t *testing.T) {
 	// Unknown flag --segments fails
 	if err := cmdPlan(ctx, []string{"packages", "--plan", planPath, "--artifact", artRef, "--machine", "g2-standard-48", "--model", "test-model", "--modelstore", ts.URL, "--segments", "submod_0"}); err == nil {
 		t.Error("expected error for --segments flag, got nil")
+	}
+
+	// Retired flag --report fails
+	if err := cmdPlan(ctx, []string{"packages", "--plan", planPath, "--artifact", artRef, "--machine", "g2-standard-48", "--model", "test-model", "--modelstore", ts.URL, "--report", "report.json"}); err == nil {
+		t.Error("expected error for retired --report flag, got nil")
 	}
 
 	// Plan site absent from graph is refused, naming the site
@@ -5207,9 +5137,13 @@ func TestCmdPlanEmit_PlanAroundFailedBody(t *testing.T) {
 		t.Fatalf("cmdPlan packages failed: %v", err)
 	}
 
-	report, err := readPackageReport(outReport)
+	reportData, err := os.ReadFile(outReport)
 	if err != nil {
-		t.Fatalf("readPackageReport failed: %v", err)
+		t.Fatalf("read packages.json failed: %v", err)
+	}
+	var report planpb.PackageReport
+	if err := protojson.Unmarshal(reportData, &report); err != nil {
+		t.Fatalf("unmarshal packages.json failed: %v", err)
 	}
 	if len(report.Failed) != 0 {
 		t.Errorf("got %d failed packages, want 0", len(report.Failed))

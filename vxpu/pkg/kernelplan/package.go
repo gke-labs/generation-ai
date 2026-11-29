@@ -318,20 +318,6 @@ func RequiredPackages(
 	return pkgs, nil
 }
 
-// RequiredPackagesFromArtifact reads the exported graph segments from artifactDir and
-// lists the compiled packages plan requires for machineKind.
-func RequiredPackagesFromArtifact(
-	plan *planpb.PlanFile,
-	artifactDir string,
-	machineKind string,
-) ([]*Package, error) {
-	segments, err := ReadSegments(artifactDir)
-	if err != nil {
-		return nil, fmt.Errorf("read segments: %w", err)
-	}
-	return RequiredPackages(plan, segments, machineKind)
-}
-
 // CheckPackages reports which compiled packages plan requires for machineKind across segments,
 // and which of those are present in or missing from store, or known to fail.
 func CheckPackages(
@@ -385,21 +371,4 @@ func CheckPackages(
 		}
 	}
 	return report, nil
-}
-
-// CheckPackagesFromArtifact discovers segments from the artifact directory and reports
-// which compiled packages plan requires for machineKind.
-func CheckPackagesFromArtifact(
-	ctx context.Context,
-	store PackageStore,
-	model string,
-	plan *planpb.PlanFile,
-	artifactDir string,
-	machineKind string,
-) (*PackageReport, error) {
-	segments, err := ReadSegments(artifactDir)
-	if err != nil {
-		return nil, fmt.Errorf("read segments: %w", err)
-	}
-	return CheckPackages(ctx, store, model, plan, segments, machineKind)
 }

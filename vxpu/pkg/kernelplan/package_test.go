@@ -694,15 +694,6 @@ func TestCheckPackages(t *testing.T) {
 	if repPartial.Missing[0].Name != "submod_2" {
 		t.Errorf("expected missing submod_2, got %s", repPartial.Missing[0].Name)
 	}
-
-	// CheckPackagesFromArtifact discovers segments from the artifact directory
-	repArtifact, err := kernelplan.CheckPackagesFromArtifact(ctx, partialStore, "test-model", plan, artDir, machineKind)
-	if err != nil {
-		t.Fatalf("CheckPackagesFromArtifact: %v", err)
-	}
-	if len(repArtifact.Required) != 3 || len(repArtifact.Present) != 2 || len(repArtifact.Missing) != 1 {
-		t.Errorf("artifact report mismatch: %+v", repArtifact)
-	}
 }
 
 func TestPackageCompileFailureThreeCases(t *testing.T) {
