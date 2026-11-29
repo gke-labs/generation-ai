@@ -197,7 +197,9 @@ def _export_step(
     int4_moe_nodes = [rec.node for _, rec, _, _ in sites if rec.op == "vxpu::int4_moe"]
     router_nodes = [rec.node for _, rec, _, _ in sites if rec.op == "vxpu::moe_topk_softmax"]
     fused_norm_rope_nodes = [
-        rec.node for _, rec, _, _ in sites if rec.op in ("vxpu::fused_add_rmsnorm", "vxpu::fused_qk_norm_rope")
+        rec.node
+        for _, rec, _, _ in sites
+        if rec.op in ("vxpu::fused_add_rmsnorm", "vxpu::fused_qk_norm_rope", "vxpu::gqa_attention")
     ]
     if not int4_linear_nodes or not int4_moe_nodes or not router_nodes:
         raise RuntimeError(
@@ -224,6 +226,7 @@ def _passthrough_step(
                 {"op": "vxpu::fused_add_rmsnorm", "impl": "reference"},
                 {"op": "vxpu::fused_qk_norm_rope", "impl": "reference"},
                 {"op": "vxpu::moe_topk_softmax", "impl": "reference"},
+                {"op": "vxpu::gqa_attention", "impl": "reference"},
             ]
         }
     )

@@ -361,7 +361,7 @@ class Qwen3MoeAdapterTest(unittest.TestCase):
             self.assertEqual(report.num_int4_linear, tiny_qwen3_moe.NUM_LAYERS * 4)
             self.assertEqual(report.num_int4_moe, tiny_qwen3_moe.NUM_LAYERS)
             self.assertEqual(report.segment_run, "SEGMENT_RUN_CAPTURED")
-            self.assertEqual(report.explain_planned_sites, tiny_qwen3_moe.NUM_LAYERS * 9)
+            self.assertEqual(report.explain_planned_sites, tiny_qwen3_moe.NUM_LAYERS * 10)
             self.assertEqual(report.explain_differing_sites, 0)
             self.assertEqual(report.explain_unmatched_sites, 0)
             self.assertGreater(report.passthrough_ms_per_tok, 0.0)
@@ -472,8 +472,10 @@ class Qwen3MoeAdapterTest(unittest.TestCase):
                 sites = lower.call_sites(prog.module())
                 swiglu_sites = [rec for _, rec, _, _ in sites if rec.op == "vxpu::int4_moe_swiglu"]
                 moe_sites = [rec for _, rec, _, _ in sites if rec.op == "vxpu::int4_moe"]
+                gqa_sites = [rec for _, rec, _, _ in sites if rec.op == "vxpu::gqa_attention"]
                 self.assertEqual(len(swiglu_sites), 1, f"{graph_name}: expected 1 int4_moe_swiglu site")
                 self.assertEqual(len(moe_sites), tiny_qwen3_moe.NUM_LAYERS - 1, f"{graph_name}: expected remaining layers to use int4_moe")
+                self.assertEqual(len(gqa_sites), tiny_qwen3_moe.NUM_LAYERS, f"{graph_name}: expected every layer to use gqa_attention")
 
             eager = _load_eager(model_dir, max_cache_len=64, device="cpu")
             eager_tokens, eager_logits = _eager_greedy(eager, prompt, 5, "cpu")

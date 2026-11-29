@@ -541,7 +541,7 @@ func assertSpeedPlanInt4Sites(t *testing.T, plan *planpb.PlanFile, device string
 			siteBody[s.GetId()] = s.GetBody()
 		}
 	}
-	var linearSites, moeSites, routerSites int
+	var linearSites, moeSites, routerSites, gqaSites int
 	for _, seg := range plan.Segments {
 		for _, cs := range seg.GetCallSites() {
 			body := siteBody[cs.GetNode()]
@@ -565,11 +565,16 @@ func assertSpeedPlanInt4Sites(t *testing.T, plan *planpb.PlanFile, device string
 				if device == "cuda" && body != "gpu_triton" {
 					t.Fatalf("speed plan selected body %q for vxpu::moe_topk_softmax site %s on CUDA, want gpu_triton", body, cs.GetNode())
 				}
+			case "vxpu::gqa_attention":
+				gqaSites++
+				if device == "cuda" && body != "gpu_triton" {
+					t.Fatalf("speed plan selected body %q for vxpu::gqa_attention site %s on CUDA, want gpu_triton", body, cs.GetNode())
+				}
 			}
 		}
 	}
-	if linearSites == 0 || moeSites == 0 || routerSites == 0 {
-		t.Fatalf("expected vxpu::int4_linear, vxpu::int4_moe, and vxpu::moe_topk_softmax sites in speed plan, got linear=%d moe=%d router=%d", linearSites, moeSites, routerSites)
+	if linearSites == 0 || moeSites == 0 || routerSites == 0 || gqaSites == 0 {
+		t.Fatalf("expected vxpu::int4_linear, vxpu::int4_moe, vxpu::moe_topk_softmax, and vxpu::gqa_attention sites in speed plan, got linear=%d moe=%d router=%d gqa=%d", linearSites, moeSites, routerSites, gqaSites)
 	}
 	return linearSites, moeSites, routerSites
 }
@@ -592,6 +597,7 @@ func emitPlansForMultiShardCase(
 			{Op: "vxpu::fused_add_rmsnorm", Impl: "reference"},
 			{Op: "vxpu::fused_qk_norm_rope", Impl: "reference"},
 			{Op: "vxpu::moe_topk_softmax", Impl: "reference"},
+			{Op: "vxpu::gqa_attention", Impl: "reference"},
 		},
 	}
 	passPlan, err := kernelplan.PlanArtifact(ctx, kernelplan.EmitOptions{
@@ -661,10 +667,11 @@ func runMultiShardInt4Case(
 	aotiDir := filepath.Join(t.TempDir(), "aoti")
 	passPlan, speedPlan, linearSites, moeSites, routerSites := emitPlansForMultiShardCase(t, ctx, pythonExe, art, aotiDir, machineKind, device)
 
-	prompt := []int32{3, 11, 27, 42}
+	// Avoid prompts that hit exact bf16 ties in the tiny fixture's MoE top-k router.
+	prompt := []int32{2, 13, 29, 41}
 	const maxNewTokens = int32(6)
 	passRes := runPlanThroughExecutor(t, ctx, pythonExe, device, "", art, passPlan, prompt, maxNewTokens)
-	for _, op := range []string{"vxpu::int4_linear", "vxpu::int4_moe", "vxpu::fused_add_rmsnorm", "vxpu::fused_qk_norm_rope", "vxpu::moe_topk_softmax"} {
+	for _, op := range []string{"vxpu::int4_linear", "vxpu::int4_moe", "vxpu::fused_add_rmsnorm", "vxpu::fused_qk_norm_rope", "vxpu::moe_topk_softmax", "vxpu::gqa_attention"} {
 		if got := passRes.observedBodies[op]; !reflect.DeepEqual(got, []string{"reference"}) {
 			t.Fatalf("reference run observed bodies %v for %s, want [reference]", got, op)
 		}

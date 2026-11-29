@@ -1674,6 +1674,8 @@ func TestPlanArtifact_Int4LinearAndMoeSelectsGpuTriton(t *testing.T) {
 				"tensor_values": {
 					"x_lin": {"sizes": [{"as_int": 1}, {"as_int": 1}, {"as_int": 2048}]},
 					"sc_lin": {"sizes": [{"as_int": 16}, {"as_int": 2048}]},
+					"q_attn": {"sizes": [{"as_int": 1}, {"as_int": 32}, {"as_int": 1}, {"as_int": 128}]},
+					"k_attn": {"sizes": [{"as_int": 1}, {"as_int": 4}, {"as_int": 2048}, {"as_int": 128}]},
 					"x_moe": {"sizes": [{"as_int": 1}, {"as_int": 2048}]},
 					"logits_moe": {"sizes": [{"as_int": 1}, {"as_int": 128}]},
 					"ids_moe": {"sizes": [{"as_int": 1}, {"as_int": 8}]},
@@ -1722,6 +1724,16 @@ func TestPlanArtifact_Int4LinearAndMoeSelectsGpuTriton(t *testing.T) {
 						],
 						"outputs": [{"as_tensor": {"name": "int4_moe_swiglu"}}],
 						"metadata": {"nn_module_stack": "L['self'].model.layers[0].mlp,model.layers.0.mlp"}
+					},
+					{
+						"name": "gqa_attention",
+						"target": "torch.ops.vxpu.gqa_attention.default",
+						"inputs": [
+							{"name": "q", "arg": {"as_tensor": {"name": "q_attn"}}},
+							{"name": "k_cache", "arg": {"as_tensor": {"name": "k_attn"}}}
+						],
+						"outputs": [{"as_tensor": {"name": "gqa_attention"}}],
+						"metadata": {"nn_module_stack": "L['self'].model.layers[0].self_attn,model.layers.0.self_attn"}
 					}
 				]
 			},
@@ -1729,6 +1741,8 @@ func TestPlanArtifact_Int4LinearAndMoeSelectsGpuTriton(t *testing.T) {
 				"input_specs": [
 					{"user_input": {"arg": {"as_tensor": {"name": "x_lin"}}}},
 					{"parameter": {"arg": {"name": "sc_lin"}, "parameter_name": "model.layers.0.self_attn.q_proj.scales"}},
+					{"user_input": {"arg": {"as_tensor": {"name": "q_attn"}}}},
+					{"user_input": {"arg": {"as_tensor": {"name": "k_attn"}}}},
 					{"user_input": {"arg": {"as_tensor": {"name": "x_moe"}}}},
 					{"user_input": {"arg": {"as_tensor": {"name": "logits_moe"}}}},
 					{"user_input": {"arg": {"as_tensor": {"name": "ids_moe"}}}},
@@ -1738,7 +1752,8 @@ func TestPlanArtifact_Int4LinearAndMoeSelectsGpuTriton(t *testing.T) {
 					{"user_output": {"arg": {"as_tensor": {"name": "int4_linear"}}}},
 					{"user_output": {"arg": {"as_tensor": {"name": "moe_topk_softmax"}}}},
 					{"user_output": {"arg": {"as_tensor": {"name": "int4_moe"}}}},
-					{"user_output": {"arg": {"as_tensor": {"name": "int4_moe_swiglu"}}}}
+					{"user_output": {"arg": {"as_tensor": {"name": "int4_moe_swiglu"}}}},
+					{"user_output": {"arg": {"as_tensor": {"name": "gqa_attention"}}}}
 				]
 			}
 		}
@@ -1788,7 +1803,7 @@ func TestPlanArtifact_Int4LinearAndMoeSelectsGpuTriton(t *testing.T) {
 	for _, s := range plan.Sites {
 		byID[s.Id] = s
 	}
-	for _, id := range []string{"int4_linear", "moe_topk_softmax", "int4_moe", "int4_moe_swiglu"} {
+	for _, id := range []string{"int4_linear", "moe_topk_softmax", "int4_moe", "int4_moe_swiglu", "gqa_attention"} {
 		ps, ok := byID[id]
 		if !ok {
 			t.Fatalf("missing PlanSite %q", id)
@@ -1812,7 +1827,7 @@ func TestPlanArtifact_Int4LinearAndMoeSelectsGpuTriton(t *testing.T) {
 		t.Fatalf("PlanArtifact rows=16 failed: %v", err)
 	}
 	for _, s := range prefillPlan.Sites {
-		if (s.Id == "int4_linear" || s.Id == "moe_topk_softmax" || s.Id == "int4_moe" || s.Id == "int4_moe_swiglu") && s.Body != "reference" {
+		if (s.Id == "int4_linear" || s.Id == "moe_topk_softmax" || s.Id == "int4_moe" || s.Id == "int4_moe_swiglu" || s.Id == "gqa_attention") && s.Body != "reference" {
 			t.Errorf("rows=16 site %q body = %q, want reference", s.Id, s.Body)
 		}
 	}
