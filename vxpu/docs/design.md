@@ -49,13 +49,15 @@ An engine builds a physical plan when it loads an artifact
   records what each input shape got.
 
 **The kernel library.** Physical kernel variants live under
-`kernels/<op>/<variant>.py`. Each variant self-registers using the `@variant`
-decorator, naming itself by its module path. The kernel table names a variant by
-its file stem. Discovered file variants register after the op's reference
-implementation, so adding a file changes no engine's default selection. Every
-variant declares its numerics class: *bit-identical* (shape, dtype, and bits
-match the reference via `torch.equal`) or *rounding* (relative deviation
-at most 0.05 for floating outputs, and integer outputs equal).
+`kernels/<op>/<variant>.py`. Each variant self-registers by its module path,
+binding its callable to metadata declared in the shared kernel catalog
+(`vxpu/pkg/kernelplan/catalog/kernel_catalog.json`). The catalog is the single
+source of truth for each body's device targets, numerics class, execution kind,
+lowerability, applicability conditions, and preference order across Go and
+Python. The kernel table names a variant by its file stem. Every variant
+declares its numerics class: *bit-identical* (shape, dtype, and bits match the
+reference via `torch.equal`) or *rounding* (relative deviation at most 0.05 for
+floating outputs, and integer outputs equal).
 
 **Kernel tooling.** Developer tools for building and measuring kernels live
 apart from the serving path in `kernel_tools/` (`check.py` and `score.py`).
@@ -468,13 +470,18 @@ When a restarted router comes up, its in-memory tables start empty and it leaves
   families from the package cache digest and applies them at run time. The
   package key includes `kernel_digest` so that changes to in-segment knobs
   produce a different key (#490).
-- *The kernel catalog* (`KernelCatalog`) reports the kernel bodies available in
-  the build once, with their device targets, execution kinds, and applicability
-  conditions stated as data. Most conditions are bounds on row counts or data
-  types. The Triton sinkhorn kernel's power-of-two width condition is reported
-  as a boolean fact `sinkhorn_supported` on the call site rather than embedding
-  Triton kernel math into the condition schema, and the body's condition specifies
-  `require_sinkhorn_supported`.
+- *The kernel catalog* (`KernelCatalog`) is the canonical declaration of every
+  kernel body in the build, stating device targets, execution kinds,
+  lowerability, and applicability conditions once for both Go and Python. Most
+  conditions bound row counts or data types. Call-site row counts and default
+  shapes come from the leading dimensions of the primary activation tensor by
+  default, with per-operator overrides reserved for non-standard signatures. The
+  Triton sinkhorn kernel's power-of-two width condition is reported as a boolean
+  fact `sinkhorn_supported` on the call site rather than embedding Triton kernel
+  math into the condition schema, and the body's condition specifies
+  `require_sinkhorn_supported`. Go GPU equivalence tests discover lowerable
+  operators from the exported fixture and catalog automatically rather than
+  maintaining per-operator test functions.
 - *The kernel record* (`KernelRecord`) records every call site the graph lowering
   saw, the knobs in effect (`effective_knobs()`), execution device, GPU compute
   capability when on CUDA, and per-site entries (`SiteRecord`). For each site, it
