@@ -158,5 +158,81 @@ def get_artifact_dir(max_cache_len: int = 64) -> str:
     return _shared_artifact_dir
 
 
+def export_consistent_drafter_artifact(
+    base_dir: str,
+    *,
+    max_cache_len: int = 64,
+    prompt_ids: tuple[int, ...] = (5, 12, 19, 26),
+    max_new_tokens: int = 12,
+    device: str = "cpu",
+) -> str:
+    """Exports a tiny DeepSeek artifact whose drafter matches selected baseline transitions.
+
+    Backbone weights are left untouched so undrafted decode on this artifact
+    produces the exact same tokens as the unmodified fixture.
+    """
+    import shutil
+    from safetensors.torch import load_file
+    from vxpu import engine as engine_mod, export as export_mod
+
+    raw_model_dir = os.path.join(base_dir, "model_raw")
+    raw_art_dir = os.path.join(base_dir, "art_raw")
+    consistent_model_dir = os.path.join(base_dir, "model_consistent")
+    consistent_art_dir = os.path.join(base_dir, "art_consistent")
+
+    write(raw_model_dir, drafter=True)
+    export_mod.export_artifact(raw_model_dir, raw_art_dir, max_cache_len=max_cache_len, draft=True)
+
+    base_eng = engine_mod.Engine(raw_art_dir, device=device)
+    sid = base_eng.new_session()
+    baseline_tokens: list[int] = []
+    for ev in base_eng.generate(
+        sid,
+        list(prompt_ids),
+        max_new_tokens=max_new_tokens,
+        params=engine_mod.SamplingParams(do_sample=False),
+    ):
+        if not ev["done"]:
+            baseline_tokens.extend(int(t) for t in ev["token_ids"])
+
+    shutil.copytree(raw_model_dir, consistent_model_dir)
+    st_path = os.path.join(consistent_model_dir, "model.safetensors")
+    weights = load_file(st_path)
+
+    embed_key = "mtp.1.markov_head.embed.weight"
+    head_key = "mtp.1.markov_head.head.weight"
+    embed_w = torch.zeros_like(weights[embed_key])
+    head_w = torch.zeros_like(weights[head_key])
+    rank = int(embed_w.shape[1])
+
+    # Teach transitions covering full accept (0->1->2->3), partial accept
+    # (4->5->6 and 7->8), while leaving 3->4, 6->7, 8->9, 9->10 unmapped.
+    planned_indices = (0, 1, 2, 4, 5, 7)
+    mapped: dict[int, int] = {}
+    slot = 0
+    for idx in planned_indices:
+        if idx + 1 >= len(baseline_tokens) or slot >= rank:
+            break
+        src = baseline_tokens[idx]
+        dst = baseline_tokens[idx + 1]
+        if src in mapped:
+            continue
+        mapped[src] = dst
+        embed_w[src, slot] = 10.0
+        head_w[dst, slot] = 10.0
+        slot += 1
+
+    weights[embed_key] = embed_w
+    weights[head_key] = head_w
+    save_file(weights, st_path)
+    export_mod.export_artifact(
+        consistent_model_dir,
+        consistent_art_dir,
+        max_cache_len=max_cache_len,
+        draft=True,
+    )
+    return consistent_art_dir
+
+
 if __name__ == "__main__":
     print(write(sys.argv[1], drafter="--drafter" in sys.argv[2:]))

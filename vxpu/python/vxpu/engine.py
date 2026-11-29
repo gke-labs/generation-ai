@@ -474,6 +474,7 @@ class Engine:
         )
         self.checks = {}
 
+        self._artifact_dir = artifact_dir
         self._plan_file: plan_pb2.PlanFile | None = plan
         self._plan_hash = None
         self._tree_commit = None
@@ -1464,7 +1465,8 @@ class Engine:
     def generate(self, session_id, input_ids, max_new_tokens, params,
                  extra_eos_ids=(), logits_sink=None,
                  telemetry=vxpu_pb2.TELEMETRY_NONE,
-                 ignore_eos=False):
+                 ignore_eos=False,
+                 record_run=False):
         """transformers' generate() loop, streamed.
 
         Yields dicts {"token_ids": [...], "done": bool, ...}; the last
@@ -1477,13 +1479,15 @@ class Engine:
         event carries the call's execution telemetry under ``"telemetry"``.
         ``telemetry=vxpu_pb2.TELEMETRY_TRACE`` also records each decode step's expert
         selections, in order. Without either, nothing is recorded.
+        When ``record_run`` is true, the final event carries the filled
+        PlanFile run record under ``"run_record"``.
         """
         with self._lock:
             session = self._session(session_id)
             yield from self._generate_locked(
                 session, list(input_ids), max_new_tokens, params,
                 extra_eos_ids, logits_sink, telemetry,
-                ignore_eos=ignore_eos)
+                ignore_eos=ignore_eos, record_run=record_run)
 
     def _session(self, session_id):
         if session_id not in self.sessions:
@@ -1493,7 +1497,8 @@ class Engine:
     def _generate_locked(self, session, ids, max_new_tokens, params,
                          extra_eos_ids=(), logits_sink=None,
                          telemetry=vxpu_pb2.TELEMETRY_NONE,
-                         ignore_eos=False):
+                         ignore_eos=False,
+                         record_run=False):
         if isinstance(telemetry, bool) or telemetry not in vxpu_pb2.Telemetry.values():
             raise ValueError(f"telemetry accepts only Telemetry enum values, got {telemetry!r}")
         if self.expert_mover is not None:  # generate and chat: the hot experts follow this request's selections too
@@ -1510,39 +1515,43 @@ class Engine:
             with self.external_scope():
                 yield from self._generate_scoped(session, ids, max_new_tokens, params,
                                                  extra_eos_ids, logits_sink, recorder,
-                                                 ignore_eos=ignore_eos)
+                                                 ignore_eos=ignore_eos,
+                                                 record_run=record_run)
         finally:
             if recorder is not None:
                 self.external.telemetry = None
                 if self._decode_split is not None:
                     self._decode_split.set_recorder(None)
 
-    def write_run_record(
+    def build_run_record(
         self,
         token_ids: list[int],
         step_times: list[float],
         phase_k_start: int = 0,
         execution_record: segment_runner.ExecutionRecord | None = None,
         *,
-        tokens_a_stream_a_step: float | None = None,
-        accepted_drafts_a_step: float | None = None,
-    ) -> None:
-        """Fills and writes the plan execution record describing the last generate call.
-
-        Replaces the run record file atomically so readers see the latest
-        completed call.
-        """
-        if not self.run_record_file:
-            return
+        decode_steps: int | None = None,
+        drafted_by_position: list[int] | None = None,
+        accepted_by_position: list[int] | None = None,
+    ) -> plan_pb2.PlanFile:
+        """Builds a PlanFile run record carrying raw execution observations."""
         from . import physplan, plan
+
+        if self._plan_file is not None and self._plan_hash is None:
+            self._plan_hash = (
+                self._plan_file.plan_hash
+                or hashlib.sha256(self._plan_file.SerializeToString()).hexdigest()
+            )
+            if self._plan_file.tree_commit:
+                self._tree_commit = self._plan_file.tree_commit
+        if self._artifact_md5 is None:
+            if self._plan_file is not None and self._plan_file.artifact_md5:
+                self._artifact_md5 = self._plan_file.artifact_md5
+            else:
+                self._artifact_md5 = physplan.compute_artifact_md5(self._artifact_dir)
 
         median_step = (
             float(statistics.median(step_times)) if step_times else None
-        )
-        tokens_a_step = (
-            tokens_a_stream_a_step
-            if tokens_a_stream_a_step is not None
-            else (1.0 if step_times else None)
         )
         knobs = plan.effective_knobs()
 
@@ -1572,15 +1581,17 @@ class Engine:
                     }
 
         summary = execution_record.summary() if execution_record is not None else None
-        record = physplan.fill_run_record(
+        # Report raw counts only; Go derives acceptance rates and tokens per step.
+        return physplan.fill_run_record(
             plan=self._plan_file,
             plan_hash=self._plan_hash,
             tree_commit=self._tree_commit,
             artifact_md5=self._artifact_md5,
             knobs=knobs,
             median_step_ms=median_step,
-            tokens_a_stream_a_step=tokens_a_step,
-            accepted_drafts_a_step=accepted_drafts_a_step,
+            decode_steps=decode_steps,
+            drafted_by_position=drafted_by_position,
+            accepted_by_position=accepted_by_position,
             checks=self.checks,
             per_card_peak_memory=peaks,
             per_class_device_times=device_times,
@@ -1588,7 +1599,38 @@ class Engine:
             site_executed_bodies=summary.site_executed_bodies if summary is not None else None,
             segment_measurements=summary.segment_measurements if summary is not None else None,
         )
+
+    def write_run_record(
+        self,
+        token_ids: list[int],
+        step_times: list[float],
+        phase_k_start: int = 0,
+        execution_record: segment_runner.ExecutionRecord | None = None,
+        *,
+        decode_steps: int | None = None,
+        drafted_by_position: list[int] | None = None,
+        accepted_by_position: list[int] | None = None,
+    ) -> plan_pb2.PlanFile | None:
+        """Fills and writes the plan execution record describing the last generate call.
+
+        Replaces the run record file atomically so readers see the latest
+        completed call.
+        """
+        if not self.run_record_file:
+            return None
+        from . import physplan
+
+        record = self.build_run_record(
+            token_ids,
+            step_times,
+            phase_k_start=phase_k_start,
+            execution_record=execution_record,
+            decode_steps=decode_steps,
+            drafted_by_position=drafted_by_position,
+            accepted_by_position=accepted_by_position,
+        )
         physplan.write_plan_file(self.run_record_file, record)
+        return record
 
     def write_step_plan(self, phase_k_start: int = 0) -> None:
         """Fills and writes the StepPlan with measured per-node device times.
@@ -1629,7 +1671,7 @@ class Engine:
 
     def _generate_scoped(self, session, ids, max_new_tokens, params,
                          extra_eos_ids, logits_sink, recorder=None,
-                         ignore_eos=False):
+                         ignore_eos=False, record_run=False):
         self._bind(session["state"])
         self._current = session
         total_len = len(ids)
@@ -1713,17 +1755,18 @@ class Engine:
         if logits_sink is not None:
             logits_sink(0, logits[0, -1])
         next_id = sampler.pick(logits[0, -1], ids)
-        record_steps = recorder is not None or bool(self.run_record_file)
+        need_record = bool(self.run_record_file) or bool(record_run)
+        record_steps = recorder is not None or need_record
         phase_k_start = (
             self._decode_split.phase_step_count()
-            if (self.run_record_file or self.step_plan_out_file) and isinstance(self._decode_split, StepGraph)
+            if (need_record or self.step_plan_out_file) and isinstance(self._decode_split, StepGraph)
             else 0
         )
         if record_steps and self.device.startswith("cuda"):
             if torch.cuda.is_available():
                 torch.cuda.reset_peak_memory_stats(self.device)
         execution_record: segment_runner.ExecutionRecord | None = None
-        if self.run_record_file and isinstance(self._decode_split, segment_runner.SegmentRunner):
+        if need_record and isinstance(self._decode_split, segment_runner.SegmentRunner):
             execution_record = segment_runner.ExecutionRecord(
                 device=self.device,
                 local_host_sites=self._decode_split.local_host_sites(self.external.remote_nodes),
@@ -1734,6 +1777,8 @@ class Engine:
             if self._speculation is not None and not sampler.do_sample
             else None
         )
+        drafted_by_position: list[int] = [0] * spec_cfg.depth if spec_cfg is not None else []
+        accepted_by_position: list[int] = [0] * spec_cfg.depth if spec_cfg is not None else []
         eos_set = None if ignore_eos else frozenset(eos_ids)
         loop_started = time.perf_counter()
         try:
@@ -1779,6 +1824,11 @@ class Engine:
                         max_emit=remaining,
                         eos_ids=eos_set,
                     )
+                    eligible_positions = min(spec_cfg.depth, remaining - 1)
+                    for j in range(eligible_positions):
+                        drafted_by_position[j] += 1
+                    for j in range(len(accepted_drafts)):
+                        accepted_by_position[j] += 1
                     cached.append(next_id)
                     next_id = verified_next
                 else:
@@ -1829,22 +1879,22 @@ class Engine:
         }
         if recorder is not None:
             done["telemetry"] = recorder.result(plan_record(self.explain()))
-        if self.run_record_file:
-            tokens_per_step: float | None = None
-            accepted_drafts_per_step: float | None = None
-            if spec_cfg is not None and decode_steps > 0:
-                # Token 0 comes from prefill; count only tokens produced by decode steps.
-                decode_tokens = max(len(token_ids) - 1, 0)
-                tokens_per_step = decode_tokens / decode_steps
-                accepted_drafts_per_step = max(decode_tokens - decode_steps, 0) / decode_steps
-            self.write_run_record(
+        if need_record:
+            run_record = self.build_run_record(
                 token_ids,
                 step_times,
                 phase_k_start=phase_k_start,
                 execution_record=execution_record,
-                tokens_a_stream_a_step=tokens_per_step,
-                accepted_drafts_a_step=accepted_drafts_per_step,
+                decode_steps=decode_steps,
+                drafted_by_position=drafted_by_position or None,
+                accepted_by_position=accepted_by_position or None,
             )
+            if self.run_record_file:
+                from . import physplan
+
+                physplan.write_plan_file(self.run_record_file, run_record)
+            if record_run:
+                done["run_record"] = run_record
         if self.step_plan_out_file:
             self.write_step_plan(phase_k_start=phase_k_start)
         yield done

@@ -225,14 +225,17 @@ class PhysPlanTest(unittest.TestCase):
             self.assertEqual(rec.tree_commit, "dummy_commit")
             self.assertEqual(rec.artifact_md5, "dummy_md5")
             self.assertGreater(rec.stats.median_step_ms, 0)
-            self.assertEqual(rec.stats.tokens_a_stream_a_step, 1.0)
+            self.assertEqual(rec.stats.decode_steps, 1)
+            self.assertFalse(rec.stats.HasField("tokens_a_stream_a_step"))
             self.assertFalse(rec.stats.HasField("accepted_drafts_a_step"))
+            self.assertEqual(len(rec.stats.drafted_by_position), 0)
+            self.assertEqual(len(rec.stats.accepted_by_position), 0)
             self.assertFalse(rec.stats.HasField("knobs"))
             self.assertEqual(len(rec.stats.per_card_peak_memory), 0)
             self.assertEqual(len(rec.stats.per_class_device_times), 0)
             self.assertEqual(len(rec.stats.checks), 0)
 
-            # A run ending on an EOS token also records 1.0 token per stream per step
+            # A run ending on an EOS token reports raw decode_steps without derived floats.
             sid_eos = eng.new_session()
             eos_events = list(
                 eng.generate(
@@ -241,7 +244,8 @@ class PhysPlanTest(unittest.TestCase):
             )
             self.assertEqual(eos_events[-1]["finish_reason"], "eos")
             eos_rec = physplan.read_plan_file(record_path)
-            self.assertEqual(eos_rec.stats.tokens_a_stream_a_step, 1.0)
+            self.assertGreaterEqual(eos_rec.stats.decode_steps, 1)
+            self.assertFalse(eos_rec.stats.HasField("tokens_a_stream_a_step"))
 
             # Plan with unknown strategy refuses the load
             bad_pf = plan_pb2.PlanFile(
