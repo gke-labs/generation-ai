@@ -455,4 +455,94 @@ func TestLoadCredentialValidationErrors(t *testing.T) {
 	if _, err := mtls.LoadAgentServerCredentials(t.Context(), expDir); err == nil {
 		t.Errorf("expected error when loading expired agent certificate")
 	}
+	for _, badVM := range []string{"", ".", "..", "bad/vm", "vm?x=1", "vm#frag", "vm name", "vm:1"} {
+		if _, err := mtls.LoadCoordinatorVMClientCredentials(t.Context(), filepath.Join(pkiDir, "coordinator"), badVM); err == nil {
+			t.Errorf("expected error for invalid VM name %q", badVM)
+		}
+	}
+}
+
+func TestPerVMLeafMTLS(t *testing.T) {
+	pkiDir := t.TempDir()
+	if err := pki.EnsureDir(t.Context(), pkiDir, pki.Options{}); err != nil {
+		t.Fatalf("pki.EnsureDir: %v", err)
+	}
+	ca, err := pki.ReadCAFromDir(filepath.Join(pkiDir, "ca"))
+	if err != nil {
+		t.Fatalf("ReadCAFromDir: %v", err)
+	}
+
+	// Mint per-VM leaves for vm-alpha and vm-beta using pki.MintVMLeaf.
+	alphaLeaf, err := pki.MintVMLeaf(t.Context(), ca, "vm-alpha", pki.Options{})
+	if err != nil {
+		t.Fatalf("MintVMLeaf(vm-alpha): %v", err)
+	}
+	alphaDir := filepath.Join(t.TempDir(), "vm-alpha")
+	if err := pki.WriteVMBundleDir(alphaDir, ca.CertPEM, alphaLeaf); err != nil {
+		t.Fatalf("WriteVMBundleDir(vm-alpha): %v", err)
+	}
+
+	betaLeaf, err := pki.MintVMLeaf(t.Context(), ca, "vm-beta", pki.Options{})
+	if err != nil {
+		t.Fatalf("MintVMLeaf(vm-beta): %v", err)
+	}
+	betaDir := filepath.Join(t.TempDir(), "vm-beta")
+	if err := pki.WriteVMBundleDir(betaDir, ca.CertPEM, betaLeaf); err != nil {
+		t.Fatalf("WriteVMBundleDir(vm-beta): %v", err)
+	}
+
+	serverCtx, serverLogs := newLogContext(t)
+	alphaServerCreds, err := mtls.LoadAgentServerCredentials(serverCtx, alphaDir)
+	if err != nil {
+		t.Fatalf("LoadAgentServerCredentials(vm-alpha): %v", err)
+	}
+	alphaAddr := startAgentGRPC(t, alphaServerCreds)
+
+	betaServerCreds, err := mtls.LoadAgentServerCredentials(t.Context(), betaDir)
+	if err != nil {
+		t.Fatalf("LoadAgentServerCredentials(vm-beta): %v", err)
+	}
+	betaAddr := startAgentGRPC(t, betaServerCreds)
+
+	podServerCreds, err := mtls.LoadAgentServerCredentials(t.Context(), filepath.Join(pkiDir, "agent"))
+	if err != nil {
+		t.Fatalf("LoadAgentServerCredentials(pod): %v", err)
+	}
+	podAddr := startAgentGRPC(t, podServerCreds)
+
+	coordDir := filepath.Join(pkiDir, "coordinator")
+	alphaClientCreds, err := mtls.LoadCoordinatorVMClientCredentials(t.Context(), coordDir, "vm-alpha")
+	if err != nil {
+		t.Fatalf("LoadCoordinatorVMClientCredentials(vm-alpha): %v", err)
+	}
+
+	// 1. Coordinator expecting vm-alpha succeeds against vm-alpha.
+	if err := dialAndCallDescribe(t, alphaAddr, alphaClientCreds); err != nil {
+		t.Fatalf("coordinator dialing vm-alpha failed: %v", err)
+	}
+
+	// 2. Coordinator expecting vm-alpha rejects vm-beta (wrong VM name) and rejects a pod agent.
+	if err := dialAndCallDescribe(t, betaAddr, alphaClientCreds); err == nil {
+		t.Fatalf("expected coordinator expecting vm-alpha to reject vm-beta")
+	}
+	if err := dialAndCallDescribe(t, podAddr, alphaClientCreds); err == nil {
+		t.Fatalf("expected coordinator expecting vm-alpha to reject pod agent")
+	}
+
+	// 3. VM agent rejects non-coordinator client certificates (another VM leaf and a ClientAuth cert with non-coordinator SPIFFE ID).
+	serverLogs.Reset()
+	if err := dialAndCallDescribe(t, alphaAddr, rawClientTLS(t, ca.CertPEM, betaLeaf)); err == nil {
+		t.Fatalf("expected vm-alpha agent to reject vm-beta ServerAuth cert as client")
+	}
+	waitForLogContains(t, serverLogs, "Refused agent mTLS connection")
+
+	nonCoordClient, err := pki.MintLeaf(ca, pki.VMSPIFFEID(pki.DefaultTrustDomain, pki.DefaultWorkloadNamespace, "vm-beta"), x509.ExtKeyUsageClientAuth, time.Hour)
+	if err != nil {
+		t.Fatalf("MintLeaf(nonCoordClient): %v", err)
+	}
+	serverLogs.Reset()
+	if err := dialAndCallDescribe(t, alphaAddr, rawClientTLS(t, ca.CertPEM, nonCoordClient)); err == nil {
+		t.Fatalf("expected vm-alpha agent to reject non-coordinator ClientAuth cert")
+	}
+	waitForLogContains(t, serverLogs, "spiffe://cluster.local/ns/default/vm/vm-beta")
 }
