@@ -483,13 +483,24 @@ def repack_int4(tensor: torch.Tensor, kind: str) -> torch.Tensor:
         n_pack = int(tensor.shape[-1])
         if k_dim % 8 != 0:
             raise ValueError(f"repack_int4: awq_qweight K ({k_dim}) must be divisible by 8")
-        w_q = ((tensor.unsqueeze(-1) >> awq_shifts) & 0xF).reshape(*prefix, k_dim // 8, 8, n_pack * 8)
+        if tensor.ndim > 2:
+            # Repack leading slices individually so pre-stacked 3D expert banks avoid an 8x RAM spike.
+            out = torch.empty((*prefix, k_dim // 8, n_pack * 8), dtype=torch.int32, device=tensor.device)
+            for idx in range(int(tensor.shape[0])):
+                out[idx].copy_(repack_int4(tensor[idx], kind))
+            return out
+        w_q = ((tensor.unsqueeze(-1) >> awq_shifts) & 0xF).reshape(k_dim // 8, 8, n_pack * 8)
         return torch.sum(w_q << shifts.view(8, 1), dim=-2, dtype=torch.int32).contiguous()
 
     if kind == "awq_qzeros":
         n_groups = int(tensor.shape[-2])
         n_pack = int(tensor.shape[-1])
-        z_q = ((tensor.unsqueeze(-1) >> awq_shifts) & 0xF).reshape(*prefix, n_groups, n_pack, 8)
+        if tensor.ndim > 2:
+            out = torch.empty((*prefix, n_groups, n_pack), dtype=torch.int32, device=tensor.device)
+            for idx in range(int(tensor.shape[0])):
+                out[idx].copy_(repack_int4(tensor[idx], kind))
+            return out
+        z_q = ((tensor.unsqueeze(-1) >> awq_shifts) & 0xF).reshape(n_groups, n_pack, 8)
         return torch.sum(z_q << shifts, dim=-1, dtype=torch.int32).contiguous()
 
     raise ValueError(f"repack_int4: unknown repack kind {kind!r}")
@@ -511,6 +522,7 @@ def fetch_stacked(
     files: dict[str, dict[str, Any]],
     cas_dir: str | None = None,
     workers: int = 16,
+    stop_event: Any = None,
 ) -> tuple[torch.Tensor, int]:
     """Assemble a parameter from several checkpoint tensors.
 
@@ -552,18 +564,19 @@ def fetch_stacked(
     with ThreadPoolExecutor(max_workers=workers) as pool:
         pending = {}
         for i, (r, offset, n) in enumerate(slots):
-            pending[i] = pool.submit(fetch_tensor, manifest_tensors[n], files, cas_dir)
+            if stop_event is not None and stop_event.is_set():
+                break
+            pending[i] = pool.submit(
+                fetch_tensor, manifest_tensors[n], files, cas_dir, stop_event=stop_event
+            )
             if len(pending) >= 2 * workers:
                 j = min(pending)
-                _place_part(out, slots[j], pending.pop(j).result(), cat_dim, stack, repack=repack)
-                downloaded += _last_bytes
+                downloaded += _place_part(out, slots[j], pending.pop(j).result(), cat_dim, stack, repack=repack)
         for j in sorted(pending):
-            _place_part(out, slots[j], pending.pop(j).result(), cat_dim, stack, repack=repack)
-            downloaded += _last_bytes
+            if stop_event is not None and stop_event.is_set():
+                break
+            downloaded += _place_part(out, slots[j], pending.pop(j).result(), cat_dim, stack, repack=repack)
     return out, downloaded
-
-
-_last_bytes = 0
 
 
 def _place_part(
@@ -573,14 +586,14 @@ def _place_part(
     cat_dim: int,
     stack: bool,
     repack: str | None = None,
-) -> None:
-    global _last_bytes
+) -> int:
     r, offset, _ = slot
-    part, _last_bytes = fetched
+    part, downloaded = fetched
     if repack:
         part = repack_int4(part, repack)
     target = out[r] if stack else out
     target.narrow(cat_dim, offset, part.shape[cat_dim]).copy_(part)
+    return downloaded
 
 
 def derived_tensor(fqn, meta, config):

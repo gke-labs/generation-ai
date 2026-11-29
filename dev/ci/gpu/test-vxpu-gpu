@@ -371,6 +371,20 @@ rm -f /tmp/plan_emit_tiny_deepseek_gpu_test.out
 # Print the 4-step INT4 MoE Hero Journey report on the runner's GPU card.
 python -m vxpu.hero_int4_moe --tiny --vxpu-bin "${BUILD_BIN_DIR}/vxpu"
 
+# Run Go-driven multi-shard HF AWQ/GPTQ export, plan, and executor equivalence test on L4 GPU.
+# In this job a skip or failure is fatal.
+if ! (cd "${REPO_ROOT}/vxpu" && VXPU_REQUIRE_CUDA=1 go test -v -count=1 -run "^TestMultiShardInt4PlanAndExecute$" ./pkg/planner) > /tmp/multishard_int4_gpu_test.out 2>&1; then
+  cat /tmp/multishard_int4_gpu_test.out
+  echo "Error: TestMultiShardInt4PlanAndExecute on GPU did not pass" >&2
+  exit 1
+fi
+cat /tmp/multishard_int4_gpu_test.out
+if ! grep -F -q -e "--- PASS: TestMultiShardInt4PlanAndExecute" /tmp/multishard_int4_gpu_test.out; then
+  echo "Error: TestMultiShardInt4PlanAndExecute on GPU skipped or did not pass" >&2
+  exit 1
+fi
+rm -f /tmp/multishard_int4_gpu_test.out
+
 # Run fixed-depth speculative decoding exactness check on the runner's GPU card.
 # In this job a skip or failure is fatal.
 if ! python -u -m unittest -v vxpu.speculation_test.SpeculationEngineCUDATest > /tmp/speculation_gpu_test.out 2>&1; then

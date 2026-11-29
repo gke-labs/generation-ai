@@ -20,9 +20,9 @@ checkpoint using standard Hugging Face tensor naming in BF16, FP16, packed
 INT4 AWQ, or packed INT4 GPTQ format without downloading any external weights.
 """
 
+import argparse
 import json
 import os
-import sys
 from typing import Any
 
 import safetensors.torch
@@ -102,6 +102,7 @@ def _add_linear(
     quant_method: str | None,
     group_size: int,
     checkpoint_format: str,
+    sym: bool = False,
 ) -> None:
     """Adds either a floating-point or packed INT4 linear projection to state."""
     if quant_method is None:
@@ -109,7 +110,11 @@ def _add_linear(
         return
     n_groups = in_features // group_size
     w_q = torch.randint(0, 16, (in_features, out_features), generator=gen, dtype=torch.int32)
-    z_q = torch.randint(4, 12, (n_groups, out_features), generator=gen, dtype=torch.int32)
+    z_q = (
+        torch.full((n_groups, out_features), 8, dtype=torch.int32)
+        if sym
+        else torch.randint(4, 12, (n_groups, out_features), generator=gen, dtype=torch.int32)
+    )
     qweight, qzeros = pack_int4(w_q, z_q, quant_method, checkpoint_format=checkpoint_format)
     scales = torch.empty((n_groups, out_features), dtype=torch.float32).uniform_(0.005, 0.03, generator=gen).to(dtype)
     state[f"{prefix}.qweight"] = qweight
@@ -117,6 +122,33 @@ def _add_linear(
     state[f"{prefix}.scales"] = scales
     if quant_method == "gptq":
         state[f"{prefix}.g_idx"] = torch.arange(in_features, dtype=torch.int32) // group_size
+
+
+def _write_safetensors(out_dir: str, state: dict[str, torch.Tensor], num_shards: int) -> None:
+    """Writes state as a single model.safetensors or sharded files with model.safetensors.index.json."""
+    save_file_fn: Any = getattr(safetensors.torch, "save_file")
+    if num_shards <= 1:
+        save_file_fn(state, os.path.join(out_dir, "model.safetensors"))
+        return
+    keys = list(state.keys())
+    shard_dicts: list[dict[str, torch.Tensor]] = [{} for _ in range(num_shards)]
+    # Distribute keys in contiguous slices across shards so layers and experts cross shard boundaries.
+    chunk = (len(keys) + num_shards - 1) // num_shards
+    for i, key in enumerate(keys):
+        shard_idx = min(i // chunk, num_shards - 1)
+        shard_dicts[shard_idx][key] = state[key]
+    weight_map: dict[str, str] = {}
+    total_size = 0
+    for idx, shard_state in enumerate(shard_dicts):
+        if not shard_state:
+            continue
+        shard_name = f"model-{idx + 1:05d}-of-{num_shards:05d}.safetensors"
+        save_file_fn(shard_state, os.path.join(out_dir, shard_name))
+        for key, tensor in shard_state.items():
+            weight_map[key] = shard_name
+            total_size += int(tensor.numel() * tensor.element_size())
+    with open(os.path.join(out_dir, "model.safetensors.index.json"), "w", encoding="utf-8") as f:
+        json.dump({"metadata": {"total_size": total_size}, "weight_map": weight_map}, f, indent=2, sort_keys=True)
 
 
 def write(
@@ -129,10 +161,18 @@ def write(
     seed: int = 17,
     tie_word_embeddings: bool = False,
     mlp_only_layers: tuple[int, ...] = (),
+    num_shards: int = 1,
+    sym: bool = False,
+    prestacked_experts: bool = False,
+    prestacked_style: str = "hf",
 ) -> str:
     """Writes a tiny deterministic Qwen3-MoE checkpoint directory and returns its path."""
     if quant_method not in (None, "awq", "gptq"):
         raise ValueError(f"unsupported quant_method {quant_method!r}")
+    if num_shards < 1:
+        raise ValueError(f"num_shards must be >= 1, got {num_shards}")
+    if prestacked_experts and quant_method is None:
+        raise ValueError("prestacked_experts requires quant_method='awq' or 'gptq'")
     os.makedirs(out_dir, exist_ok=True)
     gen = torch.Generator(device="cpu").manual_seed(seed)
 
@@ -177,7 +217,7 @@ def write(
             "bits": 4,
             "group_size": group_size,
             "desc_act": False,
-            "sym": False,
+            "sym": sym,
             "modules_to_not_convert": ["lm_head", "mlp.gate"],
         }
         if checkpoint_format != "gptq":
@@ -195,37 +235,71 @@ def write(
         state[f"{lp}.post_attention_layernorm.weight"] = (1.0 + _rand_weight((HIDDEN_SIZE,), gen, dtype, std=0.05)).to(dtype)
         state[f"{lp}.self_attn.q_norm.weight"] = (1.0 + _rand_weight((HEAD_DIM,), gen, dtype, std=0.05)).to(dtype)
         state[f"{lp}.self_attn.k_norm.weight"] = (1.0 + _rand_weight((HEAD_DIM,), gen, dtype, std=0.05)).to(dtype)
-        _add_linear(state, f"{lp}.self_attn.q_proj", HIDDEN_SIZE, q_dim, gen, dtype, quant_method, group_size, checkpoint_format)
-        _add_linear(state, f"{lp}.self_attn.k_proj", HIDDEN_SIZE, kv_dim, gen, dtype, quant_method, group_size, checkpoint_format)
-        _add_linear(state, f"{lp}.self_attn.v_proj", HIDDEN_SIZE, kv_dim, gen, dtype, quant_method, group_size, checkpoint_format)
-        _add_linear(state, f"{lp}.self_attn.o_proj", q_dim, HIDDEN_SIZE, gen, dtype, quant_method, group_size, checkpoint_format)
+        _add_linear(state, f"{lp}.self_attn.q_proj", HIDDEN_SIZE, q_dim, gen, dtype, quant_method, group_size, checkpoint_format, sym=sym)
+        _add_linear(state, f"{lp}.self_attn.k_proj", HIDDEN_SIZE, kv_dim, gen, dtype, quant_method, group_size, checkpoint_format, sym=sym)
+        _add_linear(state, f"{lp}.self_attn.v_proj", HIDDEN_SIZE, kv_dim, gen, dtype, quant_method, group_size, checkpoint_format, sym=sym)
+        _add_linear(state, f"{lp}.self_attn.o_proj", q_dim, HIDDEN_SIZE, gen, dtype, quant_method, group_size, checkpoint_format, sym=sym)
 
         if layer in mlp_only_layers:
-            _add_linear(state, f"{lp}.mlp.gate_proj", HIDDEN_SIZE, INTERMEDIATE_SIZE, gen, dtype, quant_method, group_size, checkpoint_format)
-            _add_linear(state, f"{lp}.mlp.up_proj", HIDDEN_SIZE, INTERMEDIATE_SIZE, gen, dtype, quant_method, group_size, checkpoint_format)
-            _add_linear(state, f"{lp}.mlp.down_proj", INTERMEDIATE_SIZE, HIDDEN_SIZE, gen, dtype, quant_method, group_size, checkpoint_format)
+            _add_linear(state, f"{lp}.mlp.gate_proj", HIDDEN_SIZE, INTERMEDIATE_SIZE, gen, dtype, quant_method, group_size, checkpoint_format, sym=sym)
+            _add_linear(state, f"{lp}.mlp.up_proj", HIDDEN_SIZE, INTERMEDIATE_SIZE, gen, dtype, quant_method, group_size, checkpoint_format, sym=sym)
+            _add_linear(state, f"{lp}.mlp.down_proj", INTERMEDIATE_SIZE, HIDDEN_SIZE, gen, dtype, quant_method, group_size, checkpoint_format, sym=sym)
         else:
             # Keep router gates unquantized, matching real AWQ/GPTQ Qwen3-MoE checkpoints.
             state[f"{lp}.mlp.gate.weight"] = _rand_weight((NUM_EXPERTS, HIDDEN_SIZE), gen, dtype, std=0.1)
+            expert_tmp: dict[str, torch.Tensor] = {} if prestacked_experts else state
             for expert in range(NUM_EXPERTS):
                 ep = f"{lp}.mlp.experts.{expert}"
-                _add_linear(state, f"{ep}.gate_proj", HIDDEN_SIZE, MOE_INTERMEDIATE_SIZE, gen, dtype, quant_method, group_size, checkpoint_format)
-                _add_linear(state, f"{ep}.up_proj", HIDDEN_SIZE, MOE_INTERMEDIATE_SIZE, gen, dtype, quant_method, group_size, checkpoint_format)
-                _add_linear(state, f"{ep}.down_proj", MOE_INTERMEDIATE_SIZE, HIDDEN_SIZE, gen, dtype, quant_method, group_size, checkpoint_format)
+                _add_linear(expert_tmp, f"{ep}.gate_proj", HIDDEN_SIZE, MOE_INTERMEDIATE_SIZE, gen, dtype, quant_method, group_size, checkpoint_format, sym=sym)
+                _add_linear(expert_tmp, f"{ep}.up_proj", HIDDEN_SIZE, MOE_INTERMEDIATE_SIZE, gen, dtype, quant_method, group_size, checkpoint_format, sym=sym)
+                _add_linear(expert_tmp, f"{ep}.down_proj", MOE_INTERMEDIATE_SIZE, HIDDEN_SIZE, gen, dtype, quant_method, group_size, checkpoint_format, sym=sym)
+            if prestacked_experts:
+                for proj, stem in (("gate_proj", "gate"), ("up_proj", "up"), ("down_proj", "down")):
+                    for kind in ("qweight", "qzeros", "scales"):
+                        stacked = torch.stack(
+                            [expert_tmp[f"{lp}.mlp.experts.{e}.{proj}.{kind}"] for e in range(NUM_EXPERTS)], dim=0
+                        ).contiguous()
+                        key = (
+                            f"{lp}.mlp.experts.{proj}.{kind}"
+                            if prestacked_style == "hf"
+                            else f"{lp}.mlp.experts.{stem}_{kind}"
+                        )
+                        state[key] = stacked
 
     state["model.norm.weight"] = (1.0 + _rand_weight((HIDDEN_SIZE,), gen, dtype, std=0.05)).to(dtype)
     if not tie_word_embeddings:
         state["lm_head.weight"] = _rand_weight((VOCAB_SIZE, HIDDEN_SIZE), gen, dtype, std=0.1)
 
-    with open(os.path.join(out_dir, "config.json"), "w") as f:
+    with open(os.path.join(out_dir, "config.json"), "w", encoding="utf-8") as f:
         json.dump(config, f, indent=2, sort_keys=True)
-    save_file_fn: Any = getattr(safetensors.torch, "save_file")
-    save_file_fn(state, os.path.join(out_dir, "model.safetensors"))
-    with open(os.path.join(out_dir, "generation_config.json"), "w") as f:
+    _write_safetensors(out_dir, state, num_shards)
+    with open(os.path.join(out_dir, "generation_config.json"), "w", encoding="utf-8") as f:
         json.dump({"do_sample": False}, f)
     return out_dir
 
 
+def _main() -> None:
+    parser = argparse.ArgumentParser(description="Generate a synthetic Qwen3-MoE safetensors checkpoint.")
+    parser.add_argument("out_dir")
+    parser.add_argument("quant", nargs="?", default=None, choices=("awq", "gptq"))
+    parser.add_argument("--shards", type=int, default=1)
+    parser.add_argument("--checkpoint-format", default="gptq")
+    parser.add_argument("--sym", action="store_true")
+    parser.add_argument("--prestacked", action="store_true")
+    parser.add_argument("--prestacked-style", default="hf", choices=("hf", "canonical"))
+    args = parser.parse_args()
+    print(
+        write(
+            args.out_dir,
+            quant_method=args.quant,
+            checkpoint_format=args.checkpoint_format,
+            num_shards=args.shards,
+            sym=args.sym,
+            prestacked_experts=args.prestacked,
+            prestacked_style=args.prestacked_style,
+        )
+    )
+
+
 if __name__ == "__main__":
-    quant = sys.argv[2] if len(sys.argv) > 2 else None
-    print(write(sys.argv[1], quant_method=quant))
+    _main()
