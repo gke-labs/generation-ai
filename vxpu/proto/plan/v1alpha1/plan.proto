@@ -847,3 +847,88 @@ message ModelTree {
   PlanGoal goal = 18;
 }
 
+// PromptEquivalence records the token comparison result for one deterministic prompt.
+message PromptEquivalence {
+  // PromptIndex is the zero-based index of the prompt in the verification input list.
+  int32 prompt_index = 1;
+
+  // InputIds holds the prompt's input token ids.
+  repeated int32 input_ids = 2;
+
+  // ReferenceTokens holds the token ids produced by the reference plan.
+  repeated int32 reference_tokens = 3;
+
+  // OptimizedTokens holds the token ids produced by the optimized plan.
+  repeated int32 optimized_tokens = 4;
+
+  // Equivalent is true when reference_tokens and optimized_tokens match exactly.
+  bool equivalent = 5;
+
+  // MismatchPosition is the zero-based index of the first differing token when equivalent is false.
+  optional int32 mismatch_position = 6;
+
+  // ReferenceToken is the token id produced by the reference plan at mismatch_position.
+  optional int32 reference_token = 7;
+
+  // OptimizedToken is the token id produced by the optimized plan at mismatch_position.
+  optional int32 optimized_token = 8;
+}
+
+// EquivalenceTiming records measured execution latencies and speedup between the reference and optimized plans.
+message EquivalenceTiming {
+  // ReferenceMsPerToken is the mean decode latency per generated token for the reference plan, in milliseconds.
+  double reference_ms_per_token = 1;
+
+  // OptimizedMsPerToken is the mean decode latency per generated token for the optimized plan, in milliseconds.
+  double optimized_ms_per_token = 2;
+
+  // ReferencePrefillMs is the mean prefill latency for the reference plan, in milliseconds.
+  double reference_prefill_ms = 3;
+
+  // OptimizedPrefillMs is the mean prefill latency for the optimized plan, in milliseconds.
+  double optimized_prefill_ms = 4;
+
+  // Speedup is the ratio of reference decode latency to optimized decode latency.
+  // Values greater than 1.0 indicate that the optimized plan ran faster than the reference plan.
+  double speedup = 5;
+}
+
+// PlanEquivalenceReport records the verdict, measured discrepancies, and timing comparison from
+// verifying an optimized execution plan against an unoptimized reference plan.
+// Go computes this report from executor outputs and facts and serializes it with protojson.
+message PlanEquivalenceReport {
+  // Equivalent is true when all compared outputs meet the equivalence criteria.
+  bool equivalent = 1;
+
+  // Discrepancy describes why equivalence failed. It is empty when equivalent is true.
+  string discrepancy = 2;
+
+  // ReferencePlanHash is the content hash of the unoptimized reference plan.
+  string reference_plan_hash = 3;
+
+  // OptimizedPlanHash is the content hash of the optimized plan.
+  string optimized_plan_hash = 4;
+
+  // TargetOp names the custom operator toggled between the reference and optimized plans.
+  string target_op = 5;
+
+  // ReferenceBody names the kernel body selected for target_op in the reference plan.
+  string reference_body = 6;
+
+  // OptimizedBody names the kernel body selected for target_op in the optimized plan.
+  string optimized_body = 7;
+
+  // ReferenceObservedBodies lists the kernel bodies the executor reported running for target_op under the reference plan.
+  repeated string reference_observed_bodies = 8;
+
+  // OptimizedObservedBodies lists the kernel bodies the executor reported running for target_op under the optimized plan.
+  repeated string optimized_observed_bodies = 9;
+
+  // Prompts holds the per-prompt token comparison results.
+  repeated PromptEquivalence prompts = 10;
+
+  // Timing holds the measured execution latencies and speedup between the two plans.
+  EquivalenceTiming timing = 11;
+}
+
+

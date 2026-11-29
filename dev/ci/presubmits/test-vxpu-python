@@ -162,6 +162,20 @@ if ! grep -F -q -e "--- PASS: TestReadArtifactDraftFactsFromPython" /tmp/draft_f
 fi
 rm -f /tmp/draft_facts_test.out
 
+# Run acceptance test verifying Go plan equivalence against a real Python executor on CPU.
+# In this job a skip or failure is fatal.
+if ! (cd "${REPO_ROOT}/vxpu" && go test -v -count=1 -run "^TestVerifyPlanEquivalence_CPU_FullStackReference$" ./pkg/planner) > /tmp/plan_equivalence_cpu_test.out 2>&1; then
+  cat /tmp/plan_equivalence_cpu_test.out
+  echo "Error: TestVerifyPlanEquivalence_CPU_FullStackReference did not pass" >&2
+  exit 1
+fi
+cat /tmp/plan_equivalence_cpu_test.out
+if ! grep -F -q -e "--- PASS: TestVerifyPlanEquivalence_CPU_FullStackReference" /tmp/plan_equivalence_cpu_test.out; then
+  echo "Error: TestVerifyPlanEquivalence_CPU_FullStackReference skipped or did not pass" >&2
+  exit 1
+fi
+rm -f /tmp/plan_equivalence_cpu_test.out
+
 # Pin pyright version so upstream releases do not break unrelated PRs; bump in its own change.
 uv pip install "pyright==1.1.414"
 pyright -p vxpu/python

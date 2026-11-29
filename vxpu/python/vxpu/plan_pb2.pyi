@@ -622,3 +622,63 @@ class ModelTree(_message.Message):
     unmeasured_call_sites: int
     goal: PlanGoal
     def __init__(self, model: _Optional[str] = ..., segments: _Optional[_Iterable[_Union[Segment, _Mapping]]] = ..., planned_call_sites: _Optional[int] = ..., knobs: _Optional[_Iterable[_Union[PlanKnob, _Mapping]]] = ..., artifact_md5: _Optional[str] = ..., tree_commit: _Optional[str] = ..., unmatched_plan_sites: _Optional[_Iterable[_Union[PlanSite, _Mapping]]] = ..., stats: _Optional[_Union[PlanExecutionStats, _Mapping]] = ..., total_measured_time_us: _Optional[float] = ..., measured_call_sites: _Optional[int] = ..., unmatched_measurements: _Optional[_Iterable[_Union[PlanSite, _Mapping]]] = ..., slowest_call_sites: _Optional[_Iterable[_Union[SlowestCallSite, _Mapping]]] = ..., total_call_sites: _Optional[int] = ..., has_plan: _Optional[bool] = ..., has_measurements: _Optional[bool] = ..., differing_call_sites: _Optional[int] = ..., unmeasured_call_sites: _Optional[int] = ..., goal: _Optional[_Union[PlanGoal, str]] = ...) -> None: ...
+
+class PromptEquivalence(_message.Message):
+    __slots__ = ("prompt_index", "input_ids", "reference_tokens", "optimized_tokens", "equivalent", "mismatch_position", "reference_token", "optimized_token")
+    PROMPT_INDEX_FIELD_NUMBER: _ClassVar[int]
+    INPUT_IDS_FIELD_NUMBER: _ClassVar[int]
+    REFERENCE_TOKENS_FIELD_NUMBER: _ClassVar[int]
+    OPTIMIZED_TOKENS_FIELD_NUMBER: _ClassVar[int]
+    EQUIVALENT_FIELD_NUMBER: _ClassVar[int]
+    MISMATCH_POSITION_FIELD_NUMBER: _ClassVar[int]
+    REFERENCE_TOKEN_FIELD_NUMBER: _ClassVar[int]
+    OPTIMIZED_TOKEN_FIELD_NUMBER: _ClassVar[int]
+    prompt_index: int
+    input_ids: _containers.RepeatedScalarFieldContainer[int]
+    reference_tokens: _containers.RepeatedScalarFieldContainer[int]
+    optimized_tokens: _containers.RepeatedScalarFieldContainer[int]
+    equivalent: bool
+    mismatch_position: int
+    reference_token: int
+    optimized_token: int
+    def __init__(self, prompt_index: _Optional[int] = ..., input_ids: _Optional[_Iterable[int]] = ..., reference_tokens: _Optional[_Iterable[int]] = ..., optimized_tokens: _Optional[_Iterable[int]] = ..., equivalent: _Optional[bool] = ..., mismatch_position: _Optional[int] = ..., reference_token: _Optional[int] = ..., optimized_token: _Optional[int] = ...) -> None: ...
+
+class EquivalenceTiming(_message.Message):
+    __slots__ = ("reference_ms_per_token", "optimized_ms_per_token", "reference_prefill_ms", "optimized_prefill_ms", "speedup")
+    REFERENCE_MS_PER_TOKEN_FIELD_NUMBER: _ClassVar[int]
+    OPTIMIZED_MS_PER_TOKEN_FIELD_NUMBER: _ClassVar[int]
+    REFERENCE_PREFILL_MS_FIELD_NUMBER: _ClassVar[int]
+    OPTIMIZED_PREFILL_MS_FIELD_NUMBER: _ClassVar[int]
+    SPEEDUP_FIELD_NUMBER: _ClassVar[int]
+    reference_ms_per_token: float
+    optimized_ms_per_token: float
+    reference_prefill_ms: float
+    optimized_prefill_ms: float
+    speedup: float
+    def __init__(self, reference_ms_per_token: _Optional[float] = ..., optimized_ms_per_token: _Optional[float] = ..., reference_prefill_ms: _Optional[float] = ..., optimized_prefill_ms: _Optional[float] = ..., speedup: _Optional[float] = ...) -> None: ...
+
+class PlanEquivalenceReport(_message.Message):
+    __slots__ = ("equivalent", "discrepancy", "reference_plan_hash", "optimized_plan_hash", "target_op", "reference_body", "optimized_body", "reference_observed_bodies", "optimized_observed_bodies", "prompts", "timing")
+    EQUIVALENT_FIELD_NUMBER: _ClassVar[int]
+    DISCREPANCY_FIELD_NUMBER: _ClassVar[int]
+    REFERENCE_PLAN_HASH_FIELD_NUMBER: _ClassVar[int]
+    OPTIMIZED_PLAN_HASH_FIELD_NUMBER: _ClassVar[int]
+    TARGET_OP_FIELD_NUMBER: _ClassVar[int]
+    REFERENCE_BODY_FIELD_NUMBER: _ClassVar[int]
+    OPTIMIZED_BODY_FIELD_NUMBER: _ClassVar[int]
+    REFERENCE_OBSERVED_BODIES_FIELD_NUMBER: _ClassVar[int]
+    OPTIMIZED_OBSERVED_BODIES_FIELD_NUMBER: _ClassVar[int]
+    PROMPTS_FIELD_NUMBER: _ClassVar[int]
+    TIMING_FIELD_NUMBER: _ClassVar[int]
+    equivalent: bool
+    discrepancy: str
+    reference_plan_hash: str
+    optimized_plan_hash: str
+    target_op: str
+    reference_body: str
+    optimized_body: str
+    reference_observed_bodies: _containers.RepeatedScalarFieldContainer[str]
+    optimized_observed_bodies: _containers.RepeatedScalarFieldContainer[str]
+    prompts: _containers.RepeatedCompositeFieldContainer[PromptEquivalence]
+    timing: EquivalenceTiming
+    def __init__(self, equivalent: _Optional[bool] = ..., discrepancy: _Optional[str] = ..., reference_plan_hash: _Optional[str] = ..., optimized_plan_hash: _Optional[str] = ..., target_op: _Optional[str] = ..., reference_body: _Optional[str] = ..., optimized_body: _Optional[str] = ..., reference_observed_bodies: _Optional[_Iterable[str]] = ..., optimized_observed_bodies: _Optional[_Iterable[str]] = ..., prompts: _Optional[_Iterable[_Union[PromptEquivalence, _Mapping]]] = ..., timing: _Optional[_Union[EquivalenceTiming, _Mapping]] = ...) -> None: ...
