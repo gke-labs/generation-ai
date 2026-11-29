@@ -21,21 +21,19 @@ from typing import Any, cast
 import torch
 
 from .. import variant
+from ..int4_moe_swiglu.gpu_triton import launch_int4_moe_swiglu
 from . import validate_int4_moe_args
 
 INT4_MOE_MAX_ROWS: int = 8
 
 _triton: Any = None
-_gate_up_kernel: Any = None
 _down_reduce_kernel: Any = None
 try:
     _triton = importlib.import_module("triton")
     _kernel_mod: Any = importlib.import_module(f"{__package__}._triton_kernel")
-    _gate_up_kernel = _kernel_mod.int4_moe_gate_up_swiglu_kernel
     _down_reduce_kernel = _kernel_mod.int4_moe_down_reduce_kernel
 except ImportError:
     _triton = None
-    _gate_up_kernel = None
     _down_reduce_kernel = None
 
 
@@ -45,7 +43,7 @@ def _applies(plan: Any, rows: int = 0, **_: Any) -> bool:
         plan["triton"]
         and rows <= INT4_MOE_MAX_ROWS
         and _triton is not None
-        and _gate_up_kernel is not None
+        and _down_reduce_kernel is not None
         and torch.cuda.is_available()
     )
 
@@ -85,15 +83,12 @@ def _launch_int4_moe(
 ) -> None:
     """Launches fused gate+up+SwiGLU followed by fused down projection and weighted reduction."""
     wrap_triton: Any = getattr(torch.library, "wrap_triton")
-    gate_up_kernel: Any = wrap_triton(_gate_up_kernel) if traced else _gate_up_kernel
     down_reduce_kernel: Any = wrap_triton(_down_reduce_kernel) if traced else _down_reduce_kernel
 
     pairs = M * top_k
     h = torch.empty((pairs, I), dtype=torch.float32, device=x2.device)
 
-    bn = 32
-    bk_pack_k = _largest_pow2_divisor(group_pack_k, 16)
-    gate_up_kernel[((I + bn - 1) // bn, pairs)](
+    launch_int4_moe_swiglu(
         x2,
         ids_flat,
         gate_qw,
@@ -103,18 +98,17 @@ def _launch_int4_moe(
         up_sc,
         up_qz,
         h,
+        M,
         E,
-        I,
         K,
-        n_groups_k,
+        I,
         top_k,
-        GROUP_PACK=group_pack_k,
-        BK_PACK=bk_pack_k,
-        BN=bn,
-        num_warps=4,
-        num_stages=2,
+        n_groups_k,
+        group_pack_k,
+        traced=traced,
     )
 
+    bn = 32
     bk_pack_i = _largest_pow2_divisor(group_pack_i, 16)
     down_reduce_kernel[((K + bn - 1) // bn, M)](
         h,
@@ -154,7 +148,7 @@ def _run_int4_moe(
     traced: bool = False,
 ) -> torch.Tensor:
     """Validates inputs and executes fused grouped INT4 MoE eagerly or through wrap_triton."""
-    if _gate_up_kernel is None or _down_reduce_kernel is None:
+    if _down_reduce_kernel is None:
         raise RuntimeError("Triton is not available")
     if not x.is_cuda:
         raise ValueError(f"gpu_triton requires CUDA tensors, got {x.device}")

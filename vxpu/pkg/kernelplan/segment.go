@@ -930,7 +930,7 @@ func readSegmentsFromArchive(files []*zip.File, manifestBytes, bindingBytes []by
 				}
 			}
 
-			if (op == "vxpu::int4_linear" || op == "vxpu::int4_moe") && len(model.GraphModule.Graph.TensorValues) > 0 {
+			if (op == "vxpu::int4_linear" || op == "vxpu::int4_moe" || op == "vxpu::int4_moe_swiglu") && len(model.GraphModule.Graph.TensorValues) > 0 {
 				inputShape := func(name string) ([]int, bool) {
 					for _, inp := range node.Inputs {
 						if inp.Name == name && inp.Arg.AsTensor != nil {
@@ -952,7 +952,7 @@ func readSegmentsFromArchive(files []*zip.File, manifestBytes, bindingBytes []by
 						if scShape, ok := inputShape("scales"); ok && len(scShape) == 2 {
 							cs.Shapes = fmt.Sprintf("%dx%d->%d", rows, kDim, scShape[1])
 						}
-					} else if op == "vxpu::int4_moe" {
+					} else if op == "vxpu::int4_moe" || op == "vxpu::int4_moe_swiglu" {
 						if scShape, ok := inputShape("gate_scales"); ok && len(scShape) == 3 {
 							if idsShape, ok := inputShape("topk_ids"); ok && len(idsShape) >= 1 {
 								cs.Shapes = fmt.Sprintf("%dx%d->%d e=%d k=%d", rows, kDim, scShape[2], scShape[0], idsShape[len(idsShape)-1])

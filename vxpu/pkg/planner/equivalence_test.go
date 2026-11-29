@@ -620,9 +620,9 @@ else:
 	return py, strings.TrimSpace(lines[len(lines)-1])
 }
 
-// exportMultiOpFixtureScript exports a single compact model containing both
-// vxpu::int4_linear and vxpu::int4_moe layers, reused across single-op isolation
-// and full-plan equivalence tests.
+// exportMultiOpFixtureScript exports a single compact model containing
+// vxpu::int4_linear, vxpu::int4_moe, and vxpu::int4_moe_swiglu layers, reused
+// across single-op isolation and full-plan equivalence tests.
 const exportMultiOpFixtureScript = `
 import json, os, sys
 import safetensors.torch
@@ -700,6 +700,12 @@ class MultiOpInt4Model(nn.Module):
                 m.up_qweight, m.up_scales, m.up_qzeros,
                 m.down_qweight, m.down_scales, m.down_qzeros,
             )
+            swiglu = torch.ops.vxpu.int4_moe_swiglu(
+                h, topk_i,
+                m.gate_qweight, m.gate_scales, m.gate_qzeros,
+                m.up_qweight, m.up_scales, m.up_qzeros,
+            )
+            h = h + 0.05 * (swiglu * topk_w.unsqueeze(-1)).sum(dim=-2)
         self.kv_state.index_copy_(1, cache_position, h)
         h = h + 0.01 * self.kv_state.mean(dim=1, keepdim=True)
         return self.lm_head(h)
@@ -897,6 +903,10 @@ func TestVerifyPlanEquivalence_GPU_Int4Linear(t *testing.T) {
 
 func TestVerifyPlanEquivalence_GPU_Int4MoE(t *testing.T) {
 	runRealGPUOpEquivalenceTest(t, "vxpu::int4_moe")
+}
+
+func TestVerifyPlanEquivalence_GPU_Int4MoESwiGLU(t *testing.T) {
+	runRealGPUOpEquivalenceTest(t, "vxpu::int4_moe_swiglu")
 }
 
 func TestVerifyPlanEquivalence_GPU_FullPlan(t *testing.T) {

@@ -446,6 +446,37 @@ class Qwen3MoeAdapterTest(unittest.TestCase):
             eng_tokens, _ = _engine_greedy(engine, engine.new_session(), prompt, 5)
             self.assertEqual(eng_tokens, eager_tokens)
 
+    def test_int4_dense_mlp_layer_dispatches_int4_moe_swiglu(self) -> None:
+        """Verifies INT4 dense MLP layers dispatch gate+up+SiLU through vxpu::int4_moe_swiglu."""
+        prompt = [4, 8, 15, 16, 23]
+        with tempfile.TemporaryDirectory() as tmp:
+            model_dir = tiny_qwen3_moe.write(
+                os.path.join(tmp, "model_int4_dense_mlp"),
+                dtype=torch.bfloat16,
+                quant_method="gptq",
+                checkpoint_format="gptq_v2",
+                mlp_only_layers=(0,),
+                seed=13,
+            )
+            art_dir = os.path.join(tmp, "artifact")
+            export_artifact(model_dir, art_dir, max_cache_len=64)
+
+            for graph_name in ("prefill.pt2", "decode.pt2"):
+                prog = torch.export.load(os.path.join(art_dir, graph_name))
+                sites = lower.call_sites(prog.module())
+                swiglu_sites = [rec for _, rec, _, _ in sites if rec.op == "vxpu::int4_moe_swiglu"]
+                moe_sites = [rec for _, rec, _, _ in sites if rec.op == "vxpu::int4_moe"]
+                self.assertEqual(len(swiglu_sites), 1, f"{graph_name}: expected 1 int4_moe_swiglu site")
+                self.assertEqual(len(moe_sites), tiny_qwen3_moe.NUM_LAYERS - 1, f"{graph_name}: expected remaining layers to use int4_moe")
+
+            eager = _load_eager(model_dir, max_cache_len=64, device="cpu")
+            eager_tokens, eager_logits = _eager_greedy(eager, prompt, 5, "cpu")
+            engine = Engine(art_dir, device="cpu")
+            eng_tokens, eng_logits = _engine_greedy(engine, engine.new_session(), prompt, 5)
+            self.assertEqual(eng_tokens, eager_tokens)
+            for got, want in zip(eng_logits, eager_logits):
+                torch.testing.assert_close(got, want, rtol=0.0, atol=0.0)
+
     def test_handles_leaves_fp8_to_transformers_and_rejects_invalid_quant(self) -> None:
         """Verifies FP8 qwen3_moe stays on the fp8 path and invalid INT4 configs fail clearly."""
         self.assertTrue(qwen3_moe.handles({"config": {"model_type": "qwen3_moe"}}))
