@@ -460,6 +460,29 @@
       "kind": "SITE_KIND_EXPERT_OP"
     },
     {
+      "op": "vxpu::gqa_attention",
+      "name": "gpu_triton",
+      "devices": [
+        "cuda"
+      ],
+      "numerics": "rounding",
+      "lowerable": true,
+      "kind": "SITE_KIND_ATTENTION",
+      "condition": {
+        "max_rows": 8
+      }
+    },
+    {
+      "op": "vxpu::gqa_attention",
+      "name": "reference",
+      "devices": [
+        "cpu",
+        "cuda"
+      ],
+      "numerics": "bit-identical",
+      "kind": "SITE_KIND_ATTENTION"
+    },
+    {
       "op": "vxpu::read",
       "name": "reference",
       "devices": [
