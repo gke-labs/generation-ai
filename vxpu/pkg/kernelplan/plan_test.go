@@ -1337,6 +1337,30 @@ func TestPlanHash_ComputesDeterministicIdentity(t *testing.T) {
 	if hPkg2 == hPkg1 {
 		t.Errorf("different segment package keys produced the same hash: %s", hPkg2)
 	}
+
+	// Setting Speculation must alter PlanHash, and different depths must hash differently.
+	withSpec2 := proto.Clone(plan).(*planpb.PlanFile)
+	withSpec2.Speculation = &planpb.SpeculationPlan{
+		Policy: planpb.SpeculationPolicy_SPECULATION_POLICY_FIXED,
+		Depth:  2,
+	}
+	hSpec2, err := PlanHash(withSpec2)
+	if err != nil {
+		t.Fatalf("PlanHash with speculation depth=2: %v", err)
+	}
+	if hSpec2 == h1 {
+		t.Errorf("adding speculation produced the same hash: %s", hSpec2)
+	}
+
+	withSpec3 := proto.Clone(withSpec2).(*planpb.PlanFile)
+	withSpec3.Speculation.Depth = 3
+	hSpec3, err := PlanHash(withSpec3)
+	if err != nil {
+		t.Fatalf("PlanHash with speculation depth=3: %v", err)
+	}
+	if hSpec3 == hSpec2 {
+		t.Errorf("different speculation depths produced the same hash: %s", hSpec3)
+	}
 }
 
 func TestEnsurePlanIdentity(t *testing.T) {
