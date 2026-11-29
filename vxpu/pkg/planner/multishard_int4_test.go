@@ -1,0 +1,588 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package planner
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/proto"
+
+	planpb "github.com/gke-labs/generation-ai/vxpu/pkg/api/plan/v1alpha1"
+	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/kernelplan"
+)
+
+func findPythonExecutable() string {
+	if py := os.Getenv("VXPU_PYTHON"); py != "" {
+		return py
+	}
+	if venv := os.Getenv("VIRTUAL_ENV"); venv != "" {
+		py := filepath.Join(venv, "bin", "python")
+		if _, err := os.Stat(py); err == nil {
+			return py
+		}
+	}
+	for _, candidate := range []string{
+		".venv/bin/python",
+		"../.venv/bin/python",
+		"../../.venv/bin/python",
+		"../../../.venv/bin/python",
+	} {
+		if abs, err := filepath.Abs(candidate); err == nil {
+			if _, err := os.Stat(abs); err == nil {
+				return abs
+			}
+		}
+	}
+	return "python3"
+}
+
+func pythonHasCUDA(pythonExe string) bool {
+	cmd := exec.Command(pythonExe, "-c", "import sys, torch; sys.exit(0 if torch.cuda.is_available() else 1)")
+	return cmd.Run() == nil
+}
+
+func reserveLoopbackPort(t *testing.T) int {
+	t.Helper()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserve loopback port: %v", err)
+	}
+	port := lis.Addr().(*net.TCPAddr).Port
+	if err := lis.Close(); err != nil {
+		t.Fatalf("close probe listener: %v", err)
+	}
+	return port
+}
+
+type exportedArtifactFiles struct {
+	dir           string
+	manifestBytes []byte
+	bindingBytes  []byte
+	prefillBytes  []byte
+	decodeBytes   []byte
+}
+
+type executorRunResult struct {
+	tokens         []int32
+	peakGPUBytes   int64
+	medianStepMs   float64
+	bytesHydrated  int64
+	observedBodies map[string][]string
+}
+
+func startExecutorServer(
+	t *testing.T,
+	ctx context.Context,
+	pythonExe string,
+	device string,
+	aotiDir string,
+	recordPath string,
+) (string, *bytes.Buffer, func()) {
+	t.Helper()
+	port := reserveLoopbackPort(t)
+	cmd := exec.CommandContext(
+		ctx,
+		pythonExe, "-m", "vxpu.server",
+		"--host", "127.0.0.1",
+		"--port", strconv.Itoa(port),
+		"--device", device,
+	)
+	var logs bytes.Buffer
+	cmd.Stdout = &logs
+	cmd.Stderr = &logs
+	env := append(os.Environ(), "PYTHONUNBUFFERED=1", "VXPU_RUN_RECORD="+recordPath)
+	if aotiDir != "" {
+		env = append(env, "VXPU_AOTI_CACHE_DIR="+aotiDir)
+	}
+	cmd.Env = env
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start vxpu.server: %v", err)
+	}
+	stop := func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		_ = cmd.Wait()
+	}
+	return fmt.Sprintf("127.0.0.1:%d", port), &logs, stop
+}
+
+func waitForTestExecutorReady(t *testing.T, ctx context.Context, client pb.ExecutorClient, addr string, logs *bytes.Buffer) {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		callCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		_, err := client.Describe(callCtx, &pb.DescribeRequest{})
+		cancel()
+		if err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("executor did not become ready at %s: %v; logs: %s", addr, err, logs.String())
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+}
+
+func waitForModelLoaded(t *testing.T, ctx context.Context, client pb.ExecutorClient, logs *bytes.Buffer) int64 {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Minute)
+	for {
+		st, err := client.GetLoad(ctx, &pb.GetLoadRequest{})
+		if err != nil {
+			t.Fatalf("GetLoad failed: %v; logs: %s", err, logs.String())
+		}
+		if st.GetState() == pb.LoadState_LOAD_STATE_READY {
+			return st.GetBytesRehydrated()
+		}
+		if st.GetState() == pb.LoadState_LOAD_STATE_FAILED {
+			t.Fatalf("executor load failed: %s; logs: %s", st.GetError(), logs.String())
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for LOAD_STATE_READY (last state=%v); logs: %s", st.GetState(), logs.String())
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+}
+
+func streamExecuteTokens(
+	t *testing.T,
+	ctx context.Context,
+	client pb.ExecutorClient,
+	sessionID string,
+	prompt []int32,
+	maxNewTokens int32,
+	logs *bytes.Buffer,
+) ([]int32, map[string][]string) {
+	t.Helper()
+	doSample := false
+	ignoreEOS := true
+	stream, err := client.Execute(ctx, &pb.ExecuteRequest{
+		Request: &pb.GenerateRequest{
+			SessionId:    sessionID,
+			InputIds:     prompt,
+			MaxNewTokens: &maxNewTokens,
+			DoSample:     &doSample,
+			IgnoreEos:    &ignoreEOS,
+		},
+		Telemetry: pb.Telemetry_TELEMETRY_SUMMARY,
+	})
+	if err != nil {
+		t.Fatalf("Execute failed: %v; logs: %s", err, logs.String())
+	}
+	var tokens []int32
+	observedSets := make(map[string]map[string]struct{})
+	for {
+		msg, err := stream.Recv()
+		if err == io.EOF {
+			return tokens, sortedObservedBodies(observedSets)
+		}
+		if err != nil {
+			t.Fatalf("Execute stream recv failed: %v; logs: %s", err, logs.String())
+		}
+		resp := msg.GetResponse()
+		if resp == nil {
+			continue
+		}
+		if resp.GetDone() {
+			if tel := msg.GetTelemetryJson(); tel != "" {
+				if err := mergeTelemetryObservedBodies(tel, observedSets); err != nil {
+					t.Fatalf("parse execute telemetry: %v", err)
+				}
+			}
+			continue
+		}
+		tokens = append(tokens, resp.GetTokenIds()...)
+	}
+}
+
+func readRunRecordStats(t *testing.T, recordPath string) (int64, float64) {
+	t.Helper()
+	if _, err := os.Stat(recordPath); err != nil {
+		return 0, 0
+	}
+	rec, err := kernelplan.ReadPlan(recordPath)
+	if err != nil {
+		t.Fatalf("read run record %s: %v", recordPath, err)
+	}
+	stats := rec.GetStats()
+	if stats == nil {
+		return 0, 0
+	}
+	var peakGPU int64
+	for _, peak := range stats.GetPerCardPeakMemory() {
+		if peak > peakGPU {
+			peakGPU = peak
+		}
+	}
+	return peakGPU, stats.GetMedianStepMs()
+}
+
+func runPlanThroughExecutor(
+	t *testing.T,
+	ctx context.Context,
+	pythonExe string,
+	device string,
+	aotiDir string,
+	art exportedArtifactFiles,
+	plan *planpb.PlanFile,
+	prompt []int32,
+	maxNewTokens int32,
+) executorRunResult {
+	t.Helper()
+	recordPath := filepath.Join(t.TempDir(), "run_record.pb")
+	addr, logs, stop := startExecutorServer(t, ctx, pythonExe, device, aotiDir, recordPath)
+	defer stop()
+
+	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("dial executor %s: %v", addr, err)
+	}
+	defer func() {
+		_ = conn.Close()
+	}()
+	client := pb.NewExecutorClient(conn)
+	waitForTestExecutorReady(t, ctx, client, addr, logs)
+
+	switches, err := buildLoadSwitches(plan, nil)
+	if err != nil {
+		t.Fatalf("build load switches: %v", err)
+	}
+	loadResp, err := client.LoadModel(ctx, &pb.LoadModelRequest{
+		ManifestJson: string(art.manifestBytes),
+		BindingJson:  string(art.bindingBytes),
+		PrefillGraph: art.prefillBytes,
+		DecodeGraph:  art.decodeBytes,
+		Plan:         switches,
+		PlanFile:     plan,
+	})
+	if err != nil {
+		t.Fatalf("LoadModel failed: %v; logs: %s", err, logs.String())
+	}
+	if !loadResp.GetSuccess() {
+		t.Fatalf("LoadModel returned success=false; logs: %s", logs.String())
+	}
+
+	hydrated := waitForModelLoaded(t, ctx, client, logs)
+	sess, err := client.NewSession(ctx, &pb.NewSessionRequest{})
+	if err != nil {
+		t.Fatalf("NewSession failed: %v; logs: %s", err, logs.String())
+	}
+	tokens, observed := streamExecuteTokens(t, ctx, client, sess.GetSessionId(), prompt, maxNewTokens, logs)
+	peakGPU, medianMs := readRunRecordStats(t, recordPath)
+	return executorRunResult{
+		tokens:         tokens,
+		peakGPUBytes:   peakGPU,
+		medianStepMs:   medianMs,
+		bytesHydrated:  hydrated,
+		observedBodies: observed,
+	}
+}
+
+func compileSpeedPackages(
+	t *testing.T,
+	ctx context.Context,
+	pythonExe string,
+	artDir string,
+	outDir string,
+	plan *planpb.PlanFile,
+	pkgs []*planpb.Package,
+	machineKind string,
+	device string,
+) {
+	t.Helper()
+	if len(pkgs) == 0 {
+		return
+	}
+	planPath := filepath.Join(t.TempDir(), "speed_plan.pb")
+	planBytes, err := kernelplan.Marshal(plan)
+	if err != nil {
+		t.Fatalf("marshal speed plan: %v", err)
+	}
+	if err := os.WriteFile(planPath, planBytes, 0o600); err != nil {
+		t.Fatalf("write speed plan: %v", err)
+	}
+
+	args := []string{
+		"-m", "vxpu.compile_package",
+		"--artifact", artDir,
+		"--plan", planPath,
+		"--out", outDir,
+		"--machine-kind", machineKind,
+		"--software-version", plan.GetTreeCommit(),
+		"--device", device,
+		"--parallel-builds", "1",
+	}
+	for _, pkg := range pkgs {
+		args = append(args, fmt.Sprintf("%s=%s", pkg.GetName(), pkg.GetKey()))
+	}
+	if out, err := exec.CommandContext(ctx, pythonExe, args...).CombinedOutput(); err != nil {
+		t.Fatalf("compile_package failed: %v; output: %s", err, string(out))
+	}
+}
+
+func exportMultiShardFixture(t *testing.T, ctx context.Context, pythonExe string, fixtureArgs []string) exportedArtifactFiles {
+	t.Helper()
+	td := t.TempDir()
+	ckptDir := filepath.Join(td, "ckpt")
+	artDir := filepath.Join(td, "artifact")
+
+	genArgs := append([]string{"-m", "vxpu.fixtures.tiny_qwen3_moe", ckptDir}, fixtureArgs...)
+	if out, err := exec.CommandContext(ctx, pythonExe, genArgs...).CombinedOutput(); err != nil {
+		t.Fatalf("generate multi-shard fixture failed: %v; output: %s", err, string(out))
+	}
+	if _, err := os.Stat(filepath.Join(ckptDir, "model.safetensors.index.json")); err != nil {
+		t.Fatalf("expected model.safetensors.index.json in %s: %v", ckptDir, err)
+	}
+	exportCmd := exec.CommandContext(ctx, pythonExe, "-m", "vxpu.export", ckptDir, "-o", artDir, "--max-cache-len", "64")
+	if out, err := exportCmd.CombinedOutput(); err != nil {
+		t.Fatalf("vxpu.export failed: %v; output: %s", err, string(out))
+	}
+	readArtifactFile := func(name string) []byte {
+		data, err := os.ReadFile(filepath.Join(artDir, name))
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		return data
+	}
+	return exportedArtifactFiles{
+		dir:           artDir,
+		manifestBytes: readArtifactFile("manifest.json"),
+		bindingBytes:  readArtifactFile("binding.json"),
+		prefillBytes:  readArtifactFile("prefill.pt2"),
+		decodeBytes:   readArtifactFile("decode.pt2"),
+	}
+}
+
+func clonePlainTorchPlan(t *testing.T, src *planpb.PlanFile) *planpb.PlanFile {
+	t.Helper()
+	out := proto.Clone(src).(*planpb.PlanFile)
+	out.PlanHash = ""
+	for _, seg := range out.Segments {
+		seg.Run = planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH
+		seg.PackageKey = ""
+	}
+	if err := kernelplan.EnsurePlanIdentity(out); err != nil {
+		t.Fatalf("EnsurePlanIdentity failed: %v", err)
+	}
+	return out
+}
+
+func assertSpeedPlanInt4Sites(t *testing.T, plan *planpb.PlanFile, device string) (int, int) {
+	t.Helper()
+	siteBody := make(map[string]string, len(plan.Sites))
+	for _, s := range plan.Sites {
+		if s != nil {
+			siteBody[s.GetId()] = s.GetBody()
+		}
+	}
+	var linearSites, moeSites int
+	for _, seg := range plan.Segments {
+		for _, cs := range seg.GetCallSites() {
+			body := siteBody[cs.GetNode()]
+			switch cs.GetOp() {
+			case "vxpu::int4_linear":
+				linearSites++
+				if device == "cuda" && body != "gpu_triton" {
+					t.Fatalf("speed plan selected body %q for vxpu::int4_linear site %s on CUDA, want gpu_triton", body, cs.GetNode())
+				}
+			case "vxpu::int4_moe":
+				moeSites++
+				if device == "cuda" && body != "gpu_triton" {
+					t.Fatalf("speed plan selected body %q for vxpu::int4_moe site %s on CUDA, want gpu_triton", body, cs.GetNode())
+				}
+			}
+		}
+	}
+	if linearSites == 0 || moeSites == 0 {
+		t.Fatalf("expected both vxpu::int4_linear and vxpu::int4_moe sites in speed plan, got linear=%d moe=%d", linearSites, moeSites)
+	}
+	return linearSites, moeSites
+}
+
+func emitPlansForMultiShardCase(
+	t *testing.T,
+	ctx context.Context,
+	pythonExe string,
+	art exportedArtifactFiles,
+	aotiDir string,
+	machineKind string,
+	device string,
+) (*planpb.PlanFile, *planpb.PlanFile, int, int) {
+	t.Helper()
+	const treeCommit = "test-multishard-int4"
+	refTable := &planpb.KernelTable{
+		Sites: []*planpb.SiteEntry{
+			{Op: "vxpu::int4_linear", Impl: "reference"},
+			{Op: "vxpu::int4_moe", Impl: "reference"},
+		},
+	}
+	passPlan, err := kernelplan.PlanArtifact(ctx, kernelplan.EmitOptions{
+		ManifestBytes: art.manifestBytes,
+		BindingBytes:  art.bindingBytes,
+		DecodeGraph:   art.decodeBytes,
+		TreeCommit:    treeCommit,
+		MachineKind:   machineKind,
+		Goal:          planpb.PlanGoal_PLAN_GOAL_PASS_THROUGH,
+		Table:         refTable,
+	})
+	if err != nil {
+		t.Fatalf("PlanArtifact(pass-through) failed: %v", err)
+	}
+	passPlan = clonePlainTorchPlan(t, passPlan)
+
+	speedPlan, err := kernelplan.PlanArtifact(ctx, kernelplan.EmitOptions{
+		ManifestBytes: art.manifestBytes,
+		BindingBytes:  art.bindingBytes,
+		DecodeGraph:   art.decodeBytes,
+		TreeCommit:    treeCommit,
+		MachineKind:   machineKind,
+		Goal:          planpb.PlanGoal_PLAN_GOAL_SPEED,
+	})
+	if err != nil {
+		t.Fatalf("PlanArtifact(speed) failed: %v", err)
+	}
+	linearSites, moeSites := assertSpeedPlanInt4Sites(t, speedPlan, device)
+
+	pkgs, err := kernelplan.RequiredPackages(speedPlan, speedPlan.Segments, machineKind)
+	if err != nil {
+		t.Fatalf("RequiredPackages failed: %v", err)
+	}
+	if device == "cuda" {
+		if len(pkgs) == 0 {
+			t.Fatal("expected non-empty compiled packages for CUDA --goal=speed plan")
+		}
+		compileSpeedPackages(t, ctx, pythonExe, art.dir, aotiDir, speedPlan, pkgs, machineKind, device)
+	} else {
+		// On CPU, run segments in plain torch so CI does not require a C++ AOTI toolchain.
+		speedPlan = clonePlainTorchPlan(t, speedPlan)
+	}
+	return passPlan, speedPlan, linearSites, moeSites
+}
+
+func runMultiShardInt4Case(
+	t *testing.T,
+	pythonExe string,
+	device string,
+	machineKind string,
+	caseName string,
+	fixtureArgs []string,
+) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
+	defer cancel()
+
+	art := exportMultiShardFixture(t, ctx, pythonExe, fixtureArgs)
+	artifact, err := ReadArtifact(art.manifestBytes, art.bindingBytes)
+	if err != nil {
+		t.Fatalf("ReadArtifact failed: %v", err)
+	}
+	if artifact.DenseBytes <= 0 {
+		t.Fatalf("expected positive DenseBytes from multi-shard artifact, got %d", artifact.DenseBytes)
+	}
+
+	aotiDir := filepath.Join(t.TempDir(), "aoti")
+	passPlan, speedPlan, linearSites, moeSites := emitPlansForMultiShardCase(t, ctx, pythonExe, art, aotiDir, machineKind, device)
+
+	prompt := []int32{3, 11, 27, 42}
+	const maxNewTokens = int32(6)
+	passRes := runPlanThroughExecutor(t, ctx, pythonExe, device, "", art, passPlan, prompt, maxNewTokens)
+	for _, op := range []string{"vxpu::int4_linear", "vxpu::int4_moe"} {
+		if got := passRes.observedBodies[op]; !reflect.DeepEqual(got, []string{"reference"}) {
+			t.Fatalf("reference run observed bodies %v for %s, want [reference]", got, op)
+		}
+	}
+	speedRes := runPlanThroughExecutor(t, ctx, pythonExe, device, aotiDir, art, speedPlan, prompt, maxNewTokens)
+
+	if int32(len(speedRes.tokens)) != maxNewTokens {
+		t.Fatalf("got %d tokens, want %d (tokens=%v)", len(speedRes.tokens), maxNewTokens, speedRes.tokens)
+	}
+	if !reflect.DeepEqual(passRes.tokens, speedRes.tokens) {
+		t.Fatalf("token mismatch between reference %v and --goal=speed %v", passRes.tokens, speedRes.tokens)
+	}
+
+	vramOverheadBytes := int64(0)
+	if speedRes.peakGPUBytes > 0 {
+		vramOverheadBytes = speedRes.peakGPUBytes - artifact.DenseBytes
+	}
+	t.Logf(
+		"device=%s case=%s sites(int4_linear=%d,int4_moe=%d) weight_bytes=%d hydrated_bytes=%d pass_peak_gpu_bytes=%d speed_peak_gpu_bytes=%d speed_vram_overhead_bytes=%d pass_ms=%.3f speed_ms=%.3f tokens=%v",
+		device, caseName, linearSites, moeSites, artifact.DenseBytes, speedRes.bytesHydrated,
+		passRes.peakGPUBytes, speedRes.peakGPUBytes, vramOverheadBytes,
+		passRes.medianStepMs, speedRes.medianStepMs, speedRes.tokens,
+	)
+
+	if device == "cuda" {
+		const l4VRAMBytes = int64(24) << 30
+		if speedRes.peakGPUBytes <= 0 {
+			t.Fatalf("expected positive peak GPU memory on CUDA, got %d", speedRes.peakGPUBytes)
+		}
+		if speedRes.peakGPUBytes >= l4VRAMBytes {
+			t.Fatalf("peak GPU memory %d exceeds 24 GB L4 budget", speedRes.peakGPUBytes)
+		}
+		if !strings.HasPrefix(machineKind, "gpu:") {
+			t.Fatalf("unexpected GPU machineKind %q", machineKind)
+		}
+	}
+}
+
+func TestMultiShardInt4PlanAndExecute(t *testing.T) {
+	pythonExe := findPythonExecutable()
+	checkCmd := exec.Command(pythonExe, "-c", "import torch, vxpu.export, vxpu.server, vxpu.fixtures.tiny_qwen3_moe")
+	if out, err := checkCmd.CombinedOutput(); err != nil {
+		if os.Getenv("VXPU_REQUIRE_MODEL_SOURCE") == "1" {
+			t.Fatalf("python with vxpu executor and fixture not available (%s): %v; output: %s", pythonExe, err, string(out))
+		}
+		t.Skipf("python with vxpu executor and fixture not available (%s): %v", pythonExe, err)
+	}
+
+	device := "cpu"
+	machineKind := "cpu:test:avx512"
+	if pythonHasCUDA(pythonExe) {
+		device = "cuda"
+		machineKind = "gpu:l4"
+	} else if os.Getenv("VXPU_REQUIRE_CUDA") == "1" {
+		t.Fatal("VXPU_REQUIRE_CUDA=1 is set but CUDA is not available")
+	}
+
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{name: "awq_multishard", args: []string{"awq", "--shards", "3"}},
+		{name: "gptq_sym_multishard", args: []string{"gptq", "--shards", "3", "--sym"}},
+		{name: "awq_prestacked_multishard", args: []string{"awq", "--shards", "3", "--prestacked"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			runMultiShardInt4Case(t, pythonExe, device, machineKind, tc.name, tc.args)
+		})
+	}
+}

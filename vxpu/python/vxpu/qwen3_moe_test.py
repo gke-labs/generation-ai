@@ -469,9 +469,173 @@ class Qwen3MoeAdapterTest(unittest.TestCase):
             qwen3_moe.config_from_dict({**base, "quantization_config": {"quant_method": "gptq", "desc_act": True}})
         with self.assertRaises(ValueError):
             qwen3_moe.config_from_dict({**base, "quantization_config": {"quant_method": "awq", "bits": 8}})
+        with self.assertRaises(ValueError):
+            qwen3_moe.config_from_dict({**base, "quantization_config": {"quant_method": "awq", "zero_point": False}})
+        with self.assertRaises(ValueError):
+            qwen3_moe.config_from_dict({**base, "quantization_config": {"quant_method": "awq", "version": "marlin"}})
+        with self.assertRaises(ValueError):
+            qwen3_moe.config_from_dict(
+                {**base, "quantization_config": {"quant_method": "gptq", "checkpoint_format": "marlin"}}
+            )
+        with self.assertRaises(ValueError):
+            qwen3_moe.config_from_dict({**base, "quantization_config": {"quant_method": "gptq", "group_size": -1}})
+        with self.assertRaises(ValueError):
+            qwen3_moe.config_from_dict({**base, "quantization_config": {"quant_method": "exl2"}})
+
+        parsed_sym = qwen3_moe.config_from_dict(
+            {**base, "quantization_config": {"quant_method": "gptq", "bits": 4, "group_size": 128, "sym": True}}
+        )
+        self.assertIsNotNone(parsed_sym.quant)
+        assert parsed_sym.quant is not None
+        self.assertTrue(parsed_sym.quant.sym)
+        self.assertEqual(parsed_sym.quant.checkpoint_format, "gptq")
+
+    def test_multishard_awq_gptq_and_prestacked_match_dequantized_reference(self) -> None:
+        """Verifies multi-shard AWQ, GPTQ sym=True, and pre-stacked 3D experts match dequantized reference weights."""
+        from . import manifest as vxpu_manifest
+
+        prompt = [3, 11, 27, 42]
+        cases: list[tuple[str, str, bool, bool, str]] = [
+            ("awq", "", False, False, "hf"),
+            ("gptq", "gptq", True, False, "hf"),
+            ("awq", "", False, True, "hf"),
+            ("gptq", "gptq", True, True, "canonical"),
+        ]
+        for quant_method, ckpt_fmt, sym, prestacked, style in cases:
+            with self.subTest(quant=quant_method, sym=sym, prestacked=prestacked, style=style):
+                with tempfile.TemporaryDirectory() as tmp:
+                    model_dir = tiny_qwen3_moe.write(
+                        os.path.join(tmp, "model"),
+                        dtype=torch.bfloat16,
+                        quant_method=quant_method,
+                        checkpoint_format=ckpt_fmt or "gptq",
+                        num_shards=3,
+                        sym=sym,
+                        prestacked_experts=prestacked,
+                        prestacked_style=style,
+                        seed=29,
+                    )
+                    self.assertTrue(os.path.isfile(os.path.join(model_dir, "model.safetensors.index.json")))
+                    mf = vxpu_manifest.build_manifest(model_dir)
+                    self.assertEqual(len(mf["files"]), 3)
+
+                    # Load quantized checkpoint shard by shard.
+                    loaded = qwen3_moe.load_checkpoint(model_dir, max_cache_len=32, device="cpu")
+                    # Build a dequantized dense reference model directly from the raw shards.
+                    with open(os.path.join(model_dir, "config.json"), encoding="utf-8") as f:
+                        raw_cfg = cast(dict[str, Any], json.load(f))
+                    dense_cfg_raw = {k: v for k, v in raw_cfg.items() if k != "quantization_config"}
+                    dense_cfg = qwen3_moe.config_from_dict(dense_cfg_raw)
+                    dense_model = qwen3_moe.Qwen3MoeForCausalLM(dense_cfg, max_cache_len=32, tensors={}).eval()
+                    load_file_fn: Any = getattr(safetensors.torch, "load_file")
+                    raw_state: dict[str, torch.Tensor] = {}
+                    for fname in sorted(os.listdir(model_dir)):
+                        if fname.endswith(".safetensors"):
+                            raw_state.update(cast(dict[str, torch.Tensor], load_file_fn(os.path.join(model_dir, fname))))
+                    dense_state: dict[str, torch.Tensor] = {}
+                    for name, tensor in raw_state.items():
+                        if name.endswith((".qweight", ".qzeros", ".scales", ".g_idx", "_qweight", "_qzeros", "_scales")):
+                            continue
+                        dense_state[name] = tensor
+                    for prefix_mod, mod in list(cast(Any, loaded.named_modules())):
+                        if isinstance(mod, qwen3_moe.Int4Linear):
+                            w_deq = qwen3_moe.unpack_int4(
+                                raw_state[f"{prefix_mod}.qweight"],
+                                raw_state[f"{prefix_mod}.scales"],
+                                raw_state[f"{prefix_mod}.qzeros"],
+                                quant_method,
+                                ckpt_fmt or "gptq",
+                            )
+                            w_loaded = qwen3_moe.unpack_int4(mod.qweight, mod.scales, mod.qzeros, "gptq", "gptq_v2")
+                            torch.testing.assert_close(w_loaded, w_deq, atol=0.0, rtol=0.0)
+                            dense_state[f"{prefix_mod}.weight"] = w_deq.transpose(0, 1).to(dense_cfg.dtype)
+                        elif isinstance(mod, qwen3_moe.Int4MoeExperts):
+                            gates: list[torch.Tensor] = []
+                            ups: list[torch.Tensor] = []
+                            downs: list[torch.Tensor] = []
+                            if prestacked:
+                                for proj, stem, out_list in (
+                                    ("gate_proj", "gate", gates),
+                                    ("up_proj", "up", ups),
+                                    ("down_proj", "down", downs),
+                                ):
+                                    k_base = f"{prefix_mod}.{proj}." if style == "hf" else f"{prefix_mod}.{stem}_"
+                                    w_deq = qwen3_moe.unpack_int4(
+                                        raw_state[f"{k_base}qweight"],
+                                        raw_state[f"{k_base}scales"],
+                                        raw_state[f"{k_base}qzeros"],
+                                        quant_method,
+                                        ckpt_fmt or "gptq",
+                                    )
+                                    w_loaded = qwen3_moe.unpack_int4(
+                                        getattr(mod, f"{stem}_qweight"),
+                                        getattr(mod, f"{stem}_scales"),
+                                        getattr(mod, f"{stem}_qzeros"),
+                                        "gptq",
+                                        "gptq_v2",
+                                    )
+                                    torch.testing.assert_close(w_loaded, w_deq, atol=0.0, rtol=0.0)
+                                    out_list.extend(list(w_deq.transpose(1, 2).to(dense_cfg.dtype).unbind(0)))
+                            else:
+                                for e in range(dense_cfg.num_experts):
+                                    for proj, stem, out_list in (
+                                        ("gate_proj", "gate", gates),
+                                        ("up_proj", "up", ups),
+                                        ("down_proj", "down", downs),
+                                    ):
+                                        ep = f"{prefix_mod}.{e}.{proj}"
+                                        w_deq = qwen3_moe.unpack_int4(
+                                            raw_state[f"{ep}.qweight"],
+                                            raw_state[f"{ep}.scales"],
+                                            raw_state[f"{ep}.qzeros"],
+                                            quant_method,
+                                            ckpt_fmt or "gptq",
+                                        )
+                                        w_loaded = qwen3_moe.unpack_int4(
+                                            getattr(mod, f"{stem}_qweight")[e],
+                                            getattr(mod, f"{stem}_scales")[e],
+                                            getattr(mod, f"{stem}_qzeros")[e],
+                                            "gptq",
+                                            "gptq_v2",
+                                        )
+                                        torch.testing.assert_close(w_loaded, w_deq, atol=0.0, rtol=0.0)
+                                        out_list.append(w_deq.transpose(0, 1).to(dense_cfg.dtype))
+                            dense_state[f"{prefix_mod}.gate_up_proj"] = torch.stack(
+                                [torch.cat((g, u), dim=0) for g, u in zip(gates, ups)], dim=0
+                            )
+                            dense_state[f"{prefix_mod}.down_proj"] = torch.stack(downs, dim=0)
+                    _ = dense_model.load_state_dict(dense_state, strict=False)
+
+                    loaded_tokens, loaded_logits = _eager_greedy(loaded, prompt, 4, "cpu")
+                    ref_tokens, ref_logits = _eager_greedy(dense_model, prompt, 4, "cpu")
+                    self.assertEqual(loaded_tokens, ref_tokens)
+                    # Quantized kernels accumulate in fp32 while dense reference rounds weights to bf16.
+                    torch.testing.assert_close(loaded_logits, ref_logits, atol=5e-2, rtol=5e-2)
+
+                    # Export weightlessly and verify Engine matches shard-by-shard loaded model.
+                    art_dir = os.path.join(tmp, "artifact")
+                    export_artifact(model_dir, art_dir, max_cache_len=32)
+                    engine = Engine(art_dir, device="cpu")
+                    eng_tokens, eng_logits = _engine_greedy(engine, engine.new_session(), prompt, 4)
+                    self.assertEqual(eng_tokens, loaded_tokens)
+                    for step_eng, step_loaded in zip(eng_logits, loaded_logits):
+                        torch.testing.assert_close(step_eng, step_loaded, atol=2e-2, rtol=2e-2)
+
+                    # Deleting one referenced shard must fail fast in both manifest and load_checkpoint.
+                    os.remove(os.path.join(model_dir, "model-00002-of-00003.safetensors"))
+                    with self.assertRaises(FileNotFoundError):
+                        vxpu_manifest.build_manifest(model_dir)
+                    with self.assertRaises(FileNotFoundError):
+                        qwen3_moe.load_checkpoint(model_dir, max_cache_len=32, device="cpu")
+
+                    # Non-string or unhashable weight_map entries must raise ValueError rather than TypeError.
+                    with open(os.path.join(model_dir, "model.safetensors.index.json"), "w", encoding="utf-8") as f:
+                        json.dump({"weight_map": {"model.norm.weight": ["bad-shard"]}}, f)
+                    with self.assertRaises(ValueError):
+                        vxpu_manifest.build_manifest(model_dir)
 
     def test_model_boundary_has_no_qwen3_references_in_core_modules(self) -> None:
-        """Verifies engine.py, ops.py, stepgraph.py, lower.py, and kernels/ stay Qwen3-free."""
+        """Verifies engine.py, ops.py, stepgraph.py, lower.py, kernels/, and Go planner stay Qwen3-free."""
         pkg_dir = os.path.dirname(os.path.abspath(__file__))
         core_files = [
             os.path.join(pkg_dir, "engine.py"),
@@ -484,9 +648,14 @@ class Qwen3MoeAdapterTest(unittest.TestCase):
             for fname in files:
                 if fname.endswith(".py"):
                     core_files.append(os.path.join(root, fname))
+        planner_dir = os.path.normpath(os.path.join(pkg_dir, "..", "..", "pkg", "planner"))
+        if os.path.isdir(planner_dir):
+            for fname in os.listdir(planner_dir):
+                if fname.endswith(".go") and not fname.endswith("_test.go"):
+                    core_files.append(os.path.join(planner_dir, fname))
 
         for path in core_files:
-            with open(path) as f:
+            with open(path, encoding="utf-8") as f:
                 text = f.read().lower()
             self.assertNotIn("qwen3", text, f"unexpected Qwen3 reference in {path}")
 
