@@ -361,6 +361,8 @@ Before a speed measurement or serving model is accepted, the workload must demon
 
 Future verification checks follow this same principle: standard serving requests drive the executor, and Go judges the verdict.
 
+**Plan and op-replacement equivalence verification.** To verify an optimized execution plan or a single custom-operator kernel replacement, Go builds a reference plan and an optimized plan for the same artifact and runs both through the standard `Executor` service on deterministic greedy prompts. The executor runs each plan without equivalence logic and returns only generated tokens, latency measurements, and telemetry facts. Go compares the outputs, checks plan identity and observed kernel bodies, and reports equivalence and speedup so the verdict stays executor-agnostic.
+
 ### Model loader and reconciliation
 
 The router is moving model loading out of request paths into Kubernetes-style reconciliation. A model may run under several physical plans at once, one per kind of machine it is loaded on. The loop therefore reconciles an **instance** (a model on an executor, with the plan for that machine) rather than a single model. The queue key, the desired state (`InstanceDesired`), and the status (`InstanceStatus`) are per instance.
