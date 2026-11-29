@@ -52,7 +52,7 @@ import torch
 
 from typing import NamedTuple
 
-from . import kernels, ops, plan_pb2, segment_runner, segments, vxpu_pb2  # noqa: F401  (registers vxpu::* before a graph that calls them is loaded)
+from . import kernels, ops, plan_pb2, segment_runner, segments, speculation, vxpu_pb2  # noqa: F401  (registers vxpu::* before a graph that calls them is loaded)
 from .localblobs import external_files_dir
 from .plan import ConfigError, Plan, env_text
 from .plan import record as plan_record
@@ -497,6 +497,7 @@ class Engine:
         # The physical plan: every choice about how this engine runs the
         # artifact, made here once and reported by explain() (plan.py).
         self.plan = Plan(device, external_dir=external_dir, given=merged_given, plan_file=plan)
+        speculation.check_plan_compatibility(self._plan_file, self.plan)
         if self._plan_file is not None and self._plan_file.segments:
             segments.check_plan(self._plan_file, self.device, self.plan["aoti_cache_dir"])
         self.step_plan_file = step_plan_file or self.plan["step_plan_file"]
@@ -517,6 +518,9 @@ class Engine:
             print(f"[vxpu] local weight tier: {summary['local']} of {summary['files']} files on local disk", flush=True)
         with open(os.path.join(artifact_dir, "binding.json")) as f:
             self.binding = json.load(f)
+        self._speculation = speculation.resolve_speculation(
+            self._plan_file, self.artifact_dir, self.binding
+        )
         if cas_dir:
             os.makedirs(cas_dir, exist_ok=True)
 
@@ -582,6 +586,8 @@ class Engine:
         self.sessions = {}
         self._next_id = 0
         self._lock = threading.Lock()
+        self._draft = None
+        self._verify = None
         self._decode_split = None
         self._dataflow_graph = None
         self._resident = None  # set when the split decode keeps one bound state
@@ -1018,7 +1024,21 @@ class Engine:
         shared = share_state(self._prefill, self._decode,
                              self.binding["state"])
         assert shared > 0, "prefill/decode share no cache state"
-        self._bind(scratch)  # aliases -> the canonical tensors, both graphs
+        if self._speculation is not None:
+            spec = self._speculation.spec
+            self._draft = load_program(
+                os.path.join(self.artifact_dir, spec.draft_program),
+                tensors, self.device).module()
+            self._verify = load_program(
+                os.path.join(self.artifact_dir, spec.verify_program),
+                tensors, self.device).module()
+            verify_shared = share_state(
+                self._prefill, self._verify, self.binding["state"])
+            assert verify_shared > 0, "prefill/verify share no cache state"
+            draft_shared = share_state(
+                self._prefill, self._draft, self.binding["state"])
+            assert draft_shared > 0, "prefill/draft share no cache state"
+        self._bind(scratch)  # aliases -> the canonical tensors, all graphs
         self._decode_run = self._decode
         self._prefill_run = self._prefill
         if self._plan_file is not None and self._plan_file.segments:
@@ -1268,12 +1288,17 @@ class Engine:
         state = {**state, **{alias: state[canonical]
                              for alias, canonical in self.aliases.items()
                              if canonical in state}}
-        for module in (self._prefill, self._decode):
+        modules = [m for m in (self._prefill, self._decode, self._draft, self._verify)
+                   if m is not None]
+        for module in modules:
             for fqn, tensor in state.items():
                 parent, name = (fqn.rsplit(".", 1) if "." in fqn
                                 else ("", fqn))
-                target = (module.get_submodule(parent) if parent
-                          else module)
+                try:
+                    target = (module.get_submodule(parent) if parent
+                              else module)
+                except AttributeError:
+                    continue
                 if name in target._buffers:
                     target._buffers[name] = tensor
                 elif isinstance(target.__dict__.get(name), torch.Tensor):
@@ -1454,6 +1479,9 @@ class Engine:
         step_times: list[float],
         phase_k_start: int = 0,
         execution_record: segment_runner.ExecutionRecord | None = None,
+        *,
+        tokens_a_stream_a_step: float | None = None,
+        accepted_drafts_a_step: float | None = None,
     ) -> None:
         """Fills and writes the plan execution record describing the last generate call.
 
@@ -1467,7 +1495,11 @@ class Engine:
         median_step = (
             float(statistics.median(step_times)) if step_times else None
         )
-        tokens_a_step = 1.0 if step_times else None
+        tokens_a_step = (
+            tokens_a_stream_a_step
+            if tokens_a_stream_a_step is not None
+            else (1.0 if step_times else None)
+        )
         knobs = plan.effective_knobs()
 
         peaks = None
@@ -1504,6 +1536,7 @@ class Engine:
             knobs=knobs,
             median_step_ms=median_step,
             tokens_a_stream_a_step=tokens_a_step,
+            accepted_drafts_a_step=accepted_drafts_a_step,
             checks=self.checks,
             per_card_peak_memory=peaks,
             per_class_device_times=device_times,
@@ -1631,6 +1664,7 @@ class Engine:
         # part of the cache.
         token_ids = []
         step_times = []
+        decode_steps = 0
         finish_reason = "length"
         if logits_sink is not None:
             logits_sink(0, logits[0, -1])
@@ -1651,9 +1685,15 @@ class Engine:
                 local_host_sites=self._decode_split.local_host_sites(self.external.remote_nodes),
             )
             self._decode_split.set_execution_record(execution_record)
+        spec_cfg = (
+            self._speculation
+            if self._speculation is not None and not sampler.do_sample
+            else None
+        )
+        eos_set = None if ignore_eos else frozenset(eos_ids)
         loop_started = time.perf_counter()
         try:
-            for step in range(max_tokens_to_generate):
+            while len(token_ids) < max_tokens_to_generate:
                 token_ids.append(next_id)
                 yield {"token_ids": [next_id], "done": False}
                 if not ignore_eos and next_id in eos_ids:
@@ -1661,20 +1701,64 @@ class Engine:
                     break
                 if len(cached) >= self.max_cache_len:
                     break
+                remaining = max_tokens_to_generate - len(token_ids)
+                if spec_cfg is not None and remaining == 0:
+                    break
+                pos = len(cached)
                 step_started = time.perf_counter() if record_steps else 0.0
-                logits = self._decode_run(
-                    input_ids=torch.tensor([[next_id]], device=self.device),
-                    cache_position=torch.tensor([len(cached)],
-                                                device=self.device))
-                cached.append(next_id)
-                if logits_sink is not None:
-                    logits_sink(step + 1, logits[0, -1])
-                next_id = sampler.pick(logits[0, -1], cached)
+                # Fall back to single-token decode when speculation is off, when
+                # only one token remains, or when verify would pass max_cache_len.
+                if (
+                    spec_cfg is not None
+                    and remaining > 1
+                    and pos + spec_cfg.spec.step_span <= self.max_cache_len
+                ):
+                    assert self._draft is not None and self._verify is not None
+                    accepted_drafts, verified_next = speculation.step_fixed(
+                        spec_cfg,
+                        self._draft,
+                        self._verify,
+                        next_id,
+                        pos,
+                        cached,
+                        sampler,
+                        self.device,
+                        logits_sink=logits_sink,
+                        logits_start_pos=len(token_ids),
+                        max_emit=remaining,
+                        eos_ids=eos_set,
+                    )
+                    cached.append(next_id)
+                    next_id = verified_next
+                else:
+                    logits = self._decode_run(
+                        input_ids=torch.tensor([[next_id]], device=self.device),
+                        cache_position=torch.tensor([pos], device=self.device))
+                    cached.append(next_id)
+                    if logits_sink is not None:
+                        logits_sink(len(token_ids), logits[0, -1])
+                    next_id = sampler.pick(logits[0, -1], cached)
+                    accepted_drafts = []
+                decode_steps += 1
                 if record_steps:
                     step_ms = (time.perf_counter() - step_started) * 1e3
                     step_times.append(step_ms)
                     if recorder is not None:
                         recorder.step_ms.append(step_ms)
+                stopped = False
+                for accepted_id in accepted_drafts:
+                    token_ids.append(accepted_id)
+                    yield {"token_ids": [accepted_id], "done": False}
+                    if not ignore_eos and accepted_id in eos_ids:
+                        finish_reason = "eos"
+                        stopped = True
+                        break
+                    cached.append(accepted_id)
+                    if len(token_ids) >= max_tokens_to_generate:
+                        stopped = True
+                        break
+                if stopped:
+                    break
         finally:
             if execution_record is not None and isinstance(self._decode_split, segment_runner.SegmentRunner):
                 self._decode_split.set_execution_record(None)
@@ -1687,6 +1771,7 @@ class Engine:
             "prompt_tokens": total_len,
             "prefilled_tokens": total_len - start,
             "generated": len(token_ids),
+            "decode_steps": decode_steps,
             "prefill_ms": round(prefill_s * 1e3),
             "ms_per_token": round(
                 loop_s / max(len(token_ids), 1) * 1e3, 1),
@@ -1694,11 +1779,20 @@ class Engine:
         if recorder is not None:
             done["telemetry"] = recorder.result(plan_record(self.explain()))
         if self.run_record_file:
+            tokens_per_step: float | None = None
+            accepted_drafts_per_step: float | None = None
+            if spec_cfg is not None and decode_steps > 0:
+                # Token 0 comes from prefill; count only tokens produced by decode steps.
+                decode_tokens = max(len(token_ids) - 1, 0)
+                tokens_per_step = decode_tokens / decode_steps
+                accepted_drafts_per_step = max(decode_tokens - decode_steps, 0) / decode_steps
             self.write_run_record(
                 token_ids,
                 step_times,
                 phase_k_start=phase_k_start,
                 execution_record=execution_record,
+                tokens_a_stream_a_step=tokens_per_step,
+                accepted_drafts_a_step=accepted_drafts_per_step,
             )
         if self.step_plan_out_file:
             self.write_step_plan(phase_k_start=phase_k_start)

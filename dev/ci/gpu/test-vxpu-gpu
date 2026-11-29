@@ -371,5 +371,19 @@ rm -f /tmp/plan_emit_tiny_deepseek_gpu_test.out
 # Print the 4-step INT4 MoE Hero Journey report on the runner's GPU card.
 python -m vxpu.hero_int4_moe --tiny --vxpu-bin "${BUILD_BIN_DIR}/vxpu"
 
+# Run fixed-depth speculative decoding exactness check on the runner's GPU card.
+# In this job a skip or failure is fatal.
+if ! python -u -m unittest -v vxpu.speculation_test.SpeculationEngineCUDATest > /tmp/speculation_gpu_test.out 2>&1; then
+  cat /tmp/speculation_gpu_test.out
+  echo "Error: SpeculationEngineCUDATest on GPU did not pass" >&2
+  exit 1
+fi
+cat /tmp/speculation_gpu_test.out
+if grep -q "skipped" /tmp/speculation_gpu_test.out || ! grep -q "OK" /tmp/speculation_gpu_test.out; then
+  echo "Error: SpeculationEngineCUDATest on GPU skipped or did not pass" >&2
+  exit 1
+fi
+rm -f /tmp/speculation_gpu_test.out
+
 # Print the read op's kernel-check line on the runner's GPU card.
 python -m vxpu.kernel_tools.check vxpu::read gpu_triton --shapes 268435456 --device cuda

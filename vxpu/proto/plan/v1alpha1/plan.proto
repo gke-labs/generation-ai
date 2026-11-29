@@ -287,6 +287,32 @@ enum PlanGoal {
   PLAN_GOAL_SPEED = 1;
 }
 
+// SpeculationPolicy names how the executor drafts tokens during decode.
+enum SpeculationPolicy {
+  // SPECULATION_POLICY_UNSPECIFIED disables speculative decoding. The executor
+  // runs single-token decode without loading or invoking the drafter or verify
+  // programs.
+  SPECULATION_POLICY_UNSPECIFIED = 0;
+
+  // SPECULATION_POLICY_FIXED drafts a fixed number of tokens per decode step
+  // (given by SpeculationPlan.depth) and verifies them in one multi-row step.
+  SPECULATION_POLICY_FIXED = 1;
+}
+
+// SpeculationPlan instructs the executor whether and how to run speculative
+// decoding. The planner sets this message when speculative decoding is enabled;
+// leaving it unset or leaving policy unspecified disables speculative decoding.
+message SpeculationPlan {
+  // Policy selects the speculative decoding policy that the executor runs.
+  SpeculationPolicy policy = 1;
+
+  // Depth is the fixed number of draft tokens proposed per decode step when
+  // Policy is SPECULATION_POLICY_FIXED. The executor validates Depth against
+  // the artifact's exported drafter block size and verify step_tokens, and
+  // refuses the plan if Depth is out of range or the artifact lacks a drafter.
+  int32 depth = 2;
+}
+
 // PlanFile is the physical execution plan emitted for an artifact, and the
 // record of a run when its measurement fields are filled in. In database terms,
 // an unexecuted plan is the EXPLAIN output: what the planner decided to do.
@@ -312,13 +338,18 @@ message PlanFile {
   PlanGoal goal = 7;
   // PlanHash is the plan's content identity, computed once in Go.
   // It covers what the planner decided for this artifact and machine:
-  // artifact_md5, goal, sites (excluding each site's stats), knobs, and
-  // segments. It excludes build provenance (tree_commit), execution
-  // measurements (stats on PlanFile and on each PlanSite), and any existing
-  // plan_hash. It travels with the plan so the executor reports it back and
-  // the router compares it without re-hashing non-canonical protobuf
+  // artifact_md5, goal, sites (excluding each site's stats), knobs,
+  // segments, and speculation. It excludes build provenance (tree_commit),
+  // execution measurements (stats on PlanFile and on each PlanSite), and any
+  // existing plan_hash. It travels with the plan so the executor reports it
+  // back and the router compares it without re-hashing non-canonical protobuf
   // serialization across languages.
   string plan_hash = 10;
+  // Speculation instructs the executor whether and how to run speculative
+  // decoding during decode. When unset or when policy is
+  // SPECULATION_POLICY_UNSPECIFIED, the executor runs single-token decode.
+  // Speculation is part of the plan's identity in PlanHash.
+  SpeculationPlan speculation = 11;
 }
 
 // PlanExecutionStats records execution measurements and facts known only to the

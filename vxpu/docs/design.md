@@ -593,7 +593,13 @@ The artifact records what it can do as facts in `binding.json`:
 
 When a prompt or a follow-up turn has fewer than `min_prefill_len` new tokens, the engine runs the one-token decode program (`decode.pt2`) once per token in sequence instead of calling `prefill.pt2`. Stepping the one-token decode program produces the same cache state and logits as prefill, so today's engine serves inputs of any length on a drafter artifact.
 
-These entries are facts only. The artifact states what the exported programs support. The planner decides which draft depth a run uses in a later step, and the exporter chooses no default depth. Exporting requires `--draft` explicitly so default exports of checkpoints that have a drafter keep only `prefill.pt2` and `decode.pt2`. Exporting without `--draft` omits `draft.pt2` and `verify.pt2` as well as the `draft` and `step_tokens` keys in `binding.json`, keeping the same content and producing identical tokens.
+These entries are facts only. The artifact states what the exported programs support. The exporter chooses no default depth, and exporting requires `--draft` explicitly so default exports of checkpoints that have a drafter keep only `prefill.pt2` and `decode.pt2`. Exporting without `--draft` omits `draft.pt2` and `verify.pt2` as well as the `draft` and `step_tokens` keys in `binding.json`, keeping the same content and producing identical tokens.
+
+### Fixed-depth speculative execution
+
+`PlanFile.speculation` instructs the executor whether and how to run speculative decoding during decode. When `speculation` is unset or unspecified, the executor runs single-token decode unchanged.
+
+When the plan asks for fixed-depth speculation, the executor validates the requested depth against the artifact's exported bounds and refuses unsupported plans at load time. On each decode step, the executor drafts the planned number of tokens and verifies them in one multi-row pass. It accepts only the matching prefix plus one verified token and advances KV positions by the accepted count. The executor never chooses a speculation policy or depth on its own, because policy selection belongs in the Go planner.
 
 ## 2. Models by name, and executors
 

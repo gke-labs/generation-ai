@@ -193,7 +193,7 @@ func ReadPlan(path string) (*planpb.PlanFile, error) {
 
 // PlanHash computes the SHA-256 digest representing the plan's identity in Go.
 // It covers what the planner decided for this artifact and machine:
-// artifact_md5, sites (excluding each site's execution measurements), knobs, and segments.
+// artifact_md5, goal, sites (excluding each site's execution measurements), knobs, segments, and speculation.
 // It excludes build provenance (tree_commit), execution measurements
 // (PlanFile.stats, each PlanSite's stats/executed_bodies/measured, and each Segment.total_measured_time_us),
 // and any existing plan_hash.

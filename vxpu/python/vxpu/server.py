@@ -37,7 +37,7 @@ from concurrent import futures
 import grpc
 import torch
 
-from . import mtls, physplan, plan_pb2, segments, vxpu_pb2, vxpu_pb2_grpc
+from . import mtls, physplan, plan_pb2, segments, speculation, vxpu_pb2, vxpu_pb2_grpc
 from .engine import Engine, SamplingParams
 from .plan import ConfigError, Plan, probe_hardware
 
@@ -160,6 +160,13 @@ class ExecutorServicer(vxpu_pb2_grpc.ExecutorServicer):
             plan_file = plan_pb2.PlanFile()
             plan_file.CopyFrom(request.plan_file)
             plan_hash = plan_file.plan_hash
+            # the files are the artifact's alone; the engine is the artifact under its plan
+            artifact_digest = hashlib.sha256(
+                request.manifest_json.encode()
+                + request.binding_json.encode()
+                + request.prefill_graph
+                + request.decode_graph).hexdigest()
+            artifact_dir = os.path.join(self.work_dir, artifact_digest[:16])
             try:  # a plan this executor refuses fails the call, not the load behind it
                 merged_given = dict(plan_given)
                 for k, v in physplan.apply_env(plan_file).items():
@@ -169,8 +176,21 @@ class ExecutorServicer(vxpu_pb2_grpc.ExecutorServicer):
                         )
                     merged_given[k] = v
                 plan_cfg = Plan(self.device, given=merged_given, plan_file=plan_file)
+                speculation.check_plan_compatibility(plan_file, plan_cfg)
                 if plan_file.segments:
                     segments.check_plan(plan_file, self.device, plan_cfg["aoti_cache_dir"])
+                if speculation.validate_plan(plan_file) > 0:
+                    try:
+                        binding = (
+                            json.loads(request.binding_json)
+                            if request.binding_json
+                            else {}
+                        )
+                    except json.JSONDecodeError as e:
+                        raise ValueError(f"invalid binding_json: {e}") from e
+                    if not isinstance(binding, dict):
+                        raise ValueError("binding_json must be a JSON object")
+                    speculation.resolve_speculation(plan_file, artifact_dir, binding)
             except ValueError as e:  # ConfigError, and the plain ValueErrors of a switch's or plan's own checks
                 context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
                 context.set_details(f"plan refused: {e}")
@@ -179,12 +199,6 @@ class ExecutorServicer(vxpu_pb2_grpc.ExecutorServicer):
                 context.set_code(grpc.StatusCode.FAILED_PRECONDITION)
                 context.set_details(str(e))
                 return vxpu_pb2.LoadModelResponse(success=False)
-            # the files are the artifact's alone; the engine is the artifact under its plan
-            artifact_digest = hashlib.sha256(
-                request.manifest_json.encode()
-                + request.binding_json.encode()
-                + request.prefill_graph
-                + request.decode_graph).hexdigest()
             plan_bytes = plan_file.SerializeToString()
             digest = hashlib.sha256(
                 (artifact_digest + json.dumps(plan_given, sort_keys=True) + "\0" + plan_hash).encode()
@@ -209,7 +223,6 @@ class ExecutorServicer(vxpu_pb2_grpc.ExecutorServicer):
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
 
-                artifact_dir = os.path.join(self.work_dir, artifact_digest[:16])
                 os.makedirs(artifact_dir, exist_ok=True)
                 for name, data in (
                         ("manifest.json", request.manifest_json.encode()),
