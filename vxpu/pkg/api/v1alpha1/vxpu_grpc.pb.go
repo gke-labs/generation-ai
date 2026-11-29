@@ -1081,7 +1081,8 @@ var Executor_ServiceDesc = grpc.ServiceDesc{
 }
 
 const (
-	Compiler_Compile_FullMethodName = "/vxpu.Compiler/Compile"
+	Compiler_Compile_FullMethodName       = "/vxpu.Compiler/Compile"
+	Compiler_CompileBodies_FullMethodName = "/vxpu.Compiler/CompileBodies"
 )
 
 // CompilerClient is the client API for Compiler service.
@@ -1094,6 +1095,9 @@ const (
 type CompilerClient interface {
 	// Compile builds the requested packages for an artifact under a plan and reports what was built and what failed.
 	Compile(ctx context.Context, in *CompileRequest, opts ...grpc.CallOption) (*CompileResponse, error)
+	// CompileBodies builds each requested operator body in isolation on the target device
+	// and reports one BodyCompileOutcome per requested target.
+	CompileBodies(ctx context.Context, in *CompileBodiesRequest, opts ...grpc.CallOption) (*CompileBodiesResponse, error)
 }
 
 type compilerClient struct {
@@ -1114,6 +1118,16 @@ func (c *compilerClient) Compile(ctx context.Context, in *CompileRequest, opts .
 	return out, nil
 }
 
+func (c *compilerClient) CompileBodies(ctx context.Context, in *CompileBodiesRequest, opts ...grpc.CallOption) (*CompileBodiesResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(CompileBodiesResponse)
+	err := c.cc.Invoke(ctx, Compiler_CompileBodies_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // CompilerServer is the server API for Compiler service.
 // All implementations must embed UnimplementedCompilerServer
 // for forward compatibility.
@@ -1124,6 +1138,9 @@ func (c *compilerClient) Compile(ctx context.Context, in *CompileRequest, opts .
 type CompilerServer interface {
 	// Compile builds the requested packages for an artifact under a plan and reports what was built and what failed.
 	Compile(context.Context, *CompileRequest) (*CompileResponse, error)
+	// CompileBodies builds each requested operator body in isolation on the target device
+	// and reports one BodyCompileOutcome per requested target.
+	CompileBodies(context.Context, *CompileBodiesRequest) (*CompileBodiesResponse, error)
 	mustEmbedUnimplementedCompilerServer()
 }
 
@@ -1136,6 +1153,9 @@ type UnimplementedCompilerServer struct{}
 
 func (UnimplementedCompilerServer) Compile(context.Context, *CompileRequest) (*CompileResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Compile not implemented")
+}
+func (UnimplementedCompilerServer) CompileBodies(context.Context, *CompileBodiesRequest) (*CompileBodiesResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method CompileBodies not implemented")
 }
 func (UnimplementedCompilerServer) mustEmbedUnimplementedCompilerServer() {}
 func (UnimplementedCompilerServer) testEmbeddedByValue()                  {}
@@ -1176,6 +1196,24 @@ func _Compiler_Compile_Handler(srv interface{}, ctx context.Context, dec func(in
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Compiler_CompileBodies_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CompileBodiesRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CompilerServer).CompileBodies(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Compiler_CompileBodies_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CompilerServer).CompileBodies(ctx, req.(*CompileBodiesRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // Compiler_ServiceDesc is the grpc.ServiceDesc for Compiler service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -1186,6 +1224,10 @@ var Compiler_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Compile",
 			Handler:    _Compiler_Compile_Handler,
+		},
+		{
+			MethodName: "CompileBodies",
+			Handler:    _Compiler_CompileBodies_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

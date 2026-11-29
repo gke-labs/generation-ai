@@ -126,6 +126,9 @@ service Executor {
 service Compiler {
   // Compile builds the requested packages for an artifact under a plan and reports what was built and what failed.
   rpc Compile(CompileRequest) returns (CompileResponse) {}
+  // CompileBodies builds each requested operator body in isolation on the target device
+  // and reports one BodyCompileOutcome per requested target.
+  rpc CompileBodies(CompileBodiesRequest) returns (CompileBodiesResponse) {}
 }
 
 message LoadModelRequest {
@@ -480,6 +483,41 @@ message CompileRequest {
 message CompileResponse {
   // Report records which packages were compiled successfully and which failed.
   plan.v1alpha1.PackageReport report = 1;
+}
+
+// BodyCompileTarget identifies one operator implementation body to compile in isolation
+// using the tensor shapes and dtypes at a specific call site in the artifact's decode graph.
+message BodyCompileTarget {
+  // Op is the canonical vxpu operator name (for example "vxpu::fp8_linear"). Required.
+  string op = 1;
+  // Body names the operator implementation body to compile (for example "reference" or "gpu-fp8-gemv"). Required.
+  string body = 2;
+  // Node is the graph node name of a call site invoking op in decode.pt2, supplying its concrete shapes and dtypes. Required.
+  string node = 3;
+}
+
+// CompileBodiesRequest requests isolated compilation of specific operator bodies
+// so the coordinator can determine which body fails to compile on a machine kind
+// and software version.
+message CompileBodiesRequest {
+  // Artifact is the reference to the exported model artifact in the store (for example "repository:tag"). Required.
+  string artifact = 1;
+  // Plan supplies the execution plan knobs used when tracing and compiling each body. Required.
+  plan.v1alpha1.PlanFile plan = 2;
+  // MachineKind is the target hardware platform (for example "cpu:amd epyc 9b14:avx512" or "gpu:nvidia l4"). Required.
+  string machine_kind = 3;
+  // SoftwareVersion is the compiler and executor release identifier. Required.
+  string software_version = 4;
+  // Device is the accelerator device to compile on (for example "cpu" or "cuda:0"). Required.
+  string device = 5;
+  // Targets lists the distinct operator bodies to compile in isolation. Required.
+  repeated BodyCompileTarget targets = 6;
+}
+
+// CompileBodiesResponse reports the observed compile outcome for each requested body.
+message CompileBodiesResponse {
+  // Outcomes holds one BodyCompileOutcome per requested target in request order.
+  repeated plan.v1alpha1.BodyCompileOutcome outcomes = 1;
 }
 
 // InstancePhase reports the reconciler's lifecycle phase for one physical model instance.
