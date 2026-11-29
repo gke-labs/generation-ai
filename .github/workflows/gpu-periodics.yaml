@@ -1,0 +1,99 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: GPU Periodics
+
+on:
+  schedule:
+    - cron: '0 7 * * *'
+  workflow_dispatch:
+    inputs:
+      model:
+        description: 'Hugging Face 4-bit AWQ/GPTQ model repo id'
+        required: false
+        default: 'Qwen/Qwen3-30B-A3B-GPTQ-Int4'
+        type: string
+      draft_model:
+        description: 'Optional separate draft model repo id for speculative decoding (e.g. Qwen/Qwen3-0.6B)'
+        required: false
+        default: ''
+        type: string
+      baseline_tokens:
+        description: 'Greedy decode tokens for baseline pass-through run'
+        required: false
+        default: '16'
+        type: string
+      optimized_tokens:
+        description: 'Greedy decode tokens for timed --goal=speed run'
+        required: false
+        default: '64'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  bench-qwen3-30b-l4:
+    runs-on: vxpu-gpu-l4
+    timeout-minutes: 90
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Restore build and tool cache
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # ratchet:actions/cache/restore@v6.1.0
+        with:
+          path: |
+            .cache/uv
+            .cache/python
+            .cache/bin
+            .cache/go
+          key: vxpu-gpu-bench-${{ runner.os }}-${{ hashFiles('vxpu/images/executor/Dockerfile', 'vxpu/python/pyproject.toml', 'vxpu/go.mod') }}
+          restore-keys: |
+            vxpu-gpu-bench-${{ runner.os }}-
+
+      - name: Run L4 Qwen3-30B-A3B benchmark
+        env:
+          BENCH_MODEL: ${{ inputs.model || 'Qwen/Qwen3-30B-A3B-GPTQ-Int4' }}
+          BENCH_DRAFT_MODEL: ${{ inputs.draft_model }}
+          BENCH_BASELINE_TOKENS: ${{ inputs.baseline_tokens || '16' }}
+          BENCH_OPTIMIZED_TOKENS: ${{ inputs.optimized_tokens || '64' }}
+          BENCH_OUTPUT_DIR: /tmp/bench-artifacts
+        run: ./dev/ci/gpu/bench-qwen3-30b-l4
+
+      - name: Save build and tool cache
+        if: always() && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # ratchet:actions/cache/save@v6.1.0
+        with:
+          path: |
+            .cache/uv
+            .cache/python
+            .cache/bin
+            .cache/go
+          key: vxpu-gpu-bench-${{ runner.os }}-${{ hashFiles('vxpu/images/executor/Dockerfile', 'vxpu/python/pyproject.toml', 'vxpu/go.mod') }}
+
+      - name: Upload benchmark report artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # ratchet:actions/upload-artifact@v7.0.2
+        with:
+          name: l4-qwen3-30b-benchmark
+          path: /tmp/bench-artifacts
+          if-no-files-found: warn

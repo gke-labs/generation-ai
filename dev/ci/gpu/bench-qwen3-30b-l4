@@ -1,0 +1,419 @@
+#!/bin/bash
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Benchmarks 4-bit Qwen3-MoE (--goal=pass-through vs --goal=speed) on an NVIDIA L4
+# by starting and driving the real vxpu system (modelstore, vxpu-agent, vxpu-router,
+# vxpu plan emit/packages/tree, and vxpu ask).
+
+set -o errexit
+set -o nounset
+set -o pipefail
+
+if [[ "${GIT_CONFIG_GLOBAL:-}" == "/dev/null" ]]; then unset GIT_CONFIG_GLOBAL; fi
+if [[ "${GIT_CONFIG_SYSTEM:-}" == "/dev/null" ]]; then unset GIT_CONFIG_SYSTEM; fi
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "${REPO_ROOT}"
+
+export PATH="/usr/local/nvidia/bin:${PATH}"
+export LD_LIBRARY_PATH="/usr/local/nvidia/lib64${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+export LIBRARY_PATH="/usr/local/nvidia/lib64${LIBRARY_PATH:+:${LIBRARY_PATH}}"
+
+MODEL="${BENCH_MODEL:-Qwen/Qwen3-30B-A3B-GPTQ-Int4}"
+DRAFT_MODEL="${BENCH_DRAFT_MODEL:-}"
+TINY="${BENCH_TINY:-0}"
+BASELINE_TOKENS="${BENCH_BASELINE_TOKENS:-16}"
+OPTIMIZED_TOKENS="${BENCH_OPTIMIZED_TOKENS:-64}"
+WARMUP_TOKENS="${BENCH_WARMUP_TOKENS:-4}"
+MAX_CACHE_LEN="${BENCH_MAX_CACHE_LEN:-}"
+MACHINE_KIND="${BENCH_MACHINE_KIND:-}"
+BANDWIDTH_GBS="${BENCH_BANDWIDTH_GBS:-300}"
+DEVICE="${BENCH_DEVICE:-cuda}"
+SKIP_SETUP="${BENCH_SKIP_SETUP:-0}"
+CACHE_DIR="${BENCH_CACHE_DIR:-${REPO_ROOT}/.cache/bench}"
+OUTPUT_DIR="${BENCH_OUTPUT_DIR:-/tmp/bench-artifacts}"
+PROMPTS="${BENCH_PROMPTS:-3,11,27,42}"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --model) MODEL="$2"; shift 2 ;;
+    --draft-model) DRAFT_MODEL="$2"; shift 2 ;;
+    --tiny) TINY=1; shift ;;
+    --baseline-tokens) BASELINE_TOKENS="$2"; shift 2 ;;
+    --optimized-tokens) OPTIMIZED_TOKENS="$2"; shift 2 ;;
+    --warmup-tokens) WARMUP_TOKENS="$2"; shift 2 ;;
+    --max-cache-len) MAX_CACHE_LEN="$2"; shift 2 ;;
+    --machine-kind) MACHINE_KIND="$2"; shift 2 ;;
+    --bandwidth-gbs) BANDWIDTH_GBS="$2"; shift 2 ;;
+    --device) DEVICE="$2"; shift 2 ;;
+    --skip-setup) SKIP_SETUP=1; shift ;;
+    --cache-dir) CACHE_DIR="$2"; shift 2 ;;
+    --output-dir) OUTPUT_DIR="$2"; shift 2 ;;
+    --prompts) PROMPTS="$2"; shift 2 ;;
+    *) echo "unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+
+if [[ -n "${DRAFT_MODEL}" ]]; then
+  echo "ERROR: separate draft-model speculation (--draft-model) is not yet supported by SpeculationPlan" >&2
+  exit 2
+fi
+
+if [[ -z "${MAX_CACHE_LEN}" ]]; then
+  if [[ "${TINY}" == "1" ]]; then MAX_CACHE_LEN=64; else MAX_CACHE_LEN=256; fi
+fi
+
+TREE_COMMIT="$(git rev-parse HEAD)"
+
+if [[ "${SKIP_SETUP}" != "1" ]]; then
+  TORCH_VERSION="$(grep -oE 'torch==[0-9]+\.[0-9]+\.[0-9]+' vxpu/images/executor/Dockerfile | head -n1 | cut -d= -f3)"
+  if [[ -z "${TORCH_VERSION}" ]]; then
+    echo "ERROR: failed to extract torch version from vxpu/images/executor/Dockerfile" >&2
+    exit 1
+  fi
+  if [[ "${DEVICE}" == "cuda" ]]; then
+    if [[ ! -e /dev/nvidia0 ]] && [[ ! -e /dev/nvidiactl ]]; then
+      echo "ERROR: GPU pre-flight check failed: /dev/nvidia0 not present in container." >&2
+      exit 1
+    fi
+    if command -v nvidia-smi >/dev/null 2>&1; then nvidia-smi; fi
+  fi
+
+  CACHE_ROOT="${REPO_ROOT}/.cache"
+  export UV_CACHE_DIR="${CACHE_ROOT}/uv"
+  export UV_PYTHON_INSTALL_DIR="${CACHE_ROOT}/python"
+  export XDG_CACHE_HOME="${CACHE_ROOT}/xdg"
+  mkdir -p "${UV_CACHE_DIR}" "${UV_PYTHON_INSTALL_DIR}" "${XDG_CACHE_HOME}" "${CACHE_ROOT}/bin"
+
+  UV_VERSION="0.13.8"
+  UV_SHA256="5acfd9177cfecf0bf87578f059728215ccc884388988f55f7a65041b57387d91"
+  if [[ ! -x "${CACHE_ROOT}/bin/uv" ]]; then
+    UV_TARBALL="${CACHE_ROOT}/bin/uv-${UV_VERSION}.tar.gz"
+    curl -sSL "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-x86_64-unknown-linux-gnu.tar.gz" -o "${UV_TARBALL}"
+    echo "${UV_SHA256}  ${UV_TARBALL}" | sha256sum -c -
+    tar -xz -C "${CACHE_ROOT}/bin" --strip-components=1 -f "${UV_TARBALL}" uv-x86_64-unknown-linux-gnu/uv
+    rm -f "${UV_TARBALL}"
+  fi
+  export PATH="${CACHE_ROOT}/bin:${PATH}"
+
+  GO_VERSION="1.27.4"
+  GO_SHA256="7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840"
+  if [[ ! -x "${CACHE_ROOT}/go/bin/go" ]]; then
+    GO_TARBALL="${CACHE_ROOT}/go${GO_VERSION}.linux-amd64.tar.gz"
+    curl -sSL "https://dl.google.com/go/go${GO_VERSION}.linux-amd64.tar.gz" -o "${GO_TARBALL}"
+    echo "${GO_SHA256}  ${GO_TARBALL}" | sha256sum -c -
+    tar -xz -C "${CACHE_ROOT}" -f "${GO_TARBALL}"
+    rm -f "${GO_TARBALL}"
+  fi
+  export PATH="${CACHE_ROOT}/go/bin:${PATH}"
+
+  VENV_DIR="${CACHE_DIR}/venv"
+  uv venv --python 3.13 "${VENV_DIR}"
+  # shellcheck disable=SC1091
+  source "${VENV_DIR}/bin/activate"
+  if [[ "${DEVICE}" == "cuda" ]]; then
+    uv pip install "torch==${TORCH_VERSION}"
+    uv pip install -e vxpu/python "cuda-toolkit[all]"
+    SITE_PACKAGES="$(python -c 'import site; print(site.getsitepackages()[0])')"
+    if [[ -d "${SITE_PACKAGES}/nvidia/cu13" ]]; then
+      export CUDA_HOME="${SITE_PACKAGES}/nvidia/cu13"
+    elif [[ -d "/usr/local/cuda" ]]; then
+      export CUDA_HOME="/usr/local/cuda"
+    fi
+    if ! python -c "import torch, sys; sys.exit(0 if torch.cuda.is_available() else 1)"; then
+      echo "ERROR: CUDA is not available: torch.cuda.is_available() returned False" >&2
+      exit 1
+    fi
+  else
+    uv pip install "torch==${TORCH_VERSION}" --index-url https://download.pytorch.org/whl/cpu
+    uv pip install -e vxpu/python
+  fi
+fi
+
+mkdir -p "${CACHE_DIR}" "${OUTPUT_DIR}" /tmp/bin
+export PATH="/tmp/bin:${PATH}"
+if [[ "${SKIP_SETUP}" != "1" || ! -x /tmp/bin/vxpu || ! -x /tmp/bin/vxpu-agent || ! -x /tmp/bin/vxpu-router || ! -x /tmp/bin/modelstore ]]; then
+  (cd "${REPO_ROOT}/vxpu" &&
+    go build -buildvcs=false -o /tmp/bin/vxpu ./cmd/vxpu &&
+    go build -buildvcs=false -ldflags "-X main.softwareVersion=${TREE_COMMIT}" -o /tmp/bin/vxpu-agent ./cmd/vxpu-agent &&
+    go build -buildvcs=false -o /tmp/bin/vxpu-router ./cmd/vxpu-router)
+  (cd "${REPO_ROOT}/modelstore" && go build -buildvcs=false -o /tmp/bin/modelstore ./cmd/modelstore)
+fi
+
+if [[ -z "${MACHINE_KIND}" ]]; then
+  if [[ "${DEVICE}" == "cuda" ]]; then
+    MACHINE_KIND="gpu:$(python -c 'import torch; print(torch.cuda.get_device_name(0).strip().lower())')"
+  else
+    MACHINE_KIND="cpu:generic:avx2"
+  fi
+fi
+
+WORK_DIR="$(mktemp -d "${CACHE_DIR}/run.XXXXXX")"
+BLOBS_DIR="$(mktemp -d /tmp/vxpu-bench-blobs.XXXXXX)"
+MODELSTORE_PID=""
+AGENT_PID=""
+ROUTER_PID=""
+TINY_HTTP_PID=""
+
+cleanup() {
+  local rc=$?
+  if [[ ${rc} -ne 0 ]]; then
+    for log in "${OUTPUT_DIR}/modelstore.log" "${OUTPUT_DIR}/agent.log" "${OUTPUT_DIR}/router.log"; do
+      if [[ -s "${log}" ]]; then
+        echo "=== ${log} ===" >&2
+        tail -n 60 "${log}" >&2 || true
+      fi
+    done
+  fi
+  local pid
+  for pid in "${ROUTER_PID}" "${AGENT_PID}" "${MODELSTORE_PID}" "${TINY_HTTP_PID}"; do
+    if [[ -n "${pid}" ]]; then
+      kill "${pid}" >/dev/null 2>&1 || true
+      wait "${pid}" >/dev/null 2>&1 || true
+    fi
+  done
+  rm -rf "${WORK_DIR}" "${BLOBS_DIR}"
+}
+trap cleanup EXIT
+
+wait_for_tcp() {
+  local name="$1" port="$2" pid="$3" log_file="$4"
+  for _ in $(seq 1 150); do
+    if python -c "import socket, sys; s = socket.create_connection(('127.0.0.1', int(sys.argv[1])), 0.2); s.close()" "${port}" 2>/dev/null; then
+      return 0
+    fi
+    if ! kill -0 "${pid}" 2>/dev/null; then
+      echo "ERROR: ${name} exited before listening on 127.0.0.1:${port}" >&2
+      cat "${log_file}" >&2 || true
+      return 1
+    fi
+    sleep 0.2
+  done
+  echo "ERROR: ${name} did not listen on 127.0.0.1:${port} within 30s" >&2
+  cat "${log_file}" >&2 || true
+  return 1
+}
+
+read -r MODELSTORE_PORT AGENT_PORT ROUTER_PORT TINY_HTTP_PORT < <(python -c '
+import socket
+socks = [socket.socket() for _ in range(4)]
+for s in socks: s.bind(("127.0.0.1", 0))
+ports = [str(s.getsockname()[1]) for s in socks]
+for s in socks: s.close()
+print(" ".join(ports))
+')
+
+MODELSTORE_URL="http://127.0.0.1:${MODELSTORE_PORT}"
+AGENT_ADDR="127.0.0.1:${AGENT_PORT}"
+ROUTER_ADDR="127.0.0.1:${ROUTER_PORT}"
+mkdir -p "${WORK_DIR}/mounts" "${WORK_DIR}/agent-work" "${CACHE_DIR}/hf-home"
+export HF_HOME="${CACHE_DIR}/hf-home"
+
+if [[ "${TINY}" == "1" ]]; then
+  # Serve the tiny 3-shard AWQ fixture via dev/ci/hf_mirror.py so export, modelstore,
+  # vxpu-agent, vxpu-router, and vxpu ask follow the exact same HF Hub code path as production.
+  MODEL="tiny/qwen3-moe-awq-3shard"
+  MIRROR_DIR="${WORK_DIR}/hf-mirror"
+  REPO_DIR="${MIRROR_DIR}/repos/${MODEL}"
+  python -m vxpu.fixtures.tiny_qwen3_moe "${REPO_DIR}" awq --shards 3
+  python -c '
+import hashlib, json, os, sys
+repo_dir, repo_id = sys.argv[1], sys.argv[2]
+vocab = {f"t{i}": i for i in range(256)}
+tok = {
+    "version": "1.0", "truncation": None, "padding": None, "added_tokens": [],
+    "normalizer": None, "pre_tokenizer": {"type": "Whitespace"}, "post_processor": None, "decoder": None,
+    "model": {"type": "WordLevel", "vocab": vocab, "unk_token": "t0"},
+}
+with open(os.path.join(repo_dir, "tokenizer.json"), "w", encoding="utf-8") as f:
+    json.dump(tok, f)
+with open(os.path.join(repo_dir, "tokenizer_config.json"), "w", encoding="utf-8") as f:
+    json.dump({"tokenizer_class": "PreTrainedTokenizerFast", "bos_token": "t1", "eos_token": "t2", "unk_token": "t0"}, f)
+files = []
+for name in sorted(os.listdir(repo_dir)):
+    path = os.path.join(repo_dir, name)
+    if os.path.isfile(path) and name != ".mirror-meta.json":
+        data = open(path, "rb").read()
+        files.append({"rfilename": name, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()})
+meta = {"repo_id": repo_id, "revision": "main", "upstream_sha": "0" * 40, "files": files}
+with open(os.path.join(repo_dir, ".mirror-meta.json"), "w", encoding="utf-8") as f:
+    json.dump(meta, f, indent=2)
+' "${REPO_DIR}" "${MODEL}"
+  python "${REPO_ROOT}/dev/ci/hf_mirror.py" serve --cache-dir "${MIRROR_DIR}" --port "${TINY_HTTP_PORT}" > "${WORK_DIR}/tiny-http.log" 2>&1 &
+  TINY_HTTP_PID=$!
+  wait_for_tcp "hf-mirror" "${TINY_HTTP_PORT}" "${TINY_HTTP_PID}" "${WORK_DIR}/tiny-http.log"
+  export HF_ENDPOINT="http://127.0.0.1:${TINY_HTTP_PORT}"
+fi
+
+MS_ARGS=(serve --port "${MODELSTORE_PORT}" --blob-store "${BLOBS_DIR}")
+if [[ -n "${HF_ENDPOINT:-}" ]]; then MS_ARGS+=(--hf-endpoint "${HF_ENDPOINT}"); fi
+modelstore "${MS_ARGS[@]}" > "${OUTPUT_DIR}/modelstore.log" 2>&1 &
+MODELSTORE_PID=$!
+wait_for_tcp "modelstore" "${MODELSTORE_PORT}" "${MODELSTORE_PID}" "${OUTPUT_DIR}/modelstore.log"
+
+vxpu-agent --port "${AGENT_PORT}" --host 127.0.0.1 --mount-root "${WORK_DIR}/mounts" --work-root "${WORK_DIR}/agent-work" --store "${MODELSTORE_URL}" > "${OUTPUT_DIR}/agent.log" 2>&1 &
+AGENT_PID=$!
+wait_for_tcp "vxpu-agent" "${AGENT_PORT}" "${AGENT_PID}" "${OUTPUT_DIR}/agent.log"
+
+ROUTER_ARGS=(--port "${ROUTER_PORT}" --mgmt-port 0 --agent "${AGENT_ADDR}" --modelstore "${MODELSTORE_URL}")
+if [[ "${DEVICE}" == "cuda" ]]; then ROUTER_ARGS+=(--accelerator nvidia-l4); fi
+vxpu-router "${ROUTER_ARGS[@]}" > "${OUTPUT_DIR}/router.log" 2>&1 &
+ROUTER_PID=$!
+wait_for_tcp "vxpu-router" "${ROUTER_PORT}" "${ROUTER_PID}" "${OUTPUT_DIR}/router.log"
+
+MODEL_LABEL="${MODEL}"
+ART_DIR="${WORK_DIR}/artifact"
+echo "=== Exporting weightless artifact for ${MODEL_LABEL} (max_cache_len=${MAX_CACHE_LEN}) ==="
+python -m vxpu.export "${MODEL}" -o "${ART_DIR}" --max-cache-len "${MAX_CACHE_LEN}"
+
+MODEL_ID="$(python -c '
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f: m = json.load(f)
+print(m.get("source", {}).get("repo") or m.get("model") or "model")
+' "${ART_DIR}/manifest.json")"
+
+PT_PLAN="${WORK_DIR}/baseline.pb"
+OPT_PLAN="${WORK_DIR}/optimized.pb"
+vxpu plan emit --artifact "${ART_DIR}" --out "${PT_PLAN}" --plain-torch --machine-kind "${MACHINE_KIND}" --tree-commit "${TREE_COMMIT}"
+vxpu plan emit --artifact "${ART_DIR}" --out "${OPT_PLAN}" --goal=speed --machine-kind "${MACHINE_KIND}" --tree-commit "${TREE_COMMIT}"
+
+if [[ "${DEVICE}" == "cuda" ]]; then
+  echo "=== Building required speed packages via vxpu-agent into modelstore ==="
+  ART_REF="$(python -c '
+import os, shutil, sys, tempfile
+from vxpu import modelstore as ms
+art_dir, url, model_id = sys.argv[1], sys.argv[2], sys.argv[3]
+repo = ms.artifact_repository(model_id)
+with tempfile.TemporaryDirectory() as td:
+    for name in ("manifest.json", "binding.json", "prefill.pt2", "decode.pt2"):
+        shutil.copy2(os.path.join(art_dir, name), os.path.join(td, name))
+    ms.push_directory(url, repo, "bench", td)
+print(f"{repo}:bench")
+' "${ART_DIR}" "${MODELSTORE_URL}" "${MODEL_ID}")"
+  vxpu plan packages --plan "${OPT_PLAN}" --artifact "${ART_REF}" --model "${MODEL_ID}" \
+    --modelstore "${MODELSTORE_URL}" --build --agent "${AGENT_ADDR}" --machine-kind "${MACHINE_KIND}"
+fi
+
+echo "=== Running baseline (--goal=pass-through) through vxpu-router ==="
+vxpu ask --router "${ROUTER_ADDR}" --artifact "${ART_DIR}" --plan "${PT_PLAN}" \
+  --prompt-ids "${PROMPTS}" --warmup "${WARMUP_TOKENS}" --max-new-tokens "${BASELINE_TOKENS}" \
+  --json > "${WORK_DIR}/baseline.json"
+
+echo "=== Running optimized (--goal=speed) through vxpu-router ==="
+vxpu ask --router "${ROUTER_ADDR}" --artifact "${ART_DIR}" --plan "${OPT_PLAN}" \
+  --prompt-ids "${PROMPTS}" --warmup "${WARMUP_TOKENS}" --max-new-tokens "${OPTIMIZED_TOKENS}" \
+  --json > "${WORK_DIR}/optimized.json"
+
+vxpu plan tree --artifact "${ART_DIR}" --plan "${OPT_PLAN}" --model "${MODEL_LABEL}" --json > "${WORK_DIR}/explain.json"
+
+python - "${ART_DIR}" "${WORK_DIR}/baseline.json" "${WORK_DIR}/optimized.json" "${WORK_DIR}/explain.json" \
+  "${MODEL_LABEL}" "${MACHINE_KIND}" "${BANDWIDTH_GBS}" "${OUTPUT_DIR}" <<'PYEOF'
+import json, math, os, sys
+
+art_dir, base_p, opt_p, exp_p, model, machine, bw_s, out_dir = sys.argv[1:9]
+bw_gbs = float(bw_s)
+base = json.load(open(base_p, encoding="utf-8"))
+opt = json.load(open(opt_p, encoding="utf-8"))
+explain = json.load(open(exp_p, encoding="utf-8"))
+manifest = json.load(open(os.path.join(art_dir, "manifest.json"), encoding="utf-8"))
+binding = json.load(open(os.path.join(art_dir, "binding.json"), encoding="utf-8"))
+
+def dtype_bytes(name):
+    return {"I8": 1, "U8": 1, "F8_E4M3": 1, "BF16": 2, "F16": 2, "F32": 4, "I32": 4, "I64": 8, "F64": 8}.get(name, 2)
+
+def desc_bytes(d):
+    if d.get("length", 0) > 0:
+        return int(d["length"])
+    return math.prod(d.get("shape", [])) * dtype_bytes(d.get("dtype", "BF16"))
+
+cfg = manifest.get("config", {})
+num_experts = max(int(cfg.get("num_experts") or 0), int(cfg.get("num_local_experts") or 0), 1)
+top_k = max(int(cfg.get("num_experts_per_tok") or 1), 1)
+active = 0
+for fqn, ref in binding.get("bound", {}).items():
+    n = desc_bytes(ref)
+    shape = ref.get("shape", [])
+    if (fqn.endswith("embed_tokens.weight") or ".embed." in fqn) and shape and shape[0] > 0:
+        active += n // shape[0]
+    elif ".experts." in fqn and num_experts > 1 and shape and shape[0] == num_experts:
+        active += (n // num_experts) * min(top_k, num_experts)
+    else:
+        active += n
+tensors = manifest.get("tensors", {})
+for spec in binding.get("stacked", {}).values():
+    parts = spec.get("parts", [])
+    if not parts:
+        continue
+    per_exp = sum(desc_bytes(tensors[t]) for t in parts[0] if t in tensors)
+    rows = min(top_k, len(parts)) if len(parts) == num_experts else len(parts)
+    active += rows * per_exp
+
+floor_ms = active / (bw_gbs * 1e9) * 1e3
+floor_tok_s = (1000.0 / floor_ms) if floor_ms > 0 else 0.0
+base_toks, opt_toks = base.get("token_ids", []), opt.get("token_ids", [])
+match = len(base_toks) > 0 and len(opt_toks) >= len(base_toks) and opt_toks[:len(base_toks)] == base_toks
+speedup = (base["ms_per_token"] / opt["ms_per_token"]) if base.get("ms_per_token", 0) > 0 and opt.get("ms_per_token", 0) > 0 else 0.0
+for run in (base, opt):
+    ms = run.get("ms_per_token", 0)
+    run["percent_of_floor"] = (floor_ms / ms * 100.0) if ms > 0 and floor_ms > 0 else 0.0
+    run["peak_gpu_mib"] = run.get("peak_gpu_bytes", 0) / (1024 * 1024)
+
+segs = explain.get("segments", [])
+seg_run = segs[0].get("run", "SEGMENT_RUN_UNSPECIFIED") if segs else "SEGMENT_RUN_UNSPECIFIED"
+total_sites = explain.get("total_call_sites", explain.get("totalCallSites", 0))
+planned_sites = explain.get("planned_call_sites", explain.get("plannedCallSites", 0))
+report = {
+    "model": model, "machine_kind": machine, "bandwidth_gbs": bw_gbs,
+    "active_bytes_per_token": active, "floor_ms_per_token": floor_ms, "floor_tok_per_sec": floor_tok_s,
+    "baseline": base, "optimized": opt, "speedup": speedup, "tokens_match": match,
+    "explain": {
+        "total_segments": len(segs), "segment_run": seg_run,
+        "total_call_sites": total_sites,
+        "planned_call_sites": planned_sites,
+    },
+}
+with open(os.path.join(out_dir, "bench-report.json"), "w", encoding="utf-8") as f:
+    json.dump(report, f, indent=2)
+
+def fmt_vram(r):
+    return f"{r['peak_gpu_mib']:.1f}" if r["peak_gpu_mib"] > 0 else "n/a"
+
+lines = [
+    f"## vXPU L4 Benchmark: `{model}`",
+    "",
+    f"- **Machine**: `{machine}` (HBM floor: `{bw_gbs:.0f} GB/s` -> `{floor_ms:.3f} ms/tok`, `{floor_tok_s:.1f} tok/s` for `{active/(1024*1024):.2f} MiB` active/tok)",
+    f"- **Greedy Token Identity**: {'PASS' if match else 'FAIL'}",
+    "",
+    "| Mode | tok/s | ms/tok | Speedup | % of HBM Floor | Peak GPU VRAM (MiB) |",
+    "| --- | ---: | ---: | ---: | ---: | ---: |",
+    f"| Baseline (`pass-through`) | {base['tok_per_sec']:.2f} | {base['ms_per_token']:.3f} | 1.00x | {base['percent_of_floor']:.1f}% | {fmt_vram(base)} |",
+    f"| Optimized (`--goal=speed`) | {opt['tok_per_sec']:.2f} | {opt['ms_per_token']:.3f} | {speedup:.2f}x | {opt['percent_of_floor']:.1f}% | {fmt_vram(opt)} |",
+    "",
+    "### EXPLAIN Breakdown",
+    "",
+    f"- **Segments**: {len(segs)} (`{seg_run}`), **Call sites**: {total_sites} (planned: {planned_sites})",
+]
+md = "\n".join(lines) + "\n"
+with open(os.path.join(out_dir, "bench-summary.md"), "w", encoding="utf-8") as f:
+    f.write(md)
+step_summary = os.environ.get("GITHUB_STEP_SUMMARY", "")
+if step_summary:
+    with open(step_summary, "a", encoding="utf-8") as f:
+        f.write(md + "\n")
+print(md, end="")
+if not match:
+    print(f"ERROR: greedy token mismatch: base={base_toks} opt={opt_toks[:len(base_toks)]}", file=sys.stderr)
+    sys.exit(1)
+PYEOF
