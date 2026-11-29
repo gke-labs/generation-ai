@@ -418,6 +418,10 @@ func assertSpeedPlanInt4Sites(t *testing.T, plan *planpb.PlanFile, device string
 				if device == "cuda" && body != "gpu_triton" {
 					t.Fatalf("speed plan selected body %q for vxpu::int4_moe site %s on CUDA, want gpu_triton", body, cs.GetNode())
 				}
+			case "vxpu::fused_add_rmsnorm", "vxpu::fused_qk_norm_rope":
+				if device == "cuda" && body != "gpu_triton" {
+					t.Fatalf("speed plan selected body %q for %s site %s on CUDA, want gpu_triton", body, cs.GetOp(), cs.GetNode())
+				}
 			}
 		}
 	}
@@ -442,6 +446,8 @@ func emitPlansForMultiShardCase(
 		Sites: []*planpb.SiteEntry{
 			{Op: "vxpu::int4_linear", Impl: "reference"},
 			{Op: "vxpu::int4_moe", Impl: "reference"},
+			{Op: "vxpu::fused_add_rmsnorm", Impl: "reference"},
+			{Op: "vxpu::fused_qk_norm_rope", Impl: "reference"},
 		},
 	}
 	passPlan, err := kernelplan.PlanArtifact(ctx, kernelplan.EmitOptions{
@@ -514,7 +520,7 @@ func runMultiShardInt4Case(
 	prompt := []int32{3, 11, 27, 42}
 	const maxNewTokens = int32(6)
 	passRes := runPlanThroughExecutor(t, ctx, pythonExe, device, "", art, passPlan, prompt, maxNewTokens)
-	for _, op := range []string{"vxpu::int4_linear", "vxpu::int4_moe"} {
+	for _, op := range []string{"vxpu::int4_linear", "vxpu::int4_moe", "vxpu::fused_add_rmsnorm", "vxpu::fused_qk_norm_rope"} {
 		if got := passRes.observedBodies[op]; !reflect.DeepEqual(got, []string{"reference"}) {
 			t.Fatalf("reference run observed bodies %v for %s, want [reference]", got, op)
 		}
