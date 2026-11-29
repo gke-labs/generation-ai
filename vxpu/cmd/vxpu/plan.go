@@ -29,7 +29,6 @@ import (
 
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/protobuf/encoding/protojson"
-	"google.golang.org/protobuf/proto"
 
 	planpb "github.com/gke-labs/generation-ai/vxpu/pkg/api/plan/v1alpha1"
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
@@ -90,30 +89,12 @@ func cmdPlan(ctx context.Context, args []string) error {
 	}
 }
 
-func readPackageReport(path string) (*planpb.PackageReport, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("reading package report file: %w", err)
-	}
-	var rep planpb.PackageReport
-	if strings.HasSuffix(strings.ToLower(path), ".json") {
-		if err := protojson.Unmarshal(data, &rep); err != nil {
-			return nil, fmt.Errorf("parsing JSON package report from %s: %w", path, err)
-		}
-		return &rep, nil
-	}
-	if err := proto.Unmarshal(data, &rep); err != nil {
-		return nil, fmt.Errorf("parsing binary package report from %s: %w", path, err)
-	}
-	return &rep, nil
-}
-
 // cmdPlanPackages computes the required compiled packages for a model plan
 // and reports which exist or are missing from the package store.
 func cmdPlanPackages(ctx context.Context, args []string) error {
 	flags := flag.NewFlagSet("plan packages", flag.ContinueOnError)
 	flags.Usage = func() {
-		if _, err := fmt.Fprintf(flags.Output(), "Usage: vxpu plan packages --plan FILE --artifact REF (--machine NAME | --machine-kind KIND) --model NAME [--modelstore URL] [--build --agent HOST:PORT [--tls-dir DIR]] [--report FILE] [--clear NAME] [--out FILE] [--json]\n\nCompute the required compiled packages for a model plan and verify their status in the package store. Exits non-zero if any required package could not be built.\n\nFlags:\n"); err != nil {
+		if _, err := fmt.Fprintf(flags.Output(), "Usage: vxpu plan packages --plan FILE --artifact REF (--machine NAME | --machine-kind KIND) --model NAME [--modelstore URL] [--build --agent HOST:PORT [--tls-dir DIR]] [--clear NAME] [--out FILE] [--json]\n\nCompute the required compiled packages for a model plan and verify their status in the package store. Exits non-zero if any required package could not be built.\n\nFlags:\n"); err != nil {
 			return
 		}
 		flags.PrintDefaults()
@@ -127,7 +108,6 @@ func cmdPlanPackages(ctx context.Context, args []string) error {
 	buildMissing := flags.Bool("build", false, "build missing packages through the compile service on the agent")
 	agentAddr := flags.String("agent", "", "agent endpoint (host:port) to run compilation on")
 	tlsDir := flags.String("tls-dir", "", "directory containing ca.crt, tls.crt, and tls.key for agent and compiler mTLS; empty dials plaintext")
-	reportPath := flags.String("report", "", "path to compilation package report file (.json or .pb)")
 	clearPkg := flags.String("clear", "", "clear recorded compile failure for one package key the plan names, by segment name or key")
 	outPath := flags.String("out", "", "output file path (default: stdout)")
 	asJSON := flags.Bool("json", false, "output report as JSON")
@@ -221,31 +201,6 @@ func cmdPlanPackages(ctx context.Context, args []string) error {
 			return fmt.Errorf("clearing compile failure for %s (%s): %w", *clearPkg, clearedKey, err)
 		}
 	}
-	var inFailures []*planpb.CompileFailure
-	var inReport *planpb.PackageReport
-	if *reportPath != "" {
-		var err error
-		inReport, err = readPackageReport(*reportPath)
-		if err != nil {
-			return err
-		}
-		inFailures = inReport.Failed
-		for _, f := range inReport.Failed {
-			if err := store.RecordCompileFailure(ctx, *model, f); err != nil {
-				return fmt.Errorf("recording compile failure: %w", err)
-			}
-		}
-		for _, bo := range inReport.BodyOutcomes {
-			if err := store.RecordBodyCompileOutcome(ctx, bo); err != nil {
-				return fmt.Errorf("recording body compile outcome: %w", err)
-			}
-		}
-		for _, p := range inReport.Present {
-			if err := store.ClearCompileFailure(ctx, *model, p.Key); err != nil {
-				return fmt.Errorf("clearing compile failure for present package %s: %w", p.Name, err)
-			}
-		}
-	}
 	report, err := kernelplan.CheckPackages(ctx, store, *model, pf, segments, mk)
 	if err != nil {
 		return fmt.Errorf("checking packages: %w", err)
@@ -295,32 +250,6 @@ func cmdPlanPackages(ctx context.Context, args []string) error {
 				missingNames = append(missingNames, m.Name)
 			}
 			return fmt.Errorf("required package(s) missing from store after build: %s", strings.Join(missingNames, ", "))
-		}
-	}
-	for _, inf := range inFailures {
-		found := false
-		for _, rf := range report.Failed {
-			if rf.Package != nil && inf.Package != nil && rf.Package.Key == inf.Package.Key {
-				found = true
-				break
-			}
-		}
-		if !found {
-			report.Failed = append(report.Failed, inf)
-		}
-	}
-	if inReport != nil {
-		for _, inbo := range inReport.BodyOutcomes {
-			found := false
-			for _, rbo := range report.BodyOutcomes {
-				if rbo.Op == inbo.Op && rbo.Body == inbo.Body && rbo.MachineKind == inbo.MachineKind && rbo.SoftwareVersion == inbo.SoftwareVersion {
-					found = true
-					break
-				}
-			}
-			if !found {
-				report.BodyOutcomes = append(report.BodyOutcomes, inbo)
-			}
 		}
 	}
 	var out []byte

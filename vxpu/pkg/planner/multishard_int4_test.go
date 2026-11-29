@@ -17,25 +17,31 @@ package planner
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/protobuf/proto"
 
 	planpb "github.com/gke-labs/generation-ai/vxpu/pkg/api/plan/v1alpha1"
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/kernelplan"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/weightstore"
 )
 
 func findPythonExecutable() string {
@@ -306,6 +312,91 @@ func runPlanThroughExecutor(
 	}
 }
 
+func startPackageCaptureStore(t *testing.T, outDir string) *httptest.Server {
+	t.Helper()
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", outDir, err)
+	}
+	var mu sync.Mutex
+	blobs := make(map[string][]byte)
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := strings.TrimPrefix(r.URL.Path, "/v2/")
+		switch {
+		case r.Method == http.MethodHead && strings.Contains(path, "/blobs/"):
+			digest := path[strings.LastIndex(path, "/")+1:]
+			mu.Lock()
+			_, ok := blobs[digest]
+			mu.Unlock()
+			if ok {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			http.NotFound(w, r)
+		case r.Method == http.MethodPost && strings.Contains(path, "/blobs/uploads/"):
+			digest := r.URL.Query().Get("digest")
+			data, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			mu.Lock()
+			blobs[digest] = data
+			mu.Unlock()
+			w.WriteHeader(http.StatusCreated)
+		case r.Method == http.MethodPut && strings.Contains(path, "/manifests/"):
+			data, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			var m weightstore.Manifest
+			if err := json.Unmarshal(data, &m); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			for _, layer := range m.Layers {
+				title := layer.Annotations["org.opencontainers.image.title"]
+				if title == "" {
+					continue
+				}
+				mu.Lock()
+				blob, ok := blobs[layer.Digest]
+				mu.Unlock()
+				if !ok {
+					http.Error(w, "missing blob "+layer.Digest, http.StatusBadRequest)
+					return
+				}
+				dst := filepath.Join(outDir, filepath.Base(title))
+				if err := os.WriteFile(dst, blob, 0o600); err != nil {
+					http.Error(w, err.Error(), http.StatusInternalServerError)
+					return
+				}
+			}
+			w.WriteHeader(http.StatusCreated)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+}
+
+func waitForTestCompilerReady(t *testing.T, ctx context.Context, conn *grpc.ClientConn, addr string, logs *bytes.Buffer) {
+	t.Helper()
+	healthClient := grpc_health_v1.NewHealthClient(conn)
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		callCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		resp, err := healthClient.Check(callCtx, &grpc_health_v1.HealthCheckRequest{})
+		cancel()
+		if err == nil && resp.GetStatus() == grpc_health_v1.HealthCheckResponse_SERVING {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("compiler server did not become ready at %s: %v; logs: %s", addr, err, logs.String())
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+}
+
 func compileSpeedPackages(
 	t *testing.T,
 	ctx context.Context,
@@ -321,30 +412,77 @@ func compileSpeedPackages(
 	if len(pkgs) == 0 {
 		return
 	}
-	planPath := filepath.Join(t.TempDir(), "speed_plan.pb")
-	planBytes, err := kernelplan.Marshal(plan)
-	if err != nil {
-		t.Fatalf("marshal speed plan: %v", err)
-	}
-	if err := os.WriteFile(planPath, planBytes, 0o600); err != nil {
-		t.Fatalf("write speed plan: %v", err)
-	}
+	const (
+		modelName   = "tiny-qwen3-moe-int4"
+		artifactRef = "vxpu-artifacts/tiny-qwen3-moe-int4:test"
+	)
+	storeSrv := startPackageCaptureStore(t, outDir)
+	defer storeSrv.Close()
 
-	args := []string{
-		"-m", "vxpu.compile_package",
+	port := reserveLoopbackPort(t)
+	cmd := exec.CommandContext(
+		ctx,
+		pythonExe, "-m", "vxpu.compile_server",
+		"--host", "127.0.0.1",
+		"--port", strconv.Itoa(port),
+		"--modelstore", storeSrv.URL,
 		"--artifact", artDir,
-		"--plan", planPath,
-		"--out", outDir,
-		"--machine-kind", machineKind,
+		"--artifact-ref", artifactRef,
 		"--software-version", plan.GetTreeCommit(),
-		"--device", device,
-		"--parallel-builds", "1",
+	)
+	var logs bytes.Buffer
+	cmd.Stdout = &logs
+	cmd.Stderr = &logs
+	cmd.Env = append(os.Environ(), "PYTHONUNBUFFERED=1")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start vxpu.compile_server: %v", err)
+	}
+	defer func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		_ = cmd.Wait()
+	}()
+
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("dial compiler %s: %v", addr, err)
+	}
+	defer func() {
+		_ = conn.Close()
+	}()
+	waitForTestCompilerReady(t, ctx, conn, addr, &logs)
+
+	client := pb.NewCompilerClient(conn)
+	resp, err := client.Compile(ctx, &pb.CompileRequest{
+		Model:           modelName,
+		Artifact:        artifactRef,
+		Plan:            plan,
+		MachineKind:     machineKind,
+		SoftwareVersion: plan.GetTreeCommit(),
+		Device:          device,
+		ParallelBuilds:  1,
+		Packages:        pkgs,
+	})
+	if err != nil {
+		t.Fatalf("Compiler.Compile failed: %v; logs: %s", err, logs.String())
+	}
+	report := resp.GetReport()
+	if report == nil {
+		t.Fatalf("Compiler.Compile returned nil report; logs: %s", logs.String())
+	}
+	if len(report.GetFailed()) > 0 {
+		t.Fatalf("Compiler.Compile reported failures: %v; logs: %s", report.GetFailed(), logs.String())
+	}
+	if len(report.GetPresent()) != len(pkgs) {
+		t.Fatalf("Compiler.Compile reported %d present packages, want %d; logs: %s", len(report.GetPresent()), len(pkgs), logs.String())
 	}
 	for _, pkg := range pkgs {
-		args = append(args, fmt.Sprintf("%s=%s", pkg.GetName(), pkg.GetKey()))
-	}
-	if out, err := exec.CommandContext(ctx, pythonExe, args...).CombinedOutput(); err != nil {
-		t.Fatalf("compile_package failed: %v; output: %s", err, string(out))
+		pt2Path := filepath.Join(outDir, pkg.GetKey()+".pt2")
+		if info, err := os.Stat(pt2Path); err != nil || info.Size() == 0 {
+			t.Fatalf("expected compiled package %s at %s (err=%v); logs: %s", pkg.GetName(), pt2Path, err, logs.String())
+		}
 	}
 }
 
