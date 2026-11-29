@@ -2472,3 +2472,122 @@ func TestRegisterModel_LocalAgentWithoutKubernetesReturnsFailedPrecondition(t *t
 		t.Fatalf("RegisterModel error = %v (code %v), want FailedPrecondition", err, status.Code(err))
 	}
 }
+
+type stubOutcomeStore struct {
+	outcomes []*planpb.BodyCompileOutcome
+	listErr  error
+}
+
+func (s *stubOutcomeStore) HasPackage(context.Context, string, string) (bool, error) {
+	return false, nil
+}
+func (s *stubOutcomeStore) RecordCompileFailure(context.Context, string, *planpb.CompileFailure) error {
+	return nil
+}
+func (s *stubOutcomeStore) GetCompileFailure(context.Context, string, string) (*planpb.CompileFailure, error) {
+	return nil, nil
+}
+func (s *stubOutcomeStore) ClearCompileFailure(context.Context, string, string) error {
+	return nil
+}
+func (s *stubOutcomeStore) RecordBodyCompileOutcome(context.Context, *planpb.BodyCompileOutcome) error {
+	return nil
+}
+func (s *stubOutcomeStore) GetBodyCompileOutcome(context.Context, string, string, string, string) (*planpb.BodyCompileOutcome, error) {
+	return nil, nil
+}
+func (s *stubOutcomeStore) ListBodyCompileOutcomes(context.Context, string) ([]*planpb.BodyCompileOutcome, error) {
+	if s.listErr != nil {
+		return nil, s.listErr
+	}
+	return s.outcomes, nil
+}
+
+func TestEmitPlanForExecutorInfo_BodyCompileOutcomes(t *testing.T) {
+	ctx := t.Context()
+	m, err := machines.Lookup("g2-standard-24")
+	if err != nil {
+		t.Fatalf("machines.Lookup: %v", err)
+	}
+	machineKind, err := kernelplan.MachineKind(m)
+	if err != nil {
+		t.Fatalf("kernelplan.MachineKind: %v", err)
+	}
+
+	const swVersion = "router-sw-v1"
+	info := &executorInfo{
+		Machine: m,
+		Probe:   &pb.Probe{SoftwareVersion: swVersion},
+	}
+
+	decodeGraph := makePT2DecodeGraph(t, `[
+		{"target":"vxpu.rotary.default","inputs":[{"name":"x","arg":{"as_tensor":{"name":"input_ids"}}}],"outputs":[{"as_tensor":{"name":"rotary_0"}}],"metadata":{}}
+	]`, "rotary_0")
+	req := &pb.LoadModelRequest{
+		ManifestJson: `{"tensors":{}}`,
+		BindingJson:  `{"bound":{},"stacked":{}}`,
+		DecodeGraph:  decodeGraph,
+	}
+
+	// 1. Preferred body fails -> planner selects alternative body and records body_reason.
+	const failReason = "triton codegen defect on rotary"
+	fallbackStore := &stubOutcomeStore{
+		outcomes: []*planpb.BodyCompileOutcome{{
+			Op:              "vxpu::rotary",
+			Body:            "gpu-triton",
+			MachineKind:     machineKind,
+			SoftwareVersion: swVersion,
+			Compiled:        false,
+			Reason:          failReason,
+		}},
+	}
+	planFile, err := emitPlanForExecutorInfo(ctx, info, nil, fallbackStore, req)
+	if err != nil {
+		t.Fatalf("emitPlanForExecutorInfo with fallback: %v", err)
+	}
+	if len(planFile.GetSites()) != 1 {
+		t.Fatalf("expected 1 plan site, got %d", len(planFile.GetSites()))
+	}
+	if got := planFile.GetSites()[0].GetBody(); got != "reference" {
+		t.Errorf("site body = %q, want %q", got, "reference")
+	}
+	if !strings.Contains(planFile.GetSites()[0].GetBodyReason(), failReason) {
+		t.Errorf("site body_reason = %q, want substring %q", planFile.GetSites()[0].GetBodyReason(), failReason)
+	}
+
+	// 2. All applicable bodies fail -> router refuses with InvalidArgument naming the reason.
+	refuseStore := &stubOutcomeStore{
+		outcomes: []*planpb.BodyCompileOutcome{
+			{
+				Op:              "vxpu::rotary",
+				Body:            "gpu-triton",
+				MachineKind:     machineKind,
+				SoftwareVersion: swVersion,
+				Compiled:        false,
+				Reason:          failReason,
+			},
+			{
+				Op:              "vxpu::rotary",
+				Body:            "reference",
+				MachineKind:     machineKind,
+				SoftwareVersion: swVersion,
+				Compiled:        false,
+				Reason:          "reference rotary failed",
+			},
+		},
+	}
+	_, err = emitPlanForExecutorInfo(ctx, info, nil, refuseStore, req)
+	if status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("refusal error = %v (code %v), want InvalidArgument", err, status.Code(err))
+	}
+	if !strings.Contains(err.Error(), failReason) || !strings.Contains(err.Error(), "no alternative body available") {
+		t.Errorf("refusal error = %q, want %q and no alternative body available", err.Error(), failReason)
+	}
+
+	// 3. Transient outcome store outage -> Unavailable (retryable, not refusal).
+	errStore := &stubOutcomeStore{listErr: fmt.Errorf("modelstore 503")}
+	_, err = emitPlanForExecutorInfo(ctx, info, nil, errStore, req)
+	if status.Code(err) != codes.Unavailable {
+		t.Fatalf("store outage error = %v (code %v), want Unavailable", err, status.Code(err))
+	}
+}

@@ -151,16 +151,25 @@ func fakePutArtifact(t *testing.T, storeURL, repo, tag, artDir string) {
 	_ = resp.Body.Close()
 }
 
+type bodyOutcomeKey struct {
+	op              string
+	body            string
+	machineKind     string
+	softwareVersion string
+}
+
 type testStore struct {
-	mu       sync.Mutex
-	failures map[string]*planpb.CompileFailure
-	packages map[string]bool
+	mu           sync.Mutex
+	failures     map[string]*planpb.CompileFailure
+	packages     map[string]bool
+	bodyOutcomes map[bodyOutcomeKey]*planpb.BodyCompileOutcome
 }
 
 func newTestStore() *testStore {
 	return &testStore{
-		failures: make(map[string]*planpb.CompileFailure),
-		packages: make(map[string]bool),
+		failures:     make(map[string]*planpb.CompileFailure),
+		packages:     make(map[string]bool),
+		bodyOutcomes: make(map[bodyOutcomeKey]*planpb.BodyCompileOutcome),
 	}
 }
 
@@ -197,15 +206,41 @@ func (s *testStore) GetCompileFailure(ctx context.Context, model, key string) (*
 }
 
 func (s *testStore) GetBodyCompileOutcome(ctx context.Context, op, body, machineKind, softwareVersion string) (*planpb.BodyCompileOutcome, error) {
-	return nil, nil
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.bodyOutcomes[bodyOutcomeKey{
+		op:              op,
+		body:            body,
+		machineKind:     machineKind,
+		softwareVersion: softwareVersion,
+	}], nil
 }
 
 func (s *testStore) RecordBodyCompileOutcome(ctx context.Context, outcome *planpb.BodyCompileOutcome) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if outcome == nil {
+		return nil
+	}
+	s.bodyOutcomes[bodyOutcomeKey{
+		op:              outcome.GetOp(),
+		body:            outcome.GetBody(),
+		machineKind:     outcome.GetMachineKind(),
+		softwareVersion: outcome.GetSoftwareVersion(),
+	}] = outcome
 	return nil
 }
 
 func (s *testStore) ListBodyCompileOutcomes(ctx context.Context, machineKind string) ([]*planpb.BodyCompileOutcome, error) {
-	return nil, nil
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []*planpb.BodyCompileOutcome
+	for k, v := range s.bodyOutcomes {
+		if machineKind == "" || k.machineKind == machineKind {
+			out = append(out, v)
+		}
+	}
+	return out, nil
 }
 
 func findPythonBin(root string) string {
@@ -320,7 +355,30 @@ func TestCompilerClient_ThroughRealAgentAndService(t *testing.T) {
 	machineKind := "cpu:test:avx512"
 	if isCUDASupported(pyBin) {
 		device = "cuda"
-		machineKind = "gpu:l4"
+		machineKind = "gpu:nvidia l4"
+	}
+
+	manifestBytes, err := os.ReadFile(filepath.Join(artDir, "manifest.json"))
+	if err != nil {
+		t.Fatalf("read manifest.json: %v", err)
+	}
+	bindingBytes, err := os.ReadFile(filepath.Join(artDir, "binding.json"))
+	if err != nil {
+		t.Fatalf("read binding.json: %v", err)
+	}
+	decodeGraph, err := os.ReadFile(filepath.Join(artDir, "decode.pt2"))
+	if err != nil {
+		t.Fatalf("read decode.pt2: %v", err)
+	}
+	planFile, err := PlanArtifact(t.Context(), EmitOptions{
+		ManifestBytes: manifestBytes,
+		BindingBytes:  bindingBytes,
+		DecodeGraph:   decodeGraph,
+		TreeCommit:    "test-software-v1",
+		MachineKind:   machineKind,
+	})
+	if err != nil {
+		t.Fatalf("PlanArtifact: %v", err)
 	}
 
 	pkgs := []*planpb.Package{
@@ -334,7 +392,7 @@ func TestCompilerClient_ThroughRealAgentAndService(t *testing.T) {
 
 	req := &pb.CompileRequest{
 		Artifact:        artRef,
-		Plan:            &planpb.PlanFile{},
+		Plan:            planFile,
 		MachineKind:     machineKind,
 		SoftwareVersion: "test-software-v1",
 		Device:          device,
@@ -361,7 +419,9 @@ func TestCompilerClient_ThroughRealAgentAndService(t *testing.T) {
 		t.Fatalf("expected compiled package key_submod_2_test in store: ok=%v err=%v", ok, err)
 	}
 
-	// On CPU, submod_6 fails toolchain compilation as a result (not an RPC error).
+	// On CPU, submod_6 fails toolchain compilation as a result (not an RPC error),
+	// and isolating its distinct bodies records every body as compiling rather than
+	// blaming a body for the non-body Float8_e8m0fnu failure.
 	if device == "cpu" {
 		var foundSubmod6 bool
 		for _, f := range report.GetFailed() {
@@ -380,6 +440,20 @@ func TestCompilerClient_ThroughRealAgentAndService(t *testing.T) {
 		storedFail, err := store.GetCompileFailure(t.Context(), "test-model", "key_submod_6_fail")
 		if err != nil || storedFail == nil {
 			t.Errorf("expected compile failure recorded in store, got: %v", storedFail)
+		}
+		submod6Targets := segmentBodyTargets(planFile, "submod_6")
+		if len(submod6Targets) == 0 {
+			t.Fatalf("expected submod_6 to have chosen bodies in emitted plan")
+		}
+		for _, target := range submod6Targets {
+			outcome, err := store.GetBodyCompileOutcome(t.Context(), target.GetOp(), target.GetBody(), machineKind, "test-software-v1")
+			if err != nil || outcome == nil {
+				t.Errorf("expected body compile outcome recorded for %s/%s, got outcome=%v err=%v", target.GetOp(), target.GetBody(), outcome, err)
+				continue
+			}
+			if !outcome.GetCompiled() {
+				t.Errorf("expected %s/%s to compile in isolation on CPU, got failure: %s", target.GetOp(), target.GetBody(), outcome.GetReason())
+			}
 		}
 	}
 
@@ -783,13 +857,19 @@ func (a *mockAgent) DescribeMachine(ctx context.Context, in *pb.DescribeMachineR
 
 type fakeTestCompiler struct {
 	pb.UnimplementedCompilerServer
-	mu           sync.Mutex
-	compileCalls int32
-	compileHook  func(req *pb.CompileRequest) (*pb.CompileResponse, error)
+	mu                 sync.Mutex
+	compileCalls       int32
+	compileBodiesCalls int32
+	compileHook        func(req *pb.CompileRequest) (*pb.CompileResponse, error)
+	compileBodiesHook  func(req *pb.CompileBodiesRequest) (*pb.CompileBodiesResponse, error)
 }
 
 func (s *fakeTestCompiler) calls() int32 {
 	return atomic.LoadInt32(&s.compileCalls)
+}
+
+func (s *fakeTestCompiler) bodyCalls() int32 {
+	return atomic.LoadInt32(&s.compileBodiesCalls)
 }
 
 func startFakeCompilerServer(t *testing.T, srv *fakeTestCompiler, opts ...grpc.ServerOption) (string, func()) {
@@ -916,4 +996,262 @@ func (s *fakeTestCompiler) Compile(ctx context.Context, req *pb.CompileRequest) 
 			MachineKind: req.GetMachineKind(),
 		},
 	}, nil
+}
+
+func (s *fakeTestCompiler) CompileBodies(ctx context.Context, req *pb.CompileBodiesRequest) (*pb.CompileBodiesResponse, error) {
+	atomic.AddInt32(&s.compileBodiesCalls, 1)
+	s.mu.Lock()
+	hook := s.compileBodiesHook
+	s.mu.Unlock()
+
+	if hook != nil {
+		return hook(req)
+	}
+	outcomes := make([]*planpb.BodyCompileOutcome, len(req.GetTargets()))
+	for i, target := range req.GetTargets() {
+		outcomes[i] = &planpb.BodyCompileOutcome{
+			Op:              target.GetOp(),
+			Body:            target.GetBody(),
+			MachineKind:     req.GetMachineKind(),
+			SoftwareVersion: req.GetSoftwareVersion(),
+			Compiled:        true,
+		}
+	}
+	return &pb.CompileBodiesResponse{Outcomes: outcomes}, nil
+}
+
+func TestCompilerClient_IsolatesDistinctBodiesAndReplans(t *testing.T) {
+	const (
+		machineKind = "gpu:nvidia l4"
+		swVersion   = "v-iso-1"
+		failReason  = "ptxas: fp8 instruction unsupported"
+	)
+
+	var seenTargets []*pb.BodyCompileTarget
+	fakeComp := &fakeTestCompiler{
+		compileHook: func(req *pb.CompileRequest) (*pb.CompileResponse, error) {
+			var failed []*planpb.CompileFailure
+			for _, pkg := range req.GetPackages() {
+				failed = append(failed, &planpb.CompileFailure{
+					Package:         pkg,
+					MachineKind:     req.GetMachineKind(),
+					SoftwareVersion: req.GetSoftwareVersion(),
+					Reason:          failReason,
+				})
+			}
+			return &pb.CompileResponse{
+				Report: &planpb.PackageReport{
+					Failed:      failed,
+					MachineKind: req.GetMachineKind(),
+				},
+			}, nil
+		},
+		compileBodiesHook: func(req *pb.CompileBodiesRequest) (*pb.CompileBodiesResponse, error) {
+			seenTargets = append(seenTargets, req.GetTargets()...)
+			outcomes := make([]*planpb.BodyCompileOutcome, len(req.GetTargets()))
+			for i, target := range req.GetTargets() {
+				if target.GetOp() == "vxpu::fp8_linear" && target.GetBody() == "gpu-fp8-gemv" {
+					outcomes[i] = &planpb.BodyCompileOutcome{
+						Op:              target.GetOp(),
+						Body:            target.GetBody(),
+						MachineKind:     req.GetMachineKind(),
+						SoftwareVersion: req.GetSoftwareVersion(),
+						Compiled:        false,
+						Reason:          failReason,
+					}
+					continue
+				}
+				outcomes[i] = &planpb.BodyCompileOutcome{
+					Op:              target.GetOp(),
+					Body:            target.GetBody(),
+					MachineKind:     req.GetMachineKind(),
+					SoftwareVersion: req.GetSoftwareVersion(),
+					Compiled:        true,
+				}
+			}
+			return &pb.CompileBodiesResponse{Outcomes: outcomes}, nil
+		},
+	}
+
+	endpoint, cleanup := startFakeCompilerServer(t, fakeComp)
+	defer cleanup()
+
+	agentMock := newMockAgent()
+	agentMock.startHook = func(id string) (*pb.ProcessStatus, error) {
+		return &pb.ProcessStatus{Id: id, Process: "compiler", State: "running", Endpoint: endpoint}, nil
+	}
+
+	// Segment submod_0 has 4 call sites sharing 2 distinct (op, body) pairs.
+	plan := &planpb.PlanFile{
+		Sites: []*planpb.PlanSite{
+			{Id: "fp8_linear_0", Body: "gpu-fp8-gemv"},
+			{Id: "fp8_linear_1", Body: "gpu-fp8-gemv"},
+			{Id: "rotary_0", Body: "gpu-triton"},
+			{Id: "rotary_1", Body: "gpu-triton"},
+		},
+		Segments: []*planpb.Segment{
+			{
+				Name: "submod_0",
+				CallSites: []*planpb.CallSite{
+					{Node: "fp8_linear_0", Op: "vxpu::fp8_linear"},
+					{Node: "fp8_linear_1", Op: "vxpu::fp8_linear"},
+					{Node: "rotary_0", Op: "vxpu::rotary"},
+					{Node: "rotary_1", Op: "vxpu::rotary"},
+				},
+			},
+			{
+				Name: "submod_1",
+				CallSites: []*planpb.CallSite{
+					{Node: "fp8_linear_0", Op: "vxpu::fp8_linear"},
+					{Node: "rotary_0", Op: "vxpu::rotary"},
+				},
+			},
+		},
+	}
+
+	store := newTestStore()
+	client := NewCompilerClient(agentMock, store)
+
+	rep, err := client.Compile(t.Context(), "test-model", &pb.CompileRequest{
+		Artifact:        "vxpu-artifacts/test-model:v1",
+		Plan:            plan,
+		MachineKind:     machineKind,
+		SoftwareVersion: swVersion,
+		Device:          "cuda",
+		Packages:        []*planpb.Package{{Name: "submod_0", Key: "pkg_0"}},
+	})
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	if got := fakeComp.bodyCalls(); got != 1 {
+		t.Fatalf("CompileBodies calls = %d, want 1", got)
+	}
+	if len(seenTargets) != 2 {
+		t.Fatalf("isolated targets = %d, want 2 distinct (op, body) pairs: %+v", len(seenTargets), seenTargets)
+	}
+	if seenTargets[0].GetOp() != "vxpu::fp8_linear" || seenTargets[0].GetNode() != "fp8_linear_0" {
+		t.Errorf("first target = %+v, want vxpu::fp8_linear at fp8_linear_0", seenTargets[0])
+	}
+	if seenTargets[1].GetOp() != "vxpu::rotary" || seenTargets[1].GetNode() != "rotary_0" {
+		t.Errorf("second target = %+v, want vxpu::rotary at rotary_0", seenTargets[1])
+	}
+	if len(rep.GetBodyOutcomes()) != 2 {
+		t.Fatalf("report.BodyOutcomes = %d, want 2", len(rep.GetBodyOutcomes()))
+	}
+
+	// Second failure referencing the same already-recorded bodies must cost 0 new builds.
+	_, err = client.Compile(t.Context(), "test-model", &pb.CompileRequest{
+		Artifact:        "vxpu-artifacts/test-model:v1",
+		Plan:            plan,
+		MachineKind:     machineKind,
+		SoftwareVersion: swVersion,
+		Device:          "cuda",
+		Packages:        []*planpb.Package{{Name: "submod_1", Key: "pkg_1"}},
+	})
+	if err != nil {
+		t.Fatalf("second Compile: %v", err)
+	}
+	if got := fakeComp.bodyCalls(); got != 1 {
+		t.Fatalf("CompileBodies calls after second failure = %d, want 1 (no redundant builds)", got)
+	}
+
+	// Replanning with the same store avoids gpu-fp8-gemv and picks the catalog's next body.
+	cat, err := DefaultKernelCatalog()
+	if err != nil {
+		t.Fatalf("DefaultKernelCatalog: %v", err)
+	}
+	sites := []*planpb.CallSite{
+		{Node: "fp8_linear_0", Op: "vxpu::fp8_linear", Rows: 1, Dtype: "bfloat16"},
+		{Node: "rotary_0", Op: "vxpu::rotary", Rows: 1, Dtype: "bfloat16"},
+	}
+	planned, err := PlanSites(t.Context(), sites, cat, nil, "cuda", PlanOptions{
+		Store:           store,
+		MachineKind:     machineKind,
+		SoftwareVersion: swVersion,
+	})
+	if err != nil {
+		t.Fatalf("PlanSites: %v", err)
+	}
+	if planned[0].GetBody() != "gpu-bf16-copy" {
+		t.Errorf("replanned fp8_linear body = %q, want %q", planned[0].GetBody(), "gpu-bf16-copy")
+	}
+	if !strings.Contains(planned[0].GetBodyReason(), failReason) {
+		t.Errorf("replanned fp8_linear body_reason = %q, want substring %q", planned[0].GetBodyReason(), failReason)
+	}
+	if planned[1].GetBody() != "gpu-triton" {
+		t.Errorf("replanned rotary body = %q, want %q", planned[1].GetBody(), "gpu-triton")
+	}
+}
+
+func TestCompilerClient_CombinationFailureBlamesNoBody(t *testing.T) {
+	const (
+		machineKind = "cpu:test:avx512"
+		swVersion   = "v-combo-1"
+		comboReason = "combination error: Float8_e8m0fnu"
+	)
+
+	fakeComp := &fakeTestCompiler{
+		compileHook: func(req *pb.CompileRequest) (*pb.CompileResponse, error) {
+			return &pb.CompileResponse{
+				Report: &planpb.PackageReport{
+					Failed: []*planpb.CompileFailure{{
+						Package:         req.GetPackages()[0],
+						MachineKind:     req.GetMachineKind(),
+						SoftwareVersion: req.GetSoftwareVersion(),
+						Reason:          comboReason,
+					}},
+					MachineKind: req.GetMachineKind(),
+				},
+			}, nil
+		},
+	}
+
+	endpoint, cleanup := startFakeCompilerServer(t, fakeComp)
+	defer cleanup()
+
+	agentMock := newMockAgent()
+	agentMock.startHook = func(id string) (*pb.ProcessStatus, error) {
+		return &pb.ProcessStatus{Id: id, Process: "compiler", State: "running", Endpoint: endpoint}, nil
+	}
+
+	plan := &planpb.PlanFile{
+		Sites: []*planpb.PlanSite{
+			{Id: "fp8_linear_0", Body: "reference"},
+			{Id: "hc_sinkhorn_0", Body: "reference"},
+		},
+		Segments: []*planpb.Segment{{
+			Name: "submod_6",
+			CallSites: []*planpb.CallSite{
+				{Node: "fp8_linear_0", Op: "vxpu::fp8_linear"},
+				{Node: "hc_sinkhorn_0", Op: "vxpu::hc_sinkhorn"},
+			},
+		}},
+	}
+
+	store := newTestStore()
+	client := NewCompilerClient(agentMock, store)
+	_, err := client.Compile(t.Context(), "test-model", &pb.CompileRequest{
+		Artifact:        "vxpu-artifacts/test-model:v1",
+		Plan:            plan,
+		MachineKind:     machineKind,
+		SoftwareVersion: swVersion,
+		Device:          "cpu",
+		Packages:        []*planpb.Package{{Name: "submod_6", Key: "pkg_6"}},
+	})
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+
+	// Both bodies compiled alone; neither is blamed.
+	for _, pair := range [][2]string{{"vxpu::fp8_linear", "reference"}, {"vxpu::hc_sinkhorn", "reference"}} {
+		outcome, err := store.GetBodyCompileOutcome(t.Context(), pair[0], pair[1], machineKind, swVersion)
+		if err != nil || outcome == nil || !outcome.GetCompiled() {
+			t.Errorf("body %s/%s outcome = (%+v, %v), want compiled=true", pair[0], pair[1], outcome, err)
+		}
+	}
+	// Package failure stays recorded.
+	pkgFail, err := store.GetCompileFailure(t.Context(), "test-model", "pkg_6")
+	if err != nil || pkgFail == nil || pkgFail.GetReason() != comboReason {
+		t.Errorf("package failure = (%+v, %v), want reason %q", pkgFail, err, comboReason)
+	}
 }

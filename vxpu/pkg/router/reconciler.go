@@ -811,7 +811,11 @@ func (r *ModelReconciler) Reconcile(ctx context.Context, key string) error {
 			}
 		}
 		if desired.Request != nil && desired.Request.ManifestJson != "" && reqCopy.PlanFile == nil {
-			planFile, err := emitPlanForExecutorInfo(ctx, info, agentClient, desired.Request)
+			var store kernelplan.PackageStore
+			if r.server.weightStore != nil {
+				store = r.server.weightStore
+			}
+			planFile, err := emitPlanForExecutorInfo(ctx, info, agentClient, store, desired.Request)
 			if err != nil {
 				if isRefusal(err) {
 					r.setStatus(ctx, key, InstanceStatus{Phase: InstancePhaseRefused, LastError: err, ObservedGeneration: desired.Generation})
@@ -920,8 +924,10 @@ func planPackageKeys(pf *planpb.PlanFile) []string {
 
 // emitPlanForExecutorInfo derives a PlanFile for req targeting the probed
 // executor described by info. It reads the software version from agentClient,
-// or falls back to info.Probe when no agent is attached.
-func emitPlanForExecutorInfo(ctx context.Context, info *executorInfo, agentClient pb.AgentClient, req *pb.LoadModelRequest) (*planpb.PlanFile, error) {
+// or falls back to info.Probe when no agent is attached. When store is non-nil
+// and the executor reports a software version, PlanArtifact consults recorded
+// body compile outcomes in store.
+func emitPlanForExecutorInfo(ctx context.Context, info *executorInfo, agentClient pb.AgentClient, store kernelplan.PackageStore, req *pb.LoadModelRequest) (*planpb.PlanFile, error) {
 	machineKind, err := executorMachineKind(info)
 	if err != nil {
 		return nil, status.Errorf(codes.FailedPrecondition, "plan emit: %v", err)
@@ -930,6 +936,10 @@ func emitPlanForExecutorInfo(ctx context.Context, info *executorInfo, agentClien
 	if err != nil {
 		return nil, err
 	}
+	var planStore kernelplan.PackageStore
+	if store != nil && softwareVersion != "" {
+		planStore = store
+	}
 	planFile, err := kernelplan.PlanArtifact(ctx, kernelplan.EmitOptions{
 		ManifestBytes: []byte(req.ManifestJson),
 		BindingBytes:  []byte(req.BindingJson),
@@ -937,10 +947,14 @@ func emitPlanForExecutorInfo(ctx context.Context, info *executorInfo, agentClien
 		TreeCommit:    softwareVersion,
 		MachineKind:   machineKind,
 		Goal:          req.Goal,
+		Store:         planStore,
 	})
 	if err != nil {
 		if stderrors.Is(err, kernelplan.ErrSoftwareVersionRequired) {
 			return nil, status.Error(codes.FailedPrecondition, "plan emit: the router does not yet know the executor's software version and so cannot name packages")
+		}
+		if stderrors.Is(err, kernelplan.ErrOutcomeStore) {
+			return nil, status.Errorf(codes.Unavailable, "plan emit: %v", err)
 		}
 		return nil, status.Errorf(codes.InvalidArgument, "plan emit: %v", err)
 	}

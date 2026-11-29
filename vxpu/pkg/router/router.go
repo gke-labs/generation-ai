@@ -1029,7 +1029,11 @@ func (s *Server) loadExternalArtifact(ctx context.Context, req *pb.LoadModelRequ
 		return "", err
 	}
 	if req.ManifestJson != "" && reqCopy.PlanFile == nil {
-		planFile, err := emitPlanForExecutorInfo(ctx, info, nil, req)
+		var store kernelplan.PackageStore
+		if s.weightStore != nil {
+			store = s.weightStore
+		}
+		planFile, err := emitPlanForExecutorInfo(ctx, info, nil, store, req)
 		if err != nil {
 			return "", err
 		}

@@ -168,6 +168,11 @@ type PackageSpec struct {
 // executor software version.
 var ErrSoftwareVersionRequired = errors.New("software version is required")
 
+// ErrOutcomeStore reports a failure reading recorded body compile outcomes from
+// the package store. Callers can distinguish transient store outages from plan
+// refusals with errors.Is(err, ErrOutcomeStore).
+var ErrOutcomeStore = errors.New("outcome store")
+
 // PackageKey computes the deterministic content key for a compiled segment package.
 func PackageKey(spec PackageSpec) (string, error) {
 	if spec.SoftwareVersion == "" {
