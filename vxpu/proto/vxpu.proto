@@ -501,8 +501,8 @@ enum InstancePhase {
 }
 
 // FleetModel describes one registered or active model known to the router.
-// Operational status lives on each physical instance rather than on the model,
-// so different physical plans are never aggregated together.
+// Operational status and execution timings live on each physical instance rather
+// than on the model, so different physical plans are never aggregated together.
 message FleetModel {
   // Model is the Hugging Face repository or model name.
   string model = 1;
@@ -510,6 +510,55 @@ message FleetModel {
   string commit = 2;
   // Artifact is the compiled artifact reference (repository:tag) when loaded by name.
   string artifact = 3;
+  // InstanceCount is the number of physical instances currently tracked for this model.
+  int32 instance_count = 4;
+  // ServingInstances is the number of tracked physical instances currently in INSTANCE_PHASE_PASSED.
+  int32 serving_instances = 5;
+  // MachineKinds lists the sorted distinct machine kinds hosting instances of this model.
+  repeated string machine_kinds = 6;
+}
+
+// SegmentLiveTiming records live measured execution time for one decode segment on an instance.
+message SegmentLiveTiming {
+  // Name is the segment identifier from the partitioned decode graph, such as "submod_0".
+  string name = 1;
+  // MsPerStep is the median measured execution time of this segment per decode step (unit: milliseconds).
+  double ms_per_step = 2;
+  // Percent is this segment's percentage share of the sum of measured segment times in a step, from 0 to 100.
+  double percent = 3;
+}
+
+// InstanceLiveStats records live serving statistics for one physical model instance.
+// All figures belong strictly to one physical plan identity (plan_hash) and reset
+// when the instance reloads under a different plan, so measurements are never aggregated
+// across different physical plans.
+message InstanceLiveStats {
+  // PlanHash is the physical execution plan identity that these statistics belong to.
+  string plan_hash = 1;
+  // InFlight is the number of inference requests currently executing or waiting on this instance.
+  int32 in_flight = 2;
+  // Queued is the number of in-flight requests waiting behind the active request on this instance.
+  int32 queued = 3;
+  // TotalRequests is the total number of completed inference requests observed for this plan.
+  int64 total_requests = 4;
+  // TotalTokens is the total number of generated tokens observed for this plan.
+  int64 total_tokens = 5;
+  // WindowSeconds is the length of the rolling rate window (unit: seconds).
+  double window_seconds = 6;
+  // RequestsPerSecond is the completed request rate over the rolling window (unit: requests/second).
+  double requests_per_second = 7;
+  // TokensPerSecond is the generated token rate over the rolling window (unit: tokens/second).
+  double tokens_per_second = 8;
+  // MedianMsPerToken is the median per-token latency across recent requests in the window (unit: milliseconds/token).
+  optional double median_ms_per_token = 9;
+  // MedianStepMs is the median decode step latency reported by telemetry in the window (unit: milliseconds).
+  optional double median_step_ms = 10;
+  // MedianPrefillMs is the median prefill latency across recent requests in the window (unit: milliseconds).
+  optional double median_prefill_ms = 11;
+  // SegmentTimes lists median per-segment decode step timings reported by telemetry, in segment execution order.
+  repeated SegmentLiveTiming segment_times = 12;
+  // LastRequestRfc3339 is the RFC 3339 timestamp of the most recent completed request on this instance.
+  string last_request_rfc3339 = 13;
 }
 
 // FleetInstance describes one physical model instance tracked by the router.
@@ -538,6 +587,10 @@ message FleetInstance {
   string last_error = 11;
   // NextAttemptRfc3339 is the RFC 3339 timestamp of the next retry when phase is INSTANCE_PHASE_FAILED.
   string next_attempt_rfc3339 = 12;
+  // LiveStats records live serving throughput, queue depth, and step timings for this instance's current plan.
+  InstanceLiveStats live_stats = 13;
+  // HasLiveMeasurements reports whether live step or segment timings are available for EXPLAIN ANALYZE.
+  bool has_live_measurements = 14;
 }
 
 // RouterStatus is the read-only snapshot of the router's models and physical instances
@@ -547,6 +600,19 @@ message RouterStatus {
   repeated FleetModel models = 1;
   // Instances lists each physical model instance and its reconciler status.
   repeated FleetInstance instances = 2;
+}
+
+// ModelStatus is the read-only management view for one model.
+// It separates the model's plan-independent metadata and logical decode plan from
+// each physical instance and its per-plan live statistics.
+message ModelStatus {
+  // Model holds plan-independent summary metadata for this model (never timings).
+  FleetModel model = 1;
+  // LogicalPlan holds the model's logical decode structure (segments and call sites) without
+  // physical plan choices or execution measurements, when a decode graph is available.
+  plan.v1alpha1.ModelTree logical_plan = 2;
+  // Instances lists each physical instance tracked for this model, with its own physical plan and live statistics.
+  repeated FleetInstance instances = 3;
 }
 
 

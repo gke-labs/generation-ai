@@ -36,10 +36,19 @@ import (
 	"github.com/gke-labs/generation-ai/vxpu/pkg/kernelplan"
 )
 
+//go:embed mgmtui/common.css
+var mgmtCommonCSS string
+
 //go:embed mgmtui/index.html
 var mgmtIndexHTML string
 
-var mgmtIndexTemplate = template.Must(template.New("mgmt-index").Funcs(template.FuncMap{
+//go:embed mgmtui/model.html
+var mgmtModelHTML string
+
+var mgmtTemplateFuncs = template.FuncMap{
+	"commonCSS": func() template.CSS {
+		return template.CSS(mgmtCommonCSS)
+	},
 	"formatPhase": func(p pb.InstancePhase) string {
 		switch p {
 		case pb.InstancePhase_INSTANCE_PHASE_NOT_LOADED:
@@ -78,21 +87,48 @@ var mgmtIndexTemplate = template.Must(template.New("mgmt-index").Funcs(template.
 		}
 		return h
 	},
-	"pathEscape": url.PathEscape,
-}).Parse(mgmtIndexHTML))
+	"pathEscape":      url.PathEscape,
+	"pathEscapeModel": escapeModelPath,
+	"formatFloat": func(v float64, prec int) string {
+		return fmt.Sprintf("%.*f", prec, v)
+	},
+	"join": strings.Join,
+}
+
+var (
+	mgmtIndexTemplate = template.Must(template.New("mgmt-index").Funcs(mgmtTemplateFuncs).Parse(mgmtIndexHTML))
+	mgmtModelTemplate = template.Must(template.New("mgmt-model").Funcs(mgmtTemplateFuncs).Parse(mgmtModelHTML))
+	mgmtPlanNavTmpl   = template.Must(template.New("mgmt-plan-nav").Funcs(mgmtTemplateFuncs).Parse(
+		`<nav style="padding:10px 24px;background:#161b22;border-bottom:1px solid #30363d;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;font-size:13px;color:#8b949e;display:flex;gap:8px;align-items:center;">` +
+			`<a href="/" style="color:#58a6ff;text-decoration:none;">vXPU Router</a>` +
+			`{{if .Model}}<span>/</span><a href="/models/{{pathEscapeModel .Model}}" style="color:#58a6ff;text-decoration:none;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;">{{.Model}}</a>{{end}}` +
+			`<span>/</span><span style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;color:#c9d1d9;">instance {{shortHash .Key}}</span>` +
+			`</nav>`))
+)
 
 var (
 	errInstanceNotFound = stderrors.New("instance not found")
+	errModelNotFound    = stderrors.New("model not found")
 	errPlanUnavailable  = stderrors.New("instance has no execution plan")
 )
 
+func escapeModelPath(model string) string {
+	parts := strings.Split(model, "/")
+	for i, p := range parts {
+		parts[i] = url.PathEscape(p)
+	}
+	return strings.Join(parts, "/")
+}
+
 // ManagementHandler returns a read-only HTTP handler for the router management UI.
-// It serves the fleet status landing page at GET / and each instance's EXPLAIN
-// plan tree at GET /instances/{key}/plan. Both URLs return HTML by default and
-// protobuf JSON when requested with Accept: application/json.
+// It serves the fleet status landing page at GET /, per-model logical plan and
+// per-instance live statistics at GET /models/{model...}, and each instance's
+// EXPLAIN / EXPLAIN ANALYZE plan tree at GET /instances/{key}/plan. Every URL
+// returns HTML by default and protobuf JSON when requested with Accept: application/json.
 func (s *Server) ManagementHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", s.handleMgmtIndex)
+	mux.HandleFunc("GET /models/{model...}", s.handleMgmtModel)
 	mux.HandleFunc("GET /instances/{key}/plan", s.handleMgmtInstancePlan)
 	return mux
 }
@@ -112,6 +148,38 @@ func (s *Server) handleMgmtIndex(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if _, err := w.Write(buf.Bytes()); err != nil {
 		klog.FromContext(r.Context()).V(2).Info("Failed to write management index response", "error", err)
+	}
+}
+
+func (s *Server) handleMgmtModel(w http.ResponseWriter, r *http.Request) {
+	model := strings.TrimSuffix(r.PathValue("model"), "/")
+	if model == "" {
+		http.Error(w, errModelNotFound.Error(), http.StatusNotFound)
+		return
+	}
+	st, err := s.FleetModelStatus(model)
+	if err != nil {
+		if stderrors.Is(err, errModelNotFound) {
+			http.Error(w, err.Error(), http.StatusNotFound)
+			return
+		}
+		klog.FromContext(r.Context()).Error(err, "Failed to build model management view", "model", model)
+		http.Error(w, fmt.Sprintf("failed to build model management view: %v", err), http.StatusInternalServerError)
+		return
+	}
+	if acceptsJSON(r) {
+		writeProtoJSON(w, r, st)
+		return
+	}
+	var buf bytes.Buffer
+	if err := mgmtModelTemplate.Execute(&buf, st); err != nil {
+		klog.FromContext(r.Context()).Error(err, "Failed to render model management page", "model", model)
+		http.Error(w, "failed to render model page", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if _, err := w.Write(buf.Bytes()); err != nil {
+		klog.FromContext(r.Context()).V(2).Info("Failed to write model page response", "model", model, "error", err)
 	}
 }
 
@@ -137,10 +205,38 @@ func (s *Server) handleMgmtInstancePlan(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "failed to render plan tree", http.StatusInternalServerError)
 		return
 	}
+	modelLink := tree.Model
+	if modelLink == key {
+		modelLink = ""
+	}
+	htmlBytes = injectPlanBreadcrumb(htmlBytes, modelLink, key)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if _, err := w.Write(htmlBytes); err != nil {
 		klog.FromContext(r.Context()).V(2).Info("Failed to write plan tree response", "key", key, "error", err)
 	}
+}
+
+func injectPlanBreadcrumb(htmlBytes []byte, model, key string) []byte {
+	var nav bytes.Buffer
+	err := mgmtPlanNavTmpl.Execute(&nav, struct {
+		Model string
+		Key   string
+	}{Model: model, Key: key})
+	if err != nil {
+		return htmlBytes
+	}
+	bodyTag := []byte("<body>")
+	idx := bytes.Index(htmlBytes, bodyTag)
+	if idx < 0 {
+		return htmlBytes
+	}
+	insertAt := idx + len(bodyTag)
+	out := make([]byte, 0, len(htmlBytes)+nav.Len()+1)
+	out = append(out, htmlBytes[:insertAt]...)
+	out = append(out, '\n')
+	out = append(out, nav.Bytes()...)
+	out = append(out, htmlBytes[insertAt:]...)
+	return out
 }
 
 // serverMgmtSnapshot holds point-in-time copies of the Server maps needed to
@@ -186,15 +282,15 @@ func (snap *serverMgmtSnapshot) machineKind(endpoint string) string {
 }
 
 // RouterStatus returns a point-in-time read-only snapshot of registered and active
-// models alongside each physical instance's status. It reads strictly from
-// in-memory state and never holds locks across network or Kubernetes API calls.
+// models alongside each physical instance's status and live statistics. It reads
+// strictly from in-memory state and never holds locks across network or Kubernetes API calls.
 func (s *Server) RouterStatus() *pb.RouterStatus {
 	var reconcilerSnaps []InstanceSnapshot
 	if s.reconciler != nil {
 		reconcilerSnaps = s.reconciler.Snapshot()
 	}
 	srvSnap := s.snapshotMgmtState()
-	instances := buildFleetInstances(reconcilerSnaps, &srvSnap)
+	instances := buildFleetInstances(reconcilerSnaps, &srvSnap, s.liveStats)
 	models := buildFleetModels(&srvSnap, instances)
 	return &pb.RouterStatus{
 		Models:    models,
@@ -202,7 +298,113 @@ func (s *Server) RouterStatus() *pb.RouterStatus {
 	}
 }
 
-func reconcilerFleetInstance(snap InstanceSnapshot, srv *serverMgmtSnapshot) *pb.FleetInstance {
+// FleetModelStatus returns the read-only management view for one model, separating
+// plan-independent model metadata and its logical decode plan from each physical
+// instance and its per-plan live statistics.
+func (s *Server) FleetModelStatus(model string) (*pb.ModelStatus, error) {
+	status := s.RouterStatus()
+
+	var matchingInstances []*pb.FleetInstance
+	for _, inst := range status.Instances {
+		if inst.Model == model {
+			matchingInstances = append(matchingInstances, inst)
+		}
+	}
+
+	var matchedModel *pb.FleetModel
+	for _, m := range status.Models {
+		if m.Model != model {
+			continue
+		}
+		if matchedModel == nil {
+			matchedModel = proto.Clone(m).(*pb.FleetModel)
+			continue
+		}
+		if matchedModel.Commit == "" && m.Commit != "" {
+			matchedModel.Commit = m.Commit
+		}
+		if matchedModel.Artifact == "" && m.Artifact != "" {
+			matchedModel.Artifact = m.Artifact
+		}
+	}
+	if matchedModel == nil && len(matchingInstances) == 0 {
+		return nil, errModelNotFound
+	}
+	if matchedModel == nil {
+		matchedModel = &pb.FleetModel{Model: model}
+	}
+	populateModelCounts(matchedModel, matchingInstances, false)
+
+	logicalPlan, err := s.modelLogicalPlan(matchedModel.Model, matchingInstances)
+	if err != nil {
+		return nil, err
+	}
+
+	return &pb.ModelStatus{
+		Model:       matchedModel,
+		LogicalPlan: logicalPlan,
+		Instances:   matchingInstances,
+	}, nil
+}
+
+func (s *Server) modelLogicalPlan(modelName string, instances []*pb.FleetInstance) (*planpb.ModelTree, error) {
+	if s.reconciler == nil {
+		return nil, nil
+	}
+	var fallbackPlan *planpb.PlanFile
+	for _, inst := range instances {
+		data, ok := s.reconciler.InstancePlan(inst.Key)
+		if !ok {
+			continue
+		}
+		if len(data.DecodeGraph) > 0 {
+			segments, err := kernelplan.ReadSegmentsFromBytes(data.DecodeGraph, []byte(data.ManifestJSON), []byte(data.BindingJSON))
+			if err != nil {
+				return nil, fmt.Errorf("read decode graph segments: %w", err)
+			}
+			return kernelplan.BuildModelTree(modelName, segments), nil
+		}
+		if fallbackPlan == nil && data.Plan != nil && len(data.Plan.Segments) > 0 {
+			fallbackPlan = data.Plan
+		}
+	}
+	if fallbackPlan == nil {
+		return nil, nil
+	}
+	segments := make([]*planpb.Segment, 0, len(fallbackPlan.Segments))
+	for _, seg := range fallbackPlan.Segments {
+		if seg == nil {
+			continue
+		}
+		// Keep strictly logical structure (no physical Run mode, package key, or timings).
+		logicalSeg := &planpb.Segment{
+			Name: seg.Name,
+			Host: seg.Host,
+		}
+		for _, r := range seg.Reads {
+			logicalSeg.Reads = append(logicalSeg.Reads, proto.Clone(r).(*planpb.Value))
+		}
+		for _, w := range seg.Writes {
+			logicalSeg.Writes = append(logicalSeg.Writes, proto.Clone(w).(*planpb.Value))
+		}
+		segments = append(segments, logicalSeg)
+	}
+	return kernelplan.BuildModelTree(modelName, segments), nil
+}
+
+func attachInstanceLiveStats(inst *pb.FleetInstance, live *liveStatsStore) {
+	if live == nil || inst == nil {
+		return
+	}
+	stats := live.Snapshot(inst.Key, inst.PlanHash)
+	if stats == nil {
+		return
+	}
+	inst.LiveStats = stats
+	inst.HasLiveMeasurements = len(stats.SegmentTimes) > 0 || stats.MedianStepMs != nil
+}
+
+func reconcilerFleetInstance(snap InstanceSnapshot, srv *serverMgmtSnapshot, live *liveStatsStore) *pb.FleetInstance {
 	model := snap.Model
 	artifact := ""
 	if ref, ok := srv.keyModel[snap.Key]; ok {
@@ -219,7 +421,7 @@ func reconcilerFleetInstance(snap InstanceSnapshot, srv *serverMgmtSnapshot) *pb
 	if !snap.Status.NextAttempt.IsZero() {
 		nextAttempt = snap.Status.NextAttempt.UTC().Format(time.RFC3339)
 	}
-	return &pb.FleetInstance{
+	inst := &pb.FleetInstance{
 		Key:                snap.Key,
 		Model:              model,
 		Artifact:           artifact,
@@ -233,14 +435,16 @@ func reconcilerFleetInstance(snap InstanceSnapshot, srv *serverMgmtSnapshot) *pb
 		LastError:          lastErr,
 		NextAttemptRfc3339: nextAttempt,
 	}
+	attachInstanceLiveStats(inst, live)
+	return inst
 }
 
-func buildFleetInstances(reconcilerSnaps []InstanceSnapshot, srv *serverMgmtSnapshot) []*pb.FleetInstance {
+func buildFleetInstances(reconcilerSnaps []InstanceSnapshot, srv *serverMgmtSnapshot, live *liveStatsStore) []*pb.FleetInstance {
 	instances := make([]*pb.FleetInstance, 0, len(reconcilerSnaps))
 	seen := make(map[string]bool, len(reconcilerSnaps))
 	for _, snap := range reconcilerSnaps {
 		seen[snap.Key] = true
-		instances = append(instances, reconcilerFleetInstance(snap, srv))
+		instances = append(instances, reconcilerFleetInstance(snap, srv, live))
 	}
 
 	// Include external executor instances that do not yet run through the reconciler.
@@ -263,7 +467,7 @@ func buildFleetInstances(reconcilerSnaps []InstanceSnapshot, srv *serverMgmtSnap
 		if ms.err != nil {
 			lastErr = ms.err.Error()
 		}
-		instances = append(instances, &pb.FleetInstance{
+		inst := &pb.FleetInstance{
 			Key:         key,
 			Model:       ref.Model,
 			Artifact:    ref.Artifact,
@@ -271,7 +475,9 @@ func buildFleetInstances(reconcilerSnaps []InstanceSnapshot, srv *serverMgmtSnap
 			Executor:    ep,
 			MachineKind: srv.machineKind(ep),
 			LastError:   lastErr,
-		})
+		}
+		attachInstanceLiveStats(inst, live)
+		instances = append(instances, inst)
 	}
 
 	sort.Slice(instances, func(i, j int) bool {
@@ -281,6 +487,38 @@ func buildFleetInstances(reconcilerSnaps []InstanceSnapshot, srv *serverMgmtSnap
 		return instances[i].Key < instances[j].Key
 	})
 	return instances
+}
+
+func populateModelCounts(m *pb.FleetModel, instances []*pb.FleetInstance, matchArtifact bool) {
+	var count, serving int32
+	machineSet := make(map[string]bool)
+	for _, inst := range instances {
+		if inst.Model != m.Model {
+			continue
+		}
+		if matchArtifact && m.Artifact != "" && inst.Artifact != "" && inst.Artifact != m.Artifact {
+			continue
+		}
+		count++
+		if inst.Phase == pb.InstancePhase_INSTANCE_PHASE_PASSED {
+			serving++
+		}
+		if inst.MachineKind != "" {
+			machineSet[inst.MachineKind] = true
+		}
+	}
+	m.InstanceCount = count
+	m.ServingInstances = serving
+	if len(machineSet) > 0 {
+		kinds := make([]string, 0, len(machineSet))
+		for k := range machineSet {
+			kinds = append(kinds, k)
+		}
+		sort.Strings(kinds)
+		m.MachineKinds = kinds
+	} else {
+		m.MachineKinds = nil
+	}
 }
 
 func buildFleetModels(srv *serverMgmtSnapshot, instances []*pb.FleetInstance) []*pb.FleetModel {
@@ -326,6 +564,7 @@ func buildFleetModels(srv *serverMgmtSnapshot, instances []*pb.FleetInstance) []
 	}
 	models := make([]*pb.FleetModel, 0, len(modelSet))
 	for _, m := range modelSet {
+		populateModelCounts(m, instances, true)
 		models = append(models, m)
 	}
 	sort.Slice(models, func(i, j int) bool {
@@ -340,8 +579,9 @@ func buildFleetModels(srv *serverMgmtSnapshot, instances []*pb.FleetInstance) []
 	return models
 }
 
-// InstanceModelTree builds the EXPLAIN ModelTree for one physical instance
-// tracked by the reconciler without performing network or Kubernetes API calls.
+// InstanceModelTree builds the EXPLAIN or live EXPLAIN ANALYZE ModelTree for one
+// physical instance tracked by the reconciler without performing network or
+// Kubernetes API calls.
 func (s *Server) InstanceModelTree(key string) (*planpb.ModelTree, error) {
 	if s.reconciler == nil {
 		return nil, errInstanceNotFound
@@ -379,8 +619,17 @@ func (s *Server) InstanceModelTree(key string) (*planpb.ModelTree, error) {
 		}
 	}
 
+	planHash := s.reconciler.PlanHash(key)
+	if planHash == "" {
+		planHash = data.Plan.GetPlanHash()
+	}
+	var liveRecord *planpb.PlanFile
+	if s.liveStats != nil {
+		liveRecord = s.liveStats.LiveRecord(key, planHash)
+	}
+
 	tree := kernelplan.BuildModelTree(modelName, segments)
-	if err := kernelplan.AttachPlan(tree, "", data.Plan, nil); err != nil {
+	if err := kernelplan.AttachPlan(tree, "", data.Plan, liveRecord); err != nil {
 		return nil, fmt.Errorf("attach plan: %w", err)
 	}
 	return tree, nil

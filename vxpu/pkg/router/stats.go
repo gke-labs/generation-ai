@@ -282,8 +282,12 @@ func (st *statsStore) write(ctx context.Context, model string, recs []requestRec
 }
 
 // UseStats records statistics for models served by name, with execution
-// telemetry on every Nth request (0: none). Needs modelstore.
+// telemetry on every Nth request (0: none). Needs modelstore for persistent
+// batches; live per-instance management statistics always use this cadence.
 func (s *Server) UseStats(telemetryEvery int) {
+	if s.liveStats != nil {
+		s.liveStats.SetTelemetryEvery(telemetryEvery)
+	}
 	if s.weightStore != nil {
 		s.stats = newStatsStore(s.weightStore, telemetryEvery)
 	}
