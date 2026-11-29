@@ -679,6 +679,7 @@ class ScoreTest(unittest.TestCase):
                 "vxpu::int4_linear": ("1x4096->14336",),
                 "vxpu::int4_moe": ("1x2048->768 e=128 k=8",),
                 "vxpu::int4_moe_swiglu": ("1x2048->768 e=128 k=8",),
+                "vxpu::moe_topk_softmax": ("1x128 k=8",),
                 "vxpu::rotary": ("1x1x64x64",),
             },
         )

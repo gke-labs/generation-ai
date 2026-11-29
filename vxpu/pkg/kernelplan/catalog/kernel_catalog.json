@@ -437,6 +437,29 @@
       "kind": "SITE_KIND_ATTENTION"
     },
     {
+      "op": "vxpu::moe_topk_softmax",
+      "name": "gpu_triton",
+      "devices": [
+        "cuda"
+      ],
+      "numerics": "rounding",
+      "lowerable": true,
+      "kind": "SITE_KIND_EXPERT_OP",
+      "condition": {
+        "max_rows": 8
+      }
+    },
+    {
+      "op": "vxpu::moe_topk_softmax",
+      "name": "reference",
+      "devices": [
+        "cpu",
+        "cuda"
+      ],
+      "numerics": "bit-identical",
+      "kind": "SITE_KIND_EXPERT_OP"
+    },
+    {
       "op": "vxpu::read",
       "name": "reference",
       "devices": [

@@ -44,6 +44,7 @@ from .kernels.fused_qk_norm_rope import validate_fused_qk_norm_rope_args
 from .kernels.int4_linear import validate_int4_linear_args
 from .kernels.int4_moe import validate_int4_moe_args
 from .kernels.int4_moe_swiglu import validate_int4_moe_swiglu_args
+from .kernels.moe_topk_softmax import validate_moe_topk_softmax_args
 from .plan import default_plan, implementation
 
 
@@ -1513,6 +1514,80 @@ def _(
     return q.new_empty(q.shape), k.new_empty(k.shape)
 
 
+@custom_op("vxpu::moe_topk_softmax", mutates_args=())
+def moe_topk_softmax(
+    logits: torch.Tensor,
+    top_k: int,
+    renormalize: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Computes fp32 softmax, deterministic top-k expert selection, and optional weight renormalization.
+
+    Takes router logits with shape [..., E], selects the top_k experts per row with
+    lowest-index tie-breaking, optionally divides selected weights by their sum, and
+    returns (topk_weights [..., top_k] in logits.dtype, topk_ids [..., top_k] in int64).
+    """
+    validate_moe_topk_softmax_args(logits, top_k, renormalize)
+    if logits.is_meta:
+        out_shape = tuple(logits.shape[:-1]) + (top_k,)
+        return (
+            logits.new_empty(out_shape),
+            logits.new_empty(out_shape, dtype=torch.int64),
+        )
+    impl = select("vxpu::moe_topk_softmax", logits, top_k, renormalize)
+    return impl.fn(logits, top_k, renormalize)
+
+
+def _moe_topk_softmax_context(
+    logits: torch.Tensor,
+    top_k: int,
+    renormalize: bool = True,
+) -> tuple[str, str, dict[str, Any]]:
+    num_experts = validate_moe_topk_softmax_args(logits, top_k, renormalize)
+    rows = logits.numel() // num_experts
+    return (
+        logits.device.type,
+        f"{rows}x{num_experts} k={top_k}",
+        {"rows": rows},
+    )
+
+
+@implementation(
+    "vxpu::moe_topk_softmax",
+    "reference",
+    ("cpu", "cuda"),
+    "bit-identical",
+    "fp32 softmax, stable descending top-k selection, and optional renormalization",
+    reference=True,
+)
+def _moe_topk_softmax_reference(
+    logits: torch.Tensor,
+    top_k: int,
+    renormalize: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    validate_moe_topk_softmax_args(logits, top_k, renormalize)
+    probs = torch.nn.functional.softmax(logits, dim=-1, dtype=torch.float32)
+    sorted_probs, sorted_ids = torch.sort(probs, dim=-1, descending=True, stable=True)
+    weights = sorted_probs[..., :top_k]
+    indices = sorted_ids[..., :top_k]
+    if renormalize:
+        weights = weights / weights.sum(dim=-1, keepdim=True)
+    return weights.to(logits.dtype).contiguous(), indices.to(torch.int64).contiguous()
+
+
+@moe_topk_softmax.register_fake
+def _(
+    logits: torch.Tensor,
+    top_k: int,
+    renormalize: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    validate_moe_topk_softmax_args(logits, top_k, renormalize)
+    out_shape = tuple(logits.shape[:-1]) + (top_k,)
+    return (
+        logits.new_empty(out_shape),
+        logits.new_empty(out_shape, dtype=torch.int64),
+    )
+
+
 @implementation("vxpu::read", "reference", ("cpu", "cuda"), "bit-identical",
                 "reads every byte into registers and sums to a scalar", reference=True)
 def _read_reference(x):
@@ -1545,6 +1620,7 @@ SELECTION = {
     "vxpu::int4_linear": _int4_linear_context,
     "vxpu::int4_moe": _int4_moe_context,
     "vxpu::int4_moe_swiglu": _int4_moe_swiglu_context,
+    "vxpu::moe_topk_softmax": _moe_topk_softmax_context,
     "vxpu::rotary": _rotary_context,
     "vxpu::read": _read_context,
     "vxpu::moe_experts": _moe_context,
