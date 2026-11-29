@@ -550,6 +550,69 @@ class PhysPlanTest(unittest.TestCase):
             self.assertEqual(ctx.code, grpc.StatusCode.INVALID_ARGUMENT)
             self.assertIn("plan_file", ctx.details)
 
+    def test_apply_env_emits_plan_table_for_non_host_and_locked_sites(self) -> None:
+        import json
+
+        pf = plan_pb2.PlanFile(
+            sites=[
+                plan_pb2.PlanSite(
+                    id="int4_linear",
+                    kind=plan_pb2.SITE_KIND_DENSE_GEMV,
+                    body="reference",
+                ),
+                plan_pb2.PlanSite(
+                    id="int4_moe",
+                    kind=plan_pb2.SITE_KIND_EXPERT_OP,
+                    body="gpu_triton",
+                ),
+                plan_pb2.PlanSite(
+                    id="moe_experts",
+                    kind=plan_pb2.SITE_KIND_EXPERT_OP,
+                    body="reference",
+                ),
+            ],
+            segments=[
+                plan_pb2.Segment(
+                    name="submod_0",
+                    host=False,
+                    call_sites=[
+                        plan_pb2.CallSite(node="int4_linear", op="vxpu::int4_linear", site="layers.0.q_proj"),
+                        plan_pb2.CallSite(node="int4_moe", op="vxpu::int4_moe", site="layers.0.mlp.experts"),
+                    ],
+                ),
+                plan_pb2.Segment(
+                    name="submod_1",
+                    host=True,
+                    call_sites=[
+                        plan_pb2.CallSite(node="moe_experts", op="vxpu::moe_experts", site="layers.0.experts"),
+                    ],
+                ),
+            ],
+        )
+        switches = physplan.apply_env(pf)
+        self.assertIn("VXPU_PLAN_TABLE", switches)
+        table = json.loads(switches["VXPU_PLAN_TABLE"])
+        self.assertEqual(
+            table["sites"],
+            [
+                {"op": "vxpu::int4_linear", "impl": "reference"},
+                {"op": "vxpu::int4_moe", "impl": "gpu_triton"},
+            ],
+        )
+
+        # Locking kernel replacements off also carries locked host ops into VXPU_PLAN_TABLE.
+        pf.optimizer_options.disable_kernel_replacements = True
+        locked_switches = physplan.apply_env(pf)
+        locked_table = json.loads(locked_switches["VXPU_PLAN_TABLE"])
+        self.assertEqual(
+            locked_table["sites"],
+            [
+                {"op": "vxpu::int4_linear", "impl": "reference"},
+                {"op": "vxpu::int4_moe", "impl": "gpu_triton"},
+                {"op": "vxpu::moe_experts", "impl": "reference"},
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

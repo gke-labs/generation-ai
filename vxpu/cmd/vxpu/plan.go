@@ -573,6 +573,20 @@ func cmdPlanEmit(ctx context.Context, args []string) error {
 	machine := flags.String("machine", "c3d-standard-60", "target machine kind name (catalog machine)")
 	machineKind := flags.String("machine-kind", "", "explicit target machine kind (for example, cpu:...:avx512 or gpu:nvidia l4)")
 	goalFlag := flags.String("goal", "pass-through", "planning goal: pass-through or speed")
+	disableCompilation := flags.Bool("disable-compilation", false, "disable ahead-of-time segment compilation and lowering; run all segments as plain PyTorch")
+	disableCUDAGraph := flags.Bool("disable-cuda-graph", false, "disable CUDA graph capture on packaged GPU segments")
+	disableKernelReplacements := flags.Bool("disable-kernel-replacements", false, "lock all custom operator call sites to their reference bodies")
+	var disabledOps []string
+	flags.Func("disable-op", "lock named custom operators to their reference bodies (repeatable or comma-separated)", func(val string) error {
+		for _, part := range strings.Split(val, ",") {
+			trimmed := strings.TrimSpace(part)
+			if trimmed == "" {
+				return fmt.Errorf("--disable-op requires a non-empty operator name")
+			}
+			disabledOps = append(disabledOps, trimmed)
+		}
+		return nil
+	})
 	storeURL := flags.String("modelstore", "", "modelstore URL")
 	asJSON := flags.Bool("json", false, "output plan as JSON")
 	if err := flags.Parse(args); err != nil {
@@ -679,6 +693,16 @@ func cmdPlanEmit(ctx context.Context, args []string) error {
 		table = &tbl
 	}
 
+	var optimizerOpts *planpb.OptimizerOptions
+	if *disableCompilation || *disableCUDAGraph || *disableKernelReplacements || len(disabledOps) > 0 {
+		optimizerOpts = &planpb.OptimizerOptions{
+			DisableCompilation:        *disableCompilation,
+			DisableCudaGraph:          *disableCUDAGraph,
+			DisableKernelReplacements: *disableKernelReplacements,
+			DisabledOps:               disabledOps,
+		}
+	}
+
 	plan, err := kernelplan.PlanArtifact(ctx, kernelplan.EmitOptions{
 		ManifestBytes: manifestBytes,
 		BindingBytes:  bindingBytes,
@@ -687,6 +711,7 @@ func cmdPlanEmit(ctx context.Context, args []string) error {
 		RowCounts:     rowCounts,
 		MachineKind:   mk,
 		Goal:          goal,
+		Optimizer:     optimizerOpts,
 		Catalog:       cat,
 		Table:         table,
 		Store:         store,

@@ -25,6 +25,7 @@ import hashlib
 import os
 from typing import Mapping, Sequence
 
+from google.protobuf import json_format
 from google.protobuf.message import DecodeError
 
 from . import plan_pb2
@@ -37,6 +38,7 @@ KNOWN_STRATEGIES: dict[int, frozenset[str]] = {
 SETTABLE_KNOBS: frozenset[str] = frozenset({
     "VXPU_FUSED_EXPERTS",
     "VXPU_EXPERT_MAILBOXES",
+    "VXPU_PLAN_TABLE",
 })
 
 
@@ -270,4 +272,61 @@ def apply_env(plan: plan_pb2.PlanFile) -> dict[str, str]:
             elif strat == "mailbox":
                 _set_knob(switches, "VXPU_EXPERT_MAILBOXES", "1", site.id)
 
+    table_json = _build_plan_table_json(plan)
+    if table_json is not None:
+        _set_knob(switches, "VXPU_PLAN_TABLE", table_json, "plan_file")
+
     return switches
+
+
+def _build_plan_table_json(plan: plan_pb2.PlanFile) -> str | None:
+    """Serializes planned site bodies and knobs from plan into a KernelTable JSON string.
+
+    Includes every non-host segment call site with a planned body, plus any host
+    call site locked off by plan.optimizer_options. Returns None when no site
+    bodies or knobs need to be carried through VXPU_PLAN_TABLE.
+    """
+    body_by_id: dict[str, str] = {s.id: s.body for s in plan.sites if s.body}
+    has_opt = plan.HasField("optimizer_options")
+    disabled_all = has_opt and plan.optimizer_options.disable_kernel_replacements
+    disabled_ops: set[str] = set(plan.optimizer_options.disabled_ops) if has_opt else set()
+
+    op_sites: dict[str, list[tuple[str, str]]] = {}
+    for seg in plan.segments:
+        for cs in seg.call_sites:
+            if not cs.op:
+                continue
+            body = cs.body or body_by_id.get(cs.node, "")
+            if not body:
+                continue
+            if seg.host and not (disabled_all or cs.op in disabled_ops):
+                continue
+            op_sites.setdefault(cs.op, []).append((cs.site, body))
+
+    kt = plan_pb2.KernelTable()
+    for op in sorted(op_sites):
+        entries = op_sites[op]
+        bodies = {b for _, b in entries}
+        if len(bodies) == 1:
+            kt.sites.add(op=op, impl=next(iter(bodies)))
+        else:
+            seen: dict[str, str] = {}
+            for site_name, body in entries:
+                if not site_name:
+                    raise ValueError(
+                        f"plan assigns multiple bodies to {op!r} without site names"
+                    )
+                if site_name in seen and seen[site_name] != body:
+                    raise ValueError(
+                        f"plan assigns conflicting bodies to {op!r} at {site_name!r}: {seen[site_name]!r} vs {body!r}"
+                    )
+                seen[site_name] = body
+            for site_name in sorted(seen):
+                kt.sites.add(op=op, site=site_name, impl=seen[site_name])
+
+    if plan.HasField("knobs") and plan.knobs.ListFields():
+        kt.knobs.CopyFrom(plan.knobs)
+
+    if not kt.sites and not (kt.HasField("knobs") and kt.knobs.ListFields()):
+        return None
+    return json_format.MessageToJson(kt, preserving_proto_field_name=True, indent=None, sort_keys=True)

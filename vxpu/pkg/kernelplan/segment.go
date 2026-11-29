@@ -95,20 +95,32 @@ func HasCapture(segments []*planpb.Segment) bool {
 // ahead-of-time compiled package, captured into a CUDA graph when the target
 // machine has a GPU and called directly otherwise.
 func DecideSegmentRun(seg *planpb.Segment, hasCustomOps bool, m *machines.Machine, goal planpb.PlanGoal) planpb.SegmentRun {
-	if m != nil && m.GPU != nil && m.GPUCount > 0 {
-		return decideSegmentRunForDevice(seg, hasCustomOps, "cuda", goal)
-	}
-	return decideSegmentRunForDevice(seg, hasCustomOps, "cpu", goal)
+	return DecideSegmentRunWithOptions(seg, hasCustomOps, m, goal, nil)
 }
 
-func decideSegmentRunForDevice(seg *planpb.Segment, hasCustomOps bool, device string, goal planpb.PlanGoal) planpb.SegmentRun {
+// DecideSegmentRunWithOptions decides how a segment runs on the target machine
+// for the requested goal while honoring optimizer locks in opt.
+func DecideSegmentRunWithOptions(seg *planpb.Segment, hasCustomOps bool, m *machines.Machine, goal planpb.PlanGoal, opt *planpb.OptimizerOptions) planpb.SegmentRun {
+	if m != nil && m.GPU != nil && m.GPUCount > 0 {
+		return decideSegmentRunForDevice(seg, hasCustomOps, "cuda", goal, opt)
+	}
+	return decideSegmentRunForDevice(seg, hasCustomOps, "cpu", goal, opt)
+}
+
+func decideSegmentRunForDevice(seg *planpb.Segment, hasCustomOps bool, device string, goal planpb.PlanGoal, opt *planpb.OptimizerOptions) planpb.SegmentRun {
 	if seg.Host {
+		return planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH
+	}
+	if opt.GetDisableCompilation() {
 		return planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH
 	}
 	if goal == planpb.PlanGoal_PLAN_GOAL_PASS_THROUGH && !hasCustomOps {
 		return planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH
 	}
 	if device == "cuda" {
+		if opt.GetDisableCudaGraph() {
+			return planpb.SegmentRun_SEGMENT_RUN_PACKAGE
+		}
 		return planpb.SegmentRun_SEGMENT_RUN_CAPTURED
 	}
 	return planpb.SegmentRun_SEGMENT_RUN_PACKAGE
