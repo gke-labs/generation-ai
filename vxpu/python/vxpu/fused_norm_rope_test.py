@@ -129,28 +129,90 @@ class FusedNormRopeKernelTest(unittest.TestCase):
             torch.testing.assert_close(got_q, want_q, rtol=tol, atol=tol)
             torch.testing.assert_close(got_k, want_k, rtol=tol, atol=tol)
 
+    def test_validation_rejects_mismatched_dtypes_and_nonfinite_eps(self) -> None:
+        x, residual, weight, eps = add_norm_mod.inputs("1x2048", device="cpu", seed=1)
+        with self.assertRaises(ValueError):
+            ops.fused_add_rmsnorm(x, residual, weight.float(), eps)
+        with self.assertRaises(ValueError):
+            ops.fused_add_rmsnorm(x, residual, weight, float("nan"))
+        with self.assertRaises(ValueError):
+            ops.fused_add_rmsnorm(x, residual, weight, float("inf"))
+        with self.assertRaises(ValueError):
+            ops.fused_add_rmsnorm(x, residual, weight, -1e-6)
+
+        q, k, qw, kw, cos, sin, qk_eps = qk_rope_mod.inputs("1x1x32+4x128", device="cpu", seed=2)
+        for bad_args in (
+            (q, k, qw.float(), kw, cos, sin, qk_eps),
+            (q, k, qw, kw.float(), cos, sin, qk_eps),
+            (q, k, qw, kw, cos.float(), sin.float(), qk_eps),
+            (q, k, qw, kw, cos.float(), sin, qk_eps),
+            (q, k, qw, kw, cos, sin, float("nan")),
+            (q, k, qw, kw, cos, sin, float("inf")),
+            (q, k, qw, kw, cos, sin, -1e-6),
+        ):
+            with self.assertRaises(ValueError):
+                ops.fused_qk_norm_rope(*bad_args)
+
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_lower_and_cudagraph_capture_cuda(self) -> None:
-        """Verifies both ops lower cleanly to vxpu_triton and capture in a CUDA graph."""
+        """Verifies both ops lower to vxpu_triton and match reference under CUDA graph capture/replay."""
+        ops_mod: Any = ops
+        ref_add = plan.reference_of("vxpu::fused_add_rmsnorm")
+        ref_qk = plan.reference_of("vxpu::fused_qk_norm_rope")
+        assert ref_add is not None and ref_qk is not None
+
         x, residual, weight, eps = add_norm_mod.inputs("1x2048", device="cuda", seed=3)
         ep_add = torch.export.export(_FusedAddRMSNormModule(weight, eps).eval(), (x, residual))
         gm_add = ep_add.module()
         rep_add = lower.lower(gm_add, plan.Plan("cuda"))
         self.assertEqual(rep_add["vxpu::fused_add_rmsnorm"]["lowered"]["gpu_triton"], 1)
-        want_n, want_h = cast(tuple[torch.Tensor, torch.Tensor], ops.fused_add_rmsnorm(x, residual, weight, eps))
-        got_n, got_h = cast(tuple[torch.Tensor, torch.Tensor], gm_add(x, residual))
-        torch.testing.assert_close(got_n, want_n, rtol=2e-2, atol=2e-2)
-        torch.testing.assert_close(got_h, want_h, rtol=2e-2, atol=2e-2)
+
+        s_x, s_res = x.clone(), residual.clone()
+        # Warm up Triton compilation on a side stream before CUDA graph capture.
+        _ = gm_add(s_x, s_res)
+        torch.cuda.synchronize()
+        g_add = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g_add):
+            out_n, out_h = cast(tuple[torch.Tensor, torch.Tensor], gm_add(s_x, s_res))
+        for seed in (3, 31):
+            nx, nres, _, _ = add_norm_mod.inputs("1x2048", device="cuda", seed=seed)
+            s_x.copy_(nx)
+            s_res.copy_(nres)
+            g_add.replay()
+            torch.cuda.synchronize()
+            want_n, want_h = cast(
+                tuple[torch.Tensor, torch.Tensor],
+                ops_mod.call("vxpu::fused_add_rmsnorm", ref_add.fn, nx, nres, weight, eps),
+            )
+            torch.testing.assert_close(out_n, want_n, rtol=2e-2, atol=2e-2)
+            torch.testing.assert_close(out_h, want_h, rtol=2e-2, atol=2e-2)
 
         q, k, qw, kw, cos, sin, qk_eps = qk_rope_mod.inputs("1x1x32+4x128", device="cuda", seed=5)
         ep_qk = torch.export.export(_FusedQKNormRopeModule(qw, kw, qk_eps).eval(), (q, k, cos, sin))
         gm_qk = ep_qk.module()
         rep_qk = lower.lower(gm_qk, plan.Plan("cuda"))
         self.assertEqual(rep_qk["vxpu::fused_qk_norm_rope"]["lowered"]["gpu_triton"], 1)
-        want_q, want_k = cast(tuple[torch.Tensor, torch.Tensor], ops.fused_qk_norm_rope(q, k, qw, kw, cos, sin, qk_eps))
-        got_q, got_k = cast(tuple[torch.Tensor, torch.Tensor], gm_qk(q, k, cos, sin))
-        torch.testing.assert_close(got_q, want_q, rtol=2e-2, atol=2e-2)
-        torch.testing.assert_close(got_k, want_k, rtol=2e-2, atol=2e-2)
+
+        s_q, s_k, s_cos, s_sin = q.clone(), k.clone(), cos.clone(), sin.clone()
+        _ = gm_qk(s_q, s_k, s_cos, s_sin)
+        torch.cuda.synchronize()
+        g_qk = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g_qk):
+            out_q, out_k = cast(tuple[torch.Tensor, torch.Tensor], gm_qk(s_q, s_k, s_cos, s_sin))
+        for seed in (5, 37):
+            nq, nk, _, _, ncos, nsin, _ = qk_rope_mod.inputs("1x1x32+4x128", device="cuda", seed=seed)
+            s_q.copy_(nq)
+            s_k.copy_(nk)
+            s_cos.copy_(ncos)
+            s_sin.copy_(nsin)
+            g_qk.replay()
+            torch.cuda.synchronize()
+            want_q, want_k = cast(
+                tuple[torch.Tensor, torch.Tensor],
+                ops_mod.call("vxpu::fused_qk_norm_rope", ref_qk.fn, nq, nk, qw, kw, ncos, nsin, qk_eps),
+            )
+            torch.testing.assert_close(out_q, want_q, rtol=2e-2, atol=2e-2)
+            torch.testing.assert_close(out_k, want_k, rtol=2e-2, atol=2e-2)
 
 
 if __name__ == "__main__":

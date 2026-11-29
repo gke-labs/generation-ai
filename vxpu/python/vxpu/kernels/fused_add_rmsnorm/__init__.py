@@ -15,6 +15,8 @@
 
 """Input builder and argument validation for vxpu::fused_add_rmsnorm."""
 
+import math
+
 import torch
 
 SCORE_SHAPES: tuple[str, ...] = ("1x2048",)
@@ -55,10 +57,12 @@ def validate_fused_add_rmsnorm_args(
         raise ValueError(
             f"fused_add_rmsnorm: weight must have shape ({hidden_size},), got {tuple(weight.shape)}"
         )
-    if not weight.is_floating_point():
-        raise ValueError(f"fused_add_rmsnorm: weight must be floating point, got {weight.dtype}")
-    if eps < 0.0:
-        raise ValueError(f"fused_add_rmsnorm: eps must be non-negative, got {eps}")
+    if weight.dtype != x.dtype:
+        raise ValueError(
+            f"fused_add_rmsnorm: weight dtype {weight.dtype} must match x dtype {x.dtype}"
+        )
+    if not math.isfinite(eps) or eps < 0.0:
+        raise ValueError(f"fused_add_rmsnorm: eps must be finite and non-negative, got {eps}")
     return hidden_size
 
 

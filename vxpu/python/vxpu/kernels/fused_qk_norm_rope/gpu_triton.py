@@ -110,7 +110,7 @@ def _run_fused_qk_norm_rope(
         raise ValueError(f"gpu_triton requires CUDA tensors, got {q.device}")
 
     hq, hkv, d = validate_fused_qk_norm_rope_args(q, k, q_weight, k_weight, cos, sin, eps)
-    b, s = int(q.shape[0]), int(q.shape[1])
+    b, s = q.shape[0], q.shape[1]
     q_c = q if q.is_contiguous() else q.contiguous()
     k_c = k if k.is_contiguous() else k.contiguous()
     qw_c = q_weight if q_weight.is_contiguous() else q_weight.contiguous()
@@ -121,7 +121,7 @@ def _run_fused_qk_norm_rope(
     q_out = torch.empty_like(q_c)
     k_out = torch.empty_like(k_c)
     rows = b * s
-    cos_broadcast = cos.ndim == 2 or int(cos.shape[0]) == 1
+    cos_broadcast = cos.ndim == 2 or cos.shape[0] == 1
     if rows > 0:
         if traced or q.device.index == torch.cuda.current_device():
             _launch(

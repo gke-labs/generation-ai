@@ -950,7 +950,7 @@ func readSegmentsFromArchive(files []*zip.File, manifestBytes, bindingBytes []by
 							cs.Shapes = fmt.Sprintf("%dx%dx%d+%dx%d", qShape[0], qShape[1], qShape[2], kShape[2], qShape[3])
 						}
 					}
-				} else if xShape, ok := inputShape("x"); ok && len(xShape) >= 2 {
+				} else if xShape, ok := inputShape("x"); ok && (len(xShape) >= 2 || (op == "vxpu::fused_add_rmsnorm" && len(xShape) >= 1)) {
 					rows := 1
 					for _, d := range xShape[:len(xShape)-1] {
 						rows *= d

@@ -15,6 +15,8 @@
 
 """Input builder and argument validation for vxpu::fused_qk_norm_rope."""
 
+import math
+
 import torch
 
 SCORE_SHAPES: tuple[str, ...] = ("1x1x32+4x128",)
@@ -64,11 +66,15 @@ def validate_fused_qk_norm_rope_args(
             f"fused_qk_norm_rope: q_weight {tuple(q_weight.shape)} and k_weight {tuple(k_weight.shape)} "
             f"must have shape ({d},)"
         )
-    if not q_weight.is_floating_point() or not k_weight.is_floating_point():
-        raise ValueError("fused_qk_norm_rope: q_weight and k_weight must be floating point")
-    if cos.shape != sin.shape or not cos.is_floating_point() or not sin.is_floating_point():
+    if q_weight.dtype != q.dtype or k_weight.dtype != q.dtype:
         raise ValueError(
-            f"fused_qk_norm_rope: cos {tuple(cos.shape)} and sin {tuple(sin.shape)} must be matching float tensors"
+            f"fused_qk_norm_rope: q_weight ({q_weight.dtype}) and k_weight ({k_weight.dtype}) "
+            f"must match q dtype ({q.dtype})"
+        )
+    if cos.shape != sin.shape or cos.dtype != q.dtype or sin.dtype != q.dtype:
+        raise ValueError(
+            f"fused_qk_norm_rope: cos ({tuple(cos.shape)}, {cos.dtype}) and sin ({tuple(sin.shape)}, {sin.dtype}) "
+            f"must share shape and match q dtype ({q.dtype})"
         )
     cos_ok = (
         (cos.ndim == 2 and cos.shape[0] == s and int(cos.shape[1]) == d)
@@ -78,8 +84,8 @@ def validate_fused_qk_norm_rope_args(
         raise ValueError(
             f"fused_qk_norm_rope: cos/sin shape {tuple(cos.shape)} must be ({s}, {d}), (1, {s}, {d}), or ({b}, {s}, {d})"
         )
-    if eps < 0.0:
-        raise ValueError(f"fused_qk_norm_rope: eps must be non-negative, got {eps}")
+    if not math.isfinite(eps) or eps < 0.0:
+        raise ValueError(f"fused_qk_norm_rope: eps must be finite and non-negative, got {eps}")
     return hq, hkv, d
 
 
