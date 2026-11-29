@@ -495,7 +495,7 @@ func isDeviceApplicable(b *planpb.KernelBody, deviceType string) bool {
 	return b.Host && slices.Contains(b.Devices, "cpu")
 }
 
-// PlanOptions configures optional store lookups for PlanSites.
+// PlanOptions configures optional store lookups and optimizer toggles for PlanSites.
 type PlanOptions struct {
 	// Store is the package store queried for recorded body compile outcomes.
 	Store PackageStore
@@ -503,6 +503,77 @@ type PlanOptions struct {
 	MachineKind string
 	// SoftwareVersion is the compiler and executor release identifier.
 	SoftwareVersion string
+	// Optimizer locks individual physical optimizations off during site planning.
+	Optimizer *planpb.OptimizerOptions
+}
+
+// NormalizeOptimizerOptions validates and canonicalizes opts. It returns nil
+// when opts is nil or all toggles are at their defaults so default plans keep
+// their existing canonical PlanHash.
+func NormalizeOptimizerOptions(opts *planpb.OptimizerOptions) (*planpb.OptimizerOptions, error) {
+	if opts == nil {
+		return nil, nil
+	}
+	var ops []string
+	if len(opts.DisabledOps) > 0 {
+		seen := make(map[string]bool, len(opts.DisabledOps))
+		for _, op := range opts.DisabledOps {
+			trimmed := strings.TrimSpace(op)
+			if trimmed == "" {
+				return nil, errors.New("disabled_ops contains an empty operator name")
+			}
+			if !seen[trimmed] {
+				seen[trimmed] = true
+				ops = append(ops, trimmed)
+			}
+		}
+		sort.Strings(ops)
+	}
+	if !opts.DisableCompilation && !opts.DisableCudaGraph && !opts.DisableKernelReplacements && len(ops) == 0 {
+		return nil, nil
+	}
+	return &planpb.OptimizerOptions{
+		DisableCompilation:        opts.DisableCompilation,
+		DisableCudaGraph:          opts.DisableCudaGraph,
+		DisableKernelReplacements: opts.DisableKernelReplacements,
+		DisabledOps:               ops,
+	}, nil
+}
+
+func validateOptimizerCatalog(opt *planpb.OptimizerOptions, catIdx *catalogIndex) error {
+	if opt == nil {
+		return nil
+	}
+	for _, op := range opt.DisabledOps {
+		if _, ok := catIdx.bodiesByOp[op]; !ok {
+			return fmt.Errorf("disabled_ops names unknown operator %q not present in kernel catalog", op)
+		}
+	}
+	return nil
+}
+
+func isOpReplacementDisabled(op string, opt *planpb.OptimizerOptions) bool {
+	if opt == nil {
+		return false
+	}
+	if opt.DisableKernelReplacements {
+		return true
+	}
+	return slices.Contains(opt.DisabledOps, op)
+}
+
+func findReferenceBody(applicable []*planpb.KernelBody) *planpb.KernelBody {
+	for _, b := range applicable {
+		if b.Name == "reference" && (b.Condition == nil || b.Condition.RequireExternalFact == nil) {
+			return b
+		}
+	}
+	for _, b := range applicable {
+		if !b.Lowerable && b.Numerics == "bit-identical" && (b.Condition == nil || b.Condition.RequireExternalFact == nil) {
+			return b
+		}
+	}
+	return nil
 }
 
 type opBodyKey struct {
@@ -517,6 +588,7 @@ func matchSiteBody(
 	device string,
 	matchedEntries map[int]bool,
 	failedBodies map[opBodyKey]*planpb.BodyCompileOutcome,
+	opt *planpb.OptimizerOptions,
 ) (string, planpb.SiteKind, *string, error) {
 	deviceType := strings.Split(device, ":")[0]
 	if deviceType == "" {
@@ -539,6 +611,28 @@ func matchSiteBody(
 		if isDeviceApplicable(b, deviceType) && matchCondition(b.Condition, site) {
 			applicable = append(applicable, b)
 		}
+	}
+
+	if isOpReplacementDisabled(site.Op, opt) {
+		ref := findReferenceBody(applicable)
+		if ref == nil {
+			return "", 0, nil, fmt.Errorf("site %q: optimizer options disable replacement for %q, but no reference body applies for device %q", siteIdent, site.Op, deviceType)
+		}
+		if impl, matched := tblIdx.match(site.Op, site.Site, site.Shapes, matchedEntries); matched && impl != ref.Name {
+			return "", 0, nil, fmt.Errorf("site %q: table names body %q, which conflicts with optimizer options locking %q to reference body %q", siteIdent, impl, site.Op, ref.Name)
+		}
+		if fail, isFailed := failedBodies[opBodyKey{op: site.Op, body: ref.Name}]; isFailed {
+			failDesc := fail.Reason
+			if failDesc == "" {
+				failDesc = "recorded as not compiling"
+			}
+			return "", 0, nil, fmt.Errorf("site %q: locked reference body %q is recorded as not compiling on %q at %q (%s)", siteIdent, ref.Name, fail.MachineKind, fail.SoftwareVersion, failDesc)
+		}
+		reason := fmt.Sprintf("chosen because operator %q replacement is disabled by optimizer options", site.Op)
+		if opt.DisableKernelReplacements {
+			reason = "chosen because kernel replacements are disabled by optimizer options"
+		}
+		return ref.Name, kind, &reason, nil
 	}
 
 	var cands []string
@@ -644,6 +738,13 @@ func PlanSites(
 	if err != nil {
 		return nil, err
 	}
+	opt, err := NormalizeOptimizerOptions(opts.Optimizer)
+	if err != nil {
+		return nil, fmt.Errorf("optimizer options: %w", err)
+	}
+	if err := validateOptimizerCatalog(opt, catIdx); err != nil {
+		return nil, fmt.Errorf("optimizer options: %w", err)
+	}
 	tblIdx, err := indexTable(table)
 	if err != nil {
 		return nil, err
@@ -671,7 +772,7 @@ func PlanSites(
 	matchedEntries := make(map[int]bool)
 	planSites := make([]*planpb.PlanSite, len(sites))
 	for i, s := range sites {
-		body, kind, reason, err := matchSiteBody(s, catIdx, tblIdx, device, matchedEntries, failedBodies)
+		body, kind, reason, err := matchSiteBody(s, catIdx, tblIdx, device, matchedEntries, failedBodies, opt)
 		if err != nil {
 			return nil, err
 		}
@@ -832,6 +933,8 @@ type EmitOptions struct {
 	MachineKind string
 	// Goal states what the caller wants from the plan (default: pass-through).
 	Goal planpb.PlanGoal
+	// Optimizer locks individual physical optimizations off during planning.
+	Optimizer *planpb.OptimizerOptions
 	// Catalog is the optional kernel catalog; when nil, DefaultKernelCatalog is used.
 	Catalog *planpb.KernelCatalog
 	// Table is the optional kernel table overriding catalog choices and knobs.
@@ -851,9 +954,30 @@ func PlanArtifact(ctx context.Context, opts EmitOptions) (*planpb.PlanFile, erro
 	if err := ValidatePlanGoal(opts.Goal); err != nil {
 		return nil, err
 	}
+	opt, err := NormalizeOptimizerOptions(opts.Optimizer)
+	if err != nil {
+		return nil, fmt.Errorf("optimizer options: %w", err)
+	}
 	device, err := DeviceForMachineKind(opts.MachineKind)
 	if err != nil {
 		return nil, err
+	}
+
+	if opt != nil && len(opt.DisabledOps) > 0 && len(opts.DecodeGraph) == 0 {
+		cat := opts.Catalog
+		if cat == nil {
+			cat, err = DefaultKernelCatalog()
+			if err != nil {
+				return nil, fmt.Errorf("default kernel catalog: %w", err)
+			}
+		}
+		catIdx, err := indexCatalog(cat)
+		if err != nil {
+			return nil, err
+		}
+		if err := validateOptimizerCatalog(opt, catIdx); err != nil {
+			return nil, fmt.Errorf("optimizer options: %w", err)
+		}
 	}
 
 	plan, err := emitBase(opts.ManifestBytes, opts.BindingBytes, opts.TreeCommit, opts.RowCounts)
@@ -861,6 +985,7 @@ func PlanArtifact(ctx context.Context, opts EmitOptions) (*planpb.PlanFile, erro
 		return nil, err
 	}
 	plan.Goal = opts.Goal
+	plan.OptimizerOptions = opt
 
 	if len(opts.DecodeGraph) > 0 {
 		segments, err := ReadSegmentsFromBytes(opts.DecodeGraph, opts.ManifestBytes, opts.BindingBytes)
@@ -876,7 +1001,7 @@ func PlanArtifact(ctx context.Context, opts EmitOptions) (*planpb.PlanFile, erro
 		hasCustomOps := len(callSites) > 0
 		for _, seg := range segments {
 			if seg != nil {
-				seg.Run = decideSegmentRunForDevice(seg, hasCustomOps, device, opts.Goal)
+				seg.Run = decideSegmentRunForDevice(seg, hasCustomOps, device, opts.Goal, opt)
 			}
 		}
 		if len(opts.RowCounts) > 0 {
@@ -897,6 +1022,7 @@ func PlanArtifact(ctx context.Context, opts EmitOptions) (*planpb.PlanFile, erro
 			Store:           opts.Store,
 			MachineKind:     opts.MachineKind,
 			SoftwareVersion: opts.TreeCommit,
+			Optimizer:       opt,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("plan call sites: %w", err)

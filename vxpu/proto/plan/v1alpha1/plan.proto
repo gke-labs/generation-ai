@@ -287,6 +287,35 @@ enum PlanGoal {
   PLAN_GOAL_SPEED = 1;
 }
 
+// OptimizerOptions locks individual physical optimizations off during planning.
+// Every field defaults to false or empty so an unset message preserves the
+// planner's standard behavior for the requested PlanGoal. Setting a toggle
+// disables that optimization class so callers can isolate individual passes or
+// reproduce an unoptimized reference plan.
+message OptimizerOptions {
+  // DisableCompilation prevents the planner from compiling non-host segments
+  // into ahead-of-time packages. Every segment runs as plain PyTorch
+  // (SEGMENT_RUN_PLAIN_TORCH), which also disables Inductor lowering and CUDA
+  // graph capture.
+  bool disable_compilation = 1;
+
+  // DisableCudaGraph prevents the planner from capturing packaged GPU segments
+  // into CUDA graphs. Non-host GPU segments that would otherwise run as
+  // SEGMENT_RUN_CAPTURED run as SEGMENT_RUN_PACKAGE instead.
+  bool disable_cuda_graph = 2;
+
+  // DisableKernelReplacements prevents the planner from substituting optimized
+  // kernel bodies for custom operators. Every custom operator call site uses
+  // its reference body when the catalog provides one.
+  bool disable_kernel_replacements = 3;
+
+  // DisabledOps lists custom operator names (for example "vxpu::int4_linear"
+  // or "vxpu::int4_moe") whose optimized kernel replacements are locked off.
+  // Call sites for each listed operator use the operator's reference body when
+  // the catalog provides one.
+  repeated string disabled_ops = 4;
+}
+
 // PlanFile is the physical execution plan emitted for an artifact, and the
 // record of a run when its measurement fields are filled in. In database terms,
 // an unexecuted plan is the EXPLAIN output: what the planner decided to do.
@@ -312,13 +341,16 @@ message PlanFile {
   PlanGoal goal = 7;
   // PlanHash is the plan's content identity, computed once in Go.
   // It covers what the planner decided for this artifact and machine:
-  // artifact_md5, goal, sites (excluding each site's stats), knobs, and
-  // segments. It excludes build provenance (tree_commit), execution
+  // artifact_md5, goal, optimizer_options, sites (excluding each site's stats),
+  // knobs, and segments. It excludes build provenance (tree_commit), execution
   // measurements (stats on PlanFile and on each PlanSite), and any existing
   // plan_hash. It travels with the plan so the executor reports it back and
   // the router compares it without re-hashing non-canonical protobuf
   // serialization across languages.
   string plan_hash = 10;
+  // OptimizerOptions records the optimizer toggles and plan locks used to
+  // produce this plan. Unset when all toggles are at their defaults.
+  OptimizerOptions optimizer_options = 11;
 }
 
 // PlanExecutionStats records execution measurements and facts known only to the

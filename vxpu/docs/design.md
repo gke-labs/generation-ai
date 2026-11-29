@@ -503,6 +503,17 @@ A caller states a goal (`PlanGoal`) on a plan request (`vxpu plan emit --goal`, 
 - **`pass-through` (`PLAN_GOAL_PASS_THROUGH`, default):** The caller asks the planner to run the model faithfully with minimal changes. For a model with no custom vxpu operations (such as tiny Llama), every segment runs as plain PyTorch (`SEGMENT_RUN_PLAIN_TORCH`) and requires no compiled packages. For a model the planner has kernels for (such as tiny DeepSeek), the default goal gives the planner's standard plan: every non-host segment runs from an ahead-of-time compiled package (`SEGMENT_RUN_CAPTURED` on a GPU machine, `SEGMENT_RUN_PACKAGE` on a CPU machine) with the catalog or table's chosen bodies.
 - **`speed` (`PLAN_GOAL_SPEED`):** The caller asks the planner to make the model run as fast as possible on the target machine. Every non-host segment of any model runs from an ahead-of-time compiled package, captured into a CUDA graph (`SEGMENT_RUN_CAPTURED`) when the target machine has a GPU and called directly (`SEGMENT_RUN_PACKAGE`) on a CPU machine. Host segments always run as plain PyTorch. For a model the planner has kernels for, `speed` makes the same segment runtime choices as the default goal today and records `PLAN_GOAL_SPEED` on the plan; measurement-driven selection builds on this goal later.
 
+### Optimizer toggles and plan locking
+
+Callers can lock individual physical optimizations off through `OptimizerOptions` on `PlanFile`, `LoadModelRequest`, `kernelplan.EmitOptions`, or `vxpu plan emit` flags:
+
+- **`disable_compilation` (`--disable-compilation`):** Forces every segment to run as plain PyTorch (`SEGMENT_RUN_PLAIN_TORCH`), preventing ahead-of-time package compilation, Inductor lowering, and CUDA graph capture.
+- **`disable_cuda_graph` (`--disable-cuda-graph`):** Downgrades non-host GPU segments from `SEGMENT_RUN_CAPTURED` to `SEGMENT_RUN_PACKAGE`, keeping ahead-of-time compilation while skipping CUDA graph capture.
+- **`disable_kernel_replacements` (`--disable-kernel-replacements`):** Locks every custom operator call site to its catalog reference body (`reference`, or the non-lowerable `bit-identical` body when an operator has no body named `reference`).
+- **`disabled_ops` (`--disable-op`):** Locks named custom operators (for example `vxpu::int4_linear` or `vxpu::int4_moe`) to their catalog reference bodies while leaving other operators eligible for optimized kernel substitution.
+
+The planner canonicalizes `disabled_ops` in sorted order, rejects unknown operator names and conflicting kernel-table overrides, and leaves `PlanFile.optimizer_options` unset when all toggles are at their defaults so standard plans keep their canonical `PlanHash`. When `PlanFile` carries planned non-host call-site bodies or optimizer locks, `physplan.apply_env` translates them into `VXPU_PLAN_TABLE` so both the executor and the compiler follow the plan without custom Python driver switches.
+
 ### How each segment runs
 
 The plan specifies how each segment runs on the target machine through `SegmentRun` (`Segment.run`):

@@ -29,6 +29,7 @@ import (
 	"google.golang.org/protobuf/reflect/protoreflect"
 
 	planpb "github.com/gke-labs/generation-ai/vxpu/pkg/api/plan/v1alpha1"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/machines"
 )
 
 const testTreeCommit = "0123456789abcdef0123456789abcdef01234567"
@@ -1745,5 +1746,280 @@ func TestPlanArtifact_Int4LinearAndMoeSelectsGpuTriton(t *testing.T) {
 		if (s.Id == "int4_linear" || s.Id == "int4_moe") && s.Body != "reference" {
 			t.Errorf("rows=16 site %q body = %q, want reference", s.Id, s.Body)
 		}
+	}
+
+	// Locking optimizations off produces an unoptimized plain-torch plan with reference bodies.
+	unoptPlan, err := PlanArtifact(t.Context(), EmitOptions{
+		ManifestBytes: manifestBytes,
+		BindingBytes:  bindingBytes,
+		DecodeGraph:   buf.Bytes(),
+		MachineKind:   "gpu:nvidia l4",
+		TreeCommit:    testTreeCommit,
+		Goal:          planpb.PlanGoal_PLAN_GOAL_PASS_THROUGH,
+		Optimizer: &planpb.OptimizerOptions{
+			DisableCompilation:        true,
+			DisableCudaGraph:          true,
+			DisableKernelReplacements: true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("PlanArtifact locked-off L4 failed: %v", err)
+	}
+	if len(unoptPlan.Segments) != 1 || unoptPlan.Segments[0].Run != planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH {
+		t.Fatalf("unoptPlan.Segments = %v, want 1 SEGMENT_RUN_PLAIN_TORCH segment", unoptPlan.Segments)
+	}
+	if unoptPlan.Segments[0].PackageKey != "" {
+		t.Errorf("expected empty PackageKey on plain-torch locked plan, got %q", unoptPlan.Segments[0].PackageKey)
+	}
+	for _, s := range unoptPlan.Sites {
+		if (s.Id == "int4_linear" || s.Id == "int4_moe") && s.Body != "reference" {
+			t.Errorf("locked-off site %q body = %q, want reference", s.Id, s.Body)
+		}
+	}
+
+	// Disabling only CUDA graph keeps compilation and gpu_triton bodies but downgrades to SEGMENT_RUN_PACKAGE.
+	noCGPlan, err := PlanArtifact(t.Context(), EmitOptions{
+		ManifestBytes: manifestBytes,
+		BindingBytes:  bindingBytes,
+		DecodeGraph:   buf.Bytes(),
+		MachineKind:   "gpu:nvidia l4",
+		TreeCommit:    testTreeCommit,
+		Goal:          planpb.PlanGoal_PLAN_GOAL_SPEED,
+		Optimizer: &planpb.OptimizerOptions{
+			DisableCudaGraph: true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("PlanArtifact disable-cuda-graph L4 failed: %v", err)
+	}
+	if len(noCGPlan.Segments) != 1 || noCGPlan.Segments[0].Run != planpb.SegmentRun_SEGMENT_RUN_PACKAGE {
+		t.Fatalf("noCGPlan.Segments = %v, want 1 SEGMENT_RUN_PACKAGE segment", noCGPlan.Segments)
+	}
+	for _, s := range noCGPlan.Sites {
+		if (s.Id == "int4_linear" || s.Id == "int4_moe") && s.Body != "gpu_triton" {
+			t.Errorf("disable-cuda-graph site %q body = %q, want gpu_triton", s.Id, s.Body)
+		}
+	}
+}
+
+func TestPlanSites_OptimizerOptions(t *testing.T) {
+	maxRows8 := int32(8)
+	dtypeBF16 := "bfloat16"
+	cat := &planpb.KernelCatalog{
+		Bodies: []*planpb.KernelBody{
+			{
+				Op:        "vxpu::int4_linear",
+				Name:      "gpu_triton",
+				Devices:   []string{"cuda"},
+				Numerics:  "rounding",
+				Lowerable: true,
+				Kind:      planpb.SiteKind_SITE_KIND_DENSE_GEMV,
+				Condition: &planpb.KernelCondition{MaxRows: &maxRows8},
+			},
+			{
+				Op:       "vxpu::int4_linear",
+				Name:     "reference",
+				Devices:  []string{"cpu", "cuda"},
+				Numerics: "bit-identical",
+				Kind:     planpb.SiteKind_SITE_KIND_DENSE_GEMV,
+			},
+			{
+				Op:        "vxpu::int4_moe",
+				Name:      "gpu_triton",
+				Devices:   []string{"cuda"},
+				Numerics:  "rounding",
+				Lowerable: true,
+				Kind:      planpb.SiteKind_SITE_KIND_EXPERT_OP,
+				Condition: &planpb.KernelCondition{MaxRows: &maxRows8},
+			},
+			{
+				Op:       "vxpu::int4_moe",
+				Name:     "reference",
+				Devices:  []string{"cpu", "cuda"},
+				Numerics: "bit-identical",
+				Kind:     planpb.SiteKind_SITE_KIND_EXPERT_OP,
+			},
+			{
+				Op:        "vxpu::head_linear",
+				Name:      "gpu-triton-bf16",
+				Devices:   []string{"cuda"},
+				Numerics:  "rounding",
+				Lowerable: true,
+				Kind:      planpb.SiteKind_SITE_KIND_DENSE_GEMV,
+				Condition: &planpb.KernelCondition{MaxRows: &maxRows8, Dtype: &dtypeBF16},
+			},
+			{
+				Op:       "vxpu::head_linear",
+				Name:     "f32-copy",
+				Devices:  []string{"cpu", "cuda"},
+				Numerics: "bit-identical",
+				Kind:     planpb.SiteKind_SITE_KIND_DENSE_GEMV,
+			},
+		},
+	}
+
+	sites := []*planpb.CallSite{
+		{Node: "int4_linear", Op: "vxpu::int4_linear", Site: "layers.0.self_attn.q_proj", Rows: 1},
+		{Node: "int4_moe", Op: "vxpu::int4_moe", Site: "layers.0.mlp.experts", Rows: 1},
+		{Node: "head_linear", Op: "vxpu::head_linear", Site: "lm_head", Rows: 1, Dtype: "bfloat16"},
+	}
+
+	// Default options pick optimized Triton bodies on CUDA.
+	gotDefault, err := PlanSites(t.Context(), sites, cat, nil, "cuda", PlanOptions{})
+	if err != nil {
+		t.Fatalf("PlanSites default: %v", err)
+	}
+	wantDefault := []string{"gpu_triton", "gpu_triton", "gpu-triton-bf16"}
+	for i, want := range wantDefault {
+		if gotDefault[i].Body != want {
+			t.Errorf("default site[%d].Body = %q, want %q", i, gotDefault[i].Body, want)
+		}
+	}
+
+	// DisableKernelReplacements locks all sites to their reference/bit-identical bodies.
+	gotAllOff, err := PlanSites(t.Context(), sites, cat, nil, "cuda", PlanOptions{
+		Optimizer: &planpb.OptimizerOptions{DisableKernelReplacements: true},
+	})
+	if err != nil {
+		t.Fatalf("PlanSites disable all: %v", err)
+	}
+	wantAllOff := []string{"reference", "reference", "f32-copy"}
+	for i, want := range wantAllOff {
+		if gotAllOff[i].Body != want {
+			t.Errorf("disable-all site[%d].Body = %q, want %q", i, gotAllOff[i].Body, want)
+		}
+		if gotAllOff[i].BodyReason == nil || !strings.Contains(*gotAllOff[i].BodyReason, "disabled by optimizer options") {
+			t.Errorf("disable-all site[%d].BodyReason = %v, want optimizer options reason", i, gotAllOff[i].BodyReason)
+		}
+	}
+
+	// DisabledOps locks only the named operator while keeping other ops optimized.
+	gotSingleOff, err := PlanSites(t.Context(), sites, cat, nil, "cuda", PlanOptions{
+		Optimizer: &planpb.OptimizerOptions{DisabledOps: []string{"vxpu::int4_linear"}},
+	})
+	if err != nil {
+		t.Fatalf("PlanSites disable single op: %v", err)
+	}
+	wantSingleOff := []string{"reference", "gpu_triton", "gpu-triton-bf16"}
+	for i, want := range wantSingleOff {
+		if gotSingleOff[i].Body != want {
+			t.Errorf("disable-single site[%d].Body = %q, want %q", i, gotSingleOff[i].Body, want)
+		}
+	}
+
+	// Table naming an optimized body for a disabled op is rejected.
+	conflictTable := &planpb.KernelTable{
+		Sites: []*planpb.SiteEntry{{Op: "vxpu::int4_linear", Impl: "gpu_triton"}},
+	}
+	if _, err := PlanSites(t.Context(), sites, cat, conflictTable, "cuda", PlanOptions{
+		Optimizer: &planpb.OptimizerOptions{DisabledOps: []string{"vxpu::int4_linear"}},
+	}); err == nil || !strings.Contains(err.Error(), "conflicts with optimizer options") {
+		t.Errorf("expected conflict error, got %v", err)
+	}
+
+	// Unknown or empty operator in DisabledOps is rejected.
+	if _, err := PlanSites(t.Context(), sites, cat, nil, "cuda", PlanOptions{
+		Optimizer: &planpb.OptimizerOptions{DisabledOps: []string{"vxpu::does_not_exist"}},
+	}); err == nil || !strings.Contains(err.Error(), "unknown operator") {
+		t.Errorf("expected unknown operator error, got %v", err)
+	}
+	if _, err := PlanSites(t.Context(), sites, cat, nil, "cuda", PlanOptions{
+		Optimizer: &planpb.OptimizerOptions{DisabledOps: []string{""}},
+	}); err == nil || !strings.Contains(err.Error(), "empty operator name") {
+		t.Errorf("expected empty operator name error, got %v", err)
+	}
+}
+
+func TestDecideSegmentRunWithOptions_OptimizerToggles(t *testing.T) {
+	seg := &planpb.Segment{Name: "submod_0", Host: false}
+	hostSeg := &planpb.Segment{Name: "submod_1", Host: true}
+	gpuMachine := &machines.Machine{Name: "l4", GPU: &machines.GPU{Name: "NVIDIA L4"}, GPUCount: 1}
+
+	if got := DecideSegmentRunWithOptions(seg, true, gpuMachine, planpb.PlanGoal_PLAN_GOAL_SPEED, nil); got != planpb.SegmentRun_SEGMENT_RUN_CAPTURED {
+		t.Errorf("default GPU speed run = %v, want SEGMENT_RUN_CAPTURED", got)
+	}
+	if got := DecideSegmentRunWithOptions(seg, true, gpuMachine, planpb.PlanGoal_PLAN_GOAL_SPEED, &planpb.OptimizerOptions{DisableCudaGraph: true}); got != planpb.SegmentRun_SEGMENT_RUN_PACKAGE {
+		t.Errorf("DisableCudaGraph GPU speed run = %v, want SEGMENT_RUN_PACKAGE", got)
+	}
+	if got := DecideSegmentRunWithOptions(seg, true, gpuMachine, planpb.PlanGoal_PLAN_GOAL_SPEED, &planpb.OptimizerOptions{DisableCompilation: true}); got != planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH {
+		t.Errorf("DisableCompilation GPU speed run = %v, want SEGMENT_RUN_PLAIN_TORCH", got)
+	}
+	if got := DecideSegmentRunWithOptions(hostSeg, true, gpuMachine, planpb.PlanGoal_PLAN_GOAL_SPEED, nil); got != planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH {
+		t.Errorf("host segment run = %v, want SEGMENT_RUN_PLAIN_TORCH", got)
+	}
+}
+
+func TestPlanArtifact_OptimizerOptionsCanonicalizationAndHash(t *testing.T) {
+	manifestBytes := []byte(`{"tensors": {}}`)
+	bindingBytes := []byte(`{"bound": {}}`)
+
+	basePlan, err := PlanArtifact(t.Context(), EmitOptions{
+		ManifestBytes: manifestBytes,
+		BindingBytes:  bindingBytes,
+		TreeCommit:    "commit1",
+		MachineKind:   "gpu:nvidia l4",
+		Goal:          planpb.PlanGoal_PLAN_GOAL_SPEED,
+	})
+	if err != nil {
+		t.Fatalf("PlanArtifact base: %v", err)
+	}
+
+	// All-default OptimizerOptions collapses to nil and preserves PlanHash.
+	emptyOptPlan, err := PlanArtifact(t.Context(), EmitOptions{
+		ManifestBytes: manifestBytes,
+		BindingBytes:  bindingBytes,
+		TreeCommit:    "commit1",
+		MachineKind:   "gpu:nvidia l4",
+		Goal:          planpb.PlanGoal_PLAN_GOAL_SPEED,
+		Optimizer:     &planpb.OptimizerOptions{},
+	})
+	if err != nil {
+		t.Fatalf("PlanArtifact empty optimizer: %v", err)
+	}
+	if emptyOptPlan.OptimizerOptions != nil {
+		t.Errorf("expected nil OptimizerOptions for all-default toggles, got %v", emptyOptPlan.OptimizerOptions)
+	}
+	if emptyOptPlan.PlanHash != basePlan.PlanHash {
+		t.Errorf("empty optimizer PlanHash = %s, want %s", emptyOptPlan.PlanHash, basePlan.PlanHash)
+	}
+
+	// Locking optimizations changes PlanHash and canonicalizes DisabledOps ordering.
+	lockedA, err := PlanArtifact(t.Context(), EmitOptions{
+		ManifestBytes: manifestBytes,
+		BindingBytes:  bindingBytes,
+		TreeCommit:    "commit1",
+		MachineKind:   "gpu:nvidia l4",
+		Goal:          planpb.PlanGoal_PLAN_GOAL_SPEED,
+		Optimizer: &planpb.OptimizerOptions{
+			DisableCudaGraph: true,
+			DisabledOps:      []string{"vxpu::int4_moe", "vxpu::int4_linear", "vxpu::int4_moe"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("PlanArtifact lockedA: %v", err)
+	}
+	lockedB, err := PlanArtifact(t.Context(), EmitOptions{
+		ManifestBytes: manifestBytes,
+		BindingBytes:  bindingBytes,
+		TreeCommit:    "commit1",
+		MachineKind:   "gpu:nvidia l4",
+		Goal:          planpb.PlanGoal_PLAN_GOAL_SPEED,
+		Optimizer: &planpb.OptimizerOptions{
+			DisableCudaGraph: true,
+			DisabledOps:      []string{"vxpu::int4_linear", "vxpu::int4_moe"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("PlanArtifact lockedB: %v", err)
+	}
+	if lockedA.PlanHash == basePlan.PlanHash {
+		t.Errorf("locked plan must have a distinct PlanHash from base plan")
+	}
+	if lockedA.PlanHash != lockedB.PlanHash {
+		t.Errorf("canonicalized DisabledOps produced different PlanHash: %s vs %s", lockedA.PlanHash, lockedB.PlanHash)
+	}
+	wantOps := []string{"vxpu::int4_linear", "vxpu::int4_moe"}
+	if !slices.Equal(lockedA.GetOptimizerOptions().GetDisabledOps(), wantOps) {
+		t.Errorf("DisabledOps = %v, want %v", lockedA.GetOptimizerOptions().GetDisabledOps(), wantOps)
 	}
 }

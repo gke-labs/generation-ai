@@ -25,7 +25,7 @@ import safetensors.torch
 import torch
 import transformers
 
-from . import hero_int4_moe, lower, qwen3_moe
+from . import lower, qwen3_moe
 from .engine import Engine, SamplingParams
 from .export import export_artifact
 from .fixtures import tiny_qwen3_moe
@@ -299,68 +299,6 @@ class Qwen3MoeAdapterTest(unittest.TestCase):
             rtol=0.0,
             atol=0.0,
         )
-
-    def test_active_decode_bytes_supports_num_experts_and_num_local_experts(self) -> None:
-        """Verifies active_decode_bytes scales stacked experts identically under num_experts and num_local_experts."""
-        tensors = {
-            "model.embed_tokens.weight": {"shape": [256, 128], "dtype": "BF16"},
-            "lm_head.weight": {"shape": [256, 128], "dtype": "BF16"},
-            **{f"e{i}.gate": {"shape": [16, 64], "dtype": "I32"} for i in range(8)},
-        }
-        binding = {
-            "bound": {
-                "model.embed_tokens.weight": tensors["model.embed_tokens.weight"],
-                "lm_head.weight": tensors["lm_head.weight"],
-            },
-            "stacked": {
-                "model.layers.0.mlp.experts.gate_qweight": {
-                    "parts": [[f"e{i}.gate"] for i in range(8)],
-                    "cat_dim": 0,
-                    "stack": True,
-                }
-            },
-        }
-        expected = 128 * 2 + (256 * 128 * 2) + 2 * (16 * 64 * 4)
-        for key in ("num_experts", "num_local_experts"):
-            with tempfile.TemporaryDirectory() as tmp:
-                manifest = {"config": {key: 8, "num_experts_per_tok": 2}, "tensors": tensors}
-                with open(os.path.join(tmp, "manifest.json"), "w", encoding="utf-8") as f:
-                    json.dump(manifest, f)
-                with open(os.path.join(tmp, "binding.json"), "w", encoding="utf-8") as f:
-                    json.dump(binding, f)
-                self.assertEqual(hero_int4_moe.active_decode_bytes(tmp), expected, f"failed for config key {key!r}")
-
-    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
-    def test_int4_hero_journey_passthrough_vs_speed_cuda(self) -> None:
-        """Verifies 4-bit tiny Qwen3-MoE pass-through vs --goal=speed with fused INT4 Triton + CUDA graph."""
-        prompt = [11, 22, 33, 44, 55]
-        with tempfile.TemporaryDirectory(prefix="vxpu-qwen3-hero-test-") as tmp:
-            model_dir = tiny_qwen3_moe.write(
-                os.path.join(tmp, "model_gptq_v2"),
-                dtype=torch.bfloat16,
-                quant_method="gptq",
-                checkpoint_format="gptq_v2",
-                seed=1,
-            )
-            report = hero_int4_moe.run_hero_journey(
-                model_dir,
-                prompt=prompt,
-                max_new_tokens=16,
-                max_cache_len=128,
-                work_dir=os.path.join(tmp, "work"),
-                device="cuda",
-            )
-            print("\n" + hero_int4_moe.format_report(report), flush=True)
-            self.assertTrue(report.tokens_match, f"greedy tokens diverged: {report}")
-            self.assertEqual(report.num_int4_linear, tiny_qwen3_moe.NUM_LAYERS * 4)
-            self.assertEqual(report.num_int4_moe, tiny_qwen3_moe.NUM_LAYERS)
-            self.assertEqual(report.segment_run, "SEGMENT_RUN_CAPTURED")
-            self.assertEqual(report.explain_planned_sites, tiny_qwen3_moe.NUM_LAYERS * 5)
-            self.assertEqual(report.explain_differing_sites, 0)
-            self.assertEqual(report.explain_unmatched_sites, 0)
-            self.assertGreater(report.passthrough_ms_per_tok, 0.0)
-            self.assertGreater(report.optimized_ms_per_tok, 0.0)
-            self.assertGreater(report.floor_fraction, 0.0)
 
     def test_unpack_int4_hardcoded_packed_literals(self) -> None:
         """Verifies unpack_int4 against literal packed hex words for GPTQ v1, GPTQ v2, and AWQ."""

@@ -368,8 +368,19 @@ if ! grep -F -q -e "--- PASS: TestCmdPlanEmit_TinyDeepSeek" /tmp/plan_emit_tiny_
 fi
 rm -f /tmp/plan_emit_tiny_deepseek_gpu_test.out
 
-# Print the 4-step INT4 MoE Hero Journey report on the runner's GPU card.
-python -m vxpu.hero_int4_moe --tiny --vxpu-bin "${BUILD_BIN_DIR}/vxpu"
+# Run the Go-driven 4-step Qwen3-MoE INT4 Hero Journey on the runner's GPU card.
+# In this job a skip or failure is fatal.
+if ! (cd "${REPO_ROOT}/vxpu" && VXPU_REQUIRE_GPU=1 go test -v -timeout 20m -count=1 -run "^TestHeroQwen3MoEInt4$" ./tests/e2e) > /tmp/hero_int4_moe_gpu_test.out 2>&1; then
+  cat /tmp/hero_int4_moe_gpu_test.out
+  echo "Error: TestHeroQwen3MoEInt4 on GPU did not pass" >&2
+  exit 1
+fi
+cat /tmp/hero_int4_moe_gpu_test.out
+if ! grep -F -q -e "--- PASS: TestHeroQwen3MoEInt4" /tmp/hero_int4_moe_gpu_test.out; then
+  echo "Error: TestHeroQwen3MoEInt4 on GPU skipped or did not pass" >&2
+  exit 1
+fi
+rm -f /tmp/hero_int4_moe_gpu_test.out
 
 # Print the read op's kernel-check line on the runner's GPU card.
 python -m vxpu.kernel_tools.check vxpu::read gpu_triton --shapes 268435456 --device cuda

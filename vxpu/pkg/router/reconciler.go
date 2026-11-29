@@ -937,6 +937,7 @@ func emitPlanForExecutorInfo(ctx context.Context, info *executorInfo, agentClien
 		TreeCommit:    softwareVersion,
 		MachineKind:   machineKind,
 		Goal:          req.Goal,
+		Optimizer:     req.OptimizerOptions,
 	})
 	if err != nil {
 		if stderrors.Is(err, kernelplan.ErrSoftwareVersionRequired) {

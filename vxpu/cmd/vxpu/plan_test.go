@@ -5375,3 +5375,42 @@ func TestCmdPlanEmit_UnreachableStoreOnManifestOnlyArtifact(t *testing.T) {
 		t.Fatal("expected error when --modelstore is unreachable on manifest-only artifact, got nil")
 	}
 }
+
+func TestCmdPlanEmit_OptimizerFlags(t *testing.T) {
+	ctx := t.Context()
+	fixtureDir := filepath.Join("..", "..", "pkg", "kernelplan", "testdata")
+	tmpDir := t.TempDir()
+
+	outPlan := filepath.Join(tmpDir, "locked.pb")
+	if err := cmdPlan(ctx, []string{
+		"emit",
+		"--artifact", fixtureDir,
+		"--out", outPlan,
+		"--tree-commit", "commit1",
+		"--machine-kind", "gpu:nvidia l4",
+		"--goal", "speed",
+		"--disable-compilation",
+		"--disable-cuda-graph",
+		"--disable-kernel-replacements",
+		"--disable-op", "vxpu::int4_moe,vxpu::int4_linear",
+		"--disable-op", "vxpu::int4_linear",
+	}); err != nil {
+		t.Fatalf("emit with optimizer flags: %v", err)
+	}
+
+	pf, err := kernelplan.ReadPlan(outPlan)
+	if err != nil {
+		t.Fatalf("ReadPlan: %v", err)
+	}
+	opt := pf.GetOptimizerOptions()
+	if opt == nil {
+		t.Fatal("expected OptimizerOptions to be populated on emitted PlanFile")
+	}
+	if !opt.GetDisableCompilation() || !opt.GetDisableCudaGraph() || !opt.GetDisableKernelReplacements() {
+		t.Errorf("unexpected bool flags: %+v", opt)
+	}
+	wantOps := []string{"vxpu::int4_linear", "vxpu::int4_moe"}
+	if len(opt.GetDisabledOps()) != len(wantOps) || opt.GetDisabledOps()[0] != wantOps[0] || opt.GetDisabledOps()[1] != wantOps[1] {
+		t.Errorf("DisabledOps = %v, want %v", opt.GetDisabledOps(), wantOps)
+	}
+}

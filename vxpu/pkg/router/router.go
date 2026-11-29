@@ -944,6 +944,9 @@ func (s *Server) LoadModel(ctx context.Context, req *pb.LoadModelRequest) (*pb.L
 	if err := kernelplan.ValidatePlanGoal(req.Goal); err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "%v", err)
 	}
+	if _, err := kernelplan.NormalizeOptimizerOptions(req.OptimizerOptions); err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "optimizer options: %v", err)
+	}
 	if req.PlanFile != nil {
 		if err := kernelplan.EnsurePlanIdentity(req.PlanFile); err != nil {
 			return nil, status.Errorf(codes.InvalidArgument, "plan identity: %v", err)

@@ -229,9 +229,12 @@ type LoadModelRequest struct {
 	PlanFile *v1alpha1.PlanFile `protobuf:"bytes,6,opt,name=plan_file,json=planFile,proto3" json:"plan_file,omitempty"`
 	// Goal states what the caller wants when the router plans this load.
 	// When unset, the default goal is pass-through. Ignored when plan_file is supplied.
-	Goal          v1alpha1.PlanGoal `protobuf:"varint,7,opt,name=goal,proto3,enum=vxpu.plan.v1alpha1.PlanGoal" json:"goal,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Goal v1alpha1.PlanGoal `protobuf:"varint,7,opt,name=goal,proto3,enum=vxpu.plan.v1alpha1.PlanGoal" json:"goal,omitempty"`
+	// OptimizerOptions locks individual physical optimizations off when the
+	// router plans this load. Ignored when plan_file is supplied.
+	OptimizerOptions *v1alpha1.OptimizerOptions `protobuf:"bytes,8,opt,name=optimizer_options,json=optimizerOptions,proto3" json:"optimizer_options,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *LoadModelRequest) Reset() {
@@ -311,6 +314,13 @@ func (x *LoadModelRequest) GetGoal() v1alpha1.PlanGoal {
 		return x.Goal
 	}
 	return v1alpha1.PlanGoal(0)
+}
+
+func (x *LoadModelRequest) GetOptimizerOptions() *v1alpha1.OptimizerOptions {
+	if x != nil {
+		return x.OptimizerOptions
+	}
+	return nil
 }
 
 type LoadModelResponse struct {
@@ -2707,7 +2717,7 @@ var File_proto_vxpu_proto protoreflect.FileDescriptor
 
 const file_proto_vxpu_proto_rawDesc = "" +
 	"\n" +
-	"\x10proto/vxpu.proto\x12\x04vxpu\x1a\x1eproto/plan/v1alpha1/plan.proto\"\xfe\x02\n" +
+	"\x10proto/vxpu.proto\x12\x04vxpu\x1a\x1eproto/plan/v1alpha1/plan.proto\"\xd1\x03\n" +
 	"\x10LoadModelRequest\x12#\n" +
 	"\rmanifest_json\x18\x01 \x01(\tR\fmanifestJson\x12!\n" +
 	"\fbinding_json\x18\x02 \x01(\tR\vbindingJson\x12#\n" +
@@ -2715,7 +2725,8 @@ const file_proto_vxpu_proto_rawDesc = "" +
 	"\fdecode_graph\x18\x04 \x01(\fR\vdecodeGraph\x124\n" +
 	"\x04plan\x18\x05 \x03(\v2 .vxpu.LoadModelRequest.PlanEntryR\x04plan\x129\n" +
 	"\tplan_file\x18\x06 \x01(\v2\x1c.vxpu.plan.v1alpha1.PlanFileR\bplanFile\x120\n" +
-	"\x04goal\x18\a \x01(\x0e2\x1c.vxpu.plan.v1alpha1.PlanGoalR\x04goal\x1a7\n" +
+	"\x04goal\x18\a \x01(\x0e2\x1c.vxpu.plan.v1alpha1.PlanGoalR\x04goal\x12Q\n" +
+	"\x11optimizer_options\x18\b \x01(\v2$.vxpu.plan.v1alpha1.OptimizerOptionsR\x10optimizerOptions\x1a7\n" +
 	"\tPlanEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"-\n" +
@@ -2963,125 +2974,127 @@ func file_proto_vxpu_proto_rawDescGZIP() []byte {
 var file_proto_vxpu_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
 var file_proto_vxpu_proto_msgTypes = make([]protoimpl.MessageInfo, 40)
 var file_proto_vxpu_proto_goTypes = []any{
-	(Telemetry)(0),                 // 0: vxpu.Telemetry
-	(LoadState)(0),                 // 1: vxpu.LoadState
-	(InstancePhase)(0),             // 2: vxpu.InstancePhase
-	(*LoadModelRequest)(nil),       // 3: vxpu.LoadModelRequest
-	(*LoadModelResponse)(nil),      // 4: vxpu.LoadModelResponse
-	(*RegisterModelRequest)(nil),   // 5: vxpu.RegisterModelRequest
-	(*RegisterModelResponse)(nil),  // 6: vxpu.RegisterModelResponse
-	(*NewSessionRequest)(nil),      // 7: vxpu.NewSessionRequest
-	(*NewSessionResponse)(nil),     // 8: vxpu.NewSessionResponse
-	(*ChatRequest)(nil),            // 9: vxpu.ChatRequest
-	(*ChatResponse)(nil),           // 10: vxpu.ChatResponse
-	(*ExecuteChatRequest)(nil),     // 11: vxpu.ExecuteChatRequest
-	(*ExecuteChatResponse)(nil),    // 12: vxpu.ExecuteChatResponse
-	(*GenerateRequest)(nil),        // 13: vxpu.GenerateRequest
-	(*GenerateResponse)(nil),       // 14: vxpu.GenerateResponse
-	(*ExecuteRequest)(nil),         // 15: vxpu.ExecuteRequest
-	(*ExecuteResponse)(nil),        // 16: vxpu.ExecuteResponse
-	(*GetModelStatsRequest)(nil),   // 17: vxpu.GetModelStatsRequest
-	(*GetModelStatsResponse)(nil),  // 18: vxpu.GetModelStatsResponse
-	(*DescribeRequest)(nil),        // 19: vxpu.DescribeRequest
-	(*DescribeResponse)(nil),       // 20: vxpu.DescribeResponse
-	(*ExplainModelRequest)(nil),    // 21: vxpu.ExplainModelRequest
-	(*ExplainModelResponse)(nil),   // 22: vxpu.ExplainModelResponse
-	(*DescribeNodesRequest)(nil),   // 23: vxpu.DescribeNodesRequest
-	(*DescribeNodesResponse)(nil),  // 24: vxpu.DescribeNodesResponse
-	(*ServeNodesRequest)(nil),      // 25: vxpu.ServeNodesRequest
-	(*ServeNodesResponse)(nil),     // 26: vxpu.ServeNodesResponse
-	(*ServeRangeRequest)(nil),      // 27: vxpu.ServeRangeRequest
-	(*ServeRangeResponse)(nil),     // 28: vxpu.ServeRangeResponse
-	(*GetLoadRequest)(nil),         // 29: vxpu.GetLoadRequest
-	(*GetLoadResponse)(nil),        // 30: vxpu.GetLoadResponse
-	(*ChatMessage)(nil),            // 31: vxpu.ChatMessage
-	(*TokenizeChatRequest)(nil),    // 32: vxpu.TokenizeChatRequest
-	(*TokenizeChatResponse)(nil),   // 33: vxpu.TokenizeChatResponse
-	(*GetVocabRequest)(nil),        // 34: vxpu.GetVocabRequest
-	(*GetVocabResponse)(nil),       // 35: vxpu.GetVocabResponse
-	(*CompileRequest)(nil),         // 36: vxpu.CompileRequest
-	(*CompileResponse)(nil),        // 37: vxpu.CompileResponse
-	(*FleetModel)(nil),             // 38: vxpu.FleetModel
-	(*FleetInstance)(nil),          // 39: vxpu.FleetInstance
-	(*RouterStatus)(nil),           // 40: vxpu.RouterStatus
-	nil,                            // 41: vxpu.LoadModelRequest.PlanEntry
-	nil,                            // 42: vxpu.RegisterModelRequest.PlanEntry
-	(*v1alpha1.PlanFile)(nil),      // 43: vxpu.plan.v1alpha1.PlanFile
-	(v1alpha1.PlanGoal)(0),         // 44: vxpu.plan.v1alpha1.PlanGoal
-	(*v1alpha1.GoldenFile)(nil),    // 45: vxpu.plan.v1alpha1.GoldenFile
-	(*v1alpha1.Package)(nil),       // 46: vxpu.plan.v1alpha1.Package
-	(*v1alpha1.PackageReport)(nil), // 47: vxpu.plan.v1alpha1.PackageReport
+	(Telemetry)(0),                    // 0: vxpu.Telemetry
+	(LoadState)(0),                    // 1: vxpu.LoadState
+	(InstancePhase)(0),                // 2: vxpu.InstancePhase
+	(*LoadModelRequest)(nil),          // 3: vxpu.LoadModelRequest
+	(*LoadModelResponse)(nil),         // 4: vxpu.LoadModelResponse
+	(*RegisterModelRequest)(nil),      // 5: vxpu.RegisterModelRequest
+	(*RegisterModelResponse)(nil),     // 6: vxpu.RegisterModelResponse
+	(*NewSessionRequest)(nil),         // 7: vxpu.NewSessionRequest
+	(*NewSessionResponse)(nil),        // 8: vxpu.NewSessionResponse
+	(*ChatRequest)(nil),               // 9: vxpu.ChatRequest
+	(*ChatResponse)(nil),              // 10: vxpu.ChatResponse
+	(*ExecuteChatRequest)(nil),        // 11: vxpu.ExecuteChatRequest
+	(*ExecuteChatResponse)(nil),       // 12: vxpu.ExecuteChatResponse
+	(*GenerateRequest)(nil),           // 13: vxpu.GenerateRequest
+	(*GenerateResponse)(nil),          // 14: vxpu.GenerateResponse
+	(*ExecuteRequest)(nil),            // 15: vxpu.ExecuteRequest
+	(*ExecuteResponse)(nil),           // 16: vxpu.ExecuteResponse
+	(*GetModelStatsRequest)(nil),      // 17: vxpu.GetModelStatsRequest
+	(*GetModelStatsResponse)(nil),     // 18: vxpu.GetModelStatsResponse
+	(*DescribeRequest)(nil),           // 19: vxpu.DescribeRequest
+	(*DescribeResponse)(nil),          // 20: vxpu.DescribeResponse
+	(*ExplainModelRequest)(nil),       // 21: vxpu.ExplainModelRequest
+	(*ExplainModelResponse)(nil),      // 22: vxpu.ExplainModelResponse
+	(*DescribeNodesRequest)(nil),      // 23: vxpu.DescribeNodesRequest
+	(*DescribeNodesResponse)(nil),     // 24: vxpu.DescribeNodesResponse
+	(*ServeNodesRequest)(nil),         // 25: vxpu.ServeNodesRequest
+	(*ServeNodesResponse)(nil),        // 26: vxpu.ServeNodesResponse
+	(*ServeRangeRequest)(nil),         // 27: vxpu.ServeRangeRequest
+	(*ServeRangeResponse)(nil),        // 28: vxpu.ServeRangeResponse
+	(*GetLoadRequest)(nil),            // 29: vxpu.GetLoadRequest
+	(*GetLoadResponse)(nil),           // 30: vxpu.GetLoadResponse
+	(*ChatMessage)(nil),               // 31: vxpu.ChatMessage
+	(*TokenizeChatRequest)(nil),       // 32: vxpu.TokenizeChatRequest
+	(*TokenizeChatResponse)(nil),      // 33: vxpu.TokenizeChatResponse
+	(*GetVocabRequest)(nil),           // 34: vxpu.GetVocabRequest
+	(*GetVocabResponse)(nil),          // 35: vxpu.GetVocabResponse
+	(*CompileRequest)(nil),            // 36: vxpu.CompileRequest
+	(*CompileResponse)(nil),           // 37: vxpu.CompileResponse
+	(*FleetModel)(nil),                // 38: vxpu.FleetModel
+	(*FleetInstance)(nil),             // 39: vxpu.FleetInstance
+	(*RouterStatus)(nil),              // 40: vxpu.RouterStatus
+	nil,                               // 41: vxpu.LoadModelRequest.PlanEntry
+	nil,                               // 42: vxpu.RegisterModelRequest.PlanEntry
+	(*v1alpha1.PlanFile)(nil),         // 43: vxpu.plan.v1alpha1.PlanFile
+	(v1alpha1.PlanGoal)(0),            // 44: vxpu.plan.v1alpha1.PlanGoal
+	(*v1alpha1.OptimizerOptions)(nil), // 45: vxpu.plan.v1alpha1.OptimizerOptions
+	(*v1alpha1.GoldenFile)(nil),       // 46: vxpu.plan.v1alpha1.GoldenFile
+	(*v1alpha1.Package)(nil),          // 47: vxpu.plan.v1alpha1.Package
+	(*v1alpha1.PackageReport)(nil),    // 48: vxpu.plan.v1alpha1.PackageReport
 }
 var file_proto_vxpu_proto_depIdxs = []int32{
 	41, // 0: vxpu.LoadModelRequest.plan:type_name -> vxpu.LoadModelRequest.PlanEntry
 	43, // 1: vxpu.LoadModelRequest.plan_file:type_name -> vxpu.plan.v1alpha1.PlanFile
 	44, // 2: vxpu.LoadModelRequest.goal:type_name -> vxpu.plan.v1alpha1.PlanGoal
-	42, // 3: vxpu.RegisterModelRequest.plan:type_name -> vxpu.RegisterModelRequest.PlanEntry
-	45, // 4: vxpu.RegisterModelRequest.golden:type_name -> vxpu.plan.v1alpha1.GoldenFile
-	43, // 5: vxpu.RegisterModelRequest.plan_file:type_name -> vxpu.plan.v1alpha1.PlanFile
-	44, // 6: vxpu.RegisterModelRequest.goal:type_name -> vxpu.plan.v1alpha1.PlanGoal
-	9,  // 7: vxpu.ExecuteChatRequest.request:type_name -> vxpu.ChatRequest
-	0,  // 8: vxpu.ExecuteChatRequest.telemetry:type_name -> vxpu.Telemetry
-	10, // 9: vxpu.ExecuteChatResponse.response:type_name -> vxpu.ChatResponse
-	13, // 10: vxpu.ExecuteRequest.request:type_name -> vxpu.GenerateRequest
-	0,  // 11: vxpu.ExecuteRequest.telemetry:type_name -> vxpu.Telemetry
-	14, // 12: vxpu.ExecuteResponse.response:type_name -> vxpu.GenerateResponse
-	1,  // 13: vxpu.ServeRangeResponse.state:type_name -> vxpu.LoadState
-	1,  // 14: vxpu.GetLoadResponse.state:type_name -> vxpu.LoadState
-	31, // 15: vxpu.TokenizeChatRequest.messages:type_name -> vxpu.ChatMessage
-	43, // 16: vxpu.CompileRequest.plan:type_name -> vxpu.plan.v1alpha1.PlanFile
-	46, // 17: vxpu.CompileRequest.packages:type_name -> vxpu.plan.v1alpha1.Package
-	47, // 18: vxpu.CompileResponse.report:type_name -> vxpu.plan.v1alpha1.PackageReport
-	2,  // 19: vxpu.FleetInstance.phase:type_name -> vxpu.InstancePhase
-	38, // 20: vxpu.RouterStatus.models:type_name -> vxpu.FleetModel
-	39, // 21: vxpu.RouterStatus.instances:type_name -> vxpu.FleetInstance
-	3,  // 22: vxpu.Engine.LoadModel:input_type -> vxpu.LoadModelRequest
-	5,  // 23: vxpu.Engine.RegisterModel:input_type -> vxpu.RegisterModelRequest
-	7,  // 24: vxpu.Engine.NewSession:input_type -> vxpu.NewSessionRequest
-	9,  // 25: vxpu.Engine.Chat:input_type -> vxpu.ChatRequest
-	13, // 26: vxpu.Engine.Generate:input_type -> vxpu.GenerateRequest
-	17, // 27: vxpu.Engine.GetModelStats:input_type -> vxpu.GetModelStatsRequest
-	21, // 28: vxpu.Engine.ExplainModel:input_type -> vxpu.ExplainModelRequest
-	32, // 29: vxpu.Engine.TokenizeChat:input_type -> vxpu.TokenizeChatRequest
-	34, // 30: vxpu.Engine.GetVocab:input_type -> vxpu.GetVocabRequest
-	3,  // 31: vxpu.Executor.LoadModel:input_type -> vxpu.LoadModelRequest
-	7,  // 32: vxpu.Executor.NewSession:input_type -> vxpu.NewSessionRequest
-	11, // 33: vxpu.Executor.ExecuteChat:input_type -> vxpu.ExecuteChatRequest
-	15, // 34: vxpu.Executor.Execute:input_type -> vxpu.ExecuteRequest
-	19, // 35: vxpu.Executor.Describe:input_type -> vxpu.DescribeRequest
-	23, // 36: vxpu.Executor.DescribeNodes:input_type -> vxpu.DescribeNodesRequest
-	25, // 37: vxpu.Executor.ServeNodes:input_type -> vxpu.ServeNodesRequest
-	27, // 38: vxpu.Executor.ServeRange:input_type -> vxpu.ServeRangeRequest
-	29, // 39: vxpu.Executor.GetLoad:input_type -> vxpu.GetLoadRequest
-	32, // 40: vxpu.Executor.TokenizeChat:input_type -> vxpu.TokenizeChatRequest
-	34, // 41: vxpu.Executor.GetVocab:input_type -> vxpu.GetVocabRequest
-	36, // 42: vxpu.Compiler.Compile:input_type -> vxpu.CompileRequest
-	4,  // 43: vxpu.Engine.LoadModel:output_type -> vxpu.LoadModelResponse
-	6,  // 44: vxpu.Engine.RegisterModel:output_type -> vxpu.RegisterModelResponse
-	8,  // 45: vxpu.Engine.NewSession:output_type -> vxpu.NewSessionResponse
-	10, // 46: vxpu.Engine.Chat:output_type -> vxpu.ChatResponse
-	14, // 47: vxpu.Engine.Generate:output_type -> vxpu.GenerateResponse
-	18, // 48: vxpu.Engine.GetModelStats:output_type -> vxpu.GetModelStatsResponse
-	22, // 49: vxpu.Engine.ExplainModel:output_type -> vxpu.ExplainModelResponse
-	33, // 50: vxpu.Engine.TokenizeChat:output_type -> vxpu.TokenizeChatResponse
-	35, // 51: vxpu.Engine.GetVocab:output_type -> vxpu.GetVocabResponse
-	4,  // 52: vxpu.Executor.LoadModel:output_type -> vxpu.LoadModelResponse
-	8,  // 53: vxpu.Executor.NewSession:output_type -> vxpu.NewSessionResponse
-	12, // 54: vxpu.Executor.ExecuteChat:output_type -> vxpu.ExecuteChatResponse
-	16, // 55: vxpu.Executor.Execute:output_type -> vxpu.ExecuteResponse
-	20, // 56: vxpu.Executor.Describe:output_type -> vxpu.DescribeResponse
-	24, // 57: vxpu.Executor.DescribeNodes:output_type -> vxpu.DescribeNodesResponse
-	26, // 58: vxpu.Executor.ServeNodes:output_type -> vxpu.ServeNodesResponse
-	28, // 59: vxpu.Executor.ServeRange:output_type -> vxpu.ServeRangeResponse
-	30, // 60: vxpu.Executor.GetLoad:output_type -> vxpu.GetLoadResponse
-	33, // 61: vxpu.Executor.TokenizeChat:output_type -> vxpu.TokenizeChatResponse
-	35, // 62: vxpu.Executor.GetVocab:output_type -> vxpu.GetVocabResponse
-	37, // 63: vxpu.Compiler.Compile:output_type -> vxpu.CompileResponse
-	43, // [43:64] is the sub-list for method output_type
-	22, // [22:43] is the sub-list for method input_type
-	22, // [22:22] is the sub-list for extension type_name
-	22, // [22:22] is the sub-list for extension extendee
-	0,  // [0:22] is the sub-list for field type_name
+	45, // 3: vxpu.LoadModelRequest.optimizer_options:type_name -> vxpu.plan.v1alpha1.OptimizerOptions
+	42, // 4: vxpu.RegisterModelRequest.plan:type_name -> vxpu.RegisterModelRequest.PlanEntry
+	46, // 5: vxpu.RegisterModelRequest.golden:type_name -> vxpu.plan.v1alpha1.GoldenFile
+	43, // 6: vxpu.RegisterModelRequest.plan_file:type_name -> vxpu.plan.v1alpha1.PlanFile
+	44, // 7: vxpu.RegisterModelRequest.goal:type_name -> vxpu.plan.v1alpha1.PlanGoal
+	9,  // 8: vxpu.ExecuteChatRequest.request:type_name -> vxpu.ChatRequest
+	0,  // 9: vxpu.ExecuteChatRequest.telemetry:type_name -> vxpu.Telemetry
+	10, // 10: vxpu.ExecuteChatResponse.response:type_name -> vxpu.ChatResponse
+	13, // 11: vxpu.ExecuteRequest.request:type_name -> vxpu.GenerateRequest
+	0,  // 12: vxpu.ExecuteRequest.telemetry:type_name -> vxpu.Telemetry
+	14, // 13: vxpu.ExecuteResponse.response:type_name -> vxpu.GenerateResponse
+	1,  // 14: vxpu.ServeRangeResponse.state:type_name -> vxpu.LoadState
+	1,  // 15: vxpu.GetLoadResponse.state:type_name -> vxpu.LoadState
+	31, // 16: vxpu.TokenizeChatRequest.messages:type_name -> vxpu.ChatMessage
+	43, // 17: vxpu.CompileRequest.plan:type_name -> vxpu.plan.v1alpha1.PlanFile
+	47, // 18: vxpu.CompileRequest.packages:type_name -> vxpu.plan.v1alpha1.Package
+	48, // 19: vxpu.CompileResponse.report:type_name -> vxpu.plan.v1alpha1.PackageReport
+	2,  // 20: vxpu.FleetInstance.phase:type_name -> vxpu.InstancePhase
+	38, // 21: vxpu.RouterStatus.models:type_name -> vxpu.FleetModel
+	39, // 22: vxpu.RouterStatus.instances:type_name -> vxpu.FleetInstance
+	3,  // 23: vxpu.Engine.LoadModel:input_type -> vxpu.LoadModelRequest
+	5,  // 24: vxpu.Engine.RegisterModel:input_type -> vxpu.RegisterModelRequest
+	7,  // 25: vxpu.Engine.NewSession:input_type -> vxpu.NewSessionRequest
+	9,  // 26: vxpu.Engine.Chat:input_type -> vxpu.ChatRequest
+	13, // 27: vxpu.Engine.Generate:input_type -> vxpu.GenerateRequest
+	17, // 28: vxpu.Engine.GetModelStats:input_type -> vxpu.GetModelStatsRequest
+	21, // 29: vxpu.Engine.ExplainModel:input_type -> vxpu.ExplainModelRequest
+	32, // 30: vxpu.Engine.TokenizeChat:input_type -> vxpu.TokenizeChatRequest
+	34, // 31: vxpu.Engine.GetVocab:input_type -> vxpu.GetVocabRequest
+	3,  // 32: vxpu.Executor.LoadModel:input_type -> vxpu.LoadModelRequest
+	7,  // 33: vxpu.Executor.NewSession:input_type -> vxpu.NewSessionRequest
+	11, // 34: vxpu.Executor.ExecuteChat:input_type -> vxpu.ExecuteChatRequest
+	15, // 35: vxpu.Executor.Execute:input_type -> vxpu.ExecuteRequest
+	19, // 36: vxpu.Executor.Describe:input_type -> vxpu.DescribeRequest
+	23, // 37: vxpu.Executor.DescribeNodes:input_type -> vxpu.DescribeNodesRequest
+	25, // 38: vxpu.Executor.ServeNodes:input_type -> vxpu.ServeNodesRequest
+	27, // 39: vxpu.Executor.ServeRange:input_type -> vxpu.ServeRangeRequest
+	29, // 40: vxpu.Executor.GetLoad:input_type -> vxpu.GetLoadRequest
+	32, // 41: vxpu.Executor.TokenizeChat:input_type -> vxpu.TokenizeChatRequest
+	34, // 42: vxpu.Executor.GetVocab:input_type -> vxpu.GetVocabRequest
+	36, // 43: vxpu.Compiler.Compile:input_type -> vxpu.CompileRequest
+	4,  // 44: vxpu.Engine.LoadModel:output_type -> vxpu.LoadModelResponse
+	6,  // 45: vxpu.Engine.RegisterModel:output_type -> vxpu.RegisterModelResponse
+	8,  // 46: vxpu.Engine.NewSession:output_type -> vxpu.NewSessionResponse
+	10, // 47: vxpu.Engine.Chat:output_type -> vxpu.ChatResponse
+	14, // 48: vxpu.Engine.Generate:output_type -> vxpu.GenerateResponse
+	18, // 49: vxpu.Engine.GetModelStats:output_type -> vxpu.GetModelStatsResponse
+	22, // 50: vxpu.Engine.ExplainModel:output_type -> vxpu.ExplainModelResponse
+	33, // 51: vxpu.Engine.TokenizeChat:output_type -> vxpu.TokenizeChatResponse
+	35, // 52: vxpu.Engine.GetVocab:output_type -> vxpu.GetVocabResponse
+	4,  // 53: vxpu.Executor.LoadModel:output_type -> vxpu.LoadModelResponse
+	8,  // 54: vxpu.Executor.NewSession:output_type -> vxpu.NewSessionResponse
+	12, // 55: vxpu.Executor.ExecuteChat:output_type -> vxpu.ExecuteChatResponse
+	16, // 56: vxpu.Executor.Execute:output_type -> vxpu.ExecuteResponse
+	20, // 57: vxpu.Executor.Describe:output_type -> vxpu.DescribeResponse
+	24, // 58: vxpu.Executor.DescribeNodes:output_type -> vxpu.DescribeNodesResponse
+	26, // 59: vxpu.Executor.ServeNodes:output_type -> vxpu.ServeNodesResponse
+	28, // 60: vxpu.Executor.ServeRange:output_type -> vxpu.ServeRangeResponse
+	30, // 61: vxpu.Executor.GetLoad:output_type -> vxpu.GetLoadResponse
+	33, // 62: vxpu.Executor.TokenizeChat:output_type -> vxpu.TokenizeChatResponse
+	35, // 63: vxpu.Executor.GetVocab:output_type -> vxpu.GetVocabResponse
+	37, // 64: vxpu.Compiler.Compile:output_type -> vxpu.CompileResponse
+	44, // [44:65] is the sub-list for method output_type
+	23, // [23:44] is the sub-list for method input_type
+	23, // [23:23] is the sub-list for extension type_name
+	23, // [23:23] is the sub-list for extension extendee
+	0,  // [0:23] is the sub-list for field type_name
 }
 
 func init() { file_proto_vxpu_proto_init() }

@@ -252,8 +252,20 @@ class PlanSite(_message.Message):
     body_reason: str
     def __init__(self, id: _Optional[str] = ..., kind: _Optional[_Union[SiteKind, str]] = ..., shape: _Optional[_Iterable[int]] = ..., row_counts: _Optional[_Iterable[int]] = ..., strategy: _Optional[str] = ..., stats: _Optional[_Union[SiteExecutionStats, _Mapping]] = ..., body: _Optional[str] = ..., executed_bodies: _Optional[_Iterable[_Union[ExecutedBody, _Mapping]]] = ..., measured: _Optional[bool] = ..., body_reason: _Optional[str] = ...) -> None: ...
 
+class OptimizerOptions(_message.Message):
+    __slots__ = ("disable_compilation", "disable_cuda_graph", "disable_kernel_replacements", "disabled_ops")
+    DISABLE_COMPILATION_FIELD_NUMBER: _ClassVar[int]
+    DISABLE_CUDA_GRAPH_FIELD_NUMBER: _ClassVar[int]
+    DISABLE_KERNEL_REPLACEMENTS_FIELD_NUMBER: _ClassVar[int]
+    DISABLED_OPS_FIELD_NUMBER: _ClassVar[int]
+    disable_compilation: bool
+    disable_cuda_graph: bool
+    disable_kernel_replacements: bool
+    disabled_ops: _containers.RepeatedScalarFieldContainer[str]
+    def __init__(self, disable_compilation: _Optional[bool] = ..., disable_cuda_graph: _Optional[bool] = ..., disable_kernel_replacements: _Optional[bool] = ..., disabled_ops: _Optional[_Iterable[str]] = ...) -> None: ...
+
 class PlanFile(_message.Message):
-    __slots__ = ("artifact_md5", "tree_commit", "sites", "stats", "knobs", "segments", "goal", "plan_hash")
+    __slots__ = ("artifact_md5", "tree_commit", "sites", "stats", "knobs", "segments", "goal", "plan_hash", "optimizer_options")
     ARTIFACT_MD5_FIELD_NUMBER: _ClassVar[int]
     TREE_COMMIT_FIELD_NUMBER: _ClassVar[int]
     SITES_FIELD_NUMBER: _ClassVar[int]
@@ -262,6 +274,7 @@ class PlanFile(_message.Message):
     SEGMENTS_FIELD_NUMBER: _ClassVar[int]
     GOAL_FIELD_NUMBER: _ClassVar[int]
     PLAN_HASH_FIELD_NUMBER: _ClassVar[int]
+    OPTIMIZER_OPTIONS_FIELD_NUMBER: _ClassVar[int]
     artifact_md5: str
     tree_commit: str
     sites: _containers.RepeatedCompositeFieldContainer[PlanSite]
@@ -270,7 +283,8 @@ class PlanFile(_message.Message):
     segments: _containers.RepeatedCompositeFieldContainer[Segment]
     goal: PlanGoal
     plan_hash: str
-    def __init__(self, artifact_md5: _Optional[str] = ..., tree_commit: _Optional[str] = ..., sites: _Optional[_Iterable[_Union[PlanSite, _Mapping]]] = ..., stats: _Optional[_Union[PlanExecutionStats, _Mapping]] = ..., knobs: _Optional[_Union[Knobs, _Mapping]] = ..., segments: _Optional[_Iterable[_Union[Segment, _Mapping]]] = ..., goal: _Optional[_Union[PlanGoal, str]] = ..., plan_hash: _Optional[str] = ...) -> None: ...
+    optimizer_options: OptimizerOptions
+    def __init__(self, artifact_md5: _Optional[str] = ..., tree_commit: _Optional[str] = ..., sites: _Optional[_Iterable[_Union[PlanSite, _Mapping]]] = ..., stats: _Optional[_Union[PlanExecutionStats, _Mapping]] = ..., knobs: _Optional[_Union[Knobs, _Mapping]] = ..., segments: _Optional[_Iterable[_Union[Segment, _Mapping]]] = ..., goal: _Optional[_Union[PlanGoal, str]] = ..., plan_hash: _Optional[str] = ..., optimizer_options: _Optional[_Union[OptimizerOptions, _Mapping]] = ...) -> None: ...
 
 class PlanExecutionStats(_message.Message):
     __slots__ = ("plan_hash", "knobs", "median_step_ms", "tokens_a_stream_a_step", "accepted_drafts_a_step", "checks", "per_card_peak_memory", "per_class_device_times")

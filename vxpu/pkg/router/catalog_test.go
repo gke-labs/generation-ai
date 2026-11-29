@@ -1856,6 +1856,37 @@ func TestLoadModel_GoalStoredOnInstanceDesired(t *testing.T) {
 		t.Errorf("generation did not advance on goal change: %d <= %d", d2.Generation, d1.Generation)
 	}
 
+	// Setting OptimizerOptions updates desired state, advances generation, and rejects invalid options.
+	if _, err := s.LoadModel(ctx, &pb.LoadModelRequest{
+		ManifestJson: testManifest,
+		BindingJson:  "{}",
+		Goal:         planpb.PlanGoal_PLAN_GOAL_SPEED,
+		OptimizerOptions: &planpb.OptimizerOptions{
+			DisableCudaGraph: true,
+			DisabledOps:      []string{"vxpu::int4_linear"},
+		},
+	}); err != nil {
+		t.Fatalf("LoadModel optimizer options: %v", err)
+	}
+	d3, ok := s.reconciler.Desired(modelKey)
+	if !ok {
+		t.Fatal("expected desired state after optimizer options change")
+	}
+	if !d3.Request.GetOptimizerOptions().GetDisableCudaGraph() {
+		t.Errorf("d3.Request.OptimizerOptions.DisableCudaGraph = false, want true")
+	}
+	if d3.Generation <= d2.Generation {
+		t.Errorf("generation did not advance on optimizer options change: %d <= %d", d3.Generation, d2.Generation)
+	}
+	if _, err := s.LoadModel(ctx, &pb.LoadModelRequest{
+		ManifestJson: testManifest,
+		OptimizerOptions: &planpb.OptimizerOptions{
+			DisabledOps: []string{""},
+		},
+	}); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("LoadModel invalid optimizer options got code %v (%v), want InvalidArgument", status.Code(err), err)
+	}
+
 	// Invalid goal is refused on LoadModel and RegisterModel.
 	if _, err := s.LoadModel(ctx, &pb.LoadModelRequest{
 		ManifestJson: testManifest,
