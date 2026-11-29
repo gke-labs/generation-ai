@@ -26,6 +26,7 @@ import hashlib
 import json
 import os
 import struct
+from typing import Any
 
 import requests
 from huggingface_hub import HfApi, hf_hub_download
@@ -56,13 +57,43 @@ def _fetch_range(url, start, length):
     return content
 
 
-def _local_shards(directory):
+def _read_local_index(directory: str) -> dict[str, str] | None:
+    """Return weight_map from model.safetensors.index.json if present, else None."""
+    index_path = os.path.join(directory, "model.safetensors.index.json")
+    if not os.path.isfile(index_path):
+        return None
+    with open(index_path, encoding="utf-8") as f:
+        index = json.load(f)
+    raw_map = index.get("weight_map")
+    if not isinstance(raw_map, dict) or not raw_map:
+        raise ValueError(f"{index_path}: weight_map must be a non-empty object")
+    weight_map: dict[str, str] = {}
+    for tensor_name, shard_name in raw_map.items():
+        if not isinstance(tensor_name, str) or not tensor_name:
+            raise ValueError(f"{index_path}: invalid tensor name {tensor_name!r}")
+        if not isinstance(shard_name, str) or not shard_name:
+            raise ValueError(f"{index_path}: invalid shard filename {shard_name!r}")
+        weight_map[tensor_name] = shard_name
+    root = os.path.abspath(directory)
+    for shard_name in sorted(set(weight_map.values())):
+        shard_path = os.path.abspath(os.path.join(root, shard_name))
+        if os.path.commonpath([root, shard_path]) != root:
+            raise ValueError(f"{index_path}: shard path escapes checkpoint directory: {shard_name!r}")
+        if not os.path.isfile(shard_path):
+            raise FileNotFoundError(f"{index_path}: referenced shard not found: {shard_path}")
+    return weight_map
+
+
+def _local_shards(directory: str, weight_map: dict[str, str] | None = None) -> list[tuple[str, int, str, str]]:
     """(sha256, size, name, file:// source) for each safetensors file in
     a local checkpoint directory (a save_pretrained output)."""
+    names = (
+        sorted(set(weight_map.values()))
+        if weight_map is not None
+        else [n for n in sorted(os.listdir(directory)) if n.endswith(".safetensors")]
+    )
     shards = []
-    for name in sorted(os.listdir(directory)):
-        if not name.endswith(".safetensors"):
-            continue
+    for name in names:
         path = os.path.join(directory, name)
         digest = hashlib.sha256()
         with open(path, "rb") as f:
@@ -93,7 +124,7 @@ def _hub_source(repo_id, commit, filename, endpoint):
     return read, read
 
 
-def build_manifest(repo_id, revision="main"):
+def build_manifest(repo_id: str, revision: str = "main") -> dict[str, Any]:
     """Build a manifest for a Hugging Face model repo, or for a local
     checkpoint directory (file:// sources; sha256 computed here).
 
@@ -101,11 +132,14 @@ def build_manifest(repo_id, revision="main"):
     and safetensors headers (a few KB per shard, via HTTP range
     requests).
     """
+    weight_map = None
     if os.path.isdir(repo_id):
         directory = os.path.abspath(repo_id)
         with open(os.path.join(directory, "config.json")) as f:
             config = json.load(f)
-        shards = [(sha, size, name, source, source) for sha, size, name, source in _local_shards(directory)]
+        weight_map = _read_local_index(directory)
+        shards = [(sha, size, name, source, source)
+                  for sha, size, name, source in _local_shards(directory, weight_map)]
         commit_sha, revision = "local", "local"
         repo_id = directory
         pinned = False
@@ -125,22 +159,37 @@ def build_manifest(repo_id, revision="main"):
                   for s in info.siblings if s.rfilename.endswith(".safetensors")]
 
     files, tensors = {}, {}
-    for sha, size, name, source, read_url in shards:
-        files[sha] = {"size": size, "name": name, "source": source}
+    for sha, size, shard_name, source, read_url in shards:
+        files[sha] = {"size": size, "name": shard_name, "source": source}
         (header_len,) = struct.unpack("<Q", _fetch_range(read_url, 0, 8))
         header = json.loads(_fetch_range(read_url, 8, header_len))
         data_start = 8 + header_len
-        for name, meta in header.items():
-            if name == "__metadata__":
+        for tensor_name, meta in header.items():
+            if tensor_name == "__metadata__":
                 continue
             begin, end = meta["data_offsets"]
-            tensors[name] = {
+            tensors[tensor_name] = {
                 "file_sha256": sha,
                 "offset": data_start + begin,
                 "length": end - begin,
                 "dtype": meta["dtype"],
                 "shape": meta["shape"],
             }
+
+    if weight_map is not None:
+        for tensor_name, expected_shard in weight_map.items():
+            ref = tensors.get(tensor_name)
+            if ref is None:
+                raise ValueError(
+                    f"model.safetensors.index.json references {tensor_name!r} in {expected_shard!r}, "
+                    f"but that tensor is missing from the shard"
+                )
+            actual_shard = files[ref["file_sha256"]]["name"]
+            if actual_shard != expected_shard:
+                raise ValueError(
+                    f"model.safetensors.index.json maps {tensor_name!r} to {expected_shard!r}, "
+                    f"but it was found in {actual_shard!r}"
+                )
 
     return {
         "format": MANIFEST_FORMAT,

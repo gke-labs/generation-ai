@@ -21,9 +21,13 @@ lower.py, stepgraph.py, kernels/, and the Go planner stay model-agnostic.
 """
 
 from dataclasses import dataclass
+import json
+import os
 import re
+import struct
 from typing import Any, cast
 
+import safetensors
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -39,6 +43,7 @@ _DTYPES: dict[str, torch.dtype] = {
 }
 _EXPERT_DENSE_RE = re.compile(r"^(model\.layers\.\d+\.mlp\.experts)\.(\d+)\.(gate_proj|up_proj|down_proj)\.weight$")
 _EXPERT_INT4_RE = re.compile(r"^(model\.layers\.\d+\.mlp\.experts)\.(\d+)\.(gate_proj|up_proj|down_proj)\.(qweight|qzeros|scales)$")
+_PRESTACKED_EXPERT_INT4_RE = re.compile(r"^(model\.layers\.\d+\.mlp\.experts)\.(gate|up|down)_proj\.(qweight|qzeros|scales)$")
 
 
 @dataclass(frozen=True)
@@ -49,6 +54,10 @@ class Int4QuantConfig:
     group_size: int = 128
     bits: int = 4
     checkpoint_format: str = "gptq"
+    zero_point: bool = True
+    sym: bool = False
+    desc_act: bool = False
+    version: str = "gemm"
 
 
 @dataclass(frozen=True)
@@ -109,13 +118,35 @@ def config_from_dict(raw: dict[str, Any]) -> Qwen3MoeConfig:
             bits = int(qc.get("bits", 4))
             if bits != 4:
                 raise ValueError(f"qwen3_moe: expected 4-bit quantization, got bits={bits}")
-            if bool(qc.get("desc_act", False)):
+            desc_act = bool(qc.get("desc_act", False))
+            if desc_act:
                 raise ValueError("qwen3_moe: GPTQ desc_act=True is not supported")
             group_size = int(qc.get("group_size", 128))
             if group_size <= 0 or group_size % 8 != 0:
                 raise ValueError(f"qwen3_moe: group_size ({group_size}) must be a positive multiple of 8")
-            ckpt_fmt = str(qc.get("checkpoint_format") or ("gptq" if method == "gptq" else "")).lower()
-            quant = Int4QuantConfig(quant_method=method, group_size=group_size, bits=bits, checkpoint_format=ckpt_fmt)
+            zero_point = bool(qc.get("zero_point", True))
+            sym = bool(qc.get("sym", False))
+            version = str(qc.get("version") or "gemm").lower()
+            if method == "awq":
+                if not zero_point:
+                    raise ValueError("qwen3_moe: AWQ zero_point=False is not supported")
+                if version != "gemm":
+                    raise ValueError(f"qwen3_moe: unsupported AWQ version {version!r}; only 'gemm' is supported")
+                ckpt_fmt = ""
+            else:
+                ckpt_fmt = str(qc.get("checkpoint_format") or "gptq").lower()
+                if ckpt_fmt not in ("gptq", "gptq_v2"):
+                    raise ValueError(f"qwen3_moe: unsupported GPTQ checkpoint_format {ckpt_fmt!r}")
+            quant = Int4QuantConfig(
+                quant_method=method,
+                group_size=group_size,
+                bits=bits,
+                checkpoint_format=ckpt_fmt,
+                zero_point=zero_point,
+                sym=sym,
+                desc_act=desc_act,
+                version=version,
+            )
         elif method:
             raise ValueError(f"qwen3_moe: unsupported quantization method {method!r}")
 
@@ -219,23 +250,104 @@ class Int4Linear(nn.Module):
         return out + self.bias.to(x.dtype) if self.bias is not None else out
 
 
-def _int4_spec(
-    prefix: str, in_features: int, tensors: dict[str, Any], quant: Int4QuantConfig | None
+def _int4_spec_from_keys(
+    qw_key: str,
+    sc_key: str,
+    qz_key: str,
+    in_features: int,
+    out_features: int,
+    tensors: dict[str, Any],
+    quant: Int4QuantConfig | None,
+    expected_leading: int | None = None,
 ) -> tuple[str, int, torch.dtype, str] | None:
-    qw_meta = tensors.get(f"{prefix}.qweight")
+    qw_meta = tensors.get(qw_key)
     if qw_meta is None:
         return None
-    sc_meta = tensors[f"{prefix}.scales"]
-    qw_shape = cast(list[int], qw_meta["shape"])
-    layout = "awq" if qw_shape[0] == in_features else "gptq"
-    if quant is not None and qw_shape[0] == (in_features if quant.quant_method == "awq" else in_features // 8):
+    sc_meta = tensors.get(sc_key)
+    qz_meta = tensors.get(qz_key)
+    if sc_meta is None or qz_meta is None:
+        raise ValueError(f"qwen3_moe: INT4 tensor {qw_key!r} requires both {sc_key!r} and {qz_key!r}")
+    qw_shape = [int(d) for d in cast(list[int], qw_meta["shape"])]
+    sc_shape = [int(d) for d in cast(list[int], sc_meta["shape"])]
+    qz_shape = [int(d) for d in cast(list[int], qz_meta["shape"])]
+    expected_rank = 3 if expected_leading is not None else 2
+    if len(qw_shape) != expected_rank or len(sc_shape) != expected_rank or len(qz_shape) != expected_rank:
+        raise ValueError(f"qwen3_moe: expected rank-{expected_rank} INT4 tensors for {qw_key!r}, got {qw_shape}")
+    if expected_leading is not None and (
+        qw_shape[0] != expected_leading or sc_shape[0] != expected_leading or qz_shape[0] != expected_leading
+    ):
+        raise ValueError(f"qwen3_moe: expected {expected_leading} experts in {qw_key!r}, got {qw_shape[0]}")
+
+    is_awq = qw_shape[-2] == in_features and qw_shape[-1] == out_features // 8
+    is_gptq = qw_shape[-2] == in_features // 8 and qw_shape[-1] == out_features
+    if not is_awq and not is_gptq:
+        raise ValueError(
+            f"qwen3_moe: unexpected qweight shape {qw_shape} for {qw_key!r} "
+            f"(in_features={in_features}, out_features={out_features})"
+        )
+    if quant is not None:
         layout = quant.quant_method
+        if (layout == "awq" and not is_awq) or (layout == "gptq" and not is_gptq):
+            raise ValueError(
+                f"qwen3_moe: qweight {qw_key!r} shape {qw_shape} does not match quant_method={layout!r}"
+            )
+    else:
+        layout = "awq" if is_awq else "gptq"
+
+    n_groups = sc_shape[-2]
+    if n_groups <= 0 or in_features % n_groups != 0:
+        raise ValueError(f"qwen3_moe: invalid scales shape {sc_shape} for {sc_key!r} (in_features={in_features})")
+    group_size = in_features // n_groups
+    if sc_shape[-1] != out_features or qz_shape[-2] != n_groups or qz_shape[-1] != out_features // 8:
+        raise ValueError(
+            f"qwen3_moe: mismatched scales {sc_shape} or qzeros {qz_shape} for {qw_key!r} "
+            f"(n_groups={n_groups}, out_features={out_features})"
+        )
     ckpt_fmt = quant.checkpoint_format if quant is not None else ("gptq" if layout == "gptq" else "")
-    return layout, in_features // int(cast(list[int], sc_meta["shape"])[0]), _DTYPES[str(sc_meta["dtype"])], ckpt_fmt
+    return layout, group_size, _DTYPES[str(sc_meta["dtype"])], ckpt_fmt
+
+
+def _int4_spec(
+    prefix: str, in_features: int, out_features: int, tensors: dict[str, Any], quant: Int4QuantConfig | None
+) -> tuple[str, int, torch.dtype, str] | None:
+    return _int4_spec_from_keys(
+        f"{prefix}.qweight", f"{prefix}.scales", f"{prefix}.qzeros", in_features, out_features, tensors, quant
+    )
+
+
+def _expert_int4_spec(
+    layer_prefix: str, cfg: Qwen3MoeConfig, tensors: dict[str, Any]
+) -> tuple[str, int, torch.dtype, str] | None:
+    """Detects per-expert or pre-stacked 3D INT4 expert tensors for one MoE layer."""
+    spec = _int4_spec(f"{layer_prefix}.experts.0.gate_proj", cfg.hidden_size, cfg.moe_intermediate_size, tensors, cfg.quant)
+    if spec is not None:
+        return spec
+    spec = _int4_spec_from_keys(
+        f"{layer_prefix}.experts.gate_qweight",
+        f"{layer_prefix}.experts.gate_scales",
+        f"{layer_prefix}.experts.gate_qzeros",
+        cfg.hidden_size,
+        cfg.moe_intermediate_size,
+        tensors,
+        cfg.quant,
+        expected_leading=cfg.num_experts,
+    )
+    if spec is not None:
+        return spec
+    return _int4_spec_from_keys(
+        f"{layer_prefix}.experts.gate_proj.qweight",
+        f"{layer_prefix}.experts.gate_proj.scales",
+        f"{layer_prefix}.experts.gate_proj.qzeros",
+        cfg.hidden_size,
+        cfg.moe_intermediate_size,
+        tensors,
+        cfg.quant,
+        expected_leading=cfg.num_experts,
+    )
 
 
 def _make_linear(prefix: str, in_f: int, out_f: int, bias: bool, dtype: torch.dtype, tensors: dict[str, Any], quant: Int4QuantConfig | None) -> nn.Module:
-    spec = _int4_spec(prefix, in_f, tensors, quant)
+    spec = _int4_spec(prefix, in_f, out_f, tensors, quant)
     if spec is not None:
         return Int4Linear(in_f, out_f, spec[1], spec[0], spec[2], checkpoint_format=spec[3], bias=bias)
     return nn.Linear(in_f, out_f, bias=bias, dtype=dtype)
@@ -401,7 +513,7 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
         self.top_k, self.norm_topk_prob = cfg.num_experts_per_tok, cfg.norm_topk_prob
         p = f"model.layers.{layer_idx}.mlp"
         self.gate = _make_linear(f"{p}.gate", cfg.hidden_size, cfg.num_experts, False, cfg.dtype, tensors, cfg.quant)
-        spec = _int4_spec(f"{p}.experts.0.gate_proj", cfg.hidden_size, tensors, cfg.quant)
+        spec = _expert_int4_spec(p, cfg, tensors)
         self.experts: nn.Module = Int4MoeExperts(cfg, spec[0], spec[1], spec[2], spec[3]) if spec is not None else DenseMoeExperts(cfg)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -501,6 +613,25 @@ def _repack_kind(layout: str, checkpoint_format: str, tensor_kind: str) -> str |
     return None
 
 
+def _repack_map(model: Qwen3MoeForCausalLM) -> dict[str, str]:
+    """Maps parameter names in model that need load-time INT4 repacking to their repack tag."""
+    repacks: dict[str, str] = {}
+    modules: list[tuple[str, nn.Module]] = list(cast(Any, model.named_modules()))
+    for prefix, mod in modules:
+        if isinstance(mod, Int4Linear):
+            for kind in ("qweight", "qzeros"):
+                rk = _repack_kind(mod.layout, mod.checkpoint_format, kind)
+                if rk is not None:
+                    repacks[f"{prefix}.{kind}" if prefix else kind] = rk
+        elif isinstance(mod, Int4MoeExperts):
+            for stem in ("gate", "up", "down"):
+                for kind in ("qweight", "qzeros"):
+                    rk = _repack_kind(mod.layout, mod.checkpoint_format, kind)
+                    if rk is not None:
+                        repacks[f"{prefix}.{stem}_{kind}" if prefix else f"{stem}_{kind}"] = rk
+    return repacks
+
+
 def annotate_binding_repacks(
     model: Qwen3MoeForCausalLM,
     bound: dict[str, Any],
@@ -511,41 +642,19 @@ def annotate_binding_repacks(
     Copies each modified bound entry before adding the repack field so the caller's
     manifest tensor metadata stays unchanged.
     """
-    modules: list[tuple[str, nn.Module]] = list(cast(Any, model.named_modules()))
-    for prefix, mod in modules:
-        if isinstance(mod, Int4Linear):
-            for kind in ("qweight", "qzeros"):
-                rk = _repack_kind(mod.layout, mod.checkpoint_format, kind)
-                fqn = f"{prefix}.{kind}" if prefix else kind
-                if rk is not None and fqn in bound:
-                    bound[fqn] = {**bound[fqn], "repack": rk}
-        elif isinstance(mod, Int4MoeExperts):
-            for stem in ("gate", "up", "down"):
-                for kind in ("qweight", "qzeros"):
-                    rk = _repack_kind(mod.layout, mod.checkpoint_format, kind)
-                    fqn = f"{prefix}.{stem}_{kind}" if prefix else f"{stem}_{kind}"
-                    if rk is not None and fqn in stacked:
-                        stacked[fqn] = {**stacked[fqn], "repack": rk}
+    for fqn, rk in _repack_map(model).items():
+        if fqn in stacked:
+            stacked[fqn] = {**stacked[fqn], "repack": rk}
+        elif fqn in bound:
+            bound[fqn] = {**bound[fqn], "repack": rk}
 
 
 def canonicalize_state_dict(model: Qwen3MoeForCausalLM, state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     """Repacks AWQ or GPTQ v1 tensors in an eager state dict into canonical vxpu::int4_linear layout."""
     out = dict(state)
-    modules: list[tuple[str, nn.Module]] = list(cast(Any, model.named_modules()))
-    for prefix, mod in modules:
-        if isinstance(mod, Int4Linear):
-            for kind in ("qweight", "qzeros"):
-                rk = _repack_kind(mod.layout, mod.checkpoint_format, kind)
-                fqn = f"{prefix}.{kind}" if prefix else kind
-                if rk is not None and fqn in out:
-                    out[fqn] = repack_int4(out[fqn], rk)
-        elif isinstance(mod, Int4MoeExperts):
-            for stem in ("gate", "up", "down"):
-                for kind in ("qweight", "qzeros"):
-                    rk = _repack_kind(mod.layout, mod.checkpoint_format, kind)
-                    fqn = f"{prefix}.{stem}_{kind}" if prefix else f"{stem}_{kind}"
-                    if rk is not None and fqn in out:
-                        out[fqn] = repack_int4(out[fqn], rk)
+    for fqn, rk in _repack_map(model).items():
+        if fqn in out:
+            out[fqn] = repack_int4(out[fqn], rk)
     return out
 
 
@@ -560,6 +669,8 @@ def checkpoint_view(manifest_tensors: dict[str, Any]) -> tuple[dict[str, str], d
             dense.setdefault((m.group(1), m.group(3)), {})[int(m.group(2))] = name
         elif (m4 := _EXPERT_INT4_RE.match(name)) is not None:
             int4.setdefault((m4.group(1), m4.group(3), m4.group(4)), {})[int(m4.group(2))] = name
+        elif (mp := _PRESTACKED_EXPERT_INT4_RE.match(name)) is not None:
+            direct[f"{mp.group(1)}.{mp.group(2)}_{mp.group(3)}"] = name
 
     merged: dict[str, Any] = {}
     for p in sorted({p for p, _ in dense}):
@@ -571,6 +682,154 @@ def checkpoint_view(manifest_tensors: dict[str, Any]) -> tuple[dict[str, str], d
             ex = sorted(int4[(p, proj, kind)])
             merged[f"{p}.{stem}_{kind}"] = {"parts": [[int4[(p, proj, kind)][e]] for e in ex], "cat_dim": 0, "stack": True}
     return direct, merged
+
+
+def _checkpoint_shards(model_dir: str) -> tuple[list[str], dict[str, str] | None]:
+    """Resolves ordered safetensors shard filenames from model.safetensors.index.json or single-shard files."""
+    root = os.path.abspath(model_dir)
+    index_path = os.path.join(root, "model.safetensors.index.json")
+    if os.path.isfile(index_path):
+        with open(index_path, encoding="utf-8") as f:
+            index = cast(dict[str, Any], json.load(f))
+        wm_raw = index.get("weight_map")
+        if not isinstance(wm_raw, dict) or not wm_raw:
+            raise ValueError(f"qwen3_moe: {index_path} weight_map must be a non-empty object")
+        weight_map: dict[str, str] = {}
+        for tname, shard in cast(dict[Any, Any], wm_raw).items():
+            if not isinstance(tname, str) or not isinstance(shard, str) or not shard:
+                raise ValueError(f"qwen3_moe: invalid weight_map entry ({tname!r}: {shard!r}) in {index_path}")
+            shard_path = os.path.abspath(os.path.join(root, shard))
+            if os.path.commonpath([root, shard_path]) != root:
+                raise ValueError(f"qwen3_moe: shard path escapes checkpoint directory: {shard!r}")
+            if not os.path.isfile(shard_path):
+                raise FileNotFoundError(f"qwen3_moe: shard {shard!r} referenced by {index_path} does not exist")
+            weight_map[tname] = shard
+        return sorted(set(weight_map.values())), weight_map
+
+    single = os.path.join(root, "model.safetensors")
+    if os.path.isfile(single):
+        return ["model.safetensors"], None
+    shards = sorted(n for n in os.listdir(root) if n.endswith(".safetensors"))
+    if not shards:
+        raise FileNotFoundError(f"qwen3_moe: no .safetensors files found in {root}")
+    return shards, None
+
+
+def _read_shard_headers(model_dir: str, shards: list[str], weight_map: dict[str, str] | None) -> dict[str, Any]:
+    """Reads safetensors JSON headers across shards without loading any tensor payload bytes."""
+    tensors: dict[str, Any] = {}
+    tensor_shard: dict[str, str] = {}
+    for shard in shards:
+        with open(os.path.join(model_dir, shard), "rb") as f:
+            (header_len,) = struct.unpack("<Q", f.read(8))
+            header = cast(dict[str, Any], json.loads(f.read(header_len)))
+        for name, meta in header.items():
+            if name == "__metadata__":
+                continue
+            m = cast(dict[str, Any], meta)
+            tensors[name] = {"shape": list(cast(list[int], m["shape"])), "dtype": str(m["dtype"])}
+            tensor_shard[name] = shard
+    if weight_map is not None:
+        for tname, expected in weight_map.items():
+            actual = tensor_shard.get(tname)
+            if actual is None:
+                raise ValueError(f"qwen3_moe: tensor {tname!r} listed in index is missing from {expected!r}")
+            if actual != expected:
+                raise ValueError(f"qwen3_moe: tensor {tname!r} maps to {expected!r} in index but lives in {actual!r}")
+    return tensors
+
+
+_LoadTarget = tuple[str, int | None, int, int, str | None]
+
+
+def _build_load_plan(
+    model_dir: str,
+    cfg: Qwen3MoeConfig,
+    model: Qwen3MoeForCausalLM,
+    tensors: dict[str, Any],
+    params: dict[str, nn.Parameter],
+) -> tuple[dict[str, list[_LoadTarget]], dict[str, int]]:
+    """Maps checkpoint tensor names to destination parameter slices and counts expected slices."""
+    direct, merged = checkpoint_view(tensors)
+    repacks = _repack_map(model)
+    plan: dict[str, list[_LoadTarget]] = {}
+    expected_slices: dict[str, int] = {}
+    for fqn in params:
+        rk = repacks.get(fqn)
+        if fqn in merged:
+            spec = cast(dict[str, Any], merged[fqn])
+            cat_dim = int(spec["cat_dim"])
+            parts = cast(list[list[str]], spec["parts"])
+            expected_slices[fqn] = sum(len(row) for row in parts)
+            for row_idx, row in enumerate(parts):
+                offset = 0
+                for ckpt_name in row:
+                    plan.setdefault(ckpt_name, []).append((fqn, row_idx, cat_dim, offset, rk))
+                    shape = list(cast(list[int], tensors[ckpt_name]["shape"]))
+                    if rk == "awq_qweight":
+                        shape[-2] = shape[-2] // 8
+                        shape[-1] = shape[-1] * 8
+                    offset += shape[cat_dim]
+        elif fqn in direct:
+            expected_slices[fqn] = 1
+            plan.setdefault(direct[fqn], []).append((fqn, None, 0, 0, rk))
+        elif not (cfg.tie_word_embeddings and fqn == "lm_head.weight"):
+            raise ValueError(f"qwen3_moe: checkpoint {model_dir!r} is missing parameter {fqn!r}")
+    return plan, expected_slices
+
+
+def load_checkpoint(model_dir: str, max_cache_len: int, device: str = "cpu") -> Qwen3MoeForCausalLM:
+    """Loads a single- or multi-shard Qwen3-MoE checkpoint directly onto device shard by shard.
+
+    Reads only safetensors headers first to allocate packed parameters directly on the target
+    device, then streams one tensor at a time from each shard, repacking AWQ or GPTQ v1
+    weights per slice so INT4 layers never materialize in BF16 or hold duplicate copies.
+    """
+    with open(os.path.join(model_dir, "config.json"), encoding="utf-8") as f:
+        cfg = config_from_dict(cast(dict[str, Any], json.load(f)))
+    shards, weight_map = _checkpoint_shards(model_dir)
+    tensors = _read_shard_headers(model_dir, shards, weight_map)
+
+    with torch.device("meta"):
+        model = Qwen3MoeForCausalLM(cfg, max_cache_len, tensors).eval()
+    model.to_empty(device=device)
+    with torch.no_grad():
+        inv_freq = 1.0 / (cfg.rope_theta ** (torch.arange(0, cfg.head_dim, 2, dtype=torch.float32, device=device) / cfg.head_dim))
+        model.model.inv_freq.copy_(inv_freq)
+        model.model.cache_positions.copy_(torch.arange(max_cache_len, dtype=torch.long, device=device))
+        for layer in model.model.layers:
+            attn = cast(Qwen3MoeDecoderLayer, layer).self_attn
+            attn.k_cache.zero_()
+            attn.v_cache.zero_()
+        if cfg.tie_word_embeddings and "lm_head.weight" not in tensors and isinstance(model.lm_head, nn.Linear):
+            model.lm_head.weight = model.model.embed_tokens.weight
+
+    params: dict[str, nn.Parameter] = dict(cast(Any, model.named_parameters()))
+    plan, expected_slices = _build_load_plan(model_dir, cfg, model, tensors, params)
+    loaded_slices: dict[str, int] = {fqn: 0 for fqn in expected_slices}
+    safe_open_fn: Any = getattr(safetensors, "safe_open")
+    with torch.no_grad():
+        for shard in shards:
+            with safe_open_fn(os.path.join(model_dir, shard), framework="pt", device="cpu") as sf:
+                for ckpt_name in cast(list[str], sf.keys()):
+                    targets = plan.get(ckpt_name)
+                    if not targets:
+                        continue
+                    src = cast(torch.Tensor, sf.get_tensor(ckpt_name))
+                    for fqn, row_idx, cat_dim, offset, rk in targets:
+                        tensor = repack_int4(src, rk) if rk is not None else src
+                        dst: torch.Tensor = params[fqn]
+                        if row_idx is not None:
+                            dst = dst[row_idx].narrow(cat_dim, offset, int(tensor.shape[cat_dim]))
+                        dst.copy_(tensor, non_blocking=False)
+                        del tensor
+                        loaded_slices[fqn] += 1
+                    del src
+
+    missing = [fqn for fqn, want in expected_slices.items() if loaded_slices[fqn] != want]
+    if missing:
+        raise ValueError(f"qwen3_moe: incomplete checkpoint load, missing slices for {missing[:5]}")
+    return model
 
 
 def export_graphs(
@@ -611,6 +870,9 @@ def binding_extras(cfg: Qwen3MoeConfig, model: Qwen3MoeForCausalLM) -> dict[str,
             "quant_method": cfg.quant.quant_method if cfg.quant is not None else "int4",
             "bits": 4,
             "group_size": cfg.quant.group_size if cfg.quant is not None else 128,
+            "zero_point": cfg.quant.zero_point if cfg.quant is not None else True,
+            "sym": cfg.quant.sym if cfg.quant is not None else False,
+            "checkpoint_format": cfg.quant.checkpoint_format if cfg.quant is not None else "",
             "int4_modules": int4_modules,
         }
     }

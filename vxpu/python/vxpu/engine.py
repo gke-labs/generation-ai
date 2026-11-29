@@ -278,6 +278,8 @@ def fetch_bound_tensors(bound, files, shared, device, cas_dir=None, stop_event=N
                             shared[fqn] = tensor.to(device, non_blocking=True)
                         else:
                             shared[fqn] = tensor.to(device)
+                        tensor = None
+                        item = None
                         if bytes_callback:
                             bytes_callback(downloaded)
                     except Exception as e:  # noqa: BLE001
@@ -347,10 +349,13 @@ def fetch_stacked_tensors(stacked, tensors_manifest, files, shared, device, cas_
     for fqn, spec in stacked.items():
         if stop_event is not None and stop_event.is_set():
             return time.time() - t_start
-        tensor, downloaded = fetch_stacked(spec, tensors_manifest, files, cas_dir)
+        tensor, downloaded = fetch_stacked(
+            spec, tensors_manifest, files, cas_dir, stop_event=stop_event
+        )
         if stop_event is not None and stop_event.is_set():
             return time.time() - t_start
         shared[fqn] = tensor.to(device)
+        del tensor
         if bytes_callback:
             bytes_callback(downloaded)
     return time.time() - t_start
