@@ -39,6 +39,8 @@ import torch
 from torch.library import custom_op
 
 from . import experts_cpu, kernels, triton_ops
+from .kernels.fused_add_rmsnorm import validate_fused_add_rmsnorm_args
+from .kernels.fused_qk_norm_rope import validate_fused_qk_norm_rope_args
 from .kernels.int4_linear import validate_int4_linear_args
 from .kernels.int4_moe import validate_int4_moe_args
 from .kernels.int4_moe_swiglu import validate_int4_moe_swiglu_args
@@ -1363,6 +1365,154 @@ def _(
     return x.new_empty(tuple(topk_ids.shape) + (I,))
 
 
+# ---------------------------------------------------------------------------
+# fused_add_rmsnorm: fused residual addition and RMSNorm
+
+
+@custom_op("vxpu::fused_add_rmsnorm", mutates_args=())  # pure tensor work on every device: capturable
+def fused_add_rmsnorm(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Computes hidden = x + residual and normed = rmsnorm(hidden, weight, eps).
+
+    Returns (normed, hidden) with the same shape and dtype as x.
+    """
+    validate_fused_add_rmsnorm_args(x, residual, weight, eps)
+    if x.is_meta:
+        return x.new_empty(x.shape), x.new_empty(x.shape)
+    return select("vxpu::fused_add_rmsnorm", x, residual, weight, eps).fn(x, residual, weight, eps)
+
+
+def _fused_add_rmsnorm_context(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float = 1e-6,
+) -> tuple[str, str, dict[str, Any]]:
+    rows = x.numel() // x.shape[-1]
+    return x.device.type, f"{rows}x{x.shape[-1]}", {"rows": rows}
+
+
+@implementation(
+    "vxpu::fused_add_rmsnorm",
+    "reference",
+    ("cpu", "cuda"),
+    "bit-identical",
+    "adds residual in input dtype then applies float32 RMSNorm and weight scaling",
+    reference=True,
+)
+def _fused_add_rmsnorm_reference(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    validate_fused_add_rmsnorm_args(x, residual, weight, eps)
+    hidden = x + residual
+    xf = hidden.to(torch.float32)
+    normed = weight * (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps)).to(hidden.dtype)
+    return normed, hidden
+
+
+@fused_add_rmsnorm.register_fake
+def _(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    validate_fused_add_rmsnorm_args(x, residual, weight, eps)
+    return x.new_empty(x.shape), x.new_empty(x.shape)
+
+
+# ---------------------------------------------------------------------------
+# fused_qk_norm_rope: fused per-head QK RMSNorm and rotate-half RoPE
+
+
+@custom_op("vxpu::fused_qk_norm_rope", mutates_args=())  # pure tensor work on every device: capturable
+def fused_qk_norm_rope(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Applies per-head RMSNorm to q and k followed by rotate-half RoPE with cos and sin.
+
+    Expects q [B, S, Hq, D], k [B, S, Hkv, D], q_weight [D], k_weight [D], and
+    cos/sin [S, D], [1, S, D], or [B, S, D]. Returns (q_out, k_out) matching input shapes.
+    """
+    validate_fused_qk_norm_rope_args(q, k, q_weight, k_weight, cos, sin, eps)
+    if q.is_meta:
+        return q.new_empty(q.shape), k.new_empty(k.shape)
+    return select("vxpu::fused_qk_norm_rope", q, k, q_weight, k_weight, cos, sin, eps).fn(
+        q, k, q_weight, k_weight, cos, sin, eps
+    )
+
+
+def _fused_qk_norm_rope_context(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    eps: float = 1e-6,
+) -> tuple[str, str, dict[str, Any]]:
+    b, s, hq, d = int(q.shape[0]), int(q.shape[1]), int(q.shape[2]), int(q.shape[3])
+    hkv = int(k.shape[2])
+    return q.device.type, f"{b}x{s}x{hq}+{hkv}x{d}", {"rows": b * s}
+
+
+@implementation(
+    "vxpu::fused_qk_norm_rope",
+    "reference",
+    ("cpu", "cuda"),
+    "bit-identical",
+    "applies float32 per-head RMSNorm to Q and K then rotate-half rotary embeddings",
+    reference=True,
+)
+def _fused_qk_norm_rope_reference(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    _, _, d = validate_fused_qk_norm_rope_args(q, k, q_weight, k_weight, cos, sin, eps)
+    qf = q.to(torch.float32)
+    qn = q_weight * (qf * torch.rsqrt(qf.pow(2).mean(-1, keepdim=True) + eps)).to(q.dtype)
+    kf = k.to(torch.float32)
+    kn = k_weight * (kf * torch.rsqrt(kf.pow(2).mean(-1, keepdim=True) + eps)).to(k.dtype)
+    half = d // 2
+    c = cos.unsqueeze(-2)
+    s = sin.unsqueeze(-2)
+    q_out = (qn * c) + (torch.cat((-qn[..., half:], qn[..., :half]), dim=-1) * s)
+    k_out = (kn * c) + (torch.cat((-kn[..., half:], kn[..., :half]), dim=-1) * s)
+    return q_out, k_out
+
+
+@fused_qk_norm_rope.register_fake
+def _(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    validate_fused_qk_norm_rope_args(q, k, q_weight, k_weight, cos, sin, eps)
+    return q.new_empty(q.shape), k.new_empty(k.shape)
+
+
 @implementation("vxpu::read", "reference", ("cpu", "cuda"), "bit-identical",
                 "reads every byte into registers and sums to a scalar", reference=True)
 def _read_reference(x):
@@ -1388,6 +1538,8 @@ def _engram_context(indices, table):
 SELECTION = {
     "vxpu::fp8_linear": _fp8_linear_context,
     "vxpu::fp8_grouped_linear": _grouped_context,
+    "vxpu::fused_add_rmsnorm": _fused_add_rmsnorm_context,
+    "vxpu::fused_qk_norm_rope": _fused_qk_norm_rope_context,
     "vxpu::hc_sinkhorn": _sinkhorn_context,
     "vxpu::head_linear": _head_context,
     "vxpu::int4_linear": _int4_linear_context,

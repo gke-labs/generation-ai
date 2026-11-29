@@ -930,7 +930,9 @@ func readSegmentsFromArchive(files []*zip.File, manifestBytes, bindingBytes []by
 				}
 			}
 
-			if (op == "vxpu::int4_linear" || op == "vxpu::int4_moe" || op == "vxpu::int4_moe_swiglu") && len(model.GraphModule.Graph.TensorValues) > 0 {
+			if (op == "vxpu::int4_linear" || op == "vxpu::int4_moe" || op == "vxpu::int4_moe_swiglu" ||
+				op == "vxpu::fused_add_rmsnorm" || op == "vxpu::fused_qk_norm_rope") &&
+				len(model.GraphModule.Graph.TensorValues) > 0 {
 				inputShape := func(name string) ([]int, bool) {
 					for _, inp := range node.Inputs {
 						if inp.Name == name && inp.Arg.AsTensor != nil {
@@ -941,14 +943,23 @@ func readSegmentsFromArchive(files []*zip.File, manifestBytes, bindingBytes []by
 					}
 					return nil, false
 				}
-				if xShape, ok := inputShape("x"); ok && len(xShape) >= 2 {
+				if op == "vxpu::fused_qk_norm_rope" {
+					if qShape, ok := inputShape("q"); ok && len(qShape) == 4 {
+						cs.Rows = int32(qShape[0] * qShape[1])
+						if kShape, ok := inputShape("k"); ok && len(kShape) == 4 {
+							cs.Shapes = fmt.Sprintf("%dx%dx%d+%dx%d", qShape[0], qShape[1], qShape[2], kShape[2], qShape[3])
+						}
+					}
+				} else if xShape, ok := inputShape("x"); ok && len(xShape) >= 2 {
 					rows := 1
 					for _, d := range xShape[:len(xShape)-1] {
 						rows *= d
 					}
 					cs.Rows = int32(rows)
 					kDim := xShape[len(xShape)-1]
-					if op == "vxpu::int4_linear" {
+					if op == "vxpu::fused_add_rmsnorm" {
+						cs.Shapes = fmt.Sprintf("%dx%d", rows, kDim)
+					} else if op == "vxpu::int4_linear" {
 						if scShape, ok := inputShape("scales"); ok && len(scShape) == 2 {
 							cs.Shapes = fmt.Sprintf("%dx%d->%d", rows, kDim, scShape[1])
 						}
