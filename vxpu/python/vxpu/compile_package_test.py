@@ -32,6 +32,7 @@ from . import aoti, compile_package, deepseek_v41, engine, kernels, physplan, pl
 from .engine import Engine, SamplingParams
 from .export import export_artifact
 from .fixtures import tiny_deepseek_v41
+from .testutil import gpu_test
 
 
 def _emit_plan(artifact_dir: str, out_path: str, machine: str, goal: str = "pass-through") -> plan_pb2.PlanFile:
@@ -178,6 +179,7 @@ class CompilePackageTest(unittest.TestCase):
         if not self._artifact or not self._plan_file:
             self.skipTest("artifact or plan not available")
 
+    @gpu_test
     def test_compile_packages_and_engine_loads_all_builds_none(self) -> None:
         """The engine follows Segment.run and package_key from the emitted plan without building."""
         device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -269,6 +271,7 @@ class CompilePackageTest(unittest.TestCase):
                 self.assertIn(planner_map["submod_6"], msg)
                 self.assertIn("build the plan's packages", msg)
 
+    @gpu_test
     def test_plan_driven_segments_tiny_llama(self) -> None:
         """Pass-through runs plain torch; speed opens pre-staged packages and matches tokens."""
         device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -440,6 +443,7 @@ class CompilePackageTest(unittest.TestCase):
             aoti.parse_package_arg("missing_key=")
         self.assertIn("empty", str(ctx.exception))
 
+    @gpu_test
     def test_shared_build_procedure(self) -> None:
         """The engine's load and the compile task share one way a package is built."""
         device = "cuda" if torch.cuda.is_available() else "cpu"

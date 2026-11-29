@@ -26,7 +26,8 @@ from unittest.mock import patch
 
 import torch
 
-from . import compile_package, dataflow, physplan, plan as plan_mod, plan_pb2, stepgraph, stepgraph_pb2, triton_ops
+from . import compile_package, dataflow, physplan, plan as plan_mod, plan_pb2, stepgraph, stepgraph_pb2
+from .testutil import requires_cuda_triton
 
 
 def _emit_and_compile_gpu_plan(artifact: str, aoti_dir: str, td: str) -> plan_pb2.PlanFile:
@@ -244,7 +245,7 @@ class NodeOpsTest(unittest.TestCase):
                         self.assertEqual(ops, [node.kind])
 
 
-@unittest.skipUnless(torch.cuda.is_available() and triton_ops.available(), "needs CUDA and Triton")
+@requires_cuda_triton
 class PhaseTraceGPUTest(unittest.TestCase):
     """The tiny model's step captured with VXPU_PHASE_TRACE=1 on a GPU."""
 
@@ -580,7 +581,7 @@ class StepGraphExchangeTest(unittest.TestCase):
         self.assertTrue(torch.equal(reply, outbox))
 
 
-@unittest.skipUnless(torch.cuda.is_available() and triton_ops.available(), "needs CUDA and Triton")
+@requires_cuda_triton
 class StepPlanGPUTest(unittest.TestCase):
     """The tiny DeepSeek model's step executed with a StepPlan on GPU."""
 

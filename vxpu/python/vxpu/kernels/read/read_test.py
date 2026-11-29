@@ -23,6 +23,7 @@ import torch
 
 from . import inputs
 from ... import ops, plan
+from ...testutil import requires_cuda_triton
 
 
 class ReadOpTest(unittest.TestCase):
@@ -48,9 +49,8 @@ class ReadOpTest(unittest.TestCase):
         got: Any = ops_mod.call("vxpu::read", impl.fn, x)
         self.assertEqual(int(got.item()), 15)
 
+    @requires_cuda_triton
     def test_gpu_triton(self) -> None:
-        if not torch.cuda.is_available():
-            self.skipTest("CUDA is not available")
         triton_impl = None
         for impl in plan.REGISTRY.get("vxpu::read", []):
             if impl.name == "gpu_triton":

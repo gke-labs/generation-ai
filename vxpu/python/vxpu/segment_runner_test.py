@@ -26,6 +26,7 @@ import torch
 
 from . import engine, kernels, physplan, plan_pb2, segment_runner, segments, vxpu_pb2
 from .fixtures import tiny_deepseek_v41
+from .testutil import requires_cuda
 
 
 def _make_submod(input_names: list[str], output_names: list[str]) -> torch.fx.GraphModule:
@@ -826,7 +827,7 @@ class TinyDeepSeekSegmentRunnerTest(unittest.TestCase):
                 eng.external.remote_nodes.pop(("experts", 0), None)
 
 
-@unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")
+@requires_cuda
 class SegmentRunnerCUDATest(unittest.TestCase):
     """CUDA event timing and recording verification for run_segment and ExecutionRecord."""
 

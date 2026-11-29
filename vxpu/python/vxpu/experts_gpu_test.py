@@ -25,6 +25,7 @@ import weakref
 import torch
 
 from . import deepseek_v41, experts_gpu, plan, triton_ops
+from .testutil import requires_cuda_triton
 
 
 class ExpertsGPUTest(unittest.TestCase):
@@ -47,11 +48,10 @@ class ExpertsGPUTest(unittest.TestCase):
             "Mover worker thread outlived the Mover instance",
         )
 
+    @requires_cuda_triton
     def test_fp4_experts_decode_matches_reference(self) -> None:
         """triton_ops.fp4_experts_decode matches DeepSeek MoE dequant/FFN reference on random fp4 banks."""
         triton_mod: Any = triton_ops
-        if not torch.cuda.is_available() or not triton_mod.available():
-            self.skipTest("needs CUDA and Triton")
 
         try:
             ds: Any = getattr(deepseek_v41, "_fork")()

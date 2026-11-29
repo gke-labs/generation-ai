@@ -23,6 +23,7 @@ import unittest
 from typing import Any, cast
 
 from . import plan_pb2
+from .testutil import requires_cuda
 
 _HAS_TORCH = importlib.util.find_spec("torch") is not None
 
@@ -848,16 +849,12 @@ class SpeculationEngineCPUTest(unittest.TestCase):
         self.assertEqual(short_spec, undrafted_tokens[:3])
 
 
-@unittest.skipUnless(_HAS_TORCH, "torch is not installed")
+@requires_cuda
 class SpeculationEngineCUDATest(unittest.TestCase):
     """CUDA verification of fixed-depth speculative decoding on tiny DeepSeek."""
 
     def test_fixed_depth_cuda_matches_undrafted_with_acceptance(self) -> None:
-        import torch
         from . import engine as engine_mod, export as export_mod
-
-        if not torch.cuda.is_available():
-            self.skipTest("CUDA is not available")
 
         prompt = [5, 12, 19, 26]
         with tempfile.TemporaryDirectory(prefix="vxpu-spec-cuda-") as td:

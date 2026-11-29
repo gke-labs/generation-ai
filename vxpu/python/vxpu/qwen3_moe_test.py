@@ -30,6 +30,7 @@ from .engine import Engine, SamplingParams
 from .export import export_artifact
 from .fixtures import tiny_qwen3_moe
 from .rehydrate import repack_int4
+from .testutil import requires_cuda
 
 _DTYPE_NAMES: dict[torch.dtype, str] = {
     torch.bfloat16: "BF16",
@@ -179,10 +180,9 @@ class Qwen3MoeAdapterTest(unittest.TestCase):
         """Verifies FP16 export + Engine matches eager reference on CPU."""
         self._verify_dense_variant(dtype=torch.float16, device="cpu", check_transformers=False)
 
+    @requires_cuda
     def test_bf16_export_and_engine_match_eager_and_transformers_cuda(self) -> None:
         """Verifies BF16 export + Engine matches eager and transformers on CUDA when available."""
-        if not torch.cuda.is_available():
-            self.skipTest("CUDA not available")
         self._verify_dense_variant(dtype=torch.bfloat16, device="cuda", check_transformers=True)
 
     def _verify_dense_variant(self, *, dtype: torch.dtype, device: str, check_transformers: bool) -> None:
@@ -229,10 +229,9 @@ class Qwen3MoeAdapterTest(unittest.TestCase):
         self._verify_int4_variant("gptq", checkpoint_format="gptq", device="cpu")
         self._verify_int4_variant("gptq", checkpoint_format="gptq_v2", device="cpu")
 
+    @requires_cuda
     def test_int4_awq_and_gptq_cuda(self) -> None:
         """Verifies packed INT4 AWQ and GPTQ export + Engine match eager on CUDA when available."""
-        if not torch.cuda.is_available():
-            self.skipTest("CUDA not available")
         self._verify_int4_variant("awq", device="cuda")
         self._verify_int4_variant("gptq", checkpoint_format="gptq", device="cuda")
 
@@ -330,7 +329,7 @@ class Qwen3MoeAdapterTest(unittest.TestCase):
                     json.dump(binding, f)
                 self.assertEqual(hero_int4_moe.active_decode_bytes(tmp), expected, f"failed for config key {key!r}")
 
-    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    @requires_cuda
     def test_int4_hero_journey_passthrough_vs_speed_cuda(self) -> None:
         """Verifies 4-bit tiny Qwen3-MoE pass-through vs --goal=speed with fused INT4 Triton + CUDA graph."""
         prompt = [11, 22, 33, 44, 55]

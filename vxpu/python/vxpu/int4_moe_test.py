@@ -25,6 +25,7 @@ from . import ops, plan, plan_pb2
 from .kernel_tools.check import run_check
 from .kernels import int4_moe as int4_moe_mod
 from .kernels.int4_moe.gpu_triton import INT4_MOE_MAX_ROWS, gpu_triton
+from .testutil import requires_cuda_triton
 
 
 def _dequant_explicit(
@@ -229,10 +230,9 @@ class Int4MoeKernelTest(unittest.TestCase):
         args = int4_moe_mod.inputs(shape, "cpu")
         self.assertEqual(res.bytes, int4_moe_mod.active_bytes(args, torch.empty_like(args[0])))
 
+    @requires_cuda_triton
     def test_cuda_gpu_triton_accuracy_and_check(self) -> None:
         """Verifies gpu_triton matches the reference on CUDA across decode batch sizes, dtypes, and shapes."""
-        if not torch.cuda.is_available():
-            self.skipTest("CUDA not available")
         triton_impl = next((im for im in plan.REGISTRY["vxpu::int4_moe"] if im.name == "gpu_triton"), None)
         plan_mod: Any = plan
         if triton_impl is None or triton_impl.applies is None or not triton_impl.applies(plan_mod.default_plan("cuda"), rows=1):
