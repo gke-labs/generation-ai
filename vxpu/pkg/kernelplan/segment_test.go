@@ -1262,3 +1262,94 @@ func TestAttachPlan_SegmentTotalMeasuredTimeFallback(t *testing.T) {
 		t.Errorf("UnmeasuredCallSites = %d, want 1", tree.UnmeasuredCallSites)
 	}
 }
+
+func TestReadSegments_FusedNormRopeShapes(t *testing.T) {
+	buf := new(bytes.Buffer)
+	zw := zip.NewWriter(buf)
+	writeFile := func(name, body string) {
+		t.Helper()
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatalf("create %s: %v", name, err)
+		}
+		if _, err := w.Write([]byte(body)); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	writeFile("decode/archive_format", "pt2")
+	writeFile("decode/archive_version", "0")
+	writeFile("decode/models/model.json", `{
+		"schema_version": {"major": 8, "minor": 20},
+		"graph_module": {
+			"signature": {
+				"input_specs": [
+					{"user_input": {"arg": {"as_tensor": {"name": "x1d"}}}},
+					{"user_input": {"arg": {"as_tensor": {"name": "x3d"}}}},
+					{"user_input": {"arg": {"as_tensor": {"name": "q"}}}},
+					{"user_input": {"arg": {"as_tensor": {"name": "k"}}}}
+				],
+				"output_specs": [
+					{"user_output": {"arg": {"as_tensor": {"name": "out"}}}}
+				]
+			},
+			"graph": {
+				"tensor_values": {
+					"x1d": {"sizes": [{"as_int": 2048}]},
+					"x3d": {"sizes": [{"as_int": 1}, {"as_int": 4}, {"as_int": 2048}]},
+					"q": {"sizes": [{"as_int": 1}, {"as_int": 4}, {"as_int": 32}, {"as_int": 128}]},
+					"k": {"sizes": [{"as_int": 1}, {"as_int": 4}, {"as_int": 4}, {"as_int": 128}]}
+				},
+				"nodes": [
+					{
+						"name": "norm_1d",
+						"target": "torch.ops.vxpu.fused_add_rmsnorm.default",
+						"inputs": [{"name": "x", "arg": {"as_tensor": {"name": "x1d"}}}],
+						"outputs": [{"as_tensor": {"name": "n1"}}]
+					},
+					{
+						"name": "norm_3d",
+						"target": "torch.ops.vxpu.fused_add_rmsnorm.default",
+						"inputs": [{"name": "x", "arg": {"as_tensor": {"name": "x3d"}}}],
+						"outputs": [{"as_tensor": {"name": "n3"}}]
+					},
+					{
+						"name": "qk_rope",
+						"target": "torch.ops.vxpu.fused_qk_norm_rope.default",
+						"inputs": [
+							{"name": "q", "arg": {"as_tensor": {"name": "q"}}},
+							{"name": "k", "arg": {"as_tensor": {"name": "k"}}}
+						],
+						"outputs": [{"as_tensor": {"name": "out"}}]
+					}
+				]
+			}
+		}
+	}`)
+	if err := zw.Close(); err != nil {
+		t.Fatalf("close zip: %v", err)
+	}
+
+	segs, err := ReadSegmentsFromBytes(buf.Bytes(), nil, nil)
+	if err != nil {
+		t.Fatalf("ReadSegmentsFromBytes: %v", err)
+	}
+	if len(segs) != 1 || len(segs[0].CallSites) != 3 {
+		t.Fatalf("got %d segments / %v sites, want 1 segment with 3 sites", len(segs), segs)
+	}
+	want := []struct {
+		node   string
+		rows   int32
+		shapes string
+	}{
+		{"norm_1d", 1, "1x2048"},
+		{"norm_3d", 4, "4x2048"},
+		{"qk_rope", 4, "1x4x32+4x128"},
+	}
+	for i, w := range want {
+		cs := segs[0].CallSites[i]
+		if cs.Node != w.node || cs.Rows != w.rows || cs.Shapes != w.shapes {
+			t.Errorf("site[%d] = (node=%q rows=%d shapes=%q), want (node=%q rows=%d shapes=%q)",
+				i, cs.Node, cs.Rows, cs.Shapes, w.node, w.rows, w.shapes)
+		}
+	}
+}

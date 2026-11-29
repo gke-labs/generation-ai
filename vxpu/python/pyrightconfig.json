@@ -74,6 +74,8 @@
     // 21 errors
     "vxpu/triton_ops.py",
     // triton is optional and not installed in CPU-only presubmit
+    "vxpu/kernels/fused_add_rmsnorm/_triton_kernel.py",
+    "vxpu/kernels/fused_qk_norm_rope/_triton_kernel.py",
     "vxpu/kernels/int4_linear/_triton_kernel.py",
     "vxpu/kernels/int4_moe/_triton_kernel.py",
     "vxpu/kernels/int4_moe_swiglu/_triton_kernel.py",

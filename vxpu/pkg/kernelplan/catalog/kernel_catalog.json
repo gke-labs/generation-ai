@@ -397,6 +397,46 @@
       "kind": "SITE_KIND_EXPERT_OP"
     },
     {
+      "op": "vxpu::fused_add_rmsnorm",
+      "name": "gpu_triton",
+      "devices": [
+        "cuda"
+      ],
+      "numerics": "rounding",
+      "lowerable": true,
+      "kind": "SITE_KIND_ATTENTION"
+    },
+    {
+      "op": "vxpu::fused_add_rmsnorm",
+      "name": "reference",
+      "devices": [
+        "cpu",
+        "cuda"
+      ],
+      "numerics": "bit-identical",
+      "kind": "SITE_KIND_ATTENTION"
+    },
+    {
+      "op": "vxpu::fused_qk_norm_rope",
+      "name": "gpu_triton",
+      "devices": [
+        "cuda"
+      ],
+      "numerics": "rounding",
+      "lowerable": true,
+      "kind": "SITE_KIND_ATTENTION"
+    },
+    {
+      "op": "vxpu::fused_qk_norm_rope",
+      "name": "reference",
+      "devices": [
+        "cpu",
+        "cuda"
+      ],
+      "numerics": "bit-identical",
+      "kind": "SITE_KIND_ATTENTION"
+    },
+    {
       "op": "vxpu::read",
       "name": "reference",
       "devices": [

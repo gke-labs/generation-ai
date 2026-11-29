@@ -128,7 +128,7 @@ class LowerTest(unittest.TestCase):
             triton_ops.GEMV_ROWS_MAX = 16
             triton_ops.FP4_NATIVE = False
             digest = lower.kernel_digest()
-            self.assertEqual(digest, "dec1c4a898f273de")
+            self.assertEqual(digest, "c9405da1ab7da972")
 
             # Outside-segment knobs do not alter the kernel digest.
             triton_ops.ALLREDUCE_BLOCK = 1024
@@ -144,11 +144,15 @@ class LowerTest(unittest.TestCase):
                     setattr(triton_ops, k, v)
 
     def test_kernel_digest_covers_lowerable_int4_modules(self):
-        """Verifies kernel_digest includes all lowerable INT4 Triton implementation and kernel modules."""
+        """Verifies kernel_digest includes all lowerable Triton implementation and kernel modules."""
         sources = lower._lowerable_kernel_sources()
         names = [name for name, _ in sources]
         self.assertEqual(names, sorted(names))
         expected = [
+            "vxpu.kernels.fused_add_rmsnorm._triton_kernel",
+            "vxpu.kernels.fused_add_rmsnorm.gpu_triton",
+            "vxpu.kernels.fused_qk_norm_rope._triton_kernel",
+            "vxpu.kernels.fused_qk_norm_rope.gpu_triton",
             "vxpu.kernels.int4_linear._triton_kernel",
             "vxpu.kernels.int4_linear.gpu_triton",
             "vxpu.kernels.int4_moe._triton_kernel",

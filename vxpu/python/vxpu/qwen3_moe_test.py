@@ -158,14 +158,18 @@ def _assert_prefill_uses_grouped_mm_without_expert_gather(test: unittest.TestCas
 
 
 def _assert_int4_dispatches_custom_ops(test: unittest.TestCase, art_dir: str, num_layers: int) -> None:
-    """Asserts prefill.pt2 and decode.pt2 dispatch INT4 projections through vxpu::int4_linear and vxpu::int4_moe."""
+    """Asserts prefill.pt2 and decode.pt2 dispatch INT4 and fused norm/RoPE custom ops."""
     for graph_name in ("prefill.pt2", "decode.pt2"):
         prog = torch.export.load(os.path.join(art_dir, graph_name))
         sites = lower.call_sites(prog.module())
         lin_sites = [rec for _, rec, _, _ in sites if rec.op == "vxpu::int4_linear"]
         moe_sites = [rec for _, rec, _, _ in sites if rec.op == "vxpu::int4_moe"]
+        add_norm_sites = [rec for _, rec, _, _ in sites if rec.op == "vxpu::fused_add_rmsnorm"]
+        qk_rope_sites = [rec for _, rec, _, _ in sites if rec.op == "vxpu::fused_qk_norm_rope"]
         test.assertEqual(len(lin_sites), num_layers * 4, f"{graph_name}: expected 4 int4_linear sites per layer")
         test.assertEqual(len(moe_sites), num_layers, f"{graph_name}: expected 1 int4_moe site per layer")
+        test.assertEqual(len(add_norm_sites), num_layers * 2, f"{graph_name}: expected 2 fused_add_rmsnorm sites per layer")
+        test.assertEqual(len(qk_rope_sites), num_layers, f"{graph_name}: expected 1 fused_qk_norm_rope site per layer")
 
 
 class Qwen3MoeAdapterTest(unittest.TestCase):
@@ -355,7 +359,7 @@ class Qwen3MoeAdapterTest(unittest.TestCase):
             self.assertEqual(report.num_int4_linear, tiny_qwen3_moe.NUM_LAYERS * 4)
             self.assertEqual(report.num_int4_moe, tiny_qwen3_moe.NUM_LAYERS)
             self.assertEqual(report.segment_run, "SEGMENT_RUN_CAPTURED")
-            self.assertEqual(report.explain_planned_sites, tiny_qwen3_moe.NUM_LAYERS * 5)
+            self.assertEqual(report.explain_planned_sites, tiny_qwen3_moe.NUM_LAYERS * 8)
             self.assertEqual(report.explain_differing_sites, 0)
             self.assertEqual(report.explain_unmatched_sites, 0)
             self.assertGreater(report.passthrough_ms_per_tok, 0.0)

@@ -378,13 +378,17 @@ class Qwen3MoeAttention(nn.Module):
 
     def forward(self, hidden_states: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, cache_position: torch.Tensor, causal_mask: torch.Tensor) -> torch.Tensor:
         bsz, seq_len, _ = hidden_states.shape
-        q = self.q_norm(self.q_proj(hidden_states).view(bsz, seq_len, self.num_heads, self.head_dim)).transpose(1, 2)
-        k = self.k_norm(self.k_proj(hidden_states).view(bsz, seq_len, self.num_kv_heads, self.head_dim)).transpose(1, 2)
+        q = self.q_proj(hidden_states).view(bsz, seq_len, self.num_heads, self.head_dim)
+        k = self.k_proj(hidden_states).view(bsz, seq_len, self.num_kv_heads, self.head_dim)
         v = self.v_proj(hidden_states).view(bsz, seq_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
-        half = self.head_dim // 2
-        c, s = cos.unsqueeze(1), sin.unsqueeze(1)
-        q = (q * c) + (torch.cat((-q[..., half:], q[..., :half]), dim=-1) * s)
-        k = (k * c) + (torch.cat((-k[..., half:], k[..., :half]), dim=-1) * s)
+        q, k = cast(
+            tuple[torch.Tensor, torch.Tensor],
+            ops.fused_qk_norm_rope(
+                q, k, self.q_norm.weight, self.k_norm.weight, cos, sin, self.q_norm.variance_epsilon
+            ),
+        )
+        q = q.transpose(1, 2)
+        k = k.transpose(1, 2)
         self.k_cache.index_copy_(2, cache_position, k)
         self.v_cache.index_copy_(2, cache_position, v)
         keys, values = self.k_cache, self.v_cache
@@ -560,9 +564,33 @@ class Qwen3MoeDecoderLayer(nn.Module):
         sparse = layer_idx not in cfg.mlp_only_layers and cfg.num_experts > 0 and (layer_idx + 1) % cfg.decoder_sparse_step == 0
         self.mlp: nn.Module = Qwen3MoeSparseMoeBlock(cfg, layer_idx, tensors) if sparse else Qwen3MoeMLP(cfg, layer_idx, tensors)
 
-    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, cache_position: torch.Tensor, causal_mask: torch.Tensor) -> torch.Tensor:
-        x = x + self.self_attn(self.input_layernorm(x), cos, sin, cache_position, causal_mask)
-        return x + cast(torch.Tensor, self.mlp(self.post_attention_layernorm(x)))
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor | None,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        cache_position: torch.Tensor,
+        causal_mask: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if residual is None:
+            residual = hidden_states
+            normed = cast(torch.Tensor, self.input_layernorm(hidden_states))
+        else:
+            normed, residual = cast(
+                tuple[torch.Tensor, torch.Tensor],
+                ops.fused_add_rmsnorm(
+                    hidden_states, residual, self.input_layernorm.weight, self.input_layernorm.variance_epsilon
+                ),
+            )
+        attn_out = cast(torch.Tensor, self.self_attn(normed, cos, sin, cache_position, causal_mask))
+        normed, residual = cast(
+            tuple[torch.Tensor, torch.Tensor],
+            ops.fused_add_rmsnorm(
+                attn_out, residual, self.post_attention_layernorm.weight, self.post_attention_layernorm.variance_epsilon
+            ),
+        )
+        return cast(torch.Tensor, self.mlp(normed)), residual
 
 
 class Qwen3MoeModel(nn.Module):
@@ -590,9 +618,16 @@ class Qwen3MoeModel(nn.Module):
         causal_mask = torch.zeros((1, 1, seq_len, self.max_cache_len), device=hidden_states.device, dtype=hidden_states.dtype).masked_fill(
             ~allowed.view(1, 1, seq_len, self.max_cache_len), torch.finfo(hidden_states.dtype).min
         )
+        residual: torch.Tensor | None = None
         for layer in self.layers:
-            hidden_states = layer(hidden_states, cos, sin, cache_position, causal_mask)
-        return cast(torch.Tensor, self.norm(hidden_states))
+            hidden_states, residual = layer(hidden_states, residual, cos, sin, cache_position, causal_mask)
+        if residual is None:
+            return cast(torch.Tensor, self.norm(hidden_states))
+        normed, _ = cast(
+            tuple[torch.Tensor, torch.Tensor],
+            ops.fused_add_rmsnorm(hidden_states, residual, self.norm.weight, self.norm.variance_epsilon),
+        )
+        return normed
 
 
 class Qwen3MoeForCausalLM(nn.Module):
