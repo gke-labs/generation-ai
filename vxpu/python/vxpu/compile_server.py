@@ -157,6 +157,58 @@ class CompilerServicer(vxpu_pb2_grpc.CompilerServicer):
         )
         return vxpu_pb2.CompileResponse(report=report)
 
+    def CompileBodies(
+        self,
+        request: vxpu_pb2.CompileBodiesRequest,
+        context: grpc.ServicerContext,
+    ) -> vxpu_pb2.CompileBodiesResponse:
+        """Compiles requested operator bodies in isolation and reports outcomes."""
+        if not request.artifact:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "artifact is required")
+        if request.artifact != self._artifact_ref:
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                f"artifact {request.artifact!r} does not match staged {self._artifact_ref!r}",
+            )
+        if not request.HasField("plan"):
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "plan is required")
+        if not request.machine_kind:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "machine_kind is required")
+        if not request.software_version:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "software_version is required")
+        if request.software_version != self._software_version:
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                f"software_version {request.software_version!r} does not match executor software_version {self._software_version!r}",
+            )
+        if not request.device:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "device is required")
+        if not request.targets:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "no body targets specified to compile")
+
+        try:
+            plan_given = physplan.apply_env(request.plan)
+            plan = plan_mod.Plan(request.device, given=plan_given)
+        except Exception as e:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"invalid plan: {e}")
+
+        with self._lock:
+            try:
+                outcomes = compile_package.compile_bodies(
+                    artifact_dir=self._artifact_dir,
+                    targets=list(request.targets),
+                    plan=plan,
+                    machine_kind=request.machine_kind,
+                    software_version=request.software_version,
+                    device=request.device,
+                )
+            except ValueError as e:
+                context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
+            except RuntimeError as e:
+                context.abort(grpc.StatusCode.INTERNAL, str(e))
+
+        return vxpu_pb2.CompileBodiesResponse(outcomes=outcomes)
+
 
 def create_server(
     max_workers: int = 10,

@@ -370,6 +370,172 @@ class CompileServerTest(unittest.TestCase):
                         self.assertEqual(ctx.exception.code(), grpc.StatusCode.INTERNAL)
                         self.assertIn(expected_msg, ctx.exception.details() or "")
 
+    def test_compile_bodies_validation(self) -> None:
+        """CompileBodies rejects missing or mismatched required fields with INVALID_ARGUMENT."""
+        valid_target = vxpu_pb2.BodyCompileTarget(op="vxpu::rotary", body="reference", node="rotary")
+        cases: list[tuple[str, vxpu_pb2.CompileBodiesRequest]] = [
+            (
+                "missing_targets",
+                vxpu_pb2.CompileBodiesRequest(
+                    artifact=self.artifact_ref,
+                    plan=plan_pb2.PlanFile(),
+                    machine_kind="cpu",
+                    software_version=self.software_version,
+                    device="cpu",
+                ),
+            ),
+            (
+                "mismatched_artifact",
+                vxpu_pb2.CompileBodiesRequest(
+                    artifact="vxpu-artifacts/other:v1",
+                    plan=plan_pb2.PlanFile(),
+                    machine_kind="cpu",
+                    software_version=self.software_version,
+                    device="cpu",
+                    targets=[valid_target],
+                ),
+            ),
+            (
+                "mismatched_software_version",
+                vxpu_pb2.CompileBodiesRequest(
+                    artifact=self.artifact_ref,
+                    plan=plan_pb2.PlanFile(),
+                    machine_kind="cpu",
+                    software_version="other-version",
+                    device="cpu",
+                    targets=[valid_target],
+                ),
+            ),
+        ]
+        for label, req in cases:
+            with self.subTest(case=label):
+                with self.assertRaises(grpc.RpcError) as ctx:
+                    self.stub.CompileBodies(req)
+                self.assertEqual(ctx.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
+
+    @mock.patch.object(compile_package, "compile_bodies")
+    def test_compile_bodies_reports_outcomes_and_maps_errors(
+        self,
+        mock_compile_bodies: mock.MagicMock,
+    ) -> None:
+        """CompileBodies forwards outcomes and maps ValueError/RuntimeError to gRPC status codes."""
+        req = vxpu_pb2.CompileBodiesRequest(
+            artifact=self.artifact_ref,
+            plan=plan_pb2.PlanFile(),
+            machine_kind="cpu:test:avx512",
+            software_version=self.software_version,
+            device="cpu",
+            targets=[
+                vxpu_pb2.BodyCompileTarget(op="vxpu::rotary", body="reference", node="rotary"),
+                vxpu_pb2.BodyCompileTarget(op="vxpu::fp8_linear", body="reference", node="fp8_linear"),
+            ],
+        )
+        mock_compile_bodies.return_value = [
+            plan_pb2.BodyCompileOutcome(
+                op="vxpu::rotary",
+                body="reference",
+                machine_kind="cpu:test:avx512",
+                software_version=self.software_version,
+                compiled=True,
+            ),
+            plan_pb2.BodyCompileOutcome(
+                op="vxpu::fp8_linear",
+                body="reference",
+                machine_kind="cpu:test:avx512",
+                software_version=self.software_version,
+                compiled=False,
+                reason="cpp compile error: unsupported dtype",
+            ),
+        ]
+        resp = self.stub.CompileBodies(req)
+        self.assertEqual(len(resp.outcomes), 2)
+        self.assertTrue(resp.outcomes[0].compiled)
+        self.assertFalse(resp.outcomes[1].compiled)
+        self.assertIn("unsupported dtype", resp.outcomes[1].reason)
+
+        mock_compile_bodies.side_effect = ValueError("unknown call site node")
+        with self.assertRaises(grpc.RpcError) as ctx:
+            self.stub.CompileBodies(req)
+        self.assertEqual(ctx.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
+
+        mock_compile_bodies.side_effect = RuntimeError("internal crash")
+        with self.assertRaises(grpc.RpcError) as ctx:
+            self.stub.CompileBodies(req)
+        self.assertEqual(ctx.exception.code(), grpc.StatusCode.INTERNAL)
+
+    def test_compile_bodies_captures_toolchain_error(self) -> None:
+        """compile_bodies records compiled=False with reason on toolchain errors and compiled=True on success."""
+        from torch._inductor.exc import CppCompileError
+
+        from . import lower, ops as _ops, plan as plan_mod  # noqa: F401 - registers torch.ops.vxpu.*
+
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        freqs = graph.placeholder("freqs")
+        node = graph.call_function(torch.ops.vxpu.rotary.default, args=(x, freqs))
+        node.name = "rotary_0"
+        graph.output(node)
+        gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+
+        fake_rec = plan_pb2.SiteRecord(node="rotary_0", op="vxpu::rotary")
+        fake_args = (
+            torch.zeros((1, 1, 4, 16), dtype=torch.bfloat16),
+            torch.zeros((1, 1, 8), dtype=torch.complex64),
+        )
+        fake_sites = [(node, fake_rec, fake_args, {})]
+        plan = plan_mod.Plan("cpu")
+        targets = [vxpu_pb2.BodyCompileTarget(op="vxpu::rotary", body="reference", node="rotary_0")]
+
+        with mock.patch.object(engine, "load_dense_decode_artifact", return_value=gm), \
+             mock.patch.object(lower, "call_sites", return_value=fake_sites), \
+             mock.patch.object(aoti, "build_segment_package", side_effect=CppCompileError(["g++"], "Float8_e8m0fnu")):
+            outcomes = compile_package.compile_bodies(
+                artifact_dir=self.staged_dir,
+                targets=targets,
+                plan=plan,
+                machine_kind="cpu:test:avx512",
+                software_version=self.software_version,
+                device="cpu",
+            )
+            self.assertEqual(len(outcomes), 1)
+            self.assertFalse(outcomes[0].compiled)
+            self.assertEqual(outcomes[0].op, "vxpu::rotary")
+            self.assertEqual(outcomes[0].body, "reference")
+            self.assertIn("Float8_e8m0fnu", outcomes[0].reason)
+
+        with mock.patch.object(engine, "load_dense_decode_artifact", return_value=gm), \
+             mock.patch.object(lower, "call_sites", return_value=fake_sites), \
+             mock.patch.object(aoti, "build_segment_package", return_value=None):
+            outcomes = compile_package.compile_bodies(
+                artifact_dir=self.staged_dir,
+                targets=targets,
+                plan=plan,
+                machine_kind="cpu:test:avx512",
+                software_version=self.software_version,
+                device="cpu",
+            )
+            self.assertEqual(len(outcomes), 1)
+            self.assertTrue(outcomes[0].compiled)
+            self.assertEqual(outcomes[0].reason, "")
+
+        # A non-lowerable body whose own implementation raises a toolchain error
+        # must report compiled=False even when the custom-op shim would succeed.
+        with mock.patch.object(engine, "load_dense_decode_artifact", return_value=gm), \
+             mock.patch.object(lower, "call_sites", return_value=fake_sites), \
+             mock.patch.object(compile_package.ops, "call", side_effect=CppCompileError(["g++"], "body ext failed")), \
+             mock.patch.object(aoti, "build_segment_package", return_value=None):
+            outcomes = compile_package.compile_bodies(
+                artifact_dir=self.staged_dir,
+                targets=targets,
+                plan=plan,
+                machine_kind="cpu:test:avx512",
+                software_version=self.software_version,
+                device="cpu",
+            )
+            self.assertEqual(len(outcomes), 1)
+            self.assertFalse(outcomes[0].compiled)
+            self.assertIn("body ext failed", outcomes[0].reason)
+
 
 if __name__ == "__main__":
     unittest.main()

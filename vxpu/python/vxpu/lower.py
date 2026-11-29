@@ -185,9 +185,9 @@ def _value(gm, arg):
     return arg
 
 
-def _implementation(op, impl):
-    """A function computing op's result with impl, its kernels traced."""
-    def fn(*args):
+def implementation(op: str, impl: plan.Impl) -> Any:
+    """Returns a callable computing op with impl and traced Triton kernels."""
+    def fn(*args: Any) -> Any:
         return ops.call(op, lambda *a: impl.fn(*a, tk=triton_ops.lowered), *args)
     return fn
 
@@ -434,7 +434,7 @@ def lower(gm: torch.fx.GraphModule, plan: Any) -> dict[str, dict[str, dict[str, 
             report[op]["kept"][impl.name] += 1
             plan.sites.append(record)
             continue
-        kernel_names = _inline(gm, node, _implementation(op, impl), args)
+        kernel_names = _inline(gm, node, implementation(op, impl), args)
         report[op]["lowered"][impl.name] += 1
         record.kernels.extend(kernel_names)
         plan.sites.append(record)
