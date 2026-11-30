@@ -21,8 +21,6 @@ from .. import variant
 
 
 @variant(
-    devices=("cpu", "cuda"),
-    numerics="bit-identical",
     when="chunked reduction over rank axis standing in for reduce-scatter and all-gather",
 )
 def scatter_gather(buffers: torch.Tensor) -> torch.Tensor:

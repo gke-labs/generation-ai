@@ -34,6 +34,7 @@ import (
 
 	planpb "github.com/gke-labs/generation-ai/vxpu/pkg/api/plan/v1alpha1"
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/kernelplan"
 )
 
 type fakePlanRun struct {
@@ -852,27 +853,101 @@ func startRealExecutor(t *testing.T, py, device string) pb.ExecutorClient {
 	return pb.NewExecutorClient(conn)
 }
 
-func runRealGPUOpEquivalenceTest(t *testing.T, opName string) {
+type gpuEquivalenceTarget struct {
+	op            string
+	referenceBody string
+	optimizedBody string
+}
+
+// discoverGPUEquivalenceTargets returns one equivalence target per unique custom
+// op in callSites that has both a reference body and a lowerable CUDA body in cat.
+func discoverGPUEquivalenceTargets(callSites []*planpb.CallSite, cat *planpb.KernelCatalog) []gpuEquivalenceTarget {
+	opsSeen := make(map[string]struct{})
+	for _, cs := range callSites {
+		if cs != nil && cs.Op != "" {
+			opsSeen[cs.Op] = struct{}{}
+		}
+	}
+	ops := make([]string, 0, len(opsSeen))
+	for op := range opsSeen {
+		ops = append(ops, op)
+	}
+	slices.Sort(ops)
+
+	var targets []gpuEquivalenceTarget
+	for _, op := range ops {
+		var refBody, optBody string
+		for _, b := range cat.GetBodies() {
+			if b.GetOp() != op {
+				continue
+			}
+			if b.GetName() == "reference" && refBody == "" {
+				refBody = b.GetName()
+				continue
+			}
+			if optBody == "" && b.GetLowerable() && slices.Contains(b.GetDevices(), "cuda") {
+				optBody = b.GetName()
+			}
+		}
+		if refBody != "" && optBody != "" {
+			targets = append(targets, gpuEquivalenceTarget{
+				op:            op,
+				referenceBody: refBody,
+				optimizedBody: optBody,
+			})
+		}
+	}
+	return targets
+}
+
+func TestDiscoverGPUEquivalenceTargets(t *testing.T) {
+	cat, err := kernelplan.DefaultKernelCatalog()
+	if err != nil {
+		t.Fatalf("DefaultKernelCatalog: %v", err)
+	}
+	sites := []*planpb.CallSite{
+		{Op: "vxpu::moe_topk_softmax", Node: "router_0"},
+		{Op: "vxpu::fused_qk_norm_rope", Node: "qk_0"},
+		{Op: "vxpu::fused_add_rmsnorm", Node: "norm_0"},
+		{Op: "vxpu::int4_moe_swiglu", Node: "swiglu_0"},
+		{Op: "vxpu::int4_moe", Node: "moe_0"},
+		{Op: "vxpu::int4_linear", Node: "lin_0"},
+		{Op: "vxpu::int4_linear", Node: "lin_1"},
+		{Op: "vxpu::read", Node: "read_0"},
+	}
+	got := discoverGPUEquivalenceTargets(sites, cat)
+	want := []gpuEquivalenceTarget{
+		{op: "vxpu::fused_add_rmsnorm", referenceBody: "reference", optimizedBody: "gpu_triton"},
+		{op: "vxpu::fused_qk_norm_rope", referenceBody: "reference", optimizedBody: "gpu_triton"},
+		{op: "vxpu::int4_linear", referenceBody: "reference", optimizedBody: "gpu_triton"},
+		{op: "vxpu::int4_moe", referenceBody: "reference", optimizedBody: "gpu_triton"},
+		{op: "vxpu::int4_moe_swiglu", referenceBody: "reference", optimizedBody: "gpu_triton"},
+		{op: "vxpu::moe_topk_softmax", referenceBody: "reference", optimizedBody: "gpu_triton"},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("discoverGPUEquivalenceTargets = %+v, want %+v", got, want)
+	}
+}
+
+func runRealGPUOpEquivalenceTest(t *testing.T, py, machineKind, artDir string, target gpuEquivalenceTarget) {
 	t.Helper()
-	py, machineKind := requirePythonVxpu(t, true)
 	ctx := t.Context()
 
-	artDir := exportMultiOpFixtureArtifact(t, py)
 	refPlan, optPlan, err := BuildEquivalencePlans(ctx, EquivalencePlanOptions{
 		ArtifactDir:         artDir,
 		MachineKind:         machineKind,
 		TreeCommit:          "gpu-equivalence-test",
-		TargetOp:            opName,
-		ReferenceBody:       "reference",
-		OptimizedBody:       "gpu_triton",
+		TargetOp:            target.op,
+		ReferenceBody:       target.referenceBody,
+		OptimizedBody:       target.optimizedBody,
 		ReferencePlainTorch: true,
 		OptimizedPlainTorch: true,
 	})
 	if err != nil {
-		t.Fatalf("BuildEquivalencePlans(%s): %v", opName, err)
+		t.Fatalf("BuildEquivalencePlans(%s): %v", target.op, err)
 	}
 	if refPlan.GetPlanHash() == optPlan.GetPlanHash() {
-		t.Fatalf("expected distinct plan hashes for reference and optimized %s plans, both %q", opName, refPlan.GetPlanHash())
+		t.Fatalf("expected distinct plan hashes for reference and optimized %s plans, both %q", target.op, refPlan.GetPlanHash())
 	}
 
 	client := startRealExecutor(t, py, "cuda")
@@ -882,28 +957,31 @@ func runRealGPUOpEquivalenceTest(t *testing.T, opName string) {
 		OptimizedPlan: optPlan,
 		Prompts:       [][]int32{{1, 2, 3, 4}, {5, 6, 7, 8}},
 		MaxNewTokens:  16,
-		TargetOp:      opName,
-		ReferenceBody: "reference",
-		OptimizedBody: "gpu_triton",
+		TargetOp:      target.op,
+		ReferenceBody: target.referenceBody,
+		OptimizedBody: target.optimizedBody,
 	})
 	if err != nil {
-		t.Fatalf("VerifyPlanEquivalence(%s): %v", opName, err)
+		t.Fatalf("VerifyPlanEquivalence(%s): %v", target.op, err)
 	}
 
 	reportJSON, err := MarshalEquivalenceReportJSON(report)
 	if err != nil {
 		t.Fatalf("MarshalEquivalenceReportJSON: %v", err)
 	}
-	t.Logf("%s equivalence report on %s:\n%s", opName, machineKind, string(reportJSON))
+	t.Logf("%s equivalence report on %s:\n%s", target.op, machineKind, string(reportJSON))
 
 	if !report.Equivalent {
-		t.Fatalf("%s plans were not equivalent: %s", opName, report.Discrepancy)
+		t.Fatalf("%s plans were not equivalent: %s", target.op, report.Discrepancy)
 	}
-	if !slices.Contains(report.ReferenceObservedBodies, "reference") {
-		t.Errorf("reference run did not observe body %q: got %v", "reference", report.ReferenceObservedBodies)
+	if !slices.Contains(report.ReferenceObservedBodies, target.referenceBody) {
+		t.Errorf("reference run did not observe body %q: got %v", target.referenceBody, report.ReferenceObservedBodies)
 	}
-	if !slices.Contains(report.OptimizedObservedBodies, "gpu_triton") {
-		t.Errorf("optimized run did not observe body %q: got %v", "gpu_triton", report.OptimizedObservedBodies)
+	if !slices.Contains(report.OptimizedObservedBodies, target.optimizedBody) {
+		t.Errorf("optimized run did not observe body %q: got %v", target.optimizedBody, report.OptimizedObservedBodies)
+	}
+	if report.Timing == nil {
+		t.Errorf("%s report missing timing measurements", target.op)
 	}
 	if len(report.Prompts) != 2 {
 		t.Fatalf("expected 2 prompt comparisons, got %d", len(report.Prompts))
@@ -915,28 +993,28 @@ func runRealGPUOpEquivalenceTest(t *testing.T, opName string) {
 	}
 }
 
-func TestVerifyPlanEquivalence_GPU_Int4Linear(t *testing.T) {
-	runRealGPUOpEquivalenceTest(t, "vxpu::int4_linear")
-}
+func TestVerifyPlanEquivalence_GPU_LowerableOps(t *testing.T) {
+	py, machineKind := requirePythonVxpu(t, true)
+	artDir := exportMultiOpFixtureArtifact(t, py)
 
-func TestVerifyPlanEquivalence_GPU_Int4MoE(t *testing.T) {
-	runRealGPUOpEquivalenceTest(t, "vxpu::int4_moe")
-}
+	callSites, err := kernelplan.ReadCallSites(artDir)
+	if err != nil {
+		t.Fatalf("ReadCallSites: %v", err)
+	}
+	cat, err := kernelplan.DefaultKernelCatalog()
+	if err != nil {
+		t.Fatalf("DefaultKernelCatalog: %v", err)
+	}
+	targets := discoverGPUEquivalenceTargets(callSites, cat)
+	if len(targets) == 0 {
+		t.Fatal("no lowerable CUDA ops discovered in fixture artifact")
+	}
 
-func TestVerifyPlanEquivalence_GPU_Int4MoESwiGLU(t *testing.T) {
-	runRealGPUOpEquivalenceTest(t, "vxpu::int4_moe_swiglu")
-}
-
-func TestVerifyPlanEquivalence_GPU_FusedAddRMSNorm(t *testing.T) {
-	runRealGPUOpEquivalenceTest(t, "vxpu::fused_add_rmsnorm")
-}
-
-func TestVerifyPlanEquivalence_GPU_FusedQKNormRope(t *testing.T) {
-	runRealGPUOpEquivalenceTest(t, "vxpu::fused_qk_norm_rope")
-}
-
-func TestVerifyPlanEquivalence_GPU_MoETopKSoftmax(t *testing.T) {
-	runRealGPUOpEquivalenceTest(t, "vxpu::moe_topk_softmax")
+	for _, target := range targets {
+		t.Run(target.op, func(t *testing.T) {
+			runRealGPUOpEquivalenceTest(t, py, machineKind, artDir, target)
+		})
+	}
 }
 
 func TestVerifyPlanEquivalence_GPU_FullPlan(t *testing.T) {

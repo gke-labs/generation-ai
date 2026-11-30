@@ -21,8 +21,6 @@ from .. import variant
 
 
 @variant(
-    devices=("cpu", "cuda"),
-    numerics="rounding",
     when="single-kernel reduction over the rank axis (dim=0) with float32 accumulation",
 )
 def one_shot(buffers: torch.Tensor) -> torch.Tensor:

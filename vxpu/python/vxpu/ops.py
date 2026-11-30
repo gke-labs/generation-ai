@@ -299,13 +299,11 @@ def _cpu_experts(plan, moe=None, **_):
     return plan["kernels"] and experts_cpu.applicable(moe)
 
 
-@implementation("vxpu::moe_experts", "mailboxes", ("cpu",), "rounding",
-                "decode: each (token, k) pair answered by its expert's owner (the CPU kernels, a GPU pool) and the "
-                "replies summed in k order, so the sum does not depend on where each expert ran (mailboxes.py)",
+@implementation("vxpu::moe_experts", "mailboxes",
+                when="decode: each (token, k) pair answered by its expert's owner (the CPU kernels, a GPU pool) and the "
+                     "replies summed in k order, so the sum does not depend on where each expert ran (mailboxes.py)",
                 applies=lambda plan, rows=0, mailboxes=False, **ctx: mailboxes and rows <= PINNED_MAX_ROWS
-                and plan["fused_experts"] and _cpu_experts(plan, **ctx),
-                condition={"max_rows": PINNED_MAX_ROWS, "require_external_fact": "layer_mailboxes"},
-                host=True)
+                and plan["fused_experts"] and _cpu_experts(plan, **ctx))
 def _moe_mailboxes(moe, boxes, x_in, weights, indices, layer, rec, t0, crossing):
     host = _to_host(x_in, weights, indices) if crossing else None
     t1 = time.perf_counter()
@@ -327,13 +325,11 @@ def _moe_mailboxes(moe, boxes, x_in, weights, indices, layer, rec, t0, crossing)
     return y
 
 
-@implementation("vxpu::moe_experts", "gpu-hot+cpu", ("cpu",), "rounding",
-                "a placement holds this layer's hot experts on the GPUs (experts_gpu.py): the token's hot pairs computed "
-                "there on side streams while the CPU kernels compute the cold ones, and the sums added",
+@implementation("vxpu::moe_experts", "gpu-hot+cpu",
+                when="a placement holds this layer's hot experts on the GPUs (experts_gpu.py): the token's hot pairs computed "
+                     "there on side streams while the CPU kernels compute the cold ones, and the sums added",
                 applies=lambda plan, rows=0, hot=False, **ctx: hot and rows <= PINNED_MAX_ROWS and plan["triton"]
-                and _cpu_experts(plan, **ctx),
-                condition={"max_rows": PINNED_MAX_ROWS, "require_external_fact": "layer_hot_experts"},
-                host=True)
+                and _cpu_experts(plan, **ctx))
 def _moe_gpu_hot(moe, res, x_in, weights, indices, layer, rec, t0):
     dev = x_in.device
     current = torch.cuda.current_stream(dev)
@@ -387,35 +383,29 @@ def _moe_gpu_hot(moe, res, x_in, weights, indices, layer, rec, t0):
 # The routed experts' implementations, run on the banks' device: the fused
 # fp4 kernels (csrc/; same routings, no dequantized copy), or the module's
 # own routings (the reference computation).
-@implementation("vxpu::moe_experts", "cpu-fused", ("cpu",), "rounding",
-                "decode (one token), kernels on, fused experts on: one C++ call per layer",
-                applies=lambda plan, rows=0, **ctx: rows == 1 and plan["fused_experts"] and _cpu_experts(plan, **ctx),
-                condition={"exact_rows": 1, "require_external_fact": "fused_experts"},
-                host=True)
+@implementation("vxpu::moe_experts", "cpu-fused",
+                when="decode (one token), kernels on, fused experts on: one C++ call per layer",
+                applies=lambda plan, rows=0, **ctx: rows == 1 and plan["fused_experts"] and _cpu_experts(plan, **ctx))
 def _moe_cpu_fused(moe, x, w, i):
     return experts_cpu.forward_batched(moe, x, w, i, fused=True)
 
 
-@implementation("vxpu::moe_experts", "cpu-three-call", ("cpu",), "rounding",
-                "decode (one token), kernels on, fused experts off: three kernel calls with the module's SwiGLU between",
-                applies=lambda plan, rows=0, **ctx: rows == 1 and _cpu_experts(plan, **ctx),
-                condition={"exact_rows": 1, "require_external_fact": "cpu_experts"},
-                host=True)
+@implementation("vxpu::moe_experts", "cpu-three-call",
+                when="decode (one token), kernels on, fused experts off: three kernel calls with the module's SwiGLU between",
+                applies=lambda plan, rows=0, **ctx: rows == 1 and _cpu_experts(plan, **ctx))
 def _moe_cpu_three_call(moe, x, w, i):
     return experts_cpu.forward_batched(moe, x, w, i, fused=False)
 
 
-@implementation("vxpu::moe_experts", "cpu-grouped", ("cpu",), "rounding",
-                "prefill (several tokens), kernels on: each expert decoded once, torch's GEMM over its tokens",
-                applies=lambda plan, rows=0, **ctx: rows > 1 and _cpu_experts(plan, **ctx),
-                condition={"min_rows": 2, "require_external_fact": "cpu_experts"},
-                host=True)
+@implementation("vxpu::moe_experts", "cpu-grouped",
+                when="prefill (several tokens), kernels on: each expert decoded once, torch's GEMM over its tokens",
+                applies=lambda plan, rows=0, **ctx: rows > 1 and _cpu_experts(plan, **ctx))
 def _moe_cpu_grouped(moe, x, w, i):
     return experts_cpu.forward_grouped(moe, x, w, i)
 
 
-@implementation("vxpu::moe_experts", "reference", ("cpu", "cuda"), "bit-identical",
-                "the module's own routings (batched for one token, grouped for more)", reference=True, host=True)
+@implementation("vxpu::moe_experts", "reference",
+                when="the module's own routings (batched for one token, grouped for more)", reference=True)
 def _moe_reference(moe, x, w, i):
     return moe._forward_batched(x, w, i) if x.shape[0] == 1 else moe._forward_grouped(x, w, i)
 
@@ -500,12 +490,10 @@ def engram_rows(indices: torch.Tensor, table: int) -> torch.Tensor:
     return run_engram_rows(indices, table)[0]
 
 
-@implementation("vxpu::engram_rows", "host-file", ("cpu",), "bit-identical",
-                "kernels on: the rows read straight from the checkpoint file with io_uring (or pread fallback); "
-                "dequantized as the module does",
-                applies=lambda plan, embed=None, **_: plan["kernels"] and kernels.available() and getattr(embed, "file_backed", None) is not None,
-                condition={"require_external_fact": "file_backed_table"},
-                host=True)
+@implementation("vxpu::engram_rows", "host-file",
+                when="kernels on: the rows read straight from the checkpoint file with io_uring (or pread fallback); "
+                     "dequantized as the module does",
+                applies=lambda plan, embed=None, **_: plan["kernels"] and kernels.available() and getattr(embed, "file_backed", None) is not None)
 def _engram_file(embed, indices):
     k = kernels.load()
     mask = (indices < embed.vocab_start_idx) | (indices >= embed.vocab_end_idx)
@@ -523,13 +511,11 @@ def _engram_file(embed, indices):
     return values.masked_fill(mask.unsqueeze(-1), 0)
 
 
-@implementation("vxpu::engram_rows", "host-parallel", ("cpu",), "bit-identical",
-                "kernels on: the rows gathered by the kernel threads, so a table memory-mapped from SSD reads a "
-                "step's rows concurrently (one page fault per thread, not one after another); dequantized as the "
-                "module does",
-                applies=lambda plan, embed=None, **_: plan["kernels"] and kernels.load() is not None and getattr(embed, "file_backed", None) is None,
-                condition={"require_external_fact": "parallel_placement"},
-                host=True)
+@implementation("vxpu::engram_rows", "host-parallel",
+                when="kernels on: the rows gathered by the kernel threads, so a table memory-mapped from SSD reads a "
+                     "step's rows concurrently (one page fault per thread, not one after another); dequantized as the "
+                     "module does",
+                applies=lambda plan, embed=None, **_: plan["kernels"] and kernels.load() is not None and getattr(embed, "file_backed", None) is None)
 def _engram_parallel(embed, indices):
     k = kernels.load()
     mask = (indices < embed.vocab_start_idx) | (indices >= embed.vocab_end_idx)
@@ -543,8 +529,8 @@ def _engram_parallel(embed, indices):
     return values.masked_fill(mask.unsqueeze(-1), 0)
 
 
-@implementation("vxpu::engram_rows", "host-lookup", ("cpu", "cuda"), "bit-identical",
-                "the module's own lookup, on the table's device (RAM or a memory-mapped file)", reference=True, host=True)
+@implementation("vxpu::engram_rows", "host-lookup",
+                when="the module's own lookup, on the table's device (RAM or a memory-mapped file)", reference=True)
 def _engram_lookup(embed, indices):
     if getattr(embed, "file_backed", None) is not None:
         raise RuntimeError("this n-gram table is read from its checkpoint file and needs the CPU kernels")
@@ -575,10 +561,9 @@ def _fp8_linear_context(x, weight, scale):
     return x.device.type, f"{rows}x{x.shape[-1]}->{weight.shape[0]}", {"rows": rows}
 
 
-@implementation("vxpu::fp8_linear", "cpu-kernel", ("cpu",), "rounding",
-                "kernels on: the fused kernel reads the fp8 weight once and quantizes the activation itself",
-                applies=lambda plan, **_: plan["kernels"] and kernels.load() is not None,
-                condition={"require_external_fact": "cpu_kernels"})
+@implementation("vxpu::fp8_linear", "cpu-kernel",
+                when="kernels on: the fused kernel reads the fp8 weight once and quantizes the activation itself",
+                applies=lambda plan, **_: plan["kernels"] and kernels.load() is not None)
 def _fp8_linear_cpu(x, weight, scale):
     K = x.shape[-1]
     y = kernels.load().fp8_linear(x.reshape(-1, K).contiguous().to(torch.bfloat16), weight, scale)
@@ -597,20 +582,18 @@ FP8_GEMV_MAX_ROWS = 4
 # weight and its scales directly; longer inputs use a bf16 copy of the
 # weight (fp8 values times a power-of-two block scale are exact in bf16),
 # dequantized once and kept, and torch's GEMM.
-@implementation("vxpu::fp8_linear", "gpu-fp8-gemv", ("cuda",), "rounding",
-                f"Triton, at most {4} rows (decode): the activation quantized by one kernel, the fp8 weight read directly",
-                applies=lambda plan, rows=0, **_: plan["triton"] and rows <= FP8_GEMV_MAX_ROWS,
-                condition={"max_rows": FP8_GEMV_MAX_ROWS},
-                lowerable=True)
+@implementation("vxpu::fp8_linear", "gpu-fp8-gemv",
+                when=f"Triton, at most {4} rows (decode): the activation quantized by one kernel, the fp8 weight read directly",
+                applies=lambda plan, rows=0, **_: plan["triton"] and rows <= FP8_GEMV_MAX_ROWS)
 def _fp8_linear_gemv(x, weight, scale, tk=triton_ops):
     xf = tk.act_quant_dequant(x)
     y = tk.fp8_gemv(xf.reshape(-1, xf.shape[-1]), weight, scale)
     return y.reshape(tuple(x.shape[:-1]) + (weight.shape[0],)).to(x.dtype)
 
 
-@implementation("vxpu::fp8_linear", "gpu-bf16-copy", ("cuda",), "rounding",
-                "longer inputs (prefill), or no Triton: torch's GEMM over a bf16 copy of the weight, made once and "
-                "kept while memory allows")
+@implementation("vxpu::fp8_linear", "gpu-bf16-copy",
+                when="longer inputs (prefill), or no Triton: torch's GEMM over a bf16 copy of the weight, made once and "
+                     "kept while memory allows")
 def _fp8_linear_bf16(x, weight, scale):
     if triton_ops.available():
         xf = triton_ops.act_quant_dequant(x)
@@ -622,8 +605,8 @@ def _fp8_linear_bf16(x, weight, scale):
     return torch.nn.functional.linear(xf, _bf16_weight(weight, scale)).to(x.dtype)
 
 
-@implementation("vxpu::fp8_linear", "reference", ("cpu", "cuda"), "bit-identical",
-                "the fork's act_quant and fp8_gemm (aten)", reference=True)
+@implementation("vxpu::fp8_linear", "reference",
+                when="the fork's act_quant and fp8_gemm (aten)", reference=True)
 def _fp8_linear_reference(x, weight, scale):
     ds, ka = _fork_kernels()
     xq, xs = ka.act_quant(x, ds.fp8_block_size, ds.scale_fmt, ds.scale_dtype)
@@ -659,11 +642,9 @@ def _grouped_context(o, weight, scale):
     return o.device.type, f"{rows}x{g}x{d}->{g}x{r}", {"rows": rows}
 
 
-@implementation("vxpu::fp8_grouped_linear", "gpu-fp8-gemv", ("cuda",), "rounding",
-                "Triton, at most 4 rows (decode): the grouped fp8 GEMV, the weight read once as fp8",
-                applies=lambda plan, rows=0, **_: plan["triton"] and rows <= FP8_GEMV_MAX_ROWS,
-                condition={"max_rows": FP8_GEMV_MAX_ROWS},
-                lowerable=True)
+@implementation("vxpu::fp8_grouped_linear", "gpu-fp8-gemv",
+                when="Triton, at most 4 rows (decode): the grouped fp8 GEMV, the weight read once as fp8",
+                applies=lambda plan, rows=0, **_: plan["triton"] and rows <= FP8_GEMV_MAX_ROWS)
 def _grouped_gemv(o, weight, scale, tk=triton_ops):
     *lead, g, d = o.shape
     r = weight.shape[0] // g
@@ -672,8 +653,8 @@ def _grouped_gemv(o, weight, scale, tk=triton_ops):
     return y.reshape(tuple(lead) + (g, r))
 
 
-@implementation("vxpu::fp8_grouped_linear", "gpu-bf16-copy", ("cuda",), "rounding",
-                "Triton, longer inputs (prefill): an einsum over the cached bf16 copy",
+@implementation("vxpu::fp8_grouped_linear", "gpu-bf16-copy",
+                when="Triton, longer inputs (prefill): an einsum over the cached bf16 copy",
                 applies=lambda plan, **_: plan["triton"])
 def _grouped_bf16(o, weight, scale):
     *lead, g, d = o.shape
@@ -681,8 +662,8 @@ def _grouped_bf16(o, weight, scale):
     return torch.einsum("bsgd,grd->bsgr", o, _bf16_weight(weight, scale).view(g, r, d)).contiguous()
 
 
-@implementation("vxpu::fp8_grouped_linear", "reference", ("cpu", "cuda"), "bit-identical",
-                "the fork's dequantize and einsum", reference=True)
+@implementation("vxpu::fp8_grouped_linear", "reference",
+                when="the fork's dequantize and einsum", reference=True)
 def _grouped_reference(o, weight, scale):
     *lead, g, d = o.shape
     r = weight.shape[0] // g
@@ -757,17 +738,15 @@ def _sinkhorn_context(mixes, hc_scale, hc_base, hc_mult, sinkhorn_iters, eps):
     return mixes.device.type, f"tokens={mixes.numel() // mixes.shape[-1]} hc={hc_mult}", {"hc_mult": hc_mult}
 
 
-@implementation("vxpu::hc_sinkhorn", "gpu-triton", ("cuda",), "rounding",
-                "Triton, power-of-two width: one kernel per call, the matrix in registers",
-                applies=lambda plan, hc_mult=0, **_: plan["triton"] and triton_ops.hc_split_sinkhorn_supported(hc_mult),
-                condition={"require_sinkhorn_supported": True},
-                lowerable=True)
+@implementation("vxpu::hc_sinkhorn", "gpu-triton",
+                when="Triton, power-of-two width: one kernel per call, the matrix in registers",
+                applies=lambda plan, hc_mult=0, **_: plan["triton"] and triton_ops.hc_split_sinkhorn_supported(hc_mult))
 def _sinkhorn_triton(mixes, hc_scale, hc_base, hc_mult, sinkhorn_iters, eps, tk=triton_ops):
     return tk.hc_split_sinkhorn(mixes, hc_scale, hc_base, hc_mult, sinkhorn_iters, eps)
 
 
-@implementation("vxpu::hc_sinkhorn", "reference", ("cpu", "cuda"), "bit-identical",
-                "the fork's hc_split_sinkhorn (aten)", reference=True)
+@implementation("vxpu::hc_sinkhorn", "reference",
+                when="the fork's hc_split_sinkhorn (aten)", reference=True)
 def _sinkhorn_reference(mixes, hc_scale, hc_base, hc_mult, sinkhorn_iters, eps):
     from .deepseek_v41 import _fork
     _fork()
@@ -815,17 +794,15 @@ def _head_context(x, weight):
             {"rows": rows, "dtype": weight.dtype})
 
 
-@implementation("vxpu::head_linear", "gpu-triton-bf16", ("cuda",), "rounding",
-                "Triton, bf16 weight, at most 8 rows: reads the bf16 weight, accumulates in fp32",
-                applies=lambda plan, rows=0, dtype=None, **_: plan["triton"] and dtype == torch.bfloat16 and rows <= 8,
-                condition={"max_rows": 8, "dtype": "bfloat16"},
-                lowerable=True)
+@implementation("vxpu::head_linear", "gpu-triton-bf16",
+                when="Triton, bf16 weight, at most 8 rows: reads the bf16 weight, accumulates in fp32",
+                applies=lambda plan, rows=0, dtype=None, **_: plan["triton"] and dtype == torch.bfloat16 and rows <= 8)
 def _head_triton(x2, weight, tk=triton_ops):
     return tk.linear_f32(x2, weight)
 
 
-@implementation("vxpu::head_linear", "f32-copy", ("cpu", "cuda"), "bit-identical",
-                "torch's fp32 linear over an fp32 copy of the weight, widened once and kept (the fork's computation)",
+@implementation("vxpu::head_linear", "f32-copy",
+                when="torch's fp32 linear over an fp32 copy of the weight, widened once and kept (the fork's computation)",
                 reference=True)
 def _head_f32(x2, weight):
     return torch.nn.functional.linear(x2.float(), _f32_weight(weight))
@@ -874,17 +851,17 @@ def _rotary_context(x, freqs_cis, inverse=False):
     return x.device.type, f"{shape}{inv}", {}
 
 
-@implementation("vxpu::rotary", "gpu-triton", ("cuda",), "rounding",
-                "Triton kernel: interleaved pairs rotated in registers",
-                applies=lambda plan, **_: plan["triton"], lowerable=True)
+@implementation("vxpu::rotary", "gpu-triton",
+                when="Triton kernel: interleaved pairs rotated in registers",
+                applies=lambda plan, **_: plan["triton"])
 def _rotary_triton(x: torch.Tensor, freqs_cis: torch.Tensor, inverse: bool = False, tk: Any = triton_ops) -> torch.Tensor:
     c = freqs_cis.real
     s = -freqs_cis.imag if inverse else freqs_cis.imag
     return tk.rotary(x, c, s)
 
 
-@implementation("vxpu::rotary", "reference", ("cpu", "cuda"), "bit-identical",
-                "the fork's complex arithmetic", reference=True)
+@implementation("vxpu::rotary", "reference",
+                when="the fork's complex arithmetic", reference=True)
 def _rotary_reference(x: torch.Tensor, freqs_cis: torch.Tensor, inverse: bool = False) -> torch.Tensor:
     if x.ndim not in (3, 4):
         raise ValueError(f"rotary: x must have rank 3 [b, s, d] or 4 [b, s, h, d], got {x.ndim} {tuple(x.shape)}")
@@ -931,8 +908,8 @@ def _allreduce_context(buffers: torch.Tensor) -> tuple[str, str, dict[str, Any]]
     return buffers.device.type, shape, {"ranks": ranks}
 
 
-@implementation("vxpu::allreduce", "reference", ("cpu", "cuda"), "bit-identical",
-                "sums rank partials in rank order with fp32 accumulation rounded once (the reference)",
+@implementation("vxpu::allreduce", "reference",
+                when="sums rank partials in rank order with fp32 accumulation rounded once (the reference)",
                 reference=True)
 def _allreduce_reference(buffers: torch.Tensor) -> torch.Tensor:
     """The reference sum in rank order with fp32 accumulation rounded once."""
@@ -973,17 +950,6 @@ def int4_linear(
     return select("vxpu::int4_linear", x, qweight, scales, qzeros).fn(x, qweight, scales, qzeros)
 
 
-def _int4_linear_context(
-    x: torch.Tensor,
-    qweight: torch.Tensor,
-    scales: torch.Tensor,
-    qzeros: torch.Tensor,
-) -> tuple[str, str, dict[str, Any]]:
-    rows = x.numel() // x.shape[-1]
-    N = int(scales.shape[1])
-    return x.device.type, f"{rows}x{x.shape[-1]}->{N}", {"rows": rows}
-
-
 def _dequant_int4(
     qweight: torch.Tensor,
     scales: torch.Tensor,
@@ -1002,9 +968,7 @@ def _dequant_int4(
 @implementation(
     "vxpu::int4_linear",
     "reference",
-    ("cpu", "cuda"),
-    "bit-identical",
-    "unpacks 4-bit weights and zero points, dequantizes with per-group scales, and multiplies in float32",
+    when="unpacks 4-bit weights and zero points, dequantizes with per-group scales, and multiplies in float32",
     reference=True,
 )
 def _int4_linear_reference(
@@ -1102,34 +1066,10 @@ def int4_moe(
     )
 
 
-def _int4_moe_context(
-    x: torch.Tensor,
-    topk_ids: torch.Tensor,
-    topk_weights: torch.Tensor,
-    gate_qweight: torch.Tensor,
-    gate_scales: torch.Tensor,
-    gate_qzeros: torch.Tensor,
-    up_qweight: torch.Tensor,
-    up_scales: torch.Tensor,
-    up_qzeros: torch.Tensor,
-    down_qweight: torch.Tensor,
-    down_scales: torch.Tensor,
-    down_qzeros: torch.Tensor,
-) -> tuple[str, str, dict[str, Any]]:
-    rows = x.numel() // x.shape[-1]
-    K = int(x.shape[-1])
-    E = int(gate_scales.shape[0])
-    I = int(gate_scales.shape[2])
-    top_k = int(topk_ids.shape[-1])
-    return x.device.type, f"{rows}x{K}->{I} e={E} k={top_k}", {"rows": rows}
-
-
 @implementation(
     "vxpu::int4_moe",
     "reference",
-    ("cpu", "cuda"),
-    "bit-identical",
-    "loops over active experts, unpacks 4-bit gate/up/down weights, applies SwiGLU, and sums weighted outputs in float32",
+    when="loops over active experts, unpacks 4-bit gate/up/down weights, applies SwiGLU, and sums weighted outputs in float32",
     reference=True,
 )
 def _int4_moe_reference(
@@ -1274,30 +1214,10 @@ def int4_moe_swiglu(
     )
 
 
-def _int4_moe_swiglu_context(
-    x: torch.Tensor,
-    topk_ids: torch.Tensor,
-    gate_qweight: torch.Tensor,
-    gate_scales: torch.Tensor,
-    gate_qzeros: torch.Tensor,
-    up_qweight: torch.Tensor,
-    up_scales: torch.Tensor,
-    up_qzeros: torch.Tensor,
-) -> tuple[str, str, dict[str, Any]]:
-    rows = x.numel() // x.shape[-1]
-    K = int(x.shape[-1])
-    E = int(gate_scales.shape[0])
-    I = int(gate_scales.shape[2])
-    top_k = int(topk_ids.shape[-1])
-    return x.device.type, f"{rows}x{K}->{I} e={E} k={top_k}", {"rows": rows}
-
-
 @implementation(
     "vxpu::int4_moe_swiglu",
     "reference",
-    ("cpu", "cuda"),
-    "bit-identical",
-    "loops over active experts, unpacks 4-bit gate and up weights, and computes silu(gate) * up in float32",
+    when="loops over active experts, unpacks 4-bit gate and up weights, and computes silu(gate) * up in float32",
     reference=True,
 )
 def _int4_moe_swiglu_reference(
@@ -1387,22 +1307,10 @@ def fused_add_rmsnorm(
     return select("vxpu::fused_add_rmsnorm", x, residual, weight, eps).fn(x, residual, weight, eps)
 
 
-def _fused_add_rmsnorm_context(
-    x: torch.Tensor,
-    residual: torch.Tensor,
-    weight: torch.Tensor,
-    eps: float = 1e-6,
-) -> tuple[str, str, dict[str, Any]]:
-    rows = x.numel() // x.shape[-1]
-    return x.device.type, f"{rows}x{x.shape[-1]}", {"rows": rows}
-
-
 @implementation(
     "vxpu::fused_add_rmsnorm",
     "reference",
-    ("cpu", "cuda"),
-    "bit-identical",
-    "adds residual in input dtype then applies float32 RMSNorm and weight scaling",
+    when="adds residual in input dtype then applies float32 RMSNorm and weight scaling",
     reference=True,
 )
 def _fused_add_rmsnorm_reference(
@@ -1473,9 +1381,7 @@ def _fused_qk_norm_rope_context(
 @implementation(
     "vxpu::fused_qk_norm_rope",
     "reference",
-    ("cpu", "cuda"),
-    "bit-identical",
-    "applies float32 per-head RMSNorm to Q and K then rotate-half rotary embeddings",
+    when="applies float32 per-head RMSNorm to Q and K then rotate-half rotary embeddings",
     reference=True,
 )
 def _fused_qk_norm_rope_reference(
@@ -1537,26 +1443,10 @@ def moe_topk_softmax(
     return impl.fn(logits, top_k, renormalize)
 
 
-def _moe_topk_softmax_context(
-    logits: torch.Tensor,
-    top_k: int,
-    renormalize: bool = True,
-) -> tuple[str, str, dict[str, Any]]:
-    num_experts = validate_moe_topk_softmax_args(logits, top_k, renormalize)
-    rows = logits.numel() // num_experts
-    return (
-        logits.device.type,
-        f"{rows}x{num_experts} k={top_k}",
-        {"rows": rows},
-    )
-
-
 @implementation(
     "vxpu::moe_topk_softmax",
     "reference",
-    ("cpu", "cuda"),
-    "bit-identical",
-    "fp32 softmax, stable descending top-k selection, and optional renormalization",
+    when="fp32 softmax, stable descending top-k selection, and optional renormalization",
     reference=True,
 )
 def _moe_topk_softmax_reference(
@@ -1588,8 +1478,8 @@ def _(
     )
 
 
-@implementation("vxpu::read", "reference", ("cpu", "cuda"), "bit-identical",
-                "reads every byte into registers and sums to a scalar", reference=True)
+@implementation("vxpu::read", "reference",
+                when="reads every byte into registers and sums to a scalar", reference=True)
 def _read_reference(x):
     return x.to(torch.int64).sum()
 
@@ -1607,20 +1497,33 @@ def _engram_context(indices, table):
     return indices.device.type, f"table={table}", {"table": table}
 
 
-# per op: its selection context from its arguments (device type, the key
-# recorded with the selection, what the implementations' applies() read);
-# and, where it is not fn(*args), how the op calls the implementation
+class NoTensorContextError(ValueError):
+    """Raised by default_context when an op call has no tensor argument."""
+
+
+def default_context(*args: Any) -> tuple[str, str, dict[str, Any]]:
+    """Extracts device type, shape summary, and row count from the primary activation tensor."""
+    for arg in args:
+        if isinstance(arg, torch.Tensor):
+            if arg.ndim >= 1 and arg.shape[-1] > 0:
+                rows = arg.numel() // arg.shape[-1]
+                shape = f"{rows}x{arg.shape[-1]}"
+            else:
+                rows = arg.numel()
+                shape = "x".join(str(d) for d in arg.shape)
+            return arg.device.type, shape, {"rows": rows}
+    raise NoTensorContextError("cannot derive selection context without a tensor argument")
+
+
+# Per-op overrides for ops whose selection context cannot be derived from
+# the leading dimensions of the primary activation tensor (default_context);
+# and, where it is not fn(*args), how the op calls the implementation.
 SELECTION = {
     "vxpu::fp8_linear": _fp8_linear_context,
     "vxpu::fp8_grouped_linear": _grouped_context,
-    "vxpu::fused_add_rmsnorm": _fused_add_rmsnorm_context,
     "vxpu::fused_qk_norm_rope": _fused_qk_norm_rope_context,
     "vxpu::hc_sinkhorn": _sinkhorn_context,
     "vxpu::head_linear": _head_context,
-    "vxpu::int4_linear": _int4_linear_context,
-    "vxpu::int4_moe": _int4_moe_context,
-    "vxpu::int4_moe_swiglu": _int4_moe_swiglu_context,
-    "vxpu::moe_topk_softmax": _moe_topk_softmax_context,
     "vxpu::rotary": _rotary_context,
     "vxpu::read": _read_context,
     "vxpu::moe_experts": _moe_context,
@@ -1630,12 +1533,20 @@ SELECTION = {
 CALL = {"vxpu::head_linear": _call_head}
 
 
+def context(op: str, *args: Any) -> tuple[str, str, dict[str, Any]]:
+    """Returns (device_type, shape_key, ctx) for an op call, falling back to default_context."""
+    extractor = SELECTION.get(op)
+    if extractor is not None:
+        return extractor(*args)
+    return default_context(*args)
+
+
 def select(op, *args, plan=None, **extra):
     """Returns the implementation to use for this op call.
 
     Dispatches with tensors when running eager ops, or with fake tensors
     when lowering a graph. Defaults to the plan of the bound engine."""
-    device_type, key, ctx = SELECTION[op](*args)
+    device_type, key, ctx = context(op, *args)
     return (plan or _plan(device_type)).select(op, device_type, key=key, **ctx, **extra)
 
 

@@ -399,7 +399,7 @@ if ! grep -F -q -e "--- PASS: TestSpeculationExactnessThroughExecutor" /tmp/spec
 fi
 rm -f /tmp/speculation_gpu_test.out
 
-# Run Go plan-equivalence acceptance tests for INT4, fused norm/RoPE, and MoE router ops on GPU.
+# Run data-driven Go plan-equivalence acceptance tests for all lowerable GPU ops in the fixture.
 # In this job a skip or failure is fatal.
 if ! (cd "${REPO_ROOT}/vxpu" && go test -v -count=1 -run "^TestVerifyPlanEquivalence_GPU" ./pkg/planner) > /tmp/plan_equivalence_gpu_test.out 2>&1; then
   cat /tmp/plan_equivalence_gpu_test.out
@@ -407,12 +407,8 @@ if ! (cd "${REPO_ROOT}/vxpu" && go test -v -count=1 -run "^TestVerifyPlanEquival
   exit 1
 fi
 cat /tmp/plan_equivalence_gpu_test.out
-if ! grep -F -q -e "--- PASS: TestVerifyPlanEquivalence_GPU_Int4Linear" /tmp/plan_equivalence_gpu_test.out || \
-   ! grep -F -q -e "--- PASS: TestVerifyPlanEquivalence_GPU_Int4MoE" /tmp/plan_equivalence_gpu_test.out || \
-   ! grep -F -q -e "--- PASS: TestVerifyPlanEquivalence_GPU_Int4MoESwiGLU" /tmp/plan_equivalence_gpu_test.out || \
-   ! grep -F -q -e "--- PASS: TestVerifyPlanEquivalence_GPU_FusedAddRMSNorm" /tmp/plan_equivalence_gpu_test.out || \
-   ! grep -F -q -e "--- PASS: TestVerifyPlanEquivalence_GPU_FusedQKNormRope" /tmp/plan_equivalence_gpu_test.out || \
-   ! grep -F -q -e "--- PASS: TestVerifyPlanEquivalence_GPU_MoETopKSoftmax" /tmp/plan_equivalence_gpu_test.out || \
+if grep -F -q -e "--- SKIP: TestVerifyPlanEquivalence_GPU" /tmp/plan_equivalence_gpu_test.out || \
+   ! grep -F -q -e "--- PASS: TestVerifyPlanEquivalence_GPU_LowerableOps" /tmp/plan_equivalence_gpu_test.out || \
    ! grep -F -q -e "--- PASS: TestVerifyPlanEquivalence_GPU_FullPlan" /tmp/plan_equivalence_gpu_test.out; then
   echo "Error: TestVerifyPlanEquivalence_GPU skipped or did not pass" >&2
   exit 1

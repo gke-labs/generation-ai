@@ -154,12 +154,8 @@ if _triton is not None:
 
 
 @variant(
-    devices=("cuda",),
-    numerics="rounding",
     when="fused Triton CUDA per-head QK RMSNorm and rotate-half RoPE in one launch",
     applies=_applies,
-    lowerable=True,
-    prefer=True,
 )
 def gpu_triton(
     q: torch.Tensor,

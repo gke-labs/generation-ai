@@ -129,12 +129,8 @@ if _triton is not None:
 
 
 @variant(
-    devices=("cuda",),
-    numerics="rounding",
     when="fused Triton CUDA residual addition and RMSNorm in one launch",
     applies=_applies,
-    lowerable=True,
-    prefer=True,
 )
 def gpu_triton(
     x: torch.Tensor,

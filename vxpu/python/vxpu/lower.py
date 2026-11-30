@@ -349,6 +349,11 @@ def key_cache_dir() -> str:
     return _keyed_cache_dir
 
 
+def _is_registered(op: str) -> bool:
+    """Reports whether op has at least one registered implementation."""
+    return bool(plan.REGISTRY.get(op))
+
+
 def call_sites(
     gm: torch.fx.GraphModule,
 ) -> list[tuple[torch.fx.Node, plan_pb2.SiteRecord, Any, dict[str, Any]]]:
@@ -367,11 +372,11 @@ def call_sites(
         shapes = None
         ctx: dict[str, Any] = {}
         args: Any = None
-        if op in ops.SELECTION and not node.kwargs:
+        if _is_registered(op) and not node.kwargs:
             try:
                 args = _value(gm, node.args)
-                _, shapes, ctx = ops.SELECTION[op](*args)
-            except _NoShapes:
+                _, shapes, ctx = ops.context(op, *args)
+            except (_NoShapes, ops.NoTensorContextError):
                 pass
         rows = ctx.get("rows")
         dtype_val = ctx.get("dtype")
@@ -414,7 +419,7 @@ def lower(gm: torch.fx.GraphModule, plan: Any) -> dict[str, dict[str, dict[str, 
             record.why = "host op"
             plan.sites.append(record)
             continue
-        if op not in ops.SELECTION or node.kwargs:
+        if not _is_registered(op) or node.kwargs:
             report[op]["kept"]["(not lowerable)"] += 1
             record.source = "kept"
             record.why = "not lowerable"

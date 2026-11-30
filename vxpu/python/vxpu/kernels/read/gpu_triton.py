@@ -43,8 +43,6 @@ def _triton_available(plan: object, **_: object) -> bool:
 
 
 @variant(
-    devices=("cuda",),
-    numerics="bit-identical",
     when="sequential memory read with Triton, streaming through memory bus",
     applies=_triton_available,
 )

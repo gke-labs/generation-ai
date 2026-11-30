@@ -201,13 +201,8 @@ if _triton is not None:
 
 
 @variant(
-    devices=("cuda",),
-    numerics="rounding",
     when=f"fused Triton CUDA GEMV unpacking INT4 weights and zero points in registers for decode (M <= {INT4_GEMV_MAX_ROWS})",
     applies=_applies,
-    lowerable=True,
-    condition={"max_rows": INT4_GEMV_MAX_ROWS},
-    prefer=True,
 )
 def gpu_triton(
     x: torch.Tensor,

@@ -350,9 +350,7 @@ def score_op(
             inputs_fn: Any = check.find_inputs(op)
             args: tuple[Any, ...] = inputs_fn(first_shape, device)
             ops_mod: Any = ops
-            ctx_fn = ops_mod.SELECTION.get(op)
-            if ctx_fn is not None:
-                ctx = ctx_fn(*args)[2]
+            ctx = ops_mod.context(op, *args)[2]
         except Exception:
             pass
 

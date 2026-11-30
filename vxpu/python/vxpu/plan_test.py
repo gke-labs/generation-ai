@@ -345,6 +345,37 @@ class PlanTableTest(unittest.TestCase):
             p_pkg = plan.Plan("cuda", triton_available=True, given=switches, plan_file=pkg)
             self.assertTrue(p_pkg["step_graph"])
 
+    def test_catalog_driven_metadata_and_default_context(self):
+        """Catalog metadata populates registered bodies, rejects contradictions, and ops.context defaults cleanly."""
+        int4_bodies = {impl.name: impl for impl in plan.REGISTRY["vxpu::int4_linear"]}
+        self.assertEqual(list(int4_bodies.keys()), ["gpu_triton", "reference"])
+        self.assertTrue(int4_bodies["gpu_triton"].lowerable)
+        self.assertEqual(int4_bodies["gpu_triton"].kind, plan_pb2.SITE_KIND_DENSE_GEMV)
+        self.assertEqual(int4_bodies["gpu_triton"].condition.max_rows, 8)
+        self.assertEqual(int4_bodies["reference"].devices, ("cpu", "cuda"))
+        self.assertEqual(int4_bodies["reference"].numerics, "bit-identical")
+
+        with self.assertRaisesRegex(ValueError, "contradicts catalog"):
+            plan.implementation("vxpu::int4_linear", "reference", devices=("cpu",))
+
+        with self.assertRaisesRegex(ValueError, "devices and numerics are required"):
+            plan.implementation("vxpu::nonexistent_op", "body")
+
+        x = torch.zeros((2, 3, 16), dtype=torch.bfloat16)
+        dev, key, ctx = ops.context("vxpu::unlisted_standard_op", x, 1e-5)
+        self.assertEqual(dev, "cpu")
+        self.assertEqual(key, "6x16")
+        self.assertEqual(ctx, {"rows": 6})
+
+        x1d = torch.zeros((16,), dtype=torch.bfloat16)
+        dev1d, key1d, ctx1d = ops.context("vxpu::unlisted_standard_op", x1d)
+        self.assertEqual(dev1d, "cpu")
+        self.assertEqual(key1d, "1x16")
+        self.assertEqual(ctx1d, {"rows": 1})
+
+        with self.assertRaises(ops.NoTensorContextError):
+            ops.context("vxpu::unlisted_standard_op", 42)
+
 
 if __name__ == "__main__":
     unittest.main()

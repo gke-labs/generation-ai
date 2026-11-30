@@ -79,6 +79,7 @@ RUN if [ ! -f /src/deepseek_v41/inference/model.py ]; then \
 ENV VXPU_DEEPSEEK_V41=/src/deepseek_v41/inference
 
 COPY vxpu/python/vxpu/ /app/vxpu/
+COPY vxpu/pkg/kernelplan/catalog/kernel_catalog.json /app/vxpu/kernel_catalog.json
 ENV PYTHONPATH=/app
 
 # The CPU kernels (vxpu/csrc) are a C++ extension torch builds on first

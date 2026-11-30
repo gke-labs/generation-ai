@@ -48,6 +48,7 @@ import dataclasses
 import json
 import math
 import os
+from pathlib import Path
 import platform
 import tempfile
 import threading
@@ -250,22 +251,45 @@ class Impl:
 
 REGISTRY: dict[str, list[Impl]] = collections.defaultdict(list)  # op -> [Impl], in preference order
 
-OP_KINDS: dict[str, int] = {
-    "vxpu::fp8_linear": plan_pb2.SITE_KIND_DENSE_GEMV,
-    "vxpu::fp8_grouped_linear": plan_pb2.SITE_KIND_DENSE_GEMV,
-    "vxpu::head_linear": plan_pb2.SITE_KIND_DENSE_GEMV,
-    "vxpu::int4_linear": plan_pb2.SITE_KIND_DENSE_GEMV,
-    "vxpu::int4_moe": plan_pb2.SITE_KIND_EXPERT_OP,
-    "vxpu::int4_moe_swiglu": plan_pb2.SITE_KIND_EXPERT_OP,
-    "vxpu::moe_topk_softmax": plan_pb2.SITE_KIND_EXPERT_OP,
-    "vxpu::moe_experts": plan_pb2.SITE_KIND_EXPERT_OP,
-    "vxpu::fused_add_rmsnorm": plan_pb2.SITE_KIND_ATTENTION,
-    "vxpu::fused_qk_norm_rope": plan_pb2.SITE_KIND_ATTENTION,
-    "vxpu::hc_sinkhorn": plan_pb2.SITE_KIND_ATTENTION,
-    "vxpu::rotary": plan_pb2.SITE_KIND_ATTENTION,
-    "vxpu::engram_rows": plan_pb2.SITE_KIND_DRAFTER,
-    "vxpu::allreduce": plan_pb2.SITE_KIND_SUM_SITE,
-}
+_CATALOG_CACHE: tuple[dict[tuple[str, str], tuple[int, plan_pb2.KernelBody]], dict[str, int], list[str]] | None = None
+
+
+def _default_catalog_path() -> Path:
+    """Returns the path to the canonical kernel_catalog.json (packaged or in-tree)."""
+    pkg_dir = Path(__file__).resolve().parent
+    packaged = pkg_dir / "kernel_catalog.json"
+    if packaged.is_file():
+        return packaged
+    return pkg_dir.parent.parent / "pkg" / "kernelplan" / "catalog" / "kernel_catalog.json"
+
+
+def _load_default_catalog() -> tuple[
+    dict[tuple[str, str], tuple[int, plan_pb2.KernelBody]],
+    dict[str, int],
+    list[str],
+]:
+    """Loads and caches the canonical kernel catalog shared with Go."""
+    global _CATALOG_CACHE
+    if _CATALOG_CACHE is None:
+        cat = plan_pb2.KernelCatalog()
+        json_format.Parse(_default_catalog_path().read_text(encoding="utf-8"), cat)
+        bodies: dict[tuple[str, str], tuple[int, plan_pb2.KernelBody]] = {}
+        op_kinds: dict[str, int] = {}
+        op_order: list[str] = []
+        for idx, body in enumerate(cat.bodies):
+            key = (body.op, body.name)
+            if key in bodies:
+                raise ValueError(f"duplicate catalog body {key!r}")
+            bodies[key] = (idx, body)
+            if body.op not in op_order:
+                op_order.append(body.op)
+            if body.kind != plan_pb2.SITE_KIND_UNSPECIFIED:
+                existing_kind = op_kinds.get(body.op)
+                if existing_kind is not None and existing_kind != body.kind:
+                    raise ValueError(f"conflicting SiteKind in kernel_catalog.json for {body.op!r}")
+                op_kinds[body.op] = body.kind
+        _CATALOG_CACHE = (bodies, op_kinds, op_order)
+    return _CATALOG_CACHE
 
 
 def _condition_predicate(cond: plan_pb2.KernelCondition) -> Callable[..., bool]:
@@ -298,31 +322,63 @@ def _condition_predicate(cond: plan_pb2.KernelCondition) -> Callable[..., bool]:
 def implementation(
     op: str,
     name: str,
-    devices: tuple[str, ...] | Sequence[str],
-    numerics: Numerics,
-    when: str,
+    devices: tuple[str, ...] | Sequence[str] | None = None,
+    numerics: Numerics | None = None,
+    when: str = "",
     applies: Applies | None = None,
     site_applies: Callable[..., bool] | None = None,
     reference: bool = False,
-    host: bool = False,
-    lowerable: bool = False,
+    host: bool | None = None,
+    lowerable: bool | None = None,
     condition: plan_pb2.KernelCondition | dict[str, Any] | None = None,
     prefer: bool = False,
 ) -> Callable[[F], F]:
-    """Register fn as an implementation of op. Registration order is the
-    preference order: the first one that applies is selected. host=True
-    marks an op that runs where its data is (on the host for host-placed
-    banks and tables), whatever the engine's device. lowerable=True marks
-    one whose fn takes its Triton kernels as tk= and, given the traced
-    ones, is pure tensor work a compiler can trace through. prefer=True
-    inserts the implementation ahead of any reference fallback already
-    registered for op."""
-    kind = OP_KINDS.get(op, plan_pb2.SITE_KIND_UNSPECIFIED)
-    cond_msg = None
+    """Binds fn as an implementation of op.
+
+    When (op, name) is declared in kernel_catalog.json, devices, numerics,
+    host, lowerable, kind, condition, and preference order are read directly
+    from the catalog. Dynamic or test-only bodies absent from the catalog
+    supply devices and numerics explicitly.
+    """
+    catalog_bodies, catalog_op_kinds, _ = _load_default_catalog()
+    cat_entry = catalog_bodies.get((op, name))
+
+    explicit_cond: plan_pb2.KernelCondition | None = None
     if isinstance(condition, dict):
-        cond_msg = plan_pb2.KernelCondition(**condition)
+        explicit_cond = plan_pb2.KernelCondition(**condition)
     elif isinstance(condition, plan_pb2.KernelCondition):
-        cond_msg = condition
+        explicit_cond = condition
+
+    if cat_entry is not None:
+        cat_idx, body = cat_entry
+        resolved_devices = tuple(body.devices)
+        resolved_numerics: Numerics = body.numerics  # type: ignore[assignment]
+        resolved_host = bool(body.host)
+        resolved_lowerable = bool(body.lowerable)
+        kind = body.kind
+        cond_msg = body.condition if body.HasField("condition") else None
+
+        if devices is not None and tuple(devices) != resolved_devices:
+            raise ValueError(f"{op}:{name}: devices {tuple(devices)!r} contradicts catalog {resolved_devices!r}")
+        if numerics is not None and numerics != resolved_numerics:
+            raise ValueError(f"{op}:{name}: numerics {numerics!r} contradicts catalog {resolved_numerics!r}")
+        if host is not None and host != resolved_host:
+            raise ValueError(f"{op}:{name}: host {host!r} contradicts catalog {resolved_host!r}")
+        if lowerable is not None and lowerable != resolved_lowerable:
+            raise ValueError(f"{op}:{name}: lowerable {lowerable!r} contradicts catalog {resolved_lowerable!r}")
+        if explicit_cond is not None and explicit_cond != (cond_msg or plan_pb2.KernelCondition()):
+            raise ValueError(f"{op}:{name}: condition contradicts kernel_catalog.json")
+    else:
+        cat_idx = None
+        if devices is None or numerics is None:
+            raise ValueError(f"{op}:{name} is not in kernel_catalog.json; devices and numerics are required")
+        resolved_devices = tuple(devices)
+        resolved_numerics = numerics
+        resolved_host = bool(host) if host is not None else False
+        resolved_lowerable = bool(lowerable) if lowerable is not None else False
+        kind = catalog_op_kinds.get(op, plan_pb2.SITE_KIND_UNSPECIFIED)
+        cond_msg = explicit_cond
+
     if cond_msg is not None and site_applies is None:
         site_applies = _condition_predicate(cond_msg)
 
@@ -331,19 +387,27 @@ def implementation(
             op,
             name,
             fn,
-            tuple(devices),
-            numerics,
+            resolved_devices,
+            resolved_numerics,
             when,
             applies,
             site_applies,
             reference,
-            host,
-            lowerable,
+            resolved_host,
+            resolved_lowerable,
             kind,
             cond_msg,
         )
         entries = REGISTRY[op]
-        if prefer and not reference:
+        if cat_idx is not None:
+            insert_at = len(entries)
+            for idx, existing in enumerate(entries):
+                existing_entry = catalog_bodies.get((existing.op, existing.name))
+                if existing_entry is None or existing_entry[0] > cat_idx:
+                    insert_at = idx
+                    break
+            entries.insert(insert_at, impl)
+        elif prefer and not reference:
             ref_idx = next((i for i, e in enumerate(entries) if e.reference), len(entries))
             entries.insert(ref_idx, impl)
         else:
@@ -997,9 +1061,12 @@ def build_catalog() -> plan_pb2.KernelCatalog:
     from . import kernels
 
     kernels.discover()
+    _, _, catalog_op_order = _load_default_catalog()
+    ordered_ops = [op for op in catalog_op_order if op in REGISTRY]
+    ordered_ops.extend(op for op in REGISTRY if op not in catalog_op_order)
     cat = plan_pb2.KernelCatalog()
-    for op, impls in REGISTRY.items():
-        for impl in impls:
+    for op in ordered_ops:
+        for impl in REGISTRY[op]:
             b = plan_pb2.KernelBody(
                 op=op,
                 name=impl.name,

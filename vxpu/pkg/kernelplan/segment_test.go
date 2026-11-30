@@ -1353,3 +1353,93 @@ func TestReadSegments_FusedNormRopeShapes(t *testing.T) {
 		}
 	}
 }
+
+func TestPopulateCallSiteShapes(t *testing.T) {
+	makeTensor := func(dims ...int) pt2TensorValue {
+		var tv pt2TensorValue
+		for _, d := range dims {
+			v := d
+			tv.Sizes = append(tv.Sizes, struct {
+				AsInt *int `json:"as_int"`
+			}{AsInt: &v})
+		}
+		return tv
+	}
+	tensorInput := func(argName, tensorName string) pt2NamedArgument {
+		return pt2NamedArgument{
+			Name: argName,
+			Arg:  pt2Argument{AsTensor: &pt2TensorArg{Name: tensorName}},
+		}
+	}
+
+	tvs := map[string]pt2TensorValue{
+		"act_3d":     makeTensor(2, 3, 2048),
+		"act_custom": makeTensor(1, 4, 1024),
+		"grouped":    makeTensor(2, 3, 8, 64),
+		"moe_in":     makeTensor(5, 2048),
+		"rot_in":     makeTensor(1, 1, 32, 128),
+	}
+
+	tests := []struct {
+		name       string
+		op         string
+		node       pt2Node
+		initShapes string
+		wantRows   int32
+		wantShapes string
+	}{
+		{
+			name:       "generic op with x input",
+			op:         "vxpu::fused_add_rmsnorm",
+			node:       pt2Node{Inputs: []pt2NamedArgument{tensorInput("x", "act_3d")}},
+			wantRows:   6,
+			wantShapes: "6x2048",
+		},
+		{
+			name:       "generic op falling back to first tensor input",
+			op:         "vxpu::fused_custom",
+			node:       pt2Node{Inputs: []pt2NamedArgument{tensorInput("hidden", "act_custom")}},
+			wantRows:   4,
+			wantShapes: "4x1024",
+		},
+		{
+			name:       "preserves existing weight-derived shapes",
+			op:         "vxpu::fp8_linear",
+			node:       pt2Node{Inputs: []pt2NamedArgument{tensorInput("x", "act_3d")}},
+			initShapes: "2048->4096",
+			wantRows:   6,
+			wantShapes: "2048->4096",
+		},
+		{
+			name:     "fp8_grouped_linear uses dims before g and d",
+			op:       "vxpu::fp8_grouped_linear",
+			node:     pt2Node{Inputs: []pt2NamedArgument{tensorInput("o", "grouped")}},
+			wantRows: 6,
+		},
+		{
+			name:     "moe_experts uses dim 0",
+			op:       "vxpu::moe_experts",
+			node:     pt2Node{Inputs: []pt2NamedArgument{tensorInput("x_in", "moe_in")}},
+			wantRows: 5,
+		},
+		{
+			name:     "rotary skips row derivation",
+			op:       "vxpu::rotary",
+			node:     pt2Node{Inputs: []pt2NamedArgument{tensorInput("x", "rot_in")}},
+			wantRows: 0,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cs := &planpb.CallSite{Op: tc.op, Shapes: tc.initShapes}
+			populateCallSiteShapes(cs, tc.op, tc.node, tvs)
+			if cs.Rows != tc.wantRows {
+				t.Errorf("Rows = %d, want %d", cs.Rows, tc.wantRows)
+			}
+			if cs.Shapes != tc.wantShapes {
+				t.Errorf("Shapes = %q, want %q", cs.Shapes, tc.wantShapes)
+			}
+		})
+	}
+}
