@@ -25,6 +25,7 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass
 import json
 import os
+import time
 from typing import Protocol, cast
 
 import torch
@@ -32,6 +33,14 @@ import torch
 from . import plan_pb2
 
 LogitsSink = Callable[[int, torch.Tensor], None]
+
+
+@dataclass(frozen=True)
+class StepTiming:
+    """Measured draft and verify durations for one speculative step."""
+
+    draft_ms: float
+    verify_ms: float
 
 _DRAFT_ARTIFACT_FILES: tuple[str, ...] = (
     "manifest.json",
@@ -550,6 +559,7 @@ def step_fixed(
     logits_start_pos: int = 0,
     max_emit: int = 1,
     eos_ids: frozenset[int] | None = None,
+    timings: list[StepTiming] | None = None,
 ) -> tuple[list[int], int]:
     """Drafts cfg.depth tokens, verifies them in one step, and accepts the matching prefix.
 
@@ -559,6 +569,7 @@ def step_fixed(
     an accepted draft matches eos_ids or reaches max_emit. Rolls back a separate
     draft model's KV position to match the accepted prefix before returning.
     """
+    draft_started = time.perf_counter() if timings is not None else 0.0
     if draft_runtime is not None:
         if draft_session_id is None:
             raise ValueError("separate draft runtime requires a draft_session_id")
@@ -577,6 +588,7 @@ def step_fixed(
             draft_module, token_id, position, cfg.depth, device
         )
 
+    verify_started = time.perf_counter() if timings is not None else 0.0
     verify_logits = cfg.adapter.verify_logits(
         verify_module,
         token_id,
@@ -600,6 +612,14 @@ def step_fixed(
     )
     if draft_runtime is not None and draft_session_id is not None:
         draft_runtime.rollback(draft_session_id, position + 1 + len(accepted_drafts))
+    if timings is not None:
+        verify_finished = time.perf_counter()
+        timings.append(
+            StepTiming(
+                draft_ms=(verify_started - draft_started) * 1e3,
+                verify_ms=(verify_finished - verify_started) * 1e3,
+            )
+        )
     return accepted_drafts, verified_next
 
 

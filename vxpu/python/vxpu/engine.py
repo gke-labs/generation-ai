@@ -1533,6 +1533,8 @@ class Engine:
         decode_steps: int | None = None,
         drafted_by_position: list[int] | None = None,
         accepted_by_position: list[int] | None = None,
+        median_draft_ms: float | None = None,
+        median_verify_ms: float | None = None,
     ) -> plan_pb2.PlanFile:
         """Builds a PlanFile run record carrying raw execution observations."""
         from . import physplan, plan
@@ -1592,6 +1594,8 @@ class Engine:
             decode_steps=decode_steps,
             drafted_by_position=drafted_by_position,
             accepted_by_position=accepted_by_position,
+            median_draft_ms=median_draft_ms,
+            median_verify_ms=median_verify_ms,
             checks=self.checks,
             per_card_peak_memory=peaks,
             per_class_device_times=device_times,
@@ -1610,6 +1614,8 @@ class Engine:
         decode_steps: int | None = None,
         drafted_by_position: list[int] | None = None,
         accepted_by_position: list[int] | None = None,
+        median_draft_ms: float | None = None,
+        median_verify_ms: float | None = None,
     ) -> plan_pb2.PlanFile | None:
         """Fills and writes the plan execution record describing the last generate call.
 
@@ -1628,6 +1634,8 @@ class Engine:
             decode_steps=decode_steps,
             drafted_by_position=drafted_by_position,
             accepted_by_position=accepted_by_position,
+            median_draft_ms=median_draft_ms,
+            median_verify_ms=median_verify_ms,
         )
         physplan.write_plan_file(self.run_record_file, record)
         return record
@@ -1779,6 +1787,7 @@ class Engine:
         )
         drafted_by_position: list[int] = [0] * spec_cfg.depth if spec_cfg is not None else []
         accepted_by_position: list[int] = [0] * spec_cfg.depth if spec_cfg is not None else []
+        spec_timings: list[speculation.StepTiming] = []
         eos_set = None if ignore_eos else frozenset(eos_ids)
         loop_started = time.perf_counter()
         try:
@@ -1823,6 +1832,7 @@ class Engine:
                         logits_start_pos=len(token_ids),
                         max_emit=remaining,
                         eos_ids=eos_set,
+                        timings=spec_timings if record_steps else None,
                     )
                     eligible_positions = min(spec_cfg.depth, remaining - 1)
                     for j in range(eligible_positions):
@@ -1880,6 +1890,16 @@ class Engine:
         if recorder is not None:
             done["telemetry"] = recorder.result(plan_record(self.explain()))
         if need_record:
+            median_draft_ms = (
+                float(statistics.median(t.draft_ms for t in spec_timings))
+                if spec_timings
+                else None
+            )
+            median_verify_ms = (
+                float(statistics.median(t.verify_ms for t in spec_timings))
+                if spec_timings
+                else None
+            )
             run_record = self.build_run_record(
                 token_ids,
                 step_times,
@@ -1888,6 +1908,8 @@ class Engine:
                 decode_steps=decode_steps,
                 drafted_by_position=drafted_by_position or None,
                 accepted_by_position=accepted_by_position or None,
+                median_draft_ms=median_draft_ms,
+                median_verify_ms=median_verify_ms,
             )
             if self.run_record_file:
                 from . import physplan

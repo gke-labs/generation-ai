@@ -42,7 +42,9 @@ import (
 	"google.golang.org/grpc/status"
 	"k8s.io/klog/v2"
 
+	planpb "github.com/gke-labs/generation-ai/vxpu/pkg/api/plan/v1alpha1"
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/kernelplan"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/weightstore"
 )
 
@@ -115,6 +117,10 @@ func cmdAsk(ctx context.Context, args []string) error {
 		"comma-separated executor addresses outside Kubernetes (used only if the router has to be created)")
 	routerAddr := flags.String("router", "", "vxpu-router address (e.g. localhost:50051); if set, skips direct pod creation")
 	model := flags.String("model", "", "a registered model (REPO[@REVISION], see `vxpu register`) instead of --artifact")
+	planPath := flags.String("plan", "", "physical execution plan file emitted by `vxpu plan emit`")
+	draftArtifact := flags.String("draft-artifact", "", "separate draft-model artifact directory for speculative decoding")
+	runRecordPath := flags.String("run-record", "", "measured run record (PlanFile) providing draft acceptance counts for planner-chosen speculative depth")
+	specDepth := flags.Int("speculation-depth", -1, "explicit fixed speculative draft depth override (0 disables speculation; -1 lets the planner choose)")
 	maxNewTokens := flags.Int("max-new-tokens", 96, "tokens per reply")
 	timeout := flags.Duration("timeout", 20*time.Minute,
 		"end-to-end timeout (cold loads rehydrate all weights)")
@@ -124,6 +130,12 @@ func cmdAsk(ctx context.Context, args []string) error {
 	prompt := strings.Join(flags.Args(), " ")
 	if prompt == "" {
 		return errors.New("usage: vxpu ask [flags] PROMPT")
+	}
+	if *planPath != "" && (*draftArtifact != "" || *runRecordPath != "" || *specDepth != -1) {
+		return errors.New("--plan cannot be combined with --draft-artifact, --run-record, or --speculation-depth")
+	}
+	if *model != "" && (*planPath != "" || *draftArtifact != "" || *runRecordPath != "" || *specDepth != -1) {
+		return errors.New("--model cannot be combined with --plan, --draft-artifact, --run-record, or --speculation-depth")
 	}
 
 	client, done, err := connectRouter(ctx, *routerAddr, *pod, routerSettings{image: *image, executorImage: *executorImage,
@@ -149,11 +161,59 @@ func cmdAsk(ctx context.Context, args []string) error {
 		}
 		files[name] = data
 	}
+	var verifyGraph []byte
+	verifyPath := filepath.Join(*artifact, "verify.pt2")
+	switch data, err := os.ReadFile(verifyPath); {
+	case err == nil:
+		verifyGraph = data
+	case !os.IsNotExist(err):
+		return fmt.Errorf("reading artifact %s: %w", verifyPath, err)
+	}
 	if err := checkShippable(files["manifest.json"]); err != nil {
 		return err
 	}
+
+	var planFile *planpb.PlanFile
+	if *planPath != "" {
+		planFile, err = kernelplan.ReadPlan(*planPath)
+		if err != nil {
+			return fmt.Errorf("reading plan %s: %w", *planPath, err)
+		}
+	} else {
+		specOpts, err := buildSpeculationOptions(*draftArtifact, *runRecordPath, *specDepth)
+		if err != nil {
+			return err
+		}
+		if specOpts != nil {
+			treeCommit := buildTreeCommit
+			if treeCommit == "unknown" {
+				treeCommit = ""
+			}
+			emitted, err := kernelplan.PlanArtifact(ctx, kernelplan.EmitOptions{
+				ManifestBytes: files["manifest.json"],
+				BindingBytes:  files["binding.json"],
+				TreeCommit:    treeCommit,
+				MachineKind:   machineKindForAccelerator(*accelerator),
+				Speculation:   specOpts,
+			})
+			if err != nil {
+				return fmt.Errorf("planning speculation: %w", err)
+			}
+			// Only attach a client-emitted plan when speculation is active. When
+			// speculation resolves to depth 0, leave PlanFile nil so the router
+			// probes the executor's actual hardware and package store.
+			if emitted.GetSpeculation() != nil {
+				planFile = emitted
+			}
+		}
+	}
+	if planFile.GetSpeculation().GetDepth() > 0 && len(verifyGraph) == 0 {
+		return fmt.Errorf("speculative plan requests depth=%d, but artifact %s does not contain verify.pt2", planFile.GetSpeculation().GetDepth(), *artifact)
+	}
+
+	graphBytes := len(files["prefill.pt2"]) + len(files["decode.pt2"]) + len(verifyGraph)
 	fmt.Printf("shipping artifact %s (%d MB graphs; weights stay remote)\n",
-		*artifact, (len(files["prefill.pt2"])+len(files["decode.pt2"]))/(1024*1024))
+		*artifact, graphBytes/(1024*1024))
 
 	started := time.Now()
 	// LoadModel accepts the artifact and loads asynchronously (it is
@@ -164,6 +224,8 @@ func cmdAsk(ctx context.Context, args []string) error {
 		BindingJson:  string(files["binding.json"]),
 		PrefillGraph: files["prefill.pt2"],
 		DecodeGraph:  files["decode.pt2"],
+		VerifyGraph:  verifyGraph,
+		PlanFile:     planFile,
 	}, grpc.WaitForReady(true)); err != nil {
 		return fmt.Errorf("LoadModel: %w", err)
 	}
@@ -336,6 +398,15 @@ func ensurePod(ctx context.Context, pod string, want routerSettings, reconfigure
 		}
 	}
 	return waitReady(ctx, pod)
+}
+
+// machineKindForAccelerator maps a CLI --accelerator label to a kernelplan machine kind.
+func machineKindForAccelerator(accelerator string) string {
+	norm := strings.ToLower(strings.TrimSpace(accelerator))
+	if norm == "" || norm == "cpu" {
+		return "cpu:unknown"
+	}
+	return "gpu:" + strings.ReplaceAll(norm, "-", " ")
 }
 
 // checkShippable refuses an artifact exported from a local checkpoint

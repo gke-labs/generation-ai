@@ -972,6 +972,25 @@ func artifactKey(manifestJSON string) string {
 	return hex.EncodeToString(h[:16])
 }
 
+// manifestAllFileSources reports whether manifestJSON declares at least one
+// file entry and every file entry uses a local file:// source URL.
+func manifestAllFileSources(manifestJSON string) bool {
+	var m struct {
+		Files map[string]struct {
+			Source string `json:"source"`
+		} `json:"files"`
+	}
+	if err := json.Unmarshal([]byte(manifestJSON), &m); err != nil || len(m.Files) == 0 {
+		return false
+	}
+	for _, f := range m.Files {
+		if !strings.HasPrefix(f.Source, "file://") {
+			return false
+		}
+	}
+	return true
+}
+
 // rewriteManifest rewrites weight URLs in manifestJSON to local storage (weightstore or blobserver).
 func (s *Server) rewriteManifest(ctx context.Context, manifestJSON string, external bool) (string, error) {
 	if s.weightStore != nil {
@@ -981,7 +1000,7 @@ func (s *Server) rewriteManifest(ctx context.Context, manifestJSON string, exter
 		}
 		return rewritten, nil
 	}
-	if s.blobServer == nil {
+	if s.blobServer == nil || (s.hasLocalAgent() && manifestAllFileSources(manifestJSON)) {
 		return manifestJSON, nil
 	}
 	rewritten, err := s.blobServer.CacheAndRewriteManifest(ctx, manifestJSON, getRouterIP())

@@ -418,8 +418,8 @@ func goldenKey(gf *planpb.GoldenFile) (string, error) {
 	return hex.EncodeToString(h[:16]), nil
 }
 
-// fetchCatalogArtifact checks that repo:tag is compiled and reads its four
-// artifact files into a LoadModelRequest carrying hints.
+// fetchCatalogArtifact checks that repo:tag is compiled and reads its artifact
+// files (including optional verify.pt2) into a LoadModelRequest carrying hints.
 func (s *Server) fetchCatalogArtifact(ctx context.Context, model, revision, repo, tag string, hints map[string]string) (*pb.LoadModelRequest, error) {
 	exists, err := s.weightStore.ManifestExists(ctx, repo, tag)
 	if err != nil {
@@ -436,11 +436,19 @@ func (s *Server) fetchCatalogArtifact(ctx context.Context, model, revision, repo
 		}
 		files[f] = data
 	}
+	verifyGraph, err := s.weightStore.FetchFile(ctx, repo, tag, "verify.pt2")
+	if err != nil {
+		if !stderrors.Is(err, weightstore.ErrNotFound) {
+			return nil, status.Errorf(codes.Internal, "reading artifact %s:%s/verify.pt2: %v", repo, tag, err)
+		}
+		verifyGraph = nil
+	}
 	return &pb.LoadModelRequest{
 		ManifestJson: string(files["manifest.json"]),
 		BindingJson:  string(files["binding.json"]),
 		PrefillGraph: files["prefill.pt2"],
 		DecodeGraph:  files["decode.pt2"],
+		VerifyGraph:  verifyGraph,
 		Plan:         hints,
 	}, nil
 }

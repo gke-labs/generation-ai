@@ -128,6 +128,8 @@ def fill_run_record(
     decode_steps: int | None = None,
     drafted_by_position: Sequence[int] | None = None,
     accepted_by_position: Sequence[int] | None = None,
+    median_draft_ms: float | None = None,
+    median_verify_ms: float | None = None,
     checks: Mapping[str, bool] | None = None,
     per_card_peak_memory: Sequence[int] | None = None,
     per_class_device_times: Mapping[str, float] | None = None,
@@ -190,6 +192,12 @@ def fill_run_record(
         has_stats = True
     if accepted_by_position:
         stats.accepted_by_position.extend(int(c) for c in accepted_by_position)
+        has_stats = True
+    if median_draft_ms is not None:
+        stats.median_draft_ms = median_draft_ms
+        has_stats = True
+    if median_verify_ms is not None:
+        stats.median_verify_ms = median_verify_ms
         has_stats = True
 
     if checks:

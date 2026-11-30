@@ -1574,8 +1574,14 @@ type PlanExecutionStats struct {
 	DraftedByPosition []int64 `protobuf:"varint,10,rep,packed,name=drafted_by_position,json=draftedByPosition,proto3" json:"drafted_by_position,omitempty"`
 	// AcceptedByPosition is the count of draft tokens accepted by the verifier at each zero-based draft position across all decode steps of the recorded run.
 	AcceptedByPosition []int64 `protobuf:"varint,11,rep,packed,name=accepted_by_position,json=acceptedByPosition,proto3" json:"accepted_by_position,omitempty"`
-	unknownFields      protoimpl.UnknownFields
-	sizeCache          protoimpl.SizeCache
+	// MedianDraftMs is the median time spent proposing draft tokens per
+	// speculative step (unit: milliseconds). Unset when speculation did not run.
+	MedianDraftMs *float64 `protobuf:"fixed64,12,opt,name=median_draft_ms,json=medianDraftMs,proto3,oneof" json:"median_draft_ms,omitempty"`
+	// MedianVerifyMs is the median time spent running the target verify step per
+	// speculative step (unit: milliseconds). Unset when speculation did not run.
+	MedianVerifyMs *float64 `protobuf:"fixed64,13,opt,name=median_verify_ms,json=medianVerifyMs,proto3,oneof" json:"median_verify_ms,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *PlanExecutionStats) Reset() {
@@ -1683,6 +1689,20 @@ func (x *PlanExecutionStats) GetAcceptedByPosition() []int64 {
 		return x.AcceptedByPosition
 	}
 	return nil
+}
+
+func (x *PlanExecutionStats) GetMedianDraftMs() float64 {
+	if x != nil && x.MedianDraftMs != nil {
+		return *x.MedianDraftMs
+	}
+	return 0
+}
+
+func (x *PlanExecutionStats) GetMedianVerifyMs() float64 {
+	if x != nil && x.MedianVerifyMs != nil {
+		return *x.MedianVerifyMs
+	}
+	return 0
 }
 
 // GoldenPrompt describes one prompt and its expected greedy token sequence.
@@ -3994,7 +4014,7 @@ const file_proto_plan_v1alpha1_plan_proto_rawDesc = "" +
 	"\x04goal\x18\a \x01(\x0e2\x1c.vxpu.plan.v1alpha1.PlanGoalR\x04goal\x12\x1b\n" +
 	"\tplan_hash\x18\n" +
 	" \x01(\tR\bplanHash\x12E\n" +
-	"\vspeculation\x18\v \x01(\v2#.vxpu.plan.v1alpha1.SpeculationPlanR\vspeculation\"\xed\x06\n" +
+	"\vspeculation\x18\v \x01(\v2#.vxpu.plan.v1alpha1.SpeculationPlanR\vspeculation\"\xf2\a\n" +
 	"\x12PlanExecutionStats\x12 \n" +
 	"\tplan_hash\x18\x01 \x01(\tH\x00R\bplanHash\x88\x01\x01\x12/\n" +
 	"\x05knobs\x18\x02 \x01(\v2\x19.vxpu.plan.v1alpha1.KnobsR\x05knobs\x12)\n" +
@@ -4007,7 +4027,9 @@ const file_proto_plan_v1alpha1_plan_proto_rawDesc = "" +
 	"\fdecode_steps\x18\t \x01(\x03H\x04R\vdecodeSteps\x88\x01\x01\x12.\n" +
 	"\x13drafted_by_position\x18\n" +
 	" \x03(\x03R\x11draftedByPosition\x120\n" +
-	"\x14accepted_by_position\x18\v \x03(\x03R\x12acceptedByPosition\x1a9\n" +
+	"\x14accepted_by_position\x18\v \x03(\x03R\x12acceptedByPosition\x12+\n" +
+	"\x0fmedian_draft_ms\x18\f \x01(\x01H\x05R\rmedianDraftMs\x88\x01\x01\x12-\n" +
+	"\x10median_verify_ms\x18\r \x01(\x01H\x06R\x0emedianVerifyMs\x88\x01\x01\x1a9\n" +
 	"\vChecksEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\bR\x05value:\x028\x01\x1aF\n" +
@@ -4019,7 +4041,9 @@ const file_proto_plan_v1alpha1_plan_proto_rawDesc = "" +
 	"\x0f_median_step_msB\x19\n" +
 	"\x17_tokens_a_stream_a_stepB\x19\n" +
 	"\x17_accepted_drafts_a_stepB\x0f\n" +
-	"\r_decode_steps\"8\n" +
+	"\r_decode_stepsB\x12\n" +
+	"\x10_median_draft_msB\x13\n" +
+	"\x11_median_verify_ms\"8\n" +
 	"\fGoldenPrompt\x12\x10\n" +
 	"\x03ids\x18\x01 \x03(\x05R\x03ids\x12\x16\n" +
 	"\x06tokens\x18\x02 \x03(\x05R\x06tokens\"\xa4\x01\n" +

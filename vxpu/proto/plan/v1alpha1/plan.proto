@@ -386,6 +386,12 @@ message PlanExecutionStats {
   repeated int64 drafted_by_position = 10;
   // AcceptedByPosition is the count of draft tokens accepted by the verifier at each zero-based draft position across all decode steps of the recorded run.
   repeated int64 accepted_by_position = 11;
+  // MedianDraftMs is the median time spent proposing draft tokens per
+  // speculative step (unit: milliseconds). Unset when speculation did not run.
+  optional double median_draft_ms = 12;
+  // MedianVerifyMs is the median time spent running the target verify step per
+  // speculative step (unit: milliseconds). Unset when speculation did not run.
+  optional double median_verify_ms = 13;
 }
 
 // GoldenPrompt describes one prompt and its expected greedy token sequence.

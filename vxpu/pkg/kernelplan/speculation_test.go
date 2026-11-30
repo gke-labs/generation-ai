@@ -36,6 +36,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 type executorArtifact struct {
@@ -445,19 +446,31 @@ export_artifact(bad_model, bad_art, max_cache_len=64)
 		})
 	}
 
-	// Step 4: Load fixed-depth separate draft-model PlanFile and verify exact
-	// token identity, tokens_a_stream_a_step > 1, and KV rollback safety.
-	specPlan := &planpb.PlanFile{
-		ArtifactMd5: art.md5,
-		TreeCommit:  "test-commit",
-		Speculation: &planpb.SpeculationPlan{
-			Policy:        planpb.SpeculationPolicy_SPECULATION_POLICY_FIXED,
-			Depth:         3,
+	// Step 4: Emit separate draft-model PlanFile through PlanArtifact and verify
+	// exact token identity, tokens_a_stream_a_step > 1, median draft/verify
+	// timings, and KV rollback safety.
+	machineKind := "cpu:unknown"
+	if device == "cuda" {
+		machineKind = "gpu:nvidia l4"
+	}
+	specPlan, err := PlanArtifact(ctx, EmitOptions{
+		ManifestBytes: []byte(art.manifestJSON),
+		BindingBytes:  []byte(art.bindingJSON),
+		DecodeGraph:   art.decodeGraph,
+		TreeCommit:    "test-commit",
+		MachineKind:   machineKind,
+		Speculation: &SpeculationOptions{
 			DraftArtifact: draftArtDir,
 		},
+	})
+	if err != nil {
+		t.Fatalf("PlanArtifact(spec): %v", err)
 	}
-	if err := EnsurePlanIdentity(specPlan); err != nil {
-		t.Fatalf("EnsurePlanIdentity(spec): %v", err)
+	if specPlan.GetSpeculation().GetDepth() != 3 || specPlan.GetSpeculation().GetDraftArtifact() != draftArtDir {
+		t.Fatalf("planned speculation = %+v, want depth=3 draft_artifact=%q", specPlan.GetSpeculation(), draftArtDir)
+	}
+	if len(specPlan.Segments) != 0 {
+		t.Fatalf("speculative plan must omit segments, got %d", len(specPlan.Segments))
 	}
 	if specPlan.GetPlanHash() == undraftedPlan.GetPlanHash() {
 		t.Fatalf("speculative plan_hash matched undrafted plan_hash: %s", specPlan.GetPlanHash())
@@ -511,6 +524,36 @@ export_artifact(bad_model, bad_art, max_cache_len=64)
 	if specStepsA >= baseStepsA {
 		t.Fatalf("spec decode_steps = %d, want < undrafted decode_steps = %d", specStepsA, baseStepsA)
 	}
+	if specRec.GetStats().GetMedianDraftMs() <= 0 || specRec.GetStats().GetMedianVerifyMs() <= 0 {
+		t.Fatalf("expected positive median_draft_ms (%.3f) and median_verify_ms (%.3f)",
+			specRec.GetStats().GetMedianDraftMs(), specRec.GetStats().GetMedianVerifyMs())
+	}
+
+	// Step 5: Closed-loop planner depth selection from the executor's measured
+	// run record (Move D). Clone specRec with target-dominated step latencies
+	// while keeping the executor's raw drafted_by_position / accepted_by_position
+	// counts intact.
+	rePlanRec := proto.Clone(specRec).(*planpb.PlanFile)
+	rePlanRec.Stats.MedianDraftMs = proto.Float64(3.0)
+	rePlanRec.Stats.MedianVerifyMs = proto.Float64(13.0)
+	rePlanned, err := PlanArtifact(ctx, EmitOptions{
+		ManifestBytes: []byte(art.manifestJSON),
+		BindingBytes:  []byte(art.bindingJSON),
+		DecodeGraph:   art.decodeGraph,
+		TreeCommit:    "test-commit",
+		MachineKind:   machineKind,
+		Speculation: &SpeculationOptions{
+			DraftArtifact: draftArtDir,
+			RunRecord:     rePlanRec,
+		},
+	})
+	if err != nil {
+		t.Fatalf("PlanArtifact(closed-loop from run record): %v", err)
+	}
+	if rePlanned.GetSpeculation().GetDepth() <= 0 {
+		t.Fatalf("closed-loop planner disabled speculation despite drafted=%v accepted=%v",
+			specRec.GetStats().GetDraftedByPosition(), specRec.GetStats().GetAcceptedByPosition())
+	}
 
 	// Verify multi-turn prefix rewrite and independent session B produce identical tokens.
 	specFollowA, _ := executeGreedy(t, ctx, execClient, specSessA.GetSessionId(), followPromptA, 8)
@@ -527,7 +570,7 @@ export_artifact(bad_model, bad_art, max_cache_len=64)
 	}
 
 	t.Logf("%s", fmt.Sprintf(
-		"device=%s exact_match=true generated=%d undrafted_steps=%d spec_steps=%d tokens_a_stream_a_step=%.3f accepted_drafts_a_step=%.3f",
-		device, len(specTokensA), baseStepsA, specStepsA, toksPerStep, acceptedPerStep,
+		"device=%s exact_match=true generated=%d undrafted_steps=%d spec_steps=%d tokens_a_stream_a_step=%.3f accepted_drafts_a_step=%.3f chosen_depth=%d",
+		device, len(specTokensA), baseStepsA, specStepsA, toksPerStep, acceptedPerStep, rePlanned.GetSpeculation().GetDepth(),
 	))
 }
