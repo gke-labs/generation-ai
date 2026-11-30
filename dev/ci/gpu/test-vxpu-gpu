@@ -385,16 +385,16 @@ if ! grep -F -q -e "--- PASS: TestMultiShardInt4PlanAndExecute" /tmp/multishard_
 fi
 rm -f /tmp/multishard_int4_gpu_test.out
 
-# Run fixed-depth speculative decoding exactness check on the runner's GPU card.
+# Run Go-driven fixed-depth speculative decoding exactness check through the executor on the runner's GPU card.
 # In this job a skip or failure is fatal.
-if ! python -u -m unittest -v vxpu.speculation_test.SpeculationEngineCUDATest > /tmp/speculation_gpu_test.out 2>&1; then
+if ! (cd "${REPO_ROOT}/vxpu" && go test -v -count=1 -run "^TestSpeculationExactnessThroughExecutor$" ./pkg/kernelplan) > /tmp/speculation_gpu_test.out 2>&1; then
   cat /tmp/speculation_gpu_test.out
-  echo "Error: SpeculationEngineCUDATest on GPU did not pass" >&2
+  echo "Error: TestSpeculationExactnessThroughExecutor on GPU did not pass" >&2
   exit 1
 fi
 cat /tmp/speculation_gpu_test.out
-if grep -q "skipped" /tmp/speculation_gpu_test.out || ! grep -q "OK" /tmp/speculation_gpu_test.out; then
-  echo "Error: SpeculationEngineCUDATest on GPU skipped or did not pass" >&2
+if ! grep -F -q -e "--- PASS: TestSpeculationExactnessThroughExecutor" /tmp/speculation_gpu_test.out; then
+  echo "Error: TestSpeculationExactnessThroughExecutor on GPU skipped or did not pass" >&2
   exit 1
 fi
 rm -f /tmp/speculation_gpu_test.out

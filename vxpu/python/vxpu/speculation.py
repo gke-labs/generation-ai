@@ -104,6 +104,7 @@ class DrafterAdapter(Protocol):
         manifest: Mapping[str, object] | None = None,
         draft_artifact: str = "",
         has_verify_graph: bool = False,
+        has_draft_graph: bool = False,
     ) -> DrafterSpec | None: ...
 
     def load_draft_runtime(
@@ -465,6 +466,7 @@ def resolve_speculation(
     manifest: Mapping[str, object] | None = None,
     *,
     has_verify_graph: bool = False,
+    has_draft_graph: bool = False,
 ) -> FixedSpeculation | None:
     """Validates PlanFile.speculation against artifact facts and returns execution config."""
     depth = validate_plan(plan_file)
@@ -487,6 +489,7 @@ def resolve_speculation(
         manifest=manifest,
         draft_artifact=draft_artifact,
         has_verify_graph=has_verify_graph,
+        has_draft_graph=has_draft_graph,
     )
     if spec is None:
         raise ValueError(
@@ -625,11 +628,11 @@ def _accept_verified(
                 logits_sink(logits_start_pos + j, verify_logits[0, j])
             chosen = target_ids[j]
             if j < accepted:
-                accepted_drafts.append(chosen)
-                if (eos_ids is not None and chosen in eos_ids) or len(
-                    accepted_drafts
-                ) >= max_emit:
+                if (eos_ids is not None and chosen in eos_ids) or (
+                    len(accepted_drafts) + 1 >= max_emit
+                ):
                     return accepted_drafts, chosen
+                accepted_drafts.append(chosen)
             else:
                 return accepted_drafts, chosen
 
@@ -641,12 +644,12 @@ def _accept_verified(
         chosen = sampler.pick(verify_logits[0, j], history)
         if chosen != draft_ids[j]:
             return accepted_drafts, chosen
+        if (eos_ids is not None and chosen in eos_ids) or (
+            len(accepted_drafts) + 1 >= max_emit
+        ):
+            return accepted_drafts, chosen
         accepted_drafts.append(chosen)
         history.append(chosen)
-        if (eos_ids is not None and chosen in eos_ids) or len(
-            accepted_drafts
-        ) >= max_emit:
-            return accepted_drafts, chosen
 
     if logits_sink is not None:
         logits_sink(logits_start_pos + depth, verify_logits[0, depth])

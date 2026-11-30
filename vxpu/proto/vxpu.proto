@@ -153,6 +153,8 @@ message LoadModelRequest {
   // VerifyGraph carries the target artifact's optional multi-row verify.pt2
   // program bytes when the plan enables speculative decoding.
   bytes verify_graph = 8;
+  // DraftGraph is the optional exported drafter program (draft.pt2) for speculative decoding.
+  bytes draft_graph = 9;
 }
 
 message LoadModelResponse {
@@ -306,6 +308,8 @@ message ExecuteRequest {
   // ExecuteResponse.telemetry_json on the final message). For tuning
   // execution plans; nothing is recorded with TELEMETRY_NONE.
   Telemetry telemetry = 2;
+  // RecordRun asks the executor to fill and return the execution run record on the final done response.
+  bool record_run = 3;
 }
 
 // ExecuteResponse streams newly generated ids as they are produced by
@@ -316,6 +320,8 @@ message ExecuteResponse {
   // On the final message when the request set telemetry: the executor's
   // execution telemetry as JSON (format "vxpu-telemetry/1").
   string telemetry_json = 2;
+  // RunRecord is the execution run record returned on the final done response when record_run was true.
+  vxpu.plan.v1alpha1.PlanFile run_record = 3;
 }
 
 message GetModelStatsRequest {

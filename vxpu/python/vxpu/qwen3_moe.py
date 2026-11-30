@@ -939,8 +939,10 @@ class Qwen3MoeDrafterAdapter:
         manifest: Mapping[str, object] | None = None,
         draft_artifact: str = "",
         has_verify_graph: bool = False,
+        has_draft_graph: bool = False,
     ) -> DrafterSpec | None:
         """Validates target verify.pt2 and separate draft_artifact compatibility."""
+        del has_draft_graph
         if not draft_artifact:
             raise ValueError(
                 "qwen3_moe has no embedded drafter; specify PlanFile.speculation.draft_artifact"

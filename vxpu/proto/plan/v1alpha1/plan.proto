@@ -369,8 +369,10 @@ message PlanExecutionStats {
   // Median step latency in milliseconds (unit: milliseconds).
   optional double median_step_ms = 3;
   // Generated tokens per stream per step (unit: tokens per stream per step).
+  // Derived in Go from decode_steps and accepted_by_position when raw counts are reported.
   optional double tokens_a_stream_a_step = 4;
   // Number of accepted draft tokens per step (unit: tokens per step).
+  // Derived in Go from decode_steps and accepted_by_position when raw counts are reported.
   optional double accepted_drafts_a_step = 5;
   // Verification checks executed and their pass/fail results.
   map<string, bool> checks = 6;
@@ -378,6 +380,12 @@ message PlanExecutionStats {
   repeated int64 per_card_peak_memory = 7;
   // Median device time in milliseconds per stamp class over the steps of the recorded call, at most the last eight, when the in-graph stamps are on: the name of the vxpu op a dense segment calls, or the node kind of a host node.
   map<string, double> per_class_device_times = 8;
+  // DecodeSteps is the total count of decode steps executed during the recorded run.
+  optional int64 decode_steps = 9;
+  // DraftedByPosition is the count of draft tokens proposed at each zero-based draft position across all decode steps of the recorded run.
+  repeated int64 drafted_by_position = 10;
+  // AcceptedByPosition is the count of draft tokens accepted by the verifier at each zero-based draft position across all decode steps of the recorded run.
+  repeated int64 accepted_by_position = 11;
 }
 
 // GoldenPrompt describes one prompt and its expected greedy token sequence.

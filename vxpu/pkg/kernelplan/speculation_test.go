@@ -321,8 +321,12 @@ export_artifact(model_dir, target_art, max_cache_len=64, step_tokens=4)
 	if err != nil {
 		t.Fatalf("ReadPlan(undrafted): %v", err)
 	}
-	if got := undraftedRec.GetStats().GetTokensAStreamAStep(); got != 1.0 {
-		t.Fatalf("undrafted tokens_a_stream_a_step = %.3f, want 1.0", got)
+	undraftedMetrics, err := DeriveSpeculationMetrics(undraftedRec.GetStats())
+	if err != nil {
+		t.Fatalf("DeriveSpeculationMetrics(undrafted): %v", err)
+	}
+	if undraftedMetrics.TokensAStreamAStep != 1.0 {
+		t.Fatalf("undrafted tokens_a_stream_a_step = %.3f, want 1.0", undraftedMetrics.TokensAStreamAStep)
 	}
 
 	// Follow-up turn on session A and independent session B for multi-turn/rollback checks.
@@ -492,8 +496,12 @@ export_artifact(bad_model, bad_art, max_cache_len=64)
 	if specRec.GetSpeculation().GetDraftArtifact() != draftArtDir || specRec.GetSpeculation().GetDepth() != 3 {
 		t.Fatalf("run record speculation = %+v, want depth=3 draft_artifact=%q", specRec.GetSpeculation(), draftArtDir)
 	}
-	toksPerStep := specRec.GetStats().GetTokensAStreamAStep()
-	acceptedPerStep := specRec.GetStats().GetAcceptedDraftsAStep()
+	specMetrics, err := VerifySpeculativeRun(baseTokensA, specTokensA, specRec)
+	if err != nil {
+		t.Fatalf("VerifySpeculativeRun(spec): %v", err)
+	}
+	toksPerStep := specMetrics.TokensAStreamAStep
+	acceptedPerStep := specMetrics.AcceptedDraftsAStep
 	if toksPerStep <= 1.0 {
 		t.Fatalf("tokens_a_stream_a_step = %.3f, want > 1.0 (spec_steps=%d, undrafted_steps=%d)", toksPerStep, specStepsA, baseStepsA)
 	}

@@ -17,7 +17,6 @@
 
 import importlib.util
 import os
-import shutil
 import tempfile
 import unittest
 from typing import Any, cast
@@ -75,65 +74,6 @@ def _generate_with_stats(
         else:
             tokens.extend(cast(list[int], chunk["token_ids"]))
     return tokens, done_chunk
-
-
-def _build_consistent_drafter_artifact(
-    base_model_dir: str,
-    out_model_dir: str,
-    out_art_dir: str,
-    trajectory: list[int],
-    max_cache_len: int,
-) -> None:
-    """Clones a tiny DeepSeek checkpoint and tunes only the drafter markov head.
-
-    The backbone weights remain byte-identical so the target model generates the
-    exact same sequence, while the drafter's markov head predicts selected
-    transitions along `trajectory` to exercise full, partial, and zero-draft
-    acceptance in a single run.
-    """
-    import safetensors.torch
-    import torch
-
-    from . import export as export_mod
-
-    shutil.copytree(base_model_dir, out_model_dir)
-    st_path = os.path.join(out_model_dir, "model.safetensors")
-    load_file_fn: Any = getattr(safetensors.torch, "load_file")
-    save_file_fn: Any = getattr(safetensors.torch, "save_file")
-    weights = cast(dict[str, torch.Tensor], load_file_fn(st_path))
-
-    embed_key = "mtp.1.markov_head.embed.weight"
-    head_key = "mtp.1.markov_head.head.weight"
-    embed_w = torch.zeros_like(weights[embed_key])
-    head_w = torch.zeros_like(weights[head_key])
-    rank = int(embed_w.shape[1])
-
-    # Teach transitions covering full accept (0->1->2->3), partial accept
-    # (4->5->6 and 7->8), while leaving 3->4, 6->7, 8->9, 9->10 unmapped.
-    planned_indices = [0, 1, 2, 4, 5, 7]
-    mapped: dict[int, int] = {}
-    slot = 0
-    for idx in planned_indices:
-        if idx + 1 >= len(trajectory) or slot >= rank:
-            break
-        src = trajectory[idx]
-        dst = trajectory[idx + 1]
-        if src in mapped:
-            continue
-        mapped[src] = dst
-        embed_w[src, slot] = 10.0
-        head_w[dst, slot] = 10.0
-        slot += 1
-
-    weights[embed_key] = embed_w
-    weights[head_key] = head_w
-    save_file_fn(weights, st_path)
-    _ = export_mod.export_artifact(
-        out_model_dir,
-        out_art_dir,
-        max_cache_len=max_cache_len,
-        draft=True,
-    )
 
 
 @unittest.skipUnless(_HAS_TORCH, "torch is not installed")
@@ -309,7 +249,6 @@ class SpeculationValidationTest(unittest.TestCase):
             speculation.check_plan_compatibility(_fixed_plan(2), with_remote_ranges)
 
     def test_server_load_model_refuses_speculation_synchronously_without_eviction(self) -> None:
-        import hashlib
         import json
         import grpc
         from . import server as server_mod, vxpu_pb2
@@ -477,21 +416,16 @@ class SpeculationValidationTest(unittest.TestCase):
                     self.assertEqual(servicer.digest, "resident-digest")
                     self.assertIsNone(servicer.loading)
 
-            # Even when draft.pt2 and verify.pt2 exist on disk, depth > draft.block
-            # must be refused synchronously before evicting the resident engine.
-            art_digest = hashlib.sha256(
-                b"{}" + deepseek_binding.encode() + b"p" + b"d"
-            ).hexdigest()
-            art_dir = os.path.join(td, art_digest[:16])
-            os.makedirs(art_dir, exist_ok=True)
-            open(os.path.join(art_dir, "draft.pt2"), "wb").close()
-            open(os.path.join(art_dir, "verify.pt2"), "wb").close()
+            # Even when draft_graph and verify_graph are provided in LoadModelRequest,
+            # depth > draft.block must be refused synchronously before evicting the resident engine.
             ctx = _FakeContext()
             req = vxpu_pb2.LoadModelRequest(
                 manifest_json="{}",
                 binding_json=deepseek_binding,
                 prefill_graph=b"p",
                 decode_graph=b"d",
+                draft_graph=b"dr",
+                verify_graph=b"vr",
                 plan={},
                 plan_file=_fixed_plan(4),
             )
@@ -599,7 +533,6 @@ class SpeculationEngineCPUTest(unittest.TestCase):
     _model_dir: str = ""
     _drafter_art_dir: str = ""
     _nodraft_art_dir: str = ""
-    _consistent_art_dir: str = ""
     _base_eng: Any = None
     _baseline_tokens: list[int] = []
     _baseline_logits: dict[int, Any] = {}
@@ -617,8 +550,6 @@ class SpeculationEngineCPUTest(unittest.TestCase):
             )
             cls._drafter_art_dir = os.path.join(cls._td.name, "art_drafter")
             cls._nodraft_art_dir = os.path.join(cls._td.name, "art_nodraft")
-            cls._consistent_art_dir = os.path.join(cls._td.name, "art_consistent")
-            consistent_model_dir = os.path.join(cls._td.name, "model_consistent")
 
             _ = export_mod.export_artifact(
                 cls._model_dir, cls._drafter_art_dir, max_cache_len=64, draft=True
@@ -642,14 +573,6 @@ class SpeculationEngineCPUTest(unittest.TestCase):
                 cls._baseline_prompt,
                 max_new_tokens=12,
                 logits_sink=record_base,
-            )
-
-            _build_consistent_drafter_artifact(
-                cls._model_dir,
-                consistent_model_dir,
-                cls._consistent_art_dir,
-                cls._baseline_tokens,
-                max_cache_len=64,
             )
         except BaseException:
             cls._td.cleanup()
@@ -761,149 +684,6 @@ class SpeculationEngineCPUTest(unittest.TestCase):
             )
             self.assertEqual(
                 near_end_t, base_near_end, f"depth={depth} near-cache-end mismatch"
-            )
-
-    def test_consistent_drafter_yields_more_than_one_token_per_step_identically(self) -> None:
-        from . import engine as engine_mod, physplan
-
-        undrafted = engine_mod.Engine(self._consistent_art_dir, device="cpu")
-        with tempfile.TemporaryDirectory(prefix="vxpu-spec-rec-") as rec_dir:
-            undrafted_rec_path = os.path.join(rec_dir, "undrafted.pb")
-            spec_rec_path = os.path.join(rec_dir, "spec.pb")
-            undrafted.run_record_file = undrafted_rec_path
-            undrafted_tokens, _ = _generate_with_stats(
-                undrafted,
-                undrafted.new_session(),
-                self._baseline_prompt,
-                max_new_tokens=12,
-            )
-            # Backbone weights are unchanged from the base fixture.
-            self.assertEqual(undrafted_tokens, self._baseline_tokens)
-            undrafted_rec = physplan.read_plan_file(undrafted_rec_path)
-            self.assertAlmostEqual(undrafted_rec.stats.tokens_a_stream_a_step, 1.0)
-            self.assertFalse(undrafted_rec.stats.HasField("accepted_drafts_a_step"))
-
-            spec_eng = engine_mod.Engine(
-                self._consistent_art_dir, device="cpu", plan=_fixed_plan(3)
-            )
-            spec_eng.run_record_file = spec_rec_path
-            spec_tokens, stats = _generate_with_stats(
-                spec_eng,
-                spec_eng.new_session(),
-                self._baseline_prompt,
-                max_new_tokens=12,
-            )
-            self.assertEqual(spec_tokens, undrafted_tokens)
-
-            decode_steps = int(stats["decode_steps"])
-            self.assertGreater(decode_steps, 0)
-            # Token 0 comes from prefill; the remaining tokens come from decode_steps.
-            avg_tokens_per_step = (len(spec_tokens) - 1) / decode_steps
-            expected_accepted_per_step = (
-                len(spec_tokens) - 1 - decode_steps
-            ) / decode_steps
-            self.assertGreater(
-                avg_tokens_per_step,
-                1.0,
-                f"expected average tokens/step > 1.0, got {avg_tokens_per_step:.2f} "
-                f"(generated={len(spec_tokens)}, decode_steps={decode_steps})",
-            )
-
-            spec_rec = physplan.read_plan_file(spec_rec_path)
-            self.assertTrue(spec_rec.stats.HasField("median_step_ms"))
-            self.assertTrue(spec_rec.stats.HasField("tokens_a_stream_a_step"))
-            self.assertTrue(spec_rec.stats.HasField("accepted_drafts_a_step"))
-            self.assertAlmostEqual(
-                spec_rec.stats.tokens_a_stream_a_step, avg_tokens_per_step
-            )
-            self.assertAlmostEqual(
-                spec_rec.stats.accepted_drafts_a_step, expected_accepted_per_step
-            )
-            undrafted.run_record_file = None
-            spec_eng.run_record_file = None
-
-        # Stopping on EOS mid-accepted-prefix matches undrafted decode.
-        eos_target = undrafted_tokens[2]
-        eos_undrafted, eos_u_stats = _generate_with_stats(
-            undrafted,
-            undrafted.new_session(),
-            self._baseline_prompt,
-            max_new_tokens=12,
-            extra_eos_ids=[eos_target],
-        )
-        eos_spec, eos_s_stats = _generate_with_stats(
-            spec_eng,
-            spec_eng.new_session(),
-            self._baseline_prompt,
-            max_new_tokens=12,
-            extra_eos_ids=[eos_target],
-        )
-        self.assertEqual(eos_spec, eos_undrafted)
-        self.assertEqual(eos_s_stats["finish_reason"], eos_u_stats["finish_reason"])
-
-        # Stopping on max_new_tokens mid-accepted-prefix matches undrafted decode.
-        short_spec, _ = _generate_with_stats(
-            spec_eng, spec_eng.new_session(), self._baseline_prompt, max_new_tokens=3
-        )
-        self.assertEqual(short_spec, undrafted_tokens[:3])
-
-
-@unittest.skipUnless(_HAS_TORCH, "torch is not installed")
-class SpeculationEngineCUDATest(unittest.TestCase):
-    """CUDA verification of fixed-depth speculative decoding on tiny DeepSeek."""
-
-    def test_fixed_depth_cuda_matches_undrafted_with_acceptance(self) -> None:
-        import torch
-        from . import engine as engine_mod, export as export_mod
-
-        if not torch.cuda.is_available():
-            self.skipTest("CUDA is not available")
-
-        prompt = [5, 12, 19, 26]
-        with tempfile.TemporaryDirectory(prefix="vxpu-spec-cuda-") as td:
-            model_dir = _write_tiny_model(os.path.join(td, "model"), drafter=True)
-            consistent_model_dir = os.path.join(td, "model_consistent")
-            art_dir = os.path.join(td, "art")
-            consistent_art_dir = os.path.join(td, "art_consistent")
-
-            _ = export_mod.export_artifact(
-                model_dir, art_dir, max_cache_len=64, draft=True
-            )
-
-            base_eng = engine_mod.Engine(art_dir, device="cuda")
-            base_tokens, _ = _generate_with_stats(
-                base_eng, base_eng.new_session(), prompt, max_new_tokens=12
-            )
-
-            _build_consistent_drafter_artifact(
-                model_dir,
-                consistent_model_dir,
-                consistent_art_dir,
-                base_tokens,
-                max_cache_len=64,
-            )
-
-            undrafted = engine_mod.Engine(consistent_art_dir, device="cuda")
-            u_tokens, _ = _generate_with_stats(
-                undrafted, undrafted.new_session(), prompt, max_new_tokens=12
-            )
-            spec_eng = engine_mod.Engine(
-                consistent_art_dir, device="cuda", plan=_fixed_plan(3)
-            )
-            s_tokens, stats = _generate_with_stats(
-                spec_eng, spec_eng.new_session(), prompt, max_new_tokens=12
-            )
-
-            self.assertEqual(s_tokens, u_tokens)
-            decode_steps = int(stats["decode_steps"])
-            self.assertGreater(decode_steps, 0)
-            avg_tokens_per_step = (len(s_tokens) - 1) / decode_steps
-            self.assertGreater(avg_tokens_per_step, 1.0)
-            print(
-                f"CUDA fixed-depth speculation (depth=3): tokens={s_tokens}, "
-                f"generated={len(s_tokens)}, decode_steps={decode_steps}, "
-                f"avg_tokens_per_step={avg_tokens_per_step:.2f}",
-                flush=True,
             )
 
 

@@ -166,7 +166,8 @@ class ExecutorServicer(vxpu_pb2_grpc.ExecutorServicer):
                 + request.binding_json.encode()
                 + request.prefill_graph
                 + request.decode_graph
-                + request.verify_graph).hexdigest()
+                + request.verify_graph
+                + request.draft_graph).hexdigest()
             artifact_dir = os.path.join(self.work_dir, artifact_digest[:16])
             try:  # a plan this executor refuses fails the call, not the load behind it
                 merged_given = dict(plan_given)
@@ -212,6 +213,7 @@ class ExecutorServicer(vxpu_pb2_grpc.ExecutorServicer):
                         binding,
                         manifest=manifest_doc,
                         has_verify_graph=bool(request.verify_graph),
+                        has_draft_graph=bool(request.draft_graph),
                     )
             except ValueError as e:  # ConfigError, and the plain ValueErrors of a switch's or plan's own checks
                 context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
@@ -254,6 +256,8 @@ class ExecutorServicer(vxpu_pb2_grpc.ExecutorServicer):
                 ]
                 if request.verify_graph:
                     artifact_files.append(("verify.pt2", request.verify_graph))
+                if request.draft_graph:
+                    artifact_files.append(("draft.pt2", request.draft_graph))
                 for name, data in artifact_files:
                     with open(os.path.join(artifact_dir, name), "wb") as f:
                         f.write(data)
@@ -575,7 +579,8 @@ class ExecutorServicer(vxpu_pb2_grpc.ExecutorServicer):
                     req.session_id, list(req.input_ids),
                     max_new_tokens, params, list(req.eos_token_id),
                     telemetry=request.telemetry,
-                    ignore_eos=ignore_eos):
+                    ignore_eos=ignore_eos,
+                    record_run=request.record_run):
                 if not context.is_active():
                     return
                 self._touch()  # a long stream is not idle
@@ -588,10 +593,13 @@ class ExecutorServicer(vxpu_pb2_grpc.ExecutorServicer):
                         generated=chunk["generated"],
                         prefill_ms=float(chunk["prefill_ms"]),
                         ms_per_token=float(chunk["ms_per_token"]))
-                    yield vxpu_pb2.ExecuteResponse(
+                    exec_resp = vxpu_pb2.ExecuteResponse(
                         response=gen_resp,
                         telemetry_json=(json.dumps(chunk["telemetry"])
                                         if chunk.get("telemetry") else ""))
+                    if chunk.get("run_record") is not None:
+                        exec_resp.run_record.CopyFrom(chunk["run_record"])
+                    yield exec_resp
                 else:
                     gen_resp = vxpu_pb2.GenerateResponse(
                         token_ids=chunk["token_ids"])
@@ -612,6 +620,11 @@ def main() -> None:
         default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--keep-alive", type=int, default=3600,
                         help="seconds to keep an idle model loaded")
+    parser.add_argument(
+        "--work-dir",
+        default="/tmp/vxpu",
+        help="directory where received artifacts are staged",
+    )
     parser.add_argument(
         "--tls-dir",
         default="",
@@ -644,7 +657,8 @@ def main() -> None:
     )
     vxpu_pb2_grpc.add_ExecutorServicer_to_server(
         ExecutorServicer(device=args.device,
-                         keep_alive_s=args.keep_alive), server)
+                         keep_alive_s=args.keep_alive,
+                         work_dir=args.work_dir), server)
     bind_addr = f"{args.host}:{args.port}"
     port = mtls.bind_port(server, bind_addr, server_mtls)
     if port == 0:

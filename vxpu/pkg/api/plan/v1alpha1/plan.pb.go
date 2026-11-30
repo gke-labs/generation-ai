@@ -1557,8 +1557,10 @@ type PlanExecutionStats struct {
 	// Median step latency in milliseconds (unit: milliseconds).
 	MedianStepMs *float64 `protobuf:"fixed64,3,opt,name=median_step_ms,json=medianStepMs,proto3,oneof" json:"median_step_ms,omitempty"`
 	// Generated tokens per stream per step (unit: tokens per stream per step).
+	// Derived in Go from decode_steps and accepted_by_position when raw counts are reported.
 	TokensAStreamAStep *float64 `protobuf:"fixed64,4,opt,name=tokens_a_stream_a_step,json=tokensAStreamAStep,proto3,oneof" json:"tokens_a_stream_a_step,omitempty"`
 	// Number of accepted draft tokens per step (unit: tokens per step).
+	// Derived in Go from decode_steps and accepted_by_position when raw counts are reported.
 	AcceptedDraftsAStep *float64 `protobuf:"fixed64,5,opt,name=accepted_drafts_a_step,json=acceptedDraftsAStep,proto3,oneof" json:"accepted_drafts_a_step,omitempty"`
 	// Verification checks executed and their pass/fail results.
 	Checks map[string]bool `protobuf:"bytes,6,rep,name=checks,proto3" json:"checks,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"varint,2,opt,name=value"`
@@ -1566,8 +1568,14 @@ type PlanExecutionStats struct {
 	PerCardPeakMemory []int64 `protobuf:"varint,7,rep,packed,name=per_card_peak_memory,json=perCardPeakMemory,proto3" json:"per_card_peak_memory,omitempty"`
 	// Median device time in milliseconds per stamp class over the steps of the recorded call, at most the last eight, when the in-graph stamps are on: the name of the vxpu op a dense segment calls, or the node kind of a host node.
 	PerClassDeviceTimes map[string]float64 `protobuf:"bytes,8,rep,name=per_class_device_times,json=perClassDeviceTimes,proto3" json:"per_class_device_times,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"fixed64,2,opt,name=value"`
-	unknownFields       protoimpl.UnknownFields
-	sizeCache           protoimpl.SizeCache
+	// DecodeSteps is the total count of decode steps executed during the recorded run.
+	DecodeSteps *int64 `protobuf:"varint,9,opt,name=decode_steps,json=decodeSteps,proto3,oneof" json:"decode_steps,omitempty"`
+	// DraftedByPosition is the count of draft tokens proposed at each zero-based draft position across all decode steps of the recorded run.
+	DraftedByPosition []int64 `protobuf:"varint,10,rep,packed,name=drafted_by_position,json=draftedByPosition,proto3" json:"drafted_by_position,omitempty"`
+	// AcceptedByPosition is the count of draft tokens accepted by the verifier at each zero-based draft position across all decode steps of the recorded run.
+	AcceptedByPosition []int64 `protobuf:"varint,11,rep,packed,name=accepted_by_position,json=acceptedByPosition,proto3" json:"accepted_by_position,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *PlanExecutionStats) Reset() {
@@ -1652,6 +1660,27 @@ func (x *PlanExecutionStats) GetPerCardPeakMemory() []int64 {
 func (x *PlanExecutionStats) GetPerClassDeviceTimes() map[string]float64 {
 	if x != nil {
 		return x.PerClassDeviceTimes
+	}
+	return nil
+}
+
+func (x *PlanExecutionStats) GetDecodeSteps() int64 {
+	if x != nil && x.DecodeSteps != nil {
+		return *x.DecodeSteps
+	}
+	return 0
+}
+
+func (x *PlanExecutionStats) GetDraftedByPosition() []int64 {
+	if x != nil {
+		return x.DraftedByPosition
+	}
+	return nil
+}
+
+func (x *PlanExecutionStats) GetAcceptedByPosition() []int64 {
+	if x != nil {
+		return x.AcceptedByPosition
 	}
 	return nil
 }
@@ -3965,7 +3994,7 @@ const file_proto_plan_v1alpha1_plan_proto_rawDesc = "" +
 	"\x04goal\x18\a \x01(\x0e2\x1c.vxpu.plan.v1alpha1.PlanGoalR\x04goal\x12\x1b\n" +
 	"\tplan_hash\x18\n" +
 	" \x01(\tR\bplanHash\x12E\n" +
-	"\vspeculation\x18\v \x01(\v2#.vxpu.plan.v1alpha1.SpeculationPlanR\vspeculation\"\xd2\x05\n" +
+	"\vspeculation\x18\v \x01(\v2#.vxpu.plan.v1alpha1.SpeculationPlanR\vspeculation\"\xed\x06\n" +
 	"\x12PlanExecutionStats\x12 \n" +
 	"\tplan_hash\x18\x01 \x01(\tH\x00R\bplanHash\x88\x01\x01\x12/\n" +
 	"\x05knobs\x18\x02 \x01(\v2\x19.vxpu.plan.v1alpha1.KnobsR\x05knobs\x12)\n" +
@@ -3974,7 +4003,11 @@ const file_proto_plan_v1alpha1_plan_proto_rawDesc = "" +
 	"\x16accepted_drafts_a_step\x18\x05 \x01(\x01H\x03R\x13acceptedDraftsAStep\x88\x01\x01\x12J\n" +
 	"\x06checks\x18\x06 \x03(\v22.vxpu.plan.v1alpha1.PlanExecutionStats.ChecksEntryR\x06checks\x12/\n" +
 	"\x14per_card_peak_memory\x18\a \x03(\x03R\x11perCardPeakMemory\x12t\n" +
-	"\x16per_class_device_times\x18\b \x03(\v2?.vxpu.plan.v1alpha1.PlanExecutionStats.PerClassDeviceTimesEntryR\x13perClassDeviceTimes\x1a9\n" +
+	"\x16per_class_device_times\x18\b \x03(\v2?.vxpu.plan.v1alpha1.PlanExecutionStats.PerClassDeviceTimesEntryR\x13perClassDeviceTimes\x12&\n" +
+	"\fdecode_steps\x18\t \x01(\x03H\x04R\vdecodeSteps\x88\x01\x01\x12.\n" +
+	"\x13drafted_by_position\x18\n" +
+	" \x03(\x03R\x11draftedByPosition\x120\n" +
+	"\x14accepted_by_position\x18\v \x03(\x03R\x12acceptedByPosition\x1a9\n" +
 	"\vChecksEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\bR\x05value:\x028\x01\x1aF\n" +
@@ -3985,7 +4018,8 @@ const file_proto_plan_v1alpha1_plan_proto_rawDesc = "" +
 	"_plan_hashB\x11\n" +
 	"\x0f_median_step_msB\x19\n" +
 	"\x17_tokens_a_stream_a_stepB\x19\n" +
-	"\x17_accepted_drafts_a_step\"8\n" +
+	"\x17_accepted_drafts_a_stepB\x0f\n" +
+	"\r_decode_steps\"8\n" +
 	"\fGoldenPrompt\x12\x10\n" +
 	"\x03ids\x18\x01 \x03(\x05R\x03ids\x12\x16\n" +
 	"\x06tokens\x18\x02 \x03(\x05R\x06tokens\"\xa4\x01\n" +
