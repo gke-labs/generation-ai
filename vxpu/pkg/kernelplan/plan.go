@@ -838,6 +838,8 @@ type EmitOptions struct {
 	Table *planpb.KernelTable
 	// Store is the optional package store queried for recorded body compile outcomes.
 	Store PackageStore
+	// Speculation configures planner-chosen speculative decoding when non-nil.
+	Speculation *SpeculationOptions
 }
 
 // PlanArtifact builds a physical execution plan for an artifact on the target
@@ -862,72 +864,84 @@ func PlanArtifact(ctx context.Context, opts EmitOptions) (*planpb.PlanFile, erro
 	}
 	plan.Goal = opts.Goal
 
-	if len(opts.DecodeGraph) > 0 {
-		segments, err := ReadSegmentsFromBytes(opts.DecodeGraph, opts.ManifestBytes, opts.BindingBytes)
+	if opts.Speculation != nil {
+		specPlan, err := planSpeculation(opts.ManifestBytes, opts.BindingBytes, opts.Speculation)
 		if err != nil {
-			return nil, fmt.Errorf("read segments: %w", err)
+			return nil, fmt.Errorf("plan speculation: %w", err)
 		}
-		var callSites []*planpb.CallSite
-		for _, seg := range segments {
-			if seg != nil {
-				callSites = append(callSites, seg.CallSites...)
-			}
-		}
-		hasCustomOps := len(callSites) > 0
-		for _, seg := range segments {
-			if seg != nil {
-				seg.Run = decideSegmentRunForDevice(seg, hasCustomOps, device, opts.Goal)
-			}
-		}
-		if len(opts.RowCounts) > 0 {
-			rowCounts32 := toInt32Slice(opts.RowCounts)
-			for _, cs := range callSites {
-				cs.Rows = rowCounts32[0]
-				cs.RowCounts = rowCounts32
-			}
-		}
-		cat := opts.Catalog
-		if cat == nil {
-			cat, err = DefaultKernelCatalog()
-			if err != nil {
-				return nil, fmt.Errorf("default kernel catalog: %w", err)
-			}
-		}
-		sites, err := PlanSites(ctx, callSites, cat, opts.Table, device, PlanOptions{
-			Store:           opts.Store,
-			MachineKind:     opts.MachineKind,
-			SoftwareVersion: opts.TreeCommit,
-		})
-		if err != nil {
-			return nil, fmt.Errorf("plan call sites: %w", err)
-		}
-		plan.Sites = append(plan.Sites, sites...)
-		plan.Segments = segments
-		if opts.Table != nil && opts.Table.Knobs != nil {
-			plan.Knobs = opts.Table.Knobs
-		}
+		plan.Speculation = specPlan
+	}
 
-		// Compute package keys through RequiredPackages so PlanArtifact and
-		// RequiredPackages agree by construction.
-		pkgs, err := RequiredPackages(plan, plan.Segments, opts.MachineKind)
-		if err != nil {
-			return nil, fmt.Errorf("compute package keys: %w", err)
-		}
-		pkgKeys := make(map[string]string, len(pkgs))
-		for _, pkg := range pkgs {
-			pkgKeys[pkg.Name] = pkg.Key
-		}
-		for _, seg := range plan.Segments {
-			if seg != nil {
-				seg.PackageKey = pkgKeys[seg.Name]
+	// Speculative plans execute verify.pt2 rather than segmented decode.pt2, so
+	// PlanArtifact omits PlanFile.segments whenever speculation is enabled.
+	if plan.Speculation == nil {
+		if len(opts.DecodeGraph) > 0 {
+			segments, err := ReadSegmentsFromBytes(opts.DecodeGraph, opts.ManifestBytes, opts.BindingBytes)
+			if err != nil {
+				return nil, fmt.Errorf("read segments: %w", err)
 			}
-		}
-	} else if opts.Store != nil {
-		if opts.TreeCommit == "" {
-			return nil, errors.New("software version is required when querying compile outcomes from store")
-		}
-		if _, err := opts.Store.ListBodyCompileOutcomes(ctx, opts.MachineKind); err != nil {
-			return nil, fmt.Errorf("%w: listing body compile outcomes: %w", ErrOutcomeStore, err)
+			var callSites []*planpb.CallSite
+			for _, seg := range segments {
+				if seg != nil {
+					callSites = append(callSites, seg.CallSites...)
+				}
+			}
+			hasCustomOps := len(callSites) > 0
+			for _, seg := range segments {
+				if seg != nil {
+					seg.Run = decideSegmentRunForDevice(seg, hasCustomOps, device, opts.Goal)
+				}
+			}
+			if len(opts.RowCounts) > 0 {
+				rowCounts32 := toInt32Slice(opts.RowCounts)
+				for _, cs := range callSites {
+					cs.Rows = rowCounts32[0]
+					cs.RowCounts = rowCounts32
+				}
+			}
+			cat := opts.Catalog
+			if cat == nil {
+				cat, err = DefaultKernelCatalog()
+				if err != nil {
+					return nil, fmt.Errorf("default kernel catalog: %w", err)
+				}
+			}
+			sites, err := PlanSites(ctx, callSites, cat, opts.Table, device, PlanOptions{
+				Store:           opts.Store,
+				MachineKind:     opts.MachineKind,
+				SoftwareVersion: opts.TreeCommit,
+			})
+			if err != nil {
+				return nil, fmt.Errorf("plan call sites: %w", err)
+			}
+			plan.Sites = append(plan.Sites, sites...)
+			plan.Segments = segments
+			if opts.Table != nil && opts.Table.Knobs != nil {
+				plan.Knobs = opts.Table.Knobs
+			}
+
+			// Compute package keys through RequiredPackages so PlanArtifact and
+			// RequiredPackages agree by construction.
+			pkgs, err := RequiredPackages(plan, plan.Segments, opts.MachineKind)
+			if err != nil {
+				return nil, fmt.Errorf("compute package keys: %w", err)
+			}
+			pkgKeys := make(map[string]string, len(pkgs))
+			for _, pkg := range pkgs {
+				pkgKeys[pkg.Name] = pkg.Key
+			}
+			for _, seg := range plan.Segments {
+				if seg != nil {
+					seg.PackageKey = pkgKeys[seg.Name]
+				}
+			}
+		} else if opts.Store != nil {
+			if opts.TreeCommit == "" {
+				return nil, errors.New("software version is required when querying compile outcomes from store")
+			}
+			if _, err := opts.Store.ListBodyCompileOutcomes(ctx, opts.MachineKind); err != nil {
+				return nil, fmt.Errorf("%w: listing body compile outcomes: %w", ErrOutcomeStore, err)
+			}
 		}
 	}
 
