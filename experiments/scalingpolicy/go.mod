@@ -10,10 +10,10 @@ require (
 	github.com/google/cel-go v0.29.2
 	go.opentelemetry.io/proto/otlp v1.11.1
 	google.golang.org/protobuf v1.36.12
-	k8s.io/api v0.37.2
-	k8s.io/apimachinery v0.37.2
-	k8s.io/client-go v0.37.2
-	k8s.io/metrics v0.37.2
+	k8s.io/api v0.37.3
+	k8s.io/apimachinery v0.37.3
+	k8s.io/client-go v0.37.3
+	k8s.io/metrics v0.37.3
 	sigs.k8s.io/controller-runtime v0.25.3
 )
 
