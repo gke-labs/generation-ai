@@ -243,6 +243,8 @@ message ChatResponse {
   int32 generated = 4;
   float prefill_ms = 5;
   float ms_per_token = 6;
+  // Peak GPU memory allocated during this turn, in bytes (0 when not running on a GPU).
+  int64 peak_gpu_bytes = 7;
 }
 
 // ExecuteChatRequest is the internal chat request passed to executors.
@@ -298,6 +300,8 @@ message GenerateResponse {
   int32 generated = 6;
   float prefill_ms = 7;
   float ms_per_token = 8;
+  // Peak GPU memory allocated during this generation call, in bytes (0 when not running on a GPU).
+  int64 peak_gpu_bytes = 9;
 }
 
 // ExecuteRequest is the internal execution request passed to executors.

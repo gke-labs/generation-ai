@@ -32,17 +32,22 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"k8s.io/klog/v2"
 
+	planpb "github.com/gke-labs/generation-ai/vxpu/pkg/api/plan/v1alpha1"
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/kernelplan"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/weightstore"
 )
 
@@ -97,37 +102,64 @@ func main() {
 	}
 }
 
+type askResult struct {
+	// PlanHash is the plan identity confirmed by the router for this session.
+	PlanHash string `json:"plan_hash,omitempty"`
+	// Text is the decoded reply text when running a Chat turn.
+	Text string `json:"text,omitempty"`
+	// TokenIDs holds the generated token IDs when running a Generate turn via --prompt-ids.
+	TokenIDs []int32 `json:"token_ids,omitempty"`
+	// Generated is the number of tokens produced by the turn.
+	Generated int32 `json:"generated"`
+	// PrefillMs is the prefill latency reported by the executor in milliseconds.
+	PrefillMs float32 `json:"prefill_ms"`
+	// MsPerToken is the decode latency per generated token in milliseconds.
+	MsPerToken float32 `json:"ms_per_token"`
+	// TokPerSec is the single-stream decode throughput in tokens per second.
+	TokPerSec float64 `json:"tok_per_sec"`
+	// PeakGPUBytes is the peak GPU memory allocated during the turn in bytes.
+	PeakGPUBytes int64 `json:"peak_gpu_bytes"`
+}
+
 func cmdAsk(ctx context.Context, args []string) error {
 	log := klog.FromContext(ctx)
 	flags := flag.NewFlagSet("ask", flag.ContinueOnError)
-	artifact := flags.String("artifact", ".",
-		"artifact directory (manifest.json, binding.json, *.pt2)")
+	artifact := flags.String("artifact", ".", "artifact directory (manifest.json, binding.json, *.pt2)")
 	pod := flags.String("pod", "vxpu-router", "router pod name")
-	image := flags.String("image",
-		os.Getenv("VXPU_ROUTER_IMAGE"), "router image (used only if the router has to be created)")
-	executorImage := flags.String("executor-image",
-		os.Getenv("VXPU_EXECUTOR_IMAGE"), "executor image (used only if the router has to be created)")
-	accelerator := flags.String("accelerator", "nvidia-l4",
-		"GKE accelerator label for the executor pod (used only if the router has to be created; 'vxpu up' changes a running router)")
-	modelstore := flags.String("modelstore", os.Getenv("VXPU_MODELSTORE_URL"),
-		"modelstore URL for weights (used only if the router has to be created; empty: the router finds modelstore.modelstore or caches weights itself)")
-	externalExecutors := flags.String("external-executor", os.Getenv("VXPU_EXTERNAL_EXECUTORS"),
-		"comma-separated executor addresses outside Kubernetes (used only if the router has to be created)")
+	image := flags.String("image", os.Getenv("VXPU_ROUTER_IMAGE"), "router image (used only if the router has to be created)")
+	executorImage := flags.String("executor-image", os.Getenv("VXPU_EXECUTOR_IMAGE"), "executor image (used only if the router has to be created)")
+	accelerator := flags.String("accelerator", "nvidia-l4", "GKE accelerator label for the executor pod")
+	modelstore := flags.String("modelstore", os.Getenv("VXPU_MODELSTORE_URL"), "modelstore URL for weights")
+	externalExecutors := flags.String("external-executor", os.Getenv("VXPU_EXTERNAL_EXECUTORS"), "comma-separated executor addresses outside Kubernetes")
 	routerAddr := flags.String("router", "", "vxpu-router address (e.g. localhost:50051); if set, skips direct pod creation")
 	model := flags.String("model", "", "a registered model (REPO[@REVISION], see `vxpu register`) instead of --artifact")
+	planPath := flags.String("plan", "", "path to a physical execution PlanFile to send on LoadModel")
+	goalStr := flags.String("goal", "", "plan goal when --plan is unset (pass-through or speed)")
+	promptIDsStr := flags.String("prompt-ids", "", "comma-separated token IDs for deterministic greedy Generate instead of Chat")
+	warmup := flags.Int("warmup", 0, "untimed warm-up tokens executed on a separate session before the measured turn")
+	asJSON := flags.Bool("json", false, "emit structured JSON stats instead of prose")
 	maxNewTokens := flags.Int("max-new-tokens", 96, "tokens per reply")
-	timeout := flags.Duration("timeout", 20*time.Minute,
-		"end-to-end timeout (cold loads rehydrate all weights)")
+	timeout := flags.Duration("timeout", 20*time.Minute, "end-to-end timeout (cold loads rehydrate all weights)")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
 	prompt := strings.Join(flags.Args(), " ")
-	if prompt == "" {
-		return errors.New("usage: vxpu ask [flags] PROMPT")
+	promptIDs, err := parseAskPromptIDs(*promptIDsStr)
+	if err != nil {
+		return err
+	}
+	if prompt == "" && len(promptIDs) == 0 {
+		return errors.New("usage: vxpu ask [flags] PROMPT (or --prompt-ids ID,ID,...)")
+	}
+	planFile, goal, err := resolveAskPlan(*planPath, *goalStr)
+	if err != nil {
+		return err
 	}
 
-	client, done, err := connectRouter(ctx, *routerAddr, *pod, routerSettings{image: *image, executorImage: *executorImage,
-		accelerator: *accelerator, modelstore: *modelstore, externalExecutors: *externalExecutors})
+	client, done, err := connectRouter(ctx, *routerAddr, *pod, routerSettings{
+		image: *image, executorImage: *executorImage, accelerator: *accelerator,
+		modelstore: *modelstore, externalExecutors: *externalExecutors,
+	})
 	if err != nil {
 		return err
 	}
@@ -140,10 +172,77 @@ func cmdAsk(ctx context.Context, args []string) error {
 		return askByName(ctx, client, repo, revision, prompt, *maxNewTokens)
 	}
 	log.V(2).Info("shipping the artifact", "artifact", *artifact)
+	statusOut := os.Stdout
+	if *asJSON {
+		statusOut = os.Stderr
+	}
+	if err := loadArtifactForAsk(ctx, client, *artifact, planFile, goal, statusOut); err != nil {
+		return err
+	}
+	if *warmup > 0 {
+		if _, err := runAskTurn(ctx, client, prompt, promptIDs, int32(*warmup)); err != nil {
+			return fmt.Errorf("warmup turn: %w", err)
+		}
+	}
+	started := time.Now()
+	res, err := runAskTurn(ctx, client, prompt, promptIDs, int32(*maxNewTokens))
+	if err != nil {
+		return err
+	}
+	return writeAskResult(os.Stdout, prompt, res, time.Since(started), *asJSON)
+}
 
+func parseAskPromptIDs(spec string) ([]int32, error) {
+	spec = strings.TrimSpace(spec)
+	if spec == "" {
+		return nil, nil
+	}
+	var ids []int32
+	for _, tok := range strings.Split(spec, ",") {
+		tok = strings.TrimSpace(tok)
+		if tok == "" {
+			continue
+		}
+		v, err := strconv.ParseInt(tok, 10, 32)
+		if err != nil {
+			return nil, fmt.Errorf("invalid token id %q in --prompt-ids: %w", tok, err)
+		}
+		ids = append(ids, int32(v))
+	}
+	if len(ids) == 0 {
+		return nil, errors.New("--prompt-ids must contain at least one token id")
+	}
+	return ids, nil
+}
+
+func resolveAskPlan(planPath, goalStr string) (*planpb.PlanFile, planpb.PlanGoal, error) {
+	if planPath != "" && goalStr != "" {
+		return nil, planpb.PlanGoal_PLAN_GOAL_PASS_THROUGH, errors.New("set either --plan or --goal, not both")
+	}
+	if planPath != "" {
+		pf, err := kernelplan.ReadPlan(planPath)
+		if err != nil {
+			return nil, planpb.PlanGoal_PLAN_GOAL_PASS_THROUGH, fmt.Errorf("reading --plan: %w", err)
+		}
+		if err := kernelplan.EnsurePlanIdentity(pf); err != nil {
+			return nil, planpb.PlanGoal_PLAN_GOAL_PASS_THROUGH, fmt.Errorf("plan identity: %w", err)
+		}
+		return pf, planpb.PlanGoal_PLAN_GOAL_PASS_THROUGH, nil
+	}
+	if goalStr == "" {
+		return nil, planpb.PlanGoal_PLAN_GOAL_PASS_THROUGH, nil
+	}
+	goal, err := kernelplan.ParsePlanGoal(goalStr)
+	if err != nil {
+		return nil, planpb.PlanGoal_PLAN_GOAL_PASS_THROUGH, err
+	}
+	return nil, goal, nil
+}
+
+func loadArtifactForAsk(ctx context.Context, client pb.EngineClient, artifact string, planFile *planpb.PlanFile, goal planpb.PlanGoal, out io.Writer) error {
 	files := map[string][]byte{}
 	for _, name := range []string{"manifest.json", "binding.json", "prefill.pt2", "decode.pt2"} {
-		data, err := os.ReadFile(filepath.Join(*artifact, name))
+		data, err := os.ReadFile(filepath.Join(artifact, name))
 		if err != nil {
 			return fmt.Errorf("reading artifact: %w", err)
 		}
@@ -152,52 +251,122 @@ func cmdAsk(ctx context.Context, args []string) error {
 	if err := checkShippable(files["manifest.json"]); err != nil {
 		return err
 	}
-	fmt.Printf("shipping artifact %s (%d MB graphs; weights stay remote)\n",
-		*artifact, (len(files["prefill.pt2"])+len(files["decode.pt2"]))/(1024*1024))
+	if _, err := fmt.Fprintf(out, "shipping artifact %s (%d MB graphs; weights stay remote)\n",
+		artifact, (len(files["prefill.pt2"])+len(files["decode.pt2"]))/(1024*1024)); err != nil {
+		return err
+	}
 
 	started := time.Now()
-	// LoadModel accepts the artifact and loads asynchronously (it is
-	// idempotent by content digest); NewSession doubles as the
-	// readiness poll — no long-held RPC, so tunnels never sit idle.
 	if _, err := client.LoadModel(ctx, &pb.LoadModelRequest{
 		ManifestJson: string(files["manifest.json"]),
 		BindingJson:  string(files["binding.json"]),
 		PrefillGraph: files["prefill.pt2"],
 		DecodeGraph:  files["decode.pt2"],
+		PlanFile:     planFile,
+		Goal:         goal,
 	}, grpc.WaitForReady(true)); err != nil {
 		return fmt.Errorf("LoadModel: %w", err)
 	}
+	if _, err := fmt.Fprintf(out, "model loaded in %.1fs\n", time.Since(started).Seconds()); err != nil {
+		return err
+	}
+	return nil
+}
 
-	var session *pb.NewSessionResponse
+func openAskSession(ctx context.Context, client pb.EngineClient) (*pb.NewSessionResponse, error) {
+	started := time.Now()
 	for {
-		var err error
-		session, err = client.NewSession(ctx, &pb.NewSessionRequest{})
+		session, err := client.NewSession(ctx, &pb.NewSessionRequest{})
 		if err == nil {
-			break
+			return session, nil
 		}
 		if status.Code(err) != codes.FailedPrecondition {
-			return fmt.Errorf("NewSession: %w", err)
+			return nil, fmt.Errorf("NewSession: %w", err)
 		}
 		if ctx.Err() != nil {
-			return fmt.Errorf("timed out waiting for model load: %w", err)
+			return nil, fmt.Errorf("timed out waiting for model load: %w", err)
 		}
-		fmt.Printf("  loading... (%.0fs)\n", time.Since(started).Seconds())
-		time.Sleep(15 * time.Second)
+		if _, err := fmt.Fprintf(os.Stderr, "  loading... (%.0fs)\n", time.Since(started).Seconds()); err != nil {
+			return nil, err
+		}
+		time.Sleep(5 * time.Second)
 	}
-	fmt.Printf("model loaded in %.1fs\n", time.Since(started).Seconds())
-	started = time.Now()
-	reply, err := client.Chat(ctx, &pb.ChatRequest{
-		SessionId:    session.SessionId,
-		Text:         prompt,
-		MaxNewTokens: int32(*maxNewTokens),
-	})
+}
+
+func runAskTurn(ctx context.Context, client pb.EngineClient, prompt string, promptIDs []int32, maxNewTokens int32) (askResult, error) {
+	session, err := openAskSession(ctx, client)
 	if err != nil {
-		return fmt.Errorf("Chat: %w", err)
+		return askResult{}, err
 	}
-	fmt.Printf("\n>>> %s\n%s\n\n(%d tokens, %.1f ms/token on the executor, "+
-		"%.1fs round trip)\n", prompt, reply.Text, reply.Generated,
-		reply.MsPerToken, time.Since(started).Seconds())
-	return nil
+	res := askResult{PlanHash: session.GetPlanHash()}
+	if len(promptIDs) > 0 {
+		stream, err := client.Generate(ctx, &pb.GenerateRequest{
+			SessionId:    session.GetSessionId(),
+			InputIds:     promptIDs,
+			MaxNewTokens: proto.Int32(maxNewTokens),
+			DoSample:     proto.Bool(false),
+		})
+		if err != nil {
+			return askResult{}, fmt.Errorf("Generate: %w", err)
+		}
+		for {
+			chunk, err := stream.Recv()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				return askResult{}, fmt.Errorf("Generate recv: %w", err)
+			}
+			res.TokenIDs = append(res.TokenIDs, chunk.GetTokenIds()...)
+			if chunk.GetDone() {
+				res.Generated = chunk.GetGenerated()
+				res.PrefillMs = chunk.GetPrefillMs()
+				res.MsPerToken = chunk.GetMsPerToken()
+				res.PeakGPUBytes = chunk.GetPeakGpuBytes()
+			}
+		}
+	} else {
+		reply, err := client.Chat(ctx, &pb.ChatRequest{
+			SessionId:    session.GetSessionId(),
+			Text:         prompt,
+			MaxNewTokens: maxNewTokens,
+		})
+		if err != nil {
+			return askResult{}, fmt.Errorf("Chat: %w", err)
+		}
+		res.Text = reply.GetText()
+		res.Generated = reply.GetGenerated()
+		res.PrefillMs = reply.GetPrefillMs()
+		res.MsPerToken = reply.GetMsPerToken()
+		res.PeakGPUBytes = reply.GetPeakGpuBytes()
+	}
+	if res.MsPerToken > 0 {
+		res.TokPerSec = 1000.0 / float64(res.MsPerToken)
+	}
+	return res, nil
+}
+
+func writeAskResult(out io.Writer, prompt string, res askResult, elapsed time.Duration, asJSON bool) error {
+	if asJSON {
+		data, err := json.MarshalIndent(res, "", "  ")
+		if err != nil {
+			return fmt.Errorf("marshal ask result: %w", err)
+		}
+		_, err = fmt.Fprintln(out, string(data))
+		return err
+	}
+	vram := ""
+	if res.PeakGPUBytes > 0 {
+		vram = fmt.Sprintf(", %.1f MiB peak VRAM", float64(res.PeakGPUBytes)/(1024*1024))
+	}
+	if len(res.TokenIDs) > 0 {
+		_, err := fmt.Fprintf(out, "tokens: %v\n(%d tokens, %.3f ms/token, %.2f tok/s%s, %.1fs round trip)\n",
+			res.TokenIDs, res.Generated, res.MsPerToken, res.TokPerSec, vram, elapsed.Seconds())
+		return err
+	}
+	_, err := fmt.Fprintf(out, "\n>>> %s\n%s\n\n(%d tokens, %.3f ms/token, %.2f tok/s%s, %.1fs round trip)\n",
+		prompt, res.Text, res.Generated, res.MsPerToken, res.TokPerSec, vram, elapsed.Seconds())
+	return err
 }
 
 // cmdUp ensures the router is running without loading a model, so

@@ -95,6 +95,7 @@ type requestRecord struct {
 	Generated       int32           `json:"generated"`
 	PrefillMs       float32         `json:"prefill_ms"`
 	MsPerToken      float32         `json:"ms_per_token"`
+	PeakGPUBytes    int64           `json:"peak_gpu_bytes,omitempty"`
 	FinishReason    string          `json:"finish_reason,omitempty"`
 	Telemetry       json.RawMessage `json:"telemetry,omitempty"`
 }
@@ -452,9 +453,10 @@ type statsAccumulator struct {
 	commits, executors          map[string]bool
 	byKind, moe                 map[string]float64
 	// experts counts, for each layer and each expert, how many times decode selected that expert.
-	experts     map[string]map[int64]int64
-	generated   int64
-	first, last string
+	experts      map[string]map[int64]int64
+	generated    int64
+	peakGPUBytes int64
+	first, last  string
 }
 
 // add counts one record (a JSON line); false, and counted as skipped, if
@@ -480,6 +482,9 @@ func (a *statsAccumulator) add(line []byte) bool {
 	a.commits[r.Commit] = true
 	a.executors[r.Executor] = true
 	a.generated += int64(r.Generated)
+	if r.PeakGPUBytes > a.peakGPUBytes {
+		a.peakGPUBytes = r.PeakGPUBytes
+	}
 	if r.Generated > 1 && r.MsPerToken > 0 {
 		a.msPerToken = append(a.msPerToken, float64(r.MsPerToken))
 	}
@@ -538,14 +543,26 @@ func (a *statsAccumulator) summary(model string, omitted int) (string, error) {
 		sort.Strings(out)
 		return out
 	}
+	meanMs := mean(a.msPerToken)
+	p50Ms := percentile(a.msPerToken, 0.5)
+	tokPerSec := func(ms float64) float64 {
+		if ms <= 0 {
+			return 0
+		}
+		return round3(1000.0 / ms)
+	}
 	out := map[string]any{
 		"format": modelStatsFormat, "model": model, "requests": a.requests, "by_rpc": a.byRPC,
 		"commits": keys(a.commits), "executors": keys(a.executors), "first": a.first, "last": a.last,
 		"generated_tokens":  a.generated,
-		"ms_per_token":      map[string]float64{"mean": round3(mean(a.msPerToken)), "p50": round3(percentile(a.msPerToken, 0.5)), "p90": round3(percentile(a.msPerToken, 0.9))},
+		"ms_per_token":      map[string]float64{"mean": round3(meanMs), "p50": round3(p50Ms), "p90": round3(percentile(a.msPerToken, 0.9))},
+		"tok_per_sec":       map[string]float64{"mean": tokPerSec(meanMs), "p50": tokPerSec(p50Ms)},
 		"prefill_ms":        map[string]float64{"p50": round3(percentile(a.prefill, 0.5)), "p90": round3(percentile(a.prefill, 0.9))},
 		"prompt_tokens":     map[string]float64{"p50": percentile(a.prompt, 0.5), "max": percentile(a.prompt, 1)},
 		"telemetry_sampled": a.sampled,
+	}
+	if a.peakGPUBytes > 0 {
+		out["peak_gpu_bytes"] = a.peakGPUBytes
 	}
 	if a.skipped > 0 {
 		out["skipped_lines"] = a.skipped

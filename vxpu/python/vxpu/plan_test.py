@@ -240,6 +240,33 @@ class PlanTableTest(unittest.TestCase):
         self.assertFalse(hasattr(triton_ops, "GEMV_ROWS_MAX"))
         self.assertIsNone(plan.effective_knobs()["GEMV_ROWS_MAX"])
 
+    def test_plan_file_table_skips_host_segments(self):
+        pf = plan_pb2.PlanFile(
+            sites=[
+                plan_pb2.PlanSite(id="int4_0", body="reference"),
+                plan_pb2.PlanSite(id="moe_0", body="reference"),
+            ],
+            segments=[
+                plan_pb2.Segment(
+                    name="submod_0",
+                    host=False,
+                    run=plan_pb2.SEGMENT_RUN_PLAIN_TORCH,
+                    call_sites=[plan_pb2.CallSite(node="int4_0", op="vxpu::int4_linear", body="reference")],
+                ),
+                plan_pb2.Segment(
+                    name="submod_1",
+                    host=True,
+                    run=plan_pb2.SEGMENT_RUN_PLAIN_TORCH,
+                    call_sites=[plan_pb2.CallSite(node="moe_0", op="vxpu::moe_experts", body="reference")],
+                ),
+            ],
+        )
+        p = Plan("cpu", triton_available=False, plan_file=pf)
+        self.assertEqual(p.choices["plan_table"].source, "plan_file")
+        self.assertIsNotNone(plan.table_entry(p.table, "vxpu::int4_linear"))
+        self.assertEqual(plan.table_entry(p.table, "vxpu::int4_linear")["impl"], "reference")
+        self.assertIsNone(plan.table_entry(p.table, "vxpu::moe_experts"))
+
     def test_knobs_for_rows(self):
         entries = [
             {"rows_max": 16, "knobs": {"GEMV_ROWS_MAX": 16}},

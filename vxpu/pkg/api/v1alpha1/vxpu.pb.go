@@ -755,8 +755,10 @@ type ChatResponse struct {
 	Generated       int32                  `protobuf:"varint,4,opt,name=generated,proto3" json:"generated,omitempty"`
 	PrefillMs       float32                `protobuf:"fixed32,5,opt,name=prefill_ms,json=prefillMs,proto3" json:"prefill_ms,omitempty"`
 	MsPerToken      float32                `protobuf:"fixed32,6,opt,name=ms_per_token,json=msPerToken,proto3" json:"ms_per_token,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// Peak GPU memory allocated during this turn, in bytes (0 when not running on a GPU).
+	PeakGpuBytes  int64 `protobuf:"varint,7,opt,name=peak_gpu_bytes,json=peakGpuBytes,proto3" json:"peak_gpu_bytes,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ChatResponse) Reset() {
@@ -827,6 +829,13 @@ func (x *ChatResponse) GetPrefillMs() float32 {
 func (x *ChatResponse) GetMsPerToken() float32 {
 	if x != nil {
 		return x.MsPerToken
+	}
+	return 0
+}
+
+func (x *ChatResponse) GetPeakGpuBytes() int64 {
+	if x != nil {
+		return x.PeakGpuBytes
 	}
 	return 0
 }
@@ -1089,8 +1098,10 @@ type GenerateResponse struct {
 	Generated       int32   `protobuf:"varint,6,opt,name=generated,proto3" json:"generated,omitempty"`
 	PrefillMs       float32 `protobuf:"fixed32,7,opt,name=prefill_ms,json=prefillMs,proto3" json:"prefill_ms,omitempty"`
 	MsPerToken      float32 `protobuf:"fixed32,8,opt,name=ms_per_token,json=msPerToken,proto3" json:"ms_per_token,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// Peak GPU memory allocated during this generation call, in bytes (0 when not running on a GPU).
+	PeakGpuBytes  int64 `protobuf:"varint,9,opt,name=peak_gpu_bytes,json=peakGpuBytes,proto3" json:"peak_gpu_bytes,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *GenerateResponse) Reset() {
@@ -1175,6 +1186,13 @@ func (x *GenerateResponse) GetPrefillMs() float32 {
 func (x *GenerateResponse) GetMsPerToken() float32 {
 	if x != nil {
 		return x.MsPerToken
+	}
+	return 0
+}
+
+func (x *GenerateResponse) GetPeakGpuBytes() int64 {
+	if x != nil {
+		return x.PeakGpuBytes
 	}
 	return 0
 }
@@ -2995,7 +3013,7 @@ const file_proto_vxpu_proto_rawDesc = "" +
 	"\x04text\x18\x02 \x01(\tR\x04text\x12$\n" +
 	"\x0emax_new_tokens\x18\x03 \x01(\x05R\fmaxNewTokens\x12\x1d\n" +
 	"\n" +
-	"raw_prompt\x18\x04 \x01(\bR\trawPrompt\"\xd4\x01\n" +
+	"raw_prompt\x18\x04 \x01(\bR\trawPrompt\"\xfa\x01\n" +
 	"\fChatResponse\x12\x12\n" +
 	"\x04text\x18\x01 \x01(\tR\x04text\x12%\n" +
 	"\x0esession_tokens\x18\x02 \x01(\x05R\rsessionTokens\x12*\n" +
@@ -3004,7 +3022,8 @@ const file_proto_vxpu_proto_rawDesc = "" +
 	"\n" +
 	"prefill_ms\x18\x05 \x01(\x02R\tprefillMs\x12 \n" +
 	"\fms_per_token\x18\x06 \x01(\x02R\n" +
-	"msPerToken\"p\n" +
+	"msPerToken\x12$\n" +
+	"\x0epeak_gpu_bytes\x18\a \x01(\x03R\fpeakGpuBytes\"p\n" +
 	"\x12ExecuteChatRequest\x12+\n" +
 	"\arequest\x18\x01 \x01(\v2\x11.vxpu.ChatRequestR\arequest\x12-\n" +
 	"\ttelemetry\x18\x02 \x01(\x0e2\x0f.vxpu.TelemetryR\ttelemetry\"l\n" +
@@ -3035,7 +3054,7 @@ const file_proto_vxpu_proto_rawDesc = "" +
 	"\x06_top_pB\x15\n" +
 	"\x13_repetition_penaltyB\a\n" +
 	"\x05_seedB\r\n" +
-	"\v_ignore_eos\"\x97\x02\n" +
+	"\v_ignore_eos\"\xbd\x02\n" +
 	"\x10GenerateResponse\x12\x1b\n" +
 	"\ttoken_ids\x18\x01 \x03(\x05R\btokenIds\x12\x12\n" +
 	"\x04done\x18\x02 \x01(\bR\x04done\x12#\n" +
@@ -3046,7 +3065,8 @@ const file_proto_vxpu_proto_rawDesc = "" +
 	"\n" +
 	"prefill_ms\x18\a \x01(\x02R\tprefillMs\x12 \n" +
 	"\fms_per_token\x18\b \x01(\x02R\n" +
-	"msPerToken\"\x8f\x01\n" +
+	"msPerToken\x12$\n" +
+	"\x0epeak_gpu_bytes\x18\t \x01(\x03R\fpeakGpuBytes\"\x8f\x01\n" +
 	"\x0eExecuteRequest\x12/\n" +
 	"\arequest\x18\x01 \x01(\v2\x15.vxpu.GenerateRequestR\arequest\x12-\n" +
 	"\ttelemetry\x18\x02 \x01(\x0e2\x0f.vxpu.TelemetryR\ttelemetry\x12\x1d\n" +

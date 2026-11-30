@@ -433,5 +433,30 @@ if ! grep -F -q -e "--- PASS: TestSeparateDraftSpeculationOverGRPC" /tmp/separat
 fi
 rm -f /tmp/separate_draft_spec_gpu_test.out
 
+# Run the L4 benchmark script against the tiny multi-shard 4-bit Qwen3-MoE fixture through
+# the real modelstore, vxpu-agent, vxpu-router, and vxpu CLI stack without downloading 16 GB.
+BENCH_TINY_OUT="/tmp/bench-tiny-gpu"
+rm -rf "${BENCH_TINY_OUT}"
+./dev/ci/gpu/bench-qwen3-30b-l4 \
+  --tiny \
+  --skip-setup \
+  --baseline-tokens 8 \
+  --optimized-tokens 16 \
+  --warmup-tokens 2 \
+  --output-dir "${BENCH_TINY_OUT}"
+test -s "${BENCH_TINY_OUT}/bench-report.json"
+test -s "${BENCH_TINY_OUT}/bench-summary.md"
+python -c '
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    report = json.load(f)
+assert report["tokens_match"] is True, f"tokens_match false: {report}"
+assert report["baseline"]["tok_per_sec"] > 0, f"missing baseline tok_per_sec: {report}"
+assert report["optimized"]["tok_per_sec"] > 0, f"missing optimized tok_per_sec: {report}"
+assert report["optimized"]["peak_gpu_bytes"] > 0, f"missing peak_gpu_bytes: {report}"
+assert report["explain"]["total_segments"] > 0, f"missing explain breakdown: {report}"
+' "${BENCH_TINY_OUT}/bench-report.json"
+rm -rf "${BENCH_TINY_OUT}"
+
 # Print the read op's kernel-check line on the runner's GPU card.
 python -m vxpu.kernel_tools.check vxpu::read gpu_triton --shapes 268435456 --device cuda
