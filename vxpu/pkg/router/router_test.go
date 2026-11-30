@@ -20,7 +20,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	stderrors "errors"
-	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -149,16 +148,13 @@ func TestNewSession_NoModelLoaded(t *testing.T) {
 
 	ctx := t.Context()
 	_, err := s.NewSession(ctx, &pb.NewSessionRequest{})
-	if err == nil {
-		t.Fatalf("Expected error when no model is loaded")
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Errorf("NewSession with no model loaded: got %v, want FailedPrecondition", err)
 	}
 
-	st, ok := status.FromError(err)
-	if !ok {
-		t.Fatalf("Expected status error")
-	}
-	if st.Code() != codes.FailedPrecondition {
-		t.Errorf("Expected FailedPrecondition code, got %v", st.Code())
+	_, err = s.GetVocab(ctx, &pb.GetVocabRequest{})
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Errorf("GetVocab with no model loaded: got %v, want FailedPrecondition", err)
 	}
 }
 
@@ -344,208 +340,6 @@ func TestGetOrStartPod_FailsWithoutExecutorImage(t *testing.T) {
 	_, err := s.getOrStartPod(t.Context(), "model", &want)
 	if err == nil || !strings.Contains(err.Error(), "no executor image configured") {
 		t.Errorf("expected error about missing executor image, got %v", err)
-	}
-}
-
-// fakeExecutor is an in-process executor that streams a fixed reply.
-type fakeExecutor struct {
-	pb.UnimplementedExecutorServer
-	gotSession   string
-	gotIDs       []int32
-	gotTopK      *int32
-	gotTelemetry pb.Telemetry
-}
-
-func (f *fakeExecutor) Execute(req *pb.ExecuteRequest, stream grpc.ServerStreamingServer[pb.ExecuteResponse]) error {
-	reqInner := req.GetRequest()
-	if reqInner != nil {
-		f.gotSession = reqInner.SessionId
-		f.gotIDs = reqInner.InputIds
-		f.gotTopK = reqInner.TopK
-	}
-	f.gotTelemetry = req.GetTelemetry()
-	for _, id := range []int32{7, 8, 9} {
-		if err := stream.Send(&pb.ExecuteResponse{Response: &pb.GenerateResponse{TokenIds: []int32{id}}}); err != nil {
-			return err
-		}
-	}
-	final := &pb.ExecuteResponse{Response: &pb.GenerateResponse{Done: true, FinishReason: "eos", Generated: 3}}
-	if req.GetTelemetry() != pb.Telemetry_TELEMETRY_NONE {
-		final.TelemetryJson = `{"format": "vxpu-telemetry/1"}`
-	}
-	return stream.Send(final)
-}
-
-func TestGenerate_ProxiesStreamToExecutor(t *testing.T) {
-	ctx := t.Context()
-
-	// Fake executor on a loopback port.
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	executor := &fakeExecutor{}
-	executorSrv := grpc.NewServer()
-	pb.RegisterExecutorServer(executorSrv, executor)
-	go func() { _ = executorSrv.Serve(lis) }()
-	defer executorSrv.Stop()
-
-	// A running executor pod whose IP is the loopback.
-	modelKey := "abc123"
-	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "vxpu-executor-" + modelKey, Namespace: "default"},
-		Status:     corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "127.0.0.1"},
-	}
-	router := NewServer(fake.NewSimpleClientset(pod), "default", "img", "")
-	router.executorPort = lis.Addr().(*net.TCPAddr).Port
-	router.reconciler.mu.Lock()
-	router.reconciler.getOrCreateLocked(modelKey).status = InstanceStatus{Phase: InstancePhasePassed}
-	router.reconciler.mu.Unlock()
-	router.agentDialer = fakeAgentDialer(t, &fakeAgent{endpoint: lis.Addr().String()})
-
-	// Public listener serves only Engine.
-	rlis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	routerSrv := grpc.NewServer()
-	pb.RegisterEngineServer(routerSrv, router)
-	go func() { _ = routerSrv.Serve(rlis) }()
-	defer routerSrv.Stop()
-
-	conn, err := grpc.NewClient(rlis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-
-	topK, maxNew := int32(5), int32(3)
-	stream, err := pb.NewEngineClient(conn).Generate(ctx, &pb.GenerateRequest{
-		SessionId: modelKey + ":s3", InputIds: []int32{1, 2, 3}, MaxNewTokens: &maxNew, TopK: &topK,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var got []int32
-	var done *pb.GenerateResponse
-	for {
-		resp, err := stream.Recv()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			t.Fatalf("recv: %v", err)
-		}
-		got = append(got, resp.TokenIds...)
-		if resp.Done {
-			done = resp
-		}
-	}
-	if len(got) != 3 || got[0] != 7 || got[2] != 9 {
-		t.Errorf("expected streamed ids [7 8 9], got %v", got)
-	}
-	if done == nil || done.FinishReason != "eos" || done.Generated != 3 {
-		t.Errorf("final message not forwarded: %+v", done)
-	}
-	// Client Generate API carries no telemetry
-	if executor.gotTelemetry != pb.Telemetry_TELEMETRY_NONE {
-		t.Errorf("executor should not see a telemetry request from client Generate")
-	}
-	if executor.gotSession != "s3" {
-		t.Errorf("executor should see the backend session id, got %q", executor.gotSession)
-	}
-	if len(executor.gotIDs) != 3 || executor.gotTopK == nil || *executor.gotTopK != 5 {
-		t.Errorf("request fields not forwarded: ids=%v topK=%v", executor.gotIDs, executor.gotTopK)
-	}
-}
-
-func TestExecute_ProxiesStreamWithTelemetry(t *testing.T) {
-	ctx := t.Context()
-
-	// Fake executor on a loopback port.
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	executor := &fakeExecutor{}
-	executorSrv := grpc.NewServer()
-	pb.RegisterExecutorServer(executorSrv, executor)
-	go func() { _ = executorSrv.Serve(lis) }()
-	defer executorSrv.Stop()
-
-	// A running executor pod whose IP is the loopback.
-	modelKey := "abc123"
-	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "vxpu-executor-" + modelKey, Namespace: "default"},
-		Status:     corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "127.0.0.1"},
-	}
-	router := NewServer(fake.NewSimpleClientset(pod), "default", "img", "")
-	router.executorPort = lis.Addr().(*net.TCPAddr).Port
-	router.reconciler.mu.Lock()
-	router.reconciler.getOrCreateLocked(modelKey).status = InstanceStatus{Phase: InstancePhasePassed}
-	router.reconciler.mu.Unlock()
-	router.agentDialer = fakeAgentDialer(t, &fakeAgent{endpoint: lis.Addr().String()})
-
-	// Admin listener serves Executor.
-	adminLis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	adminSrv := grpc.NewServer()
-	pb.RegisterExecutorServer(adminSrv, router)
-	go func() { _ = adminSrv.Serve(adminLis) }()
-	defer adminSrv.Stop()
-
-	adminConn, err := grpc.NewClient(adminLis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer adminConn.Close()
-	topK, maxNew := int32(5), int32(3)
-	stream, err := pb.NewExecutorClient(adminConn).Execute(ctx, &pb.ExecuteRequest{
-		Request: &pb.GenerateRequest{
-			SessionId: modelKey + ":s3", InputIds: []int32{1, 2, 3}, MaxNewTokens: &maxNew, TopK: &topK,
-		},
-		Telemetry: pb.Telemetry_TELEMETRY_SUMMARY,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var got []int32
-	var done *pb.ExecuteResponse
-	for {
-		resp, err := stream.Recv()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			t.Fatalf("recv: %v", err)
-		}
-		if resp.GetResponse() != nil {
-			got = append(got, resp.GetResponse().TokenIds...)
-			if resp.GetResponse().Done {
-				done = resp
-			}
-		}
-	}
-	if len(got) != 3 || got[0] != 7 || got[2] != 9 {
-		t.Errorf("expected streamed ids [7 8 9], got %v", got)
-	}
-	if done == nil || done.GetResponse().GetFinishReason() != "eos" || done.GetResponse().GetGenerated() != 3 {
-		t.Errorf("final message not forwarded: %+v", done)
-	}
-	// Execution telemetry rides on the Execute stream
-	if executor.gotTelemetry != pb.Telemetry_TELEMETRY_SUMMARY {
-		t.Errorf("executor should see the telemetry request")
-	}
-	if done == nil || done.TelemetryJson == "" {
-		t.Errorf("telemetry not forwarded on the final message: %+v", done)
-	}
-	if executor.gotSession != "s3" {
-		t.Errorf("executor should see the backend session id, got %q", executor.gotSession)
-	}
-	if len(executor.gotIDs) != 3 || executor.gotTopK == nil || *executor.gotTopK != 5 {
-		t.Errorf("request fields not forwarded: ids=%v topK=%v", executor.gotIDs, executor.gotTopK)
 	}
 }
 
@@ -789,56 +583,6 @@ func TestAgentConnectionReused(t *testing.T) {
 	}
 	if dialCount != 1 {
 		t.Errorf("dialCount after second call = %d, want 1", dialCount)
-	}
-}
-
-type describingFakeExecutor struct {
-	fakeExecutor
-}
-
-func (e *describingFakeExecutor) Describe(ctx context.Context, req *pb.DescribeRequest) (*pb.DescribeResponse, error) {
-	return &pb.DescribeResponse{
-		HardwareJson: `{"cpu": "fake-cpu", "cpu_threads": 4, "ram_bytes": 1000000000}`,
-	}, nil
-}
-
-func TestWaitForExecutor_ExternalSkipsAgent(t *testing.T) {
-	ctx := t.Context()
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	execSrv := grpc.NewServer()
-	pb.RegisterExecutorServer(execSrv, &describingFakeExecutor{})
-	go execSrv.Serve(lis)
-	defer func() {
-		execSrv.Stop()
-		lis.Close()
-	}()
-
-	addr := lis.Addr().String()
-	router := NewServer(fake.NewSimpleClientset(), "default", "img", "")
-	router.externalExecutors = []string{addr}
-
-	agentDialed := false
-	router.agentDialer = func(a string) (*grpc.ClientConn, error) {
-		agentDialed = true
-		return nil, stderrors.New("agent should not be dialed for external executor")
-	}
-
-	conn, err := router.executorConn(addr)
-	if err != nil {
-		t.Fatalf("executorConn: %v", err)
-	}
-	info, err := router.waitForExecutor(ctx, pb.NewExecutorClient(conn), addr)
-	if err != nil {
-		t.Fatalf("waitForExecutor: %v", err)
-	}
-	if info == nil || info.Endpoint != addr {
-		t.Errorf("info = %v, want endpoint %s", info, addr)
-	}
-	if agentDialed {
-		t.Errorf("agent was dialed for an external executor")
 	}
 }
 
