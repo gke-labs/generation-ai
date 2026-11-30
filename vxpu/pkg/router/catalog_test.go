@@ -71,6 +71,8 @@ type fakeModelstore struct {
 	binding string
 	// decodeGraph is the artifact's decode.pt2 content (defaults to a minimal valid pass-through pt2 archive).
 	decodeGraph []byte
+	// verifyGraph is the optional verify.pt2 content served by the fake modelstore.
+	verifyGraph []byte
 	// blobs maps content digests to blob bytes, written by the registry when storing statistics.
 	blobs map[string][]byte
 	// manifests maps artifact tags to manifests.
@@ -184,6 +186,12 @@ func (f *fakeModelstore) handler(t *testing.T) http.Handler {
 					_, _ = w.Write(f.decodeGraph)
 				} else {
 					_, _ = w.Write(defaultDecode)
+				}
+			case "verify.pt2":
+				if f.verifyGraph != nil {
+					_, _ = w.Write(f.verifyGraph)
+				} else {
+					http.NotFound(w, r)
 				}
 			default:
 				_, _ = w.Write([]byte("graph"))
@@ -2589,5 +2597,34 @@ func TestEmitPlanForExecutorInfo_BodyCompileOutcomes(t *testing.T) {
 	_, err = emitPlanForExecutorInfo(ctx, info, nil, errStore, req)
 	if status.Code(err) != codes.Unavailable {
 		t.Fatalf("store outage error = %v (code %v), want Unavailable", err, status.Code(err))
+	}
+}
+
+func TestFetchCatalogArtifact_VerifyGraph(t *testing.T) {
+	wantVerify := []byte("verify-pt2-payload")
+	for _, tc := range []struct {
+		name       string
+		verifyData []byte
+	}{
+		{name: "without_verify_pt2", verifyData: nil},
+		{name: "with_verify_pt2", verifyData: wantVerify},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &fakeModelstore{compiled: true, verifyGraph: tc.verifyData}
+			ms := httptest.NewServer(store.handler(t))
+			t.Cleanup(ms.Close)
+
+			s := NewServer(nil, "", "", "")
+			s.UseWeightStore(weightstore.New(ms.URL))
+			t.Cleanup(func() { _ = s.Close() })
+
+			req, err := s.fetchCatalogArtifact(t.Context(), "org/M", "main", "vxpu-artifacts/org/m", "tag1", nil)
+			if err != nil {
+				t.Fatalf("fetchCatalogArtifact: %v", err)
+			}
+			if string(req.GetVerifyGraph()) != string(tc.verifyData) {
+				t.Fatalf("VerifyGraph = %q, want %q", req.GetVerifyGraph(), tc.verifyData)
+			}
+		})
 	}
 }

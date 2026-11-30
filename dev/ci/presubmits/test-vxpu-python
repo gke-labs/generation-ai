@@ -218,6 +218,20 @@ if ! grep -F -q -e "--- PASS: TestSpeculationExactnessThroughExecutor" /tmp/spec
 fi
 rm -f /tmp/speculation_cpu_test.out
 
+# Run Go CLI + vxpu-router separate draft-model speculation and planner-chosen depth test on CPU.
+# In this job a skip or failure is fatal.
+if ! (cd "${REPO_ROOT}/vxpu" && go test -v -count=1 -run "^TestRouterSeparateDraftSpeculation_CPU$" ./cmd/vxpu) > /tmp/router_separate_draft_spec_test.out 2>&1; then
+  cat /tmp/router_separate_draft_spec_test.out
+  echo "Error: TestRouterSeparateDraftSpeculation_CPU did not pass" >&2
+  exit 1
+fi
+cat /tmp/router_separate_draft_spec_test.out
+if ! grep -F -q -e "--- PASS: TestRouterSeparateDraftSpeculation_CPU" /tmp/router_separate_draft_spec_test.out; then
+  echo "Error: TestRouterSeparateDraftSpeculation_CPU skipped or did not pass" >&2
+  exit 1
+fi
+rm -f /tmp/router_separate_draft_spec_test.out
+
 # Pin pyright version so upstream releases do not break unrelated PRs; bump in its own change.
 uv pip install "pyright==1.1.414"
 pyright -p vxpu/python

@@ -21,6 +21,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime/debug"
@@ -486,11 +487,38 @@ func cmdPlanStep(ctx context.Context, args []string) error {
 	return os.WriteFile(*outPath, outBytes, 0644)
 }
 
+// buildSpeculationOptions translates CLI speculation flags into kernelplan.SpeculationOptions.
+// It returns (nil, nil) when none of the speculation flags are configured.
+func buildSpeculationOptions(draftArtifact, runRecordPath string, specDepth int) (*kernelplan.SpeculationOptions, error) {
+	if specDepth < -1 || specDepth > math.MaxInt32 {
+		return nil, fmt.Errorf("--speculation-depth must be -1 (planner-chosen) or in [0, %d], got %d", math.MaxInt32, specDepth)
+	}
+	if draftArtifact == "" && runRecordPath == "" && specDepth == -1 {
+		return nil, nil
+	}
+	opts := &kernelplan.SpeculationOptions{
+		DraftArtifact: draftArtifact,
+		Requested:     draftArtifact != "",
+	}
+	if runRecordPath != "" {
+		rec, err := kernelplan.ReadPlan(runRecordPath)
+		if err != nil {
+			return nil, fmt.Errorf("read run record %s: %w", runRecordPath, err)
+		}
+		opts.RunRecord = rec
+	}
+	if specDepth >= 0 {
+		d := int32(specDepth)
+		opts.FixedDepth = &d
+	}
+	return opts, nil
+}
+
 // cmdPlanEmit emits a physical execution plan (EXPLAIN) for an artifact before execution.
 func cmdPlanEmit(ctx context.Context, args []string) error {
 	flags := flag.NewFlagSet("plan emit", flag.ContinueOnError)
 	flags.Usage = func() {
-		if _, err := fmt.Fprintf(flags.Output(), "Usage: vxpu plan emit --artifact DIR [--out FILE] [--rows N,...] [--tree-commit COMMIT] [--catalog FILE] [--table FILE] [--machine NAME | --machine-kind KIND] [--goal pass-through|speed] [--modelstore URL] [--json]\n\nEmit a physical execution plan (EXPLAIN) for an artifact before execution.\n\nFlags:\n"); err != nil {
+		if _, err := fmt.Fprintf(flags.Output(), "Usage: vxpu plan emit --artifact DIR [--out FILE] [--rows N,...] [--tree-commit COMMIT] [--catalog FILE] [--table FILE] [--machine NAME | --machine-kind KIND] [--goal pass-through|speed] [--modelstore URL] [--draft-artifact DIR] [--run-record FILE] [--speculation-depth N] [--json]\n\nEmit a physical execution plan (EXPLAIN) for an artifact before execution.\n\nFlags:\n"); err != nil {
 			return
 		}
 		flags.PrintDefaults()
@@ -505,6 +533,9 @@ func cmdPlanEmit(ctx context.Context, args []string) error {
 	machineKind := flags.String("machine-kind", "", "explicit target machine kind (for example, cpu:...:avx512 or gpu:nvidia l4)")
 	goalFlag := flags.String("goal", "pass-through", "planning goal: pass-through or speed")
 	storeURL := flags.String("modelstore", "", "modelstore URL")
+	draftArtifact := flags.String("draft-artifact", "", "separate draft-model artifact directory for speculative decoding")
+	runRecordPath := flags.String("run-record", "", "measured run record (PlanFile) providing draft acceptance counts and timings for planner-chosen speculative depth")
+	specDepth := flags.Int("speculation-depth", -1, "explicit fixed speculative draft depth override (0 disables speculation; -1 lets the planner choose)")
 	asJSON := flags.Bool("json", false, "output plan as JSON")
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -610,6 +641,11 @@ func cmdPlanEmit(ctx context.Context, args []string) error {
 		table = &tbl
 	}
 
+	specOpts, err := buildSpeculationOptions(*draftArtifact, *runRecordPath, *specDepth)
+	if err != nil {
+		return err
+	}
+
 	plan, err := kernelplan.PlanArtifact(ctx, kernelplan.EmitOptions{
 		ManifestBytes: manifestBytes,
 		BindingBytes:  bindingBytes,
@@ -621,6 +657,7 @@ func cmdPlanEmit(ctx context.Context, args []string) error {
 		Catalog:       cat,
 		Table:         table,
 		Store:         store,
+		Speculation:   specOpts,
 	})
 	if err != nil {
 		return fmt.Errorf("emit plan: %w", err)

@@ -1053,6 +1053,9 @@ func (r *ModelReconciler) manifestNeedsAsyncRewrite(manifestJSON string) bool {
 	if r.server.weightStore == nil && r.server.blobServer == nil {
 		return false
 	}
+	if r.server.weightStore == nil && r.server.hasLocalAgent() && manifestAllFileSources(manifestJSON) {
+		return false
+	}
 	var m struct {
 		Files map[string]json.RawMessage `json:"files"`
 	}
