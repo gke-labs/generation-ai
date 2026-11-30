@@ -27,14 +27,17 @@ from . import validate_int4_moe_args
 INT4_MOE_MAX_ROWS: int = 8
 
 _triton: Any = None
-_down_reduce_kernel: Any = None
+_down_proj_kernel: Any = None
+_reduce_kernel: Any = None
 try:
     _triton = importlib.import_module("triton")
     _kernel_mod: Any = importlib.import_module(f"{__package__}._triton_kernel")
-    _down_reduce_kernel = _kernel_mod.int4_moe_down_reduce_kernel
+    _down_proj_kernel = _kernel_mod.int4_moe_down_proj_kernel
+    _reduce_kernel = _kernel_mod.int4_moe_reduce_kernel
 except ImportError:
     _triton = None
-    _down_reduce_kernel = None
+    _down_proj_kernel = None
+    _reduce_kernel = None
 
 
 def _applies(plan: Any, rows: int = 0, **_: Any) -> bool:
@@ -43,7 +46,8 @@ def _applies(plan: Any, rows: int = 0, **_: Any) -> bool:
         plan["triton"]
         and rows <= INT4_MOE_MAX_ROWS
         and _triton is not None
-        and _down_reduce_kernel is not None
+        and _down_proj_kernel is not None
+        and _reduce_kernel is not None
         and torch.cuda.is_available()
     )
 
@@ -81,9 +85,10 @@ def _launch_int4_moe(
     group_pack_i: int,
     traced: bool = False,
 ) -> None:
-    """Launches fused gate+up+SwiGLU followed by fused down projection and weighted reduction."""
+    """Launches fused gate+up+SwiGLU, parallel weighted down projection, and atomic-free reduction."""
     wrap_triton: Any = getattr(torch.library, "wrap_triton")
-    down_reduce_kernel: Any = wrap_triton(_down_reduce_kernel) if traced else _down_reduce_kernel
+    down_proj_kernel: Any = wrap_triton(_down_proj_kernel) if traced else _down_proj_kernel
+    reduce_kernel: Any = wrap_triton(_reduce_kernel) if traced else _reduce_kernel
 
     pairs = M * top_k
     h = torch.empty((pairs, I), dtype=torch.float32, device=x2.device)
@@ -108,26 +113,36 @@ def _launch_int4_moe(
         traced=traced,
     )
 
-    bn = 32
+    partial = torch.empty((pairs, K), dtype=torch.float32, device=x2.device)
+    bn = 64
     bk_pack_i = _largest_pow2_divisor(group_pack_i, 16)
-    down_reduce_kernel[((K + bn - 1) // bn, M)](
+    down_proj_kernel[((K + bn - 1) // bn, pairs)](
         h,
         ids_flat,
         weights_flat,
         down_qw,
         down_sc,
         down_qz,
-        y,
+        partial,
         E,
         K,
         I,
         n_groups_i,
-        top_k,
         GROUP_PACK=group_pack_i,
         BK_PACK=bk_pack_i,
         BN=bn,
         num_warps=4,
         num_stages=2,
+    )
+
+    block_k = 128
+    reduce_kernel[((K + block_k - 1) // block_k, M)](
+        partial,
+        y,
+        K,
+        TOP_K=top_k,
+        BLOCK_K=block_k,
+        num_warps=4,
     )
 
 
@@ -148,7 +163,7 @@ def _run_int4_moe(
     traced: bool = False,
 ) -> torch.Tensor:
     """Validates inputs and executes fused grouped INT4 MoE eagerly or through wrap_triton."""
-    if _down_reduce_kernel is None:
+    if _down_proj_kernel is None or _reduce_kernel is None:
         raise RuntimeError("Triton is not available")
     if not x.is_cuda:
         raise ValueError(f"gpu_triton requires CUDA tensors, got {x.device}")

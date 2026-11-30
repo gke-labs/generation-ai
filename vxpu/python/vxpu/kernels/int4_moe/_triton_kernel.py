@@ -12,36 +12,45 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Triton JIT kernel for fused grouped packed INT4 MoE down projection and reduction."""
+"""Triton JIT kernels for parallel weighted INT4 MoE down projection and reduction."""
 
 import triton
 import triton.language as tl
 
 
 @triton.jit
-def int4_moe_down_reduce_kernel(
+def int4_moe_down_proj_kernel(
     h_ptr,
     topk_ids_ptr,
     topk_weights_ptr,
     down_qw_ptr,
     down_sc_ptr,
     down_qz_ptr,
-    y_ptr,
+    partial_ptr,
     E,
     K,
     I,
     N_GROUPS_I,
-    TOP_K,
     GROUP_PACK: tl.constexpr,
     BK_PACK: tl.constexpr,
     BN: tl.constexpr,
 ):
-    """Computes fused down projection and deterministic weighted top-k reduction per token."""
+    """Computes weighted packed INT4 down projection across all active (token, top_k) pairs.
+
+    Parallelizing across both output column tiles and active (token, top_k) pairs keeps
+    all GPU SMs saturated at M=1 decode without wave-quantization tail stalls, hoists
+    zero-point subtraction out of the inner nibble loop, and folds routing weight scaling
+    into the fp32 partial output kept resident in L2 cache for reduction.
+    """
     pid_n = tl.program_id(0)
-    m = tl.program_id(1).to(tl.int64)
+    pair_idx = tl.program_id(1).to(tl.int64)
+
+    expert_id = tl.load(topk_ids_ptr + pair_idx).to(tl.int64)
+    valid_expert = (expert_id >= 0) & (expert_id < E)
 
     n_offs = pid_n.to(tl.int64) * BN + tl.arange(0, BN)
     n_mask = n_offs < K
+    load_mask = n_mask & valid_expert
     nz_offs = n_offs >> 3
     nz_shifts = ((n_offs & 7) * 4).to(tl.int32)
 
@@ -52,39 +61,59 @@ def int4_moe_down_reduce_kernel(
     ng64 = tl.cast(N_GROUPS_I, tl.int64)
     kp_arange = tl.arange(0, BK_PACK)
 
-    y_acc = tl.zeros((BN,), dtype=tl.float32)
-    base_pair = m * TOP_K
-    for r in range(0, TOP_K):
-        pair_idx = base_pair + r
-        expert_id = tl.load(topk_ids_ptr + pair_idx).to(tl.int64)
-        valid_expert = (expert_id >= 0) & (expert_id < E)
-        load_mask = n_mask & valid_expert
-        weight = tl.where(valid_expert, tl.load(topk_weights_ptr + pair_idx).to(tl.float32), 0.0)
+    qw_expert_off = expert_id * i_pack64 * k64
+    sc_expert_off = expert_id * ng64 * k64
+    qz_expert_off = expert_id * ng64 * kz64
+    h_base = h_ptr + pair_idx * i64
 
-        qw_expert_off = expert_id * i_pack64 * k64
-        sc_expert_off = expert_id * ng64 * k64
-        qz_expert_off = expert_id * ng64 * kz64
-        h_base = h_ptr + pair_idx * i64
+    acc = tl.zeros((BN,), dtype=tl.float32)
+    for g in range(0, N_GROUPS_I):
+        g_tile = tl.zeros((BK_PACK, BN), dtype=tl.float32)
+        h_sum_tile = tl.zeros((BK_PACK,), dtype=tl.float32)
+        kp_base = g * GROUP_PACK
+        for kp in range(0, GROUP_PACK, BK_PACK):
+            kp_offs = kp_base + kp + kp_arange
+            qw = tl.load(
+                down_qw_ptr + qw_expert_off + kp_offs[:, None] * k64 + n_offs[None, :],
+                mask=load_mask[None, :],
+                other=0,
+                eviction_policy="evict_first",
+            )
+            i_offs = kp_offs * 8
+            for b in tl.static_range(8):
+                h_b = tl.load(h_base + i_offs + b, eviction_policy="evict_last").to(tl.float32)
+                h_sum_tile += h_b
+                q_b = ((qw >> (b * 4)) & 0xF).to(tl.float32)
+                g_tile += q_b * h_b[:, None]
+        h_sum = tl.sum(h_sum_tile, axis=0)
+        s = tl.load(down_sc_ptr + sc_expert_off + g * k64 + n_offs, mask=load_mask, other=0.0).to(tl.float32)
+        z = (
+            (tl.load(down_qz_ptr + qz_expert_off + g * kz64 + nz_offs, mask=load_mask, other=0) >> nz_shifts) & 0xF
+        ).to(tl.float32)
+        acc += (tl.sum(g_tile, axis=0) - z * h_sum) * s
 
-        acc = tl.zeros((BN,), dtype=tl.float32)
-        for g in range(0, N_GROUPS_I):
-            s = tl.load(down_sc_ptr + sc_expert_off + g * k64 + n_offs, mask=load_mask, other=0.0).to(tl.float32)
-            z = (tl.load(down_qz_ptr + qz_expert_off + g * kz64 + nz_offs, mask=load_mask, other=0) >> nz_shifts) & 0xF
-            g_tile = tl.zeros((BK_PACK, BN), dtype=tl.float32)
-            kp_base = g * GROUP_PACK
-            for kp in range(0, GROUP_PACK, BK_PACK):
-                kp_offs = kp_base + kp + kp_arange
-                qw = tl.load(
-                    down_qw_ptr + qw_expert_off + kp_offs[:, None] * k64 + n_offs[None, :],
-                    mask=load_mask[None, :],
-                    other=0,
-                )
-                i_offs = kp_offs * 8
-                for b in tl.static_range(8):
-                    h_b = tl.load(h_base + i_offs + b).to(tl.float32)
-                    q_b = (((qw >> (b * 4)) & 0xF) - z[None, :]).to(tl.float32)
-                    g_tile += q_b * h_b[:, None]
-            acc += tl.sum(g_tile, axis=0) * s
-        y_acc += acc * weight
+    weight = tl.where(valid_expert, tl.load(topk_weights_ptr + pair_idx).to(tl.float32), 0.0)
+    tl.store(partial_ptr + pair_idx * k64 + n_offs, acc * weight, mask=n_mask)
 
-    tl.store(y_ptr + m * k64 + n_offs, y_acc.to(y_ptr.dtype.element_ty), mask=n_mask)
+
+@triton.jit
+def int4_moe_reduce_kernel(
+    partial_ptr,
+    y_ptr,
+    K,
+    TOP_K: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """Deterministically reduces weighted fp32 per-expert down projections across top_k."""
+    pid = tl.program_id(0).to(tl.int64)
+    m = tl.program_id(1).to(tl.int64)
+    k_offs = pid * BLOCK_K + tl.arange(0, BLOCK_K)
+    mask = k_offs < K
+    k64 = tl.cast(K, tl.int64)
+    base = m * TOP_K * k64
+
+    acc = tl.zeros((BLOCK_K,), dtype=tl.float32)
+    for r in tl.static_range(TOP_K):
+        acc += tl.load(partial_ptr + base + r * k64 + k_offs, mask=mask, other=0.0)
+
+    tl.store(y_ptr + m * k64 + k_offs, acc.to(y_ptr.dtype.element_ty), mask=mask)

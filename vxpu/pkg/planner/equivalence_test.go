@@ -711,9 +711,7 @@ class MultiOpInt4Model(nn.Module):
             q_rot, k_rot = torch.ops.vxpu.fused_qk_norm_rope(q_raw, k_raw, m.q_norm_weight, m.k_norm_weight, cos, sin, 1e-6)
             attn_delta = 0.1 * q_rot.reshape(bsz, seq_len, hidden) + 0.05 * k_rot.mean(dim=2, keepdim=True).expand(bsz, seq_len, num_heads, head_dim).reshape(bsz, seq_len, hidden)
             normed, h = torch.ops.vxpu.fused_add_rmsnorm(attn_delta, h, m.norm_weight, 1e-6)
-            probs = F.softmax(m.gate(normed).float(), dim=-1)
-            topk_w, topk_i = torch.topk(probs, k=top_k, dim=-1)
-            topk_w = (topk_w / topk_w.sum(dim=-1, keepdim=True)).to(dtype)
+            topk_w, topk_i = torch.ops.vxpu.moe_topk_softmax(m.gate(normed), top_k, True)
             h = h + 0.1 * torch.ops.vxpu.int4_moe(
                 normed, topk_i, topk_w,
                 m.gate_qweight, m.gate_scales, m.gate_qzeros,
@@ -935,6 +933,10 @@ func TestVerifyPlanEquivalence_GPU_FusedAddRMSNorm(t *testing.T) {
 
 func TestVerifyPlanEquivalence_GPU_FusedQKNormRope(t *testing.T) {
 	runRealGPUOpEquivalenceTest(t, "vxpu::fused_qk_norm_rope")
+}
+
+func TestVerifyPlanEquivalence_GPU_MoETopKSoftmax(t *testing.T) {
+	runRealGPUOpEquivalenceTest(t, "vxpu::moe_topk_softmax")
 }
 
 func TestVerifyPlanEquivalence_GPU_FullPlan(t *testing.T) {

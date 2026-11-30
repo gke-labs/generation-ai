@@ -547,10 +547,11 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
         bsz, seq_len, hidden = hidden_states.shape
         flat = hidden_states.reshape(-1, hidden)
         router_logits = cast(torch.Tensor, self.gate(flat))
-        weights, indices = torch.topk(F.softmax(router_logits, dim=-1, dtype=torch.float32), self.top_k, dim=-1)
-        if self.norm_topk_prob:
-            weights = weights / weights.sum(dim=-1, keepdim=True)
-        return cast(torch.Tensor, self.experts(flat, indices, weights.to(router_logits.dtype))).reshape(bsz, seq_len, hidden)
+        weights, indices = cast(
+            tuple[torch.Tensor, torch.Tensor],
+            ops.moe_topk_softmax(router_logits, self.top_k, self.norm_topk_prob),
+        )
+        return cast(torch.Tensor, self.experts(flat, indices, weights)).reshape(bsz, seq_len, hidden)
 
 
 class Qwen3MoeDecoderLayer(nn.Module):

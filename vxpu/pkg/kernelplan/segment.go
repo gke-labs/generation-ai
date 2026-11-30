@@ -939,7 +939,7 @@ func readSegmentsFromArchive(files []*zip.File, manifestBytes, bindingBytes []by
 			}
 
 			if (op == "vxpu::int4_linear" || op == "vxpu::int4_moe" || op == "vxpu::int4_moe_swiglu" ||
-				op == "vxpu::fused_add_rmsnorm" || op == "vxpu::fused_qk_norm_rope") &&
+				op == "vxpu::fused_add_rmsnorm" || op == "vxpu::fused_qk_norm_rope" || op == "vxpu::moe_topk_softmax") &&
 				len(model.GraphModule.Graph.TensorValues) > 0 {
 				inputShape := func(name string) ([]int, bool) {
 					for _, inp := range node.Inputs {
@@ -956,6 +956,21 @@ func readSegmentsFromArchive(files []*zip.File, manifestBytes, bindingBytes []by
 						cs.Rows = int32(qShape[0] * qShape[1])
 						if kShape, ok := inputShape("k"); ok && len(kShape) == 4 {
 							cs.Shapes = fmt.Sprintf("%dx%dx%d+%dx%d", qShape[0], qShape[1], qShape[2], kShape[2], qShape[3])
+						}
+					}
+				} else if op == "vxpu::moe_topk_softmax" {
+					if logitsShape, ok := inputShape("logits"); ok && len(logitsShape) >= 2 {
+						rows := 1
+						for _, d := range logitsShape[:len(logitsShape)-1] {
+							rows *= d
+						}
+						cs.Rows = int32(rows)
+						eDim := logitsShape[len(logitsShape)-1]
+						for _, inp := range node.Inputs {
+							if inp.Name == "top_k" && inp.Arg.AsInt != nil {
+								cs.Shapes = fmt.Sprintf("%dx%d k=%d", rows, eDim, *inp.Arg.AsInt)
+								break
+							}
 						}
 					}
 				} else if xShape, ok := inputShape("x"); ok && (len(xShape) >= 2 || (op == "vxpu::fused_add_rmsnorm" && len(xShape) >= 1)) {

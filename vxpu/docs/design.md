@@ -201,8 +201,9 @@ The `gpu_triton` variant targets single-token and small-batch decode on CUDA
 (`M <= 8`) with zero host-device synchronization so it remains CUDA-graph
 capturable, and lowers through `vxpu_triton::int4_moe` into AOTInductor
 packages. It dispatches all active `(token, top_k)` pairs in a fused
-gate+up+SwiGLU Triton kernel followed by a fused down-projection and
-deterministic weighted top-k reduction kernel, unpacking 4-bit weights in
+gate+up+SwiGLU Triton kernel followed by a parallel weighted INT4
+down-projection kernel across `(output_tiles, active_pairs)` and a deterministic
+atomic-free Triton reduction across `top_k`, unpacking 4-bit weights in
 registers without materializing FP16 or BF16 weights in HBM. Because sparse
 MoE reads only active experts rather than all `E` experts in the bank,
 `vxpu.kernels.int4_moe.active_bytes` reports the active expert weight and
@@ -222,6 +223,19 @@ and up projections in registers, and writes only the final SwiGLU output to
 HBM. `vxpu::int4_moe` shares this fused Triton kernel for its gate+up+SwiGLU
 stage, and `vxpu.kernels.int4_moe_swiglu.active_bytes` accounts for active
 expert bytes during `kernel-check` and `kernel-score`.
+
+**MoE Router Top-K Softmax (`vxpu::moe_topk_softmax`).** `vxpu::moe_topk_softmax`
+fuses fp32 router softmax, deterministic top-k expert selection, and optional
+top-k weight renormalization into one op. The op takes router logits `[..., E]`,
+`top_k`, and `renormalize`, and returns `(topk_weights [..., top_k], topk_ids [..., top_k])`
+with weights in `logits.dtype` and indices in `int64`. Both the `reference` and
+`gpu_triton` implementations break equal-probability ties deterministically in
+favor of the lowest expert index.
+
+The `gpu_triton` variant targets decode on CUDA (`M <= 8`) and lowers through
+`vxpu_triton::moe_topk_softmax` into AOTInductor and CUDA graph packages. Each
+program computes fp32 softmax for one token row in registers and selects `top_k`
+winners in a single launch without intermediate HBM round-trips.
 
 The coordinator can set the plan's switches. A model registered with
 `vxpu register --plan VXPU_NAME=VALUE` keeps that plan in modelstore, and
