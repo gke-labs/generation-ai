@@ -58,8 +58,8 @@ from .plan import ConfigError, Plan, env_text
 from .plan import record as plan_record
 from .stepgraph import StepGraph
 from .telemetry import Recorder, segment_info
-from .rehydrate import (DTYPES, advise_random, derived_tensor, fetch_stacked, fetch_tensor,
-                        load_program, share_state)
+from .rehydrate import (DTYPES, advise_random, derived_tensor, fetch_stacked_batch, fetch_tensor,
+                        fetch_tensors, load_program, share_state)
 
 
 class FileTable:
@@ -245,7 +245,7 @@ def _has_tokenizer_files(repo):
 
 def fetch_bound_tensors(bound, files, shared, device, cas_dir=None, stop_event=None,
                         bytes_callback=None, copy_worker_hook=None):
-    """Fetch bound tensors concurrently using a 16-way thread pool and copy to device.
+    """Fetch bound tensors with coalesced range reads and copy them to device.
 
     On CUDA, uses a dedicated stream with pinned memory. Updates bytes_callback
     per downloaded tensor and stops early if stop_event is set.
@@ -306,30 +306,23 @@ def fetch_bound_tensors(bound, files, shared, device, cas_dir=None, stop_event=N
             except queue.Full:
                 pass
 
+    refs = [ref for _, ref in bound]
+
+    def on_tensor(idx, tensor, downloaded):
+        put_item((bound[idx][0], tensor, downloaded))
+
     try:
-        with ThreadPoolExecutor(max_workers=16) as pool:
-            pending = {}
-            for i, (fqn, ref) in enumerate(bound):
-                if stop_event is not None and stop_event.is_set():
-                    break
-                if copy_error:
-                    raise copy_error[0]
-                pending[i] = pool.submit(fetch_tensor, ref, files, cas_dir, stop_event=stop_event)
-                if len(pending) >= 32:
-                    j = min(pending)
-                    tensor, downloaded = pending.pop(j).result()
-                    if stop_event is not None and stop_event.is_set():
-                        break
-                    put_item((bound[j][0], tensor, downloaded))
-            for j in sorted(pending):
-                if stop_event is not None and stop_event.is_set():
-                    break
-                if copy_error:
-                    raise copy_error[0]
-                tensor, downloaded = pending.pop(j).result()
-                if stop_event is not None and stop_event.is_set():
-                    break
-                put_item((bound[j][0], tensor, downloaded))
+        fetch_tensors(
+            refs,
+            files,
+            on_tensor,
+            cas_dir=cas_dir,
+            workers=16,
+            stop_event=stop_event,
+        )
+    except RuntimeError:
+        if stop_event is None or not stop_event.is_set():
+            raise
     finally:
         q.put(None)
         copy_thread.join()
@@ -346,18 +339,19 @@ def fetch_stacked_tensors(stacked, tensors_manifest, files, shared, device, cas_
     if not stacked:
         return 0.0
     t_start = time.time()
-    for fqn, spec in stacked.items():
-        if stop_event is not None and stop_event.is_set():
-            return time.time() - t_start
-        tensor, downloaded = fetch_stacked(
-            spec, tensors_manifest, files, cas_dir, stop_event=stop_event
-        )
-        if stop_event is not None and stop_event.is_set():
-            return time.time() - t_start
-        shared[fqn] = tensor.to(device)
-        del tensor
-        if bytes_callback:
-            bytes_callback(downloaded)
+    try:
+        for fqn, tensor, downloaded in fetch_stacked_batch(
+            stacked, tensors_manifest, files, cas_dir=cas_dir, stop_event=stop_event
+        ):
+            if stop_event is not None and stop_event.is_set():
+                return time.time() - t_start
+            shared[fqn] = tensor.to(device)
+            del tensor
+            if bytes_callback:
+                bytes_callback(downloaded)
+    except RuntimeError:
+        if stop_event is None or not stop_event.is_set():
+            raise
     return time.time() - t_start
 
 
