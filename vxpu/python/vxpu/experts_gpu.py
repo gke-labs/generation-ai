@@ -40,8 +40,7 @@ Which experts start hot is a placement, from the engine's own statistics
 statistics the engine keeps (#316, #348).
 
 With gpu_experts_moves, the residency then follows the traffic. Every
-layer scores its experts as the offline simulator found best
-(expert_sim.py, #369): their selections over all the traffic so far
+layer scores its experts by their selections over all the traffic so far
 (seeded with the placement's counts), mixed with the current request's
 own, prefill included, each normalized; a request is concentrated, and
 its prompt says much about its decode. When a cold expert outscores the
