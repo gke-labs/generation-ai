@@ -18,6 +18,7 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -67,8 +68,8 @@ func init() {
 				time.Sleep(100 * time.Millisecond)
 			}
 		case "large-output":
-			chunk := strings.Repeat("A", 1024*1024)
-			for range 64 {
+			chunk := strings.Repeat("A", MaxOutputBytes)
+			for range 8 {
 				os.Stdout.WriteString(chunk)
 			}
 			os.Stdout.WriteString("\rprogress 100%\n")
@@ -144,8 +145,10 @@ func init() {
 func testServer(t *testing.T) *Server {
 	workDir := t.TempDir()
 	return &Server{
-		WorkRoot: workDir,
-		Host:     "127.0.0.1",
+		WorkRoot:    workDir,
+		Host:        "127.0.0.1",
+		childStdout: io.Discard,
+		childStderr: io.Discard,
 		Processes: map[string]ProcessConfig{
 			"serve": {
 				Binary: os.Args[0],
