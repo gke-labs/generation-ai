@@ -532,6 +532,7 @@ func cmdPlanEmit(ctx context.Context, args []string) error {
 	machine := flags.String("machine", "c3d-standard-60", "target machine kind name (catalog machine)")
 	machineKind := flags.String("machine-kind", "", "explicit target machine kind (for example, cpu:...:avx512 or gpu:nvidia l4)")
 	goalFlag := flags.String("goal", "pass-through", "planning goal: pass-through or speed")
+	plainTorch := flags.Bool("plain-torch", false, "force every segment to SEGMENT_RUN_PLAIN_TORCH with no compiled package")
 	storeURL := flags.String("modelstore", "", "modelstore URL")
 	draftArtifact := flags.String("draft-artifact", "", "separate draft-model artifact directory for speculative decoding")
 	runRecordPath := flags.String("run-record", "", "measured run record (PlanFile) providing draft acceptance counts and timings for planner-chosen speculative depth")
@@ -661,6 +662,20 @@ func cmdPlanEmit(ctx context.Context, args []string) error {
 	})
 	if err != nil {
 		return fmt.Errorf("emit plan: %w", err)
+	}
+	if *plainTorch {
+		plan.Knobs = nil
+		for _, site := range plan.GetSites() {
+			site.Body = "reference"
+		}
+		for _, seg := range plan.GetSegments() {
+			seg.Run = planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH
+			seg.PackageKey = ""
+		}
+		plan.PlanHash = ""
+		if err := kernelplan.EnsurePlanIdentity(plan); err != nil {
+			return fmt.Errorf("recompute plain-torch plan identity: %w", err)
+		}
 	}
 
 	var data []byte

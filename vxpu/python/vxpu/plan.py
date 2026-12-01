@@ -528,6 +528,29 @@ def _check_knob_types(knobs: Any) -> None:
                 raise ConfigError(f"VXPU_PLAN_TABLE: knob {name} must be an integer, got {value!r}")
 
 
+def _table_from_plan_file(plan_file: plan_pb2.PlanFile) -> dict[str, Any] | None:
+    """Builds a kernel table from non-host PlanFile site bodies for eager dispatch."""
+    site_bodies = {s.id: s.body for s in plan_file.sites if s.id and s.body}
+    by_op: dict[str, set[str]] = {}
+    for seg in plan_file.segments:
+        if seg.host:
+            continue
+        for cs in seg.call_sites:
+            if not cs.op or cs.op not in REGISTRY:
+                continue
+            body = site_bodies.get(cs.node) or cs.body
+            if body:
+                by_op.setdefault(cs.op, set()).add(body)
+    sites = [
+        {"op": op, "impl": next(iter(bodies))}
+        for op, bodies in sorted(by_op.items())
+        if len(bodies) == 1
+    ]
+    if not sites:
+        return None
+    return load_table(json.dumps({"sites": sites}))
+
+
 def table_entry(table, op, site=None, shapes=None):
     """Returns the table entry for a call.
 
@@ -782,7 +805,14 @@ class Plan:
                   "record in-graph device phase stamps at node start and end")
         # the kernel table: the planner's choice of body per call site and the kernels' knobs
         text, src = env_text("VXPU_PLAN_TABLE", None)
-        self.table = load_table(text) if text else None
+        if text:
+            self.table = load_table(text)
+        elif plan_file is not None:
+            self.table = _table_from_plan_file(plan_file)
+            if self.table is not None:
+                src = "plan_file"
+        else:
+            self.table = None
         if self.table is not None:
             wanted = self.table.get("gpu")
             if wanted and self.hardware.get("gpu") and wanted != self.hardware["gpu"]:

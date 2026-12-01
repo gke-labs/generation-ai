@@ -465,7 +465,8 @@ class ExecutorServicer(vxpu_pb2_grpc.ExecutorServicer):
                 new_prompt_tokens=reply["new_prompt_tokens"],
                 generated=reply["generated"],
                 prefill_ms=float(reply["prefill_ms"]),
-                ms_per_token=float(reply["ms_per_token"]))
+                ms_per_token=float(reply["ms_per_token"]),
+                peak_gpu_bytes=int(reply.get("peak_gpu_bytes", 0)))
             return vxpu_pb2.ExecuteChatResponse(
                 response=chat_resp,
                 telemetry_json=json.dumps(reply["telemetry"]) if "telemetry" in reply else "")
@@ -592,7 +593,8 @@ class ExecutorServicer(vxpu_pb2_grpc.ExecutorServicer):
                         prefilled_tokens=chunk["prefilled_tokens"],
                         generated=chunk["generated"],
                         prefill_ms=float(chunk["prefill_ms"]),
-                        ms_per_token=float(chunk["ms_per_token"]))
+                        ms_per_token=float(chunk["ms_per_token"]),
+                        peak_gpu_bytes=int(chunk.get("peak_gpu_bytes", 0)))
                     exec_resp = vxpu_pb2.ExecuteResponse(
                         response=gen_resp,
                         telemetry_json=(json.dumps(chunk["telemetry"])
