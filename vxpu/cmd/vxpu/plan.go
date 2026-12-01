@@ -487,11 +487,19 @@ func cmdPlanStep(ctx context.Context, args []string) error {
 	return os.WriteFile(*outPath, outBytes, 0644)
 }
 
+// validateSpeculationDepth verifies that specDepth is -1 for planner-chosen depth or within [0, math.MaxInt32].
+func validateSpeculationDepth(specDepth int) error {
+	if specDepth < -1 || specDepth > math.MaxInt32 {
+		return fmt.Errorf("--speculation-depth must be -1 (planner-chosen) or in [0, %d], got %d", math.MaxInt32, specDepth)
+	}
+	return nil
+}
+
 // buildSpeculationOptions translates CLI speculation flags into kernelplan.SpeculationOptions.
 // It returns (nil, nil) when none of the speculation flags are configured.
 func buildSpeculationOptions(draftArtifact, runRecordPath string, specDepth int) (*kernelplan.SpeculationOptions, error) {
-	if specDepth < -1 || specDepth > math.MaxInt32 {
-		return nil, fmt.Errorf("--speculation-depth must be -1 (planner-chosen) or in [0, %d], got %d", math.MaxInt32, specDepth)
+	if err := validateSpeculationDepth(specDepth); err != nil {
+		return nil, err
 	}
 	if draftArtifact == "" && runRecordPath == "" && specDepth == -1 {
 		return nil, nil
