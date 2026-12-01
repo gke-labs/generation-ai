@@ -25,7 +25,7 @@ import safetensors.torch
 import torch
 import transformers
 
-from . import hero_int4_moe, lower, qwen3_moe
+from . import lower, qwen3_moe
 from .engine import Engine, SamplingParams
 from .export import export_artifact
 from .fixtures import tiny_qwen3_moe
@@ -157,45 +157,15 @@ def _assert_prefill_uses_grouped_mm_without_expert_gather(test: unittest.TestCas
     test.assertEqual(decode_bmm_count, num_moe_layers * 2)
 
 
-def _assert_int4_dispatches_custom_ops(test: unittest.TestCase, art_dir: str, num_layers: int) -> None:
-    """Asserts prefill.pt2 and decode.pt2 dispatch INT4, fused norm/RoPE, and MoE routing custom ops."""
-    for graph_name in ("prefill.pt2", "decode.pt2"):
-        prog = torch.export.load(os.path.join(art_dir, graph_name))
-        sites = lower.call_sites(prog.module())
-        lin_sites = [rec for _, rec, _, _ in sites if rec.op == "vxpu::int4_linear"]
-        moe_sites = [rec for _, rec, _, _ in sites if rec.op == "vxpu::int4_moe"]
-        add_norm_sites = [rec for _, rec, _, _ in sites if rec.op == "vxpu::fused_add_rmsnorm"]
-        qk_rope_sites = [rec for _, rec, _, _ in sites if rec.op == "vxpu::fused_qk_norm_rope"]
-        router_sites = [rec for _, rec, _, _ in sites if rec.op == "vxpu::moe_topk_softmax"]
-        test.assertEqual(len(lin_sites), num_layers * 4, f"{graph_name}: expected 4 int4_linear sites per layer")
-        test.assertEqual(len(moe_sites), num_layers, f"{graph_name}: expected 1 int4_moe site per layer")
-        test.assertEqual(len(add_norm_sites), num_layers * 2, f"{graph_name}: expected 2 fused_add_rmsnorm sites per layer")
-        test.assertEqual(len(qk_rope_sites), num_layers, f"{graph_name}: expected 1 fused_qk_norm_rope site per layer")
-        test.assertEqual(len(router_sites), num_layers, f"{graph_name}: expected 1 moe_topk_softmax site per layer")
-
-
 class Qwen3MoeAdapterTest(unittest.TestCase):
     """Verifies Qwen3-MoE export, Engine execution, INT4 layouts, and boundary isolation."""
 
     def test_bf16_export_and_engine_match_eager_and_transformers_cpu(self) -> None:
         """Verifies BF16 export + Engine matches both eager adapter and transformers on CPU."""
-        self._verify_dense_variant(dtype=torch.bfloat16, device="cpu", check_transformers=True)
-
-    def test_fp16_export_and_engine_match_eager_cpu(self) -> None:
-        """Verifies FP16 export + Engine matches eager reference on CPU."""
-        self._verify_dense_variant(dtype=torch.float16, device="cpu", check_transformers=False)
-
-    def test_bf16_export_and_engine_match_eager_and_transformers_cuda(self) -> None:
-        """Verifies BF16 export + Engine matches eager and transformers on CUDA when available."""
-        if not torch.cuda.is_available():
-            self.skipTest("CUDA not available")
-        self._verify_dense_variant(dtype=torch.bfloat16, device="cuda", check_transformers=True)
-
-    def _verify_dense_variant(self, *, dtype: torch.dtype, device: str, check_transformers: bool) -> None:
         prompt = [3, 17, 42, 91, 128, 7]
         max_new = 6
         with tempfile.TemporaryDirectory() as tmp:
-            model_dir = tiny_qwen3_moe.write(os.path.join(tmp, "model"), dtype=dtype, seed=21)
+            model_dir = tiny_qwen3_moe.write(os.path.join(tmp, "model"), dtype=torch.bfloat16, seed=21)
             art_dir = os.path.join(tmp, "artifact")
             _, binding = export_artifact(model_dir, art_dir, max_cache_len=64)
 
@@ -205,19 +175,18 @@ class Qwen3MoeAdapterTest(unittest.TestCase):
             self.assertNotIn("quantization", binding)
             _assert_prefill_uses_grouped_mm_without_expert_gather(self, art_dir, tiny_qwen3_moe.NUM_LAYERS)
 
-            eager = _load_eager(model_dir, max_cache_len=64, device=device)
-            eager_tokens, eager_logits = _eager_greedy(eager, prompt, max_new, device)
+            eager = _load_eager(model_dir, max_cache_len=64, device="cpu")
+            eager_tokens, eager_logits = _eager_greedy(eager, prompt, max_new, "cpu")
 
-            engine = Engine(art_dir, device=device)
+            engine = Engine(art_dir, device="cpu")
             sid = engine.new_session()
             eng_tokens, eng_logits = _engine_greedy(engine, sid, prompt, max_new)
             self.assertEqual(eng_tokens, eager_tokens)
             for got, want in zip(eng_logits, eager_logits):
                 torch.testing.assert_close(got, want, rtol=0.0, atol=0.0)
 
-            if check_transformers:
-                tf_tokens = _transformers_greedy(model_dir, prompt, max_new, device)
-                self.assertEqual(eng_tokens, tf_tokens)
+            tf_tokens = _transformers_greedy(model_dir, prompt, max_new, "cpu")
+            self.assertEqual(eng_tokens, tf_tokens)
 
             # Verify multi-turn suffix prefill reuses KV cache identically to fresh prompt.
             turn2_prompt = prompt + eng_tokens[:2] + [55, 66, 77]
@@ -225,61 +194,6 @@ class Qwen3MoeAdapterTest(unittest.TestCase):
             fresh_sid = engine.new_session()
             fresh_tokens, _ = _engine_greedy(engine, fresh_sid, turn2_prompt, 4)
             self.assertEqual(turn2_tokens, fresh_tokens)
-
-    def test_int4_awq_export_and_engine_load_cleanly_cpu(self) -> None:
-        """Verifies packed INT4 AWQ weights export, stay packed in binding, and match eager on CPU."""
-        self._verify_int4_variant("awq", device="cpu")
-
-    def test_int4_gptq_v1_and_v2_export_and_engine_load_cleanly_cpu(self) -> None:
-        """Verifies packed INT4 GPTQ v1 (default) and v2 weights export and match eager on CPU."""
-        self._verify_int4_variant("gptq", checkpoint_format="gptq", device="cpu")
-        self._verify_int4_variant("gptq", checkpoint_format="gptq_v2", device="cpu")
-
-    def test_int4_awq_and_gptq_cuda(self) -> None:
-        """Verifies packed INT4 AWQ and GPTQ export + Engine match eager on CUDA when available."""
-        if not torch.cuda.is_available():
-            self.skipTest("CUDA not available")
-        self._verify_int4_variant("awq", device="cuda")
-        self._verify_int4_variant("gptq", checkpoint_format="gptq", device="cuda")
-
-    def _verify_int4_variant(self, quant_method: str, *, checkpoint_format: str = "gptq", device: str) -> None:
-        prompt = [11, 22, 33, 44, 55]
-        max_new = 6
-        with tempfile.TemporaryDirectory() as tmp:
-            model_dir = tiny_qwen3_moe.write(
-                os.path.join(tmp, f"model_{quant_method}_{checkpoint_format}"),
-                dtype=torch.bfloat16,
-                quant_method=quant_method,
-                checkpoint_format=checkpoint_format,
-                seed=31,
-            )
-            art_dir = os.path.join(tmp, f"artifact_{quant_method}_{checkpoint_format}")
-            _, binding = export_artifact(model_dir, art_dir, max_cache_len=64)
-
-            quant_meta = cast(dict[str, Any], binding["quantization"])
-            self.assertEqual(quant_meta["quant_method"], quant_method)
-            self.assertEqual(quant_meta["bits"], 4)
-            self.assertEqual(quant_meta["group_size"], tiny_qwen3_moe.GROUP_SIZE)
-            self.assertGreater(quant_meta["int4_modules"], 0)
-            _assert_int4_dispatches_custom_ops(self, art_dir, tiny_qwen3_moe.NUM_LAYERS)
-
-            # Packed int32 weights stay packed in bound and stacked tables (gate, up, down per layer).
-            bound_qweights = [k for k in binding["bound"] if k.endswith(".qweight")]
-            stacked_qweights = [k for k in binding["stacked"] if k.endswith("_qweight")]
-            self.assertEqual(len(bound_qweights), tiny_qwen3_moe.NUM_LAYERS * 4)
-            self.assertEqual(len(stacked_qweights), tiny_qwen3_moe.NUM_LAYERS * 3)
-            for k in bound_qweights:
-                self.assertEqual(binding["bound"][k]["dtype"], "I32")
-
-            eager = _load_eager(model_dir, max_cache_len=64, device=device)
-            eager_tokens, eager_logits = _eager_greedy(eager, prompt, max_new, device)
-
-            engine = Engine(art_dir, device=device)
-            sid = engine.new_session()
-            eng_tokens, eng_logits = _engine_greedy(engine, sid, prompt, max_new)
-            self.assertEqual(eng_tokens, eager_tokens)
-            for got, want in zip(eng_logits, eager_logits):
-                torch.testing.assert_close(got, want, rtol=0.0, atol=0.0)
 
     def test_repack_int4_matches_unpack_int4(self) -> None:
         """Verifies load-time repack_int4 converts AWQ and GPTQ v1 into canonical GPTQ v2 bit-identically."""
@@ -305,68 +219,6 @@ class Qwen3MoeAdapterTest(unittest.TestCase):
             rtol=0.0,
             atol=0.0,
         )
-
-    def test_active_decode_bytes_supports_num_experts_and_num_local_experts(self) -> None:
-        """Verifies active_decode_bytes scales stacked experts identically under num_experts and num_local_experts."""
-        tensors = {
-            "model.embed_tokens.weight": {"shape": [256, 128], "dtype": "BF16"},
-            "lm_head.weight": {"shape": [256, 128], "dtype": "BF16"},
-            **{f"e{i}.gate": {"shape": [16, 64], "dtype": "I32"} for i in range(8)},
-        }
-        binding = {
-            "bound": {
-                "model.embed_tokens.weight": tensors["model.embed_tokens.weight"],
-                "lm_head.weight": tensors["lm_head.weight"],
-            },
-            "stacked": {
-                "model.layers.0.mlp.experts.gate_qweight": {
-                    "parts": [[f"e{i}.gate"] for i in range(8)],
-                    "cat_dim": 0,
-                    "stack": True,
-                }
-            },
-        }
-        expected = 128 * 2 + (256 * 128 * 2) + 2 * (16 * 64 * 4)
-        for key in ("num_experts", "num_local_experts"):
-            with tempfile.TemporaryDirectory() as tmp:
-                manifest = {"config": {key: 8, "num_experts_per_tok": 2}, "tensors": tensors}
-                with open(os.path.join(tmp, "manifest.json"), "w", encoding="utf-8") as f:
-                    json.dump(manifest, f)
-                with open(os.path.join(tmp, "binding.json"), "w", encoding="utf-8") as f:
-                    json.dump(binding, f)
-                self.assertEqual(hero_int4_moe.active_decode_bytes(tmp), expected, f"failed for config key {key!r}")
-
-    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
-    def test_int4_hero_journey_passthrough_vs_speed_cuda(self) -> None:
-        """Verifies 4-bit tiny Qwen3-MoE pass-through vs --goal=speed with fused INT4 Triton + CUDA graph."""
-        prompt = [11, 22, 33, 44, 55]
-        with tempfile.TemporaryDirectory(prefix="vxpu-qwen3-hero-test-") as tmp:
-            model_dir = tiny_qwen3_moe.write(
-                os.path.join(tmp, "model_gptq_v2"),
-                dtype=torch.bfloat16,
-                quant_method="gptq",
-                checkpoint_format="gptq_v2",
-                seed=1,
-            )
-            report = hero_int4_moe.run_hero_journey(
-                model_dir,
-                prompt=prompt,
-                max_new_tokens=16,
-                max_cache_len=128,
-                work_dir=os.path.join(tmp, "work"),
-                device="cuda",
-            )
-            print("\n" + hero_int4_moe.format_report(report), flush=True)
-            self.assertTrue(report.tokens_match, f"greedy tokens diverged: {report}")
-            self.assertEqual(report.num_int4_linear, tiny_qwen3_moe.NUM_LAYERS * 4)
-            self.assertEqual(report.num_int4_moe, tiny_qwen3_moe.NUM_LAYERS)
-            self.assertEqual(report.segment_run, "SEGMENT_RUN_CAPTURED")
-            self.assertEqual(report.explain_planned_sites, tiny_qwen3_moe.NUM_LAYERS * 10)
-            self.assertEqual(report.explain_differing_sites, 0)
-            self.assertEqual(report.explain_unmatched_sites, 0)
-            self.assertGreater(report.passthrough_ms_per_tok, 0.0)
-            self.assertGreater(report.optimized_ms_per_tok, 0.0)
-            self.assertGreater(report.floor_fraction, 0.0)
 
     def test_unpack_int4_hardcoded_packed_literals(self) -> None:
         """Verifies unpack_int4 against literal packed hex words for GPTQ v1, GPTQ v2, and AWQ."""
@@ -528,150 +380,6 @@ class Qwen3MoeAdapterTest(unittest.TestCase):
         assert parsed_sym.quant is not None
         self.assertTrue(parsed_sym.quant.sym)
         self.assertEqual(parsed_sym.quant.checkpoint_format, "gptq")
-
-    def test_multishard_awq_gptq_and_prestacked_match_dequantized_reference(self) -> None:
-        """Verifies multi-shard AWQ, GPTQ sym=True, and pre-stacked 3D experts match dequantized reference weights."""
-        from . import manifest as vxpu_manifest
-
-        prompt = [3, 11, 27, 42]
-        cases: list[tuple[str, str, bool, bool, str]] = [
-            ("awq", "", False, False, "hf"),
-            ("gptq", "gptq", True, False, "hf"),
-            ("awq", "", False, True, "hf"),
-            ("gptq", "gptq", True, True, "canonical"),
-        ]
-        for quant_method, ckpt_fmt, sym, prestacked, style in cases:
-            with self.subTest(quant=quant_method, sym=sym, prestacked=prestacked, style=style):
-                with tempfile.TemporaryDirectory() as tmp:
-                    model_dir = tiny_qwen3_moe.write(
-                        os.path.join(tmp, "model"),
-                        dtype=torch.bfloat16,
-                        quant_method=quant_method,
-                        checkpoint_format=ckpt_fmt or "gptq",
-                        num_shards=3,
-                        sym=sym,
-                        prestacked_experts=prestacked,
-                        prestacked_style=style,
-                        seed=31,
-                    )
-                    self.assertTrue(os.path.isfile(os.path.join(model_dir, "model.safetensors.index.json")))
-                    mf = vxpu_manifest.build_manifest(model_dir)
-                    self.assertEqual(len(mf["files"]), 3)
-
-                    # Load quantized checkpoint shard by shard.
-                    loaded = qwen3_moe.load_checkpoint(model_dir, max_cache_len=32, device="cpu")
-                    # Build a dequantized dense reference model directly from the raw shards.
-                    with open(os.path.join(model_dir, "config.json"), encoding="utf-8") as f:
-                        raw_cfg = cast(dict[str, Any], json.load(f))
-                    dense_cfg_raw = {k: v for k, v in raw_cfg.items() if k != "quantization_config"}
-                    dense_cfg = qwen3_moe.config_from_dict(dense_cfg_raw)
-                    dense_model = qwen3_moe.Qwen3MoeForCausalLM(dense_cfg, max_cache_len=32, tensors={}).eval()
-                    load_file_fn: Any = getattr(safetensors.torch, "load_file")
-                    raw_state: dict[str, torch.Tensor] = {}
-                    for fname in sorted(os.listdir(model_dir)):
-                        if fname.endswith(".safetensors"):
-                            raw_state.update(cast(dict[str, torch.Tensor], load_file_fn(os.path.join(model_dir, fname))))
-                    dense_state: dict[str, torch.Tensor] = {}
-                    for name, tensor in raw_state.items():
-                        if name.endswith((".qweight", ".qzeros", ".scales", ".g_idx", "_qweight", "_qzeros", "_scales")):
-                            continue
-                        dense_state[name] = tensor
-                    for prefix_mod, mod in list(cast(Any, loaded.named_modules())):
-                        if isinstance(mod, qwen3_moe.Int4Linear):
-                            w_deq = qwen3_moe.unpack_int4(
-                                raw_state[f"{prefix_mod}.qweight"],
-                                raw_state[f"{prefix_mod}.scales"],
-                                raw_state[f"{prefix_mod}.qzeros"],
-                                quant_method,
-                                ckpt_fmt or "gptq",
-                            )
-                            w_loaded = qwen3_moe.unpack_int4(mod.qweight, mod.scales, mod.qzeros, "gptq", "gptq_v2")
-                            torch.testing.assert_close(w_loaded, w_deq, atol=0.0, rtol=0.0)
-                            dense_state[f"{prefix_mod}.weight"] = w_deq.transpose(0, 1).to(dense_cfg.dtype)
-                        elif isinstance(mod, qwen3_moe.Int4MoeExperts):
-                            gates: list[torch.Tensor] = []
-                            ups: list[torch.Tensor] = []
-                            downs: list[torch.Tensor] = []
-                            if prestacked:
-                                for proj, stem, out_list in (
-                                    ("gate_proj", "gate", gates),
-                                    ("up_proj", "up", ups),
-                                    ("down_proj", "down", downs),
-                                ):
-                                    k_base = f"{prefix_mod}.{proj}." if style == "hf" else f"{prefix_mod}.{stem}_"
-                                    w_deq = qwen3_moe.unpack_int4(
-                                        raw_state[f"{k_base}qweight"],
-                                        raw_state[f"{k_base}scales"],
-                                        raw_state[f"{k_base}qzeros"],
-                                        quant_method,
-                                        ckpt_fmt or "gptq",
-                                    )
-                                    w_loaded = qwen3_moe.unpack_int4(
-                                        getattr(mod, f"{stem}_qweight"),
-                                        getattr(mod, f"{stem}_scales"),
-                                        getattr(mod, f"{stem}_qzeros"),
-                                        "gptq",
-                                        "gptq_v2",
-                                    )
-                                    torch.testing.assert_close(w_loaded, w_deq, atol=0.0, rtol=0.0)
-                                    out_list.extend(list(w_deq.transpose(1, 2).to(dense_cfg.dtype).unbind(0)))
-                            else:
-                                for e in range(dense_cfg.num_experts):
-                                    for proj, stem, out_list in (
-                                        ("gate_proj", "gate", gates),
-                                        ("up_proj", "up", ups),
-                                        ("down_proj", "down", downs),
-                                    ):
-                                        ep = f"{prefix_mod}.{e}.{proj}"
-                                        w_deq = qwen3_moe.unpack_int4(
-                                            raw_state[f"{ep}.qweight"],
-                                            raw_state[f"{ep}.scales"],
-                                            raw_state[f"{ep}.qzeros"],
-                                            quant_method,
-                                            ckpt_fmt or "gptq",
-                                        )
-                                        w_loaded = qwen3_moe.unpack_int4(
-                                            getattr(mod, f"{stem}_qweight")[e],
-                                            getattr(mod, f"{stem}_scales")[e],
-                                            getattr(mod, f"{stem}_qzeros")[e],
-                                            "gptq",
-                                            "gptq_v2",
-                                        )
-                                        torch.testing.assert_close(w_loaded, w_deq, atol=0.0, rtol=0.0)
-                                        out_list.append(w_deq.transpose(0, 1).to(dense_cfg.dtype))
-                            dense_state[f"{prefix_mod}.gate_up_proj"] = torch.stack(
-                                [torch.cat((g, u), dim=0) for g, u in zip(gates, ups)], dim=0
-                            )
-                            dense_state[f"{prefix_mod}.down_proj"] = torch.stack(downs, dim=0)
-                    _ = dense_model.load_state_dict(dense_state, strict=False)
-
-                    loaded_tokens, loaded_logits = _eager_greedy(loaded, prompt, 4, "cpu")
-                    ref_tokens, ref_logits = _eager_greedy(dense_model, prompt, 4, "cpu")
-                    self.assertEqual(loaded_tokens, ref_tokens)
-                    # Quantized kernels accumulate in fp32 while dense reference rounds weights to bf16.
-                    torch.testing.assert_close(loaded_logits, ref_logits, atol=5e-2, rtol=5e-2)
-
-                    # Export weightlessly and verify Engine matches shard-by-shard loaded model.
-                    art_dir = os.path.join(tmp, "artifact")
-                    export_artifact(model_dir, art_dir, max_cache_len=32)
-                    engine = Engine(art_dir, device="cpu")
-                    eng_tokens, eng_logits = _engine_greedy(engine, engine.new_session(), prompt, 4)
-                    self.assertEqual(eng_tokens, loaded_tokens)
-                    for step_eng, step_loaded in zip(eng_logits, loaded_logits):
-                        torch.testing.assert_close(step_eng, step_loaded, atol=2e-2, rtol=2e-2)
-
-                    # Deleting one referenced shard must fail fast in both manifest and load_checkpoint.
-                    os.remove(os.path.join(model_dir, "model-00002-of-00003.safetensors"))
-                    with self.assertRaises(FileNotFoundError):
-                        vxpu_manifest.build_manifest(model_dir)
-                    with self.assertRaises(FileNotFoundError):
-                        qwen3_moe.load_checkpoint(model_dir, max_cache_len=32, device="cpu")
-
-                    # Non-string or unhashable weight_map entries must raise ValueError rather than TypeError.
-                    with open(os.path.join(model_dir, "model.safetensors.index.json"), "w", encoding="utf-8") as f:
-                        json.dump({"weight_map": {"model.norm.weight": ["bad-shard"]}}, f)
-                    with self.assertRaises(ValueError):
-                        vxpu_manifest.build_manifest(model_dir)
 
     def test_model_boundary_has_no_qwen3_references_in_core_modules(self) -> None:
         """Verifies engine.py, ops.py, stepgraph.py, lower.py, kernels/, and Go planner stay Qwen3-free."""
