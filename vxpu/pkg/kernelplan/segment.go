@@ -1121,6 +1121,14 @@ func populateCallSiteShapes(cs *planpb.CallSite, op string, node pt2Node, tensor
 			}
 		}
 		return
+	case "vxpu::gqa_attention":
+		if qShape, ok := tensorInputShape(node, tensorValues, "q"); ok && len(qShape) == 4 {
+			cs.Rows = int32(qShape[0] * qShape[2])
+			if kShape, ok := tensorInputShape(node, tensorValues, "k_cache"); ok && len(kShape) == 4 {
+				cs.Shapes = fmt.Sprintf("%dx%d hq=%d hkv=%d d=%d kv=%d", qShape[0], qShape[2], qShape[1], kShape[1], qShape[3], kShape[2])
+			}
+		}
+		return
 	case "vxpu::moe_experts":
 		if xShape, ok := primaryActivationShape(node, tensorValues); ok && len(xShape) > 0 {
 			rows := 1

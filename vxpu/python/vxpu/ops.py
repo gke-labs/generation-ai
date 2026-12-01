@@ -41,6 +41,7 @@ from torch.library import custom_op
 from . import experts_cpu, kernels, triton_ops
 from .kernels.fused_add_rmsnorm import validate_fused_add_rmsnorm_args
 from .kernels.fused_qk_norm_rope import validate_fused_qk_norm_rope_args
+from .kernels.gqa_attention import validate_gqa_attention_args
 from .kernels.int4_linear import validate_int4_linear_args
 from .kernels.int4_moe import validate_int4_moe_args
 from .kernels.int4_moe_swiglu import validate_int4_moe_swiglu_args
@@ -1478,6 +1479,90 @@ def _(
     )
 
 
+# ---------------------------------------------------------------------------
+# gqa_attention: grouped-query causal attention over static KV caches
+
+
+@custom_op("vxpu::gqa_attention", mutates_args=())  # pure tensor work on every device: capturable
+def gqa_attention(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    cache_position: torch.Tensor,
+    scale: float,
+) -> torch.Tensor:
+    """Computes causal grouped-query attention over static KV caches.
+
+    Accepts queries q [B, Hq, M, D], static caches k_cache and v_cache
+    [B, Hkv, S_max, D], per-token cache positions [M], and attention scale.
+    Query m attends to cache entries j <= cache_position[m]. Returns [B, Hq, M, D]
+    in q.dtype.
+    """
+    validate_gqa_attention_args(q, k_cache, v_cache, cache_position, scale)
+    if q.is_meta:
+        return q.new_empty(q.shape)
+    return select("vxpu::gqa_attention", q, k_cache, v_cache, cache_position, scale).fn(
+        q, k_cache, v_cache, cache_position, scale
+    )
+
+
+def _gqa_attention_context(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    cache_position: torch.Tensor,
+    scale: float,
+) -> tuple[str, str, dict[str, Any]]:
+    bsz, hq, seq_len, head_dim = q.shape
+    hkv = int(k_cache.shape[1])
+    s_max = int(k_cache.shape[2])
+    rows = bsz * seq_len
+    return (
+        q.device.type,
+        f"{bsz}x{seq_len} hq={hq} hkv={hkv} d={head_dim} kv={s_max}",
+        {"rows": rows, "head_dim": int(head_dim)},
+    )
+
+
+@implementation(
+    "vxpu::gqa_attention",
+    "reference",
+    when="builds the causal mask from cache_position and calls PyTorch scaled_dot_product_attention with GQA enabled",
+    reference=True,
+)
+def _gqa_attention_reference(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    cache_position: torch.Tensor,
+    scale: float,
+) -> torch.Tensor:
+    validate_gqa_attention_args(q, k_cache, v_cache, cache_position, scale)
+    s_max = k_cache.shape[2]
+    positions = torch.arange(s_max, device=q.device, dtype=cache_position.dtype)
+    attn_mask = (positions.unsqueeze(0) <= cache_position.unsqueeze(1)).unsqueeze(0).unsqueeze(0)
+    return torch.nn.functional.scaled_dot_product_attention(
+        q,
+        k_cache,
+        v_cache,
+        attn_mask=attn_mask,
+        scale=scale,
+        enable_gqa=q.shape[1] != k_cache.shape[1],
+    )
+
+
+@gqa_attention.register_fake
+def _(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    cache_position: torch.Tensor,
+    scale: float,
+) -> torch.Tensor:
+    validate_gqa_attention_args(q, k_cache, v_cache, cache_position, scale)
+    return q.new_empty(q.shape)
+
+
 @implementation("vxpu::read", "reference",
                 when="reads every byte into registers and sums to a scalar", reference=True)
 def _read_reference(x):
@@ -1522,6 +1607,7 @@ SELECTION = {
     "vxpu::fp8_linear": _fp8_linear_context,
     "vxpu::fp8_grouped_linear": _grouped_context,
     "vxpu::fused_qk_norm_rope": _fused_qk_norm_rope_context,
+    "vxpu::gqa_attention": _gqa_attention_context,
     "vxpu::hc_sinkhorn": _sinkhorn_context,
     "vxpu::head_linear": _head_context,
     "vxpu::rotary": _rotary_context,

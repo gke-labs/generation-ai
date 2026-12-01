@@ -623,8 +623,8 @@ else:
 
 // exportMultiOpFixtureScript exports a single compact model containing
 // vxpu::int4_linear, vxpu::int4_moe, vxpu::int4_moe_swiglu,
-// vxpu::fused_add_rmsnorm, and vxpu::fused_qk_norm_rope layers, reused across
-// single-op isolation and full-plan equivalence tests.
+// vxpu::fused_add_rmsnorm, vxpu::fused_qk_norm_rope, and vxpu::gqa_attention
+// layers, reused across single-op isolation and full-plan equivalence tests.
 const exportMultiOpFixtureScript = `
 import json, os, sys
 import safetensors.torch
@@ -643,7 +643,7 @@ os.makedirs(art_dir, exist_ok=True)
 vocab_size, hidden, inter = 64, 512, 512
 num_heads, num_kv_heads, head_dim = 8, 2, 64
 num_experts, top_k, num_layers = 8, 2, 2
-max_cache_len, min_prefill_len, group_size = 64, 2, 128
+max_cache_len, min_prefill_len, group_size = 128, 2, 128
 dtype = torch.bfloat16
 gen = torch.Generator(device="cpu").manual_seed(42)
 
@@ -659,6 +659,7 @@ state = {
     "embed.weight": (torch.randn((vocab_size, hidden), generator=gen) * 0.25).to(dtype),
     "lm_head.weight": (torch.randn((vocab_size, hidden), generator=gen) * 0.5).to(dtype),
 }
+v_gen = torch.Generator(device="cpu").manual_seed(101)
 for i in range(num_layers):
     qw, sc, qz = make_int4(hidden, hidden)
     state[f"layers.{i}.proj_qweight"] = qw
@@ -668,6 +669,7 @@ for i in range(num_layers):
     state[f"layers.{i}.q_norm_weight"] = (1.0 + 0.05 * torch.randn((head_dim,), generator=gen)).to(dtype)
     state[f"layers.{i}.k_norm_weight"] = (1.0 + 0.05 * torch.randn((head_dim,), generator=gen)).to(dtype)
     state[f"layers.{i}.k_proj.weight"] = (torch.randn((num_kv_heads * head_dim, hidden), generator=gen) * 0.1).to(dtype)
+    state[f"layers.{i}.v_proj.weight"] = (torch.randn((num_kv_heads * head_dim, hidden), generator=v_gen) * 0.1).to(dtype)
     state[f"layers.{i}.gate.weight"] = (torch.randn((num_experts, hidden), generator=gen) * 0.2).to(dtype)
     for name, k_d, n_d in (("gate", hidden, inter), ("up", hidden, inter), ("down", inter, hidden)):
         parts = [make_int4(k_d, n_d) for _ in range(num_experts)]
@@ -690,6 +692,9 @@ class MultiOpInt4Model(nn.Module):
             m.register_buffer("q_norm_weight", torch.empty((head_dim,), dtype=dtype))
             m.register_buffer("k_norm_weight", torch.empty((head_dim,), dtype=dtype))
             m.k_proj = nn.Linear(hidden, num_kv_heads * head_dim, bias=False)
+            m.v_proj = nn.Linear(hidden, num_kv_heads * head_dim, bias=False)
+            m.register_buffer("k_cache", torch.zeros((1, num_kv_heads, max_cache_len, head_dim), dtype=dtype), persistent=False)
+            m.register_buffer("v_cache", torch.zeros((1, num_kv_heads, max_cache_len, head_dim), dtype=dtype), persistent=False)
             m.gate = nn.Linear(hidden, num_experts, bias=False)
             for name, k_d, n_d in (("gate", hidden, inter), ("up", hidden, inter), ("down", inter, hidden)):
                 m.register_buffer(f"{name}_qweight", torch.empty((num_experts, k_d // 8, n_d), dtype=torch.int32))
@@ -697,7 +702,6 @@ class MultiOpInt4Model(nn.Module):
                 m.register_buffer(f"{name}_qzeros", torch.empty((num_experts, k_d // group_size, n_d // 8), dtype=torch.int32))
             self.layers.append(m)
         self.register_buffer("inv_freq", 1.0 / (10000.0 ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim)), persistent=False)
-        self.register_buffer("kv_state", torch.zeros((1, max_cache_len, hidden), dtype=dtype), persistent=False)
 
     def forward(self, input_ids: torch.Tensor, cache_position: torch.Tensor) -> torch.Tensor:
         h = self.embed(input_ids).to(dtype)
@@ -709,8 +713,12 @@ class MultiOpInt4Model(nn.Module):
         for m in self.layers:
             q_raw = torch.ops.vxpu.int4_linear(h, m.proj_qweight, m.proj_scales, m.proj_qzeros).view(bsz, seq_len, num_heads, head_dim)
             k_raw = m.k_proj(h).view(bsz, seq_len, num_kv_heads, head_dim)
+            v = m.v_proj(h).view(bsz, seq_len, num_kv_heads, head_dim).transpose(1, 2)
             q_rot, k_rot = torch.ops.vxpu.fused_qk_norm_rope(q_raw, k_raw, m.q_norm_weight, m.k_norm_weight, cos, sin, 1e-6)
-            attn_delta = 0.1 * q_rot.reshape(bsz, seq_len, hidden) + 0.05 * k_rot.mean(dim=2, keepdim=True).expand(bsz, seq_len, num_heads, head_dim).reshape(bsz, seq_len, hidden)
+            m.k_cache.index_copy_(2, cache_position, k_rot.transpose(1, 2))
+            m.v_cache.index_copy_(2, cache_position, v)
+            attn = torch.ops.vxpu.gqa_attention(q_rot.transpose(1, 2), m.k_cache, m.v_cache, cache_position, head_dim ** -0.5)
+            attn_delta = 0.1 * attn.transpose(1, 2).contiguous().reshape(bsz, seq_len, hidden)
             normed, h = torch.ops.vxpu.fused_add_rmsnorm(attn_delta, h, m.norm_weight, 1e-6)
             topk_w, topk_i = torch.ops.vxpu.moe_topk_softmax(m.gate(normed), top_k, True)
             h = h + 0.1 * torch.ops.vxpu.int4_moe(
@@ -725,8 +733,6 @@ class MultiOpInt4Model(nn.Module):
                 m.up_qweight, m.up_scales, m.up_qzeros,
             )
             h = h + 0.05 * (swiglu * topk_w.unsqueeze(-1)).sum(dim=-2)
-        self.kv_state.index_copy_(1, cache_position, h)
-        h = h + 0.01 * self.kv_state.mean(dim=1, keepdim=True)
         return self.lm_head(h)
 
 safetensors.torch.save_file({k: v.contiguous() for k, v in state.items()}, os.path.join(ckpt_dir, "model.safetensors"))

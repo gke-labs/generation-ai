@@ -376,7 +376,7 @@ class Qwen3MoeAttention(nn.Module):
         self.register_buffer("k_cache", torch.zeros(1, self.num_kv_heads, max_cache_len, self.head_dim, dtype=cfg.dtype), persistent=False)
         self.register_buffer("v_cache", torch.zeros(1, self.num_kv_heads, max_cache_len, self.head_dim, dtype=cfg.dtype), persistent=False)
 
-    def forward(self, hidden_states: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, cache_position: torch.Tensor, causal_mask: torch.Tensor) -> torch.Tensor:
+    def forward(self, hidden_states: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, cache_position: torch.Tensor) -> torch.Tensor:
         bsz, seq_len, _ = hidden_states.shape
         q = self.q_proj(hidden_states).view(bsz, seq_len, self.num_heads, self.head_dim)
         k = self.k_proj(hidden_states).view(bsz, seq_len, self.num_kv_heads, self.head_dim)
@@ -391,13 +391,8 @@ class Qwen3MoeAttention(nn.Module):
         k = k.transpose(1, 2)
         self.k_cache.index_copy_(2, cache_position, k)
         self.v_cache.index_copy_(2, cache_position, v)
-        keys, values = self.k_cache, self.v_cache
-        if self.num_kv_groups != 1:
-            cache_len = self.k_cache.shape[2]
-            keys = keys.unsqueeze(2).expand(bsz, self.num_kv_heads, self.num_kv_groups, cache_len, self.head_dim).reshape(bsz, self.num_heads, cache_len, self.head_dim)
-            values = values.unsqueeze(2).expand(bsz, self.num_kv_heads, self.num_kv_groups, cache_len, self.head_dim).reshape(bsz, self.num_heads, cache_len, self.head_dim)
-        weights = F.softmax(torch.matmul(q, keys.transpose(2, 3)) * self.scaling + causal_mask, dim=-1, dtype=torch.float32).to(q.dtype)
-        return cast(torch.Tensor, self.o_proj(torch.matmul(weights, values).transpose(1, 2).contiguous().reshape(bsz, seq_len, -1)))
+        attn_out = cast(torch.Tensor, ops.gqa_attention(q, self.k_cache, self.v_cache, cache_position, self.scaling))
+        return cast(torch.Tensor, self.o_proj(attn_out.transpose(1, 2).contiguous().reshape(bsz, seq_len, -1)))
 
 
 class Qwen3MoeMLP(nn.Module):
@@ -572,7 +567,6 @@ class Qwen3MoeDecoderLayer(nn.Module):
         cos: torch.Tensor,
         sin: torch.Tensor,
         cache_position: torch.Tensor,
-        causal_mask: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if residual is None:
             residual = hidden_states
@@ -584,7 +578,7 @@ class Qwen3MoeDecoderLayer(nn.Module):
                     hidden_states, residual, self.input_layernorm.weight, self.input_layernorm.variance_epsilon
                 ),
             )
-        attn_out = cast(torch.Tensor, self.self_attn(normed, cos, sin, cache_position, causal_mask))
+        attn_out = cast(torch.Tensor, self.self_attn(normed, cos, sin, cache_position))
         normed, residual = cast(
             tuple[torch.Tensor, torch.Tensor],
             ops.fused_add_rmsnorm(
@@ -595,10 +589,9 @@ class Qwen3MoeDecoderLayer(nn.Module):
 
 
 class Qwen3MoeModel(nn.Module):
-    """Qwen3-MoE transformer backbone with shared RoPE and static causal mask positions."""
+    """Qwen3-MoE transformer backbone with shared RoPE frequencies."""
 
     inv_freq: torch.Tensor
-    cache_positions: torch.Tensor
 
     def __init__(self, cfg: Qwen3MoeConfig, max_cache_len: int, tensors: dict[str, Any]) -> None:
         super().__init__()
@@ -607,21 +600,15 @@ class Qwen3MoeModel(nn.Module):
         self.layers = nn.ModuleList([Qwen3MoeDecoderLayer(cfg, i, max_cache_len, tensors) for i in range(cfg.num_hidden_layers)])
         self.norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, cfg.dtype)
         self.register_buffer("inv_freq", 1.0 / (cfg.rope_theta ** (torch.arange(0, cfg.head_dim, 2, dtype=torch.float32) / cfg.head_dim)), persistent=False)
-        self.register_buffer("cache_positions", torch.arange(max_cache_len, dtype=torch.long), persistent=False)
 
     def forward(self, input_ids: torch.Tensor, cache_position: torch.Tensor) -> torch.Tensor:
         hidden_states = self.embed_tokens(input_ids)
         freqs = torch.outer(cache_position.float(), self.inv_freq)
         emb = torch.cat((freqs, freqs), dim=-1)
         cos, sin = emb.cos().to(hidden_states.dtype).unsqueeze(0), emb.sin().to(hidden_states.dtype).unsqueeze(0)
-        allowed = self.cache_positions.unsqueeze(0) <= cache_position.unsqueeze(1)
-        seq_len = input_ids.shape[1]
-        causal_mask = torch.zeros((1, 1, seq_len, self.max_cache_len), device=hidden_states.device, dtype=hidden_states.dtype).masked_fill(
-            ~allowed.view(1, 1, seq_len, self.max_cache_len), torch.finfo(hidden_states.dtype).min
-        )
         residual: torch.Tensor | None = None
         for layer in self.layers:
-            hidden_states, residual = layer(hidden_states, residual, cos, sin, cache_position, causal_mask)
+            hidden_states, residual = layer(hidden_states, residual, cos, sin, cache_position)
         if residual is None:
             return cast(torch.Tensor, self.norm(hidden_states))
         normed, _ = cast(
@@ -658,7 +645,6 @@ def build(manifest: dict[str, Any], max_cache_len: int) -> tuple[Qwen3MoeForCaus
         model = Qwen3MoeForCausalLM(cfg, max_cache_len, cast(dict[str, Any], manifest["tensors"])).eval()
     buffers: dict[str, torch.Tensor] = {
         "model.inv_freq": 1.0 / (cfg.rope_theta ** (torch.arange(0, cfg.head_dim, 2, dtype=torch.float32) / cfg.head_dim)),
-        "model.cache_positions": torch.arange(max_cache_len, dtype=torch.long),
     }
     return model, buffers, cfg
 
@@ -855,7 +841,6 @@ def load_checkpoint(model_dir: str, max_cache_len: int, device: str = "cpu") -> 
     with torch.no_grad():
         inv_freq = 1.0 / (cfg.rope_theta ** (torch.arange(0, cfg.head_dim, 2, dtype=torch.float32, device=device) / cfg.head_dim))
         model.model.inv_freq.copy_(inv_freq)
-        model.model.cache_positions.copy_(torch.arange(max_cache_len, dtype=torch.long, device=device))
         for layer in model.model.layers:
             attn = cast(Qwen3MoeDecoderLayer, layer).self_attn
             attn.k_cache.zero_()

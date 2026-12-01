@@ -732,6 +732,7 @@ class ScoreTest(unittest.TestCase):
                 "vxpu::fp8_linear": ("1x6144->25600",),
                 "vxpu::fused_add_rmsnorm": ("1x2048",),
                 "vxpu::fused_qk_norm_rope": ("1x1x32+4x128",),
+                "vxpu::gqa_attention": ("1x1 hq=32 hkv=4 d=128 kv=2048",),
                 "vxpu::hc_sinkhorn": ("tokens=1 hc=4",),
                 "vxpu::head_linear": ("1x5120->129280 bfloat16",),
                 "vxpu::int4_linear": ("1x4096->14336",),

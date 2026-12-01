@@ -239,6 +239,24 @@ The `gpu_triton` variant targets decode on CUDA (`M <= 8`) and lowers through
 program computes fp32 softmax for one token row in registers and selects `top_k`
 winners in a single launch without intermediate HBM round-trips.
 
+**Grouped-Query Decode Attention (`vxpu::gqa_attention`).** `vxpu::gqa_attention`
+computes causal grouped-query attention over static KV caches. The op takes
+queries `q` `[B, Hq, M, D]`, static caches `k_cache` and `v_cache`
+`[B, Hkv, S_max, D]`, per-token positions `cache_position` `[M]`, and positive
+attention `scale`, returning `[B, Hq, M, D]` in the query data type. The
+reference implementation builds the causal mask from `cache_position` and calls
+PyTorch `scaled_dot_product_attention` with GQA enabled.
+
+The `gpu_triton` variant targets decode and small-batch speculative
+verification on CUDA (`M <= 8`) and lowers through `vxpu_triton::gqa_attention`
+into AOTInductor and CUDA graph packages. It packs query heads within each KV
+group together with decode tokens so each KV tile loads once per KV head,
+computes the active cache prefix `[0, max(cache_position) + 1)` on the GPU with
+zero host synchronization, and uses balanced FlashDecoding split-KV stages for
+long caches so static launch grids capture cleanly in CUDA graphs.
+`vxpu.kernels.gqa_attention.active_bytes` counts only active KV cache entries
+during `kernel-check` and `kernel-score`.
+
 The coordinator can set the plan's switches. A model registered with
 `vxpu register --plan VXPU_NAME=VALUE` keeps that plan in modelstore, and
 the router sends it with every load of the model (`LoadModelRequest.plan`,
