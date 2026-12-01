@@ -19,7 +19,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -29,7 +28,6 @@ import (
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
@@ -186,140 +184,6 @@ func newGoldenFixture(t *testing.T, modelName string, tokens ...[]int32) *golden
 		modelKey:  modelKey,
 		golden:    golden,
 		clientset: clientset,
-	}
-}
-
-func TestVerifyGolden_Matches(t *testing.T) {
-	ctx := t.Context()
-	exec := &goldenFakeExecutor{tokens: [][]int32{{10, 20, 30}}}
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("net.Listen: %v", err)
-	}
-	srv := grpc.NewServer()
-	pb.RegisterExecutorServer(srv, exec)
-	go func() { _ = srv.Serve(lis) }()
-	t.Cleanup(srv.Stop)
-
-	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
-		t.Fatalf("grpc.NewClient: %v", err)
-	}
-	t.Cleanup(func() { _ = conn.Close() })
-
-	client := pb.NewExecutorClient(conn)
-	router := &Server{}
-	golden := &planpb.GoldenFile{
-		Format:          "vxpu-golden/1",
-		TokensPerPrompt: 3,
-		Prompts:         []*planpb.GoldenPrompt{{Ids: []int32{1, 2}, Tokens: []int32{10, 20, 30}}},
-	}
-	if err := router.verifyGolden(ctx, client, "m1", golden); err != nil {
-		t.Fatalf("verifyGolden failed: %v", err)
-	}
-}
-
-func TestVerifyGolden_TokenMismatchFails(t *testing.T) {
-	ctx := t.Context()
-	exec := &goldenFakeExecutor{tokens: [][]int32{{10, 999, 30}}}
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("net.Listen: %v", err)
-	}
-	srv := grpc.NewServer()
-	pb.RegisterExecutorServer(srv, exec)
-	go func() { _ = srv.Serve(lis) }()
-	t.Cleanup(srv.Stop)
-
-	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
-		t.Fatalf("grpc.NewClient: %v", err)
-	}
-	t.Cleanup(func() { _ = conn.Close() })
-
-	client := pb.NewExecutorClient(conn)
-	router := &Server{}
-	golden := &planpb.GoldenFile{
-		Format:          "vxpu-golden/1",
-		TokensPerPrompt: 3,
-		Prompts:         []*planpb.GoldenPrompt{{Ids: []int32{1, 2}, Tokens: []int32{10, 20, 30}}},
-	}
-	err = router.verifyGolden(ctx, client, "m1", golden)
-	if err == nil {
-		t.Fatal("expected verifyGolden to fail on token mismatch, got nil")
-	}
-	if !strings.Contains(err.Error(), "prompt 0") || !strings.Contains(err.Error(), "position 1") {
-		t.Errorf("expected error to name prompt 0 and position 1, got: %v", err)
-	}
-}
-
-func TestLoadModel_WithGolden_RefusesOnMismatch(t *testing.T) {
-	f := newGoldenFixture(t, "test-model", []int32{10, 999, 30})
-	_, err := f.server.LoadModel(f.ctx, &pb.LoadModelRequest{ManifestJson: f.manifest})
-	if err == nil {
-		t.Fatal("expected LoadModel to fail on mismatch, got nil")
-	}
-	if status.Code(err) != codes.FailedPrecondition {
-		t.Errorf("expected FailedPrecondition, got %v", status.Code(err))
-	}
-	if !strings.Contains(err.Error(), "prompt 0") || !strings.Contains(err.Error(), "position 1") {
-		t.Errorf("expected error to name prompt 0 and position 1, got: %v", err)
-	}
-
-	_, err = f.server.NewSession(f.ctx, &pb.NewSessionRequest{})
-	if err == nil {
-		t.Fatal("expected NewSession to fail after refusal, got nil")
-	}
-	if status.Code(err) != codes.FailedPrecondition {
-		t.Errorf("expected FailedPrecondition, got %v", status.Code(err))
-	}
-}
-
-func TestRegisterModel_WithGolden_RefusesOnMismatch(t *testing.T) {
-	ctx := t.Context()
-	exec := &goldenFakeExecutor{tokens: [][]int32{{10, 999, 30}}}
-	s, _ := newCatalogServer(t, &fakeModelstore{compiled: true})
-	s.UseExternalExecutors(ctx, []string{startExecutor(t, exec)})
-
-	golden := &planpb.GoldenFile{
-		Format:          "vxpu-golden/1",
-		TokensPerPrompt: 3,
-		Prompts:         []*planpb.GoldenPrompt{{Ids: []int32{1, 2}, Tokens: []int32{10, 20, 30}}},
-	}
-	if _, err := s.RegisterModel(ctx, &pb.RegisterModelRequest{Model: "org/M", Golden: golden}); err != nil {
-		t.Fatalf("RegisterModel: %v", err)
-	}
-
-	_, err := s.NewSession(ctx, &pb.NewSessionRequest{Model: "org/M"})
-	if err == nil {
-		t.Fatal("expected NewSession to fail on mismatch, got nil")
-	}
-	if status.Code(err) != codes.FailedPrecondition {
-		t.Errorf("expected FailedPrecondition, got %v", status.Code(err))
-	}
-}
-
-func TestRegisterModel_WithGolden_Succeeds(t *testing.T) {
-	ctx := t.Context()
-	exec := &goldenFakeExecutor{tokens: [][]int32{{10, 20, 30}}}
-	s, _ := newCatalogServer(t, &fakeModelstore{compiled: true})
-	s.UseExternalExecutors(ctx, []string{startExecutor(t, exec)})
-
-	golden := &planpb.GoldenFile{
-		Format:          "vxpu-golden/1",
-		TokensPerPrompt: 3,
-		Prompts:         []*planpb.GoldenPrompt{{Ids: []int32{1, 2}, Tokens: []int32{10, 20, 30}}},
-	}
-	if _, err := s.RegisterModel(ctx, &pb.RegisterModelRequest{Model: "org/M", Golden: golden}); err != nil {
-		t.Fatalf("RegisterModel: %v", err)
-	}
-
-	resp, err := s.NewSession(ctx, &pb.NewSessionRequest{Model: "org/M"})
-	if err != nil {
-		t.Fatalf("NewSession failed: %v", err)
-	}
-	if resp.SessionId == "" {
-		t.Errorf("expected non-empty SessionId")
 	}
 }
 

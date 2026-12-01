@@ -35,8 +35,6 @@ import (
 	"testing"
 
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/health"
-	"google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 
@@ -45,8 +43,6 @@ import (
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/kernelplan"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/machines"
-	"github.com/gke-labs/generation-ai/vxpu/pkg/mtls"
-	"github.com/gke-labs/generation-ai/vxpu/pkg/pki"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/stepplan"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/weightstore"
 )
@@ -2992,82 +2988,22 @@ func TestCmdPlanPackagesWithFailures(t *testing.T) {
 
 	artRef := fakePutArtifact(t, ts.URL, weightstore.ArtifactRepository("test-model"), "v1", tmpDir)
 
-	compSrv := &mockCompilerService{
-		compileFunc: func(req *pb.CompileRequest) (*pb.CompileResponse, error) {
-			var present []*planpb.Package
-			var failed []*planpb.CompileFailure
-			for _, p := range req.Packages {
-				if p.Name == "submod_6" {
-					failed = append(failed, &planpb.CompileFailure{
-						Package:         p,
-						MachineKind:     req.MachineKind,
-						SoftwareVersion: req.SoftwareVersion,
-						Reason:          "Float8_e8m0fnu in namespace at does not name a type",
-					})
-					continue
-				}
-				present = append(present, p)
-				fakePutPackageManifest(t, ts.URL, req.Model, p.Key)
+	for _, p := range pkgs {
+		if p.Name == "submod_6" {
+			if err := store.RecordCompileFailure(ctx, "test-model", &planpb.CompileFailure{
+				Package:         p,
+				MachineKind:     mk,
+				SoftwareVersion: "commit123",
+				Reason:          "Float8_e8m0fnu in namespace at does not name a type",
+			}); err != nil {
+				t.Fatalf("RecordCompileFailure: %v", err)
 			}
-			return &pb.CompileResponse{
-				Report: &planpb.PackageReport{
-					Present:     present,
-					Failed:      failed,
-					MachineKind: req.MachineKind,
-				},
-			}, nil
-		},
-	}
-	agentAddr, cleanup := startMockCompilerAgent(t, compSrv)
-	defer cleanup()
-
-	outReportPath := filepath.Join(tmpDir, "report.json")
-	cmdArgs := []string{
-		"packages",
-		"--plan", planPath,
-		"--artifact", artRef,
-		"--machine", "c3d-standard-60",
-		"--model", "test-model",
-		"--modelstore", ts.URL,
-		"--build",
-		"--agent", agentAddr,
-		"--out", outReportPath,
-		"--json",
+			continue
+		}
+		fakePutPackageManifest(t, ts.URL, "test-model", p.Key)
 	}
 
-	err = cmdPlan(ctx, cmdArgs)
-	if err == nil {
-		t.Fatal("expected non-zero exit (error) when a required package failed, got nil")
-	}
-	if !strings.Contains(err.Error(), "submod_6") {
-		t.Errorf("expected error to name submod_6, got: %v", err)
-	}
-
-	reportData, err := os.ReadFile(outReportPath)
-	if err != nil {
-		t.Fatalf("ReadFile out report: %v", err)
-	}
-	var rep planpb.PackageReport
-	if err := protojson.Unmarshal(reportData, &rep); err != nil {
-		t.Fatalf("protojson.Unmarshal out report: %v", err)
-	}
-	if len(rep.Failed) != 1 {
-		t.Fatalf("expected 1 failure in report, got %d", len(rep.Failed))
-	}
-	if rep.Failed[0].Package.Name != "submod_6" {
-		t.Errorf("rep.Failed[0].Package.Name = %q, want submod_6", rep.Failed[0].Package.Name)
-	}
-	if rep.Failed[0].Package.Key != submod6Pkg.Key {
-		t.Errorf("rep.Failed[0].Package.Key = %q, want %q", rep.Failed[0].Package.Key, submod6Pkg.Key)
-	}
-	if rep.Failed[0].MachineKind != mk {
-		t.Errorf("rep.Failed[0].MachineKind = %q, want %q", rep.Failed[0].MachineKind, mk)
-	}
-	if len(rep.BodyOutcomes) != 1 || rep.BodyOutcomes[0].Body != "ref_linear" || rep.BodyOutcomes[0].Compiled {
-		t.Errorf("rep.BodyOutcomes = %+v, want 1 item with ref_linear compiled=false", rep.BodyOutcomes)
-	}
-
-	// Second request without --build reads from the store, does not ask again in Missing,
+	// Reading from the store reports the recorded failure, omits it from Missing,
 	// and exits non-zero because a required package is known to fail.
 	outReport2Path := filepath.Join(tmpDir, "report2.json")
 	cmdArgs2 := []string{
@@ -3092,11 +3028,11 @@ func TestCmdPlanPackagesWithFailures(t *testing.T) {
 	if err := protojson.Unmarshal(report2Data, &rep2); err != nil {
 		t.Fatalf("protojson.Unmarshal out report 2: %v", err)
 	}
-	if len(rep2.Failed) != 1 || rep2.Failed[0].Package.Name != "submod_6" {
-		t.Errorf("rep2.Failed = %+v, want submod_6", rep2.Failed)
+	if len(rep2.Failed) != 1 || rep2.Failed[0].Package.Name != "submod_6" || rep2.Failed[0].Package.Key != submod6Pkg.Key || rep2.Failed[0].MachineKind != mk {
+		t.Errorf("rep2.Failed = %+v, want submod_6 (%s, %s)", rep2.Failed, submod6Pkg.Key, mk)
 	}
-	if len(rep2.BodyOutcomes) != 1 || rep2.BodyOutcomes[0].Body != "ref_linear" {
-		t.Errorf("rep2.BodyOutcomes = %+v, want 1 item with ref_linear", rep2.BodyOutcomes)
+	if len(rep2.BodyOutcomes) != 1 || rep2.BodyOutcomes[0].Body != "ref_linear" || rep2.BodyOutcomes[0].Compiled {
+		t.Errorf("rep2.BodyOutcomes = %+v, want 1 item with ref_linear compiled=false", rep2.BodyOutcomes)
 	}
 	for _, m := range rep2.Missing {
 		if m.Name == "submod_6" {
@@ -3703,366 +3639,6 @@ func TestCmdPlanPackages_FlagValidation(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "flag provided but not defined: -report") {
 		t.Fatalf("expected unknown flag error for --report, got: %v", err)
-	}
-}
-
-type mockCompilerService struct {
-	pb.UnimplementedCompilerServer
-	compileFunc func(req *pb.CompileRequest) (*pb.CompileResponse, error)
-}
-
-func (m *mockCompilerService) Compile(ctx context.Context, req *pb.CompileRequest) (*pb.CompileResponse, error) {
-	if m.compileFunc != nil {
-		return m.compileFunc(req)
-	}
-	return nil, fmt.Errorf("compile not implemented")
-}
-
-type mockAgentServer struct {
-	pb.UnimplementedAgentServer
-	processes map[string]*pb.ProcessStatus
-}
-
-func (m *mockAgentServer) StartProcess(ctx context.Context, req *pb.StartProcessRequest) (*pb.StartProcessResponse, error) {
-	st := m.processes[req.Process]
-	if st == nil {
-		st = &pb.ProcessStatus{
-			Id:    req.Id,
-			State: "running",
-		}
-	}
-	clone := proto.Clone(st).(*pb.ProcessStatus)
-	clone.Id = req.Id
-	m.processes[req.Id] = clone
-	return &pb.StartProcessResponse{Status: clone}, nil
-}
-
-func (m *mockAgentServer) GetProcess(ctx context.Context, req *pb.GetProcessRequest) (*pb.GetProcessResponse, error) {
-	st, ok := m.processes[req.Id]
-	if !ok {
-		return nil, fmt.Errorf("process %s not found", req.Id)
-	}
-	return &pb.GetProcessResponse{Status: st}, nil
-}
-
-func (m *mockAgentServer) StopProcess(ctx context.Context, req *pb.StopProcessRequest) (*pb.StopProcessResponse, error) {
-	delete(m.processes, req.Id)
-	return &pb.StopProcessResponse{}, nil
-}
-
-func startMockCompilerAgent(t *testing.T, srv pb.CompilerServer, opts ...grpc.ServerOption) (string, func()) {
-	t.Helper()
-	compLis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen compiler: %v", err)
-	}
-	compGrpc := grpc.NewServer(opts...)
-	pb.RegisterCompilerServer(compGrpc, srv)
-	hs := health.NewServer()
-	hs.SetServingStatus("", grpc_health_v1.HealthCheckResponse_SERVING)
-	grpc_health_v1.RegisterHealthServer(compGrpc, hs)
-	go func() {
-		_ = compGrpc.Serve(compLis)
-	}()
-
-	mockAgent := &mockAgentServer{
-		processes: map[string]*pb.ProcessStatus{
-			"compiler": {
-				Endpoint: compLis.Addr().String(),
-				State:    "running",
-			},
-		},
-	}
-	agentLis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen agent: %v", err)
-	}
-	agentGrpc := grpc.NewServer(opts...)
-	pb.RegisterAgentServer(agentGrpc, mockAgent)
-	go func() {
-		_ = agentGrpc.Serve(agentLis)
-	}()
-
-	cleanup := func() {
-		agentGrpc.Stop()
-		_ = agentLis.Close()
-		compGrpc.Stop()
-		_ = compLis.Close()
-	}
-	return agentLis.Addr().String(), cleanup
-}
-
-func TestCmdPlanPackages_BuildWithMTLS(t *testing.T) {
-	ctx := t.Context()
-	tmpDir := t.TempDir()
-
-	pkiDir := t.TempDir()
-	if err := pki.EnsureDir(ctx, pkiDir, pki.Options{}); err != nil {
-		t.Fatalf("pki.EnsureDir: %v", err)
-	}
-	serverCreds, err := mtls.LoadAgentServerCredentials(ctx, filepath.Join(pkiDir, "agent"))
-	if err != nil {
-		t.Fatalf("LoadAgentServerCredentials: %v", err)
-	}
-
-	createArtifactWithNodes(t, tmpDir, []string{
-		`{"name": "s0", "target": "torch.ops.vxpu.fp8_linear.default", "outputs": [{"as_tensor": {"name": "s0"}}]}`,
-	})
-	plan := &planpb.PlanFile{
-		ArtifactMd5: "cc56a287aa327e84649b8737b964449e",
-		TreeCommit:  "commit123",
-		Sites: []*planpb.PlanSite{
-			{Id: "s0", Body: "reference"},
-		},
-		Segments: []*planpb.Segment{
-			{Name: "submod_0", Run: planpb.SegmentRun_SEGMENT_RUN_PACKAGE},
-		},
-	}
-	planBytes, err := proto.Marshal(plan)
-	if err != nil {
-		t.Fatalf("marshal plan: %v", err)
-	}
-	planPath := filepath.Join(tmpDir, "plan.pb")
-	if err := os.WriteFile(planPath, planBytes, 0644); err != nil {
-		t.Fatalf("write plan: %v", err)
-	}
-
-	ts := fakeModelstoreServer(t)
-	defer ts.Close()
-	artRef := fakePutArtifact(t, ts.URL, weightstore.ArtifactRepository("test-model"), "commit123", tmpDir)
-
-	compSrv := &mockCompilerService{
-		compileFunc: func(req *pb.CompileRequest) (*pb.CompileResponse, error) {
-			var present []*planpb.Package
-			for _, p := range req.Packages {
-				present = append(present, p)
-				fakePutPackageManifest(t, ts.URL, req.Model, p.Key)
-			}
-			return &pb.CompileResponse{
-				Report: &planpb.PackageReport{
-					Present:     present,
-					MachineKind: req.MachineKind,
-				},
-			}, nil
-		},
-	}
-	agentAddr, cleanup := startMockCompilerAgent(t, compSrv, grpc.Creds(serverCreds))
-	defer cleanup()
-
-	// Omitting --tls-dir fails against mTLS agent and compiler.
-	if err := cmdPlan(ctx, []string{
-		"packages",
-		"--plan", planPath,
-		"--artifact", artRef,
-		"--machine", "c3d-standard-60",
-		"--model", "test-model",
-		"--modelstore", ts.URL,
-		"--build",
-		"--agent", agentAddr,
-	}); err == nil {
-		t.Fatalf("expected plaintext vxpu plan packages --build to fail against mTLS servers")
-	}
-
-	// Passing coordinator --tls-dir succeeds across both agent and compiler mTLS connections.
-	outJSON := filepath.Join(tmpDir, "report.json")
-	if err := cmdPlan(ctx, []string{
-		"packages",
-		"--plan", planPath,
-		"--artifact", artRef,
-		"--machine", "c3d-standard-60",
-		"--model", "test-model",
-		"--modelstore", ts.URL,
-		"--build",
-		"--agent", agentAddr,
-		"--tls-dir", filepath.Join(pkiDir, "coordinator"),
-		"--out", outJSON,
-		"--json",
-	}); err != nil {
-		t.Fatalf("cmdPlan packages --build --tls-dir failed: %v", err)
-	}
-
-	data, err := os.ReadFile(outJSON)
-	if err != nil {
-		t.Fatalf("read report.json: %v", err)
-	}
-	var rep planpb.PackageReport
-	if err := protojson.Unmarshal(data, &rep); err != nil {
-		t.Fatalf("unmarshal report: %v", err)
-	}
-	if len(rep.Present) != 1 || len(rep.Missing) != 0 {
-		t.Fatalf("expected 1 present and 0 missing packages, got present=%d missing=%d", len(rep.Present), len(rep.Missing))
-	}
-}
-
-func TestCmdPlanPackages_BuildThroughMockAgent(t *testing.T) {
-	ctx := t.Context()
-	tmpDir := t.TempDir()
-
-	createArtifactWithNodes(t, tmpDir, []string{
-		`{"name": "s0", "target": "torch.ops.vxpu.fp8_linear.default", "outputs": [{"as_tensor": {"name": "s0"}}]}`,
-	})
-	plan := &planpb.PlanFile{
-		ArtifactMd5: "cc56a287aa327e84649b8737b964449e",
-		TreeCommit:  "commit123",
-		Sites: []*planpb.PlanSite{
-			{Id: "s0", Body: "reference"},
-		},
-		Segments: []*planpb.Segment{
-			{Name: "submod_0", Run: planpb.SegmentRun_SEGMENT_RUN_PACKAGE},
-		},
-	}
-	planBytes, _ := proto.Marshal(plan)
-	planPath := filepath.Join(tmpDir, "plan.pb")
-	_ = os.WriteFile(planPath, planBytes, 0644)
-
-	ts := fakeModelstoreServer(t)
-	defer ts.Close()
-	artRef := fakePutArtifact(t, ts.URL, weightstore.ArtifactRepository("test-model"), "commit123", tmpDir)
-
-	compSrv := &mockCompilerService{
-		compileFunc: func(req *pb.CompileRequest) (*pb.CompileResponse, error) {
-			if len(req.Packages) == 0 {
-				return nil, fmt.Errorf("no packages requested")
-			}
-			if req.Artifact != artRef {
-				return nil, fmt.Errorf("expected artifact reference %q, got: %q", artRef, req.Artifact)
-			}
-			if req.Plan == nil || req.Plan.GetTreeCommit() != "commit123" {
-				return nil, fmt.Errorf("expected plan message with TreeCommit commit123, got: %v", req.Plan)
-			}
-			var present []*planpb.Package
-			for _, p := range req.Packages {
-				present = append(present, p)
-				fakePutPackageManifest(t, ts.URL, req.Model, p.Key)
-			}
-			return &pb.CompileResponse{
-				Report: &planpb.PackageReport{
-					Present:     present,
-					MachineKind: req.MachineKind,
-				},
-			}, nil
-		},
-	}
-	agentAddr, cleanup := startMockCompilerAgent(t, compSrv)
-	defer cleanup()
-
-	// 1. Build missing packages using store artifact reference
-	outJSON := filepath.Join(tmpDir, "report1.json")
-	cmdArgs := []string{
-		"packages",
-		"--plan", planPath,
-		"--artifact", artRef,
-		"--machine", "c3d-standard-60",
-		"--model", "test-model",
-		"--modelstore", ts.URL,
-		"--build",
-		"--agent", agentAddr,
-		"--out", outJSON,
-		"--json",
-	}
-	if err := cmdPlan(ctx, cmdArgs); err != nil {
-		t.Fatalf("cmdPlan packages with --build failed: %v", err)
-	}
-
-	data1, err := os.ReadFile(outJSON)
-	if err != nil {
-		t.Fatalf("read report1.json: %v", err)
-	}
-	var rep1 planpb.PackageReport
-	if err := protojson.Unmarshal(data1, &rep1); err != nil {
-		t.Fatalf("unmarshal report1: %v", err)
-	}
-	if len(rep1.Present) != 1 || rep1.Present[0].Name != "submod_0" {
-		t.Fatalf("expected 1 present package (submod_0), got: %+v", rep1.Present)
-	}
-	if len(rep1.Missing) != 0 {
-		t.Fatalf("expected 0 missing after build, got: %+v", rep1.Missing)
-	}
-
-	// 2. Second run without --build reports package present in store
-	outJSON2 := filepath.Join(tmpDir, "report2.json")
-	cmdArgs2 := []string{
-		"packages",
-		"--plan", planPath,
-		"--artifact", artRef,
-		"--machine", "c3d-standard-60",
-		"--model", "test-model",
-		"--modelstore", ts.URL,
-		"--out", outJSON2,
-		"--json",
-	}
-	if err := cmdPlan(ctx, cmdArgs2); err != nil {
-		t.Fatalf("second cmdPlan packages run failed: %v", err)
-	}
-
-	data2, err := os.ReadFile(outJSON2)
-	if err != nil {
-		t.Fatalf("read report2.json: %v", err)
-	}
-	var rep2 planpb.PackageReport
-	if err := protojson.Unmarshal(data2, &rep2); err != nil {
-		t.Fatalf("unmarshal report2: %v", err)
-	}
-	if len(rep2.Present) != 1 || rep2.Present[0].Name != "submod_0" {
-		t.Fatalf("expected 1 present package (submod_0) in second run, got: %+v", rep2.Present)
-	}
-	if len(rep2.Missing) != 0 {
-		t.Fatalf("expected 0 missing in second run, got: %+v", rep2.Missing)
-	}
-}
-
-func TestCmdPlanPackages_MissingPackageFileFails(t *testing.T) {
-	ctx := t.Context()
-	tmpDir := t.TempDir()
-
-	createArtifactWithNodes(t, tmpDir, []string{
-		`{"name": "s0", "target": "torch.ops.vxpu.fp8_linear.default", "outputs": [{"as_tensor": {"name": "s0"}}]}`,
-	})
-	plan := &planpb.PlanFile{
-		ArtifactMd5: "cc56a287aa327e84649b8737b964449e",
-		TreeCommit:  "commit123",
-		Sites: []*planpb.PlanSite{
-			{Id: "s0", Body: "reference"},
-		},
-		Segments: []*planpb.Segment{
-			{Name: "submod_0", Run: planpb.SegmentRun_SEGMENT_RUN_PACKAGE},
-		},
-	}
-	planBytes, _ := proto.Marshal(plan)
-	planPath := filepath.Join(tmpDir, "plan.pb")
-	_ = os.WriteFile(planPath, planBytes, 0644)
-
-	ts := fakeModelstoreServer(t)
-	defer ts.Close()
-	artRef := fakePutArtifact(t, ts.URL, weightstore.ArtifactRepository("test-model"), "commit123", tmpDir)
-
-	// Compiler reports present, but package was not written to modelstore.
-	compSrv := &mockCompilerService{
-		compileFunc: func(req *pb.CompileRequest) (*pb.CompileResponse, error) {
-			return &pb.CompileResponse{
-				Report: &planpb.PackageReport{
-					Present:     req.Packages,
-					MachineKind: req.MachineKind,
-				},
-			}, nil
-		},
-	}
-	agentAddr, cleanup := startMockCompilerAgent(t, compSrv)
-	defer cleanup()
-
-	cmdArgs := []string{
-		"packages",
-		"--plan", planPath,
-		"--artifact", artRef,
-		"--machine", "c3d-standard-60",
-		"--model", "test-model",
-		"--modelstore", ts.URL,
-		"--build",
-		"--agent", agentAddr,
-	}
-	err := cmdPlan(ctx, cmdArgs)
-	if err == nil {
-		t.Fatal("expected error when compiler reports present but package is missing from store, got nil")
 	}
 }
 

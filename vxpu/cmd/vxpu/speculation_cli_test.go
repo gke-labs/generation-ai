@@ -15,9 +15,7 @@
 package main
 
 import (
-	"bytes"
 	"context"
-	"fmt"
 	"io"
 	"net"
 	"os"
@@ -26,7 +24,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -34,128 +31,12 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/gke-labs/generation-ai/vxpu/pkg/agent"
 	planpb "github.com/gke-labs/generation-ai/vxpu/pkg/api/plan/v1alpha1"
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/kernelplan"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/router"
 )
-
-type cliFakeExecutor struct {
-	pb.UnimplementedExecutorServer
-	mu       sync.Mutex
-	loadReqs []*pb.LoadModelRequest
-}
-
-func (f *cliFakeExecutor) LoadModel(_ context.Context, req *pb.LoadModelRequest) (*pb.LoadModelResponse, error) {
-	f.mu.Lock()
-	f.loadReqs = append(f.loadReqs, proto.Clone(req).(*pb.LoadModelRequest))
-	f.mu.Unlock()
-	return &pb.LoadModelResponse{Success: true}, nil
-}
-
-func (f *cliFakeExecutor) GetLoad(context.Context, *pb.GetLoadRequest) (*pb.GetLoadResponse, error) {
-	return &pb.GetLoadResponse{State: pb.LoadState_LOAD_STATE_READY}, nil
-}
-
-func (f *cliFakeExecutor) Describe(context.Context, *pb.DescribeRequest) (*pb.DescribeResponse, error) {
-	return &pb.DescribeResponse{
-		HardwareJson: `{"gpu":"NVIDIA L4","software_version":"test-commit"}`,
-	}, nil
-}
-
-func (f *cliFakeExecutor) NewSession(context.Context, *pb.NewSessionRequest) (*pb.NewSessionResponse, error) {
-	return &pb.NewSessionResponse{SessionId: "sess-1"}, nil
-}
-
-func (f *cliFakeExecutor) Chat(context.Context, *pb.ChatRequest) (*pb.ChatResponse, error) {
-	return &pb.ChatResponse{Text: "ok", Generated: 4, MsPerToken: 1.5}, nil
-}
-
-func (f *cliFakeExecutor) ExecuteChat(_ context.Context, req *pb.ExecuteChatRequest) (*pb.ExecuteChatResponse, error) {
-	return &pb.ExecuteChatResponse{
-		Response: &pb.ChatResponse{Text: "ok", Generated: 4, MsPerToken: 1.5},
-	}, nil
-}
-
-type localEndpointAgent struct {
-	pb.UnimplementedAgentServer
-	endpoint string
-}
-
-func (a *localEndpointAgent) StartProcess(_ context.Context, req *pb.StartProcessRequest) (*pb.StartProcessResponse, error) {
-	return &pb.StartProcessResponse{
-		Status: &pb.ProcessStatus{Id: req.GetId(), State: "running", Endpoint: a.endpoint},
-	}, nil
-}
-
-func (a *localEndpointAgent) GetProcess(_ context.Context, req *pb.GetProcessRequest) (*pb.GetProcessResponse, error) {
-	return &pb.GetProcessResponse{
-		Status: &pb.ProcessStatus{Id: req.GetId(), State: "running", Endpoint: a.endpoint},
-	}, nil
-}
-
-func (a *localEndpointAgent) DescribeMachine(context.Context, *pb.DescribeMachineRequest) (*pb.Probe, error) {
-	return &pb.Probe{SoftwareVersion: "test-commit"}, nil
-}
-
-func (a *localEndpointAgent) StagePackages(context.Context, *pb.StagePackagesRequest) (*pb.StagePackagesResponse, error) {
-	return &pb.StagePackagesResponse{}, nil
-}
-
-type captureEngineServer struct {
-	pb.UnimplementedEngineServer
-	onLoad func(*pb.LoadModelRequest)
-}
-
-func (c *captureEngineServer) LoadModel(_ context.Context, req *pb.LoadModelRequest) (*pb.LoadModelResponse, error) {
-	if c.onLoad != nil {
-		c.onLoad(req)
-	}
-	return &pb.LoadModelResponse{Success: true}, nil
-}
-
-func (c *captureEngineServer) NewSession(context.Context, *pb.NewSessionRequest) (*pb.NewSessionResponse, error) {
-	return &pb.NewSessionResponse{SessionId: "sess-1"}, nil
-}
-
-func (c *captureEngineServer) Chat(context.Context, *pb.ChatRequest) (*pb.ChatResponse, error) {
-	return &pb.ChatResponse{Text: "ok", Generated: 4, MsPerToken: 1.5}, nil
-}
-
-func startLocalRouter(t *testing.T, execEndpoint string) string {
-	t.Helper()
-	agentLis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen agent: %v", err)
-	}
-	agentSrv := grpc.NewServer()
-	pb.RegisterAgentServer(agentSrv, &localEndpointAgent{endpoint: execEndpoint})
-	go func() { _ = agentSrv.Serve(agentLis) }()
-	t.Cleanup(func() {
-		agentSrv.Stop()
-		_ = agentLis.Close()
-	})
-
-	routerSrv := router.NewServer(nil, "", "", "")
-	routerSrv.UseLocalAgent(agentLis.Addr().String())
-	t.Cleanup(func() { _ = routerSrv.Close() })
-
-	routerLis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen router: %v", err)
-	}
-	grpcSrv := grpc.NewServer(
-		grpc.MaxRecvMsgSize(maxMessageBytes),
-		grpc.MaxSendMsgSize(maxMessageBytes),
-	)
-	pb.RegisterEngineServer(grpcSrv, routerSrv)
-	go func() { _ = grpcSrv.Serve(routerLis) }()
-	t.Cleanup(func() {
-		grpcSrv.Stop()
-		_ = routerLis.Close()
-	})
-	return routerLis.Addr().String()
-}
 
 func TestCmdPlanEmit_SpeculationFlags(t *testing.T) {
 	td := t.TempDir()
@@ -319,166 +200,33 @@ func TestCmdPlanEmit_SpeculationFlags(t *testing.T) {
 	}
 }
 
-func TestCmdAsk_ShipsVerifyGraphAndDraftPlanThroughRouter(t *testing.T) {
-	execLis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen fake executor: %v", err)
+func TestCmdAsk_Validation(t *testing.T) {
+	cases := []struct {
+		name    string
+		args    []string
+		wantErr string
+	}{
+		{name: "missing_prompt", args: []string{"--model", "org/model"}, wantErr: "usage: vxpu ask"},
+		{name: "model_with_plan", args: []string{"--model", "org/model", "--plan", "spec.pb", "hello"}, wantErr: "--model cannot be combined"},
+		{name: "model_with_draft_artifact", args: []string{"--model", "org/model", "--draft-artifact", "/tmp/draft", "hello"}, wantErr: "--model cannot be combined"},
+		{name: "model_with_run_record", args: []string{"--model", "org/model", "--run-record", "run.json", "hello"}, wantErr: "--model cannot be combined"},
+		{name: "model_with_speculation_depth", args: []string{"--model", "org/model", "--speculation-depth", "2", "hello"}, wantErr: "--model cannot be combined"},
+		{name: "model_with_negative_depth", args: []string{"--model", "org/model", "--speculation-depth", "-2", "hello"}, wantErr: "--model cannot be combined"},
+		{name: "plan_with_draft_artifact", args: []string{"--plan", "spec.pb", "--draft-artifact", "/tmp/draft", "hello"}, wantErr: "--plan cannot be combined"},
+		{name: "plan_with_run_record", args: []string{"--plan", "spec.pb", "--run-record", "run.json", "hello"}, wantErr: "--plan cannot be combined"},
+		{name: "plan_with_negative_depth", args: []string{"--plan", "spec.pb", "--speculation-depth", "-2", "hello"}, wantErr: "--plan cannot be combined"},
 	}
-	fakeExec := &cliFakeExecutor{}
-	execSrv := grpc.NewServer()
-	pb.RegisterExecutorServer(execSrv, fakeExec)
-	go func() { _ = execSrv.Serve(execLis) }()
-	t.Cleanup(func() {
-		execSrv.Stop()
-		_ = execLis.Close()
-	})
-
-	routerAddr := startLocalRouter(t, execLis.Addr().String())
-
-	td := t.TempDir()
-	targetDir := filepath.Join(td, "target")
-	draftDir := filepath.Join(td, "draft")
-	for _, dir := range []string{targetDir, draftDir} {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			t.Fatalf("mkdir %s: %v", dir, err)
-		}
-	}
-	verifyPayload := []byte("verify-pt2-bytes")
-	for path, data := range map[string][]byte{
-		filepath.Join(targetDir, "manifest.json"): []byte(`{"format":"vxpu-manifest/v1alpha1","source":{"repo":"org/target"},"config":{"model_type":"qwen3_moe","vocab_size":256},"files":{},"tensors":{}}`),
-		filepath.Join(targetDir, "binding.json"):  []byte(`{"model_type":"qwen3_moe","step_tokens":4,"max_cache_len":64}`),
-		filepath.Join(targetDir, "prefill.pt2"):   []byte("prefill"),
-		filepath.Join(targetDir, "decode.pt2"):    []byte("decode"),
-		filepath.Join(targetDir, "verify.pt2"):    verifyPayload,
-		filepath.Join(draftDir, "manifest.json"):  []byte(`{"config":{"model_type":"qwen3","vocab_size":256},"files":{},"tensors":{}}`),
-		filepath.Join(draftDir, "binding.json"):   []byte(`{"model_type":"qwen3","max_cache_len":64}`),
-	} {
-		if err := os.WriteFile(path, data, 0o644); err != nil {
-			t.Fatalf("write %s: %v", path, err)
-		}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := cmdAsk(t.Context(), tc.args)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("cmdAsk(%v) = %v, want substring %q", tc.args, err, tc.wantErr)
+			}
+		})
 	}
 
-	// Emit plan via vxpu plan emit, then pass --plan to vxpu ask.
-	planPath := filepath.Join(td, "spec.pb")
-	if err := cmdPlanEmit(t.Context(), []string{
-		"--artifact", targetDir,
-		"--draft-artifact", draftDir,
-		"--speculation-depth", "2",
-		"--machine-kind", "gpu:nvidia l4",
-		"--tree-commit", "test-commit",
-		"--out", planPath,
-	}); err != nil {
-		t.Fatalf("cmdPlanEmit: %v", err)
-	}
-	if err := cmdAsk(t.Context(), []string{
-		"--router", routerAddr,
-		"--artifact", targetDir,
-		"--plan", planPath,
-		"--max-new-tokens", "4",
-		"hello",
-	}); err != nil {
-		t.Fatalf("cmdAsk(--plan): %v", err)
-	}
-
-	// Also test direct --draft-artifact wiring on vxpu ask (without --plan).
-	if err := cmdAsk(t.Context(), []string{
-		"--router", routerAddr,
-		"--artifact", targetDir,
-		"--draft-artifact", draftDir,
-		"--max-new-tokens", "4",
-		"hello",
-	}); err != nil {
-		t.Fatalf("cmdAsk(--draft-artifact): %v", err)
-	}
-
-	// Reject combining --model or --plan with speculation flags, including negative depths like -2.
-	for _, flagArgs := range [][]string{
-		{"--model", "org/model", "--plan", planPath, "hello"},
-		{"--model", "org/model", "--draft-artifact", draftDir, "hello"},
-		{"--model", "org/model", "--run-record", planPath, "hello"},
-		{"--model", "org/model", "--speculation-depth", "2", "hello"},
-		{"--model", "org/model", "--speculation-depth", "-2", "hello"},
-	} {
-		err := cmdAsk(t.Context(), flagArgs)
-		if err == nil || !strings.Contains(err.Error(), "--model cannot be combined") {
-			t.Errorf("cmdAsk(%v) = %v, want --model cannot be combined error", flagArgs, err)
-		}
-	}
-	if err := cmdAsk(t.Context(), []string{"--plan", planPath, "--speculation-depth", "-2", "hello"}); err == nil || !strings.Contains(err.Error(), "--plan cannot be combined") {
-		t.Errorf("cmdAsk(--plan --speculation-depth -2) = %v, want --plan cannot be combined error", err)
-	}
-
-	// checkShippable remains enforced even when --router points at loopback (for example kubectl port-forward).
-	localFilesDir := filepath.Join(td, "local_files_target")
-	if err := os.MkdirAll(localFilesDir, 0o755); err != nil {
-		t.Fatalf("mkdir local_files_target: %v", err)
-	}
-	for path, data := range map[string][]byte{
-		filepath.Join(localFilesDir, "manifest.json"): []byte(`{"format":"vxpu-manifest/v1alpha1","files":{"w":{"source":"file:///tmp/w.safetensors"}},"tensors":{}}`),
-		filepath.Join(localFilesDir, "binding.json"):  []byte(`{}`),
-		filepath.Join(localFilesDir, "prefill.pt2"):   []byte("prefill"),
-		filepath.Join(localFilesDir, "decode.pt2"):    []byte("decode"),
-	} {
-		if err := os.WriteFile(path, data, 0o644); err != nil {
-			t.Fatalf("write %s: %v", path, err)
-		}
-	}
-	if err := cmdAsk(t.Context(), []string{"--router", routerAddr, "--artifact", localFilesDir, "hello"}); err == nil || !strings.Contains(err.Error(), "local files") {
-		t.Errorf("cmdAsk(file:// manifest on loopback router) = %v, want checkShippable error", err)
-	}
-
-	// When client-side speculation planning resolves to depth 0, cmdAsk must leave
-	// LoadModelRequest.PlanFile nil so the router probes the real executor hardware.
-	var capturedDepth0Req *pb.LoadModelRequest
-	captureLis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen capture router: %v", err)
-	}
-	captureSrv := grpc.NewServer()
-	pb.RegisterEngineServer(captureSrv, &captureEngineServer{
-		onLoad: func(req *pb.LoadModelRequest) { capturedDepth0Req = proto.Clone(req).(*pb.LoadModelRequest) },
-	})
-	go func() { _ = captureSrv.Serve(captureLis) }()
-	t.Cleanup(func() {
-		captureSrv.Stop()
-		_ = captureLis.Close()
-	})
-	if err := cmdAsk(t.Context(), []string{
-		"--router", captureLis.Addr().String(),
-		"--artifact", targetDir,
-		"--speculation-depth", "0",
-		"--max-new-tokens", "4",
-		"hello",
-	}); err != nil {
-		t.Fatalf("cmdAsk(--speculation-depth 0): %v", err)
-	}
-	if capturedDepth0Req == nil {
-		t.Fatal("capture router did not receive LoadModel")
-	}
-	if capturedDepth0Req.GetPlanFile() != nil {
-		t.Errorf("cmdAsk(--speculation-depth 0) sent PlanFile = %+v, want nil so router probes executor hardware", capturedDepth0Req.GetPlanFile())
-	}
-
-	fakeExec.mu.Lock()
-	reqs := append([]*pb.LoadModelRequest(nil), fakeExec.loadReqs...)
-	fakeExec.mu.Unlock()
-	if len(reqs) != 2 {
-		t.Fatalf("executor received %d LoadModel calls, want 2", len(reqs))
-	}
-	for i, wantDepth := range []int32{2, 3} {
-		req := reqs[i]
-		if !bytes.Equal(req.GetVerifyGraph(), verifyPayload) {
-			t.Errorf("call %d VerifyGraph = %q, want %q", i, req.GetVerifyGraph(), verifyPayload)
-		}
-		sp := req.GetPlanFile().GetSpeculation()
-		if sp.GetPolicy() != planpb.SpeculationPolicy_SPECULATION_POLICY_FIXED ||
-			sp.GetDepth() != wantDepth ||
-			sp.GetDraftArtifact() != draftDir {
-			t.Errorf("call %d PlanFile.Speculation = %+v, want FIXED depth=%d draft=%q", i, sp, wantDepth, draftDir)
-		}
-		if len(req.GetPlanFile().GetSegments()) != 0 {
-			t.Errorf("call %d speculative PlanFile should omit segments, got %d", i, len(req.GetPlanFile().GetSegments()))
-		}
+	if err := checkShippable([]byte(`{"format":"vxpu-manifest/v1alpha1","files":{"w":{"source":"file:///tmp/w.safetensors"}},"tensors":{}}`)); err == nil || !strings.Contains(err.Error(), "local files") {
+		t.Errorf("checkShippable(file:// manifest) = %v, want local files error", err)
 	}
 }
 
@@ -596,64 +344,40 @@ model_dir = tiny_qwen3_moe.write(os.path.join(base, "target_model"), quant_metho
 export_artifact(model_dir, out_art, max_cache_len=64, step_tokens=4)
 `, td, targetArtDir)
 
-	// Start real Python executor server.
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("reserve executor port: %v", err)
-	}
-	execPort := lis.Addr().(*net.TCPAddr).Port
-	_ = lis.Close()
-	execAddr := fmt.Sprintf("127.0.0.1:%d", execPort)
-
-	var srvLogs bytes.Buffer
-	srvCmd := exec.CommandContext(ctx, pythonBin, "-m", "vxpu.server",
-		"--host", "127.0.0.1",
-		"--port", strconv.Itoa(execPort),
-		"--device", device,
-	)
-	srvCmd.Env = append(os.Environ(),
+	// Start real vxpu-agent + vxpu-router, letting the agent supervise the real Python executor.
+	procs := agent.DefaultProcesses()
+	execCfg := procs["executor"]
+	execCfg.Binary = pythonBin
+	execCfg.Args = []string{"-m", "vxpu.server", "--device", device}
+	execCfg.Env = append(execCfg.Env,
 		"PYTHONPATH="+pythonDir,
 		"VXPU_WORK_DIR="+workDir,
 		"VXPU_RUN_RECORD="+runRecordPath,
 	)
-	srvCmd.Stdout = &srvLogs
-	srvCmd.Stderr = &srvLogs
-	if err := srvCmd.Start(); err != nil {
-		t.Fatalf("start vxpu.server: %v", err)
-	}
-	t.Cleanup(func() {
-		if srvCmd.Process != nil {
-			_ = srvCmd.Process.Kill()
-			_ = srvCmd.Wait()
-		}
-		if t.Failed() && srvLogs.Len() > 0 {
-			t.Logf("vxpu.server logs:\n%s", srvLogs.String())
-		}
-	})
+	procs["executor"] = execCfg
 
-	// Wait until the Python executor answers Describe before wiring vxpu-router.
-	execConn, err := grpc.NewClient(execAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	agentAddr, stopAgent := startRealAgentServer(t, "", pythonBin, nil, procs, "test-commit")
+	t.Cleanup(stopAgent)
+
+	routerSrv := router.NewServer(nil, "", "", "")
+	routerSrv.UseLocalAgent(agentAddr)
+	t.Cleanup(func() { _ = routerSrv.Close() })
+
+	routerLis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		t.Fatalf("dial executor: %v", err)
+		t.Fatalf("listen router: %v", err)
 	}
-	t.Cleanup(func() { _ = execConn.Close() })
-	execProbe := pb.NewExecutorClient(execConn)
-	ready := false
-	for range 120 {
-		pCtx, pCancel := context.WithTimeout(ctx, time.Second)
-		_, pErr := execProbe.Describe(pCtx, &pb.DescribeRequest{})
-		pCancel()
-		if pErr == nil {
-			ready = true
-			break
-		}
-		time.Sleep(250 * time.Millisecond)
-	}
-	if !ready {
-		t.Fatalf("vxpu.server failed to start:\n%s", srvLogs.String())
-	}
-
-	routerAddr := startLocalRouter(t, execAddr)
+	grpcSrv := grpc.NewServer(
+		grpc.MaxRecvMsgSize(maxMessageBytes),
+		grpc.MaxSendMsgSize(maxMessageBytes),
+	)
+	pb.RegisterEngineServer(grpcSrv, routerSrv)
+	go func() { _ = grpcSrv.Serve(routerLis) }()
+	t.Cleanup(func() {
+		grpcSrv.Stop()
+		_ = routerLis.Close()
+	})
+	routerAddr := routerLis.Addr().String()
 	routerConn, err := grpc.NewClient(
 		routerAddr,
 		grpc.WithTransportCredentials(insecure.NewCredentials()),

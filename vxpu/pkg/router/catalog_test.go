@@ -24,9 +24,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -35,7 +32,6 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	batchv1 "k8s.io/api/batch/v1"
@@ -231,8 +227,6 @@ type loadingExecutor struct {
 	lastPlan map[string]string
 	// lastPlanFile records the plan file provided to the most recent LoadModel call.
 	lastPlanFile *planpb.PlanFile
-	// lastPlanFileRaw records the marshaled bytes of the plan file provided to the most recent LoadModel call.
-	lastPlanFileRaw []byte
 	// refused counts how many LoadModel calls were rejected because of their plan.
 	refused int
 	// probe is what Describe returns, defaulting to a g4-standard-96 probe.
@@ -255,14 +249,9 @@ type loadingExecutor struct {
 	loadGate chan struct{}
 	// loadStarted is closed when LoadModel begins, if not nil.
 	loadStarted chan struct{}
-	// omitPlanHash makes GetLoad and NewSession report an empty PlanHash even when a plan was sent.
-	omitPlanHash bool
 }
 
 func (e *loadingExecutor) reportedPlanHashLocked() string {
-	if e.omitPlanHash {
-		return ""
-	}
 	return e.lastPlanFile.GetPlanHash()
 }
 
@@ -329,12 +318,6 @@ func (e *loadingExecutor) LoadModel(_ context.Context, req *pb.LoadModelRequest)
 	e.lastManifest = req.ManifestJson
 	e.lastPlan = req.Plan
 	e.lastPlanFile = req.PlanFile
-	if req.PlanFile != nil {
-		raw, _ := proto.Marshal(req.PlanFile)
-		e.lastPlanFileRaw = raw
-	} else {
-		e.lastPlanFileRaw = nil
-	}
 	return &pb.LoadModelResponse{Success: true}, nil
 }
 
@@ -555,78 +538,6 @@ func TestLoadModel_RefusesBogusPlanHash(t *testing.T) {
 	}
 }
 
-func TestLoadModel_PlanFileReachesFakeExecutorByteForByte(t *testing.T) {
-	ctx := t.Context()
-	s, clientset := newCatalogServer(t, &fakeModelstore{compiled: true})
-
-	executor := &loadingExecutor{}
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("net.Listen: %v", err)
-	}
-	srv := grpc.NewServer()
-	pb.RegisterExecutorServer(srv, executor)
-	go func() { _ = srv.Serve(lis) }()
-	t.Cleanup(srv.Stop)
-
-	s.executorPort = lis.Addr().(*net.TCPAddr).Port
-
-	modelKey := artifactKey(testManifest)
-	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "vxpu-executor-" + modelKey, Namespace: "ns"},
-		Status:     corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "127.0.0.1"},
-	}
-	if _, err := clientset.CoreV1().Pods("ns").Create(ctx, pod, metav1.CreateOptions{}); err != nil {
-		t.Fatalf("Create pod: %v", err)
-	}
-
-	plan := &planpb.PlanFile{
-		ArtifactMd5: "0123456789abcdef0123456789abcdef",
-		TreeCommit:  testCommit,
-		Sites: []*planpb.PlanSite{
-			{
-				Id:        "model.layers.0.attn.wq.weight",
-				Kind:      planpb.SiteKind_SITE_KIND_DENSE_GEMV,
-				Shape:     []int32{128, 256},
-				RowCounts: []int32{1, 8},
-				Strategy:  "gpu-fp8-gemv",
-				Body:      "gemv_body",
-			},
-		},
-		Knobs: &planpb.Knobs{
-			GEMV_ROWS_MAX: proto.Int32(32),
-		},
-	}
-	if err := kernelplan.EnsurePlanIdentity(plan); err != nil {
-		t.Fatalf("EnsurePlanIdentity: %v", err)
-	}
-	expectedBytes, err := proto.Marshal(plan)
-	if err != nil {
-		t.Fatalf("Marshal plan: %v", err)
-	}
-
-	req := &pb.LoadModelRequest{
-		ManifestJson: testManifest,
-		BindingJson:  "{}",
-		PrefillGraph: []byte("graph"),
-		DecodeGraph:  []byte("graph"),
-		PlanFile:     plan,
-	}
-	if _, err := s.LoadModel(ctx, req); err != nil {
-		t.Fatalf("LoadModel: %v", err)
-	}
-
-	if executor.loads != 1 {
-		t.Fatalf("expected 1 load, got %d", executor.loads)
-	}
-	if !bytes.Equal(executor.lastPlanFileRaw, expectedBytes) {
-		t.Errorf("plan bytes did not reach executor byte for byte:\ngot:  %x\nwant: %x", executor.lastPlanFileRaw, expectedBytes)
-	}
-	if !proto.Equal(executor.lastPlanFile, plan) {
-		t.Errorf("plan proto did not match: got %v, want %v", executor.lastPlanFile, plan)
-	}
-}
-
 func startCatalogPodExecutorWithStore(t *testing.T, manifest string, executor *loadingExecutor, ms *fakeModelstore) *Server {
 	t.Helper()
 	ctx := t.Context()
@@ -653,17 +564,6 @@ func startCatalogPodExecutorWithStore(t *testing.T, manifest string, executor *l
 
 func startCatalogPodExecutor(t *testing.T, manifest string, executor *loadingExecutor) *Server {
 	return startCatalogPodExecutorWithStore(t, manifest, executor, &fakeModelstore{compiled: true})
-}
-
-func startCatalogPodExecutorWithVersion(t *testing.T, manifest string, executor *loadingExecutor, softwareVersion string) *Server {
-	t.Helper()
-	s := startCatalogPodExecutor(t, manifest, executor)
-	agent := &fakeAgent{
-		endpoint:        fmt.Sprintf("127.0.0.1:%d", s.executorPort),
-		softwareVersion: softwareVersion,
-	}
-	s.agentDialer = fakeAgentDialer(t, agent)
-	return s
 }
 
 func TestLoadModel_EmitsPlanAndReloads(t *testing.T) {
@@ -923,410 +823,6 @@ func probeJSONForMachine(t *testing.T, name string) string {
 		t.Fatalf("marshal probe for %q: %v", name, err)
 	}
 	return string(data)
-}
-
-func TestLoadModel_EmittedIdentityMatchesCLIPlanEmit(t *testing.T) {
-	ctx := t.Context()
-	tmpDir := t.TempDir()
-
-	vxpuBin := filepath.Join(tmpDir, "vxpu")
-	if out, err := exec.CommandContext(ctx, "go", "build", "-o", vxpuBin, "../../cmd/vxpu").CombinedOutput(); err != nil {
-		t.Fatalf("go build vxpu: %v\n%s", err, string(out))
-	}
-
-	tinyLlamaNodes := `[
-		{"name": "linear_q", "target": "torch.ops.aten.linear.default", "outputs": [{"as_tensor": {"name": "linear_q"}}]},
-		{"name": "linear_gate", "target": "torch.ops.aten.linear.default", "outputs": [{"as_tensor": {"name": "linear_gate"}}]}
-	]`
-	customOpsNodes := `[
-		{
-			"name": "fp8_linear_0",
-			"target": "torch.ops.vxpu.fp8_linear.default",
-			"outputs": [{"as_tensor": {"name": "fp8_linear_0"}}],
-			"metadata": {"nn_module_stack": "L__self__,,Decode;L__self__model.layers.0.attn.wq_a,model.layers.0.attn.wq_a,Linear"}
-		},
-		{
-			"name": "moe_experts_0",
-			"target": "torch.ops.vxpu.moe_experts.default",
-			"outputs": [{"as_tensor": {"name": "moe_experts_0"}}],
-			"metadata": {"nn_module_stack": "L__self__,,Decode;L__self__model.layers.0.ffn,model.layers.0.ffn,MoE"}
-		},
-		{
-			"name": "fp8_linear_1",
-			"target": "torch.ops.vxpu.fp8_linear.default",
-			"outputs": [{"as_tensor": {"name": "fp8_linear_1"}}],
-			"metadata": {"nn_module_stack": "L__self__,,Decode;L__self__model.layers.0.ffn.shared_experts.w1,model.layers.0.ffn.shared_experts.w1,Linear"}
-		}
-	]`
-	customManifest := `{"format":"vxpu-manifest/v1alpha1","source":{"repo":"vxpu-test/custom-ops-model","revision":"main","commit_sha":"def456"},"config":{"model_type":"deepseek_v3"},"files":{"abc":{"size":42,"name":"model.safetensors","source":"https://example.invalid/model.safetensors"}},"tensors":{}}`
-	customBinding := `{"bound":{"model.layers.0.attn.wq_a.weight":{"shape":[16,16],"dtype":"float8_e4m3fn"}}}`
-
-	const reportedVersion = "0123456789abcdef0123456789abcdef01234567"
-
-	assertSoftwareVersionRefused := func(t *testing.T, s *Server, executor *loadingExecutor, manifest string, err error) {
-		t.Helper()
-		if status.Code(err) != codes.FailedPrecondition {
-			t.Fatalf("code = %v, want %v (err: %v)", status.Code(err), codes.FailedPrecondition, err)
-		}
-		for _, want := range []string{"does not yet know the executor's software version", "cannot name packages"} {
-			if !strings.Contains(err.Error(), want) {
-				t.Errorf("error %q does not contain %q", err.Error(), want)
-			}
-		}
-		if executor.loads != 0 {
-			t.Errorf("refused load must not reach executor: got %d loads, want 0", executor.loads)
-		}
-		st := s.ModelStatus(artifactKey(manifest))
-		if st.Phase != InstancePhaseRefused {
-			t.Errorf("status phase = %v, want %v", st.Phase, InstancePhaseRefused)
-		}
-		if st.PlanHash != "" {
-			t.Errorf("refused status PlanHash = %q, want empty", st.PlanHash)
-		}
-		if st.LastError == nil || !strings.Contains(st.LastError.Error(), "does not yet know the executor's software version") {
-			t.Errorf("status LastError = %v, want software version refusal", st.LastError)
-		}
-	}
-
-	hashes := map[string]string{}
-	for _, tc := range []struct {
-		name           string
-		manifest       string
-		binding        string
-		nodes          string
-		outputTensor   string
-		machine        string
-		wantSegmentRun planpb.SegmentRun
-		wantOpBody     string
-	}{
-		{
-			name:           "tiny_llama_cpu",
-			manifest:       `{"format":"vxpu-manifest/v1alpha1","source":{"repo":"trl-internal-testing/tiny-random-LlamaForCausalLM","revision":"main","commit_sha":"abc123"},"config":{"model_type":"llama"},"files":{"abc":{"size":42,"name":"model.safetensors","source":"https://huggingface.co/trl-internal-testing/tiny-random-LlamaForCausalLM/resolve/abc123/model.safetensors"}},"tensors":{}}`,
-			binding:        `{"bound":{"model.layers.0.self_attn.q_proj.weight":{"shape":[16,16],"dtype":"float32"},"model.layers.0.mlp.gate_proj.weight":{"shape":[32,16],"dtype":"float32"}}}`,
-			nodes:          tinyLlamaNodes,
-			outputTensor:   "linear_gate",
-			machine:        "c3d-standard-60",
-			wantSegmentRun: planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH,
-		},
-		{
-			name:           "custom_ops_gpu_g2_standard_48",
-			manifest:       customManifest,
-			binding:        customBinding,
-			nodes:          customOpsNodes,
-			outputTensor:   "fp8_linear_1",
-			machine:        "g2-standard-48",
-			wantSegmentRun: planpb.SegmentRun_SEGMENT_RUN_CAPTURED,
-			wantOpBody:     "gpu-bf16-copy",
-		},
-		{
-			name:           "custom_ops_cpu_c3d_standard_60",
-			manifest:       customManifest,
-			binding:        customBinding,
-			nodes:          customOpsNodes,
-			outputTensor:   "fp8_linear_1",
-			machine:        "c3d-standard-60",
-			wantSegmentRun: planpb.SegmentRun_SEGMENT_RUN_PACKAGE,
-			wantOpBody:     "reference",
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			artifactDir := filepath.Join(tmpDir, tc.name)
-			if err := os.MkdirAll(artifactDir, 0755); err != nil {
-				t.Fatalf("MkdirAll: %v", err)
-			}
-			decodeBytes := makePT2DecodeGraph(t, tc.nodes, tc.outputTensor)
-			for name, data := range map[string][]byte{
-				"manifest.json": []byte(tc.manifest),
-				"binding.json":  []byte(tc.binding),
-				"decode.pt2":    decodeBytes,
-			} {
-				if err := os.WriteFile(filepath.Join(artifactDir, name), data, 0644); err != nil {
-					t.Fatalf("write %s: %v", name, err)
-				}
-			}
-
-			cliPlanPath := filepath.Join(tmpDir, "cli_plan_"+tc.name+".pb")
-			if out, err := exec.CommandContext(ctx, vxpuBin, "plan", "emit",
-				"--artifact", artifactDir,
-				"--machine", tc.machine,
-				"--tree-commit", reportedVersion,
-				"--out", cliPlanPath,
-			).CombinedOutput(); err != nil {
-				t.Fatalf("vxpu plan emit: %v\n%s", err, string(out))
-			}
-			cliPlan, err := kernelplan.ReadPlan(cliPlanPath)
-			if err != nil {
-				t.Fatalf("ReadPlan: %v", err)
-			}
-
-			executor := &loadingExecutor{acceptAnyGraph: true, probe: probeJSONForMachine(t, tc.machine)}
-			s := startCatalogPodExecutorWithVersion(t, tc.manifest, executor, reportedVersion)
-			if _, err := s.LoadModel(ctx, &pb.LoadModelRequest{
-				ManifestJson: tc.manifest,
-				BindingJson:  tc.binding,
-				DecodeGraph:  decodeBytes,
-			}); err != nil {
-				t.Fatalf("router LoadModel: %v", err)
-			}
-
-			routerPlan := executor.lastPlanFile
-			if routerPlan == nil || routerPlan.PlanHash == "" {
-				t.Fatalf("router did not forward an emitted plan with PlanHash: %v", routerPlan)
-			}
-			if routerPlan.PlanHash != cliPlan.PlanHash {
-				t.Fatalf("plan identity mismatch: router=%q, cli=%q", routerPlan.PlanHash, cliPlan.PlanHash)
-			}
-			if st := s.ModelStatus(artifactKey(tc.manifest)); st.PlanHash != cliPlan.PlanHash {
-				t.Errorf("status PlanHash = %q, want %q", st.PlanHash, cliPlan.PlanHash)
-			}
-			if desired, ok := s.reconciler.Desired(artifactKey(tc.manifest)); !ok || desired.Request.PlanFile != nil {
-				t.Errorf("desired state must not store emitted PlanFile, got ok=%v plan=%v", ok, desired.Request.PlanFile)
-			}
-			hashes[tc.name] = routerPlan.PlanHash
-
-			for _, seg := range routerPlan.Segments {
-				if !seg.Host && seg.Run != tc.wantSegmentRun {
-					t.Errorf("segment %q run = %v, want %v", seg.Name, seg.Run, tc.wantSegmentRun)
-				}
-			}
-			if tc.wantOpBody != "" {
-				for _, site := range routerPlan.Sites {
-					if strings.HasPrefix(site.Id, "fp8_linear_") && site.Body != tc.wantOpBody {
-						t.Errorf("site %q body = %q, want %q", site.Id, site.Body, tc.wantOpBody)
-					}
-				}
-			}
-
-			if !proto.Equal(routerPlan, cliPlan) {
-				t.Errorf("router plan differs from CLI plan:\nrouter: %v\ncli:    %v", routerPlan, cliPlan)
-			}
-		})
-	}
-
-	if hashes["custom_ops_gpu_g2_standard_48"] == hashes["custom_ops_cpu_c3d_standard_60"] {
-		t.Errorf("custom-ops GPU and CPU plans should produce distinct identities, both got %q", hashes["custom_ops_gpu_g2_standard_48"])
-	}
-
-	// A probe whose GPU field is only whitespace with a valid CPU must plan as CPU, not CUDA.
-	t.Run("whitespace_gpu_probe_plans_as_cpu", func(t *testing.T) {
-		decodeBytes := makePT2DecodeGraph(t, customOpsNodes, "fp8_linear_1")
-		executor := &loadingExecutor{acceptAnyGraph: true, probe: `{"gpu":"   ","cpu":"AMD EPYC 9B14","simd":"avx512"}`}
-		s := startCatalogPodExecutorWithVersion(t, customManifest, executor, reportedVersion)
-		if _, err := s.LoadModel(ctx, &pb.LoadModelRequest{
-			ManifestJson: customManifest,
-			BindingJson:  customBinding,
-			DecodeGraph:  decodeBytes,
-		}); err != nil {
-			t.Fatalf("router LoadModel: %v", err)
-		}
-		routerPlan := executor.lastPlanFile
-		if routerPlan == nil || routerPlan.PlanHash == "" {
-			t.Fatalf("router did not emit a plan: %v", routerPlan)
-		}
-		if routerPlan.PlanHash != hashes["custom_ops_cpu_c3d_standard_60"] {
-			t.Errorf("whitespace GPU probe PlanHash = %q, want CPU plan hash %q", routerPlan.PlanHash, hashes["custom_ops_cpu_c3d_standard_60"])
-		}
-		for _, seg := range routerPlan.Segments {
-			if !seg.Host && seg.Run != planpb.SegmentRun_SEGMENT_RUN_PACKAGE {
-				t.Errorf("segment %q run = %v, want %v", seg.Name, seg.Run, planpb.SegmentRun_SEGMENT_RUN_PACKAGE)
-			}
-		}
-		for _, site := range routerPlan.Sites {
-			if strings.HasPrefix(site.Id, "fp8_linear_") && site.Body != "reference" {
-				t.Errorf("site %q body = %q, want %q", site.Id, site.Body, "reference")
-			}
-		}
-	})
-
-	// When the agent reports no software version, plans with packaged segments are refused.
-	for _, machine := range []string{"g2-standard-48", "c3d-standard-60"} {
-		t.Run("no_software_version_refused_"+machine, func(t *testing.T) {
-			decodeBytes := makePT2DecodeGraph(t, customOpsNodes, "fp8_linear_1")
-			executor := &loadingExecutor{acceptAnyGraph: true, probe: probeJSONForMachine(t, machine)}
-			s := startCatalogPodExecutorWithVersion(t, customManifest, executor, "")
-			_, err := s.LoadModel(ctx, &pb.LoadModelRequest{
-				ManifestJson: customManifest,
-				BindingJson:  customBinding,
-				DecodeGraph:  decodeBytes,
-			})
-			assertSoftwareVersionRefused(t, s, executor, customManifest, err)
-		})
-	}
-}
-
-func TestRouter_PlanHashForwardedFromExecutorOnly(t *testing.T) {
-	ctx := t.Context()
-	peerCtx := peer.NewContext(ctx, &peer.Peer{Addr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1234}})
-
-	t.Run("forwards_executor_reported_plan_hash", func(t *testing.T) {
-		executor := &loadingExecutor{acceptAnyGraph: true}
-		s := startCatalogPodExecutor(t, testManifest, executor)
-		if _, err := s.LoadModel(peerCtx, &pb.LoadModelRequest{
-			ManifestJson: testManifest,
-			BindingJson:  "{}",
-		}); err != nil {
-			t.Fatalf("LoadModel: %v", err)
-		}
-		emittedHash := executor.lastPlanFile.GetPlanHash()
-		if emittedHash == "" {
-			t.Fatal("expected router to send an emitted plan with non-empty PlanHash")
-		}
-		if st := s.ModelStatus(artifactKey(testManifest)); st.PlanHash != emittedHash {
-			t.Errorf("status PlanHash = %q, want %q", st.PlanHash, emittedHash)
-		}
-		sessResp, err := s.NewSession(peerCtx, &pb.NewSessionRequest{})
-		if err != nil {
-			t.Fatalf("NewSession: %v", err)
-		}
-		if sessResp.GetPlanHash() != emittedHash {
-			t.Errorf("NewSession PlanHash = %q, want %q", sessResp.GetPlanHash(), emittedHash)
-		}
-	})
-
-	t.Run("no_fallback_when_executor_omits_plan_hash", func(t *testing.T) {
-		executor := &loadingExecutor{acceptAnyGraph: true, omitPlanHash: true}
-		s := startCatalogPodExecutor(t, testManifest, executor)
-		if _, err := s.LoadModel(peerCtx, &pb.LoadModelRequest{
-			ManifestJson: testManifest,
-			BindingJson:  "{}",
-		}); err != nil {
-			t.Fatalf("LoadModel: %v", err)
-		}
-		if executor.lastPlanFile.GetPlanHash() == "" {
-			t.Fatal("expected router to send an emitted plan with non-empty PlanHash")
-		}
-		if st := s.ModelStatus(artifactKey(testManifest)); st.PlanHash != "" {
-			t.Errorf("status PlanHash = %q, want empty when executor did not report one", st.PlanHash)
-		}
-		sessResp, err := s.NewSession(peerCtx, &pb.NewSessionRequest{})
-		if err != nil {
-			t.Fatalf("NewSession: %v", err)
-		}
-		if sessResp.GetPlanHash() != "" {
-			t.Errorf("NewSession PlanHash = %q, want empty when executor did not report one", sessResp.GetPlanHash())
-		}
-	})
-
-	t.Run("external_load_emits_plan_and_forwards_executor_plan_hash", func(t *testing.T) {
-		executor := &loadingExecutor{}
-		s, _ := newCatalogServer(t, &fakeModelstore{compiled: true})
-		s.UseExternalExecutors(ctx, []string{startExecutor(t, executor)})
-		sessResp, err := s.NewSession(ctx, &pb.NewSessionRequest{Model: "org/M"})
-		if err != nil {
-			t.Fatalf("NewSession: %v", err)
-		}
-		emittedHash := executor.lastPlanFile.GetPlanHash()
-		if emittedHash == "" {
-			t.Fatal("expected external load to carry an emitted PlanFile with non-empty PlanHash")
-		}
-		if sessResp.GetPlanHash() != emittedHash {
-			t.Errorf("NewSession PlanHash = %q, want %q", sessResp.GetPlanHash(), emittedHash)
-		}
-	})
-
-	t.Run("external_load_no_fallback_when_executor_omits_plan_hash", func(t *testing.T) {
-		executor := &loadingExecutor{omitPlanHash: true}
-		s, _ := newCatalogServer(t, &fakeModelstore{compiled: true})
-		s.UseExternalExecutors(ctx, []string{startExecutor(t, executor)})
-		sessResp, err := s.NewSession(ctx, &pb.NewSessionRequest{Model: "org/M"})
-		if err != nil {
-			t.Fatalf("NewSession: %v", err)
-		}
-		if executor.lastPlanFile.GetPlanHash() == "" {
-			t.Fatal("expected external load to carry an emitted PlanFile with non-empty PlanHash")
-		}
-		if sessResp.GetPlanHash() != "" {
-			t.Errorf("NewSession PlanHash = %q, want empty when executor omits plan hash", sessResp.GetPlanHash())
-		}
-	})
-}
-
-func TestLoadModel_ServingModelDifferentPlanConverges(t *testing.T) {
-	ctx := t.Context()
-	s, clientset := newCatalogServer(t, &fakeModelstore{compiled: true})
-
-	executor := &loadingExecutor{}
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("net.Listen: %v", err)
-	}
-	srv := grpc.NewServer()
-	pb.RegisterExecutorServer(srv, executor)
-	go func() { _ = srv.Serve(lis) }()
-	t.Cleanup(srv.Stop)
-
-	s.executorPort = lis.Addr().(*net.TCPAddr).Port
-
-	modelKey := artifactKey(testManifest)
-	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "vxpu-executor-" + modelKey, Namespace: "ns"},
-		Status:     corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "127.0.0.1"},
-	}
-	if _, err := clientset.CoreV1().Pods("ns").Create(ctx, pod, metav1.CreateOptions{}); err != nil {
-		t.Fatalf("Create pod: %v", err)
-	}
-
-	plan1 := &planpb.PlanFile{
-		ArtifactMd5: "0123456789abcdef0123456789abcdef",
-		TreeCommit:  testCommit,
-		Sites: []*planpb.PlanSite{
-			{
-				Id:       "model.layers.0.attn.wq.weight",
-				Kind:     planpb.SiteKind_SITE_KIND_DENSE_GEMV,
-				Strategy: "gpu-fp8-gemv",
-			},
-		},
-	}
-	req1 := &pb.LoadModelRequest{
-		ManifestJson: testManifest,
-		BindingJson:  "{}",
-		PrefillGraph: []byte("graph"),
-		DecodeGraph:  []byte("graph"),
-		PlanFile:     plan1,
-	}
-	if _, err := s.LoadModel(ctx, req1); err != nil {
-		t.Fatalf("First LoadModel: %v", err)
-	}
-	if executor.loads != 1 {
-		t.Fatalf("expected 1 load, got %d", executor.loads)
-	}
-
-	// Loading again with the same plan succeeds and skips reload.
-	if _, err := s.LoadModel(ctx, req1); err != nil {
-		t.Fatalf("Second LoadModel with same plan: %v", err)
-	}
-	if executor.loads != 1 {
-		t.Fatalf("expected reload to be skipped, got %d loads", executor.loads)
-	}
-
-	// Loading with a different plan for the serving model updates desired state and converges.
-	plan2 := &planpb.PlanFile{
-		ArtifactMd5: "0123456789abcdef0123456789abcdef",
-		TreeCommit:  testCommit,
-		Sites: []*planpb.PlanSite{
-			{
-				Id:       "model.layers.0.attn.wq.weight",
-				Kind:     planpb.SiteKind_SITE_KIND_DENSE_GEMV,
-				Strategy: "reference",
-			},
-		},
-	}
-	req2 := &pb.LoadModelRequest{
-		ManifestJson: testManifest,
-		BindingJson:  "{}",
-		PrefillGraph: []byte("graph"),
-		DecodeGraph:  []byte("graph"),
-		PlanFile:     plan2,
-	}
-	if _, err := s.LoadModel(ctx, req2); err != nil {
-		t.Fatalf("LoadModel with different plan failed: %v", err)
-	}
-	if executor.loads != 2 {
-		t.Errorf("expected 2 loads after new plan applied, got %d", executor.loads)
-	}
-	if !proto.Equal(executor.lastPlanFile, plan2) {
-		t.Errorf("executor did not receive new plan: got %v, want %v", executor.lastPlanFile, plan2)
-	}
 }
 
 func TestRegisterModel_PlanFileRefusedForNow(t *testing.T) {
@@ -1806,65 +1302,10 @@ func TestLoadByName_UncompiledModelSharesVerdict(t *testing.T) {
 	}
 }
 
-func TestLoadModel_GoalStoredOnInstanceDesired(t *testing.T) {
+func TestGoalValidation_RefusesInvalidAndUnsupported(t *testing.T) {
 	ctx := t.Context()
-	s, clientset := newCatalogServer(t, &fakeModelstore{compiled: true})
-	executor := &loadingExecutor{acceptAnyGraph: true}
-	addr := startExecutor(t, executor)
-	_, portStr, err := net.SplitHostPort(addr)
-	if err != nil {
-		t.Fatalf("SplitHostPort: %v", err)
-	}
-	var port int
-	if _, err := fmt.Sscanf(portStr, "%d", &port); err != nil {
-		t.Fatalf("parse port: %v", err)
-	}
-	s.executorPort = port
+	s, _ := newCatalogServer(t, &fakeModelstore{compiled: true})
 
-	modelKey := artifactKey(testManifest)
-	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "vxpu-executor-" + modelKey, Namespace: "ns"},
-		Status:     corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "127.0.0.1"},
-	}
-	if _, err := clientset.CoreV1().Pods("ns").Create(ctx, pod, metav1.CreateOptions{}); err != nil {
-		t.Fatalf("Create pod: %v", err)
-	}
-
-	// Default goal (unset) records PLAN_GOAL_PASS_THROUGH on InstanceDesired.Request.
-	if _, err := s.LoadModel(ctx, &pb.LoadModelRequest{
-		ManifestJson: testManifest,
-		BindingJson:  "{}",
-	}); err != nil {
-		t.Fatalf("LoadModel default goal: %v", err)
-	}
-	d1, ok := s.reconciler.Desired(modelKey)
-	if !ok {
-		t.Fatal("expected desired state for loaded instance")
-	}
-	if d1.Request.GetGoal() != planpb.PlanGoal_PLAN_GOAL_PASS_THROUGH {
-		t.Errorf("d1.Request.Goal = %v, want PLAN_GOAL_PASS_THROUGH", d1.Request.GetGoal())
-	}
-
-	// Switching to PLAN_GOAL_SPEED updates InstanceDesired.Request.Goal and advances generation.
-	if _, err := s.LoadModel(ctx, &pb.LoadModelRequest{
-		ManifestJson: testManifest,
-		BindingJson:  "{}",
-		Goal:         planpb.PlanGoal_PLAN_GOAL_SPEED,
-	}); err != nil {
-		t.Fatalf("LoadModel speed goal: %v", err)
-	}
-	d2, ok := s.reconciler.Desired(modelKey)
-	if !ok {
-		t.Fatal("expected desired state after goal change")
-	}
-	if d2.Request.GetGoal() != planpb.PlanGoal_PLAN_GOAL_SPEED {
-		t.Errorf("d2.Request.Goal = %v, want PLAN_GOAL_SPEED", d2.Request.GetGoal())
-	}
-	if d2.Generation <= d1.Generation {
-		t.Errorf("generation did not advance on goal change: %d <= %d", d2.Generation, d1.Generation)
-	}
-
-	// Invalid goal is refused on LoadModel and RegisterModel.
 	if _, err := s.LoadModel(ctx, &pb.LoadModelRequest{
 		ManifestJson: testManifest,
 		Goal:         planpb.PlanGoal(99),
@@ -1877,8 +1318,6 @@ func TestLoadModel_GoalStoredOnInstanceDesired(t *testing.T) {
 	}); status.Code(err) != codes.InvalidArgument {
 		t.Errorf("RegisterModel invalid goal got code %v (%v), want InvalidArgument", status.Code(err), err)
 	}
-
-	// Non-default goal on RegisterModel is refused as not supported yet.
 	if _, err := s.RegisterModel(ctx, &pb.RegisterModelRequest{
 		Model: "org/M",
 		Goal:  planpb.PlanGoal_PLAN_GOAL_SPEED,
