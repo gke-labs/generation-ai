@@ -5031,3 +5031,132 @@ func TestCmdPlanEmit_TorchCompile(t *testing.T) {
 		t.Errorf("recomputed plan_hash = %q, want %q", tcPlan.GetPlanHash(), gotHash)
 	}
 }
+
+func TestCmdPlanEmit_TorchCompile_CatalogReferenceResolution(t *testing.T) {
+	ctx := t.Context()
+	tmpDir := t.TempDir()
+	artDir := filepath.Join(tmpDir, "artifact")
+	if err := os.MkdirAll(artDir, 0755); err != nil {
+		t.Fatalf("mkdir artifact: %v", err)
+	}
+	fixtureDir := filepath.Join("..", "..", "pkg", "kernelplan", "testdata")
+	for _, name := range []string{"manifest.json", "binding.json"} {
+		data, err := os.ReadFile(filepath.Join(fixtureDir, name))
+		if err != nil {
+			t.Fatalf("read fixture %s: %v", name, err)
+		}
+		if err := os.WriteFile(filepath.Join(artDir, name), data, 0644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	// Multi-segment graph:
+	//   submod_0 (dense): vxpu::int4_linear (lowerable reference body "reference")
+	//   submod_1 (host):  vxpu::engram_rows (host reference body "host-lookup")
+	//   submod_2 (dense): vxpu::head_linear (non-lowerable reference body "f32-copy")
+	createArtifactWithNodes(t, artDir, []string{
+		`{"name": "int4_linear_0", "target": "torch.ops.vxpu.int4_linear.default", "outputs": [{"as_tensor": {"name": "int4_linear_0"}}]}`,
+		`{"name": "engram_rows_0", "target": "torch.ops.vxpu.engram_rows.default", "inputs": [{"name": "indices", "arg": {"as_tensor": {"name": "int4_linear_0"}}}], "outputs": [{"as_tensor": {"name": "engram_rows_0"}}]}`,
+		`{"name": "head_linear_0", "target": "torch.ops.vxpu.head_linear.default", "inputs": [{"name": "x", "arg": {"as_tensor": {"name": "engram_rows_0"}}}], "outputs": [{"as_tensor": {"name": "head_linear_0"}}]}`,
+	})
+
+	tcPath := filepath.Join(tmpDir, "torch-compile.pb")
+	if err := cmdPlan(ctx, []string{
+		"emit",
+		"--artifact", artDir,
+		"--out", tcPath,
+		"--tree-commit", "commit1",
+		"--machine-kind", "gpu:nvidia l4",
+		"--rows", "1",
+		"--torch-compile",
+	}); err != nil {
+		t.Fatalf("emit torch-compile plan: %v", err)
+	}
+	tcPlan, err := kernelplan.ReadPlan(tcPath)
+	if err != nil {
+		t.Fatalf("ReadPlan: %v", err)
+	}
+
+	siteBodies := make(map[string]string)
+	for _, site := range tcPlan.GetSites() {
+		if site.GetBody() != "" {
+			siteBodies[site.GetId()] = site.GetBody()
+		}
+	}
+	wantBodies := map[string]string{
+		"int4_linear_0": "reference",
+		"engram_rows_0": "host-lookup",
+		"head_linear_0": "f32-copy",
+	}
+	for id, want := range wantBodies {
+		if got := siteBodies[id]; got != want {
+			t.Errorf("site %q body = %q, want %q", id, got, want)
+		}
+	}
+
+	if len(tcPlan.GetSegments()) != 3 {
+		t.Fatalf("len(segments) = %d, want 3", len(tcPlan.GetSegments()))
+	}
+	segByName := make(map[string]*planpb.Segment)
+	for _, seg := range tcPlan.GetSegments() {
+		segByName[seg.GetName()] = seg
+	}
+	if got := segByName["submod_0"].GetRun(); got != planpb.SegmentRun_SEGMENT_RUN_CAPTURED {
+		t.Errorf("submod_0 run = %v, want SEGMENT_RUN_CAPTURED", got)
+	}
+	if segByName["submod_0"].GetPackageKey() == "" {
+		t.Errorf("submod_0 expected non-empty package_key")
+	}
+	if got := segByName["submod_1"].GetRun(); got != planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH {
+		t.Errorf("submod_1 (host) run = %v, want SEGMENT_RUN_PLAIN_TORCH", got)
+	}
+	if segByName["submod_1"].GetPackageKey() != "" {
+		t.Errorf("submod_1 package_key = %q, want empty", segByName["submod_1"].GetPackageKey())
+	}
+	if got := segByName["submod_2"].GetRun(); got != planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH {
+		t.Errorf("submod_2 (non-lowerable head_linear) run = %v, want SEGMENT_RUN_PLAIN_TORCH", got)
+	}
+	if segByName["submod_2"].GetPackageKey() != "" {
+		t.Errorf("submod_2 package_key = %q, want empty", segByName["submod_2"].GetPackageKey())
+	}
+
+	pkgs, err := kernelplan.RequiredPackages(tcPlan, tcPlan.GetSegments(), "gpu:nvidia l4")
+	if err != nil {
+		t.Fatalf("RequiredPackages: %v", err)
+	}
+	if len(pkgs) != 1 || pkgs[0].Name != "submod_0" {
+		t.Errorf("RequiredPackages = %v, want only submod_0", pkgs)
+	}
+	gotHash := tcPlan.GetPlanHash()
+	tcPlan.PlanHash = ""
+	if err := kernelplan.EnsurePlanIdentity(tcPlan); err != nil {
+		t.Fatalf("EnsurePlanIdentity: %v", err)
+	}
+	if tcPlan.GetPlanHash() != gotHash {
+		t.Errorf("recomputed plan_hash = %q, want %q", tcPlan.GetPlanHash(), gotHash)
+	}
+
+	// A catalog whose op lacks an unconditional reference body returns a clean error.
+	badCatalogPath := filepath.Join(tmpDir, "no-ref-catalog.json")
+	badCatalog := `{
+		"bodies": [
+			{"op": "vxpu::int4_linear", "name": "gpu_triton", "devices": ["cuda"], "numerics": "rounding", "lowerable": true},
+			{"op": "vxpu::engram_rows", "name": "host-lookup", "devices": ["cpu", "cuda"], "numerics": "bit-identical", "host": true},
+			{"op": "vxpu::head_linear", "name": "f32-copy", "devices": ["cpu", "cuda"], "numerics": "bit-identical"}
+		]
+	}`
+	if err := os.WriteFile(badCatalogPath, []byte(badCatalog), 0644); err != nil {
+		t.Fatalf("write bad catalog: %v", err)
+	}
+	err = cmdPlan(ctx, []string{
+		"emit",
+		"--artifact", artDir,
+		"--out", filepath.Join(tmpDir, "bad.pb"),
+		"--tree-commit", "commit1",
+		"--machine-kind", "gpu:nvidia l4",
+		"--catalog", badCatalogPath,
+		"--torch-compile",
+	})
+	if err == nil || !strings.Contains(err.Error(), "vxpu::int4_linear") || !strings.Contains(err.Error(), "no reference body") {
+		t.Fatalf("expected missing reference body error for vxpu::int4_linear, got %v", err)
+	}
+}

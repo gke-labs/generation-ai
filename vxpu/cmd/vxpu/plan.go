@@ -25,6 +25,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -522,6 +523,124 @@ func buildSpeculationOptions(draftArtifact, runRecordPath string, specDepth int)
 	return opts, nil
 }
 
+func bodyAppliesToDevice(body *planpb.KernelBody, deviceType string) bool {
+	if slices.Contains(body.GetDevices(), deviceType) {
+		return true
+	}
+	return body.GetHost() && slices.Contains(body.GetDevices(), "cpu")
+}
+
+func resolveReferenceBody(bodies []*planpb.KernelBody, deviceType string) (*planpb.KernelBody, bool) {
+	for _, b := range bodies {
+		if b.GetName() == "reference" && b.GetCondition() == nil && bodyAppliesToDevice(b, deviceType) {
+			return b, true
+		}
+	}
+	for _, b := range bodies {
+		if b.GetCondition() == nil && b.GetNumerics() == "bit-identical" && bodyAppliesToDevice(b, deviceType) {
+			return b, true
+		}
+	}
+	return nil, false
+}
+
+// applyTorchCompile rewrites plan so every cataloged call site uses its catalog
+// reference body and clears kernel knobs. Dense segments that contain an op
+// without a lowerable reference body switch to SEGMENT_RUN_PLAIN_TORCH because
+// AOTInductor packages cannot lower those ops.
+func applyTorchCompile(plan *planpb.PlanFile, cat *planpb.KernelCatalog, machineKind string) error {
+	if cat == nil {
+		var err error
+		cat, err = kernelplan.DefaultKernelCatalog()
+		if err != nil {
+			return fmt.Errorf("default kernel catalog: %w", err)
+		}
+	}
+	device, err := kernelplan.DeviceForMachineKind(machineKind)
+	if err != nil {
+		return fmt.Errorf("resolve device for %q: %w", machineKind, err)
+	}
+	deviceType := strings.Split(device, ":")[0]
+	if deviceType == "" {
+		deviceType = "cpu"
+	}
+
+	bodiesByOp := make(map[string][]*planpb.KernelBody)
+	for _, b := range cat.GetBodies() {
+		if b != nil && b.GetOp() != "" {
+			bodiesByOp[b.GetOp()] = append(bodiesByOp[b.GetOp()], b)
+		}
+	}
+
+	plan.Knobs = nil
+	sitesByID := make(map[string]*planpb.PlanSite, len(plan.GetSites()))
+	for _, site := range plan.GetSites() {
+		if site != nil && site.GetId() != "" {
+			sitesByID[site.GetId()] = site
+		}
+	}
+
+	for _, seg := range plan.GetSegments() {
+		if seg == nil {
+			continue
+		}
+		seg.PackageKey = ""
+		hasUnlowerable := false
+		for _, cs := range seg.GetCallSites() {
+			if cs == nil || cs.Op == "" {
+				continue
+			}
+			bodies := bodiesByOp[cs.Op]
+			if len(bodies) == 0 {
+				if !seg.Host {
+					hasUnlowerable = true
+				}
+				continue
+			}
+			refBody, ok := resolveReferenceBody(bodies, deviceType)
+			if !ok {
+				return fmt.Errorf("torch-compile: op %q has no reference body in kernel catalog for device %q", cs.Op, deviceType)
+			}
+			if site := sitesByID[cs.Node]; site != nil {
+				site.Body = refBody.GetName()
+				site.BodyReason = nil
+			}
+			if cs.Body != "" {
+				cs.Body = refBody.GetName()
+				cs.BodyReason = nil
+			}
+			if !seg.Host && !refBody.GetLowerable() {
+				hasUnlowerable = true
+			}
+		}
+		if !seg.Host && hasUnlowerable && kernelplan.SaysPackage(seg.Run) {
+			seg.Run = planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH
+		}
+	}
+
+	if len(plan.Segments) > 0 {
+		pkgs, err := kernelplan.RequiredPackages(plan, plan.Segments, machineKind)
+		if err != nil {
+			return fmt.Errorf("recompute torch-compile package keys: %w", err)
+		}
+		pkgKeys := make(map[string]string, len(pkgs))
+		for _, pkg := range pkgs {
+			pkgKeys[pkg.Name] = pkg.Key
+		}
+		for _, seg := range plan.Segments {
+			if seg != nil {
+				seg.PackageKey = pkgKeys[seg.Name]
+			}
+		}
+	}
+
+	plan.PlanHash = ""
+	if err := kernelplan.EnsurePlanIdentity(plan); err != nil {
+		return fmt.Errorf("recompute torch-compile plan identity: %w", err)
+	}
+	return nil
+}
+
 // cmdPlanEmit emits a physical execution plan (EXPLAIN) for an artifact before execution.
 func cmdPlanEmit(ctx context.Context, args []string) error {
 	flags := flag.NewFlagSet("plan emit", flag.ContinueOnError)
@@ -693,40 +812,8 @@ func cmdPlanEmit(ctx context.Context, args []string) error {
 		}
 	}
 	if *torchCompile {
-		plan.Knobs = nil
-		for _, site := range plan.GetSites() {
-			if site.Body != "" {
-				site.Body = "reference"
-				site.BodyReason = nil
-			}
-		}
-		for _, seg := range plan.GetSegments() {
-			seg.PackageKey = ""
-			for _, cs := range seg.GetCallSites() {
-				if cs != nil && cs.Body != "" {
-					cs.Body = "reference"
-					cs.BodyReason = nil
-				}
-			}
-		}
-		if len(plan.Segments) > 0 {
-			pkgs, err := kernelplan.RequiredPackages(plan, plan.Segments, mk)
-			if err != nil {
-				return fmt.Errorf("recompute torch-compile package keys: %w", err)
-			}
-			pkgKeys := make(map[string]string, len(pkgs))
-			for _, pkg := range pkgs {
-				pkgKeys[pkg.Name] = pkg.Key
-			}
-			for _, seg := range plan.Segments {
-				if seg != nil {
-					seg.PackageKey = pkgKeys[seg.Name]
-				}
-			}
-		}
-		plan.PlanHash = ""
-		if err := kernelplan.EnsurePlanIdentity(plan); err != nil {
-			return fmt.Errorf("recompute torch-compile plan identity: %w", err)
+		if err := applyTorchCompile(plan, cat, mk); err != nil {
+			return err
 		}
 	}
 
