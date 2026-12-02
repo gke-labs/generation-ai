@@ -15,11 +15,12 @@
 """Rehydrate a vXPU artifact into runnable modules.
 
 The executor fetches bound and stacked tensors with coalesced HTTP range
-reads per URL and streams bytes straight into target buffers to keep
-host memory flat. Warm reloads come from the server's digest keep-alive.
-Derived tensors are recomputed from config using transformers' own
-formula registry (exact RoPE for every rope_type, including
-per-layer-type hybrids). State tensors are zero-initialized per session.
+reads per URL and slices requested tensor ranges from each bounded span
+buffer to keep host memory low. Warm reloads come from the server's
+digest keep-alive. Derived tensors are recomputed from config using
+transformers' own formula registry (exact RoPE for every rope_type,
+including per-layer-type hybrids). State tensors are zero-initialized
+per session.
 
 The graphs were traced on the meta device; after placement they are
 retargeted to the executor's device, and device-specific compat passes
@@ -28,8 +29,7 @@ is exactly bincount).
 """
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from concurrent.futures import FIRST_EXCEPTION, Future, ThreadPoolExecutor, wait
-from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor
 import email.utils
 import fcntl
 import hashlib
@@ -83,14 +83,11 @@ def _session():
 # one buffer (a 98 GB embedding table is one checkpoint tensor).
 PART_BYTES = 1 << 30
 PART_WORKERS = 8
-CHUNK = 8 << 20
+CHUNK = 1 << 20
 
 # Coalesced multi-tensor HTTP range read bounds.
 COALESCE_MAX_SPAN = 128 << 20
 COALESCE_MAX_GAP = 4 << 20
-COALESCE_WORKERS = 8
-STREAM_CHUNK = 256 << 10
-STACKED_BATCH_BYTES = 512 << 20
 
 RETRY_STATUSES = {408, 425, 429, 499, 500, 502, 503, 504}
 MAX_WAIT = 120.0
@@ -98,31 +95,17 @@ BACKOFF_BASE = 0.5
 REQUEST_TIMEOUT = 60.0
 
 
-def _hf_token() -> str | None:
-    """Returns the Hugging Face token from HF_TOKEN or HUGGING_FACE_HUB_TOKEN."""
-    for name in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"):
-        token, _ = env_text(name, None)
-        if token is not None:
-            stripped = token.strip()
-            if stripped:
-                return stripped
-    return None
-
-
-def _is_hf_url(url: str) -> bool:
-    """Returns whether url points to huggingface.co over HTTPS."""
+def _range_headers(url: str, offset: int, end: int) -> dict[str, str]:
+    """Builds HTTP Range headers, attaching HF auth for HTTPS huggingface.co URLs."""
+    headers = {"Range": f"bytes={offset}-{end}"}
     parsed = urllib.parse.urlparse(url)
     host = (parsed.hostname or "").lower()
-    return parsed.scheme == "https" and (host == "huggingface.co" or host.endswith(".huggingface.co"))
-
-
-def _range_headers(url: str, offset: int, end: int) -> dict[str, str]:
-    """Builds HTTP headers for a byte-range request, attaching HF auth for huggingface.co."""
-    headers = {"Range": f"bytes={offset}-{end}"}
-    if _is_hf_url(url):
-        token = _hf_token()
-        if token is not None:
-            headers["Authorization"] = f"Bearer {token}"
+    if parsed.scheme == "https" and (host == "huggingface.co" or host.endswith(".huggingface.co")):
+        for name in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"):
+            token, _ = env_text(name, None)
+            if token and token.strip():
+                headers["Authorization"] = f"Bearer {token.strip()}"
+                break
     return headers
 
 
@@ -139,16 +122,10 @@ def _parse_retry_after(value):
             return None
 
 
-def _get_range(
-    url: str,
-    offset: int,
-    end: int,
-    stop_event: Any = None,
-    log: Callable[[str], Any] = lambda msg: print(msg, flush=True),
-    max_wait: float = MAX_WAIT,
-    backoff_base: float = BACKOFF_BASE,
-    timeout: float = REQUEST_TIMEOUT,
-) -> requests.Response:
+def _get_range(url: str, offset: int, end: int, stop_event: Any = None,
+               log: Callable[[str], Any] = lambda msg: print(msg, flush=True),
+               max_wait: float = MAX_WAIT, backoff_base: float = BACKOFF_BASE,
+               timeout: float = REQUEST_TIMEOUT) -> requests.Response:
     """Fetch a byte range [offset, end] with retry on transient HTTP statuses.
 
     Returns the response object with status 206, or raises an exception.
@@ -451,14 +428,25 @@ def file_backed(path, length):
     return tensor, True, commit
 
 
+def _read_cas(path: str, length: int, buf: torch.Tensor | None = None) -> torch.Tensor:
+    """Reads raw tensor bytes from a CAS entry and verifies the exact byte length."""
+    if buf is None:
+        buf = torch.empty(length, dtype=torch.uint8)
+    with open(path, "rb") as f:
+        if f.readinto(memoryview(buf.numpy())) != length:
+            raise RuntimeError(f"cache entry {path} is short")
+    return buf
+
+
 def _write_cas(path: str | None, view: memoryview) -> None:
     """Writes raw tensor bytes atomically to a CAS entry when path is set."""
     if path is None:
         return
-    dirname = os.path.dirname(path) or "."
     tmp_path: str | None = None
     try:
-        with tempfile.NamedTemporaryFile("wb", dir=dirname, prefix=".cas.tmp.", delete=False) as f:
+        with tempfile.NamedTemporaryFile(
+            "wb", dir=os.path.dirname(path) or ".", prefix=".cas.tmp.", delete=False
+        ) as f:
             tmp_path = f.name
             f.write(view)
         os.replace(tmp_path, path)
@@ -469,6 +457,15 @@ def _write_cas(path: str | None, view: memoryview) -> None:
             except OSError:
                 pass
         raise
+
+
+def _decode_raw_tensor(buf: torch.Tensor, ref: Mapping[str, Any]) -> torch.Tensor:
+    """Views a uint8 byte buffer as the tensor described by ref, repacking if tagged."""
+    tensor = buf.view(DTYPES[ref["dtype"]]).view(ref["shape"])
+    repack = ref.get("repack")
+    if repack:
+        tensor = repack_int4(tensor, repack)
+    return tensor
 
 
 def fetch_tensor(ref, files, cas_dir=None, mmap_dir=None, stop_event=None):
@@ -498,9 +495,7 @@ def fetch_tensor(ref, files, cas_dir=None, mmap_dir=None, stop_event=None):
     view = memoryview(buf.numpy())
     downloaded = 0
     if path is not None and os.path.exists(path):
-        with open(path, "rb") as f:
-            if f.readinto(view) != length:
-                raise RuntimeError(f"cache entry {path} is short")
+        _read_cas(path, length, buf)
     else:
         parts = max(1, min(PART_WORKERS, -(-length // PART_BYTES)))
         if parts == 1:
@@ -517,264 +512,75 @@ def fetch_tensor(ref, files, cas_dir=None, mmap_dir=None, stop_event=None):
         downloaded = length
         _write_cas(path, view)
     commit()
-    tensor = buf.view(DTYPES[ref["dtype"]]).view(ref["shape"])
-    if ref.get("repack"):
-        tensor = repack_int4(tensor, ref["repack"])
-    return tensor, downloaded
-
-
-@dataclass(frozen=True)
-class _RangePart:
-    """One uncached tensor byte range within a checkpoint file."""
-
-    url: str
-    offset: int
-    length: int
-    cas_path: str | None
-    index: int
-
-
-@dataclass(frozen=True)
-class _RangeSpan:
-    """One coalesced byte range [start, end) covering sorted, non-overlapping parts."""
-
-    url: str
-    start: int
-    end: int
-    parts: tuple[_RangePart, ...]
+    return _decode_raw_tensor(buf, ref), downloaded
 
 
 def _coalesce_spans(
-    parts: Sequence[_RangePart],
-    max_span: int = COALESCE_MAX_SPAN,
-    max_gap: int = COALESCE_MAX_GAP,
-) -> list[_RangeSpan]:
-    """Groups parts by URL, sorts by byte offset, and merges nearby non-overlapping parts."""
-    by_url: dict[str, list[_RangePart]] = {}
-    for part in parts:
-        by_url.setdefault(part.url, []).append(part)
-
-    spans: list[_RangeSpan] = []
-    for url, group in by_url.items():
-        group.sort(key=lambda p: (p.offset, p.length))
-        cur_parts: list[_RangePart] = []
-        cur_start = 0
-        cur_end = 0
-        for part in group:
-            part_end = part.offset + part.length
-            if not cur_parts:
-                cur_parts = [part]
-                cur_start = part.offset
-                cur_end = part_end
+    ranges: Sequence[tuple[int, int, int]],
+    max_span_bytes: int = COALESCE_MAX_SPAN,
+    max_gap_bytes: int = COALESCE_MAX_GAP,
+) -> list[tuple[int, int, list[tuple[int, int, int]]]]:
+    """Sorts (start, end, idx) byte ranges and merges adjacent, nearby, or overlapping spans."""
+    spans: list[tuple[int, int, list[tuple[int, int, int]]]] = []
+    for start, end, idx in sorted(ranges):
+        if spans:
+            span_start, span_end, parts = spans[-1]
+            merged_end = max(span_end, end)
+            if start - span_end <= max_gap_bytes and merged_end - span_start <= max_span_bytes:
+                parts.append((start, end, idx))
+                spans[-1] = (span_start, merged_end, parts)
                 continue
-            gap = part.offset - cur_end
-            if 0 <= gap <= max_gap and (part_end - cur_start) <= max_span:
-                cur_parts.append(part)
-                cur_end = part_end
-            else:
-                spans.append(_RangeSpan(url=url, start=cur_start, end=cur_end, parts=tuple(cur_parts)))
-                cur_parts = [part]
-                cur_start = part.offset
-                cur_end = part_end
-        if cur_parts:
-            spans.append(_RangeSpan(url=url, start=cur_start, end=cur_end, parts=tuple(cur_parts)))
+        spans.append((start, end, [(start, end, idx)]))
     return spans
-
-
-def _check_stopped(stop_event: Any, abort: threading.Event | None = None) -> None:
-    """Raises RuntimeError when cancellation has been requested."""
-    if (stop_event is not None and stop_event.is_set()) or (abort is not None and abort.is_set()):
-        raise RuntimeError("load stopped")
-
-
-def _stream_span(
-    span: _RangeSpan,
-    deliver: Callable[[int, torch.Tensor, int], None],
-    stop_event: Any = None,
-    abort: threading.Event | None = None,
-) -> int:
-    """Streams one coalesced byte span and delivers each completed part buffer.
-
-    Local file:// URLs open the shard once and seek over gaps in sorted offset order.
-    HTTP URLs issue one Range GET and stream chunks directly into per-part buffers,
-    discarding gap bytes without allocating a full-span buffer.
-
-    Returns the sum of useful tensor bytes delivered for this span.
-    """
-    _check_stopped(stop_event, abort)
-    downloaded = 0
-    if span.url.startswith("file://"):
-        with open(span.url[len("file://"):], "rb") as f:
-            for part in span.parts:
-                _check_stopped(stop_event, abort)
-                buf = torch.empty(part.length, dtype=torch.uint8)
-                view = memoryview(buf.numpy())
-                f.seek(part.offset)
-                got = f.readinto(view)
-                if got != part.length:
-                    raise RuntimeError(f"expected {part.length} bytes, got {got} bytes")
-                _write_cas(part.cas_path, view)
-                deliver(part.index, buf, part.length)
-                downloaded += part.length
-        return downloaded
-
-    span_len = span.end - span.start
-    resp = _get_range(span.url, span.start, span.end - 1, stop_event=stop_event)
-    try:
-        stream_pos = span.start
-        part_idx = 0
-        cur_buf: torch.Tensor | None = None
-        cur_view: memoryview | None = None
-        cur_filled = 0
-
-        for chunk in resp.iter_content(STREAM_CHUNK):
-            _check_stopped(stop_event, abort)
-            chunk_len = len(chunk)
-            if chunk_len == 0:
-                continue
-            if stream_pos + chunk_len > span.end:
-                raise RuntimeError(f"server sent more than {span_len} bytes")
-            chunk_mv = memoryview(chunk)
-            chunk_off = 0
-            while chunk_off < chunk_len and part_idx < len(span.parts):
-                _check_stopped(stop_event, abort)
-                part = span.parts[part_idx]
-                part_start = part.offset
-                part_end = part_start + part.length
-                if stream_pos < part_start:
-                    skip = min(part_start - stream_pos, chunk_len - chunk_off)
-                    stream_pos += skip
-                    chunk_off += skip
-                    continue
-                if cur_buf is None:
-                    cur_buf = torch.empty(part.length, dtype=torch.uint8)
-                    cur_view = memoryview(cur_buf.numpy())
-                    cur_filled = 0
-                take = min(part_end - stream_pos, chunk_len - chunk_off)
-                assert cur_view is not None
-                cur_view[cur_filled : cur_filled + take] = chunk_mv[chunk_off : chunk_off + take]
-                cur_filled += take
-                stream_pos += take
-                chunk_off += take
-                if cur_filled == part.length:
-                    _write_cas(part.cas_path, cur_view)
-                    deliver(part.index, cur_buf, part.length)
-                    downloaded += part.length
-                    cur_buf = None
-                    cur_view = None
-                    cur_filled = 0
-                    part_idx += 1
-            if chunk_off < chunk_len:
-                stream_pos += chunk_len - chunk_off
-
-        if stream_pos != span.end or part_idx != len(span.parts):
-            raise RuntimeError(f"expected {span_len} bytes, got {stream_pos - span.start} bytes")
-    finally:
-        resp.close()
-    return downloaded
-
-
-def _decode_raw_tensor(buf: torch.Tensor, ref: Mapping[str, Any]) -> torch.Tensor:
-    """Views a uint8 byte buffer as the tensor described by ref, repacking if tagged."""
-    tensor = buf.view(DTYPES[ref["dtype"]]).view(ref["shape"])
-    repack = ref.get("repack")
-    if repack:
-        tensor = repack_int4(tensor, repack)
-    return tensor
 
 
 def fetch_tensors(
     refs: Sequence[Mapping[str, Any]],
     files: Mapping[str, Mapping[str, Any]],
-    on_tensor: Callable[[int, torch.Tensor, int], None],
     cas_dir: str | None = None,
-    workers: int = 16,
     stop_event: Any = None,
     max_span: int = COALESCE_MAX_SPAN,
     max_gap: int = COALESCE_MAX_GAP,
-) -> int:
-    """Fetches multiple tensors with coalesced per-URL range reads and delivers each via on_tensor.
-
-    Reads entries cached under cas_dir directly from disk. Sends single tensors larger than
-    PART_BYTES through the multi-part concurrent reader in fetch_tensor. Groups remaining
-    uncached tensors by URL, sorts them by byte offset, and merges nearby ranges into bounded
-    spans.
-
-    Returns the total uncached tensor bytes downloaded.
-    """
-    if not refs:
-        return 0
-
-    downloaded = 0
-    large_indices: list[int] = []
-    range_parts: list[_RangePart] = []
-
+) -> Iterator[tuple[int, torch.Tensor, int]]:
+    """Fetches refs with coalesced per-URL range reads and yields (idx, tensor, bytes_downloaded)."""
+    by_url: dict[str, list[tuple[int, int, int]]] = {}
     for idx, ref in enumerate(refs):
-        _check_stopped(stop_event)
+        if stop_event is not None and stop_event.is_set():
+            raise RuntimeError("load stopped")
         length = int(ref["length"])
         if length == 0:
-            empty = torch.empty(ref["shape"], dtype=DTYPES[ref["dtype"]])
-            on_tensor(idx, empty, 0)
+            yield idx, torch.empty(ref["shape"], dtype=DTYPES[ref["dtype"]]), 0
             continue
         cas_path = os.path.join(cas_dir, tensor_key(ref)) if cas_dir else None
         if cas_path is not None and os.path.exists(cas_path):
-            buf = torch.empty(length, dtype=torch.uint8)
-            view = memoryview(buf.numpy())
-            with open(cas_path, "rb") as f:
-                if f.readinto(view) != length:
-                    raise RuntimeError(f"cache entry {cas_path} is short")
-            on_tensor(idx, _decode_raw_tensor(buf, ref), 0)
+            yield idx, _decode_raw_tensor(_read_cas(cas_path, length), ref), 0
             continue
         if length > PART_BYTES:
-            large_indices.append(idx)
+            tensor, n = fetch_tensor(ref, files, cas_dir, stop_event=stop_event)
+            yield idx, tensor, n
             continue
         url = str(files[ref["file_sha256"]]["source"])
-        range_parts.append(
-            _RangePart(url=url, offset=int(ref["offset"]), length=length, cas_path=cas_path, index=idx)
-        )
+        offset = int(ref["offset"])
+        by_url.setdefault(url, []).append((offset, offset + length, idx))
 
-    for idx in large_indices:
-        _check_stopped(stop_event)
-        tensor, n = fetch_tensor(refs[idx], files, cas_dir, stop_event=stop_event)
-        on_tensor(idx, tensor, n)
-        downloaded += n
-
-    spans = _coalesce_spans(range_parts, max_span=max_span, max_gap=max_gap)
-    if not spans:
-        return downloaded
-
-    def deliver_raw(idx: int, buf: torch.Tensor, part_downloaded: int) -> None:
-        on_tensor(idx, _decode_raw_tensor(buf, refs[idx]), part_downloaded)
-
-    if len(spans) == 1:
-        downloaded += _stream_span(spans[0], deliver_raw, stop_event=stop_event)
-        return downloaded
-
-    abort = threading.Event()
-    span_stop = abort if stop_event is None else stop_event
-    pool_workers = max(1, min(workers, COALESCE_WORKERS, len(spans)))
-    with ThreadPoolExecutor(max_workers=pool_workers) as pool:
-        futures: list[Future[int]] = [
-            pool.submit(_stream_span, span, deliver_raw, stop_event=span_stop, abort=abort)
-            for span in spans
-        ]
-        done, pending = wait(futures, return_when=FIRST_EXCEPTION)
-        first_err: BaseException | None = None
-        for fut in done:
-            err = fut.exception()
-            if err is not None:
-                first_err = err
-                break
-        if first_err is not None:
-            abort.set()
-            for fut in pending:
-                fut.cancel()
-            if pending:
-                wait(pending)
-            raise first_err
-        for fut in futures:
-            downloaded += fut.result()
-    return downloaded
+    for url in sorted(by_url):
+        for span_start, span_end, parts in _coalesce_spans(by_url[url], max_span, max_gap):
+            if stop_event is not None and stop_event.is_set():
+                raise RuntimeError("load stopped")
+            span_len = span_end - span_start
+            span_buf = torch.empty(span_len, dtype=torch.uint8)
+            _read_range(url, span_start, span_len, memoryview(span_buf.numpy()), stop_event=stop_event)
+            single = len(parts) == 1 and parts[0][0] == span_start and parts[0][1] == span_end
+            for start, end, idx in parts:
+                if stop_event is not None and stop_event.is_set():
+                    raise RuntimeError("load stopped")
+                length = end - start
+                rel = start - span_start
+                buf = span_buf if single else span_buf[rel : rel + length].clone()
+                if cas_dir is not None:
+                    _write_cas(os.path.join(cas_dir, tensor_key(refs[idx])), memoryview(buf.numpy()))
+                yield idx, _decode_raw_tensor(buf, refs[idx]), length
+            del span_buf
 
 
 def repack_int4(tensor: torch.Tensor, kind: str) -> torch.Tensor:
@@ -835,145 +641,20 @@ def _repacked_shape(shape: list[int], repack: str | None) -> list[int]:
     return list(shape)
 
 
-def _stacked_layout(
-    spec: Mapping[str, Any],
-    manifest_tensors: Mapping[str, Mapping[str, Any]],
-) -> tuple[list[int], torch.dtype, list[tuple[int, int, str]], int]:
-    """Computes output shape, dtype, part placement slots, and output bytes for a stacked spec."""
-    rows = spec["parts"]
-    cat_dim = int(spec["cat_dim"])
-    stack = bool(spec.get("stack", True))
-    repack: str | None = spec.get("repack")
-    first = manifest_tensors[rows[0][0]]
-    row_shape = _repacked_shape(list(first["shape"]), repack)
-    row_shape[cat_dim] = sum(
-        _repacked_shape(list(manifest_tensors[n]["shape"]), repack)[cat_dim] for n in rows[0]
-    )
-    out_shape = ([len(rows)] if stack else []) + row_shape
-    dtype = DTYPES[first["dtype"]]
-    slots: list[tuple[int, int, str]] = []
-    for r, row in enumerate(rows):
-        offset = 0
-        for n in row:
-            slots.append((r, offset, n))
-            offset += _repacked_shape(list(manifest_tensors[n]["shape"]), repack)[cat_dim]
-    out_bytes = math.prod(out_shape) * torch.empty((), dtype=dtype).element_size()
-    return out_shape, dtype, slots, out_bytes
-
-
-def _fetch_stacked_group(
-    group: Sequence[tuple[str, Mapping[str, Any]]],
-    manifest_tensors: Mapping[str, Mapping[str, Any]],
-    files: Mapping[str, Mapping[str, Any]],
-    cas_dir: str | None = None,
-    workers: int = 16,
-    stop_event: Any = None,
-    max_span: int = COALESCE_MAX_SPAN,
-    max_gap: int = COALESCE_MAX_GAP,
-) -> list[tuple[str, torch.Tensor, int]]:
-    """Assembles a group of stacked specs in one coalesced pass over their checkpoint parts."""
-    outs: list[torch.Tensor] = []
-    spec_downloaded: list[int] = [0] * len(group)
-    refs: list[Mapping[str, Any]] = []
-    placements: list[tuple[int, int, int, int, bool, str | None]] = []
-
-    for spec_idx, (_fqn, spec) in enumerate(group):
-        out_shape, dtype, slots, _out_bytes = _stacked_layout(spec, manifest_tensors)
-        outs.append(torch.empty(out_shape, dtype=dtype))
-        cat_dim = int(spec["cat_dim"])
-        stack = bool(spec.get("stack", True))
-        repack: str | None = spec.get("repack")
-        for r, offset, name in slots:
-            refs.append(manifest_tensors[name])
-            placements.append((spec_idx, r, offset, cat_dim, stack, repack))
-
-    dl_lock = threading.Lock()
-
-    def on_part(idx: int, part: torch.Tensor, downloaded: int) -> None:
-        spec_idx, r, offset, cat_dim, stack, repack = placements[idx]
-        if repack:
-            part = repack_int4(part, repack)
-        target = outs[spec_idx][r] if stack else outs[spec_idx]
-        target.narrow(cat_dim, offset, part.shape[cat_dim]).copy_(part)
-        if downloaded:
-            with dl_lock:
-                spec_downloaded[spec_idx] += downloaded
-
-    fetch_tensors(
-        refs,
-        files,
-        on_part,
-        cas_dir=cas_dir,
-        workers=workers,
-        stop_event=stop_event,
-        max_span=max_span,
-        max_gap=max_gap,
-    )
-    return [(fqn, outs[i], spec_downloaded[i]) for i, (fqn, _) in enumerate(group)]
-
-
 def fetch_stacked(
     spec: Mapping[str, Any],
     manifest_tensors: Mapping[str, Mapping[str, Any]],
     files: Mapping[str, Mapping[str, Any]],
     cas_dir: str | None = None,
-    workers: int = 16,
     stop_event: Any = None,
     max_span: int = COALESCE_MAX_SPAN,
     max_gap: int = COALESCE_MAX_GAP,
 ) -> tuple[torch.Tensor, int]:
-    """Assemble a parameter from several checkpoint tensors.
-
-    ``spec["parts"]`` is a list of rows; each row is a list of manifest
-    tensor names concatenated along ``spec["cat_dim"]`` (a gated MLP
-    expert's gate and up projections become one block). With
-    ``spec["stack"]`` (the default) the rows are stacked along a new
-    leading dimension (an expert bank); otherwise there is one row (a
-    table stored in shards). The result is allocated once and filled
-    part by part, so assembling a 50 GB table costs 50 GB, not twice
-    that. Sorts uncached parts on the same URL by byte offset and
-    coalesces nearby ranges into bounded HTTP range reads that stream
-    directly into the target slices.
-
-    Returns (tensor, bytes_downloaded).
-    """
-    _fqn, tensor, downloaded = _fetch_stacked_group(
-        [("", spec)],
-        manifest_tensors,
-        files,
-        cas_dir=cas_dir,
-        workers=workers,
-        stop_event=stop_event,
-        max_span=max_span,
-        max_gap=max_gap,
-    )[0]
+    """Assembles one parameter from several checkpoint tensors using coalesced range reads."""
+    _fqn, tensor, downloaded = next(
+        fetch_stacked_batch({"": spec}, manifest_tensors, files, cas_dir, stop_event, max_span, max_gap)
+    )
     return tensor, downloaded
-
-
-def _spec_byte_range(
-    spec: Mapping[str, Any],
-    manifest_tensors: Mapping[str, Mapping[str, Any]],
-    files: Mapping[str, Mapping[str, Any]],
-) -> tuple[str, int, int, int]:
-    """Returns (primary_url, min_offset, max_end, out_bytes) for ordering stacked specs."""
-    _out_shape, _dtype, slots, out_bytes = _stacked_layout(spec, manifest_tensors)
-    by_url_bytes: dict[str, int] = {}
-    by_url_bounds: dict[str, tuple[int, int]] = {}
-    for _r, _off, name in slots:
-        ref = manifest_tensors[name]
-        url = str(files[ref["file_sha256"]]["source"])
-        start = int(ref["offset"])
-        length = int(ref["length"])
-        end = start + length
-        by_url_bytes[url] = by_url_bytes.get(url, 0) + length
-        if url in by_url_bounds:
-            lo, hi = by_url_bounds[url]
-            by_url_bounds[url] = (min(lo, start), max(hi, end))
-        else:
-            by_url_bounds[url] = (start, end)
-    primary_url = max(by_url_bytes, key=lambda u: (by_url_bytes[u], u))
-    min_offset, max_end = by_url_bounds[primary_url]
-    return primary_url, min_offset, max_end, out_bytes
 
 
 def fetch_stacked_batch(
@@ -981,83 +662,56 @@ def fetch_stacked_batch(
     manifest_tensors: Mapping[str, Mapping[str, Any]],
     files: Mapping[str, Mapping[str, Any]],
     cas_dir: str | None = None,
-    workers: int = 16,
     stop_event: Any = None,
-    max_batch_bytes: int = STACKED_BATCH_BYTES,
     max_span: int = COALESCE_MAX_SPAN,
     max_gap: int = COALESCE_MAX_GAP,
 ) -> Iterator[tuple[str, torch.Tensor, int]]:
-    """Fetches stacked parameters in memory-bounded batches grouped by checkpoint byte range.
+    """Assembles stacked parameters in one coalesced pass, yielding each as soon as its parts arrive."""
+    refs: list[Mapping[str, Any]] = []
+    placements: list[tuple[int, int, int]] = []
+    meta: list[tuple[str, list[int], torch.dtype, int, bool, str | None]] = []
+    outs: list[torch.Tensor | None] = []
+    remaining: list[int] = []
+    downloaded: list[int] = []
 
-    Groups specs whose parts overlap in the same checkpoint file, such as interleaved
-    qweight, scales, and qzeros expert banks in one MoE layer. Fetches each group in one
-    sequential pass so the reader downloads each byte range once while host staging memory
-    stays bounded.
-    """
-    if not specs:
-        return
-
-    entries: list[tuple[str, int, int, int, str, Mapping[str, Any]]] = []
-    for fqn, spec in specs.items():
-        url, lo, hi, out_bytes = _spec_byte_range(spec, manifest_tensors, files)
-        entries.append((url, lo, hi, out_bytes, fqn, spec))
-    entries.sort(key=lambda e: (e[0], e[1], e[2], e[4]))
-
-    # Group specs with overlapping byte ranges on the same URL up to max_batch_bytes.
-    clusters: list[tuple[str, int, int, int, list[tuple[str, Mapping[str, Any]]]]] = []
-    for url, lo, hi, out_bytes, fqn, spec in entries:
-        if (
-            clusters
-            and clusters[-1][0] == url
-            and lo < clusters[-1][2]
-            and clusters[-1][3] + out_bytes <= max_batch_bytes
-        ):
-            c_url, c_lo, c_hi, c_bytes, c_items = clusters[-1]
-            c_items.append((fqn, spec))
-            clusters[-1] = (c_url, c_lo, max(c_hi, hi), c_bytes + out_bytes, c_items)
-        else:
-            clusters.append((url, lo, hi, out_bytes, [(fqn, spec)]))
-
-    # Pack nearby clusters whose combined staging bytes fit in max_batch_bytes.
-    batches: list[list[tuple[str, Mapping[str, Any]]]] = []
-    cur_url = ""
-    cur_hi = 0
-    cur_bytes = 0
-    cur_batch: list[tuple[str, Mapping[str, Any]]] = []
-    for url, lo, hi, c_bytes, c_items in clusters:
-        if (
-            cur_batch
-            and cur_url == url
-            and (lo - cur_hi) <= max_gap
-            and cur_bytes + c_bytes <= max_batch_bytes
-        ):
-            cur_batch.extend(c_items)
-            cur_hi = max(cur_hi, hi)
-            cur_bytes += c_bytes
-        else:
-            if cur_batch:
-                batches.append(cur_batch)
-            cur_url = url
-            cur_hi = hi
-            cur_bytes = c_bytes
-            cur_batch = list(c_items)
-    if cur_batch:
-        batches.append(cur_batch)
-
-    for batch in batches:
-        _check_stopped(stop_event)
-        results = _fetch_stacked_group(
-            batch,
-            manifest_tensors,
-            files,
-            cas_dir=cas_dir,
-            workers=workers,
-            stop_event=stop_event,
-            max_span=max_span,
-            max_gap=max_gap,
+    for spec_idx, (fqn, spec) in enumerate(specs.items()):
+        rows, cat_dim = spec["parts"], int(spec["cat_dim"])
+        stack, repack = bool(spec.get("stack", True)), spec.get("repack")
+        first = manifest_tensors[rows[0][0]]
+        row_shape = _repacked_shape(list(first["shape"]), repack)
+        row_shape[cat_dim] = sum(
+            _repacked_shape(list(manifest_tensors[n]["shape"]), repack)[cat_dim] for n in rows[0]
         )
-        while results:
-            yield results.pop(0)
+        meta.append((fqn, ([len(rows)] if stack else []) + row_shape, DTYPES[first["dtype"]], cat_dim, stack, repack))
+        outs.append(None)
+        downloaded.append(0)
+        count = 0
+        for r, row in enumerate(rows):
+            offset = 0
+            for name in row:
+                ref = manifest_tensors[name]
+                refs.append(ref)
+                placements.append((spec_idx, r, offset))
+                count += 1
+                offset += _repacked_shape(list(ref["shape"]), repack)[cat_dim]
+        remaining.append(count)
+
+    for idx, part, n in fetch_tensors(
+        refs, files, cas_dir=cas_dir, stop_event=stop_event, max_span=max_span, max_gap=max_gap
+    ):
+        spec_idx, r, offset = placements[idx]
+        fqn, out_shape, dtype, cat_dim, stack, repack = meta[spec_idx]
+        out = outs[spec_idx]
+        if out is None:
+            out = outs[spec_idx] = torch.empty(out_shape, dtype=dtype)
+        if repack:
+            part = repack_int4(part, repack)
+        (out[r] if stack else out).narrow(cat_dim, offset, part.shape[cat_dim]).copy_(part)
+        downloaded[spec_idx] += n
+        remaining[spec_idx] -= 1
+        if remaining[spec_idx] == 0:
+            outs[spec_idx] = None
+            yield fqn, out, downloaded[spec_idx]
 
 
 def derived_tensor(fqn, meta, config):

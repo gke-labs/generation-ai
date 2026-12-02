@@ -308,18 +308,14 @@ def fetch_bound_tensors(bound, files, shared, device, cas_dir=None, stop_event=N
 
     refs = [ref for _, ref in bound]
 
-    def on_tensor(idx, tensor, downloaded):
-        put_item((bound[idx][0], tensor, downloaded))
-
     try:
-        fetch_tensors(
+        for idx, tensor, downloaded in fetch_tensors(
             refs,
             files,
-            on_tensor,
             cas_dir=cas_dir,
-            workers=16,
             stop_event=stop_event,
-        )
+        ):
+            put_item((bound[idx][0], tensor, downloaded))
     except RuntimeError:
         if stop_event is None or not stop_event.is_set():
             raise

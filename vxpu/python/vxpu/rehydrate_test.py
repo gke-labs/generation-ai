@@ -447,12 +447,11 @@ class RehydrateTest(unittest.TestCase):
             # 6. Tensors larger than PART_BYTES stay on the multi-part concurrent reader.
             requests_seen.clear()
             got_large: dict[int, torch.Tensor] = {}
+            dl_large = 0
             with mock.patch.object(rehydrate, "PART_BYTES", 64):
-                dl_large = rehydrate.fetch_tensors(
-                    [manifest_tensors["e.0.gate.qweight"]],
-                    files,
-                    lambda idx, t, _dl: got_large.__setitem__(idx, t),
-                )
+                for idx, t, dl in rehydrate.fetch_tensors([manifest_tensors["e.0.gate.qweight"]], files):
+                    got_large[idx] = t
+                    dl_large += dl
             self.assertGreater(len(requests_seen), 1)
             self.assertEqual(dl_large, int(manifest_tensors["e.0.gate.qweight"]["length"]))
             self.assertTrue(torch.equal(got_large[0], expected_gate_raw[0]))
@@ -486,7 +485,7 @@ class RehydrateTest(unittest.TestCase):
             stopper = threading.Thread(target=trigger_stop, daemon=True)
             stopper.start()
             t0 = time.monotonic()
-            with mock.patch.object(rehydrate, "STREAM_CHUNK", 4096):
+            with mock.patch.object(rehydrate, "CHUNK", 4096):
                 with self.assertRaises(RuntimeError) as stop_ctx:
                     rehydrate.fetch_stacked(gate_up_spec, manifest_tensors, slow_files, stop_event=stop)
             stopper.join(timeout=2.0)
@@ -496,6 +495,44 @@ class RehydrateTest(unittest.TestCase):
             slow_stop.set()
             server.shutdown()
             server.server_close()
+
+    def test_coalesce_spans_overlap_and_qwen3_30b_scale(self) -> None:
+        """_coalesce_spans merges overlapping ranges and keeps 48-layer Qwen3-30B-scale loads to ~150-300 spans."""
+        coalesce_fn: Any = getattr(rehydrate, "_coalesce_spans")
+
+        # Overlapping and duplicate ranges merge into one span bounded by the outer endpoints.
+        spans = coalesce_fn([(100, 300, 0), (100, 300, 1), (200, 450, 2), (10_000, 10_100, 3)], 1024, 256)
+        self.assertEqual(len(spans), 2)
+        self.assertEqual((spans[0][0], spans[0][1]), (100, 450))
+        self.assertEqual([idx for _, _, idx in spans[0][2]], [0, 1, 2])
+        self.assertEqual((spans[1][0], spans[1][1]), (10_000, 10_100))
+
+        # Simulate 48 layers x 128 experts across 4 shards (~74,739 tensors, ~16.93 GB total).
+        total_spans = 0
+        total_tensors = 0
+        layers_per_shard = 12
+        for _shard in range(4):
+            bound_ranges: list[tuple[int, int, int]] = []
+            stacked_ranges: list[tuple[int, int, int]] = []
+            offset = 0
+            for _layer in range(layers_per_shard):
+                # ~21 bound attention/norm/router tensors (~12 MiB per layer).
+                for _ in range(21):
+                    size = 600 * 1024
+                    bound_ranges.append((offset, offset + size, total_tensors))
+                    offset += size
+                    total_tensors += 1
+                # 128 experts x 12 quantized tensors (~340 MiB per layer, with small gaps).
+                for _ in range(128 * 12):
+                    size = 220 * 1024
+                    stacked_ranges.append((offset, offset + size, total_tensors))
+                    offset += size + 1024
+                    total_tensors += 1
+            total_spans += len(coalesce_fn(bound_ranges))
+            total_spans += len(coalesce_fn(stacked_ranges))
+        self.assertEqual(total_tensors, 48 * (21 + 128 * 12))
+        self.assertGreaterEqual(total_spans, 150)
+        self.assertLessEqual(total_spans, 300)
 
     def test_hf_token_headers(self) -> None:
         """_range_headers attaches HF Bearer tokens only for HTTPS huggingface.co URLs."""
