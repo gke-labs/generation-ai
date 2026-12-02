@@ -44,7 +44,7 @@ DEVICE="${BENCH_DEVICE:-cuda}"
 SKIP_SETUP="${BENCH_SKIP_SETUP:-0}"
 CACHE_DIR="${BENCH_CACHE_DIR:-${REPO_ROOT}/.cache/bench}"
 OUTPUT_DIR="${BENCH_OUTPUT_DIR:-/tmp/bench-artifacts}"
-PROMPTS="${BENCH_PROMPTS:-3,11,27,42}"
+PROMPTS="${BENCH_PROMPTS:-}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -73,6 +73,15 @@ fi
 
 if [[ -z "${MAX_CACHE_LEN}" ]]; then
   if [[ "${TINY}" == "1" ]]; then MAX_CACHE_LEN=64; else MAX_CACHE_LEN=256; fi
+fi
+
+if [[ -z "${PROMPTS}" ]]; then
+  if [[ "${TINY}" == "1" ]]; then
+    # Avoid prompts that hit an exact BF16 tie in the tiny fixture's MoE top-k router.
+    PROMPTS="57,146,242,100"
+  else
+    PROMPTS="3,11,27,42"
+  fi
 fi
 
 TREE_COMMIT="$(git rev-parse HEAD)"

@@ -154,15 +154,18 @@ func cmdAsk(ctx context.Context, args []string) error {
 	if prompt == "" && len(promptIDs) == 0 {
 		return errors.New("usage: vxpu ask [flags] PROMPT (or --prompt-ids ID,ID,...)")
 	}
-	planFile, goal, err := resolveAskPlan(*planPath, *goalStr)
-	if err != nil {
-		return err
+	if *model != "" && (*planPath != "" || *goalStr != "" || *draftArtifact != "" || *runRecordPath != "" || *specDepth != -1) {
+		return errors.New("--model cannot be combined with --plan, --goal, --draft-artifact, --run-record, or --speculation-depth")
 	}
 	if *planPath != "" && (*draftArtifact != "" || *runRecordPath != "" || *specDepth != -1) {
 		return errors.New("--plan cannot be combined with --draft-artifact, --run-record, or --speculation-depth")
 	}
-	if *model != "" && (*planPath != "" || *draftArtifact != "" || *runRecordPath != "" || *specDepth != -1) {
-		return errors.New("--model cannot be combined with --plan, --draft-artifact, --run-record, or --speculation-depth")
+	if err := validateSpeculationDepth(*specDepth); err != nil {
+		return err
+	}
+	planFile, goal, err := resolveAskPlan(*planPath, *goalStr)
+	if err != nil {
+		return err
 	}
 
 	client, done, err := connectRouter(ctx, *routerAddr, *pod, routerSettings{

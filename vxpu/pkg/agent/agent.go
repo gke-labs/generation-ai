@@ -146,6 +146,14 @@ type Server struct {
 
 	// allocatePort overrides the default port allocation function for testing.
 	allocatePort func() (int, error)
+
+	// childStdout receives mirrored standard output from child processes in tests.
+	// When nil, the agent mirrors child standard output to os.Stdout.
+	childStdout io.Writer
+
+	// childStderr receives mirrored standard error from child processes in tests.
+	// When nil, the agent mirrors child standard error to os.Stderr.
+	childStderr io.Writer
 }
 
 // NewServer returns a new agent Server configured to serve from mountRoot and workRoot.
@@ -648,6 +656,12 @@ func (s *Server) procMgr() *processManager {
 		}
 		if s.allocatePort != nil {
 			s.procs.allocatePort = s.allocatePort
+		}
+		if s.childStdout != nil {
+			s.procs.childStdout = s.childStdout
+		}
+		if s.childStderr != nil {
+			s.procs.childStderr = s.childStderr
 		}
 	}
 	return s.procs

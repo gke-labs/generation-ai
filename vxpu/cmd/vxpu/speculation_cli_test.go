@@ -208,13 +208,18 @@ func TestCmdAsk_Validation(t *testing.T) {
 	}{
 		{name: "missing_prompt", args: []string{"--model", "org/model"}, wantErr: "usage: vxpu ask"},
 		{name: "model_with_plan", args: []string{"--model", "org/model", "--plan", "spec.pb", "hello"}, wantErr: "--model cannot be combined"},
+		{name: "model_with_goal", args: []string{"--model", "org/model", "--goal", "speed", "hello"}, wantErr: "--model cannot be combined"},
 		{name: "model_with_draft_artifact", args: []string{"--model", "org/model", "--draft-artifact", "/tmp/draft", "hello"}, wantErr: "--model cannot be combined"},
 		{name: "model_with_run_record", args: []string{"--model", "org/model", "--run-record", "run.json", "hello"}, wantErr: "--model cannot be combined"},
 		{name: "model_with_speculation_depth", args: []string{"--model", "org/model", "--speculation-depth", "2", "hello"}, wantErr: "--model cannot be combined"},
 		{name: "model_with_negative_depth", args: []string{"--model", "org/model", "--speculation-depth", "-2", "hello"}, wantErr: "--model cannot be combined"},
+		{name: "plan_with_goal", args: []string{"--plan", "spec.pb", "--goal", "speed", "hello"}, wantErr: "set either --plan or --goal"},
 		{name: "plan_with_draft_artifact", args: []string{"--plan", "spec.pb", "--draft-artifact", "/tmp/draft", "hello"}, wantErr: "--plan cannot be combined"},
 		{name: "plan_with_run_record", args: []string{"--plan", "spec.pb", "--run-record", "run.json", "hello"}, wantErr: "--plan cannot be combined"},
+		{name: "plan_with_speculation_depth", args: []string{"--plan", "spec.pb", "--speculation-depth", "2", "hello"}, wantErr: "--plan cannot be combined"},
 		{name: "plan_with_negative_depth", args: []string{"--plan", "spec.pb", "--speculation-depth", "-2", "hello"}, wantErr: "--plan cannot be combined"},
+		{name: "negative_speculation_depth", args: []string{"--speculation-depth", "-2", "hello"}, wantErr: "--speculation-depth"},
+		{name: "overflow_speculation_depth", args: []string{"--speculation-depth", "4294967296", "hello"}, wantErr: "--speculation-depth"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

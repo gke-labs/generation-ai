@@ -1063,9 +1063,7 @@ router sets). Layers that fit no machine stay on the
 engine, paged from its disk. The GPUs then hold the hottest experts of
 the layers the engine keeps. So a model that fits no single machine runs
 on several smaller ones: GPUs with 24 GB, or none, and CPU machines for
-the experts that do not fit. `expert_sim` replays
-recorded traffic against placement policies before any is built: static,
-decayed, informed by the prompt, and the oracle as a bound.
+the experts that do not fit.
 
 With `gpu_experts_moves`, the placement then follows the traffic
 (`experts_gpu.Mover`). Each layer scores its experts by all traffic so far
@@ -1094,12 +1092,8 @@ and timings, and the engine's execution telemetry (on every request by
 default; every Nth with `--telemetry-every`). That
 includes which experts each layer selected, and each segment's and host
 op's time. Records are batched into modelstore (`vxpu-stats/<model>`, one
-tag per day). `vxpu stats` summarizes them, and `expert_stats` and
-`expert_sim` read them. The `expert_sim requests` subcommand replays
-recorded traffic against placement policies: static, adaptive, prefill,
-and the oracle bound. The `expert_sim steps` subcommand replays ordered
-selection traces per decode step through cache policies, storage tiers,
-and prefetch predictors (#348, #447).
+tag per day). `vxpu stats` summarizes them, and `expert_stats` reads them
+to analyze expert frequency and placement budgets.
 
 The planner predicts each plan's decode time (`pkg/planner/cost.go`,
 #349): decode is memory-bound, so each part costs its bytes over the

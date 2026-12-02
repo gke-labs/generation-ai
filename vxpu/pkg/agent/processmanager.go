@@ -125,6 +125,14 @@ type processManager struct {
 	// allocatePort finds an unused port. Defaults to defaultAllocatePortLocked.
 	allocatePort func() (int, error)
 
+	// childStdout receives mirrored standard output from child processes.
+	// When nil, StartProcess mirrors child standard output to os.Stdout.
+	childStdout io.Writer
+
+	// childStderr receives mirrored standard error from child processes.
+	// When nil, StartProcess mirrors child standard error to os.Stderr.
+	childStderr io.Writer
+
 	// storeURL is the configured content-addressed store endpoint passed to started processes.
 	storeURL string
 
@@ -330,9 +338,17 @@ func (m *processManager) StartProcess(ctx context.Context, req *pb.StartProcessR
 	// children holding open pipes cannot block StopProcess or Server.Stop.
 	cmd.WaitDelay = 2 * time.Second
 
+	stdoutMirror := m.childStdout
+	if stdoutMirror == nil {
+		stdoutMirror = os.Stdout
+	}
+	stderrMirror := m.childStderr
+	if stderrMirror == nil {
+		stderrMirror = os.Stderr
+	}
 	tb := newTailBuffer(maxTailLines, MaxOutputBytes)
-	cmd.Stdout = io.MultiWriter(tb, os.Stdout)
-	cmd.Stderr = io.MultiWriter(tb, os.Stderr)
+	cmd.Stdout = io.MultiWriter(tb, stdoutMirror)
+	cmd.Stderr = io.MultiWriter(tb, stderrMirror)
 
 	if err := cmd.Start(); err != nil {
 		m.mu.Unlock()
