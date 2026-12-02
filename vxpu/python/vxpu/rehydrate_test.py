@@ -24,6 +24,7 @@ import threading
 import time
 from typing import Any
 import unittest
+from unittest import mock
 
 import torch
 
@@ -221,6 +222,311 @@ class RehydrateTest(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_fetch_stacked_coalesced_http(self) -> None:
+        """fetch_stacked and fetch_stacked_batch coalesce multi-expert ranges with gaps, repack, CAS, and stop_event."""
+        num_experts = 128
+        raw_blob = bytearray()
+        manifest_tensors: dict[str, dict[str, Any]] = {}
+        file_sha = "0" * 64
+
+        def add_tensor(name: str, tensor: torch.Tensor, dtype_code: str) -> None:
+            raw = bytes(tensor.contiguous().view(torch.uint8).numpy())
+            offset = len(raw_blob)
+            raw_blob.extend(raw)
+            manifest_tensors[name] = {
+                "file_sha256": file_sha,
+                "offset": offset,
+                "length": len(raw),
+                "dtype": dtype_code,
+                "shape": list(tensor.shape),
+            }
+
+        gen = torch.Generator().manual_seed(42)
+        expected_gate_raw: list[torch.Tensor] = []
+        expected_up_raw: list[torch.Tensor] = []
+        expected_zeros_raw: list[torch.Tensor] = []
+        expected_scales_raw: list[torch.Tensor] = []
+
+        # Lay out 128 experts with interleaved qweight, qzeros, scales, and unused gap bytes.
+        for e in range(num_experts):
+            gate = torch.randint(0, 1 << 30, (16, 4), generator=gen, dtype=torch.int32)
+            up = torch.randint(0, 1 << 30, (16, 4), generator=gen, dtype=torch.int32)
+            # GPTQ v1 nibbles must stay in 0..14 so +1 stays within 4 bits.
+            zeros = torch.full((2, 4), 0x77777777, dtype=torch.int32) ^ (e & 0x7)
+            scales = torch.randn((2, 32), generator=gen, dtype=torch.float16)
+
+            add_tensor(f"e.{e}.gate.qweight", gate, "I32")
+            raw_blob.extend(b"\xaa" * 128)  # unused interleaved gap
+            add_tensor(f"e.{e}.up.qweight", up, "I32")
+            add_tensor(f"e.{e}.gate.qzeros", zeros, "I32")
+            raw_blob.extend(b"\xbb" * 128)  # unused interleaved gap
+            add_tensor(f"e.{e}.gate.scales", scales, "F16")
+
+            expected_gate_raw.append(gate)
+            expected_up_raw.append(up)
+            expected_zeros_raw.append(zeros)
+            expected_scales_raw.append(scales)
+
+        # Add a second separated region past a large gap to verify gap-splitting.
+        large_gap_offset = len(raw_blob)
+        raw_blob.extend(b"\xcc" * (64 * 1024))
+        far_tensor = torch.randint(0, 1 << 30, (16, 4), generator=gen, dtype=torch.int32)
+        add_tensor("far.qweight", far_tensor, "I32")
+        self.assertGreater(manifest_tensors["far.qweight"]["offset"] - large_gap_offset, 32 * 1024)
+
+        payload = bytes(raw_blob)
+        lock = threading.Lock()
+        requests_seen: list[tuple[int, int]] = []
+        slow_stop = threading.Event()
+        slow_first_chunk_sent = threading.Event()
+
+        class RangeHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                range_hdr = self.headers.get("Range") or ""
+                start, end = map(int, range_hdr.removeprefix("bytes=").split("-"))
+                with lock:
+                    requests_seen.append((start, end))
+                chunk = payload[start : end + 1]
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{end}/{len(payload)}")
+                self.send_header("Content-Length", str(len(chunk)))
+                self.end_headers()
+                if self.path == "/slow":
+                    # Drip small chunks so the client cancels mid-stream via stop_event.
+                    step = 4096
+                    for pos in range(0, len(chunk), step):
+                        try:
+                            self.wfile.write(chunk[pos : pos + step])
+                            self.wfile.flush()
+                        except OSError:
+                            return
+                        if pos == 0:
+                            slow_first_chunk_sent.set()
+                        if slow_stop.wait(0.05):
+                            return
+                    return
+                self.wfile.write(chunk)
+
+            def log_message(self, format: str, *args: Any) -> None:
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), RangeHandler)
+        port = server.server_port
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            url = f"http://127.0.0.1:{port}/model.safetensors"
+            files: dict[str, dict[str, Any]] = {
+                file_sha: {"size": len(payload), "name": "model.safetensors", "source": url}
+            }
+
+            # 1. Single fetch_stacked across 256 parts (gate + up concatenated per expert) with
+            # AWQ repack and interleaved gaps coalesces into 1 HTTP Range GET.
+            gate_up_spec: dict[str, Any] = {
+                "parts": [[f"e.{e}.gate.qweight", f"e.{e}.up.qweight"] for e in range(num_experts)],
+                "cat_dim": 1,
+                "stack": True,
+                "repack": "awq_qweight",
+            }
+            requests_seen.clear()
+            got_gate_up, downloaded = rehydrate.fetch_stacked(gate_up_spec, manifest_tensors, files)
+            expected_gate_up = torch.stack(
+                [
+                    torch.cat(
+                        [rehydrate.repack_int4(g, "awq_qweight"), rehydrate.repack_int4(u, "awq_qweight")],
+                        dim=1,
+                    )
+                    for g, u in zip(expected_gate_raw, expected_up_raw)
+                ],
+                dim=0,
+            )
+            self.assertEqual(len(requests_seen), 1)
+            self.assertEqual(downloaded, num_experts * 2 * (16 * 4 * 4))
+            self.assertTrue(torch.equal(got_gate_up, expected_gate_up))
+
+            # 2. Tighter max_span bounds each range GET and still produces only a handful of requests.
+            requests_seen.clear()
+            got_bounded, _ = rehydrate.fetch_stacked(
+                gate_up_spec, manifest_tensors, files, max_span=64 * 1024, max_gap=4 * 1024
+            )
+            self.assertGreater(len(requests_seen), 1)
+            self.assertLessEqual(len(requests_seen), 6)
+            for start, end in requests_seen:
+                self.assertLessEqual(end - start + 1, 64 * 1024)
+            self.assertTrue(torch.equal(got_bounded, expected_gate_up))
+
+            # 3. fetch_stacked_batch coalesces all 4 interleaved specs (512 parts) into 1 HTTP GET.
+            batch_specs: dict[str, dict[str, Any]] = {
+                "gate_qweight": {
+                    "parts": [[f"e.{e}.gate.qweight"] for e in range(num_experts)],
+                    "cat_dim": 0,
+                    "stack": True,
+                    "repack": "awq_qweight",
+                },
+                "up_qweight": {
+                    "parts": [[f"e.{e}.up.qweight"] for e in range(num_experts)],
+                    "cat_dim": 0,
+                    "stack": True,
+                },
+                "gate_qzeros": {
+                    "parts": [[f"e.{e}.gate.qzeros"] for e in range(num_experts)],
+                    "cat_dim": 0,
+                    "stack": True,
+                    "repack": "gptq_v1_qzeros",
+                },
+                "gate_scales": {
+                    "parts": [[f"e.{e}.gate.scales"] for e in range(num_experts)],
+                    "cat_dim": 0,
+                    "stack": True,
+                },
+            }
+            requests_seen.clear()
+            got_batch: dict[str, torch.Tensor] = {}
+            for fqn, tensor, _dl in rehydrate.fetch_stacked_batch(batch_specs, manifest_tensors, files):
+                got_batch[fqn] = tensor
+            self.assertEqual(len(requests_seen), 1)
+            self.assertTrue(
+                torch.equal(
+                    got_batch["gate_qweight"],
+                    torch.stack([rehydrate.repack_int4(t, "awq_qweight") for t in expected_gate_raw]),
+                )
+            )
+            self.assertTrue(torch.equal(got_batch["up_qweight"], torch.stack(expected_up_raw)))
+            self.assertTrue(
+                torch.equal(
+                    got_batch["gate_qzeros"],
+                    torch.stack([rehydrate.repack_int4(t, "gptq_v1_qzeros") for t in expected_zeros_raw]),
+                )
+            )
+            self.assertTrue(torch.equal(got_batch["gate_scales"], torch.stack(expected_scales_raw)))
+
+            # 4. Large gap exceeding max_gap splits into separate HTTP Range requests.
+            split_spec: dict[str, Any] = {
+                "parts": [["e.0.gate.qweight"], ["far.qweight"]],
+                "cat_dim": 0,
+                "stack": True,
+            }
+            requests_seen.clear()
+            got_split, _ = rehydrate.fetch_stacked(split_spec, manifest_tensors, files, max_gap=4096)
+            self.assertEqual(len(requests_seen), 2)
+            self.assertTrue(torch.equal(got_split, torch.stack([expected_gate_raw[0], far_tensor])))
+
+            # 5. CAS caching serves warm reloads with 0 HTTP requests and handles partial cache misses.
+            with tempfile.TemporaryDirectory(prefix="vxpu-coalesce-cas-") as cas_dir:
+                requests_seen.clear()
+                got_cold, dl_cold = rehydrate.fetch_stacked(
+                    gate_up_spec, manifest_tensors, files, cas_dir=cas_dir
+                )
+                self.assertEqual(len(requests_seen), 1)
+                self.assertGreater(dl_cold, 0)
+                self.assertTrue(torch.equal(got_cold, expected_gate_up))
+
+                requests_seen.clear()
+                got_warm, dl_warm = rehydrate.fetch_stacked(
+                    gate_up_spec, manifest_tensors, files, cas_dir=cas_dir
+                )
+                self.assertEqual(len(requests_seen), 0)
+                self.assertEqual(dl_warm, 0)
+                self.assertTrue(torch.equal(got_warm, expected_gate_up))
+
+                # Evict 3 consecutive parts and verify only those uncached bytes are re-fetched.
+                tensor_key_fn: Any = getattr(rehydrate, "tensor_key")
+                evicted_bytes = 0
+                for e in (10, 11, 12):
+                    ref = manifest_tensors[f"e.{e}.gate.qweight"]
+                    evicted_bytes += int(ref["length"])
+                    os.remove(os.path.join(cas_dir, str(tensor_key_fn(ref))))
+                requests_seen.clear()
+                got_partial, dl_partial = rehydrate.fetch_stacked(
+                    gate_up_spec, manifest_tensors, files, cas_dir=cas_dir
+                )
+                self.assertEqual(len(requests_seen), 1)
+                self.assertEqual(dl_partial, evicted_bytes)
+                self.assertTrue(torch.equal(got_partial, expected_gate_up))
+
+            # 6. Tensors larger than PART_BYTES stay on the multi-part concurrent reader.
+            requests_seen.clear()
+            got_large: dict[int, torch.Tensor] = {}
+            with mock.patch.object(rehydrate, "PART_BYTES", 64):
+                dl_large = rehydrate.fetch_tensors(
+                    [manifest_tensors["e.0.gate.qweight"]],
+                    files,
+                    lambda idx, t, _dl: got_large.__setitem__(idx, t),
+                )
+            self.assertGreater(len(requests_seen), 1)
+            self.assertEqual(dl_large, int(manifest_tensors["e.0.gate.qweight"]["length"]))
+            self.assertTrue(torch.equal(got_large[0], expected_gate_raw[0]))
+
+            # 7. Local file:// reads remain bit-identical.
+            with tempfile.TemporaryDirectory(prefix="vxpu-coalesce-file-") as file_dir:
+                local_path = os.path.join(file_dir, "model.safetensors")
+                with open(local_path, "wb") as f:
+                    f.write(payload)
+                local_files: dict[str, dict[str, Any]] = {
+                    file_sha: {"size": len(payload), "name": "model.safetensors", "source": "file://" + local_path}
+                }
+                got_local, dl_local = rehydrate.fetch_stacked(gate_up_spec, manifest_tensors, local_files)
+                self.assertEqual(dl_local, num_experts * 2 * (16 * 4 * 4))
+                self.assertTrue(torch.equal(got_local, expected_gate_up))
+
+            # 8. stop_event cancels an in-flight coalesced HTTP stream promptly.
+            slow_files: dict[str, dict[str, Any]] = {
+                file_sha: {
+                    "size": len(payload),
+                    "name": "model.safetensors",
+                    "source": f"http://127.0.0.1:{port}/slow",
+                }
+            }
+            stop = threading.Event()
+
+            def trigger_stop() -> None:
+                slow_first_chunk_sent.wait(timeout=2.0)
+                stop.set()
+
+            stopper = threading.Thread(target=trigger_stop, daemon=True)
+            stopper.start()
+            t0 = time.monotonic()
+            with mock.patch.object(rehydrate, "STREAM_CHUNK", 4096):
+                with self.assertRaises(RuntimeError) as stop_ctx:
+                    rehydrate.fetch_stacked(gate_up_spec, manifest_tensors, slow_files, stop_event=stop)
+            stopper.join(timeout=2.0)
+            self.assertIn("load stopped", str(stop_ctx.exception))
+            self.assertLess(time.monotonic() - t0, 2.0)
+        finally:
+            slow_stop.set()
+            server.shutdown()
+            server.server_close()
+
+    def test_hf_token_headers(self) -> None:
+        """_range_headers attaches HF Bearer tokens only for HTTPS huggingface.co URLs."""
+        range_headers_fn: Any = getattr(rehydrate, "_range_headers")
+        hf_url = "https://huggingface.co/Qwen/Qwen3-30B-A3B-GPTQ-Int4/resolve/main/model.safetensors"
+        local_url = "http://127.0.0.1:8080/model.safetensors"
+        http_hf_url = "http://huggingface.co/Qwen/model.safetensors"
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("HF_TOKEN", None)
+            os.environ.pop("HUGGING_FACE_HUB_TOKEN", None)
+            self.assertEqual(range_headers_fn(hf_url, 0, 99), {"Range": "bytes=0-99"})
+
+        with mock.patch.dict(os.environ, {"HUGGING_FACE_HUB_TOKEN": "hf_legacy"}, clear=False):
+            os.environ.pop("HF_TOKEN", None)
+            self.assertEqual(
+                range_headers_fn(hf_url, 10, 20),
+                {"Range": "bytes=10-20", "Authorization": "Bearer hf_legacy"},
+            )
+            self.assertEqual(range_headers_fn(local_url, 10, 20), {"Range": "bytes=10-20"})
+            self.assertEqual(range_headers_fn(http_hf_url, 10, 20), {"Range": "bytes=10-20"})
+
+        with mock.patch.dict(
+            os.environ,
+            {"HF_TOKEN": "hf_primary", "HUGGING_FACE_HUB_TOKEN": "hf_legacy"},
+            clear=False,
+        ):
+            self.assertEqual(
+                range_headers_fn(hf_url, 0, 7),
+                {"Range": "bytes=0-7", "Authorization": "Bearer hf_primary"},
+            )
 
 
 if __name__ == "__main__":
