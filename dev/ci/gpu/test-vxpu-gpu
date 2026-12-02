@@ -306,10 +306,10 @@ stop_hero_services
 rm -rf "${HERO_TMP}"
 HERO_TMP=""
 
-# Run test discovery from the repository root.
-# The test runner prints each test as it starts and summarizes skipped tests with their reasons.
-# Tests that skip without CUDA now run.
-python -u dev/ci/test_runner.py
+# Run only Python tests that require CUDA, GPU, or Triton.
+# The test-vxpu-python presubmit already runs CPU-only tests.
+# Fail the job if any selected GPU test skips.
+python -u dev/ci/test_runner.py --gpu-only --fail-on-skip
 
 # Run acceptance test for CompilerClient through real agent and service on L4 GPU.
 # In this job a skip or failure is fatal.
