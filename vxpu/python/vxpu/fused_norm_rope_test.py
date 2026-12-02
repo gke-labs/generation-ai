@@ -20,7 +20,7 @@ from typing import Any, cast
 
 import torch
 
-from . import lower, ops, plan
+from . import lower, ops, plan, testutil
 from .kernels import fused_add_rmsnorm as add_norm_mod
 from .kernels import fused_qk_norm_rope as qk_rope_mod
 
@@ -92,7 +92,7 @@ class FusedNormRopeKernelTest(unittest.TestCase):
             torch.testing.assert_close(q_out, want_q, rtol=0.0, atol=0.0)
             torch.testing.assert_close(k_out, want_k, rtol=0.0, atol=0.0)
 
-    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    @testutil.requires_cuda
     def test_fused_add_rmsnorm_gpu_triton_matches_reference(self) -> None:
         ops_mod: Any = ops
         ref = plan.reference_of("vxpu::fused_add_rmsnorm")
@@ -111,7 +111,7 @@ class FusedNormRopeKernelTest(unittest.TestCase):
             torch.testing.assert_close(got_h, want_h, rtol=tol, atol=tol)
             torch.testing.assert_close(got_n, want_n, rtol=tol, atol=tol)
 
-    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    @testutil.requires_cuda
     def test_fused_qk_norm_rope_gpu_triton_matches_reference(self) -> None:
         ops_mod: Any = ops
         ref = plan.reference_of("vxpu::fused_qk_norm_rope")
@@ -153,7 +153,7 @@ class FusedNormRopeKernelTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ops.fused_qk_norm_rope(*bad_args)
 
-    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    @testutil.requires_cuda
     def test_lower_and_cudagraph_capture_cuda(self) -> None:
         """Verifies both ops lower to vxpu_triton and match reference under CUDA graph capture/replay."""
         ops_mod: Any = ops
