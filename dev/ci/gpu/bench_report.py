@@ -76,6 +76,9 @@ class BenchReport(TypedDict):
     speedup: float
     tokens_match: bool
     explain: ExplainSummary
+    torch_compile: NotRequired[AskRun]
+    torch_compile_speedup: NotRequired[float]
+    torch_compile_tokens_match: NotRequired[bool]
     draft_model: NotRequired[str]
     speculative: NotRequired[AskRun]
     speculative_speedup: NotRequired[float]
@@ -158,6 +161,7 @@ def build_report(
     model: str,
     machine_kind: str,
     bandwidth_gbs: float,
+    torch_compile_path: str = "",
     speculative_path: str = "",
     draft_model: str = "",
 ) -> BenchReport:
@@ -206,6 +210,18 @@ def build_report(
         ),
     }
 
+    if torch_compile_path:
+        tc = cast(AskRun, _load_json_dict(torch_compile_path))
+        _populate_run_metrics(tc, floor_ms)
+        tc_toks = list(tc.get("token_ids", []))
+        tc_match = _tokens_prefix_match(base_toks, tc_toks)
+        tc_ms = float(tc.get("ms_per_token", 0.0))
+        tc_speedup = (base_ms / tc_ms) if base_ms > 0 and tc_ms > 0 else 0.0
+        report["torch_compile"] = tc
+        report["torch_compile_speedup"] = tc_speedup
+        report["torch_compile_tokens_match"] = tc_match
+        report["tokens_match"] = report["tokens_match"] and tc_match
+
     if speculative_path:
         spec = cast(AskRun, _load_json_dict(speculative_path))
         _populate_run_metrics(spec, floor_ms)
@@ -218,7 +234,7 @@ def build_report(
         report["speculative"] = spec
         report["speculative_speedup"] = spec_speedup
         report["speculative_tokens_match"] = spec_match
-        report["tokens_match"] = opt_match and spec_match
+        report["tokens_match"] = report["tokens_match"] and spec_match
 
     return report
 
@@ -247,16 +263,26 @@ def format_markdown(report: BenchReport) -> str:
         "| Mode | tok/s | ms/tok | Speedup | % of HBM Floor | Peak GPU VRAM (MiB) |",
         "| --- | ---: | ---: | ---: | ---: | ---: |",
         (
-            f"| Baseline (`pass-through`) | {float(base.get('tok_per_sec', 0.0)):.2f} | "
+            f"| Baseline (`--plain-torch`) | {float(base.get('tok_per_sec', 0.0)):.2f} | "
             f"{float(base.get('ms_per_token', 0.0)):.3f} | 1.00x | "
             f"{float(base.get('percent_of_floor', 0.0)):.1f}% | {fmt_vram(base)} |"
         ),
-        (
-            f"| Optimized (`--goal=speed`) | {float(opt.get('tok_per_sec', 0.0)):.2f} | "
-            f"{float(opt.get('ms_per_token', 0.0)):.3f} | {report['speedup']:.2f}x | "
-            f"{float(opt.get('percent_of_floor', 0.0)):.1f}% | {fmt_vram(opt)} |"
-        ),
     ]
+
+    if "torch_compile" in report:
+        tc = report["torch_compile"]
+        tc_speedup = float(report.get("torch_compile_speedup", 0.0))
+        lines.append(
+            f"| PyTorch compiled (CUDA) | {float(tc.get('tok_per_sec', 0.0)):.2f} | "
+            f"{float(tc.get('ms_per_token', 0.0)):.3f} | {tc_speedup:.2f}x | "
+            f"{float(tc.get('percent_of_floor', 0.0)):.1f}% | {fmt_vram(tc)} |"
+        )
+
+    lines.append(
+        f"| Optimized (`--goal=speed`) | {float(opt.get('tok_per_sec', 0.0)):.2f} | "
+        f"{float(opt.get('ms_per_token', 0.0)):.3f} | {report['speedup']:.2f}x | "
+        f"{float(opt.get('percent_of_floor', 0.0)):.1f}% | {fmt_vram(opt)} |"
+    )
 
     if "speculative" in report:
         spec = report["speculative"]
@@ -291,6 +317,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Verify and format vXPU benchmark outputs.")
     parser.add_argument("--artifact", required=True)
     parser.add_argument("--baseline", required=True)
+    parser.add_argument("--torch-compile", default="")
     parser.add_argument("--optimized", required=True)
     parser.add_argument("--speculative", default="")
     parser.add_argument("--draft-model", default="")
@@ -310,6 +337,7 @@ def main(argv: list[str] | None = None) -> int:
         model=args.model,
         machine_kind=args.machine_kind,
         bandwidth_gbs=args.bandwidth_gbs,
+        torch_compile_path=args.torch_compile,
         speculative_path=args.speculative,
         draft_model=args.draft_model,
     )
@@ -331,6 +359,12 @@ def main(argv: list[str] | None = None) -> int:
         if not _tokens_prefix_match(base_toks, opt_toks):
             print(
                 f"ERROR: greedy token mismatch (optimized): base={base_toks} opt={opt_toks[: len(base_toks)]}",
+                file=sys.stderr,
+            )
+        if "torch_compile" in report and not report.get("torch_compile_tokens_match", False):
+            tc_toks = list(report["torch_compile"].get("token_ids", []))
+            print(
+                f"ERROR: greedy token mismatch (torch-compile): base={base_toks} tc={tc_toks[: len(base_toks)]}",
                 file=sys.stderr,
             )
         if "speculative" in report and not report.get("speculative_tokens_match", False):

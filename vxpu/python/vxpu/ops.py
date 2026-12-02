@@ -966,6 +966,22 @@ def _dequant_int4(
     return ((q - z).to(torch.float32) * scales.unsqueeze(1).to(torch.float32)).reshape(K, N)
 
 
+def _dequant_int4_batched(
+    qweight: torch.Tensor,
+    scales: torch.Tensor,
+    qzeros: torch.Tensor,
+    K: int,
+    N: int,
+    n_groups: int,
+    group_size: int,
+) -> torch.Tensor:
+    batch = qweight.shape[0]
+    shifts = torch.arange(0, 32, 4, device=qweight.device, dtype=torch.int32)
+    q = ((qweight.unsqueeze(2) >> shifts.view(1, 1, 8, 1)) & 0xF).reshape(batch, n_groups, group_size, N)
+    z = ((qzeros.unsqueeze(3) >> shifts.view(1, 1, 1, 8)) & 0xF).reshape(batch, n_groups, 1, N)
+    return ((q - z).to(torch.float32) * scales.unsqueeze(2).to(torch.float32)).reshape(batch, K, N)
+
+
 @implementation(
     "vxpu::int4_linear",
     "reference",
@@ -1086,6 +1102,8 @@ def _int4_moe_reference(
     down_qweight: torch.Tensor,
     down_scales: torch.Tensor,
     down_qzeros: torch.Tensor,
+    *,
+    tk: Any = None,
 ) -> torch.Tensor:
     E, K, I, top_k, n_groups_k, group_size_k, n_groups_i, group_size_i = validate_int4_moe_args(
         x,
@@ -1108,6 +1126,44 @@ def _int4_moe_reference(
 
     ids2 = topk_ids.reshape(M, top_k)
     weights2 = topk_weights.reshape(M, top_k).to(torch.float32)
+
+    if tk is not None:
+        # Use static-shape gathers during lowering so AOTInductor and CUDA
+        # graph capture compile without host synchronization.
+        flat_ids = ids2.reshape(-1).to(torch.int64)
+        w_gate = _dequant_int4_batched(
+            torch.index_select(gate_qweight, 0, flat_ids),
+            torch.index_select(gate_scales, 0, flat_ids),
+            torch.index_select(gate_qzeros, 0, flat_ids),
+            K,
+            I,
+            n_groups_k,
+            group_size_k,
+        )
+        w_up = _dequant_int4_batched(
+            torch.index_select(up_qweight, 0, flat_ids),
+            torch.index_select(up_scales, 0, flat_ids),
+            torch.index_select(up_qzeros, 0, flat_ids),
+            K,
+            I,
+            n_groups_k,
+            group_size_k,
+        )
+        x_exp = x2.to(torch.float32).unsqueeze(1).expand(M, top_k, K).reshape(M * top_k, 1, K)
+        h = torch.nn.functional.silu(torch.bmm(x_exp, w_gate)) * torch.bmm(x_exp, w_up)
+        w_down = _dequant_int4_batched(
+            torch.index_select(down_qweight, 0, flat_ids),
+            torch.index_select(down_scales, 0, flat_ids),
+            torch.index_select(down_qzeros, 0, flat_ids),
+            I,
+            K,
+            n_groups_i,
+            group_size_i,
+        )
+        pair_out = torch.bmm(h, w_down).reshape(M, top_k, K)
+        y = (pair_out * weights2.unsqueeze(-1)).sum(dim=1)
+        return y.reshape(x.shape).to(x.dtype)
+
     pair_out = torch.empty((M, top_k, K), dtype=torch.float32, device=x.device)
 
     active_experts: list[int] = torch.unique(ids2).tolist()
@@ -1230,6 +1286,8 @@ def _int4_moe_swiglu_reference(
     up_qweight: torch.Tensor,
     up_scales: torch.Tensor,
     up_qzeros: torch.Tensor,
+    *,
+    tk: Any = None,
 ) -> torch.Tensor:
     E, K, I, top_k, n_groups_k, group_size_k = validate_int4_moe_swiglu_args(
         x,
@@ -1248,6 +1306,31 @@ def _int4_moe_swiglu_reference(
         return x.new_empty(out_shape)
 
     ids2 = topk_ids.reshape(M, top_k)
+
+    if tk is not None:
+        flat_ids = ids2.reshape(-1).to(torch.int64)
+        w_gate = _dequant_int4_batched(
+            torch.index_select(gate_qweight, 0, flat_ids),
+            torch.index_select(gate_scales, 0, flat_ids),
+            torch.index_select(gate_qzeros, 0, flat_ids),
+            K,
+            I,
+            n_groups_k,
+            group_size_k,
+        )
+        w_up = _dequant_int4_batched(
+            torch.index_select(up_qweight, 0, flat_ids),
+            torch.index_select(up_scales, 0, flat_ids),
+            torch.index_select(up_qzeros, 0, flat_ids),
+            K,
+            I,
+            n_groups_k,
+            group_size_k,
+        )
+        x_exp = x2.to(torch.float32).unsqueeze(1).expand(M, top_k, K).reshape(M * top_k, 1, K)
+        pair_out = torch.nn.functional.silu(torch.bmm(x_exp, w_gate)) * torch.bmm(x_exp, w_up)
+        return pair_out.reshape(out_shape).to(x.dtype)
+
     pair_out = torch.empty((M, top_k, I), dtype=torch.float32, device=x.device)
 
     active_experts: list[int] = torch.unique(ids2).tolist()

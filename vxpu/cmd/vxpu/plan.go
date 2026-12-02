@@ -526,7 +526,7 @@ func buildSpeculationOptions(draftArtifact, runRecordPath string, specDepth int)
 func cmdPlanEmit(ctx context.Context, args []string) error {
 	flags := flag.NewFlagSet("plan emit", flag.ContinueOnError)
 	flags.Usage = func() {
-		if _, err := fmt.Fprintf(flags.Output(), "Usage: vxpu plan emit --artifact DIR [--out FILE] [--rows N,...] [--tree-commit COMMIT] [--catalog FILE] [--table FILE] [--machine NAME | --machine-kind KIND] [--goal pass-through|speed] [--modelstore URL] [--draft-artifact DIR] [--run-record FILE] [--speculation-depth N] [--json]\n\nEmit a physical execution plan (EXPLAIN) for an artifact before execution.\n\nFlags:\n"); err != nil {
+		if _, err := fmt.Fprintf(flags.Output(), "Usage: vxpu plan emit --artifact DIR [--out FILE] [--rows N,...] [--tree-commit COMMIT] [--catalog FILE] [--table FILE] [--machine NAME | --machine-kind KIND] [--goal pass-through|speed] [--plain-torch | --torch-compile] [--modelstore URL] [--draft-artifact DIR] [--run-record FILE] [--speculation-depth N] [--json]\n\nEmit a physical execution plan (EXPLAIN) for an artifact before execution.\n\nFlags:\n"); err != nil {
 			return
 		}
 		flags.PrintDefaults()
@@ -541,6 +541,7 @@ func cmdPlanEmit(ctx context.Context, args []string) error {
 	machineKind := flags.String("machine-kind", "", "explicit target machine kind (for example, cpu:...:avx512 or gpu:nvidia l4)")
 	goalFlag := flags.String("goal", "pass-through", "planning goal: pass-through or speed")
 	plainTorch := flags.Bool("plain-torch", false, "force every segment to SEGMENT_RUN_PLAIN_TORCH with no compiled package")
+	torchCompile := flags.Bool("torch-compile", false, "compile segments with AOTInductor and CUDA graphs using reference ops instead of custom kernels")
 	storeURL := flags.String("modelstore", "", "modelstore URL")
 	draftArtifact := flags.String("draft-artifact", "", "separate draft-model artifact directory for speculative decoding")
 	runRecordPath := flags.String("run-record", "", "measured run record (PlanFile) providing draft acceptance counts and timings for planner-chosen speculative depth")
@@ -548,6 +549,9 @@ func cmdPlanEmit(ctx context.Context, args []string) error {
 	asJSON := flags.Bool("json", false, "output plan as JSON")
 	if err := flags.Parse(args); err != nil {
 		return err
+	}
+	if *plainTorch && *torchCompile {
+		return fmt.Errorf("--plain-torch and --torch-compile are mutually exclusive")
 	}
 	if *artifact == "" {
 		return fmt.Errorf("--artifact is required")
@@ -599,6 +603,9 @@ func cmdPlanEmit(ctx context.Context, args []string) error {
 	goal, err := kernelplan.ParsePlanGoal(*goalFlag)
 	if err != nil {
 		return err
+	}
+	if *torchCompile {
+		goal = planpb.PlanGoal_PLAN_GOAL_SPEED
 	}
 
 	var rowCounts []int
@@ -683,6 +690,43 @@ func cmdPlanEmit(ctx context.Context, args []string) error {
 		plan.PlanHash = ""
 		if err := kernelplan.EnsurePlanIdentity(plan); err != nil {
 			return fmt.Errorf("recompute plain-torch plan identity: %w", err)
+		}
+	}
+	if *torchCompile {
+		plan.Knobs = nil
+		for _, site := range plan.GetSites() {
+			if site.Body != "" {
+				site.Body = "reference"
+				site.BodyReason = nil
+			}
+		}
+		for _, seg := range plan.GetSegments() {
+			seg.PackageKey = ""
+			for _, cs := range seg.GetCallSites() {
+				if cs != nil && cs.Body != "" {
+					cs.Body = "reference"
+					cs.BodyReason = nil
+				}
+			}
+		}
+		if len(plan.Segments) > 0 {
+			pkgs, err := kernelplan.RequiredPackages(plan, plan.Segments, mk)
+			if err != nil {
+				return fmt.Errorf("recompute torch-compile package keys: %w", err)
+			}
+			pkgKeys := make(map[string]string, len(pkgs))
+			for _, pkg := range pkgs {
+				pkgKeys[pkg.Name] = pkg.Key
+			}
+			for _, seg := range plan.Segments {
+				if seg != nil {
+					seg.PackageKey = pkgKeys[seg.Name]
+				}
+			}
+		}
+		plan.PlanHash = ""
+		if err := kernelplan.EnsurePlanIdentity(plan); err != nil {
+			return fmt.Errorf("recompute torch-compile plan identity: %w", err)
 		}
 	}
 

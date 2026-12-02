@@ -187,9 +187,14 @@ def _value(gm, arg):
 
 def implementation(op: str, impl: plan.Impl) -> Any:
     """Returns a callable computing op with impl and traced Triton kernels."""
-    def fn(*args: Any) -> Any:
-        return ops.call(op, lambda *a: impl.fn(*a, tk=triton_ops.lowered), *args)
-    return fn
+    if "tk" in inspect.signature(impl.fn).parameters:
+        def fn(*args: Any) -> Any:
+            return ops.call(op, lambda *a: impl.fn(*a, tk=triton_ops.lowered), *args)
+        return fn
+
+    def fn_plain(*args: Any) -> Any:
+        return ops.call(op, impl.fn, *args)
+    return fn_plain
 
 
 def _site(node):

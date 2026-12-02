@@ -459,13 +459,18 @@ import json, sys
 with open(sys.argv[1], encoding="utf-8") as f:
     report = json.load(f)
 assert report["tokens_match"] is True, f"tokens_match false: {report}"
+assert report["torch_compile_tokens_match"] is True, f"torch_compile_tokens_match false: {report}"
 assert report["speculative_tokens_match"] is True, f"speculative_tokens_match false: {report}"
 assert report["draft_model"] == "tiny/qwen3-draft", f"unexpected draft_model: {report}"
 assert report["baseline"]["tok_per_sec"] > 0, f"missing baseline tok_per_sec: {report}"
+assert report["torch_compile"]["tok_per_sec"] > 0, f"missing torch_compile tok_per_sec: {report}"
 assert report["optimized"]["tok_per_sec"] > 0, f"missing optimized tok_per_sec: {report}"
 assert report["speculative"]["tok_per_sec"] > 0, f"missing speculative tok_per_sec: {report}"
+assert report["torch_compile"]["peak_gpu_bytes"] > 0, f"missing torch_compile peak_gpu_bytes: {report}"
 assert report["optimized"]["peak_gpu_bytes"] > 0, f"missing peak_gpu_bytes: {report}"
 assert report["speculative"]["peak_gpu_bytes"] > 0, f"missing speculative peak_gpu_bytes: {report}"
+assert report["torch_compile"]["plan_hash"] != report["baseline"]["plan_hash"], f"torch_compile reused baseline plan: {report}"
+assert report["torch_compile"]["plan_hash"] != report["optimized"]["plan_hash"], f"torch_compile reused optimized plan: {report}"
 assert report["explain"]["total_segments"] > 0, f"missing explain breakdown: {report}"
 ' "${BENCH_TINY_OUT}/bench-report.json"
 rm -rf "${BENCH_TINY_OUT}"

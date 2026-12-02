@@ -92,7 +92,7 @@ class CompilerServicer(vxpu_pb2_grpc.CompilerServicer):
 
         try:
             plan_given = physplan.apply_env(request.plan)
-            plan = plan_mod.Plan(request.device, given=plan_given)
+            plan = plan_mod.Plan(request.device, given=plan_given, plan_file=request.plan)
         except Exception as e:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"invalid plan: {e}")
 
