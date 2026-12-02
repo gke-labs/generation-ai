@@ -451,6 +451,8 @@ type InstancePlanData struct {
 	Plan *planpb.PlanFile
 	// DecodeGraph is the exported decode.pt2 archive bytes, if available.
 	DecodeGraph []byte
+	// VerifyGraph is the exported verify.pt2 archive bytes, if available.
+	VerifyGraph []byte
 	// ManifestJSON is the artifact manifest JSON, if available.
 	ManifestJSON string
 	// BindingJSON is the artifact binding JSON, if available.
@@ -508,6 +510,7 @@ func (r *ModelReconciler) InstancePlan(key string) (InstancePlanData, bool) {
 		Model:        inst.desired.Model,
 		Plan:         planCopy,
 		DecodeGraph:  inst.desired.Request.GetDecodeGraph(),
+		VerifyGraph:  inst.desired.Request.GetVerifyGraph(),
 		ManifestJSON: inst.desired.Request.GetManifestJson(),
 		BindingJSON:  inst.desired.Request.GetBindingJson(),
 	}, true

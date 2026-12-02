@@ -1540,14 +1540,19 @@ class Engine:
             raise ValueError(f"telemetry accepts only Telemetry enum values, got {telemetry!r}")
         if self.expert_mover is not None:  # generate and chat: the hot experts follow this request's selections too
             self.expert_mover.begin_request()
+        active_split = (
+            self._verify_split
+            if self._speculation is not None and self._verify_split is not None
+            else self._decode_split
+        )
         recorder = None
         if telemetry != vxpu_pb2.TELEMETRY_NONE:
             recorder = Recorder(self.device, getattr(self, "_segment_info", None)
-                                if self._decode_split is not None else None,
+                                if active_split is not None else None,
                                 trace=(telemetry == vxpu_pb2.TELEMETRY_TRACE))
             self.external.telemetry = recorder
-            if self._decode_split is not None:
-                self._decode_split.set_recorder(recorder)
+            if active_split is not None:
+                active_split.set_recorder(recorder)
         try:
             with self.external_scope():
                 yield from self._generate_scoped(session, ids, max_new_tokens, params,
@@ -1557,8 +1562,8 @@ class Engine:
         finally:
             if recorder is not None:
                 self.external.telemetry = None
-                if self._decode_split is not None:
-                    self._decode_split.set_recorder(None)
+                if active_split is not None:
+                    active_split.set_recorder(None)
 
     def build_run_record(
         self,

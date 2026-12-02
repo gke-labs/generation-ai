@@ -622,6 +622,47 @@ export_artifact(draft_model, draft_art, max_cache_len=64)
 		if !strings.Contains(execLog, "(plan_file)") {
 			t.Errorf("executor log missing active plan_table from plan_file\nlog:\n%s", execLog)
 		}
+		if endpoint := procResp.GetStatus().GetEndpoint(); endpoint != "" {
+			execConn, err := grpc.NewClient(endpoint, grpc.WithTransportCredentials(insecure.NewCredentials()))
+			if err != nil {
+				t.Fatalf("dial executor %s: %v", endpoint, err)
+			}
+			t.Cleanup(func() { _ = execConn.Close() })
+			execClient := pb.NewExecutorClient(execConn)
+			telSess, err := execClient.NewSession(ctx, &pb.NewSessionRequest{})
+			if err != nil {
+				t.Fatalf("executor NewSession(telemetry): %v", err)
+			}
+			telStream, err := execClient.Execute(ctx, &pb.ExecuteRequest{
+				Request: &pb.GenerateRequest{
+					SessionId:    telSess.GetSessionId(),
+					InputIds:     prompt,
+					MaxNewTokens: proto.Int32(maxNew),
+					DoSample:     proto.Bool(false),
+					IgnoreEos:    proto.Bool(true),
+				},
+				Telemetry: pb.Telemetry_TELEMETRY_SUMMARY,
+			})
+			if err != nil {
+				t.Fatalf("executor Execute(telemetry): %v", err)
+			}
+			var telJSON string
+			for {
+				chunk, err := telStream.Recv()
+				if err == io.EOF {
+					break
+				}
+				if err != nil {
+					t.Fatalf("executor Execute(telemetry).Recv: %v", err)
+				}
+				if chunk.GetTelemetryJson() != "" {
+					telJSON = chunk.GetTelemetryJson()
+				}
+			}
+			if !strings.Contains(telJSON, `"segments"`) || !strings.Contains(telJSON, `"by_kind_ms_per_step"`) {
+				t.Fatalf("speculative TELEMETRY_SUMMARY missing verify segment timing: %s", telJSON)
+			}
+		}
 	}
 	toksPerStep := specMetrics.TokensAStreamAStep
 	acceptedPerStep := specMetrics.AcceptedDraftsAStep

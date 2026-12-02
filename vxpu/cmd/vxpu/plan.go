@@ -193,34 +193,13 @@ func cmdPlanPackages(ctx context.Context, args []string) error {
 			return fmt.Errorf("resolving device for machine %q: %w", *machine, err)
 		}
 	}
-	if *clearPkg != "" {
-		reqPkgs, err := kernelplan.RequiredPackages(pf, segments, mk)
-		if err != nil {
-			return fmt.Errorf("computing required packages: %w", err)
-		}
-		clearedKey := ""
-		for _, p := range reqPkgs {
-			if p.Name == *clearPkg || p.Key == *clearPkg {
-				clearedKey = p.Key
-				break
-			}
-		}
-		if clearedKey == "" {
-			return fmt.Errorf("package %q is not named by the plan", *clearPkg)
-		}
-		if err := store.ClearCompileFailure(ctx, *model, clearedKey); err != nil {
-			return fmt.Errorf("clearing compile failure for %s (%s): %w", *clearPkg, clearedKey, err)
-		}
-	}
-	report, err := kernelplan.CheckPackages(ctx, store, *model, pf, segments, mk)
-	if err != nil {
-		return fmt.Errorf("checking packages: %w", err)
-	}
-
 	var draftPlan *planpb.PlanFile
 	var draftSegments []*planpb.Segment
 	var draftReport *planpb.PackageReport
 	resolvedDraftModel := *draftModel
+	if *draftArtifact == "" && planHasCompiledPackages(pf.GetSpeculation().GetDraftPlan()) {
+		return fmt.Errorf("plan's speculation.draft_plan requires compiled packages; pass --draft-artifact (and --draft-model if SpeculationPlan.draft_model is unset)")
+	}
 	if *draftArtifact != "" {
 		draftPlan = pf.GetSpeculation().GetDraftPlan()
 		if draftPlan == nil {
@@ -240,6 +219,51 @@ func cmdPlanPackages(ctx context.Context, args []string) error {
 		if err != nil {
 			return fmt.Errorf("reading segments from draft artifact %q: %w", *draftArtifact, err)
 		}
+	}
+
+	if *clearPkg != "" {
+		type clearMatch struct {
+			model string
+			key   string
+		}
+		var matches []clearMatch
+		reqPkgs, err := kernelplan.RequiredPackages(pf, segments, mk)
+		if err != nil {
+			return fmt.Errorf("computing required packages: %w", err)
+		}
+		for _, p := range reqPkgs {
+			if p.Name == *clearPkg || p.Key == *clearPkg {
+				matches = append(matches, clearMatch{model: *model, key: p.Key})
+				break
+			}
+		}
+		if draftPlan != nil {
+			draftReqPkgs, err := kernelplan.RequiredPackages(draftPlan, draftSegments, mk)
+			if err != nil {
+				return fmt.Errorf("computing required draft packages: %w", err)
+			}
+			for _, p := range draftReqPkgs {
+				if p.Name == *clearPkg || p.Key == *clearPkg {
+					matches = append(matches, clearMatch{model: resolvedDraftModel, key: p.Key})
+					break
+				}
+			}
+		}
+		if len(matches) == 0 {
+			return fmt.Errorf("package %q is not named by the plan", *clearPkg)
+		}
+		if len(matches) > 1 {
+			return fmt.Errorf("package %q matches both target and draft plans; pass the package key to --clear", *clearPkg)
+		}
+		if err := store.ClearCompileFailure(ctx, matches[0].model, matches[0].key); err != nil {
+			return fmt.Errorf("clearing compile failure for %s (%s): %w", *clearPkg, matches[0].key, err)
+		}
+	}
+	report, err := kernelplan.CheckPackages(ctx, store, *model, pf, segments, mk)
+	if err != nil {
+		return fmt.Errorf("checking packages: %w", err)
+	}
+	if draftPlan != nil {
 		draftReport, err = kernelplan.CheckPackages(ctx, store, resolvedDraftModel, draftPlan, draftSegments, mk)
 		if err != nil {
 			return fmt.Errorf("checking draft packages: %w", err)
@@ -910,6 +934,21 @@ func cmdPlanEmit(ctx context.Context, args []string) error {
 		return err
 	}
 	return os.WriteFile(*out, data, 0644)
+}
+
+func planHasCompiledPackages(plan *planpb.PlanFile) bool {
+	if plan == nil {
+		return false
+	}
+	for _, seg := range plan.GetSegments() {
+		if seg == nil {
+			continue
+		}
+		if kernelplan.SaysPackage(seg.GetRun()) || seg.GetPackageKey() != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func applyPlainTorch(plan *planpb.PlanFile) {

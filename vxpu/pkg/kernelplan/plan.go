@@ -886,12 +886,14 @@ func planDraftArtifact(ctx context.Context, draftDir string, opts EmitOptions) (
 		return nil, "", fmt.Errorf("read draft binding.json: %w", err)
 	}
 	var decodeGraph []byte
-	decodePath := filepath.Join(draftDir, "decode.pt2")
-	switch data, err := os.ReadFile(decodePath); {
-	case err == nil:
-		decodeGraph = data
-	case !errors.Is(err, os.ErrNotExist):
-		return nil, "", fmt.Errorf("read draft decode.pt2: %w", err)
+	if len(opts.VerifyGraph) > 0 || len(opts.DecodeGraph) > 0 {
+		decodePath := filepath.Join(draftDir, "decode.pt2")
+		switch data, err := os.ReadFile(decodePath); {
+		case err == nil:
+			decodeGraph = data
+		case !errors.Is(err, os.ErrNotExist):
+			return nil, "", fmt.Errorf("read draft decode.pt2: %w", err)
+		}
 	}
 	draftPlan, err := PlanArtifact(ctx, EmitOptions{
 		ManifestBytes: manifestBytes,

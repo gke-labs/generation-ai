@@ -1901,6 +1901,37 @@ func TestLoadByName_ExternalExecutorEmitsPlan(t *testing.T) {
 		if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "has no agent to stage them") {
 			t.Errorf("packaged loadExternalArtifact got %v, want FailedPrecondition mentioning no agent", err)
 		}
+
+		draftPackaged := &planpb.PlanFile{
+			ArtifactMd5: "abc",
+			Segments: []*planpb.Segment{{
+				Name: "submod_0",
+				Run:  planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH,
+			}},
+			Speculation: &planpb.SpeculationPlan{
+				Policy: planpb.SpeculationPolicy_SPECULATION_POLICY_FIXED,
+				Depth:  2,
+				DraftPlan: &planpb.PlanFile{
+					ArtifactMd5: "def",
+					Segments: []*planpb.Segment{{
+						Name:       "submod_0",
+						Run:        planpb.SegmentRun_SEGMENT_RUN_PACKAGE,
+						PackageKey: "draft-pkg-key-1",
+					}},
+				},
+			},
+		}
+		if err := kernelplan.EnsurePlanIdentity(draftPackaged); err != nil {
+			t.Fatalf("EnsurePlanIdentity(draftPackaged): %v", err)
+		}
+		_, err = s.loadExternalArtifact(ctx, &pb.LoadModelRequest{
+			ManifestJson: testManifest,
+			BindingJson:  "{}",
+			PlanFile:     draftPackaged,
+		}, nil)
+		if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "has no agent to stage them") {
+			t.Errorf("draft-packaged loadExternalArtifact got %v, want FailedPrecondition mentioning no agent", err)
+		}
 	})
 }
 

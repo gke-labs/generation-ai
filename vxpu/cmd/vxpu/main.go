@@ -298,6 +298,12 @@ func loadArtifactForAsk(ctx context.Context, client pb.EngineClient, opts askLoa
 			return err
 		}
 		if specOpts != nil {
+			if opts.goal != planpb.PlanGoal_PLAN_GOAL_PASS_THROUGH {
+				return fmt.Errorf(
+					"combining --goal=%s with --draft-artifact or --speculation-depth requires --plan (emit with 'vxpu plan emit --goal=%s ...' and build packages with 'vxpu plan packages --build')",
+					opts.goal, opts.goal,
+				)
+			}
 			treeCommit := buildTreeCommit
 			if treeCommit == "unknown" {
 				treeCommit = ""
@@ -305,11 +311,8 @@ func loadArtifactForAsk(ctx context.Context, client pb.EngineClient, opts askLoa
 			emitted, err := kernelplan.PlanArtifact(ctx, kernelplan.EmitOptions{
 				ManifestBytes: files["manifest.json"],
 				BindingBytes:  files["binding.json"],
-				DecodeGraph:   files["decode.pt2"],
-				VerifyGraph:   verifyGraph,
 				TreeCommit:    treeCommit,
 				MachineKind:   machineKindForAccelerator(opts.accelerator),
-				Goal:          opts.goal,
 				Speculation:   specOpts,
 			})
 			if err != nil {

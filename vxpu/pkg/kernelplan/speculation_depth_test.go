@@ -603,5 +603,21 @@ func TestPlanArtifact_Speculation(t *testing.T) {
 		if h1 != h2 {
 			t.Errorf("PlanHash changed when only DraftPlan.TreeCommit changed: %s vs %s", h1, h2)
 		}
+
+		// Without target graph bytes (for example client-side speculation
+		// resolution), PlanArtifact must not emit draft segments or require a
+		// software version even when draftDir/decode.pt2 exists.
+		noGraphOpts := baseOpts(&SpeculationOptions{DraftArtifact: draftSpeedDir})
+		noGraphOpts.TreeCommit = ""
+		noGraphPlan, err := PlanArtifact(t.Context(), noGraphOpts)
+		if err != nil {
+			t.Fatalf("PlanArtifact(no graphs, empty tree commit): %v", err)
+		}
+		if len(noGraphPlan.GetSegments()) != 0 {
+			t.Errorf("no-graph target segments = %d, want 0", len(noGraphPlan.GetSegments()))
+		}
+		if len(noGraphPlan.GetSpeculation().GetDraftPlan().GetSegments()) != 0 {
+			t.Errorf("no-graph draft segments = %d, want 0", len(noGraphPlan.GetSpeculation().GetDraftPlan().GetSegments()))
+		}
 	})
 }

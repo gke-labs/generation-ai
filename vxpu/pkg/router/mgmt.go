@@ -364,12 +364,16 @@ func (s *Server) InstanceModelTree(key string) (*planpb.ModelTree, error) {
 		modelName = key
 	}
 
+	graphBytes := data.DecodeGraph
+	if data.Plan.GetSpeculation() != nil {
+		graphBytes = data.VerifyGraph
+	}
 	var segments []*planpb.Segment
-	if len(data.DecodeGraph) > 0 {
+	if len(graphBytes) > 0 {
 		var err error
-		segments, err = kernelplan.ReadSegmentsFromBytes(data.DecodeGraph, []byte(data.ManifestJSON), []byte(data.BindingJSON))
+		segments, err = kernelplan.ReadSegmentsFromBytes(graphBytes, []byte(data.ManifestJSON), []byte(data.BindingJSON))
 		if err != nil {
-			return nil, fmt.Errorf("read decode graph segments: %w", err)
+			return nil, fmt.Errorf("read graph segments: %w", err)
 		}
 	} else {
 		for _, seg := range data.Plan.GetSegments() {
