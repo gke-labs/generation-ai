@@ -74,16 +74,18 @@ def decode_segments(gm: torch.fx.GraphModule, plan, device="cpu"):
                     obj = getattr(obj, part)
                 ph.meta["val"] = obj
 
+    plan.sites.clear()
     combined: dict[str, dict[str, Any]] = {}
     for name, sub in segments_of(split):
         if name in host_set:
             continue
-        report = lower.lower(sub, plan)
+        report = lower.lower(sub, plan, reset_sites=False, write_record=False)
         for op, counts in report.items():
             entry = combined.setdefault(op, {"lowered": Counter(), "kept": Counter()})
             entry["lowered"].update(counts.get("lowered", {}))
             entry["kept"].update(counts.get("kept", {}))
         rehydrate.strip_asserts(sub)
+    plan.write_record()
     msg = lower.describe(combined)
     print(f"[vxpu] {msg}", flush=True)
     plan.note(msg)

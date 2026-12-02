@@ -406,14 +406,22 @@ def call_sites(
     return results
 
 
-def lower(gm: torch.fx.GraphModule, plan: Any) -> dict[str, dict[str, dict[str, int]]]:
-    """Rewrite gm's vxpu op calls into their selected implementations,
-    where lowerable. The engine lowers the whole decode graph before
-    splitting it (segments.py): the host ops are left where they are, so
-    the cut is the same. Returns {op: {"lowered": {impl: n}, "kept": {impl: n}}}
-    for the calls seen; gm is recompiled if anything changed."""
+def lower(
+    gm: torch.fx.GraphModule,
+    plan: Any,
+    *,
+    reset_sites: bool = True,
+    write_record: bool = True,
+) -> dict[str, dict[str, dict[str, int]]]:
+    """Rewrites vxpu op calls in gm into their selected lowerable implementations.
+
+    Returns {op: {"lowered": {impl: n}, "kept": {impl: n}}} for the calls seen
+    and recompiles gm when any call site is lowered. When reset_sites is true,
+    clears plan.sites before recording call sites; when write_record is true,
+    writes plan's kernel record after lowering."""
     key_cache_dir()
-    plan.sites.clear()
+    if reset_sites:
+        plan.sites.clear()
     report = collections.defaultdict(lambda: {"lowered": collections.Counter(), "kept": collections.Counter()})
     for node, record, args, ctx in call_sites(gm):
         target = str(node.target)
@@ -451,7 +459,8 @@ def lower(gm: torch.fx.GraphModule, plan: Any) -> dict[str, dict[str, dict[str, 
     if any(r["lowered"] for r in report.values()):
         gm.graph.lint()
         gm.recompile()
-    plan.write_record()
+    if write_record:
+        plan.write_record()
     return {op: {k: dict(v) for k, v in r.items() if v} for op, r in report.items()}
 
 
