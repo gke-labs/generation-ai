@@ -4897,3 +4897,137 @@ func TestCmdPlanEmit_UnreachableStoreOnManifestOnlyArtifact(t *testing.T) {
 		t.Fatal("expected error when --modelstore is unreachable on manifest-only artifact, got nil")
 	}
 }
+
+func TestCmdPlanEmit_TorchCompile(t *testing.T) {
+	ctx := t.Context()
+	tmpDir := t.TempDir()
+	artDir := filepath.Join(tmpDir, "artifact")
+	if err := os.MkdirAll(artDir, 0755); err != nil {
+		t.Fatalf("mkdir artifact: %v", err)
+	}
+	fixtureDir := filepath.Join("..", "..", "pkg", "kernelplan", "testdata")
+	for _, name := range []string{"manifest.json", "binding.json"} {
+		data, err := os.ReadFile(filepath.Join(fixtureDir, name))
+		if err != nil {
+			t.Fatalf("read fixture %s: %v", name, err)
+		}
+		if err := os.WriteFile(filepath.Join(artDir, name), data, 0644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	createArtifactWithNodes(t, artDir, []string{
+		`{"name": "fused_add_rmsnorm_0", "target": "torch.ops.vxpu.fused_add_rmsnorm.default", "outputs": [{"as_tensor": {"name": "fused_add_rmsnorm_0"}}]}`,
+		`{"name": "int4_linear_0", "target": "torch.ops.vxpu.int4_linear.default", "outputs": [{"as_tensor": {"name": "int4_linear_0"}}]}`,
+		`{"name": "int4_moe_0", "target": "torch.ops.vxpu.int4_moe.default", "outputs": [{"as_tensor": {"name": "int4_moe_0"}}]}`,
+	})
+
+	// Reject combining --plain-torch and --torch-compile.
+	if err := cmdPlan(ctx, []string{
+		"emit",
+		"--artifact", artDir,
+		"--out", filepath.Join(tmpDir, "conflict.pb"),
+		"--tree-commit", "commit1",
+		"--machine-kind", "gpu:nvidia l4",
+		"--plain-torch",
+		"--torch-compile",
+	}); err == nil || !strings.Contains(err.Error(), "mutually exclusive") {
+		t.Fatalf("expected mutually exclusive error, got %v", err)
+	}
+
+	speedPath := filepath.Join(tmpDir, "speed.pb")
+	if err := cmdPlan(ctx, []string{
+		"emit",
+		"--artifact", artDir,
+		"--out", speedPath,
+		"--tree-commit", "commit1",
+		"--machine-kind", "gpu:nvidia l4",
+		"--rows", "1",
+		"--goal", "speed",
+	}); err != nil {
+		t.Fatalf("emit speed plan: %v", err)
+	}
+	speedPlan, err := kernelplan.ReadPlan(speedPath)
+	if err != nil {
+		t.Fatalf("ReadPlan speed: %v", err)
+	}
+	speedHasTriton := false
+	for _, site := range speedPlan.GetSites() {
+		if site.GetBody() == "gpu_triton" {
+			speedHasTriton = true
+			break
+		}
+	}
+	if !speedHasTriton {
+		t.Fatalf("expected speed plan on L4 to select at least one gpu_triton body")
+	}
+
+	tcPath := filepath.Join(tmpDir, "torch-compile.pb")
+	if err := cmdPlan(ctx, []string{
+		"emit",
+		"--artifact", artDir,
+		"--out", tcPath,
+		"--tree-commit", "commit1",
+		"--machine-kind", "gpu:nvidia l4",
+		"--rows", "1",
+		"--torch-compile",
+	}); err != nil {
+		t.Fatalf("emit torch-compile plan: %v", err)
+	}
+	tcPlan, err := kernelplan.ReadPlan(tcPath)
+	if err != nil {
+		t.Fatalf("ReadPlan torch-compile: %v", err)
+	}
+
+	if tcPlan.GetGoal() != planpb.PlanGoal_PLAN_GOAL_SPEED {
+		t.Fatalf("goal = %v, want PLAN_GOAL_SPEED", tcPlan.GetGoal())
+	}
+	if tcPlan.GetPlanHash() == "" {
+		t.Fatal("expected non-empty plan_hash")
+	}
+	if tcPlan.GetPlanHash() == speedPlan.GetPlanHash() {
+		t.Fatalf("torch-compile plan_hash %q must differ from speed plan_hash", tcPlan.GetPlanHash())
+	}
+
+	plannedSites := 0
+	for _, site := range tcPlan.GetSites() {
+		if site.GetBody() == "" {
+			continue
+		}
+		plannedSites++
+		if site.GetBody() != "reference" {
+			t.Errorf("site %q body = %q, want \"reference\"", site.GetId(), site.GetBody())
+		}
+	}
+	if plannedSites != 3 {
+		t.Fatalf("plannedSites = %d, want 3", plannedSites)
+	}
+
+	if len(tcPlan.GetSegments()) == 0 {
+		t.Fatal("expected at least one segment")
+	}
+	for i, seg := range tcPlan.GetSegments() {
+		if seg.GetRun() != planpb.SegmentRun_SEGMENT_RUN_CAPTURED {
+			t.Errorf("segment %q run = %v, want SEGMENT_RUN_CAPTURED", seg.GetName(), seg.GetRun())
+		}
+		if seg.GetPackageKey() == "" {
+			t.Errorf("segment %q has empty package_key", seg.GetName())
+		}
+		if i < len(speedPlan.GetSegments()) && seg.GetPackageKey() == speedPlan.GetSegments()[i].GetPackageKey() {
+			t.Errorf("segment %q package_key %q must differ from speed package_key", seg.GetName(), seg.GetPackageKey())
+		}
+	}
+
+	// RequiredPackages must agree with every segment's recomputed PackageKey.
+	if _, err := kernelplan.RequiredPackages(tcPlan, tcPlan.GetSegments(), "gpu:nvidia l4"); err != nil {
+		t.Fatalf("RequiredPackages: %v", err)
+	}
+	// EnsurePlanIdentity must confirm PlanHash matches the rewritten plan.
+	gotHash := tcPlan.GetPlanHash()
+	tcPlan.PlanHash = ""
+	if err := kernelplan.EnsurePlanIdentity(tcPlan); err != nil {
+		t.Fatalf("EnsurePlanIdentity: %v", err)
+	}
+	if tcPlan.GetPlanHash() != gotHash {
+		t.Errorf("recomputed plan_hash = %q, want %q", tcPlan.GetPlanHash(), gotHash)
+	}
+}
