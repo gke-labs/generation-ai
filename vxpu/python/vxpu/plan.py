@@ -869,7 +869,7 @@ class Plan:
             raise ValueError(f"VXPU_GPU_EXPERTS_REQUEST_WEIGHT={weight}: a share, at most 1")
         self._set("gpu_experts_request_weight", weight, src, (),
                   "with gpu_experts_moves: the current request's own selections' share of an expert's score, the "
-                  "rest all the traffic's (0.25: the best of the offline simulator's, expert_sim.py)")
+                  "rest all the traffic's")
 
         # the GPU's bf16 copies of fp8 weights (prefill, and decode without Triton)
         on, src = env_flag("VXPU_BF16_WEIGHT_CACHE", True)

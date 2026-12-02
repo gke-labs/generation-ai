@@ -21,14 +21,8 @@
     "vxpu/dataflow.py",
     // 3 errors
     "vxpu/deepseek_v41.py",
-    // 6 errors
-    "vxpu/diagnostics.py",
-    // 12 errors
-    "vxpu/diagnostics_test.py",
     // 32 errors
     "vxpu/engine.py",
-    // 4 errors
-    "vxpu/expert_sim.py",
     // 4 errors
     "vxpu/expert_stats.py",
     // 1 error
@@ -67,7 +61,7 @@
     "vxpu/server.py",
     // 11 errors
     "vxpu/stepgraph.py",
-    // 9 errors
+    // 7 errors
     "vxpu/stepgraph_test.py",
     // 7 errors
     "vxpu/telemetry.py",
@@ -76,7 +70,7 @@
     // triton is optional and not installed in CPU-only presubmit
     "vxpu/kernels/**/_triton_kernel.py",
     "vxpu/kernels/read/gpu_triton.py",
-    // 42 errors
+    // 9 errors
     "vxpu/vectors_test.py"
   ],
   "pythonPlatform": "Linux",
