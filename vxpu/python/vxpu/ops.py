@@ -1631,7 +1631,7 @@ def _gqa_attention_reference(
         attn_mask=attn_mask,
         scale=scale,
         enable_gqa=q.shape[1] != k_cache.shape[1],
-    )
+    ).contiguous()
 
 
 @gqa_attention.register_fake

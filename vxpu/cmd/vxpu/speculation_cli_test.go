@@ -16,6 +16,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net"
 	"os"
@@ -36,6 +37,7 @@ import (
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/kernelplan"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/router"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/weightstore"
 )
 
 func TestCmdPlanEmit_SpeculationFlags(t *testing.T) {
@@ -349,7 +351,12 @@ model_dir = tiny_qwen3_moe.write(os.path.join(base, "target_model"), quant_metho
 export_artifact(model_dir, out_art, max_cache_len=64, step_tokens=4)
 `, td, targetArtDir)
 
-	// Start real vxpu-agent + vxpu-router, letting the agent supervise the real Python executor.
+	// Start fake modelstore + real vxpu-agent + vxpu-router, letting the agent
+	// supervise both the Python compiler and executor processes.
+	ts := fakeModelstoreServer(t)
+	t.Cleanup(ts.Close)
+	agentStore := weightstore.New(ts.URL)
+
 	procs := agent.DefaultProcesses()
 	execCfg := procs["executor"]
 	execCfg.Binary = pythonBin
@@ -361,8 +368,23 @@ export_artifact(model_dir, out_art, max_cache_len=64, step_tokens=4)
 	)
 	procs["executor"] = execCfg
 
-	agentAddr, stopAgent := startRealAgentServer(t, "", pythonBin, nil, procs, "test-commit")
+	compCfg := procs["compiler"]
+	compCfg.Binary = pythonBin
+	compCfg.Env = append(compCfg.Env, "PYTHONPATH="+pythonDir)
+	if venvBin := filepath.Dir(pythonBin); venvBin != "" {
+		compCfg.Env = append(compCfg.Env, "PATH="+venvBin+":"+os.Getenv("PATH"))
+	}
+	procs["compiler"] = compCfg
+
+	agentAddr, stopAgent := startRealAgentServer(t, "", pythonBin, agentStore, procs, "test-commit")
 	t.Cleanup(stopAgent)
+
+	agentConn, err := grpc.NewClient(agentAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("dial agent: %v", err)
+	}
+	t.Cleanup(func() { _ = agentConn.Close() })
+	agentClient := pb.NewAgentClient(agentConn)
 
 	routerSrv := router.NewServer(nil, "", "", "")
 	routerSrv.UseLocalAgent(agentAddr)
@@ -469,11 +491,14 @@ draft_model = tiny_qwen3_moe.write_draft(
 export_artifact(draft_model, draft_art, max_cache_len=64)
 `, td, draftArtDir, strings.Join(tokStrings, ","))
 
-	// Step 4: Emit separate-draft plan via `vxpu plan emit --draft-artifact`, load via vxpu-router, verify tokens and stats.
+	// Step 4: Emit separate-draft --goal=speed plan via `vxpu plan emit`, build
+	// both target verify.pt2 and draft decode.pt2 packages, load via vxpu-router,
+	// and verify compiled/captured execution and exact greedy tokens.
 	specPlanPath := filepath.Join(td, "spec.pb")
 	if err := cmdPlanEmit(ctx, []string{
 		"--artifact", targetArtDir,
 		"--draft-artifact", draftArtDir,
+		"--goal", "speed",
 		"--machine-kind", machineKind,
 		"--tree-commit", "test-commit",
 		"--out", specPlanPath,
@@ -487,6 +512,75 @@ export_artifact(draft_model, draft_art, max_cache_len=64)
 	if specPlan.GetSpeculation().GetDraftArtifact() != draftArtDir || specPlan.GetSpeculation().GetDepth() != 3 {
 		t.Fatalf("spec plan = %+v, want depth=3 draft=%q", specPlan.GetSpeculation(), draftArtDir)
 	}
+	wantRun := planpb.SegmentRun_SEGMENT_RUN_PACKAGE
+	if device == "cuda" {
+		wantRun = planpb.SegmentRun_SEGMENT_RUN_CAPTURED
+	}
+	if len(specPlan.GetSegments()) == 0 {
+		t.Fatalf("speculative --goal=speed plan emitted 0 verify segments")
+	}
+	for _, seg := range specPlan.GetSegments() {
+		if !seg.GetHost() && (seg.GetRun() != wantRun || seg.GetPackageKey() == "") {
+			t.Fatalf("verify segment %q = (run=%v, key=%q), want (run=%v, non-empty key)",
+				seg.GetName(), seg.GetRun(), seg.GetPackageKey(), wantRun)
+		}
+	}
+	if device == "cuda" {
+		var sawTriton bool
+		for _, site := range specPlan.GetSites() {
+			if site.GetBody() == "gpu_triton" {
+				sawTriton = true
+				break
+			}
+		}
+		if !sawTriton {
+			t.Fatalf("speculative CUDA --goal=speed plan selected no gpu_triton sites: %+v", specPlan.GetSites())
+		}
+	}
+	draftPlan := specPlan.GetSpeculation().GetDraftPlan()
+	if draftPlan == nil || len(draftPlan.GetSegments()) == 0 {
+		t.Fatalf("speculative --goal=speed plan emitted empty draft_plan: %+v", draftPlan)
+	}
+	for _, seg := range draftPlan.GetSegments() {
+		if !seg.GetHost() && (seg.GetRun() != wantRun || seg.GetPackageKey() == "") {
+			t.Fatalf("draft segment %q = (run=%v, key=%q), want (run=%v, non-empty key)",
+				seg.GetName(), seg.GetRun(), seg.GetPackageKey(), wantRun)
+		}
+	}
+
+	readModelName := func(raw []byte) string {
+		var m struct {
+			Source struct {
+				Repo string `json:"repo"`
+			} `json:"source"`
+			Model string `json:"model"`
+		}
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatalf("unmarshal manifest: %v", err)
+		}
+		if m.Source.Repo != "" {
+			return m.Source.Repo
+		}
+		return m.Model
+	}
+	targetModel := readModelName(manifestBytes)
+	draftModel := specPlan.GetSpeculation().GetDraftModel()
+	targetArtRef := fakePutArtifact(t, ts.URL, weightstore.ArtifactRepository(targetModel), "spec-tag", targetArtDir)
+	draftArtRef := fakePutArtifact(t, ts.URL, weightstore.ArtifactRepository(draftModel), "spec-tag", draftArtDir)
+	if err := cmdPlanPackages(ctx, []string{
+		"--plan", specPlanPath,
+		"--artifact", targetArtRef,
+		"--model", targetModel,
+		"--draft-artifact", draftArtRef,
+		"--draft-model", draftModel,
+		"--machine-kind", machineKind,
+		"--modelstore", ts.URL,
+		"--build",
+		"--agent", agentAddr,
+	}); err != nil {
+		t.Fatalf("cmdPlanPackages(spec --build): %v", err)
+	}
+
 	if _, err := routerClient.LoadModel(ctx, &pb.LoadModelRequest{
 		ManifestJson: string(manifestBytes),
 		BindingJson:  string(bindingBytes),
@@ -514,6 +608,21 @@ export_artifact(draft_model, draft_art, max_cache_len=64)
 	if err != nil {
 		t.Fatalf("VerifySpeculativeRun(spec): %v", err)
 	}
+	if len(specRec.GetSegments()) == 0 {
+		t.Fatalf("speculative run record has 0 measured segments, expected compiled verify segments")
+	}
+	if procResp, err := agentClient.GetProcess(ctx, &pb.GetProcessRequest{Id: "executor"}); err == nil {
+		execLog := procResp.GetStatus().GetOutput()
+		if !strings.Contains(execLog, "verify graph follows plan:") {
+			t.Errorf("executor log missing 'verify graph follows plan:'\nlog:\n%s", execLog)
+		}
+		if !strings.Contains(execLog, "decode graph follows plan:") {
+			t.Errorf("executor log missing draft 'decode graph follows plan:'\nlog:\n%s", execLog)
+		}
+		if !strings.Contains(execLog, "(plan_file)") {
+			t.Errorf("executor log missing active plan_table from plan_file\nlog:\n%s", execLog)
+		}
+	}
 	toksPerStep := specMetrics.TokensAStreamAStep
 	acceptedPerStep := specMetrics.AcceptedDraftsAStep
 	if toksPerStep <= 1.0 {
@@ -526,14 +635,15 @@ export_artifact(draft_model, draft_art, max_cache_len=64)
 		t.Fatalf("drafted_by_position = %v, want 3 entries", specRec.GetStats().GetDraftedByPosition())
 	}
 
-	// Step 5: Closed-loop `vxpu plan emit --run-record` chooses depth from the
-	// measured run record, then loads that chosen plan through vxpu-router and
-	// verifies identical greedy tokens.
+	// Step 5: Closed-loop `vxpu plan emit --run-record --goal speed` chooses depth from
+	// the measured run record, reuses the compiled verify + draft packages, and
+	// verifies identical greedy tokens through vxpu-router.
 	chosenPlanPath := filepath.Join(td, "chosen.pb")
 	if err := cmdPlanEmit(ctx, []string{
 		"--artifact", targetArtDir,
 		"--draft-artifact", draftArtDir,
 		"--run-record", runRecordPath,
+		"--goal", "speed",
 		"--machine-kind", machineKind,
 		"--tree-commit", "test-commit",
 		"--out", chosenPlanPath,
@@ -568,6 +678,7 @@ export_artifact(draft_model, draft_art, max_cache_len=64)
 			"--artifact", targetArtDir,
 			"--draft-artifact", draftArtDir,
 			"--run-record", calRecPath,
+			"--goal", "speed",
 			"--machine-kind", machineKind,
 			"--tree-commit", "test-commit",
 			"--out", calPlanPath,

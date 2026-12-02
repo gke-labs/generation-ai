@@ -38,6 +38,7 @@ from typing import Any
 
 import torch
 
+from . import plan_pb2
 from .plan import require_model_source
 from .speculation import DrafterSpec, ProgramCallable
 
@@ -504,9 +505,10 @@ class DeepSeekDrafterAdapter:
         device: str,
         *,
         cas_dir: str | None = None,
+        draft_plan: plan_pb2.PlanFile | None = None,
     ) -> None:
         """Returns None because DeepSeek-V4.1 uses its embedded draft.pt2 program."""
-        del spec, device, cas_dir
+        del spec, device, cas_dir, draft_plan
         return None
 
     def draft_tokens(

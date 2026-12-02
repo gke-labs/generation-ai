@@ -33,7 +33,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from . import ops, speculation
+from . import ops, plan_pb2, speculation
 from .rehydrate import repack_int4
 from .speculation import DrafterSpec, DraftRuntime, ProgramCallable, SeparateModelDrafter
 
@@ -964,9 +964,15 @@ class Qwen3MoeDrafterAdapter:
         device: str,
         *,
         cas_dir: str | None = None,
+        draft_plan: plan_pb2.PlanFile | None = None,
     ) -> DraftRuntime | None:
         """Loads the separate draft-model runtime for spec.draft_artifact."""
-        return SeparateModelDrafter(spec.draft_artifact, device=device, cas_dir=cas_dir)
+        return SeparateModelDrafter(
+            spec.draft_artifact,
+            device=device,
+            cas_dir=cas_dir,
+            plan=draft_plan,
+        )
 
     def draft_tokens(
         self,

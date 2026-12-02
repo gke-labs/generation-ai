@@ -49,6 +49,7 @@ def compile_packages(
     software_version: str,
     device: str = "cpu",
     parallel_builds: int | None = None,
+    program_name: str = "decode.pt2",
 ) -> tuple[list[CompiledPackage], list[plan_pb2.CompileFailure]]:
     """Compiles the named packages from artifact_dir into out_dir.
 
@@ -80,7 +81,9 @@ def compile_packages(
     out_dir = os.path.abspath(out_dir)
     os.makedirs(out_dir, exist_ok=True)
 
-    gm = engine.load_dense_decode_artifact(artifact_dir, plan, device=device)
+    gm = engine.load_dense_decode_artifact(
+        artifact_dir, plan, device=device, program_name=program_name
+    )
     split, host = segments.decode_segments(gm, plan, device=device)
     available_segments = dict(segments.segments_of(split))
 
@@ -250,6 +253,7 @@ def compile_bodies(
     machine_kind: str,
     software_version: str,
     device: str = "cpu",
+    program_name: str = "decode.pt2",
 ) -> list[plan_pb2.BodyCompileOutcome]:
     """Compiles each requested operator body in isolation on device.
 
@@ -262,7 +266,9 @@ def compile_bodies(
         targets, machine_kind, software_version
     )
 
-    gm = engine.load_dense_decode_artifact(artifact_dir, plan, device=device)
+    gm = engine.load_dense_decode_artifact(
+        artifact_dir, plan, device=device, program_name=program_name
+    )
     rehydrate.strip_asserts(gm)
     lower.key_cache_dir()
 

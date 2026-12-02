@@ -2771,6 +2771,27 @@ func fakeModelstoreServer(t *testing.T) *httptest.Server {
 				} else {
 					_, _ = w.Write(data)
 				}
+			} else if repo, rest, ok := strings.Cut(strings.TrimPrefix(key, "/"), "/resolve/"); ok {
+				if tag, fname, ok := strings.Cut(rest, "/"); ok {
+					if raw, ok := manifests[repo+":"+tag]; ok {
+						var m weightstore.Manifest
+						if err := json.Unmarshal(raw, &m); err == nil {
+							for _, l := range m.Layers {
+								if l.Annotations["org.opencontainers.image.title"] == fname {
+									if data, ok := blobs[l.Digest]; ok {
+										if r.Method == http.MethodHead {
+											w.WriteHeader(http.StatusOK)
+										} else {
+											_, _ = w.Write(data)
+										}
+										return
+									}
+								}
+							}
+						}
+					}
+				}
+				http.NotFound(w, r)
 			} else {
 				http.NotFound(w, r)
 			}
@@ -2828,7 +2849,7 @@ func fakeModelstoreServer(t *testing.T) *httptest.Server {
 func fakePutArtifact(t *testing.T, storeURL, repo, tag, artDir string) string {
 	t.Helper()
 	var layers []weightstore.Layer
-	for _, name := range []string{"manifest.json", "binding.json", "decode.pt2"} {
+	for _, name := range []string{"manifest.json", "binding.json", "decode.pt2", "verify.pt2"} {
 		data, err := os.ReadFile(filepath.Join(artDir, name))
 		if err != nil {
 			if os.IsNotExist(err) && name != "decode.pt2" {
