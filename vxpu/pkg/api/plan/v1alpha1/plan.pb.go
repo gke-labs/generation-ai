@@ -1355,6 +1355,16 @@ type SpeculationPlan struct {
 	// embed an in-model drafter. Leaving DraftArtifact empty instructs the
 	// executor to use the target artifact's embedded drafter.
 	DraftArtifact string `protobuf:"bytes,3,opt,name=draft_artifact,json=draftArtifact,proto3" json:"draft_artifact,omitempty"`
+	// DraftPlan is the physical execution plan emitted for the separate draft
+	// artifact named by DraftArtifact. When set, the executor applies DraftPlan
+	// when loading the draft model, including compiled segments and CUDA graph
+	// capture. Leaving DraftPlan unset runs the draft model without a plan.
+	DraftPlan *PlanFile `protobuf:"bytes,4,opt,name=draft_plan,json=draftPlan,proto3" json:"draft_plan,omitempty"`
+	// DraftModel names the model repository identifier of the separate draft
+	// artifact (derived from the draft manifest's source.repo or model field).
+	// The router uses DraftModel to stage DraftPlan's compiled packages from
+	// modelstore.
+	DraftModel    string `protobuf:"bytes,5,opt,name=draft_model,json=draftModel,proto3" json:"draft_model,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1410,6 +1420,20 @@ func (x *SpeculationPlan) GetDraftArtifact() string {
 	return ""
 }
 
+func (x *SpeculationPlan) GetDraftPlan() *PlanFile {
+	if x != nil {
+		return x.DraftPlan
+	}
+	return nil
+}
+
+func (x *SpeculationPlan) GetDraftModel() string {
+	if x != nil {
+		return x.DraftModel
+	}
+	return ""
+}
+
 // PlanFile is the physical execution plan emitted for an artifact, and the
 // record of a run when its measurement fields are filled in. In database terms,
 // an unexecuted plan is the EXPLAIN output: what the planner decided to do.
@@ -1430,6 +1454,8 @@ type PlanFile struct {
 	// the package's name.
 	Knobs *Knobs `protobuf:"bytes,5,opt,name=knobs,proto3" json:"knobs,omitempty"`
 	// Segments of the model's partitioned execution graph, filled by plan emit.
+	// When speculation is active, segments describe verify.pt2; otherwise they
+	// describe decode.pt2.
 	// The executor finds a host segment's call site through this list.
 	Segments []*Segment `protobuf:"bytes,6,rep,name=segments,proto3" json:"segments,omitempty"`
 	// Goal records the planning goal this plan was produced for.
@@ -3998,11 +4024,15 @@ const file_proto_plan_v1alpha1_plan_proto_rawDesc = "" +
 	"\vbody_reason\x18\n" +
 	" \x01(\tH\x00R\n" +
 	"bodyReason\x88\x01\x01B\x0e\n" +
-	"\f_body_reason\"\x8d\x01\n" +
+	"\f_body_reason\"\xeb\x01\n" +
 	"\x0fSpeculationPlan\x12=\n" +
 	"\x06policy\x18\x01 \x01(\x0e2%.vxpu.plan.v1alpha1.SpeculationPolicyR\x06policy\x12\x14\n" +
 	"\x05depth\x18\x02 \x01(\x05R\x05depth\x12%\n" +
-	"\x0edraft_artifact\x18\x03 \x01(\tR\rdraftArtifact\"\xc0\x03\n" +
+	"\x0edraft_artifact\x18\x03 \x01(\tR\rdraftArtifact\x12;\n" +
+	"\n" +
+	"draft_plan\x18\x04 \x01(\v2\x1c.vxpu.plan.v1alpha1.PlanFileR\tdraftPlan\x12\x1f\n" +
+	"\vdraft_model\x18\x05 \x01(\tR\n" +
+	"draftModel\"\xc0\x03\n" +
 	"\bPlanFile\x12!\n" +
 	"\fartifact_md5\x18\x01 \x01(\tR\vartifactMd5\x12\x1f\n" +
 	"\vtree_commit\x18\x02 \x01(\tR\n" +
@@ -4345,51 +4375,52 @@ var file_proto_plan_v1alpha1_plan_proto_depIdxs = []int32{
 	9,  // 5: vxpu.plan.v1alpha1.PlanSite.stats:type_name -> vxpu.plan.v1alpha1.SiteExecutionStats
 	10, // 6: vxpu.plan.v1alpha1.PlanSite.executed_bodies:type_name -> vxpu.plan.v1alpha1.ExecutedBody
 	2,  // 7: vxpu.plan.v1alpha1.SpeculationPlan.policy:type_name -> vxpu.plan.v1alpha1.SpeculationPolicy
-	11, // 8: vxpu.plan.v1alpha1.PlanFile.sites:type_name -> vxpu.plan.v1alpha1.PlanSite
-	14, // 9: vxpu.plan.v1alpha1.PlanFile.stats:type_name -> vxpu.plan.v1alpha1.PlanExecutionStats
-	8,  // 10: vxpu.plan.v1alpha1.PlanFile.knobs:type_name -> vxpu.plan.v1alpha1.Knobs
-	29, // 11: vxpu.plan.v1alpha1.PlanFile.segments:type_name -> vxpu.plan.v1alpha1.Segment
-	1,  // 12: vxpu.plan.v1alpha1.PlanFile.goal:type_name -> vxpu.plan.v1alpha1.PlanGoal
-	12, // 13: vxpu.plan.v1alpha1.PlanFile.speculation:type_name -> vxpu.plan.v1alpha1.SpeculationPlan
-	8,  // 14: vxpu.plan.v1alpha1.PlanExecutionStats.knobs:type_name -> vxpu.plan.v1alpha1.Knobs
-	36, // 15: vxpu.plan.v1alpha1.PlanExecutionStats.checks:type_name -> vxpu.plan.v1alpha1.PlanExecutionStats.ChecksEntry
-	37, // 16: vxpu.plan.v1alpha1.PlanExecutionStats.per_class_device_times:type_name -> vxpu.plan.v1alpha1.PlanExecutionStats.PerClassDeviceTimesEntry
-	15, // 17: vxpu.plan.v1alpha1.GoldenFile.prompts:type_name -> vxpu.plan.v1alpha1.GoldenPrompt
-	17, // 18: vxpu.plan.v1alpha1.SiteRecord.bytes:type_name -> vxpu.plan.v1alpha1.SiteBytes
-	0,  // 19: vxpu.plan.v1alpha1.KernelBody.kind:type_name -> vxpu.plan.v1alpha1.SiteKind
-	19, // 20: vxpu.plan.v1alpha1.KernelBody.condition:type_name -> vxpu.plan.v1alpha1.KernelCondition
-	20, // 21: vxpu.plan.v1alpha1.KernelCatalog.bodies:type_name -> vxpu.plan.v1alpha1.KernelBody
-	8,  // 22: vxpu.plan.v1alpha1.KernelRecord.knobs:type_name -> vxpu.plan.v1alpha1.Knobs
-	18, // 23: vxpu.plan.v1alpha1.KernelRecord.sites:type_name -> vxpu.plan.v1alpha1.SiteRecord
-	23, // 24: vxpu.plan.v1alpha1.CompileFailure.package:type_name -> vxpu.plan.v1alpha1.Package
-	23, // 25: vxpu.plan.v1alpha1.PackageReport.required:type_name -> vxpu.plan.v1alpha1.Package
-	23, // 26: vxpu.plan.v1alpha1.PackageReport.present:type_name -> vxpu.plan.v1alpha1.Package
-	23, // 27: vxpu.plan.v1alpha1.PackageReport.missing:type_name -> vxpu.plan.v1alpha1.Package
-	24, // 28: vxpu.plan.v1alpha1.PackageReport.failed:type_name -> vxpu.plan.v1alpha1.CompileFailure
-	25, // 29: vxpu.plan.v1alpha1.PackageReport.body_outcomes:type_name -> vxpu.plan.v1alpha1.BodyCompileOutcome
-	11, // 30: vxpu.plan.v1alpha1.CallSite.plan_site:type_name -> vxpu.plan.v1alpha1.PlanSite
-	9,  // 31: vxpu.plan.v1alpha1.CallSite.stats:type_name -> vxpu.plan.v1alpha1.SiteExecutionStats
-	10, // 32: vxpu.plan.v1alpha1.CallSite.executed_bodies:type_name -> vxpu.plan.v1alpha1.ExecutedBody
-	4,  // 33: vxpu.plan.v1alpha1.Value.kind:type_name -> vxpu.plan.v1alpha1.ValueKind
-	27, // 34: vxpu.plan.v1alpha1.Segment.call_sites:type_name -> vxpu.plan.v1alpha1.CallSite
-	3,  // 35: vxpu.plan.v1alpha1.Segment.run:type_name -> vxpu.plan.v1alpha1.SegmentRun
-	28, // 36: vxpu.plan.v1alpha1.Segment.reads:type_name -> vxpu.plan.v1alpha1.Value
-	28, // 37: vxpu.plan.v1alpha1.Segment.writes:type_name -> vxpu.plan.v1alpha1.Value
-	29, // 38: vxpu.plan.v1alpha1.ModelTree.segments:type_name -> vxpu.plan.v1alpha1.Segment
-	30, // 39: vxpu.plan.v1alpha1.ModelTree.knobs:type_name -> vxpu.plan.v1alpha1.PlanKnob
-	11, // 40: vxpu.plan.v1alpha1.ModelTree.unmatched_plan_sites:type_name -> vxpu.plan.v1alpha1.PlanSite
-	14, // 41: vxpu.plan.v1alpha1.ModelTree.stats:type_name -> vxpu.plan.v1alpha1.PlanExecutionStats
-	11, // 42: vxpu.plan.v1alpha1.ModelTree.unmatched_measurements:type_name -> vxpu.plan.v1alpha1.PlanSite
-	31, // 43: vxpu.plan.v1alpha1.ModelTree.slowest_call_sites:type_name -> vxpu.plan.v1alpha1.SlowestCallSite
-	1,  // 44: vxpu.plan.v1alpha1.ModelTree.goal:type_name -> vxpu.plan.v1alpha1.PlanGoal
-	33, // 45: vxpu.plan.v1alpha1.PlanEquivalenceReport.prompts:type_name -> vxpu.plan.v1alpha1.PromptEquivalence
-	34, // 46: vxpu.plan.v1alpha1.PlanEquivalenceReport.timing:type_name -> vxpu.plan.v1alpha1.EquivalenceTiming
-	38, // 47: vxpu.plan.v1alpha1.compiled_in:extendee -> google.protobuf.FieldOptions
-	48, // [48:48] is the sub-list for method output_type
-	48, // [48:48] is the sub-list for method input_type
-	48, // [48:48] is the sub-list for extension type_name
-	47, // [47:48] is the sub-list for extension extendee
-	0,  // [0:47] is the sub-list for field type_name
+	13, // 8: vxpu.plan.v1alpha1.SpeculationPlan.draft_plan:type_name -> vxpu.plan.v1alpha1.PlanFile
+	11, // 9: vxpu.plan.v1alpha1.PlanFile.sites:type_name -> vxpu.plan.v1alpha1.PlanSite
+	14, // 10: vxpu.plan.v1alpha1.PlanFile.stats:type_name -> vxpu.plan.v1alpha1.PlanExecutionStats
+	8,  // 11: vxpu.plan.v1alpha1.PlanFile.knobs:type_name -> vxpu.plan.v1alpha1.Knobs
+	29, // 12: vxpu.plan.v1alpha1.PlanFile.segments:type_name -> vxpu.plan.v1alpha1.Segment
+	1,  // 13: vxpu.plan.v1alpha1.PlanFile.goal:type_name -> vxpu.plan.v1alpha1.PlanGoal
+	12, // 14: vxpu.plan.v1alpha1.PlanFile.speculation:type_name -> vxpu.plan.v1alpha1.SpeculationPlan
+	8,  // 15: vxpu.plan.v1alpha1.PlanExecutionStats.knobs:type_name -> vxpu.plan.v1alpha1.Knobs
+	36, // 16: vxpu.plan.v1alpha1.PlanExecutionStats.checks:type_name -> vxpu.plan.v1alpha1.PlanExecutionStats.ChecksEntry
+	37, // 17: vxpu.plan.v1alpha1.PlanExecutionStats.per_class_device_times:type_name -> vxpu.plan.v1alpha1.PlanExecutionStats.PerClassDeviceTimesEntry
+	15, // 18: vxpu.plan.v1alpha1.GoldenFile.prompts:type_name -> vxpu.plan.v1alpha1.GoldenPrompt
+	17, // 19: vxpu.plan.v1alpha1.SiteRecord.bytes:type_name -> vxpu.plan.v1alpha1.SiteBytes
+	0,  // 20: vxpu.plan.v1alpha1.KernelBody.kind:type_name -> vxpu.plan.v1alpha1.SiteKind
+	19, // 21: vxpu.plan.v1alpha1.KernelBody.condition:type_name -> vxpu.plan.v1alpha1.KernelCondition
+	20, // 22: vxpu.plan.v1alpha1.KernelCatalog.bodies:type_name -> vxpu.plan.v1alpha1.KernelBody
+	8,  // 23: vxpu.plan.v1alpha1.KernelRecord.knobs:type_name -> vxpu.plan.v1alpha1.Knobs
+	18, // 24: vxpu.plan.v1alpha1.KernelRecord.sites:type_name -> vxpu.plan.v1alpha1.SiteRecord
+	23, // 25: vxpu.plan.v1alpha1.CompileFailure.package:type_name -> vxpu.plan.v1alpha1.Package
+	23, // 26: vxpu.plan.v1alpha1.PackageReport.required:type_name -> vxpu.plan.v1alpha1.Package
+	23, // 27: vxpu.plan.v1alpha1.PackageReport.present:type_name -> vxpu.plan.v1alpha1.Package
+	23, // 28: vxpu.plan.v1alpha1.PackageReport.missing:type_name -> vxpu.plan.v1alpha1.Package
+	24, // 29: vxpu.plan.v1alpha1.PackageReport.failed:type_name -> vxpu.plan.v1alpha1.CompileFailure
+	25, // 30: vxpu.plan.v1alpha1.PackageReport.body_outcomes:type_name -> vxpu.plan.v1alpha1.BodyCompileOutcome
+	11, // 31: vxpu.plan.v1alpha1.CallSite.plan_site:type_name -> vxpu.plan.v1alpha1.PlanSite
+	9,  // 32: vxpu.plan.v1alpha1.CallSite.stats:type_name -> vxpu.plan.v1alpha1.SiteExecutionStats
+	10, // 33: vxpu.plan.v1alpha1.CallSite.executed_bodies:type_name -> vxpu.plan.v1alpha1.ExecutedBody
+	4,  // 34: vxpu.plan.v1alpha1.Value.kind:type_name -> vxpu.plan.v1alpha1.ValueKind
+	27, // 35: vxpu.plan.v1alpha1.Segment.call_sites:type_name -> vxpu.plan.v1alpha1.CallSite
+	3,  // 36: vxpu.plan.v1alpha1.Segment.run:type_name -> vxpu.plan.v1alpha1.SegmentRun
+	28, // 37: vxpu.plan.v1alpha1.Segment.reads:type_name -> vxpu.plan.v1alpha1.Value
+	28, // 38: vxpu.plan.v1alpha1.Segment.writes:type_name -> vxpu.plan.v1alpha1.Value
+	29, // 39: vxpu.plan.v1alpha1.ModelTree.segments:type_name -> vxpu.plan.v1alpha1.Segment
+	30, // 40: vxpu.plan.v1alpha1.ModelTree.knobs:type_name -> vxpu.plan.v1alpha1.PlanKnob
+	11, // 41: vxpu.plan.v1alpha1.ModelTree.unmatched_plan_sites:type_name -> vxpu.plan.v1alpha1.PlanSite
+	14, // 42: vxpu.plan.v1alpha1.ModelTree.stats:type_name -> vxpu.plan.v1alpha1.PlanExecutionStats
+	11, // 43: vxpu.plan.v1alpha1.ModelTree.unmatched_measurements:type_name -> vxpu.plan.v1alpha1.PlanSite
+	31, // 44: vxpu.plan.v1alpha1.ModelTree.slowest_call_sites:type_name -> vxpu.plan.v1alpha1.SlowestCallSite
+	1,  // 45: vxpu.plan.v1alpha1.ModelTree.goal:type_name -> vxpu.plan.v1alpha1.PlanGoal
+	33, // 46: vxpu.plan.v1alpha1.PlanEquivalenceReport.prompts:type_name -> vxpu.plan.v1alpha1.PromptEquivalence
+	34, // 47: vxpu.plan.v1alpha1.PlanEquivalenceReport.timing:type_name -> vxpu.plan.v1alpha1.EquivalenceTiming
+	38, // 48: vxpu.plan.v1alpha1.compiled_in:extendee -> google.protobuf.FieldOptions
+	49, // [49:49] is the sub-list for method output_type
+	49, // [49:49] is the sub-list for method input_type
+	49, // [49:49] is the sub-list for extension type_name
+	48, // [48:49] is the sub-list for extension extendee
+	0,  // [0:48] is the sub-list for field type_name
 }
 
 func init() { file_proto_plan_v1alpha1_plan_proto_init() }
