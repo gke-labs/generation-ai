@@ -348,6 +348,7 @@
         "cuda"
       ],
       "numerics": "bit-identical",
+      "lowerable": true,
       "kind": "SITE_KIND_DENSE_GEMV"
     },
     {
@@ -371,6 +372,7 @@
         "cuda"
       ],
       "numerics": "bit-identical",
+      "lowerable": true,
       "kind": "SITE_KIND_EXPERT_OP"
     },
     {
@@ -394,6 +396,7 @@
         "cuda"
       ],
       "numerics": "bit-identical",
+      "lowerable": true,
       "kind": "SITE_KIND_EXPERT_OP"
     },
     {
@@ -414,6 +417,7 @@
         "cuda"
       ],
       "numerics": "bit-identical",
+      "lowerable": true,
       "kind": "SITE_KIND_ATTENTION"
     },
     {
@@ -434,6 +438,7 @@
         "cuda"
       ],
       "numerics": "bit-identical",
+      "lowerable": true,
       "kind": "SITE_KIND_ATTENTION"
     },
     {
@@ -457,6 +462,7 @@
         "cuda"
       ],
       "numerics": "bit-identical",
+      "lowerable": true,
       "kind": "SITE_KIND_EXPERT_OP"
     },
     {
@@ -480,6 +486,7 @@
         "cuda"
       ],
       "numerics": "bit-identical",
+      "lowerable": true,
       "kind": "SITE_KIND_ATTENTION"
     },
     {

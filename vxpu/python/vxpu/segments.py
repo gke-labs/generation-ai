@@ -37,6 +37,7 @@ rather than re-pointing the graph.
 """
 
 
+from collections import Counter
 import os
 from typing import Any
 
@@ -49,17 +50,44 @@ from . import lower, plan_pb2, rehydrate, segment_runner
 
 
 def decode_segments(gm: torch.fx.GraphModule, plan, device="cpu"):
-    """Splits a decode module at host ops with lowering applied for package compilation."""
+    """Splits a decode module at host ops with lowering applied for package compilation.
+
+    Splitting runs before lowering so each dense segment keeps the exact same
+    positional input order as apply_plan's unlowered split, even when a lowered
+    op body reads its inputs in a different order than the original custom op.
+    """
     rehydrate.strip_asserts(gm)
     if str(device).startswith("cuda"):
         import torch._inductor.config as inductor_config
         inductor_config.prologue_fusion = True
-    report = lower.lower(gm, plan)
-    msg = lower.describe(report)
+    split, host = split_at_host_ops(gm)
+    host_set = set(host)
+    for node in split.graph.nodes:
+        if node.op != "call_module" or str(node.target) in host_set:
+            continue
+        sub = getattr(split, str(node.target))
+        placeholders = [n for n in sub.graph.nodes if n.op == "placeholder"]
+        for ph, arg in zip(placeholders, node.args):
+            if "val" not in ph.meta and isinstance(arg, torch.fx.Node) and arg.op == "get_attr":
+                obj: Any = split
+                for part in str(arg.target).split("."):
+                    obj = getattr(obj, part)
+                ph.meta["val"] = obj
+
+    combined: dict[str, dict[str, Any]] = {}
+    for name, sub in segments_of(split):
+        if name in host_set:
+            continue
+        report = lower.lower(sub, plan)
+        for op, counts in report.items():
+            entry = combined.setdefault(op, {"lowered": Counter(), "kept": Counter()})
+            entry["lowered"].update(counts.get("lowered", {}))
+            entry["kept"].update(counts.get("kept", {}))
+        rehydrate.strip_asserts(sub)
+    msg = lower.describe(combined)
     print(f"[vxpu] {msg}", flush=True)
     plan.note(msg)
-    rehydrate.strip_asserts(gm)
-    return split_at_host_ops(gm)
+    return split, host
 
 
 
