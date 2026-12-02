@@ -15,6 +15,8 @@
 package kernelplan
 
 import (
+	"archive/zip"
+	"bytes"
 	"math"
 	"os"
 	"path/filepath"
@@ -447,6 +449,159 @@ func TestPlanArtifact_Speculation(t *testing.T) {
 			FixedDepth:    &d5,
 		})); err == nil || !strings.Contains(err.Error(), "exceeds artifact max depth") {
 			t.Fatalf("PlanArtifact(fixed=5) = %v, want max depth error", err)
+		}
+	})
+
+	t.Run("speed plan populates verify segments, draft plan, and distinct verify package keys", func(t *testing.T) {
+		buildPT2 := func(modelJSON string) []byte {
+			t.Helper()
+			var buf bytes.Buffer
+			zw := zip.NewWriter(&buf)
+			for name, body := range map[string]string{
+				"decode/archive_format":    "pt2",
+				"decode/archive_version":   "0",
+				"decode/models/model.json": modelJSON,
+			} {
+				w, err := zw.Create(name)
+				if err != nil {
+					t.Fatalf("create %s: %v", name, err)
+				}
+				if _, err := w.Write([]byte(body)); err != nil {
+					t.Fatalf("write %s: %v", name, err)
+				}
+			}
+			if err := zw.Close(); err != nil {
+				t.Fatalf("close zip: %v", err)
+			}
+			return buf.Bytes()
+		}
+
+		verifyPT2 := buildPT2(`{
+			"schema_version": {"major": 8, "minor": 20},
+			"graph_module": {
+				"signature": {
+					"input_specs": [
+						{"user_input": {"arg": {"as_tensor": {"name": "x_lin"}}}},
+						{"user_input": {"arg": {"as_tensor": {"name": "sc_lin"}}}}
+					],
+					"output_specs": [{"user_output": {"arg": {"as_tensor": {"name": "int4_0"}}}}]
+				},
+				"graph": {
+					"tensor_values": {
+						"x_lin": {"sizes": [{"as_int": 1}, {"as_int": 4}, {"as_int": 2048}]},
+						"sc_lin": {"sizes": [{"as_int": 16}, {"as_int": 2048}]}
+					},
+					"nodes": [
+						{
+							"name": "int4_0",
+							"target": "torch.ops.vxpu.int4_linear.default",
+							"inputs": [
+								{"name": "x", "arg": {"as_tensor": {"name": "x_lin"}}},
+								{"name": "scales", "arg": {"as_tensor": {"name": "sc_lin"}}}
+							],
+							"outputs": [{"as_tensor": {"name": "int4_0"}}]
+						}
+					]
+				}
+			}
+		}`)
+		draftPT2 := buildPT2(`{
+			"schema_version": {"major": 8, "minor": 20},
+			"graph_module": {
+				"signature": {
+					"input_specs": [{"user_input": {"arg": {"as_tensor": {"name": "input_ids"}}}}],
+					"output_specs": [{"user_output": {"arg": {"as_tensor": {"name": "add_0"}}}}]
+				},
+				"graph": {
+					"nodes": [
+						{
+							"name": "add_0",
+							"target": "aten.add.Tensor",
+							"inputs": [{"name": "self", "arg": {"as_tensor": {"name": "input_ids"}}}],
+							"outputs": [{"as_tensor": {"name": "add_0"}}]
+						}
+					]
+				}
+			}
+		}`)
+
+		draftSpeedDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(draftSpeedDir, "manifest.json"),
+			[]byte(`{"source":{"repo":"Qwen/Qwen3-0.6B"},"config":{"model_type":"qwen3","vocab_size":256},"tensors":{"w":{"dtype":"BF16","shape":[16,16],"length":512}}}`), 0o644); err != nil {
+			t.Fatalf("write draft manifest: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(draftSpeedDir, "binding.json"),
+			[]byte(`{"model_type":"qwen3","max_cache_len":128}`), 0o644); err != nil {
+			t.Fatalf("write draft binding: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(draftSpeedDir, "decode.pt2"), draftPT2, 0o644); err != nil {
+			t.Fatalf("write draft decode.pt2: %v", err)
+		}
+
+		decodeOpts := baseOpts(nil)
+		decodeOpts.Goal = planpb.PlanGoal_PLAN_GOAL_SPEED
+		decodeOpts.DecodeGraph = verifyPT2
+		decodePlan, err := PlanArtifact(t.Context(), decodeOpts)
+		if err != nil {
+			t.Fatalf("PlanArtifact(decode): %v", err)
+		}
+
+		specOpts := baseOpts(&SpeculationOptions{DraftArtifact: draftSpeedDir})
+		specOpts.Goal = planpb.PlanGoal_PLAN_GOAL_SPEED
+		specOpts.DecodeGraph = verifyPT2
+		specOpts.VerifyGraph = verifyPT2
+		specPlan, err := PlanArtifact(t.Context(), specOpts)
+		if err != nil {
+			t.Fatalf("PlanArtifact(spec): %v", err)
+		}
+
+		if len(specPlan.Segments) != 1 {
+			t.Fatalf("spec segments = %d, want 1", len(specPlan.Segments))
+		}
+		if specPlan.Segments[0].Run != planpb.SegmentRun_SEGMENT_RUN_CAPTURED {
+			t.Errorf("spec segment run = %v, want SEGMENT_RUN_CAPTURED", specPlan.Segments[0].Run)
+		}
+		if specPlan.Segments[0].PackageKey == "" {
+			t.Fatal("spec segment has empty PackageKey")
+		}
+		if specPlan.Segments[0].PackageKey == decodePlan.Segments[0].PackageKey {
+			t.Fatalf("verify PackageKey (%s) must differ from decode PackageKey", specPlan.Segments[0].PackageKey)
+		}
+		var sawTriton bool
+		for _, s := range specPlan.Sites {
+			if s.Id == "int4_0" && s.Body == "gpu_triton" {
+				sawTriton = true
+			}
+		}
+		if !sawTriton {
+			t.Errorf("expected gpu_triton body on verify int4_0 site, got sites=%+v", specPlan.Sites)
+		}
+
+		sp := specPlan.GetSpeculation()
+		if sp.GetDraftModel() != "Qwen/Qwen3-0.6B" {
+			t.Errorf("DraftModel = %q, want %q", sp.GetDraftModel(), "Qwen/Qwen3-0.6B")
+		}
+		dp := sp.GetDraftPlan()
+		if dp == nil || len(dp.Segments) != 1 {
+			t.Fatalf("DraftPlan segments = %+v, want 1 segment", dp)
+		}
+		if dp.Segments[0].Run != planpb.SegmentRun_SEGMENT_RUN_CAPTURED || dp.Segments[0].PackageKey == "" {
+			t.Errorf("DraftPlan segment = %+v, want SEGMENT_RUN_CAPTURED with PackageKey", dp.Segments[0])
+		}
+
+		// PlanHash must ignore TreeCommit on DraftPlan as well as on the outer PlanFile.
+		clone := proto.Clone(specPlan).(*planpb.PlanFile)
+		clone.Speculation.DraftPlan.TreeCommit = "mutated-provenance"
+		h1, err := PlanHash(specPlan)
+		if err != nil {
+			t.Fatalf("PlanHash(specPlan): %v", err)
+		}
+		h2, err := PlanHash(clone)
+		if err != nil {
+			t.Fatalf("PlanHash(clone): %v", err)
+		}
+		if h1 != h2 {
+			t.Errorf("PlanHash changed when only DraftPlan.TreeCommit changed: %s vs %s", h1, h2)
 		}
 	})
 }

@@ -305,8 +305,11 @@ func loadArtifactForAsk(ctx context.Context, client pb.EngineClient, opts askLoa
 			emitted, err := kernelplan.PlanArtifact(ctx, kernelplan.EmitOptions{
 				ManifestBytes: files["manifest.json"],
 				BindingBytes:  files["binding.json"],
+				DecodeGraph:   files["decode.pt2"],
+				VerifyGraph:   verifyGraph,
 				TreeCommit:    treeCommit,
 				MachineKind:   machineKindForAccelerator(opts.accelerator),
+				Goal:          opts.goal,
 				Speculation:   specOpts,
 			})
 			if err != nil {

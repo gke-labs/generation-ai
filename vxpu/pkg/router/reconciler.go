@@ -19,6 +19,8 @@ import (
 	"encoding/json"
 	stderrors "errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -888,8 +890,10 @@ func (r *ModelReconciler) Reconcile(ctx context.Context, key string) error {
 }
 
 func (r *ModelReconciler) stagePlanPackages(ctx context.Context, agentClient pb.AgentClient, desired *InstanceDesired, req *pb.LoadModelRequest) error {
-	keys := planPackageKeys(req.GetPlanFile())
-	if len(keys) == 0 {
+	pf := req.GetPlanFile()
+	keys := planPackageKeys(pf)
+	draftKeys := planPackageKeys(pf.GetSpeculation().GetDraftPlan())
+	if len(keys) == 0 && len(draftKeys) == 0 {
 		return nil
 	}
 	if agentClient == nil {
@@ -899,11 +903,45 @@ func (r *ModelReconciler) stagePlanPackages(ctx context.Context, agentClient pb.
 	if model == "" {
 		model = modelFromManifest(req.GetManifestJson())
 	}
-	_, err := agentClient.StagePackages(ctx, &pb.StagePackagesRequest{
-		Model: model,
-		Keys:  keys,
-	})
-	return err
+	if len(keys) > 0 {
+		if _, err := agentClient.StagePackages(ctx, &pb.StagePackagesRequest{
+			Model: model,
+			Keys:  keys,
+		}); err != nil {
+			return err
+		}
+	}
+	if len(draftKeys) > 0 {
+		draftModel := draftModelForSpeculation(ctx, pf.GetSpeculation())
+		if draftModel == "" {
+			draftModel = model
+		}
+		if _, err := agentClient.StagePackages(ctx, &pb.StagePackagesRequest{
+			Model: draftModel,
+			Keys:  draftKeys,
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func draftModelForSpeculation(ctx context.Context, spec *planpb.SpeculationPlan) string {
+	if spec == nil {
+		return ""
+	}
+	if m := strings.TrimSpace(spec.GetDraftModel()); m != "" {
+		return m
+	}
+	if dir := strings.TrimSpace(spec.GetDraftArtifact()); dir != "" {
+		data, err := os.ReadFile(filepath.Join(dir, "manifest.json"))
+		if err != nil {
+			klog.FromContext(ctx).V(2).Info("Draft manifest not readable on router; falling back to target model for package staging", "draftArtifact", dir, "err", err)
+			return ""
+		}
+		return modelFromManifest(string(data))
+	}
+	return ""
 }
 
 func planPackageKeys(pf *planpb.PlanFile) []string {
@@ -944,6 +982,7 @@ func emitPlanForExecutorInfo(ctx context.Context, info *executorInfo, agentClien
 		ManifestBytes: []byte(req.ManifestJson),
 		BindingBytes:  []byte(req.BindingJson),
 		DecodeGraph:   req.DecodeGraph,
+		VerifyGraph:   req.VerifyGraph,
 		TreeCommit:    softwareVersion,
 		MachineKind:   machineKind,
 		Goal:          req.Goal,

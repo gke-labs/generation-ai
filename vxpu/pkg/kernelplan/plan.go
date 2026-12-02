@@ -191,6 +191,28 @@ func ReadPlan(path string) (*planpb.PlanFile, error) {
 	return &p, nil
 }
 
+func stripForHash(p *planpb.PlanFile) {
+	if p == nil {
+		return
+	}
+	p.TreeCommit = ""
+	p.Stats = nil
+	p.PlanHash = ""
+	for _, s := range p.Sites {
+		s.Stats = nil
+		s.ExecutedBodies = nil
+		s.Measured = false
+	}
+	for _, seg := range p.Segments {
+		if seg != nil {
+			seg.TotalMeasuredTimeUs = nil
+		}
+	}
+	if p.Speculation != nil && p.Speculation.DraftPlan != nil {
+		stripForHash(p.Speculation.DraftPlan)
+	}
+}
+
 // PlanHash computes the SHA-256 digest representing the plan's identity in Go.
 // It covers what the planner decided for this artifact and machine:
 // artifact_md5, goal, sites (excluding each site's execution measurements), knobs, segments, and speculation.
@@ -202,19 +224,7 @@ func PlanHash(p *planpb.PlanFile) (string, error) {
 		return "", errors.New("cannot compute hash of nil plan")
 	}
 	clone := proto.Clone(p).(*planpb.PlanFile)
-	clone.TreeCommit = ""
-	clone.Stats = nil
-	clone.PlanHash = ""
-	for _, s := range clone.Sites {
-		s.Stats = nil
-		s.ExecutedBodies = nil
-		s.Measured = false
-	}
-	for _, seg := range clone.Segments {
-		if seg != nil {
-			seg.TotalMeasuredTimeUs = nil
-		}
-	}
+	stripForHash(clone)
 	data, err := MarshalAsJSON(clone)
 	if err != nil {
 		return "", fmt.Errorf("marshal plan for hashing: %w", err)
@@ -232,6 +242,11 @@ func EnsurePlanIdentity(p *planpb.PlanFile) error {
 	}
 	if err := ValidateSegmentPackageKeys(p.Segments); err != nil {
 		return err
+	}
+	if p.Speculation != nil && p.Speculation.DraftPlan != nil {
+		if err := EnsurePlanIdentity(p.Speculation.DraftPlan); err != nil {
+			return fmt.Errorf("draft plan: %w", err)
+		}
 	}
 	h, err := PlanHash(p)
 	if err != nil {
@@ -823,6 +838,9 @@ type EmitOptions struct {
 	BindingBytes []byte
 	// DecodeGraph is the optional raw decode.pt2 archive content of the artifact.
 	DecodeGraph []byte
+	// VerifyGraph is the optional raw verify.pt2 archive content of the artifact.
+	// When speculation is active, PlanArtifact plans segments and call sites from VerifyGraph.
+	VerifyGraph []byte
 	// TreeCommit is the optional git commit hash of the build tree.
 	TreeCommit string
 	// RowCounts overrides DefaultRowCounts when non-empty.
@@ -840,6 +858,55 @@ type EmitOptions struct {
 	Store PackageStore
 	// Speculation configures planner-chosen speculative decoding when non-nil.
 	Speculation *SpeculationOptions
+}
+
+func draftModelFromManifest(manifestBytes []byte) string {
+	var m struct {
+		Source struct {
+			Repo string `json:"repo"`
+		} `json:"source"`
+		Model string `json:"model"`
+	}
+	if err := json.Unmarshal(manifestBytes, &m); err != nil {
+		return ""
+	}
+	if m.Source.Repo != "" {
+		return m.Source.Repo
+	}
+	return m.Model
+}
+
+func planDraftArtifact(ctx context.Context, draftDir string, opts EmitOptions) (*planpb.PlanFile, string, error) {
+	manifestBytes, err := os.ReadFile(filepath.Join(draftDir, "manifest.json"))
+	if err != nil {
+		return nil, "", fmt.Errorf("read draft manifest.json: %w", err)
+	}
+	bindingBytes, err := os.ReadFile(filepath.Join(draftDir, "binding.json"))
+	if err != nil {
+		return nil, "", fmt.Errorf("read draft binding.json: %w", err)
+	}
+	var decodeGraph []byte
+	decodePath := filepath.Join(draftDir, "decode.pt2")
+	switch data, err := os.ReadFile(decodePath); {
+	case err == nil:
+		decodeGraph = data
+	case !errors.Is(err, os.ErrNotExist):
+		return nil, "", fmt.Errorf("read draft decode.pt2: %w", err)
+	}
+	draftPlan, err := PlanArtifact(ctx, EmitOptions{
+		ManifestBytes: manifestBytes,
+		BindingBytes:  bindingBytes,
+		DecodeGraph:   decodeGraph,
+		TreeCommit:    opts.TreeCommit,
+		MachineKind:   opts.MachineKind,
+		Goal:          opts.Goal,
+		Catalog:       opts.Catalog,
+		Store:         opts.Store,
+	})
+	if err != nil {
+		return nil, "", err
+	}
+	return draftPlan, draftModelFromManifest(manifestBytes), nil
 }
 
 // PlanArtifact builds a physical execution plan for an artifact on the target
@@ -869,79 +936,89 @@ func PlanArtifact(ctx context.Context, opts EmitOptions) (*planpb.PlanFile, erro
 		if err != nil {
 			return nil, fmt.Errorf("plan speculation: %w", err)
 		}
+		if specPlan != nil && specPlan.DraftArtifact != "" {
+			draftPlan, draftModel, err := planDraftArtifact(ctx, specPlan.DraftArtifact, opts)
+			if err != nil {
+				return nil, fmt.Errorf("plan draft artifact %q: %w", specPlan.DraftArtifact, err)
+			}
+			specPlan.DraftPlan = draftPlan
+			specPlan.DraftModel = draftModel
+		}
 		plan.Speculation = specPlan
 	}
 
-	// Speculative plans execute verify.pt2 rather than segmented decode.pt2, so
-	// PlanArtifact omits PlanFile.segments whenever speculation is enabled.
-	if plan.Speculation == nil {
-		if len(opts.DecodeGraph) > 0 {
-			segments, err := ReadSegmentsFromBytes(opts.DecodeGraph, opts.ManifestBytes, opts.BindingBytes)
+	// Speculative plans execute verify.pt2 on the hot path; non-speculative plans
+	// execute decode.pt2. Plan segments, sites, and package keys from the active graph.
+	graphBytes := opts.DecodeGraph
+	if plan.Speculation != nil {
+		graphBytes = opts.VerifyGraph
+	}
+	if len(graphBytes) > 0 {
+		segments, err := ReadSegmentsFromBytes(graphBytes, opts.ManifestBytes, opts.BindingBytes)
+		if err != nil {
+			return nil, fmt.Errorf("read segments: %w", err)
+		}
+		var callSites []*planpb.CallSite
+		for _, seg := range segments {
+			if seg != nil {
+				callSites = append(callSites, seg.CallSites...)
+			}
+		}
+		hasCustomOps := len(callSites) > 0
+		for _, seg := range segments {
+			if seg != nil {
+				seg.Run = decideSegmentRunForDevice(seg, hasCustomOps, device, opts.Goal)
+			}
+		}
+		if len(opts.RowCounts) > 0 {
+			rowCounts32 := toInt32Slice(opts.RowCounts)
+			for _, cs := range callSites {
+				cs.Rows = rowCounts32[0]
+				cs.RowCounts = rowCounts32
+			}
+		}
+		cat := opts.Catalog
+		if cat == nil {
+			cat, err = DefaultKernelCatalog()
 			if err != nil {
-				return nil, fmt.Errorf("read segments: %w", err)
+				return nil, fmt.Errorf("default kernel catalog: %w", err)
 			}
-			var callSites []*planpb.CallSite
-			for _, seg := range segments {
-				if seg != nil {
-					callSites = append(callSites, seg.CallSites...)
-				}
-			}
-			hasCustomOps := len(callSites) > 0
-			for _, seg := range segments {
-				if seg != nil {
-					seg.Run = decideSegmentRunForDevice(seg, hasCustomOps, device, opts.Goal)
-				}
-			}
-			if len(opts.RowCounts) > 0 {
-				rowCounts32 := toInt32Slice(opts.RowCounts)
-				for _, cs := range callSites {
-					cs.Rows = rowCounts32[0]
-					cs.RowCounts = rowCounts32
-				}
-			}
-			cat := opts.Catalog
-			if cat == nil {
-				cat, err = DefaultKernelCatalog()
-				if err != nil {
-					return nil, fmt.Errorf("default kernel catalog: %w", err)
-				}
-			}
-			sites, err := PlanSites(ctx, callSites, cat, opts.Table, device, PlanOptions{
-				Store:           opts.Store,
-				MachineKind:     opts.MachineKind,
-				SoftwareVersion: opts.TreeCommit,
-			})
-			if err != nil {
-				return nil, fmt.Errorf("plan call sites: %w", err)
-			}
-			plan.Sites = append(plan.Sites, sites...)
-			plan.Segments = segments
-			if opts.Table != nil && opts.Table.Knobs != nil {
-				plan.Knobs = opts.Table.Knobs
-			}
+		}
+		sites, err := PlanSites(ctx, callSites, cat, opts.Table, device, PlanOptions{
+			Store:           opts.Store,
+			MachineKind:     opts.MachineKind,
+			SoftwareVersion: opts.TreeCommit,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("plan call sites: %w", err)
+		}
+		plan.Sites = append(plan.Sites, sites...)
+		plan.Segments = segments
+		if opts.Table != nil && opts.Table.Knobs != nil {
+			plan.Knobs = opts.Table.Knobs
+		}
 
-			// Compute package keys through RequiredPackages so PlanArtifact and
-			// RequiredPackages agree by construction.
-			pkgs, err := RequiredPackages(plan, plan.Segments, opts.MachineKind)
-			if err != nil {
-				return nil, fmt.Errorf("compute package keys: %w", err)
+		// Compute package keys through RequiredPackages so PlanArtifact and
+		// RequiredPackages agree by construction.
+		pkgs, err := RequiredPackages(plan, plan.Segments, opts.MachineKind)
+		if err != nil {
+			return nil, fmt.Errorf("compute package keys: %w", err)
+		}
+		pkgKeys := make(map[string]string, len(pkgs))
+		for _, pkg := range pkgs {
+			pkgKeys[pkg.Name] = pkg.Key
+		}
+		for _, seg := range plan.Segments {
+			if seg != nil {
+				seg.PackageKey = pkgKeys[seg.Name]
 			}
-			pkgKeys := make(map[string]string, len(pkgs))
-			for _, pkg := range pkgs {
-				pkgKeys[pkg.Name] = pkg.Key
-			}
-			for _, seg := range plan.Segments {
-				if seg != nil {
-					seg.PackageKey = pkgKeys[seg.Name]
-				}
-			}
-		} else if opts.Store != nil {
-			if opts.TreeCommit == "" {
-				return nil, errors.New("software version is required when querying compile outcomes from store")
-			}
-			if _, err := opts.Store.ListBodyCompileOutcomes(ctx, opts.MachineKind); err != nil {
-				return nil, fmt.Errorf("%w: listing body compile outcomes: %w", ErrOutcomeStore, err)
-			}
+		}
+	} else if opts.Store != nil {
+		if opts.TreeCommit == "" {
+			return nil, errors.New("software version is required when querying compile outcomes from store")
+		}
+		if _, err := opts.Store.ListBodyCompileOutcomes(ctx, opts.MachineKind); err != nil {
+			return nil, fmt.Errorf("%w: listing body compile outcomes: %w", ErrOutcomeStore, err)
 		}
 	}
 

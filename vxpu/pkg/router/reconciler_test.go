@@ -1112,6 +1112,57 @@ func TestModelReconciler_StagePackagesBeforeLoad(t *testing.T) {
 			t.Errorf("LoadModel calls = %d, want 1", f.exec.loads)
 		}
 	})
+
+	t.Run("speculative_plan_stages_target_and_draft_packages", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+
+		f := newReconcilerFixture(t, nil)
+		f.reconciler.Start(ctx)
+		defer f.reconciler.Stop()
+
+		verifyKey := strings.Repeat("c", 32)
+		draftKey := strings.Repeat("d", 32)
+		specPlan := &planpb.PlanFile{
+			Segments: []*planpb.Segment{
+				{Name: "submod_0", Run: planpb.SegmentRun_SEGMENT_RUN_CAPTURED, PackageKey: verifyKey},
+			},
+			Speculation: &planpb.SpeculationPlan{
+				Policy:     planpb.SpeculationPolicy_SPECULATION_POLICY_FIXED,
+				Depth:      3,
+				DraftModel: "org/draft",
+				DraftPlan: &planpb.PlanFile{
+					Segments: []*planpb.Segment{
+						{Name: "submod_0", Run: planpb.SegmentRun_SEGMENT_RUN_CAPTURED, PackageKey: draftKey},
+					},
+				},
+			},
+		}
+
+		d := f.desired
+		d.Model = "org/target"
+		d.Request = &pb.LoadModelRequest{ManifestJson: `{"model":"org/target"}`, PlanFile: specPlan}
+		gen := f.reconciler.SetDesired(d)
+		st, err := f.reconciler.Wait(ctx, f.instanceKey, gen)
+		if err != nil {
+			t.Fatalf("Wait: %v", err)
+		}
+		if st.Phase != InstancePhasePassed {
+			t.Fatalf("phase = %v, want %v (lastErr=%v)", st.Phase, InstancePhasePassed, st.LastError)
+		}
+		f.agent.mu.Lock()
+		calls := append([]*pb.StagePackagesRequest(nil), f.agent.stagePkgCalls...)
+		f.agent.mu.Unlock()
+		if len(calls) != 2 {
+			t.Fatalf("StagePackages calls = %d, want 2 (target + draft)", len(calls))
+		}
+		if calls[0].GetModel() != "org/target" || len(calls[0].GetKeys()) != 1 || calls[0].GetKeys()[0] != verifyKey {
+			t.Errorf("target StagePackages = (%q, %v), want (%q, [%s])", calls[0].GetModel(), calls[0].GetKeys(), "org/target", verifyKey)
+		}
+		if calls[1].GetModel() != "org/draft" || len(calls[1].GetKeys()) != 1 || calls[1].GetKeys()[0] != draftKey {
+			t.Errorf("draft StagePackages = (%q, %v), want (%q, [%s])", calls[1].GetModel(), calls[1].GetKeys(), "org/draft", draftKey)
+		}
+	})
 }
 
 func TestLocalAgentMode_LoadAndSessionWithoutKubernetes(t *testing.T) {
