@@ -23,7 +23,7 @@ import json
 import math
 import os
 import sys
-from typing import Any, TypedDict, cast
+from typing import Any, NotRequired, TypedDict, cast
 
 DTYPE_BYTES: dict[str, int] = {
     "I8": 1,
@@ -76,6 +76,10 @@ class BenchReport(TypedDict):
     speedup: float
     tokens_match: bool
     explain: ExplainSummary
+    draft_model: NotRequired[str]
+    speculative: NotRequired[AskRun]
+    speculative_speedup: NotRequired[float]
+    speculative_tokens_match: NotRequired[bool]
 
 
 def _load_json_dict(path: str) -> dict[str, Any]:
@@ -93,6 +97,21 @@ def _desc_bytes(desc: TensorDesc) -> int:
     shape = desc.get("shape", [])
     dtype = desc.get("dtype", "BF16")
     return math.prod(shape) * DTYPE_BYTES.get(dtype, 2)
+
+
+def _tokens_prefix_match(base_toks: list[int], cand_toks: list[int]) -> bool:
+    """Checks that cand_toks is at least as long as base_toks and matches it exactly."""
+    return (
+        len(base_toks) > 0
+        and len(cand_toks) >= len(base_toks)
+        and cand_toks[: len(base_toks)] == base_toks
+    )
+
+
+def _populate_run_metrics(run: AskRun, floor_ms: float) -> None:
+    ms = float(run.get("ms_per_token", 0.0))
+    run["percent_of_floor"] = (floor_ms / ms * 100.0) if ms > 0 and floor_ms > 0 else 0.0
+    run["peak_gpu_mib"] = int(run.get("peak_gpu_bytes", 0)) / (1024 * 1024)
 
 
 def estimate_active_decode_bytes(
@@ -139,6 +158,8 @@ def build_report(
     model: str,
     machine_kind: str,
     bandwidth_gbs: float,
+    speculative_path: str = "",
+    draft_model: str = "",
 ) -> BenchReport:
     """Builds the structured benchmark report from vxpu ask and vxpu plan tree outputs."""
     base = cast(AskRun, _load_json_dict(baseline_path))
@@ -153,43 +174,53 @@ def build_report(
 
     base_toks = list(base.get("token_ids", []))
     opt_toks = list(opt.get("token_ids", []))
-    match = (
-        len(base_toks) > 0
-        and len(opt_toks) >= len(base_toks)
-        and opt_toks[: len(base_toks)] == base_toks
-    )
+    opt_match = _tokens_prefix_match(base_toks, opt_toks)
     base_ms = float(base.get("ms_per_token", 0.0))
     opt_ms = float(opt.get("ms_per_token", 0.0))
     speedup = (base_ms / opt_ms) if base_ms > 0 and opt_ms > 0 else 0.0
 
-    for run in (base, opt):
-        ms = float(run.get("ms_per_token", 0.0))
-        run["percent_of_floor"] = (floor_ms / ms * 100.0) if ms > 0 and floor_ms > 0 else 0.0
-        run["peak_gpu_mib"] = int(run.get("peak_gpu_bytes", 0)) / (1024 * 1024)
+    _populate_run_metrics(base, floor_ms)
+    _populate_run_metrics(opt, floor_ms)
 
     segs = cast(list[dict[str, Any]], explain.get("segments", []))
     seg_run = str(segs[0].get("run", "SEGMENT_RUN_UNSPECIFIED")) if segs else "SEGMENT_RUN_UNSPECIFIED"
     total_sites = int(explain.get("total_call_sites", explain.get("totalCallSites", 0)))
     planned_sites = int(explain.get("planned_call_sites", explain.get("plannedCallSites", 0)))
 
-    return BenchReport(
-        model=model,
-        machine_kind=machine_kind,
-        bandwidth_gbs=bandwidth_gbs,
-        active_bytes_per_token=active,
-        floor_ms_per_token=floor_ms,
-        floor_tok_per_sec=floor_tok_s,
-        baseline=base,
-        optimized=opt,
-        speedup=speedup,
-        tokens_match=match,
-        explain=ExplainSummary(
+    report: BenchReport = {
+        "model": model,
+        "machine_kind": machine_kind,
+        "bandwidth_gbs": bandwidth_gbs,
+        "active_bytes_per_token": active,
+        "floor_ms_per_token": floor_ms,
+        "floor_tok_per_sec": floor_tok_s,
+        "baseline": base,
+        "optimized": opt,
+        "speedup": speedup,
+        "tokens_match": opt_match,
+        "explain": ExplainSummary(
             total_segments=len(segs),
             segment_run=seg_run,
             total_call_sites=total_sites,
             planned_call_sites=planned_sites,
         ),
-    )
+    }
+
+    if speculative_path:
+        spec = cast(AskRun, _load_json_dict(speculative_path))
+        _populate_run_metrics(spec, floor_ms)
+        spec_toks = list(spec.get("token_ids", []))
+        spec_match = _tokens_prefix_match(base_toks, spec_toks)
+        spec_ms = float(spec.get("ms_per_token", 0.0))
+        spec_speedup = (base_ms / spec_ms) if base_ms > 0 and spec_ms > 0 else 0.0
+        if draft_model:
+            report["draft_model"] = draft_model
+        report["speculative"] = spec
+        report["speculative_speedup"] = spec_speedup
+        report["speculative_tokens_match"] = spec_match
+        report["tokens_match"] = opt_match and spec_match
+
+    return report
 
 
 def format_markdown(report: BenchReport) -> str:
@@ -225,14 +256,34 @@ def format_markdown(report: BenchReport) -> str:
             f"{float(opt.get('ms_per_token', 0.0)):.3f} | {report['speedup']:.2f}x | "
             f"{float(opt.get('percent_of_floor', 0.0)):.1f}% | {fmt_vram(opt)} |"
         ),
-        "",
-        "### EXPLAIN Breakdown",
-        "",
-        (
-            f"- **Segments**: {ex['total_segments']} (`{ex['segment_run']}`), "
-            f"**Call sites**: {ex['total_call_sites']} (planned: {ex['planned_call_sites']})"
-        ),
     ]
+
+    if "speculative" in report:
+        spec = report["speculative"]
+        draft_name = report.get("draft_model", "")
+        spec_label = (
+            f"Speculative (`--goal=speed` + `{draft_name}`)"
+            if draft_name
+            else "Speculative (`--goal=speed`)"
+        )
+        spec_speedup = float(report.get("speculative_speedup", 0.0))
+        lines.append(
+            f"| {spec_label} | {float(spec.get('tok_per_sec', 0.0)):.2f} | "
+            f"{float(spec.get('ms_per_token', 0.0)):.3f} | {spec_speedup:.2f}x | "
+            f"{float(spec.get('percent_of_floor', 0.0)):.1f}% | {fmt_vram(spec)} |"
+        )
+
+    lines.extend(
+        [
+            "",
+            "### EXPLAIN Breakdown",
+            "",
+            (
+                f"- **Segments**: {ex['total_segments']} (`{ex['segment_run']}`), "
+                f"**Call sites**: {ex['total_call_sites']} (planned: {ex['planned_call_sites']})"
+            ),
+        ]
+    )
     return "\n".join(lines) + "\n"
 
 
@@ -241,6 +292,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--artifact", required=True)
     parser.add_argument("--baseline", required=True)
     parser.add_argument("--optimized", required=True)
+    parser.add_argument("--speculative", default="")
+    parser.add_argument("--draft-model", default="")
     parser.add_argument("--explain", required=True)
     parser.add_argument("--model", required=True)
     parser.add_argument("--machine-kind", required=True)
@@ -257,6 +310,8 @@ def main(argv: list[str] | None = None) -> int:
         model=args.model,
         machine_kind=args.machine_kind,
         bandwidth_gbs=args.bandwidth_gbs,
+        speculative_path=args.speculative,
+        draft_model=args.draft_model,
     )
     os.makedirs(args.output_dir, exist_ok=True)
     with open(os.path.join(args.output_dir, "bench-report.json"), "w", encoding="utf-8") as f:
@@ -271,12 +326,19 @@ def main(argv: list[str] | None = None) -> int:
     print(md, end="")
 
     if not report["tokens_match"]:
-        base_toks = report["baseline"].get("token_ids", [])
-        opt_toks = report["optimized"].get("token_ids", [])
-        print(
-            f"ERROR: greedy token mismatch: base={base_toks} opt={opt_toks[: len(base_toks)]}",
-            file=sys.stderr,
-        )
+        base_toks = list(report["baseline"].get("token_ids", []))
+        opt_toks = list(report["optimized"].get("token_ids", []))
+        if not _tokens_prefix_match(base_toks, opt_toks):
+            print(
+                f"ERROR: greedy token mismatch (optimized): base={base_toks} opt={opt_toks[: len(base_toks)]}",
+                file=sys.stderr,
+            )
+        if "speculative" in report and not report.get("speculative_tokens_match", False):
+            spec_toks = list(report["speculative"].get("token_ids", []))
+            print(
+                f"ERROR: greedy token mismatch (speculative): base={base_toks} spec={spec_toks[: len(base_toks)]}",
+                file=sys.stderr,
+            )
         return 1
     return 0
 

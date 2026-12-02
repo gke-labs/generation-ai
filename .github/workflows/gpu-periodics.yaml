@@ -25,9 +25,9 @@ on:
         default: 'Qwen/Qwen3-30B-A3B-GPTQ-Int4'
         type: string
       draft_model:
-        description: 'Optional separate draft model repo id for speculative decoding (e.g. Qwen/Qwen3-0.6B)'
+        description: 'Optional separate draft model repo id for speculative decoding (empty disables speculation)'
         required: false
-        default: ''
+        default: 'Qwen/Qwen3-0.6B'
         type: string
       baseline_tokens:
         description: 'Greedy decode tokens for baseline pass-through run'
@@ -73,11 +73,16 @@ jobs:
       - name: Run L4 Qwen3-30B-A3B benchmark
         env:
           BENCH_MODEL: ${{ inputs.model || 'Qwen/Qwen3-30B-A3B-GPTQ-Int4' }}
-          BENCH_DRAFT_MODEL: ${{ inputs.draft_model }}
+          BENCH_DRAFT_MODEL: ${{ github.event_name == 'schedule' && 'Qwen/Qwen3-0.6B' || inputs.draft_model }}
           BENCH_BASELINE_TOKENS: ${{ inputs.baseline_tokens || '16' }}
           BENCH_OPTIMIZED_TOKENS: ${{ inputs.optimized_tokens || '64' }}
           BENCH_OUTPUT_DIR: /tmp/bench-artifacts
-        run: ./dev/ci/gpu/bench-qwen3-30b-l4
+        run: |
+          args=()
+          if [[ -n "${BENCH_DRAFT_MODEL}" ]]; then
+            args+=(--draft-model "${BENCH_DRAFT_MODEL}")
+          fi
+          ./dev/ci/gpu/bench-qwen3-30b-l4 "${args[@]}"
 
       - name: Save build and tool cache
         if: always() && steps.cache.outputs.cache-hit != 'true'
