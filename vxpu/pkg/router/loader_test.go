@@ -220,12 +220,15 @@ func TestLoadModel_TerminalRefusalAskedOncePerGeneration(t *testing.T) {
 	plan2 := &planpb.PlanFile{
 		ArtifactMd5: "0123456789abcdef0123456789abcdef",
 		TreeCommit:  "0123456789abcdef0123456789abcdef01234567",
-		Sites: []*planpb.PlanSite{
-			{
-				Id:       "site-gen-2",
-				Strategy: "ref",
+		Programs: []*planpb.Program{{
+			Name: kernelplan.ProgramNameDecode,
+			Sites: []*planpb.PlanSite{
+				{
+					Id:       "site-gen-2",
+					Strategy: "ref",
+				},
 			},
-		},
+		}},
 	}
 	if err := kernelplan.EnsurePlanIdentity(plan2); err != nil {
 		t.Fatalf("EnsurePlanIdentity: %v", err)
@@ -333,9 +336,12 @@ func TestLoadModel_WaitUnblocksWhenNewerGenerationAdvances(t *testing.T) {
 	plan2 := &planpb.PlanFile{
 		ArtifactMd5: "0123456789abcdef0123456789abcdef",
 		TreeCommit:  "0123456789abcdef0123456789abcdef01234567",
-		Sites: []*planpb.PlanSite{
-			{Id: "site-adv", Strategy: "ref"},
-		},
+		Programs: []*planpb.Program{{
+			Name: kernelplan.ProgramNameDecode,
+			Sites: []*planpb.PlanSite{
+				{Id: "site-adv", Strategy: "ref"},
+			},
+		}},
 	}
 	_ = kernelplan.EnsurePlanIdentity(plan2)
 	close(loadGate)

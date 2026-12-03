@@ -441,7 +441,7 @@ func TestCompilerClient_ThroughRealAgentAndService(t *testing.T) {
 		if err != nil || storedFail == nil {
 			t.Errorf("expected compile failure recorded in store, got: %v", storedFail)
 		}
-		submod6Targets := segmentBodyTargets(planFile, "submod_6")
+		submod6Targets := segmentBodyTargets(PrimaryProgram(planFile), "submod_6")
 		if len(submod6Targets) == 0 {
 			t.Fatalf("expected submod_6 to have chosen bodies in emitted plan")
 		}
@@ -1083,30 +1083,33 @@ func TestCompilerClient_IsolatesDistinctBodiesAndReplans(t *testing.T) {
 
 	// Segment submod_0 has 4 call sites sharing 2 distinct (op, body) pairs.
 	plan := &planpb.PlanFile{
-		Sites: []*planpb.PlanSite{
-			{Id: "fp8_linear_0", Body: "gpu-fp8-gemv"},
-			{Id: "fp8_linear_1", Body: "gpu-fp8-gemv"},
-			{Id: "rotary_0", Body: "gpu-triton"},
-			{Id: "rotary_1", Body: "gpu-triton"},
-		},
-		Segments: []*planpb.Segment{
-			{
-				Name: "submod_0",
-				CallSites: []*planpb.CallSite{
-					{Node: "fp8_linear_0", Op: "vxpu::fp8_linear"},
-					{Node: "fp8_linear_1", Op: "vxpu::fp8_linear"},
-					{Node: "rotary_0", Op: "vxpu::rotary"},
-					{Node: "rotary_1", Op: "vxpu::rotary"},
+		Programs: []*planpb.Program{{
+			Name: ProgramNameDecode,
+			Sites: []*planpb.PlanSite{
+				{Id: "fp8_linear_0", Body: "gpu-fp8-gemv"},
+				{Id: "fp8_linear_1", Body: "gpu-fp8-gemv"},
+				{Id: "rotary_0", Body: "gpu-triton"},
+				{Id: "rotary_1", Body: "gpu-triton"},
+			},
+			Segments: []*planpb.Segment{
+				{
+					Name: "submod_0",
+					CallSites: []*planpb.CallSite{
+						{Node: "fp8_linear_0", Op: "vxpu::fp8_linear"},
+						{Node: "fp8_linear_1", Op: "vxpu::fp8_linear"},
+						{Node: "rotary_0", Op: "vxpu::rotary"},
+						{Node: "rotary_1", Op: "vxpu::rotary"},
+					},
+				},
+				{
+					Name: "submod_1",
+					CallSites: []*planpb.CallSite{
+						{Node: "fp8_linear_0", Op: "vxpu::fp8_linear"},
+						{Node: "rotary_0", Op: "vxpu::rotary"},
+					},
 				},
 			},
-			{
-				Name: "submod_1",
-				CallSites: []*planpb.CallSite{
-					{Node: "fp8_linear_0", Op: "vxpu::fp8_linear"},
-					{Node: "rotary_0", Op: "vxpu::rotary"},
-				},
-			},
-		},
+		}},
 	}
 
 	store := newTestStore()
@@ -1215,16 +1218,19 @@ func TestCompilerClient_CombinationFailureBlamesNoBody(t *testing.T) {
 	}
 
 	plan := &planpb.PlanFile{
-		Sites: []*planpb.PlanSite{
-			{Id: "fp8_linear_0", Body: "reference"},
-			{Id: "hc_sinkhorn_0", Body: "reference"},
-		},
-		Segments: []*planpb.Segment{{
-			Name: "submod_6",
-			CallSites: []*planpb.CallSite{
-				{Node: "fp8_linear_0", Op: "vxpu::fp8_linear"},
-				{Node: "hc_sinkhorn_0", Op: "vxpu::hc_sinkhorn"},
+		Programs: []*planpb.Program{{
+			Name: ProgramNameDecode,
+			Sites: []*planpb.PlanSite{
+				{Id: "fp8_linear_0", Body: "reference"},
+				{Id: "hc_sinkhorn_0", Body: "reference"},
 			},
+			Segments: []*planpb.Segment{{
+				Name: "submod_6",
+				CallSites: []*planpb.CallSite{
+					{Node: "fp8_linear_0", Op: "vxpu::fp8_linear"},
+					{Node: "hc_sinkhorn_0", Op: "vxpu::hc_sinkhorn"},
+				},
+			}},
 		}},
 	}
 

@@ -91,23 +91,64 @@ func cmdPlan(ctx context.Context, args []string) error {
 	}
 }
 
+type programBindingsFlag struct {
+	defaultVal string
+	byName     map[string]string
+}
+
+func (f *programBindingsFlag) String() string {
+	var parts []string
+	if f.defaultVal != "" {
+		parts = append(parts, f.defaultVal)
+	}
+	for k, v := range f.byName {
+		parts = append(parts, k+"="+v)
+	}
+	return strings.Join(parts, ",")
+}
+
+func (f *programBindingsFlag) Set(val string) error {
+	val = strings.TrimSpace(val)
+	if val == "" {
+		return fmt.Errorf("empty value")
+	}
+	if name, target, ok := strings.Cut(val, "="); ok {
+		name = strings.TrimSpace(name)
+		target = strings.TrimSpace(target)
+		if name == "" || target == "" {
+			return fmt.Errorf("expected [program=]value, got %q", val)
+		}
+		if f.byName == nil {
+			f.byName = make(map[string]string)
+		}
+		f.byName[name] = target
+		return nil
+	}
+	f.defaultVal = val
+	return nil
+}
+
+func (f *programBindingsFlag) isEmpty() bool {
+	return f.defaultVal == "" && len(f.byName) == 0
+}
+
 // cmdPlanPackages computes the required compiled packages for a model plan
 // and reports which exist or are missing from the package store.
 func cmdPlanPackages(ctx context.Context, args []string) error {
 	flags := flag.NewFlagSet("plan packages", flag.ContinueOnError)
 	flags.Usage = func() {
-		if _, err := fmt.Fprintf(flags.Output(), "Usage: vxpu plan packages --plan FILE --artifact REF (--machine NAME | --machine-kind KIND) --model NAME [--draft-artifact REF --draft-model NAME] [--modelstore URL] [--build --agent HOST:PORT [--tls-dir DIR]] [--clear NAME] [--out FILE] [--json]\n\nCompute the required compiled packages for a model plan and verify their status in the package store. Exits non-zero if any required package could not be built.\n\nFlags:\n"); err != nil {
+		if _, err := fmt.Fprintf(flags.Output(), "Usage: vxpu plan packages --plan FILE --artifact [PROG=]REF [--artifact PROG=REF ...] (--machine NAME | --machine-kind KIND) [--model [PROG=]NAME] [--modelstore URL] [--build --agent HOST:PORT [--tls-dir DIR]] [--clear NAME] [--out FILE] [--json]\n\nCompute the required compiled packages for every program in a model plan and verify their status in the package store. Exits non-zero if any required package could not be built.\n\nFlags:\n"); err != nil {
 			return
 		}
 		flags.PrintDefaults()
 	}
 	planPath := flags.String("plan", "", "path to plan file (required)")
-	artifact := flags.String("artifact", "", "artifact reference in the store as repository:tag (required)")
+	var artifactFlags programBindingsFlag
+	flags.Var(&artifactFlags, "artifact", "artifact reference in the store as [program=]repository:tag (repeatable; required)")
 	machine := flags.String("machine", "", "machine kind name (catalog machine)")
 	machineKind := flags.String("machine-kind", "", "explicit machine kind (for example, cpu:...:avx512 or gpu:nvidia l4)")
-	model := flags.String("model", "", "model name in package store (required)")
-	draftArtifact := flags.String("draft-artifact", "", "optional separate draft artifact reference in the store as repository:tag")
-	draftModel := flags.String("draft-model", "", "draft model name in package store (defaults to SpeculationPlan.draft_model when --draft-artifact is set)")
+	var modelFlags programBindingsFlag
+	flags.Var(&modelFlags, "model", "model name in package store as [program=]name (repeatable; defaults to Program.model)")
 	storeURL := flags.String("modelstore", os.Getenv("VXPU_MODELSTORE_URL"), "modelstore URL (required, default: $VXPU_MODELSTORE_URL)")
 	buildMissing := flags.Bool("build", false, "build missing packages through the compile service on the agent")
 	agentAddr := flags.String("agent", "", "agent endpoint (host:port) to run compilation on")
@@ -121,7 +162,7 @@ func cmdPlanPackages(ctx context.Context, args []string) error {
 	if *planPath == "" {
 		return fmt.Errorf("--plan is required")
 	}
-	if *artifact == "" {
+	if artifactFlags.isEmpty() {
 		return fmt.Errorf("--artifact is required")
 	}
 	if *machine != "" && *machineKind != "" {
@@ -129,12 +170,6 @@ func cmdPlanPackages(ctx context.Context, args []string) error {
 	}
 	if *machine == "" && *machineKind == "" {
 		return fmt.Errorf("--machine or --machine-kind is required")
-	}
-	if *model == "" {
-		return fmt.Errorf("--model is required")
-	}
-	if *draftModel != "" && *draftArtifact == "" {
-		return fmt.Errorf("--draft-artifact is required when --draft-model is set")
 	}
 	if *storeURL == "" {
 		return fmt.Errorf("--modelstore or $VXPU_MODELSTORE_URL is required")
@@ -159,19 +194,8 @@ func cmdPlanPackages(ctx context.Context, args []string) error {
 	if err != nil {
 		return fmt.Errorf("reading plan: %w", err)
 	}
-	artRepo, artTag, err := weightstore.ParseArtifactRef(*artifact)
-	if err != nil {
-		return err
-	}
 	store := weightstore.New(*storeURL)
-	programFile := "decode.pt2"
-	if pf.GetSpeculation().GetPolicy() != planpb.SpeculationPolicy_SPECULATION_POLICY_UNSPECIFIED {
-		programFile = "verify.pt2"
-	}
-	segments, err := kernelplan.ReadSegmentsFromStoreForProgram(ctx, store, artRepo, artTag, programFile)
-	if err != nil {
-		return fmt.Errorf("reading segments from artifact %q: %w", *artifact, err)
-	}
+
 	var mk, device string
 	if *machineKind != "" {
 		mk = *machineKind
@@ -193,58 +217,109 @@ func cmdPlanPackages(ctx context.Context, args []string) error {
 			return fmt.Errorf("resolving device for machine %q: %w", *machine, err)
 		}
 	}
-	var draftPlan *planpb.PlanFile
-	var draftSegments []*planpb.Segment
-	var draftReport *planpb.PackageReport
-	resolvedDraftModel := *draftModel
-	if *draftArtifact == "" && planHasCompiledPackages(pf.GetSpeculation().GetDraftPlan()) {
-		return fmt.Errorf("plan's speculation.draft_plan requires compiled packages; pass --draft-artifact (and --draft-model if SpeculationPlan.draft_model is unset)")
+
+	programs := pf.GetPrograms()
+	if len(programs) == 0 {
+		programs = []*planpb.Program{{
+			Name:        kernelplan.ProgramNameDecode,
+			Graph:       "decode.pt2",
+			ArtifactMd5: pf.GetArtifactMd5(),
+		}}
 	}
-	if *draftArtifact != "" {
-		draftPlan = pf.GetSpeculation().GetDraftPlan()
-		if draftPlan == nil {
-			return fmt.Errorf("--draft-artifact set, but plan has no speculation.draft_plan")
+	knownPrograms := make(map[string]bool, len(programs))
+	for _, prog := range programs {
+		if prog != nil && prog.GetName() != "" {
+			knownPrograms[prog.GetName()] = true
 		}
-		if resolvedDraftModel == "" {
-			resolvedDraftModel = pf.GetSpeculation().GetDraftModel()
+	}
+	for name := range artifactFlags.byName {
+		if !knownPrograms[name] {
+			return fmt.Errorf("--artifact %s=...: plan has no program %q", name, name)
 		}
-		if resolvedDraftModel == "" {
-			return fmt.Errorf("--draft-model is required when SpeculationPlan.draft_model is empty")
+	}
+	for name := range modelFlags.byName {
+		if !knownPrograms[name] {
+			return fmt.Errorf("--model %s=...: plan has no program %q", name, name)
 		}
-		draftRepo, draftTag, err := weightstore.ParseArtifactRef(*draftArtifact)
+	}
+
+	type resolvedProgram struct {
+		prog        *planpb.Program
+		artifactRef string
+		model       string
+		segments    []*planpb.Segment
+		report      *planpb.PackageReport
+	}
+	var resolved []*resolvedProgram
+	for _, prog := range programs {
+		if prog == nil {
+			continue
+		}
+		name := prog.GetName()
+		isPrimary := prog.GetArtifact() == ""
+		artRef := artifactFlags.byName[name]
+		if artRef == "" && (isPrimary || len(programs) == 1) {
+			artRef = artifactFlags.defaultVal
+		}
+		if artRef == "" {
+			if programHasCompiledPackages(prog) || isPrimary {
+				return fmt.Errorf("program %q requires compiled packages; pass --artifact %s=<repository:tag>", name, name)
+			}
+			continue
+		}
+		progModel := modelFlags.byName[name]
+		if progModel == "" && isPrimary && modelFlags.defaultVal != "" {
+			progModel = modelFlags.defaultVal
+		}
+		if progModel == "" {
+			progModel = strings.TrimSpace(prog.GetModel())
+		}
+		if progModel == "" {
+			progModel = modelFlags.defaultVal
+		}
+		if progModel == "" {
+			return fmt.Errorf("program %q has no model name; pass --model %s=<name>", name, name)
+		}
+
+		artRepo, artTag, err := weightstore.ParseArtifactRef(artRef)
 		if err != nil {
-			return fmt.Errorf("parsing --draft-artifact: %w", err)
+			return fmt.Errorf("parsing --artifact for program %q: %w", name, err)
 		}
-		draftSegments, err = kernelplan.ReadSegmentsFromStoreForProgram(ctx, store, draftRepo, draftTag, "decode.pt2")
+		graphFile := prog.GetGraph()
+		if graphFile == "" {
+			graphFile = "decode.pt2"
+		}
+		segs, err := kernelplan.ReadSegmentsFromStoreForProgram(ctx, store, artRepo, artTag, graphFile)
 		if err != nil {
-			return fmt.Errorf("reading segments from draft artifact %q: %w", *draftArtifact, err)
+			return fmt.Errorf("reading segments from artifact %q for program %q: %w", artRef, name, err)
 		}
+		resolved = append(resolved, &resolvedProgram{
+			prog:        prog,
+			artifactRef: artRef,
+			model:       progModel,
+			segments:    segs,
+		})
 	}
 
 	if *clearPkg != "" {
 		type clearMatch struct {
-			model string
-			key   string
+			program string
+			model   string
+			key     string
 		}
 		var matches []clearMatch
-		reqPkgs, err := kernelplan.RequiredPackages(pf, segments, mk)
-		if err != nil {
-			return fmt.Errorf("computing required packages: %w", err)
-		}
-		for _, p := range reqPkgs {
-			if p.Name == *clearPkg || p.Key == *clearPkg {
-				matches = append(matches, clearMatch{model: *model, key: p.Key})
-				break
-			}
-		}
-		if draftPlan != nil {
-			draftReqPkgs, err := kernelplan.RequiredPackages(draftPlan, draftSegments, mk)
+		for _, rp := range resolved {
+			reqPkgs, err := kernelplan.RequiredPackagesForProgram(pf.GetTreeCommit(), rp.prog, rp.segments, mk)
 			if err != nil {
-				return fmt.Errorf("computing required draft packages: %w", err)
+				return fmt.Errorf("computing required packages for program %q: %w", rp.prog.GetName(), err)
 			}
-			for _, p := range draftReqPkgs {
+			for _, p := range reqPkgs {
 				if p.Name == *clearPkg || p.Key == *clearPkg {
-					matches = append(matches, clearMatch{model: resolvedDraftModel, key: p.Key})
+					matches = append(matches, clearMatch{
+						program: rp.prog.GetName(),
+						model:   rp.model,
+						key:     p.Key,
+					})
 					break
 				}
 			}
@@ -253,26 +328,33 @@ func cmdPlanPackages(ctx context.Context, args []string) error {
 			return fmt.Errorf("package %q is not named by the plan", *clearPkg)
 		}
 		if len(matches) > 1 {
-			return fmt.Errorf("package %q matches both target and draft plans; pass the package key to --clear", *clearPkg)
+			names := make([]string, len(matches))
+			for i, m := range matches {
+				names[i] = m.program
+			}
+			return fmt.Errorf("package %q matches multiple programs (%s); pass the package key to --clear", *clearPkg, strings.Join(names, ", "))
 		}
 		if err := store.ClearCompileFailure(ctx, matches[0].model, matches[0].key); err != nil {
 			return fmt.Errorf("clearing compile failure for %s (%s): %w", *clearPkg, matches[0].key, err)
 		}
 	}
-	report, err := kernelplan.CheckPackages(ctx, store, *model, pf, segments, mk)
-	if err != nil {
-		return fmt.Errorf("checking packages: %w", err)
-	}
-	if draftPlan != nil {
-		draftReport, err = kernelplan.CheckPackages(ctx, store, resolvedDraftModel, draftPlan, draftSegments, mk)
+
+	anyMissing := false
+	for _, rp := range resolved {
+		rep, err := kernelplan.CheckPackagesForProgram(ctx, store, rp.model, pf.GetTreeCommit(), rp.prog, rp.segments, mk)
 		if err != nil {
-			return fmt.Errorf("checking draft packages: %w", err)
+			return fmt.Errorf("checking packages for program %q: %w", rp.prog.GetName(), err)
+		}
+		rp.report = rep
+		if len(rep.Missing) > 0 {
+			anyMissing = true
 		}
 	}
 
-	needTargetBuild := *buildMissing && len(report.Missing) > 0
-	needDraftBuild := *buildMissing && draftReport != nil && len(draftReport.Missing) > 0
-	if needTargetBuild || needDraftBuild {
+	if *buildMissing && anyMissing {
+		if pf.GetTreeCommit() == "" {
+			return errors.New("plan has no tree commit (software version); cannot build packages without a software version")
+		}
 		var creds credentials.TransportCredentials
 		if *tlsDir != "" {
 			var err error
@@ -290,69 +372,62 @@ func cmdPlanPackages(ctx context.Context, args []string) error {
 		compiler := kernelplan.NewCompilerClient(agentClient, store)
 		compiler.UseCredentials(creds)
 
-		if needTargetBuild {
-			if pf.GetTreeCommit() == "" {
-				return errors.New("plan has no tree commit (software version); cannot build packages without a software version")
+		for _, rp := range resolved {
+			if len(rp.report.Missing) == 0 {
+				continue
 			}
 			req := &pb.CompileRequest{
-				Artifact:        *artifact,
+				Artifact:        rp.artifactRef,
 				Plan:            pf,
+				Program:         rp.prog.GetName(),
 				MachineKind:     mk,
 				SoftwareVersion: pf.GetTreeCommit(),
 				Device:          device,
-				Packages:        report.Missing,
-				Model:           *model,
+				Packages:        rp.report.Missing,
+				Model:           rp.model,
 			}
-			if _, err := compiler.Compile(ctx, *model, req); err != nil {
-				return fmt.Errorf("compiling packages: %w", err)
+			if _, err := compiler.Compile(ctx, rp.model, req); err != nil {
+				return fmt.Errorf("compiling packages for program %q: %w", rp.prog.GetName(), err)
 			}
-			report, err = kernelplan.CheckPackages(ctx, store, *model, pf, segments, mk)
+			rep, err := kernelplan.CheckPackagesForProgram(ctx, store, rp.model, pf.GetTreeCommit(), rp.prog, rp.segments, mk)
 			if err != nil {
-				return fmt.Errorf("checking packages: %w", err)
+				return fmt.Errorf("checking packages for program %q: %w", rp.prog.GetName(), err)
 			}
-			if len(report.Missing) > 0 {
+			rp.report = rep
+			if len(rep.Missing) > 0 {
 				var missingNames []string
-				for _, m := range report.Missing {
+				for _, m := range rep.Missing {
 					missingNames = append(missingNames, m.Name)
 				}
-				return fmt.Errorf("required package(s) missing from store after build: %s", strings.Join(missingNames, ", "))
-			}
-		}
-		if needDraftBuild {
-			if draftPlan.GetTreeCommit() == "" {
-				return errors.New("draft plan has no tree commit (software version); cannot build draft packages without a software version")
-			}
-			draftReq := &pb.CompileRequest{
-				Artifact:        *draftArtifact,
-				Plan:            draftPlan,
-				MachineKind:     mk,
-				SoftwareVersion: draftPlan.GetTreeCommit(),
-				Device:          device,
-				Packages:        draftReport.Missing,
-				Model:           resolvedDraftModel,
-			}
-			if _, err := compiler.Compile(ctx, resolvedDraftModel, draftReq); err != nil {
-				return fmt.Errorf("compiling draft packages: %w", err)
-			}
-			draftReport, err = kernelplan.CheckPackages(ctx, store, resolvedDraftModel, draftPlan, draftSegments, mk)
-			if err != nil {
-				return fmt.Errorf("checking draft packages: %w", err)
-			}
-			if len(draftReport.Missing) > 0 {
-				var missingNames []string
-				for _, m := range draftReport.Missing {
-					missingNames = append(missingNames, m.Name)
-				}
-				return fmt.Errorf("required draft package(s) missing from store after build: %s", strings.Join(missingNames, ", "))
+				return fmt.Errorf("required package(s) missing from store after build for program %q: %s", rp.prog.GetName(), strings.Join(missingNames, ", "))
 			}
 		}
 	}
-	if draftReport != nil {
-		report.Required = append(report.Required, draftReport.Required...)
-		report.Present = append(report.Present, draftReport.Present...)
-		report.Missing = append(report.Missing, draftReport.Missing...)
-		report.Failed = append(report.Failed, draftReport.Failed...)
-		report.BodyOutcomes = append(report.BodyOutcomes, draftReport.BodyOutcomes...)
+
+	report := &planpb.PackageReport{
+		Required:     make([]*planpb.Package, 0),
+		Present:      make([]*planpb.Package, 0),
+		Missing:      make([]*planpb.Package, 0),
+		Failed:       make([]*planpb.CompileFailure, 0),
+		BodyOutcomes: make([]*planpb.BodyCompileOutcome, 0),
+		MachineKind:  mk,
+	}
+	seenOutcomes := make(map[string]bool)
+	for _, rp := range resolved {
+		if rp.report == nil {
+			continue
+		}
+		report.Required = append(report.Required, rp.report.Required...)
+		report.Present = append(report.Present, rp.report.Present...)
+		report.Missing = append(report.Missing, rp.report.Missing...)
+		report.Failed = append(report.Failed, rp.report.Failed...)
+		for _, bo := range rp.report.BodyOutcomes {
+			k := bo.GetOp() + "\x00" + bo.GetBody() + "\x00" + bo.GetMachineKind() + "\x00" + bo.GetSoftwareVersion()
+			if !seenOutcomes[k] {
+				seenOutcomes[k] = true
+				report.BodyOutcomes = append(report.BodyOutcomes, bo)
+			}
+		}
 	}
 	var out []byte
 	if writeJSON {
@@ -672,64 +747,69 @@ func applyTorchCompile(plan *planpb.PlanFile, cat *planpb.KernelCatalog, machine
 		}
 	}
 
-	plan.Knobs = nil
-	sitesByID := make(map[string]*planpb.PlanSite, len(plan.GetSites()))
-	for _, site := range plan.GetSites() {
-		if site != nil && site.GetId() != "" {
-			sitesByID[site.GetId()] = site
-		}
-	}
-
-	for _, seg := range plan.GetSegments() {
-		if seg == nil {
+	for _, prog := range plan.GetPrograms() {
+		if prog == nil {
 			continue
 		}
-		seg.PackageKey = ""
-		hasUnlowerable := false
-		for _, cs := range seg.GetCallSites() {
-			if cs == nil || cs.Op == "" {
+		prog.Knobs = nil
+		sitesByID := make(map[string]*planpb.PlanSite, len(prog.GetSites()))
+		for _, site := range prog.GetSites() {
+			if site != nil && site.GetId() != "" {
+				sitesByID[site.GetId()] = site
+			}
+		}
+
+		for _, seg := range prog.GetSegments() {
+			if seg == nil {
 				continue
 			}
-			bodies := bodiesByOp[cs.Op]
-			if len(bodies) == 0 {
-				if !seg.Host {
+			seg.PackageKey = ""
+			hasUnlowerable := false
+			for _, cs := range seg.GetCallSites() {
+				if cs == nil || cs.Op == "" {
+					continue
+				}
+				bodies := bodiesByOp[cs.Op]
+				if len(bodies) == 0 {
+					if !seg.Host {
+						hasUnlowerable = true
+					}
+					continue
+				}
+				refBody, ok := resolveReferenceBody(bodies, deviceType)
+				if !ok {
+					return fmt.Errorf("torch-compile: op %q has no reference body in kernel catalog for device %q", cs.Op, deviceType)
+				}
+				if site := sitesByID[cs.Node]; site != nil {
+					site.Body = refBody.GetName()
+					site.BodyReason = nil
+				}
+				if cs.Body != "" {
+					cs.Body = refBody.GetName()
+					cs.BodyReason = nil
+				}
+				if !seg.Host && !refBody.GetLowerable() {
 					hasUnlowerable = true
 				}
-				continue
 			}
-			refBody, ok := resolveReferenceBody(bodies, deviceType)
-			if !ok {
-				return fmt.Errorf("torch-compile: op %q has no reference body in kernel catalog for device %q", cs.Op, deviceType)
-			}
-			if site := sitesByID[cs.Node]; site != nil {
-				site.Body = refBody.GetName()
-				site.BodyReason = nil
-			}
-			if cs.Body != "" {
-				cs.Body = refBody.GetName()
-				cs.BodyReason = nil
-			}
-			if !seg.Host && !refBody.GetLowerable() {
-				hasUnlowerable = true
+			if !seg.Host && hasUnlowerable && kernelplan.SaysPackage(seg.Run) {
+				seg.Run = planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH
 			}
 		}
-		if !seg.Host && hasUnlowerable && kernelplan.SaysPackage(seg.Run) {
-			seg.Run = planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH
-		}
-	}
 
-	if len(plan.Segments) > 0 {
-		pkgs, err := kernelplan.RequiredPackages(plan, plan.Segments, machineKind)
-		if err != nil {
-			return fmt.Errorf("recompute torch-compile package keys: %w", err)
-		}
-		pkgKeys := make(map[string]string, len(pkgs))
-		for _, pkg := range pkgs {
-			pkgKeys[pkg.Name] = pkg.Key
-		}
-		for _, seg := range plan.Segments {
-			if seg != nil {
-				seg.PackageKey = pkgKeys[seg.Name]
+		if len(prog.Segments) > 0 {
+			pkgs, err := kernelplan.RequiredPackagesForProgram(plan.GetTreeCommit(), prog, prog.Segments, machineKind)
+			if err != nil {
+				return fmt.Errorf("recompute torch-compile package keys for program %q: %w", prog.GetName(), err)
+			}
+			pkgKeys := make(map[string]string, len(pkgs))
+			for _, pkg := range pkgs {
+				pkgKeys[pkg.Name] = pkg.Key
+			}
+			for _, seg := range prog.Segments {
+				if seg != nil {
+					seg.PackageKey = pkgKeys[seg.Name]
+				}
 			}
 		}
 	}
@@ -936,11 +1016,11 @@ func cmdPlanEmit(ctx context.Context, args []string) error {
 	return os.WriteFile(*out, data, 0644)
 }
 
-func planHasCompiledPackages(plan *planpb.PlanFile) bool {
-	if plan == nil {
+func programHasCompiledPackages(prog *planpb.Program) bool {
+	if prog == nil {
 		return false
 	}
-	for _, seg := range plan.GetSegments() {
+	for _, seg := range prog.GetSegments() {
 		if seg == nil {
 			continue
 		}
@@ -955,18 +1035,20 @@ func applyPlainTorch(plan *planpb.PlanFile) {
 	if plan == nil {
 		return
 	}
-	plan.Knobs = nil
-	for _, site := range plan.GetSites() {
-		site.Body = "reference"
-	}
-	for _, seg := range plan.GetSegments() {
-		seg.Run = planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH
-		seg.PackageKey = ""
+	for _, prog := range plan.GetPrograms() {
+		if prog == nil {
+			continue
+		}
+		prog.Knobs = nil
+		for _, site := range prog.GetSites() {
+			site.Body = "reference"
+		}
+		for _, seg := range prog.GetSegments() {
+			seg.Run = planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH
+			seg.PackageKey = ""
+		}
 	}
 	plan.PlanHash = ""
-	if draft := plan.GetSpeculation().GetDraftPlan(); draft != nil {
-		applyPlainTorch(draft)
-	}
 }
 
 // cmdPlanSegments inspects the exported graph in an artifact and lists its

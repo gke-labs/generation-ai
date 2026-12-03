@@ -355,11 +355,22 @@ func TestPlanArtifact_Speculation(t *testing.T) {
 		if p.GetSpeculation().GetDepth() != defaultRequestedSpeculationDepth {
 			t.Fatalf("depth = %d, want %d", p.GetSpeculation().GetDepth(), defaultRequestedSpeculationDepth)
 		}
-		if p.GetSpeculation().GetDraftArtifact() != draftDir {
-			t.Fatalf("draft_artifact = %q, want %q", p.GetSpeculation().GetDraftArtifact(), draftDir)
+		if p.GetSpeculation().GetVerifyProgram() != ProgramNameVerify {
+			t.Fatalf("verify_program = %q, want %q", p.GetSpeculation().GetVerifyProgram(), ProgramNameVerify)
 		}
-		if len(p.Segments) != 0 {
-			t.Fatalf("speculative plan should omit segments, got %d", len(p.Segments))
+		if p.GetSpeculation().GetDraftProgram() != ProgramNameDraft {
+			t.Fatalf("draft_program = %q, want %q", p.GetSpeculation().GetDraftProgram(), ProgramNameDraft)
+		}
+		draftProg := ProgramByName(p, ProgramNameDraft)
+		if draftProg == nil || draftProg.GetArtifact() != draftDir {
+			t.Fatalf("draft program = %+v, want artifact %q", draftProg, draftDir)
+		}
+		verifyProg := ProgramByName(p, ProgramNameVerify)
+		if verifyProg == nil {
+			t.Fatal("missing verify program")
+		}
+		if len(verifyProg.Segments) != 0 {
+			t.Fatalf("speculative plan without verify graph should omit segments, got %d", len(verifyProg.Segments))
 		}
 	})
 
@@ -368,7 +379,12 @@ func TestPlanArtifact_Speculation(t *testing.T) {
 			Speculation: &planpb.SpeculationPlan{
 				Policy:        planpb.SpeculationPolicy_SPECULATION_POLICY_FIXED,
 				Depth:         4,
-				DraftArtifact: draftDir,
+				VerifyProgram: ProgramNameVerify,
+				DraftProgram:  ProgramNameDraft,
+			},
+			Programs: []*planpb.Program{
+				{Name: ProgramNameVerify, Graph: "verify.pt2"},
+				{Name: ProgramNameDraft, Graph: "decode.pt2", Artifact: draftDir},
 			},
 			Stats: &planpb.PlanExecutionStats{
 				DraftedByPosition:  []int64{100, 100, 100, 100},
@@ -394,7 +410,12 @@ func TestPlanArtifact_Speculation(t *testing.T) {
 			Speculation: &planpb.SpeculationPlan{
 				Policy:        planpb.SpeculationPolicy_SPECULATION_POLICY_FIXED,
 				Depth:         3,
-				DraftArtifact: draftDir,
+				VerifyProgram: ProgramNameVerify,
+				DraftProgram:  ProgramNameDraft,
+			},
+			Programs: []*planpb.Program{
+				{Name: ProgramNameVerify, Graph: "verify.pt2"},
+				{Name: ProgramNameDraft, Graph: "decode.pt2", Artifact: draftDir},
 			},
 			Stats: &planpb.PlanExecutionStats{
 				DraftedByPosition:  []int64{100, 100, 100},
@@ -555,43 +576,59 @@ func TestPlanArtifact_Speculation(t *testing.T) {
 			t.Fatalf("PlanArtifact(spec): %v", err)
 		}
 
-		if len(specPlan.Segments) != 1 {
-			t.Fatalf("spec segments = %d, want 1", len(specPlan.Segments))
+		decodeProg := ProgramByName(decodePlan, ProgramNameDecode)
+		if decodeProg == nil || len(decodeProg.Segments) != 1 {
+			t.Fatalf("decode program segments = %+v, want 1 segment", decodeProg)
 		}
-		if specPlan.Segments[0].Run != planpb.SegmentRun_SEGMENT_RUN_CAPTURED {
-			t.Errorf("spec segment run = %v, want SEGMENT_RUN_CAPTURED", specPlan.Segments[0].Run)
+
+		verifyProg := ProgramByName(specPlan, ProgramNameVerify)
+		if verifyProg == nil || len(verifyProg.Segments) != 1 {
+			t.Fatalf("verify program segments = %+v, want 1 segment", verifyProg)
 		}
-		if specPlan.Segments[0].PackageKey == "" {
+		if verifyProg.Segments[0].Run != planpb.SegmentRun_SEGMENT_RUN_CAPTURED {
+			t.Errorf("spec segment run = %v, want SEGMENT_RUN_CAPTURED", verifyProg.Segments[0].Run)
+		}
+		if verifyProg.Segments[0].PackageKey == "" {
 			t.Fatal("spec segment has empty PackageKey")
 		}
-		if specPlan.Segments[0].PackageKey == decodePlan.Segments[0].PackageKey {
-			t.Fatalf("verify PackageKey (%s) must differ from decode PackageKey", specPlan.Segments[0].PackageKey)
+		if verifyProg.Segments[0].PackageKey == decodeProg.Segments[0].PackageKey {
+			t.Fatalf("verify PackageKey (%s) must differ from decode PackageKey", verifyProg.Segments[0].PackageKey)
 		}
 		var sawTriton bool
-		for _, s := range specPlan.Sites {
+		for _, s := range verifyProg.Sites {
 			if s.Id == "int4_0" && s.Body == "gpu_triton" {
 				sawTriton = true
 			}
 		}
 		if !sawTriton {
-			t.Errorf("expected gpu_triton body on verify int4_0 site, got sites=%+v", specPlan.Sites)
+			t.Errorf("expected gpu_triton body on verify int4_0 site, got sites=%+v", verifyProg.Sites)
 		}
 
 		sp := specPlan.GetSpeculation()
-		if sp.GetDraftModel() != "Qwen/Qwen3-0.6B" {
-			t.Errorf("DraftModel = %q, want %q", sp.GetDraftModel(), "Qwen/Qwen3-0.6B")
+		if sp.GetVerifyProgram() != ProgramNameVerify {
+			t.Errorf("VerifyProgram = %q, want %q", sp.GetVerifyProgram(), ProgramNameVerify)
 		}
-		dp := sp.GetDraftPlan()
+		if sp.GetDraftProgram() != ProgramNameDraft {
+			t.Errorf("DraftProgram = %q, want %q", sp.GetDraftProgram(), ProgramNameDraft)
+		}
+		dp := ProgramByName(specPlan, ProgramNameDraft)
 		if dp == nil || len(dp.Segments) != 1 {
-			t.Fatalf("DraftPlan segments = %+v, want 1 segment", dp)
+			t.Fatalf("draft program segments = %+v, want 1 segment", dp)
+		}
+		if dp.GetModel() != "Qwen/Qwen3-0.6B" {
+			t.Errorf("draft program Model = %q, want %q", dp.GetModel(), "Qwen/Qwen3-0.6B")
+		}
+		if dp.GetArtifact() != draftSpeedDir {
+			t.Errorf("draft program Artifact = %q, want %q", dp.GetArtifact(), draftSpeedDir)
 		}
 		if dp.Segments[0].Run != planpb.SegmentRun_SEGMENT_RUN_CAPTURED || dp.Segments[0].PackageKey == "" {
-			t.Errorf("DraftPlan segment = %+v, want SEGMENT_RUN_CAPTURED with PackageKey", dp.Segments[0])
+			t.Errorf("draft program segment = %+v, want SEGMENT_RUN_CAPTURED with PackageKey", dp.Segments[0])
 		}
 
-		// PlanHash must ignore TreeCommit on DraftPlan as well as on the outer PlanFile.
+		// PlanHash must ignore TreeCommit and execution measurements across all programs.
 		clone := proto.Clone(specPlan).(*planpb.PlanFile)
-		clone.Speculation.DraftPlan.TreeCommit = "mutated-provenance"
+		clone.TreeCommit = "mutated-provenance"
+		ProgramByName(clone, ProgramNameDraft).Segments[0].TotalMeasuredTimeUs = proto.Float64(42.0)
 		h1, err := PlanHash(specPlan)
 		if err != nil {
 			t.Fatalf("PlanHash(specPlan): %v", err)
@@ -601,7 +638,7 @@ func TestPlanArtifact_Speculation(t *testing.T) {
 			t.Fatalf("PlanHash(clone): %v", err)
 		}
 		if h1 != h2 {
-			t.Errorf("PlanHash changed when only DraftPlan.TreeCommit changed: %s vs %s", h1, h2)
+			t.Errorf("PlanHash changed when only TreeCommit or measurements changed: %s vs %s", h1, h2)
 		}
 
 		// Without target graph bytes (for example client-side speculation
@@ -613,11 +650,11 @@ func TestPlanArtifact_Speculation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("PlanArtifact(no graphs, empty tree commit): %v", err)
 		}
-		if len(noGraphPlan.GetSegments()) != 0 {
-			t.Errorf("no-graph target segments = %d, want 0", len(noGraphPlan.GetSegments()))
+		if len(ProgramByName(noGraphPlan, ProgramNameVerify).GetSegments()) != 0 {
+			t.Errorf("no-graph verify segments = %d, want 0", len(ProgramByName(noGraphPlan, ProgramNameVerify).GetSegments()))
 		}
-		if len(noGraphPlan.GetSpeculation().GetDraftPlan().GetSegments()) != 0 {
-			t.Errorf("no-graph draft segments = %d, want 0", len(noGraphPlan.GetSpeculation().GetDraftPlan().GetSegments()))
+		if len(ProgramByName(noGraphPlan, ProgramNameDraft).GetSegments()) != 0 {
+			t.Errorf("no-graph draft segments = %d, want 0", len(ProgramByName(noGraphPlan, ProgramNameDraft).GetSegments()))
 		}
 	})
 }

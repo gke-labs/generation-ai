@@ -179,13 +179,97 @@ func ReadDocument(path string, msg proto.Message) error {
 	return nil
 }
 
+const (
+	// ProgramNameDecode names the default single-token decode program in a PlanFile.
+	ProgramNameDecode = "decode"
+	// ProgramNameVerify names the multi-token target verification program in a speculative PlanFile.
+	ProgramNameVerify = "verify"
+	// ProgramNameDraft names the separate draft-model decode program in a speculative PlanFile.
+	ProgramNameDraft = "draft"
+)
+
+// ProgramByName returns the named program in plan, or nil if no program matches.
+func ProgramByName(plan *planpb.PlanFile, name string) *planpb.Program {
+	if plan == nil || name == "" {
+		return nil
+	}
+	for _, prog := range plan.Programs {
+		if prog != nil && prog.Name == name {
+			return prog
+		}
+	}
+	return nil
+}
+
+// PrimaryProgram returns the primary executable program of plan.
+// For a speculative plan that names verify_program, it returns that program.
+// Otherwise it returns the first program with an empty Artifact (belonging to
+// the primary artifact) or the first program in plan.Programs.
+func PrimaryProgram(plan *planpb.PlanFile) *planpb.Program {
+	if plan == nil || len(plan.Programs) == 0 {
+		return nil
+	}
+	if vp := plan.GetSpeculation().GetVerifyProgram(); vp != "" {
+		if prog := ProgramByName(plan, vp); prog != nil {
+			return prog
+		}
+	}
+	for _, prog := range plan.Programs {
+		if prog != nil && prog.Artifact == "" {
+			return prog
+		}
+	}
+	return plan.Programs[0]
+}
+
+// ValidatePrograms validates every program in plan and any program references
+// carried by plan.Speculation.
+func ValidatePrograms(plan *planpb.PlanFile) error {
+	if plan == nil {
+		return nil
+	}
+	seen := make(map[string]bool, len(plan.Programs))
+	for _, prog := range plan.Programs {
+		if prog == nil {
+			continue
+		}
+		if prog.Name != "" {
+			if seen[prog.Name] {
+				return fmt.Errorf("duplicate program %q in plan", prog.Name)
+			}
+			seen[prog.Name] = true
+		}
+		if err := ValidateSegmentPackageKeys(prog.Segments); err != nil {
+			if prog.Name != "" {
+				return fmt.Errorf("program %q: %w", prog.Name, err)
+			}
+			return err
+		}
+	}
+	if sp := plan.Speculation; sp != nil && sp.Policy != planpb.SpeculationPolicy_SPECULATION_POLICY_UNSPECIFIED {
+		if sp.VerifyProgram != "" && len(plan.Programs) > 0 && ProgramByName(plan, sp.VerifyProgram) == nil {
+			return fmt.Errorf("speculation verify_program %q not found in plan programs", sp.VerifyProgram)
+		}
+		if sp.DraftProgram != "" {
+			dp := ProgramByName(plan, sp.DraftProgram)
+			if dp == nil {
+				return fmt.Errorf("speculation draft_program %q not found in plan programs", sp.DraftProgram)
+			}
+			if dp.Artifact == "" {
+				return fmt.Errorf("speculation draft_program %q has empty artifact", sp.DraftProgram)
+			}
+		}
+	}
+	return nil
+}
+
 // ReadPlan reads and unmarshals a PlanFile from a binary or JSON file.
 func ReadPlan(path string) (*planpb.PlanFile, error) {
 	var p planpb.PlanFile
 	if err := ReadDocument(path, &p); err != nil {
 		return nil, fmt.Errorf("read plan: %w", err)
 	}
-	if err := ValidateSegmentPackageKeys(p.Segments); err != nil {
+	if err := ValidatePrograms(&p); err != nil {
 		return nil, fmt.Errorf("read plan: %w", err)
 	}
 	return &p, nil
@@ -198,27 +282,29 @@ func stripForHash(p *planpb.PlanFile) {
 	p.TreeCommit = ""
 	p.Stats = nil
 	p.PlanHash = ""
-	for _, s := range p.Sites {
-		s.Stats = nil
-		s.ExecutedBodies = nil
-		s.Measured = false
-	}
-	for _, seg := range p.Segments {
-		if seg != nil {
-			seg.TotalMeasuredTimeUs = nil
+	for _, prog := range p.Programs {
+		if prog == nil {
+			continue
 		}
-	}
-	if p.Speculation != nil && p.Speculation.DraftPlan != nil {
-		stripForHash(p.Speculation.DraftPlan)
+		for _, s := range prog.Sites {
+			s.Stats = nil
+			s.ExecutedBodies = nil
+			s.Measured = false
+		}
+		for _, seg := range prog.Segments {
+			if seg != nil {
+				seg.TotalMeasuredTimeUs = nil
+			}
+		}
 	}
 }
 
 // PlanHash computes the SHA-256 digest representing the plan's identity in Go.
 // It covers what the planner decided for this artifact and machine:
-// artifact_md5, goal, sites (excluding each site's execution measurements), knobs, segments, and speculation.
-// It excludes build provenance (tree_commit), execution measurements
-// (PlanFile.stats, each PlanSite's stats/executed_bodies/measured, and each Segment.total_measured_time_us),
-// and any existing plan_hash.
+// artifact_md5, goal, programs (excluding per-site and per-segment execution
+// measurements), and speculation. It excludes build provenance (tree_commit),
+// execution measurements (PlanFile.stats, each PlanSite's stats/executed_bodies/measured,
+// and each Segment.total_measured_time_us), and any existing plan_hash.
 func PlanHash(p *planpb.PlanFile) (string, error) {
 	if p == nil {
 		return "", errors.New("cannot compute hash of nil plan")
@@ -234,19 +320,14 @@ func PlanHash(p *planpb.PlanFile) (string, error) {
 }
 
 // EnsurePlanIdentity computes the plan's identity in Go and sets PlanHash.
-// It refuses plans with invalid segment package keys or a PlanHash that does
-// not match the computed identity.
+// It refuses plans with invalid programs, invalid segment package keys, or a
+// PlanHash that does not match the computed identity.
 func EnsurePlanIdentity(p *planpb.PlanFile) error {
 	if p == nil {
 		return nil
 	}
-	if err := ValidateSegmentPackageKeys(p.Segments); err != nil {
+	if err := ValidatePrograms(p); err != nil {
 		return err
-	}
-	if p.Speculation != nil && p.Speculation.DraftPlan != nil {
-		if err := EnsurePlanIdentity(p.Speculation.DraftPlan); err != nil {
-			return fmt.Errorf("draft plan: %w", err)
-		}
 	}
 	h, err := PlanHash(p)
 	if err != nil {
@@ -722,22 +803,22 @@ func PlanSites(
 	return planSites, nil
 }
 
-// JoinPlan joins plan implementation choices to call sites in segments by graph node name.
-// It sets Body and BodyReason on each CallSite. If any call site in the segments is not present in the plan,
-// or if any call site entry in the plan is not present in the segments, it returns an error naming the unmatched site.
-func JoinPlan(segments []*planpb.Segment, plan *planpb.PlanFile) error {
-	if plan == nil {
+// JoinProgram joins one program's implementation choices and segment settings
+// to call sites in segments by graph node name. It sets Body and BodyReason on
+// each CallSite, refusing unmatched call sites or unmatched planned sites.
+func JoinProgram(segments []*planpb.Segment, prog *planpb.Program) error {
+	if prog == nil {
 		return nil
 	}
-	planSites := make(map[string]*planpb.PlanSite, len(plan.Sites))
-	for _, ps := range plan.Sites {
+	planSites := make(map[string]*planpb.PlanSite, len(prog.Sites))
+	for _, ps := range prog.Sites {
 		if _, exists := planSites[ps.Id]; exists {
 			return fmt.Errorf("duplicate site in plan: %q", ps.Id)
 		}
 		planSites[ps.Id] = ps
 	}
 
-	matched := make(map[string]bool, len(plan.Sites))
+	matched := make(map[string]bool, len(prog.Sites))
 	for _, seg := range segments {
 		for _, cs := range seg.CallSites {
 			ps, ok := planSites[cs.Node]
@@ -758,12 +839,12 @@ func JoinPlan(segments []*planpb.Segment, plan *planpb.PlanFile) error {
 		}
 	}
 
-	if len(plan.Segments) > 0 {
-		if err := ValidateSegmentPackageKeys(plan.Segments); err != nil {
+	if len(prog.Segments) > 0 {
+		if err := ValidateSegmentPackageKeys(prog.Segments); err != nil {
 			return err
 		}
-		planSegsByName := make(map[string]*planpb.Segment, len(plan.Segments))
-		for _, ps := range plan.Segments {
+		planSegsByName := make(map[string]*planpb.Segment, len(prog.Segments))
+		for _, ps := range prog.Segments {
 			if ps != nil && ps.Name != "" {
 				planSegsByName[ps.Name] = ps
 			}
@@ -780,6 +861,15 @@ func JoinPlan(segments []*planpb.Segment, plan *planpb.PlanFile) error {
 	}
 
 	return nil
+}
+
+// JoinPlan joins the primary program's implementation choices to call sites in
+// segments by graph node name.
+func JoinPlan(segments []*planpb.Segment, plan *planpb.PlanFile) error {
+	if plan == nil {
+		return nil
+	}
+	return JoinProgram(segments, PrimaryProgram(plan))
 }
 
 // KnobTypes returns a map of knob names to their protobuf kinds, derived
@@ -860,7 +950,7 @@ type EmitOptions struct {
 	Speculation *SpeculationOptions
 }
 
-func draftModelFromManifest(manifestBytes []byte) string {
+func modelFromManifestBytes(manifestBytes []byte) string {
 	var m struct {
 		Source struct {
 			Repo string `json:"repo"`
@@ -876,39 +966,132 @@ func draftModelFromManifest(manifestBytes []byte) string {
 	return m.Model
 }
 
-func planDraftArtifact(ctx context.Context, draftDir string, opts EmitOptions) (*planpb.PlanFile, string, error) {
-	manifestBytes, err := os.ReadFile(filepath.Join(draftDir, "manifest.json"))
-	if err != nil {
-		return nil, "", fmt.Errorf("read draft manifest.json: %w", err)
+type programInput struct {
+	name          string
+	graph         string
+	artifact      string
+	manifestBytes []byte
+	bindingBytes  []byte
+	graphBytes    []byte
+	table         *planpb.KernelTable
+	rowCounts     []int
+}
+
+func emitBaseProgram(
+	name string,
+	graph string,
+	artifact string,
+	manifestBytes []byte,
+	bindingBytes []byte,
+	rowCounts []int,
+) (*planpb.Program, error) {
+	if len(rowCounts) == 0 {
+		rowCounts = append([]int{}, DefaultRowCounts...)
 	}
-	bindingBytes, err := os.ReadFile(filepath.Join(draftDir, "binding.json"))
-	if err != nil {
-		return nil, "", fmt.Errorf("read draft binding.json: %w", err)
+	rc32 := toInt32Slice(rowCounts)
+
+	var manifest Manifest
+	if err := json.Unmarshal(manifestBytes, &manifest); err != nil {
+		return nil, fmt.Errorf("parse manifest: %w", err)
 	}
-	var decodeGraph []byte
-	if len(opts.VerifyGraph) > 0 || len(opts.DecodeGraph) > 0 {
-		decodePath := filepath.Join(draftDir, "decode.pt2")
-		switch data, err := os.ReadFile(decodePath); {
-		case err == nil:
-			decodeGraph = data
-		case !errors.Is(err, os.ErrNotExist):
-			return nil, "", fmt.Errorf("read draft decode.pt2: %w", err)
+	var binding Binding
+	if len(bindingBytes) > 0 {
+		if err := json.Unmarshal(bindingBytes, &binding); err != nil {
+			return nil, fmt.Errorf("parse binding: %w", err)
 		}
 	}
-	draftPlan, err := PlanArtifact(ctx, EmitOptions{
-		ManifestBytes: manifestBytes,
-		BindingBytes:  bindingBytes,
-		DecodeGraph:   decodeGraph,
-		TreeCommit:    opts.TreeCommit,
-		MachineKind:   opts.MachineKind,
-		Goal:          opts.Goal,
-		Catalog:       opts.Catalog,
-		Store:         opts.Store,
+
+	var sites []*planpb.PlanSite
+	sites = append(sites, denseGEMVSites(binding.Bound, rc32)...)
+	sites = append(sites, expertSites(binding.External.Experts, binding.Stacked, manifest.Tensors, rc32)...)
+	sites = append(sites, attentionSites(binding.Bound, rc32)...)
+	sites = append(sites, sumSites(binding.Bound, rc32)...)
+	sites = append(sites, drafterSites(binding.External.Engram, rc32)...)
+
+	return &planpb.Program{
+		Name:        name,
+		Graph:       graph,
+		Model:       modelFromManifestBytes(manifestBytes),
+		Artifact:    artifact,
+		ArtifactMd5: ComputeArtifactMD5(manifestBytes, bindingBytes),
+		Sites:       sites,
+	}, nil
+}
+
+func planProgram(
+	ctx context.Context,
+	in programInput,
+	opts EmitOptions,
+	device string,
+	cat *planpb.KernelCatalog,
+) (*planpb.Program, bool, error) {
+	prog, err := emitBaseProgram(in.name, in.graph, in.artifact, in.manifestBytes, in.bindingBytes, in.rowCounts)
+	if err != nil {
+		return nil, false, err
+	}
+	if len(in.graphBytes) == 0 {
+		return prog, false, nil
+	}
+
+	segments, err := ReadSegmentsFromBytes(in.graphBytes, in.manifestBytes, in.bindingBytes)
+	if err != nil {
+		return nil, false, fmt.Errorf("read segments: %w", err)
+	}
+	var callSites []*planpb.CallSite
+	for _, seg := range segments {
+		if seg != nil {
+			callSites = append(callSites, seg.CallSites...)
+		}
+	}
+	hasCustomOps := len(callSites) > 0
+	for _, seg := range segments {
+		if seg != nil {
+			seg.Run = decideSegmentRunForDevice(seg, hasCustomOps, device, opts.Goal)
+		}
+	}
+	if len(in.rowCounts) > 0 {
+		rowCounts32 := toInt32Slice(in.rowCounts)
+		for _, cs := range callSites {
+			cs.Rows = rowCounts32[0]
+			cs.RowCounts = rowCounts32
+		}
+	}
+	if cat == nil {
+		cat, err = DefaultKernelCatalog()
+		if err != nil {
+			return nil, false, fmt.Errorf("default kernel catalog: %w", err)
+		}
+	}
+	sites, err := PlanSites(ctx, callSites, cat, in.table, device, PlanOptions{
+		Store:           opts.Store,
+		MachineKind:     opts.MachineKind,
+		SoftwareVersion: opts.TreeCommit,
 	})
 	if err != nil {
-		return nil, "", err
+		return nil, false, fmt.Errorf("plan call sites: %w", err)
 	}
-	return draftPlan, draftModelFromManifest(manifestBytes), nil
+	prog.Sites = append(prog.Sites, sites...)
+	prog.Segments = segments
+	if in.table != nil && in.table.Knobs != nil {
+		prog.Knobs = in.table.Knobs
+	}
+
+	// Compute package keys through RequiredPackagesForProgram so PlanArtifact
+	// and RequiredPackagesForProgram agree by construction.
+	pkgs, err := RequiredPackagesForProgram(opts.TreeCommit, prog, prog.Segments, opts.MachineKind)
+	if err != nil {
+		return nil, false, fmt.Errorf("compute package keys: %w", err)
+	}
+	pkgKeys := make(map[string]string, len(pkgs))
+	for _, pkg := range pkgs {
+		pkgKeys[pkg.Name] = pkg.Key
+	}
+	for _, seg := range prog.Segments {
+		if seg != nil {
+			seg.PackageKey = pkgKeys[seg.Name]
+		}
+	}
+	return prog, true, nil
 }
 
 // PlanArtifact builds a physical execution plan for an artifact on the target
@@ -927,95 +1110,70 @@ func PlanArtifact(ctx context.Context, opts EmitOptions) (*planpb.PlanFile, erro
 		return nil, err
 	}
 
-	plan, err := emitBase(opts.ManifestBytes, opts.BindingBytes, opts.TreeCommit, opts.RowCounts)
-	if err != nil {
-		return nil, err
+	plan := &planpb.PlanFile{
+		ArtifactMd5: ComputeArtifactMD5(opts.ManifestBytes, opts.BindingBytes),
+		TreeCommit:  opts.TreeCommit,
+		Goal:        opts.Goal,
 	}
-	plan.Goal = opts.Goal
+
+	primary := programInput{
+		name:          ProgramNameDecode,
+		graph:         "decode.pt2",
+		manifestBytes: opts.ManifestBytes,
+		bindingBytes:  opts.BindingBytes,
+		graphBytes:    opts.DecodeGraph,
+		table:         opts.Table,
+		rowCounts:     opts.RowCounts,
+	}
+	inputs := []programInput{primary}
 
 	if opts.Speculation != nil {
-		specPlan, err := planSpeculation(opts.ManifestBytes, opts.BindingBytes, opts.Speculation)
+		res, err := planSpeculation(opts.ManifestBytes, opts.BindingBytes, opts.Speculation)
 		if err != nil {
 			return nil, fmt.Errorf("plan speculation: %w", err)
 		}
-		if specPlan != nil && specPlan.DraftArtifact != "" {
-			draftPlan, draftModel, err := planDraftArtifact(ctx, specPlan.DraftArtifact, opts)
-			if err != nil {
-				return nil, fmt.Errorf("plan draft artifact %q: %w", specPlan.DraftArtifact, err)
+		if res.plan != nil {
+			plan.Speculation = res.plan
+			inputs[0].name = res.plan.VerifyProgram
+			inputs[0].graph = "verify.pt2"
+			inputs[0].graphBytes = opts.VerifyGraph
+
+			if res.plan.DraftProgram != "" {
+				var draftDecodeGraph []byte
+				if len(opts.VerifyGraph) > 0 || len(opts.DecodeGraph) > 0 {
+					decodePath := filepath.Join(opts.Speculation.DraftArtifact, "decode.pt2")
+					switch data, err := os.ReadFile(decodePath); {
+					case err == nil:
+						draftDecodeGraph = data
+					case !errors.Is(err, os.ErrNotExist):
+						return nil, fmt.Errorf("read draft decode.pt2: %w", err)
+					}
+				}
+				inputs = append(inputs, programInput{
+					name:          res.plan.DraftProgram,
+					graph:         "decode.pt2",
+					artifact:      opts.Speculation.DraftArtifact,
+					manifestBytes: res.draftManifest,
+					bindingBytes:  res.draftBinding,
+					graphBytes:    draftDecodeGraph,
+				})
 			}
-			specPlan.DraftPlan = draftPlan
-			specPlan.DraftModel = draftModel
 		}
-		plan.Speculation = specPlan
 	}
 
-	// Speculative plans execute verify.pt2 on the hot path; non-speculative plans
-	// execute decode.pt2. Plan segments, sites, and package keys from the active graph.
-	graphBytes := opts.DecodeGraph
-	if plan.Speculation != nil {
-		graphBytes = opts.VerifyGraph
+	anyGraph := false
+	for _, in := range inputs {
+		prog, hasGraph, err := planProgram(ctx, in, opts, device, opts.Catalog)
+		if err != nil {
+			return nil, fmt.Errorf("plan program %q: %w", in.name, err)
+		}
+		if hasGraph {
+			anyGraph = true
+		}
+		plan.Programs = append(plan.Programs, prog)
 	}
-	if len(graphBytes) > 0 {
-		segments, err := ReadSegmentsFromBytes(graphBytes, opts.ManifestBytes, opts.BindingBytes)
-		if err != nil {
-			return nil, fmt.Errorf("read segments: %w", err)
-		}
-		var callSites []*planpb.CallSite
-		for _, seg := range segments {
-			if seg != nil {
-				callSites = append(callSites, seg.CallSites...)
-			}
-		}
-		hasCustomOps := len(callSites) > 0
-		for _, seg := range segments {
-			if seg != nil {
-				seg.Run = decideSegmentRunForDevice(seg, hasCustomOps, device, opts.Goal)
-			}
-		}
-		if len(opts.RowCounts) > 0 {
-			rowCounts32 := toInt32Slice(opts.RowCounts)
-			for _, cs := range callSites {
-				cs.Rows = rowCounts32[0]
-				cs.RowCounts = rowCounts32
-			}
-		}
-		cat := opts.Catalog
-		if cat == nil {
-			cat, err = DefaultKernelCatalog()
-			if err != nil {
-				return nil, fmt.Errorf("default kernel catalog: %w", err)
-			}
-		}
-		sites, err := PlanSites(ctx, callSites, cat, opts.Table, device, PlanOptions{
-			Store:           opts.Store,
-			MachineKind:     opts.MachineKind,
-			SoftwareVersion: opts.TreeCommit,
-		})
-		if err != nil {
-			return nil, fmt.Errorf("plan call sites: %w", err)
-		}
-		plan.Sites = append(plan.Sites, sites...)
-		plan.Segments = segments
-		if opts.Table != nil && opts.Table.Knobs != nil {
-			plan.Knobs = opts.Table.Knobs
-		}
 
-		// Compute package keys through RequiredPackages so PlanArtifact and
-		// RequiredPackages agree by construction.
-		pkgs, err := RequiredPackages(plan, plan.Segments, opts.MachineKind)
-		if err != nil {
-			return nil, fmt.Errorf("compute package keys: %w", err)
-		}
-		pkgKeys := make(map[string]string, len(pkgs))
-		for _, pkg := range pkgs {
-			pkgKeys[pkg.Name] = pkg.Key
-		}
-		for _, seg := range plan.Segments {
-			if seg != nil {
-				seg.PackageKey = pkgKeys[seg.Name]
-			}
-		}
-	} else if opts.Store != nil {
+	if !anyGraph && opts.Store != nil {
 		if opts.TreeCommit == "" {
 			return nil, errors.New("software version is required when querying compile outcomes from store")
 		}
@@ -1052,33 +1210,14 @@ func EmitFromArtifact(manifestBytes, bindingBytes []byte, treeCommit string, row
 }
 
 func emitBase(manifestBytes, bindingBytes []byte, treeCommit string, rowCounts []int) (*planpb.PlanFile, error) {
-	if len(rowCounts) == 0 {
-		rowCounts = append([]int{}, DefaultRowCounts...)
+	prog, err := emitBaseProgram(ProgramNameDecode, "decode.pt2", "", manifestBytes, bindingBytes, rowCounts)
+	if err != nil {
+		return nil, err
 	}
-	rc32 := toInt32Slice(rowCounts)
-
-	var manifest Manifest
-	if err := json.Unmarshal(manifestBytes, &manifest); err != nil {
-		return nil, fmt.Errorf("parse manifest: %w", err)
-	}
-	var binding Binding
-	if len(bindingBytes) > 0 {
-		if err := json.Unmarshal(bindingBytes, &binding); err != nil {
-			return nil, fmt.Errorf("parse binding: %w", err)
-		}
-	}
-
-	var sites []*planpb.PlanSite
-	sites = append(sites, denseGEMVSites(binding.Bound, rc32)...)
-	sites = append(sites, expertSites(binding.External.Experts, binding.Stacked, manifest.Tensors, rc32)...)
-	sites = append(sites, attentionSites(binding.Bound, rc32)...)
-	sites = append(sites, sumSites(binding.Bound, rc32)...)
-	sites = append(sites, drafterSites(binding.External.Engram, rc32)...)
-
 	return &planpb.PlanFile{
-		ArtifactMd5: ComputeArtifactMD5(manifestBytes, bindingBytes),
+		ArtifactMd5: prog.ArtifactMd5,
 		TreeCommit:  treeCommit,
-		Sites:       sites,
+		Programs:    []*planpb.Program{prog},
 	}, nil
 }
 

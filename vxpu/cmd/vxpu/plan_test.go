@@ -188,7 +188,7 @@ func TestCmdPlanEmit(t *testing.T) {
 	if plan.TreeCommit != "commit123" {
 		t.Errorf("plan tree_commit = %q, want commit123", plan.TreeCommit)
 	}
-	if len(plan.Sites) == 0 {
+	if len(kernelplan.PrimaryProgram(plan).GetSites()) == 0 {
 		t.Error("expected at least one site in plan")
 	}
 }
@@ -592,12 +592,16 @@ func TestCmdPlanEmit_TinyDeepSeek(t *testing.T) {
 
 	// 3. Verify call-site entries match the graph's call sites one for one, by node name,
 	// and that macroscopic family sites are preserved.
-	if len(plan.Sites) != 141 {
-		t.Errorf("plan.Sites count = %d, want 141 (74 artifact family sites + 67 call sites)", len(plan.Sites))
+	prog := kernelplan.PrimaryProgram(plan)
+	if prog == nil {
+		t.Fatal("expected primary program in emitted plan")
+	}
+	if len(prog.Sites) != 141 {
+		t.Errorf("plan primary program Sites count = %d, want 141 (74 artifact family sites + 67 call sites)", len(prog.Sites))
 	}
 
 	var callSiteEntries []*planpb.PlanSite
-	for _, ps := range plan.Sites {
+	for _, ps := range prog.Sites {
 		if ps.Body != "" {
 			callSiteEntries = append(callSiteEntries, ps)
 		}
@@ -640,21 +644,22 @@ func TestCmdPlanEmit_TinyDeepSeek(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadPlan golden failed: %v", err)
 	}
-	if len(goldenPlan.Sites) != len(callSiteEntries) {
-		t.Fatalf("golden sites count = %d, plan sites count = %d", len(goldenPlan.Sites), len(callSiteEntries))
+	goldenSites := kernelplan.PrimaryProgram(goldenPlan).GetSites()
+	if len(goldenSites) != len(callSiteEntries) {
+		t.Fatalf("golden sites count = %d, plan sites count = %d", len(goldenSites), len(callSiteEntries))
 	}
 	for i := range callSiteEntries {
-		if callSiteEntries[i].Id != goldenPlan.Sites[i].Id {
-			t.Errorf("site[%d] id = %q, want %q", i, callSiteEntries[i].Id, goldenPlan.Sites[i].Id)
+		if callSiteEntries[i].Id != goldenSites[i].Id {
+			t.Errorf("site[%d] id = %q, want %q", i, callSiteEntries[i].Id, goldenSites[i].Id)
 		}
-		if callSiteEntries[i].Body != goldenPlan.Sites[i].Body {
-			t.Errorf("site[%d] %q body = %q, want golden body %q", i, callSiteEntries[i].Id, callSiteEntries[i].Body, goldenPlan.Sites[i].Body)
+		if callSiteEntries[i].Body != goldenSites[i].Body {
+			t.Errorf("site[%d] %q body = %q, want golden body %q", i, callSiteEntries[i].Id, callSiteEntries[i].Body, goldenSites[i].Body)
 		}
-		if callSiteEntries[i].Kind != goldenPlan.Sites[i].Kind {
-			t.Errorf("site[%d] %q kind = %v, want golden kind %v", i, callSiteEntries[i].Id, callSiteEntries[i].Kind, goldenPlan.Sites[i].Kind)
+		if callSiteEntries[i].Kind != goldenSites[i].Kind {
+			t.Errorf("site[%d] %q kind = %v, want golden kind %v", i, callSiteEntries[i].Id, callSiteEntries[i].Kind, goldenSites[i].Kind)
 		}
-		if goldenPlan.Sites[i].Strategy != "" {
-			t.Errorf("golden site[%d] %q strategy = %q, want empty", i, goldenPlan.Sites[i].Id, goldenPlan.Sites[i].Strategy)
+		if goldenSites[i].Strategy != "" {
+			t.Errorf("golden site[%d] %q strategy = %q, want empty", i, goldenSites[i].Id, goldenSites[i].Strategy)
 		}
 	}
 
@@ -682,7 +687,7 @@ func TestCmdPlanEmit_TinyDeepSeek(t *testing.T) {
 	if !slices.Equal(cpuPkgNames, wantPackagedSegments) {
 		t.Errorf("CPU required packages = %v, want %v", cpuPkgNames, wantPackagedSegments)
 	}
-	for _, seg := range plan.Segments {
+	for _, seg := range prog.Segments {
 		if kernelplan.SaysPackage(seg.Run) {
 			want := cpuReqByName[seg.Name]
 			if want == "" {
@@ -713,6 +718,10 @@ func TestCmdPlanEmit_TinyDeepSeek(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadPlan gpuPlan failed: %v", err)
 	}
+	gpuProg := kernelplan.PrimaryProgram(gpuPlan)
+	if gpuProg == nil {
+		t.Fatal("expected primary program in gpuPlan")
+	}
 	gpuMK, err := kernelplan.MachineKindFromName("g2-standard-48")
 	if err != nil {
 		t.Fatalf("MachineKindFromName GPU: %v", err)
@@ -734,7 +743,7 @@ func TestCmdPlanEmit_TinyDeepSeek(t *testing.T) {
 	if !slices.Equal(gpuPkgNames, wantPackagedSegments) {
 		t.Errorf("GPU required packages = %v, want %v", gpuPkgNames, wantPackagedSegments)
 	}
-	for _, seg := range gpuPlan.Segments {
+	for _, seg := range gpuProg.Segments {
 		if kernelplan.SaysPackage(seg.Run) {
 			want := gpuReqByName[seg.Name]
 			if want == "" {
@@ -773,7 +782,7 @@ func TestCmdPlanEmit_TinyDeepSeek(t *testing.T) {
 
 	// Verify a plan with a package key on a plain-torch segment is refused.
 	badPlan := proto.Clone(plan).(*planpb.PlanFile)
-	for _, seg := range badPlan.Segments {
+	for _, seg := range kernelplan.PrimaryProgram(badPlan).GetSegments() {
 		if !kernelplan.SaysPackage(seg.Run) {
 			seg.PackageKey = "0123456789abcdef0123456789abcdef"
 			break
@@ -795,7 +804,7 @@ func TestCmdPlanEmit_TinyDeepSeek(t *testing.T) {
 	}
 
 	var gpuCallSiteEntries []*planpb.PlanSite
-	for _, ps := range gpuPlan.Sites {
+	for _, ps := range gpuProg.Sites {
 		if ps.Body != "" {
 			gpuCallSiteEntries = append(gpuCallSiteEntries, ps)
 		}
@@ -805,24 +814,25 @@ func TestCmdPlanEmit_TinyDeepSeek(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadPlan golden GPU failed: %v", err)
 	}
-	if len(gpuGoldenPlan.Sites) != len(gpuCallSiteEntries) {
-		t.Fatalf("golden GPU sites count = %d, plan sites count = %d", len(gpuGoldenPlan.Sites), len(gpuCallSiteEntries))
+	gpuGoldenSites := kernelplan.PrimaryProgram(gpuGoldenPlan).GetSites()
+	if len(gpuGoldenSites) != len(gpuCallSiteEntries) {
+		t.Fatalf("golden GPU sites count = %d, plan sites count = %d", len(gpuGoldenSites), len(gpuCallSiteEntries))
 	}
 	for i := range gpuCallSiteEntries {
-		if gpuCallSiteEntries[i].Id != gpuGoldenPlan.Sites[i].Id {
-			t.Errorf("gpu site[%d] id = %q, want %q", i, gpuCallSiteEntries[i].Id, gpuGoldenPlan.Sites[i].Id)
+		if gpuCallSiteEntries[i].Id != gpuGoldenSites[i].Id {
+			t.Errorf("gpu site[%d] id = %q, want %q", i, gpuCallSiteEntries[i].Id, gpuGoldenSites[i].Id)
 		}
-		if gpuCallSiteEntries[i].Body != gpuGoldenPlan.Sites[i].Body {
-			t.Errorf("gpu site[%d] %q body = %q, want golden body %q", i, gpuCallSiteEntries[i].Id, gpuCallSiteEntries[i].Body, gpuGoldenPlan.Sites[i].Body)
+		if gpuCallSiteEntries[i].Body != gpuGoldenSites[i].Body {
+			t.Errorf("gpu site[%d] %q body = %q, want golden body %q", i, gpuCallSiteEntries[i].Id, gpuCallSiteEntries[i].Body, gpuGoldenSites[i].Body)
 		}
-		if gpuCallSiteEntries[i].Kind != gpuGoldenPlan.Sites[i].Kind {
-			t.Errorf("gpu site[%d] %q kind = %v, want golden kind %v", i, gpuCallSiteEntries[i].Id, gpuCallSiteEntries[i].Kind, gpuGoldenPlan.Sites[i].Kind)
+		if gpuCallSiteEntries[i].Kind != gpuGoldenSites[i].Kind {
+			t.Errorf("gpu site[%d] %q kind = %v, want golden kind %v", i, gpuCallSiteEntries[i].Id, gpuCallSiteEntries[i].Kind, gpuGoldenSites[i].Kind)
 		}
-		if gpuGoldenPlan.Sites[i].Strategy != "" {
-			t.Errorf("golden GPU site[%d] %q strategy = %q, want empty", i, gpuGoldenPlan.Sites[i].Id, gpuGoldenPlan.Sites[i].Strategy)
+		if gpuGoldenSites[i].Strategy != "" {
+			t.Errorf("golden GPU site[%d] %q strategy = %q, want empty", i, gpuGoldenSites[i].Id, gpuGoldenSites[i].Strategy)
 		}
 	}
-	for _, ps := range gpuPlan.Sites {
+	for _, ps := range gpuProg.Sites {
 		switch {
 		case strings.HasPrefix(ps.Id, "fp8_linear"):
 			if ps.Body != "gpu-fp8-gemv" {
@@ -884,11 +894,16 @@ func TestCmdPlanEmit_TinyDeepSeek(t *testing.T) {
 		t.Fatalf("JoinPlan failed on complete plan: %v", err)
 	}
 
-	lastSite := plan.Sites[len(plan.Sites)-1]
+	lastSite := prog.Sites[len(prog.Sites)-1]
 	brokenPlan := &planpb.PlanFile{
 		ArtifactMd5: plan.ArtifactMd5,
 		TreeCommit:  plan.TreeCommit,
-		Sites:       plan.Sites[:len(plan.Sites)-1],
+		Programs: []*planpb.Program{{
+			Name:        kernelplan.ProgramNameDecode,
+			Graph:       "decode.pt2",
+			ArtifactMd5: plan.ArtifactMd5,
+			Sites:       prog.Sites[:len(prog.Sites)-1],
+		}},
 	}
 	if err := kernelplan.JoinPlan(segments, brokenPlan); err == nil || !strings.Contains(err.Error(), lastSite.Id) {
 		t.Errorf("JoinPlan with missing site error = %v, want substring %q", err, lastSite.Id)
@@ -897,7 +912,12 @@ func TestCmdPlanEmit_TinyDeepSeek(t *testing.T) {
 	extraPlan := &planpb.PlanFile{
 		ArtifactMd5: plan.ArtifactMd5,
 		TreeCommit:  plan.TreeCommit,
-		Sites:       append(slices.Clone(plan.Sites), &planpb.PlanSite{Id: "extra_site", Body: "ref"}),
+		Programs: []*planpb.Program{{
+			Name:        kernelplan.ProgramNameDecode,
+			Graph:       "decode.pt2",
+			ArtifactMd5: plan.ArtifactMd5,
+			Sites:       append(slices.Clone(prog.Sites), &planpb.PlanSite{Id: "extra_site", Body: "ref"}),
+		}},
 	}
 	if err := kernelplan.JoinPlan(segments, extraPlan); err == nil || !strings.Contains(err.Error(), "extra_site") {
 		t.Errorf("JoinPlan with extra site error = %v, want substring %q", err, "extra_site")
@@ -1499,7 +1519,7 @@ func verifyPlanTreeHTML(t *testing.T, html string, segs []*planpb.Segment, plan 
 	}
 
 	planBodies := make(map[string]string)
-	for _, s := range plan.Sites {
+	for _, s := range kernelplan.PrimaryProgram(plan).GetSites() {
 		if s.Body != "" {
 			planBodies[s.Id] = s.Body
 		}
@@ -1568,7 +1588,7 @@ func verifyRecordTreeHTML(t *testing.T, html string, segs []*planpb.Segment, rec
 		t.Errorf("HTML page missing EXPLAIN ANALYZE label in header")
 	}
 
-	for _, s := range record.Sites {
+	for _, s := range kernelplan.PrimaryProgram(record).GetSites() {
 		if s.Stats != nil && s.Stats.MeasuredUs != nil {
 			siteAnchor := fmt.Sprintf(`id="site-%s"`, s.Id)
 			nodeIdx := strings.Index(html, siteAnchor)
@@ -1752,7 +1772,7 @@ func TestCmdPlanTree_TinyDeepSeek(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read emitted plan: %v", err)
 	}
-	if len(emittedPlan.Sites) == 0 {
+	if len(kernelplan.PrimaryProgram(emittedPlan).GetSites()) == 0 {
 		t.Fatalf("emitted plan has 0 sites")
 	}
 
@@ -1765,9 +1785,10 @@ func TestCmdPlanTree_TinyDeepSeek(t *testing.T) {
 	}
 
 	partialPlan := proto.Clone(emittedPlan).(*planpb.PlanFile)
+	partialProg := kernelplan.PrimaryProgram(partialPlan)
 	var omittedSiteID string
 	var remainingSites []*planpb.PlanSite
-	for _, s := range partialPlan.Sites {
+	for _, s := range partialProg.Sites {
 		if omittedSiteID == "" && graphCallSiteNodes[s.Id] {
 			omittedSiteID = s.Id
 			continue
@@ -1777,7 +1798,7 @@ func TestCmdPlanTree_TinyDeepSeek(t *testing.T) {
 	if omittedSiteID == "" {
 		t.Fatalf("could not find a graph call site to omit from plan")
 	}
-	partialPlan.Sites = remainingSites
+	partialProg.Sites = remainingSites
 	partialPlanPath := filepath.Join(tmpDir, "partial_plan.json")
 	partialData, err := kernelplan.MarshalAsJSON(partialPlan)
 	if err != nil {
@@ -1844,8 +1865,9 @@ func TestCmdPlanTree_TinyDeepSeek(t *testing.T) {
 	var expectedTotalUs float64
 	expectedSegTotals := make(map[string]float64)
 	siteIdx := 0
-	sitesMap := make(map[string]*planpb.PlanSite, len(runRecord.Sites))
-	for _, s := range runRecord.Sites {
+	runProg := kernelplan.PrimaryProgram(runRecord)
+	sitesMap := make(map[string]*planpb.PlanSite, len(runProg.Sites))
+	for _, s := range runProg.Sites {
 		sitesMap[s.Id] = s
 	}
 	var measuredCount int32
@@ -2005,7 +2027,7 @@ func TestCmdPlanTree_TinyDeepSeek(t *testing.T) {
 
 	// 5. Test record whose sites do not match the graph (unmatched measurements shown with count, not dropped)
 	unmatchedRecord := proto.Clone(emittedPlan).(*planpb.PlanFile)
-	unmatchedRecord.Sites = []*planpb.PlanSite{
+	kernelplan.PrimaryProgram(unmatchedRecord).Sites = []*planpb.PlanSite{
 		{
 			Id:    "unmatched_node_alpha",
 			Kind:  planpb.SiteKind_SITE_KIND_DENSE_GEMV,
@@ -2942,24 +2964,29 @@ func TestCmdPlanPackagesWithFailures(t *testing.T) {
 	plan := &planpb.PlanFile{
 		TreeCommit:  "commit123",
 		ArtifactMd5: "artifactmd5",
-		Sites: []*planpb.PlanSite{
-			{Id: "s0", Body: "ref_linear"},
-			{Id: "h1", Body: "ref_linear"},
-			{Id: "s2", Body: "ref_linear"},
-			{Id: "h3", Body: "ref_linear"},
-			{Id: "s4", Body: "ref_linear"},
-			{Id: "h5", Body: "ref_linear"},
-			{Id: "s6", Body: "ref_linear"},
-		},
-		Segments: []*planpb.Segment{
-			{Name: "submod_0", Run: planpb.SegmentRun_SEGMENT_RUN_PACKAGE},
-			{Name: "submod_1", Run: planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH, Host: true},
-			{Name: "submod_2", Run: planpb.SegmentRun_SEGMENT_RUN_PACKAGE},
-			{Name: "submod_3", Run: planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH, Host: true},
-			{Name: "submod_4", Run: planpb.SegmentRun_SEGMENT_RUN_PACKAGE},
-			{Name: "submod_5", Run: planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH, Host: true},
-			{Name: "submod_6", Run: planpb.SegmentRun_SEGMENT_RUN_PACKAGE},
-		},
+		Programs: []*planpb.Program{{
+			Name:        kernelplan.ProgramNameDecode,
+			Graph:       "decode.pt2",
+			ArtifactMd5: "artifactmd5",
+			Sites: []*planpb.PlanSite{
+				{Id: "s0", Body: "ref_linear"},
+				{Id: "h1", Body: "ref_linear"},
+				{Id: "s2", Body: "ref_linear"},
+				{Id: "h3", Body: "ref_linear"},
+				{Id: "s4", Body: "ref_linear"},
+				{Id: "h5", Body: "ref_linear"},
+				{Id: "s6", Body: "ref_linear"},
+			},
+			Segments: []*planpb.Segment{
+				{Name: "submod_0", Run: planpb.SegmentRun_SEGMENT_RUN_PACKAGE},
+				{Name: "submod_1", Run: planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH, Host: true},
+				{Name: "submod_2", Run: planpb.SegmentRun_SEGMENT_RUN_PACKAGE},
+				{Name: "submod_3", Run: planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH, Host: true},
+				{Name: "submod_4", Run: planpb.SegmentRun_SEGMENT_RUN_PACKAGE},
+				{Name: "submod_5", Run: planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH, Host: true},
+				{Name: "submod_6", Run: planpb.SegmentRun_SEGMENT_RUN_PACKAGE},
+			},
+		}},
 	}
 	planBytes, err := proto.Marshal(plan)
 	if err != nil {
@@ -3166,20 +3193,25 @@ func TestCmdPlanPackages(t *testing.T) {
 	plan := &planpb.PlanFile{
 		ArtifactMd5: "cc56a287aa327e84649b8737b964449e",
 		TreeCommit:  "0123456789abcdef0123456789abcdef01234567",
-		Sites: []*planpb.PlanSite{
-			{
-				Id:   "op1",
-				Body: "reference",
+		Programs: []*planpb.Program{{
+			Name:        kernelplan.ProgramNameDecode,
+			Graph:       "decode.pt2",
+			ArtifactMd5: "cc56a287aa327e84649b8737b964449e",
+			Sites: []*planpb.PlanSite{
+				{
+					Id:   "op1",
+					Body: "reference",
+				},
+				{
+					Id:   "op2",
+					Body: "reference",
+				},
 			},
-			{
-				Id:   "op2",
-				Body: "reference",
+			Segments: []*planpb.Segment{
+				{Name: "submod_0", Run: planpb.SegmentRun_SEGMENT_RUN_PACKAGE},
+				{Name: "submod_1", Run: planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH, Host: true},
 			},
-		},
-		Segments: []*planpb.Segment{
-			{Name: "submod_0", Run: planpb.SegmentRun_SEGMENT_RUN_PACKAGE},
-			{Name: "submod_1", Run: planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH, Host: true},
-		},
+		}},
 	}
 	planBytes, err := proto.Marshal(plan)
 	if err != nil {
@@ -3206,7 +3238,8 @@ func TestCmdPlanPackages(t *testing.T) {
 
 	// Plan site absent from graph is refused, naming the site
 	planGhost := proto.Clone(plan).(*planpb.PlanFile)
-	planGhost.Sites = append(planGhost.Sites, &planpb.PlanSite{Id: "ghost_site", Body: "reference"})
+	planGhostProg := kernelplan.PrimaryProgram(planGhost)
+	planGhostProg.Sites = append(planGhostProg.Sites, &planpb.PlanSite{Id: "ghost_site", Body: "reference"})
 	planGhostBytes, _ := proto.Marshal(planGhost)
 	planGhostPath := filepath.Join(tmpDir, "plan_ghost.pb")
 	os.WriteFile(planGhostPath, planGhostBytes, 0644)
@@ -3219,8 +3252,13 @@ func TestCmdPlanPackages(t *testing.T) {
 	planMissing := &planpb.PlanFile{
 		ArtifactMd5: plan.ArtifactMd5,
 		TreeCommit:  plan.TreeCommit,
-		Sites:       []*planpb.PlanSite{{Id: "op1", Body: "reference"}}, // missing op2
-		Segments:    plan.Segments,
+		Programs: []*planpb.Program{{
+			Name:        kernelplan.ProgramNameDecode,
+			Graph:       "decode.pt2",
+			ArtifactMd5: plan.ArtifactMd5,
+			Sites:       []*planpb.PlanSite{{Id: "op1", Body: "reference"}}, // missing op2
+			Segments:    kernelplan.PrimaryProgram(plan).Segments,
+		}},
 	}
 	planMissingBytes, _ := proto.Marshal(planMissing)
 	planMissingPath := filepath.Join(tmpDir, "plan_missing.pb")
@@ -3353,14 +3391,18 @@ func TestPassThroughPlan_NoOpsModel(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read plan failed: %v", err)
 	}
-	if len(plan.Segments) != 1 {
-		t.Fatalf("expected 1 segment in plan, got %d", len(plan.Segments))
+	prog := kernelplan.PrimaryProgram(plan)
+	if prog == nil {
+		t.Fatal("expected primary program in plan")
 	}
-	if plan.Segments[0].Run != planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH {
-		t.Errorf("expected segment run plain torch, got %v", plan.Segments[0].Run)
+	if len(prog.Segments) != 1 {
+		t.Fatalf("expected 1 segment in plan, got %d", len(prog.Segments))
 	}
-	if plan.Segments[0].PackageKey != "" {
-		t.Errorf("expected empty package key on plain torch segment, got %q", plan.Segments[0].PackageKey)
+	if prog.Segments[0].Run != planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH {
+		t.Errorf("expected segment run plain torch, got %v", prog.Segments[0].Run)
+	}
+	if prog.Segments[0].PackageKey != "" {
+		t.Errorf("expected empty package key on plain torch segment, got %q", prog.Segments[0].PackageKey)
 	}
 	if plan.PlanHash == "" {
 		t.Fatal("expected emitted pass-through plan to carry plan_hash, got empty")
@@ -3389,11 +3431,11 @@ func TestPassThroughPlan_NoOpsModel(t *testing.T) {
 	if otherCommitPlan.PlanHash != plan.PlanHash {
 		t.Errorf("pass-through plan_hash changed across tree commits: got %q, want %q", otherCommitPlan.PlanHash, plan.PlanHash)
 	}
-	if len(plan.Sites) == 0 {
+	if len(prog.Sites) == 0 {
 		t.Fatalf("expected macroscopic family sites from binding, got 0")
 	}
 	// A pass-through plan has no substituted bodies for any site:
-	for _, site := range plan.Sites {
+	for _, site := range prog.Sites {
 		if site.Body != "" {
 			t.Errorf("expected body unset in pass-through plan, got %q on site %q", site.Body, site.Id)
 		}
@@ -3401,8 +3443,8 @@ func TestPassThroughPlan_NoOpsModel(t *testing.T) {
 			t.Errorf("expected default strategy, got %q on site %q", site.Strategy, site.Id)
 		}
 	}
-	if plan.Knobs != nil {
-		t.Errorf("expected no knobs in pass-through plan, got: %v", plan.Knobs)
+	if prog.Knobs != nil {
+		t.Errorf("expected no knobs in pass-through plan, got: %v", prog.Knobs)
 	}
 
 	// 3. vxpu plan packages asks for nothing (Required: 0, Missing: 0)
@@ -3511,12 +3553,17 @@ func TestPlanTree_GraphWithOpsDefaultSitesMatchNothing(t *testing.T) {
 	plan := &planpb.PlanFile{
 		ArtifactMd5: md5Val,
 		TreeCommit:  "0123456789abcdef0123456789abcdef01234567",
-		Sites: []*planpb.PlanSite{
-			{
-				Id:       "unmatched_site_0",
-				Strategy: "default",
+		Programs: []*planpb.Program{{
+			Name:        kernelplan.ProgramNameDecode,
+			Graph:       "decode.pt2",
+			ArtifactMd5: md5Val,
+			Sites: []*planpb.PlanSite{
+				{
+					Id:       "unmatched_site_0",
+					Strategy: "default",
+				},
 			},
-		},
+		}},
 	}
 	planBytes, err := proto.Marshal(plan)
 	if err != nil {
@@ -3564,12 +3611,17 @@ func TestCmdPlanPackages_FlagValidation(t *testing.T) {
 	plan := &planpb.PlanFile{
 		ArtifactMd5: "cc56a287aa327e84649b8737b964449e",
 		TreeCommit:  "commit123",
-		Sites: []*planpb.PlanSite{
-			{Id: "s0", Body: "reference"},
-		},
-		Segments: []*planpb.Segment{
-			{Name: "submod_0", Run: planpb.SegmentRun_SEGMENT_RUN_PACKAGE},
-		},
+		Programs: []*planpb.Program{{
+			Name:        kernelplan.ProgramNameDecode,
+			Graph:       "decode.pt2",
+			ArtifactMd5: "cc56a287aa327e84649b8737b964449e",
+			Sites: []*planpb.PlanSite{
+				{Id: "s0", Body: "reference"},
+			},
+			Segments: []*planpb.Segment{
+				{Name: "submod_0", Run: planpb.SegmentRun_SEGMENT_RUN_PACKAGE},
+			},
+		}},
 	}
 	planBytes, _ := proto.Marshal(plan)
 	planPath := filepath.Join(tmpDir, "plan.pb")
@@ -3610,12 +3662,17 @@ func TestCmdPlanPackages_FlagValidation(t *testing.T) {
 	// 3. Plan with no tree commit (software version) fails when --build is set
 	noVersionPlan := &planpb.PlanFile{
 		ArtifactMd5: "cc56a287aa327e84649b8737b964449e",
-		Sites: []*planpb.PlanSite{
-			{Id: "s0", Body: "reference"},
-		},
-		Segments: []*planpb.Segment{
-			{Name: "submod_0", Run: planpb.SegmentRun_SEGMENT_RUN_PACKAGE},
-		},
+		Programs: []*planpb.Program{{
+			Name:        kernelplan.ProgramNameDecode,
+			Graph:       "decode.pt2",
+			ArtifactMd5: "cc56a287aa327e84649b8737b964449e",
+			Sites: []*planpb.PlanSite{
+				{Id: "s0", Body: "reference"},
+			},
+			Segments: []*planpb.Segment{
+				{Name: "submod_0", Run: planpb.SegmentRun_SEGMENT_RUN_PACKAGE},
+			},
+		}},
 	}
 	noVersionBytes, _ := proto.Marshal(noVersionPlan)
 	noVersionPath := filepath.Join(tmpDir, "no_version_plan.pb")
@@ -3660,6 +3717,18 @@ func TestCmdPlanPackages_FlagValidation(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "flag provided but not defined: -report") {
 		t.Fatalf("expected unknown flag error for --report, got: %v", err)
+	}
+
+	// 6. Omitting --model when Program.Model is unset fails with a clear error.
+	err = cmdPlan(ctx, []string{
+		"packages",
+		"--plan", planPath,
+		"--artifact", artRef,
+		"--machine", "c3d-standard-60",
+		"--modelstore", ts.URL,
+	})
+	if err == nil || !strings.Contains(err.Error(), "has no model name; pass --model") {
+		t.Fatalf("expected missing model name error, got: %v", err)
 	}
 }
 
@@ -3940,34 +4009,35 @@ func TestPlanEmit_SegmentRunModes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read CPU plan: %v", err)
 	}
-	if len(cpuPlan.Segments) != 3 {
-		t.Fatalf("got %d segments, want 3", len(cpuPlan.Segments))
+	cpuProg := kernelplan.PrimaryProgram(cpuPlan)
+	if len(cpuProg.GetSegments()) != 3 {
+		t.Fatalf("got %d segments, want 3", len(cpuProg.GetSegments()))
 	}
-	if cpuPlan.Segments[0].Run != planpb.SegmentRun_SEGMENT_RUN_PACKAGE {
-		t.Errorf("submod_0 on CPU: run = %v, want SEGMENT_RUN_PACKAGE", cpuPlan.Segments[0].Run)
+	if cpuProg.Segments[0].Run != planpb.SegmentRun_SEGMENT_RUN_PACKAGE {
+		t.Errorf("submod_0 on CPU: run = %v, want SEGMENT_RUN_PACKAGE", cpuProg.Segments[0].Run)
 	}
-	if cpuPlan.Segments[1].Run != planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH {
-		t.Errorf("submod_1 on CPU: run = %v, want SEGMENT_RUN_PLAIN_TORCH", cpuPlan.Segments[1].Run)
+	if cpuProg.Segments[1].Run != planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH {
+		t.Errorf("submod_1 on CPU: run = %v, want SEGMENT_RUN_PLAIN_TORCH", cpuProg.Segments[1].Run)
 	}
-	if cpuPlan.Segments[2].Run != planpb.SegmentRun_SEGMENT_RUN_PACKAGE {
-		t.Errorf("submod_2 on CPU: run = %v, want SEGMENT_RUN_PACKAGE", cpuPlan.Segments[2].Run)
+	if cpuProg.Segments[2].Run != planpb.SegmentRun_SEGMENT_RUN_PACKAGE {
+		t.Errorf("submod_2 on CPU: run = %v, want SEGMENT_RUN_PACKAGE", cpuProg.Segments[2].Run)
 	}
 
-	cpuPkgs, err := kernelplan.RequiredPackages(cpuPlan, cpuPlan.Segments, "cpu:amd epyc 9b14:avx512")
+	cpuPkgs, err := kernelplan.RequiredPackages(cpuPlan, cpuProg.Segments, "cpu:amd epyc 9b14:avx512")
 	if err != nil {
 		t.Fatalf("RequiredPackages on CPU plan: %v", err)
 	}
 	if len(cpuPkgs) != 2 {
 		t.Fatalf("expected 2 packages for CPU plan, got %d", len(cpuPkgs))
 	}
-	if cpuPlan.Segments[0].PackageKey != cpuPkgs[0].Key {
-		t.Errorf("submod_0 on CPU: package_key = %q, want %q", cpuPlan.Segments[0].PackageKey, cpuPkgs[0].Key)
+	if cpuProg.Segments[0].PackageKey != cpuPkgs[0].Key {
+		t.Errorf("submod_0 on CPU: package_key = %q, want %q", cpuProg.Segments[0].PackageKey, cpuPkgs[0].Key)
 	}
-	if cpuPlan.Segments[1].PackageKey != "" {
-		t.Errorf("submod_1 on CPU (plain torch): package_key = %q, want empty", cpuPlan.Segments[1].PackageKey)
+	if cpuProg.Segments[1].PackageKey != "" {
+		t.Errorf("submod_1 on CPU (plain torch): package_key = %q, want empty", cpuProg.Segments[1].PackageKey)
 	}
-	if cpuPlan.Segments[2].PackageKey != cpuPkgs[1].Key {
-		t.Errorf("submod_2 on CPU: package_key = %q, want %q", cpuPlan.Segments[2].PackageKey, cpuPkgs[1].Key)
+	if cpuProg.Segments[2].PackageKey != cpuPkgs[1].Key {
+		t.Errorf("submod_2 on CPU: package_key = %q, want %q", cpuProg.Segments[2].PackageKey, cpuPkgs[1].Key)
 	}
 
 	// 2. Emit on GPU (L4): dense segments get SEGMENT_RUN_CAPTURED, host segment gets SEGMENT_RUN_PLAIN_TORCH
@@ -3985,37 +4055,38 @@ func TestPlanEmit_SegmentRunModes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read GPU plan: %v", err)
 	}
-	if len(gpuPlan.Segments) != 3 {
-		t.Fatalf("got %d segments, want 3", len(gpuPlan.Segments))
+	gpuProg := kernelplan.PrimaryProgram(gpuPlan)
+	if len(gpuProg.GetSegments()) != 3 {
+		t.Fatalf("got %d segments, want 3", len(gpuProg.GetSegments()))
 	}
-	if gpuPlan.Segments[0].Run != planpb.SegmentRun_SEGMENT_RUN_CAPTURED {
-		t.Errorf("submod_0 on GPU: run = %v, want SEGMENT_RUN_CAPTURED", gpuPlan.Segments[0].Run)
+	if gpuProg.Segments[0].Run != planpb.SegmentRun_SEGMENT_RUN_CAPTURED {
+		t.Errorf("submod_0 on GPU: run = %v, want SEGMENT_RUN_CAPTURED", gpuProg.Segments[0].Run)
 	}
-	if gpuPlan.Segments[1].Run != planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH {
-		t.Errorf("submod_1 on GPU: run = %v, want SEGMENT_RUN_PLAIN_TORCH", gpuPlan.Segments[1].Run)
+	if gpuProg.Segments[1].Run != planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH {
+		t.Errorf("submod_1 on GPU: run = %v, want SEGMENT_RUN_PLAIN_TORCH", gpuProg.Segments[1].Run)
 	}
-	if gpuPlan.Segments[2].Run != planpb.SegmentRun_SEGMENT_RUN_CAPTURED {
-		t.Errorf("submod_2 on GPU: run = %v, want SEGMENT_RUN_CAPTURED", gpuPlan.Segments[2].Run)
+	if gpuProg.Segments[2].Run != planpb.SegmentRun_SEGMENT_RUN_CAPTURED {
+		t.Errorf("submod_2 on GPU: run = %v, want SEGMENT_RUN_CAPTURED", gpuProg.Segments[2].Run)
 	}
 
-	gpuPkgs, err := kernelplan.RequiredPackages(gpuPlan, gpuPlan.Segments, "gpu:nvidia l4")
+	gpuPkgs, err := kernelplan.RequiredPackages(gpuPlan, gpuProg.Segments, "gpu:nvidia l4")
 	if err != nil {
 		t.Fatalf("RequiredPackages on GPU plan: %v", err)
 	}
 	if len(gpuPkgs) != 2 {
 		t.Fatalf("expected 2 packages for GPU plan, got %d", len(gpuPkgs))
 	}
-	if gpuPlan.Segments[0].PackageKey != gpuPkgs[0].Key {
-		t.Errorf("submod_0 on GPU: package_key = %q, want %q", gpuPlan.Segments[0].PackageKey, gpuPkgs[0].Key)
+	if gpuProg.Segments[0].PackageKey != gpuPkgs[0].Key {
+		t.Errorf("submod_0 on GPU: package_key = %q, want %q", gpuProg.Segments[0].PackageKey, gpuPkgs[0].Key)
 	}
-	if gpuPlan.Segments[1].PackageKey != "" {
-		t.Errorf("submod_1 on GPU (plain torch): package_key = %q, want empty", gpuPlan.Segments[1].PackageKey)
+	if gpuProg.Segments[1].PackageKey != "" {
+		t.Errorf("submod_1 on GPU (plain torch): package_key = %q, want empty", gpuProg.Segments[1].PackageKey)
 	}
-	if gpuPlan.Segments[2].PackageKey != gpuPkgs[1].Key {
-		t.Errorf("submod_2 on GPU: package_key = %q, want %q", gpuPlan.Segments[2].PackageKey, gpuPkgs[1].Key)
+	if gpuProg.Segments[2].PackageKey != gpuPkgs[1].Key {
+		t.Errorf("submod_2 on GPU: package_key = %q, want %q", gpuProg.Segments[2].PackageKey, gpuPkgs[1].Key)
 	}
-	if gpuPlan.Segments[0].PackageKey == cpuPlan.Segments[0].PackageKey {
-		t.Errorf("submod_0 GPU package_key %q unexpectedly equals CPU package_key", gpuPlan.Segments[0].PackageKey)
+	if gpuProg.Segments[0].PackageKey == cpuProg.Segments[0].PackageKey {
+		t.Errorf("submod_0 GPU package_key %q unexpectedly equals CPU package_key", gpuProg.Segments[0].PackageKey)
 	}
 
 	// 3. Plan identity through emit: changes when a key changes and not otherwise.
@@ -4040,7 +4111,7 @@ func TestPlanEmit_SegmentRunModes(t *testing.T) {
 	// Execution measurements and pre-existing PlanHash do not change plan identity.
 	cpuPlanMeasured := proto.Clone(cpuPlan).(*planpb.PlanFile)
 	cpuPlanMeasured.Stats = &planpb.PlanExecutionStats{PlanHash: proto.String("ignored")}
-	cpuPlanMeasured.Segments[0].TotalMeasuredTimeUs = proto.Float64(42.5)
+	kernelplan.PrimaryProgram(cpuPlanMeasured).Segments[0].TotalMeasuredTimeUs = proto.Float64(42.5)
 	hMeasured, err := kernelplan.PlanHash(cpuPlanMeasured)
 	if err != nil {
 		t.Fatalf("PlanHash measured: %v", err)
@@ -4051,7 +4122,7 @@ func TestPlanEmit_SegmentRunModes(t *testing.T) {
 
 	// Changing a single packaged segment's key changes plan identity.
 	cpuPlanMutatedKey := proto.Clone(cpuPlan).(*planpb.PlanFile)
-	cpuPlanMutatedKey.Segments[0].PackageKey = "ffeeddccbbaa99887766554433221100"
+	kernelplan.PrimaryProgram(cpuPlanMutatedKey).Segments[0].PackageKey = "ffeeddccbbaa99887766554433221100"
 	hMutatedKey, err := kernelplan.PlanHash(cpuPlanMutatedKey)
 	if err != nil {
 		t.Fatalf("PlanHash mutated key: %v", err)
@@ -4075,8 +4146,8 @@ func TestPlanEmit_SegmentRunModes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read other commit CPU plan: %v", err)
 	}
-	if cpuPlanOtherCommit.Segments[0].PackageKey == cpuPlan.Segments[0].PackageKey {
-		t.Errorf("changing tree commit did not change packaged segment key: %q", cpuPlan.Segments[0].PackageKey)
+	if kernelplan.PrimaryProgram(cpuPlanOtherCommit).Segments[0].PackageKey == cpuProg.Segments[0].PackageKey {
+		t.Errorf("changing tree commit did not change packaged segment key: %q", cpuProg.Segments[0].PackageKey)
 	}
 	if cpuPlanOtherCommit.PlanHash == cpuPlan.PlanHash {
 		t.Errorf("changing packaged segment keys via tree commit did not change plan_hash: %q", cpuPlan.PlanHash)
@@ -4143,8 +4214,9 @@ func TestPlanEmit_SegmentRunModes(t *testing.T) {
 		{"unspecified", planpb.SegmentRun_SEGMENT_RUN_UNSPECIFIED},
 	} {
 		badPlan := proto.Clone(cpuPlan).(*planpb.PlanFile)
-		badPlan.Segments[1].Run = tc.run
-		badPlan.Segments[1].PackageKey = "0123456789abcdef0123456789abcdef"
+		badProg := kernelplan.PrimaryProgram(badPlan)
+		badProg.Segments[1].Run = tc.run
+		badProg.Segments[1].PackageKey = "0123456789abcdef0123456789abcdef"
 
 		segs, err := kernelplan.ReadSegments(tmpDir)
 		if err != nil {
@@ -4201,12 +4273,17 @@ func TestCmdPlanPackages_StagingFailureNamesArtifact(t *testing.T) {
 	plan := &planpb.PlanFile{
 		ArtifactMd5: "cc56a287aa327e84649b8737b964449e",
 		TreeCommit:  "commit123",
-		Sites: []*planpb.PlanSite{
-			{Id: "s0", Body: "reference"},
-		},
-		Segments: []*planpb.Segment{
-			{Name: "submod_0", Run: planpb.SegmentRun_SEGMENT_RUN_PACKAGE},
-		},
+		Programs: []*planpb.Program{{
+			Name:        kernelplan.ProgramNameDecode,
+			Graph:       "decode.pt2",
+			ArtifactMd5: "cc56a287aa327e84649b8737b964449e",
+			Sites: []*planpb.PlanSite{
+				{Id: "s0", Body: "reference"},
+			},
+			Segments: []*planpb.Segment{
+				{Name: "submod_0", Run: planpb.SegmentRun_SEGMENT_RUN_PACKAGE},
+			},
+		}},
 	}
 	planBytes, err := proto.Marshal(plan)
 	if err != nil {
@@ -4303,7 +4380,7 @@ func TestCmdPlanEmit_GoalLlama(t *testing.T) {
 	checkRuns := func(label string, p *planpb.PlanFile, want planpb.SegmentRun) int {
 		t.Helper()
 		nonHost := 0
-		for _, seg := range p.Segments {
+		for _, seg := range kernelplan.PrimaryProgram(p).GetSegments() {
 			if seg.Host {
 				if seg.Run != planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH {
 					t.Errorf("%s host segment %s run = %v, want SEGMENT_RUN_PLAIN_TORCH", label, seg.Name, seg.Run)
@@ -4337,7 +4414,7 @@ func TestCmdPlanEmit_GoalLlama(t *testing.T) {
 		{"ptGPU", ptGPU, "gpu:nvidia l4", 0},
 		{"speedGPU", speedGPU, "gpu:nvidia l4", nonHostGPU},
 	} {
-		pkgs, err := kernelplan.RequiredPackages(tc.plan, tc.plan.Segments, tc.machineKind)
+		pkgs, err := kernelplan.RequiredPackages(tc.plan, kernelplan.PrimaryProgram(tc.plan).GetSegments(), tc.machineKind)
 		if err != nil {
 			t.Fatalf("RequiredPackages (%s): %v", tc.name, err)
 		}
@@ -4715,7 +4792,7 @@ func TestCmdPlanEmit_PlanAroundFailedBody(t *testing.T) {
 	}
 
 	var fp8LinearSites []*planpb.PlanSite
-	for _, ps := range pf.Sites {
+	for _, ps := range kernelplan.PrimaryProgram(pf).GetSites() {
 		if strings.Contains(ps.Id, "fp8_linear") {
 			fp8LinearSites = append(fp8LinearSites, ps)
 			if ps.Body != "bf16_dequant" {
@@ -4971,8 +5048,9 @@ func TestCmdPlanEmit_TorchCompile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadPlan speed: %v", err)
 	}
+	speedProg := kernelplan.PrimaryProgram(speedPlan)
 	speedHasTriton := false
-	for _, site := range speedPlan.GetSites() {
+	for _, site := range speedProg.GetSites() {
 		if site.GetBody() == "gpu_triton" {
 			speedHasTriton = true
 			break
@@ -4998,6 +5076,7 @@ func TestCmdPlanEmit_TorchCompile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadPlan torch-compile: %v", err)
 	}
+	tcProg := kernelplan.PrimaryProgram(tcPlan)
 
 	if tcPlan.GetGoal() != planpb.PlanGoal_PLAN_GOAL_SPEED {
 		t.Fatalf("goal = %v, want PLAN_GOAL_SPEED", tcPlan.GetGoal())
@@ -5010,7 +5089,7 @@ func TestCmdPlanEmit_TorchCompile(t *testing.T) {
 	}
 
 	plannedSites := 0
-	for _, site := range tcPlan.GetSites() {
+	for _, site := range tcProg.GetSites() {
 		if site.GetBody() == "" {
 			continue
 		}
@@ -5023,23 +5102,23 @@ func TestCmdPlanEmit_TorchCompile(t *testing.T) {
 		t.Fatalf("plannedSites = %d, want 3", plannedSites)
 	}
 
-	if len(tcPlan.GetSegments()) == 0 {
+	if len(tcProg.GetSegments()) == 0 {
 		t.Fatal("expected at least one segment")
 	}
-	for i, seg := range tcPlan.GetSegments() {
+	for i, seg := range tcProg.GetSegments() {
 		if seg.GetRun() != planpb.SegmentRun_SEGMENT_RUN_CAPTURED {
 			t.Errorf("segment %q run = %v, want SEGMENT_RUN_CAPTURED", seg.GetName(), seg.GetRun())
 		}
 		if seg.GetPackageKey() == "" {
 			t.Errorf("segment %q has empty package_key", seg.GetName())
 		}
-		if i < len(speedPlan.GetSegments()) && seg.GetPackageKey() == speedPlan.GetSegments()[i].GetPackageKey() {
+		if i < len(speedProg.GetSegments()) && seg.GetPackageKey() == speedProg.GetSegments()[i].GetPackageKey() {
 			t.Errorf("segment %q package_key %q must differ from speed package_key", seg.GetName(), seg.GetPackageKey())
 		}
 	}
 
 	// RequiredPackages must agree with every segment's recomputed PackageKey.
-	if _, err := kernelplan.RequiredPackages(tcPlan, tcPlan.GetSegments(), "gpu:nvidia l4"); err != nil {
+	if _, err := kernelplan.RequiredPackages(tcPlan, tcProg.GetSegments(), "gpu:nvidia l4"); err != nil {
 		t.Fatalf("RequiredPackages: %v", err)
 	}
 	// EnsurePlanIdentity must confirm PlanHash matches the rewritten plan.
@@ -5096,9 +5175,10 @@ func TestCmdPlanEmit_TorchCompile_CatalogReferenceResolution(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadPlan: %v", err)
 	}
+	tcProg := kernelplan.PrimaryProgram(tcPlan)
 
 	siteBodies := make(map[string]string)
-	for _, site := range tcPlan.GetSites() {
+	for _, site := range tcProg.GetSites() {
 		if site.GetBody() != "" {
 			siteBodies[site.GetId()] = site.GetBody()
 		}
@@ -5114,11 +5194,11 @@ func TestCmdPlanEmit_TorchCompile_CatalogReferenceResolution(t *testing.T) {
 		}
 	}
 
-	if len(tcPlan.GetSegments()) != 3 {
-		t.Fatalf("len(segments) = %d, want 3", len(tcPlan.GetSegments()))
+	if len(tcProg.GetSegments()) != 3 {
+		t.Fatalf("len(segments) = %d, want 3", len(tcProg.GetSegments()))
 	}
 	segByName := make(map[string]*planpb.Segment)
-	for _, seg := range tcPlan.GetSegments() {
+	for _, seg := range tcProg.GetSegments() {
 		segByName[seg.GetName()] = seg
 	}
 	if got := segByName["submod_0"].GetRun(); got != planpb.SegmentRun_SEGMENT_RUN_CAPTURED {
@@ -5140,7 +5220,7 @@ func TestCmdPlanEmit_TorchCompile_CatalogReferenceResolution(t *testing.T) {
 		t.Errorf("submod_2 package_key = %q, want empty", segByName["submod_2"].GetPackageKey())
 	}
 
-	pkgs, err := kernelplan.RequiredPackages(tcPlan, tcPlan.GetSegments(), "gpu:nvidia l4")
+	pkgs, err := kernelplan.RequiredPackages(tcPlan, tcProg.GetSegments(), "gpu:nvidia l4")
 	if err != nil {
 		t.Fatalf("RequiredPackages: %v", err)
 	}
@@ -5264,7 +5344,11 @@ func TestCmdPlanPackages_DraftPlanRequiredAndClear(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadPlan: %v", err)
 	}
-	draftKey := pf.GetSpeculation().GetDraftPlan().GetSegments()[0].GetPackageKey()
+	draftProg := kernelplan.ProgramByName(pf, pf.GetSpeculation().GetDraftProgram())
+	if draftProg == nil || len(draftProg.GetSegments()) == 0 {
+		t.Fatalf("expected draft program with segments, got %+v", draftProg)
+	}
+	draftKey := draftProg.GetSegments()[0].GetPackageKey()
 	if draftKey == "" {
 		t.Fatal("expected non-empty draft package key")
 	}
@@ -5274,15 +5358,15 @@ func TestCmdPlanPackages_DraftPlanRequiredAndClear(t *testing.T) {
 	targetRef := fakePutArtifact(t, ts.URL, weightstore.ArtifactRepository("org/target"), "t1", targetArtDir)
 	draftRef := fakePutArtifact(t, ts.URL, weightstore.ArtifactRepository("org/draft"), "t1", draftArtDir)
 
-	// 1. Omitting --draft-artifact must fail instead of silently skipping draft packages.
+	// 1. Omitting --artifact draft=... must fail instead of silently skipping draft packages.
 	if err := cmdPlanPackages(ctx, []string{
 		"--plan", planPath,
 		"--artifact", targetRef,
 		"--model", "org/target",
 		"--machine-kind", "cpu:unknown",
 		"--modelstore", ts.URL,
-	}); err == nil || !strings.Contains(err.Error(), "--draft-artifact") {
-		t.Fatalf("cmdPlanPackages without --draft-artifact = %v, want error mentioning --draft-artifact", err)
+	}); err == nil || !strings.Contains(err.Error(), "--artifact draft=") {
+		t.Fatalf("cmdPlanPackages without --artifact draft=... = %v, want error mentioning --artifact draft=", err)
 	}
 
 	// 2. Record a compile failure for the draft package and verify --clear <draftKey> clears it.
@@ -5296,17 +5380,17 @@ func TestCmdPlanPackages_DraftPlanRequiredAndClear(t *testing.T) {
 		t.Fatalf("RecordCompileFailure(draft): %v", err)
 	}
 
-	// Ambiguous segment name matching both target and draft must error cleanly.
+	// Ambiguous segment name matching multiple programs must error cleanly.
 	if err := cmdPlanPackages(ctx, []string{
 		"--plan", planPath,
 		"--artifact", targetRef,
+		"--artifact", "draft=" + draftRef,
 		"--model", "org/target",
-		"--draft-artifact", draftRef,
-		"--draft-model", "org/draft",
+		"--model", "draft=org/draft",
 		"--machine-kind", "cpu:unknown",
 		"--modelstore", ts.URL,
 		"--clear", "submod_0",
-	}); err == nil || !strings.Contains(err.Error(), "matches both target and draft") {
+	}); err == nil || !strings.Contains(err.Error(), "matches multiple programs") {
 		t.Fatalf("cmdPlanPackages(--clear submod_0) = %v, want ambiguity error", err)
 	}
 
@@ -5315,9 +5399,9 @@ func TestCmdPlanPackages_DraftPlanRequiredAndClear(t *testing.T) {
 	if err := cmdPlanPackages(ctx, []string{
 		"--plan", planPath,
 		"--artifact", targetRef,
+		"--artifact", "draft=" + draftRef,
 		"--model", "org/target",
-		"--draft-artifact", draftRef,
-		"--draft-model", "org/draft",
+		"--model", "draft=org/draft",
 		"--machine-kind", "cpu:unknown",
 		"--modelstore", ts.URL,
 		"--clear", draftKey,

@@ -1058,7 +1058,7 @@ func (s *Server) loadExternalArtifact(ctx context.Context, req *pb.LoadModelRequ
 		}
 		reqCopy.PlanFile = planFile
 	}
-	if len(planPackageKeys(reqCopy.GetPlanFile())) > 0 || len(planPackageKeys(reqCopy.GetPlanFile().GetSpeculation().GetDraftPlan())) > 0 {
+	if len(planPackageKeys(reqCopy.GetPlanFile())) > 0 {
 		return "", status.Error(codes.FailedPrecondition, "plan names compiled packages but executor has no agent to stage them")
 	}
 	if planFor != nil {

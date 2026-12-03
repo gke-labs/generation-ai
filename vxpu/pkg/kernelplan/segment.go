@@ -207,14 +207,17 @@ func AttachPlan(tree *planpb.ModelTree, artifactDir string, plan *planpb.PlanFil
 		return nil
 	}
 
+	planProg := PrimaryProgram(plan)
+	recordProg := PrimaryProgram(record)
+
 	if plan != nil {
 		tree.HasPlan = true
 		tree.ArtifactMd5 = plan.ArtifactMd5
 		tree.TreeCommit = plan.TreeCommit
 		tree.Goal = plan.Goal
 
-		if plan.Knobs != nil {
-			m := plan.Knobs.ProtoReflect()
+		if planProg != nil && planProg.Knobs != nil {
+			m := planProg.Knobs.ProtoReflect()
 			var knobs []*planpb.PlanKnob
 			var rangeErr error
 			m.Range(func(fd protoreflect.FieldDescriptor, val protoreflect.Value) bool {
@@ -260,19 +263,19 @@ func AttachPlan(tree *planpb.ModelTree, artifactDir string, plan *planpb.PlanFil
 	}
 
 	planSitesByID := make(map[string]*planpb.PlanSite)
-	if plan != nil {
-		for _, s := range plan.Sites {
+	if planProg != nil {
+		for _, s := range planProg.Sites {
 			planSitesByID[s.Id] = s
 		}
 	}
 
 	recordSitesByID := make(map[string]*planpb.PlanSite)
 	recordSegsByName := make(map[string]*planpb.Segment)
-	if record != nil {
-		for _, s := range record.Sites {
+	if recordProg != nil {
+		for _, s := range recordProg.Sites {
 			recordSitesByID[s.Id] = s
 		}
-		for _, rs := range record.Segments {
+		for _, rs := range recordProg.Segments {
 			if rs != nil && rs.Name != "" {
 				recordSegsByName[rs.Name] = rs
 			}
@@ -363,12 +366,12 @@ func AttachPlan(tree *planpb.ModelTree, artifactDir string, plan *planpb.PlanFil
 
 	// Attach segment run mode and package key from plan segments.
 	// A plan without segments is not interpreted.
-	if plan != nil && len(plan.Segments) > 0 {
-		if err := ValidateSegmentPackageKeys(plan.Segments); err != nil {
+	if planProg != nil && len(planProg.Segments) > 0 {
+		if err := ValidateSegmentPackageKeys(planProg.Segments); err != nil {
 			return err
 		}
-		planSegsByName := make(map[string]*planpb.Segment, len(plan.Segments))
-		for _, ps := range plan.Segments {
+		planSegsByName := make(map[string]*planpb.Segment, len(planProg.Segments))
+		for _, ps := range planProg.Segments {
 			if ps != nil && ps.Name != "" {
 				planSegsByName[ps.Name] = ps
 			}
@@ -385,8 +388,8 @@ func AttachPlan(tree *planpb.ModelTree, artifactDir string, plan *planpb.PlanFil
 	}
 
 	// Unmatched plan sites come strictly from plan
-	if plan != nil {
-		for _, s := range plan.Sites {
+	if planProg != nil {
+		for _, s := range planProg.Sites {
 			if !matchedPlanSites[s.Id] {
 				tree.UnmatchedPlanSites = append(tree.UnmatchedPlanSites, s)
 			} else if record != nil {
@@ -398,8 +401,8 @@ func AttachPlan(tree *planpb.ModelTree, artifactDir string, plan *planpb.PlanFil
 	}
 
 	// Unmatched measurements come strictly from record
-	if record != nil {
-		for _, s := range record.Sites {
+	if recordProg != nil {
+		for _, s := range recordProg.Sites {
 			if !matchedRecordSites[s.Id] {
 				if len(s.ExecutedBodies) > 0 {
 					s.Measured = true

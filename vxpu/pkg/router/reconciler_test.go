@@ -25,6 +25,7 @@ import (
 
 	planpb "github.com/gke-labs/generation-ai/vxpu/pkg/api/plan/v1alpha1"
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/kernelplan"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -1041,11 +1042,14 @@ func TestModelReconciler_AgentQueryErrorAppended(t *testing.T) {
 
 func TestModelReconciler_StagePackagesBeforeLoad(t *testing.T) {
 	planWithPkgs := &planpb.PlanFile{
-		Segments: []*planpb.Segment{
-			{Name: "submod_0", Run: planpb.SegmentRun_SEGMENT_RUN_PACKAGE, PackageKey: strings.Repeat("a", 32)},
-			{Name: "submod_1", Run: planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH},
-			{Name: "submod_2", Run: planpb.SegmentRun_SEGMENT_RUN_CAPTURED, PackageKey: strings.Repeat("b", 32)},
-		},
+		Programs: []*planpb.Program{{
+			Name: kernelplan.ProgramNameDecode,
+			Segments: []*planpb.Segment{
+				{Name: "submod_0", Run: planpb.SegmentRun_SEGMENT_RUN_PACKAGE, PackageKey: strings.Repeat("a", 32)},
+				{Name: "submod_1", Run: planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH},
+				{Name: "submod_2", Run: planpb.SegmentRun_SEGMENT_RUN_CAPTURED, PackageKey: strings.Repeat("b", 32)},
+			},
+		}},
 	}
 
 	t.Run("missing_package_refuses_without_loading", func(t *testing.T) {
@@ -1124,14 +1128,25 @@ func TestModelReconciler_StagePackagesBeforeLoad(t *testing.T) {
 		verifyKey := strings.Repeat("c", 32)
 		draftKey := strings.Repeat("d", 32)
 		specPlan := &planpb.PlanFile{
-			Segments: []*planpb.Segment{
-				{Name: "submod_0", Run: planpb.SegmentRun_SEGMENT_RUN_CAPTURED, PackageKey: verifyKey},
-			},
 			Speculation: &planpb.SpeculationPlan{
-				Policy:     planpb.SpeculationPolicy_SPECULATION_POLICY_FIXED,
-				Depth:      3,
-				DraftModel: "org/draft",
-				DraftPlan: &planpb.PlanFile{
+				Policy:        planpb.SpeculationPolicy_SPECULATION_POLICY_FIXED,
+				Depth:         3,
+				VerifyProgram: kernelplan.ProgramNameVerify,
+				DraftProgram:  kernelplan.ProgramNameDraft,
+			},
+			Programs: []*planpb.Program{
+				{
+					Name:  kernelplan.ProgramNameVerify,
+					Graph: "verify.pt2",
+					Segments: []*planpb.Segment{
+						{Name: "submod_0", Run: planpb.SegmentRun_SEGMENT_RUN_CAPTURED, PackageKey: verifyKey},
+					},
+				},
+				{
+					Name:     kernelplan.ProgramNameDraft,
+					Graph:    "decode.pt2",
+					Model:    "org/draft",
+					Artifact: "/tmp/draft",
 					Segments: []*planpb.Segment{
 						{Name: "submod_0", Run: planpb.SegmentRun_SEGMENT_RUN_CAPTURED, PackageKey: draftKey},
 					},
@@ -1200,9 +1215,12 @@ func TestLocalAgentMode_LoadAndSessionWithoutKubernetes(t *testing.T) {
 	t.Cleanup(func() { _ = srv.Close() })
 
 	planWithPkg := &planpb.PlanFile{
-		Segments: []*planpb.Segment{
-			{Name: "submod_0", Run: planpb.SegmentRun_SEGMENT_RUN_CAPTURED, PackageKey: strings.Repeat("d", 32)},
-		},
+		Programs: []*planpb.Program{{
+			Name: kernelplan.ProgramNameDecode,
+			Segments: []*planpb.Segment{
+				{Name: "submod_0", Run: planpb.SegmentRun_SEGMENT_RUN_CAPTURED, PackageKey: strings.Repeat("d", 32)},
+			},
+		}},
 	}
 	manifest := `{"format":"vxpu-manifest/v1alpha1","source":{"repo":"org/local-model"},"files":{}}`
 	peerCtx := peer.NewContext(ctx, &peer.Peer{Addr: &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 42424}})
@@ -1269,9 +1287,12 @@ func TestLocalAgentMode_EvictsPreviousModelOnSwitch(t *testing.T) {
 	t.Cleanup(func() { _ = srv.Close() })
 
 	plan := &planpb.PlanFile{
-		Segments: []*planpb.Segment{
-			{Name: "submod_0", Run: planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH},
-		},
+		Programs: []*planpb.Program{{
+			Name: kernelplan.ProgramNameDecode,
+			Segments: []*planpb.Segment{
+				{Name: "submod_0", Run: planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH},
+			},
+		}},
 	}
 	manifestA := `{"format":"vxpu-manifest/v1alpha1","source":{"repo":"org/model-a"},"files":{}}`
 	manifestB := `{"format":"vxpu-manifest/v1alpha1","source":{"repo":"org/model-b"},"files":{}}`
@@ -1347,9 +1368,12 @@ func TestLocalAgentMode_RemoveExecutorKeepsSharedAgentConnOpen(t *testing.T) {
 	t.Cleanup(func() { _ = srv.Close() })
 
 	plan := &planpb.PlanFile{
-		Segments: []*planpb.Segment{
-			{Name: "submod_0", Run: planpb.SegmentRun_SEGMENT_RUN_CAPTURED, PackageKey: strings.Repeat("e", 32)},
-		},
+		Programs: []*planpb.Program{{
+			Name: kernelplan.ProgramNameDecode,
+			Segments: []*planpb.Segment{
+				{Name: "submod_0", Run: planpb.SegmentRun_SEGMENT_RUN_CAPTURED, PackageKey: strings.Repeat("e", 32)},
+			},
+		}},
 	}
 	manifest := `{"format":"vxpu-manifest/v1alpha1","source":{"repo":"org/restart-model"},"files":{}}`
 	key := artifactKey(manifest)
@@ -1367,9 +1391,12 @@ func TestLocalAgentMode_RemoveExecutorKeepsSharedAgentConnOpen(t *testing.T) {
 	fakeAg.mu.Unlock()
 
 	plan2 := &planpb.PlanFile{
-		Segments: []*planpb.Segment{
-			{Name: "submod_0", Run: planpb.SegmentRun_SEGMENT_RUN_CAPTURED, PackageKey: strings.Repeat("f", 32)},
-		},
+		Programs: []*planpb.Program{{
+			Name: kernelplan.ProgramNameDecode,
+			Segments: []*planpb.Segment{
+				{Name: "submod_0", Run: planpb.SegmentRun_SEGMENT_RUN_CAPTURED, PackageKey: strings.Repeat("f", 32)},
+			},
+		}},
 	}
 	gen := srv.reconciler.SetDesired(InstanceDesired{
 		Key:   key,

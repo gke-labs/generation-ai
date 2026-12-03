@@ -72,19 +72,22 @@ func testMgmtPlan(t *testing.T) (*planpb.PlanFile, []byte, string, string) {
 		ArtifactMd5: "deadbeef0123456789abcdef01234567",
 		TreeCommit:  "abc1234",
 		Goal:        planpb.PlanGoal_PLAN_GOAL_SPEED,
-		Segments: []*planpb.Segment{
-			{
-				Name:       "submod_0",
-				Run:        planpb.SegmentRun_SEGMENT_RUN_PACKAGE,
-				PackageKey: "pkgkey0123456789",
+		Programs: []*planpb.Program{{
+			Name: kernelplan.ProgramNameDecode,
+			Segments: []*planpb.Segment{
+				{
+					Name:       "submod_0",
+					Run:        planpb.SegmentRun_SEGMENT_RUN_PACKAGE,
+					PackageKey: "pkgkey0123456789",
+				},
 			},
-		},
-		Sites: []*planpb.PlanSite{
-			{
-				Id:   "fp8_linear_0",
-				Body: "triton_fp8",
+			Sites: []*planpb.PlanSite{
+				{
+					Id:   "fp8_linear_0",
+					Body: "triton_fp8",
+				},
 			},
-		},
+		}},
 	}
 	hash, err := kernelplan.PlanHash(plan)
 	if err != nil {
@@ -181,9 +184,12 @@ func TestManagementHandler(t *testing.T) {
 				Request: &pb.LoadModelRequest{
 					PlanFile: &planpb.PlanFile{
 						Goal: planpb.PlanGoal_PLAN_GOAL_PASS_THROUGH,
-						Segments: []*planpb.Segment{
-							{Name: "submod_0", Run: planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH},
-						},
+						Programs: []*planpb.Program{{
+							Name: kernelplan.ProgramNameDecode,
+							Segments: []*planpb.Segment{
+								{Name: "submod_0", Run: planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH},
+							},
+						}},
 					},
 				},
 			},
@@ -567,19 +573,24 @@ func TestInstanceModelTree_SpeculativeUsesVerifyGraph(t *testing.T) {
 		ArtifactMd5: "deadbeef0123456789abcdef01234567",
 		TreeCommit:  "abc1234",
 		Goal:        planpb.PlanGoal_PLAN_GOAL_SPEED,
-		Segments: []*planpb.Segment{{
-			Name:       "submod_0",
-			Run:        planpb.SegmentRun_SEGMENT_RUN_CAPTURED,
-			PackageKey: "verifypkgkey0123456789abcdef0123",
-		}},
-		Sites: []*planpb.PlanSite{{
-			Id:   "verify_only_node",
-			Body: "gpu_triton",
-		}},
 		Speculation: &planpb.SpeculationPlan{
-			Policy: planpb.SpeculationPolicy_SPECULATION_POLICY_FIXED,
-			Depth:  3,
+			Policy:        planpb.SpeculationPolicy_SPECULATION_POLICY_FIXED,
+			Depth:         3,
+			VerifyProgram: kernelplan.ProgramNameVerify,
 		},
+		Programs: []*planpb.Program{{
+			Name:  kernelplan.ProgramNameVerify,
+			Graph: "verify.pt2",
+			Segments: []*planpb.Segment{{
+				Name:       "submod_0",
+				Run:        planpb.SegmentRun_SEGMENT_RUN_CAPTURED,
+				PackageKey: "verifypkgkey0123456789abcdef0123",
+			}},
+			Sites: []*planpb.PlanSite{{
+				Id:   "verify_only_node",
+				Body: "gpu_triton",
+			}},
+		}},
 	}
 	if err := kernelplan.EnsurePlanIdentity(specPlan); err != nil {
 		t.Fatalf("EnsurePlanIdentity: %v", err)

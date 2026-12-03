@@ -19,8 +19,6 @@ import (
 	"encoding/json"
 	stderrors "errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -893,20 +891,25 @@ func (r *ModelReconciler) Reconcile(ctx context.Context, key string) error {
 }
 
 func (r *ModelReconciler) stagePlanPackages(ctx context.Context, agentClient pb.AgentClient, desired *InstanceDesired, req *pb.LoadModelRequest) error {
-	pf := req.GetPlanFile()
-	keys := planPackageKeys(pf)
-	draftKeys := planPackageKeys(pf.GetSpeculation().GetDraftPlan())
-	if len(keys) == 0 && len(draftKeys) == 0 {
-		return nil
+	defaultModel := desired.Model
+	if defaultModel == "" {
+		defaultModel = modelFromManifest(req.GetManifestJson())
 	}
-	if agentClient == nil {
-		return status.Error(codes.FailedPrecondition, "plan names compiled packages but executor has no agent to stage them")
-	}
-	model := desired.Model
-	if model == "" {
-		model = modelFromManifest(req.GetManifestJson())
-	}
-	if len(keys) > 0 {
+	for _, prog := range req.GetPlanFile().GetPrograms() {
+		keys := programPackageKeys(prog)
+		if len(keys) == 0 {
+			continue
+		}
+		if agentClient == nil {
+			return status.Error(codes.FailedPrecondition, "plan names compiled packages but executor has no agent to stage them")
+		}
+		model := strings.TrimSpace(prog.GetModel())
+		if prog.GetArtifact() == "" && defaultModel != "" {
+			model = defaultModel
+		}
+		if model == "" {
+			model = defaultModel
+		}
 		if _, err := agentClient.StagePackages(ctx, &pb.StagePackagesRequest{
 			Model: model,
 			Keys:  keys,
@@ -914,37 +917,23 @@ func (r *ModelReconciler) stagePlanPackages(ctx context.Context, agentClient pb.
 			return err
 		}
 	}
-	if len(draftKeys) > 0 {
-		draftModel := draftModelForSpeculation(ctx, pf.GetSpeculation())
-		if draftModel == "" {
-			draftModel = model
-		}
-		if _, err := agentClient.StagePackages(ctx, &pb.StagePackagesRequest{
-			Model: draftModel,
-			Keys:  draftKeys,
-		}); err != nil {
-			return err
-		}
-	}
 	return nil
 }
 
-func draftModelForSpeculation(ctx context.Context, spec *planpb.SpeculationPlan) string {
-	if spec == nil {
-		return ""
+func programPackageKeys(prog *planpb.Program) []string {
+	if prog == nil {
+		return nil
 	}
-	if m := strings.TrimSpace(spec.GetDraftModel()); m != "" {
-		return m
-	}
-	if dir := strings.TrimSpace(spec.GetDraftArtifact()); dir != "" {
-		data, err := os.ReadFile(filepath.Join(dir, "manifest.json"))
-		if err != nil {
-			klog.FromContext(ctx).V(2).Info("Draft manifest not readable on router; falling back to target model for package staging", "draftArtifact", dir, "err", err)
-			return ""
+	var keys []string
+	seen := make(map[string]bool)
+	for _, seg := range prog.GetSegments() {
+		k := seg.GetPackageKey()
+		if k != "" && !seen[k] {
+			seen[k] = true
+			keys = append(keys, k)
 		}
-		return modelFromManifest(string(data))
 	}
-	return ""
+	return keys
 }
 
 func planPackageKeys(pf *planpb.PlanFile) []string {
@@ -953,11 +942,12 @@ func planPackageKeys(pf *planpb.PlanFile) []string {
 	}
 	var keys []string
 	seen := make(map[string]bool)
-	for _, seg := range pf.GetSegments() {
-		k := seg.GetPackageKey()
-		if k != "" && !seen[k] {
-			seen[k] = true
-			keys = append(keys, k)
+	for _, prog := range pf.GetPrograms() {
+		for _, k := range programPackageKeys(prog) {
+			if !seen[k] {
+				seen[k] = true
+				keys = append(keys, k)
+			}
 		}
 	}
 	return keys

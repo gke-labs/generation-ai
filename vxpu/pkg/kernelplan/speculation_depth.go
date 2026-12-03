@@ -749,7 +749,7 @@ func readAndValidateDraftArtifact(targetBounds ArtifactSpeculationBounds, draftD
 	return manifestBytes, bindingBytes, nil
 }
 
-func planFixedSpeculationDepth(depth, maxDepth int32, draftArtifact string) (*planpb.SpeculationPlan, error) {
+func planFixedSpeculationDepth(depth, maxDepth int32, separateDraft bool) (*planpb.SpeculationPlan, error) {
 	if depth < 0 {
 		return nil, fmt.Errorf("speculation depth must be >= 0, got %d", depth)
 	}
@@ -762,23 +762,34 @@ func planFixedSpeculationDepth(depth, maxDepth int32, draftArtifact string) (*pl
 	if depth > maxDepth {
 		return nil, fmt.Errorf("speculation depth %d exceeds artifact max depth %d", depth, maxDepth)
 	}
+	draftProgram := ""
+	if separateDraft {
+		draftProgram = ProgramNameDraft
+	}
 	return &planpb.SpeculationPlan{
 		Policy:        planpb.SpeculationPolicy_SPECULATION_POLICY_FIXED,
 		Depth:         depth,
-		DraftArtifact: draftArtifact,
+		VerifyProgram: ProgramNameVerify,
+		DraftProgram:  draftProgram,
 	}, nil
+}
+
+type speculationResolution struct {
+	plan          *planpb.SpeculationPlan
+	draftManifest []byte
+	draftBinding  []byte
 }
 
 // planSpeculation resolves a PlanFile.Speculation instruction from artifact
 // bounds, optional separate draft artifact metadata, measured acceptance stats,
 // and explicit caller overrides.
-func planSpeculation(manifestBytes, bindingBytes []byte, opts *SpeculationOptions) (*planpb.SpeculationPlan, error) {
+func planSpeculation(manifestBytes, bindingBytes []byte, opts *SpeculationOptions) (speculationResolution, error) {
 	if opts == nil {
-		return nil, nil
+		return speculationResolution{}, nil
 	}
 	targetBounds, err := ReadSpeculationBounds(manifestBytes, bindingBytes)
 	if err != nil {
-		return nil, err
+		return speculationResolution{}, err
 	}
 
 	separateDraft := opts.DraftArtifact != ""
@@ -786,21 +797,29 @@ func planSpeculation(manifestBytes, bindingBytes []byte, opts *SpeculationOption
 	if separateDraft {
 		draftManifestBytes, draftBindingBytes, err = readAndValidateDraftArtifact(targetBounds, opts.DraftArtifact)
 		if err != nil {
-			return nil, err
+			return speculationResolution{}, err
 		}
 	}
 
 	maxDepth := targetBounds.MaxDepth(separateDraft)
 	if opts.FixedDepth != nil {
-		return planFixedSpeculationDepth(*opts.FixedDepth, maxDepth, opts.DraftArtifact)
+		sp, err := planFixedSpeculationDepth(*opts.FixedDepth, maxDepth, separateDraft)
+		if err != nil {
+			return speculationResolution{}, err
+		}
+		return speculationResolution{
+			plan:          sp,
+			draftManifest: draftManifestBytes,
+			draftBinding:  draftBindingBytes,
+		}, nil
 	}
 
 	requested := opts.Requested || separateDraft
 	if maxDepth <= 0 {
 		if requested {
-			return nil, errors.New("target artifact does not support speculative decoding")
+			return speculationResolution{}, errors.New("target artifact does not support speculative decoding")
 		}
-		return nil, nil
+		return speculationResolution{}, nil
 	}
 
 	var acc *SpeculationAcceptance
@@ -812,11 +831,20 @@ func planSpeculation(manifestBytes, bindingBytes []byte, opts *SpeculationOption
 	)
 	decision := ChooseSpeculationDepth(maxDepth, acc, cost, requested)
 	if decision.Depth <= 0 {
-		return nil, nil
+		return speculationResolution{}, nil
 	}
-	return &planpb.SpeculationPlan{
-		Policy:        planpb.SpeculationPolicy_SPECULATION_POLICY_FIXED,
-		Depth:         decision.Depth,
-		DraftArtifact: opts.DraftArtifact,
+	draftProgram := ""
+	if separateDraft {
+		draftProgram = ProgramNameDraft
+	}
+	return speculationResolution{
+		plan: &planpb.SpeculationPlan{
+			Policy:        planpb.SpeculationPolicy_SPECULATION_POLICY_FIXED,
+			Depth:         decision.Depth,
+			VerifyProgram: ProgramNameVerify,
+			DraftProgram:  draftProgram,
+		},
+		draftManifest: draftManifestBytes,
+		draftBinding:  draftBindingBytes,
 	}, nil
 }

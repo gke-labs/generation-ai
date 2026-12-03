@@ -376,7 +376,7 @@ func (s *Server) InstanceModelTree(key string) (*planpb.ModelTree, error) {
 			return nil, fmt.Errorf("read graph segments: %w", err)
 		}
 	} else {
-		for _, seg := range data.Plan.GetSegments() {
+		for _, seg := range kernelplan.PrimaryProgram(data.Plan).GetSegments() {
 			if seg != nil {
 				segments = append(segments, proto.Clone(seg).(*planpb.Segment))
 			}

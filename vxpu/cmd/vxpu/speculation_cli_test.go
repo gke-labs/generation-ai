@@ -80,8 +80,9 @@ func TestCmdPlanEmit_SpeculationFlags(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadPlan(default): %v", err)
 	}
-	if defaultPlan.GetSpeculation().GetDraftArtifact() != draftDir || defaultPlan.GetSpeculation().GetDepth() != 3 {
-		t.Fatalf("default plan speculation = %+v, want depth=3 draft_artifact=%q", defaultPlan.GetSpeculation(), draftDir)
+	draftProg := kernelplan.ProgramByName(defaultPlan, defaultPlan.GetSpeculation().GetDraftProgram())
+	if defaultPlan.GetSpeculation().GetDepth() != 3 || draftProg == nil || draftProg.GetArtifact() != draftDir {
+		t.Fatalf("default plan speculation = %+v (draftProg=%+v), want depth=3 draft artifact=%q", defaultPlan.GetSpeculation(), draftProg, draftDir)
 	}
 
 	// 2. High-acceptance run record selects depth=4.
@@ -90,7 +91,12 @@ func TestCmdPlanEmit_SpeculationFlags(t *testing.T) {
 		Speculation: &planpb.SpeculationPlan{
 			Policy:        planpb.SpeculationPolicy_SPECULATION_POLICY_FIXED,
 			Depth:         4,
-			DraftArtifact: draftDir,
+			VerifyProgram: kernelplan.ProgramNameVerify,
+			DraftProgram:  kernelplan.ProgramNameDraft,
+		},
+		Programs: []*planpb.Program{
+			{Name: kernelplan.ProgramNameVerify, Graph: "verify.pt2"},
+			{Name: kernelplan.ProgramNameDraft, Graph: "decode.pt2", Artifact: draftDir},
 		},
 		Stats: &planpb.PlanExecutionStats{
 			DraftedByPosition:  []int64{100, 100, 100, 100},
@@ -131,7 +137,12 @@ func TestCmdPlanEmit_SpeculationFlags(t *testing.T) {
 		Speculation: &planpb.SpeculationPlan{
 			Policy:        planpb.SpeculationPolicy_SPECULATION_POLICY_FIXED,
 			Depth:         3,
-			DraftArtifact: draftDir,
+			VerifyProgram: kernelplan.ProgramNameVerify,
+			DraftProgram:  kernelplan.ProgramNameDraft,
+		},
+		Programs: []*planpb.Program{
+			{Name: kernelplan.ProgramNameVerify, Graph: "verify.pt2"},
+			{Name: kernelplan.ProgramNameDraft, Graph: "decode.pt2", Artifact: draftDir},
 		},
 		Stats: &planpb.PlanExecutionStats{
 			DraftedByPosition:  []int64{100, 100, 100},
@@ -509,17 +520,19 @@ export_artifact(draft_model, draft_art, max_cache_len=64)
 	if err != nil {
 		t.Fatalf("ReadPlan(spec): %v", err)
 	}
-	if specPlan.GetSpeculation().GetDraftArtifact() != draftArtDir || specPlan.GetSpeculation().GetDepth() != 3 {
-		t.Fatalf("spec plan = %+v, want depth=3 draft=%q", specPlan.GetSpeculation(), draftArtDir)
+	verifyProg := kernelplan.PrimaryProgram(specPlan)
+	draftProg := kernelplan.ProgramByName(specPlan, specPlan.GetSpeculation().GetDraftProgram())
+	if specPlan.GetSpeculation().GetDepth() != 3 || draftProg == nil || draftProg.GetArtifact() != draftArtDir {
+		t.Fatalf("spec plan = %+v (draftProg=%+v), want depth=3 draft=%q", specPlan.GetSpeculation(), draftProg, draftArtDir)
 	}
 	wantRun := planpb.SegmentRun_SEGMENT_RUN_PACKAGE
 	if device == "cuda" {
 		wantRun = planpb.SegmentRun_SEGMENT_RUN_CAPTURED
 	}
-	if len(specPlan.GetSegments()) == 0 {
+	if len(verifyProg.GetSegments()) == 0 {
 		t.Fatalf("speculative --goal=speed plan emitted 0 verify segments")
 	}
-	for _, seg := range specPlan.GetSegments() {
+	for _, seg := range verifyProg.GetSegments() {
 		if !seg.GetHost() && (seg.GetRun() != wantRun || seg.GetPackageKey() == "") {
 			t.Fatalf("verify segment %q = (run=%v, key=%q), want (run=%v, non-empty key)",
 				seg.GetName(), seg.GetRun(), seg.GetPackageKey(), wantRun)
@@ -527,21 +540,20 @@ export_artifact(draft_model, draft_art, max_cache_len=64)
 	}
 	if device == "cuda" {
 		var sawTriton bool
-		for _, site := range specPlan.GetSites() {
+		for _, site := range verifyProg.GetSites() {
 			if site.GetBody() == "gpu_triton" {
 				sawTriton = true
 				break
 			}
 		}
 		if !sawTriton {
-			t.Fatalf("speculative CUDA --goal=speed plan selected no gpu_triton sites: %+v", specPlan.GetSites())
+			t.Fatalf("speculative CUDA --goal=speed plan selected no gpu_triton sites: %+v", verifyProg.GetSites())
 		}
 	}
-	draftPlan := specPlan.GetSpeculation().GetDraftPlan()
-	if draftPlan == nil || len(draftPlan.GetSegments()) == 0 {
-		t.Fatalf("speculative --goal=speed plan emitted empty draft_plan: %+v", draftPlan)
+	if len(draftProg.GetSegments()) == 0 {
+		t.Fatalf("speculative --goal=speed plan emitted empty draft program: %+v", draftProg)
 	}
-	for _, seg := range draftPlan.GetSegments() {
+	for _, seg := range draftProg.GetSegments() {
 		if !seg.GetHost() && (seg.GetRun() != wantRun || seg.GetPackageKey() == "") {
 			t.Fatalf("draft segment %q = (run=%v, key=%q), want (run=%v, non-empty key)",
 				seg.GetName(), seg.GetRun(), seg.GetPackageKey(), wantRun)
@@ -564,15 +576,14 @@ export_artifact(draft_model, draft_art, max_cache_len=64)
 		return m.Model
 	}
 	targetModel := readModelName(manifestBytes)
-	draftModel := specPlan.GetSpeculation().GetDraftModel()
+	draftModel := draftProg.GetModel()
 	targetArtRef := fakePutArtifact(t, ts.URL, weightstore.ArtifactRepository(targetModel), "spec-tag", targetArtDir)
 	draftArtRef := fakePutArtifact(t, ts.URL, weightstore.ArtifactRepository(draftModel), "spec-tag", draftArtDir)
 	if err := cmdPlanPackages(ctx, []string{
 		"--plan", specPlanPath,
 		"--artifact", targetArtRef,
 		"--model", targetModel,
-		"--draft-artifact", draftArtRef,
-		"--draft-model", draftModel,
+		"--artifact", kernelplan.ProgramNameDraft + "=" + draftArtRef,
 		"--machine-kind", machineKind,
 		"--modelstore", ts.URL,
 		"--build",
@@ -608,7 +619,7 @@ export_artifact(draft_model, draft_art, max_cache_len=64)
 	if err != nil {
 		t.Fatalf("VerifySpeculativeRun(spec): %v", err)
 	}
-	if len(specRec.GetSegments()) == 0 {
+	if len(kernelplan.PrimaryProgram(specRec).GetSegments()) == 0 {
 		t.Fatalf("speculative run record has 0 measured segments, expected compiled verify segments")
 	}
 	if procResp, err := agentClient.GetProcess(ctx, &pb.GetProcessRequest{Id: "executor"}); err == nil {

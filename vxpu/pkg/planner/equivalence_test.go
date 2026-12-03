@@ -154,15 +154,20 @@ func makeTestPlan(hash, op, node, body string) *planpb.PlanFile {
 	return &planpb.PlanFile{
 		PlanHash: hash,
 		Goal:     planpb.PlanGoal_PLAN_GOAL_PASS_THROUGH,
-		Sites: []*planpb.PlanSite{
-			{Id: node, Kind: planpb.SiteKind_SITE_KIND_DENSE_GEMV, Body: body},
-		},
-		Segments: []*planpb.Segment{
+		Programs: []*planpb.Program{
 			{
-				Name: "submod_0",
-				Run:  planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH,
-				CallSites: []*planpb.CallSite{
-					{Op: op, Node: node, Site: "model.proj", Body: body},
+				Name: kernelplan.ProgramNameDecode,
+				Sites: []*planpb.PlanSite{
+					{Id: node, Kind: planpb.SiteKind_SITE_KIND_DENSE_GEMV, Body: body},
+				},
+				Segments: []*planpb.Segment{
+					{
+						Name: "submod_0",
+						Run:  planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH,
+						CallSites: []*planpb.CallSite{
+							{Op: op, Node: node, Site: "model.proj", Body: body},
+						},
+					},
 				},
 			},
 		},
@@ -487,17 +492,22 @@ func TestVerifyPlanEquivalence_ValidationAndFullPlanChecks(t *testing.T) {
 
 func TestKernelTableFromPlan(t *testing.T) {
 	uniformPlan := &planpb.PlanFile{
-		Sites: []*planpb.PlanSite{
-			{Id: "n0", Body: "gpu_triton"},
-			{Id: "n1", Body: "gpu_triton"},
-		},
-		Segments: []*planpb.Segment{
+		Programs: []*planpb.Program{
 			{
-				Name: "submod_0",
-				Run:  planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH,
-				CallSites: []*planpb.CallSite{
-					{Op: "vxpu::int4_linear", Node: "n0", Site: "layer.0"},
-					{Op: "vxpu::int4_linear", Node: "n1", Site: "layer.1"},
+				Name: kernelplan.ProgramNameDecode,
+				Sites: []*planpb.PlanSite{
+					{Id: "n0", Body: "gpu_triton"},
+					{Id: "n1", Body: "gpu_triton"},
+				},
+				Segments: []*planpb.Segment{
+					{
+						Name: "submod_0",
+						Run:  planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH,
+						CallSites: []*planpb.CallSite{
+							{Op: "vxpu::int4_linear", Node: "n0", Site: "layer.0"},
+							{Op: "vxpu::int4_linear", Node: "n1", Site: "layer.1"},
+						},
+					},
 				},
 			},
 		},
@@ -511,17 +521,22 @@ func TestKernelTableFromPlan(t *testing.T) {
 	}
 
 	mixedPackagedPlan := &planpb.PlanFile{
-		Sites: []*planpb.PlanSite{
-			{Id: "n0", Body: "reference"},
-			{Id: "n1", Body: "gpu_triton"},
-		},
-		Segments: []*planpb.Segment{
+		Programs: []*planpb.Program{
 			{
-				Name: "submod_0",
-				Run:  planpb.SegmentRun_SEGMENT_RUN_PACKAGE,
-				CallSites: []*planpb.CallSite{
-					{Op: "vxpu::int4_linear", Node: "n0", Site: "layer.0"},
-					{Op: "vxpu::int4_linear", Node: "n1", Site: "layer.1"},
+				Name: kernelplan.ProgramNameDecode,
+				Sites: []*planpb.PlanSite{
+					{Id: "n0", Body: "reference"},
+					{Id: "n1", Body: "gpu_triton"},
+				},
+				Segments: []*planpb.Segment{
+					{
+						Name: "submod_0",
+						Run:  planpb.SegmentRun_SEGMENT_RUN_PACKAGE,
+						CallSites: []*planpb.CallSite{
+							{Op: "vxpu::int4_linear", Node: "n0", Site: "layer.0"},
+							{Op: "vxpu::int4_linear", Node: "n1", Site: "layer.1"},
+						},
+					},
 				},
 			},
 		},
@@ -536,23 +551,28 @@ func TestKernelTableFromPlan(t *testing.T) {
 
 	// Mixed bodies in a plain-torch segment must be rejected because plain-torch ignores site-scoped overrides.
 	mixedPlainTorch := proto.Clone(mixedPackagedPlan).(*planpb.PlanFile)
-	mixedPlainTorch.Segments[0].Run = planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH
+	mixedPlainTorch.Programs[0].Segments[0].Run = planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH
 	if _, err := KernelTableFromPlan(mixedPlainTorch); err == nil || !strings.Contains(err.Error(), "plain-torch") {
 		t.Fatalf("expected plain-torch mixed-body error, got %v", err)
 	}
 
 	// Partial empty-body sites must not be widened into an op-wide override.
 	partialPackaged := &planpb.PlanFile{
-		Sites: []*planpb.PlanSite{
-			{Id: "n0", Body: "gpu_triton"},
-		},
-		Segments: []*planpb.Segment{
+		Programs: []*planpb.Program{
 			{
-				Name: "submod_0",
-				Run:  planpb.SegmentRun_SEGMENT_RUN_PACKAGE,
-				CallSites: []*planpb.CallSite{
-					{Op: "vxpu::int4_linear", Node: "n0", Site: "layer.0"},
-					{Op: "vxpu::int4_linear", Node: "n1", Site: "layer.1"},
+				Name: kernelplan.ProgramNameDecode,
+				Sites: []*planpb.PlanSite{
+					{Id: "n0", Body: "gpu_triton"},
+				},
+				Segments: []*planpb.Segment{
+					{
+						Name: "submod_0",
+						Run:  planpb.SegmentRun_SEGMENT_RUN_PACKAGE,
+						CallSites: []*planpb.CallSite{
+							{Op: "vxpu::int4_linear", Node: "n0", Site: "layer.0"},
+							{Op: "vxpu::int4_linear", Node: "n1", Site: "layer.1"},
+						},
+					},
 				},
 			},
 		},
@@ -566,7 +586,7 @@ func TestKernelTableFromPlan(t *testing.T) {
 	}
 
 	partialPlainTorch := proto.Clone(partialPackaged).(*planpb.PlanFile)
-	partialPlainTorch.Segments[0].Run = planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH
+	partialPlainTorch.Programs[0].Segments[0].Run = planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH
 	if _, err := KernelTableFromPlan(partialPlainTorch); err == nil || !strings.Contains(err.Error(), "plain-torch") {
 		t.Fatalf("expected plain-torch partial-body error, got %v", err)
 	}

@@ -146,10 +146,11 @@ func TestE2E(t *testing.T) {
 	if err != nil {
 		h.t.Fatalf("reading emitted plan %s: %v", planPb, err)
 	}
-	if len(emittedPlan.Sites) == 0 {
+	emittedProg := kernelplan.PrimaryProgram(emittedPlan)
+	if len(emittedProg.GetSites()) == 0 {
 		h.t.Fatalf("expected macroscopic family sites from binding.json, got 0")
 	}
-	for _, site := range emittedPlan.Sites {
+	for _, site := range emittedProg.GetSites() {
 		if site.Body != "" {
 			h.t.Fatalf("expected body unset in pass-through plan, got %q on site %q", site.Body, site.Id)
 		}
@@ -157,8 +158,8 @@ func TestE2E(t *testing.T) {
 			h.t.Fatalf("expected default strategy, got %q on site %q", site.Strategy, site.Id)
 		}
 	}
-	if emittedPlan.Knobs != nil {
-		h.t.Fatalf("expected no knobs in pass-through plan, got: %v", emittedPlan.Knobs)
+	if emittedProg.GetKnobs() != nil {
+		h.t.Fatalf("expected no knobs in pass-through plan, got: %v", emittedProg.GetKnobs())
 	}
 
 	// Verify that the tree page for that artifact and plan renders, plainly states

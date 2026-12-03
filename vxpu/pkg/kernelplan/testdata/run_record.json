@@ -1,37 +1,43 @@
 {
   "artifact_md5": "artifact123",
-  "sites": [
+  "programs": [
     {
-      "id": "layers.0.experts",
-      "kind": "SITE_KIND_EXPERT_OP",
-      "row_counts": [
-        1,
-        5,
-        8
-      ],
-      "shape": [
-        2,
-        2048,
-        768
-      ],
-      "stats": {
-        "measured_us": 42.5
-      },
-      "strategy": "fused"
-    },
-    {
-      "id": "model.layers.0.attn.wo_a.weight",
-      "kind": "SITE_KIND_DENSE_GEMV",
-      "row_counts": [
-        1,
-        5,
-        8
-      ],
-      "shape": [
-        8192,
-        4096
-      ],
-      "strategy": "default"
+      "graph": "decode.pt2",
+      "name": "decode",
+      "sites": [
+        {
+          "id": "layers.0.experts",
+          "kind": "SITE_KIND_EXPERT_OP",
+          "row_counts": [
+            1,
+            5,
+            8
+          ],
+          "shape": [
+            2,
+            2048,
+            768
+          ],
+          "stats": {
+            "measured_us": 42.5
+          },
+          "strategy": "fused"
+        },
+        {
+          "id": "model.layers.0.attn.wo_a.weight",
+          "kind": "SITE_KIND_DENSE_GEMV",
+          "row_counts": [
+            1,
+            5,
+            8
+          ],
+          "shape": [
+            8192,
+            4096
+          ],
+          "strategy": "default"
+        }
+      ]
     }
   ],
   "stats": {
