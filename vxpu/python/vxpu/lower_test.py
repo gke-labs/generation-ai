@@ -425,7 +425,9 @@ def throwaway_test_cand(x: torch.Tensor, weight: torch.Tensor, scale: torch.Tens
         golden_plan = plan_pb2.PlanFile()
         with open(plan_path, "r", encoding="utf-8") as f:
             json_format.Parse(f.read(), golden_plan)
-        plan_bodies = {s.id: s.body for s in golden_plan.sites}
+        golden_prog = physplan.select_program(golden_plan)
+        assert golden_prog is not None
+        plan_bodies = {s.id: s.body for s in golden_prog.sites}
 
         with open(table_path) as f:
             table_dict = json.load(f)

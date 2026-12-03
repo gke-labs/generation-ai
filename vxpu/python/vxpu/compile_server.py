@@ -42,7 +42,6 @@ from . import (
     physplan,
     plan as plan_mod,
     plan_pb2,
-    speculation,
     vxpu_pb2,
     vxpu_pb2_grpc,
 )
@@ -100,13 +99,12 @@ class CompilerServicer(vxpu_pb2_grpc.CompilerServicer):
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, "no packages specified to compile")
 
         try:
-            plan_given = physplan.apply_env(request.plan)
-            plan = plan_mod.Plan(request.device, given=plan_given, plan_file=request.plan)
-            program_name = (
-                "verify.pt2"
-                if speculation.validate_plan(request.plan) > 0
-                else "decode.pt2"
-            )
+            if not request.program and len(request.plan.programs) > 1:
+                raise ValueError("program is required when plan has multiple programs")
+            prog = physplan.select_program(request.plan, request.program)
+            plan_given = physplan.apply_program_env(prog) if prog is not None else {}
+            plan = plan_mod.Plan(request.device, given=plan_given, program=prog)
+            program_name = prog.graph if prog is not None and prog.graph else "decode.pt2"
         except Exception as e:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"invalid plan: {e}")
 
@@ -202,13 +200,12 @@ class CompilerServicer(vxpu_pb2_grpc.CompilerServicer):
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, "no body targets specified to compile")
 
         try:
-            plan_given = physplan.apply_env(request.plan)
-            plan = plan_mod.Plan(request.device, given=plan_given, plan_file=request.plan)
-            program_name = (
-                "verify.pt2"
-                if speculation.validate_plan(request.plan) > 0
-                else "decode.pt2"
-            )
+            if not request.program and len(request.plan.programs) > 1:
+                raise ValueError("program is required when plan has multiple programs")
+            prog = physplan.select_program(request.plan, request.program)
+            plan_given = physplan.apply_program_env(prog) if prog is not None else {}
+            plan = plan_mod.Plan(request.device, given=plan_given, program=prog)
+            program_name = prog.graph if prog is not None and prog.graph else "decode.pt2"
         except Exception as e:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"invalid plan: {e}")
 

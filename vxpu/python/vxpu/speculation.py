@@ -122,7 +122,7 @@ class DrafterAdapter(Protocol):
         device: str,
         *,
         cas_dir: str | None = None,
-        draft_plan: plan_pb2.PlanFile | None = None,
+        draft_program: plan_pb2.Program | None = None,
     ) -> DraftRuntime | None: ...
 
     def draft_tokens(
@@ -189,7 +189,7 @@ class FixedSpeculation:
     depth: int
     spec: DrafterSpec
     adapter: DrafterAdapter
-    draft_plan: plan_pb2.PlanFile | None = None
+    draft_program: plan_pb2.Program | None = None
 
 
 def _positive_int(value: object) -> int | None:
@@ -315,24 +315,24 @@ class SeparateModelDrafter:
         device: str,
         *,
         cas_dir: str | None = None,
-        plan: plan_pb2.PlanFile | None = None,
+        program: plan_pb2.Program | None = None,
     ) -> None:
         from . import engine as engine_mod, physplan
 
-        draft_given = physplan.apply_env(plan) if plan is not None else {}
-        draft_segments = len(plan.segments) if plan is not None else 0
+        draft_given = physplan.apply_program_env(program) if program is not None else {}
+        draft_segments = len(program.segments) if program is not None else 0
         draft_captured = (
             sum(
                 1
-                for seg in plan.segments
+                for seg in program.segments
                 if seg.run == plan_pb2.SEGMENT_RUN_CAPTURED
             )
-            if plan is not None
+            if program is not None
             else 0
         )
         print(
             f"[vxpu] loading separate draft model from {artifact_dir} "
-            f"(plan={'yes' if plan is not None else 'none'}, "
+            f"(plan={'yes' if program is not None else 'none'}, "
             f"segments={draft_segments}, captured={draft_captured})",
             flush=True,
         )
@@ -343,7 +343,7 @@ class SeparateModelDrafter:
                 device=device,
                 cas_dir=cas_dir,
                 plan_given=draft_given,
-                plan=plan,
+                program=program,
                 run_record_file="",
                 apply_process_knobs=False,
             ),
@@ -432,19 +432,15 @@ def validate_plan(plan_file: plan_pb2.PlanFile | None) -> int:
             raise ValueError(
                 f"speculation plan sets depth={sp.depth} with unspecified policy"
             )
-        if sp.draft_artifact:
+        if sp.verify_program:
             raise ValueError(
-                f"speculation plan sets draft_artifact={sp.draft_artifact!r} "
+                f"speculation plan sets verify_program={sp.verify_program!r} "
                 f"with unspecified policy"
             )
-        if sp.draft_model:
+        if sp.draft_program:
             raise ValueError(
-                f"speculation plan sets draft_model={sp.draft_model!r} "
+                f"speculation plan sets draft_program={sp.draft_program!r} "
                 f"with unspecified policy"
-            )
-        if sp.HasField("draft_plan"):
-            raise ValueError(
-                "speculation plan sets draft_plan with unspecified policy"
             )
         return 0
     if sp.policy == plan_pb2.SPECULATION_POLICY_FIXED:
@@ -452,6 +448,16 @@ def validate_plan(plan_file: plan_pb2.PlanFile | None) -> int:
             raise ValueError(
                 f"fixed speculation requires depth > 0, got {sp.depth}"
             )
+        from . import physplan
+
+        if sp.verify_program and plan_file.programs:
+            _ = physplan.select_program(plan_file, sp.verify_program)
+        if sp.draft_program:
+            draft_prog = physplan.select_program(plan_file, sp.draft_program)
+            if draft_prog is None or not draft_prog.artifact:
+                raise ValueError(
+                    f"speculation draft_program {sp.draft_program!r} has empty artifact"
+                )
         return int(sp.depth)
     raise ValueError(f"unsupported speculation policy: {sp.policy}")
 
@@ -506,7 +512,16 @@ def resolve_speculation(
     if depth == 0:
         return None
     assert plan_file is not None
-    draft_artifact = plan_file.speculation.draft_artifact
+    from . import physplan
+
+    draft_program: plan_pb2.Program | None = None
+    draft_artifact = ""
+    if plan_file.speculation.draft_program:
+        draft_program = physplan.select_program(
+            plan_file, plan_file.speculation.draft_program
+        )
+        assert draft_program is not None
+        draft_artifact = draft_program.artifact
 
     adapter = resolve_adapter(binding, manifest)
     if adapter is None:
@@ -550,16 +565,11 @@ def resolve_speculation(
             f"verify rows), which exceeds artifact step_tokens={spec.verify_step_tokens}"
         )
 
-    draft_plan = (
-        plan_file.speculation.draft_plan
-        if plan_file.speculation.HasField("draft_plan")
-        else None
-    )
     return FixedSpeculation(
         depth=depth,
         spec=spec,
         adapter=adapter,
-        draft_plan=draft_plan,
+        draft_program=draft_program,
     )
 
 

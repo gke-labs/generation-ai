@@ -50,20 +50,26 @@ class PhysPlanTest(unittest.TestCase):
         pf = plan_pb2.PlanFile(
             artifact_md5="abc123md5",
             tree_commit="commit_xyz",
-            sites=[
-                plan_pb2.PlanSite(
-                    id="layers.0.experts",
-                    kind=plan_pb2.SITE_KIND_EXPERT_OP,
-                    shape=[384, 2304, 2048],
-                    row_counts=[1, 5, 8],
-                    strategy="fused",
-                ),
-                plan_pb2.PlanSite(
-                    id="layers.1.experts",
-                    kind=plan_pb2.SITE_KIND_EXPERT_OP,
-                    shape=[384, 2304, 2048],
-                    row_counts=[1, 5, 8],
-                    strategy="mailbox",
+            programs=[
+                plan_pb2.Program(
+                    name="decode",
+                    graph="decode.pt2",
+                    sites=[
+                        plan_pb2.PlanSite(
+                            id="layers.0.experts",
+                            kind=plan_pb2.SITE_KIND_EXPERT_OP,
+                            shape=[384, 2304, 2048],
+                            row_counts=[1, 5, 8],
+                            strategy="fused",
+                        ),
+                        plan_pb2.PlanSite(
+                            id="layers.1.experts",
+                            kind=plan_pb2.SITE_KIND_EXPERT_OP,
+                            shape=[384, 2304, 2048],
+                            row_counts=[1, 5, 8],
+                            strategy="mailbox",
+                        ),
+                    ],
                 ),
             ],
         )
@@ -73,11 +79,17 @@ class PhysPlanTest(unittest.TestCase):
 
     def test_per_expert_strategy(self):
         pf = plan_pb2.PlanFile(
-            sites=[
-                plan_pb2.PlanSite(
-                    id="layers.0.experts",
-                    kind=plan_pb2.SITE_KIND_EXPERT_OP,
-                    strategy="per-expert",
+            programs=[
+                plan_pb2.Program(
+                    name="decode",
+                    graph="decode.pt2",
+                    sites=[
+                        plan_pb2.PlanSite(
+                            id="layers.0.experts",
+                            kind=plan_pb2.SITE_KIND_EXPERT_OP,
+                            strategy="per-expert",
+                        ),
+                    ],
                 ),
             ],
         )
@@ -86,11 +98,17 @@ class PhysPlanTest(unittest.TestCase):
 
     def test_unknown_strategy_raises(self):
         pf = plan_pb2.PlanFile(
-            sites=[
-                plan_pb2.PlanSite(
-                    id="layers.0.experts",
-                    kind=plan_pb2.SITE_KIND_EXPERT_OP,
-                    strategy="unsupported_magic_strategy",
+            programs=[
+                plan_pb2.Program(
+                    name="decode",
+                    graph="decode.pt2",
+                    sites=[
+                        plan_pb2.PlanSite(
+                            id="layers.0.experts",
+                            kind=plan_pb2.SITE_KIND_EXPERT_OP,
+                            strategy="unsupported_magic_strategy",
+                        ),
+                    ],
                 ),
             ],
         )
@@ -100,11 +118,17 @@ class PhysPlanTest(unittest.TestCase):
 
     def test_non_default_strategy_for_kind_without_strategies_raises(self):
         pf = plan_pb2.PlanFile(
-            sites=[
-                plan_pb2.PlanSite(
-                    id="model.layers.0.attn.wo_a.weight",
-                    kind=plan_pb2.SITE_KIND_DENSE_GEMV,
-                    strategy="gemv_rows",
+            programs=[
+                plan_pb2.Program(
+                    name="decode",
+                    graph="decode.pt2",
+                    sites=[
+                        plan_pb2.PlanSite(
+                            id="model.layers.0.attn.wo_a.weight",
+                            kind=plan_pb2.SITE_KIND_DENSE_GEMV,
+                            strategy="gemv_rows",
+                        ),
+                    ],
                 ),
             ],
         )
@@ -132,11 +156,17 @@ class PhysPlanTest(unittest.TestCase):
             self.assertIn("invalid plan binary", str(ctx.exception))
 
         pf = plan_pb2.PlanFile(
-            sites=[
-                plan_pb2.PlanSite(
-                    id="some.site",
-                    kind=plan_pb2.SITE_KIND_UNSPECIFIED,
-                    strategy="default",
+            programs=[
+                plan_pb2.Program(
+                    name="decode",
+                    graph="decode.pt2",
+                    sites=[
+                        plan_pb2.PlanSite(
+                            id="some.site",
+                            kind=plan_pb2.SITE_KIND_UNSPECIFIED,
+                            strategy="default",
+                        ),
+                    ],
                 ),
             ],
         )
@@ -146,9 +176,15 @@ class PhysPlanTest(unittest.TestCase):
 
     def test_conflicting_strategies_for_same_knob_raises(self):
         pf = plan_pb2.PlanFile(
-            sites=[
-                plan_pb2.PlanSite(id="layers.0.experts", kind=plan_pb2.SITE_KIND_EXPERT_OP, strategy="fused"),
-                plan_pb2.PlanSite(id="layers.1.experts", kind=plan_pb2.SITE_KIND_EXPERT_OP, strategy="per-expert"),
+            programs=[
+                plan_pb2.Program(
+                    name="decode",
+                    graph="decode.pt2",
+                    sites=[
+                        plan_pb2.PlanSite(id="layers.0.experts", kind=plan_pb2.SITE_KIND_EXPERT_OP, strategy="fused"),
+                        plan_pb2.PlanSite(id="layers.1.experts", kind=plan_pb2.SITE_KIND_EXPERT_OP, strategy="per-expert"),
+                    ],
+                ),
             ],
         )
         with self.assertRaises(ValueError) as ctx:
@@ -196,11 +232,17 @@ class PhysPlanTest(unittest.TestCase):
             pf = plan_pb2.PlanFile(
                 artifact_md5="dummy_md5",
                 tree_commit="dummy_commit",
-                sites=[
-                    plan_pb2.PlanSite(
-                        id="layers.0.experts",
-                        kind=plan_pb2.SITE_KIND_EXPERT_OP,
-                        strategy="per-expert",
+                programs=[
+                    plan_pb2.Program(
+                        name="decode",
+                        graph="decode.pt2",
+                        sites=[
+                            plan_pb2.PlanSite(
+                                id="layers.0.experts",
+                                kind=plan_pb2.SITE_KIND_EXPERT_OP,
+                                strategy="per-expert",
+                            ),
+                        ],
                     ),
                 ],
             )
@@ -249,11 +291,17 @@ class PhysPlanTest(unittest.TestCase):
 
             # Plan with unknown strategy refuses the load
             bad_pf = plan_pb2.PlanFile(
-                sites=[
-                    plan_pb2.PlanSite(
-                        id="layers.0.experts",
-                        kind=plan_pb2.SITE_KIND_EXPERT_OP,
-                        strategy="unsupported_strategy",
+                programs=[
+                    plan_pb2.Program(
+                        name="decode",
+                        graph="decode.pt2",
+                        sites=[
+                            plan_pb2.PlanSite(
+                                id="layers.0.experts",
+                                kind=plan_pb2.SITE_KIND_EXPERT_OP,
+                                strategy="unsupported_strategy",
+                            ),
+                        ],
                     ),
                 ],
             )
@@ -273,21 +321,27 @@ class PhysPlanTest(unittest.TestCase):
             rec = plan_pb2.PlanFile(
                 artifact_md5="artifact789",
                 tree_commit="commit456",
-                sites=[
-                    plan_pb2.PlanSite(
-                        id="layers.0.experts",
-                        kind=plan_pb2.SITE_KIND_EXPERT_OP,
-                        shape=[2, 2048, 768],
-                        row_counts=[1, 5, 8],
-                        strategy="fused",
-                        stats=plan_pb2.SiteExecutionStats(measured_us=42.5),
-                    ),
-                    plan_pb2.PlanSite(
-                        id="model.layers.0.attn.wo_a.weight",
-                        kind=plan_pb2.SITE_KIND_DENSE_GEMV,
-                        shape=[8192, 4096],
-                        row_counts=[1, 5, 8],
-                        strategy="default",
+                programs=[
+                    plan_pb2.Program(
+                        name="decode",
+                        graph="decode.pt2",
+                        sites=[
+                            plan_pb2.PlanSite(
+                                id="layers.0.experts",
+                                kind=plan_pb2.SITE_KIND_EXPERT_OP,
+                                shape=[2, 2048, 768],
+                                row_counts=[1, 5, 8],
+                                strategy="fused",
+                                stats=plan_pb2.SiteExecutionStats(measured_us=42.5),
+                            ),
+                            plan_pb2.PlanSite(
+                                id="model.layers.0.attn.wo_a.weight",
+                                kind=plan_pb2.SITE_KIND_DENSE_GEMV,
+                                shape=[8192, 4096],
+                                row_counts=[1, 5, 8],
+                                strategy="default",
+                            ),
+                        ],
                     ),
                 ],
                 stats=plan_pb2.PlanExecutionStats(
@@ -305,14 +359,17 @@ class PhysPlanTest(unittest.TestCase):
             got = physplan.read_plan_file(path)
             self.assertEqual(got.tree_commit, "commit456")
             self.assertEqual(got.artifact_md5, "artifact789")
-            self.assertEqual(len(got.sites), 2)
-            self.assertEqual(got.sites[0].id, "layers.0.experts")
-            self.assertEqual(got.sites[0].strategy, "fused")
-            self.assertTrue(got.sites[0].HasField("stats"))
-            self.assertEqual(got.sites[0].stats.measured_us, 42.5)
-            self.assertEqual(got.sites[1].id, "model.layers.0.attn.wo_a.weight")
-            self.assertEqual(got.sites[1].strategy, "default")
-            self.assertFalse(got.sites[1].HasField("stats"))
+            got_prog = physplan.select_program(got)
+            self.assertIsNotNone(got_prog)
+            assert got_prog is not None
+            self.assertEqual(len(got_prog.sites), 2)
+            self.assertEqual(got_prog.sites[0].id, "layers.0.experts")
+            self.assertEqual(got_prog.sites[0].strategy, "fused")
+            self.assertTrue(got_prog.sites[0].HasField("stats"))
+            self.assertEqual(got_prog.sites[0].stats.measured_us, 42.5)
+            self.assertEqual(got_prog.sites[1].id, "model.layers.0.attn.wo_a.weight")
+            self.assertEqual(got_prog.sites[1].strategy, "default")
+            self.assertFalse(got_prog.sites[1].HasField("stats"))
             self.assertTrue(got.HasField("stats"))
             self.assertEqual(got.stats.plan_hash, "hash123")
             self.assertEqual(got.stats.knobs.GEMV_ROWS_MAX, 32)
@@ -332,22 +389,28 @@ class PhysPlanTest(unittest.TestCase):
         pf = plan_pb2.PlanFile(
             artifact_md5="art1",
             tree_commit="com1",
-            sites=[
-                plan_pb2.PlanSite(
-                    id="layers.0.experts",
-                    kind=plan_pb2.SITE_KIND_EXPERT_OP,
-                    strategy="fused",
-                ),
-                plan_pb2.PlanSite(
-                    id="layers.1.experts",
-                    kind=plan_pb2.SITE_KIND_EXPERT_OP,
-                    strategy="per-expert",
+            programs=[
+                plan_pb2.Program(
+                    name="decode",
+                    graph="decode.pt2",
+                    sites=[
+                        plan_pb2.PlanSite(
+                            id="layers.0.experts",
+                            kind=plan_pb2.SITE_KIND_EXPERT_OP,
+                            strategy="fused",
+                        ),
+                        plan_pb2.PlanSite(
+                            id="layers.1.experts",
+                            kind=plan_pb2.SITE_KIND_EXPERT_OP,
+                            strategy="per-expert",
+                        ),
+                    ],
                 ),
             ],
         )
         self.assertFalse(pf.HasField("stats"))
-        self.assertFalse(pf.sites[0].HasField("stats"))
-        self.assertFalse(pf.sites[1].HasField("stats"))
+        self.assertFalse(pf.programs[0].sites[0].HasField("stats"))
+        self.assertFalse(pf.programs[0].sites[1].HasField("stats"))
 
         rec = physplan.fill_run_record(
             pf,
@@ -356,12 +419,15 @@ class PhysPlanTest(unittest.TestCase):
         )
         self.assertEqual(rec.artifact_md5, "art1")
         self.assertEqual(rec.tree_commit, "com1")
-        self.assertEqual(len(rec.sites), 2)
-        self.assertEqual(rec.sites[0].strategy, "fused")
-        self.assertTrue(rec.sites[0].HasField("stats"))
-        self.assertEqual(rec.sites[0].stats.measured_us, 120.0)
-        self.assertEqual(rec.sites[1].strategy, "per-expert")
-        self.assertFalse(rec.sites[1].HasField("stats"))
+        rec_prog = physplan.select_program(rec)
+        self.assertIsNotNone(rec_prog)
+        assert rec_prog is not None
+        self.assertEqual(len(rec_prog.sites), 2)
+        self.assertEqual(rec_prog.sites[0].strategy, "fused")
+        self.assertTrue(rec_prog.sites[0].HasField("stats"))
+        self.assertEqual(rec_prog.sites[0].stats.measured_us, 120.0)
+        self.assertEqual(rec_prog.sites[1].strategy, "per-expert")
+        self.assertFalse(rec_prog.sites[1].HasField("stats"))
         self.assertTrue(rec.HasField("stats"))
         self.assertEqual(rec.stats.median_step_ms, 8.5)
         self.assertFalse(rec.stats.HasField("tokens_a_stream_a_step"))
@@ -370,21 +436,27 @@ class PhysPlanTest(unittest.TestCase):
         plan = plan_pb2.PlanFile(
             artifact_md5="art1",
             tree_commit="com1",
-            sites=[
-                plan_pb2.PlanSite(
-                    id="layers.0.experts",
-                    kind=plan_pb2.SITE_KIND_EXPERT_OP,
-                    strategy="fused",
+            programs=[
+                plan_pb2.Program(
+                    name="decode",
+                    graph="decode.pt2",
+                    sites=[
+                        plan_pb2.PlanSite(
+                            id="layers.0.experts",
+                            kind=plan_pb2.SITE_KIND_EXPERT_OP,
+                            strategy="fused",
+                        ),
+                        plan_pb2.PlanSite(
+                            id="model.layers.0.attn.wo_a.weight",
+                            kind=plan_pb2.SITE_KIND_DENSE_GEMV,
+                            strategy="default",
+                        ),
+                    ],
+                    segments=[
+                        plan_pb2.Segment(name="submod_0", host=False),
+                        plan_pb2.Segment(name="submod_1", host=True),
+                    ],
                 ),
-                plan_pb2.PlanSite(
-                    id="model.layers.0.attn.wo_a.weight",
-                    kind=plan_pb2.SITE_KIND_DENSE_GEMV,
-                    strategy="default",
-                ),
-            ],
-            segments=[
-                plan_pb2.Segment(name="submod_0", host=False),
-                plan_pb2.Segment(name="submod_1", host=True),
             ],
         )
         first_record = physplan.fill_run_record(
@@ -404,11 +476,13 @@ class PhysPlanTest(unittest.TestCase):
             segment_measurements={"submod_0": 120.0, "submod_1": 50.0},
         )
         self.assertEqual(list(first_record.stats.per_card_peak_memory), [111, 222])
-        self.assertTrue(first_record.sites[0].HasField("stats"))
-        self.assertTrue(first_record.sites[0].measured)
-        self.assertEqual(len(first_record.sites[0].executed_bodies), 1)
-        self.assertEqual(first_record.segments[0].total_measured_time_us, 120.0)
-        self.assertEqual(first_record.segments[1].total_measured_time_us, 50.0)
+        first_prog = physplan.select_program(first_record)
+        assert first_prog is not None
+        self.assertTrue(first_prog.sites[0].HasField("stats"))
+        self.assertTrue(first_prog.sites[0].measured)
+        self.assertEqual(len(first_prog.sites[0].executed_bodies), 1)
+        self.assertEqual(first_prog.segments[0].total_measured_time_us, 120.0)
+        self.assertEqual(first_prog.segments[1].total_measured_time_us, 50.0)
 
         # Hand first_record back as the plan for a second run that measures less:
         # per_card_peak_memory=[333], no accepted_drafts,
@@ -432,12 +506,14 @@ class PhysPlanTest(unittest.TestCase):
         self.assertFalse(second_record.stats.HasField("accepted_drafts_a_step"))
         self.assertFalse(second_record.stats.HasField("knobs"))
         # site and segment measurements from earlier run must be cleared:
-        self.assertFalse(second_record.sites[0].HasField("stats"))
-        self.assertFalse(second_record.sites[0].measured)
-        self.assertEqual(len(second_record.sites[0].executed_bodies), 0)
-        self.assertFalse(second_record.sites[1].HasField("stats"))
-        self.assertFalse(second_record.segments[0].HasField("total_measured_time_us"))
-        self.assertFalse(second_record.segments[1].HasField("total_measured_time_us"))
+        second_prog = physplan.select_program(second_record)
+        assert second_prog is not None
+        self.assertFalse(second_prog.sites[0].HasField("stats"))
+        self.assertFalse(second_prog.sites[0].measured)
+        self.assertEqual(len(second_prog.sites[0].executed_bodies), 0)
+        self.assertFalse(second_prog.sites[1].HasField("stats"))
+        self.assertFalse(second_prog.segments[0].HasField("total_measured_time_us"))
+        self.assertFalse(second_prog.segments[1].HasField("total_measured_time_us"))
 
     def test_checked_in_run_record_fixture(self):
         fixture_path = os.path.normpath(
@@ -448,20 +524,26 @@ class PhysPlanTest(unittest.TestCase):
         plan = plan_pb2.PlanFile(
             artifact_md5="artifact123",
             tree_commit="commit456",
-            sites=[
-                plan_pb2.PlanSite(
-                    id="layers.0.experts",
-                    kind=plan_pb2.SITE_KIND_EXPERT_OP,
-                    shape=[2, 2048, 768],
-                    row_counts=[1, 5, 8],
-                    strategy="fused",
-                ),
-                plan_pb2.PlanSite(
-                    id="model.layers.0.attn.wo_a.weight",
-                    kind=plan_pb2.SITE_KIND_DENSE_GEMV,
-                    shape=[8192, 4096],
-                    row_counts=[1, 5, 8],
-                    strategy="default",
+            programs=[
+                plan_pb2.Program(
+                    name="decode",
+                    graph="decode.pt2",
+                    sites=[
+                        plan_pb2.PlanSite(
+                            id="layers.0.experts",
+                            kind=plan_pb2.SITE_KIND_EXPERT_OP,
+                            shape=[2, 2048, 768],
+                            row_counts=[1, 5, 8],
+                            strategy="fused",
+                        ),
+                        plan_pb2.PlanSite(
+                            id="model.layers.0.attn.wo_a.weight",
+                            kind=plan_pb2.SITE_KIND_DENSE_GEMV,
+                            shape=[8192, 4096],
+                            row_counts=[1, 5, 8],
+                            strategy="default",
+                        ),
+                    ],
                 ),
             ],
         )

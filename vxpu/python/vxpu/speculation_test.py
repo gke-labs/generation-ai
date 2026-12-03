@@ -72,10 +72,59 @@ class SpeculationValidationTest(unittest.TestCase):
                 plan_pb2.PlanFile(
                     speculation=plan_pb2.SpeculationPlan(
                         policy=plan_pb2.SPECULATION_POLICY_UNSPECIFIED,
-                        draft_artifact="/tmp/draft",
+                        verify_program="verify",
                     )
                 )
             )
+        with self.assertRaisesRegex(ValueError, "unspecified policy"):
+            _ = speculation.validate_plan(
+                plan_pb2.PlanFile(
+                    speculation=plan_pb2.SpeculationPlan(
+                        policy=plan_pb2.SPECULATION_POLICY_UNSPECIFIED,
+                        draft_program="draft",
+                    )
+                )
+            )
+        with self.assertRaisesRegex(ValueError, "no program 'draft'"):
+            _ = speculation.validate_plan(
+                plan_pb2.PlanFile(
+                    speculation=plan_pb2.SpeculationPlan(
+                        policy=plan_pb2.SPECULATION_POLICY_FIXED,
+                        depth=2,
+                        draft_program="draft",
+                    )
+                )
+            )
+        with self.assertRaisesRegex(ValueError, "empty artifact"):
+            _ = speculation.validate_plan(
+                plan_pb2.PlanFile(
+                    speculation=plan_pb2.SpeculationPlan(
+                        policy=plan_pb2.SPECULATION_POLICY_FIXED,
+                        depth=2,
+                        draft_program="draft",
+                    ),
+                    programs=[plan_pb2.Program(name="draft", graph="decode.pt2")],
+                )
+            )
+        self.assertEqual(
+            speculation.validate_plan(
+                plan_pb2.PlanFile(
+                    speculation=plan_pb2.SpeculationPlan(
+                        policy=plan_pb2.SPECULATION_POLICY_FIXED,
+                        depth=2,
+                        verify_program="verify",
+                        draft_program="draft",
+                    ),
+                    programs=[
+                        plan_pb2.Program(name="verify", graph="verify.pt2"),
+                        plan_pb2.Program(
+                            name="draft", graph="decode.pt2", artifact="/tmp/draft"
+                        ),
+                    ],
+                )
+            ),
+            2,
+        )
         for bad_depth in (0, -1):
             with self.assertRaisesRegex(ValueError, "depth > 0"):
                 _ = speculation.validate_plan(_fixed_plan(bad_depth))
@@ -92,7 +141,7 @@ class SpeculationValidationTest(unittest.TestCase):
                 _ = speculation.resolve_speculation(
                     _fixed_plan(1), td, {"model_type": "llama"}
                 )
-            with self.assertRaisesRegex(ValueError, "draft_artifact"):
+            with self.assertRaisesRegex(ValueError, "draft program"):
                 _ = speculation.resolve_speculation(
                     _fixed_plan(1), td, {"model_type": "qwen3_moe"}
                 )
@@ -186,18 +235,22 @@ class SpeculationValidationTest(unittest.TestCase):
         speculation.check_plan_compatibility(_fixed_plan(2), clean_switches)
 
         with_segments = _fixed_plan(2)
-        with_segments.segments.add(
-            name="submod_0", run=plan_pb2.SEGMENT_RUN_PLAIN_TORCH
+        with_segments.programs.add(
+            name="verify",
+            graph="verify.pt2",
+            segments=[
+                plan_pb2.Segment(
+                    name="submod_0", run=plan_pb2.SEGMENT_RUN_PLAIN_TORCH
+                )
+            ],
         )
         speculation.check_plan_compatibility(with_segments, clean_switches)
 
-        bad_draft_plan = plan_pb2.PlanFile(
-            speculation=plan_pb2.SpeculationPlan(
-                draft_plan=plan_pb2.PlanFile(artifact_md5="abc")
-            )
+        bad_draft_program = plan_pb2.PlanFile(
+            speculation=plan_pb2.SpeculationPlan(draft_program="draft")
         )
-        with self.assertRaisesRegex(ValueError, "draft_plan"):
-            _ = speculation.validate_plan(bad_draft_plan)
+        with self.assertRaisesRegex(ValueError, "draft_program"):
+            _ = speculation.validate_plan(bad_draft_program)
 
         with_dataflow = dict(clean_switches, dataflow=True)
         with self.assertRaisesRegex(ValueError, "dataflow"):
@@ -246,8 +299,17 @@ class SpeculationValidationTest(unittest.TestCase):
                     speculation=plan_pb2.SpeculationPlan(
                         policy=plan_pb2.SPECULATION_POLICY_FIXED,
                         depth=3,
-                        draft_artifact=draft_art,
-                    )
+                        verify_program="verify",
+                        draft_program="draft",
+                    ),
+                    programs=[
+                        plan_pb2.Program(name="verify", graph="verify.pt2"),
+                        plan_pb2.Program(
+                            name="draft",
+                            graph="decode.pt2",
+                            artifact=draft_art,
+                        ),
+                    ],
                 )
                 eng: Any = engine_mod.Engine(
                     target_art,

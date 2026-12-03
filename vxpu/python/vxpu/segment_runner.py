@@ -15,7 +15,7 @@
 
 """Sequential execution of plan segments through one run_segment function.
 
-The Go planner emits PlanFile.segments in execution order, with each segment's
+The Go planner emits Program.segments in execution order, with each segment's
 reads and writes declared by graph value name and lifecycle (step input,
 resident, intermediate, or step output). This module wires a pre-allocated slot
 table strictly from those declarations and runs a decode step by iterating
@@ -513,7 +513,7 @@ def _submodule_output_names(sub: torch.fx.GraphModule, seg_name: str) -> list[st
 
 
 class _SlotTable:
-    """Mutable slot allocation state used while wiring PlanFile.segments."""
+    """Mutable slot allocation state used while wiring Program.segments."""
 
     __slots__ = (
         "slot_by_name",
@@ -667,7 +667,7 @@ def _host_site_id(seg: plan_pb2.Segment) -> str | None:
 
 def build_segment_runner(
     split: torch.fx.GraphModule,
-    plan_file: plan_pb2.PlanFile,
+    program: plan_pb2.Program,
     callables: Mapping[str, SegmentCallable],
     submodules: Mapping[str, torch.fx.GraphModule],
     attr_targets: Mapping[str, str],
@@ -675,14 +675,14 @@ def build_segment_runner(
     host_callables: Mapping[str, HostSegmentCallable] | None = None,
     host_keys: Mapping[str, tuple[str, int]] | None = None,
 ) -> SegmentRunner:
-    """Builds a SegmentRunner wired strictly from PlanFile.segments reads and writes."""
-    if not plan_file.segments:
+    """Builds a SegmentRunner wired strictly from program.segments reads and writes."""
+    if not program.segments:
         raise ValueError("plan has no segments")
 
     table = _SlotTable()
     executions: list[SegmentExecution] = []
 
-    for seg in plan_file.segments:
+    for seg in program.segments:
         if seg.name not in callables or seg.name not in submodules:
             raise ValueError(f"plan segment {seg.name!r} has no loaded callable")
         sub = submodules[seg.name]

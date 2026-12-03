@@ -184,18 +184,8 @@ class ExecutorServicer(vxpu_pb2_grpc.ExecutorServicer):
                     apply_process_knobs=False,
                 )
                 speculation.check_plan_compatibility(plan_file, plan_cfg)
-                if plan_file.segments:
+                if plan_file.programs:
                     segments.check_plan(plan_file, self.device, plan_cfg["aoti_cache_dir"])
-                if (
-                    plan_file.HasField("speculation")
-                    and plan_file.speculation.HasField("draft_plan")
-                    and plan_file.speculation.draft_plan.segments
-                ):
-                    segments.check_plan(
-                        plan_file.speculation.draft_plan,
-                        self.device,
-                        plan_cfg["aoti_cache_dir"],
-                    )
                 if speculation.validate_plan(plan_file) > 0:
                     try:
                         manifest_doc = (

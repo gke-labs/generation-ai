@@ -115,6 +115,32 @@ def compute_artifact_md5(artifact_dir: str | bytes | os.PathLike[str]) -> str:
     return m.hexdigest()
 
 
+def select_program(
+    plan: plan_pb2.PlanFile | None, name: str = ""
+) -> plan_pb2.Program | None:
+    """Returns the named program from plan.programs, or the primary program when name is empty.
+
+    Raises ValueError if name is non-empty and not present in plan.programs.
+    """
+    if plan is None:
+        if name:
+            raise ValueError(f"plan is unset; cannot select program {name!r}")
+        return None
+    if name:
+        for prog in plan.programs:
+            if prog.name == name:
+                return prog
+        raise ValueError(f"plan has no program {name!r}")
+    if not plan.programs:
+        return None
+    if plan.HasField("speculation") and plan.speculation.verify_program:
+        return select_program(plan, plan.speculation.verify_program)
+    for prog in plan.programs:
+        if not prog.artifact:
+            return prog
+    return plan.programs[0]
+
+
 def fill_run_record(
     plan: plan_pb2.PlanFile | None = None,
     *,
@@ -145,12 +171,13 @@ def fill_run_record(
     # When given an already-measured plan, clear previous run measurements
     # so earlier runs do not leak stale actuals into the new record.
     record.ClearField("stats")
-    for site in record.sites:
-        site.ClearField("stats")
-        site.ClearField("executed_bodies")
-        site.ClearField("measured")
-    for seg in record.segments:
-        seg.ClearField("total_measured_time_us")
+    for prog in record.programs:
+        for site in prog.sites:
+            site.ClearField("stats")
+            site.ClearField("executed_bodies")
+            site.ClearField("measured")
+        for seg in prog.segments:
+            seg.ClearField("total_measured_time_us")
 
     if tree_commit:
         record.tree_commit = tree_commit
@@ -217,27 +244,32 @@ def fill_run_record(
     if has_stats:
         record.stats.CopyFrom(stats)
 
-    sites_by_id: dict[str, plan_pb2.PlanSite] = {site.id: site for site in record.sites}
-    if site_executed_bodies:
-        for site_id, bodies in site_executed_bodies.items():
-            site = sites_by_id.get(site_id)
-            if site is None:
-                site = record.sites.add(id=site_id)
-                sites_by_id[site_id] = site
-            site.measured = True
-            for eb in bodies:
-                site.executed_bodies.add().CopyFrom(eb)
+    primary = select_program(record)
+    if primary is None and (site_executed_bodies or site_measurements or segment_measurements):
+        primary = record.programs.add(name="decode", graph="decode.pt2")
 
-    if site_measurements:
-        for site_id, us in site_measurements.items():
-            site = sites_by_id.get(site_id)
-            if site is not None:
-                site.stats.measured_us = float(us)
+    if primary is not None:
+        sites_by_id: dict[str, plan_pb2.PlanSite] = {site.id: site for site in primary.sites}
+        if site_executed_bodies:
+            for site_id, bodies in site_executed_bodies.items():
+                site = sites_by_id.get(site_id)
+                if site is None:
+                    site = primary.sites.add(id=site_id)
+                    sites_by_id[site_id] = site
+                site.measured = True
+                for eb in bodies:
+                    site.executed_bodies.add().CopyFrom(eb)
 
-    if segment_measurements:
-        for seg in record.segments:
-            if seg.name in segment_measurements:
-                seg.total_measured_time_us = float(segment_measurements[seg.name])
+        if site_measurements:
+            for site_id, us in site_measurements.items():
+                site = sites_by_id.get(site_id)
+                if site is not None:
+                    site.stats.measured_us = float(us)
+
+        if segment_measurements:
+            for seg in primary.segments:
+                if seg.name in segment_measurements:
+                    seg.total_measured_time_us = float(segment_measurements[seg.name])
 
     return record
 
@@ -258,17 +290,16 @@ def _kind_name(kind: int) -> str:
     return str(kind)
 
 
-def apply_env(plan: plan_pb2.PlanFile) -> dict[str, str]:
-    """Translates per-site strategy choices in a PlanFile into engine switches.
+def apply_program_env(program: plan_pb2.Program) -> dict[str, str]:
+    """Translates per-site strategy choices in one Program into engine switches.
 
     Validates each site's kind and strategy. A non-default strategy for a
     kind without strategies, or an unknown strategy, raises ValueError.
     Returns a dictionary of {switch_name: value} to merge into plan_given.
-    A value the coordinator also set that differs is a ConfigError in the engine.
     """
     switches: dict[str, str] = {}
 
-    for site in plan.sites:
+    for site in program.sites:
         kind = site.kind
         strat = site.strategy or "default"
 
@@ -291,3 +322,11 @@ def apply_env(plan: plan_pb2.PlanFile) -> dict[str, str]:
                 _set_knob(switches, "VXPU_EXPERT_MAILBOXES", "1", site.id)
 
     return switches
+
+
+def apply_env(plan: plan_pb2.PlanFile) -> dict[str, str]:
+    """Translates per-site strategy choices of plan's primary program into engine switches."""
+    prog = select_program(plan)
+    if prog is None:
+        return {}
+    return apply_program_env(prog)

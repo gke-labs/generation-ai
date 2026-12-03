@@ -86,7 +86,9 @@ class SegmentRunnerUnitTest(unittest.TestCase):
             calls.append("submod_1")
             return h1 + old_c + new_c
 
-        pf = plan_pb2.PlanFile(
+        prog = plan_pb2.Program(
+            name="decode",
+            graph="decode.pt2",
             segments=[
                 plan_pb2.Segment(
                     name="submod_0",
@@ -113,12 +115,12 @@ class SegmentRunnerUnitTest(unittest.TestCase):
                         plan_pb2.Value(name="logits", kind=plan_pb2.VALUE_KIND_STEP_OUTPUT),
                     ],
                 ),
-            ]
+            ],
         )
 
         runner = segment_runner.build_segment_runner(
             split=split,
-            plan_file=pf,
+            program=prog,
             callables={"submod_0": fn0, "submod_1": fn1},
             submodules={"submod_0": sub0, "submod_1": sub1},
             attr_targets={"weight_attr": "weight", "cache_attr": "cache"},
@@ -152,19 +154,21 @@ class SegmentRunnerUnitTest(unittest.TestCase):
         """Rejects plans that read unwritten intermediates or declare no step outputs."""
         split = torch.fx.GraphModule(torch.nn.Module(), torch.fx.Graph())
         sub0 = _make_submod(["missing"], ["out"])
-        pf_bad_read = plan_pb2.PlanFile(
+        prog_bad_read = plan_pb2.Program(
+            name="decode",
+            graph="decode.pt2",
             segments=[
                 plan_pb2.Segment(
                     name="submod_0",
                     reads=[plan_pb2.Value(name="missing", kind=plan_pb2.VALUE_KIND_INTERMEDIATE)],
                     writes=[plan_pb2.Value(name="out", kind=plan_pb2.VALUE_KIND_STEP_OUTPUT)],
                 )
-            ]
+            ],
         )
         with self.assertRaisesRegex(ValueError, "before any segment writes it"):
             segment_runner.build_segment_runner(
                 split=split,
-                plan_file=pf_bad_read,
+                program=prog_bad_read,
                 callables={"submod_0": sub0},
                 submodules={"submod_0": sub0},
                 attr_targets={},
@@ -172,19 +176,21 @@ class SegmentRunnerUnitTest(unittest.TestCase):
             )
 
         sub_no_out = _make_submod(["x"], ["mid"])
-        pf_no_step_out = plan_pb2.PlanFile(
+        prog_no_step_out = plan_pb2.Program(
+            name="decode",
+            graph="decode.pt2",
             segments=[
                 plan_pb2.Segment(
                     name="submod_0",
                     reads=[plan_pb2.Value(name="x", kind=plan_pb2.VALUE_KIND_STEP_INPUT)],
                     writes=[plan_pb2.Value(name="mid", kind=plan_pb2.VALUE_KIND_INTERMEDIATE)],
                 )
-            ]
+            ],
         )
         with self.assertRaisesRegex(ValueError, "no step outputs"):
             segment_runner.build_segment_runner(
                 split=split,
-                plan_file=pf_no_step_out,
+                program=prog_no_step_out,
                 callables={"submod_0": sub_no_out},
                 submodules={"submod_0": sub_no_out},
                 attr_targets={},
@@ -230,7 +236,9 @@ class SegmentRunnerUnitTest(unittest.TestCase):
             assert isinstance(second, torch.Tensor) and isinstance(first, torch.Tensor)
             return first * 10.0 + second
 
-        pf = plan_pb2.PlanFile(
+        prog = plan_pb2.Program(
+            name="decode",
+            graph="decode.pt2",
             segments=[
                 plan_pb2.Segment(
                     name="submod_0",
@@ -240,12 +248,12 @@ class SegmentRunnerUnitTest(unittest.TestCase):
                     ],
                     writes=[plan_pb2.Value(name="out", kind=plan_pb2.VALUE_KIND_STEP_OUTPUT)],
                 )
-            ]
+            ],
         )
 
         runner = segment_runner.build_segment_runner(
             split=split,
-            plan_file=pf,
+            program=prog,
             callables={"submod_0": fn0},
             submodules={"submod_0": sub0},
             attr_targets={},
@@ -308,7 +316,9 @@ class SegmentRunnerUnitTest(unittest.TestCase):
             remote_calls += 1
             return segment_runner.HostCallResult(output=args[0] + 3.0, body=None, rows=None)
 
-        pf = plan_pb2.PlanFile(
+        prog = plan_pb2.Program(
+            name="decode",
+            graph="decode.pt2",
             segments=[
                 plan_pb2.Segment(
                     name="submod_0",
@@ -330,12 +340,12 @@ class SegmentRunnerUnitTest(unittest.TestCase):
                     reads=[plan_pb2.Value(name="h1", kind=plan_pb2.VALUE_KIND_INTERMEDIATE)],
                     writes=[plan_pb2.Value(name="out", kind=plan_pb2.VALUE_KIND_STEP_OUTPUT)],
                 ),
-            ]
+            ],
         )
 
         runner = segment_runner.build_segment_runner(
             split=split,
-            plan_file=pf,
+            program=prog,
             callables={"submod_0": dense_fn, "submod_1": local_hot_fn, "submod_2": remote_hot_fn},
             submodules={"submod_0": sub0, "submod_1": sub1, "submod_2": sub2},
             attr_targets={},
@@ -410,7 +420,9 @@ class SegmentRunnerUnitTest(unittest.TestCase):
         root.add_module("submod_0", sub0)
         root.add_module("submod_1", sub1)
         split = torch.fx.GraphModule(root, top)
-        pf = plan_pb2.PlanFile(
+        prog = plan_pb2.Program(
+            name="decode",
+            graph="decode.pt2",
             segments=[
                 plan_pb2.Segment(
                     name="submod_0",
@@ -427,11 +439,11 @@ class SegmentRunnerUnitTest(unittest.TestCase):
                     reads=[plan_pb2.Value(name="add", kind=plan_pb2.VALUE_KIND_INTERMEDIATE)],
                     writes=[plan_pb2.Value(name="mul", kind=plan_pb2.VALUE_KIND_STEP_OUTPUT)],
                 ),
-            ]
+            ],
         )
         runner = segment_runner.build_segment_runner(
             split=split,
-            plan_file=pf,
+            program=prog,
             callables={"submod_0": sub0, "submod_1": sub1},
             submodules={"submod_0": sub0, "submod_1": sub1},
             attr_targets={"w": "w"},

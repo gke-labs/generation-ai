@@ -373,7 +373,7 @@ with tempfile.TemporaryDirectory() as td:
     ms.push_directory(url, repo, "bench", td)
 print(f"{repo}:bench")
 ' "${DRAFT_ART_DIR}" "${MODELSTORE_URL}" "${DRAFT_MODEL_ID}")"
-      SPEC_PKG_ARGS+=(--draft-artifact "${DRAFT_ART_REF}" --draft-model "${DRAFT_MODEL_ID}")
+      SPEC_PKG_ARGS+=(--artifact "draft=${DRAFT_ART_REF}" --model "draft=${DRAFT_MODEL_ID}")
     fi
     vxpu plan packages "${SPEC_PKG_ARGS[@]}"
   fi
@@ -409,8 +409,8 @@ REPORT_ARGS=(
 
 if [[ -n "${DRAFT_MODEL}" ]]; then
   echo "=== Running speculative (--goal=speed + ${DRAFT_MODEL}) through vxpu-router ==="
-  # SPEC_PLAN already carries speculation.draft_artifact from vxpu plan emit;
-  # vxpu ask forbids combining --plan with --draft-artifact.
+  # SPEC_PLAN already carries the draft program and its artifact path from
+  # vxpu plan emit; vxpu ask forbids combining --plan with --draft-artifact.
   vxpu ask --router "${ROUTER_ADDR}" --artifact "${ART_DIR}" --plan "${SPEC_PLAN}" \
     --prompt-ids "${PROMPTS}" --warmup "${WARMUP_TOKENS}" --max-new-tokens "${OPTIMIZED_TOKENS}" \
     --json > "${WORK_DIR}/speculative.json"

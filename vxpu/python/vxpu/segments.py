@@ -209,12 +209,12 @@ def _segment_run_name(run: int) -> str:
         return str(run)
 
 
-def check_plan(plan_file: plan_pb2.PlanFile, device: str, aoti_cache_dir: str) -> None:
-    """Validates each segment's run mode and verifies every required package is staged."""
+def check_program(program: plan_pb2.Program, device: str, aoti_cache_dir: str) -> None:
+    """Validates one program's segment run modes and verifies every required package is staged."""
     seen: set[str] = set()
     required: list[tuple[str, str]] = []
     is_cuda = str(device).startswith("cuda")
-    for seg in plan_file.segments:
+    for seg in program.segments:
         name = seg.name
         if not name or name != name.strip():
             raise ValueError(f"plan segment has invalid name {name!r}")
@@ -256,6 +256,17 @@ def check_plan(plan_file: plan_pb2.PlanFile, device: str, aoti_cache_dir: str) -
             f"missing compiled package(s) in {cache_dir}: {details}; "
             "build the plan's packages first (for example, with 'vxpu plan packages --build')"
         )
+
+
+def check_plan(plan_file: plan_pb2.PlanFile, device: str, aoti_cache_dir: str) -> None:
+    """Validates every program in plan_file and verifies all required packages are staged."""
+    seen_programs: set[str] = set()
+    for prog in plan_file.programs:
+        if prog.name:
+            if prog.name in seen_programs:
+                raise ValueError(f"plan names program {prog.name!r} more than once")
+            seen_programs.add(prog.name)
+        check_program(prog, device, aoti_cache_dir)
 
 
 def _extract_host_segment(
@@ -314,20 +325,20 @@ def _extract_host_segment(
 
 def apply_plan(
     gm: torch.fx.GraphModule,
-    plan_file: plan_pb2.PlanFile,
+    program: plan_pb2.Program,
     device: str,
     aoti_cache_dir: str,
     direct: bool = True,
 ) -> segment_runner.SegmentRunner:
-    """Splits gm at host ops and builds a SegmentRunner strictly from plan_file.segments."""
-    check_plan(plan_file, device, aoti_cache_dir)
+    """Splits gm at host ops and builds a SegmentRunner strictly from program.segments."""
+    check_program(program, device, aoti_cache_dir)
     rehydrate.strip_asserts(gm)
     attr_targets = {n.name: str(n.target) for n in gm.graph.nodes if n.op == "get_attr"}
     split, host = split_at_host_ops(gm)
     host_set = set(host)
     submodules: dict[str, torch.fx.GraphModule] = dict(segments_of(split))
     actual_names = set(submodules)
-    planned = {seg.name: seg for seg in plan_file.segments}
+    planned = {seg.name: seg for seg in program.segments}
 
     omitted = sorted(actual_names - set(planned))
     if omitted:
@@ -341,10 +352,10 @@ def apply_plan(
                 f"host segment {name!r} must run as SEGMENT_RUN_PLAIN_TORCH, got {_segment_run_name(planned[name].run)}"
             )
 
-    has_captured = any(seg.run == plan_pb2.SEGMENT_RUN_CAPTURED for seg in plan_file.segments)
+    has_captured = any(seg.run == plan_pb2.SEGMENT_RUN_CAPTURED for seg in program.segments)
     has_packaged = any(
         seg.run in (plan_pb2.SEGMENT_RUN_PACKAGE, plan_pb2.SEGMENT_RUN_CAPTURED)
-        for seg in plan_file.segments
+        for seg in program.segments
     )
     pool: Any = torch.cuda.graph_pool_handle() if has_captured else None
     loaded = 0
@@ -356,7 +367,7 @@ def apply_plan(
     callables: dict[str, segment_runner.SegmentCallable] = {}
     host_callables: dict[str, segment_runner.HostSegmentCallable] = {}
     host_keys: dict[str, tuple[str, int]] = {}
-    for seg in plan_file.segments:
+    for seg in program.segments:
         name = seg.name
         sub = submodules[name]
         if seg.run == plan_pb2.SEGMENT_RUN_PLAIN_TORCH:
@@ -387,7 +398,7 @@ def apply_plan(
         )
     return segment_runner.build_segment_runner(
         split=split,
-        plan_file=plan_file,
+        program=program,
         callables=callables,
         submodules=submodules,
         attr_targets=attr_targets,
