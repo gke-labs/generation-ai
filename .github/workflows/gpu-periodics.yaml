@@ -27,7 +27,7 @@ on:
       draft_model:
         description: 'Optional separate draft model repo id for speculative decoding (empty disables speculation)'
         required: false
-        default: 'Qwen/Qwen3-0.6B'
+        default: 'vllm-project/Qwen3-0.6B-GPTQ-Int4'
         type: string
       baseline_tokens:
         description: 'Greedy decode tokens for baseline pass-through run'
@@ -73,7 +73,7 @@ jobs:
       - name: Run L4 Qwen3-30B-A3B benchmark
         env:
           BENCH_MODEL: ${{ inputs.model || 'Qwen/Qwen3-30B-A3B-GPTQ-Int4' }}
-          BENCH_DRAFT_MODEL: ${{ github.event_name == 'schedule' && 'Qwen/Qwen3-0.6B' || inputs.draft_model }}
+          BENCH_DRAFT_MODEL: ${{ github.event_name == 'schedule' && 'vllm-project/Qwen3-0.6B-GPTQ-Int4' || inputs.draft_model }}
           BENCH_BASELINE_TOKENS: ${{ inputs.baseline_tokens || '16' }}
           BENCH_OPTIMIZED_TOKENS: ${{ inputs.optimized_tokens || '64' }}
           BENCH_OUTPUT_DIR: /tmp/bench-artifacts
