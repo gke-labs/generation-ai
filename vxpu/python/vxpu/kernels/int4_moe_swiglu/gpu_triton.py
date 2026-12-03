@@ -83,7 +83,9 @@ def launch_int4_moe_swiglu(
     pairs = M * top_k
     bn = 32
     bk_pack_k = _largest_pow2_divisor(group_pack_k, 16)
-    num_warps = 4 if M == 1 else 2
+    # Keep num_warps independent of M so warp-level tl.sum reduction order matches
+    # bit-for-bit between single-token decode (M=1) and multi-token verify (M>1).
+    num_warps = 2
     kernel[((I + bn - 1) // bn, pairs)](
         x2,
         ids_flat,
