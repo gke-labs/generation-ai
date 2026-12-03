@@ -494,6 +494,63 @@ def throwaway_test_cand(x: torch.Tensor, weight: torch.Tensor, scale: torch.Tens
         finally:
             kernels._error = saved_error
 
+    def test_decode_segments_accumulates_sites_and_writes_record_once(self):
+        from . import plan, segments
+
+        def build_multi_segment_gm() -> torch.fx.GraphModule:
+            with FakeTensorMode():
+                g = torch.fx.Graph()
+                x = g.placeholder("x")
+                x.meta["val"] = torch.empty((1, 8), dtype=torch.bfloat16)
+                w1 = g.placeholder("w1")
+                w1.meta["val"] = torch.empty((8, 8), dtype=torch.float8_e4m3fn)
+                s1 = g.placeholder("s1")
+                s1.meta["val"] = torch.empty((1,), dtype=torch.float32)
+                ew = g.placeholder("ew")
+                ew.meta["val"] = torch.empty((1, 2), dtype=torch.float32)
+                ei = g.placeholder("ei")
+                ei.meta["val"] = torch.empty((1, 2), dtype=torch.int64)
+                w2 = g.placeholder("w2")
+                w2.meta["val"] = torch.empty((16, 8), dtype=torch.float8_e4m3fn)
+                s2 = g.placeholder("s2")
+                s2.meta["val"] = torch.empty((1,), dtype=torch.float32)
+
+                n0 = g.call_function(torch.ops.vxpu.fp8_linear.default, (x, w1, s1))
+                n0.meta["val"] = torch.empty((1, 8), dtype=torch.bfloat16)
+                n_host = g.call_function(torch.ops.vxpu.moe_experts.default, (n0, ew, ei, 0))
+                n_host.meta["val"] = torch.empty((1, 8), dtype=torch.bfloat16)
+                n1 = g.call_function(torch.ops.vxpu.fp8_linear.default, (n_host, w2, s2))
+                n1.meta["val"] = torch.empty((1, 16), dtype=torch.bfloat16)
+                g.output(n1)
+
+                class Mod(torch.nn.Module):
+                    pass
+
+                return torch.fx.GraphModule(Mod(), g)
+
+        with tempfile.TemporaryDirectory() as td:
+            record_path = os.path.join(td, "record.pb")
+            with unittest.mock.patch.dict(os.environ, {"VXPU_PLAN_RECORD": record_path, "VXPU_KERNELS": "0"}):
+                p = plan.Plan("cpu", triton_available=False)
+                orig_write = p.write_record
+                with unittest.mock.patch.object(p, "write_record", side_effect=orig_write) as mock_write:
+                    split, host = segments.decode_segments(build_multi_segment_gm(), p, device="cpu")
+                    self.assertEqual(len(host), 1)
+                    dense_segs = [name for name, _ in segments.segments_of(split) if name not in set(host)]
+                    self.assertEqual(len(dense_segs), 2)
+                    self.assertEqual(mock_write.call_count, 1)
+
+                self.assertEqual(len(p.sites), 2)
+                self.assertEqual([s.shapes for s in p.sites], ["1x8->8", "1x8->16"])
+
+                disk_rec = plan.read_kernel_record(record_path)
+                self.assertEqual(len(disk_rec.sites), 2)
+                self.assertEqual([s.shapes for s in disk_rec.sites], ["1x8->8", "1x8->16"])
+
+                # A second call clears earlier sites rather than duplicating them.
+                segments.decode_segments(build_multi_segment_gm(), p, device="cpu")
+                self.assertEqual(len(p.sites), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
