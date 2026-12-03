@@ -325,9 +325,28 @@ if [[ -n "${DRAFT_MODEL}" ]]; then
     --goal=speed --machine-kind "${MACHINE_KIND}" --tree-commit "${TREE_COMMIT}"
 fi
 
-if vxpu plan show --type plan "${TC_PLAN}" | grep -q '"package_key"' || \
-   vxpu plan show --type plan "${OPT_PLAN}" | grep -q '"package_key"' || \
-   { [[ -n "${SPEC_PLAN}" ]] && vxpu plan show --type plan "${SPEC_PLAN}" | grep -q '"package_key"'; }; then
+# plan_has_packages prints 1 when a PlanFile references a compiled package and 0
+# otherwise. It reads the full JSON output before matching so large plans do not
+# trigger SIGPIPE under pipefail when a reader exits early.
+plan_has_packages() {
+  local plan_path="$1"
+  local plan_json
+  plan_json="$(vxpu plan show --type plan "${plan_path}")" || return 1
+  if [[ "${plan_json}" == *'"package_key"'* ]]; then
+    echo 1
+  else
+    echo 0
+  fi
+}
+
+TC_HAS_PACKAGES="$(plan_has_packages "${TC_PLAN}")"
+OPT_HAS_PACKAGES="$(plan_has_packages "${OPT_PLAN}")"
+SPEC_HAS_PACKAGES=0
+if [[ -n "${SPEC_PLAN}" ]]; then
+  SPEC_HAS_PACKAGES="$(plan_has_packages "${SPEC_PLAN}")"
+fi
+
+if [[ "${TC_HAS_PACKAGES}" == "1" || "${OPT_HAS_PACKAGES}" == "1" || "${SPEC_HAS_PACKAGES}" == "1" ]]; then
   echo "=== Building required compiled packages via vxpu-agent into modelstore ==="
   ART_REF="$(python -c '
 import os, shutil, sys, tempfile
@@ -342,15 +361,15 @@ with tempfile.TemporaryDirectory() as td:
     ms.push_directory(url, repo, "bench", td)
 print(f"{repo}:bench")
 ' "${ART_DIR}" "${MODELSTORE_URL}" "${MODEL_ID}")"
-  if vxpu plan show --type plan "${TC_PLAN}" | grep -q '"package_key"'; then
+  if [[ "${TC_HAS_PACKAGES}" == "1" ]]; then
     vxpu plan packages --plan "${TC_PLAN}" --artifact "${ART_REF}" --model "${MODEL_ID}" \
       --modelstore "${MODELSTORE_URL}" --build --agent "${AGENT_ADDR}" --machine-kind "${MACHINE_KIND}"
   fi
-  if vxpu plan show --type plan "${OPT_PLAN}" | grep -q '"package_key"'; then
+  if [[ "${OPT_HAS_PACKAGES}" == "1" ]]; then
     vxpu plan packages --plan "${OPT_PLAN}" --artifact "${ART_REF}" --model "${MODEL_ID}" \
       --modelstore "${MODELSTORE_URL}" --build --agent "${AGENT_ADDR}" --machine-kind "${MACHINE_KIND}"
   fi
-  if [[ -n "${SPEC_PLAN}" ]] && vxpu plan show --type plan "${SPEC_PLAN}" | grep -q '"package_key"'; then
+  if [[ "${SPEC_HAS_PACKAGES}" == "1" ]]; then
     SPEC_PKG_ARGS=(
       --plan "${SPEC_PLAN}" --artifact "${ART_REF}" --model "${MODEL_ID}"
       --modelstore "${MODELSTORE_URL}" --build --agent "${AGENT_ADDR}" --machine-kind "${MACHINE_KIND}"
