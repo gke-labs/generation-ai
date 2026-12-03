@@ -679,14 +679,16 @@ torch and forks the executors run. Clients then ask for the model by name.
 When a checkpoint format cannot export cleanly through upstream `transformers`
 on the `meta` device, a model adapter isolates all checkpoint, module, and
 weight-layout knowledge behind `export.py`. The Qwen3-MoE adapter
-(`vxpu/python/vxpu/qwen3_moe.py`) handles BF16, FP16, and 4-bit AWQ or GPTQ
-checkpoints while leaving FP8 checkpoints on `fp8.py`. The adapter validates
-quantization settings early, maps both per-expert and pre-stacked multi-shard
-weights onto `vxpu::int4_linear` and `vxpu::int4_moe`, and exports standard
-`prefill.pt2` and `decode.pt2` graphs so the executor, lowering passes,
-kernels, and Go planner remain model-agnostic. Its direct loader streams
-tensors shard by shard into packed device buffers so large checkpoints never
-materialize in BF16 or hold duplicate copies in memory.
+(`vxpu/python/vxpu/qwen3_moe.py`) handles both sparse `qwen3_moe` and dense
+`qwen3` checkpoints (for example, 4-bit `Qwen3-0.6B` draft models) in BF16,
+FP16, and 4-bit AWQ or GPTQ formats while leaving FP8 checkpoints on `fp8.py`.
+The adapter validates quantization settings early, maps both per-expert and
+pre-stacked multi-shard weights onto `vxpu::int4_linear`, `vxpu::int4_moe`,
+and `vxpu::int4_moe_swiglu`, and exports standard `prefill.pt2` and
+`decode.pt2` graphs so the executor, lowering passes, kernels, and Go planner
+remain model-agnostic. Its direct loader streams tensors shard by shard into
+packed device buffers so large checkpoints never materialize in BF16 or hold
+duplicate copies in memory.
 
 Executors are of two kinds today:
 - pods the router creates;

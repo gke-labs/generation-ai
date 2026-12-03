@@ -337,14 +337,70 @@ class Qwen3MoeAdapterTest(unittest.TestCase):
             for got, want in zip(eng_logits, eager_logits):
                 torch.testing.assert_close(got, want, rtol=0.0, atol=0.0)
 
+    def test_dense_qwen3_int4_tied_embeddings_export_and_parity(self) -> None:
+        """Verifies dense 4-bit model_type='qwen3' with tie_word_embeddings exports and matches eager."""
+        prompt = [4, 8, 15, 16, 23]
+        cases: tuple[tuple[str, str, bool, torch.dtype | None, int], ...] = (
+            ("gptq_sym_f16scales", "gptq", True, torch.float16, 31),
+            ("awq", "awq", False, None, 37),
+        )
+        for label, quant_method, sym, scales_dtype, seed in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                model_dir = tiny_qwen3_moe.write_draft(
+                    os.path.join(tmp, "model"),
+                    quant_method=quant_method,
+                    checkpoint_format="gptq",
+                    sym=sym,
+                    scales_dtype=scales_dtype,
+                    tie_word_embeddings=True,
+                    seed=seed,
+                )
+                art_dir = os.path.join(tmp, "artifact")
+                manifest, binding = export_artifact(model_dir, art_dir, max_cache_len=64)
+
+                self.assertEqual(manifest["config"]["model_type"], "qwen3")
+                self.assertEqual(binding["model_type"], "qwen3")
+                tied_bound = [k for k in ("model.embed_tokens.weight", "lm_head.weight") if k in binding["bound"]]
+                self.assertEqual(len(tied_bound), 1, f"tied embedding must be bound once, got {tied_bound}")
+                self.assertEqual(binding["quantization"]["quant_method"], quant_method)
+                self.assertEqual(binding["quantization"]["int4_modules"], 7)
+
+                for graph_name in ("prefill.pt2", "decode.pt2"):
+                    prog = torch.export.load(os.path.join(art_dir, graph_name))
+                    ops_seen = {rec.op for _, rec, _, _ in lower.call_sites(prog.module())}
+                    for want_op in (
+                        "vxpu::int4_linear",
+                        "vxpu::int4_moe_swiglu",
+                        "vxpu::gqa_attention",
+                        "vxpu::fused_qk_norm_rope",
+                        "vxpu::fused_add_rmsnorm",
+                    ):
+                        self.assertIn(want_op, ops_seen, f"{label}/{graph_name}: missing {want_op}")
+                    self.assertNotIn("vxpu::int4_moe", ops_seen)
+
+                eager = _load_eager(model_dir, max_cache_len=64, device="cpu")
+                eager_tokens, eager_logits = _eager_greedy(eager, prompt, 5, "cpu")
+                engine = Engine(art_dir, device="cpu")
+                eng_tokens, eng_logits = _engine_greedy(engine, engine.new_session(), prompt, 5)
+                self.assertEqual(eng_tokens, eager_tokens)
+                for got, want in zip(eng_logits, eager_logits):
+                    torch.testing.assert_close(got, want, rtol=0.0, atol=0.0)
+
     def test_handles_leaves_fp8_to_transformers_and_rejects_invalid_quant(self) -> None:
-        """Verifies FP8 qwen3_moe stays on the fp8 path and invalid INT4 configs fail clearly."""
+        """Verifies FP8 qwen3/qwen3_moe stays on the fp8 path and invalid INT4 configs fail clearly."""
         self.assertTrue(qwen3_moe.handles({"config": {"model_type": "qwen3_moe"}}))
+        self.assertTrue(qwen3_moe.handles({"config": {"model_type": "qwen3"}}))
         self.assertTrue(
             qwen3_moe.handles({"config": {"model_type": "qwen3_moe", "quantization_config": {"quant_method": "awq"}}})
         )
+        self.assertTrue(
+            qwen3_moe.handles({"config": {"model_type": "qwen3", "quantization_config": {"quant_method": "gptq"}}})
+        )
         self.assertFalse(
             qwen3_moe.handles({"config": {"model_type": "qwen3_moe", "quantization_config": {"quant_method": "fp8"}}})
+        )
+        self.assertFalse(
+            qwen3_moe.handles({"config": {"model_type": "qwen3", "quantization_config": {"quant_method": "fp8"}}})
         )
         self.assertFalse(qwen3_moe.handles({"config": {"model_type": "llama"}}))
 

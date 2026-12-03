@@ -104,6 +104,8 @@ def _add_linear(
     group_size: int,
     checkpoint_format: str,
     sym: bool = False,
+    scales_dtype: torch.dtype | None = None,
+    scale_range: tuple[float, float] = (0.005, 0.03),
 ) -> None:
     """Adds either a floating-point or packed INT4 linear projection to state."""
     if quant_method is None:
@@ -117,7 +119,10 @@ def _add_linear(
         else torch.randint(4, 12, (n_groups, out_features), generator=gen, dtype=torch.int32)
     )
     qweight, qzeros = pack_int4(w_q, z_q, quant_method, checkpoint_format=checkpoint_format)
-    scales = torch.empty((n_groups, out_features), dtype=torch.float32).uniform_(0.005, 0.03, generator=gen).to(dtype)
+    sc_dtype = dtype if scales_dtype is None else scales_dtype
+    scales = torch.empty((n_groups, out_features), dtype=torch.float32).uniform_(
+        scale_range[0], scale_range[1], generator=gen
+    ).to(sc_dtype)
     state[f"{prefix}.qweight"] = qweight
     state[f"{prefix}.qzeros"] = qzeros
     state[f"{prefix}.scales"] = scales
@@ -286,6 +291,12 @@ def write_draft(
     dtype: torch.dtype = torch.bfloat16,
     seed: int = 29,
     transitions: Mapping[int, int] | None = None,
+    quant_method: str | None = None,
+    checkpoint_format: str = "gptq",
+    group_size: int = GROUP_SIZE,
+    sym: bool = False,
+    tie_word_embeddings: bool = False,
+    scales_dtype: torch.dtype | None = None,
 ) -> str:
     """Writes a tiny deterministic dense Qwen3 draft checkpoint and returns its path.
 
@@ -293,6 +304,10 @@ def write_draft(
     residual features in embed_tokens and lm_head so the draft model proposes
     those transitions while still running real attention and KV cache layers.
     """
+    if quant_method not in (None, "awq", "gptq"):
+        raise ValueError(f"unsupported quant_method {quant_method!r}")
+    if transitions and tie_word_embeddings:
+        raise ValueError("write_draft: transitions requires untied lm_head (tie_word_embeddings=False)")
     os.makedirs(out_dir, exist_ok=True)
     gen = torch.Generator(device="cpu").manual_seed(seed)
     hidden = 64
@@ -318,11 +333,28 @@ def write_draft(
         "rope_parameters": {"rope_type": "default", "rope_theta": 1000000.0},
         "hidden_act": "silu",
         "attention_bias": False,
-        "tie_word_embeddings": False,
+        "tie_word_embeddings": tie_word_embeddings,
         "max_position_embeddings": 1024,
         "torch_dtype": _dtype_name(dtype),
         "dtype": _dtype_name(dtype),
     }
+    if quant_method == "awq":
+        config["quantization_config"] = {
+            "quant_method": "awq",
+            "bits": 4,
+            "group_size": group_size,
+            "zero_point": True,
+            "version": "gemm",
+        }
+    elif quant_method == "gptq":
+        config["quantization_config"] = {
+            "quant_method": "gptq",
+            "bits": 4,
+            "group_size": group_size,
+            "desc_act": False,
+            "sym": sym,
+            "checkpoint_format": checkpoint_format,
+        }
 
     embed = _rand_weight((vocab_size, hidden), gen, dtype, std=0.04)
     lm_head = _rand_weight((vocab_size, hidden), gen, dtype, std=0.04)
@@ -345,16 +377,49 @@ def write_draft(
         "model.layers.0.post_attention_layernorm.weight": torch.ones((hidden,), dtype=dtype),
         "model.layers.0.self_attn.q_norm.weight": torch.ones((head_dim,), dtype=dtype),
         "model.layers.0.self_attn.k_norm.weight": torch.ones((head_dim,), dtype=dtype),
-        "model.layers.0.self_attn.q_proj.weight": _rand_weight((q_dim, hidden), gen, dtype, std=0.03),
-        "model.layers.0.self_attn.k_proj.weight": _rand_weight((kv_dim, hidden), gen, dtype, std=0.03),
-        "model.layers.0.self_attn.v_proj.weight": _rand_weight((kv_dim, hidden), gen, dtype, std=0.03),
-        "model.layers.0.self_attn.o_proj.weight": _rand_weight((hidden, q_dim), gen, dtype, std=0.01),
-        "model.layers.0.mlp.gate_proj.weight": _rand_weight((intermediate, hidden), gen, dtype, std=0.03),
-        "model.layers.0.mlp.up_proj.weight": _rand_weight((intermediate, hidden), gen, dtype, std=0.03),
-        "model.layers.0.mlp.down_proj.weight": _rand_weight((hidden, intermediate), gen, dtype, std=0.01),
         "model.norm.weight": torch.ones((hidden,), dtype=dtype),
-        "lm_head.weight": lm_head,
     }
+    if not tie_word_embeddings:
+        state["lm_head.weight"] = lm_head
+
+    if quant_method is None:
+        state.update(
+            {
+                "model.layers.0.self_attn.q_proj.weight": _rand_weight((q_dim, hidden), gen, dtype, std=0.03),
+                "model.layers.0.self_attn.k_proj.weight": _rand_weight((kv_dim, hidden), gen, dtype, std=0.03),
+                "model.layers.0.self_attn.v_proj.weight": _rand_weight((kv_dim, hidden), gen, dtype, std=0.03),
+                "model.layers.0.self_attn.o_proj.weight": _rand_weight((hidden, q_dim), gen, dtype, std=0.01),
+                "model.layers.0.mlp.gate_proj.weight": _rand_weight((intermediate, hidden), gen, dtype, std=0.03),
+                "model.layers.0.mlp.up_proj.weight": _rand_weight((intermediate, hidden), gen, dtype, std=0.03),
+                "model.layers.0.mlp.down_proj.weight": _rand_weight((hidden, intermediate), gen, dtype, std=0.01),
+            }
+        )
+    else:
+        proj_scale = (0.002, 0.008) if transitions else (0.005, 0.03)
+        out_scale = (0.001, 0.003) if transitions else (0.005, 0.03)
+        for name, in_f, out_f, sr in (
+            ("model.layers.0.self_attn.q_proj", hidden, q_dim, proj_scale),
+            ("model.layers.0.self_attn.k_proj", hidden, kv_dim, proj_scale),
+            ("model.layers.0.self_attn.v_proj", hidden, kv_dim, proj_scale),
+            ("model.layers.0.self_attn.o_proj", q_dim, hidden, out_scale),
+            ("model.layers.0.mlp.gate_proj", hidden, intermediate, proj_scale),
+            ("model.layers.0.mlp.up_proj", hidden, intermediate, proj_scale),
+            ("model.layers.0.mlp.down_proj", intermediate, hidden, out_scale),
+        ):
+            _add_linear(
+                state,
+                name,
+                in_f,
+                out_f,
+                gen,
+                dtype,
+                quant_method,
+                group_size,
+                checkpoint_format,
+                sym=sym,
+                scales_dtype=scales_dtype,
+                scale_range=sr,
+            )
 
     with open(os.path.join(out_dir, "config.json"), "w") as f:
         json.dump(config, f, indent=2, sort_keys=True)

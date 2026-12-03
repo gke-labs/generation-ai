@@ -1140,7 +1140,7 @@ func PlanArtifact(ctx context.Context, opts EmitOptions) (*planpb.PlanFile, erro
 
 			if res.plan.DraftProgram != "" {
 				var draftDecodeGraph []byte
-				if len(opts.VerifyGraph) > 0 || len(opts.DecodeGraph) > 0 {
+				if len(opts.VerifyGraph) > 0 {
 					decodePath := filepath.Join(opts.Speculation.DraftArtifact, "decode.pt2")
 					switch data, err := os.ReadFile(decodePath); {
 					case err == nil:

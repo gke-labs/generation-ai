@@ -498,6 +498,9 @@ draft_model = tiny_qwen3_moe.write_draft(
     os.path.join(base, "draft_model"),
     vocab_size=tiny_qwen3_moe.VOCAB_SIZE,
     transitions=transitions,
+    quant_method="gptq",
+    sym=True,
+    scales_dtype=__import__("torch").float16,
 )
 export_artifact(draft_model, draft_art, max_cache_len=64)
 `, td, draftArtDir, strings.Join(tokStrings, ","))
@@ -548,6 +551,24 @@ export_artifact(draft_model, draft_art, max_cache_len=64)
 		}
 		if !sawTriton {
 			t.Fatalf("speculative CUDA --goal=speed plan selected no gpu_triton sites: %+v", verifyProg.GetSites())
+		}
+		for _, wantPrefix := range []string{
+			"int4_linear",
+			"int4_moe_swiglu",
+			"gqa_attention",
+			"fused_qk_norm_rope",
+			"fused_add_rmsnorm",
+		} {
+			var matched bool
+			for _, site := range draftProg.GetSites() {
+				if strings.HasPrefix(site.GetId(), wantPrefix) && site.GetBody() == "gpu_triton" {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				t.Fatalf("4-bit dense qwen3 draft CUDA plan missing gpu_triton site for %s: %+v", wantPrefix, draftProg.GetSites())
+			}
 		}
 	}
 	if len(draftProg.GetSegments()) == 0 {
