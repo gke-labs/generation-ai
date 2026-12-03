@@ -173,15 +173,20 @@ func newSmallGraphPlan() *planpb.PlanFile {
 	return &planpb.PlanFile{
 		ArtifactMd5: "cc56a287aa327e84649b8737b964449e",
 		TreeCommit:  "0123456789abcdef0123456789abcdef01234567",
-		Sites: []*planpb.PlanSite{
-			{Id: "op0_0", Body: "reference"},
-			{Id: "op0_1", Body: "reference"},
-			{Id: "moe0", Body: "reference"},
-			{Id: "op2_0", Body: "reference"},
-			{Id: "op2_1", Body: "reference"},
-			{Id: "engram0", Body: "reference"},
-			{Id: "op4_0", Body: "reference"},
-		},
+		Programs: []*planpb.Program{{
+			Name:        kernelplan.ProgramNameDecode,
+			Graph:       "decode.pt2",
+			ArtifactMd5: "cc56a287aa327e84649b8737b964449e",
+			Sites: []*planpb.PlanSite{
+				{Id: "op0_0", Body: "reference"},
+				{Id: "op0_1", Body: "reference"},
+				{Id: "moe0", Body: "reference"},
+				{Id: "op2_0", Body: "reference"},
+				{Id: "op2_1", Body: "reference"},
+				{Id: "engram0", Body: "reference"},
+				{Id: "op4_0", Body: "reference"},
+			},
+		}},
 	}
 }
 
@@ -195,7 +200,7 @@ func TestRequiredPackages_JoinValidation(t *testing.T) {
 
 	// 1. Plan site absent from graph is refused, naming the site
 	planExtra := newSmallGraphPlan()
-	planExtra.Sites = append(planExtra.Sites, &planpb.PlanSite{Id: "ghost_site", Body: "reference"})
+	planExtra.Programs[0].Sites = append(planExtra.Programs[0].Sites, &planpb.PlanSite{Id: "ghost_site", Body: "reference"})
 	_, err = kernelplan.RequiredPackages(planExtra, segments, machineKind)
 	if err == nil || !strings.Contains(err.Error(), `"ghost_site"`) {
 		t.Errorf("expected error naming ghost_site, got: %v", err)
@@ -205,7 +210,12 @@ func TestRequiredPackages_JoinValidation(t *testing.T) {
 	planOnlyGhost := &planpb.PlanFile{
 		ArtifactMd5: "cc56a287aa327e84649b8737b964449e",
 		TreeCommit:  "0123456789abcdef0123456789abcdef01234567",
-		Sites:       []*planpb.PlanSite{{Id: "ghost_site", Body: "reference"}},
+		Programs: []*planpb.Program{{
+			Name:        kernelplan.ProgramNameDecode,
+			Graph:       "decode.pt2",
+			ArtifactMd5: "cc56a287aa327e84649b8737b964449e",
+			Sites:       []*planpb.PlanSite{{Id: "ghost_site", Body: "reference"}},
+		}},
 	}
 	_, err = kernelplan.RequiredPackages(planOnlyGhost, segments, machineKind)
 	if err == nil {
@@ -214,7 +224,7 @@ func TestRequiredPackages_JoinValidation(t *testing.T) {
 
 	// 3. Graph call site absent from plan is refused, naming the site
 	planMissing := newSmallGraphPlan()
-	planMissing.Sites = planMissing.Sites[:len(planMissing.Sites)-1] // drops op4_0
+	planMissing.Programs[0].Sites = planMissing.Programs[0].Sites[:len(planMissing.Programs[0].Sites)-1] // drops op4_0
 	_, err = kernelplan.RequiredPackages(planMissing, segments, machineKind)
 	if err == nil || !strings.Contains(err.Error(), `"op4_0"`) {
 		t.Errorf("expected error naming op4_0, got: %v", err)
@@ -271,7 +281,7 @@ func TestRequiredPackages_PerSegmentNamingAndKnobs(t *testing.T) {
 
 	// Changing one site's body in submod_2 renames submod_2 and no other segment (both halves).
 	planModified := proto.Clone(plan).(*planpb.PlanFile)
-	for _, s := range planModified.Sites {
+	for _, s := range planModified.Programs[0].Sites {
 		if s.Id == "op2_0" {
 			s.Body = "gpu-fp8-gemv"
 			break
@@ -298,7 +308,7 @@ func TestRequiredPackages_PerSegmentNamingAndKnobs(t *testing.T) {
 	// A plan site with an empty body is allowed (representing an unchosen body)
 	// and names an empty body string in the package key.
 	planEmptyBody := proto.Clone(plan).(*planpb.PlanFile)
-	for _, s := range planEmptyBody.Sites {
+	for _, s := range planEmptyBody.Programs[0].Sites {
 		if s.Id == "op2_0" {
 			s.Body = ""
 			break
@@ -312,16 +322,16 @@ func TestRequiredPackages_PerSegmentNamingAndKnobs(t *testing.T) {
 		t.Errorf("empty body should change package key compared to non-empty body")
 	}
 
-	// Outside-segment knobs on PlanFile.Knobs do not alter package keys.
+	// Outside-segment knobs on Program.Knobs do not alter package keys.
 	planWithOutside := proto.Clone(plan).(*planpb.PlanFile)
-	planWithOutside.Knobs = &planpb.Knobs{
+	planWithOutside.Programs[0].Knobs = &planpb.Knobs{
 		GEMV_ROWS_MAX:  proto.Int32(32),
 		FP4_NATIVE:     proto.Bool(true),
 		ALLREDUCE_PULL: proto.Bool(true),
 		FP4_DIRECT:     proto.Bool(true),
 	}
 	planCompiledOnly := proto.Clone(plan).(*planpb.PlanFile)
-	planCompiledOnly.Knobs = &planpb.Knobs{
+	planCompiledOnly.Programs[0].Knobs = &planpb.Knobs{
 		GEMV_ROWS_MAX: proto.Int32(32),
 		FP4_NATIVE:    proto.Bool(true),
 	}
@@ -340,9 +350,9 @@ func TestRequiredPackages_PerSegmentNamingAndKnobs(t *testing.T) {
 		}
 	}
 
-	// Changing a compiled-in knob on PlanFile.Knobs renames every compiled package.
+	// Changing a compiled-in knob on Program.Knobs renames every compiled package.
 	planDifferent := proto.Clone(plan).(*planpb.PlanFile)
-	planDifferent.Knobs = &planpb.Knobs{
+	planDifferent.Programs[0].Knobs = &planpb.Knobs{
 		GEMV_ROWS_MAX: proto.Int32(64),
 		FP4_NATIVE:    proto.Bool(true),
 	}
@@ -660,7 +670,7 @@ func TestCheckPackages(t *testing.T) {
 	markTestSegmentsRun(segments)
 	machineKind := "gpu:nvidia l4"
 	plan := newSmallGraphPlan()
-	plan.Segments = segments
+	plan.Programs[0].Segments = segments
 
 	pkgs, err := kernelplan.RequiredPackages(plan, segments, machineKind)
 	if err != nil {
@@ -706,7 +716,7 @@ func TestPackageCompileFailureThreeCases(t *testing.T) {
 	markTestSegmentsRun(segments)
 	machineKind := "gpu:nvidia l4"
 	plan := newSmallGraphPlan()
-	plan.Segments = segments
+	plan.Programs[0].Segments = segments
 
 	pkgs, err := kernelplan.RequiredPackages(plan, segments, machineKind)
 	if err != nil {
@@ -900,7 +910,7 @@ func TestPackageNamesPreserved(t *testing.T) {
 	markTestSegmentsRun(segments)
 	machineKind := "gpu:nvidia l4"
 	plan := newSmallGraphPlan()
-	plan.Segments = segments
+	plan.Programs[0].Segments = segments
 
 	pkgs, err := kernelplan.RequiredPackages(plan, segments, machineKind)
 	if err != nil {
@@ -1118,7 +1128,7 @@ func TestRefusesPackageKeyOnNonPackageSegment(t *testing.T) {
 				t.Fatalf("ReadSegments: %v", err)
 			}
 			plan := newSmallGraphPlan()
-			plan.Segments = []*planpb.Segment{
+			plan.Programs[0].Segments = []*planpb.Segment{
 				{Name: "submod_0", Run: tc.run, PackageKey: "0123456789abcdef0123456789abcdef"},
 				{Name: "submod_1", Host: true, Run: planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH},
 				{Name: "submod_2", Run: planpb.SegmentRun_SEGMENT_RUN_PACKAGE},
@@ -1162,7 +1172,7 @@ func TestRequiredPackages_RefusesMismatchedPackageKey(t *testing.T) {
 		t.Fatalf("ReadSegments: %v", err)
 	}
 	plan := newSmallGraphPlan()
-	plan.Segments = []*planpb.Segment{
+	plan.Programs[0].Segments = []*planpb.Segment{
 		{Name: "submod_0", Run: planpb.SegmentRun_SEGMENT_RUN_PACKAGE, PackageKey: "deadbeefdeadbeefdeadbeefdeadbeef"},
 		{Name: "submod_1", Host: true, Run: planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH},
 		{Name: "submod_2", Run: planpb.SegmentRun_SEGMENT_RUN_PACKAGE},
@@ -1201,7 +1211,12 @@ func TestRequiredPackages_TinyLlamaRequiresNoPackages(t *testing.T) {
 	plan := &planpb.PlanFile{
 		ArtifactMd5: "cc56a287aa327e84649b8737b964449e",
 		TreeCommit:  "0123456789abcdef0123456789abcdef01234567",
-		Segments:    segments,
+		Programs: []*planpb.Program{{
+			Name:        kernelplan.ProgramNameDecode,
+			Graph:       "decode.pt2",
+			ArtifactMd5: "cc56a287aa327e84649b8737b964449e",
+			Segments:    segments,
+		}},
 	}
 
 	// CPU machine (pass-through)
@@ -1286,7 +1301,7 @@ func TestRequiredPackages_TinyDeepSeekUnchangedFromMain(t *testing.T) {
 		seg.Run = kernelplan.DecideSegmentRun(seg, hasCustomOps, cpuMachine, planpb.PlanGoal_PLAN_GOAL_PASS_THROUGH)
 	}
 	cpuPlan := newSmallGraphPlan()
-	cpuPlan.Segments = segments
+	cpuPlan.Programs[0].Segments = segments
 
 	cpuPkgs, err := kernelplan.RequiredPackages(cpuPlan, segments, "cpu:amd epyc 9b14:avx512")
 	if err != nil {
@@ -1323,7 +1338,7 @@ func TestRequiredPackages_TinyDeepSeekUnchangedFromMain(t *testing.T) {
 		seg.Run = kernelplan.DecideSegmentRun(seg, hasCustomOps, gpuMachine, planpb.PlanGoal_PLAN_GOAL_PASS_THROUGH)
 	}
 	gpuPlan := newSmallGraphPlan()
-	gpuPlan.Segments = segments
+	gpuPlan.Programs[0].Segments = segments
 
 	gpuPkgs, err := kernelplan.RequiredPackages(gpuPlan, segments, "gpu:nvidia l4")
 	if err != nil {
@@ -1359,7 +1374,7 @@ func TestRequiredPackages_TinyDeepSeekUnchangedFromMain(t *testing.T) {
 		}
 	}
 	reducedPlan := newSmallGraphPlan()
-	reducedPlan.Segments = segments
+	reducedPlan.Programs[0].Segments = segments
 
 	reducedPkgs, err := kernelplan.RequiredPackages(reducedPlan, segments, "gpu:nvidia l4")
 	if err != nil {

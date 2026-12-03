@@ -447,6 +447,7 @@ class Engine:
                  cas_dir=None, external_dir=None, plan_given=None,
                  _copy_worker_hook=None, progress_callback=None,
                  plan: plan_pb2.PlanFile | None = None,
+                 program: plan_pb2.Program | None = None,
                  run_record_file=None, step_plan_file=None,
                  step_plan_out_file=None,
                  apply_process_knobs: bool = True):
@@ -469,13 +470,16 @@ class Engine:
 
         self._artifact_dir = artifact_dir
         self._plan_file: plan_pb2.PlanFile | None = plan
+        from . import physplan
+
+        self._program: plan_pb2.Program | None = (
+            program if program is not None else physplan.select_program(plan)
+        )
         self._plan_hash = None
         self._tree_commit = None
         self._artifact_md5 = None
-        if plan is not None:
-            from . import physplan
-
-            for k, v in physplan.apply_env(plan).items():
+        if self._program is not None:
+            for k, v in physplan.apply_program_env(self._program).items():
                 if k in merged_given and merged_given[k] != v:
                     raise ConfigError(
                         f"plan switch {k}={v} conflicts with coordinator switch {k}={merged_given[k]}"
@@ -483,8 +487,6 @@ class Engine:
                 merged_given[k] = v
 
         if self.run_record_file:
-            from . import physplan
-
             if plan is not None:
                 self._plan_hash = (
                     plan.plan_hash
@@ -504,22 +506,14 @@ class Engine:
             external_dir=external_dir,
             given=merged_given,
             plan_file=plan,
+            program=self._program,
             apply_process_knobs=apply_process_knobs,
         )
         speculation.check_plan_compatibility(self._plan_file, self.plan)
-        if self._plan_file is not None and self._plan_file.segments:
+        if self._plan_file is not None and self._plan_file.programs:
             segments.check_plan(self._plan_file, self.device, self.plan["aoti_cache_dir"])
-        if (
-            self._plan_file is not None
-            and self._plan_file.HasField("speculation")
-            and self._plan_file.speculation.HasField("draft_plan")
-            and self._plan_file.speculation.draft_plan.segments
-        ):
-            segments.check_plan(
-                self._plan_file.speculation.draft_plan,
-                self.device,
-                self.plan["aoti_cache_dir"],
-            )
+        elif self._program is not None and self._program.segments:
+            segments.check_program(self._program, self.device, self.plan["aoti_cache_dir"])
         self.step_plan_file = step_plan_file or self.plan["step_plan_file"]
         self.step_plan_out_file = step_plan_out_file or self.plan["step_plan_out_file"] or self.step_plan_file
         # Where the tensors the graphs call out for (expert banks, n-gram
@@ -1060,7 +1054,7 @@ class Engine:
                     spec,
                     self.device,
                     cas_dir=self._cas_dir,
-                    draft_plan=self._speculation.draft_plan,
+                    draft_program=self._speculation.draft_program,
                 )
             else:
                 self._draft = load_program(
@@ -1073,16 +1067,16 @@ class Engine:
         self._decode_run = self._decode
         self._verify_run = self._verify
         self._prefill_run = self._prefill
-        if self._plan_file is not None and self._plan_file.segments:
+        if self._program is not None and self._program.segments:
             captured = sum(
-                1 for seg in self._plan_file.segments
+                1 for seg in self._program.segments
                 if seg.run == plan_pb2.SEGMENT_RUN_CAPTURED
             )
             if self._speculation is not None:
                 assert self._verify is not None
                 self._verify_split = segments.apply_plan(
                     self._verify,
-                    self._plan_file,
+                    self._program,
                     self.device,
                     self.plan["aoti_cache_dir"],
                     direct=self.plan["direct_host_ops"],
@@ -1097,7 +1091,7 @@ class Engine:
             else:
                 self._decode_split = segments.apply_plan(
                     self._decode,
-                    self._plan_file,
+                    self._program,
                     self.device,
                     self.plan["aoti_cache_dir"],
                     direct=self.plan["direct_host_ops"],

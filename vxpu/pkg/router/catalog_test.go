@@ -596,9 +596,12 @@ func TestLoadModel_EmitsPlanAndReloads(t *testing.T) {
 
 	diffPlan := &planpb.PlanFile{
 		ArtifactMd5: "0123456789abcdef0123456789abcdef",
-		Sites: []*planpb.PlanSite{
-			{Id: "model.layers.0.attn.wq.weight", Kind: planpb.SiteKind_SITE_KIND_DENSE_GEMV, Strategy: "reference"},
-		},
+		Programs: []*planpb.Program{{
+			Name: kernelplan.ProgramNameDecode,
+			Sites: []*planpb.PlanSite{
+				{Id: "model.layers.0.attn.wq.weight", Kind: planpb.SiteKind_SITE_KIND_DENSE_GEMV, Strategy: "reference"},
+			},
+		}},
 	}
 
 	for _, tc := range []struct {
@@ -1328,25 +1331,37 @@ func TestGoalValidation_RefusesInvalidAndUnsupported(t *testing.T) {
 
 func TestStripPlanReplacedSwitches(t *testing.T) {
 	planWithSegments := &planpb.PlanFile{
-		Segments: []*planpb.Segment{{Name: "submod_0", Run: planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH}},
+		Programs: []*planpb.Program{{
+			Name:     kernelplan.ProgramNameDecode,
+			Segments: []*planpb.Segment{{Name: "submod_0", Run: planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH}},
+		}},
 	}
 	planWithFusedExperts := &planpb.PlanFile{
-		Segments: []*planpb.Segment{{Name: "submod_0", Run: planpb.SegmentRun_SEGMENT_RUN_CAPTURED}},
-		Sites: []*planpb.PlanSite{
-			{Id: "layer0", Kind: planpb.SiteKind_SITE_KIND_EXPERT_OP, Strategy: "fused"},
-		},
+		Programs: []*planpb.Program{{
+			Name:     kernelplan.ProgramNameDecode,
+			Segments: []*planpb.Segment{{Name: "submod_0", Run: planpb.SegmentRun_SEGMENT_RUN_CAPTURED}},
+			Sites: []*planpb.PlanSite{
+				{Id: "layer0", Kind: planpb.SiteKind_SITE_KIND_EXPERT_OP, Strategy: "fused"},
+			},
+		}},
 	}
 	planWithMailboxExperts := &planpb.PlanFile{
-		Segments: []*planpb.Segment{{Name: "submod_0", Run: planpb.SegmentRun_SEGMENT_RUN_CAPTURED}},
-		Sites: []*planpb.PlanSite{
-			{Id: "layer0", Kind: planpb.SiteKind_SITE_KIND_EXPERT_OP, Strategy: "mailbox"},
-		},
+		Programs: []*planpb.Program{{
+			Name:     kernelplan.ProgramNameDecode,
+			Segments: []*planpb.Segment{{Name: "submod_0", Run: planpb.SegmentRun_SEGMENT_RUN_CAPTURED}},
+			Sites: []*planpb.PlanSite{
+				{Id: "layer0", Kind: planpb.SiteKind_SITE_KIND_EXPERT_OP, Strategy: "mailbox"},
+			},
+		}},
 	}
 	planWithDefaultExperts := &planpb.PlanFile{
-		Segments: []*planpb.Segment{{Name: "submod_0", Run: planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH}},
-		Sites: []*planpb.PlanSite{
-			{Id: "layer0", Kind: planpb.SiteKind_SITE_KIND_EXPERT_OP, Strategy: "default"},
-		},
+		Programs: []*planpb.Program{{
+			Name:     kernelplan.ProgramNameDecode,
+			Segments: []*planpb.Segment{{Name: "submod_0", Run: planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH}},
+			Sites: []*planpb.PlanSite{
+				{Id: "layer0", Kind: planpb.SiteKind_SITE_KIND_EXPERT_OP, Strategy: "default"},
+			},
+		}},
 	}
 
 	cases := []struct {
@@ -1866,7 +1881,10 @@ func TestLoadByName_ExternalExecutorEmitsPlan(t *testing.T) {
 
 		supplied := &planpb.PlanFile{
 			ArtifactMd5: "abc",
-			Segments:    []*planpb.Segment{{Name: "submod_0", Run: planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH}},
+			Programs: []*planpb.Program{{
+				Name:     kernelplan.ProgramNameDecode,
+				Segments: []*planpb.Segment{{Name: "submod_0", Run: planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH}},
+			}},
 		}
 		if err := kernelplan.EnsurePlanIdentity(supplied); err != nil {
 			t.Fatalf("EnsurePlanIdentity: %v", err)
@@ -1884,10 +1902,13 @@ func TestLoadByName_ExternalExecutorEmitsPlan(t *testing.T) {
 
 		packaged := &planpb.PlanFile{
 			ArtifactMd5: "abc",
-			Segments: []*planpb.Segment{{
-				Name:       "submod_0",
-				Run:        planpb.SegmentRun_SEGMENT_RUN_PACKAGE,
-				PackageKey: "pkg-key-1",
+			Programs: []*planpb.Program{{
+				Name: kernelplan.ProgramNameDecode,
+				Segments: []*planpb.Segment{{
+					Name:       "submod_0",
+					Run:        planpb.SegmentRun_SEGMENT_RUN_PACKAGE,
+					PackageKey: "pkg-key-1",
+				}},
 			}},
 		}
 		if err := kernelplan.EnsurePlanIdentity(packaged); err != nil {
@@ -1904,14 +1925,23 @@ func TestLoadByName_ExternalExecutorEmitsPlan(t *testing.T) {
 
 		draftPackaged := &planpb.PlanFile{
 			ArtifactMd5: "abc",
-			Segments: []*planpb.Segment{{
-				Name: "submod_0",
-				Run:  planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH,
-			}},
 			Speculation: &planpb.SpeculationPlan{
-				Policy: planpb.SpeculationPolicy_SPECULATION_POLICY_FIXED,
-				Depth:  2,
-				DraftPlan: &planpb.PlanFile{
+				Policy:        planpb.SpeculationPolicy_SPECULATION_POLICY_FIXED,
+				Depth:         2,
+				VerifyProgram: kernelplan.ProgramNameVerify,
+				DraftProgram:  kernelplan.ProgramNameDraft,
+			},
+			Programs: []*planpb.Program{
+				{
+					Name: kernelplan.ProgramNameVerify,
+					Segments: []*planpb.Segment{{
+						Name: "submod_0",
+						Run:  planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH,
+					}},
+				},
+				{
+					Name:        kernelplan.ProgramNameDraft,
+					Artifact:    "/tmp/draft",
 					ArtifactMd5: "def",
 					Segments: []*planpb.Segment{{
 						Name:       "submod_0",
@@ -2023,14 +2053,15 @@ func TestEmitPlanForExecutorInfo_BodyCompileOutcomes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("emitPlanForExecutorInfo with fallback: %v", err)
 	}
-	if len(planFile.GetSites()) != 1 {
-		t.Fatalf("expected 1 plan site, got %d", len(planFile.GetSites()))
+	sites := kernelplan.PrimaryProgram(planFile).GetSites()
+	if len(sites) != 1 {
+		t.Fatalf("expected 1 plan site, got %d", len(sites))
 	}
-	if got := planFile.GetSites()[0].GetBody(); got != "reference" {
+	if got := sites[0].GetBody(); got != "reference" {
 		t.Errorf("site body = %q, want %q", got, "reference")
 	}
-	if !strings.Contains(planFile.GetSites()[0].GetBodyReason(), failReason) {
-		t.Errorf("site body_reason = %q, want substring %q", planFile.GetSites()[0].GetBodyReason(), failReason)
+	if !strings.Contains(sites[0].GetBodyReason(), failReason) {
+		t.Errorf("site body_reason = %q, want substring %q", sites[0].GetBodyReason(), failReason)
 	}
 
 	// 2. All applicable bodies fail -> router refuses with InvalidArgument naming the reason.

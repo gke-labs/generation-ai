@@ -486,6 +486,10 @@ message CompileRequest {
   // Model name in the package store (e.g. "test-model"). Destination repository
   // for compiled packages in modelstore.
   string model = 9;
+  // Program names which program in plan.programs to compile (for example
+  // "decode", "verify", or "draft"). When empty and plan.programs has a single
+  // entry, the compiler selects that program.
+  string program = 10;
 
   reserved 3;
   reserved "out_dir";
@@ -525,6 +529,10 @@ message CompileBodiesRequest {
   string device = 5;
   // Targets lists the distinct operator bodies to compile in isolation. Required.
   repeated BodyCompileTarget targets = 6;
+  // Program names which program in plan.programs supplies the graph, sites,
+  // and knobs for isolated body compilation. When empty and plan.programs has
+  // a single entry, the compiler selects that program.
+  string program = 7;
 }
 
 // CompileBodiesResponse reports the observed compile outcome for each requested body.

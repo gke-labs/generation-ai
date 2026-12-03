@@ -260,40 +260,54 @@ class PlanSite(_message.Message):
     def __init__(self, id: _Optional[str] = ..., kind: _Optional[_Union[SiteKind, str]] = ..., shape: _Optional[_Iterable[int]] = ..., row_counts: _Optional[_Iterable[int]] = ..., strategy: _Optional[str] = ..., stats: _Optional[_Union[SiteExecutionStats, _Mapping]] = ..., body: _Optional[str] = ..., executed_bodies: _Optional[_Iterable[_Union[ExecutedBody, _Mapping]]] = ..., measured: _Optional[bool] = ..., body_reason: _Optional[str] = ...) -> None: ...
 
 class SpeculationPlan(_message.Message):
-    __slots__ = ("policy", "depth", "draft_artifact", "draft_plan", "draft_model")
+    __slots__ = ("policy", "depth", "verify_program", "draft_program")
     POLICY_FIELD_NUMBER: _ClassVar[int]
     DEPTH_FIELD_NUMBER: _ClassVar[int]
-    DRAFT_ARTIFACT_FIELD_NUMBER: _ClassVar[int]
-    DRAFT_PLAN_FIELD_NUMBER: _ClassVar[int]
-    DRAFT_MODEL_FIELD_NUMBER: _ClassVar[int]
+    VERIFY_PROGRAM_FIELD_NUMBER: _ClassVar[int]
+    DRAFT_PROGRAM_FIELD_NUMBER: _ClassVar[int]
     policy: SpeculationPolicy
     depth: int
-    draft_artifact: str
-    draft_plan: PlanFile
-    draft_model: str
-    def __init__(self, policy: _Optional[_Union[SpeculationPolicy, str]] = ..., depth: _Optional[int] = ..., draft_artifact: _Optional[str] = ..., draft_plan: _Optional[_Union[PlanFile, _Mapping]] = ..., draft_model: _Optional[str] = ...) -> None: ...
+    verify_program: str
+    draft_program: str
+    def __init__(self, policy: _Optional[_Union[SpeculationPolicy, str]] = ..., depth: _Optional[int] = ..., verify_program: _Optional[str] = ..., draft_program: _Optional[str] = ...) -> None: ...
 
-class PlanFile(_message.Message):
-    __slots__ = ("artifact_md5", "tree_commit", "sites", "stats", "knobs", "segments", "goal", "plan_hash", "speculation")
+class Program(_message.Message):
+    __slots__ = ("name", "graph", "model", "artifact", "artifact_md5", "sites", "knobs", "segments")
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    GRAPH_FIELD_NUMBER: _ClassVar[int]
+    MODEL_FIELD_NUMBER: _ClassVar[int]
+    ARTIFACT_FIELD_NUMBER: _ClassVar[int]
     ARTIFACT_MD5_FIELD_NUMBER: _ClassVar[int]
-    TREE_COMMIT_FIELD_NUMBER: _ClassVar[int]
     SITES_FIELD_NUMBER: _ClassVar[int]
-    STATS_FIELD_NUMBER: _ClassVar[int]
     KNOBS_FIELD_NUMBER: _ClassVar[int]
     SEGMENTS_FIELD_NUMBER: _ClassVar[int]
+    name: str
+    graph: str
+    model: str
+    artifact: str
+    artifact_md5: str
+    sites: _containers.RepeatedCompositeFieldContainer[PlanSite]
+    knobs: Knobs
+    segments: _containers.RepeatedCompositeFieldContainer[Segment]
+    def __init__(self, name: _Optional[str] = ..., graph: _Optional[str] = ..., model: _Optional[str] = ..., artifact: _Optional[str] = ..., artifact_md5: _Optional[str] = ..., sites: _Optional[_Iterable[_Union[PlanSite, _Mapping]]] = ..., knobs: _Optional[_Union[Knobs, _Mapping]] = ..., segments: _Optional[_Iterable[_Union[Segment, _Mapping]]] = ...) -> None: ...
+
+class PlanFile(_message.Message):
+    __slots__ = ("artifact_md5", "tree_commit", "stats", "goal", "plan_hash", "speculation", "programs")
+    ARTIFACT_MD5_FIELD_NUMBER: _ClassVar[int]
+    TREE_COMMIT_FIELD_NUMBER: _ClassVar[int]
+    STATS_FIELD_NUMBER: _ClassVar[int]
     GOAL_FIELD_NUMBER: _ClassVar[int]
     PLAN_HASH_FIELD_NUMBER: _ClassVar[int]
     SPECULATION_FIELD_NUMBER: _ClassVar[int]
+    PROGRAMS_FIELD_NUMBER: _ClassVar[int]
     artifact_md5: str
     tree_commit: str
-    sites: _containers.RepeatedCompositeFieldContainer[PlanSite]
     stats: PlanExecutionStats
-    knobs: Knobs
-    segments: _containers.RepeatedCompositeFieldContainer[Segment]
     goal: PlanGoal
     plan_hash: str
     speculation: SpeculationPlan
-    def __init__(self, artifact_md5: _Optional[str] = ..., tree_commit: _Optional[str] = ..., sites: _Optional[_Iterable[_Union[PlanSite, _Mapping]]] = ..., stats: _Optional[_Union[PlanExecutionStats, _Mapping]] = ..., knobs: _Optional[_Union[Knobs, _Mapping]] = ..., segments: _Optional[_Iterable[_Union[Segment, _Mapping]]] = ..., goal: _Optional[_Union[PlanGoal, str]] = ..., plan_hash: _Optional[str] = ..., speculation: _Optional[_Union[SpeculationPlan, _Mapping]] = ...) -> None: ...
+    programs: _containers.RepeatedCompositeFieldContainer[Program]
+    def __init__(self, artifact_md5: _Optional[str] = ..., tree_commit: _Optional[str] = ..., stats: _Optional[_Union[PlanExecutionStats, _Mapping]] = ..., goal: _Optional[_Union[PlanGoal, str]] = ..., plan_hash: _Optional[str] = ..., speculation: _Optional[_Union[SpeculationPlan, _Mapping]] = ..., programs: _Optional[_Iterable[_Union[Program, _Mapping]]] = ...) -> None: ...
 
 class PlanExecutionStats(_message.Message):
     __slots__ = ("plan_hash", "knobs", "median_step_ms", "tokens_a_stream_a_step", "accepted_drafts_a_step", "checks", "per_card_peak_memory", "per_class_device_times", "decode_steps", "drafted_by_position", "accepted_by_position", "median_draft_ms", "median_verify_ms")

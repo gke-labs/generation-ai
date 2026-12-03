@@ -1,363 +1,370 @@
 {
   "artifact_md5": "cc56a287aa327e84649b8737b964449e",
   "tree_commit": "0123456789abcdef0123456789abcdef01234567",
-  "sites": [
+  "programs": [
     {
-      "id": "model.head.weight",
-      "kind": "SITE_KIND_DENSE_GEMV",
-      "shape": [
-        129280,
-        5120
-      ],
-      "row_counts": [
-        1,
-        5,
-        8,
-        16,
-        32,
-        40,
-        64
-      ],
-      "strategy": "default"
-    },
-    {
-      "id": "model.layers.0.attn.wkv.weight",
-      "kind": "SITE_KIND_DENSE_GEMV",
-      "shape": [
-        2560,
-        5120
-      ],
-      "row_counts": [
-        1,
-        5,
-        8,
-        16,
-        32,
-        40,
-        64
-      ],
-      "strategy": "default"
-    },
-    {
-      "id": "model.layers.0.attn.wo_a.weight",
-      "kind": "SITE_KIND_DENSE_GEMV",
-      "shape": [
-        8192,
-        4096
-      ],
-      "row_counts": [
-        1,
-        5,
-        8,
-        16,
-        32,
-        40,
-        64
-      ],
-      "strategy": "default"
-    },
-    {
-      "id": "model.layers.0.attn.wo_b.weight",
-      "kind": "SITE_KIND_DENSE_GEMV",
-      "shape": [
-        5120,
-        8192
-      ],
-      "row_counts": [
-        1,
-        5,
-        8,
-        16,
-        32,
-        40,
-        64
-      ],
-      "strategy": "default"
-    },
-    {
-      "id": "model.layers.0.attn.wq_a.weight",
-      "kind": "SITE_KIND_DENSE_GEMV",
-      "shape": [
-        1536,
-        5120
-      ],
-      "row_counts": [
-        1,
-        5,
-        8,
-        16,
-        32,
-        40,
-        64
-      ],
-      "strategy": "default"
-    },
-    {
-      "id": "model.layers.0.attn.wq_b.weight",
-      "kind": "SITE_KIND_DENSE_GEMV",
-      "shape": [
-        8192,
-        1536
-      ],
-      "row_counts": [
-        1,
-        5,
-        8,
-        16,
-        32,
-        40,
-        64
-      ],
-      "strategy": "default"
-    },
-    {
-      "id": "model.layers.0.ffn.gate.weight",
-      "kind": "SITE_KIND_DENSE_GEMV",
-      "shape": [
-        384,
-        5120
-      ],
-      "row_counts": [
-        1,
-        5,
-        8,
-        16,
-        32,
-        40,
-        64
-      ],
-      "strategy": "default"
-    },
-    {
-      "id": "model.layers.0.ffn.shared_experts.w1.weight",
-      "kind": "SITE_KIND_DENSE_GEMV",
-      "shape": [
-        2048,
-        5120
-      ],
-      "row_counts": [
-        1,
-        5,
-        8,
-        16,
-        32,
-        40,
-        64
-      ],
-      "strategy": "default"
-    },
-    {
-      "id": "model.layers.1.attn.wo_a.weight",
-      "kind": "SITE_KIND_DENSE_GEMV",
-      "shape": [
-        8192,
-        4096
-      ],
-      "row_counts": [
-        1,
-        5,
-        8,
-        16,
-        32,
-        40,
-        64
-      ],
-      "strategy": "default"
-    },
-    {
-      "id": "model.layers.1.attn.wo_b.weight",
-      "kind": "SITE_KIND_DENSE_GEMV",
-      "shape": [
-        5120,
-        8192
-      ],
-      "row_counts": [
-        1,
-        5,
-        8,
-        16,
-        32,
-        40,
-        64
-      ],
-      "strategy": "default"
-    },
-    {
-      "id": "model.layers.1.attn.wq_a.weight",
-      "kind": "SITE_KIND_DENSE_GEMV",
-      "shape": [
-        1536,
-        5120
-      ],
-      "row_counts": [
-        1,
-        5,
-        8,
-        16,
-        32,
-        40,
-        64
-      ],
-      "strategy": "default"
-    },
-    {
-      "id": "model.layers.1.ffn.gate.weight",
-      "kind": "SITE_KIND_DENSE_GEMV",
-      "shape": [
-        384,
-        5120
-      ],
-      "row_counts": [
-        1,
-        5,
-        8,
-        16,
-        32,
-        40,
-        64
-      ],
-      "strategy": "default"
-    },
-    {
-      "id": "layers.0.experts",
-      "kind": "SITE_KIND_EXPERT_OP",
-      "shape": [
-        384,
-        2304,
-        2560
-      ],
-      "row_counts": [
-        1,
-        5,
-        8,
-        16,
-        32,
-        40,
-        64
-      ],
-      "strategy": "default"
-    },
-    {
-      "id": "layers.0.attn",
-      "kind": "SITE_KIND_ATTENTION",
-      "shape": [
-        5120,
-        8192
-      ],
-      "row_counts": [
-        1,
-        5,
-        8,
-        16,
-        32,
-        40,
-        64
-      ],
-      "strategy": "default"
-    },
-    {
-      "id": "layers.1.attn",
-      "kind": "SITE_KIND_ATTENTION",
-      "shape": [
-        5120,
-        8192
-      ],
-      "row_counts": [
-        1,
-        5,
-        8,
-        16,
-        32,
-        40,
-        64
-      ],
-      "strategy": "default"
-    },
-    {
-      "id": "layers.0.attn.sum",
-      "kind": "SITE_KIND_SUM_SITE",
-      "shape": [
-        5120
-      ],
-      "row_counts": [
-        1,
-        5,
-        8,
-        16,
-        32,
-        40,
-        64
-      ],
-      "strategy": "default"
-    },
-    {
-      "id": "layers.0.ffn.sum",
-      "kind": "SITE_KIND_SUM_SITE",
-      "shape": [
-        5120
-      ],
-      "row_counts": [
-        1,
-        5,
-        8,
-        16,
-        32,
-        40,
-        64
-      ],
-      "strategy": "default"
-    },
-    {
-      "id": "layers.1.attn.sum",
-      "kind": "SITE_KIND_SUM_SITE",
-      "shape": [
-        5120
-      ],
-      "row_counts": [
-        1,
-        5,
-        8,
-        16,
-        32,
-        40,
-        64
-      ],
-      "strategy": "default"
-    },
-    {
-      "id": "layers.1.ffn.sum",
-      "kind": "SITE_KIND_SUM_SITE",
-      "shape": [
-        5120
-      ],
-      "row_counts": [
-        1,
-        5,
-        8,
-        16,
-        32,
-        40,
-        64
-      ],
-      "strategy": "default"
-    },
-    {
-      "id": "layers.1.engram",
-      "kind": "SITE_KIND_DRAFTER",
-      "shape": [
-        4096,
-        5120
-      ],
-      "row_counts": [
-        1,
-        5,
-        8,
-        16,
-        32,
-        40,
-        64
-      ],
-      "strategy": "default"
+      "name": "decode",
+      "graph": "decode.pt2",
+      "artifact_md5": "cc56a287aa327e84649b8737b964449e",
+      "sites": [
+        {
+          "id": "model.head.weight",
+          "kind": "SITE_KIND_DENSE_GEMV",
+          "shape": [
+            129280,
+            5120
+          ],
+          "row_counts": [
+            1,
+            5,
+            8,
+            16,
+            32,
+            40,
+            64
+          ],
+          "strategy": "default"
+        },
+        {
+          "id": "model.layers.0.attn.wkv.weight",
+          "kind": "SITE_KIND_DENSE_GEMV",
+          "shape": [
+            2560,
+            5120
+          ],
+          "row_counts": [
+            1,
+            5,
+            8,
+            16,
+            32,
+            40,
+            64
+          ],
+          "strategy": "default"
+        },
+        {
+          "id": "model.layers.0.attn.wo_a.weight",
+          "kind": "SITE_KIND_DENSE_GEMV",
+          "shape": [
+            8192,
+            4096
+          ],
+          "row_counts": [
+            1,
+            5,
+            8,
+            16,
+            32,
+            40,
+            64
+          ],
+          "strategy": "default"
+        },
+        {
+          "id": "model.layers.0.attn.wo_b.weight",
+          "kind": "SITE_KIND_DENSE_GEMV",
+          "shape": [
+            5120,
+            8192
+          ],
+          "row_counts": [
+            1,
+            5,
+            8,
+            16,
+            32,
+            40,
+            64
+          ],
+          "strategy": "default"
+        },
+        {
+          "id": "model.layers.0.attn.wq_a.weight",
+          "kind": "SITE_KIND_DENSE_GEMV",
+          "shape": [
+            1536,
+            5120
+          ],
+          "row_counts": [
+            1,
+            5,
+            8,
+            16,
+            32,
+            40,
+            64
+          ],
+          "strategy": "default"
+        },
+        {
+          "id": "model.layers.0.attn.wq_b.weight",
+          "kind": "SITE_KIND_DENSE_GEMV",
+          "shape": [
+            8192,
+            1536
+          ],
+          "row_counts": [
+            1,
+            5,
+            8,
+            16,
+            32,
+            40,
+            64
+          ],
+          "strategy": "default"
+        },
+        {
+          "id": "model.layers.0.ffn.gate.weight",
+          "kind": "SITE_KIND_DENSE_GEMV",
+          "shape": [
+            384,
+            5120
+          ],
+          "row_counts": [
+            1,
+            5,
+            8,
+            16,
+            32,
+            40,
+            64
+          ],
+          "strategy": "default"
+        },
+        {
+          "id": "model.layers.0.ffn.shared_experts.w1.weight",
+          "kind": "SITE_KIND_DENSE_GEMV",
+          "shape": [
+            2048,
+            5120
+          ],
+          "row_counts": [
+            1,
+            5,
+            8,
+            16,
+            32,
+            40,
+            64
+          ],
+          "strategy": "default"
+        },
+        {
+          "id": "model.layers.1.attn.wo_a.weight",
+          "kind": "SITE_KIND_DENSE_GEMV",
+          "shape": [
+            8192,
+            4096
+          ],
+          "row_counts": [
+            1,
+            5,
+            8,
+            16,
+            32,
+            40,
+            64
+          ],
+          "strategy": "default"
+        },
+        {
+          "id": "model.layers.1.attn.wo_b.weight",
+          "kind": "SITE_KIND_DENSE_GEMV",
+          "shape": [
+            5120,
+            8192
+          ],
+          "row_counts": [
+            1,
+            5,
+            8,
+            16,
+            32,
+            40,
+            64
+          ],
+          "strategy": "default"
+        },
+        {
+          "id": "model.layers.1.attn.wq_a.weight",
+          "kind": "SITE_KIND_DENSE_GEMV",
+          "shape": [
+            1536,
+            5120
+          ],
+          "row_counts": [
+            1,
+            5,
+            8,
+            16,
+            32,
+            40,
+            64
+          ],
+          "strategy": "default"
+        },
+        {
+          "id": "model.layers.1.ffn.gate.weight",
+          "kind": "SITE_KIND_DENSE_GEMV",
+          "shape": [
+            384,
+            5120
+          ],
+          "row_counts": [
+            1,
+            5,
+            8,
+            16,
+            32,
+            40,
+            64
+          ],
+          "strategy": "default"
+        },
+        {
+          "id": "layers.0.experts",
+          "kind": "SITE_KIND_EXPERT_OP",
+          "shape": [
+            384,
+            2304,
+            2560
+          ],
+          "row_counts": [
+            1,
+            5,
+            8,
+            16,
+            32,
+            40,
+            64
+          ],
+          "strategy": "default"
+        },
+        {
+          "id": "layers.0.attn",
+          "kind": "SITE_KIND_ATTENTION",
+          "shape": [
+            5120,
+            8192
+          ],
+          "row_counts": [
+            1,
+            5,
+            8,
+            16,
+            32,
+            40,
+            64
+          ],
+          "strategy": "default"
+        },
+        {
+          "id": "layers.1.attn",
+          "kind": "SITE_KIND_ATTENTION",
+          "shape": [
+            5120,
+            8192
+          ],
+          "row_counts": [
+            1,
+            5,
+            8,
+            16,
+            32,
+            40,
+            64
+          ],
+          "strategy": "default"
+        },
+        {
+          "id": "layers.0.attn.sum",
+          "kind": "SITE_KIND_SUM_SITE",
+          "shape": [
+            5120
+          ],
+          "row_counts": [
+            1,
+            5,
+            8,
+            16,
+            32,
+            40,
+            64
+          ],
+          "strategy": "default"
+        },
+        {
+          "id": "layers.0.ffn.sum",
+          "kind": "SITE_KIND_SUM_SITE",
+          "shape": [
+            5120
+          ],
+          "row_counts": [
+            1,
+            5,
+            8,
+            16,
+            32,
+            40,
+            64
+          ],
+          "strategy": "default"
+        },
+        {
+          "id": "layers.1.attn.sum",
+          "kind": "SITE_KIND_SUM_SITE",
+          "shape": [
+            5120
+          ],
+          "row_counts": [
+            1,
+            5,
+            8,
+            16,
+            32,
+            40,
+            64
+          ],
+          "strategy": "default"
+        },
+        {
+          "id": "layers.1.ffn.sum",
+          "kind": "SITE_KIND_SUM_SITE",
+          "shape": [
+            5120
+          ],
+          "row_counts": [
+            1,
+            5,
+            8,
+            16,
+            32,
+            40,
+            64
+          ],
+          "strategy": "default"
+        },
+        {
+          "id": "layers.1.engram",
+          "kind": "SITE_KIND_DRAFTER",
+          "shape": [
+            4096,
+            5120
+          ],
+          "row_counts": [
+            1,
+            5,
+            8,
+            16,
+            32,
+            40,
+            64
+          ],
+          "strategy": "default"
+        }
+      ]
     }
   ]
 }

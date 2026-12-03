@@ -931,7 +931,7 @@ class Qwen3MoeDrafterAdapter:
         del has_draft_graph
         if not draft_artifact:
             raise ValueError(
-                "qwen3_moe has no embedded drafter; specify PlanFile.speculation.draft_artifact"
+                "qwen3_moe has no embedded drafter; specify a draft program with artifact in PlanFile.programs"
             )
         step_tokens_raw = binding.get("step_tokens")
         if (
@@ -964,14 +964,14 @@ class Qwen3MoeDrafterAdapter:
         device: str,
         *,
         cas_dir: str | None = None,
-        draft_plan: plan_pb2.PlanFile | None = None,
+        draft_program: plan_pb2.Program | None = None,
     ) -> DraftRuntime | None:
         """Loads the separate draft-model runtime for spec.draft_artifact."""
         return SeparateModelDrafter(
             spec.draft_artifact,
             device=device,
             cas_dir=cas_dir,
-            plan=draft_plan,
+            program=draft_program,
         )
 
     def draft_tokens(

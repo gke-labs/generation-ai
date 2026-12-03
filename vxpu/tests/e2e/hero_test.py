@@ -94,36 +94,57 @@ def diff_plans(plan1_path: str, plan2_path: str) -> tuple[bool, list[str]]:
         g2 = plan_pb2.PlanGoal.Name(pf2.goal)
         differences.append(f"goal changed: {g1} -> {g2}")
 
-    # Check knobs
-    if pf1.knobs != pf2.knobs:
-        differences.append(f"knobs differ: {pf2.knobs}")
+    # Check speculation
+    if pf1.speculation != pf2.speculation:
+        differences.append(f"speculation changed: {pf1.speculation} -> {pf2.speculation}")
 
-    # Check planned sites and bodies
-    sites1 = {s.id: s for s in pf1.sites}
-    sites2 = {s.id: s for s in pf2.sites}
-    for site_id, s2 in sites2.items():
-        s1 = sites1.get(site_id)
-        body2 = s2.body or s2.strategy
-        if s1 is None:
-            differences.append(f"site {site_id} added with body {body2}")
-        else:
-            body1 = s1.body or s1.strategy
-            if body1 != body2:
-                differences.append(f"site {site_id} body changed: {body1} -> {body2}")
+    # Check programs (knobs, sites, segments)
+    progs1 = {p.name: p for p in pf1.programs}
+    progs2 = {p.name: p for p in pf2.programs}
+    for prog_name, p2 in progs2.items():
+        p1 = progs1.get(prog_name)
+        prefix = f"program {prog_name}: " if len(progs2) > 1 or prog_name else ""
+        if p1 is None:
+            differences.append(f"program {prog_name} added ({p2.graph})")
+            continue
+        if p1.graph != p2.graph:
+            differences.append(f"{prefix}graph changed: {p1.graph} -> {p2.graph}")
+        if p1.artifact != p2.artifact:
+            differences.append(f"{prefix}artifact changed: {p1.artifact} -> {p2.artifact}")
 
-    # Check segments
-    segs1 = {s.name: s for s in pf1.segments}
-    segs2 = {s.name: s for s in pf2.segments}
-    for name, s2 in segs2.items():
-        s1 = segs1.get(name)
-        if s1 is None:
-            differences.append(f"segment {name} added ({plan_pb2.SegmentRun.Name(s2.run)})")
-        elif s1.run != s2.run:
-            r1 = plan_pb2.SegmentRun.Name(s1.run)
-            r2 = plan_pb2.SegmentRun.Name(s2.run)
-            differences.append(f"segment {name} run changed: {r1} -> {r2}")
-        elif str(s1) != str(s2):
-            differences.append(f"segment {name} runs differently")
+        # Check knobs
+        if p1.knobs != p2.knobs:
+            differences.append(f"{prefix}knobs differ: {p2.knobs}")
+
+        # Check planned sites and bodies
+        sites1 = {s.id: s for s in p1.sites}
+        sites2 = {s.id: s for s in p2.sites}
+        for site_id, s2 in sites2.items():
+            s1 = sites1.get(site_id)
+            body2 = s2.body or s2.strategy
+            if s1 is None:
+                differences.append(f"{prefix}site {site_id} added with body {body2}")
+            else:
+                body1 = s1.body or s1.strategy
+                if body1 != body2:
+                    differences.append(f"{prefix}site {site_id} body changed: {body1} -> {body2}")
+
+        # Check segments
+        segs1 = {s.name: s for s in p1.segments}
+        segs2 = {s.name: s for s in p2.segments}
+        for name, s2 in segs2.items():
+            s1 = segs1.get(name)
+            if s1 is None:
+                differences.append(f"{prefix}segment {name} added ({plan_pb2.SegmentRun.Name(s2.run)})")
+            elif s1.run != s2.run:
+                r1 = plan_pb2.SegmentRun.Name(s1.run)
+                r2 = plan_pb2.SegmentRun.Name(s2.run)
+                differences.append(f"{prefix}segment {name} run changed: {r1} -> {r2}")
+            elif str(s1) != str(s2):
+                differences.append(f"{prefix}segment {name} runs differently")
+    for prog_name in progs1:
+        if prog_name not in progs2:
+            differences.append(f"program {prog_name} removed")
 
     if not differences:
         return False, []

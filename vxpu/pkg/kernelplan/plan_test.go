@@ -52,8 +52,11 @@ func TestEmitGolden(t *testing.T) {
 	if err := proto.Unmarshal(binData, &parsedBin); err != nil {
 		t.Fatalf("Unmarshal failed: %v", err)
 	}
-	if len(parsedBin.Sites) != len(plan.Sites) {
-		t.Errorf("len(parsedBin.Sites) = %d, want %d", len(parsedBin.Sites), len(plan.Sites))
+	if len(parsedBin.Programs) != len(plan.Programs) {
+		t.Fatalf("len(parsedBin.Programs) = %d, want %d", len(parsedBin.Programs), len(plan.Programs))
+	}
+	if len(PrimaryProgram(&parsedBin).Sites) != len(PrimaryProgram(plan).Sites) {
+		t.Errorf("len(parsedBin sites) = %d, want %d", len(PrimaryProgram(&parsedBin).Sites), len(PrimaryProgram(plan).Sites))
 	}
 
 	data, err := MarshalAsJSON(plan)
@@ -86,8 +89,9 @@ func TestLinearGEMVFiltering(t *testing.T) {
 		t.Fatalf("Emit failed: %v", err)
 	}
 
+	prog := PrimaryProgram(plan)
 	var gemvSites []string
-	for _, s := range plan.Sites {
+	for _, s := range prog.Sites {
 		if s.Kind == planpb.SiteKind_SITE_KIND_DENSE_GEMV {
 			gemvSites = append(gemvSites, s.Id)
 		}
@@ -111,7 +115,7 @@ func TestLinearGEMVFiltering(t *testing.T) {
 		t.Errorf("gemvSites = %v, want %v", gemvSites, wantGEMV)
 	}
 
-	for _, s := range plan.Sites {
+	for _, s := range prog.Sites {
 		if s.Id == "model.embed.weight" || s.Id == "model.layers.0.attn.wo_a.scale" || s.Id == "model.layers.0.hc_attn_scale" {
 			t.Errorf("non-linear or scale tensor %q should not be emitted as a site", s.Id)
 		}
@@ -151,7 +155,7 @@ func TestStackedMoEExpertSites(t *testing.T) {
 		}
 
 		var expertSites []*planpb.PlanSite
-		for _, s := range plan.Sites {
+		for _, s := range PrimaryProgram(plan).Sites {
 			if s.Kind == planpb.SiteKind_SITE_KIND_EXPERT_OP {
 				expertSites = append(expertSites, s)
 			}
@@ -176,7 +180,7 @@ func TestUnknownVersionRefused(t *testing.T) {
 		"format": "vxpu-plan/unknown",
 		"artifact_md5": "abc123",
 		"tree_commit": "commit456",
-		"sites": []
+		"programs": []
 	}`)
 	invFile := filepath.Join(tmpDir, "invalid.json")
 	if err := os.WriteFile(invFile, invalidJSON, 0644); err != nil {
@@ -190,7 +194,7 @@ func TestUnknownVersionRefused(t *testing.T) {
 		"unknown_field": "foo",
 		"artifact_md5": "abc123",
 		"tree_commit": "commit456",
-		"sites": []
+		"programs": []
 	}`)
 	unvFile := filepath.Join(tmpDir, "unversioned.json")
 	if err := os.WriteFile(unvFile, unversionedJSON, 0644); err != nil {
@@ -288,13 +292,18 @@ func TestRunRecordHasPlanStructureAndMeasurements(t *testing.T) {
 	if parsedRec.GetTreeCommit() != "commit456" {
 		t.Errorf("tree_commit = %q, want commit456", parsedRec.GetTreeCommit())
 	}
-	if len(parsedRec.Sites) != 2 {
-		t.Fatalf("sites length = %d, want 2", len(parsedRec.Sites))
+	parsedProg := PrimaryProgram(&parsedRec)
+	if parsedProg == nil {
+		t.Fatal("parsedRec has no primary program")
+	}
+	if len(parsedProg.Sites) != 2 {
+		t.Fatalf("sites length = %d, want 2", len(parsedProg.Sites))
 	}
 
 	// For each call site of the plan: what was chosen and what was measured,
 	// in one place, with no join by name.
-	site0 := rec.Sites[0]
+	recProg := PrimaryProgram(&rec)
+	site0 := recProg.Sites[0]
 	if site0.Id != "layers.0.experts" {
 		t.Errorf("site0.Id = %q, want layers.0.experts", site0.Id)
 	}
@@ -311,7 +320,7 @@ func TestRunRecordHasPlanStructureAndMeasurements(t *testing.T) {
 		t.Errorf("*site0.Stats.MeasuredUs = %f, want 42.5", *site0.Stats.MeasuredUs)
 	}
 
-	site1 := rec.Sites[1]
+	site1 := recProg.Sites[1]
 	if site1.Id != "model.layers.0.attn.wo_a.weight" {
 		t.Errorf("site1.Id = %q, want model.layers.0.attn.wo_a.weight", site1.Id)
 	}
@@ -361,8 +370,8 @@ func TestRunRecordHasPlanStructureAndMeasurements(t *testing.T) {
 	if err := proto.Unmarshal(marshaled, &reparsed); err != nil {
 		t.Fatalf("proto.Unmarshal failed: %v", err)
 	}
-	if reparsed.Sites[0].GetStats().GetMeasuredUs() != 42.5 {
-		t.Errorf("reparsed site0 measured_us = %f, want 42.5", reparsed.Sites[0].GetStats().GetMeasuredUs())
+	if PrimaryProgram(&reparsed).Sites[0].GetStats().GetMeasuredUs() != 42.5 {
+		t.Errorf("reparsed site0 measured_us = %f, want 42.5", PrimaryProgram(&reparsed).Sites[0].GetStats().GetMeasuredUs())
 	}
 }
 
@@ -379,9 +388,11 @@ func TestPlanWithoutRunHasNoMeasurements(t *testing.T) {
 	}
 
 	// Every site's Stats must be nil (not measured != 0)
-	for _, site := range plan.Sites {
-		if site.Stats != nil {
-			t.Errorf("site %q has Stats = %v, want nil", site.Id, site.Stats)
+	for _, prog := range plan.Programs {
+		for _, site := range prog.Sites {
+			if site.Stats != nil {
+				t.Errorf("site %q has Stats = %v, want nil", site.Id, site.Stats)
+			}
 		}
 	}
 }
@@ -936,7 +947,12 @@ func TestTinyDeepSeekPlanSitesGolden(t *testing.T) {
 	plan := &planpb.PlanFile{
 		ArtifactMd5: "cc56a287aa327e84649b8737b964449e",
 		TreeCommit:  testTreeCommit,
-		Sites:       sites,
+		Programs: []*planpb.Program{{
+			Name:        ProgramNameDecode,
+			Graph:       "decode.pt2",
+			ArtifactMd5: "cc56a287aa327e84649b8737b964449e",
+			Sites:       sites,
+		}},
 	}
 
 	binData, err := Marshal(plan)
@@ -947,8 +963,8 @@ func TestTinyDeepSeekPlanSitesGolden(t *testing.T) {
 	if err := proto.Unmarshal(binData, &parsedBin); err != nil {
 		t.Fatalf("proto.Unmarshal failed: %v", err)
 	}
-	if len(parsedBin.Sites) != len(plan.Sites) {
-		t.Errorf("len(parsedBin.Sites) = %d, want %d", len(parsedBin.Sites), len(plan.Sites))
+	if len(PrimaryProgram(&parsedBin).Sites) != len(PrimaryProgram(plan).Sites) {
+		t.Errorf("len(parsedBin sites) = %d, want %d", len(PrimaryProgram(&parsedBin).Sites), len(PrimaryProgram(plan).Sites))
 	}
 
 	goldenPath := filepath.Join(fixtureDir, "golden_call_sites_plan.json")
@@ -956,18 +972,19 @@ func TestTinyDeepSeekPlanSitesGolden(t *testing.T) {
 	if err := ReadJSON(goldenPath, &goldenPlan); err != nil {
 		t.Fatalf("ReadJSON golden failed: %v", err)
 	}
-	if len(sites) != len(goldenPlan.Sites) {
-		t.Fatalf("sites count = %d, golden sites count = %d", len(sites), len(goldenPlan.Sites))
+	goldenSites := PrimaryProgram(&goldenPlan).Sites
+	if len(sites) != len(goldenSites) {
+		t.Fatalf("sites count = %d, golden sites count = %d", len(sites), len(goldenSites))
 	}
 	for i, s := range sites {
-		if s.Id != goldenPlan.Sites[i].Id {
-			t.Errorf("site[%d] id = %q, want %q", i, s.Id, goldenPlan.Sites[i].Id)
+		if s.Id != goldenSites[i].Id {
+			t.Errorf("site[%d] id = %q, want %q", i, s.Id, goldenSites[i].Id)
 		}
-		if s.Body != goldenPlan.Sites[i].Body {
-			t.Errorf("site[%d] %q body = %q, want %q", i, s.Id, s.Body, goldenPlan.Sites[i].Body)
+		if s.Body != goldenSites[i].Body {
+			t.Errorf("site[%d] %q body = %q, want %q", i, s.Id, s.Body, goldenSites[i].Body)
 		}
-		if s.Kind != goldenPlan.Sites[i].Kind {
-			t.Errorf("site[%d] %q kind = %v, want %v", i, s.Id, s.Kind, goldenPlan.Sites[i].Kind)
+		if s.Kind != goldenSites[i].Kind {
+			t.Errorf("site[%d] %q kind = %v, want %v", i, s.Id, s.Kind, goldenSites[i].Kind)
 		}
 	}
 
@@ -988,7 +1005,12 @@ func TestTinyDeepSeekPlanSitesGolden(t *testing.T) {
 	missingInPlan := &planpb.PlanFile{
 		ArtifactMd5: plan.ArtifactMd5,
 		TreeCommit:  plan.TreeCommit,
-		Sites:       sites[1:],
+		Programs: []*planpb.Program{{
+			Name:        ProgramNameDecode,
+			Graph:       "decode.pt2",
+			ArtifactMd5: plan.ArtifactMd5,
+			Sites:       sites[1:],
+		}},
 	}
 	if err := JoinPlan(segments, missingInPlan); err == nil || !strings.Contains(err.Error(), callSites[0].Node) {
 		t.Errorf("JoinPlan with missing site in plan error = %v, want substring %q", err, callSites[0].Node)
@@ -997,7 +1019,12 @@ func TestTinyDeepSeekPlanSitesGolden(t *testing.T) {
 	missingInGraph := &planpb.PlanFile{
 		ArtifactMd5: plan.ArtifactMd5,
 		TreeCommit:  plan.TreeCommit,
-		Sites:       append(slices.Clone(sites), &planpb.PlanSite{Id: "extra_site", Body: "ref"}),
+		Programs: []*planpb.Program{{
+			Name:        ProgramNameDecode,
+			Graph:       "decode.pt2",
+			ArtifactMd5: plan.ArtifactMd5,
+			Sites:       append(slices.Clone(sites), &planpb.PlanSite{Id: "extra_site", Body: "ref"}),
+		}},
 	}
 	if err := JoinPlan(segments, missingInGraph); err == nil || !strings.Contains(err.Error(), "extra_site") {
 		t.Errorf("JoinPlan with extra site in plan error = %v, want substring %q", err, "extra_site")
@@ -1066,18 +1093,19 @@ func TestTinyDeepSeekPlanSitesGPU(t *testing.T) {
 	if err := ReadJSON(gpuGoldenPath, &gpuGolden); err != nil {
 		t.Fatalf("ReadJSON golden_call_sites_plan_gpu.json: %v", err)
 	}
-	if len(sites) != len(gpuGolden.Sites) {
-		t.Fatalf("len(sites) = %d, want %d", len(sites), len(gpuGolden.Sites))
+	gpuGoldenSites := PrimaryProgram(&gpuGolden).Sites
+	if len(sites) != len(gpuGoldenSites) {
+		t.Fatalf("len(sites) = %d, want %d", len(sites), len(gpuGoldenSites))
 	}
 	for i, s := range sites {
-		if s.Id != gpuGolden.Sites[i].Id {
-			t.Errorf("site[%d] id = %q, want %q", i, s.Id, gpuGolden.Sites[i].Id)
+		if s.Id != gpuGoldenSites[i].Id {
+			t.Errorf("site[%d] id = %q, want %q", i, s.Id, gpuGoldenSites[i].Id)
 		}
-		if s.Body != gpuGolden.Sites[i].Body {
-			t.Errorf("site[%d] %q body = %q, want golden body %q", i, s.Id, s.Body, gpuGolden.Sites[i].Body)
+		if s.Body != gpuGoldenSites[i].Body {
+			t.Errorf("site[%d] %q body = %q, want golden body %q", i, s.Id, s.Body, gpuGoldenSites[i].Body)
 		}
-		if s.Kind != gpuGolden.Sites[i].Kind {
-			t.Errorf("site[%d] %q kind = %v, want golden kind %v", i, s.Id, s.Kind, gpuGolden.Sites[i].Kind)
+		if s.Kind != gpuGoldenSites[i].Kind {
+			t.Errorf("site[%d] %q kind = %v, want golden kind %v", i, s.Id, s.Kind, gpuGoldenSites[i].Kind)
 		}
 	}
 
@@ -1206,19 +1234,24 @@ func TestPlanHash_ComputesDeterministicIdentity(t *testing.T) {
 	plan := &planpb.PlanFile{
 		ArtifactMd5: "0123456789abcdef0123456789abcdef",
 		TreeCommit:  "commit123",
-		Sites: []*planpb.PlanSite{
-			{
-				Id:        "model.layers.0.attn.wq.weight",
-				Kind:      planpb.SiteKind_SITE_KIND_DENSE_GEMV,
-				Shape:     []int32{128, 256},
-				RowCounts: []int32{1, 8},
-				Strategy:  "gpu-fp8-gemv",
-				Body:      "gemv_body",
+		Programs: []*planpb.Program{{
+			Name:        ProgramNameDecode,
+			Graph:       "decode.pt2",
+			ArtifactMd5: "0123456789abcdef0123456789abcdef",
+			Sites: []*planpb.PlanSite{
+				{
+					Id:        "model.layers.0.attn.wq.weight",
+					Kind:      planpb.SiteKind_SITE_KIND_DENSE_GEMV,
+					Shape:     []int32{128, 256},
+					RowCounts: []int32{1, 8},
+					Strategy:  "gpu-fp8-gemv",
+					Body:      "gemv_body",
+				},
 			},
-		},
-		Knobs: &planpb.Knobs{
-			GEMV_ROWS_MAX: proto.Int32(32),
-		},
+			Knobs: &planpb.Knobs{
+				GEMV_ROWS_MAX: proto.Int32(32),
+			},
+		}},
 	}
 
 	h1, err := PlanHash(plan)
@@ -1243,7 +1276,7 @@ func TestPlanHash_ComputesDeterministicIdentity(t *testing.T) {
 		MedianStepMs:       proto.Float64(12.5),
 		TokensAStreamAStep: proto.Float64(2.0),
 	}
-	withStats.Sites[0].Stats = &planpb.SiteExecutionStats{
+	withStats.Programs[0].Sites[0].Stats = &planpb.SiteExecutionStats{
 		MeasuredUs: proto.Float64(42.5),
 	}
 	hWithStats, err := PlanHash(withStats)
@@ -1278,7 +1311,7 @@ func TestPlanHash_ComputesDeterministicIdentity(t *testing.T) {
 
 	// Changing knobs must produce a different hash.
 	diffKnobs := proto.Clone(plan).(*planpb.PlanFile)
-	diffKnobs.Knobs.GEMV_ROWS_MAX = proto.Int32(64)
+	diffKnobs.Programs[0].Knobs.GEMV_ROWS_MAX = proto.Int32(64)
 	hDiffKnobs, err := PlanHash(diffKnobs)
 	if err != nil {
 		t.Fatalf("PlanHash with different knobs: %v", err)
@@ -1289,7 +1322,7 @@ func TestPlanHash_ComputesDeterministicIdentity(t *testing.T) {
 
 	// Changing sites must produce a different hash.
 	diffSites := proto.Clone(plan).(*planpb.PlanFile)
-	diffSites.Sites[0].Strategy = "reference"
+	diffSites.Programs[0].Sites[0].Strategy = "reference"
 	hDiffSites, err := PlanHash(diffSites)
 	if err != nil {
 		t.Fatalf("PlanHash with different sites: %v", err)
@@ -1301,7 +1334,7 @@ func TestPlanHash_ComputesDeterministicIdentity(t *testing.T) {
 	// Changing a segment's package key must change the plan's identity, while
 	// changing only segment measurements must not.
 	withPkg := proto.Clone(plan).(*planpb.PlanFile)
-	withPkg.Segments = []*planpb.Segment{
+	withPkg.Programs[0].Segments = []*planpb.Segment{
 		{
 			Name:       "submod_0",
 			Run:        planpb.SegmentRun_SEGMENT_RUN_PACKAGE,
@@ -1317,9 +1350,9 @@ func TestPlanHash_ComputesDeterministicIdentity(t *testing.T) {
 	}
 
 	withPkgMeasured := proto.Clone(withPkg).(*planpb.PlanFile)
-	withPkgMeasured.Segments[0].TotalMeasuredTimeUs = proto.Float64(123.4)
-	withPkgMeasured.Sites[0].Measured = true
-	withPkgMeasured.Sites[0].ExecutedBodies = []*planpb.ExecutedBody{{Body: "cpu-fused", RowCounts: []int32{1}}}
+	withPkgMeasured.Programs[0].Segments[0].TotalMeasuredTimeUs = proto.Float64(123.4)
+	withPkgMeasured.Programs[0].Sites[0].Measured = true
+	withPkgMeasured.Programs[0].Sites[0].ExecutedBodies = []*planpb.ExecutedBody{{Body: "cpu-fused", RowCounts: []int32{1}}}
 	hPkgMeasured, err := PlanHash(withPkgMeasured)
 	if err != nil {
 		t.Fatalf("PlanHash with segment measurement: %v", err)
@@ -1329,7 +1362,7 @@ func TestPlanHash_ComputesDeterministicIdentity(t *testing.T) {
 	}
 
 	withDiffPkg := proto.Clone(withPkg).(*planpb.PlanFile)
-	withDiffPkg.Segments[0].PackageKey = "ffeeddccbbaa99887766554433221100"
+	withDiffPkg.Programs[0].Segments[0].PackageKey = "ffeeddccbbaa99887766554433221100"
 	hPkg2, err := PlanHash(withDiffPkg)
 	if err != nil {
 		t.Fatalf("PlanHash with different package key: %v", err)
@@ -1341,9 +1374,12 @@ func TestPlanHash_ComputesDeterministicIdentity(t *testing.T) {
 	// Setting Speculation must alter PlanHash, and different depths must hash differently.
 	withSpec2 := proto.Clone(plan).(*planpb.PlanFile)
 	withSpec2.Speculation = &planpb.SpeculationPlan{
-		Policy: planpb.SpeculationPolicy_SPECULATION_POLICY_FIXED,
-		Depth:  2,
+		Policy:        planpb.SpeculationPolicy_SPECULATION_POLICY_FIXED,
+		Depth:         2,
+		VerifyProgram: ProgramNameVerify,
 	}
+	withSpec2.Programs[0].Name = ProgramNameVerify
+	withSpec2.Programs[0].Graph = "verify.pt2"
 	hSpec2, err := PlanHash(withSpec2)
 	if err != nil {
 		t.Fatalf("PlanHash with speculation depth=2: %v", err)
@@ -1363,23 +1399,28 @@ func TestPlanHash_ComputesDeterministicIdentity(t *testing.T) {
 	}
 
 	withDraftA := proto.Clone(withSpec3).(*planpb.PlanFile)
-	withDraftA.Speculation.DraftArtifact = "/artifacts/qwen3-0.6b"
+	withDraftA.Speculation.DraftProgram = ProgramNameDraft
+	withDraftA.Programs = append(withDraftA.Programs, &planpb.Program{
+		Name:     ProgramNameDraft,
+		Graph:    "decode.pt2",
+		Artifact: "/artifacts/qwen3-0.6b",
+	})
 	hDraftA, err := PlanHash(withDraftA)
 	if err != nil {
-		t.Fatalf("PlanHash with draft_artifact A: %v", err)
+		t.Fatalf("PlanHash with draft artifact A: %v", err)
 	}
 	if hDraftA == hSpec3 {
-		t.Errorf("adding draft_artifact produced the same hash: %s", hDraftA)
+		t.Errorf("adding draft program produced the same hash: %s", hDraftA)
 	}
 
 	withDraftB := proto.Clone(withDraftA).(*planpb.PlanFile)
-	withDraftB.Speculation.DraftArtifact = "/artifacts/qwen3-1.7b"
+	withDraftB.Programs[1].Artifact = "/artifacts/qwen3-1.7b"
 	hDraftB, err := PlanHash(withDraftB)
 	if err != nil {
-		t.Fatalf("PlanHash with draft_artifact B: %v", err)
+		t.Fatalf("PlanHash with draft artifact B: %v", err)
 	}
 	if hDraftB == hDraftA {
-		t.Errorf("different draft_artifact values produced the same hash: %s", hDraftB)
+		t.Errorf("different draft program artifacts produced the same hash: %s", hDraftB)
 	}
 }
 
@@ -1641,13 +1682,18 @@ func TestAttachPlan_BodyAndBodyReason(t *testing.T) {
 	plan := &planpb.PlanFile{
 		ArtifactMd5: md5Hash,
 		TreeCommit:  "commit1",
-		Sites: []*planpb.PlanSite{
-			{
-				Id:         "node1",
-				Body:       "alt_body",
-				BodyReason: &reason,
+		Programs: []*planpb.Program{{
+			Name:        ProgramNameDecode,
+			Graph:       "decode.pt2",
+			ArtifactMd5: md5Hash,
+			Sites: []*planpb.PlanSite{
+				{
+					Id:         "node1",
+					Body:       "alt_body",
+					BodyReason: &reason,
+				},
 			},
-		},
+		}},
 	}
 
 	if err := AttachPlan(tree, tmpDir, plan, nil); err != nil {
@@ -1792,15 +1838,19 @@ func TestPlanArtifact_Int4LinearAndMoeSelectsGpuTriton(t *testing.T) {
 	if plan.Goal != planpb.PlanGoal_PLAN_GOAL_SPEED {
 		t.Errorf("plan.Goal = %v, want PLAN_GOAL_SPEED", plan.Goal)
 	}
-	if len(plan.Segments) != 1 || plan.Segments[0].Run != planpb.SegmentRun_SEGMENT_RUN_CAPTURED {
-		t.Fatalf("plan.Segments = %v, want 1 SEGMENT_RUN_CAPTURED segment", plan.Segments)
+	prog := PrimaryProgram(plan)
+	if prog == nil {
+		t.Fatal("plan has no primary program")
 	}
-	if plan.Segments[0].PackageKey == "" {
+	if len(prog.Segments) != 1 || prog.Segments[0].Run != planpb.SegmentRun_SEGMENT_RUN_CAPTURED {
+		t.Fatalf("prog.Segments = %v, want 1 SEGMENT_RUN_CAPTURED segment", prog.Segments)
+	}
+	if prog.Segments[0].PackageKey == "" {
 		t.Error("expected non-empty PackageKey on captured segment")
 	}
 
-	byID := make(map[string]*planpb.PlanSite, len(plan.Sites))
-	for _, s := range plan.Sites {
+	byID := make(map[string]*planpb.PlanSite, len(prog.Sites))
+	for _, s := range prog.Sites {
 		byID[s.Id] = s
 	}
 	for _, id := range []string{"int4_linear", "moe_topk_softmax", "int4_moe", "int4_moe_swiglu", "gqa_attention"} {
@@ -1826,7 +1876,7 @@ func TestPlanArtifact_Int4LinearAndMoeSelectsGpuTriton(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PlanArtifact rows=16 failed: %v", err)
 	}
-	for _, s := range prefillPlan.Sites {
+	for _, s := range PrimaryProgram(prefillPlan).Sites {
 		if (s.Id == "int4_linear" || s.Id == "moe_topk_softmax" || s.Id == "int4_moe" || s.Id == "int4_moe_swiglu" || s.Id == "gqa_attention") && s.Body != "reference" {
 			t.Errorf("rows=16 site %q body = %q, want reference", s.Id, s.Body)
 		}

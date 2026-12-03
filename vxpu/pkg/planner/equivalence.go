@@ -246,11 +246,15 @@ func buildSinglePlan(
 	return pf, nil
 }
 
-// KernelTableFromPlan derives a KernelTable from a PlanFile's chosen site bodies and knobs.
+// KernelTableFromPlan derives a KernelTable from a PlanFile's primary program's chosen site bodies and knobs.
 // When every call site of an operator uses the same body, it emits one operator-wide entry so
 // both eager and lowered dispatch honor the choice.
 func KernelTableFromPlan(plan *planpb.PlanFile) (*planpb.KernelTable, error) {
 	if plan == nil {
+		return nil, nil
+	}
+	prog := kernelplan.PrimaryProgram(plan)
+	if prog == nil {
 		return nil, nil
 	}
 	byOp := collectOpSiteChoices(plan)
@@ -268,21 +272,25 @@ func KernelTableFromPlan(plan *planpb.PlanFile) (*planpb.KernelTable, error) {
 		}
 		entries = append(entries, opEntries...)
 	}
-	if len(entries) == 0 && plan.Knobs == nil {
+	if len(entries) == 0 && prog.Knobs == nil {
 		return nil, nil
 	}
-	return &planpb.KernelTable{Sites: entries, Knobs: plan.Knobs}, nil
+	return &planpb.KernelTable{Sites: entries, Knobs: prog.Knobs}, nil
 }
 
 func collectOpSiteChoices(plan *planpb.PlanFile) map[string][]opSiteChoice {
-	siteBody := make(map[string]string, len(plan.Sites))
-	for _, s := range plan.Sites {
+	prog := kernelplan.PrimaryProgram(plan)
+	if prog == nil {
+		return nil
+	}
+	siteBody := make(map[string]string, len(prog.Sites))
+	for _, s := range prog.Sites {
 		if s != nil && s.Id != "" && s.Body != "" {
 			siteBody[s.Id] = s.Body
 		}
 	}
 	byOp := make(map[string][]opSiteChoice)
-	for _, seg := range plan.Segments {
+	for _, seg := range prog.Segments {
 		if seg == nil {
 			continue
 		}
@@ -795,12 +803,14 @@ func buildLoadSwitches(plan *planpb.PlanFile, extra map[string]string) (map[stri
 }
 
 func forcePlainTorchSegments(plan *planpb.PlanFile) error {
-	for _, seg := range plan.Segments {
-		if seg == nil {
-			continue
+	for _, prog := range plan.GetPrograms() {
+		for _, seg := range prog.GetSegments() {
+			if seg == nil {
+				continue
+			}
+			seg.Run = planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH
+			seg.PackageKey = ""
 		}
-		seg.Run = planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH
-		seg.PackageKey = ""
 	}
 	plan.PlanHash = ""
 	return kernelplan.EnsurePlanIdentity(plan)

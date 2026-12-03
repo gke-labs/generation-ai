@@ -56,8 +56,10 @@ def _emit_and_compile_gpu_plan(artifact: str, aoti_dir: str, td: str) -> plan_pb
     if shared:
         os.makedirs(shared, exist_ok=True)
 
+    prog = physplan.select_program(pf)
+    assert prog is not None
     missing: list[plan_pb2.Package] = []
-    for seg in pf.segments:
+    for seg in prog.segments:
         if not seg.package_key:
             continue
         dst = os.path.join(aoti_dir, f"{seg.package_key}.pt2")

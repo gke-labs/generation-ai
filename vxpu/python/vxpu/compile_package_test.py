@@ -186,7 +186,9 @@ class CompilePackageTest(unittest.TestCase):
             cache_dir = os.path.join(td, "packages")
 
             pf = physplan.read_plan_file(self._plan_file)
-            packaged_segs = [s for s in pf.segments if s.package_key]
+            prog = physplan.select_program(pf)
+            assert prog is not None
+            packaged_segs = [s for s in prog.segments if s.package_key]
             self.assertEqual(len(packaged_segs), 6)
             pkgs = [plan_pb2.Package(name=s.name, key=s.package_key) for s in packaged_segs]
             planner_map = {s.name: s.package_key for s in packaged_segs}
@@ -281,9 +283,12 @@ class CompilePackageTest(unittest.TestCase):
 
             pass_pf = _emit_plan(artifact, os.path.join(td, "pass.pb"), machine=machine, goal="pass-through")
             speed_pf = _emit_plan(artifact, os.path.join(td, "speed.pb"), machine=machine, goal="speed")
-            self.assertGreater(len(pass_pf.segments), 0)
-            self.assertTrue(all(s.run == plan_pb2.SEGMENT_RUN_PLAIN_TORCH for s in pass_pf.segments))
-            packaged_segs = [s for s in speed_pf.segments if s.package_key]
+            pass_prog = physplan.select_program(pass_pf)
+            speed_prog = physplan.select_program(speed_pf)
+            assert pass_prog is not None and speed_prog is not None
+            self.assertGreater(len(pass_prog.segments), 0)
+            self.assertTrue(all(s.run == plan_pb2.SEGMENT_RUN_PLAIN_TORCH for s in pass_prog.segments))
+            packaged_segs = [s for s in speed_prog.segments if s.package_key]
             self.assertGreater(len(packaged_segs), 0)
 
             cache_dir = os.path.join(td, "packages")
@@ -295,7 +300,7 @@ class CompilePackageTest(unittest.TestCase):
                      mock.patch.object(torch, "compile", side_effect=AssertionError("must not torch.compile")):
                     pass_eng = Engine(artifact, device=device, plan=pass_pf)
             pass_split = getattr(pass_eng._decode_split, "split", pass_eng._decode_split)
-            for s in pass_pf.segments:
+            for s in pass_prog.segments:
                 self.assertNotIsInstance(getattr(pass_split, s.name), aoti.Segment)
 
             params = SamplingParams(do_sample=False)
@@ -338,7 +343,9 @@ class CompilePackageTest(unittest.TestCase):
             # 3. On CPU, a GPU-emitted captured plan is refused with ValueError / INVALID_ARGUMENT.
             if device == "cpu":
                 gpu_pf = _emit_plan(artifact, os.path.join(td, "gpu.pb"), machine="g2-standard-48", goal="speed")
-                self.assertTrue(any(s.run == plan_pb2.SEGMENT_RUN_CAPTURED for s in gpu_pf.segments))
+                gpu_prog = physplan.select_program(gpu_pf)
+                assert gpu_prog is not None
+                self.assertTrue(any(s.run == plan_pb2.SEGMENT_RUN_CAPTURED for s in gpu_prog.segments))
                 with mock.patch.dict(os.environ, {"VXPU_AOTI_CACHE_DIR": cache_dir}):
                     with self.assertRaises(ValueError) as ctx:
                         Engine(artifact, device="cpu", plan=gpu_pf)
@@ -401,28 +408,58 @@ class CompilePackageTest(unittest.TestCase):
         """check_plan refuses JIT, unspecified, invalid keys, and missing staged packages."""
         with tempfile.TemporaryDirectory() as td:
             jit_pf = plan_pb2.PlanFile(
-                segments=[plan_pb2.Segment(name="submod_0", run=plan_pb2.SEGMENT_RUN_JIT)]
+                programs=[
+                    plan_pb2.Program(
+                        name="decode",
+                        graph="decode.pt2",
+                        segments=[plan_pb2.Segment(name="submod_0", run=plan_pb2.SEGMENT_RUN_JIT)],
+                    )
+                ]
             )
             with self.assertRaises(ValueError) as ctx:
                 segments.check_plan(jit_pf, "cpu", td)
             self.assertIn("SEGMENT_RUN_JIT", str(ctx.exception))
 
             unspec_pf = plan_pb2.PlanFile(
-                segments=[plan_pb2.Segment(name="submod_0", run=plan_pb2.SEGMENT_RUN_UNSPECIFIED)]
+                programs=[
+                    plan_pb2.Program(
+                        name="decode",
+                        graph="decode.pt2",
+                        segments=[plan_pb2.Segment(name="submod_0", run=plan_pb2.SEGMENT_RUN_UNSPECIFIED)],
+                    )
+                ]
             )
             with self.assertRaises(ValueError) as ctx:
                 segments.check_plan(unspec_pf, "cpu", td)
             self.assertIn("SEGMENT_RUN_UNSPECIFIED", str(ctx.exception))
 
             missing_key_pf = plan_pb2.PlanFile(
-                segments=[plan_pb2.Segment(name="submod_0", run=plan_pb2.SEGMENT_RUN_PACKAGE)]
+                programs=[
+                    plan_pb2.Program(
+                        name="decode",
+                        graph="decode.pt2",
+                        segments=[plan_pb2.Segment(name="submod_0", run=plan_pb2.SEGMENT_RUN_PACKAGE)],
+                    )
+                ]
             )
             with self.assertRaises(ValueError) as ctx:
                 segments.check_plan(missing_key_pf, "cpu", td)
             self.assertIn("package_key", str(ctx.exception))
 
             plain_with_key_pf = plan_pb2.PlanFile(
-                segments=[plan_pb2.Segment(name="submod_0", run=plan_pb2.SEGMENT_RUN_PLAIN_TORCH, package_key="k0")]
+                programs=[
+                    plan_pb2.Program(
+                        name="decode",
+                        graph="decode.pt2",
+                        segments=[
+                            plan_pb2.Segment(
+                                name="submod_0",
+                                run=plan_pb2.SEGMENT_RUN_PLAIN_TORCH,
+                                package_key="k0",
+                            )
+                        ],
+                    )
+                ]
             )
             with self.assertRaises(ValueError) as ctx:
                 segments.check_plan(plain_with_key_pf, "cpu", td)

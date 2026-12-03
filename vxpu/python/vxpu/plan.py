@@ -528,11 +528,11 @@ def _check_knob_types(knobs: Any) -> None:
                 raise ConfigError(f"VXPU_PLAN_TABLE: knob {name} must be an integer, got {value!r}")
 
 
-def _table_from_plan_file(plan_file: plan_pb2.PlanFile) -> dict[str, Any] | None:
-    """Builds a kernel table from non-host PlanFile site bodies for eager dispatch."""
-    site_bodies = {s.id: s.body for s in plan_file.sites if s.id and s.body}
+def _table_from_program(program: plan_pb2.Program) -> dict[str, Any] | None:
+    """Builds a kernel table from non-host Program site bodies for eager dispatch."""
+    site_bodies = {s.id: s.body for s in program.sites if s.id and s.body}
     by_op: dict[str, set[str]] = {}
-    for seg in plan_file.segments:
+    for seg in program.segments:
         if seg.host:
             continue
         for cs in seg.call_sites:
@@ -677,11 +677,11 @@ def effective_knobs() -> dict[str, int | bool | None]:
 MAX_SHAPES_RECORDED = 64
 
 
-def _plan_packages_dense_segments(plan_file: plan_pb2.PlanFile | None) -> bool:
-    """Return True when plan_file packages every dense (non-host) segment."""
-    if plan_file is None or not plan_file.segments:
+def _program_packages_dense_segments(program: plan_pb2.Program | None) -> bool:
+    """Return True when program packages every dense (non-host) segment."""
+    if program is None or not program.segments:
         return False
-    dense = [s for s in plan_file.segments if not s.host]
+    dense = [s for s in program.segments if not s.host]
     if not dense:
         return False
     return all(
@@ -695,6 +695,7 @@ class Plan:
 
     def __init__(self, device, external_dir=None, triton_available=None, given=None,
                  plan_file: plan_pb2.PlanFile | None = None,
+                 program: plan_pb2.Program | None = None,
                  apply_process_knobs: bool = True):
         """given: the switches the coordinator set ({VXPU_NAME: value}),
         read ahead of the environment."""
@@ -714,14 +715,18 @@ class Plan:
                     parsed = None
                 if not isinstance(parsed, dict):
                     raise ConfigError(f"the coordinator's {inline} must be a JSON object, not a path")
+        if program is None and plan_file is not None:
+            from . import physplan
+            program = physplan.select_program(plan_file)
         token = _given.set(given)
         try:
-            self._choose(device, external_dir, triton_available, plan_file,
+            self._choose(device, external_dir, triton_available, program,
                          apply_process_knobs=apply_process_knobs)
         finally:
             _given.reset(token)
 
-    def _choose(self, device, external_dir, triton_available, plan_file=None,
+    def _choose(self, device, external_dir, triton_available,
+                program: plan_pb2.Program | None = None,
                 apply_process_knobs: bool = True):
         self.device = str(device)
         self.device_type = self.device.split(":")[0]
@@ -786,7 +791,7 @@ class Plan:
         if self["step_graph_file"] and not on:
             raise ConfigError("VXPU_STEP_GRAPH_FILE requires VXPU_DATAFLOW=1")
         on, src = env_flag("VXPU_STEP_GRAPH", False)
-        if on and not (cuda and self["dataflow"] and _plan_packages_dense_segments(plan_file) and self["kernels"]):
+        if on and not (cuda and self["dataflow"] and _program_packages_dense_segments(program) and self["kernels"]):
             on, src = False, "requires CUDA, dataflow, packaged dense segments and the CPU kernels (the step host)"
         self._set("step_graph", on, src, (True, False),
                   "capture the whole decode step in one CUDA graph: the AOTInductor segments, and the host ops as "
@@ -807,8 +812,8 @@ class Plan:
         text, src = env_text("VXPU_PLAN_TABLE", None)
         if text:
             self.table = load_table(text)
-        elif plan_file is not None:
-            self.table = _table_from_plan_file(plan_file)
+        elif program is not None:
+            self.table = _table_from_program(program)
             if self.table is not None:
                 src = "plan_file"
         else:

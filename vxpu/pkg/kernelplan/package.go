@@ -254,13 +254,28 @@ func ValidateSegmentPackageKeys(segments []*planpb.Segment) error {
 // with an empty body string ("") at that call site's positional index. Until knobs are partitioned
 // by segment, a changed compiled-in knob renames every compiled package; outside knobs leave
 // all package names unchanged.
-func RequiredPackages(
-	plan *planpb.PlanFile,
+// ProgramPackageTag returns the PackageSpec.Program tag derived from a
+// program's exported graph filename. The default decode.pt2 graph maps to ""
+// so decode package keys keep their canonical representation, while verify.pt2
+// maps to "verify".
+func ProgramPackageTag(graph string) string {
+	g := strings.TrimSpace(graph)
+	if g == "" || g == "decode.pt2" || g == ProgramNameDecode {
+		return ""
+	}
+	return strings.TrimSuffix(g, ".pt2")
+}
+
+// RequiredPackagesForProgram lists the compiled packages prog requires for
+// machineKind across segments.
+func RequiredPackagesForProgram(
+	treeCommit string,
+	prog *planpb.Program,
 	segments []*planpb.Segment,
 	machineKind string,
 ) ([]*Package, error) {
-	if plan == nil {
-		return nil, errors.New("plan is required")
+	if prog == nil {
+		return nil, errors.New("program is required")
 	}
 	if machineKind == "" {
 		return nil, errors.New("machine kind is required")
@@ -269,8 +284,8 @@ func RequiredPackages(
 		return nil, nil
 	}
 
-	// Clone segments before JoinPlan so RequiredPackages never mutates
-	// caller-owned plan.Segments (which would alter PlanHash).
+	// Clone segments before JoinProgram so RequiredPackagesForProgram never
+	// mutates caller-owned prog.Segments (which would alter PlanHash).
 	segClones := make([]*planpb.Segment, len(segments))
 	for i, seg := range segments {
 		if seg != nil {
@@ -278,17 +293,14 @@ func RequiredPackages(
 		}
 	}
 
-	if err := JoinPlan(segClones, plan); err != nil {
+	if err := JoinProgram(segClones, prog); err != nil {
 		return nil, err
 	}
 	if err := ValidateSegmentPackageKeys(segClones); err != nil {
 		return nil, err
 	}
 
-	program := ""
-	if plan.GetSpeculation().GetPolicy() != planpb.SpeculationPolicy_SPECULATION_POLICY_UNSPECIFIED {
-		program = "verify"
-	}
+	programTag := ProgramPackageTag(prog.Graph)
 
 	var pkgs []*Package
 	for _, seg := range segClones {
@@ -312,12 +324,12 @@ func RequiredPackages(
 			bodies = append(bodies, cs.Body)
 		}
 		key, err := PackageKey(PackageSpec{
-			SoftwareVersion: plan.TreeCommit,
-			ArtifactMD5:     plan.ArtifactMd5,
+			SoftwareVersion: treeCommit,
+			ArtifactMD5:     prog.ArtifactMd5,
 			Segment:         seg.Name,
-			Program:         program,
+			Program:         programTag,
 			Bodies:          bodies,
-			Knobs:           plan.Knobs,
+			Knobs:           prog.Knobs,
 			MachineKind:     machineKind,
 		})
 		if err != nil {
@@ -334,17 +346,46 @@ func RequiredPackages(
 	return pkgs, nil
 }
 
-// CheckPackages reports which compiled packages plan requires for machineKind across segments,
-// and which of those are present in or missing from store, or known to fail.
-func CheckPackages(
-	ctx context.Context,
-	store PackageStore,
-	model string,
+// RequiredPackages lists the compiled packages plan's primary program requires
+// for machineKind across segments.
+func RequiredPackages(
 	plan *planpb.PlanFile,
 	segments []*planpb.Segment,
 	machineKind string,
+) ([]*Package, error) {
+	if plan == nil {
+		return nil, errors.New("plan is required")
+	}
+	if machineKind == "" {
+		return nil, errors.New("machine kind is required")
+	}
+	if len(segments) == 0 {
+		return nil, nil
+	}
+	prog := PrimaryProgram(plan)
+	if prog == nil {
+		prog = &planpb.Program{
+			ArtifactMd5: plan.ArtifactMd5,
+		}
+	} else if prog.ArtifactMd5 == "" {
+		prog = proto.Clone(prog).(*planpb.Program)
+		prog.ArtifactMd5 = plan.ArtifactMd5
+	}
+	return RequiredPackagesForProgram(plan.TreeCommit, prog, segments, machineKind)
+}
+
+// CheckPackagesForProgram reports which compiled packages prog requires for
+// machineKind across segments, and which are present, missing, or failed in store.
+func CheckPackagesForProgram(
+	ctx context.Context,
+	store PackageStore,
+	model string,
+	treeCommit string,
+	prog *planpb.Program,
+	segments []*planpb.Segment,
+	machineKind string,
 ) (*PackageReport, error) {
-	required, err := RequiredPackages(plan, segments, machineKind)
+	required, err := RequiredPackagesForProgram(treeCommit, prog, segments, machineKind)
 	if err != nil {
 		return nil, fmt.Errorf("computing required packages: %w", err)
 	}
@@ -387,4 +428,27 @@ func CheckPackages(
 		}
 	}
 	return report, nil
+}
+
+// CheckPackages reports which compiled packages plan's primary program requires
+// for machineKind across segments, and which are present, missing, or failed.
+func CheckPackages(
+	ctx context.Context,
+	store PackageStore,
+	model string,
+	plan *planpb.PlanFile,
+	segments []*planpb.Segment,
+	machineKind string,
+) (*PackageReport, error) {
+	if plan == nil {
+		return nil, errors.New("plan is required")
+	}
+	prog := PrimaryProgram(plan)
+	if prog == nil {
+		prog = &planpb.Program{ArtifactMd5: plan.ArtifactMd5}
+	} else if prog.ArtifactMd5 == "" {
+		prog = proto.Clone(prog).(*planpb.Program)
+		prog.ArtifactMd5 = plan.ArtifactMd5
+	}
+	return CheckPackagesForProgram(ctx, store, model, plan.TreeCommit, prog, segments, machineKind)
 }

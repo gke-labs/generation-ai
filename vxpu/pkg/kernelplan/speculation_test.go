@@ -383,6 +383,7 @@ export_artifact(bad_model, bad_art, max_cache_len=64)
 		name        string
 		verifyGraph []byte
 		spec        *planpb.SpeculationPlan
+		programs    []*planpb.Program
 		wantSubstr  string
 	}{
 		{
@@ -391,7 +392,12 @@ export_artifact(bad_model, bad_art, max_cache_len=64)
 			spec: &planpb.SpeculationPlan{
 				Policy:        planpb.SpeculationPolicy_SPECULATION_POLICY_FIXED,
 				Depth:         3,
-				DraftArtifact: badVocabDraftDir,
+				VerifyProgram: ProgramNameVerify,
+				DraftProgram:  ProgramNameDraft,
+			},
+			programs: []*planpb.Program{
+				{Name: ProgramNameVerify, Graph: "verify.pt2"},
+				{Name: ProgramNameDraft, Graph: "decode.pt2", Artifact: badVocabDraftDir},
 			},
 			wantSubstr: "vocab_size",
 		},
@@ -401,7 +407,12 @@ export_artifact(bad_model, bad_art, max_cache_len=64)
 			spec: &planpb.SpeculationPlan{
 				Policy:        planpb.SpeculationPolicy_SPECULATION_POLICY_FIXED,
 				Depth:         3,
-				DraftArtifact: draftArtDir,
+				VerifyProgram: ProgramNameVerify,
+				DraftProgram:  ProgramNameDraft,
+			},
+			programs: []*planpb.Program{
+				{Name: ProgramNameVerify, Graph: "verify.pt2"},
+				{Name: ProgramNameDraft, Graph: "decode.pt2", Artifact: draftArtDir},
 			},
 			wantSubstr: "verify.pt2",
 		},
@@ -411,7 +422,12 @@ export_artifact(bad_model, bad_art, max_cache_len=64)
 			spec: &planpb.SpeculationPlan{
 				Policy:        planpb.SpeculationPolicy_SPECULATION_POLICY_FIXED,
 				Depth:         4,
-				DraftArtifact: draftArtDir,
+				VerifyProgram: ProgramNameVerify,
+				DraftProgram:  ProgramNameDraft,
+			},
+			programs: []*planpb.Program{
+				{Name: ProgramNameVerify, Graph: "verify.pt2"},
+				{Name: ProgramNameDraft, Graph: "decode.pt2", Artifact: draftArtDir},
 			},
 			wantSubstr: "step_tokens",
 		},
@@ -421,6 +437,7 @@ export_artifact(bad_model, bad_art, max_cache_len=64)
 			badPlan := &planpb.PlanFile{
 				ArtifactMd5: art.md5,
 				Speculation: tc.spec,
+				Programs:    tc.programs,
 			}
 			_, err := execClient.LoadModel(ctx, &pb.LoadModelRequest{
 				ManifestJson: art.manifestJSON,
@@ -466,11 +483,15 @@ export_artifact(bad_model, bad_art, max_cache_len=64)
 	if err != nil {
 		t.Fatalf("PlanArtifact(spec): %v", err)
 	}
-	if specPlan.GetSpeculation().GetDepth() != 3 || specPlan.GetSpeculation().GetDraftArtifact() != draftArtDir {
-		t.Fatalf("planned speculation = %+v, want depth=3 draft_artifact=%q", specPlan.GetSpeculation(), draftArtDir)
+	if specPlan.GetSpeculation().GetDepth() != 3 ||
+		specPlan.GetSpeculation().GetVerifyProgram() != ProgramNameVerify ||
+		specPlan.GetSpeculation().GetDraftProgram() != ProgramNameDraft ||
+		ProgramByName(specPlan, ProgramNameDraft).GetArtifact() != draftArtDir {
+		t.Fatalf("planned speculation = %+v (draft=%+v), want depth=3 verify=%q draft=%q artifact=%q",
+			specPlan.GetSpeculation(), ProgramByName(specPlan, ProgramNameDraft), ProgramNameVerify, ProgramNameDraft, draftArtDir)
 	}
-	if len(specPlan.Segments) != 0 {
-		t.Fatalf("speculative plan must omit segments, got %d", len(specPlan.Segments))
+	if len(ProgramByName(specPlan, ProgramNameVerify).GetSegments()) != 0 {
+		t.Fatalf("speculative plan without verify graph must omit verify segments, got %d", len(ProgramByName(specPlan, ProgramNameVerify).GetSegments()))
 	}
 	if specPlan.GetPlanHash() == undraftedPlan.GetPlanHash() {
 		t.Fatalf("speculative plan_hash matched undrafted plan_hash: %s", specPlan.GetPlanHash())
@@ -506,8 +527,11 @@ export_artifact(bad_model, bad_art, max_cache_len=64)
 	if err != nil {
 		t.Fatalf("ReadPlan(spec): %v", err)
 	}
-	if specRec.GetSpeculation().GetDraftArtifact() != draftArtDir || specRec.GetSpeculation().GetDepth() != 3 {
-		t.Fatalf("run record speculation = %+v, want depth=3 draft_artifact=%q", specRec.GetSpeculation(), draftArtDir)
+	if specRec.GetSpeculation().GetDraftProgram() != ProgramNameDraft ||
+		ProgramByName(specRec, ProgramNameDraft).GetArtifact() != draftArtDir ||
+		specRec.GetSpeculation().GetDepth() != 3 {
+		t.Fatalf("run record speculation = %+v (draft=%+v), want depth=3 draft=%q artifact=%q",
+			specRec.GetSpeculation(), ProgramByName(specRec, ProgramNameDraft), ProgramNameDraft, draftArtDir)
 	}
 	specMetrics, err := VerifySpeculativeRun(baseTokensA, specTokensA, specRec)
 	if err != nil {

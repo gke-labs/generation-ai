@@ -372,7 +372,7 @@ func stripPlanReplacedSwitches(switches map[string]string, planFile *planpb.Plan
 	for _, k := range segmentRuntimeSwitches {
 		delete(out, k)
 	}
-	for _, site := range planFile.GetSites() {
+	for _, site := range kernelplan.PrimaryProgram(planFile).GetSites() {
 		if site.GetKind() != planpb.SiteKind_SITE_KIND_EXPERT_OP {
 			continue
 		}

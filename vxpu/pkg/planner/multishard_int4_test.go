@@ -523,9 +523,11 @@ func clonePlainTorchPlan(t *testing.T, src *planpb.PlanFile) *planpb.PlanFile {
 	t.Helper()
 	out := proto.Clone(src).(*planpb.PlanFile)
 	out.PlanHash = ""
-	for _, seg := range out.Segments {
-		seg.Run = planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH
-		seg.PackageKey = ""
+	for _, prog := range out.Programs {
+		for _, seg := range prog.Segments {
+			seg.Run = planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH
+			seg.PackageKey = ""
+		}
 	}
 	if err := kernelplan.EnsurePlanIdentity(out); err != nil {
 		t.Fatalf("EnsurePlanIdentity failed: %v", err)
@@ -535,14 +537,18 @@ func clonePlainTorchPlan(t *testing.T, src *planpb.PlanFile) *planpb.PlanFile {
 
 func assertSpeedPlanInt4Sites(t *testing.T, plan *planpb.PlanFile, device string) (int, int, int) {
 	t.Helper()
-	siteBody := make(map[string]string, len(plan.Sites))
-	for _, s := range plan.Sites {
+	prog := kernelplan.PrimaryProgram(plan)
+	if prog == nil {
+		t.Fatal("speed plan has no primary program")
+	}
+	siteBody := make(map[string]string, len(prog.Sites))
+	for _, s := range prog.Sites {
 		if s != nil {
 			siteBody[s.GetId()] = s.GetBody()
 		}
 	}
 	var linearSites, moeSites, routerSites, gqaSites int
-	for _, seg := range plan.Segments {
+	for _, seg := range prog.Segments {
 		for _, cs := range seg.GetCallSites() {
 			body := siteBody[cs.GetNode()]
 			switch cs.GetOp() {
@@ -627,7 +633,7 @@ func emitPlansForMultiShardCase(
 	}
 	linearSites, moeSites, routerSites := assertSpeedPlanInt4Sites(t, speedPlan, device)
 
-	pkgs, err := kernelplan.RequiredPackages(speedPlan, speedPlan.Segments, machineKind)
+	pkgs, err := kernelplan.RequiredPackages(speedPlan, kernelplan.PrimaryProgram(speedPlan).GetSegments(), machineKind)
 	if err != nil {
 		t.Fatalf("RequiredPackages failed: %v", err)
 	}

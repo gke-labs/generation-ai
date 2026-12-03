@@ -385,35 +385,41 @@ func TestAttachPlan_DifferingBodies(t *testing.T) {
 	})
 
 	plan := &planpb.PlanFile{
-		Sites: []*planpb.PlanSite{
-			{Id: "site1", Body: "reference"},
-			{Id: "site2", Body: "cpu-fused"},
-			{Id: "site3", Body: ""}, // default implementation
-		},
+		Programs: []*planpb.Program{{
+			Name: ProgramNameDecode,
+			Sites: []*planpb.PlanSite{
+				{Id: "site1", Body: "reference"},
+				{Id: "site2", Body: "cpu-fused"},
+				{Id: "site3", Body: ""}, // default implementation
+			},
+		}},
 	}
 
 	record := &planpb.PlanFile{
-		Sites: []*planpb.PlanSite{
-			{
-				Id: "site1",
-				ExecutedBodies: []*planpb.ExecutedBody{
-					{Body: "reference", RowCounts: []int32{1}},
+		Programs: []*planpb.Program{{
+			Name: ProgramNameDecode,
+			Sites: []*planpb.PlanSite{
+				{
+					Id: "site1",
+					ExecutedBodies: []*planpb.ExecutedBody{
+						{Body: "reference", RowCounts: []int32{1}},
+					},
+				},
+				{
+					Id: "site2",
+					ExecutedBodies: []*planpb.ExecutedBody{
+						{Body: "cpu-grouped", RowCounts: []int32{2}},
+						{Body: "cpu-fused", RowCounts: []int32{1}},
+					},
+				},
+				{
+					Id: "site3",
+					ExecutedBodies: []*planpb.ExecutedBody{
+						{Body: ""},
+					},
 				},
 			},
-			{
-				Id: "site2",
-				ExecutedBodies: []*planpb.ExecutedBody{
-					{Body: "cpu-grouped", RowCounts: []int32{2}},
-					{Body: "cpu-fused", RowCounts: []int32{1}},
-				},
-			},
-			{
-				Id: "site3",
-				ExecutedBodies: []*planpb.ExecutedBody{
-					{Body: ""},
-				},
-			},
-		},
+		}},
 	}
 
 	if err := AttachPlan(tree, "", plan, record); err != nil {
@@ -441,16 +447,22 @@ func TestAttachPlan_UnmatchedMeasurementsKept(t *testing.T) {
 	})
 
 	plan := &planpb.PlanFile{
-		Sites: []*planpb.PlanSite{
-			{Id: "site1", Body: "reference"},
-		},
+		Programs: []*planpb.Program{{
+			Name: ProgramNameDecode,
+			Sites: []*planpb.PlanSite{
+				{Id: "site1", Body: "reference"},
+			},
+		}},
 	}
 
 	record := &planpb.PlanFile{
-		Sites: []*planpb.PlanSite{
-			{Id: "site1", ExecutedBodies: []*planpb.ExecutedBody{{Body: "reference"}}},
-			{Id: "extra_record", ExecutedBodies: []*planpb.ExecutedBody{{Body: "reference"}}},
-		},
+		Programs: []*planpb.Program{{
+			Name: ProgramNameDecode,
+			Sites: []*planpb.PlanSite{
+				{Id: "site1", ExecutedBodies: []*planpb.ExecutedBody{{Body: "reference"}}},
+				{Id: "extra_record", ExecutedBodies: []*planpb.ExecutedBody{{Body: "reference"}}},
+			},
+		}},
 	}
 
 	if err := AttachPlan(tree, "", plan, record); err != nil {
@@ -477,17 +489,23 @@ func TestAttachPlan_PlanSiteAbsentFromRecordListed(t *testing.T) {
 	})
 
 	plan := &planpb.PlanFile{
-		Sites: []*planpb.PlanSite{
-			{Id: "site1", Body: "reference"},
-			{Id: "site2", Body: "reference"},
-		},
+		Programs: []*planpb.Program{{
+			Name: ProgramNameDecode,
+			Sites: []*planpb.PlanSite{
+				{Id: "site1", Body: "reference"},
+				{Id: "site2", Body: "reference"},
+			},
+		}},
 	}
 
 	record := &planpb.PlanFile{
-		Sites: []*planpb.PlanSite{
-			// site1 is absent from the record
-			{Id: "site2", ExecutedBodies: []*planpb.ExecutedBody{{Body: "reference"}}},
-		},
+		Programs: []*planpb.Program{{
+			Name: ProgramNameDecode,
+			Sites: []*planpb.PlanSite{
+				// site1 is absent from the record
+				{Id: "site2", ExecutedBodies: []*planpb.ExecutedBody{{Body: "reference"}}},
+			},
+		}},
 	}
 
 	if err := AttachPlan(tree, "", plan, record); err != nil {
@@ -515,43 +533,49 @@ func TestAttachPlan_ThreeStates(t *testing.T) {
 	})
 
 	plan := &planpb.PlanFile{
-		Sites: []*planpb.PlanSite{
-			{Id: "site_ran_match", Body: "reference"},
-			{Id: "site_ran_diff", Body: "reference"},
-			{Id: "site_did_not_run", Body: "reference"},
-			{Id: "site_not_measured", Body: "reference"},
-		},
+		Programs: []*planpb.Program{{
+			Name: ProgramNameDecode,
+			Sites: []*planpb.PlanSite{
+				{Id: "site_ran_match", Body: "reference"},
+				{Id: "site_ran_diff", Body: "reference"},
+				{Id: "site_did_not_run", Body: "reference"},
+				{Id: "site_not_measured", Body: "reference"},
+			},
+		}},
 	}
 
 	record := &planpb.PlanFile{
-		Sites: []*planpb.PlanSite{
-			// State 1a: Measured and executed, matches plan
-			{
-				Id: "site_ran_match",
-				ExecutedBodies: []*planpb.ExecutedBody{
-					{Body: "reference", RowCounts: []int32{1}},
+		Programs: []*planpb.Program{{
+			Name: ProgramNameDecode,
+			Sites: []*planpb.PlanSite{
+				// State 1a: Measured and executed, matches plan
+				{
+					Id: "site_ran_match",
+					ExecutedBodies: []*planpb.ExecutedBody{
+						{Body: "reference", RowCounts: []int32{1}},
+					},
+				},
+				// State 1b: Measured and executed, differs from plan
+				{
+					Id: "site_ran_diff",
+					ExecutedBodies: []*planpb.ExecutedBody{
+						{Body: "cpu-kernel", RowCounts: []int32{1}},
+					},
+				},
+				// State 2: Measured and did not run (measured is true, executed_bodies is empty)
+				{
+					Id:             "site_did_not_run",
+					Measured:       true,
+					ExecutedBodies: nil,
+				},
+				// State 3: Not measured (measured is false, executed_bodies is empty)
+				{
+					Id:             "site_not_measured",
+					Measured:       false,
+					ExecutedBodies: nil,
 				},
 			},
-			// State 1b: Measured and executed, differs from plan
-			{
-				Id: "site_ran_diff",
-				ExecutedBodies: []*planpb.ExecutedBody{
-					{Body: "cpu-kernel", RowCounts: []int32{1}},
-				},
-			},
-			// State 2: Measured and did not run (measured is true, executed_bodies is empty)
-			{
-				Id:             "site_did_not_run",
-				Measured:       true,
-				ExecutedBodies: nil,
-			},
-			// State 3: Not measured (measured is false, executed_bodies is empty)
-			{
-				Id:             "site_not_measured",
-				Measured:       false,
-				ExecutedBodies: nil,
-			},
-		},
+		}},
 	}
 
 	if err := AttachPlan(tree, "", plan, record); err != nil {
@@ -605,20 +629,26 @@ func TestAttachPlan_SilenceReadsAsNotMeasured(t *testing.T) {
 	})
 
 	plan := &planpb.PlanFile{
-		Sites: []*planpb.PlanSite{
-			{Id: "site1", Body: "reference"},
-			{Id: "site2", Body: "cpu-fused"},
-			{Id: "site3", Body: "host-file"},
-		},
+		Programs: []*planpb.Program{{
+			Name: ProgramNameDecode,
+			Sites: []*planpb.PlanSite{
+				{Id: "site1", Body: "reference"},
+				{Id: "site2", Body: "cpu-fused"},
+				{Id: "site3", Body: "host-file"},
+			},
+		}},
 	}
 
 	// Record contains site timing stats but no executed bodies or measured flag
 	record := &planpb.PlanFile{
-		Sites: []*planpb.PlanSite{
-			{Id: "site1", Stats: &planpb.SiteExecutionStats{MeasuredUs: proto.Float64(10.0)}},
-			{Id: "site2", Stats: &planpb.SiteExecutionStats{MeasuredUs: proto.Float64(20.0)}},
-			{Id: "site3", Stats: &planpb.SiteExecutionStats{MeasuredUs: proto.Float64(30.0)}},
-		},
+		Programs: []*planpb.Program{{
+			Name: ProgramNameDecode,
+			Sites: []*planpb.PlanSite{
+				{Id: "site1", Stats: &planpb.SiteExecutionStats{MeasuredUs: proto.Float64(10.0)}},
+				{Id: "site2", Stats: &planpb.SiteExecutionStats{MeasuredUs: proto.Float64(20.0)}},
+				{Id: "site3", Stats: &planpb.SiteExecutionStats{MeasuredUs: proto.Float64(30.0)}},
+			},
+		}},
 	}
 
 	if err := AttachPlan(tree, "", plan, record); err != nil {
@@ -1234,19 +1264,22 @@ func TestAttachPlan_SegmentTotalMeasuredTimeFallback(t *testing.T) {
 	}
 	record := &planpb.PlanFile{
 		ArtifactMd5: "art1",
-		Sites: []*planpb.PlanSite{
-			{Id: "fp8_linear_0"},
-			{
-				Id:             "moe_experts",
-				Measured:       true,
-				ExecutedBodies: []*planpb.ExecutedBody{{Body: "cpu-fused", RowCounts: []int32{1}}},
-				Stats:          &planpb.SiteExecutionStats{MeasuredUs: proto.Float64(42.5)},
+		Programs: []*planpb.Program{{
+			Name: ProgramNameDecode,
+			Sites: []*planpb.PlanSite{
+				{Id: "fp8_linear_0"},
+				{
+					Id:             "moe_experts",
+					Measured:       true,
+					ExecutedBodies: []*planpb.ExecutedBody{{Body: "cpu-fused", RowCounts: []int32{1}}},
+					Stats:          &planpb.SiteExecutionStats{MeasuredUs: proto.Float64(42.5)},
+				},
 			},
-		},
-		Segments: []*planpb.Segment{
-			{Name: "submod_0", Host: false, TotalMeasuredTimeUs: proto.Float64(900.0)},
-			{Name: "submod_1", Host: true, TotalMeasuredTimeUs: proto.Float64(42.5)},
-		},
+			Segments: []*planpb.Segment{
+				{Name: "submod_0", Host: false, TotalMeasuredTimeUs: proto.Float64(900.0)},
+				{Name: "submod_1", Host: true, TotalMeasuredTimeUs: proto.Float64(42.5)},
+			},
+		}},
 	}
 
 	if err := AttachPlan(tree, "", nil, record); err != nil {

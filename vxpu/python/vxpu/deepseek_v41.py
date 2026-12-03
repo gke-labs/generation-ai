@@ -505,10 +505,10 @@ class DeepSeekDrafterAdapter:
         device: str,
         *,
         cas_dir: str | None = None,
-        draft_plan: plan_pb2.PlanFile | None = None,
+        draft_program: plan_pb2.Program | None = None,
     ) -> None:
         """Returns None because DeepSeek-V4.1 uses its embedded draft.pt2 program."""
-        del spec, device, cas_dir, draft_plan
+        del spec, device, cas_dir, draft_program
         return None
 
     def draft_tokens(

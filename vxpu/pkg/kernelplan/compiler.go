@@ -219,15 +219,25 @@ func (c *CompilerClient) compileDirect(ctx context.Context, model string, req *p
 	return rep, cleanupErr, nil
 }
 
-// segmentBodyTargets returns the distinct (op, body) pairs chosen in segName,
-// each paired with the graph node name of its first call site in segment order.
-// It skips call sites without a chosen body in plan.Sites.
-func segmentBodyTargets(plan *planpb.PlanFile, segName string) []*pb.BodyCompileTarget {
-	if plan == nil || segName == "" {
+func selectCompileProgram(plan *planpb.PlanFile, program string) *planpb.Program {
+	if plan == nil {
 		return nil
 	}
-	siteBody := make(map[string]string, len(plan.GetSites()))
-	for _, s := range plan.GetSites() {
+	if program != "" {
+		return ProgramByName(plan, program)
+	}
+	return PrimaryProgram(plan)
+}
+
+// segmentBodyTargets returns the distinct (op, body) pairs chosen in segName,
+// each paired with the graph node name of its first call site in segment order.
+// It skips call sites without a chosen body in prog.Sites.
+func segmentBodyTargets(prog *planpb.Program, segName string) []*pb.BodyCompileTarget {
+	if prog == nil || segName == "" {
+		return nil
+	}
+	siteBody := make(map[string]string, len(prog.GetSites()))
+	for _, s := range prog.GetSites() {
 		if s.GetId() != "" && s.GetBody() != "" {
 			siteBody[s.GetId()] = s.GetBody()
 		}
@@ -236,7 +246,7 @@ func segmentBodyTargets(plan *planpb.PlanFile, segName string) []*pb.BodyCompile
 		return nil
 	}
 	var seg *planpb.Segment
-	for _, candidate := range plan.GetSegments() {
+	for _, candidate := range prog.GetSegments() {
 		if candidate.GetName() == segName {
 			seg = candidate
 			break
@@ -269,23 +279,25 @@ func segmentBodyTargets(plan *planpb.PlanFile, segName string) []*pb.BodyCompile
 }
 
 // collectPackageBodyTargets extracts distinct (op, body) targets for each
-// present and failed package in rep from plan.
+// present and failed package in rep from the selected program in plan.
 func collectPackageBodyTargets(
 	plan *planpb.PlanFile,
+	program string,
 	rep *planpb.PackageReport,
 ) (map[string][]*pb.BodyCompileTarget, map[string][]*pb.BodyCompileTarget, bool) {
+	prog := selectCompileProgram(plan, program)
 	presentTargets := make(map[string][]*pb.BodyCompileTarget, len(rep.GetPresent()))
 	failedTargets := make(map[string][]*pb.BodyCompileTarget, len(rep.GetFailed()))
 	hasAny := false
 	for _, p := range rep.GetPresent() {
-		if targets := segmentBodyTargets(plan, p.GetName()); len(targets) > 0 {
+		if targets := segmentBodyTargets(prog, p.GetName()); len(targets) > 0 {
 			presentTargets[p.GetName()] = targets
 			hasAny = true
 		}
 	}
 	for _, f := range rep.GetFailed() {
 		name := f.GetPackage().GetName()
-		if targets := segmentBodyTargets(plan, name); len(targets) > 0 {
+		if targets := segmentBodyTargets(prog, name); len(targets) > 0 {
 			failedTargets[name] = targets
 			hasAny = true
 		}
@@ -358,6 +370,7 @@ func (c *CompilerClient) isolateFailedBodyOutcomes(
 		SoftwareVersion: req.GetSoftwareVersion(),
 		Device:          req.GetDevice(),
 		Targets:         toIsolate,
+		Program:         req.GetProgram(),
 	})
 	if err != nil {
 		return fmt.Errorf("isolating body compile outcomes: %w", err)
@@ -430,7 +443,7 @@ func (c *CompilerClient) recordAndIsolateBodyOutcomes(
 		return nil
 	}
 
-	presentTargets, failedTargets, hasAny := collectPackageBodyTargets(plan, rep)
+	presentTargets, failedTargets, hasAny := collectPackageBodyTargets(plan, req.GetProgram(), rep)
 	if !hasAny {
 		return nil
 	}
@@ -525,9 +538,10 @@ func compileDedupKey(model string, req *pb.CompileRequest) string {
 		pkgs[i] = p.GetName() + "=" + p.GetKey()
 	}
 	sort.Strings(pkgs)
-	return fmt.Sprintf("model=%s;art=%s;mk=%s;ver=%s;dev=%s;par=%d;pkgs=%s",
+	return fmt.Sprintf("model=%s;art=%s;prog=%s;mk=%s;ver=%s;dev=%s;par=%d;pkgs=%s",
 		model,
 		req.GetArtifact(),
+		req.GetProgram(),
 		req.GetMachineKind(),
 		req.GetSoftwareVersion(),
 		req.GetDevice(),
