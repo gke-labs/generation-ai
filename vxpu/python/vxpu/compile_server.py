@@ -36,7 +36,16 @@ import grpc
 from grpc_health.v1 import health, health_pb2, health_pb2_grpc
 import requests
 
-from . import compile_package, mtls, physplan, plan as plan_mod, plan_pb2, vxpu_pb2, vxpu_pb2_grpc
+from . import (
+    compile_package,
+    mtls,
+    physplan,
+    plan as plan_mod,
+    plan_pb2,
+    speculation,
+    vxpu_pb2,
+    vxpu_pb2_grpc,
+)
 
 MAX_MESSAGE_BYTES: int = 128 * 1024 * 1024
 
@@ -93,6 +102,11 @@ class CompilerServicer(vxpu_pb2_grpc.CompilerServicer):
         try:
             plan_given = physplan.apply_env(request.plan)
             plan = plan_mod.Plan(request.device, given=plan_given, plan_file=request.plan)
+            program_name = (
+                "verify.pt2"
+                if speculation.validate_plan(request.plan) > 0
+                else "decode.pt2"
+            )
         except Exception as e:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"invalid plan: {e}")
 
@@ -110,6 +124,7 @@ class CompilerServicer(vxpu_pb2_grpc.CompilerServicer):
                         software_version=request.software_version,
                         device=request.device,
                         parallel_builds=parallel_builds,
+                        program_name=program_name,
                     )
                 except ValueError as e:
                     context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
@@ -188,7 +203,12 @@ class CompilerServicer(vxpu_pb2_grpc.CompilerServicer):
 
         try:
             plan_given = physplan.apply_env(request.plan)
-            plan = plan_mod.Plan(request.device, given=plan_given)
+            plan = plan_mod.Plan(request.device, given=plan_given, plan_file=request.plan)
+            program_name = (
+                "verify.pt2"
+                if speculation.validate_plan(request.plan) > 0
+                else "decode.pt2"
+            )
         except Exception as e:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"invalid plan: {e}")
 
@@ -201,6 +221,7 @@ class CompilerServicer(vxpu_pb2_grpc.CompilerServicer):
                     machine_kind=request.machine_kind,
                     software_version=request.software_version,
                     device=request.device,
+                    program_name=program_name,
                 )
             except ValueError as e:
                 context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))

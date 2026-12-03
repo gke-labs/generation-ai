@@ -17,6 +17,8 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -60,5 +62,30 @@ func TestAskHelpers(t *testing.T) {
 	}
 	if !strings.Contains(textBuf.String(), "100.00 tok/s") || !strings.Contains(textBuf.String(), "16.0 MiB peak VRAM") {
 		t.Fatalf("unexpected text output: %s", textBuf.String())
+	}
+}
+
+func TestLoadArtifactForAsk_RefusesSpeedGoalWithSpeculationWithoutPlan(t *testing.T) {
+	artDir := t.TempDir()
+	for name, content := range map[string]string{
+		"manifest.json": `{"source":{"repo":"org/model"},"config":{"vocab_size":256},"files":{}}`,
+		"binding.json":  `{"max_cache_len":64,"step_tokens":4}`,
+		"prefill.pt2":   "stub",
+		"decode.pt2":    "stub",
+		"verify.pt2":    "stub",
+	} {
+		if err := os.WriteFile(filepath.Join(artDir, name), []byte(content), 0o644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	var out bytes.Buffer
+	err := loadArtifactForAsk(t.Context(), nil, askLoadOptions{
+		artifact:      artDir,
+		goal:          planpb.PlanGoal_PLAN_GOAL_SPEED,
+		draftArtifact: t.TempDir(),
+		specDepth:     -1,
+	}, &out)
+	if err == nil || !strings.Contains(err.Error(), "requires --plan") {
+		t.Fatalf("loadArtifactForAsk(speed + draft without --plan) = %v, want error requiring --plan", err)
 	}
 }

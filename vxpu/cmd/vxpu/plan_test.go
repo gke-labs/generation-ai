@@ -2771,6 +2771,27 @@ func fakeModelstoreServer(t *testing.T) *httptest.Server {
 				} else {
 					_, _ = w.Write(data)
 				}
+			} else if repo, rest, ok := strings.Cut(strings.TrimPrefix(key, "/"), "/resolve/"); ok {
+				if tag, fname, ok := strings.Cut(rest, "/"); ok {
+					if raw, ok := manifests[repo+":"+tag]; ok {
+						var m weightstore.Manifest
+						if err := json.Unmarshal(raw, &m); err == nil {
+							for _, l := range m.Layers {
+								if l.Annotations["org.opencontainers.image.title"] == fname {
+									if data, ok := blobs[l.Digest]; ok {
+										if r.Method == http.MethodHead {
+											w.WriteHeader(http.StatusOK)
+										} else {
+											_, _ = w.Write(data)
+										}
+										return
+									}
+								}
+							}
+						}
+					}
+				}
+				http.NotFound(w, r)
 			} else {
 				http.NotFound(w, r)
 			}
@@ -2828,7 +2849,7 @@ func fakeModelstoreServer(t *testing.T) *httptest.Server {
 func fakePutArtifact(t *testing.T, storeURL, repo, tag, artDir string) string {
 	t.Helper()
 	var layers []weightstore.Layer
-	for _, name := range []string{"manifest.json", "binding.json", "decode.pt2"} {
+	for _, name := range []string{"manifest.json", "binding.json", "decode.pt2", "verify.pt2"} {
 		data, err := os.ReadFile(filepath.Join(artDir, name))
 		if err != nil {
 			if os.IsNotExist(err) && name != "decode.pt2" {
@@ -5158,5 +5179,161 @@ func TestCmdPlanEmit_TorchCompile_CatalogReferenceResolution(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "vxpu::int4_linear") || !strings.Contains(err.Error(), "no reference body") {
 		t.Fatalf("expected missing reference body error for vxpu::int4_linear, got %v", err)
+	}
+}
+
+func TestCmdPlanPackages_DraftPlanRequiredAndClear(t *testing.T) {
+	ctx := t.Context()
+	tmpDir := t.TempDir()
+
+	buildPT2 := func(nodeName string) []byte {
+		t.Helper()
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+		modelJSON := fmt.Sprintf(`{
+			"schema_version": {"major": 8, "minor": 20},
+			"graph_module": {
+				"signature": {
+					"input_specs": [{"user_input": {"arg": {"as_tensor": {"name": "input_ids"}}}}],
+					"output_specs": [{"user_output": {"arg": {"as_tensor": {"name": "%s"}}}}]
+				},
+				"graph": {
+					"nodes": [{
+						"name": "%s",
+						"target": "aten.add.Tensor",
+						"inputs": [{"name": "self", "arg": {"as_tensor": {"name": "input_ids"}}}],
+						"outputs": [{"as_tensor": {"name": "%s"}}]
+					}]
+				}
+			}
+		}`, nodeName, nodeName, nodeName)
+		for name, body := range map[string]string{
+			"decode/archive_format":    "pt2",
+			"decode/archive_version":   "0",
+			"decode/models/model.json": modelJSON,
+		} {
+			w, err := zw.Create(name)
+			if err != nil {
+				t.Fatalf("create %s: %v", name, err)
+			}
+			if _, err := w.Write([]byte(body)); err != nil {
+				t.Fatalf("write %s: %v", name, err)
+			}
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatalf("close zip: %v", err)
+		}
+		return buf.Bytes()
+	}
+
+	targetArtDir := filepath.Join(tmpDir, "target")
+	draftArtDir := filepath.Join(tmpDir, "draft")
+	if err := os.MkdirAll(targetArtDir, 0o755); err != nil {
+		t.Fatalf("mkdir target: %v", err)
+	}
+	if err := os.MkdirAll(draftArtDir, 0o755); err != nil {
+		t.Fatalf("mkdir draft: %v", err)
+	}
+	writeFile := func(p string, b []byte) {
+		t.Helper()
+		if err := os.WriteFile(p, b, 0o644); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+	writeFile(filepath.Join(targetArtDir, "manifest.json"), []byte(`{"source":{"repo":"org/target"},"config":{"model_type":"qwen3_moe","vocab_size":256},"tensors":{"w":{"dtype":"BF16","shape":[16,16],"length":512}}}`))
+	writeFile(filepath.Join(targetArtDir, "binding.json"), []byte(`{"model_type":"qwen3_moe","max_cache_len":64,"step_tokens":4}`))
+	writeFile(filepath.Join(targetArtDir, "decode.pt2"), buildPT2("dec_add"))
+	writeFile(filepath.Join(targetArtDir, "verify.pt2"), buildPT2("ver_add"))
+
+	writeFile(filepath.Join(draftArtDir, "manifest.json"), []byte(`{"source":{"repo":"org/draft"},"config":{"model_type":"qwen3","vocab_size":256},"tensors":{"w":{"dtype":"BF16","shape":[16,16],"length":512}}}`))
+	writeFile(filepath.Join(draftArtDir, "binding.json"), []byte(`{"model_type":"qwen3","max_cache_len":64}`))
+	writeFile(filepath.Join(draftArtDir, "decode.pt2"), buildPT2("draft_add"))
+
+	planPath := filepath.Join(tmpDir, "spec.pb")
+	if err := cmdPlanEmit(ctx, []string{
+		"--artifact", targetArtDir,
+		"--draft-artifact", draftArtDir,
+		"--goal", "speed",
+		"--machine-kind", "cpu:unknown",
+		"--tree-commit", "commit-spec",
+		"--out", planPath,
+	}); err != nil {
+		t.Fatalf("cmdPlanEmit: %v", err)
+	}
+	pf, err := kernelplan.ReadPlan(planPath)
+	if err != nil {
+		t.Fatalf("ReadPlan: %v", err)
+	}
+	draftKey := pf.GetSpeculation().GetDraftPlan().GetSegments()[0].GetPackageKey()
+	if draftKey == "" {
+		t.Fatal("expected non-empty draft package key")
+	}
+
+	ts := fakeModelstoreServer(t)
+	defer ts.Close()
+	targetRef := fakePutArtifact(t, ts.URL, weightstore.ArtifactRepository("org/target"), "t1", targetArtDir)
+	draftRef := fakePutArtifact(t, ts.URL, weightstore.ArtifactRepository("org/draft"), "t1", draftArtDir)
+
+	// 1. Omitting --draft-artifact must fail instead of silently skipping draft packages.
+	if err := cmdPlanPackages(ctx, []string{
+		"--plan", planPath,
+		"--artifact", targetRef,
+		"--model", "org/target",
+		"--machine-kind", "cpu:unknown",
+		"--modelstore", ts.URL,
+	}); err == nil || !strings.Contains(err.Error(), "--draft-artifact") {
+		t.Fatalf("cmdPlanPackages without --draft-artifact = %v, want error mentioning --draft-artifact", err)
+	}
+
+	// 2. Record a compile failure for the draft package and verify --clear <draftKey> clears it.
+	store := weightstore.New(ts.URL)
+	if err := store.RecordCompileFailure(ctx, "org/draft", &planpb.CompileFailure{
+		Package:         &planpb.Package{Name: "submod_0", Key: draftKey},
+		Reason:          "simulated draft compile error",
+		MachineKind:     "cpu:unknown",
+		SoftwareVersion: "commit-spec",
+	}); err != nil {
+		t.Fatalf("RecordCompileFailure(draft): %v", err)
+	}
+
+	// Ambiguous segment name matching both target and draft must error cleanly.
+	if err := cmdPlanPackages(ctx, []string{
+		"--plan", planPath,
+		"--artifact", targetRef,
+		"--model", "org/target",
+		"--draft-artifact", draftRef,
+		"--draft-model", "org/draft",
+		"--machine-kind", "cpu:unknown",
+		"--modelstore", ts.URL,
+		"--clear", "submod_0",
+	}); err == nil || !strings.Contains(err.Error(), "matches both target and draft") {
+		t.Fatalf("cmdPlanPackages(--clear submod_0) = %v, want ambiguity error", err)
+	}
+
+	// Clearing by draft package key removes the recorded failure.
+	outJSON := filepath.Join(tmpDir, "cleared.json")
+	if err := cmdPlanPackages(ctx, []string{
+		"--plan", planPath,
+		"--artifact", targetRef,
+		"--model", "org/target",
+		"--draft-artifact", draftRef,
+		"--draft-model", "org/draft",
+		"--machine-kind", "cpu:unknown",
+		"--modelstore", ts.URL,
+		"--clear", draftKey,
+		"--out", outJSON,
+		"--json",
+	}); err != nil {
+		t.Fatalf("cmdPlanPackages(--clear %s): %v", draftKey, err)
+	}
+	var rep planpb.PackageReport
+	if err := kernelplan.ReadJSON(outJSON, &rep); err != nil {
+		t.Fatalf("ReadJSON(cleared): %v", err)
+	}
+	if len(rep.Failed) != 0 {
+		t.Fatalf("after --clear %s, Failed = %+v, want 0", draftKey, rep.Failed)
+	}
+	if len(rep.Missing) != 2 {
+		t.Fatalf("after --clear %s, Missing = %d, want 2 (target + draft)", draftKey, len(rep.Missing))
 	}
 }

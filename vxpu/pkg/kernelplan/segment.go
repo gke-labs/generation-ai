@@ -660,9 +660,16 @@ func ReadSegmentsFromBytes(decodeGraph, manifestBytes, bindingBytes []byte) ([]*
 // ReadSegmentsFromStore fetches decode.pt2, manifest.json, and binding.json from
 // store for repository and tag and partitions the exported decode graph into segments.
 func ReadSegmentsFromStore(ctx context.Context, store *weightstore.Client, repo, tag string) ([]*planpb.Segment, error) {
-	decodeBytes, err := store.FetchFile(ctx, repo, tag, "decode.pt2")
+	return ReadSegmentsFromStoreForProgram(ctx, store, repo, tag, "decode.pt2")
+}
+
+// ReadSegmentsFromStoreForProgram fetches programFile (for example "decode.pt2"
+// or "verify.pt2") along with optional manifest.json and binding.json from
+// repo:tag in store and parses its segment structure.
+func ReadSegmentsFromStoreForProgram(ctx context.Context, store *weightstore.Client, repo, tag, programFile string) ([]*planpb.Segment, error) {
+	graphBytes, err := store.FetchFile(ctx, repo, tag, programFile)
 	if err != nil {
-		return nil, fmt.Errorf("fetch decode.pt2: %w", err)
+		return nil, fmt.Errorf("fetch %s: %w", programFile, err)
 	}
 	var mBytes, bBytes []byte
 	if data, err := store.FetchFile(ctx, repo, tag, "manifest.json"); err == nil {
@@ -675,7 +682,7 @@ func ReadSegmentsFromStore(ctx context.Context, store *weightstore.Client, repo,
 	} else if !errors.Is(err, weightstore.ErrNotFound) {
 		return nil, fmt.Errorf("fetch binding.json: %w", err)
 	}
-	return ReadSegmentsFromBytes(decodeBytes, mBytes, bBytes)
+	return ReadSegmentsFromBytes(graphBytes, mBytes, bBytes)
 }
 
 func readSegmentsFromArchive(files []*zip.File, manifestBytes, bindingBytes []byte) ([]*planpb.Segment, error) {

@@ -352,8 +352,9 @@ def fetch_stacked_tensors(stacked, tensors_manifest, files, shared, device, cas_
 
 
 def load_dense_decode(artifact_dir, manifest, binding, config, device, cas_dir=None,
-                      stop_event=None, bytes_callback=None, copy_worker_hook=None):
-    """Load the decode program and dense weights without external expert banks.
+                      stop_event=None, bytes_callback=None, copy_worker_hook=None,
+                      program_name="decode.pt2"):
+    """Load the decode (or verify) program and dense weights without external expert banks.
 
     Uses the engine's 16-way concurrent fetch and dedicated CUDA stream copy
     while loading the decode program concurrently.
@@ -388,7 +389,7 @@ def load_dense_decode(artifact_dir, manifest, binding, config, device, cas_dir=N
 
         f_dense = pool.submit(fetch_dense)
         t_probe_start = time.time()
-        probe = torch.export.load(os.path.join(artifact_dir, "decode.pt2"))
+        probe = torch.export.load(os.path.join(artifact_dir, program_name))
         probe_meta = {**probe.state_dict, **probe.constants}
         t_probe = time.time() - t_probe_start
         timing_bound, timing_stacked = f_dense.result()
@@ -415,8 +416,9 @@ def load_dense_decode(artifact_dir, manifest, binding, config, device, cas_dir=N
     return decode, shared, state_specs, scratch, probe, t_probe, timing_bound, timing_stacked
 
 
-def load_dense_decode_artifact(artifact_dir, plan, device="cpu", cas_dir=None):
-    """Loads the dense decode module for an artifact and plan."""
+def load_dense_decode_artifact(artifact_dir, plan, device="cpu", cas_dir=None,
+                               program_name="decode.pt2"):
+    """Loads the dense decode (or verify) module for an artifact and plan."""
     with open(os.path.join(artifact_dir, "manifest.json")) as f:
         manifest = json.load(f)
     if plan["blob_dir"]:
@@ -433,7 +435,8 @@ def load_dense_decode_artifact(artifact_dir, plan, device="cpu", cas_dir=None):
         from transformers import PretrainedConfig
         config = PretrainedConfig.from_dict(manifest["config"])
     decode, _, _, _, _, _, _, _ = load_dense_decode(
-        artifact_dir, manifest, binding, config, device, cas_dir=cas_dir)
+        artifact_dir, manifest, binding, config, device, cas_dir=cas_dir,
+        program_name=program_name)
     return decode
 
 
@@ -506,6 +509,17 @@ class Engine:
         speculation.check_plan_compatibility(self._plan_file, self.plan)
         if self._plan_file is not None and self._plan_file.segments:
             segments.check_plan(self._plan_file, self.device, self.plan["aoti_cache_dir"])
+        if (
+            self._plan_file is not None
+            and self._plan_file.HasField("speculation")
+            and self._plan_file.speculation.HasField("draft_plan")
+            and self._plan_file.speculation.draft_plan.segments
+        ):
+            segments.check_plan(
+                self._plan_file.speculation.draft_plan,
+                self.device,
+                self.plan["aoti_cache_dir"],
+            )
         self.step_plan_file = step_plan_file or self.plan["step_plan_file"]
         self.step_plan_out_file = step_plan_out_file or self.plan["step_plan_out_file"] or self.step_plan_file
         # Where the tensors the graphs call out for (expert banks, n-gram
@@ -595,6 +609,8 @@ class Engine:
         self._draft = None
         self._drafter: speculation.DraftRuntime | None = None
         self._verify = None
+        self._verify_run = None
+        self._verify_split = None
         self._decode_split = None
         self._dataflow_graph = None
         self._resident = None  # set when the split decode keeps one bound state
@@ -1041,7 +1057,10 @@ class Engine:
             assert verify_shared > 0, "prefill/verify share no cache state"
             if spec.is_separate_model:
                 self._drafter = self._speculation.adapter.load_draft_runtime(
-                    spec, self.device, cas_dir=self._cas_dir
+                    spec,
+                    self.device,
+                    cas_dir=self._cas_dir,
+                    draft_plan=self._speculation.draft_plan,
                 )
             else:
                 self._draft = load_program(
@@ -1052,19 +1071,44 @@ class Engine:
                 assert draft_shared > 0, "prefill/draft share no cache state"
         self._bind(scratch)  # aliases -> the canonical tensors, all graphs
         self._decode_run = self._decode
+        self._verify_run = self._verify
         self._prefill_run = self._prefill
         if self._plan_file is not None and self._plan_file.segments:
-            self._decode_split = segments.apply_plan(
-                self._decode,
-                self._plan_file,
-                self.device,
-                self.plan["aoti_cache_dir"],
-                direct=self.plan["direct_host_ops"],
+            captured = sum(
+                1 for seg in self._plan_file.segments
+                if seg.run == plan_pb2.SEGMENT_RUN_CAPTURED
             )
-            self._segment_info = segment_info(self._decode_split.split)
-            total, packaged = self._decode_split.vxpu_segments
-            print(f"[vxpu] decode graph follows plan: {total} segments, {packaged} packaged", flush=True)
-            self._decode_run = self._decode_split
+            if self._speculation is not None:
+                assert self._verify is not None
+                self._verify_split = segments.apply_plan(
+                    self._verify,
+                    self._plan_file,
+                    self.device,
+                    self.plan["aoti_cache_dir"],
+                    direct=self.plan["direct_host_ops"],
+                )
+                self._segment_info = segment_info(self._verify_split.split)
+                total, packaged = self._verify_split.vxpu_segments
+                print(
+                    f"[vxpu] verify graph follows plan: {total} segments, {packaged} packaged, {captured} captured",
+                    flush=True,
+                )
+                self._verify_run = self._verify_split
+            else:
+                self._decode_split = segments.apply_plan(
+                    self._decode,
+                    self._plan_file,
+                    self.device,
+                    self.plan["aoti_cache_dir"],
+                    direct=self.plan["direct_host_ops"],
+                )
+                self._segment_info = segment_info(self._decode_split.split)
+                total, packaged = self._decode_split.vxpu_segments
+                print(
+                    f"[vxpu] decode graph follows plan: {total} segments, {packaged} packaged, {captured} captured",
+                    flush=True,
+                )
+                self._decode_run = self._decode_split
             self._resident = scratch
             self._resident_owner = None
             if packaged > 0 and str(self.device).startswith("cuda"):
@@ -1246,7 +1290,9 @@ class Engine:
     def plan_ops(self):
         """The vxpu ops this engine's graphs call."""
         found = set()
-        for module in (self._prefill, self._decode):
+        for module in (self._prefill, self._decode, self._verify):
+            if module is None:
+                continue
             for _, sub in module.named_modules():  # a split module's ops are in its segments
                 graph = getattr(sub, "graph", None)
                 for node in graph.nodes if isinstance(graph, torch.fx.Graph) else ():
@@ -1494,14 +1540,19 @@ class Engine:
             raise ValueError(f"telemetry accepts only Telemetry enum values, got {telemetry!r}")
         if self.expert_mover is not None:  # generate and chat: the hot experts follow this request's selections too
             self.expert_mover.begin_request()
+        active_split = (
+            self._verify_split
+            if self._speculation is not None and self._verify_split is not None
+            else self._decode_split
+        )
         recorder = None
         if telemetry != vxpu_pb2.TELEMETRY_NONE:
             recorder = Recorder(self.device, getattr(self, "_segment_info", None)
-                                if self._decode_split is not None else None,
+                                if active_split is not None else None,
                                 trace=(telemetry == vxpu_pb2.TELEMETRY_TRACE))
             self.external.telemetry = recorder
-            if self._decode_split is not None:
-                self._decode_split.set_recorder(recorder)
+            if active_split is not None:
+                active_split.set_recorder(recorder)
         try:
             with self.external_scope():
                 yield from self._generate_scoped(session, ids, max_new_tokens, params,
@@ -1511,8 +1562,8 @@ class Engine:
         finally:
             if recorder is not None:
                 self.external.telemetry = None
-                if self._decode_split is not None:
-                    self._decode_split.set_recorder(None)
+                if active_split is not None:
+                    active_split.set_recorder(None)
 
     def build_run_record(
         self,
@@ -1769,18 +1820,23 @@ class Engine:
         if record_steps and self.device.startswith("cuda"):
             if torch.cuda.is_available():
                 torch.cuda.reset_peak_memory_stats(self.device)
-        execution_record: segment_runner.ExecutionRecord | None = None
-        if need_record and isinstance(self._decode_split, segment_runner.SegmentRunner):
-            execution_record = segment_runner.ExecutionRecord(
-                device=self.device,
-                local_host_sites=self._decode_split.local_host_sites(self.external.remote_nodes),
-            )
-            self._decode_split.set_execution_record(execution_record)
         spec_cfg = (
             self._speculation
             if self._speculation is not None and not sampler.do_sample
             else None
         )
+        active_split = (
+            self._verify_split
+            if spec_cfg is not None and self._verify_split is not None
+            else self._decode_split
+        )
+        execution_record: segment_runner.ExecutionRecord | None = None
+        if need_record and isinstance(active_split, segment_runner.SegmentRunner):
+            execution_record = segment_runner.ExecutionRecord(
+                device=self.device,
+                local_host_sites=active_split.local_host_sites(self.external.remote_nodes),
+            )
+            active_split.set_execution_record(execution_record)
         drafted_by_position: list[int] = [0] * spec_cfg.depth if spec_cfg is not None else []
         accepted_by_position: list[int] = [0] * spec_cfg.depth if spec_cfg is not None else []
         spec_timings: list[speculation.StepTiming] = []
@@ -1812,11 +1868,11 @@ class Engine:
                     and remaining > 1
                     and pos + spec_cfg.spec.step_span <= spec_max_cache
                 ):
-                    assert self._verify is not None
+                    assert self._verify_run is not None
                     accepted_drafts, verified_next = speculation.step_fixed(
                         spec_cfg,
                         self._draft,
-                        self._verify,
+                        self._verify_run,
                         next_id,
                         pos,
                         cached,
@@ -1867,8 +1923,8 @@ class Engine:
                 if stopped:
                     break
         finally:
-            if execution_record is not None and isinstance(self._decode_split, segment_runner.SegmentRunner):
-                self._decode_split.set_execution_record(None)
+            if execution_record is not None and isinstance(active_split, segment_runner.SegmentRunner):
+                active_split.set_execution_record(None)
         loop_s = time.perf_counter() - loop_started
         peak_gpu_bytes = (
             int(torch.cuda.max_memory_allocated(cuda_idx))

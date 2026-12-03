@@ -189,8 +189,15 @@ class SpeculationValidationTest(unittest.TestCase):
         with_segments.segments.add(
             name="submod_0", run=plan_pb2.SEGMENT_RUN_PLAIN_TORCH
         )
-        with self.assertRaisesRegex(ValueError, "PlanFile.segments"):
-            speculation.check_plan_compatibility(with_segments, clean_switches)
+        speculation.check_plan_compatibility(with_segments, clean_switches)
+
+        bad_draft_plan = plan_pb2.PlanFile(
+            speculation=plan_pb2.SpeculationPlan(
+                draft_plan=plan_pb2.PlanFile(artifact_md5="abc")
+            )
+        )
+        with self.assertRaisesRegex(ValueError, "draft_plan"):
+            _ = speculation.validate_plan(bad_draft_plan)
 
         with_dataflow = dict(clean_switches, dataflow=True)
         with self.assertRaisesRegex(ValueError, "dataflow"):

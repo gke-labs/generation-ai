@@ -317,6 +317,18 @@ message SpeculationPlan {
   // embed an in-model drafter. Leaving DraftArtifact empty instructs the
   // executor to use the target artifact's embedded drafter.
   string draft_artifact = 3;
+
+  // DraftPlan is the physical execution plan emitted for the separate draft
+  // artifact named by DraftArtifact. When set, the executor applies DraftPlan
+  // when loading the draft model, including compiled segments and CUDA graph
+  // capture. Leaving DraftPlan unset runs the draft model without a plan.
+  PlanFile draft_plan = 4;
+
+  // DraftModel names the model repository identifier of the separate draft
+  // artifact (derived from the draft manifest's source.repo or model field).
+  // The router uses DraftModel to stage DraftPlan's compiled packages from
+  // modelstore.
+  string draft_model = 5;
 }
 
 // PlanFile is the physical execution plan emitted for an artifact, and the
@@ -338,6 +350,8 @@ message PlanFile {
   // the package's name.
   Knobs knobs = 5;
   // Segments of the model's partitioned execution graph, filled by plan emit.
+  // When speculation is active, segments describe verify.pt2; otherwise they
+  // describe decode.pt2.
   // The executor finds a host segment's call site through this list.
   repeated Segment segments = 6;
   // Goal records the planning goal this plan was produced for.

@@ -156,6 +156,8 @@ type PackageSpec struct {
 	ArtifactMD5 string
 	// Segment identifies which segment of the model is compiled (e.g. "submod_0").
 	Segment string
+	// Program identifies the exported graph when not the default decode.pt2 (for example "verify").
+	Program string
 	// Bodies names the kernel implementation bodies chosen for the segment in execution order.
 	Bodies []string
 	// Knobs are the tuning knobs planned for the model, set by the planner before execution.
@@ -198,6 +200,9 @@ func PackageKey(spec PackageSpec) (string, error) {
 	writeField(spec.ArtifactMD5)
 	writeField(spec.Segment)
 	writeField(spec.MachineKind)
+	if spec.Program != "" {
+		writeField("P=" + spec.Program)
+	}
 
 	if len(spec.Bodies) > 0 {
 		for i, b := range spec.Bodies {
@@ -280,6 +285,11 @@ func RequiredPackages(
 		return nil, err
 	}
 
+	program := ""
+	if plan.GetSpeculation().GetPolicy() != planpb.SpeculationPolicy_SPECULATION_POLICY_UNSPECIFIED {
+		program = "verify"
+	}
+
 	var pkgs []*Package
 	for _, seg := range segClones {
 		if seg == nil {
@@ -305,6 +315,7 @@ func RequiredPackages(
 			SoftwareVersion: plan.TreeCommit,
 			ArtifactMD5:     plan.ArtifactMd5,
 			Segment:         seg.Name,
+			Program:         program,
 			Bodies:          bodies,
 			Knobs:           plan.Knobs,
 			MachineKind:     machineKind,

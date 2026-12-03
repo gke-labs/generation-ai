@@ -122,6 +122,7 @@ class DrafterAdapter(Protocol):
         device: str,
         *,
         cas_dir: str | None = None,
+        draft_plan: plan_pb2.PlanFile | None = None,
     ) -> DraftRuntime | None: ...
 
     def draft_tokens(
@@ -188,6 +189,7 @@ class FixedSpeculation:
     depth: int
     spec: DrafterSpec
     adapter: DrafterAdapter
+    draft_plan: plan_pb2.PlanFile | None = None
 
 
 def _positive_int(value: object) -> int | None:
@@ -313,17 +315,35 @@ class SeparateModelDrafter:
         device: str,
         *,
         cas_dir: str | None = None,
+        plan: plan_pb2.PlanFile | None = None,
     ) -> None:
-        from . import engine as engine_mod
+        from . import engine as engine_mod, physplan
 
+        draft_given = physplan.apply_env(plan) if plan is not None else {}
+        draft_segments = len(plan.segments) if plan is not None else 0
+        draft_captured = (
+            sum(
+                1
+                for seg in plan.segments
+                if seg.run == plan_pb2.SEGMENT_RUN_CAPTURED
+            )
+            if plan is not None
+            else 0
+        )
+        print(
+            f"[vxpu] loading separate draft model from {artifact_dir} "
+            f"(plan={'yes' if plan is not None else 'none'}, "
+            f"segments={draft_segments}, captured={draft_captured})",
+            flush=True,
+        )
         self._engine: _DraftEngine = cast(
             _DraftEngine,
             engine_mod.Engine(
                 artifact_dir,
                 device=device,
                 cas_dir=cas_dir,
-                plan_given={},
-                plan=None,
+                plan_given=draft_given,
+                plan=plan,
                 run_record_file="",
                 apply_process_knobs=False,
             ),
@@ -363,7 +383,7 @@ class SeparateModelDrafter:
         while common < limit and draft_cached[common] == cached_prefix[common]:
             common += 1
 
-        with torch.inference_mode(), self._engine.external_scope():
+        with torch.no_grad(), self._engine.external_scope():
             self._engine.bind_session(session_id)
             if self._engine.binding.get("prefill_from_zero") and (
                 common < len(draft_cached)
@@ -417,6 +437,15 @@ def validate_plan(plan_file: plan_pb2.PlanFile | None) -> int:
                 f"speculation plan sets draft_artifact={sp.draft_artifact!r} "
                 f"with unspecified policy"
             )
+        if sp.draft_model:
+            raise ValueError(
+                f"speculation plan sets draft_model={sp.draft_model!r} "
+                f"with unspecified policy"
+            )
+        if sp.HasField("draft_plan"):
+            raise ValueError(
+                "speculation plan sets draft_plan with unspecified policy"
+            )
         return 0
     if sp.policy == plan_pb2.SPECULATION_POLICY_FIXED:
         if sp.depth <= 0:
@@ -434,11 +463,6 @@ def check_plan_compatibility(
     """Refuses speculation combined with execution modes that bypass verify.pt2."""
     if validate_plan(plan_file) == 0:
         return
-    assert plan_file is not None
-    if plan_file.segments:
-        raise ValueError(
-            "speculative decoding does not support PlanFile.segments"
-        )
     if plan_cfg["dataflow"]:
         raise ValueError("speculative decoding does not support dataflow")
     if plan_cfg["step_graph"] or plan_cfg["step_graph_file"] or plan_cfg["step_plan_file"]:
@@ -526,7 +550,17 @@ def resolve_speculation(
             f"verify rows), which exceeds artifact step_tokens={spec.verify_step_tokens}"
         )
 
-    return FixedSpeculation(depth=depth, spec=spec, adapter=adapter)
+    draft_plan = (
+        plan_file.speculation.draft_plan
+        if plan_file.speculation.HasField("draft_plan")
+        else None
+    )
+    return FixedSpeculation(
+        depth=depth,
+        spec=spec,
+        adapter=adapter,
+        draft_plan=draft_plan,
+    )
 
 
 def accept_prefix(draft_ids: Sequence[int], target_ids: Sequence[int]) -> int:

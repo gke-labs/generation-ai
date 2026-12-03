@@ -542,3 +542,81 @@ func TestManagementHandler_LiveReconcilerPlan(t *testing.T) {
 		t.Errorf("EXPLAIN HTML missing expected model/site content")
 	}
 }
+
+func TestInstanceModelTree_SpeculativeUsesVerifyGraph(t *testing.T) {
+	s, _ := newTestMgmtServer(t)
+
+	decodeNodes := `[
+		{"target": "torch.ops.vxpu.fp8_linear.default", "name": "decode_only_node",
+		 "inputs": [{"name": "x", "arg": {"as_tensor": {"name": "input_ids"}}}],
+		 "outputs": [{"as_tensor": {"name": "out"}}],
+		 "metadata": {"nn_module_stack": "L['self'],model.layers.0.mlp"}}
+	]`
+	verifyNodes := `[
+		{"target": "torch.ops.vxpu.fp8_linear.default", "name": "verify_only_node",
+		 "inputs": [{"name": "x", "arg": {"as_tensor": {"name": "input_ids"}}}],
+		 "outputs": [{"as_tensor": {"name": "out"}}],
+		 "metadata": {"nn_module_stack": "L['self'],model.layers.0.mlp"}}
+	]`
+	decodeGraph := makePT2DecodeGraph(t, decodeNodes, "out")
+	verifyGraph := makePT2DecodeGraph(t, verifyNodes, "out")
+	manifestJSON := `{"source":{"repo":"org/spec-model"},"tensors":{}}`
+	bindingJSON := `{"bound":{}}`
+
+	specPlan := &planpb.PlanFile{
+		ArtifactMd5: "deadbeef0123456789abcdef01234567",
+		TreeCommit:  "abc1234",
+		Goal:        planpb.PlanGoal_PLAN_GOAL_SPEED,
+		Segments: []*planpb.Segment{{
+			Name:       "submod_0",
+			Run:        planpb.SegmentRun_SEGMENT_RUN_CAPTURED,
+			PackageKey: "verifypkgkey0123456789abcdef0123",
+		}},
+		Sites: []*planpb.PlanSite{{
+			Id:   "verify_only_node",
+			Body: "gpu_triton",
+		}},
+		Speculation: &planpb.SpeculationPlan{
+			Policy: planpb.SpeculationPolicy_SPECULATION_POLICY_FIXED,
+			Depth:  3,
+		},
+	}
+	if err := kernelplan.EnsurePlanIdentity(specPlan); err != nil {
+		t.Fatalf("EnsurePlanIdentity: %v", err)
+	}
+
+	key := "spec-instance"
+	s.reconciler.SetDesired(InstanceDesired{
+		Key:   key,
+		Model: "org/spec-model",
+		Request: &pb.LoadModelRequest{
+			ManifestJson: manifestJSON,
+			BindingJson:  bindingJSON,
+			DecodeGraph:  decodeGraph,
+			VerifyGraph:  verifyGraph,
+			PlanFile:     specPlan,
+		},
+	})
+
+	tree, err := s.InstanceModelTree(key)
+	if err != nil {
+		t.Fatalf("InstanceModelTree: %v", err)
+	}
+	if len(tree.GetUnmatchedPlanSites()) != 0 {
+		t.Fatalf("UnmatchedPlanSites = %+v, want 0 (expected verify.pt2 graph to be used)", tree.GetUnmatchedPlanSites())
+	}
+	var foundVerifySite bool
+	for _, seg := range tree.GetSegments() {
+		for _, cs := range seg.GetCallSites() {
+			if cs.GetNode() == "verify_only_node" {
+				foundVerifySite = true
+			}
+			if cs.GetNode() == "decode_only_node" {
+				t.Errorf("InstanceModelTree matched decode_only_node instead of verify.pt2")
+			}
+		}
+	}
+	if !foundVerifySite {
+		t.Fatalf("InstanceModelTree missing verify_only_node from verify.pt2: %+v", tree)
+	}
+}

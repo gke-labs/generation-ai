@@ -351,8 +351,31 @@ print(f"{repo}:bench")
       --modelstore "${MODELSTORE_URL}" --build --agent "${AGENT_ADDR}" --machine-kind "${MACHINE_KIND}"
   fi
   if [[ -n "${SPEC_PLAN}" ]] && vxpu plan show --type plan "${SPEC_PLAN}" | grep -q '"package_key"'; then
-    vxpu plan packages --plan "${SPEC_PLAN}" --artifact "${ART_REF}" --model "${MODEL_ID}" \
+    SPEC_PKG_ARGS=(
+      --plan "${SPEC_PLAN}" --artifact "${ART_REF}" --model "${MODEL_ID}"
       --modelstore "${MODELSTORE_URL}" --build --agent "${AGENT_ADDR}" --machine-kind "${MACHINE_KIND}"
+    )
+    if [[ -n "${DRAFT_ART_DIR}" ]]; then
+      DRAFT_MODEL_ID="$(python -c 'import json,sys; m=json.load(open(sys.argv[1])); print((m.get("source") or {}).get("repo") or m.get("model") or "")' "${DRAFT_ART_DIR}/manifest.json")"
+      if [[ -z "${DRAFT_MODEL_ID}" ]]; then
+        DRAFT_MODEL_ID="${DRAFT_MODEL}"
+      fi
+      DRAFT_ART_REF="$(python -c '
+import os, shutil, sys, tempfile
+from vxpu import modelstore as ms
+art_dir, url, model_id = sys.argv[1], sys.argv[2], sys.argv[3]
+repo = ms.artifact_repository(model_id)
+with tempfile.TemporaryDirectory() as td:
+    for name in ("manifest.json", "binding.json", "prefill.pt2", "decode.pt2"):
+        src = os.path.join(art_dir, name)
+        if os.path.exists(src):
+            shutil.copy2(src, os.path.join(td, name))
+    ms.push_directory(url, repo, "bench", td)
+print(f"{repo}:bench")
+' "${DRAFT_ART_DIR}" "${MODELSTORE_URL}" "${DRAFT_MODEL_ID}")"
+      SPEC_PKG_ARGS+=(--draft-artifact "${DRAFT_ART_REF}" --draft-model "${DRAFT_MODEL_ID}")
+    fi
+    vxpu plan packages "${SPEC_PKG_ARGS[@]}"
   fi
 fi
 
