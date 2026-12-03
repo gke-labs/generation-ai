@@ -28,7 +28,7 @@ from unittest import mock
 import grpc
 import torch
 
-from . import aoti, compile_package, deepseek_v41, engine, kernels, physplan, plan as plan_mod, plan_pb2, segments, server, vxpu_pb2
+from . import aoti, compile_package, deepseek_v41, engine, kernels, physplan, plan as plan_mod, plan_pb2, segments, server, testutil, vxpu_pb2
 from .engine import Engine, SamplingParams
 from .export import export_artifact
 from .fixtures import tiny_deepseek_v41
@@ -178,6 +178,7 @@ class CompilePackageTest(unittest.TestCase):
         if not self._artifact or not self._plan_file:
             self.skipTest("artifact or plan not available")
 
+    @testutil.gpu_test
     def test_compile_packages_and_engine_loads_all_builds_none(self) -> None:
         """The engine follows Segment.run and package_key from the emitted plan without building."""
         device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -269,6 +270,7 @@ class CompilePackageTest(unittest.TestCase):
                 self.assertIn(planner_map["submod_6"], msg)
                 self.assertIn("build the plan's packages", msg)
 
+    @testutil.gpu_test
     def test_plan_driven_segments_tiny_llama(self) -> None:
         """Pass-through runs plain torch; speed opens pre-staged packages and matches tokens."""
         device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -426,6 +428,7 @@ class CompilePackageTest(unittest.TestCase):
                 segments.check_plan(plain_with_key_pf, "cpu", td)
             self.assertIn("package_key", str(ctx.exception))
 
+    @testutil.gpu_test
     def test_shared_build_procedure(self) -> None:
         """The engine's load and the compile task share one way a package is built."""
         device = "cuda" if torch.cuda.is_available() else "cpu"

@@ -22,7 +22,7 @@ import torch
 import torch.nn.functional as F
 from torch._subclasses.fake_tensor import FakeTensorMode
 
-from . import ops, plan
+from . import ops, plan, testutil
 from .kernel_tools import check
 from .kernels import gqa_attention as gqa_mod
 
@@ -126,12 +126,9 @@ class GQAAttentionTest(unittest.TestCase):
         self.assertEqual(res.deviation, 0.0)
 
 
+@testutil.requires_cuda
 class GQAAttentionCUDATest(unittest.TestCase):
     """CUDA accuracy, edge-case, and CUDA-graph capture tests for vxpu::gqa_attention gpu_triton."""
-
-    def setUp(self) -> None:
-        if not torch.cuda.is_available():
-            self.skipTest("CUDA unavailable")
 
     def test_gpu_triton_matches_reference_across_shapes_and_dtypes(self) -> None:
         cases = (

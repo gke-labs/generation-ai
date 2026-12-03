@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# pyright: strict
 # Copyright 2026 Google LLC
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -13,8 +14,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Test runner that prints each test as it starts and summarizes skips."""
+"""Test runner with GPU test filtering and skip-policy enforcement."""
 
+from __future__ import annotations
+
+import argparse
+import re
 import sys
 from typing import TYPE_CHECKING, Any
 import unittest
@@ -24,15 +29,99 @@ if TYPE_CHECKING:
 else:
     _BaseResult = unittest.TextTestResult
 
+GPU_TEST_ATTR = "_vxpu_requires_gpu"
+_GPU_SKIP_REASON_RE = re.compile(r"(?<![a-z0-9])(cuda|gpu|triton)(?![a-z0-9])", re.IGNORECASE)
+
+
+def _failed_test_type() -> type[unittest.TestCase] | None:
+    cls: object = getattr(unittest.loader, "_FailedTest", None)
+    return cls if isinstance(cls, type) and issubclass(cls, unittest.TestCase) else None
+
+
+_FAILED_TEST_TYPE = _failed_test_type()
+
+
+def is_load_failure(test: unittest.TestCase) -> bool:
+    """Returns True if test represents a unittest discovery or import failure."""
+    return _FAILED_TEST_TYPE is not None and isinstance(test, _FAILED_TEST_TYPE)
+
+
+def is_gpu_skip_reason(reason: str) -> bool:
+    """Returns True if a unittest skip reason names CUDA, GPU, or Triton."""
+    return _GPU_SKIP_REASON_RE.search(reason) is not None
+
+
+def _resolve_setup_class(test: unittest.TestCase) -> type[object] | None:
+    desc = test.id()
+    if not (desc.startswith("setUpClass (") and desc.endswith(")")):
+        return None
+    parts = desc[len("setUpClass (") : -1].split(".")
+    for i in range(len(parts) - 1, 0, -1):
+        obj: object = sys.modules.get(".".join(parts[:i]))
+        for attr in parts[i:]:
+            obj = getattr(obj, attr, None) if obj is not None else None
+        if isinstance(obj, type):
+            return obj
+    return None
+
+
+def is_gpu_test(test: unittest.TestCase) -> bool:
+    """Returns True if test or its TestCase class carries the GPU test marker."""
+    if is_load_failure(test):
+        return False
+    setup_cls = _resolve_setup_class(test)
+    if setup_cls is not None:
+        return any(bool(getattr(c, GPU_TEST_ATTR, False)) for c in setup_cls.__mro__)
+    method_name = str(getattr(test, "_testMethodName", ""))
+    method_obj: object = getattr(type(test), method_name, None) if method_name else None
+    if bool(getattr(method_obj, GPU_TEST_ATTR, False)):
+        return True
+    return any(bool(getattr(c, GPU_TEST_ATTR, False)) for c in type(test).__mro__)
+
+
+def iter_tests(suite: unittest.TestSuite) -> list[unittest.TestCase]:
+    """Flattens a unittest.TestSuite into its leaf TestCase instances in order."""
+    out: list[unittest.TestCase] = []
+    for item in suite:
+        if isinstance(item, unittest.TestSuite):
+            out.extend(iter_tests(item))
+        else:
+            out.append(item)
+    return out
+
 
 class SummaryTextTestResult(_BaseResult):
-    """Test result class that flushes test starts and reports skipped tests."""
+    """Test result that flushes test starts, summarizes skips, and enforces skip policies."""
+
+    fail_on_skip: bool = False
+    require_skipped_gpu: bool = False
+
+    def __init__(self, stream: Any, descriptions: bool, verbosity: int) -> None:
+        super().__init__(stream, descriptions, verbosity)
+        self.policy_errors: list[str] = []
 
     def startTest(self, test: unittest.case.TestCase) -> None:
         super().startTest(test)
         self.stream.flush()
         sys.stdout.flush()
         sys.stderr.flush()
+
+    def stopTestRun(self) -> None:
+        super().stopTestRun()
+        if self.fail_on_skip and self.skipped:
+            details = "\n".join(f"  {test.id()}: {reason}" for test, reason in self.skipped)
+            self.policy_errors.append(f"--fail-on-skip rejected {len(self.skipped)} skipped test(s):\n{details}")
+        if self.require_skipped_gpu and self.skipped:
+            unmarked = [
+                f"  {test.id()}: {reason}"
+                for test, reason in self.skipped
+                if is_gpu_skip_reason(reason) and not is_gpu_test(test)
+            ]
+            if unmarked:
+                details = "\n".join(unmarked)
+                self.policy_errors.append(
+                    f"--require-skipped-gpu found unmarked CUDA/GPU/Triton skipped test(s):\n{details}"
+                )
 
     def printErrors(self) -> None:
         super().printErrors()
@@ -44,32 +133,100 @@ class SummaryTextTestResult(_BaseResult):
             for test, reason in self.skipped:
                 self.stream.writeln(f"  {test.id()}: {reason}")
             self.stream.writeln()
-            self.stream.flush()
+        if self.policy_errors:
+            self.stream.writeln()
+            self.stream.writeln("=" * 70)
+            self.stream.writeln("Test runner policy violations:")
+            self.stream.writeln("=" * 70)
+            for err in self.policy_errors:
+                self.stream.writeln(err)
+            self.stream.writeln()
+        self.stream.flush()
+
+    def wasSuccessful(self) -> bool:
+        return super().wasSuccessful() and not self.policy_errors
 
 
 class SummaryTextTestRunner(unittest.TextTestRunner):
-    """Text test runner that uses SummaryTextTestResult."""
+    """Text test runner with optional GPU filtering and skip enforcement."""
 
     resultclass = SummaryTextTestResult
+    gpu_only: bool = False
+    fail_on_skip: bool = False
+    require_skipped_gpu: bool = False
+
+    def _makeResult(self) -> SummaryTextTestResult:
+        result = SummaryTextTestResult(self.stream, self.descriptions, self.verbosity)
+        result.fail_on_skip = self.fail_on_skip
+        result.require_skipped_gpu = self.require_skipped_gpu
+        return result
+
+    def run(self, test: unittest.TestSuite | unittest.TestCase) -> _BaseResult:
+        if not self.gpu_only:
+            return super().run(test)
+
+        suite = test if isinstance(test, unittest.TestSuite) else unittest.TestSuite([test])
+        kept: list[unittest.TestCase] = []
+        selected = 0
+        excluded = 0
+        load_failures = 0
+        for case in iter_tests(suite):
+            if is_load_failure(case):
+                kept.append(case)
+                load_failures += 1
+            elif is_gpu_test(case):
+                kept.append(case)
+                selected += 1
+            else:
+                excluded += 1
+
+        total = selected + excluded
+        extra = f", {load_failures} load failure(s) retained" if load_failures else ""
+        self.stream.writeln(
+            f"GPU test filter: selected {selected} of {total} discovered tests "
+            f"({excluded} CPU-only excluded{extra})"
+        )
+        self.stream.flush()
+
+        if selected == 0 and load_failures == 0:
+            result = self._makeResult()
+            result.policy_errors.append(f"--gpu-only selected 0 GPU tests out of {total} discovered tests")
+            result.printErrors()
+            self.stream.writeln("FAILED (policy violations=1)")
+            self.stream.flush()
+            return result
+
+        return super().run(unittest.TestSuite(kept))
 
 
 def main(argv: list[str] | None = None) -> None:
     """Discovers and runs tests, printing a summary of skipped tests at the end."""
-    if argv is None:
-        argv = sys.argv[1:]
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--gpu-only", action="store_true", help="Run only GPU-marked tests.")
+    parser.add_argument("--fail-on-skip", action="store_true", help="Fail if any executed test skips.")
+    parser.add_argument(
+        "--require-skipped-gpu",
+        action="store_true",
+        help="Fail if any test skips for CUDA, GPU, or Triton without a GPU test decorator.",
+    )
+    opts, remaining = parser.parse_known_args(sys.argv[1:] if argv is None else argv)
 
-    args: list[str]
-    if not argv:
+    if not remaining:
         args = ["discover", "-s", "vxpu/python", "-p", "*_test.py", "-v"]
-    elif argv[0] not in ("discover", "-h", "--help") and any(a in ("-s", "-p", "-t") for a in argv):
-        args = ["discover", "-s", "vxpu/python"] + list(argv)
+    elif remaining[0] not in ("discover", "-h", "--help") and any(a in ("-s", "-p", "-t") for a in remaining):
+        args = ["discover", "-s", "vxpu/python"] + list(remaining)
     else:
-        args = list(argv)
+        args = list(remaining)
+
+    class _ConfiguredRunner(SummaryTextTestRunner):
+        gpu_only = bool(opts.gpu_only)
+        fail_on_skip = bool(opts.fail_on_skip)
+        require_skipped_gpu = bool(opts.require_skipped_gpu)
 
     prog = unittest.TestProgram(
         module=None,
         argv=[sys.argv[0]] + args,
-        testRunner=SummaryTextTestRunner,
+        testRunner=_ConfiguredRunner,
         exit=False,
     )
     if not prog.result.wasSuccessful():

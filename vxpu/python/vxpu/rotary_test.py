@@ -21,7 +21,7 @@ import unittest
 
 import torch
 
-from . import ops, plan, triton_ops
+from . import ops, plan, testutil, triton_ops
 from .kernel_tools import check
 from .kernels.rotary import inputs
 
@@ -127,11 +127,9 @@ class RotaryKernelTest(unittest.TestCase):
         self.assertEqual(res_row.deviation, 0.0)
         print(check.line(res_row))
 
+    @testutil.requires_cuda_triton
     def test_rotary_kernel_check_gpu(self) -> None:
         """Verifies kernel-check on GPU against reference body for both forms within rounding tolerance."""
-        if not torch.cuda.is_available() or not triton_ops.available():
-            self.skipTest("needs CUDA and Triton")
-
         # Form 1: one position for all rows
         res_single = check.run_check("vxpu::rotary", "gpu-triton", "1x1x64x64", device="cuda")
         self.assertTrue(res_single.passed, f"gpu-triton single position failed check: {res_single}")
@@ -150,11 +148,9 @@ class RotaryKernelTest(unittest.TestCase):
         self.assertLessEqual(res_row_inv.deviation, check.ROUNDING_TOLERANCE)
         print(check.line(res_row_inv))
 
+    @testutil.requires_cuda_triton
     def test_gpu_triton_contract_and_refusals(self) -> None:
         """Verifies triton_ops.rotary contract and error reporting naming shapes."""
-        if not torch.cuda.is_available() or not triton_ops.available():
-            self.skipTest("needs CUDA and Triton")
-
         dev = "cuda"
         b, s, h, d = 2, 3, 4, 16
         D = d // 2

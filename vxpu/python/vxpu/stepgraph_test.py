@@ -26,7 +26,7 @@ from unittest.mock import patch
 
 import torch
 
-from . import compile_package, dataflow, physplan, plan as plan_mod, plan_pb2, stepgraph, stepgraph_pb2, triton_ops
+from . import compile_package, dataflow, physplan, plan as plan_mod, plan_pb2, stepgraph, stepgraph_pb2, testutil
 
 
 def _emit_and_compile_gpu_plan(artifact: str, aoti_dir: str, td: str) -> plan_pb2.PlanFile:
@@ -357,7 +357,7 @@ class StepPlanOrderingTest(unittest.TestCase):
                 self.assertIn(err_substr, str(ctx.exception))
 
 
-@unittest.skipUnless(torch.cuda.is_available() and triton_ops.available(), "needs CUDA and Triton")
+@testutil.requires_cuda_triton
 class StepPlanGPUTest(unittest.TestCase):
     """The tiny DeepSeek model's step executed with a StepPlan on GPU."""
 

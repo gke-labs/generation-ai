@@ -21,7 +21,7 @@ from typing import Any
 
 import torch
 
-from . import ops, plan, plan_pb2
+from . import ops, plan, plan_pb2, testutil
 from .kernel_tools.check import run_check
 from .kernels import int4_moe as int4_moe_mod
 from .kernels import int4_moe_swiglu as swiglu_mod
@@ -153,10 +153,9 @@ class Int4MoeSwiGLUKernelTest(unittest.TestCase):
         self.assertTrue(res.passed, f"CPU reference check failed: {res}")
         self.assertEqual(res.deviation, 0.0)
 
+    @testutil.requires_cuda
     def test_cuda_gpu_triton_accuracy_and_check(self) -> None:
         """Verifies gpu_triton matches the reference on CUDA across decode shapes, dtypes, and CUDA graphs."""
-        if not torch.cuda.is_available():
-            self.skipTest("CUDA not available")
         triton_impl = next((im for im in plan.REGISTRY["vxpu::int4_moe_swiglu"] if im.name == "gpu_triton"), None)
         plan_mod: Any = plan
         if triton_impl is None or triton_impl.applies is None or not triton_impl.applies(plan_mod.default_plan("cuda"), rows=1):

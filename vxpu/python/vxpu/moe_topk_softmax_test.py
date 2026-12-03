@@ -22,7 +22,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
-from . import ops, plan, plan_pb2
+from . import ops, plan, plan_pb2, testutil
 from .kernel_tools.check import run_check
 from .kernels import moe_topk_softmax as router_mod
 from .kernels.moe_topk_softmax.gpu_triton import MOE_TOPK_SOFTMAX_MAX_ROWS, gpu_triton
@@ -118,10 +118,9 @@ class MoeTopkSoftmaxKernelTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 router_mod.inputs(bad_shape, "cpu")
 
+    @testutil.requires_cuda
     def test_gpu_triton_cuda_correctness_ties_and_graph_capture(self) -> None:
         """Verifies gpu_triton matches reference on CUDA including ties, 3D inputs, and CUDA graphs."""
-        if not torch.cuda.is_available():
-            self.skipTest("CUDA not available")
         triton_impl = next((im for im in plan.REGISTRY["vxpu::moe_topk_softmax"] if im.name == "gpu_triton"), None)
         if triton_impl is None or not triton_impl.applies or not triton_impl.applies(plan.Plan("cuda"), rows=1):
             self.skipTest("Triton CUDA not available")

@@ -22,7 +22,7 @@ import unittest
 
 import torch
 
-from . import kernels
+from . import kernels, testutil
 
 
 class KernelsTest(unittest.TestCase):
@@ -34,6 +34,7 @@ class KernelsTest(unittest.TestCase):
             self.skipTest("native CPU kernels unavailable")
         return k
 
+    @testutil.gpu_test
     def test_host_reads(self) -> None:
         """gather_rows and gather_table_rows match index_select and reject bad or device indices."""
         k = self._require_kernels()
