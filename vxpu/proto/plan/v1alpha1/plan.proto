@@ -300,8 +300,8 @@ enum SpeculationPolicy {
 }
 
 // SpeculationPlan instructs the executor whether and how to run speculative
-// decoding. The planner sets this message when speculative decoding is enabled;
-// leaving it unset or leaving policy unspecified disables speculative decoding.
+// decoding. The planner sets this message when speculative decoding is enabled.
+// Leaving it unset or leaving policy unspecified disables speculative decoding.
 message SpeculationPlan {
   // Policy selects the speculative decoding policy that the executor runs.
   SpeculationPolicy policy = 1;
@@ -312,23 +312,59 @@ message SpeculationPlan {
   // refuses the plan if Depth is out of range or the artifact lacks a drafter.
   int32 depth = 2;
 
-  // DraftArtifact names the optional separate draft-model artifact path or
-  // identifier used to propose draft tokens when the target artifact does not
-  // embed an in-model drafter. Leaving DraftArtifact empty instructs the
-  // executor to use the target artifact's embedded drafter.
-  string draft_artifact = 3;
+  reserved 3, 4, 5;
+  reserved "draft_artifact", "draft_plan", "draft_model";
 
-  // DraftPlan is the physical execution plan emitted for the separate draft
-  // artifact named by DraftArtifact. When set, the executor applies DraftPlan
-  // when loading the draft model, including compiled segments and CUDA graph
-  // capture. Leaving DraftPlan unset runs the draft model without a plan.
-  PlanFile draft_plan = 4;
+  // VerifyProgram names the program in PlanFile.programs that runs multi-token
+  // target verification (for example "verify").
+  string verify_program = 6;
 
-  // DraftModel names the model repository identifier of the separate draft
-  // artifact (derived from the draft manifest's source.repo or model field).
-  // The router uses DraftModel to stage DraftPlan's compiled packages from
-  // modelstore.
-  string draft_model = 5;
+  // DraftProgram names the program in PlanFile.programs that proposes draft
+  // tokens from a separate draft model (for example "draft"). Leaving
+  // DraftProgram empty instructs the executor to use the target artifact's
+  // embedded drafter.
+  string draft_program = 7;
+}
+
+// Program describes one executable graph program planned within a PlanFile,
+// such as the primary decode or verify program or a separate draft model's
+// decode program. Each program owns its artifact metadata, call sites, tuning
+// knobs, and partitioned segments so planning, package compilation, package
+// staging, and executor loading treat every program uniformly.
+message Program {
+  // Name uniquely identifies this program within the PlanFile (for example
+  // "decode", "verify", or "draft").
+  string name = 1;
+
+  // Graph names the exported PT2 file inside this program's artifact (for
+  // example "decode.pt2" or "verify.pt2").
+  string graph = 2;
+
+  // Model names the model repository identifier in the package store that owns
+  // this program's compiled packages (derived from manifest.json).
+  string model = 3;
+
+  // Artifact is the artifact directory path for a separate model artifact.
+  // Leaving Artifact empty means the program belongs to the primary artifact
+  // passed on load.
+  string artifact = 4;
+
+  // ArtifactMd5 is the MD5 checksum of this program's artifact manifest.json
+  // and binding.json bytes.
+  string artifact_md5 = 5;
+
+  // Sites lists the operator call sites planned for this program.
+  repeated PlanSite sites = 6;
+
+  // Knobs holds the typed kernel configuration knobs planned for this program.
+  // When a package is compiled, its compiled-in knobs fix its behavior and
+  // form part of the package's key.
+  Knobs knobs = 7;
+
+  // Segments lists the partitioned execution graph segments for this program
+  // in execution order. The executor finds a host segment's call site through
+  // this list.
+  repeated Segment segments = 8;
 }
 
 // PlanFile is the physical execution plan emitted for an artifact, and the
@@ -337,39 +373,38 @@ message SpeculationPlan {
 // Filling in stats turns it into EXPLAIN ANALYZE: the same plan tree with
 // actuals recorded beside each node.
 message PlanFile {
-  // Checksum over manifest.json and binding.json bytes.
+  // ArtifactMd5 is the MD5 checksum over the primary artifact's manifest.json
+  // and binding.json bytes.
   string artifact_md5 = 1;
-  // Git commit hash of the tree used to build the plan.
+  // TreeCommit is the executor software version (git commit or image digest)
+  // that applies to every program in this plan.
   string tree_commit = 2;
-  // Call sites planned for the model across execution kinds.
-  repeated PlanSite sites = 3;
-  // Execution measurements recorded when the plan is run. Unset in an unexecuted plan.
+  reserved 3, 5, 6;
+  reserved "sites", "knobs", "segments";
+  // Stats holds execution measurements recorded when the plan is run. It is
+  // unset in an unexecuted plan.
   PlanExecutionStats stats = 4;
-  // Knobs planned for the model, set by the planner before execution. When a
-  // package is compiled, its compiled-in knobs fix its behavior and are part of
-  // the package's name.
-  Knobs knobs = 5;
-  // Segments of the model's partitioned execution graph, filled by plan emit.
-  // When speculation is active, segments describe verify.pt2; otherwise they
-  // describe decode.pt2.
-  // The executor finds a host segment's call site through this list.
-  repeated Segment segments = 6;
   // Goal records the planning goal this plan was produced for.
   PlanGoal goal = 7;
   // PlanHash is the plan's content identity, computed once in Go.
   // It covers what the planner decided for this artifact and machine:
-  // artifact_md5, goal, sites (excluding each site's stats), knobs,
-  // segments, and speculation. It excludes build provenance (tree_commit),
-  // execution measurements (stats on PlanFile and on each PlanSite), and any
-  // existing plan_hash. It travels with the plan so the executor reports it
-  // back and the router compares it without re-hashing non-canonical protobuf
-  // serialization across languages.
+  // artifact_md5, goal, programs (excluding per-site and per-segment
+  // execution measurements), and speculation. It excludes build provenance
+  // (tree_commit), execution measurements (stats on PlanFile, PlanSite, and
+  // Segment), and any existing plan_hash. It travels with the plan so the
+  // executor reports it back and the router compares it without re-hashing
+  // non-canonical protobuf serialization across languages.
   string plan_hash = 10;
   // Speculation instructs the executor whether and how to run speculative
   // decoding during decode. When unset or when policy is
   // SPECULATION_POLICY_UNSPECIFIED, the executor runs single-token decode.
   // Speculation is part of the plan's identity in PlanHash.
   SpeculationPlan speculation = 11;
+  // Programs lists the named executable programs planned in this PlanFile.
+  // A non-speculative plan holds a single "decode" program. A speculative
+  // plan holds a "verify" program and, for separate-model speculation, a
+  // "draft" program.
+  repeated Program programs = 12;
 }
 
 // PlanExecutionStats records execution measurements and facts known only to the

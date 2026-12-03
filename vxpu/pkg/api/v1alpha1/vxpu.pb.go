@@ -2354,7 +2354,11 @@ type CompileRequest struct {
 	ParallelBuilds int32 `protobuf:"varint,8,opt,name=parallel_builds,json=parallelBuilds,proto3" json:"parallel_builds,omitempty"`
 	// Model name in the package store (e.g. "test-model"). Destination repository
 	// for compiled packages in modelstore.
-	Model         string `protobuf:"bytes,9,opt,name=model,proto3" json:"model,omitempty"`
+	Model string `protobuf:"bytes,9,opt,name=model,proto3" json:"model,omitempty"`
+	// Program names which program in plan.programs to compile (for example
+	// "decode", "verify", or "draft"). When empty and plan.programs has a single
+	// entry, the compiler selects that program.
+	Program       string `protobuf:"bytes,10,opt,name=program,proto3" json:"program,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2441,6 +2445,13 @@ func (x *CompileRequest) GetParallelBuilds() int32 {
 func (x *CompileRequest) GetModel() string {
 	if x != nil {
 		return x.Model
+	}
+	return ""
+}
+
+func (x *CompileRequest) GetProgram() string {
+	if x != nil {
+		return x.Program
 	}
 	return ""
 }
@@ -2572,7 +2583,11 @@ type CompileBodiesRequest struct {
 	// Device is the accelerator device to compile on (for example "cpu" or "cuda:0"). Required.
 	Device string `protobuf:"bytes,5,opt,name=device,proto3" json:"device,omitempty"`
 	// Targets lists the distinct operator bodies to compile in isolation. Required.
-	Targets       []*BodyCompileTarget `protobuf:"bytes,6,rep,name=targets,proto3" json:"targets,omitempty"`
+	Targets []*BodyCompileTarget `protobuf:"bytes,6,rep,name=targets,proto3" json:"targets,omitempty"`
+	// Program names which program in plan.programs supplies the graph, sites,
+	// and knobs for isolated body compilation. When empty and plan.programs has
+	// a single entry, the compiler selects that program.
+	Program       string `protobuf:"bytes,7,opt,name=program,proto3" json:"program,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2647,6 +2662,13 @@ func (x *CompileBodiesRequest) GetTargets() []*BodyCompileTarget {
 		return x.Targets
 	}
 	return nil
+}
+
+func (x *CompileBodiesRequest) GetProgram() string {
+	if x != nil {
+		return x.Program
+	}
+	return ""
 }
 
 // CompileBodiesResponse reports the observed compile outcome for each requested body.
@@ -3133,7 +3155,7 @@ const file_proto_vxpu_proto_rawDesc = "" +
 	"\x05model\x18\x01 \x01(\tR\x05model\"V\n" +
 	"\x10GetVocabResponse\x12\x16\n" +
 	"\x06pieces\x18\x01 \x03(\fR\x06pieces\x12*\n" +
-	"\x11special_token_ids\x18\x02 \x03(\x05R\x0fspecialTokenIds\"\xd6\x02\n" +
+	"\x11special_token_ids\x18\x02 \x03(\x05R\x0fspecialTokenIds\"\xf0\x02\n" +
 	"\x0eCompileRequest\x12\x1a\n" +
 	"\bartifact\x18\x01 \x01(\tR\bartifact\x120\n" +
 	"\x04plan\x18\x02 \x01(\v2\x1c.vxpu.plan.v1alpha1.PlanFileR\x04plan\x12!\n" +
@@ -3142,20 +3164,23 @@ const file_proto_vxpu_proto_rawDesc = "" +
 	"\x06device\x18\x06 \x01(\tR\x06device\x127\n" +
 	"\bpackages\x18\a \x03(\v2\x1b.vxpu.plan.v1alpha1.PackageR\bpackages\x12'\n" +
 	"\x0fparallel_builds\x18\b \x01(\x05R\x0eparallelBuilds\x12\x14\n" +
-	"\x05model\x18\t \x01(\tR\x05modelJ\x04\b\x03\x10\x04R\aout_dirR\tplan_file\"L\n" +
+	"\x05model\x18\t \x01(\tR\x05model\x12\x18\n" +
+	"\aprogram\x18\n" +
+	" \x01(\tR\aprogramJ\x04\b\x03\x10\x04R\aout_dirR\tplan_file\"L\n" +
 	"\x0fCompileResponse\x129\n" +
 	"\x06report\x18\x01 \x01(\v2!.vxpu.plan.v1alpha1.PackageReportR\x06report\"K\n" +
 	"\x11BodyCompileTarget\x12\x0e\n" +
 	"\x02op\x18\x01 \x01(\tR\x02op\x12\x12\n" +
 	"\x04body\x18\x02 \x01(\tR\x04body\x12\x12\n" +
-	"\x04node\x18\x03 \x01(\tR\x04node\"\xfd\x01\n" +
+	"\x04node\x18\x03 \x01(\tR\x04node\"\x97\x02\n" +
 	"\x14CompileBodiesRequest\x12\x1a\n" +
 	"\bartifact\x18\x01 \x01(\tR\bartifact\x120\n" +
 	"\x04plan\x18\x02 \x01(\v2\x1c.vxpu.plan.v1alpha1.PlanFileR\x04plan\x12!\n" +
 	"\fmachine_kind\x18\x03 \x01(\tR\vmachineKind\x12)\n" +
 	"\x10software_version\x18\x04 \x01(\tR\x0fsoftwareVersion\x12\x16\n" +
 	"\x06device\x18\x05 \x01(\tR\x06device\x121\n" +
-	"\atargets\x18\x06 \x03(\v2\x17.vxpu.BodyCompileTargetR\atargets\"[\n" +
+	"\atargets\x18\x06 \x03(\v2\x17.vxpu.BodyCompileTargetR\atargets\x12\x18\n" +
+	"\aprogram\x18\a \x01(\tR\aprogram\"[\n" +
 	"\x15CompileBodiesResponse\x12B\n" +
 	"\boutcomes\x18\x01 \x03(\v2&.vxpu.plan.v1alpha1.BodyCompileOutcomeR\boutcomes\"V\n" +
 	"\n" +
