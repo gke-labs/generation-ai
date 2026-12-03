@@ -25,7 +25,7 @@ import safetensors.torch
 import torch
 import transformers
 
-from . import lower, qwen3_moe
+from . import lower, qwen3_moe, speculation
 from .engine import Engine, SamplingParams
 from .export import export_artifact
 from .fixtures import tiny_qwen3_moe
@@ -403,6 +403,14 @@ class Qwen3MoeAdapterTest(unittest.TestCase):
             qwen3_moe.handles({"config": {"model_type": "qwen3", "quantization_config": {"quant_method": "fp8"}}})
         )
         self.assertFalse(qwen3_moe.handles({"config": {"model_type": "llama"}}))
+        self.assertIsInstance(
+            speculation.resolve_adapter({"model_type": "qwen3"}),
+            qwen3_moe.Qwen3MoeDrafterAdapter,
+        )
+        self.assertIsInstance(
+            speculation.resolve_adapter({}, {"config": {"model_type": "qwen3"}}),
+            qwen3_moe.Qwen3MoeDrafterAdapter,
+        )
 
         base: dict[str, Any] = {
             "model_type": "qwen3_moe",

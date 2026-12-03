@@ -491,7 +491,7 @@ def resolve_adapter(
         from . import deepseek_v41
 
         return deepseek_v41.drafter_adapter()
-    if model_type == "qwen3_moe":
+    if model_type in ("qwen3_moe", "qwen3"):
         from . import qwen3_moe
 
         return qwen3_moe.drafter_adapter()
