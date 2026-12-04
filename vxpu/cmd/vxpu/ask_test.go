@@ -24,6 +24,8 @@ import (
 	"time"
 
 	planpb "github.com/gke-labs/generation-ai/vxpu/pkg/api/plan/v1alpha1"
+	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestAskHelpers(t *testing.T) {
@@ -87,5 +89,61 @@ func TestLoadArtifactForAsk_RefusesSpeedGoalWithSpeculationWithoutPlan(t *testin
 	}, &out)
 	if err == nil || !strings.Contains(err.Error(), "requires --plan") {
 		t.Fatalf("loadArtifactForAsk(speed + draft without --plan) = %v, want error requiring --plan", err)
+	}
+}
+
+func TestAskSpeculationTelemetry(t *testing.T) {
+	spec, err := deriveAskSpeculation(&pb.SpeculationStats{
+		Depth:              3,
+		DecodeSteps:        4,
+		DraftedByPosition:  []int64{4, 4, 4},
+		AcceptedByPosition: []int64{3, 2, 1},
+		MedianDraftMs:      proto.Float64(1.25),
+		MedianVerifyMs:     proto.Float64(8.5),
+	})
+	if err != nil {
+		t.Fatalf("deriveAskSpeculation: %v", err)
+	}
+	if spec == nil || spec.Depth != 3 || spec.AcceptedDraftsAStep != 1.5 || spec.TokensAStreamAStep != 2.5 || spec.MedianDraftMs != 1.25 || spec.MedianVerifyMs != 8.5 {
+		t.Fatalf("unexpected derived speculation: %+v", spec)
+	}
+
+	res := askResult{
+		PlanHash:       "spec123",
+		TokenIDs:       []int32{1, 2, 3},
+		Generated:      3,
+		MsPerToken:     4.0,
+		TokPerSec:      250.0,
+		askSpeculation: spec,
+	}
+	var jsonBuf bytes.Buffer
+	if err := writeAskResult(&jsonBuf, "", res, time.Second, true); err != nil {
+		t.Fatalf("writeAskResult(json): %v", err)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(jsonBuf.Bytes(), &raw); err != nil {
+		t.Fatalf("unmarshal ask JSON: %v", err)
+	}
+	if raw["depth"] != float64(3) || raw["accepted_drafts_a_step"] != 1.5 || raw["tokens_a_stream_a_step"] != 2.5 || raw["median_draft_ms"] != 1.25 || raw["median_verify_ms"] != 8.5 {
+		t.Fatalf("unexpected ask JSON speculation fields: %v", raw)
+	}
+
+	var textBuf bytes.Buffer
+	if err := writeAskResult(&textBuf, "", res, time.Second, false); err != nil {
+		t.Fatalf("writeAskResult(text): %v", err)
+	}
+	if !strings.Contains(textBuf.String(), "spec depth=3 accepted=1.50/step tokens=2.50/step draft=1.250ms verify=8.500ms") {
+		t.Fatalf("unexpected ask text output: %s", textBuf.String())
+	}
+
+	// Non-speculative run or run with zero drafted tokens omits speculation telemetry.
+	noSpec, err := deriveAskSpeculation(&pb.SpeculationStats{
+		Depth:              3,
+		DecodeSteps:        1,
+		DraftedByPosition:  []int64{0, 0, 0},
+		AcceptedByPosition: []int64{0, 0, 0},
+	})
+	if err != nil || noSpec != nil {
+		t.Fatalf("deriveAskSpeculation(no drafts) = (%+v, %v), want (nil, nil)", noSpec, err)
 	}
 }

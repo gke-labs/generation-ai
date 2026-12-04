@@ -161,8 +161,24 @@ class ChatRequest(_message.Message):
     raw_prompt: bool
     def __init__(self, session_id: _Optional[str] = ..., text: _Optional[str] = ..., max_new_tokens: _Optional[int] = ..., raw_prompt: _Optional[bool] = ...) -> None: ...
 
+class SpeculationStats(_message.Message):
+    __slots__ = ("depth", "decode_steps", "drafted_by_position", "accepted_by_position", "median_draft_ms", "median_verify_ms")
+    DEPTH_FIELD_NUMBER: _ClassVar[int]
+    DECODE_STEPS_FIELD_NUMBER: _ClassVar[int]
+    DRAFTED_BY_POSITION_FIELD_NUMBER: _ClassVar[int]
+    ACCEPTED_BY_POSITION_FIELD_NUMBER: _ClassVar[int]
+    MEDIAN_DRAFT_MS_FIELD_NUMBER: _ClassVar[int]
+    MEDIAN_VERIFY_MS_FIELD_NUMBER: _ClassVar[int]
+    depth: int
+    decode_steps: int
+    drafted_by_position: _containers.RepeatedScalarFieldContainer[int]
+    accepted_by_position: _containers.RepeatedScalarFieldContainer[int]
+    median_draft_ms: float
+    median_verify_ms: float
+    def __init__(self, depth: _Optional[int] = ..., decode_steps: _Optional[int] = ..., drafted_by_position: _Optional[_Iterable[int]] = ..., accepted_by_position: _Optional[_Iterable[int]] = ..., median_draft_ms: _Optional[float] = ..., median_verify_ms: _Optional[float] = ...) -> None: ...
+
 class ChatResponse(_message.Message):
-    __slots__ = ("text", "session_tokens", "new_prompt_tokens", "generated", "prefill_ms", "ms_per_token", "peak_gpu_bytes")
+    __slots__ = ("text", "session_tokens", "new_prompt_tokens", "generated", "prefill_ms", "ms_per_token", "peak_gpu_bytes", "speculation")
     TEXT_FIELD_NUMBER: _ClassVar[int]
     SESSION_TOKENS_FIELD_NUMBER: _ClassVar[int]
     NEW_PROMPT_TOKENS_FIELD_NUMBER: _ClassVar[int]
@@ -170,6 +186,7 @@ class ChatResponse(_message.Message):
     PREFILL_MS_FIELD_NUMBER: _ClassVar[int]
     MS_PER_TOKEN_FIELD_NUMBER: _ClassVar[int]
     PEAK_GPU_BYTES_FIELD_NUMBER: _ClassVar[int]
+    SPECULATION_FIELD_NUMBER: _ClassVar[int]
     text: str
     session_tokens: int
     new_prompt_tokens: int
@@ -177,7 +194,8 @@ class ChatResponse(_message.Message):
     prefill_ms: float
     ms_per_token: float
     peak_gpu_bytes: int
-    def __init__(self, text: _Optional[str] = ..., session_tokens: _Optional[int] = ..., new_prompt_tokens: _Optional[int] = ..., generated: _Optional[int] = ..., prefill_ms: _Optional[float] = ..., ms_per_token: _Optional[float] = ..., peak_gpu_bytes: _Optional[int] = ...) -> None: ...
+    speculation: SpeculationStats
+    def __init__(self, text: _Optional[str] = ..., session_tokens: _Optional[int] = ..., new_prompt_tokens: _Optional[int] = ..., generated: _Optional[int] = ..., prefill_ms: _Optional[float] = ..., ms_per_token: _Optional[float] = ..., peak_gpu_bytes: _Optional[int] = ..., speculation: _Optional[_Union[SpeculationStats, _Mapping]] = ...) -> None: ...
 
 class ExecuteChatRequest(_message.Message):
     __slots__ = ("request", "telemetry")
@@ -222,7 +240,7 @@ class GenerateRequest(_message.Message):
     def __init__(self, session_id: _Optional[str] = ..., input_ids: _Optional[_Iterable[int]] = ..., max_new_tokens: _Optional[int] = ..., do_sample: _Optional[bool] = ..., temperature: _Optional[float] = ..., top_k: _Optional[int] = ..., top_p: _Optional[float] = ..., repetition_penalty: _Optional[float] = ..., eos_token_id: _Optional[_Iterable[int]] = ..., seed: _Optional[int] = ..., ignore_eos: _Optional[bool] = ...) -> None: ...
 
 class GenerateResponse(_message.Message):
-    __slots__ = ("token_ids", "done", "finish_reason", "prompt_tokens", "prefilled_tokens", "generated", "prefill_ms", "ms_per_token", "peak_gpu_bytes")
+    __slots__ = ("token_ids", "done", "finish_reason", "prompt_tokens", "prefilled_tokens", "generated", "prefill_ms", "ms_per_token", "peak_gpu_bytes", "speculation")
     TOKEN_IDS_FIELD_NUMBER: _ClassVar[int]
     DONE_FIELD_NUMBER: _ClassVar[int]
     FINISH_REASON_FIELD_NUMBER: _ClassVar[int]
@@ -232,6 +250,7 @@ class GenerateResponse(_message.Message):
     PREFILL_MS_FIELD_NUMBER: _ClassVar[int]
     MS_PER_TOKEN_FIELD_NUMBER: _ClassVar[int]
     PEAK_GPU_BYTES_FIELD_NUMBER: _ClassVar[int]
+    SPECULATION_FIELD_NUMBER: _ClassVar[int]
     token_ids: _containers.RepeatedScalarFieldContainer[int]
     done: bool
     finish_reason: str
@@ -241,7 +260,8 @@ class GenerateResponse(_message.Message):
     prefill_ms: float
     ms_per_token: float
     peak_gpu_bytes: int
-    def __init__(self, token_ids: _Optional[_Iterable[int]] = ..., done: _Optional[bool] = ..., finish_reason: _Optional[str] = ..., prompt_tokens: _Optional[int] = ..., prefilled_tokens: _Optional[int] = ..., generated: _Optional[int] = ..., prefill_ms: _Optional[float] = ..., ms_per_token: _Optional[float] = ..., peak_gpu_bytes: _Optional[int] = ...) -> None: ...
+    speculation: SpeculationStats
+    def __init__(self, token_ids: _Optional[_Iterable[int]] = ..., done: _Optional[bool] = ..., finish_reason: _Optional[str] = ..., prompt_tokens: _Optional[int] = ..., prefilled_tokens: _Optional[int] = ..., generated: _Optional[int] = ..., prefill_ms: _Optional[float] = ..., ms_per_token: _Optional[float] = ..., peak_gpu_bytes: _Optional[int] = ..., speculation: _Optional[_Union[SpeculationStats, _Mapping]] = ...) -> None: ...
 
 class ExecuteRequest(_message.Message):
     __slots__ = ("request", "telemetry", "record_run")

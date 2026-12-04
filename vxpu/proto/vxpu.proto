@@ -236,6 +236,29 @@ message ChatRequest {
   bool raw_prompt = 4;
 }
 
+// SpeculationStats carries raw speculative decoding observations that the
+// executor records during one generation call. Go callers derive acceptance
+// rates and tokens per decode step from these counts.
+message SpeculationStats {
+  // Depth is the fixed draft depth executed during speculative decode steps.
+  int32 depth = 1;
+  // DecodeSteps is the total count of decode steps executed during the call.
+  int64 decode_steps = 2;
+  // DraftedByPosition counts draft tokens proposed at each zero-based draft
+  // position across all decode steps in the call.
+  repeated int64 drafted_by_position = 3;
+  // AcceptedByPosition counts draft tokens accepted by the verifier at each
+  // zero-based draft position across all decode steps in the call.
+  repeated int64 accepted_by_position = 4;
+  // MedianDraftMs is the median host wall time spent proposing draft tokens per
+  // speculative step, in milliseconds. Unset when no speculative step ran.
+  optional double median_draft_ms = 5;
+  // MedianVerifyMs is the median host wall time spent running target
+  // verification per speculative step, in milliseconds. Unset when no
+  // speculative step ran.
+  optional double median_verify_ms = 6;
+}
+
 message ChatResponse {
   string text = 1;
   int32 session_tokens = 2;
@@ -245,6 +268,9 @@ message ChatResponse {
   float ms_per_token = 6;
   // Peak GPU memory allocated during this turn, in bytes (0 when not running on a GPU).
   int64 peak_gpu_bytes = 7;
+  // Speculation carries raw speculative decoding counts and step latencies when
+  // speculative decoding ran during this turn. Unset when speculation did not run.
+  SpeculationStats speculation = 8;
 }
 
 // ExecuteChatRequest is the internal chat request passed to executors.
@@ -302,6 +328,10 @@ message GenerateResponse {
   float ms_per_token = 8;
   // Peak GPU memory allocated during this generation call, in bytes (0 when not running on a GPU).
   int64 peak_gpu_bytes = 9;
+  // Speculation carries raw speculative decoding counts and step latencies on
+  // the final done message when speculative decoding ran during this call.
+  // Unset when speculation did not run.
+  SpeculationStats speculation = 10;
 }
 
 // ExecuteRequest is the internal execution request passed to executors.

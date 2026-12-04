@@ -40,6 +40,20 @@ var dtypeBytes = map[string]int64{
 	"F64":     8,
 }
 
+// SpeculationTelemetry holds speculative decoding step metrics derived from raw executor counts.
+type SpeculationTelemetry struct {
+	// Depth is the fixed draft depth executed during speculative decode steps.
+	Depth int32 `json:"depth"`
+	// AcceptedDraftsAStep is the mean number of draft tokens accepted per decode step.
+	AcceptedDraftsAStep float64 `json:"accepted_drafts_a_step"`
+	// TokensAStreamAStep is the mean number of tokens emitted per decode step.
+	TokensAStreamAStep float64 `json:"tokens_a_stream_a_step"`
+	// MedianDraftMs is the median host wall time spent proposing draft tokens per speculative step in milliseconds.
+	MedianDraftMs float64 `json:"median_draft_ms"`
+	// MedianVerifyMs is the median host wall time spent running target verification per speculative step in milliseconds.
+	MedianVerifyMs float64 `json:"median_verify_ms"`
+}
+
 // AskRun holds the timing, memory, and generated token results from one vxpu ask run.
 type AskRun struct {
 	// PlanHash is the plan identity confirmed by the router for this session.
@@ -62,6 +76,8 @@ type AskRun struct {
 	PercentOfFloor float64 `json:"percent_of_floor"`
 	// PeakGPUMiB is the peak GPU memory allocated during the turn in MiB.
 	PeakGPUMiB float64 `json:"peak_gpu_mib"`
+	// SpeculationTelemetry holds speculative decoding metrics when speculation ran during the turn.
+	*SpeculationTelemetry
 }
 
 // ExplainSummary summarizes the graph segments and planned call sites of the optimized plan.
@@ -391,6 +407,18 @@ func FormatMarkdown(r *BenchReport) string {
 			r.Explain.TotalSegments, r.Explain.SegmentRun, r.Explain.TotalCallSites, r.Explain.PlannedCallSites,
 		),
 	)
+	if r.Speculative != nil && r.Speculative.SpeculationTelemetry != nil {
+		st := r.Speculative.SpeculationTelemetry
+		lines = append(lines,
+			"",
+			"### Speculative Breakdown",
+			"",
+			fmt.Sprintf(
+				"- **Depth**: %d, **Accepted drafts/step**: %.2f, **Tokens/step**: %.2f, **Median draft**: %.3f ms, **Median verify**: %.3f ms",
+				st.Depth, st.AcceptedDraftsAStep, st.TokensAStreamAStep, st.MedianDraftMs, st.MedianVerifyMs,
+			),
+		)
+	}
 	return strings.Join(lines, "\n") + "\n"
 }
 

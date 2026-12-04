@@ -747,6 +747,104 @@ func (x *ChatRequest) GetRawPrompt() bool {
 	return false
 }
 
+// SpeculationStats carries raw speculative decoding observations that the
+// executor records during one generation call. Go callers derive acceptance
+// rates and tokens per decode step from these counts.
+type SpeculationStats struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Depth is the fixed draft depth executed during speculative decode steps.
+	Depth int32 `protobuf:"varint,1,opt,name=depth,proto3" json:"depth,omitempty"`
+	// DecodeSteps is the total count of decode steps executed during the call.
+	DecodeSteps int64 `protobuf:"varint,2,opt,name=decode_steps,json=decodeSteps,proto3" json:"decode_steps,omitempty"`
+	// DraftedByPosition counts draft tokens proposed at each zero-based draft
+	// position across all decode steps in the call.
+	DraftedByPosition []int64 `protobuf:"varint,3,rep,packed,name=drafted_by_position,json=draftedByPosition,proto3" json:"drafted_by_position,omitempty"`
+	// AcceptedByPosition counts draft tokens accepted by the verifier at each
+	// zero-based draft position across all decode steps in the call.
+	AcceptedByPosition []int64 `protobuf:"varint,4,rep,packed,name=accepted_by_position,json=acceptedByPosition,proto3" json:"accepted_by_position,omitempty"`
+	// MedianDraftMs is the median host wall time spent proposing draft tokens per
+	// speculative step, in milliseconds. Unset when no speculative step ran.
+	MedianDraftMs *float64 `protobuf:"fixed64,5,opt,name=median_draft_ms,json=medianDraftMs,proto3,oneof" json:"median_draft_ms,omitempty"`
+	// MedianVerifyMs is the median host wall time spent running target
+	// verification per speculative step, in milliseconds. Unset when no
+	// speculative step ran.
+	MedianVerifyMs *float64 `protobuf:"fixed64,6,opt,name=median_verify_ms,json=medianVerifyMs,proto3,oneof" json:"median_verify_ms,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *SpeculationStats) Reset() {
+	*x = SpeculationStats{}
+	mi := &file_proto_vxpu_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SpeculationStats) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SpeculationStats) ProtoMessage() {}
+
+func (x *SpeculationStats) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_vxpu_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SpeculationStats.ProtoReflect.Descriptor instead.
+func (*SpeculationStats) Descriptor() ([]byte, []int) {
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *SpeculationStats) GetDepth() int32 {
+	if x != nil {
+		return x.Depth
+	}
+	return 0
+}
+
+func (x *SpeculationStats) GetDecodeSteps() int64 {
+	if x != nil {
+		return x.DecodeSteps
+	}
+	return 0
+}
+
+func (x *SpeculationStats) GetDraftedByPosition() []int64 {
+	if x != nil {
+		return x.DraftedByPosition
+	}
+	return nil
+}
+
+func (x *SpeculationStats) GetAcceptedByPosition() []int64 {
+	if x != nil {
+		return x.AcceptedByPosition
+	}
+	return nil
+}
+
+func (x *SpeculationStats) GetMedianDraftMs() float64 {
+	if x != nil && x.MedianDraftMs != nil {
+		return *x.MedianDraftMs
+	}
+	return 0
+}
+
+func (x *SpeculationStats) GetMedianVerifyMs() float64 {
+	if x != nil && x.MedianVerifyMs != nil {
+		return *x.MedianVerifyMs
+	}
+	return 0
+}
+
 type ChatResponse struct {
 	state           protoimpl.MessageState `protogen:"open.v1"`
 	Text            string                 `protobuf:"bytes,1,opt,name=text,proto3" json:"text,omitempty"`
@@ -756,14 +854,17 @@ type ChatResponse struct {
 	PrefillMs       float32                `protobuf:"fixed32,5,opt,name=prefill_ms,json=prefillMs,proto3" json:"prefill_ms,omitempty"`
 	MsPerToken      float32                `protobuf:"fixed32,6,opt,name=ms_per_token,json=msPerToken,proto3" json:"ms_per_token,omitempty"`
 	// Peak GPU memory allocated during this turn, in bytes (0 when not running on a GPU).
-	PeakGpuBytes  int64 `protobuf:"varint,7,opt,name=peak_gpu_bytes,json=peakGpuBytes,proto3" json:"peak_gpu_bytes,omitempty"`
+	PeakGpuBytes int64 `protobuf:"varint,7,opt,name=peak_gpu_bytes,json=peakGpuBytes,proto3" json:"peak_gpu_bytes,omitempty"`
+	// Speculation carries raw speculative decoding counts and step latencies when
+	// speculative decoding ran during this turn. Unset when speculation did not run.
+	Speculation   *SpeculationStats `protobuf:"bytes,8,opt,name=speculation,proto3" json:"speculation,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ChatResponse) Reset() {
 	*x = ChatResponse{}
-	mi := &file_proto_vxpu_proto_msgTypes[7]
+	mi := &file_proto_vxpu_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -775,7 +876,7 @@ func (x *ChatResponse) String() string {
 func (*ChatResponse) ProtoMessage() {}
 
 func (x *ChatResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_vxpu_proto_msgTypes[7]
+	mi := &file_proto_vxpu_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -788,7 +889,7 @@ func (x *ChatResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ChatResponse.ProtoReflect.Descriptor instead.
 func (*ChatResponse) Descriptor() ([]byte, []int) {
-	return file_proto_vxpu_proto_rawDescGZIP(), []int{7}
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *ChatResponse) GetText() string {
@@ -840,6 +941,13 @@ func (x *ChatResponse) GetPeakGpuBytes() int64 {
 	return 0
 }
 
+func (x *ChatResponse) GetSpeculation() *SpeculationStats {
+	if x != nil {
+		return x.Speculation
+	}
+	return nil
+}
+
 // ExecuteChatRequest is the internal chat request passed to executors.
 type ExecuteChatRequest struct {
 	state   protoimpl.MessageState `protogen:"open.v1"`
@@ -852,7 +960,7 @@ type ExecuteChatRequest struct {
 
 func (x *ExecuteChatRequest) Reset() {
 	*x = ExecuteChatRequest{}
-	mi := &file_proto_vxpu_proto_msgTypes[8]
+	mi := &file_proto_vxpu_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -864,7 +972,7 @@ func (x *ExecuteChatRequest) String() string {
 func (*ExecuteChatRequest) ProtoMessage() {}
 
 func (x *ExecuteChatRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_vxpu_proto_msgTypes[8]
+	mi := &file_proto_vxpu_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -877,7 +985,7 @@ func (x *ExecuteChatRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExecuteChatRequest.ProtoReflect.Descriptor instead.
 func (*ExecuteChatRequest) Descriptor() ([]byte, []int) {
-	return file_proto_vxpu_proto_rawDescGZIP(), []int{8}
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *ExecuteChatRequest) GetRequest() *ChatRequest {
@@ -907,7 +1015,7 @@ type ExecuteChatResponse struct {
 
 func (x *ExecuteChatResponse) Reset() {
 	*x = ExecuteChatResponse{}
-	mi := &file_proto_vxpu_proto_msgTypes[9]
+	mi := &file_proto_vxpu_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -919,7 +1027,7 @@ func (x *ExecuteChatResponse) String() string {
 func (*ExecuteChatResponse) ProtoMessage() {}
 
 func (x *ExecuteChatResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_vxpu_proto_msgTypes[9]
+	mi := &file_proto_vxpu_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -932,7 +1040,7 @@ func (x *ExecuteChatResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExecuteChatResponse.ProtoReflect.Descriptor instead.
 func (*ExecuteChatResponse) Descriptor() ([]byte, []int) {
-	return file_proto_vxpu_proto_rawDescGZIP(), []int{9}
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *ExecuteChatResponse) GetResponse() *ChatResponse {
@@ -978,7 +1086,7 @@ type GenerateRequest struct {
 
 func (x *GenerateRequest) Reset() {
 	*x = GenerateRequest{}
-	mi := &file_proto_vxpu_proto_msgTypes[10]
+	mi := &file_proto_vxpu_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -990,7 +1098,7 @@ func (x *GenerateRequest) String() string {
 func (*GenerateRequest) ProtoMessage() {}
 
 func (x *GenerateRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_vxpu_proto_msgTypes[10]
+	mi := &file_proto_vxpu_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1003,7 +1111,7 @@ func (x *GenerateRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GenerateRequest.ProtoReflect.Descriptor instead.
 func (*GenerateRequest) Descriptor() ([]byte, []int) {
-	return file_proto_vxpu_proto_rawDescGZIP(), []int{10}
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *GenerateRequest) GetSessionId() string {
@@ -1099,14 +1207,18 @@ type GenerateResponse struct {
 	PrefillMs       float32 `protobuf:"fixed32,7,opt,name=prefill_ms,json=prefillMs,proto3" json:"prefill_ms,omitempty"`
 	MsPerToken      float32 `protobuf:"fixed32,8,opt,name=ms_per_token,json=msPerToken,proto3" json:"ms_per_token,omitempty"`
 	// Peak GPU memory allocated during this generation call, in bytes (0 when not running on a GPU).
-	PeakGpuBytes  int64 `protobuf:"varint,9,opt,name=peak_gpu_bytes,json=peakGpuBytes,proto3" json:"peak_gpu_bytes,omitempty"`
+	PeakGpuBytes int64 `protobuf:"varint,9,opt,name=peak_gpu_bytes,json=peakGpuBytes,proto3" json:"peak_gpu_bytes,omitempty"`
+	// Speculation carries raw speculative decoding counts and step latencies on
+	// the final done message when speculative decoding ran during this call.
+	// Unset when speculation did not run.
+	Speculation   *SpeculationStats `protobuf:"bytes,10,opt,name=speculation,proto3" json:"speculation,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *GenerateResponse) Reset() {
 	*x = GenerateResponse{}
-	mi := &file_proto_vxpu_proto_msgTypes[11]
+	mi := &file_proto_vxpu_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1118,7 +1230,7 @@ func (x *GenerateResponse) String() string {
 func (*GenerateResponse) ProtoMessage() {}
 
 func (x *GenerateResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_vxpu_proto_msgTypes[11]
+	mi := &file_proto_vxpu_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1131,7 +1243,7 @@ func (x *GenerateResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GenerateResponse.ProtoReflect.Descriptor instead.
 func (*GenerateResponse) Descriptor() ([]byte, []int) {
-	return file_proto_vxpu_proto_rawDescGZIP(), []int{11}
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *GenerateResponse) GetTokenIds() []int32 {
@@ -1197,6 +1309,13 @@ func (x *GenerateResponse) GetPeakGpuBytes() int64 {
 	return 0
 }
 
+func (x *GenerateResponse) GetSpeculation() *SpeculationStats {
+	if x != nil {
+		return x.Speculation
+	}
+	return nil
+}
+
 // ExecuteRequest is the internal execution request passed to executors.
 type ExecuteRequest struct {
 	state   protoimpl.MessageState `protogen:"open.v1"`
@@ -1214,7 +1333,7 @@ type ExecuteRequest struct {
 
 func (x *ExecuteRequest) Reset() {
 	*x = ExecuteRequest{}
-	mi := &file_proto_vxpu_proto_msgTypes[12]
+	mi := &file_proto_vxpu_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1226,7 +1345,7 @@ func (x *ExecuteRequest) String() string {
 func (*ExecuteRequest) ProtoMessage() {}
 
 func (x *ExecuteRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_vxpu_proto_msgTypes[12]
+	mi := &file_proto_vxpu_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1239,7 +1358,7 @@ func (x *ExecuteRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExecuteRequest.ProtoReflect.Descriptor instead.
 func (*ExecuteRequest) Descriptor() ([]byte, []int) {
-	return file_proto_vxpu_proto_rawDescGZIP(), []int{12}
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *ExecuteRequest) GetRequest() *GenerateRequest {
@@ -1280,7 +1399,7 @@ type ExecuteResponse struct {
 
 func (x *ExecuteResponse) Reset() {
 	*x = ExecuteResponse{}
-	mi := &file_proto_vxpu_proto_msgTypes[13]
+	mi := &file_proto_vxpu_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1292,7 +1411,7 @@ func (x *ExecuteResponse) String() string {
 func (*ExecuteResponse) ProtoMessage() {}
 
 func (x *ExecuteResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_vxpu_proto_msgTypes[13]
+	mi := &file_proto_vxpu_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1305,7 +1424,7 @@ func (x *ExecuteResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExecuteResponse.ProtoReflect.Descriptor instead.
 func (*ExecuteResponse) Descriptor() ([]byte, []int) {
-	return file_proto_vxpu_proto_rawDescGZIP(), []int{13}
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *ExecuteResponse) GetResponse() *GenerateResponse {
@@ -1341,7 +1460,7 @@ type GetModelStatsRequest struct {
 
 func (x *GetModelStatsRequest) Reset() {
 	*x = GetModelStatsRequest{}
-	mi := &file_proto_vxpu_proto_msgTypes[14]
+	mi := &file_proto_vxpu_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1353,7 +1472,7 @@ func (x *GetModelStatsRequest) String() string {
 func (*GetModelStatsRequest) ProtoMessage() {}
 
 func (x *GetModelStatsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_vxpu_proto_msgTypes[14]
+	mi := &file_proto_vxpu_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1366,7 +1485,7 @@ func (x *GetModelStatsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetModelStatsRequest.ProtoReflect.Descriptor instead.
 func (*GetModelStatsRequest) Descriptor() ([]byte, []int) {
-	return file_proto_vxpu_proto_rawDescGZIP(), []int{14}
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *GetModelStatsRequest) GetModel() string {
@@ -1395,7 +1514,7 @@ type GetModelStatsResponse struct {
 
 func (x *GetModelStatsResponse) Reset() {
 	*x = GetModelStatsResponse{}
-	mi := &file_proto_vxpu_proto_msgTypes[15]
+	mi := &file_proto_vxpu_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1407,7 +1526,7 @@ func (x *GetModelStatsResponse) String() string {
 func (*GetModelStatsResponse) ProtoMessage() {}
 
 func (x *GetModelStatsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_vxpu_proto_msgTypes[15]
+	mi := &file_proto_vxpu_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1420,7 +1539,7 @@ func (x *GetModelStatsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetModelStatsResponse.ProtoReflect.Descriptor instead.
 func (*GetModelStatsResponse) Descriptor() ([]byte, []int) {
-	return file_proto_vxpu_proto_rawDescGZIP(), []int{15}
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *GetModelStatsResponse) GetSummaryJson() string {
@@ -1445,7 +1564,7 @@ type DescribeRequest struct {
 
 func (x *DescribeRequest) Reset() {
 	*x = DescribeRequest{}
-	mi := &file_proto_vxpu_proto_msgTypes[16]
+	mi := &file_proto_vxpu_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1457,7 +1576,7 @@ func (x *DescribeRequest) String() string {
 func (*DescribeRequest) ProtoMessage() {}
 
 func (x *DescribeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_vxpu_proto_msgTypes[16]
+	mi := &file_proto_vxpu_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1470,7 +1589,7 @@ func (x *DescribeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DescribeRequest.ProtoReflect.Descriptor instead.
 func (*DescribeRequest) Descriptor() ([]byte, []int) {
-	return file_proto_vxpu_proto_rawDescGZIP(), []int{16}
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{17}
 }
 
 type DescribeResponse struct {
@@ -1485,7 +1604,7 @@ type DescribeResponse struct {
 
 func (x *DescribeResponse) Reset() {
 	*x = DescribeResponse{}
-	mi := &file_proto_vxpu_proto_msgTypes[17]
+	mi := &file_proto_vxpu_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1497,7 +1616,7 @@ func (x *DescribeResponse) String() string {
 func (*DescribeResponse) ProtoMessage() {}
 
 func (x *DescribeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_vxpu_proto_msgTypes[17]
+	mi := &file_proto_vxpu_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1510,7 +1629,7 @@ func (x *DescribeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DescribeResponse.ProtoReflect.Descriptor instead.
 func (*DescribeResponse) Descriptor() ([]byte, []int) {
-	return file_proto_vxpu_proto_rawDescGZIP(), []int{17}
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *DescribeResponse) GetHardwareJson() string {
@@ -1529,7 +1648,7 @@ type ExplainModelRequest struct {
 
 func (x *ExplainModelRequest) Reset() {
 	*x = ExplainModelRequest{}
-	mi := &file_proto_vxpu_proto_msgTypes[18]
+	mi := &file_proto_vxpu_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1541,7 +1660,7 @@ func (x *ExplainModelRequest) String() string {
 func (*ExplainModelRequest) ProtoMessage() {}
 
 func (x *ExplainModelRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_vxpu_proto_msgTypes[18]
+	mi := &file_proto_vxpu_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1554,7 +1673,7 @@ func (x *ExplainModelRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExplainModelRequest.ProtoReflect.Descriptor instead.
 func (*ExplainModelRequest) Descriptor() ([]byte, []int) {
-	return file_proto_vxpu_proto_rawDescGZIP(), []int{18}
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *ExplainModelRequest) GetModel() string {
@@ -1575,7 +1694,7 @@ type ExplainModelResponse struct {
 
 func (x *ExplainModelResponse) Reset() {
 	*x = ExplainModelResponse{}
-	mi := &file_proto_vxpu_proto_msgTypes[19]
+	mi := &file_proto_vxpu_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1587,7 +1706,7 @@ func (x *ExplainModelResponse) String() string {
 func (*ExplainModelResponse) ProtoMessage() {}
 
 func (x *ExplainModelResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_vxpu_proto_msgTypes[19]
+	mi := &file_proto_vxpu_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1600,7 +1719,7 @@ func (x *ExplainModelResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExplainModelResponse.ProtoReflect.Descriptor instead.
 func (*ExplainModelResponse) Descriptor() ([]byte, []int) {
-	return file_proto_vxpu_proto_rawDescGZIP(), []int{19}
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *ExplainModelResponse) GetPlanJson() string {
@@ -1624,7 +1743,7 @@ type DescribeNodesRequest struct {
 
 func (x *DescribeNodesRequest) Reset() {
 	*x = DescribeNodesRequest{}
-	mi := &file_proto_vxpu_proto_msgTypes[20]
+	mi := &file_proto_vxpu_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1636,7 +1755,7 @@ func (x *DescribeNodesRequest) String() string {
 func (*DescribeNodesRequest) ProtoMessage() {}
 
 func (x *DescribeNodesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_vxpu_proto_msgTypes[20]
+	mi := &file_proto_vxpu_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1649,7 +1768,7 @@ func (x *DescribeNodesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DescribeNodesRequest.ProtoReflect.Descriptor instead.
 func (*DescribeNodesRequest) Descriptor() ([]byte, []int) {
-	return file_proto_vxpu_proto_rawDescGZIP(), []int{20}
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *DescribeNodesRequest) GetManifestJson() string {
@@ -1694,7 +1813,7 @@ type DescribeNodesResponse struct {
 
 func (x *DescribeNodesResponse) Reset() {
 	*x = DescribeNodesResponse{}
-	mi := &file_proto_vxpu_proto_msgTypes[21]
+	mi := &file_proto_vxpu_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1706,7 +1825,7 @@ func (x *DescribeNodesResponse) String() string {
 func (*DescribeNodesResponse) ProtoMessage() {}
 
 func (x *DescribeNodesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_vxpu_proto_msgTypes[21]
+	mi := &file_proto_vxpu_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1719,7 +1838,7 @@ func (x *DescribeNodesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DescribeNodesResponse.ProtoReflect.Descriptor instead.
 func (*DescribeNodesResponse) Descriptor() ([]byte, []int) {
-	return file_proto_vxpu_proto_rawDescGZIP(), []int{21}
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *DescribeNodesResponse) GetNodesJson() string {
@@ -1749,7 +1868,7 @@ type ServeNodesRequest struct {
 
 func (x *ServeNodesRequest) Reset() {
 	*x = ServeNodesRequest{}
-	mi := &file_proto_vxpu_proto_msgTypes[22]
+	mi := &file_proto_vxpu_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1761,7 +1880,7 @@ func (x *ServeNodesRequest) String() string {
 func (*ServeNodesRequest) ProtoMessage() {}
 
 func (x *ServeNodesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_vxpu_proto_msgTypes[22]
+	mi := &file_proto_vxpu_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1774,7 +1893,7 @@ func (x *ServeNodesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ServeNodesRequest.ProtoReflect.Descriptor instead.
 func (*ServeNodesRequest) Descriptor() ([]byte, []int) {
-	return file_proto_vxpu_proto_rawDescGZIP(), []int{22}
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *ServeNodesRequest) GetManifestJson() string {
@@ -1815,7 +1934,7 @@ type ServeNodesResponse struct {
 
 func (x *ServeNodesResponse) Reset() {
 	*x = ServeNodesResponse{}
-	mi := &file_proto_vxpu_proto_msgTypes[23]
+	mi := &file_proto_vxpu_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1827,7 +1946,7 @@ func (x *ServeNodesResponse) String() string {
 func (*ServeNodesResponse) ProtoMessage() {}
 
 func (x *ServeNodesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_vxpu_proto_msgTypes[23]
+	mi := &file_proto_vxpu_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1840,7 +1959,7 @@ func (x *ServeNodesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ServeNodesResponse.ProtoReflect.Descriptor instead.
 func (*ServeNodesResponse) Descriptor() ([]byte, []int) {
-	return file_proto_vxpu_proto_rawDescGZIP(), []int{23}
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *ServeNodesResponse) GetPort() int32 {
@@ -1858,7 +1977,7 @@ type ServeRangeRequest struct {
 
 func (x *ServeRangeRequest) Reset() {
 	*x = ServeRangeRequest{}
-	mi := &file_proto_vxpu_proto_msgTypes[24]
+	mi := &file_proto_vxpu_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1870,7 +1989,7 @@ func (x *ServeRangeRequest) String() string {
 func (*ServeRangeRequest) ProtoMessage() {}
 
 func (x *ServeRangeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_vxpu_proto_msgTypes[24]
+	mi := &file_proto_vxpu_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1883,7 +2002,7 @@ func (x *ServeRangeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ServeRangeRequest.ProtoReflect.Descriptor instead.
 func (*ServeRangeRequest) Descriptor() ([]byte, []int) {
-	return file_proto_vxpu_proto_rawDescGZIP(), []int{24}
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{25}
 }
 
 type ServeRangeResponse struct {
@@ -1901,7 +2020,7 @@ type ServeRangeResponse struct {
 
 func (x *ServeRangeResponse) Reset() {
 	*x = ServeRangeResponse{}
-	mi := &file_proto_vxpu_proto_msgTypes[25]
+	mi := &file_proto_vxpu_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1913,7 +2032,7 @@ func (x *ServeRangeResponse) String() string {
 func (*ServeRangeResponse) ProtoMessage() {}
 
 func (x *ServeRangeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_vxpu_proto_msgTypes[25]
+	mi := &file_proto_vxpu_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1926,7 +2045,7 @@ func (x *ServeRangeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ServeRangeResponse.ProtoReflect.Descriptor instead.
 func (*ServeRangeResponse) Descriptor() ([]byte, []int) {
-	return file_proto_vxpu_proto_rawDescGZIP(), []int{25}
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *ServeRangeResponse) GetPort() int32 {
@@ -1958,7 +2077,7 @@ type GetLoadRequest struct {
 
 func (x *GetLoadRequest) Reset() {
 	*x = GetLoadRequest{}
-	mi := &file_proto_vxpu_proto_msgTypes[26]
+	mi := &file_proto_vxpu_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1970,7 +2089,7 @@ func (x *GetLoadRequest) String() string {
 func (*GetLoadRequest) ProtoMessage() {}
 
 func (x *GetLoadRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_vxpu_proto_msgTypes[26]
+	mi := &file_proto_vxpu_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1983,7 +2102,7 @@ func (x *GetLoadRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetLoadRequest.ProtoReflect.Descriptor instead.
 func (*GetLoadRequest) Descriptor() ([]byte, []int) {
-	return file_proto_vxpu_proto_rawDescGZIP(), []int{26}
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{27}
 }
 
 type GetLoadResponse struct {
@@ -2005,7 +2124,7 @@ type GetLoadResponse struct {
 
 func (x *GetLoadResponse) Reset() {
 	*x = GetLoadResponse{}
-	mi := &file_proto_vxpu_proto_msgTypes[27]
+	mi := &file_proto_vxpu_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2017,7 +2136,7 @@ func (x *GetLoadResponse) String() string {
 func (*GetLoadResponse) ProtoMessage() {}
 
 func (x *GetLoadResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_vxpu_proto_msgTypes[27]
+	mi := &file_proto_vxpu_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2030,7 +2149,7 @@ func (x *GetLoadResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetLoadResponse.ProtoReflect.Descriptor instead.
 func (*GetLoadResponse) Descriptor() ([]byte, []int) {
-	return file_proto_vxpu_proto_rawDescGZIP(), []int{27}
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{28}
 }
 
 func (x *GetLoadResponse) GetState() LoadState {
@@ -2071,7 +2190,7 @@ type ChatMessage struct {
 
 func (x *ChatMessage) Reset() {
 	*x = ChatMessage{}
-	mi := &file_proto_vxpu_proto_msgTypes[28]
+	mi := &file_proto_vxpu_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2083,7 +2202,7 @@ func (x *ChatMessage) String() string {
 func (*ChatMessage) ProtoMessage() {}
 
 func (x *ChatMessage) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_vxpu_proto_msgTypes[28]
+	mi := &file_proto_vxpu_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2096,7 +2215,7 @@ func (x *ChatMessage) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ChatMessage.ProtoReflect.Descriptor instead.
 func (*ChatMessage) Descriptor() ([]byte, []int) {
-	return file_proto_vxpu_proto_rawDescGZIP(), []int{28}
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{29}
 }
 
 func (x *ChatMessage) GetRole() string {
@@ -2130,7 +2249,7 @@ type TokenizeChatRequest struct {
 
 func (x *TokenizeChatRequest) Reset() {
 	*x = TokenizeChatRequest{}
-	mi := &file_proto_vxpu_proto_msgTypes[29]
+	mi := &file_proto_vxpu_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2142,7 +2261,7 @@ func (x *TokenizeChatRequest) String() string {
 func (*TokenizeChatRequest) ProtoMessage() {}
 
 func (x *TokenizeChatRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_vxpu_proto_msgTypes[29]
+	mi := &file_proto_vxpu_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2155,7 +2274,7 @@ func (x *TokenizeChatRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TokenizeChatRequest.ProtoReflect.Descriptor instead.
 func (*TokenizeChatRequest) Descriptor() ([]byte, []int) {
-	return file_proto_vxpu_proto_rawDescGZIP(), []int{29}
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *TokenizeChatRequest) GetModel() string {
@@ -2196,7 +2315,7 @@ type TokenizeChatResponse struct {
 
 func (x *TokenizeChatResponse) Reset() {
 	*x = TokenizeChatResponse{}
-	mi := &file_proto_vxpu_proto_msgTypes[30]
+	mi := &file_proto_vxpu_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2208,7 +2327,7 @@ func (x *TokenizeChatResponse) String() string {
 func (*TokenizeChatResponse) ProtoMessage() {}
 
 func (x *TokenizeChatResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_vxpu_proto_msgTypes[30]
+	mi := &file_proto_vxpu_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2221,7 +2340,7 @@ func (x *TokenizeChatResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TokenizeChatResponse.ProtoReflect.Descriptor instead.
 func (*TokenizeChatResponse) Descriptor() ([]byte, []int) {
-	return file_proto_vxpu_proto_rawDescGZIP(), []int{30}
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{31}
 }
 
 func (x *TokenizeChatResponse) GetInputIds() []int32 {
@@ -2241,7 +2360,7 @@ type GetVocabRequest struct {
 
 func (x *GetVocabRequest) Reset() {
 	*x = GetVocabRequest{}
-	mi := &file_proto_vxpu_proto_msgTypes[31]
+	mi := &file_proto_vxpu_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2253,7 +2372,7 @@ func (x *GetVocabRequest) String() string {
 func (*GetVocabRequest) ProtoMessage() {}
 
 func (x *GetVocabRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_vxpu_proto_msgTypes[31]
+	mi := &file_proto_vxpu_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2266,7 +2385,7 @@ func (x *GetVocabRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetVocabRequest.ProtoReflect.Descriptor instead.
 func (*GetVocabRequest) Descriptor() ([]byte, []int) {
-	return file_proto_vxpu_proto_rawDescGZIP(), []int{31}
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{32}
 }
 
 func (x *GetVocabRequest) GetModel() string {
@@ -2290,7 +2409,7 @@ type GetVocabResponse struct {
 
 func (x *GetVocabResponse) Reset() {
 	*x = GetVocabResponse{}
-	mi := &file_proto_vxpu_proto_msgTypes[32]
+	mi := &file_proto_vxpu_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2302,7 +2421,7 @@ func (x *GetVocabResponse) String() string {
 func (*GetVocabResponse) ProtoMessage() {}
 
 func (x *GetVocabResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_vxpu_proto_msgTypes[32]
+	mi := &file_proto_vxpu_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2315,7 +2434,7 @@ func (x *GetVocabResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetVocabResponse.ProtoReflect.Descriptor instead.
 func (*GetVocabResponse) Descriptor() ([]byte, []int) {
-	return file_proto_vxpu_proto_rawDescGZIP(), []int{32}
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{33}
 }
 
 func (x *GetVocabResponse) GetPieces() [][]byte {
@@ -2365,7 +2484,7 @@ type CompileRequest struct {
 
 func (x *CompileRequest) Reset() {
 	*x = CompileRequest{}
-	mi := &file_proto_vxpu_proto_msgTypes[33]
+	mi := &file_proto_vxpu_proto_msgTypes[34]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2377,7 +2496,7 @@ func (x *CompileRequest) String() string {
 func (*CompileRequest) ProtoMessage() {}
 
 func (x *CompileRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_vxpu_proto_msgTypes[33]
+	mi := &file_proto_vxpu_proto_msgTypes[34]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2390,7 +2509,7 @@ func (x *CompileRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CompileRequest.ProtoReflect.Descriptor instead.
 func (*CompileRequest) Descriptor() ([]byte, []int) {
-	return file_proto_vxpu_proto_rawDescGZIP(), []int{33}
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{34}
 }
 
 func (x *CompileRequest) GetArtifact() string {
@@ -2467,7 +2586,7 @@ type CompileResponse struct {
 
 func (x *CompileResponse) Reset() {
 	*x = CompileResponse{}
-	mi := &file_proto_vxpu_proto_msgTypes[34]
+	mi := &file_proto_vxpu_proto_msgTypes[35]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2479,7 +2598,7 @@ func (x *CompileResponse) String() string {
 func (*CompileResponse) ProtoMessage() {}
 
 func (x *CompileResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_vxpu_proto_msgTypes[34]
+	mi := &file_proto_vxpu_proto_msgTypes[35]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2492,7 +2611,7 @@ func (x *CompileResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CompileResponse.ProtoReflect.Descriptor instead.
 func (*CompileResponse) Descriptor() ([]byte, []int) {
-	return file_proto_vxpu_proto_rawDescGZIP(), []int{34}
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{35}
 }
 
 func (x *CompileResponse) GetReport() *v1alpha1.PackageReport {
@@ -2518,7 +2637,7 @@ type BodyCompileTarget struct {
 
 func (x *BodyCompileTarget) Reset() {
 	*x = BodyCompileTarget{}
-	mi := &file_proto_vxpu_proto_msgTypes[35]
+	mi := &file_proto_vxpu_proto_msgTypes[36]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2530,7 +2649,7 @@ func (x *BodyCompileTarget) String() string {
 func (*BodyCompileTarget) ProtoMessage() {}
 
 func (x *BodyCompileTarget) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_vxpu_proto_msgTypes[35]
+	mi := &file_proto_vxpu_proto_msgTypes[36]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2543,7 +2662,7 @@ func (x *BodyCompileTarget) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BodyCompileTarget.ProtoReflect.Descriptor instead.
 func (*BodyCompileTarget) Descriptor() ([]byte, []int) {
-	return file_proto_vxpu_proto_rawDescGZIP(), []int{35}
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{36}
 }
 
 func (x *BodyCompileTarget) GetOp() string {
@@ -2594,7 +2713,7 @@ type CompileBodiesRequest struct {
 
 func (x *CompileBodiesRequest) Reset() {
 	*x = CompileBodiesRequest{}
-	mi := &file_proto_vxpu_proto_msgTypes[36]
+	mi := &file_proto_vxpu_proto_msgTypes[37]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2606,7 +2725,7 @@ func (x *CompileBodiesRequest) String() string {
 func (*CompileBodiesRequest) ProtoMessage() {}
 
 func (x *CompileBodiesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_vxpu_proto_msgTypes[36]
+	mi := &file_proto_vxpu_proto_msgTypes[37]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2619,7 +2738,7 @@ func (x *CompileBodiesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CompileBodiesRequest.ProtoReflect.Descriptor instead.
 func (*CompileBodiesRequest) Descriptor() ([]byte, []int) {
-	return file_proto_vxpu_proto_rawDescGZIP(), []int{36}
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{37}
 }
 
 func (x *CompileBodiesRequest) GetArtifact() string {
@@ -2682,7 +2801,7 @@ type CompileBodiesResponse struct {
 
 func (x *CompileBodiesResponse) Reset() {
 	*x = CompileBodiesResponse{}
-	mi := &file_proto_vxpu_proto_msgTypes[37]
+	mi := &file_proto_vxpu_proto_msgTypes[38]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2694,7 +2813,7 @@ func (x *CompileBodiesResponse) String() string {
 func (*CompileBodiesResponse) ProtoMessage() {}
 
 func (x *CompileBodiesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_vxpu_proto_msgTypes[37]
+	mi := &file_proto_vxpu_proto_msgTypes[38]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2707,7 +2826,7 @@ func (x *CompileBodiesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CompileBodiesResponse.ProtoReflect.Descriptor instead.
 func (*CompileBodiesResponse) Descriptor() ([]byte, []int) {
-	return file_proto_vxpu_proto_rawDescGZIP(), []int{37}
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{38}
 }
 
 func (x *CompileBodiesResponse) GetOutcomes() []*v1alpha1.BodyCompileOutcome {
@@ -2734,7 +2853,7 @@ type FleetModel struct {
 
 func (x *FleetModel) Reset() {
 	*x = FleetModel{}
-	mi := &file_proto_vxpu_proto_msgTypes[38]
+	mi := &file_proto_vxpu_proto_msgTypes[39]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2746,7 +2865,7 @@ func (x *FleetModel) String() string {
 func (*FleetModel) ProtoMessage() {}
 
 func (x *FleetModel) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_vxpu_proto_msgTypes[38]
+	mi := &file_proto_vxpu_proto_msgTypes[39]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2759,7 +2878,7 @@ func (x *FleetModel) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FleetModel.ProtoReflect.Descriptor instead.
 func (*FleetModel) Descriptor() ([]byte, []int) {
-	return file_proto_vxpu_proto_rawDescGZIP(), []int{38}
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{39}
 }
 
 func (x *FleetModel) GetModel() string {
@@ -2816,7 +2935,7 @@ type FleetInstance struct {
 
 func (x *FleetInstance) Reset() {
 	*x = FleetInstance{}
-	mi := &file_proto_vxpu_proto_msgTypes[39]
+	mi := &file_proto_vxpu_proto_msgTypes[40]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2828,7 +2947,7 @@ func (x *FleetInstance) String() string {
 func (*FleetInstance) ProtoMessage() {}
 
 func (x *FleetInstance) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_vxpu_proto_msgTypes[39]
+	mi := &file_proto_vxpu_proto_msgTypes[40]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2841,7 +2960,7 @@ func (x *FleetInstance) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FleetInstance.ProtoReflect.Descriptor instead.
 func (*FleetInstance) Descriptor() ([]byte, []int) {
-	return file_proto_vxpu_proto_rawDescGZIP(), []int{39}
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{40}
 }
 
 func (x *FleetInstance) GetKey() string {
@@ -2942,7 +3061,7 @@ type RouterStatus struct {
 
 func (x *RouterStatus) Reset() {
 	*x = RouterStatus{}
-	mi := &file_proto_vxpu_proto_msgTypes[40]
+	mi := &file_proto_vxpu_proto_msgTypes[41]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2954,7 +3073,7 @@ func (x *RouterStatus) String() string {
 func (*RouterStatus) ProtoMessage() {}
 
 func (x *RouterStatus) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_vxpu_proto_msgTypes[40]
+	mi := &file_proto_vxpu_proto_msgTypes[41]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2967,7 +3086,7 @@ func (x *RouterStatus) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RouterStatus.ProtoReflect.Descriptor instead.
 func (*RouterStatus) Descriptor() ([]byte, []int) {
-	return file_proto_vxpu_proto_rawDescGZIP(), []int{40}
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{41}
 }
 
 func (x *RouterStatus) GetModels() []*FleetModel {
@@ -3035,7 +3154,16 @@ const file_proto_vxpu_proto_rawDesc = "" +
 	"\x04text\x18\x02 \x01(\tR\x04text\x12$\n" +
 	"\x0emax_new_tokens\x18\x03 \x01(\x05R\fmaxNewTokens\x12\x1d\n" +
 	"\n" +
-	"raw_prompt\x18\x04 \x01(\bR\trawPrompt\"\xfa\x01\n" +
+	"raw_prompt\x18\x04 \x01(\bR\trawPrompt\"\xb2\x02\n" +
+	"\x10SpeculationStats\x12\x14\n" +
+	"\x05depth\x18\x01 \x01(\x05R\x05depth\x12!\n" +
+	"\fdecode_steps\x18\x02 \x01(\x03R\vdecodeSteps\x12.\n" +
+	"\x13drafted_by_position\x18\x03 \x03(\x03R\x11draftedByPosition\x120\n" +
+	"\x14accepted_by_position\x18\x04 \x03(\x03R\x12acceptedByPosition\x12+\n" +
+	"\x0fmedian_draft_ms\x18\x05 \x01(\x01H\x00R\rmedianDraftMs\x88\x01\x01\x12-\n" +
+	"\x10median_verify_ms\x18\x06 \x01(\x01H\x01R\x0emedianVerifyMs\x88\x01\x01B\x12\n" +
+	"\x10_median_draft_msB\x13\n" +
+	"\x11_median_verify_ms\"\xb4\x02\n" +
 	"\fChatResponse\x12\x12\n" +
 	"\x04text\x18\x01 \x01(\tR\x04text\x12%\n" +
 	"\x0esession_tokens\x18\x02 \x01(\x05R\rsessionTokens\x12*\n" +
@@ -3045,7 +3173,8 @@ const file_proto_vxpu_proto_rawDesc = "" +
 	"prefill_ms\x18\x05 \x01(\x02R\tprefillMs\x12 \n" +
 	"\fms_per_token\x18\x06 \x01(\x02R\n" +
 	"msPerToken\x12$\n" +
-	"\x0epeak_gpu_bytes\x18\a \x01(\x03R\fpeakGpuBytes\"p\n" +
+	"\x0epeak_gpu_bytes\x18\a \x01(\x03R\fpeakGpuBytes\x128\n" +
+	"\vspeculation\x18\b \x01(\v2\x16.vxpu.SpeculationStatsR\vspeculation\"p\n" +
 	"\x12ExecuteChatRequest\x12+\n" +
 	"\arequest\x18\x01 \x01(\v2\x11.vxpu.ChatRequestR\arequest\x12-\n" +
 	"\ttelemetry\x18\x02 \x01(\x0e2\x0f.vxpu.TelemetryR\ttelemetry\"l\n" +
@@ -3076,7 +3205,7 @@ const file_proto_vxpu_proto_rawDesc = "" +
 	"\x06_top_pB\x15\n" +
 	"\x13_repetition_penaltyB\a\n" +
 	"\x05_seedB\r\n" +
-	"\v_ignore_eos\"\xbd\x02\n" +
+	"\v_ignore_eos\"\xf7\x02\n" +
 	"\x10GenerateResponse\x12\x1b\n" +
 	"\ttoken_ids\x18\x01 \x03(\x05R\btokenIds\x12\x12\n" +
 	"\x04done\x18\x02 \x01(\bR\x04done\x12#\n" +
@@ -3088,7 +3217,9 @@ const file_proto_vxpu_proto_rawDesc = "" +
 	"prefill_ms\x18\a \x01(\x02R\tprefillMs\x12 \n" +
 	"\fms_per_token\x18\b \x01(\x02R\n" +
 	"msPerToken\x12$\n" +
-	"\x0epeak_gpu_bytes\x18\t \x01(\x03R\fpeakGpuBytes\"\x8f\x01\n" +
+	"\x0epeak_gpu_bytes\x18\t \x01(\x03R\fpeakGpuBytes\x128\n" +
+	"\vspeculation\x18\n" +
+	" \x01(\v2\x16.vxpu.SpeculationStatsR\vspeculation\"\x8f\x01\n" +
 	"\x0eExecuteRequest\x12/\n" +
 	"\arequest\x18\x01 \x01(\v2\x15.vxpu.GenerateRequestR\arequest\x12-\n" +
 	"\ttelemetry\x18\x02 \x01(\x0e2\x0f.vxpu.TelemetryR\ttelemetry\x12\x1d\n" +
@@ -3268,7 +3399,7 @@ func file_proto_vxpu_proto_rawDescGZIP() []byte {
 }
 
 var file_proto_vxpu_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
-var file_proto_vxpu_proto_msgTypes = make([]protoimpl.MessageInfo, 43)
+var file_proto_vxpu_proto_msgTypes = make([]protoimpl.MessageInfo, 44)
 var file_proto_vxpu_proto_goTypes = []any{
 	(Telemetry)(0),                      // 0: vxpu.Telemetry
 	(LoadState)(0),                      // 1: vxpu.LoadState
@@ -3280,125 +3411,128 @@ var file_proto_vxpu_proto_goTypes = []any{
 	(*NewSessionRequest)(nil),           // 7: vxpu.NewSessionRequest
 	(*NewSessionResponse)(nil),          // 8: vxpu.NewSessionResponse
 	(*ChatRequest)(nil),                 // 9: vxpu.ChatRequest
-	(*ChatResponse)(nil),                // 10: vxpu.ChatResponse
-	(*ExecuteChatRequest)(nil),          // 11: vxpu.ExecuteChatRequest
-	(*ExecuteChatResponse)(nil),         // 12: vxpu.ExecuteChatResponse
-	(*GenerateRequest)(nil),             // 13: vxpu.GenerateRequest
-	(*GenerateResponse)(nil),            // 14: vxpu.GenerateResponse
-	(*ExecuteRequest)(nil),              // 15: vxpu.ExecuteRequest
-	(*ExecuteResponse)(nil),             // 16: vxpu.ExecuteResponse
-	(*GetModelStatsRequest)(nil),        // 17: vxpu.GetModelStatsRequest
-	(*GetModelStatsResponse)(nil),       // 18: vxpu.GetModelStatsResponse
-	(*DescribeRequest)(nil),             // 19: vxpu.DescribeRequest
-	(*DescribeResponse)(nil),            // 20: vxpu.DescribeResponse
-	(*ExplainModelRequest)(nil),         // 21: vxpu.ExplainModelRequest
-	(*ExplainModelResponse)(nil),        // 22: vxpu.ExplainModelResponse
-	(*DescribeNodesRequest)(nil),        // 23: vxpu.DescribeNodesRequest
-	(*DescribeNodesResponse)(nil),       // 24: vxpu.DescribeNodesResponse
-	(*ServeNodesRequest)(nil),           // 25: vxpu.ServeNodesRequest
-	(*ServeNodesResponse)(nil),          // 26: vxpu.ServeNodesResponse
-	(*ServeRangeRequest)(nil),           // 27: vxpu.ServeRangeRequest
-	(*ServeRangeResponse)(nil),          // 28: vxpu.ServeRangeResponse
-	(*GetLoadRequest)(nil),              // 29: vxpu.GetLoadRequest
-	(*GetLoadResponse)(nil),             // 30: vxpu.GetLoadResponse
-	(*ChatMessage)(nil),                 // 31: vxpu.ChatMessage
-	(*TokenizeChatRequest)(nil),         // 32: vxpu.TokenizeChatRequest
-	(*TokenizeChatResponse)(nil),        // 33: vxpu.TokenizeChatResponse
-	(*GetVocabRequest)(nil),             // 34: vxpu.GetVocabRequest
-	(*GetVocabResponse)(nil),            // 35: vxpu.GetVocabResponse
-	(*CompileRequest)(nil),              // 36: vxpu.CompileRequest
-	(*CompileResponse)(nil),             // 37: vxpu.CompileResponse
-	(*BodyCompileTarget)(nil),           // 38: vxpu.BodyCompileTarget
-	(*CompileBodiesRequest)(nil),        // 39: vxpu.CompileBodiesRequest
-	(*CompileBodiesResponse)(nil),       // 40: vxpu.CompileBodiesResponse
-	(*FleetModel)(nil),                  // 41: vxpu.FleetModel
-	(*FleetInstance)(nil),               // 42: vxpu.FleetInstance
-	(*RouterStatus)(nil),                // 43: vxpu.RouterStatus
-	nil,                                 // 44: vxpu.LoadModelRequest.PlanEntry
-	nil,                                 // 45: vxpu.RegisterModelRequest.PlanEntry
-	(*v1alpha1.PlanFile)(nil),           // 46: vxpu.plan.v1alpha1.PlanFile
-	(v1alpha1.PlanGoal)(0),              // 47: vxpu.plan.v1alpha1.PlanGoal
-	(*v1alpha1.GoldenFile)(nil),         // 48: vxpu.plan.v1alpha1.GoldenFile
-	(*v1alpha1.Package)(nil),            // 49: vxpu.plan.v1alpha1.Package
-	(*v1alpha1.PackageReport)(nil),      // 50: vxpu.plan.v1alpha1.PackageReport
-	(*v1alpha1.BodyCompileOutcome)(nil), // 51: vxpu.plan.v1alpha1.BodyCompileOutcome
+	(*SpeculationStats)(nil),            // 10: vxpu.SpeculationStats
+	(*ChatResponse)(nil),                // 11: vxpu.ChatResponse
+	(*ExecuteChatRequest)(nil),          // 12: vxpu.ExecuteChatRequest
+	(*ExecuteChatResponse)(nil),         // 13: vxpu.ExecuteChatResponse
+	(*GenerateRequest)(nil),             // 14: vxpu.GenerateRequest
+	(*GenerateResponse)(nil),            // 15: vxpu.GenerateResponse
+	(*ExecuteRequest)(nil),              // 16: vxpu.ExecuteRequest
+	(*ExecuteResponse)(nil),             // 17: vxpu.ExecuteResponse
+	(*GetModelStatsRequest)(nil),        // 18: vxpu.GetModelStatsRequest
+	(*GetModelStatsResponse)(nil),       // 19: vxpu.GetModelStatsResponse
+	(*DescribeRequest)(nil),             // 20: vxpu.DescribeRequest
+	(*DescribeResponse)(nil),            // 21: vxpu.DescribeResponse
+	(*ExplainModelRequest)(nil),         // 22: vxpu.ExplainModelRequest
+	(*ExplainModelResponse)(nil),        // 23: vxpu.ExplainModelResponse
+	(*DescribeNodesRequest)(nil),        // 24: vxpu.DescribeNodesRequest
+	(*DescribeNodesResponse)(nil),       // 25: vxpu.DescribeNodesResponse
+	(*ServeNodesRequest)(nil),           // 26: vxpu.ServeNodesRequest
+	(*ServeNodesResponse)(nil),          // 27: vxpu.ServeNodesResponse
+	(*ServeRangeRequest)(nil),           // 28: vxpu.ServeRangeRequest
+	(*ServeRangeResponse)(nil),          // 29: vxpu.ServeRangeResponse
+	(*GetLoadRequest)(nil),              // 30: vxpu.GetLoadRequest
+	(*GetLoadResponse)(nil),             // 31: vxpu.GetLoadResponse
+	(*ChatMessage)(nil),                 // 32: vxpu.ChatMessage
+	(*TokenizeChatRequest)(nil),         // 33: vxpu.TokenizeChatRequest
+	(*TokenizeChatResponse)(nil),        // 34: vxpu.TokenizeChatResponse
+	(*GetVocabRequest)(nil),             // 35: vxpu.GetVocabRequest
+	(*GetVocabResponse)(nil),            // 36: vxpu.GetVocabResponse
+	(*CompileRequest)(nil),              // 37: vxpu.CompileRequest
+	(*CompileResponse)(nil),             // 38: vxpu.CompileResponse
+	(*BodyCompileTarget)(nil),           // 39: vxpu.BodyCompileTarget
+	(*CompileBodiesRequest)(nil),        // 40: vxpu.CompileBodiesRequest
+	(*CompileBodiesResponse)(nil),       // 41: vxpu.CompileBodiesResponse
+	(*FleetModel)(nil),                  // 42: vxpu.FleetModel
+	(*FleetInstance)(nil),               // 43: vxpu.FleetInstance
+	(*RouterStatus)(nil),                // 44: vxpu.RouterStatus
+	nil,                                 // 45: vxpu.LoadModelRequest.PlanEntry
+	nil,                                 // 46: vxpu.RegisterModelRequest.PlanEntry
+	(*v1alpha1.PlanFile)(nil),           // 47: vxpu.plan.v1alpha1.PlanFile
+	(v1alpha1.PlanGoal)(0),              // 48: vxpu.plan.v1alpha1.PlanGoal
+	(*v1alpha1.GoldenFile)(nil),         // 49: vxpu.plan.v1alpha1.GoldenFile
+	(*v1alpha1.Package)(nil),            // 50: vxpu.plan.v1alpha1.Package
+	(*v1alpha1.PackageReport)(nil),      // 51: vxpu.plan.v1alpha1.PackageReport
+	(*v1alpha1.BodyCompileOutcome)(nil), // 52: vxpu.plan.v1alpha1.BodyCompileOutcome
 }
 var file_proto_vxpu_proto_depIdxs = []int32{
-	44, // 0: vxpu.LoadModelRequest.plan:type_name -> vxpu.LoadModelRequest.PlanEntry
-	46, // 1: vxpu.LoadModelRequest.plan_file:type_name -> vxpu.plan.v1alpha1.PlanFile
-	47, // 2: vxpu.LoadModelRequest.goal:type_name -> vxpu.plan.v1alpha1.PlanGoal
-	45, // 3: vxpu.RegisterModelRequest.plan:type_name -> vxpu.RegisterModelRequest.PlanEntry
-	48, // 4: vxpu.RegisterModelRequest.golden:type_name -> vxpu.plan.v1alpha1.GoldenFile
-	46, // 5: vxpu.RegisterModelRequest.plan_file:type_name -> vxpu.plan.v1alpha1.PlanFile
-	47, // 6: vxpu.RegisterModelRequest.goal:type_name -> vxpu.plan.v1alpha1.PlanGoal
-	9,  // 7: vxpu.ExecuteChatRequest.request:type_name -> vxpu.ChatRequest
-	0,  // 8: vxpu.ExecuteChatRequest.telemetry:type_name -> vxpu.Telemetry
-	10, // 9: vxpu.ExecuteChatResponse.response:type_name -> vxpu.ChatResponse
-	13, // 10: vxpu.ExecuteRequest.request:type_name -> vxpu.GenerateRequest
-	0,  // 11: vxpu.ExecuteRequest.telemetry:type_name -> vxpu.Telemetry
-	14, // 12: vxpu.ExecuteResponse.response:type_name -> vxpu.GenerateResponse
-	46, // 13: vxpu.ExecuteResponse.run_record:type_name -> vxpu.plan.v1alpha1.PlanFile
-	1,  // 14: vxpu.ServeRangeResponse.state:type_name -> vxpu.LoadState
-	1,  // 15: vxpu.GetLoadResponse.state:type_name -> vxpu.LoadState
-	31, // 16: vxpu.TokenizeChatRequest.messages:type_name -> vxpu.ChatMessage
-	46, // 17: vxpu.CompileRequest.plan:type_name -> vxpu.plan.v1alpha1.PlanFile
-	49, // 18: vxpu.CompileRequest.packages:type_name -> vxpu.plan.v1alpha1.Package
-	50, // 19: vxpu.CompileResponse.report:type_name -> vxpu.plan.v1alpha1.PackageReport
-	46, // 20: vxpu.CompileBodiesRequest.plan:type_name -> vxpu.plan.v1alpha1.PlanFile
-	38, // 21: vxpu.CompileBodiesRequest.targets:type_name -> vxpu.BodyCompileTarget
-	51, // 22: vxpu.CompileBodiesResponse.outcomes:type_name -> vxpu.plan.v1alpha1.BodyCompileOutcome
-	2,  // 23: vxpu.FleetInstance.phase:type_name -> vxpu.InstancePhase
-	41, // 24: vxpu.RouterStatus.models:type_name -> vxpu.FleetModel
-	42, // 25: vxpu.RouterStatus.instances:type_name -> vxpu.FleetInstance
-	3,  // 26: vxpu.Engine.LoadModel:input_type -> vxpu.LoadModelRequest
-	5,  // 27: vxpu.Engine.RegisterModel:input_type -> vxpu.RegisterModelRequest
-	7,  // 28: vxpu.Engine.NewSession:input_type -> vxpu.NewSessionRequest
-	9,  // 29: vxpu.Engine.Chat:input_type -> vxpu.ChatRequest
-	13, // 30: vxpu.Engine.Generate:input_type -> vxpu.GenerateRequest
-	17, // 31: vxpu.Engine.GetModelStats:input_type -> vxpu.GetModelStatsRequest
-	21, // 32: vxpu.Engine.ExplainModel:input_type -> vxpu.ExplainModelRequest
-	32, // 33: vxpu.Engine.TokenizeChat:input_type -> vxpu.TokenizeChatRequest
-	34, // 34: vxpu.Engine.GetVocab:input_type -> vxpu.GetVocabRequest
-	3,  // 35: vxpu.Executor.LoadModel:input_type -> vxpu.LoadModelRequest
-	7,  // 36: vxpu.Executor.NewSession:input_type -> vxpu.NewSessionRequest
-	11, // 37: vxpu.Executor.ExecuteChat:input_type -> vxpu.ExecuteChatRequest
-	15, // 38: vxpu.Executor.Execute:input_type -> vxpu.ExecuteRequest
-	19, // 39: vxpu.Executor.Describe:input_type -> vxpu.DescribeRequest
-	23, // 40: vxpu.Executor.DescribeNodes:input_type -> vxpu.DescribeNodesRequest
-	25, // 41: vxpu.Executor.ServeNodes:input_type -> vxpu.ServeNodesRequest
-	27, // 42: vxpu.Executor.ServeRange:input_type -> vxpu.ServeRangeRequest
-	29, // 43: vxpu.Executor.GetLoad:input_type -> vxpu.GetLoadRequest
-	32, // 44: vxpu.Executor.TokenizeChat:input_type -> vxpu.TokenizeChatRequest
-	34, // 45: vxpu.Executor.GetVocab:input_type -> vxpu.GetVocabRequest
-	36, // 46: vxpu.Compiler.Compile:input_type -> vxpu.CompileRequest
-	39, // 47: vxpu.Compiler.CompileBodies:input_type -> vxpu.CompileBodiesRequest
-	4,  // 48: vxpu.Engine.LoadModel:output_type -> vxpu.LoadModelResponse
-	6,  // 49: vxpu.Engine.RegisterModel:output_type -> vxpu.RegisterModelResponse
-	8,  // 50: vxpu.Engine.NewSession:output_type -> vxpu.NewSessionResponse
-	10, // 51: vxpu.Engine.Chat:output_type -> vxpu.ChatResponse
-	14, // 52: vxpu.Engine.Generate:output_type -> vxpu.GenerateResponse
-	18, // 53: vxpu.Engine.GetModelStats:output_type -> vxpu.GetModelStatsResponse
-	22, // 54: vxpu.Engine.ExplainModel:output_type -> vxpu.ExplainModelResponse
-	33, // 55: vxpu.Engine.TokenizeChat:output_type -> vxpu.TokenizeChatResponse
-	35, // 56: vxpu.Engine.GetVocab:output_type -> vxpu.GetVocabResponse
-	4,  // 57: vxpu.Executor.LoadModel:output_type -> vxpu.LoadModelResponse
-	8,  // 58: vxpu.Executor.NewSession:output_type -> vxpu.NewSessionResponse
-	12, // 59: vxpu.Executor.ExecuteChat:output_type -> vxpu.ExecuteChatResponse
-	16, // 60: vxpu.Executor.Execute:output_type -> vxpu.ExecuteResponse
-	20, // 61: vxpu.Executor.Describe:output_type -> vxpu.DescribeResponse
-	24, // 62: vxpu.Executor.DescribeNodes:output_type -> vxpu.DescribeNodesResponse
-	26, // 63: vxpu.Executor.ServeNodes:output_type -> vxpu.ServeNodesResponse
-	28, // 64: vxpu.Executor.ServeRange:output_type -> vxpu.ServeRangeResponse
-	30, // 65: vxpu.Executor.GetLoad:output_type -> vxpu.GetLoadResponse
-	33, // 66: vxpu.Executor.TokenizeChat:output_type -> vxpu.TokenizeChatResponse
-	35, // 67: vxpu.Executor.GetVocab:output_type -> vxpu.GetVocabResponse
-	37, // 68: vxpu.Compiler.Compile:output_type -> vxpu.CompileResponse
-	40, // 69: vxpu.Compiler.CompileBodies:output_type -> vxpu.CompileBodiesResponse
-	48, // [48:70] is the sub-list for method output_type
-	26, // [26:48] is the sub-list for method input_type
-	26, // [26:26] is the sub-list for extension type_name
-	26, // [26:26] is the sub-list for extension extendee
-	0,  // [0:26] is the sub-list for field type_name
+	45, // 0: vxpu.LoadModelRequest.plan:type_name -> vxpu.LoadModelRequest.PlanEntry
+	47, // 1: vxpu.LoadModelRequest.plan_file:type_name -> vxpu.plan.v1alpha1.PlanFile
+	48, // 2: vxpu.LoadModelRequest.goal:type_name -> vxpu.plan.v1alpha1.PlanGoal
+	46, // 3: vxpu.RegisterModelRequest.plan:type_name -> vxpu.RegisterModelRequest.PlanEntry
+	49, // 4: vxpu.RegisterModelRequest.golden:type_name -> vxpu.plan.v1alpha1.GoldenFile
+	47, // 5: vxpu.RegisterModelRequest.plan_file:type_name -> vxpu.plan.v1alpha1.PlanFile
+	48, // 6: vxpu.RegisterModelRequest.goal:type_name -> vxpu.plan.v1alpha1.PlanGoal
+	10, // 7: vxpu.ChatResponse.speculation:type_name -> vxpu.SpeculationStats
+	9,  // 8: vxpu.ExecuteChatRequest.request:type_name -> vxpu.ChatRequest
+	0,  // 9: vxpu.ExecuteChatRequest.telemetry:type_name -> vxpu.Telemetry
+	11, // 10: vxpu.ExecuteChatResponse.response:type_name -> vxpu.ChatResponse
+	10, // 11: vxpu.GenerateResponse.speculation:type_name -> vxpu.SpeculationStats
+	14, // 12: vxpu.ExecuteRequest.request:type_name -> vxpu.GenerateRequest
+	0,  // 13: vxpu.ExecuteRequest.telemetry:type_name -> vxpu.Telemetry
+	15, // 14: vxpu.ExecuteResponse.response:type_name -> vxpu.GenerateResponse
+	47, // 15: vxpu.ExecuteResponse.run_record:type_name -> vxpu.plan.v1alpha1.PlanFile
+	1,  // 16: vxpu.ServeRangeResponse.state:type_name -> vxpu.LoadState
+	1,  // 17: vxpu.GetLoadResponse.state:type_name -> vxpu.LoadState
+	32, // 18: vxpu.TokenizeChatRequest.messages:type_name -> vxpu.ChatMessage
+	47, // 19: vxpu.CompileRequest.plan:type_name -> vxpu.plan.v1alpha1.PlanFile
+	50, // 20: vxpu.CompileRequest.packages:type_name -> vxpu.plan.v1alpha1.Package
+	51, // 21: vxpu.CompileResponse.report:type_name -> vxpu.plan.v1alpha1.PackageReport
+	47, // 22: vxpu.CompileBodiesRequest.plan:type_name -> vxpu.plan.v1alpha1.PlanFile
+	39, // 23: vxpu.CompileBodiesRequest.targets:type_name -> vxpu.BodyCompileTarget
+	52, // 24: vxpu.CompileBodiesResponse.outcomes:type_name -> vxpu.plan.v1alpha1.BodyCompileOutcome
+	2,  // 25: vxpu.FleetInstance.phase:type_name -> vxpu.InstancePhase
+	42, // 26: vxpu.RouterStatus.models:type_name -> vxpu.FleetModel
+	43, // 27: vxpu.RouterStatus.instances:type_name -> vxpu.FleetInstance
+	3,  // 28: vxpu.Engine.LoadModel:input_type -> vxpu.LoadModelRequest
+	5,  // 29: vxpu.Engine.RegisterModel:input_type -> vxpu.RegisterModelRequest
+	7,  // 30: vxpu.Engine.NewSession:input_type -> vxpu.NewSessionRequest
+	9,  // 31: vxpu.Engine.Chat:input_type -> vxpu.ChatRequest
+	14, // 32: vxpu.Engine.Generate:input_type -> vxpu.GenerateRequest
+	18, // 33: vxpu.Engine.GetModelStats:input_type -> vxpu.GetModelStatsRequest
+	22, // 34: vxpu.Engine.ExplainModel:input_type -> vxpu.ExplainModelRequest
+	33, // 35: vxpu.Engine.TokenizeChat:input_type -> vxpu.TokenizeChatRequest
+	35, // 36: vxpu.Engine.GetVocab:input_type -> vxpu.GetVocabRequest
+	3,  // 37: vxpu.Executor.LoadModel:input_type -> vxpu.LoadModelRequest
+	7,  // 38: vxpu.Executor.NewSession:input_type -> vxpu.NewSessionRequest
+	12, // 39: vxpu.Executor.ExecuteChat:input_type -> vxpu.ExecuteChatRequest
+	16, // 40: vxpu.Executor.Execute:input_type -> vxpu.ExecuteRequest
+	20, // 41: vxpu.Executor.Describe:input_type -> vxpu.DescribeRequest
+	24, // 42: vxpu.Executor.DescribeNodes:input_type -> vxpu.DescribeNodesRequest
+	26, // 43: vxpu.Executor.ServeNodes:input_type -> vxpu.ServeNodesRequest
+	28, // 44: vxpu.Executor.ServeRange:input_type -> vxpu.ServeRangeRequest
+	30, // 45: vxpu.Executor.GetLoad:input_type -> vxpu.GetLoadRequest
+	33, // 46: vxpu.Executor.TokenizeChat:input_type -> vxpu.TokenizeChatRequest
+	35, // 47: vxpu.Executor.GetVocab:input_type -> vxpu.GetVocabRequest
+	37, // 48: vxpu.Compiler.Compile:input_type -> vxpu.CompileRequest
+	40, // 49: vxpu.Compiler.CompileBodies:input_type -> vxpu.CompileBodiesRequest
+	4,  // 50: vxpu.Engine.LoadModel:output_type -> vxpu.LoadModelResponse
+	6,  // 51: vxpu.Engine.RegisterModel:output_type -> vxpu.RegisterModelResponse
+	8,  // 52: vxpu.Engine.NewSession:output_type -> vxpu.NewSessionResponse
+	11, // 53: vxpu.Engine.Chat:output_type -> vxpu.ChatResponse
+	15, // 54: vxpu.Engine.Generate:output_type -> vxpu.GenerateResponse
+	19, // 55: vxpu.Engine.GetModelStats:output_type -> vxpu.GetModelStatsResponse
+	23, // 56: vxpu.Engine.ExplainModel:output_type -> vxpu.ExplainModelResponse
+	34, // 57: vxpu.Engine.TokenizeChat:output_type -> vxpu.TokenizeChatResponse
+	36, // 58: vxpu.Engine.GetVocab:output_type -> vxpu.GetVocabResponse
+	4,  // 59: vxpu.Executor.LoadModel:output_type -> vxpu.LoadModelResponse
+	8,  // 60: vxpu.Executor.NewSession:output_type -> vxpu.NewSessionResponse
+	13, // 61: vxpu.Executor.ExecuteChat:output_type -> vxpu.ExecuteChatResponse
+	17, // 62: vxpu.Executor.Execute:output_type -> vxpu.ExecuteResponse
+	21, // 63: vxpu.Executor.Describe:output_type -> vxpu.DescribeResponse
+	25, // 64: vxpu.Executor.DescribeNodes:output_type -> vxpu.DescribeNodesResponse
+	27, // 65: vxpu.Executor.ServeNodes:output_type -> vxpu.ServeNodesResponse
+	29, // 66: vxpu.Executor.ServeRange:output_type -> vxpu.ServeRangeResponse
+	31, // 67: vxpu.Executor.GetLoad:output_type -> vxpu.GetLoadResponse
+	34, // 68: vxpu.Executor.TokenizeChat:output_type -> vxpu.TokenizeChatResponse
+	36, // 69: vxpu.Executor.GetVocab:output_type -> vxpu.GetVocabResponse
+	38, // 70: vxpu.Compiler.Compile:output_type -> vxpu.CompileResponse
+	41, // 71: vxpu.Compiler.CompileBodies:output_type -> vxpu.CompileBodiesResponse
+	50, // [50:72] is the sub-list for method output_type
+	28, // [28:50] is the sub-list for method input_type
+	28, // [28:28] is the sub-list for extension type_name
+	28, // [28:28] is the sub-list for extension extendee
+	0,  // [0:28] is the sub-list for field type_name
 }
 
 func init() { file_proto_vxpu_proto_init() }
@@ -3406,15 +3540,16 @@ func file_proto_vxpu_proto_init() {
 	if File_proto_vxpu_proto != nil {
 		return
 	}
-	file_proto_vxpu_proto_msgTypes[10].OneofWrappers = []any{}
-	file_proto_vxpu_proto_msgTypes[29].OneofWrappers = []any{}
+	file_proto_vxpu_proto_msgTypes[7].OneofWrappers = []any{}
+	file_proto_vxpu_proto_msgTypes[11].OneofWrappers = []any{}
+	file_proto_vxpu_proto_msgTypes[30].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_vxpu_proto_rawDesc), len(file_proto_vxpu_proto_rawDesc)),
 			NumEnums:      3,
-			NumMessages:   43,
+			NumMessages:   44,
 			NumExtensions: 0,
 			NumServices:   3,
 		},

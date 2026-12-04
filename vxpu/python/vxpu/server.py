@@ -467,6 +467,8 @@ class ExecutorServicer(vxpu_pb2_grpc.ExecutorServicer):
                 prefill_ms=float(reply["prefill_ms"]),
                 ms_per_token=float(reply["ms_per_token"]),
                 peak_gpu_bytes=int(reply.get("peak_gpu_bytes", 0)))
+            if reply.get("speculation") is not None:
+                chat_resp.speculation.CopyFrom(reply["speculation"])
             return vxpu_pb2.ExecuteChatResponse(
                 response=chat_resp,
                 telemetry_json=json.dumps(reply["telemetry"]) if "telemetry" in reply else "")
@@ -595,6 +597,8 @@ class ExecutorServicer(vxpu_pb2_grpc.ExecutorServicer):
                         prefill_ms=float(chunk["prefill_ms"]),
                         ms_per_token=float(chunk["ms_per_token"]),
                         peak_gpu_bytes=int(chunk.get("peak_gpu_bytes", 0)))
+                    if chunk.get("speculation") is not None:
+                        gen_resp.speculation.CopyFrom(chunk["speculation"])
                     exec_resp = vxpu_pb2.ExecuteResponse(
                         response=gen_resp,
                         telemetry_json=(json.dumps(chunk["telemetry"])

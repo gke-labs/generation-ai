@@ -469,10 +469,17 @@ assert report["speculative"]["tok_per_sec"] > 0, f"missing speculative tok_per_s
 assert report["torch_compile"]["peak_gpu_bytes"] > 0, f"missing torch_compile peak_gpu_bytes: {report}"
 assert report["optimized"]["peak_gpu_bytes"] > 0, f"missing peak_gpu_bytes: {report}"
 assert report["speculative"]["peak_gpu_bytes"] > 0, f"missing speculative peak_gpu_bytes: {report}"
+assert report["speculative"]["depth"] > 0, f"missing speculative depth: {report}"
+assert report["speculative"]["accepted_drafts_a_step"] >= 0, f"missing accepted_drafts_a_step: {report}"
+assert report["speculative"]["tokens_a_stream_a_step"] >= 1.0, f"missing tokens_a_stream_a_step: {report}"
+assert report["speculative"]["median_draft_ms"] > 0, f"missing median_draft_ms: {report}"
+assert report["speculative"]["median_verify_ms"] > 0, f"missing median_verify_ms: {report}"
+assert "depth" not in report["optimized"], f"unexpected speculative telemetry on optimized: {report}"
 assert report["torch_compile"]["plan_hash"] != report["baseline"]["plan_hash"], f"torch_compile reused baseline plan: {report}"
 assert report["torch_compile"]["plan_hash"] != report["optimized"]["plan_hash"], f"torch_compile reused optimized plan: {report}"
 assert report["explain"]["total_segments"] > 0, f"missing explain breakdown: {report}"
 ' "${BENCH_TINY_OUT}/bench-report.json"
+grep -F -q "### Speculative Breakdown" "${BENCH_TINY_OUT}/bench-summary.md"
 rm -rf "${BENCH_TINY_OUT}"
 
 # Print the read op's kernel-check line on the runner's GPU card.
