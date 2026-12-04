@@ -308,7 +308,7 @@ func (h *Harness) installPythonEnv(ctx context.Context, torchVersion string) err
 		"XDG_CACHE_HOME="+xdgCacheDir,
 	)
 	venvDir := filepath.Join(h.cfg.CacheDir, "venv")
-	if err := runLoggedCommand(ctx, h.repoRoot, uvEnv, uvPath, "venv", "--python", "3.13", venvDir); err != nil {
+	if err := runLoggedCommand(ctx, h.repoRoot, uvEnv, uvPath, "venv", "--clear", "--python", "3.13", venvDir); err != nil {
 		return fmt.Errorf("creating Python virtual environment: %w", err)
 	}
 	h.venvDir = venvDir

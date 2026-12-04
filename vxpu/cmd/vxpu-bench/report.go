@@ -174,11 +174,17 @@ type tensorDesc struct {
 	Dtype  string  `json:"dtype"`
 }
 
+type modelConfigDoc struct {
+	NumExperts       int64 `json:"num_experts"`
+	NumLocalExperts  int64 `json:"num_local_experts"`
+	NumExpertsPerTok int64 `json:"num_experts_per_tok"`
+	TopKExperts      int64 `json:"top_k_experts"`
+}
+
 type manifestDoc struct {
 	Config struct {
-		NumExperts       int64 `json:"num_experts"`
-		NumLocalExperts  int64 `json:"num_local_experts"`
-		NumExpertsPerTok int64 `json:"num_experts_per_tok"`
+		modelConfigDoc
+		TextConfig *modelConfigDoc `json:"text_config"`
 	} `json:"config"`
 	Tensors map[string]tensorDesc `json:"tensors"`
 }
@@ -228,15 +234,25 @@ func scoreCandidateRun(base AskRun, cand AskRun, floorMs float64) (AskRun, float
 	return cand, speedup, match
 }
 
+func isEmbeddingLookupWeight(fqn string) bool {
+	return strings.HasSuffix(fqn, "embed_tokens.weight") ||
+		strings.HasSuffix(fqn, "embed_tokens_per_layer.weight") ||
+		strings.Contains(fqn, ".embed.")
+}
+
 func estimateActiveDecodeBytes(manifest manifestDoc, binding bindingDoc) int64 {
-	numExperts := max(manifest.Config.NumExperts, manifest.Config.NumLocalExperts, 1)
-	topK := max(manifest.Config.NumExpertsPerTok, 1)
+	cfg := manifest.Config.modelConfigDoc
+	if cfg.NumExperts == 0 && cfg.NumLocalExperts == 0 && manifest.Config.TextConfig != nil {
+		cfg = *manifest.Config.TextConfig
+	}
+	numExperts := max(cfg.NumExperts, cfg.NumLocalExperts, 1)
+	topK := max(cfg.NumExpertsPerTok, cfg.TopKExperts, 1)
 
 	var active int64
 	for fqn, ref := range binding.Bound {
 		nBytes := descBytes(ref)
 		switch {
-		case (strings.HasSuffix(fqn, "embed_tokens.weight") || strings.Contains(fqn, ".embed.")) && len(ref.Shape) > 0 && ref.Shape[0] > 0:
+		case isEmbeddingLookupWeight(fqn) && len(ref.Shape) > 0 && ref.Shape[0] > 0:
 			active += nBytes / ref.Shape[0]
 		case strings.Contains(fqn, ".experts.") && numExperts > 1 && len(ref.Shape) > 0 && ref.Shape[0] == numExperts:
 			active += (nBytes / numExperts) * min(topK, numExperts)

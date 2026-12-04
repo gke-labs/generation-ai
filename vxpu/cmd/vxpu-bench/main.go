@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// vxpu-bench drives the end-to-end 4-bit Qwen3-MoE L4 benchmark through
-// modelstore, vxpu-agent, vxpu-router, and vxpu ask across --plain-torch,
-// --torch-compile, --goal=speed, and optional --draft-model speculation.
+// vxpu-bench drives the end-to-end L4 model benchmark through modelstore,
+// vxpu-agent, vxpu-router, and vxpu ask across --plain-torch, --torch-compile,
+// --goal=speed, and optional --draft-model speculation.
 package main
 
 import (
@@ -165,7 +165,7 @@ func parseConfig(args []string, getenv func(string) string) (Config, error) {
 
 	flags := flag.NewFlagSet("vxpu-bench", flag.ContinueOnError)
 	klog.InitFlags(flags)
-	flags.StringVar(&cfg.Model, "model", cfg.Model, "Hugging Face 4-bit AWQ/GPTQ model repo ID")
+	flags.StringVar(&cfg.Model, "model", cfg.Model, "Hugging Face model repo ID")
 	flags.StringVar(&cfg.DraftModel, "draft-model", cfg.DraftModel, "optional draft model repo ID (or 'tiny') for speculative decoding")
 	flags.IntVar(&cfg.SpecStepTokens, "step-tokens", cfg.SpecStepTokens, "step-tokens count exported for speculative verification")
 	flags.BoolVar(&cfg.Tiny, "tiny", cfg.Tiny, "run against the tiny 3-shard AWQ fixture via local HF mirror")
