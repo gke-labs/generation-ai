@@ -56,7 +56,16 @@ func TestBuildReportActiveBytesAndFormatting(t *testing.T) {
 	}
 
 	tc := AskRun{PlanHash: "tc", TokenIDs: []int32{10, 20, 30, 40}, MsPerToken: 5.0, TokPerSec: 200.0, PeakGPUBytes: 2 * 1024 * 1024}
-	spec := AskRun{PlanHash: "spec", TokenIDs: []int32{10, 20, 30, 40}, MsPerToken: 2.5, TokPerSec: 400.0, PeakGPUBytes: 3 * 1024 * 1024}
+	spec := AskRun{
+		PlanHash: "spec", TokenIDs: []int32{10, 20, 30, 40}, MsPerToken: 2.5, TokPerSec: 400.0, PeakGPUBytes: 3 * 1024 * 1024,
+		SpeculationTelemetry: &SpeculationTelemetry{
+			Depth:               3,
+			AcceptedDraftsAStep: 1.75,
+			TokensAStreamAStep:  2.75,
+			MedianDraftMs:       1.425,
+			MedianVerifyMs:      5.375,
+		},
+	}
 	explain := ExplainSummary{TotalSegments: 3, SegmentRun: "SEGMENT_RUN_PACKAGE", TotalCallSites: 10, PlannedCallSites: 10}
 
 	report, err := BuildReport(ReportInput{
@@ -99,12 +108,91 @@ func TestBuildReportActiveBytesAndFormatting(t *testing.T) {
 	if roundTrip["tokens_match"] != true || roundTrip["torch_compile_tokens_match"] != true || roundTrip["speculative_tokens_match"] != true {
 		t.Errorf("unexpected token match flags: %v", roundTrip)
 	}
+	specJSON, ok := roundTrip["speculative"].(map[string]any)
+	if !ok {
+		t.Fatalf("missing speculative section in bench-report.json: %v", roundTrip)
+	}
+	if specJSON["depth"] != float64(3) ||
+		specJSON["accepted_drafts_a_step"] != 1.75 ||
+		specJSON["tokens_a_stream_a_step"] != 2.75 ||
+		specJSON["median_draft_ms"] != 1.425 ||
+		specJSON["median_verify_ms"] != 5.375 {
+		t.Errorf("unexpected speculative telemetry in bench-report.json: %v", specJSON)
+	}
+	optJSON, ok := roundTrip["optimized"].(map[string]any)
+	if !ok {
+		t.Fatalf("missing optimized section in bench-report.json: %v", roundTrip)
+	}
+	for _, key := range []string{"depth", "accepted_drafts_a_step", "tokens_a_stream_a_step", "median_draft_ms", "median_verify_ms"} {
+		if _, exists := optJSON[key]; exists {
+			t.Errorf("unexpected speculative field %q on optimized section: %v", key, optJSON)
+		}
+	}
 	stepBytes, err := os.ReadFile(summaryPath)
 	if err != nil {
 		t.Fatalf("reading step summary: %v", err)
 	}
 	if !strings.Contains(string(stepBytes), "| Speculative (`--goal=speed` + `tiny/qwen3-draft`) |") {
 		t.Errorf("step summary missing speculative row: %s", string(stepBytes))
+	}
+	wantBreakdown := "- **Depth**: 3, **Accepted drafts/step**: 1.75, **Tokens/step**: 2.75, **Median draft**: 1.425 ms, **Median verify**: 5.375 ms"
+	if !strings.Contains(string(stepBytes), "### Speculative Breakdown") || !strings.Contains(string(stepBytes), wantBreakdown) {
+		t.Errorf("step summary missing speculative breakdown:\ngot:\n%s\nwant substring:\n%s", string(stepBytes), wantBreakdown)
+	}
+}
+
+func TestSpeculativeTelemetryOmittedWithoutDraftAndRoundTripsZeroAccepted(t *testing.T) {
+	artDir := t.TempDir()
+	if err := writeJSONFile(filepath.Join(artDir, "manifest.json"), map[string]any{}, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJSONFile(filepath.Join(artDir, "binding.json"), map[string]any{}, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Without --draft-model, bench-report.json omits the speculative section and
+	// bench-summary.md omits the Speculative Breakdown section.
+	noSpecReport, err := BuildReport(ReportInput{
+		ArtifactDir:  artDir,
+		Model:        "m",
+		MachineKind:  "gpu:nvidia l4",
+		BandwidthGBs: 300,
+		Baseline:     AskRun{TokenIDs: []int32{1, 2, 3}, MsPerToken: 10.0, TokPerSec: 100.0},
+		Optimized:    AskRun{TokenIDs: []int32{1, 2, 3, 4}, MsPerToken: 4.0, TokPerSec: 250.0},
+	}, ExplainSummary{})
+	if err != nil {
+		t.Fatalf("BuildReport(no draft): %v", err)
+	}
+	rawNoSpec, err := json.Marshal(noSpecReport)
+	if err != nil {
+		t.Fatalf("marshal no-spec report: %v", err)
+	}
+	var decodedNoSpec map[string]any
+	if err := json.Unmarshal(rawNoSpec, &decodedNoSpec); err != nil {
+		t.Fatalf("unmarshal no-spec report: %v", err)
+	}
+	if _, exists := decodedNoSpec["speculative"]; exists {
+		t.Errorf("expected speculative section omitted without --draft-model: %v", decodedNoSpec)
+	}
+	if md := FormatMarkdown(noSpecReport); strings.Contains(md, "Speculative Breakdown") {
+		t.Errorf("expected Speculative Breakdown omitted without --draft-model:\n%s", md)
+	}
+
+	// Verify AskRun JSON round-trips zero accepted_drafts_a_step without dropping it.
+	askJSON := `{"token_ids":[1,2,3],"generated":3,"ms_per_token":12.5,"tok_per_sec":80,"depth":2,"accepted_drafts_a_step":0,"tokens_a_stream_a_step":1,"median_draft_ms":2.1,"median_verify_ms":10.4}`
+	var run AskRun
+	if err := json.Unmarshal([]byte(askJSON), &run); err != nil {
+		t.Fatalf("unmarshal AskRun: %v", err)
+	}
+	if run.SpeculationTelemetry == nil || run.Depth != 2 || run.AcceptedDraftsAStep != 0 || run.TokensAStreamAStep != 1.0 || run.MedianDraftMs != 2.1 || run.MedianVerifyMs != 10.4 {
+		t.Fatalf("unexpected AskRun speculation telemetry: %+v", run.SpeculationTelemetry)
+	}
+	reencoded, err := json.Marshal(run)
+	if err != nil {
+		t.Fatalf("marshal AskRun: %v", err)
+	}
+	if !strings.Contains(string(reencoded), `"accepted_drafts_a_step":0`) {
+		t.Errorf("expected zero accepted_drafts_a_step preserved in JSON: %s", string(reencoded))
 	}
 }
 
@@ -219,5 +307,9 @@ func TestBenchQwen3L4Tiny(t *testing.T) {
 	}
 	if report.Baseline.TokPerSec <= 0 || report.TorchCompile.TokPerSec <= 0 || report.Optimized.TokPerSec <= 0 || report.Speculative.TokPerSec <= 0 {
 		t.Errorf("expected positive tok/s across all modes: %+v", report)
+	}
+	st := report.Speculative.SpeculationTelemetry
+	if st == nil || st.Depth <= 0 || st.TokensAStreamAStep < 1.0 || st.MedianDraftMs <= 0 || st.MedianVerifyMs <= 0 {
+		t.Errorf("expected populated speculative telemetry, got: %+v", st)
 	}
 }

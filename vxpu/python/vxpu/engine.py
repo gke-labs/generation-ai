@@ -1482,6 +1482,7 @@ class Engine:
             "prefill_ms": stats["prefill_ms"],
             "ms_per_token": stats["ms_per_token"],
             "peak_gpu_bytes": stats.get("peak_gpu_bytes", 0),
+            **({"speculation": stats["speculation"]} if "speculation" in stats else {}),
             **({"telemetry": stats["telemetry"]} if "telemetry" in stats else {}),
         }
 
@@ -1869,7 +1870,7 @@ class Engine:
                         logits_start_pos=len(token_ids),
                         max_emit=remaining,
                         eos_ids=eos_set,
-                        timings=spec_timings if record_steps else None,
+                        timings=spec_timings,
                     )
                     eligible_positions = min(spec_cfg.depth, remaining - 1)
                     for j in range(eligible_positions):
@@ -1929,19 +1930,31 @@ class Engine:
                 loop_s / max(len(token_ids), 1) * 1e3, 3),
             "peak_gpu_bytes": peak_gpu_bytes,
         }
+        median_draft_ms = (
+            float(statistics.median(t.draft_ms for t in spec_timings))
+            if spec_timings
+            else None
+        )
+        median_verify_ms = (
+            float(statistics.median(t.verify_ms for t in spec_timings))
+            if spec_timings
+            else None
+        )
+        if spec_cfg is not None:
+            spec_stats = vxpu_pb2.SpeculationStats(
+                depth=spec_cfg.depth,
+                decode_steps=decode_steps,
+                drafted_by_position=drafted_by_position,
+                accepted_by_position=accepted_by_position,
+            )
+            if median_draft_ms is not None:
+                spec_stats.median_draft_ms = median_draft_ms
+            if median_verify_ms is not None:
+                spec_stats.median_verify_ms = median_verify_ms
+            done["speculation"] = spec_stats
         if recorder is not None:
             done["telemetry"] = recorder.result(plan_record(self.explain()))
         if need_record:
-            median_draft_ms = (
-                float(statistics.median(t.draft_ms for t in spec_timings))
-                if spec_timings
-                else None
-            )
-            median_verify_ms = (
-                float(statistics.median(t.verify_ms for t in spec_timings))
-                if spec_timings
-                else None
-            )
             run_record = self.build_run_record(
                 token_ids,
                 step_times,

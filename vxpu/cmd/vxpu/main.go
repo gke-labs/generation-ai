@@ -102,6 +102,19 @@ func main() {
 	}
 }
 
+type askSpeculation struct {
+	// Depth is the fixed draft depth executed during speculative decode steps.
+	Depth int32 `json:"depth"`
+	// AcceptedDraftsAStep is the mean number of draft tokens accepted per decode step.
+	AcceptedDraftsAStep float64 `json:"accepted_drafts_a_step"`
+	// TokensAStreamAStep is the mean number of tokens emitted per decode step.
+	TokensAStreamAStep float64 `json:"tokens_a_stream_a_step"`
+	// MedianDraftMs is the median host wall time spent proposing draft tokens per speculative step in milliseconds.
+	MedianDraftMs float64 `json:"median_draft_ms"`
+	// MedianVerifyMs is the median host wall time spent running target verification per speculative step in milliseconds.
+	MedianVerifyMs float64 `json:"median_verify_ms"`
+}
+
 type askResult struct {
 	// PlanHash is the plan identity confirmed by the router for this session.
 	PlanHash string `json:"plan_hash,omitempty"`
@@ -119,6 +132,8 @@ type askResult struct {
 	TokPerSec float64 `json:"tok_per_sec"`
 	// PeakGPUBytes is the peak GPU memory allocated during the turn in bytes.
 	PeakGPUBytes int64 `json:"peak_gpu_bytes"`
+	// askSpeculation holds speculative decoding metrics when speculation ran during the turn.
+	*askSpeculation
 }
 
 func cmdAsk(ctx context.Context, args []string) error {
@@ -404,6 +419,11 @@ func runAskTurn(ctx context.Context, client pb.EngineClient, prompt string, prom
 				res.PrefillMs = chunk.GetPrefillMs()
 				res.MsPerToken = chunk.GetMsPerToken()
 				res.PeakGPUBytes = chunk.GetPeakGpuBytes()
+				spec, err := deriveAskSpeculation(chunk.GetSpeculation())
+				if err != nil {
+					return askResult{}, err
+				}
+				res.askSpeculation = spec
 			}
 		}
 	} else {
@@ -420,11 +440,40 @@ func runAskTurn(ctx context.Context, client pb.EngineClient, prompt string, prom
 		res.PrefillMs = reply.GetPrefillMs()
 		res.MsPerToken = reply.GetMsPerToken()
 		res.PeakGPUBytes = reply.GetPeakGpuBytes()
+		spec, err := deriveAskSpeculation(reply.GetSpeculation())
+		if err != nil {
+			return askResult{}, err
+		}
+		res.askSpeculation = spec
 	}
 	if res.MsPerToken > 0 {
 		res.TokPerSec = 1000.0 / float64(res.MsPerToken)
 	}
 	return res, nil
+}
+
+func deriveAskSpeculation(spec *pb.SpeculationStats) (*askSpeculation, error) {
+	if spec == nil {
+		return nil, nil
+	}
+	metrics, err := kernelplan.DeriveSpeculationMetrics(&planpb.PlanExecutionStats{
+		DecodeSteps:        proto.Int64(spec.GetDecodeSteps()),
+		DraftedByPosition:  spec.GetDraftedByPosition(),
+		AcceptedByPosition: spec.GetAcceptedByPosition(),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("invalid speculation stats from executor: %w", err)
+	}
+	if !metrics.HasSpeculation {
+		return nil, nil
+	}
+	return &askSpeculation{
+		Depth:               spec.GetDepth(),
+		AcceptedDraftsAStep: metrics.AcceptedDraftsAStep,
+		TokensAStreamAStep:  metrics.TokensAStreamAStep,
+		MedianDraftMs:       spec.GetMedianDraftMs(),
+		MedianVerifyMs:      spec.GetMedianVerifyMs(),
+	}, nil
 }
 
 func writeAskResult(out io.Writer, prompt string, res askResult, elapsed time.Duration, asJSON bool) error {
@@ -440,13 +489,20 @@ func writeAskResult(out io.Writer, prompt string, res askResult, elapsed time.Du
 	if res.PeakGPUBytes > 0 {
 		vram = fmt.Sprintf(", %.1f MiB peak VRAM", float64(res.PeakGPUBytes)/(1024*1024))
 	}
+	specInfo := ""
+	if res.askSpeculation != nil {
+		specInfo = fmt.Sprintf(
+			", spec depth=%d accepted=%.2f/step tokens=%.2f/step draft=%.3fms verify=%.3fms",
+			res.Depth, res.AcceptedDraftsAStep, res.TokensAStreamAStep, res.MedianDraftMs, res.MedianVerifyMs,
+		)
+	}
 	if len(res.TokenIDs) > 0 {
-		_, err := fmt.Fprintf(out, "tokens: %v\n(%d tokens, %.3f ms/token, %.2f tok/s%s, %.1fs round trip)\n",
-			res.TokenIDs, res.Generated, res.MsPerToken, res.TokPerSec, vram, elapsed.Seconds())
+		_, err := fmt.Fprintf(out, "tokens: %v\n(%d tokens, %.3f ms/token, %.2f tok/s%s%s, %.1fs round trip)\n",
+			res.TokenIDs, res.Generated, res.MsPerToken, res.TokPerSec, vram, specInfo, elapsed.Seconds())
 		return err
 	}
-	_, err := fmt.Fprintf(out, "\n>>> %s\n%s\n\n(%d tokens, %.3f ms/token, %.2f tok/s%s, %.1fs round trip)\n",
-		prompt, res.Text, res.Generated, res.MsPerToken, res.TokPerSec, vram, elapsed.Seconds())
+	_, err := fmt.Fprintf(out, "\n>>> %s\n%s\n\n(%d tokens, %.3f ms/token, %.2f tok/s%s%s, %.1fs round trip)\n",
+		prompt, res.Text, res.Generated, res.MsPerToken, res.TokPerSec, vram, specInfo, elapsed.Seconds())
 	return err
 }
 
