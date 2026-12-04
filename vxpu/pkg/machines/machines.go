@@ -209,6 +209,8 @@ func Lookup(name string) (*Machine, error) {
 // cardAliases maps common short names and driver strings to catalog GPU names.
 var cardAliases = map[string]string{
 	"l4":             "nvidia l4",
+	"t4":             "nvidia tesla t4",
+	"nvidia t4":      "nvidia tesla t4",
 	"a100-40gb":      "nvidia a100-sxm4-40gb",
 	"a100-sxm4-40gb": "nvidia a100-sxm4-40gb",
 	"h100":           "nvidia h100 80gb hbm3",
@@ -297,10 +299,14 @@ func matchGPU(p *pb.Probe, at func(string) *Machine) *Machine {
 		return at("a3-highgpu-8g")
 	case strings.Contains(gpu, "a100") && p.GpuCount <= 1:
 		return at("a2-highgpu-1g")
+	case strings.Contains(gpu, "l4") && p.GpuCount <= 1:
+		return at("g2-standard-8")
 	case strings.Contains(gpu, "l4") && p.GpuCount == 2:
 		return at("g2-standard-24")
 	case strings.Contains(gpu, "l4") && p.GpuCount == 4:
 		return at("g2-standard-48")
+	case strings.Contains(gpu, "t4") && p.GpuCount <= 1:
+		return at("n1-standard-8-t4")
 	case isM4Pro(gpu):
 		return at("mac-m4-pro")
 	}
@@ -318,6 +324,9 @@ func matchCPU(p *pb.Probe, at func(string) *Machine) *Machine {
 		}
 		if p.CpuThreads >= 120 {
 			return at("c3d-standard-180")
+		}
+		if p.CpuThreads > 0 && p.CpuThreads <= 24 {
+			return at("c3d-standard-16")
 		}
 		return at("c3d-standard-60")
 	case strings.Contains(cpu, "9b45") || strings.Contains(cpu, "turin") || strings.Contains(cpu, "9005"):

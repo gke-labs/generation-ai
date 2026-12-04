@@ -190,11 +190,12 @@ func gemvBandwidth(m *machines.Machine) float64 {
 }
 
 // cpuDenseBandwidth is what a decode step's dense half runs at on m's
-// CPU, in weight bytes a second: measured, or the c3d-standard-60's. On a
-// CPU it is not memory-bound (the c3d's: 9.9 GB in 1.49 s, 6.65 GB/s,
-// against the 121 GB/s its expert kernel reads at): attention, the
-// compressor and the hyper-connections are CPU ops, so scaling another
-// CPU's memory bandwidth would not estimate it.
+// CPU, in weight bytes a second: measured, or the c3d-standard-60's
+// scaled by physical cores. On a CPU it is not memory-bound (the c3d's:
+// 9.9 GB in 1.49 s, 6.65 GB/s, against the 121 GB/s its expert kernel
+// reads at): attention, the compressor and the hyper-connections are CPU
+// ops, so scaling by cores approximates unmeasured CPUs better than
+// memory bandwidth or an unscaled constant.
 func cpuDenseBandwidth(m *machines.Machine) (float64, string) {
 	if v, ok := m.Measured["cpu_dense_bytes_per_sec"].(float64); ok {
 		return v, "measured on " + m.Name
@@ -204,6 +205,10 @@ func cpuDenseBandwidth(m *machines.Machine) (float64, string) {
 		return cpuKernelBandwidth(m), fmt.Sprintf("estimated: the CPU's dense kernels are not measured (%v)", err)
 	}
 	if v, ok := c3d.Measured["cpu_dense_bytes_per_sec"].(float64); ok {
+		if m.CPU.Cores > 0 && c3d.CPU.Cores > 0 && m.CPU.Cores != c3d.CPU.Cores {
+			scaled := v * float64(m.CPU.Cores) / float64(c3d.CPU.Cores)
+			return scaled, fmt.Sprintf("estimated: c3d-standard-60 scaled by cores (%d/%d)", m.CPU.Cores, c3d.CPU.Cores)
+		}
 		return v, "estimated: measured on a c3d-standard-60, not on " + m.Name
 	}
 	return cpuKernelBandwidth(m), "estimated: the CPU's dense kernels are not measured"

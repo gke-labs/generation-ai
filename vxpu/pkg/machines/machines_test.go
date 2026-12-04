@@ -93,6 +93,7 @@ func TestMatch(t *testing.T) {
 		probe *pb.Probe
 		want  string
 	}{
+		{&pb.Probe{Cpu: "AMD EPYC 9B14 64-Core Processor", CpuThreads: 16}, "c3d-standard-16"},
 		{&pb.Probe{Cpu: "AMD EPYC 9B14 64-Core Processor", CpuThreads: 60}, "c3d-standard-60"},
 		{&pb.Probe{Cpu: "AMD EPYC 9B14 64-Core Processor", CpuThreads: 180}, "c3d-standard-180"},
 		{&pb.Probe{Cpu: "AMD EPYC 9B14 64-Core Processor", CpuThreads: 180, RamBytes: 1400 << 30}, "c3d-highmem-180"},
@@ -108,9 +109,11 @@ func TestMatch(t *testing.T) {
 		{&pb.Probe{Gpu: "NVIDIA H100 80GB HBM3", GpuCount: 1}, ""},
 		{&pb.Probe{Gpu: "NVIDIA A100-SXM4-40GB", GpuCount: 1}, "a2-highgpu-1g"},
 		{&pb.Probe{Gpu: "NVIDIA A100-SXM4-40GB", GpuCount: 8}, ""},
+		{&pb.Probe{Gpu: "NVIDIA L4", GpuCount: 1}, "g2-standard-8"},
 		{&pb.Probe{Gpu: "NVIDIA L4", GpuCount: 2, Cpu: "AMD EPYC 9B45"}, "g2-standard-24"}, // a GPU decides, not the CPU
 		{&pb.Probe{Gpu: "NVIDIA L4", GpuCount: 4, GpuMemoryBytes: 23_659_151_360}, "g2-standard-48"},
-		{&pb.Probe{Gpu: "NVIDIA L4", GpuCount: 1}, ""},
+		{&pb.Probe{Gpu: "NVIDIA L4", GpuCount: 8}, ""},
+		{&pb.Probe{Gpu: "NVIDIA Tesla T4", GpuCount: 1}, "n1-standard-8-t4"},
 		{&pb.Probe{Gpu: "NVIDIA RTX A6000", GpuCount: 1}, ""},
 		// the memory tells apart siblings the name matches
 		{&pb.Probe{Gpu: "NVIDIA RTX PRO 6000 Blackwell Server Edition", GpuCount: 2, GpuMemoryBytes: 102_005_473_280}, "g4-standard-96"},
@@ -316,11 +319,11 @@ func TestCheck(t *testing.T) {
 		t.Errorf("Check error %q missing GPU difference", err.Error())
 	}
 
-	// 8. Pod with a smaller share (1x L4, 8 threads, 32 GB RAM) reported as unknown machine with facts.
+	// 8. Pod with a smaller share (1x L4, 4 threads, 16 GB RAM) reported as unknown machine with facts.
 	podShareProbe := &pb.Probe{
 		Cpu:        "Intel(R) Xeon(R) CPU @ 2.20GHz",
-		CpuThreads: 8,
-		RamBytes:   32e9,
+		CpuThreads: 4,
+		RamBytes:   16e9,
 		Gpu:        "NVIDIA L4",
 		GpuCount:   1,
 	}
@@ -332,10 +335,10 @@ func TestCheck(t *testing.T) {
 	} else {
 		errStr := err.Error()
 		for _, want := range []string{
-			"unknown machine (1x NVIDIA L4, Intel(R) Xeon(R) CPU @ 2.20GHz (8 threads), 32 GB RAM)",
+			"unknown machine (1x NVIDIA L4, Intel(R) Xeon(R) CPU @ 2.20GHz (4 threads), 16 GB RAM)",
 			"cards: expected 2x NVIDIA L4, got 1x NVIDIA L4",
-			"CPU threads: expected 24, got 8",
-			"RAM: expected 101 GB, got 32 GB",
+			"CPU threads: expected 24, got 4",
+			"RAM: expected 101 GB, got 16 GB",
 		} {
 			if !strings.Contains(errStr, want) {
 				t.Errorf("Check error %q missing %q", errStr, want)

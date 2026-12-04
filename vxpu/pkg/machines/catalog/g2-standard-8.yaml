@@ -1,0 +1,48 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: g2-standard-8
+description: GCP G2 instance with 1x NVIDIA L4 GPU (24 GB)
+cpu:
+  cores: 4
+  memory_bandwidth_bytes_per_sec: 70.4e9
+  model: "Intel(R) Xeon(R) CPU @ 2.20GHz (Cascade Lake)"
+  simd: avx512
+  threads: 8
+ram_bytes: 34359738368  # 32 GiB
+gpu_count: 1
+gpu:
+  memory_bandwidth_bytes_per_sec: 300e9
+  measured_read:
+    bytes_per_sec: 258.0e9
+    when: "2026-11-17"
+    where: "vxpu-gpu-l4 runner"
+    how: "kernel-check: vxpu::read gpu_triton 268435456"
+  memory_bytes: 23659151360  # 22.03 GiB
+  name: NVIDIA L4
+  pcie_bandwidth_bytes_per_sec: 32e9
+  pcie_gen: 4
+  pcie_lanes: 16
+  peak_compute_flops:
+    bf16: 121e12
+    fp32: 30.3e12
+    fp8: 242e12
+  sm_count: 58
+network:
+  bandwidth_bytes_per_sec: 1.25e9
+price:
+  on_demand_usd_per_hour: 0.848
+  spot_usd_per_hour: 0.254
+measured:
+  gpu_gemv_bytes_per_sec: 203e9

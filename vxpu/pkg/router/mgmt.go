@@ -72,28 +72,33 @@ var mgmtIndexTemplate = template.Must(template.New("mgmt-index").Funcs(template.
 			return "phase-idle"
 		}
 	},
-	"shortHash": func(h string) string {
-		if len(h) > 12 {
-			return h[:12]
-		}
-		return h
-	},
+	"shortHash":  shortHash,
 	"pathEscape": url.PathEscape,
 }).Parse(mgmtIndexHTML))
 
+func shortHash(h string) string {
+	if len(h) > 12 {
+		return h[:12]
+	}
+	return h
+}
+
 var (
-	errInstanceNotFound = stderrors.New("instance not found")
-	errPlanUnavailable  = stderrors.New("instance has no execution plan")
+	errInstanceNotFound     = stderrors.New("instance not found")
+	errPlanUnavailable      = stderrors.New("instance has no execution plan")
+	errEstimatesUnavailable = stderrors.New("instance has no artifact metadata for hardware estimates")
 )
 
 // ManagementHandler returns a read-only HTTP handler for the router management UI.
-// It serves the fleet status landing page at GET / and each instance's EXPLAIN
-// plan tree at GET /instances/{key}/plan. Both URLs return HTML by default and
+// It serves the fleet status landing page at GET /, each instance's EXPLAIN plan
+// tree at GET /instances/{key}/plan, and per-instance catalog hardware estimates
+// at GET /instances/{key}/estimates. Every URL returns HTML by default and
 // protobuf JSON when requested with Accept: application/json.
 func (s *Server) ManagementHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", s.handleMgmtIndex)
 	mux.HandleFunc("GET /instances/{key}/plan", s.handleMgmtInstancePlan)
+	mux.HandleFunc("GET /instances/{key}/estimates", s.handleMgmtInstanceEstimates)
 	return mux
 }
 
@@ -230,6 +235,7 @@ func reconcilerFleetInstance(snap InstanceSnapshot, srv *serverMgmtSnapshot) *pb
 		ObservedGeneration: snap.Status.ObservedGeneration,
 		PlanHash:           snap.Status.PlanHash,
 		HasPlan:            snap.HasPlan,
+		HasEstimates:       snap.HasEstimates,
 		LastError:          lastErr,
 		NextAttemptRfc3339: nextAttempt,
 	}

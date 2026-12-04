@@ -436,6 +436,8 @@ type InstanceSnapshot struct {
 	Endpoint string
 	// HasPlan reports whether the reconciler holds an execution plan for this instance.
 	HasPlan bool
+	// HasEstimates reports whether the reconciler holds manifest and binding metadata for hardware estimates.
+	HasEstimates bool
 }
 
 // InstancePlanData holds the execution plan and artifact inputs needed to render
@@ -445,6 +447,8 @@ type InstancePlanData struct {
 	Key string
 	// Model is the model name or repository recorded in desired state.
 	Model string
+	// Endpoint is the last resolved executor runtime endpoint for this instance.
+	Endpoint string
 	// Plan is a cloned copy of the execution plan emitted or supplied for this instance.
 	Plan *planpb.PlanFile
 	// DecodeGraph is the exported decode.pt2 archive bytes, if available.
@@ -473,13 +477,15 @@ func (r *ModelReconciler) Snapshot() []InstanceSnapshot {
 			st.Phase = InstancePhaseNotLoaded
 		}
 		hasPlan := inst.plan != nil || inst.desired.Request.GetPlanFile() != nil
+		hasEstimates := inst.desired.Request.GetManifestJson() != "" && inst.desired.Request.GetBindingJson() != ""
 		out = append(out, InstanceSnapshot{
-			Key:        key,
-			Model:      inst.desired.Model,
-			Generation: inst.desired.Generation,
-			Status:     st,
-			Endpoint:   inst.endpoint,
-			HasPlan:    hasPlan,
+			Key:          key,
+			Model:        inst.desired.Model,
+			Generation:   inst.desired.Generation,
+			Status:       st,
+			Endpoint:     inst.endpoint,
+			HasPlan:      hasPlan,
+			HasEstimates: hasEstimates,
 		})
 		return true
 	})
@@ -506,6 +512,7 @@ func (r *ModelReconciler) InstancePlan(key string) (InstancePlanData, bool) {
 	return InstancePlanData{
 		Key:          key,
 		Model:        inst.desired.Model,
+		Endpoint:     inst.endpoint,
 		Plan:         planCopy,
 		DecodeGraph:  inst.desired.Request.GetDecodeGraph(),
 		VerifyGraph:  inst.desired.Request.GetVerifyGraph(),

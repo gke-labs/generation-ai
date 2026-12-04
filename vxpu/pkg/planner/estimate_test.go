@@ -1,0 +1,197 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package planner
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+
+	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/machines"
+)
+
+func TestEstimateCatalog_StackedMoEModel(t *testing.T) {
+	// Representative ~16.5 GB stacked MoE model (similar to Qwen3-30B-A3B-GPTQ-Int4):
+	// 1.5 GB dense bound weights (plus 0.5 GB embed), 14.5 GB stacked across 16 expert parts
+	// with top-2 active, plus a 1 GB concatenated dense tensor (stack: false) that must not
+	// be divided by the expert count.
+	var tensors, parts []string
+	const numExperts = 16
+	const expertBytes = 900_000_000
+	for i := range numExperts {
+		tensors = append(tensors, fmt.Sprintf(`"e%d":{"length":%d}`, i, expertBytes))
+		parts = append(parts, fmt.Sprintf(`["e%d"]`, i))
+	}
+	tensors = append(tensors, `"q_shard0":{"length":300000000}`, `"q_shard1":{"length":300000000}`)
+	manifest := []byte(fmt.Sprintf(`{"config":{"num_experts_per_tok":2},"tensors":{%s}}`, strings.Join(tensors, ",")))
+	binding := []byte(fmt.Sprintf(`{
+		"bound": {
+			"model.embed_tokens.weight": {"length": 500000000, "dtype": "BF16"},
+			"model.layers.0.self_attn.weight": {"length": 1000000000, "dtype": "BF16"}
+		},
+		"stacked": {
+			"model.layers.0.mlp.experts": {"parts": [%s], "stack": true},
+			"model.layers.0.self_attn.q_proj": {"parts": [["q_shard0", "q_shard1"]], "stack": false}
+		}
+	}`, strings.Join(parts, ",")))
+
+	a, err := ReadArtifact(manifest, binding)
+	if err != nil {
+		t.Fatalf("ReadArtifact: %v", err)
+	}
+	dense, experts, active := ArtifactWeightSummary(a)
+	wantDense := int64(500_000_000 + 1_000_000_000 + numExperts*expertBytes + 600_000_000)
+	if dense != wantDense {
+		t.Fatalf("dense = %d, want %d", dense, wantDense)
+	}
+	if experts != 0 {
+		t.Fatalf("experts = %d, want 0", experts)
+	}
+	// Concatenated dense tensor (stack: false) is read whole; stacked experts scale by 2/16.
+	wantActive := int64(1_000_000_000) + int64(600_000_000) + int64(numExperts*expertBytes)*2/numExperts
+	if active != wantActive {
+		t.Fatalf("active = %d, want %d", active, wantActive)
+	}
+
+	ests := EstimateCatalog(a, "g2-standard-8", nil)
+	if len(ests) != len(machines.Names()) {
+		t.Fatalf("len(estimates) = %d, want %d", len(ests), len(machines.Names()))
+	}
+
+	byName := make(map[string]*pb.HardwareEstimate, len(ests))
+	var gpuCount, cpuCount, currentCount int
+	for _, e := range ests {
+		byName[e.Machine] = e
+		if e.IsGpu {
+			gpuCount++
+		} else {
+			cpuCount++
+		}
+		if e.IsCurrent {
+			currentCount++
+		}
+	}
+	if gpuCount == 0 || cpuCount == 0 {
+		t.Fatalf("expected both GPU and pure-CPU estimates, got gpu=%d cpu=%d", gpuCount, cpuCount)
+	}
+	if currentCount != 1 {
+		t.Fatalf("expected exactly 1 current machine, got %d", currentCount)
+	}
+
+	// Single-L4 benchmark shape must fit, apply the step-graph hint (no segmentMs penalty),
+	// be highlighted as current, and have pricing.
+	l4 := byName["g2-standard-8"]
+	if l4 == nil || !l4.Fits || !l4.IsCurrent || !l4.IsGpu {
+		t.Fatalf("unexpected g2-standard-8 estimate: %+v", l4)
+	}
+	wantL4Ms := 1e3 * float64(wantActive) / 203e9
+	if diff := l4.MsPerToken - wantL4Ms; diff < -1e-6 || diff > 1e-6 {
+		t.Errorf("g2-standard-8 MsPerToken = %.4f, want %.4f (step-graph hint must omit segmentMs)", l4.MsPerToken, wantL4Ms)
+	}
+	if l4.OnDemandUsdPerHour <= 0 || l4.OnDemandUsdPerMillionTokens <= 0 {
+		t.Errorf("g2-standard-8 missing pricing: %+v", l4)
+	}
+
+	// T4 (15 GiB usable VRAM) cannot fit 16.5 GB of weights.
+	t4 := byName["n1-standard-8-t4"]
+	if t4 == nil || t4.Fits || t4.InfeasibleReason == "" {
+		t.Fatalf("expected n1-standard-8-t4 to be infeasible with reason, got %+v", t4)
+	}
+
+	// Pure-CPU shapes must scale with core count: c3d-standard-180 > c3d-standard-60 > c3d-standard-16.
+	c16, c60, c180 := byName["c3d-standard-16"], byName["c3d-standard-60"], byName["c3d-standard-180"]
+	for _, cpu := range []*pb.HardwareEstimate{c16, c60, c180} {
+		if cpu == nil || !cpu.Fits || cpu.IsGpu {
+			t.Fatalf("expected pure-CPU machine to fit: %+v", cpu)
+		}
+		if cpu.TokensPerSec >= l4.TokensPerSec {
+			t.Errorf("%s throughput (%.2f tok/s) should be lower than L4 (%.2f tok/s)", cpu.Machine, cpu.TokensPerSec, l4.TokensPerSec)
+		}
+	}
+	if !(c180.TokensPerSec > c60.TokensPerSec && c60.TokensPerSec > c16.TokensPerSec) {
+		t.Errorf("expected pure-CPU throughput to scale with cores: c180=%.2f c60=%.2f c16=%.2f",
+			c180.TokensPerSec, c60.TokensPerSec, c16.TokensPerSec)
+	}
+
+	// Verify ordering: feasible fastest-first, infeasible last.
+	seenInfeasible := false
+	prevTok := 1e18
+	for _, e := range ests {
+		if !e.Fits {
+			seenInfeasible = true
+			continue
+		}
+		if seenInfeasible {
+			t.Fatalf("feasible machine %s appeared after infeasible machine", e.Machine)
+		}
+		if e.TokensPerSec > prevTok+1e-6 {
+			t.Errorf("estimates not sorted fastest-first: %s (%.2f) > prev (%.2f)", e.Machine, e.TokensPerSec, prevTok)
+		}
+		prevTok = e.TokensPerSec
+	}
+}
+
+func TestEstimateCatalog_LargeMoERAMInfeasibility(t *testing.T) {
+	// External-expert MoE model (~290 GB experts + 10 GB dense) fits only high-RAM machines.
+	a := Artifact{
+		DenseBytes:       10_000_000_000,
+		DecodeFP8Bytes:   7_000_000_000,
+		DecodeOtherBytes: 1_500_000_000,
+		TopK:             6,
+		Experts:          map[int]Layer{},
+	}
+	for i := range 40 {
+		a.Experts[i] = Layer{Experts: 384, BytesPerExpert: 18_800_000}
+	}
+
+	ests := EstimateCatalog(a, "g4-standard-96", nil)
+	byName := make(map[string]*pb.HardwareEstimate, len(ests))
+	for _, e := range ests {
+		byName[e.Machine] = e
+	}
+	if !byName["g4-standard-96"].Fits || !byName["g4-standard-96"].IsCurrent {
+		t.Errorf("expected g4-standard-96 to fit and be current: %+v", byName["g4-standard-96"])
+	}
+	if !byName["c3d-standard-180"].Fits {
+		t.Errorf("expected c3d-standard-180 (720 GiB RAM) to fit: %+v", byName["c3d-standard-180"])
+	}
+	if byName["g2-standard-8"].Fits || byName["g2-standard-8"].InfeasibleReason == "" {
+		t.Errorf("expected g2-standard-8 to be infeasible due to RAM: %+v", byName["g2-standard-8"])
+	}
+	// On c3d-standard-16 (64 GiB RAM, 41.2 GB RAM budget), 10 GB dense fits so experts fail
+	// against the remaining 31.2 GB budget, not the gross 41.2 GB budget.
+	c16 := byName["c3d-standard-16"]
+	if c16.Fits || !strings.Contains(c16.InfeasibleReason, "remaining RAM budget after 10.0 GB dense weights") {
+		t.Errorf("unexpected c3d-standard-16 infeasible reason: %+v", c16)
+	}
+
+	// When dense weights alone overflow CPU RAM on an external-expert MoE model,
+	// the reason must blame dense weights rather than experts.
+	denseOverflow := Artifact{
+		DenseBytes:       50_000_000_000,
+		DecodeOtherBytes: 50_000_000_000,
+		TopK:             2,
+		Experts:          map[int]Layer{0: {Experts: 8, BytesPerExpert: 100_000_000}},
+	}
+	c16Machine, err := machines.Lookup("c3d-standard-16")
+	if err != nil {
+		t.Fatalf("machines.Lookup: %v", err)
+	}
+	est := EstimateMachine(denseOverflow, c16Machine, nil, false)
+	if est.Fits || !strings.Contains(est.InfeasibleReason, "dense weights exceed") {
+		t.Errorf("expected dense-weight overflow reason on c3d-standard-16, got %+v", est)
+	}
+}
