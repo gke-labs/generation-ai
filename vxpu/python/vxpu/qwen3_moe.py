@@ -13,11 +13,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Thin model adapter for Qwen3-MoE (Qwen3-30B-A3B architecture).
+"""Thin model adapter for Qwen3-MoE and dense Qwen3 architectures.
 
-Keeps Qwen3-MoE architecture, Hugging Face safetensors naming, and packed INT4
-(AWQ and GPTQ) layout details inside the export boundary so engine.py, ops.py,
-lower.py, stepgraph.py, kernels/, and the Go planner stay model-agnostic.
+Keeps Qwen3-MoE and dense Qwen3 architecture, Hugging Face safetensors naming,
+and packed INT4 (AWQ and GPTQ) layout details inside the export boundary so
+engine.py, ops.py, lower.py, stepgraph.py, kernels/, and the Go planner stay
+model-agnostic.
 """
 
 from collections.abc import Mapping, Sequence
@@ -38,6 +39,8 @@ from .rehydrate import repack_int4
 from .speculation import DrafterSpec, DraftRuntime, ProgramCallable, SeparateModelDrafter
 
 MODEL_TYPE: str = "qwen3_moe"
+DENSE_MODEL_TYPE: str = "qwen3"
+MODEL_TYPES: tuple[str, ...] = (MODEL_TYPE, DENSE_MODEL_TYPE)
 _DTYPES: dict[str, torch.dtype] = {
     "bfloat16": torch.bfloat16, "BF16": torch.bfloat16,
     "float16": torch.float16, "F16": torch.float16,
@@ -64,7 +67,7 @@ class Int4QuantConfig:
 
 @dataclass(frozen=True)
 class Qwen3MoeConfig:
-    """Architecture settings parsed from a Qwen3-MoE config.json."""
+    """Architecture settings parsed from a Qwen3-MoE or dense Qwen3 config.json."""
 
     vocab_size: int
     hidden_size: int
@@ -85,12 +88,13 @@ class Qwen3MoeConfig:
     tie_word_embeddings: bool = False
     dtype: torch.dtype = torch.bfloat16
     quant: Int4QuantConfig | None = None
+    model_type: str = MODEL_TYPE
 
 
 def handles(manifest: dict[str, Any]) -> bool:
     """Returns whether this adapter handles the manifest's model configuration."""
     config = cast(dict[str, Any], manifest.get("config") or {})
-    if config.get("model_type") != MODEL_TYPE:
+    if config.get("model_type") not in MODEL_TYPES:
         return False
     qc_raw = config.get("quantization_config")
     if isinstance(qc_raw, dict) and cast(dict[str, Any], qc_raw).get("quant_method") == "fp8":
@@ -100,6 +104,7 @@ def handles(manifest: dict[str, Any]) -> bool:
 
 def config_from_dict(raw: dict[str, Any]) -> Qwen3MoeConfig:
     """Parses a Hugging Face config.json dictionary into Qwen3MoeConfig."""
+    model_type = str(raw.get("model_type") or MODEL_TYPE)
     hidden_size = int(raw["hidden_size"])
     num_heads = int(raw["num_attention_heads"])
     rope_raw = raw.get("rope_parameters")
@@ -159,7 +164,7 @@ def config_from_dict(raw: dict[str, Any]) -> Qwen3MoeConfig:
         moe_intermediate_size=int(raw.get("moe_intermediate_size", hidden_size)),
         num_hidden_layers=int(raw["num_hidden_layers"]),
         num_attention_heads=num_heads,
-        num_key_value_heads=int(raw["num_key_value_heads"]),
+        num_key_value_heads=int(raw.get("num_key_value_heads") or num_heads),
         head_dim=int(raw.get("head_dim") or (hidden_size // num_heads)),
         num_experts=int(raw.get("num_experts", raw.get("num_local_experts", 0))),
         num_experts_per_tok=int(raw.get("num_experts_per_tok", 1)),
@@ -172,6 +177,7 @@ def config_from_dict(raw: dict[str, Any]) -> Qwen3MoeConfig:
         tie_word_embeddings=bool(raw.get("tie_word_embeddings", False)),
         dtype=_DTYPES[dtype_name],
         quant=quant,
+        model_type=model_type,
     )
 
 
@@ -626,6 +632,8 @@ class Qwen3MoeForCausalLM(nn.Module):
         self.config = cfg
         self.model = Qwen3MoeModel(cfg, max_cache_len, tensors)
         self.lm_head = _make_linear("lm_head", cfg.hidden_size, cfg.vocab_size, False, cfg.dtype, tensors, cfg.quant)
+        if cfg.tie_word_embeddings and "lm_head.weight" not in tensors and isinstance(self.lm_head, nn.Linear):
+            self.lm_head.weight = self.model.embed_tokens.weight
 
     def forward(self, input_ids: torch.Tensor, cache_position: torch.Tensor) -> torch.Tensor:
         return cast(torch.Tensor, self.lm_head(self.model(input_ids, cache_position)))
@@ -1020,7 +1028,7 @@ def binding_extras(
     step_tokens: int | None = None,
 ) -> dict[str, Any]:
     """Builds model-specific metadata recorded in binding.json."""
-    extras: dict[str, Any] = {"model_type": MODEL_TYPE}
+    extras: dict[str, Any] = {"model_type": cfg.model_type}
     if step_tokens is not None and step_tokens > 1:
         extras["step_tokens"] = step_tokens
     int4_modules = sum(isinstance(m, (Int4Linear, Int4MoeExperts)) for m in model.modules())
