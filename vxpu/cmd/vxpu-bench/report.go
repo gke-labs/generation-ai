@@ -22,10 +22,16 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	planpb "github.com/gke-labs/generation-ai/vxpu/pkg/api/plan/v1alpha1"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/kernelplan"
+)
+
+const (
+	maxPromptSummaryRunes = 80
+	maxSummaryTokenIDs    = 8
 )
 
 var dtypeBytes = map[string]int64{
@@ -98,6 +104,10 @@ type BenchReport struct {
 	Model string `json:"model"`
 	// MachineKind is the target machine kind used for planning and compilation.
 	MachineKind string `json:"machine_kind"`
+	// Prompt is the text prompt tokenized for the benchmark, omitted when raw token IDs were supplied.
+	Prompt string `json:"prompt,omitempty"`
+	// PromptTokenIDs is the resolved sequence of prompt token IDs passed to every benchmark mode.
+	PromptTokenIDs []int32 `json:"prompt_token_ids,omitempty"`
 	// BandwidthGBs is the assumed HBM bandwidth in GB/s used to compute the latency floor.
 	BandwidthGBs float64 `json:"bandwidth_gbs"`
 	// ActiveBytesPerToken is the estimated weight bytes read per single-token decode step.
@@ -140,6 +150,10 @@ type ReportInput struct {
 	Model string
 	// MachineKind is the target machine kind recorded in the report.
 	MachineKind string
+	// Prompt is the optional text prompt tokenized for the benchmark.
+	Prompt string
+	// PromptTokenIDs is the resolved sequence of prompt token IDs passed to every benchmark mode.
+	PromptTokenIDs []int32
 	// BandwidthGBs is the HBM bandwidth ceiling in GB/s.
 	BandwidthGBs float64
 	// Baseline is the --plain-torch ask result.
@@ -320,6 +334,8 @@ func BuildReport(in ReportInput, explain ExplainSummary) (*BenchReport, error) {
 	report := &BenchReport{
 		Model:               in.Model,
 		MachineKind:         in.MachineKind,
+		Prompt:              in.Prompt,
+		PromptTokenIDs:      slices.Clone(in.PromptTokenIDs),
 		BandwidthGBs:        in.BandwidthGBs,
 		ActiveBytesPerToken: active,
 		FloorMsPerToken:     floorMs,
@@ -367,6 +383,45 @@ func derefFloat(p *float64) float64 {
 	return *p
 }
 
+func formatTokenCount(n int) string {
+	if n == 1 {
+		return "1 token"
+	}
+	return fmt.Sprintf("%d tokens", n)
+}
+
+func formatPromptSummary(prompt string, tokenIDs []int32) string {
+	if prompt != "" {
+		clean := strings.Join(strings.Fields(prompt), " ")
+		runes := []rune(clean)
+		if len(runes) > maxPromptSummaryRunes {
+			clean = string(runes[:maxPromptSummaryRunes-3]) + "..."
+		}
+		quoted := strconv.Quote(clean)
+		if strings.Contains(quoted, "`") {
+			quoted = "`` " + quoted + " ``"
+		} else {
+			quoted = "`" + quoted + "`"
+		}
+		if len(tokenIDs) > 0 {
+			return fmt.Sprintf("%s (%s)", quoted, formatTokenCount(len(tokenIDs)))
+		}
+		return quoted
+	}
+	if len(tokenIDs) == 0 {
+		return ""
+	}
+	shown := min(len(tokenIDs), maxSummaryTokenIDs)
+	parts := make([]string, 0, shown+1)
+	for _, id := range tokenIDs[:shown] {
+		parts = append(parts, strconv.FormatInt(int64(id), 10))
+	}
+	if len(tokenIDs) > shown {
+		parts = append(parts, "...")
+	}
+	return fmt.Sprintf("raw token IDs `[%s]` (%s)", strings.Join(parts, ", "), formatTokenCount(len(tokenIDs)))
+}
+
 // FormatMarkdown renders the benchmark report as a Markdown summary table.
 func FormatMarkdown(r *BenchReport) string {
 	identity := "FAIL"
@@ -381,12 +436,17 @@ func FormatMarkdown(r *BenchReport) string {
 			"- **Machine**: `%s` (HBM floor: `%.0f GB/s` -> `%.3f ms/tok`, `%.1f tok/s` for `%.2f MiB` active/tok)",
 			r.MachineKind, r.BandwidthGBs, r.FloorMsPerToken, r.FloorTokPerSec, float64(r.ActiveBytesPerToken)/(1024*1024),
 		),
+	}
+	if promptSummary := formatPromptSummary(r.Prompt, r.PromptTokenIDs); promptSummary != "" {
+		lines = append(lines, fmt.Sprintf("- **Prompt**: %s", promptSummary))
+	}
+	lines = append(lines,
 		fmt.Sprintf("- **Greedy Token Identity**: %s", identity),
 		"",
 		"| Mode | tok/s | ms/tok | Speedup | % of HBM Floor | Peak GPU VRAM (MiB) |",
 		"| --- | ---: | ---: | ---: | ---: | ---: |",
 		formatModeRow("Baseline (`--plain-torch`)", r.Baseline, 1.0),
-	}
+	)
 	if r.TorchCompile != nil {
 		lines = append(lines, formatModeRow("PyTorch compiled (CUDA)", *r.TorchCompile, derefFloat(r.TorchCompileSpeedup)))
 	}
