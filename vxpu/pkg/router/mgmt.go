@@ -74,7 +74,71 @@ var mgmtIndexTemplate = template.Must(template.New("mgmt-index").Funcs(template.
 	},
 	"shortHash":  shortHash,
 	"pathEscape": url.PathEscape,
+	"formatFloat": func(v float64, decimals int) string {
+		return fmt.Sprintf(fmt.Sprintf("%%.%df", decimals), v)
+	},
+	"formatBytesMiB": func(b int64) string {
+		if b <= 0 {
+			return "0 MiB"
+		}
+		return fmt.Sprintf("%.1f MiB", float64(b)/(1024*1024))
+	},
 }).Parse(mgmtIndexHTML))
+
+type mgmtIndexInstance struct {
+	// Instance is the FleetInstance protobuf payload rendered in the table row.
+	Instance *pb.FleetInstance
+	// PlanHref is the live or relative static link to the instance EXPLAIN plan page.
+	PlanHref string
+	// PlanJSONHref is the relative static link to the instance ModelTree JSON snapshot.
+	PlanJSONHref string
+	// EstimatesHref is the live or relative static link to the hardware estimates page.
+	EstimatesHref string
+	// EstimatesJSONHref is the relative static link to the InstanceEstimates JSON snapshot.
+	EstimatesJSONHref string
+}
+
+type mgmtIndexView struct {
+	// Status is the RouterStatus protobuf payload.
+	Status *pb.RouterStatus
+	// Instances lists each FleetInstance paired with its resolved HTML and JSON links.
+	Instances []mgmtIndexInstance
+	// Static holds read-only snapshot metadata in static export mode, or nil in live mode.
+	Static *pb.StaticSnapshotMetadata
+	// Benchmarks lists measured benchmark summaries attached to a static snapshot.
+	Benchmarks []*pb.BenchmarkSummary
+	// StatusJSONHref is the relative static link to status.json in static export mode.
+	StatusJSONHref string
+	// SnapshotJSONHref is the relative static link to snapshot.json in static export mode.
+	SnapshotJSONHref string
+}
+
+func renderMgmtIndexHTML(view mgmtIndexView) ([]byte, error) {
+	var buf bytes.Buffer
+	if err := mgmtIndexTemplate.Execute(&buf, view); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func liveMgmtIndexView(st *pb.RouterStatus) mgmtIndexView {
+	instances := make([]mgmtIndexInstance, 0, len(st.GetInstances()))
+	for _, inst := range st.GetInstances() {
+		row := mgmtIndexInstance{Instance: inst}
+		escapedKey := url.PathEscape(inst.GetKey())
+		if inst.GetHasPlan() {
+			row.PlanHref = "/instances/" + escapedKey + "/plan"
+		}
+		if inst.GetHasEstimates() {
+			row.EstimatesHref = "/instances/" + escapedKey + "/estimates"
+		}
+		instances = append(instances, row)
+	}
+	return mgmtIndexView{
+		Status:    st,
+		Instances: instances,
+	}
+}
 
 func shortHash(h string) string {
 	if len(h) > 12 {
@@ -108,14 +172,14 @@ func (s *Server) handleMgmtIndex(w http.ResponseWriter, r *http.Request) {
 		writeProtoJSON(w, r, st)
 		return
 	}
-	var buf bytes.Buffer
-	if err := mgmtIndexTemplate.Execute(&buf, st); err != nil {
+	htmlBytes, err := renderMgmtIndexHTML(liveMgmtIndexView(st))
+	if err != nil {
 		klog.FromContext(r.Context()).Error(err, "Failed to render management index page")
 		http.Error(w, "failed to render management page", http.StatusInternalServerError)
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	if _, err := w.Write(buf.Bytes()); err != nil {
+	if _, err := w.Write(htmlBytes); err != nil {
 		klog.FromContext(r.Context()).V(2).Info("Failed to write management index response", "error", err)
 	}
 }
@@ -136,7 +200,13 @@ func (s *Server) handleMgmtInstancePlan(w http.ResponseWriter, r *http.Request) 
 		writeProtoJSON(w, r, tree)
 		return
 	}
-	htmlBytes, err := kernelplan.RenderTreeHTML(tree)
+	opts := kernelplan.TreeHTMLOptions{FleetHref: "/"}
+	if s.reconciler != nil {
+		if data, ok := s.reconciler.InstancePlan(key); ok && data.ManifestJSON != "" && data.BindingJSON != "" {
+			opts.EstimatesHref = "/instances/" + url.PathEscape(key) + "/estimates"
+		}
+	}
+	htmlBytes, err := kernelplan.RenderTreeHTMLWithOptions(tree, opts)
 	if err != nil {
 		klog.FromContext(r.Context()).Error(err, "Failed to render instance plan tree HTML", "key", key)
 		http.Error(w, "failed to render plan tree", http.StatusInternalServerError)
@@ -439,18 +509,25 @@ func acceptsJSON(r *http.Request) bool {
 	return false
 }
 
-func writeProtoJSON(w http.ResponseWriter, r *http.Request, msg proto.Message) {
+func marshalProtoJSON(msg proto.Message) ([]byte, error) {
 	b, err := protojson.MarshalOptions{
 		Multiline:     true,
 		Indent:        "  ",
 		UseProtoNames: true,
 	}.Marshal(msg)
 	if err != nil {
+		return nil, err
+	}
+	return append(b, '\n'), nil
+}
+
+func writeProtoJSON(w http.ResponseWriter, r *http.Request, msg proto.Message) {
+	b, err := marshalProtoJSON(msg)
+	if err != nil {
 		klog.FromContext(r.Context()).Error(err, "Failed to marshal management JSON response")
 		http.Error(w, "failed to marshal JSON", http.StatusInternalServerError)
 		return
 	}
-	b = append(b, '\n')
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	if _, err := w.Write(b); err != nil {
 		klog.FromContext(r.Context()).V(2).Info("Failed to write management JSON response", "error", err)

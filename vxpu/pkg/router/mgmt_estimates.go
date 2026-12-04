@@ -131,6 +131,14 @@ type estimatesPageView struct {
 	Estimates *pb.InstanceEstimates
 	// HasPlan reports whether the instance also has an EXPLAIN plan page to link to.
 	HasPlan bool
+	// FleetHref is the live or relative static link back to the fleet overview page.
+	FleetHref string
+	// PlanHref is the live or relative static link to the instance EXPLAIN plan page.
+	PlanHref string
+	// EstimatesJSONHref is the relative static link to estimates.json in static mode.
+	EstimatesJSONHref string
+	// Static holds read-only snapshot metadata in static export mode, or nil in live mode.
+	Static *pb.StaticSnapshotMetadata
 	// FeasibleCount is the number of catalog machines that fit the model.
 	FeasibleCount int
 	// InfeasibleCount is the number of catalog machines that cannot fit the model.
@@ -234,13 +242,36 @@ func currentHardware(info *executorInfo) (string, string) {
 	return machineName, mk
 }
 
+type estimatesRenderOptions struct {
+	// FleetHref is the link back to the fleet overview page.
+	FleetHref string
+	// PlanHref is the link to the instance EXPLAIN plan page when HasPlan is true.
+	PlanHref string
+	// EstimatesJSONHref is the relative link to estimates.json in static mode.
+	EstimatesJSONHref string
+	// Static holds read-only snapshot metadata when rendering a static site.
+	Static *pb.StaticSnapshotMetadata
+}
+
 // RenderEstimatesHTML renders an InstanceEstimates payload as a self-contained
 // HTML page containing an inline SVG throughput chart and a comparison table.
 func RenderEstimatesHTML(est *pb.InstanceEstimates, hasPlan bool) ([]byte, error) {
+	opts := estimatesRenderOptions{FleetHref: "/"}
+	if hasPlan {
+		opts.PlanHref = "/instances/" + url.PathEscape(est.GetKey()) + "/plan"
+	}
+	return renderEstimatesHTML(est, hasPlan, opts)
+}
+
+func renderEstimatesHTML(est *pb.InstanceEstimates, hasPlan bool, opts estimatesRenderOptions) ([]byte, error) {
 	view := estimatesPageView{
-		Estimates: est,
-		HasPlan:   hasPlan,
-		Chart:     buildEstimatesChart(est.GetEstimates()),
+		Estimates:         est,
+		HasPlan:           hasPlan,
+		FleetHref:         opts.FleetHref,
+		PlanHref:          opts.PlanHref,
+		EstimatesJSONHref: opts.EstimatesJSONHref,
+		Static:            opts.Static,
+		Chart:             buildEstimatesChart(est.GetEstimates()),
 	}
 	for _, e := range est.GetEstimates() {
 		if e.Fits {
