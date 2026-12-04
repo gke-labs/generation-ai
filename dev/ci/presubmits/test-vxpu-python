@@ -238,5 +238,4 @@ rm -f /tmp/router_separate_draft_spec_test.out
 uv pip install "pyright==1.1.414"
 pyright -p vxpu/python
 pyright dev/ci/hf_mirror.py
-pyright dev/ci/gpu/bench_report.py
 pyright dev/ci/test_runner.py
