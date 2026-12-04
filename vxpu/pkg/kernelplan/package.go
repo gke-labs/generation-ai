@@ -346,6 +346,21 @@ func RequiredPackagesForProgram(
 	return pkgs, nil
 }
 
+// ProgramWithArtifactMD5 returns prog, or a clone with ArtifactMd5 populated
+// from plan when prog belongs to the primary artifact (Artifact == "") and has
+// an empty ArtifactMd5.
+func ProgramWithArtifactMD5(plan *planpb.PlanFile, prog *planpb.Program) *planpb.Program {
+	if prog == nil {
+		return &planpb.Program{ArtifactMd5: plan.GetArtifactMd5()}
+	}
+	if prog.Artifact == "" && prog.ArtifactMd5 == "" && plan.GetArtifactMd5() != "" {
+		clone := proto.Clone(prog).(*planpb.Program)
+		clone.ArtifactMd5 = plan.GetArtifactMd5()
+		return clone
+	}
+	return prog
+}
+
 // RequiredPackages lists the compiled packages plan's primary program requires
 // for machineKind across segments.
 func RequiredPackages(
@@ -362,15 +377,7 @@ func RequiredPackages(
 	if len(segments) == 0 {
 		return nil, nil
 	}
-	prog := PrimaryProgram(plan)
-	if prog == nil {
-		prog = &planpb.Program{
-			ArtifactMd5: plan.ArtifactMd5,
-		}
-	} else if prog.ArtifactMd5 == "" {
-		prog = proto.Clone(prog).(*planpb.Program)
-		prog.ArtifactMd5 = plan.ArtifactMd5
-	}
+	prog := ProgramWithArtifactMD5(plan, PrimaryProgram(plan))
 	return RequiredPackagesForProgram(plan.TreeCommit, prog, segments, machineKind)
 }
 
@@ -443,12 +450,6 @@ func CheckPackages(
 	if plan == nil {
 		return nil, errors.New("plan is required")
 	}
-	prog := PrimaryProgram(plan)
-	if prog == nil {
-		prog = &planpb.Program{ArtifactMd5: plan.ArtifactMd5}
-	} else if prog.ArtifactMd5 == "" {
-		prog = proto.Clone(prog).(*planpb.Program)
-		prog.ArtifactMd5 = plan.ArtifactMd5
-	}
+	prog := ProgramWithArtifactMD5(plan, PrimaryProgram(plan))
 	return CheckPackagesForProgram(ctx, store, model, plan.TreeCommit, prog, segments, machineKind)
 }

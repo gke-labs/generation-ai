@@ -5420,4 +5420,91 @@ func TestCmdPlanPackages_DraftPlanRequiredAndClear(t *testing.T) {
 	if len(rep.Missing) != 2 {
 		t.Fatalf("after --clear %s, Missing = %d, want 2 (target + draft)", draftKey, len(rep.Missing))
 	}
+
+	// 3. Non-primary program with empty Model must NOT fall back to bare --model.
+	noDraftModelPlan := proto.Clone(pf).(*planpb.PlanFile)
+	kernelplan.ProgramByName(noDraftModelPlan, "draft").Model = ""
+	noDraftModelPlan.PlanHash = ""
+	if err := kernelplan.EnsurePlanIdentity(noDraftModelPlan); err != nil {
+		t.Fatalf("EnsurePlanIdentity(noDraftModelPlan): %v", err)
+	}
+	noDraftModelBytes, err := kernelplan.Marshal(noDraftModelPlan)
+	if err != nil {
+		t.Fatalf("Marshal(noDraftModelPlan): %v", err)
+	}
+	noDraftModelPath := filepath.Join(tmpDir, "no_draft_model.pb")
+	writeFile(noDraftModelPath, noDraftModelBytes)
+	if err := cmdPlanPackages(ctx, []string{
+		"--plan", noDraftModelPath,
+		"--artifact", targetRef,
+		"--artifact", "draft=" + draftRef,
+		"--model", "org/target",
+		"--machine-kind", "cpu:unknown",
+		"--modelstore", ts.URL,
+	}); err == nil || !strings.Contains(err.Error(), "--model draft=") {
+		t.Fatalf("cmdPlanPackages with empty draft model and bare --model = %v, want error mentioning --model draft=", err)
+	}
+
+	// 4. Primary program with no compiled packages reports missing --artifact
+	// rather than claiming it requires compiled packages.
+	plainPlan := proto.Clone(pf).(*planpb.PlanFile)
+	applyPlainTorch(plainPlan)
+	plainPlan.PlanHash = ""
+	if err := kernelplan.EnsurePlanIdentity(plainPlan); err != nil {
+		t.Fatalf("EnsurePlanIdentity(plainPlan): %v", err)
+	}
+	plainBytes, err := kernelplan.Marshal(plainPlan)
+	if err != nil {
+		t.Fatalf("Marshal(plainPlan): %v", err)
+	}
+	plainPath := filepath.Join(tmpDir, "plain_spec.pb")
+	writeFile(plainPath, plainBytes)
+	err = cmdPlanPackages(ctx, []string{
+		"--plan", plainPath,
+		"--artifact", "draft=" + draftRef,
+		"--machine-kind", "cpu:unknown",
+		"--modelstore", ts.URL,
+	})
+	if err == nil || !strings.Contains(err.Error(), "requires --artifact") || strings.Contains(err.Error(), "requires compiled packages") {
+		t.Fatalf("cmdPlanPackages with missing primary --artifact on plain plan = %v, want missing --artifact error without 'requires compiled packages'", err)
+	}
+
+	// 5. Primary program with empty ArtifactMd5 falls back to PlanFile.ArtifactMd5
+	// in both cmdPlanPackages and applyTorchCompile.
+	fallbackPlan := proto.Clone(pf).(*planpb.PlanFile)
+	primaryProg := kernelplan.PrimaryProgram(fallbackPlan)
+	primaryProg.ArtifactMd5 = ""
+	fallbackPlan.PlanHash = ""
+	if err := kernelplan.EnsurePlanIdentity(fallbackPlan); err != nil {
+		t.Fatalf("EnsurePlanIdentity(fallbackPlan): %v", err)
+	}
+	fallbackBytes, err := kernelplan.Marshal(fallbackPlan)
+	if err != nil {
+		t.Fatalf("Marshal(fallbackPlan): %v", err)
+	}
+	fallbackPath := filepath.Join(tmpDir, "fallback_md5.pb")
+	writeFile(fallbackPath, fallbackBytes)
+	outFallback := filepath.Join(tmpDir, "fallback_out.json")
+	if err := cmdPlanPackages(ctx, []string{
+		"--plan", fallbackPath,
+		"--artifact", targetRef,
+		"--artifact", "draft=" + draftRef,
+		"--machine-kind", "cpu:unknown",
+		"--modelstore", ts.URL,
+		"--out", outFallback,
+		"--json",
+	}); err != nil {
+		t.Fatalf("cmdPlanPackages with empty primary prog.ArtifactMd5: %v", err)
+	}
+
+	cat, err := kernelplan.DefaultKernelCatalog()
+	if err != nil {
+		t.Fatalf("DefaultKernelCatalog: %v", err)
+	}
+	if err := applyTorchCompile(fallbackPlan, cat, "cpu:unknown"); err != nil {
+		t.Fatalf("applyTorchCompile with empty primary prog.ArtifactMd5: %v", err)
+	}
+	if got := kernelplan.PrimaryProgram(fallbackPlan).GetSegments()[0].GetPackageKey(); got == "" {
+		t.Fatal("applyTorchCompile produced empty package key for primary program with fallback ArtifactMd5")
+	}
 }

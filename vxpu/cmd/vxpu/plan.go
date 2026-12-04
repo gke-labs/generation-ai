@@ -132,6 +132,128 @@ func (f *programBindingsFlag) isEmpty() bool {
 	return f.defaultVal == "" && len(f.byName) == 0
 }
 
+type resolvedProgram struct {
+	prog        *planpb.Program
+	artifactRef string
+	model       string
+	segments    []*planpb.Segment
+	report      *planpb.PackageReport
+}
+
+func resolvePlanPrograms(
+	ctx context.Context,
+	pf *planpb.PlanFile,
+	store *weightstore.Client,
+	artifactFlags programBindingsFlag,
+	modelFlags programBindingsFlag,
+) ([]*resolvedProgram, error) {
+	programs := pf.GetPrograms()
+	if len(programs) == 0 {
+		programs = []*planpb.Program{{
+			Name:        kernelplan.ProgramNameDecode,
+			Graph:       "decode.pt2",
+			ArtifactMd5: pf.GetArtifactMd5(),
+		}}
+	}
+	knownPrograms := make(map[string]bool, len(programs))
+	for _, prog := range programs {
+		if prog != nil && prog.GetName() != "" {
+			knownPrograms[prog.GetName()] = true
+		}
+	}
+	for name := range artifactFlags.byName {
+		if !knownPrograms[name] {
+			return nil, fmt.Errorf("--artifact %s=...: plan has no program %q", name, name)
+		}
+	}
+	for name := range modelFlags.byName {
+		if !knownPrograms[name] {
+			return nil, fmt.Errorf("--model %s=...: plan has no program %q", name, name)
+		}
+	}
+
+	var resolved []*resolvedProgram
+	for _, prog := range programs {
+		if prog == nil {
+			continue
+		}
+		name := prog.GetName()
+		isPrimary := prog.GetArtifact() == ""
+		artRef := artifactFlags.byName[name]
+		if artRef == "" && (isPrimary || len(programs) == 1) {
+			artRef = artifactFlags.defaultVal
+		}
+		if artRef == "" {
+			if programHasCompiledPackages(prog) {
+				return nil, fmt.Errorf("program %q requires compiled packages; pass --artifact %s=<repository:tag>", name, name)
+			}
+			if isPrimary {
+				return nil, fmt.Errorf("program %q requires --artifact <repository:tag> or --artifact %s=<repository:tag>", name, name)
+			}
+			continue
+		}
+		progModel := modelFlags.byName[name]
+		if progModel == "" && (isPrimary || len(programs) == 1) && modelFlags.defaultVal != "" {
+			progModel = modelFlags.defaultVal
+		}
+		if progModel == "" {
+			progModel = strings.TrimSpace(prog.GetModel())
+		}
+		if progModel == "" {
+			return nil, fmt.Errorf("program %q has no model name; pass --model %s=<name>", name, name)
+		}
+
+		artRepo, artTag, err := weightstore.ParseArtifactRef(artRef)
+		if err != nil {
+			return nil, fmt.Errorf("parsing --artifact for program %q: %w", name, err)
+		}
+		graphFile := prog.GetGraph()
+		if graphFile == "" {
+			graphFile = "decode.pt2"
+		}
+		segs, err := kernelplan.ReadSegmentsFromStoreForProgram(ctx, store, artRepo, artTag, graphFile)
+		if err != nil {
+			return nil, fmt.Errorf("reading segments from artifact %q for program %q: %w", artRef, name, err)
+		}
+		resolved = append(resolved, &resolvedProgram{
+			prog:        kernelplan.ProgramWithArtifactMD5(pf, prog),
+			artifactRef: artRef,
+			model:       progModel,
+			segments:    segs,
+		})
+	}
+	return resolved, nil
+}
+
+func mergePackageReports(resolved []*resolvedProgram, machineKind string) *planpb.PackageReport {
+	report := &planpb.PackageReport{
+		Required:     make([]*planpb.Package, 0),
+		Present:      make([]*planpb.Package, 0),
+		Missing:      make([]*planpb.Package, 0),
+		Failed:       make([]*planpb.CompileFailure, 0),
+		BodyOutcomes: make([]*planpb.BodyCompileOutcome, 0),
+		MachineKind:  machineKind,
+	}
+	seenOutcomes := make(map[string]bool)
+	for _, rp := range resolved {
+		if rp.report == nil {
+			continue
+		}
+		report.Required = append(report.Required, rp.report.Required...)
+		report.Present = append(report.Present, rp.report.Present...)
+		report.Missing = append(report.Missing, rp.report.Missing...)
+		report.Failed = append(report.Failed, rp.report.Failed...)
+		for _, bo := range rp.report.BodyOutcomes {
+			k := bo.GetOp() + "\x00" + bo.GetBody() + "\x00" + bo.GetMachineKind() + "\x00" + bo.GetSoftwareVersion()
+			if !seenOutcomes[k] {
+				seenOutcomes[k] = true
+				report.BodyOutcomes = append(report.BodyOutcomes, bo)
+			}
+		}
+	}
+	return report
+}
+
 // cmdPlanPackages computes the required compiled packages for a model plan
 // and reports which exist or are missing from the package store.
 func cmdPlanPackages(ctx context.Context, args []string) error {
@@ -218,87 +340,9 @@ func cmdPlanPackages(ctx context.Context, args []string) error {
 		}
 	}
 
-	programs := pf.GetPrograms()
-	if len(programs) == 0 {
-		programs = []*planpb.Program{{
-			Name:        kernelplan.ProgramNameDecode,
-			Graph:       "decode.pt2",
-			ArtifactMd5: pf.GetArtifactMd5(),
-		}}
-	}
-	knownPrograms := make(map[string]bool, len(programs))
-	for _, prog := range programs {
-		if prog != nil && prog.GetName() != "" {
-			knownPrograms[prog.GetName()] = true
-		}
-	}
-	for name := range artifactFlags.byName {
-		if !knownPrograms[name] {
-			return fmt.Errorf("--artifact %s=...: plan has no program %q", name, name)
-		}
-	}
-	for name := range modelFlags.byName {
-		if !knownPrograms[name] {
-			return fmt.Errorf("--model %s=...: plan has no program %q", name, name)
-		}
-	}
-
-	type resolvedProgram struct {
-		prog        *planpb.Program
-		artifactRef string
-		model       string
-		segments    []*planpb.Segment
-		report      *planpb.PackageReport
-	}
-	var resolved []*resolvedProgram
-	for _, prog := range programs {
-		if prog == nil {
-			continue
-		}
-		name := prog.GetName()
-		isPrimary := prog.GetArtifact() == ""
-		artRef := artifactFlags.byName[name]
-		if artRef == "" && (isPrimary || len(programs) == 1) {
-			artRef = artifactFlags.defaultVal
-		}
-		if artRef == "" {
-			if programHasCompiledPackages(prog) || isPrimary {
-				return fmt.Errorf("program %q requires compiled packages; pass --artifact %s=<repository:tag>", name, name)
-			}
-			continue
-		}
-		progModel := modelFlags.byName[name]
-		if progModel == "" && isPrimary && modelFlags.defaultVal != "" {
-			progModel = modelFlags.defaultVal
-		}
-		if progModel == "" {
-			progModel = strings.TrimSpace(prog.GetModel())
-		}
-		if progModel == "" {
-			progModel = modelFlags.defaultVal
-		}
-		if progModel == "" {
-			return fmt.Errorf("program %q has no model name; pass --model %s=<name>", name, name)
-		}
-
-		artRepo, artTag, err := weightstore.ParseArtifactRef(artRef)
-		if err != nil {
-			return fmt.Errorf("parsing --artifact for program %q: %w", name, err)
-		}
-		graphFile := prog.GetGraph()
-		if graphFile == "" {
-			graphFile = "decode.pt2"
-		}
-		segs, err := kernelplan.ReadSegmentsFromStoreForProgram(ctx, store, artRepo, artTag, graphFile)
-		if err != nil {
-			return fmt.Errorf("reading segments from artifact %q for program %q: %w", artRef, name, err)
-		}
-		resolved = append(resolved, &resolvedProgram{
-			prog:        prog,
-			artifactRef: artRef,
-			model:       progModel,
-			segments:    segs,
-		})
+	resolved, err := resolvePlanPrograms(ctx, pf, store, artifactFlags, modelFlags)
+	if err != nil {
+		return err
 	}
 
 	if *clearPkg != "" {
@@ -404,31 +448,7 @@ func cmdPlanPackages(ctx context.Context, args []string) error {
 		}
 	}
 
-	report := &planpb.PackageReport{
-		Required:     make([]*planpb.Package, 0),
-		Present:      make([]*planpb.Package, 0),
-		Missing:      make([]*planpb.Package, 0),
-		Failed:       make([]*planpb.CompileFailure, 0),
-		BodyOutcomes: make([]*planpb.BodyCompileOutcome, 0),
-		MachineKind:  mk,
-	}
-	seenOutcomes := make(map[string]bool)
-	for _, rp := range resolved {
-		if rp.report == nil {
-			continue
-		}
-		report.Required = append(report.Required, rp.report.Required...)
-		report.Present = append(report.Present, rp.report.Present...)
-		report.Missing = append(report.Missing, rp.report.Missing...)
-		report.Failed = append(report.Failed, rp.report.Failed...)
-		for _, bo := range rp.report.BodyOutcomes {
-			k := bo.GetOp() + "\x00" + bo.GetBody() + "\x00" + bo.GetMachineKind() + "\x00" + bo.GetSoftwareVersion()
-			if !seenOutcomes[k] {
-				seenOutcomes[k] = true
-				report.BodyOutcomes = append(report.BodyOutcomes, bo)
-			}
-		}
-	}
+	report := mergePackageReports(resolved, mk)
 	var out []byte
 	if writeJSON {
 		opts := protojson.MarshalOptions{
@@ -798,7 +818,8 @@ func applyTorchCompile(plan *planpb.PlanFile, cat *planpb.KernelCatalog, machine
 		}
 
 		if len(prog.Segments) > 0 {
-			pkgs, err := kernelplan.RequiredPackagesForProgram(plan.GetTreeCommit(), prog, prog.Segments, machineKind)
+			progForPkg := kernelplan.ProgramWithArtifactMD5(plan, prog)
+			pkgs, err := kernelplan.RequiredPackagesForProgram(plan.GetTreeCommit(), progForPkg, prog.Segments, machineKind)
 			if err != nil {
 				return fmt.Errorf("recompute torch-compile package keys for program %q: %w", prog.GetName(), err)
 			}
