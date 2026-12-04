@@ -68,11 +68,13 @@ def _select_m1_config(N: int, group_pack: int) -> tuple[int, int, int, int]:
 
 
 def _select_tc_config(N: int, group_pack: int) -> tuple[int, int, int]:
-    """Selects (BN, BK_PACK, num_warps) for Tensor Core small-batch decode on NVIDIA L4."""
+    """Selects (BN, BK_PACK, num_warps) for Tensor Core decode on NVIDIA L4."""
     if N > 16384:
         return 64, _largest_pow2_divisor(group_pack, 4), 4
     if N >= 8192:
         return 64, _largest_pow2_divisor(group_pack, 8), 4
+    if N <= 1024:
+        return 16, _largest_pow2_divisor(group_pack, 8), 2
     return 32, _largest_pow2_divisor(group_pack, 16), 4
 
 
@@ -89,29 +91,34 @@ def _launch_int4_linear(
     group_pack: int,
     traced: bool = False,
 ) -> None:
-    """Launches the appropriate Triton kernel for M=1 GEMV or M>1 Tensor Core decode."""
+    """Launches a row-count-invariant Triton kernel so M=1 and M>1 produce bit-identical results."""
     wrap_triton: Any = getattr(torch.library, "wrap_triton")
     m1_kernel: Any = wrap_triton(_m1_kernel) if traced else _m1_kernel
     tc_kernel: Any = wrap_triton(_tc_kernel) if traced else _tc_kernel
-    if M == 1:
-        block_n, bk_pack, num_warps, num_stages = _select_m1_config(N, group_pack)
-        m1_kernel[((N + block_n - 1) // block_n,)](
-            x2,
-            qw_c,
-            sc_c,
-            qz_c,
-            y,
-            N,
-            n_groups,
-            GROUP_PACK=group_pack,
-            BK_PACK=bk_pack,
-            BN=block_n,
-            num_warps=num_warps,
-            num_stages=num_stages,
-        )
-    elif group_pack % 2 != 0:
+    # Use the same Tensor Core accumulation path for M=1 and M>1 on fp16/bf16 so
+    # single-token decode and multi-token verification match bit-for-bit. Fall back
+    # uniformly to the fp32 scalar GEMV kernel for odd group_pack (where BK < 16)
+    # or fp32 inputs (where tl.dot defaults to TF32).
+    use_tc = group_pack % 2 == 0 and x2.dtype in (torch.float16, torch.bfloat16)
+    if not use_tc:
         block_n, bk_pack, num_warps, num_stages = _select_m1_config(N, group_pack)
         grid_m1 = ((N + block_n - 1) // block_n,)
+        if M == 1:
+            m1_kernel[grid_m1](
+                x2,
+                qw_c,
+                sc_c,
+                qz_c,
+                y,
+                N,
+                n_groups,
+                GROUP_PACK=group_pack,
+                BK_PACK=bk_pack,
+                BN=block_n,
+                num_warps=num_warps,
+                num_stages=num_stages,
+            )
+            return
         for m in range(M):
             m1_kernel[grid_m1](
                 x2[m],
@@ -127,26 +134,27 @@ def _launch_int4_linear(
                 num_warps=num_warps,
                 num_stages=num_stages,
             )
-    else:
-        block_n, bk_pack, num_warps = _select_tc_config(N, group_pack)
-        block_m = 16
-        grid_tc = ((N + block_n - 1) // block_n, (M + block_m - 1) // block_m)
-        tc_kernel[grid_tc](
-            x2,
-            qw_c,
-            sc_c,
-            qz_c,
-            y,
-            M,
-            N,
-            K,
-            n_groups,
-            GROUP_PACK=group_pack,
-            BK_PACK=bk_pack,
-            BN=block_n,
-            BM=block_m,
-            num_warps=num_warps,
-        )
+        return
+
+    block_n, bk_pack, num_warps = _select_tc_config(N, group_pack)
+    block_m = 16
+    grid_tc = ((N + block_n - 1) // block_n, (M + block_m - 1) // block_m)
+    tc_kernel[grid_tc](
+        x2,
+        qw_c,
+        sc_c,
+        qz_c,
+        y,
+        M,
+        N,
+        K,
+        n_groups,
+        GROUP_PACK=group_pack,
+        BK_PACK=bk_pack,
+        BN=block_n,
+        BM=block_m,
+        num_warps=num_warps,
+    )
 
 
 def _run_int4_linear(

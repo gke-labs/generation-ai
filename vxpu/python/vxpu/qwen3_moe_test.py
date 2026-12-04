@@ -25,10 +25,23 @@ import safetensors.torch
 import torch
 import transformers
 
-from . import lower, qwen3_moe, speculation
+from . import aoti, engine as engine_mod, lower, ops, plan as plan_mod, qwen3_moe, segments, speculation, testutil
 from .engine import Engine, SamplingParams
 from .export import export_artifact
 from .fixtures import tiny_qwen3_moe
+from .kernels import (
+    fused_add_rmsnorm as fused_add_rmsnorm_mod,
+    fused_qk_norm_rope as fused_qk_norm_rope_mod,
+    int4_linear as int4_linear_mod,
+    int4_moe as int4_moe_mod,
+    moe_topk_softmax as moe_topk_softmax_mod,
+)
+from .kernels.fused_add_rmsnorm.gpu_triton import gpu_triton as fused_add_rmsnorm_triton
+from .kernels.fused_qk_norm_rope.gpu_triton import gpu_triton as fused_qk_norm_rope_triton
+from .kernels.gqa_attention.gpu_triton import gpu_triton as gqa_attention_triton
+from .kernels.int4_linear.gpu_triton import gpu_triton as int4_linear_triton
+from .kernels.int4_moe.gpu_triton import gpu_triton as int4_moe_triton
+from .kernels.moe_topk_softmax.gpu_triton import gpu_triton as moe_topk_softmax_triton
 from .rehydrate import repack_int4
 
 _DTYPE_NAMES: dict[torch.dtype, str] = {
@@ -469,6 +482,226 @@ class Qwen3MoeAdapterTest(unittest.TestCase):
             with open(path, encoding="utf-8") as f:
                 text = f.read().lower()
             self.assertNotIn("qwen3", text, f"unexpected Qwen3 reference in {path}")
+
+
+def _compile_graphed_program(
+    artifact_dir: str,
+    program_name: str,
+    cache_dir: str,
+    plan_cfg: Any,
+) -> tuple[torch.fx.GraphModule, torch.nn.Module]:
+    """Loads, lowers to gpu_triton, AOTI-compiles, and CUDA-graph-wraps one dense program."""
+    eng: Any = engine_mod
+    segs: Any = segments
+    aoti_mod: Any = aoti
+    gm = cast(
+        torch.fx.GraphModule,
+        eng.load_dense_decode_artifact(artifact_dir, plan_cfg, device="cuda", program_name=program_name),
+    )
+    split, host = cast(tuple[torch.fx.GraphModule, list[str]], segs.decode_segments(gm, plan_cfg, device="cuda"))
+    if host:
+        raise AssertionError(f"expected single dense segment for {program_name}, got host ops {host}")
+    sub = cast(torch.fx.GraphModule, getattr(split, "submod_0"))
+    example = cast(tuple[Any, ...], aoti_mod.example_args(split, "submod_0", sub, "cuda"))
+    key = program_name.replace(".", "_")
+    pt2_path = os.path.join(cache_dir, f"{key}.pt2")
+    aoti_mod.build_segment_package(sub, example, pt2_path)
+    runner = aoti_mod.open_package(cache_dir, key)
+    static = cast(list[bool], aoti_mod.static_arguments(split, "submod_0"))
+    pool = torch.cuda.graph_pool_handle()
+    setattr(split, "submod_0", aoti_mod.GraphedSegment("submod_0", sub, static, runner, pool, example_args=example))
+    return gm, split
+
+
+@testutil.requires_cuda_triton
+class Qwen3MoeVerifyParityGPUTest(unittest.TestCase):
+    """Verifies M=1 vs M=4 parity across all 6 Qwen3-MoE Triton kernels and compiled verify.pt2."""
+
+    def test_six_triton_kernels_m1_vs_m4_bit_exact(self) -> None:
+        """All 6 Qwen3-MoE gpu_triton kernels produce bit-identical rows for M=4 and M=1."""
+        for dtype_name, dtype in (("float16", torch.float16), ("bfloat16", torch.bfloat16)):
+            for shape in (
+                f"4x2048->4096 g=128 {dtype_name}",
+                f"4x2048->512 g=128 {dtype_name}",
+                f"4x4096->2048 g=128 {dtype_name}",
+                f"4x72->64 g=24 {dtype_name}",
+            ):
+                x, qw, sc, qz = int4_linear_mod.inputs(shape, "cuda", seed=42)
+                y4 = int4_linear_triton(x, qw, sc, qz)
+                y1 = torch.cat([int4_linear_triton(x[i : i + 1], qw, sc, qz) for i in range(4)], dim=0)
+                self.assertTrue(torch.equal(y4, y1), f"int4_linear M=4 vs M=1 mismatch for {shape}")
+
+            moe_args = int4_moe_mod.inputs(f"4x2048->768 e=128 k=8 g=128 {dtype_name}", "cuda", seed=42)
+            x_m, ids_m, ws_m, gqw, gsc, gqz, uqw, usc, uqz, dqw, dsc, dqz = moe_args
+            my4 = int4_moe_triton(x_m, ids_m, ws_m, gqw, gsc, gqz, uqw, usc, uqz, dqw, dsc, dqz)
+            my1 = torch.cat(
+                [
+                    int4_moe_triton(
+                        x_m[i : i + 1], ids_m[i : i + 1], ws_m[i : i + 1],
+                        gqw, gsc, gqz, uqw, usc, uqz, dqw, dsc, dqz,
+                    )
+                    for i in range(4)
+                ],
+                dim=0,
+            )
+            self.assertTrue(torch.equal(my4, my1), f"int4_moe M=4 vs M=1 mismatch for {dtype_name}")
+
+            gen = torch.Generator(device="cpu").manual_seed(42)
+            q_bshd = (torch.randn((1, 4, 32, 128), generator=gen) * 0.5).to(dtype).cuda()
+            q_attn = q_bshd.transpose(1, 2)  # Non-contiguous [B, Hq, M, D], matching Qwen3MoeAttention.
+            k_cache = (torch.randn((1, 4, 256, 128), generator=gen) * 0.5).to(dtype).cuda()
+            v_cache = (torch.randn((1, 4, 256, 128), generator=gen) * 0.5).to(dtype).cuda()
+            scale = float(128**-0.5)
+            for start_pos in (4, 15, 29, 30, 31, 32, 62):
+                pos4 = torch.arange(start_pos, start_pos + 4, dtype=torch.int64, device="cuda")
+                ay4 = gqa_attention_triton(q_attn, k_cache, v_cache, pos4, scale)
+                ay1 = torch.cat(
+                    [gqa_attention_triton(q_attn[:, :, i : i + 1, :], k_cache, v_cache, pos4[i : i + 1], scale) for i in range(4)],
+                    dim=2,
+                )
+                self.assertTrue(
+                    torch.equal(ay4, ay1),
+                    f"gqa_attention M=4 vs M=1 mismatch for {dtype_name} start_pos={start_pos}",
+                )
+
+            q_r, k_r, qw_r, kw_r, cos, sin, eps = fused_qk_norm_rope_mod.inputs(
+                f"1x4x32+4x128 {dtype_name}", "cuda", seed=42
+            )
+            qo4, ko4 = fused_qk_norm_rope_triton(q_r, k_r, qw_r, kw_r, cos, sin, eps)
+            qo1 = torch.cat(
+                [
+                    fused_qk_norm_rope_triton(
+                        q_r[:, i : i + 1], k_r[:, i : i + 1], qw_r, kw_r, cos[:, i : i + 1], sin[:, i : i + 1], eps
+                    )[0]
+                    for i in range(4)
+                ],
+                dim=1,
+            )
+            ko1 = torch.cat(
+                [
+                    fused_qk_norm_rope_triton(
+                        q_r[:, i : i + 1], k_r[:, i : i + 1], qw_r, kw_r, cos[:, i : i + 1], sin[:, i : i + 1], eps
+                    )[1]
+                    for i in range(4)
+                ],
+                dim=1,
+            )
+            self.assertTrue(torch.equal(qo4, qo1), f"fused_qk_norm_rope Q mismatch for {dtype_name}")
+            self.assertTrue(torch.equal(ko4, ko1), f"fused_qk_norm_rope K mismatch for {dtype_name}")
+
+            x_n, res_n, w_n, eps_n = fused_add_rmsnorm_mod.inputs(f"1x4x2048 {dtype_name}", "cuda", seed=42)
+            n4, h4 = fused_add_rmsnorm_triton(x_n, res_n, w_n, eps_n)
+            n1 = torch.cat(
+                [fused_add_rmsnorm_triton(x_n[:, i : i + 1], res_n[:, i : i + 1], w_n, eps_n)[0] for i in range(4)],
+                dim=1,
+            )
+            h1 = torch.cat(
+                [fused_add_rmsnorm_triton(x_n[:, i : i + 1], res_n[:, i : i + 1], w_n, eps_n)[1] for i in range(4)],
+                dim=1,
+            )
+            self.assertTrue(torch.equal(n4, n1), f"fused_add_rmsnorm normed mismatch for {dtype_name}")
+            self.assertTrue(torch.equal(h4, h1), f"fused_add_rmsnorm hidden mismatch for {dtype_name}")
+
+            logits, top_k, renorm = moe_topk_softmax_mod.inputs(f"4x128 k=8 {dtype_name}", "cuda", seed=42)
+            w4, id4 = moe_topk_softmax_triton(logits, top_k, renorm)
+            w1 = torch.cat([moe_topk_softmax_triton(logits[i : i + 1], top_k, renorm)[0] for i in range(4)], dim=0)
+            id1 = torch.cat([moe_topk_softmax_triton(logits[i : i + 1], top_k, renorm)[1] for i in range(4)], dim=0)
+            self.assertTrue(torch.equal(w4, w1), f"moe_topk_softmax weights mismatch for {dtype_name}")
+            self.assertTrue(torch.equal(id4, id1), f"moe_topk_softmax ids mismatch for {dtype_name}")
+
+        # Verify fp32 fallback also stays bit-exact between M=4 and M=1.
+        x32, qw32, sc32, qz32 = int4_linear_mod.inputs("4x256->128 g=128 float32", "cuda", seed=42)
+        y4_32 = int4_linear_triton(x32, qw32, sc32, qz32)
+        y1_32 = torch.cat([int4_linear_triton(x32[i : i + 1], qw32, sc32, qz32) for i in range(4)], dim=0)
+        self.assertTrue(torch.equal(y4_32, y1_32), "int4_linear float32 M=4 vs M=1 mismatch")
+
+    def test_compiled_verify_matches_decode_and_kv_cache(self) -> None:
+        """Compiled CUDA-graphed verify.pt2 (M=4) matches decode.pt2 (M=1) across mixed rejections."""
+        ops_mod: Any = ops
+        plan_cfg = plan_mod.Plan("cuda", {"triton": True})
+        ext: Any = ops_mod.External()
+        ext.plan = plan_cfg
+
+        for dtype in (torch.float16, torch.bfloat16):
+            with tempfile.TemporaryDirectory() as td:
+                model_dir = tiny_qwen3_moe.write(os.path.join(td, "model"), dtype=dtype, quant_method="gptq", seed=21)
+                art_dir = os.path.join(td, "artifact")
+                cache_dir = os.path.join(td, "aoti")
+                os.makedirs(cache_dir, exist_ok=True)
+                export_artifact(model_dir, art_dir, max_cache_len=128, step_tokens=4)
+
+                with torch.no_grad(), ops_mod.bound(ext):
+                    dec_gm, dec_run = _compile_graphed_program(art_dir, "decode.pt2", cache_dir, plan_cfg)
+                    ver_gm, ver_run = _compile_graphed_program(art_dir, "verify.pt2", cache_dir, plan_cfg)
+
+                    dec_bufs = dict(dec_gm.named_buffers())
+                    ver_bufs = dict(ver_gm.named_buffers())
+                    kv_names = [n for n in dec_bufs if "k_cache" in n or "v_cache" in n]
+                    self.assertGreater(len(kv_names), 0)
+                    for name in kv_names:
+                        dec_bufs[name].zero_()
+                        ver_bufs[name].zero_()
+
+                    def _run_logits(mod: torch.nn.Module, ids: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+                        out: Any = mod(ids, positions)
+                        if isinstance(out, tuple):
+                            return cast(torch.Tensor, cast(tuple[Any, ...], out)[0]).clone()
+                        return cast(torch.Tensor, out).clone()
+
+                    # Seed prompt KV cache identically through decode.pt2.
+                    pos = 0
+                    for tok in (3, 11, 27, 42):
+                        _ = _run_logits(
+                            dec_run,
+                            torch.tensor([[tok]], dtype=torch.int64, device="cuda"),
+                            torch.tensor([pos], dtype=torch.int64, device="cuda"),
+                        )
+                        pos += 1
+                    for name in kv_names:
+                        ver_bufs[name].copy_(dec_bufs[name])
+
+                    # Exercise warmup, CUDA graph capture, and replays with mixed accept/reject counts
+                    # crossing the BLOCK_N=32 attention boundary.
+                    gen = torch.Generator(device="cpu").manual_seed(99)
+                    cur_tok = 55
+                    for n_acc in (2, 0, 3, 1, 2, 0, 1, 3, 3, 0, 2, 1, 2, 3, 1):
+                        drafts = [int(torch.randint(0, 256, (1,), generator=gen).item()) for _ in range(3)]
+                        ver_ids = torch.tensor([[cur_tok] + drafts], dtype=torch.int64, device="cuda")
+                        ver_pos = torch.arange(pos, pos + 4, dtype=torch.int64, device="cuda")
+                        y_ver = _run_logits(ver_run, ver_ids, ver_pos)
+
+                        dec_steps: list[torch.Tensor] = []
+                        for i in range(n_acc + 1):
+                            tok_i = cur_tok if i == 0 else drafts[i - 1]
+                            y_step = _run_logits(
+                                dec_run,
+                                torch.tensor([[tok_i]], dtype=torch.int64, device="cuda"),
+                                torch.tensor([pos + i], dtype=torch.int64, device="cuda"),
+                            )
+                            dec_steps.append(y_step)
+                        y_dec = torch.cat(dec_steps, dim=1)
+
+                        accepted_end = pos + n_acc + 1
+                        for name in kv_names:
+                            self.assertTrue(
+                                torch.equal(
+                                    dec_bufs[name][:, :, :accepted_end, :],
+                                    ver_bufs[name][:, :, :accepted_end, :],
+                                ),
+                                f"{dtype} KV cache mismatch on {name} at pos={pos} acc={n_acc}",
+                            )
+                        self.assertTrue(
+                            torch.equal(y_ver[0, : n_acc + 1].argmax(dim=-1), y_dec[0].argmax(dim=-1)),
+                            f"{dtype} greedy token mismatch at pos={pos} acc={n_acc}",
+                        )
+                        torch.testing.assert_close(
+                            y_ver[:, : n_acc + 1, :].float(),
+                            y_dec.float(),
+                            rtol=1e-2,
+                            atol=5e-3,
+                        )
+                        pos = accepted_end
+                        cur_tok = int(y_dec[0, -1].argmax().item())
 
 
 if __name__ == "__main__":
