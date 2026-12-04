@@ -95,6 +95,8 @@ type Config struct {
 	CacheDir string
 	// OutputDir is the directory where reports and service logs are written.
 	OutputDir string
+	// MgmtSiteDir is the directory where the read-only static management UI snapshot is written.
+	MgmtSiteDir string
 	// Prompt is the text prompt tokenized with the model tokenizer when Prompts is unset.
 	Prompt string
 	// Prompts is the optional comma-separated list of raw prompt token IDs passed to vxpu ask.
@@ -146,6 +148,8 @@ type Harness struct {
 	agentAddr string
 	// routerAddr is the host:port address of the managed vxpu-router server.
 	routerAddr string
+	// routerMgmtURL is the HTTP base URL of the managed vxpu-router management server.
+	routerMgmtURL string
 	// procs tracks started background services in start order.
 	procs []*managedProcess
 }
@@ -508,14 +512,15 @@ func (h *Harness) StartTinyMirror(ctx context.Context) (string, string, error) {
 
 // StartServices starts modelstore, vxpu-agent, and vxpu-router and waits for each TCP port to accept connections.
 func (h *Harness) StartServices(ctx context.Context) error {
-	ports, err := pickFreePorts(3)
+	ports, err := pickFreePorts(4)
 	if err != nil {
 		return fmt.Errorf("picking service ports: %w", err)
 	}
-	msPort, agentPort, routerPort := ports[0], ports[1], ports[2]
+	msPort, agentPort, routerPort, mgmtPort := ports[0], ports[1], ports[2], ports[3]
 	h.modelstoreURL = fmt.Sprintf("http://127.0.0.1:%d", msPort)
 	h.agentAddr = fmt.Sprintf("127.0.0.1:%d", agentPort)
 	h.routerAddr = fmt.Sprintf("127.0.0.1:%d", routerPort)
+	h.routerMgmtURL = fmt.Sprintf("http://127.0.0.1:%d", mgmtPort)
 
 	msArgs := []string{"serve", "--port", strconv.Itoa(msPort), "--blob-store", h.blobsDir}
 	if h.hfEndpoint != "" {
@@ -538,7 +543,7 @@ func (h *Harness) StartServices(ctx context.Context) error {
 
 	routerArgs := []string{
 		"--port", strconv.Itoa(routerPort),
-		"--mgmt-port", "0",
+		"--mgmt-port", strconv.Itoa(mgmtPort),
 		"--agent", h.agentAddr,
 		"--modelstore", h.modelstoreURL,
 	}

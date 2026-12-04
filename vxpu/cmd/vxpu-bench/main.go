@@ -151,6 +151,7 @@ func defaultConfigFromEnv(getenv func(string) string) (Config, error) {
 		SkipSetup:       getenv("BENCH_SKIP_SETUP") == "1",
 		CacheDir:        envString(getenv, "BENCH_CACHE_DIR", ""),
 		OutputDir:       envString(getenv, "BENCH_OUTPUT_DIR", "/tmp/bench-artifacts"),
+		MgmtSiteDir:     envString(getenv, "BENCH_MGMT_SITE_DIR", ""),
 		Prompt:          envString(getenv, "BENCH_PROMPT", ""),
 		Prompts:         envString(getenv, "BENCH_PROMPTS", ""),
 		StepSummary:     envString(getenv, "GITHUB_STEP_SUMMARY", ""),
@@ -179,6 +180,7 @@ func parseConfig(args []string, getenv func(string) string) (Config, error) {
 	flags.BoolVar(&cfg.SkipSetup, "skip-setup", cfg.SkipSetup, "skip Python venv setup and reuse existing binaries")
 	flags.StringVar(&cfg.CacheDir, "cache-dir", cfg.CacheDir, "cache directory for venvs, HF cache, and run scratch dirs")
 	flags.StringVar(&cfg.OutputDir, "output-dir", cfg.OutputDir, "output directory for reports and service logs")
+	flags.StringVar(&cfg.MgmtSiteDir, "mgmt-site-dir", cfg.MgmtSiteDir, "output directory for the read-only static management UI snapshot (default: <output-dir>/mgmt-site)")
 	flags.StringVar(&cfg.Prompt, "prompt", cfg.Prompt, fmt.Sprintf("text prompt tokenized with the model tokenizer (default for non-tiny: %q; mutually exclusive with --prompts)", defaultPrompt))
 	flags.StringVar(&cfg.Prompts, "prompts", cfg.Prompts, fmt.Sprintf("comma-separated raw prompt token IDs (mutually exclusive with --prompt; default for --tiny: %s)", defaultTinyPrompts))
 	flags.StringVar(&cfg.StepSummary, "step-summary", cfg.StepSummary, "optional path to append Markdown summary")
@@ -195,6 +197,9 @@ func parseConfig(args []string, getenv func(string) string) (Config, error) {
 		} else {
 			cfg.MaxCacheLen = 256
 		}
+	}
+	if cfg.MgmtSiteDir == "" {
+		cfg.MgmtSiteDir = filepath.Join(cfg.OutputDir, "mgmt-site")
 	}
 	if cfg.Prompt != "" && cfg.Prompts != "" {
 		return Config{}, errors.New("--prompt (BENCH_PROMPT) and --prompts (BENCH_PROMPTS) cannot both be set")
@@ -330,7 +335,7 @@ func RunBenchmark(ctx context.Context, cfg Config) (*BenchReport, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := WriteAndVerifyReport(report, cfg.OutputDir, cfg.StepSummary, os.Stdout, os.Stderr); err != nil {
+	if err := finalizeBenchmarkOutputs(ctx, report, cfg.OutputDir, cfg.StepSummary, h.routerMgmtURL, cfg.MgmtSiteDir, h.treeCommit, machineKind, os.Stdout, os.Stderr); err != nil {
 		return nil, err
 	}
 	failed = false
