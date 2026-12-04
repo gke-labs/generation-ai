@@ -15,6 +15,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,8 +26,12 @@ import (
 	"strconv"
 	"strings"
 
+	"k8s.io/klog/v2"
+
 	planpb "github.com/gke-labs/generation-ai/vxpu/pkg/api/plan/v1alpha1"
+	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/kernelplan"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/router"
 )
 
 const (
@@ -498,9 +503,9 @@ func FormatMarkdown(r *BenchReport) string {
 	return strings.Join(lines, "\n") + "\n"
 }
 
-// WriteAndVerifyReport writes bench-report.json, bench-summary.md, optional step summary,
-// prints the Markdown summary to stdout, and fails if greedy token identity does not hold.
-func WriteAndVerifyReport(report *BenchReport, outputDir, stepSummary string, stdout, stderr io.Writer) error {
+// WriteReport writes bench-report.json, bench-summary.md, optional step summary,
+// and prints the Markdown summary to stdout without running token verification.
+func WriteReport(report *BenchReport, outputDir, stepSummary string, stdout io.Writer) error {
 	if err := os.MkdirAll(outputDir, 0o755); err != nil {
 		return fmt.Errorf("creating output directory %s: %w", outputDir, err)
 	}
@@ -524,6 +529,25 @@ func WriteAndVerifyReport(report *BenchReport, outputDir, stepSummary string, st
 	}
 	if _, err := io.WriteString(stdout, md); err != nil {
 		return fmt.Errorf("printing markdown summary: %w", err)
+	}
+	return nil
+}
+
+// WriteAndVerifyReport writes bench-report.json, bench-summary.md, optional step summary,
+// prints the Markdown summary to stdout, and fails if greedy token identity does not hold.
+func WriteAndVerifyReport(report *BenchReport, outputDir, stepSummary string, stdout, stderr io.Writer) error {
+	if err := WriteReport(report, outputDir, stepSummary, stdout); err != nil {
+		return err
+	}
+	return verifyReportTokens(report, stderr)
+}
+
+func finalizeBenchmarkOutputs(ctx context.Context, report *BenchReport, outputDir, stepSummary, mgmtURL, mgmtSiteDir, commit, hardware string, stdout, stderr io.Writer) error {
+	if err := WriteReport(report, outputDir, stepSummary, stdout); err != nil {
+		return err
+	}
+	if err := snapshotManagementUI(ctx, mgmtURL, mgmtSiteDir, commit, hardware, report); err != nil {
+		return fmt.Errorf("snapshotting management UI: %w", err)
 	}
 	return verifyReportTokens(report, stderr)
 }
@@ -568,4 +592,74 @@ func verifyReportTokens(report *BenchReport, stderr io.Writer) error {
 		}
 	}
 	return fmt.Errorf("greedy token identity check failed")
+}
+
+func benchmarkModeProto(name string, run AskRun, speedup float64) *pb.BenchmarkModeResult {
+	mode := &pb.BenchmarkModeResult{
+		Name:            name,
+		PlanHash:        run.PlanHash,
+		GeneratedTokens: run.Generated,
+		PrefillMs:       run.PrefillMs,
+		MsPerToken:      run.MsPerToken,
+		TokPerSec:       run.TokPerSec,
+		Speedup:         speedup,
+		PercentOfFloor:  run.PercentOfFloor,
+		PeakGpuBytes:    run.PeakGPUBytes,
+	}
+	if run.SpeculationTelemetry != nil {
+		mode.SpeculationDepth = run.Depth
+		mode.AcceptedDraftsAStep = run.AcceptedDraftsAStep
+		mode.TokensAStreamAStep = run.TokensAStreamAStep
+	}
+	return mode
+}
+
+// benchmarkSummaryProto builds a sanitized BenchmarkSummary protobuf from a
+// BenchReport, omitting prompt text, generated text, and token IDs.
+func benchmarkSummaryProto(r *BenchReport) *pb.BenchmarkSummary {
+	modes := []*pb.BenchmarkModeResult{
+		benchmarkModeProto("Baseline (--plain-torch)", r.Baseline, 1.0),
+	}
+	if r.TorchCompile != nil {
+		modes = append(modes, benchmarkModeProto("PyTorch compiled (CUDA)", *r.TorchCompile, derefFloat(r.TorchCompileSpeedup)))
+	}
+	modes = append(modes, benchmarkModeProto("Optimized (--goal=speed)", r.Optimized, r.Speedup))
+	if r.Speculative != nil {
+		label := "Speculative (--goal=speed)"
+		if r.DraftModel != "" {
+			label = fmt.Sprintf("Speculative (--goal=speed + %s)", r.DraftModel)
+		}
+		modes = append(modes, benchmarkModeProto(label, *r.Speculative, derefFloat(r.SpeculativeSpeedup)))
+	}
+	return &pb.BenchmarkSummary{
+		Model:               r.Model,
+		MachineKind:         r.MachineKind,
+		BandwidthGbs:        r.BandwidthGBs,
+		ActiveBytesPerToken: r.ActiveBytesPerToken,
+		FloorMsPerToken:     r.FloorMsPerToken,
+		FloorTokPerSec:      r.FloorTokPerSec,
+		TokensMatch:         r.TokensMatch,
+		Modes:               modes,
+	}
+}
+
+func snapshotManagementUI(ctx context.Context, mgmtURL, outDir, commit, hardware string, report *BenchReport) error {
+	if mgmtURL == "" || outDir == "" {
+		return nil
+	}
+	var benchmarks []*pb.BenchmarkSummary
+	if report != nil {
+		benchmarks = []*pb.BenchmarkSummary{benchmarkSummaryProto(report)}
+	}
+	meta := &pb.StaticSnapshotMetadata{
+		Commit:     commit,
+		Source:     "vxpu-bench",
+		Hardware:   hardware,
+		Benchmarks: benchmarks,
+	}
+	if err := router.ExportStaticSiteFromURL(ctx, nil, mgmtURL, outDir, meta); err != nil {
+		return err
+	}
+	klog.FromContext(ctx).Info("Exported read-only static management UI snapshot", "dir", outDir)
+	return nil
 }

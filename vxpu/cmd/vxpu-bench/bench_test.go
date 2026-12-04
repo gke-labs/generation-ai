@@ -19,11 +19,19 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+
+	"google.golang.org/protobuf/encoding/protojson"
+
+	planpb "github.com/gke-labs/generation-ai/vxpu/pkg/api/plan/v1alpha1"
+	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/router"
 )
 
 func TestBuildReportActiveBytesAndFormatting(t *testing.T) {
@@ -625,10 +633,221 @@ func TestEstimateActiveDecodeBytesPLEAndNestedTextConfig(t *testing.T) {
 	}
 }
 
+func TestSnapshotManagementUIAndConfig(t *testing.T) {
+	outDir := t.TempDir()
+	cfg, err := parseConfig([]string{"--output-dir", outDir}, func(string) string { return "" })
+	if err != nil {
+		t.Fatalf("parseConfig default mgmt-site-dir: %v", err)
+	}
+	wantDefaultSite := filepath.Join(outDir, "mgmt-site")
+	if cfg.MgmtSiteDir != wantDefaultSite {
+		t.Fatalf("default MgmtSiteDir = %q, want %q", cfg.MgmtSiteDir, wantDefaultSite)
+	}
+
+	customSite := filepath.Join(t.TempDir(), "custom-site")
+	cfg, err = parseConfig([]string{"--output-dir", outDir, "--mgmt-site-dir", customSite}, func(string) string { return "" })
+	if err != nil {
+		t.Fatalf("parseConfig custom mgmt-site-dir: %v", err)
+	}
+	if cfg.MgmtSiteDir != customSite {
+		t.Fatalf("custom MgmtSiteDir = %q, want %q", cfg.MgmtSiteDir, customSite)
+	}
+
+	// Serve a live management HTTP endpoint populated via protojson so we test
+	// the exact HTTP fetch + static export path used by vxpu-bench.
+	statusPayload := &pb.RouterStatus{
+		Models: []*pb.FleetModel{{Model: "org/bench-model"}},
+		Instances: []*pb.FleetInstance{{
+			Key:          "bench-inst-1",
+			Model:        "org/bench-model",
+			Phase:        pb.InstancePhase_INSTANCE_PHASE_PASSED,
+			MachineKind:  "gpu:nvidia l4",
+			PlanHash:     "abcdef0123456789",
+			HasPlan:      true,
+			HasEstimates: true,
+		}},
+	}
+	planPayload := &planpb.ModelTree{
+		Model:   "org/bench-model",
+		HasPlan: true,
+		Segments: []*planpb.Segment{{
+			Name: "submod_0",
+			Run:  planpb.SegmentRun_SEGMENT_RUN_CAPTURED,
+		}},
+	}
+	estPayload := &pb.InstanceEstimates{
+		Key:                "bench-inst-1",
+		Model:              "org/bench-model",
+		CurrentMachine:     "g2-standard-8",
+		CurrentMachineKind: "gpu:nvidia l4",
+		DenseBytes:         1024 * 1024 * 1024,
+		ActiveDecodeBytes:  512 * 1024 * 1024,
+		Estimates: []*pb.HardwareEstimate{{
+			Machine:      "g2-standard-8",
+			IsGpu:        true,
+			Accelerator:  "1x NVIDIA L4",
+			IsCurrent:    true,
+			Fits:         true,
+			MsPerToken:   10.0,
+			TokensPerSec: 100.0,
+		}},
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, _ *http.Request) {
+		b, err := protojson.Marshal(statusPayload)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(b)
+	})
+	mux.HandleFunc("GET /instances/bench-inst-1/plan", func(w http.ResponseWriter, _ *http.Request) {
+		b, err := protojson.Marshal(planPayload)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(b)
+	})
+	mux.HandleFunc("GET /instances/bench-inst-1/estimates", func(w http.ResponseWriter, _ *http.Request) {
+		b, err := protojson.Marshal(estPayload)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(b)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	report := &BenchReport{
+		Model:               "org/bench-model",
+		MachineKind:         "gpu:nvidia l4",
+		BandwidthGBs:        300,
+		ActiveBytesPerToken: 512 * 1024 * 1024,
+		FloorMsPerToken:     1.79,
+		FloorTokPerSec:      558.0,
+		Prompt:              "TOP_SECRET_PROMPT_TEXT",
+		PromptTokenIDs:      []int32{9991, 9992},
+		TokensMatch:         true,
+		Speedup:             2.5,
+		Baseline: AskRun{
+			PlanHash:       "base0000",
+			Generated:      16,
+			MsPerToken:     25.0,
+			TokPerSec:      40.0,
+			PercentOfFloor: 7.2,
+			Text:           "TOP_SECRET_REPLY_TEXT",
+			TokenIDs:       []int32{8881, 8882},
+		},
+		Optimized: AskRun{
+			PlanHash:       "abcdef0123456789",
+			Generated:      64,
+			MsPerToken:     10.0,
+			TokPerSec:      100.0,
+			PercentOfFloor: 17.9,
+			PeakGPUBytes:   2 * 1024 * 1024 * 1024,
+			Text:           "TOP_SECRET_REPLY_TEXT",
+			TokenIDs:       []int32{8881, 8882},
+		},
+	}
+
+	if err := snapshotManagementUI(t.Context(), srv.URL, wantDefaultSite, "1234567890abcdef", "gpu:nvidia l4", report); err != nil {
+		t.Fatalf("snapshotManagementUI: %v", err)
+	}
+
+	instDir := router.StaticInstanceDir("bench-inst-1")
+	expectedFiles := []string{
+		filepath.Join(wantDefaultSite, "index.html"),
+		filepath.Join(wantDefaultSite, "status.json"),
+		filepath.Join(wantDefaultSite, "snapshot.json"),
+		filepath.Join(wantDefaultSite, "instances", instDir, "plan.html"),
+		filepath.Join(wantDefaultSite, "instances", instDir, "plan.json"),
+		filepath.Join(wantDefaultSite, "instances", instDir, "estimates.html"),
+		filepath.Join(wantDefaultSite, "instances", instDir, "estimates.json"),
+	}
+	for _, f := range expectedFiles {
+		raw, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatalf("expected exported file %s: %v", f, err)
+		}
+		text := string(raw)
+		for _, secret := range []string{"TOP_SECRET_PROMPT_TEXT", "TOP_SECRET_REPLY_TEXT", "9991", "8881"} {
+			if strings.Contains(text, secret) {
+				t.Errorf("exported file %s leaked %q", f, secret)
+			}
+		}
+	}
+
+	indexBytes, err := os.ReadFile(filepath.Join(wantDefaultSite, "index.html"))
+	if err != nil {
+		t.Fatalf("ReadFile index.html: %v", err)
+	}
+	for _, want := range []string{"Read-only snapshot", "Measured Benchmarks", "100.00", "2.50x", "greedy match"} {
+		if !strings.Contains(string(indexBytes), want) {
+			t.Errorf("index.html missing %q", want)
+		}
+	}
+
+	// Verify a snapshot failure still persists bench-report.json, bench-summary.md,
+	// step summary, and stdout output.
+	failingSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "mgmt server unavailable", http.StatusInternalServerError)
+	}))
+	defer failingSrv.Close()
+
+	failOutDir := t.TempDir()
+	failStepSummary := filepath.Join(t.TempDir(), "step-summary.md")
+	var failStdout, failStderr bytes.Buffer
+	err = finalizeBenchmarkOutputs(t.Context(), report, failOutDir, failStepSummary, failingSrv.URL, filepath.Join(failOutDir, "mgmt-site"), "1234567890abcdef", "gpu:nvidia l4", &failStdout, &failStderr)
+	if err == nil || !strings.Contains(err.Error(), "snapshotting management UI") {
+		t.Fatalf("expected snapshot error, got: %v", err)
+	}
+	for _, f := range []string{
+		filepath.Join(failOutDir, "bench-report.json"),
+		filepath.Join(failOutDir, "bench-summary.md"),
+		failStepSummary,
+	} {
+		if _, statErr := os.Stat(f); statErr != nil {
+			t.Errorf("expected report artifact %s to be persisted despite snapshot failure: %v", f, statErr)
+		}
+	}
+	if !strings.Contains(failStdout.String(), "org/bench-model") {
+		t.Errorf("expected markdown summary printed to stdout despite snapshot failure, got:\n%s", failStdout.String())
+	}
+
+	// Verify a greedy token mismatch still persists both report files and static snapshot.
+	mismatchReport := *report
+	mismatchReport.TokensMatch = false
+	mismatchReport.Optimized.TokenIDs = []int32{8881, 7777}
+	mismatchOutDir := t.TempDir()
+	mismatchSiteDir := filepath.Join(mismatchOutDir, "mgmt-site")
+	var mismatchStdout, mismatchStderr bytes.Buffer
+	err = finalizeBenchmarkOutputs(t.Context(), &mismatchReport, mismatchOutDir, "", srv.URL, mismatchSiteDir, "1234567890abcdef", "gpu:nvidia l4", &mismatchStdout, &mismatchStderr)
+	if err == nil || !strings.Contains(err.Error(), "greedy token identity check failed") {
+		t.Fatalf("expected greedy token mismatch error, got: %v", err)
+	}
+	for _, f := range []string{
+		filepath.Join(mismatchOutDir, "bench-report.json"),
+		filepath.Join(mismatchOutDir, "bench-summary.md"),
+		filepath.Join(mismatchSiteDir, "index.html"),
+		filepath.Join(mismatchSiteDir, "snapshot.json"),
+	} {
+		if _, statErr := os.Stat(f); statErr != nil {
+			t.Errorf("expected artifact %s to be persisted despite token mismatch: %v", f, statErr)
+		}
+	}
+}
+
 func TestBenchQwen3L4Tiny(t *testing.T) {
 	if os.Getenv("RUN_GPU_BENCH") == "" {
 		t.Skip("Skipping GPU benchmark e2e test; RUN_GPU_BENCH not set")
 	}
+	outDir := t.TempDir()
 	cfg, err := parseConfig([]string{
 		"--tiny",
 		"--draft-model", "tiny",
@@ -636,7 +855,7 @@ func TestBenchQwen3L4Tiny(t *testing.T) {
 		"--baseline-tokens", "8",
 		"--optimized-tokens", "16",
 		"--warmup-tokens", "2",
-		"--output-dir", t.TempDir(),
+		"--output-dir", outDir,
 	}, os.Getenv)
 	if err != nil {
 		t.Fatalf("parseConfig: %v", err)
@@ -657,5 +876,18 @@ func TestBenchQwen3L4Tiny(t *testing.T) {
 	st := report.Speculative.SpeculationTelemetry
 	if st == nil || st.Depth <= 0 || st.TokensAStreamAStep < 1.0 || st.MedianDraftMs <= 0 || st.MedianVerifyMs <= 0 {
 		t.Errorf("expected populated speculative telemetry, got: %+v", st)
+	}
+	for _, rel := range []string{"index.html", "status.json", "snapshot.json"} {
+		if _, err := os.Stat(filepath.Join(outDir, "mgmt-site", rel)); err != nil {
+			t.Errorf("expected static management UI file %s: %v", rel, err)
+		}
+	}
+	planMatches, err := filepath.Glob(filepath.Join(outDir, "mgmt-site", "instances", "*", "plan.html"))
+	if err != nil || len(planMatches) == 0 {
+		t.Errorf("expected exported instance plan.html under mgmt-site/instances/, matches=%v err=%v", planMatches, err)
+	}
+	estMatches, err := filepath.Glob(filepath.Join(outDir, "mgmt-site", "instances", "*", "estimates.html"))
+	if err != nil || len(estMatches) == 0 {
+		t.Errorf("expected exported instance estimates.html under mgmt-site/instances/, matches=%v err=%v", estMatches, err)
 	}
 }

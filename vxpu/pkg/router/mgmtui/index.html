@@ -144,6 +144,64 @@
     color: var(--text-muted);
     font-style: italic;
   }
+  .snapshot-banner {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px 16px;
+    padding: 10px 14px;
+    margin-bottom: 18px;
+    background: var(--amber-bg);
+    border: 1px solid rgba(210, 153, 34, 0.45);
+    border-radius: 6px;
+    font-size: 12px;
+  }
+  .snapshot-banner-main, .snapshot-banner-meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 12px;
+  }
+  .snapshot-badge {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 12px;
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    background: rgba(210, 153, 34, 0.22);
+    color: var(--amber);
+    border: 1px solid rgba(210, 153, 34, 0.55);
+  }
+  .live-disabled {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 12px;
+    font-size: 11px;
+    color: var(--text-muted);
+    background: var(--surface-2);
+    border: 1px dashed var(--border);
+    cursor: not-allowed;
+  }
+  .json-link {
+    margin-left: 6px;
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+  .num { text-align: right; white-space: nowrap; }
+  .bench-card { margin-bottom: 16px; }
+  .bench-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px 14px;
+    padding: 12px 14px;
+    border-bottom: 1px solid var(--border);
+    background: var(--surface-2);
+    font-size: 13px;
+  }
   footer {
     margin-top: 24px;
     color: var(--text-muted);
@@ -153,14 +211,30 @@
 </head>
 <body>
 <div class="container">
+  {{if .Static}}
+  <div class="snapshot-banner" role="status">
+    <div class="snapshot-banner-main">
+      <span class="snapshot-badge">Read-only snapshot</span>
+      <span>Static export of the vXPU management UI. Live router controls and API endpoints are disabled.</span>
+    </div>
+    <div class="snapshot-banner-meta">
+      {{if .Static.Commit}}<span>Commit <code title="{{.Static.Commit}}">{{shortHash .Static.Commit}}</code></span>{{end}}
+      {{if .Static.CapturedAtRfc3339}}<span>Captured <code>{{.Static.CapturedAtRfc3339}}</code></span>{{end}}
+      {{if .Static.Hardware}}<span>Hardware <code>{{.Static.Hardware}}</code></span>{{end}}
+      {{if .Static.Source}}<span>Source <code>{{.Static.Source}}</code></span>{{end}}
+      <span class="live-disabled" aria-disabled="true" title="Requires a live vxpu-router server">Live API disabled</span>
+    </div>
+  </div>
+  {{end}}
+
   <header>
     <h1>vXPU Router</h1>
-    <div class="subtitle">Read-only management view &middot; {{len .Models}} models &middot; {{len .Instances}} physical instances</div>
+    <div class="subtitle">Read-only management view &middot; {{len .Status.Models}} models &middot; {{len .Instances}} physical instances</div>
   </header>
 
   <h2>Models</h2>
   <div class="card">
-    {{if .Models}}
+    {{if .Status.Models}}
     <table>
       <thead>
         <tr>
@@ -170,7 +244,7 @@
         </tr>
       </thead>
       <tbody>
-        {{range .Models}}
+        {{range .Status.Models}}
         <tr>
           <td><code>{{.Model}}</code></td>
           <td>{{if .Commit}}<code title="{{.Commit}}">{{shortHash .Commit}}</code>{{else}}<span class="muted">&mdash;</span>{{end}}</td>
@@ -204,45 +278,45 @@
       <tbody>
         {{range .Instances}}
         <tr>
-          <td><code title="{{.Key}}">{{shortHash .Key}}</code></td>
+          <td><code title="{{.Instance.Key}}">{{shortHash .Instance.Key}}</code></td>
           <td>
-            {{if .Model}}<code>{{.Model}}</code>{{else}}<span class="muted">&mdash;</span>{{end}}
-            {{if .Artifact}}<div class="muted mono">{{.Artifact}}</div>{{end}}
+            {{if .Instance.Model}}<code>{{.Instance.Model}}</code>{{else}}<span class="muted">&mdash;</span>{{end}}
+            {{if .Instance.Artifact}}<div class="muted mono">{{.Instance.Artifact}}</div>{{end}}
           </td>
-          <td><span class="badge {{phaseClass .Phase}}">{{formatPhase .Phase}}</span></td>
-          <td>{{if .Executor}}<code>{{.Executor}}</code>{{else}}<span class="muted">&mdash;</span>{{end}}</td>
-          <td>{{if .MachineKind}}<code>{{.MachineKind}}</code>{{else}}<span class="muted">&mdash;</span>{{end}}</td>
+          <td><span class="badge {{phaseClass .Instance.Phase}}">{{formatPhase .Instance.Phase}}</span></td>
+          <td>{{if .Instance.Executor}}<code>{{.Instance.Executor}}</code>{{else}}<span class="muted">&mdash;</span>{{end}}</td>
+          <td>{{if .Instance.MachineKind}}<code>{{.Instance.MachineKind}}</code>{{else}}<span class="muted">&mdash;</span>{{end}}</td>
           <td>
-            {{if or .Generation .ObservedGeneration}}
-            <code>{{.ObservedGeneration}} / {{.Generation}}</code>
+            {{if or .Instance.Generation .Instance.ObservedGeneration}}
+            <code>{{.Instance.ObservedGeneration}} / {{.Instance.Generation}}</code>
             {{else}}
             <span class="muted">&mdash;</span>
             {{end}}
           </td>
           <td>
-            {{if .HasPlan}}
-              <a href="/instances/{{pathEscape .Key}}/plan">{{if .PlanHash}}<code title="{{.PlanHash}}">{{shortHash .PlanHash}}</code>{{else}}EXPLAIN{{end}}</a>
-            {{else if .PlanHash}}
-              <code title="{{.PlanHash}}">{{shortHash .PlanHash}}</code>
+            {{if .PlanHref}}
+              <a href="{{.PlanHref}}">{{if .Instance.PlanHash}}<code title="{{.Instance.PlanHash}}">{{shortHash .Instance.PlanHash}}</code>{{else}}EXPLAIN{{end}}</a>{{if .PlanJSONHref}}<a class="json-link" href="{{.PlanJSONHref}}">(JSON)</a>{{end}}
+            {{else if .Instance.PlanHash}}
+              <code title="{{.Instance.PlanHash}}">{{shortHash .Instance.PlanHash}}</code>
             {{else}}
               <span class="muted">&mdash;</span>
             {{end}}
           </td>
           <td>
-            {{if .HasEstimates}}
-              <a href="/instances/{{pathEscape .Key}}/estimates">Hardware</a>
+            {{if .EstimatesHref}}
+              <a href="{{.EstimatesHref}}">Hardware</a>{{if .EstimatesJSONHref}}<a class="json-link" href="{{.EstimatesJSONHref}}">(JSON)</a>{{end}}
             {{else}}
               <span class="muted">&mdash;</span>
             {{end}}
           </td>
           <td>
-            {{if .LastError}}
-              <div class="err">{{.LastError}}</div>
+            {{if .Instance.LastError}}
+              <div class="err">{{.Instance.LastError}}</div>
             {{else}}
               <span class="muted">&mdash;</span>
             {{end}}
-            {{if .NextAttemptRfc3339}}
-              <div class="muted mono">next attempt: {{.NextAttemptRfc3339}}</div>
+            {{if .Instance.NextAttemptRfc3339}}
+              <div class="muted mono">next attempt: {{.Instance.NextAttemptRfc3339}}</div>
             {{end}}
           </td>
         </tr>
@@ -254,8 +328,60 @@
     {{end}}
   </div>
 
+  {{if .Benchmarks}}
+  <h2>Measured Benchmarks</h2>
+  {{range .Benchmarks}}
+  <div class="card bench-card">
+    <div class="bench-head">
+      <div>
+        <code>{{.Model}}</code>
+        {{if .MachineKind}}<span class="muted"> &middot; <code>{{.MachineKind}}</code></span>{{end}}
+        {{if gt .FloorTokPerSec 0.0}}<span class="muted"> &middot; HBM floor {{formatFloat .FloorTokPerSec 1}} tok/s ({{formatFloat .FloorMsPerToken 3}} ms/tok, {{formatBytesMiB .ActiveBytesPerToken}} active/tok)</span>{{end}}
+      </div>
+      <div>
+        {{if .TokensMatch}}<span class="badge phase-passed">greedy match</span>{{else}}<span class="badge phase-refused">greedy mismatch</span>{{end}}
+      </div>
+    </div>
+    <table>
+      <thead>
+        <tr>
+          <th>Mode</th>
+          <th class="num">tok/s</th>
+          <th class="num">ms/tok</th>
+          <th class="num">Speedup</th>
+          <th class="num">% of HBM Floor</th>
+          <th class="num">Peak GPU VRAM</th>
+          <th>Details</th>
+        </tr>
+      </thead>
+      <tbody>
+        {{range .Modes}}
+        <tr>
+          <td>{{.Name}}</td>
+          <td class="num mono">{{formatFloat .TokPerSec 2}}</td>
+          <td class="num mono">{{formatFloat .MsPerToken 3}}</td>
+          <td class="num mono">{{formatFloat .Speedup 2}}x</td>
+          <td class="num mono">{{formatFloat .PercentOfFloor 1}}%</td>
+          <td class="num mono">{{if gt .PeakGpuBytes 0}}{{formatBytesMiB .PeakGpuBytes}}{{else}}<span class="muted">n/a</span>{{end}}</td>
+          <td class="muted mono">
+            {{if .PlanHash}}<span title="{{.PlanHash}}">plan {{shortHash .PlanHash}}</span>{{end}}
+            {{if gt .SpeculationDepth 0}}{{if .PlanHash}} &middot; {{end}}depth {{.SpeculationDepth}}, {{formatFloat .AcceptedDraftsAStep 2}} accepted/step, {{formatFloat .TokensAStreamAStep 2}} tok/step{{end}}
+          </td>
+        </tr>
+        {{end}}
+      </tbody>
+    </table>
+  </div>
+  {{end}}
+  {{end}}
+
   <footer>
+    {{if .Static}}
+    Static protobuf JSON snapshots: <a href="{{.StatusJSONHref}}">status.json</a>{{if .SnapshotJSONHref}} &middot; <a href="{{.SnapshotJSONHref}}">snapshot.json</a>{{end}}.
+    Live HTTP content negotiation (<code>Accept: application/json</code>) is unavailable in read-only snapshots.
+    {{else}}
     Send <code>Accept: application/json</code> to any management URL for the protobuf JSON representation.
+    {{end}}
   </footer>
 </div>
 </body>
