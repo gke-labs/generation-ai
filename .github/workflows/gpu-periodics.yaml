@@ -168,3 +168,75 @@ jobs:
           name: l4-gemma-4-e4b-benchmark
           path: /tmp/bench-artifacts
           if-no-files-found: warn
+
+  publish-pages:
+    name: Publish static management UI to GitHub Pages
+    needs:
+      - bench-qwen3-30b-l4
+      - bench-gemma-4-e4b-l4
+    if: >-
+      always() &&
+      github.ref == 'refs/heads/main' &&
+      (needs.bench-qwen3-30b-l4.result == 'success' ||
+       needs.bench-gemma-4-e4b-l4.result == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pages: write # Deploy static management UI snapshots to GitHub Pages.
+      id-token: write # Authenticate GitHub Pages deployment via OIDC.
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # ratchet:actions/setup-go@v7.1.0
+        with:
+          go-version-file: vxpu/go.mod
+          cache: false
+
+      - name: Download benchmark artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # ratchet:actions/download-artifact@v8.0.2
+        with:
+          pattern: l4-*-benchmark
+          path: /tmp/bench-downloads
+
+      - name: Merge management UI snapshots
+        id: merge
+        run: |
+          shopt -s nullglob
+          snapshots=()
+          for dir in /tmp/bench-downloads/*/mgmt-site; do
+            if [[ -f "${dir}/status.json" ]]; then
+              snapshots+=("${dir}")
+            fi
+          done
+          if [[ ${#snapshots[@]} -eq 0 ]]; then
+            echo "has_snapshots=false" >> "${GITHUB_OUTPUT}"
+            echo "No management UI snapshots found; skipping GitHub Pages deployment."
+            exit 0
+          fi
+          (cd vxpu && go run ./cmd/vxpu-bench merge-site --out /tmp/pages-site "${snapshots[@]}")
+          echo "has_snapshots=true" >> "${GITHUB_OUTPUT}"
+
+      - name: Configure GitHub Pages
+        id: pages
+        if: steps.merge.outputs.has_snapshots == 'true'
+        continue-on-error: true
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # ratchet:actions/configure-pages@v6.0.0
+
+      - name: Upload Pages artifact
+        if: steps.merge.outputs.has_snapshots == 'true' && steps.pages.outcome == 'success'
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # ratchet:actions/upload-pages-artifact@v5.0.0
+        with:
+          path: /tmp/pages-site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        if: steps.merge.outputs.has_snapshots == 'true' && steps.pages.outcome == 'success'
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # ratchet:actions/deploy-pages@v5.0.1

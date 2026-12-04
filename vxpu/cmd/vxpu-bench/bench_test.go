@@ -843,6 +843,56 @@ func TestSnapshotManagementUIAndConfig(t *testing.T) {
 	}
 }
 
+func TestMergeSiteSubcommand(t *testing.T) {
+	dirA := filepath.Join(t.TempDir(), "site-a")
+	dirB := filepath.Join(t.TempDir(), "site-b")
+	mergedDir := filepath.Join(t.TempDir(), "merged")
+
+	writeSnap := func(dir, key, model string) {
+		t.Helper()
+		snap := &router.StaticSiteSnapshot{
+			Status: &pb.RouterStatus{
+				Models: []*pb.FleetModel{{Model: model}},
+				Instances: []*pb.FleetInstance{{
+					Key:         key,
+					Model:       model,
+					Phase:       pb.InstancePhase_INSTANCE_PHASE_PASSED,
+					MachineKind: "gpu:nvidia l4",
+				}},
+			},
+			Metadata: &pb.StaticSnapshotMetadata{
+				Commit:            "1234567890abcdef",
+				CapturedAtRfc3339: "2026-12-04T07:00:00Z",
+				Source:            "vxpu-bench",
+				Hardware:          "gpu:nvidia l4",
+				Benchmarks: []*pb.BenchmarkSummary{{
+					Model:       model,
+					MachineKind: "gpu:nvidia l4",
+					TokensMatch: true,
+				}},
+			},
+		}
+		if err := router.WriteStaticSite(dir, snap); err != nil {
+			t.Fatalf("WriteStaticSite(%s): %v", model, err)
+		}
+	}
+	writeSnap(dirA, "inst-a", "Qwen/Qwen3-30B-A3B-GPTQ-Int4")
+	writeSnap(dirB, "inst-b", "google/gemma-4-E4B-it")
+
+	if err := run(t.Context(), []string{"merge-site", "--out", mergedDir, dirA, dirB}); err != nil {
+		t.Fatalf("run(merge-site): %v", err)
+	}
+	indexBytes, err := os.ReadFile(filepath.Join(mergedDir, "index.html"))
+	if err != nil {
+		t.Fatalf("ReadFile merged index.html: %v", err)
+	}
+	for _, want := range []string{"Qwen/Qwen3-30B-A3B-GPTQ-Int4", "google/gemma-4-E4B-it", "Read-only snapshot"} {
+		if !strings.Contains(string(indexBytes), want) {
+			t.Errorf("merged index.html missing %q", want)
+		}
+	}
+}
+
 func TestBenchQwen3L4Tiny(t *testing.T) {
 	if os.Getenv("RUN_GPU_BENCH") == "" {
 		t.Skip("Skipping GPU benchmark e2e test; RUN_GPU_BENCH not set")
