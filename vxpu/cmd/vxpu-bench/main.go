@@ -32,6 +32,7 @@ import (
 	"k8s.io/klog/v2"
 
 	"github.com/gke-labs/generation-ai/vxpu/pkg/kernelplan"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/router"
 )
 
 const (
@@ -87,12 +88,33 @@ func run(ctx context.Context, args []string) error {
 	ctx, cancel := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
+	if len(args) > 0 && args[0] == "merge-site" {
+		return runMergeSite(args[1:])
+	}
+
 	cfg, err := parseConfig(args, os.Getenv)
 	if err != nil {
 		return err
 	}
 	_, err = RunBenchmark(ctx, cfg)
 	return err
+}
+
+func runMergeSite(args []string) error {
+	flags := flag.NewFlagSet("vxpu-bench merge-site", flag.ContinueOnError)
+	klog.InitFlags(flags)
+	var outDir string
+	flags.StringVar(&outDir, "out", "", "output directory for the merged read-only static management UI")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if outDir == "" {
+		return errors.New("merge-site requires --out")
+	}
+	if flags.NArg() == 0 {
+		return errors.New("merge-site requires at least one snapshot directory")
+	}
+	return router.MergeStaticSiteDirs(outDir, flags.Args()...)
 }
 
 func parseEnvInt(getenv func(string) string, key string, fallback int) (int, error) {

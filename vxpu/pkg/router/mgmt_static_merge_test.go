@@ -1,0 +1,308 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package router
+
+import (
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"google.golang.org/protobuf/proto"
+
+	planpb "github.com/gke-labs/generation-ai/vxpu/pkg/api/plan/v1alpha1"
+	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/machines"
+)
+
+func exportModelSnapshotForMergeTest(t *testing.T, outDir, instKey, modelName, artifact, capturedAt string, tokPerSec float64) {
+	t.Helper()
+	plan, decodeGraph, manifestJSON, bindingJSON := testMgmtPlan(t)
+	l4Machine, err := machines.Lookup("g2-standard-8")
+	if err != nil {
+		t.Fatalf("machines.Lookup: %v", err)
+	}
+
+	s, _ := newTestMgmtServer(t)
+	s.registeredModels[modelName] = modelRef{
+		Model:    modelName,
+		Commit:   "cafebabe12345678",
+		Artifact: artifact,
+	}
+	s.keyModel[instKey] = modelRef{
+		Model:    modelName,
+		Commit:   "cafebabe12345678",
+		Artifact: artifact,
+	}
+	s.executors["10.0.0.10:35001"] = executorInfo{
+		Endpoint: "10.0.0.10:35001",
+		Probe:    machines.ProbeOf(l4Machine),
+		Machine:  l4Machine,
+	}
+	s.reconciler.instances.Store(instKey, &instanceState{
+		desired: &InstanceDesired{
+			Key:        instKey,
+			Model:      modelName,
+			Generation: 1,
+			Request: &pb.LoadModelRequest{
+				ManifestJson: manifestJSON,
+				BindingJson:  bindingJSON,
+				DecodeGraph:  decodeGraph,
+			},
+		},
+		status: InstanceStatus{
+			Phase:              InstancePhasePassed,
+			ObservedGeneration: 1,
+			PlanHash:           plan.PlanHash,
+		},
+		endpoint: "10.0.0.10:35001",
+		plan:     plan,
+	})
+
+	meta := &pb.StaticSnapshotMetadata{
+		Commit:            "deadbeef1234567890abcdef",
+		CapturedAtRfc3339: capturedAt,
+		Source:            "vxpu-bench",
+		Hardware:          "gpu:nvidia l4",
+		Benchmarks: []*pb.BenchmarkSummary{{
+			Model:               modelName,
+			MachineKind:         "gpu:nvidia l4",
+			BandwidthGbs:        300,
+			ActiveBytesPerToken: 64 * 1024 * 1024,
+			FloorMsPerToken:     0.22,
+			FloorTokPerSec:      4500,
+			TokensMatch:         true,
+			Modes: []*pb.BenchmarkModeResult{{
+				Name:           "Optimized (--goal=speed)",
+				PlanHash:       plan.PlanHash,
+				MsPerToken:     1000.0 / tokPerSec,
+				TokPerSec:      tokPerSec,
+				Speedup:        2.5,
+				PercentOfFloor: 50.0,
+				PeakGpuBytes:   1024 * 1024 * 1024,
+			}},
+		}},
+	}
+	if err := s.ExportStaticSite(outDir, meta); err != nil {
+		t.Fatalf("ExportStaticSite(%s): %v", modelName, err)
+	}
+}
+
+func TestMergeStaticSiteDirs(t *testing.T) {
+	qwenDir := filepath.Join(t.TempDir(), "qwen-site")
+	gemmaDir := filepath.Join(t.TempDir(), "gemma-site")
+	mergedDir := filepath.Join(t.TempDir(), "merged-site")
+
+	exportModelSnapshotForMergeTest(
+		t, qwenDir,
+		"inst-qwen3-30b-aaaa1111",
+		"Qwen/Qwen3-30B-A3B-GPTQ-Int4",
+		"vxpu-qwen3-30b:bench",
+		"2026-12-04T07:15:00Z",
+		48.5,
+	)
+	exportModelSnapshotForMergeTest(
+		t, gemmaDir,
+		"inst-gemma4-e4b-bbbb2222",
+		"google/gemma-4-E4B-it",
+		"vxpu-gemma4-e4b:bench",
+		"2026-12-04T07:25:00Z",
+		24.3,
+	)
+
+	if err := MergeStaticSiteDirs(mergedDir, qwenDir, gemmaDir); err != nil {
+		t.Fatalf("MergeStaticSiteDirs: %v", err)
+	}
+
+	status := readProtoJSONFile[pb.RouterStatus](t, filepath.Join(mergedDir, "status.json"))
+	if len(status.GetModels()) != 2 {
+		t.Fatalf("merged status.json models = %d, want 2", len(status.GetModels()))
+	}
+	if len(status.GetInstances()) != 2 {
+		t.Fatalf("merged status.json instances = %d, want 2", len(status.GetInstances()))
+	}
+	if status.GetModels()[0].GetModel() != "Qwen/Qwen3-30B-A3B-GPTQ-Int4" || status.GetModels()[1].GetModel() != "google/gemma-4-E4B-it" {
+		t.Errorf("unexpected sorted models: %v", status.GetModels())
+	}
+
+	meta := readProtoJSONFile[pb.StaticSnapshotMetadata](t, filepath.Join(mergedDir, "snapshot.json"))
+	if meta.GetCommit() != "deadbeef1234567890abcdef" {
+		t.Errorf("merged commit = %q, want deadbeef1234567890abcdef", meta.GetCommit())
+	}
+	if meta.GetCapturedAtRfc3339() != "2026-12-04T07:25:00Z" {
+		t.Errorf("merged captured_at = %q, want latest 2026-12-04T07:25:00Z", meta.GetCapturedAtRfc3339())
+	}
+	if meta.GetSource() != "vxpu-bench" {
+		t.Errorf("merged source = %q, want vxpu-bench", meta.GetSource())
+	}
+	if meta.GetHardware() != "gpu:nvidia l4" {
+		t.Errorf("merged hardware = %q, want gpu:nvidia l4", meta.GetHardware())
+	}
+	if len(meta.GetBenchmarks()) != 2 {
+		t.Fatalf("merged benchmarks = %d, want 2", len(meta.GetBenchmarks()))
+	}
+
+	// Verify each instance's plan.json and estimates.json match the source snapshots.
+	for _, tc := range []struct {
+		srcDir string
+		key    string
+	}{
+		{srcDir: qwenDir, key: "inst-qwen3-30b-aaaa1111"},
+		{srcDir: gemmaDir, key: "inst-gemma4-e4b-bbbb2222"},
+	} {
+		dirName := StaticInstanceDir(tc.key)
+		srcPlan := readProtoJSONFile[planpb.ModelTree](t, filepath.Join(tc.srcDir, "instances", dirName, "plan.json"))
+		gotPlan := readProtoJSONFile[planpb.ModelTree](t, filepath.Join(mergedDir, "instances", dirName, "plan.json"))
+		if !proto.Equal(srcPlan, gotPlan) {
+			t.Errorf("merged plan.json for %s differs from source", tc.key)
+		}
+		srcEst := readProtoJSONFile[pb.InstanceEstimates](t, filepath.Join(tc.srcDir, "instances", dirName, "estimates.json"))
+		gotEst := readProtoJSONFile[pb.InstanceEstimates](t, filepath.Join(mergedDir, "instances", dirName, "estimates.json"))
+		if !proto.Equal(srcEst, gotEst) {
+			t.Errorf("merged estimates.json for %s differs from source", tc.key)
+		}
+	}
+
+	indexHTML := readStringFile(t, filepath.Join(mergedDir, "index.html"))
+	for _, want := range []string{
+		"Read-only snapshot",
+		"2 models",
+		"2 physical instances",
+		"2026-12-04T07:25:00Z",
+		"Qwen/Qwen3-30B-A3B-GPTQ-Int4",
+		"google/gemma-4-E4B-it",
+		"48.50",
+		"24.30",
+		"instances/inst-qwen3-30b-aaaa1111/plan.html",
+		"instances/inst-qwen3-30b-aaaa1111/estimates.html",
+		"instances/inst-gemma4-e4b-bbbb2222/plan.html",
+		"instances/inst-gemma4-e4b-bbbb2222/estimates.html",
+		"status.json",
+		"snapshot.json",
+	} {
+		if !strings.Contains(indexHTML, want) {
+			t.Errorf("merged index.html missing %q", want)
+		}
+	}
+
+	assertStaticSiteIntegrity(t, mergedDir, nil)
+}
+
+func TestMergeStaticSiteDirsDisambiguatesCollidingKeys(t *testing.T) {
+	dirA := filepath.Join(t.TempDir(), "site-a")
+	dirB := filepath.Join(t.TempDir(), "site-b")
+	mergedDir := filepath.Join(t.TempDir(), "merged")
+
+	exportModelSnapshotForMergeTest(
+		t, dirA,
+		"shared-inst-key",
+		"org/model-a",
+		"vxpu-a:bench",
+		"2026-12-04T07:00:00Z",
+		30.0,
+	)
+	exportModelSnapshotForMergeTest(
+		t, dirB,
+		"shared-inst-key",
+		"org/model-b",
+		"vxpu-b:bench",
+		"2026-12-04T07:10:00Z",
+		60.0,
+	)
+
+	if err := MergeStaticSiteDirs(mergedDir, dirA, dirB); err != nil {
+		t.Fatalf("MergeStaticSiteDirs: %v", err)
+	}
+
+	status := readProtoJSONFile[pb.RouterStatus](t, filepath.Join(mergedDir, "status.json"))
+	if len(status.GetInstances()) != 2 {
+		t.Fatalf("merged instances = %d, want 2", len(status.GetInstances()))
+	}
+	if status.GetInstances()[0].GetKey() != "shared-inst-key" || status.GetInstances()[1].GetKey() != "shared-inst-key-2" {
+		t.Errorf("unexpected disambiguated keys: %q, %q", status.GetInstances()[0].GetKey(), status.GetInstances()[1].GetKey())
+	}
+	est2 := readProtoJSONFile[pb.InstanceEstimates](t, filepath.Join(mergedDir, "instances", "shared-inst-key-2", "estimates.json"))
+	if est2.GetKey() != "shared-inst-key-2" {
+		t.Errorf("disambiguated estimates.json key = %q, want shared-inst-key-2", est2.GetKey())
+	}
+	assertStaticSiteIntegrity(t, mergedDir, nil)
+}
+
+func TestMergeStaticSiteDirsPreservesGenuineSuffixedKey(t *testing.T) {
+	dirA := filepath.Join(t.TempDir(), "site-a")
+	dirB := filepath.Join(t.TempDir(), "site-b")
+	dirC := filepath.Join(t.TempDir(), "site-c")
+	mergedDir := filepath.Join(t.TempDir(), "merged")
+
+	// Snapshot A has "shared-inst-key" for model-a.
+	// Snapshot B collides on "shared-inst-key" for model-b.
+	// Snapshot C has a genuine "shared-inst-key-2" for model-b with identical MachineKind and PlanHash.
+	// Renaming snapshot B's instance must skip the reserved "shared-inst-key-2" and pick "shared-inst-key-3"
+	// so snapshot C keeps its genuine key without overwriting or dropping either instance.
+	exportModelSnapshotForMergeTest(
+		t, dirA,
+		"shared-inst-key",
+		"org/model-a",
+		"vxpu-a:bench",
+		"2026-12-04T07:00:00Z",
+		30.0,
+	)
+	exportModelSnapshotForMergeTest(
+		t, dirB,
+		"shared-inst-key",
+		"org/model-b",
+		"vxpu-b1:bench",
+		"2026-12-04T07:10:00Z",
+		60.0,
+	)
+	exportModelSnapshotForMergeTest(
+		t, dirC,
+		"shared-inst-key-2",
+		"org/model-b",
+		"vxpu-b2:bench",
+		"2026-12-04T07:20:00Z",
+		65.0,
+	)
+
+	if err := MergeStaticSiteDirs(mergedDir, dirA, dirB, dirC); err != nil {
+		t.Fatalf("MergeStaticSiteDirs: %v", err)
+	}
+
+	status := readProtoJSONFile[pb.RouterStatus](t, filepath.Join(mergedDir, "status.json"))
+	if len(status.GetInstances()) != 3 {
+		t.Fatalf("merged instances = %d, want 3", len(status.GetInstances()))
+	}
+
+	want := []struct {
+		key      string
+		model    string
+		artifact string
+	}{
+		{key: "shared-inst-key", model: "org/model-a", artifact: "vxpu-a:bench"},
+		{key: "shared-inst-key-2", model: "org/model-b", artifact: "vxpu-b2:bench"},
+		{key: "shared-inst-key-3", model: "org/model-b", artifact: "vxpu-b1:bench"},
+	}
+	for i, w := range want {
+		got := status.GetInstances()[i]
+		if got.GetKey() != w.key || got.GetModel() != w.model || got.GetArtifact() != w.artifact {
+			t.Errorf("instance[%d] = (%q, %q, %q), want (%q, %q, %q)",
+				i, got.GetKey(), got.GetModel(), got.GetArtifact(), w.key, w.model, w.artifact)
+		}
+		est := readProtoJSONFile[pb.InstanceEstimates](t, filepath.Join(mergedDir, "instances", w.key, "estimates.json"))
+		if est.GetKey() != w.key {
+			t.Errorf("estimates.json key for %s = %q, want %q", w.key, est.GetKey(), w.key)
+		}
+	}
+	assertStaticSiteIntegrity(t, mergedDir, nil)
+}
