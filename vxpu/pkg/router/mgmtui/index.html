@@ -197,6 +197,7 @@
           <th>Machine Kind</th>
           <th>Generation</th>
           <th>Plan (EXPLAIN)</th>
+          <th>Estimates</th>
           <th>Last Error</th>
         </tr>
       </thead>
@@ -223,6 +224,13 @@
               <a href="/instances/{{pathEscape .Key}}/plan">{{if .PlanHash}}<code title="{{.PlanHash}}">{{shortHash .PlanHash}}</code>{{else}}EXPLAIN{{end}}</a>
             {{else if .PlanHash}}
               <code title="{{.PlanHash}}">{{shortHash .PlanHash}}</code>
+            {{else}}
+              <span class="muted">&mdash;</span>
+            {{end}}
+          </td>
+          <td>
+            {{if .HasEstimates}}
+              <a href="/instances/{{pathEscape .Key}}/estimates">Hardware</a>
             {{else}}
               <span class="muted">&mdash;</span>
             {{end}}

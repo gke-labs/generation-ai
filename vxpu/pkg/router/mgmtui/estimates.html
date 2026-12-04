@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{.Estimates.Model}} &middot; Hardware Estimates &middot; vXPU Router</title>
+<style>
+  :root {
+    --bg: #0d1117; --surface: #161b22; --surface-2: #1c2128; --border: #30363d;
+    --text: #c9d1d9; --muted: #8b949e; --accent: #58a6ff; --green: #3fb950;
+    --red: #f85149; --purple: #a371f7;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 24px; background: var(--bg); color: var(--text); font: 14px/1.5 var(--sans); }
+  .container { max-width: 1280px; margin: 0 auto; }
+  nav { display: flex; gap: 16px; margin-bottom: 12px; font-size: 13px; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  header { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 12px; border-bottom: 1px solid var(--border); padding-bottom: 14px; margin-bottom: 20px; }
+  h1 { margin: 0; font-size: 22px; font-weight: 600; }
+  h2 { margin: 24px 0 10px; font-size: 14px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+  .meta { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 20px; }
+  .meta-item { background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 8px 12px; font-size: 12px; }
+  .meta-label { color: var(--muted); text-transform: uppercase; letter-spacing: 0.03em; font-weight: 600; margin-bottom: 2px; }
+  .card { background: var(--surface); border: 1px solid var(--border); border-radius: 6px; overflow-x: auto; }
+  .chart-wrap { padding: 16px; }
+  .chart-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 12px; font-size: 12px; color: var(--muted); }
+  .legend { display: flex; flex-wrap: wrap; gap: 14px; }
+  .legend-item { display: inline-flex; align-items: center; gap: 6px; }
+  .swatch { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
+  svg.estimates-chart { width: 100%; height: auto; display: block; font-family: var(--mono); }
+  .grid-line { stroke: var(--border); stroke-dasharray: 2 3; stroke-width: 1; }
+  .axis-line { stroke: var(--border); stroke-width: 1; }
+  .axis-label { fill: var(--muted); font-size: 11px; }
+  .machine-label { fill: var(--text); font-size: 12px; }
+  .machine-label-current { fill: var(--green); font-size: 12px; font-weight: 700; }
+  .bar-label { fill: var(--text); font-size: 11px; }
+  .bar-gpu { fill: var(--accent); }
+  .bar-cpu { fill: var(--purple); }
+  .bar-current { fill: var(--green); stroke: #7ee787; stroke-width: 1.5; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { padding: 10px 12px; text-align: left; border-bottom: 1px solid var(--border); vertical-align: top; }
+  tr:last-child td { border-bottom: none; }
+  th { background: var(--surface-2); color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: 0.03em; white-space: nowrap; }
+  tr.row-current { background: rgba(63, 185, 80, 0.08); }
+  tr.row-current td:first-child { box-shadow: inset 3px 0 0 var(--green); }
+  tr.row-infeasible { opacity: 0.78; }
+  .num { text-align: right; white-space: nowrap; }
+  code, .mono { font-family: var(--mono); font-size: 12px; }
+  .badge { display: inline-block; padding: 1px 7px; border-radius: 12px; font-size: 11px; font-weight: 600; white-space: nowrap; }
+  .badge-green { background: rgba(63, 185, 80, 0.14); color: var(--green); border: 1px solid rgba(63, 185, 80, 0.42); }
+  .badge-gpu { background: rgba(88, 166, 255, 0.14); color: var(--accent); border: 1px solid rgba(88, 166, 255, 0.35); }
+  .badge-cpu { background: rgba(163, 113, 247, 0.14); color: var(--purple); border: 1px solid rgba(163, 113, 247, 0.35); }
+  .badge-red { background: rgba(248, 81, 73, 0.14); color: var(--red); border: 1px solid rgba(248, 81, 73, 0.4); }
+  .muted { color: var(--muted); }
+  .notes { max-width: 340px; font-size: 12px; color: var(--muted); }
+  .reason { max-width: 340px; font-size: 12px; color: var(--red); }
+  .empty { padding: 18px 14px; color: var(--muted); font-style: italic; }
+  footer { margin-top: 24px; color: var(--muted); font-size: 12px; }
+</style>
+</head>
+<body>
+<div class="container">
+  <nav>
+    <a href="/">&larr; Fleet Overview</a>
+    {{if .HasPlan}}<a href="/instances/{{pathEscape .Estimates.Key}}/plan">Plan (EXPLAIN)</a>{{end}}
+  </nav>
+
+  <header>
+    <h1>{{.Estimates.Model}} &middot; Hardware Estimates</h1>
+    <div class="muted">
+      Instance <code title="{{.Estimates.Key}}">{{shortHash .Estimates.Key}}</code>
+      &middot; {{.FeasibleCount}} feasible / {{.InfeasibleCount}} infeasible
+      ({{.GPUCount}} GPU, {{.CPUCount}} CPU shapes)
+    </div>
+  </header>
+
+  <div class="meta">
+    <div class="meta-item">
+      <div class="meta-label">Current Hardware</div>
+      {{if .Estimates.CurrentMachine}}<code>{{.Estimates.CurrentMachine}}</code>{{if .Estimates.CurrentMachineKind}} <span class="muted mono">({{.Estimates.CurrentMachineKind}})</span>{{end}}{{else if .Estimates.CurrentMachineKind}}<code>{{.Estimates.CurrentMachineKind}}</code>{{else}}<span class="muted">unknown</span>{{end}}
+    </div>
+    <div class="meta-item"><div class="meta-label">Dense Weights</div><code>{{formatBytesGB .Estimates.DenseBytes}}</code></div>
+    {{if gt .Estimates.ExpertBytes 0}}<div class="meta-item"><div class="meta-label">External Experts</div><code>{{formatBytesGB .Estimates.ExpertBytes}}</code></div>{{end}}
+    <div class="meta-item"><div class="meta-label">Active Decode / Token</div><code>{{formatBytesGB .Estimates.ActiveDecodeBytes}}</code></div>
+    {{if .Estimates.Artifact}}<div class="meta-item"><div class="meta-label">Artifact</div><code>{{.Estimates.Artifact}}</code></div>{{end}}
+  </div>
+
+  <h2>Estimated Throughput Across Hardware</h2>
+  <div class="card">
+    {{if .Chart}}
+    <div class="chart-wrap">
+      <div class="chart-head">
+        <div>{{.Chart.ScaleLabel}}</div>
+        <div class="legend">
+          <span class="legend-item"><span class="swatch" style="background:var(--green)"></span>Current machine</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--accent)"></span>GPU</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--purple)"></span>Pure CPU</span>
+        </div>
+      </div>
+      <svg class="estimates-chart" viewBox="0 0 920 {{.Chart.Height}}" role="img" aria-label="Estimated decode throughput across catalog hardware">
+        {{range .Chart.Ticks}}
+        <line class="grid-line" x1="{{printf "%.1f" .X}}" y1="16" x2="{{printf "%.1f" .X}}" y2="{{$.Chart.PlotBottom}}"/>
+        <text class="axis-label" x="{{printf "%.1f" .X}}" y="{{$.Chart.AxisLabelY}}" text-anchor="middle">{{.Label}}</text>
+        {{end}}
+        <line class="axis-line" x1="170" y1="{{.Chart.PlotBottom}}" x2="700" y2="{{.Chart.PlotBottom}}"/>
+        {{range .Chart.Bars}}
+        <text class="{{if .IsCurrent}}machine-label-current{{else}}machine-label{{end}}" x="160" y="{{.TextY}}" text-anchor="end">{{.Machine}}</text>
+        <rect class="{{if .IsCurrent}}bar-current{{else if .IsGPU}}bar-gpu{{else}}bar-cpu{{end}}" x="170" y="{{.BarY}}" width="{{printf "%.1f" .BarWidth}}" height="20" rx="3"><title>{{.Machine}}: {{.Label}}</title></rect>
+        <text class="bar-label" x="{{printf "%.1f" .LabelX}}" y="{{.TextY}}" text-anchor="start">{{.Label}}</text>
+        {{end}}
+      </svg>
+    </div>
+    {{else}}
+    <div class="empty">No catalog machine fits this model within single-machine memory budgets.</div>
+    {{end}}
+  </div>
+
+  <h2>Catalog Hardware Comparison</h2>
+  <div class="card">
+    <table>
+      <thead>
+        <tr>
+          <th>Machine</th>
+          <th>Specs</th>
+          <th>Status</th>
+          <th class="num">Throughput</th>
+          <th class="num">Latency</th>
+          <th class="num">Hourly Price</th>
+          <th class="num">Est. Cost / 1M tok</th>
+          <th>Notes</th>
+        </tr>
+      </thead>
+      <tbody>
+        {{range .Estimates.Estimates}}
+        <tr class="{{if .IsCurrent}}row-current{{end}}{{if not .Fits}} row-infeasible{{end}}">
+          <td>
+            <code>{{.Machine}}</code>
+            {{if .IsCurrent}}<span class="badge badge-green">current</span>{{end}}
+            {{if .IsGpu}}<span class="badge badge-gpu">GPU</span>{{else}}<span class="badge badge-cpu">CPU</span>{{end}}
+            {{if .Description}}<div class="muted" style="font-size:12px">{{.Description}}</div>{{end}}
+          </td>
+          <td class="mono">
+            {{if .IsGpu}}<div>{{.Accelerator}} ({{formatBytesGB .GpuMemoryBytes}}/card)</div>{{end}}
+            <div class="muted">{{.CpuThreads}} vCPU &middot; {{formatBytesGB .RamBytes}} RAM</div>
+          </td>
+          <td>{{if .Fits}}<span class="badge badge-green">fits</span>{{else}}<span class="badge badge-red">infeasible</span>{{end}}</td>
+          <td class="num mono">{{if .Fits}}{{formatNum .TokensPerSec}} tok/s{{else}}<span class="muted">&mdash;</span>{{end}}</td>
+          <td class="num mono">{{if .Fits}}{{formatNum .MsPerToken}} ms/tok{{else}}<span class="muted">&mdash;</span>{{end}}</td>
+          <td class="num mono">
+            {{if gt .OnDemandUsdPerHour 0.0}}<div>{{formatUSD .OnDemandUsdPerHour}}/hr</div>{{if gt .SpotUsdPerHour 0.0}}<div class="muted">spot {{formatUSD .SpotUsdPerHour}}/hr</div>{{end}}{{else}}<span class="muted">&mdash;</span>{{end}}
+          </td>
+          <td class="num mono">
+            {{if gt .OnDemandUsdPerMillionTokens 0.0}}<div>{{formatUSD .OnDemandUsdPerMillionTokens}}</div>{{if gt .SpotUsdPerMillionTokens 0.0}}<div class="muted">spot {{formatUSD .SpotUsdPerMillionTokens}}</div>{{end}}{{else}}<span class="muted">&mdash;</span>{{end}}
+          </td>
+          <td>
+            {{if not .Fits}}<div class="reason">{{.InfeasibleReason}}</div>{{else if .Basis}}<div class="notes">{{joinStrings .Basis "; "}}</div>{{else}}<span class="muted">&mdash;</span>{{end}}
+          </td>
+        </tr>
+        {{end}}
+      </tbody>
+    </table>
+  </div>
+
+  <footer>
+    Estimates reflect single-stream (batch=1) decode from the planner cost model and <code>vxpu/pkg/machines/catalog</code>.
+    Send <code>Accept: application/json</code> to this URL for the protobuf JSON representation.
+  </footer>
+</div>
+</body>
+</html>

@@ -66,8 +66,8 @@ func testMgmtPlan(t *testing.T) (*planpb.PlanFile, []byte, string, string) {
 		 "metadata": {"nn_module_stack": "L['self'],model.layers.0.mlp"}}
 	]`
 	decodeGraph := makePT2DecodeGraph(t, nodesJSON, "out")
-	manifestJSON := `{"source":{"repo":"org/model"},"tensors":{}}`
-	bindingJSON := `{"bound":{}}`
+	manifestJSON := `{"source":{"repo":"org/model"},"config":{"num_experts_per_tok":1},"tensors":{"e0":{"length":3625000000},"e1":{"length":3625000000},"e2":{"length":3625000000},"e3":{"length":3625000000}}}`
+	bindingJSON := `{"bound":{"model.embed_tokens.weight":{"length":500000000,"dtype":"BF16"},"model.layers.0.self_attn.weight":{"length":1500000000,"dtype":"BF16"}},"stacked":{"model.layers.0.mlp.experts":{"parts":[["e0"],["e1"],["e2"],["e3"]],"stack":true}}}`
 	plan := &planpb.PlanFile{
 		ArtifactMd5: "deadbeef0123456789abcdef01234567",
 		TreeCommit:  "abc1234",
@@ -264,6 +264,7 @@ func TestManagementHandler(t *testing.T) {
 				"2 / 2",
 				"3 / 3",
 				"/instances/inst-gpu-key-111111/plan",
+				"/instances/inst-gpu-key-111111/estimates",
 				"/instances/inst-refused-333333/plan",
 				plan.PlanHash[:12],
 			},
@@ -315,6 +316,9 @@ func TestManagementHandler(t *testing.T) {
 				if !gpuInst.HasPlan {
 					t.Errorf("gpuInst.HasPlan = false, want true")
 				}
+				if !gpuInst.HasEstimates {
+					t.Errorf("gpuInst.HasEstimates = false, want true")
+				}
 				if gpuInst.Generation != 2 || gpuInst.ObservedGeneration != 2 {
 					t.Errorf("gpuInst gen = %d/%d, want 2/2", gpuInst.ObservedGeneration, gpuInst.Generation)
 				}
@@ -335,6 +339,9 @@ func TestManagementHandler(t *testing.T) {
 				if cpuInst.HasPlan {
 					t.Errorf("cpuInst.HasPlan = true, want false")
 				}
+				if cpuInst.HasEstimates {
+					t.Errorf("cpuInst.HasEstimates = true, want false")
+				}
 				if cpuInst.LastError != "runtime exited with status 137" {
 					t.Errorf("cpuInst.LastError = %q, want runtime error", cpuInst.LastError)
 				}
@@ -342,6 +349,119 @@ func TestManagementHandler(t *testing.T) {
 					t.Errorf("cpuInst.NextAttemptRfc3339 = %q", cpuInst.NextAttemptRfc3339)
 				}
 			},
+		},
+		{
+			name:            "instance hardware estimates HTML renders table, inline SVG chart, GPU/CPU shapes, and current highlight",
+			populate:        true,
+			method:          http.MethodGet,
+			path:            "/instances/inst-gpu-key-111111/estimates",
+			wantStatus:      http.StatusOK,
+			wantContentType: "text/html",
+			wantContains: []string{
+				"org/model",
+				"<svg class=\"estimates-chart\"",
+				"row-current",
+				"bar-current",
+				"bar-gpu",
+				"bar-cpu",
+				"g2-standard-8",
+				"g2-standard-24",
+				"a2-highgpu-1g",
+				"a3-highgpu-8g",
+				"g4-standard-48",
+				"n1-standard-8-t4",
+				"c3d-standard-16",
+				"c3d-standard-60",
+				"c3d-standard-180",
+				"infeasible",
+				"tok/s",
+				"ms/tok",
+				"/hr",
+			},
+			wantNotContains: []string{
+				"VXPU_SECRET_SWITCH",
+				"must-not-leak",
+			},
+		},
+		{
+			name:            "instance hardware estimates JSON returns InstanceEstimates protojson",
+			populate:        true,
+			method:          http.MethodGet,
+			path:            "/instances/inst-gpu-key-111111/estimates",
+			accept:          "application/json",
+			wantStatus:      http.StatusOK,
+			wantContentType: "application/json",
+			wantNotContains: []string{
+				"VXPU_SECRET_SWITCH",
+				"must-not-leak",
+			},
+			checkJSON: func(t *testing.T, body []byte) {
+				var est pb.InstanceEstimates
+				if err := protojson.Unmarshal(body, &est); err != nil {
+					t.Fatalf("protojson.Unmarshal InstanceEstimates: %v\n%s", err, body)
+				}
+				if est.Key != "inst-gpu-key-111111" || est.Model != "org/model" {
+					t.Errorf("unexpected header: key=%q model=%q", est.Key, est.Model)
+				}
+				if est.CurrentMachine != "g2-standard-24" {
+					t.Errorf("CurrentMachine = %q, want g2-standard-24", est.CurrentMachine)
+				}
+				if est.DenseBytes != 16_500_000_000 {
+					t.Errorf("DenseBytes = %d, want 16500000000", est.DenseBytes)
+				}
+				byMachine := make(map[string]*pb.HardwareEstimate, len(est.Estimates))
+				var hasGPU, hasCPU, hasCurrent bool
+				for _, e := range est.Estimates {
+					byMachine[e.Machine] = e
+					if e.IsGpu {
+						hasGPU = true
+					} else {
+						hasCPU = true
+					}
+					if e.IsCurrent {
+						if e.Machine != "g2-standard-24" {
+							t.Errorf("unexpected IsCurrent on %q", e.Machine)
+						}
+						hasCurrent = true
+					}
+				}
+				if !hasGPU || !hasCPU {
+					t.Errorf("expected both GPU and pure-CPU estimates: hasGPU=%v hasCPU=%v", hasGPU, hasCPU)
+				}
+				if !hasCurrent {
+					t.Errorf("expected g2-standard-24 to have IsCurrent=true")
+				}
+				if l4 := byMachine["g2-standard-8"]; l4 == nil || !l4.Fits || l4.TokensPerSec <= 0 {
+					t.Errorf("expected feasible g2-standard-8 estimate, got %+v", l4)
+				}
+				if t4 := byMachine["n1-standard-8-t4"]; t4 == nil || t4.Fits || t4.InfeasibleReason == "" {
+					t.Errorf("expected infeasible n1-standard-8-t4 estimate, got %+v", t4)
+				}
+				if cpu := byMachine["c3d-standard-60"]; cpu == nil || !cpu.Fits || cpu.IsGpu || cpu.TokensPerSec <= 0 {
+					t.Errorf("expected feasible pure-CPU c3d-standard-60 estimate, got %+v", cpu)
+				}
+			},
+		},
+		{
+			name:       "instance without binding metadata returns 404 for estimates",
+			populate:   true,
+			method:     http.MethodGet,
+			path:       "/instances/inst-cpu-key-222222/estimates",
+			wantStatus: http.StatusNotFound,
+		},
+		{
+			name:       "unknown instance returns 404 for estimates",
+			populate:   true,
+			method:     http.MethodGet,
+			path:       "/instances/does-not-exist/estimates",
+			wantStatus: http.StatusNotFound,
+		},
+		{
+			name:       "POST to instance estimates returns 405",
+			populate:   true,
+			method:     http.MethodPost,
+			path:       "/instances/inst-gpu-key-111111/estimates",
+			wantStatus: http.StatusMethodNotAllowed,
 		},
 		{
 			name:            "instance plan EXPLAIN HTML from decode graph and emitted plan",
@@ -629,5 +749,36 @@ func TestInstanceModelTree_SpeculativeUsesVerifyGraph(t *testing.T) {
 	}
 	if !foundVerifySite {
 		t.Fatalf("InstanceModelTree missing verify_only_node from verify.pt2: %+v", tree)
+	}
+}
+
+func TestEstimatesChartFormatting_SubOne(t *testing.T) {
+	if got := formatChartTick(0.01); got != "0.01" {
+		t.Errorf("formatChartTick(0.01) = %q, want 0.01", got)
+	}
+	if got := formatCompactFloat(0.04); got != "0.04" {
+		t.Errorf("formatCompactFloat(0.04) = %q, want 0.04", got)
+	}
+	chart := buildEstimatesChart([]*pb.HardwareEstimate{
+		{Machine: "fast-gpu", IsGpu: true, Fits: true, TokensPerSec: 25000, MsPerToken: 0.04},
+		{Machine: "slow-cpu", IsGpu: false, Fits: true, TokensPerSec: 0.02, MsPerToken: 50000},
+	})
+	if chart == nil {
+		t.Fatal("buildEstimatesChart returned nil")
+	}
+	if strings.Contains(chart.Bars[0].Label, "0.0 ms") || strings.Contains(chart.Bars[1].Label, "0.0 tok/s") {
+		t.Errorf("sub-0.1 bar labels collapsed to zero: %+v", chart.Bars)
+	}
+	var sawSubTenthTick bool
+	for _, tick := range chart.Ticks {
+		if tick.Label == "0.01" {
+			sawSubTenthTick = true
+		}
+		if tick.Label == "0.0" {
+			t.Errorf("sub-1 tick collapsed to 0.0: %+v", chart.Ticks)
+		}
+	}
+	if !sawSubTenthTick {
+		t.Errorf("expected 0.01 tick in log chart, got %+v", chart.Ticks)
 	}
 }

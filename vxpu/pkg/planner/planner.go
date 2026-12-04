@@ -151,6 +151,7 @@ func ReadArtifact(manifestJSON, bindingJSON []byte) (Artifact, error) {
 		} `json:"bound"`
 		Stacked map[string]struct {
 			Parts [][]string `json:"parts"`
+			Stack bool       `json:"stack"`
 		} `json:"stacked"`
 		External struct {
 			Experts map[string]map[string]struct {
@@ -202,7 +203,7 @@ func ReadArtifact(manifestJSON, bindingJSON []byte) (Artifact, error) {
 	for name, t := range binding.Bound {
 		a.DenseBytes += t.Length
 		switch {
-		case strings.Contains(name, ".embed."): // indexed, not read whole
+		case strings.Contains(name, ".embed.") || strings.Contains(name, "embed_tokens"): // indexed, not read whole
 		case t.DType == "F8_E4M3":
 			a.DecodeFP8Bytes += t.Length
 		default:
@@ -215,6 +216,11 @@ func ReadArtifact(manifestJSON, bindingJSON []byte) (Artifact, error) {
 			return Artifact{}, fmt.Errorf("stacked %s: %w", name, err)
 		}
 		a.DenseBytes += n
+		if s.Stack && len(s.Parts) > 1 && a.TopK > 0 && a.TopK < len(s.Parts) {
+			a.DecodeOtherBytes += n * int64(a.TopK) / int64(len(s.Parts))
+		} else {
+			a.DecodeOtherBytes += n
+		}
 	}
 	for key, banks := range binding.External.Experts {
 		layer, err := strconv.Atoi(key)
@@ -273,7 +279,9 @@ func Choose(a Artifact, probe *pb.Probe, others []Executor, counts map[int]map[i
 	p := Plan{Switches: map[string]string{}}
 	if len(a.Experts) == 0 {
 		p.Reasons = append(p.Reasons, "experts: the model has no routed experts held outside its graphs")
-		p.Prediction = Predict(a, p, probe, nil, counts)
+		sent := Plan{Switches: maps.Clone(p.Switches)}
+		maps.Copy(sent.Switches, hints)
+		p.Prediction = Predict(a, sent, probe, nil, counts)
 		return p
 	}
 	local := spread(&p, a, probe, others)
