@@ -369,12 +369,16 @@ def _main() -> None:
     parser = argparse.ArgumentParser(description="Generate a synthetic Qwen3-MoE safetensors checkpoint.")
     parser.add_argument("out_dir")
     parser.add_argument("quant", nargs="?", default=None, choices=("awq", "gptq"))
+    parser.add_argument("--draft", action="store_true", help="Generate the dense Qwen3 draft fixture.")
     parser.add_argument("--shards", type=int, default=1)
     parser.add_argument("--checkpoint-format", default="gptq")
     parser.add_argument("--sym", action="store_true")
     parser.add_argument("--prestacked", action="store_true")
     parser.add_argument("--prestacked-style", default="hf", choices=("hf", "canonical"))
     args = parser.parse_args()
+    if args.draft:
+        print(write_draft(args.out_dir))
+        return
     print(
         write(
             args.out_dir,
