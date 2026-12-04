@@ -627,6 +627,8 @@ message FleetInstance {
   string last_error = 11;
   // NextAttemptRfc3339 is the RFC 3339 timestamp of the next retry when phase is INSTANCE_PHASE_FAILED.
   string next_attempt_rfc3339 = 12;
+  // HasEstimates reports whether the router holds artifact weight metadata to estimate performance across catalog hardware.
+  bool has_estimates = 13;
 }
 
 // RouterStatus is the read-only snapshot of the router's models and physical instances
@@ -636,6 +638,70 @@ message RouterStatus {
   repeated FleetModel models = 1;
   // Instances lists each physical model instance and its reconciler status.
   repeated FleetInstance instances = 2;
+}
+
+// HardwareEstimate records the planner's estimated decode performance and cost
+// for running one model instance on a single machine type from the catalog.
+message HardwareEstimate {
+  // Machine is the catalog machine type name (such as "g2-standard-8" or "c3d-standard-60").
+  string machine = 1;
+  // Description summarizes the machine configuration from the catalog.
+  string description = 2;
+  // IsGpu reports whether the machine includes at least one GPU accelerator. When false, the machine is pure-CPU.
+  bool is_gpu = 3;
+  // Accelerator names the GPU count and card model (such as "1x NVIDIA L4"), or is empty on pure-CPU machines.
+  string accelerator = 4;
+  // CpuThreads is the host CPU thread count from the catalog.
+  int32 cpu_threads = 5;
+  // RamBytes is the host RAM capacity in bytes from the catalog.
+  int64 ram_bytes = 6;
+  // GpuMemoryBytes is the per-card GPU memory in bytes, or 0 on pure-CPU machines.
+  int64 gpu_memory_bytes = 7;
+  // GpuCount is the number of GPU cards on the machine, or 0 on pure-CPU machines.
+  int32 gpu_count = 8;
+  // IsCurrent reports whether this catalog entry matches the hardware the instance is currently running on.
+  bool is_current = 9;
+  // Fits reports whether the model fits within this machine's memory budgets.
+  bool fits = 10;
+  // InfeasibleReason explains why the model does not fit or could not be estimated when fits is false.
+  string infeasible_reason = 11;
+  // MsPerToken is the estimated single-stream decode latency in milliseconds per token when fits is true.
+  double ms_per_token = 12;
+  // TokensPerSec is the estimated single-stream decode throughput in tokens per second when fits is true.
+  double tokens_per_sec = 13;
+  // OnDemandUsdPerHour is the catalog on-demand hourly price in USD, or 0 when pricing is unknown.
+  double on_demand_usd_per_hour = 14;
+  // SpotUsdPerHour is the catalog spot hourly price in USD, or 0 when pricing is unknown.
+  double spot_usd_per_hour = 15;
+  // OnDemandUsdPerMillionTokens is the estimated single-stream on-demand USD cost per million output tokens, or 0 when unavailable.
+  double on_demand_usd_per_million_tokens = 16;
+  // SpotUsdPerMillionTokens is the estimated single-stream spot USD cost per million output tokens, or 0 when unavailable.
+  double spot_usd_per_million_tokens = 17;
+  // Basis lists the bandwidth assumptions and planner facts behind this estimate.
+  repeated string basis = 18;
+}
+
+// InstanceEstimates is the read-only hardware performance comparison for one
+// physical model instance served by the router management UI.
+message InstanceEstimates {
+  // Key is the physical instance key tracked by the router.
+  string key = 1;
+  // Model is the logical model name for this instance.
+  string model = 2;
+  // Artifact is the artifact reference for this instance, when known.
+  string artifact = 3;
+  // CurrentMachine is the catalog machine name this instance is currently running on, when matched.
+  string current_machine = 4;
+  // CurrentMachineKind is the hardware identifier reported for this instance's executor, when known.
+  string current_machine_kind = 5;
+  // DenseBytes is the total size in bytes of weights bound or stacked into the compiled graphs.
+  int64 dense_bytes = 6;
+  // ExpertBytes is the total size in bytes of external routed experts held outside the compiled graphs.
+  int64 expert_bytes = 7;
+  // ActiveDecodeBytes is the estimated weight bytes read during one single-token decode step.
+  int64 active_decode_bytes = 8;
+  // Estimates lists the per-machine performance estimates ordered from fastest feasible machine to slowest, followed by infeasible machines.
+  repeated HardwareEstimate estimates = 9;
 }
 
 
