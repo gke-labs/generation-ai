@@ -704,4 +704,70 @@ message InstanceEstimates {
   repeated HardwareEstimate estimates = 9;
 }
 
+// BenchmarkModeResult records measured decode performance for one benchmark
+// execution mode without prompt text, generated text, or token IDs.
+message BenchmarkModeResult {
+  // Name is the human-readable execution mode label (such as "Optimized (--goal=speed)").
+  string name = 1;
+  // PlanHash is the execution plan hash confirmed by the router for this mode.
+  string plan_hash = 2;
+  // GeneratedTokens is the number of tokens produced during the timed decode run.
+  int32 generated_tokens = 3;
+  // PrefillMs is the measured prefill latency in milliseconds.
+  double prefill_ms = 4;
+  // MsPerToken is the measured single-stream decode latency in milliseconds per token.
+  double ms_per_token = 5;
+  // TokPerSec is the measured single-stream decode throughput in tokens per second.
+  double tok_per_sec = 6;
+  // Speedup is the decode latency speedup relative to the plain-torch baseline mode.
+  double speedup = 7;
+  // PercentOfFloor is the achieved decode throughput as a percentage of the HBM bandwidth ceiling.
+  double percent_of_floor = 8;
+  // PeakGpuBytes is the peak GPU memory allocated during the timed run in bytes.
+  int64 peak_gpu_bytes = 9;
+  // SpeculationDepth is the fixed draft depth executed when speculative decoding ran, or 0 otherwise.
+  int32 speculation_depth = 10;
+  // AcceptedDraftsAStep is the mean number of draft tokens accepted per decode step when speculative decoding ran.
+  double accepted_drafts_a_step = 11;
+  // TokensAStreamAStep is the mean number of tokens emitted per decode step when speculative decoding ran.
+  double tokens_a_stream_a_step = 12;
+}
+
+// BenchmarkSummary records measured benchmark results for one model captured
+// alongside a static management UI snapshot.
+message BenchmarkSummary {
+  // Model is the Hugging Face repository ID or fixture label that was benchmarked.
+  string model = 1;
+  // MachineKind is the target machine kind measured during the benchmark run.
+  string machine_kind = 2;
+  // BandwidthGbs is the assumed HBM bandwidth ceiling in GB/s used for the latency floor.
+  double bandwidth_gbs = 3;
+  // ActiveBytesPerToken is the estimated weight bytes read per single-token decode step.
+  int64 active_bytes_per_token = 4;
+  // FloorMsPerToken is the theoretical minimum decode latency in milliseconds per token.
+  double floor_ms_per_token = 5;
+  // FloorTokPerSec is the theoretical maximum decode throughput in tokens per second.
+  double floor_tok_per_sec = 6;
+  // TokensMatch reports whether every benchmark mode matched the baseline greedy token prefix.
+  bool tokens_match = 7;
+  // Modes lists the measured results for each benchmark mode in execution order.
+  repeated BenchmarkModeResult modes = 8;
+}
+
+// StaticSnapshotMetadata records provenance and optional measured benchmark
+// summaries for an exported read-only static management UI directory.
+message StaticSnapshotMetadata {
+  // Commit is the git commit SHA of the code that captured this snapshot, when supplied.
+  string commit = 1;
+  // CapturedAtRfc3339 is the UTC RFC 3339 timestamp when the snapshot was captured.
+  string captured_at_rfc3339 = 2;
+  // Source identifies the tool or workflow that produced this snapshot (such as "vxpu-bench").
+  string source = 3;
+  // Hardware describes the hardware or machine kind where this snapshot was captured.
+  string hardware = 4;
+  // Benchmarks lists measured benchmark summaries captured alongside the router fleet status.
+  repeated BenchmarkSummary benchmarks = 5;
+}
+
+
 
