@@ -95,7 +95,9 @@ type Config struct {
 	CacheDir string
 	// OutputDir is the directory where reports and service logs are written.
 	OutputDir string
-	// Prompts is the comma-separated list of prompt token IDs passed to vxpu ask.
+	// Prompt is the text prompt tokenized with the model tokenizer when Prompts is unset.
+	Prompt string
+	// Prompts is the optional comma-separated list of raw prompt token IDs passed to vxpu ask.
 	Prompts string
 	// StepSummary is the optional path (such as GITHUB_STEP_SUMMARY) to append the Markdown summary to.
 	StepSummary string
@@ -555,19 +557,69 @@ func (h *Harness) ExportArtifact(ctx context.Context, model, outDir string, step
 	return runLoggedCommand(ctx, h.repoRoot, h.cmdEnv(), h.pythonBin, args...)
 }
 
+const tokenizePromptScript = `import json, sys
+from transformers import AutoTokenizer
+
+repo, rev, prompt = sys.argv[1], sys.argv[2], sys.argv[3]
+kwargs = {"revision": rev} if rev else {}
+tok = AutoTokenizer.from_pretrained(repo, **kwargs)
+if getattr(tok, "chat_template", None):
+    res = tok.apply_chat_template(
+        [{"role": "user", "content": prompt}],
+        add_generation_prompt=True,
+        tokenize=True,
+        return_tensors=None,
+    )
+    if hasattr(res, "get") and "input_ids" in res:
+        res = res["input_ids"]
+    if hasattr(res, "tolist"):
+        res = res.tolist()
+    if res and isinstance(res[0], (list, tuple)):
+        res = res[0]
+    ids = [int(x) for x in res]
+else:
+    ids = [int(x) for x in tok(prompt)["input_ids"]]
+print(json.dumps(ids))
+`
+
+// TokenizePrompt tokenizes prompt using the exported artifact's tokenizer and returns token IDs.
+func (h *Harness) TokenizePrompt(ctx context.Context, artDir, prompt string) ([]int32, error) {
+	repo, revision, err := resolveTokenizerSource(artDir, h.cfg.Model)
+	if err != nil {
+		return nil, err
+	}
+	cmd := exec.CommandContext(ctx, h.pythonBin, "-c", tokenizePromptScript, repo, revision, prompt)
+	cmd.Dir = h.repoRoot
+	cmd.Env = h.cmdEnv()
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		if msg := strings.TrimSpace(stderr.String()); msg != "" {
+			return nil, fmt.Errorf("tokenizing prompt with %s: %w\n%s", repo, err, msg)
+		}
+		return nil, fmt.Errorf("tokenizing prompt with %s: %w", repo, err)
+	}
+	var ids []int32
+	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &ids); err != nil {
+		return nil, fmt.Errorf("parsing tokenized prompt IDs from %s: %w\nraw output: %s", repo, err, stdout.String())
+	}
+	return ids, nil
+}
+
 // RunVxpu runs a vxpu CLI subcommand streaming output to stdout and stderr.
 func (h *Harness) RunVxpu(ctx context.Context, args ...string) error {
 	return runLoggedCommand(ctx, h.repoRoot, h.cmdEnv(), filepath.Join(h.binDir, "vxpu"), args...)
 }
 
 // Ask invokes vxpu ask with --json and decodes the structured response.
-func (h *Harness) Ask(ctx context.Context, artDir, planPath string, maxNewTokens int) (AskRun, error) {
+func (h *Harness) Ask(ctx context.Context, artDir, planPath, promptIDs string, maxNewTokens int) (AskRun, error) {
 	args := []string{
 		"ask",
 		"--router", h.routerAddr,
 		"--artifact", artDir,
 		"--plan", planPath,
-		"--prompt-ids", h.cfg.Prompts,
+		"--prompt-ids", promptIDs,
 		"--warmup", strconv.Itoa(h.cfg.WarmupTokens),
 		"--max-new-tokens", strconv.Itoa(maxNewTokens),
 		"--json",
@@ -767,23 +819,49 @@ func planHasPackages(planPath string) (bool, error) {
 	return false, nil
 }
 
-func readModelID(manifestPath, fallback string) (string, error) {
+func resolveTokenizerSource(artDir, fallbackRepo string) (string, string, error) {
+	for _, name := range []string{"tokenizer.json", "tokenizer_config.json", "tokenizer.model", "vocab.json", "spiece.model"} {
+		if info, err := os.Stat(filepath.Join(artDir, name)); err == nil && !info.IsDir() {
+			return artDir, "", nil
+		}
+	}
+	return readArtifactSource(filepath.Join(artDir, "manifest.json"), fallbackRepo)
+}
+
+func readArtifactSource(manifestPath, fallback string) (string, string, error) {
 	var m struct {
 		Source struct {
-			Repo string `json:"repo"`
+			Repo         string `json:"repo"`
+			Revision     string `json:"revision"`
+			CommitSHA    string `json:"commit_sha"`
+			CommitPinned bool   `json:"commit_pinned"`
 		} `json:"source"`
 		Model string `json:"model"`
 	}
 	if err := readJSONFile(manifestPath, &m); err != nil {
-		return "", err
+		return "", "", err
 	}
+	repo := fallback
 	if m.Source.Repo != "" {
-		return m.Source.Repo, nil
+		repo = m.Source.Repo
+	} else if m.Model != "" {
+		repo = m.Model
 	}
-	if m.Model != "" {
-		return m.Model, nil
+	if info, err := os.Stat(repo); err == nil && info.IsDir() {
+		return repo, "", nil
 	}
-	return fallback, nil
+	var revision string
+	if m.Source.CommitPinned && m.Source.CommitSHA != "" {
+		revision = m.Source.CommitSHA
+	} else if m.Source.Revision != "" && m.Source.Revision != "local" {
+		revision = m.Source.Revision
+	}
+	return repo, revision, nil
+}
+
+func readModelID(manifestPath, fallback string) (string, error) {
+	repo, _, err := readArtifactSource(manifestPath, fallback)
+	return repo, err
 }
 
 func prepareTinyMirrorRepo(repoDir, repoID string) error {

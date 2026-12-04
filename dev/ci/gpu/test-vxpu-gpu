@@ -478,7 +478,10 @@ assert "depth" not in report["optimized"], f"unexpected speculative telemetry on
 assert report["torch_compile"]["plan_hash"] != report["baseline"]["plan_hash"], f"torch_compile reused baseline plan: {report}"
 assert report["torch_compile"]["plan_hash"] != report["optimized"]["plan_hash"], f"torch_compile reused optimized plan: {report}"
 assert report["explain"]["total_segments"] > 0, f"missing explain breakdown: {report}"
+assert report["prompt_token_ids"] == [57, 146, 242, 100], f"unexpected prompt_token_ids: {report}"
+assert "prompt" not in report, f"unexpected text prompt on tiny raw-ID run: {report}"
 ' "${BENCH_TINY_OUT}/bench-report.json"
+grep -F -q -- "- **Prompt**:" "${BENCH_TINY_OUT}/bench-summary.md"
 grep -F -q "### Speculative Breakdown" "${BENCH_TINY_OUT}/bench-summary.md"
 rm -rf "${BENCH_TINY_OUT}"
 

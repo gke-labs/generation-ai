@@ -16,7 +16,9 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -69,15 +71,17 @@ func TestBuildReportActiveBytesAndFormatting(t *testing.T) {
 	explain := ExplainSummary{TotalSegments: 3, SegmentRun: "SEGMENT_RUN_PACKAGE", TotalCallSites: 10, PlannedCallSites: 10}
 
 	report, err := BuildReport(ReportInput{
-		ArtifactDir:  artDir,
-		Model:        tinyTargetModelID,
-		MachineKind:  "gpu:nvidia l4",
-		BandwidthGBs: 300,
-		Baseline:     AskRun{PlanHash: "base", TokenIDs: []int32{10, 20, 30}, MsPerToken: 10.0, TokPerSec: 100.0, PeakGPUBytes: 1024 * 1024},
-		TorchCompile: &tc,
-		Optimized:    AskRun{PlanHash: "opt", TokenIDs: []int32{10, 20, 30, 40}, MsPerToken: 4.0, TokPerSec: 250.0, PeakGPUBytes: 2 * 1024 * 1024},
-		Speculative:  &spec,
-		DraftModel:   tinyDraftModelID,
+		ArtifactDir:    artDir,
+		Model:          tinyTargetModelID,
+		MachineKind:    "gpu:nvidia l4",
+		Prompt:         defaultPrompt,
+		PromptTokenIDs: []int32{151644, 872, 198, 840, 1140},
+		BandwidthGBs:   300,
+		Baseline:       AskRun{PlanHash: "base", TokenIDs: []int32{10, 20, 30}, MsPerToken: 10.0, TokPerSec: 100.0, PeakGPUBytes: 1024 * 1024},
+		TorchCompile:   &tc,
+		Optimized:      AskRun{PlanHash: "opt", TokenIDs: []int32{10, 20, 30, 40}, MsPerToken: 4.0, TokPerSec: 250.0, PeakGPUBytes: 2 * 1024 * 1024},
+		Speculative:    &spec,
+		DraftModel:     tinyDraftModelID,
 	}, explain)
 	if err != nil {
 		t.Fatalf("BuildReport: %v", err)
@@ -105,6 +109,12 @@ func TestBuildReportActiveBytesAndFormatting(t *testing.T) {
 	if err := json.Unmarshal(rawJSON, &roundTrip); err != nil {
 		t.Fatalf("unmarshaling bench-report.json: %v", err)
 	}
+	if roundTrip["prompt"] != defaultPrompt {
+		t.Errorf("bench-report.json prompt = %v, want %q", roundTrip["prompt"], defaultPrompt)
+	}
+	if gotIDs, ok := roundTrip["prompt_token_ids"].([]any); !ok || len(gotIDs) != 5 || gotIDs[0] != float64(151644) || gotIDs[4] != float64(1140) {
+		t.Errorf("bench-report.json prompt_token_ids = %v, want [151644 872 198 840 1140]", roundTrip["prompt_token_ids"])
+	}
 	if roundTrip["tokens_match"] != true || roundTrip["torch_compile_tokens_match"] != true || roundTrip["speculative_tokens_match"] != true {
 		t.Errorf("unexpected token match flags: %v", roundTrip)
 	}
@@ -131,6 +141,10 @@ func TestBuildReportActiveBytesAndFormatting(t *testing.T) {
 	stepBytes, err := os.ReadFile(summaryPath)
 	if err != nil {
 		t.Fatalf("reading step summary: %v", err)
+	}
+	wantPromptLine := "- **Prompt**: `\"Explain how Kubernetes schedules pods onto GPU nodes.\"` (5 tokens)"
+	if !strings.Contains(string(stepBytes), wantPromptLine) {
+		t.Errorf("step summary missing prompt line:\ngot:\n%s\nwant substring:\n%s", string(stepBytes), wantPromptLine)
 	}
 	if !strings.Contains(string(stepBytes), "| Speculative (`--goal=speed` + `tiny/qwen3-draft`) |") {
 		t.Errorf("step summary missing speculative row: %s", string(stepBytes))
@@ -282,6 +296,271 @@ func TestDetectCUDAHomePrecedence(t *testing.T) {
 	}
 }
 
+func TestParseConfigPromptFlagsAndEnv(t *testing.T) {
+	emptyEnv := func(string) string { return "" }
+	mapEnv := func(m map[string]string) func(string) string {
+		return func(k string) string { return m[k] }
+	}
+
+	t.Run("non-tiny defaults to real English prompt", func(t *testing.T) {
+		cfg, err := parseConfig(nil, emptyEnv)
+		if err != nil {
+			t.Fatalf("parseConfig: %v", err)
+		}
+		if cfg.Prompt != defaultPrompt || cfg.Prompts != "" {
+			t.Errorf("got prompt=%q prompts=%q, want prompt=%q prompts=\"\"", cfg.Prompt, cfg.Prompts, defaultPrompt)
+		}
+	})
+
+	t.Run("tiny defaults to synthetic raw token IDs", func(t *testing.T) {
+		cfg, err := parseConfig([]string{"--tiny"}, emptyEnv)
+		if err != nil {
+			t.Fatalf("parseConfig: %v", err)
+		}
+		if cfg.Prompt != "" || cfg.Prompts != defaultTinyPrompts {
+			t.Errorf("got prompt=%q prompts=%q, want prompt=\"\" prompts=%q", cfg.Prompt, cfg.Prompts, defaultTinyPrompts)
+		}
+	})
+
+	t.Run("BENCH_PROMPT env and --prompt flag override", func(t *testing.T) {
+		cfg, err := parseConfig(nil, mapEnv(map[string]string{"BENCH_PROMPT": "From env"}))
+		if err != nil {
+			t.Fatalf("parseConfig(env): %v", err)
+		}
+		if cfg.Prompt != "From env" || cfg.Prompts != "" {
+			t.Errorf("got prompt=%q prompts=%q, want prompt=\"From env\" prompts=\"\"", cfg.Prompt, cfg.Prompts)
+		}
+		cfg, err = parseConfig([]string{"--prompt", "From flag"}, mapEnv(map[string]string{"BENCH_PROMPT": "From env"}))
+		if err != nil {
+			t.Fatalf("parseConfig(flag override): %v", err)
+		}
+		if cfg.Prompt != "From flag" || cfg.Prompts != "" {
+			t.Errorf("got prompt=%q prompts=%q, want prompt=\"From flag\" prompts=\"\"", cfg.Prompt, cfg.Prompts)
+		}
+	})
+
+	t.Run("explicit --prompts and BENCH_PROMPTS override non-tiny default", func(t *testing.T) {
+		cfg, err := parseConfig([]string{"--prompts", "10,20,30"}, emptyEnv)
+		if err != nil {
+			t.Fatalf("parseConfig(--prompts): %v", err)
+		}
+		if cfg.Prompt != "" || cfg.Prompts != "10,20,30" {
+			t.Errorf("got prompt=%q prompts=%q, want prompt=\"\" prompts=\"10,20,30\"", cfg.Prompt, cfg.Prompts)
+		}
+		cfg, err = parseConfig(nil, mapEnv(map[string]string{"BENCH_PROMPTS": "7,8,9"}))
+		if err != nil {
+			t.Fatalf("parseConfig(BENCH_PROMPTS): %v", err)
+		}
+		if cfg.Prompt != "" || cfg.Prompts != "7,8,9" {
+			t.Errorf("got prompt=%q prompts=%q, want prompt=\"\" prompts=\"7,8,9\"", cfg.Prompt, cfg.Prompts)
+		}
+	})
+
+	t.Run("explicit --prompt works with --tiny", func(t *testing.T) {
+		cfg, err := parseConfig([]string{"--tiny", "--prompt", "t57 t146 t242 t100"}, emptyEnv)
+		if err != nil {
+			t.Fatalf("parseConfig(--tiny --prompt): %v", err)
+		}
+		if cfg.Prompt != "t57 t146 t242 t100" || cfg.Prompts != "" {
+			t.Errorf("got prompt=%q prompts=%q, want prompt=\"t57 t146 t242 t100\" prompts=\"\"", cfg.Prompt, cfg.Prompts)
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		args []string
+		env  map[string]string
+	}{
+		{name: "both flags", args: []string{"--prompt", "hello", "--prompts", "1,2,3"}},
+		{name: "both env vars", env: map[string]string{"BENCH_PROMPT": "hello", "BENCH_PROMPTS": "1,2,3"}},
+		{name: "env prompt with flag prompts", args: []string{"--prompts", "1,2,3"}, env: map[string]string{"BENCH_PROMPT": "hello"}},
+		{name: "env prompts with flag prompt", args: []string{"--prompt", "hello"}, env: map[string]string{"BENCH_PROMPTS": "1,2,3"}},
+		{name: "whitespace-only prompt", args: []string{"--prompt", "   \t\n "}},
+		{name: "non-numeric prompts", args: []string{"--prompts", "1,abc,3"}},
+		{name: "negative prompts", args: []string{"--prompts", "1,-2,3"}},
+		{name: "empty comma prompts", args: []string{"--prompts", " , , "}},
+	} {
+		t.Run("rejects "+tc.name, func(t *testing.T) {
+			if _, err := parseConfig(tc.args, mapEnv(tc.env)); err == nil {
+				t.Fatalf("expected parseConfig error for %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestResolvePrompt(t *testing.T) {
+	t.Run("tokenizes text prompt", func(t *testing.T) {
+		var gotArtDir, gotPrompt string
+		spec, err := resolvePrompt(t.Context(), Config{Prompt: defaultPrompt, MaxCacheLen: 256}, "/tmp/art", func(_ context.Context, artDir, prompt string) ([]int32, error) {
+			gotArtDir, gotPrompt = artDir, prompt
+			return []int32{151644, 872, 198, 42}, nil
+		})
+		if err != nil {
+			t.Fatalf("resolvePrompt: %v", err)
+		}
+		if gotArtDir != "/tmp/art" || gotPrompt != defaultPrompt {
+			t.Errorf("tokenizer received (%q, %q), want (%q, %q)", gotArtDir, gotPrompt, "/tmp/art", defaultPrompt)
+		}
+		if spec.Text != defaultPrompt || !slices.Equal(spec.TokenIDs, []int32{151644, 872, 198, 42}) {
+			t.Errorf("unexpected PromptSpec: %+v", spec)
+		}
+		if got := formatPromptIDs(spec.TokenIDs); got != "151644,872,198,42" {
+			t.Errorf("formatPromptIDs = %q, want %q", got, "151644,872,198,42")
+		}
+	})
+
+	t.Run("raw prompts bypass tokenizer", func(t *testing.T) {
+		called := false
+		spec, err := resolvePrompt(t.Context(), Config{Prompts: "57, 146, 242, 100", MaxCacheLen: 64}, "/tmp/art", func(context.Context, string, string) ([]int32, error) {
+			called = true
+			return nil, nil
+		})
+		if err != nil {
+			t.Fatalf("resolvePrompt: %v", err)
+		}
+		if called {
+			t.Fatal("tokenizer should not be called when --prompts is set")
+		}
+		if spec.Text != "" || !slices.Equal(spec.TokenIDs, []int32{57, 146, 242, 100}) {
+			t.Errorf("unexpected PromptSpec: %+v", spec)
+		}
+	})
+
+	t.Run("validates tokenizer errors and bounds", func(t *testing.T) {
+		if _, err := resolvePrompt(t.Context(), Config{Prompt: "hi", MaxCacheLen: 64}, "/tmp/art", func(context.Context, string, string) ([]int32, error) {
+			return nil, errors.New("boom")
+		}); err == nil {
+			t.Error("expected tokenizer error")
+		}
+		if _, err := resolvePrompt(t.Context(), Config{Prompt: "hi", MaxCacheLen: 64}, "/tmp/art", func(context.Context, string, string) ([]int32, error) {
+			return nil, nil
+		}); err == nil {
+			t.Error("expected error for empty token IDs")
+		}
+		if _, err := resolvePrompt(t.Context(), Config{Prompt: "hi", MaxCacheLen: 64}, "/tmp/art", func(context.Context, string, string) ([]int32, error) {
+			return []int32{1, -5}, nil
+		}); err == nil {
+			t.Error("expected error for negative token ID")
+		}
+		if _, err := resolvePrompt(t.Context(), Config{Prompt: "hi", MaxCacheLen: 4}, "/tmp/art", func(context.Context, string, string) ([]int32, error) {
+			return []int32{1, 2, 3, 4}, nil
+		}); err == nil {
+			t.Error("expected error when tokenized prompt fills max-cache-len")
+		}
+	})
+}
+
+func TestResolveTokenizerSource(t *testing.T) {
+	t.Run("prefers tokenizer files inside artifact directory", func(t *testing.T) {
+		artDir := t.TempDir()
+		if err := writeTinyTokenizer(artDir); err != nil {
+			t.Fatal(err)
+		}
+		repo, rev, err := resolveTokenizerSource(artDir, "fallback/model")
+		if err != nil {
+			t.Fatalf("resolveTokenizerSource: %v", err)
+		}
+		if repo != artDir || rev != "" {
+			t.Errorf("got (%q, %q), want (%q, \"\")", repo, rev, artDir)
+		}
+	})
+
+	t.Run("uses pinned commit_sha from manifest", func(t *testing.T) {
+		artDir := t.TempDir()
+		manifest := map[string]any{
+			"source": map[string]any{
+				"repo":          "Qwen/Qwen3-30B-A3B-GPTQ-Int4",
+				"revision":      "main",
+				"commit_sha":    "abc123def456",
+				"commit_pinned": true,
+			},
+		}
+		if err := writeJSONFile(filepath.Join(artDir, "manifest.json"), manifest, false); err != nil {
+			t.Fatal(err)
+		}
+		repo, rev, err := resolveTokenizerSource(artDir, "fallback")
+		if err != nil {
+			t.Fatalf("resolveTokenizerSource: %v", err)
+		}
+		if repo != "Qwen/Qwen3-30B-A3B-GPTQ-Int4" || rev != "abc123def456" {
+			t.Errorf("got (%q, %q), want (Qwen/Qwen3-30B-A3B-GPTQ-Int4, abc123def456)", repo, rev)
+		}
+	})
+
+	t.Run("omits local revision for local directory repos", func(t *testing.T) {
+		localRepo := t.TempDir()
+		artDir := t.TempDir()
+		manifest := map[string]any{
+			"source": map[string]any{
+				"repo":          localRepo,
+				"revision":      "local",
+				"commit_sha":    "local",
+				"commit_pinned": false,
+			},
+		}
+		if err := writeJSONFile(filepath.Join(artDir, "manifest.json"), manifest, false); err != nil {
+			t.Fatal(err)
+		}
+		repo, rev, err := resolveTokenizerSource(artDir, "fallback")
+		if err != nil {
+			t.Fatalf("resolveTokenizerSource: %v", err)
+		}
+		if repo != localRepo || rev != "" {
+			t.Errorf("got (%q, %q), want (%q, \"\")", repo, rev, localRepo)
+		}
+	})
+}
+
+func TestFormatPromptSummaryAndRawReportJSON(t *testing.T) {
+	if got := formatPromptSummary("line1\n  line2", []int32{1, 2}); got != "`\"line1 line2\"` (2 tokens)" {
+		t.Errorf("multiline summary = %q", got)
+	}
+	longPrompt := strings.Repeat("a", 100)
+	if got := formatPromptSummary(longPrompt, []int32{1}); !strings.Contains(got, "...") || !strings.HasSuffix(got, "(1 token)") {
+		t.Errorf("truncated summary = %q", got)
+	}
+	if got := formatPromptSummary("", []int32{57, 146, 242, 100}); got != "raw token IDs `[57, 146, 242, 100]` (4 tokens)" {
+		t.Errorf("raw summary = %q", got)
+	}
+	if got := formatPromptSummary("", []int32{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}); got != "raw token IDs `[1, 2, 3, 4, 5, 6, 7, 8, ...]` (10 tokens)" {
+		t.Errorf("long raw summary = %q", got)
+	}
+
+	artDir := t.TempDir()
+	if err := writeJSONFile(filepath.Join(artDir, "manifest.json"), map[string]any{}, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJSONFile(filepath.Join(artDir, "binding.json"), map[string]any{}, false); err != nil {
+		t.Fatal(err)
+	}
+	rawReport, err := BuildReport(ReportInput{
+		ArtifactDir:    artDir,
+		Model:          tinyTargetModelID,
+		MachineKind:    "gpu:nvidia l4",
+		PromptTokenIDs: []int32{57, 146, 242, 100},
+		BandwidthGBs:   300,
+		Baseline:       AskRun{TokenIDs: []int32{1, 2}, MsPerToken: 10, TokPerSec: 100},
+		Optimized:      AskRun{TokenIDs: []int32{1, 2, 3}, MsPerToken: 5, TokPerSec: 200},
+	}, ExplainSummary{})
+	if err != nil {
+		t.Fatalf("BuildReport: %v", err)
+	}
+	data, err := json.Marshal(rawReport)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+	if _, exists := decoded["prompt"]; exists {
+		t.Errorf("expected prompt omitted for raw token IDs: %v", decoded)
+	}
+	if md := FormatMarkdown(rawReport); !strings.Contains(md, "- **Prompt**: raw token IDs `[57, 146, 242, 100]` (4 tokens)") {
+		t.Errorf("markdown missing raw prompt summary:\n%s", md)
+	}
+}
+
 func TestBenchQwen3L4Tiny(t *testing.T) {
 	if os.Getenv("RUN_GPU_BENCH") == "" {
 		t.Skip("Skipping GPU benchmark e2e test; RUN_GPU_BENCH not set")
@@ -304,6 +583,9 @@ func TestBenchQwen3L4Tiny(t *testing.T) {
 	}
 	if !report.TokensMatch || report.DraftModel != tinyDraftModelID || report.TorchCompile == nil || report.Speculative == nil {
 		t.Fatalf("unexpected report: %+v", report)
+	}
+	if report.Prompt != "" || !slices.Equal(report.PromptTokenIDs, []int32{57, 146, 242, 100}) {
+		t.Errorf("unexpected prompt metadata: prompt=%q token_ids=%v", report.Prompt, report.PromptTokenIDs)
 	}
 	if report.Baseline.TokPerSec <= 0 || report.TorchCompile.TokPerSec <= 0 || report.Optimized.TokPerSec <= 0 || report.Speculative.TokPerSec <= 0 {
 		t.Errorf("expected positive tok/s across all modes: %+v", report)

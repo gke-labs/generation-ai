@@ -26,12 +26,28 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 
 	"k8s.io/klog/v2"
 
 	"github.com/gke-labs/generation-ai/vxpu/pkg/kernelplan"
 )
+
+const (
+	// defaultPrompt is the default English prompt tokenized for non-tiny benchmark runs.
+	defaultPrompt = "Explain how Kubernetes schedules pods onto GPU nodes."
+	// defaultTinyPrompts is the default raw token-ID prompt for the synthetic tiny fixture.
+	defaultTinyPrompts = "57,146,242,100"
+)
+
+// PromptSpec holds the resolved benchmark prompt text (when tokenized) and its token IDs.
+type PromptSpec struct {
+	// Text is the input prompt text when tokenized from text; empty for raw token-ID overrides.
+	Text string
+	// TokenIDs is the non-empty sequence of prompt token IDs passed to vxpu ask --prompt-ids.
+	TokenIDs []int32
+}
 
 type emittedPlans struct {
 	// plainTorch is the --plain-torch baseline plan path.
@@ -135,6 +151,7 @@ func defaultConfigFromEnv(getenv func(string) string) (Config, error) {
 		SkipSetup:       getenv("BENCH_SKIP_SETUP") == "1",
 		CacheDir:        envString(getenv, "BENCH_CACHE_DIR", ""),
 		OutputDir:       envString(getenv, "BENCH_OUTPUT_DIR", "/tmp/bench-artifacts"),
+		Prompt:          envString(getenv, "BENCH_PROMPT", ""),
 		Prompts:         envString(getenv, "BENCH_PROMPTS", ""),
 		StepSummary:     envString(getenv, "GITHUB_STEP_SUMMARY", ""),
 	}, nil
@@ -162,7 +179,8 @@ func parseConfig(args []string, getenv func(string) string) (Config, error) {
 	flags.BoolVar(&cfg.SkipSetup, "skip-setup", cfg.SkipSetup, "skip Python venv setup and reuse existing binaries")
 	flags.StringVar(&cfg.CacheDir, "cache-dir", cfg.CacheDir, "cache directory for venvs, HF cache, and run scratch dirs")
 	flags.StringVar(&cfg.OutputDir, "output-dir", cfg.OutputDir, "output directory for reports and service logs")
-	flags.StringVar(&cfg.Prompts, "prompts", cfg.Prompts, "comma-separated prompt token IDs")
+	flags.StringVar(&cfg.Prompt, "prompt", cfg.Prompt, fmt.Sprintf("text prompt tokenized with the model tokenizer (default for non-tiny: %q; mutually exclusive with --prompts)", defaultPrompt))
+	flags.StringVar(&cfg.Prompts, "prompts", cfg.Prompts, fmt.Sprintf("comma-separated raw prompt token IDs (mutually exclusive with --prompt; default for --tiny: %s)", defaultTinyPrompts))
 	flags.StringVar(&cfg.StepSummary, "step-summary", cfg.StepSummary, "optional path to append Markdown summary")
 
 	if err := flags.Parse(args); err != nil {
@@ -178,15 +196,82 @@ func parseConfig(args []string, getenv func(string) string) (Config, error) {
 			cfg.MaxCacheLen = 256
 		}
 	}
-	if cfg.Prompts == "" {
+	if cfg.Prompt != "" && cfg.Prompts != "" {
+		return Config{}, errors.New("--prompt (BENCH_PROMPT) and --prompts (BENCH_PROMPTS) cannot both be set")
+	}
+	if cfg.Prompt != "" && strings.TrimSpace(cfg.Prompt) == "" {
+		return Config{}, errors.New("--prompt must not be whitespace-only")
+	}
+	if cfg.Prompt == "" && cfg.Prompts == "" {
 		if cfg.Tiny {
 			// Avoid prompts that hit an exact BF16 tie in the tiny fixture's MoE top-k router.
-			cfg.Prompts = "57,146,242,100"
+			cfg.Prompts = defaultTinyPrompts
 		} else {
-			cfg.Prompts = "3,11,27,42"
+			cfg.Prompt = defaultPrompt
+		}
+	}
+	if cfg.Prompts != "" {
+		if _, err := parsePromptIDs(cfg.Prompts); err != nil {
+			return Config{}, err
 		}
 	}
 	return cfg, nil
+}
+
+func parsePromptIDs(spec string) ([]int32, error) {
+	var ids []int32
+	for _, tok := range strings.Split(strings.TrimSpace(spec), ",") {
+		tok = strings.TrimSpace(tok)
+		if tok == "" {
+			continue
+		}
+		v, err := strconv.ParseInt(tok, 10, 32)
+		if err != nil {
+			return nil, fmt.Errorf("invalid token ID %q in --prompts: %w", tok, err)
+		}
+		if v < 0 {
+			return nil, fmt.Errorf("negative token ID %d in --prompts", v)
+		}
+		ids = append(ids, int32(v))
+	}
+	if len(ids) == 0 {
+		return nil, errors.New("--prompts must contain at least one token ID")
+	}
+	return ids, nil
+}
+
+func formatPromptIDs(ids []int32) string {
+	parts := make([]string, len(ids))
+	for i, id := range ids {
+		parts[i] = strconv.FormatInt(int64(id), 10)
+	}
+	return strings.Join(parts, ",")
+}
+
+func resolvePrompt(ctx context.Context, cfg Config, artDir string, tokenize func(context.Context, string, string) ([]int32, error)) (PromptSpec, error) {
+	var spec PromptSpec
+	var err error
+	if cfg.Prompts != "" {
+		spec.TokenIDs, err = parsePromptIDs(cfg.Prompts)
+	} else {
+		spec.Text = cfg.Prompt
+		spec.TokenIDs, err = tokenize(ctx, artDir, cfg.Prompt)
+	}
+	if err != nil {
+		return PromptSpec{}, err
+	}
+	if len(spec.TokenIDs) == 0 {
+		return PromptSpec{}, fmt.Errorf("tokenizer produced no token IDs for prompt %q", cfg.Prompt)
+	}
+	for _, id := range spec.TokenIDs {
+		if id < 0 {
+			return PromptSpec{}, fmt.Errorf("tokenizer produced negative token ID %d for prompt %q", id, cfg.Prompt)
+		}
+	}
+	if cfg.MaxCacheLen > 0 && len(spec.TokenIDs) >= cfg.MaxCacheLen {
+		return PromptSpec{}, fmt.Errorf("prompt length %d must be smaller than --max-cache-len %d", len(spec.TokenIDs), cfg.MaxCacheLen)
+	}
+	return spec, nil
 }
 
 // RunBenchmark executes the full end-to-end benchmark lifecycle and writes reports to cfg.OutputDir.
@@ -209,6 +294,11 @@ func RunBenchmark(ctx context.Context, cfg Config) (*BenchReport, error) {
 	if err != nil {
 		return nil, err
 	}
+	promptSpec, err := resolvePrompt(ctx, cfg, artDir, h.TokenizePrompt)
+	if err != nil {
+		return nil, err
+	}
+	klog.FromContext(ctx).Info("Resolved benchmark prompt", "prompt", promptSpec.Text, "tokenCount", len(promptSpec.TokenIDs), "tokenIDs", promptSpec.TokenIDs)
 	plans, err := emitPlans(ctx, h, machineKind, artDir, draftModel)
 	if err != nil {
 		return nil, err
@@ -216,7 +306,7 @@ func RunBenchmark(ctx context.Context, cfg Config) (*BenchReport, error) {
 	if err := buildRequiredPackages(ctx, h, machineKind, modelID, artDir, draftModel, plans); err != nil {
 		return nil, err
 	}
-	results, err := runModes(ctx, h, artDir, draftModel, plans)
+	results, err := runModes(ctx, h, artDir, draftModel, formatPromptIDs(promptSpec.TokenIDs), plans)
 	if err != nil {
 		return nil, err
 	}
@@ -225,15 +315,17 @@ func RunBenchmark(ctx context.Context, cfg Config) (*BenchReport, error) {
 		return nil, err
 	}
 	report, err := BuildReport(ReportInput{
-		ArtifactDir:  artDir,
-		Model:        model,
-		MachineKind:  machineKind,
-		BandwidthGBs: cfg.BandwidthGBs,
-		Baseline:     results.baseline,
-		TorchCompile: &results.torchCompile,
-		Optimized:    results.optimized,
-		Speculative:  results.speculative,
-		DraftModel:   draftModel,
+		ArtifactDir:    artDir,
+		Model:          model,
+		MachineKind:    machineKind,
+		Prompt:         promptSpec.Text,
+		PromptTokenIDs: promptSpec.TokenIDs,
+		BandwidthGBs:   cfg.BandwidthGBs,
+		Baseline:       results.baseline,
+		TorchCompile:   &results.torchCompile,
+		Optimized:      results.optimized,
+		Speculative:    results.speculative,
+		DraftModel:     draftModel,
 	}, explain)
 	if err != nil {
 		return nil, err
@@ -318,20 +410,20 @@ func emitPlans(ctx context.Context, h *Harness, machineKind, artDir, draftModel 
 	return plans, nil
 }
 
-func runModes(ctx context.Context, h *Harness, artDir, draftModel string, plans emittedPlans) (modeResults, error) {
+func runModes(ctx context.Context, h *Harness, artDir, draftModel, promptIDs string, plans emittedPlans) (modeResults, error) {
 	log := klog.FromContext(ctx)
 	log.Info("Running baseline (--plain-torch) through vxpu-router")
-	baseRun, err := h.Ask(ctx, artDir, plans.plainTorch, h.cfg.BaselineTokens)
+	baseRun, err := h.Ask(ctx, artDir, plans.plainTorch, promptIDs, h.cfg.BaselineTokens)
 	if err != nil {
 		return modeResults{}, err
 	}
 	log.Info("Running PyTorch compiled (--torch-compile) through vxpu-router")
-	tcRun, err := h.Ask(ctx, artDir, plans.torchCompile, h.cfg.OptimizedTokens)
+	tcRun, err := h.Ask(ctx, artDir, plans.torchCompile, promptIDs, h.cfg.OptimizedTokens)
 	if err != nil {
 		return modeResults{}, err
 	}
 	log.Info("Running optimized (--goal=speed) through vxpu-router")
-	optRun, err := h.Ask(ctx, artDir, plans.optimized, h.cfg.OptimizedTokens)
+	optRun, err := h.Ask(ctx, artDir, plans.optimized, promptIDs, h.cfg.OptimizedTokens)
 	if err != nil {
 		return modeResults{}, err
 	}
@@ -340,7 +432,7 @@ func runModes(ctx context.Context, h *Harness, artDir, draftModel string, plans 
 		log.Info("Running speculative (--goal=speed) through vxpu-router", "draftModel", draftModel)
 		// plans.speculative already carries the draft program and its artifact path from
 		// vxpu plan emit; vxpu ask forbids combining --plan with --draft-artifact.
-		specRun, err := h.Ask(ctx, artDir, plans.speculative, h.cfg.OptimizedTokens)
+		specRun, err := h.Ask(ctx, artDir, plans.speculative, promptIDs, h.cfg.OptimizedTokens)
 		if err != nil {
 			return modeResults{}, err
 		}
