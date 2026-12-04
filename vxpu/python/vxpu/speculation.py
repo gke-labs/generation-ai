@@ -30,7 +30,7 @@ from typing import Protocol, cast
 
 import torch
 
-from . import plan_pb2
+from . import physplan, plan_pb2
 
 LogitsSink = Callable[[int, torch.Tensor], None]
 
@@ -317,9 +317,16 @@ class SeparateModelDrafter:
         cas_dir: str | None = None,
         program: plan_pb2.Program | None = None,
     ) -> None:
-        from . import engine as engine_mod, physplan
+        from . import engine as engine_mod
 
-        draft_given = physplan.apply_program_env(program) if program is not None else {}
+        draft_plan: plan_pb2.PlanFile | None = (
+            plan_pb2.PlanFile(
+                artifact_md5=program.artifact_md5,
+                programs=[program],
+            )
+            if program is not None
+            else None
+        )
         draft_segments = len(program.segments) if program is not None else 0
         draft_captured = (
             sum(
@@ -342,8 +349,8 @@ class SeparateModelDrafter:
                 artifact_dir,
                 device=device,
                 cas_dir=cas_dir,
-                plan_given=draft_given,
-                program=program,
+                plan=draft_plan,
+                plan_given=None,
                 run_record_file="",
                 apply_process_knobs=False,
             ),
@@ -448,8 +455,6 @@ def validate_plan(plan_file: plan_pb2.PlanFile | None) -> int:
             raise ValueError(
                 f"fixed speculation requires depth > 0, got {sp.depth}"
             )
-        from . import physplan
-
         if sp.verify_program and plan_file.programs:
             _ = physplan.select_program(plan_file, sp.verify_program)
         if sp.draft_program:
@@ -512,7 +517,6 @@ def resolve_speculation(
     if depth == 0:
         return None
     assert plan_file is not None
-    from . import physplan
 
     draft_program: plan_pb2.Program | None = None
     draft_artifact = ""

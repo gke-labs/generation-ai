@@ -241,33 +241,29 @@ class PlanTableTest(unittest.TestCase):
         self.assertIsNone(plan.effective_knobs()["GEMV_ROWS_MAX"])
 
     def test_plan_file_table_skips_host_segments(self):
-        pf = plan_pb2.PlanFile(
-            programs=[
-                plan_pb2.Program(
-                    name="decode",
-                    graph="decode.pt2",
-                    sites=[
-                        plan_pb2.PlanSite(id="int4_0", body="reference"),
-                        plan_pb2.PlanSite(id="moe_0", body="reference"),
-                    ],
-                    segments=[
-                        plan_pb2.Segment(
-                            name="submod_0",
-                            host=False,
-                            run=plan_pb2.SEGMENT_RUN_PLAIN_TORCH,
-                            call_sites=[plan_pb2.CallSite(node="int4_0", op="vxpu::int4_linear", body="reference")],
-                        ),
-                        plan_pb2.Segment(
-                            name="submod_1",
-                            host=True,
-                            run=plan_pb2.SEGMENT_RUN_PLAIN_TORCH,
-                            call_sites=[plan_pb2.CallSite(node="moe_0", op="vxpu::moe_experts", body="reference")],
-                        ),
-                    ],
+        prog = plan_pb2.Program(
+            name="decode",
+            graph="decode.pt2",
+            sites=[
+                plan_pb2.PlanSite(id="int4_0", body="reference"),
+                plan_pb2.PlanSite(id="moe_0", body="reference"),
+            ],
+            segments=[
+                plan_pb2.Segment(
+                    name="submod_0",
+                    host=False,
+                    run=plan_pb2.SEGMENT_RUN_PLAIN_TORCH,
+                    call_sites=[plan_pb2.CallSite(node="int4_0", op="vxpu::int4_linear", body="reference")],
+                ),
+                plan_pb2.Segment(
+                    name="submod_1",
+                    host=True,
+                    run=plan_pb2.SEGMENT_RUN_PLAIN_TORCH,
+                    call_sites=[plan_pb2.CallSite(node="moe_0", op="vxpu::moe_experts", body="reference")],
                 ),
             ],
         )
-        p = Plan("cpu", triton_available=False, plan_file=pf)
+        p = Plan("cpu", triton_available=False, program=prog)
         self.assertEqual(p.choices["plan_table"].source, "plan_file")
         self.assertIsNotNone(plan.table_entry(p.table, "vxpu::int4_linear"))
         self.assertEqual(plan.table_entry(p.table, "vxpu::int4_linear")["impl"], "reference")
@@ -350,48 +346,40 @@ class PlanTableTest(unittest.TestCase):
             self.assertFalse(plan.require_model_source())
 
     def test_step_graph_requires_packaged_dense_segments(self):
-        """step_graph turns off unless plan_file packages every dense segment."""
+        """step_graph turns off unless program packages every dense segment."""
         switches = {"VXPU_DATAFLOW": "1", "VXPU_STEP_GRAPH": "1"}
         with unittest.mock.patch.dict(os.environ, {"VXPU_KERNELS": "1"}), \
              unittest.mock.patch.object(plan, "probe_hardware", return_value={"device": "cuda", "gpu": "NVIDIA L4"}):
-            # No plan_file
-            p_none = plan.Plan("cuda", triton_available=True, given=switches, plan_file=None)
+            # No program
+            p_none = plan.Plan("cuda", triton_available=True, given=switches, program=None)
             self.assertFalse(p_none["step_graph"])
 
-            # Empty PlanFile
-            p_empty = plan.Plan("cuda", triton_available=True, given=switches, plan_file=plan_pb2.PlanFile())
+            # Empty Program
+            p_empty = plan.Plan("cuda", triton_available=True, given=switches, program=plan_pb2.Program())
             self.assertFalse(p_empty["step_graph"])
 
-            # Pass-through PlanFile (dense segment runs as plain torch)
-            pt = plan_pb2.PlanFile(
-                programs=[
-                    plan_pb2.Program(
-                        name="decode",
-                        graph="decode.pt2",
-                        segments=[
-                            plan_pb2.Segment(name="submod_0", host=False, run=plan_pb2.SEGMENT_RUN_PLAIN_TORCH),
-                            plan_pb2.Segment(name="submod_1", host=True, run=plan_pb2.SEGMENT_RUN_PLAIN_TORCH),
-                        ],
-                    ),
+            # Pass-through Program (dense segment runs as plain torch)
+            pt = plan_pb2.Program(
+                name="decode",
+                graph="decode.pt2",
+                segments=[
+                    plan_pb2.Segment(name="submod_0", host=False, run=plan_pb2.SEGMENT_RUN_PLAIN_TORCH),
+                    plan_pb2.Segment(name="submod_1", host=True, run=plan_pb2.SEGMENT_RUN_PLAIN_TORCH),
                 ],
             )
-            p_pt = plan.Plan("cuda", triton_available=True, given=switches, plan_file=pt)
+            p_pt = plan.Plan("cuda", triton_available=True, given=switches, program=pt)
             self.assertFalse(p_pt["step_graph"])
 
-            # Packaged PlanFile (all dense segments captured/packaged, host segment plain torch)
-            pkg = plan_pb2.PlanFile(
-                programs=[
-                    plan_pb2.Program(
-                        name="decode",
-                        graph="decode.pt2",
-                        segments=[
-                            plan_pb2.Segment(name="submod_0", host=False, run=plan_pb2.SEGMENT_RUN_CAPTURED, package_key="a" * 32),
-                            plan_pb2.Segment(name="submod_1", host=True, run=plan_pb2.SEGMENT_RUN_PLAIN_TORCH),
-                        ],
-                    ),
+            # Packaged Program (all dense segments captured/packaged, host segment plain torch)
+            pkg = plan_pb2.Program(
+                name="decode",
+                graph="decode.pt2",
+                segments=[
+                    plan_pb2.Segment(name="submod_0", host=False, run=plan_pb2.SEGMENT_RUN_CAPTURED, package_key="a" * 32),
+                    plan_pb2.Segment(name="submod_1", host=True, run=plan_pb2.SEGMENT_RUN_PLAIN_TORCH),
                 ],
             )
-            p_pkg = plan.Plan("cuda", triton_available=True, given=switches, plan_file=pkg)
+            p_pkg = plan.Plan("cuda", triton_available=True, given=switches, program=pkg)
             self.assertTrue(p_pkg["step_graph"])
 
     def test_catalog_driven_metadata_and_default_context(self):

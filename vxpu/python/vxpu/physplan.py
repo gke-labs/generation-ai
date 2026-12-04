@@ -246,7 +246,12 @@ def fill_run_record(
 
     primary = select_program(record)
     if primary is None and (site_executed_bodies or site_measurements or segment_measurements):
-        primary = record.programs.add(name="decode", graph="decode.pt2")
+        if record.HasField("speculation") and record.speculation.verify_program:
+            primary = record.programs.add(
+                name=record.speculation.verify_program, graph="verify.pt2"
+            )
+        else:
+            primary = record.programs.add(name="decode", graph="decode.pt2")
 
     if primary is not None:
         sites_by_id: dict[str, plan_pb2.PlanSite] = {site.id: site for site in primary.sites}

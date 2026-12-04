@@ -432,6 +432,32 @@ class PhysPlanTest(unittest.TestCase):
         self.assertEqual(rec.stats.median_step_ms, 8.5)
         self.assertFalse(rec.stats.HasField("tokens_a_stream_a_step"))
 
+    def test_fill_run_record_synthesizes_verify_program_when_speculation_set(self):
+        pf = plan_pb2.PlanFile(
+            artifact_md5="art1",
+            tree_commit="com1",
+            speculation=plan_pb2.SpeculationPlan(
+                policy=plan_pb2.SPECULATION_POLICY_FIXED,
+                depth=2,
+                verify_program="verify",
+            ),
+        )
+        rec = physplan.fill_run_record(
+            pf,
+            site_executed_bodies={
+                "fp8_0": [plan_pb2.ExecutedBody(body="reference", row_counts=[3])]
+            },
+        )
+        self.assertEqual(len(rec.programs), 1)
+        self.assertEqual(rec.programs[0].name, "verify")
+        self.assertEqual(rec.programs[0].graph, "verify.pt2")
+        selected = physplan.select_program(rec)
+        self.assertIsNotNone(selected)
+        assert selected is not None
+        self.assertEqual(selected.name, "verify")
+        self.assertEqual(len(selected.sites), 1)
+        self.assertEqual(selected.sites[0].id, "fp8_0")
+
     def test_fill_run_record_clears_previous_measurements_on_already_measured_plan(self):
         plan = plan_pb2.PlanFile(
             artifact_md5="art1",

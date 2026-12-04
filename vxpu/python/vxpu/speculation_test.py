@@ -325,6 +325,46 @@ class SpeculationValidationTest(unittest.TestCase):
         finally:
             plan_mod.apply_knobs(None)
 
+    def test_separate_model_drafter_wraps_program_in_plan_without_duplicate_apply(self) -> None:
+        from unittest import mock
+
+        from . import engine as engine_mod
+        from . import physplan, speculation
+
+        draft_prog = plan_pb2.Program(
+            name="draft",
+            graph="decode.pt2",
+            artifact="/tmp/draft_art",
+            artifact_md5="draft_md5",
+            sites=[
+                plan_pb2.PlanSite(
+                    id="layers.0.experts",
+                    kind=plan_pb2.SITE_KIND_EXPERT_OP,
+                    strategy="fused",
+                )
+            ],
+        )
+        with (
+            mock.patch.object(engine_mod, "Engine") as mock_engine,
+            mock.patch.object(
+                physplan, "apply_program_env", wraps=physplan.apply_program_env
+            ) as spy_apply,
+        ):
+            _ = speculation.SeparateModelDrafter(
+                "/tmp/draft_art", device="cpu", program=draft_prog
+            )
+            spy_apply.assert_not_called()
+            mock_engine.assert_called_once()
+            _, kwargs = mock_engine.call_args
+            self.assertIsNone(kwargs["plan_given"])
+            self.assertNotIn("program", kwargs)
+            self.assertFalse(kwargs["apply_process_knobs"])
+            draft_plan = kwargs["plan"]
+            self.assertIsInstance(draft_plan, plan_pb2.PlanFile)
+            self.assertEqual(draft_plan.artifact_md5, "draft_md5")
+            self.assertEqual(len(draft_plan.programs), 1)
+            self.assertEqual(draft_plan.programs[0].name, "draft")
+
 
 if __name__ == "__main__":
     unittest.main()

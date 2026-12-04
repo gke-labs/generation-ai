@@ -694,7 +694,6 @@ class Plan:
     """The physical plan of one engine. See the module docstring."""
 
     def __init__(self, device, external_dir=None, triton_available=None, given=None,
-                 plan_file: plan_pb2.PlanFile | None = None,
                  program: plan_pb2.Program | None = None,
                  apply_process_knobs: bool = True):
         """given: the switches the coordinator set ({VXPU_NAME: value}),
@@ -715,9 +714,6 @@ class Plan:
                     parsed = None
                 if not isinstance(parsed, dict):
                     raise ConfigError(f"the coordinator's {inline} must be a JSON object, not a path")
-        if program is None and plan_file is not None:
-            from . import physplan
-            program = physplan.select_program(plan_file)
         token = _given.set(given)
         try:
             self._choose(device, external_dir, triton_available, program,
