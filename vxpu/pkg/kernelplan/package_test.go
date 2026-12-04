@@ -1387,3 +1387,27 @@ func TestRequiredPackages_TinyDeepSeekUnchangedFromMain(t *testing.T) {
 		t.Errorf("got packages %v, want [submod_0, submod_4]", reducedPkgs)
 	}
 }
+
+func TestProgramWithArtifactMD5(t *testing.T) {
+	pf := &planpb.PlanFile{ArtifactMd5: "target-md5"}
+
+	primaryEmpty := &planpb.Program{Name: "decode", Graph: "decode.pt2"}
+	gotPrimary := kernelplan.ProgramWithArtifactMD5(pf, primaryEmpty)
+	if gotPrimary.ArtifactMd5 != "target-md5" {
+		t.Errorf("primary fallback ArtifactMd5 = %q, want %q", gotPrimary.ArtifactMd5, "target-md5")
+	}
+	if primaryEmpty.ArtifactMd5 != "" {
+		t.Errorf("ProgramWithArtifactMD5 mutated input program: got %q, want empty", primaryEmpty.ArtifactMd5)
+	}
+
+	separateEmpty := &planpb.Program{Name: "draft", Graph: "decode.pt2", Artifact: "/tmp/draft"}
+	gotSeparate := kernelplan.ProgramWithArtifactMD5(pf, separateEmpty)
+	if gotSeparate.ArtifactMd5 != "" {
+		t.Errorf("separate artifact program unexpectedly inherited primary ArtifactMd5 = %q", gotSeparate.ArtifactMd5)
+	}
+
+	explicit := &planpb.Program{Name: "decode", Graph: "decode.pt2", ArtifactMd5: "explicit-md5"}
+	if got := kernelplan.ProgramWithArtifactMD5(pf, explicit); got.ArtifactMd5 != "explicit-md5" {
+		t.Errorf("explicit ArtifactMd5 = %q, want %q", got.ArtifactMd5, "explicit-md5")
+	}
+}

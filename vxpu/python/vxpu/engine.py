@@ -52,7 +52,7 @@ import torch
 
 from typing import NamedTuple
 
-from . import kernels, ops, plan_pb2, segment_runner, segments, speculation, vxpu_pb2  # noqa: F401  (registers vxpu::* before a graph that calls them is loaded)
+from . import kernels, ops, physplan, plan_pb2, segment_runner, segments, speculation, vxpu_pb2  # noqa: F401  (registers vxpu::* before a graph that calls them is loaded)
 from .localblobs import external_files_dir
 from .plan import ConfigError, Plan, env_text
 from .plan import record as plan_record
@@ -447,7 +447,6 @@ class Engine:
                  cas_dir=None, external_dir=None, plan_given=None,
                  _copy_worker_hook=None, progress_callback=None,
                  plan: plan_pb2.PlanFile | None = None,
-                 program: plan_pb2.Program | None = None,
                  run_record_file=None, step_plan_file=None,
                  step_plan_out_file=None,
                  apply_process_knobs: bool = True):
@@ -470,11 +469,7 @@ class Engine:
 
         self._artifact_dir = artifact_dir
         self._plan_file: plan_pb2.PlanFile | None = plan
-        from . import physplan
-
-        self._program: plan_pb2.Program | None = (
-            program if program is not None else physplan.select_program(plan)
-        )
+        self._program: plan_pb2.Program | None = physplan.select_program(plan)
         self._plan_hash = None
         self._tree_commit = None
         self._artifact_md5 = None
@@ -505,15 +500,12 @@ class Engine:
             device,
             external_dir=external_dir,
             given=merged_given,
-            plan_file=plan,
             program=self._program,
             apply_process_knobs=apply_process_knobs,
         )
         speculation.check_plan_compatibility(self._plan_file, self.plan)
         if self._plan_file is not None and self._plan_file.programs:
             segments.check_plan(self._plan_file, self.device, self.plan["aoti_cache_dir"])
-        elif self._program is not None and self._program.segments:
-            segments.check_program(self._program, self.device, self.plan["aoti_cache_dir"])
         self.step_plan_file = step_plan_file or self.plan["step_plan_file"]
         self.step_plan_out_file = step_plan_out_file or self.plan["step_plan_out_file"] or self.step_plan_file
         # Where the tensors the graphs call out for (expert banks, n-gram
@@ -1573,7 +1565,7 @@ class Engine:
         median_verify_ms: float | None = None,
     ) -> plan_pb2.PlanFile:
         """Builds a PlanFile run record carrying raw execution observations."""
-        from . import physplan, plan
+        from . import plan
 
         if self._plan_file is not None and self._plan_hash is None:
             self._plan_hash = (
@@ -1660,7 +1652,6 @@ class Engine:
         """
         if not self.run_record_file:
             return None
-        from . import physplan
 
         record = self.build_run_record(
             token_ids,
@@ -1963,8 +1954,6 @@ class Engine:
                 median_verify_ms=median_verify_ms,
             )
             if self.run_record_file:
-                from . import physplan
-
                 physplan.write_plan_file(self.run_record_file, run_record)
             if record_run:
                 done["run_record"] = run_record

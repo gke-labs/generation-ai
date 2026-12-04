@@ -180,7 +180,7 @@ class ExecutorServicer(vxpu_pb2_grpc.ExecutorServicer):
                 plan_cfg = Plan(
                     self.device,
                     given=merged_given,
-                    plan_file=plan_file,
+                    program=physplan.select_program(plan_file),
                     apply_process_knobs=False,
                 )
                 speculation.check_plan_compatibility(plan_file, plan_cfg)

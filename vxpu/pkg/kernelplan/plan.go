@@ -1161,9 +1161,16 @@ func PlanArtifact(ctx context.Context, opts EmitOptions) (*planpb.PlanFile, erro
 		}
 	}
 
+	cat := opts.Catalog
 	anyGraph := false
 	for _, in := range inputs {
-		prog, hasGraph, err := planProgram(ctx, in, opts, device, opts.Catalog)
+		if len(in.graphBytes) > 0 && cat == nil {
+			cat, err = DefaultKernelCatalog()
+			if err != nil {
+				return nil, fmt.Errorf("plan program %q: default kernel catalog: %w", in.name, err)
+			}
+		}
+		prog, hasGraph, err := planProgram(ctx, in, opts, device, cat)
 		if err != nil {
 			return nil, fmt.Errorf("plan program %q: %w", in.name, err)
 		}
