@@ -1,0 +1,29 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: c3d-standard-16
+description: GCP C3D compute instance with AMD EPYC Genoa processors (16 vCPUs)
+cpu:
+  cores: 8
+  memory_bandwidth_bytes_per_sec: 40.96e9
+  model: AMD EPYC 9B14
+  simd: avx512
+  threads: 16
+ram_bytes: 68719476736  # 64 GiB
+gpu_count: 0
+network:
+  bandwidth_bytes_per_sec: 2.875e9
+price:
+  on_demand_usd_per_hour: 0.7264
+  spot_usd_per_hour: 0.1758

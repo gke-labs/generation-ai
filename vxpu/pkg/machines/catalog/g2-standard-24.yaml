@@ -39,6 +39,9 @@ gpu:
     fp32: 30.3e12
     fp8: 242e12
   sm_count: 58
+price:
+  on_demand_usd_per_hour: 2.261
+  spot_usd_per_hour: 0.678
 measured:
   cpu_expert_kernel_bytes_per_sec: 52.15e9
   gcs_checkpoint_copy_bytes_per_sec: 830e6

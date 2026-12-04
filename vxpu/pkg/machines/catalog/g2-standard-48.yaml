@@ -39,5 +39,8 @@ gpu:
     fp32: 30.3e12
     fp8: 242e12
   sm_count: 58
+price:
+  on_demand_usd_per_hour: 4.523
+  spot_usd_per_hour: 1.357
 measured:
   gpu_gemv_bytes_per_sec: 203e9
