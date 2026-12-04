@@ -561,6 +561,70 @@ func TestFormatPromptSummaryAndRawReportJSON(t *testing.T) {
 	}
 }
 
+func TestEstimateActiveDecodeBytesPLEAndNestedTextConfig(t *testing.T) {
+	artDir := t.TempDir()
+	manifest := map[string]any{
+		"config": map[string]any{
+			"model_type": "gemma4",
+			"text_config": map[string]any{
+				"num_experts":   8,
+				"top_k_experts": 2,
+			},
+		},
+	}
+	binding := map[string]any{
+		"bound": map[string]any{
+			"model.model.language_model.embed_tokens_per_layer.weight": map[string]any{
+				"shape": []int{262144, 10752},
+				"dtype": "BF16",
+			},
+			"model.lm_head.weight": map[string]any{
+				"shape": []int{262144, 2560},
+				"dtype": "BF16",
+			},
+			"model.model.language_model.layers.0.mlp.down_proj.weight": map[string]any{
+				"length": 1000,
+			},
+			"model.model.language_model.layers.0.experts.w1": map[string]any{
+				"shape": []int{8, 16, 4},
+				"dtype": "BF16",
+			},
+		},
+	}
+	if err := writeJSONFile(filepath.Join(artDir, "manifest.json"), manifest, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJSONFile(filepath.Join(artDir, "binding.json"), binding, true); err != nil {
+		t.Fatal(err)
+	}
+
+	tc := AskRun{PlanHash: "tc", TokenIDs: []int32{10, 20}, MsPerToken: 38.0, TokPerSec: 26.3, PeakGPUBytes: 14 * 1024 * 1024 * 1024}
+	explain := ExplainSummary{TotalSegments: 1, SegmentRun: "SEGMENT_RUN_CAPTURED", TotalCallSites: 0, PlannedCallSites: 0}
+	report, err := BuildReport(ReportInput{
+		ArtifactDir:  artDir,
+		Model:        "google/gemma-4-E4B-it",
+		MachineKind:  "gpu:nvidia l4",
+		BandwidthGBs: 300,
+		Baseline:     AskRun{PlanHash: "base", TokenIDs: []int32{10, 20}, MsPerToken: 100.0, TokPerSec: 10.0, PeakGPUBytes: 14 * 1024 * 1024 * 1024},
+		TorchCompile: &tc,
+		Optimized:    tc,
+	}, explain)
+	if err != nil {
+		t.Fatalf("BuildReport: %v", err)
+	}
+
+	// PLE row: 10752*2 = 21504; tied lm_head (full): 262144*2560*2 = 1342177280;
+	// down_proj: 1000; nested text_config experts: (8*16*4*2 / 8) * 2 = 256.
+	wantActive := int64(21504 + 1342177280 + 1000 + 256)
+	if report.ActiveBytesPerToken != wantActive {
+		t.Errorf("ActiveBytesPerToken = %d, want %d", report.ActiveBytesPerToken, wantActive)
+	}
+	md := FormatMarkdown(report)
+	if !strings.Contains(md, "- **Segments**: 1 (`SEGMENT_RUN_CAPTURED`), **Call sites**: 0 (planned: 0)") {
+		t.Errorf("unexpected zero-call-site EXPLAIN breakdown:\n%s", md)
+	}
+}
+
 func TestBenchQwen3L4Tiny(t *testing.T) {
 	if os.Getenv("RUN_GPU_BENCH") == "" {
 		t.Skip("Skipping GPU benchmark e2e test; RUN_GPU_BENCH not set")
