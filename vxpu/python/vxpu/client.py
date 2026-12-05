@@ -360,15 +360,19 @@ class PortForward:
     the router Service directly (``vxpu-router:50051``).
     """
 
-    def __init__(self, target="pod/vxpu-router", remote_port=50051,
-                 namespace=None):
-        self.target = target
-        self.remote_port = remote_port
-        self.namespace = namespace
-        self.process = None
-        self.address = None
+    def __init__(
+        self,
+        target: str = "pod/vxpu-router",
+        remote_port: int = 50051,
+        namespace: str | None = None,
+    ) -> None:
+        self.target: str = target
+        self.remote_port: int = remote_port
+        self.namespace: str | None = namespace
+        self.process: subprocess.Popen[str] | None = None
+        self.address: str | None = None
 
-    def start(self):
+    def start(self) -> str:
         cmd = ["kubectl", "port-forward", self.target,
                f":{self.remote_port}"]
         if self.namespace:
@@ -378,6 +382,7 @@ class PortForward:
             text=True)
         pattern = re.compile(
             r"Forwarding from (?:127\.0\.0\.1|\[::1\]):(\d+)")
+        assert self.process.stdout is not None
         for line in self.process.stdout:
             m = pattern.search(line)
             if m:
@@ -387,14 +392,14 @@ class PortForward:
                 break
         raise RuntimeError(f"port-forward to {self.target} did not start")
 
-    def stop(self):
+    def stop(self) -> None:
         if self.process and self.process.poll() is None:
             self.process.kill()
             self.process.wait()
 
-    def __enter__(self):
+    def __enter__(self) -> "PortForward":
         self.start()
         return self
 
-    def __exit__(self, *exc):
+    def __exit__(self, *exc: object) -> None:
         self.stop()

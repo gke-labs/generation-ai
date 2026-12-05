@@ -456,6 +456,20 @@ if ! grep -F -q -e "--- PASS: TestTensorWorker_LocalAgentRealPythonWorker/plaint
 fi
 rm -f /tmp/router_worker_gpu_test.out
 
+# Run vxpu.remote TorchDispatchMode parity test from a CPU-side client through vxpu-router to L4 GPU worker.
+# In this job a skip or failure is fatal.
+if ! (cd "${REPO_ROOT}/vxpu" && VXPU_TEST_DEVICE=cuda go test -v -count=1 -run TestTensorWorker_RemoteFrontendParity ./pkg/router) > /tmp/router_remote_frontend_gpu_test.out 2>&1; then
+  cat /tmp/router_remote_frontend_gpu_test.out
+  echo "Error: TestTensorWorker_RemoteFrontendParity on GPU did not pass" >&2
+  exit 1
+fi
+cat /tmp/router_remote_frontend_gpu_test.out
+if ! grep -F -q -e "--- PASS: TestTensorWorker_RemoteFrontendParity" /tmp/router_remote_frontend_gpu_test.out; then
+  echo "Error: TestTensorWorker_RemoteFrontendParity on GPU skipped or did not pass" >&2
+  exit 1
+fi
+rm -f /tmp/router_remote_frontend_gpu_test.out
+
 # Run Go CLI + vxpu-router separate draft-model speculation and planner-chosen depth test on L4 GPU.
 # In this job a skip or failure is fatal.
 if ! (cd "${REPO_ROOT}/vxpu" && go test -v -count=1 -run "^TestRouterSeparateDraftSpeculation_GPU$" ./cmd/vxpu) > /tmp/router_separate_draft_spec_gpu_test.out 2>&1; then

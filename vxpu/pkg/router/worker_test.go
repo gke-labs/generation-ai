@@ -1069,3 +1069,247 @@ func TestTensorWorker_LocalAgentRealPythonWorker(t *testing.T) {
 	t.Run("plaintext", func(t *testing.T) { runCase(t, false) })
 	t.Run("mtls", func(t *testing.T) { runCase(t, true) })
 }
+
+func TestTensorWorker_RemoteFrontendParity(t *testing.T) {
+	root := findRouterTestGitRoot()
+	if root == "" {
+		t.Skip("repo root with vxpu/python not found")
+	}
+	pyBin := findRouterTestPythonBin(root)
+	pyPath := filepath.Join(root, "vxpu/python")
+
+	checkCmd := exec.Command(pyBin, "-c", "import vxpu.remote, transformers")
+	checkCmd.Env = append(os.Environ(), "PYTHONPATH="+pyPath)
+	if out, err := checkCmd.CombinedOutput(); err != nil {
+		t.Skipf("python vxpu.remote/transformers unavailable: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+
+	ctx := t.Context()
+
+	procs := agent.DefaultProcesses()
+	cfg := procs["worker"]
+	cfg.Binary = pyBin
+	cfg.Env = append(cfg.Env, "PYTHONPATH="+pyPath)
+	if venvBin := filepath.Join(root, ".venv/bin"); func() bool { _, err := os.Stat(venvBin); return err == nil }() {
+		cfg.Env = append(cfg.Env, "PATH="+venvBin+":"+os.Getenv("PATH"))
+	}
+	procs["worker"] = cfg
+
+	agentSrv := agent.NewServer("", t.TempDir(), nil)
+	agentSrv.Host = "127.0.0.1"
+	agentSrv.Processes = procs
+
+	agentLis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentGRPC := grpc.NewServer()
+	pb.RegisterAgentServer(agentGRPC, agentSrv)
+	go func() { _ = agentGRPC.Serve(agentLis) }()
+	t.Cleanup(func() {
+		stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_, _ = agentSrv.StopProcess(stopCtx, &pb.StopProcessRequest{Id: "worker"})
+		agentGRPC.Stop()
+		_ = agentLis.Close()
+	})
+
+	routerSrv := NewServer(nil, "", "", "")
+	routerSrv.UseLocalAgent(agentLis.Addr().String())
+	routerLis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	routerGRPC := grpc.NewServer(
+		grpc.MaxRecvMsgSize(workerMaxMsgSize),
+		grpc.MaxSendMsgSize(workerMaxMsgSize),
+	)
+	pb.RegisterTensorWorkerServer(routerGRPC, routerSrv)
+	go func() { _ = routerGRPC.Serve(routerLis) }()
+	t.Cleanup(func() {
+		routerGRPC.Stop()
+		_ = routerLis.Close()
+	})
+
+	refFile := filepath.Join(t.TempDir(), "ref.pt")
+	reqDevice := os.Getenv("VXPU_TEST_DEVICE")
+	routerAddr := routerLis.Addr().String()
+
+	const refScript = `
+import sys, torch
+from transformers import Qwen2Config, Qwen2ForCausalLM
+
+ref_path, req_device = sys.argv[1], sys.argv[2]
+dev = "cuda" if (req_device == "cuda" or (req_device == "" and torch.cuda.is_available())) else "cpu"
+if req_device == "cuda":
+    assert torch.cuda.is_available(), "VXPU_TEST_DEVICE=cuda but torch.cuda.is_available() is False"
+card = torch.cuda.get_device_name(0) if dev == "cuda" else "cpu"
+
+torch.manual_seed(0)
+mlp = torch.nn.Sequential(
+    torch.nn.Linear(32, 64),
+    torch.nn.SiLU(),
+    torch.nn.Linear(64, 16),
+).eval()
+mlp_x = torch.randn((4, 32), dtype=torch.float32)
+
+cfg = Qwen2Config(
+    vocab_size=64,
+    hidden_size=32,
+    intermediate_size=64,
+    num_hidden_layers=1,
+    num_attention_heads=4,
+    num_key_value_heads=2,
+)
+hf = Qwen2ForCausalLM(cfg).eval()
+hf_ids = torch.tensor([[1, 5, 9, 13]], dtype=torch.long)
+
+mlp_state = {k: v.detach().cpu().clone() for k, v in mlp.state_dict().items()}
+hf_state = {k: v.detach().cpu().clone() for k, v in hf.state_dict().items()}
+
+def quant_int8(w):
+    scale = w.abs().amax(dim=1, keepdim=True).clamp(min=1e-8) / 127.0
+    q = torch.clamp(torch.round(w / scale), -127, 127).to(torch.int8)
+    return q, scale
+
+def quant_int4(w):
+    g = w.reshape(w.shape[0], -1, 8)
+    scale = g.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8) / 7.0
+    q = (torch.clamp(torch.round(g / scale), -8, 7).to(torch.int16) + 8).to(torch.uint8)
+    packed = (q[..., 0::2] | (q[..., 1::2] << 4)).reshape(w.shape[0], -1)
+    return packed, scale.squeeze(-1)
+
+mlp.to(dev)
+hf.to(dev)
+with torch.no_grad():
+    mlp_out = mlp(mlp_x.to(dev)).cpu()
+    hf_logits = hf(hf_ids.to(dev)).logits.cpu()
+    q8, s8 = quant_int8(mlp[0].weight.detach())
+    q4, s4 = quant_int4(mlp[0].weight.detach())
+    dq_w = q8.float() * s8
+    q_mlp_out = torch.nn.functional.linear(mlp_x.to(dev), dq_w, mlp[0].bias.detach()).cpu()
+
+torch.save({
+    "dev": dev,
+    "card": card,
+    "mlp_state": mlp_state,
+    "mlp_x": mlp_x,
+    "hf_cfg": cfg.to_dict(),
+    "hf_state": hf_state,
+    "hf_ids": hf_ids,
+    "mlp_out": mlp_out,
+    "hf_logits": hf_logits,
+    "q8": q8.cpu(),
+    "s8": s8.cpu(),
+    "q4": q4.cpu(),
+    "s4": s4.cpu(),
+    "q_mlp_out": q_mlp_out,
+}, ref_path)
+print(f"LOCAL_REF device={dev} card={card!r}")
+`
+
+	const remoteScript = `
+import sys, torch, vxpu
+from transformers import Qwen2Config, Qwen2ForCausalLM
+
+ref_path, router_addr, req_device = sys.argv[1], sys.argv[2], sys.argv[3]
+assert not torch.cuda.is_available(), "remote client must have no local CUDA visible"
+
+ref = torch.load(ref_path, map_location="cpu", weights_only=False)
+mlp = torch.nn.Sequential(
+    torch.nn.Linear(32, 64),
+    torch.nn.SiLU(),
+    torch.nn.Linear(64, 16),
+).eval()
+mlp.load_state_dict(ref["mlp_state"])
+hf = Qwen2ForCausalLM(Qwen2Config(**ref["hf_cfg"])).eval()
+hf.load_state_dict(ref["hf_state"])
+
+def quant_int8(w):
+    scale = w.abs().amax(dim=1, keepdim=True).clamp(min=1e-8) / 127.0
+    q = torch.clamp(torch.round(w / scale), -127, 127).to(torch.int8)
+    return q, scale
+
+def quant_int4(w):
+    g = w.reshape(w.shape[0], -1, 8)
+    scale = g.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8) / 7.0
+    q = (torch.clamp(torch.round(g / scale), -8, 7).to(torch.int16) + 8).to(torch.uint8)
+    packed = (q[..., 0::2] | (q[..., 1::2] << 4)).reshape(w.shape[0], -1)
+    return packed, scale.squeeze(-1)
+
+with vxpu.remote.enable(router=router_addr, device=req_device) as sess:
+    assert torch.cuda.is_available(), "torch.cuda.is_available() should be True while enabled"
+    if req_device == "cuda":
+        assert sess.remote_device.startswith("cuda:"), f"unexpected remote_device={sess.remote_device}"
+    mlp.to("cuda")
+    hf.to("cuda")
+    assert all(isinstance(p, vxpu.remote.RemoteTensor) for p in mlp.parameters())
+    assert all(isinstance(p, vxpu.remote.RemoteTensor) for p in hf.parameters())
+    with torch.no_grad():
+        mlp_out = mlp(ref["mlp_x"].to("cuda"))
+        hf_logits = hf(ref["hf_ids"].to("cuda")).logits
+        q8, s8 = quant_int8(mlp[0].weight.detach())
+        q4, s4 = quant_int4(mlp[0].weight.detach())
+        dq_w = q8.float() * s8
+        q_mlp_out = torch.nn.functional.linear(ref["mlp_x"].to("cuda"), dq_w, mlp[0].bias.detach())
+    assert isinstance(mlp_out, vxpu.remote.RemoteTensor)
+    assert isinstance(hf_logits, vxpu.remote.RemoteTensor)
+    got_mlp = mlp_out.cpu()
+    got_hf = hf_logits.cpu()
+    got_q8, got_s8 = q8.cpu(), s8.cpu()
+    got_q4, got_s4 = q4.cpu(), s4.cpu()
+    got_q_mlp = q_mlp_out.cpu()
+    remote_dev = sess.remote_device
+
+assert not torch.cuda.is_available(), "torch.cuda.is_available() must restore after disable()"
+
+mlp_diff = (got_mlp - ref["mlp_out"]).abs().max().item()
+hf_diff = (got_hf - ref["hf_logits"]).abs().max().item()
+q_mlp_diff = (got_q_mlp - ref["q_mlp_out"]).abs().max().item()
+q8_exact = bool(torch.equal(got_q8, ref["q8"]))
+q4_exact = bool(torch.equal(got_q4, ref["q4"]))
+s8_diff = (got_s8 - ref["s8"]).abs().max().item()
+s4_diff = (got_s4 - ref["s4"]).abs().max().item()
+
+print(
+    f"REMOTE_PARITY ref_card={ref['card']!r} worker_device={remote_dev} "
+    f"mlp_max_diff={mlp_diff:.3e} qwen2_max_diff={hf_diff:.3e} q_linear_max_diff={q_mlp_diff:.3e} "
+    f"int8_exact={q8_exact} int8_scale_diff={s8_diff:.3e} int4_packed_exact={q4_exact} int4_scale_diff={s4_diff:.3e}"
+)
+assert mlp_diff <= 1e-5, f"mlp_diff={mlp_diff}"
+assert hf_diff <= 1e-5, f"hf_diff={hf_diff}"
+assert q_mlp_diff <= 1e-5, f"q_mlp_diff={q_mlp_diff}"
+assert q8_exact, "INT8 quantized weights did not match local reference"
+assert q4_exact, "INT4 packed quantized weights did not match local reference"
+assert s8_diff <= 1e-6, f"s8_diff={s8_diff}"
+assert s4_diff <= 1e-6, f"s4_diff={s4_diff}"
+`
+
+	baseEnv := append(os.Environ(), "PYTHONPATH="+pyPath, "PYTHONDONTWRITEBYTECODE=1")
+
+	refCmd := exec.CommandContext(ctx, pyBin, "-c", refScript, refFile, reqDevice)
+	refCmd.Env = baseEnv
+	refOut, err := refCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("local reference script failed: %v\n%s", err, string(refOut))
+	}
+	t.Logf("%s", strings.TrimSpace(string(refOut)))
+
+	// Hide local GPUs from the client process so it behaves like a CPU-only notebook
+	// communicating exclusively with vxpu-router -> vxpu-agent -> worker.
+	remoteEnv := make([]string, 0, len(baseEnv)+1)
+	for _, kv := range baseEnv {
+		if !strings.HasPrefix(kv, "CUDA_VISIBLE_DEVICES=") {
+			remoteEnv = append(remoteEnv, kv)
+		}
+	}
+	remoteEnv = append(remoteEnv, "CUDA_VISIBLE_DEVICES=")
+
+	remCmd := exec.CommandContext(ctx, pyBin, "-c", remoteScript, refFile, routerAddr, reqDevice)
+	remCmd.Env = remoteEnv
+	remOut, err := remCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("remote passthrough script failed: %v\n%s", err, string(remOut))
+	}
+	t.Logf("%s", strings.TrimSpace(string(remOut)))
+}
