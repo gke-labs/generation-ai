@@ -762,18 +762,25 @@ to start the runtime process, waits for it to serve, and dials the runtime for
 inference execution.
 
 The agent only runs a small set of known-safe tasks (such as `executor`,
-`nodeserver`, and `compiler`), and does not run arbitrary commands. The
+`nodeserver`, `compiler`, and `worker`), and does not run arbitrary commands. The
 coordinator selects a task by name and supplies typed settings (such as a card
-index). When starting a task configured to serve (such as `compiler`), the
-agent allocates an available port, passes `--port <port>` to the child process,
-and publishes the reachable endpoint (`host:port`) in the process table
-(`ProcessStatus.endpoint`). Callers connect to the published endpoint directly
-without agent forwarding. Readiness is established by the caller over the
-network connection; the agent does not probe child sockets. The endpoint
+index). When starting a task configured to serve (such as `compiler` or
+`worker`), the agent allocates an available port, passes `--port <port>` to the
+child process, and publishes the reachable endpoint (`host:port`) in the process
+table (`ProcessStatus.endpoint`). Callers connect to the published endpoint
+directly without agent forwarding. Readiness is established by the caller over
+the network connection; the agent does not probe child sockets. The endpoint
 remains in the process table while the process runs, and the agent clears it
 when the process exits. The agent tracks each process: when a process exits or
 is killed, the agent reports its exit status and recent output without the
 caller polling a file.
+
+The `worker` task (`python3 -m vxpu.worker_server`, `service TensorWorker` in
+`proto/worker.proto`) provides session-scoped remote tensor storage and
+on-demand `torch.ops.aten.*` execution under `torch.no_grad()` for passthrough
+workloads (#1037). Each session owns a tensor table on its target device (CUDA
+or CPU) and reclaims device memory when handles are freed, when the session
+closes, or when an idle session expires.
 
 **Machine discovery and verification (#663).** The coordinator queries the
 agent (`DescribeMachine`) to learn the machine's hardware facts and the
@@ -817,7 +824,7 @@ once placed, the agent treats the file as the complete blob.
 The agent only reports facts; decisions belong to the coordinator.
 
 **Trust model and mutual TLS (#662).** Only the coordinator may call
-`vxpu-agent` and its serving children (`executor` and `compiler`). The
+`vxpu-agent` and its serving children (`executor`, `compiler`, and `worker`). The
 coordinator is `vxpu-router` or an operator CLI command holding the coordinator
 certificate. Both sides negotiate TLS 1.3 and verify a single SPIFFE URI Subject
 Alternative Name chained to the deployment certificate authority (`vxpu-ca`).
@@ -855,8 +862,8 @@ cryptographic identity rather than network addresses.
   `--tls-dir=/var/run/vxpu/tls`. The pod agent presents
   `spiffe://<trust-domain>/ns/<ns>/sa/vxpu-agent` with `ServerAuth` extended key
   usage. `vxpu-agent` forwards `--tls-dir` to its serving child processes
-  (`executor` and `compiler`), which present the same certificate and enforce
-  the same coordinator SPIFFE check.
+  (`executor`, `compiler`, and `worker`), which present the same certificate and
+  enforce the same coordinator SPIFFE check.
 - **VM agent.** A VM agent presents a per-VM leaf
   `spiffe://<trust-domain>/ns/<ns>/vm/<vm-name>` with `ServerAuth` extended key
   usage. The VM scripts (`vxpu/dev/vm/setup.sh` and `boot.sh`) mint that leaf

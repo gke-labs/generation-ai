@@ -101,6 +101,11 @@ func DefaultProcesses() map[string]ProcessConfig {
 			AcceptsArtifact:        true,
 			AcceptsSoftwareVersion: true,
 		},
+		"worker": {
+			Binary: "python3",
+			Args:   []string{"-m", "vxpu.worker_server"},
+			Serves: true,
+		},
 	}
 }
 
