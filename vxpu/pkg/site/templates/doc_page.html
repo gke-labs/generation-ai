@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{.Title}} &middot; Docs &middot; vXPU</title>
+<style>{{.CSS}}</style>
+</head>
+<body>
+<div class="site-nav">
+  <div class="site-nav-inner">
+    <a class="site-brand" href="{{.Nav.HomeHref}}">
+      <span class="site-brand-mark">vXPU</span>
+      <span class="site-brand-sub">generation-ai</span>
+    </a>
+    <nav class="site-nav-links" aria-label="Site navigation">
+      <a href="{{.Nav.HomeHref}}">Home</a>
+      <a href="{{.Nav.BenchmarksHref}}">Benchmarks</a>
+      <a href="{{.Nav.DocsHref}}" class="active" aria-current="page">Docs</a>
+      {{if .Nav.RepoURL}}<a href="{{.Nav.RepoURL}}" rel="noopener noreferrer">GitHub &#8599;</a>{{end}}
+    </nav>
+  </div>
+</div>
+
+<main class="page">
+  <nav class="breadcrumb" aria-label="Breadcrumb">
+    <a href="{{.Nav.HomeHref}}">Home</a>
+    <span>/</span>
+    <a href="{{.Nav.DocsHref}}">Docs</a>
+    <span>/</span>
+    <span>{{.Title}}</span>
+  </nav>
+
+  <div class="doc-header">
+    <div><span class="badge {{.BadgeClass}}">{{.Category}}</span></div>
+    <h1>{{.Title}}</h1>
+    <div class="doc-meta">
+      <span>Source <code>{{.SourcePath}}</code></span>
+      {{if .SourceURL}}<span>&middot;</span><a href="{{.SourceURL}}" rel="noopener noreferrer">View on GitHub &#8599;</a>{{end}}
+    </div>
+  </div>
+
+  {{if .Headings}}
+  <div class="doc-layout">
+    <article class="prose">
+      {{.BodyHTML}}
+    </article>
+    <aside class="toc-box" aria-label="On this page">
+      <div class="toc-title">On this page</div>
+      <ul class="toc-list">
+        {{range .Headings}}
+        <li{{if eq .Level 3}} class="toc-l3"{{end}}><a href="#{{.ID}}">{{.Text}}</a></li>
+        {{end}}
+      </ul>
+    </aside>
+  </div>
+  {{else}}
+  <article class="prose">
+    {{.BodyHTML}}
+  </article>
+  {{end}}
+
+  <footer class="site-footer">
+    <div><a href="{{.Nav.DocsHref}}">&larr; Back to all docs</a></div>
+    <div class="site-footer-links">
+      <a href="{{.Nav.HomeHref}}">Home</a>
+      <a href="{{.Nav.BenchmarksHref}}">Benchmarks</a>
+      {{if .Nav.RepoURL}}<a href="{{.Nav.RepoURL}}" rel="noopener noreferrer">GitHub</a>{{end}}
+    </div>
+  </footer>
+</main>
+</body>
+</html>
