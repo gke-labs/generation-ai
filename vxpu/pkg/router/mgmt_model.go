@@ -155,6 +155,21 @@ type modelEstimateRow struct {
 	PlanHref string
 }
 
+type modelHiddenEstimateRow struct {
+	// Estimate is the hidden catalog hardware estimate row.
+	Estimate *pb.HardwareEstimate
+	// Family is the catalog instance family identifier for Estimate.
+	Family string
+	// Kind is either "infeasible" or "dominated".
+	Kind string
+	// DominatedBy is the dominating sibling machine name when Kind is "dominated".
+	DominatedBy string
+	// Reason explains why this machine is hidden by default.
+	Reason string
+	// PlanHref links to this machine's hardware-specific execution plan page.
+	PlanHref string
+}
+
 type modelBenchmarkModeRow struct {
 	// Mode is the raw benchmark mode result.
 	Mode *pb.BenchmarkModeResult
@@ -194,10 +209,16 @@ type modelPageView struct {
 	BestMeasuredLabel string
 	// FeasibleCount is the number of catalog machines that fit the model.
 	FeasibleCount int
-	// Chart holds the precomputed inline SVG chart (with measured overlays when present).
+	// Chart holds the precomputed inline SVG chart for the visible machines (with measured overlays when present).
 	Chart *estimatesChart
-	// EstimateRows pairs each catalog hardware estimate with any measured points for that machine.
+	// EstimateRows pairs each visible catalog hardware estimate with any measured points for that machine.
 	EstimateRows []modelEstimateRow
+	// HiddenEstimateRows lists infeasible and intra-family dominated catalog machines behind a collapsible toggle.
+	HiddenEstimateRows []modelHiddenEstimateRow
+	// HiddenInfeasibleCount is the number of hidden machines that cannot fit the model.
+	HiddenInfeasibleCount int
+	// HiddenDominatedCount is the number of hidden machines dominated by a smaller sibling in the same family.
+	HiddenDominatedCount int
 	// BenchmarkCards holds benchmark summaries enriched with predicted comparison context.
 	BenchmarkCards []modelBenchmarkCard
 	// Instances lists the filtered active executors serving this model with resolved links.
@@ -574,11 +595,16 @@ func RenderModelDetailHTML(detail *pb.ModelDetail) ([]byte, error) {
 
 func renderModelDetailHTML(detail *pb.ModelDetail, opts modelRenderOptions) ([]byte, error) {
 	estByMachine := make(map[string]*pb.HardwareEstimate, len(detail.GetEstimates()))
+	feasibleCount := 0
 	for _, e := range detail.GetEstimates() {
 		estByMachine[e.GetMachine()] = e
+		if e.GetFits() {
+			feasibleCount++
+		}
 	}
 
-	estimateRows, feasibleCount := buildModelEstimateRows(detail, opts.PlanHref)
+	filtered := filterHardwareEstimates(detail.GetEstimates(), detail.GetMeasured(), detail.GetInstances())
+	estimateRows, hiddenRows := buildModelEstimateRows(filtered, detail.GetMeasured(), opts.PlanHref)
 	cards, bestTok, bestLabel := buildModelBenchmarkCards(detail, estByMachine, opts.PlanHref)
 	instances, liveBestTok := buildModelInstanceRows(detail, opts)
 	if liveBestTok > bestTok {
@@ -595,8 +621,11 @@ func renderModelDetailHTML(detail *pb.ModelDetail, opts modelRenderOptions) ([]b
 		BestMeasuredTokPerSec: bestTok,
 		BestMeasuredLabel:     bestLabel,
 		FeasibleCount:         feasibleCount,
-		Chart:                 buildEstimatesChartWithLinks(detail.GetEstimates(), detail.GetMeasured(), opts.PlanHref),
+		Chart:                 buildEstimatesChartWithLinks(filtered.Visible, detail.GetMeasured(), opts.PlanHref),
 		EstimateRows:          estimateRows,
+		HiddenEstimateRows:    hiddenRows,
+		HiddenInfeasibleCount: filtered.InfeasibleCount,
+		HiddenDominatedCount:  filtered.DominatedCount,
 		BenchmarkCards:        cards,
 		Instances:             instances,
 	}
@@ -608,25 +637,36 @@ func renderModelDetailHTML(detail *pb.ModelDetail, opts modelRenderOptions) ([]b
 	return buf.Bytes(), nil
 }
 
-func buildModelEstimateRows(detail *pb.ModelDetail, planHref func(machine string) string) ([]modelEstimateRow, int) {
-	measuredByMachine := groupMeasuredByMachine(detail.GetMeasured())
-	rows := make([]modelEstimateRow, 0, len(detail.GetEstimates()))
-	feasibleCount := 0
-	for _, e := range detail.GetEstimates() {
-		if e.GetFits() {
-			feasibleCount++
-		}
+func buildModelEstimateRows(filtered filteredEstimates, measured []*pb.MeasuredHardwarePoint, planHref func(machine string) string) ([]modelEstimateRow, []modelHiddenEstimateRow) {
+	measuredByMachine := groupMeasuredByMachine(measured)
+	visible := make([]modelEstimateRow, 0, len(filtered.Visible))
+	for _, e := range filtered.Visible {
 		href := ""
 		if planHref != nil {
 			href = planHref(e.GetMachine())
 		}
-		rows = append(rows, modelEstimateRow{
+		visible = append(visible, modelEstimateRow{
 			Estimate: e,
 			Measured: measuredByMachine[e.GetMachine()],
 			PlanHref: href,
 		})
 	}
-	return rows, feasibleCount
+	hidden := make([]modelHiddenEstimateRow, 0, len(filtered.Hidden))
+	for _, h := range filtered.Hidden {
+		href := ""
+		if planHref != nil {
+			href = planHref(h.Estimate.GetMachine())
+		}
+		hidden = append(hidden, modelHiddenEstimateRow{
+			Estimate:    h.Estimate,
+			Family:      h.Family,
+			Kind:        string(h.Kind),
+			DominatedBy: h.DominatedBy,
+			Reason:      h.Reason,
+			PlanHref:    href,
+		})
+	}
+	return visible, hidden
 }
 
 func buildModelBenchmarkCards(detail *pb.ModelDetail, estByMachine map[string]*pb.HardwareEstimate, planHref func(machine string) string) ([]modelBenchmarkCard, float64, string) {

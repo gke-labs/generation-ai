@@ -136,7 +136,45 @@
   th.num, td.num { text-align: right; white-space: nowrap; }
   tr:last-child td { border-bottom: none; }
   tr.row-current { background: rgba(63, 185, 80, 0.08); }
-  tr.row-infeasible td { color: var(--muted); }
+  tr.row-infeasible td, tr.row-dominated td { color: var(--muted); }
+  details.hidden-estimates {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    margin-bottom: 18px;
+    overflow-x: auto;
+  }
+  details.hidden-estimates summary {
+    padding: 10px 14px;
+    background: var(--surface-2);
+    cursor: pointer;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 12px;
+    align-items: center;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--muted);
+    list-style: none;
+  }
+  details.hidden-estimates summary:hover { color: var(--text); }
+  details.hidden-estimates summary::-webkit-details-marker { display: none; }
+  details.hidden-estimates summary::before {
+    content: "\25B6";
+    font-size: 10px;
+    color: var(--muted);
+    transition: transform 0.15s ease;
+  }
+  details.hidden-estimates[open] summary::before { transform: rotate(90deg); }
+  details.hidden-estimates[open] summary { border-bottom: 1px solid var(--border); }
+  .hidden-summary-meta {
+    margin-left: auto;
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    align-items: center;
+    font-weight: 400;
+  }
   code, .mono {
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     font-size: 12.5px;
@@ -294,6 +332,7 @@
   </div>
 
   <div class="card">
+    {{if .EstimateRows}}
     <table>
       <thead>
         <tr>
@@ -388,7 +427,80 @@
         {{end}}
       </tbody>
     </table>
+    {{else}}
+    <div class="empty">No catalog machines fit this model within single-machine memory budgets. Expand the hidden instances below to inspect memory limits.</div>
+    {{end}}
   </div>
+
+  {{if .HiddenEstimateRows}}
+  <details class="hidden-estimates">
+    <summary>
+      <span>Show {{len .HiddenEstimateRows}} hidden {{if eq (len .HiddenEstimateRows) 1}}instance{{else}}instances{{end}}</span>
+      <span class="hidden-summary-meta">
+        {{if gt .HiddenInfeasibleCount 0}}<span class="badge badge-red">{{.HiddenInfeasibleCount}} infeasible</span>{{end}}
+        {{if gt .HiddenDominatedCount 0}}<span class="badge badge-yellow">{{.HiddenDominatedCount}} dominated in family</span>{{end}}
+      </span>
+    </summary>
+    <table>
+      <thead>
+        <tr>
+          <th>Machine</th>
+          <th>Family</th>
+          <th>Specs</th>
+          <th>Why Hidden</th>
+          <th class="num">Predicted</th>
+          <th class="num">Hourly Price</th>
+          <th>Plan</th>
+        </tr>
+      </thead>
+      <tbody>
+        {{range .HiddenEstimateRows}}
+        <tr class="{{if eq .Kind "infeasible"}}row-infeasible{{else}}row-dominated{{end}}">
+          <td>
+            {{if .PlanHref}}<a href="{{.PlanHref}}"><code>{{.Estimate.Machine}}</code></a>{{else}}<code>{{.Estimate.Machine}}</code>{{end}}
+            {{if .Estimate.IsGpu}}<span class="badge badge-gpu">GPU</span>{{else}}<span class="badge badge-cpu">CPU</span>{{end}}
+            {{if .Estimate.Description}}<div class="muted" style="font-size:12px">{{.Estimate.Description}}</div>{{end}}
+          </td>
+          <td class="mono muted">{{if .Family}}{{.Family}}{{else}}&mdash;{{end}}</td>
+          <td class="mono">
+            {{if .Estimate.IsGpu}}<div>{{.Estimate.Accelerator}} ({{formatBytesGB .Estimate.GpuMemoryBytes}}/card)</div>{{end}}
+            <div class="muted">{{.Estimate.CpuThreads}} vCPU &middot; {{formatBytesGB .Estimate.RamBytes}} RAM</div>
+          </td>
+          <td class="notes">
+            {{if eq .Kind "infeasible"}}
+              <span class="badge badge-red">infeasible</span>
+            {{else}}
+              <span class="badge badge-yellow">dominated</span>
+            {{end}}
+            <div style="margin-top:4px">{{.Reason}}</div>
+          </td>
+          <td class="num mono">
+            {{if .Estimate.Fits}}
+              <div>{{formatNum .Estimate.TokensPerSec}} tok/s</div>
+              <div class="muted">{{formatNum .Estimate.MsPerToken}} ms/tok</div>
+            {{else}}
+              <span class="muted">&mdash;</span>
+            {{end}}
+          </td>
+          <td class="num mono">
+            {{if gt .Estimate.OnDemandUsdPerHour 0.0}}
+              <div>{{formatUSD .Estimate.OnDemandUsdPerHour}}/hr</div>
+              {{if gt .Estimate.SpotUsdPerHour 0.0}}<div class="muted">spot {{formatUSD .Estimate.SpotUsdPerHour}}/hr</div>{{end}}
+            {{else}}<span class="muted">&mdash;</span>{{end}}
+          </td>
+          <td>
+            {{if .PlanHref}}
+              <a href="{{.PlanHref}}">{{if .Estimate.Fits}}Execution plan{{else}}Placement &amp; fit{{end}}</a>
+            {{else}}
+              <span class="muted">&mdash;</span>
+            {{end}}
+          </td>
+        </tr>
+        {{end}}
+      </tbody>
+    </table>
+  </details>
+  {{end}}
   {{else}}
   <div class="card">
     <div class="empty">No hardware performance estimates are available yet for this model.</div>

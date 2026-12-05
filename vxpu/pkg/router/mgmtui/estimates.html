@@ -46,11 +46,50 @@
   th { background: var(--surface-2); color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: 0.03em; white-space: nowrap; }
   tr.row-current { background: rgba(63, 185, 80, 0.08); }
   tr.row-current td:first-child { box-shadow: inset 3px 0 0 var(--green); }
-  tr.row-infeasible { opacity: 0.78; }
+  tr.row-infeasible, tr.row-dominated { opacity: 0.78; }
+  details.hidden-estimates {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    margin-top: 14px;
+    overflow-x: auto;
+  }
+  details.hidden-estimates summary {
+    padding: 10px 14px;
+    background: var(--surface-2);
+    cursor: pointer;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 12px;
+    align-items: center;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--muted);
+    list-style: none;
+  }
+  details.hidden-estimates summary:hover { color: var(--text); }
+  details.hidden-estimates summary::-webkit-details-marker { display: none; }
+  details.hidden-estimates summary::before {
+    content: "\25B6";
+    font-size: 10px;
+    color: var(--muted);
+    transition: transform 0.15s ease;
+  }
+  details.hidden-estimates[open] summary::before { transform: rotate(90deg); }
+  details.hidden-estimates[open] summary { border-bottom: 1px solid var(--border); }
+  .hidden-summary-meta {
+    margin-left: auto;
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    align-items: center;
+    font-weight: 400;
+  }
   .num { text-align: right; white-space: nowrap; }
   code, .mono { font-family: var(--mono); font-size: 12px; }
   .badge { display: inline-block; padding: 1px 7px; border-radius: 12px; font-size: 11px; font-weight: 600; white-space: nowrap; }
   .badge-green { background: rgba(63, 185, 80, 0.14); color: var(--green); border: 1px solid rgba(63, 185, 80, 0.42); }
+  .badge-yellow { background: rgba(210, 153, 34, 0.16); color: #d29922; border: 1px solid rgba(210, 153, 34, 0.4); }
   .badge-gpu { background: rgba(88, 166, 255, 0.14); color: var(--accent); border: 1px solid rgba(88, 166, 255, 0.35); }
   .badge-cpu { background: rgba(163, 113, 247, 0.14); color: var(--purple); border: 1px solid rgba(163, 113, 247, 0.35); }
   .badge-red { background: rgba(248, 81, 73, 0.14); color: var(--red); border: 1px solid rgba(248, 81, 73, 0.4); }
@@ -153,6 +192,7 @@
 
   <h2>Catalog Hardware Comparison</h2>
   <div class="card">
+    {{if .VisibleEstimates}}
     <table>
       <thead>
         <tr>
@@ -167,7 +207,7 @@
         </tr>
       </thead>
       <tbody>
-        {{range .Estimates.Estimates}}
+        {{range .VisibleEstimates}}
         <tr class="{{if .IsCurrent}}row-current{{end}}{{if not .Fits}} row-infeasible{{end}}">
           <td>
             <code>{{.Machine}}</code>
@@ -195,7 +235,63 @@
         {{end}}
       </tbody>
     </table>
+    {{else}}
+    <div class="empty">No catalog machines fit this model within single-machine memory budgets. Expand the hidden instances below to inspect memory limits.</div>
+    {{end}}
   </div>
+
+  {{if .HiddenEstimates}}
+  <details class="hidden-estimates">
+    <summary>
+      <span>Show {{len .HiddenEstimates}} hidden {{if eq (len .HiddenEstimates) 1}}instance{{else}}instances{{end}}</span>
+      <span class="hidden-summary-meta">
+        {{if gt .HiddenInfeasibleCount 0}}<span class="badge badge-red">{{.HiddenInfeasibleCount}} infeasible</span>{{end}}
+        {{if gt .HiddenDominatedCount 0}}<span class="badge badge-yellow">{{.HiddenDominatedCount}} dominated in family</span>{{end}}
+      </span>
+    </summary>
+    <table>
+      <thead>
+        <tr>
+          <th>Machine</th>
+          <th>Family</th>
+          <th>Specs</th>
+          <th>Why Hidden</th>
+          <th class="num">Throughput</th>
+          <th class="num">Hourly Price</th>
+        </tr>
+      </thead>
+      <tbody>
+        {{range .HiddenEstimates}}
+        <tr class="{{if eq .Kind "infeasible"}}row-infeasible{{else}}row-dominated{{end}}">
+          <td>
+            <code>{{.Estimate.Machine}}</code>
+            {{if .Estimate.IsGpu}}<span class="badge badge-gpu">GPU</span>{{else}}<span class="badge badge-cpu">CPU</span>{{end}}
+            {{if .Estimate.Description}}<div class="muted" style="font-size:12px">{{.Estimate.Description}}</div>{{end}}
+          </td>
+          <td class="mono muted">{{if .Family}}{{.Family}}{{else}}&mdash;{{end}}</td>
+          <td class="mono">
+            {{if .Estimate.IsGpu}}<div>{{.Estimate.Accelerator}} ({{formatBytesGB .Estimate.GpuMemoryBytes}}/card)</div>{{end}}
+            <div class="muted">{{.Estimate.CpuThreads}} vCPU &middot; {{formatBytesGB .Estimate.RamBytes}} RAM</div>
+          </td>
+          <td>
+            {{if eq .Kind "infeasible"}}
+              <span class="badge badge-red">infeasible</span>
+              <div class="reason" style="margin-top:4px">{{.Reason}}</div>
+            {{else}}
+              <span class="badge badge-yellow">dominated</span>
+              <div class="notes" style="margin-top:4px">{{.Reason}}</div>
+            {{end}}
+          </td>
+          <td class="num mono">{{if .Estimate.Fits}}{{formatNum .Estimate.TokensPerSec}} tok/s{{else}}<span class="muted">&mdash;</span>{{end}}</td>
+          <td class="num mono">
+            {{if gt .Estimate.OnDemandUsdPerHour 0.0}}<div>{{formatUSD .Estimate.OnDemandUsdPerHour}}/hr</div>{{if gt .Estimate.SpotUsdPerHour 0.0}}<div class="muted">spot {{formatUSD .Estimate.SpotUsdPerHour}}/hr</div>{{end}}{{else}}<span class="muted">&mdash;</span>{{end}}
+          </td>
+        </tr>
+        {{end}}
+      </tbody>
+    </table>
+  </details>
+  {{end}}
 
   <footer>
     Estimates reflect single-stream (batch=1) decode from the planner cost model and <code>vxpu/pkg/machines/catalog</code>.
