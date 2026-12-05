@@ -51,7 +51,6 @@ var mgmtModelPlanTemplate = template.Must(template.New("mgmt-model-plan").Funcs(
 }).Parse(mgmtModelPlanHTML))
 
 var (
-	errHardwarePlanModelNotFound   = stderrors.New("model not found")
 	errHardwarePlanMachineNotFound = stderrors.New("machine not found")
 	errHardwarePlanUnavailable     = stderrors.New("hardware plan unavailable")
 )
@@ -155,7 +154,7 @@ func (s *Server) handleMgmtModelHardwarePlan(w http.ResponseWriter, r *http.Requ
 
 	plan, err := s.modelHardwarePlan(r.Context(), st, detail, machineParam)
 	if err != nil {
-		if stderrors.Is(err, errHardwarePlanModelNotFound) || stderrors.Is(err, errHardwarePlanMachineNotFound) || stderrors.Is(err, errHardwarePlanUnavailable) {
+		if stderrors.Is(err, errHardwarePlanMachineNotFound) || stderrors.Is(err, errHardwarePlanUnavailable) {
 			http.Error(w, err.Error(), http.StatusNotFound)
 			return
 		}
@@ -225,16 +224,60 @@ func (s *Server) modelHardwarePlan(
 		return nil, fmt.Errorf("deriving machine kind for %q: %w", m.Name, err)
 	}
 
+	log := klog.FromContext(ctx)
 	isCurrent := detail.GetCurrentMachine() == m.Name || matchingInst != nil
+	hwPlan, err := evaluateHardwarePlanEstimate(ctx, detail, m, machineKind, refData, hasRefData, isCurrent)
+	if err != nil {
+		return nil, err
+	}
+
+	if matchingInst != nil {
+		hwPlan.InstanceKey = matchingInst.GetKey()
+		hwPlan.PlanHash = matchingInst.GetPlanHash()
+		tree, treeErr := s.InstanceModelTree(matchingInst.GetKey())
+		if treeErr != nil {
+			log.V(2).Info("Could not load observed model tree for hardware plan",
+				"model", detail.GetModel(), "machine", m.Name, "instance", matchingInst.GetKey(), "error", treeErr)
+		} else {
+			hwPlan.Tree = tree
+		}
+	}
+
+	if hwPlan.Tree == nil && hwPlan.GetEstimate().GetFits() && hasRefData && len(refData.DecodeGraph) > 0 {
+		treeCommit := modeledTreeCommit(refData, st, detail.GetModel())
+		tree, planHash, planErr := buildModeledHardwareTree(ctx, detail.GetModel(), refData, machineKind, treeCommit)
+		if planErr != nil {
+			log.V(2).Info("Could not compute modeled kernel plan tree",
+				"model", detail.GetModel(), "machine", m.Name, "error", planErr)
+		} else {
+			hwPlan.Tree = tree
+			if hwPlan.PlanHash == "" {
+				hwPlan.PlanHash = planHash
+			}
+		}
+	}
+
+	hwPlan.Source = classifyHardwarePlanSource(hwPlan.GetInstanceKey(), hwPlan.GetMeasured())
+	return hwPlan, nil
+}
+
+func evaluateHardwarePlanEstimate(
+	ctx context.Context,
+	detail *pb.ModelDetail,
+	m *machines.Machine,
+	machineKind string,
+	refData InstancePlanData,
+	hasRefData bool,
+	isCurrent bool,
+) (*pb.ModelHardwarePlan, error) {
 	var est *pb.HardwareEstimate
 	var pPlan planner.Plan
 	var denseBytes, expertBytes, activeBytes int64
 
-	log := klog.FromContext(ctx)
 	if hasRefData && refData.ManifestJSON != "" && refData.BindingJSON != "" {
 		artifact, parseErr := planner.ReadArtifact([]byte(refData.ManifestJSON), []byte(refData.BindingJSON))
 		if parseErr != nil {
-			log.V(2).Info("Could not read artifact inventory for hardware plan",
+			klog.FromContext(ctx).V(2).Info("Could not read artifact inventory for hardware plan",
 				"model", detail.GetModel(), "machine", m.Name, "error", parseErr)
 		} else {
 			denseBytes, expertBytes, activeBytes = planner.ArtifactWeightSummary(artifact)
@@ -253,7 +296,7 @@ func (s *Server) modelHardwarePlan(
 	est = proto.Clone(est).(*pb.HardwareEstimate)
 	est.IsCurrent = isCurrent
 
-	hwPlan := &pb.ModelHardwarePlan{
+	return &pb.ModelHardwarePlan{
 		Model:             detail.GetModel(),
 		Slug:              detail.GetSlug(),
 		Machine:           m.Name,
@@ -267,36 +310,7 @@ func (s *Server) modelHardwarePlan(
 		DenseBytes:        denseBytes,
 		ExpertBytes:       expertBytes,
 		ActiveDecodeBytes: activeBytes,
-	}
-
-	if matchingInst != nil {
-		hwPlan.InstanceKey = matchingInst.GetKey()
-		hwPlan.PlanHash = matchingInst.GetPlanHash()
-		tree, treeErr := s.InstanceModelTree(matchingInst.GetKey())
-		if treeErr != nil {
-			log.V(2).Info("Could not load observed model tree for hardware plan",
-				"model", detail.GetModel(), "machine", m.Name, "instance", matchingInst.GetKey(), "error", treeErr)
-		} else {
-			hwPlan.Tree = tree
-		}
-	}
-
-	if hwPlan.Tree == nil && est.GetFits() && hasRefData && len(refData.DecodeGraph) > 0 {
-		treeCommit := modeledTreeCommit(refData, st, detail.GetModel())
-		tree, planHash, planErr := buildModeledHardwareTree(ctx, detail.GetModel(), refData, machineKind, treeCommit)
-		if planErr != nil {
-			klog.FromContext(ctx).V(2).Info("Could not compute modeled kernel plan tree",
-				"model", detail.GetModel(), "machine", m.Name, "error", planErr)
-		} else {
-			hwPlan.Tree = tree
-			if hwPlan.PlanHash == "" {
-				hwPlan.PlanHash = planHash
-			}
-		}
-	}
-
-	hwPlan.Source = classifyHardwarePlanSource(hwPlan.GetInstanceKey(), hwPlan.GetMeasured())
-	return hwPlan, nil
+	}, nil
 }
 
 func (s *Server) referenceInstancePlanData(modelName string, instances []*pb.FleetInstance) (InstancePlanData, bool) {
@@ -327,7 +341,7 @@ func (s *Server) referenceInstancePlanData(modelName string, instances []*pb.Fle
 func matchingInstanceForMachine(machine string, instances []*pb.FleetInstance, estimates []*pb.HardwareEstimate) *pb.FleetInstance {
 	var best *pb.FleetInstance
 	for _, inst := range instances {
-		if !inst.GetHasPlan() && inst.GetPhase() != pb.InstancePhase_INSTANCE_PHASE_PASSED {
+		if inst.GetPhase() != pb.InstancePhase_INSTANCE_PHASE_PASSED {
 			continue
 		}
 		instMachine := inst.GetMachine()
@@ -347,11 +361,6 @@ func matchingInstanceForMachine(machine string, instances []*pb.FleetInstance, e
 func isBetterMatchingInstance(cand, best *pb.FleetInstance) bool {
 	if cand.GetHasPlan() != best.GetHasPlan() {
 		return cand.GetHasPlan()
-	}
-	candPassed := cand.GetPhase() == pb.InstancePhase_INSTANCE_PHASE_PASSED
-	bestPassed := best.GetPhase() == pb.InstancePhase_INSTANCE_PHASE_PASSED
-	if candPassed != bestPassed {
-		return candPassed
 	}
 	return cand.GetKey() < best.GetKey()
 }
@@ -377,11 +386,9 @@ func buildModeledHardwareTree(
 	machineKind string,
 	treeCommit string,
 ) (*planpb.ModelTree, string, error) {
-	manifestBytes := []byte(refData.ManifestJSON)
-	bindingBytes := []byte(refData.BindingJSON)
 	planFile, err := kernelplan.PlanArtifact(ctx, kernelplan.EmitOptions{
-		ManifestBytes: manifestBytes,
-		BindingBytes:  bindingBytes,
+		ManifestBytes: []byte(refData.ManifestJSON),
+		BindingBytes:  []byte(refData.BindingJSON),
 		DecodeGraph:   refData.DecodeGraph,
 		TreeCommit:    treeCommit,
 		MachineKind:   machineKind,
@@ -390,14 +397,7 @@ func buildModeledHardwareTree(
 	if err != nil {
 		return nil, "", fmt.Errorf("planning artifact for %s: %w", machineKind, err)
 	}
-	segments, err := kernelplan.ReadSegmentsFromBytes(refData.DecodeGraph, manifestBytes, bindingBytes)
-	if err != nil {
-		return nil, "", fmt.Errorf("reading decode graph segments: %w", err)
-	}
-	if err := kernelplan.JoinProgram(segments, kernelplan.PrimaryProgram(planFile)); err != nil {
-		return nil, "", fmt.Errorf("joining modeled plan to segments: %w", err)
-	}
-	tree := kernelplan.BuildModelTree(modelName, segments)
+	tree := kernelplan.BuildModelTree(modelName, kernelplan.PrimaryProgram(planFile).GetSegments())
 	if err := kernelplan.AttachPlan(tree, "", planFile, nil); err != nil {
 		return nil, "", fmt.Errorf("attaching modeled plan: %w", err)
 	}
@@ -525,8 +525,19 @@ func RenderModelHardwarePlanHTML(plan *pb.ModelHardwarePlan, detail *pb.ModelDet
 	return renderModelHardwarePlanHTML(plan, opts)
 }
 
+type hardwarePlanSourceDisplay struct {
+	// label is the prominent provenance badge text.
+	label string
+	// badgeClass is the CSS badge class for label.
+	badgeClass string
+	// short is the concise provenance card value.
+	short string
+	// detail explains the provenance of the displayed plan.
+	detail string
+}
+
 func renderModelHardwarePlanHTML(plan *pb.ModelHardwarePlan, opts modelPlanRenderOptions) ([]byte, error) {
-	sourceLabel, sourceClass, sourceShort, sourceDetail := describeHardwarePlanSource(plan)
+	src := describeHardwarePlanSource(plan)
 	view := modelPlanPageView{
 		Plan:             plan,
 		HomeHref:         opts.HomeHref,
@@ -535,10 +546,10 @@ func renderModelHardwarePlanHTML(plan *pb.ModelHardwarePlan, opts modelPlanRende
 		PlanJSONHref:     opts.PlanJSONHref,
 		Static:           opts.Static,
 		Switcher:         opts.Switcher,
-		SourceLabel:      sourceLabel,
-		SourceBadgeClass: sourceClass,
-		SourceShort:      sourceShort,
-		SourceDetail:     sourceDetail,
+		SourceLabel:      src.label,
+		SourceBadgeClass: src.badgeClass,
+		SourceShort:      src.short,
+		SourceDetail:     src.detail,
 		StrategySummary:  summarizeExecutionStrategy(plan),
 		TotalBytes:       plan.GetDenseBytes() + plan.GetExpertBytes(),
 		TimingRows:       buildHardwareTimingRows(plan.GetTimingParts()),
@@ -551,22 +562,38 @@ func renderModelHardwarePlanHTML(plan *pb.ModelHardwarePlan, opts modelPlanRende
 	return buf.Bytes(), nil
 }
 
-func describeHardwarePlanSource(plan *pb.ModelHardwarePlan) (label, badgeClass, short, detail string) {
+func describeHardwarePlanSource(plan *pb.ModelHardwarePlan) hardwarePlanSourceDisplay {
 	hasInstance := plan.GetInstanceKey() != ""
 	switch plan.GetSource() {
 	case pb.HardwarePlanSource_HARDWARE_PLAN_SOURCE_MEASURED:
 		if hasInstance {
-			return "Observed & Measured", "badge-green", "Observed + Benchmark",
-				fmt.Sprintf("Backed by executor %s and measured benchmark runs on %s", shortHash(plan.GetInstanceKey()), plan.GetMachine())
+			return hardwarePlanSourceDisplay{
+				label:      "Observed & Measured",
+				badgeClass: "badge-green",
+				short:      "Observed + Benchmark",
+				detail:     fmt.Sprintf("Backed by executor %s and measured benchmark runs on %s", shortHash(plan.GetInstanceKey()), plan.GetMachine()),
+			}
 		}
-		return "Measured (benchmark)", "badge-orange", "Benchmark Snapshot",
-			fmt.Sprintf("Matched to measured benchmark observations on %s", plan.GetMachine())
+		return hardwarePlanSourceDisplay{
+			label:      "Measured (benchmark)",
+			badgeClass: "badge-orange",
+			short:      "Benchmark Snapshot",
+			detail:     fmt.Sprintf("Matched to measured benchmark observations on %s", plan.GetMachine()),
+		}
 	case pb.HardwarePlanSource_HARDWARE_PLAN_SOURCE_OBSERVED:
-		return "Observed (live executor)", "badge-green", "Live Executor",
-			fmt.Sprintf("Backed by active executor %s on %s", shortHash(plan.GetInstanceKey()), plan.GetMachine())
+		return hardwarePlanSourceDisplay{
+			label:      "Observed (live executor)",
+			badgeClass: "badge-green",
+			short:      "Live Executor",
+			detail:     fmt.Sprintf("Backed by active executor %s on %s", shortHash(plan.GetInstanceKey()), plan.GetMachine()),
+		}
 	default:
-		return "Modeled (catalog)", "badge-blue", "Modeled",
-			fmt.Sprintf("Computed by the planner for catalog machine %s (no live executor)", plan.GetMachine())
+		return hardwarePlanSourceDisplay{
+			label:      "Modeled (catalog)",
+			badgeClass: "badge-blue",
+			short:      "Modeled",
+			detail:     fmt.Sprintf("Computed by the planner for catalog machine %s (no live executor)", plan.GetMachine()),
+		}
 	}
 }
 

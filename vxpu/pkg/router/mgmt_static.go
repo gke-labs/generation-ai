@@ -107,7 +107,7 @@ func (s *Server) ExportStaticSite(dir string, meta *pb.StaticSnapshotMetadata) e
 				detailCache[slug] = detail
 			}
 			hwPlan, err := s.modelHardwarePlan(ctx, st, detail, machine)
-			if stderrors.Is(err, errHardwarePlanModelNotFound) || stderrors.Is(err, errHardwarePlanMachineNotFound) || stderrors.Is(err, errHardwarePlanUnavailable) {
+			if stderrors.Is(err, errHardwarePlanMachineNotFound) || stderrors.Is(err, errHardwarePlanUnavailable) {
 				return nil, false, nil
 			}
 			return hwPlan, err == nil, err
@@ -483,8 +483,11 @@ func reconcileStaticHardwarePlan(
 	if hwPlan.InstanceKey == "" {
 		if inst := matchingInstanceForMachine(hwEst.GetMachine(), detail.GetInstances(), detail.GetEstimates()); inst != nil {
 			hwPlan.InstanceKey = inst.GetKey()
-			if hwPlan.PlanHash == "" {
+			if inst.GetPlanHash() != "" {
 				hwPlan.PlanHash = inst.GetPlanHash()
+			}
+			if instancePlans[hwPlan.InstanceKey] != nil {
+				hwPlan.Tree = proto.Clone(instancePlans[hwPlan.InstanceKey]).(*planpb.ModelTree)
 			}
 		}
 	}

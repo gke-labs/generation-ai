@@ -253,7 +253,7 @@ func (s *Server) ManagementHandler() http.Handler {
 	mux.HandleFunc("GET /{$}", s.handleMgmtIndex)
 	mux.HandleFunc("GET /models/{slug}", s.handleMgmtModelDetail)
 	mux.HandleFunc("GET /models/{slug}/plans/{machine}", s.handleMgmtModelHardwarePlan)
-	mux.HandleFunc("GET /models/{slug}/plans/{machine}/", s.handleMgmtModelHardwarePlan)
+	mux.HandleFunc("GET /models/{slug}/plans/{machine}/{$}", s.handleMgmtModelHardwarePlan)
 	mux.HandleFunc("GET /instances/{key}/plan", s.handleMgmtInstancePlan)
 	mux.HandleFunc("GET /instances/{key}/estimates", s.handleMgmtInstanceEstimates)
 	return mux

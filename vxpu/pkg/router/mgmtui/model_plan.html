@@ -346,7 +346,7 @@
       Target <code>{{if .Plan.MachineKind}}{{.Plan.MachineKind}}{{else}}{{.Plan.Machine}}{{end}}</code>
       {{if .Plan.Artifact}} &middot; artifact <code>{{.Plan.Artifact}}</code>{{end}}
       {{if .Plan.PlanHash}} &middot; plan <code>{{shortHash .Plan.PlanHash}}</code>{{end}}
-      {{if and .Plan.Tree .Plan.Tree.Goal}} &middot; goal <code>{{formatGoal .Plan.Tree.Goal}}</code>{{end}}
+      {{if and .Plan.Tree .Plan.Tree.HasPlan}} &middot; goal <code>{{formatGoal .Plan.Tree.Goal}}</code>{{end}}
       {{if .Plan.InstanceKey}} &middot; executor <code>{{shortHash .Plan.InstanceKey}}</code>{{end}}
     </div>
   </header>

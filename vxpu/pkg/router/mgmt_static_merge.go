@@ -334,6 +334,11 @@ func isPreferredMergedHardwarePlan(cand, existing *pb.ModelHardwarePlan) bool {
 	if candRank != existingRank {
 		return candRank > existingRank
 	}
+	candHasInst := cand.GetInstanceKey() != ""
+	existingHasInst := existing.GetInstanceKey() != ""
+	if candHasInst != existingHasInst {
+		return candHasInst
+	}
 	candTree := cand.GetTree() != nil
 	existingTree := existing.GetTree() != nil
 	if candTree != existingTree {

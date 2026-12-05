@@ -518,3 +518,108 @@ func TestMergeStaticSiteDirsPreservesAndPrefersObservedHardwarePlans(t *testing.
 
 	assertStaticSiteIntegrity(t, mergedDir, nil)
 }
+
+func TestMergeStaticSiteDirsReplacesModeledTreeWhenLegacySnapshotHasObservedInstance(t *testing.T) {
+	l4Dir := filepath.Join(t.TempDir(), "site-l4")
+	legacyH100Dir := filepath.Join(t.TempDir(), "site-h100-legacy")
+	mergedDir := filepath.Join(t.TempDir(), "merged")
+
+	// Export a full snapshot on L4 (contains modeled plans for every other machine, including a3-highgpu-8g).
+	exportModelSnapshotForMergeTest(
+		t, l4Dir,
+		"inst-l4",
+		"Qwen/Qwen3-30B-A3B-GPTQ-Int4",
+		"vxpu-qwen3-30b:bench",
+		"2026-12-05T01:00:00Z",
+		76.8,
+	)
+
+	// Export a second snapshot on H100 with a distinct observed body and plan hash,
+	// then remove its models/*/plans directory to simulate a snapshot exported before per-machine plans existed.
+	s, _ := newTestMgmtServer(t)
+	plan, decodeGraph, manifestJSON, bindingJSON := testMgmtPlan(t)
+	plan.PlanHash = "h100-legacy-observed-hash"
+	plan.Programs[0].Sites[0].Body = "h100_legacy_observed_body"
+	h100, err := machines.Lookup("a3-highgpu-8g")
+	if err != nil {
+		t.Fatalf("machines.Lookup(a3-highgpu-8g): %v", err)
+	}
+	s.executors["10.0.0.9:8080"] = executorInfo{
+		Endpoint: "10.0.0.9:8080",
+		Probe:    machines.ProbeOf(h100),
+		Machine:  h100,
+	}
+	s.registeredModels["Qwen/Qwen3-30B-A3B-GPTQ-Int4"] = modelRef{
+		Model:    "Qwen/Qwen3-30B-A3B-GPTQ-Int4",
+		Commit:   "cafebabe12345678",
+		Artifact: "vxpu-qwen3-30b:bench",
+	}
+	s.keyModel["inst-h100"] = s.registeredModels["Qwen/Qwen3-30B-A3B-GPTQ-Int4"]
+	s.reconciler.instances.Store("inst-h100", &instanceState{
+		desired: &InstanceDesired{
+			Key:        "inst-h100",
+			Model:      "Qwen/Qwen3-30B-A3B-GPTQ-Int4",
+			Generation: 1,
+			Request: &pb.LoadModelRequest{
+				ManifestJson: manifestJSON,
+				BindingJson:  bindingJSON,
+				DecodeGraph:  decodeGraph,
+			},
+		},
+		status: InstanceStatus{
+			Phase:              InstancePhasePassed,
+			ObservedGeneration: 1,
+			PlanHash:           plan.PlanHash,
+		},
+		endpoint: "10.0.0.9:8080",
+		plan:     plan,
+	})
+	if err := s.ExportStaticSite(legacyH100Dir, &pb.StaticSnapshotMetadata{
+		CapturedAtRfc3339: "2026-12-05T02:00:00Z",
+		Source:            "vxpu-bench",
+		Hardware:          "gpu:nvidia h100 80gb",
+	}); err != nil {
+		t.Fatalf("ExportStaticSite(legacyH100): %v", err)
+	}
+	slug := ModelSlug("Qwen/Qwen3-30B-A3B-GPTQ-Int4")
+	if err := os.RemoveAll(filepath.Join(legacyH100Dir, "models", slug, "plans")); err != nil {
+		t.Fatalf("RemoveAll legacy plans dir: %v", err)
+	}
+
+	if err := MergeStaticSiteDirs(mergedDir, l4Dir, legacyH100Dir); err != nil {
+		t.Fatalf("MergeStaticSiteDirs: %v", err)
+	}
+
+	h100Plan := readProtoJSONFile[pb.ModelHardwarePlan](t, filepath.Join(mergedDir, "models", slug, "plans", "a3-highgpu-8g", "plan.json"))
+	if h100Plan.GetSource() != pb.HardwarePlanSource_HARDWARE_PLAN_SOURCE_OBSERVED {
+		t.Errorf("merged H100 plan source = %v, want OBSERVED", h100Plan.GetSource())
+	}
+	if h100Plan.GetInstanceKey() != "inst-h100" {
+		t.Errorf("merged H100 InstanceKey = %q, want inst-h100", h100Plan.GetInstanceKey())
+	}
+	if h100Plan.GetPlanHash() != "h100-legacy-observed-hash" {
+		t.Errorf("merged H100 PlanHash = %q, want h100-legacy-observed-hash", h100Plan.GetPlanHash())
+	}
+	if gotBody := h100Plan.GetTree().GetSegments()[0].GetCallSites()[0].GetBody(); gotBody != "h100_legacy_observed_body" {
+		t.Errorf("merged H100 Tree body = %q, want h100_legacy_observed_body (must overwrite modeled tree)", gotBody)
+	}
+
+	// Verify same-source tie-breaking prefers a plan backed by an InstanceKey.
+	benchOnly := &pb.ModelHardwarePlan{
+		Source: pb.HardwarePlanSource_HARDWARE_PLAN_SOURCE_MEASURED,
+		Tree:   &planpb.ModelTree{Model: "m"},
+	}
+	backed := &pb.ModelHardwarePlan{
+		Source:      pb.HardwarePlanSource_HARDWARE_PLAN_SOURCE_MEASURED,
+		InstanceKey: "inst-h100",
+		Tree:        &planpb.ModelTree{Model: "m"},
+	}
+	if !isPreferredMergedHardwarePlan(backed, benchOnly) {
+		t.Errorf("expected same-source plan with InstanceKey to be preferred over unbacked plan")
+	}
+	if isPreferredMergedHardwarePlan(benchOnly, backed) {
+		t.Errorf("expected unbacked same-source plan not to replace plan with InstanceKey")
+	}
+
+	assertStaticSiteIntegrity(t, mergedDir, nil)
+}

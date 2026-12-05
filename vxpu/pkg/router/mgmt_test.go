@@ -1471,8 +1471,8 @@ func TestModelHardwarePlanLiveRoutes(t *testing.T) {
 		}
 	})
 
-	// 5. Error status codes: unknown model, unknown machine, registered-only model without metadata, POST method.
-	t.Run("error responses for invalid model, machine, and HTTP method", func(t *testing.T) {
+	// 5. Error status codes: unknown model, unknown machine, deeper subpath, registered-only model without metadata, POST method.
+	t.Run("error responses for invalid model, machine, subpath, and HTTP method", func(t *testing.T) {
 		for _, tc := range []struct {
 			method string
 			path   string
@@ -1480,6 +1480,7 @@ func TestModelHardwarePlanLiveRoutes(t *testing.T) {
 		}{
 			{http.MethodGet, "/models/does-not-exist/plans/g2-standard-8", http.StatusNotFound},
 			{http.MethodGet, "/models/org-model/plans/not-a-machine", http.StatusNotFound},
+			{http.MethodGet, "/models/org-model/plans/g2-standard-8/foo/bar", http.StatusNotFound},
 			{http.MethodGet, "/models/org-registered-only/plans/g2-standard-8", http.StatusNotFound},
 			{http.MethodPost, "/models/org-model/plans/g2-standard-8", http.StatusMethodNotAllowed},
 		} {
@@ -1488,6 +1489,146 @@ func TestModelHardwarePlanLiveRoutes(t *testing.T) {
 			if rec.Code != tc.want {
 				t.Errorf("%s %s status = %d, want %d", tc.method, tc.path, rec.Code, tc.want)
 			}
+		}
+	})
+
+	// 6. Refused instance with HasPlan=true must not be selected as an observed active executor,
+	// and must not beat a healthy PASSED executor without a plan on the same machine.
+	t.Run("refused instance with plan is ignored and does not beat passed executor", func(t *testing.T) {
+		a100, lookupErr := machines.Lookup("a2-highgpu-1g")
+		if lookupErr != nil {
+			t.Fatalf("machines.Lookup(a2-highgpu-1g): %v", lookupErr)
+		}
+		s.executors["10.0.0.2:8080"] = executorInfo{
+			Endpoint: "10.0.0.2:8080",
+			Probe:    machines.ProbeOf(a100),
+			Machine:  a100,
+		}
+		refusedPlan := proto.Clone(plan).(*planpb.PlanFile)
+		refusedPlan.PlanHash = "refused-plan-hash"
+		s.keyModel["inst-a100-refused"] = s.registeredModels["org/model"]
+		s.reconciler.instances.Store("inst-a100-refused", &instanceState{
+			desired: &InstanceDesired{
+				Key:        "inst-a100-refused",
+				Model:      "org/model",
+				Generation: 1,
+				Request: &pb.LoadModelRequest{
+					ManifestJson: manifestJSON,
+					BindingJson:  bindingJSON,
+					DecodeGraph:  decodeGraph,
+				},
+			},
+			status: InstanceStatus{
+				Phase:              InstancePhaseRefused,
+				ObservedGeneration: 1,
+				PlanHash:           refusedPlan.PlanHash,
+				LastError:          stderrors.New("golden token mismatch"),
+			},
+			endpoint: "10.0.0.2:8080",
+			plan:     refusedPlan,
+		})
+
+		req := httptest.NewRequest(http.MethodGet, "/models/org-model/plans/a2-highgpu-1g", nil)
+		req.Header.Set("Accept", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /models/org-model/plans/a2-highgpu-1g status = %d", rec.Code)
+		}
+		var got pb.ModelHardwarePlan
+		if err := protojson.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+			t.Fatalf("protojson.Unmarshal: %v", err)
+		}
+		if got.GetSource() != pb.HardwarePlanSource_HARDWARE_PLAN_SOURCE_MODELED {
+			t.Errorf("refused-only machine Source = %v, want MODELED", got.GetSource())
+		}
+		if got.GetInstanceKey() != "" {
+			t.Errorf("refused-only machine InstanceKey = %q, want empty", got.GetInstanceKey())
+		}
+		if got.GetEstimate().GetIsCurrent() {
+			t.Errorf("refused-only machine IsCurrent = true, want false")
+		}
+
+		// Adding a healthy PASSED instance without a plan on the same machine must pick it over the refused instance.
+		s.keyModel["inst-a100-passed"] = s.registeredModels["org/model"]
+		s.reconciler.instances.Store("inst-a100-passed", &instanceState{
+			desired: &InstanceDesired{
+				Key:        "inst-a100-passed",
+				Model:      "org/model",
+				Generation: 1,
+				Request: &pb.LoadModelRequest{
+					ManifestJson: manifestJSON,
+					BindingJson:  bindingJSON,
+				},
+			},
+			status: InstanceStatus{
+				Phase:              InstancePhasePassed,
+				ObservedGeneration: 1,
+			},
+			endpoint: "10.0.0.2:8080",
+		})
+
+		req2 := httptest.NewRequest(http.MethodGet, "/models/org-model/plans/a2-highgpu-1g", nil)
+		req2.Header.Set("Accept", "application/json")
+		rec2 := httptest.NewRecorder()
+		handler.ServeHTTP(rec2, req2)
+		if rec2.Code != http.StatusOK {
+			t.Fatalf("GET /models/org-model/plans/a2-highgpu-1g status = %d", rec2.Code)
+		}
+		var got2 pb.ModelHardwarePlan
+		if err := protojson.Unmarshal(rec2.Body.Bytes(), &got2); err != nil {
+			t.Fatalf("protojson.Unmarshal: %v", err)
+		}
+		if got2.GetInstanceKey() != "inst-a100-passed" {
+			t.Errorf("InstanceKey = %q, want inst-a100-passed", got2.GetInstanceKey())
+		}
+		if got2.GetSource() != pb.HardwarePlanSource_HARDWARE_PLAN_SOURCE_OBSERVED {
+			t.Errorf("Source = %v, want OBSERVED", got2.GetSource())
+		}
+	})
+
+	// 7. Observed plan with default PLAN_GOAL_PASS_THROUGH (enum value 0) still displays its goal in HTML.
+	t.Run("pass-through goal renders in model_plan.html subtitle", func(t *testing.T) {
+		ptPlan := proto.Clone(plan).(*planpb.PlanFile)
+		ptPlan.Goal = planpb.PlanGoal_PLAN_GOAL_PASS_THROUGH
+		ptPlan.PlanHash = "passthrough-hash"
+		g4, lookupErr := machines.Lookup("g4-standard-48")
+		if lookupErr != nil {
+			t.Fatalf("machines.Lookup(g4-standard-48): %v", lookupErr)
+		}
+		s.executors["10.0.0.3:8080"] = executorInfo{
+			Endpoint: "10.0.0.3:8080",
+			Probe:    machines.ProbeOf(g4),
+			Machine:  g4,
+		}
+		s.keyModel["inst-g4-pt"] = s.registeredModels["org/model"]
+		s.reconciler.instances.Store("inst-g4-pt", &instanceState{
+			desired: &InstanceDesired{
+				Key:        "inst-g4-pt",
+				Model:      "org/model",
+				Generation: 1,
+				Request: &pb.LoadModelRequest{
+					ManifestJson: manifestJSON,
+					BindingJson:  bindingJSON,
+					DecodeGraph:  decodeGraph,
+				},
+			},
+			status: InstanceStatus{
+				Phase:              InstancePhasePassed,
+				ObservedGeneration: 1,
+				PlanHash:           ptPlan.PlanHash,
+			},
+			endpoint: "10.0.0.3:8080",
+			plan:     ptPlan,
+		})
+
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/models/org-model/plans/g4-standard-48", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /models/org-model/plans/g4-standard-48 status = %d", rec.Code)
+		}
+		if !strings.Contains(rec.Body.String(), "goal <code>pass-through</code>") {
+			t.Errorf("pass-through plan HTML missing goal <code>pass-through</code>")
 		}
 	})
 }
