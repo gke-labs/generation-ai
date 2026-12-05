@@ -782,6 +782,11 @@ workloads (#1037). Each session owns a tensor table on its target device (CUDA
 or CPU) and reclaims device memory when handles are freed, when the session
 closes, or when an idle session expires.
 
+vXPU converges `TensorWorker` and compiled `Executor` graphs into one remote GPU
+virtual machine where interpreted ops and compiled `.pt2` functions share live
+device tensor handles. See [concepts/unification.md](concepts/unification.md)
+for the convergence design and incremental steps.
+
 **Machine discovery and verification (#663).** The coordinator queries the
 agent (`DescribeMachine`) to learn the machine's hardware facts and the
 executor's software version (`Probe.software_version`) before assigning work. In
