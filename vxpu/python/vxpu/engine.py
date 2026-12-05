@@ -35,12 +35,12 @@ follow-up turn prefills only the tokens beyond the cached prefix.
 """
 
 import collections
+from collections.abc import Callable, Mapping, Sequence
 import concurrent.futures
 import contextlib
 import hashlib
 import json
 import os
-import queue
 import re
 import statistics
 import threading
@@ -50,7 +50,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import torch
 
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 from . import kernels, ops, physplan, plan_pb2, segment_runner, segments, speculation, vxpu_pb2  # noqa: F401  (registers vxpu::* before a graph that calls them is loaded)
 from .localblobs import external_files_dir
@@ -243,48 +243,98 @@ def _has_tokenizer_files(repo):
     return any(os.path.exists(os.path.join(repo, f)) for f in TOKENIZER_FILES)
 
 
-def fetch_bound_tensors(bound, files, shared, device, cas_dir=None, stop_event=None,
-                        bytes_callback=None, copy_worker_hook=None):
-    """Fetch bound tensors with coalesced range reads and copy them to device.
+PREFETCH_MAX_ITEMS = 32
+PREFETCH_MAX_BYTES = 256 << 20
+PIN_MEMORY_MAX_BYTES = 64 << 20
 
-    On CUDA, uses a dedicated stream with pinned memory. Updates bytes_callback
-    per downloaded tensor and stops early if stop_event is set.
+
+def fetch_bound_tensors(
+    bound: Sequence[tuple[str, Mapping[str, Any]]],
+    files: Mapping[str, Mapping[str, Any]],
+    shared: dict[str, torch.Tensor],
+    device: str | torch.device,
+    cas_dir: str | None = None,
+    stop_event: threading.Event | None = None,
+    bytes_callback: Callable[[int], Any] | None = None,
+    copy_worker_hook: Callable[[tuple[str, torch.Tensor, int]], Any] | None = None,
+    max_queue_items: int = PREFETCH_MAX_ITEMS,
+    max_queue_bytes: int = PREFETCH_MAX_BYTES,
+    pin_memory_max_bytes: int = PIN_MEMORY_MAX_BYTES,
+) -> float:
+    """Fetches bound tensors with coalesced range reads and copies them to device.
+
+    Bounds host prefetching by both item count and in-flight bytes, while always
+    allowing one tensor in flight so a tensor larger than max_queue_bytes makes
+    progress. On CUDA, copies tensors up to pin_memory_max_bytes asynchronously
+    through pinned memory on a dedicated stream and copies larger tensors
+    directly via tensor.to(device) to avoid doubling host RAM. Updates
+    bytes_callback per downloaded tensor and stops early when stop_event is set.
     """
     if not bound:
         return 0.0
     t_start = time.time()
-    q = queue.Queue(maxsize=32)
+    queue_cond = threading.Condition()
+    pending: collections.deque[tuple[tuple[str, torch.Tensor, int], int] | None] = collections.deque()
+    in_flight_items = 0
+    in_flight_bytes = 0
     stream = torch.cuda.Stream(device=device) if str(device).startswith("cuda") else None
-    copy_error = []
+    copy_error: list[Exception] = []
 
-    def device_copy_worker():
+    def device_copy_worker() -> None:
+        nonlocal in_flight_items, in_flight_bytes
+        pinned_since_sync = 0
         ctx = torch.cuda.stream(stream) if stream else contextlib.nullcontext()
         with ctx:
             while True:
-                item = q.get()
-                if item is None:
-                    q.task_done()
+                with queue_cond:
+                    while not pending:
+                        queue_cond.wait()
+                    entry = pending.popleft()
+                if entry is None:
                     break
-                if stop_event is not None and stop_event.is_set():
-                    q.task_done()
-                    continue
-                if not copy_error:
-                    try:
-                        if copy_worker_hook:
-                            copy_worker_hook(item)
-                        fqn, tensor, downloaded = item
-                        if stream:
-                            tensor = tensor.pin_memory()
-                            shared[fqn] = tensor.to(device, non_blocking=True)
+                item, nbytes = entry
+                entry = None
+                tensor: torch.Tensor | None = None
+                pinned: torch.Tensor | None = None
+                try:
+                    if stop_event is not None and stop_event.is_set():
+                        continue
+                    if copy_error:
+                        continue
+                    if copy_worker_hook:
+                        copy_worker_hook(item)
+                    fqn, tensor, downloaded = item
+                    item = None
+                    if stream:
+                        if nbytes <= pin_memory_max_bytes:
+                            pinned = tensor.pin_memory()
+                            tensor = None
+                            shared[fqn] = pinned.to(device, non_blocking=True)
+                            pinned = None
+                            pinned_since_sync += nbytes
+                            if pinned_since_sync >= max_queue_bytes:
+                                stream.synchronize()
+                                pinned_since_sync = 0
                         else:
                             shared[fqn] = tensor.to(device)
+                            tensor = None
+                            stream.synchronize()
+                            pinned_since_sync = 0
+                    else:
+                        shared[fqn] = tensor.to(device)
                         tensor = None
-                        item = None
-                        if bytes_callback:
-                            bytes_callback(downloaded)
-                    except Exception as e:  # noqa: BLE001
-                        copy_error.append(e)
-                q.task_done()
+                    if bytes_callback:
+                        bytes_callback(downloaded)
+                except Exception as e:  # noqa: BLE001
+                    copy_error.append(e)
+                finally:
+                    pinned = None
+                    tensor = None
+                    item = None
+                    with queue_cond:
+                        in_flight_items -= 1
+                        in_flight_bytes -= nbytes
+                        queue_cond.notify_all()
         if stream and not copy_error:
             try:
                 stream.synchronize()
@@ -294,33 +344,58 @@ def fetch_bound_tensors(bound, files, shared, device, cas_dir=None, stop_event=N
     copy_thread = threading.Thread(target=device_copy_worker, daemon=True)
     copy_thread.start()
 
-    def put_item(item):
-        while True:
-            if stop_event is not None and stop_event.is_set():
-                return
-            if copy_error:
-                raise copy_error[0]
-            try:
-                q.put(item, timeout=0.1)
-                return
-            except queue.Full:
-                pass
+    def wait_for_capacity() -> bool:
+        with queue_cond:
+            while True:
+                if stop_event is not None and stop_event.is_set():
+                    return False
+                if copy_error:
+                    raise copy_error[0]
+                if in_flight_items == 0 or (
+                    in_flight_items < max_queue_items and in_flight_bytes < max_queue_bytes
+                ):
+                    return True
+                queue_cond.wait(timeout=0.1)
 
     refs = [ref for _, ref in bound]
+    tensor_iter = fetch_tensors(
+        refs,
+        files,
+        cas_dir=cas_dir,
+        stop_event=stop_event,
+    )
 
     try:
-        for idx, tensor, downloaded in fetch_tensors(
-            refs,
-            files,
-            cas_dir=cas_dir,
-            stop_event=stop_event,
-        ):
-            put_item((bound[idx][0], tensor, downloaded))
+        while True:
+            if not wait_for_capacity():
+                break
+            try:
+                idx, tensor, downloaded = next(tensor_iter)
+            except StopIteration:
+                break
+            if stop_event is not None and stop_event.is_set():
+                tensor = None
+                break
+            if copy_error:
+                tensor = None
+                raise copy_error[0]
+            nbytes = tensor.numel() * tensor.element_size()
+            entry_item = (bound[idx][0], tensor, downloaded)
+            tensor = None
+            with queue_cond:
+                pending.append((entry_item, nbytes))
+                in_flight_items += 1
+                in_flight_bytes += nbytes
+                queue_cond.notify_all()
+            entry_item = None
     except RuntimeError:
         if stop_event is None or not stop_event.is_set():
             raise
     finally:
-        q.put(None)
+        tensor_iter.close()
+        with queue_cond:
+            pending.append(None)
+            queue_cond.notify_all()
         copy_thread.join()
     if stop_event is not None and stop_event.is_set():
         return time.time() - t_start

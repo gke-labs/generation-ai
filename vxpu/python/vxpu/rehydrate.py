@@ -556,8 +556,7 @@ def fetch_tensors(
             yield idx, _decode_raw_tensor(_read_cas(cas_path, length), ref), 0
             continue
         if length > PART_BYTES:
-            tensor, n = fetch_tensor(ref, files, cas_dir, stop_event=stop_event)
-            yield idx, tensor, n
+            yield (idx, *fetch_tensor(ref, files, cas_dir, stop_event=stop_event))
             continue
         url = str(files[ref["file_sha256"]]["source"])
         offset = int(ref["offset"])
@@ -571,15 +570,26 @@ def fetch_tensors(
             span_buf = torch.empty(span_len, dtype=torch.uint8)
             _read_range(url, span_start, span_len, memoryview(span_buf.numpy()), stop_event=stop_event)
             single = len(parts) == 1 and parts[0][0] == span_start and parts[0][1] == span_end
+            if single:
+                start, end, idx = parts[0]
+                if cas_dir is not None:
+                    _write_cas(os.path.join(cas_dir, tensor_key(refs[idx])), memoryview(span_buf.numpy()))
+                # Pop from a 1-element list so the generator holds no reference across yield.
+                holder = [span_buf]
+                del span_buf
+                yield idx, _decode_raw_tensor(holder.pop(), refs[idx]), end - start
+                continue
             for start, end, idx in parts:
                 if stop_event is not None and stop_event.is_set():
                     raise RuntimeError("load stopped")
                 length = end - start
                 rel = start - span_start
-                buf = span_buf if single else span_buf[rel : rel + length].clone()
+                buf = span_buf[rel : rel + length].clone()
                 if cas_dir is not None:
                     _write_cas(os.path.join(cas_dir, tensor_key(refs[idx])), memoryview(buf.numpy()))
-                yield idx, _decode_raw_tensor(buf, refs[idx]), length
+                holder = [buf]
+                del buf
+                yield idx, _decode_raw_tensor(holder.pop(), refs[idx]), length
             del span_buf
 
 
