@@ -80,6 +80,19 @@ type Prediction struct {
 	Basis []string `json:"basis"`
 }
 
+// LayerExpertCost holds the modeled decode latency and execution placement for
+// one external routed expert layer.
+type LayerExpertCost struct {
+	// Ms is the modeled latency for this layer's routed experts in milliseconds.
+	Ms float64
+	// Device describes the hardware device executing this layer's routed experts.
+	Device string
+	// Remote reports whether this layer's experts execute on a remote executor.
+	Remote bool
+	// OnGPU reports whether this layer holds any routed experts in GPU memory.
+	OnGPU bool
+}
+
 // StepCostModel holds the resolved hardware bandwidths, execution devices, and
 // per-layer cost parameters used by Predict so nested EXPLAIN trees attribute
 // timings that roll up identically to Prediction.MsPerToken.
@@ -102,18 +115,8 @@ type StepCostModel struct {
 	EngramMs float64
 	// SegmentMs is the fixed launch overhead per dense segment when StepGraph is false.
 	SegmentMs float64
-	// LayerExpertMs maps each external expert layer index to its modeled latency in milliseconds.
-	LayerExpertMs map[int]float64
-	// LayerExpertActiveBytes maps each external expert layer index to its active bytes read per decode token.
-	LayerExpertActiveBytes map[int]int64
-	// LayerExpertTotalBytes maps each external expert layer index to its resident expert bytes.
-	LayerExpertTotalBytes map[int]int64
-	// LayerExpertDevice maps each external expert layer index to the device executing that layer's experts.
-	LayerExpertDevice map[int]string
-	// LayerExpertRemote reports whether a layer's experts execute on a remote executor.
-	LayerExpertRemote map[int]bool
-	// LayerExpertOnGPU reports whether a layer holds any routed experts in GPU memory.
-	LayerExpertOnGPU map[int]bool
+	// LayerExperts maps each external expert layer index to its modeled cost and placement.
+	LayerExperts map[int]LayerExpertCost
 }
 
 // Predict predicts a decode step of plan p for artifact a, its engine on
@@ -132,15 +135,10 @@ func PredictWithCostModel(a Artifact, p Plan, engine *pb.Probe, others map[strin
 	counts map[int]map[int]int64) (Prediction, StepCostModel) {
 	pr := Prediction{Parts: map[string]float64{}}
 	cm := StepCostModel{
-		CrossingMs:             crossingMs,
-		EngramMs:               engramMs,
-		SegmentMs:              segmentMs,
-		LayerExpertMs:          map[int]float64{},
-		LayerExpertActiveBytes: map[int]int64{},
-		LayerExpertTotalBytes:  map[int]int64{},
-		LayerExpertDevice:      map[int]string{},
-		LayerExpertRemote:      map[int]bool{},
-		LayerExpertOnGPU:       map[int]bool{},
+		CrossingMs:   crossingMs,
+		EngramMs:     engramMs,
+		SegmentMs:    segmentMs,
+		LayerExperts: map[int]LayerExpertCost{},
 	}
 	if engine == nil {
 		pr.Basis = append(pr.Basis, "not predicted: the engine did not describe its machine")
@@ -206,9 +204,6 @@ func PredictWithCostModel(a Artifact, p Plan, engine *pb.Probe, others map[strin
 	cm.CPUExpertBytesPerSec = cpuBW
 	for layer, l := range a.Experts {
 		perToken := int64(a.TopK) * l.BytesPerExpert
-		totalLayerBytes := int64(l.Experts) * l.BytesPerExpert
-		cm.LayerExpertActiveBytes[layer] = perToken
-		cm.LayerExpertTotalBytes[layer] = totalLayerBytes
 		if addr, ok := remote[layer]; ok {
 			om := machines.Match(others[addr])
 			if om == nil {
@@ -217,9 +212,11 @@ func PredictWithCostModel(a Artifact, p Plan, engine *pb.Probe, others map[strin
 			}
 			t := ms(perToken, cpuKernelBandwidth(om)) + remoteMs
 			pr.Parts["experts remote"] += t
-			cm.LayerExpertMs[layer] = t
-			cm.LayerExpertDevice[layer] = fmt.Sprintf("Remote CPU (%s)", om.Name)
-			cm.LayerExpertRemote[layer] = true
+			cm.LayerExperts[layer] = LayerExpertCost{
+				Ms:     t,
+				Device: fmt.Sprintf("Remote CPU (%s)", om.Name),
+				Remote: true,
+			}
 			continue
 		}
 		cpuShare, slowest, peer := 1.0, 0.0, false
@@ -229,6 +226,10 @@ func PredictWithCostModel(a Artifact, p Plan, engine *pb.Probe, others map[strin
 			peer = peer || gpuIdx > 0
 		}
 		t := max(ms(int64(cpuShare*float64(perToken)), cpuBW), slowest)
+		cost := LayerExpertCost{
+			Ms:     t,
+			Device: cpuLabel,
+		}
 		if len(held[layer]) > 0 {
 			t += gpuExpertsNodesMs
 			if graph {
@@ -237,16 +238,15 @@ func PredictWithCostModel(a Artifact, p Plan, engine *pb.Probe, others map[strin
 			if peer {
 				t += peerGPUMs
 			}
-			cm.LayerExpertOnGPU[layer] = true
+			cost.Ms = t
+			cost.OnGPU = true
 			if cpuShare <= 1e-9 {
-				cm.LayerExpertDevice[layer] = formatGPUDevice(m)
+				cost.Device = formatGPUDevice(m)
 			} else {
-				cm.LayerExpertDevice[layer] = fmt.Sprintf("GPU+CPU (%s + %s)", m.GPU.Name, cpuLabel)
+				cost.Device = fmt.Sprintf("GPU+CPU (%s + %s)", m.GPU.Name, formatCPUShort(m))
 			}
-		} else {
-			cm.LayerExpertDevice[layer] = cpuLabel
 		}
-		cm.LayerExpertMs[layer] = t
+		cm.LayerExperts[layer] = cost
 		pr.Parts["experts local"] += t
 	}
 	if len(a.Experts) > 0 {
@@ -275,17 +275,25 @@ func formatGPUDevice(m *machines.Machine) string {
 	return fmt.Sprintf("GPU (%s)", m.GPU.Name)
 }
 
-func formatCPUDevice(m *machines.Machine) string {
+func formatCPUShort(m *machines.Machine) string {
 	if m == nil {
 		return "CPU"
 	}
 	if m.CPU.Model != "" {
-		return fmt.Sprintf("CPU (%s)", m.CPU.Model)
+		return m.CPU.Model
 	}
 	if m.CPU.Threads > 0 {
-		return fmt.Sprintf("CPU (%d vCPU)", m.CPU.Threads)
+		return fmt.Sprintf("%d vCPU", m.CPU.Threads)
 	}
 	return "CPU"
+}
+
+func formatCPUDevice(m *machines.Machine) string {
+	short := formatCPUShort(m)
+	if short == "CPU" {
+		return "CPU"
+	}
+	return fmt.Sprintf("CPU (%s)", short)
 }
 
 // gemvBandwidth is what decode's dense GEMVs read at on m's GPU:
