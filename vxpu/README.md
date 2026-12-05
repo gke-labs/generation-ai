@@ -595,6 +595,33 @@ The CLI applies the router pod together with a ServiceAccount/Role that
 lets it create executor pods, and a `vxpu-router` Service for in-cluster
 clients.
 
+### Connecting with `VXPU_SERVER`
+
+Every `vxpu` subcommand that talks to `vxpu-router` (`ask`, `register`,
+`stats`, and `explain`) reads `VXPU_SERVER` so you do not need to run
+`kubectl port-forward` or pass `--router` on every invocation. An
+explicit `--router` flag takes precedence over `VXPU_SERVER`.
+
+```sh
+# Port-forward automatically to an existing vxpu-router in the current kubeconfig context.
+export VXPU_SERVER=k8s://
+
+# Target a specific namespace, Service or Pod, port, or kubeconfig context.
+export VXPU_SERVER=k8s://ml-prod/vxpu-router:50051?context=gke_proj_zone_cluster
+export VXPU_SERVER=k8s://svc/vxpu-router
+export VXPU_SERVER=k8s://pod/vxpu-router
+
+# Dial a router gRPC endpoint directly without Kubernetes credentials.
+export VXPU_SERVER=10.0.0.5:50051
+export VXPU_SERVER=grpc://10.0.0.5:50051
+```
+
+For `k8s://` targets, the CLI opens an in-process Kubernetes
+port-forward to the existing Service and tears the tunnel down when
+the command exits. If the Service does not exist, the CLI falls back
+to a Pod of the same name. It never creates or recreates the router
+pod.
+
 ## Verified behavior
 
 - Executor logits are bitwise-identical to `from_pretrained` for the

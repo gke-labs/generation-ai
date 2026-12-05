@@ -60,10 +60,23 @@ type k8sClient struct {
 // newK8sClient initializes a Kubernetes client following standard clientcmd loading
 // rules, which fall back to in-cluster credentials and namespace automatically.
 func newK8sClient() (*k8sClient, error) {
+	return newK8sClientForContext("")
+}
+
+// newK8sClientForContext initializes a Kubernetes client following standard
+// clientcmd loading rules and selects kubeContext when non-empty.
+func newK8sClientForContext(kubeContext string) (*k8sClient, error) {
 	loadingRules := clientcmd.NewDefaultClientConfigLoadingRules()
-	clientConfig := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(loadingRules, &clientcmd.ConfigOverrides{})
+	overrides := &clientcmd.ConfigOverrides{}
+	if kubeContext != "" {
+		overrides.CurrentContext = kubeContext
+	}
+	clientConfig := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(loadingRules, overrides)
 	config, err := clientConfig.ClientConfig()
 	if err != nil {
+		if kubeContext != "" {
+			return nil, fmt.Errorf("loading kubeconfig context %q: %w", kubeContext, err)
+		}
 		return nil, fmt.Errorf("loading kubeconfig: %w", err)
 	}
 	namespace, _, err := clientConfig.Namespace()
@@ -83,6 +96,15 @@ func newK8sClient() (*k8sClient, error) {
 
 // getK8sClient returns the process-wide Kubernetes client, initializing it on first use.
 var getK8sClient = sync.OnceValues(newK8sClient)
+
+// getK8sClientForContext returns a Kubernetes client for kubeContext, or the
+// process-wide default client when kubeContext is empty.
+var getK8sClientForContext = func(kubeContext string) (*k8sClient, error) {
+	if kubeContext == "" {
+		return getK8sClient()
+	}
+	return newK8sClientForContext(kubeContext)
+}
 
 // podSettings reads a running router's image, executor image, accelerator, and
 // modelstore configuration. It returns nil when the pod does not exist.
@@ -430,13 +452,9 @@ func portForwardService(ctx context.Context, namespace, service string, port int
 		// Prefer a Ready running pod, as kubectl does.
 		for i := range pods.Items {
 			p := &pods.Items[i]
-			if p.Status.Phase == corev1.PodRunning && p.DeletionTimestamp == nil {
-				for _, cond := range p.Status.Conditions {
-					if cond.Type == corev1.PodReady && cond.Status == corev1.ConditionTrue {
-						targetPod = p
-						return true, nil
-					}
-				}
+			if isPodReady(p) {
+				targetPod = p
+				return true, nil
 			}
 		}
 		// Fall back to any running pod.
@@ -456,29 +474,43 @@ func portForwardService(ctx context.Context, namespace, service string, port int
 		return "", nil, fmt.Errorf("no running pod found for service %s/%s", namespace, service)
 	}
 
-	var remotePort int
-	if targetPort.Type == intstr.Int && targetPort.IntVal != 0 {
-		remotePort = int(targetPort.IntVal)
-	} else if targetPort.Type == intstr.String && targetPort.StrVal != "" {
-		for _, container := range targetPod.Spec.Containers {
-			for _, cp := range container.Ports {
-				if cp.Name == targetPort.StrVal {
-					remotePort = int(cp.ContainerPort)
-					break
-				}
-			}
-			if remotePort != 0 {
-				break
-			}
-		}
-		if remotePort == 0 {
-			return "", nil, fmt.Errorf("port %s not found on pod %s", targetPort.StrVal, targetPod.Name)
-		}
-	} else {
-		remotePort = port
+	remotePort, err := resolveTargetPort(targetPod, port, targetPort)
+	if err != nil {
+		return "", nil, err
 	}
 
 	return portForwardPod(ctx, client, namespace, targetPod.Name, remotePort)
+}
+
+// isPodReady reports whether p is running, not terminating, and has PodReady=True.
+func isPodReady(p *corev1.Pod) bool {
+	if p.Status.Phase != corev1.PodRunning || p.DeletionTimestamp != nil {
+		return false
+	}
+	for _, cond := range p.Status.Conditions {
+		if cond.Type == corev1.PodReady && cond.Status == corev1.ConditionTrue {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveTargetPort maps a Kubernetes Service targetPort to the numeric container port on pod.
+func resolveTargetPort(pod *corev1.Pod, servicePort int, targetPort intstr.IntOrString) (int, error) {
+	if targetPort.Type == intstr.Int && targetPort.IntVal != 0 {
+		return int(targetPort.IntVal), nil
+	}
+	if targetPort.Type == intstr.String && targetPort.StrVal != "" {
+		for _, container := range pod.Spec.Containers {
+			for _, cp := range container.Ports {
+				if cp.Name == targetPort.StrVal {
+					return int(cp.ContainerPort), nil
+				}
+			}
+		}
+		return 0, fmt.Errorf("port %s not found on pod %s", targetPort.StrVal, pod.Name)
+	}
+	return servicePort, nil
 }
 
 // portForwardPod establishes a SPDY port-forward connection to the given pod on remotePort.

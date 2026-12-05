@@ -24,9 +24,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
-	"k8s.io/klog/v2"
 
 	planpb "github.com/gke-labs/generation-ai/vxpu/pkg/api/plan/v1alpha1"
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
@@ -36,40 +34,6 @@ import (
 // Models by name (#357): `vxpu register` makes a model servable by name
 // (the router imports its weights into modelstore and compiles it), and
 // `vxpu ask --model` opens a session on it by name.
-
-// connectRouter dials the router at addr, or ensures the router pod
-// exists (creating it with settings if needed) and port-forwards to it.
-// done closes the connection and the tunnel.
-func connectRouter(ctx context.Context, addr, pod string, settings routerSettings) (pb.EngineClient, func(), error) {
-	log := klog.FromContext(ctx)
-	stop := func() {}
-	if addr == "" {
-		// A running router is used as it is: its settings were decided
-		// by `vxpu up`; these only apply when the router has to be created.
-		if err := ensurePod(ctx, pod, settings, false); err != nil {
-			return nil, nil, fmt.Errorf("ensuring router pod: %w", err)
-		}
-		var err error
-		if addr, stop, err = portForward(ctx, pod); err != nil {
-			return nil, nil, fmt.Errorf("port-forward: %w", err)
-		}
-	}
-	conn, err := grpc.NewClient(addr,
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithDefaultCallOptions(
-			grpc.MaxCallSendMsgSize(maxMessageBytes),
-			grpc.MaxCallRecvMsgSize(maxMessageBytes)))
-	if err != nil {
-		stop()
-		return nil, nil, fmt.Errorf("dialing %s: %w", addr, err)
-	}
-	return pb.NewEngineClient(conn), func() {
-		if err := conn.Close(); err != nil {
-			log.Error(err, "closing router connection", "address", addr)
-		}
-		stop()
-	}, nil
-}
 
 // splitRevision splits REPO[@REVISION].
 func splitRevision(ref string) (string, string) {
@@ -81,8 +45,8 @@ func splitRevision(ref string) (string, string) {
 
 func cmdRegister(ctx context.Context, args []string) error {
 	flags := flag.NewFlagSet("register", flag.ContinueOnError)
-	pod := flags.String("pod", "vxpu-router", "router pod name")
-	routerAddr := flags.String("router", "", "vxpu-router address (e.g. localhost:50051); if set, skips the pod and port-forward")
+	pod := flags.String("pod", defaultRouterName, "router pod name")
+	routerAddr := flags.String("router", "", routerFlagUsage)
 	golden := flags.String("golden", "", "optional golden tokens file to verify against")
 	timeout := flags.Duration("timeout", 2*time.Hour, "how long to wait (importing weights and compiling can take a while)")
 	plan := map[string]string{}
@@ -198,8 +162,8 @@ func askByName(ctx context.Context, client pb.EngineClient, repo, revision, prom
 // `python -m vxpu.expert_stats`).
 func cmdStats(ctx context.Context, args []string) error {
 	flags := flag.NewFlagSet("stats", flag.ContinueOnError)
-	pod := flags.String("pod", "vxpu-router", "router pod name")
-	routerAddr := flags.String("router", "", "vxpu-router address (e.g. localhost:50051); if set, skips the pod and port-forward")
+	pod := flags.String("pod", defaultRouterName, "router pod name")
+	routerAddr := flags.String("router", "", routerFlagUsage)
 	records := flags.String("records", "", "also write the stored records to this file (JSON lines; the newest 64 MiB)")
 	timeout := flags.Duration("timeout", 5*time.Minute, "how long to wait for the summary")
 	if err := flags.Parse(args); err != nil {
@@ -233,8 +197,8 @@ func cmdStats(ctx context.Context, args []string) error {
 // load by name, and why (#394).
 func cmdExplain(ctx context.Context, args []string) error {
 	flags := flag.NewFlagSet("explain", flag.ContinueOnError)
-	pod := flags.String("pod", "vxpu-router", "router pod name")
-	routerAddr := flags.String("router", "", "vxpu-router address (e.g. localhost:50051); if set, skips the pod and port-forward")
+	pod := flags.String("pod", defaultRouterName, "router pod name")
+	routerAddr := flags.String("router", "", routerFlagUsage)
 	artifact := flags.String("artifact", "", "with --machines: an artifact directory (manifest.json, binding.json) to plan offline")
 	fleet := flags.String("machines", "", "plan offline on these machines, from the catalog: TYPE[:COUNT],... (e.g. g2-standard-48:2,c3d-standard-60:2)")
 	records := flags.String("records", "", "with --machines: request records (vxpu stats --records) whose expert selections place GPU experts")
