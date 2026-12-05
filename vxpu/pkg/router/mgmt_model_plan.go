@@ -66,6 +66,8 @@ type modelPlanRenderOptions struct {
 	PlanJSONHref string
 	// Static holds read-only snapshot metadata in static mode, or nil in live mode.
 	Static *pb.StaticSnapshotMetadata
+	// SiteNav holds optional outer project-site navigation links in wrapped static builds.
+	SiteNav *kernelplan.SiteNav
 	// Switcher holds clickable links to every catalog hardware profile for this model.
 	Switcher []hardwareSwitcherItem
 }
@@ -122,6 +124,8 @@ type modelPlanPageView struct {
 	PlanJSONHref string
 	// Static holds read-only snapshot metadata in static mode, or nil in live mode.
 	Static *pb.StaticSnapshotMetadata
+	// SiteNav holds optional outer project-site navigation links in wrapped static builds.
+	SiteNav *kernelplan.SiteNav
 	// Switcher lists all catalog machines for one-click comparison.
 	Switcher []hardwareSwitcherItem
 	// SourceLabel is the prominent provenance badge label.
@@ -545,6 +549,7 @@ func renderModelHardwarePlanHTML(plan *pb.ModelHardwarePlan, opts modelPlanRende
 		InstancePlanHref: opts.InstancePlanHref,
 		PlanJSONHref:     opts.PlanJSONHref,
 		Static:           opts.Static,
+		SiteNav:          opts.SiteNav,
 		Switcher:         opts.Switcher,
 		SourceLabel:      src.label,
 		SourceBadgeClass: src.badgeClass,

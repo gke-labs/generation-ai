@@ -303,9 +303,69 @@
     color: var(--muted);
     font-size: 12px;
   }
+  .site-nav {
+    margin: -24px -24px 20px -24px;
+    padding: 0 24px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+  }
+  .site-nav-inner {
+    max-width: 1280px;
+    margin: 0 auto;
+    min-height: 52px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+    padding: 8px 0;
+  }
+  .site-brand {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 8px;
+    text-decoration: none;
+    color: var(--text);
+  }
+  .site-brand:hover { text-decoration: none; }
+  .site-brand-mark { font-size: 16px; font-weight: 700; letter-spacing: -0.01em; }
+  .site-brand-sub { font-size: 12px; color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .site-nav-links {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin: 0;
+  }
+  .site-nav-links a {
+    color: var(--muted);
+    text-decoration: none;
+    font-size: 13px;
+    font-weight: 500;
+    padding: 6px 10px;
+    border-radius: 6px;
+  }
+  .site-nav-links a:hover { color: var(--text); background: rgba(255, 255, 255, 0.05); text-decoration: none; }
+  .site-nav-links a.active { color: var(--text); background: rgba(88, 166, 255, 0.16); }
 </style>
 </head>
 <body>
+{{if .SiteNav}}
+<div class="site-nav">
+  <div class="site-nav-inner">
+    <a class="site-brand" href="{{.SiteNav.HomeHref}}">
+      <span class="site-brand-mark">vXPU</span>
+      <span class="site-brand-sub">generation-ai</span>
+    </a>
+    <nav class="site-nav-links" aria-label="Site navigation">
+      <a href="{{.SiteNav.HomeHref}}">Home</a>
+      <a href="{{.SiteNav.BenchmarksHref}}" class="active" aria-current="page">Benchmarks</a>
+      <a href="{{.SiteNav.DocsHref}}">Docs</a>
+      {{if .SiteNav.RepoURL}}<a href="{{.SiteNav.RepoURL}}" rel="noopener noreferrer">GitHub &#8599;</a>{{end}}
+    </nav>
+  </div>
+</div>
+{{end}}
 <div class="container">
   {{if .Static}}
   <div class="static-banner">

@@ -67,6 +67,19 @@ var treeTemplate = template.Must(template.New("tree").Funcs(template.FuncMap{
 	},
 }).Parse(treeHTML))
 
+// SiteNav holds optional top-level navigation links rendered above the
+// management UI when mounted inside a larger static project website.
+type SiteNav struct {
+	// HomeHref is the relative link to the project landing page.
+	HomeHref string
+	// BenchmarksHref is the relative link to the benchmarks dashboard index.
+	BenchmarksHref string
+	// DocsHref is the relative link to the documentation index.
+	DocsHref string
+	// RepoURL is the external repository URL shown in the navigation bar.
+	RepoURL string
+}
+
 // TreeHTMLOptions customizes navigation links and optional read-only static
 // snapshot metadata when rendering a ModelTree page.
 type TreeHTMLOptions struct {
@@ -80,6 +93,8 @@ type TreeHTMLOptions struct {
 	JSONHref string
 	// Static holds read-only snapshot metadata when rendering a static site, or nil in live mode.
 	Static *pb.StaticSnapshotMetadata
+	// SiteNav holds optional outer project-site navigation links in wrapped static builds.
+	SiteNav *SiteNav
 }
 
 type treePageData struct {
