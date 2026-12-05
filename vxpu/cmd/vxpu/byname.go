@@ -16,24 +16,29 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"strings"
+	"text/tabwriter"
 	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protojson"
 
 	planpb "github.com/gke-labs/generation-ai/vxpu/pkg/api/plan/v1alpha1"
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/kernelplan"
 )
 
-// Models by name (#357): `vxpu register` makes a model servable by name
-// (the router imports its weights into modelstore and compiles it), and
-// `vxpu ask --model` opens a session on it by name.
+// Models by name (#357, #1083): `vxpu import` brings a model into modelstore
+// and compiles it for the router's executor image, `vxpu models` inspects
+// imported, compiled, and serving models, and `vxpu ask --model` opens a
+// session on a model by name.
 
 // splitRevision splits REPO[@REVISION].
 func splitRevision(ref string) (string, string) {
@@ -43,10 +48,25 @@ func splitRevision(ref string) (string, string) {
 	return ref, ""
 }
 
+func cmdImport(ctx context.Context, args []string) error {
+	return runImportCommand(ctx, "import", args, os.Stdout, os.Stderr)
+}
+
 func cmdRegister(ctx context.Context, args []string) error {
-	flags := flag.NewFlagSet("register", flag.ContinueOnError)
+	return runImportCommand(ctx, "register", args, os.Stdout, os.Stderr)
+}
+
+func runImportCommand(ctx context.Context, cmdName string, args []string, out, errOut io.Writer) error {
+	if cmdName == "register" {
+		if _, err := fmt.Fprintln(errOut, `warning: "vxpu register" is deprecated; use "vxpu import" instead`); err != nil {
+			return err
+		}
+	}
+	flags := flag.NewFlagSet(cmdName, flag.ContinueOnError)
+	flags.SetOutput(errOut)
 	pod := flags.String("pod", defaultRouterName, "router pod name")
 	routerAddr := flags.String("router", "", routerFlagUsage)
+	weightsOnly := flags.Bool("weights-only", false, "import model weights into modelstore without compiling a vXPU artifact")
 	golden := flags.String("golden", "", "optional golden tokens file to verify against")
 	timeout := flags.Duration("timeout", 2*time.Hour, "how long to wait (importing weights and compiling can take a while)")
 	plan := map[string]string{}
@@ -63,9 +83,11 @@ func cmdRegister(ctx context.Context, args []string) error {
 		return err
 	}
 	if flags.NArg() != 1 {
-		return fmt.Errorf("usage: vxpu register [flags] REPO[@REVISION]")
+		return fmt.Errorf("usage: vxpu %s [flags] REPO[@REVISION]", cmdName)
 	}
-	repo, revision := splitRevision(flags.Arg(0))
+	if *weightsOnly && (len(plan) > 0 || *golden != "") {
+		return errors.New("--weights-only cannot be combined with --plan or --golden")
+	}
 	var goldenDoc *planpb.GoldenFile
 	if *golden != "" {
 		gf, err := kernelplan.ReadGoldenFile(*golden)
@@ -74,29 +96,200 @@ func cmdRegister(ctx context.Context, args []string) error {
 		}
 		goldenDoc = gf
 	}
+	ctx, cancel := context.WithTimeout(ctx, *timeout)
+	defer cancel()
 	client, done, err := connectRouter(ctx, *routerAddr, *pod, envRouterSettings())
 	if err != nil {
 		return err
 	}
 	defer done()
-	ctx, cancel := context.WithTimeout(ctx, *timeout)
-	defer cancel()
-	fmt.Printf("registering %s (importing weights into modelstore, compiling if needed)...\n", flags.Arg(0))
+	return runImportModel(ctx, client, cmdName, flags.Arg(0), *weightsOnly, plan, goldenDoc, out)
+}
+
+func runImportModel(ctx context.Context, client pb.EngineClient, cmdName, ref string, weightsOnly bool, plan map[string]string, goldenDoc *planpb.GoldenFile, out io.Writer) error {
+	repo, revision := splitRevision(ref)
+	var writeErr error
+	switch {
+	case weightsOnly:
+		_, writeErr = fmt.Fprintf(out, "importing %s weights into modelstore...\n", ref)
+	case cmdName == "register":
+		_, writeErr = fmt.Fprintf(out, "registering %s (importing weights into modelstore, compiling if needed)...\n", ref)
+	default:
+		_, writeErr = fmt.Fprintf(out, "importing %s (importing weights into modelstore, compiling if needed)...\n", ref)
+	}
+	if writeErr != nil {
+		return writeErr
+	}
 	started := time.Now()
-	resp, err := client.RegisterModel(ctx, &pb.RegisterModelRequest{Model: repo, Revision: revision, Plan: plan, Golden: goldenDoc}, grpc.WaitForReady(true))
+	resp, err := client.RegisterModel(ctx, &pb.RegisterModelRequest{
+		Model:       repo,
+		Revision:    revision,
+		Plan:        plan,
+		Golden:      goldenDoc,
+		WeightsOnly: weightsOnly,
+	}, grpc.WaitForReady(true))
 	if err != nil {
 		return fmt.Errorf("RegisterModel: %w", err)
+	}
+	if weightsOnly {
+		if resp.Artifact != "" {
+			_, err = fmt.Fprintf(out, "imported %s@%s (commit %s): weights only, %s in modelstore, existing artifact %s (%.0fs)\n",
+				resp.Model, resp.Revision, resp.Commit, formatWeightSize(resp.WeightBytes), resp.Artifact, time.Since(started).Seconds())
+		} else {
+			_, err = fmt.Fprintf(out, "imported %s@%s (commit %s): weights only, %s in modelstore (%.0fs)\n",
+				resp.Model, resp.Revision, resp.Commit, formatWeightSize(resp.WeightBytes), time.Since(started).Seconds())
+		}
+		return err
 	}
 	how := "already compiled for this engine"
 	if resp.Compiled {
 		how = "compiled"
 	}
-	fmt.Printf("registered %s@%s (commit %s): %s, %.1f GB of weights, artifact %s (%.0fs)\n",
-		resp.Model, resp.Revision, resp.Commit, how, float64(resp.WeightBytes)/1e9, resp.Artifact, time.Since(started).Seconds())
+	past := "imported"
+	if cmdName == "register" {
+		past = "registered"
+	}
+	if _, err := fmt.Fprintf(out, "%s %s@%s (commit %s): %s, %.1f GB of weights, artifact %s (%.0fs)\n",
+		past, resp.Model, resp.Revision, resp.Commit, how, float64(resp.WeightBytes)/1e9, resp.Artifact, time.Since(started).Seconds()); err != nil {
+		return err
+	}
 	if len(plan) > 0 {
-		fmt.Printf("plan: %v (sent with every load of the model)\n", plan)
+		if _, err := fmt.Fprintf(out, "plan: %v (sent with every load of the model)\n", plan); err != nil {
+			return err
+		}
 	}
 	return nil
+}
+
+// cmdModels lists all models known to vxpu-router, combining modelstore catalog
+// entries with the router's loaded and serving executor state.
+func cmdModels(ctx context.Context, args []string) error {
+	return runModelsCommand(ctx, args, os.Stdout, os.Stderr)
+}
+
+func runModelsCommand(ctx context.Context, args []string, out, errOut io.Writer) error {
+	flags := flag.NewFlagSet("models", flag.ContinueOnError)
+	flags.SetOutput(errOut)
+	pod := flags.String("pod", defaultRouterName, "router pod name")
+	routerAddr := flags.String("router", "", routerFlagUsage)
+	asJSON := flags.Bool("json", false, "output models as JSON")
+	timeout := flags.Duration("timeout", time.Minute, "how long to wait for the router")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if flags.NArg() != 0 {
+		return errors.New("usage: vxpu models [flags]")
+	}
+	ctx, cancel := context.WithTimeout(ctx, *timeout)
+	defer cancel()
+	client, done, err := connectRouter(ctx, *routerAddr, *pod, envRouterSettings())
+	if err != nil {
+		return err
+	}
+	defer done()
+	resp, err := client.ListModels(ctx, &pb.ListModelsRequest{}, grpc.WaitForReady(true))
+	if err != nil {
+		return fmt.Errorf("ListModels: %w", err)
+	}
+	return writeModelsOutput(out, resp, *asJSON)
+}
+
+func writeModelsOutput(out io.Writer, resp *pb.ListModelsResponse, asJSON bool) error {
+	if asJSON {
+		opts := protojson.MarshalOptions{
+			Multiline:     true,
+			Indent:        "  ",
+			UseProtoNames: true,
+		}
+		data, err := opts.Marshal(resp)
+		if err != nil {
+			return fmt.Errorf("marshaling models JSON: %w", err)
+		}
+		_, err = fmt.Fprintln(out, string(data))
+		return err
+	}
+	if len(resp.GetModels()) == 0 {
+		_, err := fmt.Fprintln(out, `No models found. Run "vxpu import REPO" to import a model.`)
+		return err
+	}
+	w := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
+	if _, err := fmt.Fprintln(w, "MODEL\tREVISION\tCOMMIT\tWEIGHTS\tCOMPILED\tSTATUS"); err != nil {
+		return err
+	}
+	for _, m := range resp.GetModels() {
+		rev := m.GetRevision()
+		if rev == "" {
+			rev = "-"
+		}
+		compiled := "no"
+		if m.GetCompiled() {
+			compiled = "yes"
+		}
+		if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n",
+			m.GetModel(), rev, shortCommit(m.GetCommit()), formatModelWeights(m), compiled, formatModelStatus(m)); err != nil {
+			return err
+		}
+	}
+	return w.Flush()
+}
+
+func shortCommit(commit string) string {
+	if commit == "" {
+		return "-"
+	}
+	if len(commit) > 12 {
+		return commit[:12]
+	}
+	return commit
+}
+
+func formatWeightSize(b int64) string {
+	switch {
+	case b >= 1e9:
+		return fmt.Sprintf("%.1f GB", float64(b)/1e9)
+	case b >= 1e6:
+		return fmt.Sprintf("%.1f MB", float64(b)/1e6)
+	case b >= 1e3:
+		return fmt.Sprintf("%.1f KB", float64(b)/1e3)
+	default:
+		return fmt.Sprintf("%d B", b)
+	}
+}
+
+func formatModelWeights(m *pb.ModelInfo) string {
+	switch m.GetImportPhase() {
+	case "Importing":
+		return "importing"
+	case "Failed":
+		return "failed"
+	}
+	if !m.GetWeightsImported() {
+		return "-"
+	}
+	if m.GetWeightBytes() > 0 {
+		return formatWeightSize(m.GetWeightBytes())
+	}
+	return "ready"
+}
+
+func formatModelStatus(m *pb.ModelInfo) string {
+	switch m.GetPhase() {
+	case pb.InstancePhase_INSTANCE_PHASE_PASSED:
+		if m.GetServingExecutors() > 1 {
+			return fmt.Sprintf("serving (%d)", m.GetServingExecutors())
+		}
+		return "serving"
+	case pb.InstancePhase_INSTANCE_PHASE_LOADING:
+		return "loading"
+	case pb.InstancePhase_INSTANCE_PHASE_CHECKING:
+		return "checking"
+	case pb.InstancePhase_INSTANCE_PHASE_FAILED:
+		return "failed"
+	case pb.InstancePhase_INSTANCE_PHASE_REFUSED:
+		return "refused"
+	default:
+		return "idle"
+	}
 }
 
 // envRouterSettings are the router settings the environment gives, for a
