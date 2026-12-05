@@ -784,14 +784,15 @@ closes, or when an idle session expires.
 
 `vxpu-router` serves `TensorWorker` on its client gRPC listener alongside
 `Engine`. On `CreateSession`, the router selects either the configured local
-agent from `--agent` or a Kubernetes worker pod named `vxpu-executor-worker`
-sized by `PlanPlacement`. The router asks `vxpu-agent` to start the `worker`
-process, opens the session on the published worker endpoint, and records the
-session-to-worker mapping in a synchronized session map. For `PutTensor`,
-`GetTensor`, `RunOp`, `FreeTensors`, and `CloseSession`, the router forwards
-each RPC directly over a pooled mTLS gRPC connection with one attempt per call
-and returns worker errors without request-level retries. When `CloseSession`
-completes, the router removes the session from its map.
+agent from `--agent` or a Kubernetes worker pod named `vxpu-executor-worker`.
+The router asks `vxpu-agent` to start the `worker` process, opens the session
+on the published worker endpoint, and tracks which worker owns each active
+session. The router forwards `PutTensor`, `GetTensor`, `RunOp`, `FreeTensors`,
+and `CloseSession` directly over a pooled gRPC connection, using mTLS when
+configured. Each forwarded RPC makes one attempt and returns worker errors
+without request-level retries. When `CloseSession` completes, when a worker
+restarts on a new endpoint, or when `PutTensor` or `FreeTensors` reports
+`NotFound`, the router drops the stale session mapping.
 
 **Machine discovery and verification (#663).** The coordinator queries the
 agent (`DescribeMachine`) to learn the machine's hardware facts and the

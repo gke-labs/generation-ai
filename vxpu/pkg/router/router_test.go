@@ -344,7 +344,7 @@ func TestGetOrStartPod_FailsWithoutExecutorImage(t *testing.T) {
 }
 
 // TestPublicListenerServesNoExecutorMethods verifies that the router's public
-// listener serves exclusively the Engine service and rejects all Executor calls.
+// listener serves Engine and TensorWorker and rejects all Executor calls.
 func TestPublicListenerServesNoExecutorMethods(t *testing.T) {
 	ctx := t.Context()
 
@@ -355,6 +355,7 @@ func TestPublicListenerServesNoExecutorMethods(t *testing.T) {
 	}
 	routerSrv := grpc.NewServer()
 	pb.RegisterEngineServer(routerSrv, router)
+	pb.RegisterTensorWorkerServer(routerSrv, router)
 	go func() { _ = routerSrv.Serve(rlis) }()
 	defer routerSrv.Stop()
 

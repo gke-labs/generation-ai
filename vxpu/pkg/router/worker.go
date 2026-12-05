@@ -16,6 +16,8 @@ package router
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"time"
 
 	"google.golang.org/grpc"
@@ -38,9 +40,13 @@ const (
 	// so large tensor transfers pass through without extra framing.
 	workerMaxMsgSize = 256 * 1024 * 1024
 
-	// workerCreateTimeout bounds CreateSession calls that carry no deadline
-	// while waiting for a freshly started worker process to open its port.
-	workerCreateTimeout = 30 * time.Second
+	// defaultWorkerCreateTimeout bounds CreateSession calls that carry no
+	// deadline while waiting for a freshly started worker process to open its port.
+	defaultWorkerCreateTimeout = 30 * time.Second
+
+	// workerDiagnosticTimeout bounds the single GetProcess lookup made when
+	// CreateSession fails on the worker RPC.
+	workerDiagnosticTimeout = 5 * time.Second
 )
 
 // workerSession records the backend worker target for an active TensorWorker session.
@@ -50,6 +56,13 @@ type workerSession struct {
 
 	// agentHost is the agent host or host:port supervising the worker process.
 	agentHost string
+}
+
+func (s *Server) createWorkerTimeout() time.Duration {
+	if s.workerCreateTimeout > 0 {
+		return s.workerCreateTimeout
+	}
+	return defaultWorkerCreateTimeout
 }
 
 // workerConn returns a pooled gRPC connection to the TensorWorker at endpoint.
@@ -102,31 +115,129 @@ func withDefaultTimeout(ctx context.Context, timeout time.Duration) (context.Con
 	return context.WithTimeout(ctx, timeout)
 }
 
+// recordWorkerEndpoint updates the active worker endpoint for agentHost.
+// When the worker restarts on a new port, recordWorkerEndpoint closes and
+// removes the previous endpoint's pooled connection and drops stale sessions
+// bound to that endpoint.
+func (s *Server) recordWorkerEndpoint(ctx context.Context, agentHost, endpoint string) {
+	s.mu.Lock()
+	if s.workerEndpoints == nil {
+		s.workerEndpoints = make(map[string]string)
+	}
+	prev := s.workerEndpoints[agentHost]
+	if prev == endpoint {
+		s.mu.Unlock()
+		return
+	}
+	s.workerEndpoints[agentHost] = endpoint
+	var staleConn *grpc.ClientConn
+	if prev != "" {
+		staleConn = s.conns[prev]
+		delete(s.conns, prev)
+	}
+	s.mu.Unlock()
+
+	if prev == "" {
+		return
+	}
+	if staleConn != nil {
+		if err := staleConn.Close(); err != nil {
+			klog.FromContext(ctx).Error(err, "closing stale worker connection", "endpoint", prev, "agent", agentHost)
+		}
+	}
+	s.workerSessions.DeleteFunc(func(_ string, sess workerSession) bool {
+		return sess.agentHost == agentHost && sess.endpoint == prev
+	})
+}
+
+// dropWorkerEndpoint closes and removes a dead worker endpoint's pooled
+// connection and drops any sessions bound to it.
+func (s *Server) dropWorkerEndpoint(ctx context.Context, agentHost, endpoint string) {
+	s.mu.Lock()
+	if s.workerEndpoints[agentHost] == endpoint {
+		delete(s.workerEndpoints, agentHost)
+	}
+	staleConn := s.conns[endpoint]
+	delete(s.conns, endpoint)
+	s.mu.Unlock()
+
+	if staleConn != nil {
+		if err := staleConn.Close(); err != nil {
+			klog.FromContext(ctx).Error(err, "closing dead worker connection", "endpoint", endpoint, "agent", agentHost)
+		}
+	}
+	s.workerSessions.DeleteFunc(func(_ string, sess workerSession) bool {
+		return sess.agentHost == agentHost && sess.endpoint == endpoint
+	})
+}
+
 // startWorker asks the agent at host to start the TensorWorker process and
 // returns its published endpoint.
 func (s *Server) startWorker(ctx context.Context, host string) (string, error) {
+	var (
+		endpoint string
+		err      error
+	)
 	if s.hasLocalAgent() {
-		return s.startAgentProcess(ctx, host, workerProcessName)
+		endpoint, err = s.startAgentProcess(ctx, host, workerProcessName)
+	} else {
+		callCtx, cancel := withDefaultTimeout(ctx, s.createWorkerTimeout())
+		defer cancel()
+		endpoint, err = s.startAgentProcess(callCtx, host, workerProcessName, grpc.WaitForReady(true))
 	}
-	callCtx, cancel := withDefaultTimeout(ctx, workerCreateTimeout)
+	if err != nil {
+		return "", err
+	}
+	s.recordWorkerEndpoint(ctx, host, endpoint)
+	return endpoint, nil
+}
+
+// diagnoseWorkerCreateError queries the agent's process table once after a
+// failed CreateSession RPC to surface crash exit status and output when the
+// worker process is no longer running.
+func (s *Server) diagnoseWorkerCreateError(ctx context.Context, agentHost, endpoint string, origErr error) error {
+	if ctx.Err() != nil {
+		return origErr
+	}
+	conn, err := s.agentConn(agentHost)
+	if err != nil {
+		return origErr
+	}
+	diagCtx, cancel := context.WithTimeout(ctx, workerDiagnosticTimeout)
 	defer cancel()
-	return s.startAgentProcess(callCtx, host, workerProcessName, grpc.WaitForReady(true))
+	resp, err := pb.NewAgentClient(conn).GetProcess(diagCtx, &pb.GetProcessRequest{Id: workerProcessName})
+	if err != nil {
+		return origErr
+	}
+	st := resp.GetStatus()
+	if st == nil || st.GetState() == "" || st.GetState() == "running" {
+		return origErr
+	}
+	s.dropWorkerEndpoint(ctx, agentHost, endpoint)
+	return status.Errorf(codes.Unavailable, "worker %s", formatWorkerExit(st))
+}
+
+func formatWorkerExit(st *pb.ProcessStatus) string {
+	if out := strings.TrimSpace(st.GetOutput()); out != "" {
+		return fmt.Sprintf("%s: %s", st.GetState(), out)
+	}
+	return st.GetState()
 }
 
 // workerClientForSession resolves the pooled TensorWorkerClient for sessionID.
-func (s *Server) workerClientForSession(sessionID string) (pb.TensorWorkerClient, workerSession, error) {
+func (s *Server) workerClientForSession(sessionID string) (pb.TensorWorkerClient, error) {
 	if sessionID == "" {
-		return nil, workerSession{}, status.Error(codes.InvalidArgument, "session_id is required")
+		return nil, status.Error(codes.InvalidArgument, "session_id is required")
 	}
 	sess, ok := s.workerSessions.Get(sessionID)
 	if !ok {
-		return nil, workerSession{}, status.Errorf(codes.NotFound, "session %q not found", sessionID)
+		return nil, status.Errorf(codes.NotFound, "session %q not found", sessionID)
 	}
 	conn, err := s.workerConn(sess.endpoint)
 	if err != nil {
-		return nil, workerSession{}, err
+		return nil, err
 	}
-	return pb.NewTensorWorkerClient(conn), sess, nil
+	return pb.NewTensorWorkerClient(conn), nil
 }
 
 // CreateSession places a TensorWorker session on a GPU agent, starts the
@@ -156,11 +267,11 @@ func (s *Server) CreateSession(ctx context.Context, req *pb.CreateSessionRequest
 		return nil, err
 	}
 
-	callCtx, cancel := withDefaultTimeout(ctx, workerCreateTimeout)
+	callCtx, cancel := withDefaultTimeout(ctx, s.createWorkerTimeout())
 	defer cancel()
 	resp, err := pb.NewTensorWorkerClient(conn).CreateSession(callCtx, req, grpc.WaitForReady(true))
 	if err != nil {
-		return nil, err
+		return nil, s.diagnoseWorkerCreateError(ctx, agentHost, endpoint, err)
 	}
 	sessionID := resp.GetSessionId()
 	if sessionID == "" {
@@ -205,16 +316,23 @@ func (s *Server) CloseSession(ctx context.Context, req *pb.CloseSessionRequest) 
 
 // PutTensor forwards a tensor upload directly to the session's backend worker.
 func (s *Server) PutTensor(ctx context.Context, req *pb.PutTensorRequest) (*pb.PutTensorResponse, error) {
-	client, _, err := s.workerClientForSession(req.GetSessionId())
+	client, err := s.workerClientForSession(req.GetSessionId())
 	if err != nil {
 		return nil, err
 	}
-	return client.PutTensor(ctx, req)
+	resp, err := client.PutTensor(ctx, req)
+	if err != nil {
+		if status.Code(err) == codes.NotFound {
+			s.workerSessions.Delete(req.GetSessionId())
+		}
+		return nil, err
+	}
+	return resp, nil
 }
 
 // GetTensor forwards a tensor download directly to the session's backend worker.
 func (s *Server) GetTensor(ctx context.Context, req *pb.GetTensorRequest) (*pb.GetTensorResponse, error) {
-	client, _, err := s.workerClientForSession(req.GetSessionId())
+	client, err := s.workerClientForSession(req.GetSessionId())
 	if err != nil {
 		return nil, err
 	}
@@ -223,7 +341,7 @@ func (s *Server) GetTensor(ctx context.Context, req *pb.GetTensorRequest) (*pb.G
 
 // RunOp forwards an operator invocation directly to the session's backend worker.
 func (s *Server) RunOp(ctx context.Context, req *pb.RunOpRequest) (*pb.RunOpResponse, error) {
-	client, _, err := s.workerClientForSession(req.GetSessionId())
+	client, err := s.workerClientForSession(req.GetSessionId())
 	if err != nil {
 		return nil, err
 	}
@@ -232,9 +350,16 @@ func (s *Server) RunOp(ctx context.Context, req *pb.RunOpRequest) (*pb.RunOpResp
 
 // FreeTensors forwards tensor handle release directly to the session's backend worker.
 func (s *Server) FreeTensors(ctx context.Context, req *pb.FreeTensorsRequest) (*pb.FreeTensorsResponse, error) {
-	client, _, err := s.workerClientForSession(req.GetSessionId())
+	client, err := s.workerClientForSession(req.GetSessionId())
 	if err != nil {
 		return nil, err
 	}
-	return client.FreeTensors(ctx, req)
+	resp, err := client.FreeTensors(ctx, req)
+	if err != nil {
+		if status.Code(err) == codes.NotFound {
+			s.workerSessions.Delete(req.GetSessionId())
+		}
+		return nil, err
+	}
+	return resp, nil
 }

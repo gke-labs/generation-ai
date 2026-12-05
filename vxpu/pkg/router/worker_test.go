@@ -547,6 +547,334 @@ func TestTensorWorker_K8sPodPlacement(t *testing.T) {
 	}
 }
 
+type workerTestAgent struct {
+	pb.UnimplementedAgentServer
+
+	mu         sync.Mutex
+	endpoint   string
+	procStatus *pb.ProcessStatus
+	startCalls int
+	getCalls   int
+}
+
+func (a *workerTestAgent) setEndpoint(ep string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.endpoint = ep
+}
+
+func (a *workerTestAgent) setStatus(st *pb.ProcessStatus) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.procStatus = st
+}
+
+func (a *workerTestAgent) getProcessCalls() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.getCalls
+}
+
+func (a *workerTestAgent) StartProcess(_ context.Context, req *pb.StartProcessRequest) (*pb.StartProcessResponse, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.startCalls++
+	return &pb.StartProcessResponse{
+		Status: &pb.ProcessStatus{
+			Id:       req.GetId(),
+			Process:  req.GetProcess(),
+			State:    "running",
+			Endpoint: a.endpoint,
+		},
+	}, nil
+}
+
+func (a *workerTestAgent) GetProcess(_ context.Context, req *pb.GetProcessRequest) (*pb.GetProcessResponse, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.getCalls++
+	if a.procStatus != nil {
+		return &pb.GetProcessResponse{Status: a.procStatus}, nil
+	}
+	return &pb.GetProcessResponse{
+		Status: &pb.ProcessStatus{
+			Id:       req.GetId(),
+			Process:  req.GetId(),
+			State:    "running",
+			Endpoint: a.endpoint,
+		},
+	}, nil
+}
+
+func startWorkerTestAgent(t *testing.T, srv *workerTestAgent) string {
+	t.Helper()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	grpcSrv := grpc.NewServer()
+	pb.RegisterAgentServer(grpcSrv, srv)
+	go func() { _ = grpcSrv.Serve(lis) }()
+	t.Cleanup(func() {
+		grpcSrv.Stop()
+		_ = lis.Close()
+	})
+	return lis.Addr().String()
+}
+
+func TestTensorWorker_K8sPodPlacement_ConcurrentCreateSession(t *testing.T) {
+	ctx := t.Context()
+	worker := newFakeTensorWorker()
+	workerAddr := startFakeWorkerServer(t, worker)
+
+	clientset := fake.NewSimpleClientset()
+	var (
+		mu          sync.Mutex
+		getCount    int
+		createCount int
+	)
+	bothReadyToCreate := make(chan struct{})
+
+	clientset.PrependReactor("get", "pods", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+		mu.Lock()
+		getCount++
+		if getCount == 4 {
+			close(bothReadyToCreate)
+		}
+		mu.Unlock()
+		return false, nil, nil
+	})
+	clientset.PrependReactor("create", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		<-bothReadyToCreate
+		mu.Lock()
+		createCount++
+		mu.Unlock()
+		pod := action.(k8stesting.CreateAction).GetObject().(*corev1.Pod)
+		pod.Status = corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.244.2.55"}
+		return false, nil, nil
+	})
+
+	agentSrv := &workerTestAgent{endpoint: workerAddr}
+	routerSrv := NewServer(clientset, "test-ns", "test-image", "nvidia-l4")
+	routerSrv.agentDialer = fakeAgentDialer(t, agentSrv)
+	client := startRouterGRPC(t, routerSrv)
+
+	type result struct {
+		resp *pb.CreateSessionResponse
+		err  error
+	}
+	results := make(chan result, 2)
+	for range 2 {
+		go func() {
+			resp, err := client.CreateSession(ctx, &pb.CreateSessionRequest{Device: "cuda"})
+			results <- result{resp: resp, err: err}
+		}()
+	}
+
+	sids := make(map[string]bool)
+	for range 2 {
+		r := <-results
+		if r.err != nil {
+			t.Fatalf("concurrent CreateSession failed: %v", r.err)
+		}
+		sids[r.resp.GetSessionId()] = true
+	}
+	if len(sids) != 2 {
+		t.Fatalf("expected 2 distinct session IDs, got %v", sids)
+	}
+	mu.Lock()
+	gotCreates := createCount
+	mu.Unlock()
+	if gotCreates != 2 {
+		t.Fatalf("expected both callers to race into Pods.Create (got %d creates)", gotCreates)
+	}
+}
+
+func TestTensorWorker_WorkerRestartCleanup(t *testing.T) {
+	ctx := t.Context()
+	worker1 := newFakeTensorWorker()
+	addr1 := startFakeWorkerServer(t, worker1)
+	worker2 := newFakeTensorWorker()
+	worker2.nextSessID = 100
+	addr2 := startFakeWorkerServer(t, worker2)
+
+	agentSrv := &workerTestAgent{endpoint: addr1}
+	agentAddr := startWorkerTestAgent(t, agentSrv)
+
+	routerSrv := NewServer(nil, "", "", "")
+	routerSrv.UseLocalAgent(agentAddr)
+	client := startRouterGRPC(t, routerSrv)
+
+	sess1, err := client.CreateSession(ctx, &pb.CreateSessionRequest{})
+	if err != nil {
+		t.Fatalf("CreateSession(1): %v", err)
+	}
+	if _, ok := routerSrv.workerSessions.Get(sess1.GetSessionId()); !ok {
+		t.Fatalf("expected session %q to be tracked", sess1.GetSessionId())
+	}
+
+	// Simulate worker restarting on a newly allocated port.
+	agentSrv.setEndpoint(addr2)
+	sess2, err := client.CreateSession(ctx, &pb.CreateSessionRequest{})
+	if err != nil {
+		t.Fatalf("CreateSession(2): %v", err)
+	}
+
+	routerSrv.mu.RLock()
+	_, hasOldConn := routerSrv.conns[addr1]
+	_, hasNewConn := routerSrv.conns[addr2]
+	routerSrv.mu.RUnlock()
+	if hasOldConn {
+		t.Errorf("stale connection for old endpoint %s was not removed from s.conns", addr1)
+	}
+	if !hasNewConn {
+		t.Errorf("expected pooled connection for new endpoint %s", addr2)
+	}
+	if _, ok := routerSrv.workerSessions.Get(sess1.GetSessionId()); ok {
+		t.Errorf("stale session %q from old endpoint %s was not pruned", sess1.GetSessionId(), addr1)
+	}
+	if _, ok := routerSrv.workerSessions.Get(sess2.GetSessionId()); !ok {
+		t.Errorf("active session %q on new endpoint %s should remain tracked", sess2.GetSessionId(), addr2)
+	}
+	if _, err := client.PutTensor(ctx, &pb.PutTensorRequest{SessionId: sess1.GetSessionId()}); status.Code(err) != codes.NotFound {
+		t.Errorf("PutTensor on pruned session code = %v, want NotFound", status.Code(err))
+	}
+}
+
+func TestTensorWorker_CreateSessionCrashDiagnostics(t *testing.T) {
+	ctx := t.Context()
+
+	// Allocate and immediately close a TCP port so dialing it never succeeds.
+	deadLis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadAddr := deadLis.Addr().String()
+	_ = deadLis.Close()
+
+	agentSrv := &workerTestAgent{
+		endpoint: deadAddr,
+		procStatus: &pb.ProcessStatus{
+			Id:       "worker",
+			Process:  "worker",
+			State:    "exited with code 1",
+			ExitCode: 1,
+			Output:   "RuntimeError: CUDA initialization failed",
+		},
+	}
+	agentAddr := startWorkerTestAgent(t, agentSrv)
+
+	routerSrv := NewServer(nil, "", "", "")
+	routerSrv.workerCreateTimeout = 100 * time.Millisecond
+	routerSrv.UseLocalAgent(agentAddr)
+	client := startRouterGRPC(t, routerSrv)
+
+	_, err = client.CreateSession(ctx, &pb.CreateSessionRequest{Device: "cuda"})
+	if status.Code(err) != codes.Unavailable {
+		t.Fatalf("CreateSession error code = %v, want Unavailable (err=%v)", status.Code(err), err)
+	}
+	if !strings.Contains(err.Error(), "exited with code 1") || !strings.Contains(err.Error(), "CUDA initialization failed") {
+		t.Fatalf("CreateSession error = %q, want worker exit state and output", err.Error())
+	}
+	if got := agentSrv.getProcessCalls(); got != 1 {
+		t.Fatalf("GetProcess calls = %d, want 1", got)
+	}
+
+	routerSrv.mu.RLock()
+	_, hasDeadConn := routerSrv.conns[deadAddr]
+	routerSrv.mu.RUnlock()
+	if hasDeadConn {
+		t.Errorf("dead worker connection %s should have been dropped from s.conns", deadAddr)
+	}
+
+	// When the worker is still running and rejects CreateSession (for example InvalidArgument),
+	// preserve the worker's error verbatim.
+	liveWorker := newFakeTensorWorker()
+	liveAddr := startFakeWorkerServer(t, liveWorker)
+	liveWorker.setNextError("CreateSession", status.Error(codes.InvalidArgument, "unsupported device"))
+	agentSrv.setEndpoint(liveAddr)
+	agentSrv.setStatus(&pb.ProcessStatus{Id: "worker", Process: "worker", State: "running", Endpoint: liveAddr})
+
+	_, err = client.CreateSession(ctx, &pb.CreateSessionRequest{Device: "tpu"})
+	if status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), "unsupported device") {
+		t.Fatalf("CreateSession running-worker error = %v, want InvalidArgument(unsupported device)", err)
+	}
+}
+
+func TestTensorWorker_PruneExpiredSessionOnNotFound(t *testing.T) {
+	ctx := t.Context()
+	worker := newFakeTensorWorker()
+	workerAddr := startFakeWorkerServer(t, worker)
+
+	agentSrv := &workerTestAgent{endpoint: workerAddr}
+	agentAddr := startWorkerTestAgent(t, agentSrv)
+
+	routerSrv := NewServer(nil, "", "", "")
+	routerSrv.UseLocalAgent(agentAddr)
+	client := startRouterGRPC(t, routerSrv)
+
+	// 1. Live session: GetTensor/RunOp NotFound for a missing handle must NOT prune the session.
+	liveSess, err := client.CreateSession(ctx, &pb.CreateSessionRequest{})
+	if err != nil {
+		t.Fatalf("CreateSession(live): %v", err)
+	}
+	if _, err := client.GetTensor(ctx, &pb.GetTensorRequest{SessionId: liveSess.GetSessionId(), Handle: 999}); status.Code(err) != codes.NotFound {
+		t.Fatalf("GetTensor(missing handle) code = %v, want NotFound", status.Code(err))
+	}
+	if _, ok := routerSrv.workerSessions.Get(liveSess.GetSessionId()); !ok {
+		t.Fatalf("GetTensor NotFound for missing handle must not prune live session %q", liveSess.GetSessionId())
+	}
+	if _, err := client.RunOp(ctx, &pb.RunOpRequest{
+		SessionId: liveSess.GetSessionId(),
+		Op:        "aten.add.Tensor",
+		Args: []*pb.OpArg{
+			{Kind: &pb.OpArg_TensorHandle{TensorHandle: 998}},
+			{Kind: &pb.OpArg_TensorHandle{TensorHandle: 999}},
+		},
+	}); status.Code(err) != codes.NotFound {
+		t.Fatalf("RunOp(missing handle) code = %v, want NotFound", status.Code(err))
+	}
+	if _, ok := routerSrv.workerSessions.Get(liveSess.GetSessionId()); !ok {
+		t.Fatalf("RunOp NotFound for missing handle must not prune live session %q", liveSess.GetSessionId())
+	}
+
+	// 2. Expired session on PutTensor NotFound is pruned from workerSessions.
+	putSess, err := client.CreateSession(ctx, &pb.CreateSessionRequest{})
+	if err != nil {
+		t.Fatalf("CreateSession(put): %v", err)
+	}
+	worker.mu.Lock()
+	delete(worker.sessions, putSess.GetSessionId())
+	worker.mu.Unlock()
+
+	if _, err := client.PutTensor(ctx, &pb.PutTensorRequest{
+		SessionId: putSess.GetSessionId(), Shape: []int64{1}, Dtype: "float32", Data: encodeFloat32Slice([]float32{1}),
+	}); status.Code(err) != codes.NotFound {
+		t.Fatalf("PutTensor(expired) code = %v, want NotFound", status.Code(err))
+	}
+	if _, ok := routerSrv.workerSessions.Get(putSess.GetSessionId()); ok {
+		t.Errorf("PutTensor NotFound did not prune expired session %q", putSess.GetSessionId())
+	}
+
+	// 3. Expired session on FreeTensors NotFound is pruned from workerSessions.
+	freeSess, err := client.CreateSession(ctx, &pb.CreateSessionRequest{})
+	if err != nil {
+		t.Fatalf("CreateSession(free): %v", err)
+	}
+	worker.mu.Lock()
+	delete(worker.sessions, freeSess.GetSessionId())
+	worker.mu.Unlock()
+
+	if _, err := client.FreeTensors(ctx, &pb.FreeTensorsRequest{
+		SessionId: freeSess.GetSessionId(), Handles: []uint64{1},
+	}); status.Code(err) != codes.NotFound {
+		t.Fatalf("FreeTensors(expired) code = %v, want NotFound", status.Code(err))
+	}
+	if _, ok := routerSrv.workerSessions.Get(freeSess.GetSessionId()); ok {
+		t.Errorf("FreeTensors NotFound did not prune expired session %q", freeSess.GetSessionId())
+	}
+}
+
 func findRouterTestGitRoot() string {
 	dir, err := os.Getwd()
 	if err != nil {

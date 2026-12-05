@@ -132,6 +132,11 @@ type Server struct {
 	compileUnschedulable time.Duration
 	// reconciler drives model loading through reconciliation.
 	reconciler *ModelReconciler
+	// workerEndpoints maps each agent host to its currently active TensorWorker endpoint.
+	workerEndpoints map[string]string
+	// workerCreateTimeout bounds CreateSession calls that lack a caller deadline;
+	// zero defaults to defaultWorkerCreateTimeout.
+	workerCreateTimeout time.Duration
 	// workerSessions maps each active TensorWorker session ID to its backend worker target.
 	workerSessions collections.ConcurrentHashMap[string, workerSession]
 }
@@ -182,6 +187,8 @@ func NewServer(clientset kubernetes.Interface, namespace, imageName, accelerator
 		compileResources:     defaultCompileResources(),
 		compilePoll:          5 * time.Second,
 		compileUnschedulable: 5 * time.Minute,
+		workerEndpoints:      make(map[string]string),
+		workerCreateTimeout:  defaultWorkerCreateTimeout,
 	}
 	s.reconciler = NewModelReconciler(s)
 	s.reconciler.Start(context.Background())
@@ -881,7 +888,7 @@ func (s *Server) getOrStartPod(ctx context.Context, modelID string, want *Placem
 		}
 
 		_, err = s.clientset.CoreV1().Pods(s.namespace).Create(ctx, newPod, metav1.CreateOptions{})
-		if err != nil {
+		if err != nil && !errors.IsAlreadyExists(err) {
 			return "", fmt.Errorf("failed to create pod: %w", err)
 		}
 	}
