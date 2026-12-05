@@ -43,6 +43,7 @@ artifact without loading its weights.
 
 import argparse
 import collections
+import contextlib
 import contextvars
 import dataclasses
 import json
@@ -52,7 +53,7 @@ from pathlib import Path
 import platform
 import tempfile
 import threading
-from typing import Any, Callable, Literal, Mapping, Sequence, TypeVar, overload
+from typing import Any, Callable, Iterator, Literal, Mapping, Sequence, TypeVar, overload
 
 from google.protobuf import descriptor as _descriptor
 from google.protobuf import json_format
@@ -155,6 +156,20 @@ def env_text(
     if raw is None or raw == "":
         return default, "default"
     return raw, src
+
+
+@contextlib.contextmanager
+def override_env(name: str, value: str) -> Iterator[None]:
+    """Temporarily sets an environment variable and restores its prior state on exit."""
+    prev = os.environ.get(name)
+    os.environ[name] = value
+    try:
+        yield
+    finally:
+        if prev is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = prev
 
 
 def require_model_source() -> bool:

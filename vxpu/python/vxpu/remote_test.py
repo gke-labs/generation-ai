@@ -22,6 +22,7 @@ from collections.abc import Callable
 from concurrent import futures
 import gc
 import os
+import tempfile
 from typing import TYPE_CHECKING, Any
 import unittest
 from unittest import mock
@@ -153,6 +154,9 @@ class TestRemoteFrontend(unittest.TestCase):
                 self.assertEqual(torch.cuda.device_count(), 1)
                 self.assertEqual(torch.cuda.current_device(), 0)
                 self.assertIn("vXPU Remote", torch.cuda.get_device_name(0))
+                props: Any = getattr(torch.cuda, "get_device_properties")(0)
+                self.assertEqual(props.major, 0)
+                self.assertEqual(torch.cuda.get_device_capability(0), (0, 0))
                 torch.cuda.set_device(0)
                 torch.cuda.synchronize()
                 tmp = torch.zeros((2, 2), device="cuda")
@@ -399,6 +403,73 @@ class TestRemoteFrontend(unittest.TestCase):
                 rem_logits: torch.Tensor = rem_model(ids.to("cuda")).logits
             self.assertIsInstance(rem_logits, remote.RemoteTensor)
             torch.testing.assert_close(rem_logits.cpu(), ref_logits, atol=1e-5, rtol=1e-5)
+
+    def test_huggingface_torchao_quantize_and_save(self) -> None:
+        try:
+            from torchao.quantization import Int8Tensor, Int8WeightOnlyConfig  # pyright: ignore[reportMissingTypeStubs]
+            from transformers import AutoModelForCausalLM, Qwen2Config, Qwen2ForCausalLM, TorchAoConfig
+        except ImportError:
+            self.skipTest("requires transformers and torchao")
+
+        cfg = Qwen2Config(
+            vocab_size=64,
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=1,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+        )
+        base: Any = Qwen2ForCausalLM(cfg)
+        base = base.to(torch.bfloat16).eval()
+        auto_cls: Any = AutoModelForCausalLM
+        ids = torch.tensor([[1, 5, 9, 13]], dtype=torch.long)
+        prev_hub_kernels = os.environ.get("USE_HUB_KERNELS")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src_dir = os.path.join(tmpdir, "src")
+            out_dir = os.path.join(tmpdir, "quantized")
+            base.save_pretrained(src_dir)
+
+            qcfg: Any = TorchAoConfig(Int8WeightOnlyConfig())
+            ref_model: Any = auto_cls.from_pretrained(
+                src_dir, dtype=torch.bfloat16, quantization_config=qcfg, device_map="cpu"
+            ).eval()
+            with torch.no_grad():
+                ref_logits: torch.Tensor = ref_model(ids).logits
+                ref_gen: torch.Tensor = ref_model.generate(ids, max_new_tokens=6, do_sample=False)
+
+            with remote.enable(router=self.addr, device="cpu"):
+                self.assertEqual(os.environ.get("USE_HUB_KERNELS"), "0")
+                self.assertIsInstance(torch.cuda.device(0), torch.cuda.device)
+                from_meta = torch.empty_like(torch.empty((2, 3), dtype=torch.float32, device="meta"), device="cuda")
+                self.assertIsInstance(from_meta, remote.RemoteTensor)
+
+                rem_model: Any = auto_cls.from_pretrained(
+                    src_dir, dtype=torch.bfloat16, quantization_config=qcfg, device_map="cuda"
+                ).eval()
+                q_weight: Any = rem_model.model.layers[0].self_attn.q_proj.weight
+                self.assertIsInstance(q_weight, Int8Tensor)
+                self.assertIsInstance(q_weight.qdata, remote.RemoteTensor)
+                self.assertIsInstance(q_weight.scale, remote.RemoteTensor)
+                with torch.no_grad():
+                    rem_logits: torch.Tensor = rem_model(ids.to("cuda")).logits.cpu()
+                    rem_gen: torch.Tensor = rem_model.generate(
+                        ids.to("cuda"), max_new_tokens=6, do_sample=False
+                    ).cpu()
+                torch.testing.assert_close(rem_logits, ref_logits, atol=1e-4, rtol=1e-4)
+                self.assertTrue(torch.equal(rem_gen, ref_gen))
+
+                rem_model.cpu()
+                rem_model.save_pretrained(out_dir)
+
+            self.assertEqual(os.environ.get("USE_HUB_KERNELS"), prev_hub_kernels)
+            self.assertTrue(os.path.exists(os.path.join(out_dir, "model.safetensors")))
+            reloaded: Any = auto_cls.from_pretrained(
+                out_dir, dtype=torch.bfloat16, device_map="cpu"
+            ).eval()
+            with torch.no_grad():
+                rel_gen: torch.Tensor = reloaded.generate(ids, max_new_tokens=6, do_sample=False)
+            self.assertTrue(torch.equal(rel_gen, ref_gen))
 
 
 def _apply_requires_cuda(cls: type[unittest.TestCase]) -> type[unittest.TestCase]:

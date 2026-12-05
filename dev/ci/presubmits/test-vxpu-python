@@ -136,6 +136,20 @@ if ! grep -F -q -e "--- PASS: TestTensorWorker_RemoteFrontendParity" /tmp/router
 fi
 rm -f /tmp/router_remote_frontend_test.out
 
+# Run acceptance test exercising TorchAoConfig quantization through vxpu-router and vxpu-agent.
+# In this job a skip or failure is fatal.
+if ! (cd "${REPO_ROOT}/vxpu" && go test -v -count=1 -run TestTensorWorker_TorchAoQuantizationParity ./pkg/router) > /tmp/router_torchao_quant_test.out 2>&1; then
+  cat /tmp/router_torchao_quant_test.out
+  echo "Error: TestTensorWorker_TorchAoQuantizationParity did not pass" >&2
+  exit 1
+fi
+cat /tmp/router_torchao_quant_test.out
+if ! grep -F -q -e "--- PASS: TestTensorWorker_TorchAoQuantizationParity" /tmp/router_torchao_quant_test.out; then
+  echo "Error: TestTensorWorker_TorchAoQuantizationParity skipped or did not pass" >&2
+  exit 1
+fi
+rm -f /tmp/router_torchao_quant_test.out
+
 # Run acceptance test for CompilerClient through real agent and service to built package and failure.
 # In this job a skip or failure is fatal.
 if ! (cd "${REPO_ROOT}/vxpu" && go test -v -count=1 -run TestCompilerClient ./pkg/kernelplan) > /tmp/compiler_client_test.out 2>&1; then
