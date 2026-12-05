@@ -222,11 +222,49 @@ func exportStaticSite(dir string, st *pb.RouterStatus, meta *pb.StaticSnapshotMe
 	return WriteStaticSite(dir, snap)
 }
 
+// StaticSiteOptions configures optional outer project-site navigation when
+// mounting the static management UI under a subdirectory such as dashboard/.
+type StaticSiteOptions struct {
+	// SiteRootPrefix is the relative path prefix from the dashboard root
+	// directory to the enclosing project site root (for example "../"). When
+	// empty, no outer site navigation bar is rendered.
+	SiteRootPrefix string
+	// DocsPath is the path from the project site root to the documentation index
+	// (defaults to "docs/index.html" when SiteRootPrefix is non-empty).
+	DocsPath string
+	// RepoURL is the external repository URL shown in the site navigation bar.
+	RepoURL string
+}
+
+func (o StaticSiteOptions) siteNavForDepth(depth int) *kernelplan.SiteNav {
+	if o.SiteRootPrefix == "" {
+		return nil
+	}
+	up := strings.Repeat("../", depth)
+	rootPrefix := up + o.SiteRootPrefix
+	docsPath := o.DocsPath
+	if docsPath == "" {
+		docsPath = "docs/" + staticIndexFile
+	}
+	return &kernelplan.SiteNav{
+		HomeHref:       rootPrefix + staticIndexFile,
+		BenchmarksHref: up + staticIndexFile,
+		DocsHref:       rootPrefix + docsPath,
+		RepoURL:        o.RepoURL,
+	}
+}
+
 // WriteStaticSite writes a complete read-only static management UI directory
 // from snap using the same Go HTML templates and protojson serializers as the
 // live router management handler. Any stale subdirectories under models/ and
 // instances/ are cleared before writing.
 func WriteStaticSite(dir string, snap *StaticSiteSnapshot) error {
+	return WriteStaticSiteWithOptions(dir, snap, StaticSiteOptions{})
+}
+
+// WriteStaticSiteWithOptions writes a complete read-only static management UI
+// directory from snap with optional outer project-site navigation chrome.
+func WriteStaticSiteWithOptions(dir string, snap *StaticSiteSnapshot, opts StaticSiteOptions) error {
 	if snap == nil {
 		return stderrors.New("static site snapshot must not be nil")
 	}
@@ -252,14 +290,14 @@ func WriteStaticSite(dir string, snap *StaticSiteSnapshot) error {
 	usedDirs := make(map[string]string, len(statusCopy.GetInstances()))
 	indexRows := make([]mgmtIndexInstance, 0, len(statusCopy.GetInstances()))
 	for _, inst := range statusCopy.GetInstances() {
-		row, err := writeStaticInstance(dir, inst, snap, meta, slugByModel, usedDirs)
+		row, err := writeStaticInstance(dir, inst, snap, meta, slugByModel, usedDirs, opts)
 		if err != nil {
 			return err
 		}
 		indexRows = append(indexRows, row)
 	}
 
-	detailsByModel, err := writeStaticModels(dir, statusCopy, snap, meta, slugByModel)
+	detailsByModel, err := writeStaticModels(dir, statusCopy, snap, meta, slugByModel, opts)
 	if err != nil {
 		return err
 	}
@@ -289,6 +327,7 @@ func WriteStaticSite(dir string, snap *StaticSiteSnapshot) error {
 		Benchmarks:       indexBenchmarks,
 		StatusJSONHref:   staticStatusJSONFile,
 		SnapshotJSONHref: staticSnapshotJSONFile,
+		SiteNav:          opts.siteNavForDepth(0),
 	})
 	if err != nil {
 		return fmt.Errorf("rendering static index HTML: %w", err)
@@ -332,6 +371,7 @@ func writeStaticModels(
 	snap *StaticSiteSnapshot,
 	meta *pb.StaticSnapshotMetadata,
 	slugByModel map[string]string,
+	siteOpts StaticSiteOptions,
 ) (map[string]*pb.ModelDetail, error) {
 	modelNames := make([]string, 0, len(slugByModel))
 	for name := range slugByModel {
@@ -363,6 +403,7 @@ func writeStaticModels(
 			HomeHref:      "../../" + staticIndexFile,
 			ModelJSONHref: staticModelJSONFile,
 			Static:        meta,
+			SiteNav:       siteOpts.siteNavForDepth(2),
 			InstanceHref: func(key, page string) (string, string) {
 				instDirName := StaticInstanceDir(key)
 				prefix := "../../" + staticInstancesDir + "/" + instDirName + "/"
@@ -384,7 +425,7 @@ func writeStaticModels(
 			return nil, fmt.Errorf("writing static model page for %q: %w", modelName, err)
 		}
 		if len(detail.GetEstimates()) > 0 {
-			if err := writeStaticModelHardwarePlans(modelDir, slug, detail, snap, meta); err != nil {
+			if err := writeStaticModelHardwarePlans(modelDir, slug, detail, snap, meta, siteOpts); err != nil {
 				return nil, err
 			}
 		}
@@ -398,6 +439,7 @@ func writeStaticModelHardwarePlans(
 	detail *pb.ModelDetail,
 	snap *StaticSiteSnapshot,
 	meta *pb.StaticSnapshotMetadata,
+	siteOpts StaticSiteOptions,
 ) error {
 	modelPlans := snap.HardwarePlans[detail.GetModel()]
 	usedMachineDirs := make(map[string]string, len(detail.GetEstimates()))
@@ -422,6 +464,7 @@ func writeStaticModelHardwarePlans(
 			ModelHref:    "../../" + staticIndexFile,
 			PlanJSONHref: staticPlanJSONFile,
 			Static:       meta,
+			SiteNav:      siteOpts.siteNavForDepth(4),
 			Switcher: buildHardwareSwitcher(detail, machine, func(other string) string {
 				return "../" + StaticInstanceDir(other) + "/" + staticIndexFile
 			}),
@@ -616,6 +659,7 @@ func writeStaticInstance(
 	meta *pb.StaticSnapshotMetadata,
 	slugByModel map[string]string,
 	usedDirs map[string]string,
+	siteOpts StaticSiteOptions,
 ) (mgmtIndexInstance, error) {
 	key := inst.GetKey()
 	instDirName := StaticInstanceDir(key)
@@ -640,17 +684,18 @@ func writeStaticInstance(
 		subpageModelHref = "../../" + staticModelsDir + "/" + slug + "/" + staticIndexFile
 	}
 	relPrefix := staticInstancesDir + "/" + instDirName + "/"
+	siteNav := siteOpts.siteNavForDepth(2)
 	if tree != nil {
 		row.PlanHref = relPrefix + staticPlanHTMLFile
 		row.PlanJSONHref = relPrefix + staticPlanJSONFile
-		if err := writeStaticInstancePlan(instDir, key, tree, est != nil, subpageModelHref, meta); err != nil {
+		if err := writeStaticInstancePlan(instDir, key, tree, est != nil, subpageModelHref, meta, siteNav); err != nil {
 			return mgmtIndexInstance{}, err
 		}
 	}
 	if est != nil {
 		row.EstimatesHref = relPrefix + staticEstimatesHTMLFile
 		row.EstimatesJSONHref = relPrefix + staticEstimatesJSONFile
-		if err := writeStaticInstanceEstimates(instDir, key, est, tree != nil, subpageModelHref, meta); err != nil {
+		if err := writeStaticInstanceEstimates(instDir, key, est, tree != nil, subpageModelHref, meta, siteNav); err != nil {
 			return mgmtIndexInstance{}, err
 		}
 	}
@@ -676,12 +721,13 @@ func buildStaticInstanceRow(inst *pb.FleetInstance, meta *pb.StaticSnapshotMetad
 	return row
 }
 
-func writeStaticInstancePlan(instDir, key string, tree *planpb.ModelTree, hasEstimates bool, modelHref string, meta *pb.StaticSnapshotMetadata) error {
+func writeStaticInstancePlan(instDir, key string, tree *planpb.ModelTree, hasEstimates bool, modelHref string, meta *pb.StaticSnapshotMetadata, siteNav *kernelplan.SiteNav) error {
 	opts := kernelplan.TreeHTMLOptions{
 		FleetHref: "../../" + staticIndexFile,
 		ModelHref: modelHref,
 		JSONHref:  staticPlanJSONFile,
 		Static:    meta,
+		SiteNav:   siteNav,
 	}
 	if hasEstimates {
 		opts.EstimatesHref = staticEstimatesHTMLFile
@@ -696,12 +742,13 @@ func writeStaticInstancePlan(instDir, key string, tree *planpb.ModelTree, hasEst
 	return nil
 }
 
-func writeStaticInstanceEstimates(instDir, key string, est *pb.InstanceEstimates, hasPlan bool, modelHref string, meta *pb.StaticSnapshotMetadata) error {
+func writeStaticInstanceEstimates(instDir, key string, est *pb.InstanceEstimates, hasPlan bool, modelHref string, meta *pb.StaticSnapshotMetadata, siteNav *kernelplan.SiteNav) error {
 	opts := estimatesRenderOptions{
 		FleetHref:         "../../" + staticIndexFile,
 		ModelHref:         modelHref,
 		EstimatesJSONHref: staticEstimatesJSONFile,
 		Static:            meta,
+		SiteNav:           siteNav,
 	}
 	if hasPlan {
 		opts.PlanHref = staticPlanHTMLFile

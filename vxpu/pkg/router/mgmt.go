@@ -158,6 +158,8 @@ type mgmtIndexView struct {
 	StatusJSONHref string
 	// SnapshotJSONHref is the relative static link to snapshot.json in static export mode.
 	SnapshotJSONHref string
+	// SiteNav holds optional outer project-site navigation links in wrapped static builds.
+	SiteNav *kernelplan.SiteNav
 }
 
 func renderMgmtIndexHTML(view mgmtIndexView) ([]byte, error) {

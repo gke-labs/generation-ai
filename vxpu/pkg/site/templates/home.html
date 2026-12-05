@@ -1,0 +1,229 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>vXPU &middot; generation-ai</title>
+<style>{{.CSS}}</style>
+</head>
+<body>
+<div class="site-nav">
+  <div class="site-nav-inner">
+    <a class="site-brand" href="{{.Nav.HomeHref}}">
+      <span class="site-brand-mark">vXPU</span>
+      <span class="site-brand-sub">generation-ai</span>
+    </a>
+    <nav class="site-nav-links" aria-label="Site navigation">
+      <a href="{{.Nav.HomeHref}}" class="active" aria-current="page">Home</a>
+      <a href="{{.Nav.BenchmarksHref}}">Benchmarks</a>
+      <a href="{{.Nav.DocsHref}}">Docs</a>
+      {{if .Nav.RepoURL}}<a href="{{.Nav.RepoURL}}" rel="noopener noreferrer">GitHub &#8599;</a>{{end}}
+    </nav>
+  </div>
+</div>
+
+<main class="page">
+  <section class="hero">
+    <div>
+      <span class="eyebrow">gke-labs / generation-ai</span>
+      <h1>Run PyTorch models on remote GPUs without local weights or CUDA.</h1>
+      <p class="hero-lead">
+        <strong>vXPU</strong> is the remote accelerator runtime in <code>generation-ai</code>.
+        Export any PyTorch model on a thin client with no GPU and no downloaded weights,
+        ship a small content-addressed artifact to Google Kubernetes Engine (GKE), and run
+        ahead-of-time compiled serving or interactive GPU workloads across shared accelerators.
+      </p>
+      <div class="cta-row">
+        <a class="btn btn-primary" href="{{.Nav.BenchmarksHref}}">Open Benchmark Dashboard</a>
+        <a class="btn" href="{{.Nav.DocsHref}}">Read Architecture Docs</a>
+        {{if .Nav.RepoURL}}<a class="btn" href="{{.Nav.RepoURL}}" rel="noopener noreferrer">GitHub Repository &#8599;</a>{{end}}
+      </div>
+    </div>
+
+    <div class="code-card">
+      <div class="code-card-head">
+        <span>quickstart.sh</span>
+        <span>no local GPU &middot; no weights</span>
+      </div>
+      <pre><code># 1. Weightless export on a laptop or CI runner
+python -m vxpu.export google/gemma-4-E4B-it -o gemma-e4b/
+
+# 2. Run on remote GKE accelerators via vxpu-router
+vxpu ask --artifact gemma-e4b/ "Is the sky blue?"
+
+# Or drop into standard transformers code:
+# from vxpu import AutoModelForCausalLM</code></pre>
+    </div>
+  </section>
+
+  <section class="section" aria-labelledby="bench-summary-heading">
+    <div class="section-head">
+      <h2 id="bench-summary-heading" class="section-title">Latest Measured Benchmarks</h2>
+      <a class="section-link" href="{{.Nav.BenchmarksHref}}">Full dashboard &amp; EXPLAIN plans &rarr;</a>
+    </div>
+
+    <div class="summary-card">
+      <div class="summary-header">
+        <div class="summary-header-title">
+          {{if .Summary.HasData}}
+          <span class="badge badge-green">Live snapshot</span>
+          <span>{{.Summary.ModelCount}} {{if eq .Summary.ModelCount 1}}model{{else}}models{{end}} &middot; {{.Summary.ExecutorCount}} {{if eq .Summary.ExecutorCount 1}}executor{{else}}executors{{end}}</span>
+          {{else}}
+          <span class="badge badge-muted">Offline build</span>
+          <span>No benchmark snapshots attached</span>
+          {{end}}
+        </div>
+        {{if .Summary.HasData}}
+        <div class="summary-meta">
+          {{if .Summary.Hardware}}<span>Hardware <code>{{.Summary.Hardware}}</code></span>{{end}}
+          {{if .Summary.Commit}}<span>Commit <code>{{shortHash .Summary.Commit}}</code></span>{{end}}
+          {{if .Summary.CapturedAt}}<span>Captured <code>{{.Summary.CapturedAt}}</code></span>{{end}}
+        </div>
+        {{end}}
+      </div>
+
+      {{if .Summary.Models}}
+      <div class="summary-grid">
+        {{range .Summary.Models}}
+        <div class="summary-item">
+          <div class="summary-model">
+            {{if .ModelHref}}<a href="{{.ModelHref}}">{{.Model}}</a>{{else}}{{.Model}}{{end}}
+          </div>
+          <div class="summary-metric">
+            <span class="summary-value">{{formatFloat .BestTokPerSec 1}}</span>
+            <span class="summary-unit">tok/s{{if gt .BestMsPerToken 0.0}} ({{formatFloat .BestMsPerToken 2}} ms/tok){{end}}</span>
+          </div>
+          <div class="summary-details">
+            {{if .Hardware}}<code>{{.Hardware}}</code>{{end}}
+            {{if .BestMode}}<span>{{.BestMode}}</span>{{end}}
+            {{if gt .BestSpeedup 0.0}}<span class="badge badge-blue">{{formatFloat .BestSpeedup 2}}x vs baseline</span>{{end}}
+            {{if gt .PercentOfFloor 0.0}}<span class="badge badge-teal">{{formatFloat .PercentOfFloor 1}}% HBM floor</span>{{end}}
+            {{if gt .SpeculationDepth 0}}<span class="badge badge-purple">spec depth {{.SpeculationDepth}}</span>{{end}}
+            {{if .HasTokensMatch}}
+              {{if .TokensMatch}}<span class="badge badge-green">greedy match</span>{{else}}<span class="badge badge-red">greedy mismatch</span>{{end}}
+            {{end}}
+          </div>
+        </div>
+        {{end}}
+      </div>
+      <div class="summary-footer">
+        <span>Every benchmark snapshot includes predicted vs. measured hardware charts, per-machine execution plans, and EXPLAIN trees.</span>
+        <a href="{{.Nav.BenchmarksHref}}">Inspect models &amp; plans &rarr;</a>
+      </div>
+      {{else}}
+      <div class="offline-note">
+        <p>
+          This site was generated offline without captured <code>vxpu-bench</code> management UI snapshots.
+          Scheduled GPU periodic runs automatically populate measured throughput, speedup vs. plain PyTorch,
+          hardware estimates, and per-machine <code>EXPLAIN</code> plans under <a href="{{.Nav.BenchmarksHref}}">Benchmarks</a>.
+        </p>
+        <p>
+          To build locally with captured snapshots, pass one or more snapshot directories to <code>vxpu-site</code>:
+          <code>go run ./cmd/vxpu-site --out /tmp/site --docs-dir docs /path/to/mgmt-site</code>.
+        </p>
+      </div>
+      {{end}}
+    </div>
+  </section>
+
+  <section class="section" aria-labelledby="capabilities-heading">
+    <div class="section-head">
+      <h2 id="capabilities-heading" class="section-title">What vXPU Provides</h2>
+    </div>
+    <div class="feature-grid">
+      <article class="feature-card">
+        <div><span class="badge badge-blue">Weightless Export</span></div>
+        <h3>Export without weights or GPUs</h3>
+        <p>
+          Instantiates PyTorch models on the <code>meta</code> device and exports portable <code>prefill</code> and
+          constant-shape <code>decode</code> graphs as <code>.pt2</code> archives. Every tensor is bound to
+          content-addressed checkpoint byte ranges instead of bundling gigabytes of weights.
+        </p>
+        {{if .RepresentationDocHref}}
+        <div class="feature-card-foot"><a href="{{.RepresentationDocHref}}">Graph representation &rarr;</a></div>
+        {{end}}
+      </article>
+
+      <article class="feature-card">
+        <div><span class="badge badge-green">GKE Execution</span></div>
+        <h3>Remote GPU placement on GKE</h3>
+        <p>
+          <code>vxpu-router</code> reads each artifact&rsquo;s weight inventory, places models onto GPU or CPU
+          nodes using catalog hardware estimates, rehydrates content-addressed blobs through <code>modelstore</code>,
+          and exposes live status and <code>EXPLAIN</code> plans in one management UI.
+        </p>
+        <div class="feature-card-foot"><a href="{{.Nav.BenchmarksHref}}">Explore router dashboard &rarr;</a></div>
+      </article>
+
+      <article class="feature-card">
+        <div><span class="badge badge-orange">Compiled Serving</span></div>
+        <h3>AOTInductor &amp; speculative decoding</h3>
+        <p>
+          A standalone compiler service builds ahead-of-time <code>.pt2</code> packages with custom Triton/CUDA
+          kernels, CUDA graphs, and multi-token speculative verification, driving single-stream decode latency
+          toward the GPU HBM bandwidth floor.
+        </p>
+        {{if .DesignDocHref}}
+        <div class="feature-card-foot"><a href="{{.DesignDocHref}}">Planner &amp; compiler design &rarr;</a></div>
+        {{end}}
+      </article>
+
+      <article class="feature-card">
+        <div><span class="badge badge-teal">Interactive Workloads</span></div>
+        <h3>Remote Jupyter quantization &amp; passthrough</h3>
+        <p>
+          <code>TensorWorker</code> and the <code>TorchDispatchMode</code> remote-GPU frontend run eager
+          <code>aten.*</code> operators over gRPC from laptops and Jupyter notebooks, supporting interactive
+          quantization, calibration, and evaluation without pinning local GPUs.
+        </p>
+        {{if .UnificationDocHref}}
+        <div class="feature-card-foot"><a href="{{.UnificationDocHref}}">Unified remote GPU VM &rarr;</a></div>
+        {{end}}
+      </article>
+
+      <article class="feature-card">
+        <div><span class="badge badge-purple">Architecture Vision</span></div>
+        <h3>GPU hypervisor &amp; VM unification</h3>
+        <p>
+          Converges compiled serving (<code>Executor</code>) and remote tensor sessions (<code>TensorWorker</code>)
+          into one virtualized GPU hypervisor with shared read-only weights, tiered HBM/RAM/NVMe swapping,
+          lineage-tracked rematerialization, and multi-session multiplexing.
+        </p>
+        {{if .HypervisorDocHref}}
+        <div class="feature-card-foot"><a href="{{.HypervisorDocHref}}">vXPU as a hypervisor for GPUs &rarr;</a></div>
+        {{end}}
+      </article>
+    </div>
+  </section>
+
+  {{if .FeaturedDocs}}
+  <section class="section" aria-labelledby="docs-heading">
+    <div class="section-head">
+      <h2 id="docs-heading" class="section-title">Concept &amp; Architecture Docs</h2>
+      <a class="section-link" href="{{.Nav.DocsHref}}">All documentation &rarr;</a>
+    </div>
+    <div class="doc-grid">
+      {{range .FeaturedDocs}}
+      <a class="doc-card" href="{{.Href}}">
+        <div><span class="badge {{.BadgeClass}}">{{.Category}}</span></div>
+        <div class="doc-card-title">{{.Title}}</div>
+        {{if .Summary}}<p class="doc-card-summary">{{.Summary}}</p>{{end}}
+        <div class="doc-card-meta">{{.SourcePath}}</div>
+      </a>
+      {{end}}
+    </div>
+  </section>
+  {{end}}
+
+  <footer class="site-footer">
+    <div><code>gke-labs/generation-ai</code> &middot; Apache 2.0 License</div>
+    <div class="site-footer-links">
+      <a href="{{.Nav.HomeHref}}">Home</a>
+      <a href="{{.Nav.BenchmarksHref}}">Benchmarks</a>
+      <a href="{{.Nav.DocsHref}}">Docs</a>
+      {{if .Nav.RepoURL}}<a href="{{.Nav.RepoURL}}" rel="noopener noreferrer">GitHub</a>{{end}}
+    </div>
+  </footer>
+</main>
+</body>
+</html>

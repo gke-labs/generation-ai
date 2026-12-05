@@ -31,6 +31,7 @@ import (
 	"k8s.io/klog/v2"
 
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/kernelplan"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/machines"
 )
 
@@ -140,6 +141,8 @@ type modelRenderOptions struct {
 	ModelJSONHref string
 	// Static holds read-only snapshot metadata in static export mode, or nil in live mode.
 	Static *pb.StaticSnapshotMetadata
+	// SiteNav holds optional outer project-site navigation links in wrapped static builds.
+	SiteNav *kernelplan.SiteNav
 	// InstanceHref builds the link to an instance's plan or estimates page and optional JSON link.
 	InstanceHref func(key, page string) (string, string)
 	// PlanHref builds the link to a catalog machine's hardware-specific execution plan page.
@@ -186,6 +189,8 @@ type modelPageView struct {
 	ModelJSONHref string
 	// Static holds read-only snapshot metadata in static export mode, or nil in live mode.
 	Static *pb.StaticSnapshotMetadata
+	// SiteNav holds optional outer project-site navigation links in wrapped static builds.
+	SiteNav *kernelplan.SiteNav
 	// TotalBytes is DenseBytes + ExpertBytes.
 	TotalBytes int64
 	// BestMeasuredTokPerSec is the highest measured decode throughput across benchmarks and live executors.
@@ -591,6 +596,7 @@ func renderModelDetailHTML(detail *pb.ModelDetail, opts modelRenderOptions) ([]b
 		HomeHref:              opts.HomeHref,
 		ModelJSONHref:         opts.ModelJSONHref,
 		Static:                opts.Static,
+		SiteNav:               opts.SiteNav,
 		TotalBytes:            detail.GetDenseBytes() + detail.GetExpertBytes(),
 		BestMeasuredTokPerSec: bestTok,
 		BestMeasuredLabel:     bestLabel,

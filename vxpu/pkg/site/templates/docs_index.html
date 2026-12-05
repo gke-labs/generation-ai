@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Documentation &middot; vXPU &middot; generation-ai</title>
+<style>{{.CSS}}</style>
+</head>
+<body>
+<div class="site-nav">
+  <div class="site-nav-inner">
+    <a class="site-brand" href="{{.Nav.HomeHref}}">
+      <span class="site-brand-mark">vXPU</span>
+      <span class="site-brand-sub">generation-ai</span>
+    </a>
+    <nav class="site-nav-links" aria-label="Site navigation">
+      <a href="{{.Nav.HomeHref}}">Home</a>
+      <a href="{{.Nav.BenchmarksHref}}">Benchmarks</a>
+      <a href="{{.Nav.DocsHref}}" class="active" aria-current="page">Docs</a>
+      {{if .Nav.RepoURL}}<a href="{{.Nav.RepoURL}}" rel="noopener noreferrer">GitHub &#8599;</a>{{end}}
+    </nav>
+  </div>
+</div>
+
+<main class="page">
+  <div class="doc-header">
+    <span class="eyebrow">Documentation</span>
+    <h1>vXPU Concepts &amp; Architecture</h1>
+    <div class="doc-meta">
+      <span>Rendered directly from <code>vxpu/docs/</code></span>
+      <span>&middot;</span>
+      <a href="{{.Nav.BenchmarksHref}}">View measured benchmarks &rarr;</a>
+    </div>
+  </div>
+
+  {{if .Concepts}}
+  <section class="section" style="margin-top: 24px;">
+    <div class="section-head">
+      <h2 class="section-title">Concepts</h2>
+    </div>
+    <div class="doc-grid">
+      {{range .Concepts}}
+      <a class="doc-card" href="{{.Href}}">
+        <div><span class="badge badge-purple">Concept</span></div>
+        <div class="doc-card-title">{{.Title}}</div>
+        {{if .Summary}}<p class="doc-card-summary">{{.Summary}}</p>{{end}}
+        <div class="doc-card-meta">{{.SourcePath}}</div>
+      </a>
+      {{end}}
+    </div>
+  </section>
+  {{end}}
+
+  {{if .Architecture}}
+  <section class="section">
+    <div class="section-head">
+      <h2 class="section-title">Architecture &amp; Design</h2>
+    </div>
+    <div class="doc-grid">
+      {{range .Architecture}}
+      <a class="doc-card" href="{{.Href}}">
+        <div><span class="badge badge-blue">Architecture</span></div>
+        <div class="doc-card-title">{{.Title}}</div>
+        {{if .Summary}}<p class="doc-card-summary">{{.Summary}}</p>{{end}}
+        <div class="doc-card-meta">{{.SourcePath}}</div>
+      </a>
+      {{end}}
+    </div>
+  </section>
+  {{end}}
+
+  {{if and (not .Concepts) (not .Architecture)}}
+  <div class="card">
+    <p style="margin: 0; color: var(--muted);">No markdown documentation files were found in the configured docs directory.</p>
+  </div>
+  {{end}}
+
+  <footer class="site-footer">
+    <div><code>gke-labs/generation-ai</code> &middot; Apache 2.0 License</div>
+    <div class="site-footer-links">
+      <a href="{{.Nav.HomeHref}}">Home</a>
+      <a href="{{.Nav.BenchmarksHref}}">Benchmarks</a>
+      <a href="{{.Nav.DocsHref}}">Docs</a>
+      {{if .Nav.RepoURL}}<a href="{{.Nav.RepoURL}}" rel="noopener noreferrer">GitHub</a>{{end}}
+    </div>
+  </footer>
+</main>
+</body>
+</html>

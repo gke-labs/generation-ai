@@ -28,6 +28,7 @@ import (
 	"k8s.io/klog/v2"
 
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/kernelplan"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/machines"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/planner"
 )
@@ -156,6 +157,8 @@ type estimatesPageView struct {
 	EstimatesJSONHref string
 	// Static holds read-only snapshot metadata in static export mode, or nil in live mode.
 	Static *pb.StaticSnapshotMetadata
+	// SiteNav holds optional outer project-site navigation links in wrapped static builds.
+	SiteNav *kernelplan.SiteNav
 	// FeasibleCount is the number of catalog machines that fit the model.
 	FeasibleCount int
 	// InfeasibleCount is the number of catalog machines that cannot fit the model.
@@ -277,6 +280,8 @@ type estimatesRenderOptions struct {
 	EstimatesJSONHref string
 	// Static holds read-only snapshot metadata when rendering a static site.
 	Static *pb.StaticSnapshotMetadata
+	// SiteNav holds optional outer project-site navigation links in wrapped static builds.
+	SiteNav *kernelplan.SiteNav
 }
 
 // RenderEstimatesHTML renders an InstanceEstimates payload as a self-contained
@@ -301,6 +306,7 @@ func renderEstimatesHTML(est *pb.InstanceEstimates, hasPlan bool, opts estimates
 		PlanHref:          opts.PlanHref,
 		EstimatesJSONHref: opts.EstimatesJSONHref,
 		Static:            opts.Static,
+		SiteNav:           opts.SiteNav,
 		Chart:             buildEstimatesChart(est.GetEstimates()),
 	}
 	for _, e := range est.GetEstimates() {
