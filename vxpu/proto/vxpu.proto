@@ -916,9 +916,9 @@ message ExplainNode {
   // Detail holds secondary contextual metadata (such as tensor shape, dtype, or segment run mode).
   string detail = 4;
   // PredictedMs is the modeled single-token decode latency for this node in milliseconds.
-  // For an EXPLAIN_NODE_KIND_LAYER_GROUP node, PredictedMs is the total across all repeated layers (repeat_count * per_layer_ms).
+  // For an EXPLAIN_NODE_KIND_LAYER_GROUP node and its repeated template children (repeat_count > 1), PredictedMs is the total across all repeated layers (repeat_count * per_layer_ms).
   double predicted_ms = 5;
-  // PerLayerMs is the modeled decode latency for one representative layer in milliseconds when kind is EXPLAIN_NODE_KIND_LAYER_GROUP.
+  // PerLayerMs is the modeled decode latency for one representative layer in milliseconds when repeat_count > 1 (on EXPLAIN_NODE_KIND_LAYER_GROUP nodes and their repeated template sub-block and op children).
   double per_layer_ms = 6;
   // PercentOfStep is this node's share of total predicted decode step latency, from 0 to 100.
   double percent_of_step = 7;

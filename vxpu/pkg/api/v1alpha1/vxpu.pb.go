@@ -4400,9 +4400,9 @@ type ExplainNode struct {
 	// Detail holds secondary contextual metadata (such as tensor shape, dtype, or segment run mode).
 	Detail string `protobuf:"bytes,4,opt,name=detail,proto3" json:"detail,omitempty"`
 	// PredictedMs is the modeled single-token decode latency for this node in milliseconds.
-	// For an EXPLAIN_NODE_KIND_LAYER_GROUP node, PredictedMs is the total across all repeated layers (repeat_count * per_layer_ms).
+	// For an EXPLAIN_NODE_KIND_LAYER_GROUP node and its repeated template children (repeat_count > 1), PredictedMs is the total across all repeated layers (repeat_count * per_layer_ms).
 	PredictedMs float64 `protobuf:"fixed64,5,opt,name=predicted_ms,json=predictedMs,proto3" json:"predicted_ms,omitempty"`
-	// PerLayerMs is the modeled decode latency for one representative layer in milliseconds when kind is EXPLAIN_NODE_KIND_LAYER_GROUP.
+	// PerLayerMs is the modeled decode latency for one representative layer in milliseconds when repeat_count > 1 (on EXPLAIN_NODE_KIND_LAYER_GROUP nodes and their repeated template sub-block and op children).
 	PerLayerMs float64 `protobuf:"fixed64,6,opt,name=per_layer_ms,json=perLayerMs,proto3" json:"per_layer_ms,omitempty"`
 	// PercentOfStep is this node's share of total predicted decode step latency, from 0 to 100.
 	PercentOfStep float64 `protobuf:"fixed64,7,opt,name=percent_of_step,json=percentOfStep,proto3" json:"percent_of_step,omitempty"`
