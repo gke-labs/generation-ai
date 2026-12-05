@@ -122,6 +122,20 @@ if ! grep -F -q -e "--- PASS: TestTensorWorker_LocalAgentRealPythonWorker/plaint
 fi
 rm -f /tmp/router_worker_test.out
 
+# Run acceptance test exercising vxpu.remote TorchDispatchMode through vxpu-router and vxpu-agent.
+# In this job a skip or failure is fatal.
+if ! (cd "${REPO_ROOT}/vxpu" && go test -v -count=1 -run TestTensorWorker_RemoteFrontendParity ./pkg/router) > /tmp/router_remote_frontend_test.out 2>&1; then
+  cat /tmp/router_remote_frontend_test.out
+  echo "Error: TestTensorWorker_RemoteFrontendParity did not pass" >&2
+  exit 1
+fi
+cat /tmp/router_remote_frontend_test.out
+if ! grep -F -q -e "--- PASS: TestTensorWorker_RemoteFrontendParity" /tmp/router_remote_frontend_test.out; then
+  echo "Error: TestTensorWorker_RemoteFrontendParity skipped or did not pass" >&2
+  exit 1
+fi
+rm -f /tmp/router_remote_frontend_test.out
+
 # Run acceptance test for CompilerClient through real agent and service to built package and failure.
 # In this job a skip or failure is fatal.
 if ! (cd "${REPO_ROOT}/vxpu" && go test -v -count=1 -run TestCompilerClient ./pkg/kernelplan) > /tmp/compiler_client_test.out 2>&1; then

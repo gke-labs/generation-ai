@@ -87,6 +87,7 @@ class TestWorkerCodec(unittest.TestCase):
         self.assertTrue(callable(worker_server.resolve_aten_op("aten.mm.default")))
         self.assertTrue(callable(worker_server.resolve_aten_op("aten.add.Tensor")))
         self.assertTrue(callable(worker_server.resolve_aten_op("aten._to_copy.default")))
+        self.assertTrue(callable(worker_server.resolve_aten_op("aten.__lshift__.Scalar")))
 
         for bad in (
             "",
