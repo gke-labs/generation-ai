@@ -99,8 +99,17 @@ jobs:
           fi
           ./dev/ci/gpu/bench-qwen3-30b-l4 "${args[@]}"
 
+      - name: Upload benchmark report artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # ratchet:actions/upload-artifact@v7.0.2
+        with:
+          name: l4-qwen3-30b-benchmark
+          path: /tmp/bench-artifacts
+          if-no-files-found: warn
+
       - name: Save build and tool cache
         if: always() && steps.cache.outputs.cache-hit != 'true'
+        continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # ratchet:actions/cache/save@v6.1.0
         with:
           path: |
@@ -109,14 +118,6 @@ jobs:
             .cache/bin
             .cache/go
           key: vxpu-gpu-bench-${{ runner.os }}-${{ hashFiles('vxpu/images/executor/Dockerfile', 'vxpu/python/pyproject.toml', 'vxpu/go.mod') }}
-
-      - name: Upload benchmark report artifacts
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # ratchet:actions/upload-artifact@v7.0.2
-        with:
-          name: l4-qwen3-30b-benchmark
-          path: /tmp/bench-artifacts
-          if-no-files-found: warn
 
   bench-gemma-4-e4b-l4:
     if: github.event_name == 'schedule' || inputs.suite == '' || inputs.suite == 'all' || inputs.suite == 'gemma-4-e4b'
@@ -150,8 +151,17 @@ jobs:
           BENCH_OUTPUT_DIR: /tmp/bench-artifacts
         run: ./dev/ci/gpu/bench-qwen3-30b-l4
 
+      - name: Upload benchmark report artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # ratchet:actions/upload-artifact@v7.0.2
+        with:
+          name: l4-gemma-4-e4b-benchmark
+          path: /tmp/bench-artifacts
+          if-no-files-found: warn
+
       - name: Save build and tool cache
         if: always() && steps.cache.outputs.cache-hit != 'true'
+        continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # ratchet:actions/cache/save@v6.1.0
         with:
           path: |
@@ -160,14 +170,6 @@ jobs:
             .cache/bin
             .cache/go
           key: vxpu-gpu-bench-${{ runner.os }}-${{ hashFiles('vxpu/images/executor/Dockerfile', 'vxpu/python/pyproject.toml', 'vxpu/go.mod') }}
-
-      - name: Upload benchmark report artifacts
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # ratchet:actions/upload-artifact@v7.0.2
-        with:
-          name: l4-gemma-4-e4b-benchmark
-          path: /tmp/bench-artifacts
-          if-no-files-found: warn
 
   publish-pages:
     name: Publish static management UI to GitHub Pages
