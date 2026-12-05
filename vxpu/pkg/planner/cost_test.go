@@ -164,4 +164,16 @@ func TestPredict_DenseModel(t *testing.T) {
 	if p.Prediction.MsPerToken <= 0 {
 		t.Errorf("no prediction for a dense model: %+v", p.Prediction)
 	}
+	basis := strings.Join(p.Prediction.Basis, "\n")
+	if strings.Contains(basis, "fp8") {
+		t.Errorf("non-fp8 model basis should not mention fp8: %v", p.Prediction.Basis)
+	}
+	if strings.Contains(basis, "experts:") {
+		t.Errorf("model without external experts should not emit external expert basis: %v", p.Prediction.Basis)
+	}
+
+	fp8Plan := Choose(Artifact{DenseBytes: 16e9, DecodeFP8Bytes: 8e9, DecodeOtherBytes: 8e9, Experts: map[int]Layer{}}, &probe, nil, nil, nil)
+	if !strings.Contains(strings.Join(fp8Plan.Prediction.Basis, "\n"), "fp8 weights read as they are") {
+		t.Errorf("fp8 model basis should mention fp8 weights: %v", fp8Plan.Prediction.Basis)
+	}
 }

@@ -22,9 +22,11 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
@@ -222,8 +224,10 @@ func TestManagementHandler(t *testing.T) {
 			wantContentType: "text/html",
 			wantContains: []string{
 				"vXPU Router",
+				"Models",
+				"Active Executors",
 				"No registered or active models.",
-				"No physical instances tracked by the reconciler.",
+				"No active executors tracked by the reconciler.",
 			},
 		},
 		{
@@ -263,6 +267,8 @@ func TestManagementHandler(t *testing.T) {
 				"golden token mismatch at step 0",
 				"2 / 2",
 				"3 / 3",
+				"/models/org-model",
+				"/models/org-registered-only",
 				"/instances/inst-gpu-key-111111/plan",
 				"/instances/inst-gpu-key-111111/estimates",
 				"/instances/inst-refused-333333/plan",
@@ -272,6 +278,66 @@ func TestManagementHandler(t *testing.T) {
 				"VXPU_SECRET_SWITCH",
 				"must-not-leak",
 			},
+		},
+		{
+			name:            "model detail HTML renders predicted hardware, chart, and active executors",
+			populate:        true,
+			method:          http.MethodGet,
+			path:            "/models/org-model",
+			wantStatus:      http.StatusOK,
+			wantContentType: "text/html",
+			wantContains: []string{
+				"org/model",
+				"org-model",
+				"Predicted Benchmarks across Hardware",
+				`svg class="estimates-chart"`,
+				"g2-standard-8",
+				"c3d-standard-60",
+				"Active Executors",
+				"10.0.0.10:35001",
+				"10.0.0.11:35002",
+				"/instances/inst-gpu-key-111111/plan",
+				"/instances/inst-gpu-key-111111/estimates",
+			},
+			wantNotContains: []string{
+				"VXPU_SECRET_SWITCH",
+				"must-not-leak",
+				"org/bad-model",
+			},
+		},
+		{
+			name:            "model detail JSON returns ModelDetail proto",
+			populate:        true,
+			method:          http.MethodGet,
+			path:            "/models/org-model",
+			accept:          "application/json",
+			wantStatus:      http.StatusOK,
+			wantContentType: "application/json",
+			checkJSON: func(t *testing.T, body []byte) {
+				var detail pb.ModelDetail
+				if err := protojson.Unmarshal(body, &detail); err != nil {
+					t.Fatalf("protojson.Unmarshal ModelDetail: %v\n%s", err, body)
+				}
+				if detail.GetModel() != "org/model" || detail.GetSlug() != "org-model" {
+					t.Errorf("got model=%q slug=%q, want org/model / org-model", detail.GetModel(), detail.GetSlug())
+				}
+				if detail.GetCurrentMachine() != "g2-standard-24" {
+					t.Errorf("CurrentMachine = %q, want g2-standard-24", detail.GetCurrentMachine())
+				}
+				if len(detail.GetEstimates()) == 0 {
+					t.Errorf("expected catalog hardware estimates on ModelDetail")
+				}
+				if len(detail.GetInstances()) != 2 {
+					t.Errorf("len(Instances) = %d, want 2 (filtered to org/model)", len(detail.GetInstances()))
+				}
+			},
+		},
+		{
+			name:       "unknown model slug returns 404",
+			populate:   true,
+			method:     http.MethodGet,
+			path:       "/models/does-not-exist",
+			wantStatus: http.StatusNotFound,
 		},
 		{
 			name:            "populated fleet landing JSON returns RouterStatus per physical instance",
@@ -780,5 +846,368 @@ func TestEstimatesChartFormatting_SubOne(t *testing.T) {
 	}
 	if !sawSubTenthTick {
 		t.Errorf("expected 0.01 tick in log chart, got %+v", chart.Ticks)
+	}
+}
+
+func TestModelSlugAndCollisionDisambiguation(t *testing.T) {
+	cases := []struct {
+		model string
+		want  string
+	}{
+		{"Qwen/Qwen3-30B-A3B-GPTQ-Int4", "qwen-qwen3-30b-a3b-gptq-int4"},
+		{"google/gemma-4-E4B-it", "google-gemma-4-e4b-it"},
+		{".hidden/model", "hidden-model"},
+		{"_drafts/test", "drafts-test"},
+	}
+	for _, tc := range cases {
+		if got := ModelSlug(tc.model); got != tc.want {
+			t.Errorf("ModelSlug(%q) = %q, want %q", tc.model, got, tc.want)
+		}
+	}
+
+	for _, unsafe := range []string{"", "...", "___", "../escape", strings.Repeat("a", maxSafeSegmentLen+20)} {
+		slug := ModelSlug(unsafe)
+		if slug == "" || slug[0] == '.' || slug[0] == '_' || slug[0] == '-' || len(slug) > maxSafeSegmentLen || strings.Contains(slug, "..") || strings.ContainsAny(slug, "/:\\") {
+			t.Errorf("ModelSlug(%q) = %q is not static-site-safe", unsafe, slug)
+		}
+	}
+
+	// Colliding normalized names get deterministic disambiguated slugs regardless of input order.
+	slugsA := assignModelSlugs([]string{"org/foo-bar", "org/foo_bar", "org/unique"})
+	slugsB := assignModelSlugs([]string{"org/unique", "org/foo_bar", "org/foo-bar"})
+	if slugsA["org/foo-bar"] == slugsA["org/foo_bar"] {
+		t.Fatalf("expected colliding model names to receive distinct slugs: %v", slugsA)
+	}
+	if slugsA["org/unique"] != "org-unique" {
+		t.Errorf("non-colliding slug changed unexpectedly: %q", slugsA["org/unique"])
+	}
+	for k, v := range slugsA {
+		if slugsB[k] != v {
+			t.Errorf("slug assignment not deterministic across orders for %q: %q vs %q", k, v, slugsB[k])
+		}
+	}
+}
+
+func TestMeasuredVsPredictedOverlayAndLiveMetrics(t *testing.T) {
+	detail := &pb.ModelDetail{
+		Model:          "Qwen/Qwen3-30B-A3B-GPTQ-Int4",
+		Slug:           "qwen-qwen3-30b-a3b-gptq-int4",
+		CurrentMachine: "g2-standard-8",
+		Estimates: []*pb.HardwareEstimate{
+			{
+				Machine:        "g2-standard-8",
+				Description:    "1x L4",
+				Accelerator:    "1x NVIDIA L4",
+				IsGpu:          true,
+				GpuCount:       1,
+				GpuMemoryBytes: 24e9,
+				CpuThreads:     8,
+				RamBytes:       32e9,
+				Fits:           true,
+				IsCurrent:      true,
+				TokensPerSec:   98.5,
+				MsPerToken:     10.15,
+			},
+			{
+				Machine:      "c3d-standard-60",
+				Description:  "60 vCPU",
+				IsGpu:        false,
+				CpuThreads:   60,
+				RamBytes:     240e9,
+				Fits:         true,
+				TokensPerSec: 12.0,
+				MsPerToken:   83.3,
+			},
+		},
+		Benchmarks: []*pb.BenchmarkSummary{
+			{
+				Model:               "Qwen/Qwen3-30B-A3B-GPTQ-Int4",
+				MachineKind:         "gpu:nvidia l4",
+				BandwidthGbs:        300,
+				ActiveBytesPerToken: 2_500_000_000,
+				FloorMsPerToken:     8.33,
+				FloorTokPerSec:      120.0,
+				TokensMatch:         true,
+				Modes: []*pb.BenchmarkModeResult{
+					{Name: "Baseline (--plain-torch)", TokPerSec: 18.0, MsPerToken: 55.56, Speedup: 1.0, PercentOfFloor: 15.0},
+					{Name: "Optimized (--goal=speed)", TokPerSec: 76.8, MsPerToken: 13.02, Speedup: 4.27, PercentOfFloor: 64.0},
+					{Name: "Speculative (--goal=speed + draft)", TokPerSec: 112.0, MsPerToken: 8.93, Speedup: 6.22, PercentOfFloor: 93.3, SpeculationDepth: 4, AcceptedDraftsAStep: 2.1, TokensAStreamAStep: 3.1},
+				},
+			},
+		},
+		Instances: []*pb.FleetInstance{
+			{
+				Key:                "inst-l4-live",
+				Model:              "Qwen/Qwen3-30B-A3B-GPTQ-Int4",
+				Machine:            "g2-standard-8",
+				Accelerator:        "1x NVIDIA L4",
+				MachineKind:        "gpu:nvidia l4",
+				Phase:              pb.InstancePhase_INSTANCE_PHASE_PASSED,
+				MeasuredTokPerSec:  74.5,
+				MeasuredMsPerToken: 13.42,
+				RequestsServed:     5,
+			},
+		},
+	}
+	detail.Measured = buildMeasuredHardwarePoints(detail)
+	if len(detail.Measured) != 3 {
+		t.Fatalf("expected 3 measured hardware points (optimized, speculative, live), got %d: %+v", len(detail.Measured), detail.Measured)
+	}
+	for _, pt := range detail.Measured {
+		if pt.GetMachine() != "g2-standard-8" {
+			t.Errorf("measured point %q resolved machine = %q, want g2-standard-8", pt.GetLabel(), pt.GetMachine())
+		}
+		if pt.GetPercentOfPredicted() <= 0 {
+			t.Errorf("measured point %q missing PercentOfPredicted: %+v", pt.GetLabel(), pt)
+		}
+	}
+
+	chart := buildEstimatesChartWithMeasured(detail.Estimates, detail.Measured)
+	if chart == nil || !chart.HasMeasured || !chart.HasSpeculative {
+		t.Fatalf("expected measured & speculative overlay chart, got %+v", chart)
+	}
+	// Speculative throughput (112 tok/s) exceeds g2-standard-8 predicted (98.5 tok/s); bars must stay within plot width.
+	maxPlotW := float64(chartPlotRight - chartPlotLeft)
+	for _, bar := range chart.Bars {
+		if bar.BarWidth > maxPlotW+0.01 {
+			t.Errorf("bar %q width %.1f exceeds plot width %.1f", bar.Machine, bar.BarWidth, maxPlotW)
+		}
+	}
+
+	htmlBytes, err := RenderModelDetailHTML(detail)
+	if err != nil {
+		t.Fatalf("RenderModelDetailHTML: %v", err)
+	}
+	html := string(htmlBytes)
+	for _, want := range []string{
+		"Predicted Benchmarks across Hardware",
+		"Measured Overlay",
+		"76.8 tok/s",
+		"112 tok/s",
+		"78% pred",
+		"64% floor",
+		"78% of predicted",
+		"114% of predicted",
+		"greedy match",
+		"Speculative (--goal=speed",
+		"accepted=2.10",
+		"tok/step=3.10",
+		"74.5 tok/s",
+		"5 req",
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("model detail HTML missing %q", want)
+		}
+	}
+
+	// Verify a live instance whose PlanHash matches a benchmark mode is deduplicated.
+	detailDup := proto.Clone(detail).(*pb.ModelDetail)
+	detailDup.Benchmarks[0].Modes[1].PlanHash = "plan-opt-1111"
+	detailDup.Instances[0].PlanHash = "plan-opt-1111"
+	dedupPoints := buildMeasuredHardwarePoints(detailDup)
+	if len(dedupPoints) != 2 {
+		t.Fatalf("expected live instance with benchmarked PlanHash to be deduplicated (2 points), got %d: %+v", len(dedupPoints), dedupPoints)
+	}
+	for _, pt := range dedupPoints {
+		if pt.GetSource() == "live" {
+			t.Errorf("unexpected duplicate live point for benchmarked PlanHash: %+v", pt)
+		}
+	}
+
+	// Verify live Server.recordInstanceMetrics flows into RouterStatus.
+	s, _ := newTestMgmtServer(t)
+	s.recordInstanceMetrics("inst-live-1", 10, 12.5)
+	s.recordInstanceMetrics("inst-live-1", 10, 12.5)
+	s.mu.Lock()
+	s.keyModel["inst-live-1"] = modelRef{Model: "org/live-m"}
+	s.modelEndpoint["inst-live-1"] = "10.0.0.5:35001"
+	s.models["inst-live-1"] = modelState{standing: standingPassed}
+	s.mu.Unlock()
+
+	st := s.RouterStatus()
+	if len(st.Models) != 1 || st.Models[0].GetBestMeasuredTokPerSec() < 79.9 || st.Models[0].GetBestMeasuredTokPerSec() > 80.1 {
+		t.Fatalf("expected live BestMeasuredTokPerSec ~80.0 on FleetModel, got %+v", st.Models)
+	}
+	if len(st.Instances) != 1 || st.Instances[0].GetRequestsServed() != 2 || st.Instances[0].GetMeasuredMsPerToken() != 12.5 {
+		t.Fatalf("expected live metrics on FleetInstance, got %+v", st.Instances)
+	}
+}
+
+func TestInstanceMetricsResetAndSingleTokenGuard(t *testing.T) {
+	s, _ := newTestMgmtServer(t)
+	key := "inst-reload-key"
+	s.mu.Lock()
+	s.keyModel[key] = modelRef{Model: "org/m"}
+	s.modelEndpoint[key] = "10.0.0.5:35001"
+	s.models[key] = modelState{standing: standingPassed}
+	s.mu.Unlock()
+
+	// Single-token (first-token EOS) response counts as a request but must not distort decode latency.
+	s.recordInstanceMetrics(key, 1, 0.05)
+	s.recordInstanceMetrics(key, 0, 0.01)
+	st := s.RouterStatus()
+	if len(st.Instances) != 1 || st.Instances[0].GetRequestsServed() != 2 {
+		t.Fatalf("expected RequestsServed=2 after single-token calls, got %+v", st.Instances)
+	}
+	if st.Instances[0].GetMeasuredMsPerToken() != 0 || st.Instances[0].GetMeasuredTokPerSec() != 0 {
+		t.Fatalf("expected 0 decode latency for Generated<=1 responses, got ms=%v tok/s=%v", st.Instances[0].GetMeasuredMsPerToken(), st.Instances[0].GetMeasuredTokPerSec())
+	}
+
+	// Multi-token response populates decode metrics cleanly.
+	s.recordInstanceMetrics(key, 20, 10.0)
+	st = s.RouterStatus()
+	if st.Instances[0].GetMeasuredMsPerToken() != 10.0 || st.Instances[0].GetMeasuredTokPerSec() != 100.0 {
+		t.Fatalf("expected 10.0 ms / 100.0 tok/s, got ms=%v tok/s=%v", st.Instances[0].GetMeasuredMsPerToken(), st.Instances[0].GetMeasuredTokPerSec())
+	}
+
+	// Reloading desired state with a new plan/generation resets accumulated metrics.
+	s.reconciler.SetDesired(InstanceDesired{Key: key, Model: "org/m", Request: &pb.LoadModelRequest{ManifestJson: `{"a":1}`}})
+	s.recordInstanceMetrics(key, 20, 50.0)
+	s.reconciler.SetDesired(InstanceDesired{Key: key, Model: "org/m", Request: &pb.LoadModelRequest{ManifestJson: `{"a":1}`, PlanFile: &planpb.PlanFile{PlanHash: "new-plan"}}})
+	st = s.RouterStatus()
+	if st.Instances[0].GetRequestsServed() != 0 || st.Instances[0].GetMeasuredTokPerSec() != 0 {
+		t.Fatalf("expected SetDesired reload to reset instanceMetrics, got %+v", st.Instances[0])
+	}
+
+	// External executor reload and eviction also clear metrics.
+	s.recordInstanceMetrics(key, 20, 10.0)
+	s.placedExternally(key, "10.0.0.5:35001")
+	s.mu.RLock()
+	_, exists := s.instanceMetrics[key]
+	s.mu.RUnlock()
+	if exists {
+		t.Errorf("expected placedExternally reload to clear instanceMetrics for %q", key)
+	}
+
+	s.recordInstanceMetrics(key, 20, 10.0)
+	s.placedExternally("other-model-key", "10.0.0.5:35001")
+	s.mu.RLock()
+	_, exists = s.instanceMetrics[key]
+	s.mu.RUnlock()
+	if exists {
+		t.Errorf("expected placedExternally eviction to clear instanceMetrics for evicted key %q", key)
+	}
+}
+
+func TestLiveEstimatesModelHrefResolution(t *testing.T) {
+	s, _ := newTestMgmtServer(t)
+	plan, decodeGraph, manifestJSON, bindingJSON := testMgmtPlan(t)
+	handler := s.ManagementHandler()
+
+	// Seed two models whose normalized slugs collide ("org/foo-bar" and "org/foo_bar"),
+	// plus an instance loaded with no model name at all.
+	s.reconciler.SetDesired(InstanceDesired{
+		Key:   "inst-hyphen",
+		Model: "org/foo-bar",
+		Request: &pb.LoadModelRequest{
+			ManifestJson: manifestJSON,
+			BindingJson:  bindingJSON,
+			DecodeGraph:  decodeGraph,
+			PlanFile:     plan,
+		},
+	})
+	s.reconciler.SetDesired(InstanceDesired{
+		Key:   "inst-underscore",
+		Model: "org/foo_bar",
+		Request: &pb.LoadModelRequest{
+			ManifestJson: manifestJSON,
+			BindingJson:  bindingJSON,
+			DecodeGraph:  decodeGraph,
+			PlanFile:     plan,
+		},
+	})
+	s.reconciler.SetDesired(InstanceDesired{
+		Key: "inst-nameless-key",
+		Request: &pb.LoadModelRequest{
+			ManifestJson: manifestJSON,
+			BindingJson:  bindingJSON,
+			DecodeGraph:  decodeGraph,
+			PlanFile:     plan,
+		},
+	})
+
+	wantSlug := s.liveModelSlug(t.Context(), "org/foo-bar")
+	if wantSlug == "org-foo-bar" {
+		t.Fatalf("expected collision-disambiguated slug, got bare %q", wantSlug)
+	}
+
+	// Estimates page for colliding model must link to its disambiguated slug and that link must return 200.
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/instances/inst-hyphen/estimates", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /instances/inst-hyphen/estimates status = %d", rec.Code)
+	}
+	wantHref := `href="/models/` + wantSlug + `"`
+	if !strings.Contains(rec.Body.String(), wantHref) {
+		t.Errorf("estimates HTML missing disambiguated %s", wantHref)
+	}
+	modelRec := httptest.NewRecorder()
+	handler.ServeHTTP(modelRec, httptest.NewRequest(http.MethodGet, "/models/"+wantSlug, nil))
+	if modelRec.Code != http.StatusOK {
+		t.Errorf("GET /models/%s status = %d, want 200", wantSlug, modelRec.Code)
+	}
+
+	// Estimates page for an instance without a model name must omit the Model Details link.
+	namelessRec := httptest.NewRecorder()
+	handler.ServeHTTP(namelessRec, httptest.NewRequest(http.MethodGet, "/instances/inst-nameless-key/estimates", nil))
+	if namelessRec.Code != http.StatusOK {
+		t.Fatalf("GET /instances/inst-nameless-key/estimates status = %d", namelessRec.Code)
+	}
+	if strings.Contains(namelessRec.Body.String(), "Model Details") || strings.Contains(namelessRec.Body.String(), "/models/") {
+		t.Errorf("nameless instance estimates page should not emit a Model Details link")
+	}
+}
+
+func TestMatchCatalogMachineByKind(t *testing.T) {
+	estimates := []*pb.HardwareEstimate{
+		{Machine: "g2-standard-8", Accelerator: "1x NVIDIA L4", IsGpu: true, GpuCount: 1, Fits: false},
+		{Machine: "g2-standard-24", Accelerator: "2x NVIDIA L4", IsGpu: true, GpuCount: 2, Fits: true, TokensPerSec: 60.0},
+		{Machine: "g4-standard-48", Accelerator: "1x NVIDIA RTX PRO 6000", IsGpu: true, GpuCount: 1, Fits: true, TokensPerSec: 180.0},
+	}
+
+	// Empty GPU name after "gpu:" must not match any machine.
+	if got := matchCatalogMachineByKind("gpu:", estimates); got != "" {
+		t.Errorf("matchCatalogMachineByKind(\"gpu:\") = %q, want empty", got)
+	}
+	if got := matchCatalogMachineByKind("gpu:   ", estimates); got != "" {
+		t.Errorf("matchCatalogMachineByKind(\"gpu:   \") = %q, want empty", got)
+	}
+
+	// Driver GPU name alias must resolve to the catalog accelerator.
+	if got := matchCatalogMachineByKind("gpu:nvidia rtx pro 6000 blackwell server edition", estimates); got != "g4-standard-48" {
+		t.Errorf("Blackwell driver name matched %q, want g4-standard-48", got)
+	}
+
+	// Fallback must prefer feasible multi-GPU row over infeasible 1-GPU row.
+	if got := matchCatalogMachineByKind("gpu:nvidia l4", estimates); got != "g2-standard-24" {
+		t.Errorf("matchCatalogMachineByKind(\"gpu:nvidia l4\") = %q, want feasible g2-standard-24", got)
+	}
+}
+
+func TestShortMeasuredChartLabelAndModeSelection(t *testing.T) {
+	modes := []*pb.BenchmarkModeResult{
+		{Name: "Unoptimized baseline", TokPerSec: 20.0, MsPerToken: 50.0},
+		{Name: "Optimized (--goal=speed)", TokPerSec: 80.0, MsPerToken: 12.5},
+	}
+	selected := selectOverlayBenchmarkModes(modes)
+	if len(selected) != 1 || selected[0].GetName() != "Optimized (--goal=speed)" {
+		t.Fatalf("selectOverlayBenchmarkModes should not treat Unoptimized as optimized: %+v", selected)
+	}
+
+	if got := shortMeasuredChartLabel(&pb.MeasuredHardwarePoint{Label: "Unoptimized baseline"}); got != "baseline" {
+		t.Errorf("shortMeasuredChartLabel(Unoptimized baseline) = %q, want baseline", got)
+	}
+	if got := shortMeasuredChartLabel(&pb.MeasuredHardwarePoint{Label: "Optimized (--goal=speed)"}); got != "optimized" {
+		t.Errorf("shortMeasuredChartLabel(Optimized) = %q, want optimized", got)
+	}
+
+	// Multi-byte UTF-8 characters around byte 18 must be truncated on rune boundaries.
+	utf8Label := "Custom mode 12345·—×extra"
+	got := shortMeasuredChartLabel(&pb.MeasuredHardwarePoint{Label: utf8Label})
+	if !utf8.ValidString(got) {
+		t.Errorf("shortMeasuredChartLabel produced invalid UTF-8: %q", got)
+	}
+	if utf8.RuneCountInString(got) != 18 {
+		t.Errorf("shortMeasuredChartLabel rune count = %d, want 18 (%q)", utf8.RuneCountInString(got), got)
 	}
 }

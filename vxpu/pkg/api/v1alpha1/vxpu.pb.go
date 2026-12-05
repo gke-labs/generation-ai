@@ -2846,9 +2846,21 @@ type FleetModel struct {
 	// Commit is the resolved repository commit when the model was registered or loaded by name.
 	Commit string `protobuf:"bytes,2,opt,name=commit,proto3" json:"commit,omitempty"`
 	// Artifact is the compiled artifact reference (repository:tag) when loaded by name.
-	Artifact      string `protobuf:"bytes,3,opt,name=artifact,proto3" json:"artifact,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Artifact string `protobuf:"bytes,3,opt,name=artifact,proto3" json:"artifact,omitempty"`
+	// Slug is the deterministic, URL-safe and static-site-safe identifier for this model's detail page.
+	Slug string `protobuf:"bytes,4,opt,name=slug,proto3" json:"slug,omitempty"`
+	// DenseBytes is the total size in bytes of weights bound or stacked into the compiled graphs, when known.
+	DenseBytes int64 `protobuf:"varint,5,opt,name=dense_bytes,json=denseBytes,proto3" json:"dense_bytes,omitempty"`
+	// ExpertBytes is the total size in bytes of external routed experts held outside the compiled graphs, when known.
+	ExpertBytes int64 `protobuf:"varint,6,opt,name=expert_bytes,json=expertBytes,proto3" json:"expert_bytes,omitempty"`
+	// ActiveDecodeBytes is the estimated weight bytes read during one single-token decode step, when known.
+	ActiveDecodeBytes int64 `protobuf:"varint,7,opt,name=active_decode_bytes,json=activeDecodeBytes,proto3" json:"active_decode_bytes,omitempty"`
+	// ActiveExecutorCount is the number of active executor instances tracked for this model.
+	ActiveExecutorCount int32 `protobuf:"varint,8,opt,name=active_executor_count,json=activeExecutorCount,proto3" json:"active_executor_count,omitempty"`
+	// BestMeasuredTokPerSec is the highest measured single-stream decode throughput in tokens per second from live traffic on this model, or 0 when unmeasured.
+	BestMeasuredTokPerSec float64 `protobuf:"fixed64,9,opt,name=best_measured_tok_per_sec,json=bestMeasuredTokPerSec,proto3" json:"best_measured_tok_per_sec,omitempty"`
+	unknownFields         protoimpl.UnknownFields
+	sizeCache             protoimpl.SizeCache
 }
 
 func (x *FleetModel) Reset() {
@@ -2902,6 +2914,48 @@ func (x *FleetModel) GetArtifact() string {
 	return ""
 }
 
+func (x *FleetModel) GetSlug() string {
+	if x != nil {
+		return x.Slug
+	}
+	return ""
+}
+
+func (x *FleetModel) GetDenseBytes() int64 {
+	if x != nil {
+		return x.DenseBytes
+	}
+	return 0
+}
+
+func (x *FleetModel) GetExpertBytes() int64 {
+	if x != nil {
+		return x.ExpertBytes
+	}
+	return 0
+}
+
+func (x *FleetModel) GetActiveDecodeBytes() int64 {
+	if x != nil {
+		return x.ActiveDecodeBytes
+	}
+	return 0
+}
+
+func (x *FleetModel) GetActiveExecutorCount() int32 {
+	if x != nil {
+		return x.ActiveExecutorCount
+	}
+	return 0
+}
+
+func (x *FleetModel) GetBestMeasuredTokPerSec() float64 {
+	if x != nil {
+		return x.BestMeasuredTokPerSec
+	}
+	return 0
+}
+
 // FleetInstance describes one physical model instance tracked by the router.
 type FleetInstance struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -2930,9 +2984,21 @@ type FleetInstance struct {
 	// NextAttemptRfc3339 is the RFC 3339 timestamp of the next retry when phase is INSTANCE_PHASE_FAILED.
 	NextAttemptRfc3339 string `protobuf:"bytes,12,opt,name=next_attempt_rfc3339,json=nextAttemptRfc3339,proto3" json:"next_attempt_rfc3339,omitempty"`
 	// HasEstimates reports whether the router holds artifact weight metadata to estimate performance across catalog hardware.
-	HasEstimates  bool `protobuf:"varint,13,opt,name=has_estimates,json=hasEstimates,proto3" json:"has_estimates,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	HasEstimates bool `protobuf:"varint,13,opt,name=has_estimates,json=hasEstimates,proto3" json:"has_estimates,omitempty"`
+	// ModelSlug is the deterministic URL-safe slug of the model served by this instance, when model is known.
+	ModelSlug string `protobuf:"bytes,14,opt,name=model_slug,json=modelSlug,proto3" json:"model_slug,omitempty"`
+	// Machine is the matched catalog machine type name (such as "g2-standard-8"), when known.
+	Machine string `protobuf:"bytes,15,opt,name=machine,proto3" json:"machine,omitempty"`
+	// Accelerator summarizes the GPU count and card model (such as "1x NVIDIA L4"), when known.
+	Accelerator string `protobuf:"bytes,16,opt,name=accelerator,proto3" json:"accelerator,omitempty"`
+	// MeasuredTokPerSec is the observed single-stream decode throughput in tokens per second from live traffic on this executor, or 0 when unmeasured.
+	MeasuredTokPerSec float64 `protobuf:"fixed64,17,opt,name=measured_tok_per_sec,json=measuredTokPerSec,proto3" json:"measured_tok_per_sec,omitempty"`
+	// MeasuredMsPerToken is the observed single-stream decode latency in milliseconds per token from live traffic on this executor, or 0 when unmeasured.
+	MeasuredMsPerToken float64 `protobuf:"fixed64,18,opt,name=measured_ms_per_token,json=measuredMsPerToken,proto3" json:"measured_ms_per_token,omitempty"`
+	// RequestsServed is the number of completed inference requests observed by the router on this executor.
+	RequestsServed int64 `protobuf:"varint,19,opt,name=requests_served,json=requestsServed,proto3" json:"requests_served,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *FleetInstance) Reset() {
@@ -3054,6 +3120,48 @@ func (x *FleetInstance) GetHasEstimates() bool {
 		return x.HasEstimates
 	}
 	return false
+}
+
+func (x *FleetInstance) GetModelSlug() string {
+	if x != nil {
+		return x.ModelSlug
+	}
+	return ""
+}
+
+func (x *FleetInstance) GetMachine() string {
+	if x != nil {
+		return x.Machine
+	}
+	return ""
+}
+
+func (x *FleetInstance) GetAccelerator() string {
+	if x != nil {
+		return x.Accelerator
+	}
+	return ""
+}
+
+func (x *FleetInstance) GetMeasuredTokPerSec() float64 {
+	if x != nil {
+		return x.MeasuredTokPerSec
+	}
+	return 0
+}
+
+func (x *FleetInstance) GetMeasuredMsPerToken() float64 {
+	if x != nil {
+		return x.MeasuredMsPerToken
+	}
+	return 0
+}
+
+func (x *FleetInstance) GetRequestsServed() int64 {
+	if x != nil {
+		return x.RequestsServed
+	}
+	return 0
 }
 
 // RouterStatus is the read-only snapshot of the router's models and physical instances
@@ -3596,7 +3704,9 @@ type BenchmarkSummary struct {
 	// TokensMatch reports whether every benchmark mode matched the baseline greedy token prefix.
 	TokensMatch bool `protobuf:"varint,7,opt,name=tokens_match,json=tokensMatch,proto3" json:"tokens_match,omitempty"`
 	// Modes lists the measured results for each benchmark mode in execution order.
-	Modes         []*BenchmarkModeResult `protobuf:"bytes,8,rep,name=modes,proto3" json:"modes,omitempty"`
+	Modes []*BenchmarkModeResult `protobuf:"bytes,8,rep,name=modes,proto3" json:"modes,omitempty"`
+	// Machine is the catalog machine type name (such as "g2-standard-8") where this benchmark ran, when known.
+	Machine       string `protobuf:"bytes,9,opt,name=machine,proto3" json:"machine,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3687,6 +3797,288 @@ func (x *BenchmarkSummary) GetModes() []*BenchmarkModeResult {
 	return nil
 }
 
+func (x *BenchmarkSummary) GetMachine() string {
+	if x != nil {
+		return x.Machine
+	}
+	return ""
+}
+
+// MeasuredHardwarePoint records one measured decode observation matched to a
+// catalog hardware profile for side-by-side comparison against the planner's
+// prediction.
+type MeasuredHardwarePoint struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Label identifies the measured execution mode or live executor source (such as "Optimized (--goal=speed)" or "Live executor").
+	Label string `protobuf:"bytes,1,opt,name=label,proto3" json:"label,omitempty"`
+	// Source identifies whether this observation came from a benchmark suite ("benchmark") or live router traffic ("live").
+	Source string `protobuf:"bytes,2,opt,name=source,proto3" json:"source,omitempty"`
+	// Machine is the matched catalog machine type name (such as "g2-standard-8").
+	Machine string `protobuf:"bytes,3,opt,name=machine,proto3" json:"machine,omitempty"`
+	// MachineKind is the executor hardware identifier reported when measured (such as "gpu:nvidia l4").
+	MachineKind string `protobuf:"bytes,4,opt,name=machine_kind,json=machineKind,proto3" json:"machine_kind,omitempty"`
+	// TokPerSec is the measured single-stream decode throughput in tokens per second.
+	TokPerSec float64 `protobuf:"fixed64,5,opt,name=tok_per_sec,json=tokPerSec,proto3" json:"tok_per_sec,omitempty"`
+	// MsPerToken is the measured single-stream decode latency in milliseconds per token.
+	MsPerToken float64 `protobuf:"fixed64,6,opt,name=ms_per_token,json=msPerToken,proto3" json:"ms_per_token,omitempty"`
+	// PercentOfPredicted is the measured throughput as a percentage of the matching catalog machine's predicted throughput, or 0 when unpredicted.
+	PercentOfPredicted float64 `protobuf:"fixed64,7,opt,name=percent_of_predicted,json=percentOfPredicted,proto3" json:"percent_of_predicted,omitempty"`
+	// PercentOfFloor is the measured throughput as a percentage of the theoretical HBM bandwidth floor, or 0 when unavailable.
+	PercentOfFloor float64 `protobuf:"fixed64,8,opt,name=percent_of_floor,json=percentOfFloor,proto3" json:"percent_of_floor,omitempty"`
+	// IsSpeculative reports whether this measurement used speculative decoding.
+	IsSpeculative bool `protobuf:"varint,9,opt,name=is_speculative,json=isSpeculative,proto3" json:"is_speculative,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *MeasuredHardwarePoint) Reset() {
+	*x = MeasuredHardwarePoint{}
+	mi := &file_proto_vxpu_proto_msgTypes[46]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *MeasuredHardwarePoint) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*MeasuredHardwarePoint) ProtoMessage() {}
+
+func (x *MeasuredHardwarePoint) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_vxpu_proto_msgTypes[46]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use MeasuredHardwarePoint.ProtoReflect.Descriptor instead.
+func (*MeasuredHardwarePoint) Descriptor() ([]byte, []int) {
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{46}
+}
+
+func (x *MeasuredHardwarePoint) GetLabel() string {
+	if x != nil {
+		return x.Label
+	}
+	return ""
+}
+
+func (x *MeasuredHardwarePoint) GetSource() string {
+	if x != nil {
+		return x.Source
+	}
+	return ""
+}
+
+func (x *MeasuredHardwarePoint) GetMachine() string {
+	if x != nil {
+		return x.Machine
+	}
+	return ""
+}
+
+func (x *MeasuredHardwarePoint) GetMachineKind() string {
+	if x != nil {
+		return x.MachineKind
+	}
+	return ""
+}
+
+func (x *MeasuredHardwarePoint) GetTokPerSec() float64 {
+	if x != nil {
+		return x.TokPerSec
+	}
+	return 0
+}
+
+func (x *MeasuredHardwarePoint) GetMsPerToken() float64 {
+	if x != nil {
+		return x.MsPerToken
+	}
+	return 0
+}
+
+func (x *MeasuredHardwarePoint) GetPercentOfPredicted() float64 {
+	if x != nil {
+		return x.PercentOfPredicted
+	}
+	return 0
+}
+
+func (x *MeasuredHardwarePoint) GetPercentOfFloor() float64 {
+	if x != nil {
+		return x.PercentOfFloor
+	}
+	return 0
+}
+
+func (x *MeasuredHardwarePoint) GetIsSpeculative() bool {
+	if x != nil {
+		return x.IsSpeculative
+	}
+	return false
+}
+
+// ModelDetail is the read-only model-centric payload served at GET /models/{slug}
+// and exported to models/{slug}/model.json in static management UI snapshots.
+type ModelDetail struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Model is the Hugging Face repository or logical model name.
+	Model string `protobuf:"bytes,1,opt,name=model,proto3" json:"model,omitempty"`
+	// Slug is the deterministic URL-safe and static-site-safe identifier for this model.
+	Slug string `protobuf:"bytes,2,opt,name=slug,proto3" json:"slug,omitempty"`
+	// Commit is the resolved repository commit when known.
+	Commit string `protobuf:"bytes,3,opt,name=commit,proto3" json:"commit,omitempty"`
+	// Artifact is the primary compiled artifact reference when known.
+	Artifact string `protobuf:"bytes,4,opt,name=artifact,proto3" json:"artifact,omitempty"`
+	// DenseBytes is the total size in bytes of weights bound or stacked into the compiled graphs, when known.
+	DenseBytes int64 `protobuf:"varint,5,opt,name=dense_bytes,json=denseBytes,proto3" json:"dense_bytes,omitempty"`
+	// ExpertBytes is the total size in bytes of external routed experts held outside the compiled graphs, when known.
+	ExpertBytes int64 `protobuf:"varint,6,opt,name=expert_bytes,json=expertBytes,proto3" json:"expert_bytes,omitempty"`
+	// ActiveDecodeBytes is the estimated weight bytes read during one single-token decode step, when known.
+	ActiveDecodeBytes int64 `protobuf:"varint,7,opt,name=active_decode_bytes,json=activeDecodeBytes,proto3" json:"active_decode_bytes,omitempty"`
+	// CurrentMachine is the catalog machine name of an active executor for this model, when matched.
+	CurrentMachine string `protobuf:"bytes,8,opt,name=current_machine,json=currentMachine,proto3" json:"current_machine,omitempty"`
+	// CurrentMachineKind is the hardware identifier of an active executor for this model, when known.
+	CurrentMachineKind string `protobuf:"bytes,9,opt,name=current_machine_kind,json=currentMachineKind,proto3" json:"current_machine_kind,omitempty"`
+	// Estimates lists the planner's predicted performance across catalog GPU and CPU machines.
+	Estimates []*HardwareEstimate `protobuf:"bytes,10,rep,name=estimates,proto3" json:"estimates,omitempty"`
+	// Benchmarks lists measured benchmark summaries captured for this model.
+	Benchmarks []*BenchmarkSummary `protobuf:"bytes,11,rep,name=benchmarks,proto3" json:"benchmarks,omitempty"`
+	// Measured lists measured decode observations matched to catalog machines for direct comparison against estimates.
+	Measured []*MeasuredHardwarePoint `protobuf:"bytes,12,rep,name=measured,proto3" json:"measured,omitempty"`
+	// Instances lists all active or recorded executor instances serving this model.
+	Instances     []*FleetInstance `protobuf:"bytes,13,rep,name=instances,proto3" json:"instances,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ModelDetail) Reset() {
+	*x = ModelDetail{}
+	mi := &file_proto_vxpu_proto_msgTypes[47]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ModelDetail) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ModelDetail) ProtoMessage() {}
+
+func (x *ModelDetail) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_vxpu_proto_msgTypes[47]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ModelDetail.ProtoReflect.Descriptor instead.
+func (*ModelDetail) Descriptor() ([]byte, []int) {
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{47}
+}
+
+func (x *ModelDetail) GetModel() string {
+	if x != nil {
+		return x.Model
+	}
+	return ""
+}
+
+func (x *ModelDetail) GetSlug() string {
+	if x != nil {
+		return x.Slug
+	}
+	return ""
+}
+
+func (x *ModelDetail) GetCommit() string {
+	if x != nil {
+		return x.Commit
+	}
+	return ""
+}
+
+func (x *ModelDetail) GetArtifact() string {
+	if x != nil {
+		return x.Artifact
+	}
+	return ""
+}
+
+func (x *ModelDetail) GetDenseBytes() int64 {
+	if x != nil {
+		return x.DenseBytes
+	}
+	return 0
+}
+
+func (x *ModelDetail) GetExpertBytes() int64 {
+	if x != nil {
+		return x.ExpertBytes
+	}
+	return 0
+}
+
+func (x *ModelDetail) GetActiveDecodeBytes() int64 {
+	if x != nil {
+		return x.ActiveDecodeBytes
+	}
+	return 0
+}
+
+func (x *ModelDetail) GetCurrentMachine() string {
+	if x != nil {
+		return x.CurrentMachine
+	}
+	return ""
+}
+
+func (x *ModelDetail) GetCurrentMachineKind() string {
+	if x != nil {
+		return x.CurrentMachineKind
+	}
+	return ""
+}
+
+func (x *ModelDetail) GetEstimates() []*HardwareEstimate {
+	if x != nil {
+		return x.Estimates
+	}
+	return nil
+}
+
+func (x *ModelDetail) GetBenchmarks() []*BenchmarkSummary {
+	if x != nil {
+		return x.Benchmarks
+	}
+	return nil
+}
+
+func (x *ModelDetail) GetMeasured() []*MeasuredHardwarePoint {
+	if x != nil {
+		return x.Measured
+	}
+	return nil
+}
+
+func (x *ModelDetail) GetInstances() []*FleetInstance {
+	if x != nil {
+		return x.Instances
+	}
+	return nil
+}
+
 // StaticSnapshotMetadata records provenance and optional measured benchmark
 // summaries for an exported read-only static management UI directory.
 type StaticSnapshotMetadata struct {
@@ -3707,7 +4099,7 @@ type StaticSnapshotMetadata struct {
 
 func (x *StaticSnapshotMetadata) Reset() {
 	*x = StaticSnapshotMetadata{}
-	mi := &file_proto_vxpu_proto_msgTypes[46]
+	mi := &file_proto_vxpu_proto_msgTypes[48]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3719,7 +4111,7 @@ func (x *StaticSnapshotMetadata) String() string {
 func (*StaticSnapshotMetadata) ProtoMessage() {}
 
 func (x *StaticSnapshotMetadata) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_vxpu_proto_msgTypes[46]
+	mi := &file_proto_vxpu_proto_msgTypes[48]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3732,7 +4124,7 @@ func (x *StaticSnapshotMetadata) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StaticSnapshotMetadata.ProtoReflect.Descriptor instead.
 func (*StaticSnapshotMetadata) Descriptor() ([]byte, []int) {
-	return file_proto_vxpu_proto_rawDescGZIP(), []int{46}
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{48}
 }
 
 func (x *StaticSnapshotMetadata) GetCommit() string {
@@ -3980,12 +4372,19 @@ const file_proto_vxpu_proto_rawDesc = "" +
 	"\atargets\x18\x06 \x03(\v2\x17.vxpu.BodyCompileTargetR\atargets\x12\x18\n" +
 	"\aprogram\x18\a \x01(\tR\aprogram\"[\n" +
 	"\x15CompileBodiesResponse\x12B\n" +
-	"\boutcomes\x18\x01 \x03(\v2&.vxpu.plan.v1alpha1.BodyCompileOutcomeR\boutcomes\"V\n" +
+	"\boutcomes\x18\x01 \x03(\v2&.vxpu.plan.v1alpha1.BodyCompileOutcomeR\boutcomes\"\xcc\x02\n" +
 	"\n" +
 	"FleetModel\x12\x14\n" +
 	"\x05model\x18\x01 \x01(\tR\x05model\x12\x16\n" +
 	"\x06commit\x18\x02 \x01(\tR\x06commit\x12\x1a\n" +
-	"\bartifact\x18\x03 \x01(\tR\bartifact\"\xbc\x03\n" +
+	"\bartifact\x18\x03 \x01(\tR\bartifact\x12\x12\n" +
+	"\x04slug\x18\x04 \x01(\tR\x04slug\x12\x1f\n" +
+	"\vdense_bytes\x18\x05 \x01(\x03R\n" +
+	"denseBytes\x12!\n" +
+	"\fexpert_bytes\x18\x06 \x01(\x03R\vexpertBytes\x12.\n" +
+	"\x13active_decode_bytes\x18\a \x01(\x03R\x11activeDecodeBytes\x122\n" +
+	"\x15active_executor_count\x18\b \x01(\x05R\x13activeExecutorCount\x128\n" +
+	"\x19best_measured_tok_per_sec\x18\t \x01(\x01R\x15bestMeasuredTokPerSec\"\xa4\x05\n" +
 	"\rFleetInstance\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05model\x18\x02 \x01(\tR\x05model\x12\x1a\n" +
@@ -4003,7 +4402,14 @@ const file_proto_vxpu_proto_rawDesc = "" +
 	"\n" +
 	"last_error\x18\v \x01(\tR\tlastError\x120\n" +
 	"\x14next_attempt_rfc3339\x18\f \x01(\tR\x12nextAttemptRfc3339\x12#\n" +
-	"\rhas_estimates\x18\r \x01(\bR\fhasEstimates\"k\n" +
+	"\rhas_estimates\x18\r \x01(\bR\fhasEstimates\x12\x1d\n" +
+	"\n" +
+	"model_slug\x18\x0e \x01(\tR\tmodelSlug\x12\x18\n" +
+	"\amachine\x18\x0f \x01(\tR\amachine\x12 \n" +
+	"\vaccelerator\x18\x10 \x01(\tR\vaccelerator\x12/\n" +
+	"\x14measured_tok_per_sec\x18\x11 \x01(\x01R\x11measuredTokPerSec\x121\n" +
+	"\x15measured_ms_per_token\x18\x12 \x01(\x01R\x12measuredMsPerToken\x12'\n" +
+	"\x0frequests_served\x18\x13 \x01(\x03R\x0erequestsServed\"k\n" +
 	"\fRouterStatus\x12(\n" +
 	"\x06models\x18\x01 \x03(\v2\x10.vxpu.FleetModelR\x06models\x121\n" +
 	"\tinstances\x18\x02 \x03(\v2\x13.vxpu.FleetInstanceR\tinstances\"\xae\x05\n" +
@@ -4056,7 +4462,7 @@ const file_proto_vxpu_proto_rawDesc = "" +
 	"\x11speculation_depth\x18\n" +
 	" \x01(\x05R\x10speculationDepth\x123\n" +
 	"\x16accepted_drafts_a_step\x18\v \x01(\x01R\x13acceptedDraftsAStep\x122\n" +
-	"\x16tokens_a_stream_a_step\x18\f \x01(\x01R\x12tokensAStreamAStep\"\xd1\x02\n" +
+	"\x16tokens_a_stream_a_step\x18\f \x01(\x01R\x12tokensAStreamAStep\"\xeb\x02\n" +
 	"\x10BenchmarkSummary\x12\x14\n" +
 	"\x05model\x18\x01 \x01(\tR\x05model\x12!\n" +
 	"\fmachine_kind\x18\x02 \x01(\tR\vmachineKind\x12#\n" +
@@ -4065,7 +4471,37 @@ const file_proto_vxpu_proto_rawDesc = "" +
 	"\x12floor_ms_per_token\x18\x05 \x01(\x01R\x0ffloorMsPerToken\x12)\n" +
 	"\x11floor_tok_per_sec\x18\x06 \x01(\x01R\x0efloorTokPerSec\x12!\n" +
 	"\ftokens_match\x18\a \x01(\bR\vtokensMatch\x12/\n" +
-	"\x05modes\x18\b \x03(\v2\x19.vxpu.BenchmarkModeResultR\x05modes\"\xcc\x01\n" +
+	"\x05modes\x18\b \x03(\v2\x19.vxpu.BenchmarkModeResultR\x05modes\x12\x18\n" +
+	"\amachine\x18\t \x01(\tR\amachine\"\xc7\x02\n" +
+	"\x15MeasuredHardwarePoint\x12\x14\n" +
+	"\x05label\x18\x01 \x01(\tR\x05label\x12\x16\n" +
+	"\x06source\x18\x02 \x01(\tR\x06source\x12\x18\n" +
+	"\amachine\x18\x03 \x01(\tR\amachine\x12!\n" +
+	"\fmachine_kind\x18\x04 \x01(\tR\vmachineKind\x12\x1e\n" +
+	"\vtok_per_sec\x18\x05 \x01(\x01R\ttokPerSec\x12 \n" +
+	"\fms_per_token\x18\x06 \x01(\x01R\n" +
+	"msPerToken\x120\n" +
+	"\x14percent_of_predicted\x18\a \x01(\x01R\x12percentOfPredicted\x12(\n" +
+	"\x10percent_of_floor\x18\b \x01(\x01R\x0epercentOfFloor\x12%\n" +
+	"\x0eis_speculative\x18\t \x01(\bR\risSpeculative\"\x94\x04\n" +
+	"\vModelDetail\x12\x14\n" +
+	"\x05model\x18\x01 \x01(\tR\x05model\x12\x12\n" +
+	"\x04slug\x18\x02 \x01(\tR\x04slug\x12\x16\n" +
+	"\x06commit\x18\x03 \x01(\tR\x06commit\x12\x1a\n" +
+	"\bartifact\x18\x04 \x01(\tR\bartifact\x12\x1f\n" +
+	"\vdense_bytes\x18\x05 \x01(\x03R\n" +
+	"denseBytes\x12!\n" +
+	"\fexpert_bytes\x18\x06 \x01(\x03R\vexpertBytes\x12.\n" +
+	"\x13active_decode_bytes\x18\a \x01(\x03R\x11activeDecodeBytes\x12'\n" +
+	"\x0fcurrent_machine\x18\b \x01(\tR\x0ecurrentMachine\x120\n" +
+	"\x14current_machine_kind\x18\t \x01(\tR\x12currentMachineKind\x124\n" +
+	"\testimates\x18\n" +
+	" \x03(\v2\x16.vxpu.HardwareEstimateR\testimates\x126\n" +
+	"\n" +
+	"benchmarks\x18\v \x03(\v2\x16.vxpu.BenchmarkSummaryR\n" +
+	"benchmarks\x127\n" +
+	"\bmeasured\x18\f \x03(\v2\x1b.vxpu.MeasuredHardwarePointR\bmeasured\x121\n" +
+	"\tinstances\x18\r \x03(\v2\x13.vxpu.FleetInstanceR\tinstances\"\xcc\x01\n" +
 	"\x16StaticSnapshotMetadata\x12\x16\n" +
 	"\x06commit\x18\x01 \x01(\tR\x06commit\x12.\n" +
 	"\x13captured_at_rfc3339\x18\x02 \x01(\tR\x11capturedAtRfc3339\x12\x16\n" +
@@ -4134,7 +4570,7 @@ func file_proto_vxpu_proto_rawDescGZIP() []byte {
 }
 
 var file_proto_vxpu_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
-var file_proto_vxpu_proto_msgTypes = make([]protoimpl.MessageInfo, 49)
+var file_proto_vxpu_proto_msgTypes = make([]protoimpl.MessageInfo, 51)
 var file_proto_vxpu_proto_goTypes = []any{
 	(Telemetry)(0),                      // 0: vxpu.Telemetry
 	(LoadState)(0),                      // 1: vxpu.LoadState
@@ -4185,24 +4621,26 @@ var file_proto_vxpu_proto_goTypes = []any{
 	(*InstanceEstimates)(nil),           // 46: vxpu.InstanceEstimates
 	(*BenchmarkModeResult)(nil),         // 47: vxpu.BenchmarkModeResult
 	(*BenchmarkSummary)(nil),            // 48: vxpu.BenchmarkSummary
-	(*StaticSnapshotMetadata)(nil),      // 49: vxpu.StaticSnapshotMetadata
-	nil,                                 // 50: vxpu.LoadModelRequest.PlanEntry
-	nil,                                 // 51: vxpu.RegisterModelRequest.PlanEntry
-	(*v1alpha1.PlanFile)(nil),           // 52: vxpu.plan.v1alpha1.PlanFile
-	(v1alpha1.PlanGoal)(0),              // 53: vxpu.plan.v1alpha1.PlanGoal
-	(*v1alpha1.GoldenFile)(nil),         // 54: vxpu.plan.v1alpha1.GoldenFile
-	(*v1alpha1.Package)(nil),            // 55: vxpu.plan.v1alpha1.Package
-	(*v1alpha1.PackageReport)(nil),      // 56: vxpu.plan.v1alpha1.PackageReport
-	(*v1alpha1.BodyCompileOutcome)(nil), // 57: vxpu.plan.v1alpha1.BodyCompileOutcome
+	(*MeasuredHardwarePoint)(nil),       // 49: vxpu.MeasuredHardwarePoint
+	(*ModelDetail)(nil),                 // 50: vxpu.ModelDetail
+	(*StaticSnapshotMetadata)(nil),      // 51: vxpu.StaticSnapshotMetadata
+	nil,                                 // 52: vxpu.LoadModelRequest.PlanEntry
+	nil,                                 // 53: vxpu.RegisterModelRequest.PlanEntry
+	(*v1alpha1.PlanFile)(nil),           // 54: vxpu.plan.v1alpha1.PlanFile
+	(v1alpha1.PlanGoal)(0),              // 55: vxpu.plan.v1alpha1.PlanGoal
+	(*v1alpha1.GoldenFile)(nil),         // 56: vxpu.plan.v1alpha1.GoldenFile
+	(*v1alpha1.Package)(nil),            // 57: vxpu.plan.v1alpha1.Package
+	(*v1alpha1.PackageReport)(nil),      // 58: vxpu.plan.v1alpha1.PackageReport
+	(*v1alpha1.BodyCompileOutcome)(nil), // 59: vxpu.plan.v1alpha1.BodyCompileOutcome
 }
 var file_proto_vxpu_proto_depIdxs = []int32{
-	50, // 0: vxpu.LoadModelRequest.plan:type_name -> vxpu.LoadModelRequest.PlanEntry
-	52, // 1: vxpu.LoadModelRequest.plan_file:type_name -> vxpu.plan.v1alpha1.PlanFile
-	53, // 2: vxpu.LoadModelRequest.goal:type_name -> vxpu.plan.v1alpha1.PlanGoal
-	51, // 3: vxpu.RegisterModelRequest.plan:type_name -> vxpu.RegisterModelRequest.PlanEntry
-	54, // 4: vxpu.RegisterModelRequest.golden:type_name -> vxpu.plan.v1alpha1.GoldenFile
-	52, // 5: vxpu.RegisterModelRequest.plan_file:type_name -> vxpu.plan.v1alpha1.PlanFile
-	53, // 6: vxpu.RegisterModelRequest.goal:type_name -> vxpu.plan.v1alpha1.PlanGoal
+	52, // 0: vxpu.LoadModelRequest.plan:type_name -> vxpu.LoadModelRequest.PlanEntry
+	54, // 1: vxpu.LoadModelRequest.plan_file:type_name -> vxpu.plan.v1alpha1.PlanFile
+	55, // 2: vxpu.LoadModelRequest.goal:type_name -> vxpu.plan.v1alpha1.PlanGoal
+	53, // 3: vxpu.RegisterModelRequest.plan:type_name -> vxpu.RegisterModelRequest.PlanEntry
+	56, // 4: vxpu.RegisterModelRequest.golden:type_name -> vxpu.plan.v1alpha1.GoldenFile
+	54, // 5: vxpu.RegisterModelRequest.plan_file:type_name -> vxpu.plan.v1alpha1.PlanFile
+	55, // 6: vxpu.RegisterModelRequest.goal:type_name -> vxpu.plan.v1alpha1.PlanGoal
 	10, // 7: vxpu.ChatResponse.speculation:type_name -> vxpu.SpeculationStats
 	9,  // 8: vxpu.ExecuteChatRequest.request:type_name -> vxpu.ChatRequest
 	0,  // 9: vxpu.ExecuteChatRequest.telemetry:type_name -> vxpu.Telemetry
@@ -4211,71 +4649,75 @@ var file_proto_vxpu_proto_depIdxs = []int32{
 	14, // 12: vxpu.ExecuteRequest.request:type_name -> vxpu.GenerateRequest
 	0,  // 13: vxpu.ExecuteRequest.telemetry:type_name -> vxpu.Telemetry
 	15, // 14: vxpu.ExecuteResponse.response:type_name -> vxpu.GenerateResponse
-	52, // 15: vxpu.ExecuteResponse.run_record:type_name -> vxpu.plan.v1alpha1.PlanFile
+	54, // 15: vxpu.ExecuteResponse.run_record:type_name -> vxpu.plan.v1alpha1.PlanFile
 	1,  // 16: vxpu.ServeRangeResponse.state:type_name -> vxpu.LoadState
 	1,  // 17: vxpu.GetLoadResponse.state:type_name -> vxpu.LoadState
 	32, // 18: vxpu.TokenizeChatRequest.messages:type_name -> vxpu.ChatMessage
-	52, // 19: vxpu.CompileRequest.plan:type_name -> vxpu.plan.v1alpha1.PlanFile
-	55, // 20: vxpu.CompileRequest.packages:type_name -> vxpu.plan.v1alpha1.Package
-	56, // 21: vxpu.CompileResponse.report:type_name -> vxpu.plan.v1alpha1.PackageReport
-	52, // 22: vxpu.CompileBodiesRequest.plan:type_name -> vxpu.plan.v1alpha1.PlanFile
+	54, // 19: vxpu.CompileRequest.plan:type_name -> vxpu.plan.v1alpha1.PlanFile
+	57, // 20: vxpu.CompileRequest.packages:type_name -> vxpu.plan.v1alpha1.Package
+	58, // 21: vxpu.CompileResponse.report:type_name -> vxpu.plan.v1alpha1.PackageReport
+	54, // 22: vxpu.CompileBodiesRequest.plan:type_name -> vxpu.plan.v1alpha1.PlanFile
 	39, // 23: vxpu.CompileBodiesRequest.targets:type_name -> vxpu.BodyCompileTarget
-	57, // 24: vxpu.CompileBodiesResponse.outcomes:type_name -> vxpu.plan.v1alpha1.BodyCompileOutcome
+	59, // 24: vxpu.CompileBodiesResponse.outcomes:type_name -> vxpu.plan.v1alpha1.BodyCompileOutcome
 	2,  // 25: vxpu.FleetInstance.phase:type_name -> vxpu.InstancePhase
 	42, // 26: vxpu.RouterStatus.models:type_name -> vxpu.FleetModel
 	43, // 27: vxpu.RouterStatus.instances:type_name -> vxpu.FleetInstance
 	45, // 28: vxpu.InstanceEstimates.estimates:type_name -> vxpu.HardwareEstimate
 	47, // 29: vxpu.BenchmarkSummary.modes:type_name -> vxpu.BenchmarkModeResult
-	48, // 30: vxpu.StaticSnapshotMetadata.benchmarks:type_name -> vxpu.BenchmarkSummary
-	3,  // 31: vxpu.Engine.LoadModel:input_type -> vxpu.LoadModelRequest
-	5,  // 32: vxpu.Engine.RegisterModel:input_type -> vxpu.RegisterModelRequest
-	7,  // 33: vxpu.Engine.NewSession:input_type -> vxpu.NewSessionRequest
-	9,  // 34: vxpu.Engine.Chat:input_type -> vxpu.ChatRequest
-	14, // 35: vxpu.Engine.Generate:input_type -> vxpu.GenerateRequest
-	18, // 36: vxpu.Engine.GetModelStats:input_type -> vxpu.GetModelStatsRequest
-	22, // 37: vxpu.Engine.ExplainModel:input_type -> vxpu.ExplainModelRequest
-	33, // 38: vxpu.Engine.TokenizeChat:input_type -> vxpu.TokenizeChatRequest
-	35, // 39: vxpu.Engine.GetVocab:input_type -> vxpu.GetVocabRequest
-	3,  // 40: vxpu.Executor.LoadModel:input_type -> vxpu.LoadModelRequest
-	7,  // 41: vxpu.Executor.NewSession:input_type -> vxpu.NewSessionRequest
-	12, // 42: vxpu.Executor.ExecuteChat:input_type -> vxpu.ExecuteChatRequest
-	16, // 43: vxpu.Executor.Execute:input_type -> vxpu.ExecuteRequest
-	20, // 44: vxpu.Executor.Describe:input_type -> vxpu.DescribeRequest
-	24, // 45: vxpu.Executor.DescribeNodes:input_type -> vxpu.DescribeNodesRequest
-	26, // 46: vxpu.Executor.ServeNodes:input_type -> vxpu.ServeNodesRequest
-	28, // 47: vxpu.Executor.ServeRange:input_type -> vxpu.ServeRangeRequest
-	30, // 48: vxpu.Executor.GetLoad:input_type -> vxpu.GetLoadRequest
-	33, // 49: vxpu.Executor.TokenizeChat:input_type -> vxpu.TokenizeChatRequest
-	35, // 50: vxpu.Executor.GetVocab:input_type -> vxpu.GetVocabRequest
-	37, // 51: vxpu.Compiler.Compile:input_type -> vxpu.CompileRequest
-	40, // 52: vxpu.Compiler.CompileBodies:input_type -> vxpu.CompileBodiesRequest
-	4,  // 53: vxpu.Engine.LoadModel:output_type -> vxpu.LoadModelResponse
-	6,  // 54: vxpu.Engine.RegisterModel:output_type -> vxpu.RegisterModelResponse
-	8,  // 55: vxpu.Engine.NewSession:output_type -> vxpu.NewSessionResponse
-	11, // 56: vxpu.Engine.Chat:output_type -> vxpu.ChatResponse
-	15, // 57: vxpu.Engine.Generate:output_type -> vxpu.GenerateResponse
-	19, // 58: vxpu.Engine.GetModelStats:output_type -> vxpu.GetModelStatsResponse
-	23, // 59: vxpu.Engine.ExplainModel:output_type -> vxpu.ExplainModelResponse
-	34, // 60: vxpu.Engine.TokenizeChat:output_type -> vxpu.TokenizeChatResponse
-	36, // 61: vxpu.Engine.GetVocab:output_type -> vxpu.GetVocabResponse
-	4,  // 62: vxpu.Executor.LoadModel:output_type -> vxpu.LoadModelResponse
-	8,  // 63: vxpu.Executor.NewSession:output_type -> vxpu.NewSessionResponse
-	13, // 64: vxpu.Executor.ExecuteChat:output_type -> vxpu.ExecuteChatResponse
-	17, // 65: vxpu.Executor.Execute:output_type -> vxpu.ExecuteResponse
-	21, // 66: vxpu.Executor.Describe:output_type -> vxpu.DescribeResponse
-	25, // 67: vxpu.Executor.DescribeNodes:output_type -> vxpu.DescribeNodesResponse
-	27, // 68: vxpu.Executor.ServeNodes:output_type -> vxpu.ServeNodesResponse
-	29, // 69: vxpu.Executor.ServeRange:output_type -> vxpu.ServeRangeResponse
-	31, // 70: vxpu.Executor.GetLoad:output_type -> vxpu.GetLoadResponse
-	34, // 71: vxpu.Executor.TokenizeChat:output_type -> vxpu.TokenizeChatResponse
-	36, // 72: vxpu.Executor.GetVocab:output_type -> vxpu.GetVocabResponse
-	38, // 73: vxpu.Compiler.Compile:output_type -> vxpu.CompileResponse
-	41, // 74: vxpu.Compiler.CompileBodies:output_type -> vxpu.CompileBodiesResponse
-	53, // [53:75] is the sub-list for method output_type
-	31, // [31:53] is the sub-list for method input_type
-	31, // [31:31] is the sub-list for extension type_name
-	31, // [31:31] is the sub-list for extension extendee
-	0,  // [0:31] is the sub-list for field type_name
+	45, // 30: vxpu.ModelDetail.estimates:type_name -> vxpu.HardwareEstimate
+	48, // 31: vxpu.ModelDetail.benchmarks:type_name -> vxpu.BenchmarkSummary
+	49, // 32: vxpu.ModelDetail.measured:type_name -> vxpu.MeasuredHardwarePoint
+	43, // 33: vxpu.ModelDetail.instances:type_name -> vxpu.FleetInstance
+	48, // 34: vxpu.StaticSnapshotMetadata.benchmarks:type_name -> vxpu.BenchmarkSummary
+	3,  // 35: vxpu.Engine.LoadModel:input_type -> vxpu.LoadModelRequest
+	5,  // 36: vxpu.Engine.RegisterModel:input_type -> vxpu.RegisterModelRequest
+	7,  // 37: vxpu.Engine.NewSession:input_type -> vxpu.NewSessionRequest
+	9,  // 38: vxpu.Engine.Chat:input_type -> vxpu.ChatRequest
+	14, // 39: vxpu.Engine.Generate:input_type -> vxpu.GenerateRequest
+	18, // 40: vxpu.Engine.GetModelStats:input_type -> vxpu.GetModelStatsRequest
+	22, // 41: vxpu.Engine.ExplainModel:input_type -> vxpu.ExplainModelRequest
+	33, // 42: vxpu.Engine.TokenizeChat:input_type -> vxpu.TokenizeChatRequest
+	35, // 43: vxpu.Engine.GetVocab:input_type -> vxpu.GetVocabRequest
+	3,  // 44: vxpu.Executor.LoadModel:input_type -> vxpu.LoadModelRequest
+	7,  // 45: vxpu.Executor.NewSession:input_type -> vxpu.NewSessionRequest
+	12, // 46: vxpu.Executor.ExecuteChat:input_type -> vxpu.ExecuteChatRequest
+	16, // 47: vxpu.Executor.Execute:input_type -> vxpu.ExecuteRequest
+	20, // 48: vxpu.Executor.Describe:input_type -> vxpu.DescribeRequest
+	24, // 49: vxpu.Executor.DescribeNodes:input_type -> vxpu.DescribeNodesRequest
+	26, // 50: vxpu.Executor.ServeNodes:input_type -> vxpu.ServeNodesRequest
+	28, // 51: vxpu.Executor.ServeRange:input_type -> vxpu.ServeRangeRequest
+	30, // 52: vxpu.Executor.GetLoad:input_type -> vxpu.GetLoadRequest
+	33, // 53: vxpu.Executor.TokenizeChat:input_type -> vxpu.TokenizeChatRequest
+	35, // 54: vxpu.Executor.GetVocab:input_type -> vxpu.GetVocabRequest
+	37, // 55: vxpu.Compiler.Compile:input_type -> vxpu.CompileRequest
+	40, // 56: vxpu.Compiler.CompileBodies:input_type -> vxpu.CompileBodiesRequest
+	4,  // 57: vxpu.Engine.LoadModel:output_type -> vxpu.LoadModelResponse
+	6,  // 58: vxpu.Engine.RegisterModel:output_type -> vxpu.RegisterModelResponse
+	8,  // 59: vxpu.Engine.NewSession:output_type -> vxpu.NewSessionResponse
+	11, // 60: vxpu.Engine.Chat:output_type -> vxpu.ChatResponse
+	15, // 61: vxpu.Engine.Generate:output_type -> vxpu.GenerateResponse
+	19, // 62: vxpu.Engine.GetModelStats:output_type -> vxpu.GetModelStatsResponse
+	23, // 63: vxpu.Engine.ExplainModel:output_type -> vxpu.ExplainModelResponse
+	34, // 64: vxpu.Engine.TokenizeChat:output_type -> vxpu.TokenizeChatResponse
+	36, // 65: vxpu.Engine.GetVocab:output_type -> vxpu.GetVocabResponse
+	4,  // 66: vxpu.Executor.LoadModel:output_type -> vxpu.LoadModelResponse
+	8,  // 67: vxpu.Executor.NewSession:output_type -> vxpu.NewSessionResponse
+	13, // 68: vxpu.Executor.ExecuteChat:output_type -> vxpu.ExecuteChatResponse
+	17, // 69: vxpu.Executor.Execute:output_type -> vxpu.ExecuteResponse
+	21, // 70: vxpu.Executor.Describe:output_type -> vxpu.DescribeResponse
+	25, // 71: vxpu.Executor.DescribeNodes:output_type -> vxpu.DescribeNodesResponse
+	27, // 72: vxpu.Executor.ServeNodes:output_type -> vxpu.ServeNodesResponse
+	29, // 73: vxpu.Executor.ServeRange:output_type -> vxpu.ServeRangeResponse
+	31, // 74: vxpu.Executor.GetLoad:output_type -> vxpu.GetLoadResponse
+	34, // 75: vxpu.Executor.TokenizeChat:output_type -> vxpu.TokenizeChatResponse
+	36, // 76: vxpu.Executor.GetVocab:output_type -> vxpu.GetVocabResponse
+	38, // 77: vxpu.Compiler.Compile:output_type -> vxpu.CompileResponse
+	41, // 78: vxpu.Compiler.CompileBodies:output_type -> vxpu.CompileBodiesResponse
+	57, // [57:79] is the sub-list for method output_type
+	35, // [35:57] is the sub-list for method input_type
+	35, // [35:35] is the sub-list for extension type_name
+	35, // [35:35] is the sub-list for extension extendee
+	0,  // [0:35] is the sub-list for field type_name
 }
 
 func init() { file_proto_vxpu_proto_init() }
@@ -4292,7 +4734,7 @@ func file_proto_vxpu_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_vxpu_proto_rawDesc), len(file_proto_vxpu_proto_rawDesc)),
 			NumEnums:      3,
-			NumMessages:   49,
+			NumMessages:   51,
 			NumExtensions: 0,
 			NumServices:   3,
 		},

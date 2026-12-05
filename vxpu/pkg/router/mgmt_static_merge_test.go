@@ -15,6 +15,7 @@
 package router
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -178,10 +179,12 @@ func TestMergeStaticSiteDirs(t *testing.T) {
 	for _, want := range []string{
 		"Read-only snapshot",
 		"2 models",
-		"2 physical instances",
+		"2 active executors",
 		"2026-12-04T07:25:00Z",
 		"Qwen/Qwen3-30B-A3B-GPTQ-Int4",
 		"google/gemma-4-E4B-it",
+		"models/qwen-qwen3-30b-a3b-gptq-int4/index.html",
+		"models/google-gemma-4-e4b-it/index.html",
 		"48.50",
 		"24.30",
 		"instances/inst-qwen3-30b-aaaa1111/plan.html",
@@ -193,6 +196,48 @@ func TestMergeStaticSiteDirs(t *testing.T) {
 	} {
 		if !strings.Contains(indexHTML, want) {
 			t.Errorf("merged index.html missing %q", want)
+		}
+	}
+
+	// Verify both models received their own merged model detail pages with their own benchmarks and executors.
+	for _, wantModel := range []struct {
+		model     string
+		slug      string
+		instKey   string
+		tokPerSec string
+		otherName string
+	}{
+		{
+			model:     "Qwen/Qwen3-30B-A3B-GPTQ-Int4",
+			slug:      "qwen-qwen3-30b-a3b-gptq-int4",
+			instKey:   "inst-qwen3-30b-aaaa1111",
+			tokPerSec: "48.50",
+			otherName: "google/gemma-4-E4B-it",
+		},
+		{
+			model:     "google/gemma-4-E4B-it",
+			slug:      "google-gemma-4-e4b-it",
+			instKey:   "inst-gemma4-e4b-bbbb2222",
+			tokPerSec: "24.30",
+			otherName: "Qwen/Qwen3-30B-A3B-GPTQ-Int4",
+		},
+	} {
+		detail := readProtoJSONFile[pb.ModelDetail](t, filepath.Join(mergedDir, "models", wantModel.slug, "model.json"))
+		if detail.GetModel() != wantModel.model || detail.GetSlug() != wantModel.slug {
+			t.Errorf("merged model.json for %s got model=%q slug=%q", wantModel.slug, detail.GetModel(), detail.GetSlug())
+		}
+		if len(detail.GetInstances()) != 1 || detail.GetInstances()[0].GetKey() != wantModel.instKey {
+			t.Errorf("merged model.json for %s instances = %+v, want only %s", wantModel.slug, detail.GetInstances(), wantModel.instKey)
+		}
+		if len(detail.GetBenchmarks()) != 1 || len(detail.GetMeasured()) == 0 {
+			t.Errorf("merged model.json for %s missing benchmarks/measured: benchmarks=%d measured=%d", wantModel.slug, len(detail.GetBenchmarks()), len(detail.GetMeasured()))
+		}
+		modelHTML := readStringFile(t, filepath.Join(mergedDir, "models", wantModel.slug, "index.html"))
+		if !strings.Contains(modelHTML, wantModel.tokPerSec) || !strings.Contains(modelHTML, "g2-standard-8") {
+			t.Errorf("merged models/%s/index.html missing expected benchmark %q or g2-standard-8", wantModel.slug, wantModel.tokPerSec)
+		}
+		if strings.Contains(modelHTML, wantModel.otherName) {
+			t.Errorf("merged models/%s/index.html leaked unrelated model %q", wantModel.slug, wantModel.otherName)
 		}
 	}
 
@@ -305,4 +350,58 @@ func TestMergeStaticSiteDirsPreservesGenuineSuffixedKey(t *testing.T) {
 		}
 	}
 	assertStaticSiteIntegrity(t, mergedDir, nil)
+}
+
+func TestStaticAndMergeSlugConsistencyWithBenchmarkCollision(t *testing.T) {
+	// Snapshot A has FleetModel "org/foo-bar"; Snapshot B has a benchmark-only entry
+	// "org/foo_bar" whose normalized base slug collides with "org/foo-bar".
+	snapA := &StaticSiteSnapshot{
+		Status: &pb.RouterStatus{
+			Models: []*pb.FleetModel{{Model: "org/foo-bar"}},
+			Instances: []*pb.FleetInstance{{
+				Key:   "inst-a",
+				Model: "org/foo-bar",
+				Phase: pb.InstancePhase_INSTANCE_PHASE_PASSED,
+			}},
+		},
+		Metadata: &pb.StaticSnapshotMetadata{CapturedAtRfc3339: "2026-12-05T00:00:00Z"},
+	}
+	snapB := &StaticSiteSnapshot{
+		Status: &pb.RouterStatus{},
+		Metadata: &pb.StaticSnapshotMetadata{
+			CapturedAtRfc3339: "2026-12-05T00:01:00Z",
+			Benchmarks: []*pb.BenchmarkSummary{{
+				Model:       "org/foo_bar",
+				MachineKind: "gpu:nvidia l4",
+				TokensMatch: true,
+				Modes:       []*pb.BenchmarkModeResult{{Name: "Optimized (--goal=speed)", TokPerSec: 50.0, MsPerToken: 20.0}},
+			}},
+		},
+	}
+
+	merged, err := MergeStaticSites(snapA, snapB)
+	if err != nil {
+		t.Fatalf("MergeStaticSites: %v", err)
+	}
+	outDir := t.TempDir()
+	if err := WriteStaticSite(outDir, merged); err != nil {
+		t.Fatalf("WriteStaticSite: %v", err)
+	}
+
+	status := readProtoJSONFile[pb.RouterStatus](t, filepath.Join(outDir, "status.json"))
+	if len(status.GetModels()) != 1 || len(status.GetInstances()) != 1 {
+		t.Fatalf("unexpected merged status: %+v", status)
+	}
+	modelSlug := status.GetModels()[0].GetSlug()
+	instSlug := status.GetInstances()[0].GetModelSlug()
+	if modelSlug == "" || modelSlug == "org-foo-bar" {
+		t.Fatalf("expected collision-disambiguated slug in status.json, got %q", modelSlug)
+	}
+	if instSlug != modelSlug {
+		t.Errorf("status.json instance ModelSlug = %q, want %q", instSlug, modelSlug)
+	}
+	if _, err := os.Stat(filepath.Join(outDir, "models", modelSlug, "index.html")); err != nil {
+		t.Errorf("expected models/%s/index.html matching status.json slug: %v", modelSlug, err)
+	}
+	assertStaticSiteIntegrity(t, outDir, nil)
 }

@@ -169,7 +169,7 @@ func TestExportStaticSite(t *testing.T) {
 	for _, tc := range exports {
 		t.Run(tc.name, func(t *testing.T) {
 			outDir := t.TempDir()
-			// Seed a stale instance directory to verify re-export clears orphaned instances.
+			// Seed stale instance and model directories to verify re-export clears orphaned entries.
 			staleDir := filepath.Join(outDir, "instances", "stale-old-instance")
 			if err := os.MkdirAll(staleDir, 0o755); err != nil {
 				t.Fatalf("MkdirAll stale dir: %v", err)
@@ -177,11 +177,21 @@ func TestExportStaticSite(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(staleDir, "plan.html"), []byte("stale"), 0o644); err != nil {
 				t.Fatalf("WriteFile stale plan: %v", err)
 			}
+			staleModelDir := filepath.Join(outDir, "models", "stale-old-model")
+			if err := os.MkdirAll(staleModelDir, 0o755); err != nil {
+				t.Fatalf("MkdirAll stale model dir: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(staleModelDir, "index.html"), []byte("stale"), 0o644); err != nil {
+				t.Fatalf("WriteFile stale model index: %v", err)
+			}
 
 			tc.run(t, outDir)
 
 			if _, err := os.Stat(staleDir); !os.IsNotExist(err) {
 				t.Errorf("expected stale instance directory to be removed on export, err=%v", err)
+			}
+			if _, err := os.Stat(staleModelDir); !os.IsNotExist(err) {
+				t.Errorf("expected stale model directory to be removed on export, err=%v", err)
 			}
 
 			// Verify landing page and JSON snapshots exist and match live router JSON.
@@ -241,6 +251,8 @@ func TestExportStaticSite(t *testing.T) {
 				"Optimized (--goal=speed)",
 				"200.00",
 				"greedy match",
+				"models/org-model/index.html",
+				"models/org-model/model.json",
 				"instances/inst-gpu-key-111111/plan.html",
 				"instances/inst-gpu-key-111111/estimates.html",
 				"status.json",
@@ -248,6 +260,43 @@ func TestExportStaticSite(t *testing.T) {
 			} {
 				if !strings.Contains(indexHTML, want) {
 					t.Errorf("index.html missing %q", want)
+				}
+			}
+
+			modelDetail := readProtoJSONFile[pb.ModelDetail](t, filepath.Join(outDir, "models", "org-model", "model.json"))
+			if modelDetail.GetModel() != "org/model" || modelDetail.GetSlug() != "org-model" {
+				t.Errorf("model.json got model=%q slug=%q, want org/model / org-model", modelDetail.GetModel(), modelDetail.GetSlug())
+			}
+			if len(modelDetail.GetEstimates()) == 0 {
+				t.Errorf("model.json missing catalog hardware estimates")
+			}
+			if len(modelDetail.GetBenchmarks()) != 1 || len(modelDetail.GetMeasured()) == 0 {
+				t.Errorf("model.json missing benchmark/measured comparisons: benchmarks=%d measured=%d", len(modelDetail.GetBenchmarks()), len(modelDetail.GetMeasured()))
+			}
+			if modelDetail.GetMeasured()[0].GetMachine() != "g2-standard-8" {
+				t.Errorf("model.json measured machine = %q, want g2-standard-8", modelDetail.GetMeasured()[0].GetMachine())
+			}
+
+			modelHTML := readStringFile(t, filepath.Join(outDir, "models", "org-model", "index.html"))
+			for _, want := range []string{
+				"Read-only snapshot",
+				"org/model",
+				"Predicted Benchmarks across Hardware",
+				"Measured Overlay",
+				`svg class="estimates-chart"`,
+				"g2-standard-8",
+				"Optimized (--goal=speed)",
+				"200 tok/s",
+				"of predicted",
+				"greedy match",
+				"Active Executors",
+				"../../index.html",
+				"../../instances/inst-gpu-key-111111/plan.html",
+				"../../instances/inst-gpu-key-111111/estimates.html",
+				"model.json",
+			} {
+				if !strings.Contains(modelHTML, want) {
+					t.Errorf("models/org-model/index.html missing %q", want)
 				}
 			}
 
@@ -261,6 +310,7 @@ func TestExportStaticSite(t *testing.T) {
 				"triton_fp8",
 				"pkgkey0123456789",
 				"../../index.html",
+				"../../models/org-model/index.html",
 				"estimates.html",
 				"plan.json",
 			} {
@@ -278,6 +328,7 @@ func TestExportStaticSite(t *testing.T) {
 				"g2-standard-8",
 				"c3d-standard-60",
 				"../../index.html",
+				"../../models/org-model/index.html",
 				"plan.html",
 				"estimates.json",
 			} {

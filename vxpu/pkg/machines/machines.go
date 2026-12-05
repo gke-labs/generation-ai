@@ -220,6 +220,17 @@ var cardAliases = map[string]string{
 	"rtx pro 6000 blackwell server edition":        "nvidia rtx pro 6000",
 }
 
+// NormalizeCardName normalizes a GPU card or driver string (such as
+// "NVIDIA RTX PRO 6000 Blackwell Server Edition") to its canonical lowercase
+// catalog GPU name using cardAliases.
+func NormalizeCardName(name string) string {
+	target := strings.ToLower(strings.TrimSpace(name))
+	if alias, ok := cardAliases[target]; ok {
+		return alias
+	}
+	return target
+}
+
 // CardReadRate is a card's read rate for computing its floor time, and whether it was measured.
 type CardReadRate struct {
 	// RateGBs is the card's memory read rate in GB/s.
@@ -231,15 +242,12 @@ type CardReadRate struct {
 // LookupCardReadRate finds the memory read rate in GB/s for a GPU card by name,
 // returning the measured read rate when available and the nominal bandwidth otherwise.
 func LookupCardReadRate(name string) (CardReadRate, error) {
-	target := strings.ToLower(strings.TrimSpace(name))
+	target := NormalizeCardName(name)
 	if target == "" {
 		return CardReadRate{}, fmt.Errorf("empty card name")
 	}
 	if target == "a100" {
 		return CardReadRate{}, fmt.Errorf("ambiguous card %q: specify 40gb or 80gb (e.g. \"a100-40gb\")", name)
-	}
-	if alias, ok := cardAliases[target]; ok {
-		target = alias
 	}
 	for _, m := range catalog.Machines {
 		if m.GPU != nil && strings.EqualFold(m.GPU.Name, target) {

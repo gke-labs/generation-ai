@@ -89,7 +89,27 @@ func MergeStaticSites(snaps ...*StaticSiteSnapshot) (*StaticSiteSnapshot, error)
 	merged.Status.Models = mergeFleetModels(snaps)
 	merged.Status.Instances = mergeFleetInstances(snaps, merged.Plans, merged.Estimates)
 	merged.Metadata = normalizeSnapshotMetadata(mergeSnapshotMetadata(snaps))
+	reconcileMergedModelFields(merged.Status, merged.Metadata, merged.Estimates)
 	return merged, nil
+}
+
+func reconcileMergedModelFields(status *pb.RouterStatus, meta *pb.StaticSnapshotMetadata, estimates map[string]*pb.InstanceEstimates) {
+	applyResolvedSlugs(status, assignStaticModelSlugs(status, meta))
+	aggByModel := summarizeStaticModelMetrics(status.GetInstances(), nil)
+	for _, m := range status.GetModels() {
+		agg := aggByModel[m.GetModel()]
+		m.ActiveExecutorCount = agg.execCount
+		if agg.liveBestTok > m.BestMeasuredTokPerSec {
+			m.BestMeasuredTokPerSec = agg.liveBestTok
+		}
+		if m.DenseBytes == 0 && m.ActiveDecodeBytes == 0 {
+			if est := bestEstimatesForModel(m.GetModel(), status.GetInstances(), estimates); est != nil {
+				m.DenseBytes = est.GetDenseBytes()
+				m.ExpertBytes = est.GetExpertBytes()
+				m.ActiveDecodeBytes = est.GetActiveDecodeBytes()
+			}
+		}
+	}
 }
 
 // MergeStaticSiteDirs reads each static management UI snapshot directory in
@@ -122,6 +142,18 @@ func mergeFleetModels(snaps []*StaticSiteSnapshot) []*pb.FleetModel {
 			if existing, ok := seen[id]; ok {
 				if existing.Commit == "" && m.GetCommit() != "" {
 					existing.Commit = m.GetCommit()
+				}
+				if existing.DenseBytes == 0 && m.GetDenseBytes() > 0 {
+					existing.DenseBytes = m.GetDenseBytes()
+				}
+				if existing.ExpertBytes == 0 && m.GetExpertBytes() > 0 {
+					existing.ExpertBytes = m.GetExpertBytes()
+				}
+				if existing.ActiveDecodeBytes == 0 && m.GetActiveDecodeBytes() > 0 {
+					existing.ActiveDecodeBytes = m.GetActiveDecodeBytes()
+				}
+				if m.GetBestMeasuredTokPerSec() > existing.BestMeasuredTokPerSec {
+					existing.BestMeasuredTokPerSec = m.GetBestMeasuredTokPerSec()
 				}
 				continue
 			}

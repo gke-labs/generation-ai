@@ -72,6 +72,8 @@ var treeTemplate = template.Must(template.New("tree").Funcs(template.FuncMap{
 type TreeHTMLOptions struct {
 	// FleetHref is the link back to the router fleet overview page.
 	FleetHref string
+	// ModelHref is the link to the model detail page for this instance's model.
+	ModelHref string
 	// EstimatesHref is the link to the instance hardware estimates page.
 	EstimatesHref string
 	// JSONHref is the link to the static protobuf JSON snapshot of this tree.

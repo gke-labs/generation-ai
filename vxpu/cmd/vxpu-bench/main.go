@@ -346,6 +346,7 @@ func RunBenchmark(ctx context.Context, cfg Config) (*BenchReport, error) {
 	report, err := BuildReport(ReportInput{
 		ArtifactDir:    artDir,
 		Model:          model,
+		Machine:        h.detectedMachine,
 		MachineKind:    machineKind,
 		Prompt:         promptSpec.Text,
 		PromptTokenIDs: promptSpec.TokenIDs,

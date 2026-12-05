@@ -25,6 +25,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -40,6 +41,8 @@ const (
 	staticIndexFile         = "index.html"
 	staticStatusJSONFile    = "status.json"
 	staticSnapshotJSONFile  = "snapshot.json"
+	staticModelsDir         = "models"
+	staticModelJSONFile     = "model.json"
 	staticInstancesDir      = "instances"
 	staticPlanHTMLFile      = "plan.html"
 	staticPlanJSONFile      = "plan.json"
@@ -159,8 +162,8 @@ func exportStaticSite(dir string, st *pb.RouterStatus, meta *pb.StaticSnapshotMe
 
 // WriteStaticSite writes a complete read-only static management UI directory
 // from snap using the same Go HTML templates and protojson serializers as the
-// live router management handler. Any stale subdirectories under instances/ are
-// cleared before writing.
+// live router management handler. Any stale subdirectories under models/ and
+// instances/ are cleared before writing.
 func WriteStaticSite(dir string, snap *StaticSiteSnapshot) error {
 	if snap == nil {
 		return stderrors.New("static site snapshot must not be nil")
@@ -171,6 +174,9 @@ func WriteStaticSite(dir string, snap *StaticSiteSnapshot) error {
 	if err := os.RemoveAll(filepath.Join(dir, staticInstancesDir)); err != nil {
 		return fmt.Errorf("clearing stale instances directory: %w", err)
 	}
+	if err := os.RemoveAll(filepath.Join(dir, staticModelsDir)); err != nil {
+		return fmt.Errorf("clearing stale models directory: %w", err)
+	}
 
 	statusCopy := &pb.RouterStatus{}
 	if snap.Status != nil {
@@ -178,14 +184,22 @@ func WriteStaticSite(dir string, snap *StaticSiteSnapshot) error {
 	}
 	meta := normalizeSnapshotMetadata(snap.Metadata)
 
+	slugByModel := assignStaticModelSlugs(statusCopy, meta)
+	applyResolvedSlugs(statusCopy, slugByModel)
+
 	usedDirs := make(map[string]string, len(statusCopy.GetInstances()))
 	indexRows := make([]mgmtIndexInstance, 0, len(statusCopy.GetInstances()))
 	for _, inst := range statusCopy.GetInstances() {
-		row, err := writeStaticInstance(dir, inst, snap, meta, usedDirs)
+		row, err := writeStaticInstance(dir, inst, snap, meta, slugByModel, usedDirs)
 		if err != nil {
 			return err
 		}
 		indexRows = append(indexRows, row)
+	}
+
+	detailsByModel, err := writeStaticModels(dir, statusCopy, snap, meta, slugByModel)
+	if err != nil {
+		return err
 	}
 
 	if err := writeProtoJSONFile(filepath.Join(dir, staticStatusJSONFile), statusCopy); err != nil {
@@ -194,11 +208,23 @@ func WriteStaticSite(dir string, snap *StaticSiteSnapshot) error {
 	if err := writeProtoJSONFile(filepath.Join(dir, staticSnapshotJSONFile), meta); err != nil {
 		return err
 	}
+
+	indexModels := buildStaticIndexModels(statusCopy, meta, slugByModel, detailsByModel)
+	indexBenchmarks := make([]mgmtIndexBenchmark, 0, len(meta.GetBenchmarks()))
+	for _, b := range meta.GetBenchmarks() {
+		bm := mgmtIndexBenchmark{BenchmarkSummary: b}
+		if slug := slugByModel[b.GetModel()]; slug != "" {
+			bm.ModelHref = staticModelsDir + "/" + slug + "/" + staticIndexFile
+		}
+		indexBenchmarks = append(indexBenchmarks, bm)
+	}
+
 	indexHTML, err := renderMgmtIndexHTML(mgmtIndexView{
 		Status:           statusCopy,
+		Models:           indexModels,
 		Instances:        indexRows,
 		Static:           meta,
-		Benchmarks:       meta.GetBenchmarks(),
+		Benchmarks:       indexBenchmarks,
 		StatusJSONHref:   staticStatusJSONFile,
 		SnapshotJSONHref: staticSnapshotJSONFile,
 	})
@@ -211,7 +237,200 @@ func WriteStaticSite(dir string, snap *StaticSiteSnapshot) error {
 	return nil
 }
 
-func writeStaticInstance(dir string, inst *pb.FleetInstance, snap *StaticSiteSnapshot, meta *pb.StaticSnapshotMetadata, usedDirs map[string]string) (mgmtIndexInstance, error) {
+func assignStaticModelSlugs(status *pb.RouterStatus, meta *pb.StaticSnapshotMetadata) map[string]string {
+	names := make([]string, 0, len(status.GetModels())+len(status.GetInstances())+len(meta.GetBenchmarks()))
+	for _, m := range status.GetModels() {
+		names = append(names, m.GetModel())
+	}
+	for _, inst := range status.GetInstances() {
+		names = append(names, inst.GetModel())
+	}
+	for _, b := range meta.GetBenchmarks() {
+		names = append(names, b.GetModel())
+	}
+	return assignModelSlugs(names)
+}
+
+func applyResolvedSlugs(status *pb.RouterStatus, slugByModel map[string]string) {
+	for _, m := range status.GetModels() {
+		if slug := slugByModel[m.GetModel()]; slug != "" {
+			m.Slug = slug
+		}
+	}
+	for _, inst := range status.GetInstances() {
+		if slug := slugByModel[inst.GetModel()]; slug != "" {
+			inst.ModelSlug = slug
+		}
+	}
+}
+
+func writeStaticModels(
+	dir string,
+	status *pb.RouterStatus,
+	snap *StaticSiteSnapshot,
+	meta *pb.StaticSnapshotMetadata,
+	slugByModel map[string]string,
+) (map[string]*pb.ModelDetail, error) {
+	modelNames := make([]string, 0, len(slugByModel))
+	for name := range slugByModel {
+		modelNames = append(modelNames, name)
+	}
+	slices.Sort(modelNames)
+
+	details := make(map[string]*pb.ModelDetail, len(modelNames))
+	for _, modelName := range modelNames {
+		slug := slugByModel[modelName]
+		est := bestEstimatesForModel(modelName, status.GetInstances(), snap.Estimates)
+		detail := buildModelDetail(modelName, slug, status.GetModels(), status.GetInstances(), est, meta.GetBenchmarks())
+		details[modelName] = detail
+
+		modelDir := filepath.Join(dir, staticModelsDir, slug)
+		if err := os.MkdirAll(modelDir, 0o755); err != nil {
+			return nil, fmt.Errorf("creating model directory %s: %w", modelDir, err)
+		}
+		htmlBytes, err := renderModelDetailHTML(detail, modelRenderOptions{
+			HomeHref:      "../../" + staticIndexFile,
+			ModelJSONHref: staticModelJSONFile,
+			Static:        meta,
+			InstanceHref: func(key, page string) (string, string) {
+				instDirName := StaticInstanceDir(key)
+				prefix := "../../" + staticInstancesDir + "/" + instDirName + "/"
+				switch page {
+				case "plan":
+					return prefix + staticPlanHTMLFile, prefix + staticPlanJSONFile
+				case "estimates":
+					return prefix + staticEstimatesHTMLFile, prefix + staticEstimatesJSONFile
+				default:
+					return "", ""
+				}
+			},
+		})
+		if err != nil {
+			return nil, fmt.Errorf("rendering static model page for %q: %w", modelName, err)
+		}
+		if err := writeStaticPage(modelDir, staticModelJSONFile, staticIndexFile, detail, htmlBytes); err != nil {
+			return nil, fmt.Errorf("writing static model page for %q: %w", modelName, err)
+		}
+	}
+	return details, nil
+}
+
+func bestEstimatesForModel(modelName string, instances []*pb.FleetInstance, estimates map[string]*pb.InstanceEstimates) *pb.InstanceEstimates {
+	var fallback *pb.InstanceEstimates
+	for _, inst := range instances {
+		if inst.GetModel() != modelName {
+			continue
+		}
+		est := estimates[inst.GetKey()]
+		if est == nil {
+			continue
+		}
+		if inst.GetPhase() == pb.InstancePhase_INSTANCE_PHASE_PASSED {
+			return est
+		}
+		if fallback == nil {
+			fallback = est
+		}
+	}
+	return fallback
+}
+
+type staticModelAggregate struct {
+	// execCount is the number of active executor instances tracked for the model.
+	execCount int32
+	// liveBestTok is the highest measured live decode throughput across instances of the model.
+	liveBestTok float64
+	// benchBestTok is the highest measured benchmark decode throughput for the model.
+	benchBestTok float64
+}
+
+func summarizeStaticModelMetrics(instances []*pb.FleetInstance, benchmarks []*pb.BenchmarkSummary) map[string]staticModelAggregate {
+	byModel := make(map[string]staticModelAggregate)
+	for _, inst := range instances {
+		if inst.GetModel() == "" {
+			continue
+		}
+		agg := byModel[inst.GetModel()]
+		agg.execCount++
+		if inst.GetMeasuredTokPerSec() > agg.liveBestTok {
+			agg.liveBestTok = inst.GetMeasuredTokPerSec()
+		}
+		byModel[inst.GetModel()] = agg
+	}
+	for _, b := range benchmarks {
+		if b.GetModel() == "" {
+			continue
+		}
+		agg := byModel[b.GetModel()]
+		for _, m := range b.GetModes() {
+			if m.GetTokPerSec() > agg.benchBestTok {
+				agg.benchBestTok = m.GetTokPerSec()
+			}
+		}
+		byModel[b.GetModel()] = agg
+	}
+	return byModel
+}
+
+func buildStaticIndexModels(
+	status *pb.RouterStatus,
+	meta *pb.StaticSnapshotMetadata,
+	slugByModel map[string]string,
+	detailsByModel map[string]*pb.ModelDetail,
+) []mgmtIndexModel {
+	aggByModel := summarizeStaticModelMetrics(status.GetInstances(), meta.GetBenchmarks())
+	rows := make([]mgmtIndexModel, 0, len(status.GetModels()))
+	for _, m := range status.GetModels() {
+		slug := slugByModel[m.GetModel()]
+		agg := aggByModel[m.GetModel()]
+		totalBytes := m.GetDenseBytes() + m.GetExpertBytes()
+		activeBytes := m.GetActiveDecodeBytes()
+		if detail := detailsByModel[m.GetModel()]; detail != nil {
+			if totalBytes == 0 {
+				totalBytes = detail.GetDenseBytes() + detail.GetExpertBytes()
+			}
+			if activeBytes == 0 {
+				activeBytes = detail.GetActiveDecodeBytes()
+			}
+		}
+		bestTok := m.GetBestMeasuredTokPerSec()
+		bestSrc := ""
+		if bestTok > 0 {
+			bestSrc = "live"
+		}
+		if agg.liveBestTok > bestTok {
+			bestTok = agg.liveBestTok
+			bestSrc = "live"
+		}
+		if agg.benchBestTok > bestTok {
+			bestTok = agg.benchBestTok
+			bestSrc = "bench"
+		}
+		row := mgmtIndexModel{
+			FleetModel:           m,
+			TotalBytes:           totalBytes,
+			DisplayActiveBytes:   activeBytes,
+			DisplayExecutorCount: int(agg.execCount),
+			BestTokPerSec:        bestTok,
+			BestPerfSource:       bestSrc,
+		}
+		if slug != "" {
+			row.ModelHref = staticModelsDir + "/" + slug + "/" + staticIndexFile
+			row.ModelJSONHref = staticModelsDir + "/" + slug + "/" + staticModelJSONFile
+		}
+		rows = append(rows, row)
+	}
+	return rows
+}
+
+func writeStaticInstance(
+	dir string,
+	inst *pb.FleetInstance,
+	snap *StaticSiteSnapshot,
+	meta *pb.StaticSnapshotMetadata,
+	slugByModel map[string]string,
+	usedDirs map[string]string,
+) (mgmtIndexInstance, error) {
 	key := inst.GetKey()
 	instDirName := StaticInstanceDir(key)
 	if prevKey, exists := usedDirs[instDirName]; exists && prevKey != key {
@@ -221,7 +440,7 @@ func writeStaticInstance(dir string, inst *pb.FleetInstance, snap *StaticSiteSna
 
 	tree, est := snap.Plans[key], snap.Estimates[key]
 	inst.HasPlan, inst.HasEstimates = tree != nil, est != nil
-	row := mgmtIndexInstance{Instance: inst}
+	row := buildStaticInstanceRow(inst, meta, slugByModel)
 	if tree == nil && est == nil {
 		return row, nil
 	}
@@ -230,38 +449,85 @@ func writeStaticInstance(dir string, inst *pb.FleetInstance, snap *StaticSiteSna
 	if err := os.MkdirAll(instDir, 0o755); err != nil {
 		return mgmtIndexInstance{}, fmt.Errorf("creating instance directory %s: %w", instDir, err)
 	}
+	var subpageModelHref string
+	if slug := slugByModel[inst.GetModel()]; slug != "" {
+		subpageModelHref = "../../" + staticModelsDir + "/" + slug + "/" + staticIndexFile
+	}
 	relPrefix := staticInstancesDir + "/" + instDirName + "/"
 	if tree != nil {
 		row.PlanHref = relPrefix + staticPlanHTMLFile
 		row.PlanJSONHref = relPrefix + staticPlanJSONFile
-		opts := kernelplan.TreeHTMLOptions{FleetHref: "../../" + staticIndexFile, JSONHref: staticPlanJSONFile, Static: meta}
-		if est != nil {
-			opts.EstimatesHref = staticEstimatesHTMLFile
-		}
-		htmlBytes, err := kernelplan.RenderTreeHTMLWithOptions(tree, opts)
-		if err != nil {
-			return mgmtIndexInstance{}, fmt.Errorf("rendering static plan for instance %q: %w", key, err)
-		}
-		if err := writeStaticPage(instDir, staticPlanJSONFile, staticPlanHTMLFile, tree, htmlBytes); err != nil {
-			return mgmtIndexInstance{}, fmt.Errorf("writing static plan for instance %q: %w", key, err)
+		if err := writeStaticInstancePlan(instDir, key, tree, est != nil, subpageModelHref, meta); err != nil {
+			return mgmtIndexInstance{}, err
 		}
 	}
 	if est != nil {
 		row.EstimatesHref = relPrefix + staticEstimatesHTMLFile
 		row.EstimatesJSONHref = relPrefix + staticEstimatesJSONFile
-		opts := estimatesRenderOptions{FleetHref: "../../" + staticIndexFile, EstimatesJSONHref: staticEstimatesJSONFile, Static: meta}
-		if tree != nil {
-			opts.PlanHref = staticPlanHTMLFile
-		}
-		htmlBytes, err := renderEstimatesHTML(est, tree != nil, opts)
-		if err != nil {
-			return mgmtIndexInstance{}, fmt.Errorf("rendering static estimates for instance %q: %w", key, err)
-		}
-		if err := writeStaticPage(instDir, staticEstimatesJSONFile, staticEstimatesHTMLFile, est, htmlBytes); err != nil {
-			return mgmtIndexInstance{}, fmt.Errorf("writing static estimates for instance %q: %w", key, err)
+		if err := writeStaticInstanceEstimates(instDir, key, est, tree != nil, subpageModelHref, meta); err != nil {
+			return mgmtIndexInstance{}, err
 		}
 	}
 	return row, nil
+}
+
+func buildStaticInstanceRow(inst *pb.FleetInstance, meta *pb.StaticSnapshotMetadata, slugByModel map[string]string) mgmtIndexInstance {
+	row := mgmtIndexInstance{
+		FleetInstance:     inst,
+		DisplayTokPerSec:  inst.GetMeasuredTokPerSec(),
+		DisplayMsPerToken: inst.GetMeasuredMsPerToken(),
+	}
+	if row.DisplayTokPerSec > 0 {
+		row.DisplayPerfSource = "live"
+	} else if tok, ms, src := bestBenchmarkPerfForInstance(inst, meta.GetBenchmarks()); tok > 0 {
+		row.DisplayTokPerSec = tok
+		row.DisplayMsPerToken = ms
+		row.DisplayPerfSource = src
+	}
+	if slug := slugByModel[inst.GetModel()]; slug != "" {
+		row.ModelHref = staticModelsDir + "/" + slug + "/" + staticIndexFile
+	}
+	return row
+}
+
+func writeStaticInstancePlan(instDir, key string, tree *planpb.ModelTree, hasEstimates bool, modelHref string, meta *pb.StaticSnapshotMetadata) error {
+	opts := kernelplan.TreeHTMLOptions{
+		FleetHref: "../../" + staticIndexFile,
+		ModelHref: modelHref,
+		JSONHref:  staticPlanJSONFile,
+		Static:    meta,
+	}
+	if hasEstimates {
+		opts.EstimatesHref = staticEstimatesHTMLFile
+	}
+	htmlBytes, err := kernelplan.RenderTreeHTMLWithOptions(tree, opts)
+	if err != nil {
+		return fmt.Errorf("rendering static plan for instance %q: %w", key, err)
+	}
+	if err := writeStaticPage(instDir, staticPlanJSONFile, staticPlanHTMLFile, tree, htmlBytes); err != nil {
+		return fmt.Errorf("writing static plan for instance %q: %w", key, err)
+	}
+	return nil
+}
+
+func writeStaticInstanceEstimates(instDir, key string, est *pb.InstanceEstimates, hasPlan bool, modelHref string, meta *pb.StaticSnapshotMetadata) error {
+	opts := estimatesRenderOptions{
+		FleetHref:         "../../" + staticIndexFile,
+		ModelHref:         modelHref,
+		EstimatesJSONHref: staticEstimatesJSONFile,
+		Static:            meta,
+	}
+	if hasPlan {
+		opts.PlanHref = staticPlanHTMLFile
+	}
+	htmlBytes, err := renderEstimatesHTML(est, hasPlan, opts)
+	if err != nil {
+		return fmt.Errorf("rendering static estimates for instance %q: %w", key, err)
+	}
+	if err := writeStaticPage(instDir, staticEstimatesJSONFile, staticEstimatesHTMLFile, est, htmlBytes); err != nil {
+		return fmt.Errorf("writing static estimates for instance %q: %w", key, err)
+	}
+	return nil
 }
 
 // StaticInstanceDir returns a deterministic, path-traversal-safe, GitHub
