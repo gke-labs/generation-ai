@@ -142,6 +142,8 @@ type modelRenderOptions struct {
 	Static *pb.StaticSnapshotMetadata
 	// InstanceHref builds the link to an instance's plan or estimates page and optional JSON link.
 	InstanceHref func(key, page string) (string, string)
+	// PlanHref builds the link to a catalog machine's hardware-specific execution plan page.
+	PlanHref func(machine string) string
 }
 
 type modelEstimateRow struct {
@@ -149,6 +151,8 @@ type modelEstimateRow struct {
 	Estimate *pb.HardwareEstimate
 	// Measured lists measured decode observations matched to this hardware profile.
 	Measured []*pb.MeasuredHardwarePoint
+	// PlanHref links to this machine's hardware-specific execution plan page.
+	PlanHref string
 }
 
 type modelBenchmarkModeRow struct {
@@ -163,6 +167,8 @@ type modelBenchmarkCard struct {
 	Summary *pb.BenchmarkSummary
 	// ResolvedMachine is the matched catalog machine name (such as "g2-standard-8"), when known.
 	ResolvedMachine string
+	// PlanHref links to ResolvedMachine's hardware-specific execution plan page, when available.
+	PlanHref string
 	// PredictedTokPerSec is the planner's predicted throughput on ResolvedMachine, or 0 when unavailable.
 	PredictedTokPerSec float64
 	// PredictedMsPerToken is the planner's predicted latency on ResolvedMachine, or 0 when unavailable.
@@ -222,7 +228,10 @@ func (s *Server) handleMgmtModelDetail(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) modelDetailBySlug(ctx context.Context, slug string) (*pb.ModelDetail, bool) {
-	st := s.routerStatus(ctx)
+	return s.modelDetailFromStatus(ctx, s.routerStatus(ctx), slug)
+}
+
+func (s *Server) modelDetailFromStatus(ctx context.Context, st *pb.RouterStatus, slug string) (*pb.ModelDetail, bool) {
 	var matchedModel string
 	for _, m := range st.GetModels() {
 		if m.GetSlug() == slug {
@@ -548,10 +557,17 @@ func percentOfPredicted(tokPerSec float64, est *pb.HardwareEstimate) float64 {
 // page with predicted hardware benchmarks, measured-vs-predicted overlays,
 // benchmark summaries, and active executors for the model.
 func RenderModelDetailHTML(detail *pb.ModelDetail) ([]byte, error) {
+	slug := detail.GetSlug()
 	return renderModelDetailHTML(detail, modelRenderOptions{
 		HomeHref: "/",
 		InstanceHref: func(key, page string) (string, string) {
 			return "/instances/" + url.PathEscape(key) + "/" + page, ""
+		},
+		PlanHref: func(machine string) string {
+			if slug == "" || machine == "" {
+				return ""
+			}
+			return "/models/" + url.PathEscape(slug) + "/plans/" + url.PathEscape(machine)
 		},
 	})
 }
@@ -562,8 +578,8 @@ func renderModelDetailHTML(detail *pb.ModelDetail, opts modelRenderOptions) ([]b
 		estByMachine[e.GetMachine()] = e
 	}
 
-	estimateRows, feasibleCount := buildModelEstimateRows(detail)
-	cards, bestTok, bestLabel := buildModelBenchmarkCards(detail, estByMachine)
+	estimateRows, feasibleCount := buildModelEstimateRows(detail, opts.PlanHref)
+	cards, bestTok, bestLabel := buildModelBenchmarkCards(detail, estByMachine, opts.PlanHref)
 	instances, liveBestTok := buildModelInstanceRows(detail, opts)
 	if liveBestTok > bestTok {
 		bestTok = liveBestTok
@@ -579,7 +595,7 @@ func renderModelDetailHTML(detail *pb.ModelDetail, opts modelRenderOptions) ([]b
 		BestMeasuredTokPerSec: bestTok,
 		BestMeasuredLabel:     bestLabel,
 		FeasibleCount:         feasibleCount,
-		Chart:                 buildEstimatesChartWithMeasured(detail.GetEstimates(), detail.GetMeasured()),
+		Chart:                 buildEstimatesChartWithLinks(detail.GetEstimates(), detail.GetMeasured(), opts.PlanHref),
 		EstimateRows:          estimateRows,
 		BenchmarkCards:        cards,
 		Instances:             instances,
@@ -592,7 +608,7 @@ func renderModelDetailHTML(detail *pb.ModelDetail, opts modelRenderOptions) ([]b
 	return buf.Bytes(), nil
 }
 
-func buildModelEstimateRows(detail *pb.ModelDetail) ([]modelEstimateRow, int) {
+func buildModelEstimateRows(detail *pb.ModelDetail, planHref func(machine string) string) ([]modelEstimateRow, int) {
 	measuredByMachine := groupMeasuredByMachine(detail.GetMeasured())
 	rows := make([]modelEstimateRow, 0, len(detail.GetEstimates()))
 	feasibleCount := 0
@@ -600,15 +616,20 @@ func buildModelEstimateRows(detail *pb.ModelDetail) ([]modelEstimateRow, int) {
 		if e.GetFits() {
 			feasibleCount++
 		}
+		href := ""
+		if planHref != nil {
+			href = planHref(e.GetMachine())
+		}
 		rows = append(rows, modelEstimateRow{
 			Estimate: e,
 			Measured: measuredByMachine[e.GetMachine()],
+			PlanHref: href,
 		})
 	}
 	return rows, feasibleCount
 }
 
-func buildModelBenchmarkCards(detail *pb.ModelDetail, estByMachine map[string]*pb.HardwareEstimate) ([]modelBenchmarkCard, float64, string) {
+func buildModelBenchmarkCards(detail *pb.ModelDetail, estByMachine map[string]*pb.HardwareEstimate, planHref func(machine string) string) ([]modelBenchmarkCard, float64, string) {
 	cards := make([]modelBenchmarkCard, 0, len(detail.GetBenchmarks()))
 	var bestTok float64
 	var bestLabel string
@@ -618,6 +639,9 @@ func buildModelBenchmarkCards(detail *pb.ModelDetail, estByMachine map[string]*p
 		card := modelBenchmarkCard{
 			Summary:         b,
 			ResolvedMachine: resolved,
+		}
+		if resolved != "" && est != nil && planHref != nil {
+			card.PlanHref = planHref(resolved)
 		}
 		if est != nil && est.GetFits() && est.GetTokensPerSec() > 0 {
 			card.PredictedTokPerSec = est.GetTokensPerSec()

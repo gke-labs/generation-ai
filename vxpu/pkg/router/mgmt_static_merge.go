@@ -43,10 +43,11 @@ func ReadStaticSite(dir string) (*StaticSiteSnapshot, error) {
 		return nil, err
 	}
 	snap := &StaticSiteSnapshot{
-		Status:    status,
-		Metadata:  meta,
-		Plans:     make(map[string]*planpb.ModelTree),
-		Estimates: make(map[string]*pb.InstanceEstimates),
+		Status:        status,
+		Metadata:      meta,
+		Plans:         make(map[string]*planpb.ModelTree),
+		Estimates:     make(map[string]*pb.InstanceEstimates),
+		HardwarePlans: make(map[string]map[string]*pb.ModelHardwarePlan),
 	}
 	for _, inst := range status.GetInstances() {
 		key := inst.GetKey()
@@ -66,12 +67,60 @@ func ReadStaticSite(dir string) (*StaticSiteSnapshot, error) {
 			snap.Estimates[key] = est
 		}
 	}
+	if err := readStaticHardwarePlans(dir, snap.HardwarePlans); err != nil {
+		return nil, err
+	}
 	return snap, nil
+}
+
+func readStaticHardwarePlans(dir string, dst map[string]map[string]*pb.ModelHardwarePlan) error {
+	modelsRoot := filepath.Join(dir, staticModelsDir)
+	modelEntries, err := os.ReadDir(modelsRoot)
+	if err != nil {
+		if stderrors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("reading models directory %s: %w", modelsRoot, err)
+	}
+	for _, modelEntry := range modelEntries {
+		if !modelEntry.IsDir() {
+			continue
+		}
+		plansRoot := filepath.Join(modelsRoot, modelEntry.Name(), staticPlansDir)
+		machineEntries, err := os.ReadDir(plansRoot)
+		if err != nil {
+			if stderrors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return fmt.Errorf("reading hardware plans directory %s: %w", plansRoot, err)
+		}
+		for _, machineEntry := range machineEntries {
+			if !machineEntry.IsDir() {
+				continue
+			}
+			planPath := filepath.Join(plansRoot, machineEntry.Name(), staticPlanJSONFile)
+			hwPlan := &pb.ModelHardwarePlan{}
+			if err := readProtoJSON(planPath, hwPlan); err != nil {
+				if stderrors.Is(err, os.ErrNotExist) {
+					continue
+				}
+				return fmt.Errorf("reading hardware plan %s: %w", planPath, err)
+			}
+			if hwPlan.GetModel() == "" || hwPlan.GetMachine() == "" {
+				continue
+			}
+			if dst[hwPlan.GetModel()] == nil {
+				dst[hwPlan.GetModel()] = make(map[string]*pb.ModelHardwarePlan)
+			}
+			dst[hwPlan.GetModel()][hwPlan.GetMachine()] = hwPlan
+		}
+	}
+	return nil
 }
 
 // MergeStaticSites combines multiple static management UI snapshots into one
 // deterministic snapshot containing every model, instance, EXPLAIN plan,
-// hardware estimate, and measured benchmark summary.
+// hardware estimate, per-machine hardware plan, and measured benchmark summary.
 func MergeStaticSites(snaps ...*StaticSiteSnapshot) (*StaticSiteSnapshot, error) {
 	if len(snaps) == 0 {
 		return nil, stderrors.New("at least one static site snapshot is required")
@@ -82,12 +131,15 @@ func MergeStaticSites(snaps ...*StaticSiteSnapshot) (*StaticSiteSnapshot, error)
 		}
 	}
 	merged := &StaticSiteSnapshot{
-		Status:    &pb.RouterStatus{},
-		Plans:     make(map[string]*planpb.ModelTree),
-		Estimates: make(map[string]*pb.InstanceEstimates),
+		Status:        &pb.RouterStatus{},
+		Plans:         make(map[string]*planpb.ModelTree),
+		Estimates:     make(map[string]*pb.InstanceEstimates),
+		HardwarePlans: make(map[string]map[string]*pb.ModelHardwarePlan),
 	}
 	merged.Status.Models = mergeFleetModels(snaps)
-	merged.Status.Instances = mergeFleetInstances(snaps, merged.Plans, merged.Estimates)
+	var keyRemaps []map[string]string
+	merged.Status.Instances, keyRemaps = mergeFleetInstances(snaps, merged.Plans, merged.Estimates)
+	merged.HardwarePlans = mergeHardwarePlans(snaps, keyRemaps)
 	merged.Metadata = normalizeSnapshotMetadata(mergeSnapshotMetadata(snaps))
 	reconcileMergedModelFields(merged.Status, merged.Metadata, merged.Estimates)
 	return merged, nil
@@ -170,7 +222,7 @@ func mergeFleetModels(snaps []*StaticSiteSnapshot) []*pb.FleetModel {
 	return models
 }
 
-func mergeFleetInstances(snaps []*StaticSiteSnapshot, plans map[string]*planpb.ModelTree, estimates map[string]*pb.InstanceEstimates) []*pb.FleetInstance {
+func mergeFleetInstances(snaps []*StaticSiteSnapshot, plans map[string]*planpb.ModelTree, estimates map[string]*pb.InstanceEstimates) ([]*pb.FleetInstance, []map[string]string) {
 	reserved := make(map[string]bool)
 	for _, snap := range snaps {
 		for _, inst := range snap.Status.GetInstances() {
@@ -185,7 +237,9 @@ func mergeFleetInstances(snaps []*StaticSiteSnapshot, plans map[string]*planpb.M
 		keptOrigKey bool
 	}
 	byKey := make(map[string]mergedInstance)
-	for _, snap := range snaps {
+	keyRemaps := make([]map[string]string, len(snaps))
+	for i, snap := range snaps {
+		keyRemaps[i] = make(map[string]string)
 		for _, inst := range snap.Status.GetInstances() {
 			origKey := inst.GetKey()
 			instCopy := proto.Clone(inst).(*pb.FleetInstance)
@@ -220,6 +274,7 @@ func mergeFleetInstances(snaps []*StaticSiteSnapshot, plans map[string]*planpb.M
 					}
 				}
 			}
+			keyRemaps[i][origKey] = targetKey
 
 			if treeCopy != nil {
 				plans[targetKey] = treeCopy
@@ -243,7 +298,61 @@ func mergeFleetInstances(snaps []*StaticSiteSnapshot, plans map[string]*planpb.M
 	slices.SortFunc(instances, func(a, b *pb.FleetInstance) int {
 		return cmp.Or(cmp.Compare(a.Model, b.Model), cmp.Compare(a.Key, b.Key))
 	})
-	return instances
+	return instances, keyRemaps
+}
+
+func mergeHardwarePlans(snaps []*StaticSiteSnapshot, keyRemaps []map[string]string) map[string]map[string]*pb.ModelHardwarePlan {
+	merged := make(map[string]map[string]*pb.ModelHardwarePlan)
+	for i, snap := range snaps {
+		for modelName, byMachine := range snap.HardwarePlans {
+			for machine, plan := range byMachine {
+				if plan == nil || modelName == "" || machine == "" {
+					continue
+				}
+				planCopy := proto.Clone(plan).(*pb.ModelHardwarePlan)
+				if origKey := planCopy.GetInstanceKey(); origKey != "" && i < len(keyRemaps) {
+					if remapped, ok := keyRemaps[i][origKey]; ok {
+						planCopy.InstanceKey = remapped
+					}
+				}
+				if merged[modelName] == nil {
+					merged[modelName] = make(map[string]*pb.ModelHardwarePlan)
+				}
+				existing := merged[modelName][machine]
+				if existing == nil || isPreferredMergedHardwarePlan(planCopy, existing) {
+					merged[modelName][machine] = planCopy
+				}
+			}
+		}
+	}
+	return merged
+}
+
+func isPreferredMergedHardwarePlan(cand, existing *pb.ModelHardwarePlan) bool {
+	candRank := hardwarePlanSourceRank(cand.GetSource())
+	existingRank := hardwarePlanSourceRank(existing.GetSource())
+	if candRank != existingRank {
+		return candRank > existingRank
+	}
+	candTree := cand.GetTree() != nil
+	existingTree := existing.GetTree() != nil
+	if candTree != existingTree {
+		return candTree
+	}
+	return len(cand.GetPlacementReasons()) > len(existing.GetPlacementReasons())
+}
+
+func hardwarePlanSourceRank(src pb.HardwarePlanSource) int {
+	switch src {
+	case pb.HardwarePlanSource_HARDWARE_PLAN_SOURCE_MEASURED:
+		return 3
+	case pb.HardwarePlanSource_HARDWARE_PLAN_SOURCE_OBSERVED:
+		return 2
+	case pb.HardwarePlanSource_HARDWARE_PLAN_SOURCE_MODELED:
+		return 1
+	default:
+		return 0
+	}
 }
 
 func mergeSnapshotMetadata(snaps []*StaticSiteSnapshot) *pb.StaticSnapshotMetadata {

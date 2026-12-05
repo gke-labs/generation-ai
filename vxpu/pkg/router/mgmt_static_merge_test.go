@@ -405,3 +405,116 @@ func TestStaticAndMergeSlugConsistencyWithBenchmarkCollision(t *testing.T) {
 	}
 	assertStaticSiteIntegrity(t, outDir, nil)
 }
+
+func TestMergeStaticSiteDirsPreservesAndPrefersObservedHardwarePlans(t *testing.T) {
+	l4Dir := filepath.Join(t.TempDir(), "site-l4")
+	h100Dir := filepath.Join(t.TempDir(), "site-h100")
+	mergedDir := filepath.Join(t.TempDir(), "merged")
+
+	exportOnMachine := func(outDir, instKey, machineName, machineKind, observedBody, capturedAt string, tokPerSec float64) {
+		t.Helper()
+		s, _ := newTestMgmtServer(t)
+		plan, decodeGraph, manifestJSON, bindingJSON := testMgmtPlan(t)
+		plan.PlanHash = "plan-" + machineName
+		plan.Programs[0].Sites[0].Body = observedBody
+
+		m, err := machines.Lookup(machineName)
+		if err != nil {
+			t.Fatalf("machines.Lookup(%s): %v", machineName, err)
+		}
+		endpoint := "10.0.0.1:8080"
+		s.executors[endpoint] = executorInfo{
+			Endpoint: endpoint,
+			Probe:    machines.ProbeOf(m),
+			Machine:  m,
+		}
+		s.registeredModels["Qwen/Qwen3-30B-A3B-GPTQ-Int4"] = modelRef{
+			Model:    "Qwen/Qwen3-30B-A3B-GPTQ-Int4",
+			Commit:   "1234567890abcdef",
+			Artifact: "vxpu-qwen3-30b:bench",
+		}
+		s.keyModel[instKey] = s.registeredModels["Qwen/Qwen3-30B-A3B-GPTQ-Int4"]
+		s.reconciler.instances.Store(instKey, &instanceState{
+			desired: &InstanceDesired{
+				Key:        instKey,
+				Model:      "Qwen/Qwen3-30B-A3B-GPTQ-Int4",
+				Generation: 1,
+				Request: &pb.LoadModelRequest{
+					ManifestJson: manifestJSON,
+					BindingJson:  bindingJSON,
+					DecodeGraph:  decodeGraph,
+				},
+			},
+			status: InstanceStatus{
+				Phase:              InstancePhasePassed,
+				ObservedGeneration: 1,
+				PlanHash:           plan.PlanHash,
+			},
+			endpoint: endpoint,
+			plan:     plan,
+		})
+		meta := &pb.StaticSnapshotMetadata{
+			Commit:            "deadbeef1234567890abcdef",
+			CapturedAtRfc3339: capturedAt,
+			Source:            "vxpu-bench",
+			Hardware:          machineKind,
+			Benchmarks: []*pb.BenchmarkSummary{
+				{
+					Model:       "Qwen/Qwen3-30B-A3B-GPTQ-Int4",
+					Machine:     machineName,
+					MachineKind: machineKind,
+					TokensMatch: true,
+					Modes: []*pb.BenchmarkModeResult{
+						{Name: "Optimized (--goal=speed)", TokPerSec: tokPerSec, MsPerToken: 1000.0 / tokPerSec},
+					},
+				},
+			},
+		}
+		if err := s.ExportStaticSite(outDir, meta); err != nil {
+			t.Fatalf("ExportStaticSite(%s): %v", machineName, err)
+		}
+	}
+
+	// Snapshot A was benchmarked on L4 (g2-standard-8) with a custom observed body "l4_observed_fp8";
+	// Snapshot B was benchmarked on H100 (a3-highgpu-8g) with a custom observed body "h100_observed_fp8".
+	// Both snapshots use the same raw instance key to also verify key remapping inside HardwarePlans.
+	exportOnMachine(l4Dir, "shared-key", "g2-standard-8", "gpu:nvidia l4", "l4_observed_fp8", "2026-12-05T01:00:00Z", 76.8)
+	exportOnMachine(h100Dir, "shared-key", "a3-highgpu-8g", "gpu:nvidia h100 80gb", "h100_observed_fp8", "2026-12-05T02:00:00Z", 320.0)
+
+	if err := MergeStaticSiteDirs(mergedDir, l4Dir, h100Dir); err != nil {
+		t.Fatalf("MergeStaticSiteDirs: %v", err)
+	}
+
+	slug := ModelSlug("Qwen/Qwen3-30B-A3B-GPTQ-Int4")
+	l4Plan := readProtoJSONFile[pb.ModelHardwarePlan](t, filepath.Join(mergedDir, "models", slug, "plans", "g2-standard-8", "plan.json"))
+	if l4Plan.GetSource() != pb.HardwarePlanSource_HARDWARE_PLAN_SOURCE_MEASURED {
+		t.Errorf("merged L4 plan source = %v, want MEASURED", l4Plan.GetSource())
+	}
+	if l4Plan.GetInstanceKey() != "shared-key" {
+		t.Errorf("merged L4 plan InstanceKey = %q, want shared-key", l4Plan.GetInstanceKey())
+	}
+	if got := l4Plan.GetTree().GetSegments()[0].GetCallSites()[0].GetBody(); got != "l4_observed_fp8" {
+		t.Errorf("merged L4 plan body = %q, want l4_observed_fp8", got)
+	}
+
+	h100Plan := readProtoJSONFile[pb.ModelHardwarePlan](t, filepath.Join(mergedDir, "models", slug, "plans", "a3-highgpu-8g", "plan.json"))
+	if h100Plan.GetSource() != pb.HardwarePlanSource_HARDWARE_PLAN_SOURCE_MEASURED {
+		t.Errorf("merged H100 plan source = %v, want MEASURED", h100Plan.GetSource())
+	}
+	if h100Plan.GetInstanceKey() != "shared-key-2" {
+		t.Errorf("merged H100 plan InstanceKey = %q, want remapped shared-key-2", h100Plan.GetInstanceKey())
+	}
+	if got := h100Plan.GetTree().GetSegments()[0].GetCallSites()[0].GetBody(); got != "h100_observed_fp8" {
+		t.Errorf("merged H100 plan body = %q, want h100_observed_fp8", got)
+	}
+
+	cpuPlan := readProtoJSONFile[pb.ModelHardwarePlan](t, filepath.Join(mergedDir, "models", slug, "plans", "c3d-standard-60", "plan.json"))
+	if cpuPlan.GetSource() != pb.HardwarePlanSource_HARDWARE_PLAN_SOURCE_MODELED {
+		t.Errorf("merged CPU plan source = %v, want MODELED", cpuPlan.GetSource())
+	}
+	if got := cpuPlan.GetTree().GetSegments()[0].GetCallSites()[0].GetBody(); got != "reference" {
+		t.Errorf("merged CPU plan body = %q, want reference", got)
+	}
+
+	assertStaticSiteIntegrity(t, mergedDir, nil)
+}

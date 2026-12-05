@@ -962,7 +962,7 @@ func TestMeasuredVsPredictedOverlayAndLiveMetrics(t *testing.T) {
 		}
 	}
 
-	chart := buildEstimatesChartWithMeasured(detail.Estimates, detail.Measured)
+	chart := buildEstimatesChartWithLinks(detail.Estimates, detail.Measured, nil)
 	if chart == nil || !chart.HasMeasured || !chart.HasSpeculative {
 		t.Fatalf("expected measured & speculative overlay chart, got %+v", chart)
 	}
@@ -1210,4 +1210,284 @@ func TestShortMeasuredChartLabelAndModeSelection(t *testing.T) {
 	if utf8.RuneCountInString(got) != 18 {
 		t.Errorf("shortMeasuredChartLabel rune count = %d, want 18 (%q)", utf8.RuneCountInString(got), got)
 	}
+}
+
+func TestModelHardwarePlanLiveRoutes(t *testing.T) {
+	s, _ := newTestMgmtServer(t)
+	handler := s.ManagementHandler()
+
+	plan, decodeGraph, manifestJSON, bindingJSON := testMgmtPlan(t)
+	l4, err := machines.Lookup("g2-standard-8")
+	if err != nil {
+		t.Fatalf("machines.Lookup(g2-standard-8): %v", err)
+	}
+	s.executors["10.0.0.1:8080"] = executorInfo{
+		Endpoint: "10.0.0.1:8080",
+		Probe:    machines.ProbeOf(l4),
+		Machine:  l4,
+	}
+	s.registeredModels["org/model"] = modelRef{
+		Model:    "org/model",
+		Commit:   "aaaa1111bbbb2222",
+		Artifact: "vxpu-org-model:aaaa1111-test",
+	}
+	s.registeredModels["org/registered-only"] = modelRef{
+		Model:    "org/registered-only",
+		Commit:   "1111222233334444",
+		Artifact: "vxpu-org-registered-only:11112222-test",
+	}
+	s.keyModel["inst-l4-key"] = s.registeredModels["org/model"]
+	s.reconciler.instances.Store("inst-l4-key", &instanceState{
+		desired: &InstanceDesired{
+			Key:        "inst-l4-key",
+			Model:      "org/model",
+			Generation: 1,
+			Request: &pb.LoadModelRequest{
+				ManifestJson: manifestJSON,
+				BindingJson:  bindingJSON,
+				DecodeGraph:  decodeGraph,
+			},
+		},
+		status: InstanceStatus{
+			Phase:              InstancePhasePassed,
+			ObservedGeneration: 1,
+			PlanHash:           plan.PlanHash,
+		},
+		endpoint: "10.0.0.1:8080",
+		plan:     plan,
+	})
+
+	// Also seed a large-dense model that does not fit on 1x L4 (24 GB VRAM) so we can verify
+	// infeasible hardware rows link to the infeasibility & placement explanation page.
+	bigManifest := `{"source":{"repo":"org/huge"},"tensors":{}}`
+	bigBinding := `{"bound":{"model.layers.0.self_attn.weight":{"length":40000000000,"dtype":"BF16"}}}`
+	s.registeredModels["org/huge"] = modelRef{Model: "org/huge", Artifact: "vxpu-org-huge:v1"}
+	s.keyModel["inst-huge-key"] = s.registeredModels["org/huge"]
+	s.reconciler.instances.Store("inst-huge-key", &instanceState{
+		desired: &InstanceDesired{
+			Key:        "inst-huge-key",
+			Model:      "org/huge",
+			Generation: 1,
+			Request: &pb.LoadModelRequest{
+				ManifestJson: bigManifest,
+				BindingJson:  bigBinding,
+				DecodeGraph:  decodeGraph,
+			},
+		},
+		status: InstanceStatus{
+			Phase:              InstancePhasePassed,
+			ObservedGeneration: 1,
+			PlanHash:           "hugeplanhash",
+		},
+	})
+
+	// 1. /models/org-model HTML must wrap SVG bars and hardware table rows with links to /models/org-model/plans/{machine}.
+	t.Run("model detail links SVG bars and table rows to per-machine plans", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/models/org-model", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /models/org-model status = %d", rec.Code)
+		}
+		body := rec.Body.String()
+		for _, want := range []string{
+			`<a class="chart-bar-link" href="/models/org-model/plans/g2-standard-8">`,
+			`<a class="chart-bar-link" href="/models/org-model/plans/a3-highgpu-8g">`,
+			`<a class="chart-bar-link" href="/models/org-model/plans/c3d-standard-60">`,
+			`href="/models/org-model/plans/g2-standard-8"><code>g2-standard-8</code></a>`,
+			`href="/models/org-model/plans/c3d-standard-60">Execution plan</a>`,
+		} {
+			if !strings.Contains(body, want) {
+				t.Errorf("/models/org-model HTML missing %q", want)
+			}
+		}
+	})
+
+	// 2. Observed L4 plan returns live executor's observed tree, source=OBSERVED, and instance link.
+	t.Run("observed live executor machine plan HTML and JSON", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/models/org-model/plans/g2-standard-8", nil)
+		req.Header.Set("Accept", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET JSON /models/org-model/plans/g2-standard-8 status = %d: %s", rec.Code, rec.Body.String())
+		}
+		var got pb.ModelHardwarePlan
+		if err := protojson.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+			t.Fatalf("protojson.Unmarshal: %v", err)
+		}
+		if got.GetSource() != pb.HardwarePlanSource_HARDWARE_PLAN_SOURCE_OBSERVED {
+			t.Errorf("Source = %v, want OBSERVED", got.GetSource())
+		}
+		if got.GetInstanceKey() != "inst-l4-key" {
+			t.Errorf("InstanceKey = %q, want inst-l4-key", got.GetInstanceKey())
+		}
+		if !got.GetEstimate().GetFits() || !got.GetEstimate().GetIsCurrent() {
+			t.Errorf("expected fitting current estimate on g2-standard-8, got %+v", got.GetEstimate())
+		}
+		if len(got.GetPlacementReasons()) == 0 || len(got.GetTimingParts()) == 0 {
+			t.Errorf("expected placement reasons and timing parts, got reasons=%d parts=%d", len(got.GetPlacementReasons()), len(got.GetTimingParts()))
+		}
+		if got.GetTree() == nil || len(got.GetTree().GetSegments()) == 0 {
+			t.Fatalf("expected observed ModelTree on g2-standard-8")
+		}
+		if gotBody := got.GetTree().GetSegments()[0].GetCallSites()[0].GetBody(); gotBody != "triton_fp8" {
+			t.Errorf("observed L4 call site body = %q, want triton_fp8", gotBody)
+		}
+
+		// HTML view (including trailing slash route) must show Observed badge, machine switcher, and instance link.
+		htmlRec := httptest.NewRecorder()
+		handler.ServeHTTP(htmlRec, httptest.NewRequest(http.MethodGet, "/models/org-model/plans/g2-standard-8/", nil))
+		if htmlRec.Code != http.StatusOK {
+			t.Fatalf("GET HTML /models/org-model/plans/g2-standard-8/ status = %d", htmlRec.Code)
+		}
+		htmlBody := htmlRec.Body.String()
+		for _, want := range []string{
+			"Observed (live executor)",
+			"Compare Hardware Profiles",
+			`href="/models/org-model/plans/a3-highgpu-8g"`,
+			`href="/models/org-model/plans/c3d-standard-60"`,
+			`href="/instances/inst-l4-key/plan"`,
+			"triton_fp8",
+		} {
+			if !strings.Contains(htmlBody, want) {
+				t.Errorf("observed plan HTML missing %q", want)
+			}
+		}
+	})
+
+	// 3. Modeled GPU (H100) vs Modeled CPU (c3d-standard-60) reflect hardware-specific planner decisions.
+	t.Run("modeled GPU and CPU plans choose distinct kernels and segment run modes", func(t *testing.T) {
+		getPlan := func(machine string) *pb.ModelHardwarePlan {
+			t.Helper()
+			req := httptest.NewRequest(http.MethodGet, "/models/org-model/plans/"+machine, nil)
+			req.Header.Set("Accept", "application/json")
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET /models/org-model/plans/%s status = %d: %s", machine, rec.Code, rec.Body.String())
+			}
+			var p pb.ModelHardwarePlan
+			if err := protojson.Unmarshal(rec.Body.Bytes(), &p); err != nil {
+				t.Fatalf("protojson.Unmarshal(%s): %v", machine, err)
+			}
+			return &p
+		}
+
+		h100 := getPlan("a3-highgpu-8g")
+		if h100.GetSource() != pb.HardwarePlanSource_HARDWARE_PLAN_SOURCE_MODELED {
+			t.Errorf("H100 Source = %v, want MODELED", h100.GetSource())
+		}
+		if h100.GetInstanceKey() != "" {
+			t.Errorf("H100 InstanceKey = %q, want empty", h100.GetInstanceKey())
+		}
+		if h100.GetTree() == nil || len(h100.GetTree().GetSegments()) == 0 {
+			t.Fatalf("expected modeled tree on a3-highgpu-8g")
+		}
+		h100Seg := h100.GetTree().GetSegments()[0]
+		if h100Seg.GetRun() != planpb.SegmentRun_SEGMENT_RUN_CAPTURED {
+			t.Errorf("H100 segment run = %v, want SEGMENT_RUN_CAPTURED", h100Seg.GetRun())
+		}
+		h100Body := h100Seg.GetCallSites()[0].GetBody()
+		if h100Body != "gpu-bf16-copy" {
+			t.Errorf("H100 fp8_linear body = %q, want gpu-bf16-copy", h100Body)
+		}
+
+		cpu := getPlan("c3d-standard-60")
+		if cpu.GetSource() != pb.HardwarePlanSource_HARDWARE_PLAN_SOURCE_MODELED {
+			t.Errorf("CPU Source = %v, want MODELED", cpu.GetSource())
+		}
+		if cpu.GetEstimate().GetIsGpu() {
+			t.Errorf("expected IsGpu=false on c3d-standard-60")
+		}
+		if cpu.GetTree() == nil || len(cpu.GetTree().GetSegments()) == 0 {
+			t.Fatalf("expected modeled tree on c3d-standard-60")
+		}
+		cpuSeg := cpu.GetTree().GetSegments()[0]
+		if cpuSeg.GetRun() != planpb.SegmentRun_SEGMENT_RUN_PACKAGE {
+			t.Errorf("CPU segment run = %v, want SEGMENT_RUN_PACKAGE", cpuSeg.GetRun())
+		}
+		cpuBody := cpuSeg.GetCallSites()[0].GetBody()
+		if cpuBody != "reference" {
+			t.Errorf("CPU fp8_linear body = %q, want reference", cpuBody)
+		}
+		if cpuBody == h100Body {
+			t.Errorf("expected CPU kernel body (%q) to differ from GPU kernel body (%q)", cpuBody, h100Body)
+		}
+
+		// Verify HTML on c3d-standard-60 renders modeled badge, package run mode, and CPU kernel.
+		cpuRec := httptest.NewRecorder()
+		handler.ServeHTTP(cpuRec, httptest.NewRequest(http.MethodGet, "/models/org-model/plans/c3d-standard-60", nil))
+		if cpuRec.Code != http.StatusOK {
+			t.Fatalf("GET HTML /models/org-model/plans/c3d-standard-60 status = %d", cpuRec.Code)
+		}
+		for _, want := range []string{"Modeled (catalog)", "package", "reference", "c3d-standard-60"} {
+			if !strings.Contains(cpuRec.Body.String(), want) {
+				t.Errorf("CPU plan HTML missing %q", want)
+			}
+		}
+	})
+
+	// 4. Infeasible machine links from /models/org-huge and renders infeasibility & placement explanation.
+	t.Run("infeasible machine links to placement and infeasibility explanation", func(t *testing.T) {
+		modelRec := httptest.NewRecorder()
+		handler.ServeHTTP(modelRec, httptest.NewRequest(http.MethodGet, "/models/org-huge", nil))
+		if modelRec.Code != http.StatusOK {
+			t.Fatalf("GET /models/org-huge status = %d", modelRec.Code)
+		}
+		if !strings.Contains(modelRec.Body.String(), `href="/models/org-huge/plans/g2-standard-8">Placement &amp; fit</a>`) {
+			t.Errorf("/models/org-huge missing Placement & fit link for infeasible g2-standard-8")
+		}
+
+		req := httptest.NewRequest(http.MethodGet, "/models/org-huge/plans/g2-standard-8", nil)
+		req.Header.Set("Accept", "application/json")
+		jsonRec := httptest.NewRecorder()
+		handler.ServeHTTP(jsonRec, req)
+		if jsonRec.Code != http.StatusOK {
+			t.Fatalf("GET JSON infeasible plan status = %d: %s", jsonRec.Code, jsonRec.Body.String())
+		}
+		var got pb.ModelHardwarePlan
+		if err := protojson.Unmarshal(jsonRec.Body.Bytes(), &got); err != nil {
+			t.Fatalf("protojson.Unmarshal: %v", err)
+		}
+		if got.GetEstimate().GetFits() {
+			t.Errorf("expected g2-standard-8 to be infeasible for 40GB dense model")
+		}
+		if got.GetEstimate().GetInfeasibleReason() == "" {
+			t.Errorf("expected non-empty InfeasibleReason on g2-standard-8")
+		}
+		if got.GetTree() != nil {
+			t.Errorf("expected nil Tree for infeasible machine, got %+v", got.GetTree())
+		}
+
+		htmlRec := httptest.NewRecorder()
+		handler.ServeHTTP(htmlRec, httptest.NewRequest(http.MethodGet, "/models/org-huge/plans/g2-standard-8", nil))
+		if htmlRec.Code != http.StatusOK {
+			t.Fatalf("GET HTML infeasible plan status = %d", htmlRec.Code)
+		}
+		for _, want := range []string{"Does Not Fit on g2-standard-8", got.GetEstimate().GetInfeasibleReason(), "infeasible"} {
+			if !strings.Contains(htmlRec.Body.String(), want) {
+				t.Errorf("infeasible plan HTML missing %q", want)
+			}
+		}
+	})
+
+	// 5. Error status codes: unknown model, unknown machine, registered-only model without metadata, POST method.
+	t.Run("error responses for invalid model, machine, and HTTP method", func(t *testing.T) {
+		for _, tc := range []struct {
+			method string
+			path   string
+			want   int
+		}{
+			{http.MethodGet, "/models/does-not-exist/plans/g2-standard-8", http.StatusNotFound},
+			{http.MethodGet, "/models/org-model/plans/not-a-machine", http.StatusNotFound},
+			{http.MethodGet, "/models/org-registered-only/plans/g2-standard-8", http.StatusNotFound},
+			{http.MethodPost, "/models/org-model/plans/g2-standard-8", http.StatusMethodNotAllowed},
+		} {
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
+			if rec.Code != tc.want {
+				t.Errorf("%s %s status = %d, want %d", tc.method, tc.path, rec.Code, tc.want)
+			}
+		}
+	})
 }

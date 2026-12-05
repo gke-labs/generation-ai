@@ -1,0 +1,613 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{.Plan.Model}} on {{.Plan.Machine}} &middot; Execution Plan &middot; vXPU Router</title>
+<style>
+  :root {
+    --bg: #0d1117;
+    --surface: #161b22;
+    --surface-2: #1c2128;
+    --border: #30363d;
+    --text: #e6edf3;
+    --muted: #8b949e;
+    --accent: #58a6ff;
+    --green: #3fb950;
+    --yellow: #d29922;
+    --orange: #f0883e;
+    --teal: #2dd4bf;
+    --red: #f85149;
+    --purple: #a371f7;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 24px;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+    font-size: 14px;
+    line-height: 1.5;
+  }
+  .container { max-width: 1280px; margin: 0 auto; }
+  .static-banner {
+    background: rgba(88, 166, 255, 0.12);
+    border: 1px solid rgba(88, 166, 255, 0.35);
+    border-radius: 8px;
+    padding: 10px 14px;
+    margin-bottom: 18px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 16px;
+    align-items: center;
+    font-size: 12.5px;
+  }
+  .static-banner strong { color: var(--accent); }
+  .static-banner .meta-item { color: var(--muted); }
+  .static-banner code { color: var(--text); }
+  .nav {
+    display: flex;
+    gap: 16px;
+    flex-wrap: wrap;
+    margin-bottom: 16px;
+    font-size: 13px;
+    align-items: center;
+  }
+  .nav a { color: var(--accent); text-decoration: none; }
+  .nav a:hover { text-decoration: underline; }
+  header { margin-bottom: 16px; }
+  .title-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 6px;
+  }
+  h1 { margin: 0; font-size: 22px; font-weight: 600; word-break: break-word; }
+  h2 {
+    margin: 24px 0 12px 0;
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--muted);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+  h3 {
+    margin: 0 0 10px 0;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--text);
+  }
+  .subtitle { color: var(--muted); font-size: 13px; }
+  .switcher-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px 14px;
+    margin-bottom: 18px;
+  }
+  .switcher-label {
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--muted);
+    margin-bottom: 8px;
+  }
+  .switcher-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .switcher-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--text);
+    text-decoration: none;
+    font-size: 12px;
+    transition: border-color 0.12s ease, background 0.12s ease;
+  }
+  .switcher-pill:hover {
+    border-color: var(--accent);
+    background: rgba(88, 166, 255, 0.08);
+    text-decoration: none;
+  }
+  .switcher-pill.active {
+    border-color: var(--accent);
+    background: rgba(88, 166, 255, 0.18);
+    font-weight: 600;
+  }
+  .switcher-pill.infeasible {
+    opacity: 0.72;
+  }
+  .switcher-pill .pill-machine {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  .switcher-pill .pill-perf {
+    color: var(--muted);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11px;
+  }
+  .pill-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    display: inline-block;
+  }
+  .dot-gpu { background: var(--accent); }
+  .dot-cpu { background: var(--purple); }
+  .dot-observed { background: var(--green); }
+  .dot-measured { background: var(--orange); }
+  .dot-infeasible { background: var(--red); }
+  .meta-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+    gap: 12px;
+    margin-bottom: 18px;
+  }
+  .meta-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px 14px;
+  }
+  .meta-label {
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--muted);
+    margin-bottom: 4px;
+  }
+  .meta-value { font-size: 16px; font-weight: 600; }
+  .meta-sub { font-size: 12px; color: var(--muted); margin-top: 2px; word-break: break-word; }
+  .infeasible-box {
+    background: rgba(248, 81, 73, 0.10);
+    border: 1px solid rgba(248, 81, 73, 0.45);
+    border-radius: 8px;
+    padding: 14px 16px;
+    margin-bottom: 18px;
+  }
+  .infeasible-box h3 { color: var(--red); margin: 0 0 6px 0; }
+  .infeasible-reason { font-size: 14px; font-weight: 500; margin-bottom: 8px; }
+  .two-col {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+    gap: 16px;
+    margin-bottom: 18px;
+  }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    overflow-x: auto;
+    margin-bottom: 18px;
+  }
+  .two-col .card { margin-bottom: 0; }
+  .card-pad { padding: 14px 16px; }
+  .reason-list {
+    margin: 0;
+    padding-left: 18px;
+    color: var(--text);
+  }
+  .reason-list li { margin-bottom: 6px; font-size: 13px; }
+  .reason-list li:last-child { margin-bottom: 0; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td {
+    text-align: left;
+    padding: 9px 12px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: top;
+  }
+  th {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--muted);
+    background: var(--surface-2);
+    white-space: nowrap;
+  }
+  th.num, td.num { text-align: right; white-space: nowrap; }
+  tr:last-child td { border-bottom: none; }
+  code, .mono {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12.5px;
+  }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .muted { color: var(--muted); }
+  .badge {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 12px;
+    font-size: 11px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .badge-green { background: rgba(63, 185, 80, 0.18); color: var(--green); }
+  .badge-orange { background: rgba(240, 136, 62, 0.18); color: var(--orange); }
+  .badge-teal { background: rgba(45, 212, 191, 0.18); color: var(--teal); }
+  .badge-red { background: rgba(248, 81, 73, 0.18); color: var(--red); }
+  .badge-blue { background: rgba(88, 166, 255, 0.16); color: var(--accent); }
+  .badge-purple { background: rgba(163, 113, 247, 0.16); color: var(--purple); }
+  .badge-muted { background: rgba(139, 148, 158, 0.18); color: var(--muted); }
+  .timing-bar-track {
+    width: 120px;
+    height: 8px;
+    background: var(--surface-2);
+    border-radius: 4px;
+    overflow: hidden;
+    display: inline-block;
+    vertical-align: middle;
+  }
+  .timing-bar-fill {
+    height: 100%;
+    background: var(--accent);
+    border-radius: 4px;
+  }
+  .segment-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    margin-bottom: 12px;
+    overflow: hidden;
+  }
+  .segment-card summary {
+    padding: 11px 14px;
+    background: var(--surface-2);
+    cursor: pointer;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 12px;
+    align-items: center;
+    font-weight: 600;
+    list-style: none;
+  }
+  .segment-card summary::-webkit-details-marker { display: none; }
+  .segment-card summary::before {
+    content: "\25B6";
+    font-size: 10px;
+    color: var(--muted);
+    transition: transform 0.15s ease;
+  }
+  .segment-card[open] summary::before { transform: rotate(90deg); }
+  .segment-meta {
+    margin-left: auto;
+    font-weight: 400;
+    font-size: 12px;
+    color: var(--muted);
+    display: flex;
+    gap: 10px;
+    flex-wrap: wrap;
+    align-items: center;
+  }
+  .knob-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 14px;
+  }
+  .knob-chip {
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 4px 8px;
+    font-size: 12px;
+  }
+  .empty { padding: 20px 16px; color: var(--muted); text-align: center; }
+  footer {
+    margin-top: 24px;
+    color: var(--muted);
+    font-size: 12px;
+  }
+</style>
+</head>
+<body>
+<div class="container">
+  {{if .Static}}
+  <div class="static-banner">
+    <strong>Read-only snapshot</strong>
+    <span class="meta-item">Live API disabled</span>
+    {{if .Static.CapturedAtRfc3339}}<span class="meta-item">captured <code>{{.Static.CapturedAtRfc3339}}</code></span>{{end}}
+    {{if .Static.Commit}}<span class="meta-item">commit <code>{{shortHash .Static.Commit}}</code></span>{{end}}
+    {{if .Static.Hardware}}<span class="meta-item">hardware <code>{{.Static.Hardware}}</code></span>{{end}}
+    {{if .Static.Source}}<span class="meta-item">source <code>{{.Static.Source}}</code></span>{{end}}
+  </div>
+  {{end}}
+
+  <nav class="nav">
+    <a href="{{.HomeHref}}">&larr; Models &amp; Executors</a>
+    <a href="{{.ModelHref}}">&larr; {{.Plan.Model}}</a>
+    {{if .InstancePlanHref}}<a href="{{.InstancePlanHref}}">Instance EXPLAIN ({{shortHash .Plan.InstanceKey}})</a>{{end}}
+    {{if .PlanJSONHref}}<a href="{{.PlanJSONHref}}">plan.json</a>{{end}}
+  </nav>
+
+  <header>
+    <div class="title-row">
+      <h1>{{.Plan.Model}} <span class="muted">on</span> <code>{{.Plan.Machine}}</code></h1>
+      <span class="badge {{.SourceBadgeClass}}">{{.SourceLabel}}</span>
+      {{if .Plan.Estimate}}
+        {{if .Plan.Estimate.Fits}}
+          <span class="badge badge-green">fits</span>
+        {{else}}
+          <span class="badge badge-red">infeasible</span>
+        {{end}}
+        {{if .Plan.Estimate.IsGpu}}
+          <span class="badge badge-blue">GPU</span>
+        {{else}}
+          <span class="badge badge-purple">CPU</span>
+        {{end}}
+      {{end}}
+    </div>
+    <div class="subtitle">
+      Target <code>{{if .Plan.MachineKind}}{{.Plan.MachineKind}}{{else}}{{.Plan.Machine}}{{end}}</code>
+      {{if .Plan.Artifact}} &middot; artifact <code>{{.Plan.Artifact}}</code>{{end}}
+      {{if .Plan.PlanHash}} &middot; plan <code>{{shortHash .Plan.PlanHash}}</code>{{end}}
+      {{if and .Plan.Tree .Plan.Tree.Goal}} &middot; goal <code>{{formatGoal .Plan.Tree.Goal}}</code>{{end}}
+      {{if .Plan.InstanceKey}} &middot; executor <code>{{shortHash .Plan.InstanceKey}}</code>{{end}}
+    </div>
+  </header>
+
+  {{if .Switcher}}
+  <div class="switcher-card">
+    <div class="switcher-label">Compare Hardware Profiles</div>
+    <div class="switcher-list">
+      {{range .Switcher}}
+      <a class="switcher-pill{{if .IsSelected}} active{{end}}{{if not .Fits}} infeasible{{end}}" href="{{.Href}}" title="{{.Title}}">
+        <span class="pill-dot {{if not .Fits}}dot-infeasible{{else if .IsMeasured}}dot-measured{{else if .IsCurrent}}dot-observed{{else if .IsGPU}}dot-gpu{{else}}dot-cpu{{end}}"></span>
+        <span class="pill-machine">{{.Machine}}</span>
+        <span class="pill-perf">{{if .Fits}}{{formatNum .TokensPerSec}} tok/s{{else}}infeasible{{end}}</span>
+      </a>
+      {{end}}
+    </div>
+  </div>
+  {{end}}
+
+  <div class="meta-grid">
+    <div class="meta-card">
+      <div class="meta-label">Target Hardware</div>
+      <div class="meta-value">{{if and .Plan.Estimate .Plan.Estimate.IsGpu}}{{.Plan.Estimate.Accelerator}}{{else if .Plan.Estimate}}{{.Plan.Estimate.CpuThreads}} vCPU{{else}}{{.Plan.Machine}}{{end}}</div>
+      <div class="meta-sub">
+        {{if .Plan.Estimate}}
+          {{if .Plan.Estimate.IsGpu}}{{formatBytesGB .Plan.Estimate.GpuMemoryBytes}}/card &middot; {{end}}{{formatBytesGB .Plan.Estimate.RamBytes}} RAM{{if .Plan.Estimate.Description}} &middot; {{.Plan.Estimate.Description}}{{end}}
+        {{else}}
+          catalog machine profile
+        {{end}}
+      </div>
+    </div>
+    <div class="meta-card">
+      <div class="meta-label">Predicted Decode</div>
+      <div class="meta-value">{{if and .Plan.Estimate .Plan.Estimate.Fits}}{{formatNum .Plan.Estimate.TokensPerSec}} tok/s{{else}}Infeasible{{end}}</div>
+      <div class="meta-sub">
+        {{if and .Plan.Estimate .Plan.Estimate.Fits}}
+          {{formatNum .Plan.Estimate.MsPerToken}} ms/tok{{if gt .Plan.Estimate.OnDemandUsdPerMillionTokens 0.0}} &middot; {{formatUSD .Plan.Estimate.OnDemandUsdPerMillionTokens}}/1M tok{{end}}
+        {{else}}
+          exceeds single-machine memory budget
+        {{end}}
+      </div>
+    </div>
+    <div class="meta-card">
+      <div class="meta-label">Plan Provenance</div>
+      <div class="meta-value">{{.SourceShort}}</div>
+      <div class="meta-sub">{{.SourceDetail}}</div>
+    </div>
+    <div class="meta-card">
+      <div class="meta-label">Execution Strategy</div>
+      <div class="meta-value">{{.StrategySummary}}</div>
+      <div class="meta-sub">
+        {{if gt .TotalBytes 0}}
+          {{formatBytesGB .TotalBytes}} weights{{if gt .Plan.ActiveDecodeBytes 0}} &middot; {{formatBytesGB .Plan.ActiveDecodeBytes}}/tok{{end}}
+        {{else}}
+          no weight inventory loaded
+        {{end}}
+      </div>
+    </div>
+  </div>
+
+  {{if and .Plan.Estimate (not .Plan.Estimate.Fits)}}
+  <div class="infeasible-box">
+    <h3>Does Not Fit on {{.Plan.Machine}}</h3>
+    <div class="infeasible-reason">{{if .Plan.Estimate.InfeasibleReason}}{{.Plan.Estimate.InfeasibleReason}}{{else}}Model weights exceed this machine's single-machine memory budget.{{end}}</div>
+    <div class="muted">Select a fitting hardware profile from the switcher above to inspect a runnable execution plan.</div>
+  </div>
+  {{end}}
+
+  {{if .Plan.Measured}}
+  <h2>Measured vs. Predicted on {{.Plan.Machine}}</h2>
+  <div class="card">
+    <table>
+      <thead>
+        <tr>
+          <th>Observation</th>
+          <th>Source</th>
+          <th class="num">Measured (tok/s)</th>
+          <th class="num">Latency (ms/tok)</th>
+          <th class="num">% of Predicted</th>
+          <th class="num">% of HBM Floor</th>
+        </tr>
+      </thead>
+      <tbody>
+        {{range .Plan.Measured}}
+        <tr>
+          <td>
+            <span class="badge {{if .IsSpeculative}}badge-teal{{else}}badge-orange{{end}}">{{.Label}}</span>
+          </td>
+          <td class="mono muted">{{.Source}}</td>
+          <td class="num mono">{{printf "%.2f" .TokPerSec}}</td>
+          <td class="num mono">{{printf "%.3f" .MsPerToken}}</td>
+          <td class="num mono">{{if gt .PercentOfPredicted 0.0}}{{printf "%.1f%%" .PercentOfPredicted}}{{else}}<span class="muted">&mdash;</span>{{end}}</td>
+          <td class="num mono">{{if gt .PercentOfFloor 0.0}}{{printf "%.1f%%" .PercentOfFloor}}{{else}}<span class="muted">&mdash;</span>{{end}}</td>
+        </tr>
+        {{end}}
+      </tbody>
+    </table>
+  </div>
+  {{end}}
+
+  {{if or .Plan.PlacementReasons (and .Plan.Estimate .Plan.Estimate.Basis) .TimingRows .Plan.PagedLayers}}
+  <h2>Placement &amp; Step-Time Model</h2>
+  <div class="two-col">
+    <div class="card card-pad">
+      <h3>Residency &amp; Placement Decisions</h3>
+      {{if .Plan.PlacementReasons}}
+      <ul class="reason-list">
+        {{range .Plan.PlacementReasons}}
+        <li>{{.}}</li>
+        {{end}}
+      </ul>
+      {{end}}
+      {{if and .Plan.Estimate .Plan.Estimate.Basis}}
+      <h3 style="margin-top:14px">Cost Model Basis</h3>
+      <ul class="reason-list">
+        {{range .Plan.Estimate.Basis}}
+        <li class="muted">{{.}}</li>
+        {{end}}
+      </ul>
+      {{end}}
+      {{if .Plan.PagedLayers}}
+      <div style="margin-top:12px" class="muted">
+        <span class="badge badge-red">paged</span>
+        {{len .Plan.PagedLayers}} routed expert layers exceed RAM budget.
+      </div>
+      {{end}}
+    </div>
+
+    {{if .TimingRows}}
+    <div class="card">
+      <table>
+        <thead>
+          <tr>
+            <th>Decode Step Component</th>
+            <th class="num">Predicted (ms/tok)</th>
+            <th class="num">Share</th>
+            <th>Contribution</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{range .TimingRows}}
+          <tr>
+            <td class="mono">{{.Name}}</td>
+            <td class="num mono">{{printf "%.3f" .MsPerToken}}</td>
+            <td class="num mono">{{printf "%.1f%%" .Percent}}</td>
+            <td>
+              <span class="timing-bar-track"><span class="timing-bar-fill" style="width:{{printf "%.1f" .Percent}}%"></span></span>
+            </td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+    {{end}}
+  </div>
+  {{end}}
+
+  <h2>Hardware-Specific Execution Plan (EXPLAIN)</h2>
+  {{if .Plan.Tree}}
+    {{if .KernelSummary}}
+    <div class="card">
+      <table>
+        <thead>
+          <tr>
+            <th>Operator</th>
+            <th>Chosen Kernel Body</th>
+            <th class="num">Call Sites</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{range .KernelSummary}}
+          <tr>
+            <td class="mono">{{.Op}}</td>
+            <td><span class="badge {{if .Body}}badge-green{{else}}badge-muted{{end}}">{{if .Body}}{{.Body}}{{else}}default{{end}}</span></td>
+            <td class="num mono">{{.Count}}</td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+    {{end}}
+
+    {{if .Plan.Tree.Knobs}}
+    <div class="knob-list">
+      {{range .Plan.Tree.Knobs}}
+      <span class="knob-chip mono">{{.Name}}={{.Value}} <span class="muted">{{if .CompiledIn}}(compiled-in){{else}}(runtime){{end}}</span></span>
+      {{end}}
+    </div>
+    {{end}}
+
+    {{if .Plan.Tree.Segments}}
+      {{range .Plan.Tree.Segments}}
+      <details class="segment-card" open>
+        <summary>
+          <code>{{.Name}}</code>
+          {{if .Host}}<span class="badge badge-purple">host</span>{{end}}
+          {{if formatSegmentRun .Run}}<span class="badge {{segmentRunClass .Run}}">{{formatSegmentRun .Run}}</span>{{end}}
+          <span class="segment-meta">
+            <span>{{len .CallSites}} call sites</span>
+            {{if .PackageKey}}<span>pkg <code>{{shortHash .PackageKey}}</code></span>{{end}}
+            {{if .TotalMeasuredTimeUs}}<span>{{printf "%.1f" .GetTotalMeasuredTimeUs}} &mu;s</span>{{end}}
+          </span>
+        </summary>
+        {{if .CallSites}}
+        <table>
+          <thead>
+            <tr>
+              <th>Site</th>
+              <th>Operator</th>
+              <th>Module</th>
+              <th>Chosen Kernel</th>
+              <th>Reason</th>
+            </tr>
+          </thead>
+          <tbody>
+            {{range .CallSites}}
+            <tr>
+              <td class="mono">{{.Node}}</td>
+              <td class="mono">{{.Op}}</td>
+              <td class="mono muted">{{if .Site}}{{.Site}}{{else}}&mdash;{{end}}</td>
+              <td>
+                {{if .Body}}
+                  <span class="badge badge-green">{{.Body}}</span>
+                {{else if and .PlanSite .PlanSite.Body}}
+                  <span class="badge badge-green">{{.PlanSite.Body}}</span>
+                {{else}}
+                  <span class="badge badge-muted">default</span>
+                {{end}}
+              </td>
+              <td class="muted">{{if .GetBodyReason}}{{.GetBodyReason}}{{else if and .PlanSite .PlanSite.GetBodyReason}}{{.PlanSite.GetBodyReason}}{{else}}&mdash;{{end}}</td>
+            </tr>
+            {{end}}
+          </tbody>
+        </table>
+        {{else}}
+        <div class="empty">No custom kernel call sites in this segment.</div>
+        {{end}}
+      </details>
+      {{end}}
+    {{else}}
+    <div class="card"><div class="empty">Execution plan contains no segments.</div></div>
+    {{end}}
+  {{else}}
+  <div class="card">
+    <div class="empty">
+      {{if and .Plan.Estimate (not .Plan.Estimate.Fits)}}
+        No runnable kernel execution plan was generated because this model does not fit on <code>{{.Plan.Machine}}</code>.
+      {{else}}
+        No exported graph call sites are available to render a segment-by-segment execution plan for <code>{{.Plan.Machine}}</code>.
+      {{end}}
+    </div>
+  </div>
+  {{end}}
+
+  <footer>
+    {{if .Static}}
+    Static read-only snapshot &middot; <a href="{{.HomeHref}}">Models &amp; Executors</a> &middot; <a href="{{.ModelHref}}">{{.Plan.Model}}</a>{{if .PlanJSONHref}} &middot; <a href="{{.PlanJSONHref}}">plan.json</a>{{end}}.
+    {{else}}
+    Send <code>Accept: application/json</code> to this URL for the protobuf JSON representation.
+    {{end}}
+  </footer>
+</div>
+</body>
+</html>

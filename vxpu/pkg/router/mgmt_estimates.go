@@ -93,6 +93,8 @@ type estimatesChartBar struct {
 	Machine string
 	// Label is the formatted throughput and latency text placed beside the bar.
 	Label string
+	// PlanHref is the link to this machine's hardware-specific execution plan, when available.
+	PlanHref string
 	// IsGPU reports whether the bar represents a GPU machine.
 	IsGPU bool
 	// IsCurrent reports whether the bar represents the instance's active machine.
@@ -321,10 +323,10 @@ func renderEstimatesHTML(est *pb.InstanceEstimates, hasPlan bool, opts estimates
 }
 
 func buildEstimatesChart(estimates []*pb.HardwareEstimate) *estimatesChart {
-	return buildEstimatesChartWithMeasured(estimates, nil)
+	return buildEstimatesChartWithLinks(estimates, nil, nil)
 }
 
-func buildEstimatesChartWithMeasured(estimates []*pb.HardwareEstimate, measured []*pb.MeasuredHardwarePoint) *estimatesChart {
+func buildEstimatesChartWithLinks(estimates []*pb.HardwareEstimate, measured []*pb.MeasuredHardwarePoint, planHref func(machine string) string) *estimatesChart {
 	measuredByMachine := groupMeasuredByMachine(measured)
 	feasible, minTok, maxTok := collectFeasibleEstimates(estimates, measuredByMachine)
 	if len(feasible) == 0 {
@@ -337,15 +339,19 @@ func buildEstimatesChartWithMeasured(estimates []*pb.HardwareEstimate, measured 
 	y := chartPlotTop
 	hasMeasured, hasSpeculative := false, false
 	for _, e := range feasible {
+		href := ""
+		if planHref != nil {
+			href = planHref(e.Machine)
+		}
 		pts := measuredByMachine[e.Machine]
-		bars = append(bars, buildPredictedChartBar(e, len(pts) > 0, y, plotWidth, frac))
+		bars = append(bars, buildPredictedChartBar(e, len(pts) > 0, href, y, plotWidth, frac))
 		if len(pts) == 0 {
 			y += chartRowHeight
 			continue
 		}
 		y += chartBarOffset + chartBarHeight + 4
 		var spec bool
-		bars, y, spec = appendMeasuredOverlayBars(bars, pts, y, plotWidth, frac)
+		bars, y, spec = appendMeasuredOverlayBars(bars, pts, href, y, plotWidth, frac)
 		hasMeasured = true
 		hasSpeculative = hasSpeculative || spec
 		y += chartMeasuredGroupGap
@@ -391,7 +397,7 @@ func collectFeasibleEstimates(estimates []*pb.HardwareEstimate, measuredByMachin
 	return feasible, minTok, maxTok
 }
 
-func buildPredictedChartBar(e *pb.HardwareEstimate, hasMeasured bool, y int, plotWidth float64, frac func(float64) float64) estimatesChartBar {
+func buildPredictedChartBar(e *pb.HardwareEstimate, hasMeasured bool, planHref string, y int, plotWidth float64, frac func(float64) float64) estimatesChartBar {
 	barW := math.Max(0.02, math.Min(1.0, frac(e.TokensPerSec))) * plotWidth
 	barY := y + chartBarOffset
 	label := fmt.Sprintf("%s tok/s (%s ms)", formatCompactFloat(e.TokensPerSec), formatCompactFloat(e.MsPerToken))
@@ -404,6 +410,7 @@ func buildPredictedChartBar(e *pb.HardwareEstimate, hasMeasured bool, y int, plo
 	return estimatesChartBar{
 		Machine:   e.Machine,
 		Label:     label,
+		PlanHref:  planHref,
 		IsGPU:     e.IsGpu,
 		IsCurrent: e.IsCurrent,
 		BarY:      barY,
@@ -414,7 +421,7 @@ func buildPredictedChartBar(e *pb.HardwareEstimate, hasMeasured bool, y int, plo
 	}
 }
 
-func appendMeasuredOverlayBars(bars []estimatesChartBar, pts []*pb.MeasuredHardwarePoint, y int, plotWidth float64, frac func(float64) float64) ([]estimatesChartBar, int, bool) {
+func appendMeasuredOverlayBars(bars []estimatesChartBar, pts []*pb.MeasuredHardwarePoint, planHref string, y int, plotWidth float64, frac func(float64) float64) ([]estimatesChartBar, int, bool) {
 	hasSpeculative := false
 	for _, pt := range pts {
 		if pt.GetIsSpeculative() {
@@ -425,6 +432,7 @@ func appendMeasuredOverlayBars(bars []estimatesChartBar, pts []*pb.MeasuredHardw
 		bars = append(bars, estimatesChartBar{
 			Machine:       "↳ " + shortMeasuredChartLabel(pt),
 			Label:         formatMeasuredChartLabel(pt),
+			PlanHref:      planHref,
 			IsMeasured:    true,
 			IsSpeculative: pt.GetIsSpeculative(),
 			BarY:          mBarY,

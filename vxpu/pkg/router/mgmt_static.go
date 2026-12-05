@@ -31,6 +31,7 @@ import (
 
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
+	"k8s.io/klog/v2"
 
 	planpb "github.com/gke-labs/generation-ai/vxpu/pkg/api/plan/v1alpha1"
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
@@ -43,6 +44,7 @@ const (
 	staticSnapshotJSONFile  = "snapshot.json"
 	staticModelsDir         = "models"
 	staticModelJSONFile     = "model.json"
+	staticPlansDir          = "plans"
 	staticInstancesDir      = "instances"
 	staticPlanHTMLFile      = "plan.html"
 	staticPlanJSONFile      = "plan.json"
@@ -62,6 +64,8 @@ type StaticSiteSnapshot struct {
 	Plans map[string]*planpb.ModelTree
 	// Estimates maps each instance key to its catalog hardware estimates payload.
 	Estimates map[string]*pb.InstanceEstimates
+	// HardwarePlans maps each model name to its per-catalog-machine ModelHardwarePlan payloads (keyed by catalog machine name).
+	HardwarePlans map[string]map[string]*pb.ModelHardwarePlan
 }
 
 type instanceLoader struct {
@@ -69,13 +73,18 @@ type instanceLoader struct {
 	loadPlan func(key string) (*planpb.ModelTree, bool, error)
 	// loadEstimates fetches InstanceEstimates for key and reports false when unavailable.
 	loadEstimates func(key string) (*pb.InstanceEstimates, bool, error)
+	// loadHardwarePlan fetches ModelHardwarePlan for a model slug and catalog machine and reports false when unavailable.
+	loadHardwarePlan func(modelName, slug, machine string) (*pb.ModelHardwarePlan, bool, error)
 }
 
 // ExportStaticSite exports the router's current in-memory management UI as a
 // self-contained read-only static directory with subpath-safe relative links
 // and protojson snapshots.
 func (s *Server) ExportStaticSite(dir string, meta *pb.StaticSnapshotMetadata) error {
-	return exportStaticSite(dir, s.RouterStatus(), meta, instanceLoader{
+	ctx := context.Background()
+	st := s.RouterStatus()
+	detailCache := make(map[string]*pb.ModelDetail)
+	return exportStaticSite(dir, st, meta, instanceLoader{
 		loadPlan: func(key string) (*planpb.ModelTree, bool, error) {
 			tree, err := s.InstanceModelTree(key)
 			if stderrors.Is(err, errInstanceNotFound) || stderrors.Is(err, errPlanUnavailable) {
@@ -89,6 +98,19 @@ func (s *Server) ExportStaticSite(dir string, meta *pb.StaticSnapshotMetadata) e
 				return nil, false, nil
 			}
 			return est, err == nil, err
+		},
+		loadHardwarePlan: func(modelName, slug, machine string) (*pb.ModelHardwarePlan, bool, error) {
+			detail, ok := detailCache[slug]
+			if !ok {
+				est := s.bestLiveEstimatesForModel(ctx, modelName, st.GetInstances())
+				detail = buildModelDetail(modelName, slug, st.GetModels(), st.GetInstances(), est, meta.GetBenchmarks())
+				detailCache[slug] = detail
+			}
+			hwPlan, err := s.modelHardwarePlan(ctx, st, detail, machine)
+			if stderrors.Is(err, errHardwarePlanModelNotFound) || stderrors.Is(err, errHardwarePlanMachineNotFound) || stderrors.Is(err, errHardwarePlanUnavailable) {
+				return nil, false, nil
+			}
+			return hwPlan, err == nil, err
 		},
 	})
 }
@@ -123,16 +145,23 @@ func ExportStaticSiteFromURL(ctx context.Context, client *http.Client, mgmtURL, 
 			ok, err := fetchProtoJSON(ctx, client, baseURL+"/instances/"+url.PathEscape(key)+"/estimates", est)
 			return est, ok, err
 		},
+		loadHardwarePlan: func(_, slug, machine string) (*pb.ModelHardwarePlan, bool, error) {
+			hwPlan := &pb.ModelHardwarePlan{}
+			target := baseURL + "/models/" + url.PathEscape(slug) + "/plans/" + url.PathEscape(machine)
+			ok, err := fetchProtoJSON(ctx, client, target, hwPlan)
+			return hwPlan, ok, err
+		},
 	})
 }
 
 func exportStaticSite(dir string, st *pb.RouterStatus, meta *pb.StaticSnapshotMetadata, loader instanceLoader) error {
 	statusCopy := proto.Clone(st).(*pb.RouterStatus)
 	snap := &StaticSiteSnapshot{
-		Status:    statusCopy,
-		Metadata:  normalizeSnapshotMetadata(meta),
-		Plans:     make(map[string]*planpb.ModelTree),
-		Estimates: make(map[string]*pb.InstanceEstimates),
+		Status:        statusCopy,
+		Metadata:      normalizeSnapshotMetadata(meta),
+		Plans:         make(map[string]*planpb.ModelTree),
+		Estimates:     make(map[string]*pb.InstanceEstimates),
+		HardwarePlans: make(map[string]map[string]*pb.ModelHardwarePlan),
 	}
 	for _, inst := range statusCopy.GetInstances() {
 		key := inst.GetKey()
@@ -154,6 +183,39 @@ func exportStaticSite(dir string, st *pb.RouterStatus, meta *pb.StaticSnapshotMe
 			inst.HasEstimates = ok
 			if ok {
 				snap.Estimates[key] = est
+			}
+		}
+	}
+	if loader.loadHardwarePlan != nil {
+		for _, m := range statusCopy.GetModels() {
+			modelName := m.GetModel()
+			if modelName == "" {
+				continue
+			}
+			slug := m.GetSlug()
+			if slug == "" {
+				slug = ModelSlug(modelName)
+			}
+			est := bestEstimatesForModel(modelName, statusCopy.GetInstances(), snap.Estimates)
+			if est == nil {
+				continue
+			}
+			for _, hwEst := range est.GetEstimates() {
+				machine := hwEst.GetMachine()
+				if machine == "" {
+					continue
+				}
+				hwPlan, ok, err := loader.loadHardwarePlan(modelName, slug, machine)
+				if err != nil {
+					return fmt.Errorf("loading hardware plan for model %q on %q: %w", modelName, machine, err)
+				}
+				if !ok {
+					continue
+				}
+				if snap.HardwarePlans[modelName] == nil {
+					snap.HardwarePlans[modelName] = make(map[string]*pb.ModelHardwarePlan)
+				}
+				snap.HardwarePlans[modelName][machine] = hwPlan
 			}
 		}
 	}
@@ -288,6 +350,15 @@ func writeStaticModels(
 		if err := os.MkdirAll(modelDir, 0o755); err != nil {
 			return nil, fmt.Errorf("creating model directory %s: %w", modelDir, err)
 		}
+		var planHref func(machine string) string
+		if len(detail.GetEstimates()) > 0 {
+			planHref = func(machine string) string {
+				if machine == "" {
+					return ""
+				}
+				return staticPlansDir + "/" + StaticInstanceDir(machine) + "/" + staticIndexFile
+			}
+		}
 		htmlBytes, err := renderModelDetailHTML(detail, modelRenderOptions{
 			HomeHref:      "../../" + staticIndexFile,
 			ModelJSONHref: staticModelJSONFile,
@@ -304,6 +375,7 @@ func writeStaticModels(
 					return "", ""
 				}
 			},
+			PlanHref: planHref,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("rendering static model page for %q: %w", modelName, err)
@@ -311,8 +383,119 @@ func writeStaticModels(
 		if err := writeStaticPage(modelDir, staticModelJSONFile, staticIndexFile, detail, htmlBytes); err != nil {
 			return nil, fmt.Errorf("writing static model page for %q: %w", modelName, err)
 		}
+		if len(detail.GetEstimates()) > 0 {
+			if err := writeStaticModelHardwarePlans(modelDir, slug, detail, snap, meta); err != nil {
+				return nil, err
+			}
+		}
 	}
 	return details, nil
+}
+
+func writeStaticModelHardwarePlans(
+	modelDir string,
+	slug string,
+	detail *pb.ModelDetail,
+	snap *StaticSiteSnapshot,
+	meta *pb.StaticSnapshotMetadata,
+) error {
+	modelPlans := snap.HardwarePlans[detail.GetModel()]
+	usedMachineDirs := make(map[string]string, len(detail.GetEstimates()))
+	for _, hwEst := range detail.GetEstimates() {
+		machine := hwEst.GetMachine()
+		if machine == "" {
+			continue
+		}
+		machineDirName := StaticInstanceDir(machine)
+		if prev, exists := usedMachineDirs[machineDirName]; exists && prev != machine {
+			return fmt.Errorf("hardware plan directory collision %q for machines %q and %q", machineDirName, prev, machine)
+		}
+		usedMachineDirs[machineDirName] = machine
+
+		var rawPlan *pb.ModelHardwarePlan
+		if modelPlans != nil {
+			rawPlan = modelPlans[machine]
+		}
+		hwPlan := reconcileStaticHardwarePlan(rawPlan, slug, detail, hwEst, snap.Plans)
+		opts := modelPlanRenderOptions{
+			HomeHref:     "../../../../" + staticIndexFile,
+			ModelHref:    "../../" + staticIndexFile,
+			PlanJSONHref: staticPlanJSONFile,
+			Static:       meta,
+			Switcher: buildHardwareSwitcher(detail, machine, func(other string) string {
+				return "../" + StaticInstanceDir(other) + "/" + staticIndexFile
+			}),
+		}
+		if instKey := hwPlan.GetInstanceKey(); instKey != "" && snap.Plans[instKey] != nil {
+			opts.InstancePlanHref = "../../../../" + staticInstancesDir + "/" + StaticInstanceDir(instKey) + "/" + staticPlanHTMLFile
+		}
+
+		htmlBytes, err := renderModelHardwarePlanHTML(hwPlan, opts)
+		if err != nil {
+			return fmt.Errorf("rendering static hardware plan for model %q on %q: %w", detail.GetModel(), machine, err)
+		}
+		planDir := filepath.Join(modelDir, staticPlansDir, machineDirName)
+		if err := os.MkdirAll(planDir, 0o755); err != nil {
+			return fmt.Errorf("creating hardware plan directory %s: %w", planDir, err)
+		}
+		if err := writeStaticPage(planDir, staticPlanJSONFile, staticIndexFile, hwPlan, htmlBytes); err != nil {
+			return fmt.Errorf("writing static hardware plan for model %q on %q: %w", detail.GetModel(), machine, err)
+		}
+	}
+	return nil
+}
+
+func reconcileStaticHardwarePlan(
+	raw *pb.ModelHardwarePlan,
+	slug string,
+	detail *pb.ModelDetail,
+	hwEst *pb.HardwareEstimate,
+	instancePlans map[string]*planpb.ModelTree,
+) *pb.ModelHardwarePlan {
+	var hwPlan *pb.ModelHardwarePlan
+	if raw != nil {
+		hwPlan = proto.Clone(raw).(*pb.ModelHardwarePlan)
+	} else {
+		hwPlan = &pb.ModelHardwarePlan{}
+	}
+	hwPlan.Model = detail.GetModel()
+	hwPlan.Slug = slug
+	hwPlan.Machine = hwEst.GetMachine()
+	if hwPlan.MachineKind == "" {
+		kind, err := kernelplan.MachineKindFromName(hwEst.GetMachine())
+		if err != nil {
+			klog.FromContext(context.Background()).V(2).Info("Could not derive machine kind for static hardware plan",
+				"model", detail.GetModel(), "machine", hwEst.GetMachine(), "error", err)
+		} else {
+			hwPlan.MachineKind = kind
+		}
+	}
+	if hwPlan.Artifact == "" {
+		hwPlan.Artifact = detail.GetArtifact()
+	}
+	hwPlan.Estimate = proto.Clone(hwEst).(*pb.HardwareEstimate)
+	hwPlan.Measured = cloneMeasuredForMachine(detail.GetMeasured(), hwEst.GetMachine())
+	if hwPlan.DenseBytes == 0 && hwPlan.ExpertBytes == 0 && hwPlan.ActiveDecodeBytes == 0 {
+		hwPlan.DenseBytes = detail.GetDenseBytes()
+		hwPlan.ExpertBytes = detail.GetExpertBytes()
+		hwPlan.ActiveDecodeBytes = detail.GetActiveDecodeBytes()
+	}
+	if hwPlan.InstanceKey == "" {
+		if inst := matchingInstanceForMachine(hwEst.GetMachine(), detail.GetInstances(), detail.GetEstimates()); inst != nil {
+			hwPlan.InstanceKey = inst.GetKey()
+			if hwPlan.PlanHash == "" {
+				hwPlan.PlanHash = inst.GetPlanHash()
+			}
+		}
+	}
+	if hwPlan.Tree == nil && hwPlan.InstanceKey != "" && instancePlans[hwPlan.InstanceKey] != nil {
+		hwPlan.Tree = proto.Clone(instancePlans[hwPlan.InstanceKey]).(*planpb.ModelTree)
+	}
+	if hwPlan.InstanceKey != "" && hwPlan.Estimate != nil {
+		hwPlan.Estimate.IsCurrent = true
+	}
+	hwPlan.Source = classifyHardwarePlanSource(hwPlan.GetInstanceKey(), hwPlan.GetMeasured())
+	return hwPlan
 }
 
 func bestEstimatesForModel(modelName string, instances []*pb.FleetInstance, estimates map[string]*pb.InstanceEstimates) *pb.InstanceEstimates {

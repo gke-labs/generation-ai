@@ -113,6 +113,12 @@
   .bar-speculative { fill: var(--teal); }
   .bar-label { fill: var(--muted); font-size: 11px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
   .bar-label-measured { fill: var(--text); font-size: 11px; font-weight: 600; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  a.chart-bar-link { cursor: pointer; text-decoration: none; }
+  a.chart-bar-link:hover rect { filter: brightness(1.18); }
+  a.chart-bar-link:hover .machine-label,
+  a.chart-bar-link:hover .machine-label-current,
+  a.chart-bar-link:hover .machine-label-measured,
+  a.chart-bar-link:hover .machine-label-speculative { text-decoration: underline; }
   table { width: 100%; border-collapse: collapse; }
   th, td {
     text-align: left;
@@ -275,9 +281,11 @@
       {{end}}
       <line class="axis-line" x1="170" y1="{{.Chart.PlotBottom}}" x2="640" y2="{{.Chart.PlotBottom}}"/>
       {{range .Chart.Bars}}
+      {{if .PlanHref}}<a class="chart-bar-link" href="{{.PlanHref}}">{{end}}
       <text class="{{if .IsSpeculative}}machine-label-speculative{{else if .IsMeasured}}machine-label-measured{{else if .IsCurrent}}machine-label-current{{else}}machine-label{{end}}" x="160" y="{{.TextY}}" text-anchor="end">{{.Machine}}</text>
-      <rect class="{{if .IsSpeculative}}bar-speculative{{else if .IsMeasured}}bar-measured{{else if .IsCurrent}}bar-current{{else if .IsGPU}}bar-gpu{{else}}bar-cpu{{end}}" x="170" y="{{.BarY}}" width="{{printf "%.1f" .BarWidth}}" height="{{.BarHeight}}" rx="3"><title>{{.Machine}}: {{.Label}}</title></rect>
+      <rect class="{{if .IsSpeculative}}bar-speculative{{else if .IsMeasured}}bar-measured{{else if .IsCurrent}}bar-current{{else if .IsGPU}}bar-gpu{{else}}bar-cpu{{end}}" x="170" y="{{.BarY}}" width="{{printf "%.1f" .BarWidth}}" height="{{.BarHeight}}" rx="3"><title>{{.Machine}}: {{.Label}}{{if .PlanHref}} (view execution plan){{end}}</title></rect>
       <text class="{{if .IsMeasured}}bar-label-measured{{else}}bar-label{{end}}" x="{{printf "%.1f" .LabelX}}" y="{{.TextY}}" text-anchor="start">{{.Label}}</text>
+      {{if .PlanHref}}</a>{{end}}
       {{end}}
     </svg>
     {{else}}
@@ -296,6 +304,7 @@
           <th>Measured vs. Predicted</th>
           <th class="num">Hourly Price</th>
           <th class="num">Est. Cost / 1M tok</th>
+          <th>Plan</th>
           <th>Notes</th>
         </tr>
       </thead>
@@ -303,7 +312,7 @@
         {{range .EstimateRows}}
         <tr class="{{if .Estimate.IsCurrent}}row-current{{end}}{{if not .Estimate.Fits}} row-infeasible{{end}}">
           <td>
-            <code>{{.Estimate.Machine}}</code>
+            {{if .PlanHref}}<a href="{{.PlanHref}}"><code>{{.Estimate.Machine}}</code></a>{{else}}<code>{{.Estimate.Machine}}</code>{{end}}
             {{if .Estimate.IsCurrent}}<span class="badge badge-green">current</span>{{end}}
             {{if .Estimate.IsGpu}}<span class="badge badge-gpu">GPU</span>{{else}}<span class="badge badge-cpu">CPU</span>{{end}}
             {{if .Estimate.Description}}<div class="muted" style="font-size:12px">{{.Estimate.Description}}</div>{{end}}
@@ -358,6 +367,13 @@
               {{if gt .Estimate.SpotUsdPerMillionTokens 0.0}}<div class="muted">spot {{formatUSD .Estimate.SpotUsdPerMillionTokens}}</div>{{end}}
             {{else}}<span class="muted">&mdash;</span>{{end}}
           </td>
+          <td>
+            {{if .PlanHref}}
+              <a href="{{.PlanHref}}">{{if .Estimate.Fits}}Execution plan{{else}}Placement &amp; fit{{end}}</a>
+            {{else}}
+              <span class="muted">&mdash;</span>
+            {{end}}
+          </td>
           <td class="notes">
             {{if not .Estimate.Fits}}
               {{.Estimate.InfeasibleReason}}
@@ -384,7 +400,7 @@
   <div class="card">
     <div class="bench-header">
       <div>
-        <strong>{{if .ResolvedMachine}}<code>{{.ResolvedMachine}}</code>{{else if .Summary.MachineKind}}<code>{{.Summary.MachineKind}}</code>{{else}}Measured Benchmark{{end}}</strong>
+        <strong>{{if .ResolvedMachine}}{{if .PlanHref}}<a href="{{.PlanHref}}"><code>{{.ResolvedMachine}}</code></a>{{else}}<code>{{.ResolvedMachine}}</code>{{end}}{{else if .Summary.MachineKind}}<code>{{.Summary.MachineKind}}</code>{{else}}Measured Benchmark{{end}}</strong>
         {{if and .ResolvedMachine .Summary.MachineKind}} <span class="muted">({{.Summary.MachineKind}})</span>{{end}}
         {{if .Summary.TokensMatch}}
           <span class="badge badge-green">greedy match</span>
