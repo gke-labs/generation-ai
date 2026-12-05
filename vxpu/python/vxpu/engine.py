@@ -1758,6 +1758,16 @@ class Engine:
         max_tokens_to_generate = max(0, min(max_new_tokens, allowed_tokens))
         new_ids = torch.tensor([ids[start:]], dtype=torch.long,
                                device=self.device)
+        spec_cfg = (
+            self._speculation
+            if self._speculation is not None and not sampler.do_sample
+            else None
+        )
+        spec_max_cache = (
+            min(self.max_cache_len, spec_cfg.spec.draft_max_cache_len)
+            if spec_cfg is not None and spec_cfg.spec.draft_max_cache_len > 0
+            else self.max_cache_len
+        )
 
         # The prefill overwrites cache positions from `start` on; until
         # it has finished only the shared prefix is known to be there.
@@ -1778,6 +1788,15 @@ class Engine:
                 input_ids=new_ids,
                 cache_position=torch.arange(start, total_len,
                                             device=self.device))
+        if (
+            spec_cfg is not None
+            and self._drafter is not None
+            and max_tokens_to_generate > 1
+            and total_len + spec_cfg.spec.step_span <= spec_max_cache
+        ):
+            draft_session_id = session.get("draft_session_id")
+            if draft_session_id is not None:
+                self._drafter.prefill_prefix(draft_session_id, ids, self.device)
         prefill_s = time.perf_counter() - prefill_started
         cached = session["cached_ids"] = list(ids)
         if recorder is not None:
@@ -1806,11 +1825,6 @@ class Engine:
         if record_steps and self.device.startswith("cuda"):
             if torch.cuda.is_available():
                 torch.cuda.reset_peak_memory_stats(self.device)
-        spec_cfg = (
-            self._speculation
-            if self._speculation is not None and not sampler.do_sample
-            else None
-        )
         active_split = (
             self._verify_split
             if spec_cfg is not None and self._verify_split is not None
@@ -1844,11 +1858,6 @@ class Engine:
                 step_started = time.perf_counter() if record_steps else 0.0
                 # Fall back to single-token decode when speculation is off, when
                 # only one token remains, or when verify would pass the cache limit.
-                spec_max_cache = (
-                    min(self.max_cache_len, spec_cfg.spec.draft_max_cache_len)
-                    if spec_cfg is not None and spec_cfg.spec.draft_max_cache_len > 0
-                    else self.max_cache_len
-                )
                 if (
                     spec_cfg is not None
                     and remaining > 1
@@ -1879,6 +1888,28 @@ class Engine:
                         accepted_by_position[j] += 1
                     cached.append(next_id)
                     next_id = verified_next
+                elif (
+                    spec_cfg is not None
+                    and self._verify_split is not None
+                    and pos + spec_cfg.spec.verify_step_tokens <= self.max_cache_len
+                ):
+                    # Speculative plans compile verify.pt2 and leave _decode_run
+                    # eager. Reuse _verify_run for the final single token so
+                    # decode never falls back to eager execution.
+                    assert self._verify_run is not None
+                    verify_logits = spec_cfg.adapter.verify_logits(
+                        self._verify_run,
+                        next_id,
+                        (),
+                        pos,
+                        spec_cfg.spec.verify_step_tokens,
+                        self.device,
+                    )
+                    cached.append(next_id)
+                    if logits_sink is not None:
+                        logits_sink(len(token_ids), verify_logits[0, 0])
+                    next_id = sampler.pick(verify_logits[0, 0], cached)
+                    accepted_drafts = []
                 else:
                     logits = self._decode_run(
                         input_ids=torch.tensor([[next_id]], device=self.device),

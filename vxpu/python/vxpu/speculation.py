@@ -49,6 +49,11 @@ _DRAFT_ARTIFACT_FILES: tuple[str, ...] = (
     "decode.pt2",
 )
 
+# SeparateModelDrafter steps short draft prompts through the compiled
+# decode_step instead of eager prefill_step. That path avoids eager weight
+# dequantization and warms the draft CUDA graph during prefill.
+_DRAFT_DECODE_PREFILL_MAX = 32
+
 
 @dataclass(frozen=True)
 class DrafterSpec:
@@ -89,6 +94,13 @@ class DraftRuntime(Protocol):
     def new_session(self) -> str: ...
 
     def reset_session(self, session_id: str) -> None: ...
+
+    def prefill_prefix(
+        self,
+        session_id: str,
+        cached_prefix: Sequence[int],
+        device: str,
+    ) -> None: ...
 
     def draft_tokens(
         self,
@@ -343,6 +355,10 @@ class SeparateModelDrafter:
             f"segments={draft_segments}, captured={draft_captured})",
             flush=True,
         )
+        self._compiled_decode: bool = draft_segments > 0 and any(
+            seg.run in (plan_pb2.SEGMENT_RUN_PACKAGE, plan_pb2.SEGMENT_RUN_CAPTURED)
+            for seg in (program.segments if program is not None else ())
+        )
         self._engine: _DraftEngine = cast(
             _DraftEngine,
             engine_mod.Engine(
@@ -374,6 +390,80 @@ class SeparateModelDrafter:
         if valid_len < len(cached):
             self._cached_ids[session_id] = cached[:valid_len]
 
+    def _step_decode_tokens(
+        self,
+        tokens: Sequence[int],
+        start: int,
+        device: str,
+    ) -> None:
+        if not tokens:
+            return
+        token_ids = torch.tensor(
+            list(tokens), dtype=torch.long, device=device
+        ).unsqueeze(1)
+        positions = torch.arange(
+            start, start + len(tokens), dtype=torch.long, device=device
+        )
+        for offset in range(len(tokens)):
+            _ = self._engine.decode_step(
+                token_ids[offset : offset + 1],
+                positions[offset : offset + 1],
+            )
+
+    def _sync_prefix(
+        self,
+        session_id: str,
+        cached_prefix: Sequence[int],
+        position: int,
+        device: str,
+        *,
+        allow_prefill: bool,
+    ) -> None:
+        draft_cached = self._cached_ids[session_id]
+        common = 0
+        limit = min(len(draft_cached), position)
+        while common < limit and draft_cached[common] == cached_prefix[common]:
+            common += 1
+
+        if self._engine.binding.get("prefill_from_zero") and common < len(draft_cached):
+            self._engine.reset_session(session_id)
+            common = 0
+
+        if position > common:
+            delta = cached_prefix[common:position]
+            use_prefill = (
+                allow_prefill
+                and len(delta) >= self._engine.min_prefill_len
+                and not (common > 0 and self._engine.binding.get("prefill_from_zero"))
+                and not (self._compiled_decode and len(delta) <= _DRAFT_DECODE_PREFILL_MAX)
+            )
+            if use_prefill:
+                _ = self._engine.prefill_step(
+                    torch.tensor([list(delta)], dtype=torch.long, device=device),
+                    torch.arange(common, position, dtype=torch.long, device=device),
+                )
+            else:
+                self._step_decode_tokens(delta, common, device)
+
+        self._cached_ids[session_id] = list(cached_prefix[:position])
+
+    def prefill_prefix(
+        self,
+        session_id: str,
+        cached_prefix: Sequence[int],
+        device: str,
+    ) -> None:
+        """Syncs the draft KV cache to cached_prefix during the prefill phase."""
+        with torch.no_grad(), self._engine.external_scope():
+            self._engine.bind_session(session_id)
+            self._sync_prefix(
+                session_id,
+                cached_prefix,
+                len(cached_prefix),
+                device,
+                allow_prefill=True,
+            )
+
     def draft_tokens(
         self,
         session_id: str,
@@ -384,49 +474,38 @@ class SeparateModelDrafter:
         device: str,
     ) -> list[int]:
         """Syncs the draft KV cache to cached_prefix and proposes depth greedy tokens."""
-        draft_cached = self._cached_ids[session_id]
-        common = 0
-        limit = min(len(draft_cached), position)
-        while common < limit and draft_cached[common] == cached_prefix[common]:
-            common += 1
-
         with torch.no_grad(), self._engine.external_scope():
             self._engine.bind_session(session_id)
-            if self._engine.binding.get("prefill_from_zero") and (
-                common < len(draft_cached)
-                or (common > 0 and position - common >= self._engine.min_prefill_len)
-            ):
-                self._engine.reset_session(session_id)
-                common = 0
+            self._sync_prefix(
+                session_id,
+                cached_prefix,
+                position,
+                device,
+                allow_prefill=False,
+            )
 
-            if position > common:
-                delta = list(cached_prefix[common:position])
-                if len(delta) >= self._engine.min_prefill_len:
-                    _ = self._engine.prefill_step(
-                        torch.tensor([delta], dtype=torch.long, device=device),
-                        torch.arange(common, position, dtype=torch.long, device=device),
-                    )
-                else:
-                    for offset, tok in enumerate(delta):
-                        _ = self._engine.decode_step(
-                            torch.tensor([[tok]], dtype=torch.long, device=device),
-                            torch.tensor([common + offset], dtype=torch.long, device=device),
-                        )
+            next_cached = self._cached_ids[session_id]
+            if depth <= 0:
+                return []
 
-            next_cached = list(cached_prefix[:position])
-            proposals: list[int] = []
-            cur = token_id
+            cur_tensor = torch.tensor([[token_id]], dtype=torch.long, device=device)
+            positions = torch.arange(
+                position, position + depth, dtype=torch.long, device=device
+            )
+            proposal_tensors: list[torch.Tensor] = []
             for step in range(depth):
                 logits = self._engine.decode_step(
-                    torch.tensor([[cur]], dtype=torch.long, device=device),
-                    torch.tensor([position + step], dtype=torch.long, device=device),
+                    cur_tensor,
+                    positions[step : step + 1],
                 )
-                next_cached.append(cur)
-                cur = int(logits[0, -1].argmax(dim=-1).item())
-                proposals.append(cur)
+                cur_tensor = logits[:, -1:].argmax(dim=-1)
+                proposal_tensors.append(cur_tensor)
 
-        self._cached_ids[session_id] = next_cached
-        return proposals
+            stacked = torch.cat(proposal_tensors, dim=1)[0].cpu()
+            proposals = [int(stacked[i].item()) for i in range(depth)]
+            next_cached.append(token_id)
+            next_cached.extend(proposals[:-1])
+            return proposals
 
 
 def validate_plan(plan_file: plan_pb2.PlanFile | None) -> int:
