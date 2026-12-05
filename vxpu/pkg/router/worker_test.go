@@ -33,6 +33,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
@@ -629,29 +630,30 @@ func TestTensorWorker_K8sPodPlacement_ConcurrentCreateSession(t *testing.T) {
 
 	clientset := fake.NewSimpleClientset()
 	var (
-		mu          sync.Mutex
-		getCount    int
-		createCount int
+		mu                    sync.Mutex
+		alreadyExistsReturned int
 	)
-	bothReadyToCreate := make(chan struct{})
 
-	clientset.PrependReactor("get", "pods", func(_ k8stesting.Action) (bool, runtime.Object, error) {
-		mu.Lock()
-		getCount++
-		if getCount == 4 {
-			close(bothReadyToCreate)
-		}
-		mu.Unlock()
-		return false, nil, nil
-	})
+	// Never block inside a client-go fake reactor (Fake.Invokes holds Fake.Lock()).
+	// Simulate a concurrent creator winning the Create race by adding the running
+	// pod to the tracker on the first Create and returning AlreadyExists so
+	// getOrStartPod exercises the AlreadyExists -> wait-for-IP path cleanly.
 	clientset.PrependReactor("create", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
-		<-bothReadyToCreate
-		mu.Lock()
-		createCount++
-		mu.Unlock()
-		pod := action.(k8stesting.CreateAction).GetObject().(*corev1.Pod)
+		pod := action.(k8stesting.CreateAction).GetObject().(*corev1.Pod).DeepCopy()
+		if pod.Namespace == "" {
+			pod.Namespace = action.GetNamespace()
+		}
 		pod.Status = corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.244.2.55"}
-		return false, nil, nil
+		mu.Lock()
+		first := alreadyExistsReturned == 0
+		alreadyExistsReturned++
+		mu.Unlock()
+		if first {
+			if err := clientset.Tracker().Add(pod); err != nil {
+				return true, nil, err
+			}
+		}
+		return true, nil, apierrors.NewAlreadyExists(corev1.Resource("pods"), pod.Name)
 	})
 
 	agentSrv := &workerTestAgent{endpoint: workerAddr}
@@ -659,12 +661,13 @@ func TestTensorWorker_K8sPodPlacement_ConcurrentCreateSession(t *testing.T) {
 	routerSrv.agentDialer = fakeAgentDialer(t, agentSrv)
 	client := startRouterGRPC(t, routerSrv)
 
+	const numCallers = 4
 	type result struct {
 		resp *pb.CreateSessionResponse
 		err  error
 	}
-	results := make(chan result, 2)
-	for range 2 {
+	results := make(chan result, numCallers)
+	for range numCallers {
 		go func() {
 			resp, err := client.CreateSession(ctx, &pb.CreateSessionRequest{Device: "cuda"})
 			results <- result{resp: resp, err: err}
@@ -672,21 +675,21 @@ func TestTensorWorker_K8sPodPlacement_ConcurrentCreateSession(t *testing.T) {
 	}
 
 	sids := make(map[string]bool)
-	for range 2 {
+	for range numCallers {
 		r := <-results
 		if r.err != nil {
 			t.Fatalf("concurrent CreateSession failed: %v", r.err)
 		}
 		sids[r.resp.GetSessionId()] = true
 	}
-	if len(sids) != 2 {
-		t.Fatalf("expected 2 distinct session IDs, got %v", sids)
+	if len(sids) != numCallers {
+		t.Fatalf("expected %d distinct session IDs, got %v", numCallers, sids)
 	}
 	mu.Lock()
-	gotCreates := createCount
+	gotAlreadyExists := alreadyExistsReturned
 	mu.Unlock()
-	if gotCreates != 2 {
-		t.Fatalf("expected both callers to race into Pods.Create (got %d creates)", gotCreates)
+	if gotAlreadyExists < 1 {
+		t.Fatalf("expected AlreadyExists path to be exercised at least once, got %d", gotAlreadyExists)
 	}
 }
 
