@@ -93,10 +93,20 @@ type Network struct {
 	BandwidthBytesPerSec float64 `json:"bandwidth_bytes_per_sec"`
 }
 
-// Price is the hourly price.
+// Price holds hourly cloud pricing or owned/leased hardware cost parameters.
 type Price struct {
+	// OnDemandUSDPerHour is the cloud on-demand hourly price in USD.
 	OnDemandUSDPerHour float64 `json:"on_demand_usd_per_hour"`
-	SpotUSDPerHour     float64 `json:"spot_usd_per_hour"`
+	// SpotUSDPerHour is the cloud spot or preemptible hourly price in USD.
+	SpotUSDPerHour float64 `json:"spot_usd_per_hour"`
+	// PurchaseUSD is the purchase or total lease cost in USD for owned or leased hardware.
+	PurchaseUSD float64 `json:"purchase_usd,omitempty"`
+	// MaxPowerWatts is the maximum wall power draw in watts for owned or leased hardware.
+	MaxPowerWatts float64 `json:"max_power_watts,omitempty"`
+	// LifetimeYears overrides the default amortization lifetime in years for this machine.
+	LifetimeYears float64 `json:"lifetime_years,omitempty"`
+	// ElectricityUSDPerKWh overrides the default electricity price in USD per kilowatt-hour for this machine.
+	ElectricityUSDPerKWh float64 `json:"electricity_usd_per_kwh,omitempty"`
 }
 
 // Machine is one machine type.

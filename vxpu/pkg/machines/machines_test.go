@@ -15,6 +15,7 @@
 package machines
 
 import (
+	"math"
 	"strings"
 	"testing"
 
@@ -56,6 +57,19 @@ func TestCatalog(t *testing.T) {
 		}
 		if m.Storage != nil {
 			bad("storage read bandwidth", m.Storage.ReadBandwidthBytesPerSec, 1e6)
+		}
+		if m.Price == nil {
+			t.Errorf("%s: missing price section", name)
+		} else {
+			bad("price on_demand_usd_per_hour", m.Price.OnDemandUSDPerHour, 0)
+			bad("price spot_usd_per_hour", m.Price.SpotUSDPerHour, 0)
+			bad("price purchase_usd", m.Price.PurchaseUSD, 0)
+			bad("price max_power_watts", m.Price.MaxPowerWatts, 0)
+			bad("price lifetime_years", m.Price.LifetimeYears, 0)
+			bad("price electricity_usd_per_kwh", m.Price.ElectricityUSDPerKWh, 0)
+			if eff := m.EffectiveUSDPerHour(); eff <= 0 {
+				t.Errorf("%s: EffectiveUSDPerHour() = %g, want > 0", name, eff)
+			}
 		}
 		for k, v := range m.Measured {
 			if f, ok := v.(float64); ok && f <= 0 {
@@ -361,5 +375,153 @@ func TestCheck(t *testing.T) {
 	}
 	if _, err := Check("g4-standard-48", unreadProbe); err != nil {
 		t.Errorf("Check with unread zone fact should accept matching hardware, got: %v", err)
+	}
+}
+
+func TestEffectiveUSDPerHour(t *testing.T) {
+	approxEqual := func(got, want float64) bool {
+		return math.Abs(got-want) <= 1e-9
+	}
+
+	// Cloud machines return OnDemandUSDPerHour unchanged even when custom options are passed.
+	l4, err := Lookup("g2-standard-8")
+	if err != nil {
+		t.Fatalf("Lookup(g2-standard-8): %v", err)
+	}
+	if got := l4.EffectiveUSDPerHour(); !approxEqual(got, 0.848) {
+		t.Errorf("g2-standard-8 EffectiveUSDPerHour() = %v, want 0.848", got)
+	}
+	if got := l4.EffectiveUSDPerHour(PricingOptions{LifetimeYears: 5, ElectricityUSDPerKWh: 0.50}); !approxEqual(got, 0.848) {
+		t.Errorf("g2-standard-8 EffectiveUSDPerHour(custom) = %v, want 0.848", got)
+	}
+	if got := l4.PriceBasis(); got != "" {
+		t.Errorf("g2-standard-8 PriceBasis() = %q, want empty", got)
+	}
+
+	// mac-m4-pro computes amortized capital + max power using the 3-year and $0.20/kWh defaults.
+	mac, err := Lookup("mac-m4-pro")
+	if err != nil {
+		t.Fatalf("Lookup(mac-m4-pro): %v", err)
+	}
+	wantMacDefault := mac.Price.PurchaseUSD/(DefaultLifetimeYears*HoursPerYear) +
+		(mac.Price.MaxPowerWatts/1000.0)*DefaultElectricityUSDPerKWh
+	if got := mac.EffectiveUSDPerHour(); !approxEqual(got, wantMacDefault) || got <= 0 {
+		t.Errorf("mac-m4-pro EffectiveUSDPerHour() = %v, want %v (> 0)", got, wantMacDefault)
+	}
+	if got := mac.PriceBasis(); got != "owned (3y + 155W @ $0.20/kWh)" {
+		t.Errorf("mac-m4-pro PriceBasis() = %q, want %q", got, "owned (3y + 155W @ $0.20/kWh)")
+	}
+
+	// Custom PricingOptions adjust machines without per-machine overrides.
+	customOpts := PricingOptions{LifetimeYears: 5, ElectricityUSDPerKWh: 0.15}
+	wantMacCustom := mac.Price.PurchaseUSD/(5.0*HoursPerYear) + (mac.Price.MaxPowerWatts/1000.0)*0.15
+	if got := mac.EffectiveUSDPerHour(customOpts); !approxEqual(got, wantMacCustom) {
+		t.Errorf("mac-m4-pro EffectiveUSDPerHour(custom) = %v, want %v", got, wantMacCustom)
+	}
+	if got := mac.PriceBasis(customOpts); got != "owned (5y + 155W @ $0.15/kWh)" {
+		t.Errorf("mac-m4-pro PriceBasis(custom) = %q, want %q", got, "owned (5y + 155W @ $0.15/kWh)")
+	}
+
+	// Per-machine overrides take precedence over default PricingOptions.
+	perMachine := &Price{
+		PurchaseUSD:          4380,
+		MaxPowerWatts:        200,
+		LifetimeYears:        5,
+		ElectricityUSDPerKWh: 0.12,
+	}
+	wantPerMachine := 4380.0/(5.0*HoursPerYear) + (200.0/1000.0)*0.12
+	if got := perMachine.EffectiveUSDPerHour(PricingOptions{LifetimeYears: 2, ElectricityUSDPerKWh: 0.40}); !approxEqual(got, wantPerMachine) {
+		t.Errorf("per-machine override EffectiveUSDPerHour() = %v, want %v", got, wantPerMachine)
+	}
+	if got := perMachine.PriceBasis(); got != "owned (5y + 200W @ $0.12/kWh)" {
+		t.Errorf("per-machine PriceBasis() = %q, want %q", got, "owned (5y + 200W @ $0.12/kWh)")
+	}
+
+	// Unpriced or nil prices return 0 and an empty basis.
+	var nilPrice *Price
+	if got := nilPrice.EffectiveUSDPerHour(); got != 0 {
+		t.Errorf("nil Price.EffectiveUSDPerHour() = %v, want 0", got)
+	}
+	if got := (&Price{}).EffectiveUSDPerHour(); got != 0 {
+		t.Errorf("empty Price.EffectiveUSDPerHour() = %v, want 0", got)
+	}
+	if got := (&Price{}).PriceBasis(); got != "" {
+		t.Errorf("empty Price.PriceBasis() = %q, want empty", got)
+	}
+
+	// Negative, NaN, and +Inf values are ignored rather than producing NaN, +Inf, or "owned ()".
+	nan, posInf := math.NaN(), math.Inf(1)
+	for _, tc := range []struct {
+		name  string
+		price *Price
+	}{
+		{"negative", &Price{OnDemandUSDPerHour: -1, PurchaseUSD: -100, MaxPowerWatts: -50}},
+		{"nan", &Price{OnDemandUSDPerHour: nan, PurchaseUSD: nan, MaxPowerWatts: nan}},
+		{"posInf", &Price{OnDemandUSDPerHour: posInf, PurchaseUSD: posInf, MaxPowerWatts: posInf}},
+	} {
+		if got := tc.price.EffectiveUSDPerHour(); got != 0 {
+			t.Errorf("%s: EffectiveUSDPerHour() = %v, want 0", tc.name, got)
+		}
+		if got := tc.price.PriceBasis(); got != "" {
+			t.Errorf("%s: PriceBasis() = %q, want empty", tc.name, got)
+		}
+	}
+	// Invalid PricingOptions fall back to defaults rather than poisoning owned-hardware math.
+	badOpts := PricingOptions{LifetimeYears: posInf, ElectricityUSDPerKWh: nan}
+	if got := mac.EffectiveUSDPerHour(badOpts); !approxEqual(got, wantMacDefault) {
+		t.Errorf("mac-m4-pro EffectiveUSDPerHour(badOpts) = %v, want %v", got, wantMacDefault)
+	}
+	if got := mac.PriceBasis(badOpts); got != "owned (3y + 155W @ $0.20/kWh)" {
+		t.Errorf("mac-m4-pro PriceBasis(badOpts) = %q, want default basis", got)
+	}
+}
+
+func TestResolvePricingOptions(t *testing.T) {
+	emptyEnv := func(string) string { return "" }
+	opts, err := ParsePricingOptions(emptyEnv)
+	if err != nil {
+		t.Fatalf("ParsePricingOptions(empty): %v", err)
+	}
+	if opts != DefaultPricingOptions() {
+		t.Errorf("ParsePricingOptions(empty) = %+v, want %+v", opts, DefaultPricingOptions())
+	}
+
+	env := map[string]string{
+		EnvHardwareLifetimeYears: "4",
+		EnvElectricityUSDPerKWh:  "0.125",
+	}
+	getenv := func(k string) string { return env[k] }
+	opts, err = ParsePricingOptions(getenv)
+	if err != nil {
+		t.Fatalf("ParsePricingOptions(env): %v", err)
+	}
+	if opts.LifetimeYears != 4 || opts.ElectricityUSDPerKWh != 0.125 {
+		t.Errorf("ParsePricingOptions(env) = %+v, want {4, 0.125}", opts)
+	}
+
+	// Explicit CLI flag overrides environment variable.
+	opts, err = ResolvePricingOptions(getenv, true, 5, false, 0)
+	if err != nil {
+		t.Fatalf("ResolvePricingOptions(cli override): %v", err)
+	}
+	if opts.LifetimeYears != 5 || opts.ElectricityUSDPerKWh != 0.125 {
+		t.Errorf("ResolvePricingOptions(cli override) = %+v, want {5, 0.125}", opts)
+	}
+
+	// Invalid values fail clearly.
+	if _, err := ResolvePricingOptions(emptyEnv, true, 0, false, 0); err == nil {
+		t.Error("expected error for zero lifetime years")
+	}
+	if _, err := ResolvePricingOptions(emptyEnv, false, 0, true, -0.1); err == nil {
+		t.Error("expected error for negative electricity rate")
+	}
+	badEnv := func(k string) string {
+		if k == EnvHardwareLifetimeYears {
+			return "not-a-number"
+		}
+		return ""
+	}
+	if _, err := ParsePricingOptions(badEnv); err == nil {
+		t.Error("expected error for non-numeric env var")
 	}
 }
