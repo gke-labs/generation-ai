@@ -106,8 +106,13 @@ func Predict(a Artifact, p Plan, engine *pb.Probe, others map[string]*pb.Probe,
 		bw := gemvBandwidth(m)
 		bytes := a.DecodeFP8Bytes + a.DecodeOtherBytes
 		pr.Parts["dense"] = ms(bytes, bw)
-		pr.Basis = append(pr.Basis, fmt.Sprintf("dense: %.1f GB a step (the fp8 weights read as they are) at %.0f GB/s on %s",
-			gb(bytes), gb(int64(bw)), m.GPU.Name))
+		if a.DecodeFP8Bytes > 0 {
+			pr.Basis = append(pr.Basis, fmt.Sprintf("dense: %.1f GB a step (the fp8 weights read as they are) at %.0f GB/s on %s",
+				gb(bytes), gb(int64(bw)), m.GPU.Name))
+		} else {
+			pr.Basis = append(pr.Basis, fmt.Sprintf("dense: %.1f GB a step at %.0f GB/s on %s",
+				gb(bytes), gb(int64(bw)), m.GPU.Name))
+		}
 	} else {
 		bw, basis := cpuDenseBandwidth(m)
 		bytes := a.DecodeFP8Bytes + a.DecodeOtherBytes
@@ -164,8 +169,10 @@ func Predict(a Artifact, p Plan, engine *pb.Probe, others map[string]*pb.Probe,
 		}
 		pr.Parts["experts local"] += t
 	}
-	pr.Basis = append(pr.Basis, fmt.Sprintf("experts: %d of each layer's selections a token; the engine's CPU at %.0f GB/s",
-		a.TopK, gb(int64(cpuBW))))
+	if len(a.Experts) > 0 {
+		pr.Basis = append(pr.Basis, fmt.Sprintf("experts: %d of each layer's selections a token; the engine's CPU at %.0f GB/s",
+			a.TopK, gb(int64(cpuBW))))
+	}
 	for addr := range p.ExpertExecutors {
 		if om := machines.Match(others[addr]); om != nil {
 			pr.Basis = append(pr.Basis, fmt.Sprintf("experts on %s (%s): its CPU at %.0f GB/s, %.2f ms a layer for the wire",
