@@ -276,7 +276,7 @@ jobs:
           pattern: l4-*-benchmark
           path: /tmp/bench-downloads
 
-      - name: Merge management UI snapshots
+      - name: Build static site
         id: merge
         run: |
           shopt -s nullglob
@@ -291,7 +291,7 @@ jobs:
             echo "No management UI snapshots found; skipping GitHub Pages deployment."
             exit 0
           fi
-          (cd vxpu && go run ./cmd/vxpu-bench merge-site --out /tmp/pages-site "${snapshots[@]}")
+          (cd vxpu && go run ./cmd/vxpu-site --out /tmp/pages-site --docs-dir docs "${snapshots[@]}")
           echo "has_snapshots=true" >> "${GITHUB_OUTPUT}"
 
       - name: Configure GitHub Pages
