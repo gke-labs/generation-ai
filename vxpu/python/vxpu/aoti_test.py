@@ -23,6 +23,9 @@ import unittest
 from unittest import mock
 import zipfile
 
+import torch
+import torch._inductor.config as inductor_config
+
 from . import aoti
 
 
@@ -94,6 +97,173 @@ class AOTIExtractionTest(unittest.TestCase):
             with mock.patch("os.replace", side_effect=OSError("simulated rename failure")):
                 with self.assertRaises(OSError):
                     extract_fn(broken_pt2)
+
+
+class CgroupCompileThreadsTest(unittest.TestCase):
+    """Verifies cgroup-aware CPU quota detection and Inductor compile_threads capping."""
+
+    def test_cgroup_v2_cpu_max_parsing(self) -> None:
+        """Parses cgroup v2 cpu.max including fractional, unlimited, nested, and malformed files."""
+        with tempfile.TemporaryDirectory(prefix="vxpu-cgroup-v2-") as root:
+            proc_cgroup = os.path.join(root, "proc_cgroup")
+            cg_root = os.path.join(root, "sys_fs_cgroup")
+            os.makedirs(cg_root)
+            with open(proc_cgroup, "w", encoding="utf-8") as f:
+                f.write("0::/\n")
+
+            cpu_max = os.path.join(cg_root, "cpu.max")
+            for text, want in (
+                ("400000 100000\n", 4),
+                ("250000 100000\n", 2),
+                ("50000 100000\n", 1),
+                ("max 100000\n", None),
+                ("not-a-number 100000\n", None),
+                ("400000 0\n", None),
+            ):
+                with open(cpu_max, "w", encoding="utf-8") as f:
+                    f.write(text)
+                self.assertEqual(
+                    aoti.cgroup_cpu_limit(cgroup_root=cg_root, proc_cgroup=proc_cgroup),
+                    want,
+                    msg=f"cpu.max={text!r}",
+                )
+
+            # Nested cgroup path picks the tightest ancestor limit.
+            nested = os.path.join(cg_root, "kubepods", "burstable", "pod1")
+            os.makedirs(nested)
+            with open(proc_cgroup, "w", encoding="utf-8") as f:
+                f.write("0::/kubepods/burstable/pod1\n")
+            with open(cpu_max, "w", encoding="utf-8") as f:
+                f.write("600000 100000\n")
+            with open(os.path.join(cg_root, "kubepods", "cpu.max"), "w", encoding="utf-8") as f:
+                f.write("300000 100000\n")
+            with open(os.path.join(nested, "cpu.max"), "w", encoding="utf-8") as f:
+                f.write("max 100000\n")
+            self.assertEqual(
+                aoti.cgroup_cpu_limit(cgroup_root=cg_root, proc_cgroup=proc_cgroup),
+                3,
+            )
+
+    def test_cgroup_v1_cpu_quota_parsing(self) -> None:
+        """Parses cgroup v1 cpu.cfs_quota_us and cpu.cfs_period_us, including unlimited (-1)."""
+        with tempfile.TemporaryDirectory(prefix="vxpu-cgroup-v1-") as root:
+            proc_cgroup = os.path.join(root, "proc_cgroup")
+            cg_root = os.path.join(root, "sys_fs_cgroup")
+            cpu_dir = os.path.join(cg_root, "cpu,cpuacct")
+            os.makedirs(cpu_dir)
+            with open(proc_cgroup, "w", encoding="utf-8") as f:
+                f.write("2:cpu,cpuacct:/\n")
+
+            for quota, period, want in (
+                ("400000\n", "100000\n", 4),
+                ("50000\n", "100000\n", 1),
+                ("-1\n", "100000\n", None),
+                ("400000\n", "0\n", None),
+            ):
+                with open(os.path.join(cpu_dir, "cpu.cfs_quota_us"), "w", encoding="utf-8") as f:
+                    f.write(quota)
+                with open(os.path.join(cpu_dir, "cpu.cfs_period_us"), "w", encoding="utf-8") as f:
+                    f.write(period)
+                self.assertEqual(
+                    aoti.cgroup_cpu_limit(cgroup_root=cg_root, proc_cgroup=proc_cgroup),
+                    want,
+                    msg=f"quota={quota!r}, period={period!r}",
+                )
+
+    def test_available_cpus_combines_affinity_and_cgroup(self) -> None:
+        """available_cpus takes the minimum of sched_getaffinity and cgroup CPU quota."""
+        with tempfile.TemporaryDirectory(prefix="vxpu-avail-cpus-") as root:
+            proc_cgroup = os.path.join(root, "proc_cgroup")
+            cg_root = os.path.join(root, "sys_fs_cgroup")
+            os.makedirs(cg_root)
+            with open(proc_cgroup, "w", encoding="utf-8") as f:
+                f.write("0::/\n")
+            with open(os.path.join(cg_root, "cpu.max"), "w", encoding="utf-8") as f:
+                f.write("400000 100000\n")
+
+            with mock.patch("os.sched_getaffinity", return_value=set(range(8)), create=True):
+                self.assertEqual(
+                    aoti.available_cpus(cgroup_root=cg_root, proc_cgroup=proc_cgroup),
+                    4,
+                )
+            with mock.patch("os.sched_getaffinity", return_value={0, 1}, create=True):
+                self.assertEqual(
+                    aoti.available_cpus(cgroup_root=cg_root, proc_cgroup=proc_cgroup),
+                    2,
+                )
+            with mock.patch("os.sched_getaffinity", side_effect=OSError("unsupported"), create=True):
+                with mock.patch("os.cpu_count", return_value=8):
+                    self.assertEqual(
+                        aoti.available_cpus(cgroup_root=cg_root, proc_cgroup=proc_cgroup),
+                        4,
+                    )
+
+    def test_compile_package_caps_inductor_threads_and_respects_overrides(self) -> None:
+        """compile_package caps Inductor compile_threads to quota unless explicitly overridden."""
+        inductor_mod: Any = getattr(torch, "_inductor")
+        patch_cfg: Any = getattr(inductor_config, "patch")
+        observed: list[int | None] = []
+
+        def fake_aoti_compile(ep: Any, package_path: str) -> str:
+            observed.append(inductor_config.compile_threads)
+            with open(package_path, "wb") as f:
+                f.write(b"fake-pt2")
+            return package_path
+
+        with tempfile.TemporaryDirectory(prefix="vxpu-compile-threads-") as td:
+            pt2_path = os.path.join(td, "seg.pt2")
+            env_without_override = {
+                k: v for k, v in os.environ.items() if k != "TORCHINDUCTOR_COMPILE_THREADS"
+            }
+
+            # 1. Default compile_threads (8) gets capped to cgroup quota (3) and restored after.
+            with (
+                mock.patch.dict(os.environ, env_without_override, clear=True),
+                mock.patch.object(aoti, "_default_inductor_compile_threads", return_value=8),
+                mock.patch.object(aoti, "available_cpus", return_value=3),
+                mock.patch.object(inductor_mod, "aoti_compile_and_package", side_effect=fake_aoti_compile),
+                patch_cfg(compile_threads=8),
+            ):
+                observed.clear()
+                aoti.compile_package(object(), pt2_path)
+                self.assertEqual(observed, [3])
+                self.assertEqual(inductor_config.compile_threads, 8)
+
+            # 2. Explicit TORCHINDUCTOR_COMPILE_THREADS env var is respected.
+            with (
+                mock.patch.dict(os.environ, {**env_without_override, "TORCHINDUCTOR_COMPILE_THREADS": "6"}, clear=True),
+                mock.patch.object(aoti, "_default_inductor_compile_threads", return_value=6),
+                mock.patch.object(aoti, "available_cpus", return_value=2),
+                mock.patch.object(inductor_mod, "aoti_compile_and_package", side_effect=fake_aoti_compile),
+                patch_cfg(compile_threads=6),
+            ):
+                observed.clear()
+                aoti.compile_package(object(), pt2_path)
+                self.assertEqual(observed, [6])
+
+            # 3. Explicit programmatic inductor_config.compile_threads override is respected.
+            with (
+                mock.patch.dict(os.environ, env_without_override, clear=True),
+                mock.patch.object(aoti, "_default_inductor_compile_threads", return_value=8),
+                mock.patch.object(aoti, "available_cpus", return_value=2),
+                mock.patch.object(inductor_mod, "aoti_compile_and_package", side_effect=fake_aoti_compile),
+                patch_cfg(compile_threads=5),
+            ):
+                observed.clear()
+                aoti.compile_package(object(), pt2_path)
+                self.assertEqual(observed, [5])
+
+            # 4. Explicit max_compile_threads (per-worker budget) further caps default threads.
+            with (
+                mock.patch.dict(os.environ, env_without_override, clear=True),
+                mock.patch.object(aoti, "_default_inductor_compile_threads", return_value=8),
+                mock.patch.object(aoti, "available_cpus", return_value=4),
+                mock.patch.object(inductor_mod, "aoti_compile_and_package", side_effect=fake_aoti_compile),
+                patch_cfg(compile_threads=8),
+            ):
+                observed.clear()
+                aoti.compile_package(object(), pt2_path, max_compile_threads=2)
+                self.assertEqual(observed, [2])
 
 
 if __name__ == "__main__":
