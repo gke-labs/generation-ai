@@ -426,6 +426,21 @@ if ! grep -F -q -e "--- PASS: TestSeparateDraftSpeculationOverGRPC" /tmp/separat
 fi
 rm -f /tmp/separate_draft_spec_gpu_test.out
 
+# Run TensorWorker acceptance test through vxpu-agent on L4 GPU.
+# In this job a skip or failure is fatal.
+if ! (cd "${REPO_ROOT}/vxpu" && VXPU_TEST_DEVICE=cuda go test -v -count=1 -run TestWorkerServingOverGRPC ./pkg/agent) > /tmp/worker_gpu_test.out 2>&1; then
+  cat /tmp/worker_gpu_test.out
+  echo "Error: TestWorkerServingOverGRPC on GPU did not pass" >&2
+  exit 1
+fi
+cat /tmp/worker_gpu_test.out
+if ! grep -F -q -e "--- PASS: TestWorkerServingOverGRPC" /tmp/worker_gpu_test.out || \
+   ! grep -F -q -e "--- PASS: TestWorkerServingOverGRPC_MTLS" /tmp/worker_gpu_test.out; then
+  echo "Error: TestWorkerServingOverGRPC on GPU skipped or did not pass" >&2
+  exit 1
+fi
+rm -f /tmp/worker_gpu_test.out
+
 # Run Go CLI + vxpu-router separate draft-model speculation and planner-chosen depth test on L4 GPU.
 # In this job a skip or failure is fatal.
 if ! (cd "${REPO_ROOT}/vxpu" && go test -v -count=1 -run "^TestRouterSeparateDraftSpeculation_GPU$" ./cmd/vxpu) > /tmp/router_separate_draft_spec_gpu_test.out 2>&1; then

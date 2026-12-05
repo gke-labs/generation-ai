@@ -92,6 +92,21 @@ if ! grep -F -q -e "--- PASS: TestCompilerServingOverGRPC" /tmp/compiler_test.ou
 fi
 rm -f /tmp/compiler_test.out
 
+# Run acceptance test starting the TensorWorker process through vxpu-agent (plaintext + mTLS).
+# In this job a skip or failure is fatal.
+if ! (cd "${REPO_ROOT}/vxpu" && go test -v -count=1 -run TestWorkerServingOverGRPC ./pkg/agent) > /tmp/worker_test.out 2>&1; then
+  cat /tmp/worker_test.out
+  echo "Error: TestWorkerServingOverGRPC did not pass" >&2
+  exit 1
+fi
+cat /tmp/worker_test.out
+if ! grep -F -q -e "--- PASS: TestWorkerServingOverGRPC" /tmp/worker_test.out || \
+   ! grep -F -q -e "--- PASS: TestWorkerServingOverGRPC_MTLS" /tmp/worker_test.out; then
+  echo "Error: TestWorkerServingOverGRPC skipped or did not pass" >&2
+  exit 1
+fi
+rm -f /tmp/worker_test.out
+
 # Run acceptance test for CompilerClient through real agent and service to built package and failure.
 # In this job a skip or failure is fatal.
 if ! (cd "${REPO_ROOT}/vxpu" && go test -v -count=1 -run TestCompilerClient ./pkg/kernelplan) > /tmp/compiler_client_test.out 2>&1; then
