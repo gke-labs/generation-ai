@@ -85,6 +85,23 @@ jobs:
           restore-keys: |
             vxpu-gpu-bench-${{ runner.os }}-
 
+      - name: Compute compiled package cache key
+        id: pkg-cache-key
+        env:
+          BENCH_MODEL: ${{ inputs.model || 'Qwen/Qwen3-30B-A3B-GPTQ-Int4' }}
+          BENCH_DRAFT_MODEL: ${{ github.event_name == 'schedule' && 'vllm-project/Qwen3-0.6B-GPTQ-Int4' || inputs.draft_model }}
+          COMPILER_HASH: ${{ hashFiles('vxpu/images/executor/Dockerfile', 'vxpu/pkg/kernelplan/**', 'vxpu/python/**') }}
+        run: |
+          model_hash=$(printf '%s\0%s' "${BENCH_MODEL}" "${BENCH_DRAFT_MODEL}" | sha256sum | cut -c1-16)
+          echo "key=vxpu-pt2-packages-${RUNNER_OS}-l4-${model_hash}-${COMPILER_HASH}" >> "${GITHUB_OUTPUT}"
+
+      - name: Restore compiled package cache
+        id: pkg-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # ratchet:actions/cache/restore@v6.1.0
+        with:
+          path: .cache/bench/packages
+          key: ${{ steps.pkg-cache-key.outputs.key }}
+
       - name: Run L4 Qwen3-30B-A3B benchmark
         env:
           BENCH_MODEL: ${{ inputs.model || 'Qwen/Qwen3-30B-A3B-GPTQ-Int4' }}
@@ -92,6 +109,7 @@ jobs:
           BENCH_BASELINE_TOKENS: ${{ inputs.baseline_tokens || '16' }}
           BENCH_OPTIMIZED_TOKENS: ${{ inputs.optimized_tokens || '64' }}
           BENCH_OUTPUT_DIR: /tmp/bench-artifacts
+          BENCH_PACKAGE_STORE_DIR: .cache/bench/packages
         run: |
           args=()
           if [[ -n "${BENCH_DRAFT_MODEL}" ]]; then
@@ -119,6 +137,22 @@ jobs:
             .cache/go
           key: vxpu-gpu-bench-${{ runner.os }}-${{ hashFiles('vxpu/images/executor/Dockerfile', 'vxpu/python/pyproject.toml', 'vxpu/go.mod') }}
 
+      - name: Check compiled package cache
+        id: pkg-cache-check
+        if: always() && steps.pkg-cache.outputs.cache-hit != 'true'
+        run: |
+          if [[ -n "$(find .cache/bench/packages/refs -maxdepth 1 -type f 2>/dev/null | head -n 1)" ]]; then
+            echo "non_empty=true" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Save compiled package cache
+        if: always() && steps.pkg-cache-check.outputs.non_empty == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # ratchet:actions/cache/save@v6.1.0
+        with:
+          path: .cache/bench/packages
+          key: ${{ steps.pkg-cache-key.outputs.key }}
+
   bench-gemma-4-e4b-l4:
     if: github.event_name == 'schedule' || inputs.suite == '' || inputs.suite == 'all' || inputs.suite == 'gemma-4-e4b'
     runs-on: vxpu-gpu-l4
@@ -142,6 +176,23 @@ jobs:
           restore-keys: |
             vxpu-gpu-bench-${{ runner.os }}-
 
+      - name: Compute compiled package cache key
+        id: pkg-cache-key
+        env:
+          BENCH_MODEL: ${{ inputs.gemma_model || 'google/gemma-4-E4B-it' }}
+          BENCH_DRAFT_MODEL: ''
+          COMPILER_HASH: ${{ hashFiles('vxpu/images/executor/Dockerfile', 'vxpu/pkg/kernelplan/**', 'vxpu/python/**') }}
+        run: |
+          model_hash=$(printf '%s\0%s' "${BENCH_MODEL}" "${BENCH_DRAFT_MODEL}" | sha256sum | cut -c1-16)
+          echo "key=vxpu-pt2-packages-${RUNNER_OS}-l4-${model_hash}-${COMPILER_HASH}" >> "${GITHUB_OUTPUT}"
+
+      - name: Restore compiled package cache
+        id: pkg-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # ratchet:actions/cache/restore@v6.1.0
+        with:
+          path: .cache/bench/packages
+          key: ${{ steps.pkg-cache-key.outputs.key }}
+
       - name: Run L4 Gemma 4 E4B benchmark
         env:
           BENCH_MODEL: ${{ inputs.gemma_model || 'google/gemma-4-E4B-it' }}
@@ -149,6 +200,7 @@ jobs:
           BENCH_BASELINE_TOKENS: ${{ inputs.baseline_tokens || '16' }}
           BENCH_OPTIMIZED_TOKENS: ${{ inputs.optimized_tokens || '64' }}
           BENCH_OUTPUT_DIR: /tmp/bench-artifacts
+          BENCH_PACKAGE_STORE_DIR: .cache/bench/packages
         run: ./dev/ci/gpu/bench-qwen3-30b-l4
 
       - name: Upload benchmark report artifacts
@@ -170,6 +222,22 @@ jobs:
             .cache/bin
             .cache/go
           key: vxpu-gpu-bench-${{ runner.os }}-${{ hashFiles('vxpu/images/executor/Dockerfile', 'vxpu/python/pyproject.toml', 'vxpu/go.mod') }}
+
+      - name: Check compiled package cache
+        id: pkg-cache-check
+        if: always() && steps.pkg-cache.outputs.cache-hit != 'true'
+        run: |
+          if [[ -n "$(find .cache/bench/packages/refs -maxdepth 1 -type f 2>/dev/null | head -n 1)" ]]; then
+            echo "non_empty=true" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Save compiled package cache
+        if: always() && steps.pkg-cache-check.outputs.non_empty == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # ratchet:actions/cache/save@v6.1.0
+        with:
+          path: .cache/bench/packages
+          key: ${{ steps.pkg-cache-key.outputs.key }}
 
   publish-pages:
     name: Publish static management UI to GitHub Pages
