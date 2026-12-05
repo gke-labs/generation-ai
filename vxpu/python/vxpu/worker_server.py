@@ -44,7 +44,7 @@ import torch
 
 from . import mtls, worker_pb2, worker_pb2_grpc
 
-MAX_MESSAGE_BYTES: int = 256 * 1024 * 1024
+MAX_MESSAGE_BYTES: int = 1024 * 1024 * 1024
 
 _OP_SEGMENT_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9_]+$")
 _T = TypeVar("_T")

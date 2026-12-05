@@ -36,9 +36,9 @@ const (
 	// workerProcessName is the process name registered on vxpu-agent for TensorWorker.
 	workerProcessName = "worker"
 
-	// workerMaxMsgSize matches vxpu.worker_server.MAX_MESSAGE_BYTES (256 MiB)
+	// workerMaxMsgSize matches vxpu.worker_server.MAX_MESSAGE_BYTES (1 GiB)
 	// so large tensor transfers pass through without extra framing.
-	workerMaxMsgSize = 256 * 1024 * 1024
+	workerMaxMsgSize = 1024 * 1024 * 1024
 
 	// defaultWorkerCreateTimeout bounds CreateSession calls that carry no
 	// deadline while waiting for a freshly started worker process to open its port.

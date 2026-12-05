@@ -19,6 +19,7 @@ description = "Run PyTorch models on remote accelerators via portable artifacts"
 requires-python = ">=3.12"
 dependencies = [
     "torch>=2.14.1",
+    "torchao==0.18.0",
     "transformers>=5.18.0",
     "accelerate",
     "grpcio",

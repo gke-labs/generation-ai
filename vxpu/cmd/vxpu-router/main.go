@@ -153,7 +153,7 @@ func run(ctx context.Context) error {
 		return fmt.Errorf("failed to listen: %w", err)
 	}
 
-	maxMsgSize := 256 * 1024 * 1024
+	maxMsgSize := 1024 * 1024 * 1024
 	s := grpc.NewServer(
 		grpc.MaxRecvMsgSize(maxMsgSize),
 		grpc.MaxSendMsgSize(maxMsgSize),

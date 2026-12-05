@@ -53,6 +53,7 @@ RUN if [ -f /src/transformers/pyproject.toml ]; then \
     fi \
     && pip install --no-cache-dir \
         torch==2.14.1 \
+        torchao==0.18.0 \
         "${TRANSFORMERS}" \
         grpcio \
         grpcio-health-checking \
