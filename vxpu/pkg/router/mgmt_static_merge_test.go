@@ -178,10 +178,12 @@ func TestMergeStaticSiteDirs(t *testing.T) {
 	for _, want := range []string{
 		"Read-only snapshot",
 		"2 models",
-		"2 physical instances",
+		"2 active executors",
 		"2026-12-04T07:25:00Z",
 		"Qwen/Qwen3-30B-A3B-GPTQ-Int4",
 		"google/gemma-4-E4B-it",
+		"models/qwen-qwen3-30b-a3b-gptq-int4/index.html",
+		"models/google-gemma-4-e4b-it/index.html",
 		"48.50",
 		"24.30",
 		"instances/inst-qwen3-30b-aaaa1111/plan.html",
@@ -193,6 +195,48 @@ func TestMergeStaticSiteDirs(t *testing.T) {
 	} {
 		if !strings.Contains(indexHTML, want) {
 			t.Errorf("merged index.html missing %q", want)
+		}
+	}
+
+	// Verify both models received their own merged model detail pages with their own benchmarks and executors.
+	for _, wantModel := range []struct {
+		model     string
+		slug      string
+		instKey   string
+		tokPerSec string
+		otherName string
+	}{
+		{
+			model:     "Qwen/Qwen3-30B-A3B-GPTQ-Int4",
+			slug:      "qwen-qwen3-30b-a3b-gptq-int4",
+			instKey:   "inst-qwen3-30b-aaaa1111",
+			tokPerSec: "48.50",
+			otherName: "google/gemma-4-E4B-it",
+		},
+		{
+			model:     "google/gemma-4-E4B-it",
+			slug:      "google-gemma-4-e4b-it",
+			instKey:   "inst-gemma4-e4b-bbbb2222",
+			tokPerSec: "24.30",
+			otherName: "Qwen/Qwen3-30B-A3B-GPTQ-Int4",
+		},
+	} {
+		detail := readProtoJSONFile[pb.ModelDetail](t, filepath.Join(mergedDir, "models", wantModel.slug, "model.json"))
+		if detail.GetModel() != wantModel.model || detail.GetSlug() != wantModel.slug {
+			t.Errorf("merged model.json for %s got model=%q slug=%q", wantModel.slug, detail.GetModel(), detail.GetSlug())
+		}
+		if len(detail.GetInstances()) != 1 || detail.GetInstances()[0].GetKey() != wantModel.instKey {
+			t.Errorf("merged model.json for %s instances = %+v, want only %s", wantModel.slug, detail.GetInstances(), wantModel.instKey)
+		}
+		if len(detail.GetBenchmarks()) != 1 || len(detail.GetMeasured()) == 0 {
+			t.Errorf("merged model.json for %s missing benchmarks/measured: benchmarks=%d measured=%d", wantModel.slug, len(detail.GetBenchmarks()), len(detail.GetMeasured()))
+		}
+		modelHTML := readStringFile(t, filepath.Join(mergedDir, "models", wantModel.slug, "index.html"))
+		if !strings.Contains(modelHTML, wantModel.tokPerSec) || !strings.Contains(modelHTML, "g2-standard-8") {
+			t.Errorf("merged models/%s/index.html missing expected benchmark %q or g2-standard-8", wantModel.slug, wantModel.tokPerSec)
+		}
+		if strings.Contains(modelHTML, wantModel.otherName) {
+			t.Errorf("merged models/%s/index.html leaked unrelated model %q", wantModel.slug, wantModel.otherName)
 		}
 	}
 

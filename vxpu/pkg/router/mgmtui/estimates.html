@@ -94,9 +94,10 @@
   </div>
   {{end}}
 
-  <nav>
-    <a href="{{.FleetHref}}">&larr; Fleet Overview</a>
-    {{if .PlanHref}}<a href="{{.PlanHref}}">Plan (EXPLAIN)</a>{{end}}
+  <nav class="nav">
+    <a href="{{.FleetHref}}">&larr; Models &amp; Executors</a>
+    {{if .ModelHref}}<a href="{{.ModelHref}}">Model Details</a>{{end}}
+    {{if .PlanHref}}<a href="{{.PlanHref}}">View Plan (EXPLAIN)</a>{{end}}
     {{if .EstimatesJSONHref}}<a href="{{.EstimatesJSONHref}}">estimates.json</a>{{end}}
   </nav>
 
@@ -137,10 +138,10 @@
         <line class="grid-line" x1="{{printf "%.1f" .X}}" y1="16" x2="{{printf "%.1f" .X}}" y2="{{$.Chart.PlotBottom}}"/>
         <text class="axis-label" x="{{printf "%.1f" .X}}" y="{{$.Chart.AxisLabelY}}" text-anchor="middle">{{.Label}}</text>
         {{end}}
-        <line class="axis-line" x1="170" y1="{{.Chart.PlotBottom}}" x2="700" y2="{{.Chart.PlotBottom}}"/>
+        <line class="axis-line" x1="170" y1="{{.Chart.PlotBottom}}" x2="640" y2="{{.Chart.PlotBottom}}"/>
         {{range .Chart.Bars}}
         <text class="{{if .IsCurrent}}machine-label-current{{else}}machine-label{{end}}" x="160" y="{{.TextY}}" text-anchor="end">{{.Machine}}</text>
-        <rect class="{{if .IsCurrent}}bar-current{{else if .IsGPU}}bar-gpu{{else}}bar-cpu{{end}}" x="170" y="{{.BarY}}" width="{{printf "%.1f" .BarWidth}}" height="20" rx="3"><title>{{.Machine}}: {{.Label}}</title></rect>
+        <rect class="{{if .IsCurrent}}bar-current{{else if .IsGPU}}bar-gpu{{else}}bar-cpu{{end}}" x="170" y="{{.BarY}}" width="{{printf "%.1f" .BarWidth}}" height="{{.BarHeight}}" rx="3"><title>{{.Machine}}: {{.Label}}</title></rect>
         <text class="bar-label" x="{{printf "%.1f" .LabelX}}" y="{{.TextY}}" text-anchor="start">{{.Label}}</text>
         {{end}}
       </svg>

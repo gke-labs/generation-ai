@@ -89,7 +89,46 @@ func MergeStaticSites(snaps ...*StaticSiteSnapshot) (*StaticSiteSnapshot, error)
 	merged.Status.Models = mergeFleetModels(snaps)
 	merged.Status.Instances = mergeFleetInstances(snaps, merged.Plans, merged.Estimates)
 	merged.Metadata = normalizeSnapshotMetadata(mergeSnapshotMetadata(snaps))
+	reconcileMergedModelFields(merged.Status, merged.Estimates)
 	return merged, nil
+}
+
+func reconcileMergedModelFields(status *pb.RouterStatus, estimates map[string]*pb.InstanceEstimates) {
+	names := make([]string, 0, len(status.GetModels())+len(status.GetInstances()))
+	for _, m := range status.GetModels() {
+		names = append(names, m.GetModel())
+	}
+	for _, inst := range status.GetInstances() {
+		names = append(names, inst.GetModel())
+	}
+	slugs := assignModelSlugs(names)
+
+	execCounts := make(map[string]int32)
+	bestTok := make(map[string]float64)
+	for _, inst := range status.GetInstances() {
+		if inst.GetModel() == "" {
+			continue
+		}
+		inst.ModelSlug = slugs[inst.GetModel()]
+		execCounts[inst.GetModel()]++
+		if inst.GetMeasuredTokPerSec() > bestTok[inst.GetModel()] {
+			bestTok[inst.GetModel()] = inst.GetMeasuredTokPerSec()
+		}
+	}
+	for _, m := range status.GetModels() {
+		m.Slug = slugs[m.GetModel()]
+		m.ActiveExecutorCount = execCounts[m.GetModel()]
+		if bestTok[m.GetModel()] > m.BestMeasuredTokPerSec {
+			m.BestMeasuredTokPerSec = bestTok[m.GetModel()]
+		}
+		if m.DenseBytes == 0 && m.ActiveDecodeBytes == 0 {
+			if est := bestEstimatesForModel(m.GetModel(), status.GetInstances(), estimates); est != nil {
+				m.DenseBytes = est.GetDenseBytes()
+				m.ExpertBytes = est.GetExpertBytes()
+				m.ActiveDecodeBytes = est.GetActiveDecodeBytes()
+			}
+		}
+	}
 }
 
 // MergeStaticSiteDirs reads each static management UI snapshot directory in
@@ -122,6 +161,18 @@ func mergeFleetModels(snaps []*StaticSiteSnapshot) []*pb.FleetModel {
 			if existing, ok := seen[id]; ok {
 				if existing.Commit == "" && m.GetCommit() != "" {
 					existing.Commit = m.GetCommit()
+				}
+				if existing.DenseBytes == 0 && m.GetDenseBytes() > 0 {
+					existing.DenseBytes = m.GetDenseBytes()
+				}
+				if existing.ExpertBytes == 0 && m.GetExpertBytes() > 0 {
+					existing.ExpertBytes = m.GetExpertBytes()
+				}
+				if existing.ActiveDecodeBytes == 0 && m.GetActiveDecodeBytes() > 0 {
+					existing.ActiveDecodeBytes = m.GetActiveDecodeBytes()
+				}
+				if m.GetBestMeasuredTokPerSec() > existing.BestMeasuredTokPerSec {
+					existing.BestMeasuredTokPerSec = m.GetBestMeasuredTokPerSec()
 				}
 				continue
 			}

@@ -43,6 +43,7 @@ import (
 	"github.com/gke-labs/generation-ai/vxpu/pkg/agent"
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/kernelplan"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/machines"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/weightstore"
 )
 
@@ -158,6 +159,8 @@ type Harness struct {
 	routerAddr string
 	// routerMgmtURL is the HTTP base URL of the managed vxpu-router management server.
 	routerMgmtURL string
+	// detectedMachine is the matched catalog machine name (such as "g2-standard-8"), when known.
+	detectedMachine string
 	// procs tracks started background services in start order.
 	procs []*managedProcess
 }
@@ -468,8 +471,13 @@ func (h *Harness) DetectMachineKind(ctx context.Context) (string, error) {
 		},
 	}
 	probe, err := probeSrv.DescribeMachine(ctx, &pb.DescribeMachineRequest{})
-	if err == nil && strings.TrimSpace(probe.GetGpu()) != "" {
-		return "gpu:" + strings.ToLower(strings.TrimSpace(probe.GetGpu())), nil
+	if err == nil {
+		if m := machines.Match(probe); m != nil {
+			h.detectedMachine = m.Name
+		}
+		if strings.TrimSpace(probe.GetGpu()) != "" {
+			return "gpu:" + strings.ToLower(strings.TrimSpace(probe.GetGpu())), nil
+		}
 	}
 
 	nvidiaSMI, err := findNvidiaSMI()

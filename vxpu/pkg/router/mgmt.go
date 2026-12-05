@@ -34,60 +34,91 @@ import (
 	planpb "github.com/gke-labs/generation-ai/vxpu/pkg/api/plan/v1alpha1"
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/kernelplan"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/machines"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/planner"
 )
 
 //go:embed mgmtui/index.html
 var mgmtIndexHTML string
 
+func phaseLabel(p pb.InstancePhase) string {
+	switch p {
+	case pb.InstancePhase_INSTANCE_PHASE_NOT_LOADED:
+		return "not loaded"
+	case pb.InstancePhase_INSTANCE_PHASE_LOADING:
+		return "loading"
+	case pb.InstancePhase_INSTANCE_PHASE_CHECKING:
+		return "checking"
+	case pb.InstancePhase_INSTANCE_PHASE_PASSED:
+		return "passed"
+	case pb.InstancePhase_INSTANCE_PHASE_REFUSED:
+		return "refused"
+	case pb.InstancePhase_INSTANCE_PHASE_FAILED:
+		return "failed"
+	default:
+		return "unknown"
+	}
+}
+
+func phaseClass(p pb.InstancePhase) string {
+	switch p {
+	case pb.InstancePhase_INSTANCE_PHASE_PASSED:
+		return "phase-passed"
+	case pb.InstancePhase_INSTANCE_PHASE_LOADING, pb.InstancePhase_INSTANCE_PHASE_CHECKING:
+		return "phase-active"
+	case pb.InstancePhase_INSTANCE_PHASE_REFUSED:
+		return "phase-refused"
+	case pb.InstancePhase_INSTANCE_PHASE_FAILED:
+		return "phase-failed"
+	default:
+		return "phase-idle"
+	}
+}
+
+func formatMiB(b int64) string {
+	if b <= 0 {
+		return "0 MiB"
+	}
+	return fmt.Sprintf("%.1f MiB", float64(b)/(1024*1024))
+}
+
 var mgmtIndexTemplate = template.Must(template.New("mgmt-index").Funcs(template.FuncMap{
-	"formatPhase": func(p pb.InstancePhase) string {
-		switch p {
-		case pb.InstancePhase_INSTANCE_PHASE_NOT_LOADED:
-			return "not loaded"
-		case pb.InstancePhase_INSTANCE_PHASE_LOADING:
-			return "loading"
-		case pb.InstancePhase_INSTANCE_PHASE_CHECKING:
-			return "checking"
-		case pb.InstancePhase_INSTANCE_PHASE_PASSED:
-			return "passed"
-		case pb.InstancePhase_INSTANCE_PHASE_REFUSED:
-			return "refused"
-		case pb.InstancePhase_INSTANCE_PHASE_FAILED:
-			return "failed"
-		default:
-			return "unknown"
-		}
-	},
-	"phaseClass": func(p pb.InstancePhase) string {
-		switch p {
-		case pb.InstancePhase_INSTANCE_PHASE_PASSED:
-			return "phase-passed"
-		case pb.InstancePhase_INSTANCE_PHASE_LOADING, pb.InstancePhase_INSTANCE_PHASE_CHECKING:
-			return "phase-active"
-		case pb.InstancePhase_INSTANCE_PHASE_REFUSED:
-			return "phase-refused"
-		case pb.InstancePhase_INSTANCE_PHASE_FAILED:
-			return "phase-failed"
-		default:
-			return "phase-idle"
-		}
-	},
-	"shortHash":  shortHash,
-	"pathEscape": url.PathEscape,
+	"formatPhase":    phaseLabel,
+	"phaseClass":     phaseClass,
+	"shortHash":      shortHash,
+	"pathEscape":     url.PathEscape,
+	"formatBytesGB":  formatBytesGB,
+	"formatNum":      formatCompactFloat,
+	"formatBytesMiB": formatMiB,
 	"formatFloat": func(v float64, decimals int) string {
 		return fmt.Sprintf(fmt.Sprintf("%%.%df", decimals), v)
 	},
-	"formatBytesMiB": func(b int64) string {
-		if b <= 0 {
-			return "0 MiB"
-		}
-		return fmt.Sprintf("%.1f MiB", float64(b)/(1024*1024))
-	},
 }).Parse(mgmtIndexHTML))
 
+type mgmtIndexModel struct {
+	// FleetModel is embedded so protobuf fields resolve directly in templates.
+	*pb.FleetModel
+	// ModelHref is the live or relative static link to the model detail page.
+	ModelHref string
+	// ModelJSONHref is the relative static link to model.json in static export mode.
+	ModelJSONHref string
+	// TotalBytes is DenseBytes + ExpertBytes, including estimate fallbacks in static snapshots.
+	TotalBytes int64
+	// DisplayActiveBytes is the active decode bytes per token, including fallbacks.
+	DisplayActiveBytes int64
+	// DisplayExecutorCount is the number of active executor instances serving this model.
+	DisplayExecutorCount int
+	// BestTokPerSec is the highest measured throughput from live traffic or benchmarks.
+	BestTokPerSec float64
+	// BestPerfSource describes where BestTokPerSec came from ("live" or "bench").
+	BestPerfSource string
+}
+
 type mgmtIndexInstance struct {
-	// Instance is the FleetInstance protobuf payload rendered in the table row.
-	Instance *pb.FleetInstance
+	// FleetInstance is embedded so protobuf fields resolve directly in templates.
+	*pb.FleetInstance
+	// ModelHref is the live or relative static link to the instance's model detail page.
+	ModelHref string
 	// PlanHref is the live or relative static link to the instance EXPLAIN plan page.
 	PlanHref string
 	// PlanJSONHref is the relative static link to the instance ModelTree JSON snapshot.
@@ -96,17 +127,32 @@ type mgmtIndexInstance struct {
 	EstimatesHref string
 	// EstimatesJSONHref is the relative static link to the InstanceEstimates JSON snapshot.
 	EstimatesJSONHref string
+	// DisplayTokPerSec is the live or benchmark-matched decode throughput for this executor.
+	DisplayTokPerSec float64
+	// DisplayMsPerToken is the live or benchmark-matched decode latency for this executor.
+	DisplayMsPerToken float64
+	// DisplayPerfSource describes whether DisplayTokPerSec came from "live" or "bench".
+	DisplayPerfSource string
+}
+
+type mgmtIndexBenchmark struct {
+	// BenchmarkSummary is embedded so protobuf fields resolve directly in templates.
+	*pb.BenchmarkSummary
+	// ModelHref links the benchmarked model to its model detail page when available.
+	ModelHref string
 }
 
 type mgmtIndexView struct {
 	// Status is the RouterStatus protobuf payload.
 	Status *pb.RouterStatus
-	// Instances lists each FleetInstance paired with its resolved HTML and JSON links.
+	// Models lists each FleetModel paired with weight summaries, active executor counts, best measured tok/s, and links.
+	Models []mgmtIndexModel
+	// Instances lists each FleetInstance paired with its resolved HTML and JSON links and measured performance.
 	Instances []mgmtIndexInstance
 	// Static holds read-only snapshot metadata in static export mode, or nil in live mode.
 	Static *pb.StaticSnapshotMetadata
 	// Benchmarks lists measured benchmark summaries attached to a static snapshot.
-	Benchmarks []*pb.BenchmarkSummary
+	Benchmarks []mgmtIndexBenchmark
 	// StatusJSONHref is the relative static link to status.json in static export mode.
 	StatusJSONHref string
 	// SnapshotJSONHref is the relative static link to snapshot.json in static export mode.
@@ -122,9 +168,49 @@ func renderMgmtIndexHTML(view mgmtIndexView) ([]byte, error) {
 }
 
 func liveMgmtIndexView(st *pb.RouterStatus) mgmtIndexView {
+	slugByModel := make(map[string]string, len(st.GetModels()))
+	models := make([]mgmtIndexModel, 0, len(st.GetModels()))
+	for _, m := range st.GetModels() {
+		slug := m.GetSlug()
+		if slug == "" && m.GetModel() != "" {
+			slug = ModelSlug(m.GetModel())
+		}
+		if m.GetModel() != "" && slug != "" {
+			slugByModel[m.GetModel()] = slug
+		}
+		row := mgmtIndexModel{
+			FleetModel:           m,
+			TotalBytes:           m.GetDenseBytes() + m.GetExpertBytes(),
+			DisplayActiveBytes:   m.GetActiveDecodeBytes(),
+			DisplayExecutorCount: int(m.GetActiveExecutorCount()),
+			BestTokPerSec:        m.GetBestMeasuredTokPerSec(),
+		}
+		if row.BestTokPerSec > 0 {
+			row.BestPerfSource = "live"
+		}
+		if slug != "" {
+			row.ModelHref = "/models/" + url.PathEscape(slug)
+		}
+		models = append(models, row)
+	}
+
 	instances := make([]mgmtIndexInstance, 0, len(st.GetInstances()))
 	for _, inst := range st.GetInstances() {
-		row := mgmtIndexInstance{Instance: inst}
+		row := mgmtIndexInstance{
+			FleetInstance:     inst,
+			DisplayTokPerSec:  inst.GetMeasuredTokPerSec(),
+			DisplayMsPerToken: inst.GetMeasuredMsPerToken(),
+		}
+		if row.DisplayTokPerSec > 0 {
+			row.DisplayPerfSource = "live"
+		}
+		slug := inst.GetModelSlug()
+		if slug == "" {
+			slug = slugByModel[inst.GetModel()]
+		}
+		if slug != "" {
+			row.ModelHref = "/models/" + url.PathEscape(slug)
+		}
 		escapedKey := url.PathEscape(inst.GetKey())
 		if inst.GetHasPlan() {
 			row.PlanHref = "/instances/" + escapedKey + "/plan"
@@ -136,6 +222,7 @@ func liveMgmtIndexView(st *pb.RouterStatus) mgmtIndexView {
 	}
 	return mgmtIndexView{
 		Status:    st,
+		Models:    models,
 		Instances: instances,
 	}
 }
@@ -154,13 +241,15 @@ var (
 )
 
 // ManagementHandler returns a read-only HTTP handler for the router management UI.
-// It serves the fleet status landing page at GET /, each instance's EXPLAIN plan
-// tree at GET /instances/{key}/plan, and per-instance catalog hardware estimates
-// at GET /instances/{key}/estimates. Every URL returns HTML by default and
-// protobuf JSON when requested with Accept: application/json.
+// It serves the Models & Active Executors home page at GET /, each model's detail
+// page (with predicted and measured benchmarks) at GET /models/{slug}, each
+// instance's EXPLAIN plan tree at GET /instances/{key}/plan, and per-instance
+// catalog hardware estimates at GET /instances/{key}/estimates. Every URL returns
+// HTML by default and protobuf JSON when requested with Accept: application/json.
 func (s *Server) ManagementHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", s.handleMgmtIndex)
+	mux.HandleFunc("GET /models/{slug}", s.handleMgmtModelDetail)
 	mux.HandleFunc("GET /instances/{key}/plan", s.handleMgmtInstancePlan)
 	mux.HandleFunc("GET /instances/{key}/estimates", s.handleMgmtInstanceEstimates)
 	return mux
@@ -202,8 +291,19 @@ func (s *Server) handleMgmtInstancePlan(w http.ResponseWriter, r *http.Request) 
 	}
 	opts := kernelplan.TreeHTMLOptions{FleetHref: "/"}
 	if s.reconciler != nil {
-		if data, ok := s.reconciler.InstancePlan(key); ok && data.ManifestJSON != "" && data.BindingJSON != "" {
-			opts.EstimatesHref = "/instances/" + url.PathEscape(key) + "/estimates"
+		if data, ok := s.reconciler.InstancePlan(key); ok {
+			if data.ManifestJSON != "" && data.BindingJSON != "" {
+				opts.EstimatesHref = "/instances/" + url.PathEscape(key) + "/estimates"
+			}
+			modelName := data.Model
+			if modelName == "" {
+				s.mu.RLock()
+				modelName = s.keyModel[key].Model
+				s.mu.RUnlock()
+			}
+			if modelName != "" {
+				opts.ModelHref = "/models/" + url.PathEscape(s.liveModelSlug(modelName))
+			}
 		}
 	}
 	htmlBytes, err := kernelplan.RenderTreeHTMLWithOptions(tree, opts)
@@ -216,6 +316,15 @@ func (s *Server) handleMgmtInstancePlan(w http.ResponseWriter, r *http.Request) 
 	if _, err := w.Write(htmlBytes); err != nil {
 		klog.FromContext(r.Context()).V(2).Info("Failed to write plan tree response", "key", key, "error", err)
 	}
+}
+
+func (s *Server) liveModelSlug(modelName string) string {
+	for _, m := range s.RouterStatus().GetModels() {
+		if m.GetModel() == modelName && m.GetSlug() != "" {
+			return m.GetSlug()
+		}
+	}
+	return ModelSlug(modelName)
 }
 
 // serverMgmtSnapshot holds point-in-time copies of the Server maps needed to
@@ -231,6 +340,8 @@ type serverMgmtSnapshot struct {
 	extModels map[string]modelState
 	// extEndpoints maps each external model key to its executor endpoint.
 	extEndpoints map[string]string
+	// metrics holds live per-instance decode latency and throughput observations.
+	metrics map[string]instanceLiveMetrics
 }
 
 func (s *Server) snapshotMgmtState() serverMgmtSnapshot {
@@ -242,22 +353,47 @@ func (s *Server) snapshotMgmtState() serverMgmtSnapshot {
 		executors:    maps.Clone(s.executors),
 		extModels:    maps.Clone(s.models),
 		extEndpoints: maps.Clone(s.modelEndpoint),
+		metrics:      maps.Clone(s.instanceMetrics),
 	}
 }
 
-func (snap *serverMgmtSnapshot) machineKind(endpoint string) string {
+func (snap *serverMgmtSnapshot) hardwareInfo(endpoint string) (machineName, accelerator, machineKind string) {
 	if endpoint == "" {
-		return ""
+		return "", "", ""
 	}
 	info, ok := snap.executors[endpoint]
 	if !ok {
-		return ""
+		return "", "", ""
+	}
+	m := info.Machine
+	if m == nil && info.Probe != nil {
+		m = machines.Match(info.Probe)
+	}
+	if m != nil {
+		machineName = m.Name
+		if m.GPU != nil && m.GPUCount > 0 {
+			accelerator = fmt.Sprintf("%dx %s", m.GPUCount, m.GPU.Name)
+		} else if m.CPU.Model != "" {
+			if m.CPU.Threads > 0 {
+				accelerator = fmt.Sprintf("%d vCPU %s", m.CPU.Threads, m.CPU.Model)
+			} else {
+				accelerator = m.CPU.Model
+			}
+		}
+	} else if info.Probe != nil {
+		if gpu := strings.TrimSpace(info.Probe.GetGpu()); gpu != "" {
+			cnt := max(info.Probe.GetGpuCount(), 1)
+			accelerator = fmt.Sprintf("%dx %s", cnt, gpu)
+		} else if cpu := strings.TrimSpace(info.Probe.GetCpu()); cpu != "" {
+			accelerator = cpu
+		}
 	}
 	mk, err := executorMachineKind(&info)
 	if err != nil {
-		return ""
+		klog.V(2).InfoS("Executor machine kind unavailable", "endpoint", endpoint, "error", err)
+		return machineName, accelerator, ""
 	}
-	return mk
+	return machineName, accelerator, mk
 }
 
 // RouterStatus returns a point-in-time read-only snapshot of registered and active
@@ -271,6 +407,66 @@ func (s *Server) RouterStatus() *pb.RouterStatus {
 	srvSnap := s.snapshotMgmtState()
 	instances := buildFleetInstances(reconcilerSnaps, &srvSnap)
 	models := buildFleetModels(&srvSnap, instances)
+
+	// Assign deterministic, collision-free model slugs across all models and instances.
+	allNames := make([]string, 0, len(models)+len(instances))
+	for _, m := range models {
+		allNames = append(allNames, m.GetModel())
+	}
+	for _, inst := range instances {
+		allNames = append(allNames, inst.GetModel())
+	}
+	slugs := assignModelSlugs(allNames)
+
+	type modelStats struct {
+		denseBytes  int64
+		expertBytes int64
+		activeBytes int64
+		execCount   int32
+		bestTokSec  float64
+	}
+	statsByModel := make(map[string]*modelStats, len(models))
+	getStats := func(name string) *modelStats {
+		st, ok := statsByModel[name]
+		if !ok {
+			st = &modelStats{}
+			statsByModel[name] = st
+		}
+		return st
+	}
+
+	for _, inst := range instances {
+		if inst.Model != "" {
+			inst.ModelSlug = slugs[inst.Model]
+			ms := getStats(inst.Model)
+			ms.execCount++
+			if inst.MeasuredTokPerSec > ms.bestTokSec {
+				ms.bestTokSec = inst.MeasuredTokPerSec
+			}
+			if ms.denseBytes == 0 && ms.activeBytes == 0 && inst.HasEstimates && s.reconciler != nil {
+				if data, ok := s.reconciler.InstancePlan(inst.Key); ok && data.ManifestJSON != "" && data.BindingJSON != "" {
+					art, err := planner.ReadArtifact([]byte(data.ManifestJSON), []byte(data.BindingJSON))
+					if err != nil {
+						klog.V(2).InfoS("Skipping model weight summary for unreadable artifact", "key", inst.Key, "model", inst.Model, "error", err)
+					} else {
+						ms.denseBytes, ms.expertBytes, ms.activeBytes = planner.ArtifactWeightSummary(art)
+					}
+				}
+			}
+		}
+	}
+
+	for _, m := range models {
+		m.Slug = slugs[m.Model]
+		if ms, ok := statsByModel[m.Model]; ok {
+			m.DenseBytes = ms.denseBytes
+			m.ExpertBytes = ms.expertBytes
+			m.ActiveDecodeBytes = ms.activeBytes
+			m.ActiveExecutorCount = ms.execCount
+			m.BestMeasuredTokPerSec = ms.bestTokSec
+		}
+	}
+
 	return &pb.RouterStatus{
 		Models:    models,
 		Instances: instances,
@@ -294,13 +490,18 @@ func reconcilerFleetInstance(snap InstanceSnapshot, srv *serverMgmtSnapshot) *pb
 	if !snap.Status.NextAttempt.IsZero() {
 		nextAttempt = snap.Status.NextAttempt.UTC().Format(time.RFC3339)
 	}
+	machineName, accelerator, machineKind := srv.hardwareInfo(snap.Endpoint)
+	live := srv.metrics[snap.Key]
+	msPerTok, tokPerSec := live.averageLatency()
 	return &pb.FleetInstance{
 		Key:                snap.Key,
 		Model:              model,
 		Artifact:           artifact,
 		Phase:              instancePhaseProto(snap.Status.Phase),
 		Executor:           snap.Endpoint,
-		MachineKind:        srv.machineKind(snap.Endpoint),
+		MachineKind:        machineKind,
+		Machine:            machineName,
+		Accelerator:        accelerator,
 		Generation:         snap.Generation,
 		ObservedGeneration: snap.Status.ObservedGeneration,
 		PlanHash:           snap.Status.PlanHash,
@@ -308,6 +509,9 @@ func reconcilerFleetInstance(snap InstanceSnapshot, srv *serverMgmtSnapshot) *pb
 		HasEstimates:       snap.HasEstimates,
 		LastError:          lastErr,
 		NextAttemptRfc3339: nextAttempt,
+		MeasuredTokPerSec:  tokPerSec,
+		MeasuredMsPerToken: msPerTok,
+		RequestsServed:     live.requests,
 	}
 }
 
@@ -339,14 +543,22 @@ func buildFleetInstances(reconcilerSnaps []InstanceSnapshot, srv *serverMgmtSnap
 		if ms.err != nil {
 			lastErr = ms.err.Error()
 		}
+		machineName, accelerator, machineKind := srv.hardwareInfo(ep)
+		live := srv.metrics[key]
+		msPerTok, tokPerSec := live.averageLatency()
 		instances = append(instances, &pb.FleetInstance{
-			Key:         key,
-			Model:       ref.Model,
-			Artifact:    ref.Artifact,
-			Phase:       standingPhaseProto(ms.standing),
-			Executor:    ep,
-			MachineKind: srv.machineKind(ep),
-			LastError:   lastErr,
+			Key:                key,
+			Model:              ref.Model,
+			Artifact:           ref.Artifact,
+			Phase:              standingPhaseProto(ms.standing),
+			Executor:           ep,
+			MachineKind:        machineKind,
+			Machine:            machineName,
+			Accelerator:        accelerator,
+			LastError:          lastErr,
+			MeasuredTokPerSec:  tokPerSec,
+			MeasuredMsPerToken: msPerTok,
+			RequestsServed:     live.requests,
 		})
 	}
 

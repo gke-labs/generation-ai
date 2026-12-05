@@ -770,10 +770,13 @@ func TestSnapshotManagementUIAndConfig(t *testing.T) {
 	}
 
 	instDir := router.StaticInstanceDir("bench-inst-1")
+	modelSlug := router.ModelSlug("org/bench-model")
 	expectedFiles := []string{
 		filepath.Join(wantDefaultSite, "index.html"),
 		filepath.Join(wantDefaultSite, "status.json"),
 		filepath.Join(wantDefaultSite, "snapshot.json"),
+		filepath.Join(wantDefaultSite, "models", modelSlug, "index.html"),
+		filepath.Join(wantDefaultSite, "models", modelSlug, "model.json"),
 		filepath.Join(wantDefaultSite, "instances", instDir, "plan.html"),
 		filepath.Join(wantDefaultSite, "instances", instDir, "plan.json"),
 		filepath.Join(wantDefaultSite, "instances", instDir, "estimates.html"),
@@ -796,9 +799,19 @@ func TestSnapshotManagementUIAndConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadFile index.html: %v", err)
 	}
-	for _, want := range []string{"Read-only snapshot", "Measured Benchmarks", "100.00", "2.50x", "greedy match"} {
+	for _, want := range []string{"Read-only snapshot", "Measured Benchmarks", "models/" + modelSlug + "/index.html", "100.00", "2.50x", "greedy match"} {
 		if !strings.Contains(string(indexBytes), want) {
 			t.Errorf("index.html missing %q", want)
+		}
+	}
+
+	modelBytes, err := os.ReadFile(filepath.Join(wantDefaultSite, "models", modelSlug, "index.html"))
+	if err != nil {
+		t.Fatalf("ReadFile models/%s/index.html: %v", modelSlug, err)
+	}
+	for _, want := range []string{"org/bench-model", "Predicted Benchmarks across Hardware", "Measured Overlay", "g2-standard-8", "100 tok/s", "of predicted", "greedy match"} {
+		if !strings.Contains(string(modelBytes), want) {
+			t.Errorf("models/%s/index.html missing %q", modelSlug, want)
 		}
 	}
 

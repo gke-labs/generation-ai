@@ -107,6 +107,8 @@ type ExplainSummary struct {
 type BenchReport struct {
 	// Model is the model repository ID or fixture label that was benchmarked.
 	Model string `json:"model"`
+	// Machine is the matched catalog machine type name (such as "g2-standard-8"), when known.
+	Machine string `json:"machine,omitempty"`
 	// MachineKind is the target machine kind used for planning and compilation.
 	MachineKind string `json:"machine_kind"`
 	// Prompt is the text prompt tokenized for the benchmark, omitted when raw token IDs were supplied.
@@ -153,6 +155,8 @@ type ReportInput struct {
 	ArtifactDir string
 	// Model is the model label displayed in the report.
 	Model string
+	// Machine is the matched catalog machine type name (such as "g2-standard-8"), when known.
+	Machine string
 	// MachineKind is the target machine kind recorded in the report.
 	MachineKind string
 	// Prompt is the optional text prompt tokenized for the benchmark.
@@ -354,6 +358,7 @@ func BuildReport(in ReportInput, explain ExplainSummary) (*BenchReport, error) {
 
 	report := &BenchReport{
 		Model:               in.Model,
+		Machine:             in.Machine,
 		MachineKind:         in.MachineKind,
 		Prompt:              in.Prompt,
 		PromptTokenIDs:      slices.Clone(in.PromptTokenIDs),
@@ -633,6 +638,7 @@ func benchmarkSummaryProto(r *BenchReport) *pb.BenchmarkSummary {
 	}
 	return &pb.BenchmarkSummary{
 		Model:               r.Model,
+		Machine:             r.Machine,
 		MachineKind:         r.MachineKind,
 		BandwidthGbs:        r.BandwidthGBs,
 		ActiveBytesPerToken: r.ActiveBytesPerToken,

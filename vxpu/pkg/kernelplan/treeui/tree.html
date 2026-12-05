@@ -763,9 +763,10 @@
   </div>
 </div>
 {{end}}
-{{if or .Options.FleetHref .Options.EstimatesHref .Options.JSONHref}}
+{{if or .Options.FleetHref .Options.ModelHref .Options.EstimatesHref .Options.JSONHref}}
 <nav class="mgmt-nav">
-  {{if .Options.FleetHref}}<a href="{{.Options.FleetHref}}">&larr; Fleet Overview</a>{{end}}
+  {{if .Options.FleetHref}}<a href="{{.Options.FleetHref}}">&larr; Models &amp; Executors</a>{{end}}
+  {{if .Options.ModelHref}}<a href="{{.Options.ModelHref}}">Model Details</a>{{end}}
   {{if .Options.EstimatesHref}}<a href="{{.Options.EstimatesHref}}">Hardware Estimates</a>{{end}}
   {{if .Options.JSONHref}}<a href="{{.Options.JSONHref}}">plan.json</a>{{end}}
 </nav>

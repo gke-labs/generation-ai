@@ -122,6 +122,8 @@ type Server struct {
 	flights *collections.Deduplicator[string, string]
 	// models records the verification standing, refusal reason, and registered plan and golden facts for each modelKey.
 	models map[string]modelState
+	// instanceMetrics records lightweight in-memory decode latency and throughput per instance key.
+	instanceMetrics map[string]instanceLiveMetrics
 	// compileResources specifies the resource requests and limits for compilation pods.
 	compileResources corev1.ResourceRequirements
 	// compilePoll is how often RegisterModel polls a compilation job.
@@ -174,6 +176,7 @@ func NewServer(clientset kubernetes.Interface, namespace, imageName, accelerator
 		keyModel:             make(map[string]modelRef),
 		registeredModels:     make(map[string]modelRef),
 		models:               make(map[string]modelState),
+		instanceMetrics:      make(map[string]instanceLiveMetrics),
 		vocabs:               make(map[string]*pb.GetVocabResponse),
 		flights:              collections.NewDeduplicator[string, string](),
 		compileResources:     defaultCompileResources(),
@@ -1306,11 +1309,14 @@ func (s *Server) proxyChat(ctx context.Context, modelKey, backendSessionID strin
 	if s.reconciler != nil {
 		s.reconciler.Touch(modelKey)
 	}
+	innerResp := resp.GetResponse()
+	if innerResp != nil {
+		s.recordInstanceMetrics(modelKey, innerResp.Generated, float64(innerResp.MsPerToken))
+	}
 	if !recorded {
 		return resp, nil
 	}
 	r := newRecord(ref, executor, "chat")
-	innerResp := resp.GetResponse()
 	if innerResp != nil {
 		r.PromptTokens, r.PrefilledTokens = innerResp.SessionTokens-innerResp.Generated, innerResp.NewPromptTokens
 		r.Generated, r.PrefillMs, r.MsPerToken = innerResp.Generated, innerResp.PrefillMs, innerResp.MsPerToken
@@ -1402,15 +1408,18 @@ func (s *Server) proxyGenerate(ctx context.Context, modelKey, backendSessionID s
 			s.reconciler.Touch(modelKey)
 		}
 		innerResp := resp.GetResponse()
-		if innerResp != nil && innerResp.Done && recorded {
-			r := newRecord(ref, executor, "generate")
-			r.PromptTokens, r.PrefilledTokens, r.Generated = innerResp.PromptTokens, innerResp.PrefilledTokens, innerResp.Generated
-			r.PrefillMs, r.MsPerToken, r.FinishReason = innerResp.PrefillMs, innerResp.MsPerToken, innerResp.FinishReason
-			r.PeakGPUBytes = innerResp.PeakGpuBytes
-			if resp.TelemetryJson != "" {
-				r.Telemetry = json.RawMessage(resp.TelemetryJson)
+		if innerResp != nil && innerResp.Done {
+			s.recordInstanceMetrics(modelKey, innerResp.Generated, float64(innerResp.MsPerToken))
+			if recorded {
+				r := newRecord(ref, executor, "generate")
+				r.PromptTokens, r.PrefilledTokens, r.Generated = innerResp.PromptTokens, innerResp.PrefilledTokens, innerResp.Generated
+				r.PrefillMs, r.MsPerToken, r.FinishReason = innerResp.PrefillMs, innerResp.MsPerToken, innerResp.FinishReason
+				r.PeakGPUBytes = innerResp.PeakGpuBytes
+				if resp.TelemetryJson != "" {
+					r.Telemetry = json.RawMessage(resp.TelemetryJson)
+				}
+				s.stats.record(ctx, r)
 			}
-			s.stats.record(ctx, r)
 		}
 		if err := send(resp); err != nil {
 			return err
@@ -1455,6 +1464,50 @@ func (s *Server) Execute(req *pb.ExecuteRequest, stream grpc.ServerStreamingServ
 		}
 		return stream.Send(resp)
 	})
+}
+
+// instanceLiveMetrics accumulates lightweight in-memory decode observations for
+// one physical instance across live Chat and Generate calls.
+type instanceLiveMetrics struct {
+	// requests is the total number of completed inference requests observed on this instance.
+	requests int64
+	// weightedDecodeMs sums decode milliseconds weighted by generated tokens (or 1 when count is 0).
+	weightedDecodeMs float64
+	// weightedTokens sums the token weights corresponding to weightedDecodeMs.
+	weightedTokens int64
+}
+
+func (m instanceLiveMetrics) averageLatency() (msPerTok, tokPerSec float64) {
+	if m.weightedTokens <= 0 || m.weightedDecodeMs <= 0 {
+		return 0, 0
+	}
+	msPerTok = m.weightedDecodeMs / float64(m.weightedTokens)
+	if msPerTok > 0 {
+		tokPerSec = 1000.0 / msPerTok
+	}
+	return msPerTok, tokPerSec
+}
+
+func (s *Server) recordInstanceMetrics(key string, generated int32, msPerToken float64) {
+	if key == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.instanceMetrics == nil {
+		s.instanceMetrics = make(map[string]instanceLiveMetrics)
+	}
+	m := s.instanceMetrics[key]
+	m.requests++
+	if msPerToken > 0 {
+		weight := int64(generated)
+		if weight <= 0 {
+			weight = 1
+		}
+		m.weightedDecodeMs += msPerToken * float64(weight)
+		m.weightedTokens += weight
+	}
+	s.instanceMetrics[key] = m
 }
 
 // PeerMappingMethods helper for tests to directly query and inject mapping

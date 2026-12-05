@@ -36,14 +36,17 @@ import (
 var mgmtEstimatesHTML string
 
 const (
-	chartPlotLeft   = 170
-	chartPlotRight  = 700
-	chartPlotTop    = 16
-	chartRowHeight  = 32
-	chartBarHeight  = 20
-	chartBarOffset  = 6
-	chartAxisOffset = 20
-	chartBottomPad  = 34
+	chartPlotLeft         = 170
+	chartPlotRight        = 640
+	chartPlotTop          = 16
+	chartRowHeight        = 32
+	chartBarHeight        = 20
+	chartBarOffset        = 6
+	chartMeasuredBarH     = 14
+	chartMeasuredRowStep  = 21
+	chartMeasuredGroupGap = 6
+	chartAxisOffset       = 20
+	chartBottomPad        = 34
 )
 
 var mgmtEstimatesTemplate = template.Must(template.New("mgmt-estimates").Funcs(template.FuncMap{
@@ -86,7 +89,7 @@ func formatUSD(usd float64) string {
 }
 
 type estimatesChartBar struct {
-	// Machine is the catalog machine name displayed on the left axis.
+	// Machine is the catalog machine name or indented measured sub-label displayed on the left axis.
 	Machine string
 	// Label is the formatted throughput and latency text placed beside the bar.
 	Label string
@@ -94,8 +97,14 @@ type estimatesChartBar struct {
 	IsGPU bool
 	// IsCurrent reports whether the bar represents the instance's active machine.
 	IsCurrent bool
+	// IsMeasured reports whether the bar represents a measured benchmark or live observation rather than a prediction.
+	IsMeasured bool
+	// IsSpeculative reports whether a measured bar used speculative decoding.
+	IsSpeculative bool
 	// BarY is the SVG y coordinate of the top of the horizontal bar.
 	BarY int
+	// BarHeight is the SVG height of the horizontal bar in pixels.
+	BarHeight int
 	// TextY is the SVG baseline y coordinate for the row's machine and value labels.
 	TextY int
 	// BarWidth is the horizontal bar length in SVG pixels.
@@ -120,7 +129,11 @@ type estimatesChart struct {
 	AxisLabelY int
 	// ScaleLabel describes the throughput scale shown above the chart.
 	ScaleLabel string
-	// Bars lists the feasible machine bars from fastest to slowest.
+	// HasMeasured reports whether at least one measured overlay bar appears in Bars.
+	HasMeasured bool
+	// HasSpeculative reports whether at least one speculative measured overlay bar appears in Bars.
+	HasSpeculative bool
+	// Bars lists the feasible machine bars (and any grouped measured overlays) from fastest to slowest.
 	Bars []estimatesChartBar
 	// Ticks lists the vertical gridlines and axis tick labels.
 	Ticks []estimatesChartTick
@@ -133,6 +146,8 @@ type estimatesPageView struct {
 	HasPlan bool
 	// FleetHref is the live or relative static link back to the fleet overview page.
 	FleetHref string
+	// ModelHref is the live or relative static link to the model detail page.
+	ModelHref string
 	// PlanHref is the live or relative static link to the instance EXPLAIN plan page.
 	PlanHref string
 	// EstimatesJSONHref is the relative static link to estimates.json in static mode.
@@ -245,6 +260,8 @@ func currentHardware(info *executorInfo) (string, string) {
 type estimatesRenderOptions struct {
 	// FleetHref is the link back to the fleet overview page.
 	FleetHref string
+	// ModelHref is the link to the model detail page.
+	ModelHref string
 	// PlanHref is the link to the instance EXPLAIN plan page when HasPlan is true.
 	PlanHref string
 	// EstimatesJSONHref is the relative link to estimates.json in static mode.
@@ -257,6 +274,9 @@ type estimatesRenderOptions struct {
 // HTML page containing an inline SVG throughput chart and a comparison table.
 func RenderEstimatesHTML(est *pb.InstanceEstimates, hasPlan bool) ([]byte, error) {
 	opts := estimatesRenderOptions{FleetHref: "/"}
+	if est.GetModel() != "" {
+		opts.ModelHref = "/models/" + url.PathEscape(ModelSlug(est.GetModel()))
+	}
 	if hasPlan {
 		opts.PlanHref = "/instances/" + url.PathEscape(est.GetKey()) + "/plan"
 	}
@@ -268,6 +288,7 @@ func renderEstimatesHTML(est *pb.InstanceEstimates, hasPlan bool, opts estimates
 		Estimates:         est,
 		HasPlan:           hasPlan,
 		FleetHref:         opts.FleetHref,
+		ModelHref:         opts.ModelHref,
 		PlanHref:          opts.PlanHref,
 		EstimatesJSONHref: opts.EstimatesJSONHref,
 		Static:            opts.Static,
@@ -293,6 +314,18 @@ func renderEstimatesHTML(est *pb.InstanceEstimates, hasPlan bool, opts estimates
 }
 
 func buildEstimatesChart(estimates []*pb.HardwareEstimate) *estimatesChart {
+	return buildEstimatesChartWithMeasured(estimates, nil)
+}
+
+func buildEstimatesChartWithMeasured(estimates []*pb.HardwareEstimate, measured []*pb.MeasuredHardwarePoint) *estimatesChart {
+	measuredByMachine := make(map[string][]*pb.MeasuredHardwarePoint)
+	for _, pt := range measured {
+		if pt.GetMachine() == "" || pt.GetTokPerSec() <= 0 {
+			continue
+		}
+		measuredByMachine[pt.GetMachine()] = append(measuredByMachine[pt.GetMachine()], pt)
+	}
+
 	var feasible []*pb.HardwareEstimate
 	minTok, maxTok := math.Inf(1), 0.0
 	for _, e := range estimates {
@@ -302,6 +335,10 @@ func buildEstimatesChart(estimates []*pb.HardwareEstimate) *estimatesChart {
 		feasible = append(feasible, e)
 		minTok = math.Min(minTok, e.TokensPerSec)
 		maxTok = math.Max(maxTok, e.TokensPerSec)
+		for _, pt := range measuredByMachine[e.Machine] {
+			minTok = math.Min(minTok, pt.GetTokPerSec())
+			maxTok = math.Max(maxTok, pt.GetTokPerSec())
+		}
 	}
 	if len(feasible) == 0 {
 		return nil
@@ -309,11 +346,18 @@ func buildEstimatesChart(estimates []*pb.HardwareEstimate) *estimatesChart {
 
 	plotWidth := float64(chartPlotRight - chartPlotLeft)
 	scaleLabel, frac, ticks := chartScale(minTok, maxTok, plotWidth)
-	bars := make([]estimatesChartBar, 0, len(feasible))
-	for i, e := range feasible {
+	bars := make([]estimatesChartBar, 0, len(feasible)+len(measured))
+	y := chartPlotTop
+	hasMeasured := false
+	hasSpeculative := false
+	for _, e := range feasible {
+		pts := measuredByMachine[e.Machine]
 		barW := math.Max(0.02, math.Min(1.0, frac(e.TokensPerSec))) * plotWidth
-		barY := chartPlotTop + i*chartRowHeight + chartBarOffset
+		barY := y + chartBarOffset
 		label := fmt.Sprintf("%s tok/s (%s ms)", formatCompactFloat(e.TokensPerSec), formatCompactFloat(e.MsPerToken))
+		if len(pts) > 0 {
+			label += " · predicted"
+		}
 		if e.IsCurrent {
 			label += " · current"
 		}
@@ -323,20 +367,83 @@ func buildEstimatesChart(estimates []*pb.HardwareEstimate) *estimatesChart {
 			IsGPU:     e.IsGpu,
 			IsCurrent: e.IsCurrent,
 			BarY:      barY,
+			BarHeight: chartBarHeight,
 			TextY:     barY + chartBarHeight - 5,
 			BarWidth:  barW,
 			LabelX:    float64(chartPlotLeft) + barW + 8,
 		})
+		if len(pts) == 0 {
+			y += chartRowHeight
+			continue
+		}
+		y += chartBarOffset + chartBarHeight + 4
+		for _, pt := range pts {
+			hasMeasured = true
+			if pt.GetIsSpeculative() {
+				hasSpeculative = true
+			}
+			mBarW := math.Max(0.02, math.Min(1.0, frac(pt.GetTokPerSec()))) * plotWidth
+			mBarY := y + 2
+			bars = append(bars, estimatesChartBar{
+				Machine:       "↳ " + shortMeasuredChartLabel(pt),
+				Label:         formatMeasuredChartLabel(pt),
+				IsMeasured:    true,
+				IsSpeculative: pt.GetIsSpeculative(),
+				BarY:          mBarY,
+				BarHeight:     chartMeasuredBarH,
+				TextY:         mBarY + chartMeasuredBarH - 3,
+				BarWidth:      mBarW,
+				LabelX:        float64(chartPlotLeft) + mBarW + 8,
+			})
+			y += chartMeasuredRowStep
+		}
+		y += chartMeasuredGroupGap
 	}
-	plotBottom := chartPlotTop + len(feasible)*chartRowHeight
+	plotBottom := y
 	return &estimatesChart{
-		Height:     plotBottom + chartBottomPad,
-		PlotBottom: plotBottom,
-		AxisLabelY: plotBottom + chartAxisOffset,
-		ScaleLabel: scaleLabel,
-		Bars:       bars,
-		Ticks:      ticks,
+		Height:         plotBottom + chartBottomPad,
+		PlotBottom:     plotBottom,
+		AxisLabelY:     plotBottom + chartAxisOffset,
+		ScaleLabel:     scaleLabel,
+		HasMeasured:    hasMeasured,
+		HasSpeculative: hasSpeculative,
+		Bars:           bars,
+		Ticks:          ticks,
 	}
+}
+
+func shortMeasuredChartLabel(pt *pb.MeasuredHardwarePoint) string {
+	if pt.GetSource() == "live" {
+		return "live executor"
+	}
+	if pt.GetIsSpeculative() {
+		return "speculative"
+	}
+	lower := strings.ToLower(pt.GetLabel())
+	switch {
+	case strings.Contains(lower, "optimized"):
+		return "optimized"
+	case strings.Contains(lower, "compiled") || strings.Contains(lower, "torch.compile"):
+		return "torch.compile"
+	case strings.Contains(lower, "baseline"):
+		return "baseline"
+	default:
+		if len(pt.GetLabel()) > 18 {
+			return pt.GetLabel()[:18]
+		}
+		return pt.GetLabel()
+	}
+}
+
+func formatMeasuredChartLabel(pt *pb.MeasuredHardwarePoint) string {
+	label := fmt.Sprintf("%s tok/s (%s ms)", formatCompactFloat(pt.GetTokPerSec()), formatCompactFloat(pt.GetMsPerToken()))
+	if pt.GetPercentOfPredicted() > 0 {
+		label += fmt.Sprintf(" · %.0f%% pred", pt.GetPercentOfPredicted())
+	}
+	if pt.GetPercentOfFloor() > 0 {
+		label += fmt.Sprintf(" · %.0f%% floor", pt.GetPercentOfFloor())
+	}
+	return label
 }
 
 func chartScale(minTok, maxTok, plotWidth float64) (string, func(float64) float64, []estimatesChartTick) {
