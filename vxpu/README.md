@@ -344,7 +344,7 @@ per-machine agent that mounts the disk and checks it against its index.
 
 Weights are pulled from the Hub once and kept in the cluster's weight
 store, [modelstore](../modelstore/): a content-addressed bucket
-(`gs://…/_blobs/<sha256>`) with a `Model` object per repository
+(`gs://…/_blobs/<sha256>`) with an OCI manifest per repository
 revision and a Hugging Face compatible read API. When modelstore is
 deployed (`modelstore.modelstore` resolves; or pass `vxpu up
 --modelstore URL`), the router no longer caches weights itself: on
@@ -360,8 +360,7 @@ the executor's. Without a modelstore (kind, the e2e) the router's own
 cache is used as before.
 
 ```sh
-vxpu mirror Qwen/Qwen3-8B-FP8        # import once, ahead of time (optional)
-kubectl get models                   # phase, files, bytes
+vxpu mirror Qwen/Qwen3-8B-FP8        # import once, ahead of time (optional); streams progress until complete
 ```
 
 Reference and vLLM pods load from the same store with one variable,

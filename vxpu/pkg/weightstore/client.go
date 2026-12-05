@@ -153,7 +153,7 @@ func (c *Client) OpenBlob(ctx context.Context, sha string) (io.ReadCloser, int64
 }
 
 // ImportRepo asks modelstore to import a Hub repository revision in the
-// background and returns the Model object's name.
+// background and returns the repository name in modelstore.
 func (c *Client) ImportRepo(ctx context.Context, repo, revision string) (string, error) {
 	body, err := json.Marshal(map[string]string{"repo": repo, "revision": revision})
 	if err != nil {
@@ -192,7 +192,7 @@ type ModelStatus struct {
 	Message       string `json:"message"`
 }
 
-// GetModelStatus reads a Model's status.
+// GetModelStatus reads the import status of a repository in modelstore.
 func (c *Client) GetModelStatus(ctx context.Context, name string) (ModelStatus, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+"/models/"+name, nil)
 	if err != nil {
