@@ -115,7 +115,7 @@ def resolve_aten_op(op_name: str) -> Callable[..., object]:
     if len(parts) not in (2, 3) or parts[0] != "aten":
         raise ValueError(f"unsupported operator {op_name!r}; expected aten.<op> or aten.<op>.<overload>")
     for seg in parts[1:]:
-        if not seg or seg.startswith("__") or not _OP_SEGMENT_RE.match(seg):
+        if not seg or not _OP_SEGMENT_RE.match(seg):
             raise ValueError(f"invalid operator segment {seg!r} in {op_name!r}")
     aten_ns: object = getattr(torch.ops, "aten")
     packet: object = getattr(aten_ns, parts[1], None)

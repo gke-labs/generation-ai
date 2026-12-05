@@ -794,6 +794,19 @@ without request-level retries. When `CloseSession` completes, when a worker
 restarts on a new endpoint, or when `PutTensor` or `FreeTensors` reports
 `NotFound`, the router drops the stale session mapping.
 
+In CPU-only notebooks, `vxpu.remote.enable(...)` (`vxpu/python/vxpu/remote.py`,
+re-exported from `vxpu`) opens a `TensorWorker` session on `vxpu-router` (via
+an explicit address, `VXPU_ROUTER`, or `kubectl port-forward`) and activates
+PyTorch's `TorchDispatchMode`, a thin `TorchFunctionMode`, and a `RemoteTensor`
+subclass holding remote handles, shapes, and dtypes. Factory ops targeting
+`"cuda"`, `.to("cuda")` transfers, and ATen compute ops stay on the remote
+worker until the caller materializes host bytes with `.cpu()`, `.numpy()`,
+`.tolist()`, or `.item()`. A narrowly scoped, reversible `torch.cuda` shim lets
+standard recipes call `torch.cuda.is_available()` and pass `device="cuda"` on
+GPU-less hosts and restores every attribute on `vxpu.remote.disable()`.
+Garbage-collected `RemoteTensor` handles piggyback onto `RunOp.free_handles`
+and flush in batches via `FreeTensors`.
+
 **Machine discovery and verification (#663).** The coordinator queries the
 agent (`DescribeMachine`) to learn the machine's hardware facts and the
 executor's software version (`Probe.software_version`) before assigning work. In

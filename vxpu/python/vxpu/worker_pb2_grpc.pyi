@@ -14,23 +14,32 @@
 
 """Type stubs for generated worker_pb2_grpc module."""
 
-from collections.abc import Callable
+from typing import Protocol
 import grpc
 from . import worker_pb2
 
+class _UnaryCall[Req, Resp](Protocol):
+    def __call__(self, request: Req, timeout: float | None = None) -> Resp: ...
+
 class TensorWorkerStub:
     def __init__(self, channel: grpc.Channel) -> None: ...
-    CreateSession: Callable[
-        [worker_pb2.CreateSessionRequest], worker_pb2.CreateSessionResponse
+    CreateSession: _UnaryCall[
+        worker_pb2.CreateSessionRequest, worker_pb2.CreateSessionResponse
     ]
-    CloseSession: Callable[
-        [worker_pb2.CloseSessionRequest], worker_pb2.CloseSessionResponse
+    CloseSession: _UnaryCall[
+        worker_pb2.CloseSessionRequest, worker_pb2.CloseSessionResponse
     ]
-    PutTensor: Callable[[worker_pb2.PutTensorRequest], worker_pb2.PutTensorResponse]
-    GetTensor: Callable[[worker_pb2.GetTensorRequest], worker_pb2.GetTensorResponse]
-    RunOp: Callable[[worker_pb2.RunOpRequest], worker_pb2.RunOpResponse]
-    FreeTensors: Callable[
-        [worker_pb2.FreeTensorsRequest], worker_pb2.FreeTensorsResponse
+    PutTensor: _UnaryCall[
+        worker_pb2.PutTensorRequest, worker_pb2.PutTensorResponse
+    ]
+    GetTensor: _UnaryCall[
+        worker_pb2.GetTensorRequest, worker_pb2.GetTensorResponse
+    ]
+    RunOp: _UnaryCall[
+        worker_pb2.RunOpRequest, worker_pb2.RunOpResponse
+    ]
+    FreeTensors: _UnaryCall[
+        worker_pb2.FreeTensorsRequest, worker_pb2.FreeTensorsResponse
     ]
 
 class TensorWorkerServicer:
