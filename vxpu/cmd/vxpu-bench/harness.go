@@ -93,6 +93,8 @@ type Config struct {
 	SkipSetup bool
 	// CacheDir is the persistent cache directory for venvs, HF cache, and scratch run dirs.
 	CacheDir string
+	// PackageStoreDir is the persistent modelstore directory for compiled .pt2 packages (default: <CacheDir>/packages).
+	PackageStoreDir string
 	// OutputDir is the directory where reports and service logs are written.
 	OutputDir string
 	// MgmtSiteDir is the directory where the read-only static management UI snapshot is written.
@@ -124,14 +126,20 @@ type Harness struct {
 	cfg Config
 	// repoRoot is the top-level git repository directory.
 	repoRoot string
-	// treeCommit is the current git HEAD commit hash.
+	// treeCommit is the current git HEAD commit hash used for snapshot provenance metadata.
 	treeCommit string
+	// compilerVersion is the content-addressed software version hashed from compiler input files.
+	compilerVersion string
 	// workDir is the per-run temporary directory under CacheDir.
 	workDir string
 	// blobsDir is the temporary modelstore blob directory under /tmp.
 	blobsDir string
-	// binDir holds the compiled vxpu and modelstore binaries.
+	// packageStoreDir is the persistent modelstore directory for compiled .pt2 packages.
+	packageStoreDir string
+	// binDir holds the compiled vxpu, vxpu-router, and modelstore binaries.
 	binDir string
+	// agentBin is the path to the run-local vxpu-agent binary stamped with compilerVersion.
+	agentBin string
 	// venvDir is the active Python virtual environment directory, if any.
 	venvDir string
 	// pythonBin is the path to the Python interpreter used for export, fixtures, and hf_mirror.
@@ -164,22 +172,41 @@ func NewHarness(ctx context.Context, cfg Config) (*Harness, error) {
 	if err != nil {
 		return nil, fmt.Errorf("reading git HEAD commit: %w", err)
 	}
+	compilerVersion, err := compilerSoftwareVersion(repoRoot)
+	if err != nil {
+		return nil, fmt.Errorf("computing compiler software version: %w", err)
+	}
 	if cfg.CacheDir == "" {
 		cfg.CacheDir = filepath.Join(repoRoot, ".cache", "bench")
+	}
+	if cfg.PackageStoreDir == "" {
+		cfg.PackageStoreDir = filepath.Join(cfg.CacheDir, "packages")
+	} else if !filepath.IsAbs(cfg.PackageStoreDir) {
+		abs, err := filepath.Abs(cfg.PackageStoreDir)
+		if err != nil {
+			return nil, fmt.Errorf("resolving package store directory %s: %w", cfg.PackageStoreDir, err)
+		}
+		cfg.PackageStoreDir = abs
+	}
+	if err := os.MkdirAll(cfg.PackageStoreDir, 0o755); err != nil {
+		return nil, fmt.Errorf("creating package store directory %s: %w", cfg.PackageStoreDir, err)
 	}
 	workDir, blobsDir, hfHome, err := initWorkDirs(ctx, cfg.CacheDir, cfg.OutputDir)
 	if err != nil {
 		return nil, err
 	}
 	return &Harness{
-		cfg:        cfg,
-		repoRoot:   repoRoot,
-		treeCommit: treeCommit,
-		workDir:    workDir,
-		blobsDir:   blobsDir,
-		binDir:     defaultBinDir,
-		hfHome:     hfHome,
-		hfEndpoint: os.Getenv("HF_ENDPOINT"),
+		cfg:             cfg,
+		repoRoot:        repoRoot,
+		treeCommit:      treeCommit,
+		compilerVersion: compilerVersion,
+		workDir:         workDir,
+		blobsDir:        blobsDir,
+		packageStoreDir: cfg.PackageStoreDir,
+		binDir:          defaultBinDir,
+		agentBin:        filepath.Join(workDir, "vxpu-agent"),
+		hfHome:          hfHome,
+		hfEndpoint:      os.Getenv("HF_ENDPOINT"),
 	}, nil
 }
 
@@ -382,35 +409,43 @@ func (h *Harness) resolveExistingPython(ctx context.Context) error {
 	return fmt.Errorf("no python interpreter found in PATH or virtual environment")
 }
 
-// EnsureBinaries compiles vxpu, vxpu-agent, vxpu-router, and modelstore into binDir
-// unless SkipSetup is true and all binaries already exist.
+// EnsureBinaries compiles vxpu, vxpu-router, and modelstore into binDir unless
+// SkipSetup is true and all three already exist. It always builds vxpu-agent
+// stamped with compilerVersion into a run-local path under workDir so SkipSetup
+// never reuses an agent stamped with another version or overwrites binDir/vxpu-agent.
 func (h *Harness) EnsureBinaries(ctx context.Context) error {
-	required := []string{"vxpu", "vxpu-agent", "vxpu-router", "modelstore"}
+	if h.agentBin == "" {
+		h.agentBin = filepath.Join(h.workDir, "vxpu-agent")
+	}
+	vxpuDir := filepath.Join(h.repoRoot, "vxpu")
+	env := h.cmdEnv()
+	type goBuild struct {
+		dir  string
+		args []string
+	}
+	builds := []goBuild{
+		{dir: vxpuDir, args: []string{"build", "-buildvcs=false", "-ldflags", "-X main.softwareVersion=" + h.compilerVersion, "-o", h.agentBin, "./cmd/vxpu-agent"}},
+	}
+
+	skipShared := false
 	if h.cfg.SkipSetup {
-		allPresent := true
-		for _, name := range required {
+		skipShared = true
+		for _, name := range []string{"vxpu", "vxpu-router", "modelstore"} {
 			if !isExecutable(filepath.Join(h.binDir, name)) {
-				allPresent = false
+				skipShared = false
 				break
 			}
 		}
-		if allPresent {
-			return nil
-		}
+	}
+	if !skipShared {
+		builds = append(builds,
+			goBuild{dir: vxpuDir, args: []string{"build", "-buildvcs=false", "-o", filepath.Join(h.binDir, "vxpu"), "./cmd/vxpu"}},
+			goBuild{dir: vxpuDir, args: []string{"build", "-buildvcs=false", "-o", filepath.Join(h.binDir, "vxpu-router"), "./cmd/vxpu-router"}},
+			goBuild{dir: filepath.Join(h.repoRoot, "modelstore"), args: []string{"build", "-buildvcs=false", "-o", filepath.Join(h.binDir, "modelstore"), "./cmd/modelstore"}},
+		)
 	}
 
-	klog.FromContext(ctx).Info("Building vxpu and modelstore binaries", "dir", h.binDir)
-	vxpuDir := filepath.Join(h.repoRoot, "vxpu")
-	env := h.cmdEnv()
-	builds := []struct {
-		dir  string
-		args []string
-	}{
-		{dir: vxpuDir, args: []string{"build", "-buildvcs=false", "-o", filepath.Join(h.binDir, "vxpu"), "./cmd/vxpu"}},
-		{dir: vxpuDir, args: []string{"build", "-buildvcs=false", "-ldflags", "-X main.softwareVersion=" + h.treeCommit, "-o", filepath.Join(h.binDir, "vxpu-agent"), "./cmd/vxpu-agent"}},
-		{dir: vxpuDir, args: []string{"build", "-buildvcs=false", "-o", filepath.Join(h.binDir, "vxpu-router"), "./cmd/vxpu-router"}},
-		{dir: filepath.Join(h.repoRoot, "modelstore"), args: []string{"build", "-buildvcs=false", "-o", filepath.Join(h.binDir, "modelstore"), "./cmd/modelstore"}},
-	}
+	klog.FromContext(ctx).Info("Building benchmark binaries", "binDir", h.binDir, "agentBin", h.agentBin, "skipShared", skipShared)
 	for _, b := range builds {
 		if err := runLoggedCommand(ctx, b.dir, env, "go", b.args...); err != nil {
 			return fmt.Errorf("go %s: %w", strings.Join(b.args, " "), err)
@@ -512,6 +547,12 @@ func (h *Harness) StartTinyMirror(ctx context.Context) (string, string, error) {
 
 // StartServices starts modelstore, vxpu-agent, and vxpu-router and waits for each TCP port to accept connections.
 func (h *Harness) StartServices(ctx context.Context) error {
+	seeded, err := syncPackageStore(ctx, h.packageStoreDir, h.blobsDir)
+	if err != nil {
+		return fmt.Errorf("seeding modelstore from package store %s: %w", h.packageStoreDir, err)
+	}
+	klog.FromContext(ctx).Info("Seeded modelstore from package store", "packageStoreDir", h.packageStoreDir, "tags", seeded, "compilerVersion", h.compilerVersion)
+
 	ports, err := pickFreePorts(4)
 	if err != nil {
 		return fmt.Errorf("picking service ports: %w", err)
@@ -537,7 +578,11 @@ func (h *Harness) StartServices(ctx context.Context) error {
 		"--work-root", filepath.Join(h.workDir, "agent-work"),
 		"--store", h.modelstoreURL,
 	}
-	if err := h.startService(ctx, "vxpu-agent", agentPort, filepath.Join(h.cfg.OutputDir, "agent.log"), filepath.Join(h.binDir, "vxpu-agent"), agentArgs...); err != nil {
+	agentBin := h.agentBin
+	if agentBin == "" {
+		agentBin = filepath.Join(h.binDir, "vxpu-agent")
+	}
+	if err := h.startService(ctx, "vxpu-agent", agentPort, filepath.Join(h.cfg.OutputDir, "agent.log"), agentBin, agentArgs...); err != nil {
 		return err
 	}
 
@@ -551,6 +596,17 @@ func (h *Harness) StartServices(ctx context.Context) error {
 		routerArgs = append(routerArgs, "--accelerator", "nvidia-l4")
 	}
 	return h.startService(ctx, "vxpu-router", routerPort, filepath.Join(h.cfg.OutputDir, "router.log"), filepath.Join(h.binDir, "vxpu-router"), routerArgs...)
+}
+
+// PersistPackages copies compiled package artifacts from the ephemeral modelstore
+// directory into the persistent package store, leaving Hugging Face weight blobs behind.
+func (h *Harness) PersistPackages(ctx context.Context) error {
+	synced, err := syncPackageStore(ctx, h.blobsDir, h.packageStoreDir)
+	if err != nil {
+		return fmt.Errorf("persisting compiled packages to %s: %w", h.packageStoreDir, err)
+	}
+	klog.FromContext(ctx).Info("Persisted compiled packages to package store", "packageStoreDir", h.packageStoreDir, "tags", synced, "compilerVersion", h.compilerVersion)
+	return nil
 }
 
 // ExportArtifact invokes python -m vxpu.export to write a weightless artifact into outDir.

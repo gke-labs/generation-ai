@@ -172,6 +172,7 @@ func defaultConfigFromEnv(getenv func(string) string) (Config, error) {
 		Device:          envString(getenv, "BENCH_DEVICE", "cuda"),
 		SkipSetup:       getenv("BENCH_SKIP_SETUP") == "1",
 		CacheDir:        envString(getenv, "BENCH_CACHE_DIR", ""),
+		PackageStoreDir: envString(getenv, "BENCH_PACKAGE_STORE_DIR", ""),
 		OutputDir:       envString(getenv, "BENCH_OUTPUT_DIR", "/tmp/bench-artifacts"),
 		MgmtSiteDir:     envString(getenv, "BENCH_MGMT_SITE_DIR", ""),
 		Prompt:          envString(getenv, "BENCH_PROMPT", ""),
@@ -201,6 +202,7 @@ func parseConfig(args []string, getenv func(string) string) (Config, error) {
 	flags.StringVar(&cfg.Device, "device", cfg.Device, "execution device: cuda or cpu")
 	flags.BoolVar(&cfg.SkipSetup, "skip-setup", cfg.SkipSetup, "skip Python venv setup and reuse existing binaries")
 	flags.StringVar(&cfg.CacheDir, "cache-dir", cfg.CacheDir, "cache directory for venvs, HF cache, and run scratch dirs")
+	flags.StringVar(&cfg.PackageStoreDir, "package-store-dir", cfg.PackageStoreDir, "persistent modelstore directory for compiled .pt2 packages (default: <cache-dir>/packages)")
 	flags.StringVar(&cfg.OutputDir, "output-dir", cfg.OutputDir, "output directory for reports and service logs")
 	flags.StringVar(&cfg.MgmtSiteDir, "mgmt-site-dir", cfg.MgmtSiteDir, "output directory for the read-only static management UI snapshot (default: <output-dir>/mgmt-site)")
 	flags.StringVar(&cfg.Prompt, "prompt", cfg.Prompt, fmt.Sprintf("text prompt tokenized with the model tokenizer (default for non-tiny: %q; mutually exclusive with --prompts)", defaultPrompt))
@@ -408,7 +410,7 @@ func emitPlans(ctx context.Context, h *Harness, machineKind, artDir, draftModel 
 	}
 	emit := func(label, outPath string, modeArgs ...string) error {
 		args := append([]string{"plan", "emit", "--artifact", artDir, "--out", outPath}, modeArgs...)
-		args = append(args, "--machine-kind", machineKind, "--tree-commit", h.treeCommit)
+		args = append(args, "--machine-kind", machineKind, "--tree-commit", h.compilerVersion)
 		if err := h.RunVxpu(ctx, args...); err != nil {
 			return fmt.Errorf("emitting %s plan: %w", label, err)
 		}
@@ -505,9 +507,11 @@ func buildRequiredPackages(ctx context.Context, h *Harness, machineKind, modelID
 		}
 	}
 	if specHasPkgs {
-		return buildSpeculativePackages(ctx, h, plans, artRef, modelID, draftModel, machineKind)
+		if err := buildSpeculativePackages(ctx, h, plans, artRef, modelID, draftModel, machineKind); err != nil {
+			return err
+		}
 	}
-	return nil
+	return h.PersistPackages(ctx)
 }
 
 func buildSpeculativePackages(ctx context.Context, h *Harness, plans emittedPlans, artRef, modelID, draftModel, machineKind string) error {

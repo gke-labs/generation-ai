@@ -17,21 +17,30 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/encoding/protojson"
 
 	planpb "github.com/gke-labs/generation-ai/vxpu/pkg/api/plan/v1alpha1"
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/kernelplan"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/router"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/weightstore"
 )
 
 func TestBuildReportActiveBytesAndFormatting(t *testing.T) {
@@ -939,5 +948,440 @@ func TestBenchQwen3L4Tiny(t *testing.T) {
 	estMatches, err := filepath.Glob(filepath.Join(outDir, "mgmt-site", "instances", "*", "estimates.html"))
 	if err != nil || len(estMatches) == 0 {
 		t.Errorf("expected exported instance estimates.html under mgmt-site/instances/, matches=%v err=%v", estMatches, err)
+	}
+}
+
+func TestCompilerSoftwareVersion(t *testing.T) {
+	ctx := t.Context()
+	repoDir := t.TempDir()
+	writeFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(repoDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("MkdirAll(%s): %v", rel, err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatalf("WriteFile(%s): %v", rel, err)
+		}
+	}
+	runGit := func(args ...string) string {
+		t.Helper()
+		fullArgs := append([]string{"-C", repoDir, "-c", "user.name=test", "-c", "user.email=test@example.com"}, args...)
+		out, err := exec.CommandContext(ctx, "git", fullArgs...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	writeFile("vxpu/images/executor/Dockerfile", "FROM python:3.13-slim\nRUN pip install torch==2.14.1\n")
+	writeFile("vxpu/pkg/kernelplan/package.go", "package kernelplan\n")
+	writeFile("vxpu/python/vxpu/compile_package.py", "def compile():\n    return 1\n")
+	writeFile("README.md", "initial readme\n")
+
+	runGit("init")
+	runGit("add", ".")
+	runGit("commit", "-m", "initial")
+	head1 := runGit("rev-parse", "HEAD")
+
+	v1, err := compilerSoftwareVersion(repoDir)
+	if err != nil {
+		t.Fatalf("compilerSoftwareVersion(initial): %v", err)
+	}
+	if !strings.HasPrefix(v1, "compiler-") {
+		t.Fatalf("compilerSoftwareVersion = %q, want compiler- prefix", v1)
+	}
+
+	// Unrelated commit must change git HEAD without changing compilerSoftwareVersion.
+	writeFile("README.md", "updated readme\n")
+	runGit("add", "README.md")
+	runGit("commit", "-m", "docs: update readme")
+	head2 := runGit("rev-parse", "HEAD")
+	if head2 == head1 {
+		t.Fatalf("expected unrelated commit to advance HEAD, both %q", head1)
+	}
+	vUnrelated, err := compilerSoftwareVersion(repoDir)
+	if err != nil {
+		t.Fatalf("compilerSoftwareVersion(unrelated): %v", err)
+	}
+	if vUnrelated != v1 {
+		t.Errorf("compilerSoftwareVersion changed across unrelated commit: got %q, want %q", vUnrelated, v1)
+	}
+
+	// Transient Python caches and egg-info directories must not affect the version.
+	writeFile("vxpu/python/vxpu/__pycache__/compile_package.cpython-313.pyc", "bytecode")
+	writeFile("vxpu/python/vxpu.egg-info/PKG-INFO", "Name: vxpu\n")
+	vWithCaches, err := compilerSoftwareVersion(repoDir)
+	if err != nil {
+		t.Fatalf("compilerSoftwareVersion(with caches): %v", err)
+	}
+	if vWithCaches != v1 {
+		t.Errorf("compilerSoftwareVersion changed after writing Python cache files: got %q, want %q", vWithCaches, v1)
+	}
+
+	// Changing any compiler input must invalidate the version.
+	prev := v1
+	for _, tc := range []struct {
+		rel     string
+		content string
+	}{
+		{"vxpu/python/vxpu/compile_package.py", "def compile():\n    return 2\n"},
+		{"vxpu/images/executor/Dockerfile", "FROM python:3.13-slim\nRUN pip install torch==2.15.0\n"},
+		{"vxpu/pkg/kernelplan/package.go", "package kernelplan\n// changed\n"},
+	} {
+		writeFile(tc.rel, tc.content)
+		next, err := compilerSoftwareVersion(repoDir)
+		if err != nil {
+			t.Fatalf("compilerSoftwareVersion after editing %s: %v", tc.rel, err)
+		}
+		if next == prev {
+			t.Errorf("compilerSoftwareVersion did not change after editing %s (still %q)", tc.rel, next)
+		}
+		prev = next
+	}
+
+	// Verify the live repository root produces a valid compiler version.
+	realRoot, err := gitOutput(ctx, "", "rev-parse", "--show-toplevel")
+	if err != nil {
+		t.Fatalf("gitOutput rev-parse: %v", err)
+	}
+	realVer, err := compilerSoftwareVersion(realRoot)
+	if err != nil {
+		t.Fatalf("compilerSoftwareVersion(realRoot): %v", err)
+	}
+	if !strings.HasPrefix(realVer, "compiler-") {
+		t.Errorf("real repo compilerSoftwareVersion = %q, want compiler- prefix", realVer)
+	}
+}
+
+func TestParseConfigPackageStoreDir(t *testing.T) {
+	emptyEnv := func(string) string { return "" }
+	mapEnv := func(vals map[string]string) func(string) string {
+		return func(k string) string { return vals[k] }
+	}
+
+	cfg, err := parseConfig(nil, mapEnv(map[string]string{"BENCH_PACKAGE_STORE_DIR": "/env/packages"}))
+	if err != nil {
+		t.Fatalf("parseConfig(env): %v", err)
+	}
+	if cfg.PackageStoreDir != "/env/packages" {
+		t.Errorf("PackageStoreDir = %q, want /env/packages", cfg.PackageStoreDir)
+	}
+
+	cfg, err = parseConfig([]string{"--package-store-dir", "/flag/packages"}, mapEnv(map[string]string{"BENCH_PACKAGE_STORE_DIR": "/env/packages"}))
+	if err != nil {
+		t.Fatalf("parseConfig(flag override): %v", err)
+	}
+	if cfg.PackageStoreDir != "/flag/packages" {
+		t.Errorf("PackageStoreDir = %q, want /flag/packages", cfg.PackageStoreDir)
+	}
+
+	cfg, err = parseConfig(nil, emptyEnv)
+	if err != nil {
+		t.Fatalf("parseConfig(default): %v", err)
+	}
+	if cfg.PackageStoreDir != "" {
+		t.Errorf("default PackageStoreDir = %q, want empty (resolved under CacheDir by NewHarness)", cfg.PackageStoreDir)
+	}
+}
+
+func TestPackageStorePersistsAcrossRunsAndExcludesWeights(t *testing.T) {
+	ctx := t.Context()
+	repoRoot, err := gitOutput(ctx, "", "rev-parse", "--show-toplevel")
+	if err != nil {
+		t.Fatalf("finding repo root: %v", err)
+	}
+
+	// Build modelstore once into a test-local bin dir.
+	binDir := t.TempDir()
+	msBin := filepath.Join(binDir, "modelstore")
+	buildCmd := exec.CommandContext(ctx, "go", "build", "-buildvcs=false", "-o", msBin, "./cmd/modelstore")
+	buildCmd.Dir = filepath.Join(repoRoot, "modelstore")
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("building modelstore: %v\n%s", err, string(out))
+	}
+
+	compilerVer, err := compilerSoftwareVersion(repoRoot)
+	if err != nil {
+		t.Fatalf("compilerSoftwareVersion: %v", err)
+	}
+	modelID := "org/test-bench-model"
+	machineKind := "gpu:nvidia l4"
+	plan := &planpb.PlanFile{
+		ArtifactMd5: "0123456789abcdef0123456789abcdef",
+		TreeCommit:  compilerVer,
+		Goal:        planpb.PlanGoal_PLAN_GOAL_SPEED,
+		Programs: []*planpb.Program{
+			{
+				Name:        kernelplan.ProgramNameDecode,
+				Graph:       "decode.pt2",
+				ArtifactMd5: "0123456789abcdef0123456789abcdef",
+				Knobs:       &planpb.Knobs{},
+			},
+		},
+	}
+	segments := []*planpb.Segment{
+		{
+			Name: "seg0",
+			Run:  planpb.SegmentRun_SEGMENT_RUN_PACKAGE,
+		},
+	}
+	reqPkgs, err := kernelplan.RequiredPackages(plan, segments, machineKind)
+	if err != nil || len(reqPkgs) != 1 {
+		t.Fatalf("RequiredPackages: pkgs=%v err=%v", reqPkgs, err)
+	}
+	pkg := reqPkgs[0]
+	pkgPayload := []byte("compiled-aotinductor-pt2-payload")
+	weightBytes := []byte("simulated-multi-gb-hf-safetensors-weight-shard")
+	weightSum := sha256.Sum256(weightBytes)
+	weightSHA := hex.EncodeToString(weightSum[:])
+
+	packageStoreDir := filepath.Join(t.TempDir(), "packages")
+
+	startModelstore := func(blobsDir string) (string, func()) {
+		t.Helper()
+		ports, err := pickFreePorts(1)
+		if err != nil {
+			t.Fatalf("pickFreePorts: %v", err)
+		}
+		port := ports[0]
+		h := &Harness{repoRoot: repoRoot}
+		logPath := filepath.Join(t.TempDir(), "modelstore.log")
+		if err := h.startService(ctx, "modelstore", port, logPath, msBin, "serve", "--port", strconv.Itoa(port), "--blob-store", blobsDir); err != nil {
+			t.Fatalf("startService(modelstore): %v", err)
+		}
+		return fmt.Sprintf("http://127.0.0.1:%d", port), func() {
+			h.Close(ctx, false)
+		}
+	}
+
+	// Run 1: cold package store reports missing package, compiles/pushes package,
+	// writes an unrelated artifact and raw HF weight blob, then persists only packages.
+	run1Blobs := filepath.Join(t.TempDir(), "run1-blobs")
+	if synced, err := syncPackageStore(ctx, packageStoreDir, run1Blobs); err != nil || synced != 0 {
+		t.Fatalf("run1 seed syncPackageStore: synced=%d err=%v", synced, err)
+	}
+	ms1URL, stopMS1 := startModelstore(run1Blobs)
+	store1 := weightstore.New(ms1URL)
+
+	rep1, err := kernelplan.CheckPackages(ctx, store1, modelID, plan, segments, machineKind)
+	if err != nil {
+		stopMS1()
+		t.Fatalf("run1 CheckPackages: %v", err)
+	}
+	if len(rep1.Required) != 1 || len(rep1.Present) != 0 || len(rep1.Missing) != 1 {
+		stopMS1()
+		t.Fatalf("run1 CheckPackages = required:%d present:%d missing:%d, want 1/0/1", len(rep1.Required), len(rep1.Present), len(rep1.Missing))
+	}
+
+	pkgRepo := weightstore.PackageRepository(modelID)
+	pkgDigest, err := store1.PutBlob(ctx, pkgRepo, pkgPayload)
+	if err != nil {
+		stopMS1()
+		t.Fatalf("PutBlob(package): %v", err)
+	}
+	pkgManifest := &weightstore.Manifest{
+		SchemaVersion: 2,
+		MediaType:     ociManifestMediaType,
+		ArtifactType:  "application/vnd.gke-labs.vxpu.package.v1+json",
+		Config:        weightstore.EmptyConfig,
+		Layers: []weightstore.Layer{{
+			MediaType:   weightstore.MediaTypeFile,
+			Digest:      pkgDigest,
+			Size:        int64(len(pkgPayload)),
+			Annotations: map[string]string{"org.opencontainers.image.title": pkg.Key + ".pt2"},
+		}},
+	}
+	if err := store1.PutManifest(ctx, pkgRepo, pkg.Key, pkgManifest); err != nil {
+		stopMS1()
+		t.Fatalf("PutManifest(package): %v", err)
+	}
+
+	// Also push an unrelated vxpu-artifacts entry and write a raw weight blob in blobs/.
+	artRepo := weightstore.ArtifactRepository(modelID)
+	artDigest, err := store1.PutBlob(ctx, artRepo, []byte(`{"model":"org/test-bench-model"}`))
+	if err != nil {
+		stopMS1()
+		t.Fatalf("PutBlob(artifact): %v", err)
+	}
+	if err := store1.PutManifest(ctx, artRepo, "bench", &weightstore.Manifest{
+		SchemaVersion: 2,
+		MediaType:     ociManifestMediaType,
+		ArtifactType:  artifactMediaType,
+		Config:        weightstore.EmptyConfig,
+		Layers: []weightstore.Layer{{
+			MediaType:   weightstore.MediaTypeFile,
+			Digest:      artDigest,
+			Size:        int64(len(`{"model":"org/test-bench-model"}`)),
+			Annotations: map[string]string{"org.opencontainers.image.title": "manifest.json"},
+		}},
+	}); err != nil {
+		stopMS1()
+		t.Fatalf("PutManifest(artifact): %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(run1Blobs, "blobs", weightSHA), weightBytes, 0o644); err != nil {
+		stopMS1()
+		t.Fatalf("writing simulated HF weight blob: %v", err)
+	}
+
+	synced, err := syncPackageStore(ctx, run1Blobs, packageStoreDir)
+	stopMS1()
+	if err != nil {
+		t.Fatalf("run1 persist syncPackageStore: %v", err)
+	}
+	if synced != 1 {
+		t.Fatalf("run1 persist synced = %d, want 1", synced)
+	}
+	if err := os.RemoveAll(run1Blobs); err != nil {
+		t.Fatalf("removing run1Blobs: %v", err)
+	}
+
+	// Verify weight blob and vxpu-artifacts were NOT copied into packageStoreDir.
+	if _, err := os.Stat(filepath.Join(packageStoreDir, "blobs", weightSHA)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("expected HF weight blob excluded from packageStoreDir, stat err = %v", err)
+	}
+	refEntries, err := os.ReadDir(filepath.Join(packageStoreDir, "refs"))
+	if err != nil {
+		t.Fatalf("ReadDir(packageStoreDir/refs): %v", err)
+	}
+	for _, entry := range refEntries {
+		if strings.Contains(decodeRefKey(entry.Name()), "vxpu-artifacts") {
+			t.Errorf("unexpected vxpu-artifacts ref persisted in packageStoreDir: %s", entry.Name())
+		}
+	}
+
+	// Run 2: fresh ephemeral blobs dir seeded from packageStoreDir reports required package
+	// already present without recompiling and serves the exact .pt2 payload.
+	run2Blobs := filepath.Join(t.TempDir(), "run2-blobs")
+	seeded, err := syncPackageStore(ctx, packageStoreDir, run2Blobs)
+	if err != nil {
+		t.Fatalf("run2 seed syncPackageStore: %v", err)
+	}
+	if seeded != 1 {
+		t.Fatalf("run2 seed synced = %d, want 1", seeded)
+	}
+	ms2URL, stopMS2 := startModelstore(run2Blobs)
+	defer stopMS2()
+	store2 := weightstore.New(ms2URL)
+
+	rep2, err := kernelplan.CheckPackages(ctx, store2, modelID, plan, segments, machineKind)
+	if err != nil {
+		t.Fatalf("run2 CheckPackages: %v", err)
+	}
+	if len(rep2.Required) != 1 || len(rep2.Present) != 1 || len(rep2.Missing) != 0 {
+		t.Fatalf("run2 CheckPackages = required:%d present:%d missing:%d, want 1/1/0", len(rep2.Required), len(rep2.Present), len(rep2.Missing))
+	}
+	gotPayload, err := store2.FetchFile(ctx, pkgRepo, pkg.Key, pkg.Key+".pt2")
+	if err != nil {
+		t.Fatalf("run2 FetchFile: %v", err)
+	}
+	if !bytes.Equal(gotPayload, pkgPayload) {
+		t.Errorf("run2 fetched payload = %q, want %q", string(gotPayload), string(pkgPayload))
+	}
+
+	// A changed compiler version must miss the cached package and trigger recompilation.
+	changedPlan := &planpb.PlanFile{
+		ArtifactMd5: plan.ArtifactMd5,
+		TreeCommit:  compilerVer + "-changed",
+		Goal:        plan.Goal,
+		Programs:    plan.Programs,
+	}
+	repChanged, err := kernelplan.CheckPackages(ctx, store2, modelID, changedPlan, segments, machineKind)
+	if err != nil {
+		t.Fatalf("changed CheckPackages: %v", err)
+	}
+	if len(repChanged.Present) != 0 || len(repChanged.Missing) != 1 {
+		t.Errorf("changed compiler version CheckPackages = present:%d missing:%d, want 0/1", len(repChanged.Present), len(repChanged.Missing))
+	}
+}
+
+func TestEnsureBinariesSkipSetupRebuildsAgentWithCompilerVersion(t *testing.T) {
+	ctx := t.Context()
+	repoRoot, err := gitOutput(ctx, "", "rev-parse", "--show-toplevel")
+	if err != nil {
+		t.Fatalf("finding repo root: %v", err)
+	}
+	compilerVer, err := compilerSoftwareVersion(repoRoot)
+	if err != nil {
+		t.Fatalf("compilerSoftwareVersion: %v", err)
+	}
+
+	binDir := t.TempDir()
+	workDir := t.TempDir()
+	sentinels := map[string]string{
+		"vxpu":        "#!/bin/sh\necho prebuilt-vxpu\n",
+		"vxpu-agent":  "#!/bin/sh\necho prebuilt-agent-git-head\n",
+		"vxpu-router": "#!/bin/sh\necho prebuilt-router\n",
+		"modelstore":  "#!/bin/sh\necho prebuilt-modelstore\n",
+	}
+	for name, content := range sentinels {
+		if err := os.WriteFile(filepath.Join(binDir, name), []byte(content), 0o755); err != nil {
+			t.Fatalf("writing sentinel %s: %v", name, err)
+		}
+	}
+
+	h := &Harness{
+		cfg:             Config{SkipSetup: true, OutputDir: t.TempDir()},
+		repoRoot:        repoRoot,
+		compilerVersion: compilerVer,
+		workDir:         workDir,
+		binDir:          binDir,
+	}
+	if err := h.EnsureBinaries(ctx); err != nil {
+		t.Fatalf("EnsureBinaries(SkipSetup): %v", err)
+	}
+
+	// Shared prebuilt binaries, including binDir/vxpu-agent, must remain untouched.
+	for name, want := range sentinels {
+		got, err := os.ReadFile(filepath.Join(binDir, name))
+		if err != nil {
+			t.Fatalf("reading sentinel %s: %v", name, err)
+		}
+		if string(got) != want {
+			t.Errorf("EnsureBinaries(SkipSetup) overwrote %s", name)
+		}
+	}
+
+	wantAgentBin := filepath.Join(workDir, "vxpu-agent")
+	if h.agentBin != wantAgentBin {
+		t.Fatalf("h.agentBin = %q, want %q", h.agentBin, wantAgentBin)
+	}
+	if !isExecutable(h.agentBin) {
+		t.Fatalf("expected run-local agent binary %s to be executable", h.agentBin)
+	}
+
+	// Start the built run-local agent and confirm DescribeMachine reports compilerVersion.
+	ports, err := pickFreePorts(1)
+	if err != nil {
+		t.Fatalf("pickFreePorts: %v", err)
+	}
+	agentPort := ports[0]
+	agentArgs := []string{
+		"--port", strconv.Itoa(agentPort),
+		"--host", "127.0.0.1",
+		"--mount-root", filepath.Join(workDir, "mounts"),
+		"--work-root", filepath.Join(workDir, "agent-work"),
+	}
+	if err := h.startService(ctx, "vxpu-agent", agentPort, filepath.Join(h.cfg.OutputDir, "agent.log"), h.agentBin, agentArgs...); err != nil {
+		t.Fatalf("starting built vxpu-agent: %v", err)
+	}
+	defer h.Close(ctx, false)
+
+	conn, err := grpc.NewClient(fmt.Sprintf("127.0.0.1:%d", agentPort), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("grpc.NewClient: %v", err)
+	}
+	defer func() {
+		if cerr := conn.Close(); cerr != nil {
+			t.Errorf("closing grpc conn: %v", cerr)
+		}
+	}()
+
+	resp, err := pb.NewAgentClient(conn).DescribeMachine(ctx, &pb.DescribeMachineRequest{})
+	if err != nil {
+		t.Fatalf("DescribeMachine: %v", err)
+	}
+	if got := resp.GetSoftwareVersion(); got != compilerVer {
+		t.Errorf("vxpu-agent software_version = %q, want %q", got, compilerVer)
 	}
 }
