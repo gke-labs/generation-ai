@@ -112,6 +112,8 @@ type Price struct {
 // Machine is one machine type.
 type Machine struct {
 	Name string `json:"name"`
+	// Family is the optional instance family identifier (such as "g2" or "c3d"). When empty, InstanceFamily derives it from Name.
+	Family string `json:"family,omitempty"`
 	// Aliases lists other names that Lookup accepts for this machine type.
 	Aliases  []string `json:"aliases,omitempty"`
 	CPU      CPU      `json:"cpu"`
@@ -125,6 +127,40 @@ type Machine struct {
 	// Measured maps benchmark metric names, such as kernel bandwidths or usable memory, to values recorded on this machine.
 	Measured    map[string]any `json:"measured,omitempty"`
 	Description string         `json:"description,omitempty"`
+}
+
+// InstanceFamily returns the instance family identifier for m, such as "g2",
+// "g4", "c3d", "a2", "a3", "n1", or "mac". It uses the explicit Family field
+// when set and otherwise derives the family prefix from Name.
+func (m *Machine) InstanceFamily() string {
+	if m == nil {
+		return ""
+	}
+	if fam := strings.ToLower(strings.TrimSpace(m.Family)); fam != "" {
+		return fam
+	}
+	return deriveMachineFamily(m.Name)
+}
+
+// Family returns the instance family identifier for a machine name or alias.
+// It resolves catalog entries and aliases first and falls back to deriving the
+// family prefix from name for machines outside the catalog.
+func Family(name string) string {
+	if m, ok := lookupCatalog(name); ok {
+		return m.InstanceFamily()
+	}
+	return deriveMachineFamily(name)
+}
+
+func deriveMachineFamily(name string) string {
+	trimmed := strings.ToLower(strings.TrimSpace(name))
+	if trimmed == "" {
+		return ""
+	}
+	if prefix, _, ok := strings.Cut(trimmed, "-"); ok && prefix != "" {
+		return prefix
+	}
+	return trimmed
 }
 
 // GPUMemoryBandwidthGBs returns the GPU's nominal memory bandwidth in GB/s,
@@ -204,13 +240,18 @@ func Names() []string {
 	return names
 }
 
-// Lookup finds a machine by name or alias, in any case.
-func Lookup(name string) (*Machine, error) {
+func lookupCatalog(name string) (*Machine, bool) {
 	key := strings.ToLower(strings.TrimSpace(name))
 	if alias, ok := catalog.Aliases[key]; ok {
 		key = alias
 	}
-	if m, ok := catalog.Machines[key]; ok {
+	m, ok := catalog.Machines[key]
+	return m, ok
+}
+
+// Lookup finds a machine by name or alias, in any case.
+func Lookup(name string) (*Machine, error) {
+	if m, ok := lookupCatalog(name); ok {
 		return m, nil
 	}
 	return nil, fmt.Errorf("unknown machine %q; known: %s", name, strings.Join(Names(), ", "))
