@@ -785,6 +785,11 @@ tensor handle and operator call, it also provides the virtual-memory boundary
 for multi-session GPU sharing, tiered swapping, and rematerialization (see
 [concepts/hypervisor-for-gpus.md](concepts/hypervisor-for-gpus.md), #1055).
 
+vXPU converges `TensorWorker` and compiled `Executor` graphs into one remote GPU
+virtual machine where interpreted ops and compiled `.pt2` functions share live
+device tensor handles. See [concepts/unification.md](concepts/unification.md)
+for the convergence design and incremental steps.
+
 **Machine discovery and verification (#663).** The coordinator queries the
 agent (`DescribeMachine`) to learn the machine's hardware facts and the
 executor's software version (`Probe.software_version`) before assigning work. In
