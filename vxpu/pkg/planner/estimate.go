@@ -82,6 +82,14 @@ func EstimateCatalog(a Artifact, currentMachine string, counts map[int]map[int]i
 // EstimateMachine evaluates artifact a on one catalog machine using the
 // planner's placement and decode cost model.
 func EstimateMachine(a Artifact, m *machines.Machine, counts map[int]map[int]int64, isCurrent bool) *pb.HardwareEstimate {
+	est, _ := EstimateMachineWithPlan(a, m, counts, isCurrent)
+	return est
+}
+
+// EstimateMachineWithPlan evaluates artifact a on one catalog machine and
+// returns both the HardwareEstimate summary and the underlying planner Plan
+// (placement reasons, paged layers, switches, and per-part latency prediction).
+func EstimateMachineWithPlan(a Artifact, m *machines.Machine, counts map[int]map[int]int64, isCurrent bool) (*pb.HardwareEstimate, Plan) {
 	est := &pb.HardwareEstimate{
 		Machine:     m.Name,
 		Description: m.Description,
@@ -102,7 +110,7 @@ func EstimateMachine(a Artifact, m *machines.Machine, counts map[int]map[int]int
 
 	if a.DenseBytes == 0 && len(a.Experts) == 0 {
 		est.InfeasibleReason = "artifact has no weight inventory to estimate"
-		return est
+		return est, Plan{}
 	}
 
 	var hints map[string]string
@@ -114,11 +122,11 @@ func EstimateMachine(a Artifact, m *machines.Machine, counts map[int]map[int]int
 
 	if reason := singleMachineInfeasibleReason(a, m, plan, est.IsGpu); reason != "" {
 		est.InfeasibleReason = reason
-		return est
+		return est, plan
 	}
 	if plan.Prediction.MsPerToken <= 0 {
 		est.InfeasibleReason = "decode latency could not be estimated from the artifact weights"
-		return est
+		return est, plan
 	}
 
 	est.Fits = true
@@ -130,7 +138,7 @@ func EstimateMachine(a Artifact, m *machines.Machine, counts map[int]map[int]int
 	if est.SpotUsdPerHour > 0 {
 		est.SpotUsdPerMillionTokens = usdPerMillionTokens(est.SpotUsdPerHour, est.TokensPerSec)
 	}
-	return est
+	return est, plan
 }
 
 func singleMachineInfeasibleReason(a Artifact, m *machines.Machine, plan Plan, isGPU bool) string {

@@ -243,14 +243,17 @@ var (
 
 // ManagementHandler returns a read-only HTTP handler for the router management UI.
 // It serves the Models & Active Executors home page at GET /, each model's detail
-// page (with predicted and measured benchmarks) at GET /models/{slug}, each
-// instance's EXPLAIN plan tree at GET /instances/{key}/plan, and per-instance
-// catalog hardware estimates at GET /instances/{key}/estimates. Every URL returns
-// HTML by default and protobuf JSON when requested with Accept: application/json.
+// page (with predicted and measured benchmarks) at GET /models/{slug}, per-hardware
+// execution plans at GET /models/{slug}/plans/{machine}, each instance's EXPLAIN
+// plan tree at GET /instances/{key}/plan, and per-instance catalog hardware
+// estimates at GET /instances/{key}/estimates. Every URL returns HTML by default
+// and protobuf JSON when requested with Accept: application/json.
 func (s *Server) ManagementHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", s.handleMgmtIndex)
 	mux.HandleFunc("GET /models/{slug}", s.handleMgmtModelDetail)
+	mux.HandleFunc("GET /models/{slug}/plans/{machine}", s.handleMgmtModelHardwarePlan)
+	mux.HandleFunc("GET /models/{slug}/plans/{machine}/{$}", s.handleMgmtModelHardwarePlan)
 	mux.HandleFunc("GET /instances/{key}/plan", s.handleMgmtInstancePlan)
 	mux.HandleFunc("GET /instances/{key}/estimates", s.handleMgmtInstanceEstimates)
 	return mux

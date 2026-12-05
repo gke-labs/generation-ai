@@ -284,6 +284,10 @@ func TestExportStaticSite(t *testing.T) {
 				"Predicted Benchmarks across Hardware",
 				"Measured Overlay",
 				`svg class="estimates-chart"`,
+				`<a class="chart-bar-link" href="plans/g2-standard-8/index.html">`,
+				`<a class="chart-bar-link" href="plans/a3-highgpu-8g/index.html">`,
+				`<a class="chart-bar-link" href="plans/c3d-standard-60/index.html">`,
+				`href="plans/g2-standard-8/index.html"><code>g2-standard-8</code></a>`,
 				"g2-standard-8",
 				"Optimized (--goal=speed)",
 				"200 tok/s",
@@ -298,6 +302,53 @@ func TestExportStaticSite(t *testing.T) {
 				if !strings.Contains(modelHTML, want) {
 					t.Errorf("models/org-model/index.html missing %q", want)
 				}
+			}
+
+			// Verify per-machine static plan.json and index.html across observed/measured GPU, modeled GPU, and modeled CPU profiles.
+			l4Plan := readProtoJSONFile[pb.ModelHardwarePlan](t, filepath.Join(outDir, "models", "org-model", "plans", "g2-standard-8", "plan.json"))
+			if l4Plan.GetSource() != pb.HardwarePlanSource_HARDWARE_PLAN_SOURCE_MEASURED {
+				t.Errorf("static g2-standard-8 plan source = %v, want MEASURED", l4Plan.GetSource())
+			}
+			if l4Plan.GetInstanceKey() != "inst-gpu-key-111111" {
+				t.Errorf("static g2-standard-8 plan InstanceKey = %q, want inst-gpu-key-111111", l4Plan.GetInstanceKey())
+			}
+			if len(l4Plan.GetMeasured()) == 0 {
+				t.Errorf("static g2-standard-8 plan missing measured benchmark overlays")
+			}
+			if l4Plan.GetTree() == nil || l4Plan.GetTree().GetSegments()[0].GetCallSites()[0].GetBody() != "triton_fp8" {
+				t.Errorf("static g2-standard-8 plan missing observed triton_fp8 tree")
+			}
+			l4PlanHTML := readStringFile(t, filepath.Join(outDir, "models", "org-model", "plans", "g2-standard-8", "index.html"))
+			for _, want := range []string{
+				"Read-only snapshot",
+				"Observed &amp; Measured",
+				"Compare Hardware Profiles",
+				`href="../a3-highgpu-8g/index.html"`,
+				`href="../c3d-standard-60/index.html"`,
+				`href="../../index.html"`,
+				`href="../../../../index.html"`,
+				`href="../../../../instances/inst-gpu-key-111111/plan.html"`,
+				`href="plan.json"`,
+			} {
+				if !strings.Contains(l4PlanHTML, want) {
+					t.Errorf("static g2-standard-8 plan index.html missing %q", want)
+				}
+			}
+
+			h100Plan := readProtoJSONFile[pb.ModelHardwarePlan](t, filepath.Join(outDir, "models", "org-model", "plans", "a3-highgpu-8g", "plan.json"))
+			if h100Plan.GetSource() != pb.HardwarePlanSource_HARDWARE_PLAN_SOURCE_MODELED {
+				t.Errorf("static a3-highgpu-8g plan source = %v, want MODELED", h100Plan.GetSource())
+			}
+			if h100Plan.GetTree() == nil || h100Plan.GetTree().GetSegments()[0].GetRun() != planpb.SegmentRun_SEGMENT_RUN_CAPTURED || h100Plan.GetTree().GetSegments()[0].GetCallSites()[0].GetBody() != "gpu-bf16-copy" {
+				t.Errorf("static a3-highgpu-8g plan expected captured gpu-bf16-copy, got %+v", h100Plan.GetTree())
+			}
+
+			cpuPlan := readProtoJSONFile[pb.ModelHardwarePlan](t, filepath.Join(outDir, "models", "org-model", "plans", "c3d-standard-60", "plan.json"))
+			if cpuPlan.GetSource() != pb.HardwarePlanSource_HARDWARE_PLAN_SOURCE_MODELED {
+				t.Errorf("static c3d-standard-60 plan source = %v, want MODELED", cpuPlan.GetSource())
+			}
+			if cpuPlan.GetTree() == nil || cpuPlan.GetTree().GetSegments()[0].GetRun() != planpb.SegmentRun_SEGMENT_RUN_PACKAGE || cpuPlan.GetTree().GetSegments()[0].GetCallSites()[0].GetBody() != "reference" {
+				t.Errorf("static c3d-standard-60 plan expected package reference, got %+v", cpuPlan.GetTree())
 			}
 
 			planHTML := readStringFile(t, filepath.Join(outDir, "instances", gpuDir, "plan.html"))

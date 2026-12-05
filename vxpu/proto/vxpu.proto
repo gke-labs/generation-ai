@@ -835,6 +835,67 @@ message ModelDetail {
   repeated FleetInstance instances = 13;
 }
 
+// HardwarePlanSource reports whether a per-hardware execution plan was modeled
+// from the machine catalog or backed by observed execution on that hardware.
+enum HardwarePlanSource {
+  // HardwarePlanSource is unset or unknown.
+  HARDWARE_PLAN_SOURCE_UNSPECIFIED = 0;
+  // Plan was computed by the planner for a catalog machine without a live executor or benchmark snapshot on that machine.
+  HARDWARE_PLAN_SOURCE_MODELED = 1;
+  // Plan is backed by a live executor running on this catalog machine.
+  HARDWARE_PLAN_SOURCE_OBSERVED = 2;
+  // Plan is backed by measured benchmark observations captured on this catalog machine.
+  HARDWARE_PLAN_SOURCE_MEASURED = 3;
+}
+
+// TimingPart records one component of a predicted single-token decode step latency.
+message TimingPart {
+  // Name identifies the decode step component (such as "dense", "experts local", or "crossings").
+  string name = 1;
+  // MsPerToken is the predicted latency contribution of this component in milliseconds per token.
+  double ms_per_token = 2;
+}
+
+// ModelHardwarePlan is the read-only per-hardware execution plan payload served at
+// GET /models/{slug}/plans/{machine} and exported to models/{slug}/plans/{machine}/plan.json
+// in static management UI snapshots.
+message ModelHardwarePlan {
+  // Model is the Hugging Face repository or logical model name.
+  string model = 1;
+  // Slug is the deterministic URL-safe and static-site-safe identifier for this model.
+  string slug = 2;
+  // Machine is the catalog machine type name (such as "g2-standard-8" or "c3d-standard-60").
+  string machine = 3;
+  // MachineKind is the hardware compilation target identifier for Machine (such as "gpu:nvidia l4").
+  string machine_kind = 4;
+  // Artifact is the primary compiled artifact reference, when known.
+  string artifact = 5;
+  // Source reports whether this hardware plan is modeled from the catalog or backed by observed or measured execution.
+  HardwarePlanSource source = 6;
+  // InstanceKey identifies the backing live or snapshotted executor instance on Machine, when one exists.
+  string instance_key = 7;
+  // PlanHash is the canonical hash of the execution plan computed or observed for Machine, when available.
+  string plan_hash = 8;
+  // Estimate holds the catalog machine specs, fit result, predicted decode throughput, and pricing for Machine.
+  HardwareEstimate estimate = 9;
+  // PlacementReasons lists the planner's residency, memory budget, and expert placement decisions for Machine.
+  repeated string placement_reasons = 10;
+  // TimingParts lists the predicted per-component decode latency breakdown for Machine in deterministic order.
+  repeated TimingPart timing_parts = 11;
+  // PagedLayers lists layer indices whose routed experts exceed RAM budget and would require paging on Machine.
+  repeated int32 paged_layers = 12;
+  // Measured lists measured decode observations matched to Machine for direct comparison against Estimate.
+  repeated MeasuredHardwarePoint measured = 13;
+  // Tree holds the hardware-specific EXPLAIN model tree with segments, run modes, and chosen kernel bodies.
+  plan.v1alpha1.ModelTree tree = 14;
+  // DenseBytes is the total size in bytes of weights bound or stacked into the compiled graphs, when known.
+  int64 dense_bytes = 15;
+  // ExpertBytes is the total size in bytes of external routed experts held outside the compiled graphs, when known.
+  int64 expert_bytes = 16;
+  // ActiveDecodeBytes is the estimated weight bytes read during one single-token decode step, when known.
+  int64 active_decode_bytes = 17;
+}
+
 // StaticSnapshotMetadata records provenance and optional measured benchmark
 // summaries for an exported read-only static management UI directory.
 message StaticSnapshotMetadata {
