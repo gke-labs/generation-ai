@@ -56,6 +56,7 @@ import (
 type Server struct {
 	pb.UnimplementedEngineServer
 	pb.UnimplementedExecutorServer
+	pb.UnimplementedTensorWorkerServer
 	clientset   kubernetes.Interface
 	namespace   string
 	imageName   string
@@ -131,6 +132,8 @@ type Server struct {
 	compileUnschedulable time.Duration
 	// reconciler drives model loading through reconciliation.
 	reconciler *ModelReconciler
+	// workerSessions maps each active TensorWorker session ID to its backend worker target.
+	workerSessions collections.ConcurrentHashMap[string, workerSession]
 }
 
 // errNoExecutor: no executor pod exists for the model on this router
@@ -440,6 +443,12 @@ func executorKeepAliveSeconds() int32 {
 // startRuntime asks the agent at host to start the executor runtime,
 // and returns the published endpoint (host:port) from the process table.
 func (s *Server) startRuntime(ctx context.Context, host string) (string, error) {
+	return s.startAgentProcess(ctx, host, "executor")
+}
+
+// startAgentProcess asks the agent at host to start process and returns its
+// published endpoint (host:port) from the process table.
+func (s *Server) startAgentProcess(ctx context.Context, host, process string, opts ...grpc.CallOption) (string, error) {
 	conn, err := s.agentConn(host)
 	if err != nil {
 		return "", err
@@ -447,16 +456,16 @@ func (s *Server) startRuntime(ctx context.Context, host string) (string, error) 
 	client := pb.NewAgentClient(conn)
 	keepAlive := executorKeepAliveSeconds()
 	resp, err := client.StartProcess(ctx, &pb.StartProcessRequest{
-		Id:               "executor",
-		Process:          "executor",
+		Id:               process,
+		Process:          process,
 		KeepAliveSeconds: &keepAlive,
-	})
+	}, opts...)
 	if err != nil {
 		return "", err
 	}
 	endpoint := resp.GetStatus().GetEndpoint()
 	if endpoint == "" {
-		return "", fmt.Errorf("agent at %s started serving process %q but published an empty endpoint", host, "executor")
+		return "", status.Errorf(codes.Internal, "agent at %s started serving process %q but published an empty endpoint", host, process)
 	}
 	return endpoint, nil
 }
