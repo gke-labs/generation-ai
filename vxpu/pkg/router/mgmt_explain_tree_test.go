@@ -20,6 +20,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -757,4 +758,299 @@ func TestExplainTree_LiveStaticExportAndMergePreservation(t *testing.T) {
 			t.Errorf("static merged hardware plan HTML missing %q", want)
 		}
 	}
+}
+
+func TestExplainTree_LogicalModulePathAndFP8StackedExperts(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{"model.layers.0.mlp.experts.gate_up_proj", "model.layers.0.mlp.experts"},
+		{"model.layers.0.mlp.experts.down_proj", "model.layers.0.mlp.experts"},
+		{"model.layers.0.mlp.experts.gate_up_proj_scale_inv", "model.layers.0.mlp.experts"},
+		{"model.layers.0.mlp.experts.down_proj_scale_inv", "model.layers.0.mlp.experts"},
+		{"model.layers.0.attn.wo_a.weight", "model.layers.0.attn.wo_a"},
+		{"model.layers.0.attn.wo_a.scale", "model.layers.0.attn.wo_a"},
+	}
+	for _, tc := range cases {
+		if got := logicalModulePath(tc.raw); got != tc.want {
+			t.Errorf("logicalModulePath(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+
+	// Build a fixture with DeepSeek FP8 block-scale (.scale) and dense/FP8 stacked MoE banks
+	// (.gate_up_proj, .down_proj, .gate_up_proj_scale_inv, .down_proj_scale_inv).
+	tensors := map[string]any{}
+	var gateParts, downParts, gateScaleParts, downScaleParts [][]string
+	for e := range 8 {
+		g, d := fmt.Sprintf("e%d_gu", e), fmt.Sprintf("e%d_dn", e)
+		gs, ds := fmt.Sprintf("e%d_gus", e), fmt.Sprintf("e%d_dns", e)
+		tensors[g] = map[string]any{"length": 1_000_000, "dtype": "F8_E4M3"}
+		tensors[d] = map[string]any{"length": 500_000, "dtype": "F8_E4M3"}
+		tensors[gs] = map[string]any{"length": 10_000, "dtype": "F32"}
+		tensors[ds] = map[string]any{"length": 5_000, "dtype": "F32"}
+		gateParts = append(gateParts, []string{g})
+		downParts = append(downParts, []string{d})
+		gateScaleParts = append(gateScaleParts, []string{gs})
+		downScaleParts = append(downScaleParts, []string{ds})
+	}
+	manifestBytes, err := json.Marshal(map[string]any{
+		"config":  map[string]any{"num_experts_per_tok": 2, "num_hidden_layers": 1},
+		"tensors": tensors,
+	})
+	if err != nil {
+		t.Fatalf("marshal manifest: %v", err)
+	}
+	bindingBytes, err := json.Marshal(map[string]any{
+		"bound": map[string]any{
+			"model.layers.0.attn.wo_a.weight": map[string]any{"length": 2_000_000, "dtype": "F8_E4M3"},
+			"model.layers.0.attn.wo_a.scale":  map[string]any{"length": 16_000, "dtype": "F32"},
+		},
+		"stacked": map[string]any{
+			"model.layers.0.mlp.experts.gate_up_proj":           map[string]any{"parts": gateParts, "stack": true},
+			"model.layers.0.mlp.experts.down_proj":              map[string]any{"parts": downParts, "stack": true},
+			"model.layers.0.mlp.experts.gate_up_proj_scale_inv": map[string]any{"parts": gateScaleParts, "stack": true},
+			"model.layers.0.mlp.experts.down_proj_scale_inv":    map[string]any{"parts": downScaleParts, "stack": true},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal binding: %v", err)
+	}
+
+	art, err := planner.ReadArtifact(manifestBytes, bindingBytes)
+	if err != nil {
+		t.Fatalf("ReadArtifact: %v", err)
+	}
+	_, _, activeBytes := planner.ArtifactWeightSummary(art)
+	m, err := machines.Lookup("g2-standard-8")
+	if err != nil {
+		t.Fatalf("machines.Lookup: %v", err)
+	}
+	est, pPlan := planner.EstimateMachineWithPlan(art, m, nil, false)
+
+	// When both wo_a and experts are lowered call sites, all weights & scales are claimed cleanly.
+	loweredTree := &planpb.ModelTree{
+		Model: "test/fp8-moe",
+		Segments: []*planpb.Segment{{
+			Name: "submod_0",
+			Run:  planpb.SegmentRun_SEGMENT_RUN_CAPTURED,
+			CallSites: []*planpb.CallSite{
+				{Node: "wo_a_0", Op: "vxpu::fp8_linear", Site: "model.layers.0.attn.wo_a", Body: "triton_fp8"},
+				{Node: "experts_0", Op: "vxpu::int4_moe", Site: "model.layers.0.mlp.experts", Body: "triton_moe"},
+			},
+		}},
+	}
+	explain := buildExplainTree(explainTreeInput{
+		Model:        "test/fp8-moe",
+		Machine:      "g2-standard-8",
+		Estimate:     est,
+		TimingParts:  buildTimingParts(pPlan.Prediction.Parts),
+		Tree:         loweredTree,
+		ManifestJSON: string(manifestBytes),
+		BindingJSON:  string(bindingBytes),
+		CostModel:    pPlan.CostModel,
+		HasCostModel: true,
+	})
+	assertExplainTreeRollupInvariant(t, explain, est.GetMsPerToken(), activeBytes)
+	if explain.GetDerivation() != pb.ExplainDerivation_EXPLAIN_DERIVATION_LOWERED_CALL_SITES {
+		t.Errorf("Derivation = %v, want LOWERED_CALL_SITES (all weights and scales must be claimed)", explain.GetDerivation())
+	}
+
+	// When derived purely from manifest (0 call sites), the four stacked expert entries fold into 1 op leaf.
+	manifestOnlyTree := &planpb.ModelTree{
+		Model:    "test/fp8-moe",
+		Segments: []*planpb.Segment{{Name: "submod_0", Run: planpb.SegmentRun_SEGMENT_RUN_CAPTURED}},
+	}
+	manifestExplain := buildExplainTree(explainTreeInput{
+		Model:        "test/fp8-moe",
+		Machine:      "g2-standard-8",
+		Estimate:     est,
+		TimingParts:  buildTimingParts(pPlan.Prediction.Parts),
+		Tree:         manifestOnlyTree,
+		ManifestJSON: string(manifestBytes),
+		BindingJSON:  string(bindingBytes),
+		CostModel:    pPlan.CostModel,
+		HasCostModel: true,
+	})
+	assertExplainTreeRollupInvariant(t, manifestExplain, est.GetMsPerToken(), activeBytes)
+	layer0 := manifestExplain.GetRoot().GetChildren()[0].GetChildren()[0]
+	for _, sb := range layer0.GetChildren() {
+		if sb.GetLabel() == "MLP / MoE" {
+			if len(sb.GetChildren()) != 1 || sb.GetChildren()[0].GetLabel() != "experts" {
+				t.Errorf("expected 1 collapsed experts op in MLP / MoE, got %d ops (%+v)", len(sb.GetChildren()), sb.GetChildren())
+			}
+		}
+		if sb.GetLabel() == "Self-Attention" {
+			if len(sb.GetChildren()) != 1 || sb.GetChildren()[0].GetLabel() != "wo_a" {
+				t.Errorf("expected 1 collapsed wo_a op in Self-Attention, got %d ops (%+v)", len(sb.GetChildren()), sb.GetChildren())
+			}
+		}
+	}
+}
+
+func TestExplainTree_LayerScopedFusedNormAndSinkhorn(t *testing.T) {
+	bound := map[string]any{}
+	for l := range 2 {
+		p := fmt.Sprintf("model.layers.%d", l)
+		bound[p+".input_layernorm.weight"] = map[string]any{"length": 4_096, "dtype": "BF16"}
+		bound[p+".post_attention_layernorm.weight"] = map[string]any{"length": 4_096, "dtype": "BF16"}
+		bound[p+".self_attn.q_proj.weight"] = map[string]any{"length": 1_000_000, "dtype": "BF16"}
+	}
+	manifestBytes, err := json.Marshal(map[string]any{
+		"config":  map[string]any{"num_hidden_layers": 2},
+		"tensors": map[string]any{},
+	})
+	if err != nil {
+		t.Fatalf("marshal manifest: %v", err)
+	}
+	bindingBytes, err := json.Marshal(map[string]any{"bound": bound})
+	if err != nil {
+		t.Fatalf("marshal binding: %v", err)
+	}
+
+	art, err := planner.ReadArtifact(manifestBytes, bindingBytes)
+	if err != nil {
+		t.Fatalf("ReadArtifact: %v", err)
+	}
+	_, _, activeBytes := planner.ArtifactWeightSummary(art)
+	m, err := machines.Lookup("g2-standard-8")
+	if err != nil {
+		t.Fatalf("machines.Lookup: %v", err)
+	}
+	est, pPlan := planner.EstimateMachineWithPlan(art, m, nil, false)
+
+	// Layer 0 uses module-scoped rmsnorm for input_layernorm and layer-scoped fused_add_rmsnorm for post_attention_layernorm.
+	// Layer 1 uses two layer-scoped fused_add_rmsnorm calls plus a layer-scoped hc_sinkhorn call.
+	modelTree := &planpb.ModelTree{
+		Model: "test/layer-scoped-norms",
+		Segments: []*planpb.Segment{{
+			Name: "submod_0",
+			Run:  planpb.SegmentRun_SEGMENT_RUN_CAPTURED,
+			CallSites: []*planpb.CallSite{
+				{Node: "rmsnorm_0", Op: "vxpu::rmsnorm", Site: "model.layers.0.input_layernorm", Body: "triton_norm"},
+				{Node: "q_0", Op: "vxpu::int4_linear", Site: "model.layers.0.self_attn.q_proj", Body: "triton_gemv"},
+				{Node: "fused_norm_0", Op: "vxpu::fused_add_rmsnorm", Site: "model.layers.0", Body: "gpu_triton"},
+				{Node: "fused_norm_1a", Op: "vxpu::fused_add_rmsnorm", Site: "model.layers.1", Body: "gpu_triton"},
+				{Node: "sinkhorn_1", Op: "vxpu::hc_sinkhorn", Site: "model.layers.1", Body: "gpu-triton"},
+				{Node: "q_1", Op: "vxpu::int4_linear", Site: "model.layers.1.self_attn.q_proj", Body: "triton_gemv"},
+				{Node: "fused_norm_1b", Op: "vxpu::fused_add_rmsnorm", Site: "model.layers.1", Body: "gpu_triton"},
+			},
+		}},
+	}
+
+	explain := buildExplainTree(explainTreeInput{
+		Model:        "test/layer-scoped-norms",
+		Machine:      "g2-standard-8",
+		Estimate:     est,
+		TimingParts:  buildTimingParts(pPlan.Prediction.Parts),
+		Tree:         modelTree,
+		ManifestJSON: string(manifestBytes),
+		BindingJSON:  string(bindingBytes),
+		CostModel:    pPlan.CostModel,
+		HasCostModel: true,
+	})
+	assertExplainTreeRollupInvariant(t, explain, est.GetMsPerToken(), activeBytes)
+	if explain.GetDerivation() != pb.ExplainDerivation_EXPLAIN_DERIVATION_LOWERED_CALL_SITES {
+		t.Errorf("Derivation = %v, want LOWERED_CALL_SITES (all layer norm weights must be claimed)", explain.GetDerivation())
+	}
+
+	seg := explain.GetRoot().GetChildren()[0]
+	for _, layer := range seg.GetChildren() {
+		for _, sb := range layer.GetChildren() {
+			if sb.GetLabel() == "Other" {
+				t.Errorf("layer %q has unexpected Other sub-block: %+v", layer.GetLabel(), sb.GetChildren())
+			}
+			if sb.GetLabel() == "Norm / Residual" {
+				for _, op := range sb.GetChildren() {
+					if op.GetOp() == "vxpu::fused_add_rmsnorm" && op.GetActiveBytes() != 4_096 {
+						t.Errorf("layer %q fused_add_rmsnorm (%s) ActiveBytes = %d, want 4096", layer.GetLabel(), op.GetDetail(), op.GetActiveBytes())
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestExplainTree_StaticMergePreservesManifestExplainTree(t *testing.T) {
+	manifestJSON, bindingJSON, gemmaTree := buildGemma4Fixture(t)
+	gemmaPlan := &planpb.PlanFile{
+		Goal:     planpb.PlanGoal_PLAN_GOAL_SPEED,
+		PlanHash: "gemma4-observed-h100-hash",
+		Programs: []*planpb.Program{{
+			Name:     "decode",
+			Segments: gemmaTree.GetSegments(),
+		}},
+	}
+
+	// Snapshot A: L4 export containing manifest-derived ExplainTrees for every catalog machine (including a3-highgpu-8g).
+	siteL4 := filepath.Join(t.TempDir(), "site-l4")
+	sL4, _ := newTestMgmtServer(t)
+	l4, err := machines.Lookup("g2-standard-8")
+	if err != nil {
+		t.Fatalf("machines.Lookup(g2-standard-8): %v", err)
+	}
+	sL4.executors["10.0.0.1:8080"] = executorInfo{Endpoint: "10.0.0.1:8080", Probe: machines.ProbeOf(l4), Machine: l4}
+	sL4.registeredModels["google/gemma-4-E4B-it"] = modelRef{Model: "google/gemma-4-E4B-it", Commit: "11112222", Artifact: "vxpu-gemma4:bench"}
+	sL4.keyModel["inst-gemma-l4"] = sL4.registeredModels["google/gemma-4-E4B-it"]
+	sL4.reconciler.instances.Store("inst-gemma-l4", &instanceState{
+		desired: &InstanceDesired{
+			Key: "inst-gemma-l4", Model: "google/gemma-4-E4B-it", Generation: 1,
+			Request: &pb.LoadModelRequest{ManifestJson: manifestJSON, BindingJson: bindingJSON},
+		},
+		status:   InstanceStatus{Phase: InstancePhasePassed, ObservedGeneration: 1, PlanHash: "gemma4-l4-hash"},
+		endpoint: "10.0.0.1:8080",
+		plan:     gemmaPlan,
+	})
+	if err := sL4.ExportStaticSite(siteL4, &pb.StaticSnapshotMetadata{
+		CapturedAtRfc3339: "2026-12-05T11:00:00Z", Source: "vxpu-bench", Hardware: "gpu:nvidia l4",
+	}); err != nil {
+		t.Fatalf("ExportStaticSite(L4): %v", err)
+	}
+
+	// Snapshot B: Legacy H100 snapshot with an observed Gemma 4 instance (0 call sites) and no models/*/plans directory.
+	siteLegacyH100 := filepath.Join(t.TempDir(), "site-h100-legacy")
+	sH100, _ := newTestMgmtServer(t)
+	h100, err := machines.Lookup("a3-highgpu-8g")
+	if err != nil {
+		t.Fatalf("machines.Lookup(a3-highgpu-8g): %v", err)
+	}
+	sH100.executors["10.0.0.2:8080"] = executorInfo{Endpoint: "10.0.0.2:8080", Probe: machines.ProbeOf(h100), Machine: h100}
+	sH100.registeredModels["google/gemma-4-E4B-it"] = modelRef{Model: "google/gemma-4-E4B-it", Commit: "11112222", Artifact: "vxpu-gemma4:bench"}
+	sH100.keyModel["inst-gemma-h100"] = sH100.registeredModels["google/gemma-4-E4B-it"]
+	sH100.reconciler.instances.Store("inst-gemma-h100", &instanceState{
+		desired: &InstanceDesired{
+			Key: "inst-gemma-h100", Model: "google/gemma-4-E4B-it", Generation: 1,
+			Request: &pb.LoadModelRequest{ManifestJson: manifestJSON, BindingJson: bindingJSON},
+		},
+		status:   InstanceStatus{Phase: InstancePhasePassed, ObservedGeneration: 1, PlanHash: gemmaPlan.PlanHash},
+		endpoint: "10.0.0.2:8080",
+		plan:     gemmaPlan,
+	})
+	if err := sH100.ExportStaticSite(siteLegacyH100, &pb.StaticSnapshotMetadata{
+		CapturedAtRfc3339: "2026-12-05T12:00:00Z", Source: "vxpu-bench", Hardware: "gpu:nvidia h100 80gb",
+	}); err != nil {
+		t.Fatalf("ExportStaticSite(H100): %v", err)
+	}
+	slug := ModelSlug("google/gemma-4-E4B-it")
+	if err := os.RemoveAll(filepath.Join(siteLegacyH100, "models", slug, "plans")); err != nil {
+		t.Fatalf("RemoveAll legacy plans dir: %v", err)
+	}
+
+	mergedDir := filepath.Join(t.TempDir(), "merged")
+	if err := MergeStaticSiteDirs(mergedDir, siteL4, siteLegacyH100); err != nil {
+		t.Fatalf("MergeStaticSiteDirs: %v", err)
+	}
+
+	h100Plan := readProtoJSONFile[pb.ModelHardwarePlan](t, filepath.Join(mergedDir, "models", slug, "plans", "a3-highgpu-8g", "plan.json"))
+	if h100Plan.GetInstanceKey() != "inst-gemma-h100" {
+		t.Fatalf("merged H100 InstanceKey = %q, want inst-gemma-h100", h100Plan.GetInstanceKey())
+	}
+	et := h100Plan.GetExplainTree()
+	if et == nil || et.GetLayerCount() != 15 || et.GetCollapsedGroupCount() != 6 {
+		t.Fatalf("expected manifest-derived Gemma 4 ExplainTree to be preserved across legacy merge, got %+v", et)
+	}
+	if et.GetDerivation() != pb.ExplainDerivation_EXPLAIN_DERIVATION_MANIFEST_WEIGHTS {
+		t.Errorf("Derivation = %v, want MANIFEST_WEIGHTS", et.GetDerivation())
+	}
+	assertExplainTreeRollupInvariant(t, et, h100Plan.GetEstimate().GetMsPerToken(), h100Plan.GetActiveDecodeBytes())
 }

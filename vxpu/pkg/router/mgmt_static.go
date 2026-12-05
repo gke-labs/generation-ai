@@ -488,13 +488,11 @@ func reconcileStaticHardwarePlan(
 			}
 			if instancePlans[hwPlan.InstanceKey] != nil {
 				hwPlan.Tree = proto.Clone(instancePlans[hwPlan.InstanceKey]).(*planpb.ModelTree)
-				hwPlan.ExplainTree = nil
 			}
 		}
 	}
 	if hwPlan.Tree == nil && hwPlan.InstanceKey != "" && instancePlans[hwPlan.InstanceKey] != nil {
 		hwPlan.Tree = proto.Clone(instancePlans[hwPlan.InstanceKey]).(*planpb.ModelTree)
-		hwPlan.ExplainTree = nil
 	}
 	if hwPlan.ExplainTree == nil && hwPlan.GetEstimate().GetFits() && hwPlan.GetTree() != nil {
 		hwPlan.ExplainTree = buildExplainTree(explainTreeInput{
