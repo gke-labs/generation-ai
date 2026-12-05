@@ -33,6 +33,7 @@ import (
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
@@ -340,6 +341,54 @@ func TestGetOrStartPod_FailsWithoutExecutorImage(t *testing.T) {
 	_, err := s.getOrStartPod(t.Context(), "model", &want)
 	if err == nil || !strings.Contains(err.Error(), "no executor image configured") {
 		t.Errorf("expected error about missing executor image, got %v", err)
+	}
+}
+
+func TestGetOrStartPod_AcceleratorPodFitsStandardBootDisk(t *testing.T) {
+	// A standard 100 GB GKE boot disk exposes roughly 43 GiB of allocatable
+	// ephemeral storage. Eight single-GPU executor pods must fit within that
+	// budget while still mounting a larger work volume for compile scratch.
+	clientset := fake.NewSimpleClientset()
+	clientset.PrependReactor("create", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		pod := action.(k8stesting.CreateAction).GetObject().(*corev1.Pod)
+		pod.Status = corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.0.0.5"}
+		return false, nil, nil
+	})
+	s := NewServer(clientset, "ns", "img", "nvidia-l4")
+	t.Cleanup(func() { _ = s.Close() })
+	want := PlanPlacement("nvidia-l4", 16_000_000_000)
+
+	if _, err := s.getOrStartPod(t.Context(), "gemma", &want); err != nil {
+		t.Fatalf("getOrStartPod: %v", err)
+	}
+	pod, err := clientset.CoreV1().Pods("ns").Get(t.Context(), "vxpu-executor-gemma", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("getting created pod: %v", err)
+	}
+
+	req, ok := pod.Spec.Containers[0].Resources.Requests[corev1.ResourceEphemeralStorage]
+	if !ok || req.Sign() <= 0 {
+		t.Fatalf("executor pod missing positive ephemeral-storage request")
+	}
+	const gpusPerNode = 8
+	nodeAllocatable := resource.MustParse("43Gi")
+	if req.Value()*gpusPerNode > nodeAllocatable.Value() {
+		t.Errorf("%d executor pods request %d bytes of ephemeral storage, exceeding %s allocatable on a 100 GB boot disk",
+			gpusPerNode, req.Value()*gpusPerNode, nodeAllocatable.String())
+	}
+
+	var workEmptyDir *corev1.EmptyDirVolumeSource
+	for _, v := range pod.Spec.Volumes {
+		if v.Name == "work" {
+			workEmptyDir = v.EmptyDir
+		}
+	}
+	if workEmptyDir == nil || workEmptyDir.SizeLimit == nil {
+		t.Fatalf("executor pod missing work emptyDir sizeLimit")
+	}
+	if workEmptyDir.SizeLimit.Cmp(req) <= 0 {
+		t.Errorf("work emptyDir sizeLimit %s must exceed ephemeral-storage request %s",
+			workEmptyDir.SizeLimit.String(), req.String())
 	}
 }
 
