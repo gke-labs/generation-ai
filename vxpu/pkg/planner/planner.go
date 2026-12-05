@@ -261,6 +261,8 @@ type Plan struct {
 	Paged      []int      `json:"paged_layers,omitempty"`
 	Reasons    []string   `json:"reasons"`
 	Prediction Prediction `json:"prediction"`
+	// CostModel holds the resolved per-layer hardware cost parameters backing Prediction.
+	CostModel StepCostModel `json:"-"`
 }
 
 // Executor is another executor the coordinator may give experts to.
@@ -281,7 +283,7 @@ func Choose(a Artifact, probe *pb.Probe, others []Executor, counts map[int]map[i
 		p.Reasons = append(p.Reasons, "experts: the model has no routed experts held outside its graphs")
 		sent := Plan{Switches: maps.Clone(p.Switches)}
 		maps.Copy(sent.Switches, hints)
-		p.Prediction = Predict(a, sent, probe, nil, counts)
+		p.Prediction, p.CostModel = PredictWithCostModel(a, sent, probe, nil, counts)
 		return p
 	}
 	local := spread(&p, a, probe, others)
@@ -300,7 +302,7 @@ func Choose(a Artifact, probe *pb.Probe, others []Executor, counts map[int]map[i
 	// switches (hints) win over the planner's, as the router applies them
 	sent := Plan{Switches: maps.Clone(p.Switches), ExpertExecutors: p.ExpertExecutors}
 	maps.Copy(sent.Switches, hints)
-	p.Prediction = Predict(a, sent, probe, machinesOf, counts)
+	p.Prediction, p.CostModel = PredictWithCostModel(a, sent, probe, machinesOf, counts)
 	return p
 }
 
