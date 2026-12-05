@@ -599,6 +599,18 @@ message FleetModel {
   string commit = 2;
   // Artifact is the compiled artifact reference (repository:tag) when loaded by name.
   string artifact = 3;
+  // Slug is the deterministic, URL-safe and static-site-safe identifier for this model's detail page.
+  string slug = 4;
+  // DenseBytes is the total size in bytes of weights bound or stacked into the compiled graphs, when known.
+  int64 dense_bytes = 5;
+  // ExpertBytes is the total size in bytes of external routed experts held outside the compiled graphs, when known.
+  int64 expert_bytes = 6;
+  // ActiveDecodeBytes is the estimated weight bytes read during one single-token decode step, when known.
+  int64 active_decode_bytes = 7;
+  // ActiveExecutorCount is the number of active executor instances tracked for this model.
+  int32 active_executor_count = 8;
+  // BestMeasuredTokPerSec is the highest measured single-stream decode throughput in tokens per second from live traffic on this model, or 0 when unmeasured.
+  double best_measured_tok_per_sec = 9;
 }
 
 // FleetInstance describes one physical model instance tracked by the router.
@@ -629,6 +641,18 @@ message FleetInstance {
   string next_attempt_rfc3339 = 12;
   // HasEstimates reports whether the router holds artifact weight metadata to estimate performance across catalog hardware.
   bool has_estimates = 13;
+  // ModelSlug is the deterministic URL-safe slug of the model served by this instance, when model is known.
+  string model_slug = 14;
+  // Machine is the matched catalog machine type name (such as "g2-standard-8"), when known.
+  string machine = 15;
+  // Accelerator summarizes the GPU count and card model (such as "1x NVIDIA L4"), when known.
+  string accelerator = 16;
+  // MeasuredTokPerSec is the observed single-stream decode throughput in tokens per second from live traffic on this executor, or 0 when unmeasured.
+  double measured_tok_per_sec = 17;
+  // MeasuredMsPerToken is the observed single-stream decode latency in milliseconds per token from live traffic on this executor, or 0 when unmeasured.
+  double measured_ms_per_token = 18;
+  // RequestsServed is the number of completed inference requests observed by the router on this executor.
+  int64 requests_served = 19;
 }
 
 // RouterStatus is the read-only snapshot of the router's models and physical instances
@@ -752,6 +776,63 @@ message BenchmarkSummary {
   bool tokens_match = 7;
   // Modes lists the measured results for each benchmark mode in execution order.
   repeated BenchmarkModeResult modes = 8;
+  // Machine is the catalog machine type name (such as "g2-standard-8") where this benchmark ran, when known.
+  string machine = 9;
+}
+
+// MeasuredHardwarePoint records one measured decode observation matched to a
+// catalog hardware profile for side-by-side comparison against the planner's
+// prediction.
+message MeasuredHardwarePoint {
+  // Label identifies the measured execution mode or live executor source (such as "Optimized (--goal=speed)" or "Live executor").
+  string label = 1;
+  // Source identifies whether this observation came from a benchmark suite ("benchmark") or live router traffic ("live").
+  string source = 2;
+  // Machine is the matched catalog machine type name (such as "g2-standard-8").
+  string machine = 3;
+  // MachineKind is the executor hardware identifier reported when measured (such as "gpu:nvidia l4").
+  string machine_kind = 4;
+  // TokPerSec is the measured single-stream decode throughput in tokens per second.
+  double tok_per_sec = 5;
+  // MsPerToken is the measured single-stream decode latency in milliseconds per token.
+  double ms_per_token = 6;
+  // PercentOfPredicted is the measured throughput as a percentage of the matching catalog machine's predicted throughput, or 0 when unpredicted.
+  double percent_of_predicted = 7;
+  // PercentOfFloor is the measured throughput as a percentage of the theoretical HBM bandwidth floor, or 0 when unavailable.
+  double percent_of_floor = 8;
+  // IsSpeculative reports whether this measurement used speculative decoding.
+  bool is_speculative = 9;
+}
+
+// ModelDetail is the read-only model-centric payload served at GET /models/{slug}
+// and exported to models/{slug}/model.json in static management UI snapshots.
+message ModelDetail {
+  // Model is the Hugging Face repository or logical model name.
+  string model = 1;
+  // Slug is the deterministic URL-safe and static-site-safe identifier for this model.
+  string slug = 2;
+  // Commit is the resolved repository commit when known.
+  string commit = 3;
+  // Artifact is the primary compiled artifact reference when known.
+  string artifact = 4;
+  // DenseBytes is the total size in bytes of weights bound or stacked into the compiled graphs, when known.
+  int64 dense_bytes = 5;
+  // ExpertBytes is the total size in bytes of external routed experts held outside the compiled graphs, when known.
+  int64 expert_bytes = 6;
+  // ActiveDecodeBytes is the estimated weight bytes read during one single-token decode step, when known.
+  int64 active_decode_bytes = 7;
+  // CurrentMachine is the catalog machine name of an active executor for this model, when matched.
+  string current_machine = 8;
+  // CurrentMachineKind is the hardware identifier of an active executor for this model, when known.
+  string current_machine_kind = 9;
+  // Estimates lists the planner's predicted performance across catalog GPU and CPU machines.
+  repeated HardwareEstimate estimates = 10;
+  // Benchmarks lists measured benchmark summaries captured for this model.
+  repeated BenchmarkSummary benchmarks = 11;
+  // Measured lists measured decode observations matched to catalog machines for direct comparison against estimates.
+  repeated MeasuredHardwarePoint measured = 12;
+  // Instances lists all active or recorded executor instances serving this model.
+  repeated FleetInstance instances = 13;
 }
 
 // StaticSnapshotMetadata records provenance and optional measured benchmark
