@@ -370,8 +370,15 @@ function init(rec) {
     const finishedSpan = runnable[finishedIdx];
     if (finishedSpan && finishedSpan.inputIdx === null) {
       const el = cells[finishedSpan.cellIndex];
-      if (el) el.classList.remove('running');
+      if (el) {
+        el.classList.remove('running');
+        if (counts[finishedSpan.cellIndex] == null) {
+          const prompt = el.querySelector('.prompt');
+          if (prompt) prompt.textContent = '[ ]:';
+        }
+      }
     }
+    clock = pos > 0 ? eff[pos - 1] : 0;
     stopPlayback();
     const nextIdx = finishedIdx + 1 < runnable.length ? finishedIdx + 1 : runnable.length;
     selectSpan(nextIdx, false);
@@ -384,11 +391,14 @@ function init(rec) {
     while (pos < limit && eff[pos] <= clock) {
       apply(events[pos++], shouldScroll);
     }
-    updateTimeUI();
     if (stopPos !== null && pos >= stopPos) {
       finishCellStep(activeSpanIdx);
       return;
     }
+    if (stopPos === null && pos >= events.length) {
+      clock = total();
+    }
+    updateTimeUI();
     if (stopPos === null) {
       syncSelectionFromPos();
       if (pos >= events.length && playing) {
@@ -541,14 +551,18 @@ function init(rec) {
     if (playing && !wasContinuous) {
       stopPlayback();
     }
-    const targetTime = total() * parseFloat(seek.value) / 1000;
-    reset();
-    pos = 0;
-    clock = targetTime;
-    while (pos < events.length && eff[pos] <= clock) {
-      apply(events[pos++], false);
+    if (parseFloat(seek.value) === 0) {
+      seekToEventIndex(0);
+    } else {
+      const targetTime = total() * parseFloat(seek.value) / 1000;
+      reset();
+      pos = 0;
+      clock = targetTime;
+      while (pos < events.length && eff[pos] <= clock) {
+        apply(events[pos++], false);
+      }
+      updateTimeUI();
     }
-    updateTimeUI();
     syncSelectionFromPos();
     updateControls();
     if (wasPlaying && wasContinuous && pos >= events.length) {
@@ -558,23 +572,9 @@ function init(rec) {
   };
 
   gapEl.onchange = () => {
-    const totBefore = total();
-    const frac = totBefore ? clock / totBefore : 0;
     buildTimeline();
-    if (playing && stopPos !== null) {
-      clock = pos > 0 ? eff[pos - 1] : 0;
-      updateTimeUI();
-      return;
-    }
-    const targetTime = total() * frac;
-    reset();
-    pos = 0;
-    clock = targetTime;
-    while (pos < events.length && eff[pos] <= clock) {
-      apply(events[pos++], false);
-    }
+    clock = pos > 0 ? eff[pos - 1] : 0;
     updateTimeUI();
-    syncSelectionFromPos();
     updateControls();
   };
 

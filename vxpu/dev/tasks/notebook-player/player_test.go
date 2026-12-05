@@ -449,6 +449,15 @@ assert.strictEqual(resetBtn.disabled, true, 'reset button disabled at start');
 assert.strictEqual(nextBtn.disabled, false, 'next button enabled at start');
 assert.strictEqual(cellProgress.textContent, 'Cell 0 / 3');
 
+// Changing gap while paused at pos === 0 must not apply t=0 events.
+gapEl.value = '5';
+gapEl.onchange();
+assert.strictEqual(c1.classList.contains('running'), false, 'changing gap at start must not start cell 1');
+assert.strictEqual(c1.querySelector('.prompt').textContent, '[ ]:');
+assert.strictEqual(cellProgress.textContent, 'Cell 0 / 3');
+gapEl.value = '2';
+gapEl.onchange();
+
 // 2. Shift+Enter runs cell 1, shows [*] immediately, streams output, pauses cleanly without bleeding into cell 2.
 assert.strictEqual(dispatchKey('Enter', 'Enter', true), true, 'Shift+Enter should be handled');
 assert.strictEqual(c1.classList.contains('running'), true, 'cell 1 should be running immediately');
@@ -464,6 +473,22 @@ assert.strictEqual(c2.querySelector('.prompt').textContent, '[ ]:', 'cell 2 must
 assert.strictEqual(c2.classList.contains('selected'), true, 'selection should advance to cell 2');
 assert.strictEqual(cellProgress.textContent, 'Cell 1 / 3');
 assert.strictEqual(prevBtn.disabled, false);
+
+// Changing gap while paused between cells must keep cell 1 finished and not jump into cell 2.
+gapEl.value = '5';
+gapEl.onchange();
+assert.strictEqual(c1.querySelector('.prompt').textContent, '[1]:');
+assert.strictEqual(c2.querySelector('.prompt').textContent, '[ ]:');
+assert.strictEqual(c2.querySelector('.outputs').textContent, '');
+assert.strictEqual(c2.classList.contains('selected'), true);
+assert.strictEqual(cellProgress.textContent, 'Cell 1 / 3');
+gapEl.value = '0.5';
+gapEl.onchange();
+assert.strictEqual(c1.querySelector('.prompt').textContent, '[1]:');
+assert.strictEqual(c2.querySelector('.prompt').textContent, '[ ]:');
+assert.strictEqual(cellProgress.textContent, 'Cell 1 / 3');
+gapEl.value = '2';
+gapEl.onchange();
 
 // 3. Run cell 2 via Next button: verify 60s gap is capped at 2s and updates display_id in cell 1.
 nextBtn.click();
@@ -564,17 +589,70 @@ assert.strictEqual(showAllBtn.disabled, true);
 resetBtn.click();
 assert.strictEqual(dispatchKey(' ', 'Space', false), true, 'Space toggles continuous play');
 assert.strictEqual(playBtn.textContent, 'Pause');
-stepFrames(6000, 200);
+// Overshoot total duration in a large frame step at 4x speed.
+speedEl.value = '4';
+stepFrames(5000, 2500);
 assert.strictEqual(rafQueue.size, 0, 'continuous playback stops at end');
 assert.strictEqual(playBtn.textContent, 'Replay');
+assert.strictEqual(seekEl.value, '1000', 'seek slider must clamp to 1000 after overshot continuous frame');
 assert.strictEqual(c3.querySelector('.outputs').textContent, 'done\n');
 assert.strictEqual(cellProgress.textContent, 'Cell 3 / 3');
+speedEl.value = '1';
 
-// Scrubbing to 0 resets outputs and re-selects cell 1.
+// Scrubbing to 0 resets outputs, clears running state, and restores [ ]: prompt.
 seekEl.value = '0';
 seekEl.oninput();
 assert.strictEqual(c1.querySelector('.outputs').textContent, '');
+assert.strictEqual(c1.querySelector('.prompt').textContent, '[ ]:', 'scrubbing to 0 must restore [ ]: prompt');
+assert.strictEqual(c1.classList.contains('running'), false, 'scrubbing to 0 must not leave cell 1 running');
 assert.strictEqual(c1.classList.contains('selected'), true);
+assert.strictEqual(cellProgress.textContent, 'Cell 0 / 3');
+
+// 10. Finishing a cell with a large overshot frame clamps clock cleanly so Play does not skip ahead.
+speedEl.value = '16';
+nextBtn.click();
+stepFrames(2000, 1000);
+assert.strictEqual(rafQueue.size, 0, 'cell 1 finishes and pauses on overshot frame');
+assert.strictEqual(c1.querySelector('.prompt').textContent, '[1]:');
+assert.strictEqual(c2.querySelector('.outputs').textContent, '');
+// Clicking Play immediately after cell 1 must resume from end of cell 1, not snap into cell 2 outputs.
+speedEl.value = '1';
+playBtn.click();
+stepFrames(1000, 500);
+assert.strictEqual(c2.querySelector('.outputs').textContent, '', 'Play after cell 1 must respect capped 2s gap');
+playBtn.click(); // pause
+
+// Overshooting the final cell must clamp seek slider to 1000.
+speedEl.value = '16';
+c3.querySelector('.cell-run').click();
+stepFrames(2000, 1000);
+assert.strictEqual(rafQueue.size, 0);
+assert.strictEqual(seekEl.value, '1000', 'overshooting last cell must clamp seek value to 1000');
+speedEl.value = '1';
+
+// 11. Code cell without execute_input resets [*] back to [ ]: when step completes.
+sandbox.init({
+  format: 'vxpu-notebook-recording/v1',
+  notebook: 'no-input-event.ipynb',
+  recorded: '2026-12-05T12:00:00+00:00',
+  duration: 1.0,
+  errors: 0,
+  aborted: null,
+  cells: [{ type: 'code', source: 'x = 1', html: 'x = 1' }],
+  events: [
+    { type: 'stream', name: 'stdout', text: 'hi\n', t: 0.5, cell: 0 },
+    { type: 'status', state: 'idle', t: 1.0, cell: 0 },
+  ],
+});
+const noInputCell = main.children[0];
+nextBtn.click();
+assert.strictEqual(noInputCell.classList.contains('running'), true);
+assert.strictEqual(noInputCell.querySelector('.prompt').textContent, '[*]:');
+stepFrames(2000, 500);
+assert.strictEqual(rafQueue.size, 0);
+assert.strictEqual(noInputCell.classList.contains('running'), false);
+assert.strictEqual(noInputCell.querySelector('.prompt').textContent, '[ ]:');
+assert.strictEqual(noInputCell.querySelector('.outputs').textContent, 'hi\n');
 
 console.log('ALL_PLAYER_BEHAVIOR_TESTS_PASSED');
 `
