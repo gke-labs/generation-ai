@@ -273,60 +273,53 @@ func Build(opts BuildOptions) error {
 	return nil
 }
 
+type discoveredDoc struct {
+	// srcRel is the slash-separated path relative to DocsDir.
+	srcRel string
+	// diskPath is the full filesystem path to the markdown file.
+	diskPath string
+	// outRel is the slash-separated output path relative to OutDir.
+	outRel string
+	// category is the section label ("Concept" or "Architecture").
+	category string
+	// badgeClass is the CSS badge class for category.
+	badgeClass string
+}
+
 func buildDocs(outDir, docsDir, repoURL, docsRepoBase string) ([]docEntry, map[string]string, error) {
-	type discoveredDoc struct {
-		// srcRel is the slash-separated path relative to docsDir.
-		srcRel string
-		// diskPath is the full filesystem path to the markdown file.
-		diskPath string
-		// outRel is the slash-separated output path relative to outDir.
-		outRel string
-		// category is the section label ("Concept" or "Architecture").
-		category string
-		// badgeClass is the CSS badge class for category.
-		badgeClass string
+	discovered, err := discoverDocs(docsDir)
+	if err != nil {
+		return nil, nil, err
 	}
 
-	var discovered []discoveredDoc
-	if strings.TrimSpace(docsDir) != "" {
-		conceptsDir := filepath.Join(docsDir, "concepts")
-		if entries, err := os.ReadDir(conceptsDir); err == nil {
-			for _, e := range entries {
-				if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".md") {
-					continue
-				}
-				slug := docSlug(e.Name())
-				discovered = append(discovered, discoveredDoc{
-					srcRel:     path.Join("concepts", e.Name()),
-					diskPath:   filepath.Join(conceptsDir, e.Name()),
-					outRel:     path.Join(docsDirName, "concepts", slug, indexFileName),
-					category:   "Concept",
-					badgeClass: "badge-purple",
-				})
-			}
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return nil, nil, fmt.Errorf("reading concepts directory %s: %w", conceptsDir, err)
-		}
-
-		entries, err := os.ReadDir(docsDir)
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return nil, nil, fmt.Errorf("reading docs directory %s: %w", docsDir, err)
-		}
-		for _, e := range entries {
-			if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".md") {
-				continue
-			}
-			slug := docSlug(e.Name())
-			discovered = append(discovered, discoveredDoc{
-				srcRel:     e.Name(),
-				diskPath:   filepath.Join(docsDir, e.Name()),
-				outRel:     path.Join(docsDirName, slug, indexFileName),
-				category:   "Architecture",
-				badgeClass: "badge-blue",
-			})
-		}
+	docOutBySrc := make(map[string]string, len(discovered))
+	for _, d := range discovered {
+		docOutBySrc[d.srcRel] = d.outRel
 	}
 
+	docs, err := renderDocEntries(outDir, discovered, docOutBySrc, repoURL, docsRepoBase)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := writeDocsIndex(outDir, docs, repoURL); err != nil {
+		return nil, nil, err
+	}
+	return docs, docOutBySrc, nil
+}
+
+func discoverDocs(docsDir string) ([]discoveredDoc, error) {
+	if strings.TrimSpace(docsDir) == "" {
+		return nil, nil
+	}
+	concepts, err := readMarkdownDir(filepath.Join(docsDir, "concepts"), "concepts", "Concept", "badge-purple")
+	if err != nil {
+		return nil, err
+	}
+	arch, err := readMarkdownDir(docsDir, "", "Architecture", "badge-blue")
+	if err != nil {
+		return nil, err
+	}
+	discovered := append(concepts, arch...)
 	slices.SortFunc(discovered, func(a, b discoveredDoc) int {
 		if a.category != b.category {
 			if a.category == "Concept" {
@@ -336,17 +329,52 @@ func buildDocs(outDir, docsDir, repoURL, docsRepoBase string) ([]docEntry, map[s
 		}
 		return cmp.Compare(a.srcRel, b.srcRel)
 	})
+	return discovered, nil
+}
 
-	docOutBySrc := make(map[string]string, len(discovered))
-	for _, d := range discovered {
-		docOutBySrc[d.srcRel] = d.outRel
+func readMarkdownDir(dir, subDir, category, badgeClass string) ([]discoveredDoc, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("reading docs directory %s: %w", dir, err)
 	}
+	var docs []discoveredDoc
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".md") {
+			continue
+		}
+		slug := docSlug(e.Name())
+		srcRel := e.Name()
+		outRel := path.Join(docsDirName, slug, indexFileName)
+		if subDir != "" {
+			srcRel = path.Join(subDir, e.Name())
+			outRel = path.Join(docsDirName, subDir, slug, indexFileName)
+		}
+		docs = append(docs, discoveredDoc{
+			srcRel:     srcRel,
+			diskPath:   filepath.Join(dir, e.Name()),
+			outRel:     outRel,
+			category:   category,
+			badgeClass: badgeClass,
+		})
+	}
+	return docs, nil
+}
 
+func renderDocEntries(
+	outDir string,
+	discovered []discoveredDoc,
+	docOutBySrc map[string]string,
+	repoURL string,
+	docsRepoBase string,
+) ([]docEntry, error) {
 	docs := make([]docEntry, 0, len(discovered))
 	for _, d := range discovered {
 		raw, err := os.ReadFile(d.diskPath)
 		if err != nil {
-			return nil, nil, fmt.Errorf("reading doc %s: %w", d.diskPath, err)
+			return nil, fmt.Errorf("reading doc %s: %w", d.diskPath, err)
 		}
 		rendered := renderMarkdown(string(raw), func(rawHref string) string {
 			return resolveDocLink(d.srcRel, d.outRel, rawHref, docOutBySrc, repoURL, docsRepoBase)
@@ -386,10 +414,13 @@ func buildDocs(outDir, docsDir, repoURL, docsRepoBase string) ([]docEntry, map[s
 			Headings:   entry.Headings,
 			BodyHTML:   entry.BodyHTML,
 		}); err != nil {
-			return nil, nil, fmt.Errorf("rendering doc %s: %w", d.srcRel, err)
+			return nil, fmt.Errorf("rendering doc %s: %w", d.srcRel, err)
 		}
 	}
+	return docs, nil
+}
 
+func writeDocsIndex(outDir string, docs []docEntry, repoURL string) error {
 	var concepts, arch []docCardView
 	docsIndexOut := path.Join(docsDirName, indexFileName)
 	for _, d := range docs {
@@ -413,9 +444,9 @@ func buildDocs(outDir, docsDir, repoURL, docsRepoBase string) ([]docEntry, map[s
 		Concepts:     concepts,
 		Architecture: arch,
 	}); err != nil {
-		return nil, nil, fmt.Errorf("rendering docs index: %w", err)
+		return fmt.Errorf("rendering docs index: %w", err)
 	}
-	return docs, docOutBySrc, nil
+	return nil
 }
 
 func buildDashboard(outDir string, snapshotDirs []string, repoURL string) (benchmarkOverview, error) {
@@ -490,26 +521,7 @@ func extractBenchmarkOverview(snap *router.StaticSiteSnapshot) benchmarkOverview
 	if snap == nil {
 		return benchmarkOverview{}
 	}
-	slugByModel := make(map[string]string)
-	for _, m := range snap.Status.GetModels() {
-		if m.GetModel() != "" {
-			slug := m.GetSlug()
-			if slug == "" {
-				slug = router.ModelSlug(m.GetModel())
-			}
-			slugByModel[m.GetModel()] = slug
-		}
-	}
-	for _, inst := range snap.Status.GetInstances() {
-		if inst.GetModel() != "" && slugByModel[inst.GetModel()] == "" {
-			slug := inst.GetModelSlug()
-			if slug == "" {
-				slug = router.ModelSlug(inst.GetModel())
-			}
-			slugByModel[inst.GetModel()] = slug
-		}
-	}
-
+	slugByModel := modelSlugMap(snap.Status)
 	overview := benchmarkOverview{
 		ModelCount:    len(snap.Status.GetModels()),
 		ExecutorCount: len(snap.Status.GetInstances()),
@@ -517,25 +529,52 @@ func extractBenchmarkOverview(snap *router.StaticSiteSnapshot) benchmarkOverview
 		CapturedAt:    snap.Metadata.GetCapturedAtRfc3339(),
 		Hardware:      snap.Metadata.GetHardware(),
 	}
+	overview.Models = extractBenchmarkHeadlines(snap.Metadata.GetBenchmarks(), slugByModel)
+	if len(overview.Models) == 0 {
+		overview.Models = extractLiveModelHeadlines(snap.Status.GetModels(), slugByModel, overview.Hardware)
+	}
+	slices.SortFunc(overview.Models, func(a, b benchmarkHeadline) int {
+		return cmp.Or(cmp.Compare(a.Model, b.Model), cmp.Compare(a.Hardware, b.Hardware))
+	})
+	if overview.ModelCount == 0 {
+		overview.ModelCount = len(overview.Models)
+	}
+	overview.HasData = len(overview.Models) > 0 || overview.ModelCount > 0 || overview.ExecutorCount > 0
+	return overview
+}
 
-	for _, b := range snap.Metadata.GetBenchmarks() {
+func modelSlugMap(status *pb.RouterStatus) map[string]string {
+	slugByModel := make(map[string]string)
+	for _, m := range status.GetModels() {
+		if m.GetModel() == "" {
+			continue
+		}
+		slugByModel[m.GetModel()] = cmp.Or(m.GetSlug(), router.ModelSlug(m.GetModel()))
+	}
+	for _, inst := range status.GetInstances() {
+		if inst.GetModel() == "" || slugByModel[inst.GetModel()] != "" {
+			continue
+		}
+		slugByModel[inst.GetModel()] = cmp.Or(inst.GetModelSlug(), router.ModelSlug(inst.GetModel()))
+	}
+	return slugByModel
+}
+
+func extractBenchmarkHeadlines(benchmarks []*pb.BenchmarkSummary, slugByModel map[string]string) []benchmarkHeadline {
+	var models []benchmarkHeadline
+	for _, b := range benchmarks {
 		best := bestBenchmarkMode(b.GetModes())
 		if best == nil || best.GetTokPerSec() <= 0 {
 			continue
 		}
-		hw := cmp.Or(b.GetMachine(), b.GetMachineKind())
 		slug := slugByModel[b.GetModel()]
 		if slug == "" && b.GetModel() != "" {
 			slug = router.ModelSlug(b.GetModel())
 		}
-		modelHref := ""
-		if slug != "" {
-			modelHref = path.Join(dashDirName, "models", slug, indexFileName)
-		}
-		overview.Models = append(overview.Models, benchmarkHeadline{
+		models = append(models, benchmarkHeadline{
 			Model:            b.GetModel(),
-			ModelHref:        modelHref,
-			Hardware:         hw,
+			ModelHref:        dashboardModelHref(slug),
+			Hardware:         cmp.Or(b.GetMachine(), b.GetMachineKind()),
 			BestTokPerSec:    best.GetTokPerSec(),
 			BestMsPerToken:   best.GetMsPerToken(),
 			BestMode:         best.GetName(),
@@ -546,38 +585,31 @@ func extractBenchmarkOverview(snap *router.StaticSiteSnapshot) benchmarkOverview
 			TokensMatch:      b.GetTokensMatch(),
 		})
 	}
+	return models
+}
 
-	// Fall back to live measured throughput on FleetModels when a snapshot has no
-	// vxpu-bench BenchmarkSummary entries.
-	if len(overview.Models) == 0 {
-		for _, m := range snap.Status.GetModels() {
-			if m.GetBestMeasuredTokPerSec() <= 0 {
-				continue
-			}
-			slug := slugByModel[m.GetModel()]
-			modelHref := ""
-			if slug != "" {
-				modelHref = path.Join(dashDirName, "models", slug, indexFileName)
-			}
-			overview.Models = append(overview.Models, benchmarkHeadline{
-				Model:         m.GetModel(),
-				ModelHref:     modelHref,
-				Hardware:      overview.Hardware,
-				BestTokPerSec: m.GetBestMeasuredTokPerSec(),
-				BestMode:      "Live executor",
-			})
+func extractLiveModelHeadlines(fleetModels []*pb.FleetModel, slugByModel map[string]string, hardware string) []benchmarkHeadline {
+	var models []benchmarkHeadline
+	for _, m := range fleetModels {
+		if m.GetBestMeasuredTokPerSec() <= 0 {
+			continue
 		}
+		models = append(models, benchmarkHeadline{
+			Model:         m.GetModel(),
+			ModelHref:     dashboardModelHref(slugByModel[m.GetModel()]),
+			Hardware:      hardware,
+			BestTokPerSec: m.GetBestMeasuredTokPerSec(),
+			BestMode:      "Live executor",
+		})
 	}
+	return models
+}
 
-	slices.SortFunc(overview.Models, func(a, b benchmarkHeadline) int {
-		return cmp.Or(cmp.Compare(a.Model, b.Model), cmp.Compare(a.Hardware, b.Hardware))
-	})
-
-	if overview.ModelCount == 0 {
-		overview.ModelCount = len(overview.Models)
+func dashboardModelHref(slug string) string {
+	if slug == "" {
+		return ""
 	}
-	overview.HasData = len(overview.Models) > 0 || overview.ModelCount > 0 || overview.ExecutorCount > 0
-	return overview
+	return path.Join(dashDirName, "models", slug, indexFileName)
 }
 
 func bestBenchmarkMode(modes []*pb.BenchmarkModeResult) *pb.BenchmarkModeResult {

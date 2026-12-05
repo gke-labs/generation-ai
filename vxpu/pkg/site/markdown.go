@@ -80,124 +80,142 @@ func (r *markdownRenderer) renderBlocks(lines []string, out *strings.Builder, to
 			i++
 			continue
 		}
-
-		if fence, lang, ok := parseFenceStart(trimmed); ok {
-			i++
-			var codeLines []string
-			for i < len(lines) {
-				if isFenceEnd(strings.TrimSpace(lines[i]), fence) {
-					i++
-					break
-				}
-				codeLines = append(codeLines, lines[i])
-				i++
-			}
-			if lang != "" {
-				fmt.Fprintf(out, "<pre><code class=\"language-%s\">%s</code></pre>\n",
-					html.EscapeString(lang), html.EscapeString(strings.Join(codeLines, "\n")))
-			} else {
-				fmt.Fprintf(out, "<pre><code>%s</code></pre>\n",
-					html.EscapeString(strings.Join(codeLines, "\n")))
-			}
+		if fence, ok := parseFenceStart(trimmed); ok {
+			i = r.renderFencedCode(lines, i+1, fence, out)
 			continue
 		}
-
 		if level, rawHeading, ok := parseATXHeading(trimmed); ok {
+			r.renderHeading(level, rawHeading, out, topLevel)
 			i++
-			plain := stripInlineMarkdown(rawHeading)
-			id := r.uniqueHeadingID(plain)
-			if topLevel && level == 1 && r.title == "" {
-				r.title = plain
-				continue
-			}
-			if topLevel && (level == 2 || level == 3) {
-				r.headings = append(r.headings, docHeading{
-					Level: level,
-					ID:    id,
-					Text:  plain,
-				})
-			}
-			fmt.Fprintf(out, "<h%d id=\"%s\">%s</h%d>\n", level, html.EscapeString(id), r.renderInline(rawHeading), level)
 			continue
 		}
-
 		if isHorizontalRule(trimmed) {
 			out.WriteString("<hr>\n")
 			i++
 			continue
 		}
-
 		if strings.HasPrefix(trimmed, ">") {
-			var quoteLines []string
-			for i < len(lines) {
-				qt := strings.TrimSpace(lines[i])
-				if !strings.HasPrefix(qt, ">") {
-					break
-				}
-				rest := strings.TrimPrefix(qt, ">")
-				rest = strings.TrimPrefix(rest, " ")
-				quoteLines = append(quoteLines, rest)
-				i++
-			}
-			out.WriteString("<blockquote>\n")
-			r.renderBlocks(quoteLines, out, false)
-			out.WriteString("</blockquote>\n")
+			i = r.renderBlockquote(lines, i, out)
 			continue
 		}
-
 		if i+1 < len(lines) && isTableHeader(lines[i], lines[i+1]) {
-			headers := splitTableRow(lines[i])
-			i += 2
-			out.WriteString("<div class=\"table-wrap\"><table><thead><tr>")
-			for _, cell := range headers {
-				fmt.Fprintf(out, "<th>%s</th>", r.renderInline(cell))
-			}
-			out.WriteString("</tr></thead><tbody>\n")
-			for i < len(lines) {
-				rowTrim := strings.TrimSpace(lines[i])
-				if rowTrim == "" || !strings.Contains(rowTrim, "|") {
-					break
-				}
-				cells := splitTableRow(lines[i])
-				out.WriteString("<tr>")
-				for c := range headers {
-					val := ""
-					if c < len(cells) {
-						val = cells[c]
-					}
-					fmt.Fprintf(out, "<td>%s</td>", r.renderInline(val))
-				}
-				out.WriteString("</tr>\n")
-				i++
-			}
-			out.WriteString("</tbody></table></div>\n")
+			i = r.renderTable(lines, i, out)
 			continue
 		}
-
 		if item, ok := parseListItem(line); ok {
 			i = r.renderList(lines, i, item.indent, item.ordered, out)
 			continue
 		}
-
-		var paraLines []string
-		for i < len(lines) {
-			cur := lines[i]
-			curTrim := strings.TrimSpace(cur)
-			if curTrim == "" {
-				break
-			}
-			if len(paraLines) > 0 && startsBlock(lines, i) {
-				break
-			}
-			paraLines = append(paraLines, curTrim)
-			i++
-		}
-		joined := strings.Join(paraLines, " ")
-		if topLevel && r.summary == "" {
-			r.summary = summarizeText(stripInlineMarkdown(joined), 220)
-		}
-		fmt.Fprintf(out, "<p>%s</p>\n", r.renderInline(joined))
+		i = r.renderParagraph(lines, i, out, topLevel)
 	}
+}
+
+func (r *markdownRenderer) renderFencedCode(lines []string, start int, fence fenceStart, out *strings.Builder) int {
+	i := start
+	var codeLines []string
+	for i < len(lines) {
+		if isFenceEnd(strings.TrimSpace(lines[i]), fence) {
+			i++
+			break
+		}
+		codeLines = append(codeLines, lines[i])
+		i++
+	}
+	if fence.lang != "" {
+		fmt.Fprintf(out, "<pre><code class=\"language-%s\">%s</code></pre>\n",
+			html.EscapeString(fence.lang), html.EscapeString(strings.Join(codeLines, "\n")))
+	} else {
+		fmt.Fprintf(out, "<pre><code>%s</code></pre>\n",
+			html.EscapeString(strings.Join(codeLines, "\n")))
+	}
+	return i
+}
+
+func (r *markdownRenderer) renderHeading(level int, rawHeading string, out *strings.Builder, topLevel bool) {
+	plain := stripInlineMarkdown(rawHeading)
+	id := r.uniqueHeadingID(plain)
+	if topLevel && level == 1 && r.title == "" {
+		r.title = plain
+		return
+	}
+	if topLevel && (level == 2 || level == 3) {
+		r.headings = append(r.headings, docHeading{
+			Level: level,
+			ID:    id,
+			Text:  plain,
+		})
+	}
+	fmt.Fprintf(out, "<h%d id=\"%s\">%s</h%d>\n", level, html.EscapeString(id), r.renderInline(rawHeading), level)
+}
+
+func (r *markdownRenderer) renderBlockquote(lines []string, start int, out *strings.Builder) int {
+	i := start
+	var quoteLines []string
+	for i < len(lines) {
+		qt := strings.TrimSpace(lines[i])
+		if !strings.HasPrefix(qt, ">") {
+			break
+		}
+		rest := strings.TrimPrefix(qt, ">")
+		rest = strings.TrimPrefix(rest, " ")
+		quoteLines = append(quoteLines, rest)
+		i++
+	}
+	out.WriteString("<blockquote>\n")
+	r.renderBlocks(quoteLines, out, false)
+	out.WriteString("</blockquote>\n")
+	return i
+}
+
+func (r *markdownRenderer) renderTable(lines []string, start int, out *strings.Builder) int {
+	headers := splitTableRow(lines[start])
+	i := start + 2
+	out.WriteString("<div class=\"table-wrap\"><table><thead><tr>")
+	for _, cell := range headers {
+		fmt.Fprintf(out, "<th>%s</th>", r.renderInline(cell))
+	}
+	out.WriteString("</tr></thead><tbody>\n")
+	for i < len(lines) {
+		rowTrim := strings.TrimSpace(lines[i])
+		if rowTrim == "" || !strings.Contains(rowTrim, "|") {
+			break
+		}
+		cells := splitTableRow(lines[i])
+		out.WriteString("<tr>")
+		for c := range headers {
+			val := ""
+			if c < len(cells) {
+				val = cells[c]
+			}
+			fmt.Fprintf(out, "<td>%s</td>", r.renderInline(val))
+		}
+		out.WriteString("</tr>\n")
+		i++
+	}
+	out.WriteString("</tbody></table></div>\n")
+	return i
+}
+
+func (r *markdownRenderer) renderParagraph(lines []string, start int, out *strings.Builder, topLevel bool) int {
+	i := start
+	var paraLines []string
+	for i < len(lines) {
+		curTrim := strings.TrimSpace(lines[i])
+		if curTrim == "" {
+			break
+		}
+		if len(paraLines) > 0 && startsBlock(lines, i) {
+			break
+		}
+		paraLines = append(paraLines, curTrim)
+		i++
+	}
+	joined := strings.Join(paraLines, " ")
+	if topLevel && r.summary == "" {
+		r.summary = summarizeText(stripInlineMarkdown(joined), 220)
+	}
+	fmt.Fprintf(out, "<p>%s</p>\n", r.renderInline(joined))
+	return i
 }
 
 type listItem struct {
@@ -275,7 +293,7 @@ func (r *markdownRenderer) renderList(lines []string, start, baseIndent int, ord
 
 func startsBlock(lines []string, idx int) bool {
 	trimmed := strings.TrimSpace(lines[idx])
-	if _, _, ok := parseFenceStart(trimmed); ok {
+	if _, ok := parseFenceStart(trimmed); ok {
 		return true
 	}
 	if _, _, ok := parseATXHeading(trimmed); ok {
@@ -293,36 +311,47 @@ func startsBlock(lines []string, idx int) bool {
 	return false
 }
 
-func parseFenceStart(trimmed string) (char byte, lang string, ok bool) {
+type fenceStart struct {
+	// char is the fence delimiter character ('`' or '~').
+	char byte
+	// length is the number of delimiter characters in the opening fence.
+	length int
+	// lang is the optional language tag on the opening fence line.
+	lang string
+}
+
+func parseFenceStart(trimmed string) (fenceStart, bool) {
 	if strings.HasPrefix(trimmed, "```") {
 		rest := strings.TrimLeft(trimmed, "`")
-		if len(trimmed)-len(rest) >= 3 && !strings.Contains(rest, "`") {
-			fields := strings.Fields(rest)
-			if len(fields) > 0 {
+		fenceLen := len(trimmed) - len(rest)
+		if fenceLen >= 3 && !strings.Contains(rest, "`") {
+			lang := ""
+			if fields := strings.Fields(rest); len(fields) > 0 {
 				lang = fields[0]
 			}
-			return '`', lang, true
+			return fenceStart{char: '`', length: fenceLen, lang: lang}, true
 		}
 	}
 	if strings.HasPrefix(trimmed, "~~~") {
 		rest := strings.TrimLeft(trimmed, "~")
-		if len(trimmed)-len(rest) >= 3 {
-			fields := strings.Fields(rest)
-			if len(fields) > 0 {
+		fenceLen := len(trimmed) - len(rest)
+		if fenceLen >= 3 {
+			lang := ""
+			if fields := strings.Fields(rest); len(fields) > 0 {
 				lang = fields[0]
 			}
-			return '~', lang, true
+			return fenceStart{char: '~', length: fenceLen, lang: lang}, true
 		}
 	}
-	return 0, "", false
+	return fenceStart{}, false
 }
 
-func isFenceEnd(trimmed string, fence byte) bool {
-	if len(trimmed) < 3 {
+func isFenceEnd(trimmed string, fence fenceStart) bool {
+	if len(trimmed) < fence.length {
 		return false
 	}
 	for i := range len(trimmed) {
-		if trimmed[i] != fence {
+		if trimmed[i] != fence.char {
 			return false
 		}
 	}
@@ -422,13 +451,42 @@ func isTableHeader(headerLine, sepLine string) bool {
 func splitTableRow(line string) []string {
 	s := strings.TrimSpace(line)
 	s = strings.TrimPrefix(s, "|")
-	s = strings.TrimSuffix(s, "|")
-	parts := strings.Split(s, "|")
-	out := make([]string, len(parts))
-	for i, p := range parts {
-		out[i] = strings.TrimSpace(p)
+	if strings.HasSuffix(s, "|") && !hasOddTrailingBackslashes(s[:len(s)-1]) {
+		s = s[:len(s)-1]
 	}
+
+	var out []string
+	var cell strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			if s[i+1] == '|' {
+				cell.WriteByte('|')
+				i++
+				continue
+			}
+			if s[i+1] == '\\' {
+				cell.WriteString("\\\\")
+				i++
+				continue
+			}
+		}
+		if s[i] == '|' {
+			out = append(out, strings.TrimSpace(cell.String()))
+			cell.Reset()
+			continue
+		}
+		cell.WriteByte(s[i])
+	}
+	out = append(out, strings.TrimSpace(cell.String()))
 	return out
+}
+
+func hasOddTrailingBackslashes(s string) bool {
+	count := 0
+	for i := len(s) - 1; i >= 0 && s[i] == '\\'; i-- {
+		count++
+	}
+	return count%2 == 1
 }
 
 func (r *markdownRenderer) uniqueHeadingID(text string) string {
@@ -482,16 +540,20 @@ func (r *markdownRenderer) renderInline(s string) string {
 		// Markdown link: [label](href).
 		if s[i] == '[' {
 			if label, href, nextIdx, ok := parseInlineLink(s, i); ok {
-				resolved := href
-				if r.resolveLink != nil {
-					resolved = r.resolveLink(href)
-				}
-				if isSafeHref(resolved) {
-					ext := ""
-					if strings.HasPrefix(resolved, "http://") || strings.HasPrefix(resolved, "https://") {
-						ext = ` rel="noopener noreferrer"`
+				if isSafeHref(href) {
+					resolved := href
+					if r.resolveLink != nil {
+						resolved = r.resolveLink(href)
 					}
-					fmt.Fprintf(&out, `<a href="%s"%s>%s</a>`, html.EscapeString(resolved), ext, r.renderInline(label))
+					if isSafeHref(resolved) {
+						ext := ""
+						if strings.HasPrefix(resolved, "http://") || strings.HasPrefix(resolved, "https://") {
+							ext = ` rel="noopener noreferrer"`
+						}
+						fmt.Fprintf(&out, `<a href="%s"%s>%s</a>`, html.EscapeString(resolved), ext, r.renderInline(label))
+					} else {
+						out.WriteString(r.renderInline(label))
+					}
 				} else {
 					out.WriteString(r.renderInline(label))
 				}
@@ -533,7 +595,7 @@ func isEscapable(c byte) bool {
 	}
 }
 
-func parseInlineLink(s string, start int) (label, href string, nextIdx int, ok bool) {
+func parseInlineLink(s string, start int) (string, string, int, bool) {
 	depth := 0
 	inCode := false
 	closeBracket := -1

@@ -343,13 +343,22 @@ Lead paragraph with **clean ` + "`modelstore`" + `-backed tensors** and *emphasi
 1. **Parent item.**
    - Nested bullet with [safe link](https://example.com) and [bad link](javascript:alert(1)).
 
-| Col A | Col B |
-|---|---|
-| ` + "`foo`" + ` | <script>alert(1)</script> |
+| Col A | Col B | Col C |
+|---|---|---|
+| ` + "`foo`" + ` | a \| b | <script>alert(1)</script> |
+| keep | trail \| | c\|
 
 ` + "```go" + `
 x := 1 < 2
 ` + "```" + `
+
+` + "````markdown" + `
+` + "```sh" + `
+echo hi
+` + "```" + `
+` + "````" + `
+
+After outer fence.
 `
 	doc := renderMarkdown(src, nil)
 	if doc.Title != "Demo Title" {
@@ -366,8 +375,11 @@ x := 1 < 2
 		`<ol>`,
 		`<ul>`,
 		`<a href="https://example.com" rel="noopener noreferrer">safe link</a>`,
-		`&lt;script&gt;alert(1)&lt;/script&gt;`,
+		`<td>a | b</td><td>&lt;script&gt;alert(1)&lt;/script&gt;</td>`,
+		`<td>keep</td><td>trail |</td><td>c|</td>`,
 		`<pre><code class="language-go">x := 1 &lt; 2</code></pre>`,
+		"<pre><code class=\"language-markdown\">```sh\necho hi\n```</code></pre>",
+		`<p>After outer fence.</p>`,
 	} {
 		if !strings.Contains(htmlOut, want) {
 			t.Errorf("rendered HTML missing %q\ngot:\n%s", want, htmlOut)
@@ -375,5 +387,46 @@ x := 1 < 2
 	}
 	if strings.Contains(htmlOut, "javascript:") || strings.Contains(htmlOut, "<script>") {
 		t.Errorf("rendered HTML leaked unsafe link or raw script tag:\n%s", htmlOut)
+	}
+}
+
+func TestRenderMarkdownDisallowedSchemesWithDocLinkResolver(t *testing.T) {
+	docOutBySrc := map[string]string{
+		"concepts/foo.md": "docs/concepts/foo/index.html",
+		"design.md":       "docs/design/index.html",
+	}
+	resolver := func(rawHref string) string {
+		return resolveDocLink("concepts/foo.md", "docs/concepts/foo/index.html", rawHref, docOutBySrc, DefaultRepoURL, DefaultDocsRepoBasePath)
+	}
+	src := `# Links
+
+See [design](../design.md#overview), [email](mailto:a@b.c), [js](javascript:alert(1)), and [data](data:text/plain,hi).
+`
+	doc := renderMarkdown(src, resolver)
+	htmlOut := string(doc.BodyHTML)
+
+	if !strings.Contains(htmlOut, `<a href="../../design/index.html#overview">design</a>`) {
+		t.Errorf("expected local doc link rewrite, got:\n%s", htmlOut)
+	}
+	for _, forbidden := range []string{
+		"mailto:",
+		"javascript:",
+		"data:",
+		"blob/main/vxpu/docs/concepts/mailto",
+		`<a href`,
+	} {
+		// Only the valid design link should produce an anchor tag.
+		if forbidden == `<a href` {
+			if strings.Count(htmlOut, `<a href`) != 1 {
+				t.Errorf("expected exactly 1 anchor tag, got:\n%s", htmlOut)
+			}
+			continue
+		}
+		if strings.Contains(htmlOut, forbidden) {
+			t.Errorf("disallowed scheme leaked into rendered HTML (%q):\n%s", forbidden, htmlOut)
+		}
+	}
+	if !strings.Contains(htmlOut, "email, js, and data.") {
+		t.Errorf("expected disallowed links to fall back to plain text labels, got:\n%s", htmlOut)
 	}
 }
