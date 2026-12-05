@@ -1677,6 +1677,10 @@ func TestStartProcess_AcceptsPackageDir(t *testing.T) {
 	if DefaultProcesses()["compiler"].AcceptsPackageDir {
 		t.Fatal("DefaultProcesses()[\"compiler\"].AcceptsPackageDir = true, want false")
 	}
+	workerCfg, ok := DefaultProcesses()["worker"]
+	if !ok || !workerCfg.Serves || workerCfg.AcceptsPackageDir {
+		t.Fatalf("DefaultProcesses()[\"worker\"] = %+v (ok=%v), want Serves=true AcceptsPackageDir=false", workerCfg, ok)
+	}
 
 	workRoot := t.TempDir()
 	wantDir := filepath.Join(workRoot, "packages")
