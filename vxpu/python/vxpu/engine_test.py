@@ -402,5 +402,102 @@ class FetchBoundTensorsTest(unittest.TestCase):
                 self.assertTrue(torch.equal(shared[fqn].cpu(), expected))
 
 
+class WeightlessDecodeLoadTest(unittest.TestCase):
+    """Verifies load_dense_decode(..., load_weights=False) skips fetching bound and stacked blobs."""
+
+    def test_weightless_load_allocates_shapes_and_preserves_non_weights(self) -> None:
+        """load_weights=False avoids weight fetches and localblobs while preserving derived, constant, state, and alias tensors."""
+        import json
+        import math
+
+        from . import localblobs, plan as plan_mod
+
+        class DummyDecode(torch.nn.Module):
+            embed_scale: torch.Tensor
+            kv_cache: torch.Tensor
+            unused_buf: torch.Tensor
+            const_mask: torch.Tensor
+
+            def __init__(self) -> None:
+                super().__init__()
+                self.w_bound = torch.nn.Parameter(torch.empty((4, 3), dtype=torch.bfloat16), requires_grad=False)
+                self.w_alias = torch.nn.Parameter(torch.empty((4, 3), dtype=torch.bfloat16), requires_grad=False)
+                self.w_stacked = torch.nn.Parameter(torch.empty((2, 4, 3), dtype=torch.int32), requires_grad=False)
+                self.register_buffer("embed_scale", torch.empty((1,), dtype=torch.float32))
+                self.register_buffer("kv_cache", torch.zeros((2, 4), dtype=torch.float32))
+                self.register_buffer("unused_buf", torch.empty((0,), dtype=torch.float32))
+                self.register_buffer("const_mask", torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch.float32))
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                out = x.to(torch.bfloat16) @ self.w_bound.t() + x.to(torch.bfloat16) @ self.w_alias.t()
+                stacked_sum = self.w_stacked[0, :, 0].to(torch.float32)
+                return out.to(torch.float32) * self.embed_scale + self.kv_cache[0] + self.const_mask + stacked_sum
+
+        with tempfile.TemporaryDirectory(prefix="vxpu-weightless-") as td:
+            with torch.device("meta"):
+                meta_mod = DummyDecode()
+                ep = torch.export.export(meta_mod, (torch.empty((1, 3), dtype=torch.float32, device="meta"),), strict=False)
+            # Inject const_mask as a real CPU tensor after meta export, matching export.py.
+            ep.state_dict["const_mask"] = torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch.float32, device="cpu")
+            torch.export.save(ep, os.path.join(td, "decode.pt2"))
+
+            manifest: dict[str, Any] = {
+                "config": {"model_type": "custom_dummy", "hidden_size": 16},
+                "files": {
+                    "deadbeef": {
+                        "name": "model.safetensors",
+                        "size": 1024,
+                        "source": "http://127.0.0.1:1/must-not-be-fetched.safetensors",
+                    }
+                },
+                "tensors": {
+                    "e0": {"file_sha256": "deadbeef", "offset": 0, "length": 48, "shape": [4, 3], "dtype": "I32"},
+                    "e1": {"file_sha256": "deadbeef", "offset": 48, "length": 48, "shape": [4, 3], "dtype": "I32"},
+                },
+            }
+            binding: dict[str, Any] = {
+                "bound": {
+                    "w_bound": {"file_sha256": "deadbeef", "offset": 0, "length": 24, "shape": [4, 3], "dtype": "BF16"},
+                    "prefill_only_weight": {"file_sha256": "deadbeef", "offset": 24, "length": 24, "shape": [4, 3], "dtype": "BF16"},
+                },
+                "stacked": {
+                    "w_stacked": {"parts": [["e0"], ["e1"]], "cat_dim": 0, "stack": True},
+                },
+                "derived": ["embed_scale"],
+                "state": ["kv_cache"],
+                "unused": ["unused_buf"],
+                "aliases": {"w_alias": "w_bound"},
+            }
+            with open(os.path.join(td, "manifest.json"), "w", encoding="utf-8") as f:
+                json.dump(manifest, f)
+            with open(os.path.join(td, "binding.json"), "w", encoding="utf-8") as f:
+                json.dump(binding, f)
+
+            with mock.patch.dict(os.environ, {"VXPU_BLOB_DIR": os.path.join(td, "blobs")}):
+                plan = plan_mod.Plan("cpu")
+            with (
+                mock.patch.object(engine, "fetch_bound_tensors", side_effect=AssertionError("must not fetch bound")),
+                mock.patch.object(engine, "fetch_stacked_tensors", side_effect=AssertionError("must not fetch stacked")),
+                mock.patch.object(rehydrate, "fetch_tensors", side_effect=AssertionError("must not fetch tensors")),
+                mock.patch.object(localblobs, "localize", side_effect=AssertionError("must not localize blobs")),
+            ):
+                decode = engine.load_dense_decode_artifact(td, plan, device="cpu", load_weights=False)
+
+            state = decode.state_dict()
+            self.assertEqual(tuple(state["w_bound"].shape), (4, 3))
+            self.assertEqual(state["w_bound"].dtype, torch.bfloat16)
+            self.assertTrue(state["w_bound"].is_contiguous())
+            self.assertEqual(tuple(state["w_stacked"].shape), (2, 4, 3))
+            self.assertEqual(state["w_stacked"].dtype, torch.int32)
+            self.assertTrue(state["w_stacked"].is_contiguous())
+            self.assertEqual(state["w_alias"].data_ptr(), state["w_bound"].data_ptr())
+            self.assertNotIn("prefill_only_weight", state)
+
+            # Derived, state, and constant tensors keep their real values.
+            self.assertTrue(torch.allclose(state["embed_scale"], torch.tensor([math.sqrt(16.0)])))
+            self.assertTrue(torch.equal(state["kv_cache"], torch.zeros((2, 4), dtype=torch.float32)))
+            self.assertTrue(torch.equal(state["const_mask"], torch.tensor([1.0, 2.0, 3.0, 4.0])))
+
+
 if __name__ == "__main__":
     unittest.main()

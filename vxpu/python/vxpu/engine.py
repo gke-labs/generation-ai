@@ -426,48 +426,87 @@ def fetch_stacked_tensors(stacked, tensors_manifest, files, shared, device, cas_
     return time.time() - t_start
 
 
+def _allocate_empty_weights(
+    binding: Mapping[str, Any],
+    probe_meta: Mapping[str, Any],
+    shared: dict[str, torch.Tensor],
+    device: str | torch.device,
+) -> None:
+    """Allocates uninitialized device tensors for bound and stacked weights without fetching blobs.
+
+    Reads each tensor's shape and dtype from probe_meta (or an alias in
+    probe_meta when only the alias is lifted in this program), skipping weights
+    the program does not reference. load_dense_decode still materializes
+    derived tensors, constants, state buffers, and aliases normally.
+    """
+    alias_metas: dict[str, torch.Tensor] = {}
+    for alias, canonical in binding.get("aliases", {}).items():
+        if canonical not in probe_meta and alias in probe_meta:
+            meta = probe_meta[alias]
+            if isinstance(meta, torch.Tensor):
+                alias_metas.setdefault(canonical, meta)
+
+    for group in (binding.get("bound", {}), binding.get("stacked", {})):
+        for fqn in group:
+            meta = probe_meta.get(fqn)
+            if not isinstance(meta, torch.Tensor):
+                meta = alias_metas.get(fqn)
+            if isinstance(meta, torch.Tensor):
+                shared[fqn] = torch.empty(meta.shape, dtype=meta.dtype, device=device)
+
+
 def load_dense_decode(artifact_dir, manifest, binding, config, device, cas_dir=None,
                       stop_event=None, bytes_callback=None, copy_worker_hook=None,
-                      program_name="decode.pt2"):
+                      program_name="decode.pt2", load_weights=True):
     """Load the decode (or verify) program and dense weights without external expert banks.
 
     Uses the engine's 16-way concurrent fetch and dedicated CUDA stream copy
-    while loading the decode program concurrently.
+    while loading the decode program concurrently. When load_weights is False,
+    allocates uninitialized tensors matching each bound and stacked tensor's
+    shape and dtype on device instead of fetching checkpoint weights.
     """
     shared = {}
-    stop_event = stop_event or threading.Event()
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        def fetch_dense():
-            t_b = fetch_bound_tensors(
-                list(binding.get("bound", {}).items()),
-                manifest["files"],
-                shared,
-                device,
-                cas_dir=cas_dir,
-                stop_event=stop_event,
-                bytes_callback=bytes_callback,
-                copy_worker_hook=copy_worker_hook,
-            )
-            t_s = 0.0
-            if binding.get("stacked"):
-                t_s = fetch_stacked_tensors(
-                    binding["stacked"],
-                    manifest["tensors"],
+    if load_weights:
+        stop_event = stop_event or threading.Event()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            def fetch_dense():
+                t_b = fetch_bound_tensors(
+                    list(binding.get("bound", {}).items()),
                     manifest["files"],
                     shared,
                     device,
                     cas_dir=cas_dir,
                     stop_event=stop_event,
                     bytes_callback=bytes_callback,
+                    copy_worker_hook=copy_worker_hook,
                 )
-            return t_b, t_s
+                t_s = 0.0
+                if binding.get("stacked"):
+                    t_s = fetch_stacked_tensors(
+                        binding["stacked"],
+                        manifest["tensors"],
+                        manifest["files"],
+                        shared,
+                        device,
+                        cas_dir=cas_dir,
+                        stop_event=stop_event,
+                        bytes_callback=bytes_callback,
+                    )
+                return t_b, t_s
 
-        f_dense = pool.submit(fetch_dense)
+            f_dense = pool.submit(fetch_dense)
+            t_probe_start = time.time()
+            probe = torch.export.load(os.path.join(artifact_dir, program_name))
+            probe_meta = {**probe.state_dict, **probe.constants}
+            t_probe = time.time() - t_probe_start
+            timing_bound, timing_stacked = f_dense.result()
+    else:
         t_probe_start = time.time()
         probe = torch.export.load(os.path.join(artifact_dir, program_name))
         probe_meta = {**probe.state_dict, **probe.constants}
         t_probe = time.time() - t_probe_start
-        timing_bound, timing_stacked = f_dense.result()
+        timing_bound, timing_stacked = 0.0, 0.0
+        _allocate_empty_weights(binding, probe_meta, shared, device)
 
     for fqn in binding.get("derived", []):
         shared[fqn] = derived_tensor(fqn, probe_meta[fqn], config).to(device)
@@ -491,12 +530,18 @@ def load_dense_decode(artifact_dir, manifest, binding, config, device, cas_dir=N
     return decode, shared, state_specs, scratch, probe, t_probe, timing_bound, timing_stacked
 
 
-def load_dense_decode_artifact(artifact_dir, plan, device="cpu", cas_dir=None,
-                               program_name="decode.pt2"):
+def load_dense_decode_artifact(
+    artifact_dir: str,
+    plan: Any,
+    device: str = "cpu",
+    cas_dir: str | None = None,
+    program_name: str = "decode.pt2",
+    load_weights: bool = True,
+) -> torch.fx.GraphModule:
     """Loads the dense decode (or verify) module for an artifact and plan."""
     with open(os.path.join(artifact_dir, "manifest.json")) as f:
         manifest = json.load(f)
-    if plan["blob_dir"]:
+    if load_weights and plan["blob_dir"]:
         from . import localblobs
         manifest["files"], _ = localblobs.localize(
             manifest["files"], plan["blob_dir"], plan["blob_bucket"])
@@ -511,7 +556,7 @@ def load_dense_decode_artifact(artifact_dir, plan, device="cpu", cas_dir=None,
         config = PretrainedConfig.from_dict(manifest["config"])
     decode, _, _, _, _, _, _, _ = load_dense_decode(
         artifact_dir, manifest, binding, config, device, cas_dir=cas_dir,
-        program_name=program_name)
+        program_name=program_name, load_weights=load_weights)
     return decode
 
 

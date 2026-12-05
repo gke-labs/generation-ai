@@ -298,7 +298,10 @@ compiler. Dense segments compile ahead of time with AOTInductor (`aoti.py`)
 through the compiler service (`compile_server.py`), never inside the serving
 engine. Builds run
 concurrently across worker processes (`spawn`), bounded by the compile
-request's `parallel_builds` (defaulting to the machine's CPU threads). Segments
+request's `parallel_builds` (defaulting to the container's effective CPU quota
+from CPU affinity and cgroups). Each compile also caps Inductor's
+`compile_threads` to the container's CPU quota unless `TORCHINDUCTOR_COMPILE_THREADS`
+or `torch._inductor.config.compile_threads` already sets an explicit value. Segments
 that share an identical cache key (such as repeated transformer layers) are
 grouped so each package is built only once. Builds stay deterministic: Inductor
 deterministic mode is enabled in every builder, ensuring packages have the same
@@ -620,7 +623,7 @@ When provided with a step plan carrying run measurements (`EXPLAIN ANALYZE`), ea
 
 ### Standalone package compilation
 
-Compiling packages runs in a dedicated compiler process (`python -m vxpu.compile_server`) that `vxpu-agent` starts apart from serving engines. The compiler is not an engine. It loads no weights it does not need to compile, allocates no serving state, and takes no inference requests.
+Compiling packages runs in a dedicated compiler process (`python -m vxpu.compile_server`) that `vxpu-agent` starts apart from serving engines. The compiler is not an engine. For bound and stacked weights, it allocates uninitialized device tensors from the exported graph's metadata instead of fetching checkpoint blobs. It keeps derived tensors, constants, state buffers, and aliases intact, allocates no serving state, and takes no inference requests.
 
 **What the service receives.**
 The compiler service receives a `CompileRequest` naming an artifact reference in the package store, a required `PlanFile` message, a target machine kind, a software version, a device, and the packages the planner names. Each named package provides its segment name and the key the planner gave it. The planner tells the compiler what to build. The compiler does not work out which packages are missing or compute keys of its own.

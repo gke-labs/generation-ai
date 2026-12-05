@@ -486,5 +486,57 @@ class CompilePackageTest(unittest.TestCase):
             self.assertIsNotNone(runner)
 
 
+class WeightlessCompilePackagesTest(unittest.TestCase):
+    """Verifies compile_packages builds packages without fetching bound or stacked weight blobs."""
+
+    def test_compile_packages_does_not_fetch_weights(self) -> None:
+        """compile_packages builds packages without fetching bound or stacked weight blobs."""
+        from . import rehydrate
+
+        device = "cpu"
+        with tempfile.TemporaryDirectory() as td:
+            artifact = os.path.join(td, "tiny-llama")
+            export_artifact("trl-internal-testing/tiny-random-LlamaForCausalLM", artifact, max_cache_len=64)
+            speed_pf = _emit_plan(artifact, os.path.join(td, "speed.pb"), machine="c3d-standard-60", goal="speed")
+            speed_prog = physplan.select_program(speed_pf)
+            assert speed_prog is not None
+            packaged_segs = [s for s in speed_prog.segments if s.package_key]
+            self.assertGreater(len(packaged_segs), 0)
+            pkgs = [plan_pb2.Package(name=s.name, key=s.package_key) for s in packaged_segs]
+            compile_plan = plan_mod.Plan(device, given=physplan.apply_env(speed_pf))
+            cache_dir = os.path.join(td, "packages")
+
+            with (
+                mock.patch.object(engine, "fetch_bound_tensors", side_effect=AssertionError("must not fetch bound")),
+                mock.patch.object(engine, "fetch_stacked_tensors", side_effect=AssertionError("must not fetch stacked")),
+                mock.patch.object(rehydrate, "fetch_tensors", side_effect=AssertionError("must not fetch tensors")),
+            ):
+                results, failures = compile_package.compile_packages(
+                    artifact,
+                    cache_dir,
+                    pkgs,
+                    compile_plan,
+                    machine_kind="cpu:test",
+                    software_version=speed_pf.tree_commit,
+                    device=device,
+                )
+
+            self.assertEqual(failures, [])
+            self.assertEqual(len(results), len(packaged_segs))
+            for r in results:
+                self.assertTrue(os.path.exists(r["path"]))
+                self.assertGreater(r["bytes"], 0)
+
+            # Verify a real Engine running the weightlessly-compiled packages matches plain torch.
+            pt_pf = _emit_plan(artifact, os.path.join(td, "pt.pb"), machine="c3d-standard-60", goal="pass-through")
+            params = SamplingParams(temperature=0.0)
+            eng_pt = Engine(artifact, device=device, plan=pt_pf)
+            pt_tokens = [t for ev in eng_pt.generate(eng_pt.new_session(), [1, 2, 3], 5, params) for t in ev["token_ids"]]
+            with mock.patch.dict(os.environ, {"VXPU_AOTI_CACHE_DIR": cache_dir}):
+                eng_speed = Engine(artifact, device=device, plan=speed_pf)
+            speed_tokens = [t for ev in eng_speed.generate(eng_speed.new_session(), [1, 2, 3], 5, params) for t in ev["token_ids"]]
+            self.assertEqual(speed_tokens, pt_tokens)
+
+
 if __name__ == "__main__":
     unittest.main()

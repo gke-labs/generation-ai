@@ -66,6 +66,7 @@ import torch
 
 from . import triton_ops
 from .localblobs import _alive
+from .plan import env_text
 
 FORMAT = "vxpu-aoti/1"  # in the cache key: a change here invalidates every package
 NUMERICS_CONFIG = ("deterministic", "prologue_fusion", "emulate_precision_casts")
@@ -241,13 +242,183 @@ def is_toolchain_compile_error(e: BaseException) -> bool:
     return False
 
 
-def compile_package(ep: Any, pt2_path: str) -> None:
+def _parse_cgroup_v2_cpu_max(path: str) -> int | None:
+    """Parses a cgroup v2 cpu.max file into an integer CPU quota, or None if unlimited."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            parts = f.read().strip().split()
+    except OSError:
+        return None
+    if len(parts) < 2 or parts[0] == "max":
+        return None
+    try:
+        quota = int(parts[0])
+        period = int(parts[1])
+    except ValueError:
+        return None
+    if quota <= 0 or period <= 0:
+        return None
+    return max(1, quota // period)
+
+
+def _parse_cgroup_v1_cpu_quota(directory: str) -> int | None:
+    """Parses cgroup v1 cpu.cfs_quota_us and cpu.cfs_period_us into a CPU quota, or None."""
+    try:
+        with open(os.path.join(directory, "cpu.cfs_quota_us"), encoding="utf-8") as f:
+            quota = int(f.read().strip())
+        with open(os.path.join(directory, "cpu.cfs_period_us"), encoding="utf-8") as f:
+            period = int(f.read().strip())
+    except (OSError, ValueError):
+        return None
+    if quota <= 0 or period <= 0:
+        return None
+    return max(1, quota // period)
+
+
+def _ancestor_dirs(root: str, leaf: str) -> list[str]:
+    """Returns directories from leaf up to root inclusive when leaf lies within root."""
+    root_abs = os.path.abspath(root)
+    leaf_abs = os.path.abspath(leaf)
+    try:
+        if os.path.commonpath([root_abs, leaf_abs]) != root_abs:
+            return [root_abs]
+    except ValueError:
+        return [root_abs]
+    dirs: list[str] = []
+    cur = leaf_abs
+    while True:
+        dirs.append(cur)
+        if cur == root_abs:
+            break
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return dirs
+
+
+def _read_proc_cgroup_lines(proc_cgroup: str) -> list[str]:
+    try:
+        with open(proc_cgroup, encoding="utf-8") as f:
+            return [line.strip() for line in f if line.strip()]
+    except OSError:
+        return []
+
+
+def cgroup_cpu_limit(
+    cgroup_root: str = "/sys/fs/cgroup",
+    proc_cgroup: str = "/proc/self/cgroup",
+) -> int | None:
+    """Returns the container's cgroup v2 or v1 CPU quota as whole CPUs, or None if unlimited."""
+    lines = _read_proc_cgroup_lines(proc_cgroup)
+    v2_rel = ""
+    v1_entries: list[tuple[str, str]] = []
+    for line in lines:
+        parts = line.split(":", 2)
+        if len(parts) != 3:
+            continue
+        hierarchy_id, controllers, relpath = parts
+        if hierarchy_id == "0" and controllers == "":
+            v2_rel = relpath
+        elif "cpu" in controllers.split(","):
+            v1_entries.append((controllers, relpath))
+
+    # Cgroup v2: walk from the process's cgroup up to cgroup_root and take the tightest limit.
+    root_abs = os.path.abspath(cgroup_root)
+    v2_leaf = os.path.join(root_abs, v2_rel.lstrip("/")) if v2_rel and v2_rel != "/" else root_abs
+    v2_dirs = _ancestor_dirs(root_abs, v2_leaf) if os.path.isdir(v2_leaf) else [root_abs]
+    limit: int | None = None
+    for directory in v2_dirs:
+        val = _parse_cgroup_v2_cpu_max(os.path.join(directory, "cpu.max"))
+        if val is not None:
+            limit = val if limit is None else min(limit, val)
+    if limit is not None:
+        return limit
+
+    # Cgroup v1: check controller paths listed in proc_cgroup, then standard mount roots.
+    v1_mounts: list[tuple[str, str]] = []
+    for controllers, relpath in v1_entries:
+        for mount in (controllers, "cpu", "cpu,cpuacct"):
+            v1_mounts.append((mount, relpath))
+    for mount in ("cpu", "cpu,cpuacct"):
+        v1_mounts.append((mount, "/"))
+
+    seen_dirs: set[str] = set()
+    for mount, relpath in v1_mounts:
+        mount_root = os.path.join(root_abs, mount)
+        if not os.path.isdir(mount_root):
+            continue
+        leaf = os.path.join(mount_root, relpath.lstrip("/")) if relpath and relpath != "/" else mount_root
+        dirs = _ancestor_dirs(mount_root, leaf) if os.path.isdir(leaf) else [mount_root]
+        for directory in dirs:
+            if directory in seen_dirs:
+                continue
+            seen_dirs.add(directory)
+            val = _parse_cgroup_v1_cpu_quota(directory)
+            if val is not None:
+                limit = val if limit is None else min(limit, val)
+    return limit
+
+
+def available_cpus(
+    cgroup_root: str = "/sys/fs/cgroup",
+    proc_cgroup: str = "/proc/self/cgroup",
+) -> int:
+    """Returns the effective CPU count available to this process, respecting affinity and cgroups."""
+    affinity: int | None = None
+    sched_getaffinity = getattr(os, "sched_getaffinity", None)
+    if callable(sched_getaffinity):
+        try:
+            affinity = len(sched_getaffinity(0))
+        except OSError:
+            affinity = None
+    cpus = affinity if affinity and affinity > 0 else (os.cpu_count() or 1)
+    cgroup_limit = cgroup_cpu_limit(cgroup_root=cgroup_root, proc_cgroup=proc_cgroup)
+    if cgroup_limit is not None:
+        cpus = min(cpus, cgroup_limit)
+    return max(1, cpus)
+
+
+def _default_inductor_compile_threads() -> int:
+    """Returns PyTorch Inductor's unpatched default compile_threads value."""
+    import torch._inductor.config as inductor_config
+
+    return int(inductor_config.decide_compile_threads())
+
+
+def _inductor_compile_patch(max_threads: int | None = None) -> dict[str, Any]:
+    """Returns torch._inductor.config overrides for AOTInductor package compilation.
+
+    Enables deterministic mode and caps compile_threads to the container's
+    effective CPU quota unless the caller or TORCHINDUCTOR_COMPILE_THREADS
+    already configured an explicit value.
+    """
+    import torch._inductor.config as inductor_config
+
+    patch: dict[str, Any] = {"deterministic": True}
+    env_override, _ = env_text("TORCHINDUCTOR_COMPILE_THREADS", None)
+    if env_override is not None:
+        return patch
+
+    current = inductor_config.compile_threads
+    default = _default_inductor_compile_threads()
+    if current is not None and current != default:
+        return patch
+
+    limit = max(1, max_threads) if max_threads is not None else available_cpus()
+    target = min(current, limit) if current is not None else limit
+    if current is None or target < current:
+        patch["compile_threads"] = target
+    return patch
+
+
+def compile_package(ep: Any, pt2_path: str, max_compile_threads: int | None = None) -> None:
     """Compile an ExportedProgram with AOTInductor and atomically place it at pt2_path."""
     import torch._inductor.config as inductor_config
     stem = pt2_path[:-len(".pt2")] if pt2_path.endswith(".pt2") else pt2_path
     staging_file = f"{stem}.{time.time_ns()}.{os.getpid()}.tmp.pt2"
     try:
-        with inductor_config.patch(deterministic=True):
+        with inductor_config.patch(**_inductor_compile_patch(max_compile_threads)):
             torch._inductor.aoti_compile_and_package(ep, package_path=staging_file)
             os.replace(staging_file, pt2_path)
     finally:
@@ -258,14 +429,14 @@ def compile_package(ep: Any, pt2_path: str) -> None:
                 pass
 
 
-def _compile_worker(task: tuple[str, str, str]) -> tuple[str, str | None, bool]:
+def _compile_worker(task: tuple[str, str, str, int | None]) -> tuple[str, str | None, bool]:
     """Worker process: loads an ExportedProgram from ep_path and compiles it."""
-    name, ep_path, pt2_path = task
+    name, ep_path, pt2_path, max_compile_threads = task
     try:
         if not os.path.exists(pt2_path):
             from . import nodes as _nodes, ops as _ops  # register custom ops (vxpu_native, vxpu) in worker process
             ep = torch.export.load(ep_path)
-            compile_package(ep, pt2_path)
+            compile_package(ep, pt2_path, max_compile_threads=max_compile_threads)
         return name, None, False
     except Exception as e:
         return name, str(e), is_toolchain_compile_error(e)
@@ -370,7 +541,8 @@ class Packages:
 
         t_start = time.perf_counter()
         to_build = list(unique_tasks.items())
-        concurrency = self.parallel_builds if self.parallel_builds is not None else (os.cpu_count() or 1)
+        avail_cpus = available_cpus()
+        concurrency = self.parallel_builds if self.parallel_builds is not None else avail_cpus
         concurrency = max(1, min(concurrency, len(to_build)))
 
         if concurrency == 1:
@@ -389,7 +561,7 @@ class Packages:
                     raise RuntimeError(f"failed to load or build package for segment {name}: {e}") from e
         else:
             ep_files: list[str] = []
-            compile_tasks: list[tuple[str, str, str]] = []
+            compile_tasks: list[tuple[str, str, str, int | None]] = []
             try:
                 for key, (name, sub, args, pt2, dynamic_shapes) in to_build:
                     stem = pt2[:-len(".pt2")] if pt2.endswith(".pt2") else pt2
@@ -404,12 +576,17 @@ class Packages:
                                 self.failures[n] = str(e)
                             continue
                         raise RuntimeError(f"failed to load or build package for segment {name}: {e}") from e
-                    compile_tasks.append((name, ep_file, pt2))
+                    compile_tasks.append((name, ep_file, pt2, None))
 
                 if not compile_tasks:
                     return
 
                 actual_concurrency = min(concurrency, len(compile_tasks))
+                worker_threads = max(1, avail_cpus // actual_concurrency)
+                compile_tasks = [
+                    (name, ep_file, pt2, worker_threads)
+                    for name, ep_file, pt2, _ in compile_tasks
+                ]
                 ctx = mp.get_context("spawn")
                 task_queues = [ctx.Queue() for _ in range(actual_concurrency)]
                 rq = ctx.Queue()

@@ -82,7 +82,7 @@ def compile_packages(
     os.makedirs(out_dir, exist_ok=True)
 
     gm = engine.load_dense_decode_artifact(
-        artifact_dir, plan, device=device, program_name=program_name
+        artifact_dir, plan, device=device, program_name=program_name, load_weights=False
     )
     split, host = segments.decode_segments(gm, plan, device=device)
     available_segments = dict(segments.segments_of(split))
@@ -267,7 +267,7 @@ def compile_bodies(
     )
 
     gm = engine.load_dense_decode_artifact(
-        artifact_dir, plan, device=device, program_name=program_name
+        artifact_dir, plan, device=device, program_name=program_name, load_weights=False
     )
     rehydrate.strip_asserts(gm)
     lower.key_cache_dir()
