@@ -1070,7 +1070,8 @@ func TestTensorWorker_LocalAgentRealPythonWorker(t *testing.T) {
 	t.Run("mtls", func(t *testing.T) { runCase(t, true) })
 }
 
-func TestTensorWorker_RemoteFrontendParity(t *testing.T) {
+func startRouterWithRealWorker(t *testing.T, checkImport string) (string, string, string) {
+	t.Helper()
 	root := findRouterTestGitRoot()
 	if root == "" {
 		t.Skip("repo root with vxpu/python not found")
@@ -1078,10 +1079,10 @@ func TestTensorWorker_RemoteFrontendParity(t *testing.T) {
 	pyBin := findRouterTestPythonBin(root)
 	pyPath := filepath.Join(root, "vxpu/python")
 
-	checkCmd := exec.Command(pyBin, "-c", "import vxpu.remote, transformers")
+	checkCmd := exec.Command(pyBin, "-c", checkImport)
 	checkCmd.Env = append(os.Environ(), "PYTHONPATH="+pyPath)
 	if out, err := checkCmd.CombinedOutput(); err != nil {
-		t.Skipf("python vxpu.remote/transformers unavailable: %v (%s)", err, strings.TrimSpace(string(out)))
+		t.Skipf("python dependencies unavailable (%s): %v (%s)", checkImport, err, strings.TrimSpace(string(out)))
 	}
 
 	ctx := t.Context()
@@ -1131,9 +1132,25 @@ func TestTensorWorker_RemoteFrontendParity(t *testing.T) {
 		_ = routerLis.Close()
 	})
 
+	return pyBin, pyPath, routerLis.Addr().String()
+}
+
+func envWithoutCUDA(baseEnv []string) []string {
+	out := make([]string, 0, len(baseEnv)+1)
+	for _, kv := range baseEnv {
+		if !strings.HasPrefix(kv, "CUDA_VISIBLE_DEVICES=") {
+			out = append(out, kv)
+		}
+	}
+	return append(out, "CUDA_VISIBLE_DEVICES=")
+}
+
+func TestTensorWorker_RemoteFrontendParity(t *testing.T) {
+	pyBin, pyPath, routerAddr := startRouterWithRealWorker(t, "import vxpu.remote, transformers")
+	ctx := t.Context()
+
 	refFile := filepath.Join(t.TempDir(), "ref.pt")
 	reqDevice := os.Getenv("VXPU_TEST_DEVICE")
-	routerAddr := routerLis.Addr().String()
 
 	const refScript = `
 import sys, torch
@@ -1297,19 +1314,171 @@ assert s4_diff <= 1e-6, f"s4_diff={s4_diff}"
 
 	// Hide local GPUs from the client process so it behaves like a CPU-only notebook
 	// communicating exclusively with vxpu-router -> vxpu-agent -> worker.
-	remoteEnv := make([]string, 0, len(baseEnv)+1)
-	for _, kv := range baseEnv {
-		if !strings.HasPrefix(kv, "CUDA_VISIBLE_DEVICES=") {
-			remoteEnv = append(remoteEnv, kv)
-		}
-	}
-	remoteEnv = append(remoteEnv, "CUDA_VISIBLE_DEVICES=")
-
 	remCmd := exec.CommandContext(ctx, pyBin, "-c", remoteScript, refFile, routerAddr, reqDevice)
-	remCmd.Env = remoteEnv
+	remCmd.Env = envWithoutCUDA(baseEnv)
 	remOut, err := remCmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("remote passthrough script failed: %v\n%s", err, string(remOut))
+	}
+	t.Logf("%s", strings.TrimSpace(string(remOut)))
+}
+
+func TestTensorWorker_TorchAoQuantizationParity(t *testing.T) {
+	pyBin, pyPath, routerAddr := startRouterWithRealWorker(t, "import vxpu.remote, transformers, torchao")
+	ctx := t.Context()
+
+	tmpDir := t.TempDir()
+	srcDir := filepath.Join(tmpDir, "src")
+	refFile := filepath.Join(tmpDir, "ref.pt")
+	outDir := filepath.Join(tmpDir, "quantized")
+	reqDevice := os.Getenv("VXPU_TEST_DEVICE")
+
+	const localRefScript = `
+import os, sys, torch
+from torchao.quantization import Int8Tensor, Int8WeightOnlyConfig
+from transformers import AutoModelForCausalLM, Qwen2Config, Qwen2ForCausalLM, TorchAoConfig
+
+os.environ["USE_HUB_KERNELS"] = "0"
+src_dir, ref_path, req_device = sys.argv[1], sys.argv[2], sys.argv[3]
+dev = "cuda" if (req_device == "cuda" or (req_device == "" and torch.cuda.is_available())) else "cpu"
+if req_device == "cuda":
+    assert torch.cuda.is_available(), "VXPU_TEST_DEVICE=cuda but torch.cuda.is_available() is False"
+card = torch.cuda.get_device_name(0) if dev == "cuda" else "cpu"
+
+torch.manual_seed(0)
+cfg = Qwen2Config(
+    vocab_size=64,
+    hidden_size=64,
+    intermediate_size=128,
+    num_hidden_layers=2,
+    num_attention_heads=4,
+    num_key_value_heads=2,
+)
+Qwen2ForCausalLM(cfg).to(torch.bfloat16).eval().save_pretrained(src_dir)
+
+ids = torch.tensor([[1, 5, 9, 13]], dtype=torch.long)
+quantization_config = TorchAoConfig(Int8WeightOnlyConfig())
+model = AutoModelForCausalLM.from_pretrained(
+    src_dir,
+    dtype=torch.bfloat16,
+    device_map=dev,
+    quantization_config=quantization_config,
+).eval()
+
+with torch.no_grad():
+    logits = model(ids.to(dev)).logits.cpu()
+    gen_ids = model.generate(ids.to(dev), max_new_tokens=8, do_sample=False).cpu()
+
+quant_weights = {}
+for name, mod in model.named_modules():
+    w = getattr(mod, "weight", None)
+    if isinstance(w, Int8Tensor):
+        quant_weights[name] = (w.qdata.detach().cpu(), w.scale.detach().cpu())
+assert len(quant_weights) == 14, f"expected 14 quantized linear layers, got {len(quant_weights)}"
+
+torch.save({
+    "dev": dev,
+    "card": card,
+    "ids": ids,
+    "logits": logits,
+    "gen_ids": gen_ids,
+    "quant_weights": quant_weights,
+}, ref_path)
+print(f"LOCAL_TORCHAO_REF device={dev} card={card!r} quantized_layers={len(quant_weights)} tokens={gen_ids.tolist()}")
+`
+
+	const remoteQuantScript = `
+import os, sys, torch, vxpu
+from torchao.quantization import Int8Tensor, Int8WeightOnlyConfig
+from transformers import AutoModelForCausalLM, TorchAoConfig
+
+src_dir, ref_path, out_dir, router_addr, req_device = sys.argv[1:6]
+assert not torch.cuda.is_available(), "remote client must have no local CUDA visible"
+ref = torch.load(ref_path, map_location="cpu", weights_only=False)
+ids = ref["ids"]
+
+with vxpu.remote.enable(router=router_addr, device=req_device) as sess:
+    assert torch.cuda.is_available(), "torch.cuda.is_available() should be True while enabled"
+    if req_device == "cuda":
+        assert sess.remote_device.startswith("cuda:"), f"unexpected remote_device={sess.remote_device}"
+    quantization_config = TorchAoConfig(Int8WeightOnlyConfig())
+    model = AutoModelForCausalLM.from_pretrained(
+        src_dir,
+        dtype=torch.bfloat16,
+        device_map="cuda",
+        quantization_config=quantization_config,
+    ).eval()
+
+    remote_layers = 0
+    for _, mod in model.named_modules():
+        w = getattr(mod, "weight", None)
+        if isinstance(w, Int8Tensor):
+            assert isinstance(w.qdata, vxpu.remote.RemoteTensor), "qdata must live on remote worker"
+            assert isinstance(w.scale, vxpu.remote.RemoteTensor), "scale must live on remote worker"
+            remote_layers += 1
+    assert remote_layers == len(ref["quant_weights"]), f"remote_layers={remote_layers}"
+
+    with torch.no_grad():
+        rem_logits = model(ids.to("cuda")).logits.cpu()
+        rem_gen = model.generate(ids.to("cuda"), max_new_tokens=8, do_sample=False).cpu()
+
+    model.cpu()
+    model.save_pretrained(out_dir)
+    remote_dev = sess.remote_device
+
+assert not torch.cuda.is_available(), "torch.cuda.is_available() must restore after disable()"
+assert os.path.exists(os.path.join(out_dir, "model.safetensors")), "missing model.safetensors"
+assert os.path.exists(os.path.join(out_dir, "config.json")), "missing config.json"
+
+reloaded = AutoModelForCausalLM.from_pretrained(out_dir, dtype=torch.bfloat16, device_map="cpu").eval()
+with torch.no_grad():
+    rel_gen = reloaded.generate(ids, max_new_tokens=8, do_sample=False)
+
+all_qdata_exact = True
+max_scale_diff = 0.0
+checked = 0
+for name, mod in reloaded.named_modules():
+    w = getattr(mod, "weight", None)
+    if isinstance(w, Int8Tensor):
+        ref_q, ref_s = ref["quant_weights"][name]
+        if not torch.equal(w.qdata, ref_q):
+            all_qdata_exact = False
+        max_scale_diff = max(max_scale_diff, (w.scale.float() - ref_s.float()).abs().max().item())
+        checked += 1
+assert checked == len(ref["quant_weights"]), f"checked={checked}"
+
+logits_diff = (rem_logits.float() - ref["logits"].float()).abs().max().item()
+greedy_match = bool(torch.equal(rem_gen, ref["gen_ids"]))
+reload_match = bool(torch.equal(rel_gen, ref["gen_ids"]))
+
+print(
+    f"TORCHAO_PARITY ref_card={ref['card']!r} worker_device={remote_dev} "
+    f"quantized_layers={checked} qdata_exact={all_qdata_exact} "
+    f"scale_max_diff={max_scale_diff:.3e} logits_max_diff={logits_diff:.3e} "
+    f"greedy_match={greedy_match} reload_match={reload_match} tokens={rem_gen.tolist()}"
+)
+assert all_qdata_exact, "remote INT8 qdata did not match local reference"
+assert max_scale_diff <= 1e-6, f"max_scale_diff={max_scale_diff}"
+assert logits_diff <= 1e-3, f"logits_diff={logits_diff}"
+assert greedy_match, f"remote greedy tokens {rem_gen.tolist()} != local {ref['gen_ids'].tolist()}"
+assert reload_match, f"reloaded greedy tokens {rel_gen.tolist()} != local {ref['gen_ids'].tolist()}"
+`
+
+	baseEnv := append(os.Environ(), "PYTHONPATH="+pyPath, "PYTHONDONTWRITEBYTECODE=1")
+
+	refCmd := exec.CommandContext(ctx, pyBin, "-c", localRefScript, srcDir, refFile, reqDevice)
+	refCmd.Env = baseEnv
+	refOut, err := refCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("local TorchAO reference script failed: %v\n%s", err, string(refOut))
+	}
+	t.Logf("%s", strings.TrimSpace(string(refOut)))
+
+	remCmd := exec.CommandContext(ctx, pyBin, "-c", remoteQuantScript, srcDir, refFile, outDir, routerAddr, reqDevice)
+	remCmd.Env = envWithoutCUDA(baseEnv)
+	remOut, err := remCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("remote TorchAO quantization script failed: %v\n%s", err, string(remOut))
 	}
 	t.Logf("%s", strings.TrimSpace(string(remOut)))
 }
