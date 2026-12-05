@@ -55,6 +55,7 @@ updates:
       - "/experiments/scalingpolicy/images/test-memcache-server"
       - "/github-actions-runner"
       - "/modelstore/images/modelstore"
+      - "/vxpu/images/pki-init"
       - "/vxpu/images/router"
     schedule:
       interval: "daily"
