@@ -680,11 +680,10 @@ func checkShippable(manifestJSON []byte) error {
 	return nil
 }
 
-// cmdMirror asks modelstore (the cluster's weight store) to import a
-// Hugging Face repository, so that its weights are pulled from the Hub
-// once and every executor, reference run and vLLM pod reads them from
-// the bucket. It returns when the import is done; the Model object
-// (`kubectl get models`) shows progress meanwhile.
+// cmdMirror asks modelstore to import a Hugging Face repository so modelstore
+// pulls the weights from the Hub once for executors, reference runs, and vLLM
+// pods to share. It polls modelstore and streams import progress until the
+// import finishes or fails.
 func cmdMirror(ctx context.Context, args []string) error {
 	flags := flag.NewFlagSet("mirror", flag.ContinueOnError)
 	namespace := flags.String("namespace", "modelstore", "namespace of the modelstore Service")
@@ -709,7 +708,7 @@ func cmdMirror(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("importing %s@%s into modelstore as Model %s (kubectl get models -w)\n", repo, revision, name)
+	fmt.Printf("importing %s@%s into modelstore repository %s (streaming progress until complete)\n", repo, revision, name)
 	last := weightstore.ModelStatus{}
 	for {
 		st, err := store.GetModelStatus(ctx, name)

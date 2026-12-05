@@ -346,8 +346,8 @@ func (c *Client) putClearedManifest(ctx context.Context, repo, tag string) error
 	})
 }
 
-// WaitForImport polls the Model object of an import until it is Ready,
-// and fails if the import failed.
+// WaitForImport polls modelstore for the import status of name until it reaches
+// Ready, and returns an error if the import fails.
 func (c *Client) WaitForImport(ctx context.Context, name string, every time.Duration) (ModelStatus, error) {
 	for {
 		status, err := c.GetModelStatus(ctx, name)

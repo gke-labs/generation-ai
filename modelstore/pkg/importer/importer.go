@@ -401,7 +401,7 @@ type Progress struct {
 }
 
 // ImportRepo brings every file of a Hub repository revision into the
-// store and returns the Model files (with digests) for it. LFS files
+// store and returns the imported files with their digests. LFS files
 // are fetched by their published sha256 and verified; other files
 // (configs, tokenizers) are hashed as they stream. report, if set, is
 // called after each file.
