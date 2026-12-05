@@ -15,6 +15,7 @@
 package router
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -349,4 +350,58 @@ func TestMergeStaticSiteDirsPreservesGenuineSuffixedKey(t *testing.T) {
 		}
 	}
 	assertStaticSiteIntegrity(t, mergedDir, nil)
+}
+
+func TestStaticAndMergeSlugConsistencyWithBenchmarkCollision(t *testing.T) {
+	// Snapshot A has FleetModel "org/foo-bar"; Snapshot B has a benchmark-only entry
+	// "org/foo_bar" whose normalized base slug collides with "org/foo-bar".
+	snapA := &StaticSiteSnapshot{
+		Status: &pb.RouterStatus{
+			Models: []*pb.FleetModel{{Model: "org/foo-bar"}},
+			Instances: []*pb.FleetInstance{{
+				Key:   "inst-a",
+				Model: "org/foo-bar",
+				Phase: pb.InstancePhase_INSTANCE_PHASE_PASSED,
+			}},
+		},
+		Metadata: &pb.StaticSnapshotMetadata{CapturedAtRfc3339: "2026-12-05T00:00:00Z"},
+	}
+	snapB := &StaticSiteSnapshot{
+		Status: &pb.RouterStatus{},
+		Metadata: &pb.StaticSnapshotMetadata{
+			CapturedAtRfc3339: "2026-12-05T00:01:00Z",
+			Benchmarks: []*pb.BenchmarkSummary{{
+				Model:       "org/foo_bar",
+				MachineKind: "gpu:nvidia l4",
+				TokensMatch: true,
+				Modes:       []*pb.BenchmarkModeResult{{Name: "Optimized (--goal=speed)", TokPerSec: 50.0, MsPerToken: 20.0}},
+			}},
+		},
+	}
+
+	merged, err := MergeStaticSites(snapA, snapB)
+	if err != nil {
+		t.Fatalf("MergeStaticSites: %v", err)
+	}
+	outDir := t.TempDir()
+	if err := WriteStaticSite(outDir, merged); err != nil {
+		t.Fatalf("WriteStaticSite: %v", err)
+	}
+
+	status := readProtoJSONFile[pb.RouterStatus](t, filepath.Join(outDir, "status.json"))
+	if len(status.GetModels()) != 1 || len(status.GetInstances()) != 1 {
+		t.Fatalf("unexpected merged status: %+v", status)
+	}
+	modelSlug := status.GetModels()[0].GetSlug()
+	instSlug := status.GetInstances()[0].GetModelSlug()
+	if modelSlug == "" || modelSlug == "org-foo-bar" {
+		t.Fatalf("expected collision-disambiguated slug in status.json, got %q", modelSlug)
+	}
+	if instSlug != modelSlug {
+		t.Errorf("status.json instance ModelSlug = %q, want %q", instSlug, modelSlug)
+	}
+	if _, err := os.Stat(filepath.Join(outDir, "models", modelSlug, "index.html")); err != nil {
+		t.Errorf("expected models/%s/index.html matching status.json slug: %v", modelSlug, err)
+	}
+	assertStaticSiteIntegrity(t, outDir, nil)
 }

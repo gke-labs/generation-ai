@@ -89,37 +89,18 @@ func MergeStaticSites(snaps ...*StaticSiteSnapshot) (*StaticSiteSnapshot, error)
 	merged.Status.Models = mergeFleetModels(snaps)
 	merged.Status.Instances = mergeFleetInstances(snaps, merged.Plans, merged.Estimates)
 	merged.Metadata = normalizeSnapshotMetadata(mergeSnapshotMetadata(snaps))
-	reconcileMergedModelFields(merged.Status, merged.Estimates)
+	reconcileMergedModelFields(merged.Status, merged.Metadata, merged.Estimates)
 	return merged, nil
 }
 
-func reconcileMergedModelFields(status *pb.RouterStatus, estimates map[string]*pb.InstanceEstimates) {
-	names := make([]string, 0, len(status.GetModels())+len(status.GetInstances()))
+func reconcileMergedModelFields(status *pb.RouterStatus, meta *pb.StaticSnapshotMetadata, estimates map[string]*pb.InstanceEstimates) {
+	applyResolvedSlugs(status, assignStaticModelSlugs(status, meta))
+	aggByModel := summarizeStaticModelMetrics(status.GetInstances(), nil)
 	for _, m := range status.GetModels() {
-		names = append(names, m.GetModel())
-	}
-	for _, inst := range status.GetInstances() {
-		names = append(names, inst.GetModel())
-	}
-	slugs := assignModelSlugs(names)
-
-	execCounts := make(map[string]int32)
-	bestTok := make(map[string]float64)
-	for _, inst := range status.GetInstances() {
-		if inst.GetModel() == "" {
-			continue
-		}
-		inst.ModelSlug = slugs[inst.GetModel()]
-		execCounts[inst.GetModel()]++
-		if inst.GetMeasuredTokPerSec() > bestTok[inst.GetModel()] {
-			bestTok[inst.GetModel()] = inst.GetMeasuredTokPerSec()
-		}
-	}
-	for _, m := range status.GetModels() {
-		m.Slug = slugs[m.GetModel()]
-		m.ActiveExecutorCount = execCounts[m.GetModel()]
-		if bestTok[m.GetModel()] > m.BestMeasuredTokPerSec {
-			m.BestMeasuredTokPerSec = bestTok[m.GetModel()]
+		agg := aggByModel[m.GetModel()]
+		m.ActiveExecutorCount = agg.execCount
+		if agg.liveBestTok > m.BestMeasuredTokPerSec {
+			m.BestMeasuredTokPerSec = agg.liveBestTok
 		}
 		if m.DenseBytes == 0 && m.ActiveDecodeBytes == 0 {
 			if est := bestEstimatesForModel(m.GetModel(), status.GetInstances(), estimates); est != nil {

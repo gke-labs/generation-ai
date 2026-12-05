@@ -16,6 +16,7 @@ package router
 
 import (
 	"bytes"
+	"context"
 	_ "embed"
 	stderrors "errors"
 	"fmt"
@@ -256,7 +257,7 @@ func (s *Server) ManagementHandler() http.Handler {
 }
 
 func (s *Server) handleMgmtIndex(w http.ResponseWriter, r *http.Request) {
-	st := s.RouterStatus()
+	st := s.routerStatus(r.Context())
 	if acceptsJSON(r) {
 		writeProtoJSON(w, r, st)
 		return
@@ -291,20 +292,12 @@ func (s *Server) handleMgmtInstancePlan(w http.ResponseWriter, r *http.Request) 
 	}
 	opts := kernelplan.TreeHTMLOptions{FleetHref: "/"}
 	if s.reconciler != nil {
-		if data, ok := s.reconciler.InstancePlan(key); ok {
-			if data.ManifestJSON != "" && data.BindingJSON != "" {
-				opts.EstimatesHref = "/instances/" + url.PathEscape(key) + "/estimates"
-			}
-			modelName := data.Model
-			if modelName == "" {
-				s.mu.RLock()
-				modelName = s.keyModel[key].Model
-				s.mu.RUnlock()
-			}
-			if modelName != "" {
-				opts.ModelHref = "/models/" + url.PathEscape(s.liveModelSlug(modelName))
-			}
+		if data, ok := s.reconciler.InstancePlan(key); ok && data.ManifestJSON != "" && data.BindingJSON != "" {
+			opts.EstimatesHref = "/instances/" + url.PathEscape(key) + "/estimates"
 		}
+	}
+	if modelName := s.liveInstanceModelName(key); modelName != "" {
+		opts.ModelHref = "/models/" + url.PathEscape(s.liveModelSlug(r.Context(), modelName))
 	}
 	htmlBytes, err := kernelplan.RenderTreeHTMLWithOptions(tree, opts)
 	if err != nil {
@@ -318,8 +311,19 @@ func (s *Server) handleMgmtInstancePlan(w http.ResponseWriter, r *http.Request) 
 	}
 }
 
-func (s *Server) liveModelSlug(modelName string) string {
-	for _, m := range s.RouterStatus().GetModels() {
+func (s *Server) liveInstanceModelName(key string) string {
+	if s.reconciler != nil {
+		if data, ok := s.reconciler.InstancePlan(key); ok && data.Model != "" {
+			return data.Model
+		}
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.keyModel[key].Model
+}
+
+func (s *Server) liveModelSlug(ctx context.Context, modelName string) string {
+	for _, m := range s.routerStatus(ctx).GetModels() {
 		if m.GetModel() == modelName && m.GetSlug() != "" {
 			return m.GetSlug()
 		}
@@ -357,7 +361,7 @@ func (s *Server) snapshotMgmtState() serverMgmtSnapshot {
 	}
 }
 
-func (snap *serverMgmtSnapshot) hardwareInfo(endpoint string) (machineName, accelerator, machineKind string) {
+func (snap *serverMgmtSnapshot) hardwareInfo(ctx context.Context, endpoint string) (string, string, string) {
 	if endpoint == "" {
 		return "", "", ""
 	}
@@ -365,50 +369,69 @@ func (snap *serverMgmtSnapshot) hardwareInfo(endpoint string) (machineName, acce
 	if !ok {
 		return "", "", ""
 	}
+	var machineName, accelerator string
 	m := info.Machine
 	if m == nil && info.Probe != nil {
 		m = machines.Match(info.Probe)
 	}
 	if m != nil {
 		machineName = m.Name
-		if m.GPU != nil && m.GPUCount > 0 {
-			accelerator = fmt.Sprintf("%dx %s", m.GPUCount, m.GPU.Name)
-		} else if m.CPU.Model != "" {
-			if m.CPU.Threads > 0 {
-				accelerator = fmt.Sprintf("%d vCPU %s", m.CPU.Threads, m.CPU.Model)
-			} else {
-				accelerator = m.CPU.Model
-			}
-		}
+		accelerator = catalogMachineAccelerator(m)
 	} else if info.Probe != nil {
-		if gpu := strings.TrimSpace(info.Probe.GetGpu()); gpu != "" {
-			cnt := max(info.Probe.GetGpuCount(), 1)
-			accelerator = fmt.Sprintf("%dx %s", cnt, gpu)
-		} else if cpu := strings.TrimSpace(info.Probe.GetCpu()); cpu != "" {
-			accelerator = cpu
-		}
+		accelerator = probeAccelerator(info.Probe)
 	}
 	mk, err := executorMachineKind(&info)
 	if err != nil {
-		klog.V(2).InfoS("Executor machine kind unavailable", "endpoint", endpoint, "error", err)
+		klog.FromContext(ctx).V(2).Info("Executor machine kind unavailable", "endpoint", endpoint, "error", err)
 		return machineName, accelerator, ""
 	}
 	return machineName, accelerator, mk
+}
+
+func catalogMachineAccelerator(m *machines.Machine) string {
+	if m.GPU != nil && m.GPUCount > 0 {
+		return fmt.Sprintf("%dx %s", m.GPUCount, m.GPU.Name)
+	}
+	if m.CPU.Model == "" {
+		return ""
+	}
+	if m.CPU.Threads > 0 {
+		return fmt.Sprintf("%d vCPU %s", m.CPU.Threads, m.CPU.Model)
+	}
+	return m.CPU.Model
+}
+
+func probeAccelerator(p *pb.Probe) string {
+	if gpu := strings.TrimSpace(p.GetGpu()); gpu != "" {
+		cnt := max(p.GetGpuCount(), 1)
+		return fmt.Sprintf("%dx %s", cnt, gpu)
+	}
+	return strings.TrimSpace(p.GetCpu())
 }
 
 // RouterStatus returns a point-in-time read-only snapshot of registered and active
 // models alongside each physical instance's status. It reads strictly from
 // in-memory state and never holds locks across network or Kubernetes API calls.
 func (s *Server) RouterStatus() *pb.RouterStatus {
+	return s.routerStatus(context.Background())
+}
+
+func (s *Server) routerStatus(ctx context.Context) *pb.RouterStatus {
 	var reconcilerSnaps []InstanceSnapshot
 	if s.reconciler != nil {
 		reconcilerSnaps = s.reconciler.Snapshot()
 	}
 	srvSnap := s.snapshotMgmtState()
-	instances := buildFleetInstances(reconcilerSnaps, &srvSnap)
+	instances := buildFleetInstances(ctx, reconcilerSnaps, &srvSnap)
 	models := buildFleetModels(&srvSnap, instances)
+	s.populateFleetModelSummaries(ctx, models, instances)
+	return &pb.RouterStatus{
+		Models:    models,
+		Instances: instances,
+	}
+}
 
-	// Assign deterministic, collision-free model slugs across all models and instances.
+func (s *Server) populateFleetModelSummaries(ctx context.Context, models []*pb.FleetModel, instances []*pb.FleetInstance) {
 	allNames := make([]string, 0, len(models)+len(instances))
 	for _, m := range models {
 		allNames = append(allNames, m.GetModel())
@@ -426,36 +449,24 @@ func (s *Server) RouterStatus() *pb.RouterStatus {
 		bestTokSec  float64
 	}
 	statsByModel := make(map[string]*modelStats, len(models))
-	getStats := func(name string) *modelStats {
-		st, ok := statsByModel[name]
-		if !ok {
-			st = &modelStats{}
-			statsByModel[name] = st
-		}
-		return st
-	}
-
 	for _, inst := range instances {
-		if inst.Model != "" {
-			inst.ModelSlug = slugs[inst.Model]
-			ms := getStats(inst.Model)
-			ms.execCount++
-			if inst.MeasuredTokPerSec > ms.bestTokSec {
-				ms.bestTokSec = inst.MeasuredTokPerSec
-			}
-			if ms.denseBytes == 0 && ms.activeBytes == 0 && inst.HasEstimates && s.reconciler != nil {
-				if data, ok := s.reconciler.InstancePlan(inst.Key); ok && data.ManifestJSON != "" && data.BindingJSON != "" {
-					art, err := planner.ReadArtifact([]byte(data.ManifestJSON), []byte(data.BindingJSON))
-					if err != nil {
-						klog.V(2).InfoS("Skipping model weight summary for unreadable artifact", "key", inst.Key, "model", inst.Model, "error", err)
-					} else {
-						ms.denseBytes, ms.expertBytes, ms.activeBytes = planner.ArtifactWeightSummary(art)
-					}
-				}
-			}
+		if inst.Model == "" {
+			continue
+		}
+		inst.ModelSlug = slugs[inst.Model]
+		ms, ok := statsByModel[inst.Model]
+		if !ok {
+			ms = &modelStats{}
+			statsByModel[inst.Model] = ms
+		}
+		ms.execCount++
+		if inst.MeasuredTokPerSec > ms.bestTokSec {
+			ms.bestTokSec = inst.MeasuredTokPerSec
+		}
+		if ms.denseBytes == 0 && ms.activeBytes == 0 && inst.HasEstimates {
+			ms.denseBytes, ms.expertBytes, ms.activeBytes = s.artifactWeightSummaryForInstance(ctx, inst.Key, inst.Model)
 		}
 	}
-
 	for _, m := range models {
 		m.Slug = slugs[m.Model]
 		if ms, ok := statsByModel[m.Model]; ok {
@@ -466,14 +477,25 @@ func (s *Server) RouterStatus() *pb.RouterStatus {
 			m.BestMeasuredTokPerSec = ms.bestTokSec
 		}
 	}
-
-	return &pb.RouterStatus{
-		Models:    models,
-		Instances: instances,
-	}
 }
 
-func reconcilerFleetInstance(snap InstanceSnapshot, srv *serverMgmtSnapshot) *pb.FleetInstance {
+func (s *Server) artifactWeightSummaryForInstance(ctx context.Context, key, model string) (int64, int64, int64) {
+	if s.reconciler == nil {
+		return 0, 0, 0
+	}
+	data, ok := s.reconciler.InstancePlan(key)
+	if !ok || data.ManifestJSON == "" || data.BindingJSON == "" {
+		return 0, 0, 0
+	}
+	art, err := planner.ReadArtifact([]byte(data.ManifestJSON), []byte(data.BindingJSON))
+	if err != nil {
+		klog.FromContext(ctx).V(2).Info("Skipping model weight summary for unreadable artifact", "key", key, "model", model, "error", err)
+		return 0, 0, 0
+	}
+	return planner.ArtifactWeightSummary(art)
+}
+
+func reconcilerFleetInstance(ctx context.Context, snap InstanceSnapshot, srv *serverMgmtSnapshot) *pb.FleetInstance {
 	model := snap.Model
 	artifact := ""
 	if ref, ok := srv.keyModel[snap.Key]; ok {
@@ -490,7 +512,7 @@ func reconcilerFleetInstance(snap InstanceSnapshot, srv *serverMgmtSnapshot) *pb
 	if !snap.Status.NextAttempt.IsZero() {
 		nextAttempt = snap.Status.NextAttempt.UTC().Format(time.RFC3339)
 	}
-	machineName, accelerator, machineKind := srv.hardwareInfo(snap.Endpoint)
+	machineName, accelerator, machineKind := srv.hardwareInfo(ctx, snap.Endpoint)
 	live := srv.metrics[snap.Key]
 	msPerTok, tokPerSec := live.averageLatency()
 	return &pb.FleetInstance{
@@ -515,12 +537,12 @@ func reconcilerFleetInstance(snap InstanceSnapshot, srv *serverMgmtSnapshot) *pb
 	}
 }
 
-func buildFleetInstances(reconcilerSnaps []InstanceSnapshot, srv *serverMgmtSnapshot) []*pb.FleetInstance {
+func buildFleetInstances(ctx context.Context, reconcilerSnaps []InstanceSnapshot, srv *serverMgmtSnapshot) []*pb.FleetInstance {
 	instances := make([]*pb.FleetInstance, 0, len(reconcilerSnaps))
 	seen := make(map[string]bool, len(reconcilerSnaps))
 	for _, snap := range reconcilerSnaps {
 		seen[snap.Key] = true
-		instances = append(instances, reconcilerFleetInstance(snap, srv))
+		instances = append(instances, reconcilerFleetInstance(ctx, snap, srv))
 	}
 
 	// Include external executor instances that do not yet run through the reconciler.
@@ -543,7 +565,7 @@ func buildFleetInstances(reconcilerSnaps []InstanceSnapshot, srv *serverMgmtSnap
 		if ms.err != nil {
 			lastErr = ms.err.Error()
 		}
-		machineName, accelerator, machineKind := srv.hardwareInfo(ep)
+		machineName, accelerator, machineKind := srv.hardwareInfo(ctx, ep)
 		live := srv.metrics[key]
 		msPerTok, tokPerSec := live.averageLatency()
 		instances = append(instances, &pb.FleetInstance{

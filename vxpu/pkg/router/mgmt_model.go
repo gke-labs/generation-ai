@@ -31,6 +31,7 @@ import (
 	"k8s.io/klog/v2"
 
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/machines"
 )
 
 //go:embed mgmtui/model.html
@@ -140,7 +141,7 @@ type modelRenderOptions struct {
 	// Static holds read-only snapshot metadata in static export mode, or nil in live mode.
 	Static *pb.StaticSnapshotMetadata
 	// InstanceHref builds the link to an instance's plan or estimates page and optional JSON link.
-	InstanceHref func(key, page string) (htmlHref, jsonHref string)
+	InstanceHref func(key, page string) (string, string)
 }
 
 type modelEstimateRow struct {
@@ -187,12 +188,6 @@ type modelPageView struct {
 	BestMeasuredLabel string
 	// FeasibleCount is the number of catalog machines that fit the model.
 	FeasibleCount int
-	// InfeasibleCount is the number of catalog machines that cannot fit the model.
-	InfeasibleCount int
-	// GPUCount is the number of GPU machines in the catalog comparison.
-	GPUCount int
-	// CPUCount is the number of pure-CPU machines in the catalog comparison.
-	CPUCount int
 	// Chart holds the precomputed inline SVG chart (with measured overlays when present).
 	Chart *estimatesChart
 	// EstimateRows pairs each catalog hardware estimate with any measured points for that machine.
@@ -227,7 +222,7 @@ func (s *Server) handleMgmtModelDetail(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) modelDetailBySlug(ctx context.Context, slug string) (*pb.ModelDetail, bool) {
-	st := s.RouterStatus()
+	st := s.routerStatus(ctx)
 	var matchedModel string
 	for _, m := range st.GetModels() {
 		if m.GetSlug() == slug {
@@ -239,37 +234,38 @@ func (s *Server) modelDetailBySlug(ctx context.Context, slug string) (*pb.ModelD
 		return nil, false
 	}
 
+	est := s.bestLiveEstimatesForModel(ctx, matchedModel, st.GetInstances())
+	return buildModelDetail(matchedModel, slug, st.GetModels(), st.GetInstances(), est, nil), true
+}
+
+func (s *Server) bestLiveEstimatesForModel(ctx context.Context, modelName string, instances []*pb.FleetInstance) *pb.InstanceEstimates {
 	log := klog.FromContext(ctx)
-	var est *pb.InstanceEstimates
-	// Prefer a passing instance when choosing which instance's estimates to display.
 	var fallbackKey string
-	for _, inst := range st.GetInstances() {
-		if inst.GetModel() != matchedModel || !inst.GetHasEstimates() {
+	for _, inst := range instances {
+		if inst.GetModel() != modelName || !inst.GetHasEstimates() {
 			continue
 		}
 		if inst.GetPhase() == pb.InstancePhase_INSTANCE_PHASE_PASSED {
 			e, _, err := s.instanceEstimates(inst.GetKey())
 			if err != nil {
-				log.V(2).Info("Skipping passing instance estimates for model detail", "key", inst.GetKey(), "model", matchedModel, "error", err)
+				log.V(2).Info("Skipping passing instance estimates for model detail", "key", inst.GetKey(), "model", modelName, "error", err)
 				continue
 			}
-			est = e
-			break
+			return e
 		}
 		if fallbackKey == "" {
 			fallbackKey = inst.GetKey()
 		}
 	}
-	if est == nil && fallbackKey != "" {
-		e, _, err := s.instanceEstimates(fallbackKey)
-		if err != nil {
-			log.V(2).Info("Skipping fallback instance estimates for model detail", "key", fallbackKey, "model", matchedModel, "error", err)
-		} else {
-			est = e
-		}
+	if fallbackKey == "" {
+		return nil
 	}
-
-	return buildModelDetail(matchedModel, slug, st.GetModels(), st.GetInstances(), est, nil), true
+	e, _, err := s.instanceEstimates(fallbackKey)
+	if err != nil {
+		log.V(2).Info("Skipping fallback instance estimates for model detail", "key", fallbackKey, "model", modelName, "error", err)
+		return nil
+	}
+	return e
 }
 
 func buildModelDetail(
@@ -283,9 +279,17 @@ func buildModelDetail(
 		Model: modelName,
 		Slug:  slug,
 	}
+	applyModelMetadata(detail, models)
+	applyModelInstances(detail, instances)
+	applyModelEstimates(detail, est)
+	applyModelBenchmarks(detail, benchmarks)
+	detail.Measured = buildMeasuredHardwarePoints(detail)
+	return detail
+}
 
+func applyModelMetadata(detail *pb.ModelDetail, models []*pb.FleetModel) {
 	for _, m := range models {
-		if m.GetModel() != modelName {
+		if m.GetModel() != detail.Model {
 			continue
 		}
 		if detail.Commit == "" && m.GetCommit() != "" {
@@ -304,14 +308,16 @@ func buildModelDetail(
 			detail.ActiveDecodeBytes = m.GetActiveDecodeBytes()
 		}
 	}
+}
 
+func applyModelInstances(detail *pb.ModelDetail, instances []*pb.FleetInstance) {
 	for _, inst := range instances {
-		if inst.GetModel() != modelName {
+		if inst.GetModel() != detail.Model {
 			continue
 		}
 		cp := proto.Clone(inst).(*pb.FleetInstance)
 		if cp.ModelSlug == "" {
-			cp.ModelSlug = slug
+			cp.ModelSlug = detail.Slug
 		}
 		detail.Instances = append(detail.Instances, cp)
 		if detail.Artifact == "" && cp.GetArtifact() != "" {
@@ -324,33 +330,38 @@ func buildModelDetail(
 			detail.CurrentMachineKind = cp.GetMachineKind()
 		}
 	}
+}
 
-	if est != nil {
-		if detail.Artifact == "" && est.GetArtifact() != "" {
-			detail.Artifact = est.GetArtifact()
-		}
-		if est.GetCurrentMachine() != "" {
-			detail.CurrentMachine = est.GetCurrentMachine()
-		}
-		if est.GetCurrentMachineKind() != "" {
-			detail.CurrentMachineKind = est.GetCurrentMachineKind()
-		}
-		if est.GetDenseBytes() > 0 {
-			detail.DenseBytes = est.GetDenseBytes()
-		}
-		if est.GetExpertBytes() > 0 {
-			detail.ExpertBytes = est.GetExpertBytes()
-		}
-		if est.GetActiveDecodeBytes() > 0 {
-			detail.ActiveDecodeBytes = est.GetActiveDecodeBytes()
-		}
-		for _, e := range est.GetEstimates() {
-			detail.Estimates = append(detail.Estimates, proto.Clone(e).(*pb.HardwareEstimate))
-		}
+func applyModelEstimates(detail *pb.ModelDetail, est *pb.InstanceEstimates) {
+	if est == nil {
+		return
 	}
+	if detail.Artifact == "" && est.GetArtifact() != "" {
+		detail.Artifact = est.GetArtifact()
+	}
+	if est.GetCurrentMachine() != "" {
+		detail.CurrentMachine = est.GetCurrentMachine()
+	}
+	if est.GetCurrentMachineKind() != "" {
+		detail.CurrentMachineKind = est.GetCurrentMachineKind()
+	}
+	if est.GetDenseBytes() > 0 {
+		detail.DenseBytes = est.GetDenseBytes()
+	}
+	if est.GetExpertBytes() > 0 {
+		detail.ExpertBytes = est.GetExpertBytes()
+	}
+	if est.GetActiveDecodeBytes() > 0 {
+		detail.ActiveDecodeBytes = est.GetActiveDecodeBytes()
+	}
+	for _, e := range est.GetEstimates() {
+		detail.Estimates = append(detail.Estimates, proto.Clone(e).(*pb.HardwareEstimate))
+	}
+}
 
+func applyModelBenchmarks(detail *pb.ModelDetail, benchmarks []*pb.BenchmarkSummary) {
 	for _, b := range benchmarks {
-		if b.GetModel() != modelName {
+		if b.GetModel() != detail.Model {
 			continue
 		}
 		cp := proto.Clone(b).(*pb.BenchmarkSummary)
@@ -359,9 +370,6 @@ func buildModelDetail(
 		}
 		detail.Benchmarks = append(detail.Benchmarks, cp)
 	}
-
-	detail.Measured = buildMeasuredHardwarePoints(detail)
-	return detail
 }
 
 // resolveBenchmarkMachine determines which catalog machine name (such as
@@ -394,25 +402,7 @@ func matchCatalogMachineByKind(kind string, estimates []*pb.HardwareEstimate) st
 		return ""
 	}
 	if strings.HasPrefix(lowerKind, "gpu:") {
-		gpuName := strings.TrimSpace(strings.TrimPrefix(lowerKind, "gpu:"))
-		for _, e := range estimates {
-			if e.GetIsCurrent() && e.GetIsGpu() && strings.Contains(strings.ToLower(e.GetAccelerator()), gpuName) {
-				return e.GetMachine()
-			}
-		}
-		var best *pb.HardwareEstimate
-		for _, e := range estimates {
-			if !e.GetIsGpu() || !strings.Contains(strings.ToLower(e.GetAccelerator()), gpuName) {
-				continue
-			}
-			if best == nil || e.GetGpuCount() < best.GetGpuCount() || (e.GetGpuCount() == best.GetGpuCount() && e.GetMachine() < best.GetMachine()) {
-				best = e
-			}
-		}
-		if best != nil {
-			return best.GetMachine()
-		}
-		return ""
+		return matchCatalogGPUMachine(strings.TrimPrefix(lowerKind, "gpu:"), estimates)
 	}
 	if strings.HasPrefix(lowerKind, "cpu:") {
 		for _, e := range estimates {
@@ -422,6 +412,41 @@ func matchCatalogMachineByKind(kind string, estimates []*pb.HardwareEstimate) st
 		}
 	}
 	return ""
+}
+
+func matchCatalogGPUMachine(rawGPU string, estimates []*pb.HardwareEstimate) string {
+	gpuName := machines.NormalizeCardName(rawGPU)
+	if gpuName == "" {
+		return ""
+	}
+	for _, e := range estimates {
+		if e.GetIsCurrent() && e.GetIsGpu() && strings.Contains(strings.ToLower(e.GetAccelerator()), gpuName) {
+			return e.GetMachine()
+		}
+	}
+	var best *pb.HardwareEstimate
+	for _, e := range estimates {
+		if !e.GetIsGpu() || !strings.Contains(strings.ToLower(e.GetAccelerator()), gpuName) {
+			continue
+		}
+		if best == nil || isBetterGPUFallback(e, best) {
+			best = e
+		}
+	}
+	if best != nil {
+		return best.GetMachine()
+	}
+	return ""
+}
+
+func isBetterGPUFallback(cand, best *pb.HardwareEstimate) bool {
+	if cand.GetFits() != best.GetFits() {
+		return cand.GetFits()
+	}
+	if cand.GetGpuCount() != best.GetGpuCount() {
+		return cand.GetGpuCount() < best.GetGpuCount()
+	}
+	return cand.GetMachine() < best.GetMachine()
 }
 
 func isSpeculativeMode(m *pb.BenchmarkModeResult) bool {
@@ -434,8 +459,7 @@ func selectOverlayBenchmarkModes(modes []*pb.BenchmarkModeResult) []*pb.Benchmar
 		if m.GetTokPerSec() <= 0 {
 			continue
 		}
-		lower := strings.ToLower(m.GetName())
-		if strings.Contains(lower, "optimized") || isSpeculativeMode(m) {
+		if isOptimizedBenchmarkMode(m.GetName()) || isSpeculativeMode(m) {
 			selected = append(selected, m)
 		}
 	}
@@ -464,15 +488,17 @@ func buildMeasuredHardwarePoints(detail *pb.ModelDetail) []*pb.MeasuredHardwareP
 		estByMachine[e.GetMachine()] = e
 	}
 
+	benchPlanHashes := make(map[string]bool)
 	var points []*pb.MeasuredHardwarePoint
 	for _, bench := range detail.GetBenchmarks() {
+		for _, m := range bench.GetModes() {
+			if m.GetPlanHash() != "" {
+				benchPlanHashes[m.GetPlanHash()] = true
+			}
+		}
 		machine := resolveBenchmarkMachine(bench, detail.GetEstimates(), detail.GetInstances())
 		est := estByMachine[machine]
 		for _, m := range selectOverlayBenchmarkModes(bench.GetModes()) {
-			var pctPred float64
-			if est != nil && est.GetFits() && est.GetTokensPerSec() > 0 {
-				pctPred = 100.0 * m.GetTokPerSec() / est.GetTokensPerSec()
-			}
 			points = append(points, &pb.MeasuredHardwarePoint{
 				Label:              m.GetName(),
 				Source:             "benchmark",
@@ -480,7 +506,7 @@ func buildMeasuredHardwarePoints(detail *pb.ModelDetail) []*pb.MeasuredHardwareP
 				MachineKind:        bench.GetMachineKind(),
 				TokPerSec:          m.GetTokPerSec(),
 				MsPerToken:         m.GetMsPerToken(),
-				PercentOfPredicted: pctPred,
+				PercentOfPredicted: percentOfPredicted(m.GetTokPerSec(), est),
 				PercentOfFloor:     m.GetPercentOfFloor(),
 				IsSpeculative:      isSpeculativeMode(m),
 			})
@@ -491,14 +517,12 @@ func buildMeasuredHardwarePoints(detail *pb.ModelDetail) []*pb.MeasuredHardwareP
 		if inst.GetMeasuredTokPerSec() <= 0 {
 			continue
 		}
+		if inst.GetPlanHash() != "" && benchPlanHashes[inst.GetPlanHash()] {
+			continue
+		}
 		machine := inst.GetMachine()
 		if machine == "" {
 			machine = matchCatalogMachineByKind(inst.GetMachineKind(), detail.GetEstimates())
-		}
-		est := estByMachine[machine]
-		var pctPred float64
-		if est != nil && est.GetFits() && est.GetTokensPerSec() > 0 {
-			pctPred = 100.0 * inst.GetMeasuredTokPerSec() / est.GetTokensPerSec()
 		}
 		points = append(points, &pb.MeasuredHardwarePoint{
 			Label:              fmt.Sprintf("Live executor (%s)", shortHash(inst.GetKey())),
@@ -507,10 +531,17 @@ func buildMeasuredHardwarePoints(detail *pb.ModelDetail) []*pb.MeasuredHardwareP
 			MachineKind:        inst.GetMachineKind(),
 			TokPerSec:          inst.GetMeasuredTokPerSec(),
 			MsPerToken:         inst.GetMeasuredMsPerToken(),
-			PercentOfPredicted: pctPred,
+			PercentOfPredicted: percentOfPredicted(inst.GetMeasuredTokPerSec(), estByMachine[machine]),
 		})
 	}
 	return points
+}
+
+func percentOfPredicted(tokPerSec float64, est *pb.HardwareEstimate) float64 {
+	if est == nil || !est.GetFits() || est.GetTokensPerSec() <= 0 || tokPerSec <= 0 {
+		return 0
+	}
+	return 100.0 * tokPerSec / est.GetTokensPerSec()
 }
 
 // RenderModelDetailHTML renders a ModelDetail payload as a self-contained HTML
@@ -531,41 +562,56 @@ func renderModelDetailHTML(detail *pb.ModelDetail, opts modelRenderOptions) ([]b
 		estByMachine[e.GetMachine()] = e
 	}
 
-	measuredByMachine := make(map[string][]*pb.MeasuredHardwarePoint)
-	for _, pt := range detail.GetMeasured() {
-		if pt.GetMachine() == "" {
-			continue
-		}
-		measuredByMachine[pt.GetMachine()] = append(measuredByMachine[pt.GetMachine()], pt)
+	estimateRows, feasibleCount := buildModelEstimateRows(detail)
+	cards, bestTok, bestLabel := buildModelBenchmarkCards(detail, estByMachine)
+	instances, liveBestTok := buildModelInstanceRows(detail, opts)
+	if liveBestTok > bestTok {
+		bestTok = liveBestTok
+		bestLabel = "live executor"
 	}
 
-	rows := make([]modelEstimateRow, 0, len(detail.GetEstimates()))
 	view := modelPageView{
-		Detail:        detail,
-		HomeHref:      opts.HomeHref,
-		ModelJSONHref: opts.ModelJSONHref,
-		Static:        opts.Static,
-		TotalBytes:    detail.GetDenseBytes() + detail.GetExpertBytes(),
-		Chart:         buildEstimatesChartWithMeasured(detail.GetEstimates(), detail.GetMeasured()),
+		Detail:                detail,
+		HomeHref:              opts.HomeHref,
+		ModelJSONHref:         opts.ModelJSONHref,
+		Static:                opts.Static,
+		TotalBytes:            detail.GetDenseBytes() + detail.GetExpertBytes(),
+		BestMeasuredTokPerSec: bestTok,
+		BestMeasuredLabel:     bestLabel,
+		FeasibleCount:         feasibleCount,
+		Chart:                 buildEstimatesChartWithMeasured(detail.GetEstimates(), detail.GetMeasured()),
+		EstimateRows:          estimateRows,
+		BenchmarkCards:        cards,
+		Instances:             instances,
 	}
+
+	var buf bytes.Buffer
+	if err := mgmtModelTemplate.Execute(&buf, view); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func buildModelEstimateRows(detail *pb.ModelDetail) ([]modelEstimateRow, int) {
+	measuredByMachine := groupMeasuredByMachine(detail.GetMeasured())
+	rows := make([]modelEstimateRow, 0, len(detail.GetEstimates()))
+	feasibleCount := 0
 	for _, e := range detail.GetEstimates() {
 		if e.GetFits() {
-			view.FeasibleCount++
-		} else {
-			view.InfeasibleCount++
-		}
-		if e.GetIsGpu() {
-			view.GPUCount++
-		} else {
-			view.CPUCount++
+			feasibleCount++
 		}
 		rows = append(rows, modelEstimateRow{
 			Estimate: e,
 			Measured: measuredByMachine[e.GetMachine()],
 		})
 	}
-	view.EstimateRows = rows
+	return rows, feasibleCount
+}
 
+func buildModelBenchmarkCards(detail *pb.ModelDetail, estByMachine map[string]*pb.HardwareEstimate) ([]modelBenchmarkCard, float64, string) {
+	cards := make([]modelBenchmarkCard, 0, len(detail.GetBenchmarks()))
+	var bestTok float64
+	var bestLabel string
 	for _, b := range detail.GetBenchmarks() {
 		resolved := resolveBenchmarkMachine(b, detail.GetEstimates(), detail.GetInstances())
 		est := estByMachine[resolved]
@@ -578,26 +624,26 @@ func renderModelDetailHTML(detail *pb.ModelDetail, opts modelRenderOptions) ([]b
 			card.PredictedMsPerToken = est.GetMsPerToken()
 		}
 		for _, m := range b.GetModes() {
-			var pctPred float64
-			if card.PredictedTokPerSec > 0 && m.GetTokPerSec() > 0 {
-				pctPred = 100.0 * m.GetTokPerSec() / card.PredictedTokPerSec
-			}
 			card.Modes = append(card.Modes, modelBenchmarkModeRow{
 				Mode:               m,
-				PercentOfPredicted: pctPred,
+				PercentOfPredicted: percentOfPredicted(m.GetTokPerSec(), est),
 			})
-			if m.GetTokPerSec() > view.BestMeasuredTokPerSec {
-				view.BestMeasuredTokPerSec = m.GetTokPerSec()
-				view.BestMeasuredLabel = m.GetName()
+			if m.GetTokPerSec() > bestTok {
+				bestTok = m.GetTokPerSec()
+				bestLabel = m.GetName()
 			}
 		}
-		view.BenchmarkCards = append(view.BenchmarkCards, card)
+		cards = append(cards, card)
 	}
+	return cards, bestTok, bestLabel
+}
 
+func buildModelInstanceRows(detail *pb.ModelDetail, opts modelRenderOptions) ([]mgmtIndexInstance, float64) {
+	rows := make([]mgmtIndexInstance, 0, len(detail.GetInstances()))
+	var liveBestTok float64
 	for _, inst := range detail.GetInstances() {
-		if inst.GetMeasuredTokPerSec() > view.BestMeasuredTokPerSec {
-			view.BestMeasuredTokPerSec = inst.GetMeasuredTokPerSec()
-			view.BestMeasuredLabel = "live executor"
+		if inst.GetMeasuredTokPerSec() > liveBestTok {
+			liveBestTok = inst.GetMeasuredTokPerSec()
 		}
 		row := mgmtIndexInstance{
 			FleetInstance:     inst,
@@ -620,21 +666,16 @@ func renderModelDetailHTML(detail *pb.ModelDetail, opts modelRenderOptions) ([]b
 				row.EstimatesHref, row.EstimatesJSONHref = opts.InstanceHref(inst.GetKey(), "estimates")
 			}
 		}
-		view.Instances = append(view.Instances, row)
+		rows = append(rows, row)
 	}
-
-	var buf bytes.Buffer
-	if err := mgmtModelTemplate.Execute(&buf, view); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
+	return rows, liveBestTok
 }
 
 // bestBenchmarkPerfForInstance finds the best matching measured benchmark mode
 // for an instance when no live traffic metrics exist (such as in a static
 // benchmark snapshot). It prefers an exact PlanHash match and otherwise uses
 // the highest-throughput mode for the same model and machine kind.
-func bestBenchmarkPerfForInstance(inst *pb.FleetInstance, benchmarks []*pb.BenchmarkSummary) (tokPerSec, msPerToken float64, source string) {
+func bestBenchmarkPerfForInstance(inst *pb.FleetInstance, benchmarks []*pb.BenchmarkSummary) (float64, float64, string) {
 	if inst.GetModel() == "" {
 		return 0, 0, ""
 	}
@@ -650,6 +691,8 @@ func bestBenchmarkPerfForInstance(inst *pb.FleetInstance, benchmarks []*pb.Bench
 			}
 		}
 	}
+	var tokPerSec, msPerToken float64
+	var source string
 	for _, b := range benchmarks {
 		if b.GetModel() != inst.GetModel() {
 			continue

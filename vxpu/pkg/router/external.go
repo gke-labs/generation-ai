@@ -89,12 +89,14 @@ func (s *Server) placedExternally(modelKey, addr string) {
 		s.releaseHelpersLocked(addr) // the experts previous's engine had elsewhere
 		delete(s.modelEndpoint, previous)
 		delete(s.models, previous)
+		delete(s.instanceMetrics, previous)
 		for tag, key := range s.loadedTags {
 			if key == previous {
 				delete(s.loadedTags, tag)
 			}
 		}
 	}
+	delete(s.instanceMetrics, modelKey)
 	s.externalModel[addr] = modelKey
 	s.modelEndpoint[modelKey] = addr
 }
@@ -165,6 +167,7 @@ func (s *Server) forgetModel(modelKey, endpoint string) {
 	delete(s.modelEndpoint, modelKey)
 	delete(s.vocabs, modelKey)
 	delete(s.models, modelKey)
+	delete(s.instanceMetrics, modelKey)
 	for tag, key := range s.loadedTags {
 		if key == modelKey {
 			delete(s.loadedTags, tag)

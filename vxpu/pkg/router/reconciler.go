@@ -330,6 +330,7 @@ func (r *ModelReconciler) DeleteDesired(key string) {
 	}
 	inst.deleteDesiredLocked()
 	r.mu.Unlock()
+	r.server.resetInstanceMetrics(key)
 	r.limiter.Forget(key)
 	r.queue.Add(key)
 }
@@ -415,6 +416,7 @@ func (r *ModelReconciler) SetDesired(desired InstanceDesired) int64 {
 	inst.notifyLocked()
 	r.queue.Add(desired.Key)
 	r.mu.Unlock()
+	r.server.resetInstanceMetrics(desired.Key)
 	for _, k := range evicted {
 		r.server.forgetLocalModel(k)
 	}
@@ -668,6 +670,7 @@ func (r *ModelReconciler) resync(ctx context.Context) {
 	})
 	r.mu.Unlock()
 	for _, k := range expired {
+		r.server.resetInstanceMetrics(k)
 		klog.FromContext(ctx).Info("Instance keep-alive expired; removing desired state", "key", k, "keep_alive", r.keepAlive)
 		r.limiter.Forget(k)
 		r.queue.Add(k)

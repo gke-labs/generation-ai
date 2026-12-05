@@ -265,6 +265,7 @@ func (s *Server) forgetLocalModel(modelKey string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.vocabs, modelKey)
+	delete(s.instanceMetrics, modelKey)
 	for tag, key := range s.loadedTags {
 		if key == modelKey {
 			delete(s.loadedTags, tag)
@@ -1477,15 +1478,15 @@ type instanceLiveMetrics struct {
 	weightedTokens int64
 }
 
-func (m instanceLiveMetrics) averageLatency() (msPerTok, tokPerSec float64) {
+func (m instanceLiveMetrics) averageLatency() (float64, float64) {
 	if m.weightedTokens <= 0 || m.weightedDecodeMs <= 0 {
 		return 0, 0
 	}
-	msPerTok = m.weightedDecodeMs / float64(m.weightedTokens)
-	if msPerTok > 0 {
-		tokPerSec = 1000.0 / msPerTok
+	msPerTok := m.weightedDecodeMs / float64(m.weightedTokens)
+	if msPerTok <= 0 {
+		return 0, 0
 	}
-	return msPerTok, tokPerSec
+	return msPerTok, 1000.0 / msPerTok
 }
 
 func (s *Server) recordInstanceMetrics(key string, generated int32, msPerToken float64) {
@@ -1499,15 +1500,21 @@ func (s *Server) recordInstanceMetrics(key string, generated int32, msPerToken f
 	}
 	m := s.instanceMetrics[key]
 	m.requests++
-	if msPerToken > 0 {
+	if generated > 1 && msPerToken > 0 {
 		weight := int64(generated)
-		if weight <= 0 {
-			weight = 1
-		}
 		m.weightedDecodeMs += msPerToken * float64(weight)
 		m.weightedTokens += weight
 	}
 	s.instanceMetrics[key] = m
+}
+
+func (s *Server) resetInstanceMetrics(key string) {
+	if key == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.instanceMetrics, key)
 }
 
 // PeerMappingMethods helper for tests to directly query and inject mapping

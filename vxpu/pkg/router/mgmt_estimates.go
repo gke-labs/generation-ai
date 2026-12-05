@@ -182,7 +182,14 @@ func (s *Server) handleMgmtInstanceEstimates(w http.ResponseWriter, r *http.Requ
 		writeProtoJSON(w, r, est)
 		return
 	}
-	htmlBytes, err := RenderEstimatesHTML(est, hasPlan)
+	opts := estimatesRenderOptions{FleetHref: "/"}
+	if hasPlan {
+		opts.PlanHref = "/instances/" + url.PathEscape(est.GetKey()) + "/plan"
+	}
+	if modelName := s.liveInstanceModelName(key); modelName != "" {
+		opts.ModelHref = "/models/" + url.PathEscape(s.liveModelSlug(r.Context(), modelName))
+	}
+	htmlBytes, err := renderEstimatesHTML(est, hasPlan, opts)
 	if err != nil {
 		klog.FromContext(r.Context()).Error(err, "Failed to render hardware estimates HTML", "key", key)
 		http.Error(w, "failed to render hardware estimates", http.StatusInternalServerError)
@@ -274,7 +281,7 @@ type estimatesRenderOptions struct {
 // HTML page containing an inline SVG throughput chart and a comparison table.
 func RenderEstimatesHTML(est *pb.InstanceEstimates, hasPlan bool) ([]byte, error) {
 	opts := estimatesRenderOptions{FleetHref: "/"}
-	if est.GetModel() != "" {
+	if est.GetModel() != "" && est.GetModel() != est.GetKey() {
 		opts.ModelHref = "/models/" + url.PathEscape(ModelSlug(est.GetModel()))
 	}
 	if hasPlan {
@@ -318,14 +325,55 @@ func buildEstimatesChart(estimates []*pb.HardwareEstimate) *estimatesChart {
 }
 
 func buildEstimatesChartWithMeasured(estimates []*pb.HardwareEstimate, measured []*pb.MeasuredHardwarePoint) *estimatesChart {
-	measuredByMachine := make(map[string][]*pb.MeasuredHardwarePoint)
+	measuredByMachine := groupMeasuredByMachine(measured)
+	feasible, minTok, maxTok := collectFeasibleEstimates(estimates, measuredByMachine)
+	if len(feasible) == 0 {
+		return nil
+	}
+
+	plotWidth := float64(chartPlotRight - chartPlotLeft)
+	scaleLabel, frac, ticks := chartScale(minTok, maxTok, plotWidth)
+	bars := make([]estimatesChartBar, 0, len(feasible)+len(measured))
+	y := chartPlotTop
+	hasMeasured, hasSpeculative := false, false
+	for _, e := range feasible {
+		pts := measuredByMachine[e.Machine]
+		bars = append(bars, buildPredictedChartBar(e, len(pts) > 0, y, plotWidth, frac))
+		if len(pts) == 0 {
+			y += chartRowHeight
+			continue
+		}
+		y += chartBarOffset + chartBarHeight + 4
+		var spec bool
+		bars, y, spec = appendMeasuredOverlayBars(bars, pts, y, plotWidth, frac)
+		hasMeasured = true
+		hasSpeculative = hasSpeculative || spec
+		y += chartMeasuredGroupGap
+	}
+	return &estimatesChart{
+		Height:         y + chartBottomPad,
+		PlotBottom:     y,
+		AxisLabelY:     y + chartAxisOffset,
+		ScaleLabel:     scaleLabel,
+		HasMeasured:    hasMeasured,
+		HasSpeculative: hasSpeculative,
+		Bars:           bars,
+		Ticks:          ticks,
+	}
+}
+
+func groupMeasuredByMachine(measured []*pb.MeasuredHardwarePoint) map[string][]*pb.MeasuredHardwarePoint {
+	byMachine := make(map[string][]*pb.MeasuredHardwarePoint)
 	for _, pt := range measured {
 		if pt.GetMachine() == "" || pt.GetTokPerSec() <= 0 {
 			continue
 		}
-		measuredByMachine[pt.GetMachine()] = append(measuredByMachine[pt.GetMachine()], pt)
+		byMachine[pt.GetMachine()] = append(byMachine[pt.GetMachine()], pt)
 	}
+	return byMachine
+}
 
+func collectFeasibleEstimates(estimates []*pb.HardwareEstimate, measuredByMachine map[string][]*pb.MeasuredHardwarePoint) ([]*pb.HardwareEstimate, float64, float64) {
 	var feasible []*pb.HardwareEstimate
 	minTok, maxTok := math.Inf(1), 0.0
 	for _, e := range estimates {
@@ -340,76 +388,59 @@ func buildEstimatesChartWithMeasured(estimates []*pb.HardwareEstimate, measured 
 			maxTok = math.Max(maxTok, pt.GetTokPerSec())
 		}
 	}
-	if len(feasible) == 0 {
-		return nil
-	}
+	return feasible, minTok, maxTok
+}
 
-	plotWidth := float64(chartPlotRight - chartPlotLeft)
-	scaleLabel, frac, ticks := chartScale(minTok, maxTok, plotWidth)
-	bars := make([]estimatesChartBar, 0, len(feasible)+len(measured))
-	y := chartPlotTop
-	hasMeasured := false
+func buildPredictedChartBar(e *pb.HardwareEstimate, hasMeasured bool, y int, plotWidth float64, frac func(float64) float64) estimatesChartBar {
+	barW := math.Max(0.02, math.Min(1.0, frac(e.TokensPerSec))) * plotWidth
+	barY := y + chartBarOffset
+	label := fmt.Sprintf("%s tok/s (%s ms)", formatCompactFloat(e.TokensPerSec), formatCompactFloat(e.MsPerToken))
+	if hasMeasured {
+		label += " · predicted"
+	}
+	if e.IsCurrent {
+		label += " · current"
+	}
+	return estimatesChartBar{
+		Machine:   e.Machine,
+		Label:     label,
+		IsGPU:     e.IsGpu,
+		IsCurrent: e.IsCurrent,
+		BarY:      barY,
+		BarHeight: chartBarHeight,
+		TextY:     barY + chartBarHeight - 5,
+		BarWidth:  barW,
+		LabelX:    float64(chartPlotLeft) + barW + 8,
+	}
+}
+
+func appendMeasuredOverlayBars(bars []estimatesChartBar, pts []*pb.MeasuredHardwarePoint, y int, plotWidth float64, frac func(float64) float64) ([]estimatesChartBar, int, bool) {
 	hasSpeculative := false
-	for _, e := range feasible {
-		pts := measuredByMachine[e.Machine]
-		barW := math.Max(0.02, math.Min(1.0, frac(e.TokensPerSec))) * plotWidth
-		barY := y + chartBarOffset
-		label := fmt.Sprintf("%s tok/s (%s ms)", formatCompactFloat(e.TokensPerSec), formatCompactFloat(e.MsPerToken))
-		if len(pts) > 0 {
-			label += " · predicted"
+	for _, pt := range pts {
+		if pt.GetIsSpeculative() {
+			hasSpeculative = true
 		}
-		if e.IsCurrent {
-			label += " · current"
-		}
+		mBarW := math.Max(0.02, math.Min(1.0, frac(pt.GetTokPerSec()))) * plotWidth
+		mBarY := y + 2
 		bars = append(bars, estimatesChartBar{
-			Machine:   e.Machine,
-			Label:     label,
-			IsGPU:     e.IsGpu,
-			IsCurrent: e.IsCurrent,
-			BarY:      barY,
-			BarHeight: chartBarHeight,
-			TextY:     barY + chartBarHeight - 5,
-			BarWidth:  barW,
-			LabelX:    float64(chartPlotLeft) + barW + 8,
+			Machine:       "↳ " + shortMeasuredChartLabel(pt),
+			Label:         formatMeasuredChartLabel(pt),
+			IsMeasured:    true,
+			IsSpeculative: pt.GetIsSpeculative(),
+			BarY:          mBarY,
+			BarHeight:     chartMeasuredBarH,
+			TextY:         mBarY + chartMeasuredBarH - 3,
+			BarWidth:      mBarW,
+			LabelX:        float64(chartPlotLeft) + mBarW + 8,
 		})
-		if len(pts) == 0 {
-			y += chartRowHeight
-			continue
-		}
-		y += chartBarOffset + chartBarHeight + 4
-		for _, pt := range pts {
-			hasMeasured = true
-			if pt.GetIsSpeculative() {
-				hasSpeculative = true
-			}
-			mBarW := math.Max(0.02, math.Min(1.0, frac(pt.GetTokPerSec()))) * plotWidth
-			mBarY := y + 2
-			bars = append(bars, estimatesChartBar{
-				Machine:       "↳ " + shortMeasuredChartLabel(pt),
-				Label:         formatMeasuredChartLabel(pt),
-				IsMeasured:    true,
-				IsSpeculative: pt.GetIsSpeculative(),
-				BarY:          mBarY,
-				BarHeight:     chartMeasuredBarH,
-				TextY:         mBarY + chartMeasuredBarH - 3,
-				BarWidth:      mBarW,
-				LabelX:        float64(chartPlotLeft) + mBarW + 8,
-			})
-			y += chartMeasuredRowStep
-		}
-		y += chartMeasuredGroupGap
+		y += chartMeasuredRowStep
 	}
-	plotBottom := y
-	return &estimatesChart{
-		Height:         plotBottom + chartBottomPad,
-		PlotBottom:     plotBottom,
-		AxisLabelY:     plotBottom + chartAxisOffset,
-		ScaleLabel:     scaleLabel,
-		HasMeasured:    hasMeasured,
-		HasSpeculative: hasSpeculative,
-		Bars:           bars,
-		Ticks:          ticks,
-	}
+	return bars, y, hasSpeculative
+}
+
+func isOptimizedBenchmarkMode(name string) bool {
+	lower := strings.ToLower(name)
+	return strings.Contains(lower, "optimized") && !strings.Contains(lower, "unoptimized") && !strings.Contains(lower, "non-optimized")
 }
 
 func shortMeasuredChartLabel(pt *pb.MeasuredHardwarePoint) string {
@@ -421,15 +452,16 @@ func shortMeasuredChartLabel(pt *pb.MeasuredHardwarePoint) string {
 	}
 	lower := strings.ToLower(pt.GetLabel())
 	switch {
-	case strings.Contains(lower, "optimized"):
+	case strings.Contains(lower, "unoptimized") || strings.Contains(lower, "non-optimized") || strings.Contains(lower, "baseline"):
+		return "baseline"
+	case isOptimizedBenchmarkMode(lower):
 		return "optimized"
 	case strings.Contains(lower, "compiled") || strings.Contains(lower, "torch.compile"):
 		return "torch.compile"
-	case strings.Contains(lower, "baseline"):
-		return "baseline"
 	default:
-		if len(pt.GetLabel()) > 18 {
-			return pt.GetLabel()[:18]
+		runes := []rune(pt.GetLabel())
+		if len(runes) > 18 {
+			return string(runes[:18])
 		}
 		return pt.GetLabel()
 	}
