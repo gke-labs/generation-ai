@@ -24,6 +24,7 @@ import (
 	stderrors "errors"
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -146,6 +147,9 @@ func (s *Server) RegisterModel(ctx context.Context, req *pb.RegisterModelRequest
 	if req.Goal != planpb.PlanGoal_PLAN_GOAL_PASS_THROUGH {
 		return nil, status.Error(codes.InvalidArgument, "registering a model with a non-default goal is not supported yet; pass it with LoadModel instead")
 	}
+	if req.WeightsOnly && (len(req.Plan) > 0 || req.Golden != nil) {
+		return nil, status.Error(codes.InvalidArgument, "weights_only cannot be combined with plan switches or a golden reference")
+	}
 
 	// The weights first (quick when modelstore already has them): export
 	// reads the model's config and headers from modelstore, and
@@ -154,14 +158,47 @@ func (s *Server) RegisterModel(ctx context.Context, req *pb.RegisterModelRequest
 	if err != nil {
 		return nil, status.Errorf(codes.Unavailable, "importing %s into modelstore: %v", req.Model, err)
 	}
-	if _, err := s.weightStore.WaitForImport(ctx, name, 5*time.Second); err != nil {
+	importStatus, err := s.weightStore.WaitForImport(ctx, name, 5*time.Second)
+	if err != nil {
 		return nil, status.Errorf(codes.Unavailable, "%v", err)
+	}
+	repo := weightstore.ArtifactRepository(req.Model)
+	if req.WeightsOnly {
+		m, err := s.weightStore.GetManifest(ctx, weightstore.RepositoryName(req.Model), revision)
+		if err != nil {
+			return nil, status.Errorf(codes.Unavailable, "reading imported manifest for %s@%s: %v", req.Model, revision, err)
+		}
+		commit := m.Annotations[weightstore.AnnotationHubCommit]
+		if commit == "" {
+			return nil, status.Errorf(codes.Internal, "resolving %s@%s: modelstore manifest has no %s annotation", req.Model, revision, weightstore.AnnotationHubCommit)
+		}
+		weightSize := importStatus.BytesImported
+		if total := m.TotalBytes(); total > 0 {
+			weightSize = total
+		}
+		resp := &pb.RegisterModelResponse{
+			Model:       req.Model,
+			Revision:    revision,
+			Commit:      commit,
+			WeightBytes: weightSize,
+		}
+		if s.imageName != "" {
+			tag := artifactTag(commit, s.imageName)
+			exists, err := s.weightStore.ManifestExists(ctx, repo, tag)
+			if err != nil {
+				return nil, status.Errorf(codes.Unavailable, "%v", err)
+			}
+			if exists {
+				resp.Artifact = repo + ":" + tag
+			}
+		}
+		log.Info("Imported model weights", "model", req.Model, "revision", revision, "commit", commit, "weight_bytes", resp.WeightBytes)
+		return resp, nil
 	}
 	commit, err := s.weightStore.ResolveCommit(ctx, req.Model, revision)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "resolving %s@%s: %v", req.Model, revision, err)
 	}
-	repo := weightstore.ArtifactRepository(req.Model)
 	tag := artifactTag(commit, s.imageName)
 	if len(req.Plan) > 0 {
 		if err := s.putPlan(ctx, req.Model, req.Plan); err != nil {
@@ -217,6 +254,305 @@ func (s *Server) RegisterModel(ctx context.Context, req *pb.RegisterModelRequest
 	s.mu.Unlock()
 
 	return resp, nil
+}
+
+// ListModels returns every model known to the router, combining modelstore's
+// imported repositories and compiled artifacts with the router's loaded and
+// serving executor instances.
+func (s *Server) ListModels(ctx context.Context, _ *pb.ListModelsRequest) (*pb.ListModelsResponse, error) {
+	type modelKey struct {
+		lowerModel string
+		revision   string
+	}
+	var models []*pb.ModelInfo
+	byRevKey := map[modelKey]*pb.ModelInfo{}
+	byArtifact := map[string]*pb.ModelInfo{}
+	byModel := map[string][]*pb.ModelInfo{}
+
+	registerEntry := func(info *pb.ModelInfo, trackRevision bool) {
+		models = append(models, info)
+		lower := strings.ToLower(info.Model)
+		if trackRevision {
+			byRevKey[modelKey{lowerModel: lower, revision: info.Revision}] = info
+		}
+		if info.Artifact != "" {
+			byArtifact[info.Artifact] = info
+		}
+		byModel[lower] = append(byModel[lower], info)
+	}
+
+	if s.weightStore != nil {
+		entries, err := s.weightStore.ListModels(ctx)
+		if err != nil {
+			return nil, status.Errorf(codes.Unavailable, "listing models from modelstore: %v", err)
+		}
+		artifactTags := map[string]map[string]bool{}
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name, "vxpu-artifacts/") {
+				set := make(map[string]bool, len(entry.Tags))
+				for _, tag := range entry.Tags {
+					set[tag] = true
+				}
+				artifactTags[entry.Name] = set
+			}
+		}
+
+		for _, entry := range entries {
+			if weightstore.IsInternalRepository(entry.Name) {
+				continue
+			}
+			tags := append([]string(nil), entry.Tags...)
+			// Visit named revisions (such as "main") before commit-hex tags so
+			// commit-only aliases deduplicate against their named revision.
+			sort.Slice(tags, func(i, j int) bool {
+				ci, cj := isHexLike(tags[i]), isHexLike(tags[j])
+				if ci != cj {
+					return !ci
+				}
+				return tags[i] < tags[j]
+			})
+
+			seenCommit := map[string]bool{}
+			for _, tag := range tags {
+				m, err := s.weightStore.GetManifest(ctx, entry.Name, tag)
+				if stderrors.Is(err, weightstore.ErrNotFound) {
+					continue
+				}
+				if err != nil {
+					return nil, status.Errorf(codes.Unavailable, "reading modelstore manifest %s:%s: %v", entry.Name, tag, err)
+				}
+				repo := m.Annotations[weightstore.AnnotationHubRepo]
+				if repo == "" {
+					repo = entry.Name
+				}
+				commit := m.Annotations[weightstore.AnnotationHubCommit]
+				rev := m.Annotations[weightstore.AnnotationHubRevision]
+				if rev == "" {
+					rev = tag
+				}
+				if commit != "" && tag == commit && seenCommit[strings.ToLower(repo)+"@"+commit] {
+					continue
+				}
+				if commit != "" {
+					seenCommit[strings.ToLower(repo)+"@"+commit] = true
+				}
+				k := modelKey{lowerModel: strings.ToLower(repo), revision: rev}
+				if _, exists := byRevKey[k]; exists {
+					continue
+				}
+
+				compiled, artifact, err := s.checkCompiledArtifact(ctx, repo, commit, artifactTags)
+				if err != nil {
+					return nil, status.Errorf(codes.Unavailable, "checking compiled artifact for %s: %v", repo, err)
+				}
+				importPhase := "Ready"
+				if entry.Status.Phase != "" && entry.Status.Phase != "Ready" && (entry.Status.Revision == "" || entry.Status.Revision == rev) {
+					importPhase = entry.Status.Phase
+				}
+				registerEntry(&pb.ModelInfo{
+					Model:           repo,
+					Revision:        rev,
+					Commit:          commit,
+					WeightsImported: true,
+					ImportPhase:     importPhase,
+					Compiled:        compiled,
+					Artifact:        artifact,
+					WeightBytes:     m.TotalBytes(),
+					Phase:           pb.InstancePhase_INSTANCE_PHASE_NOT_LOADED,
+				}, true)
+			}
+
+			// Surface in-progress or failed imports that do not yet have a stored manifest tag.
+			if entry.Status.Phase != "" && entry.Status.Phase != "Ready" {
+				repo := entry.Status.Repo
+				if repo == "" {
+					repo = entry.Name
+				}
+				rev := entry.Status.Revision
+				if rev == "" {
+					rev = "main"
+				}
+				k := modelKey{lowerModel: strings.ToLower(repo), revision: rev}
+				if _, exists := byRevKey[k]; !exists {
+					registerEntry(&pb.ModelInfo{
+						Model:           repo,
+						Revision:        rev,
+						WeightsImported: false,
+						ImportPhase:     entry.Status.Phase,
+						WeightBytes:     entry.Status.BytesImported,
+						Phase:           pb.InstancePhase_INSTANCE_PHASE_NOT_LOADED,
+					}, true)
+				}
+			}
+		}
+	}
+
+	routerStatus := s.routerStatus(ctx)
+	compatible := func(m *pb.ModelInfo, commit, artifact string) bool {
+		if commit != "" && m.Commit != "" && m.Commit != commit {
+			return false
+		}
+		if artifact != "" && m.Artifact != "" && m.Artifact != artifact {
+			return false
+		}
+		if artifact != "" && m.Artifact == "" && m.WeightsImported && !m.Compiled {
+			if s.imageName != "" || commit == "" || m.Commit != commit {
+				return false
+			}
+		}
+		return true
+	}
+	findOrAdd := func(model, commit, artifact string) *pb.ModelInfo {
+		if artifact != "" {
+			if info, ok := byArtifact[artifact]; ok {
+				return info
+			}
+		}
+		lower := strings.ToLower(model)
+		if matches := byModel[lower]; len(matches) > 0 {
+			if commit != "" {
+				for _, m := range matches {
+					if m.Commit == commit && compatible(m, commit, artifact) {
+						return m
+					}
+				}
+			}
+			var candidates []*pb.ModelInfo
+			for _, m := range matches {
+				if compatible(m, commit, artifact) {
+					candidates = append(candidates, m)
+				}
+			}
+			if len(candidates) == 1 {
+				return candidates[0]
+			}
+			for _, m := range candidates {
+				if m.Revision == "main" {
+					return m
+				}
+			}
+			if len(candidates) > 0 {
+				return candidates[0]
+			}
+		}
+		if model == "" {
+			return nil
+		}
+		info := &pb.ModelInfo{
+			Model:    model,
+			Commit:   commit,
+			Compiled: artifact != "",
+			Artifact: artifact,
+			Phase:    pb.InstancePhase_INSTANCE_PHASE_NOT_LOADED,
+		}
+		registerEntry(info, false)
+		return info
+	}
+
+	for _, fm := range routerStatus.GetModels() {
+		info := findOrAdd(fm.GetModel(), fm.GetCommit(), fm.GetArtifact())
+		if info == nil {
+			continue
+		}
+		if info.Commit == "" && fm.GetCommit() != "" {
+			info.Commit = fm.GetCommit()
+		}
+		if info.Artifact == "" && fm.GetArtifact() != "" {
+			info.Artifact = fm.GetArtifact()
+			info.Compiled = true
+			byArtifact[info.Artifact] = info
+		}
+	}
+	for _, inst := range routerStatus.GetInstances() {
+		info := findOrAdd(inst.GetModel(), "", inst.GetArtifact())
+		if info == nil {
+			continue
+		}
+		info.ActiveExecutors++
+		if inst.GetPhase() == pb.InstancePhase_INSTANCE_PHASE_PASSED {
+			info.ServingExecutors++
+		}
+		info.Phase = mergeModelInstancePhase(info.Phase, inst.GetPhase())
+	}
+
+	sort.Slice(models, func(i, j int) bool {
+		li, lj := strings.ToLower(models[i].Model), strings.ToLower(models[j].Model)
+		if li != lj {
+			return li < lj
+		}
+		if models[i].Model != models[j].Model {
+			return models[i].Model < models[j].Model
+		}
+		if models[i].Revision != models[j].Revision {
+			return models[i].Revision < models[j].Revision
+		}
+		if models[i].Commit != models[j].Commit {
+			return models[i].Commit < models[j].Commit
+		}
+		return models[i].Artifact < models[j].Artifact
+	})
+	return &pb.ListModelsResponse{Models: models}, nil
+}
+
+func (s *Server) checkCompiledArtifact(ctx context.Context, repo, commit string, artifactTags map[string]map[string]bool) (bool, string, error) {
+	if commit == "" || s.imageName == "" {
+		return false, "", nil
+	}
+	artRepo := weightstore.ArtifactRepository(repo)
+	tag := artifactTag(commit, s.imageName)
+	if tags, ok := artifactTags[artRepo]; ok {
+		if tags[tag] {
+			return true, artRepo + ":" + tag, nil
+		}
+		return false, "", nil
+	}
+	exists, err := s.weightStore.ManifestExists(ctx, artRepo, tag)
+	if err != nil {
+		return false, "", err
+	}
+	if exists {
+		return true, artRepo + ":" + tag, nil
+	}
+	return false, "", nil
+}
+
+func isHexLike(s string) bool {
+	if len(s) < 7 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func instancePhasePriority(p pb.InstancePhase) int {
+	switch p {
+	case pb.InstancePhase_INSTANCE_PHASE_PASSED:
+		return 6
+	case pb.InstancePhase_INSTANCE_PHASE_CHECKING:
+		return 5
+	case pb.InstancePhase_INSTANCE_PHASE_LOADING:
+		return 4
+	case pb.InstancePhase_INSTANCE_PHASE_FAILED:
+		return 3
+	case pb.InstancePhase_INSTANCE_PHASE_REFUSED:
+		return 2
+	case pb.InstancePhase_INSTANCE_PHASE_NOT_LOADED:
+		return 1
+	default:
+		return 0
+	}
+}
+
+func mergeModelInstancePhase(cur, next pb.InstancePhase) pb.InstancePhase {
+	if instancePhasePriority(next) > instancePhasePriority(cur) {
+		return next
+	}
+	return cur
 }
 
 // runCompileJob runs vxpu.compile for model@commit in a Kubernetes Job
