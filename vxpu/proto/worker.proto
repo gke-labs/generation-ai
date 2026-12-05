@@ -1,0 +1,230 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+syntax = "proto3";
+
+package vxpu;
+
+option go_package = "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1;v1alpha1";
+
+// TensorWorker executes PyTorch aten operators over session-scoped tensors
+// stored in accelerator or host memory. The agent supervises TensorWorker as a
+// thin executor for remote passthrough workloads (#1037).
+service TensorWorker {
+  // CreateSession allocates a new tensor table bound to a target device.
+  rpc CreateSession(CreateSessionRequest) returns (CreateSessionResponse);
+
+  // CloseSession releases all live tensors in a session and reclaims device
+  // memory. Closing an unknown or already-closed session succeeds with zero
+  // freed tensors.
+  rpc CloseSession(CloseSessionRequest) returns (CloseSessionResponse);
+
+  // PutTensor copies raw tensor bytes into the session's device memory and
+  // returns the assigned handle and metadata.
+  rpc PutTensor(PutTensorRequest) returns (PutTensorResponse);
+
+  // GetTensor copies a session tensor to host memory and returns its metadata
+  // and contiguous little-endian bytes.
+  rpc GetTensor(GetTensorRequest) returns (GetTensorResponse);
+
+  // RunOp resolves and runs a torch.ops.aten operator under torch.no_grad(),
+  // stores any returned tensors as new handles in the session, and returns the
+  // structured result.
+  rpc RunOp(RunOpRequest) returns (RunOpResponse);
+
+  // FreeTensors releases one or more tensor handles from a session so their
+  // device memory can be reclaimed. Unknown handles within an existing session
+  // are ignored.
+  rpc FreeTensors(FreeTensorsRequest) returns (FreeTensorsResponse);
+}
+
+// TensorMeta describes a tensor stored inside a worker session.
+message TensorMeta {
+  // Handle uniquely identifies the tensor within its session.
+  uint64 handle = 1;
+  // Shape lists the size of each dimension; empty denotes a 0-D scalar tensor.
+  repeated int64 shape = 2;
+  // Dtype is the canonical PyTorch dtype name without the "torch." prefix
+  // (for example "float32", "bfloat16", "int8", or "float8_e4m3fn").
+  string dtype = 3;
+}
+
+// CreateSessionRequest configures a new remote tensor session.
+message CreateSessionRequest {
+  // Device is the requested PyTorch device (for example "cuda", "cuda:0", or
+  // "cpu"). When empty, the worker uses its configured default device.
+  string device = 1;
+}
+
+// CreateSessionResponse returns the created session identity and device.
+message CreateSessionResponse {
+  // SessionId uniquely identifies the session for subsequent RPCs.
+  string session_id = 1;
+  // Device is the resolved PyTorch device string assigned to the session.
+  string device = 2;
+}
+
+// CloseSessionRequest identifies the session to close.
+message CloseSessionRequest {
+  // SessionId identifies the session to close.
+  string session_id = 1;
+}
+
+// CloseSessionResponse reports how many handles were freed when closing.
+message CloseSessionResponse {
+  // FreedTensors is the number of live tensor handles released.
+  uint64 freed_tensors = 1;
+}
+
+// PutTensorRequest uploads a contiguous tensor into a session.
+message PutTensorRequest {
+  // SessionId identifies the owning session.
+  string session_id = 1;
+  // Shape lists the size of each dimension; empty denotes a 0-D scalar tensor.
+  repeated int64 shape = 2;
+  // Dtype is the PyTorch dtype name without the "torch." prefix.
+  string dtype = 3;
+  // Data holds contiguous little-endian raw bytes matching shape and dtype.
+  bytes data = 4;
+}
+
+// PutTensorResponse returns metadata for the uploaded tensor.
+message PutTensorResponse {
+  // Tensor describes the stored tensor and its handle.
+  TensorMeta tensor = 1;
+}
+
+// GetTensorRequest requests the raw bytes of a session tensor.
+message GetTensorRequest {
+  // SessionId identifies the owning session.
+  string session_id = 1;
+  // Handle identifies the tensor to download.
+  uint64 handle = 2;
+}
+
+// GetTensorResponse returns the downloaded tensor metadata and raw bytes.
+message GetTensorResponse {
+  // Tensor describes the downloaded tensor's handle, shape, and dtype.
+  TensorMeta tensor = 1;
+  // Data holds the contiguous little-endian raw bytes of the tensor.
+  bytes data = 2;
+}
+
+// OpArg carries a typed positional or keyword argument for an aten operator.
+message OpArg {
+  oneof kind {
+    // TensorHandle references a tensor stored in the current session.
+    uint64 tensor_handle = 1;
+    // BoolVal passes a Python bool.
+    bool bool_val = 2;
+    // IntVal passes a Python int.
+    int64 int_val = 3;
+    // FloatVal passes a Python float.
+    double float_val = 4;
+    // StringVal passes a Python str.
+    string string_val = 5;
+    // NoneVal passes Python None when this branch is set.
+    bool none_val = 6;
+    // DtypeVal passes a torch.dtype named without the "torch." prefix.
+    string dtype_val = 7;
+    // DeviceVal passes a torch.device string; empty selects the session device.
+    string device_val = 8;
+    // MemoryFormatVal passes a torch.memory_format name (for example "contiguous_format").
+    string memory_format_val = 9;
+    // LayoutVal passes a torch.layout name (for example "strided").
+    string layout_val = 10;
+    // SequenceVal passes an ordered Python list or tuple of OpArg values.
+    OpArgList sequence_val = 11;
+  }
+}
+
+// OpArgList holds an ordered list or tuple of OpArg values.
+message OpArgList {
+  // Items are the ordered elements of the sequence.
+  repeated OpArg items = 1;
+  // IsTuple decodes the sequence as a Python tuple when true, or a list when false.
+  bool is_tuple = 2;
+}
+
+// NamedOpArg binds a keyword argument name to an OpArg value.
+message NamedOpArg {
+  // Name is the keyword argument name.
+  string name = 1;
+  // Value is the keyword argument value.
+  OpArg value = 2;
+}
+
+// RunOpRequest invokes a torch.ops.aten operator within a session.
+message RunOpRequest {
+  // SessionId identifies the owning session.
+  string session_id = 1;
+  // Op is the operator name under torch.ops.aten (for example "aten.mm.default"
+  // or "aten.add.Tensor").
+  string op = 2;
+  // Args are the positional arguments passed to the operator.
+  repeated OpArg args = 3;
+  // Kwargs are the keyword arguments passed to the operator.
+  repeated NamedOpArg kwargs = 4;
+  // FreeHandles lists previously released handles to drop from the session
+  // before running the operator, enabling batched cleanup without an extra RPC.
+  repeated uint64 free_handles = 5;
+}
+
+// OpResult carries a typed value returned by an aten operator.
+message OpResult {
+  oneof kind {
+    // Tensor carries metadata for an output tensor stored in the session.
+    TensorMeta tensor = 1;
+    // BoolVal carries a Python bool output.
+    bool bool_val = 2;
+    // IntVal carries a Python int output.
+    int64 int_val = 3;
+    // FloatVal carries a Python float output.
+    double float_val = 4;
+    // StringVal carries a Python str output.
+    string string_val = 5;
+    // NoneVal carries Python None when this branch is set.
+    bool none_val = 6;
+    // SequenceVal carries an ordered Python list or tuple of OpResult values.
+    OpResultList sequence_val = 7;
+  }
+}
+
+// OpResultList holds an ordered list or tuple of OpResult values.
+message OpResultList {
+  // Items are the ordered elements of the sequence.
+  repeated OpResult items = 1;
+  // IsTuple reports whether the operator returned a Python tuple rather than a list.
+  bool is_tuple = 2;
+}
+
+// RunOpResponse returns the encoded output of a RunOp call.
+message RunOpResponse {
+  // Result is the structured return value of the operator.
+  OpResult result = 1;
+}
+
+// FreeTensorsRequest releases tensor handles owned by a session.
+message FreeTensorsRequest {
+  // SessionId identifies the owning session.
+  string session_id = 1;
+  // Handles lists the tensor handles to free.
+  repeated uint64 handles = 2;
+}
+
+// FreeTensorsResponse reports how many live handles were released.
+message FreeTensorsResponse {
+  // FreedCount is the number of handles that were present and released.
+  uint64 freed_count = 1;
+}
