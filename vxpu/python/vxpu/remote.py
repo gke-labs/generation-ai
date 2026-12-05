@@ -30,7 +30,7 @@ import torch
 from torch.overrides import TorchFunctionMode
 from torch.utils._python_dispatch import TorchDispatchMode
 
-from . import client, plan, worker_pb2, worker_pb2_grpc, worker_server
+from . import client, plan, server_target, worker_pb2, worker_pb2_grpc, worker_server
 
 _REMOTE_DEVICE = torch.device("cuda", 0)
 _FREE_BATCH_LIMIT = 64
@@ -429,14 +429,22 @@ class RemoteSession:
     """Manages a TensorWorker gRPC session and active PyTorch dispatch modes."""
 
     def __init__(self, router: str, device: str, target: str, namespace: str, timeout: float) -> None:
-        self._timeout, self._forward = timeout, None
-        address = router or plan.env_text("VXPU_ROUTER", "")[0]
-        if not address:
+        self._timeout = timeout
+        self._forward: client.PortForward | None = None
+        spec = server_target.resolve_server_spec(router)
+        if spec:
+            address, self._forward = client.open_server_target(
+                server_target.parse_server_target(spec)
+            )
+        else:
             self._forward = client.PortForward(target, namespace=namespace or None)
             try:
                 address = self._forward.start()
             except RuntimeError as e:
-                raise RuntimeError("no vxpu-router reachable: pass router='host:port', set VXPU_ROUTER, or run `vxpu up`") from e
+                raise RuntimeError(
+                    "no vxpu-router reachable: pass router='host:port', "
+                    "set VXPU_SERVER, or run `vxpu up`"
+                ) from e
         self.router_address = address
         self._channel = grpc.insecure_channel(address, options=_GRPC_OPTIONS)
         self._stub = worker_pb2_grpc.TensorWorkerStub(self._channel)
