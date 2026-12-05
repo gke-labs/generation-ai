@@ -177,3 +177,26 @@ func TestPredict_DenseModel(t *testing.T) {
 		t.Errorf("fp8 model basis should mention fp8 weights: %v", fp8Plan.Prediction.Basis)
 	}
 }
+
+func TestPredictWithCostModel_HybridGPUCPUDeviceLabel(t *testing.T) {
+	probe := &pb.Probe{
+		Device:         "cuda",
+		Gpu:            "NVIDIA RTX PRO 6000",
+		GpuMemoryBytes: 102_005_473_280,
+		GpuCount:       2,
+	}
+	p := Plan{Switches: map[string]string{"VXPU_STEP_GRAPH": "1", "VXPU_GPU_EXPERTS": heldPlacement(100)}}
+	a := deepseek()
+	a.TopK, a.DecodeFP8Bytes = 6, 6_836_715_520
+	_, cm := PredictWithCostModel(a, p, probe, nil, flatCounts())
+	cost, ok := cm.LayerExperts[1]
+	if !ok || !cost.OnGPU {
+		t.Fatalf("expected layer 1 to have GPU-held expert cost, got %+v (ok=%v)", cost, ok)
+	}
+	if strings.Contains(cost.Device, "+ CPU (") {
+		t.Errorf("hybrid device label %q should not nest CPU (...)", cost.Device)
+	}
+	if !strings.HasPrefix(cost.Device, "GPU+CPU (") {
+		t.Errorf("hybrid device label = %q, want GPU+CPU (...) prefix", cost.Device)
+	}
+}

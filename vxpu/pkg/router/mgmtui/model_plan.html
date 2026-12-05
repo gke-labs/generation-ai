@@ -297,6 +297,227 @@
     padding: 4px 8px;
     font-size: 12px;
   }
+  .explain-summary-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 16px;
+    align-items: center;
+    padding: 10px 14px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    margin-bottom: 12px;
+    font-size: 12px;
+  }
+  .explain-legend {
+    margin-left: auto;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    align-items: center;
+    color: var(--muted);
+  }
+  .legend-dot {
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    border-radius: 2px;
+    margin-right: 4px;
+    vertical-align: middle;
+  }
+  .explain-tree {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  details.explain-node {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    overflow: hidden;
+  }
+  details.explain-node.explain-kind-step {
+    border-color: rgba(88, 166, 255, 0.45);
+  }
+  details.explain-node.explain-kind-group {
+    border-left: 3px solid var(--accent);
+  }
+  details.explain-node.explain-kind-layer {
+    border-left: 3px solid var(--purple);
+  }
+  details.explain-node.explain-kind-subblock {
+    background: var(--surface-2);
+    border-radius: 6px;
+  }
+  details.explain-node > summary {
+    padding: 9px 12px;
+    cursor: pointer;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 12px;
+    align-items: center;
+    list-style: none;
+    user-select: none;
+  }
+  details.explain-node.explain-kind-step > summary,
+  details.explain-node.explain-kind-segment > summary {
+    background: var(--surface-2);
+  }
+  details.explain-node > summary:hover {
+    background: rgba(88, 166, 255, 0.06);
+  }
+  details.explain-node > summary::-webkit-details-marker { display: none; }
+  details.explain-node > summary::before {
+    content: "\25B6";
+    font-size: 9px;
+    color: var(--muted);
+    display: inline-block;
+    transition: transform 0.15s ease;
+    flex-shrink: 0;
+  }
+  details.explain-node[open] > summary::before { transform: rotate(90deg); }
+  .explain-children {
+    padding: 8px 10px 10px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    border-top: 1px solid var(--border);
+  }
+  .explain-leaf-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 12px;
+    align-items: center;
+    padding: 8px 12px;
+    background: var(--surface-2);
+    border: 1px dashed var(--border);
+    border-radius: 6px;
+  }
+  .explain-left {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 8px;
+    align-items: center;
+    min-width: 220px;
+    flex: 1 1 300px;
+  }
+  .explain-title {
+    font-weight: 600;
+    color: var(--text);
+  }
+  .explain-detail {
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .explain-metrics {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 14px;
+    align-items: center;
+    margin-left: auto;
+    font-size: 12px;
+  }
+  .explain-metric-time {
+    min-width: 112px;
+    text-align: right;
+    font-weight: 600;
+  }
+  .explain-metric-pct {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 138px;
+  }
+  .explain-pct-val {
+    min-width: 44px;
+    text-align: right;
+    color: var(--text);
+  }
+  .explain-metric-bytes {
+    min-width: 108px;
+    text-align: right;
+    color: var(--muted);
+  }
+  .explain-metric-device {
+    min-width: 110px;
+    max-width: 180px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--muted);
+    font-size: 11px;
+  }
+  .explain-sub {
+    display: block;
+    font-size: 11px;
+    font-weight: 400;
+    color: var(--muted);
+  }
+  .explain-bar-track {
+    display: inline-block;
+    width: 84px;
+    height: 8px;
+    background: rgba(139, 148, 158, 0.2);
+    border-radius: 4px;
+    overflow: hidden;
+    vertical-align: middle;
+    flex-shrink: 0;
+  }
+  .explain-bar-fill {
+    display: block;
+    height: 100%;
+    border-radius: 4px;
+  }
+  .bar-membw { background: var(--accent); }
+  .bar-compute { background: var(--purple); }
+  .bar-launch { background: var(--orange); }
+  .bar-network { background: var(--red); }
+  .explain-table-wrap {
+    border-top: 1px solid var(--border);
+    overflow-x: auto;
+  }
+  .explain-op-table {
+    font-size: 12px;
+  }
+  .explain-op-table th {
+    padding: 7px 10px;
+    font-size: 10px;
+  }
+  .explain-op-table td {
+    padding: 7px 10px;
+    vertical-align: middle;
+  }
+  .explain-template-note {
+    font-size: 11px;
+    color: var(--muted);
+    padding: 2px 2px 4px 2px;
+  }
+  details.explain-members {
+    margin-top: 4px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    overflow: hidden;
+  }
+  details.explain-members > summary {
+    padding: 8px 12px;
+    cursor: pointer;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--accent);
+    list-style: none;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  details.explain-members > summary::-webkit-details-marker { display: none; }
+  details.explain-members > summary::before {
+    content: "\25B6";
+    font-size: 9px;
+    color: var(--muted);
+    transition: transform 0.15s ease;
+  }
+  details.explain-members[open] > summary::before { transform: rotate(90deg); }
   .empty { padding: 20px 16px; color: var(--muted); text-align: center; }
   footer {
     margin-top: 24px;
@@ -536,66 +757,41 @@
       {{end}}
     </div>
     {{end}}
+  {{end}}
 
-    {{if .Plan.Tree.Segments}}
-      {{range .Plan.Tree.Segments}}
-      <details class="segment-card" open>
-        <summary>
-          <code>{{.Name}}</code>
-          {{if .Host}}<span class="badge badge-purple">host</span>{{end}}
-          {{if formatSegmentRun .Run}}<span class="badge {{segmentRunClass .Run}}">{{formatSegmentRun .Run}}</span>{{end}}
-          <span class="segment-meta">
-            <span>{{len .CallSites}} call sites</span>
-            {{if .PackageKey}}<span>pkg <code>{{shortHash .PackageKey}}</code></span>{{end}}
-            {{if .TotalMeasuredTimeUs}}<span>{{printf "%.1f" .GetTotalMeasuredTimeUs}} &mu;s</span>{{end}}
-          </span>
-        </summary>
-        {{if .CallSites}}
-        <table>
-          <thead>
-            <tr>
-              <th>Site</th>
-              <th>Operator</th>
-              <th>Module</th>
-              <th>Chosen Kernel</th>
-              <th>Reason</th>
-            </tr>
-          </thead>
-          <tbody>
-            {{range .CallSites}}
-            <tr>
-              <td class="mono">{{.Node}}</td>
-              <td class="mono">{{.Op}}</td>
-              <td class="mono muted">{{if .Site}}{{.Site}}{{else}}&mdash;{{end}}</td>
-              <td>
-                {{if .Body}}
-                  <span class="badge badge-green">{{.Body}}</span>
-                {{else if and .PlanSite .PlanSite.Body}}
-                  <span class="badge badge-green">{{.PlanSite.Body}}</span>
-                {{else}}
-                  <span class="badge badge-muted">default</span>
-                {{end}}
-              </td>
-              <td class="muted">{{if .GetBodyReason}}{{.GetBodyReason}}{{else if and .PlanSite .PlanSite.GetBodyReason}}{{.PlanSite.GetBodyReason}}{{else}}&mdash;{{end}}</td>
-            </tr>
-            {{end}}
-          </tbody>
-        </table>
-        {{else}}
-        <div class="empty">No custom kernel call sites in this segment.</div>
-        {{end}}
-      </details>
+  {{if and .ExplainTree .ExplainTree.Root}}
+    <div class="explain-summary-bar">
+      <span class="badge badge-blue">{{derivationLabel .ExplainTree.Derivation}}</span>
+      {{if gt .ExplainTree.LayerCount 0}}
+        <span><strong>{{.ExplainTree.LayerCount}}</strong> layers &rarr; <strong>{{.ExplainTree.CollapsedGroupCount}}</strong> {{if eq .ExplainTree.CollapsedGroupCount 1}}group{{else}}groups{{end}}</span>
       {{end}}
-    {{else}}
-    <div class="card"><div class="empty">Execution plan contains no segments.</div></div>
-    {{end}}
+      {{if gt .ExplainTree.TotalPredictedMs 0.0}}
+        <span class="mono">Predicted step: <strong>{{formatLatency .ExplainTree.TotalPredictedMs}}</strong></span>
+      {{end}}
+      {{if gt .ExplainTree.TotalActiveBytes 0}}
+        <span class="mono">Active read: <strong>{{formatExplainBytes .ExplainTree.TotalActiveBytes}}</strong>/tok</span>
+      {{end}}
+      {{if gt .ExplainTree.TotalWeightBytes 0}}
+        <span class="mono muted">Resident weights: {{formatExplainBytes .ExplainTree.TotalWeightBytes}}</span>
+      {{end}}
+      <span class="explain-legend">
+        <span><span class="legend-dot bar-membw"></span>mem-bw</span>
+        <span><span class="legend-dot bar-compute"></span>compute</span>
+        <span><span class="legend-dot bar-launch"></span>launch</span>
+        <span><span class="legend-dot bar-network"></span>network</span>
+      </span>
+    </div>
+
+    <div class="explain-tree">
+      {{template "explain-node" .ExplainTree.Root}}
+    </div>
   {{else}}
   <div class="card">
     <div class="empty">
       {{if and .Plan.Estimate (not .Plan.Estimate.Fits)}}
         No runnable kernel execution plan was generated because this model does not fit on <code>{{.Plan.Machine}}</code>.
       {{else}}
-        No exported graph call sites are available to render a segment-by-segment execution plan for <code>{{.Plan.Machine}}</code>.
+        No exported graph call sites or artifact weights are available to render an execution plan tree for <code>{{.Plan.Machine}}</code>.
       {{end}}
     </div>
   </div>
@@ -611,3 +807,244 @@
 </div>
 </body>
 </html>
+
+{{define "explain-metrics"}}
+<span class="explain-metrics">
+  <span class="explain-metric-time mono">
+    {{formatLatency .PredictedMs}}
+    {{if and (gt .RepeatCount 1) (gt .PerLayerMs 0.0)}}
+      <span class="explain-sub">{{formatLatency .PerLayerMs}}/layer &times;{{.RepeatCount}}</span>
+    {{end}}
+  </span>
+  <span class="explain-metric-pct mono">
+    <span class="explain-pct-val">{{printf "%.1f%%" .PercentOfStep}}</span>
+    <span class="explain-bar-track"><span class="explain-bar-fill {{bottleneckBarClass .Bottleneck}}" style="width:{{printf "%.1f" (clampPct .PercentOfStep)}}%"></span></span>
+  </span>
+  <span class="explain-metric-bytes mono">
+    {{if gt .ActiveBytes 0}}
+      {{formatExplainBytes .ActiveBytes}}
+      {{if gt .RepeatCount 1}}
+        <span class="explain-sub">{{perLayerBytes .ActiveBytes .RepeatCount}}/layer</span>
+      {{end}}
+    {{else if gt .TotalBytes 0}}
+      0 B
+      <span class="explain-sub">{{formatExplainBytes .TotalBytes}} res</span>
+    {{else}}
+      &mdash;
+    {{end}}
+  </span>
+  {{if bottleneckLabel .Bottleneck}}
+    <span class="badge {{bottleneckClass .Bottleneck}}">{{bottleneckLabel .Bottleneck}}</span>
+  {{end}}
+  {{if .Device}}
+    <span class="explain-metric-device" title="{{.Device}}">{{.Device}}</span>
+  {{end}}
+</span>
+{{end}}
+
+{{define "explain-op-table"}}
+<div class="explain-table-wrap">
+  <table class="explain-op-table">
+    <thead>
+      <tr>
+        <th>Op / Module</th>
+        <th>Kernel Body</th>
+        <th>Bottleneck</th>
+        <th class="num">Active Bytes{{if gt .RepeatCount 1}} (Total / Layer){{end}}</th>
+        <th class="num">Predicted{{if gt .RepeatCount 1}} (Total / Layer){{end}}</th>
+        <th>Share of Step</th>
+      </tr>
+    </thead>
+    <tbody>
+      {{range .Children}}
+      <tr>
+        <td>
+          <div class="mono"><strong>{{.Label}}</strong>{{if .Op}} <span class="muted">{{.Op}}</span>{{end}}</div>
+          {{if or .Site .Detail}}
+          <div class="explain-sub mono">
+            {{if .Site}}{{.Site}}{{end}}{{if and .Site .Detail}} &middot; {{end}}{{if .Detail}}{{.Detail}}{{end}}
+          </div>
+          {{end}}
+        </td>
+        <td>
+          {{if .KernelBody}}<span class="badge badge-green">{{.KernelBody}}</span>{{else}}<span class="badge badge-muted">default</span>{{end}}
+          {{if .Device}}<span class="explain-sub">{{.Device}}</span>{{end}}
+        </td>
+        <td>
+          {{if bottleneckLabel .Bottleneck}}<span class="badge {{bottleneckClass .Bottleneck}}">{{bottleneckLabel .Bottleneck}}</span>{{else}}<span class="muted">&mdash;</span>{{end}}
+        </td>
+        <td class="num mono">
+          {{if gt .ActiveBytes 0}}
+            {{formatExplainBytes .ActiveBytes}}
+            {{if gt .RepeatCount 1}}<span class="explain-sub">{{perLayerBytes .ActiveBytes .RepeatCount}}/layer</span>{{end}}
+          {{else if gt .TotalBytes 0}}
+            0 B
+            <span class="explain-sub">{{formatExplainBytes .TotalBytes}} res</span>
+          {{else}}
+            <span class="muted">&mdash;</span>
+          {{end}}
+        </td>
+        <td class="num mono">
+          <strong>{{formatLatency .PredictedMs}}</strong>
+          {{if and (gt .RepeatCount 1) (gt .PerLayerMs 0.0)}}<span class="explain-sub">{{formatLatency .PerLayerMs}}/layer</span>{{end}}
+        </td>
+        <td>
+          <span class="explain-metric-pct mono">
+            <span class="explain-pct-val">{{printf "%.1f%%" .PercentOfStep}}</span>
+            <span class="explain-bar-track"><span class="explain-bar-fill {{bottleneckBarClass .Bottleneck}}" style="width:{{printf "%.1f" (clampPct .PercentOfStep)}}%"></span></span>
+          </span>
+        </td>
+      </tr>
+      {{end}}
+    </tbody>
+  </table>
+</div>
+{{end}}
+
+{{define "explain-node"}}
+  {{if eq .Kind 1}}
+  <details class="explain-node explain-kind-step" open>
+    <summary>
+      <span class="explain-left">
+        <span class="badge badge-blue">step</span>
+        <span class="explain-title">{{.Label}}</span>
+      </span>
+      {{template "explain-metrics" .}}
+    </summary>
+    <div class="explain-children">
+      {{range .Children}}{{template "explain-node" .}}{{end}}
+    </div>
+  </details>
+  {{else if eq .Kind 2}}
+  <details class="explain-node explain-kind-segment" open>
+    <summary>
+      <span class="explain-left">
+        <span class="badge badge-muted">segment</span>
+        <code class="explain-title">{{.Label}}</code>
+        {{if formatSegmentRun .SegmentRun}}<span class="badge {{segmentRunClass .SegmentRun}}">{{formatSegmentRun .SegmentRun}}</span>{{end}}
+        {{if .PackageKey}}<span class="explain-detail mono">pkg {{shortHash .PackageKey}}</span>{{end}}
+      </span>
+      {{template "explain-metrics" .}}
+    </summary>
+    <div class="explain-children">
+      {{if .Children}}
+        {{range .Children}}{{template "explain-node" .}}{{end}}
+      {{else}}
+        <div class="empty">No operations attributed to this segment.</div>
+      {{end}}
+    </div>
+  </details>
+  {{else if eq .Kind 3}}
+  <details class="explain-node explain-kind-stage">
+    <summary>
+      <span class="explain-left">
+        <span class="badge badge-teal">stage</span>
+        <span class="explain-title">{{.Label}}</span>
+        <span class="explain-detail">{{len .Children}} {{if eq (len .Children) 1}}op{{else}}ops{{end}}</span>
+      </span>
+      {{template "explain-metrics" .}}
+    </summary>
+    {{template "explain-op-table" .}}
+  </details>
+  {{else if eq .Kind 4}}
+  <details class="explain-node explain-kind-group">
+    <summary>
+      <span class="explain-left">
+        <span class="badge badge-blue">&times;{{.RepeatCount}} layers</span>
+        <span class="explain-title">{{.Label}}</span>
+        {{if .Variant}}<span class="badge badge-purple">{{.Variant}}</span>{{end}}
+      </span>
+      {{template "explain-metrics" .}}
+    </summary>
+    <div class="explain-children">
+      <div class="explain-template-note">
+        Template layer breakdown (showing both per-layer cost and &times;{{.RepeatCount}} group total):
+      </div>
+      {{range .Children}}{{template "explain-node" .}}{{end}}
+      {{if .MemberLayers}}
+      <details class="explain-members">
+        <summary>Inspect all {{.RepeatCount}} individual layers (Layers {{.LayerStart}}&ndash;{{.LayerEnd}})</summary>
+        <div class="explain-table-wrap">
+          <table class="explain-op-table">
+            <thead>
+              <tr>
+                <th>Layer</th>
+                <th>Variant</th>
+                <th class="num">Ops</th>
+                <th class="num">Active Bytes</th>
+                <th class="num">Predicted</th>
+                <th>Share of Step</th>
+                <th>Device</th>
+              </tr>
+            </thead>
+            <tbody>
+              {{range .MemberLayers}}
+              <tr>
+                <td class="mono"><strong>Layer {{.LayerIndex}}</strong></td>
+                <td>{{if .Variant}}<span class="badge badge-purple">{{.Variant}}</span>{{else}}<span class="muted">standard</span>{{end}}</td>
+                <td class="num mono">{{nodeOpCount .}}</td>
+                <td class="num mono">{{formatExplainBytes .ActiveBytes}}</td>
+                <td class="num mono">{{formatLatency .PredictedMs}}</td>
+                <td>
+                  <span class="explain-metric-pct mono">
+                    <span class="explain-pct-val">{{printf "%.1f%%" .PercentOfStep}}</span>
+                    <span class="explain-bar-track"><span class="explain-bar-fill {{bottleneckBarClass .Bottleneck}}" style="width:{{printf "%.1f" (clampPct .PercentOfStep)}}%"></span></span>
+                  </span>
+                </td>
+                <td class="muted">{{.Device}}</td>
+              </tr>
+              {{end}}
+            </tbody>
+          </table>
+        </div>
+      </details>
+      {{end}}
+    </div>
+  </details>
+  {{else if eq .Kind 5}}
+  <details class="explain-node explain-kind-layer">
+    <summary>
+      <span class="explain-left">
+        <span class="badge badge-purple">layer</span>
+        <span class="explain-title">{{.Label}}</span>
+        {{if .Variant}}<span class="badge badge-teal">{{.Variant}}</span>{{end}}
+      </span>
+      {{template "explain-metrics" .}}
+    </summary>
+    <div class="explain-children">
+      {{range .Children}}{{template "explain-node" .}}{{end}}
+    </div>
+  </details>
+  {{else if eq .Kind 6}}
+  <details class="explain-node explain-kind-subblock">
+    <summary>
+      <span class="explain-left">
+        <span class="badge badge-muted">block</span>
+        <span class="explain-title">{{.Label}}</span>
+        <span class="explain-detail">{{len .Children}} {{if eq (len .Children) 1}}op{{else}}ops{{end}}</span>
+      </span>
+      {{template "explain-metrics" .}}
+    </summary>
+    {{template "explain-op-table" .}}
+  </details>
+  {{else if eq .Kind 8}}
+  <div class="explain-leaf-row">
+    <span class="explain-left">
+      <span class="badge badge-orange">overhead</span>
+      <span class="explain-title">{{.Label}}</span>
+      {{if .Detail}}<span class="explain-detail">{{.Detail}}</span>{{end}}
+    </span>
+    {{template "explain-metrics" .}}
+  </div>
+  {{else}}
+  <div class="explain-leaf-row">
+    <span class="explain-left">
+      <span class="badge badge-muted">op</span>
+      <span class="explain-title mono">{{.Label}}</span>
+      {{if .KernelBody}}<span class="badge badge-green">{{.KernelBody}}</span>{{end}}
+      {{if .Detail}}<span class="explain-detail">{{.Detail}}</span>{{end}}
+    </span>
+    {{template "explain-metrics" .}}
+  </div>
+  {{end}}
+{{end}}

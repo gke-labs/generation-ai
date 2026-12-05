@@ -80,30 +80,89 @@ type Prediction struct {
 	Basis []string `json:"basis"`
 }
 
+// LayerExpertCost holds the modeled decode latency and execution placement for
+// one external routed expert layer.
+type LayerExpertCost struct {
+	// Ms is the modeled latency for this layer's routed experts in milliseconds.
+	Ms float64
+	// Device describes the hardware device executing this layer's routed experts.
+	Device string
+	// Remote reports whether this layer's experts execute on a remote executor.
+	Remote bool
+	// OnGPU reports whether this layer holds any routed experts in GPU memory.
+	OnGPU bool
+}
+
+// StepCostModel holds the resolved hardware bandwidths, execution devices, and
+// per-layer cost parameters used by Predict so nested EXPLAIN trees attribute
+// timings that roll up identically to Prediction.MsPerToken.
+type StepCostModel struct {
+	// IsGPU reports whether dense operations execute on the engine's GPU.
+	IsGPU bool
+	// StepGraph reports whether VXPU_STEP_GRAPH=1 is active, omitting per-segment launch overhead.
+	StepGraph bool
+	// DenseDevice describes the hardware device executing dense weights.
+	DenseDevice string
+	// ExpertDevice describes the default hardware device executing local routed experts.
+	ExpertDevice string
+	// DenseBytesPerSec is the effective weight read rate for dense weights in bytes per second.
+	DenseBytesPerSec float64
+	// CPUExpertBytesPerSec is the effective weight read rate for CPU routed experts in bytes per second.
+	CPUExpertBytesPerSec float64
+	// CrossingMs is the fixed host crossing latency per host op in milliseconds.
+	CrossingMs float64
+	// EngramMs is the fixed host lookup latency per n-gram layer in milliseconds.
+	EngramMs float64
+	// SegmentMs is the fixed launch overhead per dense segment when StepGraph is false.
+	SegmentMs float64
+	// LayerExperts maps each external expert layer index to its modeled cost and placement.
+	LayerExperts map[int]LayerExpertCost
+}
+
 // Predict predicts a decode step of plan p for artifact a, its engine on
 // the machine engine describes and its other executors on the machines
 // others describe (by address), the model's selections being counts. It
 // predicts nothing (MsPerToken 0) for a machine the catalog lacks.
 func Predict(a Artifact, p Plan, engine *pb.Probe, others map[string]*pb.Probe,
 	counts map[int]map[int]int64) Prediction {
+	pr, _ := PredictWithCostModel(a, p, engine, others, counts)
+	return pr
+}
+
+// PredictWithCostModel predicts a decode step of plan p for artifact a and
+// returns both the aggregate Prediction and the resolved per-layer StepCostModel.
+func PredictWithCostModel(a Artifact, p Plan, engine *pb.Probe, others map[string]*pb.Probe,
+	counts map[int]map[int]int64) (Prediction, StepCostModel) {
 	pr := Prediction{Parts: map[string]float64{}}
+	cm := StepCostModel{
+		CrossingMs:   crossingMs,
+		EngramMs:     engramMs,
+		SegmentMs:    segmentMs,
+		LayerExperts: map[int]LayerExpertCost{},
+	}
 	if engine == nil {
 		pr.Basis = append(pr.Basis, "not predicted: the engine did not describe its machine")
-		return pr
+		return pr, cm
 	}
 	m := machines.Match(engine)
 	if m == nil {
 		pr.Basis = append(pr.Basis, fmt.Sprintf("not predicted: %s is not in the machine catalog", describe(engine)))
-		return pr
+		return pr, cm
 	}
 	graph := p.Switches["VXPU_STEP_GRAPH"] == "1"
 	// the catalog machine has a GPU and the executor sees it (a CPU-only
 	// executor on a GPU machine runs everything on the CPU)
 	gpu := m.GPU != nil && engine.Gpu != "" && engine.GpuCount > 0
+	cm.IsGPU = gpu
+	cm.StepGraph = graph
+	cpuLabel := formatCPUDevice(m)
+	cm.ExpertDevice = cpuLabel
 
 	// dense
 	if gpu {
 		bw := gemvBandwidth(m)
+		cm.DenseBytesPerSec = bw
+		cm.DenseDevice = formatGPUDevice(m)
 		bytes := a.DecodeFP8Bytes + a.DecodeOtherBytes
 		pr.Parts["dense"] = ms(bytes, bw)
 		if a.DecodeFP8Bytes > 0 {
@@ -115,6 +174,8 @@ func Predict(a Artifact, p Plan, engine *pb.Probe, others map[string]*pb.Probe,
 		}
 	} else {
 		bw, basis := cpuDenseBandwidth(m)
+		cm.DenseBytesPerSec = bw
+		cm.DenseDevice = cpuLabel
 		bytes := a.DecodeFP8Bytes + a.DecodeOtherBytes
 		pr.Parts["dense"] = ms(bytes, bw)
 		pr.Basis = append(pr.Basis, fmt.Sprintf("dense: %.1f GB a step on the CPU at %.1f GB/s (%s)", gb(bytes), bw/1e9, basis))
@@ -140,24 +201,35 @@ func Predict(a Artifact, p Plan, engine *pb.Probe, others map[string]*pb.Probe,
 		}
 	}
 	cpuBW := cpuKernelBandwidth(m)
+	cm.CPUExpertBytesPerSec = cpuBW
 	for layer, l := range a.Experts {
 		perToken := int64(a.TopK) * l.BytesPerExpert
 		if addr, ok := remote[layer]; ok {
 			om := machines.Match(others[addr])
 			if om == nil {
 				pr.Basis = append(pr.Basis, fmt.Sprintf("not predicted: %s (%s) is not in the machine catalog", addr, describe(others[addr])))
-				return Prediction{Parts: map[string]float64{}, Basis: pr.Basis}
+				return Prediction{Parts: map[string]float64{}, Basis: pr.Basis}, cm
 			}
-			pr.Parts["experts remote"] += ms(perToken, cpuKernelBandwidth(om)) + remoteMs
+			t := ms(perToken, cpuKernelBandwidth(om)) + remoteMs
+			pr.Parts["experts remote"] += t
+			cm.LayerExperts[layer] = LayerExpertCost{
+				Ms:     t,
+				Device: fmt.Sprintf("Remote CPU (%s)", om.Name),
+				Remote: true,
+			}
 			continue
 		}
 		cpuShare, slowest, peer := 1.0, 0.0, false
-		for gpu, share := range held[layer] {
+		for gpuIdx, share := range held[layer] {
 			cpuShare -= share
 			slowest = max(slowest, ms(int64(share*float64(perToken)), gemvEfficiency*m.GPU.MemoryBandwidthBytesPerSec))
-			peer = peer || gpu > 0
+			peer = peer || gpuIdx > 0
 		}
 		t := max(ms(int64(cpuShare*float64(perToken)), cpuBW), slowest)
+		cost := LayerExpertCost{
+			Ms:     t,
+			Device: cpuLabel,
+		}
 		if len(held[layer]) > 0 {
 			t += gpuExpertsNodesMs
 			if graph {
@@ -166,7 +238,15 @@ func Predict(a Artifact, p Plan, engine *pb.Probe, others map[string]*pb.Probe,
 			if peer {
 				t += peerGPUMs
 			}
+			cost.Ms = t
+			cost.OnGPU = true
+			if cpuShare <= 1e-9 {
+				cost.Device = formatGPUDevice(m)
+			} else {
+				cost.Device = fmt.Sprintf("GPU+CPU (%s + %s)", m.GPU.Name, formatCPUShort(m))
+			}
 		}
+		cm.LayerExperts[layer] = cost
 		pr.Parts["experts local"] += t
 	}
 	if len(a.Experts) > 0 {
@@ -182,7 +262,38 @@ func Predict(a Artifact, p Plan, engine *pb.Probe, others map[string]*pb.Probe,
 	for _, v := range pr.Parts {
 		pr.MsPerToken += v
 	}
-	return pr
+	return pr, cm
+}
+
+func formatGPUDevice(m *machines.Machine) string {
+	if m == nil || m.GPU == nil {
+		return "GPU"
+	}
+	if m.GPUCount > 1 {
+		return fmt.Sprintf("GPU (%dx %s)", m.GPUCount, m.GPU.Name)
+	}
+	return fmt.Sprintf("GPU (%s)", m.GPU.Name)
+}
+
+func formatCPUShort(m *machines.Machine) string {
+	if m == nil {
+		return "CPU"
+	}
+	if m.CPU.Model != "" {
+		return m.CPU.Model
+	}
+	if m.CPU.Threads > 0 {
+		return fmt.Sprintf("%d vCPU", m.CPU.Threads)
+	}
+	return "CPU"
+}
+
+func formatCPUDevice(m *machines.Machine) string {
+	short := formatCPUShort(m)
+	if short == "CPU" {
+		return "CPU"
+	}
+	return fmt.Sprintf("CPU (%s)", short)
 }
 
 // gemvBandwidth is what decode's dense GEMVs read at on m's GPU:

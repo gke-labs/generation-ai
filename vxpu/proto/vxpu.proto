@@ -856,6 +856,125 @@ message TimingPart {
   double ms_per_token = 2;
 }
 
+// ExplainNodeKind classifies the structural level of a node in a nested EXPLAIN execution plan tree.
+enum ExplainNodeKind {
+  // ExplainNodeKind is unset or unknown.
+  EXPLAIN_NODE_KIND_UNSPECIFIED = 0;
+  // Root node representing one single-token decode step for the full model.
+  EXPLAIN_NODE_KIND_MODEL_STEP = 1;
+  // Graph segment node (such as submod_0 or a host expert segment).
+  EXPLAIN_NODE_KIND_SEGMENT = 2;
+  // Model-level stage outside repeated transformer layers (such as Embeddings, Per-Layer Embeddings, or Final Norm / LM Head).
+  EXPLAIN_NODE_KIND_STAGE = 3;
+  // Collapsed group of contiguous identical transformer layers (such as Layers 0–47 (×48 identical)).
+  EXPLAIN_NODE_KIND_LAYER_GROUP = 4;
+  // Single transformer decoder layer (such as Layer 0).
+  EXPLAIN_NODE_KIND_LAYER = 5;
+  // Functional sub-block within a layer or stage (such as Self-Attention, Norm / Residual, or MLP / MoE).
+  EXPLAIN_NODE_KIND_SUB_BLOCK = 6;
+  // Leaf operator, kernel call site, or weight-derived projection operation.
+  EXPLAIN_NODE_KIND_OP = 7;
+  // Fixed execution overhead node attributed by the hardware cost model (such as host crossings or segment launches).
+  EXPLAIN_NODE_KIND_OVERHEAD = 8;
+}
+
+// ExplainBottleneck classifies the dominant hardware cost driver for an EXPLAIN plan node.
+enum ExplainBottleneck {
+  // ExplainBottleneck is unset or unknown.
+  EXPLAIN_BOTTLENECK_UNSPECIFIED = 0;
+  // Node latency is bounded by weight or activation memory bandwidth (HBM or host DRAM).
+  EXPLAIN_BOTTLENECK_MEMORY_BANDWIDTH = 1;
+  // Node latency is bounded by compute or general dense CPU kernel execution.
+  EXPLAIN_BOTTLENECK_COMPUTE = 2;
+  // Node latency is bounded by fixed launch, graph-crossing, or host dispatch overhead.
+  EXPLAIN_BOTTLENECK_LAUNCH = 3;
+  // Node latency is bounded by network wire transfer and remote execution overhead.
+  EXPLAIN_BOTTLENECK_NETWORK = 4;
+}
+
+// ExplainDerivation reports how the nested EXPLAIN execution plan tree was constructed.
+enum ExplainDerivation {
+  // ExplainDerivation is unset or unknown.
+  EXPLAIN_DERIVATION_UNSPECIFIED = 0;
+  // Tree structure came from lowered custom operator call sites in the exported decode graph.
+  EXPLAIN_DERIVATION_LOWERED_CALL_SITES = 1;
+  // Tree structure came from the artifact manifest and binding tensor hierarchy because the compiled segment has no custom lowered call sites.
+  EXPLAIN_DERIVATION_MANIFEST_WEIGHTS = 2;
+  // Tree structure combined lowered call sites with manifest and binding weight entries for unlowered stages such as embeddings or the LM head.
+  EXPLAIN_DERIVATION_HYBRID = 3;
+}
+
+// ExplainNode is one node in a hierarchical EXPLAIN execution plan tree.
+// Parent nodes roll up predicted_ms, percent_of_step, active_bytes, and total_bytes from their children.
+message ExplainNode {
+  // Id is a deterministic identifier unique within the parent tree.
+  string id = 1;
+  // Label is the human-readable display name (such as "Layers 0–47 (×48 identical)", "Self-Attention", or "q_proj").
+  string label = 2;
+  // Kind classifies the structural hierarchy level of this node.
+  ExplainNodeKind kind = 3;
+  // Detail holds secondary contextual metadata (such as tensor shape, dtype, or segment run mode).
+  string detail = 4;
+  // PredictedMs is the modeled single-token decode latency for this node in milliseconds.
+  // For an EXPLAIN_NODE_KIND_LAYER_GROUP node and its repeated template children (repeat_count > 1), PredictedMs is the total across all repeated layers (repeat_count * per_layer_ms).
+  double predicted_ms = 5;
+  // PerLayerMs is the modeled decode latency for one representative layer in milliseconds when repeat_count > 1 (on EXPLAIN_NODE_KIND_LAYER_GROUP nodes and their repeated template sub-block and op children).
+  double per_layer_ms = 6;
+  // PercentOfStep is this node's share of total predicted decode step latency, from 0 to 100.
+  double percent_of_step = 7;
+  // ActiveBytes is the estimated weight bytes read during one single-token decode step by this node.
+  int64 active_bytes = 8;
+  // TotalBytes is the total resident weight bytes belonging to this node across all experts or table rows.
+  int64 total_bytes = 9;
+  // Op is the canonical operator or logical operation name for leaf op nodes (such as "vxpu::int4_linear" or "linear").
+  string op = 10;
+  // KernelBody is the chosen kernel implementation body (such as "triton_int4_gemv" or "compiled (captured)").
+  string kernel_body = 11;
+  // Device describes where this node executes (such as "GPU (NVIDIA L4)" or "CPU (AMD EPYC 9B14)").
+  string device = 12;
+  // Bottleneck classifies the dominant cost driver for this node.
+  ExplainBottleneck bottleneck = 13;
+  // Site is the model module or tensor path associated with this node (such as "model.layers.0.self_attn.q_proj").
+  string site = 14;
+  // LayerIndex is the zero-based transformer layer index for EXPLAIN_NODE_KIND_LAYER nodes, or -1 when not applicable.
+  int32 layer_index = 15;
+  // LayerStart is the first zero-based layer index for EXPLAIN_NODE_KIND_LAYER_GROUP nodes, or -1 when not applicable.
+  int32 layer_start = 16;
+  // LayerEnd is the inclusive last zero-based layer index for EXPLAIN_NODE_KIND_LAYER_GROUP nodes, or -1 when not applicable.
+  int32 layer_end = 17;
+  // RepeatCount is the number of contiguous identical layers represented by a layer group, or 1 for non-group nodes.
+  int32 repeat_count = 18;
+  // Variant describes a layer's architectural subtype when layers differ (such as "sliding-window", "full-attention", or "kv-shared").
+  string variant = 19;
+  // SegmentRun records the segment execution mode when kind is EXPLAIN_NODE_KIND_SEGMENT.
+  plan.v1alpha1.SegmentRun segment_run = 20;
+  // PackageKey is the compiled package key when kind is EXPLAIN_NODE_KIND_SEGMENT and a package is attached.
+  string package_key = 21;
+  // Children lists the direct child nodes in execution order.
+  // For an EXPLAIN_NODE_KIND_LAYER_GROUP node, Children holds the representative template layer's sub-blocks.
+  repeated ExplainNode children = 22;
+  // MemberLayers lists every individual layer node collapsed inside an EXPLAIN_NODE_KIND_LAYER_GROUP node.
+  repeated ExplainNode member_layers = 23;
+}
+
+// ExplainTree holds the nested, profiler-style EXPLAIN execution plan for one model on one machine profile.
+message ExplainTree {
+  // Derivation reports whether the tree came from lowered call sites, manifest and binding weights, or both.
+  ExplainDerivation derivation = 1;
+  // TotalPredictedMs is the total modeled single-token decode latency in milliseconds, matching ModelHardwarePlan.Estimate.MsPerToken.
+  double total_predicted_ms = 2;
+  // TotalActiveBytes is the total modeled active weight bytes read per single-token decode step across the tree.
+  int64 total_active_bytes = 3;
+  // TotalWeightBytes is the total resident weight bytes accounted for in the tree.
+  int64 total_weight_bytes = 4;
+  // LayerCount is the total number of transformer layers discovered in the model.
+  int32 layer_count = 5;
+  // CollapsedGroupCount is the number of layer entries after collapsing contiguous identical layers.
+  int32 collapsed_group_count = 6;
+  // Root is the top-level EXPLAIN_NODE_KIND_MODEL_STEP node whose children break down the decode step.
+  ExplainNode root = 7;
+}
+
 // ModelHardwarePlan is the read-only per-hardware execution plan payload served at
 // GET /models/{slug}/plans/{machine} and exported to models/{slug}/plans/{machine}/plan.json
 // in static management UI snapshots.
@@ -894,6 +1013,8 @@ message ModelHardwarePlan {
   int64 expert_bytes = 16;
   // ActiveDecodeBytes is the estimated weight bytes read during one single-token decode step, when known.
   int64 active_decode_bytes = 17;
+  // ExplainTree holds the nested, collapsible layer-by-layer EXPLAIN execution plan with rolled-up predicted timings.
+  ExplainTree explain_tree = 18;
 }
 
 // StaticSnapshotMetadata records provenance and optional measured benchmark

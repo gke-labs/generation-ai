@@ -268,6 +268,201 @@ func (HardwarePlanSource) EnumDescriptor() ([]byte, []int) {
 	return file_proto_vxpu_proto_rawDescGZIP(), []int{3}
 }
 
+// ExplainNodeKind classifies the structural level of a node in a nested EXPLAIN execution plan tree.
+type ExplainNodeKind int32
+
+const (
+	// ExplainNodeKind is unset or unknown.
+	ExplainNodeKind_EXPLAIN_NODE_KIND_UNSPECIFIED ExplainNodeKind = 0
+	// Root node representing one single-token decode step for the full model.
+	ExplainNodeKind_EXPLAIN_NODE_KIND_MODEL_STEP ExplainNodeKind = 1
+	// Graph segment node (such as submod_0 or a host expert segment).
+	ExplainNodeKind_EXPLAIN_NODE_KIND_SEGMENT ExplainNodeKind = 2
+	// Model-level stage outside repeated transformer layers (such as Embeddings, Per-Layer Embeddings, or Final Norm / LM Head).
+	ExplainNodeKind_EXPLAIN_NODE_KIND_STAGE ExplainNodeKind = 3
+	// Collapsed group of contiguous identical transformer layers (such as Layers 0–47 (×48 identical)).
+	ExplainNodeKind_EXPLAIN_NODE_KIND_LAYER_GROUP ExplainNodeKind = 4
+	// Single transformer decoder layer (such as Layer 0).
+	ExplainNodeKind_EXPLAIN_NODE_KIND_LAYER ExplainNodeKind = 5
+	// Functional sub-block within a layer or stage (such as Self-Attention, Norm / Residual, or MLP / MoE).
+	ExplainNodeKind_EXPLAIN_NODE_KIND_SUB_BLOCK ExplainNodeKind = 6
+	// Leaf operator, kernel call site, or weight-derived projection operation.
+	ExplainNodeKind_EXPLAIN_NODE_KIND_OP ExplainNodeKind = 7
+	// Fixed execution overhead node attributed by the hardware cost model (such as host crossings or segment launches).
+	ExplainNodeKind_EXPLAIN_NODE_KIND_OVERHEAD ExplainNodeKind = 8
+)
+
+// Enum value maps for ExplainNodeKind.
+var (
+	ExplainNodeKind_name = map[int32]string{
+		0: "EXPLAIN_NODE_KIND_UNSPECIFIED",
+		1: "EXPLAIN_NODE_KIND_MODEL_STEP",
+		2: "EXPLAIN_NODE_KIND_SEGMENT",
+		3: "EXPLAIN_NODE_KIND_STAGE",
+		4: "EXPLAIN_NODE_KIND_LAYER_GROUP",
+		5: "EXPLAIN_NODE_KIND_LAYER",
+		6: "EXPLAIN_NODE_KIND_SUB_BLOCK",
+		7: "EXPLAIN_NODE_KIND_OP",
+		8: "EXPLAIN_NODE_KIND_OVERHEAD",
+	}
+	ExplainNodeKind_value = map[string]int32{
+		"EXPLAIN_NODE_KIND_UNSPECIFIED": 0,
+		"EXPLAIN_NODE_KIND_MODEL_STEP":  1,
+		"EXPLAIN_NODE_KIND_SEGMENT":     2,
+		"EXPLAIN_NODE_KIND_STAGE":       3,
+		"EXPLAIN_NODE_KIND_LAYER_GROUP": 4,
+		"EXPLAIN_NODE_KIND_LAYER":       5,
+		"EXPLAIN_NODE_KIND_SUB_BLOCK":   6,
+		"EXPLAIN_NODE_KIND_OP":          7,
+		"EXPLAIN_NODE_KIND_OVERHEAD":    8,
+	}
+)
+
+func (x ExplainNodeKind) Enum() *ExplainNodeKind {
+	p := new(ExplainNodeKind)
+	*p = x
+	return p
+}
+
+func (x ExplainNodeKind) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (ExplainNodeKind) Descriptor() protoreflect.EnumDescriptor {
+	return file_proto_vxpu_proto_enumTypes[4].Descriptor()
+}
+
+func (ExplainNodeKind) Type() protoreflect.EnumType {
+	return &file_proto_vxpu_proto_enumTypes[4]
+}
+
+func (x ExplainNodeKind) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use ExplainNodeKind.Descriptor instead.
+func (ExplainNodeKind) EnumDescriptor() ([]byte, []int) {
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{4}
+}
+
+// ExplainBottleneck classifies the dominant hardware cost driver for an EXPLAIN plan node.
+type ExplainBottleneck int32
+
+const (
+	// ExplainBottleneck is unset or unknown.
+	ExplainBottleneck_EXPLAIN_BOTTLENECK_UNSPECIFIED ExplainBottleneck = 0
+	// Node latency is bounded by weight or activation memory bandwidth (HBM or host DRAM).
+	ExplainBottleneck_EXPLAIN_BOTTLENECK_MEMORY_BANDWIDTH ExplainBottleneck = 1
+	// Node latency is bounded by compute or general dense CPU kernel execution.
+	ExplainBottleneck_EXPLAIN_BOTTLENECK_COMPUTE ExplainBottleneck = 2
+	// Node latency is bounded by fixed launch, graph-crossing, or host dispatch overhead.
+	ExplainBottleneck_EXPLAIN_BOTTLENECK_LAUNCH ExplainBottleneck = 3
+	// Node latency is bounded by network wire transfer and remote execution overhead.
+	ExplainBottleneck_EXPLAIN_BOTTLENECK_NETWORK ExplainBottleneck = 4
+)
+
+// Enum value maps for ExplainBottleneck.
+var (
+	ExplainBottleneck_name = map[int32]string{
+		0: "EXPLAIN_BOTTLENECK_UNSPECIFIED",
+		1: "EXPLAIN_BOTTLENECK_MEMORY_BANDWIDTH",
+		2: "EXPLAIN_BOTTLENECK_COMPUTE",
+		3: "EXPLAIN_BOTTLENECK_LAUNCH",
+		4: "EXPLAIN_BOTTLENECK_NETWORK",
+	}
+	ExplainBottleneck_value = map[string]int32{
+		"EXPLAIN_BOTTLENECK_UNSPECIFIED":      0,
+		"EXPLAIN_BOTTLENECK_MEMORY_BANDWIDTH": 1,
+		"EXPLAIN_BOTTLENECK_COMPUTE":          2,
+		"EXPLAIN_BOTTLENECK_LAUNCH":           3,
+		"EXPLAIN_BOTTLENECK_NETWORK":          4,
+	}
+)
+
+func (x ExplainBottleneck) Enum() *ExplainBottleneck {
+	p := new(ExplainBottleneck)
+	*p = x
+	return p
+}
+
+func (x ExplainBottleneck) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (ExplainBottleneck) Descriptor() protoreflect.EnumDescriptor {
+	return file_proto_vxpu_proto_enumTypes[5].Descriptor()
+}
+
+func (ExplainBottleneck) Type() protoreflect.EnumType {
+	return &file_proto_vxpu_proto_enumTypes[5]
+}
+
+func (x ExplainBottleneck) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use ExplainBottleneck.Descriptor instead.
+func (ExplainBottleneck) EnumDescriptor() ([]byte, []int) {
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{5}
+}
+
+// ExplainDerivation reports how the nested EXPLAIN execution plan tree was constructed.
+type ExplainDerivation int32
+
+const (
+	// ExplainDerivation is unset or unknown.
+	ExplainDerivation_EXPLAIN_DERIVATION_UNSPECIFIED ExplainDerivation = 0
+	// Tree structure came from lowered custom operator call sites in the exported decode graph.
+	ExplainDerivation_EXPLAIN_DERIVATION_LOWERED_CALL_SITES ExplainDerivation = 1
+	// Tree structure came from the artifact manifest and binding tensor hierarchy because the compiled segment has no custom lowered call sites.
+	ExplainDerivation_EXPLAIN_DERIVATION_MANIFEST_WEIGHTS ExplainDerivation = 2
+	// Tree structure combined lowered call sites with manifest and binding weight entries for unlowered stages such as embeddings or the LM head.
+	ExplainDerivation_EXPLAIN_DERIVATION_HYBRID ExplainDerivation = 3
+)
+
+// Enum value maps for ExplainDerivation.
+var (
+	ExplainDerivation_name = map[int32]string{
+		0: "EXPLAIN_DERIVATION_UNSPECIFIED",
+		1: "EXPLAIN_DERIVATION_LOWERED_CALL_SITES",
+		2: "EXPLAIN_DERIVATION_MANIFEST_WEIGHTS",
+		3: "EXPLAIN_DERIVATION_HYBRID",
+	}
+	ExplainDerivation_value = map[string]int32{
+		"EXPLAIN_DERIVATION_UNSPECIFIED":        0,
+		"EXPLAIN_DERIVATION_LOWERED_CALL_SITES": 1,
+		"EXPLAIN_DERIVATION_MANIFEST_WEIGHTS":   2,
+		"EXPLAIN_DERIVATION_HYBRID":             3,
+	}
+)
+
+func (x ExplainDerivation) Enum() *ExplainDerivation {
+	p := new(ExplainDerivation)
+	*p = x
+	return p
+}
+
+func (x ExplainDerivation) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (ExplainDerivation) Descriptor() protoreflect.EnumDescriptor {
+	return file_proto_vxpu_proto_enumTypes[6].Descriptor()
+}
+
+func (ExplainDerivation) Type() protoreflect.EnumType {
+	return &file_proto_vxpu_proto_enumTypes[6]
+}
+
+func (x ExplainDerivation) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use ExplainDerivation.Descriptor instead.
+func (ExplainDerivation) EnumDescriptor() ([]byte, []int) {
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{6}
+}
+
 type LoadModelRequest struct {
 	state        protoimpl.MessageState `protogen:"open.v1"`
 	ManifestJson string                 `protobuf:"bytes,1,opt,name=manifest_json,json=manifestJson,proto3" json:"manifest_json,omitempty"`
@@ -4192,6 +4387,353 @@ func (x *TimingPart) GetMsPerToken() float64 {
 	return 0
 }
 
+// ExplainNode is one node in a hierarchical EXPLAIN execution plan tree.
+// Parent nodes roll up predicted_ms, percent_of_step, active_bytes, and total_bytes from their children.
+type ExplainNode struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Id is a deterministic identifier unique within the parent tree.
+	Id string `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	// Label is the human-readable display name (such as "Layers 0–47 (×48 identical)", "Self-Attention", or "q_proj").
+	Label string `protobuf:"bytes,2,opt,name=label,proto3" json:"label,omitempty"`
+	// Kind classifies the structural hierarchy level of this node.
+	Kind ExplainNodeKind `protobuf:"varint,3,opt,name=kind,proto3,enum=vxpu.ExplainNodeKind" json:"kind,omitempty"`
+	// Detail holds secondary contextual metadata (such as tensor shape, dtype, or segment run mode).
+	Detail string `protobuf:"bytes,4,opt,name=detail,proto3" json:"detail,omitempty"`
+	// PredictedMs is the modeled single-token decode latency for this node in milliseconds.
+	// For an EXPLAIN_NODE_KIND_LAYER_GROUP node and its repeated template children (repeat_count > 1), PredictedMs is the total across all repeated layers (repeat_count * per_layer_ms).
+	PredictedMs float64 `protobuf:"fixed64,5,opt,name=predicted_ms,json=predictedMs,proto3" json:"predicted_ms,omitempty"`
+	// PerLayerMs is the modeled decode latency for one representative layer in milliseconds when repeat_count > 1 (on EXPLAIN_NODE_KIND_LAYER_GROUP nodes and their repeated template sub-block and op children).
+	PerLayerMs float64 `protobuf:"fixed64,6,opt,name=per_layer_ms,json=perLayerMs,proto3" json:"per_layer_ms,omitempty"`
+	// PercentOfStep is this node's share of total predicted decode step latency, from 0 to 100.
+	PercentOfStep float64 `protobuf:"fixed64,7,opt,name=percent_of_step,json=percentOfStep,proto3" json:"percent_of_step,omitempty"`
+	// ActiveBytes is the estimated weight bytes read during one single-token decode step by this node.
+	ActiveBytes int64 `protobuf:"varint,8,opt,name=active_bytes,json=activeBytes,proto3" json:"active_bytes,omitempty"`
+	// TotalBytes is the total resident weight bytes belonging to this node across all experts or table rows.
+	TotalBytes int64 `protobuf:"varint,9,opt,name=total_bytes,json=totalBytes,proto3" json:"total_bytes,omitempty"`
+	// Op is the canonical operator or logical operation name for leaf op nodes (such as "vxpu::int4_linear" or "linear").
+	Op string `protobuf:"bytes,10,opt,name=op,proto3" json:"op,omitempty"`
+	// KernelBody is the chosen kernel implementation body (such as "triton_int4_gemv" or "compiled (captured)").
+	KernelBody string `protobuf:"bytes,11,opt,name=kernel_body,json=kernelBody,proto3" json:"kernel_body,omitempty"`
+	// Device describes where this node executes (such as "GPU (NVIDIA L4)" or "CPU (AMD EPYC 9B14)").
+	Device string `protobuf:"bytes,12,opt,name=device,proto3" json:"device,omitempty"`
+	// Bottleneck classifies the dominant cost driver for this node.
+	Bottleneck ExplainBottleneck `protobuf:"varint,13,opt,name=bottleneck,proto3,enum=vxpu.ExplainBottleneck" json:"bottleneck,omitempty"`
+	// Site is the model module or tensor path associated with this node (such as "model.layers.0.self_attn.q_proj").
+	Site string `protobuf:"bytes,14,opt,name=site,proto3" json:"site,omitempty"`
+	// LayerIndex is the zero-based transformer layer index for EXPLAIN_NODE_KIND_LAYER nodes, or -1 when not applicable.
+	LayerIndex int32 `protobuf:"varint,15,opt,name=layer_index,json=layerIndex,proto3" json:"layer_index,omitempty"`
+	// LayerStart is the first zero-based layer index for EXPLAIN_NODE_KIND_LAYER_GROUP nodes, or -1 when not applicable.
+	LayerStart int32 `protobuf:"varint,16,opt,name=layer_start,json=layerStart,proto3" json:"layer_start,omitempty"`
+	// LayerEnd is the inclusive last zero-based layer index for EXPLAIN_NODE_KIND_LAYER_GROUP nodes, or -1 when not applicable.
+	LayerEnd int32 `protobuf:"varint,17,opt,name=layer_end,json=layerEnd,proto3" json:"layer_end,omitempty"`
+	// RepeatCount is the number of contiguous identical layers represented by a layer group, or 1 for non-group nodes.
+	RepeatCount int32 `protobuf:"varint,18,opt,name=repeat_count,json=repeatCount,proto3" json:"repeat_count,omitempty"`
+	// Variant describes a layer's architectural subtype when layers differ (such as "sliding-window", "full-attention", or "kv-shared").
+	Variant string `protobuf:"bytes,19,opt,name=variant,proto3" json:"variant,omitempty"`
+	// SegmentRun records the segment execution mode when kind is EXPLAIN_NODE_KIND_SEGMENT.
+	SegmentRun v1alpha1.SegmentRun `protobuf:"varint,20,opt,name=segment_run,json=segmentRun,proto3,enum=vxpu.plan.v1alpha1.SegmentRun" json:"segment_run,omitempty"`
+	// PackageKey is the compiled package key when kind is EXPLAIN_NODE_KIND_SEGMENT and a package is attached.
+	PackageKey string `protobuf:"bytes,21,opt,name=package_key,json=packageKey,proto3" json:"package_key,omitempty"`
+	// Children lists the direct child nodes in execution order.
+	// For an EXPLAIN_NODE_KIND_LAYER_GROUP node, Children holds the representative template layer's sub-blocks.
+	Children []*ExplainNode `protobuf:"bytes,22,rep,name=children,proto3" json:"children,omitempty"`
+	// MemberLayers lists every individual layer node collapsed inside an EXPLAIN_NODE_KIND_LAYER_GROUP node.
+	MemberLayers  []*ExplainNode `protobuf:"bytes,23,rep,name=member_layers,json=memberLayers,proto3" json:"member_layers,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ExplainNode) Reset() {
+	*x = ExplainNode{}
+	mi := &file_proto_vxpu_proto_msgTypes[49]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ExplainNode) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ExplainNode) ProtoMessage() {}
+
+func (x *ExplainNode) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_vxpu_proto_msgTypes[49]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ExplainNode.ProtoReflect.Descriptor instead.
+func (*ExplainNode) Descriptor() ([]byte, []int) {
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{49}
+}
+
+func (x *ExplainNode) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *ExplainNode) GetLabel() string {
+	if x != nil {
+		return x.Label
+	}
+	return ""
+}
+
+func (x *ExplainNode) GetKind() ExplainNodeKind {
+	if x != nil {
+		return x.Kind
+	}
+	return ExplainNodeKind_EXPLAIN_NODE_KIND_UNSPECIFIED
+}
+
+func (x *ExplainNode) GetDetail() string {
+	if x != nil {
+		return x.Detail
+	}
+	return ""
+}
+
+func (x *ExplainNode) GetPredictedMs() float64 {
+	if x != nil {
+		return x.PredictedMs
+	}
+	return 0
+}
+
+func (x *ExplainNode) GetPerLayerMs() float64 {
+	if x != nil {
+		return x.PerLayerMs
+	}
+	return 0
+}
+
+func (x *ExplainNode) GetPercentOfStep() float64 {
+	if x != nil {
+		return x.PercentOfStep
+	}
+	return 0
+}
+
+func (x *ExplainNode) GetActiveBytes() int64 {
+	if x != nil {
+		return x.ActiveBytes
+	}
+	return 0
+}
+
+func (x *ExplainNode) GetTotalBytes() int64 {
+	if x != nil {
+		return x.TotalBytes
+	}
+	return 0
+}
+
+func (x *ExplainNode) GetOp() string {
+	if x != nil {
+		return x.Op
+	}
+	return ""
+}
+
+func (x *ExplainNode) GetKernelBody() string {
+	if x != nil {
+		return x.KernelBody
+	}
+	return ""
+}
+
+func (x *ExplainNode) GetDevice() string {
+	if x != nil {
+		return x.Device
+	}
+	return ""
+}
+
+func (x *ExplainNode) GetBottleneck() ExplainBottleneck {
+	if x != nil {
+		return x.Bottleneck
+	}
+	return ExplainBottleneck_EXPLAIN_BOTTLENECK_UNSPECIFIED
+}
+
+func (x *ExplainNode) GetSite() string {
+	if x != nil {
+		return x.Site
+	}
+	return ""
+}
+
+func (x *ExplainNode) GetLayerIndex() int32 {
+	if x != nil {
+		return x.LayerIndex
+	}
+	return 0
+}
+
+func (x *ExplainNode) GetLayerStart() int32 {
+	if x != nil {
+		return x.LayerStart
+	}
+	return 0
+}
+
+func (x *ExplainNode) GetLayerEnd() int32 {
+	if x != nil {
+		return x.LayerEnd
+	}
+	return 0
+}
+
+func (x *ExplainNode) GetRepeatCount() int32 {
+	if x != nil {
+		return x.RepeatCount
+	}
+	return 0
+}
+
+func (x *ExplainNode) GetVariant() string {
+	if x != nil {
+		return x.Variant
+	}
+	return ""
+}
+
+func (x *ExplainNode) GetSegmentRun() v1alpha1.SegmentRun {
+	if x != nil {
+		return x.SegmentRun
+	}
+	return v1alpha1.SegmentRun(0)
+}
+
+func (x *ExplainNode) GetPackageKey() string {
+	if x != nil {
+		return x.PackageKey
+	}
+	return ""
+}
+
+func (x *ExplainNode) GetChildren() []*ExplainNode {
+	if x != nil {
+		return x.Children
+	}
+	return nil
+}
+
+func (x *ExplainNode) GetMemberLayers() []*ExplainNode {
+	if x != nil {
+		return x.MemberLayers
+	}
+	return nil
+}
+
+// ExplainTree holds the nested, profiler-style EXPLAIN execution plan for one model on one machine profile.
+type ExplainTree struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Derivation reports whether the tree came from lowered call sites, manifest and binding weights, or both.
+	Derivation ExplainDerivation `protobuf:"varint,1,opt,name=derivation,proto3,enum=vxpu.ExplainDerivation" json:"derivation,omitempty"`
+	// TotalPredictedMs is the total modeled single-token decode latency in milliseconds, matching ModelHardwarePlan.Estimate.MsPerToken.
+	TotalPredictedMs float64 `protobuf:"fixed64,2,opt,name=total_predicted_ms,json=totalPredictedMs,proto3" json:"total_predicted_ms,omitempty"`
+	// TotalActiveBytes is the total modeled active weight bytes read per single-token decode step across the tree.
+	TotalActiveBytes int64 `protobuf:"varint,3,opt,name=total_active_bytes,json=totalActiveBytes,proto3" json:"total_active_bytes,omitempty"`
+	// TotalWeightBytes is the total resident weight bytes accounted for in the tree.
+	TotalWeightBytes int64 `protobuf:"varint,4,opt,name=total_weight_bytes,json=totalWeightBytes,proto3" json:"total_weight_bytes,omitempty"`
+	// LayerCount is the total number of transformer layers discovered in the model.
+	LayerCount int32 `protobuf:"varint,5,opt,name=layer_count,json=layerCount,proto3" json:"layer_count,omitempty"`
+	// CollapsedGroupCount is the number of layer entries after collapsing contiguous identical layers.
+	CollapsedGroupCount int32 `protobuf:"varint,6,opt,name=collapsed_group_count,json=collapsedGroupCount,proto3" json:"collapsed_group_count,omitempty"`
+	// Root is the top-level EXPLAIN_NODE_KIND_MODEL_STEP node whose children break down the decode step.
+	Root          *ExplainNode `protobuf:"bytes,7,opt,name=root,proto3" json:"root,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ExplainTree) Reset() {
+	*x = ExplainTree{}
+	mi := &file_proto_vxpu_proto_msgTypes[50]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ExplainTree) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ExplainTree) ProtoMessage() {}
+
+func (x *ExplainTree) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_vxpu_proto_msgTypes[50]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ExplainTree.ProtoReflect.Descriptor instead.
+func (*ExplainTree) Descriptor() ([]byte, []int) {
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{50}
+}
+
+func (x *ExplainTree) GetDerivation() ExplainDerivation {
+	if x != nil {
+		return x.Derivation
+	}
+	return ExplainDerivation_EXPLAIN_DERIVATION_UNSPECIFIED
+}
+
+func (x *ExplainTree) GetTotalPredictedMs() float64 {
+	if x != nil {
+		return x.TotalPredictedMs
+	}
+	return 0
+}
+
+func (x *ExplainTree) GetTotalActiveBytes() int64 {
+	if x != nil {
+		return x.TotalActiveBytes
+	}
+	return 0
+}
+
+func (x *ExplainTree) GetTotalWeightBytes() int64 {
+	if x != nil {
+		return x.TotalWeightBytes
+	}
+	return 0
+}
+
+func (x *ExplainTree) GetLayerCount() int32 {
+	if x != nil {
+		return x.LayerCount
+	}
+	return 0
+}
+
+func (x *ExplainTree) GetCollapsedGroupCount() int32 {
+	if x != nil {
+		return x.CollapsedGroupCount
+	}
+	return 0
+}
+
+func (x *ExplainTree) GetRoot() *ExplainNode {
+	if x != nil {
+		return x.Root
+	}
+	return nil
+}
+
 // ModelHardwarePlan is the read-only per-hardware execution plan payload served at
 // GET /models/{slug}/plans/{machine} and exported to models/{slug}/plans/{machine}/plan.json
 // in static management UI snapshots.
@@ -4231,13 +4773,15 @@ type ModelHardwarePlan struct {
 	ExpertBytes int64 `protobuf:"varint,16,opt,name=expert_bytes,json=expertBytes,proto3" json:"expert_bytes,omitempty"`
 	// ActiveDecodeBytes is the estimated weight bytes read during one single-token decode step, when known.
 	ActiveDecodeBytes int64 `protobuf:"varint,17,opt,name=active_decode_bytes,json=activeDecodeBytes,proto3" json:"active_decode_bytes,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// ExplainTree holds the nested, collapsible layer-by-layer EXPLAIN execution plan with rolled-up predicted timings.
+	ExplainTree   *ExplainTree `protobuf:"bytes,18,opt,name=explain_tree,json=explainTree,proto3" json:"explain_tree,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ModelHardwarePlan) Reset() {
 	*x = ModelHardwarePlan{}
-	mi := &file_proto_vxpu_proto_msgTypes[49]
+	mi := &file_proto_vxpu_proto_msgTypes[51]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4249,7 +4793,7 @@ func (x *ModelHardwarePlan) String() string {
 func (*ModelHardwarePlan) ProtoMessage() {}
 
 func (x *ModelHardwarePlan) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_vxpu_proto_msgTypes[49]
+	mi := &file_proto_vxpu_proto_msgTypes[51]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4262,7 +4806,7 @@ func (x *ModelHardwarePlan) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ModelHardwarePlan.ProtoReflect.Descriptor instead.
 func (*ModelHardwarePlan) Descriptor() ([]byte, []int) {
-	return file_proto_vxpu_proto_rawDescGZIP(), []int{49}
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{51}
 }
 
 func (x *ModelHardwarePlan) GetModel() string {
@@ -4384,6 +4928,13 @@ func (x *ModelHardwarePlan) GetActiveDecodeBytes() int64 {
 	return 0
 }
 
+func (x *ModelHardwarePlan) GetExplainTree() *ExplainTree {
+	if x != nil {
+		return x.ExplainTree
+	}
+	return nil
+}
+
 // StaticSnapshotMetadata records provenance and optional measured benchmark
 // summaries for an exported read-only static management UI directory.
 type StaticSnapshotMetadata struct {
@@ -4404,7 +4955,7 @@ type StaticSnapshotMetadata struct {
 
 func (x *StaticSnapshotMetadata) Reset() {
 	*x = StaticSnapshotMetadata{}
-	mi := &file_proto_vxpu_proto_msgTypes[50]
+	mi := &file_proto_vxpu_proto_msgTypes[52]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4416,7 +4967,7 @@ func (x *StaticSnapshotMetadata) String() string {
 func (*StaticSnapshotMetadata) ProtoMessage() {}
 
 func (x *StaticSnapshotMetadata) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_vxpu_proto_msgTypes[50]
+	mi := &file_proto_vxpu_proto_msgTypes[52]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4429,7 +4980,7 @@ func (x *StaticSnapshotMetadata) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StaticSnapshotMetadata.ProtoReflect.Descriptor instead.
 func (*StaticSnapshotMetadata) Descriptor() ([]byte, []int) {
-	return file_proto_vxpu_proto_rawDescGZIP(), []int{50}
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{52}
 }
 
 func (x *StaticSnapshotMetadata) GetCommit() string {
@@ -4811,7 +5362,52 @@ const file_proto_vxpu_proto_rawDesc = "" +
 	"TimingPart\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12 \n" +
 	"\fms_per_token\x18\x02 \x01(\x01R\n" +
-	"msPerToken\"\xa1\x05\n" +
+	"msPerToken\"\xa2\x06\n" +
+	"\vExplainNode\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x12\x14\n" +
+	"\x05label\x18\x02 \x01(\tR\x05label\x12)\n" +
+	"\x04kind\x18\x03 \x01(\x0e2\x15.vxpu.ExplainNodeKindR\x04kind\x12\x16\n" +
+	"\x06detail\x18\x04 \x01(\tR\x06detail\x12!\n" +
+	"\fpredicted_ms\x18\x05 \x01(\x01R\vpredictedMs\x12 \n" +
+	"\fper_layer_ms\x18\x06 \x01(\x01R\n" +
+	"perLayerMs\x12&\n" +
+	"\x0fpercent_of_step\x18\a \x01(\x01R\rpercentOfStep\x12!\n" +
+	"\factive_bytes\x18\b \x01(\x03R\vactiveBytes\x12\x1f\n" +
+	"\vtotal_bytes\x18\t \x01(\x03R\n" +
+	"totalBytes\x12\x0e\n" +
+	"\x02op\x18\n" +
+	" \x01(\tR\x02op\x12\x1f\n" +
+	"\vkernel_body\x18\v \x01(\tR\n" +
+	"kernelBody\x12\x16\n" +
+	"\x06device\x18\f \x01(\tR\x06device\x127\n" +
+	"\n" +
+	"bottleneck\x18\r \x01(\x0e2\x17.vxpu.ExplainBottleneckR\n" +
+	"bottleneck\x12\x12\n" +
+	"\x04site\x18\x0e \x01(\tR\x04site\x12\x1f\n" +
+	"\vlayer_index\x18\x0f \x01(\x05R\n" +
+	"layerIndex\x12\x1f\n" +
+	"\vlayer_start\x18\x10 \x01(\x05R\n" +
+	"layerStart\x12\x1b\n" +
+	"\tlayer_end\x18\x11 \x01(\x05R\blayerEnd\x12!\n" +
+	"\frepeat_count\x18\x12 \x01(\x05R\vrepeatCount\x12\x18\n" +
+	"\avariant\x18\x13 \x01(\tR\avariant\x12?\n" +
+	"\vsegment_run\x18\x14 \x01(\x0e2\x1e.vxpu.plan.v1alpha1.SegmentRunR\n" +
+	"segmentRun\x12\x1f\n" +
+	"\vpackage_key\x18\x15 \x01(\tR\n" +
+	"packageKey\x12-\n" +
+	"\bchildren\x18\x16 \x03(\v2\x11.vxpu.ExplainNodeR\bchildren\x126\n" +
+	"\rmember_layers\x18\x17 \x03(\v2\x11.vxpu.ExplainNodeR\fmemberLayers\"\xcc\x02\n" +
+	"\vExplainTree\x127\n" +
+	"\n" +
+	"derivation\x18\x01 \x01(\x0e2\x17.vxpu.ExplainDerivationR\n" +
+	"derivation\x12,\n" +
+	"\x12total_predicted_ms\x18\x02 \x01(\x01R\x10totalPredictedMs\x12,\n" +
+	"\x12total_active_bytes\x18\x03 \x01(\x03R\x10totalActiveBytes\x12,\n" +
+	"\x12total_weight_bytes\x18\x04 \x01(\x03R\x10totalWeightBytes\x12\x1f\n" +
+	"\vlayer_count\x18\x05 \x01(\x05R\n" +
+	"layerCount\x122\n" +
+	"\x15collapsed_group_count\x18\x06 \x01(\x05R\x13collapsedGroupCount\x12%\n" +
+	"\x04root\x18\a \x01(\v2\x11.vxpu.ExplainNodeR\x04root\"\xd7\x05\n" +
 	"\x11ModelHardwarePlan\x12\x14\n" +
 	"\x05model\x18\x01 \x01(\tR\x05model\x12\x12\n" +
 	"\x04slug\x18\x02 \x01(\tR\x04slug\x12\x18\n" +
@@ -4831,7 +5427,8 @@ const file_proto_vxpu_proto_rawDesc = "" +
 	"\vdense_bytes\x18\x0f \x01(\x03R\n" +
 	"denseBytes\x12!\n" +
 	"\fexpert_bytes\x18\x10 \x01(\x03R\vexpertBytes\x12.\n" +
-	"\x13active_decode_bytes\x18\x11 \x01(\x03R\x11activeDecodeBytes\"\xcc\x01\n" +
+	"\x13active_decode_bytes\x18\x11 \x01(\x03R\x11activeDecodeBytes\x124\n" +
+	"\fexplain_tree\x18\x12 \x01(\v2\x11.vxpu.ExplainTreeR\vexplainTree\"\xcc\x01\n" +
 	"\x16StaticSnapshotMetadata\x12\x16\n" +
 	"\x06commit\x18\x01 \x01(\tR\x06commit\x12.\n" +
 	"\x13captured_at_rfc3339\x18\x02 \x01(\tR\x11capturedAtRfc3339\x12\x16\n" +
@@ -4861,7 +5458,28 @@ const file_proto_vxpu_proto_rawDesc = "" +
 	" HARDWARE_PLAN_SOURCE_UNSPECIFIED\x10\x00\x12 \n" +
 	"\x1cHARDWARE_PLAN_SOURCE_MODELED\x10\x01\x12!\n" +
 	"\x1dHARDWARE_PLAN_SOURCE_OBSERVED\x10\x02\x12!\n" +
-	"\x1dHARDWARE_PLAN_SOURCE_MEASURED\x10\x032\xe2\x04\n" +
+	"\x1dHARDWARE_PLAN_SOURCE_MEASURED\x10\x03*\xad\x02\n" +
+	"\x0fExplainNodeKind\x12!\n" +
+	"\x1dEXPLAIN_NODE_KIND_UNSPECIFIED\x10\x00\x12 \n" +
+	"\x1cEXPLAIN_NODE_KIND_MODEL_STEP\x10\x01\x12\x1d\n" +
+	"\x19EXPLAIN_NODE_KIND_SEGMENT\x10\x02\x12\x1b\n" +
+	"\x17EXPLAIN_NODE_KIND_STAGE\x10\x03\x12!\n" +
+	"\x1dEXPLAIN_NODE_KIND_LAYER_GROUP\x10\x04\x12\x1b\n" +
+	"\x17EXPLAIN_NODE_KIND_LAYER\x10\x05\x12\x1f\n" +
+	"\x1bEXPLAIN_NODE_KIND_SUB_BLOCK\x10\x06\x12\x18\n" +
+	"\x14EXPLAIN_NODE_KIND_OP\x10\a\x12\x1e\n" +
+	"\x1aEXPLAIN_NODE_KIND_OVERHEAD\x10\b*\xbf\x01\n" +
+	"\x11ExplainBottleneck\x12\"\n" +
+	"\x1eEXPLAIN_BOTTLENECK_UNSPECIFIED\x10\x00\x12'\n" +
+	"#EXPLAIN_BOTTLENECK_MEMORY_BANDWIDTH\x10\x01\x12\x1e\n" +
+	"\x1aEXPLAIN_BOTTLENECK_COMPUTE\x10\x02\x12\x1d\n" +
+	"\x19EXPLAIN_BOTTLENECK_LAUNCH\x10\x03\x12\x1e\n" +
+	"\x1aEXPLAIN_BOTTLENECK_NETWORK\x10\x04*\xaa\x01\n" +
+	"\x11ExplainDerivation\x12\"\n" +
+	"\x1eEXPLAIN_DERIVATION_UNSPECIFIED\x10\x00\x12)\n" +
+	"%EXPLAIN_DERIVATION_LOWERED_CALL_SITES\x10\x01\x12'\n" +
+	"#EXPLAIN_DERIVATION_MANIFEST_WEIGHTS\x10\x02\x12\x1d\n" +
+	"\x19EXPLAIN_DERIVATION_HYBRID\x10\x032\xe2\x04\n" +
 	"\x06Engine\x12>\n" +
 	"\tLoadModel\x12\x16.vxpu.LoadModelRequest\x1a\x17.vxpu.LoadModelResponse\"\x00\x12J\n" +
 	"\rRegisterModel\x12\x1a.vxpu.RegisterModelRequest\x1a\x1b.vxpu.RegisterModelResponse\"\x00\x12A\n" +
@@ -4904,164 +5522,178 @@ func file_proto_vxpu_proto_rawDescGZIP() []byte {
 	return file_proto_vxpu_proto_rawDescData
 }
 
-var file_proto_vxpu_proto_enumTypes = make([]protoimpl.EnumInfo, 4)
-var file_proto_vxpu_proto_msgTypes = make([]protoimpl.MessageInfo, 53)
+var file_proto_vxpu_proto_enumTypes = make([]protoimpl.EnumInfo, 7)
+var file_proto_vxpu_proto_msgTypes = make([]protoimpl.MessageInfo, 55)
 var file_proto_vxpu_proto_goTypes = []any{
 	(Telemetry)(0),                      // 0: vxpu.Telemetry
 	(LoadState)(0),                      // 1: vxpu.LoadState
 	(InstancePhase)(0),                  // 2: vxpu.InstancePhase
 	(HardwarePlanSource)(0),             // 3: vxpu.HardwarePlanSource
-	(*LoadModelRequest)(nil),            // 4: vxpu.LoadModelRequest
-	(*LoadModelResponse)(nil),           // 5: vxpu.LoadModelResponse
-	(*RegisterModelRequest)(nil),        // 6: vxpu.RegisterModelRequest
-	(*RegisterModelResponse)(nil),       // 7: vxpu.RegisterModelResponse
-	(*NewSessionRequest)(nil),           // 8: vxpu.NewSessionRequest
-	(*NewSessionResponse)(nil),          // 9: vxpu.NewSessionResponse
-	(*ChatRequest)(nil),                 // 10: vxpu.ChatRequest
-	(*SpeculationStats)(nil),            // 11: vxpu.SpeculationStats
-	(*ChatResponse)(nil),                // 12: vxpu.ChatResponse
-	(*ExecuteChatRequest)(nil),          // 13: vxpu.ExecuteChatRequest
-	(*ExecuteChatResponse)(nil),         // 14: vxpu.ExecuteChatResponse
-	(*GenerateRequest)(nil),             // 15: vxpu.GenerateRequest
-	(*GenerateResponse)(nil),            // 16: vxpu.GenerateResponse
-	(*ExecuteRequest)(nil),              // 17: vxpu.ExecuteRequest
-	(*ExecuteResponse)(nil),             // 18: vxpu.ExecuteResponse
-	(*GetModelStatsRequest)(nil),        // 19: vxpu.GetModelStatsRequest
-	(*GetModelStatsResponse)(nil),       // 20: vxpu.GetModelStatsResponse
-	(*DescribeRequest)(nil),             // 21: vxpu.DescribeRequest
-	(*DescribeResponse)(nil),            // 22: vxpu.DescribeResponse
-	(*ExplainModelRequest)(nil),         // 23: vxpu.ExplainModelRequest
-	(*ExplainModelResponse)(nil),        // 24: vxpu.ExplainModelResponse
-	(*DescribeNodesRequest)(nil),        // 25: vxpu.DescribeNodesRequest
-	(*DescribeNodesResponse)(nil),       // 26: vxpu.DescribeNodesResponse
-	(*ServeNodesRequest)(nil),           // 27: vxpu.ServeNodesRequest
-	(*ServeNodesResponse)(nil),          // 28: vxpu.ServeNodesResponse
-	(*ServeRangeRequest)(nil),           // 29: vxpu.ServeRangeRequest
-	(*ServeRangeResponse)(nil),          // 30: vxpu.ServeRangeResponse
-	(*GetLoadRequest)(nil),              // 31: vxpu.GetLoadRequest
-	(*GetLoadResponse)(nil),             // 32: vxpu.GetLoadResponse
-	(*ChatMessage)(nil),                 // 33: vxpu.ChatMessage
-	(*TokenizeChatRequest)(nil),         // 34: vxpu.TokenizeChatRequest
-	(*TokenizeChatResponse)(nil),        // 35: vxpu.TokenizeChatResponse
-	(*GetVocabRequest)(nil),             // 36: vxpu.GetVocabRequest
-	(*GetVocabResponse)(nil),            // 37: vxpu.GetVocabResponse
-	(*CompileRequest)(nil),              // 38: vxpu.CompileRequest
-	(*CompileResponse)(nil),             // 39: vxpu.CompileResponse
-	(*BodyCompileTarget)(nil),           // 40: vxpu.BodyCompileTarget
-	(*CompileBodiesRequest)(nil),        // 41: vxpu.CompileBodiesRequest
-	(*CompileBodiesResponse)(nil),       // 42: vxpu.CompileBodiesResponse
-	(*FleetModel)(nil),                  // 43: vxpu.FleetModel
-	(*FleetInstance)(nil),               // 44: vxpu.FleetInstance
-	(*RouterStatus)(nil),                // 45: vxpu.RouterStatus
-	(*HardwareEstimate)(nil),            // 46: vxpu.HardwareEstimate
-	(*InstanceEstimates)(nil),           // 47: vxpu.InstanceEstimates
-	(*BenchmarkModeResult)(nil),         // 48: vxpu.BenchmarkModeResult
-	(*BenchmarkSummary)(nil),            // 49: vxpu.BenchmarkSummary
-	(*MeasuredHardwarePoint)(nil),       // 50: vxpu.MeasuredHardwarePoint
-	(*ModelDetail)(nil),                 // 51: vxpu.ModelDetail
-	(*TimingPart)(nil),                  // 52: vxpu.TimingPart
-	(*ModelHardwarePlan)(nil),           // 53: vxpu.ModelHardwarePlan
-	(*StaticSnapshotMetadata)(nil),      // 54: vxpu.StaticSnapshotMetadata
-	nil,                                 // 55: vxpu.LoadModelRequest.PlanEntry
-	nil,                                 // 56: vxpu.RegisterModelRequest.PlanEntry
-	(*v1alpha1.PlanFile)(nil),           // 57: vxpu.plan.v1alpha1.PlanFile
-	(v1alpha1.PlanGoal)(0),              // 58: vxpu.plan.v1alpha1.PlanGoal
-	(*v1alpha1.GoldenFile)(nil),         // 59: vxpu.plan.v1alpha1.GoldenFile
-	(*v1alpha1.Package)(nil),            // 60: vxpu.plan.v1alpha1.Package
-	(*v1alpha1.PackageReport)(nil),      // 61: vxpu.plan.v1alpha1.PackageReport
-	(*v1alpha1.BodyCompileOutcome)(nil), // 62: vxpu.plan.v1alpha1.BodyCompileOutcome
-	(*v1alpha1.ModelTree)(nil),          // 63: vxpu.plan.v1alpha1.ModelTree
+	(ExplainNodeKind)(0),                // 4: vxpu.ExplainNodeKind
+	(ExplainBottleneck)(0),              // 5: vxpu.ExplainBottleneck
+	(ExplainDerivation)(0),              // 6: vxpu.ExplainDerivation
+	(*LoadModelRequest)(nil),            // 7: vxpu.LoadModelRequest
+	(*LoadModelResponse)(nil),           // 8: vxpu.LoadModelResponse
+	(*RegisterModelRequest)(nil),        // 9: vxpu.RegisterModelRequest
+	(*RegisterModelResponse)(nil),       // 10: vxpu.RegisterModelResponse
+	(*NewSessionRequest)(nil),           // 11: vxpu.NewSessionRequest
+	(*NewSessionResponse)(nil),          // 12: vxpu.NewSessionResponse
+	(*ChatRequest)(nil),                 // 13: vxpu.ChatRequest
+	(*SpeculationStats)(nil),            // 14: vxpu.SpeculationStats
+	(*ChatResponse)(nil),                // 15: vxpu.ChatResponse
+	(*ExecuteChatRequest)(nil),          // 16: vxpu.ExecuteChatRequest
+	(*ExecuteChatResponse)(nil),         // 17: vxpu.ExecuteChatResponse
+	(*GenerateRequest)(nil),             // 18: vxpu.GenerateRequest
+	(*GenerateResponse)(nil),            // 19: vxpu.GenerateResponse
+	(*ExecuteRequest)(nil),              // 20: vxpu.ExecuteRequest
+	(*ExecuteResponse)(nil),             // 21: vxpu.ExecuteResponse
+	(*GetModelStatsRequest)(nil),        // 22: vxpu.GetModelStatsRequest
+	(*GetModelStatsResponse)(nil),       // 23: vxpu.GetModelStatsResponse
+	(*DescribeRequest)(nil),             // 24: vxpu.DescribeRequest
+	(*DescribeResponse)(nil),            // 25: vxpu.DescribeResponse
+	(*ExplainModelRequest)(nil),         // 26: vxpu.ExplainModelRequest
+	(*ExplainModelResponse)(nil),        // 27: vxpu.ExplainModelResponse
+	(*DescribeNodesRequest)(nil),        // 28: vxpu.DescribeNodesRequest
+	(*DescribeNodesResponse)(nil),       // 29: vxpu.DescribeNodesResponse
+	(*ServeNodesRequest)(nil),           // 30: vxpu.ServeNodesRequest
+	(*ServeNodesResponse)(nil),          // 31: vxpu.ServeNodesResponse
+	(*ServeRangeRequest)(nil),           // 32: vxpu.ServeRangeRequest
+	(*ServeRangeResponse)(nil),          // 33: vxpu.ServeRangeResponse
+	(*GetLoadRequest)(nil),              // 34: vxpu.GetLoadRequest
+	(*GetLoadResponse)(nil),             // 35: vxpu.GetLoadResponse
+	(*ChatMessage)(nil),                 // 36: vxpu.ChatMessage
+	(*TokenizeChatRequest)(nil),         // 37: vxpu.TokenizeChatRequest
+	(*TokenizeChatResponse)(nil),        // 38: vxpu.TokenizeChatResponse
+	(*GetVocabRequest)(nil),             // 39: vxpu.GetVocabRequest
+	(*GetVocabResponse)(nil),            // 40: vxpu.GetVocabResponse
+	(*CompileRequest)(nil),              // 41: vxpu.CompileRequest
+	(*CompileResponse)(nil),             // 42: vxpu.CompileResponse
+	(*BodyCompileTarget)(nil),           // 43: vxpu.BodyCompileTarget
+	(*CompileBodiesRequest)(nil),        // 44: vxpu.CompileBodiesRequest
+	(*CompileBodiesResponse)(nil),       // 45: vxpu.CompileBodiesResponse
+	(*FleetModel)(nil),                  // 46: vxpu.FleetModel
+	(*FleetInstance)(nil),               // 47: vxpu.FleetInstance
+	(*RouterStatus)(nil),                // 48: vxpu.RouterStatus
+	(*HardwareEstimate)(nil),            // 49: vxpu.HardwareEstimate
+	(*InstanceEstimates)(nil),           // 50: vxpu.InstanceEstimates
+	(*BenchmarkModeResult)(nil),         // 51: vxpu.BenchmarkModeResult
+	(*BenchmarkSummary)(nil),            // 52: vxpu.BenchmarkSummary
+	(*MeasuredHardwarePoint)(nil),       // 53: vxpu.MeasuredHardwarePoint
+	(*ModelDetail)(nil),                 // 54: vxpu.ModelDetail
+	(*TimingPart)(nil),                  // 55: vxpu.TimingPart
+	(*ExplainNode)(nil),                 // 56: vxpu.ExplainNode
+	(*ExplainTree)(nil),                 // 57: vxpu.ExplainTree
+	(*ModelHardwarePlan)(nil),           // 58: vxpu.ModelHardwarePlan
+	(*StaticSnapshotMetadata)(nil),      // 59: vxpu.StaticSnapshotMetadata
+	nil,                                 // 60: vxpu.LoadModelRequest.PlanEntry
+	nil,                                 // 61: vxpu.RegisterModelRequest.PlanEntry
+	(*v1alpha1.PlanFile)(nil),           // 62: vxpu.plan.v1alpha1.PlanFile
+	(v1alpha1.PlanGoal)(0),              // 63: vxpu.plan.v1alpha1.PlanGoal
+	(*v1alpha1.GoldenFile)(nil),         // 64: vxpu.plan.v1alpha1.GoldenFile
+	(*v1alpha1.Package)(nil),            // 65: vxpu.plan.v1alpha1.Package
+	(*v1alpha1.PackageReport)(nil),      // 66: vxpu.plan.v1alpha1.PackageReport
+	(*v1alpha1.BodyCompileOutcome)(nil), // 67: vxpu.plan.v1alpha1.BodyCompileOutcome
+	(v1alpha1.SegmentRun)(0),            // 68: vxpu.plan.v1alpha1.SegmentRun
+	(*v1alpha1.ModelTree)(nil),          // 69: vxpu.plan.v1alpha1.ModelTree
 }
 var file_proto_vxpu_proto_depIdxs = []int32{
-	55, // 0: vxpu.LoadModelRequest.plan:type_name -> vxpu.LoadModelRequest.PlanEntry
-	57, // 1: vxpu.LoadModelRequest.plan_file:type_name -> vxpu.plan.v1alpha1.PlanFile
-	58, // 2: vxpu.LoadModelRequest.goal:type_name -> vxpu.plan.v1alpha1.PlanGoal
-	56, // 3: vxpu.RegisterModelRequest.plan:type_name -> vxpu.RegisterModelRequest.PlanEntry
-	59, // 4: vxpu.RegisterModelRequest.golden:type_name -> vxpu.plan.v1alpha1.GoldenFile
-	57, // 5: vxpu.RegisterModelRequest.plan_file:type_name -> vxpu.plan.v1alpha1.PlanFile
-	58, // 6: vxpu.RegisterModelRequest.goal:type_name -> vxpu.plan.v1alpha1.PlanGoal
-	11, // 7: vxpu.ChatResponse.speculation:type_name -> vxpu.SpeculationStats
-	10, // 8: vxpu.ExecuteChatRequest.request:type_name -> vxpu.ChatRequest
+	60, // 0: vxpu.LoadModelRequest.plan:type_name -> vxpu.LoadModelRequest.PlanEntry
+	62, // 1: vxpu.LoadModelRequest.plan_file:type_name -> vxpu.plan.v1alpha1.PlanFile
+	63, // 2: vxpu.LoadModelRequest.goal:type_name -> vxpu.plan.v1alpha1.PlanGoal
+	61, // 3: vxpu.RegisterModelRequest.plan:type_name -> vxpu.RegisterModelRequest.PlanEntry
+	64, // 4: vxpu.RegisterModelRequest.golden:type_name -> vxpu.plan.v1alpha1.GoldenFile
+	62, // 5: vxpu.RegisterModelRequest.plan_file:type_name -> vxpu.plan.v1alpha1.PlanFile
+	63, // 6: vxpu.RegisterModelRequest.goal:type_name -> vxpu.plan.v1alpha1.PlanGoal
+	14, // 7: vxpu.ChatResponse.speculation:type_name -> vxpu.SpeculationStats
+	13, // 8: vxpu.ExecuteChatRequest.request:type_name -> vxpu.ChatRequest
 	0,  // 9: vxpu.ExecuteChatRequest.telemetry:type_name -> vxpu.Telemetry
-	12, // 10: vxpu.ExecuteChatResponse.response:type_name -> vxpu.ChatResponse
-	11, // 11: vxpu.GenerateResponse.speculation:type_name -> vxpu.SpeculationStats
-	15, // 12: vxpu.ExecuteRequest.request:type_name -> vxpu.GenerateRequest
+	15, // 10: vxpu.ExecuteChatResponse.response:type_name -> vxpu.ChatResponse
+	14, // 11: vxpu.GenerateResponse.speculation:type_name -> vxpu.SpeculationStats
+	18, // 12: vxpu.ExecuteRequest.request:type_name -> vxpu.GenerateRequest
 	0,  // 13: vxpu.ExecuteRequest.telemetry:type_name -> vxpu.Telemetry
-	16, // 14: vxpu.ExecuteResponse.response:type_name -> vxpu.GenerateResponse
-	57, // 15: vxpu.ExecuteResponse.run_record:type_name -> vxpu.plan.v1alpha1.PlanFile
+	19, // 14: vxpu.ExecuteResponse.response:type_name -> vxpu.GenerateResponse
+	62, // 15: vxpu.ExecuteResponse.run_record:type_name -> vxpu.plan.v1alpha1.PlanFile
 	1,  // 16: vxpu.ServeRangeResponse.state:type_name -> vxpu.LoadState
 	1,  // 17: vxpu.GetLoadResponse.state:type_name -> vxpu.LoadState
-	33, // 18: vxpu.TokenizeChatRequest.messages:type_name -> vxpu.ChatMessage
-	57, // 19: vxpu.CompileRequest.plan:type_name -> vxpu.plan.v1alpha1.PlanFile
-	60, // 20: vxpu.CompileRequest.packages:type_name -> vxpu.plan.v1alpha1.Package
-	61, // 21: vxpu.CompileResponse.report:type_name -> vxpu.plan.v1alpha1.PackageReport
-	57, // 22: vxpu.CompileBodiesRequest.plan:type_name -> vxpu.plan.v1alpha1.PlanFile
-	40, // 23: vxpu.CompileBodiesRequest.targets:type_name -> vxpu.BodyCompileTarget
-	62, // 24: vxpu.CompileBodiesResponse.outcomes:type_name -> vxpu.plan.v1alpha1.BodyCompileOutcome
+	36, // 18: vxpu.TokenizeChatRequest.messages:type_name -> vxpu.ChatMessage
+	62, // 19: vxpu.CompileRequest.plan:type_name -> vxpu.plan.v1alpha1.PlanFile
+	65, // 20: vxpu.CompileRequest.packages:type_name -> vxpu.plan.v1alpha1.Package
+	66, // 21: vxpu.CompileResponse.report:type_name -> vxpu.plan.v1alpha1.PackageReport
+	62, // 22: vxpu.CompileBodiesRequest.plan:type_name -> vxpu.plan.v1alpha1.PlanFile
+	43, // 23: vxpu.CompileBodiesRequest.targets:type_name -> vxpu.BodyCompileTarget
+	67, // 24: vxpu.CompileBodiesResponse.outcomes:type_name -> vxpu.plan.v1alpha1.BodyCompileOutcome
 	2,  // 25: vxpu.FleetInstance.phase:type_name -> vxpu.InstancePhase
-	43, // 26: vxpu.RouterStatus.models:type_name -> vxpu.FleetModel
-	44, // 27: vxpu.RouterStatus.instances:type_name -> vxpu.FleetInstance
-	46, // 28: vxpu.InstanceEstimates.estimates:type_name -> vxpu.HardwareEstimate
-	48, // 29: vxpu.BenchmarkSummary.modes:type_name -> vxpu.BenchmarkModeResult
-	46, // 30: vxpu.ModelDetail.estimates:type_name -> vxpu.HardwareEstimate
-	49, // 31: vxpu.ModelDetail.benchmarks:type_name -> vxpu.BenchmarkSummary
-	50, // 32: vxpu.ModelDetail.measured:type_name -> vxpu.MeasuredHardwarePoint
-	44, // 33: vxpu.ModelDetail.instances:type_name -> vxpu.FleetInstance
-	3,  // 34: vxpu.ModelHardwarePlan.source:type_name -> vxpu.HardwarePlanSource
-	46, // 35: vxpu.ModelHardwarePlan.estimate:type_name -> vxpu.HardwareEstimate
-	52, // 36: vxpu.ModelHardwarePlan.timing_parts:type_name -> vxpu.TimingPart
-	50, // 37: vxpu.ModelHardwarePlan.measured:type_name -> vxpu.MeasuredHardwarePoint
-	63, // 38: vxpu.ModelHardwarePlan.tree:type_name -> vxpu.plan.v1alpha1.ModelTree
-	49, // 39: vxpu.StaticSnapshotMetadata.benchmarks:type_name -> vxpu.BenchmarkSummary
-	4,  // 40: vxpu.Engine.LoadModel:input_type -> vxpu.LoadModelRequest
-	6,  // 41: vxpu.Engine.RegisterModel:input_type -> vxpu.RegisterModelRequest
-	8,  // 42: vxpu.Engine.NewSession:input_type -> vxpu.NewSessionRequest
-	10, // 43: vxpu.Engine.Chat:input_type -> vxpu.ChatRequest
-	15, // 44: vxpu.Engine.Generate:input_type -> vxpu.GenerateRequest
-	19, // 45: vxpu.Engine.GetModelStats:input_type -> vxpu.GetModelStatsRequest
-	23, // 46: vxpu.Engine.ExplainModel:input_type -> vxpu.ExplainModelRequest
-	34, // 47: vxpu.Engine.TokenizeChat:input_type -> vxpu.TokenizeChatRequest
-	36, // 48: vxpu.Engine.GetVocab:input_type -> vxpu.GetVocabRequest
-	4,  // 49: vxpu.Executor.LoadModel:input_type -> vxpu.LoadModelRequest
-	8,  // 50: vxpu.Executor.NewSession:input_type -> vxpu.NewSessionRequest
-	13, // 51: vxpu.Executor.ExecuteChat:input_type -> vxpu.ExecuteChatRequest
-	17, // 52: vxpu.Executor.Execute:input_type -> vxpu.ExecuteRequest
-	21, // 53: vxpu.Executor.Describe:input_type -> vxpu.DescribeRequest
-	25, // 54: vxpu.Executor.DescribeNodes:input_type -> vxpu.DescribeNodesRequest
-	27, // 55: vxpu.Executor.ServeNodes:input_type -> vxpu.ServeNodesRequest
-	29, // 56: vxpu.Executor.ServeRange:input_type -> vxpu.ServeRangeRequest
-	31, // 57: vxpu.Executor.GetLoad:input_type -> vxpu.GetLoadRequest
-	34, // 58: vxpu.Executor.TokenizeChat:input_type -> vxpu.TokenizeChatRequest
-	36, // 59: vxpu.Executor.GetVocab:input_type -> vxpu.GetVocabRequest
-	38, // 60: vxpu.Compiler.Compile:input_type -> vxpu.CompileRequest
-	41, // 61: vxpu.Compiler.CompileBodies:input_type -> vxpu.CompileBodiesRequest
-	5,  // 62: vxpu.Engine.LoadModel:output_type -> vxpu.LoadModelResponse
-	7,  // 63: vxpu.Engine.RegisterModel:output_type -> vxpu.RegisterModelResponse
-	9,  // 64: vxpu.Engine.NewSession:output_type -> vxpu.NewSessionResponse
-	12, // 65: vxpu.Engine.Chat:output_type -> vxpu.ChatResponse
-	16, // 66: vxpu.Engine.Generate:output_type -> vxpu.GenerateResponse
-	20, // 67: vxpu.Engine.GetModelStats:output_type -> vxpu.GetModelStatsResponse
-	24, // 68: vxpu.Engine.ExplainModel:output_type -> vxpu.ExplainModelResponse
-	35, // 69: vxpu.Engine.TokenizeChat:output_type -> vxpu.TokenizeChatResponse
-	37, // 70: vxpu.Engine.GetVocab:output_type -> vxpu.GetVocabResponse
-	5,  // 71: vxpu.Executor.LoadModel:output_type -> vxpu.LoadModelResponse
-	9,  // 72: vxpu.Executor.NewSession:output_type -> vxpu.NewSessionResponse
-	14, // 73: vxpu.Executor.ExecuteChat:output_type -> vxpu.ExecuteChatResponse
-	18, // 74: vxpu.Executor.Execute:output_type -> vxpu.ExecuteResponse
-	22, // 75: vxpu.Executor.Describe:output_type -> vxpu.DescribeResponse
-	26, // 76: vxpu.Executor.DescribeNodes:output_type -> vxpu.DescribeNodesResponse
-	28, // 77: vxpu.Executor.ServeNodes:output_type -> vxpu.ServeNodesResponse
-	30, // 78: vxpu.Executor.ServeRange:output_type -> vxpu.ServeRangeResponse
-	32, // 79: vxpu.Executor.GetLoad:output_type -> vxpu.GetLoadResponse
-	35, // 80: vxpu.Executor.TokenizeChat:output_type -> vxpu.TokenizeChatResponse
-	37, // 81: vxpu.Executor.GetVocab:output_type -> vxpu.GetVocabResponse
-	39, // 82: vxpu.Compiler.Compile:output_type -> vxpu.CompileResponse
-	42, // 83: vxpu.Compiler.CompileBodies:output_type -> vxpu.CompileBodiesResponse
-	62, // [62:84] is the sub-list for method output_type
-	40, // [40:62] is the sub-list for method input_type
-	40, // [40:40] is the sub-list for extension type_name
-	40, // [40:40] is the sub-list for extension extendee
-	0,  // [0:40] is the sub-list for field type_name
+	46, // 26: vxpu.RouterStatus.models:type_name -> vxpu.FleetModel
+	47, // 27: vxpu.RouterStatus.instances:type_name -> vxpu.FleetInstance
+	49, // 28: vxpu.InstanceEstimates.estimates:type_name -> vxpu.HardwareEstimate
+	51, // 29: vxpu.BenchmarkSummary.modes:type_name -> vxpu.BenchmarkModeResult
+	49, // 30: vxpu.ModelDetail.estimates:type_name -> vxpu.HardwareEstimate
+	52, // 31: vxpu.ModelDetail.benchmarks:type_name -> vxpu.BenchmarkSummary
+	53, // 32: vxpu.ModelDetail.measured:type_name -> vxpu.MeasuredHardwarePoint
+	47, // 33: vxpu.ModelDetail.instances:type_name -> vxpu.FleetInstance
+	4,  // 34: vxpu.ExplainNode.kind:type_name -> vxpu.ExplainNodeKind
+	5,  // 35: vxpu.ExplainNode.bottleneck:type_name -> vxpu.ExplainBottleneck
+	68, // 36: vxpu.ExplainNode.segment_run:type_name -> vxpu.plan.v1alpha1.SegmentRun
+	56, // 37: vxpu.ExplainNode.children:type_name -> vxpu.ExplainNode
+	56, // 38: vxpu.ExplainNode.member_layers:type_name -> vxpu.ExplainNode
+	6,  // 39: vxpu.ExplainTree.derivation:type_name -> vxpu.ExplainDerivation
+	56, // 40: vxpu.ExplainTree.root:type_name -> vxpu.ExplainNode
+	3,  // 41: vxpu.ModelHardwarePlan.source:type_name -> vxpu.HardwarePlanSource
+	49, // 42: vxpu.ModelHardwarePlan.estimate:type_name -> vxpu.HardwareEstimate
+	55, // 43: vxpu.ModelHardwarePlan.timing_parts:type_name -> vxpu.TimingPart
+	53, // 44: vxpu.ModelHardwarePlan.measured:type_name -> vxpu.MeasuredHardwarePoint
+	69, // 45: vxpu.ModelHardwarePlan.tree:type_name -> vxpu.plan.v1alpha1.ModelTree
+	57, // 46: vxpu.ModelHardwarePlan.explain_tree:type_name -> vxpu.ExplainTree
+	52, // 47: vxpu.StaticSnapshotMetadata.benchmarks:type_name -> vxpu.BenchmarkSummary
+	7,  // 48: vxpu.Engine.LoadModel:input_type -> vxpu.LoadModelRequest
+	9,  // 49: vxpu.Engine.RegisterModel:input_type -> vxpu.RegisterModelRequest
+	11, // 50: vxpu.Engine.NewSession:input_type -> vxpu.NewSessionRequest
+	13, // 51: vxpu.Engine.Chat:input_type -> vxpu.ChatRequest
+	18, // 52: vxpu.Engine.Generate:input_type -> vxpu.GenerateRequest
+	22, // 53: vxpu.Engine.GetModelStats:input_type -> vxpu.GetModelStatsRequest
+	26, // 54: vxpu.Engine.ExplainModel:input_type -> vxpu.ExplainModelRequest
+	37, // 55: vxpu.Engine.TokenizeChat:input_type -> vxpu.TokenizeChatRequest
+	39, // 56: vxpu.Engine.GetVocab:input_type -> vxpu.GetVocabRequest
+	7,  // 57: vxpu.Executor.LoadModel:input_type -> vxpu.LoadModelRequest
+	11, // 58: vxpu.Executor.NewSession:input_type -> vxpu.NewSessionRequest
+	16, // 59: vxpu.Executor.ExecuteChat:input_type -> vxpu.ExecuteChatRequest
+	20, // 60: vxpu.Executor.Execute:input_type -> vxpu.ExecuteRequest
+	24, // 61: vxpu.Executor.Describe:input_type -> vxpu.DescribeRequest
+	28, // 62: vxpu.Executor.DescribeNodes:input_type -> vxpu.DescribeNodesRequest
+	30, // 63: vxpu.Executor.ServeNodes:input_type -> vxpu.ServeNodesRequest
+	32, // 64: vxpu.Executor.ServeRange:input_type -> vxpu.ServeRangeRequest
+	34, // 65: vxpu.Executor.GetLoad:input_type -> vxpu.GetLoadRequest
+	37, // 66: vxpu.Executor.TokenizeChat:input_type -> vxpu.TokenizeChatRequest
+	39, // 67: vxpu.Executor.GetVocab:input_type -> vxpu.GetVocabRequest
+	41, // 68: vxpu.Compiler.Compile:input_type -> vxpu.CompileRequest
+	44, // 69: vxpu.Compiler.CompileBodies:input_type -> vxpu.CompileBodiesRequest
+	8,  // 70: vxpu.Engine.LoadModel:output_type -> vxpu.LoadModelResponse
+	10, // 71: vxpu.Engine.RegisterModel:output_type -> vxpu.RegisterModelResponse
+	12, // 72: vxpu.Engine.NewSession:output_type -> vxpu.NewSessionResponse
+	15, // 73: vxpu.Engine.Chat:output_type -> vxpu.ChatResponse
+	19, // 74: vxpu.Engine.Generate:output_type -> vxpu.GenerateResponse
+	23, // 75: vxpu.Engine.GetModelStats:output_type -> vxpu.GetModelStatsResponse
+	27, // 76: vxpu.Engine.ExplainModel:output_type -> vxpu.ExplainModelResponse
+	38, // 77: vxpu.Engine.TokenizeChat:output_type -> vxpu.TokenizeChatResponse
+	40, // 78: vxpu.Engine.GetVocab:output_type -> vxpu.GetVocabResponse
+	8,  // 79: vxpu.Executor.LoadModel:output_type -> vxpu.LoadModelResponse
+	12, // 80: vxpu.Executor.NewSession:output_type -> vxpu.NewSessionResponse
+	17, // 81: vxpu.Executor.ExecuteChat:output_type -> vxpu.ExecuteChatResponse
+	21, // 82: vxpu.Executor.Execute:output_type -> vxpu.ExecuteResponse
+	25, // 83: vxpu.Executor.Describe:output_type -> vxpu.DescribeResponse
+	29, // 84: vxpu.Executor.DescribeNodes:output_type -> vxpu.DescribeNodesResponse
+	31, // 85: vxpu.Executor.ServeNodes:output_type -> vxpu.ServeNodesResponse
+	33, // 86: vxpu.Executor.ServeRange:output_type -> vxpu.ServeRangeResponse
+	35, // 87: vxpu.Executor.GetLoad:output_type -> vxpu.GetLoadResponse
+	38, // 88: vxpu.Executor.TokenizeChat:output_type -> vxpu.TokenizeChatResponse
+	40, // 89: vxpu.Executor.GetVocab:output_type -> vxpu.GetVocabResponse
+	42, // 90: vxpu.Compiler.Compile:output_type -> vxpu.CompileResponse
+	45, // 91: vxpu.Compiler.CompileBodies:output_type -> vxpu.CompileBodiesResponse
+	70, // [70:92] is the sub-list for method output_type
+	48, // [48:70] is the sub-list for method input_type
+	48, // [48:48] is the sub-list for extension type_name
+	48, // [48:48] is the sub-list for extension extendee
+	0,  // [0:48] is the sub-list for field type_name
 }
 
 func init() { file_proto_vxpu_proto_init() }
@@ -5077,8 +5709,8 @@ func file_proto_vxpu_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_vxpu_proto_rawDesc), len(file_proto_vxpu_proto_rawDesc)),
-			NumEnums:      4,
-			NumMessages:   53,
+			NumEnums:      7,
+			NumMessages:   55,
 			NumExtensions: 0,
 			NumServices:   3,
 		},
