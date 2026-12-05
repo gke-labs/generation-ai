@@ -107,6 +107,21 @@ if ! grep -F -q -e "--- PASS: TestWorkerServingOverGRPC" /tmp/worker_test.out ||
 fi
 rm -f /tmp/worker_test.out
 
+# Run acceptance test proxying TensorWorker sessions through vxpu-router to vxpu-agent (plaintext + mTLS).
+# In this job a skip or failure is fatal.
+if ! (cd "${REPO_ROOT}/vxpu" && go test -v -count=1 -run TestTensorWorker_LocalAgentRealPythonWorker ./pkg/router) > /tmp/router_worker_test.out 2>&1; then
+  cat /tmp/router_worker_test.out
+  echo "Error: TestTensorWorker_LocalAgentRealPythonWorker did not pass" >&2
+  exit 1
+fi
+cat /tmp/router_worker_test.out
+if ! grep -F -q -e "--- PASS: TestTensorWorker_LocalAgentRealPythonWorker/plaintext" /tmp/router_worker_test.out || \
+   ! grep -F -q -e "--- PASS: TestTensorWorker_LocalAgentRealPythonWorker/mtls" /tmp/router_worker_test.out; then
+  echo "Error: TestTensorWorker_LocalAgentRealPythonWorker skipped or did not pass" >&2
+  exit 1
+fi
+rm -f /tmp/router_worker_test.out
+
 # Run acceptance test for CompilerClient through real agent and service to built package and failure.
 # In this job a skip or failure is fatal.
 if ! (cd "${REPO_ROOT}/vxpu" && go test -v -count=1 -run TestCompilerClient ./pkg/kernelplan) > /tmp/compiler_client_test.out 2>&1; then

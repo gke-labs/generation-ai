@@ -441,6 +441,21 @@ if ! grep -F -q -e "--- PASS: TestWorkerServingOverGRPC" /tmp/worker_gpu_test.ou
 fi
 rm -f /tmp/worker_gpu_test.out
 
+# Run TensorWorker router proxy acceptance test through vxpu-router and vxpu-agent on L4 GPU.
+# In this job a skip or failure is fatal.
+if ! (cd "${REPO_ROOT}/vxpu" && VXPU_TEST_DEVICE=cuda go test -v -count=1 -run TestTensorWorker_LocalAgentRealPythonWorker ./pkg/router) > /tmp/router_worker_gpu_test.out 2>&1; then
+  cat /tmp/router_worker_gpu_test.out
+  echo "Error: TestTensorWorker_LocalAgentRealPythonWorker on GPU did not pass" >&2
+  exit 1
+fi
+cat /tmp/router_worker_gpu_test.out
+if ! grep -F -q -e "--- PASS: TestTensorWorker_LocalAgentRealPythonWorker/plaintext" /tmp/router_worker_gpu_test.out || \
+   ! grep -F -q -e "--- PASS: TestTensorWorker_LocalAgentRealPythonWorker/mtls" /tmp/router_worker_gpu_test.out; then
+  echo "Error: TestTensorWorker_LocalAgentRealPythonWorker on GPU skipped or did not pass" >&2
+  exit 1
+fi
+rm -f /tmp/router_worker_gpu_test.out
+
 # Run Go CLI + vxpu-router separate draft-model speculation and planner-chosen depth test on L4 GPU.
 # In this job a skip or failure is fatal.
 if ! (cd "${REPO_ROOT}/vxpu" && go test -v -count=1 -run "^TestRouterSeparateDraftSpeculation_GPU$" ./cmd/vxpu) > /tmp/router_separate_draft_spec_gpu_test.out 2>&1; then
