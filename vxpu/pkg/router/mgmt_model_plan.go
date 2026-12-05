@@ -41,13 +41,22 @@ import (
 var mgmtModelPlanHTML string
 
 var mgmtModelPlanTemplate = template.Must(template.New("mgmt-model-plan").Funcs(template.FuncMap{
-	"shortHash":        shortHash,
-	"formatBytesGB":    formatBytesGB,
-	"formatNum":        formatCompactFloat,
-	"formatUSD":        formatUSD,
-	"formatGoal":       kernelplan.FormatPlanGoal,
-	"formatSegmentRun": formatSegmentRunLabel,
-	"segmentRunClass":  segmentRunBadgeClass,
+	"shortHash":          shortHash,
+	"formatBytesGB":      formatBytesGB,
+	"formatNum":          formatCompactFloat,
+	"formatUSD":          formatUSD,
+	"formatGoal":         kernelplan.FormatPlanGoal,
+	"formatSegmentRun":   formatSegmentRunLabel,
+	"segmentRunClass":    segmentRunBadgeClass,
+	"formatLatency":      formatExplainLatency,
+	"formatExplainBytes": formatExplainBytes,
+	"perLayerBytes":      formatPerLayerBytes,
+	"bottleneckLabel":    formatBottleneckLabel,
+	"bottleneckClass":    bottleneckBadgeClass,
+	"bottleneckBarClass": bottleneckBarClass,
+	"derivationLabel":    formatExplainDerivationLabel,
+	"clampPct":           clampPercentWidth,
+	"nodeOpCount":        countExplainLeafOps,
 }).Parse(mgmtModelPlanHTML))
 
 var (
@@ -112,6 +121,8 @@ type hardwareKernelSummary struct {
 type modelPlanPageView struct {
 	// Plan is the ModelHardwarePlan protobuf payload backing this page.
 	Plan *pb.ModelHardwarePlan
+	// ExplainTree is the nested, collapsible EXPLAIN execution plan tree rendered on this page.
+	ExplainTree *pb.ExplainTree
 	// HomeHref links back to the Models & Active Executors home page.
 	HomeHref string
 	// ModelHref links back to the model detail page.
@@ -226,7 +237,7 @@ func (s *Server) modelHardwarePlan(
 
 	log := klog.FromContext(ctx)
 	isCurrent := detail.GetCurrentMachine() == m.Name || matchingInst != nil
-	hwPlan, err := evaluateHardwarePlanEstimate(ctx, detail, m, machineKind, refData, hasRefData, isCurrent)
+	hwPlan, costModel, hasCostModel, err := evaluateHardwarePlanEstimate(ctx, detail, m, machineKind, refData, hasRefData, isCurrent)
 	if err != nil {
 		return nil, err
 	}
@@ -257,6 +268,20 @@ func (s *Server) modelHardwarePlan(
 		}
 	}
 
+	if hwPlan.GetEstimate().GetFits() {
+		hwPlan.ExplainTree = buildExplainTree(explainTreeInput{
+			Model:        detail.GetModel(),
+			Machine:      m.Name,
+			Estimate:     hwPlan.GetEstimate(),
+			TimingParts:  hwPlan.GetTimingParts(),
+			Tree:         hwPlan.GetTree(),
+			ManifestJSON: refData.ManifestJSON,
+			BindingJSON:  refData.BindingJSON,
+			CostModel:    costModel,
+			HasCostModel: hasCostModel,
+		})
+	}
+
 	hwPlan.Source = classifyHardwarePlanSource(hwPlan.GetInstanceKey(), hwPlan.GetMeasured())
 	return hwPlan, nil
 }
@@ -269,9 +294,10 @@ func evaluateHardwarePlanEstimate(
 	refData InstancePlanData,
 	hasRefData bool,
 	isCurrent bool,
-) (*pb.ModelHardwarePlan, error) {
+) (*pb.ModelHardwarePlan, planner.StepCostModel, bool, error) {
 	var est *pb.HardwareEstimate
 	var pPlan planner.Plan
+	var hasCostModel bool
 	var denseBytes, expertBytes, activeBytes int64
 
 	if hasRefData && refData.ManifestJSON != "" && refData.BindingJSON != "" {
@@ -282,6 +308,7 @@ func evaluateHardwarePlanEstimate(
 		} else {
 			denseBytes, expertBytes, activeBytes = planner.ArtifactWeightSummary(artifact)
 			est, pPlan = planner.EstimateMachineWithPlan(artifact, m, nil, isCurrent)
+			hasCostModel = est.GetFits() && pPlan.CostModel.DenseBytesPerSec > 0
 		}
 	}
 	if est == nil {
@@ -291,7 +318,7 @@ func evaluateHardwarePlanEstimate(
 		activeBytes = detail.GetActiveDecodeBytes()
 	}
 	if est == nil {
-		return nil, fmt.Errorf("%w: no hardware estimate available for %q on %q", errHardwarePlanUnavailable, detail.GetModel(), m.Name)
+		return nil, planner.StepCostModel{}, false, fmt.Errorf("%w: no hardware estimate available for %q on %q", errHardwarePlanUnavailable, detail.GetModel(), m.Name)
 	}
 	est = proto.Clone(est).(*pb.HardwareEstimate)
 	est.IsCurrent = isCurrent
@@ -310,7 +337,7 @@ func evaluateHardwarePlanEstimate(
 		DenseBytes:        denseBytes,
 		ExpertBytes:       expertBytes,
 		ActiveDecodeBytes: activeBytes,
-	}, nil
+	}, pPlan.CostModel, hasCostModel, nil
 }
 
 func (s *Server) referenceInstancePlanData(modelName string, instances []*pb.FleetInstance) (InstancePlanData, bool) {
@@ -538,8 +565,19 @@ type hardwarePlanSourceDisplay struct {
 
 func renderModelHardwarePlanHTML(plan *pb.ModelHardwarePlan, opts modelPlanRenderOptions) ([]byte, error) {
 	src := describeHardwarePlanSource(plan)
+	explainTree := plan.GetExplainTree()
+	if explainTree == nil && plan.GetEstimate().GetFits() && plan.GetTree() != nil {
+		explainTree = buildExplainTree(explainTreeInput{
+			Model:       plan.GetModel(),
+			Machine:     plan.GetMachine(),
+			Estimate:    plan.GetEstimate(),
+			TimingParts: plan.GetTimingParts(),
+			Tree:        plan.GetTree(),
+		})
+	}
 	view := modelPlanPageView{
 		Plan:             plan,
+		ExplainTree:      explainTree,
 		HomeHref:         opts.HomeHref,
 		ModelHref:        opts.ModelHref,
 		InstancePlanHref: opts.InstancePlanHref,
@@ -560,6 +598,37 @@ func renderModelHardwarePlanHTML(plan *pb.ModelHardwarePlan, opts modelPlanRende
 		return nil, err
 	}
 	return buf.Bytes(), nil
+}
+
+func formatPerLayerBytes(total int64, repeat int32) string {
+	if repeat <= 1 {
+		return formatExplainBytes(total)
+	}
+	return formatExplainBytes(total / int64(repeat))
+}
+
+func clampPercentWidth(pct float64) float64 {
+	if pct < 0 {
+		return 0
+	}
+	if pct > 100 {
+		return 100
+	}
+	return pct
+}
+
+func countExplainLeafOps(n *pb.ExplainNode) int {
+	if n == nil {
+		return 0
+	}
+	if n.GetKind() == pb.ExplainNodeKind_EXPLAIN_NODE_KIND_OP {
+		return 1
+	}
+	var total int
+	for _, c := range n.GetChildren() {
+		total += countExplainLeafOps(c)
+	}
+	return total
 }
 
 func describeHardwarePlanSource(plan *pb.ModelHardwarePlan) hardwarePlanSourceDisplay {

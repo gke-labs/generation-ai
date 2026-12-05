@@ -344,6 +344,11 @@ func isPreferredMergedHardwarePlan(cand, existing *pb.ModelHardwarePlan) bool {
 	if candTree != existingTree {
 		return candTree
 	}
+	candExplain := cand.GetExplainTree() != nil
+	existingExplain := existing.GetExplainTree() != nil
+	if candExplain != existingExplain {
+		return candExplain
+	}
 	return len(cand.GetPlacementReasons()) > len(existing.GetPlacementReasons())
 }
 
