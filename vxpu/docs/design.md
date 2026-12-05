@@ -780,7 +780,10 @@ The `worker` task (`python3 -m vxpu.worker_server`, `service TensorWorker` in
 on-demand `torch.ops.aten.*` execution under `torch.no_grad()` for passthrough
 workloads (#1037). Each session owns a tensor table on its target device (CUDA
 or CPU) and reclaims device memory when handles are freed, when the session
-closes, or when an idle session expires.
+closes, or when an idle session expires. Because `TensorWorker` mediates every
+tensor handle and operator call, it also provides the virtual-memory boundary
+for multi-session GPU sharing, tiered swapping, and rematerialization (see
+[concepts/hypervisor-for-gpus.md](concepts/hypervisor-for-gpus.md), #1055).
 
 **Machine discovery and verification (#663).** The coordinator queries the
 agent (`DescribeMachine`) to learn the machine's hardware facts and the
