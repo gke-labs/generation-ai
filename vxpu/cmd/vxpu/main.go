@@ -140,13 +140,13 @@ func cmdAsk(ctx context.Context, args []string) error {
 	log := klog.FromContext(ctx)
 	flags := flag.NewFlagSet("ask", flag.ContinueOnError)
 	artifact := flags.String("artifact", ".", "artifact directory (manifest.json, binding.json, *.pt2)")
-	pod := flags.String("pod", "vxpu-router", "router pod name")
+	pod := flags.String("pod", defaultRouterName, "router pod name")
 	image := flags.String("image", os.Getenv("VXPU_ROUTER_IMAGE"), "router image (used only if the router has to be created)")
 	executorImage := flags.String("executor-image", os.Getenv("VXPU_EXECUTOR_IMAGE"), "executor image (used only if the router has to be created)")
 	accelerator := flags.String("accelerator", "nvidia-l4", "GKE accelerator label for the executor pod")
 	modelstore := flags.String("modelstore", os.Getenv("VXPU_MODELSTORE_URL"), "modelstore URL for weights")
 	externalExecutors := flags.String("external-executor", os.Getenv("VXPU_EXTERNAL_EXECUTORS"), "comma-separated executor addresses outside Kubernetes")
-	routerAddr := flags.String("router", "", "vxpu-router address (e.g. localhost:50051); if set, skips direct pod creation")
+	routerAddr := flags.String("router", "", routerFlagUsage)
 	model := flags.String("model", "", "a registered model (REPO[@REVISION], see `vxpu register`) instead of --artifact")
 	planPath := flags.String("plan", "", "physical execution plan file emitted by `vxpu plan emit`")
 	draftArtifact := flags.String("draft-artifact", "", "separate draft-model artifact directory for speculative decoding")
@@ -558,7 +558,12 @@ func cmdUp(ctx context.Context, args []string) error {
 		modelstore: *modelstore, externalExecutors: *externalExecutors, externalModelstore: *externalModelstore}, true); err != nil {
 		return fmt.Errorf("ensuring router pod: %w", err)
 	}
+	serverURI := "k8s://"
+	if *pod != defaultRouterName {
+		serverURI = "k8s://" + *pod
+	}
 	fmt.Printf("router %s is ready\n", *pod)
+	fmt.Printf("  from the vxpu CLI:        export VXPU_SERVER=%s\n", serverURI)
 	fmt.Printf("  from outside the cluster: kubectl port-forward pod/%s 50051:50051\n", *pod)
 	fmt.Printf("  from inside the cluster:  %s:50051\n", *pod)
 	return nil
@@ -566,7 +571,7 @@ func cmdUp(ctx context.Context, args []string) error {
 
 func cmdDown(ctx context.Context, args []string) error {
 	flags := flag.NewFlagSet("down", flag.ContinueOnError)
-	pod := flags.String("pod", "vxpu-router", "router pod (and service) name")
+	pod := flags.String("pod", defaultRouterName, "router pod (and service) name")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -601,8 +606,8 @@ func ensurePod(ctx context.Context, pod string, want routerSettings, reconfigure
 			return waitReady(ctx, pod)
 		}
 		return fmt.Errorf(
-			"router pod %q not found: start it with `vxpu up` (or set VXPU_ROUTER_IMAGE, or pass --router)",
-			pod)
+			"router pod %q not found: start it with `vxpu up` (or set VXPU_ROUTER_IMAGE, set %s, or pass --router)",
+			pod, serverEnvVar)
 	}
 	if phase == "Failed" || phase == "Succeeded" {
 		fmt.Printf("router pod %s has exited (%s); recreating\n", pod, phase)
