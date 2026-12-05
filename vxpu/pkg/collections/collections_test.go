@@ -67,6 +67,32 @@ func TestConcurrentHashMap_ZeroValue(t *testing.T) {
 	}
 }
 
+func TestConcurrentHashMap_DeleteFunc(t *testing.T) {
+	var zero ConcurrentHashMap[string, int]
+	zero.DeleteFunc(func(string, int) bool { return true })
+
+	m := NewConcurrentHashMap[string, int]()
+	m.Put("keep-1", 1)
+	m.Put("drop-2", 2)
+	m.Put("keep-3", 3)
+	m.Put("drop-4", 4)
+
+	m.DeleteFunc(func(_ string, v int) bool { return v%2 == 0 })
+
+	if _, ok := m.Get("drop-2"); ok {
+		t.Errorf("drop-2 should have been deleted")
+	}
+	if _, ok := m.Get("drop-4"); ok {
+		t.Errorf("drop-4 should have been deleted")
+	}
+	if v, ok := m.Get("keep-1"); !ok || v != 1 {
+		t.Errorf("keep-1 = (%d, %v), want (1, true)", v, ok)
+	}
+	if v, ok := m.Get("keep-3"); !ok || v != 3 {
+		t.Errorf("keep-3 = (%d, %v), want (3, true)", v, ok)
+	}
+}
+
 func TestConcurrentHashMap_ConcurrentAccess_RaceDetector(t *testing.T) {
 	m := NewConcurrentHashMap[string, int]()
 	const (
