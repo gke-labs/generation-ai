@@ -281,7 +281,7 @@ jobs:
         run: |
           shopt -s nullglob
           snapshots=()
-          for dir in /tmp/bench-downloads/*/mgmt-site; do
+          for dir in /tmp/bench-downloads/mgmt-site /tmp/bench-downloads/*/mgmt-site; do
             if [[ -f "${dir}/status.json" ]]; then
               snapshots+=("${dir}")
             fi
