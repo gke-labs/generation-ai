@@ -153,7 +153,7 @@ func run(ctx context.Context) error {
 		return fmt.Errorf("failed to listen: %w", err)
 	}
 
-	maxMsgSize := 128 * 1024 * 1024
+	maxMsgSize := 256 * 1024 * 1024
 	s := grpc.NewServer(
 		grpc.MaxRecvMsgSize(maxMsgSize),
 		grpc.MaxSendMsgSize(maxMsgSize),
@@ -195,6 +195,7 @@ func run(ctx context.Context) error {
 	}
 	srv.UseStats(*telemetryEvery)
 	pb.RegisterEngineServer(s, srv)
+	pb.RegisterTensorWorkerServer(s, srv)
 
 	if *adminPortFlag != 0 {
 		adminLis, err := net.Listen("tcp", fmt.Sprintf(":%d", *adminPortFlag))

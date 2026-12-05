@@ -68,3 +68,14 @@ func (m *ConcurrentHashMap[K, V]) Delete(key K) {
 	}
 	delete(m.entries, key)
 }
+
+// DeleteFunc removes every entry for which fn returns true.
+func (m *ConcurrentHashMap[K, V]) DeleteFunc(fn func(K, V) bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for k, v := range m.entries {
+		if fn(k, v) {
+			delete(m.entries, k)
+		}
+	}
+}
