@@ -137,7 +137,10 @@ spec:
         requests:
           cpu: "500m"
           memory: "1Gi"
-          ephemeral-storage: "60Gi"
+          # Keep the request small so the router schedules on standard CPU nodes
+          # when modelstore holds weights. The 600Gi limit and emptyDir sizeLimit
+          # allow local weight caching on nodes with large disks.
+          ephemeral-storage: "4Gi"
         limits:
           cpu: "2"
           memory: "4Gi"

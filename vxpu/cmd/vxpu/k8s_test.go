@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/yaml"
@@ -150,5 +151,66 @@ func TestRouterManifest_AgentMTLS(t *testing.T) {
 		if item.Mode == nil || *item.Mode != 0o400 {
 			t.Errorf("secret item %s mode = %v, want 0400 (%d)", item.Key, item.Mode, 0o400)
 		}
+	}
+}
+
+func TestRouterManifest_EphemeralStorage(t *testing.T) {
+	dec := yaml.NewYAMLOrJSONDecoder(bytes.NewReader([]byte(routerManifest)), 4096)
+	var routerPod *corev1.Pod
+	for {
+		var raw map[string]any
+		err := dec.Decode(&raw)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("decoding router.yaml: %v", err)
+		}
+		if len(raw) == 0 {
+			continue
+		}
+		u := unstructured.Unstructured{Object: raw}
+		if u.GetKind() == "Pod" {
+			var pod corev1.Pod
+			if err := runtime.DefaultUnstructuredConverter.FromUnstructured(raw, &pod); err != nil {
+				t.Fatalf("converting router Pod: %v", err)
+			}
+			routerPod = &pod
+		}
+	}
+	if routerPod == nil {
+		t.Fatalf("router.yaml missing router Pod")
+	}
+
+	c := routerPod.Spec.Containers[0]
+	req, ok := c.Resources.Requests[corev1.ResourceEphemeralStorage]
+	if !ok {
+		t.Fatalf("router.yaml missing ephemeral-storage request")
+	}
+	wantReq := resource.MustParse("4Gi")
+	if req.Cmp(wantReq) != 0 {
+		t.Errorf("router ephemeral-storage request = %s, want %s", req.String(), wantReq.String())
+	}
+
+	lim, ok := c.Resources.Limits[corev1.ResourceEphemeralStorage]
+	if !ok {
+		t.Fatalf("router.yaml missing ephemeral-storage limit")
+	}
+	wantLim := resource.MustParse("600Gi")
+	if lim.Cmp(wantLim) != 0 {
+		t.Errorf("router ephemeral-storage limit = %s, want %s", lim.String(), wantLim.String())
+	}
+
+	var cacheEmptyDir *corev1.EmptyDirVolumeSource
+	for _, v := range routerPod.Spec.Volumes {
+		if v.Name == "cache-volume" {
+			cacheEmptyDir = v.EmptyDir
+		}
+	}
+	if cacheEmptyDir == nil || cacheEmptyDir.SizeLimit == nil {
+		t.Fatalf("router.yaml missing cache-volume emptyDir sizeLimit")
+	}
+	if cacheEmptyDir.SizeLimit.Cmp(wantLim) != 0 {
+		t.Errorf("cache-volume sizeLimit = %s, want %s", cacheEmptyDir.SizeLimit.String(), wantLim.String())
 	}
 }
