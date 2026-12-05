@@ -237,7 +237,7 @@ func (s *Server) modelHardwarePlan(
 
 	log := klog.FromContext(ctx)
 	isCurrent := detail.GetCurrentMachine() == m.Name || matchingInst != nil
-	hwPlan, costModel, hasCostModel, err := evaluateHardwarePlanEstimate(ctx, detail, m, machineKind, refData, hasRefData, isCurrent)
+	hwPlan, costModel, hasCostModel, err := evaluateHardwarePlanEstimate(ctx, detail, m, machineKind, refData, hasRefData, isCurrent, s.pricingOptionsSnapshot())
 	if err != nil {
 		return nil, err
 	}
@@ -294,6 +294,7 @@ func evaluateHardwarePlanEstimate(
 	refData InstancePlanData,
 	hasRefData bool,
 	isCurrent bool,
+	pricingOpts machines.PricingOptions,
 ) (*pb.ModelHardwarePlan, planner.StepCostModel, bool, error) {
 	var est *pb.HardwareEstimate
 	var pPlan planner.Plan
@@ -307,7 +308,7 @@ func evaluateHardwarePlanEstimate(
 				"model", detail.GetModel(), "machine", m.Name, "error", parseErr)
 		} else {
 			denseBytes, expertBytes, activeBytes = planner.ArtifactWeightSummary(artifact)
-			est, pPlan = planner.EstimateMachineWithPlan(artifact, m, nil, isCurrent)
+			est, pPlan = planner.EstimateMachineWithPlan(artifact, m, nil, isCurrent, pricingOpts)
 			hasCostModel = est.GetFits() && pPlan.CostModel.DenseBytesPerSec > 0
 		}
 	}

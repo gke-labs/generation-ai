@@ -16,21 +16,58 @@ package main
 
 import (
 	"encoding/json"
+	"flag"
 	"fmt"
+	"io"
 	"os"
 	"text/tabwriter"
 
 	"github.com/gke-labs/generation-ai/vxpu/pkg/machines"
 )
 
+type machineDetailJSON struct {
+	*machines.Machine
+	// EffectiveUSDPerHour is the computed effective hourly USD price using the active pricing options.
+	EffectiveUSDPerHour float64 `json:"effective_usd_per_hour,omitempty"`
+	// PriceBasis describes the amortization and power assumptions when EffectiveUSDPerHour is derived for owned hardware.
+	PriceBasis string `json:"price_basis,omitempty"`
+}
+
 // cmdMachines shows the machine database (#394): every machine, or one
 // in full as JSON, or a card's measured read rate in GB/s with --card.
 func cmdMachines(args []string) error {
-	if len(args) > 0 && args[0] == "--card" {
-		if len(args) != 2 {
-			return fmt.Errorf("usage: vxpu machines [--card CARD | NAME]")
+	return writeMachines(os.Stdout, args, os.Getenv)
+}
+
+func writeMachines(out io.Writer, args []string, getenv func(string) string) error {
+	flags := flag.NewFlagSet("machines", flag.ContinueOnError)
+	card := flags.String("card", "", "print a GPU card's measured or nominal read rate in GB/s")
+	lifetimeYears := flags.Float64("lifetime-years", 0,
+		"default amortization lifetime in years for owned or leased hardware (default: VXPU_HARDWARE_LIFETIME_YEARS, else 3)")
+	electricityUSDPerKWh := flags.Float64("electricity-usd-per-kwh", 0,
+		"default electricity price in USD per kWh for owned or leased hardware (default: VXPU_ELECTRICITY_USD_PER_KWH, else 0.20)")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+
+	var cardSet, lifetimeSet, electricitySet bool
+	flags.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "card":
+			cardSet = true
+		case "lifetime-years":
+			lifetimeSet = true
+		case "electricity-usd-per-kwh":
+			electricitySet = true
 		}
-		rate, err := machines.LookupCardReadRate(args[1])
+	})
+
+	rest := flags.Args()
+	if cardSet {
+		if len(rest) != 0 || *card == "" {
+			return fmt.Errorf("usage: vxpu machines [--lifetime-years Y] [--electricity-usd-per-kwh USD] [--card CARD | NAME]")
+		}
+		rate, err := machines.LookupCardReadRate(*card)
 		if err != nil {
 			return err
 		}
@@ -39,26 +76,37 @@ func cmdMachines(args []string) error {
 			basis = "measured"
 		}
 		if rate.RateGBs == float64(int64(rate.RateGBs)) {
-			fmt.Printf("%.0f %s\n", rate.RateGBs, basis)
-		} else {
-			fmt.Printf("%.1f %s\n", rate.RateGBs, basis)
+			_, err = fmt.Fprintf(out, "%.0f %s\n", rate.RateGBs, basis)
+			return err
 		}
-		return nil
+		_, err = fmt.Fprintf(out, "%.1f %s\n", rate.RateGBs, basis)
+		return err
 	}
-	if len(args) > 1 {
-		return fmt.Errorf("usage: vxpu machines [--card CARD | NAME]")
+	if len(rest) > 1 {
+		return fmt.Errorf("usage: vxpu machines [--lifetime-years Y] [--electricity-usd-per-kwh USD] [--card CARD | NAME]")
 	}
-	if len(args) == 1 {
-		m, err := machines.Lookup(args[0])
+
+	pricingOpts, err := machines.ResolvePricingOptions(getenv, lifetimeSet, *lifetimeYears, electricitySet, *electricityUSDPerKWh)
+	if err != nil {
+		return err
+	}
+
+	if len(rest) == 1 {
+		m, err := machines.Lookup(rest[0])
 		if err != nil {
 			return err
 		}
-		enc := json.NewEncoder(os.Stdout)
+		enc := json.NewEncoder(out)
 		enc.SetIndent("", "  ")
-		return enc.Encode(m)
+		return enc.Encode(machineDetailJSON{
+			Machine:             m,
+			EffectiveUSDPerHour: m.EffectiveUSDPerHour(pricingOpts),
+			PriceBasis:          m.PriceBasis(pricingOpts),
+		})
 	}
-	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	if _, err := fmt.Fprintln(w, "NAME\tGPUS\tCPU THREADS\tRAM GB\tSPOT $/H"); err != nil {
+
+	w := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
+	if _, err := fmt.Fprintln(w, "NAME\tGPUS\tCPU THREADS\tRAM GB\tEFFECTIVE $/H\tSPOT $/H"); err != nil {
 		return err
 	}
 	for _, name := range machines.Names() {
@@ -66,7 +114,7 @@ func cmdMachines(args []string) error {
 		if err != nil {
 			return err
 		}
-		gpus, spot := "-", "-"
+		gpus, eff, spot := "-", "-", "-"
 		if m.GPU != nil {
 			if bw := m.GPUMemoryBandwidthGBs(); bw > 0 {
 				gpus = fmt.Sprintf("%dx %s (%.0f GB, %.0f GB/s)", m.GPUCount, m.GPU.Name, float64(m.GPU.MemoryBytes)/1e9, bw)
@@ -74,10 +122,13 @@ func cmdMachines(args []string) error {
 				gpus = fmt.Sprintf("%dx %s (%.0f GB)", m.GPUCount, m.GPU.Name, float64(m.GPU.MemoryBytes)/1e9)
 			}
 		}
-		if m.Price != nil {
+		if v := m.EffectiveUSDPerHour(pricingOpts); v > 0 {
+			eff = fmt.Sprintf("%.2f", v)
+		}
+		if m.Price != nil && m.Price.SpotUSDPerHour > 0 {
 			spot = fmt.Sprintf("%.2f", m.Price.SpotUSDPerHour)
 		}
-		if _, err := fmt.Fprintf(w, "%s\t%s\t%d\t%.0f\t%s\n", name, gpus, m.CPU.Threads, float64(m.RAMBytes)/1e9, spot); err != nil {
+		if _, err := fmt.Fprintf(w, "%s\t%s\t%d\t%.0f\t%s\t%s\n", name, gpus, m.CPU.Threads, float64(m.RAMBytes)/1e9, eff, spot); err != nil {
 			return err
 		}
 	}

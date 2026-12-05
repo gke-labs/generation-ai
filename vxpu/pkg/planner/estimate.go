@@ -43,8 +43,9 @@ func ArtifactWeightSummary(a Artifact) (int64, int64, int64) {
 
 // EstimateCatalog evaluates artifact a on every machine in the machine catalog
 // and returns the estimates ordered from fastest feasible machine to slowest,
-// followed by infeasible machines.
-func EstimateCatalog(a Artifact, currentMachine string, counts map[int]map[int]int64) []*pb.HardwareEstimate {
+// followed by infeasible machines. Optional pricing options override the
+// default assumptions for owned or leased hardware.
+func EstimateCatalog(a Artifact, currentMachine string, counts map[int]map[int]int64, opts ...machines.PricingOptions) []*pb.HardwareEstimate {
 	names := machines.Names()
 	out := make([]*pb.HardwareEstimate, 0, len(names))
 	for _, name := range names {
@@ -52,7 +53,7 @@ func EstimateCatalog(a Artifact, currentMachine string, counts map[int]map[int]i
 		if err != nil {
 			continue
 		}
-		out = append(out, EstimateMachine(a, m, counts, currentMachine != "" && m.Name == currentMachine))
+		out = append(out, EstimateMachine(a, m, counts, currentMachine != "" && m.Name == currentMachine, opts...))
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Fits != out[j].Fits {
@@ -80,16 +81,19 @@ func EstimateCatalog(a Artifact, currentMachine string, counts map[int]map[int]i
 }
 
 // EstimateMachine evaluates artifact a on one catalog machine using the
-// planner's placement and decode cost model.
-func EstimateMachine(a Artifact, m *machines.Machine, counts map[int]map[int]int64, isCurrent bool) *pb.HardwareEstimate {
-	est, _ := EstimateMachineWithPlan(a, m, counts, isCurrent)
+// planner's placement and decode cost model. Optional pricing options override
+// the default assumptions for owned or leased hardware.
+func EstimateMachine(a Artifact, m *machines.Machine, counts map[int]map[int]int64, isCurrent bool, opts ...machines.PricingOptions) *pb.HardwareEstimate {
+	est, _ := EstimateMachineWithPlan(a, m, counts, isCurrent, opts...)
 	return est
 }
 
 // EstimateMachineWithPlan evaluates artifact a on one catalog machine and
 // returns both the HardwareEstimate summary and the underlying planner Plan
 // (placement reasons, paged layers, switches, and per-part latency prediction).
-func EstimateMachineWithPlan(a Artifact, m *machines.Machine, counts map[int]map[int]int64, isCurrent bool) (*pb.HardwareEstimate, Plan) {
+// Optional pricing options override the default assumptions for owned or leased
+// hardware.
+func EstimateMachineWithPlan(a Artifact, m *machines.Machine, counts map[int]map[int]int64, isCurrent bool, opts ...machines.PricingOptions) (*pb.HardwareEstimate, Plan) {
 	est := &pb.HardwareEstimate{
 		Machine:     m.Name,
 		Description: m.Description,
@@ -104,8 +108,9 @@ func EstimateMachineWithPlan(a Artifact, m *machines.Machine, counts map[int]map
 		est.Accelerator = fmt.Sprintf("%dx %s", m.GPUCount, m.GPU.Name)
 	}
 	if m.Price != nil {
-		est.OnDemandUsdPerHour = m.Price.OnDemandUSDPerHour
+		est.OnDemandUsdPerHour = m.Price.EffectiveUSDPerHour(opts...)
 		est.SpotUsdPerHour = m.Price.SpotUSDPerHour
+		est.PriceBasis = m.Price.PriceBasis(opts...)
 	}
 
 	if a.DenseBytes == 0 && len(a.Experts) == 0 {

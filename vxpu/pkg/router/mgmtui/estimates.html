@@ -183,7 +183,7 @@
           <td class="num mono">{{if .Fits}}{{formatNum .TokensPerSec}} tok/s{{else}}<span class="muted">&mdash;</span>{{end}}</td>
           <td class="num mono">{{if .Fits}}{{formatNum .MsPerToken}} ms/tok{{else}}<span class="muted">&mdash;</span>{{end}}</td>
           <td class="num mono">
-            {{if gt .OnDemandUsdPerHour 0.0}}<div>{{formatUSD .OnDemandUsdPerHour}}/hr</div>{{if gt .SpotUsdPerHour 0.0}}<div class="muted">spot {{formatUSD .SpotUsdPerHour}}/hr</div>{{end}}{{else}}<span class="muted">&mdash;</span>{{end}}
+            {{if gt .OnDemandUsdPerHour 0.0}}<div>{{formatUSD .OnDemandUsdPerHour}}/hr</div>{{if gt .SpotUsdPerHour 0.0}}<div class="muted">spot {{formatUSD .SpotUsdPerHour}}/hr</div>{{end}}{{if .PriceBasis}}<div class="muted">{{.PriceBasis}}</div>{{end}}{{else}}<span class="muted">&mdash;</span>{{end}}
           </td>
           <td class="num mono">
             {{if gt .OnDemandUsdPerMillionTokens 0.0}}<div>{{formatUSD .OnDemandUsdPerMillionTokens}}</div>{{if gt .SpotUsdPerMillionTokens 0.0}}<div class="muted">spot {{formatUSD .SpotUsdPerMillionTokens}}</div>{{end}}{{else}}<span class="muted">&mdash;</span>{{end}}

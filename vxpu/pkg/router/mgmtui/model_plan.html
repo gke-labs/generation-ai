@@ -604,7 +604,7 @@
       <div class="meta-value">{{if and .Plan.Estimate .Plan.Estimate.Fits}}{{formatNum .Plan.Estimate.TokensPerSec}} tok/s{{else}}Infeasible{{end}}</div>
       <div class="meta-sub">
         {{if and .Plan.Estimate .Plan.Estimate.Fits}}
-          {{formatNum .Plan.Estimate.MsPerToken}} ms/tok{{if gt .Plan.Estimate.OnDemandUsdPerMillionTokens 0.0}} &middot; {{formatUSD .Plan.Estimate.OnDemandUsdPerMillionTokens}}/1M tok{{end}}
+          {{formatNum .Plan.Estimate.MsPerToken}} ms/tok{{if gt .Plan.Estimate.OnDemandUsdPerMillionTokens 0.0}} &middot; {{formatUSD .Plan.Estimate.OnDemandUsdPerMillionTokens}}/1M tok{{if .Plan.Estimate.PriceBasis}} &middot; {{.Plan.Estimate.PriceBasis}}{{end}}{{end}}
         {{else}}
           exceeds single-machine memory budget
         {{end}}
