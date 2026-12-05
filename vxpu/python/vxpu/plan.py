@@ -52,7 +52,7 @@ from pathlib import Path
 import platform
 import tempfile
 import threading
-from typing import Any, Callable, Literal, Mapping, Sequence, TypeVar
+from typing import Any, Callable, Literal, Mapping, Sequence, TypeVar, overload
 
 from google.protobuf import descriptor as _descriptor
 from google.protobuf import json_format
@@ -140,7 +140,17 @@ def env_number(name, default, kind=float, minimum=None):
     return value, src
 
 
-def env_text(name, default, env=None):
+@overload
+def env_text(name: str, default: str, env: Mapping[str, str] | None = None) -> tuple[str, str]: ...
+
+
+@overload
+def env_text(name: str, default: None, env: Mapping[str, str] | None = None) -> tuple[str | None, str]: ...
+
+
+def env_text(
+    name: str, default: str | None, env: Mapping[str, str] | None = None
+) -> tuple[str | None, str]:
     raw, src = _raw(name, env=env)
     if raw is None or raw == "":
         return default, "default"

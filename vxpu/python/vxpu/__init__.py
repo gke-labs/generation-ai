@@ -20,16 +20,19 @@ execute wherever the accelerators are.
 
 __version__ = "0.1.0"
 
-__all__ = ["AutoModelForCausalLM", "VxpuModelForCausalLM", "Client"]
+__all__ = ["AutoModelForCausalLM", "VxpuModelForCausalLM", "Client", "remote"]
 
 
 def __getattr__(name):
     # Lazy so that `import vxpu` (and the torch-free client) never pulls
-    # in torch unless the modeling facade is actually used.
+    # in torch unless the modeling facade or remote frontend is actually used.
     if name in ("AutoModelForCausalLM", "VxpuModelForCausalLM"):
         from . import modeling
         return getattr(modeling, name)
     if name == "Client":
         from .client import Client
         return Client
+    if name == "remote":
+        import importlib
+        return importlib.import_module(".remote", __name__)
     raise AttributeError(f"module 'vxpu' has no attribute {name!r}")
