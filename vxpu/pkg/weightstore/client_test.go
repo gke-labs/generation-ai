@@ -24,6 +24,7 @@ import (
 	"testing"
 
 	planpb "github.com/gke-labs/generation-ai/vxpu/pkg/api/plan/v1alpha1"
+	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
 )
 
 // fakeRegistry serves the /v2/ OCI routes for testing package and failure storage.
@@ -484,5 +485,39 @@ func TestParseArtifactRef(t *testing.T) {
 		if _, _, err := ParseArtifactRef(bad); err == nil {
 			t.Errorf("ParseArtifactRef(%q) succeeded, want error", bad)
 		}
+	}
+}
+
+func TestPutAndGetCompileRequest(t *testing.T) {
+	ts := fakeRegistry(t)
+	t.Cleanup(ts.Close)
+	c := New(ts.URL)
+	ctx := t.Context()
+
+	if !IsInternalRepository(CompileRequestRepository("Org/Model")) {
+		t.Fatalf("CompileRequestRepository must be recognized as an internal repository")
+	}
+	want := &pb.CompileRequest{
+		Model:           "Org/Model",
+		Artifact:        "vxpu-artifacts/org/model:v1",
+		MachineKind:     "gpu:nvidia-l4",
+		SoftwareVersion: "abc123",
+		Device:          "cuda:0",
+		Program:         "decode",
+		Packages:        []*planpb.Package{{Name: "submod_0", Key: "pkgkey"}},
+	}
+	ref, err := c.PutCompileRequest(ctx, "Org/Model", "vxpu-pkg-1234", want)
+	if err != nil {
+		t.Fatalf("PutCompileRequest: %v", err)
+	}
+	if ref != "vxpu-compile-requests/org/model:vxpu-pkg-1234" {
+		t.Fatalf("ref = %q, want vxpu-compile-requests/org/model:vxpu-pkg-1234", ref)
+	}
+	got, err := c.GetCompileRequest(ctx, ref)
+	if err != nil {
+		t.Fatalf("GetCompileRequest: %v", err)
+	}
+	if got.GetModel() != want.GetModel() || got.GetArtifact() != want.GetArtifact() || len(got.GetPackages()) != 1 || got.GetPackages()[0].GetKey() != "pkgkey" {
+		t.Fatalf("GetCompileRequest = %+v, want %+v", got, want)
 	}
 }

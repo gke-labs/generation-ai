@@ -59,6 +59,8 @@ type fakeModelstore struct {
 	mu sync.Mutex
 	// compiled reports whether the artifact for testCommit exists.
 	compiled bool
+	// packagesPresent reports whether vxpu-packages manifests exist in the fake store.
+	packagesPresent bool
 	// failGolden causes golden lookups to fail with 503 Service Unavailable.
 	failGolden bool
 	// manifest is the artifact's manifest.json content (defaults to testManifest).
@@ -165,6 +167,13 @@ func (f *fakeModelstore) handler(t *testing.T) http.Handler {
 			_, _ = w.Write([]byte(`{"annotations":{"vnd.gke-labs.huggingface.commit":"` + testCommit + `"}}`))
 		case strings.HasPrefix(r.URL.Path, "/v2/vxpu-artifacts/org/m/manifests/"):
 			if !compiled {
+				http.NotFound(w, r)
+			}
+		case strings.HasPrefix(r.URL.Path, "/v2/vxpu-packages/") && strings.Contains(r.URL.Path, "/manifests/"):
+			f.mu.Lock()
+			present := f.packagesPresent
+			f.mu.Unlock()
+			if !present {
 				http.NotFound(w, r)
 			}
 		case strings.HasPrefix(r.URL.Path, "/vxpu-artifacts/org/m/resolve/") && compiled:
@@ -1482,6 +1491,7 @@ func TestLoadByName_PodEmitsPlanAndStagesPackages(t *testing.T) {
 		probeOverride   string
 		softwareVersion string
 		registeredPlan  map[string]string
+		packagesPresent bool
 		stagePkgErr     error
 		wantErrCode     codes.Code
 		wantErrSubstr   string
@@ -1573,15 +1583,16 @@ func TestLoadByName_PodEmitsPlanAndStagesPackages(t *testing.T) {
 			wantErrSubstr:   "plan emit",
 		},
 		{
-			name:            "refuses_missing_package_from_agent",
+			name:            "refuses_stage_packages_failure_when_packages_present",
 			manifest:        customManifest,
 			binding:         customBinding,
 			decodeGraph:     makePT2DecodeGraph(t, customOpsNodes, "fp8_linear_1"),
 			machine:         "g2-standard-48",
 			softwareVersion: reportedVersion,
-			stagePkgErr:     status.Error(codes.FailedPrecondition, "missing packages in store"),
+			packagesPresent: true,
+			stagePkgErr:     status.Error(codes.FailedPrecondition, "agent has no work root"),
 			wantErrCode:     codes.FailedPrecondition,
-			wantErrSubstr:   "missing packages in store",
+			wantErrSubstr:   "agent has no work root",
 		},
 	}
 
@@ -1593,10 +1604,11 @@ func TestLoadByName_PodEmitsPlanAndStagesPackages(t *testing.T) {
 			}
 			executor := &loadingExecutor{acceptAnyGraph: true, probe: probe}
 			ms := &fakeModelstore{
-				compiled:    true,
-				manifest:    tc.manifest,
-				binding:     tc.binding,
-				decodeGraph: tc.decodeGraph,
+				compiled:        true,
+				packagesPresent: tc.packagesPresent,
+				manifest:        tc.manifest,
+				binding:         tc.binding,
+				decodeGraph:     tc.decodeGraph,
 			}
 			s := startCatalogPodExecutorWithStore(t, tc.manifest, executor, ms)
 			agent := &fakeAgent{

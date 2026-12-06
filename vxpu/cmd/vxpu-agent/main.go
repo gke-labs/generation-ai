@@ -31,10 +31,13 @@ import (
 	"syscall"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 	"k8s.io/klog/v2"
 
 	"github.com/gke-labs/generation-ai/vxpu/pkg/agent"
+	planpb "github.com/gke-labs/generation-ai/vxpu/pkg/api/plan/v1alpha1"
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/kernelplan"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/mtls"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/weightstore"
 )
@@ -55,6 +58,8 @@ type agentOptions struct {
 	storeURL string
 	// tlsDir is the directory containing ca.crt, tls.crt, and tls.key for mTLS, or empty for plaintext.
 	tlsDir string
+	// compileRequest is a modelstore reference (repository:tag) of a CompileRequest to execute once and exit.
+	compileRequest string
 }
 
 func main() {
@@ -67,6 +72,7 @@ func main() {
 	flag.StringVar(&opts.workRoot, "work-root", "/mnt/ssd", "root directory for process work directories and plan files")
 	flag.StringVar(&opts.storeURL, "store", "", "URL of the content-addressed store (modelstore)")
 	flag.StringVar(&opts.tlsDir, "tls-dir", "", "directory containing ca.crt, tls.crt, and tls.key for agent mTLS; empty serves plaintext")
+	flag.StringVar(&opts.compileRequest, "compile-request", "", "modelstore reference (repository:tag) of a CompileRequest to build once and exit")
 	klog.InitFlags(nil)
 	flag.Parse()
 	if err := run(ctx, opts); err != nil {
@@ -80,6 +86,10 @@ func main() {
 func run(ctx context.Context, opts agentOptions) error {
 	ctx, cancel := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer cancel()
+
+	if opts.compileRequest != "" {
+		return runCompile(ctx, opts)
+	}
 
 	log := klog.FromContext(ctx)
 	var serverOpts []grpc.ServerOption
@@ -122,4 +132,83 @@ func run(ctx context.Context, opts agentOptions) error {
 
 	log.Info("vxpu-agent serving", "address", lis.Addr().String(), "mountRoot", opts.mountRoot, "workRoot", opts.workRoot, "softwareVersion", version, "mtls", opts.tlsDir != "")
 	return s.Serve(lis)
+}
+
+func runCompile(ctx context.Context, opts agentOptions) error {
+	if opts.storeURL == "" {
+		return fmt.Errorf("--store is required with --compile-request")
+	}
+	store := weightstore.New(opts.storeURL)
+	srv := agent.NewServer(opts.mountRoot, opts.workRoot, store)
+	srv.Host = "127.0.0.1"
+	srv.SoftwareVersion = strings.TrimSpace(softwareVersion)
+	srv.Start()
+	defer srv.Stop()
+	srv.StartReaper()
+	return runCompileRequest(ctx, srv, store, opts.compileRequest)
+}
+
+func runCompileRequest(ctx context.Context, srv *agent.Server, store *weightstore.Client, ref string) error {
+	log := klog.FromContext(ctx)
+	req, err := store.GetCompileRequest(ctx, ref)
+	if err != nil {
+		return fmt.Errorf("reading compile request %s: %w", ref, err)
+	}
+	if req.GetModel() == "" || req.GetArtifact() == "" || len(req.GetPackages()) == 0 {
+		return fmt.Errorf("compile request %s requires model, artifact, and packages", ref)
+	}
+
+	var missing []*planpb.Package
+	for _, pkg := range req.GetPackages() {
+		present, checkErr := store.HasPackage(ctx, req.GetModel(), pkg.GetKey())
+		if checkErr != nil {
+			return fmt.Errorf("checking package %s for %s in modelstore: %w", pkg.GetKey(), req.GetModel(), checkErr)
+		}
+		if !present {
+			missing = append(missing, pkg)
+		}
+	}
+	if len(missing) == 0 {
+		log.Info("All requested packages already exist in modelstore", "model", req.GetModel(), "artifact", req.GetArtifact())
+		return nil
+	}
+	req.Packages = missing
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return fmt.Errorf("listening on loopback for local agent: %w", err)
+	}
+	s := grpc.NewServer()
+	pb.RegisterAgentServer(s, srv)
+	go func() {
+		if serveErr := s.Serve(lis); serveErr != nil {
+			log.Error(serveErr, "local agent gRPC server exited")
+		}
+	}()
+	defer s.Stop()
+
+	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return fmt.Errorf("dialing local agent: %w", err)
+	}
+	defer func() {
+		if closeErr := conn.Close(); closeErr != nil {
+			log.Error(closeErr, "closing local agent connection")
+		}
+	}()
+
+	compiler := kernelplan.NewCompilerClient(pb.NewAgentClient(conn), store)
+	rep, err := compiler.Compile(ctx, req.GetModel(), req)
+	if err != nil {
+		return fmt.Errorf("compiling packages for %s: %w", req.GetModel(), err)
+	}
+	if len(rep.GetFailed()) > 0 {
+		var parts []string
+		for _, f := range rep.GetFailed() {
+			parts = append(parts, fmt.Sprintf("%s (%s): %s", f.GetPackage().GetName(), f.GetPackage().GetKey(), f.GetReason()))
+		}
+		return fmt.Errorf("package compilation failed for %s: %s", req.GetModel(), strings.Join(parts, "; "))
+	}
+	log.Info("Compiled packages", "model", req.GetModel(), "artifact", req.GetArtifact(), "present", len(rep.GetPresent()))
+	return nil
 }
