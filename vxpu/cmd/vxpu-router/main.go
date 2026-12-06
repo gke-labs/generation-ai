@@ -40,9 +40,87 @@ import (
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/machines"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/mtls"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/options"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/router"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/weightstore"
 )
+
+type routerOptions struct {
+	// Port is the gRPC server port.
+	Port int `desc:"The server port"`
+	// AdminPort is the admin gRPC port for the Executor service (0 to disable).
+	AdminPort int `desc:"The admin port for Executor service (0 to disable)"`
+	// MgmtPort is the HTTP port for the read-only management UI (0 to disable).
+	MgmtPort int `desc:"HTTP port for the read-only management UI (0 to disable)"`
+	// Image is the executor container image to run.
+	Image string `desc:"The executor image to run"`
+	// Namespace is the Kubernetes namespace to use.
+	Namespace string `desc:"The Kubernetes namespace to use"`
+	// Accelerator is the GKE accelerator label for the executor pod.
+	Accelerator string `desc:"GKE accelerator label for the executor pod (e.g., nvidia-l4)"`
+	// Modelstore is the modelstore URL used to keep weights.
+	Modelstore string `desc:"modelstore URL to keep weights in (default: VXPU_MODELSTORE_URL, else http://modelstore.modelstore if it resolves, else the router caches weights itself)"`
+	// ModelstoreExternalURL is the modelstore address for external executors.
+	ModelstoreExternalURL string `desc:"modelstore's address for external executors, which cannot resolve its in-cluster Service (default: VXPU_MODELSTORE_EXTERNAL_URL; unset, they get --modelstore's URL)"`
+	// TelemetryEvery controls how often execution telemetry is recorded for models served by name.
+	TelemetryEvery int `desc:"for models served by name, record execution telemetry on every Nth request (0: none); every request's statistics are recorded"`
+	// ExternalExecutor lists host:port addresses of executors outside Kubernetes.
+	ExternalExecutor []string `desc:"comma-separated host:port of executors outside Kubernetes (GPU VMs, Macs) that models registered by name are placed on (default: VXPU_EXTERNAL_EXECUTORS)"`
+	// Agent is the host:port of a local vxpu-agent used to run without Kubernetes.
+	Agent string `desc:"host:port of a local vxpu-agent to run without Kubernetes (default: VXPU_AGENT)"`
+	// TLSDir is the directory containing coordinator mTLS credentials.
+	TLSDir string `desc:"directory containing ca.crt, tls.crt, and tls.key for coordinator mTLS when dialing agents and executors; empty dials plaintext"`
+
+	machines.HardwarePricingOptions
+}
+
+// InitDefaults sets the default router ports and telemetry cadence.
+func (o *routerOptions) InitDefaults() {
+	o.Port = 50051
+	o.MgmtPort = 8081
+	o.TelemetryEvery = 1
+}
+
+// routerEnvAliases maps option-derived VXPU_* names to the existing environment
+// variable names where the CLI flag name differs from the environment variable name.
+var routerEnvAliases = map[string]string{
+	options.DefaultEnvPrefix + "IMAGE":             "VXPU_EXECUTOR_IMAGE",
+	options.DefaultEnvPrefix + "MODELSTORE":        "VXPU_MODELSTORE_URL",
+	options.DefaultEnvPrefix + "EXTERNAL_EXECUTOR": "VXPU_EXTERNAL_EXECUTORS",
+}
+
+func routerLookupEnv(lookup func(string) (string, bool)) func(string) (string, bool) {
+	if lookup == nil {
+		lookup = os.LookupEnv
+	}
+	return func(key string) (string, bool) {
+		if value, found := lookup(key); found && strings.TrimSpace(value) != "" {
+			return value, true
+		}
+		if alias, ok := routerEnvAliases[key]; ok {
+			if value, found := lookup(alias); found && strings.TrimSpace(value) != "" {
+				return value, true
+			}
+		}
+		return "", false
+	}
+}
+
+func parseRouterOptions(flagSet *flag.FlagSet, args []string, lookupEnv func(string) (string, bool)) (routerOptions, machines.PricingOptions, error) {
+	var opts routerOptions
+	if err := options.Parse(flagSet, args, &opts, options.WithLookupEnv(routerLookupEnv(lookupEnv))); err != nil {
+		return routerOptions{}, machines.PricingOptions{}, err
+	}
+	pricingOpts, err := opts.PricingOptions()
+	if err != nil {
+		return routerOptions{}, machines.PricingOptions{}, err
+	}
+	opts.Agent = strings.TrimSpace(opts.Agent)
+	if opts.Image == "" && opts.Agent == "" {
+		return routerOptions{}, machines.PricingOptions{}, errors.New("no executor image configured; set --image or VXPU_EXECUTOR_IMAGE")
+	}
+	return opts, pricingOpts, nil
+}
 
 func main() {
 	klog.InitFlags(nil)
@@ -82,71 +160,16 @@ func resolveNamespace(flagNamespace string) string {
 }
 
 func run(ctx context.Context) error {
-	portFlag := flag.Int("port", 50051, "The server port")
-	adminPortFlag := flag.Int("admin-port", 0, "The admin port for Executor service (0 to disable)")
-	mgmtPortFlag := flag.Int("mgmt-port", 8081, "HTTP port for the read-only management UI (0 to disable)")
-	imageFlag := flag.String("image", "", "The executor image to run")
-	nsFlag := flag.String("namespace", "", "The Kubernetes namespace to use")
-	acceleratorFlag := flag.String("accelerator", "", "GKE accelerator label for the executor pod (e.g., nvidia-l4)")
-	modelstoreFlag := flag.String("modelstore", "",
-		"modelstore URL to keep weights in (default: VXPU_MODELSTORE_URL, else http://modelstore.modelstore if it resolves, else the router caches weights itself)")
-	externalModelstoreFlag := flag.String("modelstore-external-url", "",
-		"modelstore's address for external executors, which cannot resolve its in-cluster Service (default: VXPU_MODELSTORE_EXTERNAL_URL; unset, they get --modelstore's URL)")
-	telemetryEvery := flag.Int("telemetry-every", 1,
-		"for models served by name, record execution telemetry on every Nth request (0: none); every request's statistics are recorded")
-	externalFlag := flag.String("external-executor", "",
-		"comma-separated host:port of executors outside Kubernetes (GPU VMs, Macs) that models registered by name are placed on (default: VXPU_EXTERNAL_EXECUTORS)")
-	agentFlag := flag.String("agent", "",
-		"host:port of a local vxpu-agent to run without Kubernetes (default: VXPU_AGENT)")
-	tlsDirFlag := flag.String("tls-dir", "",
-		"directory containing ca.crt, tls.crt, and tls.key for coordinator mTLS when dialing agents and executors; empty dials plaintext")
-	hardwareLifetimeYearsFlag := flag.Float64("hardware-lifetime-years", 0,
-		"default amortization lifetime in years for owned or leased hardware (default: VXPU_HARDWARE_LIFETIME_YEARS, else 3)")
-	electricityUSDPerKWhFlag := flag.Float64("electricity-usd-per-kwh", 0,
-		"default electricity price in USD per kWh for owned or leased hardware (default: VXPU_ELECTRICITY_USD_PER_KWH, else 0.20)")
-	flag.Parse()
-
-	var lifetimeSet, electricitySet bool
-	flag.Visit(func(f *flag.Flag) {
-		switch f.Name {
-		case "hardware-lifetime-years":
-			lifetimeSet = true
-		case "electricity-usd-per-kwh":
-			electricitySet = true
-		}
-	})
-	pricingOpts, err := machines.ResolvePricingOptions(os.Getenv, lifetimeSet, *hardwareLifetimeYearsFlag, electricitySet, *electricityUSDPerKWhFlag)
+	opts, pricingOpts, err := parseRouterOptions(flag.CommandLine, os.Args[1:], os.LookupEnv)
 	if err != nil {
 		return err
 	}
 
 	log := klog.FromContext(ctx)
 
-	localAgent := strings.TrimSpace(*agentFlag)
-	if localAgent == "" {
-		localAgent = strings.TrimSpace(os.Getenv("VXPU_AGENT"))
-	}
-
-	imageName := *imageFlag
-	if imageName == "" {
-		imageName = os.Getenv("VXPU_EXECUTOR_IMAGE")
-	}
-	if imageName == "" && localAgent == "" {
-		return errors.New("no executor image configured; set --image or VXPU_EXECUTOR_IMAGE")
-	}
-
-	accelerator := *acceleratorFlag
-	if accelerator == "" {
-		accelerator = os.Getenv("VXPU_ACCELERATOR")
-	}
-	modelstoreURL := *modelstoreFlag
-	if modelstoreURL == "" {
-		modelstoreURL = os.Getenv("VXPU_MODELSTORE_URL")
-	}
-
 	var clientset kubernetes.Interface
-	namespace := *nsFlag
-	if localAgent == "" {
+	namespace := opts.Namespace
+	if opts.Agent == "" {
 		config, err := loadKubernetesConfig()
 		if err != nil {
 			return fmt.Errorf("failed to load kubeconfig: %w", err)
@@ -159,15 +182,15 @@ func run(ctx context.Context) error {
 	}
 
 	var agentCreds credentials.TransportCredentials
-	if *tlsDirFlag != "" {
+	if opts.TLSDir != "" {
 		var err error
-		agentCreds, err = mtls.LoadCoordinatorClientCredentials(ctx, *tlsDirFlag)
+		agentCreds, err = mtls.LoadCoordinatorClientCredentials(ctx, opts.TLSDir)
 		if err != nil {
 			return fmt.Errorf("loading coordinator mTLS credentials: %w", err)
 		}
 	}
 
-	lis, err := net.Listen("tcp", fmt.Sprintf(":%d", *portFlag))
+	lis, err := net.Listen("tcp", fmt.Sprintf(":%d", opts.Port))
 	if err != nil {
 		return fmt.Errorf("failed to listen: %w", err)
 	}
@@ -186,41 +209,27 @@ func run(ctx context.Context) error {
 		}),
 	)
 
-	srv := router.NewServer(clientset, namespace, imageName, accelerator)
+	srv := router.NewServer(clientset, namespace, opts.Image, opts.Accelerator)
 	srv.UsePricingOptions(pricingOpts)
-	if localAgent != "" {
-		srv.UseLocalAgent(localAgent)
+	if opts.Agent != "" {
+		srv.UseLocalAgent(opts.Agent)
 	}
 	srv.UseAgentCredentials(agentCreds)
-	srv.UseWeightStore(weightstore.Discover(ctx, modelstoreURL))
-	external := *externalFlag
-	if external == "" {
-		external = os.Getenv("VXPU_EXTERNAL_EXECUTORS")
-	}
-	var externalAddrs []string
-	for _, addr := range strings.Split(external, ",") {
-		if addr = strings.TrimSpace(addr); addr != "" {
-			externalAddrs = append(externalAddrs, addr)
-		}
-	}
-	srv.UseExternalExecutors(ctx, externalAddrs)
-	externalMS := *externalModelstoreFlag
-	if externalMS == "" {
-		externalMS = os.Getenv("VXPU_MODELSTORE_EXTERNAL_URL")
-	}
-	srv.UseExternalModelstoreURL(externalMS)
-	if imageName != "" && !router.PinnedByDigest(imageName) {
+	srv.UseWeightStore(weightstore.Discover(ctx, opts.Modelstore))
+	srv.UseExternalExecutors(ctx, opts.ExternalExecutor)
+	srv.UseExternalModelstoreURL(opts.ModelstoreExternalURL)
+	if opts.Image != "" && !router.PinnedByDigest(opts.Image) {
 		log.Info("The executor image is not pinned by digest: compiled artifacts are keyed by its tag, so a rebuilt "+
-			"tag reuses artifacts the previous build compiled", "image", imageName)
+			"tag reuses artifacts the previous build compiled", "image", opts.Image)
 	}
-	srv.UseStats(*telemetryEvery)
+	srv.UseStats(opts.TelemetryEvery)
 	pb.RegisterEngineServer(s, srv)
 	pb.RegisterTensorWorkerServer(s, srv)
 
-	if *adminPortFlag != 0 {
-		adminLis, err := net.Listen("tcp", fmt.Sprintf(":%d", *adminPortFlag))
+	if opts.AdminPort != 0 {
+		adminLis, err := net.Listen("tcp", fmt.Sprintf(":%d", opts.AdminPort))
 		if err != nil {
-			return fmt.Errorf("failed to listen on admin port %d: %w", *adminPortFlag, err)
+			return fmt.Errorf("failed to listen on admin port %d: %w", opts.AdminPort, err)
 		}
 		adminServer := grpc.NewServer(
 			grpc.MaxRecvMsgSize(maxMsgSize),
@@ -232,7 +241,7 @@ func run(ctx context.Context) error {
 		)
 		pb.RegisterExecutorServer(adminServer, srv)
 		go func() {
-			log.Info("Starting vxpu-router admin gRPC server", "port", *adminPortFlag)
+			log.Info("Starting vxpu-router admin gRPC server", "port", opts.AdminPort)
 			if err := adminServer.Serve(adminLis); err != nil {
 				log.Error(err, "admin server failed")
 			}
@@ -240,18 +249,17 @@ func run(ctx context.Context) error {
 	}
 
 	var mgmtServer *http.Server
-	if *mgmtPortFlag != 0 {
-		mgmtLis, err := net.Listen("tcp", fmt.Sprintf(":%d", *mgmtPortFlag))
+	if opts.MgmtPort != 0 {
+		mgmtLis, err := net.Listen("tcp", fmt.Sprintf(":%d", opts.MgmtPort))
 		if err != nil {
-			log.Error(err, "failed to listen on management port", "port", *mgmtPortFlag)
-			os.Exit(1)
+			return fmt.Errorf("failed to listen on management port %d: %w", opts.MgmtPort, err)
 		}
 		mgmtServer = &http.Server{
 			Handler:           srv.ManagementHandler(),
 			ReadHeaderTimeout: 10 * time.Second,
 		}
 		go func() {
-			log.Info("Starting vxpu-router management HTTP server", "port", *mgmtPortFlag)
+			log.Info("Starting vxpu-router management HTTP server", "port", opts.MgmtPort)
 			if err := mgmtServer.Serve(mgmtLis); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				log.Error(err, "management HTTP server failed")
 			}
@@ -280,8 +288,8 @@ func run(ctx context.Context) error {
 		s.Stop()
 	}()
 
-	log.Info("Starting vxpu-router gRPC server", "port", *portFlag, "namespace", namespace, "image", imageName,
-		"accelerator", accelerator, "localAgent", localAgent, "externalExecutors", externalAddrs, "agentMTLS", agentCreds != nil)
+	log.Info("Starting vxpu-router gRPC server", "port", opts.Port, "namespace", namespace, "image", opts.Image,
+		"accelerator", opts.Accelerator, "localAgent", opts.Agent, "externalExecutors", opts.ExternalExecutor, "agentMTLS", agentCreds != nil)
 	if err := s.Serve(lis); err != nil {
 		return fmt.Errorf("failed to serve: %w", err)
 	}
