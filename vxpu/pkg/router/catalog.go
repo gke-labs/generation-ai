@@ -56,10 +56,18 @@ import (
 // catalog lives in modelstore, not in the router. NewSession with a model
 // name resolves the tag, fetches the artifact from modelstore and loads
 // it (on an external executor when the router has one, else on an
-// executor pod), once; later sessions reuse it.
+// executor pod), once; later sessions reuse it. When weights exist in
+// modelstore without a compiled artifact for the current executor image,
+// loadByName reads or creates the deterministic compile Job in Kubernetes
+// and returns a retryable loading status until the artifact appears or
+// the Job fails.
 
 // compileMaxCacheLen is the KV cache length artifacts are compiled for.
 const compileMaxCacheLen = 1024
+
+// defaultCompileFailureTTL is the duration for which loadByName reports a
+// failed compile Job before replacing it.
+const defaultCompileFailureTTL = time.Minute
 
 var tagUnsafe = regexp.MustCompile(`[^A-Za-z0-9._-]`)
 
@@ -555,23 +563,43 @@ func mergeModelInstancePhase(cur, next pb.InstancePhase) pb.InstancePhase {
 	return cur
 }
 
-// runCompileJob runs vxpu.compile for model@commit in a Kubernetes Job
-// (the executor image, on whatever CPU node fits) and waits for it. The
-// Job's name is derived from the artifact, so a second router call (or a
-// restarted router) attaches to a Job already running.
-func (s *Server) runCompileJob(ctx context.Context, model, commit, repo, tag string) error {
+func (s *Server) checkCanCompile() error {
 	if s.clientset == nil {
 		return status.Error(codes.FailedPrecondition, "compiling models requires a Kubernetes cluster; router is running in local agent mode")
 	}
 	if s.imageName == "" {
 		return status.Error(codes.FailedPrecondition, "compiling models requires an executor image (--image or VXPU_EXECUTOR_IMAGE)")
 	}
-	log := klog.FromContext(ctx)
+	return nil
+}
+
+func (s *Server) compileFailureBackoff() time.Duration {
+	if s.compileFailureTTL > 0 {
+		return s.compileFailureTTL
+	}
+	return defaultCompileFailureTTL
+}
+
+func compilingStatus(model, revision, imageName string) error {
+	return status.Errorf(codes.FailedPrecondition, "model %s@%s is still loading (compiling artifact for executor image %s)", model, revision, imageName)
+}
+
+// compileJob builds the Kubernetes Job that runs vxpu.compile for model@commit.
+func (s *Server) compileJob(model, commit, repo, tag string) *batchv1.Job {
 	name := compileJobName(repo, tag)
 	backoff, deadline, ttl := int32(1), int64(3600), int32(86400)
-	job := &batchv1.Job{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: s.namespace, Labels: map[string]string{"app": "vxpu-compile"},
-			Annotations: map[string]string{"vxpu.gke-labs.dev/model": model, "vxpu.gke-labs.dev/artifact": repo + ":" + tag}},
+	return &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: s.namespace,
+			Labels:    map[string]string{"app": "vxpu-compile"},
+			Annotations: map[string]string{
+				"vxpu.gke-labs.dev/model":    model,
+				"vxpu.gke-labs.dev/commit":   commit,
+				"vxpu.gke-labs.dev/artifact": repo + ":" + tag,
+				"vxpu.gke-labs.dev/image":    s.imageName,
+			},
+		},
 		Spec: batchv1.JobSpec{
 			BackoffLimit:            &backoff,
 			ActiveDeadlineSeconds:   &deadline,
@@ -592,6 +620,109 @@ func (s *Server) runCompileJob(ctx context.Context, model, commit, repo, tag str
 			},
 		},
 	}
+}
+
+// jobFailedCondition returns the JobFailed condition when the Job has failed.
+func jobFailedCondition(job *batchv1.Job) (batchv1.JobCondition, bool) {
+	for _, cond := range job.Status.Conditions {
+		if cond.Type == batchv1.JobFailed && cond.Status == corev1.ConditionTrue {
+			return cond, true
+		}
+	}
+	return batchv1.JobCondition{}, false
+}
+
+// jobFailedAt returns when a failed compile Job reached its failed condition,
+// falling back to LastProbeTime and then CreationTimestamp if unset.
+func jobFailedAt(job *batchv1.Job, cond batchv1.JobCondition) time.Time {
+	if !cond.LastTransitionTime.IsZero() {
+		return cond.LastTransitionTime.Time
+	}
+	if !cond.LastProbeTime.IsZero() {
+		return cond.LastProbeTime.Time
+	}
+	return job.CreationTimestamp.Time
+}
+
+// replaceCompileJob deletes a finished compile Job and creates a fresh one
+// without sleeping in the request handler. If deletion is still completing,
+// AlreadyExists returns compilingStatus so the next client poll creates it.
+func (s *Server) replaceCompileJob(ctx context.Context, model, revision, commit, repo, tag string) error {
+	name := compileJobName(repo, tag)
+	jobs := s.clientset.BatchV1().Jobs(s.namespace)
+	background := metav1.DeletePropagationBackground
+	if err := jobs.Delete(ctx, name, metav1.DeleteOptions{PropagationPolicy: &background}); err != nil && !errors.IsNotFound(err) {
+		return status.Errorf(codes.Internal, "deleting finished compile job %s: %v", name, err)
+	}
+	if _, err := jobs.Create(ctx, s.compileJob(model, commit, repo, tag), metav1.CreateOptions{}); err != nil && !errors.IsAlreadyExists(err) {
+		return status.Errorf(codes.Internal, "creating compile job %s: %v", name, err)
+	}
+	return compilingStatus(model, revision, s.imageName)
+}
+
+// ensureAutoCompile observes or creates the deterministic Kubernetes compile
+// Job for a model whose weights exist in modelstore without an artifact for
+// the current executor image. It reads Kubernetes state fresh on each call
+// without spawning background goroutines or sleeping.
+func (s *Server) ensureAutoCompile(ctx context.Context, model, revision, commit, repo, tag string) error {
+	if err := s.checkCanCompile(); err != nil {
+		return err
+	}
+	log := klog.FromContext(ctx)
+	name := compileJobName(repo, tag)
+	jobs := s.clientset.BatchV1().Jobs(s.namespace)
+
+	current, err := jobs.Get(ctx, name, metav1.GetOptions{})
+	if errors.IsNotFound(err) {
+		_, createErr := jobs.Create(ctx, s.compileJob(model, commit, repo, tag), metav1.CreateOptions{})
+		if createErr == nil {
+			log.Info("Auto-triggered compile job for model without artifact for current executor image",
+				"model", model, "revision", revision, "commit", commit, "job", name, "artifact", repo+":"+tag, "image", s.imageName)
+			return compilingStatus(model, revision, s.imageName)
+		}
+		if errors.IsAlreadyExists(createErr) {
+			return compilingStatus(model, revision, s.imageName)
+		}
+		return status.Errorf(codes.Internal, "creating compile job %s: %v", name, createErr)
+	}
+	if err != nil {
+		return status.Errorf(codes.Internal, "reading compile job %s: %v", name, err)
+	}
+	if current.DeletionTimestamp != nil {
+		return compilingStatus(model, revision, s.imageName)
+	}
+	if !jobFinished(current) {
+		if why, stuck := s.compileUnschedulableFor(ctx, name); stuck {
+			return status.Errorf(codes.ResourceExhausted, "compiling %s: job %s's pod cannot be scheduled: %s", model, name, why)
+		}
+		return compilingStatus(model, revision, s.imageName)
+	}
+	if cond, failed := jobFailedCondition(current); failed {
+		failedAt := jobFailedAt(current, cond)
+		if !failedAt.IsZero() && time.Since(failedAt) < s.compileFailureBackoff() {
+			return status.Errorf(codes.Internal, "compiling %s failed (job %s: %s): %s", model, name, cond.Reason, s.compileLogTail(ctx, name, 20))
+		}
+		log.Info("Replacing expired failed compile job", "model", model, "commit", commit, "job", name, "artifact", repo+":"+tag)
+		return s.replaceCompileJob(ctx, model, revision, commit, repo, tag)
+	}
+	log.Info("Replacing stale completed compile job whose artifact is missing", "model", model, "commit", commit, "job", name, "artifact", repo+":"+tag)
+	return s.replaceCompileJob(ctx, model, revision, commit, repo, tag)
+}
+
+// runCompileJob runs vxpu.compile for model@commit in a Kubernetes Job
+// (the executor image, on whatever CPU node fits) and waits for it. The
+// Job's name is derived from the artifact, so a second router call (or a
+// restarted router) attaches to a Job already running.
+func (s *Server) runCompileJob(ctx context.Context, model, commit, repo, tag string) error {
+	if err := s.checkCanCompile(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return status.FromContextError(err).Err()
+	}
+	log := klog.FromContext(ctx)
+	job := s.compileJob(model, commit, repo, tag)
+	name := job.Name
 	if err := s.createCompileJob(ctx, job); err != nil {
 		return err
 	}
@@ -756,13 +887,16 @@ func goldenKey(gf *planpb.GoldenFile) (string, error) {
 
 // fetchCatalogArtifact checks that repo:tag is compiled and reads its artifact
 // files (including optional verify.pt2) into a LoadModelRequest carrying hints.
-func (s *Server) fetchCatalogArtifact(ctx context.Context, model, revision, repo, tag string, hints map[string]string) (*pb.LoadModelRequest, error) {
+// When the artifact is missing for the current executor image, it observes or
+// creates the deterministic compile Job in Kubernetes and returns a retryable
+// loading status or the Job's failure.
+func (s *Server) fetchCatalogArtifact(ctx context.Context, model, revision, commit, repo, tag string, hints map[string]string) (*pb.LoadModelRequest, error) {
 	exists, err := s.weightStore.ManifestExists(ctx, repo, tag)
 	if err != nil {
 		return nil, status.Errorf(codes.Unavailable, "%v", err)
 	}
 	if !exists {
-		return nil, status.Errorf(codes.FailedPrecondition, "model %s@%s is not compiled for executor image %s: call RegisterModel", model, revision, s.imageName)
+		return nil, s.ensureAutoCompile(ctx, model, revision, commit, repo, tag)
 	}
 	files := map[string][]byte{}
 	for _, f := range []string{"manifest.json", "binding.json", "prefill.pt2", "decode.pt2"} {
@@ -830,7 +964,7 @@ func (s *Server) loadByName(ctx context.Context, model, revision string) (string
 			}
 		}
 		if req == nil {
-			req, err = s.fetchCatalogArtifact(ctx, model, revision, repo, tag, hints)
+			req, err = s.fetchCatalogArtifact(ctx, model, revision, commit, repo, tag, hints)
 			if err != nil {
 				return "", err
 			}
@@ -877,7 +1011,7 @@ func (s *Server) loadByName(ctx context.Context, model, revision string) (string
 			return "", false, status.Errorf(codes.Unavailable, "reading the plan of %s: %v", model, err)
 		}
 		s.setHints(model, hints, false)
-		req, err := s.fetchCatalogArtifact(ctx, model, revision, repo, tag, nil)
+		req, err := s.fetchCatalogArtifact(ctx, model, revision, commit, repo, tag, nil)
 		if err != nil {
 			return "", status.Code(err) == codes.FailedPrecondition, err
 		}

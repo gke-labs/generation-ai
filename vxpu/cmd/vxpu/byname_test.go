@@ -52,6 +52,7 @@ func (r *scriptedRouter) Chat(context.Context, *pb.ChatRequest, ...grpc.CallOpti
 func TestAskByName_RetriesOnlyWhileLoading(t *testing.T) {
 	loadPoll = time.Millisecond
 	transient := []error{
+		status.Error(codes.FailedPrecondition, "model org/M@main is still loading (compiling artifact for executor image registry/vxpu-executor:v42)"),
 		status.Error(codes.FailedPrecondition, "model still loading"),
 		status.Error(codes.FailedPrecondition, "org/M is being reloaded (the executor no longer holds it)"),
 		status.Error(codes.Unavailable, "org/M failed to load on its executor; the next request loads it again: boom"),
@@ -66,7 +67,10 @@ func TestAskByName_RetriesOnlyWhileLoading(t *testing.T) {
 	for _, final := range []error{
 		status.Error(codes.FailedPrecondition, "models by name need modelstore"),
 		status.Error(codes.FailedPrecondition, "model org/M@main is not registered: call RegisterModel"),
+		status.Error(codes.FailedPrecondition, "compiling models requires a Kubernetes cluster; router is running in local agent mode"),
 		status.Error(codes.FailedPrecondition, "no executor for this model; call LoadModel"),
+		status.Error(codes.ResourceExhausted, "compiling org/M: job vxpu-compile-0123456789's pod cannot be scheduled: 0/1 nodes are available"),
+		status.Error(codes.Internal, "compiling org/M failed (job vxpu-compile-0123456789: BackoffLimitExceeded): OOMKilled"),
 		status.Error(codes.Internal, "boom"),
 	} {
 		r := &scriptedRouter{errs: []error{final, final}}

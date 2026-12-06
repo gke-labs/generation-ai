@@ -304,9 +304,10 @@ func envRouterSettings() routerSettings {
 var loadPoll = 15 * time.Second
 
 // stillLoading reports whether NewSession's error is a state that passes
-// on its own: the model loading on its executor, being reloaded after an
-// eviction, or loading again after a failed load. Every other error (not
-// registered, not compiled, no modelstore, ...) is final.
+// on its own: the model compiling an artifact for the current executor image,
+// loading on its executor, being reloaded after an eviction, or loading again
+// after a failed load. Every other error (not registered, compile failure, no
+// modelstore, ...) is final.
 func stillLoading(err error) bool {
 	msg := status.Convert(err).Message()
 	switch status.Code(err) {
