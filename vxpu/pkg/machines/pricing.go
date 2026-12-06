@@ -20,6 +20,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
+
+	"github.com/gke-labs/generation-ai/vxpu/pkg/options"
 )
 
 const (
@@ -45,13 +47,58 @@ type PricingOptions struct {
 	ElectricityUSDPerKWh float64
 }
 
+// InitDefaults populates the built-in owned-hardware pricing assumptions.
+func (o *PricingOptions) InitDefaults() {
+	o.LifetimeYears = DefaultLifetimeYears
+	o.ElectricityUSDPerKWh = DefaultElectricityUSDPerKWh
+}
+
+// Validate reports an error if either pricing assumption is not a positive finite number.
+func (o PricingOptions) Validate() error {
+	if err := validatePositiveFloat("lifetime years", o.LifetimeYears); err != nil {
+		return err
+	}
+	if err := validatePositiveFloat("electricity USD/kWh", o.ElectricityUSDPerKWh); err != nil {
+		return err
+	}
+	return nil
+}
+
+// HardwarePricingOptions holds CLI flag and VXPU_* environment configuration
+// for owned or leased hardware pricing defaults. Embed it in binary option
+// structs bound through vxpu/pkg/options.
+type HardwarePricingOptions struct {
+	// HardwareLifetimeYears is the default amortization lifetime in years for owned or leased hardware.
+	HardwareLifetimeYears float64 `desc:"default amortization lifetime in years for owned or leased hardware (default: VXPU_HARDWARE_LIFETIME_YEARS, else 3)"`
+	// ElectricityUSDPerKWH is the default electricity price in USD per kWh for owned or leased hardware.
+	ElectricityUSDPerKWH float64 `desc:"default electricity price in USD per kWh for owned or leased hardware (default: VXPU_ELECTRICITY_USD_PER_KWH, else 0.20)"`
+}
+
+// InitDefaults populates the built-in owned-hardware pricing defaults.
+func (o *HardwarePricingOptions) InitDefaults() {
+	o.HardwareLifetimeYears = DefaultLifetimeYears
+	o.ElectricityUSDPerKWH = DefaultElectricityUSDPerKWh
+}
+
+// PricingOptions validates and converts the resolved CLI and environment
+// settings into a PricingOptions value.
+func (o HardwarePricingOptions) PricingOptions() (PricingOptions, error) {
+	opts := PricingOptions{
+		LifetimeYears:        o.HardwareLifetimeYears,
+		ElectricityUSDPerKWh: o.ElectricityUSDPerKWH,
+	}
+	if err := opts.Validate(); err != nil {
+		return PricingOptions{}, err
+	}
+	return opts, nil
+}
+
 // DefaultPricingOptions returns the default owned-hardware pricing options
 // (3-year amortization and $0.20/kWh electricity).
 func DefaultPricingOptions() PricingOptions {
-	return PricingOptions{
-		LifetimeYears:        DefaultLifetimeYears,
-		ElectricityUSDPerKWh: DefaultElectricityUSDPerKWh,
-	}
+	var opts PricingOptions
+	opts.InitDefaults()
+	return opts
 }
 
 // PricingOptionsFromEnv reads owned-hardware pricing defaults from
@@ -76,39 +123,33 @@ func ResolvePricingOptions(
 	electricitySet bool,
 	electricityUSDPerKWh float64,
 ) (PricingOptions, error) {
-	opts := DefaultPricingOptions()
-
+	var raw HardwarePricingOptions
+	var resolveOpts []options.ResolveOption
+	if getenv == nil {
+		resolveOpts = append(resolveOpts, options.WithoutEnv())
+	} else {
+		resolveOpts = append(resolveOpts, options.WithLookupEnv(func(key string) (string, bool) {
+			if (key == EnvHardwareLifetimeYears && lifetimeSet) ||
+				(key == EnvElectricityUSDPerKWh && electricitySet) {
+				return "", false
+			}
+			val := strings.TrimSpace(getenv(key))
+			if val == "" {
+				return "", false
+			}
+			return val, true
+		}))
+	}
+	if err := options.Resolve(&raw, resolveOpts...); err != nil {
+		return PricingOptions{}, err
+	}
 	if lifetimeSet {
-		if err := validatePositiveFloat("lifetime years", lifetimeYears); err != nil {
-			return PricingOptions{}, err
-		}
-		opts.LifetimeYears = lifetimeYears
-	} else if getenv != nil {
-		if raw := strings.TrimSpace(getenv(EnvHardwareLifetimeYears)); raw != "" {
-			v, err := strconv.ParseFloat(raw, 64)
-			if err != nil || validatePositiveFloat(EnvHardwareLifetimeYears, v) != nil {
-				return PricingOptions{}, fmt.Errorf("%s=%q: must be a positive number of years", EnvHardwareLifetimeYears, raw)
-			}
-			opts.LifetimeYears = v
-		}
+		raw.HardwareLifetimeYears = lifetimeYears
 	}
-
 	if electricitySet {
-		if err := validatePositiveFloat("electricity USD/kWh", electricityUSDPerKWh); err != nil {
-			return PricingOptions{}, err
-		}
-		opts.ElectricityUSDPerKWh = electricityUSDPerKWh
-	} else if getenv != nil {
-		if raw := strings.TrimSpace(getenv(EnvElectricityUSDPerKWh)); raw != "" {
-			v, err := strconv.ParseFloat(raw, 64)
-			if err != nil || validatePositiveFloat(EnvElectricityUSDPerKWh, v) != nil {
-				return PricingOptions{}, fmt.Errorf("%s=%q: must be a positive USD/kWh rate", EnvElectricityUSDPerKWh, raw)
-			}
-			opts.ElectricityUSDPerKWh = v
-		}
+		raw.ElectricityUSDPerKWH = electricityUSDPerKWh
 	}
-
-	return opts, nil
+	return raw.PricingOptions()
 }
 
 func isPositiveFinite(v float64) bool {
