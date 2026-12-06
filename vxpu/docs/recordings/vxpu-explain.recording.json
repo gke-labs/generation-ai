@@ -1,0 +1,14 @@
+{
+  "title": "vxpu explain",
+  "command": "vxpu explain --artifact ./qwen3-30b-a3b --machines g2-standard-8,g2-standard-48,c3d-standard-60",
+  "cols": 100,
+  "rows": 24,
+  "duration_ms": "59",
+  "events": [
+    {
+      "offset_ms": "53",
+      "stream": "TERMINAL_STREAM_STDOUT",
+      "text": "RANK  MS/TOKEN  KIND         LAYOUT                             RUNNABLE\n1     16.7      one-machine  g2-standard-8#1 runs everything    yes\n2     16.7      one-machine  g2-standard-48#2 runs everything   yes\n3     511.5     one-machine  c3d-standard-60#3 runs everything  yes\n\n1. g2-standard-8#1 runs everything: 16.7 ms/token\n   parts (ms): crossings 0.0 dense 16.7\n   dense: 3.4 GB a step at 203 GB/s on NVIDIA L4\n\n2. g2-standard-48#2 runs everything: 16.7 ms/token\n   parts (ms): crossings 0.0 dense 16.7\n   dense: 3.4 GB a step at 203 GB/s on NVIDIA L4\n\n3. c3d-standard-60#3 runs everything: 511.5 ms/token\n   parts (ms): crossings 0.0 dense 511.3 segments 0.2\n   dense: 3.4 GB a step on the CPU at 6.7 GB/s (measured on c3d-standard-60)\n"
+    }
+  ]
+}
