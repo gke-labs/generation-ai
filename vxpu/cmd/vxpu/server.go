@@ -273,11 +273,11 @@ func parseTCPPort(s string) (int, error) {
 	return int(p), nil
 }
 
-// connectRouter dials vxpu-router using --router or VXPU_SERVER when set.
+// connectRouterConn dials vxpu-router using --router or VXPU_SERVER when set.
 // When neither is set, it ensures the router pod exists (creating it with
 // settings if needed) and port-forwards to it.
 // The returned done callback closes the gRPC connection and stops any active port-forward.
-func connectRouter(ctx context.Context, routerFlag, pod string, settings routerSettings) (pb.EngineClient, func(), error) {
+func connectRouterConn(ctx context.Context, routerFlag, pod string, settings routerSettings) (*grpc.ClientConn, func(), error) {
 	log := klog.FromContext(ctx)
 	var addr string
 	stop := func() {}
@@ -319,12 +319,24 @@ func connectRouter(ctx context.Context, routerFlag, pod string, settings routerS
 		stop()
 		return nil, nil, fmt.Errorf("dialing %s: %w", addr, err)
 	}
-	return pb.NewEngineClient(conn), func() {
+	return conn, func() {
 		if err := conn.Close(); err != nil {
 			log.Error(err, "closing router connection", "address", addr)
 		}
 		stop()
 	}, nil
+}
+
+// connectRouter dials vxpu-router using --router or VXPU_SERVER when set.
+// When neither is set, it ensures the router pod exists (creating it with
+// settings if needed) and port-forwards to it.
+// The returned done callback closes the gRPC connection and stops any active port-forward.
+func connectRouter(ctx context.Context, routerFlag, pod string, settings routerSettings) (pb.EngineClient, func(), error) {
+	conn, done, err := connectRouterConn(ctx, routerFlag, pod, settings)
+	if err != nil {
+		return nil, nil, err
+	}
+	return pb.NewEngineClient(conn), done, nil
 }
 
 // connectK8sTarget resolves an existing Kubernetes Service or Pod target and

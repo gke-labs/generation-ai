@@ -153,6 +153,7 @@ func cmdAsk(ctx context.Context, args []string) error {
 	modelstore := flags.String("modelstore", os.Getenv("VXPU_MODELSTORE_URL"), "modelstore URL for weights")
 	externalExecutors := flags.String("external-executor", os.Getenv("VXPU_EXTERNAL_EXECUTORS"), "comma-separated executor addresses outside Kubernetes")
 	routerAddr := flags.String("router", "", routerFlagUsage)
+	adminRouterAddr := flags.String("admin-router", "", "vxpu-router admin gRPC address exposing vxpu.Executor (required when --profile-decode-steps > 0)")
 	model := flags.String("model", "", "an imported model (REPO[@REVISION], see `vxpu import` and `vxpu models`) instead of --artifact")
 	planPath := flags.String("plan", "", "physical execution plan file emitted by `vxpu plan emit`")
 	draftArtifact := flags.String("draft-artifact", "", "separate draft-model artifact directory for speculative decoding")
@@ -161,6 +162,7 @@ func cmdAsk(ctx context.Context, args []string) error {
 	goalStr := flags.String("goal", "", "plan goal when --plan is unset (pass-through or speed)")
 	promptIDsStr := flags.String("prompt-ids", "", "comma-separated token IDs for deterministic greedy Generate instead of Chat")
 	warmup := flags.Int("warmup", 0, "untimed warm-up tokens executed on a separate session before the measured turn")
+	profileDecodeSteps := flags.Int("profile-decode-steps", 0, "optional post-run GPU kernel profile window (decode steps) for EXPLAIN ANALYZE; requires --prompt-ids and --admin-router; 0 disables profiling")
 	asJSON := flags.Bool("json", false, "emit structured JSON stats instead of prose")
 	maxNewTokens := flags.Int("max-new-tokens", 96, "tokens per reply")
 	timeout := flags.Duration("timeout", 20*time.Minute, "end-to-end timeout (cold loads rehydrate all weights)")
@@ -175,11 +177,20 @@ func cmdAsk(ctx context.Context, args []string) error {
 	if prompt == "" && len(promptIDs) == 0 {
 		return errors.New("usage: vxpu ask [flags] PROMPT (or --prompt-ids ID,ID,...)")
 	}
-	if *model != "" && (*planPath != "" || *goalStr != "" || *draftArtifact != "" || *runRecordPath != "" || *specDepth != -1) {
-		return errors.New("--model cannot be combined with --plan, --goal, --draft-artifact, --run-record, or --speculation-depth")
+	if *model != "" && (*planPath != "" || *goalStr != "" || *draftArtifact != "" || *runRecordPath != "" || *specDepth != -1 || *profileDecodeSteps > 0 || strings.TrimSpace(*adminRouterAddr) != "") {
+		return errors.New("--model cannot be combined with --plan, --goal, --draft-artifact, --run-record, --speculation-depth, --profile-decode-steps, or --admin-router")
 	}
 	if *planPath != "" && (*draftArtifact != "" || *runRecordPath != "" || *specDepth != -1) {
 		return errors.New("--plan cannot be combined with --draft-artifact, --run-record, or --speculation-depth")
+	}
+	if *profileDecodeSteps < 0 {
+		return fmt.Errorf("--profile-decode-steps must be non-negative, got %d", *profileDecodeSteps)
+	}
+	if *profileDecodeSteps > 0 && len(promptIDs) == 0 {
+		return errors.New("--profile-decode-steps requires --prompt-ids")
+	}
+	if *profileDecodeSteps > 0 && strings.TrimSpace(*adminRouterAddr) == "" {
+		return errors.New("--profile-decode-steps requires --admin-router")
 	}
 	if err := validateSpeculationDepth(*specDepth); err != nil {
 		return err
@@ -231,7 +242,56 @@ func cmdAsk(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	return writeAskResult(os.Stdout, prompt, res, time.Since(started), *asJSON)
+	elapsed := time.Since(started)
+	if *profileDecodeSteps > 0 {
+		adminConn, stopAdmin, err := connectRouterConn(ctx, *adminRouterAddr, "", routerSettings{})
+		if err != nil {
+			return fmt.Errorf("connecting to --admin-router %s: %w", *adminRouterAddr, err)
+		}
+		defer stopAdmin()
+		if err := runAskProfileTurn(ctx, client, pb.NewExecutorClient(adminConn), promptIDs, int32(*profileDecodeSteps)); err != nil {
+			return fmt.Errorf("decode profile turn: %w", err)
+		}
+	}
+	return writeAskResult(os.Stdout, prompt, res, elapsed, *asJSON)
+}
+
+// runAskProfileTurn runs a short post-warmup decode trace window on the already-loaded
+// engine so the router caches raw GPU kernel timings for EXPLAIN ANALYZE without
+// adding profiler overhead to the timed generation turn.
+func runAskProfileTurn(ctx context.Context, engine pb.EngineClient, exec pb.ExecutorClient, promptIDs []int32, profileSteps int32) error {
+	sess, err := engine.NewSession(ctx, &pb.NewSessionRequest{})
+	if err != nil {
+		return fmt.Errorf("NewSession: %w", err)
+	}
+	// Run 2 unprofiled warm decode steps plus the requested profiled decode steps,
+	// plus 1 for the prefill-emitted first token.
+	maxNew := profileSteps + 3
+	stream, err := exec.Execute(ctx, &pb.ExecuteRequest{
+		Request: &pb.GenerateRequest{
+			SessionId:    sess.SessionId,
+			InputIds:     promptIDs,
+			MaxNewTokens: proto.Int32(maxNew),
+			DoSample:     proto.Bool(false),
+			IgnoreEos:    proto.Bool(true),
+		},
+		ProfileDecodeSteps: profileSteps,
+	})
+	if err != nil {
+		return fmt.Errorf("Execute: %w", err)
+	}
+	for {
+		resp, err := stream.Recv()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("Execute recv: %w", err)
+		}
+		if resp.GetResponse().GetDone() {
+			return nil
+		}
+	}
 }
 
 func parseAskPromptIDs(spec string) ([]int32, error) {

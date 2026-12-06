@@ -153,31 +153,33 @@ func defaultConfigFromEnv(getenv func(string) string) (Config, error) {
 	baseTokens, errBase := parseEnvInt(getenv, "BENCH_BASELINE_TOKENS", 16)
 	optTokens, errOpt := parseEnvInt(getenv, "BENCH_OPTIMIZED_TOKENS", 64)
 	warmupTokens, errWarmup := parseEnvInt(getenv, "BENCH_WARMUP_TOKENS", 4)
+	profileSteps, errProfile := parseEnvInt(getenv, "BENCH_PROFILE_DECODE_STEPS", 5)
 	maxCacheLen, errCache := parseEnvInt(getenv, "BENCH_MAX_CACHE_LEN", 0)
 	bandwidthGBs, errBW := parseEnvFloat(getenv, "BENCH_BANDWIDTH_GBS", 300)
-	if err := errors.Join(errStep, errBase, errOpt, errWarmup, errCache, errBW); err != nil {
+	if err := errors.Join(errStep, errBase, errOpt, errWarmup, errProfile, errCache, errBW); err != nil {
 		return Config{}, err
 	}
 	return Config{
-		Model:           envString(getenv, "BENCH_MODEL", "Qwen/Qwen3-30B-A3B-GPTQ-Int4"),
-		DraftModel:      envString(getenv, "BENCH_DRAFT_MODEL", ""),
-		SpecStepTokens:  stepTokens,
-		Tiny:            getenv("BENCH_TINY") == "1",
-		BaselineTokens:  baseTokens,
-		OptimizedTokens: optTokens,
-		WarmupTokens:    warmupTokens,
-		MaxCacheLen:     maxCacheLen,
-		MachineKind:     envString(getenv, "BENCH_MACHINE_KIND", ""),
-		BandwidthGBs:    bandwidthGBs,
-		Device:          envString(getenv, "BENCH_DEVICE", "cuda"),
-		SkipSetup:       getenv("BENCH_SKIP_SETUP") == "1",
-		CacheDir:        envString(getenv, "BENCH_CACHE_DIR", ""),
-		PackageStoreDir: envString(getenv, "BENCH_PACKAGE_STORE_DIR", ""),
-		OutputDir:       envString(getenv, "BENCH_OUTPUT_DIR", "/tmp/bench-artifacts"),
-		MgmtSiteDir:     envString(getenv, "BENCH_MGMT_SITE_DIR", ""),
-		Prompt:          envString(getenv, "BENCH_PROMPT", ""),
-		Prompts:         envString(getenv, "BENCH_PROMPTS", ""),
-		StepSummary:     envString(getenv, "GITHUB_STEP_SUMMARY", ""),
+		Model:              envString(getenv, "BENCH_MODEL", "Qwen/Qwen3-30B-A3B-GPTQ-Int4"),
+		DraftModel:         envString(getenv, "BENCH_DRAFT_MODEL", ""),
+		SpecStepTokens:     stepTokens,
+		Tiny:               getenv("BENCH_TINY") == "1",
+		BaselineTokens:     baseTokens,
+		OptimizedTokens:    optTokens,
+		WarmupTokens:       warmupTokens,
+		ProfileDecodeSteps: profileSteps,
+		MaxCacheLen:        maxCacheLen,
+		MachineKind:        envString(getenv, "BENCH_MACHINE_KIND", ""),
+		BandwidthGBs:       bandwidthGBs,
+		Device:             envString(getenv, "BENCH_DEVICE", "cuda"),
+		SkipSetup:          getenv("BENCH_SKIP_SETUP") == "1",
+		CacheDir:           envString(getenv, "BENCH_CACHE_DIR", ""),
+		PackageStoreDir:    envString(getenv, "BENCH_PACKAGE_STORE_DIR", ""),
+		OutputDir:          envString(getenv, "BENCH_OUTPUT_DIR", "/tmp/bench-artifacts"),
+		MgmtSiteDir:        envString(getenv, "BENCH_MGMT_SITE_DIR", ""),
+		Prompt:             envString(getenv, "BENCH_PROMPT", ""),
+		Prompts:            envString(getenv, "BENCH_PROMPTS", ""),
+		StepSummary:        envString(getenv, "GITHUB_STEP_SUMMARY", ""),
 	}, nil
 }
 
@@ -196,6 +198,7 @@ func parseConfig(args []string, getenv func(string) string) (Config, error) {
 	flags.IntVar(&cfg.BaselineTokens, "baseline-tokens", cfg.BaselineTokens, "greedy decode tokens for baseline --plain-torch run")
 	flags.IntVar(&cfg.OptimizedTokens, "optimized-tokens", cfg.OptimizedTokens, "greedy decode tokens for timed compiled and speed runs")
 	flags.IntVar(&cfg.WarmupTokens, "warmup-tokens", cfg.WarmupTokens, "warmup decode tokens before timing")
+	flags.IntVar(&cfg.ProfileDecodeSteps, "profile-decode-steps", cfg.ProfileDecodeSteps, "post-run decode steps traced for EXPLAIN ANALYZE GPU timings (0 disables)")
 	flags.IntVar(&cfg.MaxCacheLen, "max-cache-len", cfg.MaxCacheLen, "maximum KV cache length (default: 64 for --tiny, else 256)")
 	flags.StringVar(&cfg.MachineKind, "machine-kind", cfg.MachineKind, "explicit target machine kind (default: auto-detected)")
 	flags.Float64Var(&cfg.BandwidthGBs, "bandwidth-gbs", cfg.BandwidthGBs, "assumed HBM bandwidth ceiling in GB/s")
@@ -453,7 +456,11 @@ func runModes(ctx context.Context, h *Harness, artDir, draftModel, promptIDs str
 		return modeResults{}, err
 	}
 	log.Info("Running optimized (--goal=speed) through vxpu-router")
-	optRun, err := h.Ask(ctx, artDir, plans.optimized, promptIDs, h.cfg.OptimizedTokens)
+	profileSteps := 0
+	if h.cfg.Device == "cuda" && h.cfg.ProfileDecodeSteps > 0 {
+		profileSteps = h.cfg.ProfileDecodeSteps
+	}
+	optRun, err := h.AskWithProfile(ctx, artDir, plans.optimized, promptIDs, h.cfg.OptimizedTokens, profileSteps)
 	if err != nil {
 		return modeResults{}, err
 	}

@@ -147,3 +147,40 @@ func TestAskSpeculationTelemetry(t *testing.T) {
 		t.Fatalf("deriveAskSpeculation(no drafts) = (%+v, %v), want (nil, nil)", noSpec, err)
 	}
 }
+
+func TestCmdAsk_ProfileDecodeStepsValidation(t *testing.T) {
+	cases := []struct {
+		name    string
+		args    []string
+		wantErr string
+	}{
+		{
+			name:    "requires prompt ids",
+			args:    []string{"--profile-decode-steps", "5", "--admin-router", "127.0.0.1:50052", "hello"},
+			wantErr: "--profile-decode-steps requires --prompt-ids",
+		},
+		{
+			name:    "requires admin router",
+			args:    []string{"--profile-decode-steps", "5", "--prompt-ids", "1,2,3"},
+			wantErr: "--profile-decode-steps requires --admin-router",
+		},
+		{
+			name:    "disallows profile steps with model",
+			args:    []string{"--model", "Qwen/Qwen3-30B-A3B-GPTQ-Int4", "--prompt-ids", "1,2,3", "--profile-decode-steps", "5", "--admin-router", "127.0.0.1:50052"},
+			wantErr: "--model cannot be combined with",
+		},
+		{
+			name:    "disallows admin router with model",
+			args:    []string{"--model", "Qwen/Qwen3-30B-A3B-GPTQ-Int4", "--admin-router", "127.0.0.1:50052", "hello"},
+			wantErr: "--model cannot be combined with",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := cmdAsk(t.Context(), tc.args)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("cmdAsk(%v) = %v, want error containing %q", tc.args, err, tc.wantErr)
+			}
+		})
+	}
+}
