@@ -383,7 +383,11 @@ to the router: it manages cloud machines and runs across the cluster,
 and Go is the usual language for that. So the machine database the
 planner reasons over is Go too (`pkg/machines`, #394): the machines vXPU
 knows, with their CPUs, GPUs, memory, bandwidths, local storage, prices
-and what we measured on them (`vxpu machines` lists them). Each executor
+and what we measured on them (`vxpu machines` lists them). For owned or
+leased hardware, `pkg/machines` derives an effective hourly price from
+amortized purchase cost over a configurable lifetime plus maximum power
+draw at a configurable electricity rate so local and cloud machines
+compare on equal hourly and `$/1M tokens` terms. Each executor
 describes the machine it runs on (the `Describe` RPC: its own probe), and
 the router matches that to the database. The executors stay Python,
 where torch and the kernels are, and report what they measure.

@@ -104,6 +104,51 @@ func TestEstimateCatalog_StackedMoEModel(t *testing.T) {
 	if l4.OnDemandUsdPerHour <= 0 || l4.OnDemandUsdPerMillionTokens <= 0 {
 		t.Errorf("g2-standard-8 missing pricing: %+v", l4)
 	}
+	if l4.PriceBasis != "" {
+		t.Errorf("g2-standard-8 PriceBasis = %q, want empty for cloud pricing", l4.PriceBasis)
+	}
+
+	// Owned hardware (mac-m4-pro) must produce a non-zero effective hourly price,
+	// $/1M tokens estimate, and owned price basis using the 3y + $0.20/kWh defaults.
+	mac := byName["mac-m4-pro"]
+	if mac == nil || !mac.Fits {
+		t.Fatalf("expected mac-m4-pro to fit: %+v", mac)
+	}
+	if mac.OnDemandUsdPerHour <= 0 || mac.OnDemandUsdPerMillionTokens <= 0 {
+		t.Errorf("mac-m4-pro missing effective pricing: %+v", mac)
+	}
+	if mac.SpotUsdPerHour != 0 || mac.SpotUsdPerMillionTokens != 0 {
+		t.Errorf("mac-m4-pro should not have spot pricing: %+v", mac)
+	}
+	if !strings.Contains(mac.PriceBasis, "owned (3y") {
+		t.Errorf("mac-m4-pro PriceBasis = %q, want owned basis", mac.PriceBasis)
+	}
+
+	// Custom pricing options update owned hardware while leaving cloud machines unchanged.
+	customEsts := EstimateCatalog(a, "g2-standard-8", nil, machines.PricingOptions{
+		LifetimeYears:        5,
+		ElectricityUSDPerKWh: 0.10,
+	})
+	var customL4, customMac *pb.HardwareEstimate
+	for _, e := range customEsts {
+		switch e.Machine {
+		case "g2-standard-8":
+			customL4 = e
+		case "mac-m4-pro":
+			customMac = e
+		}
+	}
+	if customL4 == nil || customL4.OnDemandUsdPerHour != l4.OnDemandUsdPerHour {
+		t.Errorf("cloud g2-standard-8 price changed under custom options: got %+v, want %.4f", customL4, l4.OnDemandUsdPerHour)
+	}
+	if customMac == nil || customMac.OnDemandUsdPerHour >= mac.OnDemandUsdPerHour {
+		t.Errorf("expected custom 5y/$0.10/kWh options to lower mac-m4-pro hourly cost: got %.4f, default %.4f",
+			customMac.GetOnDemandUsdPerHour(), mac.OnDemandUsdPerHour)
+	}
+	if customMac.OnDemandUsdPerMillionTokens >= mac.OnDemandUsdPerMillionTokens {
+		t.Errorf("expected custom options to lower mac-m4-pro $/1M tok: got %.4f, default %.4f",
+			customMac.OnDemandUsdPerMillionTokens, mac.OnDemandUsdPerMillionTokens)
+	}
 
 	// T4 (15 GiB usable VRAM) cannot fit 16.5 GB of weights.
 	t4 := byName["n1-standard-8-t4"]

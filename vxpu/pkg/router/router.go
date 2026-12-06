@@ -49,6 +49,7 @@ import (
 	"github.com/gke-labs/generation-ai/vxpu/pkg/blobserver"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/collections"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/kernelplan"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/machines"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/pki"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/weightstore"
 )
@@ -141,6 +142,23 @@ type Server struct {
 	workerCreateTimeout time.Duration
 	// workerSessions maps each active TensorWorker session ID to its backend worker target.
 	workerSessions collections.ConcurrentHashMap[string, workerSession]
+	// pricingOptions holds the default owned-hardware pricing assumptions used in hardware estimates.
+	pricingOptions machines.PricingOptions
+}
+
+// UsePricingOptions sets the default owned-hardware pricing assumptions used
+// when computing hardware cost estimates for the management UI and static site.
+func (s *Server) UsePricingOptions(opts machines.PricingOptions) {
+	s.mu.Lock()
+	s.pricingOptions = opts
+	s.mu.Unlock()
+}
+
+func (s *Server) pricingOptionsSnapshot() machines.PricingOptions {
+	s.mu.RLock()
+	opts := s.pricingOptions
+	s.mu.RUnlock()
+	return opts
 }
 
 // errNoExecutor: no executor pod exists for the model on this router
@@ -192,6 +210,7 @@ func NewServer(clientset kubernetes.Interface, namespace, imageName, accelerator
 		compileUnschedulable: 5 * time.Minute,
 		workerEndpoints:      make(map[string]string),
 		workerCreateTimeout:  defaultWorkerCreateTimeout,
+		pricingOptions:       machines.DefaultPricingOptions(),
 	}
 	s.reconciler = NewModelReconciler(s)
 	s.reconciler.Start(context.Background())

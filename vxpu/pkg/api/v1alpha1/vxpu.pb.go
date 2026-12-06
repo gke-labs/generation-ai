@@ -3503,16 +3503,18 @@ type HardwareEstimate struct {
 	MsPerToken float64 `protobuf:"fixed64,12,opt,name=ms_per_token,json=msPerToken,proto3" json:"ms_per_token,omitempty"`
 	// TokensPerSec is the estimated single-stream decode throughput in tokens per second when fits is true.
 	TokensPerSec float64 `protobuf:"fixed64,13,opt,name=tokens_per_sec,json=tokensPerSec,proto3" json:"tokens_per_sec,omitempty"`
-	// OnDemandUsdPerHour is the catalog on-demand hourly price in USD, or 0 when pricing is unknown.
+	// OnDemandUsdPerHour is the effective hourly price in USD: the catalog on-demand hourly price for cloud machines, or the amortized purchase plus maximum power price for owned or leased hardware, or 0 when pricing is unknown.
 	OnDemandUsdPerHour float64 `protobuf:"fixed64,14,opt,name=on_demand_usd_per_hour,json=onDemandUsdPerHour,proto3" json:"on_demand_usd_per_hour,omitempty"`
-	// SpotUsdPerHour is the catalog spot hourly price in USD, or 0 when pricing is unknown.
+	// SpotUsdPerHour is the catalog spot hourly price in USD, or 0 when unavailable (such as owned hardware).
 	SpotUsdPerHour float64 `protobuf:"fixed64,15,opt,name=spot_usd_per_hour,json=spotUsdPerHour,proto3" json:"spot_usd_per_hour,omitempty"`
-	// OnDemandUsdPerMillionTokens is the estimated single-stream on-demand USD cost per million output tokens, or 0 when unavailable.
+	// OnDemandUsdPerMillionTokens is the estimated single-stream USD cost per million output tokens at on_demand_usd_per_hour, or 0 when unavailable.
 	OnDemandUsdPerMillionTokens float64 `protobuf:"fixed64,16,opt,name=on_demand_usd_per_million_tokens,json=onDemandUsdPerMillionTokens,proto3" json:"on_demand_usd_per_million_tokens,omitempty"`
 	// SpotUsdPerMillionTokens is the estimated single-stream spot USD cost per million output tokens, or 0 when unavailable.
 	SpotUsdPerMillionTokens float64 `protobuf:"fixed64,17,opt,name=spot_usd_per_million_tokens,json=spotUsdPerMillionTokens,proto3" json:"spot_usd_per_million_tokens,omitempty"`
 	// Basis lists the bandwidth assumptions and planner facts behind this estimate.
-	Basis         []string `protobuf:"bytes,18,rep,name=basis,proto3" json:"basis,omitempty"`
+	Basis []string `protobuf:"bytes,18,rep,name=basis,proto3" json:"basis,omitempty"`
+	// PriceBasis describes how on_demand_usd_per_hour was derived for owned or leased hardware (such as "owned (3y + 155W @ $0.20/kWh)"), or is empty for direct cloud catalog pricing.
+	PriceBasis    string `protobuf:"bytes,19,opt,name=price_basis,json=priceBasis,proto3" json:"price_basis,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3671,6 +3673,13 @@ func (x *HardwareEstimate) GetBasis() []string {
 		return x.Basis
 	}
 	return nil
+}
+
+func (x *HardwareEstimate) GetPriceBasis() string {
+	if x != nil {
+		return x.PriceBasis
+	}
+	return ""
 }
 
 // InstanceEstimates is the read-only hardware performance comparison for one
@@ -5268,7 +5277,7 @@ const file_proto_vxpu_proto_rawDesc = "" +
 	"\x0frequests_served\x18\x13 \x01(\x03R\x0erequestsServed\"k\n" +
 	"\fRouterStatus\x12(\n" +
 	"\x06models\x18\x01 \x03(\v2\x10.vxpu.FleetModelR\x06models\x121\n" +
-	"\tinstances\x18\x02 \x03(\v2\x13.vxpu.FleetInstanceR\tinstances\"\xae\x05\n" +
+	"\tinstances\x18\x02 \x03(\v2\x13.vxpu.FleetInstanceR\tinstances\"\xcf\x05\n" +
 	"\x10HardwareEstimate\x12\x18\n" +
 	"\amachine\x18\x01 \x01(\tR\amachine\x12 \n" +
 	"\vdescription\x18\x02 \x01(\tR\vdescription\x12\x15\n" +
@@ -5291,7 +5300,9 @@ const file_proto_vxpu_proto_rawDesc = "" +
 	"\x11spot_usd_per_hour\x18\x0f \x01(\x01R\x0espotUsdPerHour\x12E\n" +
 	" on_demand_usd_per_million_tokens\x18\x10 \x01(\x01R\x1bonDemandUsdPerMillionTokens\x12<\n" +
 	"\x1bspot_usd_per_million_tokens\x18\x11 \x01(\x01R\x17spotUsdPerMillionTokens\x12\x14\n" +
-	"\x05basis\x18\x12 \x03(\tR\x05basis\"\xdc\x02\n" +
+	"\x05basis\x18\x12 \x03(\tR\x05basis\x12\x1f\n" +
+	"\vprice_basis\x18\x13 \x01(\tR\n" +
+	"priceBasis\"\xdc\x02\n" +
 	"\x11InstanceEstimates\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05model\x18\x02 \x01(\tR\x05model\x12\x1a\n" +

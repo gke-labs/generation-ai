@@ -247,7 +247,7 @@ func (s *Server) instanceEstimates(key string) (*pb.InstanceEstimates, bool, err
 		DenseBytes:         denseBytes,
 		ExpertBytes:        expertBytes,
 		ActiveDecodeBytes:  activeDecodeBytes,
-		Estimates:          planner.EstimateCatalog(artifact, currentMachine, nil),
+		Estimates:          planner.EstimateCatalog(artifact, currentMachine, nil, s.pricingOptionsSnapshot()),
 	}
 	return est, data.Plan != nil, nil
 }

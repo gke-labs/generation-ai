@@ -359,6 +359,7 @@
             {{if gt .Estimate.OnDemandUsdPerHour 0.0}}
               <div>{{formatUSD .Estimate.OnDemandUsdPerHour}}/hr</div>
               {{if gt .Estimate.SpotUsdPerHour 0.0}}<div class="muted">spot {{formatUSD .Estimate.SpotUsdPerHour}}/hr</div>{{end}}
+              {{if .Estimate.PriceBasis}}<div class="muted">{{.Estimate.PriceBasis}}</div>{{end}}
             {{else}}<span class="muted">&mdash;</span>{{end}}
           </td>
           <td class="num mono">

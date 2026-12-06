@@ -49,5 +49,13 @@ network:
 price:
   on_demand_usd_per_hour: 0
   spot_usd_per_hour: 0
+  # Apple US MSRP for Mac mini (2024) with M4 Pro (14-core CPU, 20-core GPU,
+  # 48 GB unified memory, 1 TB SSD, 10 Gigabit Ethernet): $1,399 base + $200
+  # CPU/GPU + $400 memory + $200 SSD + $100 10GbE. Amortized over
+  # DefaultLifetimeYears (3 years) unless overridden.
+  purchase_usd: 2299
+  # Apple published maximum continuous power for Mac mini (2024) with M4 Pro.
+  # Priced at DefaultElectricityUSDPerKWh ($0.20/kWh) unless overridden.
+  max_power_watts: 155
 measured:
   cpu_expert_kernel_bytes_per_sec: 52e9

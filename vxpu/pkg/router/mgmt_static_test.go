@@ -378,6 +378,8 @@ func TestExportStaticSite(t *testing.T) {
 				`svg class="estimates-chart"`,
 				"g2-standard-8",
 				"c3d-standard-60",
+				"mac-m4-pro",
+				"owned (3y &#43; 155W @ $0.20/kWh)",
 				"../../index.html",
 				"../../models/org-model/index.html",
 				"plan.html",
@@ -386,6 +388,14 @@ func TestExportStaticSite(t *testing.T) {
 				if !strings.Contains(estHTML, want) {
 					t.Errorf("estimates.html missing %q", want)
 				}
+			}
+
+			macPlan := readProtoJSONFile[pb.ModelHardwarePlan](t, filepath.Join(outDir, "models", "org-model", "plans", "mac-m4-pro", "plan.json"))
+			if macPlan.GetEstimate() == nil || macPlan.GetEstimate().GetOnDemandUsdPerHour() <= 0 || macPlan.GetEstimate().GetOnDemandUsdPerMillionTokens() <= 0 {
+				t.Errorf("static mac-m4-pro plan missing effective hourly and $/1M tok pricing: %+v", macPlan.GetEstimate())
+			}
+			if got := macPlan.GetEstimate().GetPriceBasis(); got != "owned (3y + 155W @ $0.20/kWh)" {
+				t.Errorf("static mac-m4-pro plan price_basis = %q, want %q", got, "owned (3y + 155W @ $0.20/kWh)")
 			}
 
 			// Walk every exported file to assert relative-only, non-broken links and zero secret leakage.

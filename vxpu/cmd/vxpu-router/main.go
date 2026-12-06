@@ -38,6 +38,7 @@ import (
 	"k8s.io/klog/v2"
 
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/machines"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/mtls"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/router"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/weightstore"
@@ -99,7 +100,25 @@ func run(ctx context.Context) error {
 		"host:port of a local vxpu-agent to run without Kubernetes (default: VXPU_AGENT)")
 	tlsDirFlag := flag.String("tls-dir", "",
 		"directory containing ca.crt, tls.crt, and tls.key for coordinator mTLS when dialing agents and executors; empty dials plaintext")
+	hardwareLifetimeYearsFlag := flag.Float64("hardware-lifetime-years", 0,
+		"default amortization lifetime in years for owned or leased hardware (default: VXPU_HARDWARE_LIFETIME_YEARS, else 3)")
+	electricityUSDPerKWhFlag := flag.Float64("electricity-usd-per-kwh", 0,
+		"default electricity price in USD per kWh for owned or leased hardware (default: VXPU_ELECTRICITY_USD_PER_KWH, else 0.20)")
 	flag.Parse()
+
+	var lifetimeSet, electricitySet bool
+	flag.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "hardware-lifetime-years":
+			lifetimeSet = true
+		case "electricity-usd-per-kwh":
+			electricitySet = true
+		}
+	})
+	pricingOpts, err := machines.ResolvePricingOptions(os.Getenv, lifetimeSet, *hardwareLifetimeYearsFlag, electricitySet, *electricityUSDPerKWhFlag)
+	if err != nil {
+		return err
+	}
 
 	log := klog.FromContext(ctx)
 
@@ -168,6 +187,7 @@ func run(ctx context.Context) error {
 	)
 
 	srv := router.NewServer(clientset, namespace, imageName, accelerator)
+	srv.UsePricingOptions(pricingOpts)
 	if localAgent != "" {
 		srv.UseLocalAgent(localAgent)
 	}
