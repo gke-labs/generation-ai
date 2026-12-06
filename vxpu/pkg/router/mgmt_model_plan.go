@@ -55,6 +55,14 @@ var mgmtModelPlanTemplate = template.Must(template.New("mgmt-model-plan").Funcs(
 	"bottleneckClass":    bottleneckBadgeClass,
 	"bottleneckBarClass": bottleneckBarClass,
 	"derivationLabel":    formatExplainDerivationLabel,
+	"attributionLabel":   attributionMethodLabel,
+	"formatRatio":        formatActualRatio,
+	"formatDeltaMs":      formatActualDeltaMs,
+	"ratioBadgeClass":    actualRatioBadgeClass,
+	"isExplainHotspot":   isExplainHotspot,
+	"nodeHasActuals":     explainNodeHasActuals,
+	"nodeIsUnattributed": explainNodeIsUnattributed,
+	"explainCtx":         makeExplainNodeCtx,
 	"clampPct":           clampPercentWidth,
 	"nodeOpCount":        countExplainLeafOps,
 }).Parse(mgmtModelPlanHTML))
@@ -226,6 +234,9 @@ func (s *Server) modelHardwarePlan(
 
 	refData, hasRefData := s.referenceInstancePlanData(detail.GetModel(), detail.GetInstances())
 	matchingInst := matchingInstanceForMachine(m.Name, detail.GetInstances(), detail.GetEstimates())
+	if matchingInst == nil {
+		matchingInst = s.matchingProfiledInstanceForMachine(m.Name, detail.GetInstances(), detail.GetEstimates())
+	}
 	if !hasRefData && matchingInst == nil {
 		return nil, fmt.Errorf("%w: no artifact metadata or executor loaded for %q", errHardwarePlanUnavailable, detail.GetModel())
 	}
@@ -242,15 +253,32 @@ func (s *Server) modelHardwarePlan(
 		return nil, err
 	}
 
+	var decodeProfile *pb.DecodeKernelProfile
+	var profileMeasuredStepMs float64
 	if matchingInst != nil {
 		hwPlan.InstanceKey = matchingInst.GetKey()
 		hwPlan.PlanHash = matchingInst.GetPlanHash()
-		tree, treeErr := s.InstanceModelTree(matchingInst.GetKey())
-		if treeErr != nil {
-			log.V(2).Info("Could not load observed model tree for hardware plan",
-				"model", detail.GetModel(), "machine", m.Name, "instance", matchingInst.GetKey(), "error", treeErr)
-		} else {
-			hwPlan.Tree = tree
+		prof, profHash, profMs, profTree := s.instanceDecodeProfile(matchingInst.GetKey())
+		isSpeculative := s.isInstancePlanSpeculative(matchingInst.GetKey())
+		planMatchesProfile := profHash == "" || matchingInst.GetPlanHash() == "" || profHash == matchingInst.GetPlanHash()
+		if prof != nil && (planMatchesProfile || isSpeculative) {
+			decodeProfile = prof
+			profileMeasuredStepMs = profMs
+			if isSpeculative && !planMatchesProfile && profTree != nil {
+				hwPlan.Tree = profTree
+				if profHash != "" {
+					hwPlan.PlanHash = profHash
+				}
+			}
+		}
+		if hwPlan.Tree == nil {
+			tree, treeErr := s.InstanceModelTree(matchingInst.GetKey())
+			if treeErr != nil {
+				log.V(2).Info("Could not load observed model tree for hardware plan",
+					"model", detail.GetModel(), "machine", m.Name, "instance", matchingInst.GetKey(), "error", treeErr)
+			} else {
+				hwPlan.Tree = tree
+			}
 		}
 	}
 
@@ -280,6 +308,13 @@ func (s *Server) modelHardwarePlan(
 			CostModel:    costModel,
 			HasCostModel: hasCostModel,
 		})
+		if decodeProfile != nil {
+			measuredMs := bestMeasuredNonSpeculativeMs(hwPlan.GetMeasured())
+			if measuredMs <= 0 {
+				measuredMs = profileMeasuredStepMs
+			}
+			applyExplainActuals(hwPlan.ExplainTree, decodeProfile, measuredMs)
+		}
 	}
 
 	hwPlan.Source = classifyHardwarePlanSource(hwPlan.GetInstanceKey(), hwPlan.GetMeasured())
@@ -377,6 +412,38 @@ func matchingInstanceForMachine(machine string, instances []*pb.FleetInstance, e
 			instMachine = matchCatalogMachineByKind(inst.GetMachineKind(), estimates)
 		}
 		if instMachine != machine {
+			continue
+		}
+		if best == nil || isBetterMatchingInstance(inst, best) {
+			best = inst
+		}
+	}
+	return best
+}
+
+func (s *Server) isInstancePlanSpeculative(key string) bool {
+	if s == nil || s.reconciler == nil || key == "" {
+		return false
+	}
+	data, ok := s.reconciler.InstancePlan(key)
+	if !ok {
+		return false
+	}
+	return data.Plan.GetSpeculation() != nil || len(data.VerifyGraph) > 0
+}
+
+func (s *Server) matchingProfiledInstanceForMachine(machine string, instances []*pb.FleetInstance, estimates []*pb.HardwareEstimate) *pb.FleetInstance {
+	var best *pb.FleetInstance
+	for _, inst := range instances {
+		if inst.GetPhase() != pb.InstancePhase_INSTANCE_PHASE_PASSED {
+			continue
+		}
+		prof, _, _, _ := s.instanceDecodeProfile(inst.GetKey())
+		if prof == nil || strings.TrimSpace(prof.GetDevice()) == "" {
+			continue
+		}
+		devKind := "gpu:" + strings.ToLower(strings.TrimSpace(prof.GetDevice()))
+		if matchCatalogMachineByKind(devKind, estimates) != machine {
 			continue
 		}
 		if best == nil || isBetterMatchingInstance(inst, best) {
@@ -786,4 +853,95 @@ func segmentRunBadgeClass(r planpb.SegmentRun) string {
 	default:
 		return "badge-muted"
 	}
+}
+
+func bestMeasuredNonSpeculativeMs(measured []*pb.MeasuredHardwarePoint) float64 {
+	var best float64
+	for _, pt := range measured {
+		if pt.GetIsSpeculative() || pt.GetMsPerToken() <= 0 {
+			continue
+		}
+		if best == 0 || pt.GetMsPerToken() < best {
+			best = pt.GetMsPerToken()
+		}
+	}
+	return best
+}
+
+type explainNodeTemplateCtx struct {
+	// Node is the current ExplainNode being rendered.
+	Node *pb.ExplainNode
+	// HasActuals reports whether the enclosing ExplainTree carries live EXPLAIN ANALYZE actuals.
+	HasActuals bool
+}
+
+func makeExplainNodeCtx(n *pb.ExplainNode, hasActuals bool) explainNodeTemplateCtx {
+	return explainNodeTemplateCtx{Node: n, HasActuals: hasActuals}
+}
+
+func explainNodeHasActuals(n *pb.ExplainNode) bool {
+	return n != nil && n.ActualMs != nil
+}
+
+func explainNodeIsUnattributed(n *pb.ExplainNode) bool {
+	return n != nil && n.GetKind() == pb.ExplainNodeKind_EXPLAIN_NODE_KIND_UNATTRIBUTED
+}
+
+func formatActualRatio(ratio float64) string {
+	if ratio <= 0 {
+		return "—"
+	}
+	return fmt.Sprintf("%.2f×", ratio)
+}
+
+func formatActualDeltaMs(delta float64) string {
+	sign := "+"
+	abs := delta
+	if delta < 0 {
+		sign = "−"
+		abs = -delta
+	}
+	if abs < 0.0005 {
+		return "±0 µs"
+	}
+	return sign + formatExplainLatency(abs)
+}
+
+func actualRatioBadgeClass(n *pb.ExplainNode) string {
+	if n == nil || n.ActualMs == nil {
+		return "badge-muted"
+	}
+	if n.GetKind() == pb.ExplainNodeKind_EXPLAIN_NODE_KIND_UNATTRIBUTED {
+		if n.GetActualPercentOfStep() >= 15.0 {
+			return "badge-orange"
+		}
+		return "badge-muted"
+	}
+	if n.ActualPredictedRatio == nil {
+		return "badge-muted"
+	}
+	ratio := n.GetActualPredictedRatio()
+	switch {
+	case ratio >= 1.5:
+		return "badge-red"
+	case ratio >= 1.2:
+		return "badge-orange"
+	default:
+		return "badge-green"
+	}
+}
+
+func isExplainHotspot(n *pb.ExplainNode) bool {
+	if n == nil || n.ActualMs == nil {
+		return false
+	}
+	if n.GetKind() == pb.ExplainNodeKind_EXPLAIN_NODE_KIND_UNATTRIBUTED {
+		return n.GetActualPercentOfStep() >= 15.0
+	}
+	if n.ActualPredictedRatio == nil {
+		return false
+	}
+	ratio := n.GetActualPredictedRatio()
+	delta := n.GetActualDeltaMs()
+	return (ratio >= 1.5 && delta >= 0.05) || (ratio >= 1.25 && n.GetActualPercentOfStep() >= 5.0)
 }

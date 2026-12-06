@@ -416,11 +416,25 @@ func (r *ModelReconciler) SetDesired(desired InstanceDesired) int64 {
 	inst.notifyLocked()
 	r.queue.Add(desired.Key)
 	r.mu.Unlock()
-	r.server.resetInstanceMetrics(desired.Key)
+	if isSpeculativeLoadRequest(desired.Request) {
+		r.server.resetInstanceLatencyMetrics(desired.Key)
+	} else {
+		r.server.resetInstanceMetrics(desired.Key)
+	}
 	for _, k := range evicted {
 		r.server.forgetLocalModel(k)
 	}
 	return desired.Generation
+}
+
+func isSpeculativeLoadRequest(req *pb.LoadModelRequest) bool {
+	if req == nil {
+		return false
+	}
+	if req.GetPlanFile().GetSpeculation() != nil {
+		return true
+	}
+	return len(req.GetVerifyGraph()) > 0 || len(req.GetDraftGraph()) > 0
 }
 
 // InstanceSnapshot holds a point-in-time copy of one reconciler instance's state

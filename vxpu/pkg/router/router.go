@@ -1412,7 +1412,7 @@ func (s *Server) ExecuteChat(ctx context.Context, req *pb.ExecuteChatRequest) (*
 
 // proxyGenerate forwards a GenerateRequest to the executor via Execute, sampling telemetry
 // for stats if configured, and yielding each ExecuteResponse to send.
-func (s *Server) proxyGenerate(ctx context.Context, modelKey, backendSessionID string, genReq *pb.GenerateRequest, telemetry pb.Telemetry, send func(*pb.ExecuteResponse) error) error {
+func (s *Server) proxyGenerate(ctx context.Context, modelKey, backendSessionID string, genReq *pb.GenerateRequest, telemetry pb.Telemetry, recordRun bool, profileDecodeSteps int32, send func(*pb.ExecuteResponse) error) error {
 	endpoint, err := s.executorEndpoint(ctx, modelKey)
 	if err != nil {
 		return err
@@ -1424,13 +1424,15 @@ func (s *Server) proxyGenerate(ctx context.Context, modelKey, backendSessionID s
 	client := pb.NewExecutorClient(conn)
 
 	backend := &pb.ExecuteRequest{
-		Request:   proto.Clone(genReq).(*pb.GenerateRequest),
-		Telemetry: telemetry,
+		Request:            proto.Clone(genReq).(*pb.GenerateRequest),
+		Telemetry:          telemetry,
+		RecordRun:          recordRun,
+		ProfileDecodeSteps: profileDecodeSteps,
 	}
 	backend.Request.SessionId = backendSessionID
 	ref, executor, recorded := s.statsTarget(modelKey)
 	asked := backend.GetTelemetry() != pb.Telemetry_TELEMETRY_NONE
-	if recorded && !asked && s.stats.sampleTelemetry() {
+	if recorded && !asked && profileDecodeSteps <= 0 && s.stats.sampleTelemetry() {
 		backend.Telemetry = pb.Telemetry_TELEMETRY_SUMMARY
 	}
 	upstream, err := client.Execute(ctx, backend)
@@ -1450,16 +1452,22 @@ func (s *Server) proxyGenerate(ctx context.Context, modelKey, backendSessionID s
 		}
 		innerResp := resp.GetResponse()
 		if innerResp != nil && innerResp.Done {
-			s.recordInstanceMetrics(modelKey, innerResp.Generated, float64(innerResp.MsPerToken))
-			if recorded {
-				r := newRecord(ref, executor, "generate")
-				r.PromptTokens, r.PrefilledTokens, r.Generated = innerResp.PromptTokens, innerResp.PrefilledTokens, innerResp.Generated
-				r.PrefillMs, r.MsPerToken, r.FinishReason = innerResp.PrefillMs, innerResp.MsPerToken, innerResp.FinishReason
-				r.PeakGPUBytes = innerResp.PeakGpuBytes
-				if resp.TelemetryJson != "" {
-					r.Telemetry = json.RawMessage(resp.TelemetryJson)
+			if profileDecodeSteps > 0 {
+				if resp.GetDecodeProfile() != nil {
+					s.recordInstanceProfile(modelKey, resp.GetDecodeProfile())
 				}
-				s.stats.record(ctx, r)
+			} else {
+				s.recordInstanceMetrics(modelKey, innerResp.Generated, float64(innerResp.MsPerToken))
+				if recorded {
+					r := newRecord(ref, executor, "generate")
+					r.PromptTokens, r.PrefilledTokens, r.Generated = innerResp.PromptTokens, innerResp.PrefilledTokens, innerResp.Generated
+					r.PrefillMs, r.MsPerToken, r.FinishReason = innerResp.PrefillMs, innerResp.MsPerToken, innerResp.FinishReason
+					r.PeakGPUBytes = innerResp.PeakGpuBytes
+					if resp.TelemetryJson != "" {
+						r.Telemetry = json.RawMessage(resp.TelemetryJson)
+					}
+					s.stats.record(ctx, r)
+				}
 			}
 		}
 		if err := send(resp); err != nil {
@@ -1478,7 +1486,7 @@ func (s *Server) Generate(req *pb.GenerateRequest, stream grpc.ServerStreamingSe
 	if err != nil {
 		return err
 	}
-	return s.proxyGenerate(ctx, modelKey, backendSessionID, req, pb.Telemetry_TELEMETRY_NONE, func(resp *pb.ExecuteResponse) error {
+	return s.proxyGenerate(ctx, modelKey, backendSessionID, req, pb.Telemetry_TELEMETRY_NONE, false, 0, func(resp *pb.ExecuteResponse) error {
 		return stream.Send(resp.GetResponse())
 	})
 }
@@ -1499,7 +1507,7 @@ func (s *Server) Execute(req *pb.ExecuteRequest, stream grpc.ServerStreamingServ
 		return err
 	}
 	asked := req.GetTelemetry() != pb.Telemetry_TELEMETRY_NONE
-	return s.proxyGenerate(ctx, modelKey, backendSessionID, reqInner, req.Telemetry, func(resp *pb.ExecuteResponse) error {
+	return s.proxyGenerate(ctx, modelKey, backendSessionID, reqInner, req.Telemetry, req.RecordRun, req.ProfileDecodeSteps, func(resp *pb.ExecuteResponse) error {
 		if !asked {
 			resp.TelemetryJson = ""
 		}
@@ -1507,8 +1515,8 @@ func (s *Server) Execute(req *pb.ExecuteRequest, stream grpc.ServerStreamingServ
 	})
 }
 
-// instanceLiveMetrics accumulates lightweight in-memory decode observations for
-// one physical instance across live Chat and Generate calls.
+// instanceLiveMetrics accumulates lightweight in-memory decode observations and
+// the latest captured EXPLAIN ANALYZE GPU kernel profile for one physical instance.
 type instanceLiveMetrics struct {
 	// requests is the total number of completed inference requests observed on this instance.
 	requests int64
@@ -1516,6 +1524,16 @@ type instanceLiveMetrics struct {
 	weightedDecodeMs float64
 	// weightedTokens sums the token weights corresponding to weightedDecodeMs.
 	weightedTokens int64
+	// lastMsPerToken is the unprofiled decode ms/tok reported by the most recent multi-token request.
+	lastMsPerToken float64
+	// decodeProfile holds the latest raw GPU kernel trace captured for single-token decode on this instance.
+	decodeProfile *pb.DecodeKernelProfile
+	// profilePlanHash identifies the execution plan active when decodeProfile was captured.
+	profilePlanHash string
+	// profileMeasuredStepMs records the unprofiled decode ms/tok observed on this instance when decodeProfile was captured.
+	profileMeasuredStepMs float64
+	// profileTree snapshots the ModelTree of the profiled decode plan so later plan switches preserve single-token attribution.
+	profileTree *planpb.ModelTree
 }
 
 func (m instanceLiveMetrics) averageLatency() (float64, float64) {
@@ -1544,7 +1562,81 @@ func (s *Server) recordInstanceMetrics(key string, generated int32, msPerToken f
 		weight := int64(generated)
 		m.weightedDecodeMs += msPerToken * float64(weight)
 		m.weightedTokens += weight
+		m.lastMsPerToken = msPerToken
 	}
+	s.instanceMetrics[key] = m
+}
+
+func (s *Server) recordInstanceProfile(key string, profile *pb.DecodeKernelProfile) {
+	if key == "" || !profileHasKernelEvents(profile) {
+		return
+	}
+	var treeSnap *planpb.ModelTree
+	if tree, err := s.InstanceModelTree(key); err == nil && tree != nil {
+		treeSnap = proto.Clone(tree).(*planpb.ModelTree)
+	}
+	planHash := profile.GetPlanHash()
+	if planHash == "" && s.reconciler != nil {
+		if data, ok := s.reconciler.InstancePlan(key); ok && data.Plan != nil {
+			planHash = data.Plan.GetPlanHash()
+		}
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.instanceMetrics == nil {
+		s.instanceMetrics = make(map[string]instanceLiveMetrics)
+	}
+	m := s.instanceMetrics[key]
+	m.decodeProfile = proto.Clone(profile).(*pb.DecodeKernelProfile)
+	m.profilePlanHash = planHash
+	if m.lastMsPerToken > 0 {
+		m.profileMeasuredStepMs = m.lastMsPerToken
+	} else if unprofMs, _ := m.averageLatency(); unprofMs > 0 {
+		m.profileMeasuredStepMs = unprofMs
+	} else {
+		m.profileMeasuredStepMs = profile.GetMeasuredStepMs()
+	}
+	if treeSnap != nil {
+		m.profileTree = treeSnap
+	}
+	s.instanceMetrics[key] = m
+}
+
+func (s *Server) instanceDecodeProfile(key string) (*pb.DecodeKernelProfile, string, float64, *planpb.ModelTree) {
+	if key == "" {
+		return nil, "", 0, nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	m, ok := s.instanceMetrics[key]
+	if !ok || m.decodeProfile == nil {
+		return nil, "", 0, nil
+	}
+	var treeCopy *planpb.ModelTree
+	if m.profileTree != nil {
+		treeCopy = proto.Clone(m.profileTree).(*planpb.ModelTree)
+	}
+	return proto.Clone(m.decodeProfile).(*pb.DecodeKernelProfile), m.profilePlanHash, m.profileMeasuredStepMs, treeCopy
+}
+
+// resetInstanceLatencyMetrics clears unprofiled request latency counters when an
+// instance switches execution plans while preserving any captured single-token
+// decode kernel profile for EXPLAIN ANALYZE rendering.
+func (s *Server) resetInstanceLatencyMetrics(key string) {
+	if key == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, ok := s.instanceMetrics[key]
+	if !ok {
+		return
+	}
+	m.requests = 0
+	m.weightedDecodeMs = 0
+	m.weightedTokens = 0
+	m.lastMsPerToken = 0
 	s.instanceMetrics[key] = m
 }
 
