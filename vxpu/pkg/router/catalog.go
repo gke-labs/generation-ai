@@ -15,12 +15,9 @@
 package router
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	stderrors "errors"
 	"fmt"
 	"regexp"
@@ -122,146 +119,39 @@ func defaultCompileResources() corev1.ResourceRequirements {
 	}
 }
 
-// RegisterModel makes a model servable by name. See the file comment.
+// RegisterModel makes a model servable by name. It starts or attaches to an
+// import Job and waits until the Job completes or the caller's context ends.
 func (s *Server) RegisterModel(ctx context.Context, req *pb.RegisterModelRequest) (*pb.RegisterModelResponse, error) {
-	log := klog.FromContext(ctx)
-	if req.Model == "" || strings.ContainsAny(req.Model, " \t\n") {
-		return nil, status.Errorf(codes.InvalidArgument, "model %q is not a Hugging Face repository id", req.Model)
-	}
-	if s.weightStore == nil {
-		return nil, status.Error(codes.FailedPrecondition, "registering models by name needs modelstore (deploy it, or start the router with --modelstore)")
-	}
-	for k, v := range req.Plan { // every load would refuse it: say so now, before anything is imported
-		if strings.TrimSpace(v) == "" {
-			return nil, status.Errorf(codes.InvalidArgument, "plan switch %s is empty: leave it out instead", k)
-		}
-	}
-	revision := req.Revision
-	if revision == "" {
-		revision = "main"
-	}
-	log.Info("RegisterModel", "model", req.Model, "revision", revision)
-	for _, owned := range routerOwnedSwitches {
-		if _, set := req.Plan[owned]; set {
-			return nil, status.Errorf(codes.InvalidArgument, "%s is the router's to set (it wires the executors it starts), not a registered plan's", owned)
-		}
-	}
-	if req.PlanFile != nil {
-		return nil, status.Error(codes.InvalidArgument, "registering a model with a plan file is not supported yet; pass it with LoadModel instead")
-	}
-	if err := kernelplan.ValidatePlanGoal(req.Goal); err != nil {
-		return nil, status.Errorf(codes.InvalidArgument, "%v", err)
-	}
-	if req.Goal != planpb.PlanGoal_PLAN_GOAL_PASS_THROUGH {
-		return nil, status.Error(codes.InvalidArgument, "registering a model with a non-default goal is not supported yet; pass it with LoadModel instead")
-	}
-	if req.WeightsOnly && (len(req.Plan) > 0 || req.Golden != nil) {
-		return nil, status.Error(codes.InvalidArgument, "weights_only cannot be combined with plan switches or a golden reference")
-	}
-
-	// The weights first (quick when modelstore already has them): export
-	// reads the model's config and headers from modelstore, and
-	// executors read the weights from it (or its bucket).
-	name, err := s.weightStore.ImportRepo(ctx, req.Model, revision)
+	job, err := s.StartImportJob(ctx, &pb.StartImportJobRequest{Request: req})
 	if err != nil {
-		return nil, status.Errorf(codes.Unavailable, "importing %s into modelstore: %v", req.Model, err)
+		return nil, err
 	}
-	importStatus, err := s.weightStore.WaitForImport(ctx, name, 5*time.Second)
-	if err != nil {
-		return nil, status.Errorf(codes.Unavailable, "%v", err)
-	}
-	repo := weightstore.ArtifactRepository(req.Model)
-	if req.WeightsOnly {
-		m, err := s.weightStore.GetManifest(ctx, weightstore.RepositoryName(req.Model), revision)
+	poll := s.jobPollInterval()
+	for {
+		if job.Phase == pb.JobPhase_JOB_PHASE_SUCCEEDED {
+			res := job.GetResult()
+			return &pb.RegisterModelResponse{
+				Model:       res.GetModel(),
+				Revision:    res.GetRevision(),
+				Commit:      res.GetCommit(),
+				Artifact:    res.GetArtifact(),
+				Compiled:    res.GetCompiled(),
+				WeightBytes: res.GetWeightBytes(),
+			}, nil
+		}
+		if job.Phase == pb.JobPhase_JOB_PHASE_FAILED {
+			return nil, jobFailureError(job)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, status.FromContextError(ctx.Err()).Err()
+		case <-time.After(poll):
+		}
+		job, err = s.GetJob(ctx, &pb.GetJobRequest{Id: job.Id})
 		if err != nil {
-			return nil, status.Errorf(codes.Unavailable, "reading imported manifest for %s@%s: %v", req.Model, revision, err)
-		}
-		commit := m.Annotations[weightstore.AnnotationHubCommit]
-		if commit == "" {
-			return nil, status.Errorf(codes.Internal, "resolving %s@%s: modelstore manifest has no %s annotation", req.Model, revision, weightstore.AnnotationHubCommit)
-		}
-		weightSize := importStatus.BytesImported
-		if total := m.TotalBytes(); total > 0 {
-			weightSize = total
-		}
-		resp := &pb.RegisterModelResponse{
-			Model:       req.Model,
-			Revision:    revision,
-			Commit:      commit,
-			WeightBytes: weightSize,
-		}
-		if s.imageName != "" {
-			tag := artifactTag(commit, s.imageName)
-			exists, err := s.weightStore.ManifestExists(ctx, repo, tag)
-			if err != nil {
-				return nil, status.Errorf(codes.Unavailable, "%v", err)
-			}
-			if exists {
-				resp.Artifact = repo + ":" + tag
-			}
-		}
-		log.Info("Imported model weights", "model", req.Model, "revision", revision, "commit", commit, "weight_bytes", resp.WeightBytes)
-		return resp, nil
-	}
-	commit, err := s.weightStore.ResolveCommit(ctx, req.Model, revision)
-	if err != nil {
-		return nil, status.Errorf(codes.Internal, "resolving %s@%s: %v", req.Model, revision, err)
-	}
-	tag := artifactTag(commit, s.imageName)
-	if len(req.Plan) > 0 {
-		if err := s.putPlan(ctx, req.Model, req.Plan); err != nil {
-			return nil, status.Errorf(codes.Unavailable, "storing the plan of %s: %v", req.Model, err)
-		}
-		// the next session loads it under the new plan (loadByName
-		// compares it with the one a loaded tag was loaded under)
-		s.setHints(req.Model, req.Plan, true)
-		log.Info("Stored the model's plan", "model", req.Model, "switches", planSwitches(req.Plan))
-	}
-	if req.Golden != nil {
-		if req.Golden.Format != "vxpu-golden/1" {
-			return nil, status.Errorf(codes.InvalidArgument, "unknown golden format %q, expected vxpu-golden/1", req.Golden.Format)
-		}
-		if err := s.putGolden(ctx, req.Model, req.Golden); err != nil {
-			return nil, status.Errorf(codes.Unavailable, "storing golden file for %s: %v", req.Model, err)
-		}
-		log.Info("Stored the model's golden reference document", "model", req.Model)
-	}
-	resp := &pb.RegisterModelResponse{Model: req.Model, Revision: revision, Commit: commit, Artifact: repo + ":" + tag}
-
-	exists, err := s.weightStore.ManifestExists(ctx, repo, tag)
-	if err != nil {
-		return nil, status.Errorf(codes.Unavailable, "%v", err)
-	}
-	if !exists {
-		// A compile outlives an impatient client: a retry attaches to it.
-		if _, err := s.flights.Do(ctx, "compile/"+repo+":"+tag, func() (string, bool, error) {
-			err := s.runCompileJob(context.WithoutCancel(ctx), req.Model, commit, repo, tag)
-			return "", false, err
-		}); err != nil {
-			if stderrors.Is(err, context.Canceled) || stderrors.Is(err, context.DeadlineExceeded) {
-				return nil, status.FromContextError(err).Err()
-			}
 			return nil, err
 		}
-		resp.Compiled = true
 	}
-	manifest, err := s.weightStore.FetchFile(ctx, repo, tag, "manifest.json")
-	if err != nil {
-		return nil, status.Errorf(codes.Internal, "reading the compiled artifact: %v", err)
-	}
-	if resp.WeightBytes, err = weightBytes(string(manifest)); err != nil {
-		return nil, status.Errorf(codes.Internal, "compiled artifact %s: %v", resp.Artifact, err)
-	}
-	log.Info("Registered model", "model", req.Model, "commit", commit, "artifact", resp.Artifact, "compiled", resp.Compiled)
-
-	s.mu.Lock()
-	if s.registeredModels == nil {
-		s.registeredModels = make(map[string]modelRef)
-	}
-	s.registeredModels[req.Model] = modelRef{Model: req.Model, Commit: commit, Artifact: repo + ":" + tag}
-	s.mu.Unlock()
-
-	return resp, nil
 }
 
 // ListModels returns every model known to the router, combining modelstore's
@@ -585,7 +475,13 @@ func compilingStatus(model, revision, imageName string) error {
 }
 
 // compileJob builds the Kubernetes Job that runs vxpu.compile for model@commit.
-func (s *Server) compileJob(model, commit, repo, tag string) *batchv1.Job {
+// The Job's deterministic name (compileJobName) is also its router Job ID so
+// multiple revisions resolving to the same commit share one Job and a moving
+// branch's older finished Jobs never shadow a newer commit.
+func (s *Server) compileJob(model, revision, commit, repo, tag string) *batchv1.Job {
+	if revision == "" {
+		revision = "main"
+	}
 	name := compileJobName(repo, tag)
 	backoff, deadline, ttl := int32(1), int64(3600), int32(86400)
 	return &batchv1.Job{
@@ -594,10 +490,12 @@ func (s *Server) compileJob(model, commit, repo, tag string) *batchv1.Job {
 			Namespace: s.namespace,
 			Labels:    map[string]string{"app": "vxpu-compile"},
 			Annotations: map[string]string{
-				"vxpu.gke-labs.dev/model":    model,
-				"vxpu.gke-labs.dev/commit":   commit,
-				"vxpu.gke-labs.dev/artifact": repo + ":" + tag,
-				"vxpu.gke-labs.dev/image":    s.imageName,
+				annotationModel:    model,
+				annotationRevision: revision,
+				annotationCommit:   commit,
+				annotationArtifact: repo + ":" + tag,
+				annotationImage:    s.imageName,
+				annotationJobKind:  jobKindImport,
 			},
 		},
 		Spec: batchv1.JobSpec{
@@ -654,7 +552,7 @@ func (s *Server) replaceCompileJob(ctx context.Context, model, revision, commit,
 	if err := jobs.Delete(ctx, name, metav1.DeleteOptions{PropagationPolicy: &background}); err != nil && !errors.IsNotFound(err) {
 		return status.Errorf(codes.Internal, "deleting finished compile job %s: %v", name, err)
 	}
-	if _, err := jobs.Create(ctx, s.compileJob(model, commit, repo, tag), metav1.CreateOptions{}); err != nil && !errors.IsAlreadyExists(err) {
+	if _, err := jobs.Create(ctx, s.compileJob(model, revision, commit, repo, tag), metav1.CreateOptions{}); err != nil && !errors.IsAlreadyExists(err) {
 		return status.Errorf(codes.Internal, "creating compile job %s: %v", name, err)
 	}
 	return compilingStatus(model, revision, s.imageName)
@@ -674,7 +572,7 @@ func (s *Server) ensureAutoCompile(ctx context.Context, model, revision, commit,
 
 	current, err := jobs.Get(ctx, name, metav1.GetOptions{})
 	if errors.IsNotFound(err) {
-		_, createErr := jobs.Create(ctx, s.compileJob(model, commit, repo, tag), metav1.CreateOptions{})
+		_, createErr := jobs.Create(ctx, s.compileJob(model, revision, commit, repo, tag), metav1.CreateOptions{})
 		if createErr == nil {
 			log.Info("Auto-triggered compile job for model without artifact for current executor image",
 				"model", model, "revision", revision, "commit", commit, "job", name, "artifact", repo+":"+tag, "image", s.imageName)
@@ -709,102 +607,11 @@ func (s *Server) ensureAutoCompile(ctx context.Context, model, revision, commit,
 	return s.replaceCompileJob(ctx, model, revision, commit, repo, tag)
 }
 
-// runCompileJob runs vxpu.compile for model@commit in a Kubernetes Job
-// (the executor image, on whatever CPU node fits) and waits for it. The
-// Job's name is derived from the artifact, so a second router call (or a
-// restarted router) attaches to a Job already running.
-func (s *Server) runCompileJob(ctx context.Context, model, commit, repo, tag string) error {
-	if err := s.checkCanCompile(); err != nil {
-		return err
-	}
-	if err := ctx.Err(); err != nil {
-		return status.FromContextError(err).Err()
-	}
-	log := klog.FromContext(ctx)
-	job := s.compileJob(model, commit, repo, tag)
-	name := job.Name
-	if err := s.createCompileJob(ctx, job); err != nil {
-		return err
-	}
-	log.Info("Compiling model", "model", model, "commit", commit, "job", name, "artifact", repo+":"+tag)
-	for {
-		current, err := s.clientset.BatchV1().Jobs(s.namespace).Get(ctx, name, metav1.GetOptions{})
-		if err != nil {
-			return status.Errorf(codes.Internal, "reading compile job %s: %v", name, err)
-		}
-		if current.Status.Succeeded > 0 {
-			log.Info("Compile job succeeded", "job", name, "summary", s.compileSummary(ctx, name))
-			return nil
-		}
-		for _, cond := range current.Status.Conditions {
-			if cond.Type == batchv1.JobFailed && cond.Status == corev1.ConditionTrue {
-				return status.Errorf(codes.Internal, "compiling %s failed (job %s: %s): %s", model, name, cond.Reason, s.compileLogTail(ctx, name, 20))
-			}
-		}
-		if why, stuck := s.compileUnschedulableFor(ctx, name); stuck {
-			return status.Errorf(codes.ResourceExhausted, "compiling %s: job %s's pod cannot be scheduled: %s", model, name, why)
-		}
-		select {
-		case <-ctx.Done():
-			return status.FromContextError(ctx.Err()).Err()
-		case <-time.After(s.compilePoll):
-		}
-	}
-}
-
 // compileJobName names the compile Job after the artifact it produces, so
 // a second router call (or a restarted router) attaches to it.
 func compileJobName(repo, tag string) string {
 	h := sha256.Sum256([]byte(repo + ":" + tag))
 	return "vxpu-compile-" + hex.EncodeToString(h[:5])
-}
-
-// createCompileJob creates the compile Job, or attaches to one already
-// running under its name. The caller only compiles when the artifact is
-// missing, so a Job of that name that has already finished is stale: a
-// failure that should be retried, or a success whose artifact has since
-// left modelstore. It is deleted and the Job created again, rather than
-// its outcome answering every register until its TTL expires.
-func (s *Server) createCompileJob(ctx context.Context, job *batchv1.Job) error {
-	jobs := s.clientset.BatchV1().Jobs(s.namespace)
-	for attempt := 0; ; attempt++ {
-		_, err := jobs.Create(ctx, job, metav1.CreateOptions{})
-		if err == nil {
-			return nil
-		}
-		if !errors.IsAlreadyExists(err) {
-			return status.Errorf(codes.Internal, "creating compile job: %v", err)
-		}
-		current, err := jobs.Get(ctx, job.Name, metav1.GetOptions{})
-		if errors.IsNotFound(err) {
-			continue // deleted in between: create it
-		}
-		if err != nil {
-			return status.Errorf(codes.Internal, "reading compile job %s: %v", job.Name, err)
-		}
-		if !jobFinished(current) {
-			return nil // running: attach
-		}
-		if attempt > 0 {
-			return status.Errorf(codes.Internal, "compile job %s finished again before it could be replaced", job.Name)
-		}
-		klog.FromContext(ctx).Info("Replacing a finished compile job: the artifact it was for is missing", "job", job.Name,
-			"succeeded", current.Status.Succeeded)
-		background := metav1.DeletePropagationBackground
-		if err := jobs.Delete(ctx, job.Name, metav1.DeleteOptions{PropagationPolicy: &background}); err != nil && !errors.IsNotFound(err) {
-			return status.Errorf(codes.Internal, "deleting finished compile job %s: %v", job.Name, err)
-		}
-		for {
-			if _, err := jobs.Get(ctx, job.Name, metav1.GetOptions{}); errors.IsNotFound(err) {
-				break
-			}
-			select {
-			case <-ctx.Done():
-				return status.FromContextError(ctx.Err()).Err()
-			case <-time.After(s.compilePoll):
-			}
-		}
-	}
 }
 
 // jobFinished reports whether a Job has completed or failed.
@@ -865,19 +672,6 @@ func (s *Server) jobPodLogTail(ctx context.Context, labelSelector string, lines 
 		return fmt.Sprintf("(reading log of %s: %v)", newest.Name, err)
 	}
 	return strings.TrimSpace(string(raw))
-}
-
-// compileSummary is the JSON summary vxpu.compile prints last, if found.
-func (s *Server) compileSummary(ctx context.Context, job string) string {
-	tail := s.compileLogTail(ctx, job, 5)
-	var last string
-	sc := bufio.NewScanner(bytes.NewReader([]byte(tail)))
-	for sc.Scan() {
-		if line := strings.TrimSpace(sc.Text()); strings.HasPrefix(line, "{") && json.Valid([]byte(line)) {
-			last = line
-		}
-	}
-	return last
 }
 
 // goldenKey returns a hash of the golden reference document for staleness comparison.

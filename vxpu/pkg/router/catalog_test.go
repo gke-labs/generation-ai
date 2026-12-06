@@ -79,6 +79,10 @@ type fakeModelstore struct {
 	importGate chan struct{}
 	// importStarted, when non-nil, is closed when an /import request arrives.
 	importStarted chan struct{}
+	// commit overrides testCommit for org/M manifests when non-empty.
+	commit string
+	// importStatus overrides the default Ready status for /models and /models/org/m when Phase is non-empty.
+	importStatus weightstore.ModelStatus
 }
 
 // registry serves the generic registry routes statistics and plans use,
@@ -156,15 +160,37 @@ func (f *fakeModelstore) handler(t *testing.T) http.Handler {
 		}
 		f.mu.Lock()
 		compiled := f.compiled
+		commit := f.commit
+		if commit == "" {
+			commit = testCommit
+		}
+		st := f.importStatus
+		if st.Phase == "" {
+			st.Phase = "Ready"
+		}
+		if st.Repo == "" {
+			st.Repo = "org/M"
+		}
+		if st.Revision == "" {
+			st.Revision = "main"
+		}
 		f.mu.Unlock()
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/models/import":
 			w.WriteHeader(http.StatusAccepted)
-			_, _ = w.Write([]byte(`{"metadata":{"name":"org/m"}}`))
+			_ = json.NewEncoder(w).Encode(map[string]any{"metadata": map[string]string{"name": "org/m"}, "status": st})
+		case r.Method == http.MethodGet && r.URL.Path == "/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]any{{"metadata": map[string]string{"name": "org/m"}, "status": st, "tags": []string{st.Revision, commit}}},
+			})
 		case r.URL.Path == "/models/org/m":
-			_, _ = w.Write([]byte(`{"status":{"phase":"Ready"}}`))
-		case r.URL.Path == "/v2/org/m/manifests/main":
-			_, _ = w.Write([]byte(`{"annotations":{"vnd.gke-labs.huggingface.commit":"` + testCommit + `"}}`))
+			_ = json.NewEncoder(w).Encode(map[string]any{"metadata": map[string]string{"name": "org/m"}, "status": st})
+		case strings.HasPrefix(r.URL.Path, "/v2/org/m/manifests/"):
+			_ = json.NewEncoder(w).Encode(weightstore.Manifest{
+				SchemaVersion: 2,
+				Annotations:   map[string]string{weightstore.AnnotationHubCommit: commit},
+				Layers:        []weightstore.Layer{{Size: max(st.BytesImported, 42)}},
+			})
 		case strings.HasPrefix(r.URL.Path, "/v2/vxpu-artifacts/org/m/manifests/"):
 			if !compiled {
 				http.NotFound(w, r)

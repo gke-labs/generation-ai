@@ -149,6 +149,18 @@ type Server struct {
 	pricingOptions machines.PricingOptions
 	// pkgBuildDedup deduplicates concurrent local-agent package compilations.
 	pkgBuildDedup *collections.Deduplicator[string, struct{}]
+	// pendingImports tracks active modelstore weight imports awaiting Kubernetes compile handoff.
+	pendingImports map[string]pendingImport
+	// localJobs holds fallback Job snapshots for non-Kubernetes mode, weights-only imports, and cached artifacts.
+	localJobs map[string]*pb.Job
+	// jobLoopCancel cancels the single background import-job reconciliation loop.
+	jobLoopCancel context.CancelFunc
+	// jobLoopDone is closed when the background import-job loop exits.
+	jobLoopDone chan struct{}
+	// jobWake signals the background import-job loop to run a reconciliation pass immediately.
+	jobWake chan struct{}
+	// closed reports whether Server.Close has been called.
+	closed bool
 }
 
 // UsePricingOptions sets the default owned-hardware pricing assumptions used
@@ -218,6 +230,8 @@ func NewServer(clientset kubernetes.Interface, namespace, imageName, accelerator
 		workerCreateTimeout:  defaultWorkerCreateTimeout,
 		pricingOptions:       machines.DefaultPricingOptions(),
 		pkgBuildDedup:        collections.NewDeduplicator[string, struct{}](),
+		pendingImports:       make(map[string]pendingImport),
+		localJobs:            make(map[string]*pb.Job),
 	}
 	s.reconciler = NewModelReconciler(s)
 	s.reconciler.Start(context.Background())
@@ -543,6 +557,7 @@ func (s *Server) removeExecutorLocked(ctx context.Context, endpoint string) {
 // and closes the local blob server. Close leaves executor pods running so a
 // restarted router can adopt them.
 func (s *Server) Close() error {
+	s.stopJobLoop()
 	if s.reconciler != nil {
 		s.reconciler.Stop()
 	}
