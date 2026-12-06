@@ -13,8 +13,6 @@ This file provides context and instructions for LLM coding agents working on the
 - **GKE Integration**: Solutions should be designed to run effectively on Google Kubernetes Engine (GKE).
 - **Clarity and Documentation**: Code should be well-documented and easy to follow, serving as a reference for users.
 - **Structured Logging**: Use `log := klog.FromContext(ctx)` for structured logging to ensure operational visibility. Always pass context down and use structured fields (e.g., `log.Info("message", "key", value)`) instead of formatted strings.
-- **Testability**: Ensure that implementations are well-tested, including end-to-end tests where appropriate.
-- **Testing**: prefer an end-to-end test over a unit test per file. In Go, correctness comes mostly from compiling, vetting and linting plus the e2e suites under `tests/e2e`; do not write unit tests that restate the main code. In Python, which has no strict compiler, a unit test may be needed for behaviour no e2e reaches; keep it to that behaviour. Test code (`*_test.py`, `*_test.go`) must be correct and readable but is held to a lower standard than production code: no input validation beyond what catches real mistakes, simple structure is fine, and test code needs no tests of its own.
 - **Python types**: annotate function parameters and returns, dataclass fields, and every document that crosses a process or language boundary (the kernel table, the plan file, the run record) as a `TypedDict` or a dataclass with its schema version. New modules start with `# pyright: strict`; an existing function is annotated when a change touches it; do not open annotation-only PRs over old code. Tensors are `torch.Tensor`; use `typing.Protocol` for the few duck-typed seams rather than `Any`. The presubmit runs pyright (strict on files that opt in, basic elsewhere), so annotations are checked, not decorative.
 - **Dumb executors and Python complexity**:
     - Keep decision and checking logic in one place in Go. Python executors report facts and execute explicit instructions.
@@ -38,6 +36,15 @@ This file provides context and instructions for LLM coding agents working on the
     - Give every proto message, field, and option a clear comment that defines what it means and what follows from it.
     - Return repeated `Info` messages rather than scalar maps for descriptive replies.
     - Do not add backward-compatibility or migration machinery before 1.0.
+
+## Tests
+
+- Write tests that verify real behavior and realistic failure modes rather than checking static constants, embedded CSS strings, or hardcoded HTML template copy.
+- Because Go is a compiled language, tests that merely mirror code structure add no value (the compiler already catches that). In Go, correctness comes mostly from compiling, vetting, and linting plus the e2e suites under `tests/e2e`.
+- Prefer end-to-end tests over unit tests, reserving unit tests for truly complicated logic (such as a bin-packing algorithm).
+- Avoid adding test-only constructor seams or heavy fake scaffolding just to unit-test simple wiring fixes.
+- In Python, which has no strict compiler, add a unit test only for behavior that no e2e test reaches.
+- Keep test code (`*_test.py`, `*_test.go`) correct and readable, at a lower bar than production code. Skip input validation beyond what catches real mistakes, keep the structure simple, and do not write tests for test code.
 
 ## Writing
 
