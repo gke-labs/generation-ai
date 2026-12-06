@@ -734,9 +734,14 @@ func (s *Server) getOrStartPod(ctx context.Context, modelID string, want *Placem
 			}
 			resources = corev1.ResourceRequirements{
 				Requests: corev1.ResourceList{
-					corev1.ResourceCPU:              placement.CPU,
-					corev1.ResourceMemory:           placement.Memory,
-					corev1.ResourceEphemeralStorage: resource.MustParse("60Gi"),
+					corev1.ResourceCPU:    placement.CPU,
+					corev1.ResourceMemory: placement.Memory,
+					// Request 4Gi of ephemeral storage so executor pods schedule on
+					// standard 100 GB boot-disk GPU nodes and pack onto multi-GPU nodes.
+					// Executors stream weights into memory and stage only compact
+					// compiled artifacts and compile scratch in /tmp/vxpu.
+					// The work emptyDir still allows up to 80Gi on nodes with larger disks.
+					corev1.ResourceEphemeralStorage: resource.MustParse("4Gi"),
 				},
 				Limits: corev1.ResourceList{
 					corev1.ResourceMemory:                 placement.MemoryLimit,
