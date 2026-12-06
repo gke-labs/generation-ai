@@ -65,6 +65,13 @@ header .meta {
   font-size: 13px;
 }
 
+header .controls-group {
+  display: inline-flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
 header #aborted {
   color: #b3261e;
 }
@@ -81,11 +88,24 @@ select {
   cursor: pointer;
 }
 
+button:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+
+button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
 button.primary {
   background: var(--accent);
   color: #fff;
   border-color: var(--accent);
   min-width: 72px;
+}
+
+button.primary:hover:not(:disabled) {
+  filter: brightness(0.95);
 }
 
 input[type=range] {
@@ -109,17 +129,77 @@ main {
 
 .cell {
   display: grid;
-  grid-template-columns: 64px 1fr;
+  grid-template-columns: 80px 1fr;
   gap: 0 8px;
   margin: 10px 0;
+}
+
+.cell .gutter {
+  display: flex;
+  align-items: flex-start;
+  justify-content: flex-end;
+  gap: 4px;
+  padding-top: 4px;
+}
+
+.cell .cell-run {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  line-height: 1;
+  border-radius: 50%;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.cell.code:hover .cell-run:not(:disabled),
+.cell.selected .cell-run:not(:disabled) {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+.cell .cell-run:hover:not(:disabled) {
+  background: var(--accent);
+  color: #fff;
+  border-color: var(--accent);
+}
+
+.cell.running .cell-run:not(:disabled) {
+  color: var(--run);
+  border-color: var(--run);
 }
 
 .cell .prompt {
   color: var(--muted);
   font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
   text-align: right;
-  padding-top: 6px;
+  padding-top: 2px;
   white-space: pre;
+}
+
+.cell.markdown .prompt {
+  padding-top: 6px;
+}
+
+.cell .input {
+  background: var(--input);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 10px;
+}
+
+.cell.code .input {
+  cursor: pointer;
+}
+
+.cell.selected .input {
+  border-left: 3px solid var(--accent);
 }
 
 .cell.running .prompt {
@@ -128,13 +208,6 @@ main {
 
 .cell.running .input {
   border-left: 3px solid var(--run);
-}
-
-.cell .input {
-  background: var(--input);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  padding: 6px 10px;
 }
 
 .cell.markdown .body {

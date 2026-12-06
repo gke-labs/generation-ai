@@ -19,9 +19,18 @@ limitations under the License.
 <link rel="stylesheet" href="player.css">
 <header>
   <h1>__TITLE__</h1>
-  <button class="primary" id="play">Play</button>
-  <label>speed <select id="speed"><option>1</option><option>2</option><option selected>4</option><option>8</option><option>16</option></select>×</label>
-  <label>cap gaps at <select id="gap"><option value="0.5">0.5 s</option><option value="2" selected>2 s</option><option value="5">5 s</option><option value="1e9">no cap</option></select></label>
+  <div class="controls-group" role="group" aria-label="Step-through controls">
+    <button class="primary" id="next-cell" title="Run selected or next cell (Shift+Enter)">&#9654; Run Cell</button>
+    <button id="prev-cell" title="Step back one cell">&lsaquo; Prev</button>
+    <button id="reset" title="Clear outputs and reset notebook">Reset</button>
+    <button id="show-all" title="Show all recorded outputs">Show All</button>
+    <span class="meta" id="cell-progress"></span>
+  </div>
+  <div class="controls-group" role="group" aria-label="Continuous playback">
+    <button id="play" title="Play or pause continuous replay (Space)">Play</button>
+    <label>speed <select id="speed"><option>1</option><option>2</option><option selected>4</option><option>8</option><option>16</option></select>×</label>
+    <label>cap gaps at <select id="gap"><option value="0.5">0.5 s</option><option value="2" selected>2 s</option><option value="5">5 s</option><option value="1e9">no cap</option></select></label>
+  </div>
   <input type="range" id="seek" min="0" max="1000" value="0">
   <span class="meta" id="time"></span>
   <label><input type="checkbox" id="follow" checked> follow</label>

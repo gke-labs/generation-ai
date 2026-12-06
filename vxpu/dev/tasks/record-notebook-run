@@ -24,9 +24,10 @@ cadence. The result is:
     <name>.recording.json   the stripped cells plus the timestamped events
     <name>.html             a self-contained player: cells rendered like a
                             notebook, outputs appear on schedule, with
-                            play/pause, speed, idle-gap capping (a
-                            12-minute model load becomes seconds) and a
-                            scrubber
+                            cell-by-cell step-through (Shift+Enter, per-cell
+                            run, prev/reset/show-all), play/pause, speed,
+                            idle-gap capping (a 12-minute model load becomes
+                            seconds), and a scrubber
 
     .venv/bin/python dev/tasks/record-notebook-run examples/gemma4/gemma4-on-vxpu.ipynb
 
@@ -38,6 +39,7 @@ notebook's own requirements apply as usual.
 
 import argparse
 import datetime
+import functools
 import html
 import json
 import os
@@ -45,20 +47,17 @@ import re
 import sys
 import time
 
-import mistune
-import nbformat
-from nbclient import NotebookClient
-from nbclient.exceptions import CellExecutionError, CellTimeoutError, DeadKernelError
-from pygments import highlight
-from pygments.formatters import HtmlFormatter
-from pygments.lexers import PythonLexer
-
 # CSI sequences and OSC strings; \r and \b are kept for the player, which
 # applies them the way a notebook output area does.
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
-MARKDOWN = mistune.create_markdown(plugins=["table", "strikethrough"])
-FORMATTER = HtmlFormatter(nowrap=True)
 DEFAULT_OUT = os.path.join(os.path.expanduser("~"), ".cache", "vxpu", "recordings")
+
+
+@functools.lru_cache(maxsize=1)
+def _markdown():
+    import mistune
+
+    return mistune.create_markdown(plugins=["table", "strikethrough"])
 
 
 def strip_ansi(text):
@@ -70,7 +69,7 @@ def render_mime(data):
     if "text/html" in data:
         return {"html": "".join(data["text/html"])}
     if "text/markdown" in data:
-        return {"html": MARKDOWN("".join(data["text/markdown"]))}
+        return {"html": _markdown()("".join(data["text/markdown"]))}
     if "image/png" in data:
         return {"html": f'<img src="data:image/png;base64,{data["image/png"]}">'}
     if "text/plain" in data:
@@ -78,51 +77,62 @@ def render_mime(data):
     return {"html": f"<pre>{html.escape(', '.join(sorted(data)))}</pre>"}
 
 
-class RecordingClient(NotebookClient):
-    """nbclient that logs every kernel message with a timestamp."""
+def _make_recording_client(nb, events, **kwargs):
+    from nbclient import NotebookClient
 
-    def __init__(self, nb, events, **kwargs):
-        super().__init__(nb, **kwargs)
-        self._events = events
-        self._t0 = time.monotonic()
+    class RecordingClient(NotebookClient):
+        """nbclient that logs every kernel message with a timestamp."""
 
-    def process_message(self, msg, cell, cell_index):
-        content = msg["content"]
-        kind = msg["msg_type"]
-        event = None
-        if kind == "execute_input":
-            event = {"type": "input", "count": content.get("execution_count")}
-        elif kind == "stream":
-            event = {"type": "stream", "name": content["name"],
-                     "text": strip_ansi(content["text"])}
-        elif kind in ("execute_result", "display_data", "update_display_data"):
-            event = {"type": "update" if kind == "update_display_data" else "display",
-                     **render_mime(content.get("data", {}))}
-            display_id = (content.get("transient") or {}).get("display_id")
-            if display_id:
-                event["display_id"] = display_id
-        elif kind == "error":
-            event = {"type": "error", "text": strip_ansi(
-                "\n".join(content.get("traceback", [])) or
-                f"{content.get('ename')}: {content.get('evalue')}")}
-        elif kind == "clear_output":
-            # wait=True clears only when the next output arrives (the
-            # flicker-free refresh idiom); the player honours it.
-            event = {"type": "clear", "wait": bool(content.get("wait"))}
-        elif kind == "status":
-            event = {"type": "status", "state": content["execution_state"]}
-        if event is not None:
-            event["t"] = round(time.monotonic() - self._t0, 3)
-            event["cell"] = cell_index
-            self._events.append(event)
-        return super().process_message(msg, cell, cell_index)
+        def __init__(self, nb, events, **kwargs):
+            super().__init__(nb, **kwargs)
+            self._events = events
+            self._t0 = time.monotonic()
+
+        def process_message(self, msg, cell, cell_index):
+            content = msg["content"]
+            kind = msg["msg_type"]
+            event = None
+            if kind == "execute_input":
+                event = {"type": "input", "count": content.get("execution_count")}
+            elif kind == "stream":
+                event = {"type": "stream", "name": content["name"],
+                         "text": strip_ansi(content["text"])}
+            elif kind in ("execute_result", "display_data", "update_display_data"):
+                event = {"type": "update" if kind == "update_display_data" else "display",
+                         **render_mime(content.get("data", {}))}
+                display_id = (content.get("transient") or {}).get("display_id")
+                if display_id:
+                    event["display_id"] = display_id
+            elif kind == "error":
+                event = {"type": "error", "text": strip_ansi(
+                    "\n".join(content.get("traceback", [])) or
+                    f"{content.get('ename')}: {content.get('evalue')}")}
+            elif kind == "clear_output":
+                # wait=True clears only when the next output arrives (the
+                # flicker-free refresh idiom); the player honours it.
+                event = {"type": "clear", "wait": bool(content.get("wait"))}
+            elif kind == "status":
+                event = {"type": "status", "state": content["execution_state"]}
+            if event is not None:
+                event["t"] = round(time.monotonic() - self._t0, 3)
+                event["cell"] = cell_index
+                self._events.append(event)
+            return super().process_message(msg, cell, cell_index)
+
+    return RecordingClient(nb, events, **kwargs)
 
 
 def record(path, timeout, kernel_name, allow_errors):
+    import nbformat
+    from nbclient.exceptions import CellExecutionError, CellTimeoutError, DeadKernelError
+    from pygments import highlight
+    from pygments.formatters import HtmlFormatter
+    from pygments.lexers import PythonLexer
+
     nb = nbformat.read(path, as_version=4)
     events = []
     kernel = kernel_name or nb.metadata.get("kernelspec", {}).get("name", "python3")
-    client = RecordingClient(
+    client = _make_recording_client(
         nb, events, timeout=timeout, kernel_name=kernel,
         allow_errors=allow_errors,
         resources={"metadata": {"path": os.path.dirname(os.path.abspath(path)) or "."}})
@@ -138,14 +148,15 @@ def record(path, timeout, kernel_name, allow_errors):
         aborted = f"{type(e).__name__}: {detail[-1] if detail else ''}"
         print(f"run aborted ({aborted}); writing the partial recording",
               file=sys.stderr)
+    formatter = HtmlFormatter(nowrap=True)
     cells = []
     for i, cell in enumerate(nb.cells):
         source = "".join(cell.source)
         if cell.cell_type == "markdown":
-            cells.append({"type": "markdown", "html": MARKDOWN(source)})
+            cells.append({"type": "markdown", "html": _markdown()(source)})
         elif cell.cell_type == "code":
             cells.append({"type": "code", "source": source,
-                          "html": highlight(source, PythonLexer(), FORMATTER)})
+                          "html": highlight(source, PythonLexer(), formatter)})
         else:
             cells.append({"type": "raw", "html": f"<pre>{html.escape(source)}</pre>"})
     duration = events[-1]["t"] if events else 0.0
