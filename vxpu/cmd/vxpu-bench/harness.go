@@ -82,6 +82,8 @@ type Config struct {
 	OptimizedTokens int
 	// WarmupTokens is the number of warmup decode tokens run before timing.
 	WarmupTokens int
+	// ProfileDecodeSteps is the number of post-warmup decode steps traced for EXPLAIN ANALYZE after the timed optimized run (0 disables).
+	ProfileDecodeSteps int
 	// MaxCacheLen is the maximum KV cache length passed to vxpu.export.
 	MaxCacheLen int
 	// MachineKind overrides the auto-detected target machine kind when non-empty.
@@ -157,6 +159,8 @@ type Harness struct {
 	agentAddr string
 	// routerAddr is the host:port address of the managed vxpu-router server.
 	routerAddr string
+	// routerAdminAddr is the host:port address of the managed vxpu-router admin Executor gRPC server.
+	routerAdminAddr string
 	// routerMgmtURL is the HTTP base URL of the managed vxpu-router management server.
 	routerMgmtURL string
 	// detectedMachine is the matched catalog machine name (such as "g2-standard-8"), when known.
@@ -561,14 +565,15 @@ func (h *Harness) StartServices(ctx context.Context) error {
 	}
 	klog.FromContext(ctx).Info("Seeded modelstore from package store", "packageStoreDir", h.packageStoreDir, "tags", seeded, "compilerVersion", h.compilerVersion)
 
-	ports, err := pickFreePorts(4)
+	ports, err := pickFreePorts(5)
 	if err != nil {
 		return fmt.Errorf("picking service ports: %w", err)
 	}
-	msPort, agentPort, routerPort, mgmtPort := ports[0], ports[1], ports[2], ports[3]
+	msPort, agentPort, routerPort, adminPort, mgmtPort := ports[0], ports[1], ports[2], ports[3], ports[4]
 	h.modelstoreURL = fmt.Sprintf("http://127.0.0.1:%d", msPort)
 	h.agentAddr = fmt.Sprintf("127.0.0.1:%d", agentPort)
 	h.routerAddr = fmt.Sprintf("127.0.0.1:%d", routerPort)
+	h.routerAdminAddr = fmt.Sprintf("127.0.0.1:%d", adminPort)
 	h.routerMgmtURL = fmt.Sprintf("http://127.0.0.1:%d", mgmtPort)
 
 	msArgs := []string{"serve", "--port", strconv.Itoa(msPort), "--blob-store", h.blobsDir}
@@ -596,6 +601,7 @@ func (h *Harness) StartServices(ctx context.Context) error {
 
 	routerArgs := []string{
 		"--port", strconv.Itoa(routerPort),
+		"--admin-port", strconv.Itoa(adminPort),
 		"--mgmt-port", strconv.Itoa(mgmtPort),
 		"--agent", h.agentAddr,
 		"--modelstore", h.modelstoreURL,
@@ -683,6 +689,12 @@ func (h *Harness) RunVxpu(ctx context.Context, args ...string) error {
 
 // Ask invokes vxpu ask with --json and decodes the structured response.
 func (h *Harness) Ask(ctx context.Context, artDir, planPath, promptIDs string, maxNewTokens int) (AskRun, error) {
+	return h.AskWithProfile(ctx, artDir, planPath, promptIDs, maxNewTokens, 0)
+}
+
+// AskWithProfile invokes vxpu ask with --json and an optional post-timed-turn
+// decode kernel profiling window for EXPLAIN ANALYZE.
+func (h *Harness) AskWithProfile(ctx context.Context, artDir, planPath, promptIDs string, maxNewTokens, profileDecodeSteps int) (AskRun, error) {
 	args := []string{
 		"ask",
 		"--router", h.routerAddr,
@@ -692,6 +704,12 @@ func (h *Harness) Ask(ctx context.Context, artDir, planPath, promptIDs string, m
 		"--warmup", strconv.Itoa(h.cfg.WarmupTokens),
 		"--max-new-tokens", strconv.Itoa(maxNewTokens),
 		"--json",
+	}
+	if profileDecodeSteps > 0 {
+		args = append(args, "--profile-decode-steps", strconv.Itoa(profileDecodeSteps))
+		if h.routerAdminAddr != "" {
+			args = append(args, "--admin-router", h.routerAdminAddr)
+		}
 	}
 	cmd := exec.CommandContext(ctx, filepath.Join(h.binDir, "vxpu"), args...)
 	cmd.Dir = h.repoRoot

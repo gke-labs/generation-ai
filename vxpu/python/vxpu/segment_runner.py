@@ -375,6 +375,7 @@ class SegmentRunner(torch.nn.Module):
         self._recorder: SegmentRecorder | None = None
         self._execution_record: ExecutionRecord | None = None
         self._capture: tuple[Collection[str], dict[str, CapturedExample]] | None = None
+        self._trace_segments: bool = False
         split_order = [
             name for name, sub in split.named_children()
             if name.startswith("submod_") and isinstance(getattr(sub, "_orig_mod", sub), torch.fx.GraphModule)
@@ -389,6 +390,10 @@ class SegmentRunner(torch.nn.Module):
     def set_execution_record(self, record: ExecutionRecord | None) -> None:
         """Installs or clears the active run-record execution collector."""
         self._execution_record = record
+
+    def set_trace_segments(self, enabled: bool) -> None:
+        """Enables or disables torch.profiler segment boundary markers during step execution."""
+        self._trace_segments = enabled
 
     def local_host_sites(self, remote_nodes: Mapping[tuple[str, int], object]) -> tuple[str, ...]:
         """Returns planner call-site IDs for host segments served locally."""
@@ -447,7 +452,8 @@ class SegmentRunner(torch.nn.Module):
             recorder = self._recorder
             exec_record = self._execution_record
             capture = self._capture
-            if recorder is None and exec_record is None and capture is None:
+            trace_segments = self._trace_segments
+            if recorder is None and exec_record is None and capture is None and not trace_segments:
                 for segment in self.segments:
                     run_segment(segment, env)
             else:
@@ -457,7 +463,11 @@ class SegmentRunner(torch.nn.Module):
                     seg_inputs: tuple[SlotValue, ...] | None = None
                     if capture is not None and segment.name in capture[0]:
                         seg_inputs = tuple(_clone_value(env[i]) for i in segment.input_slots)
-                    out = run_segment(segment, env, exec_record)
+                    if trace_segments:
+                        with torch.profiler.record_function(f"vxpu.segment:{segment.name}"):
+                            out = run_segment(segment, env, exec_record)
+                    else:
+                        out = run_segment(segment, env, exec_record)
                     if capture is not None and seg_inputs is not None:
                         capture[1][segment.name] = (seg_inputs, _clone_segment_output(out))
                     if recorder is not None:

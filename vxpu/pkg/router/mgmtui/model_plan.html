@@ -393,6 +393,47 @@
     border: 1px dashed var(--border);
     border-radius: 6px;
   }
+  .explain-leaf-row.explain-kind-unattributed {
+    border-color: rgba(210, 153, 34, 0.55);
+    background: rgba(210, 153, 34, 0.06);
+  }
+  .explain-hotspot {
+    border-color: rgba(248, 81, 73, 0.55) !important;
+    background: rgba(248, 81, 73, 0.06) !important;
+  }
+  tr.explain-hotspot td {
+    background: rgba(248, 81, 73, 0.07);
+  }
+  .explain-metric-actual {
+    min-width: 112px;
+    text-align: right;
+    font-weight: 600;
+    color: var(--teal, #39c5cf);
+  }
+  .explain-metric-ratio {
+    min-width: 118px;
+    text-align: right;
+  }
+  .explain-bar-stack {
+    display: inline-flex;
+    flex-direction: column;
+    gap: 2px;
+    width: 84px;
+  }
+  .explain-bar-track-sm {
+    display: block;
+    width: 84px;
+    height: 4px;
+    background: rgba(139, 148, 158, 0.2);
+    border-radius: 999px;
+    overflow: hidden;
+  }
+  .bar-actual {
+    background: #39c5cf;
+  }
+  .bar-actual-hot {
+    background: #f85149;
+  }
   .explain-left {
     display: flex;
     flex-wrap: wrap;
@@ -761,12 +802,28 @@
 
   {{if and .ExplainTree .ExplainTree.Root}}
     <div class="explain-summary-bar">
+      {{if .ExplainTree.HasActuals}}
+        <span class="badge badge-green">EXPLAIN ANALYZE</span>
+      {{else}}
+        <span class="badge badge-blue">EXPLAIN</span>
+      {{end}}
       <span class="badge badge-blue">{{derivationLabel .ExplainTree.Derivation}}</span>
       {{if gt .ExplainTree.LayerCount 0}}
         <span><strong>{{.ExplainTree.LayerCount}}</strong> layers &rarr; <strong>{{.ExplainTree.CollapsedGroupCount}}</strong> {{if eq .ExplainTree.CollapsedGroupCount 1}}group{{else}}groups{{end}}</span>
       {{end}}
       {{if gt .ExplainTree.TotalPredictedMs 0.0}}
-        <span class="mono">Predicted step: <strong>{{formatLatency .ExplainTree.TotalPredictedMs}}</strong></span>
+        <span class="mono">Predicted: <strong>{{formatLatency .ExplainTree.TotalPredictedMs}}</strong></span>
+      {{end}}
+      {{if .ExplainTree.HasActuals}}
+        <span class="mono">Actual: <strong>{{formatLatency .ExplainTree.GetTotalActualMs}}</strong></span>
+        {{if .ExplainTree.ActualPredictedRatio}}
+          <span class="badge {{ratioBadgeClass .ExplainTree.Root}} mono">{{formatRatio .ExplainTree.GetActualPredictedRatio}} ({{formatDeltaMs .ExplainTree.Root.GetActualDeltaMs}})</span>
+        {{end}}
+        <span class="mono muted">GPU kernels: {{.ExplainTree.TotalKernelCount}} ({{formatLatency .ExplainTree.GetTotalKernelMs}})</span>
+        <span class="mono muted">Unattributed/overhead: {{formatLatency .ExplainTree.GetUnattributedMs}}</span>
+        {{if gt .ExplainTree.ProfiledSteps 0}}
+          <span class="muted">{{.ExplainTree.ProfiledSteps}} {{if eq .ExplainTree.ProfiledSteps 1}}step{{else}}steps{{end}}{{if .ExplainTree.ProfileDevice}} &middot; {{.ExplainTree.ProfileDevice}}{{end}}{{if .ExplainTree.ProfileBackend}} &middot; {{.ExplainTree.ProfileBackend}}{{end}}</span>
+        {{end}}
       {{end}}
       {{if gt .ExplainTree.TotalActiveBytes 0}}
         <span class="mono">Active read: <strong>{{formatExplainBytes .ExplainTree.TotalActiveBytes}}</strong>/tok</span>
@@ -779,11 +836,15 @@
         <span><span class="legend-dot bar-compute"></span>compute</span>
         <span><span class="legend-dot bar-launch"></span>launch</span>
         <span><span class="legend-dot bar-network"></span>network</span>
+        {{if .ExplainTree.HasActuals}}
+          <span><span class="legend-dot bar-actual"></span>actual</span>
+          <span><span class="legend-dot bar-actual-hot"></span>hotspot</span>
+        {{end}}
       </span>
     </div>
 
     <div class="explain-tree">
-      {{template "explain-node" .ExplainTree.Root}}
+      {{template "explain-node" (explainCtx .ExplainTree.Root .ExplainTree.HasActuals)}}
     </div>
   {{else}}
   <div class="card">
@@ -809,40 +870,89 @@
 </html>
 
 {{define "explain-metrics"}}
+{{- $n := .Node -}}
 <span class="explain-metrics">
   <span class="explain-metric-time mono">
-    {{formatLatency .PredictedMs}}
-    {{if and (gt .RepeatCount 1) (gt .PerLayerMs 0.0)}}
-      <span class="explain-sub">{{formatLatency .PerLayerMs}}/layer &times;{{.RepeatCount}}</span>
+    {{if nodeIsUnattributed $n}}
+      <span class="muted">&mdash;</span>
+    {{else}}
+      {{formatLatency $n.PredictedMs}}
+      {{if and (gt $n.RepeatCount 1) (gt $n.PerLayerMs 0.0)}}
+        <span class="explain-sub">{{formatLatency $n.PerLayerMs}}/layer &times;{{$n.RepeatCount}}</span>
+      {{end}}
     {{end}}
   </span>
+  {{if .HasActuals}}
+  <span class="explain-metric-actual mono">
+    {{if nodeHasActuals $n}}
+      {{formatLatency $n.GetActualMs}}
+      {{if and (gt $n.RepeatCount 1) $n.ActualPerLayerMs}}
+        <span class="explain-sub">{{formatLatency $n.GetActualPerLayerMs}}/layer &times;{{$n.RepeatCount}}</span>
+      {{else if gt $n.ActualKernelCount 0}}
+        <span class="explain-sub">{{$n.ActualKernelCount}} {{if eq $n.ActualKernelCount 1}}kernel{{else}}kernels{{end}}{{if attributionLabel $n.AttributionMethod}} &middot; {{attributionLabel $n.AttributionMethod}}{{end}}</span>
+      {{end}}
+    {{else}}
+      <span class="muted">&mdash;</span>
+    {{end}}
+  </span>
+  <span class="explain-metric-ratio mono">
+    {{if nodeHasActuals $n}}
+      {{if $n.ActualPredictedRatio}}
+        <span class="badge {{ratioBadgeClass $n}}">{{formatRatio $n.GetActualPredictedRatio}}</span>
+        <span class="explain-sub">{{formatDeltaMs $n.GetActualDeltaMs}}</span>
+      {{else if nodeIsUnattributed $n}}
+        <span class="badge {{ratioBadgeClass $n}}">unattributed</span>
+        <span class="explain-sub">{{printf "%.1f%%" $n.GetActualPercentOfStep}} actual</span>
+      {{else}}
+        <span class="muted">&mdash;</span>
+      {{end}}
+    {{else}}
+      <span class="muted">&mdash;</span>
+    {{end}}
+  </span>
+  {{end}}
   <span class="explain-metric-pct mono">
-    <span class="explain-pct-val">{{printf "%.1f%%" .PercentOfStep}}</span>
-    <span class="explain-bar-track"><span class="explain-bar-fill {{bottleneckBarClass .Bottleneck}}" style="width:{{printf "%.1f" (clampPct .PercentOfStep)}}%"></span></span>
+    {{if .HasActuals}}
+      <span class="explain-pct-val">
+        {{if nodeHasActuals $n}}{{printf "%.1f%%" $n.GetActualPercentOfStep}}{{else}}{{printf "%.1f%%" $n.PercentOfStep}}{{end}}
+        {{if and (nodeHasActuals $n) (not (nodeIsUnattributed $n))}}<span class="explain-sub">{{printf "%.1f%%" $n.PercentOfStep}} pred</span>{{end}}
+      </span>
+      <span class="explain-bar-stack">
+        <span class="explain-bar-track-sm" title="Predicted {{printf "%.1f%%" $n.PercentOfStep}}"><span class="explain-bar-fill {{bottleneckBarClass $n.Bottleneck}}" style="width:{{printf "%.1f" (clampPct $n.PercentOfStep)}}%"></span></span>
+        {{if nodeHasActuals $n}}
+          <span class="explain-bar-track-sm" title="Actual {{printf "%.1f%%" $n.GetActualPercentOfStep}}"><span class="explain-bar-fill {{if isExplainHotspot $n}}bar-actual-hot{{else}}bar-actual{{end}}" style="width:{{printf "%.1f" (clampPct $n.GetActualPercentOfStep)}}%"></span></span>
+        {{end}}
+      </span>
+    {{else}}
+      <span class="explain-pct-val">{{printf "%.1f%%" $n.PercentOfStep}}</span>
+      <span class="explain-bar-track"><span class="explain-bar-fill {{bottleneckBarClass $n.Bottleneck}}" style="width:{{printf "%.1f" (clampPct $n.PercentOfStep)}}%"></span></span>
+    {{end}}
   </span>
   <span class="explain-metric-bytes mono">
-    {{if gt .ActiveBytes 0}}
-      {{formatExplainBytes .ActiveBytes}}
-      {{if gt .RepeatCount 1}}
-        <span class="explain-sub">{{perLayerBytes .ActiveBytes .RepeatCount}}/layer</span>
+    {{if gt $n.ActiveBytes 0}}
+      {{formatExplainBytes $n.ActiveBytes}}
+      {{if gt $n.RepeatCount 1}}
+        <span class="explain-sub">{{perLayerBytes $n.ActiveBytes $n.RepeatCount}}/layer</span>
       {{end}}
-    {{else if gt .TotalBytes 0}}
+    {{else if gt $n.TotalBytes 0}}
       0 B
-      <span class="explain-sub">{{formatExplainBytes .TotalBytes}} res</span>
+      <span class="explain-sub">{{formatExplainBytes $n.TotalBytes}} res</span>
     {{else}}
       &mdash;
     {{end}}
   </span>
-  {{if bottleneckLabel .Bottleneck}}
-    <span class="badge {{bottleneckClass .Bottleneck}}">{{bottleneckLabel .Bottleneck}}</span>
+  {{if bottleneckLabel $n.Bottleneck}}
+    <span class="badge {{bottleneckClass $n.Bottleneck}}">{{bottleneckLabel $n.Bottleneck}}</span>
   {{end}}
-  {{if .Device}}
-    <span class="explain-metric-device" title="{{.Device}}">{{.Device}}</span>
+  {{if $n.Device}}
+    <span class="explain-metric-device" title="{{$n.Device}}">{{$n.Device}}</span>
   {{end}}
 </span>
 {{end}}
 
 {{define "explain-op-table"}}
+{{- $parent := .Node -}}
+{{- $hasActuals := .HasActuals -}}
 <div class="explain-table-wrap">
   <table class="explain-op-table">
     <thead>
@@ -850,14 +960,18 @@
         <th>Op / Module</th>
         <th>Kernel Body</th>
         <th>Bottleneck</th>
-        <th class="num">Active Bytes{{if gt .RepeatCount 1}} (Total / Layer){{end}}</th>
-        <th class="num">Predicted{{if gt .RepeatCount 1}} (Total / Layer){{end}}</th>
+        <th class="num">Active Bytes{{if gt $parent.RepeatCount 1}} (Total / Layer){{end}}</th>
+        <th class="num">Predicted{{if gt $parent.RepeatCount 1}} (Total / Layer){{end}}</th>
+        {{if $hasActuals}}
+        <th class="num">Actual{{if gt $parent.RepeatCount 1}} (Total / Layer){{end}}</th>
+        <th class="num">Ratio / Delta</th>
+        {{end}}
         <th>Share of Step</th>
       </tr>
     </thead>
     <tbody>
-      {{range .Children}}
-      <tr>
+      {{range $parent.Children}}
+      <tr{{if and $hasActuals (isExplainHotspot .)}} class="explain-hotspot"{{end}}>
         <td>
           <div class="mono"><strong>{{.Label}}</strong>{{if .Op}} <span class="muted">{{.Op}}</span>{{end}}</div>
           {{if or .Site .Detail}}
@@ -888,10 +1002,46 @@
           <strong>{{formatLatency .PredictedMs}}</strong>
           {{if and (gt .RepeatCount 1) (gt .PerLayerMs 0.0)}}<span class="explain-sub">{{formatLatency .PerLayerMs}}/layer</span>{{end}}
         </td>
+        {{if $hasActuals}}
+        <td class="num mono">
+          {{if nodeHasActuals .}}
+            <strong>{{formatLatency .GetActualMs}}</strong>
+            {{if and (gt .RepeatCount 1) .ActualPerLayerMs}}
+              <span class="explain-sub">{{formatLatency .GetActualPerLayerMs}}/layer</span>
+            {{else if gt .ActualKernelCount 0}}
+              <span class="explain-sub">{{.ActualKernelCount}}k{{if attributionLabel .AttributionMethod}} &middot; {{attributionLabel .AttributionMethod}}{{end}}</span>
+            {{end}}
+          {{else}}
+            <span class="muted">&mdash;</span>
+          {{end}}
+        </td>
+        <td class="num mono">
+          {{if nodeHasActuals .}}
+            {{if .ActualPredictedRatio}}
+              <span class="badge {{ratioBadgeClass .}}">{{formatRatio .GetActualPredictedRatio}}</span>
+              <span class="explain-sub">{{formatDeltaMs .GetActualDeltaMs}}</span>
+            {{else}}
+              <span class="muted">&mdash;</span>
+            {{end}}
+          {{else}}
+            <span class="muted">&mdash;</span>
+          {{end}}
+        </td>
+        {{end}}
         <td>
           <span class="explain-metric-pct mono">
-            <span class="explain-pct-val">{{printf "%.1f%%" .PercentOfStep}}</span>
-            <span class="explain-bar-track"><span class="explain-bar-fill {{bottleneckBarClass .Bottleneck}}" style="width:{{printf "%.1f" (clampPct .PercentOfStep)}}%"></span></span>
+            {{if $hasActuals}}
+              <span class="explain-pct-val">{{if nodeHasActuals .}}{{printf "%.1f%%" .GetActualPercentOfStep}}{{else}}{{printf "%.1f%%" .PercentOfStep}}{{end}}</span>
+              <span class="explain-bar-stack">
+                <span class="explain-bar-track-sm"><span class="explain-bar-fill {{bottleneckBarClass .Bottleneck}}" style="width:{{printf "%.1f" (clampPct .PercentOfStep)}}%"></span></span>
+                {{if nodeHasActuals .}}
+                  <span class="explain-bar-track-sm"><span class="explain-bar-fill {{if isExplainHotspot .}}bar-actual-hot{{else}}bar-actual{{end}}" style="width:{{printf "%.1f" (clampPct .GetActualPercentOfStep)}}%"></span></span>
+                {{end}}
+              </span>
+            {{else}}
+              <span class="explain-pct-val">{{printf "%.1f%%" .PercentOfStep}}</span>
+              <span class="explain-bar-track"><span class="explain-bar-fill {{bottleneckBarClass .Bottleneck}}" style="width:{{printf "%.1f" (clampPct .PercentOfStep)}}%"></span></span>
+            {{end}}
           </span>
         </td>
       </tr>
@@ -902,68 +1052,70 @@
 {{end}}
 
 {{define "explain-node"}}
-  {{if eq .Kind 1}}
+{{- $n := .Node -}}
+{{- $hasActuals := .HasActuals -}}
+  {{if eq $n.Kind 1}}
   <details class="explain-node explain-kind-step" open>
     <summary>
       <span class="explain-left">
         <span class="badge badge-blue">step</span>
-        <span class="explain-title">{{.Label}}</span>
+        <span class="explain-title">{{$n.Label}}</span>
       </span>
       {{template "explain-metrics" .}}
     </summary>
     <div class="explain-children">
-      {{range .Children}}{{template "explain-node" .}}{{end}}
+      {{range $n.Children}}{{template "explain-node" (explainCtx . $hasActuals)}}{{end}}
     </div>
   </details>
-  {{else if eq .Kind 2}}
-  <details class="explain-node explain-kind-segment" open>
+  {{else if eq $n.Kind 2}}
+  <details class="explain-node explain-kind-segment{{if and $hasActuals (isExplainHotspot $n)}} explain-hotspot{{end}}" open>
     <summary>
       <span class="explain-left">
         <span class="badge badge-muted">segment</span>
-        <code class="explain-title">{{.Label}}</code>
-        {{if formatSegmentRun .SegmentRun}}<span class="badge {{segmentRunClass .SegmentRun}}">{{formatSegmentRun .SegmentRun}}</span>{{end}}
-        {{if .PackageKey}}<span class="explain-detail mono">pkg {{shortHash .PackageKey}}</span>{{end}}
+        <code class="explain-title">{{$n.Label}}</code>
+        {{if formatSegmentRun $n.SegmentRun}}<span class="badge {{segmentRunClass $n.SegmentRun}}">{{formatSegmentRun $n.SegmentRun}}</span>{{end}}
+        {{if $n.PackageKey}}<span class="explain-detail mono">pkg {{shortHash $n.PackageKey}}</span>{{end}}
       </span>
       {{template "explain-metrics" .}}
     </summary>
     <div class="explain-children">
-      {{if .Children}}
-        {{range .Children}}{{template "explain-node" .}}{{end}}
+      {{if $n.Children}}
+        {{range $n.Children}}{{template "explain-node" (explainCtx . $hasActuals)}}{{end}}
       {{else}}
         <div class="empty">No operations attributed to this segment.</div>
       {{end}}
     </div>
   </details>
-  {{else if eq .Kind 3}}
-  <details class="explain-node explain-kind-stage">
+  {{else if eq $n.Kind 3}}
+  <details class="explain-node explain-kind-stage{{if and $hasActuals (isExplainHotspot $n)}} explain-hotspot{{end}}">
     <summary>
       <span class="explain-left">
         <span class="badge badge-teal">stage</span>
-        <span class="explain-title">{{.Label}}</span>
-        <span class="explain-detail">{{len .Children}} {{if eq (len .Children) 1}}op{{else}}ops{{end}}</span>
+        <span class="explain-title">{{$n.Label}}</span>
+        <span class="explain-detail">{{len $n.Children}} {{if eq (len $n.Children) 1}}op{{else}}ops{{end}}</span>
       </span>
       {{template "explain-metrics" .}}
     </summary>
     {{template "explain-op-table" .}}
   </details>
-  {{else if eq .Kind 4}}
-  <details class="explain-node explain-kind-group">
+  {{else if eq $n.Kind 4}}
+  <details class="explain-node explain-kind-group{{if and $hasActuals (isExplainHotspot $n)}} explain-hotspot{{end}}">
     <summary>
       <span class="explain-left">
-        <span class="badge badge-blue">&times;{{.RepeatCount}} layers</span>
-        <span class="explain-title">{{.Label}}</span>
-        {{if .Variant}}<span class="badge badge-purple">{{.Variant}}</span>{{end}}
+        <span class="badge badge-blue">&times;{{$n.RepeatCount}} layers</span>
+        <span class="explain-title">{{$n.Label}}</span>
+        {{if $n.Variant}}<span class="badge badge-purple">{{$n.Variant}}</span>{{end}}
       </span>
       {{template "explain-metrics" .}}
     </summary>
     <div class="explain-children">
       <div class="explain-template-note">
-        Template layer breakdown (showing both per-layer cost and &times;{{.RepeatCount}} group total):
+        Template layer breakdown (showing both per-layer cost and &times;{{$n.RepeatCount}} group total):
       </div>
-      {{range .Children}}{{template "explain-node" .}}{{end}}
-      {{if .MemberLayers}}
+      {{range $n.Children}}{{template "explain-node" (explainCtx . $hasActuals)}}{{end}}
+      {{if $n.MemberLayers}}
       <details class="explain-members">
-        <summary>Inspect all {{.RepeatCount}} individual layers (Layers {{.LayerStart}}&ndash;{{.LayerEnd}})</summary>
+        <summary>Inspect all {{$n.RepeatCount}} individual layers (Layers {{$n.LayerStart}}&ndash;{{$n.LayerEnd}})</summary>
         <div class="explain-table-wrap">
           <table class="explain-op-table">
             <thead>
@@ -973,22 +1125,54 @@
                 <th class="num">Ops</th>
                 <th class="num">Active Bytes</th>
                 <th class="num">Predicted</th>
+                {{if $hasActuals}}
+                <th class="num">Actual</th>
+                <th class="num">Ratio / Delta</th>
+                {{end}}
                 <th>Share of Step</th>
                 <th>Device</th>
               </tr>
             </thead>
             <tbody>
-              {{range .MemberLayers}}
-              <tr>
+              {{range $n.MemberLayers}}
+              <tr{{if and $hasActuals (isExplainHotspot .)}} class="explain-hotspot"{{end}}>
                 <td class="mono"><strong>Layer {{.LayerIndex}}</strong></td>
                 <td>{{if .Variant}}<span class="badge badge-purple">{{.Variant}}</span>{{else}}<span class="muted">standard</span>{{end}}</td>
                 <td class="num mono">{{nodeOpCount .}}</td>
                 <td class="num mono">{{formatExplainBytes .ActiveBytes}}</td>
                 <td class="num mono">{{formatLatency .PredictedMs}}</td>
+                {{if $hasActuals}}
+                <td class="num mono">
+                  {{if nodeHasActuals .}}
+                    <strong>{{formatLatency .GetActualMs}}</strong>
+                    {{if gt .ActualKernelCount 0}}<span class="explain-sub">{{.ActualKernelCount}}k</span>{{end}}
+                  {{else}}
+                    <span class="muted">&mdash;</span>
+                  {{end}}
+                </td>
+                <td class="num mono">
+                  {{if and (nodeHasActuals .) .ActualPredictedRatio}}
+                    <span class="badge {{ratioBadgeClass .}}">{{formatRatio .GetActualPredictedRatio}}</span>
+                    <span class="explain-sub">{{formatDeltaMs .GetActualDeltaMs}}</span>
+                  {{else}}
+                    <span class="muted">&mdash;</span>
+                  {{end}}
+                </td>
+                {{end}}
                 <td>
                   <span class="explain-metric-pct mono">
-                    <span class="explain-pct-val">{{printf "%.1f%%" .PercentOfStep}}</span>
-                    <span class="explain-bar-track"><span class="explain-bar-fill {{bottleneckBarClass .Bottleneck}}" style="width:{{printf "%.1f" (clampPct .PercentOfStep)}}%"></span></span>
+                    {{if $hasActuals}}
+                      <span class="explain-pct-val">{{if nodeHasActuals .}}{{printf "%.1f%%" .GetActualPercentOfStep}}{{else}}{{printf "%.1f%%" .PercentOfStep}}{{end}}</span>
+                      <span class="explain-bar-stack">
+                        <span class="explain-bar-track-sm"><span class="explain-bar-fill {{bottleneckBarClass .Bottleneck}}" style="width:{{printf "%.1f" (clampPct .PercentOfStep)}}%"></span></span>
+                        {{if nodeHasActuals .}}
+                          <span class="explain-bar-track-sm"><span class="explain-bar-fill {{if isExplainHotspot .}}bar-actual-hot{{else}}bar-actual{{end}}" style="width:{{printf "%.1f" (clampPct .GetActualPercentOfStep)}}%"></span></span>
+                        {{end}}
+                      </span>
+                    {{else}}
+                      <span class="explain-pct-val">{{printf "%.1f%%" .PercentOfStep}}</span>
+                      <span class="explain-bar-track"><span class="explain-bar-fill {{bottleneckBarClass .Bottleneck}}" style="width:{{printf "%.1f" (clampPct .PercentOfStep)}}%"></span></span>
+                    {{end}}
                   </span>
                 </td>
                 <td class="muted">{{.Device}}</td>
@@ -1001,48 +1185,57 @@
       {{end}}
     </div>
   </details>
-  {{else if eq .Kind 5}}
-  <details class="explain-node explain-kind-layer">
+  {{else if eq $n.Kind 5}}
+  <details class="explain-node explain-kind-layer{{if and $hasActuals (isExplainHotspot $n)}} explain-hotspot{{end}}">
     <summary>
       <span class="explain-left">
         <span class="badge badge-purple">layer</span>
-        <span class="explain-title">{{.Label}}</span>
-        {{if .Variant}}<span class="badge badge-teal">{{.Variant}}</span>{{end}}
+        <span class="explain-title">{{$n.Label}}</span>
+        {{if $n.Variant}}<span class="badge badge-teal">{{$n.Variant}}</span>{{end}}
       </span>
       {{template "explain-metrics" .}}
     </summary>
     <div class="explain-children">
-      {{range .Children}}{{template "explain-node" .}}{{end}}
+      {{range $n.Children}}{{template "explain-node" (explainCtx . $hasActuals)}}{{end}}
     </div>
   </details>
-  {{else if eq .Kind 6}}
-  <details class="explain-node explain-kind-subblock">
+  {{else if eq $n.Kind 6}}
+  <details class="explain-node explain-kind-subblock{{if and $hasActuals (isExplainHotspot $n)}} explain-hotspot{{end}}">
     <summary>
       <span class="explain-left">
         <span class="badge badge-muted">block</span>
-        <span class="explain-title">{{.Label}}</span>
-        <span class="explain-detail">{{len .Children}} {{if eq (len .Children) 1}}op{{else}}ops{{end}}</span>
+        <span class="explain-title">{{$n.Label}}</span>
+        <span class="explain-detail">{{len $n.Children}} {{if eq (len $n.Children) 1}}op{{else}}ops{{end}}</span>
       </span>
       {{template "explain-metrics" .}}
     </summary>
     {{template "explain-op-table" .}}
   </details>
-  {{else if eq .Kind 8}}
+  {{else if eq $n.Kind 8}}
   <div class="explain-leaf-row">
     <span class="explain-left">
       <span class="badge badge-orange">overhead</span>
-      <span class="explain-title">{{.Label}}</span>
-      {{if .Detail}}<span class="explain-detail">{{.Detail}}</span>{{end}}
+      <span class="explain-title">{{$n.Label}}</span>
+      {{if $n.Detail}}<span class="explain-detail">{{$n.Detail}}</span>{{end}}
+    </span>
+    {{template "explain-metrics" .}}
+  </div>
+  {{else if eq $n.Kind 9}}
+  <div class="explain-leaf-row explain-kind-unattributed{{if and $hasActuals (isExplainHotspot $n)}} explain-hotspot{{end}}">
+    <span class="explain-left">
+      <span class="badge badge-orange">unattributed</span>
+      <span class="explain-title">{{$n.Label}}</span>
+      {{if $n.Detail}}<span class="explain-detail">{{$n.Detail}}</span>{{end}}
     </span>
     {{template "explain-metrics" .}}
   </div>
   {{else}}
-  <div class="explain-leaf-row">
+  <div class="explain-leaf-row{{if and $hasActuals (isExplainHotspot $n)}} explain-hotspot{{end}}">
     <span class="explain-left">
       <span class="badge badge-muted">op</span>
-      <span class="explain-title mono">{{.Label}}</span>
-      {{if .KernelBody}}<span class="badge badge-green">{{.KernelBody}}</span>{{end}}
-      {{if .Detail}}<span class="explain-detail">{{.Detail}}</span>{{end}}
+      <span class="explain-title mono">{{$n.Label}}</span>
+      {{if $n.KernelBody}}<span class="badge badge-green">{{$n.KernelBody}}</span>{{end}}
+      {{if $n.Detail}}<span class="explain-detail">{{$n.Detail}}</span>{{end}}
     </span>
     {{template "explain-metrics" .}}
   </div>

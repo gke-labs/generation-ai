@@ -577,13 +577,15 @@ class ExecutorServicer(vxpu_pb2_grpc.ExecutorServicer):
                                 else None),
             seed=req.seed if req.HasField("seed") else None)
         ignore_eos = req.ignore_eos if req.HasField("ignore_eos") else False
+        profile_decode_steps = max(0, int(request.profile_decode_steps))
         try:
             for chunk in engine.generate(
                     req.session_id, list(req.input_ids),
                     max_new_tokens, params, list(req.eos_token_id),
                     telemetry=request.telemetry,
                     ignore_eos=ignore_eos,
-                    record_run=request.record_run):
+                    record_run=request.record_run,
+                    profile_decode_steps=profile_decode_steps):
                 if not context.is_active():
                     return
                 self._touch()  # a long stream is not idle
@@ -605,6 +607,8 @@ class ExecutorServicer(vxpu_pb2_grpc.ExecutorServicer):
                                         if chunk.get("telemetry") else ""))
                     if chunk.get("run_record") is not None:
                         exec_resp.run_record.CopyFrom(chunk["run_record"])
+                    if chunk.get("decode_profile") is not None:
+                        exec_resp.decode_profile.CopyFrom(chunk["decode_profile"])
                     yield exec_resp
                 else:
                     gen_resp = vxpu_pb2.GenerateResponse(

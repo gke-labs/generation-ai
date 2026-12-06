@@ -380,6 +380,54 @@ message GenerateResponse {
   SpeculationStats speculation = 10;
 }
 
+// DecodeKernelEvent records one GPU kernel or memory operation observed during
+// a single profiled decode step.
+message DecodeKernelEvent {
+  // Name is the kernel or memory operation symbol reported by the GPU profiler.
+  string name = 1;
+  // Segment names the enclosing vxpu execution segment (such as "submod_0")
+  // when the profiler observed the event inside a segment scope.
+  string segment = 2;
+  // StartUs is the kernel start timestamp relative to the step start, in microseconds.
+  double start_us = 3;
+  // DurationUs is the GPU execution duration of this event, in microseconds.
+  double duration_us = 4;
+  // Order is the zero-based GPU execution order index within the decode step.
+  int32 order = 5;
+  // Stream is the CUDA stream identifier reported by the profiler, when available.
+  int64 stream = 6;
+}
+
+// DecodeStepTrace records raw GPU kernel timings observed during one decode step.
+message DecodeStepTrace {
+  // StepIndex is the zero-based index of this traced decode step within the profile window.
+  int32 step_index = 1;
+  // WallMs is the host wall-clock duration of this decode step, in milliseconds.
+  double wall_ms = 2;
+  // CudaEventMs is the GPU elapsed duration of this decode step measured by CUDA events, in milliseconds.
+  double cuda_event_ms = 3;
+  // KernelSumUs is the sum of duration_us across all traced events in this step.
+  double kernel_sum_us = 4;
+  // Events lists the traced GPU kernels in GPU execution order for this decode step.
+  repeated DecodeKernelEvent events = 5;
+}
+
+// DecodeKernelProfile carries raw per-step GPU kernel traces captured by an
+// executor on its real running decode execution path.
+message DecodeKernelProfile {
+  // PlanHash identifies the execution plan loaded when the executor captured this profile.
+  string plan_hash = 1;
+  // Device names the GPU device reported by the executor (such as "NVIDIA L4").
+  string device = 2;
+  // Backend names the profiler backend that captured the trace (such as "torch.profiler.cupti").
+  string backend = 3;
+  // MeasuredStepMs is the unprofiled single-token decode latency in milliseconds per token
+  // associated with this execution. Zero when only profiled steps were measured.
+  double measured_step_ms = 4;
+  // Steps lists the raw per-step GPU kernel traces captured during the profile window.
+  repeated DecodeStepTrace steps = 5;
+}
+
 // ExecuteRequest is the internal execution request passed to executors.
 message ExecuteRequest {
   GenerateRequest request = 1;
@@ -390,6 +438,10 @@ message ExecuteRequest {
   Telemetry telemetry = 2;
   // RecordRun asks the executor to fill and return the execution run record on the final done response.
   bool record_run = 3;
+  // ProfileDecodeSteps asks the executor to trace GPU kernels across this many
+  // decode steps on the live execution path and return DecodeKernelProfile on
+  // the final done response. Zero disables kernel profiling with zero overhead.
+  int32 profile_decode_steps = 4;
 }
 
 // ExecuteResponse streams newly generated ids as they are produced by
@@ -402,6 +454,9 @@ message ExecuteResponse {
   string telemetry_json = 2;
   // RunRecord is the execution run record returned on the final done response when record_run was true.
   vxpu.plan.v1alpha1.PlanFile run_record = 3;
+  // DecodeProfile carries raw per-step GPU kernel traces returned on the final
+  // done response when ExecuteRequest.profile_decode_steps is positive.
+  DecodeKernelProfile decode_profile = 4;
 }
 
 message GetModelStatsRequest {
@@ -924,6 +979,24 @@ enum ExplainNodeKind {
   EXPLAIN_NODE_KIND_OP = 7;
   // Fixed execution overhead node attributed by the hardware cost model (such as host crossings or segment launches).
   EXPLAIN_NODE_KIND_OVERHEAD = 8;
+  // Explicit EXPLAIN ANALYZE remainder node accounting for unattributed GPU kernels, launch latency, inter-kernel gaps, or host overhead.
+  EXPLAIN_NODE_KIND_UNATTRIBUTED = 9;
+}
+
+// ExplainAttributionMethod classifies how EXPLAIN ANALYZE attributed actual GPU kernel timings to an ExplainNode.
+enum ExplainAttributionMethod {
+  // ExplainAttributionMethod is unset or no actual GPU timings were attributed.
+  EXPLAIN_ATTRIBUTION_METHOD_UNSPECIFIED = 0;
+  // Actual timing came from exact kernel symbol and execution-order matching against a lowered call site.
+  EXPLAIN_ATTRIBUTION_METHOD_EXACT_KERNEL = 1;
+  // Actual timing came from matching compiled or cuBLAS kernels to an unlowered op or layer using anchor order.
+  EXPLAIN_ATTRIBUTION_METHOD_ORDER_MATCHED = 2;
+  // Actual timing was rolled up from child nodes with direct or child-level attributions.
+  EXPLAIN_ATTRIBUTION_METHOD_ROLLED_UP = 3;
+  // Actual timing was attributed at the enclosing segment boundary because compiled kernels could not be mapped to finer nodes.
+  EXPLAIN_ATTRIBUTION_METHOD_SEGMENT_LEVEL = 4;
+  // Actual timing accounts for unattributed GPU kernels, launch latency, inter-kernel gaps, or host overhead so children sum to the measured parent total.
+  EXPLAIN_ATTRIBUTION_METHOD_UNATTRIBUTED_OVERHEAD = 5;
 }
 
 // ExplainBottleneck classifies the dominant hardware cost driver for an EXPLAIN plan node.
@@ -1003,6 +1076,27 @@ message ExplainNode {
   repeated ExplainNode children = 22;
   // MemberLayers lists every individual layer node collapsed inside an EXPLAIN_NODE_KIND_LAYER_GROUP node.
   repeated ExplainNode member_layers = 23;
+  // ActualMs is the median measured single-token decode latency for this node in milliseconds.
+  // For an EXPLAIN_NODE_KIND_LAYER_GROUP node and its repeated template children (repeat_count > 1), ActualMs is the total across all repeated layers.
+  // Unset when no actual GPU timing was attributed to this node.
+  optional double actual_ms = 24;
+  // ActualPerLayerMs is the median measured decode latency for one representative layer in milliseconds when repeat_count > 1.
+  // Unset when actual timings are absent or repeat_count <= 1.
+  optional double actual_per_layer_ms = 25;
+  // ActualPercentOfStep is this node's share of total measured decode step latency, from 0 to 100.
+  optional double actual_percent_of_step = 26;
+  // ActualKernelCount is the median count of traced GPU kernels attributed to this node per decode step.
+  int32 actual_kernel_count = 27;
+  // AttributionMethod reports how actual GPU kernel timings were matched to this node.
+  ExplainAttributionMethod attribution_method = 28;
+  // AttributionConfidence is a 0.0 to 1.0 confidence score reflecting how directly traced GPU kernels matched this node.
+  optional double attribution_confidence = 29;
+  // ActualKernelNames lists deduplicated sample GPU kernel symbols attributed to this node.
+  repeated string actual_kernel_names = 30;
+  // ActualPredictedRatio is actual_ms divided by predicted_ms when both are positive.
+  optional double actual_predicted_ratio = 31;
+  // ActualDeltaMs is actual_ms minus predicted_ms in milliseconds when actual_ms is set.
+  optional double actual_delta_ms = 32;
 }
 
 // ExplainTree holds the nested, profiler-style EXPLAIN execution plan for one model on one machine profile.
@@ -1021,6 +1115,24 @@ message ExplainTree {
   int32 collapsed_group_count = 6;
   // Root is the top-level EXPLAIN_NODE_KIND_MODEL_STEP node whose children break down the decode step.
   ExplainNode root = 7;
+  // HasActuals reports whether this tree carries live EXPLAIN ANALYZE actual GPU timings.
+  bool has_actuals = 8;
+  // TotalActualMs is the measured single-token decode latency in milliseconds to which root and child actuals sum.
+  optional double total_actual_ms = 9;
+  // TotalKernelMs is the median sum of traced GPU kernel durations per decode step, in milliseconds.
+  optional double total_kernel_ms = 10;
+  // UnattributedMs is the portion of TotalActualMs not attributed to specific op or layer kernels (including launch overhead, inter-kernel gaps, and unmatched kernels), in milliseconds.
+  optional double unattributed_ms = 11;
+  // TotalKernelCount is the median number of traced GPU kernels per decode step.
+  int32 total_kernel_count = 12;
+  // ProfiledSteps is the number of post-warmup decode steps aggregated into actual timings.
+  int32 profiled_steps = 13;
+  // ProfileBackend identifies the profiler backend that captured the trace (such as "torch.profiler.cupti").
+  string profile_backend = 14;
+  // ProfileDevice identifies the GPU device name reported during profiling (such as "NVIDIA L4").
+  string profile_device = 15;
+  // ActualPredictedRatio is TotalActualMs divided by TotalPredictedMs when both are positive.
+  optional double actual_predicted_ratio = 16;
 }
 
 // ModelHardwarePlan is the read-only per-hardware execution plan payload served at

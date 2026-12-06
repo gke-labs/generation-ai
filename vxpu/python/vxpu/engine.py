@@ -1610,7 +1610,8 @@ class Engine:
                  extra_eos_ids=(), logits_sink=None,
                  telemetry=vxpu_pb2.TELEMETRY_NONE,
                  ignore_eos=False,
-                 record_run=False):
+                 record_run=False,
+                 profile_decode_steps: int = 0):
         """transformers' generate() loop, streamed.
 
         Yields dicts {"token_ids": [...], "done": bool, ...}; the last
@@ -1625,13 +1626,17 @@ class Engine:
         selections, in order. Without either, nothing is recorded.
         When ``record_run`` is true, the final event carries the filled
         PlanFile run record under ``"run_record"``.
+        When ``profile_decode_steps`` is positive, the final event carries
+        a DecodeKernelProfile under ``"decode_profile"`` captured from the
+        real decode execution path.
         """
         with self._lock:
             session = self._session(session_id)
             yield from self._generate_locked(
                 session, list(input_ids), max_new_tokens, params,
                 extra_eos_ids, logits_sink, telemetry,
-                ignore_eos=ignore_eos, record_run=record_run)
+                ignore_eos=ignore_eos, record_run=record_run,
+                profile_decode_steps=profile_decode_steps)
 
     def _session(self, session_id):
         if session_id not in self.sessions:
@@ -1642,7 +1647,8 @@ class Engine:
                          extra_eos_ids=(), logits_sink=None,
                          telemetry=vxpu_pb2.TELEMETRY_NONE,
                          ignore_eos=False,
-                         record_run=False):
+                         record_run=False,
+                         profile_decode_steps: int = 0):
         if isinstance(telemetry, bool) or telemetry not in vxpu_pb2.Telemetry.values():
             raise ValueError(f"telemetry accepts only Telemetry enum values, got {telemetry!r}")
         if self.expert_mover is not None:  # generate and chat: the hot experts follow this request's selections too
@@ -1665,7 +1671,8 @@ class Engine:
                 yield from self._generate_scoped(session, ids, max_new_tokens, params,
                                                  extra_eos_ids, logits_sink, recorder,
                                                  ignore_eos=ignore_eos,
-                                                 record_run=record_run)
+                                                 record_run=record_run,
+                                                 profile_decode_steps=profile_decode_steps)
         finally:
             if recorder is not None:
                 self.external.telemetry = None
@@ -1827,7 +1834,8 @@ class Engine:
 
     def _generate_scoped(self, session, ids, max_new_tokens, params,
                          extra_eos_ids, logits_sink, recorder=None,
-                         ignore_eos=False, record_run=False):
+                         ignore_eos=False, record_run=False,
+                         profile_decode_steps: int = 0):
         cuda_idx: int | None = None
         if self.device.startswith("cuda") and torch.cuda.is_available():
             dev = torch.device(self.device)
@@ -1960,6 +1968,13 @@ class Engine:
         drafted_by_position: list[int] = [0] * spec_cfg.depth if spec_cfg is not None else []
         accepted_by_position: list[int] = [0] * spec_cfg.depth if spec_cfg is not None else []
         spec_timings: list[speculation.StepTiming] = []
+        profile_steps_target = (
+            max(0, int(profile_decode_steps)) if cuda_idx is not None else 0
+        )
+        profile_traces: list[vxpu_pb2.DecodeStepTrace] = []
+        unprofiled_profile_ms: list[float] = []
+        total_planned_decode_steps = max(0, max_tokens_to_generate - 1)
+        profile_start_step = max(0, total_planned_decode_steps - profile_steps_target)
         eos_set = None if ignore_eos else frozenset(eos_ids)
         loop_started = time.perf_counter()
         try:
@@ -2031,9 +2046,49 @@ class Engine:
                     next_id = sampler.pick(verify_logits[0, 0], cached)
                     accepted_drafts = []
                 else:
-                    logits = self._decode_run(
-                        input_ids=torch.tensor([[next_id]], device=self.device),
-                        cache_position=torch.tensor([pos], device=self.device))
+                    if (
+                        profile_steps_target > 0
+                        and decode_steps >= profile_start_step
+                        and len(profile_traces) < profile_steps_target
+                    ):
+                        from . import decode_profile
+
+                        step_input = torch.tensor([[next_id]], device=self.device)
+                        step_pos = torch.tensor([pos], device=self.device)
+                        runner = (
+                            self._decode_split
+                            if isinstance(self._decode_split, segment_runner.SegmentRunner)
+                            else None
+                        )
+                        if runner is not None:
+                            runner.set_trace_segments(True)
+                        try:
+                            logits, step_trace = decode_profile.profile_decode_step(
+                                lambda: self._decode_run(
+                                    input_ids=step_input,
+                                    cache_position=step_pos,
+                                ),
+                                self.device,
+                                len(profile_traces),
+                            )
+                        finally:
+                            if runner is not None:
+                                runner.set_trace_segments(False)
+                        profile_traces.append(step_trace)
+                    elif profile_steps_target > 0:
+                        if cuda_idx is not None:
+                            torch.cuda.synchronize(self.device)
+                        unprof_started = time.perf_counter()
+                        logits = self._decode_run(
+                            input_ids=torch.tensor([[next_id]], device=self.device),
+                            cache_position=torch.tensor([pos], device=self.device))
+                        if cuda_idx is not None:
+                            torch.cuda.synchronize(self.device)
+                        unprofiled_profile_ms.append((time.perf_counter() - unprof_started) * 1e3)
+                    else:
+                        logits = self._decode_run(
+                            input_ids=torch.tensor([[next_id]], device=self.device),
+                            cache_position=torch.tensor([pos], device=self.device))
                     cached.append(next_id)
                     if logits_sink is not None:
                         logits_sink(len(token_ids), logits[0, -1])
@@ -2121,6 +2176,20 @@ class Engine:
                 physplan.write_plan_file(self.run_record_file, run_record)
             if record_run:
                 done["run_record"] = run_record
+        if profile_traces and cuda_idx is not None:
+            from . import decode_profile
+
+            plan_hash = self._plan_hash or (
+                self._plan_file.plan_hash if self._plan_file is not None else ""
+            )
+            profile = decode_profile.build_profile(
+                plan_hash=plan_hash,
+                device_name=torch.cuda.get_device_name(cuda_idx),
+                steps=profile_traces,
+                unprofiled_step_ms=unprofiled_profile_ms,
+            )
+            if profile is not None:
+                done["decode_profile"] = profile
         if self.step_plan_out_file:
             self.write_step_plan(phase_k_start=phase_k_start)
         yield done
