@@ -504,7 +504,7 @@ func (s *Server) loadByName(ctx context.Context, model, revision string) (string
 			s.keyModel[key] = modelRef{Model: model, Commit: commit, Artifact: repo + ":" + tag}
 			s.mu.Unlock()
 		}
-		if err := s.reconcileAndWait(ctx, InstanceDesired{Key: key, Model: model, Request: req, Golden: gf, ByName: true}); err != nil {
+		if err := s.reconcileAndWait(ctx, InstanceDesired{Key: key, Model: model, Artifact: repo + ":" + tag, Request: req, Golden: gf, ByName: true}); err != nil {
 			return "", err
 		}
 		return key, nil

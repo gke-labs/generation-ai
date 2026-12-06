@@ -35,10 +35,11 @@ import (
 	planpb "github.com/gke-labs/generation-ai/vxpu/pkg/api/plan/v1alpha1"
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/kernelplan"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/weightstore"
 )
 
 // errInstanceLoading indicates that asynchronous progress is underway (manifest
-// weight caching or executor weight rehydration).
+// weight caching, on-demand package compilation, or executor weight rehydration).
 var errInstanceLoading = stderrors.New("instance is loading on executor")
 
 // runtimeDeadError wraps an exit error reported by the agent process table.
@@ -60,6 +61,20 @@ type manifestRewrite struct {
 	// manifest is the rewritten manifest JSON when err is nil.
 	manifest string
 	// err is the rewrite error, if any.
+	err error
+}
+
+// packageBuild tracks an asynchronous on-demand AOTInductor package build for an instance.
+type packageBuild struct {
+	// generation is the desired generation this package build was started for.
+	generation int64
+	// planSig identifies the plan's required packages that triggered this build.
+	planSig string
+	// cancel aborts waiting on the background package build if the instance changes generation or is deleted.
+	cancel context.CancelFunc
+	// done is true once the background package build has finished.
+	done bool
+	// err is the build error, if any.
 	err error
 }
 
@@ -108,6 +123,10 @@ type InstanceDesired struct {
 	// Model is the model name or artifact key.
 	Model string
 
+	// Artifact is the optional modelstore artifact reference (for example
+	// "vxpu-artifacts/org/model:tag") used when building missing compiled packages.
+	Artifact string
+
 	// Request is the load request containing manifest, binding, graphs, and plan.
 	Request *pb.LoadModelRequest
 
@@ -143,6 +162,8 @@ type instanceState struct {
 	lastUsed atomic.Int64
 	// rewrite tracks an in-flight or completed background manifest rewrite.
 	rewrite *manifestRewrite
+	// pkgBuild tracks an in-flight or completed background AOTInductor package build.
+	pkgBuild *packageBuild
 	// teardown reports whether the reconciler removed desired state and still needs to tear down this instance.
 	teardown bool
 	// notify wakes blocked Wait callers when status or desired state changes.
@@ -165,12 +186,22 @@ func (inst *instanceState) cancelRewriteLocked() {
 	}
 }
 
+func (inst *instanceState) cancelPkgBuildLocked() {
+	if inst.pkgBuild != nil {
+		if inst.pkgBuild.cancel != nil {
+			inst.pkgBuild.cancel()
+		}
+		inst.pkgBuild = nil
+	}
+}
+
 func (inst *instanceState) deleteDesiredLocked() {
 	inst.desired = nil
 	inst.plan = nil
 	inst.loadedGen, inst.verifiedGen, inst.passedGen = 0, 0, 0
 	inst.status = InstanceStatus{}
 	inst.cancelRewriteLocked()
+	inst.cancelPkgBuildLocked()
 	inst.teardown = true
 	inst.notifyLocked()
 }
@@ -356,7 +387,7 @@ func (r *ModelReconciler) setStatus(ctx context.Context, key string, st Instance
 }
 
 func desiredEqual(a, b InstanceDesired) bool {
-	return a.Key == b.Key && a.Model == b.Model && a.ByName == b.ByName && proto.Equal(a.Golden, b.Golden) && proto.Equal(a.Request, b.Request)
+	return a.Key == b.Key && a.Model == b.Model && a.Artifact == b.Artifact && a.ByName == b.ByName && proto.Equal(a.Golden, b.Golden) && proto.Equal(a.Request, b.Request)
 }
 
 // SetDesired registers or updates desired state for an instance and enqueues it.
@@ -410,6 +441,7 @@ func (r *ModelReconciler) SetDesired(desired InstanceDesired) int64 {
 	inst.desired = &desired
 	inst.plan = nil
 	inst.cancelRewriteLocked()
+	inst.cancelPkgBuildLocked()
 	if inst.status.Phase != InstancePhaseLoading {
 		inst.status = InstanceStatus{Phase: InstancePhaseNotLoaded, ObservedGeneration: desired.Generation}
 	}
@@ -563,9 +595,10 @@ func (r *ModelReconciler) Wait(ctx context.Context, key string, gen int64) (Inst
 // Reconcile step outcomes fall into three categories for the loop:
 //
 //  1. Not ready yet (errInstanceLoading): work is in progress (the router is
-//     caching manifest weights in the background or the executor is loading
-//     weights). The loop requeues at the fixed pollInterval without advancing
-//     exponential failure backoff, and callers keep waiting.
+//     caching manifest weights or compiling missing packages in the background,
+//     or the executor is loading weights). The loop requeues at the fixed
+//     pollInterval without advancing exponential failure backoff, and callers
+//     keep waiting.
 //  2. Refused (isRefusal): the request itself is wrong or cannot be satisfied as
 //     it stands (InvalidArgument, FailedPrecondition, or TokenMismatchError). The
 //     loop marks the instance Refused with LastError and stops retrying until
@@ -646,6 +679,7 @@ func (r *ModelReconciler) markStopped() (alreadyStopped bool, remaining int, can
 			remaining++
 		}
 		inst.cancelRewriteLocked()
+		inst.cancelPkgBuildLocked()
 		inst.notifyLocked()
 		return true
 	})
@@ -766,7 +800,7 @@ func (r *ModelReconciler) Reconcile(ctx context.Context, key string) error {
 		}
 		r.mu.Lock()
 		inst.teardown = false
-		if inst.desired == nil && inst.endpoint == "" && inst.rewrite == nil && inst.notify == nil && inst.status.Phase == "" {
+		if inst.desired == nil && inst.endpoint == "" && inst.rewrite == nil && inst.pkgBuild == nil && inst.notify == nil && inst.status.Phase == "" {
 			r.instances.Delete(key)
 		}
 		r.mu.Unlock()
@@ -804,6 +838,13 @@ func (r *ModelReconciler) Reconcile(ctx context.Context, key string) error {
 
 	if loadResp.State != pb.LoadState_LOAD_STATE_READY || loadedGen != desired.Generation {
 		r.setStatus(ctx, key, InstanceStatus{Phase: InstancePhaseLoading, ObservedGeneration: desired.Generation})
+		if err := r.checkPackageBuildState(inst, desired.Generation); err != nil {
+			if isRefusal(err) {
+				r.setStatus(ctx, key, InstanceStatus{Phase: InstancePhaseRefused, LastError: err, ObservedGeneration: desired.Generation})
+				return nil
+			}
+			return err
+		}
 		reqCopy := &pb.LoadModelRequest{}
 		if desired.Request != nil {
 			reqCopy = proto.Clone(desired.Request).(*pb.LoadModelRequest)
@@ -853,7 +894,7 @@ func (r *ModelReconciler) Reconcile(ctx context.Context, key string) error {
 				reqCopy.PlanFile,
 			)
 		}
-		if err := r.stagePlanPackages(ctx, agentClient, desired, reqCopy); err != nil {
+		if err := r.stagePlanPackages(ctx, inst, agentClient, execClient, endpoint, info, desired, reqCopy); err != nil {
 			if isRefusal(err) {
 				r.setStatus(ctx, key, InstanceStatus{Phase: InstancePhaseRefused, LastError: err, ObservedGeneration: desired.Generation})
 				return nil
@@ -900,11 +941,46 @@ func (r *ModelReconciler) Reconcile(ctx context.Context, key string) error {
 	return nil
 }
 
-func (r *ModelReconciler) stagePlanPackages(ctx context.Context, agentClient pb.AgentClient, desired *InstanceDesired, req *pb.LoadModelRequest) error {
+func (r *ModelReconciler) checkPackageBuildState(inst *instanceState, generation int64) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	build := inst.pkgBuild
+	if build == nil || build.generation != generation {
+		return nil
+	}
+	if !build.done {
+		return errInstanceLoading
+	}
+	if build.err != nil {
+		err := build.err
+		inst.pkgBuild = nil
+		return err
+	}
+	return nil
+}
+
+type missingProgramPackages struct {
+	prog    *planpb.Program
+	model   string
+	keys    []string
+	origErr error
+}
+
+func (r *ModelReconciler) stagePlanPackages(
+	ctx context.Context,
+	inst *instanceState,
+	agentClient pb.AgentClient,
+	execClient pb.ExecutorClient,
+	endpoint string,
+	info *executorInfo,
+	desired *InstanceDesired,
+	req *pb.LoadModelRequest,
+) error {
 	defaultModel := desired.Model
 	if defaultModel == "" {
 		defaultModel = modelFromManifest(req.GetManifestJson())
 	}
+	var missingProgs []missingProgramPackages
 	for _, prog := range req.GetPlanFile().GetPrograms() {
 		keys := programPackageKeys(prog)
 		if len(keys) == 0 {
@@ -920,14 +996,215 @@ func (r *ModelReconciler) stagePlanPackages(ctx context.Context, agentClient pb.
 		if model == "" {
 			model = defaultModel
 		}
-		if _, err := agentClient.StagePackages(ctx, &pb.StagePackagesRequest{
+		_, err := agentClient.StagePackages(ctx, &pb.StagePackagesRequest{
 			Model: model,
 			Keys:  keys,
-		}); err != nil {
+		})
+		if err == nil {
+			continue
+		}
+		if !isMissingPackagesStageError(err) || !r.server.canBuildPackages() {
+			return err
+		}
+		missingKeys, checkErr := r.missingPackageKeys(ctx, model, keys, err)
+		if checkErr != nil {
+			return checkErr
+		}
+		if len(missingKeys) == 0 {
+			return err
+		}
+		missingProgs = append(missingProgs, missingProgramPackages{
+			prog:    prog,
+			model:   model,
+			keys:    missingKeys,
+			origErr: err,
+		})
+	}
+	if len(missingProgs) == 0 {
+		return nil
+	}
+
+	planSig := planPackagesSignature(req.GetPlanFile())
+	r.mu.RLock()
+	alreadyBuilt := inst.pkgBuild != nil &&
+		inst.pkgBuild.generation == desired.Generation &&
+		inst.pkgBuild.planSig == planSig &&
+		inst.pkgBuild.done &&
+		inst.pkgBuild.err == nil
+	r.mu.RUnlock()
+	if alreadyBuilt {
+		return status.Errorf(codes.FailedPrecondition, "required package(s) still missing after automatic build: %v", missingProgs[0].origErr)
+	}
+
+	useCustomBuilder := r.server.getPackageBuilder() != nil
+	if info == nil && !useCustomBuilder && execClient != nil {
+		var err error
+		info, err = r.server.describeExecutor(ctx, execClient, endpoint)
+		if err != nil {
+			return r.handleRPCErr(ctx, agentClient, inst, err)
+		}
+	}
+
+	var machineKind, device string
+	if info != nil {
+		var err error
+		machineKind, err = executorMachineKind(info)
+		if err != nil && !useCustomBuilder {
+			return status.Errorf(codes.FailedPrecondition, "package build: %v", err)
+		}
+		if machineKind != "" {
+			device, err = kernelplan.DeviceForMachineKind(machineKind)
+			if err != nil && !useCustomBuilder {
+				return status.Errorf(codes.FailedPrecondition, "package build: %v", err)
+			}
+		}
+	}
+
+	softwareVersion := strings.TrimSpace(req.GetPlanFile().GetTreeCommit())
+	if softwareVersion == "" {
+		var err error
+		softwareVersion, err = executorSoftwareVersion(ctx, agentClient, info)
+		if err != nil && !useCustomBuilder {
 			return err
 		}
 	}
-	return nil
+
+	planClone := proto.Clone(req.GetPlanFile()).(*planpb.PlanFile)
+	buildReqs := make([]PackageBuildRequest, 0, len(missingProgs))
+	for _, mp := range missingProgs {
+		pkgs := packagesForKeys(mp.prog, mp.keys)
+		if len(pkgs) == 0 {
+			return mp.origErr
+		}
+		buildReqs = append(buildReqs, PackageBuildRequest{
+			Model:           mp.model,
+			Artifact:        r.resolveProgramArtifactRef(ctx, desired, mp.prog),
+			Plan:            planClone,
+			Program:         mp.prog.GetName(),
+			MachineKind:     machineKind,
+			SoftwareVersion: softwareVersion,
+			Device:          device,
+			Packages:        pkgs,
+			Agent:           agentClient,
+		})
+	}
+	return r.startPackageBuild(ctx, inst, desired, planSig, buildReqs)
+}
+
+func (r *ModelReconciler) missingPackageKeys(ctx context.Context, model string, keys []string, stageErr error) ([]string, error) {
+	if r.server.weightStore != nil {
+		var missing []string
+		for _, key := range keys {
+			has, err := r.server.weightStore.HasPackage(ctx, model, key)
+			if err != nil {
+				return nil, status.Errorf(codes.Unavailable, "checking package %s in modelstore: %v", key, err)
+			}
+			if !has {
+				missing = append(missing, key)
+			}
+		}
+		return missing, nil
+	}
+
+	// Custom builder hook without modelstore: extract missing keys from StagePackages' error.
+	parsed := parseMissingPackageKeys(stageErr.Error())
+	if len(parsed) > 0 {
+		allowed := make(map[string]bool, len(keys))
+		for _, k := range keys {
+			allowed[k] = true
+		}
+		var filtered []string
+		for _, k := range parsed {
+			if allowed[k] {
+				filtered = append(filtered, k)
+			}
+		}
+		if len(filtered) > 0 {
+			return filtered, nil
+		}
+	}
+	if strings.Contains(stageErr.Error(), "missing package(s)") {
+		return keys, nil
+	}
+	return nil, nil
+}
+
+func (r *ModelReconciler) resolveProgramArtifactRef(ctx context.Context, desired *InstanceDesired, prog *planpb.Program) string {
+	if art := strings.TrimSpace(prog.GetArtifact()); art != "" {
+		if _, _, err := weightstore.ParseArtifactRef(art); err != nil {
+			klog.FromContext(ctx).V(2).Info("Ignoring non-modelstore program artifact reference", "artifact", art, "error", err)
+		} else {
+			return art
+		}
+	}
+	if desired.Artifact != "" {
+		return desired.Artifact
+	}
+	r.server.mu.RLock()
+	ref := r.server.keyModel[desired.Key].Artifact
+	r.server.mu.RUnlock()
+	return ref
+}
+
+func (r *ModelReconciler) startPackageBuild(
+	ctx context.Context,
+	inst *instanceState,
+	desired *InstanceDesired,
+	planSig string,
+	buildReqs []PackageBuildRequest,
+) error {
+	r.mu.Lock()
+	if build := inst.pkgBuild; build != nil && build.generation == desired.Generation && !build.done {
+		r.mu.Unlock()
+		return errInstanceLoading
+	}
+	if r.stopped || ctx.Err() != nil {
+		r.mu.Unlock()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return context.Canceled
+	}
+	inst.cancelPkgBuildLocked()
+	buildCtx, cancel := context.WithTimeout(ctx, defaultPackageBuildTimeout)
+	build := &packageBuild{
+		generation: desired.Generation,
+		planSig:    planSig,
+		cancel:     cancel,
+	}
+	inst.pkgBuild = build
+	r.wg.Add(1)
+	r.mu.Unlock()
+
+	klog.FromContext(ctx).Info("Starting background AOTInductor package build",
+		"key", desired.Key, "generation", desired.Generation, "model", desired.Model, "programs", len(buildReqs))
+	go func(key string, reqCopy *pb.LoadModelRequest) {
+		defer r.wg.Done()
+		defer cancel()
+		var buildErr error
+		for i := range buildReqs {
+			br := buildReqs[i]
+			if br.Artifact == "" && r.server.getPackageBuilder() == nil && r.server.weightStore != nil {
+				artRef, err := r.server.ensureArtifactInStore(buildCtx, br.Model, key, reqCopy)
+				if err != nil {
+					buildErr = err
+					break
+				}
+				br.Artifact = artRef
+			}
+			if err := r.server.ensurePackagesBuilt(buildCtx, br); err != nil {
+				buildErr = err
+				break
+			}
+		}
+		r.mu.Lock()
+		if inst.pkgBuild == build {
+			build.done, build.err = true, buildErr
+		}
+		r.mu.Unlock()
+		r.queue.Add(key)
+	}(desired.Key, desired.Request)
+	return errInstanceLoading
 }
 
 func programPackageKeys(prog *planpb.Program) []string {
