@@ -42,7 +42,7 @@ import warnings
 
 import torch
 
-from . import plan_pb2, vxpu_pb2
+from . import client as vxpu_client, plan as vxpu_plan, plan_pb2, server_target, vxpu_pb2
 from .client import ARTIFACT_FILES, Client, PortForward
 
 DEFAULT_ROUTER_TARGET = "pod/vxpu-router"
@@ -73,15 +73,23 @@ def _export_into(repo_id, artifact_dir, max_cache_len, revision):
 class VxpuModelForCausalLM:
     """Looks enough like a PreTrainedModel for generate()-based code."""
 
-    def __init__(self, repo_id, client, session, config, generation_config,
-                 forward=None, artifact_dir=None):
+    def __init__(
+        self,
+        repo_id: str,
+        client: Client,
+        session: Any,
+        config: Any,
+        generation_config: Any,
+        forward: PortForward | None = None,
+        artifact_dir: str | None = None,
+    ) -> None:
         self.name_or_path = repo_id
-        self.client = client
+        self.client: Client = client
         self.session = session
         self.config = config
         self.generation_config = generation_config
         self.artifact_dir = artifact_dir
-        self._forward = forward
+        self._forward: PortForward | None = forward
         # Inputs are plain token ids on the CPU; placement is the
         # router's concern, so code that does `.to(model.device)` works.
         self.device = torch.device("cpu")
@@ -109,8 +117,10 @@ class VxpuModelForCausalLM:
     ) -> "VxpuModelForCausalLM":
         """Export (if needed), ship, and wait for the model.
 
-        router: "host:port" of a vxpu-router, or None to port-forward
-        to pod/vxpu-router with kubectl (VXPU_ROUTER overrides).
+        router: router target ("host:port", "grpc://host:port", or
+        "k8s://[namespace/][svc|pod/]name[:port][?context=CTX]"), or None
+        to read VXPU_SERVER (or VXPU_ROUTER) and otherwise port-forward to
+        pod/vxpu-router with kubectl.
         router_admin: "host:port" of a vxpu-router admin port (VXPU_ROUTER_ADMIN overrides).
         artifact_dir: where the exported artifact lives/goes (default
         ~/.cache/vxpu/artifacts/<repo>/<revision>/<max_cache_len>). Only
@@ -139,6 +149,15 @@ class VxpuModelForCausalLM:
             progress(f"vxpu: ignoring from_pretrained arguments "
                      f"{sorted(unused)}; placement, dtype and attention "
                      "are the executor's decision")
+
+        # Validate the router target before exporting so malformed URIs fail fast.
+        router_spec = server_target.resolve_server_spec(router or "")
+        parsed_target = (
+            server_target.parse_server_target(router_spec)
+            if router_spec
+            else None
+        )
+
         artifact_dir = artifact_dir or os.path.join(
             os.path.expanduser("~/.cache/vxpu/artifacts"),
             repo_id.replace("/", "--"), revision, str(max_cache_len))
@@ -168,26 +187,37 @@ class VxpuModelForCausalLM:
         except OSError:
             generation_config = GenerationConfig()
 
-        forward = None
-        router = router or os.environ.get("VXPU_ROUTER")
-        router_admin = router_admin or os.environ.get("VXPU_ROUTER_ADMIN")
-        if not router:
-            forward = PortForward(DEFAULT_ROUTER_TARGET)
+        forward: PortForward | None = None
+        router_admin = (
+            router_admin or vxpu_plan.env_text("VXPU_ROUTER_ADMIN", None)[0]
+        )
+        if parsed_target is not None:
+            resolved_router, forward = vxpu_client.open_server_target(
+                parsed_target
+            )
+        else:
+            forward = vxpu_client.PortForward(DEFAULT_ROUTER_TARGET)
             try:
-                router = forward.start()
+                resolved_router = forward.start()
             except RuntimeError as e:
                 raise RuntimeError(
                     "no vxpu-router reachable: pass router='host:port', "
-                    "set VXPU_ROUTER, or run `vxpu up` first") from e
-        client = Client(router, timeout=timeout, internal_address=router_admin)
+                    "set VXPU_SERVER, or run `vxpu up` first") from e
+        client: Client | None = None
         try:
+            client = Client(
+                resolved_router, timeout=timeout, internal_address=router_admin
+            )
             session = client.load_artifact(
                 artifact_dir, progress=progress, plan_file=plan_file
             )
         except BaseException:
-            client.close()
-            if forward is not None:
-                forward.stop()
+            try:
+                if client is not None:
+                    client.close()
+            finally:
+                if forward is not None:
+                    forward.stop()
             raise
         return cls(repo_id, client, session, config, generation_config,
                    forward=forward, artifact_dir=artifact_dir)
@@ -325,10 +355,14 @@ class VxpuModelForCausalLM:
             "vxpu exposes generate(), not forward(): the executor runs "
             "the exported prefill/decode graphs and does not return logits")
 
-    def close(self):
-        self.client.close()
-        if self._forward is not None:
-            self._forward.stop()
+    def close(self) -> None:
+        try:
+            self.client.close()
+        finally:
+            if self._forward is not None:
+                forward = self._forward
+                self._forward = None
+                forward.stop()
 
     def __repr__(self):
         return (f"VxpuModelForCausalLM({self.name_or_path!r}, "
