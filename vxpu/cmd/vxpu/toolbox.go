@@ -30,6 +30,8 @@ Usage:
 Models & Serving:
   import    Import model weights into modelstore and compile an artifact
   models    List imported, compiled, and serving models
+  jobs      List active and recent router jobs
+  job       Show or watch a router job by ID
   ask       Send a prompt to a served model or local artifact
   explain   Show a model's execution plan or plan an artifact offline
   stats     Show serving statistics and export request records for a model
@@ -113,6 +115,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		err = cmdImport(ctx, args[1:])
 	case "models":
 		err = cmdModels(ctx, args[1:])
+	case "jobs":
+		err = cmdJobs(ctx, args[1:])
+	case "job":
+		err = cmdJob(ctx, args[1:])
 	case "ask":
 		err = cmdAsk(ctx, args[1:])
 	case "explain":

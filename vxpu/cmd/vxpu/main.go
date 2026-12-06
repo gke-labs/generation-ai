@@ -769,7 +769,7 @@ func runMirrorCommand(ctx context.Context, args []string, out, errOut io.Writer)
 			return err
 		}
 		defer done()
-		return runImportModel(ctx, client, "import", flags.Arg(0), true, nil, nil, out)
+		return runImportModel(ctx, client, "import", flags.Arg(0), true, false, defaultJobPoll, nil, nil, out)
 	}
 	repo, revision := splitRevision(flags.Arg(0))
 	if revision == "" {
