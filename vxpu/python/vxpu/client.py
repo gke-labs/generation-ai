@@ -29,12 +29,14 @@ import json
 import os
 import re
 import subprocess
+import threading
 import time
-from typing import Any
+from typing import Any, IO
+import weakref
 
 import grpc
 
-from . import plan_pb2, vxpu_pb2, vxpu_pb2_grpc
+from . import plan, plan_pb2, server_target, vxpu_pb2, vxpu_pb2_grpc
 
 MAX_MESSAGE_BYTES = 128 * 1024 * 1024
 ARTIFACT_FILES = ("manifest.json", "binding.json", "prefill.pt2",
@@ -242,11 +244,25 @@ def check_shippable(manifest):
             "export from a Hub repo id to ship it, or run it in-process")
 
 class Client:
-    def __init__(self, address="localhost:50051", timeout=1800,
-                 internal_address=None):
-        self.address = address
-        self.internal_address = internal_address or os.environ.get("VXPU_ROUTER_ADMIN")
-        self.timeout = timeout
+    def __init__(
+        self,
+        address: str | None = None,
+        timeout: float = 1800,
+        internal_address: str | None = None,
+    ) -> None:
+        spec = server_target.resolve_server_spec(address or "")
+        self._forward: PortForward | None = None
+        if spec:
+            resolved_address, self._forward = open_server_target(
+                server_target.parse_server_target(spec)
+            )
+        else:
+            resolved_address = "localhost:50051"
+        self.address: str = resolved_address
+        self.internal_address: str | None = (
+            internal_address or plan.env_text("VXPU_ROUTER_ADMIN", None)[0]
+        )
+        self.timeout: float = timeout
         channel_options = [
             ("grpc.max_send_message_length", MAX_MESSAGE_BYTES),
             ("grpc.max_receive_message_length", MAX_MESSAGE_BYTES),
@@ -256,20 +272,59 @@ class Client:
             ("grpc.keepalive_timeout_ms", 20000),
             ("grpc.keepalive_permit_without_calls", 1),
         ]
-        self.channel = grpc.insecure_channel(address, options=channel_options)
-        self.stub = vxpu_pb2_grpc.EngineStub(self.channel)
-        if self.internal_address:
-            self.internal_channel = grpc.insecure_channel(
-                self.internal_address, options=channel_options)
-            self.internal_stub = vxpu_pb2_grpc.ExecutorStub(self.internal_channel)
-        else:
-            self.internal_channel = None
-            self.internal_stub = None
+        channel: grpc.Channel | None = None
+        internal_channel: grpc.Channel | None = None
+        try:
+            channel = grpc.insecure_channel(
+                resolved_address, options=channel_options
+            )
+            self.channel = channel
+            self.stub = vxpu_pb2_grpc.EngineStub(channel)
+            if self.internal_address:
+                internal_channel = grpc.insecure_channel(
+                    self.internal_address, options=channel_options
+                )
+                self.internal_channel = internal_channel
+                self.internal_stub = vxpu_pb2_grpc.ExecutorStub(
+                    internal_channel
+                )
+            else:
+                self.internal_channel = None
+                self.internal_stub = None
+        except BaseException:
+            try:
+                if internal_channel is not None:
+                    internal_channel.close()
+            finally:
+                try:
+                    if channel is not None:
+                        channel.close()
+                finally:
+                    if self._forward is not None:
+                        forward = self._forward
+                        self._forward = None
+                        forward.stop()
+            raise
 
-    def close(self):
-        self.channel.close()
-        if self.internal_channel is not None:
-            self.internal_channel.close()
+    def close(self) -> None:
+        try:
+            try:
+                self.channel.close()
+            finally:
+                if self.internal_channel is not None:
+                    self.internal_channel.close()
+        finally:
+            if self._forward is not None:
+                forward = self._forward
+                self._forward = None
+                forward.stop()
+
+    def __enter__(self) -> "Client":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        del exc
+        self.close()
 
     def load_artifact(
         self,
@@ -349,8 +404,44 @@ class Client:
         resp = self.stub.GetVocab(req, timeout=timeout or self.timeout)
         return list(resp.pieces), set(resp.special_token_ids)
 
-    def close(self):
-        self.channel.close()
+
+def _drain_stdout(stream: IO[str]) -> None:
+    """Drains a child process pipe until EOF so kubectl never blocks on a full pipe."""
+    try:
+        for _ in stream:
+            pass
+    except (OSError, ValueError):
+        pass
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
+
+
+def _terminate_process(
+    proc: subprocess.Popen[str],
+    drain_threads: list[threading.Thread] | None = None,
+) -> None:
+    """Kills and reaps a port-forward child process and closes its stdout pipe."""
+    try:
+        if proc.poll() is None:
+            proc.kill()
+    except OSError:
+        pass
+    try:
+        proc.wait()
+    except OSError:
+        pass
+    if drain_threads:
+        drain_threads[0].join(timeout=1.0)
+        if not drain_threads[0].is_alive():
+            return
+    if proc.stdout is not None:
+        try:
+            proc.stdout.close()
+        except (OSError, ValueError):
+            pass
 
 
 class PortForward:
@@ -365,37 +456,82 @@ class PortForward:
         target: str = "pod/vxpu-router",
         remote_port: int = 50051,
         namespace: str | None = None,
+        context: str | None = None,
     ) -> None:
         self.target: str = target
         self.remote_port: int = remote_port
         self.namespace: str | None = namespace
+        self.context: str | None = context
         self.process: subprocess.Popen[str] | None = None
         self.address: str | None = None
+        self._finalizer: Any = None
 
     def start(self) -> str:
+        if self.process is not None:
+            self.stop()
         cmd = ["kubectl", "port-forward", self.target,
                f":{self.remote_port}"]
         if self.namespace:
             cmd += ["-n", self.namespace]
-        self.process = subprocess.Popen(
-            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True)
+        if self.context:
+            cmd.append(f"--context={self.context}")
+        try:
+            proc = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True)
+        except OSError as e:
+            raise RuntimeError(
+                f"port-forward to {self.target} failed to launch kubectl: {e}"
+            ) from e
+        drain_threads: list[threading.Thread] = []
+        self.process = proc
+        self._finalizer = weakref.finalize(
+            self, _terminate_process, proc, drain_threads
+        )
         pattern = re.compile(
             r"Forwarding from (?:127\.0\.0\.1|\[::1\]):(\d+)")
-        assert self.process.stdout is not None
-        for line in self.process.stdout:
-            m = pattern.search(line)
-            if m:
-                self.address = f"127.0.0.1:{m.group(1)}"
-                return self.address
-            if self.process.poll() is not None:
-                break
+        output_lines: list[str] = []
+        try:
+            stdout = proc.stdout
+            assert stdout is not None
+            for line in stdout:
+                stripped = line.strip()
+                if stripped:
+                    output_lines.append(stripped)
+                m = pattern.search(line)
+                if m:
+                    self.address = f"127.0.0.1:{m.group(1)}"
+                    drain = threading.Thread(
+                        target=_drain_stdout,
+                        args=(stdout,),
+                        name="vxpu-port-forward-drain",
+                        daemon=True,
+                    )
+                    drain.start()
+                    drain_threads.append(drain)
+                    return self.address
+                if proc.poll() is not None:
+                    break
+        except BaseException:
+            self.stop()
+            raise
+        self.stop()
+        detail = "; ".join(output_lines)
+        if detail:
+            raise RuntimeError(
+                f"port-forward to {self.target} did not start: {detail}"
+            )
         raise RuntimeError(f"port-forward to {self.target} did not start")
 
     def stop(self) -> None:
-        if self.process and self.process.poll() is None:
-            self.process.kill()
-            self.process.wait()
+        finalizer = self._finalizer
+        self._finalizer = None
+        proc = self.process
+        self.process = None
+        if finalizer is not None:
+            finalizer()
+        elif proc is not None:
+            _terminate_process(proc)
 
     def __enter__(self) -> "PortForward":
         self.start()
@@ -403,3 +539,17 @@ class PortForward:
 
     def __exit__(self, *exc: object) -> None:
         self.stop()
+
+
+def open_server_target(
+    target: server_target.ServerTarget,
+) -> tuple[str, PortForward | None]:
+    """Resolves a parsed ServerTarget into a dialable host:port and optional PortForward.
+
+    Direct targets return their normalized address without invoking kubectl.
+    Kubernetes targets start a PortForward using the requested context,
+    namespace, resource kind, name, and port.
+    """
+    if target.kind == "direct":
+        return target.address, None
+    return server_target.start_k8s_port_forward(target, PortForward)

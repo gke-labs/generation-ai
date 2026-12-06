@@ -599,9 +599,13 @@ clients.
 ### Connecting with `VXPU_SERVER`
 
 Every `vxpu` subcommand that talks to `vxpu-router` (`ask`, `register`,
-`stats`, and `explain`) reads `VXPU_SERVER` so you do not need to run
-`kubectl port-forward` or pass `--router` on every invocation. An
-explicit `--router` flag takes precedence over `VXPU_SERVER`.
+`stats`, and `explain`) and every Python client (`vxpu.client.Client`,
+`vxpu.AutoModelForCausalLM`, and `vxpu.remote.enable`) read
+`VXPU_SERVER` so you do not need to run `kubectl port-forward` or pass
+`--router` / `router=...` on every invocation. An explicit `--router`
+flag or `router=...` argument takes precedence over `VXPU_SERVER`.
+Python clients also accept `VXPU_ROUTER` as a fallback when
+`VXPU_SERVER` is unset.
 
 ```sh
 # Port-forward automatically to an existing vxpu-router in the current kubeconfig context.
@@ -619,9 +623,10 @@ export VXPU_SERVER=grpc://10.0.0.5:50051
 
 For `k8s://` targets, the CLI opens an in-process Kubernetes
 port-forward to the existing Service and tears the tunnel down when
-the command exits. If the Service does not exist, the CLI falls back
-to a Pod of the same name. It never creates or recreates the router
-pod.
+the command exits. Python clients start and stop `kubectl port-forward`
+with the matching `--context`, `-n`, target, and port. If the Service
+does not exist, both fall back to a Pod of the same name. Neither
+creates or recreates the router pod.
 
 ## Verified behavior
 

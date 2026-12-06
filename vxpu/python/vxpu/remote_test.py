@@ -328,19 +328,87 @@ class TestRemoteFrontend(unittest.TestCase):
                 _ = _to_list(stale)
 
     def test_router_discovery_env_and_port_forward(self) -> None:
-        with mock.patch.dict(os.environ, {"VXPU_ROUTER": self.addr}):
-            with remote.enable(device="cpu") as sess:
-                self.assertEqual(sess.router_address, self.addr)
+        # Legacy VXPU_ROUTER still works when VXPU_SERVER is unset.
+        with mock.patch.dict(os.environ, {"VXPU_SERVER": "", "VXPU_ROUTER": self.addr}):
+            with mock.patch.object(client, "PortForward") as pf_cls:
+                with remote.enable(device="cpu") as sess:
+                    self.assertEqual(sess.router_address, self.addr)
+                pf_cls.assert_not_called()
 
+        # VXPU_SERVER direct forms (host:port and grpc://host:port) override VXPU_ROUTER
+        # and dial directly without invoking kubectl.
+        for env_val in (self.addr, f"grpc://{self.addr}"):
+            with mock.patch.dict(os.environ, {"VXPU_SERVER": env_val, "VXPU_ROUTER": "127.0.0.1:1"}):
+                with mock.patch.object(client, "PortForward") as pf_cls:
+                    with remote.enable(device="cpu") as sess:
+                        self.assertEqual(sess.router_address, self.addr)
+                    pf_cls.assert_not_called()
+
+        # Explicit router= takes precedence over an invalid VXPU_SERVER.
+        with mock.patch.dict(os.environ, {"VXPU_SERVER": "http://invalid"}):
+            with mock.patch.object(client, "PortForward") as pf_cls:
+                with remote.enable(router=f"grpc://{self.addr}", device="cpu") as sess:
+                    self.assertEqual(sess.router_address, self.addr)
+                pf_cls.assert_not_called()
+
+        # VXPU_SERVER=k8s://... starts and stops PortForward with context, namespace, target, and port.
         fake_pf = mock.MagicMock(spec=client.PortForward)
         fake_pf.start.return_value = self.addr
-        with mock.patch.dict(os.environ, {"VXPU_ROUTER": ""}):
+        with mock.patch.dict(
+            os.environ,
+            {"VXPU_SERVER": "k8s://ml/svc/my-router:50052?context=prod", "VXPU_ROUTER": ""},
+        ):
             with mock.patch.object(client, "PortForward", return_value=fake_pf) as pf_cls:
+                with remote.enable(device="cpu") as sess:
+                    self.assertEqual(sess.router_address, self.addr)
+                    self.assertAlmostEqual(torch.ones((2,), device="cuda").sum().item(), 2.0)
+                pf_cls.assert_called_once_with(
+                    "svc/my-router",
+                    remote_port=50052,
+                    namespace="ml",
+                    context="prod",
+                )
+                fake_pf.start.assert_called_once()
+                fake_pf.stop.assert_called_once()
+
+        # VXPU_SERVER=k8s:// falls back from Service to Pod when the Service is not found.
+        missing_svc_pf = mock.MagicMock(spec=client.PortForward)
+        missing_svc_pf.start.side_effect = RuntimeError(
+            'Error from server (NotFound): services "vxpu-router" not found'
+        )
+        pod_pf = mock.MagicMock(spec=client.PortForward)
+        pod_pf.start.return_value = self.addr
+        with mock.patch.dict(os.environ, {"VXPU_SERVER": "k8s://", "VXPU_ROUTER": ""}):
+            with mock.patch.object(
+                client, "PortForward", side_effect=[missing_svc_pf, pod_pf]
+            ) as pf_cls:
+                with remote.enable(device="cpu") as sess:
+                    self.assertEqual(sess.router_address, self.addr)
+                self.assertEqual(
+                    pf_cls.call_args_list,
+                    [
+                        mock.call("svc/vxpu-router", remote_port=50051, namespace=None, context=None),
+                        mock.call("pod/vxpu-router", remote_port=50051, namespace=None, context=None),
+                    ],
+                )
+                missing_svc_pf.stop.assert_called_once()
+                pod_pf.stop.assert_called_once()
+
+        # Malformed VXPU_SERVER raises ValueError.
+        with mock.patch.dict(os.environ, {"VXPU_SERVER": "http://bad"}):
+            with self.assertRaises(ValueError):
+                remote.enable(device="cpu")
+
+        # Default PortForward fallback when neither router, VXPU_SERVER, nor VXPU_ROUTER is set.
+        fallback_pf = mock.MagicMock(spec=client.PortForward)
+        fallback_pf.start.return_value = self.addr
+        with mock.patch.dict(os.environ, {"VXPU_SERVER": "", "VXPU_ROUTER": ""}):
+            with mock.patch.object(client, "PortForward", return_value=fallback_pf) as pf_cls:
                 with remote.enable(device="cpu", target="pod/vxpu-router", namespace="demo") as sess:
                     self.assertEqual(sess.router_address, self.addr)
                 pf_cls.assert_called_once_with("pod/vxpu-router", namespace="demo")
-                fake_pf.start.assert_called_once()
-                fake_pf.stop.assert_called_once()
+                fallback_pf.start.assert_called_once()
+                fallback_pf.stop.assert_called_once()
 
     def test_module_and_quantization_parity(self) -> None:
         gen = torch.Generator().manual_seed(0)

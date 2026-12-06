@@ -831,8 +831,8 @@ restarts on a new endpoint, or when `PutTensor` or `FreeTensors` reports
 
 In CPU-only notebooks, `vxpu.remote.enable(...)` (`vxpu/python/vxpu/remote.py`,
 re-exported from `vxpu`) opens a `TensorWorker` session on `vxpu-router` (via
-an explicit address, `VXPU_ROUTER`, or `kubectl port-forward`) and activates
-PyTorch's `TorchDispatchMode`, a thin `TorchFunctionMode`, and a `RemoteTensor`
+an explicit address, `VXPU_SERVER`, `VXPU_ROUTER`, or `kubectl port-forward`)
+and activates PyTorch's `TorchDispatchMode`, a thin `TorchFunctionMode`, and a `RemoteTensor`
 subclass holding remote handles, shapes, and dtypes. Factory ops targeting
 `"cuda"`, `.to("cuda")` transfers, and ATen compute ops stay on the remote
 worker until the caller materializes host bytes with `.cpu()`, `.numpy()`,
