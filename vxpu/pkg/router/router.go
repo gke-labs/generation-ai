@@ -133,6 +133,9 @@ type Server struct {
 	// compileUnschedulable is how long a compile pod may stay unschedulable
 	// before RegisterModel gives up and says why.
 	compileUnschedulable time.Duration
+	// compileFailureTTL is the duration for which loadByName reports a failed
+	// compile Job before replacing it.
+	compileFailureTTL time.Duration
 	// reconciler drives model loading through reconciliation.
 	reconciler *ModelReconciler
 	// workerEndpoints maps each agent host to its currently active TensorWorker endpoint.
@@ -208,6 +211,7 @@ func NewServer(clientset kubernetes.Interface, namespace, imageName, accelerator
 		compileResources:     defaultCompileResources(),
 		compilePoll:          5 * time.Second,
 		compileUnschedulable: 5 * time.Minute,
+		compileFailureTTL:    defaultCompileFailureTTL,
 		workerEndpoints:      make(map[string]string),
 		workerCreateTimeout:  defaultWorkerCreateTimeout,
 		pricingOptions:       machines.DefaultPricingOptions(),

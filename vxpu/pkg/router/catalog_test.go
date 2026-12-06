@@ -402,6 +402,7 @@ func newCatalogServer(t *testing.T, store *fakeModelstore) (*Server, *fake.Clien
 		agent.endpoint = fmt.Sprintf("127.0.0.1:%d", s.executorPort)
 		return fakeAgentDialer(t, agent)(addr)
 	}
+	t.Cleanup(func() { _ = s.Close() })
 	return s, clientset
 }
 
@@ -2119,7 +2120,7 @@ func TestFetchCatalogArtifact_VerifyGraph(t *testing.T) {
 			s.UseWeightStore(weightstore.New(ms.URL))
 			t.Cleanup(func() { _ = s.Close() })
 
-			req, err := s.fetchCatalogArtifact(t.Context(), "org/M", "main", "vxpu-artifacts/org/m", "tag1", nil)
+			req, err := s.fetchCatalogArtifact(t.Context(), "org/M", "main", testCommit, "vxpu-artifacts/org/m", "tag1", nil)
 			if err != nil {
 				t.Fatalf("fetchCatalogArtifact: %v", err)
 			}
@@ -2461,4 +2462,504 @@ func TestListModels_DistinctCommitsAndArtifacts(t *testing.T) {
 			t.Errorf("models[1] = %+v, want commit2/art2 REFUSED (1/0)", m2)
 		}
 	})
+}
+
+func newCatalogServerWithClientset(t *testing.T, storeURL string, clientset *fake.Clientset) *Server {
+	t.Helper()
+	bs, err := blobserver.NewServer(t.TempDir(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agent := &fakeAgent{}
+	s := &Server{
+		clientset:            clientset,
+		namespace:            "ns",
+		imageName:            "registry/vxpu-executor:v42",
+		blobServer:           bs,
+		weightStore:          weightstore.New(storeURL),
+		executorPort:         50051,
+		peerToModel:          map[string]string{},
+		externalModel:        map[string]string{},
+		modelEndpoint:        map[string]string{},
+		loadedTags:           map[string]string{},
+		keyModel:             map[string]modelRef{},
+		compileResources:     defaultCompileResources(),
+		compilePoll:          10 * time.Millisecond,
+		compileUnschedulable: 5 * time.Minute,
+		compileFailureTTL:    defaultCompileFailureTTL,
+		flights:              collections.NewDeduplicator[string, string](),
+	}
+	s.reconciler = NewModelReconciler(s)
+	s.reconciler.Start(t.Context())
+	s.agentDialer = func(addr string) (*grpc.ClientConn, error) {
+		agent.endpoint = fmt.Sprintf("127.0.0.1:%d", s.executorPort)
+		return fakeAgentDialer(t, agent)(addr)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	return s
+}
+
+func TestNewSessionByName_AutoCompilesOnMissingArtifact(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		external bool
+	}{
+		{name: "pod_executor", external: false},
+		{name: "external_executor", external: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			store := &fakeModelstore{compiled: false}
+			executor := &loadingExecutor{acceptAnyGraph: true}
+			var (
+				s         *Server
+				clientset *fake.Clientset
+			)
+			if tc.external {
+				s, clientset = newCatalogServer(t, store)
+				s.UseExternalExecutors(ctx, []string{startExecutor(t, executor)})
+			} else {
+				s = startCatalogPodExecutorWithStore(t, testManifest, executor, store)
+				clientset = s.clientset.(*fake.Clientset)
+			}
+
+			// First NewSession sees weights in modelstore without an artifact for v42:
+			// creates the compile Job immediately and returns a retryable "still loading" status.
+			_, err := s.NewSession(ctx, &pb.NewSessionRequest{Model: "org/M"})
+			if status.Code(err) != codes.FailedPrecondition {
+				t.Fatalf("first NewSession code = %v (%v), want FailedPrecondition", status.Code(err), err)
+			}
+			msg := status.Convert(err).Message()
+			if !strings.Contains(msg, "still loading") || !strings.Contains(msg, "compiling artifact for executor image registry/vxpu-executor:v42") {
+				t.Fatalf("first NewSession message = %q, want retryable compiling status", msg)
+			}
+
+			repo := weightstore.ArtifactRepository("org/M")
+			tag := artifactTag(testCommit, s.imageName)
+			jobName := compileJobName(repo, tag)
+			job, err := clientset.BatchV1().Jobs("ns").Get(ctx, jobName, metav1.GetOptions{})
+			if err != nil {
+				t.Fatalf("expected compile job %s to be created synchronously: %v", jobName, err)
+			}
+			c := job.Spec.Template.Spec.Containers[0]
+			if c.Image != "registry/vxpu-executor:v42" {
+				t.Errorf("compile job image = %q, want registry/vxpu-executor:v42", c.Image)
+			}
+			wantAnnotations := map[string]string{
+				"vxpu.gke-labs.dev/model":    "org/M",
+				"vxpu.gke-labs.dev/commit":   testCommit,
+				"vxpu.gke-labs.dev/artifact": repo + ":" + tag,
+				"vxpu.gke-labs.dev/image":    "registry/vxpu-executor:v42",
+			}
+			for k, want := range wantAnnotations {
+				if got := job.Annotations[k]; got != want {
+					t.Errorf("annotation %s = %q, want %q", k, got, want)
+				}
+			}
+
+			// Polling again while compile is still running returns the same retryable
+			// status and does not create another Job.
+			_, err = s.NewSession(ctx, &pb.NewSessionRequest{Model: "org/M"})
+			if status.Code(err) != codes.FailedPrecondition || !strings.Contains(status.Convert(err).Message(), "still loading") {
+				t.Fatalf("second NewSession while compiling = %v, want retryable FailedPrecondition", err)
+			}
+			jobs, err := clientset.BatchV1().Jobs("ns").List(ctx, metav1.ListOptions{})
+			if err != nil || len(jobs.Items) != 1 {
+				t.Fatalf("jobs = %d (err=%v), want 1", len(jobs.Items), err)
+			}
+
+			// Once the compile Job publishes the artifact and succeeds, NewSession
+			// loads and serves the model seamlessly.
+			store.mu.Lock()
+			store.compiled = true
+			store.mu.Unlock()
+			job.Status.Succeeded = 1
+			if _, err := clientset.BatchV1().Jobs("ns").UpdateStatus(ctx, job, metav1.UpdateOptions{}); err != nil {
+				t.Fatalf("UpdateStatus: %v", err)
+			}
+
+			resp, err := s.NewSession(ctx, &pb.NewSessionRequest{Model: "org/M"})
+			if err != nil {
+				t.Fatalf("NewSession after compile succeeded: %v", err)
+			}
+			if resp.GetSessionId() == "" {
+				t.Errorf("expected non-empty session id")
+			}
+			if executor.loads != 1 {
+				t.Errorf("executor loads = %d, want 1", executor.loads)
+			}
+		})
+	}
+}
+
+func TestLoadByName_AutoCompileDeduplicatesConcurrentCalls(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		external bool
+	}{
+		{name: "pod_executor", external: false},
+		{name: "external_executor", external: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			store := &fakeModelstore{compiled: false}
+			s, clientset := newCatalogServer(t, store)
+			if tc.external {
+				s.UseExternalExecutors(ctx, []string{startExecutor(t, &loadingExecutor{})})
+			}
+
+			var wg sync.WaitGroup
+			errs := make([]error, 6)
+			for i := range errs {
+				wg.Add(1)
+				go func(idx int) {
+					defer wg.Done()
+					_, errs[idx] = s.NewSession(ctx, &pb.NewSessionRequest{Model: "org/M"})
+				}(i)
+			}
+			wg.Wait()
+
+			for i, err := range errs {
+				if status.Code(err) != codes.FailedPrecondition {
+					t.Errorf("caller %d code = %v (%v), want FailedPrecondition", i, status.Code(err), err)
+				}
+				if !strings.Contains(status.Convert(err).Message(), "still loading") {
+					t.Errorf("caller %d message = %q, want retryable still loading status", i, status.Convert(err).Message())
+				}
+			}
+
+			jobName := compileJobName(weightstore.ArtifactRepository("org/M"), artifactTag(testCommit, s.imageName))
+			job, err := clientset.BatchV1().Jobs("ns").Get(ctx, jobName, metav1.GetOptions{})
+			if err != nil {
+				t.Fatalf("compile job %s not found: %v", jobName, err)
+			}
+			jobs, err := clientset.BatchV1().Jobs("ns").List(ctx, metav1.ListOptions{})
+			if err != nil || len(jobs.Items) != 1 {
+				t.Fatalf("compile jobs = %d (err=%v), want 1", len(jobs.Items), err)
+			}
+
+			// A concurrent RegisterModel attaches to the already-running auto-compile
+			// Job rather than starting a second Job.
+			regDone := make(chan error, 1)
+			go func() {
+				resp, err := s.RegisterModel(ctx, &pb.RegisterModelRequest{Model: "org/M"})
+				if err == nil && !resp.Compiled {
+					err = fmt.Errorf("expected Compiled=true, got %+v", resp)
+				}
+				regDone <- err
+			}()
+
+			time.Sleep(30 * time.Millisecond)
+			store.mu.Lock()
+			store.compiled = true
+			store.mu.Unlock()
+			job.Status.Succeeded = 1
+			if _, err := clientset.BatchV1().Jobs("ns").UpdateStatus(ctx, job, metav1.UpdateOptions{}); err != nil {
+				t.Fatalf("UpdateStatus: %v", err)
+			}
+
+			select {
+			case err := <-regDone:
+				if err != nil {
+					t.Fatalf("RegisterModel attached to auto-compile failed: %v", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for RegisterModel to complete")
+			}
+
+			jobs, err = clientset.BatchV1().Jobs("ns").List(ctx, metav1.ListOptions{})
+			if err != nil || len(jobs.Items) != 1 {
+				t.Fatalf("compile jobs after RegisterModel = %d (err=%v), want 1", len(jobs.Items), err)
+			}
+		})
+	}
+}
+
+func TestLoadByName_AutoCompileFailurePropagatesAndBacksOff(t *testing.T) {
+	ctx := t.Context()
+	store := &fakeModelstore{compiled: false}
+	s, clientset := newCatalogServer(t, store)
+	s.compileFailureTTL = time.Minute
+	s.compileUnschedulable = time.Minute
+
+	// Trigger compile Job.
+	_, err := s.NewSession(ctx, &pb.NewSessionRequest{Model: "org/M"})
+	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(status.Convert(err).Message(), "still loading") {
+		t.Fatalf("initial NewSession = %v, want retryable FailedPrecondition", err)
+	}
+
+	jobName := compileJobName(weightstore.ArtifactRepository("org/M"), artifactTag(testCommit, s.imageName))
+	job, err := clientset.BatchV1().Jobs("ns").Get(ctx, jobName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Get compile job: %v", err)
+	}
+
+	// An unschedulable compile pod past compileUnschedulable surfaces ResourceExhausted.
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      jobName + "-pod",
+			Namespace: "ns",
+			Labels:    map[string]string{"vxpu.gke-labs.dev/compile": jobName},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodPending,
+			Conditions: []corev1.PodCondition{{
+				Type:               corev1.PodScheduled,
+				Status:             corev1.ConditionFalse,
+				Reason:             corev1.PodReasonUnschedulable,
+				Message:            "0/1 nodes are available: 1 Insufficient cpu.",
+				LastTransitionTime: metav1.NewTime(time.Now().Add(-2 * time.Minute)),
+			}},
+		},
+	}
+	if _, err := clientset.CoreV1().Pods("ns").Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("Create pod: %v", err)
+	}
+	_, err = s.NewSession(ctx, &pb.NewSessionRequest{Model: "org/M"})
+	if status.Code(err) != codes.ResourceExhausted || !strings.Contains(status.Convert(err).Message(), "Insufficient cpu") {
+		t.Fatalf("unschedulable compile NewSession = %v, want ResourceExhausted with scheduler reason", err)
+	}
+	if err := clientset.CoreV1().Pods("ns").Delete(ctx, pod.Name, metav1.DeleteOptions{}); err != nil {
+		t.Fatalf("Delete pod: %v", err)
+	}
+
+	// Mark the Job failed with a recent LastTransitionTime (within backoff).
+	job.Status.Conditions = []batchv1.JobCondition{{
+		Type:               batchv1.JobFailed,
+		Status:             corev1.ConditionTrue,
+		Reason:             "BackoffLimitExceeded",
+		LastTransitionTime: metav1.NewTime(time.Now()),
+	}}
+	if _, err := clientset.BatchV1().Jobs("ns").UpdateStatus(ctx, job, metav1.UpdateOptions{}); err != nil {
+		t.Fatalf("UpdateStatus failed: %v", err)
+	}
+
+	_, err = s.NewSession(ctx, &pb.NewSessionRequest{Model: "org/M"})
+	if status.Code(err) != codes.Internal || !strings.Contains(status.Convert(err).Message(), "BackoffLimitExceeded") {
+		t.Fatalf("NewSession after compile failure = %v, want Internal containing BackoffLimitExceeded", err)
+	}
+	if strings.Contains(status.Convert(err).Message(), "still loading") {
+		t.Errorf("compile failure must not match retryable still loading status: %q", status.Convert(err).Message())
+	}
+
+	// Another call within compileFailureTTL reports the failure and leaves the Job intact.
+	_, err = s.NewSession(ctx, &pb.NewSessionRequest{Model: "org/M"})
+	if status.Code(err) != codes.Internal {
+		t.Fatalf("repeated NewSession within backoff = %v, want Internal", err)
+	}
+	currentJob, err := clientset.BatchV1().Jobs("ns").Get(ctx, jobName, metav1.GetOptions{})
+	if err != nil || len(currentJob.Status.Conditions) == 0 {
+		t.Fatalf("failed job should not be replaced during backoff (err=%v, job=%+v)", err, currentJob)
+	}
+
+	// Move LastTransitionTime past compileFailureTTL: next NewSession replaces the failed Job.
+	currentJob.Status.Conditions[0].LastTransitionTime = metav1.NewTime(time.Now().Add(-2 * time.Minute))
+	if _, err := clientset.BatchV1().Jobs("ns").UpdateStatus(ctx, currentJob, metav1.UpdateOptions{}); err != nil {
+		t.Fatalf("UpdateStatus expired: %v", err)
+	}
+	_, err = s.NewSession(ctx, &pb.NewSessionRequest{Model: "org/M"})
+	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(status.Convert(err).Message(), "still loading") {
+		t.Fatalf("NewSession after backoff expiry = %v, want retryable FailedPrecondition", err)
+	}
+	replaced, err := clientset.BatchV1().Jobs("ns").Get(ctx, jobName, metav1.GetOptions{})
+	if err != nil || len(replaced.Status.Conditions) != 0 {
+		t.Fatalf("expected fresh replacement compile job without Failed condition (err=%v, job=%+v)", err, replaced)
+	}
+
+	// A stale succeeded Job whose artifact is missing in modelstore is replaced cleanly.
+	replaced.Status.Succeeded = 1
+	if _, err := clientset.BatchV1().Jobs("ns").UpdateStatus(ctx, replaced, metav1.UpdateOptions{}); err != nil {
+		t.Fatalf("UpdateStatus succeeded: %v", err)
+	}
+	_, err = s.NewSession(ctx, &pb.NewSessionRequest{Model: "org/M"})
+	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(status.Convert(err).Message(), "still loading") {
+		t.Fatalf("NewSession with stale completed job = %v, want retryable FailedPrecondition", err)
+	}
+	recreated, err := clientset.BatchV1().Jobs("ns").Get(ctx, jobName, metav1.GetOptions{})
+	if err != nil || recreated.Status.Succeeded != 0 {
+		t.Fatalf("expected stale completed job to be replaced (err=%v, succeeded=%d)", err, recreated.Status.Succeeded)
+	}
+
+	// A terminating Job returns retryable compiling status without deleting or recreating.
+	now := metav1.Now()
+	recreated.DeletionTimestamp = &now
+	if _, err := clientset.BatchV1().Jobs("ns").Update(ctx, recreated, metav1.UpdateOptions{}); err != nil {
+		t.Fatalf("Update DeletionTimestamp: %v", err)
+	}
+	_, err = s.NewSession(ctx, &pb.NewSessionRequest{Model: "org/M"})
+	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(status.Convert(err).Message(), "still loading") {
+		t.Fatalf("NewSession with terminating job = %v, want retryable FailedPrecondition", err)
+	}
+}
+
+func TestLoadByName_AutoCompileMultiRouterSharesJobAndBackoff(t *testing.T) {
+	ctx := t.Context()
+	store := &fakeModelstore{compiled: false}
+	ms := httptest.NewServer(store.handler(t))
+	t.Cleanup(ms.Close)
+
+	clientset := fake.NewClientset()
+	router1 := newCatalogServerWithClientset(t, ms.URL, clientset)
+	router2 := newCatalogServerWithClientset(t, ms.URL, clientset)
+
+	// Router 1 starts the compile Job.
+	_, err := router1.NewSession(ctx, &pb.NewSessionRequest{Model: "org/M"})
+	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(status.Convert(err).Message(), "still loading") {
+		t.Fatalf("router1 NewSession = %v, want retryable FailedPrecondition", err)
+	}
+
+	// Router 2 (another replica or a restarted router) observes the same running
+	// Job without creating a duplicate.
+	_, err = router2.NewSession(ctx, &pb.NewSessionRequest{Model: "org/M"})
+	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(status.Convert(err).Message(), "still loading") {
+		t.Fatalf("router2 NewSession = %v, want retryable FailedPrecondition", err)
+	}
+	jobs, err := clientset.BatchV1().Jobs("ns").List(ctx, metav1.ListOptions{})
+	if err != nil || len(jobs.Items) != 1 {
+		t.Fatalf("jobs = %d (err=%v), want 1", len(jobs.Items), err)
+	}
+
+	// The Job fails recently: Router 2 sees the failure from Kubernetes and honors
+	// the backoff window instead of deleting and recreating the Job.
+	jobName := compileJobName(weightstore.ArtifactRepository("org/M"), artifactTag(testCommit, router1.imageName))
+	job := &jobs.Items[0]
+	job.Status.Conditions = []batchv1.JobCondition{{
+		Type:               batchv1.JobFailed,
+		Status:             corev1.ConditionTrue,
+		Reason:             "BackoffLimitExceeded",
+		LastTransitionTime: metav1.NewTime(time.Now()),
+	}}
+	if _, err := clientset.BatchV1().Jobs("ns").UpdateStatus(ctx, job, metav1.UpdateOptions{}); err != nil {
+		t.Fatalf("UpdateStatus failed: %v", err)
+	}
+	_, err = router2.NewSession(ctx, &pb.NewSessionRequest{Model: "org/M"})
+	if status.Code(err) != codes.Internal || !strings.Contains(status.Convert(err).Message(), "BackoffLimitExceeded") {
+		t.Fatalf("router2 NewSession during backoff = %v, want Internal with BackoffLimitExceeded", err)
+	}
+	currentJob, err := clientset.BatchV1().Jobs("ns").Get(ctx, jobName, metav1.GetOptions{})
+	if err != nil || len(currentJob.Status.Conditions) == 0 {
+		t.Fatalf("router2 must not replace failed job during backoff (err=%v, job=%+v)", err, currentJob)
+	}
+
+	// Once the failure condition ages past compileFailureTTL, Router 2 replaces it.
+	currentJob.Status.Conditions[0].LastTransitionTime = metav1.NewTime(time.Now().Add(-2 * time.Minute))
+	if _, err := clientset.BatchV1().Jobs("ns").UpdateStatus(ctx, currentJob, metav1.UpdateOptions{}); err != nil {
+		t.Fatalf("UpdateStatus expired: %v", err)
+	}
+	_, err = router2.NewSession(ctx, &pb.NewSessionRequest{Model: "org/M"})
+	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(status.Convert(err).Message(), "still loading") {
+		t.Fatalf("router2 NewSession after backoff expiry = %v, want retryable FailedPrecondition", err)
+	}
+	replaced, err := clientset.BatchV1().Jobs("ns").Get(ctx, jobName, metav1.GetOptions{})
+	if err != nil || len(replaced.Status.Conditions) != 0 {
+		t.Fatalf("expected router2 to replace expired failed job (err=%v, job=%+v)", err, replaced)
+	}
+}
+
+func TestRegisterModel_BypassesAutoCompileFailureBackoff(t *testing.T) {
+	ctx := t.Context()
+	store := &fakeModelstore{compiled: false}
+	s, clientset := newCatalogServer(t, store)
+	s.compileFailureTTL = time.Hour // long backoff: RegisterModel must bypass it
+
+	_, err := s.NewSession(ctx, &pb.NewSessionRequest{Model: "org/M"})
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("initial NewSession = %v, want FailedPrecondition", err)
+	}
+	jobName := compileJobName(weightstore.ArtifactRepository("org/M"), artifactTag(testCommit, s.imageName))
+	job, err := clientset.BatchV1().Jobs("ns").Get(ctx, jobName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Get compile job: %v", err)
+	}
+	job.Status.Conditions = []batchv1.JobCondition{{
+		Type:               batchv1.JobFailed,
+		Status:             corev1.ConditionTrue,
+		Reason:             "BackoffLimitExceeded",
+		LastTransitionTime: metav1.NewTime(time.Now()),
+	}}
+	if _, err := clientset.BatchV1().Jobs("ns").UpdateStatus(ctx, job, metav1.UpdateOptions{}); err != nil {
+		t.Fatalf("UpdateStatus: %v", err)
+	}
+
+	if _, err := s.NewSession(ctx, &pb.NewSessionRequest{Model: "org/M"}); status.Code(err) != codes.Internal {
+		t.Fatalf("expected compile failure during backoff, got %v", err)
+	}
+
+	// Watch for the replacement Job created by explicit RegisterModel and succeed it.
+	go func() {
+		for ctx.Err() == nil {
+			j, gerr := clientset.BatchV1().Jobs("ns").Get(ctx, jobName, metav1.GetOptions{})
+			if gerr == nil && len(j.Status.Conditions) == 0 && j.Status.Succeeded == 0 {
+				store.mu.Lock()
+				store.compiled = true
+				store.mu.Unlock()
+				j.Status.Succeeded = 1
+				_, _ = clientset.BatchV1().Jobs("ns").UpdateStatus(ctx, j, metav1.UpdateOptions{})
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+
+	resp, err := s.RegisterModel(ctx, &pb.RegisterModelRequest{Model: "org/M"})
+	if err != nil {
+		t.Fatalf("RegisterModel should bypass backoff and retry: %v", err)
+	}
+	if !resp.Compiled {
+		t.Errorf("expected Compiled=true, got %+v", resp)
+	}
+}
+
+func TestLoadByName_UnregisteredModelDoesNotAutoCompile(t *testing.T) {
+	ctx := t.Context()
+	s, clientset := newCatalogServer(t, &fakeModelstore{compiled: false})
+
+	_, err := s.NewSession(ctx, &pb.NewSessionRequest{Model: "org/Unknown"})
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("unregistered model code = %v (%v), want FailedPrecondition", status.Code(err), err)
+	}
+	msg := status.Convert(err).Message()
+	if !strings.Contains(msg, "is not registered: call RegisterModel") {
+		t.Errorf("unregistered model message = %q, want 'is not registered: call RegisterModel'", msg)
+	}
+	if strings.Contains(msg, "still loading") {
+		t.Errorf("unregistered model must not return retryable still loading status: %q", msg)
+	}
+	jobs, err := clientset.BatchV1().Jobs("ns").List(ctx, metav1.ListOptions{})
+	if err != nil || len(jobs.Items) != 0 {
+		t.Fatalf("unregistered model should create 0 compile jobs, got %d (err=%v)", len(jobs.Items), err)
+	}
+}
+
+func TestLoadByName_AutoCompileRequiresClusterAndImage(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		noCluster  bool
+		emptyImage bool
+		wantSubstr string
+	}{
+		{name: "local_agent_no_cluster", noCluster: true, wantSubstr: "requires a Kubernetes cluster"},
+		{name: "no_executor_image", emptyImage: true, wantSubstr: "requires an executor image"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _ := newCatalogServer(t, &fakeModelstore{compiled: false})
+			if tc.noCluster {
+				s.clientset = nil
+			}
+			if tc.emptyImage {
+				s.imageName = ""
+			}
+			_, err := s.NewSession(t.Context(), &pb.NewSessionRequest{Model: "org/M"})
+			if status.Code(err) != codes.FailedPrecondition {
+				t.Fatalf("code = %v (%v), want FailedPrecondition", status.Code(err), err)
+			}
+			msg := status.Convert(err).Message()
+			if !strings.Contains(msg, tc.wantSubstr) {
+				t.Errorf("message = %q, want substring %q", msg, tc.wantSubstr)
+			}
+			if strings.Contains(msg, "still loading") {
+				t.Errorf("permanent precondition failure must not match still loading: %q", msg)
+			}
+		})
+	}
 }

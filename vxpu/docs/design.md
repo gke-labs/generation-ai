@@ -695,6 +695,20 @@ for `vxpu import`, and `vxpu mirror` remains as a deprecated alias for
 `vxpu import --weights-only`. Clients then serve imported models by name with
 `vxpu ask --model REPO[@REVISION]`.
 
+When a client asks by name for a model whose weights exist in modelstore
+without a compiled artifact for the current executor image, the router
+reads the deterministic compile Job from Kubernetes on each request. If
+no Job exists, the router creates it and replies with a retryable
+`FailedPrecondition` loading status. Concurrent requests and sibling
+router replicas share that single Job by its deterministic name. If the
+Job fails or its pod stays unschedulable, the router returns the failure
+directly. The router keeps reporting a failed Job during a backoff window
+measured from the Job's failure timestamp before replacing it, so clients
+fail cleanly instead of spinning in a compile loop and router restarts
+preserve the same backoff state. An explicit `RegisterModel` call replaces
+a finished compile Job immediately. Unimported models still fail with
+`FailedPrecondition` telling the caller to register the model first.
+
 The `vxpu` CLI separates the everyday user workflow from internal tooling.
 Top-level help (`vxpu` and `vxpu --help`) lists only the core user commands
 (`import`, `models`, `ask`, `explain`, `stats`, `up`, and `down`) plus
