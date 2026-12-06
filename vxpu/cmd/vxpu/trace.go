@@ -28,12 +28,15 @@ import (
 	"text/tabwriter"
 )
 
-// cmdTrace routes `vxpu trace ...` subcommands.
+// cmdTrace routes `vxpu toolbox trace ...` subcommands.
 func cmdTrace(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: vxpu trace summarize [flags] FILE")
+		return fmt.Errorf("usage: vxpu toolbox trace summarize [flags] FILE")
 	}
 	switch args[0] {
+	case "-h", "--help", "help":
+		_, err := fmt.Fprintln(os.Stderr, "usage: vxpu toolbox trace summarize [flags] FILE")
+		return err
 	case "summarize":
 		return runTraceSummarize(ctx, args[1:])
 	default:

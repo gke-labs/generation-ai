@@ -60,51 +60,25 @@ const maxMessageBytes = 128 * 1024 * 1024
 
 func main() {
 	ctx := context.Background()
-	log := klog.FromContext(ctx)
-	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr,
-			"usage: vxpu import [flags] REPO[@REVISION] | vxpu models [flags] | vxpu ask [flags] PROMPT | vxpu stats [flags] REPO | vxpu explain [flags] REPO | vxpu up [flags] | vxpu down [flags] | vxpu machines [NAME] | vxpu disk build|attach|detach [flags] | vxpu plan emit|step|show|packages|segments|tree [flags] | vxpu race [flags] | vxpu trace summarize [flags] FILE | vxpu bench [flags]")
-		os.Exit(2)
+	code := 0
+	if err := run(ctx, os.Args[1:], os.Stdout, os.Stderr); err != nil {
+		var exitErr *exitError
+		if errors.As(err, &exitErr) {
+			code = exitErr.code
+		} else {
+			cmd := ""
+			if len(os.Args) > 1 {
+				cmd = os.Args[1]
+				if cmd == "toolbox" && len(os.Args) > 2 {
+					cmd = "toolbox " + os.Args[2]
+				}
+			}
+			klog.FromContext(ctx).Error(err, "command failed", "command", cmd)
+			code = 1
+		}
 	}
-	var err error
-	switch os.Args[1] {
-	case "import":
-		err = cmdImport(ctx, os.Args[2:])
-	case "models":
-		err = cmdModels(ctx, os.Args[2:])
-	case "ask":
-		err = cmdAsk(ctx, os.Args[2:])
-	case "register":
-		err = cmdRegister(ctx, os.Args[2:])
-	case "stats":
-		err = cmdStats(ctx, os.Args[2:])
-	case "up":
-		err = cmdUp(ctx, os.Args[2:])
-	case "down":
-		err = cmdDown(ctx, os.Args[2:])
-	case "mirror":
-		err = cmdMirror(ctx, os.Args[2:])
-	case "machines":
-		err = cmdMachines(os.Args[2:])
-	case "explain":
-		err = cmdExplain(ctx, os.Args[2:])
-	case "disk":
-		err = cmdDisk(ctx, os.Args[2:])
-	case "plan":
-		err = cmdPlan(ctx, os.Args[2:])
-	case "race":
-		err = cmdRace(ctx, os.Args[2:])
-	case "trace":
-		err = cmdTrace(ctx, os.Args[2:])
-	case "bench":
-		err = cmdBench(ctx, os.Args[2:])
-	default:
-		fmt.Fprintf(os.Stderr, "unknown command %q\n", os.Args[1])
-		os.Exit(2)
-	}
-	if err != nil {
-		log.Error(err, "command failed", "command", os.Args[1])
-		os.Exit(1)
+	if code != 0 {
+		os.Exit(code)
 	}
 }
 
@@ -154,7 +128,7 @@ func cmdAsk(ctx context.Context, args []string) error {
 	externalExecutors := flags.String("external-executor", os.Getenv("VXPU_EXTERNAL_EXECUTORS"), "comma-separated executor addresses outside Kubernetes")
 	routerAddr := flags.String("router", "", routerFlagUsage)
 	model := flags.String("model", "", "an imported model (REPO[@REVISION], see `vxpu import` and `vxpu models`) instead of --artifact")
-	planPath := flags.String("plan", "", "physical execution plan file emitted by `vxpu plan emit`")
+	planPath := flags.String("plan", "", "physical execution plan file emitted by `vxpu toolbox plan emit`")
 	draftArtifact := flags.String("draft-artifact", "", "separate draft-model artifact directory for speculative decoding")
 	runRecordPath := flags.String("run-record", "", "measured run record (PlanFile) providing draft acceptance counts for planner-chosen speculative depth")
 	specDepth := flags.Int("speculation-depth", -1, "explicit fixed speculative draft depth override (0 disables speculation; -1 lets the planner choose)")
@@ -321,7 +295,7 @@ func loadArtifactForAsk(ctx context.Context, client pb.EngineClient, opts askLoa
 		if specOpts != nil {
 			if opts.goal != planpb.PlanGoal_PLAN_GOAL_PASS_THROUGH {
 				return fmt.Errorf(
-					"combining --goal=%s with --draft-artifact or --speculation-depth requires --plan (emit with 'vxpu plan emit --goal=%s ...' and build packages with 'vxpu plan packages --build')",
+					"combining --goal=%s with --draft-artifact or --speculation-depth requires --plan (emit with 'vxpu toolbox plan emit --goal=%s ...' and build packages with 'vxpu toolbox plan packages --build')",
 					opts.goal, opts.goal,
 				)
 			}

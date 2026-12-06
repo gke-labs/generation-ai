@@ -39,13 +39,25 @@ func cmdMachines(args []string) error {
 	return writeMachines(os.Stdout, args, os.Getenv)
 }
 
+const machinesUsage = "usage: vxpu toolbox machines [--lifetime-years Y] [--electricity-usd-per-kwh USD] [--card CARD | NAME]"
+
 func writeMachines(out io.Writer, args []string, getenv func(string) string) error {
 	flags := flag.NewFlagSet("machines", flag.ContinueOnError)
+	flags.Usage = func() {
+		if _, err := fmt.Fprintln(flags.Output(), machinesUsage); err != nil {
+			return
+		}
+		flags.PrintDefaults()
+	}
 	card := flags.String("card", "", "print a GPU card's measured or nominal read rate in GB/s")
 	lifetimeYears := flags.Float64("lifetime-years", 0,
 		"default amortization lifetime in years for owned or leased hardware (default: VXPU_HARDWARE_LIFETIME_YEARS, else 3)")
 	electricityUSDPerKWh := flags.Float64("electricity-usd-per-kwh", 0,
 		"default electricity price in USD per kWh for owned or leased hardware (default: VXPU_ELECTRICITY_USD_PER_KWH, else 0.20)")
+	if len(args) > 0 && args[0] == "help" {
+		flags.Usage()
+		return nil
+	}
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -65,7 +77,7 @@ func writeMachines(out io.Writer, args []string, getenv func(string) string) err
 	rest := flags.Args()
 	if cardSet {
 		if len(rest) != 0 || *card == "" {
-			return fmt.Errorf("usage: vxpu machines [--lifetime-years Y] [--electricity-usd-per-kwh USD] [--card CARD | NAME]")
+			return fmt.Errorf("%s", machinesUsage)
 		}
 		rate, err := machines.LookupCardReadRate(*card)
 		if err != nil {
@@ -83,7 +95,7 @@ func writeMachines(out io.Writer, args []string, getenv func(string) string) err
 		return err
 	}
 	if len(rest) > 1 {
-		return fmt.Errorf("usage: vxpu machines [--lifetime-years Y] [--electricity-usd-per-kwh USD] [--card CARD | NAME]")
+		return fmt.Errorf("%s", machinesUsage)
 	}
 
 	pricingOpts, err := machines.ResolvePricingOptions(getenv, lifetimeSet, *lifetimeYears, electricitySet, *electricityUSDPerKWh)
