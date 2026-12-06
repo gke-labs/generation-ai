@@ -46,6 +46,8 @@ func run(ctx context.Context, args []string) error {
 	var opts site.BuildOptions
 	fs.StringVar(&opts.OutDir, "out", "", "output directory for the generated static site (required)")
 	fs.StringVar(&opts.DocsDir, "docs-dir", "docs", "directory containing markdown docs (concepts/*.md and *.md)")
+	fs.StringVar(&opts.NotebooksDir, "notebooks-dir", "", "optional directory containing recorded *.recording.json notebook files")
+	fs.StringVar(&opts.PlayerAssetsDir, "player-assets-dir", "", "optional directory containing shared notebook player.html, player.css, and player.js assets (defaults relative to --docs-dir)")
 	fs.StringVar(&opts.RepoURL, "repo-url", site.DefaultRepoURL, "GitHub repository URL linked from site navigation")
 	fs.StringVar(&opts.DocsRepoBasePath, "docs-repo-path", site.DefaultDocsRepoBasePath, "repository-relative path of --docs-dir")
 	if err := fs.Parse(args); err != nil {
@@ -65,6 +67,7 @@ func run(ctx context.Context, args []string) error {
 	klog.FromContext(ctx).Info("Built static site",
 		"out", opts.OutDir,
 		"docs_dir", opts.DocsDir,
+		"notebooks_dir", opts.NotebooksDir,
 		"snapshots", len(opts.SnapshotDirs),
 	)
 	return nil

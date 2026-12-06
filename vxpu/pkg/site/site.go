@@ -94,6 +94,10 @@ type BuildOptions struct {
 	OutDir string
 	// DocsDir is the directory containing markdown documentation (concepts/*.md and *.md).
 	DocsDir string
+	// NotebooksDir is an optional directory containing recorded *.recording.json notebook files.
+	NotebooksDir string
+	// PlayerAssetsDir is the directory containing shared player.css and player.js assets for notebooks.
+	PlayerAssetsDir string
 	// SnapshotDirs lists zero or more exported management UI snapshot directories
 	// to merge and mount under dashboard/. When empty, an offline fallback page is written.
 	SnapshotDirs []string
@@ -191,6 +195,8 @@ type siteNav struct {
 	BenchmarksHref string
 	// DocsHref is the relative link to the documentation index.
 	DocsHref string
+	// NotebooksHref is the relative link to the recorded notebook walkthroughs index.
+	NotebooksHref string
 	// RepoURL is the external repository URL shown in the navigation bar.
 	RepoURL string
 }
@@ -202,6 +208,10 @@ type homePageView struct {
 	Nav siteNav
 	// Summary holds dynamically extracted headline benchmark metrics or offline fallback state.
 	Summary benchmarkOverview
+	// Notebooks lists recorded interactive notebook walkthrough cards linked from the landing page.
+	Notebooks []notebookCardView
+	// QuantizeNotebookHref links to the recorded quantization notebook walkthrough when available.
+	QuantizeNotebookHref string
 	// FeaturedDocs lists rendered concept and architecture docs linked from the landing page.
 	FeaturedDocs []docCardView
 	// RepresentationDocHref links to the graph representation doc when rendered.
@@ -219,6 +229,8 @@ type docsIndexView struct {
 	CSS template.CSS
 	// Nav holds relative top-level navigation links for docs/index.html.
 	Nav siteNav
+	// Notebooks lists recorded interactive notebook walkthrough cards.
+	Notebooks []notebookCardView
 	// Concepts lists rendered docs from concepts/*.md.
 	Concepts []docCardView
 	// Architecture lists rendered top-level architecture markdown docs.
@@ -271,7 +283,12 @@ func Build(opts BuildOptions) error {
 		return fmt.Errorf("clearing stale dashboard directory: %w", err)
 	}
 
-	docs, docOutBySrc, err := buildDocs(opts.OutDir, opts.DocsDir, repoURL, docsRepoBase)
+	notebooks, err := buildNotebooks(opts.OutDir, opts.NotebooksDir, opts.PlayerAssetsDir, opts.DocsDir, repoURL)
+	if err != nil {
+		return err
+	}
+
+	docs, docOutBySrc, err := buildDocs(opts.OutDir, opts.DocsDir, repoURL, docsRepoBase, notebooks)
 	if err != nil {
 		return err
 	}
@@ -281,7 +298,7 @@ func Build(opts BuildOptions) error {
 		return err
 	}
 
-	if err := writeHomePage(opts.OutDir, docs, docOutBySrc, summary, repoURL); err != nil {
+	if err := writeHomePage(opts.OutDir, docs, docOutBySrc, notebooks, summary, repoURL); err != nil {
 		return err
 	}
 
@@ -304,7 +321,7 @@ type discoveredDoc struct {
 	badgeClass string
 }
 
-func buildDocs(outDir, docsDir, repoURL, docsRepoBase string) ([]docEntry, map[string]string, error) {
+func buildDocs(outDir, docsDir, repoURL, docsRepoBase string, notebooks []notebookEntry) ([]docEntry, map[string]string, error) {
 	discovered, err := discoverDocs(docsDir)
 	if err != nil {
 		return nil, nil, err
@@ -319,7 +336,7 @@ func buildDocs(outDir, docsDir, repoURL, docsRepoBase string) ([]docEntry, map[s
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := writeDocsIndex(outDir, docs, repoURL); err != nil {
+	if err := writeDocsIndex(outDir, docs, notebooks, repoURL); err != nil {
 		return nil, nil, err
 	}
 	return docs, docOutBySrc, nil
@@ -347,6 +364,18 @@ func discoverDocs(docsDir string) ([]discoveredDoc, error) {
 		}
 		return cmp.Compare(a.srcRel, b.srcRel)
 	})
+
+	notebooksPrefix := path.Join(docsDirName, notebooksSubDir) + "/"
+	seenOut := make(map[string]string, len(discovered))
+	for _, d := range discovered {
+		if strings.HasPrefix(d.outRel, notebooksPrefix) {
+			return nil, fmt.Errorf("markdown doc %s conflicts with reserved %s directory", d.srcRel, notebooksPrefix)
+		}
+		if prev, exists := seenOut[d.outRel]; exists {
+			return nil, fmt.Errorf("markdown docs %s and %s collide on output path %s", prev, d.srcRel, d.outRel)
+		}
+		seenOut[d.outRel] = d.srcRel
+	}
 	return discovered, nil
 }
 
@@ -438,7 +467,7 @@ func renderDocEntries(
 	return docs, nil
 }
 
-func writeDocsIndex(outDir string, docs []docEntry, repoURL string) error {
+func writeDocsIndex(outDir string, docs []docEntry, notebooks []notebookEntry, repoURL string) error {
 	var concepts, arch []docCardView
 	docsIndexOut := path.Join(docsDirName, indexFileName)
 	for _, d := range docs {
@@ -459,6 +488,7 @@ func writeDocsIndex(outDir string, docs []docEntry, repoURL string) error {
 	if err := renderToFile(filepath.Join(outDir, docsDirName, indexFileName), docsIndexTemplate, docsIndexView{
 		CSS:          template.CSS(baseCSS),
 		Nav:          siteNavForDepth(1, repoURL),
+		Notebooks:    notebookCardsForPage(docsIndexOut, notebooks),
 		Concepts:     concepts,
 		Architecture: arch,
 	}); err != nil {
@@ -609,6 +639,7 @@ func writeHomePage(
 	outDir string,
 	docs []docEntry,
 	docOutBySrc map[string]string,
+	notebooks []notebookEntry,
 	summary benchmarkOverview,
 	repoURL string,
 ) error {
@@ -623,10 +654,19 @@ func writeHomePage(
 			Href:       d.OutRel,
 		})
 	}
+	quantizeHref := ""
+	for _, nb := range notebooks {
+		if nb.Slug == "quantize-on-vxpu" {
+			quantizeHref = nb.OutRel
+			break
+		}
+	}
 	view := homePageView{
 		CSS:                   template.CSS(baseCSS),
 		Nav:                   siteNavForDepth(0, repoURL),
 		Summary:               summary,
+		Notebooks:             notebookCardsForPage(indexFileName, notebooks),
+		QuantizeNotebookHref:  quantizeHref,
 		FeaturedDocs:          featured,
 		RepresentationDocHref: docOutBySrc["representation.md"],
 		DesignDocHref:         docOutBySrc["design.md"],
@@ -753,6 +793,7 @@ func siteNavForDepth(depth int, repoURL string) siteNav {
 		HomeHref:       up + indexFileName,
 		BenchmarksHref: up + dashDirName + "/" + indexFileName,
 		DocsHref:       up + docsDirName + "/" + indexFileName,
+		NotebooksHref:  up + path.Join(docsDirName, notebooksSubDir, indexFileName),
 		RepoURL:        repoURL,
 	}
 }

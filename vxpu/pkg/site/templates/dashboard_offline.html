@@ -17,6 +17,7 @@
       <a href="{{.Nav.HomeHref}}">Home</a>
       <a href="{{.Nav.BenchmarksHref}}" class="active" aria-current="page">Benchmarks</a>
       <a href="{{.Nav.DocsHref}}">Docs</a>
+      <a href="{{.Nav.NotebooksHref}}">Notebooks</a>
       {{if .Nav.RepoURL}}<a href="{{.Nav.RepoURL}}" rel="noopener noreferrer">GitHub &#8599;</a>{{end}}
     </nav>
   </div>
@@ -53,6 +54,7 @@ go run ./cmd/vxpu-site --out /tmp/pages-site --docs-dir docs /path/to/mgmt-site<
     <div class="site-footer-links">
       <a href="{{.Nav.HomeHref}}">Home</a>
       <a href="{{.Nav.DocsHref}}">Docs</a>
+      <a href="{{.Nav.NotebooksHref}}">Notebooks</a>
       {{if .Nav.RepoURL}}<a href="{{.Nav.RepoURL}}" rel="noopener noreferrer">GitHub</a>{{end}}
     </div>
   </footer>

@@ -17,6 +17,7 @@
       <a href="{{.Nav.HomeHref}}">Home</a>
       <a href="{{.Nav.BenchmarksHref}}">Benchmarks</a>
       <a href="{{.Nav.DocsHref}}" class="active" aria-current="page">Docs</a>
+      <a href="{{.Nav.NotebooksHref}}">Notebooks</a>
       {{if .Nav.RepoURL}}<a href="{{.Nav.RepoURL}}" rel="noopener noreferrer">GitHub &#8599;</a>{{end}}
     </nav>
   </div>
@@ -29,9 +30,38 @@
     <div class="doc-meta">
       <span>Rendered directly from <code>vxpu/docs/</code></span>
       <span>&middot;</span>
+      <a href="{{.Nav.NotebooksHref}}">Interactive notebooks &rarr;</a>
+      <span>&middot;</span>
       <a href="{{.Nav.BenchmarksHref}}">View measured benchmarks &rarr;</a>
     </div>
   </div>
+
+  {{if .Notebooks}}
+  <section class="section" style="margin-top: 24px;">
+    <div class="section-head">
+      <h2 class="section-title">Interactive Notebook Walkthroughs</h2>
+      <a class="section-link" href="{{.Nav.NotebooksHref}}">All notebooks &rarr;</a>
+    </div>
+    <div class="doc-grid">
+      {{range .Notebooks}}
+      <a class="doc-card" href="{{.Href}}">
+        <div>
+          {{if or (gt .Errors 0) .Aborted}}
+          <span class="badge badge-red">Recorded with errors</span>
+          {{else}}
+          <span class="badge badge-teal">Recorded on GPU</span>
+          {{end}}
+        </div>
+        <div class="doc-card-title">{{.Title}}</div>
+        {{if .Summary}}<p class="doc-card-summary">{{.Summary}}</p>{{end}}
+        <div class="doc-card-meta">
+          {{.Notebook}} &middot; {{.CodeCellCount}} {{if eq .CodeCellCount 1}}cell{{else}}cells{{end}} &middot; {{.DurationText}}
+        </div>
+      </a>
+      {{end}}
+    </div>
+  </section>
+  {{end}}
 
   {{if .Concepts}}
   <section class="section" style="margin-top: 24px;">
@@ -81,6 +111,7 @@
       <a href="{{.Nav.HomeHref}}">Home</a>
       <a href="{{.Nav.BenchmarksHref}}">Benchmarks</a>
       <a href="{{.Nav.DocsHref}}">Docs</a>
+      <a href="{{.Nav.NotebooksHref}}">Notebooks</a>
       {{if .Nav.RepoURL}}<a href="{{.Nav.RepoURL}}" rel="noopener noreferrer">GitHub</a>{{end}}
     </div>
   </footer>
