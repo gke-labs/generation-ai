@@ -141,6 +141,12 @@ type Server struct {
 	workerCreateTimeout time.Duration
 	// workerSessions maps each active TensorWorker session ID to its backend worker target.
 	workerSessions collections.ConcurrentHashMap[string, workerSession]
+	// packageBuilder overrides the default compiler-service package builder when non-nil.
+	packageBuilder PackageBuilder
+	// pkgBuildMu guards pkgFlights.
+	pkgBuildMu sync.Mutex
+	// pkgFlights maps "<model>/<package_key>" to the active in-flight package build.
+	pkgFlights map[string]*pkgBuildFlight
 }
 
 // errNoExecutor: no executor pod exists for the model on this router
@@ -192,6 +198,7 @@ func NewServer(clientset kubernetes.Interface, namespace, imageName, accelerator
 		compileUnschedulable: 5 * time.Minute,
 		workerEndpoints:      make(map[string]string),
 		workerCreateTimeout:  defaultWorkerCreateTimeout,
+		pkgFlights:           make(map[string]*pkgBuildFlight),
 	}
 	s.reconciler = NewModelReconciler(s)
 	s.reconciler.Start(context.Background())
