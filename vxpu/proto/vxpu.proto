@@ -40,6 +40,14 @@ service Engine {
   // imported repositories and compiled artifacts with the router's loaded and
   // serving instances.
   rpc ListModels(ListModelsRequest) returns (ListModelsResponse) {}
+  // StartImportJob starts or attaches to an asynchronous model import and
+  // compile job and returns its current Job snapshot immediately. Clients poll
+  // GetJob to observe weight-import progress, compile status, and warnings.
+  rpc StartImportJob(StartImportJobRequest) returns (Job) {}
+  // GetJob returns the latest observed status of a single long-running job by ID.
+  rpc GetJob(GetJobRequest) returns (Job) {}
+  // ListJobs returns active and recent long-running jobs known to the router.
+  rpc ListJobs(ListJobsRequest) returns (ListJobsResponse) {}
   // NewSession allocates fresh per-session state (KV cache). With a
   // model name, the router loads that registered model if needed; while
   // it loads, NewSession fails with FAILED_PRECONDITION and the caller
@@ -243,6 +251,102 @@ message ModelInfo {
 message ListModelsResponse {
   // Models holds one ModelInfo entry per known model revision.
   repeated ModelInfo models = 1;
+}
+
+// JobPhase reports the lifecycle state of a long-running router Job.
+enum JobPhase {
+  // JOB_PHASE_UNSPECIFIED indicates an unset job phase.
+  JOB_PHASE_UNSPECIFIED = 0;
+  // JOB_PHASE_PENDING indicates the job has been accepted and is waiting to start.
+  JOB_PHASE_PENDING = 1;
+  // JOB_PHASE_RUNNING indicates the job is actively executing.
+  JOB_PHASE_RUNNING = 2;
+  // JOB_PHASE_SUCCEEDED indicates the job finished successfully.
+  JOB_PHASE_SUCCEEDED = 3;
+  // JOB_PHASE_FAILED indicates the job terminated with an error.
+  JOB_PHASE_FAILED = 4;
+}
+
+// JobProgress reports structured stage and transfer progress for a Job.
+message JobProgress {
+  // Stage names the current execution stage, such as "importing", "compiling", or "done".
+  string stage = 1;
+  // FilesCompleted is the number of files transferred so far during an import stage.
+  int32 files_completed = 2;
+  // FilesTotal is the total number of files expected during an import stage, or 0 when unknown.
+  int32 files_total = 3;
+  // BytesCompleted is the number of bytes transferred so far during an import stage.
+  int64 bytes_completed = 4;
+  // Detail holds stage-specific status such as the compile pod phase or container waiting reason.
+  string detail = 5;
+}
+
+// JobResult holds output metadata populated once a Job resolves model state or succeeds.
+message JobResult {
+  // Model is the Hugging Face repository ID targeted by an import job.
+  string model = 1;
+  // Revision is the repository branch, tag, or commit requested for import.
+  string revision = 2;
+  // Commit is the resolved repository commit SHA when known.
+  string commit = 3;
+  // Artifact is the compiled artifact reference in modelstore (repository:tag), if compiled or already present.
+  string artifact = 4;
+  // Compiled is true when this job compiled the artifact, or false when an existing artifact was reused or compilation was skipped.
+  bool compiled = 5;
+  // WeightBytes is the total size in bytes of the model's weights, or 0 when unknown.
+  int64 weight_bytes = 6;
+}
+
+// Job represents one long-running operation tracked by the vXPU router,
+// decoupled from any single Kubernetes resource so one job can span multiple
+// stages (such as modelstore weight import and compilation) or run without Kubernetes.
+message Job {
+  // Id uniquely identifies the job within the router.
+  string id = 1;
+  // Kind identifies the operation type, such as "import".
+  string kind = 2;
+  // Target identifies the resource the job operates on, such as "org/model@main".
+  string target = 3;
+  // Phase reports the current lifecycle phase of the job.
+  JobPhase phase = 4;
+  // Progress reports the current execution stage and transfer counts.
+  JobProgress progress = 5;
+  // Message carries human-readable status, warnings (such as ImagePullBackOff or unschedulable pods), or failure details.
+  string message = 6;
+  // CreatedAt is the UTC RFC 3339 timestamp when the job was created.
+  string created_at = 7;
+  // UpdatedAt is the UTC RFC 3339 timestamp when the job status was last observed or updated.
+  string updated_at = 8;
+  // CompletedAt is the UTC RFC 3339 timestamp when the job reached a terminal phase, or empty while active.
+  string completed_at = 9;
+  // Result holds optional output metadata such as the resolved commit, artifact reference, and weight size.
+  JobResult result = 10;
+}
+
+// StartImportJobRequest starts or attaches to an asynchronous model import and
+// compile job.
+message StartImportJobRequest {
+  // Request specifies the model, revision, plan switches, golden reference, and
+  // weights_only setting to import.
+  RegisterModelRequest request = 1;
+}
+
+// GetJobRequest asks the router for the latest observed status of one job.
+message GetJobRequest {
+  // Id is the job identifier returned by StartImportJob or ListJobs.
+  string id = 1;
+}
+
+// ListJobsRequest asks the router for active and recent jobs.
+message ListJobsRequest {
+  // Kind optionally filters returned jobs to one operation kind (such as "import").
+  string kind = 1;
+}
+
+// ListJobsResponse returns jobs known to the router in deterministic order.
+message ListJobsResponse {
+  // Jobs holds one Job entry per known operation, ordered newest first.
+  repeated Job jobs = 1;
 }
 
 message NewSessionRequest {

@@ -33,16 +33,19 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	Engine_LoadModel_FullMethodName     = "/vxpu.Engine/LoadModel"
-	Engine_RegisterModel_FullMethodName = "/vxpu.Engine/RegisterModel"
-	Engine_ListModels_FullMethodName    = "/vxpu.Engine/ListModels"
-	Engine_NewSession_FullMethodName    = "/vxpu.Engine/NewSession"
-	Engine_Chat_FullMethodName          = "/vxpu.Engine/Chat"
-	Engine_Generate_FullMethodName      = "/vxpu.Engine/Generate"
-	Engine_GetModelStats_FullMethodName = "/vxpu.Engine/GetModelStats"
-	Engine_ExplainModel_FullMethodName  = "/vxpu.Engine/ExplainModel"
-	Engine_TokenizeChat_FullMethodName  = "/vxpu.Engine/TokenizeChat"
-	Engine_GetVocab_FullMethodName      = "/vxpu.Engine/GetVocab"
+	Engine_LoadModel_FullMethodName      = "/vxpu.Engine/LoadModel"
+	Engine_RegisterModel_FullMethodName  = "/vxpu.Engine/RegisterModel"
+	Engine_ListModels_FullMethodName     = "/vxpu.Engine/ListModels"
+	Engine_StartImportJob_FullMethodName = "/vxpu.Engine/StartImportJob"
+	Engine_GetJob_FullMethodName         = "/vxpu.Engine/GetJob"
+	Engine_ListJobs_FullMethodName       = "/vxpu.Engine/ListJobs"
+	Engine_NewSession_FullMethodName     = "/vxpu.Engine/NewSession"
+	Engine_Chat_FullMethodName           = "/vxpu.Engine/Chat"
+	Engine_Generate_FullMethodName       = "/vxpu.Engine/Generate"
+	Engine_GetModelStats_FullMethodName  = "/vxpu.Engine/GetModelStats"
+	Engine_ExplainModel_FullMethodName   = "/vxpu.Engine/ExplainModel"
+	Engine_TokenizeChat_FullMethodName   = "/vxpu.Engine/TokenizeChat"
+	Engine_GetVocab_FullMethodName       = "/vxpu.Engine/GetVocab"
 )
 
 // EngineClient is the client API for Engine service.
@@ -69,6 +72,14 @@ type EngineClient interface {
 	// imported repositories and compiled artifacts with the router's loaded and
 	// serving instances.
 	ListModels(ctx context.Context, in *ListModelsRequest, opts ...grpc.CallOption) (*ListModelsResponse, error)
+	// StartImportJob starts or attaches to an asynchronous model import and
+	// compile job and returns its current Job snapshot immediately. Clients poll
+	// GetJob to observe weight-import progress, compile status, and warnings.
+	StartImportJob(ctx context.Context, in *StartImportJobRequest, opts ...grpc.CallOption) (*Job, error)
+	// GetJob returns the latest observed status of a single long-running job by ID.
+	GetJob(ctx context.Context, in *GetJobRequest, opts ...grpc.CallOption) (*Job, error)
+	// ListJobs returns active and recent long-running jobs known to the router.
+	ListJobs(ctx context.Context, in *ListJobsRequest, opts ...grpc.CallOption) (*ListJobsResponse, error)
 	// NewSession allocates fresh per-session state (KV cache). With a
 	// model name, the router loads that registered model if needed; while
 	// it loads, NewSession fails with FAILED_PRECONDITION and the caller
@@ -130,6 +141,36 @@ func (c *engineClient) ListModels(ctx context.Context, in *ListModelsRequest, op
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(ListModelsResponse)
 	err := c.cc.Invoke(ctx, Engine_ListModels_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *engineClient) StartImportJob(ctx context.Context, in *StartImportJobRequest, opts ...grpc.CallOption) (*Job, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(Job)
+	err := c.cc.Invoke(ctx, Engine_StartImportJob_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *engineClient) GetJob(ctx context.Context, in *GetJobRequest, opts ...grpc.CallOption) (*Job, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(Job)
+	err := c.cc.Invoke(ctx, Engine_GetJob_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *engineClient) ListJobs(ctx context.Context, in *ListJobsRequest, opts ...grpc.CallOption) (*ListJobsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListJobsResponse)
+	err := c.cc.Invoke(ctx, Engine_ListJobs_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -239,6 +280,14 @@ type EngineServer interface {
 	// imported repositories and compiled artifacts with the router's loaded and
 	// serving instances.
 	ListModels(context.Context, *ListModelsRequest) (*ListModelsResponse, error)
+	// StartImportJob starts or attaches to an asynchronous model import and
+	// compile job and returns its current Job snapshot immediately. Clients poll
+	// GetJob to observe weight-import progress, compile status, and warnings.
+	StartImportJob(context.Context, *StartImportJobRequest) (*Job, error)
+	// GetJob returns the latest observed status of a single long-running job by ID.
+	GetJob(context.Context, *GetJobRequest) (*Job, error)
+	// ListJobs returns active and recent long-running jobs known to the router.
+	ListJobs(context.Context, *ListJobsRequest) (*ListJobsResponse, error)
 	// NewSession allocates fresh per-session state (KV cache). With a
 	// model name, the router loads that registered model if needed; while
 	// it loads, NewSession fails with FAILED_PRECONDITION and the caller
@@ -284,6 +333,15 @@ func (UnimplementedEngineServer) RegisterModel(context.Context, *RegisterModelRe
 }
 func (UnimplementedEngineServer) ListModels(context.Context, *ListModelsRequest) (*ListModelsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ListModels not implemented")
+}
+func (UnimplementedEngineServer) StartImportJob(context.Context, *StartImportJobRequest) (*Job, error) {
+	return nil, status.Error(codes.Unimplemented, "method StartImportJob not implemented")
+}
+func (UnimplementedEngineServer) GetJob(context.Context, *GetJobRequest) (*Job, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetJob not implemented")
+}
+func (UnimplementedEngineServer) ListJobs(context.Context, *ListJobsRequest) (*ListJobsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ListJobs not implemented")
 }
 func (UnimplementedEngineServer) NewSession(context.Context, *NewSessionRequest) (*NewSessionResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method NewSession not implemented")
@@ -377,6 +435,60 @@ func _Engine_ListModels_Handler(srv interface{}, ctx context.Context, dec func(i
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(EngineServer).ListModels(ctx, req.(*ListModelsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Engine_StartImportJob_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(StartImportJobRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(EngineServer).StartImportJob(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Engine_StartImportJob_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(EngineServer).StartImportJob(ctx, req.(*StartImportJobRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Engine_GetJob_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetJobRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(EngineServer).GetJob(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Engine_GetJob_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(EngineServer).GetJob(ctx, req.(*GetJobRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Engine_ListJobs_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListJobsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(EngineServer).ListJobs(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Engine_ListJobs_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(EngineServer).ListJobs(ctx, req.(*ListJobsRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -518,6 +630,18 @@ var Engine_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ListModels",
 			Handler:    _Engine_ListModels_Handler,
+		},
+		{
+			MethodName: "StartImportJob",
+			Handler:    _Engine_StartImportJob_Handler,
+		},
+		{
+			MethodName: "GetJob",
+			Handler:    _Engine_GetJob_Handler,
+		},
+		{
+			MethodName: "ListJobs",
+			Handler:    _Engine_ListJobs_Handler,
 		},
 		{
 			MethodName: "NewSession",
