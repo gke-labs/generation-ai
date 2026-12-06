@@ -15,11 +15,14 @@
 package machines
 
 import (
+	"flag"
+	"io"
 	"math"
 	"strings"
 	"testing"
 
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/options"
 )
 
 // TestCatalog checks the embedded catalog's entries are complete and in
@@ -589,5 +592,32 @@ func TestMachineFamily(t *testing.T) {
 	var nilMachine *Machine
 	if got := nilMachine.InstanceFamily(); got != "" {
 		t.Errorf("nilMachine.InstanceFamily() = %q, want empty", got)
+	}
+}
+
+func TestHardwarePricingOptions(t *testing.T) {
+	lookup := func(values map[string]string) func(string) (string, bool) {
+		return func(key string) (string, bool) {
+			v, ok := values[key]
+			return v, ok
+		}
+	}
+
+	var cfg HardwarePricingOptions
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	err := options.Parse(fs, []string{"--hardware-lifetime-years=5"}, &cfg, options.WithLookupEnv(lookup(map[string]string{
+		EnvHardwareLifetimeYears: "4",
+		EnvElectricityUSDPerKWh:  "0.125",
+	})))
+	if err != nil {
+		t.Fatalf("options.Parse: %v", err)
+	}
+	got, err := cfg.PricingOptions()
+	if err != nil {
+		t.Fatalf("PricingOptions(): %v", err)
+	}
+	if got.LifetimeYears != 5 || got.ElectricityUSDPerKWh != 0.125 {
+		t.Errorf("PricingOptions() = %+v, want {LifetimeYears:5 ElectricityUSDPerKWh:0.125}", got)
 	}
 }
