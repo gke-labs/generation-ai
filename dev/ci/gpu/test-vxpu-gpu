@@ -609,6 +609,20 @@ assert "prompt" not in report, f"unexpected text prompt on tiny raw-ID run: {rep
 grep -F -q -- "- **Prompt**:" "${BENCH_TINY_OUT}/bench-summary.md"
 grep -F -q "### Speculative Breakdown" "${BENCH_TINY_OUT}/bench-summary.md"
 rm -rf "${BENCH_TINY_OUT}"
+
+# Record quantize-on-vxpu.ipynb against a tiny local Qwen2 fixture through the real
+# vxpu-agent + vxpu-router L4 GPU stack and render it into the static site via vxpu-site.
+NOTEBOOK_TINY_OUT="/tmp/notebook-tiny-gpu"
+NOTEBOOK_SITE_OUT="/tmp/notebook-site-tiny"
+rm -rf "${NOTEBOOK_TINY_OUT}" "${NOTEBOOK_SITE_OUT}"
+./dev/ci/gpu/record-notebooks-l4 --tiny --skip-setup --output-dir "${NOTEBOOK_TINY_OUT}"
+test -s "${NOTEBOOK_TINY_OUT}/quantize-on-vxpu.recording.json"
+(cd "${REPO_ROOT}/vxpu" && go run ./cmd/vxpu-site --out "${NOTEBOOK_SITE_OUT}" --docs-dir docs --notebooks-dir "${NOTEBOOK_TINY_OUT}")
+test -s "${NOTEBOOK_SITE_OUT}/docs/notebooks/index.html"
+test -s "${NOTEBOOK_SITE_OUT}/docs/notebooks/player.css"
+test -s "${NOTEBOOK_SITE_OUT}/docs/notebooks/player.js"
+test -s "${NOTEBOOK_SITE_OUT}/docs/notebooks/quantize-on-vxpu/index.html"
+rm -rf "${NOTEBOOK_TINY_OUT}" "${NOTEBOOK_SITE_OUT}"
 }
 
 run_timed_shard() {
