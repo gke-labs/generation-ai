@@ -44,6 +44,50 @@ class InstancePhase(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     INSTANCE_PHASE_PASSED: _ClassVar[InstancePhase]
     INSTANCE_PHASE_REFUSED: _ClassVar[InstancePhase]
     INSTANCE_PHASE_FAILED: _ClassVar[InstancePhase]
+
+class HardwarePlanSource(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    HARDWARE_PLAN_SOURCE_UNSPECIFIED: _ClassVar[HardwarePlanSource]
+    HARDWARE_PLAN_SOURCE_MODELED: _ClassVar[HardwarePlanSource]
+    HARDWARE_PLAN_SOURCE_OBSERVED: _ClassVar[HardwarePlanSource]
+    HARDWARE_PLAN_SOURCE_MEASURED: _ClassVar[HardwarePlanSource]
+
+class ExplainNodeKind(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    EXPLAIN_NODE_KIND_UNSPECIFIED: _ClassVar[ExplainNodeKind]
+    EXPLAIN_NODE_KIND_MODEL_STEP: _ClassVar[ExplainNodeKind]
+    EXPLAIN_NODE_KIND_SEGMENT: _ClassVar[ExplainNodeKind]
+    EXPLAIN_NODE_KIND_STAGE: _ClassVar[ExplainNodeKind]
+    EXPLAIN_NODE_KIND_LAYER_GROUP: _ClassVar[ExplainNodeKind]
+    EXPLAIN_NODE_KIND_LAYER: _ClassVar[ExplainNodeKind]
+    EXPLAIN_NODE_KIND_SUB_BLOCK: _ClassVar[ExplainNodeKind]
+    EXPLAIN_NODE_KIND_OP: _ClassVar[ExplainNodeKind]
+    EXPLAIN_NODE_KIND_OVERHEAD: _ClassVar[ExplainNodeKind]
+    EXPLAIN_NODE_KIND_UNATTRIBUTED: _ClassVar[ExplainNodeKind]
+
+class ExplainAttributionMethod(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    EXPLAIN_ATTRIBUTION_METHOD_UNSPECIFIED: _ClassVar[ExplainAttributionMethod]
+    EXPLAIN_ATTRIBUTION_METHOD_EXACT_KERNEL: _ClassVar[ExplainAttributionMethod]
+    EXPLAIN_ATTRIBUTION_METHOD_ORDER_MATCHED: _ClassVar[ExplainAttributionMethod]
+    EXPLAIN_ATTRIBUTION_METHOD_ROLLED_UP: _ClassVar[ExplainAttributionMethod]
+    EXPLAIN_ATTRIBUTION_METHOD_SEGMENT_LEVEL: _ClassVar[ExplainAttributionMethod]
+    EXPLAIN_ATTRIBUTION_METHOD_UNATTRIBUTED_OVERHEAD: _ClassVar[ExplainAttributionMethod]
+
+class ExplainBottleneck(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    EXPLAIN_BOTTLENECK_UNSPECIFIED: _ClassVar[ExplainBottleneck]
+    EXPLAIN_BOTTLENECK_MEMORY_BANDWIDTH: _ClassVar[ExplainBottleneck]
+    EXPLAIN_BOTTLENECK_COMPUTE: _ClassVar[ExplainBottleneck]
+    EXPLAIN_BOTTLENECK_LAUNCH: _ClassVar[ExplainBottleneck]
+    EXPLAIN_BOTTLENECK_NETWORK: _ClassVar[ExplainBottleneck]
+
+class ExplainDerivation(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    EXPLAIN_DERIVATION_UNSPECIFIED: _ClassVar[ExplainDerivation]
+    EXPLAIN_DERIVATION_LOWERED_CALL_SITES: _ClassVar[ExplainDerivation]
+    EXPLAIN_DERIVATION_MANIFEST_WEIGHTS: _ClassVar[ExplainDerivation]
+    EXPLAIN_DERIVATION_HYBRID: _ClassVar[ExplainDerivation]
 TELEMETRY_NONE: Telemetry
 TELEMETRY_SUMMARY: Telemetry
 TELEMETRY_TRACE: Telemetry
@@ -58,6 +102,35 @@ INSTANCE_PHASE_CHECKING: InstancePhase
 INSTANCE_PHASE_PASSED: InstancePhase
 INSTANCE_PHASE_REFUSED: InstancePhase
 INSTANCE_PHASE_FAILED: InstancePhase
+HARDWARE_PLAN_SOURCE_UNSPECIFIED: HardwarePlanSource
+HARDWARE_PLAN_SOURCE_MODELED: HardwarePlanSource
+HARDWARE_PLAN_SOURCE_OBSERVED: HardwarePlanSource
+HARDWARE_PLAN_SOURCE_MEASURED: HardwarePlanSource
+EXPLAIN_NODE_KIND_UNSPECIFIED: ExplainNodeKind
+EXPLAIN_NODE_KIND_MODEL_STEP: ExplainNodeKind
+EXPLAIN_NODE_KIND_SEGMENT: ExplainNodeKind
+EXPLAIN_NODE_KIND_STAGE: ExplainNodeKind
+EXPLAIN_NODE_KIND_LAYER_GROUP: ExplainNodeKind
+EXPLAIN_NODE_KIND_LAYER: ExplainNodeKind
+EXPLAIN_NODE_KIND_SUB_BLOCK: ExplainNodeKind
+EXPLAIN_NODE_KIND_OP: ExplainNodeKind
+EXPLAIN_NODE_KIND_OVERHEAD: ExplainNodeKind
+EXPLAIN_NODE_KIND_UNATTRIBUTED: ExplainNodeKind
+EXPLAIN_ATTRIBUTION_METHOD_UNSPECIFIED: ExplainAttributionMethod
+EXPLAIN_ATTRIBUTION_METHOD_EXACT_KERNEL: ExplainAttributionMethod
+EXPLAIN_ATTRIBUTION_METHOD_ORDER_MATCHED: ExplainAttributionMethod
+EXPLAIN_ATTRIBUTION_METHOD_ROLLED_UP: ExplainAttributionMethod
+EXPLAIN_ATTRIBUTION_METHOD_SEGMENT_LEVEL: ExplainAttributionMethod
+EXPLAIN_ATTRIBUTION_METHOD_UNATTRIBUTED_OVERHEAD: ExplainAttributionMethod
+EXPLAIN_BOTTLENECK_UNSPECIFIED: ExplainBottleneck
+EXPLAIN_BOTTLENECK_MEMORY_BANDWIDTH: ExplainBottleneck
+EXPLAIN_BOTTLENECK_COMPUTE: ExplainBottleneck
+EXPLAIN_BOTTLENECK_LAUNCH: ExplainBottleneck
+EXPLAIN_BOTTLENECK_NETWORK: ExplainBottleneck
+EXPLAIN_DERIVATION_UNSPECIFIED: ExplainDerivation
+EXPLAIN_DERIVATION_LOWERED_CALL_SITES: ExplainDerivation
+EXPLAIN_DERIVATION_MANIFEST_WEIGHTS: ExplainDerivation
+EXPLAIN_DERIVATION_HYBRID: ExplainDerivation
 
 class LoadModelRequest(_message.Message):
     __slots__ = ("manifest_json", "binding_json", "prefill_graph", "decode_graph", "plan", "plan_file", "goal", "verify_graph", "draft_graph")
@@ -95,7 +168,7 @@ class LoadModelResponse(_message.Message):
     def __init__(self, success: _Optional[bool] = ...) -> None: ...
 
 class RegisterModelRequest(_message.Message):
-    __slots__ = ("model", "revision", "plan", "golden", "plan_file", "goal")
+    __slots__ = ("model", "revision", "plan", "golden", "plan_file", "goal", "weights_only")
     class PlanEntry(_message.Message):
         __slots__ = ("key", "value")
         KEY_FIELD_NUMBER: _ClassVar[int]
@@ -109,13 +182,15 @@ class RegisterModelRequest(_message.Message):
     GOLDEN_FIELD_NUMBER: _ClassVar[int]
     PLAN_FILE_FIELD_NUMBER: _ClassVar[int]
     GOAL_FIELD_NUMBER: _ClassVar[int]
+    WEIGHTS_ONLY_FIELD_NUMBER: _ClassVar[int]
     model: str
     revision: str
     plan: _containers.ScalarMap[str, str]
     golden: _plan_pb2.GoldenFile
     plan_file: _plan_pb2.PlanFile
     goal: _plan_pb2.PlanGoal
-    def __init__(self, model: _Optional[str] = ..., revision: _Optional[str] = ..., plan: _Optional[_Mapping[str, str]] = ..., golden: _Optional[_Union[_plan_pb2.GoldenFile, _Mapping]] = ..., plan_file: _Optional[_Union[_plan_pb2.PlanFile, _Mapping]] = ..., goal: _Optional[_Union[_plan_pb2.PlanGoal, str]] = ...) -> None: ...
+    weights_only: bool
+    def __init__(self, model: _Optional[str] = ..., revision: _Optional[str] = ..., plan: _Optional[_Mapping[str, str]] = ..., golden: _Optional[_Union[_plan_pb2.GoldenFile, _Mapping]] = ..., plan_file: _Optional[_Union[_plan_pb2.PlanFile, _Mapping]] = ..., goal: _Optional[_Union[_plan_pb2.PlanGoal, str]] = ..., weights_only: _Optional[bool] = ...) -> None: ...
 
 class RegisterModelResponse(_message.Message):
     __slots__ = ("model", "revision", "commit", "artifact", "compiled", "weight_bytes")
@@ -132,6 +207,42 @@ class RegisterModelResponse(_message.Message):
     compiled: bool
     weight_bytes: int
     def __init__(self, model: _Optional[str] = ..., revision: _Optional[str] = ..., commit: _Optional[str] = ..., artifact: _Optional[str] = ..., compiled: _Optional[bool] = ..., weight_bytes: _Optional[int] = ...) -> None: ...
+
+class ListModelsRequest(_message.Message):
+    __slots__ = ()
+    def __init__(self) -> None: ...
+
+class ModelInfo(_message.Message):
+    __slots__ = ("model", "revision", "commit", "weights_imported", "import_phase", "compiled", "artifact", "weight_bytes", "phase", "active_executors", "serving_executors")
+    MODEL_FIELD_NUMBER: _ClassVar[int]
+    REVISION_FIELD_NUMBER: _ClassVar[int]
+    COMMIT_FIELD_NUMBER: _ClassVar[int]
+    WEIGHTS_IMPORTED_FIELD_NUMBER: _ClassVar[int]
+    IMPORT_PHASE_FIELD_NUMBER: _ClassVar[int]
+    COMPILED_FIELD_NUMBER: _ClassVar[int]
+    ARTIFACT_FIELD_NUMBER: _ClassVar[int]
+    WEIGHT_BYTES_FIELD_NUMBER: _ClassVar[int]
+    PHASE_FIELD_NUMBER: _ClassVar[int]
+    ACTIVE_EXECUTORS_FIELD_NUMBER: _ClassVar[int]
+    SERVING_EXECUTORS_FIELD_NUMBER: _ClassVar[int]
+    model: str
+    revision: str
+    commit: str
+    weights_imported: bool
+    import_phase: str
+    compiled: bool
+    artifact: str
+    weight_bytes: int
+    phase: InstancePhase
+    active_executors: int
+    serving_executors: int
+    def __init__(self, model: _Optional[str] = ..., revision: _Optional[str] = ..., commit: _Optional[str] = ..., weights_imported: _Optional[bool] = ..., import_phase: _Optional[str] = ..., compiled: _Optional[bool] = ..., artifact: _Optional[str] = ..., weight_bytes: _Optional[int] = ..., phase: _Optional[_Union[InstancePhase, str]] = ..., active_executors: _Optional[int] = ..., serving_executors: _Optional[int] = ...) -> None: ...
+
+class ListModelsResponse(_message.Message):
+    __slots__ = ("models",)
+    MODELS_FIELD_NUMBER: _ClassVar[int]
+    models: _containers.RepeatedCompositeFieldContainer[ModelInfo]
+    def __init__(self, models: _Optional[_Iterable[_Union[ModelInfo, _Mapping]]] = ...) -> None: ...
 
 class NewSessionRequest(_message.Message):
     __slots__ = ("model", "revision")
@@ -263,25 +374,73 @@ class GenerateResponse(_message.Message):
     speculation: SpeculationStats
     def __init__(self, token_ids: _Optional[_Iterable[int]] = ..., done: _Optional[bool] = ..., finish_reason: _Optional[str] = ..., prompt_tokens: _Optional[int] = ..., prefilled_tokens: _Optional[int] = ..., generated: _Optional[int] = ..., prefill_ms: _Optional[float] = ..., ms_per_token: _Optional[float] = ..., peak_gpu_bytes: _Optional[int] = ..., speculation: _Optional[_Union[SpeculationStats, _Mapping]] = ...) -> None: ...
 
+class DecodeKernelEvent(_message.Message):
+    __slots__ = ("name", "segment", "start_us", "duration_us", "order", "stream")
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    SEGMENT_FIELD_NUMBER: _ClassVar[int]
+    START_US_FIELD_NUMBER: _ClassVar[int]
+    DURATION_US_FIELD_NUMBER: _ClassVar[int]
+    ORDER_FIELD_NUMBER: _ClassVar[int]
+    STREAM_FIELD_NUMBER: _ClassVar[int]
+    name: str
+    segment: str
+    start_us: float
+    duration_us: float
+    order: int
+    stream: int
+    def __init__(self, name: _Optional[str] = ..., segment: _Optional[str] = ..., start_us: _Optional[float] = ..., duration_us: _Optional[float] = ..., order: _Optional[int] = ..., stream: _Optional[int] = ...) -> None: ...
+
+class DecodeStepTrace(_message.Message):
+    __slots__ = ("step_index", "wall_ms", "cuda_event_ms", "kernel_sum_us", "events")
+    STEP_INDEX_FIELD_NUMBER: _ClassVar[int]
+    WALL_MS_FIELD_NUMBER: _ClassVar[int]
+    CUDA_EVENT_MS_FIELD_NUMBER: _ClassVar[int]
+    KERNEL_SUM_US_FIELD_NUMBER: _ClassVar[int]
+    EVENTS_FIELD_NUMBER: _ClassVar[int]
+    step_index: int
+    wall_ms: float
+    cuda_event_ms: float
+    kernel_sum_us: float
+    events: _containers.RepeatedCompositeFieldContainer[DecodeKernelEvent]
+    def __init__(self, step_index: _Optional[int] = ..., wall_ms: _Optional[float] = ..., cuda_event_ms: _Optional[float] = ..., kernel_sum_us: _Optional[float] = ..., events: _Optional[_Iterable[_Union[DecodeKernelEvent, _Mapping]]] = ...) -> None: ...
+
+class DecodeKernelProfile(_message.Message):
+    __slots__ = ("plan_hash", "device", "backend", "measured_step_ms", "steps")
+    PLAN_HASH_FIELD_NUMBER: _ClassVar[int]
+    DEVICE_FIELD_NUMBER: _ClassVar[int]
+    BACKEND_FIELD_NUMBER: _ClassVar[int]
+    MEASURED_STEP_MS_FIELD_NUMBER: _ClassVar[int]
+    STEPS_FIELD_NUMBER: _ClassVar[int]
+    plan_hash: str
+    device: str
+    backend: str
+    measured_step_ms: float
+    steps: _containers.RepeatedCompositeFieldContainer[DecodeStepTrace]
+    def __init__(self, plan_hash: _Optional[str] = ..., device: _Optional[str] = ..., backend: _Optional[str] = ..., measured_step_ms: _Optional[float] = ..., steps: _Optional[_Iterable[_Union[DecodeStepTrace, _Mapping]]] = ...) -> None: ...
+
 class ExecuteRequest(_message.Message):
-    __slots__ = ("request", "telemetry", "record_run")
+    __slots__ = ("request", "telemetry", "record_run", "profile_decode_steps")
     REQUEST_FIELD_NUMBER: _ClassVar[int]
     TELEMETRY_FIELD_NUMBER: _ClassVar[int]
     RECORD_RUN_FIELD_NUMBER: _ClassVar[int]
+    PROFILE_DECODE_STEPS_FIELD_NUMBER: _ClassVar[int]
     request: GenerateRequest
     telemetry: Telemetry
     record_run: bool
-    def __init__(self, request: _Optional[_Union[GenerateRequest, _Mapping]] = ..., telemetry: _Optional[_Union[Telemetry, str]] = ..., record_run: _Optional[bool] = ...) -> None: ...
+    profile_decode_steps: int
+    def __init__(self, request: _Optional[_Union[GenerateRequest, _Mapping]] = ..., telemetry: _Optional[_Union[Telemetry, str]] = ..., record_run: _Optional[bool] = ..., profile_decode_steps: _Optional[int] = ...) -> None: ...
 
 class ExecuteResponse(_message.Message):
-    __slots__ = ("response", "telemetry_json", "run_record")
+    __slots__ = ("response", "telemetry_json", "run_record", "decode_profile")
     RESPONSE_FIELD_NUMBER: _ClassVar[int]
     TELEMETRY_JSON_FIELD_NUMBER: _ClassVar[int]
     RUN_RECORD_FIELD_NUMBER: _ClassVar[int]
+    DECODE_PROFILE_FIELD_NUMBER: _ClassVar[int]
     response: GenerateResponse
     telemetry_json: str
     run_record: _plan_pb2.PlanFile
-    def __init__(self, response: _Optional[_Union[GenerateResponse, _Mapping]] = ..., telemetry_json: _Optional[str] = ..., run_record: _Optional[_Union[_plan_pb2.PlanFile, _Mapping]] = ...) -> None: ...
+    decode_profile: DecodeKernelProfile
+    def __init__(self, response: _Optional[_Union[GenerateResponse, _Mapping]] = ..., telemetry_json: _Optional[str] = ..., run_record: _Optional[_Union[_plan_pb2.PlanFile, _Mapping]] = ..., decode_profile: _Optional[_Union[DecodeKernelProfile, _Mapping]] = ...) -> None: ...
 
 class GetModelStatsRequest(_message.Message):
     __slots__ = ("model", "records")
@@ -492,17 +651,29 @@ class CompileBodiesResponse(_message.Message):
     def __init__(self, outcomes: _Optional[_Iterable[_Union[_plan_pb2.BodyCompileOutcome, _Mapping]]] = ...) -> None: ...
 
 class FleetModel(_message.Message):
-    __slots__ = ("model", "commit", "artifact")
+    __slots__ = ("model", "commit", "artifact", "slug", "dense_bytes", "expert_bytes", "active_decode_bytes", "active_executor_count", "best_measured_tok_per_sec")
     MODEL_FIELD_NUMBER: _ClassVar[int]
     COMMIT_FIELD_NUMBER: _ClassVar[int]
     ARTIFACT_FIELD_NUMBER: _ClassVar[int]
+    SLUG_FIELD_NUMBER: _ClassVar[int]
+    DENSE_BYTES_FIELD_NUMBER: _ClassVar[int]
+    EXPERT_BYTES_FIELD_NUMBER: _ClassVar[int]
+    ACTIVE_DECODE_BYTES_FIELD_NUMBER: _ClassVar[int]
+    ACTIVE_EXECUTOR_COUNT_FIELD_NUMBER: _ClassVar[int]
+    BEST_MEASURED_TOK_PER_SEC_FIELD_NUMBER: _ClassVar[int]
     model: str
     commit: str
     artifact: str
-    def __init__(self, model: _Optional[str] = ..., commit: _Optional[str] = ..., artifact: _Optional[str] = ...) -> None: ...
+    slug: str
+    dense_bytes: int
+    expert_bytes: int
+    active_decode_bytes: int
+    active_executor_count: int
+    best_measured_tok_per_sec: float
+    def __init__(self, model: _Optional[str] = ..., commit: _Optional[str] = ..., artifact: _Optional[str] = ..., slug: _Optional[str] = ..., dense_bytes: _Optional[int] = ..., expert_bytes: _Optional[int] = ..., active_decode_bytes: _Optional[int] = ..., active_executor_count: _Optional[int] = ..., best_measured_tok_per_sec: _Optional[float] = ...) -> None: ...
 
 class FleetInstance(_message.Message):
-    __slots__ = ("key", "model", "artifact", "phase", "executor", "machine_kind", "generation", "observed_generation", "plan_hash", "has_plan", "last_error", "next_attempt_rfc3339")
+    __slots__ = ("key", "model", "artifact", "phase", "executor", "machine_kind", "generation", "observed_generation", "plan_hash", "has_plan", "last_error", "next_attempt_rfc3339", "has_estimates", "model_slug", "machine", "accelerator", "measured_tok_per_sec", "measured_ms_per_token", "requests_served")
     KEY_FIELD_NUMBER: _ClassVar[int]
     MODEL_FIELD_NUMBER: _ClassVar[int]
     ARTIFACT_FIELD_NUMBER: _ClassVar[int]
@@ -515,6 +686,13 @@ class FleetInstance(_message.Message):
     HAS_PLAN_FIELD_NUMBER: _ClassVar[int]
     LAST_ERROR_FIELD_NUMBER: _ClassVar[int]
     NEXT_ATTEMPT_RFC3339_FIELD_NUMBER: _ClassVar[int]
+    HAS_ESTIMATES_FIELD_NUMBER: _ClassVar[int]
+    MODEL_SLUG_FIELD_NUMBER: _ClassVar[int]
+    MACHINE_FIELD_NUMBER: _ClassVar[int]
+    ACCELERATOR_FIELD_NUMBER: _ClassVar[int]
+    MEASURED_TOK_PER_SEC_FIELD_NUMBER: _ClassVar[int]
+    MEASURED_MS_PER_TOKEN_FIELD_NUMBER: _ClassVar[int]
+    REQUESTS_SERVED_FIELD_NUMBER: _ClassVar[int]
     key: str
     model: str
     artifact: str
@@ -527,7 +705,14 @@ class FleetInstance(_message.Message):
     has_plan: bool
     last_error: str
     next_attempt_rfc3339: str
-    def __init__(self, key: _Optional[str] = ..., model: _Optional[str] = ..., artifact: _Optional[str] = ..., phase: _Optional[_Union[InstancePhase, str]] = ..., executor: _Optional[str] = ..., machine_kind: _Optional[str] = ..., generation: _Optional[int] = ..., observed_generation: _Optional[int] = ..., plan_hash: _Optional[str] = ..., has_plan: _Optional[bool] = ..., last_error: _Optional[str] = ..., next_attempt_rfc3339: _Optional[str] = ...) -> None: ...
+    has_estimates: bool
+    model_slug: str
+    machine: str
+    accelerator: str
+    measured_tok_per_sec: float
+    measured_ms_per_token: float
+    requests_served: int
+    def __init__(self, key: _Optional[str] = ..., model: _Optional[str] = ..., artifact: _Optional[str] = ..., phase: _Optional[_Union[InstancePhase, str]] = ..., executor: _Optional[str] = ..., machine_kind: _Optional[str] = ..., generation: _Optional[int] = ..., observed_generation: _Optional[int] = ..., plan_hash: _Optional[str] = ..., has_plan: _Optional[bool] = ..., last_error: _Optional[str] = ..., next_attempt_rfc3339: _Optional[str] = ..., has_estimates: _Optional[bool] = ..., model_slug: _Optional[str] = ..., machine: _Optional[str] = ..., accelerator: _Optional[str] = ..., measured_tok_per_sec: _Optional[float] = ..., measured_ms_per_token: _Optional[float] = ..., requests_served: _Optional[int] = ...) -> None: ...
 
 class RouterStatus(_message.Message):
     __slots__ = ("models", "instances")
@@ -536,3 +721,335 @@ class RouterStatus(_message.Message):
     models: _containers.RepeatedCompositeFieldContainer[FleetModel]
     instances: _containers.RepeatedCompositeFieldContainer[FleetInstance]
     def __init__(self, models: _Optional[_Iterable[_Union[FleetModel, _Mapping]]] = ..., instances: _Optional[_Iterable[_Union[FleetInstance, _Mapping]]] = ...) -> None: ...
+
+class HardwareEstimate(_message.Message):
+    __slots__ = ("machine", "description", "is_gpu", "accelerator", "cpu_threads", "ram_bytes", "gpu_memory_bytes", "gpu_count", "is_current", "fits", "infeasible_reason", "ms_per_token", "tokens_per_sec", "on_demand_usd_per_hour", "spot_usd_per_hour", "on_demand_usd_per_million_tokens", "spot_usd_per_million_tokens", "basis", "price_basis")
+    MACHINE_FIELD_NUMBER: _ClassVar[int]
+    DESCRIPTION_FIELD_NUMBER: _ClassVar[int]
+    IS_GPU_FIELD_NUMBER: _ClassVar[int]
+    ACCELERATOR_FIELD_NUMBER: _ClassVar[int]
+    CPU_THREADS_FIELD_NUMBER: _ClassVar[int]
+    RAM_BYTES_FIELD_NUMBER: _ClassVar[int]
+    GPU_MEMORY_BYTES_FIELD_NUMBER: _ClassVar[int]
+    GPU_COUNT_FIELD_NUMBER: _ClassVar[int]
+    IS_CURRENT_FIELD_NUMBER: _ClassVar[int]
+    FITS_FIELD_NUMBER: _ClassVar[int]
+    INFEASIBLE_REASON_FIELD_NUMBER: _ClassVar[int]
+    MS_PER_TOKEN_FIELD_NUMBER: _ClassVar[int]
+    TOKENS_PER_SEC_FIELD_NUMBER: _ClassVar[int]
+    ON_DEMAND_USD_PER_HOUR_FIELD_NUMBER: _ClassVar[int]
+    SPOT_USD_PER_HOUR_FIELD_NUMBER: _ClassVar[int]
+    ON_DEMAND_USD_PER_MILLION_TOKENS_FIELD_NUMBER: _ClassVar[int]
+    SPOT_USD_PER_MILLION_TOKENS_FIELD_NUMBER: _ClassVar[int]
+    BASIS_FIELD_NUMBER: _ClassVar[int]
+    PRICE_BASIS_FIELD_NUMBER: _ClassVar[int]
+    machine: str
+    description: str
+    is_gpu: bool
+    accelerator: str
+    cpu_threads: int
+    ram_bytes: int
+    gpu_memory_bytes: int
+    gpu_count: int
+    is_current: bool
+    fits: bool
+    infeasible_reason: str
+    ms_per_token: float
+    tokens_per_sec: float
+    on_demand_usd_per_hour: float
+    spot_usd_per_hour: float
+    on_demand_usd_per_million_tokens: float
+    spot_usd_per_million_tokens: float
+    basis: _containers.RepeatedScalarFieldContainer[str]
+    price_basis: str
+    def __init__(self, machine: _Optional[str] = ..., description: _Optional[str] = ..., is_gpu: _Optional[bool] = ..., accelerator: _Optional[str] = ..., cpu_threads: _Optional[int] = ..., ram_bytes: _Optional[int] = ..., gpu_memory_bytes: _Optional[int] = ..., gpu_count: _Optional[int] = ..., is_current: _Optional[bool] = ..., fits: _Optional[bool] = ..., infeasible_reason: _Optional[str] = ..., ms_per_token: _Optional[float] = ..., tokens_per_sec: _Optional[float] = ..., on_demand_usd_per_hour: _Optional[float] = ..., spot_usd_per_hour: _Optional[float] = ..., on_demand_usd_per_million_tokens: _Optional[float] = ..., spot_usd_per_million_tokens: _Optional[float] = ..., basis: _Optional[_Iterable[str]] = ..., price_basis: _Optional[str] = ...) -> None: ...
+
+class InstanceEstimates(_message.Message):
+    __slots__ = ("key", "model", "artifact", "current_machine", "current_machine_kind", "dense_bytes", "expert_bytes", "active_decode_bytes", "estimates")
+    KEY_FIELD_NUMBER: _ClassVar[int]
+    MODEL_FIELD_NUMBER: _ClassVar[int]
+    ARTIFACT_FIELD_NUMBER: _ClassVar[int]
+    CURRENT_MACHINE_FIELD_NUMBER: _ClassVar[int]
+    CURRENT_MACHINE_KIND_FIELD_NUMBER: _ClassVar[int]
+    DENSE_BYTES_FIELD_NUMBER: _ClassVar[int]
+    EXPERT_BYTES_FIELD_NUMBER: _ClassVar[int]
+    ACTIVE_DECODE_BYTES_FIELD_NUMBER: _ClassVar[int]
+    ESTIMATES_FIELD_NUMBER: _ClassVar[int]
+    key: str
+    model: str
+    artifact: str
+    current_machine: str
+    current_machine_kind: str
+    dense_bytes: int
+    expert_bytes: int
+    active_decode_bytes: int
+    estimates: _containers.RepeatedCompositeFieldContainer[HardwareEstimate]
+    def __init__(self, key: _Optional[str] = ..., model: _Optional[str] = ..., artifact: _Optional[str] = ..., current_machine: _Optional[str] = ..., current_machine_kind: _Optional[str] = ..., dense_bytes: _Optional[int] = ..., expert_bytes: _Optional[int] = ..., active_decode_bytes: _Optional[int] = ..., estimates: _Optional[_Iterable[_Union[HardwareEstimate, _Mapping]]] = ...) -> None: ...
+
+class BenchmarkModeResult(_message.Message):
+    __slots__ = ("name", "plan_hash", "generated_tokens", "prefill_ms", "ms_per_token", "tok_per_sec", "speedup", "percent_of_floor", "peak_gpu_bytes", "speculation_depth", "accepted_drafts_a_step", "tokens_a_stream_a_step")
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    PLAN_HASH_FIELD_NUMBER: _ClassVar[int]
+    GENERATED_TOKENS_FIELD_NUMBER: _ClassVar[int]
+    PREFILL_MS_FIELD_NUMBER: _ClassVar[int]
+    MS_PER_TOKEN_FIELD_NUMBER: _ClassVar[int]
+    TOK_PER_SEC_FIELD_NUMBER: _ClassVar[int]
+    SPEEDUP_FIELD_NUMBER: _ClassVar[int]
+    PERCENT_OF_FLOOR_FIELD_NUMBER: _ClassVar[int]
+    PEAK_GPU_BYTES_FIELD_NUMBER: _ClassVar[int]
+    SPECULATION_DEPTH_FIELD_NUMBER: _ClassVar[int]
+    ACCEPTED_DRAFTS_A_STEP_FIELD_NUMBER: _ClassVar[int]
+    TOKENS_A_STREAM_A_STEP_FIELD_NUMBER: _ClassVar[int]
+    name: str
+    plan_hash: str
+    generated_tokens: int
+    prefill_ms: float
+    ms_per_token: float
+    tok_per_sec: float
+    speedup: float
+    percent_of_floor: float
+    peak_gpu_bytes: int
+    speculation_depth: int
+    accepted_drafts_a_step: float
+    tokens_a_stream_a_step: float
+    def __init__(self, name: _Optional[str] = ..., plan_hash: _Optional[str] = ..., generated_tokens: _Optional[int] = ..., prefill_ms: _Optional[float] = ..., ms_per_token: _Optional[float] = ..., tok_per_sec: _Optional[float] = ..., speedup: _Optional[float] = ..., percent_of_floor: _Optional[float] = ..., peak_gpu_bytes: _Optional[int] = ..., speculation_depth: _Optional[int] = ..., accepted_drafts_a_step: _Optional[float] = ..., tokens_a_stream_a_step: _Optional[float] = ...) -> None: ...
+
+class BenchmarkSummary(_message.Message):
+    __slots__ = ("model", "machine_kind", "bandwidth_gbs", "active_bytes_per_token", "floor_ms_per_token", "floor_tok_per_sec", "tokens_match", "modes", "machine")
+    MODEL_FIELD_NUMBER: _ClassVar[int]
+    MACHINE_KIND_FIELD_NUMBER: _ClassVar[int]
+    BANDWIDTH_GBS_FIELD_NUMBER: _ClassVar[int]
+    ACTIVE_BYTES_PER_TOKEN_FIELD_NUMBER: _ClassVar[int]
+    FLOOR_MS_PER_TOKEN_FIELD_NUMBER: _ClassVar[int]
+    FLOOR_TOK_PER_SEC_FIELD_NUMBER: _ClassVar[int]
+    TOKENS_MATCH_FIELD_NUMBER: _ClassVar[int]
+    MODES_FIELD_NUMBER: _ClassVar[int]
+    MACHINE_FIELD_NUMBER: _ClassVar[int]
+    model: str
+    machine_kind: str
+    bandwidth_gbs: float
+    active_bytes_per_token: int
+    floor_ms_per_token: float
+    floor_tok_per_sec: float
+    tokens_match: bool
+    modes: _containers.RepeatedCompositeFieldContainer[BenchmarkModeResult]
+    machine: str
+    def __init__(self, model: _Optional[str] = ..., machine_kind: _Optional[str] = ..., bandwidth_gbs: _Optional[float] = ..., active_bytes_per_token: _Optional[int] = ..., floor_ms_per_token: _Optional[float] = ..., floor_tok_per_sec: _Optional[float] = ..., tokens_match: _Optional[bool] = ..., modes: _Optional[_Iterable[_Union[BenchmarkModeResult, _Mapping]]] = ..., machine: _Optional[str] = ...) -> None: ...
+
+class MeasuredHardwarePoint(_message.Message):
+    __slots__ = ("label", "source", "machine", "machine_kind", "tok_per_sec", "ms_per_token", "percent_of_predicted", "percent_of_floor", "is_speculative")
+    LABEL_FIELD_NUMBER: _ClassVar[int]
+    SOURCE_FIELD_NUMBER: _ClassVar[int]
+    MACHINE_FIELD_NUMBER: _ClassVar[int]
+    MACHINE_KIND_FIELD_NUMBER: _ClassVar[int]
+    TOK_PER_SEC_FIELD_NUMBER: _ClassVar[int]
+    MS_PER_TOKEN_FIELD_NUMBER: _ClassVar[int]
+    PERCENT_OF_PREDICTED_FIELD_NUMBER: _ClassVar[int]
+    PERCENT_OF_FLOOR_FIELD_NUMBER: _ClassVar[int]
+    IS_SPECULATIVE_FIELD_NUMBER: _ClassVar[int]
+    label: str
+    source: str
+    machine: str
+    machine_kind: str
+    tok_per_sec: float
+    ms_per_token: float
+    percent_of_predicted: float
+    percent_of_floor: float
+    is_speculative: bool
+    def __init__(self, label: _Optional[str] = ..., source: _Optional[str] = ..., machine: _Optional[str] = ..., machine_kind: _Optional[str] = ..., tok_per_sec: _Optional[float] = ..., ms_per_token: _Optional[float] = ..., percent_of_predicted: _Optional[float] = ..., percent_of_floor: _Optional[float] = ..., is_speculative: _Optional[bool] = ...) -> None: ...
+
+class ModelDetail(_message.Message):
+    __slots__ = ("model", "slug", "commit", "artifact", "dense_bytes", "expert_bytes", "active_decode_bytes", "current_machine", "current_machine_kind", "estimates", "benchmarks", "measured", "instances")
+    MODEL_FIELD_NUMBER: _ClassVar[int]
+    SLUG_FIELD_NUMBER: _ClassVar[int]
+    COMMIT_FIELD_NUMBER: _ClassVar[int]
+    ARTIFACT_FIELD_NUMBER: _ClassVar[int]
+    DENSE_BYTES_FIELD_NUMBER: _ClassVar[int]
+    EXPERT_BYTES_FIELD_NUMBER: _ClassVar[int]
+    ACTIVE_DECODE_BYTES_FIELD_NUMBER: _ClassVar[int]
+    CURRENT_MACHINE_FIELD_NUMBER: _ClassVar[int]
+    CURRENT_MACHINE_KIND_FIELD_NUMBER: _ClassVar[int]
+    ESTIMATES_FIELD_NUMBER: _ClassVar[int]
+    BENCHMARKS_FIELD_NUMBER: _ClassVar[int]
+    MEASURED_FIELD_NUMBER: _ClassVar[int]
+    INSTANCES_FIELD_NUMBER: _ClassVar[int]
+    model: str
+    slug: str
+    commit: str
+    artifact: str
+    dense_bytes: int
+    expert_bytes: int
+    active_decode_bytes: int
+    current_machine: str
+    current_machine_kind: str
+    estimates: _containers.RepeatedCompositeFieldContainer[HardwareEstimate]
+    benchmarks: _containers.RepeatedCompositeFieldContainer[BenchmarkSummary]
+    measured: _containers.RepeatedCompositeFieldContainer[MeasuredHardwarePoint]
+    instances: _containers.RepeatedCompositeFieldContainer[FleetInstance]
+    def __init__(self, model: _Optional[str] = ..., slug: _Optional[str] = ..., commit: _Optional[str] = ..., artifact: _Optional[str] = ..., dense_bytes: _Optional[int] = ..., expert_bytes: _Optional[int] = ..., active_decode_bytes: _Optional[int] = ..., current_machine: _Optional[str] = ..., current_machine_kind: _Optional[str] = ..., estimates: _Optional[_Iterable[_Union[HardwareEstimate, _Mapping]]] = ..., benchmarks: _Optional[_Iterable[_Union[BenchmarkSummary, _Mapping]]] = ..., measured: _Optional[_Iterable[_Union[MeasuredHardwarePoint, _Mapping]]] = ..., instances: _Optional[_Iterable[_Union[FleetInstance, _Mapping]]] = ...) -> None: ...
+
+class TimingPart(_message.Message):
+    __slots__ = ("name", "ms_per_token")
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    MS_PER_TOKEN_FIELD_NUMBER: _ClassVar[int]
+    name: str
+    ms_per_token: float
+    def __init__(self, name: _Optional[str] = ..., ms_per_token: _Optional[float] = ...) -> None: ...
+
+class ExplainNode(_message.Message):
+    __slots__ = ("id", "label", "kind", "detail", "predicted_ms", "per_layer_ms", "percent_of_step", "active_bytes", "total_bytes", "op", "kernel_body", "device", "bottleneck", "site", "layer_index", "layer_start", "layer_end", "repeat_count", "variant", "segment_run", "package_key", "children", "member_layers", "actual_ms", "actual_per_layer_ms", "actual_percent_of_step", "actual_kernel_count", "attribution_method", "attribution_confidence", "actual_kernel_names", "actual_predicted_ratio", "actual_delta_ms")
+    ID_FIELD_NUMBER: _ClassVar[int]
+    LABEL_FIELD_NUMBER: _ClassVar[int]
+    KIND_FIELD_NUMBER: _ClassVar[int]
+    DETAIL_FIELD_NUMBER: _ClassVar[int]
+    PREDICTED_MS_FIELD_NUMBER: _ClassVar[int]
+    PER_LAYER_MS_FIELD_NUMBER: _ClassVar[int]
+    PERCENT_OF_STEP_FIELD_NUMBER: _ClassVar[int]
+    ACTIVE_BYTES_FIELD_NUMBER: _ClassVar[int]
+    TOTAL_BYTES_FIELD_NUMBER: _ClassVar[int]
+    OP_FIELD_NUMBER: _ClassVar[int]
+    KERNEL_BODY_FIELD_NUMBER: _ClassVar[int]
+    DEVICE_FIELD_NUMBER: _ClassVar[int]
+    BOTTLENECK_FIELD_NUMBER: _ClassVar[int]
+    SITE_FIELD_NUMBER: _ClassVar[int]
+    LAYER_INDEX_FIELD_NUMBER: _ClassVar[int]
+    LAYER_START_FIELD_NUMBER: _ClassVar[int]
+    LAYER_END_FIELD_NUMBER: _ClassVar[int]
+    REPEAT_COUNT_FIELD_NUMBER: _ClassVar[int]
+    VARIANT_FIELD_NUMBER: _ClassVar[int]
+    SEGMENT_RUN_FIELD_NUMBER: _ClassVar[int]
+    PACKAGE_KEY_FIELD_NUMBER: _ClassVar[int]
+    CHILDREN_FIELD_NUMBER: _ClassVar[int]
+    MEMBER_LAYERS_FIELD_NUMBER: _ClassVar[int]
+    ACTUAL_MS_FIELD_NUMBER: _ClassVar[int]
+    ACTUAL_PER_LAYER_MS_FIELD_NUMBER: _ClassVar[int]
+    ACTUAL_PERCENT_OF_STEP_FIELD_NUMBER: _ClassVar[int]
+    ACTUAL_KERNEL_COUNT_FIELD_NUMBER: _ClassVar[int]
+    ATTRIBUTION_METHOD_FIELD_NUMBER: _ClassVar[int]
+    ATTRIBUTION_CONFIDENCE_FIELD_NUMBER: _ClassVar[int]
+    ACTUAL_KERNEL_NAMES_FIELD_NUMBER: _ClassVar[int]
+    ACTUAL_PREDICTED_RATIO_FIELD_NUMBER: _ClassVar[int]
+    ACTUAL_DELTA_MS_FIELD_NUMBER: _ClassVar[int]
+    id: str
+    label: str
+    kind: ExplainNodeKind
+    detail: str
+    predicted_ms: float
+    per_layer_ms: float
+    percent_of_step: float
+    active_bytes: int
+    total_bytes: int
+    op: str
+    kernel_body: str
+    device: str
+    bottleneck: ExplainBottleneck
+    site: str
+    layer_index: int
+    layer_start: int
+    layer_end: int
+    repeat_count: int
+    variant: str
+    segment_run: _plan_pb2.SegmentRun
+    package_key: str
+    children: _containers.RepeatedCompositeFieldContainer[ExplainNode]
+    member_layers: _containers.RepeatedCompositeFieldContainer[ExplainNode]
+    actual_ms: float
+    actual_per_layer_ms: float
+    actual_percent_of_step: float
+    actual_kernel_count: int
+    attribution_method: ExplainAttributionMethod
+    attribution_confidence: float
+    actual_kernel_names: _containers.RepeatedScalarFieldContainer[str]
+    actual_predicted_ratio: float
+    actual_delta_ms: float
+    def __init__(self, id: _Optional[str] = ..., label: _Optional[str] = ..., kind: _Optional[_Union[ExplainNodeKind, str]] = ..., detail: _Optional[str] = ..., predicted_ms: _Optional[float] = ..., per_layer_ms: _Optional[float] = ..., percent_of_step: _Optional[float] = ..., active_bytes: _Optional[int] = ..., total_bytes: _Optional[int] = ..., op: _Optional[str] = ..., kernel_body: _Optional[str] = ..., device: _Optional[str] = ..., bottleneck: _Optional[_Union[ExplainBottleneck, str]] = ..., site: _Optional[str] = ..., layer_index: _Optional[int] = ..., layer_start: _Optional[int] = ..., layer_end: _Optional[int] = ..., repeat_count: _Optional[int] = ..., variant: _Optional[str] = ..., segment_run: _Optional[_Union[_plan_pb2.SegmentRun, str]] = ..., package_key: _Optional[str] = ..., children: _Optional[_Iterable[_Union[ExplainNode, _Mapping]]] = ..., member_layers: _Optional[_Iterable[_Union[ExplainNode, _Mapping]]] = ..., actual_ms: _Optional[float] = ..., actual_per_layer_ms: _Optional[float] = ..., actual_percent_of_step: _Optional[float] = ..., actual_kernel_count: _Optional[int] = ..., attribution_method: _Optional[_Union[ExplainAttributionMethod, str]] = ..., attribution_confidence: _Optional[float] = ..., actual_kernel_names: _Optional[_Iterable[str]] = ..., actual_predicted_ratio: _Optional[float] = ..., actual_delta_ms: _Optional[float] = ...) -> None: ...
+
+class ExplainTree(_message.Message):
+    __slots__ = ("derivation", "total_predicted_ms", "total_active_bytes", "total_weight_bytes", "layer_count", "collapsed_group_count", "root", "has_actuals", "total_actual_ms", "total_kernel_ms", "unattributed_ms", "total_kernel_count", "profiled_steps", "profile_backend", "profile_device", "actual_predicted_ratio")
+    DERIVATION_FIELD_NUMBER: _ClassVar[int]
+    TOTAL_PREDICTED_MS_FIELD_NUMBER: _ClassVar[int]
+    TOTAL_ACTIVE_BYTES_FIELD_NUMBER: _ClassVar[int]
+    TOTAL_WEIGHT_BYTES_FIELD_NUMBER: _ClassVar[int]
+    LAYER_COUNT_FIELD_NUMBER: _ClassVar[int]
+    COLLAPSED_GROUP_COUNT_FIELD_NUMBER: _ClassVar[int]
+    ROOT_FIELD_NUMBER: _ClassVar[int]
+    HAS_ACTUALS_FIELD_NUMBER: _ClassVar[int]
+    TOTAL_ACTUAL_MS_FIELD_NUMBER: _ClassVar[int]
+    TOTAL_KERNEL_MS_FIELD_NUMBER: _ClassVar[int]
+    UNATTRIBUTED_MS_FIELD_NUMBER: _ClassVar[int]
+    TOTAL_KERNEL_COUNT_FIELD_NUMBER: _ClassVar[int]
+    PROFILED_STEPS_FIELD_NUMBER: _ClassVar[int]
+    PROFILE_BACKEND_FIELD_NUMBER: _ClassVar[int]
+    PROFILE_DEVICE_FIELD_NUMBER: _ClassVar[int]
+    ACTUAL_PREDICTED_RATIO_FIELD_NUMBER: _ClassVar[int]
+    derivation: ExplainDerivation
+    total_predicted_ms: float
+    total_active_bytes: int
+    total_weight_bytes: int
+    layer_count: int
+    collapsed_group_count: int
+    root: ExplainNode
+    has_actuals: bool
+    total_actual_ms: float
+    total_kernel_ms: float
+    unattributed_ms: float
+    total_kernel_count: int
+    profiled_steps: int
+    profile_backend: str
+    profile_device: str
+    actual_predicted_ratio: float
+    def __init__(self, derivation: _Optional[_Union[ExplainDerivation, str]] = ..., total_predicted_ms: _Optional[float] = ..., total_active_bytes: _Optional[int] = ..., total_weight_bytes: _Optional[int] = ..., layer_count: _Optional[int] = ..., collapsed_group_count: _Optional[int] = ..., root: _Optional[_Union[ExplainNode, _Mapping]] = ..., has_actuals: _Optional[bool] = ..., total_actual_ms: _Optional[float] = ..., total_kernel_ms: _Optional[float] = ..., unattributed_ms: _Optional[float] = ..., total_kernel_count: _Optional[int] = ..., profiled_steps: _Optional[int] = ..., profile_backend: _Optional[str] = ..., profile_device: _Optional[str] = ..., actual_predicted_ratio: _Optional[float] = ...) -> None: ...
+
+class ModelHardwarePlan(_message.Message):
+    __slots__ = ("model", "slug", "machine", "machine_kind", "artifact", "source", "instance_key", "plan_hash", "estimate", "placement_reasons", "timing_parts", "paged_layers", "measured", "tree", "dense_bytes", "expert_bytes", "active_decode_bytes", "explain_tree")
+    MODEL_FIELD_NUMBER: _ClassVar[int]
+    SLUG_FIELD_NUMBER: _ClassVar[int]
+    MACHINE_FIELD_NUMBER: _ClassVar[int]
+    MACHINE_KIND_FIELD_NUMBER: _ClassVar[int]
+    ARTIFACT_FIELD_NUMBER: _ClassVar[int]
+    SOURCE_FIELD_NUMBER: _ClassVar[int]
+    INSTANCE_KEY_FIELD_NUMBER: _ClassVar[int]
+    PLAN_HASH_FIELD_NUMBER: _ClassVar[int]
+    ESTIMATE_FIELD_NUMBER: _ClassVar[int]
+    PLACEMENT_REASONS_FIELD_NUMBER: _ClassVar[int]
+    TIMING_PARTS_FIELD_NUMBER: _ClassVar[int]
+    PAGED_LAYERS_FIELD_NUMBER: _ClassVar[int]
+    MEASURED_FIELD_NUMBER: _ClassVar[int]
+    TREE_FIELD_NUMBER: _ClassVar[int]
+    DENSE_BYTES_FIELD_NUMBER: _ClassVar[int]
+    EXPERT_BYTES_FIELD_NUMBER: _ClassVar[int]
+    ACTIVE_DECODE_BYTES_FIELD_NUMBER: _ClassVar[int]
+    EXPLAIN_TREE_FIELD_NUMBER: _ClassVar[int]
+    model: str
+    slug: str
+    machine: str
+    machine_kind: str
+    artifact: str
+    source: HardwarePlanSource
+    instance_key: str
+    plan_hash: str
+    estimate: HardwareEstimate
+    placement_reasons: _containers.RepeatedScalarFieldContainer[str]
+    timing_parts: _containers.RepeatedCompositeFieldContainer[TimingPart]
+    paged_layers: _containers.RepeatedScalarFieldContainer[int]
+    measured: _containers.RepeatedCompositeFieldContainer[MeasuredHardwarePoint]
+    tree: _plan_pb2.ModelTree
+    dense_bytes: int
+    expert_bytes: int
+    active_decode_bytes: int
+    explain_tree: ExplainTree
+    def __init__(self, model: _Optional[str] = ..., slug: _Optional[str] = ..., machine: _Optional[str] = ..., machine_kind: _Optional[str] = ..., artifact: _Optional[str] = ..., source: _Optional[_Union[HardwarePlanSource, str]] = ..., instance_key: _Optional[str] = ..., plan_hash: _Optional[str] = ..., estimate: _Optional[_Union[HardwareEstimate, _Mapping]] = ..., placement_reasons: _Optional[_Iterable[str]] = ..., timing_parts: _Optional[_Iterable[_Union[TimingPart, _Mapping]]] = ..., paged_layers: _Optional[_Iterable[int]] = ..., measured: _Optional[_Iterable[_Union[MeasuredHardwarePoint, _Mapping]]] = ..., tree: _Optional[_Union[_plan_pb2.ModelTree, _Mapping]] = ..., dense_bytes: _Optional[int] = ..., expert_bytes: _Optional[int] = ..., active_decode_bytes: _Optional[int] = ..., explain_tree: _Optional[_Union[ExplainTree, _Mapping]] = ...) -> None: ...
+
+class StaticSnapshotMetadata(_message.Message):
+    __slots__ = ("commit", "captured_at_rfc3339", "source", "hardware", "benchmarks")
+    COMMIT_FIELD_NUMBER: _ClassVar[int]
+    CAPTURED_AT_RFC3339_FIELD_NUMBER: _ClassVar[int]
+    SOURCE_FIELD_NUMBER: _ClassVar[int]
+    HARDWARE_FIELD_NUMBER: _ClassVar[int]
+    BENCHMARKS_FIELD_NUMBER: _ClassVar[int]
+    commit: str
+    captured_at_rfc3339: str
+    source: str
+    hardware: str
+    benchmarks: _containers.RepeatedCompositeFieldContainer[BenchmarkSummary]
+    def __init__(self, commit: _Optional[str] = ..., captured_at_rfc3339: _Optional[str] = ..., source: _Optional[str] = ..., hardware: _Optional[str] = ..., benchmarks: _Optional[_Iterable[_Union[BenchmarkSummary, _Mapping]]] = ...) -> None: ...
