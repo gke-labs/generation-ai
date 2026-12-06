@@ -164,8 +164,16 @@ type estimatesPageView struct {
 	GPUCount int
 	// CPUCount is the number of pure-CPU machines in the catalog comparison.
 	CPUCount int
-	// Chart holds the precomputed inline SVG bar chart, or nil when no machine fits.
+	// Chart holds the precomputed inline SVG bar chart for the visible machines, or nil when no machine fits.
 	Chart *estimatesChart
+	// VisibleEstimates lists feasible non-dominated catalog machines (plus any active feasible machine).
+	VisibleEstimates []*pb.HardwareEstimate
+	// HiddenEstimates lists infeasible and intra-family dominated catalog machines behind a collapsible toggle.
+	HiddenEstimates []hiddenEstimate
+	// HiddenInfeasibleCount is the number of hidden machines that cannot fit the model.
+	HiddenInfeasibleCount int
+	// HiddenDominatedCount is the number of hidden machines dominated by a smaller sibling in the same family.
+	HiddenDominatedCount int
 }
 
 func (s *Server) handleMgmtInstanceEstimates(w http.ResponseWriter, r *http.Request) {
@@ -293,15 +301,20 @@ func RenderEstimatesHTML(est *pb.InstanceEstimates, hasPlan bool) ([]byte, error
 }
 
 func renderEstimatesHTML(est *pb.InstanceEstimates, hasPlan bool, opts estimatesRenderOptions) ([]byte, error) {
+	filtered := filterHardwareEstimates(est.GetEstimates(), nil, nil)
 	view := estimatesPageView{
-		Estimates:         est,
-		HasPlan:           hasPlan,
-		FleetHref:         opts.FleetHref,
-		ModelHref:         opts.ModelHref,
-		PlanHref:          opts.PlanHref,
-		EstimatesJSONHref: opts.EstimatesJSONHref,
-		Static:            opts.Static,
-		Chart:             buildEstimatesChart(est.GetEstimates()),
+		Estimates:             est,
+		HasPlan:               hasPlan,
+		FleetHref:             opts.FleetHref,
+		ModelHref:             opts.ModelHref,
+		PlanHref:              opts.PlanHref,
+		EstimatesJSONHref:     opts.EstimatesJSONHref,
+		Static:                opts.Static,
+		Chart:                 buildEstimatesChart(filtered.Visible),
+		VisibleEstimates:      filtered.Visible,
+		HiddenEstimates:       filtered.Hidden,
+		HiddenInfeasibleCount: filtered.InfeasibleCount,
+		HiddenDominatedCount:  filtered.DominatedCount,
 	}
 	for _, e := range est.GetEstimates() {
 		if e.Fits {

@@ -525,3 +525,69 @@ func TestResolvePricingOptions(t *testing.T) {
 		t.Error("expected error for non-numeric env var")
 	}
 }
+
+func TestMachineFamily(t *testing.T) {
+	wantByCatalog := map[string]string{
+		"a2-highgpu-1g":    "a2",
+		"a3-highgpu-8g":    "a3",
+		"c3d-highmem-180":  "c3d",
+		"c3d-standard-16":  "c3d",
+		"c3d-standard-60":  "c3d",
+		"c3d-standard-180": "c3d",
+		"g2-standard-8":    "g2",
+		"g2-standard-24":   "g2",
+		"g2-standard-48":   "g2",
+		"g4-standard-48":   "g4",
+		"g4-standard-96":   "g4",
+		"mac-m4-pro":       "mac",
+		"n1-standard-8-t4": "n1",
+	}
+
+	for _, name := range Names() {
+		m, err := Lookup(name)
+		if err != nil {
+			t.Fatalf("Lookup(%q): %v", name, err)
+		}
+		got := Family(name)
+		if got == "" {
+			t.Errorf("Family(%q) is empty", name)
+		}
+		if got != m.InstanceFamily() {
+			t.Errorf("Family(%q) = %q, InstanceFamily() = %q", name, got, m.InstanceFamily())
+		}
+		if want, ok := wantByCatalog[name]; ok && got != want {
+			t.Errorf("Family(%q) = %q, want %q", name, got, want)
+		}
+	}
+
+	// Aliases (including prefixes that differ from the canonical family), mixed case,
+	// and non-catalog machine names resolve cleanly.
+	cases := []struct {
+		input string
+		want  string
+	}{
+		{"dev-mac", "mac"},
+		{"DEV-MAC", "mac"},
+		{"m4-pro", "mac"},
+		{"a3-highgpu", "a3"},
+		{"G2-Standard-24", "g2"},
+		{"a3-megagpu-8g", "a3"},
+		{"custom", "custom"},
+		{"  ", ""},
+	}
+	for _, tc := range cases {
+		if got := Family(tc.input); got != tc.want {
+			t.Errorf("Family(%q) = %q, want %q", tc.input, got, tc.want)
+		}
+	}
+
+	// Explicit Family override on Machine takes precedence over Name prefix.
+	override := &Machine{Name: "dev-workstation-1", Family: "Blackwell"}
+	if got := override.InstanceFamily(); got != "blackwell" {
+		t.Errorf("override.InstanceFamily() = %q, want blackwell", got)
+	}
+	var nilMachine *Machine
+	if got := nilMachine.InstanceFamily(); got != "" {
+		t.Errorf("nilMachine.InstanceFamily() = %q, want empty", got)
+	}
+}
