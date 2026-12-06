@@ -15,13 +15,17 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"strings"
 	"testing"
 	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
 )
@@ -69,5 +73,105 @@ func TestAskByName_RetriesOnlyWhileLoading(t *testing.T) {
 		if err := askByName(t.Context(), r, "org/M", "", "hi", 4); err == nil || r.calls != 1 {
 			t.Errorf("%v: should fail on the first answer (calls %d, err %v)", final, r.calls, err)
 		}
+	}
+}
+
+func TestImportAndModelsCLIParsing(t *testing.T) {
+	var out, errOut bytes.Buffer
+
+	if err := runImportCommand(t.Context(), "import", nil, &out, &errOut); err == nil || !strings.Contains(err.Error(), "usage: vxpu import") {
+		t.Errorf("import with no args = %v, want usage error", err)
+	}
+	if err := runImportCommand(t.Context(), "import", []string{"--weights-only", "--plan", "VXPU_FUSED_EXPERTS=0", "org/M"}, &out, &errOut); err == nil || !strings.Contains(err.Error(), "--weights-only cannot be combined") {
+		t.Errorf("import --weights-only --plan = %v, want conflict error", err)
+	}
+	if err := runImportCommand(t.Context(), "import", []string{"--weights-only", "--golden", "g.json", "org/M"}, &out, &errOut); err == nil || !strings.Contains(err.Error(), "--weights-only cannot be combined") {
+		t.Errorf("import --weights-only --golden = %v, want conflict error", err)
+	}
+	if err := runModelsCommand(t.Context(), []string{"unexpected-arg"}, &out, &errOut); err == nil || !strings.Contains(err.Error(), "usage: vxpu models") {
+		t.Errorf("models with positional arg = %v, want usage error", err)
+	}
+	if err := runMirrorCommand(t.Context(), []string{"--router", "127.0.0.1:50051", "--namespace", "custom", "org/M"}, &out, &errOut); err == nil || !strings.Contains(err.Error(), "cannot be combined with --namespace or --service") {
+		t.Errorf("mirror --router --namespace = %v, want conflict error", err)
+	}
+	if err := runMirrorCommand(t.Context(), []string{"--pod", "custom-router", "--namespace", "custom", "org/M"}, &out, &errOut); err == nil || !strings.Contains(err.Error(), "cannot be combined with --namespace or --service") {
+		t.Errorf("mirror --pod --namespace = %v, want conflict error", err)
+	}
+	if err := runMirrorCommand(t.Context(), []string{"--pod", "custom-router", "--service", "custom-ms", "org/M"}, &out, &errOut); err == nil || !strings.Contains(err.Error(), "cannot be combined with --namespace or --service") {
+		t.Errorf("mirror --pod --service = %v, want conflict error", err)
+	}
+}
+
+func TestWriteModelsOutput_TableAndJSON(t *testing.T) {
+	resp := &pb.ListModelsResponse{
+		Models: []*pb.ModelInfo{
+			{
+				Model:            "Qwen/Qwen3-8B-FP8",
+				Revision:         "main",
+				Commit:           "0123456789abcdef9999",
+				WeightsImported:  true,
+				ImportPhase:      "Ready",
+				Compiled:         true,
+				Artifact:         "vxpu-artifacts/qwen/qwen3-8b-fp8:tag1",
+				WeightBytes:      8_500_000_000,
+				Phase:            pb.InstancePhase_INSTANCE_PHASE_PASSED,
+				ActiveExecutors:  2,
+				ServingExecutors: 2,
+			},
+			{
+				Model:           "google/gemma-4-e4b-it",
+				Revision:        "main",
+				Commit:          "fedcba987654",
+				WeightsImported: true,
+				ImportPhase:     "Ready",
+				Compiled:        false,
+				WeightBytes:     420_000_000,
+				Phase:           pb.InstancePhase_INSTANCE_PHASE_NOT_LOADED,
+			},
+			{
+				Model:           "org/importing",
+				Revision:        "v2",
+				WeightsImported: false,
+				ImportPhase:     "Importing",
+				Compiled:        false,
+				Phase:           pb.InstancePhase_INSTANCE_PHASE_LOADING,
+			},
+		},
+	}
+
+	var tableBuf bytes.Buffer
+	if err := writeModelsOutput(&tableBuf, resp, false); err != nil {
+		t.Fatalf("writeModelsOutput(table): %v", err)
+	}
+	table := tableBuf.String()
+	for _, want := range []string{
+		"MODEL", "REVISION", "COMMIT", "WEIGHTS", "COMPILED", "STATUS",
+		"Qwen/Qwen3-8B-FP8", "0123456789ab", "8.5 GB", "yes", "serving (2)",
+		"google/gemma-4-e4b-it", "fedcba987654", "420.0 MB", "no", "idle",
+		"org/importing", "v2", "importing", "loading",
+	} {
+		if !strings.Contains(table, want) {
+			t.Errorf("table output missing %q:\n%s", want, table)
+		}
+	}
+
+	var jsonBuf bytes.Buffer
+	if err := writeModelsOutput(&jsonBuf, resp, true); err != nil {
+		t.Fatalf("writeModelsOutput(json): %v", err)
+	}
+	var decoded pb.ListModelsResponse
+	if err := protojson.Unmarshal(jsonBuf.Bytes(), &decoded); err != nil {
+		t.Fatalf("protojson.Unmarshal models output: %v\n%s", err, jsonBuf.String())
+	}
+	if !proto.Equal(&decoded, resp) {
+		t.Errorf("decoded JSON mismatch:\ngot:  %v\nwant: %v", &decoded, resp)
+	}
+
+	var emptyBuf bytes.Buffer
+	if err := writeModelsOutput(&emptyBuf, &pb.ListModelsResponse{}, false); err != nil {
+		t.Fatalf("writeModelsOutput(empty): %v", err)
+	}
+	if !strings.Contains(emptyBuf.String(), "No models found") {
+		t.Errorf("empty output = %q, want No models found hint", emptyBuf.String())
 	}
 }

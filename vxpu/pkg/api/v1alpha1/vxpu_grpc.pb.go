@@ -35,6 +35,7 @@ const _ = grpc.SupportPackageIsVersion9
 const (
 	Engine_LoadModel_FullMethodName     = "/vxpu.Engine/LoadModel"
 	Engine_RegisterModel_FullMethodName = "/vxpu.Engine/RegisterModel"
+	Engine_ListModels_FullMethodName    = "/vxpu.Engine/ListModels"
 	Engine_NewSession_FullMethodName    = "/vxpu.Engine/NewSession"
 	Engine_Chat_FullMethodName          = "/vxpu.Engine/Chat"
 	Engine_Generate_FullMethodName      = "/vxpu.Engine/Generate"
@@ -60,9 +61,14 @@ type EngineClient interface {
 	// RegisterModel makes a model servable by name: the router imports
 	// the weights into modelstore and compiles the model for its executor
 	// image (a compile job exporting the artifact into modelstore), unless
-	// that was done before. Blocks until the model is registered;
-	// idempotent.
+	// that was done before. When weights_only is set, the router imports
+	// the weights without compiling an artifact. Blocks until the operation
+	// completes; idempotent.
 	RegisterModel(ctx context.Context, in *RegisterModelRequest, opts ...grpc.CallOption) (*RegisterModelResponse, error)
+	// ListModels returns every model known to the router, combining modelstore's
+	// imported repositories and compiled artifacts with the router's loaded and
+	// serving instances.
+	ListModels(ctx context.Context, in *ListModelsRequest, opts ...grpc.CallOption) (*ListModelsResponse, error)
 	// NewSession allocates fresh per-session state (KV cache). With a
 	// model name, the router loads that registered model if needed; while
 	// it loads, NewSession fails with FAILED_PRECONDITION and the caller
@@ -114,6 +120,16 @@ func (c *engineClient) RegisterModel(ctx context.Context, in *RegisterModelReque
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(RegisterModelResponse)
 	err := c.cc.Invoke(ctx, Engine_RegisterModel_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *engineClient) ListModels(ctx context.Context, in *ListModelsRequest, opts ...grpc.CallOption) (*ListModelsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListModelsResponse)
+	err := c.cc.Invoke(ctx, Engine_ListModels_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -215,9 +231,14 @@ type EngineServer interface {
 	// RegisterModel makes a model servable by name: the router imports
 	// the weights into modelstore and compiles the model for its executor
 	// image (a compile job exporting the artifact into modelstore), unless
-	// that was done before. Blocks until the model is registered;
-	// idempotent.
+	// that was done before. When weights_only is set, the router imports
+	// the weights without compiling an artifact. Blocks until the operation
+	// completes; idempotent.
 	RegisterModel(context.Context, *RegisterModelRequest) (*RegisterModelResponse, error)
+	// ListModels returns every model known to the router, combining modelstore's
+	// imported repositories and compiled artifacts with the router's loaded and
+	// serving instances.
+	ListModels(context.Context, *ListModelsRequest) (*ListModelsResponse, error)
 	// NewSession allocates fresh per-session state (KV cache). With a
 	// model name, the router loads that registered model if needed; while
 	// it loads, NewSession fails with FAILED_PRECONDITION and the caller
@@ -260,6 +281,9 @@ func (UnimplementedEngineServer) LoadModel(context.Context, *LoadModelRequest) (
 }
 func (UnimplementedEngineServer) RegisterModel(context.Context, *RegisterModelRequest) (*RegisterModelResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method RegisterModel not implemented")
+}
+func (UnimplementedEngineServer) ListModels(context.Context, *ListModelsRequest) (*ListModelsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ListModels not implemented")
 }
 func (UnimplementedEngineServer) NewSession(context.Context, *NewSessionRequest) (*NewSessionResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method NewSession not implemented")
@@ -335,6 +359,24 @@ func _Engine_RegisterModel_Handler(srv interface{}, ctx context.Context, dec fun
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(EngineServer).RegisterModel(ctx, req.(*RegisterModelRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Engine_ListModels_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListModelsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(EngineServer).ListModels(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Engine_ListModels_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(EngineServer).ListModels(ctx, req.(*ListModelsRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -472,6 +514,10 @@ var Engine_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "RegisterModel",
 			Handler:    _Engine_RegisterModel_Handler,
+		},
+		{
+			MethodName: "ListModels",
+			Handler:    _Engine_ListModels_Handler,
 		},
 		{
 			MethodName: "NewSession",

@@ -40,8 +40,14 @@ import (
 // compiled artifacts are kept under ArtifactRepository.
 
 const (
-	mediaTypeManifest   = "application/vnd.oci.image.manifest.v1+json"
-	annotationHubCommit = "vnd.gke-labs.huggingface.commit"
+	mediaTypeManifest = "application/vnd.oci.image.manifest.v1+json"
+	// AnnotationHubRepo holds the original Hugging Face repository ID on an imported weights manifest.
+	AnnotationHubRepo = "vnd.gke-labs.huggingface.repo"
+	// AnnotationHubRevision holds the requested branch, tag, or commit on an imported weights manifest.
+	AnnotationHubRevision = "vnd.gke-labs.huggingface.revision"
+	// AnnotationHubCommit holds the resolved commit SHA on an imported weights manifest.
+	AnnotationHubCommit = "vnd.gke-labs.huggingface.commit"
+	annotationHubCommit = AnnotationHubCommit
 )
 
 // ErrNotFound: modelstore holds no such repository or tag.
@@ -53,6 +59,27 @@ func RepositoryName(repo string) string { return strings.ToLower(repo) }
 // ArtifactRepository is where vxpu keeps a model's compiled artifacts
 // (vxpu.compile pushes them there).
 func ArtifactRepository(repo string) string { return "vxpu-artifacts/" + strings.ToLower(repo) }
+
+// IsInternalRepository reports whether name is a vXPU-owned metadata or artifact
+// repository rather than an imported model weights repository.
+func IsInternalRepository(name string) bool {
+	if name == BodyOutcomeRepository() {
+		return true
+	}
+	for _, prefix := range []string{
+		"vxpu-artifacts/",
+		"vxpu-packages/",
+		"vxpu-failures/",
+		"vxpu-stats/",
+		"vxpu-plans/",
+		"vxpu-golden/",
+	} {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	return false
+}
 
 // ParseArtifactRef splits a complete store artifact reference ("repository:tag")
 // into repository and tag, refusing missing or empty parts.
@@ -460,6 +487,18 @@ type Manifest struct {
 	Config        Layer             `json:"config"`
 	Layers        []Layer           `json:"layers"`
 	Annotations   map[string]string `json:"annotations,omitempty"`
+}
+
+// TotalBytes returns the sum of layer sizes recorded in the manifest.
+func (m *Manifest) TotalBytes() int64 {
+	if m == nil {
+		return 0
+	}
+	var total int64
+	for _, l := range m.Layers {
+		total += l.Size
+	}
+	return total
 }
 
 // MediaTypeFile is the media type of a file layer, as modelstore writes them.

@@ -32,9 +32,14 @@ service Engine {
   // RegisterModel makes a model servable by name: the router imports
   // the weights into modelstore and compiles the model for its executor
   // image (a compile job exporting the artifact into modelstore), unless
-  // that was done before. Blocks until the model is registered;
-  // idempotent.
+  // that was done before. When weights_only is set, the router imports
+  // the weights without compiling an artifact. Blocks until the operation
+  // completes; idempotent.
   rpc RegisterModel(RegisterModelRequest) returns (RegisterModelResponse) {}
+  // ListModels returns every model known to the router, combining modelstore's
+  // imported repositories and compiled artifacts with the router's loaded and
+  // serving instances.
+  rpc ListModels(ListModelsRequest) returns (ListModelsResponse) {}
   // NewSession allocates fresh per-session state (KV cache). With a
   // model name, the router loads that registered model if needed; while
   // it loads, NewSession fails with FAILED_PRECONDITION and the caller
@@ -183,6 +188,11 @@ message RegisterModelRequest {
   // When unset, the default goal is pass-through. Registering a non-default goal
   // is not supported yet; pass it with LoadModel instead.
   vxpu.plan.v1alpha1.PlanGoal goal = 6;
+  // WeightsOnly imports the model's weights into modelstore and resolves its
+  // commit without compiling a vXPU artifact. When true, the router skips the
+  // compile job and returns the weight size recorded in modelstore; artifact
+  // is empty unless a compiled artifact already exists for this executor image.
+  bool weights_only = 7;
 }
 
 message RegisterModelResponse {
@@ -197,6 +207,42 @@ message RegisterModelResponse {
   bool compiled = 5;
   // Bytes of weights the artifact references.
   int64 weight_bytes = 6;
+}
+
+// ListModelsRequest asks the router for all models it knows about.
+message ListModelsRequest {}
+
+// ModelInfo describes one model revision known to the router, combining its
+// modelstore catalog status with its current serving state on router executors.
+message ModelInfo {
+  // Model is the Hugging Face repository ID or logical model name.
+  string model = 1;
+  // Revision is the repository branch, tag, or commit requested at import time.
+  string revision = 2;
+  // Commit is the resolved repository commit SHA when known.
+  string commit = 3;
+  // WeightsImported reports whether the model's weights are present in modelstore.
+  bool weights_imported = 4;
+  // ImportPhase reports the modelstore import phase (for example "Ready", "Importing", or "Failed"), or empty when not in modelstore.
+  string import_phase = 5;
+  // Compiled reports whether a compiled vXPU artifact exists for this router's executor image.
+  bool compiled = 6;
+  // Artifact is the compiled artifact reference in modelstore (repository:tag) when compiled or loaded by name.
+  string artifact = 7;
+  // WeightBytes is the total size in bytes of the model's weights in modelstore, or 0 when unknown.
+  int64 weight_bytes = 8;
+  // Phase reports the highest-priority serving lifecycle phase across executors holding this model, or INSTANCE_PHASE_NOT_LOADED when idle.
+  InstancePhase phase = 9;
+  // ActiveExecutors is the number of router-managed or external executor instances currently tracking this model.
+  int32 active_executors = 10;
+  // ServingExecutors is the number of executor instances in INSTANCE_PHASE_PASSED ready to serve traffic for this model.
+  int32 serving_executors = 11;
+}
+
+// ListModelsResponse lists every model known to the router in deterministic order.
+message ListModelsResponse {
+  // Models holds one ModelInfo entry per known model revision.
+  repeated ModelInfo models = 1;
 }
 
 message NewSessionRequest {

@@ -257,8 +257,8 @@ long caches so static launch grids capture cleanly in CUDA graphs.
 `vxpu.kernels.gqa_attention.active_bytes` counts only active KV cache entries
 during `kernel-check` and `kernel-score`.
 
-The coordinator can set the plan's switches. A model registered with
-`vxpu register --plan VXPU_NAME=VALUE` keeps that plan in modelstore, and
+The coordinator can set the plan's switches. A model imported with
+`vxpu import --plan VXPU_NAME=VALUE` keeps that plan in modelstore, and
 the router sends it with every load of the model (`LoadModelRequest.plan`,
 #394). Load and registration requests carry the physical plan document
 itself (`PlanFile plan_file`). The router forwards it to the executor unchanged.
@@ -680,12 +680,20 @@ In the run record (`PlanExecutionStats`) and on `GenerateResponse.speculation` a
 
 ## 2. Models by name, and executors
 
-A model is registered by name (`vxpu register REPO`). The router imports
-its weights into modelstore, resolves the revision to a commit, and
-compiles it in a Kubernetes Job running the executor image (`python -m
-vxpu.compile`). The artifact is stored in modelstore under a tag naming
-the commit and the executor image, so it was exported by exactly the
-torch and forks the executors run. Clients then ask for the model by name.
+Users import a model by name with `vxpu import REPO[@REVISION]` over
+`$VXPU_SERVER` (or `--router`). The router calls modelstore to import the
+model's weights, resolves the revision to a commit, and compiles the model in
+a Kubernetes Job running the executor image (`python -m vxpu.compile`). The
+router stores the compiled artifact in modelstore under a tag naming the commit
+and the executor image, ensuring the artifact matches the PyTorch and fork
+versions that the executors run. Passing `--weights-only` imports the raw
+weights into modelstore through `vxpu-router` and skips the compile Job. Users
+inspect imported, compiled, and serving models with `vxpu models` (backed by
+`Engine.ListModels`), which merges modelstore's repository catalog with the
+router's active executor state. `vxpu register` remains as a deprecated alias
+for `vxpu import`, and `vxpu mirror` remains as a deprecated alias for
+`vxpu import --weights-only`. Clients then serve imported models by name with
+`vxpu ask --model REPO[@REVISION]`.
 
 **Model adapters keep architecture knowledge at the export boundary.**
 When a checkpoint format cannot export cleanly through upstream `transformers`

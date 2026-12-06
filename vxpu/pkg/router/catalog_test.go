@@ -2129,3 +2129,336 @@ func TestFetchCatalogArtifact_VerifyGraph(t *testing.T) {
 		})
 	}
 }
+
+func TestRegisterModel_WeightsOnly(t *testing.T) {
+	const modelBytes = int64(2_500_000_000)
+	var compileCompiled bool
+	var manifestGets int
+	ms := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/models/import":
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write([]byte(`{"metadata":{"name":"org/m"}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/models/org/m":
+			_, _ = w.Write([]byte(`{"status":{"phase":"Ready","bytesImported":2500000000}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v2/org/m/manifests/main":
+			manifestGets++
+			_ = json.NewEncoder(w).Encode(weightstore.Manifest{
+				SchemaVersion: 2,
+				Layers: []weightstore.Layer{
+					{Size: 1_500_000_000},
+					{Size: 1_000_000_000},
+				},
+				Annotations: map[string]string{
+					weightstore.AnnotationHubRepo:     "org/M",
+					weightstore.AnnotationHubRevision: "main",
+					weightstore.AnnotationHubCommit:   testCommit,
+				},
+			})
+		case r.Method == http.MethodHead && strings.HasPrefix(r.URL.Path, "/v2/vxpu-artifacts/org/m/manifests/"):
+			if !compileCompiled {
+				http.NotFound(w, r)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		default:
+			t.Errorf("unexpected modelstore request: %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(ms.Close)
+
+	// No Kubernetes clientset is needed for weights-only imports because no compile Job runs.
+	s := NewServer(nil, "", "vxpu-executor:v1", "")
+	s.UseWeightStore(weightstore.New(ms.URL))
+	t.Cleanup(func() { _ = s.Close() })
+
+	// 1. Weights-only without compiled artifact succeeds and returns empty Artifact.
+	resp, err := s.RegisterModel(t.Context(), &pb.RegisterModelRequest{
+		Model:       "org/M",
+		WeightsOnly: true,
+	})
+	if err != nil {
+		t.Fatalf("RegisterModel(WeightsOnly=true): %v", err)
+	}
+	if manifestGets != 1 {
+		t.Errorf("manifest GET count = %d, want 1", manifestGets)
+	}
+	if resp.GetCommit() != testCommit {
+		t.Errorf("Commit = %q, want %q", resp.GetCommit(), testCommit)
+	}
+	if resp.GetCompiled() {
+		t.Errorf("Compiled = true, want false")
+	}
+	if resp.GetArtifact() != "" {
+		t.Errorf("Artifact = %q, want empty when uncompiled", resp.GetArtifact())
+	}
+	if resp.GetWeightBytes() != modelBytes {
+		t.Errorf("WeightBytes = %d, want %d", resp.GetWeightBytes(), modelBytes)
+	}
+
+	// 2. Weights-only when a compiled artifact already exists reports the existing artifact without recompiling.
+	compileCompiled = true
+	resp, err = s.RegisterModel(t.Context(), &pb.RegisterModelRequest{
+		Model:       "org/M",
+		WeightsOnly: true,
+	})
+	if err != nil {
+		t.Fatalf("RegisterModel(WeightsOnly=true, existing artifact): %v", err)
+	}
+	if manifestGets != 2 {
+		t.Errorf("manifest GET count after second weights-only call = %d, want 2", manifestGets)
+	}
+	wantArtifact := weightstore.ArtifactRepository("org/M") + ":" + artifactTag(testCommit, "vxpu-executor:v1")
+	if resp.GetArtifact() != wantArtifact || resp.GetCompiled() {
+		t.Errorf("resp = (artifact=%q compiled=%v), want (%q, false)", resp.GetArtifact(), resp.GetCompiled(), wantArtifact)
+	}
+
+	// 3. Combining WeightsOnly with Plan or Golden is rejected.
+	if _, err := s.RegisterModel(t.Context(), &pb.RegisterModelRequest{
+		Model:       "org/M",
+		WeightsOnly: true,
+		Plan:        map[string]string{"VXPU_FUSED_EXPERTS": "0"},
+	}); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("RegisterModel(WeightsOnly + Plan) = %v, want InvalidArgument", err)
+	}
+	if _, err := s.RegisterModel(t.Context(), &pb.RegisterModelRequest{
+		Model:       "org/M",
+		WeightsOnly: true,
+		Golden:      &planpb.GoldenFile{Format: "vxpu-golden/1"},
+	}); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("RegisterModel(WeightsOnly + Golden) = %v, want InvalidArgument", err)
+	}
+}
+
+func TestListModels(t *testing.T) {
+	const (
+		qwenCommit  = "1111111111111111111111111111111111111111"
+		gemmaCommit = "2222222222222222222222222222222222222222"
+		execImage   = "vxpu-executor:v1"
+	)
+	qwenTag := artifactTag(qwenCommit, execImage)
+	qwenArtifact := weightstore.ArtifactRepository("Qwen/Qwen3-8B-FP8") + ":" + qwenTag
+
+	ms := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]any{
+					{
+						"metadata": map[string]string{"name": "qwen/qwen3-8b-fp8"},
+						"status":   map[string]any{"phase": "Ready"},
+						"tags":     []string{qwenCommit, "main"},
+					},
+					{
+						"metadata": map[string]string{"name": "google/gemma-4-e4b-it"},
+						"status":   map[string]any{"phase": "Ready"},
+						"tags":     []string{"main", gemmaCommit},
+					},
+					{
+						"metadata": map[string]string{"name": "org/importing"},
+						"status":   map[string]any{"phase": "Importing", "repo": "org/Importing", "revision": "v2", "bytesImported": 512000000},
+					},
+					{
+						"metadata": map[string]string{"name": "vxpu-artifacts/qwen/qwen3-8b-fp8"},
+						"status":   map[string]any{"phase": "Ready"},
+						"tags":     []string{qwenTag},
+					},
+					{
+						"metadata": map[string]string{"name": "vxpu-artifacts/google/gemma-4-e4b-it"},
+						"status":   map[string]any{"phase": "Ready"},
+						"tags":     []string{"stale-other-image-tag"},
+					},
+					{
+						"metadata": map[string]string{"name": "vxpu-plans/qwen/qwen3-8b-fp8"},
+						"status":   map[string]any{"phase": "Ready"},
+						"tags":     []string{"latest"},
+					},
+					{
+						"metadata": map[string]string{"name": "vxpu-body-outcomes"},
+						"status":   map[string]any{"phase": "Ready"},
+						"tags":     []string{"t1"},
+					},
+				},
+			})
+		case "/v2/qwen/qwen3-8b-fp8/manifests/main", "/v2/qwen/qwen3-8b-fp8/manifests/" + qwenCommit:
+			_ = json.NewEncoder(w).Encode(weightstore.Manifest{
+				SchemaVersion: 2,
+				Layers:        []weightstore.Layer{{Size: 8_500_000_000}},
+				Annotations: map[string]string{
+					weightstore.AnnotationHubRepo:     "Qwen/Qwen3-8B-FP8",
+					weightstore.AnnotationHubRevision: "main",
+					weightstore.AnnotationHubCommit:   qwenCommit,
+				},
+			})
+		case "/v2/google/gemma-4-e4b-it/manifests/main", "/v2/google/gemma-4-e4b-it/manifests/" + gemmaCommit:
+			_ = json.NewEncoder(w).Encode(weightstore.Manifest{
+				SchemaVersion: 2,
+				Layers:        []weightstore.Layer{{Size: 4_200_000_000}},
+				Annotations: map[string]string{
+					weightstore.AnnotationHubRepo:     "google/gemma-4-e4b-it",
+					weightstore.AnnotationHubRevision: "main",
+					weightstore.AnnotationHubCommit:   gemmaCommit,
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(ms.Close)
+
+	s := NewServer(nil, "", execImage, "")
+	s.UseWeightStore(weightstore.New(ms.URL))
+	t.Cleanup(func() { _ = s.Close() })
+
+	// Simulate an active serving executor instance for Qwen/Qwen3-8B-FP8.
+	s.mu.Lock()
+	s.keyModel["inst-qwen"] = modelRef{Model: "Qwen/Qwen3-8B-FP8", Commit: qwenCommit, Artifact: qwenArtifact}
+	s.modelEndpoint["inst-qwen"] = "10.0.0.5:50051"
+	s.models["inst-qwen"] = modelState{standing: standingPassed}
+	s.mu.Unlock()
+
+	resp, err := s.ListModels(t.Context(), &pb.ListModelsRequest{})
+	if err != nil {
+		t.Fatalf("ListModels: %v", err)
+	}
+	if len(resp.GetModels()) != 3 {
+		t.Fatalf("len(Models) = %d, want 3 (got %+v)", len(resp.GetModels()), resp.GetModels())
+	}
+
+	// Deterministic alphabetical ordering (case-insensitive): google/gemma-4-e4b-it, org/Importing, Qwen/Qwen3-8B-FP8.
+	gemma := resp.Models[0]
+	if gemma.GetModel() != "google/gemma-4-e4b-it" || gemma.GetRevision() != "main" || gemma.GetCommit() != gemmaCommit {
+		t.Errorf("models[0] identity = %+v", gemma)
+	}
+	if !gemma.GetWeightsImported() || gemma.GetCompiled() || gemma.GetPhase() != pb.InstancePhase_INSTANCE_PHASE_NOT_LOADED {
+		t.Errorf("models[0] state = (imported=%v compiled=%v phase=%v), want (true, false, NOT_LOADED)",
+			gemma.GetWeightsImported(), gemma.GetCompiled(), gemma.GetPhase())
+	}
+
+	importing := resp.Models[1]
+	if importing.GetModel() != "org/Importing" || importing.GetRevision() != "v2" || importing.GetWeightsImported() || importing.GetImportPhase() != "Importing" {
+		t.Errorf("models[1] = %+v, want importing org/Importing@v2", importing)
+	}
+
+	qwen := resp.Models[2]
+	if qwen.GetModel() != "Qwen/Qwen3-8B-FP8" || qwen.GetCommit() != qwenCommit || !qwen.GetCompiled() || qwen.GetArtifact() != qwenArtifact {
+		t.Errorf("models[2] identity/artifact = %+v", qwen)
+	}
+	if qwen.GetPhase() != pb.InstancePhase_INSTANCE_PHASE_PASSED || qwen.GetActiveExecutors() != 1 || qwen.GetServingExecutors() != 1 {
+		t.Errorf("models[2] serving = (phase=%v active=%d serving=%d), want (PASSED, 1, 1)",
+			qwen.GetPhase(), qwen.GetActiveExecutors(), qwen.GetServingExecutors())
+	}
+
+	// Without modelstore configured, ListModels still succeeds and returns any in-memory models.
+	noStore := NewServer(nil, "", execImage, "")
+	t.Cleanup(func() { _ = noStore.Close() })
+	emptyResp, err := noStore.ListModels(t.Context(), &pb.ListModelsRequest{})
+	if err != nil {
+		t.Fatalf("ListModels without modelstore: %v", err)
+	}
+	if len(emptyResp.GetModels()) != 0 {
+		t.Errorf("expected empty model list without modelstore, got %+v", emptyResp.GetModels())
+	}
+}
+
+func TestListModels_DistinctCommitsAndArtifacts(t *testing.T) {
+	const (
+		commit1   = "1111111111111111111111111111111111111111"
+		commit2   = "2222222222222222222222222222222222222222"
+		execImage = "vxpu-executor:v2"
+	)
+
+	t.Run("modelstore_uncompiled_commit_does_not_absorb_router_different_commit", func(t *testing.T) {
+		ms := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/models":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"items": []map[string]any{
+						{
+							"metadata": map[string]string{"name": "org/model"},
+							"status":   map[string]any{"phase": "Ready"},
+							"tags":     []string{"main"},
+						},
+					},
+				})
+			case "/v2/org/model/manifests/main":
+				_ = json.NewEncoder(w).Encode(weightstore.Manifest{
+					SchemaVersion: 2,
+					Layers:        []weightstore.Layer{{Size: 1_000_000_000}},
+					Annotations: map[string]string{
+						weightstore.AnnotationHubRepo:     "org/model",
+						weightstore.AnnotationHubRevision: "main",
+						weightstore.AnnotationHubCommit:   commit1,
+					},
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(ms.Close)
+
+		s := NewServer(nil, "", execImage, "")
+		s.UseWeightStore(weightstore.New(ms.URL))
+		t.Cleanup(func() { _ = s.Close() })
+
+		art2 := "vxpu-artifacts/org/model:c2_old_img"
+		s.mu.Lock()
+		s.keyModel["inst-c2"] = modelRef{Model: "org/model", Commit: commit2, Artifact: art2}
+		s.modelEndpoint["inst-c2"] = "10.0.0.9:50051"
+		s.models["inst-c2"] = modelState{standing: standingPassed}
+		s.mu.Unlock()
+
+		resp, err := s.ListModels(t.Context(), &pb.ListModelsRequest{})
+		if err != nil {
+			t.Fatalf("ListModels: %v", err)
+		}
+		if len(resp.GetModels()) != 2 {
+			t.Fatalf("len(Models) = %d, want 2 (got %+v)", len(resp.GetModels()), resp.GetModels())
+		}
+
+		// Router-only row (Revision == "") sorts before "main".
+		c2Row, c1Row := resp.Models[0], resp.Models[1]
+		if c2Row.GetCommit() != commit2 || c2Row.GetArtifact() != art2 || !c2Row.GetCompiled() ||
+			c2Row.GetPhase() != pb.InstancePhase_INSTANCE_PHASE_PASSED || c2Row.GetServingExecutors() != 1 {
+			t.Errorf("commit2 row = %+v, want compiled & serving artifact %q", c2Row, art2)
+		}
+		if c1Row.GetRevision() != "main" || c1Row.GetCommit() != commit1 || c1Row.GetCompiled() || c1Row.GetArtifact() != "" ||
+			c1Row.GetPhase() != pb.InstancePhase_INSTANCE_PHASE_NOT_LOADED || c1Row.GetActiveExecutors() != 0 {
+			t.Errorf("commit1 row = %+v, want uncompiled idle main row", c1Row)
+		}
+	})
+
+	t.Run("multiple_artifacts_without_modelstore_remain_distinct", func(t *testing.T) {
+		s := NewServer(nil, "", execImage, "")
+		t.Cleanup(func() { _ = s.Close() })
+
+		art1 := "vxpu-artifacts/org/model:art1"
+		art2 := "vxpu-artifacts/org/model:art2"
+		s.mu.Lock()
+		s.keyModel["inst-1"] = modelRef{Model: "org/model", Commit: commit1, Artifact: art1}
+		s.modelEndpoint["inst-1"] = "10.0.0.1:50051"
+		s.models["inst-1"] = modelState{standing: standingPassed}
+		s.keyModel["inst-2"] = modelRef{Model: "org/model", Commit: commit2, Artifact: art2}
+		s.modelEndpoint["inst-2"] = "10.0.0.2:50051"
+		s.models["inst-2"] = modelState{standing: standingRefused}
+		s.mu.Unlock()
+
+		resp, err := s.ListModels(t.Context(), &pb.ListModelsRequest{})
+		if err != nil {
+			t.Fatalf("ListModels: %v", err)
+		}
+		if len(resp.GetModels()) != 2 {
+			t.Fatalf("len(Models) = %d, want 2 (got %+v)", len(resp.GetModels()), resp.GetModels())
+		}
+		m1, m2 := resp.Models[0], resp.Models[1]
+		if m1.GetCommit() != commit1 || m1.GetArtifact() != art1 || m1.GetPhase() != pb.InstancePhase_INSTANCE_PHASE_PASSED ||
+			m1.GetActiveExecutors() != 1 || m1.GetServingExecutors() != 1 {
+			t.Errorf("models[0] = %+v, want commit1/art1 PASSED (1/1)", m1)
+		}
+		if m2.GetCommit() != commit2 || m2.GetArtifact() != art2 || m2.GetPhase() != pb.InstancePhase_INSTANCE_PHASE_REFUSED ||
+			m2.GetActiveExecutors() != 1 || m2.GetServingExecutors() != 0 {
+			t.Errorf("models[1] = %+v, want commit2/art2 REFUSED (1/0)", m2)
+		}
+	})
+}

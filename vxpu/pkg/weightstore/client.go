@@ -185,11 +185,30 @@ func (c *Client) ImportRepo(ctx context.Context, repo, revision string) (string,
 
 // ModelStatus is the progress of an import.
 type ModelStatus struct {
-	Phase         string `json:"phase"`
-	FilesTotal    int    `json:"filesTotal"`
-	FilesImported int    `json:"filesImported"`
-	BytesImported int64  `json:"bytesImported"`
-	Message       string `json:"message"`
+	// Phase is the import lifecycle state ("Importing", "Ready", or "Failed").
+	Phase string `json:"phase"`
+	// Repo is the Hugging Face repository ID requested for import.
+	Repo string `json:"repo,omitempty"`
+	// Revision is the branch, tag, or commit requested for import.
+	Revision string `json:"revision,omitempty"`
+	// FilesTotal is the total number of files in the import.
+	FilesTotal int `json:"filesTotal"`
+	// FilesImported is the number of files already stored in modelstore.
+	FilesImported int `json:"filesImported"`
+	// BytesImported is the total number of bytes stored so far.
+	BytesImported int64 `json:"bytesImported"`
+	// Message describes the error when Phase is "Failed".
+	Message string `json:"message"`
+}
+
+// ModelEntry describes one repository entry returned by modelstore's GET /models endpoint.
+type ModelEntry struct {
+	// Name is the lowercase repository name in modelstore.
+	Name string
+	// Tags lists the registry tags currently stored under Name.
+	Tags []string
+	// Status reports the current or last known import status for Name.
+	Status ModelStatus
 }
 
 // GetModelStatus reads the import status of a repository in modelstore.
@@ -213,6 +232,43 @@ func (c *Client) GetModelStatus(ctx context.Context, name string) (ModelStatus, 
 		return ModelStatus{}, err
 	}
 	return model.Status, nil
+}
+
+// ListModels returns every repository entry known to modelstore via GET /models.
+func (c *Client) ListModels(ctx context.Context) ([]ModelEntry, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+"/models", nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("modelstore list models: %w", err)
+	}
+	defer closeBody(ctx, resp)
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("modelstore GET /models: %s: %s", resp.Status, errorBody(resp))
+	}
+	var list struct {
+		Items []struct {
+			Metadata struct {
+				Name string `json:"name"`
+			} `json:"metadata"`
+			Status ModelStatus `json:"status"`
+			Tags   []string    `json:"tags"`
+		} `json:"items"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
+		return nil, fmt.Errorf("decoding modelstore model list: %w", err)
+	}
+	out := make([]ModelEntry, 0, len(list.Items))
+	for _, item := range list.Items {
+		out = append(out, ModelEntry{
+			Name:   item.Metadata.Name,
+			Tags:   item.Tags,
+			Status: item.Status,
+		})
+	}
+	return out, nil
 }
 
 // errorBody is the start of an error response's body, for messages.

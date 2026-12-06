@@ -15,15 +15,19 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -527,10 +531,14 @@ contexts:
 
 type stubEngineServer struct {
 	pb.UnimplementedEngineServer
-	statsCalls    atomic.Int32
-	explainCalls  atomic.Int32
-	registerCalls atomic.Int32
-	chatCalls     atomic.Int32
+	mu              sync.Mutex
+	statsCalls      atomic.Int32
+	explainCalls    atomic.Int32
+	registerCalls   atomic.Int32
+	listModelsCalls atomic.Int32
+	chatCalls       atomic.Int32
+	lastRegisterReq *pb.RegisterModelRequest
+	listModelsResp  *pb.ListModelsResponse
 }
 
 func (s *stubEngineServer) GetModelStats(context.Context, *pb.GetModelStatsRequest) (*pb.GetModelStatsResponse, error) {
@@ -543,9 +551,36 @@ func (s *stubEngineServer) ExplainModel(context.Context, *pb.ExplainModelRequest
 	return &pb.ExplainModelResponse{PlanJson: `{"plan":"ok"}`}, nil
 }
 
-func (s *stubEngineServer) RegisterModel(context.Context, *pb.RegisterModelRequest) (*pb.RegisterModelResponse, error) {
+func (s *stubEngineServer) RegisterModel(_ context.Context, req *pb.RegisterModelRequest) (*pb.RegisterModelResponse, error) {
 	s.registerCalls.Add(1)
-	return &pb.RegisterModelResponse{Model: "org/model", Revision: "main", Commit: "abc1234", Artifact: "ref:1"}, nil
+	s.mu.Lock()
+	s.lastRegisterReq = proto.Clone(req).(*pb.RegisterModelRequest)
+	s.mu.Unlock()
+	rev := req.GetRevision()
+	if rev == "" {
+		rev = "main"
+	}
+	resp := &pb.RegisterModelResponse{
+		Model:       req.GetModel(),
+		Revision:    rev,
+		Commit:      "abc123456789",
+		WeightBytes: 1_200_000_000,
+	}
+	if !req.GetWeightsOnly() {
+		resp.Artifact = "vxpu-artifacts/" + strings.ToLower(req.GetModel()) + ":abc123456789_img"
+		resp.Compiled = true
+	}
+	return resp, nil
+}
+
+func (s *stubEngineServer) ListModels(context.Context, *pb.ListModelsRequest) (*pb.ListModelsResponse, error) {
+	s.listModelsCalls.Add(1)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.listModelsResp != nil {
+		return proto.Clone(s.listModelsResp).(*pb.ListModelsResponse), nil
+	}
+	return &pb.ListModelsResponse{}, nil
 }
 
 func (s *stubEngineServer) NewSession(context.Context, *pb.NewSessionRequest) (*pb.NewSessionResponse, error) {
@@ -671,6 +706,161 @@ func TestConnectRouter_DirectAndK8sAndCLI(t *testing.T) {
 		}
 		if !stopped.Load() {
 			t.Errorf("port-forward stop callback was not called when command exited")
+		}
+	})
+
+	t.Run("k8s_import_models_and_aliases", func(t *testing.T) {
+		svc := &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "ml", Name: "vxpu-router"},
+			Spec: corev1.ServiceSpec{
+				Selector: map[string]string{"vxpu.gke-labs.dev/router": "vxpu-router"},
+				Ports:    []corev1.ServicePort{{Port: 50051, TargetPort: intstr.FromInt32(50051)}},
+			},
+		}
+		pod := readyPod("ml", "vxpu-router-abc", map[string]string{"vxpu.gke-labs.dev/router": "vxpu-router"})
+		cs := fake.NewClientset(svc, pod)
+
+		getK8sClientForContext = func(string) (*k8sClient, error) {
+			return &k8sClient{clientset: cs, namespace: "ml"}, nil
+		}
+		var forwards atomic.Int32
+		var stops atomic.Int32
+		startPortForward = func(pfCtx context.Context, _ *k8sClient, _, _ string, _ int) (string, func(), error) {
+			if _, ok := pfCtx.Deadline(); !ok {
+				t.Errorf("startPortForward received context without deadline")
+			}
+			forwards.Add(1)
+			return addr, func() { stops.Add(1) }, nil
+		}
+		stub.mu.Lock()
+		stub.listModelsResp = &pb.ListModelsResponse{
+			Models: []*pb.ModelInfo{{
+				Model:            "Qwen/Qwen3-8B-FP8",
+				Revision:         "main",
+				Commit:           "abc1234567890000",
+				WeightsImported:  true,
+				ImportPhase:      "Ready",
+				Compiled:         true,
+				Artifact:         "vxpu-artifacts/qwen/qwen3-8b-fp8:abc123456789_img",
+				WeightBytes:      8_500_000_000,
+				Phase:            pb.InstancePhase_INSTANCE_PHASE_PASSED,
+				ActiveExecutors:  1,
+				ServingExecutors: 1,
+			}},
+		}
+		stub.mu.Unlock()
+		t.Setenv(serverEnvVar, "k8s://ml/vxpu-router")
+
+		// 1. vxpu import (default: weights + compile).
+		var out, errOut bytes.Buffer
+		if err := runImportCommand(t.Context(), "import", []string{"Qwen/Qwen3-8B-FP8"}, &out, &errOut); err != nil {
+			t.Fatalf("vxpu import: %v", err)
+		}
+		if !strings.Contains(out.String(), "imported Qwen/Qwen3-8B-FP8@main") || !strings.Contains(out.String(), "compiled") {
+			t.Errorf("import output = %q", out.String())
+		}
+		if strings.Contains(out.String(), "kubectl get models") {
+			t.Errorf("import output must not contain stale kubectl hint: %q", out.String())
+		}
+		stub.mu.Lock()
+		if stub.lastRegisterReq.GetWeightsOnly() {
+			t.Errorf("default vxpu import set WeightsOnly=true, want false")
+		}
+		stub.mu.Unlock()
+
+		// 2. vxpu import --weights-only over VXPU_SERVER=k8s://.
+		out.Reset()
+		errOut.Reset()
+		if err := runImportCommand(t.Context(), "import", []string{"--weights-only", "org/model@v2"}, &out, &errOut); err != nil {
+			t.Fatalf("vxpu import --weights-only: %v", err)
+		}
+		if !strings.Contains(out.String(), "weights only") || !strings.Contains(out.String(), "org/model@v2") {
+			t.Errorf("import --weights-only output = %q", out.String())
+		}
+		stub.mu.Lock()
+		if !stub.lastRegisterReq.GetWeightsOnly() || stub.lastRegisterReq.GetRevision() != "v2" {
+			t.Errorf("lastRegisterReq = %+v, want WeightsOnly=true Revision=v2", stub.lastRegisterReq)
+		}
+		stub.mu.Unlock()
+
+		// 3. vxpu models (table + --json) over VXPU_SERVER=k8s://.
+		out.Reset()
+		errOut.Reset()
+		if err := runModelsCommand(t.Context(), nil, &out, &errOut); err != nil {
+			t.Fatalf("vxpu models: %v", err)
+		}
+		if !strings.Contains(out.String(), "Qwen/Qwen3-8B-FP8") || !strings.Contains(out.String(), "serving") {
+			t.Errorf("models table output = %q", out.String())
+		}
+
+		out.Reset()
+		errOut.Reset()
+		if err := runModelsCommand(t.Context(), []string{"--json"}, &out, &errOut); err != nil {
+			t.Fatalf("vxpu models --json: %v", err)
+		}
+		var listResp pb.ListModelsResponse
+		if err := protojson.Unmarshal(out.Bytes(), &listResp); err != nil {
+			t.Fatalf("unmarshal models --json: %v\n%s", err, out.String())
+		}
+		if len(listResp.GetModels()) != 1 || listResp.Models[0].GetModel() != "Qwen/Qwen3-8B-FP8" {
+			t.Errorf("models --json decoded = %+v", &listResp)
+		}
+
+		// 4. vxpu register alias keeps compatible output, emits deprecation notice, and works over VXPU_SERVER=k8s://.
+		out.Reset()
+		errOut.Reset()
+		if err := runImportCommand(t.Context(), "register", []string{"--plan", "VXPU_FUSED_EXPERTS=0", "org/model"}, &out, &errOut); err != nil {
+			t.Fatalf("vxpu register: %v", err)
+		}
+		if !strings.Contains(errOut.String(), "deprecated") || !strings.Contains(errOut.String(), "vxpu import") {
+			t.Errorf("register stderr = %q, want deprecation note", errOut.String())
+		}
+		if !strings.Contains(out.String(), "registered org/model@main") || !strings.Contains(out.String(), "plan: map[VXPU_FUSED_EXPERTS:0]") {
+			t.Errorf("register output = %q", out.String())
+		}
+
+		// 5. vxpu mirror alias routes through VXPU_SERVER with WeightsOnly=true and prints deprecation warning.
+		out.Reset()
+		errOut.Reset()
+		if err := runMirrorCommand(t.Context(), []string{"org/model"}, &out, &errOut); err != nil {
+			t.Fatalf("vxpu mirror: %v", err)
+		}
+		if !strings.Contains(errOut.String(), "deprecated") || !strings.Contains(errOut.String(), "vxpu import --weights-only") {
+			t.Errorf("mirror stderr = %q, want deprecation note", errOut.String())
+		}
+		if strings.Contains(out.String(), "kubectl get models") {
+			t.Errorf("mirror output must not contain stale kubectl hint: %q", out.String())
+		}
+		stub.mu.Lock()
+		if !stub.lastRegisterReq.GetWeightsOnly() {
+			t.Errorf("vxpu mirror should set WeightsOnly=true")
+		}
+		stub.mu.Unlock()
+
+		if forwards.Load() != 6 || stops.Load() != 6 {
+			t.Errorf("port-forward lifecycle = (starts:%d stops:%d), want (6, 6)", forwards.Load(), stops.Load())
+		}
+
+		// 6. Legacy vxpu mirror --namespace/--service honors --timeout on port-forward setup.
+		origMSFwd := startModelstorePortForward
+		t.Cleanup(func() { startModelstorePortForward = origMSFwd })
+		var legacyHadDeadline bool
+		startModelstorePortForward = func(pfCtx context.Context, ns, svcName string, port int) (string, func(), error) {
+			_, legacyHadDeadline = pfCtx.Deadline()
+			if ns != "custom-ns" || svcName != "modelstore" || port != 80 {
+				t.Errorf("legacy port-forward target = (%q, %q, %d), want (custom-ns, modelstore, 80)", ns, svcName, port)
+			}
+			<-pfCtx.Done()
+			return "", nil, pfCtx.Err()
+		}
+		out.Reset()
+		errOut.Reset()
+		err := runMirrorCommand(t.Context(), []string{"--namespace", "custom-ns", "--timeout", "20ms", "org/model"}, &out, &errOut)
+		if err == nil || !strings.Contains(err.Error(), "deadline exceeded") {
+			t.Errorf("legacy mirror with expired timeout = %v, want deadline exceeded", err)
+		}
+		if !legacyHadDeadline {
+			t.Errorf("legacy mirror port-forward context did not carry --timeout deadline")
 		}
 	})
 }

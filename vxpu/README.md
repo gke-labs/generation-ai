@@ -276,7 +276,8 @@ the weights, compiles the model for its executors, and serves it to any
 gRPC client (Go here; the `vxpu` CLI is one).
 
 ```sh
-vxpu register deepseek-ai/DeepSeek-V4.1-Flash           # import + compile, once per commit and executor image
+vxpu import deepseek-ai/DeepSeek-V4.1-Flash           # import weights + compile, once per commit and executor image
+vxpu models                                           # list imported, compiled, and serving models
 vxpu ask --model deepseek-ai/DeepSeek-V4.1-Flash "Is the sky blue?"
 ```
 
@@ -322,7 +323,7 @@ let it copy weights from the bucket itself (the executor's
 `VXPU_BLOB_BUCKET`, its local weight tier), or tell the router where it
 can reach modelstore: `vxpu up --modelstore-external-url
 http://10.128.0.9:8080` (an internal load balancer, say). The executor
-image keys compiled artifacts (`vxpu register`): pin it by digest, since
+image keys compiled artifacts (`vxpu import`): pin it by digest, since
 a rebuilt tag such as `:latest` reuses what the previous build compiled.
 
 Or give it a weights disk (#407). A weights disk holds the checkpoint's
@@ -360,7 +361,8 @@ the executor's. Without a modelstore (kind, the e2e) the router's own
 cache is used as before.
 
 ```sh
-vxpu mirror Qwen/Qwen3-8B-FP8        # import once, ahead of time (optional); streams progress until complete
+vxpu import --weights-only Qwen/Qwen3-8B-FP8  # import weights ahead of time without compiling
+vxpu models                                   # inspect imported, compiled, and serving models
 ```
 
 Reference and vLLM pods load from the same store with one variable,

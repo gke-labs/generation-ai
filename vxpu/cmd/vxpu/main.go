@@ -20,7 +20,9 @@
 // gRPC. Weights never pass through this machine; the executor
 // rehydrates them from the manifest's content-addressed references.
 //
-//	vxpu ask --artifact ./gemma-e4b "Is the sky blue?"
+//	vxpu import Qwen/Qwen3-8B-FP8
+//	vxpu models
+//	vxpu ask --model Qwen/Qwen3-8B-FP8 "Is the sky blue?"
 //	vxpu up      # just the router, for notebooks/clients to connect to
 //	vxpu down
 package main
@@ -61,11 +63,15 @@ func main() {
 	log := klog.FromContext(ctx)
 	if len(os.Args) < 2 {
 		fmt.Fprintln(os.Stderr,
-			"usage: vxpu ask [flags] PROMPT | vxpu register [flags] REPO[@REVISION] | vxpu stats [flags] REPO | vxpu up [flags] | vxpu down [flags] | vxpu mirror REPO[@REVISION] | vxpu machines [NAME] | vxpu explain [flags] REPO | vxpu disk build|attach|detach [flags] | vxpu plan emit|step|show|packages|segments|tree [flags] | vxpu race [flags] | vxpu trace summarize [flags] FILE | vxpu bench [flags]")
+			"usage: vxpu import [flags] REPO[@REVISION] | vxpu models [flags] | vxpu ask [flags] PROMPT | vxpu stats [flags] REPO | vxpu explain [flags] REPO | vxpu up [flags] | vxpu down [flags] | vxpu machines [NAME] | vxpu disk build|attach|detach [flags] | vxpu plan emit|step|show|packages|segments|tree [flags] | vxpu race [flags] | vxpu trace summarize [flags] FILE | vxpu bench [flags]")
 		os.Exit(2)
 	}
 	var err error
 	switch os.Args[1] {
+	case "import":
+		err = cmdImport(ctx, os.Args[2:])
+	case "models":
+		err = cmdModels(ctx, os.Args[2:])
 	case "ask":
 		err = cmdAsk(ctx, os.Args[2:])
 	case "register":
@@ -147,7 +153,7 @@ func cmdAsk(ctx context.Context, args []string) error {
 	modelstore := flags.String("modelstore", os.Getenv("VXPU_MODELSTORE_URL"), "modelstore URL for weights")
 	externalExecutors := flags.String("external-executor", os.Getenv("VXPU_EXTERNAL_EXECUTORS"), "comma-separated executor addresses outside Kubernetes")
 	routerAddr := flags.String("router", "", routerFlagUsage)
-	model := flags.String("model", "", "a registered model (REPO[@REVISION], see `vxpu register`) instead of --artifact")
+	model := flags.String("model", "", "an imported model (REPO[@REVISION], see `vxpu import` and `vxpu models`) instead of --artifact")
 	planPath := flags.String("plan", "", "physical execution plan file emitted by `vxpu plan emit`")
 	draftArtifact := flags.String("draft-artifact", "", "separate draft-model artifact directory for speculative decoding")
 	runRecordPath := flags.String("run-record", "", "measured run record (PlanFile) providing draft acceptance counts for planner-chosen speculative depth")
@@ -680,25 +686,62 @@ func checkShippable(manifestJSON []byte) error {
 	return nil
 }
 
-// cmdMirror asks modelstore to import a Hugging Face repository so modelstore
-// pulls the weights from the Hub once for executors, reference runs, and vLLM
-// pods to share. It polls modelstore and streams import progress until the
-// import finishes or fails.
+// cmdMirror is a deprecated alias for `vxpu import --weights-only`. By default
+// it imports weights through vxpu-router over --router or $VXPU_SERVER. When
+// --namespace or --service is explicitly supplied, it falls back to direct
+// port-forwarding to that modelstore Service.
 func cmdMirror(ctx context.Context, args []string) error {
+	return runMirrorCommand(ctx, args, os.Stdout, os.Stderr)
+}
+
+var startModelstorePortForward = portForwardService
+
+func runMirrorCommand(ctx context.Context, args []string, out, errOut io.Writer) error {
+	if _, err := fmt.Fprintln(errOut, `warning: "vxpu mirror" is deprecated; use "vxpu import --weights-only" instead`); err != nil {
+		return err
+	}
 	flags := flag.NewFlagSet("mirror", flag.ContinueOnError)
-	namespace := flags.String("namespace", "modelstore", "namespace of the modelstore Service")
-	service := flags.String("service", "modelstore", "name of the modelstore Service")
+	flags.SetOutput(errOut)
+	pod := flags.String("pod", defaultRouterName, "router pod name")
+	routerAddr := flags.String("router", "", routerFlagUsage)
+	timeout := flags.Duration("timeout", 2*time.Hour, "how long to wait for the weight import")
+	namespace := flags.String("namespace", "modelstore", "legacy: namespace of the modelstore Service (bypasses vxpu-router)")
+	service := flags.String("service", "modelstore", "legacy: name of the modelstore Service (bypasses vxpu-router)")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
 	if flags.NArg() != 1 {
 		return errors.New("usage: vxpu mirror [flags] REPO[@REVISION]")
 	}
-	repo, revision, _ := strings.Cut(flags.Arg(0), "@")
+	var routerSet, podSet, legacySet bool
+	flags.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "router":
+			routerSet = true
+		case "pod":
+			podSet = true
+		case "namespace", "service":
+			legacySet = true
+		}
+	})
+	if legacySet && (routerSet || podSet) {
+		return errors.New("--router and --pod cannot be combined with --namespace or --service")
+	}
+	ctx, cancel := context.WithTimeout(ctx, *timeout)
+	defer cancel()
+	if !legacySet {
+		client, done, err := connectRouter(ctx, *routerAddr, *pod, envRouterSettings())
+		if err != nil {
+			return err
+		}
+		defer done()
+		return runImportModel(ctx, client, "import", flags.Arg(0), true, nil, nil, out)
+	}
+	repo, revision := splitRevision(flags.Arg(0))
 	if revision == "" {
 		revision = "main"
 	}
-	addr, stop, err := portForwardService(ctx, *namespace, *service, 80)
+	addr, stop, err := startModelstorePortForward(ctx, *namespace, *service, 80)
 	if err != nil {
 		return fmt.Errorf("port-forward to modelstore: %w", err)
 	}
@@ -708,7 +751,9 @@ func cmdMirror(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("importing %s@%s into modelstore repository %s (streaming progress until complete)\n", repo, revision, name)
+	if _, err := fmt.Fprintf(out, "importing %s@%s weights into modelstore...\n", repo, revision); err != nil {
+		return err
+	}
 	last := weightstore.ModelStatus{}
 	for {
 		st, err := store.GetModelStatus(ctx, name)
@@ -716,13 +761,15 @@ func cmdMirror(ctx context.Context, args []string) error {
 			return err
 		}
 		if st != last {
-			fmt.Printf("  %s: %d/%d files, %.1f GB\n", st.Phase, st.FilesImported, st.FilesTotal, float64(st.BytesImported)/1e9)
+			if _, err := fmt.Fprintf(out, "  %s: %d/%d files, %s\n", st.Phase, st.FilesImported, st.FilesTotal, formatWeightSize(st.BytesImported)); err != nil {
+				return err
+			}
 			last = st
 		}
 		switch st.Phase {
 		case "Ready":
-			fmt.Printf("%s@%s is in the weight store\n", repo, revision)
-			return nil
+			_, err := fmt.Fprintf(out, "imported %s@%s: weights only, %s in modelstore\n", repo, revision, formatWeightSize(st.BytesImported))
+			return err
 		case "Failed":
 			return fmt.Errorf("import failed: %s", st.Message)
 		}
