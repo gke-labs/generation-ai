@@ -67,9 +67,12 @@ func shouldWriteJSON(outPath string, asJSON bool) (bool, error) {
 
 func cmdPlan(ctx context.Context, args []string) error {
 	if len(args) < 1 {
-		return fmt.Errorf("usage: vxpu plan [emit|step|show|packages|segments|tree|graph|verify] [flags]")
+		return fmt.Errorf("usage: vxpu toolbox plan [emit|step|show|packages|segments|tree|graph|verify] [flags]")
 	}
 	switch args[0] {
+	case "-h", "--help", "help":
+		_, err := fmt.Fprintln(os.Stderr, "usage: vxpu toolbox plan [emit|step|show|packages|segments|tree|graph|verify] [flags]")
+		return err
 	case "emit":
 		return cmdPlanEmit(ctx, args[1:])
 	case "step":

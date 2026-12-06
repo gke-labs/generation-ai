@@ -179,7 +179,7 @@ doesn't understand: `VXPU_KERNELS`, `VXPU_FUSED_EXPERTS`,
 `VXPU_GPU_EXPERTS_REQUEST_WEIGHT`, `VXPU_EXPERT_MAILBOXES`, `VXPU_DATAFLOW`,
 `VXPU_STEP_GRAPH`; and `VXPU_EXTERNAL_DIR`,
 `VXPU_AOTI_CACHE_DIR`, `VXPU_GPU_EXPERTS` and `VXPU_REMOTE_NODES`, taken as
-given. `vxpu machines [NAME]` shows the machine database (`pkg/machines`).
+given. `vxpu toolbox machines [NAME]` shows the machine database (`pkg/machines`).
 
 To see how a model would run on machines you could get, without running
 it, rank the planner's candidate layouts by the cost model (#409):
@@ -331,10 +331,10 @@ files, and the VM attaches it instead of copying the files:
 
 ```sh
 # Once per checkpoint, a factory VM copies the files onto a disk, and we snapshot it.
-vxpu disk build --project P --zone Z --image ds-flash --bucket gs://BUCKET --manifest ARTIFACT/manifest.json
+vxpu toolbox disk build --project P --zone Z --image ds-flash --bucket gs://BUCKET --manifest ARTIFACT/manifest.json
 # For each executor VM, make a disk from the snapshot in its zone, attach it read-only,
 # and have the VM's agent mount it.
-vxpu disk attach --project P --zone Z --vm VM --image ds-flash --disk ds-flash-z --agent VM_IP:50052
+vxpu toolbox disk attach --project P --zone Z --vm VM --image ds-flash --disk ds-flash-z --agent VM_IP:50052
 ```
 
 `attach` prints the blob directory to give the executor as

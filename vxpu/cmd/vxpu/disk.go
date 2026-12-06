@@ -33,9 +33,12 @@ import (
 //	vxpu disk detach --project P --zone Z --vm VM --disk DISK --agent HOST:PORT [--tls-dir DIR]
 func cmdDisk(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: vxpu disk build|attach|detach [flags]")
+		return fmt.Errorf("usage: vxpu toolbox disk build|attach|detach [flags]")
 	}
 	switch args[0] {
+	case "-h", "--help", "help":
+		_, err := fmt.Fprintln(os.Stderr, "usage: vxpu toolbox disk build|attach|detach [flags]")
+		return err
 	case "build":
 		return cmdDiskBuild(ctx, args[1:])
 	case "attach":

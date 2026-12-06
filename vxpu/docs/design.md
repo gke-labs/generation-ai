@@ -695,6 +695,16 @@ for `vxpu import`, and `vxpu mirror` remains as a deprecated alias for
 `vxpu import --weights-only`. Clients then serve imported models by name with
 `vxpu ask --model REPO[@REVISION]`.
 
+The `vxpu` CLI separates the everyday user workflow from internal tooling.
+Top-level help (`vxpu` and `vxpu --help`) lists only the core user commands
+(`import`, `models`, `ask`, `explain`, `stats`, `up`, and `down`) plus
+`toolbox`. Advanced, experimental, and developer plumbing commands (`plan`,
+`disk`, `race`, `trace`, `bench`, `machines`, and `mirror`) live under
+`vxpu toolbox`, which provides its own help output (`vxpu toolbox --help`).
+The CLI still accepts legacy top-level invocations of toolbox commands as
+hidden aliases so existing scripts and CI suites keep working without
+modification.
+
 **Model adapters keep architecture knowledge at the export boundary.**
 When a checkpoint format cannot export cleanly through upstream `transformers`
 on the `meta` device, a model adapter isolates all checkpoint, module, and
