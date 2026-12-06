@@ -446,10 +446,23 @@ class RemoteSession:
                     "set VXPU_SERVER, or run `vxpu up`"
                 ) from e
         self.router_address = address
-        self._channel = grpc.insecure_channel(address, options=_GRPC_OPTIONS)
-        self._stub = worker_pb2_grpc.TensorWorkerStub(self._channel)
         self._pending_frees: collections.deque[int] = collections.deque()
         self._closed, self._stack = False, contextlib.ExitStack()
+        channel: grpc.Channel | None = None
+        try:
+            channel = grpc.insecure_channel(address, options=_GRPC_OPTIONS)
+            self._channel = channel
+            self._stub = worker_pb2_grpc.TensorWorkerStub(channel)
+        except BaseException:
+            try:
+                if channel is not None:
+                    channel.close()
+            finally:
+                if self._forward is not None:
+                    forward = self._forward
+                    self._forward = None
+                    forward.stop()
+            raise
         try:
             resp = self._stub.CreateSession(worker_pb2.CreateSessionRequest(device=device), timeout=timeout)
             self.session_id, self.remote_device = resp.session_id, resp.device
@@ -548,9 +561,13 @@ class RemoteSession:
         except grpc.RpcError:
             pass
         finally:
-            self._channel.close()
-            if self._forward is not None:
-                self._forward.stop()
+            try:
+                self._channel.close()
+            finally:
+                if self._forward is not None:
+                    forward = self._forward
+                    self._forward = None
+                    forward.stop()
 
     def __enter__(self) -> RemoteSession:
         return self

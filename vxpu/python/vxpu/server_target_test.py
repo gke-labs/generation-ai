@@ -18,17 +18,18 @@
 
 from __future__ import annotations
 
+import gc
 import importlib.util
 import io
 import json
 import os
 import subprocess
+import sys
 import tempfile
 from typing import TYPE_CHECKING, Any
 import unittest
 from unittest import mock
 
-from vxpu import server_target
 from vxpu.server_target import (
     DEFAULT_ROUTER_NAME,
     DEFAULT_ROUTER_PORT,
@@ -39,16 +40,20 @@ from vxpu.server_target import (
 )
 
 if TYPE_CHECKING:
-    from vxpu import client, modeling
+    import grpc
+    from vxpu import client, modeling, remote
 
 _has_grpc = importlib.util.find_spec("grpc") is not None
 if _has_grpc:
+    import grpc
     from vxpu import client
 
+_has_remote = _has_grpc and importlib.util.find_spec("torch") is not None
+if _has_remote:
+    from vxpu import remote
+
 _has_modeling = (
-    _has_grpc
-    and importlib.util.find_spec("torch") is not None
-    and importlib.util.find_spec("transformers") is not None
+    _has_remote and importlib.util.find_spec("transformers") is not None
 )
 if _has_modeling:
     from vxpu import modeling
@@ -428,37 +433,229 @@ class TestStartK8sPortForward(unittest.TestCase):
 @unittest.skipUnless(_has_grpc, "requires grpc")
 class TestPortForwardAndClientDispatch(unittest.TestCase):
     def test_port_forward_passes_context_namespace_and_port(self) -> None:
+        for ctx_name in ("prod-ctx", "--kubeconfig=/tmp/evil"):
+            with self.subTest(context=ctx_name):
+                fake_proc = mock.MagicMock()
+                fake_stdout = io.StringIO(
+                    "Forwarding from 127.0.0.1:42123 -> 50052" + os.linesep
+                )
+                fake_proc.stdout = fake_stdout
+                fake_proc.poll.return_value = None
+
+                with mock.patch(
+                    "subprocess.Popen", return_value=fake_proc
+                ) as popen:
+                    with client.PortForward(
+                        "svc/my-router",
+                        remote_port=50052,
+                        namespace="ml-prod",
+                        context=ctx_name,
+                    ) as pf:
+                        self.assertEqual(pf.address, "127.0.0.1:42123")
+                    self.assertIsNone(pf.process)
+                    self.assertTrue(fake_stdout.closed)
+                    # Finalizer was disarmed by stop(); GC must not kill/wait again.
+                    del pf
+                    gc.collect()
+                    popen.assert_called_once_with(
+                        [
+                            "kubectl",
+                            "port-forward",
+                            "svc/my-router",
+                            ":50052",
+                            "-n",
+                            "ml-prod",
+                            f"--context={ctx_name}",
+                        ],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                    )
+                    fake_proc.kill.assert_called_once()
+                    fake_proc.wait.assert_called_once()
+
+    def test_port_forward_start_oserror_reports_launch_failure(self) -> None:
+        with mock.patch(
+            "subprocess.Popen", side_effect=FileNotFoundError("kubectl missing")
+        ):
+            pf = client.PortForward("svc/my-router")
+            with self.assertRaises(RuntimeError) as ctx:
+                pf.start()
+        self.assertIn("failed to launch kubectl", str(ctx.exception))
+        self.assertIn("kubectl missing", str(ctx.exception))
+        self.assertIsNone(pf.process)
+
+    def test_port_forward_start_error_output_and_stdout_closed_when_exited(
+        self,
+    ) -> None:
+        for raw_output, expected_substr in (
+            (
+                'Error from server (NotFound): services "my-router" not found'
+                + os.linesep,
+                'services "my-router" not found',
+            ),
+            ("", "port-forward to svc/my-router did not start"),
+        ):
+            with self.subTest(raw_output=raw_output):
+                fake_proc = mock.MagicMock()
+                fake_stdout = io.StringIO(raw_output)
+                fake_proc.stdout = fake_stdout
+                fake_proc.poll.return_value = 1
+
+                with mock.patch("subprocess.Popen", return_value=fake_proc):
+                    pf = client.PortForward("svc/my-router")
+                    with self.assertRaises(RuntimeError) as ctx:
+                        pf.start()
+                self.assertIn(expected_substr, str(ctx.exception))
+                self.assertIsNone(pf.process)
+                self.assertTrue(fake_stdout.closed)
+                fake_proc.kill.assert_not_called()
+                fake_proc.wait.assert_called_once()
+
+    def test_port_forward_start_interruption_cleans_up_process_and_pipe(
+        self,
+    ) -> None:
+        class _InterruptingStdout:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def __iter__(self) -> _InterruptingStdout:
+                return self
+
+            def __next__(self) -> str:
+                raise KeyboardInterrupt("interrupted")
+
+            def close(self) -> None:
+                self.closed = True
+
         fake_proc = mock.MagicMock()
-        fake_proc.stdout = io.StringIO(
-            "Forwarding from 127.0.0.1:42123 -> 50052" + os.linesep
-        )
+        fake_stdout = _InterruptingStdout()
+        fake_proc.stdout = fake_stdout
         fake_proc.poll.return_value = None
 
-        with mock.patch("subprocess.Popen", return_value=fake_proc) as popen:
-            with client.PortForward(
-                "svc/my-router",
-                remote_port=50052,
-                namespace="ml-prod",
-                context="prod-ctx",
-            ) as pf:
-                self.assertEqual(pf.address, "127.0.0.1:42123")
-            popen.assert_called_once_with(
-                [
-                    "kubectl",
-                    "port-forward",
-                    "svc/my-router",
-                    ":50052",
-                    "-n",
-                    "ml-prod",
-                    "--context",
-                    "prod-ctx",
-                ],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-            )
-            fake_proc.kill.assert_called_once()
-            fake_proc.wait.assert_called_once()
+        with mock.patch("subprocess.Popen", return_value=fake_proc):
+            pf = client.PortForward("svc/my-router")
+            with self.assertRaises(KeyboardInterrupt):
+                pf.start()
+
+        self.assertIsNone(pf.process)
+        self.assertTrue(fake_stdout.closed)
+        fake_proc.kill.assert_called_once()
+        fake_proc.wait.assert_called_once()
+
+    def test_port_forward_drains_stdout_and_disarms_finalizer_on_stop(
+        self,
+    ) -> None:
+        real_popen = subprocess.Popen
+        script = (
+            "import sys; "
+            "print('Forwarding from 127.0.0.1:42125 -> 50051', flush=True); "
+            "sys.stdout.write('x' * 200000); "
+            "sys.stdout.flush()"
+        )
+
+        def spawn_writer(*args: Any, **kwargs: Any) -> subprocess.Popen[str]:
+            del args
+            return real_popen([sys.executable, "-c", script], **kwargs)
+
+        with mock.patch("subprocess.Popen", side_effect=spawn_writer):
+            pf = client.PortForward("svc/my-router")
+            addr = pf.start()
+            proc = pf.process
+            assert proc is not None
+            stdout = proc.stdout
+            assert stdout is not None
+            try:
+                self.assertEqual(addr, "127.0.0.1:42125")
+                # Child writes >64KB pipe buffer and must exit without blocking.
+                self.assertEqual(proc.wait(timeout=5), 0)
+            finally:
+                pf.stop()
+            self.assertIsNone(pf.process)
+            self.assertTrue(stdout.closed)
+            # Finalizer was disarmed by stop(); GC must not fail or re-run it.
+            del pf
+            gc.collect()
+
+    def test_port_forward_gc_finalizer_kills_process_and_closes_stdout(
+        self,
+    ) -> None:
+        real_popen = subprocess.Popen
+        script = (
+            "import time; "
+            "print('Forwarding from 127.0.0.1:42126 -> 50051', flush=True); "
+            "time.sleep(60)"
+        )
+
+        def spawn_sleeper(*args: Any, **kwargs: Any) -> subprocess.Popen[str]:
+            del args
+            return real_popen([sys.executable, "-c", script], **kwargs)
+
+        proc: subprocess.Popen[str] | None = None
+        try:
+            with mock.patch("subprocess.Popen", side_effect=spawn_sleeper):
+                pf: client.PortForward | None = client.PortForward(
+                    "svc/my-router"
+                )
+                addr = pf.start()
+                self.assertEqual(addr, "127.0.0.1:42126")
+                proc = pf.process
+                assert proc is not None
+                stdout = proc.stdout
+                assert stdout is not None
+                self.assertIsNone(proc.poll())
+                # Drop the PortForward without calling stop().
+                pf = None
+                gc.collect()
+
+            self.assertNotEqual(proc.wait(timeout=5), 0)
+            self.assertTrue(stdout.closed)
+        finally:
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+    def test_client_stops_port_forward_on_channel_error_and_close_error(
+        self,
+    ) -> None:
+        # If grpc.insecure_channel raises, Client.__init__ must stop PortForward.
+        fake_pf = mock.MagicMock(spec=client.PortForward)
+        fake_pf.start.return_value = "127.0.0.1:43002"
+        with (
+            mock.patch.dict(
+                os.environ,
+                {"VXPU_SERVER": "k8s://svc/my-router", "VXPU_ROUTER": ""},
+            ),
+            mock.patch.object(client, "PortForward", return_value=fake_pf),
+            mock.patch.object(
+                grpc, "insecure_channel", side_effect=RuntimeError("chan boom")
+            ),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "chan boom"):
+                client.Client()
+        fake_pf.stop.assert_called_once()
+
+        # If channel.close() raises, Client.close() still stops PortForward.
+        fake_pf2 = mock.MagicMock(spec=client.PortForward)
+        fake_pf2.start.return_value = "127.0.0.1:43003"
+        fake_chan = mock.MagicMock()
+        fake_chan.close.side_effect = RuntimeError("close boom")
+        with (
+            mock.patch.dict(
+                os.environ,
+                {"VXPU_SERVER": "k8s://svc/my-router", "VXPU_ROUTER": ""},
+            ),
+            mock.patch.object(client, "PortForward", return_value=fake_pf2),
+            mock.patch.object(grpc, "insecure_channel", return_value=fake_chan),
+        ):
+            c = client.Client()
+            with self.assertRaisesRegex(RuntimeError, "close boom"):
+                c.close()
+        fake_pf2.stop.assert_called_once()
+        # A subsequent close should not stop the already-cleared forward again.
+        fake_chan.close.side_effect = None
+        c.close()
+        fake_pf2.stop.assert_called_once()
 
     def test_client_direct_vxpu_server_skips_port_forward(self) -> None:
         for env_val, want_addr in (
@@ -666,8 +863,134 @@ class TestModelingConnectionDispatch(unittest.TestCase):
                 finally:
                     model.close()
 
-            # Ensure server_target module is referenced directly for strict checks.
-            self.assertEqual(server_target.SERVER_ENV_VAR, "VXPU_SERVER")
+    def test_modeling_stops_port_forward_when_client_close_raises(self) -> None:
+        from transformers import GenerationConfig
+
+        fake_session = mock.MagicMock()
+        fake_session.session_id = "sess-1"
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            self._make_fake_artifact(tmpdir)
+
+            # On from_pretrained failure, forward.stop() runs even if client.close() raises.
+            fake_pf = mock.MagicMock(spec=client.PortForward)
+            fake_pf.start.return_value = "127.0.0.1:44002"
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {"VXPU_SERVER": "k8s://svc/my-router", "VXPU_ROUTER": ""},
+                ),
+                mock.patch.object(
+                    GenerationConfig,
+                    "from_pretrained",
+                    return_value=GenerationConfig(),
+                ),
+                mock.patch.object(client, "PortForward", return_value=fake_pf),
+                mock.patch.object(
+                    client.Client,
+                    "load_artifact",
+                    side_effect=RuntimeError("load boom"),
+                ),
+                mock.patch.object(
+                    client.Client,
+                    "close",
+                    side_effect=RuntimeError("close boom"),
+                ),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "close boom"):
+                    modeling.AutoModelForCausalLM.from_pretrained(
+                        "org/model", artifact_dir=tmpdir
+                    )
+            fake_pf.stop.assert_called_once()
+
+            # On model.close(), forward.stop() runs and clears _forward even if client.close() raises.
+            fake_pf2 = mock.MagicMock(spec=client.PortForward)
+            fake_pf2.start.return_value = "127.0.0.1:44003"
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {"VXPU_SERVER": "k8s://svc/my-router", "VXPU_ROUTER": ""},
+                ),
+                mock.patch.object(
+                    GenerationConfig,
+                    "from_pretrained",
+                    return_value=GenerationConfig(),
+                ),
+                mock.patch.object(client, "PortForward", return_value=fake_pf2),
+                mock.patch.object(
+                    client.Client, "load_artifact", return_value=fake_session
+                ),
+            ):
+                model = modeling.AutoModelForCausalLM.from_pretrained(
+                    "org/model", artifact_dir=tmpdir
+                )
+            with mock.patch.object(
+                model.client, "close", side_effect=RuntimeError("close boom")
+            ):
+                with self.assertRaisesRegex(RuntimeError, "close boom"):
+                    model.close()
+            fake_pf2.stop.assert_called_once()
+            # Calling close() again should not invoke stop() a second time.
+            model.close()
+            fake_pf2.stop.assert_called_once()
+
+
+@unittest.skipUnless(_has_remote, "requires torch and grpc")
+class TestRemoteSessionLifecycle(unittest.TestCase):
+    def test_remote_session_stops_port_forward_on_channel_error(self) -> None:
+        fake_pf = mock.MagicMock(spec=client.PortForward)
+        fake_pf.start.return_value = "127.0.0.1:45001"
+        with (
+            mock.patch.dict(
+                os.environ,
+                {"VXPU_SERVER": "k8s://svc/my-router", "VXPU_ROUTER": ""},
+            ),
+            mock.patch.object(client, "PortForward", return_value=fake_pf),
+            mock.patch.object(
+                grpc, "insecure_channel", side_effect=RuntimeError("chan boom")
+            ),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "chan boom"):
+                remote.RemoteSession(
+                    router="",
+                    device="cpu",
+                    target="pod/vxpu-router",
+                    namespace="",
+                    timeout=30.0,
+                )
+        fake_pf.stop.assert_called_once()
+
+    def test_remote_session_close_stops_port_forward_on_channel_close_error(
+        self,
+    ) -> None:
+        fake_pf = mock.MagicMock(spec=client.PortForward)
+        fake_pf.start.return_value = "127.0.0.1:45002"
+        fake_chan = mock.MagicMock()
+        fake_chan.close.side_effect = RuntimeError("close boom")
+        fake_stub = mock.MagicMock()
+        fake_stub.CreateSession.side_effect = RuntimeError("create boom")
+        with (
+            mock.patch.dict(
+                os.environ,
+                {"VXPU_SERVER": "k8s://svc/my-router", "VXPU_ROUTER": ""},
+            ),
+            mock.patch.object(client, "PortForward", return_value=fake_pf),
+            mock.patch.object(grpc, "insecure_channel", return_value=fake_chan),
+            mock.patch.object(
+                remote.worker_pb2_grpc,
+                "TensorWorkerStub",
+                return_value=fake_stub,
+            ),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "close boom"):
+                remote.RemoteSession(
+                    router="",
+                    device="cpu",
+                    target="pod/vxpu-router",
+                    namespace="",
+                    timeout=30.0,
+                )
+        fake_pf.stop.assert_called_once()
 
 
 if __name__ == "__main__":

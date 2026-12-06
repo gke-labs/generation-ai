@@ -29,8 +29,10 @@ import json
 import os
 import re
 import subprocess
+import threading
 import time
-from typing import Any
+from typing import Any, IO
+import weakref
 
 import grpc
 
@@ -270,34 +272,52 @@ class Client:
             ("grpc.keepalive_timeout_ms", 20000),
             ("grpc.keepalive_permit_without_calls", 1),
         ]
+        channel: grpc.Channel | None = None
+        internal_channel: grpc.Channel | None = None
         try:
-            self.channel = grpc.insecure_channel(
+            channel = grpc.insecure_channel(
                 resolved_address, options=channel_options
             )
-            self.stub = vxpu_pb2_grpc.EngineStub(self.channel)
+            self.channel = channel
+            self.stub = vxpu_pb2_grpc.EngineStub(channel)
             if self.internal_address:
-                self.internal_channel = grpc.insecure_channel(
+                internal_channel = grpc.insecure_channel(
                     self.internal_address, options=channel_options
                 )
+                self.internal_channel = internal_channel
                 self.internal_stub = vxpu_pb2_grpc.ExecutorStub(
-                    self.internal_channel
+                    internal_channel
                 )
             else:
                 self.internal_channel = None
                 self.internal_stub = None
         except BaseException:
-            if self._forward is not None:
-                self._forward.stop()
-                self._forward = None
+            try:
+                if internal_channel is not None:
+                    internal_channel.close()
+            finally:
+                try:
+                    if channel is not None:
+                        channel.close()
+                finally:
+                    if self._forward is not None:
+                        forward = self._forward
+                        self._forward = None
+                        forward.stop()
             raise
 
     def close(self) -> None:
-        self.channel.close()
-        if self.internal_channel is not None:
-            self.internal_channel.close()
-        if self._forward is not None:
-            self._forward.stop()
-            self._forward = None
+        try:
+            try:
+                self.channel.close()
+            finally:
+                if self.internal_channel is not None:
+                    self.internal_channel.close()
+        finally:
+            if self._forward is not None:
+                forward = self._forward
+                self._forward = None
+                forward.stop()
 
     def __enter__(self) -> "Client":
         return self
@@ -385,6 +405,45 @@ class Client:
         return list(resp.pieces), set(resp.special_token_ids)
 
 
+def _drain_stdout(stream: IO[str]) -> None:
+    """Drains a child process pipe until EOF so kubectl never blocks on a full pipe."""
+    try:
+        for _ in stream:
+            pass
+    except (OSError, ValueError):
+        pass
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
+
+
+def _terminate_process(
+    proc: subprocess.Popen[str],
+    drain_threads: list[threading.Thread] | None = None,
+) -> None:
+    """Kills and reaps a port-forward child process and closes its stdout pipe."""
+    try:
+        if proc.poll() is None:
+            proc.kill()
+    except OSError:
+        pass
+    try:
+        proc.wait()
+    except OSError:
+        pass
+    if drain_threads:
+        drain_threads[0].join(timeout=1.0)
+        if not drain_threads[0].is_alive():
+            return
+    if proc.stdout is not None:
+        try:
+            proc.stdout.close()
+        except (OSError, ValueError):
+            pass
+
+
 class PortForward:
     """``kubectl port-forward`` to the router, as a context manager.
 
@@ -405,36 +464,57 @@ class PortForward:
         self.context: str | None = context
         self.process: subprocess.Popen[str] | None = None
         self.address: str | None = None
+        self._finalizer: Any = None
 
     def start(self) -> str:
+        if self.process is not None:
+            self.stop()
         cmd = ["kubectl", "port-forward", self.target,
                f":{self.remote_port}"]
         if self.namespace:
             cmd += ["-n", self.namespace]
         if self.context:
-            cmd += ["--context", self.context]
+            cmd.append(f"--context={self.context}")
         try:
-            self.process = subprocess.Popen(
+            proc = subprocess.Popen(
                 cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True)
         except OSError as e:
             raise RuntimeError(
                 f"port-forward to {self.target} failed to launch kubectl: {e}"
             ) from e
+        drain_threads: list[threading.Thread] = []
+        self.process = proc
+        self._finalizer = weakref.finalize(
+            self, _terminate_process, proc, drain_threads
+        )
         pattern = re.compile(
             r"Forwarding from (?:127\.0\.0\.1|\[::1\]):(\d+)")
         output_lines: list[str] = []
-        assert self.process.stdout is not None
-        for line in self.process.stdout:
-            stripped = line.strip()
-            if stripped:
-                output_lines.append(stripped)
-            m = pattern.search(line)
-            if m:
-                self.address = f"127.0.0.1:{m.group(1)}"
-                return self.address
-            if self.process.poll() is not None:
-                break
+        try:
+            stdout = proc.stdout
+            assert stdout is not None
+            for line in stdout:
+                stripped = line.strip()
+                if stripped:
+                    output_lines.append(stripped)
+                m = pattern.search(line)
+                if m:
+                    self.address = f"127.0.0.1:{m.group(1)}"
+                    drain = threading.Thread(
+                        target=_drain_stdout,
+                        args=(stdout,),
+                        name="vxpu-port-forward-drain",
+                        daemon=True,
+                    )
+                    drain.start()
+                    drain_threads.append(drain)
+                    return self.address
+                if proc.poll() is not None:
+                    break
+        except BaseException:
+            self.stop()
+            raise
         self.stop()
         detail = "; ".join(output_lines)
         if detail:
@@ -444,9 +524,14 @@ class PortForward:
         raise RuntimeError(f"port-forward to {self.target} did not start")
 
     def stop(self) -> None:
-        if self.process and self.process.poll() is None:
-            self.process.kill()
-            self.process.wait()
+        finalizer = self._finalizer
+        self._finalizer = None
+        proc = self.process
+        self.process = None
+        if finalizer is not None:
+            finalizer()
+        elif proc is not None:
+            _terminate_process(proc)
 
     def __enter__(self) -> "PortForward":
         self.start()

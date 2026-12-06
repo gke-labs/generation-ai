@@ -212,10 +212,12 @@ class VxpuModelForCausalLM:
                 artifact_dir, progress=progress, plan_file=plan_file
             )
         except BaseException:
-            if client is not None:
-                client.close()
-            if forward is not None:
-                forward.stop()
+            try:
+                if client is not None:
+                    client.close()
+            finally:
+                if forward is not None:
+                    forward.stop()
             raise
         return cls(repo_id, client, session, config, generation_config,
                    forward=forward, artifact_dir=artifact_dir)
@@ -353,10 +355,14 @@ class VxpuModelForCausalLM:
             "vxpu exposes generate(), not forward(): the executor runs "
             "the exported prefill/decode graphs and does not return logits")
 
-    def close(self):
-        self.client.close()
-        if self._forward is not None:
-            self._forward.stop()
+    def close(self) -> None:
+        try:
+            self.client.close()
+        finally:
+            if self._forward is not None:
+                forward = self._forward
+                self._forward = None
+                forward.stop()
 
     def __repr__(self):
         return (f"VxpuModelForCausalLM({self.name_or_path!r}, "
