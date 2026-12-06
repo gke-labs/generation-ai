@@ -84,8 +84,8 @@ permissions:
   contents: read
 
 jobs:
-  test-vxpu-gpu:
-    name: test-vxpu-gpu
+  test-vxpu-gpu-shard:
+    name: test-vxpu-gpu (${{ matrix.shard }})
     runs-on: vxpu-gpu-l4
     if: >-
       true &&
@@ -93,7 +93,14 @@ jobs:
        (contains(fromJSON('["codebot-robot", "justinsb"]'), github.event.pull_request.user.login) &&
         (github.event.pull_request.head.repo.full_name == github.repository ||
          github.event.pull_request.head.repo.owner.login == github.event.pull_request.user.login)))
-    timeout-minutes: 60
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard:
+          - python
+          - go-planner
+          - go-router
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7.0.1
@@ -107,12 +114,36 @@ jobs:
           path: .cache
           key: vxpu-gpu-${{ runner.os }}-${{ hashFiles('vxpu/images/executor/Dockerfile', 'vxpu/python/pyproject.toml', 'dev/ci/gpu/test-vxpu-gpu') }}
 
-      - name: Run test-vxpu-gpu
-        run: ./dev/ci/gpu/test-vxpu-gpu
+      - name: Run test-vxpu-gpu shard
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: ./dev/ci/gpu/test-vxpu-gpu --shard "${SHARD}"
 
+      # Only one shard saves the shared dependency cache on main pushes so parallel shards do not race on cache writes.
       - name: Save cached dependencies
-        if: github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && matrix.shard == 'python' && steps.cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # ratchet:actions/cache@v6.1.0
         with:
           path: .cache
           key: vxpu-gpu-${{ runner.os }}-${{ hashFiles('vxpu/images/executor/Dockerfile', 'vxpu/python/pyproject.toml', 'dev/ci/gpu/test-vxpu-gpu') }}
+
+  test-vxpu-gpu:
+    name: test-vxpu-gpu
+    runs-on: ubuntu-latest
+    needs:
+      - test-vxpu-gpu-shard
+    if: >-
+      always() &&
+      !cancelled() &&
+      needs.test-vxpu-gpu-shard.result != 'skipped'
+    timeout-minutes: 5
+    steps:
+      - name: Verify all GPU shards succeeded
+        env:
+          SHARD_RESULT: ${{ needs.test-vxpu-gpu-shard.result }}
+        run: |
+          if [ "${SHARD_RESULT}" != "success" ]; then
+            echo "One or more test-vxpu-gpu shards did not succeed (result: ${SHARD_RESULT})." >&2
+            exit 1
+          fi
+          echo "All test-vxpu-gpu shards succeeded."

@@ -177,7 +177,7 @@ In the GitHub repository:
 
 ### 7. Enable the GPU Presubmit
 
-The GPU presubmit is enabled by default in `.github/workflows/gpu-presubmits.yaml` via the first clause (`true &&`) of the `test-vxpu-gpu` job's `if:` condition. Once committed, pull requests opened by allowlisted authors from this repository or their own forks will run `test-vxpu-gpu`.
+The GPU presubmit is enabled by default in `.github/workflows/gpu-presubmits.yaml` via the first clause (`true &&`) of the `test-vxpu-gpu-shard` job's `if:` condition. Once committed, pull requests opened by allowlisted authors from this repository or their own forks run the parallel L4 shards (`python`, `go-planner`, `go-router`) and report a single `test-vxpu-gpu` summary check.
 
 ## Troubleshooting
 
@@ -235,7 +235,7 @@ GitHub Actions isolates caches by branch and git reference (`ref`):
 
 Cache entries that every pull request restores are written only by runs on `main`.
 
-`.github/workflows/gpu-presubmits.yaml` triggers on `push` to `main`. When a pull request changing a dependency pin merges into `main`, GitHub Actions runs `test-vxpu-gpu` on `main`. The run detects the cache miss, downloads the new wheels, runs the test suite, and saves the new cache entry to `refs/heads/main`.
+`.github/workflows/gpu-presubmits.yaml` triggers on `push` to `main`. When a pull request changing a dependency pin merges into `main`, GitHub Actions runs the `test-vxpu-gpu-shard` matrix on `main`. On a cache miss, the `python` shard downloads the new wheels, runs its test suite, and saves the new cache entry to `refs/heads/main`. Restricting `actions/cache/save` to one shard prevents parallel shards from racing on the same cache key.
 
 As a result, the first pull request created after a pin change restores the pre-populated cache from `main` immediately after checkout and pays no package download penalty.
 
