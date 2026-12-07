@@ -686,12 +686,23 @@ In the run record (`PlanExecutionStats`) and on `GenerateResponse.speculation` a
 ## 2. Models by name, and executors
 
 Users import a model by name with `vxpu import REPO[@REVISION]` over
-`$VXPU_SERVER` (or `--router`). The router calls modelstore to import the
-model's weights, resolves the revision to a commit, and compiles the model in
-a Kubernetes Job running the executor image (`python -m vxpu.compile`). The
-router stores the compiled artifact in modelstore under a tag naming the commit
-and the executor image, ensuring the artifact matches the PyTorch and fork
-versions that the executors run. Passing `--weights-only` imports the raw
+`$VXPU_SERVER` (or `--router`). Instead of blocking inside a single silent RPC,
+the router tracks each long-running import as a first-class `Job` (`Engine.StartImportJob`,
+`Engine.GetJob`, and `Engine.ListJobs`) decoupled from any single Kubernetes
+resource so one operation can span modelstore weight transfer and compilation or
+run without Kubernetes. The CLI polls `GetJob` for live transfer counts,
+compilation progress, and pod warnings (such as `ImagePullBackOff`, `OOMKilled`,
+or scheduling failures), and `--detach` returns the job ID immediately for
+follow-up with `vxpu jobs` and `vxpu job [--watch] ID`. The router keeps compile
+job identity, deduplication, and metadata on Kubernetes `batch/v1.Job` objects
+so multiple router replicas share work and recover cleanly across restarts,
+falling back to in-memory tracking only for non-Kubernetes mode and weights-only
+imports. `Engine.RegisterModel` builds on the same Job machinery for existing
+callers.
+
+The router stores the compiled artifact in modelstore under a tag naming the
+commit and the executor image, ensuring the artifact matches the PyTorch and
+fork versions that the executors run. Passing `--weights-only` imports the raw
 weights into modelstore through `vxpu-router` and skips the compile Job. Users
 inspect imported, compiled, and serving models with `vxpu models` (backed by
 `Engine.ListModels`), which merges modelstore's repository catalog with the
@@ -710,15 +721,16 @@ Job fails or its pod stays unschedulable, the router returns the failure
 directly. The router keeps reporting a failed Job during a backoff window
 measured from the Job's failure timestamp before replacing it, so clients
 fail cleanly instead of spinning in a compile loop and router restarts
-preserve the same backoff state. An explicit `RegisterModel` call replaces
-a finished compile Job immediately. Unimported models still fail with
-`FailedPrecondition` telling the caller to register the model first.
+preserve the same backoff state. An explicit `StartImportJob` or
+`RegisterModel` call replaces a finished compile Job immediately. Unimported
+models still fail with `FailedPrecondition` telling the caller to register the
+model first.
 
 The `vxpu` CLI separates the everyday user workflow from internal tooling.
 Top-level help (`vxpu` and `vxpu --help`) lists only the core user commands
-(`import`, `models`, `ask`, `explain`, `stats`, `up`, and `down`) plus
-`toolbox`. Advanced, experimental, and developer plumbing commands (`plan`,
-`disk`, `race`, `trace`, `bench`, `machines`, and `mirror`) live under
+(`import`, `models`, `jobs`, `job`, `ask`, `explain`, `stats`, `up`, and
+`down`) plus `toolbox`. Advanced, experimental, and developer plumbing commands
+(`plan`, `disk`, `race`, `trace`, `bench`, `machines`, and `mirror`) live under
 `vxpu toolbox`, which provides its own help output (`vxpu toolbox --help`).
 The CLI still accepts legacy top-level invocations of toolbox commands as
 hidden aliases so existing scripts and CI suites keep working without

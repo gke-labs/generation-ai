@@ -26,6 +26,8 @@ import (
 	"testing"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	corev1 "k8s.io/api/core/v1"
@@ -537,8 +539,27 @@ type stubEngineServer struct {
 	registerCalls   atomic.Int32
 	listModelsCalls atomic.Int32
 	chatCalls       atomic.Int32
+	getJobCalls     atomic.Int32
 	lastRegisterReq *pb.RegisterModelRequest
 	listModelsResp  *pb.ListModelsResponse
+	startJobResp    *pb.Job
+	jobPollSeq      map[string][]*pb.Job
+	jobPollIdx      map[string]int
+	listJobsResp    *pb.ListJobsResponse
+	lastJobsKind    string
+}
+
+func startStubEngine(t *testing.T, stub *stubEngineServer) string {
+	t.Helper()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	gs := grpc.NewServer()
+	pb.RegisterEngineServer(gs, stub)
+	go func() { _ = gs.Serve(lis) }()
+	t.Cleanup(gs.Stop)
+	return lis.Addr().String()
 }
 
 func (s *stubEngineServer) GetModelStats(context.Context, *pb.GetModelStatsRequest) (*pb.GetModelStatsResponse, error) {
@@ -571,6 +592,74 @@ func (s *stubEngineServer) RegisterModel(_ context.Context, req *pb.RegisterMode
 		resp.Compiled = true
 	}
 	return resp, nil
+}
+
+func (s *stubEngineServer) StartImportJob(_ context.Context, req *pb.StartImportJobRequest) (*pb.Job, error) {
+	reg := req.GetRequest()
+	s.registerCalls.Add(1)
+	s.mu.Lock()
+	s.lastRegisterReq = proto.Clone(reg).(*pb.RegisterModelRequest)
+	override := s.startJobResp
+	s.mu.Unlock()
+	if override != nil {
+		return proto.Clone(override).(*pb.Job), nil
+	}
+	rev := reg.GetRevision()
+	if rev == "" {
+		rev = "main"
+	}
+	res := &pb.JobResult{
+		Model:       reg.GetModel(),
+		Revision:    rev,
+		Commit:      "abc123456789",
+		WeightBytes: 1_200_000_000,
+	}
+	if !reg.GetWeightsOnly() {
+		res.Artifact = "vxpu-artifacts/" + strings.ToLower(reg.GetModel()) + ":abc123456789_img"
+		res.Compiled = true
+	}
+	return &pb.Job{
+		Id:          "import-stub000001",
+		Kind:        "import",
+		Target:      reg.GetModel() + "@" + rev,
+		Phase:       pb.JobPhase_JOB_PHASE_SUCCEEDED,
+		Progress:    &pb.JobProgress{Stage: "done", Detail: "Succeeded"},
+		Message:     "completed",
+		CreatedAt:   "2026-12-06T12:00:00Z",
+		UpdatedAt:   "2026-12-06T12:00:01Z",
+		CompletedAt: "2026-12-06T12:00:01Z",
+		Result:      res,
+	}, nil
+}
+
+func (s *stubEngineServer) GetJob(_ context.Context, req *pb.GetJobRequest) (*pb.Job, error) {
+	s.getJobCalls.Add(1)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	seq := s.jobPollSeq[req.GetId()]
+	if len(seq) == 0 {
+		return nil, status.Errorf(codes.NotFound, "job %q not found", req.GetId())
+	}
+	if s.jobPollIdx == nil {
+		s.jobPollIdx = map[string]int{}
+	}
+	idx := s.jobPollIdx[req.GetId()]
+	if idx >= len(seq) {
+		idx = len(seq) - 1
+	} else {
+		s.jobPollIdx[req.GetId()] = idx + 1
+	}
+	return proto.Clone(seq[idx]).(*pb.Job), nil
+}
+
+func (s *stubEngineServer) ListJobs(_ context.Context, req *pb.ListJobsRequest) (*pb.ListJobsResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lastJobsKind = req.GetKind()
+	if s.listJobsResp == nil {
+		return &pb.ListJobsResponse{}, nil
+	}
+	return proto.Clone(s.listJobsResp).(*pb.ListJobsResponse), nil
 }
 
 func (s *stubEngineServer) ListModels(context.Context, *pb.ListModelsRequest) (*pb.ListModelsResponse, error) {

@@ -57,6 +57,10 @@ func cmdRegister(ctx context.Context, args []string) error {
 }
 
 func runImportCommand(ctx context.Context, cmdName string, args []string, out, errOut io.Writer) error {
+	return runImportCommandWithPoll(ctx, cmdName, args, defaultJobPoll, out, errOut)
+}
+
+func runImportCommandWithPoll(ctx context.Context, cmdName string, args []string, poll time.Duration, out, errOut io.Writer) error {
 	if cmdName == "register" {
 		if _, err := fmt.Fprintln(errOut, `warning: "vxpu register" is deprecated; use "vxpu import" instead`); err != nil {
 			return err
@@ -67,6 +71,7 @@ func runImportCommand(ctx context.Context, cmdName string, args []string, out, e
 	pod := flags.String("pod", defaultRouterName, "router pod name")
 	routerAddr := flags.String("router", "", routerFlagUsage)
 	weightsOnly := flags.Bool("weights-only", false, "import model weights into modelstore without compiling a vXPU artifact")
+	detach := flags.Bool("detach", false, "start the import job and return its job ID without waiting")
 	golden := flags.String("golden", "", "optional golden tokens file to verify against")
 	timeout := flags.Duration("timeout", 2*time.Hour, "how long to wait (importing weights and compiling can take a while)")
 	plan := map[string]string{}
@@ -103,10 +108,10 @@ func runImportCommand(ctx context.Context, cmdName string, args []string, out, e
 		return err
 	}
 	defer done()
-	return runImportModel(ctx, client, cmdName, flags.Arg(0), *weightsOnly, plan, goldenDoc, out)
+	return runImportModel(ctx, client, cmdName, flags.Arg(0), *weightsOnly, *detach, poll, plan, goldenDoc, out)
 }
 
-func runImportModel(ctx context.Context, client pb.EngineClient, cmdName, ref string, weightsOnly bool, plan map[string]string, goldenDoc *planpb.GoldenFile, out io.Writer) error {
+func runImportModel(ctx context.Context, client pb.EngineClient, cmdName, ref string, weightsOnly, detach bool, poll time.Duration, plan map[string]string, goldenDoc *planpb.GoldenFile, out io.Writer) error {
 	repo, revision := splitRevision(ref)
 	var writeErr error
 	switch {
@@ -121,28 +126,61 @@ func runImportModel(ctx context.Context, client pb.EngineClient, cmdName, ref st
 		return writeErr
 	}
 	started := time.Now()
-	resp, err := client.RegisterModel(ctx, &pb.RegisterModelRequest{
-		Model:       repo,
-		Revision:    revision,
-		Plan:        plan,
-		Golden:      goldenDoc,
-		WeightsOnly: weightsOnly,
+	job, err := client.StartImportJob(ctx, &pb.StartImportJobRequest{
+		Request: &pb.RegisterModelRequest{
+			Model:       repo,
+			Revision:    revision,
+			Plan:        plan,
+			Golden:      goldenDoc,
+			WeightsOnly: weightsOnly,
+		},
 	}, grpc.WaitForReady(true))
 	if err != nil {
-		return fmt.Errorf("RegisterModel: %w", err)
+		return fmt.Errorf("StartImportJob: %w", err)
 	}
-	if weightsOnly {
-		if resp.Artifact != "" {
-			_, err = fmt.Fprintf(out, "imported %s@%s (commit %s): weights only, %s in modelstore, existing artifact %s (%.0fs)\n",
-				resp.Model, resp.Revision, resp.Commit, formatWeightSize(resp.WeightBytes), resp.Artifact, time.Since(started).Seconds())
-		} else {
-			_, err = fmt.Fprintf(out, "imported %s@%s (commit %s): weights only, %s in modelstore (%.0fs)\n",
-				resp.Model, resp.Revision, resp.Commit, formatWeightSize(resp.WeightBytes), time.Since(started).Seconds())
+	if detach {
+		if isTerminalJobPhase(job.GetPhase()) {
+			if job.GetPhase() != pb.JobPhase_JOB_PHASE_SUCCEEDED {
+				return fmt.Errorf("job %s %s: %s", job.GetId(), formatJobPhase(job.GetPhase()), job.GetMessage())
+			}
+			return writeImportResult(out, cmdName, weightsOnly, plan, job, started)
 		}
+		stage := job.GetProgress().GetStage()
+		if stage == "" {
+			stage = formatJobPhase(job.GetPhase())
+		}
+		if _, err := fmt.Fprintf(out, "started job %s for %s (%s, stage=%s)\n", job.GetId(), job.GetTarget(), formatJobPhase(job.GetPhase()), stage); err != nil {
+			return err
+		}
+		_, err := fmt.Fprintf(out, "Run \"vxpu job --watch %s\" to follow progress.\n", job.GetId())
+		return err
+	}
+	if !isTerminalJobPhase(job.GetPhase()) {
+		if _, err := fmt.Fprintf(out, "job %s started for %s\n", job.GetId(), job.GetTarget()); err != nil {
+			return err
+		}
+	}
+	job, err = pollJobUntilDone(ctx, client, job, poll, false, out)
+	if err != nil {
+		return err
+	}
+	return writeImportResult(out, cmdName, weightsOnly, plan, job, started)
+}
+
+func writeImportResult(out io.Writer, cmdName string, weightsOnly bool, plan map[string]string, job *pb.Job, started time.Time) error {
+	res := job.GetResult()
+	if weightsOnly {
+		if res.GetArtifact() != "" {
+			_, err := fmt.Fprintf(out, "imported %s@%s (commit %s): weights only, %s in modelstore, existing artifact %s (%.0fs)\n",
+				res.GetModel(), res.GetRevision(), res.GetCommit(), formatWeightSize(res.GetWeightBytes()), res.GetArtifact(), time.Since(started).Seconds())
+			return err
+		}
+		_, err := fmt.Fprintf(out, "imported %s@%s (commit %s): weights only, %s in modelstore (%.0fs)\n",
+			res.GetModel(), res.GetRevision(), res.GetCommit(), formatWeightSize(res.GetWeightBytes()), time.Since(started).Seconds())
 		return err
 	}
 	how := "already compiled for this engine"
-	if resp.Compiled {
+	if res.GetCompiled() {
 		how = "compiled"
 	}
 	past := "imported"
@@ -150,7 +188,7 @@ func runImportModel(ctx context.Context, client pb.EngineClient, cmdName, ref st
 		past = "registered"
 	}
 	if _, err := fmt.Fprintf(out, "%s %s@%s (commit %s): %s, %.1f GB of weights, artifact %s (%.0fs)\n",
-		past, resp.Model, resp.Revision, resp.Commit, how, float64(resp.WeightBytes)/1e9, resp.Artifact, time.Since(started).Seconds()); err != nil {
+		past, res.GetModel(), res.GetRevision(), res.GetCommit(), how, float64(res.GetWeightBytes())/1e9, res.GetArtifact(), time.Since(started).Seconds()); err != nil {
 		return err
 	}
 	if len(plan) > 0 {

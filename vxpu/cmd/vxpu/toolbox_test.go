@@ -47,7 +47,7 @@ func assertExitCode(t *testing.T, err error, wantCode int) {
 }
 
 func TestTopLevelHelp(t *testing.T) {
-	wantCore := []string{"import", "models", "ask", "explain", "stats", "up", "down", "toolbox"}
+	wantCore := []string{"import", "models", "jobs", "job", "ask", "explain", "stats", "up", "down", "toolbox"}
 	wantHidden := []string{"plan", "disk", "race", "trace", "bench", "machines", "mirror", "register"}
 
 	cases := []struct {
