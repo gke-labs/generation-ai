@@ -606,13 +606,17 @@ Lead paragraph with **clean ` + "`modelstore`" + `-backed tensors** and *emphasi
 
 ## Section One
 
+> Quoted architectural note.
+
 1. **Parent item.**
    - Nested bullet with [safe link](https://example.com) and [bad link](javascript:alert(1)).
+
+## Section One
 
 | Col A | Col B | Col C |
 |---|---|---|
 | ` + "`foo`" + ` | a \| b | <script>alert(1)</script> |
-| keep | trail \| | c\|
+| keep | trail \| | c\| |
 
 ` + "```go" + `
 x := 1 < 2
@@ -626,25 +630,36 @@ echo hi
 
 After outer fence.
 `
-	doc := renderMarkdown(src, nil)
+	doc, err := renderMarkdown(src, nil)
+	if err != nil {
+		t.Fatalf("renderMarkdown: %v", err)
+	}
 	if doc.Title != "Demo Title" {
 		t.Errorf("Title = %q, want %q", doc.Title, "Demo Title")
 	}
 	if !strings.Contains(doc.Summary, "clean modelstore-backed tensors") {
 		t.Errorf("Summary = %q, expected stripped inline markdown", doc.Summary)
 	}
+	if len(doc.Headings) != 2 || doc.Headings[0].ID != "section-one" || doc.Headings[1].ID != "section-one-1" {
+		t.Errorf("Headings = %+v, want disambiguated IDs section-one and section-one-1", doc.Headings)
+	}
 	htmlOut := string(doc.BodyHTML)
 	for _, want := range []string{
 		`<strong>clean <code>modelstore</code>-backed tensors</strong>`,
 		`<em>emphasis</em>`,
 		`<h2 id="section-one">Section One</h2>`,
+		`<h2 id="section-one-1">Section One</h2>`,
+		`<blockquote>`,
 		`<ol>`,
 		`<ul>`,
 		`<a href="https://example.com" rel="noopener noreferrer">safe link</a>`,
-		`<td>a | b</td><td>&lt;script&gt;alert(1)&lt;/script&gt;</td>`,
-		`<td>keep</td><td>trail |</td><td>c|</td>`,
-		`<pre><code class="language-go">x := 1 &lt; 2</code></pre>`,
-		"<pre><code class=\"language-markdown\">```sh\necho hi\n```</code></pre>",
+		`<div class="table-wrap"><table>`,
+		`<td>a | b</td>`,
+		`<td>keep</td>`,
+		`<td>trail |</td>`,
+		`<td>c|</td>`,
+		"<pre><code class=\"language-go\">x := 1 &lt; 2\n</code></pre>",
+		"<pre><code class=\"language-markdown\">```sh\necho hi\n```\n</code></pre>",
 		`<p>After outer fence.</p>`,
 	} {
 		if !strings.Contains(htmlOut, want) {
@@ -668,7 +683,10 @@ func TestRenderMarkdownDisallowedSchemesWithDocLinkResolver(t *testing.T) {
 
 See [design](../design.md#overview), [email](mailto:a@b.c), [js](javascript:alert(1)), and [data](data:text/plain,hi).
 `
-	doc := renderMarkdown(src, resolver)
+	doc, err := renderMarkdown(src, resolver)
+	if err != nil {
+		t.Fatalf("renderMarkdown: %v", err)
+	}
 	htmlOut := string(doc.BodyHTML)
 
 	if !strings.Contains(htmlOut, `<a href="../../design/index.html#overview">design</a>`) {

@@ -423,9 +423,12 @@ func renderDocEntries(
 		if err != nil {
 			return nil, fmt.Errorf("reading doc %s: %w", d.diskPath, err)
 		}
-		rendered := renderMarkdown(string(raw), func(rawHref string) string {
+		rendered, err := renderMarkdown(string(raw), func(rawHref string) string {
 			return resolveDocLink(d.srcRel, d.outRel, rawHref, docOutBySrc, repoURL, docsRepoBase)
 		})
+		if err != nil {
+			return nil, fmt.Errorf("rendering markdown %s: %w", d.srcRel, err)
+		}
 		title := rendered.Title
 		if title == "" {
 			title = fallbackDocTitle(d.srcRel)

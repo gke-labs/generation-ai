@@ -7,6 +7,7 @@ toolchain go1.27.3
 require (
 	cloud.google.com/go/compute v1.76.0
 	github.com/gke-labs/gke-labs-infra/options v0.0.0-20261203162140-a1984c227e60
+	github.com/yuin/goldmark v1.8.7
 	golang.org/x/sys v0.50.0
 	google.golang.org/api v0.317.0
 	google.golang.org/grpc v1.85.0
