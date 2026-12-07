@@ -1,0 +1,32 @@
+<div class="site-nav">
+  <div class="site-nav-inner">
+    <a class="site-brand" href="{{.Nav.HomeHref}}">
+      <span class="site-brand-mark">vXPU</span>
+      <span class="site-brand-sub">generation-ai</span>
+    </a>
+    <nav class="site-nav-links" aria-label="Site navigation">
+      <a href="{{.Nav.HomeHref}}">Home</a>
+      <a href="{{.Nav.BenchmarksHref}}">Benchmarks</a>
+      <a href="{{.Nav.DocsHref}}">Docs</a>
+      <a href="{{.Nav.NotebooksHref}}" class="active" aria-current="page">Notebooks</a>
+      {{if .Nav.RepoURL}}<a href="{{.Nav.RepoURL}}" rel="noopener noreferrer">GitHub &#8599;</a>{{end}}
+    </nav>
+  </div>
+</div>
+<div class="notebook-subbar">
+  <div class="notebook-subbar-inner">
+    <nav class="notebook-breadcrumb" aria-label="Breadcrumb">
+      <a href="{{.Nav.HomeHref}}">Home</a>
+      <span>/</span>
+      <a href="{{.Nav.DocsHref}}">Docs</a>
+      <span>/</span>
+      <a href="{{.Nav.NotebooksHref}}">Notebooks</a>
+      <span>/</span>
+      <span>{{.Notebook}}</span>
+    </nav>
+    <div class="notebook-links">
+      <a href="{{.JSONHref}}">Raw recording JSON</a>
+      {{if .SourceURL}}<span>&middot;</span><a href="{{.SourceURL}}" rel="noopener noreferrer">View notebook on GitHub &#8599;</a>{{end}}
+    </div>
+  </div>
+</div>

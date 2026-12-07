@@ -1,0 +1,406 @@
+#!/bin/bash
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+set -o errexit
+set -o nounset
+set -o pipefail
+
+OUTPUT_DIR="${NOTEBOOK_OUTPUT_DIR:-/tmp/notebook-recordings}"
+CELL_TIMEOUT="${NOTEBOOK_CELL_TIMEOUT:-900}"
+MODEL_OVERRIDE="${VXPU_QUANTIZE_MODEL:-}"
+TINY_MODE=0
+SKIP_SETUP=0
+NOTEBOOKS=()
+
+usage() {
+  cat <<'EOF'
+Usage: dev/ci/gpu/record-notebooks-l4 [options] [notebook.ipynb ...]
+
+Starts a local vxpu-agent and vxpu-router backed by the host L4 GPU, runs
+vxpu/dev/tasks/record-notebook-run from a CPU-only Jupyter kernel
+(CUDA_VISIBLE_DEVICES="") against each example notebook, verifies zero cell
+errors, and writes *.recording.json artifacts to --output-dir.
+
+Options:
+  --output-dir <dir>  Output directory for recordings (default: /tmp/notebook-recordings).
+  --timeout <secs>    Per-cell execution timeout in seconds (default: 900).
+  --model <id-or-dir> Override VXPU_QUANTIZE_MODEL for quantize-on-vxpu.ipynb.
+  --tiny              Synthesize a tiny local Qwen2 model for fast presubmit verification.
+  --skip-setup        Reuse the active Python venv and Go binaries already on PATH.
+  -h, --help          Show this help text.
+EOF
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --output-dir)
+      if [ "$#" -lt 2 ]; then
+        echo "Error: --output-dir requires a value" >&2
+        usage >&2
+        exit 2
+      fi
+      OUTPUT_DIR="$2"
+      shift 2
+      ;;
+    --output-dir=*)
+      OUTPUT_DIR="${1#--output-dir=}"
+      shift
+      ;;
+    --timeout)
+      if [ "$#" -lt 2 ]; then
+        echo "Error: --timeout requires a value" >&2
+        usage >&2
+        exit 2
+      fi
+      CELL_TIMEOUT="$2"
+      shift 2
+      ;;
+    --timeout=*)
+      CELL_TIMEOUT="${1#--timeout=}"
+      shift
+      ;;
+    --model)
+      if [ "$#" -lt 2 ]; then
+        echo "Error: --model requires a value" >&2
+        usage >&2
+        exit 2
+      fi
+      MODEL_OVERRIDE="$2"
+      shift 2
+      ;;
+    --model=*)
+      MODEL_OVERRIDE="${1#--model=}"
+      shift
+      ;;
+    --tiny)
+      TINY_MODE=1
+      shift
+      ;;
+    --skip-setup)
+      SKIP_SETUP=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    -*)
+      echo "Error: unknown argument: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+    *)
+      NOTEBOOKS+=("$1")
+      shift
+      ;;
+  esac
+done
+
+resolve_abs_path() {
+  local p="$1"
+  case "${p}" in
+    /*) printf '%s\n' "${p}" ;;
+    *)
+      if [ -d "${p}" ]; then
+        (cd "${p}" && pwd)
+      elif [ -e "${p}" ]; then
+        printf '%s/%s\n' "$(cd "$(dirname "${p}")" && pwd)" "$(basename "${p}")"
+      else
+        printf '%s/%s\n' "${PWD}" "${p}"
+      fi
+      ;;
+  esac
+}
+
+OUTPUT_DIR="$(resolve_abs_path "${OUTPUT_DIR}")"
+if [ -n "${MODEL_OVERRIDE}" ] && [ -e "${MODEL_OVERRIDE}" ]; then
+  MODEL_OVERRIDE="$(resolve_abs_path "${MODEL_OVERRIDE}")"
+fi
+if [ "${#NOTEBOOKS[@]}" -gt 0 ]; then
+  for i in "${!NOTEBOOKS[@]}"; do
+    NOTEBOOKS[i]="$(resolve_abs_path "${NOTEBOOKS[i]}")"
+  done
+fi
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "${REPO_ROOT}"
+
+if [ "${#NOTEBOOKS[@]}" -eq 0 ]; then
+  NOTEBOOKS=("vxpu/examples/quantize/quantize-on-vxpu.ipynb")
+fi
+
+# GKE mounts the NVIDIA driver and tools under /usr/local/nvidia.
+export PATH="/usr/local/nvidia/bin:${PATH}"
+export LD_LIBRARY_PATH="/usr/local/nvidia/lib64:/usr/local/nvidia/lib:${LD_LIBRARY_PATH:-}"
+export LIBRARY_PATH="/usr/local/nvidia/lib64:/usr/local/nvidia/lib:${LIBRARY_PATH:-}"
+
+TORCH_VERSION="$(sed -n 's/.*torch==\([0-9.]*\).*/\1/p' vxpu/images/executor/Dockerfile | head -1)"
+if [ -z "${TORCH_VERSION}" ]; then
+  echo "Error: no torch pin found in vxpu/images/executor/Dockerfile" >&2
+  exit 1
+fi
+
+if [ "${SKIP_SETUP}" -eq 0 ]; then
+  NODE_DRIVER=""
+  if [ -f /proc/driver/nvidia/version ]; then
+    NODE_DRIVER="$(sed -n 's/.* \([0-9]\+\.[0-9]\+\(\.[0-9]\+\)\?\).*/\1/p' /proc/driver/nvidia/version | head -1)"
+  fi
+
+  echo "=== GPU Notebook Recording Environment ==="
+  echo "Node driver: ${NODE_DRIVER:-not detected}"
+  echo "Torch requirement: torch==${TORCH_VERSION}"
+
+  if [ ! -e /dev/nvidia0 ] && [ ! -e /dev/nvidiactl ]; then
+    echo "GPU pre-flight check failed: no device (/dev/nvidia0 not present in container)." >&2
+    exit 1
+  fi
+  if [ ! -e /usr/local/nvidia/lib64/libcuda.so.1 ] && [ ! -e /usr/lib/x86_64-linux-gnu/libcuda.so.1 ]; then
+    echo "GPU pre-flight check failed: no driver files in the pod (/usr/local/nvidia/lib64/libcuda.so.1 not found)." >&2
+    exit 1
+  fi
+  if command -v nvidia-smi >/dev/null 2>&1; then
+    nvidia-smi
+  fi
+
+  export UV_CACHE_DIR="${REPO_ROOT}/.cache/uv"
+  export UV_PYTHON_INSTALL_DIR="${REPO_ROOT}/.cache/python"
+
+  UV_VERSION="0.13.8"
+  UV_SHA256="5acfd9177cfecf0bf87578f059728215ccc884388988f55f7a65041b57387d91"
+  UV_DIR="${REPO_ROOT}/.cache/bin"
+  if [ ! -x "${UV_DIR}/uv" ]; then
+    mkdir -p "${UV_DIR}"
+    UV_TARBALL="${UV_DIR}/uv-${UV_VERSION}.tar.gz"
+    curl -sSL "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-x86_64-unknown-linux-gnu.tar.gz" -o "${UV_TARBALL}"
+    echo "${UV_SHA256}  ${UV_TARBALL}" | sha256sum -c -
+    tar -xz -C "${UV_DIR}" --strip-components=1 -f "${UV_TARBALL}" uv-x86_64-unknown-linux-gnu/uv
+    rm -f "${UV_TARBALL}"
+  fi
+  export PATH="${UV_DIR}:${PATH}"
+
+  GO_VERSION="1.27.4"
+  GO_SHA256="7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840"
+  GO_DIR="${REPO_ROOT}/.cache/go"
+  if [ ! -x "${GO_DIR}/bin/go" ]; then
+    mkdir -p "${REPO_ROOT}/.cache"
+    GO_TARBALL="${REPO_ROOT}/.cache/go${GO_VERSION}.linux-amd64.tar.gz"
+    curl -sSL "https://dl.google.com/go/go${GO_VERSION}.linux-amd64.tar.gz" -o "${GO_TARBALL}"
+    echo "${GO_SHA256}  ${GO_TARBALL}" | sha256sum -c -
+    tar -xz -C "${REPO_ROOT}/.cache" -f "${GO_TARBALL}"
+    rm -f "${GO_TARBALL}"
+  fi
+  export PATH="${GO_DIR}/bin:${PATH}"
+
+  BUILD_BIN_DIR="/tmp/bin"
+  TREE_COMMIT="$(git rev-parse HEAD)"
+  mkdir -p "${BUILD_BIN_DIR}"
+  (cd "${REPO_ROOT}/vxpu" && go build -buildvcs=false -o "${BUILD_BIN_DIR}/vxpu-router" ./cmd/vxpu-router && go build -buildvcs=false -ldflags "-X main.softwareVersion=${TREE_COMMIT}" -o "${BUILD_BIN_DIR}/vxpu-agent" ./cmd/vxpu-agent)
+  export PATH="${BUILD_BIN_DIR}:${PATH}"
+
+  uv venv --python 3.13
+  # shellcheck disable=SC1091
+  source .venv/bin/activate
+  uv pip install "torch==${TORCH_VERSION}"
+  uv pip install -e vxpu/python
+fi
+
+# Ensure notebook recording dependencies exist in the active Python environment.
+if ! python -c "import ipykernel, nbclient, nbformat, mistune, pygments" >/dev/null 2>&1; then
+  uv pip install ipykernel nbclient nbformat mistune pygments
+fi
+
+# Register the active venv interpreter as the python3 Jupyter kernelspec so
+# nbclient launches the venv's Python instead of any system Python.
+python -m ipykernel install --sys-prefix --name python3 >/dev/null
+
+# Verify the host L4 GPU is visible to the venv Python used by vxpu-agent's TensorWorker.
+python -c '
+import torch
+assert torch.cuda.is_available(), "torch.cuda.is_available() is False on GPU runner"
+print(f"GPU worker environment verified: torch={torch.__version__} device={torch.cuda.get_device_name(0)}")
+'
+
+if ! command -v vxpu-agent >/dev/null 2>&1 || ! command -v vxpu-router >/dev/null 2>&1; then
+  echo "Error: vxpu-agent and vxpu-router must be on PATH (or omit --skip-setup)" >&2
+  exit 1
+fi
+
+export PYTHONDONTWRITEBYTECODE=1
+export PYTHONUNBUFFERED=1
+
+WORK_TMP="$(mktemp -d /tmp/vxpu-notebook-ci.XXXXXX)"
+QUANTIZE_OUT_DIR="/tmp/qwen2.5-0.5b-int8"
+AGENT_PID=""
+ROUTER_PID=""
+
+cleanup() {
+  if [ -n "${ROUTER_PID}" ]; then
+    kill "${ROUTER_PID}" 2>/dev/null || true
+    wait "${ROUTER_PID}" 2>/dev/null || true
+  fi
+  if [ -n "${AGENT_PID}" ]; then
+    kill "${AGENT_PID}" 2>/dev/null || true
+    wait "${AGENT_PID}" 2>/dev/null || true
+  fi
+  rm -rf "${WORK_TMP}" "${QUANTIZE_OUT_DIR}"
+}
+trap cleanup EXIT
+
+mkdir -p "${WORK_TMP}/mounts" "${WORK_TMP}/agent-work" "${OUTPUT_DIR}"
+rm -rf "${QUANTIZE_OUT_DIR}"
+
+if [ "${TINY_MODE}" -eq 1 ] && [ -z "${MODEL_OVERRIDE}" ]; then
+  TINY_MODEL_DIR="${WORK_TMP}/tiny-qwen2"
+  python - "${TINY_MODEL_DIR}" <<'PY'
+import sys, torch
+from transformers import AutoTokenizer, Qwen2Config, Qwen2ForCausalLM
+
+out_dir = sys.argv[1]
+tok = AutoTokenizer.from_pretrained("trl-internal-testing/tiny-random-LlamaForCausalLM")
+torch.manual_seed(0)
+cfg = Qwen2Config(
+    vocab_size=len(tok),
+    hidden_size=64,
+    intermediate_size=128,
+    num_hidden_layers=2,
+    num_attention_heads=4,
+    num_key_value_heads=2,
+    bos_token_id=tok.bos_token_id,
+    eos_token_id=tok.eos_token_id,
+)
+Qwen2ForCausalLM(cfg).to(torch.bfloat16).eval().save_pretrained(out_dir)
+tok.save_pretrained(out_dir)
+print(f"Synthesized tiny Qwen2 model fixture at {out_dir}")
+PY
+  MODEL_OVERRIDE="${TINY_MODEL_DIR}"
+fi
+
+read -r AGENT_PORT ROUTER_PORT < <(python -c '
+import socket
+socks = []
+ports = []
+for _ in range(2):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.bind(("127.0.0.1", 0))
+    ports.append(s.getsockname()[1])
+    socks.append(s)
+for s in socks:
+    s.close()
+print(ports[0], ports[1])
+')
+
+wait_for_tcp() {
+  local host="$1"
+  local port="$2"
+  local pid="$3"
+  local name="$4"
+  local log_file="$5"
+  for _ in $(seq 1 60); do
+    if ! kill -0 "${pid}" 2>/dev/null; then
+      echo "Error: ${name} exited unexpectedly before becoming ready:" >&2
+      cat "${log_file}" >&2 || true
+      return 1
+    fi
+    if python -c "import socket, sys; s = socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=0.5); s.close()" "${host}" "${port}" 2>/dev/null; then
+      return 0
+    fi
+    sleep 0.5
+  done
+  echo "Error: timed out waiting for ${name} on ${host}:${port}:" >&2
+  cat "${log_file}" >&2 || true
+  return 1
+}
+
+AGENT_LOG="${WORK_TMP}/agent.log"
+ROUTER_LOG="${WORK_TMP}/router.log"
+
+vxpu-agent --port "${AGENT_PORT}" --host 127.0.0.1 --mount-root "${WORK_TMP}/mounts" --work-root "${WORK_TMP}/agent-work" >"${AGENT_LOG}" 2>&1 &
+AGENT_PID=$!
+wait_for_tcp 127.0.0.1 "${AGENT_PORT}" "${AGENT_PID}" "vxpu-agent" "${AGENT_LOG}"
+
+vxpu-router --port "${ROUTER_PORT}" --mgmt-port 0 --agent "127.0.0.1:${AGENT_PORT}" --accelerator nvidia-l4 >"${ROUTER_LOG}" 2>&1 &
+ROUTER_PID=$!
+wait_for_tcp 127.0.0.1 "${ROUTER_PORT}" "${ROUTER_PID}" "vxpu-router" "${ROUTER_LOG}"
+
+echo "Started local L4 GPU stack: agent=127.0.0.1:${AGENT_PORT} router=127.0.0.1:${ROUTER_PORT}"
+
+for nb in "${NOTEBOOKS[@]}"; do
+  echo "=== Recording notebook: ${nb} ==="
+  rm -rf "${QUANTIZE_OUT_DIR}"
+
+  nb_env=(
+    "CUDA_VISIBLE_DEVICES="
+    "VXPU_SERVER=127.0.0.1:${ROUTER_PORT}"
+    "VXPU_QUANTIZE_OUTPUT_DIR=${QUANTIZE_OUT_DIR}"
+  )
+  if [ -n "${MODEL_OVERRIDE}" ]; then
+    nb_env+=("VXPU_QUANTIZE_MODEL=${MODEL_OVERRIDE}")
+  fi
+
+  if ! env "${nb_env[@]}" python vxpu/dev/tasks/record-notebook-run "${nb}" --out "${OUTPUT_DIR}" --timeout "${CELL_TIMEOUT}" --kernel python3 --stop-on-error; then
+    echo "Error: record-notebook-run failed for ${nb}" >&2
+    echo "--- vxpu-router log ---" >&2
+    cat "${ROUTER_LOG}" >&2 || true
+    echo "--- vxpu-agent log ---" >&2
+    cat "${AGENT_LOG}" >&2 || true
+    exit 1
+  fi
+
+  stem="$(basename "${nb}" .ipynb)"
+  rec_json="${OUTPUT_DIR}/${stem}.recording.json"
+  if [ ! -s "${rec_json}" ]; then
+    echo "Error: expected non-empty recording artifact ${rec_json}" >&2
+    exit 1
+  fi
+
+  python - "${rec_json}" "${nb}" <<'PY'
+import json, os, sys
+
+rec_path, nb_path = sys.argv[1], sys.argv[2]
+with open(rec_path, encoding="utf-8") as f:
+    rec = json.load(f)
+
+assert rec.get("format") == "vxpu-notebook-recording/v1", f"unexpected format: {rec.get('format')!r}"
+assert rec.get("errors") == 0, f"recording had {rec.get('errors')} cell errors"
+assert rec.get("aborted") is None, f"recording aborted: {rec.get('aborted')!r}"
+
+cells = rec.get("cells", [])
+events = rec.get("events", [])
+assert cells, "recording contains no cells"
+assert events, "recording contains no events"
+
+error_events = [e for e in events if e.get("type") == "error"]
+assert not error_events, f"unexpected error events: {error_events[:3]}"
+
+code_indices = {i for i, c in enumerate(cells) if c.get("type") == "code"}
+executed_indices = {e.get("cell") for e in events if e.get("type") == "input"}
+missing = sorted(code_indices - executed_indices)
+assert not missing, f"code cells did not execute: {missing}"
+
+stdout_all = "".join(e.get("text", "") for e in events if e.get("type") == "stream" and e.get("name") == "stdout")
+if os.path.basename(nb_path) == "quantize-on-vxpu.ipynb":
+    for expected in (
+        "CUDA available on this machine: False",
+        "CUDA available now: True",
+        "CUDA available after disable: False",
+    ):
+        assert expected in stdout_all, f"expected {expected!r} in recorded stdout: {stdout_all!r}"
+
+print(
+    f"Verified {rec_path}: {len(code_indices)} code cells executed, "
+    f"{len(events)} events, {rec.get('duration', 0.0):.1f}s, 0 errors"
+)
+PY
+done

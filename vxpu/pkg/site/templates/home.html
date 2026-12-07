@@ -17,6 +17,7 @@
       <a href="{{.Nav.HomeHref}}" class="active" aria-current="page">Home</a>
       <a href="{{.Nav.BenchmarksHref}}">Benchmarks</a>
       <a href="{{.Nav.DocsHref}}">Docs</a>
+      <a href="{{.Nav.NotebooksHref}}">Notebooks</a>
       {{if .Nav.RepoURL}}<a href="{{.Nav.RepoURL}}" rel="noopener noreferrer">GitHub &#8599;</a>{{end}}
     </nav>
   </div>
@@ -35,6 +36,7 @@
       </p>
       <div class="cta-row">
         <a class="btn btn-primary" href="{{.Nav.BenchmarksHref}}">Open Benchmark Dashboard</a>
+        <a class="btn" href="{{.Nav.NotebooksHref}}">Interactive Notebooks</a>
         <a class="btn" href="{{.Nav.DocsHref}}">Read Architecture Docs</a>
         {{if .Nav.RepoURL}}<a class="btn" href="{{.Nav.RepoURL}}" rel="noopener noreferrer">GitHub Repository &#8599;</a>{{end}}
       </div>
@@ -176,9 +178,15 @@ vxpu ask --artifact gemma-e4b/ "Is the sky blue?"
           <code>aten.*</code> operators over gRPC from laptops and Jupyter notebooks, supporting interactive
           quantization, calibration, and evaluation without pinning local GPUs.
         </p>
-        {{if .UnificationDocHref}}
-        <div class="feature-card-foot"><a href="{{.UnificationDocHref}}">Unified remote GPU VM &rarr;</a></div>
-        {{end}}
+        <div class="feature-card-foot">
+          {{if .QuantizeNotebookHref}}
+          <a href="{{.QuantizeNotebookHref}}">Step through recorded quantization notebook &rarr;</a>
+          {{else if .UnificationDocHref}}
+          <a href="{{.UnificationDocHref}}">Unified remote GPU VM &rarr;</a>
+          {{else}}
+          <a href="{{.Nav.NotebooksHref}}">Interactive notebooks &rarr;</a>
+          {{end}}
+        </div>
       </article>
 
       <article class="feature-card">
@@ -195,6 +203,33 @@ vxpu ask --artifact gemma-e4b/ "Is the sky blue?"
       </article>
     </div>
   </section>
+
+  {{if .Notebooks}}
+  <section class="section" aria-labelledby="notebooks-heading">
+    <div class="section-head">
+      <h2 id="notebooks-heading" class="section-title">Interactive Notebook Walkthroughs</h2>
+      <a class="section-link" href="{{.Nav.NotebooksHref}}">All recorded notebooks &rarr;</a>
+    </div>
+    <div class="doc-grid">
+      {{range .Notebooks}}
+      <a class="doc-card" href="{{.Href}}">
+        <div>
+          {{if or (gt .Errors 0) .Aborted}}
+          <span class="badge badge-red">Recorded with errors</span>
+          {{else}}
+          <span class="badge badge-teal">Recorded on GPU</span>
+          {{end}}
+        </div>
+        <div class="doc-card-title">{{.Title}}</div>
+        {{if .Summary}}<p class="doc-card-summary">{{.Summary}}</p>{{end}}
+        <div class="doc-card-meta">
+          {{.Notebook}} &middot; {{.CodeCellCount}} {{if eq .CodeCellCount 1}}cell{{else}}cells{{end}} &middot; {{.DurationText}}
+        </div>
+      </a>
+      {{end}}
+    </div>
+  </section>
+  {{end}}
 
   {{if .FeaturedDocs}}
   <section class="section" aria-labelledby="docs-heading">
@@ -221,6 +256,7 @@ vxpu ask --artifact gemma-e4b/ "Is the sky blue?"
       <a href="{{.Nav.HomeHref}}">Home</a>
       <a href="{{.Nav.BenchmarksHref}}">Benchmarks</a>
       <a href="{{.Nav.DocsHref}}">Docs</a>
+      <a href="{{.Nav.NotebooksHref}}">Notebooks</a>
       {{if .Nav.RepoURL}}<a href="{{.Nav.RepoURL}}" rel="noopener noreferrer">GitHub</a>{{end}}
     </div>
   </footer>

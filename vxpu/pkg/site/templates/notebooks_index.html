@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Notebooks &middot; vXPU &middot; generation-ai</title>
+<style>{{.CSS}}</style>
+</head>
+<body>
+<div class="site-nav">
+  <div class="site-nav-inner">
+    <a class="site-brand" href="{{.Nav.HomeHref}}">
+      <span class="site-brand-mark">vXPU</span>
+      <span class="site-brand-sub">generation-ai</span>
+    </a>
+    <nav class="site-nav-links" aria-label="Site navigation">
+      <a href="{{.Nav.HomeHref}}">Home</a>
+      <a href="{{.Nav.BenchmarksHref}}">Benchmarks</a>
+      <a href="{{.Nav.DocsHref}}">Docs</a>
+      <a href="{{.Nav.NotebooksHref}}" class="active" aria-current="page">Notebooks</a>
+      {{if .Nav.RepoURL}}<a href="{{.Nav.RepoURL}}" rel="noopener noreferrer">GitHub &#8599;</a>{{end}}
+    </nav>
+  </div>
+</div>
+
+<main class="page">
+  <nav class="breadcrumb" aria-label="Breadcrumb">
+    <a href="{{.Nav.HomeHref}}">Home</a>
+    <span>/</span>
+    <a href="{{.Nav.DocsHref}}">Docs</a>
+    <span>/</span>
+    <span>Notebooks</span>
+  </nav>
+
+  <div class="doc-header">
+    <span class="eyebrow">Interactive Walkthroughs</span>
+    <h1>Recorded Jupyter Notebooks</h1>
+    <div class="doc-meta">
+      <span>Captured end-to-end on real L4 GPUs with <code>record-notebook-run</code></span>
+      <span>&middot;</span>
+      <span>Step through cell by cell (<code>Shift+Enter</code>) or replay continuously</span>
+    </div>
+  </div>
+
+  {{if .Notebooks}}
+  <section class="section" style="margin-top: 24px;">
+    <div class="doc-grid">
+      {{range .Notebooks}}
+      <a class="doc-card" href="{{.Href}}">
+        <div>
+          {{if or (gt .Errors 0) .Aborted}}
+          <span class="badge badge-red">Recorded with errors</span>
+          {{else}}
+          <span class="badge badge-teal">Recorded on GPU</span>
+          {{end}}
+        </div>
+        <div class="doc-card-title">{{.Title}}</div>
+        {{if .Summary}}<p class="doc-card-summary">{{.Summary}}</p>{{end}}
+        <div class="doc-card-meta">
+          {{.Notebook}} &middot; {{.CodeCellCount}} {{if eq .CodeCellCount 1}}cell{{else}}cells{{end}} &middot; {{.DurationText}}{{if .Recorded}} &middot; {{.Recorded}}{{end}}
+        </div>
+      </a>
+      {{end}}
+    </div>
+  </section>
+  {{else}}
+  <div class="card">
+    <p style="margin-top: 0;">
+      This site was generated offline without captured <code>*.recording.json</code> notebook runs.
+      Scheduled GPU periodic runs execute example notebooks against a real L4 GPU via
+      <code>vxpu/dev/tasks/record-notebook-run</code> and publish interactive step-through players here.
+    </p>
+    <p>
+      To render recorded notebooks locally, pass a directory of <code>.recording.json</code> artifacts to
+      <code>vxpu-site</code>:
+    </p>
+    <pre><code>cd vxpu
+go run ./cmd/vxpu-site --out /tmp/pages-site --docs-dir docs --notebooks-dir /path/to/recordings</code></pre>
+    <div class="cta-row" style="margin-top: 16px;">
+      <a class="btn btn-primary" href="{{.Nav.HomeHref}}">&larr; Back to Home</a>
+      <a class="btn" href="{{.Nav.DocsHref}}">Read the Docs</a>
+    </div>
+  </div>
+  {{end}}
+
+  <footer class="site-footer">
+    <div><code>gke-labs/generation-ai</code> &middot; Apache 2.0 License</div>
+    <div class="site-footer-links">
+      <a href="{{.Nav.HomeHref}}">Home</a>
+      <a href="{{.Nav.BenchmarksHref}}">Benchmarks</a>
+      <a href="{{.Nav.DocsHref}}">Docs</a>
+      <a href="{{.Nav.NotebooksHref}}">Notebooks</a>
+      {{if .Nav.RepoURL}}<a href="{{.Nav.RepoURL}}" rel="noopener noreferrer">GitHub</a>{{end}}
+    </div>
+  </footer>
+</main>
+</body>
+</html>

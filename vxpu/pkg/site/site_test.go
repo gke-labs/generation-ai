@@ -15,6 +15,7 @@
 package site
 
 import (
+	"encoding/json"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -27,7 +28,10 @@ import (
 	"github.com/gke-labs/generation-ai/vxpu/pkg/router"
 )
 
-var hrefAttrRE = regexp.MustCompile(`href="([^"]+)"`)
+var (
+	hrefAttrRE = regexp.MustCompile(`href="([^"]+)"`)
+	srcAttrRE  = regexp.MustCompile(`src="([^"]+)"`)
+)
 
 func writeTestSnapshot(
 	t *testing.T,
@@ -127,25 +131,30 @@ func assertAllRelativeLinksValid(t *testing.T, siteDir string) int {
 		if err != nil {
 			return err
 		}
-		matches := hrefAttrRE.FindAllStringSubmatch(string(raw), -1)
-		for _, m := range matches {
-			href := m[1]
-			if strings.HasPrefix(href, "http://") || strings.HasPrefix(href, "https://") || strings.HasPrefix(href, "#") {
-				continue
-			}
-			if strings.HasPrefix(href, "/") {
-				t.Errorf("%s contains root-relative link %q (breaks under /generation-ai/ subpath)", relFile, href)
-				continue
-			}
-			pathPart, _, _ := strings.Cut(href, "#")
-			if pathPart == "" {
-				continue
-			}
-			target := filepath.Clean(filepath.Join(filepath.Dir(filePath), filepath.FromSlash(pathPart)))
-			if _, err := os.Stat(target); err != nil {
-				t.Errorf("%s has broken relative link %q (resolved to %s): %v", relFile, href, target, err)
+		checkAttr := func(attrName string, re *regexp.Regexp) {
+			matches := re.FindAllStringSubmatch(string(raw), -1)
+			for _, m := range matches {
+				ref := m[1]
+				if strings.HasPrefix(ref, "http://") || strings.HasPrefix(ref, "https://") || strings.HasPrefix(ref, "#") || strings.HasPrefix(ref, "data:") {
+					continue
+				}
+				if strings.HasPrefix(ref, "/") {
+					t.Errorf("%s contains root-relative %s %q (breaks under /generation-ai/ subpath)", relFile, attrName, ref)
+					continue
+				}
+				pathPart, _, _ := strings.Cut(ref, "#")
+				pathPart, _, _ = strings.Cut(pathPart, "?")
+				if pathPart == "" {
+					continue
+				}
+				target := filepath.Clean(filepath.Join(filepath.Dir(filePath), filepath.FromSlash(pathPart)))
+				if _, err := os.Stat(target); err != nil {
+					t.Errorf("%s has broken relative %s %q (resolved to %s): %v", relFile, attrName, ref, target, err)
+				}
 			}
 		}
+		checkAttr("href", hrefAttrRE)
+		checkAttr("src", srcAttrRE)
 		return nil
 	})
 	if err != nil {
@@ -338,12 +347,255 @@ func TestBuildOfflineWithoutSnapshots(t *testing.T) {
 		t.Fatalf("reading offline dashboard/index.html: %v", err)
 	}
 	dash := string(dashBytes)
-	if !strings.Contains(dash, `href="../index.html"`) || !strings.Contains(dash, `href="../docs/index.html"`) {
+	if !strings.Contains(dash, `href="../index.html"`) || !strings.Contains(dash, `href="../docs/index.html"`) || !strings.Contains(dash, `href="../docs/notebooks/index.html"`) {
 		t.Errorf("offline dashboard page missing relative site nav links")
 	}
 
-	if count := assertAllRelativeLinksValid(t, outDir); count < 5 {
-		t.Errorf("expected at least 5 generated HTML files in offline build, found %d", count)
+	nbBytes, err := os.ReadFile(filepath.Join(outDir, "docs", "notebooks", "index.html"))
+	if err != nil {
+		t.Fatalf("reading offline docs/notebooks/index.html: %v", err)
+	}
+	nb := string(nbBytes)
+	if !strings.Contains(nb, "without captured") || !strings.Contains(nb, `href="../../index.html"`) {
+		t.Errorf("offline notebooks index missing graceful fallback or relative nav links")
+	}
+
+	if count := assertAllRelativeLinksValid(t, outDir); count < 6 {
+		t.Errorf("expected at least 6 generated HTML files in offline build, found %d", count)
+	}
+}
+
+func TestBuildWithRecordedNotebooksAndStepThroughPlayer(t *testing.T) {
+	tmp := t.TempDir()
+	recDir := filepath.Join(tmp, "recordings", "l4-notebook-recordings")
+	if err := os.MkdirAll(recDir, 0o755); err != nil {
+		t.Fatalf("mkdir recordings: %v", err)
+	}
+	// Include </script> in a recorded cell stream output to verify inline script escaping.
+	recordingJSON := `{
+  "format": "vxpu-notebook-recording/v1",
+  "notebook": "quantize-on-vxpu.ipynb",
+  "recorded": "2026-12-06T07:15:00+00:00",
+  "duration": 84.5,
+  "errors": 0,
+  "aborted": null,
+  "cells": [
+    {
+      "type": "markdown",
+      "html": "<h1>Quantize a Hugging Face model on a remote GPU with vXPU</h1>\n<p>Runs <code>TorchAoConfig</code> INT8 quantization from a CPU-only notebook.</p>"
+    },
+    {
+      "type": "code",
+      "source": "import torch\nprint('CUDA available on this machine:', torch.cuda.is_available())",
+      "html": "<span class=\"kn\">import</span> torch"
+    },
+    {
+      "type": "code",
+      "source": "import vxpu\nsession = vxpu.remote.enable()\nprint('</script><script>alert(1)</script>')",
+      "html": "<span class=\"kn\">import</span> vxpu"
+    }
+  ],
+  "events": [
+    {"type": "status", "state": "busy", "t": 0.01, "cell": 1},
+    {"type": "input", "count": 1, "t": 0.02, "cell": 1},
+    {"type": "stream", "name": "stdout", "text": "CUDA available on this machine: False\n", "t": 0.05, "cell": 1},
+    {"type": "status", "state": "idle", "t": 0.06, "cell": 1},
+    {"type": "status", "state": "busy", "t": 0.20, "cell": 2},
+    {"type": "input", "count": 2, "t": 0.21, "cell": 2},
+    {"type": "stream", "name": "stdout", "text": "Connected to remote L4 </script><script>alert(1)</script>\n", "t": 0.30, "cell": 2},
+    {"type": "status", "state": "idle", "t": 0.31, "cell": 2}
+  ]
+}`
+	if err := os.WriteFile(filepath.Join(recDir, "quantize-on-vxpu.recording.json"), []byte(recordingJSON), 0o644); err != nil {
+		t.Fatalf("writing recording fixture: %v", err)
+	}
+
+	outDir := filepath.Join(tmp, "site")
+	docsDir := filepath.Join("..", "..", "docs")
+	if err := Build(BuildOptions{
+		OutDir:       outDir,
+		DocsDir:      docsDir,
+		NotebooksDir: filepath.Join(tmp, "recordings"),
+	}); err != nil {
+		t.Fatalf("Build with notebooks: %v", err)
+	}
+
+	for _, rel := range []string{
+		"docs/notebooks/index.html",
+		"docs/notebooks/player.css",
+		"docs/notebooks/player.js",
+		"docs/notebooks/quantize-on-vxpu/index.html",
+		"docs/notebooks/quantize-on-vxpu/quantize-on-vxpu.recording.json",
+	} {
+		if _, err := os.Stat(filepath.Join(outDir, filepath.FromSlash(rel))); err != nil {
+			t.Errorf("expected generated notebook asset %s: %v", rel, err)
+		}
+	}
+
+	homeBytes, err := os.ReadFile(filepath.Join(outDir, "index.html"))
+	if err != nil {
+		t.Fatalf("reading home index.html: %v", err)
+	}
+	home := string(homeBytes)
+	for _, want := range []string{
+		`href="docs/notebooks/index.html"`,
+		`href="docs/notebooks/quantize-on-vxpu/index.html"`,
+		"Quantize a Hugging Face model on a remote GPU with vXPU",
+		"1m24s",
+	} {
+		if !strings.Contains(home, want) {
+			t.Errorf("home index.html missing %q", want)
+		}
+	}
+
+	docsIndexBytes, err := os.ReadFile(filepath.Join(outDir, "docs", "index.html"))
+	if err != nil {
+		t.Fatalf("reading docs/index.html: %v", err)
+	}
+	if !strings.Contains(string(docsIndexBytes), `href="notebooks/quantize-on-vxpu/index.html"`) {
+		t.Errorf("docs/index.html missing relative link to recorded notebook")
+	}
+
+	pagePath := filepath.Join(outDir, "docs", "notebooks", "quantize-on-vxpu", "index.html")
+	pageBytes, err := os.ReadFile(pagePath)
+	if err != nil {
+		t.Fatalf("reading notebook page: %v", err)
+	}
+	page := string(pageBytes)
+	for _, want := range []string{
+		`href="../player.css"`,
+		`src="../player.js"`,
+		`href="quantize-on-vxpu.recording.json"`,
+		`href="../../../index.html"`,
+		`href="../../../dashboard/index.html"`,
+		`href="../../../docs/index.html"`,
+		`href="../../../docs/notebooks/index.html"`,
+		`id="next-cell"`,
+		`id="prev-cell"`,
+		`id="reset"`,
+		`id="show-all"`,
+		`id="cell-progress"`,
+		`id="play"`,
+		`id="recording"`,
+		`\u003c/script\u003e`,
+	} {
+		if !strings.Contains(page, want) {
+			t.Errorf("notebook page missing %q", want)
+		}
+	}
+	if strings.Contains(page, `</script><script>alert(1)</script>`) {
+		t.Errorf("unescaped closing script tag leaked into notebook HTML")
+	}
+
+	// Verify the wrapped player.html embeds valid JSON that round-trips the escaped output text.
+	const scriptStart = `<script id="recording" type="application/json">`
+	_, afterStart, foundStart := strings.Cut(page, scriptStart)
+	if !foundStart {
+		t.Fatalf("notebook page missing %q", scriptStart)
+	}
+	embeddedJSON, _, foundEnd := strings.Cut(afterStart, `</script>`)
+	if !foundEnd {
+		t.Fatalf("notebook page missing closing </script> after embedded recording")
+	}
+	var roundTripped struct {
+		Format string `json:"format"`
+		Events []struct {
+			Text string `json:"text"`
+		} `json:"events"`
+	}
+	if err := json.Unmarshal([]byte(embeddedJSON), &roundTripped); err != nil {
+		t.Fatalf("unmarshaling embedded recording JSON: %v", err)
+	}
+	if roundTripped.Format != notebookRecordingFormat {
+		t.Errorf("embedded recording format = %q, want %q", roundTripped.Format, notebookRecordingFormat)
+	}
+	if len(roundTripped.Events) <= 6 {
+		t.Fatalf("embedded recording has %d events, want at least 7", len(roundTripped.Events))
+	}
+	if roundTripped.Events[6].Text != "Connected to remote L4 </script><script>alert(1)</script>\n" {
+		t.Errorf("round-tripped event[6].text = %q, want escaped script payload restored", roundTripped.Events[6].Text)
+	}
+
+	if count := assertAllRelativeLinksValid(t, outDir); count < 7 {
+		t.Errorf("expected at least 7 generated HTML files with notebooks, found %d", count)
+	}
+}
+
+func TestBuildRejectsInvalidNotebookRecording(t *testing.T) {
+	tmp := t.TempDir()
+	recDir := filepath.Join(tmp, "recordings")
+	if err := os.MkdirAll(recDir, 0o755); err != nil {
+		t.Fatalf("mkdir recordings: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(recDir, "bad.recording.json"), []byte(`{"format":"unknown/v0"}`), 0o644); err != nil {
+		t.Fatalf("writing bad recording: %v", err)
+	}
+	err := Build(BuildOptions{
+		OutDir:       filepath.Join(tmp, "site"),
+		DocsDir:      filepath.Join("..", "..", "docs"),
+		NotebooksDir: recDir,
+	})
+	if err == nil || !strings.Contains(err.Error(), "unsupported format") {
+		t.Fatalf("Build error = %v, want unsupported format error", err)
+	}
+}
+
+func TestBuildRejectsDocCollisions(t *testing.T) {
+	t.Run("reserved notebooks directory", func(t *testing.T) {
+		tmp := t.TempDir()
+		docsDir := filepath.Join(tmp, "docs")
+		if err := os.MkdirAll(docsDir, 0o755); err != nil {
+			t.Fatalf("mkdir docs: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(docsDir, "notebooks.md"), []byte("# Notebooks\n"), 0o644); err != nil {
+			t.Fatalf("writing notebooks.md: %v", err)
+		}
+		err := Build(BuildOptions{
+			OutDir:  filepath.Join(tmp, "site"),
+			DocsDir: docsDir,
+		})
+		if err == nil || !strings.Contains(err.Error(), "reserved docs/notebooks/") {
+			t.Fatalf("Build error = %v, want reserved docs/notebooks/ collision error", err)
+		}
+	})
+
+	t.Run("duplicate doc slugs", func(t *testing.T) {
+		tmp := t.TempDir()
+		docsDir := filepath.Join(tmp, "docs")
+		if err := os.MkdirAll(docsDir, 0o755); err != nil {
+			t.Fatalf("mkdir docs: %v", err)
+		}
+		for _, name := range []string{"foo-bar.md", "foo_bar.md"} {
+			if err := os.WriteFile(filepath.Join(docsDir, name), []byte("# Title\n"), 0o644); err != nil {
+				t.Fatalf("writing %s: %v", name, err)
+			}
+		}
+		err := Build(BuildOptions{
+			OutDir:  filepath.Join(tmp, "site"),
+			DocsDir: docsDir,
+		})
+		if err == nil || !strings.Contains(err.Error(), "collide on output path") {
+			t.Fatalf("Build error = %v, want duplicate doc slug collision error", err)
+		}
+	})
+}
+
+func TestParseNotebookRecordingUppercaseSuffixFallback(t *testing.T) {
+	tmp := t.TempDir()
+	recPath := filepath.Join(tmp, "demo.RECORDING.JSON")
+	raw := `{"format":"vxpu-notebook-recording/v1","notebook":"","recorded":"2026-12-06T00:00:00+00:00","duration":5.0,"errors":0,"aborted":null,"cells":[],"events":[]}`
+	if err := os.WriteFile(recPath, []byte(raw), 0o644); err != nil {
+		t.Fatalf("writing recording: %v", err)
+	}
+	loaded, err := loadNotebookRecordings(tmp, DefaultRepoURL)
+	if err != nil {
+		t.Fatalf("loadNotebookRecordings: %v", err)
+	}
+	if len(loaded) != 1 {
+		t.Fatalf("got %d recordings, want 1", len(loaded))
+	}
+	if loaded[0].entry.Notebook != "demo.ipynb" || loaded[0].entry.Slug != "demo" {
+		t.Fatalf("got notebook=%q slug=%q, want notebook=%q slug=%q", loaded[0].entry.Notebook, loaded[0].entry.Slug, "demo.ipynb", "demo")
 	}
 }
 

@@ -20,7 +20,7 @@ on:
   workflow_dispatch:
     inputs:
       suite:
-        description: 'Benchmark suite to run (all, qwen3-30b, or gemma-4-e4b)'
+        description: 'Periodic suite to run (all, qwen3-30b, gemma-4-e4b, or notebooks)'
         required: false
         default: 'all'
         type: choice
@@ -28,6 +28,7 @@ on:
           - all
           - qwen3-30b
           - gemma-4-e4b
+          - notebooks
       model:
         description: 'Hugging Face model repo id for bench-qwen3-30b-l4'
         required: false
@@ -239,21 +240,69 @@ jobs:
           path: .cache/bench/packages
           key: ${{ steps.pkg-cache-key.outputs.key }}
 
+  record-notebooks-l4:
+    if: github.event_name == 'schedule' || inputs.suite == '' || inputs.suite == 'all' || inputs.suite == 'notebooks'
+    runs-on: vxpu-gpu-l4
+    timeout-minutes: 45
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Restore build and tool cache
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # ratchet:actions/cache/restore@v6.1.0
+        with:
+          path: |
+            .cache/uv
+            .cache/python
+            .cache/bin
+            .cache/go
+          key: vxpu-gpu-bench-${{ runner.os }}-${{ hashFiles('vxpu/images/executor/Dockerfile', 'vxpu/python/pyproject.toml', 'vxpu/go.mod') }}
+          restore-keys: |
+            vxpu-gpu-bench-${{ runner.os }}-
+
+      - name: Record example notebooks on L4 GPU
+        run: ./dev/ci/gpu/record-notebooks-l4 --output-dir /tmp/notebook-recordings
+
+      - name: Upload notebook recording artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # ratchet:actions/upload-artifact@v7.0.2
+        with:
+          name: l4-notebook-recordings
+          path: /tmp/notebook-recordings
+          if-no-files-found: warn
+
+      - name: Save build and tool cache
+        if: always() && steps.cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # ratchet:actions/cache/save@v6.1.0
+        with:
+          path: |
+            .cache/uv
+            .cache/python
+            .cache/bin
+            .cache/go
+          key: vxpu-gpu-bench-${{ runner.os }}-${{ hashFiles('vxpu/images/executor/Dockerfile', 'vxpu/python/pyproject.toml', 'vxpu/go.mod') }}
+
   publish-pages:
-    name: Publish static management UI to GitHub Pages
+    name: Publish static project site to GitHub Pages
     needs:
       - bench-qwen3-30b-l4
       - bench-gemma-4-e4b-l4
+      - record-notebooks-l4
     if: >-
       always() &&
       github.ref == 'refs/heads/main' &&
+      (github.event_name == 'schedule' || inputs.suite == '' || inputs.suite == 'all') &&
       (needs.bench-qwen3-30b-l4.result == 'success' ||
        needs.bench-gemma-4-e4b-l4.result == 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: read
-      pages: write # Deploy static management UI snapshots to GitHub Pages.
+      pages: write # Deploy static site snapshots and recorded notebooks to GitHub Pages.
       id-token: write # Authenticate GitHub Pages deployment via OIDC.
     environment:
       name: github-pages
@@ -276,6 +325,13 @@ jobs:
           pattern: l4-*-benchmark
           path: /tmp/bench-downloads
 
+      - name: Download notebook recording artifacts
+        if: needs.record-notebooks-l4.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # ratchet:actions/download-artifact@v8.0.2
+        with:
+          pattern: l4-notebook-recordings
+          path: /tmp/notebook-downloads
+
       - name: Build static site
         id: merge
         run: |
@@ -286,12 +342,22 @@ jobs:
               snapshots+=("${dir}")
             fi
           done
+          recordings=()
+          for rec in /tmp/notebook-downloads/*.recording.json /tmp/notebook-downloads/*/*.recording.json; do
+            if [[ -f "${rec}" ]]; then
+              recordings+=("${rec}")
+            fi
+          done
           if [[ ${#snapshots[@]} -eq 0 ]]; then
             echo "has_snapshots=false" >> "${GITHUB_OUTPUT}"
             echo "No management UI snapshots found; skipping GitHub Pages deployment."
             exit 0
           fi
-          (cd vxpu && go run ./cmd/vxpu-site --out /tmp/pages-site --docs-dir docs "${snapshots[@]}")
+          site_args=(--out /tmp/pages-site --docs-dir docs)
+          if [[ ${#recordings[@]} -gt 0 ]]; then
+            site_args+=(--notebooks-dir /tmp/notebook-downloads)
+          fi
+          (cd vxpu && go run ./cmd/vxpu-site "${site_args[@]}" "${snapshots[@]}")
           echo "has_snapshots=true" >> "${GITHUB_OUTPUT}"
 
       - name: Configure GitHub Pages
