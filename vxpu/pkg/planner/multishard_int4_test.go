@@ -521,7 +521,7 @@ func exportMultiShardFixture(t *testing.T, ctx context.Context, pythonExe string
 
 func clonePlainTorchPlan(t *testing.T, src *planpb.PlanFile) *planpb.PlanFile {
 	t.Helper()
-	out := proto.Clone(src).(*planpb.PlanFile)
+	out := proto.CloneOf(src)
 	out.PlanHash = ""
 	for _, prog := range out.Programs {
 		for _, seg := range prog.Segments {

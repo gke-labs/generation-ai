@@ -309,7 +309,7 @@ func PlanHash(p *planpb.PlanFile) (string, error) {
 	if p == nil {
 		return "", errors.New("cannot compute hash of nil plan")
 	}
-	clone := proto.Clone(p).(*planpb.PlanFile)
+	clone := proto.CloneOf(p)
 	stripForHash(clone)
 	data, err := MarshalAsJSON(clone)
 	if err != nil {
@@ -347,7 +347,7 @@ func EagerFallbackPlan(plan *planpb.PlanFile) (*planpb.PlanFile, error) {
 	if plan == nil {
 		return nil, nil
 	}
-	fallback := proto.Clone(plan).(*planpb.PlanFile)
+	fallback := proto.CloneOf(plan)
 	for _, prog := range fallback.Programs {
 		if prog == nil {
 			continue

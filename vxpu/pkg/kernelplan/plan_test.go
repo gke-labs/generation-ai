@@ -1112,7 +1112,7 @@ func TestTinyDeepSeekPlanSitesGPU(t *testing.T) {
 	// 2. Wide row count (rows=16) on CUDA: rows > max_rows(4) falls back from gpu-fp8-gemv
 	wideSites := make([]*planpb.CallSite, len(callSites))
 	for i, cs := range callSites {
-		clone := proto.Clone(cs).(*planpb.CallSite)
+		clone := proto.CloneOf(cs)
 		clone.Rows = 16
 		clone.RowCounts = []int32{16}
 		wideSites[i] = clone
@@ -1271,7 +1271,7 @@ func TestPlanHash_ComputesDeterministicIdentity(t *testing.T) {
 	}
 
 	// Execution measurements (Stats on PlanFile and on PlanSite) must not affect PlanHash.
-	withStats := proto.Clone(plan).(*planpb.PlanFile)
+	withStats := proto.CloneOf(plan)
 	withStats.Stats = &planpb.PlanExecutionStats{
 		MedianStepMs:       proto.Float64(12.5),
 		TokensAStreamAStep: proto.Float64(2.0),
@@ -1288,7 +1288,7 @@ func TestPlanHash_ComputesDeterministicIdentity(t *testing.T) {
 	}
 
 	// An existing PlanHash field must not affect PlanHash computation.
-	withHash := proto.Clone(plan).(*planpb.PlanFile)
+	withHash := proto.CloneOf(plan)
 	withHash.PlanHash = "existing_different_hash"
 	hWithHash, err := PlanHash(withHash)
 	if err != nil {
@@ -1299,7 +1299,7 @@ func TestPlanHash_ComputesDeterministicIdentity(t *testing.T) {
 	}
 
 	// Build provenance (TreeCommit) must not affect PlanHash computation.
-	withOtherCommit := proto.Clone(plan).(*planpb.PlanFile)
+	withOtherCommit := proto.CloneOf(plan)
 	withOtherCommit.TreeCommit = "different_build_commit_sha"
 	hOtherCommit, err := PlanHash(withOtherCommit)
 	if err != nil {
@@ -1310,7 +1310,7 @@ func TestPlanHash_ComputesDeterministicIdentity(t *testing.T) {
 	}
 
 	// Changing knobs must produce a different hash.
-	diffKnobs := proto.Clone(plan).(*planpb.PlanFile)
+	diffKnobs := proto.CloneOf(plan)
 	diffKnobs.Programs[0].Knobs.GEMV_ROWS_MAX = proto.Int32(64)
 	hDiffKnobs, err := PlanHash(diffKnobs)
 	if err != nil {
@@ -1321,7 +1321,7 @@ func TestPlanHash_ComputesDeterministicIdentity(t *testing.T) {
 	}
 
 	// Changing sites must produce a different hash.
-	diffSites := proto.Clone(plan).(*planpb.PlanFile)
+	diffSites := proto.CloneOf(plan)
 	diffSites.Programs[0].Sites[0].Strategy = "reference"
 	hDiffSites, err := PlanHash(diffSites)
 	if err != nil {
@@ -1333,7 +1333,7 @@ func TestPlanHash_ComputesDeterministicIdentity(t *testing.T) {
 
 	// Changing a segment's package key must change the plan's identity, while
 	// changing only segment measurements must not.
-	withPkg := proto.Clone(plan).(*planpb.PlanFile)
+	withPkg := proto.CloneOf(plan)
 	withPkg.Programs[0].Segments = []*planpb.Segment{
 		{
 			Name:       "submod_0",
@@ -1349,7 +1349,7 @@ func TestPlanHash_ComputesDeterministicIdentity(t *testing.T) {
 		t.Errorf("adding segment package key produced the same hash: %s", hPkg1)
 	}
 
-	withPkgMeasured := proto.Clone(withPkg).(*planpb.PlanFile)
+	withPkgMeasured := proto.CloneOf(withPkg)
 	withPkgMeasured.Programs[0].Segments[0].TotalMeasuredTimeUs = proto.Float64(123.4)
 	withPkgMeasured.Programs[0].Sites[0].Measured = true
 	withPkgMeasured.Programs[0].Sites[0].ExecutedBodies = []*planpb.ExecutedBody{{Body: "cpu-fused", RowCounts: []int32{1}}}
@@ -1361,7 +1361,7 @@ func TestPlanHash_ComputesDeterministicIdentity(t *testing.T) {
 		t.Errorf("PlanHash with segment measurement = %s, want %s", hPkgMeasured, hPkg1)
 	}
 
-	withDiffPkg := proto.Clone(withPkg).(*planpb.PlanFile)
+	withDiffPkg := proto.CloneOf(withPkg)
 	withDiffPkg.Programs[0].Segments[0].PackageKey = "ffeeddccbbaa99887766554433221100"
 	hPkg2, err := PlanHash(withDiffPkg)
 	if err != nil {
@@ -1372,7 +1372,7 @@ func TestPlanHash_ComputesDeterministicIdentity(t *testing.T) {
 	}
 
 	// Setting Speculation must alter PlanHash, and different depths must hash differently.
-	withSpec2 := proto.Clone(plan).(*planpb.PlanFile)
+	withSpec2 := proto.CloneOf(plan)
 	withSpec2.Speculation = &planpb.SpeculationPlan{
 		Policy:        planpb.SpeculationPolicy_SPECULATION_POLICY_FIXED,
 		Depth:         2,
@@ -1388,7 +1388,7 @@ func TestPlanHash_ComputesDeterministicIdentity(t *testing.T) {
 		t.Errorf("adding speculation produced the same hash: %s", hSpec2)
 	}
 
-	withSpec3 := proto.Clone(withSpec2).(*planpb.PlanFile)
+	withSpec3 := proto.CloneOf(withSpec2)
 	withSpec3.Speculation.Depth = 3
 	hSpec3, err := PlanHash(withSpec3)
 	if err != nil {
@@ -1398,7 +1398,7 @@ func TestPlanHash_ComputesDeterministicIdentity(t *testing.T) {
 		t.Errorf("different speculation depths produced the same hash: %s", hSpec3)
 	}
 
-	withDraftA := proto.Clone(withSpec3).(*planpb.PlanFile)
+	withDraftA := proto.CloneOf(withSpec3)
 	withDraftA.Speculation.DraftProgram = ProgramNameDraft
 	withDraftA.Programs = append(withDraftA.Programs, &planpb.Program{
 		Name:     ProgramNameDraft,
@@ -1413,7 +1413,7 @@ func TestPlanHash_ComputesDeterministicIdentity(t *testing.T) {
 		t.Errorf("adding draft program produced the same hash: %s", hDraftA)
 	}
 
-	withDraftB := proto.Clone(withDraftA).(*planpb.PlanFile)
+	withDraftB := proto.CloneOf(withDraftA)
 	withDraftB.Programs[1].Artifact = "/artifacts/qwen3-1.7b"
 	hDraftB, err := PlanHash(withDraftB)
 	if err != nil {

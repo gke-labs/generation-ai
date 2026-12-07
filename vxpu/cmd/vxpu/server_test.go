@@ -575,7 +575,7 @@ func (s *stubEngineServer) ExplainModel(context.Context, *pb.ExplainModelRequest
 func (s *stubEngineServer) RegisterModel(_ context.Context, req *pb.RegisterModelRequest) (*pb.RegisterModelResponse, error) {
 	s.registerCalls.Add(1)
 	s.mu.Lock()
-	s.lastRegisterReq = proto.Clone(req).(*pb.RegisterModelRequest)
+	s.lastRegisterReq = proto.CloneOf(req)
 	s.mu.Unlock()
 	rev := req.GetRevision()
 	if rev == "" {
@@ -598,11 +598,11 @@ func (s *stubEngineServer) StartImportJob(_ context.Context, req *pb.StartImport
 	reg := req.GetRequest()
 	s.registerCalls.Add(1)
 	s.mu.Lock()
-	s.lastRegisterReq = proto.Clone(reg).(*pb.RegisterModelRequest)
+	s.lastRegisterReq = proto.CloneOf(reg)
 	override := s.startJobResp
 	s.mu.Unlock()
 	if override != nil {
-		return proto.Clone(override).(*pb.Job), nil
+		return proto.CloneOf(override), nil
 	}
 	rev := reg.GetRevision()
 	if rev == "" {
@@ -649,7 +649,7 @@ func (s *stubEngineServer) GetJob(_ context.Context, req *pb.GetJobRequest) (*pb
 	} else {
 		s.jobPollIdx[req.GetId()] = idx + 1
 	}
-	return proto.Clone(seq[idx]).(*pb.Job), nil
+	return proto.CloneOf(seq[idx]), nil
 }
 
 func (s *stubEngineServer) ListJobs(_ context.Context, req *pb.ListJobsRequest) (*pb.ListJobsResponse, error) {
@@ -659,7 +659,7 @@ func (s *stubEngineServer) ListJobs(_ context.Context, req *pb.ListJobsRequest) 
 	if s.listJobsResp == nil {
 		return &pb.ListJobsResponse{}, nil
 	}
-	return proto.Clone(s.listJobsResp).(*pb.ListJobsResponse), nil
+	return proto.CloneOf(s.listJobsResp), nil
 }
 
 func (s *stubEngineServer) ListModels(context.Context, *pb.ListModelsRequest) (*pb.ListModelsResponse, error) {
@@ -667,7 +667,7 @@ func (s *stubEngineServer) ListModels(context.Context, *pb.ListModelsRequest) (*
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.listModelsResp != nil {
-		return proto.Clone(s.listModelsResp).(*pb.ListModelsResponse), nil
+		return proto.CloneOf(s.listModelsResp), nil
 	}
 	return &pb.ListModelsResponse{}, nil
 }

@@ -1001,7 +1001,7 @@ func TestMeasuredVsPredictedOverlayAndLiveMetrics(t *testing.T) {
 	}
 
 	// Verify a live instance whose PlanHash matches a benchmark mode is deduplicated.
-	detailDup := proto.Clone(detail).(*pb.ModelDetail)
+	detailDup := proto.CloneOf(detail)
 	detailDup.Benchmarks[0].Modes[1].PlanHash = "plan-opt-1111"
 	detailDup.Instances[0].PlanHash = "plan-opt-1111"
 	dedupPoints := buildMeasuredHardwarePoints(detailDup)
@@ -1504,7 +1504,7 @@ func TestModelHardwarePlanLiveRoutes(t *testing.T) {
 			Probe:    machines.ProbeOf(a100),
 			Machine:  a100,
 		}
-		refusedPlan := proto.Clone(plan).(*planpb.PlanFile)
+		refusedPlan := proto.CloneOf(plan)
 		refusedPlan.PlanHash = "refused-plan-hash"
 		s.keyModel["inst-a100-refused"] = s.registeredModels["org/model"]
 		s.reconciler.instances.Store("inst-a100-refused", &instanceState{
@@ -1589,7 +1589,7 @@ func TestModelHardwarePlanLiveRoutes(t *testing.T) {
 
 	// 7. Observed plan with default PLAN_GOAL_PASS_THROUGH (enum value 0) still displays its goal in HTML.
 	t.Run("pass-through goal renders in model_plan.html subtitle", func(t *testing.T) {
-		ptPlan := proto.Clone(plan).(*planpb.PlanFile)
+		ptPlan := proto.CloneOf(plan)
 		ptPlan.Goal = planpb.PlanGoal_PLAN_GOAL_PASS_THROUGH
 		ptPlan.PlanHash = "passthrough-hash"
 		g4, lookupErr := machines.Lookup("g4-standard-48")

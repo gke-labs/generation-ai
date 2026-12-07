@@ -789,7 +789,7 @@ func testByName(t *testing.T, h *Harness, gitRoot, vxpuBin string, env []string)
 
 	// (b) with a changed expected token, the load is refused naming prompt and position
 	mutatedGoldenFile := filepath.Join(t.TempDir(), "tiny_llama_mutated_golden.json")
-	mutatedDoc := proto.Clone(goldenDoc).(*planpb.GoldenFile)
+	mutatedDoc := proto.CloneOf(goldenDoc)
 	mutatedDoc.Prompts[0].Tokens[0] = 99999
 	if err := kernelplan.WriteGoldenFile(mutatedGoldenFile, mutatedDoc); err != nil {
 		t.Fatalf("writing mutated golden file: %v", err)

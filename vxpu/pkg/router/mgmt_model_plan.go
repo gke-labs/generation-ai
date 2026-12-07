@@ -356,7 +356,7 @@ func evaluateHardwarePlanEstimate(
 	if est == nil {
 		return nil, planner.StepCostModel{}, false, fmt.Errorf("%w: no hardware estimate available for %q on %q", errHardwarePlanUnavailable, detail.GetModel(), m.Name)
 	}
-	est = proto.Clone(est).(*pb.HardwareEstimate)
+	est = proto.CloneOf(est)
 	est.IsCurrent = isCurrent
 
 	return &pb.ModelHardwarePlan{
@@ -561,7 +561,7 @@ func cloneMeasuredForMachine(measured []*pb.MeasuredHardwarePoint, machine strin
 		if pt.GetMachine() != machine {
 			continue
 		}
-		out = append(out, proto.Clone(pt).(*pb.MeasuredHardwarePoint))
+		out = append(out, proto.CloneOf(pt))
 	}
 	return out
 }

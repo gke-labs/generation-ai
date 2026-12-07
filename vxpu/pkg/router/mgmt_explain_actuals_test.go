@@ -524,7 +524,7 @@ func TestExplainActuals_HTMLJSONAndMergeSitePreservation(t *testing.T) {
 	snapModeledOnly := filepath.Join(tmp, "snap-modeled")
 	mergedDir := filepath.Join(tmp, "merged")
 
-	modeledPlan := proto.Clone(hwPlan).(*pb.ModelHardwarePlan)
+	modeledPlan := proto.CloneOf(hwPlan)
 	modeledPlan.ExplainTree = buildExplainTree(explainTreeInput{
 		Model:        "Qwen/Qwen3-30B-A3B-GPTQ-Int4",
 		Machine:      m.Name,

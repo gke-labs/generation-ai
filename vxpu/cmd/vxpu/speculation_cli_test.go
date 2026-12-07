@@ -735,7 +735,7 @@ export_artifact(draft_model, draft_art, max_cache_len=64)
 	// latencies, and load the resulting speculative plan through vxpu-router.
 	loadPlan := chosenPlan
 	if loadPlan.GetSpeculation().GetDepth() == 0 {
-		calRec := proto.Clone(specRec).(*planpb.PlanFile)
+		calRec := proto.CloneOf(specRec)
 		calRec.Stats.MedianDraftMs = proto.Float64(3.0)
 		calRec.Stats.MedianVerifyMs = proto.Float64(13.0)
 		calRecBytes, err := kernelplan.Marshal(calRec)

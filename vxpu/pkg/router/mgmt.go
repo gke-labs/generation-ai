@@ -693,7 +693,7 @@ func (s *Server) InstanceModelTree(key string) (*planpb.ModelTree, error) {
 	} else {
 		for _, seg := range kernelplan.PrimaryProgram(data.Plan).GetSegments() {
 			if seg != nil {
-				segments = append(segments, proto.Clone(seg).(*planpb.Segment))
+				segments = append(segments, proto.CloneOf(seg))
 			}
 		}
 	}

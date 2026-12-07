@@ -810,7 +810,7 @@ func (f *fakeCompilerRPC) Compile(ctx context.Context, req *pb.CompileRequest) (
 	var present []*planpb.Package
 	for _, p := range req.GetPackages() {
 		f.store.putPackage(req.GetModel(), p.GetKey())
-		present = append(present, proto.Clone(p).(*planpb.Package))
+		present = append(present, proto.CloneOf(p))
 	}
 	return &pb.CompileResponse{Report: &planpb.PackageReport{Present: present}}, nil
 }
@@ -844,7 +844,7 @@ func TestPackageBuild_LocalAgentModeAndWaiterRetryOnLeaderFailure(t *testing.T) 
 			var present []*planpb.Package
 			for _, p := range req.GetPackages() {
 				st.putPackage(req.GetModel(), p.GetKey())
-				present = append(present, proto.Clone(p).(*planpb.Package))
+				present = append(present, proto.CloneOf(p))
 			}
 			return &pb.CompileResponse{Report: &planpb.PackageReport{Present: present}}, nil
 		},

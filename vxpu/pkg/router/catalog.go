@@ -761,7 +761,7 @@ func (s *Server) loadByName(ctx context.Context, model, revision string, allowFa
 		var req *pb.LoadModelRequest
 		if known {
 			if prev, ok := s.reconciler.Desired(key); ok && prev.Request != nil {
-				req = proto.Clone(prev.Request).(*pb.LoadModelRequest)
+				req = proto.CloneOf(prev.Request)
 				req.Plan = hints
 			}
 		}

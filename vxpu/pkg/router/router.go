@@ -1135,7 +1135,7 @@ func (s *Server) loadExternalArtifact(ctx context.Context, req *pb.LoadModelRequ
 		return "", err
 	}
 
-	reqCopy := proto.Clone(req).(*pb.LoadModelRequest)
+	reqCopy := proto.CloneOf(req)
 	reqCopy.ManifestJson = rewrittenManifestJSON
 
 	endpoint := s.pickExternalExecutor(modelKey)
@@ -1473,7 +1473,7 @@ func (s *Server) proxyChat(ctx context.Context, modelKey, backendSessionID strin
 	client := pb.NewExecutorClient(conn)
 
 	backend := &pb.ExecuteChatRequest{
-		Request:   proto.Clone(chatReq).(*pb.ChatRequest),
+		Request:   proto.CloneOf(chatReq),
 		Telemetry: telemetry,
 	}
 	backend.Request.SessionId = backendSessionID
@@ -1570,7 +1570,7 @@ func (s *Server) proxyGenerate(ctx context.Context, modelKey, backendSessionID s
 	client := pb.NewExecutorClient(conn)
 
 	backend := &pb.ExecuteRequest{
-		Request:            proto.Clone(genReq).(*pb.GenerateRequest),
+		Request:            proto.CloneOf(genReq),
 		Telemetry:          telemetry,
 		RecordRun:          recordRun,
 		ProfileDecodeSteps: profileDecodeSteps,
@@ -1719,7 +1719,7 @@ func (s *Server) recordInstanceProfile(key string, profile *pb.DecodeKernelProfi
 	}
 	var treeSnap *planpb.ModelTree
 	if tree, err := s.InstanceModelTree(key); err == nil && tree != nil {
-		treeSnap = proto.Clone(tree).(*planpb.ModelTree)
+		treeSnap = proto.CloneOf(tree)
 	}
 	planHash := profile.GetPlanHash()
 	if planHash == "" && s.reconciler != nil {
@@ -1734,7 +1734,7 @@ func (s *Server) recordInstanceProfile(key string, profile *pb.DecodeKernelProfi
 		s.instanceMetrics = make(map[string]instanceLiveMetrics)
 	}
 	m := s.instanceMetrics[key]
-	m.decodeProfile = proto.Clone(profile).(*pb.DecodeKernelProfile)
+	m.decodeProfile = proto.CloneOf(profile)
 	m.profilePlanHash = planHash
 	if m.lastMsPerToken > 0 {
 		m.profileMeasuredStepMs = m.lastMsPerToken
@@ -1761,9 +1761,9 @@ func (s *Server) instanceDecodeProfile(key string) (*pb.DecodeKernelProfile, str
 	}
 	var treeCopy *planpb.ModelTree
 	if m.profileTree != nil {
-		treeCopy = proto.Clone(m.profileTree).(*planpb.ModelTree)
+		treeCopy = proto.CloneOf(m.profileTree)
 	}
-	return proto.Clone(m.decodeProfile).(*pb.DecodeKernelProfile), m.profilePlanHash, m.profileMeasuredStepMs, treeCopy
+	return proto.CloneOf(m.decodeProfile), m.profilePlanHash, m.profileMeasuredStepMs, treeCopy
 }
 
 // resetInstanceLatencyMetrics clears unprofiled request latency counters when an

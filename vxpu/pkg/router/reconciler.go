@@ -510,8 +510,8 @@ func desiredEqual(a, b InstanceDesired, alreadyCompiled bool) bool {
 	// Only bump generation for an AllowFallback change when transitioning from
 	// false to true before the compiled plan is active.
 	if alreadyCompiled || allowFallbackEnabled(a.Request.AllowFallback) || !allowFallbackEnabled(b.Request.AllowFallback) {
-		aClone := proto.Clone(a.Request).(*pb.LoadModelRequest)
-		bClone := proto.Clone(b.Request).(*pb.LoadModelRequest)
+		aClone := proto.CloneOf(a.Request)
+		bClone := proto.CloneOf(b.Request)
 		aClone.AllowFallback = nil
 		bClone.AllowFallback = nil
 		return proto.Equal(aClone, bClone)
@@ -686,7 +686,7 @@ func (r *ModelReconciler) InstancePlan(key string) (InstancePlanData, bool) {
 	}
 	var planCopy *planpb.PlanFile
 	if plan != nil {
-		planCopy = proto.Clone(plan).(*planpb.PlanFile)
+		planCopy = proto.CloneOf(plan)
 	}
 	return InstancePlanData{
 		Key:          key,
@@ -1060,8 +1060,8 @@ func (r *ModelReconciler) Reconcile(ctx context.Context, key string) error {
 		if reqCopy.PlanFile != nil {
 			r.mu.Lock()
 			if inst.desired != nil && inst.desired.Generation == desired.Generation {
-				inst.plan = proto.Clone(reqCopy.PlanFile).(*planpb.PlanFile)
-				inst.optimalPlan = proto.Clone(reqCopy.PlanFile).(*planpb.PlanFile)
+				inst.plan = proto.CloneOf(reqCopy.PlanFile)
+				inst.optimalPlan = proto.CloneOf(reqCopy.PlanFile)
 			}
 			r.mu.Unlock()
 		}
@@ -1078,7 +1078,7 @@ func (r *ModelReconciler) Reconcile(ctx context.Context, key string) error {
 				if err != nil {
 					return status.Errorf(codes.Internal, "deriving eager fallback plan: %v", err)
 				}
-				fallbackReq := proto.Clone(reqCopy).(*pb.LoadModelRequest)
+				fallbackReq := proto.CloneOf(reqCopy)
 				fallbackReq.PlanFile = fallbackPlan
 				if desired.ByName {
 					fallbackReq.Plan = desired.Request.GetPlan()
@@ -1086,8 +1086,8 @@ func (r *ModelReconciler) Reconcile(ctx context.Context, key string) error {
 				}
 				r.mu.Lock()
 				if inst.desired != nil && inst.desired.Generation == desired.Generation {
-					inst.plan = proto.Clone(fallbackPlan).(*planpb.PlanFile)
-					inst.optimalPlan = proto.Clone(reqCopy.PlanFile).(*planpb.PlanFile)
+					inst.plan = proto.CloneOf(fallbackPlan)
+					inst.optimalPlan = proto.CloneOf(reqCopy.PlanFile)
 				}
 				r.mu.Unlock()
 				loadingFallback = true
@@ -1138,7 +1138,7 @@ func (r *ModelReconciler) Reconcile(ctx context.Context, key string) error {
 	fallbackBuildErr := inst.fallbackBuildErr
 	var optimalPlan *planpb.PlanFile
 	if inst.optimalPlan != nil {
-		optimalPlan = proto.Clone(inst.optimalPlan).(*planpb.PlanFile)
+		optimalPlan = proto.CloneOf(inst.optimalPlan)
 	}
 	r.mu.RUnlock()
 
@@ -1205,7 +1205,7 @@ func (r *ModelReconciler) prepareLoadRequest(ctx context.Context, inst *instance
 	if desired.Request == nil {
 		return reqCopy, nil
 	}
-	reqCopy = proto.Clone(desired.Request).(*pb.LoadModelRequest)
+	reqCopy = proto.CloneOf(desired.Request)
 	if reqCopy.ManifestJson != "" {
 		rewritten, err := r.resolveRewrittenManifest(ctx, inst, desired)
 		if err != nil {
@@ -1282,7 +1282,7 @@ func (r *ModelReconciler) tryUpgradeFallback(ctx context.Context, key string, in
 		r.recordFallbackBuildFailure(ctx, key, inst, desired, optimalPlan, reportedPlanHash, err, "Preparing compiled upgrade request failed while serving eager fallback")
 		return nil
 	}
-	upgradeReq.PlanFile = proto.Clone(optimalPlan).(*planpb.PlanFile)
+	upgradeReq.PlanFile = proto.CloneOf(optimalPlan)
 
 	r.mu.RLock()
 	var info *executorInfo
@@ -1361,7 +1361,7 @@ func (r *ModelReconciler) tryUpgradeFallback(ctx context.Context, key string, in
 
 	r.mu.Lock()
 	if inst.desired != nil && inst.desired.Generation == desired.Generation {
-		inst.plan = proto.Clone(optimalPlan).(*planpb.PlanFile)
+		inst.plan = proto.CloneOf(optimalPlan)
 	}
 	inst.fallbackActive = false
 	inst.fallbackBuildFailed = false

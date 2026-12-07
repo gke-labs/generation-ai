@@ -33,6 +33,7 @@ This file provides context and instructions for LLM coding agents working on the
     - Do not add retry loops, sleep-and-poll loops, or detached contexts inside request handlers.
 - **Protos and APIs**:
     - Define exchanged and on-disk formats in protobuf and serialize them with `protojson`.
+    - Use `proto.CloneOf` instead of `proto.Clone` to clone protobuf messages without type assertions.
     - Give every proto message, field, and option a clear comment that defines what it means and what follows from it.
     - Return repeated `Info` messages rather than scalar maps for descriptive replies.
     - Do not add backward-compatibility or migration machinery before 1.0.
