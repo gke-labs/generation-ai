@@ -41,6 +41,25 @@ import (
 // weight caching or executor weight rehydration).
 var errInstanceLoading = stderrors.New("instance is loading on executor")
 
+// errFallbackUpgrading indicates that an instance is actively serving on its
+// eager fallback plan while missing compiled packages build in the background
+// or wait for in-flight turns to finish before hot-upgrading.
+var errFallbackUpgrading = stderrors.New("instance serving eager fallback while upgrading")
+
+// allowFallbackEnabled reports whether an optional allow_fallback flag allows
+// serving on the eager fallback plan (default true when unset).
+func allowFallbackEnabled(v *bool) bool {
+	return v == nil || *v
+}
+
+// desiredAllowFallback reports whether desired allows eager fallback loading.
+func desiredAllowFallback(desired *InstanceDesired) bool {
+	if desired == nil || desired.Request == nil {
+		return true
+	}
+	return allowFallbackEnabled(desired.Request.AllowFallback)
+}
+
 // runtimeDeadError wraps an exit error reported by the agent process table.
 type runtimeDeadError struct {
 	err error
@@ -91,6 +110,23 @@ type InstanceStatus struct {
 
 	// PlanHash is the identity of the plan the executor reported for the loaded instance.
 	PlanHash string
+
+	// ServingFallback reports whether the instance is currently serving on an
+	// uncompiled eager fallback plan while optimal compiled packages build in
+	// the background.
+	ServingFallback bool
+
+	// TargetPlanHash is the canonical plan_hash of the optimal compiled plan
+	// while the instance is compiling packages, serving fallback, or upgrading.
+	TargetPlanHash string
+
+	// CompilingPackages reports whether the reconciler is waiting on background
+	// package compilation without serving an eager fallback plan.
+	CompilingPackages bool
+
+	// Upgrading reports whether the reconciler is hot-upgrading the executor from
+	// the eager fallback plan to the optimal compiled plan.
+	Upgrading bool
 }
 
 func (s InstanceStatus) String() string {
@@ -125,8 +161,8 @@ type InstanceDesired struct {
 }
 
 // instanceState holds everything the reconciler knows about one model instance.
-// ModelReconciler.mu guards all fields except lastUsed, which uses atomic
-// operations so Touch records activity without acquiring mu.
+// ModelReconciler.mu guards all fields except lastUsed (atomic) and the turn
+// gate fields guarded by turnMu so request paths never acquire r.mu.
 type instanceState struct {
 	// desired holds the desired specification for this instance, or nil when none is set.
 	desired *InstanceDesired
@@ -134,22 +170,66 @@ type instanceState struct {
 	status InstanceStatus
 	// endpoint holds the last resolved executor endpoint for this instance.
 	endpoint string
-	// plan holds the most recent execution plan emitted or supplied for this instance's load.
+	// plan holds the active execution plan loaded or emitted for this instance.
 	plan *planpb.PlanFile
+	// optimalPlan holds the optimal compiled plan before any eager fallback rewrite.
+	optimalPlan *planpb.PlanFile
+	// cachedInfo caches the probed executor hardware info for cachedInfoEndpoint.
+	cachedInfo *executorInfo
+	// cachedInfoEndpoint is the endpoint that cachedInfo was probed from.
+	cachedInfoEndpoint string
 	// loadedGen records the generation that finished loading on an executor.
 	loadedGen int64
 	// verifiedGen records the generation that passed verification checks.
 	verifiedGen int64
 	// passedGen records the latest generation that reached Passed.
 	passedGen int64
+	// fallbackActive reports whether loadedGen is serving the eager fallback plan.
+	fallbackActive bool
+	// upgrading reports whether loadedGen is hot-upgrading from eager fallback to optimalPlan.
+	upgrading bool
+	// fallbackBuildFailed records that background compilation terminally failed while serving fallback.
+	fallbackBuildFailed bool
+	// fallbackBuildErr records the terminal background compilation error when fallbackBuildFailed is true.
+	fallbackBuildErr error
 	// lastUsed stores monotonic nanoseconds since the reconciler epoch for keep-alive tracking.
 	lastUsed atomic.Int64
+	// turnMu guards inFlight, upgradePending, and upgradeBlocked to coordinate
+	// active inference turns with hot-upgrade swaps.
+	turnMu sync.Mutex
+	// inFlight counts active inference turns executing on this instance.
+	inFlight int
+	// upgradePending reports whether a hot-upgrade is waiting for inFlight to reach zero.
+	upgradePending bool
+	// upgradeBlocked prevents new turns from starting while a hot-upgrade swaps the executor plan.
+	upgradeBlocked bool
 	// rewrite tracks an in-flight or completed background manifest rewrite.
 	rewrite *manifestRewrite
 	// teardown reports whether the reconciler removed desired state and still needs to tear down this instance.
 	teardown bool
 	// notify wakes blocked Wait callers when status or desired state changes.
 	notify chan struct{}
+}
+
+func (inst *instanceState) setUpgradeBlocked(blocked bool) {
+	inst.turnMu.Lock()
+	inst.upgradeBlocked = blocked
+	if !blocked {
+		inst.upgradePending = false
+	}
+	inst.turnMu.Unlock()
+}
+
+func (inst *instanceState) tryClaimUpgradeGate() bool {
+	inst.turnMu.Lock()
+	defer inst.turnMu.Unlock()
+	if inst.inFlight > 0 {
+		inst.upgradePending = true
+		return false
+	}
+	inst.upgradePending = false
+	inst.upgradeBlocked = true
+	return true
 }
 
 func (inst *instanceState) notifyLocked() {
@@ -168,9 +248,19 @@ func (inst *instanceState) cancelRewriteLocked() {
 	}
 }
 
+func (inst *instanceState) resetFallbackLocked() {
+	inst.optimalPlan = nil
+	inst.fallbackActive = false
+	inst.upgrading = false
+	inst.fallbackBuildFailed = false
+	inst.fallbackBuildErr = nil
+	inst.setUpgradeBlocked(false)
+}
+
 func (inst *instanceState) deleteDesiredLocked() {
 	inst.desired = nil
 	inst.plan = nil
+	inst.resetFallbackLocked()
 	inst.loadedGen, inst.verifiedGen, inst.passedGen = 0, 0, 0
 	inst.status = InstanceStatus{}
 	inst.cancelRewriteLocked()
@@ -217,6 +307,10 @@ type ModelReconciler struct {
 
 	// keepAlive is how long an idle instance remains desired before removal.
 	keepAlive time.Duration
+
+	// localBuilds tracks asynchronous local-agent package compilations keyed by
+	// their deterministic build identity. Guarded by mu.
+	localBuilds map[string]*localPackageBuild
 
 	// stopCancel cancels the loop context and any background rewrites when Stop runs.
 	stopCancel context.CancelFunc
@@ -321,6 +415,48 @@ func (r *ModelReconciler) Touch(key string) {
 	}
 }
 
+// BeginRequest increments the active inference turn counter for key and returns
+// a callback that decrements it. It returns (nil, false) when a hot-upgrade has
+// claimed the upgrade gate so callers do not dispatch a turn mid-reload.
+func (r *ModelReconciler) BeginRequest(key string) (func(), bool) {
+	inst := r.get(key)
+	if inst == nil {
+		return func() {}, true
+	}
+	inst.turnMu.Lock()
+	if inst.upgradeBlocked {
+		inst.turnMu.Unlock()
+		return nil, false
+	}
+	inst.inFlight++
+	inst.turnMu.Unlock()
+	return func() {
+		inst.turnMu.Lock()
+		inst.inFlight--
+		wake := inst.inFlight == 0 && inst.upgradePending
+		inst.turnMu.Unlock()
+		if wake {
+			r.queue.Add(key)
+		}
+	}, true
+}
+
+func (r *ModelReconciler) detachLocalBuildsLocked(key string) {
+	for buildKey, b := range r.localBuilds {
+		if b == nil {
+			delete(r.localBuilds, buildKey)
+			continue
+		}
+		delete(b.waiters, key)
+		if len(b.waiters) == 0 {
+			if b.cancel != nil {
+				b.cancel()
+			}
+			delete(r.localBuilds, buildKey)
+		}
+	}
+}
+
 // DeleteDesired removes the desired state for an instance owned by the reconciler
 // and enqueues it for teardown. Calling DeleteDesired for a key the reconciler
 // never held does nothing.
@@ -332,6 +468,7 @@ func (r *ModelReconciler) DeleteDesired(key string) {
 		return
 	}
 	inst.deleteDesiredLocked()
+	r.detachLocalBuildsLocked(key)
 	r.mu.Unlock()
 	r.server.resetInstanceMetrics(key)
 	r.limiter.Forget(key)
@@ -352,14 +489,34 @@ func (r *ModelReconciler) setStatus(ctx context.Context, key string, st Instance
 		inst.lastUsed.Store(int64(time.Since(r.epoch)))
 	}
 	inst.notifyLocked()
-	if prev.Phase != st.Phase || prev.ObservedGeneration != st.ObservedGeneration || prev.LastError != st.LastError || prev.PlanHash != st.PlanHash {
+	if prev.Phase != st.Phase || prev.ObservedGeneration != st.ObservedGeneration || prev.LastError != st.LastError || prev.PlanHash != st.PlanHash || prev.ServingFallback != st.ServingFallback || prev.TargetPlanHash != st.TargetPlanHash || prev.Upgrading != st.Upgrading {
 		klog.FromContext(ctx).Info("Instance status changed",
-			"key", key, "phase", st.Phase, "generation", st.ObservedGeneration, "plan_hash", st.PlanHash, "error", st.LastError)
+			"key", key, "phase", st.Phase, "generation", st.ObservedGeneration,
+			"plan_hash", st.PlanHash, "serving_fallback", st.ServingFallback,
+			"target_plan_hash", st.TargetPlanHash, "error", st.LastError)
 	}
 }
 
-func desiredEqual(a, b InstanceDesired) bool {
-	return a.Key == b.Key && a.Model == b.Model && a.Artifact == b.Artifact && a.ByName == b.ByName && proto.Equal(a.Golden, b.Golden) && proto.Equal(a.Request, b.Request)
+func desiredEqual(a, b InstanceDesired, alreadyCompiled bool) bool {
+	if a.Key != b.Key || a.Model != b.Model || a.Artifact != b.Artifact || a.ByName != b.ByName || !proto.Equal(a.Golden, b.Golden) {
+		return false
+	}
+	if proto.Equal(a.Request, b.Request) {
+		return true
+	}
+	if a.Request == nil || b.Request == nil {
+		return false
+	}
+	// Only bump generation for an AllowFallback change when transitioning from
+	// false to true before the compiled plan is active.
+	if alreadyCompiled || allowFallbackEnabled(a.Request.AllowFallback) || !allowFallbackEnabled(b.Request.AllowFallback) {
+		aClone := proto.Clone(a.Request).(*pb.LoadModelRequest)
+		bClone := proto.Clone(b.Request).(*pb.LoadModelRequest)
+		aClone.AllowFallback = nil
+		bClone.AllowFallback = nil
+		return proto.Equal(aClone, bClone)
+	}
+	return false
 }
 
 // SetDesired registers or updates desired state for an instance and enqueues it.
@@ -380,6 +537,7 @@ func (r *ModelReconciler) SetDesired(desired InstanceDesired) int64 {
 			otherKey, other := k.(string), v.(*instanceState)
 			if otherKey != desired.Key && other.desired != nil {
 				other.deleteDesiredLocked()
+				r.detachLocalBuildsLocked(otherKey)
 				r.limiter.Forget(otherKey)
 				r.queue.Add(otherKey)
 				evicted = append(evicted, otherKey)
@@ -391,7 +549,8 @@ func (r *ModelReconciler) SetDesired(desired InstanceDesired) int64 {
 	inst.teardown = false
 	desired.Generation = 1
 	if inst.desired != nil {
-		if desiredEqual(*inst.desired, desired) {
+		alreadyCompiled := inst.status.Phase == InstancePhasePassed && !inst.status.ServingFallback
+		if desiredEqual(*inst.desired, desired, alreadyCompiled) {
 			inst.lastUsed.Store(int64(time.Since(r.epoch)))
 			if inst.status.Phase != InstancePhasePassed && inst.status.Phase != InstancePhaseRefused {
 				if inst.status.Phase == InstancePhaseFailed {
@@ -412,6 +571,7 @@ func (r *ModelReconciler) SetDesired(desired InstanceDesired) int64 {
 	}
 	inst.desired = &desired
 	inst.plan = nil
+	inst.resetFallbackLocked()
 	inst.cancelRewriteLocked()
 	if inst.status.Phase != InstancePhaseLoading {
 		inst.status = InstanceStatus{Phase: InstancePhaseNotLoaded, ObservedGeneration: desired.Generation}
@@ -540,10 +700,7 @@ func (r *ModelReconciler) InstancePlan(key string) (InstancePlanData, bool) {
 	}, true
 }
 
-// Wait waits until the instance reaches a terminal phase (Passed, Refused, or Failed)
-// for gen (or a newer generation), until desired state is removed, until the reconciler
-// stops, or until ctx ends.
-func (r *ModelReconciler) Wait(ctx context.Context, key string, gen int64) (InstanceStatus, error) {
+func (r *ModelReconciler) waitUntil(ctx context.Context, key string, gen int64, ready func(InstanceStatus) bool) (InstanceStatus, error) {
 	for {
 		if ctx.Err() != nil {
 			return InstanceStatus{}, ctx.Err()
@@ -559,7 +716,7 @@ func (r *ModelReconciler) Wait(ctx context.Context, key string, gen int64) (Inst
 			return InstanceStatus{Phase: InstancePhaseNotLoaded}, status.Error(codes.Aborted, "model instance was removed")
 		}
 		st := inst.status
-		if st.ObservedGeneration >= gen && (st.Phase == InstancePhasePassed || st.Phase == InstancePhaseRefused || st.Phase == InstancePhaseFailed) {
+		if st.ObservedGeneration >= gen && ready(st) {
 			r.mu.Unlock()
 			return st, nil
 		}
@@ -575,6 +732,27 @@ func (r *ModelReconciler) Wait(ctx context.Context, key string, gen int64) (Inst
 		case <-ch:
 		}
 	}
+}
+
+// Wait waits until the instance reaches a terminal phase (Passed, Refused, or Failed)
+// for gen (or a newer generation), until desired state is removed, until the reconciler
+// stops, or until ctx ends.
+func (r *ModelReconciler) Wait(ctx context.Context, key string, gen int64) (InstanceStatus, error) {
+	return r.waitUntil(ctx, key, gen, func(st InstanceStatus) bool {
+		return st.Phase == InstancePhasePassed || st.Phase == InstancePhaseRefused || st.Phase == InstancePhaseFailed
+	})
+}
+
+// WaitCompiled waits until the instance reaches a compiled Passed state
+// (ServingFallback == false) for gen (or newer), fails/refuses, or encounters a
+// terminal package compile failure while serving eager fallback.
+func (r *ModelReconciler) WaitCompiled(ctx context.Context, key string, gen int64) (InstanceStatus, error) {
+	return r.waitUntil(ctx, key, gen, func(st InstanceStatus) bool {
+		if st.Phase == InstancePhaseRefused || st.Phase == InstancePhaseFailed {
+			return true
+		}
+		return st.Phase == InstancePhasePassed && (!st.ServingFallback || st.LastError != nil)
+	})
 }
 
 // Reconcile step outcomes fall into three categories for the loop:
@@ -666,6 +844,12 @@ func (r *ModelReconciler) markStopped() (alreadyStopped bool, remaining int, can
 		inst.notifyLocked()
 		return true
 	})
+	for k, b := range r.localBuilds {
+		if b != nil && b.cancel != nil {
+			b.cancel()
+		}
+		delete(r.localBuilds, k)
+	}
 	return alreadyStopped, remaining, cancel
 }
 
@@ -678,6 +862,7 @@ func (r *ModelReconciler) resync(ctx context.Context) {
 		if inst.desired != nil {
 			if inst.isExpiredLocked(r.keepAlive, nowNanos) {
 				inst.deleteDesiredLocked()
+				r.detachLocalBuildsLocked(key)
 				expired = append(expired, key)
 			} else {
 				active = append(active, key)
@@ -747,6 +932,11 @@ func (r *ModelReconciler) handleResult(ctx context.Context, key string, err erro
 		}
 		return
 	}
+	if stderrors.Is(err, errFallbackUpgrading) {
+		r.limiter.Forget(key)
+		r.queue.AddAfter(key, r.pollInterval)
+		return
+	}
 	if stderrors.Is(err, errInstanceLoading) {
 		r.queue.AddAfter(key, r.pollInterval)
 		return
@@ -811,31 +1001,37 @@ func (r *ModelReconciler) Reconcile(ctx context.Context, key string) error {
 	if loadResp.State == pb.LoadState_LOAD_STATE_FAILED && loadedGen == desired.Generation {
 		r.mu.Lock()
 		inst.loadedGen = 0
+		inst.fallbackActive = false
+		inst.upgrading = false
+		inst.setUpgradeBlocked(false)
 		r.mu.Unlock()
 		return fmt.Errorf("model load failed on executor: %s", loadResp.Error)
 	}
 	if loadResp.State == pb.LoadState_LOAD_STATE_LOADING {
-		r.setStatus(ctx, key, InstanceStatus{Phase: InstancePhaseLoading, ObservedGeneration: desired.Generation})
+		r.mu.RLock()
+		upgrading := inst.upgrading
+		targetHash := inst.optimalPlan.GetPlanHash()
+		r.mu.RUnlock()
+		r.setStatus(ctx, key, InstanceStatus{
+			Phase:              InstancePhaseLoading,
+			ObservedGeneration: desired.Generation,
+			TargetPlanHash:     targetHash,
+			Upgrading:          upgrading,
+		})
 		return r.handleRPCErr(ctx, agentClient, inst, errInstanceLoading)
 	}
 
 	if loadResp.State != pb.LoadState_LOAD_STATE_READY || loadedGen != desired.Generation {
-		r.setStatus(ctx, key, InstanceStatus{Phase: InstancePhaseLoading, ObservedGeneration: desired.Generation})
-		reqCopy := &pb.LoadModelRequest{}
-		if desired.Request != nil {
-			reqCopy = proto.Clone(desired.Request).(*pb.LoadModelRequest)
-			if reqCopy.ManifestJson != "" {
-				rewritten, err := r.resolveRewrittenManifest(ctx, inst, desired)
-				if err != nil {
-					return err
-				}
-				reqCopy.ManifestJson = rewritten
-			}
+		if cur := r.Status(key); cur.Phase != InstancePhaseLoading || cur.ObservedGeneration != desired.Generation {
+			r.setStatus(ctx, key, InstanceStatus{Phase: InstancePhaseLoading, ObservedGeneration: desired.Generation})
+		}
+		reqCopy, err := r.prepareLoadRequest(ctx, inst, desired)
+		if err != nil {
+			return err
 		}
 		var info *executorInfo
 		if desired.ByName || (desired.Request != nil && desired.Request.ManifestJson != "" && reqCopy.PlanFile == nil) {
-			var err error
-			info, err = r.server.describeExecutor(ctx, execClient, endpoint)
+			info, err = r.describeAndCacheExecutor(ctx, inst, execClient, endpoint)
 			if err != nil {
 				return r.handleRPCErr(ctx, agentClient, inst, err)
 			}
@@ -855,30 +1051,69 @@ func (r *ModelReconciler) Reconcile(ctx context.Context, key string) error {
 			}
 			reqCopy.PlanFile = planFile
 		}
+		if reqCopy.PlanFile != nil && reqCopy.PlanFile.GetPlanHash() == "" && len(planPackageKeys(reqCopy.PlanFile)) > 0 {
+			if err := kernelplan.EnsurePlanIdentity(reqCopy.PlanFile); err != nil {
+				r.setStatus(ctx, key, InstanceStatus{Phase: InstancePhaseRefused, LastError: status.Errorf(codes.InvalidArgument, "plan identity: %v", err), ObservedGeneration: desired.Generation})
+				return nil
+			}
+		}
 		if reqCopy.PlanFile != nil {
-			planCopy := proto.Clone(reqCopy.PlanFile).(*planpb.PlanFile)
 			r.mu.Lock()
 			if inst.desired != nil && inst.desired.Generation == desired.Generation {
-				inst.plan = planCopy
+				inst.plan = proto.Clone(reqCopy.PlanFile).(*planpb.PlanFile)
+				inst.optimalPlan = proto.Clone(reqCopy.PlanFile).(*planpb.PlanFile)
 			}
 			r.mu.Unlock()
 		}
 		if desired.ByName {
-			reqCopy.Plan = stripPlanReplacedSwitches(
-				r.server.planLoad(ctx, desired.Model, []byte(reqCopy.ManifestJson),
-					[]byte(reqCopy.BindingJson), reqCopy.PrefillGraph, reqCopy.DecodeGraph, reqCopy.Plan, info, reqCopy.PlanFile),
-				reqCopy.PlanFile,
-			)
+			r.applyByNamePlan(ctx, desired, reqCopy, info)
 		}
-		if err := r.stagePlanPackages(ctx, agentClient, execClient, endpoint, desired, reqCopy, info, placement); err != nil {
-			if isRefusal(err) {
-				r.setStatus(ctx, key, InstanceStatus{Phase: InstancePhaseRefused, LastError: err, ObservedGeneration: desired.Generation})
+		loadingFallback := false
+		loadReq := reqCopy
+		stageErr := r.stagePlanPackages(ctx, agentClient, execClient, endpoint, desired, reqCopy, &info, placement)
+		r.cacheExecutorInfo(inst, endpoint, info)
+		if stageErr != nil {
+			if stderrors.Is(stageErr, errInstanceLoading) && desiredAllowFallback(desired) && len(planPackageKeys(reqCopy.GetPlanFile())) > 0 {
+				fallbackPlan, err := kernelplan.EagerFallbackPlan(reqCopy.GetPlanFile())
+				if err != nil {
+					return status.Errorf(codes.Internal, "deriving eager fallback plan: %v", err)
+				}
+				fallbackReq := proto.Clone(reqCopy).(*pb.LoadModelRequest)
+				fallbackReq.PlanFile = fallbackPlan
+				if desired.ByName {
+					fallbackReq.Plan = desired.Request.GetPlan()
+					r.applyByNamePlan(ctx, desired, fallbackReq, info)
+				}
+				r.mu.Lock()
+				if inst.desired != nil && inst.desired.Generation == desired.Generation {
+					inst.plan = proto.Clone(fallbackPlan).(*planpb.PlanFile)
+					inst.optimalPlan = proto.Clone(reqCopy.PlanFile).(*planpb.PlanFile)
+				}
+				r.mu.Unlock()
+				loadingFallback = true
+				loadReq = fallbackReq
+				klog.FromContext(ctx).Info("Loading eager fallback plan on executor while compiled packages build",
+					"key", key, "generation", desired.Generation, "model", desired.Model,
+					"fallback_plan_hash", fallbackPlan.GetPlanHash(), "target_plan_hash", reqCopy.GetPlanFile().GetPlanHash())
+			} else if stderrors.Is(stageErr, errInstanceLoading) {
+				r.setStatus(ctx, key, InstanceStatus{
+					Phase:              InstancePhaseLoading,
+					ObservedGeneration: desired.Generation,
+					TargetPlanHash:     reqCopy.GetPlanFile().GetPlanHash(),
+					CompilingPackages:  true,
+				})
+				return errInstanceLoading
+			} else if isRefusal(stageErr) {
+				r.setStatus(ctx, key, InstanceStatus{Phase: InstancePhaseRefused, LastError: stageErr, ObservedGeneration: desired.Generation})
 				return nil
+			} else {
+				return stageErr
 			}
-			return err
 		}
-		klog.FromContext(ctx).Info("Loading model on executor", "key", key, "generation", desired.Generation, "model", desired.Model, "plan_hash", reqCopy.GetPlanFile().GetPlanHash())
-		if _, loadErr := execClient.LoadModel(ctx, reqCopy); loadErr != nil {
+		if !loadingFallback {
+			klog.FromContext(ctx).Info("Loading model on executor", "key", key, "generation", desired.Generation, "model", desired.Model, "plan_hash", loadReq.GetPlanFile().GetPlanHash())
+		}
+		if _, loadErr := execClient.LoadModel(ctx, loadReq); loadErr != nil {
 			if isRefusal(loadErr) {
 				r.setStatus(ctx, key, InstanceStatus{Phase: InstancePhaseRefused, LastError: loadErr, ObservedGeneration: desired.Generation})
 				return nil
@@ -887,19 +1122,55 @@ func (r *ModelReconciler) Reconcile(ctx context.Context, key string) error {
 		}
 		r.mu.Lock()
 		inst.loadedGen, inst.verifiedGen = desired.Generation, 0
+		inst.fallbackActive = loadingFallback
+		inst.upgrading = false
+		inst.fallbackBuildFailed = false
+		inst.fallbackBuildErr = nil
+		inst.setUpgradeBlocked(false)
 		r.mu.Unlock()
 		return errInstanceLoading
 	}
 
+	r.mu.RLock()
+	fallbackActive := inst.fallbackActive
+	upgrading := inst.upgrading
+	fallbackBuildFailed := inst.fallbackBuildFailed
+	fallbackBuildErr := inst.fallbackBuildErr
+	var optimalPlan *planpb.PlanFile
+	if inst.optimalPlan != nil {
+		optimalPlan = proto.Clone(inst.optimalPlan).(*planpb.PlanFile)
+	}
+	r.mu.RUnlock()
+
 	reportedPlanHash := loadResp.GetPlanHash()
+	targetPlanHash := ""
+	if fallbackActive && optimalPlan != nil {
+		targetPlanHash = optimalPlan.GetPlanHash()
+	}
 	if verifiedGen != desired.Generation {
 		if desired.Golden != nil {
-			r.setStatus(ctx, key, InstanceStatus{Phase: InstancePhaseChecking, ObservedGeneration: desired.Generation, PlanHash: reportedPlanHash})
+			r.setStatus(ctx, key, InstanceStatus{
+				Phase:              InstancePhaseChecking,
+				ObservedGeneration: desired.Generation,
+				PlanHash:           reportedPlanHash,
+				ServingFallback:    fallbackActive,
+				TargetPlanHash:     targetPlanHash,
+				Upgrading:          upgrading,
+			})
 			klog.FromContext(ctx).Info("Running golden check", "key", key, "generation", desired.Generation, "model", desired.Model)
 			if err := r.server.verifyGolden(ctx, execClient, key, desired.Golden); err != nil {
 				if isRefusal(err) {
 					klog.FromContext(ctx).Error(err, "Golden check failed", "key", key, "generation", desired.Generation, "model", desired.Model)
-					r.setStatus(ctx, key, InstanceStatus{Phase: InstancePhaseRefused, LastError: err, ObservedGeneration: desired.Generation, PlanHash: reportedPlanHash})
+					r.mu.Lock()
+					inst.upgrading = false
+					inst.setUpgradeBlocked(false)
+					r.mu.Unlock()
+					r.setStatus(ctx, key, InstanceStatus{
+						Phase:              InstancePhaseRefused,
+						LastError:          err,
+						ObservedGeneration: desired.Generation,
+						PlanHash:           reportedPlanHash,
+					})
 					return nil
 				}
 				return r.handleRPCErr(ctx, agentClient, inst, err)
@@ -910,14 +1181,199 @@ func (r *ModelReconciler) Reconcile(ctx context.Context, key string) error {
 		}
 		r.mu.Lock()
 		inst.verifiedGen = desired.Generation
+		inst.upgrading = false
+		inst.setUpgradeBlocked(false)
 		r.mu.Unlock()
 	}
 
-	r.setStatus(ctx, key, InstanceStatus{Phase: InstancePhasePassed, ObservedGeneration: desired.Generation, PlanHash: reportedPlanHash})
+	r.setStatus(ctx, key, InstanceStatus{
+		Phase:              InstancePhasePassed,
+		ObservedGeneration: desired.Generation,
+		PlanHash:           reportedPlanHash,
+		ServingFallback:    fallbackActive,
+		TargetPlanHash:     targetPlanHash,
+		LastError:          fallbackBuildErr,
+	})
+	if fallbackActive && !fallbackBuildFailed && optimalPlan != nil {
+		return r.tryUpgradeFallback(ctx, key, inst, desired, agentClient, execClient, endpoint, placement, optimalPlan, reportedPlanHash)
+	}
 	return nil
 }
 
-func (r *ModelReconciler) stagePlanPackages(ctx context.Context, agentClient pb.AgentClient, execClient pb.ExecutorClient, endpoint string, desired *InstanceDesired, req *pb.LoadModelRequest, info *executorInfo, placement Placement) error {
+func (r *ModelReconciler) prepareLoadRequest(ctx context.Context, inst *instanceState, desired *InstanceDesired) (*pb.LoadModelRequest, error) {
+	reqCopy := &pb.LoadModelRequest{}
+	if desired.Request == nil {
+		return reqCopy, nil
+	}
+	reqCopy = proto.Clone(desired.Request).(*pb.LoadModelRequest)
+	if reqCopy.ManifestJson != "" {
+		rewritten, err := r.resolveRewrittenManifest(ctx, inst, desired)
+		if err != nil {
+			return nil, err
+		}
+		reqCopy.ManifestJson = rewritten
+	}
+	return reqCopy, nil
+}
+
+func (r *ModelReconciler) describeAndCacheExecutor(ctx context.Context, inst *instanceState, execClient pb.ExecutorClient, endpoint string) (*executorInfo, error) {
+	info, err := r.server.describeExecutor(ctx, execClient, endpoint)
+	if err != nil {
+		return nil, err
+	}
+	r.cacheExecutorInfo(inst, endpoint, info)
+	return info, nil
+}
+
+func (r *ModelReconciler) cacheExecutorInfo(inst *instanceState, endpoint string, info *executorInfo) {
+	if info == nil {
+		return
+	}
+	r.mu.Lock()
+	inst.cachedInfo = info
+	inst.cachedInfoEndpoint = endpoint
+	r.mu.Unlock()
+}
+
+func (r *ModelReconciler) applyByNamePlan(ctx context.Context, desired *InstanceDesired, req *pb.LoadModelRequest, info *executorInfo) {
+	req.Plan = stripPlanReplacedSwitches(
+		r.server.planLoad(ctx, desired.Model, []byte(req.ManifestJson),
+			[]byte(req.BindingJson), req.PrefillGraph, req.DecodeGraph, req.Plan, info, req.PlanFile),
+		req.PlanFile,
+	)
+}
+
+func (r *ModelReconciler) recordFallbackBuildFailure(ctx context.Context, key string, inst *instanceState, desired *InstanceDesired, optimalPlan *planpb.PlanFile, reportedPlanHash string, err error, msg string) {
+	klog.FromContext(ctx).Error(err, msg,
+		"key", key, "generation", desired.Generation, "model", desired.Model, "target_plan_hash", optimalPlan.GetPlanHash())
+	r.mu.Lock()
+	inst.fallbackBuildFailed = true
+	inst.fallbackBuildErr = err
+	inst.upgrading = false
+	inst.setUpgradeBlocked(false)
+	r.mu.Unlock()
+	r.setStatus(ctx, key, InstanceStatus{
+		Phase:              InstancePhasePassed,
+		ObservedGeneration: desired.Generation,
+		PlanHash:           reportedPlanHash,
+		ServingFallback:    true,
+		TargetPlanHash:     optimalPlan.GetPlanHash(),
+		LastError:          err,
+	})
+}
+
+// tryUpgradeFallback checks whether the background package build for optimalPlan
+// has completed. Once all required packages are staged and the upgrade request is
+// prepared, it claims the turn gate (waiting if a turn is in flight), publishes
+// Upgrading status, and loads optimalPlan to hot-upgrade out of eager fallback.
+func (r *ModelReconciler) tryUpgradeFallback(ctx context.Context, key string, inst *instanceState, desired *InstanceDesired, agentClient pb.AgentClient, execClient pb.ExecutorClient, endpoint string, placement Placement, optimalPlan *planpb.PlanFile, reportedPlanHash string) error {
+	upgradeReq, err := r.prepareLoadRequest(ctx, inst, desired)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if stderrors.Is(err, errInstanceLoading) {
+			return errFallbackUpgrading
+		}
+		if status.Code(err) == codes.Unavailable {
+			klog.FromContext(ctx).V(1).Info("Transient error preparing upgrade request while serving eager fallback", "key", key, "error", err)
+			return err
+		}
+		r.recordFallbackBuildFailure(ctx, key, inst, desired, optimalPlan, reportedPlanHash, err, "Preparing compiled upgrade request failed while serving eager fallback")
+		return nil
+	}
+	upgradeReq.PlanFile = proto.Clone(optimalPlan).(*planpb.PlanFile)
+
+	r.mu.RLock()
+	var info *executorInfo
+	if inst.cachedInfoEndpoint == endpoint {
+		info = inst.cachedInfo
+	}
+	r.mu.RUnlock()
+
+	stageErr := r.stagePlanPackages(ctx, agentClient, execClient, endpoint, desired, upgradeReq, &info, placement)
+	r.cacheExecutorInfo(inst, endpoint, info)
+	if stageErr != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if stderrors.Is(stageErr, errInstanceLoading) {
+			return errFallbackUpgrading
+		}
+		if status.Code(stageErr) == codes.Unavailable {
+			klog.FromContext(ctx).V(1).Info("Transient error checking compiled packages while serving eager fallback",
+				"key", key, "model", desired.Model, "error", stageErr)
+			return stageErr
+		}
+		r.recordFallbackBuildFailure(ctx, key, inst, desired, optimalPlan, reportedPlanHash, stageErr, "Background package compilation failed while serving eager fallback")
+		return nil
+	}
+
+	// Prepare by-name switches before claiming the upgrade gate so no RPC runs
+	// while turns are blocked.
+	if desired.ByName {
+		if info == nil {
+			info, err = r.describeAndCacheExecutor(ctx, inst, execClient, endpoint)
+			if err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				klog.FromContext(ctx).V(1).Info("Transient error probing executor before fallback upgrade", "key", key, "error", err)
+				if status.Code(err) == codes.Unavailable {
+					return err
+				}
+				return r.handleRPCErr(ctx, agentClient, inst, err)
+			}
+		}
+		r.applyByNamePlan(ctx, desired, upgradeReq, info)
+	}
+
+	if !inst.tryClaimUpgradeGate() {
+		return errFallbackUpgrading
+	}
+
+	// Publish Upgrading before calling LoadModel so concurrent NewSession calls
+	// wait cleanly across the reload instead of observing LOAD_STATE_LOADING.
+	r.mu.Lock()
+	inst.upgrading = true
+	r.mu.Unlock()
+	r.setStatus(ctx, key, InstanceStatus{
+		Phase:              InstancePhaseLoading,
+		ObservedGeneration: desired.Generation,
+		TargetPlanHash:     optimalPlan.GetPlanHash(),
+		Upgrading:          true,
+	})
+
+	klog.FromContext(ctx).Info("Upgrading executor from eager fallback to compiled plan",
+		"key", key, "generation", desired.Generation, "model", desired.Model,
+		"from_plan_hash", reportedPlanHash, "to_plan_hash", optimalPlan.GetPlanHash())
+	if _, loadErr := execClient.LoadModel(ctx, upgradeReq); loadErr != nil {
+		if isRefusal(loadErr) {
+			r.recordFallbackBuildFailure(ctx, key, inst, desired, optimalPlan, reportedPlanHash, loadErr, "Executor refused compiled plan upgrade; continuing on eager fallback")
+			return nil
+		}
+		r.mu.Lock()
+		inst.upgrading = false
+		inst.setUpgradeBlocked(false)
+		r.mu.Unlock()
+		return r.handleRPCErr(ctx, agentClient, inst, loadErr)
+	}
+
+	r.mu.Lock()
+	if inst.desired != nil && inst.desired.Generation == desired.Generation {
+		inst.plan = proto.Clone(optimalPlan).(*planpb.PlanFile)
+	}
+	inst.fallbackActive = false
+	inst.fallbackBuildFailed = false
+	inst.fallbackBuildErr = nil
+	inst.verifiedGen = 0
+	r.mu.Unlock()
+
+	r.server.resetInstanceLatencyMetrics(key)
+	return errInstanceLoading
+}
+
+func (r *ModelReconciler) stagePlanPackages(ctx context.Context, agentClient pb.AgentClient, execClient pb.ExecutorClient, endpoint string, desired *InstanceDesired, req *pb.LoadModelRequest, info **executorInfo, placement Placement) error {
 	defaultModel := desired.Model
 	if defaultModel == "" {
 		defaultModel = modelFromManifest(req.GetManifestJson())
@@ -962,7 +1418,7 @@ func (r *ModelReconciler) stagePlanPackages(ctx context.Context, agentClient pb.
 			}
 			continue
 		}
-		buildErr := r.buildMissingProgramPackages(ctx, agentClient, execClient, endpoint, desired, req, prog, model, keys, missingKeys, &info, placement)
+		buildErr := r.buildMissingProgramPackages(ctx, agentClient, execClient, endpoint, desired, req, prog, model, keys, missingKeys, info, placement)
 		if stderrors.Is(buildErr, errInstanceLoading) {
 			anyLoading = true
 			continue
@@ -1029,7 +1485,7 @@ func (r *ModelReconciler) buildMissingProgramPackages(ctx context.Context, agent
 		Program:         prog.GetName(),
 	}
 	if r.server.hasLocalAgent() {
-		return r.server.compilePackagesViaAgent(ctx, agentClient, compileReq)
+		return r.ensureLocalPackageBuild(ctx, desired.Key, agentClient, compileReq, keys)
 	}
 	return r.server.ensurePackageCompileJob(ctx, compileReq, keys, placement)
 }

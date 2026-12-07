@@ -29,6 +29,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 
 	planpb "github.com/gke-labs/generation-ai/vxpu/pkg/api/plan/v1alpha1"
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
@@ -360,12 +361,16 @@ func stillLoading(err error) bool {
 // askByName opens a session on a registered model by name (the router
 // loads it the first time; NewSession reports it loading until it is)
 // and runs one chat turn.
-func askByName(ctx context.Context, client pb.EngineClient, repo, revision, prompt string, maxNewTokens int) error {
+func askByName(ctx context.Context, client pb.EngineClient, repo, revision, prompt string, maxNewTokens int, requireCompiled bool) error {
 	started := time.Now()
+	req := &pb.NewSessionRequest{Model: repo, Revision: revision}
+	if requireCompiled {
+		req.AllowFallback = proto.Bool(false)
+	}
 	var session *pb.NewSessionResponse
 	for {
 		var err error
-		session, err = client.NewSession(ctx, &pb.NewSessionRequest{Model: repo, Revision: revision}, grpc.WaitForReady(true))
+		session, err = client.NewSession(ctx, req, grpc.WaitForReady(true))
 		if err == nil {
 			break
 		}
@@ -378,7 +383,11 @@ func askByName(ctx context.Context, client pb.EngineClient, repo, revision, prom
 		fmt.Printf("  loading %s... (%.0fs: %s)\n", repo, time.Since(started).Seconds(), status.Convert(err).Message())
 		time.Sleep(loadPoll)
 	}
-	fmt.Printf("session on %s ready in %.1fs\n", repo, time.Since(started).Seconds())
+	if session.GetServingFallback() {
+		fmt.Printf("session on %s ready in %.1fs (serving eager fallback while compiled packages build)\n", repo, time.Since(started).Seconds())
+	} else {
+		fmt.Printf("session on %s ready in %.1fs\n", repo, time.Since(started).Seconds())
+	}
 	started = time.Now()
 	reply, err := client.Chat(ctx, &pb.ChatRequest{SessionId: session.SessionId, Text: prompt, MaxNewTokens: int32(maxNewTokens)})
 	if err != nil {

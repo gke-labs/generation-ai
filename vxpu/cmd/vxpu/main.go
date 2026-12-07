@@ -42,7 +42,6 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"k8s.io/klog/v2"
@@ -98,6 +97,9 @@ type askSpeculation struct {
 type askResult struct {
 	// PlanHash is the plan identity confirmed by the router for this session.
 	PlanHash string `json:"plan_hash,omitempty"`
+	// ServingFallback reports whether the session ran on an uncompiled eager
+	// fallback plan while compiled AOTInductor packages build in the background.
+	ServingFallback bool `json:"serving_fallback,omitempty"`
 	// Text is the decoded reply text when running a Chat turn.
 	Text string `json:"text,omitempty"`
 	// TokenIDs holds the generated token IDs when running a Generate turn via --prompt-ids.
@@ -138,6 +140,7 @@ func cmdAsk(ctx context.Context, args []string) error {
 	warmup := flags.Int("warmup", 0, "untimed warm-up tokens executed on a separate session before the measured turn")
 	profileDecodeSteps := flags.Int("profile-decode-steps", 0, "optional post-run GPU kernel profile window (decode steps) for EXPLAIN ANALYZE; requires --prompt-ids and --admin-router; 0 disables profiling")
 	asJSON := flags.Bool("json", false, "emit structured JSON stats instead of prose")
+	requireCompiled := flags.Bool("require-compiled", false, "wait for compiled AOTInductor packages instead of serving on the eager fallback plan")
 	maxNewTokens := flags.Int("max-new-tokens", 96, "tokens per reply")
 	timeout := flags.Duration("timeout", 20*time.Minute, "end-to-end timeout (cold loads rehydrate all weights)")
 	if err := flags.Parse(args); err != nil {
@@ -187,7 +190,7 @@ func cmdAsk(ctx context.Context, args []string) error {
 
 	if *model != "" {
 		repo, revision := splitRevision(*model)
-		return askByName(ctx, client, repo, revision, prompt, *maxNewTokens)
+		return askByName(ctx, client, repo, revision, prompt, *maxNewTokens, *requireCompiled)
 	}
 	log.V(2).Info("shipping the artifact", "artifact", *artifact)
 	statusOut := os.Stdout
@@ -195,24 +198,25 @@ func cmdAsk(ctx context.Context, args []string) error {
 		statusOut = os.Stderr
 	}
 	loadOpts := askLoadOptions{
-		artifact:      *artifact,
-		accelerator:   *accelerator,
-		planFile:      planFile,
-		goal:          goal,
-		draftArtifact: *draftArtifact,
-		runRecordPath: *runRecordPath,
-		specDepth:     *specDepth,
+		artifact:        *artifact,
+		accelerator:     *accelerator,
+		planFile:        planFile,
+		goal:            goal,
+		draftArtifact:   *draftArtifact,
+		runRecordPath:   *runRecordPath,
+		specDepth:       *specDepth,
+		requireCompiled: *requireCompiled,
 	}
 	if err := loadArtifactForAsk(ctx, client, loadOpts, statusOut); err != nil {
 		return err
 	}
 	if *warmup > 0 {
-		if _, err := runAskTurn(ctx, client, prompt, promptIDs, int32(*warmup)); err != nil {
+		if _, err := runAskTurn(ctx, client, prompt, promptIDs, int32(*warmup), *requireCompiled); err != nil {
 			return fmt.Errorf("warmup turn: %w", err)
 		}
 	}
 	started := time.Now()
-	res, err := runAskTurn(ctx, client, prompt, promptIDs, int32(*maxNewTokens))
+	res, err := runAskTurn(ctx, client, prompt, promptIDs, int32(*maxNewTokens), *requireCompiled)
 	if err != nil {
 		return err
 	}
@@ -316,13 +320,14 @@ func resolveAskPlan(planPath, goalStr string) (*planpb.PlanFile, planpb.PlanGoal
 }
 
 type askLoadOptions struct {
-	artifact      string
-	accelerator   string
-	planFile      *planpb.PlanFile
-	goal          planpb.PlanGoal
-	draftArtifact string
-	runRecordPath string
-	specDepth     int
+	artifact        string
+	accelerator     string
+	planFile        *planpb.PlanFile
+	goal            planpb.PlanGoal
+	draftArtifact   string
+	runRecordPath   string
+	specDepth       int
+	requireCompiled bool
 }
 
 func loadArtifactForAsk(ctx context.Context, client pb.EngineClient, opts askLoadOptions, out io.Writer) error {
@@ -392,7 +397,7 @@ func loadArtifactForAsk(ctx context.Context, client pb.EngineClient, opts askLoa
 	}
 
 	started := time.Now()
-	if _, err := client.LoadModel(ctx, &pb.LoadModelRequest{
+	loadReq := &pb.LoadModelRequest{
 		ManifestJson: string(files["manifest.json"]),
 		BindingJson:  string(files["binding.json"]),
 		PrefillGraph: files["prefill.pt2"],
@@ -400,41 +405,59 @@ func loadArtifactForAsk(ctx context.Context, client pb.EngineClient, opts askLoa
 		VerifyGraph:  verifyGraph,
 		PlanFile:     planFile,
 		Goal:         opts.goal,
-	}, grpc.WaitForReady(true)); err != nil {
+	}
+	if opts.requireCompiled {
+		loadReq.AllowFallback = proto.Bool(false)
+	}
+	loadResp, err := client.LoadModel(ctx, loadReq, grpc.WaitForReady(true))
+	if err != nil {
 		return fmt.Errorf("LoadModel: %w", err)
 	}
-	if _, err := fmt.Fprintf(out, "model loaded in %.1fs\n", time.Since(started).Seconds()); err != nil {
-		return err
+	if loadResp.GetServingFallback() {
+		if _, err := fmt.Fprintf(out, "model loaded in %.1fs (serving eager fallback while compiled packages build)\n", time.Since(started).Seconds()); err != nil {
+			return err
+		}
+	} else {
+		if _, err := fmt.Fprintf(out, "model loaded in %.1fs\n", time.Since(started).Seconds()); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
-func openAskSession(ctx context.Context, client pb.EngineClient) (*pb.NewSessionResponse, error) {
+func openAskSession(ctx context.Context, client pb.EngineClient, requireCompiled bool) (*pb.NewSessionResponse, error) {
 	started := time.Now()
+	req := &pb.NewSessionRequest{}
+	if requireCompiled {
+		req.AllowFallback = proto.Bool(false)
+	}
 	for {
-		session, err := client.NewSession(ctx, &pb.NewSessionRequest{})
+		session, err := client.NewSession(ctx, req)
 		if err == nil {
 			return session, nil
 		}
-		if status.Code(err) != codes.FailedPrecondition {
+		if !stillLoading(err) {
 			return nil, fmt.Errorf("NewSession: %w", err)
 		}
 		if ctx.Err() != nil {
 			return nil, fmt.Errorf("timed out waiting for model load: %w", err)
 		}
-		if _, err := fmt.Fprintf(os.Stderr, "  loading... (%.0fs)\n", time.Since(started).Seconds()); err != nil {
+		if _, err := fmt.Fprintf(os.Stderr, "  loading... (%.0fs: %s)\n", time.Since(started).Seconds(), status.Convert(err).Message()); err != nil {
 			return nil, err
 		}
 		time.Sleep(5 * time.Second)
 	}
 }
 
-func runAskTurn(ctx context.Context, client pb.EngineClient, prompt string, promptIDs []int32, maxNewTokens int32) (askResult, error) {
-	session, err := openAskSession(ctx, client)
+func runAskTurn(ctx context.Context, client pb.EngineClient, prompt string, promptIDs []int32, maxNewTokens int32, requireCompiled bool) (askResult, error) {
+	session, err := openAskSession(ctx, client, requireCompiled)
 	if err != nil {
 		return askResult{}, err
 	}
-	res := askResult{PlanHash: session.GetPlanHash()}
+	res := askResult{
+		PlanHash:        session.GetPlanHash(),
+		ServingFallback: session.GetServingFallback(),
+	}
 	if len(promptIDs) > 0 {
 		stream, err := client.Generate(ctx, &pb.GenerateRequest{
 			SessionId:    session.GetSessionId(),

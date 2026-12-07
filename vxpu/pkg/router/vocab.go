@@ -27,7 +27,7 @@ import (
 func (s *Server) resolveModelKey(ctx context.Context, model string) (string, error) {
 	if model != "" {
 		if s.weightStore != nil {
-			return s.loadByName(ctx, model, "")
+			return s.loadByName(ctx, model, "", true)
 		}
 		return model, nil
 	}

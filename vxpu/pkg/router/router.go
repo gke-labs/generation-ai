@@ -980,18 +980,33 @@ func (s *Server) getOrStartPod(ctx context.Context, modelID string, want *Placem
 	return podIP, nil
 }
 
-// reconcileAndWait records desired state with the reconciler and waits within
-// ctx until the instance reaches Passed, Refused, or Failed.
-func (s *Server) reconcileAndWait(ctx context.Context, desired InstanceDesired) error {
-	st, err := s.reconciler.Wait(ctx, desired.Key, s.reconciler.SetDesired(desired))
-	if err != nil {
-		if status.Code(err) != codes.Unknown {
-			return err
-		}
-		return status.FromContextError(err).Err()
+func grpcError(err error) error {
+	if status.Code(err) != codes.Unknown {
+		return err
+	}
+	return status.FromContextError(err).Err()
+}
+
+func fallbackFailureError(err error) error {
+	if status.Code(err) != codes.Unknown {
+		return err
+	}
+	return status.Errorf(codes.FailedPrecondition, "%v", err)
+}
+
+func strictFallbackError(model string, st InstanceStatus) error {
+	if st.LastError != nil {
+		return fallbackFailureError(st.LastError)
+	}
+	return status.Errorf(codes.FailedPrecondition, "model %s is still loading (compiling AOTInductor packages for compiled plan)", model)
+}
+
+func statusToError(st InstanceStatus, waitErr error, allowFallback bool) error {
+	if waitErr != nil {
+		return grpcError(waitErr)
 	}
 	if st.Phase == InstancePhaseRefused || st.Phase == InstancePhaseFailed {
-		if status.Code(st.LastError) != codes.Unknown {
+		if st.LastError != nil && status.Code(st.LastError) != codes.Unknown {
 			return st.LastError
 		}
 		if st.Phase == InstancePhaseRefused {
@@ -999,7 +1014,31 @@ func (s *Server) reconcileAndWait(ctx context.Context, desired InstanceDesired) 
 		}
 		return status.Errorf(codes.Internal, "%v", st.LastError)
 	}
+	if !allowFallback && st.ServingFallback && st.LastError != nil {
+		return fallbackFailureError(st.LastError)
+	}
 	return nil
+}
+
+// reconcileAndWait records desired state with the reconciler and waits within
+// ctx until the instance reaches Passed, Refused, or Failed. When allowFallback
+// is false, it waits until the optimal compiled plan is active (or compilation
+// fails).
+func (s *Server) reconcileAndWait(ctx context.Context, desired InstanceDesired, allowFallback bool) (InstanceStatus, error) {
+	gen := s.reconciler.SetDesired(desired)
+	var (
+		st  InstanceStatus
+		err error
+	)
+	if allowFallback {
+		st, err = s.reconciler.Wait(ctx, desired.Key, gen)
+	} else {
+		st, err = s.reconciler.WaitCompiled(ctx, desired.Key, gen)
+	}
+	if err := statusToError(st, err, allowFallback); err != nil {
+		return st, err
+	}
+	return st, nil
 }
 
 func (s *Server) LoadModel(ctx context.Context, req *pb.LoadModelRequest) (*pb.LoadModelResponse, error) {
@@ -1030,10 +1069,12 @@ func (s *Server) LoadModel(ctx context.Context, req *pb.LoadModelRequest) (*pb.L
 	if err != nil {
 		return nil, status.Errorf(codes.Unavailable, "reading golden file for %s: %v", modelName, err)
 	}
-	if err := s.reconcileAndWait(ctx, InstanceDesired{Key: modelKey, Model: modelName, Request: req, Golden: golden}); err != nil {
+	allowFallback := allowFallbackEnabled(req.AllowFallback)
+	st, err := s.reconcileAndWait(ctx, InstanceDesired{Key: modelKey, Model: modelName, Request: req, Golden: golden}, allowFallback)
+	if err != nil {
 		return nil, err
 	}
-	return &pb.LoadModelResponse{Success: true}, nil
+	return &pb.LoadModelResponse{Success: true, ServingFallback: st.ServingFallback}, nil
 }
 
 // artifactKey identifies an artifact by its manifest (as shipped).
@@ -1266,11 +1307,37 @@ func (s *Server) verifyGolden(ctx context.Context, client pb.ExecutorClient, mod
 	return kernelplan.CompareTokens(golden, produced)
 }
 
+func (s *Server) modelLabel(modelKey, requestedModel string) string {
+	if requestedModel != "" {
+		return requestedModel
+	}
+	s.mu.RLock()
+	name := s.keyModel[modelKey].Model
+	s.mu.RUnlock()
+	if name != "" {
+		return name
+	}
+	if s.reconciler != nil {
+		if d, ok := s.reconciler.Desired(modelKey); ok && d.Model != "" {
+			return d.Model
+		}
+	}
+	return modelKey
+}
+
+func (s *Server) isExternalModel(modelKey string) bool {
+	s.mu.RLock()
+	_, isExt := s.modelEndpoint[modelKey]
+	s.mu.RUnlock()
+	return isExt
+}
+
 func (s *Server) NewSession(ctx context.Context, req *pb.NewSessionRequest) (*pb.NewSessionResponse, error) {
 	log := klog.FromContext(ctx)
+	allowFallback := allowFallbackEnabled(req.AllowFallback)
 	var modelKey string
 	if req.Model != "" {
-		key, err := s.loadByName(ctx, req.Model, req.Revision)
+		key, err := s.loadByName(ctx, req.Model, req.Revision, allowFallback)
 		if err != nil {
 			return nil, err
 		}
@@ -1284,6 +1351,22 @@ func (s *Server) NewSession(ctx context.Context, req *pb.NewSessionRequest) (*pb
 			return nil, status.Errorf(codes.FailedPrecondition, "no model has been loaded for this connection")
 		}
 		modelKey = key
+		if s.reconciler != nil && !s.isExternalModel(modelKey) {
+			st := s.reconciler.Status(modelKey)
+			if st.Upgrading {
+				var waitErr error
+				st, waitErr = s.reconciler.Wait(ctx, modelKey, st.ObservedGeneration)
+				if err := statusToError(st, waitErr, allowFallback); err != nil {
+					return nil, err
+				}
+			}
+			if !allowFallback {
+				label := s.modelLabel(modelKey, req.Model)
+				if (st.Phase == InstancePhaseLoading && st.CompilingPackages) || (st.Phase == InstancePhasePassed && st.ServingFallback) {
+					return nil, strictFallbackError(label, st)
+				}
+			}
+		}
 	}
 
 	log.Info("NewSession request for", "model_key", modelKey, "model", req.Model)
@@ -1315,6 +1398,19 @@ func (s *Server) NewSession(ctx context.Context, req *pb.NewSessionRequest) (*pb
 			s.reconciler.Enqueue(modelKey)
 			return nil, status.Errorf(codes.FailedPrecondition, "model is being reloaded (the executor no longer holds it)")
 		case pb.LoadState_LOAD_STATE_LOADING:
+			if s.reconciler != nil && !s.isExternal(endpoint) {
+				if st := s.reconciler.Status(modelKey); st.Upgrading {
+					waited, waitErr := s.reconciler.Wait(ctx, modelKey, st.ObservedGeneration)
+					if err := statusToError(waited, waitErr, allowFallback); err != nil {
+						return nil, err
+					}
+					sessResp, err = client.NewSession(ctx, &pb.NewSessionRequest{})
+					if err != nil {
+						return nil, err
+					}
+					break
+				}
+			}
 			if req.Model != "" {
 				return nil, status.Errorf(codes.FailedPrecondition, "%s is still loading", req.Model)
 			}
@@ -1338,17 +1434,34 @@ func (s *Server) NewSession(ctx context.Context, req *pb.NewSessionRequest) (*pb
 		}
 	}
 
+	servingFallback := false
+	if s.reconciler != nil && !s.isExternal(endpoint) {
+		st := s.reconciler.Status(modelKey)
+		servingFallback = st.ServingFallback
+		if !allowFallback && servingFallback {
+			return nil, strictFallbackError(s.modelLabel(modelKey, req.Model), st)
+		}
+	}
+
 	wrappedSessionID := fmt.Sprintf("%s:%s", modelKey, sessResp.SessionId)
-	log.Info("Successfully created routed session", "wrapped_session_id", wrappedSessionID)
+	log.Info("Successfully created routed session", "wrapped_session_id", wrappedSessionID, "serving_fallback", servingFallback)
 	return &pb.NewSessionResponse{
-		SessionId: wrappedSessionID,
-		PlanHash:  sessResp.GetPlanHash(),
+		SessionId:       wrappedSessionID,
+		PlanHash:        sessResp.GetPlanHash(),
+		ServingFallback: servingFallback,
 	}, nil
 }
 
 // proxyChat forwards a ChatRequest to the executor via ExecuteChat, sampling telemetry
 // for stats if configured.
 func (s *Server) proxyChat(ctx context.Context, modelKey, backendSessionID string, chatReq *pb.ChatRequest, telemetry pb.Telemetry) (*pb.ExecuteChatResponse, error) {
+	if s.reconciler != nil && !s.isExternalModel(modelKey) {
+		endTurn, ok := s.reconciler.BeginRequest(modelKey)
+		if !ok {
+			return nil, status.Error(codes.FailedPrecondition, "model is being reloaded (upgrading to compiled plan)")
+		}
+		defer endTurn()
+	}
 	endpoint, err := s.executorEndpoint(ctx, modelKey)
 	if err != nil {
 		return nil, err
@@ -1439,6 +1552,13 @@ func (s *Server) ExecuteChat(ctx context.Context, req *pb.ExecuteChatRequest) (*
 // proxyGenerate forwards a GenerateRequest to the executor via Execute, sampling telemetry
 // for stats if configured, and yielding each ExecuteResponse to send.
 func (s *Server) proxyGenerate(ctx context.Context, modelKey, backendSessionID string, genReq *pb.GenerateRequest, telemetry pb.Telemetry, recordRun bool, profileDecodeSteps int32, send func(*pb.ExecuteResponse) error) error {
+	if s.reconciler != nil && !s.isExternalModel(modelKey) {
+		endTurn, ok := s.reconciler.BeginRequest(modelKey)
+		if !ok {
+			return status.Error(codes.FailedPrecondition, "model is being reloaded (upgrading to compiled plan)")
+		}
+		defer endTurn()
+	}
 	endpoint, err := s.executorEndpoint(ctx, modelKey)
 	if err != nil {
 		return err

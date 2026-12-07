@@ -728,7 +728,7 @@ func (s *Server) fetchCatalogArtifact(ctx context.Context, model, revision, comm
 // loadByName returns the model key of a registered model, recording desired
 // state with the reconciler for pod executors or loading directly on an
 // external executor when configured. Unregistered models fail with FAILED_PRECONDITION.
-func (s *Server) loadByName(ctx context.Context, model, revision string) (string, error) {
+func (s *Server) loadByName(ctx context.Context, model, revision string, allowFallback bool) (string, error) {
 	if s.weightStore == nil {
 		return "", status.Error(codes.FailedPrecondition, "models by name need modelstore")
 	}
@@ -776,8 +776,12 @@ func (s *Server) loadByName(ctx context.Context, model, revision string) (string
 			s.keyModel[key] = modelRef{Model: model, Commit: commit, Artifact: repo + ":" + tag}
 			s.mu.Unlock()
 		}
-		if err := s.reconcileAndWait(ctx, InstanceDesired{Key: key, Model: model, Artifact: repo + ":" + tag, Request: req, Golden: gf, ByName: true}); err != nil {
+		st, err := s.reconcileAndWait(ctx, InstanceDesired{Key: key, Model: model, Artifact: repo + ":" + tag, Request: req, Golden: gf, ByName: true}, true)
+		if err != nil {
 			return "", err
+		}
+		if !allowFallback && st.ServingFallback {
+			return "", strictFallbackError(model, st)
 		}
 		return key, nil
 	}
