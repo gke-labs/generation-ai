@@ -617,7 +617,14 @@ type LoadModelRequest struct {
 	// program bytes when the plan enables speculative decoding.
 	VerifyGraph []byte `protobuf:"bytes,8,opt,name=verify_graph,json=verifyGraph,proto3" json:"verify_graph,omitempty"`
 	// DraftGraph is the optional exported drafter program (draft.pt2) for speculative decoding.
-	DraftGraph    []byte `protobuf:"bytes,9,opt,name=draft_graph,json=draftGraph,proto3" json:"draft_graph,omitempty"`
+	DraftGraph []byte `protobuf:"bytes,9,opt,name=draft_graph,json=draftGraph,proto3" json:"draft_graph,omitempty"`
+	// AllowFallback controls whether the router may load an uncompiled eager
+	// fallback plan while missing AOTInductor packages build in the background.
+	// When unset or true, the router serves on the eager fallback immediately and
+	// upgrades to the compiled plan once the packages finish building. When
+	// explicitly false, the router waits for the compiled plan instead of loading
+	// the eager fallback.
+	AllowFallback *bool `protobuf:"varint,10,opt,name=allow_fallback,json=allowFallback,proto3,oneof" json:"allow_fallback,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -715,11 +722,21 @@ func (x *LoadModelRequest) GetDraftGraph() []byte {
 	return nil
 }
 
+func (x *LoadModelRequest) GetAllowFallback() bool {
+	if x != nil && x.AllowFallback != nil {
+		return *x.AllowFallback
+	}
+	return false
+}
+
 type LoadModelResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Success       bool                   `protobuf:"varint,1,opt,name=success,proto3" json:"success,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	Success bool                   `protobuf:"varint,1,opt,name=success,proto3" json:"success,omitempty"`
+	// ServingFallback reports whether the router loaded an uncompiled eager
+	// fallback plan while compiled AOTInductor packages build in the background.
+	ServingFallback bool `protobuf:"varint,2,opt,name=serving_fallback,json=servingFallback,proto3" json:"serving_fallback,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *LoadModelResponse) Reset() {
@@ -755,6 +772,13 @@ func (*LoadModelResponse) Descriptor() ([]byte, []int) {
 func (x *LoadModelResponse) GetSuccess() bool {
 	if x != nil {
 		return x.Success
+	}
+	return false
+}
+
+func (x *LoadModelResponse) GetServingFallback() bool {
+	if x != nil {
+		return x.ServingFallback
 	}
 	return false
 }
@@ -1673,7 +1697,14 @@ type NewSessionRequest struct {
 	// this connection last loaded with LoadModel.
 	Model string `protobuf:"bytes,1,opt,name=model,proto3" json:"model,omitempty"`
 	// The model's revision; empty means "main".
-	Revision      string `protobuf:"bytes,2,opt,name=revision,proto3" json:"revision,omitempty"`
+	Revision string `protobuf:"bytes,2,opt,name=revision,proto3" json:"revision,omitempty"`
+	// AllowFallback controls whether this session accepts an instance that is
+	// currently serving on an uncompiled eager fallback plan while compiled
+	// AOTInductor packages build in the background. When unset or true, the
+	// session opens immediately on the fallback plan. When explicitly false,
+	// NewSession returns a retryable FailedPrecondition error until the optimal
+	// compiled plan is active.
+	AllowFallback *bool `protobuf:"varint,3,opt,name=allow_fallback,json=allowFallback,proto3,oneof" json:"allow_fallback,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1722,14 +1753,24 @@ func (x *NewSessionRequest) GetRevision() string {
 	return ""
 }
 
+func (x *NewSessionRequest) GetAllowFallback() bool {
+	if x != nil && x.AllowFallback != nil {
+		return *x.AllowFallback
+	}
+	return false
+}
+
 type NewSessionResponse struct {
 	state     protoimpl.MessageState `protogen:"open.v1"`
 	SessionId string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
 	// PlanHash is the identity of the plan the executor loaded for this model.
 	// It is empty when the load carried no plan.
-	PlanHash      string `protobuf:"bytes,2,opt,name=plan_hash,json=planHash,proto3" json:"plan_hash,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	PlanHash string `protobuf:"bytes,2,opt,name=plan_hash,json=planHash,proto3" json:"plan_hash,omitempty"`
+	// ServingFallback reports whether the session opened on an uncompiled eager
+	// fallback plan while compiled AOTInductor packages build in the background.
+	ServingFallback bool `protobuf:"varint,3,opt,name=serving_fallback,json=servingFallback,proto3" json:"serving_fallback,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *NewSessionResponse) Reset() {
@@ -1774,6 +1815,13 @@ func (x *NewSessionResponse) GetPlanHash() string {
 		return x.PlanHash
 	}
 	return ""
+}
+
+func (x *NewSessionResponse) GetServingFallback() bool {
+	if x != nil {
+		return x.ServingFallback
+	}
+	return false
 }
 
 type ChatRequest struct {
@@ -4380,6 +4428,13 @@ type FleetInstance struct {
 	MeasuredMsPerToken float64 `protobuf:"fixed64,18,opt,name=measured_ms_per_token,json=measuredMsPerToken,proto3" json:"measured_ms_per_token,omitempty"`
 	// RequestsServed is the number of completed inference requests observed by the router on this executor.
 	RequestsServed int64 `protobuf:"varint,19,opt,name=requests_served,json=requestsServed,proto3" json:"requests_served,omitempty"`
+	// ServingFallback reports whether this instance is currently serving on an
+	// uncompiled eager fallback plan while compiled AOTInductor packages build in
+	// the background.
+	ServingFallback bool `protobuf:"varint,20,opt,name=serving_fallback,json=servingFallback,proto3" json:"serving_fallback,omitempty"`
+	// TargetPlanHash is the canonical plan_hash of the optimal compiled plan the
+	// reconciler is building packages for while ServingFallback is true.
+	TargetPlanHash string `protobuf:"bytes,21,opt,name=target_plan_hash,json=targetPlanHash,proto3" json:"target_plan_hash,omitempty"`
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
@@ -4545,6 +4600,20 @@ func (x *FleetInstance) GetRequestsServed() int64 {
 		return x.RequestsServed
 	}
 	return 0
+}
+
+func (x *FleetInstance) GetServingFallback() bool {
+	if x != nil {
+		return x.ServingFallback
+	}
+	return false
+}
+
+func (x *FleetInstance) GetTargetPlanHash() string {
+	if x != nil {
+		return x.TargetPlanHash
+	}
+	return ""
 }
 
 // RouterStatus is the read-only snapshot of the router's models and physical instances
@@ -6326,7 +6395,7 @@ var File_proto_vxpu_proto protoreflect.FileDescriptor
 
 const file_proto_vxpu_proto_rawDesc = "" +
 	"\n" +
-	"\x10proto/vxpu.proto\x12\x04vxpu\x1a\x1eproto/plan/v1alpha1/plan.proto\"\xc2\x03\n" +
+	"\x10proto/vxpu.proto\x12\x04vxpu\x1a\x1eproto/plan/v1alpha1/plan.proto\"\x81\x04\n" +
 	"\x10LoadModelRequest\x12#\n" +
 	"\rmanifest_json\x18\x01 \x01(\tR\fmanifestJson\x12!\n" +
 	"\fbinding_json\x18\x02 \x01(\tR\vbindingJson\x12#\n" +
@@ -6337,12 +6406,16 @@ const file_proto_vxpu_proto_rawDesc = "" +
 	"\x04goal\x18\a \x01(\x0e2\x1c.vxpu.plan.v1alpha1.PlanGoalR\x04goal\x12!\n" +
 	"\fverify_graph\x18\b \x01(\fR\vverifyGraph\x12\x1f\n" +
 	"\vdraft_graph\x18\t \x01(\fR\n" +
-	"draftGraph\x1a7\n" +
+	"draftGraph\x12*\n" +
+	"\x0eallow_fallback\x18\n" +
+	" \x01(\bH\x00R\rallowFallback\x88\x01\x01\x1a7\n" +
 	"\tPlanEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"-\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B\x11\n" +
+	"\x0f_allow_fallback\"X\n" +
 	"\x11LoadModelResponse\x12\x18\n" +
-	"\asuccess\x18\x01 \x01(\bR\asuccess\"\x83\x03\n" +
+	"\asuccess\x18\x01 \x01(\bR\asuccess\x12)\n" +
+	"\x10serving_fallback\x18\x02 \x01(\bR\x0fservingFallback\"\x83\x03\n" +
 	"\x14RegisterModelRequest\x12\x14\n" +
 	"\x05model\x18\x01 \x01(\tR\x05model\x12\x1a\n" +
 	"\brevision\x18\x02 \x01(\tR\brevision\x128\n" +
@@ -6412,14 +6485,17 @@ const file_proto_vxpu_proto_rawDesc = "" +
 	"\x0fListJobsRequest\x12\x12\n" +
 	"\x04kind\x18\x01 \x01(\tR\x04kind\"1\n" +
 	"\x10ListJobsResponse\x12\x1d\n" +
-	"\x04jobs\x18\x01 \x03(\v2\t.vxpu.JobR\x04jobs\"E\n" +
+	"\x04jobs\x18\x01 \x03(\v2\t.vxpu.JobR\x04jobs\"\x84\x01\n" +
 	"\x11NewSessionRequest\x12\x14\n" +
 	"\x05model\x18\x01 \x01(\tR\x05model\x12\x1a\n" +
-	"\brevision\x18\x02 \x01(\tR\brevision\"P\n" +
+	"\brevision\x18\x02 \x01(\tR\brevision\x12*\n" +
+	"\x0eallow_fallback\x18\x03 \x01(\bH\x00R\rallowFallback\x88\x01\x01B\x11\n" +
+	"\x0f_allow_fallback\"{\n" +
 	"\x12NewSessionResponse\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1b\n" +
-	"\tplan_hash\x18\x02 \x01(\tR\bplanHash\"\x85\x01\n" +
+	"\tplan_hash\x18\x02 \x01(\tR\bplanHash\x12)\n" +
+	"\x10serving_fallback\x18\x03 \x01(\bR\x0fservingFallback\"\x85\x01\n" +
 	"\vChatRequest\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x12\n" +
@@ -6620,7 +6696,7 @@ const file_proto_vxpu_proto_rawDesc = "" +
 	"\fexpert_bytes\x18\x06 \x01(\x03R\vexpertBytes\x12.\n" +
 	"\x13active_decode_bytes\x18\a \x01(\x03R\x11activeDecodeBytes\x122\n" +
 	"\x15active_executor_count\x18\b \x01(\x05R\x13activeExecutorCount\x128\n" +
-	"\x19best_measured_tok_per_sec\x18\t \x01(\x01R\x15bestMeasuredTokPerSec\"\xa4\x05\n" +
+	"\x19best_measured_tok_per_sec\x18\t \x01(\x01R\x15bestMeasuredTokPerSec\"\xf9\x05\n" +
 	"\rFleetInstance\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05model\x18\x02 \x01(\tR\x05model\x12\x1a\n" +
@@ -6645,7 +6721,9 @@ const file_proto_vxpu_proto_rawDesc = "" +
 	"\vaccelerator\x18\x10 \x01(\tR\vaccelerator\x12/\n" +
 	"\x14measured_tok_per_sec\x18\x11 \x01(\x01R\x11measuredTokPerSec\x121\n" +
 	"\x15measured_ms_per_token\x18\x12 \x01(\x01R\x12measuredMsPerToken\x12'\n" +
-	"\x0frequests_served\x18\x13 \x01(\x03R\x0erequestsServed\"k\n" +
+	"\x0frequests_served\x18\x13 \x01(\x03R\x0erequestsServed\x12)\n" +
+	"\x10serving_fallback\x18\x14 \x01(\bR\x0fservingFallback\x12(\n" +
+	"\x10target_plan_hash\x18\x15 \x01(\tR\x0etargetPlanHash\"k\n" +
 	"\fRouterStatus\x12(\n" +
 	"\x06models\x18\x01 \x03(\v2\x10.vxpu.FleetModelR\x06models\x121\n" +
 	"\tinstances\x18\x02 \x03(\v2\x13.vxpu.FleetInstanceR\tinstances\"\xcf\x05\n" +
@@ -7167,6 +7245,8 @@ func file_proto_vxpu_proto_init() {
 	if File_proto_vxpu_proto != nil {
 		return
 	}
+	file_proto_vxpu_proto_msgTypes[0].OneofWrappers = []any{}
+	file_proto_vxpu_proto_msgTypes[14].OneofWrappers = []any{}
 	file_proto_vxpu_proto_msgTypes[17].OneofWrappers = []any{}
 	file_proto_vxpu_proto_msgTypes[21].OneofWrappers = []any{}
 	file_proto_vxpu_proto_msgTypes[43].OneofWrappers = []any{}
