@@ -32,6 +32,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	planpb "github.com/gke-labs/generation-ai/vxpu/pkg/api/plan/v1alpha1"
+	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
 )
 
 // The part of modelstore's registry and Hub APIs the router uses to keep
@@ -70,6 +71,7 @@ func IsInternalRepository(name string) bool {
 		"vxpu-artifacts/",
 		"vxpu-packages/",
 		"vxpu-failures/",
+		"vxpu-compile-requests/",
 		"vxpu-stats/",
 		"vxpu-plans/",
 		"vxpu-golden/",
@@ -97,6 +99,12 @@ func PackageRepository(repo string) string { return "vxpu-packages/" + strings.T
 // FailureRepository is where vxpu keeps a model's compile failure records in modelstore.
 func FailureRepository(repo string) string { return "vxpu-failures/" + strings.ToLower(repo) }
 
+// CompileRequestRepository is where vxpu keeps serialized package CompileRequest
+// documents for one-shot package compile Jobs.
+func CompileRequestRepository(repo string) string {
+	return "vxpu-compile-requests/" + strings.ToLower(repo)
+}
+
 // BodyOutcomeRepository is where vxpu keeps kernel body compile outcome records in modelstore.
 // Body outcomes are facts about a kernel on a machine kind, holding across all models and packages.
 func BodyOutcomeRepository() string { return "vxpu-body-outcomes" }
@@ -105,7 +113,66 @@ const (
 	failureArtifactType        = "application/vnd.gke-labs.vxpu.compile-failure.v1+json"
 	failureClearedArtifactType = "application/vnd.gke-labs.vxpu.compile-failure.cleared.v1+json"
 	outcomeArtifactType        = "application/vnd.gke-labs.vxpu.body-outcome.v1+json"
+	compileRequestArtifactType = "application/vnd.gke-labs.vxpu.compile-request.v1+json"
 )
+
+// PutCompileRequest stores req as protojson in modelstore under
+// CompileRequestRepository(model):tag and returns its repository:tag reference.
+func (c *Client) PutCompileRequest(ctx context.Context, model, tag string, req *pb.CompileRequest) (string, error) {
+	if model == "" || tag == "" || req == nil {
+		return "", fmt.Errorf("compile request requires model, tag, and request")
+	}
+	data, err := protojson.Marshal(req)
+	if err != nil {
+		return "", fmt.Errorf("encoding compile request: %w", err)
+	}
+	repo := CompileRequestRepository(model)
+	digest, err := c.PutBlob(ctx, repo, data)
+	if err != nil {
+		return "", err
+	}
+	manifest := Manifest{
+		SchemaVersion: 2,
+		MediaType:     mediaTypeManifest,
+		ArtifactType:  compileRequestArtifactType,
+		Config:        EmptyConfig,
+		Layers: []Layer{{
+			MediaType:   MediaTypeFile,
+			Digest:      digest,
+			Size:        int64(len(data)),
+			Annotations: map[string]string{"org.opencontainers.image.title": "compile-request.json"},
+		}},
+	}
+	if err := c.PutManifest(ctx, repo, tag, &manifest); err != nil {
+		return "", err
+	}
+	return repo + ":" + tag, nil
+}
+
+// GetCompileRequest reads a serialized CompileRequest from modelstore by its
+// repository:tag reference.
+func (c *Client) GetCompileRequest(ctx context.Context, ref string) (*pb.CompileRequest, error) {
+	repo, tag, err := ParseArtifactRef(ref)
+	if err != nil {
+		return nil, err
+	}
+	m, err := c.GetManifest(ctx, repo, tag)
+	if err != nil {
+		return nil, err
+	}
+	if len(m.Layers) == 0 {
+		return nil, fmt.Errorf("modelstore compile request %s has no layers", ref)
+	}
+	data, err := c.FetchBlob(ctx, repo, m.Layers[0].Digest)
+	if err != nil {
+		return nil, err
+	}
+	var req pb.CompileRequest
+	if err := protojson.Unmarshal(data, &req); err != nil {
+		return nil, fmt.Errorf("decoding compile request %s: %w", ref, err)
+	}
+	return &req, nil
+}
 
 // BodyOutcomeTag computes the repository tag for a body compile outcome on a machine kind and software version.
 func BodyOutcomeTag(op, body, machineKind, softwareVersion string) string {

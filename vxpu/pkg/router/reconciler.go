@@ -108,6 +108,9 @@ type InstanceDesired struct {
 	// Model is the model name or artifact key.
 	Model string
 
+	// Artifact is the modelstore artifact reference ("repository:tag") when known.
+	Artifact string
+
 	// Request is the load request containing manifest, binding, graphs, and plan.
 	Request *pb.LoadModelRequest
 
@@ -356,7 +359,7 @@ func (r *ModelReconciler) setStatus(ctx context.Context, key string, st Instance
 }
 
 func desiredEqual(a, b InstanceDesired) bool {
-	return a.Key == b.Key && a.Model == b.Model && a.ByName == b.ByName && proto.Equal(a.Golden, b.Golden) && proto.Equal(a.Request, b.Request)
+	return a.Key == b.Key && a.Model == b.Model && a.Artifact == b.Artifact && a.ByName == b.ByName && proto.Equal(a.Golden, b.Golden) && proto.Equal(a.Request, b.Request)
 }
 
 // SetDesired registers or updates desired state for an instance and enqueues it.
@@ -790,7 +793,7 @@ func (r *ModelReconciler) Reconcile(ctx context.Context, key string) error {
 		return nil
 	}
 
-	endpoint, agentClient, err := r.resolveEndpoint(ctx, inst, desired)
+	endpoint, agentClient, placement, err := r.resolveEndpoint(ctx, inst, desired)
 	if err != nil {
 		return err
 	}
@@ -867,7 +870,7 @@ func (r *ModelReconciler) Reconcile(ctx context.Context, key string) error {
 				reqCopy.PlanFile,
 			)
 		}
-		if err := r.stagePlanPackages(ctx, agentClient, desired, reqCopy); err != nil {
+		if err := r.stagePlanPackages(ctx, agentClient, execClient, endpoint, desired, reqCopy, info, placement); err != nil {
 			if isRefusal(err) {
 				r.setStatus(ctx, key, InstanceStatus{Phase: InstancePhaseRefused, LastError: err, ObservedGeneration: desired.Generation})
 				return nil
@@ -914,11 +917,12 @@ func (r *ModelReconciler) Reconcile(ctx context.Context, key string) error {
 	return nil
 }
 
-func (r *ModelReconciler) stagePlanPackages(ctx context.Context, agentClient pb.AgentClient, desired *InstanceDesired, req *pb.LoadModelRequest) error {
+func (r *ModelReconciler) stagePlanPackages(ctx context.Context, agentClient pb.AgentClient, execClient pb.ExecutorClient, endpoint string, desired *InstanceDesired, req *pb.LoadModelRequest, info *executorInfo, placement Placement) error {
 	defaultModel := desired.Model
 	if defaultModel == "" {
 		defaultModel = modelFromManifest(req.GetManifestJson())
 	}
+	var anyLoading bool
 	for _, prog := range req.GetPlanFile().GetPrograms() {
 		keys := programPackageKeys(prog)
 		if len(keys) == 0 {
@@ -934,14 +938,100 @@ func (r *ModelReconciler) stagePlanPackages(ctx context.Context, agentClient pb.
 		if model == "" {
 			model = defaultModel
 		}
-		if _, err := agentClient.StagePackages(ctx, &pb.StagePackagesRequest{
+		_, err := agentClient.StagePackages(ctx, &pb.StagePackagesRequest{
 			Model: model,
 			Keys:  keys,
-		}); err != nil {
+		})
+		if err == nil {
+			continue
+		}
+		if status.Code(err) != codes.FailedPrecondition || !r.server.canBuildPackages() {
 			return err
 		}
+
+		missingKeys, checkErr := r.server.missingPackagesInStore(ctx, model, keys)
+		if checkErr != nil {
+			return checkErr
+		}
+		if len(missingKeys) == 0 {
+			if _, retryErr := agentClient.StagePackages(ctx, &pb.StagePackagesRequest{
+				Model: model,
+				Keys:  keys,
+			}); retryErr != nil {
+				return retryErr
+			}
+			continue
+		}
+		buildErr := r.buildMissingProgramPackages(ctx, agentClient, execClient, endpoint, desired, req, prog, model, keys, missingKeys, &info, placement)
+		if stderrors.Is(buildErr, errInstanceLoading) {
+			anyLoading = true
+			continue
+		}
+		if buildErr != nil {
+			return buildErr
+		}
+		if _, retryErr := agentClient.StagePackages(ctx, &pb.StagePackagesRequest{
+			Model: model,
+			Keys:  keys,
+		}); retryErr != nil {
+			return retryErr
+		}
+	}
+	if anyLoading {
+		return errInstanceLoading
 	}
 	return nil
+}
+
+func (r *ModelReconciler) buildMissingProgramPackages(ctx context.Context, agentClient pb.AgentClient, execClient pb.ExecutorClient, endpoint string, desired *InstanceDesired, req *pb.LoadModelRequest, prog *planpb.Program, model string, keys, missingKeys []string, info **executorInfo, placement Placement) error {
+	if recErr := r.server.checkRecordedCompileFailures(ctx, model, missingKeys, ""); recErr != nil {
+		return recErr
+	}
+	artifactRef, err := r.server.resolveProgramArtifactRef(ctx, desired, prog, model)
+	if err != nil {
+		return err
+	}
+	if *info == nil && execClient != nil && endpoint != "" {
+		probed, probeErr := r.server.describeExecutor(ctx, execClient, endpoint)
+		if probeErr != nil {
+			return probeErr
+		}
+		*info = probed
+	}
+	var machineKind string
+	if *info != nil {
+		mk, mkErr := executorMachineKind(*info)
+		if mkErr != nil {
+			return mkErr
+		}
+		machineKind = mk
+	}
+	softwareVersion := strings.TrimSpace(req.GetPlanFile().GetTreeCommit())
+	if softwareVersion == "" {
+		sv, svErr := executorSoftwareVersion(ctx, agentClient, *info)
+		if svErr != nil {
+			return svErr
+		}
+		softwareVersion = sv
+	}
+	device, err := compileDevice(machineKind, placement)
+	if err != nil {
+		return status.Errorf(codes.FailedPrecondition, "resolving compile device for %s: %v", model, err)
+	}
+	compileReq := &pb.CompileRequest{
+		Artifact:        artifactRef,
+		Plan:            req.GetPlanFile(),
+		MachineKind:     machineKind,
+		SoftwareVersion: softwareVersion,
+		Device:          device,
+		Packages:        packagesForKeys(prog, missingKeys),
+		Model:           model,
+		Program:         prog.GetName(),
+	}
+	if r.server.hasLocalAgent() {
+		return r.server.compilePackagesViaAgent(ctx, agentClient, compileReq)
+	}
+	return r.server.ensurePackageCompileJob(ctx, compileReq, keys, placement)
 }
 
 func programPackageKeys(prog *planpb.Program) []string {
@@ -1152,7 +1242,7 @@ func (r *ModelReconciler) handleRPCErr(ctx context.Context, agentClient pb.Agent
 	return stderrors.Join(origErr, agentErr)
 }
 
-func (r *ModelReconciler) resolveEndpoint(ctx context.Context, inst *instanceState, desired *InstanceDesired) (string, pb.AgentClient, error) {
+func (r *ModelReconciler) resolveEndpoint(ctx context.Context, inst *instanceState, desired *InstanceDesired) (string, pb.AgentClient, Placement, error) {
 	manifest := ""
 	if desired.Request != nil {
 		manifest = desired.Request.ManifestJson
@@ -1161,20 +1251,20 @@ func (r *ModelReconciler) resolveEndpoint(ctx context.Context, inst *instanceSta
 	if err != nil && manifest != "" {
 		invErr := status.Errorf(codes.InvalidArgument, "invalid manifest: %v", err)
 		r.setStatus(ctx, desired.Key, InstanceStatus{Phase: InstancePhaseRefused, LastError: invErr, ObservedGeneration: desired.Generation})
-		return "", nil, invErr
+		return "", nil, Placement{}, invErr
 	}
 	placement := PlanPlacement(r.server.accelerator, bytes)
 	podIP, err := r.server.getOrStartPod(ctx, desired.Key, &placement)
 	if err != nil {
-		return "", nil, err
+		return "", nil, Placement{}, err
 	}
 	if podIP == "" {
-		return "", nil, stderrors.New("pod has no IP assigned yet")
+		return "", nil, Placement{}, stderrors.New("pod has no IP assigned yet")
 	}
 
 	aConn, err := r.server.agentConn(podIP)
 	if err != nil {
-		return "", nil, err
+		return "", nil, Placement{}, err
 	}
 	agentClient := pb.NewAgentClient(aConn)
 
@@ -1186,28 +1276,28 @@ func (r *ModelReconciler) resolveEndpoint(ctx context.Context, inst *instanceSta
 			_, stopErr := agentClient.StopProcess(ctx, &pb.StopProcessRequest{Id: "executor"})
 			r.removeExecutorForInstance(ctx, inst)
 			if stopErr != nil {
-				return "", nil, stderrors.Join(runErr, fmt.Errorf("stopping runtime on agent: %w", stopErr))
+				return "", nil, Placement{}, stderrors.Join(runErr, fmt.Errorf("stopping runtime on agent: %w", stopErr))
 			}
-			return "", nil, runErr
+			return "", nil, Placement{}, runErr
 		}
 		if pst.State == "running" {
 			if pst.Endpoint == "" {
-				return "", nil, fmt.Errorf("agent reported running process %q with empty endpoint", "executor")
+				return "", nil, Placement{}, fmt.Errorf("agent reported running process %q with empty endpoint", "executor")
 			}
 			r.mu.Lock()
 			inst.endpoint = pst.Endpoint
 			r.mu.Unlock()
-			return pst.Endpoint, agentClient, nil
+			return pst.Endpoint, agentClient, placement, nil
 		}
 	}
 	if pErr != nil && status.Code(pErr) != codes.NotFound {
-		return "", nil, pErr
+		return "", nil, Placement{}, pErr
 	}
 
 	r.setStatus(ctx, desired.Key, InstanceStatus{Phase: InstancePhaseLoading, ObservedGeneration: desired.Generation})
 	ep, err := r.server.startRuntime(ctx, podIP)
 	if err != nil {
-		return "", nil, err
+		return "", nil, Placement{}, err
 	}
 	r.mu.Lock()
 	prev := inst.endpoint
@@ -1222,7 +1312,7 @@ func (r *ModelReconciler) resolveEndpoint(ctx context.Context, inst *instanceSta
 	r.server.mu.Lock()
 	delete(r.server.executors, ep)
 	r.server.mu.Unlock()
-	return ep, agentClient, nil
+	return ep, agentClient, placement, nil
 }
 
 func (r *ModelReconciler) removeExecutorForInstance(ctx context.Context, inst *instanceState) {

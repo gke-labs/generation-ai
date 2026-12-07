@@ -825,7 +825,11 @@ func jobFinished(job *batchv1.Job) bool {
 // s.compileUnschedulable, and the scheduler's reason. Otherwise the Job
 // would wait out its hour-long deadline in silence.
 func (s *Server) compileUnschedulableFor(ctx context.Context, job string) (string, bool) {
-	pods, err := s.clientset.CoreV1().Pods(s.namespace).List(ctx, metav1.ListOptions{LabelSelector: "vxpu.gke-labs.dev/compile=" + job})
+	return s.jobPodUnschedulableFor(ctx, "vxpu.gke-labs.dev/compile="+job)
+}
+
+func (s *Server) jobPodUnschedulableFor(ctx context.Context, labelSelector string) (string, bool) {
+	pods, err := s.clientset.CoreV1().Pods(s.namespace).List(ctx, metav1.ListOptions{LabelSelector: labelSelector})
 	if err != nil {
 		return "", false
 	}
@@ -842,7 +846,11 @@ func (s *Server) compileUnschedulableFor(ctx context.Context, job string) (strin
 
 // compileLogTail is the end of the compile job's newest pod's log.
 func (s *Server) compileLogTail(ctx context.Context, job string, lines int64) string {
-	pods, err := s.clientset.CoreV1().Pods(s.namespace).List(ctx, metav1.ListOptions{LabelSelector: "vxpu.gke-labs.dev/compile=" + job})
+	return s.jobPodLogTail(ctx, "vxpu.gke-labs.dev/compile="+job, lines)
+}
+
+func (s *Server) jobPodLogTail(ctx context.Context, labelSelector string, lines int64) string {
+	pods, err := s.clientset.CoreV1().Pods(s.namespace).List(ctx, metav1.ListOptions{LabelSelector: labelSelector})
 	if err != nil || len(pods.Items) == 0 {
 		return fmt.Sprintf("(no pod log: %v)", err)
 	}
@@ -974,7 +982,7 @@ func (s *Server) loadByName(ctx context.Context, model, revision string) (string
 			s.keyModel[key] = modelRef{Model: model, Commit: commit, Artifact: repo + ":" + tag}
 			s.mu.Unlock()
 		}
-		if err := s.reconcileAndWait(ctx, InstanceDesired{Key: key, Model: model, Request: req, Golden: gf, ByName: true}); err != nil {
+		if err := s.reconcileAndWait(ctx, InstanceDesired{Key: key, Model: model, Artifact: repo + ":" + tag, Request: req, Golden: gf, ByName: true}); err != nil {
 			return "", err
 		}
 		return key, nil

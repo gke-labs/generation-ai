@@ -147,6 +147,8 @@ type Server struct {
 	workerSessions collections.ConcurrentHashMap[string, workerSession]
 	// pricingOptions holds the default owned-hardware pricing assumptions used in hardware estimates.
 	pricingOptions machines.PricingOptions
+	// pkgBuildDedup deduplicates concurrent local-agent package compilations.
+	pkgBuildDedup *collections.Deduplicator[string, struct{}]
 }
 
 // UsePricingOptions sets the default owned-hardware pricing assumptions used
@@ -215,6 +217,7 @@ func NewServer(clientset kubernetes.Interface, namespace, imageName, accelerator
 		workerEndpoints:      make(map[string]string),
 		workerCreateTimeout:  defaultWorkerCreateTimeout,
 		pricingOptions:       machines.DefaultPricingOptions(),
+		pkgBuildDedup:        collections.NewDeduplicator[string, struct{}](),
 	}
 	s.reconciler = NewModelReconciler(s)
 	s.reconciler.Start(context.Background())
