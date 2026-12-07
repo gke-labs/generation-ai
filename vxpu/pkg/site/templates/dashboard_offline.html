@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Benchmarks &middot; vXPU &middot; generation-ai</title>
+<style>{{.CSS}}</style>
+</head>
+<body>
+<div class="site-nav">
+  <div class="site-nav-inner">
+    <a class="site-brand" href="{{.Nav.HomeHref}}">
+      <span class="site-brand-mark">vXPU</span>
+      <span class="site-brand-sub">generation-ai</span>
+    </a>
+    <nav class="site-nav-links" aria-label="Site navigation">
+      <a href="{{.Nav.HomeHref}}">Home</a>
+      <a href="{{.Nav.BenchmarksHref}}" class="active" aria-current="page">Benchmarks</a>
+      <a href="{{.Nav.DocsHref}}">Docs</a>
+      {{if .Nav.RepoURL}}<a href="{{.Nav.RepoURL}}" rel="noopener noreferrer">GitHub &#8599;</a>{{end}}
+    </nav>
+  </div>
+</div>
+
+<main class="page">
+  <div class="doc-header">
+    <span class="badge badge-muted">Offline Build</span>
+    <h1>Benchmark Dashboard</h1>
+    <div class="doc-meta">
+      <span>No <code>vxpu-bench</code> management UI snapshots were supplied to this build.</span>
+    </div>
+  </div>
+
+  <div class="card">
+    <p style="margin-top: 0;">
+      In GitHub Pages deployments, this section mounts the merged read-only <code>vxpu-router</code> management UI
+      snapshot with per-model hardware comparison charts, measured-vs-predicted decode throughput, per-machine
+      execution plans, and <code>EXPLAIN</code> trees.
+    </p>
+    <p>
+      To populate the dashboard locally, pass one or more exported management UI snapshot directories:
+    </p>
+    <pre><code>cd vxpu
+go run ./cmd/vxpu-site --out /tmp/pages-site --docs-dir docs /path/to/mgmt-site</code></pre>
+    <div class="cta-row" style="margin-top: 16px;">
+      <a class="btn btn-primary" href="{{.Nav.HomeHref}}">&larr; Back to Home</a>
+      <a class="btn" href="{{.Nav.DocsHref}}">Read the Docs</a>
+    </div>
+  </div>
+
+  <footer class="site-footer">
+    <div><code>gke-labs/generation-ai</code> &middot; Apache 2.0 License</div>
+    <div class="site-footer-links">
+      <a href="{{.Nav.HomeHref}}">Home</a>
+      <a href="{{.Nav.DocsHref}}">Docs</a>
+      {{if .Nav.RepoURL}}<a href="{{.Nav.RepoURL}}" rel="noopener noreferrer">GitHub</a>{{end}}
+    </div>
+  </footer>
+</main>
+</body>
+</html>
