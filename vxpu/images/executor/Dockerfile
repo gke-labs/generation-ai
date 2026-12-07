@@ -35,7 +35,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # torch is pinned to the exporting torch version: serialized
 # ExportedPrograms promise newer-loads-older, but same-version is the
 # tested configuration. The default Linux wheels include CUDA, so one
-# image serves CPU and GPU nodes.
+# image serves CPU and GPU nodes. Installing cuda-toolkit[nvcc,cccl,nvml]
+# alongside torch adds the CUDA compiler, headers, and libdevice needed
+# by AOTInductor package builds while staying pinned to torch's CUDA version.
 # transformers comes from the fork under third_party/ (a submodule), so the
 # executor runs the same code the exporter traced; see docs/representation.md.
 # When the build context has no submodule checkout (CI checks out without
@@ -53,6 +55,7 @@ RUN if [ -f /src/transformers/pyproject.toml ]; then \
     fi \
     && pip install --no-cache-dir \
         torch==2.14.1 \
+        "cuda-toolkit[nvcc,cccl,nvml]" \
         torchao==0.18.0 \
         "${TRANSFORMERS}" \
         grpcio \
@@ -63,6 +66,18 @@ RUN if [ -f /src/transformers/pyproject.toml ]; then \
         accelerate \
         sympy \
         pillow
+
+# Point PyTorch AOTInductor and Triton at the CUDA toolkit installed with
+# torch, and expose GKE-mounted NVIDIA driver libraries to C++ linkers.
+ENV CUDA_HOME=/usr/local/lib/python3.13/site-packages/nvidia/cu13
+ENV PATH="${CUDA_HOME}/bin:${PATH}"
+ENV LIBRARY_PATH="/usr/local/nvidia/lib64:/usr/local/nvidia/lib"
+RUN test -x "${CUDA_HOME}/bin/nvcc" \
+    && test -x "${CUDA_HOME}/bin/fatbinary" \
+    && test -f "${CUDA_HOME}/include/cuda.h" \
+    && test -f "${CUDA_HOME}/include/cuda_runtime.h" \
+    && test -f "${CUDA_HOME}/lib/libcudart_static.a" \
+    && test -f "${CUDA_HOME}/nvvm/libdevice/libdevice.10.bc"
 
 # DeepSeek-V4.1's reference module (no transformers implementation exists)
 # comes from its fork under third_party/ the same way; the exporter and

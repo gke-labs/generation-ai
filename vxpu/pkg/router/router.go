@@ -794,6 +794,10 @@ func (s *Server) getOrStartPod(ctx context.Context, modelID string, want *Placem
 					Name:  "LD_LIBRARY_PATH",
 					Value: "/usr/local/nvidia/lib64",
 				},
+				{
+					Name:  "LIBRARY_PATH",
+					Value: "/usr/local/nvidia/lib64",
+				},
 			}
 		} else {
 			// CPU executor: weights are resident in RAM, so memory is

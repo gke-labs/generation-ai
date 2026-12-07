@@ -40,6 +40,51 @@ docker run --rm --network=host -e "HF_ENDPOINT=${HF_ENDPOINT}" \
   --entrypoint python vxpu-executor:e2e \
   -m vxpu.vectors_test selftest --workdir /tmp/vectors
 
+# Verify CUDA toolkit layout, environment variables, and PyTorch AOTInductor
+# CUDA build-option resolution inside the built executor image.
+echo "Running the CUDA toolkit smoke check in the executor image"
+docker run --rm --entrypoint python vxpu-executor:e2e -c '
+import os, shutil
+import torch.utils.cpp_extension as cpp_extension
+from torch._inductor import cpp_builder
+
+cuda_home = os.environ.get("CUDA_HOME", "")
+assert cuda_home and os.path.isdir(cuda_home), f"CUDA_HOME is not an existing directory: {cuda_home!r}"
+
+required_files = [
+    "bin/nvcc",
+    "bin/fatbinary",
+    "include/cuda.h",
+    "include/cuda_runtime.h",
+    "include/cccl",
+    "include/nvml.h",
+    "lib/libcudart_static.a",
+    "nvvm/libdevice/libdevice.10.bc",
+]
+for rel in required_files:
+    path = os.path.join(cuda_home, rel)
+    assert os.path.exists(path), f"missing expected CUDA toolkit path: {path}"
+
+for tool in ("nvcc", "fatbinary"):
+    resolved = shutil.which(tool)
+    expected = os.path.join(cuda_home, "bin", tool)
+    assert resolved and os.path.realpath(resolved) == os.path.realpath(expected), (
+        f"{tool} on PATH resolved to {resolved!r}, expected {expected!r}"
+    )
+
+lib_paths = [p for p in os.environ.get("LIBRARY_PATH", "").split(os.pathsep) if p]
+assert "/usr/local/nvidia/lib64" in lib_paths, f"LIBRARY_PATH missing /usr/local/nvidia/lib64: {lib_paths}"
+
+assert cpp_extension.CUDA_HOME == cuda_home, (
+    f"cpp_extension.CUDA_HOME={cpp_extension.CUDA_HOME!r}, expected {cuda_home!r}"
+)
+_, include_dirs, _, _, library_dirs, libraries, _ = cpp_builder.get_cpp_torch_device_options("cuda", aot_mode=True)
+assert os.path.join(cuda_home, "include") in include_dirs, f"include_dirs missing CUDA include: {include_dirs}"
+assert os.path.join(cuda_home, "lib") in library_dirs, f"library_dirs missing CUDA lib: {library_dirs}"
+assert "cuda" in libraries, f"libraries missing cuda: {libraries}"
+print(f"CUDA toolkit verified at {cuda_home}")
+'
+
 # Fast smoke check inside the shipped container: verify vxpu imports,
 # prebuilt C++ CPU kernels load from TORCH_EXTENSIONS_DIR without compiling,
 # and the fast kernel unit tests pass.
