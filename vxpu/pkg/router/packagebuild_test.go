@@ -389,7 +389,7 @@ func TestPackageBuildJob_SpecAndLifecycle(t *testing.T) {
 		Key:      key,
 		Model:    "org/m",
 		Artifact: "vxpu-artifacts/org/m:v1",
-		Request:  &pb.LoadModelRequest{ManifestJson: manifest, PlanFile: plan},
+		Request:  &pb.LoadModelRequest{ManifestJson: manifest, PlanFile: plan, AllowFallback: proto.Bool(false)},
 	})
 
 	job := waitForJob(t, ctx, f.clientset, f.namespace)
@@ -541,11 +541,11 @@ func TestPackageBuildJob_DeduplicatesAcrossRoutersAndAlreadyExists(t *testing.T)
 
 	genA := f1.server.reconciler.SetDesired(InstanceDesired{
 		Key: keyA, Model: "org/m", Artifact: "vxpu-artifacts/org/m:v1",
-		Request: &pb.LoadModelRequest{ManifestJson: manifestA, PlanFile: plan},
+		Request: &pb.LoadModelRequest{ManifestJson: manifestA, PlanFile: plan, AllowFallback: proto.Bool(false)},
 	})
 	genB := f2.server.reconciler.SetDesired(InstanceDesired{
 		Key: keyB, Model: "org/m", Artifact: "vxpu-artifacts/org/m:v1",
-		Request: &pb.LoadModelRequest{ManifestJson: manifestB, PlanFile: plan},
+		Request: &pb.LoadModelRequest{ManifestJson: manifestB, PlanFile: plan, AllowFallback: proto.Bool(false)},
 	})
 
 	job := waitForJob(t, ctx, cs, f1.namespace)
@@ -636,7 +636,7 @@ func TestPackageBuildJob_RefusesFailureAndStillMissingWithoutLooping(t *testing.
 
 			gen := f.server.reconciler.SetDesired(InstanceDesired{
 				Key: key, Model: "org/m", Artifact: "vxpu-artifacts/org/m:v1",
-				Request: &pb.LoadModelRequest{ManifestJson: manifest, PlanFile: testPackagedPlan(pkgKey)},
+				Request: &pb.LoadModelRequest{ManifestJson: manifest, PlanFile: testPackagedPlan(pkgKey), AllowFallback: proto.Bool(false)},
 			})
 
 			if !tc.prerecorded {

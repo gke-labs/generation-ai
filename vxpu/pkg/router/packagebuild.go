@@ -24,6 +24,7 @@ import (
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -377,6 +378,91 @@ func (s *Server) compilePackagesViaAgent(ctx context.Context, agentClient pb.Age
 		return struct{}{}, true, nil
 	})
 	return err
+}
+
+// localPackageBuild tracks an asynchronous local-agent package compilation so
+// concurrent loads deduplicate onto one build and eager fallback can load
+// immediately while compilation runs in the background.
+type localPackageBuild struct {
+	// cancel aborts the background compilation when the reconciler stops.
+	cancel context.CancelFunc
+	// done reports whether the background compilation goroutine has finished.
+	done bool
+	// err records the error returned by compilePackagesViaAgent, if any.
+	err error
+	// waiters holds the set of instance keys to re-enqueue when the build finishes.
+	waiters map[string]struct{}
+}
+
+// ensureLocalPackageBuild starts or attaches to an asynchronous local-agent
+// package compilation for req. It returns errInstanceLoading while the build is
+// running, nil when it finished without error, or the build's error on failure.
+func (r *ModelReconciler) ensureLocalPackageBuild(ctx context.Context, instanceKey string, agentClient pb.AgentClient, req *pb.CompileRequest, requiredKeys []string) error {
+	if r.server.weightStore == nil || agentClient == nil {
+		return status.Error(codes.FailedPrecondition, "local package compilation requires modelstore and an agent")
+	}
+	if req.GetArtifact() == "" {
+		return status.Errorf(codes.FailedPrecondition, "cannot compile packages for %s without a modelstore artifact reference", req.GetModel())
+	}
+	if req.GetMachineKind() == "" || req.GetSoftwareVersion() == "" {
+		return status.Errorf(codes.FailedPrecondition, "cannot compile packages for %s without machine kind and software version", req.GetModel())
+	}
+
+	buildKey := packageCompileJobName(req, requiredKeys, r.server.imageName)
+	r.mu.Lock()
+	if r.localBuilds == nil {
+		r.localBuilds = make(map[string]*localPackageBuild)
+	}
+	if b, ok := r.localBuilds[buildKey]; ok {
+		if !b.done {
+			b.waiters[instanceKey] = struct{}{}
+			r.mu.Unlock()
+			return errInstanceLoading
+		}
+		err := b.err
+		delete(r.localBuilds, buildKey)
+		r.mu.Unlock()
+		return err
+	}
+	if r.stopped || ctx.Err() != nil {
+		r.mu.Unlock()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return context.Canceled
+	}
+	buildCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	b := &localPackageBuild{
+		cancel:  cancel,
+		waiters: map[string]struct{}{instanceKey: {}},
+	}
+	r.localBuilds[buildKey] = b
+	r.wg.Add(1)
+	r.mu.Unlock()
+
+	reqCopy := proto.Clone(req).(*pb.CompileRequest)
+	klog.FromContext(ctx).Info("Starting background local-agent package build",
+		"key", instanceKey, "model", reqCopy.GetModel(), "build", buildKey, "packages", len(reqCopy.GetPackages()))
+	go func() {
+		defer r.wg.Done()
+		defer cancel()
+		err := r.server.compilePackagesViaAgent(buildCtx, agentClient, reqCopy)
+		r.mu.Lock()
+		b.done = true
+		b.err = err
+		waiters := make([]string, 0, len(b.waiters))
+		for k := range b.waiters {
+			waiters = append(waiters, k)
+		}
+		if len(waiters) == 0 && r.localBuilds[buildKey] == b {
+			delete(r.localBuilds, buildKey)
+		}
+		r.mu.Unlock()
+		for _, k := range waiters {
+			r.queue.Add(k)
+		}
+	}()
+	return errInstanceLoading
 }
 
 func (s *Server) missingPackagesInStore(ctx context.Context, model string, keys []string) ([]string, error) {

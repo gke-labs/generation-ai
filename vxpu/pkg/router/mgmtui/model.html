@@ -587,7 +587,13 @@
             {{if .Accelerator}}<div class="muted">{{.Accelerator}}</div>{{end}}
             {{if .MachineKind}}<div class="muted mono">{{.MachineKind}}</div>{{else if and (not .Machine) (not .Accelerator)}}<span class="muted">&mdash;</span>{{end}}
           </td>
-          <td><span class="badge {{phaseClass .Phase}}">{{phaseLabel .Phase}}</span></td>
+          <td>
+            <span class="badge {{phaseClass .Phase}}">{{phaseLabel .Phase}}</span>
+            {{if .ServingFallback}}
+              <div style="margin-top:4px;"><span class="badge phase-active">eager fallback</span></div>
+              {{if .TargetPlanHash}}<div class="muted mono">{{if .LastError}}compile failed{{else}}compiling{{end}} {{shortHash .TargetPlanHash}}</div>{{end}}
+            {{end}}
+          </td>
           <td class="num mono">
             {{if gt .DisplayTokPerSec 0.0}}
               <div>{{formatNum .DisplayTokPerSec}} tok/s</div>

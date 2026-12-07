@@ -128,7 +128,15 @@ func (s *Server) executorEndpoint(ctx context.Context, modelKey string) (string,
 		}
 		return addr, nil
 	}
-	switch st := s.reconciler.Status(modelKey); st.Phase {
+	st := s.reconciler.Status(modelKey)
+	if st.Upgrading {
+		var waitErr error
+		st, waitErr = s.reconciler.Wait(ctx, modelKey, st.ObservedGeneration)
+		if err := statusToError(st, waitErr, true); err != nil {
+			return "", err
+		}
+	}
+	switch st.Phase {
 	case InstancePhasePassed:
 	case InstancePhaseRefused:
 		return "", status.Errorf(codes.FailedPrecondition, "golden check failed: %v", st.LastError)

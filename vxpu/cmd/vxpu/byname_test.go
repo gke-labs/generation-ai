@@ -33,12 +33,14 @@ import (
 // scriptedRouter answers NewSession with errs in turn, then a session.
 type scriptedRouter struct {
 	pb.EngineClient
-	errs  []error
-	calls int
+	errs    []error
+	calls   int
+	lastReq *pb.NewSessionRequest
 }
 
-func (r *scriptedRouter) NewSession(context.Context, *pb.NewSessionRequest, ...grpc.CallOption) (*pb.NewSessionResponse, error) {
+func (r *scriptedRouter) NewSession(_ context.Context, req *pb.NewSessionRequest, _ ...grpc.CallOption) (*pb.NewSessionResponse, error) {
 	r.calls++
+	r.lastReq = proto.Clone(req).(*pb.NewSessionRequest)
 	if r.calls <= len(r.errs) {
 		return nil, r.errs[r.calls-1]
 	}
@@ -53,28 +55,47 @@ func TestAskByName_RetriesOnlyWhileLoading(t *testing.T) {
 	loadPoll = time.Millisecond
 	transient := []error{
 		status.Error(codes.FailedPrecondition, "model org/M@main is still loading (compiling artifact for executor image registry/vxpu-executor:v42)"),
+		status.Error(codes.FailedPrecondition, "model org/M is still loading (compiling AOTInductor packages for compiled plan)"),
 		status.Error(codes.FailedPrecondition, "model still loading"),
 		status.Error(codes.FailedPrecondition, "org/M is being reloaded (the executor no longer holds it)"),
 		status.Error(codes.Unavailable, "org/M failed to load on its executor; the next request loads it again: boom"),
 	}
 	r := &scriptedRouter{errs: transient}
-	if err := askByName(t.Context(), r, "org/M", "", "hi", 4); err != nil {
+	if err := askByName(t.Context(), r, "org/M", "", "hi", 4, false); err != nil {
 		t.Fatalf("transient states should be waited out: %v", err)
 	}
 	if r.calls != len(transient)+1 {
 		t.Errorf("NewSession calls = %d, want %d", r.calls, len(transient)+1)
 	}
+	if r.lastReq.AllowFallback != nil {
+		t.Errorf("default AllowFallback = %v, want nil", *r.lastReq.AllowFallback)
+	}
+
+	strict := &scriptedRouter{errs: []error{
+		status.Error(codes.FailedPrecondition, "model org/M is still loading (compiling AOTInductor packages for compiled plan)"),
+	}}
+	if err := askByName(t.Context(), strict, "org/M", "", "hi", 4, true); err != nil {
+		t.Fatalf("strict mode should retry while compiling packages: %v", err)
+	}
+	if strict.calls != 2 {
+		t.Errorf("strict NewSession calls = %d, want 2", strict.calls)
+	}
+	if strict.lastReq.AllowFallback == nil || *strict.lastReq.AllowFallback {
+		t.Errorf("strict AllowFallback = %v, want false", strict.lastReq.AllowFallback)
+	}
+
 	for _, final := range []error{
 		status.Error(codes.FailedPrecondition, "models by name need modelstore"),
 		status.Error(codes.FailedPrecondition, "model org/M@main is not registered: call RegisterModel"),
 		status.Error(codes.FailedPrecondition, "compiling models requires a Kubernetes cluster; router is running in local agent mode"),
+		status.Error(codes.FailedPrecondition, "compiling packages for org/M failed (job vxpu-pkg-123): triton assertion failed"),
 		status.Error(codes.FailedPrecondition, "no executor for this model; call LoadModel"),
 		status.Error(codes.ResourceExhausted, "compiling org/M: job vxpu-compile-0123456789's pod cannot be scheduled: 0/1 nodes are available"),
 		status.Error(codes.Internal, "compiling org/M failed (job vxpu-compile-0123456789: BackoffLimitExceeded): OOMKilled"),
 		status.Error(codes.Internal, "boom"),
 	} {
 		r := &scriptedRouter{errs: []error{final, final}}
-		if err := askByName(t.Context(), r, "org/M", "", "hi", 4); err == nil || r.calls != 1 {
+		if err := askByName(t.Context(), r, "org/M", "", "hi", 4, false); err == nil || r.calls != 1 {
 			t.Errorf("%v: should fail on the first answer (calls %d, err %v)", final, r.calls, err)
 		}
 	}

@@ -1245,11 +1245,11 @@ func TestLoadByName_DeduplicatesConcurrentLoads(t *testing.T) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		key1, err1 = s.loadByName(ctx, "org/M", "")
+		key1, err1 = s.loadByName(ctx, "org/M", "", true)
 	}()
 	go func() {
 		defer wg.Done()
-		key2, err2 = s.loadByName(ctx, "org/M", "")
+		key2, err2 = s.loadByName(ctx, "org/M", "", true)
 	}()
 
 	time.Sleep(20 * time.Millisecond)
@@ -1290,7 +1290,7 @@ func TestLoadByName_WaiterContextCancelled(t *testing.T) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		leaderKey, leaderErr = s.loadByName(ctxLeader, "org/M", "")
+		leaderKey, leaderErr = s.loadByName(ctxLeader, "org/M", "", true)
 	}()
 
 	// Wait until leader has entered LoadModel and is blocked on gate
@@ -1298,7 +1298,7 @@ func TestLoadByName_WaiterContextCancelled(t *testing.T) {
 
 	go func() {
 		defer wg.Done()
-		_, waiterErr = s.loadByName(ctxWaiter, "org/M", "")
+		_, waiterErr = s.loadByName(ctxWaiter, "org/M", "", true)
 	}()
 
 	time.Sleep(20 * time.Millisecond)
@@ -1329,7 +1329,7 @@ func TestLoadByName_UncompiledModelSharesVerdict(t *testing.T) {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			_, errs[idx] = s.loadByName(ctx, "org/M", "")
+			_, errs[idx] = s.loadByName(ctx, "org/M", "", true)
 		}(i)
 	}
 	wg.Wait()

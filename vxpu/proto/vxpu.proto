@@ -168,10 +168,20 @@ message LoadModelRequest {
   bytes verify_graph = 8;
   // DraftGraph is the optional exported drafter program (draft.pt2) for speculative decoding.
   bytes draft_graph = 9;
+  // AllowFallback controls whether the router may load an uncompiled eager
+  // fallback plan while missing AOTInductor packages build in the background.
+  // When unset or true, the router serves on the eager fallback immediately and
+  // upgrades to the compiled plan once the packages finish building. When
+  // explicitly false, the router waits for the compiled plan instead of loading
+  // the eager fallback.
+  optional bool allow_fallback = 10;
 }
 
 message LoadModelResponse {
   bool success = 1;
+  // ServingFallback reports whether the router loaded an uncompiled eager
+  // fallback plan while compiled AOTInductor packages build in the background.
+  bool serving_fallback = 2;
 }
 
 message RegisterModelRequest {
@@ -355,6 +365,13 @@ message NewSessionRequest {
   string model = 1;
   // The model's revision; empty means "main".
   string revision = 2;
+  // AllowFallback controls whether this session accepts an instance that is
+  // currently serving on an uncompiled eager fallback plan while compiled
+  // AOTInductor packages build in the background. When unset or true, the
+  // session opens immediately on the fallback plan. When explicitly false,
+  // NewSession returns a retryable FailedPrecondition error until the optimal
+  // compiled plan is active.
+  optional bool allow_fallback = 3;
 }
 
 message NewSessionResponse {
@@ -362,6 +379,9 @@ message NewSessionResponse {
   // PlanHash is the identity of the plan the executor loaded for this model.
   // It is empty when the load carried no plan.
   string plan_hash = 2;
+  // ServingFallback reports whether the session opened on an uncompiled eager
+  // fallback plan while compiled AOTInductor packages build in the background.
+  bool serving_fallback = 3;
 }
 
 // What execution telemetry an executor records for a call.
@@ -858,6 +878,13 @@ message FleetInstance {
   double measured_ms_per_token = 18;
   // RequestsServed is the number of completed inference requests observed by the router on this executor.
   int64 requests_served = 19;
+  // ServingFallback reports whether this instance is currently serving on an
+  // uncompiled eager fallback plan while compiled AOTInductor packages build in
+  // the background.
+  bool serving_fallback = 20;
+  // TargetPlanHash is the canonical plan_hash of the optimal compiled plan the
+  // reconciler is building packages for while ServingFallback is true.
+  string target_plan_hash = 21;
 }
 
 // RouterStatus is the read-only snapshot of the router's models and physical instances

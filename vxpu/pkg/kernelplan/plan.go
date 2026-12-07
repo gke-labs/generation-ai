@@ -340,6 +340,33 @@ func EnsurePlanIdentity(p *planpb.PlanFile) error {
 	return nil
 }
 
+// EagerFallbackPlan derives an uncompiled eager execution plan from plan by
+// setting every segment to SEGMENT_RUN_PLAIN_TORCH, clearing package keys, and
+// recomputing the canonical plan_hash. It returns nil when plan is nil.
+func EagerFallbackPlan(plan *planpb.PlanFile) (*planpb.PlanFile, error) {
+	if plan == nil {
+		return nil, nil
+	}
+	fallback := proto.Clone(plan).(*planpb.PlanFile)
+	for _, prog := range fallback.Programs {
+		if prog == nil {
+			continue
+		}
+		for _, seg := range prog.Segments {
+			if seg == nil {
+				continue
+			}
+			seg.Run = planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH
+			seg.PackageKey = ""
+		}
+	}
+	fallback.PlanHash = ""
+	if err := EnsurePlanIdentity(fallback); err != nil {
+		return nil, fmt.Errorf("eager fallback plan identity: %w", err)
+	}
+	return fallback, nil
+}
+
 // Marshal serializes a PlanFile to binary protobuf bytes.
 func Marshal(p *planpb.PlanFile) ([]byte, error) {
 	return proto.Marshal(p)

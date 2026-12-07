@@ -537,6 +537,8 @@ func reconcilerFleetInstance(ctx context.Context, snap InstanceSnapshot, srv *se
 		MeasuredTokPerSec:  tokPerSec,
 		MeasuredMsPerToken: msPerTok,
 		RequestsServed:     live.requests,
+		ServingFallback:    snap.Status.ServingFallback,
+		TargetPlanHash:     snap.Status.TargetPlanHash,
 	}
 }
 
