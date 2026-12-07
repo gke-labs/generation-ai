@@ -289,7 +289,7 @@ func RequiredPackagesForProgram(
 	segClones := make([]*planpb.Segment, len(segments))
 	for i, seg := range segments {
 		if seg != nil {
-			segClones[i] = proto.Clone(seg).(*planpb.Segment)
+			segClones[i] = proto.CloneOf(seg)
 		}
 	}
 
@@ -354,7 +354,7 @@ func ProgramWithArtifactMD5(plan *planpb.PlanFile, prog *planpb.Program) *planpb
 		return &planpb.Program{ArtifactMd5: plan.GetArtifactMd5()}
 	}
 	if prog.Artifact == "" && prog.ArtifactMd5 == "" && plan.GetArtifactMd5() != "" {
-		clone := proto.Clone(prog).(*planpb.Program)
+		clone := proto.CloneOf(prog)
 		clone.ArtifactMd5 = plan.GetArtifactMd5()
 		return clone
 	}

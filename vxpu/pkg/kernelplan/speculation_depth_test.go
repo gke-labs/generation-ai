@@ -626,7 +626,7 @@ func TestPlanArtifact_Speculation(t *testing.T) {
 		}
 
 		// PlanHash must ignore TreeCommit and execution measurements across all programs.
-		clone := proto.Clone(specPlan).(*planpb.PlanFile)
+		clone := proto.CloneOf(specPlan)
 		clone.TreeCommit = "mutated-provenance"
 		ProgramByName(clone, ProgramNameDraft).Segments[0].TotalMeasuredTimeUs = proto.Float64(42.0)
 		h1, err := PlanHash(specPlan)

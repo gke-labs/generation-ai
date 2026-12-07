@@ -198,7 +198,7 @@ func (s *Server) advancePendingImport(ctx context.Context, p pendingImport) (boo
 		return false, err
 	}
 	if handedOff && job != nil && job.Phase == pb.JobPhase_JOB_PHASE_SUCCEEDED && !job.GetResult().GetCompiled() {
-		cached := proto.Clone(job).(*pb.Job)
+		cached := proto.CloneOf(job)
 		cached.Id = p.id
 		attachTransferCounts(cached, ms)
 		s.saveLocalJob(cached)
@@ -920,7 +920,7 @@ func (s *Server) saveLocalJob(job *pb.Job) {
 	if s.localJobs == nil {
 		s.localJobs = make(map[string]*pb.Job)
 	}
-	s.localJobs[job.Id] = proto.Clone(job).(*pb.Job)
+	s.localJobs[job.Id] = proto.CloneOf(job)
 	s.mu.Unlock()
 }
 
@@ -931,7 +931,7 @@ func (s *Server) getLocalJob(id string) *pb.Job {
 	if job == nil {
 		return nil
 	}
-	return proto.Clone(job).(*pb.Job)
+	return proto.CloneOf(job)
 }
 
 func (s *Server) snapshotLocalJobs() map[string]*pb.Job {
@@ -939,7 +939,7 @@ func (s *Server) snapshotLocalJobs() map[string]*pb.Job {
 	defer s.mu.RUnlock()
 	out := make(map[string]*pb.Job, len(s.localJobs))
 	for id, job := range s.localJobs {
-		out[id] = proto.Clone(job).(*pb.Job)
+		out[id] = proto.CloneOf(job)
 	}
 	return out
 }

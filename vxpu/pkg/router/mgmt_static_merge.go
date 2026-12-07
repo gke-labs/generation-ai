@@ -209,7 +209,7 @@ func mergeFleetModels(snaps []*StaticSiteSnapshot) []*pb.FleetModel {
 				}
 				continue
 			}
-			seen[id] = proto.Clone(m).(*pb.FleetModel)
+			seen[id] = proto.CloneOf(m)
 		}
 	}
 	models := make([]*pb.FleetModel, 0, len(seen))
@@ -242,14 +242,14 @@ func mergeFleetInstances(snaps []*StaticSiteSnapshot, plans map[string]*planpb.M
 		keyRemaps[i] = make(map[string]string)
 		for _, inst := range snap.Status.GetInstances() {
 			origKey := inst.GetKey()
-			instCopy := proto.Clone(inst).(*pb.FleetInstance)
+			instCopy := proto.CloneOf(inst)
 			var treeCopy *planpb.ModelTree
 			if tree := snap.Plans[origKey]; tree != nil {
-				treeCopy = proto.Clone(tree).(*planpb.ModelTree)
+				treeCopy = proto.CloneOf(tree)
 			}
 			var estCopy *pb.InstanceEstimates
 			if est := snap.Estimates[origKey]; est != nil {
-				estCopy = proto.Clone(est).(*pb.InstanceEstimates)
+				estCopy = proto.CloneOf(est)
 			}
 
 			targetKey := origKey
@@ -309,7 +309,7 @@ func mergeHardwarePlans(snaps []*StaticSiteSnapshot, keyRemaps []map[string]stri
 				if plan == nil || modelName == "" || machine == "" {
 					continue
 				}
-				planCopy := proto.Clone(plan).(*pb.ModelHardwarePlan)
+				planCopy := proto.CloneOf(plan)
 				if origKey := planCopy.GetInstanceKey(); origKey != "" && i < len(keyRemaps) {
 					if remapped, ok := keyRemaps[i][origKey]; ok {
 						planCopy.InstanceKey = remapped
@@ -389,7 +389,7 @@ func mergeSnapshotMetadata(snaps []*StaticSiteSnapshot) *pb.StaticSnapshotMetada
 			hardware[hw] = struct{}{}
 		}
 		for _, b := range meta.GetBenchmarks() {
-			benchmarks = append(benchmarks, proto.Clone(b).(*pb.BenchmarkSummary))
+			benchmarks = append(benchmarks, proto.CloneOf(b))
 		}
 		ts := strings.TrimSpace(meta.GetCapturedAtRfc3339())
 		c := strings.TrimSpace(meta.GetCommit())

@@ -280,7 +280,7 @@ func TestRequiredPackages_PerSegmentNamingAndKnobs(t *testing.T) {
 	}
 
 	// Changing one site's body in submod_2 renames submod_2 and no other segment (both halves).
-	planModified := proto.Clone(plan).(*planpb.PlanFile)
+	planModified := proto.CloneOf(plan)
 	for _, s := range planModified.Programs[0].Sites {
 		if s.Id == "op2_0" {
 			s.Body = "gpu-fp8-gemv"
@@ -307,7 +307,7 @@ func TestRequiredPackages_PerSegmentNamingAndKnobs(t *testing.T) {
 
 	// A plan site with an empty body is allowed (representing an unchosen body)
 	// and names an empty body string in the package key.
-	planEmptyBody := proto.Clone(plan).(*planpb.PlanFile)
+	planEmptyBody := proto.CloneOf(plan)
 	for _, s := range planEmptyBody.Programs[0].Sites {
 		if s.Id == "op2_0" {
 			s.Body = ""
@@ -323,14 +323,14 @@ func TestRequiredPackages_PerSegmentNamingAndKnobs(t *testing.T) {
 	}
 
 	// Outside-segment knobs on Program.Knobs do not alter package keys.
-	planWithOutside := proto.Clone(plan).(*planpb.PlanFile)
+	planWithOutside := proto.CloneOf(plan)
 	planWithOutside.Programs[0].Knobs = &planpb.Knobs{
 		GEMV_ROWS_MAX:  proto.Int32(32),
 		FP4_NATIVE:     proto.Bool(true),
 		ALLREDUCE_PULL: proto.Bool(true),
 		FP4_DIRECT:     proto.Bool(true),
 	}
-	planCompiledOnly := proto.Clone(plan).(*planpb.PlanFile)
+	planCompiledOnly := proto.CloneOf(plan)
 	planCompiledOnly.Programs[0].Knobs = &planpb.Knobs{
 		GEMV_ROWS_MAX: proto.Int32(32),
 		FP4_NATIVE:    proto.Bool(true),
@@ -351,7 +351,7 @@ func TestRequiredPackages_PerSegmentNamingAndKnobs(t *testing.T) {
 	}
 
 	// Changing a compiled-in knob on Program.Knobs renames every compiled package.
-	planDifferent := proto.Clone(plan).(*planpb.PlanFile)
+	planDifferent := proto.CloneOf(plan)
 	planDifferent.Programs[0].Knobs = &planpb.Knobs{
 		GEMV_ROWS_MAX: proto.Int32(64),
 		FP4_NATIVE:    proto.Bool(true),
@@ -781,7 +781,7 @@ func TestPackageCompileFailureThreeCases(t *testing.T) {
 	}
 
 	// Different software version DOES ask
-	planNewVer := proto.Clone(plan).(*planpb.PlanFile)
+	planNewVer := proto.CloneOf(plan)
 	planNewVer.TreeCommit = "new_software_commit_999"
 	rep2NewVer, err := kernelplan.CheckPackages(ctx, store, model, planNewVer, segments, machineKind)
 	if err != nil {

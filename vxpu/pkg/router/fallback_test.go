@@ -134,7 +134,7 @@ func TestEagerFallback_ServesImmediatelyAndHotUpgrades(t *testing.T) {
 	// the uncompiled eager fallback plan (plain torch, no package keys).
 	job := waitForJob(t, ctx, f.clientset, f.namespace)
 	f.exec.mu.Lock()
-	loadedFallback := proto.Clone(f.exec.lastPlanFile).(*planpb.PlanFile)
+	loadedFallback := proto.CloneOf(f.exec.lastPlanFile)
 	loadsBeforeUpgrade := f.exec.loads
 	f.exec.mu.Unlock()
 	if loadsBeforeUpgrade != 1 {
@@ -210,7 +210,7 @@ func TestEagerFallback_ServesImmediatelyAndHotUpgrades(t *testing.T) {
 
 	f.exec.mu.Lock()
 	loadsAfterUpgrade := f.exec.loads
-	upgradedPlan := proto.Clone(f.exec.lastPlanFile).(*planpb.PlanFile)
+	upgradedPlan := proto.CloneOf(f.exec.lastPlanFile)
 	f.exec.mu.Unlock()
 	if loadsAfterUpgrade != 2 {
 		t.Errorf("executor loads after upgrade = %d, want 2 (fallback then compiled)", loadsAfterUpgrade)

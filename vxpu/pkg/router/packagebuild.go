@@ -440,7 +440,7 @@ func (r *ModelReconciler) ensureLocalPackageBuild(ctx context.Context, instanceK
 	r.wg.Add(1)
 	r.mu.Unlock()
 
-	reqCopy := proto.Clone(req).(*pb.CompileRequest)
+	reqCopy := proto.CloneOf(req)
 	klog.FromContext(ctx).Info("Starting background local-agent package build",
 		"key", instanceKey, "model", reqCopy.GetModel(), "build", buildKey, "packages", len(reqCopy.GetPackages()))
 	go func() {

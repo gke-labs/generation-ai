@@ -345,7 +345,7 @@ func applyModelInstances(detail *pb.ModelDetail, instances []*pb.FleetInstance) 
 		if inst.GetModel() != detail.Model {
 			continue
 		}
-		cp := proto.Clone(inst).(*pb.FleetInstance)
+		cp := proto.CloneOf(inst)
 		if cp.ModelSlug == "" {
 			cp.ModelSlug = detail.Slug
 		}
@@ -385,7 +385,7 @@ func applyModelEstimates(detail *pb.ModelDetail, est *pb.InstanceEstimates) {
 		detail.ActiveDecodeBytes = est.GetActiveDecodeBytes()
 	}
 	for _, e := range est.GetEstimates() {
-		detail.Estimates = append(detail.Estimates, proto.Clone(e).(*pb.HardwareEstimate))
+		detail.Estimates = append(detail.Estimates, proto.CloneOf(e))
 	}
 }
 
@@ -394,7 +394,7 @@ func applyModelBenchmarks(detail *pb.ModelDetail, benchmarks []*pb.BenchmarkSumm
 		if b.GetModel() != detail.Model {
 			continue
 		}
-		cp := proto.Clone(b).(*pb.BenchmarkSummary)
+		cp := proto.CloneOf(b)
 		if detail.ActiveDecodeBytes == 0 && cp.GetActiveBytesPerToken() > 0 {
 			detail.ActiveDecodeBytes = cp.GetActiveBytesPerToken()
 		}

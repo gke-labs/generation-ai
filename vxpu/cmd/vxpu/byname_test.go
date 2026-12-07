@@ -40,7 +40,7 @@ type scriptedRouter struct {
 
 func (r *scriptedRouter) NewSession(_ context.Context, req *pb.NewSessionRequest, _ ...grpc.CallOption) (*pb.NewSessionResponse, error) {
 	r.calls++
-	r.lastReq = proto.Clone(req).(*pb.NewSessionRequest)
+	r.lastReq = proto.CloneOf(req)
 	if r.calls <= len(r.errs) {
 		return nil, r.errs[r.calls-1]
 	}

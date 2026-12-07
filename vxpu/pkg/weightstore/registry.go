@@ -301,7 +301,7 @@ func (c *Client) RecordBodyCompileOutcome(ctx context.Context, outcome *planpb.B
 		return errors.New("reason is required when body compilation failed")
 	}
 	if outcome.Compiled && outcome.Reason != "" {
-		outcome = proto.Clone(outcome).(*planpb.BodyCompileOutcome)
+		outcome = proto.CloneOf(outcome)
 		outcome.Reason = ""
 	}
 	data, err := protojson.Marshal(outcome)

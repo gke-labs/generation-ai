@@ -59,7 +59,7 @@ type fakeEquivalenceExecutor struct {
 func (f *fakeEquivalenceExecutor) LoadModel(_ context.Context, req *pb.LoadModelRequest) (*pb.LoadModelResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.loadedPlans = append(f.loadedPlans, proto.Clone(req.GetPlanFile()).(*planpb.PlanFile))
+	f.loadedPlans = append(f.loadedPlans, proto.CloneOf(req.GetPlanFile()))
 	sw := make(map[string]string, len(req.GetPlan()))
 	for k, v := range req.GetPlan() {
 		sw[k] = v
@@ -550,7 +550,7 @@ func TestKernelTableFromPlan(t *testing.T) {
 	}
 
 	// Mixed bodies in a plain-torch segment must be rejected because plain-torch ignores site-scoped overrides.
-	mixedPlainTorch := proto.Clone(mixedPackagedPlan).(*planpb.PlanFile)
+	mixedPlainTorch := proto.CloneOf(mixedPackagedPlan)
 	mixedPlainTorch.Programs[0].Segments[0].Run = planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH
 	if _, err := KernelTableFromPlan(mixedPlainTorch); err == nil || !strings.Contains(err.Error(), "plain-torch") {
 		t.Fatalf("expected plain-torch mixed-body error, got %v", err)
@@ -585,7 +585,7 @@ func TestKernelTableFromPlan(t *testing.T) {
 		t.Fatalf("partial site choice should stay site-scoped, got %+v", partialKT.Sites)
 	}
 
-	partialPlainTorch := proto.Clone(partialPackaged).(*planpb.PlanFile)
+	partialPlainTorch := proto.CloneOf(partialPackaged)
 	partialPlainTorch.Programs[0].Segments[0].Run = planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH
 	if _, err := KernelTableFromPlan(partialPlainTorch); err == nil || !strings.Contains(err.Error(), "plain-torch") {
 		t.Fatalf("expected plain-torch partial-body error, got %v", err)

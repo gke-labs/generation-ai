@@ -246,7 +246,7 @@ func AttachPlan(tree *planpb.ModelTree, artifactDir string, plan *planpb.PlanFil
 	if record != nil {
 		tree.HasMeasurements = true
 		if record.Stats != nil {
-			stats := proto.Clone(record.Stats).(*planpb.PlanExecutionStats)
+			stats := proto.CloneOf(record.Stats)
 			if stats.DecodeSteps != nil && stats.TokensAStreamAStep == nil {
 				if _, err := PopulateDerivedSpeculationStats(stats); err != nil {
 					return fmt.Errorf("derive speculation stats from run record: %w", err)

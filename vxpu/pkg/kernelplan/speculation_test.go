@@ -557,7 +557,7 @@ export_artifact(bad_model, bad_art, max_cache_len=64)
 	// run record (Move D). Clone specRec with target-dominated step latencies
 	// while keeping the executor's raw drafted_by_position / accepted_by_position
 	// counts intact.
-	rePlanRec := proto.Clone(specRec).(*planpb.PlanFile)
+	rePlanRec := proto.CloneOf(specRec)
 	rePlanRec.Stats.MedianDraftMs = proto.Float64(3.0)
 	rePlanRec.Stats.MedianVerifyMs = proto.Float64(13.0)
 	rePlanned, err := PlanArtifact(ctx, EmitOptions{

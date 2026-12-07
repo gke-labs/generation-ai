@@ -155,7 +155,7 @@ func ExportStaticSiteFromURL(ctx context.Context, client *http.Client, mgmtURL, 
 }
 
 func exportStaticSite(dir string, st *pb.RouterStatus, meta *pb.StaticSnapshotMetadata, loader instanceLoader) error {
-	statusCopy := proto.Clone(st).(*pb.RouterStatus)
+	statusCopy := proto.CloneOf(st)
 	snap := &StaticSiteSnapshot{
 		Status:        statusCopy,
 		Metadata:      normalizeSnapshotMetadata(meta),
@@ -242,7 +242,7 @@ func WriteStaticSite(dir string, snap *StaticSiteSnapshot) error {
 
 	statusCopy := &pb.RouterStatus{}
 	if snap.Status != nil {
-		statusCopy = proto.Clone(snap.Status).(*pb.RouterStatus)
+		statusCopy = proto.CloneOf(snap.Status)
 	}
 	meta := normalizeSnapshotMetadata(snap.Metadata)
 
@@ -454,7 +454,7 @@ func reconcileStaticHardwarePlan(
 ) *pb.ModelHardwarePlan {
 	var hwPlan *pb.ModelHardwarePlan
 	if raw != nil {
-		hwPlan = proto.Clone(raw).(*pb.ModelHardwarePlan)
+		hwPlan = proto.CloneOf(raw)
 	} else {
 		hwPlan = &pb.ModelHardwarePlan{}
 	}
@@ -473,7 +473,7 @@ func reconcileStaticHardwarePlan(
 	if hwPlan.Artifact == "" {
 		hwPlan.Artifact = detail.GetArtifact()
 	}
-	hwPlan.Estimate = proto.Clone(hwEst).(*pb.HardwareEstimate)
+	hwPlan.Estimate = proto.CloneOf(hwEst)
 	hwPlan.Measured = cloneMeasuredForMachine(detail.GetMeasured(), hwEst.GetMachine())
 	if hwPlan.DenseBytes == 0 && hwPlan.ExpertBytes == 0 && hwPlan.ActiveDecodeBytes == 0 {
 		hwPlan.DenseBytes = detail.GetDenseBytes()
@@ -487,12 +487,12 @@ func reconcileStaticHardwarePlan(
 				hwPlan.PlanHash = inst.GetPlanHash()
 			}
 			if instancePlans[hwPlan.InstanceKey] != nil {
-				hwPlan.Tree = proto.Clone(instancePlans[hwPlan.InstanceKey]).(*planpb.ModelTree)
+				hwPlan.Tree = proto.CloneOf(instancePlans[hwPlan.InstanceKey])
 			}
 		}
 	}
 	if hwPlan.Tree == nil && hwPlan.InstanceKey != "" && instancePlans[hwPlan.InstanceKey] != nil {
-		hwPlan.Tree = proto.Clone(instancePlans[hwPlan.InstanceKey]).(*planpb.ModelTree)
+		hwPlan.Tree = proto.CloneOf(instancePlans[hwPlan.InstanceKey])
 	}
 	if hwPlan.ExplainTree == nil && hwPlan.GetEstimate().GetFits() && hwPlan.GetTree() != nil {
 		hwPlan.ExplainTree = buildExplainTree(explainTreeInput{
@@ -773,7 +773,7 @@ func isASCIIAlnum(c byte) bool {
 func normalizeSnapshotMetadata(meta *pb.StaticSnapshotMetadata) *pb.StaticSnapshotMetadata {
 	out := &pb.StaticSnapshotMetadata{}
 	if meta != nil {
-		out = proto.Clone(meta).(*pb.StaticSnapshotMetadata)
+		out = proto.CloneOf(meta)
 	}
 	if out.CapturedAtRfc3339 == "" {
 		out.CapturedAtRfc3339 = time.Now().UTC().Format(time.RFC3339)

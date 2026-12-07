@@ -625,7 +625,7 @@ func TestLoadModel_EmitsPlanAndReloads(t *testing.T) {
 	if executor.loads != 1 || executor.lastPlanFile == nil || executor.lastPlanFile.PlanHash == "" {
 		t.Fatalf("expected 1 load with non-empty emitted PlanHash, got loads=%d plan=%v", executor.loads, executor.lastPlanFile)
 	}
-	emitted := proto.Clone(executor.lastPlanFile).(*planpb.PlanFile)
+	emitted := proto.CloneOf(executor.lastPlanFile)
 	if st := s.ModelStatus(modelKey); st.Phase != InstancePhasePassed || st.PlanHash != emitted.PlanHash {
 		t.Fatalf("status = %+v, want Phase=Passed PlanHash=%q", st, emitted.PlanHash)
 	}
@@ -653,7 +653,7 @@ func TestLoadModel_EmitsPlanAndReloads(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			prevGen := s.ModelStatus(modelKey).ObservedGeneration
-			req := proto.Clone(baseReq).(*pb.LoadModelRequest)
+			req := proto.CloneOf(baseReq)
 			req.PlanFile = tc.plan
 			if _, err := s.LoadModel(ctx, req); err != nil {
 				t.Fatalf("LoadModel(%s): %v", tc.name, err)

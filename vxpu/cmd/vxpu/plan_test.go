@@ -781,7 +781,7 @@ func TestCmdPlanEmit_TinyDeepSeek(t *testing.T) {
 	}
 
 	// Verify a plan with a package key on a plain-torch segment is refused.
-	badPlan := proto.Clone(plan).(*planpb.PlanFile)
+	badPlan := proto.CloneOf(plan)
 	for _, seg := range kernelplan.PrimaryProgram(badPlan).GetSegments() {
 		if !kernelplan.SaysPackage(seg.Run) {
 			seg.PackageKey = "0123456789abcdef0123456789abcdef"
@@ -1678,7 +1678,7 @@ func verifyRecordTreeHTML(t *testing.T, html string, segs []*planpb.Segment, rec
 
 func testChecksumRefusal(t *testing.T, ctx context.Context, artifactDir string, plan *planpb.PlanFile, tmpDir string) {
 	t.Helper()
-	badPlan := proto.Clone(plan).(*planpb.PlanFile)
+	badPlan := proto.CloneOf(plan)
 	badPlan.ArtifactMd5 = "deadbeef00000000deadbeef00000000"
 	badPath := filepath.Join(tmpDir, "bad_checksum_plan.json")
 	badData, err := kernelplan.MarshalAsJSON(badPlan)
@@ -1784,7 +1784,7 @@ func TestCmdPlanTree_TinyDeepSeek(t *testing.T) {
 		}
 	}
 
-	partialPlan := proto.Clone(emittedPlan).(*planpb.PlanFile)
+	partialPlan := proto.CloneOf(emittedPlan)
 	partialProg := kernelplan.PrimaryProgram(partialPlan)
 	var omittedSiteID string
 	var remainingSites []*planpb.PlanSite
@@ -1848,7 +1848,7 @@ func TestCmdPlanTree_TinyDeepSeek(t *testing.T) {
 	}
 
 	// 3. Run record with measurements (EXPLAIN ANALYZE)
-	runRecord := proto.Clone(emittedPlan).(*planpb.PlanFile)
+	runRecord := proto.CloneOf(emittedPlan)
 	runRecord.Stats = &planpb.PlanExecutionStats{
 		PlanHash:            proto.String("hash789"),
 		MedianStepMs:        proto.Float64(15.5),
@@ -1993,7 +1993,7 @@ func TestCmdPlanTree_TinyDeepSeek(t *testing.T) {
 	}
 
 	// 4. Test record with per-site measurements and no top-level stats (must not panic with nil pointer)
-	siteOnlyRecord := proto.Clone(runRecord).(*planpb.PlanFile)
+	siteOnlyRecord := proto.CloneOf(runRecord)
 	siteOnlyRecord.Stats = nil
 	siteOnlyPath := filepath.Join(tmpDir, "site_only_record.json")
 	siteOnlyData, err := kernelplan.MarshalAsJSON(siteOnlyRecord)
@@ -2026,7 +2026,7 @@ func TestCmdPlanTree_TinyDeepSeek(t *testing.T) {
 	}
 
 	// 5. Test record whose sites do not match the graph (unmatched measurements shown with count, not dropped)
-	unmatchedRecord := proto.Clone(emittedPlan).(*planpb.PlanFile)
+	unmatchedRecord := proto.CloneOf(emittedPlan)
 	kernelplan.PrimaryProgram(unmatchedRecord).Sites = []*planpb.PlanSite{
 		{
 			Id:    "unmatched_node_alpha",
@@ -2313,7 +2313,7 @@ func TestCmdPlanGraph_TinyDeepSeek(t *testing.T) {
 	}
 
 	// 4. Measured step plan (EXPLAIN ANALYZE)
-	measuredPlan := proto.Clone(plan).(*planpb.StepPlan)
+	measuredPlan := proto.CloneOf(plan)
 	measuredPlan.Nodes[0].Stats = &planpb.NodeExecutionStats{
 		DeviceTimeMs: proto.Float64(0.078),
 		SampleCount:  proto.Int32(10),
@@ -2353,7 +2353,7 @@ func TestCmdPlanGraph_TinyDeepSeek(t *testing.T) {
 	}
 
 	// 5. Unmatched wait dependency (node references missing producer)
-	unmatchedPlan := proto.Clone(plan).(*planpb.StepPlan)
+	unmatchedPlan := proto.CloneOf(plan)
 	unmatchedPlan.Nodes[1].Waits = append(unmatchedPlan.Nodes[1].Waits, "ghost_node")
 	unmatchedPlanPath := filepath.Join(tmpDir, "unmatched_plan.json")
 	unmatchedPlanData, err := stepplan.MarshalAsJSON(unmatchedPlan)
@@ -2384,7 +2384,7 @@ func TestCmdPlanGraph_TinyDeepSeek(t *testing.T) {
 	}
 
 	// 6. Multi-stream and card crossings
-	branchedPlan := proto.Clone(plan).(*planpb.StepPlan)
+	branchedPlan := proto.CloneOf(plan)
 	branchedPlan.Nodes[1].Stream = stepplan.StreamParallel
 	branchedPlanPath := filepath.Join(tmpDir, "branched_plan.json")
 	branchedPlanData, err := stepplan.MarshalAsJSON(branchedPlan)
@@ -2395,7 +2395,7 @@ func TestCmdPlanGraph_TinyDeepSeek(t *testing.T) {
 		t.Fatalf("write branched plan file failed: %v", err)
 	}
 
-	descWithPeer := proto.Clone(desc).(*planpb.StepGraphDescription)
+	descWithPeer := proto.CloneOf(desc)
 	descWithPeer.Nodes[1].Answer = stepplan.AnswerPeerGPU
 	descPeerPath := filepath.Join(tmpDir, "desc_peer.json")
 	descPeerData, err := protojson.Marshal(descWithPeer)
@@ -3237,7 +3237,7 @@ func TestCmdPlanPackages(t *testing.T) {
 	}
 
 	// Plan site absent from graph is refused, naming the site
-	planGhost := proto.Clone(plan).(*planpb.PlanFile)
+	planGhost := proto.CloneOf(plan)
 	planGhostProg := kernelplan.PrimaryProgram(planGhost)
 	planGhostProg.Sites = append(planGhostProg.Sites, &planpb.PlanSite{Id: "ghost_site", Body: "reference"})
 	planGhostBytes, _ := proto.Marshal(planGhost)
@@ -4109,7 +4109,7 @@ func TestPlanEmit_SegmentRunModes(t *testing.T) {
 	}
 
 	// Execution measurements and pre-existing PlanHash do not change plan identity.
-	cpuPlanMeasured := proto.Clone(cpuPlan).(*planpb.PlanFile)
+	cpuPlanMeasured := proto.CloneOf(cpuPlan)
 	cpuPlanMeasured.Stats = &planpb.PlanExecutionStats{PlanHash: proto.String("ignored")}
 	kernelplan.PrimaryProgram(cpuPlanMeasured).Segments[0].TotalMeasuredTimeUs = proto.Float64(42.5)
 	hMeasured, err := kernelplan.PlanHash(cpuPlanMeasured)
@@ -4121,7 +4121,7 @@ func TestPlanEmit_SegmentRunModes(t *testing.T) {
 	}
 
 	// Changing a single packaged segment's key changes plan identity.
-	cpuPlanMutatedKey := proto.Clone(cpuPlan).(*planpb.PlanFile)
+	cpuPlanMutatedKey := proto.CloneOf(cpuPlan)
 	kernelplan.PrimaryProgram(cpuPlanMutatedKey).Segments[0].PackageKey = "ffeeddccbbaa99887766554433221100"
 	hMutatedKey, err := kernelplan.PlanHash(cpuPlanMutatedKey)
 	if err != nil {
@@ -4213,7 +4213,7 @@ func TestPlanEmit_SegmentRunModes(t *testing.T) {
 		{"jit", planpb.SegmentRun_SEGMENT_RUN_JIT},
 		{"unspecified", planpb.SegmentRun_SEGMENT_RUN_UNSPECIFIED},
 	} {
-		badPlan := proto.Clone(cpuPlan).(*planpb.PlanFile)
+		badPlan := proto.CloneOf(cpuPlan)
 		badProg := kernelplan.PrimaryProgram(badPlan)
 		badProg.Segments[1].Run = tc.run
 		badProg.Segments[1].PackageKey = "0123456789abcdef0123456789abcdef"
@@ -5422,7 +5422,7 @@ func TestCmdPlanPackages_DraftPlanRequiredAndClear(t *testing.T) {
 	}
 
 	// 3. Non-primary program with empty Model must NOT fall back to bare --model.
-	noDraftModelPlan := proto.Clone(pf).(*planpb.PlanFile)
+	noDraftModelPlan := proto.CloneOf(pf)
 	kernelplan.ProgramByName(noDraftModelPlan, "draft").Model = ""
 	noDraftModelPlan.PlanHash = ""
 	if err := kernelplan.EnsurePlanIdentity(noDraftModelPlan); err != nil {
@@ -5447,7 +5447,7 @@ func TestCmdPlanPackages_DraftPlanRequiredAndClear(t *testing.T) {
 
 	// 4. Primary program with no compiled packages reports missing --artifact
 	// rather than claiming it requires compiled packages.
-	plainPlan := proto.Clone(pf).(*planpb.PlanFile)
+	plainPlan := proto.CloneOf(pf)
 	applyPlainTorch(plainPlan)
 	plainPlan.PlanHash = ""
 	if err := kernelplan.EnsurePlanIdentity(plainPlan); err != nil {
@@ -5471,7 +5471,7 @@ func TestCmdPlanPackages_DraftPlanRequiredAndClear(t *testing.T) {
 
 	// 5. Primary program with empty ArtifactMd5 falls back to PlanFile.ArtifactMd5
 	// in both cmdPlanPackages and applyTorchCompile.
-	fallbackPlan := proto.Clone(pf).(*planpb.PlanFile)
+	fallbackPlan := proto.CloneOf(pf)
 	primaryProg := kernelplan.PrimaryProgram(fallbackPlan)
 	primaryProg.ArtifactMd5 = ""
 	fallbackPlan.PlanHash = ""

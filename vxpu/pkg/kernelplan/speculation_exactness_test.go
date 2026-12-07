@@ -295,7 +295,7 @@ func TestSpeculationExactnessThroughExecutor(t *testing.T) {
 	}
 	undraftedPlan.PlanHash = undraftedHash
 
-	undraftedReq := proto.Clone(baseLoadReq).(*pb.LoadModelRequest)
+	undraftedReq := proto.CloneOf(baseLoadReq)
 	undraftedReq.PlanFile = undraftedPlan
 
 	undraftedTokens, undraftedRecord, err := ExecuteRun(ctx, client, undraftedReq, prompt, maxNewTokens)
@@ -335,7 +335,7 @@ func TestSpeculationExactnessThroughExecutor(t *testing.T) {
 	}
 	specPlan.PlanHash = specHash
 
-	specReq := proto.Clone(baseLoadReq).(*pb.LoadModelRequest)
+	specReq := proto.CloneOf(baseLoadReq)
 	specReq.PlanFile = specPlan
 
 	specTokens, specRecord, err := ExecuteRun(ctx, client, specReq, prompt, maxNewTokens)
