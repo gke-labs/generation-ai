@@ -1882,3 +1882,51 @@ func TestPlanArtifact_Int4LinearAndMoeSelectsGpuTriton(t *testing.T) {
 		}
 	}
 }
+
+func TestEagerFallbackPlan(t *testing.T) {
+	if got, err := EagerFallbackPlan(nil); err != nil || got != nil {
+		t.Fatalf("EagerFallbackPlan(nil) = (%v, %v), want (nil, nil)", got, err)
+	}
+
+	compiled := &planpb.PlanFile{
+		TreeCommit: testTreeCommit,
+		Goal:       planpb.PlanGoal_PLAN_GOAL_SPEED,
+		Programs: []*planpb.Program{
+			{
+				Name: ProgramNameDecode,
+				Segments: []*planpb.Segment{
+					{Name: "submod_0", Run: planpb.SegmentRun_SEGMENT_RUN_CAPTURED, PackageKey: "aaaa"},
+					{Name: "submod_1", Run: planpb.SegmentRun_SEGMENT_RUN_PACKAGE, PackageKey: "bbbb"},
+					{Name: "submod_2", Run: planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH},
+				},
+			},
+		},
+	}
+	if err := EnsurePlanIdentity(compiled); err != nil {
+		t.Fatalf("EnsurePlanIdentity(compiled): %v", err)
+	}
+	origHash := compiled.PlanHash
+
+	fallback, err := EagerFallbackPlan(compiled)
+	if err != nil {
+		t.Fatalf("EagerFallbackPlan: %v", err)
+	}
+	if fallback.PlanHash == "" || fallback.PlanHash == origHash {
+		t.Errorf("fallback PlanHash = %q, want non-empty hash different from compiled %q", fallback.PlanHash, origHash)
+	}
+	if err := EnsurePlanIdentity(fallback); err != nil {
+		t.Errorf("EnsurePlanIdentity(fallback): %v", err)
+	}
+	for _, seg := range fallback.Programs[0].Segments {
+		if seg.Run != planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH {
+			t.Errorf("fallback segment %q run = %v, want PLAIN_TORCH", seg.Name, seg.Run)
+		}
+		if seg.PackageKey != "" {
+			t.Errorf("fallback segment %q package_key = %q, want empty", seg.Name, seg.PackageKey)
+		}
+	}
+	// Original plan must remain untouched.
+	if compiled.PlanHash != origHash || compiled.Programs[0].Segments[0].PackageKey != "aaaa" {
+		t.Errorf("EagerFallbackPlan mutated input plan")
+	}
+}
