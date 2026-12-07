@@ -148,10 +148,16 @@ func (s *Server) packageCompileJob(name string, req *pb.CompileRequest, reqRef s
 			Effect:   corev1.TaintEffectNoSchedule,
 		}}
 		resources.Limits[corev1.ResourceName("nvidia.com/gpu")] = resource.MustParse("1")
-		env = []corev1.EnvVar{{
-			Name:  "LD_LIBRARY_PATH",
-			Value: "/usr/local/nvidia/lib64",
-		}}
+		env = []corev1.EnvVar{
+			{
+				Name:  "LD_LIBRARY_PATH",
+				Value: "/usr/local/nvidia/lib64",
+			},
+			{
+				Name:  "LIBRARY_PATH",
+				Value: "/usr/local/nvidia/lib64",
+			},
+		}
 	}
 
 	labels := map[string]string{

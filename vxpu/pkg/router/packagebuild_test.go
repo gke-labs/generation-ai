@@ -427,14 +427,20 @@ func TestPackageBuildJob_SpecAndLifecycle(t *testing.T) {
 	if got := c.Resources.Requests[corev1.ResourceEphemeralStorage]; got.Cmp(resource.MustParse("4Gi")) != 0 {
 		t.Errorf("ephemeral-storage request = %v, want 4Gi", got)
 	}
-	var hasLDPath bool
+	var hasLDPath, hasLibPath bool
 	for _, e := range c.Env {
 		if e.Name == "LD_LIBRARY_PATH" && e.Value == "/usr/local/nvidia/lib64" {
 			hasLDPath = true
 		}
+		if e.Name == "LIBRARY_PATH" && e.Value == "/usr/local/nvidia/lib64" {
+			hasLibPath = true
+		}
 	}
 	if !hasLDPath {
 		t.Errorf("container env %+v missing LD_LIBRARY_PATH=/usr/local/nvidia/lib64", c.Env)
+	}
+	if !hasLibPath {
+		t.Errorf("container env %+v missing LIBRARY_PATH=/usr/local/nvidia/lib64", c.Env)
 	}
 	var reqRef string
 	for _, arg := range c.Args {
@@ -482,7 +488,7 @@ func TestPackageBuildJob_SpecAndLifecycle(t *testing.T) {
 		t.Errorf("executor loads = %d, want 1", f.exec.loads)
 	}
 
-	// Verify CPU placement Job spec omits GPU selector/limit/toleration/LD_LIBRARY_PATH.
+	// Verify CPU placement Job spec omits GPU selector/limit/toleration/library paths.
 	cpuJob := f.server.packageCompileJob("vxpu-pkg-cpu", &pb.CompileRequest{
 		Model:           "org/m",
 		Artifact:        "vxpu-artifacts/org/m:v1",
@@ -496,6 +502,11 @@ func TestPackageBuildJob_SpecAndLifecycle(t *testing.T) {
 	}
 	if _, hasGPU := cpuJob.Spec.Template.Spec.Containers[0].Resources.Limits[corev1.ResourceName("nvidia.com/gpu")]; hasGPU {
 		t.Errorf("CPU job should not request nvidia.com/gpu")
+	}
+	for _, e := range cpuJob.Spec.Template.Spec.Containers[0].Env {
+		if e.Name == "LD_LIBRARY_PATH" || e.Name == "LIBRARY_PATH" {
+			t.Errorf("CPU job should not set %s=%q", e.Name, e.Value)
+		}
 	}
 	if got := cpuJob.Spec.Template.Spec.Containers[0].Resources.Requests[corev1.ResourceEphemeralStorage]; got.Cmp(resource.MustParse("4Gi")) != 0 {
 		t.Errorf("CPU job ephemeral-storage = %v, want 4Gi", got)
