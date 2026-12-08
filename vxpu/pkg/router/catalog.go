@@ -59,8 +59,8 @@ import (
 // and returns a retryable loading status until the artifact appears or
 // the Job fails.
 
-// compileMaxCacheLen is the KV cache length artifacts are compiled for.
-const compileMaxCacheLen = 1024
+// compileMaxCacheLen is the default KV cache length ceiling the router passes to compile jobs.
+const compileMaxCacheLen = 8192
 
 // defaultCompileFailureTTL is the duration for which loadByName reports a
 // failed compile Job before replacing it.

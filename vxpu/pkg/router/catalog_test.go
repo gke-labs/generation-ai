@@ -1020,7 +1020,7 @@ func TestRegisterModel_RunsCompileJob(t *testing.T) {
 	}
 	c := jobs.Items[0].Spec.Template.Spec.Containers[0]
 	args := strings.Join(append(append([]string{}, c.Command...), c.Args...), " ")
-	for _, want := range []string{"python -m vxpu.compile org/M", "--tag 0123456789ab_vxpu-executor-v42", "--revision " + testCommit, "--modelstore http"} {
+	for _, want := range []string{"python -m vxpu.compile org/M", "--tag 0123456789ab_vxpu-executor-v42", "--revision " + testCommit, "--modelstore http", "--max-cache-len 8192"} {
 		if !strings.Contains(args, want) {
 			t.Errorf("compile job command %q lacks %q", args, want)
 		}
