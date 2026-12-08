@@ -1,0 +1,19 @@
+{
+  "title": "vxpu machines",
+  "command": "vxpu machines",
+  "cols": 100,
+  "rows": 18,
+  "duration_ms": "71",
+  "events": [
+    {
+      "offset_ms": "64",
+      "stream": "TERMINAL_STREAM_STDOUT",
+      "text": "NAME        "
+    },
+    {
+      "offset_ms": "65",
+      "stream": "TERMINAL_STREAM_STDOUT",
+      "text": "      GPUS                                         CPU THREADS  RAM GB  SPOT $/H\na2-highgpu-1g     1x NVIDIA A100-SXM4-40GB (43 GB, 1555 GB/s)  12           91      1.10\na3-highgpu-8g     8x NVIDIA H100 80GB HBM3 (86 GB, 3350 GB/s)  208          2010    50.32\nc3d-highmem-180   -                                            180          1546    2.67\nc3d-standard-16   -                                            16           69      0.18\nc3d-standard-180  -                                            180          773     1.98\nc3d-standard-60   -                                            60           258     0.66\ng2-standard-24    2x NVIDIA L4 (24 GB, 300 GB/s)               24           101     0.68\ng2-standard-48    4x NVIDIA L4 (24 GB, 300 GB/s)               48           206     1.36\ng2-standard-8     1x NVIDIA L4 (24 GB, 300 GB/s)               8            34      0.25\ng4-standard-48    1x NVIDIA RTX PRO 6000 (103 GB, 1597 GB/s)   48           193     1.71\ng4-standard-96    2x NVIDIA RTX PRO 6000 (103 GB, 1597 GB/s)   96           387     3.43\nmac-m4-pro        1x Apple M4 Pro GPU (52 GB, 273 GB/s)        14           52      0.00\nn1-standard-8-t4  1x NVIDIA Tesla T4 (16 GB, 320 GB/s)         8            32      0.22\n"
+    }
+  ]
+}

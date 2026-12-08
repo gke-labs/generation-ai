@@ -637,6 +637,17 @@ The management interface draws a step plan offline as a graph (`vxpu plan graph 
 
 When provided with a step plan carrying run measurements (`EXPLAIN ANALYZE`), each node displays its measured execution time with its unit (`ms`) and states that it was measured; without measurements (`EXPLAIN`), no node displays zero. Wait dependencies that reference nodes not present in the step plan appear in an unmatched waits section with their count in the header, rather than being dropped. The page opens without network access and references no external resources. The identical graph structure, layers, streams, edges, card crossings, and measurements are available as JSON (`--json`), rendered from the `StepPlanGraph` protobuf message via protojson.
 
+### Terminal recordings and walkthrough player
+
+Documentation walkthroughs embed real CLI sessions captured directly from Go tests instead of hand-edited command transcripts or third-party video hosts. `vxpu/proto/termrec.proto` defines `TerminalRecording` (title, command line, virtual dimensions, exit code, total duration, and timestamped `TerminalEvent` chunks tagged with `stdout` or `stderr`). The recorder serializes recordings as plain-text `protojson` files (`vxpu/docs/recordings/*.recording.json`) with no binary assets.
+
+`vxpu/pkg/termrec` provides two layers:
+
+- **Recorder (`Recorder`, `RecordCommand`):** Wraps `exec.Cmd` or `io.Writer` streams, clamps event offsets to monotonic non-decreasing milliseconds, coalesces same-millisecond writes on the same stream, and applies literal substring redactions (such as temporary directories and ephemeral loopback ports) across both single writes and adjacent same-stream chunk boundaries.
+- **Embedded player (`RenderPlayer`, `PlayerCSS`, `PlayerJS`, `RenderStandalonePage`, `RenderWalkthroughPage`):** Renders a self-contained HTML widget with zero external dependencies. The widget includes Play/Pause/Restart controls, an interactive timeline scrub bar, a `1x` / `2x` / `Instant` speed toggle, and a Copy Command button. Both the Go static pre-renderer and the vanilla-JS runtime parse ANSI SGR color and style sequences into allowlisted CSS classes without using `innerHTML`, and embed a `<noscript>` fallback so every recording stays readable when JavaScript is disabled.
+
+`vxpu/cmd/vxpu/recordings_test.go` builds and runs the real `vxpu` CLI (`vxpu machines`, `vxpu explain`, and `vxpu ask` against an in-process gRPC router) to verify the committed recordings and regenerate them on demand with `-update-recordings`.
+
 ### Standalone package compilation
 
 Compiling packages runs in a dedicated compiler process (`python -m vxpu.compile_server`) that `vxpu-agent` starts apart from serving engines. The compiler is not an engine. For bound and stacked weights, it allocates uninitialized device tensors from the exported graph's metadata instead of fetching checkpoint blobs. It keeps derived tensors, constants, state buffers, and aliases intact, allocates no serving state, and takes no inference requests.
