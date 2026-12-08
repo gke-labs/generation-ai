@@ -499,5 +499,158 @@ class WeightlessDecodeLoadTest(unittest.TestCase):
             self.assertTrue(torch.equal(state["const_mask"], torch.tensor([1.0, 2.0, 3.0, 4.0])))
 
 
+class _StubTokenizer:
+    """Minimal tokenizer stub for Engine.chat finish_reason tests."""
+
+    bos_token: str | None = None
+
+    def __call__(
+        self, text: str, add_special_tokens: bool = True, return_tensors: str = "pt"
+    ) -> dict[str, torch.Tensor]:
+        del text, add_special_tokens, return_tensors
+        return {"input_ids": torch.tensor([[1, 2, 3]], dtype=torch.long)}
+
+    def apply_chat_template(
+        self,
+        messages: Sequence[Mapping[str, str]],
+        add_generation_prompt: bool = True,
+        return_tensors: str = "pt",
+        return_dict: bool = True,
+    ) -> dict[str, torch.Tensor]:
+        del messages, add_generation_prompt, return_tensors, return_dict
+        return {"input_ids": torch.tensor([[1, 2, 3]], dtype=torch.long)}
+
+    def decode(self, token_ids: Sequence[int], skip_special_tokens: bool = True) -> str:
+        del skip_special_tokens
+        return " ".join(str(t) for t in token_ids)
+
+
+def _make_stub_engine(emitted_tokens: Sequence[int], max_cache_len: int, eos_id: int = 9) -> engine.Engine:
+    """Builds a minimal Engine instance with deterministic scripted logits."""
+    eng = engine.Engine.__new__(engine.Engine)
+    vocab_size = 16
+    step = {"i": 0}
+
+    def next_logits(seq_len: int) -> torch.Tensor:
+        idx = step["i"]
+        step["i"] += 1
+        tok = emitted_tokens[idx] if idx < len(emitted_tokens) else 5
+        logits = torch.full((1, seq_len, vocab_size), -10.0)
+        logits[0, -1, tok] = 10.0
+        return logits
+
+    def prefill_run(*, input_ids: torch.Tensor, cache_position: torch.Tensor) -> torch.Tensor:
+        del cache_position
+        return next_logits(int(input_ids.shape[1]))
+
+    def decode_run(*, input_ids: torch.Tensor, cache_position: torch.Tensor) -> torch.Tensor:
+        del input_ids, cache_position
+        return next_logits(1)
+
+    def noop(_arg: Any) -> None:
+        return None
+
+    eng_any: Any = eng
+    eng_any._lock = threading.Lock()
+    eng_any.device = "cpu"
+    eng_any.max_cache_len = max_cache_len
+    eng_any.min_prefill_len = 2
+    eng_any.eos_ids = {eos_id}
+    eng_any.generation_config = {}
+    eng_any.binding = {}
+    eng_any.expert_mover = None
+    eng_any.external_scope = contextlib.nullcontext
+    eng_any._speculation = None
+    eng_any._drafter = None
+    eng_any._verify_split = None
+    eng_any._decode_split = None
+    eng_any._verify_run = None
+    eng_any.run_record_file = None
+    eng_any.step_plan_out_file = None
+    eng_any.tokenizer = _StubTokenizer()
+    eng_any.sessions = {"s1": {"state": {}, "cached_ids": [], "messages": []}}
+    eng_any._current = None
+    eng_any._bind = noop
+    eng_any._reset_state = noop
+    eng_any._prefill_run = prefill_run
+    eng_any._decode_run = decode_run
+    return eng
+
+
+class FinishReasonTest(unittest.TestCase):
+    """Verifies eos, length, and cache_limit finish_reason in Engine and ExecuteChat."""
+
+    def _run_generate(
+        self, emitted: Sequence[int], prompt: list[int], max_new_tokens: int, max_cache_len: int
+    ) -> dict[str, Any]:
+        eng_any: Any = _make_stub_engine(emitted, max_cache_len=max_cache_len)
+        done: dict[str, Any] | None = None
+        chunks: Iterator[dict[str, Any]] = eng_any.generate(
+            "s1", prompt, max_new_tokens, engine.SamplingParams(do_sample=False)
+        )
+        for chunk in chunks:
+            if chunk["done"]:
+                done = chunk
+        assert done is not None
+        return done
+
+    def test_generate_distinguishes_eos_length_and_cache_limit(self) -> None:
+        # Stops at EOS before hitting max_new_tokens or max_cache_len.
+        eos_done = self._run_generate([4, 9, 5], prompt=[1, 2, 3], max_new_tokens=10, max_cache_len=6)
+        self.assertEqual(eos_done["finish_reason"], "eos")
+        self.assertEqual(eos_done["generated"], 2)
+
+        # EOS on the very last allowed cache slot still reports "eos".
+        eos_last_done = self._run_generate([4, 5, 9], prompt=[1, 2, 3], max_new_tokens=10, max_cache_len=6)
+        self.assertEqual(eos_last_done["finish_reason"], "eos")
+        self.assertEqual(eos_last_done["generated"], 3)
+
+        # Stops at max_new_tokens when cache has remaining room.
+        len_done = self._run_generate([4, 5, 6, 7], prompt=[1, 2, 3], max_new_tokens=2, max_cache_len=10)
+        self.assertEqual(len_done["finish_reason"], "length")
+        self.assertEqual(len_done["generated"], 2)
+
+        # Exact tie (max_new_tokens == allowed_tokens) reports "length".
+        tie_done = self._run_generate([4, 5, 6], prompt=[1, 2, 3], max_new_tokens=3, max_cache_len=6)
+        self.assertEqual(tie_done["finish_reason"], "length")
+        self.assertEqual(tie_done["generated"], 3)
+
+        # Requesting 0 tokens reports "length" even when prompt fills cache.
+        zero_done = self._run_generate([4], prompt=[1, 2, 3], max_new_tokens=0, max_cache_len=3)
+        self.assertEqual(zero_done["finish_reason"], "length")
+        self.assertEqual(zero_done["generated"], 0)
+
+        # Stops early because max_cache_len < prompt_len + max_new_tokens.
+        cache_done = self._run_generate([4, 5, 6, 7], prompt=[1, 2, 3], max_new_tokens=10, max_cache_len=5)
+        self.assertEqual(cache_done["finish_reason"], "cache_limit")
+        self.assertEqual(cache_done["generated"], 2)
+
+        # Prompt fills cache completely while caller requested > 0 tokens.
+        full_done = self._run_generate([4], prompt=[1, 2, 3], max_new_tokens=4, max_cache_len=3)
+        self.assertEqual(full_done["finish_reason"], "cache_limit")
+        self.assertEqual(full_done["generated"], 0)
+
+    def test_chat_and_execute_chat_carry_finish_reason(self) -> None:
+        from . import server, vxpu_pb2
+
+        for emitted, max_new, max_cache, expected in [
+            ([4, 9], 10, 8, "eos"),
+            ([4, 5, 6], 2, 8, "length"),
+            ([4, 5, 6, 7], 10, 5, "cache_limit"),
+        ]:
+            eng = _make_stub_engine(emitted, max_cache_len=max_cache)
+            servicer = server.ExecutorServicer.__new__(server.ExecutorServicer)
+            servicer_any: Any = servicer
+            servicer_any.lock = threading.Lock()
+            servicer_any.engine = eng
+            servicer_any.last_used = 0.0
+            ctx = mock.MagicMock()
+            req = vxpu_pb2.ExecuteChatRequest(
+                request=vxpu_pb2.ChatRequest(session_id="s1", text="hi", max_new_tokens=max_new),
+            )
+            resp: vxpu_pb2.ExecuteChatResponse = servicer_any.ExecuteChat(req, ctx)
+            self.assertEqual(resp.response.finish_reason, expected)
+
+
 if __name__ == "__main__":
     unittest.main()

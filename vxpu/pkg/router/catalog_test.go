@@ -284,6 +284,8 @@ type loadingExecutor struct {
 	loadGate chan struct{}
 	// loadStarted is closed when LoadModel begins, if not nil.
 	loadStarted chan struct{}
+	// chatFinishReason sets FinishReason on ExecuteChatResponse when non-empty.
+	chatFinishReason string
 }
 
 func (e *loadingExecutor) reportedPlanHashLocked() string {
@@ -361,7 +363,15 @@ const testTelemetry = `{"format":"vxpu-telemetry/1","by_kind_ms_per_step":{"dens
 
 func (e *loadingExecutor) ExecuteChat(_ context.Context, req *pb.ExecuteChatRequest) (*pb.ExecuteChatResponse, error) {
 	resp := &pb.ExecuteChatResponse{
-		Response: &pb.ChatResponse{Text: "yes", SessionTokens: 12, NewPromptTokens: 2, Generated: 10, PrefillMs: 5, MsPerToken: 40},
+		Response: &pb.ChatResponse{
+			Text:            "yes",
+			SessionTokens:   12,
+			NewPromptTokens: 2,
+			Generated:       10,
+			PrefillMs:       5,
+			MsPerToken:      40,
+			FinishReason:    e.chatFinishReason,
+		},
 	}
 	if req.GetTelemetry() != pb.Telemetry_TELEMETRY_NONE {
 		resp.TelemetryJson = testTelemetry
@@ -2999,5 +3009,33 @@ func TestLoadByName_AutoCompileRequiresClusterAndImage(t *testing.T) {
 				t.Errorf("permanent precondition failure must not match still loading: %q", msg)
 			}
 		})
+	}
+}
+
+func TestChat_ForwardsAndRecordsFinishReason(t *testing.T) {
+	ctx := t.Context()
+	s, _ := newCatalogServer(t, &fakeModelstore{compiled: true})
+	s.UseStats(1)
+	executor := &loadingExecutor{chatFinishReason: "cache_limit"}
+	s.UseExternalExecutors(ctx, []string{startExecutor(t, executor)})
+
+	sess, err := s.NewSession(ctx, &pb.NewSessionRequest{Model: "org/M"})
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	reply, err := s.Chat(ctx, &pb.ChatRequest{SessionId: sess.GetSessionId(), Text: "hi", MaxNewTokens: 4096})
+	if err != nil {
+		t.Fatalf("Chat: %v", err)
+	}
+	if reply.GetFinishReason() != "cache_limit" {
+		t.Fatalf("ChatResponse.FinishReason = %q, want %q", reply.GetFinishReason(), "cache_limit")
+	}
+
+	statsResp, err := s.GetModelStats(ctx, &pb.GetModelStatsRequest{Model: "org/M", Records: true})
+	if err != nil {
+		t.Fatalf("GetModelStats: %v", err)
+	}
+	if !strings.Contains(statsResp.GetRecordsJsonl(), `"finish_reason":"cache_limit"`) {
+		t.Errorf("stats records missing finish_reason cache_limit: %s", statsResp.GetRecordsJsonl())
 	}
 }

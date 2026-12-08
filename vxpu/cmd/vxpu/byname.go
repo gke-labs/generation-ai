@@ -361,7 +361,7 @@ func stillLoading(err error) bool {
 // askByName opens a session on a registered model by name (the router
 // loads it the first time; NewSession reports it loading until it is)
 // and runs one chat turn.
-func askByName(ctx context.Context, client pb.EngineClient, repo, revision, prompt string, maxNewTokens int, requireCompiled bool) error {
+func askByName(ctx context.Context, client pb.EngineClient, repo, revision, prompt string, maxNewTokens int, requireCompiled, asJSON bool, out, statusOut io.Writer) error {
 	started := time.Now()
 	req := &pb.NewSessionRequest{Model: repo, Revision: revision}
 	if requireCompiled {
@@ -380,22 +380,30 @@ func askByName(ctx context.Context, client pb.EngineClient, repo, revision, prom
 		if ctx.Err() != nil {
 			return fmt.Errorf("timed out waiting for %s to load: %w", repo, err)
 		}
-		fmt.Printf("  loading %s... (%.0fs: %s)\n", repo, time.Since(started).Seconds(), status.Convert(err).Message())
+		if _, err := fmt.Fprintf(statusOut, "  loading %s... (%.0fs: %s)\n", repo, time.Since(started).Seconds(), status.Convert(err).Message()); err != nil {
+			return err
+		}
 		time.Sleep(loadPoll)
 	}
 	if session.GetServingFallback() {
-		fmt.Printf("session on %s ready in %.1fs (serving eager fallback while compiled packages build)\n", repo, time.Since(started).Seconds())
+		if _, err := fmt.Fprintf(statusOut, "session on %s ready in %.1fs (serving eager fallback while compiled packages build)\n", repo, time.Since(started).Seconds()); err != nil {
+			return err
+		}
 	} else {
-		fmt.Printf("session on %s ready in %.1fs\n", repo, time.Since(started).Seconds())
+		if _, err := fmt.Fprintf(statusOut, "session on %s ready in %.1fs\n", repo, time.Since(started).Seconds()); err != nil {
+			return err
+		}
 	}
 	started = time.Now()
 	reply, err := client.Chat(ctx, &pb.ChatRequest{SessionId: session.SessionId, Text: prompt, MaxNewTokens: int32(maxNewTokens)})
 	if err != nil {
 		return fmt.Errorf("Chat: %w", err)
 	}
-	fmt.Printf("\n>>> %s\n%s\n\n(%d tokens, %.1f ms/token on the executor, %.1fs round trip)\n",
-		prompt, reply.Text, reply.Generated, reply.MsPerToken, time.Since(started).Seconds())
-	return nil
+	res, err := askResultFromChat(session, reply)
+	if err != nil {
+		return err
+	}
+	return writeAskResult(out, prompt, res, time.Since(started), asJSON)
 }
 
 // cmdStats prints the engine's statistics for a model served by name,

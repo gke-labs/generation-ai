@@ -22,6 +22,14 @@ from typing import ClassVar as _ClassVar, Optional as _Optional, Union as _Union
 
 DESCRIPTOR: _descriptor.FileDescriptor
 
+class JobPhase(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    JOB_PHASE_UNSPECIFIED: _ClassVar[JobPhase]
+    JOB_PHASE_PENDING: _ClassVar[JobPhase]
+    JOB_PHASE_RUNNING: _ClassVar[JobPhase]
+    JOB_PHASE_SUCCEEDED: _ClassVar[JobPhase]
+    JOB_PHASE_FAILED: _ClassVar[JobPhase]
+
 class Telemetry(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
     TELEMETRY_NONE: _ClassVar[Telemetry]
@@ -88,6 +96,11 @@ class ExplainDerivation(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     EXPLAIN_DERIVATION_LOWERED_CALL_SITES: _ClassVar[ExplainDerivation]
     EXPLAIN_DERIVATION_MANIFEST_WEIGHTS: _ClassVar[ExplainDerivation]
     EXPLAIN_DERIVATION_HYBRID: _ClassVar[ExplainDerivation]
+JOB_PHASE_UNSPECIFIED: JobPhase
+JOB_PHASE_PENDING: JobPhase
+JOB_PHASE_RUNNING: JobPhase
+JOB_PHASE_SUCCEEDED: JobPhase
+JOB_PHASE_FAILED: JobPhase
 TELEMETRY_NONE: Telemetry
 TELEMETRY_SUMMARY: Telemetry
 TELEMETRY_TRACE: Telemetry
@@ -133,7 +146,7 @@ EXPLAIN_DERIVATION_MANIFEST_WEIGHTS: ExplainDerivation
 EXPLAIN_DERIVATION_HYBRID: ExplainDerivation
 
 class LoadModelRequest(_message.Message):
-    __slots__ = ("manifest_json", "binding_json", "prefill_graph", "decode_graph", "plan", "plan_file", "goal", "verify_graph", "draft_graph")
+    __slots__ = ("manifest_json", "binding_json", "prefill_graph", "decode_graph", "plan", "plan_file", "goal", "verify_graph", "draft_graph", "allow_fallback")
     class PlanEntry(_message.Message):
         __slots__ = ("key", "value")
         KEY_FIELD_NUMBER: _ClassVar[int]
@@ -150,6 +163,7 @@ class LoadModelRequest(_message.Message):
     GOAL_FIELD_NUMBER: _ClassVar[int]
     VERIFY_GRAPH_FIELD_NUMBER: _ClassVar[int]
     DRAFT_GRAPH_FIELD_NUMBER: _ClassVar[int]
+    ALLOW_FALLBACK_FIELD_NUMBER: _ClassVar[int]
     manifest_json: str
     binding_json: str
     prefill_graph: bytes
@@ -159,13 +173,16 @@ class LoadModelRequest(_message.Message):
     goal: _plan_pb2.PlanGoal
     verify_graph: bytes
     draft_graph: bytes
-    def __init__(self, manifest_json: _Optional[str] = ..., binding_json: _Optional[str] = ..., prefill_graph: _Optional[bytes] = ..., decode_graph: _Optional[bytes] = ..., plan: _Optional[_Mapping[str, str]] = ..., plan_file: _Optional[_Union[_plan_pb2.PlanFile, _Mapping]] = ..., goal: _Optional[_Union[_plan_pb2.PlanGoal, str]] = ..., verify_graph: _Optional[bytes] = ..., draft_graph: _Optional[bytes] = ...) -> None: ...
+    allow_fallback: bool
+    def __init__(self, manifest_json: _Optional[str] = ..., binding_json: _Optional[str] = ..., prefill_graph: _Optional[bytes] = ..., decode_graph: _Optional[bytes] = ..., plan: _Optional[_Mapping[str, str]] = ..., plan_file: _Optional[_Union[_plan_pb2.PlanFile, _Mapping]] = ..., goal: _Optional[_Union[_plan_pb2.PlanGoal, str]] = ..., verify_graph: _Optional[bytes] = ..., draft_graph: _Optional[bytes] = ..., allow_fallback: _Optional[bool] = ...) -> None: ...
 
 class LoadModelResponse(_message.Message):
-    __slots__ = ("success",)
+    __slots__ = ("success", "serving_fallback")
     SUCCESS_FIELD_NUMBER: _ClassVar[int]
+    SERVING_FALLBACK_FIELD_NUMBER: _ClassVar[int]
     success: bool
-    def __init__(self, success: _Optional[bool] = ...) -> None: ...
+    serving_fallback: bool
+    def __init__(self, success: _Optional[bool] = ..., serving_fallback: _Optional[bool] = ...) -> None: ...
 
 class RegisterModelRequest(_message.Message):
     __slots__ = ("model", "revision", "plan", "golden", "plan_file", "goal", "weights_only")
@@ -244,21 +261,103 @@ class ListModelsResponse(_message.Message):
     models: _containers.RepeatedCompositeFieldContainer[ModelInfo]
     def __init__(self, models: _Optional[_Iterable[_Union[ModelInfo, _Mapping]]] = ...) -> None: ...
 
-class NewSessionRequest(_message.Message):
-    __slots__ = ("model", "revision")
+class JobProgress(_message.Message):
+    __slots__ = ("stage", "files_completed", "files_total", "bytes_completed", "detail")
+    STAGE_FIELD_NUMBER: _ClassVar[int]
+    FILES_COMPLETED_FIELD_NUMBER: _ClassVar[int]
+    FILES_TOTAL_FIELD_NUMBER: _ClassVar[int]
+    BYTES_COMPLETED_FIELD_NUMBER: _ClassVar[int]
+    DETAIL_FIELD_NUMBER: _ClassVar[int]
+    stage: str
+    files_completed: int
+    files_total: int
+    bytes_completed: int
+    detail: str
+    def __init__(self, stage: _Optional[str] = ..., files_completed: _Optional[int] = ..., files_total: _Optional[int] = ..., bytes_completed: _Optional[int] = ..., detail: _Optional[str] = ...) -> None: ...
+
+class JobResult(_message.Message):
+    __slots__ = ("model", "revision", "commit", "artifact", "compiled", "weight_bytes")
     MODEL_FIELD_NUMBER: _ClassVar[int]
     REVISION_FIELD_NUMBER: _ClassVar[int]
+    COMMIT_FIELD_NUMBER: _ClassVar[int]
+    ARTIFACT_FIELD_NUMBER: _ClassVar[int]
+    COMPILED_FIELD_NUMBER: _ClassVar[int]
+    WEIGHT_BYTES_FIELD_NUMBER: _ClassVar[int]
     model: str
     revision: str
-    def __init__(self, model: _Optional[str] = ..., revision: _Optional[str] = ...) -> None: ...
+    commit: str
+    artifact: str
+    compiled: bool
+    weight_bytes: int
+    def __init__(self, model: _Optional[str] = ..., revision: _Optional[str] = ..., commit: _Optional[str] = ..., artifact: _Optional[str] = ..., compiled: _Optional[bool] = ..., weight_bytes: _Optional[int] = ...) -> None: ...
+
+class Job(_message.Message):
+    __slots__ = ("id", "kind", "target", "phase", "progress", "message", "created_at", "updated_at", "completed_at", "result")
+    ID_FIELD_NUMBER: _ClassVar[int]
+    KIND_FIELD_NUMBER: _ClassVar[int]
+    TARGET_FIELD_NUMBER: _ClassVar[int]
+    PHASE_FIELD_NUMBER: _ClassVar[int]
+    PROGRESS_FIELD_NUMBER: _ClassVar[int]
+    MESSAGE_FIELD_NUMBER: _ClassVar[int]
+    CREATED_AT_FIELD_NUMBER: _ClassVar[int]
+    UPDATED_AT_FIELD_NUMBER: _ClassVar[int]
+    COMPLETED_AT_FIELD_NUMBER: _ClassVar[int]
+    RESULT_FIELD_NUMBER: _ClassVar[int]
+    id: str
+    kind: str
+    target: str
+    phase: JobPhase
+    progress: JobProgress
+    message: str
+    created_at: str
+    updated_at: str
+    completed_at: str
+    result: JobResult
+    def __init__(self, id: _Optional[str] = ..., kind: _Optional[str] = ..., target: _Optional[str] = ..., phase: _Optional[_Union[JobPhase, str]] = ..., progress: _Optional[_Union[JobProgress, _Mapping]] = ..., message: _Optional[str] = ..., created_at: _Optional[str] = ..., updated_at: _Optional[str] = ..., completed_at: _Optional[str] = ..., result: _Optional[_Union[JobResult, _Mapping]] = ...) -> None: ...
+
+class StartImportJobRequest(_message.Message):
+    __slots__ = ("request",)
+    REQUEST_FIELD_NUMBER: _ClassVar[int]
+    request: RegisterModelRequest
+    def __init__(self, request: _Optional[_Union[RegisterModelRequest, _Mapping]] = ...) -> None: ...
+
+class GetJobRequest(_message.Message):
+    __slots__ = ("id",)
+    ID_FIELD_NUMBER: _ClassVar[int]
+    id: str
+    def __init__(self, id: _Optional[str] = ...) -> None: ...
+
+class ListJobsRequest(_message.Message):
+    __slots__ = ("kind",)
+    KIND_FIELD_NUMBER: _ClassVar[int]
+    kind: str
+    def __init__(self, kind: _Optional[str] = ...) -> None: ...
+
+class ListJobsResponse(_message.Message):
+    __slots__ = ("jobs",)
+    JOBS_FIELD_NUMBER: _ClassVar[int]
+    jobs: _containers.RepeatedCompositeFieldContainer[Job]
+    def __init__(self, jobs: _Optional[_Iterable[_Union[Job, _Mapping]]] = ...) -> None: ...
+
+class NewSessionRequest(_message.Message):
+    __slots__ = ("model", "revision", "allow_fallback")
+    MODEL_FIELD_NUMBER: _ClassVar[int]
+    REVISION_FIELD_NUMBER: _ClassVar[int]
+    ALLOW_FALLBACK_FIELD_NUMBER: _ClassVar[int]
+    model: str
+    revision: str
+    allow_fallback: bool
+    def __init__(self, model: _Optional[str] = ..., revision: _Optional[str] = ..., allow_fallback: _Optional[bool] = ...) -> None: ...
 
 class NewSessionResponse(_message.Message):
-    __slots__ = ("session_id", "plan_hash")
+    __slots__ = ("session_id", "plan_hash", "serving_fallback")
     SESSION_ID_FIELD_NUMBER: _ClassVar[int]
     PLAN_HASH_FIELD_NUMBER: _ClassVar[int]
+    SERVING_FALLBACK_FIELD_NUMBER: _ClassVar[int]
     session_id: str
     plan_hash: str
-    def __init__(self, session_id: _Optional[str] = ..., plan_hash: _Optional[str] = ...) -> None: ...
+    serving_fallback: bool
+    def __init__(self, session_id: _Optional[str] = ..., plan_hash: _Optional[str] = ..., serving_fallback: _Optional[bool] = ...) -> None: ...
 
 class ChatRequest(_message.Message):
     __slots__ = ("session_id", "text", "max_new_tokens", "raw_prompt")
@@ -289,7 +388,7 @@ class SpeculationStats(_message.Message):
     def __init__(self, depth: _Optional[int] = ..., decode_steps: _Optional[int] = ..., drafted_by_position: _Optional[_Iterable[int]] = ..., accepted_by_position: _Optional[_Iterable[int]] = ..., median_draft_ms: _Optional[float] = ..., median_verify_ms: _Optional[float] = ...) -> None: ...
 
 class ChatResponse(_message.Message):
-    __slots__ = ("text", "session_tokens", "new_prompt_tokens", "generated", "prefill_ms", "ms_per_token", "peak_gpu_bytes", "speculation")
+    __slots__ = ("text", "session_tokens", "new_prompt_tokens", "generated", "prefill_ms", "ms_per_token", "peak_gpu_bytes", "speculation", "finish_reason")
     TEXT_FIELD_NUMBER: _ClassVar[int]
     SESSION_TOKENS_FIELD_NUMBER: _ClassVar[int]
     NEW_PROMPT_TOKENS_FIELD_NUMBER: _ClassVar[int]
@@ -298,6 +397,7 @@ class ChatResponse(_message.Message):
     MS_PER_TOKEN_FIELD_NUMBER: _ClassVar[int]
     PEAK_GPU_BYTES_FIELD_NUMBER: _ClassVar[int]
     SPECULATION_FIELD_NUMBER: _ClassVar[int]
+    FINISH_REASON_FIELD_NUMBER: _ClassVar[int]
     text: str
     session_tokens: int
     new_prompt_tokens: int
@@ -306,7 +406,8 @@ class ChatResponse(_message.Message):
     ms_per_token: float
     peak_gpu_bytes: int
     speculation: SpeculationStats
-    def __init__(self, text: _Optional[str] = ..., session_tokens: _Optional[int] = ..., new_prompt_tokens: _Optional[int] = ..., generated: _Optional[int] = ..., prefill_ms: _Optional[float] = ..., ms_per_token: _Optional[float] = ..., peak_gpu_bytes: _Optional[int] = ..., speculation: _Optional[_Union[SpeculationStats, _Mapping]] = ...) -> None: ...
+    finish_reason: str
+    def __init__(self, text: _Optional[str] = ..., session_tokens: _Optional[int] = ..., new_prompt_tokens: _Optional[int] = ..., generated: _Optional[int] = ..., prefill_ms: _Optional[float] = ..., ms_per_token: _Optional[float] = ..., peak_gpu_bytes: _Optional[int] = ..., speculation: _Optional[_Union[SpeculationStats, _Mapping]] = ..., finish_reason: _Optional[str] = ...) -> None: ...
 
 class ExecuteChatRequest(_message.Message):
     __slots__ = ("request", "telemetry")
@@ -673,7 +774,7 @@ class FleetModel(_message.Message):
     def __init__(self, model: _Optional[str] = ..., commit: _Optional[str] = ..., artifact: _Optional[str] = ..., slug: _Optional[str] = ..., dense_bytes: _Optional[int] = ..., expert_bytes: _Optional[int] = ..., active_decode_bytes: _Optional[int] = ..., active_executor_count: _Optional[int] = ..., best_measured_tok_per_sec: _Optional[float] = ...) -> None: ...
 
 class FleetInstance(_message.Message):
-    __slots__ = ("key", "model", "artifact", "phase", "executor", "machine_kind", "generation", "observed_generation", "plan_hash", "has_plan", "last_error", "next_attempt_rfc3339", "has_estimates", "model_slug", "machine", "accelerator", "measured_tok_per_sec", "measured_ms_per_token", "requests_served")
+    __slots__ = ("key", "model", "artifact", "phase", "executor", "machine_kind", "generation", "observed_generation", "plan_hash", "has_plan", "last_error", "next_attempt_rfc3339", "has_estimates", "model_slug", "machine", "accelerator", "measured_tok_per_sec", "measured_ms_per_token", "requests_served", "serving_fallback", "target_plan_hash")
     KEY_FIELD_NUMBER: _ClassVar[int]
     MODEL_FIELD_NUMBER: _ClassVar[int]
     ARTIFACT_FIELD_NUMBER: _ClassVar[int]
@@ -693,6 +794,8 @@ class FleetInstance(_message.Message):
     MEASURED_TOK_PER_SEC_FIELD_NUMBER: _ClassVar[int]
     MEASURED_MS_PER_TOKEN_FIELD_NUMBER: _ClassVar[int]
     REQUESTS_SERVED_FIELD_NUMBER: _ClassVar[int]
+    SERVING_FALLBACK_FIELD_NUMBER: _ClassVar[int]
+    TARGET_PLAN_HASH_FIELD_NUMBER: _ClassVar[int]
     key: str
     model: str
     artifact: str
@@ -712,7 +815,9 @@ class FleetInstance(_message.Message):
     measured_tok_per_sec: float
     measured_ms_per_token: float
     requests_served: int
-    def __init__(self, key: _Optional[str] = ..., model: _Optional[str] = ..., artifact: _Optional[str] = ..., phase: _Optional[_Union[InstancePhase, str]] = ..., executor: _Optional[str] = ..., machine_kind: _Optional[str] = ..., generation: _Optional[int] = ..., observed_generation: _Optional[int] = ..., plan_hash: _Optional[str] = ..., has_plan: _Optional[bool] = ..., last_error: _Optional[str] = ..., next_attempt_rfc3339: _Optional[str] = ..., has_estimates: _Optional[bool] = ..., model_slug: _Optional[str] = ..., machine: _Optional[str] = ..., accelerator: _Optional[str] = ..., measured_tok_per_sec: _Optional[float] = ..., measured_ms_per_token: _Optional[float] = ..., requests_served: _Optional[int] = ...) -> None: ...
+    serving_fallback: bool
+    target_plan_hash: str
+    def __init__(self, key: _Optional[str] = ..., model: _Optional[str] = ..., artifact: _Optional[str] = ..., phase: _Optional[_Union[InstancePhase, str]] = ..., executor: _Optional[str] = ..., machine_kind: _Optional[str] = ..., generation: _Optional[int] = ..., observed_generation: _Optional[int] = ..., plan_hash: _Optional[str] = ..., has_plan: _Optional[bool] = ..., last_error: _Optional[str] = ..., next_attempt_rfc3339: _Optional[str] = ..., has_estimates: _Optional[bool] = ..., model_slug: _Optional[str] = ..., machine: _Optional[str] = ..., accelerator: _Optional[str] = ..., measured_tok_per_sec: _Optional[float] = ..., measured_ms_per_token: _Optional[float] = ..., requests_served: _Optional[int] = ..., serving_fallback: _Optional[bool] = ..., target_plan_hash: _Optional[str] = ...) -> None: ...
 
 class RouterStatus(_message.Message):
     __slots__ = ("models", "instances")

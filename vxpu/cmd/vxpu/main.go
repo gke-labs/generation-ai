@@ -104,6 +104,8 @@ type askResult struct {
 	Text string `json:"text,omitempty"`
 	// TokenIDs holds the generated token IDs when running a Generate turn via --prompt-ids.
 	TokenIDs []int32 `json:"token_ids,omitempty"`
+	// FinishReason reports why generation stopped, using "eos", "length", or "cache_limit".
+	FinishReason string `json:"finish_reason,omitempty"`
 	// Generated is the number of tokens produced by the turn.
 	Generated int32 `json:"generated"`
 	// PrefillMs is the prefill latency reported by the executor in milliseconds.
@@ -188,15 +190,15 @@ func cmdAsk(ctx context.Context, args []string) error {
 	ctx, cancel := context.WithTimeout(ctx, *timeout)
 	defer cancel()
 
-	if *model != "" {
-		repo, revision := splitRevision(*model)
-		return askByName(ctx, client, repo, revision, prompt, *maxNewTokens, *requireCompiled)
-	}
-	log.V(2).Info("shipping the artifact", "artifact", *artifact)
 	statusOut := os.Stdout
 	if *asJSON {
 		statusOut = os.Stderr
 	}
+	if *model != "" {
+		repo, revision := splitRevision(*model)
+		return askByName(ctx, client, repo, revision, prompt, *maxNewTokens, *requireCompiled, *asJSON, os.Stdout, statusOut)
+	}
+	log.V(2).Info("shipping the artifact", "artifact", *artifact)
 	loadOpts := askLoadOptions{
 		artifact:        *artifact,
 		accelerator:     *accelerator,
@@ -478,6 +480,7 @@ func runAskTurn(ctx context.Context, client pb.EngineClient, prompt string, prom
 			}
 			res.TokenIDs = append(res.TokenIDs, chunk.GetTokenIds()...)
 			if chunk.GetDone() {
+				res.FinishReason = chunk.GetFinishReason()
 				res.Generated = chunk.GetGenerated()
 				res.PrefillMs = chunk.GetPrefillMs()
 				res.MsPerToken = chunk.GetMsPerToken()
@@ -489,25 +492,37 @@ func runAskTurn(ctx context.Context, client pb.EngineClient, prompt string, prom
 				res.askSpeculation = spec
 			}
 		}
-	} else {
-		reply, err := client.Chat(ctx, &pb.ChatRequest{
-			SessionId:    session.GetSessionId(),
-			Text:         prompt,
-			MaxNewTokens: maxNewTokens,
-		})
-		if err != nil {
-			return askResult{}, fmt.Errorf("Chat: %w", err)
+		if res.MsPerToken > 0 {
+			res.TokPerSec = 1000.0 / float64(res.MsPerToken)
 		}
-		res.Text = reply.GetText()
-		res.Generated = reply.GetGenerated()
-		res.PrefillMs = reply.GetPrefillMs()
-		res.MsPerToken = reply.GetMsPerToken()
-		res.PeakGPUBytes = reply.GetPeakGpuBytes()
-		spec, err := deriveAskSpeculation(reply.GetSpeculation())
-		if err != nil {
-			return askResult{}, err
-		}
-		res.askSpeculation = spec
+		return res, nil
+	}
+	reply, err := client.Chat(ctx, &pb.ChatRequest{
+		SessionId:    session.GetSessionId(),
+		Text:         prompt,
+		MaxNewTokens: maxNewTokens,
+	})
+	if err != nil {
+		return askResult{}, fmt.Errorf("Chat: %w", err)
+	}
+	return askResultFromChat(session, reply)
+}
+
+func askResultFromChat(session *pb.NewSessionResponse, reply *pb.ChatResponse) (askResult, error) {
+	spec, err := deriveAskSpeculation(reply.GetSpeculation())
+	if err != nil {
+		return askResult{}, err
+	}
+	res := askResult{
+		PlanHash:        session.GetPlanHash(),
+		ServingFallback: session.GetServingFallback(),
+		Text:            reply.GetText(),
+		FinishReason:    reply.GetFinishReason(),
+		Generated:       reply.GetGenerated(),
+		PrefillMs:       reply.GetPrefillMs(),
+		MsPerToken:      reply.GetMsPerToken(),
+		PeakGPUBytes:    reply.GetPeakGpuBytes(),
+		askSpeculation:  spec,
 	}
 	if res.MsPerToken > 0 {
 		res.TokPerSec = 1000.0 / float64(res.MsPerToken)
@@ -539,6 +554,17 @@ func deriveAskSpeculation(spec *pb.SpeculationStats) (*askSpeculation, error) {
 	}, nil
 }
 
+func truncationNotice(finishReason string) string {
+	switch finishReason {
+	case "length":
+		return "[truncated: reached max_new_tokens limit]\n"
+	case "cache_limit":
+		return "[truncated: reached session KV cache capacity (max_cache_len)]\n"
+	default:
+		return ""
+	}
+}
+
 func writeAskResult(out io.Writer, prompt string, res askResult, elapsed time.Duration, asJSON bool) error {
 	if asJSON {
 		data, err := json.MarshalIndent(res, "", "  ")
@@ -548,6 +574,11 @@ func writeAskResult(out io.Writer, prompt string, res askResult, elapsed time.Du
 		_, err = fmt.Fprintln(out, string(data))
 		return err
 	}
+	finishInfo := ""
+	if res.FinishReason != "" {
+		finishInfo = fmt.Sprintf(", finish=%s", res.FinishReason)
+	}
+	truncation := truncationNotice(res.FinishReason)
 	vram := ""
 	if res.PeakGPUBytes > 0 {
 		vram = fmt.Sprintf(", %.1f MiB peak VRAM", float64(res.PeakGPUBytes)/(1024*1024))
@@ -560,12 +591,12 @@ func writeAskResult(out io.Writer, prompt string, res askResult, elapsed time.Du
 		)
 	}
 	if len(res.TokenIDs) > 0 {
-		_, err := fmt.Fprintf(out, "tokens: %v\n(%d tokens, %.3f ms/token, %.2f tok/s%s%s, %.1fs round trip)\n",
-			res.TokenIDs, res.Generated, res.MsPerToken, res.TokPerSec, vram, specInfo, elapsed.Seconds())
+		_, err := fmt.Fprintf(out, "tokens: %v\n%s(%d tokens%s, %.3f ms/token, %.2f tok/s%s%s, %.1fs round trip)\n",
+			res.TokenIDs, truncation, res.Generated, finishInfo, res.MsPerToken, res.TokPerSec, vram, specInfo, elapsed.Seconds())
 		return err
 	}
-	_, err := fmt.Fprintf(out, "\n>>> %s\n%s\n\n(%d tokens, %.3f ms/token, %.2f tok/s%s%s, %.1fs round trip)\n",
-		prompt, res.Text, res.Generated, res.MsPerToken, res.TokPerSec, vram, specInfo, elapsed.Seconds())
+	_, err := fmt.Fprintf(out, "\n>>> %s\n%s\n\n%s(%d tokens%s, %.3f ms/token, %.2f tok/s%s%s, %.1fs round trip)\n",
+		prompt, res.Text, truncation, res.Generated, finishInfo, res.MsPerToken, res.TokPerSec, vram, specInfo, elapsed.Seconds())
 	return err
 }
 
