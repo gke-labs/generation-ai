@@ -1602,6 +1602,7 @@ class Engine:
             "prefill_ms": stats["prefill_ms"],
             "ms_per_token": stats["ms_per_token"],
             "peak_gpu_bytes": stats.get("peak_gpu_bytes", 0),
+            "finish_reason": stats["finish_reason"],
             **({"speculation": stats["speculation"]} if "speculation" in stats else {}),
             **({"telemetry": stats["telemetry"]} if "telemetry" in stats else {}),
         }
@@ -1939,7 +1940,7 @@ class Engine:
         token_ids = []
         step_times = []
         decode_steps = 0
-        finish_reason = "length"
+        finish_reason = "cache_limit" if max_new_tokens > allowed_tokens else "length"
         if logits_sink is not None:
             logits_sink(0, logits[0, -1])
         next_id = sampler.pick(logits[0, -1], ids)
@@ -1985,6 +1986,8 @@ class Engine:
                     finish_reason = "eos"
                     break
                 if len(cached) >= self.max_cache_len:
+                    if len(token_ids) < max_new_tokens:
+                        finish_reason = "cache_limit"
                     break
                 remaining = max_tokens_to_generate - len(token_ids)
                 if spec_cfg is not None and remaining == 0:

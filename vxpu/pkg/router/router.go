@@ -1500,6 +1500,7 @@ func (s *Server) proxyChat(ctx context.Context, modelKey, backendSessionID strin
 	if innerResp != nil {
 		r.PromptTokens, r.PrefilledTokens = innerResp.SessionTokens-innerResp.Generated, innerResp.NewPromptTokens
 		r.Generated, r.PrefillMs, r.MsPerToken = innerResp.Generated, innerResp.PrefillMs, innerResp.MsPerToken
+		r.FinishReason = innerResp.FinishReason
 		r.PeakGPUBytes = innerResp.PeakGpuBytes
 	}
 	if resp.TelemetryJson != "" {

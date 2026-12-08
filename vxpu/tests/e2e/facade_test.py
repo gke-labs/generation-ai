@@ -25,6 +25,8 @@ through automatic kubectl port-forwarding), loads the model, and asserts:
 from __future__ import annotations
 
 import argparse
+import json
+import os
 import sys
 import time
 import torch
@@ -297,6 +299,49 @@ def main() -> None:
         if model.session.last.generated != max_new_tokens:
             print(
                 f"ERROR: Expected {max_new_tokens} generated tokens with ignore_eos=True, got {model.session.last.generated}",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
+        # Verify cache_limit finish_reason when max_new_tokens exceeds remaining KV cache capacity
+        if args.artifact_dir:
+            with open(os.path.join(args.artifact_dir, "binding.json")) as f:
+                max_cache_len = int(json.load(f)["max_cache_len"])
+        else:
+            from vxpu.export import DEFAULT_MAX_CACHE_LEN, clamp_max_cache_len
+
+            max_cache_len = clamp_max_cache_len(
+                DEFAULT_MAX_CACHE_LEN, ref_model.config.to_dict()
+            )
+        print(f"Testing cache_limit finish_reason (max_cache_len={max_cache_len})...", flush=True)
+        model.new_session()
+        cache_tokens = list(
+            model.session.generate_ids(
+                [1] * (max_cache_len - 2),
+                max_new_tokens=10,
+                do_sample=False,
+                ignore_eos=True,
+            )
+        )
+        if model.session.last is None or model.session.last.finish_reason != "cache_limit":
+            got = None if model.session.last is None else model.session.last.finish_reason
+            print(f"ERROR: Expected finish_reason 'cache_limit', got {got!r}", file=sys.stderr)
+            sys.exit(1)
+        if len(cache_tokens) != 2 or model.session.last.generated != 2:
+            print(
+                f"ERROR: Expected 2 generated tokens before cache_limit, got {len(cache_tokens)} / {model.session.last.generated}",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
+        # Verify ChatResponse carries finish_reason end-to-end through the router
+        print("Testing ChatResponse finish_reason...", flush=True)
+        model.new_session()
+        chat_reply = model.session.chat(prompt_text, max_new_tokens=3, raw_prompt=True)
+        want_chat_reason = "eos" if chat_reply.generated < 3 else "length"
+        if chat_reply.finish_reason != want_chat_reason:
+            print(
+                f"ERROR: Expected ChatResponse finish_reason {want_chat_reason!r}, got {chat_reply.finish_reason!r}",
                 file=sys.stderr,
             )
             sys.exit(1)
