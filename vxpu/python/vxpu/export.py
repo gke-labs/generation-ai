@@ -38,7 +38,7 @@ Usage:
 """
 
 import argparse
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 import contextlib
 import hashlib
 import json
@@ -534,10 +534,26 @@ def classify(
     return bound, derived, state, stacked, unbound, unused, constant
 
 
-def export_artifact(repo_id: str, out_dir: str, max_cache_len: int = 1024, revision: str = "main", step_tokens: int | None = None, draft: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
+DEFAULT_MAX_CACHE_LEN = 8192
+
+
+def clamp_max_cache_len(requested: int, config: Mapping[str, Any]) -> int:
+    """Clamps requested max_cache_len to a smaller positive max_position_embeddings in config."""
+    raw = config.get("max_position_embeddings")
+    if raw is None:
+        text_config = config.get("text_config")
+        if isinstance(text_config, Mapping):
+            raw = text_config.get("max_position_embeddings")
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+        return min(requested, raw)
+    return requested
+
+
+def export_artifact(repo_id: str, out_dir: str, max_cache_len: int = DEFAULT_MAX_CACHE_LEN, revision: str = "main", step_tokens: int | None = None, draft: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
     """Build the complete artifact directory for repo_id."""
     os.makedirs(out_dir, exist_ok=True)
     manifest = build_manifest(repo_id, revision)
+    max_cache_len = clamp_max_cache_len(max_cache_len, manifest["config"])
     if manifest["config"].get("model_type") == "deepseek_v41":
         # No transformers implementation: the model maker's own module,
         # from the fork in third_party (see deepseek_v41.py).
@@ -562,6 +578,10 @@ def export_artifact(repo_id: str, out_dir: str, max_cache_len: int = 1024, revis
     # checkpoint's dtypes, which a weightless export cannot.
     text_config = (config.get_text_config()
                    if hasattr(config, "get_text_config") else config)
+    max_cache_len = clamp_max_cache_len(
+        max_cache_len,
+        {"max_position_embeddings": getattr(text_config, "max_position_embeddings", None)},
+    )
     dtype = (getattr(config, "dtype", None)
              or getattr(text_config, "dtype", None) or torch.bfloat16)
     buffers = buffer_values(config, dtype)
@@ -590,9 +610,10 @@ def export_artifact(repo_id: str, out_dir: str, max_cache_len: int = 1024, revis
         # Non-strict export runs the model's Python as is on fake tensors
         # (strict mode re-traces it through Dynamo, which trips on the
         # Python-heavy hybrid models); the captured graph is the same.
+        ex_len = min(8, max_cache_len)
         prefill = exportable.export(
-            input_ids=torch.zeros(1, 8, dtype=torch.long),
-            cache_position=torch.arange(8),
+            input_ids=torch.zeros(1, ex_len, dtype=torch.long),
+            cache_position=torch.arange(ex_len),
             dynamic_shapes={"input_ids": {1: seq},
                             "cache_position": {0: seq}},
             strict=False)
@@ -765,14 +786,14 @@ def export_qwen3_moe(
     return manifest, binding
 
 
-def main():
+def main() -> int:
     parser = argparse.ArgumentParser(
         description="Export a model to a vXPU artifact (no weights "
                     "downloaded)")
     parser.add_argument("repo_id")
     parser.add_argument("-o", "--out", required=True,
                         help="artifact output directory")
-    parser.add_argument("--max-cache-len", type=int, default=1024)
+    parser.add_argument("--max-cache-len", type=int, default=DEFAULT_MAX_CACHE_LEN)
     parser.add_argument("--revision", default="main")
     parser.add_argument("--step-tokens", type=int, default=None, help="tokens verified per row in a decode step")
     parser.add_argument("--draft", action="store_true",

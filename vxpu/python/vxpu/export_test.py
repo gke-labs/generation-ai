@@ -15,11 +15,14 @@
 
 """Tests for exporting models with and without a drafter, program execution, and stated facts."""
 
+from collections.abc import Mapping
+import io
 import json
 import os
 import re
 import tempfile
 import unittest
+from unittest import mock
 from typing import Any, cast
 import zipfile
 
@@ -27,8 +30,10 @@ import safetensors.torch
 import torch
 import transformers
 
+from . import compile as compile_mod
 from . import deepseek_v41 as ds
 from . import export
+from . import modelstore
 from . import plan
 from . import rehydrate
 from .engine import Engine, SamplingParams
@@ -353,3 +358,110 @@ class DeduplicateConstantsTest(unittest.TestCase):
         self.assertEqual(list(p1.constants.keys()), ["c0"])
         assert_no_dups(p1)
         assert_no_dups(p2)
+
+
+def _write_tiny_llama(out_dir: str, max_position_embeddings: int) -> str:
+    """Writes a tiny Llama checkpoint with the given max_position_embeddings."""
+    cfg = transformers.LlamaConfig(
+        vocab_size=256,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        max_position_embeddings=max_position_embeddings,
+        dtype=torch.bfloat16,
+    )
+    model: Any = getattr(transformers.AutoModelForCausalLM, "from_config")(cfg)
+    os.makedirs(out_dir, exist_ok=True)
+    getattr(model, "save_pretrained")(out_dir, safe_serialization=True)
+    with open(os.path.join(out_dir, "generation_config.json"), "w") as f:
+        json.dump({"do_sample": False}, f)
+    return out_dir
+
+
+class MaxCacheLenClampingTest(unittest.TestCase):
+    """Verifies default max_cache_len is 8192 and clamps to smaller positive max_position_embeddings."""
+
+    def test_clamp_max_cache_len(self) -> None:
+        self.assertEqual(export.clamp_max_cache_len(8192, {"max_position_embeddings": 256}), 256)
+        self.assertEqual(export.clamp_max_cache_len(8192, {"max_position_embeddings": 1024}), 1024)
+        self.assertEqual(export.clamp_max_cache_len(8192, {"max_position_embeddings": 40960}), 8192)
+        self.assertEqual(export.clamp_max_cache_len(64, {"max_position_embeddings": 256}), 64)
+        self.assertEqual(export.clamp_max_cache_len(8192, {"text_config": {"max_position_embeddings": 512}}), 512)
+        self.assertEqual(export.clamp_max_cache_len(8192, {}), 8192)
+        self.assertEqual(export.clamp_max_cache_len(8192, {"max_position_embeddings": None}), 8192)
+        self.assertEqual(export.clamp_max_cache_len(8192, {"max_position_embeddings": 0}), 8192)
+        self.assertEqual(export.clamp_max_cache_len(8192, {"max_position_embeddings": -128}), 8192)
+        self.assertEqual(export.clamp_max_cache_len(8192, {"max_position_embeddings": True}), 8192)
+
+    def test_default_export_clamps_to_model_max_position_embeddings(self) -> None:
+        from .fixtures import tiny_qwen3_moe
+
+        with tempfile.TemporaryDirectory() as td:
+            llama_dir = _write_tiny_llama(os.path.join(td, "llama"), max_position_embeddings=256)
+            llama_art = os.path.join(td, "llama_art")
+            _, llama_binding = export_artifact(llama_dir, llama_art)
+            self.assertEqual(llama_binding["max_cache_len"], 256)
+            with open(os.path.join(llama_art, "binding.json")) as f:
+                disk_llama = cast(dict[str, Any], json.load(f))
+            self.assertEqual(disk_llama["max_cache_len"], 256)
+
+            long_llama_dir = _write_tiny_llama(os.path.join(td, "long_llama"), max_position_embeddings=16384)
+            long_llama_art = os.path.join(td, "long_llama_art")
+            _, long_llama_binding = export_artifact(long_llama_dir, long_llama_art)
+            self.assertEqual(long_llama_binding["max_cache_len"], 8192)
+            with open(os.path.join(long_llama_art, "binding.json")) as f:
+                disk_long_llama = cast(dict[str, Any], json.load(f))
+            self.assertEqual(disk_long_llama["max_cache_len"], 8192)
+
+            qwen_dir = os.path.join(td, "qwen3_moe")
+            tiny_qwen3_moe.write(qwen_dir)
+            qwen_art = os.path.join(td, "qwen3_moe_art")
+            _, qwen_binding = export_artifact(qwen_dir, qwen_art)
+            self.assertEqual(qwen_binding["max_cache_len"], 1024)
+            with open(os.path.join(qwen_art, "binding.json")) as f:
+                disk_qwen = cast(dict[str, Any], json.load(f))
+            self.assertEqual(disk_qwen["max_cache_len"], 1024)
+
+    def test_compile_records_effective_max_cache_len_annotation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cases = [
+                ("clamped", 256, 256),
+                ("default_ceiling", 16384, 8192),
+            ]
+            for name, model_limit, want in cases:
+                model_dir = _write_tiny_llama(os.path.join(td, name), max_position_embeddings=model_limit)
+                captured: dict[str, Any] = {}
+
+                def fake_push(
+                    base_url: str,
+                    repo_name: str,
+                    tag: str,
+                    directory: str,
+                    annotations: Mapping[str, str] | None = None,
+                    artifact_type: str = modelstore.ARTIFACT_TYPE,
+                ) -> str:
+                    captured["annotations"] = dict(annotations or {})
+                    with open(os.path.join(directory, "binding.json")) as f:
+                        captured["binding"] = json.load(f)
+                    return "sha256:test"
+
+                with (
+                    mock.patch.dict(os.environ, {}, clear=False),
+                    mock.patch.object(modelstore, "push_directory", side_effect=fake_push),
+                    mock.patch("sys.stdout", new=io.StringIO()),
+                ):
+                    rc = compile_mod.main([
+                        model_dir,
+                        "--modelstore",
+                        "http://127.0.0.1:1",
+                        "--tag",
+                        "test-tag",
+                    ])
+
+                self.assertEqual(rc, 0)
+                annotations = cast(dict[str, str], captured["annotations"])
+                binding = cast(dict[str, Any], captured["binding"])
+                self.assertEqual(binding["max_cache_len"], want)
+                self.assertEqual(annotations["vnd.gke-labs.vxpu.max-cache-len"], str(want))
