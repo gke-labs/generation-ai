@@ -17,6 +17,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -33,9 +34,10 @@ import (
 // scriptedRouter answers NewSession with errs in turn, then a session.
 type scriptedRouter struct {
 	pb.EngineClient
-	errs    []error
-	calls   int
-	lastReq *pb.NewSessionRequest
+	errs     []error
+	calls    int
+	lastReq  *pb.NewSessionRequest
+	chatResp *pb.ChatResponse
 }
 
 func (r *scriptedRouter) NewSession(_ context.Context, req *pb.NewSessionRequest, _ ...grpc.CallOption) (*pb.NewSessionResponse, error) {
@@ -48,6 +50,9 @@ func (r *scriptedRouter) NewSession(_ context.Context, req *pb.NewSessionRequest
 }
 
 func (r *scriptedRouter) Chat(context.Context, *pb.ChatRequest, ...grpc.CallOption) (*pb.ChatResponse, error) {
+	if r.chatResp != nil {
+		return proto.CloneOf(r.chatResp), nil
+	}
 	return &pb.ChatResponse{Text: "yes"}, nil
 }
 
@@ -61,7 +66,7 @@ func TestAskByName_RetriesOnlyWhileLoading(t *testing.T) {
 		status.Error(codes.Unavailable, "org/M failed to load on its executor; the next request loads it again: boom"),
 	}
 	r := &scriptedRouter{errs: transient}
-	if err := askByName(t.Context(), r, "org/M", "", "hi", 4, false); err != nil {
+	if err := askByName(t.Context(), r, "org/M", "", "hi", 4, false, false, &bytes.Buffer{}, &bytes.Buffer{}); err != nil {
 		t.Fatalf("transient states should be waited out: %v", err)
 	}
 	if r.calls != len(transient)+1 {
@@ -74,7 +79,7 @@ func TestAskByName_RetriesOnlyWhileLoading(t *testing.T) {
 	strict := &scriptedRouter{errs: []error{
 		status.Error(codes.FailedPrecondition, "model org/M is still loading (compiling AOTInductor packages for compiled plan)"),
 	}}
-	if err := askByName(t.Context(), strict, "org/M", "", "hi", 4, true); err != nil {
+	if err := askByName(t.Context(), strict, "org/M", "", "hi", 4, true, false, &bytes.Buffer{}, &bytes.Buffer{}); err != nil {
 		t.Fatalf("strict mode should retry while compiling packages: %v", err)
 	}
 	if strict.calls != 2 {
@@ -95,9 +100,62 @@ func TestAskByName_RetriesOnlyWhileLoading(t *testing.T) {
 		status.Error(codes.Internal, "boom"),
 	} {
 		r := &scriptedRouter{errs: []error{final, final}}
-		if err := askByName(t.Context(), r, "org/M", "", "hi", 4, false); err == nil || r.calls != 1 {
+		if err := askByName(t.Context(), r, "org/M", "", "hi", 4, false, false, &bytes.Buffer{}, &bytes.Buffer{}); err == nil || r.calls != 1 {
 			t.Errorf("%v: should fail on the first answer (calls %d, err %v)", final, r.calls, err)
 		}
+	}
+}
+
+func TestAskByName_FinishReason(t *testing.T) {
+	cases := []struct {
+		reason         string
+		wantNotice     string
+		wantNoTruncate bool
+	}{
+		{reason: "eos", wantNoTruncate: true},
+		{reason: "length", wantNotice: "[truncated: reached max_new_tokens limit]"},
+		{reason: "cache_limit", wantNotice: "[truncated: reached session KV cache capacity (max_cache_len)]"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.reason, func(t *testing.T) {
+			r := &scriptedRouter{
+				chatResp: &pb.ChatResponse{
+					Text:         "partial answer",
+					Generated:    16,
+					MsPerToken:   10.0,
+					FinishReason: tc.reason,
+				},
+			}
+			var proseOut, proseStatus bytes.Buffer
+			if err := askByName(t.Context(), r, "org/M", "", "hi", 4096, false, false, &proseOut, &proseStatus); err != nil {
+				t.Fatalf("askByName(prose): %v", err)
+			}
+			gotProse := proseOut.String()
+			if !strings.Contains(gotProse, "finish="+tc.reason) {
+				t.Errorf("prose output missing finish=%s:\n%s", tc.reason, gotProse)
+			}
+			if tc.wantNotice != "" && !strings.Contains(gotProse, tc.wantNotice) {
+				t.Errorf("prose output missing notice %q:\n%s", tc.wantNotice, gotProse)
+			}
+			if tc.wantNoTruncate && strings.Contains(gotProse, "[truncated:") {
+				t.Errorf("prose output unexpectedly contains truncation notice:\n%s", gotProse)
+			}
+
+			var jsonOut, jsonStatus bytes.Buffer
+			if err := askByName(t.Context(), r, "org/M", "", "hi", 4096, false, true, &jsonOut, &jsonStatus); err != nil {
+				t.Fatalf("askByName(json): %v", err)
+			}
+			var decoded askResult
+			if err := json.Unmarshal(jsonOut.Bytes(), &decoded); err != nil {
+				t.Fatalf("unmarshal askByName JSON: %v\nraw: %s", err, jsonOut.String())
+			}
+			if decoded.FinishReason != tc.reason {
+				t.Errorf("JSON finish_reason = %q, want %q", decoded.FinishReason, tc.reason)
+			}
+			if !strings.Contains(jsonStatus.String(), "session on org/M ready") {
+				t.Errorf("status output missing ready line: %q", jsonStatus.String())
+			}
+		})
 	}
 }
 

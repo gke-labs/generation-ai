@@ -53,14 +53,17 @@ class Reply:
         self.generated = response.generated
         self.prefill_ms = response.prefill_ms
         self.ms_per_token = response.ms_per_token
+        self.finish_reason = response.finish_reason
 
     def __repr__(self):
         return (f"Reply(generated={self.generated}, "
+                f"finish_reason={self.finish_reason!r}, "
                 f"ms_per_token={self.ms_per_token:.1f}, "
                 f"text={self.text!r})")
 
     def _repr_markdown_(self):  # notebooks render this
-        return (f"{self.text}\n\n*({self.generated} tokens, "
+        reason = f", finish_reason={self.finish_reason}" if self.finish_reason else ""
+        return (f"{self.text}\n\n*({self.generated} tokens{reason}, "
                 f"{self.ms_per_token:.0f} ms/token on the executor, "
                 f"prefill {self.prefill_ms:.0f} ms, "
                 f"{self.session_tokens} tokens in session)*")

@@ -466,7 +466,8 @@ class ExecutorServicer(vxpu_pb2_grpc.ExecutorServicer):
                 generated=reply["generated"],
                 prefill_ms=float(reply["prefill_ms"]),
                 ms_per_token=float(reply["ms_per_token"]),
-                peak_gpu_bytes=int(reply.get("peak_gpu_bytes", 0)))
+                peak_gpu_bytes=int(reply.get("peak_gpu_bytes", 0)),
+                finish_reason=reply.get("finish_reason", ""))
             if reply.get("speculation") is not None:
                 chat_resp.speculation.CopyFrom(reply["speculation"])
             return vxpu_pb2.ExecuteChatResponse(

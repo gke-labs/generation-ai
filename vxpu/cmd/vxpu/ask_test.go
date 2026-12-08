@@ -16,7 +16,9 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -25,6 +27,7 @@ import (
 
 	planpb "github.com/gke-labs/generation-ai/vxpu/pkg/api/plan/v1alpha1"
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
+	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -180,6 +183,130 @@ func TestCmdAsk_ProfileDecodeStepsValidation(t *testing.T) {
 			err := cmdAsk(t.Context(), tc.args)
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("cmdAsk(%v) = %v, want error containing %q", tc.args, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+type fakeGenerateStream struct {
+	grpc.ServerStreamingClient[pb.GenerateResponse]
+	chunks []*pb.GenerateResponse
+	idx    int
+}
+
+func (s *fakeGenerateStream) Recv() (*pb.GenerateResponse, error) {
+	if s.idx >= len(s.chunks) {
+		return nil, io.EOF
+	}
+	c := s.chunks[s.idx]
+	s.idx++
+	return c, nil
+}
+
+type fakeAskClient struct {
+	pb.EngineClient
+	chatResp       *pb.ChatResponse
+	generateChunks []*pb.GenerateResponse
+}
+
+func (c *fakeAskClient) NewSession(context.Context, *pb.NewSessionRequest, ...grpc.CallOption) (*pb.NewSessionResponse, error) {
+	return &pb.NewSessionResponse{SessionId: "s1", PlanHash: "plan-1"}, nil
+}
+
+func (c *fakeAskClient) Chat(context.Context, *pb.ChatRequest, ...grpc.CallOption) (*pb.ChatResponse, error) {
+	return proto.CloneOf(c.chatResp), nil
+}
+
+func (c *fakeAskClient) Generate(context.Context, *pb.GenerateRequest, ...grpc.CallOption) (grpc.ServerStreamingClient[pb.GenerateResponse], error) {
+	return &fakeGenerateStream{chunks: c.generateChunks}, nil
+}
+
+func TestAskFinishReason(t *testing.T) {
+	cases := []struct {
+		reason         string
+		wantNotice     string
+		wantNoTruncate bool
+	}{
+		{reason: "eos", wantNoTruncate: true},
+		{reason: "length", wantNotice: "[truncated: reached max_new_tokens limit]"},
+		{reason: "cache_limit", wantNotice: "[truncated: reached session KV cache capacity (max_cache_len)]"},
+	}
+
+	for _, tc := range cases {
+		t.Run("chat_"+tc.reason, func(t *testing.T) {
+			client := &fakeAskClient{
+				chatResp: &pb.ChatResponse{
+					Text:         "hello",
+					Generated:    12,
+					PrefillMs:    3.0,
+					MsPerToken:   5.0,
+					FinishReason: tc.reason,
+				},
+			}
+			res, err := runAskTurn(t.Context(), client, "prompt", nil, 64, false)
+			if err != nil {
+				t.Fatalf("runAskTurn(chat): %v", err)
+			}
+			if res.FinishReason != tc.reason {
+				t.Fatalf("FinishReason = %q, want %q", res.FinishReason, tc.reason)
+			}
+
+			var textBuf bytes.Buffer
+			if err := writeAskResult(&textBuf, "prompt", res, time.Second, false); err != nil {
+				t.Fatalf("writeAskResult(text): %v", err)
+			}
+			gotText := textBuf.String()
+			if !strings.Contains(gotText, "finish="+tc.reason) {
+				t.Errorf("text output missing finish=%s:\n%s", tc.reason, gotText)
+			}
+			if tc.wantNotice != "" && !strings.Contains(gotText, tc.wantNotice) {
+				t.Errorf("text output missing notice %q:\n%s", tc.wantNotice, gotText)
+			}
+			if tc.wantNoTruncate && strings.Contains(gotText, "[truncated:") {
+				t.Errorf("text output unexpectedly contains truncation notice:\n%s", gotText)
+			}
+
+			var jsonBuf bytes.Buffer
+			if err := writeAskResult(&jsonBuf, "prompt", res, time.Second, true); err != nil {
+				t.Fatalf("writeAskResult(json): %v", err)
+			}
+			var decoded askResult
+			if err := json.Unmarshal(jsonBuf.Bytes(), &decoded); err != nil {
+				t.Fatalf("unmarshal JSON: %v", err)
+			}
+			if decoded.FinishReason != tc.reason {
+				t.Errorf("JSON finish_reason = %q, want %q", decoded.FinishReason, tc.reason)
+			}
+		})
+
+		t.Run("generate_"+tc.reason, func(t *testing.T) {
+			client := &fakeAskClient{
+				generateChunks: []*pb.GenerateResponse{
+					{TokenIds: []int32{10, 20}, Done: false},
+					{Done: true, FinishReason: tc.reason, Generated: 2, PrefillMs: 4.0, MsPerToken: 8.0},
+				},
+			}
+			res, err := runAskTurn(t.Context(), client, "", []int32{1, 2}, 64, false)
+			if err != nil {
+				t.Fatalf("runAskTurn(generate): %v", err)
+			}
+			if res.FinishReason != tc.reason {
+				t.Fatalf("FinishReason = %q, want %q", res.FinishReason, tc.reason)
+			}
+
+			var textBuf bytes.Buffer
+			if err := writeAskResult(&textBuf, "", res, time.Second, false); err != nil {
+				t.Fatalf("writeAskResult(text): %v", err)
+			}
+			gotText := textBuf.String()
+			if !strings.Contains(gotText, "finish="+tc.reason) {
+				t.Errorf("text output missing finish=%s:\n%s", tc.reason, gotText)
+			}
+			if tc.wantNotice != "" && !strings.Contains(gotText, tc.wantNotice) {
+				t.Errorf("text output missing notice %q:\n%s", tc.wantNotice, gotText)
+			}
+			if tc.wantNoTruncate && strings.Contains(gotText, "[truncated:") {
+				t.Errorf("text output unexpectedly contains truncation notice:\n%s", gotText)
 			}
 		})
 	}
