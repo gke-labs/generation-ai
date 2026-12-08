@@ -2008,7 +2008,12 @@ type ChatResponse struct {
 	PeakGpuBytes int64 `protobuf:"varint,7,opt,name=peak_gpu_bytes,json=peakGpuBytes,proto3" json:"peak_gpu_bytes,omitempty"`
 	// Speculation carries raw speculative decoding counts and step latencies when
 	// speculative decoding ran during this turn. Unset when speculation did not run.
-	Speculation   *SpeculationStats `protobuf:"bytes,8,opt,name=speculation,proto3" json:"speculation,omitempty"`
+	Speculation *SpeculationStats `protobuf:"bytes,8,opt,name=speculation,proto3" json:"speculation,omitempty"`
+	// FinishReason reports why generation stopped. The value is "eos" when
+	// generation hit an end-of-sequence token, "length" when it reached the
+	// requested max_new_tokens limit, or "cache_limit" when it reached the
+	// session KV cache capacity max_cache_len.
+	FinishReason  string `protobuf:"bytes,9,opt,name=finish_reason,json=finishReason,proto3" json:"finish_reason,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2097,6 +2102,13 @@ func (x *ChatResponse) GetSpeculation() *SpeculationStats {
 		return x.Speculation
 	}
 	return nil
+}
+
+func (x *ChatResponse) GetFinishReason() string {
+	if x != nil {
+		return x.FinishReason
+	}
+	return ""
 }
 
 // ExecuteChatRequest is the internal chat request passed to executors.
@@ -2348,7 +2360,11 @@ type GenerateResponse struct {
 	state    protoimpl.MessageState `protogen:"open.v1"`
 	TokenIds []int32                `protobuf:"varint,1,rep,packed,name=token_ids,json=tokenIds,proto3" json:"token_ids,omitempty"`
 	Done     bool                   `protobuf:"varint,2,opt,name=done,proto3" json:"done,omitempty"`
-	// "eos", "length", or "" while streaming.
+	// FinishReason reports why generation stopped on the final done message.
+	// The value is "eos" when generation hit an end-of-sequence token, "length"
+	// when it reached the requested max_new_tokens limit, or "cache_limit" when
+	// it reached the session KV cache capacity max_cache_len. It is empty
+	// while streaming.
 	FinishReason string `protobuf:"bytes,3,opt,name=finish_reason,json=finishReason,proto3" json:"finish_reason,omitempty"`
 	PromptTokens int32  `protobuf:"varint,4,opt,name=prompt_tokens,json=promptTokens,proto3" json:"prompt_tokens,omitempty"`
 	// How many prompt tokens were actually prefilled (the rest were
@@ -6511,7 +6527,7 @@ const file_proto_vxpu_proto_rawDesc = "" +
 	"\x0fmedian_draft_ms\x18\x05 \x01(\x01H\x00R\rmedianDraftMs\x88\x01\x01\x12-\n" +
 	"\x10median_verify_ms\x18\x06 \x01(\x01H\x01R\x0emedianVerifyMs\x88\x01\x01B\x12\n" +
 	"\x10_median_draft_msB\x13\n" +
-	"\x11_median_verify_ms\"\xb4\x02\n" +
+	"\x11_median_verify_ms\"\xd9\x02\n" +
 	"\fChatResponse\x12\x12\n" +
 	"\x04text\x18\x01 \x01(\tR\x04text\x12%\n" +
 	"\x0esession_tokens\x18\x02 \x01(\x05R\rsessionTokens\x12*\n" +
@@ -6522,7 +6538,8 @@ const file_proto_vxpu_proto_rawDesc = "" +
 	"\fms_per_token\x18\x06 \x01(\x02R\n" +
 	"msPerToken\x12$\n" +
 	"\x0epeak_gpu_bytes\x18\a \x01(\x03R\fpeakGpuBytes\x128\n" +
-	"\vspeculation\x18\b \x01(\v2\x16.vxpu.SpeculationStatsR\vspeculation\"p\n" +
+	"\vspeculation\x18\b \x01(\v2\x16.vxpu.SpeculationStatsR\vspeculation\x12#\n" +
+	"\rfinish_reason\x18\t \x01(\tR\ffinishReason\"p\n" +
 	"\x12ExecuteChatRequest\x12+\n" +
 	"\arequest\x18\x01 \x01(\v2\x11.vxpu.ChatRequestR\arequest\x12-\n" +
 	"\ttelemetry\x18\x02 \x01(\x0e2\x0f.vxpu.TelemetryR\ttelemetry\"l\n" +

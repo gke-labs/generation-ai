@@ -441,6 +441,11 @@ message ChatResponse {
   // Speculation carries raw speculative decoding counts and step latencies when
   // speculative decoding ran during this turn. Unset when speculation did not run.
   SpeculationStats speculation = 8;
+  // FinishReason reports why generation stopped. The value is "eos" when
+  // generation hit an end-of-sequence token, "length" when it reached the
+  // requested max_new_tokens limit, or "cache_limit" when it reached the
+  // session KV cache capacity max_cache_len.
+  string finish_reason = 9;
 }
 
 // ExecuteChatRequest is the internal chat request passed to executors.
@@ -487,7 +492,11 @@ message GenerateRequest {
 message GenerateResponse {
   repeated int32 token_ids = 1;
   bool done = 2;
-  // "eos", "length", or "" while streaming.
+  // FinishReason reports why generation stopped on the final done message.
+  // The value is "eos" when generation hit an end-of-sequence token, "length"
+  // when it reached the requested max_new_tokens limit, or "cache_limit" when
+  // it reached the session KV cache capacity max_cache_len. It is empty
+  // while streaming.
   string finish_reason = 3;
   int32 prompt_tokens = 4;
   // How many prompt tokens were actually prefilled (the rest were
