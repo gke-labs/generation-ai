@@ -490,6 +490,48 @@
       "kind": "SITE_KIND_ATTENTION"
     },
     {
+      "op": "vxpu::paged_kv_write",
+      "name": "gpu_triton",
+      "devices": [
+        "cuda"
+      ],
+      "numerics": "bit-identical",
+      "lowerable": true,
+      "kind": "SITE_KIND_ATTENTION"
+    },
+    {
+      "op": "vxpu::paged_kv_write",
+      "name": "reference",
+      "devices": [
+        "cpu",
+        "cuda"
+      ],
+      "numerics": "bit-identical",
+      "lowerable": true,
+      "kind": "SITE_KIND_ATTENTION"
+    },
+    {
+      "op": "vxpu::paged_gqa_attention",
+      "name": "gpu_triton",
+      "devices": [
+        "cuda"
+      ],
+      "numerics": "rounding",
+      "lowerable": true,
+      "kind": "SITE_KIND_ATTENTION"
+    },
+    {
+      "op": "vxpu::paged_gqa_attention",
+      "name": "reference",
+      "devices": [
+        "cpu",
+        "cuda"
+      ],
+      "numerics": "bit-identical",
+      "lowerable": true,
+      "kind": "SITE_KIND_ATTENTION"
+    },
+    {
       "op": "vxpu::read",
       "name": "reference",
       "devices": [
