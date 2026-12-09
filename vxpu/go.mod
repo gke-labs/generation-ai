@@ -2,7 +2,7 @@ module github.com/gke-labs/generation-ai/vxpu
 
 go 1.27.2
 
-toolchain go1.27.4
+toolchain go1.27.5
 
 require (
 	cloud.google.com/go/compute v1.76.0

@@ -2,7 +2,7 @@ module github.com/gke-labs/generation-ai/modelstore
 
 go 1.27.0
 
-toolchain go1.27.4
+toolchain go1.27.5
 
 require (
 	cloud.google.com/go/storage v1.71.1
