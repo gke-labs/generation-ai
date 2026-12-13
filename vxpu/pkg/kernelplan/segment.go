@@ -91,18 +91,18 @@ func HasCapture(segments []*planpb.Segment) bool {
 // segment as plain PyTorch; for a model the planner has kernels for, each non-host
 // segment runs from an ahead-of-time compiled package (captured into a CUDA graph
 // on a GPU machine), matching the planner's standard plan.
-// Under PLAN_GOAL_SPEED, every non-host segment of any model runs from an
-// ahead-of-time compiled package, captured into a CUDA graph when the target
-// machine has a GPU and called directly otherwise.
+// Under PLAN_GOAL_SPEED, every non-host segment runs from an ahead-of-time
+// compiled package on CPU and CUDA targets, captured into a CUDA graph on CUDA
+// GPUs. TPU targets run as plain PyTorch until XLA compiled serving lands.
 func DecideSegmentRun(seg *planpb.Segment, hasCustomOps bool, m *machines.Machine, goal planpb.PlanGoal) planpb.SegmentRun {
 	if m != nil && m.GPU != nil && m.GPUCount > 0 {
-		return decideSegmentRunForDevice(seg, hasCustomOps, "cuda", goal)
+		return decideSegmentRunForDevice(seg, hasCustomOps, m.AcceleratorDevice(), goal)
 	}
 	return decideSegmentRunForDevice(seg, hasCustomOps, "cpu", goal)
 }
 
 func decideSegmentRunForDevice(seg *planpb.Segment, hasCustomOps bool, device string, goal planpb.PlanGoal) planpb.SegmentRun {
-	if seg.Host {
+	if seg.Host || device == "tpu" {
 		return planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH
 	}
 	if goal == planpb.PlanGoal_PLAN_GOAL_PASS_THROUGH && !hasCustomOps {

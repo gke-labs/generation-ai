@@ -1,0 +1,39 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: ct5lp-hightpu-1t
+description: GCP Cloud TPU v5e single-host instance with 1x TPU v5e chip (1x1 topology)
+aliases: [tpu-v5e-1, v5e-1]
+cpu:
+  cores: 12
+  memory_bandwidth_bytes_per_sec: 100e9
+  model: Intel Xeon Platinum 8481C (Sapphire Rapids)
+  simd: avx512
+  threads: 24
+ram_bytes: 51539607552  # 48 GiB
+gpu_count: 1
+gpu:
+  device: tpu
+  memory_bandwidth_bytes_per_sec: 819e9
+  memory_bytes: 17179869184  # 16 GiB HBM
+  name: Cloud TPU v5e
+  peak_compute_flops:
+    bf16: 197e12
+    fp32: 0
+    fp8: 0
+network:
+  bandwidth_bytes_per_sec: 3.125e9
+price:
+  on_demand_usd_per_hour: 1.2
+  spot_usd_per_hour: 0.36

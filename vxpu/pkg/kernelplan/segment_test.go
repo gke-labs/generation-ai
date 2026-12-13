@@ -27,6 +27,7 @@ import (
 	"testing"
 
 	planpb "github.com/gke-labs/generation-ai/vxpu/pkg/api/plan/v1alpha1"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/machines"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/weightstore"
 	"google.golang.org/protobuf/proto"
 )
@@ -1474,5 +1475,31 @@ func TestPopulateCallSiteShapes(t *testing.T) {
 				t.Errorf("Shapes = %q, want %q", cs.Shapes, tc.wantShapes)
 			}
 		})
+	}
+}
+
+func TestDecideSegmentRun_TPU(t *testing.T) {
+	tpu, err := machines.Lookup("ct5lp-hightpu-1t")
+	if err != nil {
+		t.Fatalf("Lookup(ct5lp-hightpu-1t): %v", err)
+	}
+	mk, err := MachineKind(tpu)
+	if err != nil || mk != "tpu:cloud tpu v5e" {
+		t.Fatalf("MachineKind(tpu) = (%q, %v), want (tpu:cloud tpu v5e, nil)", mk, err)
+	}
+	dev, err := DeviceForMachineKind(mk)
+	if err != nil || dev != "tpu" {
+		t.Fatalf("DeviceForMachineKind(%q) = (%q, %v), want (tpu, nil)", mk, dev, err)
+	}
+
+	seg := &planpb.Segment{Name: "submod_0"}
+	for _, goal := range []planpb.PlanGoal{planpb.PlanGoal_PLAN_GOAL_SPEED, planpb.PlanGoal_PLAN_GOAL_PASS_THROUGH} {
+		got := DecideSegmentRun(seg, false, tpu, goal)
+		if got != planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH {
+			t.Errorf("DecideSegmentRun(tpu, %v) = %v, want SEGMENT_RUN_PLAIN_TORCH", goal, got)
+		}
+		if SaysPackage(got) {
+			t.Errorf("TPU segment run %v must not require an AOTInductor package", got)
+		}
 	}
 }

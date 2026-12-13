@@ -269,10 +269,14 @@ func formatGPUDevice(m *machines.Machine) string {
 	if m == nil || m.GPU == nil {
 		return "GPU"
 	}
-	if m.GPUCount > 1 {
-		return fmt.Sprintf("GPU (%dx %s)", m.GPUCount, m.GPU.Name)
+	kind := "GPU"
+	if m.IsTPU() {
+		kind = "TPU"
 	}
-	return fmt.Sprintf("GPU (%s)", m.GPU.Name)
+	if m.GPUCount > 1 {
+		return fmt.Sprintf("%s (%dx %s)", kind, m.GPUCount, m.GPU.Name)
+	}
+	return fmt.Sprintf("%s (%s)", kind, m.GPU.Name)
 }
 
 func formatCPUShort(m *machines.Machine) string {
