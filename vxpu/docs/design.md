@@ -880,14 +880,27 @@ caller polling a file.
 
 The `worker` task (`python3 -m vxpu.worker_server`, `service TensorWorker` in
 `proto/worker.proto`) provides session-scoped remote tensor storage and
-on-demand `torch.ops.aten.*` execution under `torch.no_grad()` for passthrough
-workloads (#1037). Each session owns a tensor table on its target device (CUDA,
-XLA/TPU, or CPU) and reclaims device memory when handles are freed, when the
-session closes, or when an idle session expires. Because `TensorWorker` mediates
-every tensor handle and operator call, it also provides the virtual-memory
-boundary for multi-session accelerator sharing, tiered swapping, and
-rematerialization (see
+on-demand `torch.ops.aten.*` and `torch.ops.vxpu.*` execution under
+`torch.no_grad()` for passthrough workloads (#1037). Each session owns a tensor
+table and a function table on its target device (CUDA, XLA/TPU, or CPU) and
+reclaims device memory and functions when handles are freed, when the session
+closes, or when an idle session expires. Because `TensorWorker` mediates every
+tensor handle, operator call, and function call, it also provides the
+virtual-memory boundary for multi-session accelerator sharing, tiered swapping,
+and rematerialization (see
 [concepts/hypervisor-for-gpus.md](concepts/hypervisor-for-gpus.md), #1055).
+
+To eliminate per-op gRPC round-trip overhead in multi-layer workflows such as
+quantization and fine-tuning, `TensorWorker` supports straight-line op-graph
+functions within a session (`DefineFunction`, `CallFunction`, and
+`FreeFunctions`). `DefineFunction` validates an ordered DAG of `aten.*` and
+`vxpu.*` operators over positional value slots (`OpArg.value_slot`), checks all
+slot references and argument types up front, and assigns a session-scoped
+function handle. `CallFunction` runs the entire op graph in one RPC over
+session tensor handles, drops dead intermediate slots as soon as their final
+consumer finishes without adding intermediates to the session tensor table, and
+stores only the declared output tensors on success. Errors during definition or
+execution fail without mutating the session's tensor or function tables.
 
 **PyTorch/XLA backend for Cloud TPUs (#1142).** `worker_server.py` imports
 `torch_xla` lazily when a session requests an XLA or TPU device or when the
@@ -899,9 +912,10 @@ HLO graphs without synchronizing after each operator. The worker calls
 `Sync` RPCs, and after `CloseSession` releases session tensors.
 
 vXPU converges `TensorWorker` and compiled `Executor` graphs into one remote GPU
-virtual machine where interpreted ops and compiled `.pt2` functions share live
-device tensor handles. See [concepts/unification.md](concepts/unification.md)
-for the convergence design and incremental steps.
+virtual machine where interpreted ops, op-graph functions, and compiled `.pt2`
+functions share live device tensor handles. See
+[concepts/unification.md](concepts/unification.md) for the convergence design
+and incremental steps.
 
 `vxpu-router` serves `TensorWorker` on its client gRPC listener alongside
 `Engine`. On `CreateSession`, the router selects either the configured local
@@ -915,12 +929,13 @@ clients to existing worker pods and tensors. A single background reconciliation
 loop periodically flushes activity timestamps and prunes closed, expired, or
 dead-pod sessions. Local `--agent` development mode keeps sessions in memory
 without requiring a Kubernetes API server. The router forwards `PutTensor`,
-`GetTensor`, `RunOp`, `FreeTensors`, `Sync`, and `CloseSession` directly over a
-pooled gRPC connection, using mTLS when configured. Each forwarded RPC makes
-one attempt and returns worker errors without request-level retries. When
-`CloseSession` completes, when a worker restarts on a new endpoint, or when
-`PutTensor`, `FreeTensors`, or `Sync` reports `NotFound`, the router drops the
-stale session mapping and deletes its `WorkerSession` object.
+`GetTensor`, `RunOp`, `FreeTensors`, `Sync`, `DefineFunction`, `CallFunction`,
+`FreeFunctions`, and `CloseSession` directly over a pooled gRPC connection,
+using mTLS when configured. Each forwarded RPC makes one attempt and returns
+worker errors without request-level retries. When `CloseSession` completes,
+when a worker restarts on a new endpoint, or when `PutTensor`, `FreeTensors`,
+`Sync`, `DefineFunction`, or `FreeFunctions` reports `NotFound`, the router
+drops the stale session mapping and deletes its `WorkerSession` object.
 
 In CPU-only notebooks, `vxpu.remote.enable(...)` (`vxpu/python/vxpu/remote.py`,
 re-exported from `vxpu`) opens a `TensorWorker` session on `vxpu-router` (via
