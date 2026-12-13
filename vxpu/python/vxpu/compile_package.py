@@ -87,7 +87,7 @@ def compile_packages(
     split, host = segments.decode_segments(gm, plan, device=device)
     available_segments = dict(segments.segments_of(split))
 
-    tasks: list[tuple[str, torch.fx.GraphModule, tuple[Any, ...]]] = []
+    tasks: list[tuple[Any, ...]] = []
     for name in pkg_map:
         if name not in available_segments:
             raise ValueError(f"cannot compile package: unknown segment {name!r}")
@@ -95,7 +95,12 @@ def compile_packages(
             raise ValueError(f"cannot compile package: segment {name!r} is a host op")
         sub = available_segments[name]
         assert isinstance(sub, torch.fx.GraphModule)
-        tasks.append((name, sub, aoti.example_args(split, name, sub, device)))
+        args = aoti.example_args(split, name, sub, device)
+        dyn = aoti.dynamic_shapes_for_segment(split, name, sub)
+        if dyn is not None:
+            tasks.append((name, sub, args, dyn))
+        else:
+            tasks.append((name, sub, args))
 
     pkg_cache = aoti.Packages(out_dir, parallel_builds=parallel_builds, packages=pkg_map)
     pkg_cache.build_all(tasks, allow_failures=True)

@@ -292,6 +292,46 @@ place across CUDA graph replays without re-capture.
 `vxpu.kernels.paged_gqa_attention.active_bytes` counts only active KV tokens and
 active `block_table` entries during `kernel-check` and `kernel-score`.
 
+**Paged KV Graph Contract and Session Page Lifecycle.** `qwen3_moe.py` exports
+`prefill.pt2`, `decode.pt2`, and optional `verify.pt2` with five graph inputs:
+`input_ids`, `cache_position`, `k_pool`, `v_pool`, and `block_table`. The model
+holds no per-layer static KV buffers. Each layer `i` selects contiguous views
+`k_pool[i]` and `v_pool[i]` of shape `[num_pages, num_kv_heads, page_size, head_dim]`
+and calls `vxpu::paged_kv_write` followed by `vxpu::paged_gqa_attention`. Both
+`k_pool` and `v_pool` have shape `[num_layers, num_pages, num_kv_heads, page_size, head_dim]`
+with a shared symbolic `num_pages` dimension (`min=2`). Keeping `num_pages`
+symbolic allows one exported `.pt2` artifact and one compiled AOTInductor
+package to execute at any runtime pool size up to `max_position_embeddings`.
+`block_table` has fixed shape `[1, ceil(max_position_embeddings / page_size)]`
+with `int32` entries initialized to `-1`. `binding.json` records
+`max_position_embeddings` and a `paged_kv` object carrying `page_size`,
+`num_layers`, `num_kv_heads`, `head_dim`, `dtype`, and `max_blocks`, so Go can
+compute exact per-page byte cost directly without inspecting Python.
+
+During CUDA graph capture, `aoti.GraphedSegment` detects the in-place mutated
+`k_pool` and `v_pool` inputs of `paged_kv_write` and captures them directly at
+their fixed device addresses without cloning or copying. `aoti.GraphedSegment`
+verifies on every replay that those static pool addresses have not moved or
+resized, while copying the small `block_table` input into its captured buffer so
+both in-place session growth and session switching replay without re-capture.
+
+`Engine` in `engine.py` and `PagedKVPool` in `paged_kv.py` own the physical GPU
+page pool and per-session page lifecycle. At load time, `Engine` allocates one
+physical pool sized by an explicit `kv_pool_pages` count. When callers omit
+`kv_pool_pages`, the engine uses a simple token-capped default until the Go
+planner supplies VRAM-derived sizing. `new_session` creates an empty
+`block_table` without consuming physical pages. Before prefill,
+`PagedKVPool.prepare_prefill` checks available free pages transactionally and
+raises `KVPoolExhaustedError` if the prompt does not fit, leaving existing
+sessions untouched. `server.py` maps `KVPoolExhaustedError` to gRPC
+`RESOURCE_EXHAUSTED`. Shorter prefix rewrites reclaim excess pages immediately.
+During decode and speculative verify, the engine allocates pages on demand as a
+session crosses page boundaries and updates `block_table` in place. If the pool
+exhausts mid-generation, the engine stops cleanly with
+`finish_reason="capacity"`. The engine releases any speculative over-allocations
+at turn end, and `reset_session` and `close_session` return all of a session's
+physical pages to the pool free list for reuse.
+
 The coordinator can set the plan's switches. A model imported with
 `vxpu import --plan VXPU_NAME=VALUE` keeps that plan in modelstore, and
 the router sends it with every load of the model (`LoadModelRequest.plan`,

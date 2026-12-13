@@ -61,7 +61,9 @@ var canonicalOpOrderMap = map[string]int{
 	"q_norm":                     33,
 	"k_norm":                     34,
 	"fused_qk_norm_rope":         35,
+	"paged_kv_write":             36,
 	"gqa_attention":              36,
+	"paged_gqa_attention":        36,
 	"o_proj":                     37,
 	"wo":                         37,
 	"wo_a":                       37,
@@ -566,7 +568,7 @@ func classifyLayerRest(rest, op, fallbackNode string) (string, string) {
 	case strings.Contains(lower, "per_layer_input") || strings.Contains(lower, "per_layer_projection") || strings.Contains(lower, "post_per_layer"):
 		subBlock = subBlockPLE
 	case strings.HasPrefix(lower, "self_attn") || strings.HasPrefix(lower, "attn") || strings.Contains(lower, "attention") ||
-		op == "vxpu::gqa_attention" || op == "vxpu::fused_qk_norm_rope":
+		op == "vxpu::gqa_attention" || op == "vxpu::paged_gqa_attention" || op == "vxpu::paged_kv_write" || op == "vxpu::fused_qk_norm_rope":
 		subBlock = subBlockSelfAttn
 	case strings.HasPrefix(lower, "mlp") || strings.HasPrefix(lower, "ffn") || strings.HasPrefix(lower, "moe") || strings.Contains(lower, "experts") ||
 		op == "vxpu::int4_moe" || op == "vxpu::moe_experts" || op == "vxpu::moe_topk_softmax" || op == "vxpu::int4_moe_swiglu":
@@ -741,7 +743,7 @@ func applyDenseCallSiteWeights(entry *explainOpEntry, seg *planpb.Segment, art *
 		entry.bottleneck = denseBottleneck(cm, activeBytes)
 	} else {
 		entry.bottleneck = pb.ExplainBottleneck_EXPLAIN_BOTTLENECK_COMPUTE
-		if entry.detail == "" && entry.op == "vxpu::gqa_attention" {
+		if entry.detail == "" && (entry.op == "vxpu::gqa_attention" || entry.op == "vxpu::paged_gqa_attention" || entry.op == "vxpu::paged_kv_write") {
 			entry.detail = "dynamic KV cache"
 		}
 	}
@@ -766,7 +768,7 @@ func claimWeightsForCallSite(art *explainArtifactData, site, op string, layerIdx
 		return claimLayerSubPaths(art, layerIdx, "self_attn.q_norm", "self_attn.k_norm")
 	case "vxpu::fused_add_rmsnorm":
 		return claimFirstUnclaimedLayerNorm(art, layerIdx)
-	case "vxpu::gqa_attention", "vxpu::moe_topk_softmax":
+	case "vxpu::gqa_attention", "vxpu::paged_gqa_attention", "vxpu::paged_kv_write", "vxpu::moe_topk_softmax":
 		return nil
 	default:
 		return claimWhere(art, func(w *artifactWeightEntry) bool {

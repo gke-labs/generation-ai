@@ -52,7 +52,7 @@ import torch
 
 from typing import Any, NamedTuple
 
-from . import kernels, ops, physplan, plan_pb2, segment_runner, segments, speculation, vxpu_pb2  # noqa: F401  (registers vxpu::* before a graph that calls them is loaded)
+from . import kernels, ops, paged_kv, physplan, plan_pb2, segment_runner, segments, speculation, vxpu_pb2  # noqa: F401  (registers vxpu::* before a graph that calls them is loaded)
 from .localblobs import external_files_dir
 from .plan import ConfigError, Plan, env_text
 from .plan import record as plan_record
@@ -569,7 +569,8 @@ class Engine:
                  plan: plan_pb2.PlanFile | None = None,
                  run_record_file=None, step_plan_file=None,
                  step_plan_out_file=None,
-                 apply_process_knobs: bool = True):
+                 apply_process_knobs: bool = True,
+                 kv_pool_pages: int | None = None):
         from transformers import AutoTokenizer
         from transformers.models.auto.configuration_auto import (
             CONFIG_MAPPING)
@@ -659,7 +660,15 @@ class Engine:
             # generation needs (eos ids, vocab size).
             from transformers import PretrainedConfig
             self.config = PretrainedConfig.from_dict(self.manifest["config"])
-        self.max_cache_len = int(self.binding.get("max_cache_len", 1024))
+        self._kv_pool: paged_kv.PagedKVPool | None = None
+        self._active_block_table: torch.Tensor | None = None
+        if "paged_kv" in self.binding:
+            geom = paged_kv.PagedKVGeometry.from_binding(self.binding)
+            pool_pages = geom.default_num_pages() if kv_pool_pages is None else kv_pool_pages
+            self._kv_pool = paged_kv.PagedKVPool(geom, pool_pages, self.device)
+            self.max_cache_len = self._kv_pool.max_capacity_tokens
+        else:
+            self.max_cache_len = int(self.binding.get("max_cache_len", 1024))
         # Tokenizer/processor files are not yet part of the manifest.
         # Generate (ids in, ids out) needs none; Chat does. A local
         # checkpoint without tokenizer files (the test fixtures) loads
@@ -1150,17 +1159,19 @@ class Engine:
         self._decode = load_program(
             probe,
             tensors, self.device).module()
-        shared = share_state(self._prefill, self._decode,
-                             self.binding["state"])
-        assert shared > 0, "prefill/decode share no cache state"
+        if self._kv_pool is None:
+            shared = share_state(self._prefill, self._decode,
+                                 self.binding["state"])
+            assert shared > 0, "prefill/decode share no cache state"
         if self._speculation is not None:
             spec = self._speculation.spec
             self._verify = load_program(
                 os.path.join(self.artifact_dir, spec.verify_program),
                 tensors, self.device).module()
-            verify_shared = share_state(
-                self._prefill, self._verify, self.binding["state"])
-            assert verify_shared > 0, "prefill/verify share no cache state"
+            if self._kv_pool is None:
+                verify_shared = share_state(
+                    self._prefill, self._verify, self.binding["state"])
+                assert verify_shared > 0, "prefill/verify share no cache state"
             if spec.is_separate_model:
                 self._drafter = self._speculation.adapter.load_draft_runtime(
                     spec,
@@ -1172,9 +1183,10 @@ class Engine:
                 self._draft = load_program(
                     os.path.join(self.artifact_dir, spec.draft_program),
                     tensors, self.device).module()
-                draft_shared = share_state(
-                    self._prefill, self._draft, self.binding["state"])
-                assert draft_shared > 0, "prefill/draft share no cache state"
+                if self._kv_pool is None:
+                    draft_shared = share_state(
+                        self._prefill, self._draft, self.binding["state"])
+                    assert draft_shared > 0, "prefill/draft share no cache state"
         self._bind(scratch)  # aliases -> the canonical tensors, all graphs
         self._decode_run = self._decode
         self._verify_run = self._verify
@@ -1412,6 +1424,37 @@ class Engine:
         ops its graphs call, with the implementations selected so far."""
         return self.plan.explain(self.plan_ops())
 
+    @property
+    def kv_pool(self) -> paged_kv.PagedKVPool | None:
+        """Returns the engine's physical KV page pool, or None for static-cache models."""
+        return self._kv_pool
+
+    def _call_graph(self, fn, input_ids: torch.Tensor, cache_position: torch.Tensor) -> torch.Tensor:
+        if self._kv_pool is None:
+            return fn(input_ids=input_ids, cache_position=cache_position)
+        assert self._active_block_table is not None
+        return fn(
+            input_ids=input_ids,
+            cache_position=cache_position,
+            k_pool=self._kv_pool.k_pool,
+            v_pool=self._kv_pool.v_pool,
+            block_table=self._active_block_table,
+        )
+
+    def _verify_callable(self):
+        assert self._verify_run is not None
+        if self._kv_pool is None:
+            return self._verify_run
+        return lambda *, input_ids, cache_position: self._call_graph(
+            self._verify_run, input_ids, cache_position
+        )
+
+    def _bind_session_obj(self, session) -> None:
+        self._bind(session["state"])
+        self._current = session
+        if self._kv_pool is not None:
+            self._active_block_table = session["pages"].block_table
+
     def _reset_state(self, session):
         """Zero a session's state tensors in place (the graphs stay bound),
         here and in the ranges after this engine's (#387)."""
@@ -1422,6 +1465,8 @@ class Engine:
         if self._resident is not None and self._resident_owner is session["state"]:
             for tensor in self._resident.values():
                 tensor.zero_()
+        if self._kv_pool is not None and session.get("pages") is not None:
+            self._kv_pool.release_all(session["pages"])
         if self._drafter is not None and session.get("draft_session_id") is not None:
             self._drafter.reset_session(session["draft_session_id"])
 
@@ -1431,17 +1476,34 @@ class Engine:
         self._reset_state(session)
         session["cached_ids"] = []
 
+    def close_session(self, session_id: str) -> None:
+        """Removes session_id and returns any allocated KV pages to the pool."""
+        with self._lock:
+            session = self.sessions.pop(session_id, None)
+            if session is None:
+                return
+            self._reset_state(session)
+            if self._current is session:
+                self._current = None
+                self._active_block_table = None
+            if self._resident_owner is session["state"]:
+                self._resident_owner = None
+
     def bind_session(self, session_id: str) -> None:
         """Binds this engine's graphs to session_id's KV cache state."""
-        self._bind(self.sessions[session_id]["state"])
+        self._bind_session_obj(self.sessions[session_id])
 
     def prefill_step(self, input_ids: torch.Tensor, cache_position: torch.Tensor) -> torch.Tensor:
         """Runs one prefill graph invocation on the currently bound session state."""
-        return self._prefill_run(input_ids=input_ids, cache_position=cache_position)
+        if self._kv_pool is not None and self._current is not None:
+            self._kv_pool.ensure_tokens(self._current["pages"], int(cache_position[-1].item()) + 1)
+        return self._call_graph(self._prefill_run, input_ids, cache_position)
 
     def decode_step(self, input_ids: torch.Tensor, cache_position: torch.Tensor) -> torch.Tensor:
         """Runs one decode graph invocation on the currently bound session state."""
-        return self._decode_run(input_ids=input_ids, cache_position=cache_position)
+        if self._kv_pool is not None and self._current is not None:
+            self._kv_pool.ensure_tokens(self._current["pages"], int(cache_position[-1].item()) + 1)
+        return self._call_graph(self._decode_run, input_ids, cache_position)
 
     def _bind(self, state):
         """Make `state` the one the graphs read and write.
@@ -1501,6 +1563,9 @@ class Engine:
                     fqn: torch.zeros(shape, dtype=dtype,
                                      device=self.device)
                     for fqn, (shape, dtype) in self.state_specs.items()},
+                "pages": (
+                    self._kv_pool.new_session() if self._kv_pool is not None else None
+                ),
                 "messages": [],
                 # Token ids whose KV entries are in the cache, kept in
                 # step with every prefill/decode so an interrupted
@@ -1841,12 +1906,13 @@ class Engine:
             dev = torch.device(self.device)
             cuda_idx = dev.index if dev.index is not None else 0
             torch.cuda.reset_peak_memory_stats(cuda_idx)
-        self._bind(session["state"])
-        self._current = session
+        self._bind_session_obj(session)
         total_len = len(ids)
         if total_len == 0:
             raise ValueError("empty prompt")
-        if total_len > self.max_cache_len:
+        if self._kv_pool is not None:
+            self._kv_pool.prepare_prefill(session["pages"], total_len)
+        elif total_len > self.max_cache_len:
             raise ValueError(
                 f"prompt length ({total_len} tokens) exceeds maximum "
                 f"cache capacity ({self.max_cache_len} tokens)")
@@ -1907,15 +1973,16 @@ class Engine:
             # which produces the same cache state and logits.
             logits = None
             for i in range(new_ids.shape[1]):
-                logits = self._decode_run(
-                    input_ids=new_ids[:, i : i + 1],
-                    cache_position=torch.tensor([start + i], device=self.device))
+                logits = self._call_graph(
+                    self._decode_run,
+                    new_ids[:, i : i + 1],
+                    torch.tensor([start + i], device=self.device))
             assert logits is not None
         else:
-            logits = self._prefill_run(
-                input_ids=new_ids,
-                cache_position=torch.arange(start, total_len,
-                                            device=self.device))
+            logits = self._call_graph(
+                self._prefill_run,
+                new_ids,
+                torch.arange(start, total_len, device=self.device))
         if (
             spec_cfg is not None
             and self._drafter is not None
@@ -1985,6 +2052,8 @@ class Engine:
                     finish_reason = "eos"
                     break
                 if len(cached) >= self.max_cache_len:
+                    if self._kv_pool is not None and len(token_ids) < max_new_tokens:
+                        finish_reason = "capacity"
                     break
                 remaining = max_tokens_to_generate - len(token_ids)
                 if spec_cfg is not None and remaining == 0:
@@ -1997,12 +2066,17 @@ class Engine:
                     spec_cfg is not None
                     and remaining > 1
                     and pos + spec_cfg.spec.step_span <= spec_max_cache
+                    and (
+                        self._kv_pool is None
+                        or self._kv_pool.try_ensure_tokens(
+                            session["pages"], pos + spec_cfg.spec.verify_step_tokens
+                        )
+                    )
                 ):
-                    assert self._verify_run is not None
                     accepted_drafts, verified_next = speculation.step_fixed(
                         spec_cfg,
                         self._draft,
-                        self._verify_run,
+                        self._verify_callable(),
                         next_id,
                         pos,
                         cached,
@@ -2027,13 +2101,18 @@ class Engine:
                     spec_cfg is not None
                     and self._verify_split is not None
                     and pos + spec_cfg.spec.verify_step_tokens <= self.max_cache_len
+                    and (
+                        self._kv_pool is None
+                        or self._kv_pool.try_ensure_tokens(
+                            session["pages"], pos + spec_cfg.spec.verify_step_tokens
+                        )
+                    )
                 ):
                     # Speculative plans compile verify.pt2 and leave _decode_run
                     # eager. Reuse _verify_run for the final single token so
                     # decode never falls back to eager execution.
-                    assert self._verify_run is not None
                     verify_logits = spec_cfg.adapter.verify_logits(
-                        self._verify_run,
+                        self._verify_callable(),
                         next_id,
                         (),
                         pos,
@@ -2046,6 +2125,13 @@ class Engine:
                     next_id = sampler.pick(verify_logits[0, 0], cached)
                     accepted_drafts = []
                 else:
+                    if (
+                        self._kv_pool is not None
+                        and not self._kv_pool.try_ensure_tokens(session["pages"], pos + 1)
+                    ):
+                        if remaining > 0:
+                            finish_reason = "capacity"
+                        break
                     if (
                         profile_steps_target > 0
                         and decode_steps >= profile_start_step
@@ -2064,9 +2150,10 @@ class Engine:
                             runner.set_trace_segments(True)
                         try:
                             logits, step_trace = decode_profile.profile_decode_step(
-                                lambda: self._decode_run(
-                                    input_ids=step_input,
-                                    cache_position=step_pos,
+                                lambda: self._call_graph(
+                                    self._decode_run,
+                                    step_input,
+                                    step_pos,
                                 ),
                                 self.device,
                                 len(profile_traces),
@@ -2079,16 +2166,18 @@ class Engine:
                         if cuda_idx is not None:
                             torch.cuda.synchronize(self.device)
                         unprof_started = time.perf_counter()
-                        logits = self._decode_run(
-                            input_ids=torch.tensor([[next_id]], device=self.device),
-                            cache_position=torch.tensor([pos], device=self.device))
+                        logits = self._call_graph(
+                            self._decode_run,
+                            torch.tensor([[next_id]], device=self.device),
+                            torch.tensor([pos], device=self.device))
                         if cuda_idx is not None:
                             torch.cuda.synchronize(self.device)
                         unprofiled_profile_ms.append((time.perf_counter() - unprof_started) * 1e3)
                     else:
-                        logits = self._decode_run(
-                            input_ids=torch.tensor([[next_id]], device=self.device),
-                            cache_position=torch.tensor([pos], device=self.device))
+                        logits = self._call_graph(
+                            self._decode_run,
+                            torch.tensor([[next_id]], device=self.device),
+                            torch.tensor([pos], device=self.device))
                     cached.append(next_id)
                     if logits_sink is not None:
                         logits_sink(len(token_ids), logits[0, -1])
@@ -2114,7 +2203,16 @@ class Engine:
                         break
                 if stopped:
                     break
+            if (
+                self._kv_pool is not None
+                and finish_reason == "length"
+                and max_tokens_to_generate < max_new_tokens
+                and len(token_ids) == max_tokens_to_generate
+            ):
+                finish_reason = "capacity"
         finally:
+            if self._kv_pool is not None:
+                self._kv_pool.release_excess(session["pages"], len(session["cached_ids"]))
             if execution_record is not None and isinstance(active_split, segment_runner.SegmentRunner):
                 active_split.set_execution_record(None)
         loop_s = time.perf_counter() - loop_started

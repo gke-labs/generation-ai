@@ -571,16 +571,16 @@ func assertSpeedPlanInt4Sites(t *testing.T, plan *planpb.PlanFile, device string
 				if device == "cuda" && body != "gpu_triton" {
 					t.Fatalf("speed plan selected body %q for vxpu::moe_topk_softmax site %s on CUDA, want gpu_triton", body, cs.GetNode())
 				}
-			case "vxpu::gqa_attention":
+			case "vxpu::paged_kv_write", "vxpu::paged_gqa_attention":
 				gqaSites++
 				if device == "cuda" && body != "gpu_triton" {
-					t.Fatalf("speed plan selected body %q for vxpu::gqa_attention site %s on CUDA, want gpu_triton", body, cs.GetNode())
+					t.Fatalf("speed plan selected body %q for %s site %s on CUDA, want gpu_triton", body, cs.GetOp(), cs.GetNode())
 				}
 			}
 		}
 	}
 	if linearSites == 0 || moeSites == 0 || routerSites == 0 || gqaSites == 0 {
-		t.Fatalf("expected vxpu::int4_linear, vxpu::int4_moe, vxpu::moe_topk_softmax, and vxpu::gqa_attention sites in speed plan, got linear=%d moe=%d router=%d gqa=%d", linearSites, moeSites, routerSites, gqaSites)
+		t.Fatalf("expected vxpu::int4_linear, vxpu::int4_moe, vxpu::moe_topk_softmax, and paged KV attention sites in speed plan, got linear=%d moe=%d router=%d gqa=%d", linearSites, moeSites, routerSites, gqaSites)
 	}
 	return linearSites, moeSites, routerSites
 }
@@ -603,7 +603,8 @@ func emitPlansForMultiShardCase(
 			{Op: "vxpu::fused_add_rmsnorm", Impl: "reference"},
 			{Op: "vxpu::fused_qk_norm_rope", Impl: "reference"},
 			{Op: "vxpu::moe_topk_softmax", Impl: "reference"},
-			{Op: "vxpu::gqa_attention", Impl: "reference"},
+			{Op: "vxpu::paged_kv_write", Impl: "reference"},
+			{Op: "vxpu::paged_gqa_attention", Impl: "reference"},
 		},
 	}
 	passPlan, err := kernelplan.PlanArtifact(ctx, kernelplan.EmitOptions{
@@ -677,7 +678,7 @@ func runMultiShardInt4Case(
 	prompt := []int32{2, 13, 29, 41}
 	const maxNewTokens = int32(6)
 	passRes := runPlanThroughExecutor(t, ctx, pythonExe, device, "", art, passPlan, prompt, maxNewTokens)
-	for _, op := range []string{"vxpu::int4_linear", "vxpu::int4_moe", "vxpu::fused_add_rmsnorm", "vxpu::fused_qk_norm_rope", "vxpu::moe_topk_softmax", "vxpu::gqa_attention"} {
+	for _, op := range []string{"vxpu::int4_linear", "vxpu::int4_moe", "vxpu::fused_add_rmsnorm", "vxpu::fused_qk_norm_rope", "vxpu::moe_topk_softmax", "vxpu::paged_kv_write", "vxpu::paged_gqa_attention"} {
 		if got := passRes.observedBodies[op]; !reflect.DeepEqual(got, []string{"reference"}) {
 			t.Fatalf("reference run observed bodies %v for %s, want [reference]", got, op)
 		}

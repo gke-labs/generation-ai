@@ -34,7 +34,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from . import ops, plan_pb2, speculation
+from . import ops, paged_kv, plan_pb2, speculation
 from .rehydrate import repack_int4
 from .speculation import DrafterSpec, DraftRuntime, ProgramCallable, SeparateModelDrafter
 
@@ -82,6 +82,7 @@ class Qwen3MoeConfig:
     norm_topk_prob: bool = False
     rms_norm_eps: float = 1e-6
     rope_theta: float = 10000.0
+    max_position_embeddings: int = 32768
     attention_bias: bool = False
     decoder_sparse_step: int = 1
     mlp_only_layers: tuple[int, ...] = ()
@@ -171,6 +172,7 @@ def config_from_dict(raw: dict[str, Any]) -> Qwen3MoeConfig:
         norm_topk_prob=bool(raw.get("norm_topk_prob", False)),
         rms_norm_eps=float(raw.get("rms_norm_eps", 1e-6)),
         rope_theta=rope_theta,
+        max_position_embeddings=int(raw.get("max_position_embeddings") or 32768),
         attention_bias=bool(raw.get("attention_bias", False)),
         decoder_sparse_step=int(raw.get("decoder_sparse_step", 1)),
         mlp_only_layers=tuple(int(i) for i in (raw.get("mlp_only_layers") or ())),
@@ -362,12 +364,9 @@ def _make_linear(prefix: str, in_f: int, out_f: int, bias: bool, dtype: torch.dt
 
 
 class Qwen3MoeAttention(nn.Module):
-    """Grouped-query self-attention with per-head QK-norm, RoPE, and static KV cache."""
+    """Grouped-query self-attention with per-head QK-norm, RoPE, and paged KV cache."""
 
-    k_cache: torch.Tensor
-    v_cache: torch.Tensor
-
-    def __init__(self, cfg: Qwen3MoeConfig, layer_idx: int, max_cache_len: int, tensors: dict[str, Any]) -> None:
+    def __init__(self, cfg: Qwen3MoeConfig, layer_idx: int, tensors: dict[str, Any]) -> None:
         super().__init__()
         self.num_heads, self.num_kv_heads = cfg.num_attention_heads, cfg.num_key_value_heads
         self.num_kv_groups = cfg.num_attention_heads // cfg.num_key_value_heads
@@ -379,10 +378,17 @@ class Qwen3MoeAttention(nn.Module):
         self.o_proj = _make_linear(f"{p}.o_proj", q_dim, cfg.hidden_size, cfg.attention_bias, cfg.dtype, tensors, cfg.quant)
         self.q_norm = RMSNorm(cfg.head_dim, cfg.rms_norm_eps, cfg.dtype)
         self.k_norm = RMSNorm(cfg.head_dim, cfg.rms_norm_eps, cfg.dtype)
-        self.register_buffer("k_cache", torch.zeros(1, self.num_kv_heads, max_cache_len, self.head_dim, dtype=cfg.dtype), persistent=False)
-        self.register_buffer("v_cache", torch.zeros(1, self.num_kv_heads, max_cache_len, self.head_dim, dtype=cfg.dtype), persistent=False)
 
-    def forward(self, hidden_states: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, cache_position: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        cache_position: torch.Tensor,
+        k_pool: torch.Tensor,
+        v_pool: torch.Tensor,
+        block_table: torch.Tensor,
+    ) -> torch.Tensor:
         bsz, seq_len, _ = hidden_states.shape
         q = self.q_proj(hidden_states).view(bsz, seq_len, self.num_heads, self.head_dim)
         k = self.k_proj(hidden_states).view(bsz, seq_len, self.num_kv_heads, self.head_dim)
@@ -395,9 +401,11 @@ class Qwen3MoeAttention(nn.Module):
         )
         q = q.transpose(1, 2)
         k = k.transpose(1, 2)
-        self.k_cache.index_copy_(2, cache_position, k)
-        self.v_cache.index_copy_(2, cache_position, v)
-        attn_out = cast(torch.Tensor, ops.gqa_attention(q, self.k_cache, self.v_cache, cache_position, self.scaling))
+        ops.paged_kv_write(k, v, k_pool, v_pool, block_table, cache_position)
+        attn_out = cast(
+            torch.Tensor,
+            ops.paged_gqa_attention(q, k_pool, v_pool, block_table, cache_position, self.scaling),
+        )
         return cast(torch.Tensor, self.o_proj(attn_out.transpose(1, 2).contiguous().reshape(bsz, seq_len, -1)))
 
 
@@ -558,10 +566,10 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
 class Qwen3MoeDecoderLayer(nn.Module):
     """Single Qwen3-MoE transformer layer."""
 
-    def __init__(self, cfg: Qwen3MoeConfig, layer_idx: int, max_cache_len: int, tensors: dict[str, Any]) -> None:
+    def __init__(self, cfg: Qwen3MoeConfig, layer_idx: int, tensors: dict[str, Any]) -> None:
         super().__init__()
         self.input_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, cfg.dtype)
-        self.self_attn = Qwen3MoeAttention(cfg, layer_idx, max_cache_len, tensors)
+        self.self_attn = Qwen3MoeAttention(cfg, layer_idx, tensors)
         self.post_attention_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, cfg.dtype)
         sparse = layer_idx not in cfg.mlp_only_layers and cfg.num_experts > 0 and (layer_idx + 1) % cfg.decoder_sparse_step == 0
         self.mlp: nn.Module = Qwen3MoeSparseMoeBlock(cfg, layer_idx, tensors) if sparse else Qwen3MoeMLP(cfg, layer_idx, tensors)
@@ -573,6 +581,9 @@ class Qwen3MoeDecoderLayer(nn.Module):
         cos: torch.Tensor,
         sin: torch.Tensor,
         cache_position: torch.Tensor,
+        k_pool: torch.Tensor,
+        v_pool: torch.Tensor,
+        block_table: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if residual is None:
             residual = hidden_states
@@ -584,7 +595,10 @@ class Qwen3MoeDecoderLayer(nn.Module):
                     hidden_states, residual, self.input_layernorm.weight, self.input_layernorm.variance_epsilon
                 ),
             )
-        attn_out = cast(torch.Tensor, self.self_attn(normed, cos, sin, cache_position))
+        attn_out = cast(
+            torch.Tensor,
+            self.self_attn(normed, cos, sin, cache_position, k_pool, v_pool, block_table),
+        )
         normed, residual = cast(
             tuple[torch.Tensor, torch.Tensor],
             ops.fused_add_rmsnorm(
@@ -595,26 +609,42 @@ class Qwen3MoeDecoderLayer(nn.Module):
 
 
 class Qwen3MoeModel(nn.Module):
-    """Qwen3-MoE transformer backbone with shared RoPE frequencies."""
+    """Qwen3-MoE transformer backbone with shared RoPE frequencies and paged KV cache."""
 
     inv_freq: torch.Tensor
 
-    def __init__(self, cfg: Qwen3MoeConfig, max_cache_len: int, tensors: dict[str, Any]) -> None:
+    def __init__(self, cfg: Qwen3MoeConfig, tensors: dict[str, Any]) -> None:
         super().__init__()
-        self.max_cache_len = max_cache_len
+        self.max_position_embeddings = cfg.max_position_embeddings
         self.embed_tokens = nn.Embedding(cfg.vocab_size, cfg.hidden_size, dtype=cfg.dtype)
-        self.layers = nn.ModuleList([Qwen3MoeDecoderLayer(cfg, i, max_cache_len, tensors) for i in range(cfg.num_hidden_layers)])
+        self.layers = nn.ModuleList([Qwen3MoeDecoderLayer(cfg, i, tensors) for i in range(cfg.num_hidden_layers)])
         self.norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, cfg.dtype)
         self.register_buffer("inv_freq", 1.0 / (cfg.rope_theta ** (torch.arange(0, cfg.head_dim, 2, dtype=torch.float32) / cfg.head_dim)), persistent=False)
 
-    def forward(self, input_ids: torch.Tensor, cache_position: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        cache_position: torch.Tensor,
+        k_pool: torch.Tensor,
+        v_pool: torch.Tensor,
+        block_table: torch.Tensor,
+    ) -> torch.Tensor:
         hidden_states = self.embed_tokens(input_ids)
         freqs = torch.outer(cache_position.float(), self.inv_freq)
         emb = torch.cat((freqs, freqs), dim=-1)
         cos, sin = emb.cos().to(hidden_states.dtype).unsqueeze(0), emb.sin().to(hidden_states.dtype).unsqueeze(0)
         residual: torch.Tensor | None = None
-        for layer in self.layers:
-            hidden_states, residual = layer(hidden_states, residual, cos, sin, cache_position)
+        for layer_idx, layer in enumerate(self.layers):
+            hidden_states, residual = layer(
+                hidden_states,
+                residual,
+                cos,
+                sin,
+                cache_position,
+                k_pool.select(0, layer_idx),
+                v_pool.select(0, layer_idx),
+                block_table,
+            )
         if residual is None:
             return cast(torch.Tensor, self.norm(hidden_states))
         normed, _ = cast(
@@ -625,18 +655,40 @@ class Qwen3MoeModel(nn.Module):
 
 
 class Qwen3MoeForCausalLM(nn.Module):
-    """Causal language model exposing the engine's (input_ids, cache_position) interface."""
+    """Causal language model exposing the paged KV (input_ids, cache_position, k_pool, v_pool, block_table) interface."""
 
-    def __init__(self, cfg: Qwen3MoeConfig, max_cache_len: int, tensors: dict[str, Any]) -> None:
+    def __init__(self, cfg: Qwen3MoeConfig, tensors: dict[str, Any]) -> None:
         super().__init__()
         self.config = cfg
-        self.model = Qwen3MoeModel(cfg, max_cache_len, tensors)
+        self.model = Qwen3MoeModel(cfg, tensors)
         self.lm_head = _make_linear("lm_head", cfg.hidden_size, cfg.vocab_size, False, cfg.dtype, tensors, cfg.quant)
         if cfg.tie_word_embeddings and "lm_head.weight" not in tensors and isinstance(self.lm_head, nn.Linear):
             self.lm_head.weight = self.model.embed_tokens.weight
 
-    def forward(self, input_ids: torch.Tensor, cache_position: torch.Tensor) -> torch.Tensor:
-        return cast(torch.Tensor, self.lm_head(self.model(input_ids, cache_position)))
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        cache_position: torch.Tensor,
+        k_pool: torch.Tensor,
+        v_pool: torch.Tensor,
+        block_table: torch.Tensor,
+    ) -> torch.Tensor:
+        return cast(torch.Tensor, self.lm_head(self.model(input_ids, cache_position, k_pool, v_pool, block_table)))
+
+
+def paged_kv_geometry(
+    cfg: Qwen3MoeConfig,
+    page_size: int = paged_kv.DEFAULT_PAGE_SIZE,
+) -> paged_kv.PagedKVGeometry:
+    """Returns the model's paged KV geometry for export and binding.json."""
+    return paged_kv.PagedKVGeometry.from_model(
+        num_layers=cfg.num_hidden_layers,
+        num_kv_heads=cfg.num_key_value_heads,
+        head_dim=cfg.head_dim,
+        dtype=cfg.dtype,
+        max_position_embeddings=cfg.max_position_embeddings,
+        page_size=page_size,
+    )
 
 
 def set_experts_grouped(model: Qwen3MoeForCausalLM, grouped: bool) -> None:
@@ -646,11 +698,11 @@ def set_experts_grouped(model: Qwen3MoeForCausalLM, grouped: bool) -> None:
             module.grouped = grouped
 
 
-def build(manifest: dict[str, Any], max_cache_len: int) -> tuple[Qwen3MoeForCausalLM, dict[str, torch.Tensor], Qwen3MoeConfig]:
+def build(manifest: dict[str, Any]) -> tuple[Qwen3MoeForCausalLM, dict[str, torch.Tensor], Qwen3MoeConfig]:
     """Constructs a weightless meta Qwen3MoeForCausalLM and harvests its constant buffers."""
     cfg = config_from_dict(cast(dict[str, Any], manifest["config"]))
     with torch.device("meta"):
-        model = Qwen3MoeForCausalLM(cfg, max_cache_len, cast(dict[str, Any], manifest["tensors"])).eval()
+        model = Qwen3MoeForCausalLM(cfg, cast(dict[str, Any], manifest["tensors"])).eval()
     buffers: dict[str, torch.Tensor] = {
         "model.inv_freq": 1.0 / (cfg.rope_theta ** (torch.arange(0, cfg.head_dim, 2, dtype=torch.float32) / cfg.head_dim)),
     }
@@ -831,7 +883,7 @@ def _build_load_plan(
     return plan, expected_slices
 
 
-def load_checkpoint(model_dir: str, max_cache_len: int, device: str = "cpu") -> Qwen3MoeForCausalLM:
+def load_checkpoint(model_dir: str, device: str = "cpu") -> Qwen3MoeForCausalLM:
     """Loads a single- or multi-shard Qwen3-MoE checkpoint directly onto device shard by shard.
 
     Reads only safetensors headers first to allocate packed parameters directly on the target
@@ -844,15 +896,11 @@ def load_checkpoint(model_dir: str, max_cache_len: int, device: str = "cpu") -> 
     tensors = _read_shard_headers(model_dir, shards, weight_map)
 
     with torch.device("meta"):
-        model = Qwen3MoeForCausalLM(cfg, max_cache_len, tensors).eval()
+        model = Qwen3MoeForCausalLM(cfg, tensors).eval()
     model.to_empty(device=device)
     with torch.no_grad():
         inv_freq = 1.0 / (cfg.rope_theta ** (torch.arange(0, cfg.head_dim, 2, dtype=torch.float32, device=device) / cfg.head_dim))
         model.model.inv_freq.copy_(inv_freq)
-        for layer in model.model.layers:
-            attn = cast(Qwen3MoeDecoderLayer, layer).self_attn
-            attn.k_cache.zero_()
-            attn.v_cache.zero_()
         if cfg.tie_word_embeddings and "lm_head.weight" not in tensors and isinstance(model.lm_head, nn.Linear):
             model.lm_head.weight = model.model.embed_tokens.weight
 
@@ -886,27 +934,80 @@ def load_checkpoint(model_dir: str, max_cache_len: int, device: str = "cpu") -> 
 
 def export_graphs(
     model: Qwen3MoeForCausalLM,
-    max_cache_len: int,
     min_prefill_len: int,
     step_tokens: int | None = None,
+    page_size: int = paged_kv.DEFAULT_PAGE_SIZE,
 ) -> tuple[torch.export.ExportedProgram, torch.export.ExportedProgram, torch.export.ExportedProgram | None]:
-    """Exports grouped_mm prefill, 1-token decode, and optional multi-row verify programs."""
+    """Exports paged-KV prefill, 1-token decode, and optional multi-row verify programs.
+
+    Exports up to model.config.max_position_embeddings with a dynamic physical page count so
+    one exported artifact and one AOTInductor package run with any runtime KV pool size.
+    """
     import torch.fx.experimental._config as fx_config
 
-    if step_tokens is not None and (step_tokens < 1 or step_tokens > max_cache_len):
-        raise ValueError(f"step_tokens ({step_tokens}) must be in [1, {max_cache_len}]")
+    cfg = model.config
+    geom = paged_kv_geometry(cfg, page_size=page_size)
+    max_pos = geom.max_position_embeddings
+    if min_prefill_len < 1 or min_prefill_len > max_pos:
+        raise ValueError(f"min_prefill_len ({min_prefill_len}) must be in [1, {max_pos}]")
+    if step_tokens is not None and (step_tokens < 1 or step_tokens > max_pos):
+        raise ValueError(f"step_tokens ({step_tokens}) must be in [1, {max_pos}]")
+
     fx_config.backed_size_oblivious = True
-    seq = torch.export.Dim("seq", min=min_prefill_len, max=max_cache_len)
-    ex_len = min(max(min_prefill_len, 4), max_cache_len)
+    seq = torch.export.Dim("seq", min=min_prefill_len, max=max_pos)
+    num_pages = torch.export.Dim("num_pages", min=paged_kv.MIN_POOL_PAGES)
+    ex_len = min(max(min_prefill_len, 4), max_pos)
+    ex_pages = max(paged_kv.MIN_POOL_PAGES, 4)
+
     with torch.device("meta"):
+        k_pool = torch.empty(
+            (geom.num_layers, ex_pages, geom.num_kv_heads, geom.page_size, geom.head_dim),
+            dtype=geom.dtype,
+        )
+        v_pool = torch.empty(
+            (geom.num_layers, ex_pages, geom.num_kv_heads, geom.page_size, geom.head_dim),
+            dtype=geom.dtype,
+        )
+        block_table = torch.zeros((1, geom.max_blocks), dtype=torch.int32)
+
         set_experts_grouped(model, True)
         prefill = torch.export.export(
-            model, (), kwargs={"input_ids": torch.zeros(1, ex_len, dtype=torch.long), "cache_position": torch.arange(ex_len, dtype=torch.long)},
-            dynamic_shapes={"input_ids": {1: seq}, "cache_position": {0: seq}}, strict=False,
+            model,
+            (),
+            kwargs={
+                "input_ids": torch.zeros(1, ex_len, dtype=torch.long),
+                "cache_position": torch.arange(ex_len, dtype=torch.long),
+                "k_pool": k_pool,
+                "v_pool": v_pool,
+                "block_table": block_table,
+            },
+            dynamic_shapes={
+                "input_ids": {1: seq},
+                "cache_position": {0: seq},
+                "k_pool": {1: num_pages},
+                "v_pool": {1: num_pages},
+                "block_table": None,
+            },
+            strict=False,
         )
         set_experts_grouped(model, False)
         decode = torch.export.export(
-            model, (), kwargs={"input_ids": torch.zeros(1, 1, dtype=torch.long), "cache_position": torch.zeros(1, dtype=torch.long)},
+            model,
+            (),
+            kwargs={
+                "input_ids": torch.zeros(1, 1, dtype=torch.long),
+                "cache_position": torch.zeros(1, dtype=torch.long),
+                "k_pool": k_pool,
+                "v_pool": v_pool,
+                "block_table": block_table,
+            },
+            dynamic_shapes={
+                "input_ids": None,
+                "cache_position": None,
+                "k_pool": {1: num_pages},
+                "v_pool": {1: num_pages},
+                "block_table": None,
+            },
             strict=False,
         )
         verify: torch.export.ExportedProgram | None = None
@@ -917,6 +1018,16 @@ def export_graphs(
                 kwargs={
                     "input_ids": torch.zeros(1, step_tokens, dtype=torch.long),
                     "cache_position": torch.arange(step_tokens, dtype=torch.long),
+                    "k_pool": k_pool,
+                    "v_pool": v_pool,
+                    "block_table": block_table,
+                },
+                dynamic_shapes={
+                    "input_ids": None,
+                    "cache_position": None,
+                    "k_pool": {1: num_pages},
+                    "v_pool": {1: num_pages},
+                    "block_table": None,
                 },
                 strict=False,
             )
@@ -1026,9 +1137,15 @@ def binding_extras(
     model: Qwen3MoeForCausalLM,
     *,
     step_tokens: int | None = None,
+    page_size: int = paged_kv.DEFAULT_PAGE_SIZE,
 ) -> dict[str, Any]:
     """Builds model-specific metadata recorded in binding.json."""
-    extras: dict[str, Any] = {"model_type": cfg.model_type}
+    geom = paged_kv_geometry(cfg, page_size=page_size)
+    extras: dict[str, Any] = {
+        "model_type": cfg.model_type,
+        "max_position_embeddings": geom.max_position_embeddings,
+        "paged_kv": geom.to_binding(),
+    }
     if step_tokens is not None and step_tokens > 1:
         extras["step_tokens"] = step_tokens
     int4_modules = sum(isinstance(m, (Int4Linear, Int4MoeExperts)) for m in model.modules())

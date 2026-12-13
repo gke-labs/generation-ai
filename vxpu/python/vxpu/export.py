@@ -562,8 +562,7 @@ def export_artifact(repo_id: str, out_dir: str, max_cache_len: int = DEFAULT_MAX
             step_tokens=step_tokens, draft=draft)
     from . import qwen3_moe
     if qwen3_moe.handles(manifest):
-        return export_qwen3_moe(
-            out_dir, manifest, max_cache_len, step_tokens=step_tokens)
+        return export_qwen3_moe(out_dir, manifest, step_tokens=step_tokens)
     config = AutoConfig.from_pretrained(repo_id, revision=revision)
 
     quantization = fp8_config(config)
@@ -732,17 +731,18 @@ def export_deepseek_v41(repo_id: str, out_dir: str, manifest: dict[str, Any], ma
 def export_qwen3_moe(
     out_dir: str,
     manifest: dict[str, Any],
-    max_cache_len: int,
     *,
     step_tokens: int | None = None,
+    page_size: int | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Builds a weightless artifact for a Qwen3-MoE checkpoint through qwen3_moe."""
-    from . import qwen3_moe
+    """Builds a weightless paged-KV artifact for a Qwen3-MoE checkpoint."""
+    from . import paged_kv, qwen3_moe
 
-    model, buffers, cfg = qwen3_moe.build(manifest, max_cache_len)
+    eff_page_size = paged_kv.DEFAULT_PAGE_SIZE if page_size is None else page_size
+    model, buffers, cfg = qwen3_moe.build(manifest)
     view = qwen3_moe.checkpoint_view(manifest["tensors"])
     prefill, decode, verify = qwen3_moe.export_graphs(
-        model, max_cache_len, MIN_PREFILL_LEN, step_tokens=step_tokens)
+        model, MIN_PREFILL_LEN, step_tokens=step_tokens, page_size=eff_page_size)
 
     programs = [p for p in (prefill, decode, verify) if p is not None]
     aliases = constant_aliases(model, *programs)
@@ -775,9 +775,11 @@ def export_qwen3_moe(
         "aliases": aliases,
         "unused": unused,
         "constant": constant,
-        "max_cache_len": max_cache_len,
+        "max_cache_len": cfg.max_position_embeddings,
         "min_prefill_len": MIN_PREFILL_LEN,
-        **qwen3_moe.binding_extras(cfg, model, step_tokens=step_tokens),
+        **qwen3_moe.binding_extras(
+            cfg, model, step_tokens=step_tokens, page_size=eff_page_size
+        ),
     }
     with open(os.path.join(out_dir, "manifest.json"), "w") as f:
         json.dump(manifest, f, indent=1, sort_keys=True)

@@ -1078,15 +1078,23 @@ func ReadCallSites(artifactDir string) ([]*planpb.CallSite, error) {
 	return sites, nil
 }
 
-func tensorInputShape(node pt2Node, tensorValues map[string]pt2TensorValue, name string) ([]int, bool) {
+func tensorInputValue(node pt2Node, tensorValues map[string]pt2TensorValue, name string) (pt2TensorValue, bool) {
 	for _, inp := range node.Inputs {
 		if inp.Name == name && inp.Arg.AsTensor != nil {
 			if tv, ok := tensorValues[inp.Arg.AsTensor.Name]; ok {
-				return tv.staticShape()
+				return tv, true
 			}
 		}
 	}
-	return nil, false
+	return pt2TensorValue{}, false
+}
+
+func tensorInputShape(node pt2Node, tensorValues map[string]pt2TensorValue, name string) ([]int, bool) {
+	tv, ok := tensorInputValue(node, tensorValues, name)
+	if !ok {
+		return nil, false
+	}
+	return tv.staticShape()
 }
 
 func primaryActivationShape(node pt2Node, tensorValues map[string]pt2TensorValue) ([]int, bool) {
@@ -1136,6 +1144,26 @@ func populateCallSiteShapes(cs *planpb.CallSite, op string, node pt2Node, tensor
 			cs.Rows = int32(qShape[0] * qShape[2])
 			if kShape, ok := tensorInputShape(node, tensorValues, "k_cache"); ok && len(kShape) == 4 {
 				cs.Shapes = fmt.Sprintf("%dx%d hq=%d hkv=%d d=%d kv=%d", qShape[0], qShape[2], qShape[1], kShape[1], qShape[3], kShape[2])
+			}
+		}
+		return
+	case "vxpu::paged_kv_write":
+		if kShape, ok := tensorInputShape(node, tensorValues, "k"); ok && len(kShape) == 4 {
+			cs.Rows = int32(kShape[0] * kShape[2])
+			if pool, ok := tensorInputValue(node, tensorValues, "k_pool"); ok && len(pool.Sizes) == 4 && pool.Sizes[2].AsInt != nil {
+				cs.Shapes = fmt.Sprintf("%dx%d hkv=%d d=%d ps=%d", kShape[0], kShape[2], kShape[1], kShape[3], *pool.Sizes[2].AsInt)
+			}
+		}
+		return
+	case "vxpu::paged_gqa_attention":
+		if qShape, ok := tensorInputShape(node, tensorValues, "q"); ok && len(qShape) == 4 {
+			cs.Rows = int32(qShape[0] * qShape[2])
+			pool, okPool := tensorInputValue(node, tensorValues, "k_pool")
+			btShape, okBT := tensorInputShape(node, tensorValues, "block_table")
+			if okPool && len(pool.Sizes) == 4 && pool.Sizes[1].AsInt != nil && pool.Sizes[2].AsInt != nil && okBT && len(btShape) == 2 {
+				hkv := *pool.Sizes[1].AsInt
+				pageSize := *pool.Sizes[2].AsInt
+				cs.Shapes = fmt.Sprintf("%dx%d hq=%d hkv=%d d=%d ps=%d max_kv=%d", qShape[0], qShape[2], qShape[1], hkv, qShape[3], pageSize, btShape[1]*pageSize)
 			}
 		}
 		return

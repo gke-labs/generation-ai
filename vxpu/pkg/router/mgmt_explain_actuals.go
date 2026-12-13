@@ -659,7 +659,7 @@ func customFamilyForOp(op *pb.ExplainNode) kernelFamily {
 		return kfFusedAddRMSNorm
 	case "vxpu::fused_qk_norm_rope":
 		return kfFusedQKNormRope
-	case "vxpu::gqa_attention":
+	case "vxpu::gqa_attention", "vxpu::paged_gqa_attention", "vxpu::paged_kv_write":
 		return kfGQAAttention
 	case "vxpu::moe_topk_softmax":
 		return kfMoETopKSoftmax
@@ -704,7 +704,8 @@ func classifyKernelSymbol(name string) kernelFamily {
 		return kfFusedAddRMSNorm
 	case strings.Contains(lower, "fused_qk_norm_rope"):
 		return kfFusedQKNormRope
-	case strings.Contains(lower, "gqa_decode_") || strings.Contains(lower, "gqa_attention"):
+	case strings.Contains(lower, "gqa_decode_") || strings.Contains(lower, "gqa_attention") ||
+		strings.Contains(lower, "paged_gqa_") || strings.Contains(lower, "paged_kv_write"):
 		return kfGQAAttention
 	case strings.Contains(lower, "moe_topk_softmax"):
 		return kfMoETopKSoftmax

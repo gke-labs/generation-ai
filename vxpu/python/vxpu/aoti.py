@@ -52,7 +52,7 @@ segments read them within the step, and the step's result is cloned
 """
 
 import collections
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import hashlib
 import multiprocessing as mp
 import os
@@ -470,6 +470,10 @@ def build_segment_package(
     This is the shared build procedure used by both the compilation task
     and in-engine compilation during model load.
     """
+    if dynamic_shapes is not None:
+        import torch.fx.experimental._config as fx_config
+
+        fx_config.backed_size_oblivious = True
     ep = torch.export.export(sub, tuple(args), dynamic_shapes=dynamic_shapes, strict=False)
     compile_package(ep, pt2_path)
 
@@ -504,13 +508,13 @@ class Packages:
               + (f" in {self.build_s:.0f} s" if self.built else "")
               + f", {self.extracted} extracted ({self.extracted_bytes / 1e9:.1f} GB)", flush=True)
 
-    def build_all(self, tasks: list[tuple[str, Any, tuple[Any, ...]]], allow_failures: bool = False) -> None:
+    def build_all(self, tasks: Sequence[tuple[Any, ...]], allow_failures: bool = False) -> None:
         """Build any packages needed by tasks that are not yet cached, in parallel."""
         import torch._inductor.config as inductor_config
         with inductor_config.patch(deterministic=True):
             self._build_all(tasks, allow_failures=allow_failures)
 
-    def _build_all(self, tasks: list[tuple[str, Any, tuple[Any, ...]]], allow_failures: bool = False) -> None:
+    def _build_all(self, tasks: Sequence[tuple[Any, ...]], allow_failures: bool = False) -> None:
         # Group tasks by cache key so segments that share a package are built once.
         unique_tasks: dict[str, tuple[str, Any, tuple[Any, ...], str, Any]] = {}
         key_to_names: dict[str, list[str]] = collections.defaultdict(list)
@@ -568,6 +572,10 @@ class Packages:
                     ep_file = f"{stem}.ep.{time.time_ns()}.{os.getpid()}.tmp.pt2"
                     ep_files.append(ep_file)
                     try:
+                        if dynamic_shapes is not None:
+                            import torch.fx.experimental._config as fx_config
+
+                            fx_config.backed_size_oblivious = True
                         ep = torch.export.export(sub, tuple(args), dynamic_shapes=dynamic_shapes, strict=False)
                         torch.export.save(ep, ep_file)
                     except Exception as e:
@@ -709,10 +717,39 @@ class ArgSpec(NamedTuple):
     """The shape, stride, dtype and device expected of a tensor argument,
     so GraphedSegment can verify runtime calls without keeping example
     tensors resident."""
-    shape: tuple[int, ...]
-    stride: tuple[int, ...]
+    shape: tuple[int | None, ...]
+    stride: tuple[int | None, ...]
     dtype: torch.dtype
     device: torch.device
+
+
+def _matches_spec(actual: tuple[int, ...], expected: tuple[int | None, ...]) -> bool:
+    return len(actual) == len(expected) and all(
+        want is None or got == want for got, want in zip(actual, expected)
+    )
+
+
+def _arg_specs_for_segment(
+    sub: torch.fx.GraphModule,
+    example_args: tuple[Any, ...],
+) -> tuple[Any, ...]:
+    """Builds ArgSpec metadata preserving symbolic dimensions as wildcard None entries."""
+    orig = getattr(sub, "_orig_mod", sub)
+    placeholders = [n for n in orig.graph.nodes if n.op == "placeholder"]
+    specs: list[Any] = []
+    for idx, arg in enumerate(example_args):
+        if not isinstance(arg, torch.Tensor):
+            specs.append(arg)
+            continue
+        val = placeholders[idx].meta.get("val") if idx < len(placeholders) else None
+        if isinstance(val, torch.Tensor) and len(val.shape) == arg.ndim:
+            shape = tuple(None if isinstance(s, torch.SymInt) else int(s) for s in val.shape)
+            stride = tuple(None if isinstance(st, torch.SymInt) else int(st) for st in val.stride())
+        else:
+            shape = tuple(int(s) for s in arg.shape)
+            stride = tuple(int(st) for st in arg.stride())
+        specs.append(ArgSpec(shape, stride, arg.dtype, arg.device))
+    return tuple(specs)
 
 
 class Segment(torch.nn.Module):
@@ -734,14 +771,7 @@ class Segment(torch.nn.Module):
         self.name, self.sub, self.static = name, sub, static
         self.runner = runner
         self.expected_specs: tuple[Any, ...] | None = (
-            tuple(
-                ArgSpec(tuple(a.shape), a.stride(), a.dtype, a.device)
-                if isinstance(a, torch.Tensor)
-                else a
-                for a in example_args
-            )
-            if example_args is not None
-            else None
+            _arg_specs_for_segment(sub, example_args) if example_args is not None else None
         )
         self._warmed = False
 
@@ -764,11 +794,11 @@ class Segment(torch.nn.Module):
                     raise RuntimeError(
                         f"segment {self.name}: argument {i} expected tensor but got {type(actual).__name__}"
                     )
-                if actual.shape != spec.shape:
+                if not _matches_spec(tuple(actual.shape), spec.shape):
                     raise RuntimeError(
                         f"segment {self.name}: argument {i} shape {tuple(actual.shape)} does not match expected {spec.shape}"
                     )
-                if actual.stride() != spec.stride:
+                if not _matches_spec(tuple(actual.stride()), spec.stride):
                     raise RuntimeError(
                         f"segment {self.name}: argument {i} stride {actual.stride()} does not match expected {spec.stride}"
                     )
@@ -809,6 +839,7 @@ class GraphedSegment(Segment):
         super().__init__(name, sub, static, runner, example_args=example_args)
         self.pool = pool
         self.graph = None
+        self.capture_count = 0
 
     def forward(self, *args):
         if not self._warmed:
@@ -819,8 +850,14 @@ class GraphedSegment(Segment):
         if self.graph is None:
             return self._capture(args)
         for i, a in enumerate(args):
-            if not self.static[i] and isinstance(a, torch.Tensor):
-                self.inputs[i].copy_(a)
+            if isinstance(a, torch.Tensor):
+                if self.static[i]:
+                    if a.data_ptr() != self.inputs[i].data_ptr() or a.shape != self.inputs[i].shape:
+                        raise RuntimeError(
+                            f"segment {self.name}: static argument {i} moved or resized after CUDA graph capture"
+                        )
+                else:
+                    self.inputs[i].copy_(a)
         self.graph.replay()
         return self.outputs
 
@@ -834,8 +871,24 @@ class GraphedSegment(Segment):
         # kept only once captured: a capture that fails (out of memory, say)
         # leaves the segment as it was, and the next call tries again
         self.inputs, self.outputs, self.graph = inputs, outputs, graph
+        self.capture_count += 1
         graph.replay()  # capturing executed nothing: this is the call's one execution
         return outputs
+
+
+def _concrete_dim(dim: Any) -> int:
+    if isinstance(dim, torch.SymInt):
+        if dim.node.has_hint():
+            return max(2, int(dim.node.hint))
+        return 4
+    return int(dim)
+
+
+def _segment_call_node(split: torch.fx.GraphModule, name: str) -> torch.fx.Node:
+    for node in split.graph.nodes:
+        if node.op == "call_module" and node.target == name:
+            return node
+    raise KeyError(f"segment {name!r} not found in split graph")
 
 
 def example_args(
@@ -847,13 +900,7 @@ def example_args(
     """Example arguments for compiling segment `name`: the real tensors
     for attributes of the split graph (the engine's weights and resident state),
     and zero-filled tensors matching the shapes and dtypes of activations."""
-    call_node: torch.fx.Node | None = None
-    for node in split.graph.nodes:
-        if node.op == "call_module" and node.target == name:
-            call_node = node
-            break
-    if call_node is None:
-        raise KeyError(f"segment {name!r} not found in split graph")
+    call_node = _segment_call_node(split, name)
     if call_node.kwargs:
         raise ValueError(
             f"segment {name!r}: keyword arguments on call node are not supported: {list(call_node.kwargs.keys())}"
@@ -884,18 +931,84 @@ def example_args(
                     f"segment {name!r}: placeholder {p.name!r} has no recorded value in graph metadata"
                 )
             if isinstance(val, torch.Tensor):
-                shape = tuple(int(s) for s in val.shape)
+                shape = tuple(_concrete_dim(s) for s in val.shape)
                 args.append(torch.zeros(shape, dtype=val.dtype, device=device))
             else:
                 args.append(val)
     return tuple(args)
 
 
+def dynamic_shapes_for_segment(
+    split: torch.fx.GraphModule,
+    name: str,
+    sub: torch.fx.GraphModule,
+) -> tuple[Any, ...] | None:
+    """Returns torch.export dynamic_shapes for segment `name`, or None if all inputs are static."""
+    if not hasattr(split, "graph"):
+        return None
+    call_node = _segment_call_node(split, name)
+    orig = getattr(sub, "_orig_mod", sub)
+    placeholders = [n for n in orig.graph.nodes if n.op == "placeholder"]
+    sym_dims: dict[str, Any] = {}
+    specs: list[Any] = []
+    has_dynamic = False
+    for p, a in zip(placeholders, call_node.args):
+        if not isinstance(a, torch.fx.Node) or a.op == "get_attr":
+            specs.append(None)
+            continue
+        val = p.meta.get("val")
+        if val is None:
+            val = a.meta.get("val")
+        if not isinstance(val, torch.Tensor):
+            specs.append(None)
+            continue
+        dim_map: dict[int, Any] = {}
+        for dim_idx, s in enumerate(val.shape):
+            if isinstance(s, torch.SymInt):
+                key = str(s)
+                if key not in sym_dims:
+                    sym_dims[key] = torch.export.Dim(f"sym_{len(sym_dims)}", min=2)
+                dim_map[dim_idx] = sym_dims[key]
+                has_dynamic = True
+        specs.append(dim_map if dim_map else None)
+    return tuple(specs) if has_dynamic else None
+
+
+def _mutated_pool_placeholder_indices(sub: torch.fx.GraphModule) -> set[int]:
+    """Returns placeholder indices of sub mutated in place by paged KV write ops."""
+    orig = getattr(sub, "_orig_mod", sub)
+    placeholders = [n for n in orig.graph.nodes if n.op == "placeholder"]
+    ph_index = {n: i for i, n in enumerate(placeholders)}
+    mutated: set[int] = set()
+    for node in orig.graph.nodes:
+        if node.op != "call_function":
+            continue
+        if str(node.target) not in (
+            "vxpu.paged_kv_write.default",
+            "vxpu_triton.paged_kv_write.default",
+        ):
+            continue
+        for pool_arg in node.args[2:4]:
+            cur: Any = pool_arg
+            while (
+                isinstance(cur, torch.fx.Node)
+                and cur.op == "call_function"
+                and str(cur.target).startswith("aten.select")
+            ):
+                cur = cur.args[0]
+            if isinstance(cur, torch.fx.Node) and cur in ph_index:
+                mutated.add(ph_index[cur])
+    return mutated
+
+
 def static_arguments(split, name):
     """For the call of submodule `name` in the split graph: which arguments
-    are attributes of the graph (the engine's weights and resident state,
-    the same tensors every call)."""
-    for node in split.graph.nodes:
-        if node.op == "call_module" and node.target == name:
-            return [isinstance(a, torch.fx.Node) and a.op == "get_attr" for a in node.args]
-    raise KeyError(name)
+    are attributes of the graph or in-place mutated KV pools at fixed
+    addresses (captured directly without cloning or copying each step)."""
+    call_node = _segment_call_node(split, name)
+    sub = getattr(split, name, None)
+    mutated = _mutated_pool_placeholder_indices(sub) if sub is not None else set()
+    return [
+        (isinstance(a, torch.fx.Node) and a.op == "get_attr") or idx in mutated
+        for idx, a in enumerate(call_node.args)
+    ]

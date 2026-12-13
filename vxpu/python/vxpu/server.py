@@ -37,7 +37,7 @@ from concurrent import futures
 import grpc
 import torch
 
-from . import mtls, physplan, plan_pb2, segments, speculation, vxpu_pb2, vxpu_pb2_grpc
+from . import mtls, paged_kv, physplan, plan_pb2, segments, speculation, vxpu_pb2, vxpu_pb2_grpc
 from .engine import Engine, SamplingParams
 from .plan import ConfigError, Plan, probe_hardware
 
@@ -614,6 +614,8 @@ class ExecutorServicer(vxpu_pb2_grpc.ExecutorServicer):
                     gen_resp = vxpu_pb2.GenerateResponse(
                         token_ids=chunk["token_ids"])
                     yield vxpu_pb2.ExecuteResponse(response=gen_resp)
+        except paged_kv.KVPoolExhaustedError as e:
+            context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, str(e))
         except ValueError as e:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
         except Exception as e:  # noqa: BLE001

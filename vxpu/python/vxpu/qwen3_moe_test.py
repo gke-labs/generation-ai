@@ -19,13 +19,14 @@ import json
 import os
 import tempfile
 import unittest
+import unittest.mock
 from typing import Any, cast
 
 import safetensors.torch
 import torch
 import transformers
 
-from . import aoti, engine as engine_mod, lower, ops, plan as plan_mod, qwen3_moe, segments, speculation, testutil
+from . import aoti, compile_package, engine as engine_mod, lower, ops, paged_kv, plan as plan_mod, plan_pb2, qwen3_moe, segments, speculation, testutil
 from .engine import Engine, SamplingParams
 from .export import export_artifact
 from .fixtures import tiny_qwen3_moe
@@ -52,7 +53,7 @@ _DTYPE_NAMES: dict[torch.dtype, str] = {
 }
 
 
-def _load_eager(model_dir: str, max_cache_len: int, device: str = "cpu") -> qwen3_moe.Qwen3MoeForCausalLM:
+def _load_eager(model_dir: str, device: str = "cpu") -> qwen3_moe.Qwen3MoeForCausalLM:
     """Loads a local Qwen3-MoE safetensors directory into an eager Qwen3MoeForCausalLM."""
     with open(os.path.join(model_dir, "config.json")) as f:
         cfg = qwen3_moe.config_from_dict(cast(dict[str, Any], json.load(f)))
@@ -63,7 +64,7 @@ def _load_eager(model_dir: str, max_cache_len: int, device: str = "cpu") -> qwen
             state.update(cast(dict[str, torch.Tensor], load_file_fn(os.path.join(model_dir, fname))))
     tensors = {n: {"shape": list(t.shape), "dtype": _DTYPE_NAMES.get(t.dtype, str(t.dtype))} for n, t in state.items()}
     _, merged = qwen3_moe.checkpoint_view(tensors)
-    model = qwen3_moe.Qwen3MoeForCausalLM(cfg, max_cache_len, tensors).eval()
+    model = qwen3_moe.Qwen3MoeForCausalLM(cfg, tensors).eval()
     assembled = dict(state)
     for target, spec in merged.items():
         assembled[target] = torch.stack(
@@ -97,14 +98,21 @@ def _engine_greedy(
 def _eager_greedy(
     model: qwen3_moe.Qwen3MoeForCausalLM, prompt: list[int], max_new_tokens: int, device: str
 ) -> tuple[list[int], list[torch.Tensor]]:
-    """Runs greedy prefill + decode on an eager Qwen3MoeForCausalLM."""
+    """Runs greedy prefill + decode on an eager paged-KV Qwen3MoeForCausalLM."""
+    geom = qwen3_moe.paged_kv_geometry(model.config)
+    total_needed = len(prompt) + max_new_tokens
+    num_pages = max(paged_kv.MIN_POOL_PAGES, (total_needed + geom.page_size - 1) // geom.page_size)
+    pool = paged_kv.PagedKVPool(geom, num_pages, device)
+    session = pool.new_session()
+    pool.ensure_tokens(session, total_needed)
+
     tokens: list[int] = []
     logits_list: list[torch.Tensor] = []
     with torch.no_grad():
         qwen3_moe.set_experts_grouped(model, True)
         ids = torch.tensor([prompt], dtype=torch.long, device=device)
         pos = torch.arange(len(prompt), dtype=torch.long, device=device)
-        logits = model(ids, pos)
+        logits = model(ids, pos, pool.k_pool, pool.v_pool, session.block_table)
         step_logits = logits[0, -1]
         logits_list.append(step_logits.detach().cpu().float().clone())
         next_id = int(step_logits.argmax(-1).item())
@@ -117,6 +125,9 @@ def _eager_greedy(
             logits = model(
                 torch.tensor([[next_id]], dtype=torch.long, device=device),
                 torch.tensor([cur_pos], dtype=torch.long, device=device),
+                pool.k_pool,
+                pool.v_pool,
+                session.block_table,
             )
             cur_pos += 1
             step_logits = logits[0, -1]
@@ -180,15 +191,29 @@ class Qwen3MoeAdapterTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             model_dir = tiny_qwen3_moe.write(os.path.join(tmp, "model"), dtype=torch.bfloat16, seed=21)
             art_dir = os.path.join(tmp, "artifact")
-            _, binding = export_artifact(model_dir, art_dir, max_cache_len=64)
+            manifest, binding = export_artifact(model_dir, art_dir, max_cache_len=64)
+            max_pos = int(manifest["config"]["max_position_embeddings"])
 
             self.assertGreater(len(binding["bound"]), 0)
             self.assertGreater(len(binding["stacked"]), 0)
-            self.assertGreater(len(binding["state"]), 0)
+            self.assertEqual(binding["state"], [])
+            self.assertEqual(binding["max_position_embeddings"], max_pos)
+            self.assertEqual(binding["max_cache_len"], max_pos)
+            self.assertEqual(
+                binding["paged_kv"],
+                {
+                    "page_size": paged_kv.DEFAULT_PAGE_SIZE,
+                    "num_layers": tiny_qwen3_moe.NUM_LAYERS,
+                    "num_kv_heads": tiny_qwen3_moe.NUM_KEY_VALUE_HEADS,
+                    "head_dim": tiny_qwen3_moe.HEAD_DIM,
+                    "dtype": "BF16",
+                    "max_blocks": (max_pos + paged_kv.DEFAULT_PAGE_SIZE - 1) // paged_kv.DEFAULT_PAGE_SIZE,
+                },
+            )
             self.assertNotIn("quantization", binding)
             _assert_prefill_uses_grouped_mm_without_expert_gather(self, art_dir, tiny_qwen3_moe.NUM_LAYERS)
 
-            eager = _load_eager(model_dir, max_cache_len=64, device="cpu")
+            eager = _load_eager(model_dir, device="cpu")
             eager_tokens, eager_logits = _eager_greedy(eager, prompt, max_new, "cpu")
 
             engine = Engine(art_dir, device="cpu")
@@ -207,6 +232,102 @@ class Qwen3MoeAdapterTest(unittest.TestCase):
             fresh_sid = engine.new_session()
             fresh_tokens, _ = _engine_greedy(engine, fresh_sid, turn2_prompt, 4)
             self.assertEqual(turn2_tokens, fresh_tokens)
+
+    def test_paged_kv_multipage_lifecycle_and_pool_exhaustion_cpu(self) -> None:
+        """Verifies multi-page prefill/decode, page reuse on reset/close, and pool exhaustion."""
+        with tempfile.TemporaryDirectory() as tmp:
+            model_dir = tiny_qwen3_moe.write(os.path.join(tmp, "model"), dtype=torch.bfloat16, seed=29)
+            art_dir = os.path.join(tmp, "artifact")
+            _, binding = export_artifact(model_dir, art_dir)
+
+            geom = paged_kv.PagedKVGeometry.from_binding(binding)
+            expected_page_bytes = (
+                2
+                * tiny_qwen3_moe.NUM_LAYERS
+                * tiny_qwen3_moe.NUM_KEY_VALUE_HEADS
+                * paged_kv.DEFAULT_PAGE_SIZE
+                * tiny_qwen3_moe.HEAD_DIM
+                * 2
+            )
+            self.assertEqual(geom.bytes_per_page(), expected_page_bytes)
+
+            eager = _load_eager(model_dir, device="cpu")
+            # Prompt spans 2 pages (22 > 16) and decode crosses into pages 3 and 4 (22 + 28 = 50 tokens).
+            prompt = [(i * 13 + 5) % 256 for i in range(22)]
+            eager_tokens, eager_logits = _eager_greedy(eager, prompt, 28, "cpu")
+
+            # Same artifact runs cleanly with an explicit 4-page pool.
+            engine = Engine(art_dir, device="cpu", kv_pool_pages=4)
+            pool = engine.kv_pool
+            assert pool is not None
+            self.assertEqual(pool.num_pages, 4)
+            self.assertEqual(pool.free_pages, 4)
+
+            sid = engine.new_session()
+            self.assertEqual(pool.free_pages, 4)
+            eng_tokens, eng_logits = _engine_greedy(engine, sid, prompt, 28)
+            self.assertEqual(eng_tokens, eager_tokens)
+            for got, want in zip(eng_logits, eager_logits):
+                torch.testing.assert_close(got, want, rtol=0.0, atol=0.0)
+            self.assertEqual(pool.allocated_pages, 4)
+            self.assertEqual(pool.free_pages, 0)
+
+            # Second session fails cleanly when pool is exhausted by prompt prefill.
+            sid2 = engine.new_session()
+            gen_fn: Any = getattr(engine, "generate")
+            with self.assertRaises(paged_kv.KVPoolExhaustedError):
+                _ = list(gen_fn(sid2, [1, 2, 3, 4], 4, SamplingParams(do_sample=False)))
+            # Existing session remains intact after failed prefill on another session.
+            self.assertEqual(pool.allocated_pages, 4)
+
+            # Reset returns pages so another session can reuse them immediately.
+            engine.reset_session(sid)
+            self.assertEqual(pool.free_pages, 4)
+            sid2_tokens, _ = _engine_greedy(engine, sid2, prompt[:10], 10)
+            self.assertEqual(len(sid2_tokens), 10)
+            self.assertEqual(pool.allocated_pages, 2)
+
+            # Close releases pages back to the pool.
+            engine.close_session(sid2)
+            self.assertEqual(pool.free_pages, 4)
+            sessions: dict[str, Any] = cast(dict[str, Any], getattr(engine, "sessions"))
+            self.assertNotIn(sid2, sessions)
+
+            # Mid-generation pool exhaustion returns a clean capacity finish_reason.
+            tight = Engine(art_dir, device="cpu", kv_pool_pages=2)
+            t_sid = tight.new_session()
+            tight_gen: Any = getattr(tight, "generate")
+            chunks = cast(
+                list[dict[str, Any]],
+                list(tight_gen(t_sid, prompt, 20, SamplingParams(do_sample=False), ignore_eos=True)),
+            )
+            done = chunks[-1]
+            self.assertTrue(done["done"])
+            self.assertEqual(done["finish_reason"], "capacity")
+            self.assertEqual(done["generated"], 32 - len(prompt))
+
+            # Two sessions competing for a 3-page pool: second hits mid-decode exhaustion cleanly.
+            shared_eng = Engine(art_dir, device="cpu", kv_pool_pages=3)
+            s_a = shared_eng.new_session()
+            _ = _engine_greedy(shared_eng, s_a, prompt, 4)  # Holds 2 of 3 pages (26 tokens).
+            s_b = shared_eng.new_session()
+            shared_gen: Any = getattr(shared_eng, "generate")
+            b_chunks = cast(
+                list[dict[str, Any]],
+                list(
+                    shared_gen(
+                        s_b,
+                        [3, 5, 7, 9, 11, 13, 15, 17, 19, 21],
+                        20,
+                        SamplingParams(do_sample=False),
+                        ignore_eos=True,
+                    )
+                ),
+            )
+            b_done = b_chunks[-1]
+            self.assertTrue(b_done["done"])
+            self.assertEqual(b_done["finish_reason"], "capacity")
+            self.assertLess(b_done["generated"], 20)
 
     def test_repack_int4_matches_unpack_int4(self) -> None:
         """Verifies load-time repack_int4 converts AWQ and GPTQ v1 into canonical GPTQ v2 bit-identically."""
@@ -311,7 +432,7 @@ class Qwen3MoeAdapterTest(unittest.TestCase):
             export_artifact(model_dir, art_dir, max_cache_len=64)
             _assert_prefill_uses_grouped_mm_without_expert_gather(self, art_dir, tiny_qwen3_moe.NUM_LAYERS - 1)
 
-            eager = _load_eager(model_dir, max_cache_len=64, device="cpu")
+            eager = _load_eager(model_dir, device="cpu")
             eager_tokens, _ = _eager_greedy(eager, prompt, 5, "cpu")
             engine = Engine(art_dir, device="cpu")
             eng_tokens, _ = _engine_greedy(engine, engine.new_session(), prompt, 5)
@@ -337,12 +458,14 @@ class Qwen3MoeAdapterTest(unittest.TestCase):
                 sites = lower.call_sites(prog.module())
                 swiglu_sites = [rec for _, rec, _, _ in sites if rec.op == "vxpu::int4_moe_swiglu"]
                 moe_sites = [rec for _, rec, _, _ in sites if rec.op == "vxpu::int4_moe"]
-                gqa_sites = [rec for _, rec, _, _ in sites if rec.op == "vxpu::gqa_attention"]
+                write_sites = [rec for _, rec, _, _ in sites if rec.op == "vxpu::paged_kv_write"]
+                gqa_sites = [rec for _, rec, _, _ in sites if rec.op == "vxpu::paged_gqa_attention"]
                 self.assertEqual(len(swiglu_sites), 1, f"{graph_name}: expected 1 int4_moe_swiglu site")
                 self.assertEqual(len(moe_sites), tiny_qwen3_moe.NUM_LAYERS - 1, f"{graph_name}: expected remaining layers to use int4_moe")
-                self.assertEqual(len(gqa_sites), tiny_qwen3_moe.NUM_LAYERS, f"{graph_name}: expected every layer to use gqa_attention")
+                self.assertEqual(len(write_sites), tiny_qwen3_moe.NUM_LAYERS, f"{graph_name}: expected every layer to use paged_kv_write")
+                self.assertEqual(len(gqa_sites), tiny_qwen3_moe.NUM_LAYERS, f"{graph_name}: expected every layer to use paged_gqa_attention")
 
-            eager = _load_eager(model_dir, max_cache_len=64, device="cpu")
+            eager = _load_eager(model_dir, device="cpu")
             eager_tokens, eager_logits = _eager_greedy(eager, prompt, 5, "cpu")
             engine = Engine(art_dir, device="cpu")
             eng_tokens, eng_logits = _engine_greedy(engine, engine.new_session(), prompt, 5)
@@ -384,14 +507,15 @@ class Qwen3MoeAdapterTest(unittest.TestCase):
                     for want_op in (
                         "vxpu::int4_linear",
                         "vxpu::int4_moe_swiglu",
-                        "vxpu::gqa_attention",
+                        "vxpu::paged_kv_write",
+                        "vxpu::paged_gqa_attention",
                         "vxpu::fused_qk_norm_rope",
                         "vxpu::fused_add_rmsnorm",
                     ):
                         self.assertIn(want_op, ops_seen, f"{label}/{graph_name}: missing {want_op}")
                     self.assertNotIn("vxpu::int4_moe", ops_seen)
 
-                eager = _load_eager(model_dir, max_cache_len=64, device="cpu")
+                eager = _load_eager(model_dir, device="cpu")
                 eager_tokens, eager_logits = _eager_greedy(eager, prompt, 5, "cpu")
                 engine = Engine(art_dir, device="cpu")
                 eng_tokens, eng_logits = _engine_greedy(engine, engine.new_session(), prompt, 5)
@@ -503,9 +627,10 @@ def _compile_graphed_program(
         raise AssertionError(f"expected single dense segment for {program_name}, got host ops {host}")
     sub = cast(torch.fx.GraphModule, getattr(split, "submod_0"))
     example = cast(tuple[Any, ...], aoti_mod.example_args(split, "submod_0", sub, "cuda"))
+    dyn = aoti_mod.dynamic_shapes_for_segment(split, "submod_0", sub)
     key = program_name.replace(".", "_")
     pt2_path = os.path.join(cache_dir, f"{key}.pt2")
-    aoti_mod.build_segment_package(sub, example, pt2_path)
+    aoti_mod.build_segment_package(sub, example, pt2_path, dynamic_shapes=dyn)
     runner = aoti_mod.open_package(cache_dir, key)
     static = cast(list[bool], aoti_mod.static_arguments(split, "submod_0"))
     pool = torch.cuda.graph_pool_handle()
@@ -616,7 +741,7 @@ class Qwen3MoeVerifyParityGPUTest(unittest.TestCase):
         self.assertTrue(torch.equal(y4_32, y1_32), "int4_linear float32 M=4 vs M=1 mismatch")
 
     def test_compiled_verify_matches_decode_and_kv_cache(self) -> None:
-        """Compiled CUDA-graphed verify.pt2 (M=4) matches decode.pt2 (M=1) across mixed rejections."""
+        """Compiled CUDA-graphed paged-KV verify.pt2 (M=4) matches decode.pt2 (M=1) across mixed rejections."""
         ops_mod: Any = ops
         plan_cfg = plan_mod.Plan("cuda", {"triton": True})
         ext: Any = ops_mod.External()
@@ -628,22 +753,29 @@ class Qwen3MoeVerifyParityGPUTest(unittest.TestCase):
                 art_dir = os.path.join(td, "artifact")
                 cache_dir = os.path.join(td, "aoti")
                 os.makedirs(cache_dir, exist_ok=True)
-                export_artifact(model_dir, art_dir, max_cache_len=128, step_tokens=4)
+                _, binding = export_artifact(model_dir, art_dir, step_tokens=4)
+                geom = paged_kv.PagedKVGeometry.from_binding(binding)
 
                 with torch.no_grad(), ops_mod.bound(ext):
-                    dec_gm, dec_run = _compile_graphed_program(art_dir, "decode.pt2", cache_dir, plan_cfg)
-                    ver_gm, ver_run = _compile_graphed_program(art_dir, "verify.pt2", cache_dir, plan_cfg)
+                    _, dec_run = _compile_graphed_program(art_dir, "decode.pt2", cache_dir, plan_cfg)
+                    _, ver_run = _compile_graphed_program(art_dir, "verify.pt2", cache_dir, plan_cfg)
 
-                    dec_bufs = dict(dec_gm.named_buffers())
-                    ver_bufs = dict(ver_gm.named_buffers())
-                    kv_names = [n for n in dec_bufs if "k_cache" in n or "v_cache" in n]
-                    self.assertGreater(len(kv_names), 0)
-                    for name in kv_names:
-                        dec_bufs[name].zero_()
-                        ver_bufs[name].zero_()
+                    # Use runtime num_pages=10 (distinct from export example num_pages=4).
+                    dec_pool = paged_kv.PagedKVPool(geom, num_pages=10, device="cuda")
+                    ver_pool = paged_kv.PagedKVPool(geom, num_pages=10, device="cuda")
+                    dec_sess = dec_pool.new_session()
+                    ver_sess = ver_pool.new_session()
+                    dec_pool.ensure_tokens(dec_sess, 4)
+                    ver_pool.ensure_tokens(ver_sess, 4)
 
-                    def _run_logits(mod: torch.nn.Module, ids: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
-                        out: Any = mod(ids, positions)
+                    def _run_logits(
+                        mod: torch.nn.Module,
+                        ids: torch.Tensor,
+                        positions: torch.Tensor,
+                        pool: paged_kv.PagedKVPool,
+                        sess: paged_kv.SessionPages,
+                    ) -> torch.Tensor:
+                        out: Any = mod(ids, positions, pool.k_pool, pool.v_pool, sess.block_table)
                         if isinstance(out, tuple):
                             return cast(torch.Tensor, cast(tuple[Any, ...], out)[0]).clone()
                         return cast(torch.Tensor, out).clone()
@@ -655,20 +787,24 @@ class Qwen3MoeVerifyParityGPUTest(unittest.TestCase):
                             dec_run,
                             torch.tensor([[tok]], dtype=torch.int64, device="cuda"),
                             torch.tensor([pos], dtype=torch.int64, device="cuda"),
+                            dec_pool,
+                            dec_sess,
                         )
                         pos += 1
-                    for name in kv_names:
-                        ver_bufs[name].copy_(dec_bufs[name])
+                    ver_pool.k_pool.copy_(dec_pool.k_pool)
+                    ver_pool.v_pool.copy_(dec_pool.v_pool)
 
                     # Exercise warmup, CUDA graph capture, and replays with mixed accept/reject counts
-                    # crossing the BLOCK_N=32 attention boundary.
+                    # growing across multiple 16-token pages without re-capturing CUDA graphs.
                     gen = torch.Generator(device="cpu").manual_seed(99)
                     cur_tok = 55
                     for n_acc in (2, 0, 3, 1, 2, 0, 1, 3, 3, 0, 2, 1, 2, 3, 1):
                         drafts = [int(torch.randint(0, 256, (1,), generator=gen).item()) for _ in range(3)]
+                        ver_pool.ensure_tokens(ver_sess, pos + 4)
+                        dec_pool.ensure_tokens(dec_sess, pos + n_acc + 1)
                         ver_ids = torch.tensor([[cur_tok] + drafts], dtype=torch.int64, device="cuda")
                         ver_pos = torch.arange(pos, pos + 4, dtype=torch.int64, device="cuda")
-                        y_ver = _run_logits(ver_run, ver_ids, ver_pos)
+                        y_ver = _run_logits(ver_run, ver_ids, ver_pos, ver_pool, ver_sess)
 
                         dec_steps: list[torch.Tensor] = []
                         for i in range(n_acc + 1):
@@ -677,18 +813,25 @@ class Qwen3MoeVerifyParityGPUTest(unittest.TestCase):
                                 dec_run,
                                 torch.tensor([[tok_i]], dtype=torch.int64, device="cuda"),
                                 torch.tensor([pos + i], dtype=torch.int64, device="cuda"),
+                                dec_pool,
+                                dec_sess,
                             )
                             dec_steps.append(y_step)
                         y_dec = torch.cat(dec_steps, dim=1)
 
                         accepted_end = pos + n_acc + 1
-                        for name in kv_names:
+                        for p in range(accepted_end):
+                            blk = p // geom.page_size
+                            off = p % geom.page_size
+                            d_page = dec_sess.pages[blk]
+                            v_page = ver_sess.pages[blk]
                             self.assertTrue(
-                                torch.equal(
-                                    dec_bufs[name][:, :, :accepted_end, :],
-                                    ver_bufs[name][:, :, :accepted_end, :],
-                                ),
-                                f"{dtype} KV cache mismatch on {name} at pos={pos} acc={n_acc}",
+                                torch.equal(dec_pool.k_pool[:, d_page, :, off, :], ver_pool.k_pool[:, v_page, :, off, :]),
+                                f"{dtype} K cache mismatch at pos={p} acc={n_acc}",
+                            )
+                            self.assertTrue(
+                                torch.equal(dec_pool.v_pool[:, d_page, :, off, :], ver_pool.v_pool[:, v_page, :, off, :]),
+                                f"{dtype} V cache mismatch at pos={p} acc={n_acc}",
                             )
                         self.assertTrue(
                             torch.equal(y_ver[0, : n_acc + 1].argmax(dim=-1), y_dec[0].argmax(dim=-1)),
@@ -702,6 +845,125 @@ class Qwen3MoeVerifyParityGPUTest(unittest.TestCase):
                         )
                         pos = accepted_end
                         cur_tok = int(y_dec[0, -1].argmax().item())
+
+                    dec_seg: Any = getattr(dec_run, "submod_0")
+                    ver_seg: Any = getattr(ver_run, "submod_0")
+                    self.assertEqual(dec_seg.capture_count, 1)
+                    self.assertEqual(ver_seg.capture_count, 1)
+
+    def test_paged_kv_engine_gpu_parity_and_cuda_graph_no_recapture(self) -> None:
+        """One exported artifact and one AOTI package match eager GPU across multi-page prefill, decode, prefix reuse, and CUDA graph capture."""
+        with tempfile.TemporaryDirectory() as td:
+            model_dir = tiny_qwen3_moe.write(os.path.join(td, "model"), dtype=torch.bfloat16, quant_method="gptq", seed=23)
+            art_dir = os.path.join(td, "artifact")
+            aoti_dir = os.path.join(td, "aoti")
+            os.makedirs(aoti_dir, exist_ok=True)
+            export_artifact(model_dir, art_dir)
+
+            # Build a captured AOTI decode plan for submod_0 using gpu_triton paged KV kernels.
+            plan_cfg = plan_mod.Plan("cuda", {"triton": True})
+            gm_dec = engine_mod.load_dense_decode_artifact(art_dir, plan_cfg, device="cuda", load_weights=False)
+            segs_mod: Any = segments
+            split_dec, _ = cast(
+                tuple[torch.fx.GraphModule, list[str]],
+                segs_mod.decode_segments(gm_dec, plan_cfg, device="cuda"),
+            )
+            sub_dec = cast(torch.fx.GraphModule, getattr(split_dec, "submod_0"))
+            call_node = next(n for n in split_dec.graph.nodes if n.op == "call_module" and n.target == "submod_0")
+            reads: list[plan_pb2.Value] = []
+            for arg in call_node.args:
+                assert isinstance(arg, torch.fx.Node)
+                if arg.op == "placeholder":
+                    reads.append(plan_pb2.Value(name=arg.name, kind=plan_pb2.VALUE_KIND_STEP_INPUT))
+                elif arg.op == "get_attr":
+                    reads.append(
+                        plan_pb2.Value(
+                            name=str(arg.target),
+                            kind=plan_pb2.VALUE_KIND_RESIDENT,
+                            resident=str(arg.target),
+                        )
+                    )
+            out_node = next(n for n in reversed(sub_dec.graph.nodes) if n.op == "output")
+            raw_out: Any = out_node.args[0]
+            out_nodes: list[torch.fx.Node] = (
+                list(cast(tuple[torch.fx.Node, ...], raw_out))
+                if isinstance(raw_out, (tuple, list))
+                else [cast(torch.fx.Node, raw_out)]
+            )
+            writes = [
+                plan_pb2.Value(name=n.name, kind=plan_pb2.VALUE_KIND_STEP_OUTPUT)
+                for n in out_nodes
+            ]
+            pkg_key = "paged_decode_pkg"
+            prog = plan_pb2.Program(
+                name="decode",
+                graph="decode.pt2",
+                segments=[
+                    plan_pb2.Segment(
+                        name="submod_0",
+                        run=plan_pb2.SEGMENT_RUN_CAPTURED,
+                        package_key=pkg_key,
+                        reads=reads,
+                        writes=writes,
+                    )
+                ],
+            )
+            plan_file = plan_pb2.PlanFile(programs=[prog])
+            compiled, failures = compile_package.compile_packages(
+                art_dir,
+                aoti_dir,
+                [plan_pb2.Package(name="submod_0", key=pkg_key)],
+                plan_cfg,
+                "test-gpu",
+                "test-sw",
+                device="cuda",
+                parallel_builds=1,
+            )
+            self.assertEqual(failures, [])
+            self.assertEqual(len(compiled), 1)
+
+            eager = _load_eager(model_dir, device="cuda")
+            prompt1 = [(i * 11 + 3) % 256 for i in range(22)]  # Spans 2 pages (page_size=16).
+            eager_t1, _ = _eager_greedy(eager, prompt1, 26, "cuda")  # Grows to 48 tokens (3 pages).
+            prompt2 = prompt1 + eager_t1[:10] + [71, 73, 79, 83, 89, 97]  # Prefix reuse + suffix crossing page 3.
+            eager_t2, _ = _eager_greedy(eager, prompt2, 18, "cuda")  # Grows to 56 tokens (4 pages).
+
+            # Execute the SAME compiled AOTI package with two distinct runtime pool sizes (4 and 10 pages).
+            with unittest.mock.patch.dict(os.environ, {"VXPU_AOTI_CACHE_DIR": aoti_dir}):
+                for pool_pages in (4, 10):
+                    with self.subTest(kv_pool_pages=pool_pages):
+                        engine = Engine(
+                            art_dir,
+                            device="cuda",
+                            plan=plan_file,
+                            kv_pool_pages=pool_pages,
+                        )
+                        pool = engine.kv_pool
+                        assert pool is not None
+                        self.assertEqual(pool.num_pages, pool_pages)
+
+                        sid = engine.new_session()
+                        got_t1, _ = _engine_greedy(engine, sid, prompt1, 26)
+                        self.assertEqual(got_t1, eager_t1)
+                        self.assertEqual(pool.allocated_pages, 3)
+
+                        got_t2, _ = _engine_greedy(engine, sid, prompt2, 18)
+                        self.assertEqual(got_t2, eager_t2)
+                        self.assertEqual(pool.allocated_pages, 4)
+
+                        # Verify CUDA graph captured exactly once despite growing across 2 -> 3 -> 4 pages.
+                        decode_split: Any = getattr(engine, "_decode_split")
+                        seg: Any = getattr(decode_split.split, "submod_0")
+                        self.assertEqual(seg.capture_count, 1)
+
+                        # Verify reset and close return all pages and allow reuse without re-capturing.
+                        engine.reset_session(sid)
+                        self.assertEqual(pool.free_pages, pool_pages)
+                        got_again, _ = _engine_greedy(engine, sid, prompt1, 26)
+                        self.assertEqual(got_again, eager_t1)
+                        self.assertEqual(seg.capture_count, 1)
+                        engine.close_session(sid)
+                        self.assertEqual(pool.free_pages, pool_pages)
 
 
 if __name__ == "__main__":
