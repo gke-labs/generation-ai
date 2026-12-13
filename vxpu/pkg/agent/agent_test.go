@@ -38,6 +38,7 @@ import (
 
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/collections"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/machines"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/weightdisk"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/weightstore"
 )
@@ -428,6 +429,201 @@ func TestDescribeMachine_SoftwareVersion(t *testing.T) {
 	}
 	if got := resp.GetSoftwareVersion(); got != "" {
 		t.Errorf("unstamped software_version = %q, want empty", got)
+	}
+}
+
+func TestDescribeMachine_TPU(t *testing.T) {
+	ctx := t.Context()
+	noMeta := func(context.Context, string) (string, error) {
+		return "", fmt.Errorf("metadata blocked")
+	}
+
+	writeCPUAndMem := func(t *testing.T, root, model string, threads int, ramKiB int64) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Join(root, "proc"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		var cpuinfo strings.Builder
+		for i := range threads {
+			fmt.Fprintf(&cpuinfo, "processor\t: %d\nmodel name\t: %s\ncore id\t\t: %d\nflags\t\t: avx2 avx512f\n\n", i, model, i/2)
+		}
+		if err := os.WriteFile(filepath.Join(root, "proc/cpuinfo"), []byte(cpuinfo.String()), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "proc/meminfo"), []byte(fmt.Sprintf("MemTotal: %d kB\n", ramKiB)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Single-chip Cloud TPU v5e host via /dev/vfio and IOMMU group sysfs.
+	v5eRoot := t.TempDir()
+	writeCPUAndMem(t, v5eRoot, "Intel Xeon Platinum 8481C (Sapphire Rapids)", 24, 48<<20)
+	if err := os.MkdirAll(filepath.Join(v5eRoot, "dev/vfio"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"vfio", "0"} {
+		if err := os.WriteFile(filepath.Join(v5eRoot, "dev/vfio", f), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	v5eDevDir := filepath.Join(v5eRoot, "sys/kernel/iommu_groups/0/devices/0000:00:04.0")
+	if err := os.MkdirAll(v5eDevDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(v5eDevDir, "vendor"), []byte("0x1ae0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(v5eDevDir, "device"), []byte("0x0063\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	v5eSrv := &Server{SysRoot: v5eRoot, Getenv: func(string) string { return "tpu-v5e-node" }, MetadataFunc: noMeta}
+	v5eResp, err := v5eSrv.DescribeMachine(ctx, &pb.DescribeMachineRequest{})
+	if err != nil {
+		t.Fatalf("DescribeMachine (v5e): %v", err)
+	}
+	if v5eResp.GetDevice() != "tpu" || v5eResp.GetGpu() != "Cloud TPU v5e" || v5eResp.GetGpuCount() != 1 || v5eResp.GetGpuMemoryBytes() != 16<<30 {
+		t.Fatalf("unexpected v5e probe: %+v", v5eResp)
+	}
+	if _, err := machines.Check("ct5lp-hightpu-1t", v5eResp); err != nil {
+		t.Errorf("machines.Check(ct5lp-hightpu-1t, v5eResp): %v", err)
+	}
+
+	// 2. Four-chip Cloud TPU v6e host via /dev/vfio and IOMMU groups.
+	v6eRoot := t.TempDir()
+	writeCPUAndMem(t, v6eRoot, "Intel Xeon Scalable (Emerald Rapids)", 180, 720<<20)
+	if err := os.MkdirAll(filepath.Join(v6eRoot, "dev/vfio"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(v6eRoot, "dev/vfio/vfio"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 4 {
+		if err := os.WriteFile(filepath.Join(v6eRoot, "dev/vfio", fmt.Sprintf("%d", i)), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		devDir := filepath.Join(v6eRoot, "sys/kernel/iommu_groups", fmt.Sprintf("%d", i), "devices", fmt.Sprintf("0000:00:0%d.0", i+4))
+		if err := os.MkdirAll(devDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(devDir, "vendor"), []byte("0x1ae0\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(devDir, "device"), []byte("0x006f\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	v6eSrv := &Server{SysRoot: v6eRoot, Getenv: func(string) string { return "tpu-v6e-node" }, MetadataFunc: noMeta}
+	v6eResp, err := v6eSrv.DescribeMachine(ctx, &pb.DescribeMachineRequest{})
+	if err != nil {
+		t.Fatalf("DescribeMachine (v6e): %v", err)
+	}
+	if v6eResp.GetDevice() != "tpu" || v6eResp.GetGpu() != "Cloud TPU v6e" || v6eResp.GetGpuCount() != 4 || v6eResp.GetGpuMemoryBytes() != 32<<30 {
+		t.Fatalf("unexpected v6e probe: %+v", v6eResp)
+	}
+	if _, err := machines.Check("ct6e-standard-4t", v6eResp); err != nil {
+		t.Errorf("machines.Check(ct6e-standard-4t, v6eResp): %v", err)
+	}
+
+	// 3. Container with /dev/vfio/0 mounted (no /sys/kernel/iommu_groups) falls back to
+	// /sys/bus/pci/devices and skips non-TPU Google devices (gVNIC, NVMe) at lower BDFs.
+	podRoot := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(podRoot, "dev/vfio"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(podRoot, "dev/vfio/0"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writePCIDev := func(t *testing.T, dir, vendor, device, class string) {
+		t.Helper()
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "vendor"), []byte(vendor+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "device"), []byte(device+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if class != "" {
+			if err := os.WriteFile(filepath.Join(dir, "class"), []byte(class+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	// gVNIC and Compute Engine NVMe at lower BDFs share Google vendor 0x1ae0.
+	writePCIDev(t, filepath.Join(podRoot, "sys/bus/pci/devices/0000:00:02.0"), "0x1ae0", "0x0042", "0x020000")
+	writePCIDev(t, filepath.Join(podRoot, "sys/bus/pci/devices/0000:00:03.0"), "0x1ae0", "0x001f", "0x010802")
+	for i := range 4 {
+		pciDir := filepath.Join(podRoot, "sys/bus/pci/devices", fmt.Sprintf("0000:00:0%d.0", i+4))
+		writePCIDev(t, pciDir, "0x1ae0", "0x0063", "0x120000")
+	}
+	podSrv := &Server{SysRoot: podRoot, Getenv: func(string) string { return "tpu-pod" }, MetadataFunc: noMeta}
+	podResp, err := podSrv.DescribeMachine(ctx, &pb.DescribeMachineRequest{})
+	if err != nil {
+		t.Fatalf("DescribeMachine (tpu pod fallback): %v", err)
+	}
+	if podResp.GetDevice() != "tpu" || podResp.GetGpu() != "Cloud TPU v5e" || podResp.GetGpuCount() != 1 || podResp.GetGpuMemoryBytes() != 16<<30 {
+		t.Fatalf("unexpected pod fallback probe (should report 1 visible chip): %+v", podResp)
+	}
+
+	// 4. Non-TPU GCE VM with /dev/vfio/0 (no /sys/kernel/iommu_groups) and only gVNIC/NVMe on PCI bus
+	// must stay classified as CPU.
+	gvnicOnlyRoot := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(gvnicOnlyRoot, "dev/vfio"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(gvnicOnlyRoot, "dev/vfio/0"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writePCIDev(t, filepath.Join(gvnicOnlyRoot, "sys/bus/pci/devices/0000:00:02.0"), "0x1ae0", "0x0042", "0x020000")
+	writePCIDev(t, filepath.Join(gvnicOnlyRoot, "sys/bus/pci/devices/0000:00:03.0"), "0x1ae0", "0x001f", "0x010802")
+	gvnicOnlySrv := &Server{SysRoot: gvnicOnlyRoot, Getenv: func(string) string { return "gce-vm" }, MetadataFunc: noMeta}
+	gvnicOnlyResp, err := gvnicOnlySrv.DescribeMachine(ctx, &pb.DescribeMachineRequest{})
+	if err != nil {
+		t.Fatalf("DescribeMachine (gVNIC-only GCE VM): %v", err)
+	}
+	if gvnicOnlyResp.GetDevice() != "cpu" || gvnicOnlyResp.GetGpuCount() != 0 || gvnicOnlyResp.GetGpu() != "" {
+		t.Errorf("gVNIC-only VM misclassified as TPU: %+v", gvnicOnlyResp)
+	}
+
+	// 5. Non-Google VFIO device (e.g., Intel NIC) must not be classified as a TPU.
+	nonTPURoot := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(nonTPURoot, "dev/vfio"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nonTPURoot, "dev/vfio/0"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writePCIDev(t, filepath.Join(nonTPURoot, "sys/kernel/iommu_groups/0/devices/0000:00:05.0"), "0x8086", "0x1592", "0x020000")
+	nonTPUSrv := &Server{SysRoot: nonTPURoot, Getenv: func(string) string { return "nic-host" }, MetadataFunc: noMeta}
+	nonTPUResp, err := nonTPUSrv.DescribeMachine(ctx, &pb.DescribeMachineRequest{})
+	if err != nil {
+		t.Fatalf("DescribeMachine (non-TPU VFIO): %v", err)
+	}
+	if nonTPUResp.GetDevice() != "cpu" || nonTPUResp.GetGpuCount() != 0 || nonTPUResp.GetGpu() != "" {
+		t.Errorf("non-Google VFIO device misclassified: %+v", nonTPUResp)
+	}
+
+	// 6. Fallback /dev/accel0 with Google PCI Processing Accelerator class and unrecognized device ID reports tpu + unread.
+	accelRoot := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(accelRoot, "dev"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(accelRoot, "dev/accel0"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writePCIDev(t, filepath.Join(accelRoot, "sys/class/accel/accel0/device"), "0x1ae0", "0x0099", "0x120000")
+	accelSrv := &Server{SysRoot: accelRoot, Getenv: func(string) string { return "future-tpu" }, MetadataFunc: noMeta}
+	accelResp, err := accelSrv.DescribeMachine(ctx, &pb.DescribeMachineRequest{})
+	if err != nil {
+		t.Fatalf("DescribeMachine (accel fallback): %v", err)
+	}
+	if accelResp.GetDevice() != "tpu" || accelResp.GetGpuCount() != 1 || accelResp.GetGpu() != "" {
+		t.Fatalf("unexpected unrecognized TPU probe: %+v", accelResp)
+	}
+	if !strings.Contains(strings.Join(accelResp.GetUnread(), ";"), "tpu: unrecognized PCI device 0x0099") {
+		t.Errorf("expected unrecognized PCI device in unread, got %v", accelResp.GetUnread())
 	}
 }
 

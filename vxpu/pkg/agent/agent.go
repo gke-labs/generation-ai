@@ -861,11 +861,13 @@ func (s *Server) DescribeMachine(ctx context.Context, req *pb.DescribeMachineReq
 	s.probeCPU(ctx, resp)
 	s.probeMemory(ctx, resp)
 	s.probeCards(ctx, resp)
-	s.probeDisks(ctx, resp)
-	s.probePlacement(ctx, resp)
 	if resp.GetGpuCount() > 0 {
 		resp.Device = "cuda"
+	} else {
+		s.probeTPUs(ctx, resp)
 	}
+	s.probeDisks(ctx, resp)
+	s.probePlacement(ctx, resp)
 	return resp, nil
 }
 
@@ -1166,6 +1168,255 @@ func (s *Server) probeCards(ctx context.Context, resp *pb.Probe) {
 			resp.Unread = append(resp.Unread, fmt.Sprintf("card %d: driver entry could not be read", firstMinor))
 		}
 	}
+}
+
+const (
+	googlePCIVendorID              = "0x1ae0"
+	pciProcessingAcceleratorPrefix = "0x12"
+)
+
+type tpuChipSpec struct {
+	// Name is the canonical catalog chip model name.
+	Name string
+	// HBMBytes is the on-chip HBM capacity in bytes.
+	HBMBytes int64
+}
+
+var tpuPCIDevices = map[string]tpuChipSpec{
+	"0x005e": {Name: "Cloud TPU v4", HBMBytes: 32 << 30},
+	"0x0062": {Name: "Cloud TPU v5p", HBMBytes: 95 << 30},
+	"0x0063": {Name: "Cloud TPU v5e", HBMBytes: 16 << 30},
+	"0x006f": {Name: "Cloud TPU v6e", HBMBytes: 32 << 30},
+}
+
+// isGoogleTPUDevice reports whether a PCI function belongs to a Google Cloud
+// TPU. It excludes other Google virtual hardware sharing vendor ID 0x1ae0
+// (such as gVNIC 0x0042 and Compute Engine NVMe 0x001f) by matching only known
+// TPU device IDs or PCI Processing Accelerator class 0x12xxxx.
+func isGoogleTPUDevice(vendor, device, class string) (bool, bool) {
+	if vendor != googlePCIVendorID {
+		return false, false
+	}
+	if _, ok := tpuPCIDevices[device]; ok {
+		return true, true
+	}
+	if strings.HasPrefix(class, pciProcessingAcceleratorPrefix) {
+		return false, true
+	}
+	return false, false
+}
+
+func (s *Server) probeTPUs(ctx context.Context, resp *pb.Probe) {
+	tpuCount, deviceID := s.probeVFIOTPUs(ctx)
+	if tpuCount == 0 {
+		tpuCount, deviceID = s.probeAccelTPUs(ctx)
+	}
+	if tpuCount == 0 {
+		return
+	}
+	resp.Device = "tpu"
+	resp.GpuCount = tpuCount
+	if spec, ok := tpuPCIDevices[deviceID]; ok {
+		resp.Gpu = spec.Name
+		resp.GpuMemoryBytes = spec.HBMBytes
+	} else {
+		resp.Unread = append(resp.Unread, fmt.Sprintf("tpu: unrecognized PCI device %s", deviceID))
+	}
+}
+
+func (s *Server) probeVFIOTPUs(ctx context.Context) (int32, string) {
+	entries, err := os.ReadDir(s.sysPath("dev/vfio"))
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			klog.FromContext(ctx).V(2).Info("reading dev/vfio dir", "error", err)
+		}
+		return 0, ""
+	}
+	var groups []int
+	for _, e := range entries {
+		name := e.Name()
+		g, err := strconv.Atoi(name)
+		if err != nil || g < 0 {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(s.sysPath("dev/vfio"), name)); err != nil {
+			continue
+		}
+		groups = append(groups, g)
+	}
+	if len(groups) == 0 {
+		return 0, ""
+	}
+	sort.Ints(groups)
+
+	var tpuCount int32
+	var firstDeviceID string
+	sawIOMMUInfo := false
+	for _, g := range groups {
+		devID, ok, sawAny := s.googleTPUInIOMMUGroup(g)
+		if sawAny {
+			sawIOMMUInfo = true
+		}
+		if ok {
+			tpuCount++
+			if firstDeviceID == "" {
+				firstDeviceID = devID
+			}
+		}
+	}
+	if tpuCount > 0 || sawIOMMUInfo {
+		return tpuCount, firstDeviceID
+	}
+
+	// Some containers mount /dev/vfio/<group> without exposing /sys/kernel/iommu_groups.
+	// Fall back to /sys/bus/pci/devices to identify the Google TPU chip model while
+	// keeping the visible VFIO group count as the pod's accessible chip share.
+	if devID, ok := s.firstGoogleTPUPCIBusDevice(); ok {
+		return int32(len(groups)), devID
+	}
+	return 0, ""
+}
+
+func (s *Server) googleTPUInIOMMUGroup(group int) (string, bool, bool) {
+	dir := s.sysPath("sys/kernel/iommu_groups", strconv.Itoa(group), "devices")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", false, false
+	}
+	sawAny := false
+	var unknownAccelDev string
+	for _, e := range entries {
+		bdf := e.Name()
+		vendor, device, class, ok := s.readPCIDeviceInfo(filepath.Join(dir, bdf), bdf)
+		if !ok {
+			continue
+		}
+		sawAny = true
+		known, isTPU := isGoogleTPUDevice(vendor, device, class)
+		if known {
+			return device, true, sawAny
+		}
+		if isTPU && unknownAccelDev == "" {
+			unknownAccelDev = device
+		}
+	}
+	if unknownAccelDev != "" {
+		return unknownAccelDev, true, sawAny
+	}
+	return "", false, sawAny
+}
+
+func (s *Server) firstGoogleTPUPCIBusDevice() (string, bool) {
+	dir := s.sysPath("sys/bus/pci/devices")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", false
+	}
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	sort.Strings(names)
+	var unknownAccelDev string
+	for _, bdf := range names {
+		vendor, device, class, ok := s.readPCIDeviceInfo(filepath.Join(dir, bdf), bdf)
+		if !ok {
+			continue
+		}
+		known, isTPU := isGoogleTPUDevice(vendor, device, class)
+		if known {
+			return device, true
+		}
+		if isTPU && unknownAccelDev == "" {
+			unknownAccelDev = device
+		}
+	}
+	if unknownAccelDev != "" {
+		return unknownAccelDev, true
+	}
+	return "", false
+}
+
+func (s *Server) probeAccelTPUs(ctx context.Context) (int32, string) {
+	entries, err := os.ReadDir(s.sysPath("dev"))
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			klog.FromContext(ctx).V(2).Info("reading dev dir for accel devices", "error", err)
+		}
+		return 0, ""
+	}
+	var minors []int
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasPrefix(name, "accel") {
+			continue
+		}
+		m, err := strconv.Atoi(strings.TrimPrefix(name, "accel"))
+		if err != nil || m < 0 {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(s.sysPath("dev"), name)); err != nil {
+			continue
+		}
+		minors = append(minors, m)
+	}
+	if len(minors) == 0 {
+		return 0, ""
+	}
+	sort.Ints(minors)
+
+	var tpuCount int32
+	var firstDeviceID string
+	for _, m := range minors {
+		devDir := s.sysPath("sys/class/accel", fmt.Sprintf("accel%d", m), "device")
+		vendor, device, class, ok := s.readPCIDeviceInfo(devDir, "")
+		if !ok {
+			continue
+		}
+		if _, isTPU := isGoogleTPUDevice(vendor, device, class); isTPU {
+			tpuCount++
+			if firstDeviceID == "" {
+				firstDeviceID = device
+			}
+		}
+	}
+	return tpuCount, firstDeviceID
+}
+
+func (s *Server) readPCIDeviceInfo(devDir, bdf string) (string, string, string, bool) {
+	vendor, err := s.readPCISysfsAttr(devDir, bdf, "vendor")
+	if err != nil {
+		return "", "", "", false
+	}
+	device, err := s.readPCISysfsAttr(devDir, bdf, "device")
+	if err != nil {
+		return "", "", "", false
+	}
+	class, err := s.readPCISysfsAttr(devDir, bdf, "class")
+	if err != nil {
+		class = ""
+	}
+	return vendor, device, class, true
+}
+
+func (s *Server) readPCISysfsAttr(devDir, bdf, attr string) (string, error) {
+	val, err := readSysfsHex(filepath.Join(devDir, attr))
+	if err != nil && bdf != "" {
+		return readSysfsHex(s.sysPath("sys/bus/pci/devices", bdf, attr))
+	}
+	return val, err
+}
+
+func readSysfsHex(p string) (string, error) {
+	data, err := os.ReadFile(p)
+	if err != nil {
+		return "", err
+	}
+	val := strings.ToLower(strings.TrimSpace(string(data)))
+	if val == "" {
+		return "", os.ErrNotExist
+	}
+	return val, nil
 }
 
 func (s *Server) probeDisks(ctx context.Context, resp *pb.Probe) {
