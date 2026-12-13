@@ -44,7 +44,9 @@ type TensorMeta struct {
 	Shape []int64 `protobuf:"varint,2,rep,packed,name=shape,proto3" json:"shape,omitempty"`
 	// Dtype is the canonical PyTorch dtype name without the "torch." prefix
 	// (for example "float32", "bfloat16", "int8", or "float8_e4m3fn").
-	Dtype         string `protobuf:"bytes,3,opt,name=dtype,proto3" json:"dtype,omitempty"`
+	Dtype string `protobuf:"bytes,3,opt,name=dtype,proto3" json:"dtype,omitempty"`
+	// Stride lists the element stride of each dimension; empty when omitted or 0-D.
+	Stride        []int64 `protobuf:"varint,4,rep,packed,name=stride,proto3" json:"stride,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -98,6 +100,13 @@ func (x *TensorMeta) GetDtype() string {
 		return x.Dtype
 	}
 	return ""
+}
+
+func (x *TensorMeta) GetStride() []int64 {
+	if x != nil {
+		return x.Stride
+	}
+	return nil
 }
 
 // CreateSessionRequest configures a new remote tensor session.
@@ -1331,12 +1340,13 @@ var File_proto_worker_proto protoreflect.FileDescriptor
 
 const file_proto_worker_proto_rawDesc = "" +
 	"\n" +
-	"\x12proto/worker.proto\x12\x04vxpu\"P\n" +
+	"\x12proto/worker.proto\x12\x04vxpu\"h\n" +
 	"\n" +
 	"TensorMeta\x12\x16\n" +
 	"\x06handle\x18\x01 \x01(\x04R\x06handle\x12\x14\n" +
 	"\x05shape\x18\x02 \x03(\x03R\x05shape\x12\x14\n" +
-	"\x05dtype\x18\x03 \x01(\tR\x05dtype\".\n" +
+	"\x05dtype\x18\x03 \x01(\tR\x05dtype\x12\x16\n" +
+	"\x06stride\x18\x04 \x03(\x03R\x06stride\".\n" +
 	"\x14CreateSessionRequest\x12\x16\n" +
 	"\x06device\x18\x01 \x01(\tR\x06device\"N\n" +
 	"\x15CreateSessionResponse\x12\x1d\n" +
