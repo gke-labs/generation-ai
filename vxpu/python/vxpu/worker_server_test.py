@@ -18,7 +18,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 import gc
 import struct
 import sys
@@ -108,6 +108,22 @@ class TestWorkerCodec(unittest.TestCase):
             with self.assertRaises(ValueError, msg=f"expected rejection for {bad!r}"):
                 worker_server.resolve_aten_op(bad)
 
+    def test_resolve_op_aten_and_vxpu(self) -> None:
+        self.assertTrue(callable(worker_server.resolve_op("aten.mm.default")))
+        self.assertTrue(callable(worker_server.resolve_op("vxpu.fused_add_rmsnorm")))
+        self.assertTrue(callable(worker_server.resolve_op("vxpu.fused_add_rmsnorm.default")))
+        self.assertTrue(callable(worker_server.resolve_op("vxpu.allreduce.default")))
+
+        for bad in (
+            "",
+            "torch.mm",
+            "vxpu.nonexistent_op",
+            "vxpu.fused_add_rmsnorm.bad_overload",
+            "vxpu.__class__",
+        ):
+            with self.assertRaises(ValueError, msg=f"expected rejection for {bad!r}"):
+                worker_server.resolve_op(bad)
+
     def test_decode_arg_and_encode_result(self) -> None:
         session = worker_server._Session(session_id="s1", device=torch.device("cpu"))  # pyright: ignore[reportPrivateUsage]
         t = torch.tensor([1.0, 2.0], dtype=torch.float32)
@@ -140,6 +156,8 @@ class TestWorkerCodec(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             worker_server.decode_arg(worker_pb2.OpArg(), session)
+        with self.assertRaises(ValueError):
+            worker_server.decode_arg(worker_pb2.OpArg(value_slot=0), session)
         with self.assertRaises(KeyError):
             worker_server.decode_arg(worker_pb2.OpArg(tensor_handle=999), session)
 
@@ -441,6 +459,316 @@ class TestWorkerServicerGRPC(unittest.TestCase):
         self.assertEqual(put_codes, [grpc.StatusCode.NOT_FOUND])
         self.assertEqual(len(session.tensors), 0)
 
+    def _put_tensor(self, sid: str, tensor: torch.Tensor) -> worker_pb2.TensorMeta:
+        resp = self.stub.PutTensor(
+            worker_pb2.PutTensorRequest(
+                session_id=sid,
+                shape=list(tensor.shape),
+                dtype=worker_server.dtype_to_name(tensor.dtype),
+                data=worker_server.tensor_to_bytes(tensor),
+            )
+        )
+        return resp.tensor
+
+    def _get_tensor(self, sid: str, handle: int) -> torch.Tensor:
+        got = self.stub.GetTensor(worker_pb2.GetTensorRequest(session_id=sid, handle=handle))
+        return worker_server.bytes_to_tensor(
+            got.data, list(got.tensor.shape), got.tensor.dtype, torch.device("cpu")
+        )
+
+    def test_op_graph_function_parity_reuse_and_intermediate_cleanup(self) -> None:
+        sid = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+        session = self.servicer._sessions[sid]  # pyright: ignore[reportPrivateUsage]
+
+        # 4-op graph: inputs 0=A, 1=W -> 2=mm(0, 1) [reused], 3=mul(2, 0.5),
+        # 4=add(3, 2), 5=_to_copy(4, dtype=float16); outputs=[4, 5].
+        def slot(idx: int) -> worker_pb2.OpArg:
+            return worker_pb2.OpArg(value_slot=idx)
+
+        def th(handle: int) -> worker_pb2.OpArg:
+            return worker_pb2.OpArg(tensor_handle=handle)
+
+        dtype_kwarg = [
+            worker_pb2.NamedOpArg(name="dtype", value=worker_pb2.OpArg(dtype_val="float16"))
+        ]
+        def_resp = self.stub.DefineFunction(
+            worker_pb2.DefineFunctionRequest(
+                session_id=sid,
+                name="scaled_mm_cast",
+                num_inputs=2,
+                ops=[
+                    worker_pb2.FunctionOp(op="aten.mm.default", args=[slot(0), slot(1)]),
+                    worker_pb2.FunctionOp(
+                        op="aten.mul.Scalar", args=[slot(2), worker_pb2.OpArg(float_val=0.5)]
+                    ),
+                    worker_pb2.FunctionOp(op="aten.add.Tensor", args=[slot(3), slot(2)]),
+                    worker_pb2.FunctionOp(
+                        op="aten._to_copy.default", args=[slot(4)], kwargs=dtype_kwarg
+                    ),
+                ],
+                output_slots=[4, 5],
+            )
+        )
+        self.assertGreater(def_resp.handle, 0)
+        self.assertEqual(
+            (def_resp.name, def_resp.num_inputs, def_resp.num_outputs),
+            ("scaled_mm_cast", 2, 2),
+        )
+
+        def run_op(
+            op: str,
+            args: list[worker_pb2.OpArg],
+            kwargs: list[worker_pb2.NamedOpArg] | None = None,
+        ) -> int:
+            return self.stub.RunOp(
+                worker_pb2.RunOpRequest(session_id=sid, op=op, args=args, kwargs=kwargs or [])
+            ).result.tensor.handle
+
+        gen = torch.Generator().manual_seed(7)
+        for call_idx in range(2):
+            a = torch.randn((3, 4), generator=gen, dtype=torch.float32)
+            w = torch.randn((4, 2), generator=gen, dtype=torch.float32)
+            h_a = self._put_tensor(sid, a).handle
+            h_w = self._put_tensor(sid, w).handle
+
+            r_mm = run_op("aten.mm.default", [th(h_a), th(h_w)])
+            r_scaled = run_op("aten.mul.Scalar", [th(r_mm), worker_pb2.OpArg(float_val=0.5)])
+            r_sum = run_op("aten.add.Tensor", [th(r_scaled), th(r_mm)])
+            r_cast = run_op("aten._to_copy.default", [th(r_sum)], dtype_kwarg)
+            refs = [self._get_tensor(sid, r_sum), self._get_tensor(sid, r_cast)]
+            self.stub.FreeTensors(
+                worker_pb2.FreeTensorsRequest(session_id=sid, handles=[r_mm, r_scaled, r_sum, r_cast])
+            )
+
+            tensors_before = len(session.tensors)
+            call_resp = self.stub.CallFunction(
+                worker_pb2.CallFunctionRequest(
+                    session_id=sid, handle=def_resp.handle, input_handles=[h_a, h_w]
+                )
+            )
+            self.assertEqual(len(call_resp.outputs), 2)
+            # Only the 2 declared outputs enter session.tensors; intermediates do not leak.
+            self.assertEqual(len(session.tensors), tensors_before + 2)
+            for out_idx, (out_meta, ref) in enumerate(zip(call_resp.outputs, refs, strict=True)):
+                self.assertTrue(
+                    torch.equal(self._get_tensor(sid, out_meta.handle), ref),
+                    msg=f"call {call_idx} output {out_idx} mismatch",
+                )
+
+            self.stub.FreeTensors(
+                worker_pb2.FreeTensorsRequest(
+                    session_id=sid, handles=[h_a, h_w] + [o.handle for o in call_resp.outputs]
+                )
+            )
+
+        self.assertEqual(len(session.tensors), 0)
+
+        free_fn = self.stub.FreeFunctions(
+            worker_pb2.FreeFunctionsRequest(session_id=sid, handles=[def_resp.handle, 99999])
+        )
+        self.assertEqual(free_fn.freed_count, 1)
+        with self.assertRaises(grpc.RpcError) as after_free:
+            self.stub.CallFunction(
+                worker_pb2.CallFunctionRequest(session_id=sid, handle=def_resp.handle)
+            )
+        self.assertEqual(after_free.exception.code(), grpc.StatusCode.NOT_FOUND)
+
+    def test_op_graph_function_unpack_sequences_vxpu_ops_and_close_cleanup(self) -> None:
+        sid = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+        session = self.servicer._sessions[sid]  # pyright: ignore[reportPrivateUsage]
+
+        # Test vxpu.fused_add_rmsnorm (unpack_outputs=2) followed by aten.cat over a
+        # sequence_val containing value_slot references, plus aten.max.dim with an unused
+        # unpacked slot (indices) to verify unused slots clean up cleanly.
+        # inputs: 0=x, 1=residual, 2=weight
+        # op 0: vxpu.fused_add_rmsnorm.default(0, 1, 2, eps=1e-5) -> slots 3 (normed), 4 (hidden)
+        # op 1: aten.cat.default([3, 4], 0) -> slot 5
+        # op 2: aten.max.dim(5, 1) -> slots 6 (values), 7 (indices, unused)
+        def_resp = self.stub.DefineFunction(
+            worker_pb2.DefineFunctionRequest(
+                session_id=sid,
+                name="vxpu_norm_cat_max",
+                num_inputs=3,
+                ops=[
+                    worker_pb2.FunctionOp(
+                        op="vxpu.fused_add_rmsnorm.default",
+                        args=[
+                            worker_pb2.OpArg(value_slot=0),
+                            worker_pb2.OpArg(value_slot=1),
+                            worker_pb2.OpArg(value_slot=2),
+                        ],
+                        kwargs=[
+                            worker_pb2.NamedOpArg(name="eps", value=worker_pb2.OpArg(float_val=1e-5))
+                        ],
+                        unpack_outputs=2,
+                    ),
+                    worker_pb2.FunctionOp(
+                        op="aten.cat.default",
+                        args=[
+                            worker_pb2.OpArg(
+                                sequence_val=worker_pb2.OpArgList(
+                                    items=[
+                                        worker_pb2.OpArg(value_slot=3),
+                                        worker_pb2.OpArg(value_slot=4),
+                                    ],
+                                    is_tuple=False,
+                                )
+                            ),
+                            worker_pb2.OpArg(int_val=0),
+                        ],
+                    ),
+                    worker_pb2.FunctionOp(
+                        op="aten.max.dim",
+                        args=[worker_pb2.OpArg(value_slot=5), worker_pb2.OpArg(int_val=1)],
+                        unpack_outputs=2,
+                    ),
+                ],
+                output_slots=[6, 3],
+            )
+        )
+
+        x = torch.tensor([[1.0, -2.0, 3.0, 4.0], [0.5, 1.5, -0.5, 2.5]], dtype=torch.float32)
+        res = torch.tensor([[0.25, 0.5, -1.0, 0.0], [1.0, -0.5, 2.0, -1.0]], dtype=torch.float32)
+        w = torch.tensor([1.0, 0.5, 2.0, 1.5], dtype=torch.float32)
+        h_x = self._put_tensor(sid, x).handle
+        h_res = self._put_tensor(sid, res).handle
+        h_w = self._put_tensor(sid, w).handle
+        h_stale = self._put_tensor(sid, torch.zeros((1,))).handle
+
+        # Call with piggybacked free_handles=[h_stale].
+        call_resp = self.stub.CallFunction(
+            worker_pb2.CallFunctionRequest(
+                session_id=sid,
+                handle=def_resp.handle,
+                input_handles=[h_x, h_res, h_w],
+                free_handles=[h_stale],
+            )
+        )
+        self.assertEqual(len(call_resp.outputs), 2)
+        # 3 inputs + 2 outputs; h_stale was freed and no intermediates entered session.tensors.
+        self.assertEqual(len(session.tensors), 5)
+        self.assertNotIn(h_stale, session.tensors)
+
+        ref_normed, ref_hidden = torch.ops.vxpu.fused_add_rmsnorm.default(x, res, w, eps=1e-5)
+        ref_max = torch.cat([ref_normed, ref_hidden], dim=0).max(dim=1).values
+        self.assertTrue(torch.equal(self._get_tensor(sid, call_resp.outputs[0].handle), ref_max))
+        self.assertTrue(torch.equal(self._get_tensor(sid, call_resp.outputs[1].handle), ref_normed))
+
+        # Define a second function (identity) and verify CloseSession frees both functions and all tensors.
+        self.stub.DefineFunction(
+            worker_pb2.DefineFunctionRequest(
+                session_id=sid,
+                name="identity",
+                num_inputs=1,
+                ops=[],
+                output_slots=[0],
+            )
+        )
+        close_resp = self.stub.CloseSession(worker_pb2.CloseSessionRequest(session_id=sid))
+        self.assertEqual(close_resp.freed_tensors, 5)
+        self.assertEqual(close_resp.freed_functions, 2)
+        self.assertEqual(len(session.functions), 0)
+        self.assertEqual(len(session.tensors), 0)
+
+    def test_op_graph_function_errors_preserve_session_state(self) -> None:
+        sid = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+        session = self.servicer._sessions[sid]  # pyright: ignore[reportPrivateUsage]
+
+        h_a = self._put_tensor(sid, torch.ones((2, 3), dtype=torch.float32)).handle
+        h_bad_shape = self._put_tensor(sid, torch.ones((5, 2), dtype=torch.float32)).handle
+
+        def slot(idx: int) -> worker_pb2.OpArg:
+            return worker_pb2.OpArg(value_slot=idx)
+
+        def define(
+            num_inputs: int, ops: list[worker_pb2.FunctionOp], output_slots: list[int]
+        ) -> int:
+            return self.stub.DefineFunction(
+                worker_pb2.DefineFunctionRequest(
+                    session_id=sid, num_inputs=num_inputs, ops=ops, output_slots=output_slots
+                )
+            ).handle
+
+        bad_defs: list[tuple[str, list[worker_pb2.FunctionOp], list[int]]] = [
+            ("empty op", [worker_pb2.FunctionOp(op="")], [1]),
+            ("disallowed namespace", [worker_pb2.FunctionOp(op="torch.mm", args=[slot(0)])], [1]),
+            (
+                "tensor_handle arg",
+                [worker_pb2.FunctionOp(op="aten.abs.default", args=[worker_pb2.OpArg(tensor_handle=h_a)])],
+                [1],
+            ),
+            ("forward slot ref", [worker_pb2.FunctionOp(op="aten.abs.default", args=[slot(1)])], [1]),
+            ("out-of-range output", [worker_pb2.FunctionOp(op="aten.abs.default", args=[slot(0)])], [2]),
+            (
+                "duplicate kwarg",
+                [
+                    worker_pb2.FunctionOp(
+                        op="aten._to_copy.default",
+                        args=[slot(0)],
+                        kwargs=[
+                            worker_pb2.NamedOpArg(name="dtype", value=worker_pb2.OpArg(dtype_val="float32")),
+                            worker_pb2.NamedOpArg(name="dtype", value=worker_pb2.OpArg(dtype_val="float16")),
+                        ],
+                    )
+                ],
+                [1],
+            ),
+        ]
+        for case, ops, output_slots in bad_defs:
+            with self.assertRaises(grpc.RpcError, msg=case) as ctx:
+                define(1, ops, output_slots)
+            self.assertEqual(ctx.exception.code(), grpc.StatusCode.INVALID_ARGUMENT, msg=case)
+        self.assertEqual(len(session.functions), 0)
+        self.assertEqual(session.next_function_handle, 1)
+
+        mm_fn = define(
+            2,
+            [
+                worker_pb2.FunctionOp(op="aten.abs.default", args=[slot(0)]),
+                worker_pb2.FunctionOp(op="aten.mm.default", args=[slot(2), slot(1)]),
+            ],
+            [3],
+        )
+        bad_unpack_fn = define(
+            1, [worker_pb2.FunctionOp(op="aten.abs.default", args=[slot(0)], unpack_outputs=2)], [1]
+        )
+        non_tensor_out_fn = define(
+            2, [worker_pb2.FunctionOp(op="aten.equal.default", args=[slot(0), slot(1)])], [2]
+        )
+
+        tensors_before = set(session.tensors.keys())
+        next_handle_before = session.next_handle
+
+        def call_fn(handle: int, inputs: list[int]) -> object:
+            return self.stub.CallFunction(
+                worker_pb2.CallFunctionRequest(
+                    session_id=sid, handle=handle, input_handles=inputs, free_handles=[h_a]
+                )
+            )
+
+        error_cases: list[tuple[str, Callable[[], object], grpc.StatusCode]] = [
+            ("unknown function", lambda: call_fn(9999, [h_a]), grpc.StatusCode.NOT_FOUND),
+            ("wrong input count", lambda: call_fn(mm_fn, [h_a]), grpc.StatusCode.INVALID_ARGUMENT),
+            ("unknown input tensor", lambda: call_fn(mm_fn, [h_a, 9999]), grpc.StatusCode.NOT_FOUND),
+            ("runtime shape error", lambda: call_fn(mm_fn, [h_a, h_bad_shape]), grpc.StatusCode.INTERNAL),
+            ("unpack mismatch", lambda: call_fn(bad_unpack_fn, [h_a]), grpc.StatusCode.INVALID_ARGUMENT),
+            ("non-tensor output", lambda: call_fn(non_tensor_out_fn, [h_a, h_a]), grpc.StatusCode.INVALID_ARGUMENT),
+            (
+                "RunOp rejects value_slot",
+                lambda: self.stub.RunOp(
+                    worker_pb2.RunOpRequest(session_id=sid, op="aten.abs.default", args=[slot(0)])
+                ),
+                grpc.StatusCode.INVALID_ARGUMENT,
+            ),
+        ]
+        for case, call, expected_code in error_cases:
+            with self.assertRaises(grpc.RpcError, msg=case) as ctx:
+                call()
+            self.assertEqual(ctx.exception.code(), expected_code, msg=case)
+
+        self.assertEqual(set(session.tensors.keys()), tensors_before)
+        self.assertEqual(session.next_handle, next_handle_before)
+
 
 @unittest.skipUnless(_has_torch, "requires torch")
 class TestWorkerServicerXLA(unittest.TestCase):
@@ -689,6 +1017,98 @@ if _has_torch:
                 close_resp = stub.CloseSession(worker_pb2.CloseSessionRequest(session_id=sid))
                 self.assertEqual(close_resp.freed_tensors, 2)
                 self.assertGreaterEqual(alloc_before_close - torch.cuda.memory_allocated(), 2 * tensor_bytes)
+            finally:
+                channel.close()
+                server.stop(grace=1)
+                servicer.close()
+
+        def test_cuda_function_releases_intermediates(self) -> None:
+            server, servicer = worker_server.create_server(max_workers=1, device="cuda", keep_alive_s=0)
+            port = server.add_insecure_port("127.0.0.1:0")
+            server.start()
+            channel = grpc.insecure_channel(f"127.0.0.1:{port}")
+            try:
+                gc.collect()
+                torch.cuda.empty_cache()
+
+                stub = worker_pb2_grpc.TensorWorkerStub(channel)
+                sid = stub.CreateSession(worker_pb2.CreateSessionRequest(device="cuda")).session_id
+
+                a = torch.randn((512, 512), dtype=torch.float32)
+                b = torch.randn((512, 512), dtype=torch.float32)
+                tensor_bytes = a.numel() * a.element_size()
+
+                h_a = stub.PutTensor(
+                    worker_pb2.PutTensorRequest(
+                        session_id=sid,
+                        shape=list(a.shape),
+                        dtype="float32",
+                        data=worker_server.tensor_to_bytes(a),
+                    )
+                ).tensor.handle
+                h_b = stub.PutTensor(
+                    worker_pb2.PutTensorRequest(
+                        session_id=sid,
+                        shape=list(b.shape),
+                        dtype="float32",
+                        data=worker_server.tensor_to_bytes(b),
+                    )
+                ).tensor.handle
+
+                # 3-op chain: (A @ B + A) * 2.0 produces 2 intermediates and 1 output.
+                fn = stub.DefineFunction(
+                    worker_pb2.DefineFunctionRequest(
+                        session_id=sid,
+                        name="cuda_chain",
+                        num_inputs=2,
+                        ops=[
+                            worker_pb2.FunctionOp(
+                                op="aten.mm.default",
+                                args=[
+                                    worker_pb2.OpArg(value_slot=0),
+                                    worker_pb2.OpArg(value_slot=1),
+                                ],
+                            ),
+                            worker_pb2.FunctionOp(
+                                op="aten.add.Tensor",
+                                args=[
+                                    worker_pb2.OpArg(value_slot=2),
+                                    worker_pb2.OpArg(value_slot=0),
+                                ],
+                            ),
+                            worker_pb2.FunctionOp(
+                                op="aten.mul.Scalar",
+                                args=[
+                                    worker_pb2.OpArg(value_slot=3),
+                                    worker_pb2.OpArg(float_val=2.0),
+                                ],
+                            ),
+                        ],
+                        output_slots=[4],
+                    )
+                )
+
+                alloc_before = torch.cuda.memory_allocated()
+                call_resp = stub.CallFunction(
+                    worker_pb2.CallFunctionRequest(
+                        session_id=sid, handle=fn.handle, input_handles=[h_a, h_b]
+                    )
+                )
+                self.assertEqual(len(call_resp.outputs), 1)
+                # Only the single output tensor stays allocated; both intermediates were released.
+                self.assertEqual(torch.cuda.memory_allocated() - alloc_before, tensor_bytes)
+
+                got = stub.GetTensor(
+                    worker_pb2.GetTensorRequest(session_id=sid, handle=call_resp.outputs[0].handle)
+                )
+                out = worker_server.bytes_to_tensor(
+                    got.data, list(got.tensor.shape), got.tensor.dtype, torch.device("cpu")
+                )
+                torch.testing.assert_close(out, (a @ b + a) * 2.0, rtol=1e-3, atol=1e-3)
+
+                close_resp = stub.CloseSession(worker_pb2.CloseSessionRequest(session_id=sid))
+                self.assertEqual(close_resp.freed_tensors, 3)
+                self.assertEqual(close_resp.freed_functions, 1)
             finally:
                 channel.close()
                 server.stop(grace=1)

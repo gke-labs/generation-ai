@@ -17,9 +17,10 @@
 """gRPC remote tensor worker for vXPU passthrough execution.
 
 The worker process runs under vxpu-agent supervision and serves the TensorWorker
-gRPC API over the agent-assigned endpoint. Each session owns a table of tensors
-on its target device (CUDA, XLA/TPU, or CPU) and executes torch.ops.aten
-operators on demand under torch.no_grad().
+gRPC API over the agent-assigned endpoint. Each session owns tables of tensors
+and straight-line op-graph functions on its target device (CUDA, XLA/TPU, or
+CPU) and executes torch.ops.aten and torch.ops.vxpu operators under
+torch.no_grad().
 """
 
 from __future__ import annotations
@@ -29,7 +30,7 @@ from collections.abc import Callable, Generator, Sequence
 from concurrent import futures
 import contextlib
 import ctypes
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import gc
 import importlib
 import math
@@ -48,6 +49,9 @@ from . import mtls, worker_pb2, worker_pb2_grpc
 MAX_MESSAGE_BYTES: int = 1024 * 1024 * 1024
 
 _OP_SEGMENT_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9_]+$")
+_ALLOWED_OP_NAMESPACES: tuple[str, ...] = ("aten", "vxpu")
+_vxpu_ops_loaded: bool = False
+_vxpu_ops_lock = threading.Lock()
 _T = TypeVar("_T")
 
 _DTYPES: dict[str, torch.dtype] = {
@@ -171,26 +175,53 @@ def _is_op_overload(obj: object) -> TypeGuard[Callable[..., object]]:
     return isinstance(obj, torch._ops.OpOverload)  # pyright: ignore[reportPrivateUsage]
 
 
-def resolve_aten_op(op_name: str) -> Callable[..., object]:
-    """Resolves an operator named 'aten.<op>' or 'aten.<op>.<overload>' under torch.ops.aten."""
+def _ensure_vxpu_ops_loaded() -> None:
+    """Imports vxpu.ops once so torch.ops.vxpu custom operators are registered."""
+    global _vxpu_ops_loaded
+    if _vxpu_ops_loaded:
+        return
+    with _vxpu_ops_lock:
+        if not _vxpu_ops_loaded:
+            importlib.import_module(".ops", __package__)
+            _vxpu_ops_loaded = True
+
+
+def _resolve_op_in_namespaces(
+    op_name: str,
+    allowed_namespaces: tuple[str, ...],
+) -> Callable[..., object]:
     parts = op_name.split(".")
-    if len(parts) not in (2, 3) or parts[0] != "aten":
-        raise ValueError(f"unsupported operator {op_name!r}; expected aten.<op> or aten.<op>.<overload>")
+    if len(parts) not in (2, 3) or parts[0] not in allowed_namespaces:
+        allowed = " or ".join(f"{ns}.<op>[.<overload>]" for ns in allowed_namespaces)
+        raise ValueError(f"unsupported operator {op_name!r}; expected {allowed}")
     for seg in parts[1:]:
         if not seg or not _OP_SEGMENT_RE.match(seg):
             raise ValueError(f"invalid operator segment {seg!r} in {op_name!r}")
-    aten_ns: object = getattr(torch.ops, "aten")
-    packet: object = getattr(aten_ns, parts[1], None)
+    ns_name = parts[0]
+    if ns_name == "vxpu":
+        _ensure_vxpu_ops_loaded()
+    ns_obj: object = getattr(torch.ops, ns_name)
+    packet: object = getattr(ns_obj, parts[1], None)
     if not _is_op_packet(packet):
-        raise ValueError(f"unknown aten operator {op_name!r}")
+        raise ValueError(f"unknown {ns_name} operator {op_name!r}")
     if len(parts) == 2:
         return packet
     if parts[2] not in packet.overloads():
-        raise ValueError(f"unknown aten overload {op_name!r}")
+        raise ValueError(f"unknown {ns_name} overload {op_name!r}")
     overload: object = getattr(packet, parts[2], None)
     if not _is_op_overload(overload):
-        raise ValueError(f"unknown aten overload {op_name!r}")
+        raise ValueError(f"unknown {ns_name} overload {op_name!r}")
     return overload
+
+
+def resolve_aten_op(op_name: str) -> Callable[..., object]:
+    """Resolves an operator named 'aten.<op>' or 'aten.<op>.<overload>' under torch.ops.aten."""
+    return _resolve_op_in_namespaces(op_name, ("aten",))
+
+
+def resolve_op(op_name: str) -> Callable[..., object]:
+    """Resolves an operator under torch.ops.aten or torch.ops.vxpu."""
+    return _resolve_op_in_namespaces(op_name, _ALLOWED_OP_NAMESPACES)
 
 
 def tensor_to_bytes(tensor: torch.Tensor) -> bytes:
@@ -232,6 +263,10 @@ def _new_tensor_table() -> dict[int, torch.Tensor]:
     return {}
 
 
+def _new_function_table() -> dict[int, _CompiledFunction]:
+    return {}
+
+
 def _is_object_tuple(value: object) -> TypeGuard[tuple[object, ...]]:
     return isinstance(value, tuple)
 
@@ -240,14 +275,52 @@ def _is_object_list(value: object) -> TypeGuard[list[object]]:
     return isinstance(value, list)
 
 
+@dataclass(frozen=True)
+class _CompiledArg:
+    literal: object = None
+    slot: int | None = None
+    items: tuple[_CompiledArg, ...] | None = None
+    is_tuple: bool = False
+
+    def eval(self, slots: list[object]) -> object:
+        if self.slot is not None:
+            return slots[self.slot]
+        if self.items is not None:
+            vals = [item.eval(slots) for item in self.items]
+            return tuple(vals) if self.is_tuple else vals
+        return self.literal
+
+
+@dataclass(frozen=True)
+class _CompiledOp:
+    op_name: str
+    fn: Callable[..., object]
+    args: tuple[_CompiledArg, ...]
+    kwargs: tuple[tuple[str, _CompiledArg], ...]
+    output_start: int
+    unpack_outputs: int
+    release_slots: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
+class _CompiledFunction:
+    name: str
+    num_inputs: int
+    num_slots: int
+    ops: tuple[_CompiledOp, ...]
+    output_slots: tuple[int, ...]
+
+
 @dataclass
 class _Session:
-    """Per-session tensor table bound to a single target device."""
+    """Per-session tensor and function tables bound to a single target device."""
 
     session_id: str
     device: torch.device
     tensors: dict[int, torch.Tensor] = field(default_factory=_new_tensor_table)
     next_handle: int = 1
+    functions: dict[int, _CompiledFunction] = field(default_factory=_new_function_table)
+    next_function_handle: int = 1
     last_used: float = field(default_factory=time.monotonic)
     active_rpcs: int = 0
     closed: bool = False
@@ -274,16 +347,21 @@ class _Session:
                 freed += 1
         return freed
 
+    def store_function(self, fn: _CompiledFunction) -> int:
+        handle = self.next_function_handle
+        self.next_function_handle += 1
+        self.functions[handle] = fn
+        return handle
 
-def decode_arg(arg: worker_pb2.OpArg, session: _Session) -> object:
-    """Decodes a proto OpArg into a Python or PyTorch value within session."""
-    kind = arg.WhichOneof("kind")
-    if kind == "tensor_handle":
-        handle = int(arg.tensor_handle)
-        tensor = session.tensors.get(handle)
-        if tensor is None:
-            raise KeyError(f"tensor handle {handle} not found in session {session.session_id!r}")
-        return tensor
+    def free_function_handles(self, handles: Sequence[int]) -> int:
+        freed = 0
+        for handle in handles:
+            if self.functions.pop(int(handle), None) is not None:
+                freed += 1
+        return freed
+
+
+def _decode_literal_arg(kind: str | None, arg: worker_pb2.OpArg, device: torch.device) -> object:
     if kind == "bool_val":
         return bool(arg.bool_val)
     if kind == "int_val":
@@ -297,15 +375,197 @@ def decode_arg(arg: worker_pb2.OpArg, session: _Session) -> object:
     if kind == "dtype_val":
         return resolve_dtype(arg.dtype_val)
     if kind == "device_val":
-        return session.device if not arg.device_val else resolve_device(arg.device_val)
+        return device if not arg.device_val else resolve_device(arg.device_val)
     if kind == "memory_format_val":
         return _lookup(_MEMORY_FORMATS, "memory_format", arg.memory_format_val)
     if kind == "layout_val":
         return _lookup(_LAYOUTS, "layout", arg.layout_val)
+    raise ValueError("OpArg kind is not set")
+
+
+def decode_arg(arg: worker_pb2.OpArg, session: _Session) -> object:
+    """Decodes a proto OpArg into a Python or PyTorch value within session."""
+    kind = arg.WhichOneof("kind")
+    if kind == "tensor_handle":
+        handle = int(arg.tensor_handle)
+        tensor = session.tensors.get(handle)
+        if tensor is None:
+            raise KeyError(f"tensor handle {handle} not found in session {session.session_id!r}")
+        return tensor
+    if kind == "value_slot":
+        raise ValueError("value_slot is only valid inside DefineFunction")
     if kind == "sequence_val":
         items = [decode_arg(item, session) for item in arg.sequence_val.items]
         return tuple(items) if arg.sequence_val.is_tuple else items
-    raise ValueError("OpArg kind is not set")
+    return _decode_literal_arg(kind, arg, session.device)
+
+
+def _compile_arg(
+    arg: worker_pb2.OpArg,
+    num_slots: int,
+    device: torch.device,
+    used_slots: list[int],
+) -> _CompiledArg:
+    kind = arg.WhichOneof("kind")
+    if kind == "value_slot":
+        slot = int(arg.value_slot)
+        if slot < 0 or slot >= num_slots:
+            avail = f"0..{num_slots - 1}" if num_slots > 0 else "none"
+            raise ValueError(f"value_slot {slot} out of range (available slots: {avail})")
+        used_slots.append(slot)
+        return _CompiledArg(slot=slot)
+    if kind == "tensor_handle":
+        raise ValueError(
+            "tensor_handle is not allowed in DefineFunction; pass tensors via input_handles and value_slot"
+        )
+    if kind == "sequence_val":
+        items = tuple(
+            _compile_arg(item, num_slots, device, used_slots)
+            for item in arg.sequence_val.items
+        )
+        return _CompiledArg(items=items, is_tuple=bool(arg.sequence_val.is_tuple))
+    return _CompiledArg(literal=_decode_literal_arg(kind, arg, device))
+
+
+def _compile_op(
+    op_idx: int,
+    op_proto: worker_pb2.FunctionOp,
+    num_slots: int,
+    device: torch.device,
+    used_slots: list[int],
+) -> _CompiledOp:
+    if not op_proto.op:
+        raise ValueError(f"op[{op_idx}]: op is required")
+    op_fn = resolve_op(op_proto.op)
+    try:
+        args = tuple(_compile_arg(arg, num_slots, device, used_slots) for arg in op_proto.args)
+        kwargs_list: list[tuple[str, _CompiledArg]] = []
+        seen_kwargs: set[str] = set()
+        for named in op_proto.kwargs:
+            if not named.name:
+                raise ValueError("kwarg name must not be empty")
+            if named.name in seen_kwargs:
+                raise ValueError(f"duplicate kwarg {named.name!r}")
+            seen_kwargs.add(named.name)
+            kwargs_list.append(
+                (named.name, _compile_arg(named.value, num_slots, device, used_slots))
+            )
+    except ValueError as e:
+        raise ValueError(f"op[{op_idx}] ({op_proto.op}): {e}") from e
+    return _CompiledOp(
+        op_name=op_proto.op,
+        fn=op_fn,
+        args=args,
+        kwargs=tuple(kwargs_list),
+        output_start=num_slots,
+        unpack_outputs=int(op_proto.unpack_outputs),
+    )
+
+
+def compile_function(
+    request: worker_pb2.DefineFunctionRequest,
+    device: torch.device,
+) -> _CompiledFunction:
+    """Validates and compiles a DefineFunctionRequest into an executable op graph."""
+    num_inputs = int(request.num_inputs)
+    num_slots = num_inputs
+    defined_at: dict[int, int] = {}
+    last_use: dict[int, int] = {}
+    ops: list[_CompiledOp] = []
+
+    for op_idx, op_proto in enumerate(request.ops):
+        used_slots: list[int] = []
+        op = _compile_op(op_idx, op_proto, num_slots, device, used_slots)
+        for slot in used_slots:
+            last_use[slot] = op_idx
+        produced = op.unpack_outputs if op.unpack_outputs > 0 else 1
+        for slot in range(op.output_start, op.output_start + produced):
+            defined_at[slot] = op_idx
+        num_slots += produced
+        ops.append(op)
+
+    output_slots = tuple(int(s) for s in request.output_slots)
+    for out_idx, slot in enumerate(output_slots):
+        if slot < 0 or slot >= num_slots:
+            avail = f"0..{num_slots - 1}" if num_slots > 0 else "none"
+            raise ValueError(
+                f"output_slots[{out_idx}]={slot} out of range (available slots: {avail})"
+            )
+
+    # Release each non-output intermediate slot right after its final consumer
+    # (or right after its defining op if unused) so dead tensors free early.
+    release_after: list[list[int]] = [[] for _ in range(len(ops))]
+    output_slot_set = set(output_slots)
+    for slot, def_idx in defined_at.items():
+        if slot not in output_slot_set:
+            release_after[last_use.get(slot, def_idx)].append(slot)
+
+    compiled_ops = tuple(
+        replace(op, release_slots=tuple(release_after[idx])) for idx, op in enumerate(ops)
+    )
+    return _CompiledFunction(
+        name=request.name,
+        num_inputs=num_inputs,
+        num_slots=num_slots,
+        ops=compiled_ops,
+        output_slots=output_slots,
+    )
+
+
+def execute_function(
+    fn: _CompiledFunction,
+    inputs: Sequence[torch.Tensor],
+) -> list[torch.Tensor]:
+    """Executes a compiled straight-line op graph under torch.no_grad()."""
+    if len(inputs) != fn.num_inputs:
+        raise ValueError(
+            f"function {fn.name or '<unnamed>'!r} expects {fn.num_inputs} inputs, got {len(inputs)}"
+        )
+    slots: list[object] = [None] * fn.num_slots
+    for idx, tensor in enumerate(inputs):
+        slots[idx] = tensor
+
+    with torch.no_grad():
+        for op_idx, op in enumerate(fn.ops):
+            args = [a.eval(slots) for a in op.args]
+            kwargs = {k: v.eval(slots) for k, v in op.kwargs}
+            try:
+                raw_out = op.fn(*args, **kwargs)
+            except (TypeError, ValueError, IndexError) as e:
+                raise ValueError(f"op[{op_idx}] ({op.op_name}): {e}") from e
+            except RuntimeError as e:
+                raise RuntimeError(f"op[{op_idx}] ({op.op_name}): {e}") from e
+
+            if op.unpack_outputs > 0:
+                if not (_is_object_tuple(raw_out) or _is_object_list(raw_out)):
+                    raise ValueError(
+                        f"op[{op_idx}] ({op.op_name}): expected tuple or list of length "
+                        f"{op.unpack_outputs}, got {type(raw_out).__name__}"
+                    )
+                if len(raw_out) != op.unpack_outputs:
+                    raise ValueError(
+                        f"op[{op_idx}] ({op.op_name}): expected {op.unpack_outputs} outputs, "
+                        f"got {len(raw_out)}"
+                    )
+                for offset, item in enumerate(raw_out):
+                    slots[op.output_start + offset] = item
+                item = None
+            else:
+                slots[op.output_start] = raw_out
+            raw_out = None
+
+            for dead_slot in op.release_slots:
+                slots[dead_slot] = None
+
+    outputs: list[torch.Tensor] = []
+    for out_idx, out_slot in enumerate(fn.output_slots):
+        val = slots[out_slot]
+        if not isinstance(val, torch.Tensor):
+            raise TypeError(
+                f"output[{out_idx}] (slot {out_slot}) produced {type(val).__name__}, expected torch.Tensor"
+            )
+        outputs.append(val)
+    return outputs
 
 
 def encode_result(value: object, session: _Session) -> worker_pb2.OpResult:
@@ -345,7 +605,7 @@ def _release_device_memory(device: torch.device) -> None:
 
 
 class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
-    """Serves session-scoped remote tensor storage and aten execution over gRPC."""
+    """Serves session-scoped remote tensor storage, op execution, and op-graph functions over gRPC."""
 
     def __init__(self, default_device: str = "", keep_alive_s: int = 3600) -> None:
         if default_device:
@@ -381,6 +641,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                 if session.tensors:
                     freed_devices.setdefault(session.device.type, session.device)
                 session.tensors.clear()
+                session.functions.clear()
         if freed_devices:
             for dev in freed_devices.values():
                 _release_device_memory(dev)
@@ -400,6 +661,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                 with session.lock:
                     session.closed = True
                     session.tensors.clear()
+                    session.functions.clear()
                 _release_device_memory(session.device)
 
     @contextlib.contextmanager
@@ -442,19 +704,24 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         request: worker_pb2.CloseSessionRequest,
         context: grpc.ServicerContext,
     ) -> worker_pb2.CloseSessionResponse:
-        """Closes a session, drops all live tensors, and reclaims device memory."""
+        """Closes a session, drops all live tensors and functions, and reclaims device memory."""
         if not request.session_id:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, "session_id is required")
         with self._lock:
             session = self._sessions.pop(request.session_id, None)
         if session is None:
-            return worker_pb2.CloseSessionResponse(freed_tensors=0)
+            return worker_pb2.CloseSessionResponse(freed_tensors=0, freed_functions=0)
         with session.lock:
             session.closed = True
-            freed = len(session.tensors)
+            freed_tensors = len(session.tensors)
+            freed_functions = len(session.functions)
             session.tensors.clear()
+            session.functions.clear()
         _release_device_memory(session.device)
-        return worker_pb2.CloseSessionResponse(freed_tensors=freed)
+        return worker_pb2.CloseSessionResponse(
+            freed_tensors=freed_tensors,
+            freed_functions=freed_functions,
+        )
 
     def PutTensor(
         self,
@@ -512,12 +779,12 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         request: worker_pb2.RunOpRequest,
         context: grpc.ServicerContext,
     ) -> worker_pb2.RunOpResponse:
-        """Executes a torch.ops.aten operator on session tensors under torch.no_grad()."""
+        """Executes a torch.ops.aten or torch.ops.vxpu operator on session tensors under torch.no_grad()."""
         with self._use_session(request.session_id, context) as session:
             if not request.op:
                 context.abort(grpc.StatusCode.INVALID_ARGUMENT, "op is required")
             try:
-                op_fn = resolve_aten_op(request.op)
+                op_fn = resolve_op(request.op)
             except ValueError as e:
                 context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
             with session.lock:
@@ -576,6 +843,88 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                 except RuntimeError as e:
                     context.abort(grpc.StatusCode.INTERNAL, str(e))
         return worker_pb2.SyncResponse()
+
+    def DefineFunction(
+        self,
+        request: worker_pb2.DefineFunctionRequest,
+        context: grpc.ServicerContext,
+    ) -> worker_pb2.DefineFunctionResponse:
+        """Validates and registers a straight-line op-graph function in the session."""
+        with self._use_session(request.session_id, context) as session:
+            try:
+                fn = compile_function(request, session.device)
+            except ValueError as e:
+                context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
+            except RuntimeError as e:
+                context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(e))
+            with session.lock:
+                if session.closed:
+                    context.abort(grpc.StatusCode.NOT_FOUND, f"session {session.session_id!r} not found")
+                handle = session.store_function(fn)
+        return worker_pb2.DefineFunctionResponse(
+            handle=handle,
+            name=fn.name,
+            num_inputs=fn.num_inputs,
+            num_outputs=len(fn.output_slots),
+        )
+
+    def CallFunction(
+        self,
+        request: worker_pb2.CallFunctionRequest,
+        context: grpc.ServicerContext,
+    ) -> worker_pb2.CallFunctionResponse:
+        """Executes a defined op-graph function on session tensor handles in one RPC."""
+        with self._use_session(request.session_id, context) as session:
+            with session.lock:
+                if session.closed:
+                    context.abort(grpc.StatusCode.NOT_FOUND, f"session {session.session_id!r} not found")
+                fn = session.functions.get(int(request.handle))
+                if fn is None:
+                    context.abort(
+                        grpc.StatusCode.NOT_FOUND,
+                        f"function handle {request.handle} not found in session {request.session_id!r}",
+                    )
+                assert fn is not None
+                label = fn.name or f"handle={request.handle}"
+                if len(request.input_handles) != fn.num_inputs:
+                    context.abort(
+                        grpc.StatusCode.INVALID_ARGUMENT,
+                        f"function {label} expects {fn.num_inputs} inputs, "
+                        f"got {len(request.input_handles)}",
+                    )
+                inputs: list[torch.Tensor] = []
+                for handle in request.input_handles:
+                    tensor = session.tensors.get(int(handle))
+                    if tensor is None:
+                        context.abort(
+                            grpc.StatusCode.NOT_FOUND,
+                            f"tensor handle {handle} not found in session {request.session_id!r}",
+                        )
+                    assert tensor is not None
+                    inputs.append(tensor)
+                try:
+                    out_tensors = execute_function(fn, inputs)
+                except (TypeError, ValueError, IndexError) as e:
+                    context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"function {label}: {e}")
+                except RuntimeError as e:
+                    context.abort(grpc.StatusCode.INTERNAL, f"function {label}: {e}")
+                if request.free_handles:
+                    session.free_handles(list(request.free_handles))
+                outputs = [session.store_tensor(tensor) for tensor in out_tensors]
+        return worker_pb2.CallFunctionResponse(outputs=outputs)
+
+    def FreeFunctions(
+        self,
+        request: worker_pb2.FreeFunctionsRequest,
+        context: grpc.ServicerContext,
+    ) -> worker_pb2.FreeFunctionsResponse:
+        """Releases function handles from the session."""
+        with self._use_session(request.session_id, context) as session:
+            with session.lock:
+                if session.closed:
+                    context.abort(grpc.StatusCode.NOT_FOUND, f"session {session.session_id!r} not found")
+                freed = session.free_function_handles(list(request.handles))
+        return worker_pb2.FreeFunctionsResponse(freed_count=freed)
 
 
 def create_server(
