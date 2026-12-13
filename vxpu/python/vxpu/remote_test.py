@@ -655,6 +655,15 @@ class TestRemoteFrontend(unittest.TestCase):
             assert leaf.grad is not None
             torch.testing.assert_close(leaf.grad.cpu(), torch.tensor([2.0, 4.0, 6.0]))
 
+            # torch.as_tensor(cpu_tensor, device="cuda") preserves the autograd edge back to cpu_tensor.
+            as_src = torch.randn((2, 4), requires_grad=True)
+            as_rem = torch.as_tensor(as_src, device="cuda")
+            self.assertIsInstance(as_rem, remote.RemoteTensor)
+            self.assertTrue(as_rem.requires_grad)
+            _backward((as_rem * 3.0).sum())
+            assert as_src.grad is not None
+            torch.testing.assert_close(as_src.grad, torch.full_like(as_src, 3.0))
+
             # Worker strides propagate so transpose().contiguous().view() and detach() behave like PyTorch.
             t4d = torch.randn((2, 4, 6, 8), device="cuda")
             transposed = t4d.transpose(1, 2)
@@ -782,11 +791,32 @@ class TestRemoteFrontend(unittest.TestCase):
             for (_, rem_p), (_, ref_p) in zip(rem_amp.named_parameters(), ref_amp.named_parameters()):
                 torch.testing.assert_close(rem_p.detach().cpu(), ref_p.detach(), atol=1e-2, rtol=5e-2)
 
-            # 4. Nested autocast(enabled=False) and pure bfloat16 model + AdamW step.
+            # 4. Nested autocast(enabled=False), @ operator, out= updates, positional dtype, and bfloat16 training.
             lin_x = torch.randn((2, 4), device="cuda")
             lin_w = torch.randn((4, 4), device="cuda")
+            out_fp32 = torch.zeros((2, 4), device="cuda", dtype=torch.float32)
+            bf16_vals = torch.ones((2, 4), device="cuda", dtype=torch.bfloat16)
+            out_bf16 = torch.zeros((4,), device="cuda", dtype=torch.bfloat16)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                 self.assertEqual(torch.nn.functional.linear(lin_x, lin_w).dtype, torch.bfloat16)
+                mm_out = lin_x @ lin_w
+                self.assertEqual(mm_out.dtype, torch.bfloat16)
+                mixed_mm = mm_out @ lin_w
+                self.assertEqual(mixed_mm.dtype, torch.bfloat16)
+                torch.testing.assert_close(
+                    mm_out.cpu(),
+                    lin_x.cpu().to(torch.bfloat16) @ lin_w.cpu().to(torch.bfloat16),
+                    atol=1e-2,
+                    rtol=1e-2,
+                )
+                ret_mm = torch.matmul(lin_x, lin_w, out=out_fp32)
+                self.assertIs(ret_mm, out_fp32)
+                torch.testing.assert_close(out_fp32.cpu(), lin_x.cpu() @ lin_w.cpu(), atol=1e-5, rtol=1e-5)
+                ret_sum = torch.sum(bf16_vals, dim=0, out=out_bf16)
+                self.assertIs(ret_sum, out_bf16)
+                torch.testing.assert_close(out_bf16.cpu(), torch.full((4,), 2.0, dtype=torch.bfloat16))
+                self.assertEqual(bf16_vals.softmax(0).dtype, torch.float32)
+                self.assertEqual(bf16_vals.softmax(0, torch.bfloat16).dtype, torch.bfloat16)
                 with torch.amp.autocast("cuda", enabled=False):
                     self.assertEqual(torch.nn.functional.linear(lin_x, lin_w).dtype, torch.float32)
                 self.assertEqual(torch.nn.functional.linear(lin_x, lin_w).dtype, torch.bfloat16)

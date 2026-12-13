@@ -879,10 +879,13 @@ optimizer updates back to the worker. Cross-device transfers preserve autograd
 edges, `scaled_dot_product_attention` decomposes through autograd when any
 input requires gradients, and `torch.amp.autocast("cuda", ...)` casts remote
 floating-point inputs above autograd so forward and backward dtypes stay
-aligned. A narrowly scoped, reversible `torch.cuda` shim supports device,
-`bfloat16`, and RNG queries on GPU-less hosts and restores every attribute on
-`vxpu.remote.disable()`. Garbage-collected `RemoteTensor` handles piggyback
-onto `RunOp.free_handles` and flush in batches via `FreeTensors`.
+aligned. A narrowly scoped, reversible `torch.cuda` shim supports device, `bfloat16`,
+and RNG queries on GPU-less hosts and restores every attribute on
+`vxpu.remote.disable()`. The RNG shim provides client-local compatibility so
+seeding and checkpoint helpers do not fail on GPU-less hosts; it does not seed
+random ops executed on the remote worker. Garbage-collected `RemoteTensor`
+handles piggyback onto `RunOp.free_handles` and flush in batches via
+`FreeTensors`.
 
 **Machine discovery and verification (#663).** The coordinator queries the
 agent (`DescribeMachine`) to learn the machine's hardware facts and the

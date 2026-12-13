@@ -42,7 +42,9 @@ _GRPC_OPTIONS = [
     ("grpc.keepalive_permit_without_calls", 1),
 ]
 _AUTOCAST_LOW_PRECISION: frozenset[object] = frozenset({
-    torch.nn.functional.linear, torch.matmul, torch.Tensor.matmul, torch.mm, torch.Tensor.mm,
+    torch.nn.functional.linear, torch.matmul, torch.Tensor.matmul,
+    torch.Tensor.__matmul__, torch.Tensor.__rmatmul__,
+    torch.mm, torch.Tensor.mm,
     torch.bmm, torch.Tensor.bmm, torch.addmm, torch.Tensor.addmm, torch.baddbmm, torch.Tensor.baddbmm,
     torch.addbmm, torch.Tensor.addbmm, torch.mv, torch.Tensor.mv, torch.addmv, torch.Tensor.addmv,
     torch.nn.functional.conv1d, torch.nn.functional.conv2d, torch.nn.functional.conv3d,
@@ -125,12 +127,12 @@ def _cast_remote_floats(value: object, target_dtype: torch.dtype, from_dtypes: t
 def _apply_autocast(
     func: object, args: tuple[object, ...], kw: dict[str, object]
 ) -> tuple[tuple[object, ...], dict[str, object]]:
-    if not torch.is_autocast_enabled("cuda"):
+    if not torch.is_autocast_enabled("cuda") or kw.get("out") is not None:
         return args, kw
     if func in _AUTOCAST_LOW_PRECISION:
         target = torch.get_autocast_dtype("cuda")
         from_dtypes: tuple[torch.dtype, ...] = (torch.float32,)
-    elif func in _AUTOCAST_FP32 and kw.get("dtype") is None:
+    elif func in _AUTOCAST_FP32 and kw.get("dtype") is None and not any(isinstance(a, torch.dtype) for a in args):
         target = torch.float32
         from_dtypes = (torch.bfloat16, torch.float16)
     else:
@@ -501,18 +503,18 @@ class _RemoteFunctionMode(TorchFunctionMode):
             tolist_fn: Callable[[], object] = getattr(first.session.get_tensor(first), "tolist")
             return tolist_fn()
         if func in (torch.tensor, torch.as_tensor) and _check_cuda(kw.get("device")):
-            if isinstance(first, RemoteTensor):
-                dt = kw.get("dtype")
-                dtype = dt if isinstance(dt, torch.dtype) else None
-                if func is torch.tensor:
-                    copied = _transfer(self._session, first, _REMOTE_DEVICE, dtype, True, None)
-                    assert copied is not None
-                    if kw.get("requires_grad"):
-                        copied.requires_grad_(True)
-                    return copied
+            dt = args[1] if func is torch.as_tensor and len(args) > 1 else kw.get("dtype")
+            dtype = dt if isinstance(dt, torch.dtype) else None
+            if func is torch.as_tensor and isinstance(first, torch.Tensor):
                 moved = _move_tensor(self._session, first, _REMOTE_DEVICE, dtype, False, None)
                 assert moved is not None
                 return moved
+            if isinstance(first, RemoteTensor):
+                copied = _transfer(self._session, first, _REMOTE_DEVICE, dtype, True, None)
+                assert copied is not None
+                if kw.get("requires_grad"):
+                    copied.requires_grad_(True)
+                return copied
             kw["device"] = "cpu"
             cpu_t = func(*args, **kw)
             assert isinstance(cpu_t, torch.Tensor)
@@ -543,7 +545,12 @@ class _RemoteDispatchMode(TorchDispatchMode):
 
 @contextlib.contextmanager
 def _cuda_shim(session: RemoteSession) -> Generator[None, None, None]:
-    """Installs a narrowly scoped, reversible torch.cuda shim on GPU-less hosts only."""
+    """Installs a narrowly scoped, reversible torch.cuda shim on GPU-less hosts only.
+
+    The RNG shims back torch.cuda seed and state calls with a client-local
+    torch.Generator for compatibility on GPU-less hosts; they do not seed or
+    synchronize random ops executed on the remote TensorWorker.
+    """
     if torch.cuda.is_available():
         yield
         return
@@ -617,7 +624,7 @@ def _cuda_shim(session: RemoteSession) -> Generator[None, None, None]:
     }
     saved = {k: getattr(torch.cuda, k) for k in overrides}
     cuda_random = torch.cuda.random
-    saved_rng = {k: getattr(cuda_random, k) for k in rng_overrides if hasattr(cuda_random, k)}
+    saved_rng = {k: getattr(cuda_random, k) for k in rng_overrides}
     for k, v in overrides.items():
         setattr(torch.cuda, k, v)
     for k in saved_rng:
