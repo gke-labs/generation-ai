@@ -46,6 +46,8 @@ from .kernels.int4_linear import validate_int4_linear_args
 from .kernels.int4_moe import validate_int4_moe_args
 from .kernels.int4_moe_swiglu import validate_int4_moe_swiglu_args
 from .kernels.moe_topk_softmax import validate_moe_topk_softmax_args
+from .kernels.paged_gqa_attention import validate_paged_gqa_attention_args
+from .kernels.paged_kv_write import validate_paged_kv_write_args
 from .plan import default_plan, implementation
 
 
@@ -1646,6 +1648,218 @@ def _(
     return q.new_empty(q.shape)
 
 
+# ---------------------------------------------------------------------------
+# paged_kv_write: scatter new K/V tokens into physical KV page pools
+
+
+@custom_op("vxpu::paged_kv_write", mutates_args=("k_pool", "v_pool"))
+def paged_kv_write(
+    k: torch.Tensor,
+    v: torch.Tensor,
+    k_pool: torch.Tensor,
+    v_pool: torch.Tensor,
+    block_table: torch.Tensor,
+    cache_position: torch.Tensor,
+) -> None:
+    """Scatters K and V tokens into physical KV page pool slots.
+
+    Writes k and v [B, Hkv, M, D] into k_pool and v_pool
+    [num_pages, Hkv, page_size, D] at physical page block_table[b, pos // page_size]
+    and slot pos % page_size for each pos in cache_position [M]. Entries with
+    pos < 0, pos >= max_blocks * page_size, or an out-of-range physical page
+    index are skipped without modifying the pools.
+    """
+    validate_paged_kv_write_args(k, v, k_pool, v_pool, block_table, cache_position)
+    if k.is_meta:
+        return
+    select("vxpu::paged_kv_write", k, v, k_pool, v_pool, block_table, cache_position).fn(
+        k, v, k_pool, v_pool, block_table, cache_position
+    )
+
+
+def _paged_kv_write_context(
+    k: torch.Tensor,
+    v: torch.Tensor,
+    k_pool: torch.Tensor,
+    v_pool: torch.Tensor,
+    block_table: torch.Tensor,
+    cache_position: torch.Tensor,
+) -> tuple[str, str, dict[str, Any]]:
+    bsz, hkv, seq_len, head_dim = k.shape
+    num_pages, page_size = int(k_pool.shape[0]), int(k_pool.shape[2])
+    return (
+        k.device.type,
+        f"{bsz}x{seq_len} hkv={hkv} d={head_dim} pages={num_pages} ps={page_size}",
+        {"rows": bsz * seq_len, "head_dim": int(head_dim)},
+    )
+
+
+@implementation(
+    "vxpu::paged_kv_write",
+    "reference",
+    when="computes physical page and slot indices from block_table and cache_position and writes K/V into the pools",
+    reference=True,
+)
+def _paged_kv_write_reference(
+    k: torch.Tensor,
+    v: torch.Tensor,
+    k_pool: torch.Tensor,
+    v_pool: torch.Tensor,
+    block_table: torch.Tensor,
+    cache_position: torch.Tensor,
+) -> None:
+    bsz, hkv, seq_len, num_pages, page_size, max_blocks, head_dim = validate_paged_kv_write_args(
+        k, v, k_pool, v_pool, block_table, cache_position
+    )
+    if seq_len == 0:
+        return
+    s_cap = max_blocks * page_size
+    pos = cache_position.to(torch.int64)
+    pos_valid = (pos >= 0) & (pos < s_cap)
+    safe_pos = torch.where(pos_valid, pos, 0)
+    block_idx = torch.div(safe_pos, page_size, rounding_mode="floor")
+    slot_idx = torch.remainder(safe_pos, page_size)
+    phys_pages = block_table[:, block_idx].to(torch.int64)
+    slot_2d = slot_idx.unsqueeze(0).expand_as(phys_pages)
+    valid = pos_valid.unsqueeze(0) & (phys_pages >= 0) & (phys_pages < num_pages)
+
+    # Route invalid entries to (page=0, slot=0) without dynamic shapes (so make_fx/export stay static),
+    # then deterministically restore (0, 0) or apply the valid write targeting (0, 0) so invalid
+    # entries can never clobber either the previous value or a valid write at (0, 0).
+    old_k0 = k_pool[0, :, 0, :].clone()
+    old_v0 = v_pool[0, :, 0, :].clone()
+    safe_phys = torch.where(valid, phys_pages, 0)
+    safe_slot = torch.where(valid, slot_2d, 0)
+    k_t = k.transpose(1, 2)
+    v_t = v.transpose(1, 2)
+    valid_4d = valid.unsqueeze(-1).unsqueeze(-1)
+    k_pool[safe_phys, :, safe_slot, :] = torch.where(valid_4d, k_t, old_k0.view(1, 1, hkv, head_dim))
+    v_pool[safe_phys, :, safe_slot, :] = torch.where(valid_4d, v_t, old_v0.view(1, 1, hkv, head_dim))
+
+    targets_zero = (valid & (safe_phys == 0) & (safe_slot == 0)).reshape(-1)
+    has_zero = targets_zero.any()
+    flat_idx = torch.arange(bsz * seq_len, device=k.device, dtype=torch.int64)
+    last_zero_idx = torch.where(targets_zero, flat_idx, -1).max().clamp(min=0).unsqueeze(0)
+    k_flat = k_t.reshape(bsz * seq_len, hkv, head_dim)
+    v_flat = v_t.reshape(bsz * seq_len, hkv, head_dim)
+    k_pool[0, :, 0, :] = torch.where(has_zero, k_flat.index_select(0, last_zero_idx).squeeze(0), old_k0)
+    v_pool[0, :, 0, :] = torch.where(has_zero, v_flat.index_select(0, last_zero_idx).squeeze(0), old_v0)
+
+
+@paged_kv_write.register_fake
+def _(
+    k: torch.Tensor,
+    v: torch.Tensor,
+    k_pool: torch.Tensor,
+    v_pool: torch.Tensor,
+    block_table: torch.Tensor,
+    cache_position: torch.Tensor,
+) -> None:
+    validate_paged_kv_write_args(k, v, k_pool, v_pool, block_table, cache_position)
+
+
+# ---------------------------------------------------------------------------
+# paged_gqa_attention: grouped-query causal attention over paged KV pools
+
+
+@custom_op("vxpu::paged_gqa_attention", mutates_args=())  # pure tensor work on every device: capturable
+def paged_gqa_attention(
+    q: torch.Tensor,
+    k_pool: torch.Tensor,
+    v_pool: torch.Tensor,
+    block_table: torch.Tensor,
+    cache_position: torch.Tensor,
+    scale: float,
+) -> torch.Tensor:
+    """Computes causal grouped-query attention over paged KV pools.
+
+    Accepts queries q [B, Hq, M, D], page pools k_pool and v_pool
+    [num_pages, Hkv, page_size, D], per-sequence block_table [B, max_blocks],
+    per-token cache_position [M], and positive attention scale. Query m attends
+    to logical KV positions j <= cache_position[m]; query rows with
+    cache_position[m] < 0 return zeros. Returns [B, Hq, M, D] in q.dtype.
+    """
+    validate_paged_gqa_attention_args(q, k_pool, v_pool, block_table, cache_position, scale)
+    if q.is_meta:
+        return q.new_empty(q.shape)
+    return select("vxpu::paged_gqa_attention", q, k_pool, v_pool, block_table, cache_position, scale).fn(
+        q, k_pool, v_pool, block_table, cache_position, scale
+    )
+
+
+def _paged_gqa_attention_context(
+    q: torch.Tensor,
+    k_pool: torch.Tensor,
+    v_pool: torch.Tensor,
+    block_table: torch.Tensor,
+    cache_position: torch.Tensor,
+    scale: float,
+) -> tuple[str, str, dict[str, Any]]:
+    bsz, hq, seq_len, head_dim = q.shape
+    num_pages, hkv, page_size = int(k_pool.shape[0]), int(k_pool.shape[1]), int(k_pool.shape[2])
+    return (
+        q.device.type,
+        f"{bsz}x{seq_len} hq={hq} hkv={hkv} d={head_dim} pages={num_pages} ps={page_size}",
+        {"rows": bsz * seq_len, "head_dim": int(head_dim)},
+    )
+
+
+@implementation(
+    "vxpu::paged_gqa_attention",
+    "reference",
+    when="gathers logical KV entries through block_table, masks beyond cache_position, and calls PyTorch SDPA with GQA",
+    reference=True,
+)
+def _paged_gqa_attention_reference(
+    q: torch.Tensor,
+    k_pool: torch.Tensor,
+    v_pool: torch.Tensor,
+    block_table: torch.Tensor,
+    cache_position: torch.Tensor,
+    scale: float,
+) -> torch.Tensor:
+    bsz, hq, hkv, seq_len, num_pages, page_size, max_blocks, head_dim = validate_paged_gqa_attention_args(
+        q, k_pool, v_pool, block_table, cache_position, scale
+    )
+    if seq_len == 0:
+        return q.new_empty(q.shape)
+    s_cap = max_blocks * page_size
+    positions = torch.arange(s_cap, device=q.device, dtype=cache_position.dtype)
+    active_tok = (positions <= cache_position.max()).view(1, 1, s_cap, 1)
+    phys = block_table.to(torch.int64).clamp(0, num_pages - 1)
+    k = k_pool[phys].permute(0, 2, 1, 3, 4).reshape(bsz, hkv, s_cap, head_dim)
+    v = v_pool[phys].permute(0, 2, 1, 3, 4).reshape(bsz, hkv, s_cap, head_dim)
+    zero = torch.zeros((), dtype=k.dtype, device=k.device)
+    k = torch.where(active_tok, k, zero)
+    v = torch.where(active_tok, v, zero)
+    row_valid = (cache_position >= 0).view(1, 1, seq_len, 1)
+    attn_mask = (positions.unsqueeze(0) <= cache_position.unsqueeze(1)).unsqueeze(0).unsqueeze(0)
+    # Unmask slot 0 for negative-position rows so SDPA softmax avoids 0/0 NaNs, then zero those rows.
+    safe_attn_mask = attn_mask | (~row_valid & (positions.view(1, 1, 1, s_cap) == 0))
+    out = torch.nn.functional.scaled_dot_product_attention(
+        q,
+        k,
+        v,
+        attn_mask=safe_attn_mask,
+        scale=scale,
+        enable_gqa=hq != hkv,
+    )
+    return torch.where(row_valid, out, zero).contiguous()
+
+
+@paged_gqa_attention.register_fake
+def _(
+    q: torch.Tensor,
+    k_pool: torch.Tensor,
+    v_pool: torch.Tensor,
+    block_table: torch.Tensor,
+    cache_position: torch.Tensor,
+    scale: float,
+) -> torch.Tensor:
+    validate_paged_gqa_attention_args(q, k_pool, v_pool, block_table, cache_position, scale)
+    return q.new_empty(q.shape)
+
+
 @implementation("vxpu::read", "reference",
                 when="reads every byte into registers and sums to a scalar", reference=True)
 def _read_reference(x):
@@ -1691,6 +1905,8 @@ SELECTION = {
     "vxpu::fp8_grouped_linear": _grouped_context,
     "vxpu::fused_qk_norm_rope": _fused_qk_norm_rope_context,
     "vxpu::gqa_attention": _gqa_attention_context,
+    "vxpu::paged_kv_write": _paged_kv_write_context,
+    "vxpu::paged_gqa_attention": _paged_gqa_attention_context,
     "vxpu::hc_sinkhorn": _sinkhorn_context,
     "vxpu::head_linear": _head_context,
     "vxpu::rotary": _rotary_context,
