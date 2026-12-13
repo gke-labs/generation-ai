@@ -40,12 +40,14 @@ This file provides context and instructions for LLM coding agents working on the
 
 ## Tests
 
-- Write tests that verify real behavior and realistic failure modes rather than checking static constants, embedded CSS strings, or hardcoded HTML template copy.
-- Because Go is a compiled language, tests that merely mirror code structure add no value (the compiler already catches that). In Go, correctness comes mostly from compiling, vetting, and linting plus the e2e suites under `tests/e2e`.
-- Prefer end-to-end tests over unit tests, reserving unit tests for truly complicated logic (such as a bin-packing algorithm).
-- Avoid adding test-only constructor seams or heavy fake scaffolding just to unit-test simple wiring fixes.
-- In Python, which has no strict compiler, add a unit test only for behavior that no e2e test reaches.
-- Keep test code (`*_test.py`, `*_test.go`) correct and readable, at a lower bar than production code. Skip input validation beyond what catches real mistakes, keep the structure simple, and do not write tests for test code.
+**Catch failures with real code in the e2e and GPU suites.** The suites under `tests/e2e` and `dev/ci/gpu` run in CI and exercise real components together. Do not rebuild the system out of fakes to prove what those suites already cover.
+
+- **Test the outcome, not the implementation.** Verify real behavior and realistic failure modes instead of checking static constants, embedded CSS strings, or hardcoded HTML template copy. Avoid tests that mirror internal call sequences, mock every collaborator, or duplicate the same wiring check across multiple layers.
+- **Keep tests in proportion to the change.** Write a short input-and-output unit test for tricky logic, such as a bin-packing algorithm or a parser with edge cases. Do not add test-only constructor seams or hundreds of lines of fake scaffolding for a small change. Every future change has to carry that test code.
+- **Extend existing suites first.** When the e2e or GPU suites do not reach a failure, extend the existing suite with the fault, workload, or assertion instead of writing a large mocked unit-test scenario.
+- **Ask which existing suite catches the regression.** For a fix, name the existing suite that catches the regression in the commit message. Skip adding a new unit test when an existing suite already covers the failure, and add one only when the test is small.
+- **Rely on the Go compiler and keep Python unit tests narrow.** In Go, compiling, vetting, and linting already catch structural errors, so a unit test must verify real behavior to earn its place. In Python, which lacks a strict compiler, add a unit test only for behavior that no e2e test reaches.
+- **Keep test code simple.** Keep `*_test.py` and `*_test.go` files correct and readable at a lower bar than production code. Skip input validation beyond what catches real mistakes, keep the structure simple, and do not write tests for test code.
 
 ## Writing
 
