@@ -36,6 +36,13 @@ class Telemetry(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     TELEMETRY_SUMMARY: _ClassVar[Telemetry]
     TELEMETRY_TRACE: _ClassVar[Telemetry]
 
+class FinishReason(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    FINISH_REASON_UNSPECIFIED: _ClassVar[FinishReason]
+    FINISH_REASON_EOS: _ClassVar[FinishReason]
+    FINISH_REASON_LENGTH: _ClassVar[FinishReason]
+    FINISH_REASON_CACHE_LIMIT: _ClassVar[FinishReason]
+
 class LoadState(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
     LOAD_STATE_NONE: _ClassVar[LoadState]
@@ -104,6 +111,10 @@ JOB_PHASE_FAILED: JobPhase
 TELEMETRY_NONE: Telemetry
 TELEMETRY_SUMMARY: Telemetry
 TELEMETRY_TRACE: Telemetry
+FINISH_REASON_UNSPECIFIED: FinishReason
+FINISH_REASON_EOS: FinishReason
+FINISH_REASON_LENGTH: FinishReason
+FINISH_REASON_CACHE_LIMIT: FinishReason
 LOAD_STATE_NONE: LoadState
 LOAD_STATE_LOADING: LoadState
 LOAD_STATE_READY: LoadState
@@ -406,8 +417,8 @@ class ChatResponse(_message.Message):
     ms_per_token: float
     peak_gpu_bytes: int
     speculation: SpeculationStats
-    finish_reason: str
-    def __init__(self, text: _Optional[str] = ..., session_tokens: _Optional[int] = ..., new_prompt_tokens: _Optional[int] = ..., generated: _Optional[int] = ..., prefill_ms: _Optional[float] = ..., ms_per_token: _Optional[float] = ..., peak_gpu_bytes: _Optional[int] = ..., speculation: _Optional[_Union[SpeculationStats, _Mapping]] = ..., finish_reason: _Optional[str] = ...) -> None: ...
+    finish_reason: FinishReason
+    def __init__(self, text: _Optional[str] = ..., session_tokens: _Optional[int] = ..., new_prompt_tokens: _Optional[int] = ..., generated: _Optional[int] = ..., prefill_ms: _Optional[float] = ..., ms_per_token: _Optional[float] = ..., peak_gpu_bytes: _Optional[int] = ..., speculation: _Optional[_Union[SpeculationStats, _Mapping]] = ..., finish_reason: _Optional[_Union[FinishReason, str]] = ...) -> None: ...
 
 class ExecuteChatRequest(_message.Message):
     __slots__ = ("request", "telemetry")
@@ -465,7 +476,7 @@ class GenerateResponse(_message.Message):
     SPECULATION_FIELD_NUMBER: _ClassVar[int]
     token_ids: _containers.RepeatedScalarFieldContainer[int]
     done: bool
-    finish_reason: str
+    finish_reason: FinishReason
     prompt_tokens: int
     prefilled_tokens: int
     generated: int
@@ -473,7 +484,7 @@ class GenerateResponse(_message.Message):
     ms_per_token: float
     peak_gpu_bytes: int
     speculation: SpeculationStats
-    def __init__(self, token_ids: _Optional[_Iterable[int]] = ..., done: _Optional[bool] = ..., finish_reason: _Optional[str] = ..., prompt_tokens: _Optional[int] = ..., prefilled_tokens: _Optional[int] = ..., generated: _Optional[int] = ..., prefill_ms: _Optional[float] = ..., ms_per_token: _Optional[float] = ..., peak_gpu_bytes: _Optional[int] = ..., speculation: _Optional[_Union[SpeculationStats, _Mapping]] = ...) -> None: ...
+    def __init__(self, token_ids: _Optional[_Iterable[int]] = ..., done: _Optional[bool] = ..., finish_reason: _Optional[_Union[FinishReason, str]] = ..., prompt_tokens: _Optional[int] = ..., prefilled_tokens: _Optional[int] = ..., generated: _Optional[int] = ..., prefill_ms: _Optional[float] = ..., ms_per_token: _Optional[float] = ..., peak_gpu_bytes: _Optional[int] = ..., speculation: _Optional[_Union[SpeculationStats, _Mapping]] = ...) -> None: ...
 
 class DecodeKernelEvent(_message.Message):
     __slots__ = ("name", "segment", "start_us", "duration_us", "order", "stream")
