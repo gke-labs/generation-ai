@@ -766,39 +766,36 @@ func (s *Server) getOrStartPod(ctx context.Context, modelID string, want *Placem
 
 		// Build pod spec from the placement decision.
 		var nodeSelector map[string]string
+		var tolerations []corev1.Toleration
 		var resources corev1.ResourceRequirements
 		var containerEnv []corev1.EnvVar
 
 		if placement.IsAccelerator() {
-			nodeSelector = map[string]string{
-				"cloud.google.com/gke-accelerator": placement.Accelerator,
-			}
+			accelSpec := buildAcceleratorPodSpec(placement)
+			nodeSelector = accelSpec.NodeSelector
+			tolerations = accelSpec.Tolerations
 			resources = corev1.ResourceRequirements{
 				Requests: corev1.ResourceList{
 					corev1.ResourceCPU:    placement.CPU,
 					corev1.ResourceMemory: placement.Memory,
 					// Request 4Gi of ephemeral storage so executor pods schedule on
-					// standard 100 GB boot-disk GPU nodes and pack onto multi-GPU nodes.
+					// standard 100 GB boot-disk accelerator nodes and pack onto multi-device nodes.
 					// Executors stream weights into memory and stage only compact
 					// compiled artifacts and compile scratch in /tmp/vxpu.
 					// The work emptyDir still allows up to 80Gi on nodes with larger disks.
 					corev1.ResourceEphemeralStorage: resource.MustParse("4Gi"),
 				},
 				Limits: corev1.ResourceList{
-					corev1.ResourceMemory:                 placement.MemoryLimit,
-					corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("1"),
+					corev1.ResourceMemory: placement.MemoryLimit,
 				},
 			}
-			containerEnv = []corev1.EnvVar{
-				{
-					Name:  "LD_LIBRARY_PATH",
-					Value: "/usr/local/nvidia/lib64",
-				},
-				{
-					Name:  "LIBRARY_PATH",
-					Value: "/usr/local/nvidia/lib64",
-				},
+			for k, v := range accelSpec.Requests {
+				resources.Requests[k] = v.DeepCopy()
 			}
+			for k, v := range accelSpec.Limits {
+				resources.Limits[k] = v.DeepCopy()
+			}
+			containerEnv = append(containerEnv, accelSpec.Env...)
 		} else {
 			// CPU executor: weights are resident in RAM, so memory is
 			// sized from the manifest; no CPU limit so the bandwidth-
@@ -907,6 +904,7 @@ func (s *Server) getOrStartPod(ctx context.Context, modelID string, want *Placem
 				ServiceAccountName:           agentServiceAccountName,
 				AutomountServiceAccountToken: &automountServiceAccountToken,
 				NodeSelector:                 nodeSelector,
+				Tolerations:                  tolerations,
 				Volumes:                      volumes,
 				Containers: []corev1.Container{
 					{

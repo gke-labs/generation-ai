@@ -929,3 +929,41 @@ func TestPackageBuild_LocalAgentModeAndWaiterRetryOnLeaderFailure(t *testing.T) 
 		t.Errorf("compiler calls = %d, want 2 (canceled leader + waiter retry)", calls.Load())
 	}
 }
+
+func TestBuildPackageCompileJob_TPU(t *testing.T) {
+	s := NewServer(nil, "ns", "registry/vxpu-executor:v42", "tpu-v5-lite-podslice:2x2")
+	t.Cleanup(func() { _ = s.Close() })
+	s.UseWeightStore(weightstore.New("http://modelstore.local"))
+
+	placement := PlanPlacement("tpu-v5-lite-podslice:2x2", 40_000_000_000)
+	if dev, err := compileDevice("", placement); err != nil || dev != "tpu" {
+		t.Errorf("compileDevice(TPU) = (%q, %v), want (tpu, nil)", dev, err)
+	}
+	if dev, err := compileDevice("tpu:cloud tpu v5e", placement); err != nil || dev != "tpu" {
+		t.Errorf("compileDevice(tpu:cloud tpu v5e) = (%q, %v), want (tpu, nil)", dev, err)
+	}
+
+	req := &pb.CompileRequest{
+		Model:           "org/m",
+		Artifact:        "vxpu-artifacts/org/m:v1",
+		MachineKind:     "tpu:cloud tpu v5e",
+		SoftwareVersion: "deadbeef",
+		Device:          "tpu",
+		Packages:        []*planpb.Package{{Name: "submod_0", Key: strings.Repeat("a", 32)}},
+	}
+	job := s.packageCompileJob("vxpu-pkg-tpu-test", req, "http://modelstore/compile-requests/ref", placement)
+	podSpec := job.Spec.Template.Spec
+	if got := podSpec.NodeSelector[gkeTPUAcceleratorLabel]; got != "tpu-v5-lite-podslice" {
+		t.Errorf("nodeSelector[%s] = %q, want tpu-v5-lite-podslice", gkeTPUAcceleratorLabel, got)
+	}
+	if len(podSpec.Tolerations) != 1 || podSpec.Tolerations[0].Key != string(googleTPUResource) {
+		t.Errorf("TPU compile job tolerations = %+v, want %s", podSpec.Tolerations, googleTPUResource)
+	}
+	wantFour := resource.MustParse("4")
+	if got := podSpec.Containers[0].Resources.Requests[googleTPUResource]; got.Cmp(wantFour) != 0 {
+		t.Errorf("TPU compile job request = %v, want 4", got)
+	}
+	if got := podSpec.Containers[0].Resources.Limits[googleTPUResource]; got.Cmp(wantFour) != 0 {
+		t.Errorf("TPU compile job limit = %v, want 4", got)
+	}
+}

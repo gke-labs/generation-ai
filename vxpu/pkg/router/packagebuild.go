@@ -140,25 +140,16 @@ func (s *Server) packageCompileJob(name string, req *pb.CompileRequest, reqRef s
 	var tolerations []corev1.Toleration
 	var env []corev1.EnvVar
 	if placement.IsAccelerator() {
-		nodeSelector = map[string]string{
-			"cloud.google.com/gke-accelerator": placement.Accelerator,
+		accelSpec := buildAcceleratorPodSpec(placement)
+		nodeSelector = accelSpec.NodeSelector
+		tolerations = accelSpec.Tolerations
+		for k, v := range accelSpec.Requests {
+			resources.Requests[k] = v.DeepCopy()
 		}
-		tolerations = []corev1.Toleration{{
-			Key:      "nvidia.com/gpu",
-			Operator: corev1.TolerationOpExists,
-			Effect:   corev1.TaintEffectNoSchedule,
-		}}
-		resources.Limits[corev1.ResourceName("nvidia.com/gpu")] = resource.MustParse("1")
-		env = []corev1.EnvVar{
-			{
-				Name:  "LD_LIBRARY_PATH",
-				Value: "/usr/local/nvidia/lib64",
-			},
-			{
-				Name:  "LIBRARY_PATH",
-				Value: "/usr/local/nvidia/lib64",
-			},
+		for k, v := range accelSpec.Limits {
+			resources.Limits[k] = v.DeepCopy()
 		}
+		env = append(env, accelSpec.Env...)
 	}
 
 	labels := map[string]string{
@@ -618,6 +609,9 @@ func (s *Server) ensureArtifactInStore(ctx context.Context, model string, req *p
 func compileDevice(machineKind string, placement Placement) (string, error) {
 	if machineKind != "" {
 		return kernelplan.DeviceForMachineKind(machineKind)
+	}
+	if placement.IsTPU() {
+		return "tpu", nil
 	}
 	if placement.IsAccelerator() {
 		return "cuda", nil
