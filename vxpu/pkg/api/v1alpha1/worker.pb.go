@@ -112,8 +112,9 @@ func (x *TensorMeta) GetStride() []int64 {
 // CreateSessionRequest configures a new remote tensor session.
 type CreateSessionRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Device is the requested PyTorch device (for example "cuda", "cuda:0", or
-	// "cpu"). When empty, the worker uses its configured default device.
+	// Device is the requested PyTorch device (for example "cuda", "cuda:0",
+	// "xla", "xla:0", "tpu", "tpu:0", or "cpu"). When empty, the worker uses its
+	// configured default device.
 	Device        string `protobuf:"bytes,1,opt,name=device,proto3" json:"device,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -1336,6 +1337,89 @@ func (x *FreeTensorsResponse) GetFreedCount() uint64 {
 	return 0
 }
 
+// SyncRequest triggers an explicit device synchronization barrier for a session.
+type SyncRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// SessionId identifies the owning session.
+	SessionId     string `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SyncRequest) Reset() {
+	*x = SyncRequest{}
+	mi := &file_proto_worker_proto_msgTypes[18]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SyncRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SyncRequest) ProtoMessage() {}
+
+func (x *SyncRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_worker_proto_msgTypes[18]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SyncRequest.ProtoReflect.Descriptor instead.
+func (*SyncRequest) Descriptor() ([]byte, []int) {
+	return file_proto_worker_proto_rawDescGZIP(), []int{18}
+}
+
+func (x *SyncRequest) GetSessionId() string {
+	if x != nil {
+		return x.SessionId
+	}
+	return ""
+}
+
+// SyncResponse confirms that the session's device synchronization barrier completed.
+type SyncResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SyncResponse) Reset() {
+	*x = SyncResponse{}
+	mi := &file_proto_worker_proto_msgTypes[19]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SyncResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SyncResponse) ProtoMessage() {}
+
+func (x *SyncResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_worker_proto_msgTypes[19]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SyncResponse.ProtoReflect.Descriptor instead.
+func (*SyncResponse) Descriptor() ([]byte, []int) {
+	return file_proto_worker_proto_rawDescGZIP(), []int{19}
+}
+
 var File_proto_worker_proto protoreflect.FileDescriptor
 
 const file_proto_worker_proto_rawDesc = "" +
@@ -1425,14 +1509,19 @@ const file_proto_worker_proto_rawDesc = "" +
 	"\ahandles\x18\x02 \x03(\x04R\ahandles\"6\n" +
 	"\x13FreeTensorsResponse\x12\x1f\n" +
 	"\vfreed_count\x18\x01 \x01(\x04R\n" +
-	"freedCount2\x91\x03\n" +
+	"freedCount\",\n" +
+	"\vSyncRequest\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\"\x0e\n" +
+	"\fSyncResponse2\xc0\x03\n" +
 	"\fTensorWorker\x12H\n" +
 	"\rCreateSession\x12\x1a.vxpu.CreateSessionRequest\x1a\x1b.vxpu.CreateSessionResponse\x12E\n" +
 	"\fCloseSession\x12\x19.vxpu.CloseSessionRequest\x1a\x1a.vxpu.CloseSessionResponse\x12<\n" +
 	"\tPutTensor\x12\x16.vxpu.PutTensorRequest\x1a\x17.vxpu.PutTensorResponse\x12<\n" +
 	"\tGetTensor\x12\x16.vxpu.GetTensorRequest\x1a\x17.vxpu.GetTensorResponse\x120\n" +
 	"\x05RunOp\x12\x12.vxpu.RunOpRequest\x1a\x13.vxpu.RunOpResponse\x12B\n" +
-	"\vFreeTensors\x12\x18.vxpu.FreeTensorsRequest\x1a\x19.vxpu.FreeTensorsResponseBBZ@github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1;v1alpha1b\x06proto3"
+	"\vFreeTensors\x12\x18.vxpu.FreeTensorsRequest\x1a\x19.vxpu.FreeTensorsResponse\x12-\n" +
+	"\x04Sync\x12\x11.vxpu.SyncRequest\x1a\x12.vxpu.SyncResponseBBZ@github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1;v1alpha1b\x06proto3"
 
 var (
 	file_proto_worker_proto_rawDescOnce sync.Once
@@ -1446,7 +1535,7 @@ func file_proto_worker_proto_rawDescGZIP() []byte {
 	return file_proto_worker_proto_rawDescData
 }
 
-var file_proto_worker_proto_msgTypes = make([]protoimpl.MessageInfo, 18)
+var file_proto_worker_proto_msgTypes = make([]protoimpl.MessageInfo, 20)
 var file_proto_worker_proto_goTypes = []any{
 	(*TensorMeta)(nil),            // 0: vxpu.TensorMeta
 	(*CreateSessionRequest)(nil),  // 1: vxpu.CreateSessionRequest
@@ -1466,6 +1555,8 @@ var file_proto_worker_proto_goTypes = []any{
 	(*RunOpResponse)(nil),         // 15: vxpu.RunOpResponse
 	(*FreeTensorsRequest)(nil),    // 16: vxpu.FreeTensorsRequest
 	(*FreeTensorsResponse)(nil),   // 17: vxpu.FreeTensorsResponse
+	(*SyncRequest)(nil),           // 18: vxpu.SyncRequest
+	(*SyncResponse)(nil),          // 19: vxpu.SyncResponse
 }
 var file_proto_worker_proto_depIdxs = []int32{
 	0,  // 0: vxpu.PutTensorResponse.tensor:type_name -> vxpu.TensorMeta
@@ -1485,14 +1576,16 @@ var file_proto_worker_proto_depIdxs = []int32{
 	7,  // 14: vxpu.TensorWorker.GetTensor:input_type -> vxpu.GetTensorRequest
 	12, // 15: vxpu.TensorWorker.RunOp:input_type -> vxpu.RunOpRequest
 	16, // 16: vxpu.TensorWorker.FreeTensors:input_type -> vxpu.FreeTensorsRequest
-	2,  // 17: vxpu.TensorWorker.CreateSession:output_type -> vxpu.CreateSessionResponse
-	4,  // 18: vxpu.TensorWorker.CloseSession:output_type -> vxpu.CloseSessionResponse
-	6,  // 19: vxpu.TensorWorker.PutTensor:output_type -> vxpu.PutTensorResponse
-	8,  // 20: vxpu.TensorWorker.GetTensor:output_type -> vxpu.GetTensorResponse
-	15, // 21: vxpu.TensorWorker.RunOp:output_type -> vxpu.RunOpResponse
-	17, // 22: vxpu.TensorWorker.FreeTensors:output_type -> vxpu.FreeTensorsResponse
-	17, // [17:23] is the sub-list for method output_type
-	11, // [11:17] is the sub-list for method input_type
+	18, // 17: vxpu.TensorWorker.Sync:input_type -> vxpu.SyncRequest
+	2,  // 18: vxpu.TensorWorker.CreateSession:output_type -> vxpu.CreateSessionResponse
+	4,  // 19: vxpu.TensorWorker.CloseSession:output_type -> vxpu.CloseSessionResponse
+	6,  // 20: vxpu.TensorWorker.PutTensor:output_type -> vxpu.PutTensorResponse
+	8,  // 21: vxpu.TensorWorker.GetTensor:output_type -> vxpu.GetTensorResponse
+	15, // 22: vxpu.TensorWorker.RunOp:output_type -> vxpu.RunOpResponse
+	17, // 23: vxpu.TensorWorker.FreeTensors:output_type -> vxpu.FreeTensorsResponse
+	19, // 24: vxpu.TensorWorker.Sync:output_type -> vxpu.SyncResponse
+	18, // [18:25] is the sub-list for method output_type
+	11, // [11:18] is the sub-list for method input_type
 	11, // [11:11] is the sub-list for extension type_name
 	11, // [11:11] is the sub-list for extension extendee
 	0,  // [0:11] is the sub-list for field type_name
@@ -1531,7 +1624,7 @@ func file_proto_worker_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_worker_proto_rawDesc), len(file_proto_worker_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   18,
+			NumMessages:   20,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

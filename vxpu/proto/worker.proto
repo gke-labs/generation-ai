@@ -47,6 +47,12 @@ service TensorWorker {
   // device memory can be reclaimed. Unknown handles within an existing session
   // are ignored.
   rpc FreeTensors(FreeTensorsRequest) returns (FreeTensorsResponse);
+
+  // Sync flushes queued asynchronous device work for a session and waits for
+  // completion. On XLA/TPU sessions this triggers a torch_xla step barrier; on
+  // CUDA sessions it synchronizes the session's GPU device; on CPU it is a
+  // no-op.
+  rpc Sync(SyncRequest) returns (SyncResponse);
 }
 
 // TensorMeta describes a tensor stored inside a worker session.
@@ -64,8 +70,9 @@ message TensorMeta {
 
 // CreateSessionRequest configures a new remote tensor session.
 message CreateSessionRequest {
-  // Device is the requested PyTorch device (for example "cuda", "cuda:0", or
-  // "cpu"). When empty, the worker uses its configured default device.
+  // Device is the requested PyTorch device (for example "cuda", "cuda:0",
+  // "xla", "xla:0", "tpu", "tpu:0", or "cpu"). When empty, the worker uses its
+  // configured default device.
   string device = 1;
 }
 
@@ -230,3 +237,12 @@ message FreeTensorsResponse {
   // FreedCount is the number of handles that were present and released.
   uint64 freed_count = 1;
 }
+
+// SyncRequest triggers an explicit device synchronization barrier for a session.
+message SyncRequest {
+  // SessionId identifies the owning session.
+  string session_id = 1;
+}
+
+// SyncResponse confirms that the session's device synchronization barrier completed.
+message SyncResponse {}

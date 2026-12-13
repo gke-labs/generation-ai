@@ -235,6 +235,18 @@ func (w *fakeTensorWorker) FreeTensors(_ context.Context, req *pb.FreeTensorsReq
 	return &pb.FreeTensorsResponse{FreedCount: freed}, nil
 }
 
+func (w *fakeTensorWorker) Sync(_ context.Context, req *pb.SyncRequest) (*pb.SyncResponse, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if err := w.recordCallLocked("Sync"); err != nil {
+		return nil, err
+	}
+	if _, ok := w.sessions[req.GetSessionId()]; !ok {
+		return nil, status.Errorf(codes.NotFound, "session %q not found", req.GetSessionId())
+	}
+	return &pb.SyncResponse{}, nil
+}
+
 func encodeFloat32Slice(vals []float32) []byte {
 	buf := make([]byte, len(vals)*4)
 	for i, v := range vals {
@@ -383,6 +395,10 @@ func TestTensorWorker_EndToEnd_FakeAgentAndWorker(t *testing.T) {
 		t.Fatalf("FreeTensors freed_count = %d, want 1", freeResp.GetFreedCount())
 	}
 
+	if _, err := client.Sync(ctx, &pb.SyncRequest{SessionId: sid}); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+
 	// Verify callee errors pass through directly with one attempt (no retries).
 	for _, tc := range []struct {
 		method string
@@ -402,6 +418,10 @@ func TestTensorWorker_EndToEnd_FakeAgentAndWorker(t *testing.T) {
 		}},
 		{"FreeTensors", func() error {
 			_, err := client.FreeTensors(ctx, &pb.FreeTensorsRequest{SessionId: sid, Handles: []uint64{99}})
+			return err
+		}},
+		{"Sync", func() error {
+			_, err := client.Sync(ctx, &pb.SyncRequest{SessionId: sid})
 			return err
 		}},
 		{"CloseSession", func() error {
@@ -455,6 +475,9 @@ func TestTensorWorker_EndToEnd_FakeAgentAndWorker(t *testing.T) {
 		if _, err := client.FreeTensors(ctx, &pb.FreeTensorsRequest{SessionId: badSID}); status.Code(err) != codes.NotFound {
 			t.Errorf("FreeTensors(%q) code = %v, want NotFound", badSID, status.Code(err))
 		}
+		if _, err := client.Sync(ctx, &pb.SyncRequest{SessionId: badSID}); status.Code(err) != codes.NotFound {
+			t.Errorf("Sync(%q) code = %v, want NotFound", badSID, status.Code(err))
+		}
 	}
 
 	if _, err := client.PutTensor(ctx, &pb.PutTensorRequest{}); status.Code(err) != codes.InvalidArgument {
@@ -468,6 +491,9 @@ func TestTensorWorker_EndToEnd_FakeAgentAndWorker(t *testing.T) {
 	}
 	if _, err := client.FreeTensors(ctx, &pb.FreeTensorsRequest{}); status.Code(err) != codes.InvalidArgument {
 		t.Errorf("FreeTensors(empty) code = %v, want InvalidArgument", status.Code(err))
+	}
+	if _, err := client.Sync(ctx, &pb.SyncRequest{}); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("Sync(empty) code = %v, want InvalidArgument", status.Code(err))
 	}
 	if _, err := client.CloseSession(ctx, &pb.CloseSessionRequest{}); status.Code(err) != codes.InvalidArgument {
 		t.Errorf("CloseSession(empty) code = %v, want InvalidArgument", status.Code(err))

@@ -363,3 +363,20 @@ func (s *Server) FreeTensors(ctx context.Context, req *pb.FreeTensorsRequest) (*
 	}
 	return resp, nil
 }
+
+// Sync forwards a device synchronization barrier directly to the session's
+// backend worker.
+func (s *Server) Sync(ctx context.Context, req *pb.SyncRequest) (*pb.SyncResponse, error) {
+	client, err := s.workerClientForSession(req.GetSessionId())
+	if err != nil {
+		return nil, err
+	}
+	resp, err := client.Sync(ctx, req)
+	if err != nil {
+		if status.Code(err) == codes.NotFound {
+			s.workerSessions.Delete(req.GetSessionId())
+		}
+		return nil, err
+	}
+	return resp, nil
+}
