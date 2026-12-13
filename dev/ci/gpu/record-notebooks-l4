@@ -190,8 +190,8 @@ if [ "${SKIP_SETUP}" -eq 0 ]; then
   fi
   export PATH="${UV_DIR}:${PATH}"
 
-  GO_VERSION="1.27.4"
-  GO_SHA256="7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840"
+  GO_VERSION="1.27.5"
+  GO_SHA256="174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91"
   GO_DIR="${REPO_ROOT}/.cache/go"
   if [ ! -x "${GO_DIR}/bin/go" ]; then
     mkdir -p "${REPO_ROOT}/.cache"
