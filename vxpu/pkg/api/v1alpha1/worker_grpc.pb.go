@@ -33,28 +33,31 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	TensorWorker_CreateSession_FullMethodName = "/vxpu.TensorWorker/CreateSession"
-	TensorWorker_CloseSession_FullMethodName  = "/vxpu.TensorWorker/CloseSession"
-	TensorWorker_PutTensor_FullMethodName     = "/vxpu.TensorWorker/PutTensor"
-	TensorWorker_GetTensor_FullMethodName     = "/vxpu.TensorWorker/GetTensor"
-	TensorWorker_RunOp_FullMethodName         = "/vxpu.TensorWorker/RunOp"
-	TensorWorker_FreeTensors_FullMethodName   = "/vxpu.TensorWorker/FreeTensors"
-	TensorWorker_Sync_FullMethodName          = "/vxpu.TensorWorker/Sync"
+	TensorWorker_CreateSession_FullMethodName  = "/vxpu.TensorWorker/CreateSession"
+	TensorWorker_CloseSession_FullMethodName   = "/vxpu.TensorWorker/CloseSession"
+	TensorWorker_PutTensor_FullMethodName      = "/vxpu.TensorWorker/PutTensor"
+	TensorWorker_GetTensor_FullMethodName      = "/vxpu.TensorWorker/GetTensor"
+	TensorWorker_RunOp_FullMethodName          = "/vxpu.TensorWorker/RunOp"
+	TensorWorker_FreeTensors_FullMethodName    = "/vxpu.TensorWorker/FreeTensors"
+	TensorWorker_Sync_FullMethodName           = "/vxpu.TensorWorker/Sync"
+	TensorWorker_DefineFunction_FullMethodName = "/vxpu.TensorWorker/DefineFunction"
+	TensorWorker_CallFunction_FullMethodName   = "/vxpu.TensorWorker/CallFunction"
+	TensorWorker_FreeFunctions_FullMethodName  = "/vxpu.TensorWorker/FreeFunctions"
 )
 
 // TensorWorkerClient is the client API for TensorWorker service.
 //
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 //
-// TensorWorker executes PyTorch aten operators over session-scoped tensors
-// stored in accelerator or host memory. The agent supervises TensorWorker as a
-// thin executor for remote passthrough workloads (#1037).
+// TensorWorker executes PyTorch aten and vxpu operators over session-scoped
+// tensors stored in accelerator or host memory. The agent supervises
+// TensorWorker as a thin executor for remote passthrough workloads (#1037).
 type TensorWorkerClient interface {
 	// CreateSession allocates a new tensor table bound to a target device.
 	CreateSession(ctx context.Context, in *CreateSessionRequest, opts ...grpc.CallOption) (*CreateSessionResponse, error)
-	// CloseSession releases all live tensors in a session and reclaims device
-	// memory. Closing an unknown or already-closed session succeeds with zero
-	// freed tensors.
+	// CloseSession releases all live tensors and functions in a session and
+	// reclaims device memory. Closing an unknown or already-closed session
+	// succeeds with zero freed tensors and functions.
 	CloseSession(ctx context.Context, in *CloseSessionRequest, opts ...grpc.CallOption) (*CloseSessionResponse, error)
 	// PutTensor copies raw tensor bytes into the session's device memory and
 	// returns the assigned handle and metadata.
@@ -62,9 +65,9 @@ type TensorWorkerClient interface {
 	// GetTensor copies a session tensor to host memory and returns its metadata
 	// and contiguous little-endian bytes.
 	GetTensor(ctx context.Context, in *GetTensorRequest, opts ...grpc.CallOption) (*GetTensorResponse, error)
-	// RunOp resolves and runs a torch.ops.aten operator under torch.no_grad(),
-	// stores any returned tensors as new handles in the session, and returns the
-	// structured result.
+	// RunOp resolves and runs a torch.ops.aten or torch.ops.vxpu operator under
+	// torch.no_grad(), stores any returned tensors as new handles in the session,
+	// and returns the structured result.
 	RunOp(ctx context.Context, in *RunOpRequest, opts ...grpc.CallOption) (*RunOpResponse, error)
 	// FreeTensors releases one or more tensor handles from a session so their
 	// device memory can be reclaimed. Unknown handles within an existing session
@@ -75,6 +78,15 @@ type TensorWorkerClient interface {
 	// CUDA sessions it synchronizes the session's GPU device; on CPU it is a
 	// no-op.
 	Sync(ctx context.Context, in *SyncRequest, opts ...grpc.CallOption) (*SyncResponse, error)
+	// DefineFunction validates and registers a reusable straight-line op graph
+	// within a session and returns the assigned function handle.
+	DefineFunction(ctx context.Context, in *DefineFunctionRequest, opts ...grpc.CallOption) (*DefineFunctionResponse, error)
+	// CallFunction executes a defined function over session tensor handles in one
+	// RPC and returns handles for the output tensors.
+	CallFunction(ctx context.Context, in *CallFunctionRequest, opts ...grpc.CallOption) (*CallFunctionResponse, error)
+	// FreeFunctions releases one or more function handles from a session.
+	// Unknown handles within an existing session are ignored.
+	FreeFunctions(ctx context.Context, in *FreeFunctionsRequest, opts ...grpc.CallOption) (*FreeFunctionsResponse, error)
 }
 
 type tensorWorkerClient struct {
@@ -155,19 +167,49 @@ func (c *tensorWorkerClient) Sync(ctx context.Context, in *SyncRequest, opts ...
 	return out, nil
 }
 
+func (c *tensorWorkerClient) DefineFunction(ctx context.Context, in *DefineFunctionRequest, opts ...grpc.CallOption) (*DefineFunctionResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(DefineFunctionResponse)
+	err := c.cc.Invoke(ctx, TensorWorker_DefineFunction_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *tensorWorkerClient) CallFunction(ctx context.Context, in *CallFunctionRequest, opts ...grpc.CallOption) (*CallFunctionResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(CallFunctionResponse)
+	err := c.cc.Invoke(ctx, TensorWorker_CallFunction_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *tensorWorkerClient) FreeFunctions(ctx context.Context, in *FreeFunctionsRequest, opts ...grpc.CallOption) (*FreeFunctionsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(FreeFunctionsResponse)
+	err := c.cc.Invoke(ctx, TensorWorker_FreeFunctions_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // TensorWorkerServer is the server API for TensorWorker service.
 // All implementations must embed UnimplementedTensorWorkerServer
 // for forward compatibility.
 //
-// TensorWorker executes PyTorch aten operators over session-scoped tensors
-// stored in accelerator or host memory. The agent supervises TensorWorker as a
-// thin executor for remote passthrough workloads (#1037).
+// TensorWorker executes PyTorch aten and vxpu operators over session-scoped
+// tensors stored in accelerator or host memory. The agent supervises
+// TensorWorker as a thin executor for remote passthrough workloads (#1037).
 type TensorWorkerServer interface {
 	// CreateSession allocates a new tensor table bound to a target device.
 	CreateSession(context.Context, *CreateSessionRequest) (*CreateSessionResponse, error)
-	// CloseSession releases all live tensors in a session and reclaims device
-	// memory. Closing an unknown or already-closed session succeeds with zero
-	// freed tensors.
+	// CloseSession releases all live tensors and functions in a session and
+	// reclaims device memory. Closing an unknown or already-closed session
+	// succeeds with zero freed tensors and functions.
 	CloseSession(context.Context, *CloseSessionRequest) (*CloseSessionResponse, error)
 	// PutTensor copies raw tensor bytes into the session's device memory and
 	// returns the assigned handle and metadata.
@@ -175,9 +217,9 @@ type TensorWorkerServer interface {
 	// GetTensor copies a session tensor to host memory and returns its metadata
 	// and contiguous little-endian bytes.
 	GetTensor(context.Context, *GetTensorRequest) (*GetTensorResponse, error)
-	// RunOp resolves and runs a torch.ops.aten operator under torch.no_grad(),
-	// stores any returned tensors as new handles in the session, and returns the
-	// structured result.
+	// RunOp resolves and runs a torch.ops.aten or torch.ops.vxpu operator under
+	// torch.no_grad(), stores any returned tensors as new handles in the session,
+	// and returns the structured result.
 	RunOp(context.Context, *RunOpRequest) (*RunOpResponse, error)
 	// FreeTensors releases one or more tensor handles from a session so their
 	// device memory can be reclaimed. Unknown handles within an existing session
@@ -188,6 +230,15 @@ type TensorWorkerServer interface {
 	// CUDA sessions it synchronizes the session's GPU device; on CPU it is a
 	// no-op.
 	Sync(context.Context, *SyncRequest) (*SyncResponse, error)
+	// DefineFunction validates and registers a reusable straight-line op graph
+	// within a session and returns the assigned function handle.
+	DefineFunction(context.Context, *DefineFunctionRequest) (*DefineFunctionResponse, error)
+	// CallFunction executes a defined function over session tensor handles in one
+	// RPC and returns handles for the output tensors.
+	CallFunction(context.Context, *CallFunctionRequest) (*CallFunctionResponse, error)
+	// FreeFunctions releases one or more function handles from a session.
+	// Unknown handles within an existing session are ignored.
+	FreeFunctions(context.Context, *FreeFunctionsRequest) (*FreeFunctionsResponse, error)
 	mustEmbedUnimplementedTensorWorkerServer()
 }
 
@@ -218,6 +269,15 @@ func (UnimplementedTensorWorkerServer) FreeTensors(context.Context, *FreeTensors
 }
 func (UnimplementedTensorWorkerServer) Sync(context.Context, *SyncRequest) (*SyncResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Sync not implemented")
+}
+func (UnimplementedTensorWorkerServer) DefineFunction(context.Context, *DefineFunctionRequest) (*DefineFunctionResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method DefineFunction not implemented")
+}
+func (UnimplementedTensorWorkerServer) CallFunction(context.Context, *CallFunctionRequest) (*CallFunctionResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method CallFunction not implemented")
+}
+func (UnimplementedTensorWorkerServer) FreeFunctions(context.Context, *FreeFunctionsRequest) (*FreeFunctionsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method FreeFunctions not implemented")
 }
 func (UnimplementedTensorWorkerServer) mustEmbedUnimplementedTensorWorkerServer() {}
 func (UnimplementedTensorWorkerServer) testEmbeddedByValue()                      {}
@@ -366,6 +426,60 @@ func _TensorWorker_Sync_Handler(srv interface{}, ctx context.Context, dec func(i
 	return interceptor(ctx, in, info, handler)
 }
 
+func _TensorWorker_DefineFunction_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(DefineFunctionRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(TensorWorkerServer).DefineFunction(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: TensorWorker_DefineFunction_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(TensorWorkerServer).DefineFunction(ctx, req.(*DefineFunctionRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _TensorWorker_CallFunction_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CallFunctionRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(TensorWorkerServer).CallFunction(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: TensorWorker_CallFunction_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(TensorWorkerServer).CallFunction(ctx, req.(*CallFunctionRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _TensorWorker_FreeFunctions_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(FreeFunctionsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(TensorWorkerServer).FreeFunctions(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: TensorWorker_FreeFunctions_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(TensorWorkerServer).FreeFunctions(ctx, req.(*FreeFunctionsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // TensorWorker_ServiceDesc is the grpc.ServiceDesc for TensorWorker service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -400,6 +514,18 @@ var TensorWorker_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Sync",
 			Handler:    _TensorWorker_Sync_Handler,
+		},
+		{
+			MethodName: "DefineFunction",
+			Handler:    _TensorWorker_DefineFunction_Handler,
+		},
+		{
+			MethodName: "CallFunction",
+			Handler:    _TensorWorker_CallFunction_Handler,
+		},
+		{
+			MethodName: "FreeFunctions",
+			Handler:    _TensorWorker_FreeFunctions_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

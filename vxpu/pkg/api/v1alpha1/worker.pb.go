@@ -262,9 +262,11 @@ func (x *CloseSessionRequest) GetSessionId() string {
 type CloseSessionResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// FreedTensors is the number of live tensor handles released.
-	FreedTensors  uint64 `protobuf:"varint,1,opt,name=freed_tensors,json=freedTensors,proto3" json:"freed_tensors,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	FreedTensors uint64 `protobuf:"varint,1,opt,name=freed_tensors,json=freedTensors,proto3" json:"freed_tensors,omitempty"`
+	// FreedFunctions is the number of live function handles released.
+	FreedFunctions uint64 `protobuf:"varint,2,opt,name=freed_functions,json=freedFunctions,proto3" json:"freed_functions,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *CloseSessionResponse) Reset() {
@@ -300,6 +302,13 @@ func (*CloseSessionResponse) Descriptor() ([]byte, []int) {
 func (x *CloseSessionResponse) GetFreedTensors() uint64 {
 	if x != nil {
 		return x.FreedTensors
+	}
+	return 0
+}
+
+func (x *CloseSessionResponse) GetFreedFunctions() uint64 {
+	if x != nil {
+		return x.FreedFunctions
 	}
 	return 0
 }
@@ -533,7 +542,7 @@ func (x *GetTensorResponse) GetData() []byte {
 	return nil
 }
 
-// OpArg carries a typed positional or keyword argument for an aten operator.
+// OpArg carries a typed positional or keyword argument for an operator.
 type OpArg struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Types that are valid to be assigned to Kind:
@@ -549,6 +558,7 @@ type OpArg struct {
 	//	*OpArg_MemoryFormatVal
 	//	*OpArg_LayoutVal
 	//	*OpArg_SequenceVal
+	//	*OpArg_ValueSlot
 	Kind          isOpArg_Kind `protobuf_oneof:"kind"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -690,12 +700,22 @@ func (x *OpArg) GetSequenceVal() *OpArgList {
 	return nil
 }
 
+func (x *OpArg) GetValueSlot() uint32 {
+	if x != nil {
+		if x, ok := x.Kind.(*OpArg_ValueSlot); ok {
+			return x.ValueSlot
+		}
+	}
+	return 0
+}
+
 type isOpArg_Kind interface {
 	isOpArg_Kind()
 }
 
 type OpArg_TensorHandle struct {
 	// TensorHandle references a tensor stored in the current session.
+	// RunOp accepts TensorHandle; DefineFunction rejects it in favor of ValueSlot.
 	TensorHandle uint64 `protobuf:"varint,1,opt,name=tensor_handle,json=tensorHandle,proto3,oneof"`
 }
 
@@ -749,6 +769,12 @@ type OpArg_SequenceVal struct {
 	SequenceVal *OpArgList `protobuf:"bytes,11,opt,name=sequence_val,json=sequenceVal,proto3,oneof"`
 }
 
+type OpArg_ValueSlot struct {
+	// ValueSlot references an input or earlier op output slot inside a
+	// DefineFunction op graph. RunOp rejects ValueSlot.
+	ValueSlot uint32 `protobuf:"varint,12,opt,name=value_slot,json=valueSlot,proto3,oneof"`
+}
+
 func (*OpArg_TensorHandle) isOpArg_Kind() {}
 
 func (*OpArg_BoolVal) isOpArg_Kind() {}
@@ -770,6 +796,8 @@ func (*OpArg_MemoryFormatVal) isOpArg_Kind() {}
 func (*OpArg_LayoutVal) isOpArg_Kind() {}
 
 func (*OpArg_SequenceVal) isOpArg_Kind() {}
+
+func (*OpArg_ValueSlot) isOpArg_Kind() {}
 
 // OpArgList holds an ordered list or tuple of OpArg values.
 type OpArgList struct {
@@ -881,13 +909,14 @@ func (x *NamedOpArg) GetValue() *OpArg {
 	return nil
 }
 
-// RunOpRequest invokes a torch.ops.aten operator within a session.
+// RunOpRequest invokes a torch.ops.aten or torch.ops.vxpu operator within a session.
 type RunOpRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// SessionId identifies the owning session.
 	SessionId string `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
-	// Op is the operator name under torch.ops.aten (for example "aten.mm.default"
-	// or "aten.add.Tensor").
+	// Op is the operator name under torch.ops.aten or torch.ops.vxpu (for
+	// example "aten.mm.default", "aten.add.Tensor", or
+	// "vxpu.fused_add_rmsnorm.default").
 	Op string `protobuf:"bytes,2,opt,name=op,proto3" json:"op,omitempty"`
 	// Args are the positional arguments passed to the operator.
 	Args []*OpArg `protobuf:"bytes,3,rep,name=args,proto3" json:"args,omitempty"`
@@ -1420,6 +1449,466 @@ func (*SyncResponse) Descriptor() ([]byte, []int) {
 	return file_proto_worker_proto_rawDescGZIP(), []int{19}
 }
 
+// FunctionOp describes one operator invocation inside a straight-line op graph.
+type FunctionOp struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Op is the operator name under torch.ops.aten or torch.ops.vxpu (for
+	// example "aten.mm.default" or "vxpu.fused_add_rmsnorm.default").
+	Op string `protobuf:"bytes,1,opt,name=op,proto3" json:"op,omitempty"`
+	// Args are the positional arguments passed to the operator. Tensor inputs
+	// and intermediates are passed as OpArg.value_slot references.
+	Args []*OpArg `protobuf:"bytes,2,rep,name=args,proto3" json:"args,omitempty"`
+	// Kwargs are the keyword arguments passed to the operator.
+	Kwargs []*NamedOpArg `protobuf:"bytes,3,rep,name=kwargs,proto3" json:"kwargs,omitempty"`
+	// UnpackOutputs selects how the operator's return value binds to value slots.
+	// When zero, the return value binds to one slot as returned. When greater
+	// than zero, the operator must return a tuple or list with that exact length,
+	// and its elements bind to consecutive value slots in order.
+	UnpackOutputs uint32 `protobuf:"varint,4,opt,name=unpack_outputs,json=unpackOutputs,proto3" json:"unpack_outputs,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *FunctionOp) Reset() {
+	*x = FunctionOp{}
+	mi := &file_proto_worker_proto_msgTypes[20]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *FunctionOp) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*FunctionOp) ProtoMessage() {}
+
+func (x *FunctionOp) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_worker_proto_msgTypes[20]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use FunctionOp.ProtoReflect.Descriptor instead.
+func (*FunctionOp) Descriptor() ([]byte, []int) {
+	return file_proto_worker_proto_rawDescGZIP(), []int{20}
+}
+
+func (x *FunctionOp) GetOp() string {
+	if x != nil {
+		return x.Op
+	}
+	return ""
+}
+
+func (x *FunctionOp) GetArgs() []*OpArg {
+	if x != nil {
+		return x.Args
+	}
+	return nil
+}
+
+func (x *FunctionOp) GetKwargs() []*NamedOpArg {
+	if x != nil {
+		return x.Kwargs
+	}
+	return nil
+}
+
+func (x *FunctionOp) GetUnpackOutputs() uint32 {
+	if x != nil {
+		return x.UnpackOutputs
+	}
+	return 0
+}
+
+// DefineFunctionRequest registers a straight-line op-graph function in a session.
+type DefineFunctionRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// SessionId identifies the owning session.
+	SessionId string `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	// Name is an optional human-readable label for diagnostics and error messages.
+	Name string `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
+	// NumInputs is the number of tensor inputs accepted by CallFunction.
+	// Inputs occupy value slots 0 through num_inputs - 1.
+	NumInputs uint32 `protobuf:"varint,3,opt,name=num_inputs,json=numInputs,proto3" json:"num_inputs,omitempty"`
+	// Ops is the ordered sequence of operators that forms the straight-line DAG.
+	// Each op references only slots produced before it and appends either one
+	// slot or unpack_outputs slots to the value table.
+	Ops []*FunctionOp `protobuf:"bytes,4,rep,name=ops,proto3" json:"ops,omitempty"`
+	// OutputSlots lists the value slot indices returned as output tensors by
+	// CallFunction, in order.
+	OutputSlots   []uint32 `protobuf:"varint,5,rep,packed,name=output_slots,json=outputSlots,proto3" json:"output_slots,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DefineFunctionRequest) Reset() {
+	*x = DefineFunctionRequest{}
+	mi := &file_proto_worker_proto_msgTypes[21]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DefineFunctionRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DefineFunctionRequest) ProtoMessage() {}
+
+func (x *DefineFunctionRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_worker_proto_msgTypes[21]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DefineFunctionRequest.ProtoReflect.Descriptor instead.
+func (*DefineFunctionRequest) Descriptor() ([]byte, []int) {
+	return file_proto_worker_proto_rawDescGZIP(), []int{21}
+}
+
+func (x *DefineFunctionRequest) GetSessionId() string {
+	if x != nil {
+		return x.SessionId
+	}
+	return ""
+}
+
+func (x *DefineFunctionRequest) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *DefineFunctionRequest) GetNumInputs() uint32 {
+	if x != nil {
+		return x.NumInputs
+	}
+	return 0
+}
+
+func (x *DefineFunctionRequest) GetOps() []*FunctionOp {
+	if x != nil {
+		return x.Ops
+	}
+	return nil
+}
+
+func (x *DefineFunctionRequest) GetOutputSlots() []uint32 {
+	if x != nil {
+		return x.OutputSlots
+	}
+	return nil
+}
+
+// DefineFunctionResponse returns the handle and signature of a defined function.
+type DefineFunctionResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Handle uniquely identifies the function within its session.
+	Handle uint64 `protobuf:"varint,1,opt,name=handle,proto3" json:"handle,omitempty"`
+	// Name echoes the optional function label supplied in DefineFunctionRequest.
+	Name string `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
+	// NumInputs is the number of tensor inputs required by CallFunction.
+	NumInputs uint32 `protobuf:"varint,3,opt,name=num_inputs,json=numInputs,proto3" json:"num_inputs,omitempty"`
+	// NumOutputs is the number of output tensors returned by CallFunction.
+	NumOutputs    uint32 `protobuf:"varint,4,opt,name=num_outputs,json=numOutputs,proto3" json:"num_outputs,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DefineFunctionResponse) Reset() {
+	*x = DefineFunctionResponse{}
+	mi := &file_proto_worker_proto_msgTypes[22]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DefineFunctionResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DefineFunctionResponse) ProtoMessage() {}
+
+func (x *DefineFunctionResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_worker_proto_msgTypes[22]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DefineFunctionResponse.ProtoReflect.Descriptor instead.
+func (*DefineFunctionResponse) Descriptor() ([]byte, []int) {
+	return file_proto_worker_proto_rawDescGZIP(), []int{22}
+}
+
+func (x *DefineFunctionResponse) GetHandle() uint64 {
+	if x != nil {
+		return x.Handle
+	}
+	return 0
+}
+
+func (x *DefineFunctionResponse) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *DefineFunctionResponse) GetNumInputs() uint32 {
+	if x != nil {
+		return x.NumInputs
+	}
+	return 0
+}
+
+func (x *DefineFunctionResponse) GetNumOutputs() uint32 {
+	if x != nil {
+		return x.NumOutputs
+	}
+	return 0
+}
+
+// CallFunctionRequest invokes a defined function on session tensor handles.
+type CallFunctionRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// SessionId identifies the owning session.
+	SessionId string `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	// Handle identifies the defined function to invoke.
+	Handle uint64 `protobuf:"varint,2,opt,name=handle,proto3" json:"handle,omitempty"`
+	// InputHandles lists the session tensor handles bound to function input slots
+	// 0 through num_inputs - 1. Its length must match the function's num_inputs.
+	InputHandles []uint64 `protobuf:"varint,3,rep,packed,name=input_handles,json=inputHandles,proto3" json:"input_handles,omitempty"`
+	// FreeHandles lists tensor handles to drop from the session after the call
+	// succeeds, enabling batched cleanup without an extra RPC.
+	FreeHandles   []uint64 `protobuf:"varint,4,rep,packed,name=free_handles,json=freeHandles,proto3" json:"free_handles,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CallFunctionRequest) Reset() {
+	*x = CallFunctionRequest{}
+	mi := &file_proto_worker_proto_msgTypes[23]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CallFunctionRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CallFunctionRequest) ProtoMessage() {}
+
+func (x *CallFunctionRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_worker_proto_msgTypes[23]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CallFunctionRequest.ProtoReflect.Descriptor instead.
+func (*CallFunctionRequest) Descriptor() ([]byte, []int) {
+	return file_proto_worker_proto_rawDescGZIP(), []int{23}
+}
+
+func (x *CallFunctionRequest) GetSessionId() string {
+	if x != nil {
+		return x.SessionId
+	}
+	return ""
+}
+
+func (x *CallFunctionRequest) GetHandle() uint64 {
+	if x != nil {
+		return x.Handle
+	}
+	return 0
+}
+
+func (x *CallFunctionRequest) GetInputHandles() []uint64 {
+	if x != nil {
+		return x.InputHandles
+	}
+	return nil
+}
+
+func (x *CallFunctionRequest) GetFreeHandles() []uint64 {
+	if x != nil {
+		return x.FreeHandles
+	}
+	return nil
+}
+
+// CallFunctionResponse returns metadata for each output tensor produced by the call.
+type CallFunctionResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Outputs describes the output tensors stored in the session, matching the
+	// order of DefineFunctionRequest.output_slots.
+	Outputs       []*TensorMeta `protobuf:"bytes,1,rep,name=outputs,proto3" json:"outputs,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CallFunctionResponse) Reset() {
+	*x = CallFunctionResponse{}
+	mi := &file_proto_worker_proto_msgTypes[24]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CallFunctionResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CallFunctionResponse) ProtoMessage() {}
+
+func (x *CallFunctionResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_worker_proto_msgTypes[24]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CallFunctionResponse.ProtoReflect.Descriptor instead.
+func (*CallFunctionResponse) Descriptor() ([]byte, []int) {
+	return file_proto_worker_proto_rawDescGZIP(), []int{24}
+}
+
+func (x *CallFunctionResponse) GetOutputs() []*TensorMeta {
+	if x != nil {
+		return x.Outputs
+	}
+	return nil
+}
+
+// FreeFunctionsRequest releases function handles owned by a session.
+type FreeFunctionsRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// SessionId identifies the owning session.
+	SessionId string `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	// Handles lists the function handles to free.
+	Handles       []uint64 `protobuf:"varint,2,rep,packed,name=handles,proto3" json:"handles,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *FreeFunctionsRequest) Reset() {
+	*x = FreeFunctionsRequest{}
+	mi := &file_proto_worker_proto_msgTypes[25]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *FreeFunctionsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*FreeFunctionsRequest) ProtoMessage() {}
+
+func (x *FreeFunctionsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_worker_proto_msgTypes[25]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use FreeFunctionsRequest.ProtoReflect.Descriptor instead.
+func (*FreeFunctionsRequest) Descriptor() ([]byte, []int) {
+	return file_proto_worker_proto_rawDescGZIP(), []int{25}
+}
+
+func (x *FreeFunctionsRequest) GetSessionId() string {
+	if x != nil {
+		return x.SessionId
+	}
+	return ""
+}
+
+func (x *FreeFunctionsRequest) GetHandles() []uint64 {
+	if x != nil {
+		return x.Handles
+	}
+	return nil
+}
+
+// FreeFunctionsResponse reports how many live function handles were released.
+type FreeFunctionsResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// FreedCount is the number of handles that were present and released.
+	FreedCount    uint64 `protobuf:"varint,1,opt,name=freed_count,json=freedCount,proto3" json:"freed_count,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *FreeFunctionsResponse) Reset() {
+	*x = FreeFunctionsResponse{}
+	mi := &file_proto_worker_proto_msgTypes[26]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *FreeFunctionsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*FreeFunctionsResponse) ProtoMessage() {}
+
+func (x *FreeFunctionsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_worker_proto_msgTypes[26]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use FreeFunctionsResponse.ProtoReflect.Descriptor instead.
+func (*FreeFunctionsResponse) Descriptor() ([]byte, []int) {
+	return file_proto_worker_proto_rawDescGZIP(), []int{26}
+}
+
+func (x *FreeFunctionsResponse) GetFreedCount() uint64 {
+	if x != nil {
+		return x.FreedCount
+	}
+	return 0
+}
+
 var File_proto_worker_proto protoreflect.FileDescriptor
 
 const file_proto_worker_proto_rawDesc = "" +
@@ -1439,9 +1928,10 @@ const file_proto_worker_proto_rawDesc = "" +
 	"\x06device\x18\x02 \x01(\tR\x06device\"4\n" +
 	"\x13CloseSessionRequest\x12\x1d\n" +
 	"\n" +
-	"session_id\x18\x01 \x01(\tR\tsessionId\";\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\"d\n" +
 	"\x14CloseSessionResponse\x12#\n" +
-	"\rfreed_tensors\x18\x01 \x01(\x04R\ffreedTensors\"q\n" +
+	"\rfreed_tensors\x18\x01 \x01(\x04R\ffreedTensors\x12'\n" +
+	"\x0ffreed_functions\x18\x02 \x01(\x04R\x0efreedFunctions\"q\n" +
 	"\x10PutTensorRequest\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x14\n" +
@@ -1456,7 +1946,7 @@ const file_proto_worker_proto_rawDesc = "" +
 	"\x06handle\x18\x02 \x01(\x04R\x06handle\"Q\n" +
 	"\x11GetTensorResponse\x12(\n" +
 	"\x06tensor\x18\x01 \x01(\v2\x10.vxpu.TensorMetaR\x06tensor\x12\x12\n" +
-	"\x04data\x18\x02 \x01(\fR\x04data\"\x90\x03\n" +
+	"\x04data\x18\x02 \x01(\fR\x04data\"\xb1\x03\n" +
 	"\x05OpArg\x12%\n" +
 	"\rtensor_handle\x18\x01 \x01(\x04H\x00R\ftensorHandle\x12\x1b\n" +
 	"\bbool_val\x18\x02 \x01(\bH\x00R\aboolVal\x12\x19\n" +
@@ -1472,7 +1962,9 @@ const file_proto_worker_proto_rawDesc = "" +
 	"\n" +
 	"layout_val\x18\n" +
 	" \x01(\tH\x00R\tlayoutVal\x124\n" +
-	"\fsequence_val\x18\v \x01(\v2\x0f.vxpu.OpArgListH\x00R\vsequenceValB\x06\n" +
+	"\fsequence_val\x18\v \x01(\v2\x0f.vxpu.OpArgListH\x00R\vsequenceVal\x12\x1f\n" +
+	"\n" +
+	"value_slot\x18\f \x01(\rH\x00R\tvalueSlotB\x06\n" +
 	"\x04kind\"I\n" +
 	"\tOpArgList\x12!\n" +
 	"\x05items\x18\x01 \x03(\v2\v.vxpu.OpArgR\x05items\x12\x19\n" +
@@ -1513,7 +2005,43 @@ const file_proto_worker_proto_rawDesc = "" +
 	"\vSyncRequest\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\"\x0e\n" +
-	"\fSyncResponse2\xc0\x03\n" +
+	"\fSyncResponse\"\x8e\x01\n" +
+	"\n" +
+	"FunctionOp\x12\x0e\n" +
+	"\x02op\x18\x01 \x01(\tR\x02op\x12\x1f\n" +
+	"\x04args\x18\x02 \x03(\v2\v.vxpu.OpArgR\x04args\x12(\n" +
+	"\x06kwargs\x18\x03 \x03(\v2\x10.vxpu.NamedOpArgR\x06kwargs\x12%\n" +
+	"\x0eunpack_outputs\x18\x04 \x01(\rR\runpackOutputs\"\xb0\x01\n" +
+	"\x15DefineFunctionRequest\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x12\n" +
+	"\x04name\x18\x02 \x01(\tR\x04name\x12\x1d\n" +
+	"\n" +
+	"num_inputs\x18\x03 \x01(\rR\tnumInputs\x12\"\n" +
+	"\x03ops\x18\x04 \x03(\v2\x10.vxpu.FunctionOpR\x03ops\x12!\n" +
+	"\foutput_slots\x18\x05 \x03(\rR\voutputSlots\"\x84\x01\n" +
+	"\x16DefineFunctionResponse\x12\x16\n" +
+	"\x06handle\x18\x01 \x01(\x04R\x06handle\x12\x12\n" +
+	"\x04name\x18\x02 \x01(\tR\x04name\x12\x1d\n" +
+	"\n" +
+	"num_inputs\x18\x03 \x01(\rR\tnumInputs\x12\x1f\n" +
+	"\vnum_outputs\x18\x04 \x01(\rR\n" +
+	"numOutputs\"\x94\x01\n" +
+	"\x13CallFunctionRequest\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x16\n" +
+	"\x06handle\x18\x02 \x01(\x04R\x06handle\x12#\n" +
+	"\rinput_handles\x18\x03 \x03(\x04R\finputHandles\x12!\n" +
+	"\ffree_handles\x18\x04 \x03(\x04R\vfreeHandles\"B\n" +
+	"\x14CallFunctionResponse\x12*\n" +
+	"\aoutputs\x18\x01 \x03(\v2\x10.vxpu.TensorMetaR\aoutputs\"O\n" +
+	"\x14FreeFunctionsRequest\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x18\n" +
+	"\ahandles\x18\x02 \x03(\x04R\ahandles\"8\n" +
+	"\x15FreeFunctionsResponse\x12\x1f\n" +
+	"\vfreed_count\x18\x01 \x01(\x04R\n" +
+	"freedCount2\x9e\x05\n" +
 	"\fTensorWorker\x12H\n" +
 	"\rCreateSession\x12\x1a.vxpu.CreateSessionRequest\x1a\x1b.vxpu.CreateSessionResponse\x12E\n" +
 	"\fCloseSession\x12\x19.vxpu.CloseSessionRequest\x1a\x1a.vxpu.CloseSessionResponse\x12<\n" +
@@ -1521,7 +2049,10 @@ const file_proto_worker_proto_rawDesc = "" +
 	"\tGetTensor\x12\x16.vxpu.GetTensorRequest\x1a\x17.vxpu.GetTensorResponse\x120\n" +
 	"\x05RunOp\x12\x12.vxpu.RunOpRequest\x1a\x13.vxpu.RunOpResponse\x12B\n" +
 	"\vFreeTensors\x12\x18.vxpu.FreeTensorsRequest\x1a\x19.vxpu.FreeTensorsResponse\x12-\n" +
-	"\x04Sync\x12\x11.vxpu.SyncRequest\x1a\x12.vxpu.SyncResponseBBZ@github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1;v1alpha1b\x06proto3"
+	"\x04Sync\x12\x11.vxpu.SyncRequest\x1a\x12.vxpu.SyncResponse\x12K\n" +
+	"\x0eDefineFunction\x12\x1b.vxpu.DefineFunctionRequest\x1a\x1c.vxpu.DefineFunctionResponse\x12E\n" +
+	"\fCallFunction\x12\x19.vxpu.CallFunctionRequest\x1a\x1a.vxpu.CallFunctionResponse\x12H\n" +
+	"\rFreeFunctions\x12\x1a.vxpu.FreeFunctionsRequest\x1a\x1b.vxpu.FreeFunctionsResponseBBZ@github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1;v1alpha1b\x06proto3"
 
 var (
 	file_proto_worker_proto_rawDescOnce sync.Once
@@ -1535,28 +2066,35 @@ func file_proto_worker_proto_rawDescGZIP() []byte {
 	return file_proto_worker_proto_rawDescData
 }
 
-var file_proto_worker_proto_msgTypes = make([]protoimpl.MessageInfo, 20)
+var file_proto_worker_proto_msgTypes = make([]protoimpl.MessageInfo, 27)
 var file_proto_worker_proto_goTypes = []any{
-	(*TensorMeta)(nil),            // 0: vxpu.TensorMeta
-	(*CreateSessionRequest)(nil),  // 1: vxpu.CreateSessionRequest
-	(*CreateSessionResponse)(nil), // 2: vxpu.CreateSessionResponse
-	(*CloseSessionRequest)(nil),   // 3: vxpu.CloseSessionRequest
-	(*CloseSessionResponse)(nil),  // 4: vxpu.CloseSessionResponse
-	(*PutTensorRequest)(nil),      // 5: vxpu.PutTensorRequest
-	(*PutTensorResponse)(nil),     // 6: vxpu.PutTensorResponse
-	(*GetTensorRequest)(nil),      // 7: vxpu.GetTensorRequest
-	(*GetTensorResponse)(nil),     // 8: vxpu.GetTensorResponse
-	(*OpArg)(nil),                 // 9: vxpu.OpArg
-	(*OpArgList)(nil),             // 10: vxpu.OpArgList
-	(*NamedOpArg)(nil),            // 11: vxpu.NamedOpArg
-	(*RunOpRequest)(nil),          // 12: vxpu.RunOpRequest
-	(*OpResult)(nil),              // 13: vxpu.OpResult
-	(*OpResultList)(nil),          // 14: vxpu.OpResultList
-	(*RunOpResponse)(nil),         // 15: vxpu.RunOpResponse
-	(*FreeTensorsRequest)(nil),    // 16: vxpu.FreeTensorsRequest
-	(*FreeTensorsResponse)(nil),   // 17: vxpu.FreeTensorsResponse
-	(*SyncRequest)(nil),           // 18: vxpu.SyncRequest
-	(*SyncResponse)(nil),          // 19: vxpu.SyncResponse
+	(*TensorMeta)(nil),             // 0: vxpu.TensorMeta
+	(*CreateSessionRequest)(nil),   // 1: vxpu.CreateSessionRequest
+	(*CreateSessionResponse)(nil),  // 2: vxpu.CreateSessionResponse
+	(*CloseSessionRequest)(nil),    // 3: vxpu.CloseSessionRequest
+	(*CloseSessionResponse)(nil),   // 4: vxpu.CloseSessionResponse
+	(*PutTensorRequest)(nil),       // 5: vxpu.PutTensorRequest
+	(*PutTensorResponse)(nil),      // 6: vxpu.PutTensorResponse
+	(*GetTensorRequest)(nil),       // 7: vxpu.GetTensorRequest
+	(*GetTensorResponse)(nil),      // 8: vxpu.GetTensorResponse
+	(*OpArg)(nil),                  // 9: vxpu.OpArg
+	(*OpArgList)(nil),              // 10: vxpu.OpArgList
+	(*NamedOpArg)(nil),             // 11: vxpu.NamedOpArg
+	(*RunOpRequest)(nil),           // 12: vxpu.RunOpRequest
+	(*OpResult)(nil),               // 13: vxpu.OpResult
+	(*OpResultList)(nil),           // 14: vxpu.OpResultList
+	(*RunOpResponse)(nil),          // 15: vxpu.RunOpResponse
+	(*FreeTensorsRequest)(nil),     // 16: vxpu.FreeTensorsRequest
+	(*FreeTensorsResponse)(nil),    // 17: vxpu.FreeTensorsResponse
+	(*SyncRequest)(nil),            // 18: vxpu.SyncRequest
+	(*SyncResponse)(nil),           // 19: vxpu.SyncResponse
+	(*FunctionOp)(nil),             // 20: vxpu.FunctionOp
+	(*DefineFunctionRequest)(nil),  // 21: vxpu.DefineFunctionRequest
+	(*DefineFunctionResponse)(nil), // 22: vxpu.DefineFunctionResponse
+	(*CallFunctionRequest)(nil),    // 23: vxpu.CallFunctionRequest
+	(*CallFunctionResponse)(nil),   // 24: vxpu.CallFunctionResponse
+	(*FreeFunctionsRequest)(nil),   // 25: vxpu.FreeFunctionsRequest
+	(*FreeFunctionsResponse)(nil),  // 26: vxpu.FreeFunctionsResponse
 }
 var file_proto_worker_proto_depIdxs = []int32{
 	0,  // 0: vxpu.PutTensorResponse.tensor:type_name -> vxpu.TensorMeta
@@ -1570,25 +2108,35 @@ var file_proto_worker_proto_depIdxs = []int32{
 	14, // 8: vxpu.OpResult.sequence_val:type_name -> vxpu.OpResultList
 	13, // 9: vxpu.OpResultList.items:type_name -> vxpu.OpResult
 	13, // 10: vxpu.RunOpResponse.result:type_name -> vxpu.OpResult
-	1,  // 11: vxpu.TensorWorker.CreateSession:input_type -> vxpu.CreateSessionRequest
-	3,  // 12: vxpu.TensorWorker.CloseSession:input_type -> vxpu.CloseSessionRequest
-	5,  // 13: vxpu.TensorWorker.PutTensor:input_type -> vxpu.PutTensorRequest
-	7,  // 14: vxpu.TensorWorker.GetTensor:input_type -> vxpu.GetTensorRequest
-	12, // 15: vxpu.TensorWorker.RunOp:input_type -> vxpu.RunOpRequest
-	16, // 16: vxpu.TensorWorker.FreeTensors:input_type -> vxpu.FreeTensorsRequest
-	18, // 17: vxpu.TensorWorker.Sync:input_type -> vxpu.SyncRequest
-	2,  // 18: vxpu.TensorWorker.CreateSession:output_type -> vxpu.CreateSessionResponse
-	4,  // 19: vxpu.TensorWorker.CloseSession:output_type -> vxpu.CloseSessionResponse
-	6,  // 20: vxpu.TensorWorker.PutTensor:output_type -> vxpu.PutTensorResponse
-	8,  // 21: vxpu.TensorWorker.GetTensor:output_type -> vxpu.GetTensorResponse
-	15, // 22: vxpu.TensorWorker.RunOp:output_type -> vxpu.RunOpResponse
-	17, // 23: vxpu.TensorWorker.FreeTensors:output_type -> vxpu.FreeTensorsResponse
-	19, // 24: vxpu.TensorWorker.Sync:output_type -> vxpu.SyncResponse
-	18, // [18:25] is the sub-list for method output_type
-	11, // [11:18] is the sub-list for method input_type
-	11, // [11:11] is the sub-list for extension type_name
-	11, // [11:11] is the sub-list for extension extendee
-	0,  // [0:11] is the sub-list for field type_name
+	9,  // 11: vxpu.FunctionOp.args:type_name -> vxpu.OpArg
+	11, // 12: vxpu.FunctionOp.kwargs:type_name -> vxpu.NamedOpArg
+	20, // 13: vxpu.DefineFunctionRequest.ops:type_name -> vxpu.FunctionOp
+	0,  // 14: vxpu.CallFunctionResponse.outputs:type_name -> vxpu.TensorMeta
+	1,  // 15: vxpu.TensorWorker.CreateSession:input_type -> vxpu.CreateSessionRequest
+	3,  // 16: vxpu.TensorWorker.CloseSession:input_type -> vxpu.CloseSessionRequest
+	5,  // 17: vxpu.TensorWorker.PutTensor:input_type -> vxpu.PutTensorRequest
+	7,  // 18: vxpu.TensorWorker.GetTensor:input_type -> vxpu.GetTensorRequest
+	12, // 19: vxpu.TensorWorker.RunOp:input_type -> vxpu.RunOpRequest
+	16, // 20: vxpu.TensorWorker.FreeTensors:input_type -> vxpu.FreeTensorsRequest
+	18, // 21: vxpu.TensorWorker.Sync:input_type -> vxpu.SyncRequest
+	21, // 22: vxpu.TensorWorker.DefineFunction:input_type -> vxpu.DefineFunctionRequest
+	23, // 23: vxpu.TensorWorker.CallFunction:input_type -> vxpu.CallFunctionRequest
+	25, // 24: vxpu.TensorWorker.FreeFunctions:input_type -> vxpu.FreeFunctionsRequest
+	2,  // 25: vxpu.TensorWorker.CreateSession:output_type -> vxpu.CreateSessionResponse
+	4,  // 26: vxpu.TensorWorker.CloseSession:output_type -> vxpu.CloseSessionResponse
+	6,  // 27: vxpu.TensorWorker.PutTensor:output_type -> vxpu.PutTensorResponse
+	8,  // 28: vxpu.TensorWorker.GetTensor:output_type -> vxpu.GetTensorResponse
+	15, // 29: vxpu.TensorWorker.RunOp:output_type -> vxpu.RunOpResponse
+	17, // 30: vxpu.TensorWorker.FreeTensors:output_type -> vxpu.FreeTensorsResponse
+	19, // 31: vxpu.TensorWorker.Sync:output_type -> vxpu.SyncResponse
+	22, // 32: vxpu.TensorWorker.DefineFunction:output_type -> vxpu.DefineFunctionResponse
+	24, // 33: vxpu.TensorWorker.CallFunction:output_type -> vxpu.CallFunctionResponse
+	26, // 34: vxpu.TensorWorker.FreeFunctions:output_type -> vxpu.FreeFunctionsResponse
+	25, // [25:35] is the sub-list for method output_type
+	15, // [15:25] is the sub-list for method input_type
+	15, // [15:15] is the sub-list for extension type_name
+	15, // [15:15] is the sub-list for extension extendee
+	0,  // [0:15] is the sub-list for field type_name
 }
 
 func init() { file_proto_worker_proto_init() }
@@ -1608,6 +2156,7 @@ func file_proto_worker_proto_init() {
 		(*OpArg_MemoryFormatVal)(nil),
 		(*OpArg_LayoutVal)(nil),
 		(*OpArg_SequenceVal)(nil),
+		(*OpArg_ValueSlot)(nil),
 	}
 	file_proto_worker_proto_msgTypes[13].OneofWrappers = []any{
 		(*OpResult_Tensor)(nil),
@@ -1624,7 +2173,7 @@ func file_proto_worker_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_worker_proto_rawDesc), len(file_proto_worker_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   20,
+			NumMessages:   27,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
