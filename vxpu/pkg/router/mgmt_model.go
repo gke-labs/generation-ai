@@ -434,6 +434,9 @@ func matchCatalogMachineByKind(kind string, estimates []*pb.HardwareEstimate) st
 	if strings.HasPrefix(lowerKind, "gpu:") {
 		return matchCatalogGPUMachine(strings.TrimPrefix(lowerKind, "gpu:"), estimates)
 	}
+	if strings.HasPrefix(lowerKind, "tpu:") {
+		return matchCatalogGPUMachine(strings.TrimPrefix(lowerKind, "tpu:"), estimates)
+	}
 	if strings.HasPrefix(lowerKind, "cpu:") {
 		for _, e := range estimates {
 			if e.GetIsCurrent() && !e.GetIsGpu() {

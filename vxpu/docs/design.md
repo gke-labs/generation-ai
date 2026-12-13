@@ -417,15 +417,20 @@ The planner is part of the coordinator, and the coordinator is Go, next
 to the router: it manages cloud machines and runs across the cluster,
 and Go is the usual language for that. So the machine database the
 planner reasons over is Go too (`pkg/machines`, #394): the machines vXPU
-knows, with their CPUs, GPUs, memory, bandwidths, local storage, prices
-and what we measured on them (`vxpu machines` lists them). For owned or
-leased hardware, `pkg/machines` derives an effective hourly price from
-amortized purchase cost over a configurable lifetime plus maximum power
-draw at a configurable electricity rate so local and cloud machines
-compare on equal hourly and `$/1M tokens` terms. Each executor
-describes the machine it runs on (the `Describe` RPC: its own probe), and
-the router matches that to the database. The executors stay Python,
-where torch and the kernels are, and report what they measure.
+knows, with their CPUs, accelerators (NVIDIA GPUs, Apple Silicon GPUs,
+and single-host Cloud TPU v5e and v6e slices), memory, bandwidths, local
+storage, prices and what we measured on them (`vxpu machines` lists
+them). Cloud TPU catalog entries record per-chip HBM capacity, HBM
+bandwidth, peak BF16 compute, and `device: tpu` in the same accelerator
+model so the planner compares GPU and TPU placements under one memory,
+bandwidth, and cost model. For owned or leased hardware, `pkg/machines`
+derives an effective hourly price from amortized purchase cost over a
+configurable lifetime plus maximum power draw at a configurable
+electricity rate so local and cloud machines compare on equal hourly and
+`$/1M tokens` terms. Each executor describes the machine it runs on (the
+`Describe` RPC: its own probe), and the router matches that to the
+database. The executors stay Python, where torch and the kernels are,
+and report what they measure.
 
 ### The plan documents
 
@@ -918,7 +923,27 @@ agent (`DescribeMachine`) to learn the machine's hardware facts and the
 executor's software version (`Probe.software_version`) before assigning work. In
 a pod, the hardware facts describe the pod's share rather than the entire host
 node, and the software version carries the git tree commit stamped into the
-executor image at build time.
+executor image at build time. When the host exposes no NVIDIA GPU device nodes,
+the agent inspects accessible VFIO IOMMU groups under `/dev/vfio` (and
+`/dev/accel*` fallback nodes) and matches known Google Cloud TPU PCI devices
+(or PCI Processing Accelerator class `0x12xxxx` devices under Google vendor
+`0x1ae0`) to detect Cloud TPU chips without matching gVNIC or NVMe devices. On
+a TPU host, `DescribeMachine` reports `device: "tpu"`, the chip model, per-chip
+HBM capacity, and the accessible chip count so `machines.Match` and
+`machines.Check` verify TPU hosts with the same rules as GPU hosts.
+
+**GKE accelerator placement.** The router sizes executor pods and package
+compile jobs from the configured GKE accelerator label (`--accelerator` or
+`VXPU_ACCELERATOR`) and the model's weight bytes. For NVIDIA GPUs (such as
+`nvidia-l4`), the router requests `nvidia.com/gpu`, sets the
+`cloud.google.com/gke-accelerator` node selector, tolerates `nvidia.com/gpu`,
+and sets NVIDIA library path environment variables. For single-host Cloud TPU
+slices (such as `tpu-v5-lite-podslice`, `tpu-v6e-slice`, or an explicit
+single-host topology like `tpu-v6e-slice:2x2`), the router computes the HBM
+budget across the slice's chips, requests and limits `google.com/tpu` for the
+chip count, sets `cloud.google.com/gke-tpu-accelerator` and
+`cloud.google.com/gke-tpu-topology` node selectors, tolerates
+`google.com/tpu`, and omits NVIDIA library paths.
 
 **Blob staging onto local disk.** The coordinator asks the agent to make blobs
 present on local disk (`StageBlobs`), each identified by its sha256 content

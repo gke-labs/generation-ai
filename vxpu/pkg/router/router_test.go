@@ -392,6 +392,48 @@ func TestGetOrStartPod_AcceleratorPodFitsStandardBootDisk(t *testing.T) {
 	}
 }
 
+func TestGetOrStartPod_TPUExecutorPod(t *testing.T) {
+	clientset := fake.NewSimpleClientset()
+	clientset.PrependReactor("create", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		pod := action.(k8stesting.CreateAction).GetObject().(*corev1.Pod)
+		pod.Status = corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.0.0.21"}
+		return false, nil, nil
+	})
+	s := NewServer(clientset, "ns", "img", "tpu-v6e-slice:2x2")
+	t.Cleanup(func() { _ = s.Close() })
+
+	want := PlanPlacement("tpu-v6e-slice:2x2", 64_000_000_000)
+	ip, err := s.getOrStartPod(t.Context(), "gemma-tpu", &want)
+	if err != nil {
+		t.Fatalf("getOrStartPod(TPU): %v", err)
+	}
+	if ip != "10.0.0.21" {
+		t.Fatalf("pod IP = %q, want 10.0.0.21", ip)
+	}
+
+	pod, err := clientset.CoreV1().Pods("ns").Get(t.Context(), "vxpu-executor-gemma-tpu", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("getting created TPU pod: %v", err)
+	}
+	if got := pod.Spec.NodeSelector[gkeTPUAcceleratorLabel]; got != "tpu-v6e-slice" {
+		t.Errorf("nodeSelector[%s] = %q, want tpu-v6e-slice", gkeTPUAcceleratorLabel, got)
+	}
+	if len(pod.Spec.Tolerations) != 1 || pod.Spec.Tolerations[0].Key != string(googleTPUResource) {
+		t.Errorf("TPU pod tolerations = %+v, want %s", pod.Spec.Tolerations, googleTPUResource)
+	}
+	c := pod.Spec.Containers[0]
+	wantFour := resource.MustParse("4")
+	if got := c.Resources.Requests[googleTPUResource]; got.Cmp(wantFour) != 0 {
+		t.Errorf("TPU resource request = %v, want 4", got)
+	}
+	if got := c.Resources.Limits[googleTPUResource]; got.Cmp(wantFour) != 0 {
+		t.Errorf("TPU resource limit = %v, want 4", got)
+	}
+	if _, hasGPU := c.Resources.Limits[nvidiaGPUResource]; hasGPU {
+		t.Errorf("TPU pod must not request %s", nvidiaGPUResource)
+	}
+}
+
 // TestPublicListenerServesNoExecutorMethods verifies that the router's public
 // listener serves Engine and TensorWorker and rejects all Executor calls.
 func TestPublicListenerServesNoExecutorMethods(t *testing.T) {

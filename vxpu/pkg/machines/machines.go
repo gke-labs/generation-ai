@@ -54,9 +54,11 @@ type MeasuredRead struct {
 	How string `json:"how,omitempty"`
 }
 
-// GPU is one accelerator device.
+// GPU is one accelerator device (a GPU card or a Cloud TPU chip).
 type GPU struct {
-	Name                       string          `json:"name"`
+	Name string `json:"name"`
+	// Device is the accelerator device category ("cuda" or "tpu"). When empty, it defaults to "cuda".
+	Device                     string          `json:"device,omitempty"`
 	MemoryBytes                int64           `json:"memory_bytes"`
 	MemoryBandwidthBytesPerSec float64         `json:"memory_bandwidth_bytes_per_sec,omitempty"`
 	MeasuredRead               *MeasuredRead   `json:"measured_read,omitempty"`
@@ -163,6 +165,22 @@ func deriveMachineFamily(name string) string {
 	return trimmed
 }
 
+// AcceleratorDevice returns the accelerator device category ("cuda", "tpu", or "cpu").
+func (m *Machine) AcceleratorDevice() string {
+	if m == nil || m.GPU == nil || m.GPUCount == 0 {
+		return "cpu"
+	}
+	if dev := strings.ToLower(strings.TrimSpace(m.GPU.Device)); dev != "" {
+		return dev
+	}
+	return "cuda"
+}
+
+// IsTPU reports whether the machine uses Cloud TPU accelerators.
+func (m *Machine) IsTPU() bool {
+	return m.AcceleratorDevice() == "tpu"
+}
+
 // GPUMemoryBandwidthGBs returns the GPU's nominal memory bandwidth in GB/s,
 // or 0 when the machine has no GPU.
 func (m *Machine) GPUMemoryBandwidthGBs() float64 {
@@ -257,7 +275,7 @@ func Lookup(name string) (*Machine, error) {
 	return nil, fmt.Errorf("unknown machine %q; known: %s", name, strings.Join(Names(), ", "))
 }
 
-// cardAliases maps common short names and driver strings to catalog GPU names.
+// cardAliases maps common short names and driver strings to catalog accelerator names.
 var cardAliases = map[string]string{
 	"l4":             "nvidia l4",
 	"t4":             "nvidia tesla t4",
@@ -269,6 +287,14 @@ var cardAliases = map[string]string{
 	"m4-pro":         "apple m4 pro gpu",
 	"nvidia rtx pro 6000 blackwell server edition": "nvidia rtx pro 6000",
 	"rtx pro 6000 blackwell server edition":        "nvidia rtx pro 6000",
+	"tpu v5e":                                      "cloud tpu v5e",
+	"tpu-v5e":                                      "cloud tpu v5e",
+	"v5e":                                          "cloud tpu v5e",
+	"tpu v5 lite":                                  "cloud tpu v5e",
+	"tpu v6e":                                      "cloud tpu v6e",
+	"tpu-v6e":                                      "cloud tpu v6e",
+	"v6e":                                          "cloud tpu v6e",
+	"trillium":                                     "cloud tpu v6e",
 }
 
 // NormalizeCardName normalizes a GPU card or driver string (such as
@@ -314,7 +340,7 @@ func LookupCardReadRate(name string) (CardReadRate, error) {
 func ProbeOf(m *Machine) *pb.Probe {
 	p := &pb.Probe{Device: "cpu", Cpu: m.CPU.Model, CpuThreads: int32(m.CPU.Threads), Simd: m.CPU.SIMD, RamBytes: m.RAMBytes}
 	if m.GPU != nil && m.GPUCount > 0 {
-		p.Device, p.Gpu, p.GpuMemoryBytes, p.GpuCount = "cuda", m.GPU.Name, m.GPU.MemoryBytes, int32(m.GPUCount)
+		p.Device, p.Gpu, p.GpuMemoryBytes, p.GpuCount = m.AcceleratorDevice(), m.GPU.Name, m.GPU.MemoryBytes, int32(m.GPUCount)
 	}
 	if m.Storage != nil && m.Storage.Devices > 0 {
 		p.StorageDevices = int32(m.Storage.Devices)
@@ -324,9 +350,9 @@ func ProbeOf(m *Machine) *pb.Probe {
 }
 
 // Match finds the catalog machine a probe describes, or nil. An unknown
-// accelerator or host CPU does not borrow another machine's numbers: a
-// GPU must also have the catalog's memory (within 5%), which tells apart
-// the siblings a name matches (an A100 80GB from an A100 40GB, an RTX
+// accelerator or host CPU does not borrow another machine's numbers: an
+// accelerator must also have the catalog's memory (within 5%), which tells
+// apart the siblings a name matches (an A100 80GB from an A100 40GB, an RTX
 // PRO 6000 Workstation from the server edition).
 func Match(p *pb.Probe) *Machine {
 	if p == nil {
@@ -335,7 +361,13 @@ func Match(p *pb.Probe) *Machine {
 	at := func(name string) *Machine { return catalog.Machines[name] }
 	if p.Gpu != "" {
 		m := matchGPU(p, at)
-		if m == nil || m.GPU == nil || p.GpuMemoryBytes == 0 {
+		if m == nil || m.GPU == nil {
+			return m
+		}
+		if dev := strings.ToLower(strings.TrimSpace(p.Device)); dev != "" && m.AcceleratorDevice() != dev {
+			return nil
+		}
+		if p.GpuMemoryBytes == 0 {
 			return m
 		}
 		if diff := float64(p.GpuMemoryBytes-m.GPU.MemoryBytes) / float64(m.GPU.MemoryBytes); diff < -0.05 || diff > 0.05 {
@@ -349,6 +381,24 @@ func Match(p *pb.Probe) *Machine {
 func matchGPU(p *pb.Probe, at func(string) *Machine) *Machine {
 	gpu := strings.ToLower(p.Gpu)
 	switch {
+	case strings.Contains(gpu, "tpu") && (strings.Contains(gpu, "v5e") || strings.Contains(gpu, "v5 lite")):
+		switch p.GpuCount {
+		case 0, 1:
+			return at("ct5lp-hightpu-1t")
+		case 4:
+			return at("ct5lp-hightpu-4t")
+		case 8:
+			return at("ct5lp-hightpu-8t")
+		}
+	case strings.Contains(gpu, "tpu") && (strings.Contains(gpu, "v6e") || strings.Contains(gpu, "trillium")):
+		switch p.GpuCount {
+		case 0, 1:
+			return at("ct6e-standard-1t")
+		case 4:
+			return at("ct6e-standard-4t")
+		case 8:
+			return at("ct6e-standard-8t")
+		}
 	case strings.Contains(gpu, "rtx pro 6000"): // not an RTX A6000, not an L4
 		if p.GpuCount <= 1 {
 			return at("g4-standard-48")
@@ -405,6 +455,11 @@ func Compare(m *Machine, p *pb.Probe) []string {
 		return []string{"probe is nil"}
 	}
 	var diffs []string
+
+	// Device category
+	if dev := strings.ToLower(strings.TrimSpace(p.Device)); dev != "" && dev != m.AcceleratorDevice() {
+		diffs = append(diffs, fmt.Sprintf("device: expected %s, got %s", m.AcceleratorDevice(), dev))
+	}
 
 	// Cards
 	if int32(m.GPUCount) != p.GpuCount {
@@ -495,13 +550,7 @@ func Check(planned string, p *pb.Probe) (*Machine, error) {
 }
 
 func cardMatches(want, got string) bool {
-	wTrim, gTrim := strings.TrimSpace(want), strings.TrimSpace(got)
-	if strings.EqualFold(wTrim, gTrim) {
-		return true
-	}
-	cWant, okWant := cardAliases[strings.ToLower(wTrim)]
-	cGot, okGot := cardAliases[strings.ToLower(gTrim)]
-	return okWant && okGot && cWant == cGot
+	return NormalizeCardName(want) == NormalizeCardName(got)
 }
 
 // FormatFacts formats a probe's facts for error and status messages.
@@ -552,12 +601,101 @@ func isM4Pro(s string) bool {
 	return strings.Contains(s, "m4 pro") || (strings.Contains(s, "apple") && strings.Contains(s, "m4"))
 }
 
+// AcceleratorSpec describes a GKE accelerator configuration parsed from a
+// router accelerator label (such as "nvidia-l4", "tpu-v5-lite-podslice", or
+// "tpu-v6e-slice:2x2").
+type AcceleratorSpec struct {
+	// Label is the GKE node selector accelerator value (such as "nvidia-l4" or "tpu-v5-lite-podslice").
+	Label string
+	// Device is the accelerator device category ("cuda" or "tpu").
+	Device string
+	// Topology is the GKE single-host TPU topology (such as "1x1", "2x2", or "2x4"), or empty for GPUs.
+	Topology string
+	// Count is the number of accelerator devices (GPUs or TPU chips) requested per pod.
+	Count int
+	// MemoryGB is the total on-board accelerator memory across Count devices in GB, or 0 if unknown.
+	MemoryGB float64
+}
+
+// ParseAccelerator parses a GKE accelerator label (with an optional ":topology"
+// suffix for single-host TPU slices such as "tpu-v5-lite-podslice:2x2") into
+// an AcceleratorSpec. It returns (zero, false) for empty, "none", or
+// unsupported TPU topology inputs.
+func ParseAccelerator(raw string) (AcceleratorSpec, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.EqualFold(trimmed, "none") {
+		return AcceleratorSpec{}, false
+	}
+	label, topo, hasTopo := strings.Cut(trimmed, ":")
+	label = strings.TrimSpace(label)
+	topo = strings.ToLower(strings.TrimSpace(topo))
+	if label == "" {
+		return AcceleratorSpec{}, false
+	}
+	if isTPULabel(label) {
+		if !hasTopo {
+			topo = "1x1"
+		}
+		chips, knownTopo := singleHostTPUTopologyChips[topo]
+		if !knownTopo {
+			return AcceleratorSpec{}, false
+		}
+		var totalGB float64
+		if perChipGB, ok := tpuChipMemoryGB[label]; ok {
+			totalGB = perChipGB * float64(chips)
+		}
+		return AcceleratorSpec{
+			Label:    label,
+			Device:   "tpu",
+			Topology: topo,
+			Count:    chips,
+			MemoryGB: totalGB,
+		}, true
+	}
+	return AcceleratorSpec{
+		Label:    label,
+		Device:   "cuda",
+		Count:    1,
+		MemoryGB: acceleratorMemoryGB[label],
+	}, true
+}
+
+// IsTPUAccelerator reports whether a GKE accelerator label targets Cloud TPUs.
+func IsTPUAccelerator(label string) bool {
+	spec, ok := ParseAccelerator(label)
+	return ok && spec.Device == "tpu"
+}
+
+func isTPULabel(label string) bool {
+	if _, ok := tpuChipMemoryGB[label]; ok {
+		return true
+	}
+	return strings.HasPrefix(strings.ToLower(label), "tpu-")
+}
+
 // AcceleratorMemoryGB is the on-board memory of a GKE accelerator, by
-// its node label. The router lets VXPU_ACCELERATOR_MEMORY_GIB stand in
-// for an unlisted (or MIG-partitioned) one.
+// its node label (or TPU label with optional single-host topology such as
+// "tpu-v5-lite-podslice:2x2"). The router lets VXPU_ACCELERATOR_MEMORY_GIB
+// stand in for an unlisted (or MIG-partitioned) one.
 func AcceleratorMemoryGB(label string) (float64, bool) {
-	gb, ok := acceleratorMemoryGB[label]
-	return gb, ok
+	spec, ok := ParseAccelerator(label)
+	if !ok || spec.MemoryGB <= 0 {
+		return 0, false
+	}
+	return spec.MemoryGB, true
+}
+
+var tpuChipMemoryGB = map[string]float64{
+	"tpu-v5-lite-podslice": 16,
+	"tpu-v5-lite-device":   16,
+	"tpu-v6e-slice":        32,
+}
+
+var singleHostTPUTopologyChips = map[string]int{
+	"1x1": 1,
+	"2x2": 4,
+	"2x4": 8,
+	"4x2": 8,
 }
 
 var acceleratorMemoryGB = map[string]float64{

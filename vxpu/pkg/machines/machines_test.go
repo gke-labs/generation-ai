@@ -537,6 +537,12 @@ func TestMachineFamily(t *testing.T) {
 		"c3d-standard-16":  "c3d",
 		"c3d-standard-60":  "c3d",
 		"c3d-standard-180": "c3d",
+		"ct5lp-hightpu-1t": "ct5lp",
+		"ct5lp-hightpu-4t": "ct5lp",
+		"ct5lp-hightpu-8t": "ct5lp",
+		"ct6e-standard-1t": "ct6e",
+		"ct6e-standard-4t": "ct6e",
+		"ct6e-standard-8t": "ct6e",
 		"g2-standard-8":    "g2",
 		"g2-standard-24":   "g2",
 		"g2-standard-48":   "g2",
@@ -619,5 +625,113 @@ func TestHardwarePricingOptions(t *testing.T) {
 	}
 	if got.LifetimeYears != 5 || got.ElectricityUSDPerKWh != 0.125 {
 		t.Errorf("PricingOptions() = %+v, want {LifetimeYears:5 ElectricityUSDPerKWh:0.125}", got)
+	}
+}
+
+func TestTPUCatalogAndProbeMatching(t *testing.T) {
+	// Verify v5e and v6e alias resolution and AcceleratorDevice classification.
+	v5e, err := Lookup("tpu-v5e-1")
+	if err != nil {
+		t.Fatalf("Lookup(tpu-v5e-1): %v", err)
+	}
+	if v5e.Name != "ct5lp-hightpu-1t" || !v5e.IsTPU() || v5e.AcceleratorDevice() != "tpu" {
+		t.Fatalf("unexpected v5e entry: %+v", v5e)
+	}
+
+	v6e4, err := Lookup("v6e-4")
+	if err != nil {
+		t.Fatalf("Lookup(v6e-4): %v", err)
+	}
+	if v6e4.Name != "ct6e-standard-4t" || !v6e4.IsTPU() || v6e4.GPUCount != 4 {
+		t.Fatalf("unexpected v6e-4 entry: %+v", v6e4)
+	}
+
+	// Probe matching and Check for a 4-chip TPU v6e host.
+	v6eProbe := &pb.Probe{
+		Device:         "tpu",
+		Cpu:            "Intel Xeon Scalable (Emerald Rapids)",
+		CpuThreads:     180,
+		RamBytes:       773094113280,
+		Gpu:            "Cloud TPU v6e",
+		GpuMemoryBytes: 32 << 30,
+		GpuCount:       4,
+	}
+	if got := Match(v6eProbe); got == nil || got.Name != "ct6e-standard-4t" {
+		t.Fatalf("Match(v6eProbe) = %v, want ct6e-standard-4t", got)
+	}
+	if got := MatchExact(v6eProbe); got == nil || got.Name != "ct6e-standard-4t" {
+		t.Fatalf("MatchExact(v6eProbe) = %v, want ct6e-standard-4t", got)
+	}
+	if _, err := Check("ct6e-standard-4t", v6eProbe); err != nil {
+		t.Errorf("Check(ct6e-standard-4t, v6eProbe): %v", err)
+	}
+
+	// Device category mismatch (cuda vs tpu) must fail both Match and Check.
+	wrongDevice := &pb.Probe{
+		Device:         "cuda",
+		Cpu:            "Intel Xeon Scalable (Emerald Rapids)",
+		CpuThreads:     180,
+		RamBytes:       773094113280,
+		Gpu:            "Cloud TPU v6e",
+		GpuMemoryBytes: 32 << 30,
+		GpuCount:       4,
+	}
+	if got := Match(wrongDevice); got != nil {
+		t.Errorf("Match(wrongDevice) = %v, want nil", got)
+	}
+	if _, err := Check("ct6e-standard-4t", wrongDevice); err == nil || !strings.Contains(err.Error(), "device: expected tpu, got cuda") {
+		t.Errorf("Check(ct6e-standard-4t, wrongDevice) = %v, want device mismatch error", err)
+	}
+
+	// Chip count mismatch must fail Check cleanly.
+	if _, err := Check("ct6e-standard-8t", v6eProbe); err == nil || !strings.Contains(err.Error(), "cards: expected 8x Cloud TPU v6e, got 4x Cloud TPU v6e") {
+		t.Errorf("Check(ct6e-standard-8t, v6eProbe) = %v, want card count mismatch error", err)
+	}
+
+	// ParseAccelerator and AcceleratorMemoryGB for GKE TPU and GPU labels.
+	accelCases := []struct {
+		raw      string
+		wantOK   bool
+		wantDev  string
+		wantLbl  string
+		wantTopo string
+		wantCnt  int
+		wantGB   float64
+	}{
+		{"", false, "", "", "", 0, 0},
+		{"none", false, "", "", "", 0, 0},
+		{"nvidia-l4", true, "cuda", "nvidia-l4", "", 1, 24},
+		{"tpu-v5-lite-podslice", true, "tpu", "tpu-v5-lite-podslice", "1x1", 1, 16},
+		{"tpu-v5-lite-device", true, "tpu", "tpu-v5-lite-device", "1x1", 1, 16},
+		{"tpu-v5-lite-podslice:2x2", true, "tpu", "tpu-v5-lite-podslice", "2x2", 4, 64},
+		{"tpu-v5-lite-podslice:2x4", true, "tpu", "tpu-v5-lite-podslice", "2x4", 8, 128},
+		{"tpu-v6e-slice", true, "tpu", "tpu-v6e-slice", "1x1", 1, 32},
+		{"tpu-v6e-slice:2X2", true, "tpu", "tpu-v6e-slice", "2x2", 4, 128},
+		{"tpu-v6e-slice:2x4", true, "tpu", "tpu-v6e-slice", "2x4", 8, 256},
+		{"tpu-future-slice", true, "tpu", "tpu-future-slice", "1x1", 1, 0},
+		{"tpu-v6e-slice:4x4", false, "", "", "", 0, 0},
+		{"tpu-v6e-slice:bogus", false, "", "", "", 0, 0},
+		{"tpu-v6e-slice:", false, "", "", "", 0, 0},
+	}
+	for _, tc := range accelCases {
+		spec, ok := ParseAccelerator(tc.raw)
+		if ok != tc.wantOK {
+			t.Errorf("ParseAccelerator(%q) ok = %v, want %v", tc.raw, ok, tc.wantOK)
+			continue
+		}
+		if !ok {
+			continue
+		}
+		if spec.Device != tc.wantDev || spec.Label != tc.wantLbl || spec.Topology != tc.wantTopo || spec.Count != tc.wantCnt || spec.MemoryGB != tc.wantGB {
+			t.Errorf("ParseAccelerator(%q) = %+v, want {Label:%q Device:%q Topology:%q Count:%d MemoryGB:%v}",
+				tc.raw, spec, tc.wantLbl, tc.wantDev, tc.wantTopo, tc.wantCnt, tc.wantGB)
+		}
+		gb, memOK := AcceleratorMemoryGB(tc.raw)
+		if memOK != (tc.wantGB > 0) || gb != tc.wantGB {
+			t.Errorf("AcceleratorMemoryGB(%q) = (%v, %v), want (%v, %v)", tc.raw, gb, memOK, tc.wantGB, tc.wantGB > 0)
+		}
+		if gotTPU := IsTPUAccelerator(tc.raw); gotTPU != (tc.wantDev == "tpu") {
+			t.Errorf("IsTPUAccelerator(%q) = %v, want %v", tc.raw, gotTPU, tc.wantDev == "tpu")
+		}
 	}
 }

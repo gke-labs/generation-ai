@@ -57,7 +57,7 @@ type routerOptions struct {
 	// Namespace is the Kubernetes namespace to use.
 	Namespace string `desc:"The Kubernetes namespace to use"`
 	// Accelerator is the GKE accelerator label for the executor pod.
-	Accelerator string `desc:"GKE accelerator label for the executor pod (e.g., nvidia-l4)"`
+	Accelerator string `desc:"GKE accelerator label for the executor pod (e.g., nvidia-l4, tpu-v5-lite-podslice, tpu-v6e-slice:2x2)"`
 	// Modelstore is the modelstore URL used to keep weights.
 	Modelstore string `desc:"modelstore URL to keep weights in (default: VXPU_MODELSTORE_URL, else http://modelstore.modelstore if it resolves, else the router caches weights itself)"`
 	// ModelstoreExternalURL is the modelstore address for external executors.

@@ -21,6 +21,7 @@ import (
 	"os"
 	"strconv"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 
 	"github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
@@ -40,6 +41,12 @@ const (
 	// help only up to the socket's bandwidth. Override with
 	// VXPU_CPU_EXECUTOR_MAX_CPUS.
 	defaultMaxExecutorCPUs = 30
+
+	gkeGPUAcceleratorLabel = "cloud.google.com/gke-accelerator"
+	gkeTPUAcceleratorLabel = "cloud.google.com/gke-tpu-accelerator"
+	gkeTPUTopologyLabel    = "cloud.google.com/gke-tpu-topology"
+	nvidiaGPUResource      = corev1.ResourceName("nvidia.com/gpu")
+	googleTPUResource      = corev1.ResourceName("google.com/tpu")
 )
 
 // Placement is the router's decision of where an executor runs and
@@ -48,7 +55,9 @@ const (
 // node when the model cannot be resident on the configured
 // accelerator.
 type Placement struct {
-	// Accelerator is the GKE accelerator label, or "" for CPU.
+	// Accelerator is the GKE accelerator label (with an optional ":topology"
+	// suffix for single-host TPU slices such as "tpu-v5-lite-podslice:2x2"),
+	// or "" for CPU.
 	Accelerator string
 	// WeightBytes is the total size of the weights the executor will
 	// rehydrate (0 when unknown).
@@ -64,6 +73,68 @@ type Placement struct {
 }
 
 func (p Placement) IsAccelerator() bool { return p.Accelerator != "" }
+
+// AcceleratorSpec returns the parsed GKE accelerator configuration for p.
+func (p Placement) AcceleratorSpec() (machines.AcceleratorSpec, bool) {
+	return machines.ParseAccelerator(p.Accelerator)
+}
+
+// IsTPU reports whether the placement targets Cloud TPU accelerators.
+func (p Placement) IsTPU() bool {
+	return machines.IsTPUAccelerator(p.Accelerator)
+}
+
+type acceleratorPodSpec struct {
+	// NodeSelector holds the GKE accelerator node selector labels for the pod.
+	NodeSelector map[string]string
+	// Tolerations holds the GKE accelerator taint tolerations for the pod.
+	Tolerations []corev1.Toleration
+	// Requests holds the accelerator resource requests for the container.
+	Requests corev1.ResourceList
+	// Limits holds the accelerator resource limits for the container.
+	Limits corev1.ResourceList
+	// Env holds accelerator-specific environment variables for the container.
+	Env []corev1.EnvVar
+}
+
+// buildAcceleratorPodSpec translates a Placement into GKE pod scheduling
+// selectors, taint tolerations, device resource requests/limits, and
+// accelerator environment variables.
+func buildAcceleratorPodSpec(placement Placement) acceleratorPodSpec {
+	spec, ok := placement.AcceleratorSpec()
+	if !ok {
+		return acceleratorPodSpec{}
+	}
+	qty := resource.MustParse(strconv.Itoa(spec.Count))
+	if spec.Device == "tpu" {
+		return acceleratorPodSpec{
+			NodeSelector: map[string]string{
+				gkeTPUAcceleratorLabel: spec.Label,
+				gkeTPUTopologyLabel:    spec.Topology,
+			},
+			Tolerations: []corev1.Toleration{{
+				Key:      string(googleTPUResource),
+				Operator: corev1.TolerationOpExists,
+				Effect:   corev1.TaintEffectNoSchedule,
+			}},
+			Requests: corev1.ResourceList{googleTPUResource: qty},
+			Limits:   corev1.ResourceList{googleTPUResource: qty.DeepCopy()},
+		}
+	}
+	return acceleratorPodSpec{
+		NodeSelector: map[string]string{gkeGPUAcceleratorLabel: spec.Label},
+		Tolerations: []corev1.Toleration{{
+			Key:      string(nvidiaGPUResource),
+			Operator: corev1.TolerationOpExists,
+			Effect:   corev1.TaintEffectNoSchedule,
+		}},
+		Limits: corev1.ResourceList{nvidiaGPUResource: qty},
+		Env: []corev1.EnvVar{
+			{Name: "LD_LIBRARY_PATH", Value: "/usr/local/nvidia/lib64"},
+			{Name: "LIBRARY_PATH", Value: "/usr/local/nvidia/lib64"},
+		},
+	}
+}
 
 // acceleratorMemoryBytes returns the accelerator's memory, or 0 if
 // unknown.
@@ -112,7 +183,7 @@ func weightBytes(manifestJSON string) (int64, error) {
 // for the resident bf16 tensors plus headroom, and CPUs proportional
 // to the weights up to maxExecutorCPUs.
 func PlanPlacement(accelerator string, weightBytes int64) Placement {
-	if accelerator != "" && accelerator != "none" {
+	if _, ok := machines.ParseAccelerator(accelerator); ok {
 		capacity := acceleratorMemoryBytes(accelerator)
 		budget := int64(float64(capacity) * acceleratorFitFraction)
 		if capacity == 0 || weightBytes <= budget {

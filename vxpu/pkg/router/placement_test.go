@@ -16,6 +16,9 @@ package router
 
 import (
 	"testing"
+
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 )
 
 func TestPlanPlacement_FitsAccelerator(t *testing.T) {
@@ -105,5 +108,98 @@ func TestWeightBytes(t *testing.T) {
 	}
 	if _, err := weightBytes("not json"); err == nil {
 		t.Error("expected error for invalid manifest")
+	}
+}
+
+func TestPlanPlacement_TPU(t *testing.T) {
+	// 12 GB fits a 1-chip TPU v5e (16 GB * 0.85 = 13.6 GB).
+	p := PlanPlacement("tpu-v5-lite-podslice", 12_000_000_000)
+	spec, ok := p.AcceleratorSpec()
+	if !ok || !p.IsTPU() || p.Accelerator != "tpu-v5-lite-podslice" || spec.Count != 1 || spec.Topology != "1x1" {
+		t.Fatalf("expected 1-chip v5e TPU placement, got %+v (spec=%+v)", p, spec)
+	}
+
+	// 16 GB exceeds 1-chip TPU v5e budget (13.6 GB) and spills to CPU.
+	p = PlanPlacement("tpu-v5-lite-podslice", 16_000_000_000)
+	if p.IsAccelerator() || p.IsTPU() {
+		t.Fatalf("expected CPU spill for 16 GB on 1-chip v5e, got %+v", p)
+	}
+
+	// 48 GB fits a 4-chip TPU v5e slice (64 GB * 0.85 = 54.4 GB).
+	p = PlanPlacement("tpu-v5-lite-podslice:2x2", 48_000_000_000)
+	spec, ok = p.AcceleratorSpec()
+	if !ok || !p.IsTPU() || spec.Count != 4 || spec.Topology != "2x2" {
+		t.Fatalf("expected 4-chip v5e TPU placement, got %+v (spec=%+v)", p, spec)
+	}
+
+	// 25 GB fits a 1-chip TPU v6e (32 GB * 0.85 = 27.2 GB).
+	p = PlanPlacement("tpu-v6e-slice", 25_000_000_000)
+	spec, ok = p.AcceleratorSpec()
+	if !ok || !p.IsTPU() || spec.Count != 1 || spec.Topology != "1x1" {
+		t.Fatalf("expected 1-chip v6e TPU placement, got %+v (spec=%+v)", p, spec)
+	}
+
+	// 100 GB fits a 4-chip TPU v6e slice (128 GB * 0.85 = 108.8 GB).
+	p = PlanPlacement("tpu-v6e-slice:2x2", 100_000_000_000)
+	spec, ok = p.AcceleratorSpec()
+	if !ok || !p.IsTPU() || spec.Count != 4 || spec.Topology != "2x2" {
+		t.Fatalf("expected 4-chip v6e TPU placement, got %+v (spec=%+v)", p, spec)
+	}
+
+	// Unknown TPU accelerator assumes fit while preserving TPU device category.
+	p = PlanPlacement("tpu-future-slice", 500_000_000_000)
+	spec, ok = p.AcceleratorSpec()
+	if !ok || !p.IsTPU() || spec.Count != 1 || spec.Topology != "1x1" {
+		t.Fatalf("expected unknown TPU accelerator to assume fit, got %+v (spec=%+v)", p, spec)
+	}
+
+	// Unsupported multi-host TPU topology is rejected rather than emitting an invalid pod spec.
+	p = PlanPlacement("tpu-v6e-slice:4x4", 12_000_000_000)
+	if p.IsAccelerator() || p.IsTPU() {
+		t.Fatalf("expected unsupported multi-host TPU topology to fall back to CPU, got %+v", p)
+	}
+}
+
+func TestBuildAcceleratorPodSpec_TPUAndGPU(t *testing.T) {
+	tpuSpec := buildAcceleratorPodSpec(PlanPlacement("tpu-v6e-slice:2x2", 80_000_000_000))
+	if got := tpuSpec.NodeSelector[gkeTPUAcceleratorLabel]; got != "tpu-v6e-slice" {
+		t.Errorf("TPU accelerator selector = %q, want tpu-v6e-slice", got)
+	}
+	if got := tpuSpec.NodeSelector[gkeTPUTopologyLabel]; got != "2x2" {
+		t.Errorf("TPU topology selector = %q, want 2x2", got)
+	}
+	if _, hasGPUSelector := tpuSpec.NodeSelector[gkeGPUAcceleratorLabel]; hasGPUSelector {
+		t.Errorf("TPU pod spec must not set %s", gkeGPUAcceleratorLabel)
+	}
+	if len(tpuSpec.Tolerations) != 1 || tpuSpec.Tolerations[0].Key != "google.com/tpu" || tpuSpec.Tolerations[0].Effect != corev1.TaintEffectNoSchedule {
+		t.Errorf("TPU tolerations = %+v, want google.com/tpu NoSchedule", tpuSpec.Tolerations)
+	}
+	wantFour := resource.MustParse("4")
+	if got := tpuSpec.Requests[googleTPUResource]; got.Cmp(wantFour) != 0 {
+		t.Errorf("TPU request = %v, want 4", got)
+	}
+	if got := tpuSpec.Limits[googleTPUResource]; got.Cmp(wantFour) != 0 {
+		t.Errorf("TPU limit = %v, want 4", got)
+	}
+	if _, hasGPU := tpuSpec.Limits[nvidiaGPUResource]; hasGPU {
+		t.Errorf("TPU pod spec must not set %s", nvidiaGPUResource)
+	}
+	if len(tpuSpec.Env) != 0 {
+		t.Errorf("TPU pod spec must not set NVIDIA env vars, got %+v", tpuSpec.Env)
+	}
+
+	gpuSpec := buildAcceleratorPodSpec(PlanPlacement("nvidia-l4", 16_000_000_000))
+	if got := gpuSpec.NodeSelector[gkeGPUAcceleratorLabel]; got != "nvidia-l4" {
+		t.Errorf("GPU accelerator selector = %q, want nvidia-l4", got)
+	}
+	if len(gpuSpec.Tolerations) != 1 || gpuSpec.Tolerations[0].Key != "nvidia.com/gpu" {
+		t.Errorf("GPU tolerations = %+v, want nvidia.com/gpu", gpuSpec.Tolerations)
+	}
+	wantOne := resource.MustParse("1")
+	if got := gpuSpec.Limits[nvidiaGPUResource]; got.Cmp(wantOne) != 0 {
+		t.Errorf("GPU limit = %v, want 1", got)
+	}
+	if len(gpuSpec.Env) != 2 {
+		t.Errorf("GPU pod spec env = %+v, want LD_LIBRARY_PATH and LIBRARY_PATH", gpuSpec.Env)
 	}
 }

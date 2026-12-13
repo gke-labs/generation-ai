@@ -76,8 +76,8 @@ func (s *Server) describeExecutor(ctx context.Context, client pb.ExecutorClient,
 	if info.Machine != nil {
 		machine = info.Machine.Name
 	}
-	log.Info("Executor described", "endpoint", endpoint, "machine", machine, "cpu", probe.Cpu,
-		"cpu_threads", probe.CpuThreads, "ram_bytes", probe.RamBytes, "gpu", probe.Gpu, "gpu_count", probe.GpuCount)
+	log.Info("Executor described", "endpoint", endpoint, "machine", machine, "device", probe.Device, "cpu", probe.Cpu,
+		"cpu_threads", probe.CpuThreads, "ram_bytes", probe.RamBytes, "accelerator", probe.Gpu, "accelerator_count", probe.GpuCount)
 	return &info, nil
 }
 

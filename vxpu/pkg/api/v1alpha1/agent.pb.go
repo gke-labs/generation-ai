@@ -1124,7 +1124,7 @@ func (*DescribeMachineRequest) Descriptor() ([]byte, []int) {
 // Probe describes the hardware facts a machine or executor reports about itself.
 type Probe struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Device is the accelerator device category ("cpu" or "cuda").
+	// Device is the accelerator device category ("cpu", "cuda", or "tpu").
 	Device string `protobuf:"bytes,1,opt,name=device,proto3" json:"device,omitempty"`
 	// Cpu is the host processor model name, or empty if it could not be read.
 	Cpu string `protobuf:"bytes,2,opt,name=cpu,proto3" json:"cpu,omitempty"`
@@ -1136,11 +1136,11 @@ type Probe struct {
 	Simd string `protobuf:"bytes,5,opt,name=simd,proto3" json:"simd,omitempty"`
 	// RamBytes is the usable system RAM in bytes available to this process (in a pod, the pod's share).
 	RamBytes int64 `protobuf:"varint,6,opt,name=ram_bytes,json=ramBytes,proto3" json:"ram_bytes,omitempty"`
-	// Gpu is the accelerator card model name, or empty if no card is present or readable.
+	// Gpu is the accelerator card or TPU chip model name, or empty if no accelerator is present or readable.
 	Gpu string `protobuf:"bytes,7,opt,name=gpu,proto3" json:"gpu,omitempty"`
-	// GpuMemoryBytes is the accelerator memory per card in bytes.
+	// GpuMemoryBytes is the accelerator memory (VRAM or HBM) per card or TPU chip in bytes.
 	GpuMemoryBytes int64 `protobuf:"varint,8,opt,name=gpu_memory_bytes,json=gpuMemoryBytes,proto3" json:"gpu_memory_bytes,omitempty"`
-	// GpuCount is the number of accelerator cards accessible to this process (in a pod, the pod's share).
+	// GpuCount is the number of accelerator cards or TPU chips accessible to this process (in a pod, the pod's share).
 	GpuCount int32 `protobuf:"varint,9,opt,name=gpu_count,json=gpuCount,proto3" json:"gpu_count,omitempty"`
 	// StorageDevices is the count of local NVMe SSD storage devices directly attached to the machine (0 in a pod).
 	StorageDevices int32 `protobuf:"varint,10,opt,name=storage_devices,json=storageDevices,proto3" json:"storage_devices,omitempty"`
