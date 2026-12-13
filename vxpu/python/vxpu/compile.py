@@ -32,17 +32,20 @@ executor image, and the manifest's annotations record the source model,
 revision and commit (when the endpoint names one), and the compiler's
 versions.
 
-    python -m vxpu.compile REPO --modelstore URL --tag TAG [--revision main] [--max-cache-len 1024]
+    python -m vxpu.compile REPO --modelstore URL --tag TAG [--revision main] [--max-cache-len 8192]
 
 The last line printed is a JSON summary (reference, digest, commit).
 """
 
 import argparse
+from collections.abc import Sequence
 import hashlib
 import json
 import os
 import sys
 import tempfile
+
+DEFAULT_MAX_CACHE_LEN = 8192
 
 
 def compiler_versions():
@@ -66,13 +69,13 @@ def compiler_versions():
     return versions
 
 
-def main(argv=None):
+def main(argv: Sequence[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Compile a model for this engine and store it in modelstore.")
     p.add_argument("repo_id")
     p.add_argument("--modelstore", required=True, help="modelstore base URL (its Hub API is read, its registry written)")
     p.add_argument("--tag", required=True, help="tag for the compiled artifact (the router's catalog entry)")
     p.add_argument("--revision", default="main")
-    p.add_argument("--max-cache-len", type=int, default=1024)
+    p.add_argument("--max-cache-len", type=int, default=DEFAULT_MAX_CACHE_LEN)
     args = p.parse_args(argv)
 
     # read the model through modelstore; huggingface_hub reads the
@@ -87,11 +90,12 @@ def main(argv=None):
     with tempfile.TemporaryDirectory(prefix="vxpu-compile-") as out:
         manifest, binding = export_artifact(args.repo_id, out, args.max_cache_len, args.revision)
         source = manifest["source"]
+        effective_max_cache_len = int(binding["max_cache_len"])
         annotations = {
             modelstore.ANNOTATION_SOURCE_REPO: args.repo_id,
             modelstore.ANNOTATION_SOURCE_REVISION: args.revision,
             "vnd.gke-labs.vxpu.compiler": json.dumps(compiler_versions(), sort_keys=True),
-            "vnd.gke-labs.vxpu.max-cache-len": str(args.max_cache_len),
+            "vnd.gke-labs.vxpu.max-cache-len": str(effective_max_cache_len),
         }
         if source.get("commit_pinned"):  # a commit, not a moving ref
             annotations[modelstore.ANNOTATION_SOURCE_COMMIT] = source["commit_sha"]
