@@ -257,6 +257,41 @@ long caches so static launch grids capture cleanly in CUDA graphs.
 `vxpu.kernels.gqa_attention.active_bytes` counts only active KV cache entries
 during `kernel-check` and `kernel-score`.
 
+**Paged KV Cache Ops (`vxpu::paged_kv_write` and `vxpu::paged_gqa_attention`).**
+These two pure-tensor custom ops operate on fixed-shape KV page pools `k_pool`
+and `v_pool` of shape `[num_pages, Hkv, page_size, D]`. A per-sequence
+`block_table` of shape `[B, max_blocks]` maps logical page indices to physical
+pool pages, and `cache_position` of shape `[M]` gives each token's logical
+position.
+
+Keeping the KV write separate from attention preserves attention as a pure
+non-mutating op. The split also guarantees that all KV writes complete before
+split-KV attention thread blocks read the page pools.
+
+`vxpu::paged_kv_write` takes `k` and `v` of shape `[B, Hkv, M, D]`, `k_pool`,
+`v_pool`, `block_table`, and `cache_position`, and mutates `k_pool` and `v_pool`
+in place. For each batch element `b` and token `m`, the op writes
+`k[b, :, m, :]` and `v[b, :, m, :]` to physical page
+`block_table[b, pos // page_size]` and slot `pos % page_size`. The op skips
+entries whose `cache_position` is negative or outside the addressable table
+capacity, and skips entries whose physical page index is outside the pool. The
+`gpu_triton` variant writes both K and V in one CUDA kernel launch across
+prefill, decode, and speculative verify.
+
+`vxpu::paged_gqa_attention` takes queries `q` of shape `[B, Hq, M, D]`,
+`k_pool`, `v_pool`, `block_table`, `cache_position`, and positive attention
+`scale`. It returns `[B, Hq, M, D]` in `q.dtype`. Each query token `m` attends
+causally to logical KV positions `j <= cache_position[m]`. Query rows with a
+negative `cache_position` return zeros. The `gpu_triton` variant lowers into
+AOTInductor and CUDA graph packages. It uses FlashDecoding split-KV for decode
+and speculative verify, and tiled causal paged attention for longer prefill
+sequences. Both paths read `cache_position` and `block_table` on the GPU without
+host synchronization. Neither path scans pool pages beyond
+`max(cache_position)`. Callers can update `block_table` and `cache_position` in
+place across CUDA graph replays without re-capture.
+`vxpu.kernels.paged_gqa_attention.active_bytes` counts only active KV tokens and
+active `block_table` entries during `kernel-check` and `kernel-score`.
+
 The coordinator can set the plan's switches. A model imported with
 `vxpu import --plan VXPU_NAME=VALUE` keeps that plan in modelstore, and
 the router sends it with every load of the model (`LoadModelRequest.plan`,
