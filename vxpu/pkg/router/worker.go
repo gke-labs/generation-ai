@@ -390,7 +390,7 @@ func (s *Server) CloseSession(ctx context.Context, req *pb.CloseSessionRequest) 
 		return nil, err
 	}
 	s.deleteWorkerSession(ctx, sessionID)
-	klog.FromContext(ctx).Info("Closed TensorWorker session", "session_id", sessionID, "endpoint", sess.endpoint, "freed_tensors", resp.GetFreedTensors())
+	klog.FromContext(ctx).Info("Closed TensorWorker session", "session_id", sessionID, "endpoint", sess.endpoint, "freed_tensors", resp.GetFreedTensors(), "freed_functions", resp.GetFreedFunctions())
 	return resp, nil
 }
 
@@ -464,6 +464,55 @@ func (s *Server) Sync(ctx context.Context, req *pb.SyncRequest) (*pb.SyncRespons
 		return nil, err
 	}
 	resp, err := client.Sync(ctx, req)
+	if err != nil {
+		if status.Code(err) == codes.NotFound {
+			s.deleteWorkerSession(ctx, req.GetSessionId())
+		}
+		return nil, err
+	}
+	sess.touch(s.workerSessionNowTime())
+	return resp, nil
+}
+
+// DefineFunction forwards a straight-line op-graph function definition directly
+// to the session's backend worker.
+func (s *Server) DefineFunction(ctx context.Context, req *pb.DefineFunctionRequest) (*pb.DefineFunctionResponse, error) {
+	client, sess, err := s.workerClientForSession(ctx, req.GetSessionId())
+	if err != nil {
+		return nil, err
+	}
+	resp, err := client.DefineFunction(ctx, req)
+	if err != nil {
+		if status.Code(err) == codes.NotFound {
+			s.deleteWorkerSession(ctx, req.GetSessionId())
+		}
+		return nil, err
+	}
+	sess.touch(s.workerSessionNowTime())
+	return resp, nil
+}
+
+// CallFunction forwards a function invocation directly to the session's backend worker.
+func (s *Server) CallFunction(ctx context.Context, req *pb.CallFunctionRequest) (*pb.CallFunctionResponse, error) {
+	client, sess, err := s.workerClientForSession(ctx, req.GetSessionId())
+	if err != nil {
+		return nil, err
+	}
+	resp, err := client.CallFunction(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	sess.touch(s.workerSessionNowTime())
+	return resp, nil
+}
+
+// FreeFunctions forwards function handle release directly to the session's backend worker.
+func (s *Server) FreeFunctions(ctx context.Context, req *pb.FreeFunctionsRequest) (*pb.FreeFunctionsResponse, error) {
+	client, sess, err := s.workerClientForSession(ctx, req.GetSessionId())
+	if err != nil {
+		return nil, err
+	}
+	resp, err := client.FreeFunctions(ctx, req)
 	if err != nil {
 		if status.Code(err) == codes.NotFound {
 			s.deleteWorkerSession(ctx, req.GetSessionId())
