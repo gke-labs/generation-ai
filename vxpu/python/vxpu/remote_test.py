@@ -132,6 +132,7 @@ if TYPE_CHECKING or _has_torch:
                 "GetTensor": 0,
                 "RunOp": 0,
                 "FreeTensors": 0,
+                "Sync": 0,
                 "CloseSession": 0,
             }
             self.piggybacked_frees: int = 0
@@ -165,11 +166,33 @@ if TYPE_CHECKING or _has_torch:
                 context.abort(grpc.StatusCode.UNAVAILABLE, "injected FreeTensors failure")
             return super().FreeTensors(request, context)
 
+        def Sync(
+            self, request: worker_pb2.SyncRequest, context: grpc.ServicerContext
+        ) -> worker_pb2.SyncResponse:
+            self.counts["Sync"] += 1
+            return super().Sync(request, context)
+
         def CloseSession(
             self, request: worker_pb2.CloseSessionRequest, context: grpc.ServicerContext
         ) -> worker_pb2.CloseSessionResponse:
             self.counts["CloseSession"] += 1
             return super().CloseSession(request, context)
+
+    class _StubXLAServicer(_CountingServicer):
+        """Simulates a TPU/XLA TensorWorker returning xla:0 sessions backed by CPU tensors."""
+
+        def __init__(self) -> None:
+            super().__init__(device="cpu")
+            self.requested_devices: list[str] = []
+
+        def CreateSession(
+            self, request: worker_pb2.CreateSessionRequest, context: grpc.ServicerContext
+        ) -> worker_pb2.CreateSessionResponse:
+            self.requested_devices.append(request.device)
+            if request.device not in ("", "tpu", "tpu:0", "xla", "xla:0"):
+                context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"unexpected device {request.device!r}")
+            resp = super().CreateSession(worker_pb2.CreateSessionRequest(device="cpu"), context)
+            return worker_pb2.CreateSessionResponse(session_id=resp.session_id, device="xla:0")
 
 
 @unittest.skipUnless(_has_torch, "requires torch and grpc")
@@ -879,6 +902,95 @@ class TestRemoteFrontend(unittest.TestCase):
                     assert rem_p.grad is not None and ref_p.grad is not None
                     torch.testing.assert_close(rem_p.grad.cpu(), ref_p.grad, atol=1e-5, rtol=1e-5)
                     torch.testing.assert_close(rem_p.detach().cpu(), ref_p.detach(), atol=1e-5, rtol=1e-5)
+
+
+@unittest.skipUnless(_has_torch, "requires torch and grpc")
+class TestRemoteFrontendXLA(unittest.TestCase):
+    """Verifies vxpu.remote targeting a TPU/XLA TensorWorker without CUDA assumptions."""
+
+    server: grpc.Server
+    servicer: _StubXLAServicer
+    addr: str
+
+    def setUp(self) -> None:
+        self.servicer = _StubXLAServicer()
+        self.server = grpc.server(futures.ThreadPoolExecutor(max_workers=4))
+        worker_pb2_grpc.add_TensorWorkerServicer_to_server(self.servicer, self.server)
+        port = self.server.add_insecure_port("127.0.0.1:0")
+        self.server.start()
+        self.addr = f"127.0.0.1:{port}"
+
+    def tearDown(self) -> None:
+        remote.disable()
+        self.server.stop(grace=1)
+        self.servicer.close()
+
+    def test_remote_tpu_xla_session_dispatch_sync_and_parity(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "no active remote session"):
+            remote.sync()
+
+        orig_cuda_avail = torch.cuda.is_available
+        with remote.enable(router=self.addr, device="tpu") as sess:
+            self.assertEqual(self.servicer.requested_devices, ["tpu"])
+            self.assertEqual(sess.remote_device, "xla:0")
+            self.assertEqual(sess.device, torch.device("xla", 0))
+            # XLA sessions must not install the torch.cuda shim.
+            self.assertIs(torch.cuda.is_available, orig_cuda_avail)
+
+            z = torch.zeros((2, 3), device="xla")
+            self.assertIsInstance(z, remote.RemoteTensor)
+            self.assertEqual(z.device, torch.device("xla", 0))
+            self.assertFalse(z.is_cuda)
+            self.assertFalse(z.is_meta)
+
+            a = torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], device=sess.device)
+            b = torch.ones((2, 3)).to("xla")
+            like_xla = torch.zeros_like(torch.ones((2, 3)), device="xla")
+            self.assertIsInstance(like_xla, remote.RemoteTensor)
+
+            like_cpu = torch.zeros_like(a, device="cpu")
+            self.assertNotIsInstance(like_cpu, remote.RemoteTensor)
+            self.assertEqual(like_cpu.device, torch.device("cpu"))
+
+            with self.assertRaises(ValueError):
+                _ = torch.zeros((2,), device="xla:1")
+
+            y = (a + b + like_xla) * 2.0 + z
+            self.assertEqual(self.servicer.counts["GetTensor"], 0)
+
+            # Drop a temporary remote tensor and verify sync() flushes frees and calls Sync.
+            tmp = torch.ones((2, 2), device="xla")
+            del tmp
+            gc.collect()
+            sess.sync()
+            remote.sync()
+            self.assertEqual(self.servicer.counts["Sync"], 2)
+            self.assertGreaterEqual(self.servicer.counts["FreeTensors"], 1)
+
+            torch.testing.assert_close(
+                y.cpu(),
+                torch.tensor([[4.0, 6.0, 8.0], [10.0, 12.0, 14.0]]),
+            )
+
+            # Verify nn.Module execution targeting "xla" matches local CPU reference.
+            gen = torch.Generator().manual_seed(7)
+            ref_mlp = torch.nn.Sequential(
+                torch.nn.Linear(8, 16), torch.nn.SiLU(), torch.nn.Linear(16, 4)
+            ).eval()
+            rem_mlp = torch.nn.Sequential(
+                torch.nn.Linear(8, 16), torch.nn.SiLU(), torch.nn.Linear(16, 4)
+            ).eval()
+            rem_mlp.load_state_dict(ref_mlp.state_dict())
+            x = torch.randn((3, 8), generator=gen)
+            with torch.no_grad():
+                ref_out: torch.Tensor = ref_mlp(x)
+                rem_mlp.to("xla")
+                rem_out: torch.Tensor = rem_mlp(x.to("xla"))
+            self.assertIsInstance(rem_out, remote.RemoteTensor)
+            self.assertEqual(rem_out.device, torch.device("xla", 0))
+            torch.testing.assert_close(rem_out.cpu(), ref_out, atol=1e-5, rtol=1e-5)
+
+        self.assertEqual(self.servicer.counts["CloseSession"], 1)
 
 
 def _apply_requires_cuda(cls: type[unittest.TestCase]) -> type[unittest.TestCase]:
