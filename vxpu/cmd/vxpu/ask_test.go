@@ -184,3 +184,43 @@ func TestCmdAsk_ProfileDecodeStepsValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestWriteAskResult_FinishReason(t *testing.T) {
+	for _, tc := range []struct {
+		reason     string
+		wantNotice string
+	}{
+		{reason: "eos"},
+		{reason: "length", wantNotice: "[truncated: reached max_new_tokens limit]"},
+		{reason: "cache_limit", wantNotice: "[truncated: reached session KV cache capacity (max_cache_len)]"},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			res := askResult{Text: "hello", FinishReason: tc.reason, Generated: 12, MsPerToken: 5, TokPerSec: 200}
+			var proseBuf, jsonBuf bytes.Buffer
+			if err := writeAskResult(&proseBuf, "prompt", res, time.Second, false); err != nil {
+				t.Fatalf("writeAskResult(prose): %v", err)
+			}
+			gotProse := proseBuf.String()
+			if !strings.Contains(gotProse, "finish="+tc.reason) {
+				t.Errorf("prose missing finish=%s:\n%s", tc.reason, gotProse)
+			}
+			if tc.wantNotice == "" && strings.Contains(gotProse, "[truncated:") {
+				t.Errorf("unexpected truncation notice:\n%s", gotProse)
+			}
+			if tc.wantNotice != "" && !strings.Contains(gotProse, tc.wantNotice) {
+				t.Errorf("prose missing notice %q:\n%s", tc.wantNotice, gotProse)
+			}
+
+			if err := writeAskResult(&jsonBuf, "prompt", res, time.Second, true); err != nil {
+				t.Fatalf("writeAskResult(json): %v", err)
+			}
+			var decoded askResult
+			if err := json.Unmarshal(jsonBuf.Bytes(), &decoded); err != nil {
+				t.Fatalf("unmarshal JSON: %v", err)
+			}
+			if decoded.FinishReason != tc.reason {
+				t.Errorf("JSON finish_reason = %q, want %q", decoded.FinishReason, tc.reason)
+			}
+		})
+	}
+}

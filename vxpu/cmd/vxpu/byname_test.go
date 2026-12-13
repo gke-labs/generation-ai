@@ -17,6 +17,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -48,7 +49,7 @@ func (r *scriptedRouter) NewSession(_ context.Context, req *pb.NewSessionRequest
 }
 
 func (r *scriptedRouter) Chat(context.Context, *pb.ChatRequest, ...grpc.CallOption) (*pb.ChatResponse, error) {
-	return &pb.ChatResponse{Text: "yes"}, nil
+	return &pb.ChatResponse{Text: "yes", FinishReason: "cache_limit"}, nil
 }
 
 func TestAskByName_RetriesOnlyWhileLoading(t *testing.T) {
@@ -61,7 +62,7 @@ func TestAskByName_RetriesOnlyWhileLoading(t *testing.T) {
 		status.Error(codes.Unavailable, "org/M failed to load on its executor; the next request loads it again: boom"),
 	}
 	r := &scriptedRouter{errs: transient}
-	if err := askByName(t.Context(), r, "org/M", "", "hi", 4, false); err != nil {
+	if err := askByName(t.Context(), r, "org/M", "", "hi", 4, false, false, &bytes.Buffer{}, &bytes.Buffer{}); err != nil {
 		t.Fatalf("transient states should be waited out: %v", err)
 	}
 	if r.calls != len(transient)+1 {
@@ -74,7 +75,7 @@ func TestAskByName_RetriesOnlyWhileLoading(t *testing.T) {
 	strict := &scriptedRouter{errs: []error{
 		status.Error(codes.FailedPrecondition, "model org/M is still loading (compiling AOTInductor packages for compiled plan)"),
 	}}
-	if err := askByName(t.Context(), strict, "org/M", "", "hi", 4, true); err != nil {
+	if err := askByName(t.Context(), strict, "org/M", "", "hi", 4, true, false, &bytes.Buffer{}, &bytes.Buffer{}); err != nil {
 		t.Fatalf("strict mode should retry while compiling packages: %v", err)
 	}
 	if strict.calls != 2 {
@@ -95,9 +96,20 @@ func TestAskByName_RetriesOnlyWhileLoading(t *testing.T) {
 		status.Error(codes.Internal, "boom"),
 	} {
 		r := &scriptedRouter{errs: []error{final, final}}
-		if err := askByName(t.Context(), r, "org/M", "", "hi", 4, false); err == nil || r.calls != 1 {
+		if err := askByName(t.Context(), r, "org/M", "", "hi", 4, false, false, &bytes.Buffer{}, &bytes.Buffer{}); err == nil || r.calls != 1 {
 			t.Errorf("%v: should fail on the first answer (calls %d, err %v)", final, r.calls, err)
 		}
+	}
+	var jsonOut, statusOut bytes.Buffer
+	if err := askByName(t.Context(), &scriptedRouter{}, "org/M", "", "hi", 4, false, true, &jsonOut, &statusOut); err != nil {
+		t.Fatalf("askByName(json): %v", err)
+	}
+	var decoded askResult
+	if err := json.Unmarshal(jsonOut.Bytes(), &decoded); err != nil || decoded.FinishReason != "cache_limit" {
+		t.Errorf("askByName(json) out = %q (err=%v), want valid JSON with finish_reason=cache_limit", jsonOut.String(), err)
+	}
+	if !strings.Contains(statusOut.String(), "session on org/M ready") {
+		t.Errorf("askByName(json) statusOut = %q, want ready line", statusOut.String())
 	}
 }
 
