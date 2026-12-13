@@ -39,6 +39,7 @@ import torch
 
 from . import mtls, physplan, plan_pb2, segments, speculation, vxpu_pb2, vxpu_pb2_grpc
 from .engine import Engine, SamplingParams
+from .paged_kv import KVPoolExhaustedError
 from .plan import ConfigError, Plan, probe_hardware
 
 MAX_MESSAGE_BYTES = 128 * 1024 * 1024
@@ -473,6 +474,10 @@ class ExecutorServicer(vxpu_pb2_grpc.ExecutorServicer):
             return vxpu_pb2.ExecuteChatResponse(
                 response=chat_resp,
                 telemetry_json=json.dumps(reply["telemetry"]) if "telemetry" in reply else "")
+        except KVPoolExhaustedError as e:
+            context.set_code(grpc.StatusCode.RESOURCE_EXHAUSTED)
+            context.set_details(str(e))
+            return vxpu_pb2.ExecuteChatResponse()
         except ValueError as e:
             context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
             context.set_details(str(e))
@@ -615,6 +620,8 @@ class ExecutorServicer(vxpu_pb2_grpc.ExecutorServicer):
                     gen_resp = vxpu_pb2.GenerateResponse(
                         token_ids=chunk["token_ids"])
                     yield vxpu_pb2.ExecuteResponse(response=gen_resp)
+        except KVPoolExhaustedError as e:
+            context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, str(e))
         except ValueError as e:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
         except Exception as e:  # noqa: BLE001

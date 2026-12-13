@@ -1686,10 +1686,11 @@ def _paged_kv_write_context(
     cache_position: torch.Tensor,
 ) -> tuple[str, str, dict[str, Any]]:
     bsz, hkv, seq_len, head_dim = k.shape
-    num_pages, page_size = int(k_pool.shape[0]), int(k_pool.shape[2])
+    page_size = int(k_pool.shape[2])
+    max_blocks = int(block_table.shape[1])
     return (
         k.device.type,
-        f"{bsz}x{seq_len} hkv={hkv} d={head_dim} pages={num_pages} ps={page_size}",
+        f"{bsz}x{seq_len} hkv={hkv} d={head_dim} ps={page_size} blocks={max_blocks}",
         {"rows": bsz * seq_len, "head_dim": int(head_dim)},
     )
 
@@ -1796,10 +1797,11 @@ def _paged_gqa_attention_context(
     scale: float,
 ) -> tuple[str, str, dict[str, Any]]:
     bsz, hq, seq_len, head_dim = q.shape
-    num_pages, hkv, page_size = int(k_pool.shape[0]), int(k_pool.shape[1]), int(k_pool.shape[2])
+    hkv, page_size = int(k_pool.shape[1]), int(k_pool.shape[2])
+    max_blocks = int(block_table.shape[1])
     return (
         q.device.type,
-        f"{bsz}x{seq_len} hq={hq} hkv={hkv} d={head_dim} pages={num_pages} ps={page_size}",
+        f"{bsz}x{seq_len} hq={hq} hkv={hkv} d={head_dim} ps={page_size} blocks={max_blocks}",
         {"rows": bsz * seq_len, "head_dim": int(head_dim)},
     )
 

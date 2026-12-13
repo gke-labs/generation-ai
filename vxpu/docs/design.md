@@ -292,6 +292,27 @@ place across CUDA graph replays without re-capture.
 `vxpu.kernels.paged_gqa_attention.active_bytes` counts only active KV tokens and
 active `block_table` entries during `kernel-check` and `kernel-score`.
 
+**Paged KV Graph Contract and Session Page Lifecycle.**
+The `qwen3_moe` exporter emits `prefill.pt2`, `decode.pt2`, and optional
+`verify.pt2` with explicit `k_pool`, `v_pool`, and `block_table` graph inputs
+instead of per-layer static KV cache buffers. The page-count dimension stays
+symbolic through lowering and AOTInductor compilation, while `block_table` spans
+the model's full `max_position_embeddings`. This lets one exported artifact and
+one compiled package serve any context length up to `max_position_embeddings`
+across different GPU memory budgets. `binding.json` records
+`max_position_embeddings` and the paged KV geometry so the Go planner can
+compute exact per-page memory cost without inspecting Python.
+
+At load time, the executor allocates one shared physical KV page pool and one
+resident `block_table` at fixed device addresses, sized by the plan's page-pool
+switch. Each session owns only a list of physical page IDs. Switching sessions
+updates `block_table` in place without invalidating captured CUDA graphs,
+prefill trims excess pages and allocates missing pages atomically (returning
+`RESOURCE_EXHAUSTED` over gRPC if the pool is full), decode allocates new pages
+on demand at page boundaries (stopping cleanly with `FINISH_REASON_CACHE_LIMIT`
+if the pool runs out), and resetting or closing a session returns its pages to
+the free pool for reuse.
+
 The coordinator can set the plan's switches. A model imported with
 `vxpu import --plan VXPU_NAME=VALUE` keeps that plan in modelstore, and
 the router sends it with every load of the model (`LoadModelRequest.plan`,

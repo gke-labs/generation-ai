@@ -1399,6 +1399,19 @@ func TestPopulateCallSiteShapes(t *testing.T) {
 		}
 		return tv
 	}
+	makeSymPool := func(hkv, pageSize, headDim int) pt2TensorValue {
+		var tv pt2TensorValue
+		tv.Sizes = append(tv.Sizes, struct {
+			AsInt *int `json:"as_int"`
+		}{AsInt: nil})
+		for _, d := range []int{hkv, pageSize, headDim} {
+			v := d
+			tv.Sizes = append(tv.Sizes, struct {
+				AsInt *int `json:"as_int"`
+			}{AsInt: &v})
+		}
+		return tv
+	}
 	tensorInput := func(argName, tensorName string) pt2NamedArgument {
 		return pt2NamedArgument{
 			Name: argName,
@@ -1412,6 +1425,10 @@ func TestPopulateCallSiteShapes(t *testing.T) {
 		"grouped":    makeTensor(2, 3, 8, 64),
 		"moe_in":     makeTensor(5, 2048),
 		"rot_in":     makeTensor(1, 1, 32, 128),
+		"paged_q":    makeTensor(1, 4, 1, 32),
+		"paged_k":    makeTensor(1, 2, 1, 32),
+		"paged_pool": makeSymPool(2, 16, 32),
+		"paged_bt":   makeTensor(1, 64),
 	}
 
 	tests := []struct {
@@ -1461,6 +1478,28 @@ func TestPopulateCallSiteShapes(t *testing.T) {
 			op:       "vxpu::rotary",
 			node:     pt2Node{Inputs: []pt2NamedArgument{tensorInput("x", "rot_in")}},
 			wantRows: 0,
+		},
+		{
+			name: "paged_kv_write derives static shape key without num_pages",
+			op:   "vxpu::paged_kv_write",
+			node: pt2Node{Inputs: []pt2NamedArgument{
+				tensorInput("k", "paged_k"),
+				tensorInput("k_pool", "paged_pool"),
+				tensorInput("block_table", "paged_bt"),
+			}},
+			wantRows:   1,
+			wantShapes: "1x1 hkv=2 d=32 ps=16 blocks=64",
+		},
+		{
+			name: "paged_gqa_attention derives static shape key without num_pages",
+			op:   "vxpu::paged_gqa_attention",
+			node: pt2Node{Inputs: []pt2NamedArgument{
+				tensorInput("q", "paged_q"),
+				tensorInput("k_pool", "paged_pool"),
+				tensorInput("block_table", "paged_bt"),
+			}},
+			wantRows:   1,
+			wantShapes: "1x1 hq=4 hkv=2 d=32 ps=16 blocks=64",
 		},
 	}
 

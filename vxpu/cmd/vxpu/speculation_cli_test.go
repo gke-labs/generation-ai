@@ -555,7 +555,8 @@ export_artifact(draft_model, draft_art, max_cache_len=64)
 		for _, wantPrefix := range []string{
 			"int4_linear",
 			"int4_moe_swiglu",
-			"gqa_attention",
+			"paged_kv_write",
+			"paged_gqa_attention",
 			"fused_qk_norm_rope",
 			"fused_add_rmsnorm",
 		} {

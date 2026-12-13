@@ -459,6 +459,12 @@ def _worker_loop(worker_id: int, tq: Any, rq: Any) -> None:
         rq.put((worker_id, name, err, is_compile_err))
 
 
+def _resolve_dynamic_shapes(sub: Any, dynamic_shapes: Any) -> Any:
+    if dynamic_shapes is None and isinstance(sub, torch.fx.GraphModule):
+        return segment_dynamic_shapes(sub)
+    return dynamic_shapes
+
+
 def build_segment_package(
     sub: Any,
     args: tuple[Any, ...],
@@ -470,6 +476,7 @@ def build_segment_package(
     This is the shared build procedure used by both the compilation task
     and in-engine compilation during model load.
     """
+    dynamic_shapes = _resolve_dynamic_shapes(sub, dynamic_shapes)
     ep = torch.export.export(sub, tuple(args), dynamic_shapes=dynamic_shapes, strict=False)
     compile_package(ep, pt2_path)
 
@@ -517,7 +524,7 @@ class Packages:
         name_to_key: dict[str, str] = {}
         for item in tasks:
             name, sub, args = item[0], item[1], item[2]
-            dynamic_shapes = item[3] if len(item) > 3 else None
+            dynamic_shapes = _resolve_dynamic_shapes(sub, item[3] if len(item) > 3 else None)
             extra = (item[4] if len(item) > 4 and item[4] is not None else "") + repr(dynamic_shapes)
             code = item[5] if len(item) > 5 else None
             if name and self.packages and name in self.packages:
@@ -668,8 +675,9 @@ class Packages:
     def path(self, sub, args, extra="", code=None, dynamic_shapes=None, name=None):
         """The segment's package directory (extracted from its .pt2), built first if not cached."""
         import torch._inductor.config as inductor_config
+        resolved = _resolve_dynamic_shapes(sub, dynamic_shapes)
         with inductor_config.patch(deterministic=True):
-            return self._path(sub, args, extra + repr(dynamic_shapes), code, dynamic_shapes, name=name)
+            return self._path(sub, args, extra + repr(resolved), code, resolved, name=name)
 
     def _path(self, sub, args, extra, code, dynamic_shapes=None, name=None):
         if name and self.packages and name in self.packages:
@@ -713,6 +721,7 @@ class ArgSpec(NamedTuple):
     stride: tuple[int, ...]
     dtype: torch.dtype
     device: torch.device
+    dynamic_dims: tuple[int, ...] = ()
 
 
 class Segment(torch.nn.Module):
@@ -733,12 +742,19 @@ class Segment(torch.nn.Module):
             raise ValueError(f"segment {name}: runner must not be None")
         self.name, self.sub, self.static = name, sub, static
         self.runner = runner
+        dyn_dims = dynamic_dims_for_segment(sub) if isinstance(sub, torch.fx.GraphModule) else None
         self.expected_specs: tuple[Any, ...] | None = (
             tuple(
-                ArgSpec(tuple(a.shape), a.stride(), a.dtype, a.device)
+                ArgSpec(
+                    tuple(a.shape),
+                    a.stride(),
+                    a.dtype,
+                    a.device,
+                    dyn_dims[i] if dyn_dims is not None and i < len(dyn_dims) else (),
+                )
                 if isinstance(a, torch.Tensor)
                 else a
-                for a in example_args
+                for i, a in enumerate(example_args)
             )
             if example_args is not None
             else None
@@ -764,14 +780,29 @@ class Segment(torch.nn.Module):
                     raise RuntimeError(
                         f"segment {self.name}: argument {i} expected tensor but got {type(actual).__name__}"
                     )
-                if actual.shape != spec.shape:
-                    raise RuntimeError(
-                        f"segment {self.name}: argument {i} shape {tuple(actual.shape)} does not match expected {spec.shape}"
-                    )
-                if actual.stride() != spec.stride:
-                    raise RuntimeError(
-                        f"segment {self.name}: argument {i} stride {actual.stride()} does not match expected {spec.stride}"
-                    )
+                if spec.dynamic_dims:
+                    if len(actual.shape) != len(spec.shape) or any(
+                        actual.shape[d] < 2 if d in spec.dynamic_dims else actual.shape[d] != spec.shape[d]
+                        for d in range(len(spec.shape))
+                    ):
+                        raise RuntimeError(
+                            f"segment {self.name}: argument {i} shape {tuple(actual.shape)} does not match expected "
+                            f"{spec.shape} (dynamic dims {spec.dynamic_dims})"
+                        )
+                    if not actual.is_contiguous():
+                        raise RuntimeError(
+                            f"segment {self.name}: argument {i} with dynamic dims {spec.dynamic_dims} "
+                            f"must be contiguous, got stride {actual.stride()}"
+                        )
+                else:
+                    if actual.shape != spec.shape:
+                        raise RuntimeError(
+                            f"segment {self.name}: argument {i} shape {tuple(actual.shape)} does not match expected {spec.shape}"
+                        )
+                    if actual.stride() != spec.stride:
+                        raise RuntimeError(
+                            f"segment {self.name}: argument {i} stride {actual.stride()} does not match expected {spec.stride}"
+                        )
                 if actual.dtype != spec.dtype:
                     raise RuntimeError(
                         f"segment {self.name}: argument {i} dtype {actual.dtype} does not match expected {spec.dtype}"
@@ -884,18 +915,68 @@ def example_args(
                     f"segment {name!r}: placeholder {p.name!r} has no recorded value in graph metadata"
                 )
             if isinstance(val, torch.Tensor):
-                shape = tuple(int(s) for s in val.shape)
+                shape = tuple(
+                    max(2, int(s.node.hint)) if isinstance(s, torch.SymInt) else int(s)
+                    for s in val.shape
+                )
                 args.append(torch.zeros(shape, dtype=val.dtype, device=device))
             else:
                 args.append(val)
     return tuple(args)
 
 
-def static_arguments(split, name):
+def dynamic_dims_for_segment(sub: torch.fx.GraphModule) -> list[tuple[int, ...]]:
+    """Returns the symbolic dimension indices for each placeholder of sub."""
+    orig = getattr(sub, "_orig_mod", sub)
+    result: list[tuple[int, ...]] = []
+    for p in orig.graph.nodes:
+        if p.op != "placeholder":
+            continue
+        val = p.meta.get("val")
+        if isinstance(val, torch.Tensor):
+            result.append(tuple(idx for idx, d in enumerate(val.shape) if isinstance(d, torch.SymInt)))
+        else:
+            result.append(())
+    return result
+
+
+def segment_dynamic_shapes(sub: torch.fx.GraphModule) -> tuple[dict[int, Any] | None, ...] | None:
+    """Builds torch.export dynamic_shapes preserving shared symbolic dimensions on sub's placeholders."""
+    orig = getattr(sub, "_orig_mod", sub)
+    sym_dims: dict[str, Any] = {}
+    specs: list[dict[int, Any] | None] = []
+    has_dynamic = False
+    for p in orig.graph.nodes:
+        if p.op != "placeholder":
+            continue
+        val = p.meta.get("val")
+        if not isinstance(val, torch.Tensor):
+            specs.append(None)
+            continue
+        dim_map: dict[int, Any] = {}
+        for idx, d in enumerate(val.shape):
+            if isinstance(d, torch.SymInt):
+                key = str(d)
+                if key not in sym_dims:
+                    sym_dims[key] = torch.export.Dim(f"sym_{len(sym_dims)}", min=2)
+                dim_map[idx] = sym_dims[key]
+                has_dynamic = True
+        specs.append(dim_map or None)
+    return tuple(specs) if has_dynamic else None
+
+
+STATIC_INPUT_NAMES: frozenset[str] = frozenset({"k_pool", "v_pool", "block_table"})
+
+
+def static_arguments(split: torch.fx.GraphModule, name: str) -> list[bool]:
     """For the call of submodule `name` in the split graph: which arguments
-    are attributes of the graph (the engine's weights and resident state,
-    the same tensors every call)."""
+    are attributes of the graph (the engine's weights and resident state)
+    or fixed-address paged KV inputs (same tensors every call)."""
     for node in split.graph.nodes:
         if node.op == "call_module" and node.target == name:
-            return [isinstance(a, torch.fx.Node) and a.op == "get_attr" for a in node.args]
+            return [
+                isinstance(a, torch.fx.Node)
+                and (a.op == "get_attr" or (a.op == "placeholder" and str(a.target) in STATIC_INPUT_NAMES))
+                for a in node.args
+            ]
     raise KeyError(name)

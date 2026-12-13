@@ -456,6 +456,13 @@ type pt2TensorValue struct {
 	} `json:"sizes"`
 }
 
+func (tv pt2TensorValue) dimInt(idx int) (int, bool) {
+	if idx < 0 || idx >= len(tv.Sizes) || tv.Sizes[idx].AsInt == nil || *tv.Sizes[idx].AsInt <= 0 {
+		return 0, false
+	}
+	return *tv.Sizes[idx].AsInt, true
+}
+
 func (tv pt2TensorValue) staticShape() ([]int, bool) {
 	if len(tv.Sizes) == 0 {
 		return nil, false
@@ -1078,12 +1085,19 @@ func ReadCallSites(artifactDir string) ([]*planpb.CallSite, error) {
 	return sites, nil
 }
 
-func tensorInputShape(node pt2Node, tensorValues map[string]pt2TensorValue, name string) ([]int, bool) {
+func tensorInputName(node pt2Node, name string) string {
 	for _, inp := range node.Inputs {
 		if inp.Name == name && inp.Arg.AsTensor != nil {
-			if tv, ok := tensorValues[inp.Arg.AsTensor.Name]; ok {
-				return tv.staticShape()
-			}
+			return inp.Arg.AsTensor.Name
+		}
+	}
+	return ""
+}
+
+func tensorInputShape(node pt2Node, tensorValues map[string]pt2TensorValue, name string) ([]int, bool) {
+	if tName := tensorInputName(node, name); tName != "" {
+		if tv, ok := tensorValues[tName]; ok {
+			return tv.staticShape()
 		}
 	}
 	return nil, false
@@ -1136,6 +1150,36 @@ func populateCallSiteShapes(cs *planpb.CallSite, op string, node pt2Node, tensor
 			cs.Rows = int32(qShape[0] * qShape[2])
 			if kShape, ok := tensorInputShape(node, tensorValues, "k_cache"); ok && len(kShape) == 4 {
 				cs.Shapes = fmt.Sprintf("%dx%d hq=%d hkv=%d d=%d kv=%d", qShape[0], qShape[2], qShape[1], kShape[1], qShape[3], kShape[2])
+			}
+		}
+		return
+	case "vxpu::paged_kv_write":
+		if kShape, ok := tensorInputShape(node, tensorValues, "k"); ok && len(kShape) == 4 {
+			cs.Rows = int32(kShape[0] * kShape[2])
+			if kpName := tensorInputName(node, "k_pool"); kpName != "" {
+				if kpVal, ok := tensorValues[kpName]; ok {
+					if ps, ok := kpVal.dimInt(2); ok {
+						if btShape, ok := tensorInputShape(node, tensorValues, "block_table"); ok && len(btShape) == 2 {
+							cs.Shapes = fmt.Sprintf("%dx%d hkv=%d d=%d ps=%d blocks=%d", kShape[0], kShape[2], kShape[1], kShape[3], ps, btShape[1])
+						}
+					}
+				}
+			}
+		}
+		return
+	case "vxpu::paged_gqa_attention":
+		if qShape, ok := tensorInputShape(node, tensorValues, "q"); ok && len(qShape) == 4 {
+			cs.Rows = int32(qShape[0] * qShape[2])
+			if kpName := tensorInputName(node, "k_pool"); kpName != "" {
+				if kpVal, ok := tensorValues[kpName]; ok {
+					hkv, okH := kpVal.dimInt(1)
+					ps, okP := kpVal.dimInt(2)
+					if okH && okP {
+						if btShape, ok := tensorInputShape(node, tensorValues, "block_table"); ok && len(btShape) == 2 {
+							cs.Shapes = fmt.Sprintf("%dx%d hq=%d hkv=%d d=%d ps=%d blocks=%d", qShape[0], qShape[2], qShape[1], hkv, qShape[3], ps, btShape[1])
+						}
+					}
+				}
 			}
 		}
 		return
