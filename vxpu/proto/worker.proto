@@ -58,6 +58,8 @@ message TensorMeta {
   // Dtype is the canonical PyTorch dtype name without the "torch." prefix
   // (for example "float32", "bfloat16", "int8", or "float8_e4m3fn").
   string dtype = 3;
+  // Stride lists the element stride of each dimension; empty when omitted or 0-D.
+  repeated int64 stride = 4;
 }
 
 // CreateSessionRequest configures a new remote tensor session.
