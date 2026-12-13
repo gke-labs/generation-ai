@@ -187,22 +187,23 @@ func TestCmdAsk_ProfileDecodeStepsValidation(t *testing.T) {
 
 func TestWriteAskResult_FinishReason(t *testing.T) {
 	for _, tc := range []struct {
-		reason     string
+		reason     pb.FinishReason
+		wantLabel  string
 		wantNotice string
 	}{
-		{reason: "eos"},
-		{reason: "length", wantNotice: "[truncated: reached max_new_tokens limit]"},
-		{reason: "cache_limit", wantNotice: "[truncated: reached session KV cache capacity (max_cache_len)]"},
+		{reason: pb.FinishReason_FINISH_REASON_EOS, wantLabel: "eos"},
+		{reason: pb.FinishReason_FINISH_REASON_LENGTH, wantLabel: "length", wantNotice: "[truncated: reached max_new_tokens limit]"},
+		{reason: pb.FinishReason_FINISH_REASON_CACHE_LIMIT, wantLabel: "cache_limit", wantNotice: "[truncated: reached session KV cache capacity (max_cache_len)]"},
 	} {
-		t.Run(tc.reason, func(t *testing.T) {
+		t.Run(tc.wantLabel, func(t *testing.T) {
 			res := askResult{Text: "hello", FinishReason: tc.reason, Generated: 12, MsPerToken: 5, TokPerSec: 200}
 			var proseBuf, jsonBuf bytes.Buffer
 			if err := writeAskResult(&proseBuf, "prompt", res, time.Second, false); err != nil {
 				t.Fatalf("writeAskResult(prose): %v", err)
 			}
 			gotProse := proseBuf.String()
-			if !strings.Contains(gotProse, "finish="+tc.reason) {
-				t.Errorf("prose missing finish=%s:\n%s", tc.reason, gotProse)
+			if !strings.Contains(gotProse, "finish="+tc.wantLabel) {
+				t.Errorf("prose missing finish=%s:\n%s", tc.wantLabel, gotProse)
 			}
 			if tc.wantNotice == "" && strings.Contains(gotProse, "[truncated:") {
 				t.Errorf("unexpected truncation notice:\n%s", gotProse)
@@ -214,12 +215,12 @@ func TestWriteAskResult_FinishReason(t *testing.T) {
 			if err := writeAskResult(&jsonBuf, "prompt", res, time.Second, true); err != nil {
 				t.Fatalf("writeAskResult(json): %v", err)
 			}
-			var decoded askResult
+			var decoded askResultJSON
 			if err := json.Unmarshal(jsonBuf.Bytes(), &decoded); err != nil {
 				t.Fatalf("unmarshal JSON: %v", err)
 			}
-			if decoded.FinishReason != tc.reason {
-				t.Errorf("JSON finish_reason = %q, want %q", decoded.FinishReason, tc.reason)
+			if decoded.FinishReason != tc.wantLabel {
+				t.Errorf("JSON finish_reason = %q, want %q", decoded.FinishReason, tc.wantLabel)
 			}
 		})
 	}

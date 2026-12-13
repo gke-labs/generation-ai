@@ -104,8 +104,8 @@ type askResult struct {
 	Text string `json:"text,omitempty"`
 	// TokenIDs holds the generated token IDs when running a Generate turn via --prompt-ids.
 	TokenIDs []int32 `json:"token_ids,omitempty"`
-	// FinishReason reports why generation stopped, using "eos", "length", or "cache_limit".
-	FinishReason string `json:"finish_reason,omitempty"`
+	// FinishReason reports why generation stopped.
+	FinishReason pb.FinishReason `json:"-"`
 	// Generated is the number of tokens produced by the turn.
 	Generated int32 `json:"generated"`
 	// PrefillMs is the prefill latency reported by the executor in milliseconds.
@@ -554,11 +554,17 @@ func deriveAskSpeculation(spec *pb.SpeculationStats) (*askSpeculation, error) {
 	}, nil
 }
 
-func truncationNotice(finishReason string) string {
+type askResultJSON struct {
+	askResult
+	// FinishReason reports why generation stopped using a lowercase label such as "eos", "length", or "cache_limit".
+	FinishReason string `json:"finish_reason,omitempty"`
+}
+
+func truncationNotice(finishReason pb.FinishReason) string {
 	switch finishReason {
-	case "length":
+	case pb.FinishReason_FINISH_REASON_LENGTH:
 		return "[truncated: reached max_new_tokens limit]\n"
-	case "cache_limit":
+	case pb.FinishReason_FINISH_REASON_CACHE_LIMIT:
 		return "[truncated: reached session KV cache capacity (max_cache_len)]\n"
 	default:
 		return ""
@@ -567,7 +573,11 @@ func truncationNotice(finishReason string) string {
 
 func writeAskResult(out io.Writer, prompt string, res askResult, elapsed time.Duration, asJSON bool) error {
 	if asJSON {
-		data, err := json.MarshalIndent(res, "", "  ")
+		payload := askResultJSON{
+			askResult:    res,
+			FinishReason: res.FinishReason.Label(),
+		}
+		data, err := json.MarshalIndent(payload, "", "  ")
 		if err != nil {
 			return fmt.Errorf("marshal ask result: %w", err)
 		}
@@ -575,8 +585,8 @@ func writeAskResult(out io.Writer, prompt string, res askResult, elapsed time.Du
 		return err
 	}
 	finishInfo := ""
-	if res.FinishReason != "" {
-		finishInfo = fmt.Sprintf(", finish=%s", res.FinishReason)
+	if label := res.FinishReason.Label(); label != "" {
+		finishInfo = fmt.Sprintf(", finish=%s", label)
 	}
 	truncation := truncationNotice(res.FinishReason)
 	vram := ""

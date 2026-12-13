@@ -49,7 +49,7 @@ func (r *scriptedRouter) NewSession(_ context.Context, req *pb.NewSessionRequest
 }
 
 func (r *scriptedRouter) Chat(context.Context, *pb.ChatRequest, ...grpc.CallOption) (*pb.ChatResponse, error) {
-	return &pb.ChatResponse{Text: "yes", FinishReason: "cache_limit"}, nil
+	return &pb.ChatResponse{Text: "yes", FinishReason: pb.FinishReason_FINISH_REASON_CACHE_LIMIT}, nil
 }
 
 func TestAskByName_RetriesOnlyWhileLoading(t *testing.T) {
@@ -104,7 +104,7 @@ func TestAskByName_RetriesOnlyWhileLoading(t *testing.T) {
 	if err := askByName(t.Context(), &scriptedRouter{}, "org/M", "", "hi", 4, false, true, &jsonOut, &statusOut); err != nil {
 		t.Fatalf("askByName(json): %v", err)
 	}
-	var decoded askResult
+	var decoded askResultJSON
 	if err := json.Unmarshal(jsonOut.Bytes(), &decoded); err != nil || decoded.FinishReason != "cache_limit" {
 		t.Errorf("askByName(json) out = %q (err=%v), want valid JSON with finish_reason=cache_limit", jsonOut.String(), err)
 	}

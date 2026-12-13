@@ -20,7 +20,7 @@ import tempfile
 import unittest
 from google.protobuf import json_format
 
-from . import physplan, plan, plan_pb2
+from . import physplan, plan, plan_pb2, vxpu_pb2
 from .engine import Engine, SamplingParams
 from .export import export_artifact
 from .plan import ConfigError
@@ -284,7 +284,7 @@ class PhysPlanTest(unittest.TestCase):
                     sid_eos, [1, 2], max_new_tokens=4, extra_eos_ids=[17245], params=SamplingParams(do_sample=False)
                 )
             )
-            self.assertEqual(eos_events[-1]["finish_reason"], "eos")
+            self.assertEqual(eos_events[-1]["finish_reason"], vxpu_pb2.FINISH_REASON_EOS)
             eos_rec = physplan.read_plan_file(record_path)
             self.assertGreaterEqual(eos_rec.stats.decode_steps, 1)
             self.assertFalse(eos_rec.stats.HasField("tokens_a_stream_a_step"))
@@ -641,7 +641,6 @@ class PhysPlanTest(unittest.TestCase):
     def test_server_load_model_refuses_missing_plan_file(self) -> None:
         import grpc
 
-        from . import vxpu_pb2
         from .server import ExecutorServicer
 
         class _Ctx:

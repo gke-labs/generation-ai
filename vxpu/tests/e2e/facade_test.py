@@ -33,7 +33,7 @@ import torch
 from transformers import AutoModelForCausalLM as TransformersModel
 from transformers import AutoTokenizer
 from transformers.generation.streamers import BaseStreamer
-from vxpu import AutoModelForCausalLM
+from vxpu import AutoModelForCausalLM, vxpu_pb2
 
 
 class CancelOnTokenStreamer(BaseStreamer):
@@ -251,9 +251,9 @@ def main() -> None:
                 file=sys.stderr,
             )
             sys.exit(1)
-        if model.last.finish_reason != "eos":
+        if model.last.finish_reason != vxpu_pb2.FINISH_REASON_EOS:
             print(
-                f"ERROR: Expected finish_reason 'eos', got {model.last.finish_reason!r}",
+                f"ERROR: Expected finish_reason FINISH_REASON_EOS, got {model.last.finish_reason!r}",
                 file=sys.stderr,
             )
             sys.exit(1)
@@ -290,9 +290,9 @@ def main() -> None:
                 file=sys.stderr,
             )
             sys.exit(1)
-        if model.session.last.finish_reason != "length":
+        if model.session.last.finish_reason != vxpu_pb2.FINISH_REASON_LENGTH:
             print(
-                f"ERROR: Expected finish_reason 'length' with ignore_eos=True, got {model.session.last.finish_reason!r}",
+                f"ERROR: Expected finish_reason FINISH_REASON_LENGTH with ignore_eos=True, got {model.session.last.finish_reason!r}",
                 file=sys.stderr,
             )
             sys.exit(1)
@@ -303,7 +303,7 @@ def main() -> None:
             )
             sys.exit(1)
 
-        # Verify cache_limit finish_reason when max_new_tokens exceeds remaining KV cache capacity
+        # Verify FINISH_REASON_CACHE_LIMIT when max_new_tokens exceeds remaining KV cache capacity
         if args.artifact_dir:
             with open(os.path.join(args.artifact_dir, "binding.json")) as f:
                 max_cache_len = int(json.load(f)["max_cache_len"])
@@ -313,7 +313,7 @@ def main() -> None:
             max_cache_len = clamp_max_cache_len(
                 DEFAULT_MAX_CACHE_LEN, ref_model.config.to_dict()
             )
-        print(f"Testing cache_limit finish_reason (max_cache_len={max_cache_len})...", flush=True)
+        print(f"Testing FINISH_REASON_CACHE_LIMIT (max_cache_len={max_cache_len})...", flush=True)
         model.new_session()
         cache_tokens = list(
             model.session.generate_ids(
@@ -323,13 +323,13 @@ def main() -> None:
                 ignore_eos=True,
             )
         )
-        if model.session.last is None or model.session.last.finish_reason != "cache_limit":
+        if model.session.last is None or model.session.last.finish_reason != vxpu_pb2.FINISH_REASON_CACHE_LIMIT:
             got = None if model.session.last is None else model.session.last.finish_reason
-            print(f"ERROR: Expected finish_reason 'cache_limit', got {got!r}", file=sys.stderr)
+            print(f"ERROR: Expected finish_reason FINISH_REASON_CACHE_LIMIT, got {got!r}", file=sys.stderr)
             sys.exit(1)
         if len(cache_tokens) != 2 or model.session.last.generated != 2:
             print(
-                f"ERROR: Expected 2 generated tokens before cache_limit, got {len(cache_tokens)} / {model.session.last.generated}",
+                f"ERROR: Expected 2 generated tokens before cache limit, got {len(cache_tokens)} / {model.session.last.generated}",
                 file=sys.stderr,
             )
             sys.exit(1)
@@ -338,7 +338,11 @@ def main() -> None:
         print("Testing ChatResponse finish_reason...", flush=True)
         model.new_session()
         chat_reply = model.session.chat(prompt_text, max_new_tokens=3, raw_prompt=True)
-        want_chat_reason = "eos" if chat_reply.generated < 3 else "length"
+        want_chat_reason = (
+            vxpu_pb2.FINISH_REASON_EOS
+            if chat_reply.generated < 3
+            else vxpu_pb2.FINISH_REASON_LENGTH
+        )
         if chat_reply.finish_reason != want_chat_reason:
             print(
                 f"ERROR: Expected ChatResponse finish_reason {want_chat_reason!r}, got {chat_reply.finish_reason!r}",

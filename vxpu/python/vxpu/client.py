@@ -42,27 +42,44 @@ MAX_MESSAGE_BYTES = 128 * 1024 * 1024
 ARTIFACT_FILES = ("manifest.json", "binding.json", "prefill.pt2",
                   "decode.pt2")
 
+_FINISH_REASON_LABELS: dict[vxpu_pb2.FinishReason, str] = {
+    vxpu_pb2.FINISH_REASON_UNSPECIFIED: "",
+    vxpu_pb2.FINISH_REASON_EOS: "eos",
+    vxpu_pb2.FINISH_REASON_LENGTH: "length",
+    vxpu_pb2.FINISH_REASON_CACHE_LIMIT: "cache_limit",
+}
+
+
+def finish_reason_label(reason: vxpu_pb2.FinishReason) -> str:
+    """Return the lowercase label for a FinishReason, or '' when unspecified."""
+    label = _FINISH_REASON_LABELS.get(reason)
+    if label is not None:
+        return label
+    return str(reason)
+
 
 class Reply:
     """One turn's result: the text plus the executor's own timings."""
 
-    def __init__(self, response):
-        self.text = response.text
-        self.session_tokens = response.session_tokens
-        self.new_prompt_tokens = response.new_prompt_tokens
-        self.generated = response.generated
-        self.prefill_ms = response.prefill_ms
-        self.ms_per_token = response.ms_per_token
-        self.finish_reason = response.finish_reason
+    def __init__(self, response: vxpu_pb2.ChatResponse) -> None:
+        self.text: str = response.text
+        self.session_tokens: int = response.session_tokens
+        self.new_prompt_tokens: int = response.new_prompt_tokens
+        self.generated: int = response.generated
+        self.prefill_ms: float = response.prefill_ms
+        self.ms_per_token: float = response.ms_per_token
+        self.finish_reason: vxpu_pb2.FinishReason = response.finish_reason
 
-    def __repr__(self):
+    def __repr__(self) -> str:
+        reason = finish_reason_label(self.finish_reason)
         return (f"Reply(generated={self.generated}, "
-                f"finish_reason={self.finish_reason!r}, "
+                f"finish_reason={reason!r}, "
                 f"ms_per_token={self.ms_per_token:.1f}, "
                 f"text={self.text!r})")
 
-    def _repr_markdown_(self):  # notebooks render this
-        reason = f", finish_reason={self.finish_reason}" if self.finish_reason else ""
+    def _repr_markdown_(self) -> str:  # notebooks render this
+        label = finish_reason_label(self.finish_reason)
+        reason = f", finish_reason={label}" if label else ""
         return (f"{self.text}\n\n*({self.generated} tokens{reason}, "
                 f"{self.ms_per_token:.0f} ms/token on the executor, "
                 f"prefill {self.prefill_ms:.0f} ms, "
@@ -211,18 +228,19 @@ class Session:
 class GenerateStats:
     """Statistics of one Generate or Execute call, from the final stream message."""
 
-    def __init__(self, response, telemetry_json=""):
-        self.finish_reason = response.finish_reason
-        self.prompt_tokens = response.prompt_tokens
-        self.prefilled_tokens = response.prefilled_tokens
-        self.generated = response.generated
-        self.prefill_ms = response.prefill_ms
-        self.ms_per_token = response.ms_per_token
+    def __init__(self, response: vxpu_pb2.GenerateResponse, telemetry_json: str = "") -> None:
+        self.finish_reason: vxpu_pb2.FinishReason = response.finish_reason
+        self.prompt_tokens: int = response.prompt_tokens
+        self.prefilled_tokens: int = response.prefilled_tokens
+        self.generated: int = response.generated
+        self.prefill_ms: float = response.prefill_ms
+        self.ms_per_token: float = response.ms_per_token
         # the executor's execution telemetry, when an internal call asked for it
         self.telemetry = json.loads(telemetry_json) if telemetry_json else None
 
-    def __repr__(self):
-        return (f"GenerateStats(finish_reason={self.finish_reason!r}, "
+    def __repr__(self) -> str:
+        reason = finish_reason_label(self.finish_reason)
+        return (f"GenerateStats(finish_reason={reason!r}, "
                 f"prompt_tokens={self.prompt_tokens}, "
                 f"prefilled_tokens={self.prefilled_tokens}, "
                 f"generated={self.generated}, "
