@@ -868,15 +868,21 @@ restarts on a new endpoint, or when `PutTensor` or `FreeTensors` reports
 In CPU-only notebooks, `vxpu.remote.enable(...)` (`vxpu/python/vxpu/remote.py`,
 re-exported from `vxpu`) opens a `TensorWorker` session on `vxpu-router` (via
 an explicit address, `VXPU_SERVER`, `VXPU_ROUTER`, or `kubectl port-forward`)
-and activates PyTorch's `TorchDispatchMode`, a thin `TorchFunctionMode`, and a `RemoteTensor`
-subclass holding remote handles, shapes, and dtypes. Factory ops targeting
-`"cuda"`, `.to("cuda")` transfers, and ATen compute ops stay on the remote
-worker until the caller materializes host bytes with `.cpu()`, `.numpy()`,
-`.tolist()`, or `.item()`. A narrowly scoped, reversible `torch.cuda` shim lets
-standard recipes call `torch.cuda.is_available()` and pass `device="cuda"` on
-GPU-less hosts and restores every attribute on `vxpu.remote.disable()`.
-Garbage-collected `RemoteTensor` handles piggyback onto `RunOp.free_handles`
-and flush in batches via `FreeTensors`.
+and activates PyTorch's `TorchDispatchMode`, a thin `TorchFunctionMode`, and a
+`RemoteTensor` subclass holding remote handles, shapes, strides, and dtypes.
+Factory ops targeting `"cuda"`, `.to("cuda")` transfers, and ATen compute ops
+stay on the remote worker until the caller materializes host bytes with
+`.cpu()`, `.numpy()`, `.tolist()`, or `.item()`. Because `TensorWorker` runs
+each `aten.*` operator under `torch.no_grad()`, PyTorch traces forward passes
+with client-side autograd and dispatches backward ops, gradient clipping, and
+optimizer updates back to the worker. Cross-device transfers preserve autograd
+edges, `scaled_dot_product_attention` decomposes through autograd when any
+input requires gradients, and `torch.amp.autocast("cuda", ...)` casts remote
+floating-point inputs above autograd so forward and backward dtypes stay
+aligned. A narrowly scoped, reversible `torch.cuda` shim supports device,
+`bfloat16`, and RNG queries on GPU-less hosts and restores every attribute on
+`vxpu.remote.disable()`. Garbage-collected `RemoteTensor` handles piggyback
+onto `RunOp.free_handles` and flush in batches via `FreeTensors`.
 
 **Machine discovery and verification (#663).** The coordinator queries the
 agent (`DescribeMachine`) to learn the machine's hardware facts and the

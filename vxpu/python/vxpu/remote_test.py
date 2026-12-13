@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from concurrent import futures
+import copy
 import gc
 import os
 import tempfile
@@ -48,6 +49,21 @@ def _to_list(tensor: torch.Tensor) -> object:
     return fn()
 
 
+def _manual_seed(seed: int) -> None:
+    fn: Callable[[int], object] = getattr(torch, "manual_seed")
+    fn(seed)
+
+
+def _backward(loss: torch.Tensor) -> None:
+    fn: Callable[[], object] = getattr(loss, "backward")
+    fn()
+
+
+def _step(opt: torch.optim.Optimizer) -> None:
+    fn: Callable[[], object] = getattr(opt, "step")
+    fn()
+
+
 def _quantize_int8_per_channel(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     scale = weight.abs().amax(dim=1, keepdim=True).clamp(min=1e-8) / 127.0
     qweight = torch.clamp(torch.round(weight / scale), -127, 127).to(torch.int8)
@@ -63,6 +79,48 @@ def _quantize_int4_packed(weight: torch.Tensor, group_size: int = 8) -> tuple[to
 
 
 if TYPE_CHECKING or _has_torch:
+
+    class _TinyAttentionBlock(torch.nn.Module):
+        """Minimal causal multi-head attention block exercising SDPA and view/stride ops."""
+
+        def __init__(self, vocab_size: int = 16, dim: int = 16, num_heads: int = 4) -> None:
+            super().__init__()
+            self.emb = torch.nn.Embedding(vocab_size, dim)
+            self.ln = torch.nn.LayerNorm(dim)
+            self.qkv = torch.nn.Linear(dim, dim * 3, bias=False)
+            self.proj = torch.nn.Linear(dim, dim)
+            self.head = torch.nn.Linear(dim, vocab_size)
+            self.num_heads = num_heads
+
+        def forward(self, ids: torch.Tensor) -> torch.Tensor:
+            x: torch.Tensor = self.emb(ids)
+            h: torch.Tensor = self.ln(x)
+            bsz, seqlen, dim = h.shape
+            head_dim = dim // self.num_heads
+            q, k, v = self.qkv(h).chunk(3, dim=-1)
+            q = q.view(bsz, seqlen, self.num_heads, head_dim).transpose(1, 2)
+            k = k.view(bsz, seqlen, self.num_heads, head_dim).transpose(1, 2)
+            v = v.view(bsz, seqlen, self.num_heads, head_dim).transpose(1, 2)
+            attn = torch.nn.functional.scaled_dot_product_attention(q, k, v, is_causal=True)
+            attn = attn.transpose(1, 2).contiguous().view(bsz, seqlen, dim)
+            return self.head(x + self.proj(attn))
+
+    class _LoRALinear(torch.nn.Module):
+        """Frozen linear layer with trainable low-rank adapter parameters."""
+
+        def __init__(self, in_features: int, out_features: int, rank: int = 4, alpha: float = 8.0) -> None:
+            super().__init__()
+            self.base = torch.nn.Linear(in_features, out_features)
+            for p in self.base.parameters():
+                p.requires_grad_(False)
+            self.lora_a = torch.nn.Parameter(torch.randn((rank, in_features)) * 0.05)
+            self.lora_b = torch.nn.Parameter(torch.randn((out_features, rank)) * 0.05)
+            self.scale = alpha / rank
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            base_out: torch.Tensor = self.base(x)
+            delta = torch.nn.functional.linear(torch.nn.functional.linear(x, self.lora_a), self.lora_b)
+            return base_out + delta * self.scale
 
     class _CountingServicer(worker_server.TensorWorkerServicer):
         """TensorWorkerServicer subclass that counts RPCs to verify zero round-trips."""
@@ -147,10 +205,14 @@ class TestRemoteFrontend(unittest.TestCase):
             orig_avail = torch.cuda.is_available
             orig_count = torch.cuda.device_count
             orig_lazy = getattr(torch.cuda, "_lazy_init")
+            orig_bf16 = torch.cuda.is_bf16_supported
+            orig_seed = torch.cuda.manual_seed
+            orig_rand_seed = torch.cuda.random.manual_seed
 
             with remote.enable(router=self.addr, device="cpu") as sess:
                 self.assertIs(remote.active_session(), sess)
                 self.assertTrue(torch.cuda.is_available())
+                self.assertTrue(torch.cuda.is_bf16_supported())
                 self.assertEqual(torch.cuda.device_count(), 1)
                 self.assertEqual(torch.cuda.current_device(), 0)
                 self.assertIn("vXPU Remote", torch.cuda.get_device_name(0))
@@ -159,6 +221,16 @@ class TestRemoteFrontend(unittest.TestCase):
                 self.assertEqual(torch.cuda.get_device_capability(0), (0, 0))
                 torch.cuda.set_device(0)
                 torch.cuda.synchronize()
+                _manual_seed(42)
+                torch.cuda.manual_seed(42)
+                torch.cuda.manual_seed_all(42)
+                self.assertEqual(torch.cuda.initial_seed(), 42)
+                rng_state = torch.cuda.get_rng_state()
+                torch.cuda.seed()
+                torch.cuda.set_rng_state(rng_state)
+                all_states = torch.cuda.get_rng_state_all()
+                torch.cuda.set_rng_state_all(all_states)
+                torch.cuda.seed_all()
                 tmp = torch.zeros((2, 2), device="cuda")
                 del tmp
                 gc.collect()
@@ -176,6 +248,9 @@ class TestRemoteFrontend(unittest.TestCase):
             self.assertIs(torch.cuda.is_available, orig_avail)
             self.assertIs(torch.cuda.device_count, orig_count)
             self.assertIs(getattr(torch.cuda, "_lazy_init"), orig_lazy)
+            self.assertIs(torch.cuda.is_bf16_supported, orig_bf16)
+            self.assertIs(torch.cuda.manual_seed, orig_seed)
+            self.assertIs(torch.cuda.random.manual_seed, orig_rand_seed)
         self.assertEqual(self.servicer.counts["CloseSession"], 1)
         remote.disable()
 
@@ -538,6 +613,242 @@ class TestRemoteFrontend(unittest.TestCase):
             with torch.no_grad():
                 rel_gen: torch.Tensor = reloaded.generate(ids, max_new_tokens=6, do_sample=False)
             self.assertTrue(torch.equal(rel_gen, ref_gen))
+
+    def _live_handle_count(self, session_id: str) -> int:
+        sessions: dict[str, Any] = getattr(self.servicer, "_sessions")
+        return len(sessions[session_id].tensors)
+
+    def test_autograd_transfers_strides_and_adamw_variants(self) -> None:
+        _manual_seed(0)
+        base_model = torch.nn.Sequential(
+            torch.nn.Linear(8, 16), torch.nn.SiLU(), torch.nn.Linear(16, 4)
+        )
+        x = torch.randn((4, 8), dtype=torch.float32)
+        target = torch.tensor([0, 2, 1, 3], dtype=torch.long)
+
+        ref_model = copy.deepcopy(base_model)
+        ref_opt = torch.optim.AdamW(ref_model.parameters(), lr=1e-2)
+        for _ in range(3):
+            ref_opt.zero_grad(set_to_none=True)
+            ref_loss = torch.nn.functional.cross_entropy(ref_model(x), target)
+            _backward(ref_loss)
+            torch.nn.utils.clip_grad_norm_(ref_model.parameters(), max_norm=1.0)
+            _step(ref_opt)
+
+        with remote.enable(router=self.addr, device="cpu") as sess:
+            # Cross-device .to / .cpu and same-device dtype casts preserve autograd.
+            x_cpu = torch.randn((2, 4), requires_grad=True)
+            x_rem = x_cpu.to("cuda")
+            self.assertIsInstance(x_rem, remote.RemoteTensor)
+            self.assertTrue(x_rem.requires_grad)
+            x_back = x_rem.to(torch.bfloat16).to(torch.float32).cpu()
+            self.assertNotIsInstance(x_back, remote.RemoteTensor)
+            _backward((x_back * 2.0).sum())
+            assert x_cpu.grad is not None
+            torch.testing.assert_close(x_cpu.grad, torch.full_like(x_cpu, 2.0))
+
+            # torch.tensor(..., device="cuda", requires_grad=True) stays a differentiable leaf.
+            leaf = torch.tensor([1.0, 2.0, 3.0], device="cuda", requires_grad=True)
+            self.assertIsInstance(leaf, remote.RemoteTensor)
+            self.assertTrue(leaf.requires_grad and leaf.is_leaf)
+            _backward((leaf * leaf).sum())
+            assert leaf.grad is not None
+            torch.testing.assert_close(leaf.grad.cpu(), torch.tensor([2.0, 4.0, 6.0]))
+
+            # Worker strides propagate so transpose().contiguous().view() and detach() behave like PyTorch.
+            t4d = torch.randn((2, 4, 6, 8), device="cuda")
+            transposed = t4d.transpose(1, 2)
+            self.assertFalse(transposed.is_contiguous())
+            self.assertEqual(transposed.detach().stride(), transposed.stride())
+            viewed = transposed.contiguous().view(2, 6, 32)
+            self.assertEqual(tuple(viewed.shape), (2, 6, 32))
+            self.assertTrue(viewed.is_contiguous())
+
+            # Default, foreach, and fused AdamW all match local weights after multiple steps without handle leaks.
+            variants: list[dict[str, Any]] = [{}, {"foreach": True}, {"foreach": False}, {"fused": True}]
+            for opt_kw in variants:
+                rem_model = copy.deepcopy(base_model).to("cuda")
+                rem_opt = torch.optim.AdamW(rem_model.parameters(), lr=1e-2, **opt_kw)
+                x_dev, target_dev = x.to("cuda"), target.to("cuda")
+                live_counts: list[int] = []
+                for _ in range(3):
+                    rem_opt.zero_grad(set_to_none=True)
+                    rem_loss = torch.nn.functional.cross_entropy(rem_model(x_dev), target_dev)
+                    _backward(rem_loss)
+                    torch.nn.utils.clip_grad_norm_(rem_model.parameters(), max_norm=1.0)
+                    _step(rem_opt)
+                    del rem_loss
+                    gc.collect()
+                    sess.flush_frees()
+                    live_counts.append(self._live_handle_count(sess.session_id))
+                self.assertEqual(live_counts[0], live_counts[-1], f"handle leak for AdamW({opt_kw}): {live_counts}")
+                for (name, rem_p), (_, ref_p) in zip(rem_model.named_parameters(), ref_model.named_parameters()):
+                    self.assertIsNotNone(rem_p.grad, f"missing grad for {name}")
+                    assert rem_p.grad is not None and ref_p.grad is not None
+                    torch.testing.assert_close(rem_p.grad.cpu(), ref_p.grad, atol=1e-5, rtol=1e-5)
+                    torch.testing.assert_close(rem_p.detach().cpu(), ref_p.detach(), atol=1e-5, rtol=1e-5)
+
+    def test_attention_block_sdpa_and_autocast_training_parity(self) -> None:
+        _manual_seed(7)
+        base_model = _TinyAttentionBlock(vocab_size=16, dim=16, num_heads=4)
+        ids = torch.tensor([[1, 2, 3, 4], [5, 6, 7, 8]], dtype=torch.long)
+        targets = torch.tensor([[2, 3, 4, 5], [6, 7, 8, 9]], dtype=torch.long)
+
+        # Local fp32 reference run.
+        ref_fp32 = copy.deepcopy(base_model)
+        ref_opt = torch.optim.AdamW(ref_fp32.parameters(), lr=1e-2)
+        for _ in range(3):
+            ref_opt.zero_grad(set_to_none=True)
+            logits = ref_fp32(ids)
+            loss = torch.nn.functional.cross_entropy(logits.view(-1, 16), targets.view(-1))
+            _backward(loss)
+            torch.nn.utils.clip_grad_norm_(ref_fp32.parameters(), max_norm=1.0)
+            _step(ref_opt)
+
+        # Local bfloat16 autocast reference run (using math SDPA to match math decomposition).
+        ref_amp = copy.deepcopy(base_model)
+        ref_amp_opt = torch.optim.AdamW(ref_amp.parameters(), lr=1e-2)
+        for _ in range(2):
+            ref_amp_opt.zero_grad(set_to_none=True)
+            with torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.MATH):
+                with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+                    logits_amp = ref_amp(ids)
+                    loss_amp = torch.nn.functional.cross_entropy(logits_amp.view(-1, 16), targets.view(-1))
+            _backward(loss_amp)
+            torch.nn.utils.clip_grad_norm_(ref_amp.parameters(), max_norm=1.0)
+            _step(ref_amp_opt)
+
+        with remote.enable(router=self.addr, device="cpu") as sess:
+            # 1. FP32 attention block 3-step parity and handle cleanup.
+            rem_fp32 = copy.deepcopy(base_model).to("cuda")
+            rem_opt = torch.optim.AdamW(rem_fp32.parameters(), lr=1e-2)
+            ids_dev, targets_dev = ids.to("cuda"), targets.to("cuda")
+            live_counts: list[int] = []
+            for _ in range(3):
+                rem_opt.zero_grad(set_to_none=True)
+                rem_logits = rem_fp32(ids_dev)
+                rem_loss = torch.nn.functional.cross_entropy(rem_logits.view(-1, 16), targets_dev.view(-1))
+                _backward(rem_loss)
+                torch.nn.utils.clip_grad_norm_(rem_fp32.parameters(), max_norm=1.0)
+                _step(rem_opt)
+                del rem_logits, rem_loss
+                gc.collect()
+                sess.flush_frees()
+                live_counts.append(self._live_handle_count(sess.session_id))
+            self.assertEqual(live_counts[0], live_counts[-1], f"handle leak across attention steps: {live_counts}")
+            for (_, rem_p), (_, ref_p) in zip(rem_fp32.named_parameters(), ref_fp32.named_parameters()):
+                assert rem_p.grad is not None and ref_p.grad is not None
+                torch.testing.assert_close(rem_p.grad.cpu(), ref_p.grad, atol=1e-5, rtol=1e-5)
+                torch.testing.assert_close(rem_p.detach().cpu(), ref_p.detach(), atol=1e-5, rtol=1e-5)
+
+            # 2. Explicit bool mask and GQA SDPA backward parity.
+            q0 = torch.randn((2, 4, 6, 8), dtype=torch.float32)
+            k0 = torch.randn((2, 2, 6, 8), dtype=torch.float32)
+            v0 = torch.randn((2, 2, 6, 8), dtype=torch.float32)
+            bmask0 = torch.ones((6, 6), dtype=torch.bool).tril()
+            bmask0[0, :] = False
+            q_loc, k_loc, v_loc = q0.clone().requires_grad_(True), k0.clone().requires_grad_(True), v0.clone().requires_grad_(True)
+            _backward(
+                torch.nn.functional.scaled_dot_product_attention(q_loc, k_loc, v_loc, attn_mask=bmask0, enable_gqa=True).sum()
+            )
+            q_rem, k_rem, v_rem = q0.to("cuda").requires_grad_(True), k0.to("cuda").requires_grad_(True), v0.to("cuda").requires_grad_(True)
+            _backward(
+                torch.nn.functional.scaled_dot_product_attention(
+                    q_rem, k_rem, v_rem, attn_mask=bmask0.to("cuda"), enable_gqa=True
+                ).sum()
+            )
+            assert q_rem.grad is not None and k_rem.grad is not None and v_rem.grad is not None
+            assert q_loc.grad is not None and k_loc.grad is not None and v_loc.grad is not None
+            torch.testing.assert_close(q_rem.grad.cpu(), q_loc.grad, atol=1e-5, rtol=1e-5)
+            torch.testing.assert_close(k_rem.grad.cpu(), k_loc.grad, atol=1e-5, rtol=1e-5)
+            torch.testing.assert_close(v_rem.grad.cpu(), v_loc.grad, atol=1e-5, rtol=1e-5)
+
+            # 3. torch.amp.autocast("cuda", dtype=torch.bfloat16) forward + backward + AdamW parity.
+            rem_amp = copy.deepcopy(base_model).to("cuda")
+            rem_amp_opt = torch.optim.AdamW(rem_amp.parameters(), lr=1e-2)
+            for _ in range(2):
+                rem_amp_opt.zero_grad(set_to_none=True)
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    rem_logits_amp = rem_amp(ids_dev)
+                    self.assertEqual(rem_logits_amp.dtype, torch.bfloat16)
+                    rem_loss_amp = torch.nn.functional.cross_entropy(rem_logits_amp.view(-1, 16), targets_dev.view(-1))
+                    self.assertEqual(rem_loss_amp.dtype, torch.float32)
+                _backward(rem_loss_amp)
+                for p in rem_amp.parameters():
+                    assert p.grad is not None
+                    self.assertEqual(p.grad.dtype, torch.float32)
+                torch.nn.utils.clip_grad_norm_(rem_amp.parameters(), max_norm=1.0)
+                _step(rem_amp_opt)
+            for (_, rem_p), (_, ref_p) in zip(rem_amp.named_parameters(), ref_amp.named_parameters()):
+                torch.testing.assert_close(rem_p.detach().cpu(), ref_p.detach(), atol=1e-2, rtol=5e-2)
+
+            # 4. Nested autocast(enabled=False) and pure bfloat16 model + AdamW step.
+            lin_x = torch.randn((2, 4), device="cuda")
+            lin_w = torch.randn((4, 4), device="cuda")
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                self.assertEqual(torch.nn.functional.linear(lin_x, lin_w).dtype, torch.bfloat16)
+                with torch.amp.autocast("cuda", enabled=False):
+                    self.assertEqual(torch.nn.functional.linear(lin_x, lin_w).dtype, torch.float32)
+                self.assertEqual(torch.nn.functional.linear(lin_x, lin_w).dtype, torch.bfloat16)
+
+            bf16_model = copy.deepcopy(base_model).to(device="cuda", dtype=torch.bfloat16)
+            bf16_opt = torch.optim.AdamW(bf16_model.parameters(), lr=1e-2)
+            bf16_opt.zero_grad(set_to_none=True)
+            bf16_loss = torch.nn.functional.cross_entropy(bf16_model(ids_dev).view(-1, 16), targets_dev.view(-1))
+            _backward(bf16_loss)
+            _step(bf16_opt)
+
+    def test_lora_frozen_base_and_trainable_adapter_parity(self) -> None:
+        _manual_seed(11)
+        base_model = torch.nn.Sequential(
+            _LoRALinear(16, 16, rank=4, alpha=8.0),
+            torch.nn.SiLU(),
+            _LoRALinear(16, 6, rank=4, alpha=8.0),
+        )
+        x = torch.randn((4, 16), dtype=torch.float32)
+        targets = torch.tensor([0, 2, 4, 1], dtype=torch.long)
+
+        ref_model = copy.deepcopy(base_model)
+        frozen_init = [p.detach().clone() for p in ref_model.parameters() if not p.requires_grad]
+        ref_opt = torch.optim.AdamW([p for p in ref_model.parameters() if p.requires_grad], lr=1e-2)
+        for _ in range(4):
+            ref_opt.zero_grad(set_to_none=True)
+            loss = torch.nn.functional.cross_entropy(ref_model(x), targets)
+            _backward(loss)
+            torch.nn.utils.clip_grad_norm_([p for p in ref_model.parameters() if p.requires_grad], max_norm=1.0)
+            _step(ref_opt)
+
+        with remote.enable(router=self.addr, device="cpu") as sess:
+            rem_model = copy.deepcopy(base_model).to("cuda")
+            trainable = [p for p in rem_model.parameters() if p.requires_grad]
+            self.assertEqual(len(trainable), 4)
+            rem_opt = torch.optim.AdamW(trainable, lr=1e-2)
+            x_dev, targets_dev = x.to("cuda"), targets.to("cuda")
+            live_counts: list[int] = []
+            for _ in range(4):
+                rem_opt.zero_grad(set_to_none=True)
+                rem_loss = torch.nn.functional.cross_entropy(rem_model(x_dev), targets_dev)
+                _backward(rem_loss)
+                torch.nn.utils.clip_grad_norm_(trainable, max_norm=1.0)
+                _step(rem_opt)
+                del rem_loss
+                gc.collect()
+                sess.flush_frees()
+                live_counts.append(self._live_handle_count(sess.session_id))
+            self.assertEqual(live_counts[0], live_counts[-1], f"handle leak in LoRA loop: {live_counts}")
+
+            frozen_idx = 0
+            for (_, rem_p), (_, ref_p) in zip(rem_model.named_parameters(), ref_model.named_parameters()):
+                if not ref_p.requires_grad:
+                    self.assertFalse(rem_p.requires_grad)
+                    self.assertIsNone(rem_p.grad)
+                    self.assertTrue(torch.equal(rem_p.detach().cpu(), frozen_init[frozen_idx]))
+                    frozen_idx += 1
+                else:
+                    self.assertTrue(rem_p.requires_grad)
+                    assert rem_p.grad is not None and ref_p.grad is not None
+                    torch.testing.assert_close(rem_p.grad.cpu(), ref_p.grad, atol=1e-5, rtol=1e-5)
+                    torch.testing.assert_close(rem_p.detach().cpu(), ref_p.detach(), atol=1e-5, rtol=1e-5)
 
 
 def _apply_requires_cuda(cls: type[unittest.TestCase]) -> type[unittest.TestCase]:

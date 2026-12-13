@@ -202,6 +202,7 @@ class _Session:
             handle=handle,
             shape=list(tensor.shape),
             dtype=dtype_to_name(tensor.dtype),
+            stride=list(tensor.stride()),
         )
 
     def free_handles(self, handles: Sequence[int]) -> int:
@@ -424,6 +425,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                     handle=request.handle,
                     shape=list(tensor.shape),
                     dtype=dtype_to_name(tensor.dtype),
+                    stride=list(tensor.stride()),
                 )
                 try:
                     data = tensor_to_bytes(tensor)
