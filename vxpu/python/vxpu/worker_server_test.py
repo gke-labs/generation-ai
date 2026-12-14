@@ -18,10 +18,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import gc
+import hashlib
+import json
+import os
 import struct
 import sys
+import tempfile
 import threading
 import time
 import types
@@ -33,7 +37,7 @@ if TYPE_CHECKING:
     import grpc
     from grpc_health.v1 import health_pb2, health_pb2_grpc
     import torch
-    from . import testutil, worker_pb2, worker_pb2_grpc, worker_server
+    from . import testutil, worker_memory, worker_pb2, worker_pb2_grpc, worker_server
 
 try:
     import torch
@@ -45,7 +49,7 @@ except ImportError:
 if _has_torch:
     import grpc
     from grpc_health.v1 import health_pb2, health_pb2_grpc
-    from . import testutil, worker_pb2, worker_pb2_grpc, worker_server
+    from . import testutil, worker_memory, worker_pb2, worker_pb2_grpc, worker_server
 
 
 @unittest.skipUnless(_has_torch, "requires torch")
@@ -185,6 +189,8 @@ class TestWorkerCodec(unittest.TestCase):
 class TestWorkerServicerGRPC(unittest.TestCase):
     """Tests TensorWorkerServicer over a loopback gRPC channel."""
 
+    _blob_tmp: tempfile.TemporaryDirectory[str]
+    blob_dir: str
     server: grpc.Server
     servicer: worker_server.TensorWorkerServicer
     channel: grpc.Channel
@@ -192,7 +198,11 @@ class TestWorkerServicerGRPC(unittest.TestCase):
     health_stub: health_pb2_grpc.HealthStub
 
     def setUp(self) -> None:
-        self.server, self.servicer = worker_server.create_server(device="cpu", keep_alive_s=0)
+        self._blob_tmp = tempfile.TemporaryDirectory()
+        self.blob_dir = self._blob_tmp.name
+        self.server, self.servicer = worker_server.create_server(
+            device="cpu", keep_alive_s=0, blob_dir=self.blob_dir
+        )
         port = self.server.add_insecure_port("127.0.0.1:0")
         self.assertGreater(port, 0)
         self.server.start()
@@ -204,6 +214,7 @@ class TestWorkerServicerGRPC(unittest.TestCase):
         self.channel.close()
         self.server.stop(grace=1)
         self.servicer.close()
+        self._blob_tmp.cleanup()
 
     def test_health_and_end_to_end_ops(self) -> None:
         check_fn = getattr(self.health_stub, "Check")
@@ -768,6 +779,179 @@ class TestWorkerServicerGRPC(unittest.TestCase):
 
         self.assertEqual(set(session.tensor_handles()), tensors_before)
         self.assertEqual(session.next_handle, next_handle_before)
+
+    def _write_safetensors(self, tensors: Mapping[str, torch.Tensor]) -> str:
+        dtype_tags: dict[torch.dtype, str] = {
+            torch.float32: "F32",
+            torch.bfloat16: "BF16",
+            torch.int64: "I64",
+            torch.float8_e4m3fn: "F8_E4M3",
+        }
+        header: dict[str, object] = {}
+        chunks: list[bytes] = []
+        offset = 0
+        for name, tensor in tensors.items():
+            raw = worker_server.tensor_to_bytes(tensor)
+            header[name] = {
+                "dtype": dtype_tags[tensor.dtype],
+                "shape": list(tensor.shape),
+                "data_offsets": [offset, offset + len(raw)],
+            }
+            chunks.append(raw)
+            offset += len(raw)
+        header_bytes = json.dumps(header).encode("utf-8")
+        payload = struct.pack("<Q", len(header_bytes)) + header_bytes + b"".join(chunks)
+        sha = hashlib.sha256(payload).hexdigest()
+        with open(os.path.join(self.blob_dir, sha), "wb") as f:
+            f.write(payload)
+        return sha
+
+    def test_load_model_weights_shards_and_dtypes(self) -> None:
+        w = torch.tensor([[1.0, -2.0], [0.5, 1.5]], dtype=torch.float32)
+        b = torch.tensor([0.5, -0.25], dtype=torch.float32)
+        bf16 = torch.tensor([1.5, -2.0], dtype=torch.bfloat16)
+        fp8 = torch.tensor([1.0, -0.5], dtype=torch.float8_e4m3fn)
+        empty = torch.empty((0, 3), dtype=torch.int64)
+
+        blobs = [
+            worker_pb2.WeightBlob(
+                sha256=self._write_safetensors({"layer.weight": w, "layer.bf16": bf16}),
+                filename="model-00001-of-00002.safetensors",
+            ),
+            worker_pb2.WeightBlob(
+                sha256=self._write_safetensors({"layer.bias": b, "layer.fp8": fp8, "layer.empty": empty}),
+                filename="model-00002-of-00002.safetensors",
+            ),
+        ]
+        sid = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+
+        resp = self.stub.LoadModelWeights(
+            worker_pb2.LoadModelWeightsRequest(session_id=sid, artifact="org/model:main", blobs=blobs)
+        )
+        self.assertEqual(
+            [item.name for item in resp.weights],
+            ["layer.bf16", "layer.bias", "layer.empty", "layer.fp8", "layer.weight"],
+        )
+        by_name = {item.name: item.tensor for item in resp.weights}
+        self.assertTrue(all(meta.read_only for meta in by_name.values()))
+        for name, expected in (("layer.weight", w), ("layer.bias", b), ("layer.bf16", bf16)):
+            self.assertTrue(torch.equal(self._get_tensor(sid, by_name[name].handle), expected))
+        self.assertEqual(
+            worker_server.tensor_to_bytes(self._get_tensor(sid, by_name["layer.fp8"].handle)),
+            worker_server.tensor_to_bytes(fp8),
+        )
+        self.assertEqual((list(by_name["layer.empty"].shape), by_name["layer.empty"].dtype), ([0, 3], "int64"))
+
+        sub_resp = self.stub.LoadModelWeights(
+            worker_pb2.LoadModelWeightsRequest(
+                session_id=sid,
+                artifact="org/model:main",
+                blobs=blobs,
+                tensor_names=["layer.bias", "layer.weight"],
+            )
+        )
+        self.assertEqual([item.name for item in sub_resp.weights], ["layer.bias", "layer.weight"])
+
+    def test_read_only_enforcement_across_ops_views_and_functions(self) -> None:
+        w = torch.tensor([[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]], dtype=torch.float32)
+        sha = self._write_safetensors({"w": w})
+        sid = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+        h_w = self.stub.LoadModelWeights(
+            worker_pb2.LoadModelWeightsRequest(
+                session_id=sid,
+                artifact="org/model:main",
+                blobs=[worker_pb2.WeightBlob(sha256=sha, filename="model.safetensors")],
+            )
+        ).weights[0].tensor.handle
+        h_ones = self._put_tensor(sid, torch.ones((2, 4), dtype=torch.float32)).handle
+        h_mut = self._put_tensor(sid, torch.zeros((2, 4), dtype=torch.float32)).handle
+        self.assertGreaterEqual(self.servicer.spill_session(sid, to_disk=True), 1)
+        self.assertEqual(self.servicer.memory.handle_tier(sid, h_w), worker_memory.Tier.DISK)
+
+        def th(handle: int) -> worker_pb2.OpArg:
+            return worker_pb2.OpArg(tensor_handle=handle)
+
+        def run_op(
+            op: str,
+            args: list[worker_pb2.OpArg],
+            kwargs: list[worker_pb2.NamedOpArg] | None = None,
+        ) -> worker_pb2.OpResult:
+            return self.stub.RunOp(
+                worker_pb2.RunOpRequest(session_id=sid, op=op, args=args, kwargs=kwargs or [])
+            ).result
+
+        def assert_rejected(label: str, call: Callable[[], object]) -> None:
+            with self.assertRaises(grpc.RpcError, msg=label) as ctx:
+                call()
+            self.assertEqual(ctx.exception.code(), grpc.StatusCode.FAILED_PRECONDITION, msg=label)
+
+        out_w = [worker_pb2.NamedOpArg(name="out", value=th(h_w))]
+        mut_and_w = worker_pb2.OpArg(sequence_val=worker_pb2.OpArgList(items=[th(h_mut), th(h_w)]))
+        rejected_ops: list[tuple[str, str, list[worker_pb2.OpArg], list[worker_pb2.NamedOpArg]]] = [
+            ("aten.add_.Tensor", "aten.add_.Tensor", [th(h_w), th(h_ones)], []),
+            ("aten.add_ packet", "aten.add_", [th(h_w), th(h_ones)], []),
+            ("aten.add.out kwarg", "aten.add.out", [th(h_ones), th(h_ones)], out_w),
+            ("aten.add packet out=", "aten.add", [th(h_ones), th(h_ones)], out_w),
+            ("foreach_add_", "aten._foreach_add_.Scalar", [mut_and_w, worker_pb2.OpArg(float_val=1.0)], []),
+            ("aten.set_", "aten.set_.source_Tensor", [th(h_mut), th(h_w)], []),
+        ]
+        for label, op, args, kwargs in rejected_ops:
+            assert_rejected(label, lambda o=op, a=args, kw=kwargs: run_op(o, a, kw))
+
+        sort_res = run_op("aten.sort", [th(h_w)])
+        self.assertFalse(sort_res.sequence_val.items[0].tensor.read_only)
+
+        view_cases: list[tuple[str, str, list[worker_pb2.OpArg]]] = [
+            (
+                "view",
+                "aten.view.default",
+                [th(h_w), worker_pb2.OpArg(sequence_val=worker_pb2.OpArgList(items=[worker_pb2.OpArg(int_val=4), worker_pb2.OpArg(int_val=2)]))],
+            ),
+            (
+                "slice",
+                "aten.slice.Tensor",
+                [th(h_w), worker_pb2.OpArg(int_val=1), worker_pb2.OpArg(int_val=0), worker_pb2.OpArg(int_val=2)],
+            ),
+        ]
+        for label, op, args in view_cases:
+            view_meta = run_op(op, args).tensor
+            self.assertTrue(view_meta.read_only, msg=label)
+            assert_rejected(f"mutate {label}", lambda h=view_meta.handle: run_op("aten.zero_.default", [th(h)]))
+
+        transpose_op = worker_pb2.FunctionOp(
+            op="aten.transpose.int",
+            args=[worker_pb2.OpArg(value_slot=0), worker_pb2.OpArg(int_val=0), worker_pb2.OpArg(int_val=1)],
+        )
+        mutate_fn = self.stub.DefineFunction(
+            worker_pb2.DefineFunctionRequest(
+                session_id=sid,
+                name="mutate_view",
+                num_inputs=1,
+                ops=[transpose_op, worker_pb2.FunctionOp(op="aten.zero_.default", args=[worker_pb2.OpArg(value_slot=1)])],
+                output_slots=[2],
+            )
+        ).handle
+        assert_rejected(
+            "CallFunction mutate view",
+            lambda: self.stub.CallFunction(worker_pb2.CallFunctionRequest(session_id=sid, handle=mutate_fn, input_handles=[h_w])),
+        )
+
+        view_fn = self.stub.DefineFunction(
+            worker_pb2.DefineFunctionRequest(
+                session_id=sid, name="return_view", num_inputs=1, ops=[transpose_op], output_slots=[1]
+            )
+        ).handle
+        fn_view = self.stub.CallFunction(
+            worker_pb2.CallFunctionRequest(session_id=sid, handle=view_fn, input_handles=[h_w])
+        ).outputs[0]
+        self.assertTrue(fn_view.read_only)
+        assert_rejected("mutate CallFunction view", lambda: run_op("aten.zero_.default", [th(fn_view.handle)]))
+
+        clone_meta = run_op("aten.clone.default", [th(h_w)]).tensor
+        self.assertFalse(clone_meta.read_only)
+        run_op("aten.zero_.default", [th(clone_meta.handle)])
+        self.assertTrue(torch.equal(self._get_tensor(sid, clone_meta.handle), torch.zeros_like(w)))
+        self.assertTrue(torch.equal(self._get_tensor(sid, h_w), w))
 
 
 @unittest.skipUnless(_has_torch, "requires torch")

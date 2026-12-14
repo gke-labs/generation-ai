@@ -1678,8 +1678,8 @@ func TestStartProcess_AcceptsPackageDir(t *testing.T) {
 		t.Fatal("DefaultProcesses()[\"compiler\"].AcceptsPackageDir = true, want false")
 	}
 	workerCfg, ok := DefaultProcesses()["worker"]
-	if !ok || !workerCfg.Serves || workerCfg.AcceptsPackageDir {
-		t.Fatalf("DefaultProcesses()[\"worker\"] = %+v (ok=%v), want Serves=true AcceptsPackageDir=false", workerCfg, ok)
+	if !ok || !workerCfg.Serves || workerCfg.AcceptsPackageDir || !workerCfg.AcceptsBlobDir {
+		t.Fatalf("DefaultProcesses()[\"worker\"] = %+v (ok=%v), want Serves=true AcceptsPackageDir=false AcceptsBlobDir=true", workerCfg, ok)
 	}
 
 	workRoot := t.TempDir()
