@@ -44,6 +44,15 @@ class TensorWorkerStub:
     Sync: _UnaryCall[
         worker_pb2.SyncRequest, worker_pb2.SyncResponse
     ]
+    DefineFunction: _UnaryCall[
+        worker_pb2.DefineFunctionRequest, worker_pb2.DefineFunctionResponse
+    ]
+    CallFunction: _UnaryCall[
+        worker_pb2.CallFunctionRequest, worker_pb2.CallFunctionResponse
+    ]
+    FreeFunctions: _UnaryCall[
+        worker_pb2.FreeFunctionsRequest, worker_pb2.FreeFunctionsResponse
+    ]
 
 class TensorWorkerServicer:
     def CreateSession(
@@ -81,6 +90,21 @@ class TensorWorkerServicer:
         request: worker_pb2.SyncRequest,
         context: grpc.ServicerContext,
     ) -> worker_pb2.SyncResponse: ...
+    def DefineFunction(
+        self,
+        request: worker_pb2.DefineFunctionRequest,
+        context: grpc.ServicerContext,
+    ) -> worker_pb2.DefineFunctionResponse: ...
+    def CallFunction(
+        self,
+        request: worker_pb2.CallFunctionRequest,
+        context: grpc.ServicerContext,
+    ) -> worker_pb2.CallFunctionResponse: ...
+    def FreeFunctions(
+        self,
+        request: worker_pb2.FreeFunctionsRequest,
+        context: grpc.ServicerContext,
+    ) -> worker_pb2.FreeFunctionsResponse: ...
 
 def add_TensorWorkerServicer_to_server(
     servicer: TensorWorkerServicer,

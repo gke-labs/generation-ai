@@ -247,6 +247,42 @@ func (w *fakeTensorWorker) Sync(_ context.Context, req *pb.SyncRequest) (*pb.Syn
 	return &pb.SyncResponse{}, nil
 }
 
+func (w *fakeTensorWorker) DefineFunction(_ context.Context, req *pb.DefineFunctionRequest) (*pb.DefineFunctionResponse, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if err := w.recordCallLocked("DefineFunction"); err != nil {
+		return nil, err
+	}
+	if _, ok := w.sessions[req.GetSessionId()]; !ok {
+		return nil, status.Errorf(codes.NotFound, "session %q not found", req.GetSessionId())
+	}
+	return &pb.DefineFunctionResponse{}, nil
+}
+
+func (w *fakeTensorWorker) CallFunction(_ context.Context, req *pb.CallFunctionRequest) (*pb.CallFunctionResponse, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if err := w.recordCallLocked("CallFunction"); err != nil {
+		return nil, err
+	}
+	if _, ok := w.sessions[req.GetSessionId()]; !ok {
+		return nil, status.Errorf(codes.NotFound, "session %q not found", req.GetSessionId())
+	}
+	return nil, status.Errorf(codes.NotFound, "function handle %d not found", req.GetHandle())
+}
+
+func (w *fakeTensorWorker) FreeFunctions(_ context.Context, req *pb.FreeFunctionsRequest) (*pb.FreeFunctionsResponse, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if err := w.recordCallLocked("FreeFunctions"); err != nil {
+		return nil, err
+	}
+	if _, ok := w.sessions[req.GetSessionId()]; !ok {
+		return nil, status.Errorf(codes.NotFound, "session %q not found", req.GetSessionId())
+	}
+	return &pb.FreeFunctionsResponse{}, nil
+}
+
 func encodeFloat32Slice(vals []float32) []byte {
 	buf := make([]byte, len(vals)*4)
 	for i, v := range vals {
@@ -424,6 +460,18 @@ func TestTensorWorker_EndToEnd_FakeAgentAndWorker(t *testing.T) {
 			_, err := client.Sync(ctx, &pb.SyncRequest{SessionId: sid})
 			return err
 		}},
+		{"DefineFunction", func() error {
+			_, err := client.DefineFunction(ctx, &pb.DefineFunctionRequest{SessionId: sid})
+			return err
+		}},
+		{"CallFunction", func() error {
+			_, err := client.CallFunction(ctx, &pb.CallFunctionRequest{SessionId: sid, Handle: 1})
+			return err
+		}},
+		{"FreeFunctions", func() error {
+			_, err := client.FreeFunctions(ctx, &pb.FreeFunctionsRequest{SessionId: sid, Handles: []uint64{99}})
+			return err
+		}},
 		{"CloseSession", func() error {
 			_, err := client.CloseSession(ctx, &pb.CloseSessionRequest{SessionId: sid})
 			return err
@@ -478,6 +526,15 @@ func TestTensorWorker_EndToEnd_FakeAgentAndWorker(t *testing.T) {
 		if _, err := client.Sync(ctx, &pb.SyncRequest{SessionId: badSID}); status.Code(err) != codes.NotFound {
 			t.Errorf("Sync(%q) code = %v, want NotFound", badSID, status.Code(err))
 		}
+		if _, err := client.DefineFunction(ctx, &pb.DefineFunctionRequest{SessionId: badSID}); status.Code(err) != codes.NotFound {
+			t.Errorf("DefineFunction(%q) code = %v, want NotFound", badSID, status.Code(err))
+		}
+		if _, err := client.CallFunction(ctx, &pb.CallFunctionRequest{SessionId: badSID}); status.Code(err) != codes.NotFound {
+			t.Errorf("CallFunction(%q) code = %v, want NotFound", badSID, status.Code(err))
+		}
+		if _, err := client.FreeFunctions(ctx, &pb.FreeFunctionsRequest{SessionId: badSID}); status.Code(err) != codes.NotFound {
+			t.Errorf("FreeFunctions(%q) code = %v, want NotFound", badSID, status.Code(err))
+		}
 	}
 
 	if _, err := client.PutTensor(ctx, &pb.PutTensorRequest{}); status.Code(err) != codes.InvalidArgument {
@@ -494,6 +551,15 @@ func TestTensorWorker_EndToEnd_FakeAgentAndWorker(t *testing.T) {
 	}
 	if _, err := client.Sync(ctx, &pb.SyncRequest{}); status.Code(err) != codes.InvalidArgument {
 		t.Errorf("Sync(empty) code = %v, want InvalidArgument", status.Code(err))
+	}
+	if _, err := client.DefineFunction(ctx, &pb.DefineFunctionRequest{}); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("DefineFunction(empty) code = %v, want InvalidArgument", status.Code(err))
+	}
+	if _, err := client.CallFunction(ctx, &pb.CallFunctionRequest{}); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("CallFunction(empty) code = %v, want InvalidArgument", status.Code(err))
+	}
+	if _, err := client.FreeFunctions(ctx, &pb.FreeFunctionsRequest{}); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("FreeFunctions(empty) code = %v, want InvalidArgument", status.Code(err))
 	}
 	if _, err := client.CloseSession(ctx, &pb.CloseSessionRequest{}); status.Code(err) != codes.InvalidArgument {
 		t.Errorf("CloseSession(empty) code = %v, want InvalidArgument", status.Code(err))
@@ -866,41 +932,55 @@ func TestTensorWorker_PruneExpiredSessionOnNotFound(t *testing.T) {
 	if _, ok := routerSrv.workerSessions.Get(liveSess.GetSessionId()); !ok {
 		t.Fatalf("RunOp NotFound for missing handle must not prune live session %q", liveSess.GetSessionId())
 	}
-
-	// 2. Expired session on PutTensor NotFound is pruned from workerSessions.
-	putSess, err := client.CreateSession(ctx, &pb.CreateSessionRequest{})
-	if err != nil {
-		t.Fatalf("CreateSession(put): %v", err)
-	}
-	worker.mu.Lock()
-	delete(worker.sessions, putSess.GetSessionId())
-	worker.mu.Unlock()
-
-	if _, err := client.PutTensor(ctx, &pb.PutTensorRequest{
-		SessionId: putSess.GetSessionId(), Shape: []int64{1}, Dtype: "float32", Data: encodeFloat32Slice([]float32{1}),
+	if _, err := client.CallFunction(ctx, &pb.CallFunctionRequest{
+		SessionId: liveSess.GetSessionId(),
+		Handle:    999,
 	}); status.Code(err) != codes.NotFound {
-		t.Fatalf("PutTensor(expired) code = %v, want NotFound", status.Code(err))
+		t.Fatalf("CallFunction(missing handle) code = %v, want NotFound", status.Code(err))
 	}
-	if _, ok := routerSrv.workerSessions.Get(putSess.GetSessionId()); ok {
-		t.Errorf("PutTensor NotFound did not prune expired session %q", putSess.GetSessionId())
+	if _, ok := routerSrv.workerSessions.Get(liveSess.GetSessionId()); !ok {
+		t.Fatalf("CallFunction NotFound for missing handle must not prune live session %q", liveSess.GetSessionId())
 	}
 
-	// 3. Expired session on FreeTensors NotFound is pruned from workerSessions.
-	freeSess, err := client.CreateSession(ctx, &pb.CreateSessionRequest{})
-	if err != nil {
-		t.Fatalf("CreateSession(free): %v", err)
-	}
-	worker.mu.Lock()
-	delete(worker.sessions, freeSess.GetSessionId())
-	worker.mu.Unlock()
+	// 2. Expired session on PutTensor, FreeTensors, DefineFunction, or FreeFunctions
+	// NotFound is pruned from workerSessions.
+	for _, tc := range []struct {
+		name string
+		call func(sid string) error
+	}{
+		{"PutTensor", func(sid string) error {
+			_, err := client.PutTensor(ctx, &pb.PutTensorRequest{
+				SessionId: sid, Shape: []int64{1}, Dtype: "float32", Data: encodeFloat32Slice([]float32{1}),
+			})
+			return err
+		}},
+		{"FreeTensors", func(sid string) error {
+			_, err := client.FreeTensors(ctx, &pb.FreeTensorsRequest{SessionId: sid, Handles: []uint64{1}})
+			return err
+		}},
+		{"DefineFunction", func(sid string) error {
+			_, err := client.DefineFunction(ctx, &pb.DefineFunctionRequest{SessionId: sid})
+			return err
+		}},
+		{"FreeFunctions", func(sid string) error {
+			_, err := client.FreeFunctions(ctx, &pb.FreeFunctionsRequest{SessionId: sid, Handles: []uint64{1}})
+			return err
+		}},
+	} {
+		sess, err := client.CreateSession(ctx, &pb.CreateSessionRequest{})
+		if err != nil {
+			t.Fatalf("CreateSession(%s): %v", tc.name, err)
+		}
+		worker.mu.Lock()
+		delete(worker.sessions, sess.GetSessionId())
+		worker.mu.Unlock()
 
-	if _, err := client.FreeTensors(ctx, &pb.FreeTensorsRequest{
-		SessionId: freeSess.GetSessionId(), Handles: []uint64{1},
-	}); status.Code(err) != codes.NotFound {
-		t.Fatalf("FreeTensors(expired) code = %v, want NotFound", status.Code(err))
-	}
-	if _, ok := routerSrv.workerSessions.Get(freeSess.GetSessionId()); ok {
-		t.Errorf("FreeTensors NotFound did not prune expired session %q", freeSess.GetSessionId())
+		if err := tc.call(sess.GetSessionId()); status.Code(err) != codes.NotFound {
+			t.Fatalf("%s(expired) code = %v, want NotFound", tc.name, status.Code(err))
+		}
+		if _, ok := routerSrv.workerSessions.Get(sess.GetSessionId()); ok {
+			t.Errorf("%s NotFound did not prune expired session %q", tc.name, sess.GetSessionId())
+		}
 	}
 }
 
@@ -1082,9 +1162,68 @@ func TestTensorWorker_LocalAgentRealPythonWorker(t *testing.T) {
 			t.Fatalf("FreeTensors = (%+v, %v), want (freed=1, nil)", freeResp, err)
 		}
 
+		// Define and invoke the same 2-op linear layer (A @ W + B) in one CallFunction RPC.
+		defFn, err := client.DefineFunction(ctx, &pb.DefineFunctionRequest{
+			SessionId: sid,
+			Name:      "linear_add",
+			NumInputs: 3,
+			Ops: []*pb.FunctionOp{
+				{
+					Op: "aten.mm.default",
+					Args: []*pb.OpArg{
+						{Kind: &pb.OpArg_ValueSlot{ValueSlot: 0}},
+						{Kind: &pb.OpArg_ValueSlot{ValueSlot: 1}},
+					},
+				},
+				{
+					Op: "aten.add.Tensor",
+					Args: []*pb.OpArg{
+						{Kind: &pb.OpArg_ValueSlot{ValueSlot: 3}},
+						{Kind: &pb.OpArg_ValueSlot{ValueSlot: 2}},
+					},
+				},
+			},
+			OutputSlots: []uint32{4},
+		})
+		if err != nil {
+			t.Fatalf("DefineFunction: %v", err)
+		}
+		fnCall, err := client.CallFunction(ctx, &pb.CallFunctionRequest{
+			SessionId: sid,
+			Handle:    defFn.GetHandle(),
+			InputHandles: []uint64{
+				putA.GetTensor().GetHandle(),
+				putW.GetTensor().GetHandle(),
+				putB.GetTensor().GetHandle(),
+			},
+		})
+		if err != nil || len(fnCall.GetOutputs()) != 1 {
+			t.Fatalf("CallFunction = (%+v, %v), want 1 output", fnCall, err)
+		}
+		gotFn, err := client.GetTensor(ctx, &pb.GetTensorRequest{
+			SessionId: sid,
+			Handle:    fnCall.GetOutputs()[0].GetHandle(),
+		})
+		if err != nil {
+			t.Fatalf("GetTensor(CallFunction): %v", err)
+		}
+		fnVals := decodeFloat32Slice(gotFn.GetData())
+		for i, w := range want {
+			if fnVals[i] != vals[i] || math.Abs(float64(fnVals[i]-w)) > 1e-5 {
+				t.Fatalf("fnVals[%d] = %v, RunOp = %v, want %v", i, fnVals[i], vals[i], w)
+			}
+		}
+		freeFnResp, err := client.FreeFunctions(ctx, &pb.FreeFunctionsRequest{
+			SessionId: sid,
+			Handles:   []uint64{defFn.GetHandle(), 999},
+		})
+		if err != nil || freeFnResp.GetFreedCount() != 1 {
+			t.Fatalf("FreeFunctions = (%+v, %v), want (freed=1, nil)", freeFnResp, err)
+		}
+
 		closeResp, err := client.CloseSession(ctx, &pb.CloseSessionRequest{SessionId: sid})
-		if err != nil || closeResp.GetFreedTensors() != 4 {
-			t.Fatalf("CloseSession = (%+v, %v), want (freed=4, nil)", closeResp, err)
+		if err != nil || closeResp.GetFreedTensors() != 5 || closeResp.GetFreedFunctions() != 0 {
+			t.Fatalf("CloseSession = (%+v, %v), want (freed_tensors=5, freed_functions=0, nil)", closeResp, err)
 		}
 
 		if _, err := client.GetTensor(ctx, &pb.GetTensorRequest{SessionId: sid, Handle: addResp.GetResult().GetTensor().GetHandle()}); status.Code(err) != codes.NotFound {

@@ -40,9 +40,9 @@ if _version_not_supported:
 
 
 class TensorWorkerStub:
-    """TensorWorker executes PyTorch aten operators over session-scoped tensors
-    stored in accelerator or host memory. The agent supervises TensorWorker as a
-    thin executor for remote passthrough workloads (#1037).
+    """TensorWorker executes PyTorch aten and vxpu operators over session-scoped
+    tensors stored in accelerator or host memory. The agent supervises
+    TensorWorker as a thin executor for remote passthrough workloads (#1037).
     """
 
     def __init__(self, channel):
@@ -86,12 +86,27 @@ class TensorWorkerStub:
                 request_serializer=worker__pb2.SyncRequest.SerializeToString,
                 response_deserializer=worker__pb2.SyncResponse.FromString,
                 _registered_method=True)
+        self.DefineFunction = channel.unary_unary(
+                '/vxpu.TensorWorker/DefineFunction',
+                request_serializer=worker__pb2.DefineFunctionRequest.SerializeToString,
+                response_deserializer=worker__pb2.DefineFunctionResponse.FromString,
+                _registered_method=True)
+        self.CallFunction = channel.unary_unary(
+                '/vxpu.TensorWorker/CallFunction',
+                request_serializer=worker__pb2.CallFunctionRequest.SerializeToString,
+                response_deserializer=worker__pb2.CallFunctionResponse.FromString,
+                _registered_method=True)
+        self.FreeFunctions = channel.unary_unary(
+                '/vxpu.TensorWorker/FreeFunctions',
+                request_serializer=worker__pb2.FreeFunctionsRequest.SerializeToString,
+                response_deserializer=worker__pb2.FreeFunctionsResponse.FromString,
+                _registered_method=True)
 
 
 class TensorWorkerServicer:
-    """TensorWorker executes PyTorch aten operators over session-scoped tensors
-    stored in accelerator or host memory. The agent supervises TensorWorker as a
-    thin executor for remote passthrough workloads (#1037).
+    """TensorWorker executes PyTorch aten and vxpu operators over session-scoped
+    tensors stored in accelerator or host memory. The agent supervises
+    TensorWorker as a thin executor for remote passthrough workloads (#1037).
     """
 
     def CreateSession(self, request, context):
@@ -102,9 +117,9 @@ class TensorWorkerServicer:
         raise NotImplementedError('Method not implemented!')
 
     def CloseSession(self, request, context):
-        """CloseSession releases all live tensors in a session and reclaims device
-        memory. Closing an unknown or already-closed session succeeds with zero
-        freed tensors.
+        """CloseSession releases all live tensors and functions in a session and
+        reclaims device memory. Closing an unknown or already-closed session
+        succeeds with zero freed tensors and functions.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -127,9 +142,9 @@ class TensorWorkerServicer:
         raise NotImplementedError('Method not implemented!')
 
     def RunOp(self, request, context):
-        """RunOp resolves and runs a torch.ops.aten operator under torch.no_grad(),
-        stores any returned tensors as new handles in the session, and returns the
-        structured result.
+        """RunOp resolves and runs a torch.ops.aten or torch.ops.vxpu operator under
+        torch.no_grad(), stores any returned tensors as new handles in the session,
+        and returns the structured result.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -149,6 +164,30 @@ class TensorWorkerServicer:
         completion. On XLA/TPU sessions this triggers a torch_xla step barrier; on
         CUDA sessions it synchronizes the session's GPU device; on CPU it is a
         no-op.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def DefineFunction(self, request, context):
+        """DefineFunction validates and registers a reusable straight-line op graph
+        within a session and returns the assigned function handle.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def CallFunction(self, request, context):
+        """CallFunction executes a defined function over session tensor handles in one
+        RPC and returns handles for the output tensors.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def FreeFunctions(self, request, context):
+        """FreeFunctions releases one or more function handles from a session.
+        Unknown handles within an existing session are ignored.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -192,6 +231,21 @@ def add_TensorWorkerServicer_to_server(servicer, server):
                     request_deserializer=worker__pb2.SyncRequest.FromString,
                     response_serializer=worker__pb2.SyncResponse.SerializeToString,
             ),
+            'DefineFunction': grpc.unary_unary_rpc_method_handler(
+                    servicer.DefineFunction,
+                    request_deserializer=worker__pb2.DefineFunctionRequest.FromString,
+                    response_serializer=worker__pb2.DefineFunctionResponse.SerializeToString,
+            ),
+            'CallFunction': grpc.unary_unary_rpc_method_handler(
+                    servicer.CallFunction,
+                    request_deserializer=worker__pb2.CallFunctionRequest.FromString,
+                    response_serializer=worker__pb2.CallFunctionResponse.SerializeToString,
+            ),
+            'FreeFunctions': grpc.unary_unary_rpc_method_handler(
+                    servicer.FreeFunctions,
+                    request_deserializer=worker__pb2.FreeFunctionsRequest.FromString,
+                    response_serializer=worker__pb2.FreeFunctionsResponse.SerializeToString,
+            ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
             'vxpu.TensorWorker', rpc_method_handlers)
@@ -201,9 +255,9 @@ def add_TensorWorkerServicer_to_server(servicer, server):
 
  # This class is part of an EXPERIMENTAL API.
 class TensorWorker:
-    """TensorWorker executes PyTorch aten operators over session-scoped tensors
-    stored in accelerator or host memory. The agent supervises TensorWorker as a
-    thin executor for remote passthrough workloads (#1037).
+    """TensorWorker executes PyTorch aten and vxpu operators over session-scoped
+    tensors stored in accelerator or host memory. The agent supervises
+    TensorWorker as a thin executor for remote passthrough workloads (#1037).
     """
 
     @staticmethod
@@ -385,6 +439,87 @@ class TensorWorker:
             '/vxpu.TensorWorker/Sync',
             worker__pb2.SyncRequest.SerializeToString,
             worker__pb2.SyncResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def DefineFunction(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/vxpu.TensorWorker/DefineFunction',
+            worker__pb2.DefineFunctionRequest.SerializeToString,
+            worker__pb2.DefineFunctionResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def CallFunction(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/vxpu.TensorWorker/CallFunction',
+            worker__pb2.CallFunctionRequest.SerializeToString,
+            worker__pb2.CallFunctionResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def FreeFunctions(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/vxpu.TensorWorker/FreeFunctions',
+            worker__pb2.FreeFunctionsRequest.SerializeToString,
+            worker__pb2.FreeFunctionsResponse.FromString,
             options,
             channel_credentials,
             insecure,

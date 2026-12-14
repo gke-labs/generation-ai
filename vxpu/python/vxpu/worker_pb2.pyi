@@ -53,10 +53,12 @@ class CloseSessionRequest(_message.Message):
     def __init__(self, session_id: _Optional[str] = ...) -> None: ...
 
 class CloseSessionResponse(_message.Message):
-    __slots__ = ("freed_tensors",)
+    __slots__ = ("freed_tensors", "freed_functions")
     FREED_TENSORS_FIELD_NUMBER: _ClassVar[int]
+    FREED_FUNCTIONS_FIELD_NUMBER: _ClassVar[int]
     freed_tensors: int
-    def __init__(self, freed_tensors: _Optional[int] = ...) -> None: ...
+    freed_functions: int
+    def __init__(self, freed_tensors: _Optional[int] = ..., freed_functions: _Optional[int] = ...) -> None: ...
 
 class PutTensorRequest(_message.Message):
     __slots__ = ("session_id", "shape", "dtype", "data")
@@ -93,7 +95,7 @@ class GetTensorResponse(_message.Message):
     def __init__(self, tensor: _Optional[_Union[TensorMeta, _Mapping]] = ..., data: _Optional[bytes] = ...) -> None: ...
 
 class OpArg(_message.Message):
-    __slots__ = ("tensor_handle", "bool_val", "int_val", "float_val", "string_val", "none_val", "dtype_val", "device_val", "memory_format_val", "layout_val", "sequence_val")
+    __slots__ = ("tensor_handle", "bool_val", "int_val", "float_val", "string_val", "none_val", "dtype_val", "device_val", "memory_format_val", "layout_val", "sequence_val", "value_slot")
     TENSOR_HANDLE_FIELD_NUMBER: _ClassVar[int]
     BOOL_VAL_FIELD_NUMBER: _ClassVar[int]
     INT_VAL_FIELD_NUMBER: _ClassVar[int]
@@ -105,6 +107,7 @@ class OpArg(_message.Message):
     MEMORY_FORMAT_VAL_FIELD_NUMBER: _ClassVar[int]
     LAYOUT_VAL_FIELD_NUMBER: _ClassVar[int]
     SEQUENCE_VAL_FIELD_NUMBER: _ClassVar[int]
+    VALUE_SLOT_FIELD_NUMBER: _ClassVar[int]
     tensor_handle: int
     bool_val: bool
     int_val: int
@@ -116,7 +119,8 @@ class OpArg(_message.Message):
     memory_format_val: str
     layout_val: str
     sequence_val: OpArgList
-    def __init__(self, tensor_handle: _Optional[int] = ..., bool_val: _Optional[bool] = ..., int_val: _Optional[int] = ..., float_val: _Optional[float] = ..., string_val: _Optional[str] = ..., none_val: _Optional[bool] = ..., dtype_val: _Optional[str] = ..., device_val: _Optional[str] = ..., memory_format_val: _Optional[str] = ..., layout_val: _Optional[str] = ..., sequence_val: _Optional[_Union[OpArgList, _Mapping]] = ...) -> None: ...
+    value_slot: int
+    def __init__(self, tensor_handle: _Optional[int] = ..., bool_val: _Optional[bool] = ..., int_val: _Optional[int] = ..., float_val: _Optional[float] = ..., string_val: _Optional[str] = ..., none_val: _Optional[bool] = ..., dtype_val: _Optional[str] = ..., device_val: _Optional[str] = ..., memory_format_val: _Optional[str] = ..., layout_val: _Optional[str] = ..., sequence_val: _Optional[_Union[OpArgList, _Mapping]] = ..., value_slot: _Optional[int] = ...) -> None: ...
 
 class OpArgList(_message.Message):
     __slots__ = ("items", "is_tuple")
@@ -203,3 +207,73 @@ class SyncRequest(_message.Message):
 class SyncResponse(_message.Message):
     __slots__ = ()
     def __init__(self) -> None: ...
+
+class FunctionOp(_message.Message):
+    __slots__ = ("op", "args", "kwargs", "unpack_outputs")
+    OP_FIELD_NUMBER: _ClassVar[int]
+    ARGS_FIELD_NUMBER: _ClassVar[int]
+    KWARGS_FIELD_NUMBER: _ClassVar[int]
+    UNPACK_OUTPUTS_FIELD_NUMBER: _ClassVar[int]
+    op: str
+    args: _containers.RepeatedCompositeFieldContainer[OpArg]
+    kwargs: _containers.RepeatedCompositeFieldContainer[NamedOpArg]
+    unpack_outputs: int
+    def __init__(self, op: _Optional[str] = ..., args: _Optional[_Iterable[_Union[OpArg, _Mapping]]] = ..., kwargs: _Optional[_Iterable[_Union[NamedOpArg, _Mapping]]] = ..., unpack_outputs: _Optional[int] = ...) -> None: ...
+
+class DefineFunctionRequest(_message.Message):
+    __slots__ = ("session_id", "name", "num_inputs", "ops", "output_slots")
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    NUM_INPUTS_FIELD_NUMBER: _ClassVar[int]
+    OPS_FIELD_NUMBER: _ClassVar[int]
+    OUTPUT_SLOTS_FIELD_NUMBER: _ClassVar[int]
+    session_id: str
+    name: str
+    num_inputs: int
+    ops: _containers.RepeatedCompositeFieldContainer[FunctionOp]
+    output_slots: _containers.RepeatedScalarFieldContainer[int]
+    def __init__(self, session_id: _Optional[str] = ..., name: _Optional[str] = ..., num_inputs: _Optional[int] = ..., ops: _Optional[_Iterable[_Union[FunctionOp, _Mapping]]] = ..., output_slots: _Optional[_Iterable[int]] = ...) -> None: ...
+
+class DefineFunctionResponse(_message.Message):
+    __slots__ = ("handle", "name", "num_inputs", "num_outputs")
+    HANDLE_FIELD_NUMBER: _ClassVar[int]
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    NUM_INPUTS_FIELD_NUMBER: _ClassVar[int]
+    NUM_OUTPUTS_FIELD_NUMBER: _ClassVar[int]
+    handle: int
+    name: str
+    num_inputs: int
+    num_outputs: int
+    def __init__(self, handle: _Optional[int] = ..., name: _Optional[str] = ..., num_inputs: _Optional[int] = ..., num_outputs: _Optional[int] = ...) -> None: ...
+
+class CallFunctionRequest(_message.Message):
+    __slots__ = ("session_id", "handle", "input_handles", "free_handles")
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    HANDLE_FIELD_NUMBER: _ClassVar[int]
+    INPUT_HANDLES_FIELD_NUMBER: _ClassVar[int]
+    FREE_HANDLES_FIELD_NUMBER: _ClassVar[int]
+    session_id: str
+    handle: int
+    input_handles: _containers.RepeatedScalarFieldContainer[int]
+    free_handles: _containers.RepeatedScalarFieldContainer[int]
+    def __init__(self, session_id: _Optional[str] = ..., handle: _Optional[int] = ..., input_handles: _Optional[_Iterable[int]] = ..., free_handles: _Optional[_Iterable[int]] = ...) -> None: ...
+
+class CallFunctionResponse(_message.Message):
+    __slots__ = ("outputs",)
+    OUTPUTS_FIELD_NUMBER: _ClassVar[int]
+    outputs: _containers.RepeatedCompositeFieldContainer[TensorMeta]
+    def __init__(self, outputs: _Optional[_Iterable[_Union[TensorMeta, _Mapping]]] = ...) -> None: ...
+
+class FreeFunctionsRequest(_message.Message):
+    __slots__ = ("session_id", "handles")
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    HANDLES_FIELD_NUMBER: _ClassVar[int]
+    session_id: str
+    handles: _containers.RepeatedScalarFieldContainer[int]
+    def __init__(self, session_id: _Optional[str] = ..., handles: _Optional[_Iterable[int]] = ...) -> None: ...
+
+class FreeFunctionsResponse(_message.Message):
+    __slots__ = ("freed_count",)
+    FREED_COUNT_FIELD_NUMBER: _ClassVar[int]
+    freed_count: int
+    def __init__(self, freed_count: _Optional[int] = ...) -> None: ...
