@@ -746,18 +746,59 @@ imports. `Engine.RegisterModel` builds on the same Job machinery for existing
 callers.
 
 The router stores the compiled artifact in modelstore under a tag naming the
-commit and the executor image, ensuring the artifact matches the PyTorch and
-fork versions that the executors run. Passing `--weights-only` imports the raw
-weights into modelstore through `vxpu-router` and skips the compile Job. Users
-inspect imported, compiled, and serving models with `vxpu models` (backed by
-`Engine.ListModels`), which merges modelstore's repository catalog with the
-router's active executor state. `vxpu register` remains as a deprecated alias
-for `vxpu import`, and `vxpu mirror` remains as a deprecated alias for
-`vxpu import --weights-only`. Clients then serve imported models by name with
-`vxpu ask --model REPO[@REVISION]`.
+commit and the runtime image (`artifactTag(commit, runtimeImage)`), ensuring
+the artifact matches the PyTorch and fork versions that the executors run.
+Passing `--weights-only` imports the raw weights into modelstore through
+`vxpu-router` and skips the compile Job. Users inspect imported, compiled, and
+serving models with `vxpu models` (backed by `Engine.ListModels`), which merges
+modelstore's repository catalog with the router's active executor state. `vxpu
+register` remains as a deprecated alias for `vxpu import`, and `vxpu mirror`
+remains as a deprecated alias for `vxpu import --weights-only`. Clients then
+serve imported models by name with `vxpu ask --model REPO[@REVISION]`.
+
+**Decoupled runtime and agent overlay images (#1165).** The executor image
+definition in `vxpu/images/executor/Dockerfile` defines three multi-stage build
+targets from one source of truth:
+- `runtime` (`vxpu-runtime`): the heavy, slow-changing ML base image. It holds
+  Python, `torch`, the CUDA toolkit, `torchao`, the `transformers` and
+  `deepseek_v41` forks, `ninja`, C/C++ build tools, and runtime Python
+  dependencies.
+- `agent` (`vxpu-agent`): a lightweight `FROM scratch` overlay image. It holds
+  the static `vxpu-agent` Go binary at `/bin/vxpu-agent`, the `vxpu` Python
+  package (including `csrc/`) at `/python/vxpu/`, and `kernel_catalog.json` at
+  `/python/vxpu/kernel_catalog.json`.
+- `executor` (the default target): a single combined image built on top of
+  `runtime` and `agent` with pre-warmed C++ extensions, keeping single-image
+  dev and CI builds working unchanged.
+
+Operators run split images by passing `--runtime-image` (or `VXPU_RUNTIME_IMAGE`)
+and `--agent-image` (or `VXPU_AGENT_IMAGE`) to `vxpu-router`. When
+`--agent-image` is unset, `vxpu-router` runs single-image pods using
+`--runtime-image` (or `--image` / `VXPU_EXECUTOR_IMAGE`). When `--agent-image`
+is set, `vxpu-router` runs executor pods, model compile Jobs, and package
+compile Jobs with the `vxpu-runtime` image as the main container and mounts the
+`vxpu-agent` overlay read-only at `/opt/vxpu-agent`. The router sets
+`PYTHONPATH=/opt/vxpu-agent/python`, points `TORCH_EXTENSIONS_DIR` at the
+writable `/tmp/vxpu/.torch_extensions` directory so JIT C++ extensions build
+cleanly against the runtime image's PyTorch ABI, and invokes
+`/opt/vxpu-agent/bin/vxpu-agent` on pods that run the agent entrypoint.
+`--agent-mount-mode` (`VXPU_AGENT_MOUNT_MODE`) selects how Kubernetes attaches
+the overlay:
+- `image` (default): mounts the `vxpu-agent` image directly via a Kubernetes
+  OCI Image Volume Mount (KEP-4639) with no init container.
+- `init`: runs `vxpu-agent --copy-overlay=/opt/vxpu-agent` in an init container
+  to copy `/bin` and `/python` into a pod `emptyDir` volume for clusters
+  without OCI Image Volume Mount support.
+
+Because `artifactTag` derives its image key solely from the `vxpu-runtime`
+reference, updating `--agent-image` never changes `artifactTag` and never
+invalidates compiled `.pt2` artifacts in modelstore. The router still records
+`vxpu.gke-labs.dev/agent-image` and `vxpu.gke-labs.dev/agent-mount-mode` on
+executor pods so an agent-only upgrade replaces running executor pods while
+reusing existing compiled artifacts.
 
 When a client asks by name for a model whose weights exist in modelstore
-without a compiled artifact for the current executor image, the router
+without a compiled artifact for the current runtime image, the router
 reads the deterministic compile Job from Kubernetes on each request. If
 no Job exists, the router creates it and replies with a retryable
 `FailedPrecondition` loading status. Concurrent requests and sibling

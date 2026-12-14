@@ -54,6 +54,12 @@ type routerOptions struct {
 	MgmtPort int `desc:"HTTP port for the read-only management UI (0 to disable)"`
 	// Image is the executor container image to run.
 	Image string `desc:"The executor image to run"`
+	// RuntimeImage is the stable ML runtime image (vxpu-runtime) to run and key compiled artifacts by.
+	RuntimeImage string `desc:"The stable runtime image (vxpu-runtime) to run and key compiled artifacts by; defaults to --image"`
+	// AgentImage is the optional lightweight vxpu-agent overlay image mounted into executor and compile pods.
+	AgentImage string `desc:"Optional lightweight vxpu-agent overlay image mounted into executor and compile pods alongside the runtime image"`
+	// AgentMountMode selects how AgentImage is mounted into pods ("image" for OCI image volume mount, "init" for initContainer copy).
+	AgentMountMode string `desc:"How to attach --agent-image to pods: image (OCI image volume mount, default) or init (initContainer copy into emptyDir)"`
 	// Namespace is the Kubernetes namespace to use.
 	Namespace string `desc:"The Kubernetes namespace to use"`
 	// Accelerator is the GKE accelerator label for the executor pod.
@@ -106,6 +112,15 @@ func routerLookupEnv(lookup func(string) (string, bool)) func(string) (string, b
 	}
 }
 
+// effectiveRuntimeImage returns the runtime image configured explicitly via
+// --runtime-image, falling back to --image for single-image deployments.
+func (o routerOptions) effectiveRuntimeImage() string {
+	if o.RuntimeImage != "" {
+		return o.RuntimeImage
+	}
+	return o.Image
+}
+
 func parseRouterOptions(flagSet *flag.FlagSet, args []string, lookupEnv func(string) (string, bool)) (routerOptions, machines.PricingOptions, error) {
 	var opts routerOptions
 	if err := options.Parse(flagSet, args, &opts, options.WithLookupEnv(routerLookupEnv(lookupEnv))); err != nil {
@@ -115,9 +130,18 @@ func parseRouterOptions(flagSet *flag.FlagSet, args []string, lookupEnv func(str
 	if err != nil {
 		return routerOptions{}, machines.PricingOptions{}, err
 	}
+	opts.Image = strings.TrimSpace(opts.Image)
+	opts.RuntimeImage = strings.TrimSpace(opts.RuntimeImage)
+	opts.AgentImage = strings.TrimSpace(opts.AgentImage)
+	opts.AgentMountMode = strings.TrimSpace(opts.AgentMountMode)
 	opts.Agent = strings.TrimSpace(opts.Agent)
-	if opts.Image == "" && opts.Agent == "" {
-		return routerOptions{}, machines.PricingOptions{}, errors.New("no executor image configured; set --image or VXPU_EXECUTOR_IMAGE")
+	mode, err := router.ParseAgentMountMode(opts.AgentMountMode)
+	if err != nil {
+		return routerOptions{}, machines.PricingOptions{}, err
+	}
+	opts.AgentMountMode = string(mode)
+	if opts.effectiveRuntimeImage() == "" && opts.Agent == "" {
+		return routerOptions{}, machines.PricingOptions{}, errors.New("no executor image configured; set --image or VXPU_EXECUTOR_IMAGE (or --runtime-image)")
 	}
 	return opts, pricingOpts, nil
 }
@@ -209,7 +233,15 @@ func run(ctx context.Context) error {
 		}),
 	)
 
-	srv := router.NewServer(clientset, namespace, opts.Image, opts.Accelerator)
+	runtimeImage := opts.effectiveRuntimeImage()
+	srv := router.NewServer(clientset, namespace, runtimeImage, opts.Accelerator)
+	if opts.AgentImage != "" {
+		mode, err := router.ParseAgentMountMode(opts.AgentMountMode)
+		if err != nil {
+			return err
+		}
+		srv.UseAgentOverlay(opts.AgentImage, mode)
+	}
 	srv.UsePricingOptions(pricingOpts)
 	if opts.Agent != "" {
 		srv.UseLocalAgent(opts.Agent)
@@ -218,9 +250,9 @@ func run(ctx context.Context) error {
 	srv.UseWeightStore(weightstore.Discover(ctx, opts.Modelstore))
 	srv.UseExternalExecutors(ctx, opts.ExternalExecutor)
 	srv.UseExternalModelstoreURL(opts.ModelstoreExternalURL)
-	if opts.Image != "" && !router.PinnedByDigest(opts.Image) {
-		log.Info("The executor image is not pinned by digest: compiled artifacts are keyed by its tag, so a rebuilt "+
-			"tag reuses artifacts the previous build compiled", "image", opts.Image)
+	if runtimeImage != "" && !router.PinnedByDigest(runtimeImage) {
+		log.Info("The runtime image is not pinned by digest: compiled artifacts are keyed by its tag, so a rebuilt "+
+			"tag reuses artifacts the previous build compiled", "runtimeImage", runtimeImage)
 	}
 	srv.UseStats(opts.TelemetryEvery)
 	pb.RegisterEngineServer(s, srv)
@@ -288,7 +320,8 @@ func run(ctx context.Context) error {
 		s.Stop()
 	}()
 
-	log.Info("Starting vxpu-router gRPC server", "port", opts.Port, "namespace", namespace, "image", opts.Image,
+	log.Info("Starting vxpu-router gRPC server", "port", opts.Port, "namespace", namespace,
+		"runtimeImage", runtimeImage, "agentImage", opts.AgentImage, "agentMountMode", opts.AgentMountMode,
 		"accelerator", opts.Accelerator, "localAgent", opts.Agent, "externalExecutors", opts.ExternalExecutor, "agentMTLS", agentCreds != nil)
 	if err := s.Serve(lis); err != nil {
 		return fmt.Errorf("failed to serve: %w", err)

@@ -156,19 +156,21 @@ func (s *Server) packageCompileJob(name string, req *pb.CompileRequest, reqRef s
 		"app":             labelPackageCompileApp,
 		labelPackageBuild: name,
 	}
-	return &batchv1.Job{
+	annotations := map[string]string{
+		"vxpu.gke-labs.dev/model":    req.GetModel(),
+		"vxpu.gke-labs.dev/artifact": req.GetArtifact(),
+		annotationMachineKind:        req.GetMachineKind(),
+		annotationSoftwareVer:        req.GetSoftwareVersion(),
+		annotationPackageKeys:        strings.Join(keys, ","),
+		annotationImage:              s.runtimeImage(),
+	}
+	s.annotateAgentOverlay(annotations)
+	job := &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      name,
-			Namespace: s.namespace,
-			Labels:    labels,
-			Annotations: map[string]string{
-				"vxpu.gke-labs.dev/model":    req.GetModel(),
-				"vxpu.gke-labs.dev/artifact": req.GetArtifact(),
-				annotationMachineKind:        req.GetMachineKind(),
-				annotationSoftwareVer:        req.GetSoftwareVersion(),
-				annotationPackageKeys:        strings.Join(keys, ","),
-				annotationImage:              s.imageName,
-			},
+			Name:        name,
+			Namespace:   s.namespace,
+			Labels:      labels,
+			Annotations: annotations,
 		},
 		Spec: batchv1.JobSpec{
 			BackoffLimit:            &backoff,
@@ -190,7 +192,7 @@ func (s *Server) packageCompileJob(name string, req *pb.CompileRequest, reqRef s
 					}},
 					Containers: []corev1.Container{{
 						Name:  "compile",
-						Image: s.imageName,
+						Image: s.runtimeImage(),
 						Args: []string{
 							"--compile-request=" + reqRef,
 							"--store=" + s.weightStore.URL(),
@@ -207,6 +209,8 @@ func (s *Server) packageCompileJob(name string, req *pb.CompileRequest, reqRef s
 			},
 		},
 	}
+	s.applyAgentOverlay(&job.Spec.Template.Spec, &job.Spec.Template.Spec.Containers[0], true)
+	return job
 }
 
 // ensurePackageCompileJob observes or creates the deterministic Kubernetes Job
@@ -215,7 +219,7 @@ func (s *Server) packageCompileJob(name string, req *pb.CompileRequest, reqRef s
 // package is now in modelstore, or a FailedPrecondition refusal if compilation
 // failed or finished without producing the required packages.
 func (s *Server) ensurePackageCompileJob(ctx context.Context, req *pb.CompileRequest, requiredKeys []string, placement Placement) error {
-	if s.clientset == nil || s.imageName == "" || s.weightStore == nil {
+	if s.clientset == nil || s.runtimeImage() == "" || s.weightStore == nil {
 		return status.Error(codes.FailedPrecondition, "on-demand package compilation requires Kubernetes, an executor image, and modelstore")
 	}
 	if req.GetArtifact() == "" {
@@ -226,7 +230,7 @@ func (s *Server) ensurePackageCompileJob(ctx context.Context, req *pb.CompileReq
 	}
 
 	log := klog.FromContext(ctx)
-	name := packageCompileJobName(req, requiredKeys, s.imageName)
+	name := packageCompileJobName(req, requiredKeys, s.podImageIdentity())
 	keys := sortedPackageKeys(req.GetPackages())
 	jobs := s.clientset.BatchV1().Jobs(s.namespace)
 
@@ -306,7 +310,7 @@ func (s *Server) compilePackagesViaAgent(ctx context.Context, agentClient pb.Age
 		return status.Errorf(codes.FailedPrecondition, "cannot compile packages for %s without machine kind and software version", req.GetModel())
 	}
 
-	dedupKey := packageCompileJobName(req, nil, s.imageName)
+	dedupKey := packageCompileJobName(req, nil, s.podImageIdentity())
 	_, err := s.packageBuildDedup().Do(ctx, dedupKey, func() (struct{}, bool, error) {
 		model := req.GetModel()
 		keys := sortedPackageKeys(req.GetPackages())
@@ -399,7 +403,7 @@ func (r *ModelReconciler) ensureLocalPackageBuild(ctx context.Context, instanceK
 		return status.Errorf(codes.FailedPrecondition, "cannot compile packages for %s without machine kind and software version", req.GetModel())
 	}
 
-	buildKey := packageCompileJobName(req, requiredKeys, r.server.imageName)
+	buildKey := packageCompileJobName(req, requiredKeys, r.server.podImageIdentity())
 	r.mu.Lock()
 	if r.localBuilds == nil {
 		r.localBuilds = make(map[string]*localPackageBuild)
@@ -547,7 +551,7 @@ func (s *Server) ensureArtifactInStore(ctx context.Context, model string, req *p
 	}
 
 	h := sha256.New()
-	_, _ = h.Write([]byte(imageKey(s.imageName)))
+	_, _ = h.Write([]byte(imageKey(s.runtimeImage())))
 	_, _ = h.Write([]byte{0})
 	for _, f := range files {
 		if len(f.data) == 0 {

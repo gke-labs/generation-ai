@@ -294,6 +294,20 @@ func TestParseRouterOptionsValidation(t *testing.T) {
 			},
 			wantErr: "electricity USD/kWh must be a positive finite number",
 		},
+		{
+			name:    "invalid agent mount mode flag",
+			args:    []string{"--runtime-image=rt:v1", "--agent-image=ag:v1", "--agent-mount-mode=hostpath"},
+			wantErr: "invalid agent mount mode",
+		},
+		{
+			name: "invalid agent mount mode env var",
+			env: map[string]string{
+				"VXPU_RUNTIME_IMAGE":    "rt:v1",
+				"VXPU_AGENT_IMAGE":      "ag:v1",
+				"VXPU_AGENT_MOUNT_MODE": "bogus",
+			},
+			wantErr: "invalid agent mount mode",
+		},
 	}
 
 	for _, tc := range cases {
