@@ -1004,6 +1004,32 @@ HLO graphs without synchronizing after each operator. The worker calls
 `torch_xla.sync` before `GetTensor` copies tensor bytes to host memory, on
 `Sync` RPCs, and after `CloseSession` releases session tensors.
 
+**Tiered tensor residency and swapping (#1179).** `TensorMemoryManager` in
+`vxpu/python/vxpu/worker_memory.py` tracks every `TensorWorker` handle across
+three mutually exclusive residency tiers: device memory, host RAM, and local
+scratch disk. Each handle lives in one tier at a time so in-place writes never
+leave stale copies behind. The manager enforces worker-wide device-memory and
+host-RAM budgets across all sessions, evicting the least recently used unpinned
+CUDA or CPU handles from device memory to host RAM and from host RAM to raw
+binary spill files on local disk. Idle sessions can also spill out of device
+memory while staying alive. When a tensor exceeds the host-RAM budget or a
+caller spills directly to disk, the manager writes it from device straight to
+disk without disturbing existing host-tier handles. Handles that share device
+storage with another live device handle stay co-resident on device so views and
+in-place mutations keep PyTorch aliasing semantics, and shared storage counts
+once toward the device budget. XLA tensors stay device-resident because
+`torch_xla` does not expose raw storage pointers for view aliasing checks.
+
+Before `RunOp`, `CallFunction`, or `GetTensor` runs, the worker pins every
+required input handle and faults any swapped handle back into device memory.
+Pinning all inputs up front prevents one input from evicting another input
+during the same call. Faulting a handle from disk deletes its spill file
+immediately. When the call stores its outputs and unpins its inputs, the
+manager re-enforces budgets and rolls back newly stored handles if budget
+enforcement fails. `FreeTensors`, `CloseSession`, idle expiration, and worker
+shutdown reclaim handles across all three tiers and remove every spill file on
+local disk.
+
 vXPU converges `TensorWorker` and compiled `Executor` graphs into one remote GPU
 virtual machine where interpreted ops, op-graph functions, and compiled `.pt2`
 functions share live device tensor handles. See

@@ -453,11 +453,11 @@ class TestWorkerServicerGRPC(unittest.TestCase):
             with self.servicer._lock:  # pyright: ignore[reportPrivateUsage]
                 self.servicer._sessions.pop(sid, None)  # pyright: ignore[reportPrivateUsage]
             session.closed = True
-            session.tensors.clear()
+            session.clear_tensors()
 
         t_put.join(timeout=5.0)
         self.assertEqual(put_codes, [grpc.StatusCode.NOT_FOUND])
-        self.assertEqual(len(session.tensors), 0)
+        self.assertEqual(len(session.tensor_handles()), 0)
 
     def _put_tensor(self, sid: str, tensor: torch.Tensor) -> worker_pb2.TensorMeta:
         resp = self.stub.PutTensor(
@@ -540,15 +540,15 @@ class TestWorkerServicerGRPC(unittest.TestCase):
                 worker_pb2.FreeTensorsRequest(session_id=sid, handles=[r_mm, r_scaled, r_sum, r_cast])
             )
 
-            tensors_before = len(session.tensors)
+            tensors_before = len(session.tensor_handles())
             call_resp = self.stub.CallFunction(
                 worker_pb2.CallFunctionRequest(
                     session_id=sid, handle=def_resp.handle, input_handles=[h_a, h_w]
                 )
             )
             self.assertEqual(len(call_resp.outputs), 2)
-            # Only the 2 declared outputs enter session.tensors; intermediates do not leak.
-            self.assertEqual(len(session.tensors), tensors_before + 2)
+            # Only the 2 declared outputs enter the session; intermediates do not leak.
+            self.assertEqual(len(session.tensor_handles()), tensors_before + 2)
             for out_idx, (out_meta, ref) in enumerate(zip(call_resp.outputs, refs, strict=True)):
                 self.assertTrue(
                     torch.equal(self._get_tensor(sid, out_meta.handle), ref),
@@ -561,7 +561,7 @@ class TestWorkerServicerGRPC(unittest.TestCase):
                 )
             )
 
-        self.assertEqual(len(session.tensors), 0)
+        self.assertEqual(len(session.tensor_handles()), 0)
 
         free_fn = self.stub.FreeFunctions(
             worker_pb2.FreeFunctionsRequest(session_id=sid, handles=[def_resp.handle, 99999])
@@ -645,9 +645,9 @@ class TestWorkerServicerGRPC(unittest.TestCase):
             )
         )
         self.assertEqual(len(call_resp.outputs), 2)
-        # 3 inputs + 2 outputs; h_stale was freed and no intermediates entered session.tensors.
-        self.assertEqual(len(session.tensors), 5)
-        self.assertNotIn(h_stale, session.tensors)
+        # 3 inputs + 2 outputs; h_stale was freed and no intermediates entered the session.
+        self.assertEqual(len(session.tensor_handles()), 5)
+        self.assertNotIn(h_stale, session.tensor_handles())
 
         ref_normed, ref_hidden = torch.ops.vxpu.fused_add_rmsnorm.default(x, res, w, eps=1e-5)
         ref_max = torch.cat([ref_normed, ref_hidden], dim=0).max(dim=1).values
@@ -668,7 +668,7 @@ class TestWorkerServicerGRPC(unittest.TestCase):
         self.assertEqual(close_resp.freed_tensors, 5)
         self.assertEqual(close_resp.freed_functions, 2)
         self.assertEqual(len(session.functions), 0)
-        self.assertEqual(len(session.tensors), 0)
+        self.assertEqual(len(session.tensor_handles()), 0)
 
     def test_op_graph_function_errors_preserve_session_state(self) -> None:
         sid = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
@@ -736,7 +736,7 @@ class TestWorkerServicerGRPC(unittest.TestCase):
             2, [worker_pb2.FunctionOp(op="aten.equal.default", args=[slot(0), slot(1)])], [2]
         )
 
-        tensors_before = set(session.tensors.keys())
+        tensors_before = set(session.tensor_handles())
         next_handle_before = session.next_handle
 
         def call_fn(handle: int, inputs: list[int]) -> object:
@@ -766,7 +766,7 @@ class TestWorkerServicerGRPC(unittest.TestCase):
                 call()
             self.assertEqual(ctx.exception.code(), expected_code, msg=case)
 
-        self.assertEqual(set(session.tensors.keys()), tensors_before)
+        self.assertEqual(set(session.tensor_handles()), tensors_before)
         self.assertEqual(session.next_handle, next_handle_before)
 
 

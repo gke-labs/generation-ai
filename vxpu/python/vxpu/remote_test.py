@@ -639,7 +639,7 @@ class TestRemoteFrontend(unittest.TestCase):
 
     def _live_handle_count(self, session_id: str) -> int:
         sessions: dict[str, Any] = getattr(self.servicer, "_sessions")
-        return len(sessions[session_id].tensors)
+        return len(sessions[session_id].tensor_handles())
 
     def test_autograd_transfers_strides_and_adamw_variants(self) -> None:
         _manual_seed(0)

@@ -44,7 +44,7 @@ import grpc
 from grpc_health.v1 import health, health_pb2, health_pb2_grpc
 import torch
 
-from . import mtls, worker_pb2, worker_pb2_grpc, xla_runtime
+from . import mtls, worker_memory, worker_pb2, worker_pb2_grpc, xla_runtime
 
 MAX_MESSAGE_BYTES: int = 1024 * 1024 * 1024
 
@@ -187,13 +187,11 @@ def tensor_to_bytes(tensor: torch.Tensor) -> bytes:
     return ctypes.string_at(cpu_tensor.data_ptr(), nbytes)
 
 
-def bytes_to_tensor(
+def _validated_tensor_nbytes(
     data: bytes,
     shape: Sequence[int],
     dtype_name: str,
-    device: torch.device,
-) -> torch.Tensor:
-    """Materializes a tensor on device from contiguous raw bytes, shape, and dtype name."""
+) -> tuple[torch.dtype, tuple[int, ...], int]:
     dtype = resolve_dtype(dtype_name)
     dims = tuple(int(d) for d in shape)
     if any(d < 0 for d in dims):
@@ -206,15 +204,22 @@ def bytes_to_tensor(
             f"tensor byte length {len(data)} does not match shape {list(dims)} "
             f"and dtype {dtype_name!r} (expected {expected_bytes} bytes)"
         )
-    if numel == 0:
+    return dtype, dims, expected_bytes
+
+
+def bytes_to_tensor(
+    data: bytes,
+    shape: Sequence[int],
+    dtype_name: str,
+    device: torch.device,
+) -> torch.Tensor:
+    """Materializes a tensor on device from contiguous raw bytes, shape, and dtype name."""
+    dtype, dims, expected_bytes = _validated_tensor_nbytes(data, shape, dtype_name)
+    if expected_bytes == 0:
         return torch.empty(dims, dtype=dtype, device=device)
     buf = bytearray(data)
     cpu_tensor = torch.frombuffer(buf, dtype=dtype).reshape(dims)
     return cpu_tensor.to(device=device)
-
-
-def _new_tensor_table() -> dict[int, torch.Tensor]:
-    return {}
 
 
 def _new_function_table() -> dict[int, _CompiledFunction]:
@@ -271,7 +276,9 @@ class _Session:
 
     session_id: str
     device: torch.device
-    tensors: dict[int, torch.Tensor] = field(default_factory=_new_tensor_table)
+    memory: worker_memory.TensorMemoryManager = field(
+        default_factory=worker_memory.TensorMemoryManager
+    )
     next_handle: int = 1
     functions: dict[int, _CompiledFunction] = field(default_factory=_new_function_table)
     next_function_handle: int = 1
@@ -283,23 +290,52 @@ class _Session:
     def touch(self) -> None:
         self.last_used = time.monotonic()
 
-    def store_tensor(self, tensor: torch.Tensor) -> worker_pb2.TensorMeta:
+    def tensor_handles(self) -> list[int]:
+        return self.memory.session_handles(self.session_id)
+
+    def prepare_device_allocation(self, nbytes: int) -> None:
+        self.memory.prepare_device_allocation(nbytes)
+
+    def pin_handles(
+        self,
+        handles: Sequence[int],
+        *,
+        enforce_on_exit: bool = True,
+    ) -> contextlib.AbstractContextManager[None]:
+        return self.memory.pin_and_fault(
+            self.session_id,
+            handles,
+            enforce_on_exit=enforce_on_exit,
+        )
+
+    def get_tensor(self, handle: int) -> torch.Tensor:
+        return self.memory.get_resident(self.session_id, handle)
+
+    def enforce_budgets(self) -> None:
+        self.memory.enforce_budgets()
+
+    def store_tensor(
+        self,
+        tensor: torch.Tensor,
+        *,
+        enforce_budget: bool = True,
+    ) -> worker_pb2.TensorMeta:
         handle = self.next_handle
         self.next_handle += 1
-        self.tensors[handle] = tensor
-        return worker_pb2.TensorMeta(
+        meta = worker_pb2.TensorMeta(
             handle=handle,
             shape=list(tensor.shape),
             dtype=dtype_to_name(tensor.dtype),
             stride=list(tensor.stride()),
         )
+        self.memory.store(self.session_id, handle, tensor, enforce_budget=enforce_budget)
+        return meta
 
     def free_handles(self, handles: Sequence[int]) -> int:
-        freed = 0
-        for handle in handles:
-            if self.tensors.pop(int(handle), None) is not None:
-                freed += 1
-        return freed
+        return self.memory.free_handles(self.session_id, handles)
+
+    def clear_tensors(self) -> int:
+        return self.memory.free_session(self.session_id)
 
     def store_function(self, fn: _CompiledFunction) -> int:
         handle = self.next_function_handle
@@ -313,6 +349,27 @@ class _Session:
             if self.functions.pop(int(handle), None) is not None:
                 freed += 1
         return freed
+
+
+def _collect_arg_handles(arg: worker_pb2.OpArg, out: list[int]) -> None:
+    kind = arg.WhichOneof("kind")
+    if kind == "tensor_handle":
+        out.append(int(arg.tensor_handle))
+    elif kind == "sequence_val":
+        for item in arg.sequence_val.items:
+            _collect_arg_handles(item, out)
+
+
+@contextlib.contextmanager
+def _rollback_handles(session: _Session) -> Generator[list[int]]:
+    """Frees any handles recorded in the yielded list if the block exits with an exception."""
+    created: list[int] = []
+    try:
+        yield created
+    except BaseException:
+        if created:
+            session.free_handles(created)
+        raise
 
 
 def _decode_literal_arg(kind: str | None, arg: worker_pb2.OpArg, device: torch.device) -> object:
@@ -341,11 +398,7 @@ def decode_arg(arg: worker_pb2.OpArg, session: _Session) -> object:
     """Decodes a proto OpArg into a Python or PyTorch value within session."""
     kind = arg.WhichOneof("kind")
     if kind == "tensor_handle":
-        handle = int(arg.tensor_handle)
-        tensor = session.tensors.get(handle)
-        if tensor is None:
-            raise KeyError(f"tensor handle {handle} not found in session {session.session_id!r}")
-        return tensor
+        return session.get_tensor(int(arg.tensor_handle))
     if kind == "value_slot":
         raise ValueError("value_slot is only valid inside DefineFunction")
     if kind == "sequence_val":
@@ -522,12 +575,21 @@ def execute_function(
     return outputs
 
 
-def encode_result(value: object, session: _Session) -> worker_pb2.OpResult:
+def encode_result(
+    value: object,
+    session: _Session,
+    *,
+    enforce_budget: bool = True,
+    created_handles: list[int] | None = None,
+) -> worker_pb2.OpResult:
     """Encodes a PyTorch operator output into a proto OpResult, storing any tensors."""
     if value is None:
         return worker_pb2.OpResult(none_val=True)
     if isinstance(value, torch.Tensor):
-        return worker_pb2.OpResult(tensor=session.store_tensor(value))
+        meta = session.store_tensor(value, enforce_budget=enforce_budget)
+        if created_handles is not None:
+            created_handles.append(int(meta.handle))
+        return worker_pb2.OpResult(tensor=meta)
     if isinstance(value, bool):
         return worker_pb2.OpResult(bool_val=value)
     if isinstance(value, int):
@@ -537,12 +599,28 @@ def encode_result(value: object, session: _Session) -> worker_pb2.OpResult:
     if isinstance(value, str):
         return worker_pb2.OpResult(string_val=value)
     if _is_object_tuple(value):
-        items = [encode_result(item, session) for item in value]
+        items = [
+            encode_result(
+                item,
+                session,
+                enforce_budget=enforce_budget,
+                created_handles=created_handles,
+            )
+            for item in value
+        ]
         return worker_pb2.OpResult(
             sequence_val=worker_pb2.OpResultList(items=items, is_tuple=True)
         )
     if _is_object_list(value):
-        items = [encode_result(item, session) for item in value]
+        items = [
+            encode_result(
+                item,
+                session,
+                enforce_budget=enforce_budget,
+                created_handles=created_handles,
+            )
+            for item in value
+        ]
         return worker_pb2.OpResult(
             sequence_val=worker_pb2.OpResultList(items=items, is_tuple=False)
         )
@@ -561,7 +639,12 @@ def _release_device_memory(device: torch.device) -> None:
 class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
     """Serves session-scoped remote tensor storage, op execution, and op-graph functions over gRPC."""
 
-    def __init__(self, default_device: str = "", keep_alive_s: int = 3600) -> None:
+    def __init__(
+        self,
+        default_device: str = "",
+        keep_alive_s: int = 3600,
+        swap_config: worker_memory.SwapConfig | None = None,
+    ) -> None:
         if default_device:
             self._default_device: torch.device = resolve_device(default_device)
         elif torch.cuda.is_available():
@@ -571,10 +654,12 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         else:
             self._default_device = torch.device("cpu")
         self._keep_alive_s: int = keep_alive_s
+        self._memory = worker_memory.TensorMemoryManager(swap_config)
+        self._idle_spill_s: float = self._memory.config.idle_spill_s
         self._lock = threading.Lock()
         self._sessions: dict[str, _Session] = {}
         self._stop_event = threading.Event()
-        if keep_alive_s > 0:
+        if keep_alive_s > 0 or self._idle_spill_s > 0.0:
             threading.Thread(target=self._reap_idle, daemon=True).start()
 
     @property
@@ -582,8 +667,24 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         """Returns the resolved default PyTorch device used for new sessions."""
         return self._default_device
 
+    @property
+    def memory(self) -> worker_memory.TensorMemoryManager:
+        """Returns the worker-wide tiered tensor memory manager."""
+        return self._memory
+
+    def spill_session(self, session_id: str, *, to_disk: bool = False) -> int:
+        """Spills unpinned tensors belonging to an idle session out of device memory."""
+        with self._lock:
+            session = self._sessions.get(session_id)
+        if session is None:
+            return 0
+        with session.lock:
+            if session.closed:
+                return 0
+            return self._memory.spill_session(session_id, to_disk=to_disk)
+
     def close(self) -> None:
-        """Stops the idle reaper and releases all live sessions."""
+        """Stops the idle reaper and releases all live sessions and spill files."""
         self._stop_event.set()
         with self._lock:
             sessions = list(self._sessions.values())
@@ -592,10 +693,10 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         for session in sessions:
             with session.lock:
                 session.closed = True
-                if session.tensors:
+                if session.clear_tensors() > 0:
                     freed_devices.setdefault(session.device.type, session.device)
-                session.tensors.clear()
                 session.functions.clear()
+        self._memory.close()
         if freed_devices:
             for dev in freed_devices.values():
                 _release_device_memory(dev)
@@ -603,20 +704,37 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
             _release_device_memory(torch.device("cpu"))
 
     def _reap_idle(self) -> None:
-        poll_s = min(5.0, max(0.1, self._keep_alive_s / 2.0))
+        intervals = [t for t in (float(self._keep_alive_s), self._idle_spill_s) if t > 0.0]
+        poll_s = min(5.0, max(0.05, min(intervals) / 2.0))
         while not self._stop_event.wait(timeout=poll_s):
             now = time.monotonic()
             expired: list[_Session] = []
+            to_spill: list[_Session] = []
             with self._lock:
                 for sid, session in list(self._sessions.items()):
-                    if session.active_rpcs == 0 and now - session.last_used > self._keep_alive_s:
+                    if session.active_rpcs != 0:
+                        continue
+                    idle_s = now - session.last_used
+                    if self._keep_alive_s > 0 and idle_s > self._keep_alive_s:
                         expired.append(self._sessions.pop(sid))
+                    elif self._idle_spill_s > 0.0 and idle_s > self._idle_spill_s:
+                        to_spill.append(session)
             for session in expired:
                 with session.lock:
                     session.closed = True
-                    session.tensors.clear()
+                    session.clear_tensors()
                     session.functions.clear()
                 _release_device_memory(session.device)
+            for session in to_spill:
+                with session.lock:
+                    with self._lock:
+                        still_idle = (
+                            not session.closed
+                            and session.active_rpcs == 0
+                            and time.monotonic() - session.last_used > self._idle_spill_s
+                        )
+                    if still_idle:
+                        self._memory.spill_session(session.session_id)
 
     @contextlib.contextmanager
     def _use_session(self, session_id: str, context: grpc.ServicerContext) -> Generator[_Session]:
@@ -648,7 +766,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         except RuntimeError as e:
             context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(e))
         session_id = uuid.uuid4().hex
-        session = _Session(session_id=session_id, device=device)
+        session = _Session(session_id=session_id, device=device, memory=self._memory)
         with self._lock:
             self._sessions[session_id] = session
         return worker_pb2.CreateSessionResponse(session_id=session_id, device=str(device))
@@ -667,9 +785,8 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
             return worker_pb2.CloseSessionResponse(freed_tensors=0, freed_functions=0)
         with session.lock:
             session.closed = True
-            freed_tensors = len(session.tensors)
+            freed_tensors = session.clear_tensors()
             freed_functions = len(session.functions)
-            session.tensors.clear()
             session.functions.clear()
         _release_device_memory(session.device)
         return worker_pb2.CloseSessionResponse(
@@ -687,15 +804,28 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
             if not request.dtype:
                 context.abort(grpc.StatusCode.INVALID_ARGUMENT, "dtype is required")
             try:
-                tensor = bytes_to_tensor(request.data, list(request.shape), request.dtype, session.device)
+                _, _, nbytes = _validated_tensor_nbytes(
+                    request.data, list(request.shape), request.dtype
+                )
             except ValueError as e:
                 context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
-            except RuntimeError as e:
-                context.abort(grpc.StatusCode.INTERNAL, str(e))
             with session.lock:
                 if session.closed:
                     context.abort(grpc.StatusCode.NOT_FOUND, f"session {session.session_id!r} not found")
-                meta = session.store_tensor(tensor)
+                try:
+                    with _rollback_handles(session) as created:
+                        session.prepare_device_allocation(nbytes)
+                        tensor = bytes_to_tensor(
+                            request.data, list(request.shape), request.dtype, session.device
+                        )
+                        meta = session.store_tensor(tensor, enforce_budget=False)
+                        created.append(int(meta.handle))
+                        del tensor
+                        session.enforce_budgets()
+                except ValueError as e:
+                    context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
+                except (OSError, RuntimeError) as e:
+                    context.abort(grpc.StatusCode.INTERNAL, str(e))
         return worker_pb2.PutTensorResponse(tensor=meta)
 
     def GetTensor(
@@ -708,23 +838,25 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
             with session.lock:
                 if session.closed:
                     context.abort(grpc.StatusCode.NOT_FOUND, f"session {session.session_id!r} not found")
-                tensor = session.tensors.get(int(request.handle))
-                if tensor is None:
-                    context.abort(
-                        grpc.StatusCode.NOT_FOUND,
-                        f"tensor handle {request.handle} not found in session {request.session_id!r}",
-                    )
-                assert tensor is not None
-                meta = worker_pb2.TensorMeta(
-                    handle=request.handle,
-                    shape=list(tensor.shape),
-                    dtype=dtype_to_name(tensor.dtype),
-                    stride=list(tensor.stride()),
-                )
+                handle = int(request.handle)
                 try:
-                    sync_device(session.device, wait=True)
-                    data = tensor_to_bytes(tensor)
-                except RuntimeError as e:
+                    with session.pin_handles([handle]):
+                        tensor: torch.Tensor | None = None
+                        try:
+                            tensor = session.get_tensor(handle)
+                            meta = worker_pb2.TensorMeta(
+                                handle=request.handle,
+                                shape=list(tensor.shape),
+                                dtype=dtype_to_name(tensor.dtype),
+                                stride=list(tensor.stride()),
+                            )
+                            sync_device(session.device, wait=True)
+                            data = tensor_to_bytes(tensor)
+                        finally:
+                            tensor = None
+                except KeyError as e:
+                    context.abort(grpc.StatusCode.NOT_FOUND, str(e))
+                except (OSError, RuntimeError) as e:
                     context.abort(grpc.StatusCode.INTERNAL, str(e))
         return worker_pb2.GetTensorResponse(tensor=meta, data=data)
 
@@ -746,26 +878,49 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                     context.abort(grpc.StatusCode.NOT_FOUND, f"session {session.session_id!r} not found")
                 if request.free_handles:
                     session.free_handles(list(request.free_handles))
+                input_handles: list[int] = []
+                for arg in request.args:
+                    _collect_arg_handles(arg, input_handles)
+                for named in request.kwargs:
+                    if not named.name:
+                        context.abort(grpc.StatusCode.INVALID_ARGUMENT, "kwarg name must not be empty")
+                    _collect_arg_handles(named.value, input_handles)
                 try:
-                    args = [decode_arg(arg, session) for arg in request.args]
-                    kwargs: dict[str, object] = {}
-                    for named in request.kwargs:
-                        if not named.name:
-                            raise ValueError("kwarg name must not be empty")
-                        kwargs[named.name] = decode_arg(named.value, session)
+                    with _rollback_handles(session) as created, session.pin_handles(input_handles):
+                        args: list[object] = []
+                        kwargs: dict[str, object] = {}
+                        raw_out: object = None
+                        try:
+                            try:
+                                args = [decode_arg(arg, session) for arg in request.args]
+                                for named in request.kwargs:
+                                    kwargs[named.name] = decode_arg(named.value, session)
+                            except KeyError as e:
+                                context.abort(grpc.StatusCode.NOT_FOUND, str(e))
+                            except ValueError as e:
+                                context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
+                            except RuntimeError as e:
+                                context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(e))
+                            try:
+                                with torch.no_grad():
+                                    raw_out = op_fn(*args, **kwargs)
+                                encoded = encode_result(
+                                    raw_out,
+                                    session,
+                                    enforce_budget=False,
+                                    created_handles=created,
+                                )
+                            except (TypeError, ValueError, IndexError) as e:
+                                context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"{request.op}: {e}")
+                            except (OSError, RuntimeError) as e:
+                                context.abort(grpc.StatusCode.INTERNAL, f"{request.op}: {e}")
+                        finally:
+                            raw_out = None
+                            args.clear()
+                            kwargs.clear()
                 except KeyError as e:
                     context.abort(grpc.StatusCode.NOT_FOUND, str(e))
-                except ValueError as e:
-                    context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
-                except RuntimeError as e:
-                    context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(e))
-                try:
-                    with torch.no_grad():
-                        raw_out = op_fn(*args, **kwargs)
-                    encoded = encode_result(raw_out, session)
-                except (TypeError, ValueError, IndexError) as e:
-                    context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"{request.op}: {e}")
-                except RuntimeError as e:
+                except (OSError, RuntimeError) as e:
                     context.abort(grpc.StatusCode.INTERNAL, f"{request.op}: {e}")
         return worker_pb2.RunOpResponse(result=encoded)
 
@@ -846,25 +1001,31 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                         f"function {label} expects {fn.num_inputs} inputs, "
                         f"got {len(request.input_handles)}",
                     )
-                inputs: list[torch.Tensor] = []
-                for handle in request.input_handles:
-                    tensor = session.tensors.get(int(handle))
-                    if tensor is None:
-                        context.abort(
-                            grpc.StatusCode.NOT_FOUND,
-                            f"tensor handle {handle} not found in session {request.session_id!r}",
-                        )
-                    assert tensor is not None
-                    inputs.append(tensor)
+                input_handles = [int(handle) for handle in request.input_handles]
                 try:
-                    out_tensors = execute_function(fn, inputs)
+                    with _rollback_handles(session) as created, session.pin_handles(input_handles):
+                        inputs: list[torch.Tensor] = []
+                        out_tensors: list[torch.Tensor] = []
+                        try:
+                            inputs = [session.get_tensor(handle) for handle in input_handles]
+                            out_tensors = execute_function(fn, inputs)
+                            inputs.clear()
+                            if request.free_handles:
+                                session.free_handles(list(request.free_handles))
+                            outputs = [
+                                session.store_tensor(tensor, enforce_budget=False)
+                                for tensor in out_tensors
+                            ]
+                            created.extend(int(meta.handle) for meta in outputs)
+                        finally:
+                            inputs.clear()
+                            out_tensors.clear()
+                except KeyError as e:
+                    context.abort(grpc.StatusCode.NOT_FOUND, str(e))
                 except (TypeError, ValueError, IndexError) as e:
                     context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"function {label}: {e}")
-                except RuntimeError as e:
+                except (OSError, RuntimeError) as e:
                     context.abort(grpc.StatusCode.INTERNAL, f"function {label}: {e}")
-                if request.free_handles:
-                    session.free_handles(list(request.free_handles))
-                outputs = [session.store_tensor(tensor) for tensor in out_tensors]
         return worker_pb2.CallFunctionResponse(outputs=outputs)
 
     def FreeFunctions(
@@ -886,9 +1047,14 @@ def create_server(
     device: str = "",
     keep_alive_s: int = 3600,
     server_mtls: mtls.ServerMTLS | None = None,
+    swap_config: worker_memory.SwapConfig | None = None,
 ) -> tuple[grpc.Server, TensorWorkerServicer]:
     """Creates a configured gRPC server with the TensorWorker and Health services."""
-    servicer = TensorWorkerServicer(default_device=device, keep_alive_s=keep_alive_s)
+    servicer = TensorWorkerServicer(
+        default_device=device,
+        keep_alive_s=keep_alive_s,
+        swap_config=swap_config,
+    )
     options = [
         ("grpc.max_receive_message_length", MAX_MESSAGE_BYTES),
         ("grpc.max_send_message_length", MAX_MESSAGE_BYTES),
@@ -931,8 +1097,37 @@ def main() -> None:
         default="",
         help="directory containing ca.crt, tls.crt, and tls.key for coordinator mTLS; empty serves plaintext",
     )
+    parser.add_argument(
+        "--device-budget-bytes",
+        type=int,
+        default=None,
+        help="maximum device memory in bytes across sessions before cold tensors spill to host RAM",
+    )
+    parser.add_argument(
+        "--host-budget-bytes",
+        type=int,
+        default=None,
+        help="maximum host RAM in bytes for swapped tensors before cold host tensors spill to local disk",
+    )
+    parser.add_argument(
+        "--spill-dir",
+        default="",
+        help="directory for local disk spill files; empty creates a temporary directory on first spill",
+    )
+    parser.add_argument(
+        "--idle-spill",
+        type=float,
+        default=0.0,
+        help="seconds of inactivity before spilling a session's cold tensors out of device memory",
+    )
     args = parser.parse_args()
 
+    swap_config = worker_memory.SwapConfig(
+        device_budget_bytes=args.device_budget_bytes,
+        host_budget_bytes=args.host_budget_bytes,
+        spill_dir=args.spill_dir or None,
+        idle_spill_s=args.idle_spill,
+    )
     server_mtls: mtls.ServerMTLS | None = (
         mtls.load_server_mtls(args.tls_dir) if args.tls_dir else None
     )
@@ -940,6 +1135,7 @@ def main() -> None:
         device=args.device,
         keep_alive_s=args.keep_alive,
         server_mtls=server_mtls,
+        swap_config=swap_config,
     )
     bind_addr = f"{args.host}:{args.port}"
     port = mtls.bind_port(server, bind_addr, server_mtls)
