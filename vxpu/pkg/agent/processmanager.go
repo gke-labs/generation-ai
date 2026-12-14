@@ -73,6 +73,9 @@ type ProcessConfig struct {
 	// AcceptsPackageDir indicates whether this process receives VXPU_AOTI_CACHE_DIR pointing to the agent's staged package directory.
 	AcceptsPackageDir bool
 
+	// AcceptsBlobDir indicates whether this process receives the agent's staged blob directory (--blob-dir).
+	AcceptsBlobDir bool
+
 	// AcceptsSoftwareVersion indicates whether this process takes the executor software version (--software-version).
 	AcceptsSoftwareVersion bool
 
@@ -102,9 +105,10 @@ func DefaultProcesses() map[string]ProcessConfig {
 			AcceptsSoftwareVersion: true,
 		},
 		"worker": {
-			Binary: "python3",
-			Args:   []string{"-m", "vxpu.worker_server"},
-			Serves: true,
+			Binary:         "python3",
+			Args:           []string{"-m", "vxpu.worker_server"},
+			Serves:         true,
+			AcceptsBlobDir: true,
 		},
 	}
 }
@@ -143,6 +147,9 @@ type processManager struct {
 
 	// packageDir is the local package cache directory set as VXPU_AOTI_CACHE_DIR on executor processes.
 	packageDir string
+
+	// blobDir is the local content-addressed blob directory passed via --blob-dir to worker processes.
+	blobDir string
 
 	// stageArtifact stages a store artifact reference into a local directory.
 	stageArtifact func(ctx context.Context, ref, destDir string) error
@@ -313,6 +320,9 @@ func (m *processManager) StartProcess(ctx context.Context, req *pb.StartProcessR
 	}
 	if cfg.AcceptsModelstore && m.storeURL != "" {
 		args = append(args, "--modelstore", m.storeURL)
+	}
+	if cfg.AcceptsBlobDir && m.blobDir != "" {
+		args = append(args, "--blob-dir", m.blobDir)
 	}
 	if cfg.AcceptsSoftwareVersion && m.softwareVersion != "" {
 		args = append(args, "--software-version", m.softwareVersion)

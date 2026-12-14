@@ -646,6 +646,11 @@ func (s *Server) procMgr() *processManager {
 		} else {
 			s.procs.packageDir = pkgDir
 		}
+		if bDir, err := s.blobDir(); err != nil {
+			klog.V(2).Info("agent has no blob directory configured for worker processes", "error", err)
+		} else {
+			s.procs.blobDir = bDir
+		}
 		s.procs.softwareVersion = s.SoftwareVersion
 		s.procs.tlsDir = s.TLSDir
 		if s.Store != nil {
