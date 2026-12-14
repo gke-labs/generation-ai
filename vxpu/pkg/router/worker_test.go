@@ -16,10 +16,15 @@ package router
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"math"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -43,6 +48,7 @@ import (
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/mtls"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/pki"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/weightstore"
 )
 
 type fakeTensor struct {
@@ -1646,4 +1652,323 @@ assert reload_match, f"reloaded greedy tokens {rel_gen.tolist()} != local {ref['
 		t.Fatalf("remote TorchAO quantization script failed: %v\n%s", err, string(remOut))
 	}
 	t.Logf("%s", strings.TrimSpace(string(remOut)))
+}
+
+func makeTestSafetensors(t *testing.T, name string, shape []int64, vals []float32) ([]byte, string) {
+	t.Helper()
+	raw := encodeFloat32Slice(vals)
+	header, err := json.Marshal(map[string]any{
+		name: map[string]any{
+			"dtype":        "F32",
+			"shape":        shape,
+			"data_offsets": []int{0, len(raw)},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := make([]byte, 8+len(header)+len(raw))
+	binary.LittleEndian.PutUint64(payload[:8], uint64(len(header)))
+	copy(payload[8:8+len(header)], header)
+	copy(payload[8+len(header):], raw)
+	sum := sha256.Sum256(payload)
+	return payload, hex.EncodeToString(sum[:])
+}
+
+func TestTensorWorker_LoadModelWeights_EndToEnd(t *testing.T) {
+	root := findRouterTestGitRoot()
+	pyBin := findRouterTestPythonBin(root)
+	checkCmd := exec.Command(pyBin, "-c", "import vxpu.worker_server")
+	if root != "" {
+		checkCmd.Env = append(os.Environ(), "PYTHONPATH="+filepath.Join(root, "vxpu/python"))
+	}
+	if out, err := checkCmd.CombinedOutput(); err != nil {
+		t.Skipf("python vxpu.worker_server unavailable: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+
+	ctx := t.Context()
+
+	shard1Bytes, shard1SHA := makeTestSafetensors(t, "layer0.weight", []int64{2, 3}, []float32{1, 2, -1, 0.5, -1.5, 3})
+	shard2Bytes, shard2SHA := makeTestSafetensors(t, "layer0.bias", []int64{2}, []float32{0.25, -0.5})
+
+	indexBytes, err := json.Marshal(map[string]any{
+		"weight_map": map[string]string{
+			"layer0.weight": "model-00001-of-00002.safetensors",
+			"layer0.bias":   "model-00002-of-00002.safetensors",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	indexSum := sha256.Sum256(indexBytes)
+	indexSHA := hex.EncodeToString(indexSum[:])
+
+	compiledManifestBytes, err := json.Marshal(map[string]any{
+		"files": map[string]any{
+			shard1SHA: map[string]any{"name": "model-00001-of-00002.safetensors"},
+			shard2SHA: map[string]any{"name": "model-00002-of-00002.safetensors"},
+		},
+		"tensors": map[string]any{
+			"layer0.weight": map[string]any{"file_sha256": shard1SHA},
+			"layer0.bias":   map[string]any{"file_sha256": shard2SHA},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	compiledManifestSum := sha256.Sum256(compiledManifestBytes)
+	compiledManifestSHA := hex.EncodeToString(compiledManifestSum[:])
+
+	blobs := map[string][]byte{
+		shard1SHA:           shard1Bytes,
+		shard2SHA:           shard2Bytes,
+		indexSHA:            indexBytes,
+		compiledManifestSHA: compiledManifestBytes,
+	}
+	manifests := map[string]weightstore.Manifest{
+		"testorg/tiny:main": {
+			SchemaVersion: 2,
+			Layers: []weightstore.Layer{
+				{Digest: "sha256:" + shard1SHA, Size: int64(len(shard1Bytes)), Annotations: map[string]string{"org.opencontainers.image.title": "model-00001-of-00002.safetensors"}},
+				{Digest: "sha256:" + shard2SHA, Size: int64(len(shard2Bytes)), Annotations: map[string]string{"org.opencontainers.image.title": "model-00002-of-00002.safetensors"}},
+				{Digest: "sha256:" + indexSHA, Size: int64(len(indexBytes)), Annotations: map[string]string{"org.opencontainers.image.title": "model.safetensors.index.json"}},
+			},
+		},
+		"vxpu-artifacts/testorg/tiny:v1": {
+			SchemaVersion: 2,
+			Layers: []weightstore.Layer{
+				{Digest: "sha256:" + compiledManifestSHA, Size: int64(len(compiledManifestBytes)), Annotations: map[string]string{"org.opencontainers.image.title": "manifest.json"}},
+			},
+		},
+	}
+
+	var mu sync.Mutex
+	blobDownloads := make(map[string]int)
+	storeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if sha, ok := strings.CutPrefix(r.URL.Path, "/blobs/"); ok {
+			data, exists := blobs[sha]
+			if !exists {
+				http.NotFound(w, r)
+				return
+			}
+			mu.Lock()
+			blobDownloads[sha]++
+			mu.Unlock()
+			_, _ = w.Write(data)
+			return
+		}
+		if rest, ok := strings.CutPrefix(r.URL.Path, "/v2/"); ok {
+			if repo, tag, ok := strings.Cut(rest, "/manifests/"); ok {
+				m, exists := manifests[repo+":"+tag]
+				if !exists {
+					http.NotFound(w, r)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(m)
+				return
+			}
+			if _, digest, ok := strings.Cut(rest, "/blobs/"); ok {
+				sha, _ := strings.CutPrefix(digest, "sha256:")
+				data, exists := blobs[sha]
+				if !exists {
+					http.NotFound(w, r)
+					return
+				}
+				_, _ = w.Write(data)
+				return
+			}
+		}
+		http.NotFound(w, r)
+	}))
+	defer storeSrv.Close()
+
+	storeClient := weightstore.New(storeSrv.URL)
+
+	procs := agent.DefaultProcesses()
+	cfg := procs["worker"]
+	cfg.Binary = pyBin
+	if root != "" {
+		cfg.Env = append(cfg.Env, "PYTHONPATH="+filepath.Join(root, "vxpu/python"))
+	}
+	procs["worker"] = cfg
+
+	agentSrv := agent.NewServer("", t.TempDir(), storeClient)
+	agentSrv.Host = "127.0.0.1"
+	agentSrv.Processes = procs
+
+	agentLis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentGRPC := grpc.NewServer()
+	pb.RegisterAgentServer(agentGRPC, agentSrv)
+	go func() { _ = agentGRPC.Serve(agentLis) }()
+	t.Cleanup(func() {
+		stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_, _ = agentSrv.StopProcess(stopCtx, &pb.StopProcessRequest{Id: "worker"})
+		agentGRPC.Stop()
+		_ = agentLis.Close()
+	})
+
+	routerSrv := NewServer(nil, "", "", "")
+	routerSrv.UseLocalAgent(agentLis.Addr().String())
+	routerSrv.UseWeightStore(storeClient)
+	client := startRouterGRPC(t, routerSrv)
+
+	sess, err := client.CreateSession(ctx, &pb.CreateSessionRequest{Device: "cpu"})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	sid := sess.GetSessionId()
+
+	// 1. Selective load via modelstore index stages only shard 2.
+	selResp, err := client.LoadModelWeights(ctx, &pb.LoadModelWeightsRequest{
+		SessionId: sid,
+		Artifact:  "TestOrg/Tiny",
+		Names:     []string{"layer0.bias"},
+	})
+	if err != nil {
+		t.Fatalf("LoadModelWeights(selective): %v", err)
+	}
+	if len(selResp.GetWeights()) != 1 || selResp.GetWeights()[0].GetName() != "layer0.bias" {
+		t.Fatalf("selective weights = %v, want [layer0.bias]", selResp.GetWeights())
+	}
+	if !selResp.GetWeights()[0].GetTensor().GetReadOnly() {
+		t.Fatalf("loaded weight read_only = false, want true")
+	}
+	mu.Lock()
+	s1Count, s2Count := blobDownloads[shard1SHA], blobDownloads[shard2SHA]
+	mu.Unlock()
+	if s1Count != 0 || s2Count != 1 {
+		t.Fatalf("blobDownloads after selective load = {shard1:%d, shard2:%d}, want {0, 1}", s1Count, s2Count)
+	}
+
+	// 2. Compiled artifact manifest path loads both shards; shard 2 stays cached on agent.
+	fullResp, err := client.LoadModelWeights(ctx, &pb.LoadModelWeightsRequest{
+		SessionId: sid,
+		Artifact:  "vxpu-artifacts/testorg/tiny:v1",
+	})
+	if err != nil {
+		t.Fatalf("LoadModelWeights(compiled): %v", err)
+	}
+	byName := make(map[string]*pb.TensorMeta, len(fullResp.GetWeights()))
+	for _, w := range fullResp.GetWeights() {
+		byName[w.GetName()] = w.GetTensor()
+	}
+	if len(byName) != 2 || byName["layer0.weight"] == nil || byName["layer0.bias"] == nil {
+		t.Fatalf("loaded weights = %v, want layer0.weight and layer0.bias", byName)
+	}
+	mu.Lock()
+	s1Count, s2Count = blobDownloads[shard1SHA], blobDownloads[shard2SHA]
+	mu.Unlock()
+	if s1Count != 1 || s2Count != 1 {
+		t.Fatalf("blobDownloads after full load = {shard1:%d, shard2:%d}, want {1, 1}", s1Count, s2Count)
+	}
+
+	// 3. Execute an op-graph function against loaded weight handles and verify output.
+	putX, err := client.PutTensor(ctx, &pb.PutTensorRequest{
+		SessionId: sid, Shape: []int64{1, 3}, Dtype: "float32", Data: encodeFloat32Slice([]float32{1, -2, 0.5}),
+	})
+	if err != nil {
+		t.Fatalf("PutTensor(X): %v", err)
+	}
+	fnResp, err := client.DefineFunction(ctx, &pb.DefineFunctionRequest{
+		SessionId: sid,
+		Name:      "linear",
+		NumInputs: 3,
+		Ops: []*pb.FunctionOp{
+			{Op: "aten.t.default", Args: []*pb.OpArg{{Kind: &pb.OpArg_ValueSlot{ValueSlot: 1}}}},
+			{Op: "aten.mm.default", Args: []*pb.OpArg{{Kind: &pb.OpArg_ValueSlot{ValueSlot: 0}}, {Kind: &pb.OpArg_ValueSlot{ValueSlot: 3}}}},
+			{Op: "aten.add.Tensor", Args: []*pb.OpArg{{Kind: &pb.OpArg_ValueSlot{ValueSlot: 4}}, {Kind: &pb.OpArg_ValueSlot{ValueSlot: 2}}}},
+		},
+		OutputSlots: []uint32{5},
+	})
+	if err != nil {
+		t.Fatalf("DefineFunction: %v", err)
+	}
+	callResp, err := client.CallFunction(ctx, &pb.CallFunctionRequest{
+		SessionId: sid,
+		Handle:    fnResp.GetHandle(),
+		InputHandles: []uint64{
+			putX.GetTensor().GetHandle(),
+			byName["layer0.weight"].GetHandle(),
+			byName["layer0.bias"].GetHandle(),
+		},
+	})
+	if err != nil {
+		t.Fatalf("CallFunction: %v", err)
+	}
+	got, err := client.GetTensor(ctx, &pb.GetTensorRequest{
+		SessionId: sid,
+		Handle:    callResp.GetOutputs()[0].GetHandle(),
+	})
+	if err != nil {
+		t.Fatalf("GetTensor: %v", err)
+	}
+	vals := decodeFloat32Slice(got.GetData())
+	// [1,-2,0.5] @ [[1,0.5],[2,-1.5],[-1,3]] + [0.25,-0.5] = [-3.5, 5.0] + [0.25, -0.5] = [-3.25, 4.5]
+	want := []float32{-3.25, 4.5}
+	for i := range want {
+		if math.Abs(float64(vals[i]-want[i])) > 1e-5 {
+			t.Fatalf("output[%d] = %v, want %v (full=%v)", i, vals[i], want[i], vals)
+		}
+	}
+
+	// 4. In-place mutation of a loaded read-only weight fails with FailedPrecondition.
+	if _, err := client.RunOp(ctx, &pb.RunOpRequest{
+		SessionId: sid,
+		Op:        "aten.zero_.default",
+		Args:      []*pb.OpArg{{Kind: &pb.OpArg_TensorHandle{TensorHandle: byName["layer0.weight"].GetHandle()}}},
+	}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("RunOp(zero_ on weight) code = %v, want FailedPrecondition", status.Code(err))
+	}
+
+	// 5. Validation and lookup errors leave the session intact.
+	for _, tc := range []struct {
+		name string
+		req  *pb.LoadModelWeightsRequest
+		want codes.Code
+	}{
+		{"unknown session", &pb.LoadModelWeightsRequest{SessionId: "missing", Artifact: "testorg/tiny"}, codes.NotFound},
+		{"missing artifact", &pb.LoadModelWeightsRequest{SessionId: sid, Artifact: "testorg/missing"}, codes.NotFound},
+		{"missing tensor name", &pb.LoadModelWeightsRequest{SessionId: sid, Artifact: "testorg/tiny", Names: []string{"nope"}}, codes.NotFound},
+		{"client shards rejected", &pb.LoadModelWeightsRequest{SessionId: sid, Artifact: "testorg/tiny", Shards: []*pb.WeightShard{{Sha256: shard1SHA}}}, codes.InvalidArgument},
+		{"conflicting tag and revision", &pb.LoadModelWeightsRequest{SessionId: sid, Artifact: "testorg/tiny:main", Revision: "other"}, codes.InvalidArgument},
+	} {
+		if _, err := client.LoadModelWeights(ctx, tc.req); status.Code(err) != tc.want {
+			t.Errorf("%s: code = %v, want %v (err=%v)", tc.name, status.Code(err), tc.want, err)
+		}
+	}
+
+	// 6. FreeTensors and CloseSession release all loaded handles cleanly.
+	freeResp, err := client.FreeTensors(ctx, &pb.FreeTensorsRequest{
+		SessionId: sid,
+		Handles:   []uint64{selResp.GetWeights()[0].GetTensor().GetHandle()},
+	})
+	if err != nil || freeResp.GetFreedCount() != 1 {
+		t.Fatalf("FreeTensors = (%v, %v), want freed_count=1", freeResp, err)
+	}
+	closeResp, err := client.CloseSession(ctx, &pb.CloseSessionRequest{SessionId: sid})
+	if err != nil {
+		t.Fatalf("CloseSession: %v", err)
+	}
+	if closeResp.GetFreedTensors() != 4 || closeResp.GetFreedFunctions() != 1 {
+		t.Fatalf("CloseSession = (tensors=%d, functions=%d), want (4, 1)", closeResp.GetFreedTensors(), closeResp.GetFreedFunctions())
+	}
+
+	// 7. Router without modelstore fails with FailedPrecondition.
+	noStoreRouter := NewServer(nil, "", "", "")
+	noStoreRouter.UseLocalAgent(agentLis.Addr().String())
+	noStoreClient := startRouterGRPC(t, noStoreRouter)
+	sess2, err := noStoreClient.CreateSession(ctx, &pb.CreateSessionRequest{Device: "cpu"})
+	if err != nil {
+		t.Fatalf("CreateSession(noStore): %v", err)
+	}
+	if _, err := noStoreClient.LoadModelWeights(ctx, &pb.LoadModelWeightsRequest{
+		SessionId: sess2.GetSessionId(),
+		Artifact:  "testorg/tiny",
+	}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("LoadModelWeights without modelstore code = %v, want FailedPrecondition", status.Code(err))
+	}
 }

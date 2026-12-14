@@ -999,6 +999,26 @@ when a worker restarts on a new endpoint, or when `PutTensor`, `FreeTensors`,
 `Sync`, `DefineFunction`, or `FreeFunctions` reports `NotFound`, the router
 drops the stale session mapping and deletes its `WorkerSession` object.
 
+**Loading `modelstore` weights directly into `TensorWorker` (#1141).** To avoid
+streaming multi-gigabyte checkpoints from clients through `PutTensor`,
+`TensorWorker.LoadModelWeights` loads checkpoint weights directly from
+`modelstore` onto the worker's device and returns read-only session tensor
+handles (`TensorMeta.read_only = true`). When a client calls `LoadModelWeights`
+with a `modelstore` repository or artifact reference and an optional list of
+tensor names, `vxpu-router` reads the OCI manifest from `modelstore` (supporting
+both `.safetensors` repositories with optional `model.safetensors.index.json`
+and compiled `vxpu-artifacts` with `manifest.json`) and selects only the
+required `.safetensors` shard digests. The router then calls `StageBlobs` on
+the session's `vxpu-agent` so the agent downloads and verifies the shards into
+its local content-addressed blob directory, and forwards the resolved shard
+digests to `worker_server.py`. `vxpu-agent` passes `--blob-dir` when starting
+the `worker` process. `worker_server.py` reads the staged `.safetensors` files
+straight onto the session's device, shares immutable weight tensors across
+sessions on the same device through a weak cache, rejects in-place mutations of
+read-only handles (and views derived from them) in both `RunOp` and
+`CallFunction` with `FAILED_PRECONDITION`, and releases device memory when
+`FreeTensors` or `CloseSession` drops the last handle.
+
 In CPU-only notebooks, `vxpu.remote.enable(...)` (`vxpu/python/vxpu/remote.py`,
 re-exported from `vxpu`) opens a `TensorWorker` session on `vxpu-router` (via
 an explicit address, `VXPU_SERVER`, `VXPU_ROUTER`, or `kubectl port-forward`)

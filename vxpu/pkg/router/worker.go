@@ -16,7 +16,10 @@ package router
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -28,6 +31,7 @@ import (
 	"k8s.io/klog/v2"
 
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/weightstore"
 )
 
 const (
@@ -521,4 +525,269 @@ func (s *Server) FreeFunctions(ctx context.Context, req *pb.FreeFunctionsRequest
 	}
 	sess.touch(s.workerSessionNowTime())
 	return resp, nil
+}
+
+// LoadModelWeights resolves a modelstore repository or artifact into its
+// safetensors weight blobs, stages the needed blobs on the session's agent via
+// StageBlobs, and asks the backend worker to load them into read-only session
+// handles.
+func (s *Server) LoadModelWeights(ctx context.Context, req *pb.LoadModelWeightsRequest) (*pb.LoadModelWeightsResponse, error) {
+	client, sess, err := s.workerClientForSession(ctx, req.GetSessionId())
+	if err != nil {
+		return nil, err
+	}
+	if len(req.GetShards()) > 0 {
+		return nil, status.Error(codes.InvalidArgument, "shards must not be set when calling vxpu-router")
+	}
+	for _, name := range req.GetNames() {
+		if name == "" {
+			return nil, status.Error(codes.InvalidArgument, "weight tensor name must not be empty")
+		}
+	}
+	repo, tag, err := parseWeightArtifactRef(req.GetArtifact(), req.GetRevision())
+	if err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "%v", err)
+	}
+	if s.weightStore == nil {
+		return nil, status.Error(codes.FailedPrecondition, "loading model weights requires modelstore (start router with --modelstore)")
+	}
+
+	shards, err := resolveModelWeightShards(ctx, s.weightStore, repo, tag, req.GetNames())
+	if err != nil {
+		return nil, err
+	}
+	shas := make([]string, 0, len(shards))
+	seen := make(map[string]struct{}, len(shards))
+	for _, shard := range shards {
+		if _, dup := seen[shard.GetSha256()]; !dup {
+			seen[shard.GetSha256()] = struct{}{}
+			shas = append(shas, shard.GetSha256())
+		}
+	}
+
+	aConn, err := s.agentConn(sess.agentHost)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "connecting to agent %s: %v", sess.agentHost, err)
+	}
+	if _, err := pb.NewAgentClient(aConn).StageBlobs(ctx, &pb.StageBlobsRequest{Names: shas}); err != nil {
+		return nil, err
+	}
+
+	workerReq := &pb.LoadModelWeightsRequest{
+		SessionId: req.GetSessionId(),
+		Artifact:  repo + ":" + tag,
+		Names:     req.GetNames(),
+		Shards:    shards,
+	}
+	resp, err := client.LoadModelWeights(ctx, workerReq)
+	if err != nil {
+		return nil, err
+	}
+	sess.touch(s.workerSessionNowTime())
+	return resp, nil
+}
+
+func parseWeightArtifactRef(artifact, revision string) (repo, tag string, err error) {
+	if artifact == "" {
+		return "", "", fmt.Errorf("artifact is required")
+	}
+	if strings.Contains(artifact, ":") {
+		rawRepo, inlineTag, err := weightstore.ParseArtifactRef(artifact)
+		if err != nil {
+			return "", "", err
+		}
+		if revision != "" && revision != inlineTag {
+			return "", "", fmt.Errorf("artifact %q already includes tag %q; do not also set revision %q", artifact, inlineTag, revision)
+		}
+		return weightstore.RepositoryName(rawRepo), inlineTag, nil
+	}
+	if strings.ContainsAny(artifact, " \t\n\r") {
+		return "", "", fmt.Errorf("invalid artifact %q: whitespace is not allowed", artifact)
+	}
+	tag = revision
+	if tag == "" {
+		tag = "main"
+	}
+	if strings.ContainsAny(tag, ": \t\n\r") {
+		return "", "", fmt.Errorf("invalid revision %q", tag)
+	}
+	return weightstore.RepositoryName(artifact), tag, nil
+}
+
+func parseBlobSHA256(digest string) (string, error) {
+	sha, ok := strings.CutPrefix(digest, "sha256:")
+	if !ok || !isLowerHexSHA256(sha) {
+		return "", fmt.Errorf("unsupported blob digest %q", digest)
+	}
+	return sha, nil
+}
+
+func isLowerHexSHA256(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func resolveModelWeightShards(ctx context.Context, store *weightstore.Client, repo, tag string, names []string) ([]*pb.WeightShard, error) {
+	manifest, err := store.GetManifest(ctx, repo, tag)
+	if err != nil {
+		if errors.Is(err, weightstore.ErrNotFound) {
+			return nil, status.Errorf(codes.NotFound, "artifact %s:%s not found in modelstore", repo, tag)
+		}
+		return nil, status.Errorf(codes.Unavailable, "reading manifest for %s:%s: %v", repo, tag, err)
+	}
+
+	safetensorsByTitle := make(map[string]string)
+	var indexDigest, compiledManifestDigest string
+	for _, layer := range manifest.Layers {
+		title := layer.Annotations["org.opencontainers.image.title"]
+		switch {
+		case title == "model.safetensors.index.json":
+			indexDigest = layer.Digest
+		case title == "manifest.json":
+			compiledManifestDigest = layer.Digest
+		case strings.HasSuffix(title, ".safetensors"):
+			sha, err := parseBlobSHA256(layer.Digest)
+			if err != nil {
+				return nil, status.Errorf(codes.FailedPrecondition, "artifact %s:%s layer %q: %v", repo, tag, title, err)
+			}
+			safetensorsByTitle[title] = sha
+		}
+	}
+
+	if len(safetensorsByTitle) > 0 {
+		return resolveSafetensorsLayerShards(ctx, store, repo, tag, safetensorsByTitle, indexDigest, names)
+	}
+	if compiledManifestDigest != "" {
+		return resolveCompiledManifestShards(ctx, store, repo, tag, compiledManifestDigest, names)
+	}
+	return nil, status.Errorf(codes.FailedPrecondition, "artifact %s:%s contains no safetensors weight shards", repo, tag)
+}
+
+func resolveSafetensorsLayerShards(
+	ctx context.Context,
+	store *weightstore.Client,
+	repo, tag string,
+	safetensorsByTitle map[string]string,
+	indexDigest string,
+	names []string,
+) ([]*pb.WeightShard, error) {
+	var filenames []string
+	if indexDigest != "" {
+		raw, err := store.FetchBlob(ctx, repo, indexDigest)
+		if err != nil {
+			return nil, status.Errorf(codes.Unavailable, "reading model.safetensors.index.json for %s:%s: %v", repo, tag, err)
+		}
+		var index struct {
+			WeightMap map[string]string `json:"weight_map"`
+		}
+		if err := json.Unmarshal(raw, &index); err != nil {
+			return nil, status.Errorf(codes.FailedPrecondition, "parsing model.safetensors.index.json for %s:%s: %v", repo, tag, err)
+		}
+		selected := make(map[string]struct{})
+		if len(names) > 0 {
+			for _, name := range names {
+				fn, ok := index.WeightMap[name]
+				if !ok {
+					return nil, status.Errorf(codes.NotFound, "weight tensor %q not found in %s:%s", name, repo, tag)
+				}
+				selected[fn] = struct{}{}
+			}
+		} else {
+			for _, fn := range index.WeightMap {
+				selected[fn] = struct{}{}
+			}
+		}
+		for fn := range selected {
+			if _, ok := safetensorsByTitle[fn]; !ok {
+				return nil, status.Errorf(codes.FailedPrecondition, "shard %q referenced by index is missing from %s:%s", fn, repo, tag)
+			}
+			filenames = append(filenames, fn)
+		}
+	} else {
+		for fn := range safetensorsByTitle {
+			filenames = append(filenames, fn)
+		}
+	}
+	sort.Strings(filenames)
+	if len(filenames) == 0 {
+		return nil, status.Errorf(codes.FailedPrecondition, "artifact %s:%s contains no safetensors weight shards", repo, tag)
+	}
+	shards := make([]*pb.WeightShard, 0, len(filenames))
+	for _, fn := range filenames {
+		shards = append(shards, &pb.WeightShard{Sha256: safetensorsByTitle[fn], Filename: fn})
+	}
+	return shards, nil
+}
+
+func resolveCompiledManifestShards(
+	ctx context.Context,
+	store *weightstore.Client,
+	repo, tag, manifestDigest string,
+	names []string,
+) ([]*pb.WeightShard, error) {
+	raw, err := store.FetchBlob(ctx, repo, manifestDigest)
+	if err != nil {
+		return nil, status.Errorf(codes.Unavailable, "reading manifest.json for %s:%s: %v", repo, tag, err)
+	}
+	var cm struct {
+		Files map[string]struct {
+			Name string `json:"name"`
+		} `json:"files"`
+		Tensors map[string]struct {
+			FileSHA256 string `json:"file_sha256"`
+		} `json:"tensors"`
+	}
+	if err := json.Unmarshal(raw, &cm); err != nil {
+		return nil, status.Errorf(codes.FailedPrecondition, "parsing manifest.json for %s:%s: %v", repo, tag, err)
+	}
+
+	selected := make(map[string]string)
+	if len(names) > 0 {
+		for _, name := range names {
+			t, ok := cm.Tensors[name]
+			if !ok {
+				return nil, status.Errorf(codes.NotFound, "weight tensor %q not found in %s:%s", name, repo, tag)
+			}
+			if !isLowerHexSHA256(t.FileSHA256) {
+				return nil, status.Errorf(codes.FailedPrecondition, "invalid shard sha256 %q for tensor %q in %s:%s", t.FileSHA256, name, repo, tag)
+			}
+			selected[t.FileSHA256] = cm.Files[t.FileSHA256].Name
+		}
+	} else if len(cm.Tensors) > 0 {
+		for name, t := range cm.Tensors {
+			if !isLowerHexSHA256(t.FileSHA256) {
+				return nil, status.Errorf(codes.FailedPrecondition, "invalid shard sha256 %q for tensor %q in %s:%s", t.FileSHA256, name, repo, tag)
+			}
+			selected[t.FileSHA256] = cm.Files[t.FileSHA256].Name
+		}
+	} else {
+		for sha, f := range cm.Files {
+			if strings.HasSuffix(f.Name, ".safetensors") && isLowerHexSHA256(sha) {
+				selected[sha] = f.Name
+			}
+		}
+	}
+
+	shards := make([]*pb.WeightShard, 0, len(selected))
+	for sha, fn := range selected {
+		shards = append(shards, &pb.WeightShard{Sha256: sha, Filename: fn})
+	}
+	sort.Slice(shards, func(i, j int) bool {
+		if shards[i].GetFilename() != shards[j].GetFilename() {
+			return shards[i].GetFilename() < shards[j].GetFilename()
+		}
+		return shards[i].GetSha256() < shards[j].GetSha256()
+	})
+	if len(shards) == 0 {
+		return nil, status.Errorf(codes.FailedPrecondition, "artifact %s:%s contains no safetensors weight shards", repo, tag)
+	}
+	return shards, nil
 }
