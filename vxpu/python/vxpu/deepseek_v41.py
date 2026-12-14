@@ -506,9 +506,10 @@ class DeepSeekDrafterAdapter:
         *,
         cas_dir: str | None = None,
         draft_program: plan_pb2.Program | None = None,
+        kv_page_pool: plan_pb2.KVPagePoolPlan | None = None,
     ) -> None:
         """Returns None because DeepSeek-V4.1 uses its embedded draft.pt2 program."""
-        del spec, device, cas_dir, draft_program
+        del spec, device, cas_dir, draft_program, kv_page_pool
         return None
 
     def draft_tokens(

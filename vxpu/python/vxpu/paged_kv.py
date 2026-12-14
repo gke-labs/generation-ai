@@ -16,9 +16,11 @@
 """Physical GPU KV page pool and per-session block-table management."""
 
 from collections.abc import Mapping, Sequence
-from typing import Any, TypedDict
+from typing import Any, TypedDict, cast
 
 import torch
+
+from . import plan_pb2
 
 DEFAULT_PAGE_SIZE: int = 16
 MIN_POOL_PAGES: int = 2
@@ -68,8 +70,29 @@ def parse_paged_kv_spec(raw: Mapping[str, Any]) -> PagedKVSpec:
     )
 
 
-def resolve_pool_pages(spec: PagedKVSpec, requested: int | None) -> int:
-    """Resolves the physical page count from an explicit override or a simple fallback default."""
+def resolve_pool_pages(
+    spec: PagedKVSpec,
+    requested: int | None,
+    plan_pool: plan_pb2.KVPagePoolPlan | None = None,
+) -> int:
+    """Resolves the physical KV page count from PlanFile, an explicit override, or a fallback."""
+    if plan_pool is not None:
+        if plan_pool.num_pages < MIN_POOL_PAGES:
+            raise ValueError(
+                f"PlanFile kv_page_pool.num_pages must be at least {MIN_POOL_PAGES}, "
+                f"got {plan_pool.num_pages}"
+            )
+        if plan_pool.page_size > 0 and plan_pool.page_size != spec["page_size"]:
+            raise ValueError(
+                f"PlanFile kv_page_pool.page_size ({plan_pool.page_size}) does not match "
+                f"artifact paged_kv.page_size ({spec['page_size']})"
+            )
+        if requested is not None and requested != plan_pool.num_pages:
+            raise ValueError(
+                f"PlanFile kv_page_pool.num_pages ({plan_pool.num_pages}) conflicts with "
+                f"VXPU_KV_POOL_PAGES ({requested})"
+            )
+        return int(plan_pool.num_pages)
     if requested is not None:
         if requested < MIN_POOL_PAGES:
             raise ValueError(
@@ -77,6 +100,27 @@ def resolve_pool_pages(spec: PagedKVSpec, requested: int | None) -> int:
             )
         return requested
     return max(MIN_POOL_PAGES, min(spec["max_blocks"], DEFAULT_FALLBACK_MAX_PAGES))
+
+
+def resolve_plan_kv_pool(
+    plan_file: plan_pb2.PlanFile | None,
+    binding: Mapping[str, Any],
+    requested: int | None,
+) -> tuple[PagedKVSpec | None, int | None]:
+    """Validates PlanFile.kv_page_pool against binding.json and returns (spec, num_pages)."""
+    paged_raw = binding.get("paged_kv")
+    plan_pool: plan_pb2.KVPagePoolPlan | None = None
+    if plan_file is not None and plan_file.HasField("kv_page_pool"):
+        plan_pool = plan_file.kv_page_pool
+    if not isinstance(paged_raw, Mapping):
+        if plan_pool is not None:
+            raise ValueError(
+                "PlanFile specifies kv_page_pool, but the artifact does not use paged KV cache"
+            )
+        return None, None
+    spec = parse_paged_kv_spec(cast(Mapping[str, Any], paged_raw))
+    num_pages = resolve_pool_pages(spec, requested, plan_pool=plan_pool)
+    return spec, num_pages
 
 
 class KVPagePool:

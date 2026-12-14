@@ -135,6 +135,7 @@ class DrafterAdapter(Protocol):
         *,
         cas_dir: str | None = None,
         draft_program: plan_pb2.Program | None = None,
+        kv_page_pool: plan_pb2.KVPagePoolPlan | None = None,
     ) -> DraftRuntime | None: ...
 
     def draft_tokens(
@@ -328,6 +329,7 @@ class SeparateModelDrafter:
         *,
         cas_dir: str | None = None,
         program: plan_pb2.Program | None = None,
+        kv_page_pool: plan_pb2.KVPagePoolPlan | None = None,
     ) -> None:
         from . import engine as engine_mod
 
@@ -339,6 +341,17 @@ class SeparateModelDrafter:
             if program is not None
             else None
         )
+        if kv_page_pool is not None:
+            draft_binding_path = os.path.join(artifact_dir, "binding.json")
+            with open(draft_binding_path) as f:
+                draft_binding_obj: object = json.load(f)
+            if isinstance(draft_binding_obj, Mapping) and isinstance(
+                cast(Mapping[str, object], draft_binding_obj).get("paged_kv"),
+                Mapping,
+            ):
+                if draft_plan is None:
+                    draft_plan = plan_pb2.PlanFile()
+                draft_plan.kv_page_pool.CopyFrom(kv_page_pool)
         draft_segments = len(program.segments) if program is not None else 0
         draft_captured = (
             sum(

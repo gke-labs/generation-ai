@@ -1040,6 +1040,7 @@ class Qwen3MoeDrafterAdapter:
         *,
         cas_dir: str | None = None,
         draft_program: plan_pb2.Program | None = None,
+        kv_page_pool: plan_pb2.KVPagePoolPlan | None = None,
     ) -> DraftRuntime | None:
         """Loads the separate draft-model runtime for spec.draft_artifact."""
         return SeparateModelDrafter(
@@ -1047,6 +1048,7 @@ class Qwen3MoeDrafterAdapter:
             device=device,
             cas_dir=cas_dir,
             program=draft_program,
+            kv_page_pool=kv_page_pool,
         )
 
     def draft_tokens(
