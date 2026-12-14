@@ -37,7 +37,7 @@ from concurrent import futures
 import grpc
 import torch
 
-from . import mtls, physplan, plan_pb2, segments, speculation, vxpu_pb2, vxpu_pb2_grpc
+from . import mtls, physplan, plan_pb2, segments, speculation, vxpu_pb2, vxpu_pb2_grpc, xla_runtime
 from .engine import Engine, SamplingParams
 from .paged_kv import KVPoolExhaustedError
 from .plan import ConfigError, Plan, probe_hardware
@@ -629,13 +629,22 @@ class ExecutorServicer(vxpu_pb2_grpc.ExecutorServicer):
             context.abort(grpc.StatusCode.INTERNAL, str(e))
 
 
+def _default_device() -> str:
+    if torch.cuda.is_available():
+        return "cuda"
+    xla_dev = xla_runtime.try_default_xla_device()
+    if xla_dev is not None:
+        return str(xla_dev)
+    return "cpu"
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", default="[::]", help="host address to bind")
     parser.add_argument("--port", type=int, default=50051)
     parser.add_argument(
         "--device",
-        default="cuda" if torch.cuda.is_available() else "cpu")
+        default=_default_device())
     parser.add_argument("--keep-alive", type=int, default=3600,
                         help="seconds to keep an idle model loaded")
     parser.add_argument(

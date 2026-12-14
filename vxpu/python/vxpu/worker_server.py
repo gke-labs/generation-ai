@@ -31,19 +31,18 @@ import contextlib
 import ctypes
 from dataclasses import dataclass, field
 import gc
-import importlib
 import math
 import re
 import threading
 import time
-from typing import Protocol, TypeGuard, TypeVar, cast
+from typing import Protocol, TypeGuard, TypeVar
 import uuid
 
 import grpc
 from grpc_health.v1 import health, health_pb2, health_pb2_grpc
 import torch
 
-from . import mtls, worker_pb2, worker_pb2_grpc
+from . import mtls, worker_pb2, worker_pb2_grpc, xla_runtime
 
 MAX_MESSAGE_BYTES: int = 1024 * 1024 * 1024
 
@@ -78,69 +77,23 @@ def resolve_dtype(name: str) -> torch.dtype:
     return _lookup(_DTYPES, "dtype", name)
 
 
-class _TorchXLA(Protocol):
-    def device(self, index: int | None = None) -> torch.device: ...
-    def sync(self, wait: bool = False) -> None: ...
-
-
-def _import_torch_xla() -> _TorchXLA:
-    """Lazily imports torch_xla, raising RuntimeError when unavailable."""
-    try:
-        return cast(_TorchXLA, importlib.import_module("torch_xla"))
-    except ImportError as e:
-        raise RuntimeError(
-            "XLA/TPU device requested but torch_xla is not installed"
-        ) from e
-
-
-def _parse_xla_index(device_str: str) -> int | None:
-    if ":" not in device_str:
-        return None
-    _, idx_str = device_str.split(":", 1)
-    try:
-        idx = int(idx_str)
-    except ValueError as e:
-        raise ValueError(f"invalid device {device_str!r}: invalid index {idx_str!r}") from e
-    if idx < 0:
-        raise ValueError(f"invalid device {device_str!r}: device index must be non-negative")
-    return idx
-
-
-def _resolve_xla_device(index: int | None) -> torch.device:
-    xla = _import_torch_xla()
-    try:
-        return xla.device() if index is None else xla.device(index)
-    except (IndexError, ValueError) as e:
-        raise ValueError(f"XLA device index {index} out of range: {e}") from e
-    except (RuntimeError, OSError) as e:
-        raise RuntimeError(f"XLA/TPU device unavailable: {e}") from e
-
-
-def _try_default_xla_device() -> torch.device | None:
-    """Returns the default XLA device when torch_xla is installed and usable, else None."""
-    try:
-        return _resolve_xla_device(None)
-    except (RuntimeError, OSError, ValueError):
-        return None
-
-
 def xla_step_barrier(*, wait: bool = True) -> None:
     """Triggers a PyTorch/XLA step barrier via torch_xla.sync."""
-    _import_torch_xla().sync(wait=wait)
+    xla_runtime.sync(wait=wait)
 
 
 def sync_device(device: torch.device, *, wait: bool = True) -> None:
     """Triggers an execution barrier on device when required by its backend."""
     if device.type == "xla":
-        xla_step_barrier(wait=wait)
+        xla_runtime.sync(wait=wait)
     elif device.type == "cuda" and torch.cuda.is_available():
         torch.cuda.synchronize(device)
 
 
 def resolve_device(device_str: str) -> torch.device:
     """Validates and resolves a requested PyTorch device string."""
-    if device_str in ("xla", "tpu") or device_str.startswith(("xla:", "tpu:")):
-        return _resolve_xla_device(_parse_xla_index(device_str))
+    if xla_runtime.is_xla_device_name(device_str):
+        return xla_runtime.resolve_device(device_str)
     try:
         device = torch.device(device_str)
     except (RuntimeError, ValueError) as e:
@@ -352,7 +305,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
             self._default_device: torch.device = resolve_device(default_device)
         elif torch.cuda.is_available():
             self._default_device = resolve_device("cuda")
-        elif (xla_dev := _try_default_xla_device()) is not None:
+        elif (xla_dev := xla_runtime.try_default_xla_device()) is not None:
             self._default_device = xla_dev
         else:
             self._default_device = torch.device("cpu")

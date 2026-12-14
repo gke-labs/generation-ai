@@ -389,7 +389,7 @@ class PlanTableTest(unittest.TestCase):
         self.assertTrue(int4_bodies["gpu_triton"].lowerable)
         self.assertEqual(int4_bodies["gpu_triton"].kind, plan_pb2.SITE_KIND_DENSE_GEMV)
         self.assertEqual(int4_bodies["gpu_triton"].condition.max_rows, 8)
-        self.assertEqual(int4_bodies["reference"].devices, ("cpu", "cuda"))
+        self.assertEqual(int4_bodies["reference"].devices, ("cpu", "cuda", "tpu"))
         self.assertEqual(int4_bodies["reference"].numerics, "bit-identical")
 
         with self.assertRaisesRegex(ValueError, "contradicts catalog"):

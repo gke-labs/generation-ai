@@ -444,10 +444,12 @@ def lower(
     and recompiles gm when any call site is lowered. When reset_sites is true,
     clears plan.sites before recording call sites; when write_record is true,
     writes plan's kernel record after lowering."""
-    key_cache_dir()
+    if plan.device_type != "tpu":
+        key_cache_dir()
     if reset_sites:
         plan.sites.clear()
     report = collections.defaultdict(lambda: {"lowered": collections.Counter(), "kept": collections.Counter()})
+    target_device = "tpu" if plan.device_type == "tpu" else None
     for node, record, args, ctx in call_sites(gm):
         target = str(node.target)
         op = record.op
@@ -469,7 +471,7 @@ def lower(
             record.why = "no shapes"
             plan.sites.append(record)
             continue
-        impl = ops.select(op, *args, plan=plan, lowering=True, site=record.site)
+        impl = ops.select(op, *args, plan=plan, device_type=target_device, lowering=True, site=record.site)
         record.shapes = plan.last_key
         record.source = plan.last_source
         record.chosen = impl.name
