@@ -4339,6 +4339,108 @@ func (x *CompileBodiesResponse) GetOutcomes() []*v1alpha1.BodyCompileOutcome {
 	return nil
 }
 
+// ModelHardwareSummary aggregates active executor count and live decode
+// performance for one model on a single hardware profile (matched catalog
+// machine or probed accelerator kind).
+type ModelHardwareSummary struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Machine is the matched catalog machine type name (such as "g2-standard-8" or "ct6e-standard-1t"), when known.
+	Machine string `protobuf:"bytes,1,opt,name=machine,proto3" json:"machine,omitempty"`
+	// MachineKind is the probed hardware identifier (such as "gpu:nvidia l4", "tpu:cloud tpu v6e", or "cpu:..."), when known.
+	MachineKind string `protobuf:"bytes,2,opt,name=machine_kind,json=machineKind,proto3" json:"machine_kind,omitempty"`
+	// Accelerator summarizes the accelerator count and model (such as "1x NVIDIA L4" or "1x Cloud TPU v6e"), or host CPU on pure-CPU machines.
+	Accelerator string `protobuf:"bytes,3,opt,name=accelerator,proto3" json:"accelerator,omitempty"`
+	// Device is the accelerator device category ("cuda", "tpu", or "cpu"), when known.
+	Device string `protobuf:"bytes,4,opt,name=device,proto3" json:"device,omitempty"`
+	// ExecutorCount is the number of active executor instances tracking this model on this hardware profile.
+	ExecutorCount int32 `protobuf:"varint,5,opt,name=executor_count,json=executorCount,proto3" json:"executor_count,omitempty"`
+	// BestMeasuredTokPerSec is the highest observed live single-stream decode throughput in tokens per second on this hardware profile, or 0 when unmeasured.
+	BestMeasuredTokPerSec float64 `protobuf:"fixed64,6,opt,name=best_measured_tok_per_sec,json=bestMeasuredTokPerSec,proto3" json:"best_measured_tok_per_sec,omitempty"`
+	// BestMeasuredMsPerToken is the single-stream decode latency in milliseconds per token corresponding to best_measured_tok_per_sec, or 0 when unmeasured.
+	BestMeasuredMsPerToken float64 `protobuf:"fixed64,7,opt,name=best_measured_ms_per_token,json=bestMeasuredMsPerToken,proto3" json:"best_measured_ms_per_token,omitempty"`
+	unknownFields          protoimpl.UnknownFields
+	sizeCache              protoimpl.SizeCache
+}
+
+func (x *ModelHardwareSummary) Reset() {
+	*x = ModelHardwareSummary{}
+	mi := &file_proto_vxpu_proto_msgTypes[52]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ModelHardwareSummary) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ModelHardwareSummary) ProtoMessage() {}
+
+func (x *ModelHardwareSummary) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_vxpu_proto_msgTypes[52]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ModelHardwareSummary.ProtoReflect.Descriptor instead.
+func (*ModelHardwareSummary) Descriptor() ([]byte, []int) {
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{52}
+}
+
+func (x *ModelHardwareSummary) GetMachine() string {
+	if x != nil {
+		return x.Machine
+	}
+	return ""
+}
+
+func (x *ModelHardwareSummary) GetMachineKind() string {
+	if x != nil {
+		return x.MachineKind
+	}
+	return ""
+}
+
+func (x *ModelHardwareSummary) GetAccelerator() string {
+	if x != nil {
+		return x.Accelerator
+	}
+	return ""
+}
+
+func (x *ModelHardwareSummary) GetDevice() string {
+	if x != nil {
+		return x.Device
+	}
+	return ""
+}
+
+func (x *ModelHardwareSummary) GetExecutorCount() int32 {
+	if x != nil {
+		return x.ExecutorCount
+	}
+	return 0
+}
+
+func (x *ModelHardwareSummary) GetBestMeasuredTokPerSec() float64 {
+	if x != nil {
+		return x.BestMeasuredTokPerSec
+	}
+	return 0
+}
+
+func (x *ModelHardwareSummary) GetBestMeasuredMsPerToken() float64 {
+	if x != nil {
+		return x.BestMeasuredMsPerToken
+	}
+	return 0
+}
+
 // FleetModel describes one registered or active model known to the router.
 // Operational status lives on each physical instance rather than on the model,
 // so different physical plans are never aggregated together.
@@ -4362,13 +4464,17 @@ type FleetModel struct {
 	ActiveExecutorCount int32 `protobuf:"varint,8,opt,name=active_executor_count,json=activeExecutorCount,proto3" json:"active_executor_count,omitempty"`
 	// BestMeasuredTokPerSec is the highest measured single-stream decode throughput in tokens per second from live traffic on this model, or 0 when unmeasured.
 	BestMeasuredTokPerSec float64 `protobuf:"fixed64,9,opt,name=best_measured_tok_per_sec,json=bestMeasuredTokPerSec,proto3" json:"best_measured_tok_per_sec,omitempty"`
-	unknownFields         protoimpl.UnknownFields
-	sizeCache             protoimpl.SizeCache
+	// ActiveHardware lists per-hardware executor counts and live decode
+	// throughput across every distinct GPU, TPU, or CPU profile currently
+	// serving this model (instances in INSTANCE_PHASE_PASSED).
+	ActiveHardware []*ModelHardwareSummary `protobuf:"bytes,10,rep,name=active_hardware,json=activeHardware,proto3" json:"active_hardware,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *FleetModel) Reset() {
 	*x = FleetModel{}
-	mi := &file_proto_vxpu_proto_msgTypes[52]
+	mi := &file_proto_vxpu_proto_msgTypes[53]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4380,7 +4486,7 @@ func (x *FleetModel) String() string {
 func (*FleetModel) ProtoMessage() {}
 
 func (x *FleetModel) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_vxpu_proto_msgTypes[52]
+	mi := &file_proto_vxpu_proto_msgTypes[53]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4393,7 +4499,7 @@ func (x *FleetModel) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FleetModel.ProtoReflect.Descriptor instead.
 func (*FleetModel) Descriptor() ([]byte, []int) {
-	return file_proto_vxpu_proto_rawDescGZIP(), []int{52}
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{53}
 }
 
 func (x *FleetModel) GetModel() string {
@@ -4459,6 +4565,13 @@ func (x *FleetModel) GetBestMeasuredTokPerSec() float64 {
 	return 0
 }
 
+func (x *FleetModel) GetActiveHardware() []*ModelHardwareSummary {
+	if x != nil {
+		return x.ActiveHardware
+	}
+	return nil
+}
+
 // FleetInstance describes one physical model instance tracked by the router.
 type FleetInstance struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -4490,9 +4603,9 @@ type FleetInstance struct {
 	HasEstimates bool `protobuf:"varint,13,opt,name=has_estimates,json=hasEstimates,proto3" json:"has_estimates,omitempty"`
 	// ModelSlug is the deterministic URL-safe slug of the model served by this instance, when model is known.
 	ModelSlug string `protobuf:"bytes,14,opt,name=model_slug,json=modelSlug,proto3" json:"model_slug,omitempty"`
-	// Machine is the matched catalog machine type name (such as "g2-standard-8"), when known.
+	// Machine is the matched catalog machine type name (such as "g2-standard-8" or "ct6e-standard-1t"), when known.
 	Machine string `protobuf:"bytes,15,opt,name=machine,proto3" json:"machine,omitempty"`
-	// Accelerator summarizes the GPU count and card model (such as "1x NVIDIA L4"), when known.
+	// Accelerator summarizes the accelerator count and model (such as "1x NVIDIA L4" or "1x Cloud TPU v6e"), when known.
 	Accelerator string `protobuf:"bytes,16,opt,name=accelerator,proto3" json:"accelerator,omitempty"`
 	// MeasuredTokPerSec is the observed single-stream decode throughput in tokens per second from live traffic on this executor, or 0 when unmeasured.
 	MeasuredTokPerSec float64 `protobuf:"fixed64,17,opt,name=measured_tok_per_sec,json=measuredTokPerSec,proto3" json:"measured_tok_per_sec,omitempty"`
@@ -4507,13 +4620,15 @@ type FleetInstance struct {
 	// TargetPlanHash is the canonical plan_hash of the optimal compiled plan the
 	// reconciler is building packages for while ServingFallback is true.
 	TargetPlanHash string `protobuf:"bytes,21,opt,name=target_plan_hash,json=targetPlanHash,proto3" json:"target_plan_hash,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// Device is the accelerator device category ("cuda", "tpu", or "cpu") of this executor, when known.
+	Device        string `protobuf:"bytes,22,opt,name=device,proto3" json:"device,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *FleetInstance) Reset() {
 	*x = FleetInstance{}
-	mi := &file_proto_vxpu_proto_msgTypes[53]
+	mi := &file_proto_vxpu_proto_msgTypes[54]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4525,7 +4640,7 @@ func (x *FleetInstance) String() string {
 func (*FleetInstance) ProtoMessage() {}
 
 func (x *FleetInstance) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_vxpu_proto_msgTypes[53]
+	mi := &file_proto_vxpu_proto_msgTypes[54]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4538,7 +4653,7 @@ func (x *FleetInstance) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FleetInstance.ProtoReflect.Descriptor instead.
 func (*FleetInstance) Descriptor() ([]byte, []int) {
-	return file_proto_vxpu_proto_rawDescGZIP(), []int{53}
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{54}
 }
 
 func (x *FleetInstance) GetKey() string {
@@ -4688,6 +4803,13 @@ func (x *FleetInstance) GetTargetPlanHash() string {
 	return ""
 }
 
+func (x *FleetInstance) GetDevice() string {
+	if x != nil {
+		return x.Device
+	}
+	return ""
+}
+
 // RouterStatus is the read-only snapshot of the router's models and physical instances
 // served by the management UI landing page.
 type RouterStatus struct {
@@ -4702,7 +4824,7 @@ type RouterStatus struct {
 
 func (x *RouterStatus) Reset() {
 	*x = RouterStatus{}
-	mi := &file_proto_vxpu_proto_msgTypes[54]
+	mi := &file_proto_vxpu_proto_msgTypes[55]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4714,7 +4836,7 @@ func (x *RouterStatus) String() string {
 func (*RouterStatus) ProtoMessage() {}
 
 func (x *RouterStatus) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_vxpu_proto_msgTypes[54]
+	mi := &file_proto_vxpu_proto_msgTypes[55]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4727,7 +4849,7 @@ func (x *RouterStatus) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RouterStatus.ProtoReflect.Descriptor instead.
 func (*RouterStatus) Descriptor() ([]byte, []int) {
-	return file_proto_vxpu_proto_rawDescGZIP(), []int{54}
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{55}
 }
 
 func (x *RouterStatus) GetModels() []*FleetModel {
@@ -4748,23 +4870,23 @@ func (x *RouterStatus) GetInstances() []*FleetInstance {
 // for running one model instance on a single machine type from the catalog.
 type HardwareEstimate struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Machine is the catalog machine type name (such as "g2-standard-8" or "c3d-standard-60").
+	// Machine is the catalog machine type name (such as "g2-standard-8", "ct6e-standard-1t", or "c3d-standard-60").
 	Machine string `protobuf:"bytes,1,opt,name=machine,proto3" json:"machine,omitempty"`
 	// Description summarizes the machine configuration from the catalog.
 	Description string `protobuf:"bytes,2,opt,name=description,proto3" json:"description,omitempty"`
-	// IsGpu reports whether the machine includes at least one GPU accelerator. When false, the machine is pure-CPU.
+	// IsGpu reports whether the machine includes at least one accelerator (GPU or TPU). When false, the machine is pure-CPU.
 	IsGpu bool `protobuf:"varint,3,opt,name=is_gpu,json=isGpu,proto3" json:"is_gpu,omitempty"`
-	// Accelerator names the GPU count and card model (such as "1x NVIDIA L4"), or is empty on pure-CPU machines.
+	// Accelerator names the accelerator count and model (such as "1x NVIDIA L4" or "1x Cloud TPU v6e"), or is empty on pure-CPU machines.
 	Accelerator string `protobuf:"bytes,4,opt,name=accelerator,proto3" json:"accelerator,omitempty"`
 	// CpuThreads is the host CPU thread count from the catalog.
 	CpuThreads int32 `protobuf:"varint,5,opt,name=cpu_threads,json=cpuThreads,proto3" json:"cpu_threads,omitempty"`
 	// RamBytes is the host RAM capacity in bytes from the catalog.
 	RamBytes int64 `protobuf:"varint,6,opt,name=ram_bytes,json=ramBytes,proto3" json:"ram_bytes,omitempty"`
-	// GpuMemoryBytes is the per-card GPU memory in bytes, or 0 on pure-CPU machines.
+	// GpuMemoryBytes is the per-card GPU or per-chip TPU memory in bytes, or 0 on pure-CPU machines.
 	GpuMemoryBytes int64 `protobuf:"varint,7,opt,name=gpu_memory_bytes,json=gpuMemoryBytes,proto3" json:"gpu_memory_bytes,omitempty"`
-	// GpuCount is the number of GPU cards on the machine, or 0 on pure-CPU machines.
+	// GpuCount is the number of GPU cards or TPU chips on the machine, or 0 on pure-CPU machines.
 	GpuCount int32 `protobuf:"varint,8,opt,name=gpu_count,json=gpuCount,proto3" json:"gpu_count,omitempty"`
-	// IsCurrent reports whether this catalog entry matches the hardware the instance is currently running on.
+	// IsCurrent reports whether this catalog entry matches an active executor running this instance or model.
 	IsCurrent bool `protobuf:"varint,9,opt,name=is_current,json=isCurrent,proto3" json:"is_current,omitempty"`
 	// Fits reports whether the model fits within this machine's memory budgets.
 	Fits bool `protobuf:"varint,10,opt,name=fits,proto3" json:"fits,omitempty"`
@@ -4785,14 +4907,16 @@ type HardwareEstimate struct {
 	// Basis lists the bandwidth assumptions and planner facts behind this estimate.
 	Basis []string `protobuf:"bytes,18,rep,name=basis,proto3" json:"basis,omitempty"`
 	// PriceBasis describes how on_demand_usd_per_hour was derived for owned or leased hardware (such as "owned (3y + 155W @ $0.20/kWh)"), or is empty for direct cloud catalog pricing.
-	PriceBasis    string `protobuf:"bytes,19,opt,name=price_basis,json=priceBasis,proto3" json:"price_basis,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	PriceBasis string `protobuf:"bytes,19,opt,name=price_basis,json=priceBasis,proto3" json:"price_basis,omitempty"`
+	// AcceleratorDevice is the accelerator device category ("cuda", "tpu", or "cpu").
+	AcceleratorDevice string `protobuf:"bytes,20,opt,name=accelerator_device,json=acceleratorDevice,proto3" json:"accelerator_device,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *HardwareEstimate) Reset() {
 	*x = HardwareEstimate{}
-	mi := &file_proto_vxpu_proto_msgTypes[55]
+	mi := &file_proto_vxpu_proto_msgTypes[56]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4804,7 +4928,7 @@ func (x *HardwareEstimate) String() string {
 func (*HardwareEstimate) ProtoMessage() {}
 
 func (x *HardwareEstimate) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_vxpu_proto_msgTypes[55]
+	mi := &file_proto_vxpu_proto_msgTypes[56]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4817,7 +4941,7 @@ func (x *HardwareEstimate) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HardwareEstimate.ProtoReflect.Descriptor instead.
 func (*HardwareEstimate) Descriptor() ([]byte, []int) {
-	return file_proto_vxpu_proto_rawDescGZIP(), []int{55}
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{56}
 }
 
 func (x *HardwareEstimate) GetMachine() string {
@@ -4953,6 +5077,13 @@ func (x *HardwareEstimate) GetPriceBasis() string {
 	return ""
 }
 
+func (x *HardwareEstimate) GetAcceleratorDevice() string {
+	if x != nil {
+		return x.AcceleratorDevice
+	}
+	return ""
+}
+
 // InstanceEstimates is the read-only hardware performance comparison for one
 // physical model instance served by the router management UI.
 type InstanceEstimates struct {
@@ -4981,7 +5112,7 @@ type InstanceEstimates struct {
 
 func (x *InstanceEstimates) Reset() {
 	*x = InstanceEstimates{}
-	mi := &file_proto_vxpu_proto_msgTypes[56]
+	mi := &file_proto_vxpu_proto_msgTypes[57]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4993,7 +5124,7 @@ func (x *InstanceEstimates) String() string {
 func (*InstanceEstimates) ProtoMessage() {}
 
 func (x *InstanceEstimates) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_vxpu_proto_msgTypes[56]
+	mi := &file_proto_vxpu_proto_msgTypes[57]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5006,7 +5137,7 @@ func (x *InstanceEstimates) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InstanceEstimates.ProtoReflect.Descriptor instead.
 func (*InstanceEstimates) Descriptor() ([]byte, []int) {
-	return file_proto_vxpu_proto_rawDescGZIP(), []int{56}
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{57}
 }
 
 func (x *InstanceEstimates) GetKey() string {
@@ -5106,7 +5237,7 @@ type BenchmarkModeResult struct {
 
 func (x *BenchmarkModeResult) Reset() {
 	*x = BenchmarkModeResult{}
-	mi := &file_proto_vxpu_proto_msgTypes[57]
+	mi := &file_proto_vxpu_proto_msgTypes[58]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5118,7 +5249,7 @@ func (x *BenchmarkModeResult) String() string {
 func (*BenchmarkModeResult) ProtoMessage() {}
 
 func (x *BenchmarkModeResult) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_vxpu_proto_msgTypes[57]
+	mi := &file_proto_vxpu_proto_msgTypes[58]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5131,7 +5262,7 @@ func (x *BenchmarkModeResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BenchmarkModeResult.ProtoReflect.Descriptor instead.
 func (*BenchmarkModeResult) Descriptor() ([]byte, []int) {
-	return file_proto_vxpu_proto_rawDescGZIP(), []int{57}
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{58}
 }
 
 func (x *BenchmarkModeResult) GetName() string {
@@ -5246,7 +5377,7 @@ type BenchmarkSummary struct {
 
 func (x *BenchmarkSummary) Reset() {
 	*x = BenchmarkSummary{}
-	mi := &file_proto_vxpu_proto_msgTypes[58]
+	mi := &file_proto_vxpu_proto_msgTypes[59]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5258,7 +5389,7 @@ func (x *BenchmarkSummary) String() string {
 func (*BenchmarkSummary) ProtoMessage() {}
 
 func (x *BenchmarkSummary) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_vxpu_proto_msgTypes[58]
+	mi := &file_proto_vxpu_proto_msgTypes[59]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5271,7 +5402,7 @@ func (x *BenchmarkSummary) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BenchmarkSummary.ProtoReflect.Descriptor instead.
 func (*BenchmarkSummary) Descriptor() ([]byte, []int) {
-	return file_proto_vxpu_proto_rawDescGZIP(), []int{58}
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{59}
 }
 
 func (x *BenchmarkSummary) GetModel() string {
@@ -5360,13 +5491,17 @@ type MeasuredHardwarePoint struct {
 	PercentOfFloor float64 `protobuf:"fixed64,8,opt,name=percent_of_floor,json=percentOfFloor,proto3" json:"percent_of_floor,omitempty"`
 	// IsSpeculative reports whether this measurement used speculative decoding.
 	IsSpeculative bool `protobuf:"varint,9,opt,name=is_speculative,json=isSpeculative,proto3" json:"is_speculative,omitempty"`
+	// Device is the accelerator device category ("cuda", "tpu", or "cpu") of this measurement, when known.
+	Device string `protobuf:"bytes,10,opt,name=device,proto3" json:"device,omitempty"`
+	// InstanceKey is the physical executor instance key when source is "live", or empty for benchmark summaries.
+	InstanceKey   string `protobuf:"bytes,11,opt,name=instance_key,json=instanceKey,proto3" json:"instance_key,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *MeasuredHardwarePoint) Reset() {
 	*x = MeasuredHardwarePoint{}
-	mi := &file_proto_vxpu_proto_msgTypes[59]
+	mi := &file_proto_vxpu_proto_msgTypes[60]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5378,7 +5513,7 @@ func (x *MeasuredHardwarePoint) String() string {
 func (*MeasuredHardwarePoint) ProtoMessage() {}
 
 func (x *MeasuredHardwarePoint) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_vxpu_proto_msgTypes[59]
+	mi := &file_proto_vxpu_proto_msgTypes[60]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5391,7 +5526,7 @@ func (x *MeasuredHardwarePoint) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MeasuredHardwarePoint.ProtoReflect.Descriptor instead.
 func (*MeasuredHardwarePoint) Descriptor() ([]byte, []int) {
-	return file_proto_vxpu_proto_rawDescGZIP(), []int{59}
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{60}
 }
 
 func (x *MeasuredHardwarePoint) GetLabel() string {
@@ -5457,6 +5592,20 @@ func (x *MeasuredHardwarePoint) GetIsSpeculative() bool {
 	return false
 }
 
+func (x *MeasuredHardwarePoint) GetDevice() string {
+	if x != nil {
+		return x.Device
+	}
+	return ""
+}
+
+func (x *MeasuredHardwarePoint) GetInstanceKey() string {
+	if x != nil {
+		return x.InstanceKey
+	}
+	return ""
+}
+
 // ModelDetail is the read-only model-centric payload served at GET /models/{slug}
 // and exported to models/{slug}/model.json in static management UI snapshots.
 type ModelDetail struct {
@@ -5475,25 +5624,25 @@ type ModelDetail struct {
 	ExpertBytes int64 `protobuf:"varint,6,opt,name=expert_bytes,json=expertBytes,proto3" json:"expert_bytes,omitempty"`
 	// ActiveDecodeBytes is the estimated weight bytes read during one single-token decode step, when known.
 	ActiveDecodeBytes int64 `protobuf:"varint,7,opt,name=active_decode_bytes,json=activeDecodeBytes,proto3" json:"active_decode_bytes,omitempty"`
-	// CurrentMachine is the catalog machine name of an active executor for this model, when matched.
-	CurrentMachine string `protobuf:"bytes,8,opt,name=current_machine,json=currentMachine,proto3" json:"current_machine,omitempty"`
-	// CurrentMachineKind is the hardware identifier of an active executor for this model, when known.
-	CurrentMachineKind string `protobuf:"bytes,9,opt,name=current_machine_kind,json=currentMachineKind,proto3" json:"current_machine_kind,omitempty"`
-	// Estimates lists the planner's predicted performance across catalog GPU and CPU machines.
+	// Estimates lists the planner's predicted performance across catalog GPU, TPU, and CPU machines.
 	Estimates []*HardwareEstimate `protobuf:"bytes,10,rep,name=estimates,proto3" json:"estimates,omitempty"`
 	// Benchmarks lists measured benchmark summaries captured for this model.
 	Benchmarks []*BenchmarkSummary `protobuf:"bytes,11,rep,name=benchmarks,proto3" json:"benchmarks,omitempty"`
 	// Measured lists measured decode observations matched to catalog machines for direct comparison against estimates.
 	Measured []*MeasuredHardwarePoint `protobuf:"bytes,12,rep,name=measured,proto3" json:"measured,omitempty"`
 	// Instances lists all active or recorded executor instances serving this model.
-	Instances     []*FleetInstance `protobuf:"bytes,13,rep,name=instances,proto3" json:"instances,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Instances []*FleetInstance `protobuf:"bytes,13,rep,name=instances,proto3" json:"instances,omitempty"`
+	// ActiveHardware lists per-hardware executor counts and live decode
+	// throughput across every distinct GPU, TPU, or CPU profile currently
+	// serving this model (instances in INSTANCE_PHASE_PASSED).
+	ActiveHardware []*ModelHardwareSummary `protobuf:"bytes,14,rep,name=active_hardware,json=activeHardware,proto3" json:"active_hardware,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *ModelDetail) Reset() {
 	*x = ModelDetail{}
-	mi := &file_proto_vxpu_proto_msgTypes[60]
+	mi := &file_proto_vxpu_proto_msgTypes[61]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5505,7 +5654,7 @@ func (x *ModelDetail) String() string {
 func (*ModelDetail) ProtoMessage() {}
 
 func (x *ModelDetail) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_vxpu_proto_msgTypes[60]
+	mi := &file_proto_vxpu_proto_msgTypes[61]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5518,7 +5667,7 @@ func (x *ModelDetail) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ModelDetail.ProtoReflect.Descriptor instead.
 func (*ModelDetail) Descriptor() ([]byte, []int) {
-	return file_proto_vxpu_proto_rawDescGZIP(), []int{60}
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{61}
 }
 
 func (x *ModelDetail) GetModel() string {
@@ -5570,20 +5719,6 @@ func (x *ModelDetail) GetActiveDecodeBytes() int64 {
 	return 0
 }
 
-func (x *ModelDetail) GetCurrentMachine() string {
-	if x != nil {
-		return x.CurrentMachine
-	}
-	return ""
-}
-
-func (x *ModelDetail) GetCurrentMachineKind() string {
-	if x != nil {
-		return x.CurrentMachineKind
-	}
-	return ""
-}
-
 func (x *ModelDetail) GetEstimates() []*HardwareEstimate {
 	if x != nil {
 		return x.Estimates
@@ -5612,6 +5747,13 @@ func (x *ModelDetail) GetInstances() []*FleetInstance {
 	return nil
 }
 
+func (x *ModelDetail) GetActiveHardware() []*ModelHardwareSummary {
+	if x != nil {
+		return x.ActiveHardware
+	}
+	return nil
+}
+
 // TimingPart records one component of a predicted single-token decode step latency.
 type TimingPart struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -5625,7 +5767,7 @@ type TimingPart struct {
 
 func (x *TimingPart) Reset() {
 	*x = TimingPart{}
-	mi := &file_proto_vxpu_proto_msgTypes[61]
+	mi := &file_proto_vxpu_proto_msgTypes[62]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5637,7 +5779,7 @@ func (x *TimingPart) String() string {
 func (*TimingPart) ProtoMessage() {}
 
 func (x *TimingPart) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_vxpu_proto_msgTypes[61]
+	mi := &file_proto_vxpu_proto_msgTypes[62]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5650,7 +5792,7 @@ func (x *TimingPart) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TimingPart.ProtoReflect.Descriptor instead.
 func (*TimingPart) Descriptor() ([]byte, []int) {
-	return file_proto_vxpu_proto_rawDescGZIP(), []int{61}
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{62}
 }
 
 func (x *TimingPart) GetName() string {
@@ -5746,7 +5888,7 @@ type ExplainNode struct {
 
 func (x *ExplainNode) Reset() {
 	*x = ExplainNode{}
-	mi := &file_proto_vxpu_proto_msgTypes[62]
+	mi := &file_proto_vxpu_proto_msgTypes[63]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5758,7 +5900,7 @@ func (x *ExplainNode) String() string {
 func (*ExplainNode) ProtoMessage() {}
 
 func (x *ExplainNode) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_vxpu_proto_msgTypes[62]
+	mi := &file_proto_vxpu_proto_msgTypes[63]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5771,7 +5913,7 @@ func (x *ExplainNode) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExplainNode.ProtoReflect.Descriptor instead.
 func (*ExplainNode) Descriptor() ([]byte, []int) {
-	return file_proto_vxpu_proto_rawDescGZIP(), []int{62}
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{63}
 }
 
 func (x *ExplainNode) GetId() string {
@@ -6039,7 +6181,7 @@ type ExplainTree struct {
 
 func (x *ExplainTree) Reset() {
 	*x = ExplainTree{}
-	mi := &file_proto_vxpu_proto_msgTypes[63]
+	mi := &file_proto_vxpu_proto_msgTypes[64]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6051,7 +6193,7 @@ func (x *ExplainTree) String() string {
 func (*ExplainTree) ProtoMessage() {}
 
 func (x *ExplainTree) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_vxpu_proto_msgTypes[63]
+	mi := &file_proto_vxpu_proto_msgTypes[64]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6064,7 +6206,7 @@ func (x *ExplainTree) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExplainTree.ProtoReflect.Descriptor instead.
 func (*ExplainTree) Descriptor() ([]byte, []int) {
-	return file_proto_vxpu_proto_rawDescGZIP(), []int{63}
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{64}
 }
 
 func (x *ExplainTree) GetDerivation() ExplainDerivation {
@@ -6226,7 +6368,7 @@ type ModelHardwarePlan struct {
 
 func (x *ModelHardwarePlan) Reset() {
 	*x = ModelHardwarePlan{}
-	mi := &file_proto_vxpu_proto_msgTypes[64]
+	mi := &file_proto_vxpu_proto_msgTypes[65]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6238,7 +6380,7 @@ func (x *ModelHardwarePlan) String() string {
 func (*ModelHardwarePlan) ProtoMessage() {}
 
 func (x *ModelHardwarePlan) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_vxpu_proto_msgTypes[64]
+	mi := &file_proto_vxpu_proto_msgTypes[65]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6251,7 +6393,7 @@ func (x *ModelHardwarePlan) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ModelHardwarePlan.ProtoReflect.Descriptor instead.
 func (*ModelHardwarePlan) Descriptor() ([]byte, []int) {
-	return file_proto_vxpu_proto_rawDescGZIP(), []int{64}
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{65}
 }
 
 func (x *ModelHardwarePlan) GetModel() string {
@@ -6400,7 +6542,7 @@ type StaticSnapshotMetadata struct {
 
 func (x *StaticSnapshotMetadata) Reset() {
 	*x = StaticSnapshotMetadata{}
-	mi := &file_proto_vxpu_proto_msgTypes[65]
+	mi := &file_proto_vxpu_proto_msgTypes[66]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6412,7 +6554,7 @@ func (x *StaticSnapshotMetadata) String() string {
 func (*StaticSnapshotMetadata) ProtoMessage() {}
 
 func (x *StaticSnapshotMetadata) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_vxpu_proto_msgTypes[65]
+	mi := &file_proto_vxpu_proto_msgTypes[66]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6425,7 +6567,7 @@ func (x *StaticSnapshotMetadata) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StaticSnapshotMetadata.ProtoReflect.Descriptor instead.
 func (*StaticSnapshotMetadata) Descriptor() ([]byte, []int) {
-	return file_proto_vxpu_proto_rawDescGZIP(), []int{65}
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{66}
 }
 
 func (x *StaticSnapshotMetadata) GetCommit() string {
@@ -6757,7 +6899,15 @@ const file_proto_vxpu_proto_rawDesc = "" +
 	"\atargets\x18\x06 \x03(\v2\x17.vxpu.BodyCompileTargetR\atargets\x12\x18\n" +
 	"\aprogram\x18\a \x01(\tR\aprogram\"[\n" +
 	"\x15CompileBodiesResponse\x12B\n" +
-	"\boutcomes\x18\x01 \x03(\v2&.vxpu.plan.v1alpha1.BodyCompileOutcomeR\boutcomes\"\xcc\x02\n" +
+	"\boutcomes\x18\x01 \x03(\v2&.vxpu.plan.v1alpha1.BodyCompileOutcomeR\boutcomes\"\xaa\x02\n" +
+	"\x14ModelHardwareSummary\x12\x18\n" +
+	"\amachine\x18\x01 \x01(\tR\amachine\x12!\n" +
+	"\fmachine_kind\x18\x02 \x01(\tR\vmachineKind\x12 \n" +
+	"\vaccelerator\x18\x03 \x01(\tR\vaccelerator\x12\x16\n" +
+	"\x06device\x18\x04 \x01(\tR\x06device\x12%\n" +
+	"\x0eexecutor_count\x18\x05 \x01(\x05R\rexecutorCount\x128\n" +
+	"\x19best_measured_tok_per_sec\x18\x06 \x01(\x01R\x15bestMeasuredTokPerSec\x12:\n" +
+	"\x1abest_measured_ms_per_token\x18\a \x01(\x01R\x16bestMeasuredMsPerToken\"\x91\x03\n" +
 	"\n" +
 	"FleetModel\x12\x14\n" +
 	"\x05model\x18\x01 \x01(\tR\x05model\x12\x16\n" +
@@ -6769,7 +6919,9 @@ const file_proto_vxpu_proto_rawDesc = "" +
 	"\fexpert_bytes\x18\x06 \x01(\x03R\vexpertBytes\x12.\n" +
 	"\x13active_decode_bytes\x18\a \x01(\x03R\x11activeDecodeBytes\x122\n" +
 	"\x15active_executor_count\x18\b \x01(\x05R\x13activeExecutorCount\x128\n" +
-	"\x19best_measured_tok_per_sec\x18\t \x01(\x01R\x15bestMeasuredTokPerSec\"\xf9\x05\n" +
+	"\x19best_measured_tok_per_sec\x18\t \x01(\x01R\x15bestMeasuredTokPerSec\x12C\n" +
+	"\x0factive_hardware\x18\n" +
+	" \x03(\v2\x1a.vxpu.ModelHardwareSummaryR\x0eactiveHardware\"\x91\x06\n" +
 	"\rFleetInstance\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05model\x18\x02 \x01(\tR\x05model\x12\x1a\n" +
@@ -6796,10 +6948,11 @@ const file_proto_vxpu_proto_rawDesc = "" +
 	"\x15measured_ms_per_token\x18\x12 \x01(\x01R\x12measuredMsPerToken\x12'\n" +
 	"\x0frequests_served\x18\x13 \x01(\x03R\x0erequestsServed\x12)\n" +
 	"\x10serving_fallback\x18\x14 \x01(\bR\x0fservingFallback\x12(\n" +
-	"\x10target_plan_hash\x18\x15 \x01(\tR\x0etargetPlanHash\"k\n" +
+	"\x10target_plan_hash\x18\x15 \x01(\tR\x0etargetPlanHash\x12\x16\n" +
+	"\x06device\x18\x16 \x01(\tR\x06device\"k\n" +
 	"\fRouterStatus\x12(\n" +
 	"\x06models\x18\x01 \x03(\v2\x10.vxpu.FleetModelR\x06models\x121\n" +
-	"\tinstances\x18\x02 \x03(\v2\x13.vxpu.FleetInstanceR\tinstances\"\xcf\x05\n" +
+	"\tinstances\x18\x02 \x03(\v2\x13.vxpu.FleetInstanceR\tinstances\"\xfe\x05\n" +
 	"\x10HardwareEstimate\x12\x18\n" +
 	"\amachine\x18\x01 \x01(\tR\amachine\x12 \n" +
 	"\vdescription\x18\x02 \x01(\tR\vdescription\x12\x15\n" +
@@ -6824,7 +6977,8 @@ const file_proto_vxpu_proto_rawDesc = "" +
 	"\x1bspot_usd_per_million_tokens\x18\x11 \x01(\x01R\x17spotUsdPerMillionTokens\x12\x14\n" +
 	"\x05basis\x18\x12 \x03(\tR\x05basis\x12\x1f\n" +
 	"\vprice_basis\x18\x13 \x01(\tR\n" +
-	"priceBasis\"\xdc\x02\n" +
+	"priceBasis\x12-\n" +
+	"\x12accelerator_device\x18\x14 \x01(\tR\x11acceleratorDevice\"\xdc\x02\n" +
 	"\x11InstanceEstimates\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05model\x18\x02 \x01(\tR\x05model\x12\x1a\n" +
@@ -6861,7 +7015,7 @@ const file_proto_vxpu_proto_rawDesc = "" +
 	"\x11floor_tok_per_sec\x18\x06 \x01(\x01R\x0efloorTokPerSec\x12!\n" +
 	"\ftokens_match\x18\a \x01(\bR\vtokensMatch\x12/\n" +
 	"\x05modes\x18\b \x03(\v2\x19.vxpu.BenchmarkModeResultR\x05modes\x12\x18\n" +
-	"\amachine\x18\t \x01(\tR\amachine\"\xc7\x02\n" +
+	"\amachine\x18\t \x01(\tR\amachine\"\x82\x03\n" +
 	"\x15MeasuredHardwarePoint\x12\x14\n" +
 	"\x05label\x18\x01 \x01(\tR\x05label\x12\x16\n" +
 	"\x06source\x18\x02 \x01(\tR\x06source\x12\x18\n" +
@@ -6872,7 +7026,10 @@ const file_proto_vxpu_proto_rawDesc = "" +
 	"msPerToken\x120\n" +
 	"\x14percent_of_predicted\x18\a \x01(\x01R\x12percentOfPredicted\x12(\n" +
 	"\x10percent_of_floor\x18\b \x01(\x01R\x0epercentOfFloor\x12%\n" +
-	"\x0eis_speculative\x18\t \x01(\bR\risSpeculative\"\x94\x04\n" +
+	"\x0eis_speculative\x18\t \x01(\bR\risSpeculative\x12\x16\n" +
+	"\x06device\x18\n" +
+	" \x01(\tR\x06device\x12!\n" +
+	"\finstance_key\x18\v \x01(\tR\vinstanceKey\"\xb1\x04\n" +
 	"\vModelDetail\x12\x14\n" +
 	"\x05model\x18\x01 \x01(\tR\x05model\x12\x12\n" +
 	"\x04slug\x18\x02 \x01(\tR\x04slug\x12\x16\n" +
@@ -6881,16 +7038,16 @@ const file_proto_vxpu_proto_rawDesc = "" +
 	"\vdense_bytes\x18\x05 \x01(\x03R\n" +
 	"denseBytes\x12!\n" +
 	"\fexpert_bytes\x18\x06 \x01(\x03R\vexpertBytes\x12.\n" +
-	"\x13active_decode_bytes\x18\a \x01(\x03R\x11activeDecodeBytes\x12'\n" +
-	"\x0fcurrent_machine\x18\b \x01(\tR\x0ecurrentMachine\x120\n" +
-	"\x14current_machine_kind\x18\t \x01(\tR\x12currentMachineKind\x124\n" +
+	"\x13active_decode_bytes\x18\a \x01(\x03R\x11activeDecodeBytes\x124\n" +
 	"\testimates\x18\n" +
 	" \x03(\v2\x16.vxpu.HardwareEstimateR\testimates\x126\n" +
 	"\n" +
 	"benchmarks\x18\v \x03(\v2\x16.vxpu.BenchmarkSummaryR\n" +
 	"benchmarks\x127\n" +
 	"\bmeasured\x18\f \x03(\v2\x1b.vxpu.MeasuredHardwarePointR\bmeasured\x121\n" +
-	"\tinstances\x18\r \x03(\v2\x13.vxpu.FleetInstanceR\tinstances\"B\n" +
+	"\tinstances\x18\r \x03(\v2\x13.vxpu.FleetInstanceR\tinstances\x12C\n" +
+	"\x0factive_hardware\x18\x0e \x03(\v2\x1a.vxpu.ModelHardwareSummaryR\x0eactiveHardwareJ\x04\b\b\x10\tJ\x04\b\t\x10\n" +
+	"R\x0fcurrent_machineR\x14current_machine_kind\"B\n" +
 	"\n" +
 	"TimingPart\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12 \n" +
@@ -7111,7 +7268,7 @@ func file_proto_vxpu_proto_rawDescGZIP() []byte {
 }
 
 var file_proto_vxpu_proto_enumTypes = make([]protoimpl.EnumInfo, 10)
-var file_proto_vxpu_proto_msgTypes = make([]protoimpl.MessageInfo, 68)
+var file_proto_vxpu_proto_msgTypes = make([]protoimpl.MessageInfo, 69)
 var file_proto_vxpu_proto_goTypes = []any{
 	(JobPhase)(0),                       // 0: vxpu.JobPhase
 	(Telemetry)(0),                      // 1: vxpu.Telemetry
@@ -7175,39 +7332,40 @@ var file_proto_vxpu_proto_goTypes = []any{
 	(*BodyCompileTarget)(nil),           // 59: vxpu.BodyCompileTarget
 	(*CompileBodiesRequest)(nil),        // 60: vxpu.CompileBodiesRequest
 	(*CompileBodiesResponse)(nil),       // 61: vxpu.CompileBodiesResponse
-	(*FleetModel)(nil),                  // 62: vxpu.FleetModel
-	(*FleetInstance)(nil),               // 63: vxpu.FleetInstance
-	(*RouterStatus)(nil),                // 64: vxpu.RouterStatus
-	(*HardwareEstimate)(nil),            // 65: vxpu.HardwareEstimate
-	(*InstanceEstimates)(nil),           // 66: vxpu.InstanceEstimates
-	(*BenchmarkModeResult)(nil),         // 67: vxpu.BenchmarkModeResult
-	(*BenchmarkSummary)(nil),            // 68: vxpu.BenchmarkSummary
-	(*MeasuredHardwarePoint)(nil),       // 69: vxpu.MeasuredHardwarePoint
-	(*ModelDetail)(nil),                 // 70: vxpu.ModelDetail
-	(*TimingPart)(nil),                  // 71: vxpu.TimingPart
-	(*ExplainNode)(nil),                 // 72: vxpu.ExplainNode
-	(*ExplainTree)(nil),                 // 73: vxpu.ExplainTree
-	(*ModelHardwarePlan)(nil),           // 74: vxpu.ModelHardwarePlan
-	(*StaticSnapshotMetadata)(nil),      // 75: vxpu.StaticSnapshotMetadata
-	nil,                                 // 76: vxpu.LoadModelRequest.PlanEntry
-	nil,                                 // 77: vxpu.RegisterModelRequest.PlanEntry
-	(*v1alpha1.PlanFile)(nil),           // 78: vxpu.plan.v1alpha1.PlanFile
-	(v1alpha1.PlanGoal)(0),              // 79: vxpu.plan.v1alpha1.PlanGoal
-	(*v1alpha1.GoldenFile)(nil),         // 80: vxpu.plan.v1alpha1.GoldenFile
-	(*v1alpha1.Package)(nil),            // 81: vxpu.plan.v1alpha1.Package
-	(*v1alpha1.PackageReport)(nil),      // 82: vxpu.plan.v1alpha1.PackageReport
-	(*v1alpha1.BodyCompileOutcome)(nil), // 83: vxpu.plan.v1alpha1.BodyCompileOutcome
-	(v1alpha1.SegmentRun)(0),            // 84: vxpu.plan.v1alpha1.SegmentRun
-	(*v1alpha1.ModelTree)(nil),          // 85: vxpu.plan.v1alpha1.ModelTree
+	(*ModelHardwareSummary)(nil),        // 62: vxpu.ModelHardwareSummary
+	(*FleetModel)(nil),                  // 63: vxpu.FleetModel
+	(*FleetInstance)(nil),               // 64: vxpu.FleetInstance
+	(*RouterStatus)(nil),                // 65: vxpu.RouterStatus
+	(*HardwareEstimate)(nil),            // 66: vxpu.HardwareEstimate
+	(*InstanceEstimates)(nil),           // 67: vxpu.InstanceEstimates
+	(*BenchmarkModeResult)(nil),         // 68: vxpu.BenchmarkModeResult
+	(*BenchmarkSummary)(nil),            // 69: vxpu.BenchmarkSummary
+	(*MeasuredHardwarePoint)(nil),       // 70: vxpu.MeasuredHardwarePoint
+	(*ModelDetail)(nil),                 // 71: vxpu.ModelDetail
+	(*TimingPart)(nil),                  // 72: vxpu.TimingPart
+	(*ExplainNode)(nil),                 // 73: vxpu.ExplainNode
+	(*ExplainTree)(nil),                 // 74: vxpu.ExplainTree
+	(*ModelHardwarePlan)(nil),           // 75: vxpu.ModelHardwarePlan
+	(*StaticSnapshotMetadata)(nil),      // 76: vxpu.StaticSnapshotMetadata
+	nil,                                 // 77: vxpu.LoadModelRequest.PlanEntry
+	nil,                                 // 78: vxpu.RegisterModelRequest.PlanEntry
+	(*v1alpha1.PlanFile)(nil),           // 79: vxpu.plan.v1alpha1.PlanFile
+	(v1alpha1.PlanGoal)(0),              // 80: vxpu.plan.v1alpha1.PlanGoal
+	(*v1alpha1.GoldenFile)(nil),         // 81: vxpu.plan.v1alpha1.GoldenFile
+	(*v1alpha1.Package)(nil),            // 82: vxpu.plan.v1alpha1.Package
+	(*v1alpha1.PackageReport)(nil),      // 83: vxpu.plan.v1alpha1.PackageReport
+	(*v1alpha1.BodyCompileOutcome)(nil), // 84: vxpu.plan.v1alpha1.BodyCompileOutcome
+	(v1alpha1.SegmentRun)(0),            // 85: vxpu.plan.v1alpha1.SegmentRun
+	(*v1alpha1.ModelTree)(nil),          // 86: vxpu.plan.v1alpha1.ModelTree
 }
 var file_proto_vxpu_proto_depIdxs = []int32{
-	76, // 0: vxpu.LoadModelRequest.plan:type_name -> vxpu.LoadModelRequest.PlanEntry
-	78, // 1: vxpu.LoadModelRequest.plan_file:type_name -> vxpu.plan.v1alpha1.PlanFile
-	79, // 2: vxpu.LoadModelRequest.goal:type_name -> vxpu.plan.v1alpha1.PlanGoal
-	77, // 3: vxpu.RegisterModelRequest.plan:type_name -> vxpu.RegisterModelRequest.PlanEntry
-	80, // 4: vxpu.RegisterModelRequest.golden:type_name -> vxpu.plan.v1alpha1.GoldenFile
-	78, // 5: vxpu.RegisterModelRequest.plan_file:type_name -> vxpu.plan.v1alpha1.PlanFile
-	79, // 6: vxpu.RegisterModelRequest.goal:type_name -> vxpu.plan.v1alpha1.PlanGoal
+	77, // 0: vxpu.LoadModelRequest.plan:type_name -> vxpu.LoadModelRequest.PlanEntry
+	79, // 1: vxpu.LoadModelRequest.plan_file:type_name -> vxpu.plan.v1alpha1.PlanFile
+	80, // 2: vxpu.LoadModelRequest.goal:type_name -> vxpu.plan.v1alpha1.PlanGoal
+	78, // 3: vxpu.RegisterModelRequest.plan:type_name -> vxpu.RegisterModelRequest.PlanEntry
+	81, // 4: vxpu.RegisterModelRequest.golden:type_name -> vxpu.plan.v1alpha1.GoldenFile
+	79, // 5: vxpu.RegisterModelRequest.plan_file:type_name -> vxpu.plan.v1alpha1.PlanFile
+	80, // 6: vxpu.RegisterModelRequest.goal:type_name -> vxpu.plan.v1alpha1.PlanGoal
 	4,  // 7: vxpu.ModelInfo.phase:type_name -> vxpu.InstancePhase
 	15, // 8: vxpu.ListModelsResponse.models:type_name -> vxpu.ModelInfo
 	0,  // 9: vxpu.Job.phase:type_name -> vxpu.JobPhase
@@ -7227,98 +7385,100 @@ var file_proto_vxpu_proto_depIdxs = []int32{
 	31, // 23: vxpu.ExecuteRequest.request:type_name -> vxpu.GenerateRequest
 	1,  // 24: vxpu.ExecuteRequest.telemetry:type_name -> vxpu.Telemetry
 	32, // 25: vxpu.ExecuteResponse.response:type_name -> vxpu.GenerateResponse
-	78, // 26: vxpu.ExecuteResponse.run_record:type_name -> vxpu.plan.v1alpha1.PlanFile
+	79, // 26: vxpu.ExecuteResponse.run_record:type_name -> vxpu.plan.v1alpha1.PlanFile
 	35, // 27: vxpu.ExecuteResponse.decode_profile:type_name -> vxpu.DecodeKernelProfile
 	3,  // 28: vxpu.ServeRangeResponse.state:type_name -> vxpu.LoadState
 	3,  // 29: vxpu.GetLoadResponse.state:type_name -> vxpu.LoadState
 	52, // 30: vxpu.TokenizeChatRequest.messages:type_name -> vxpu.ChatMessage
-	78, // 31: vxpu.CompileRequest.plan:type_name -> vxpu.plan.v1alpha1.PlanFile
-	81, // 32: vxpu.CompileRequest.packages:type_name -> vxpu.plan.v1alpha1.Package
-	82, // 33: vxpu.CompileResponse.report:type_name -> vxpu.plan.v1alpha1.PackageReport
-	78, // 34: vxpu.CompileBodiesRequest.plan:type_name -> vxpu.plan.v1alpha1.PlanFile
+	79, // 31: vxpu.CompileRequest.plan:type_name -> vxpu.plan.v1alpha1.PlanFile
+	82, // 32: vxpu.CompileRequest.packages:type_name -> vxpu.plan.v1alpha1.Package
+	83, // 33: vxpu.CompileResponse.report:type_name -> vxpu.plan.v1alpha1.PackageReport
+	79, // 34: vxpu.CompileBodiesRequest.plan:type_name -> vxpu.plan.v1alpha1.PlanFile
 	59, // 35: vxpu.CompileBodiesRequest.targets:type_name -> vxpu.BodyCompileTarget
-	83, // 36: vxpu.CompileBodiesResponse.outcomes:type_name -> vxpu.plan.v1alpha1.BodyCompileOutcome
-	4,  // 37: vxpu.FleetInstance.phase:type_name -> vxpu.InstancePhase
-	62, // 38: vxpu.RouterStatus.models:type_name -> vxpu.FleetModel
-	63, // 39: vxpu.RouterStatus.instances:type_name -> vxpu.FleetInstance
-	65, // 40: vxpu.InstanceEstimates.estimates:type_name -> vxpu.HardwareEstimate
-	67, // 41: vxpu.BenchmarkSummary.modes:type_name -> vxpu.BenchmarkModeResult
-	65, // 42: vxpu.ModelDetail.estimates:type_name -> vxpu.HardwareEstimate
-	68, // 43: vxpu.ModelDetail.benchmarks:type_name -> vxpu.BenchmarkSummary
-	69, // 44: vxpu.ModelDetail.measured:type_name -> vxpu.MeasuredHardwarePoint
-	63, // 45: vxpu.ModelDetail.instances:type_name -> vxpu.FleetInstance
-	6,  // 46: vxpu.ExplainNode.kind:type_name -> vxpu.ExplainNodeKind
-	8,  // 47: vxpu.ExplainNode.bottleneck:type_name -> vxpu.ExplainBottleneck
-	84, // 48: vxpu.ExplainNode.segment_run:type_name -> vxpu.plan.v1alpha1.SegmentRun
-	72, // 49: vxpu.ExplainNode.children:type_name -> vxpu.ExplainNode
-	72, // 50: vxpu.ExplainNode.member_layers:type_name -> vxpu.ExplainNode
-	7,  // 51: vxpu.ExplainNode.attribution_method:type_name -> vxpu.ExplainAttributionMethod
-	9,  // 52: vxpu.ExplainTree.derivation:type_name -> vxpu.ExplainDerivation
-	72, // 53: vxpu.ExplainTree.root:type_name -> vxpu.ExplainNode
-	5,  // 54: vxpu.ModelHardwarePlan.source:type_name -> vxpu.HardwarePlanSource
-	65, // 55: vxpu.ModelHardwarePlan.estimate:type_name -> vxpu.HardwareEstimate
-	71, // 56: vxpu.ModelHardwarePlan.timing_parts:type_name -> vxpu.TimingPart
-	69, // 57: vxpu.ModelHardwarePlan.measured:type_name -> vxpu.MeasuredHardwarePoint
-	85, // 58: vxpu.ModelHardwarePlan.tree:type_name -> vxpu.plan.v1alpha1.ModelTree
-	73, // 59: vxpu.ModelHardwarePlan.explain_tree:type_name -> vxpu.ExplainTree
-	68, // 60: vxpu.StaticSnapshotMetadata.benchmarks:type_name -> vxpu.BenchmarkSummary
-	10, // 61: vxpu.Engine.LoadModel:input_type -> vxpu.LoadModelRequest
-	12, // 62: vxpu.Engine.RegisterModel:input_type -> vxpu.RegisterModelRequest
-	14, // 63: vxpu.Engine.ListModels:input_type -> vxpu.ListModelsRequest
-	20, // 64: vxpu.Engine.StartImportJob:input_type -> vxpu.StartImportJobRequest
-	21, // 65: vxpu.Engine.GetJob:input_type -> vxpu.GetJobRequest
-	22, // 66: vxpu.Engine.ListJobs:input_type -> vxpu.ListJobsRequest
-	24, // 67: vxpu.Engine.NewSession:input_type -> vxpu.NewSessionRequest
-	26, // 68: vxpu.Engine.Chat:input_type -> vxpu.ChatRequest
-	31, // 69: vxpu.Engine.Generate:input_type -> vxpu.GenerateRequest
-	38, // 70: vxpu.Engine.GetModelStats:input_type -> vxpu.GetModelStatsRequest
-	42, // 71: vxpu.Engine.ExplainModel:input_type -> vxpu.ExplainModelRequest
-	53, // 72: vxpu.Engine.TokenizeChat:input_type -> vxpu.TokenizeChatRequest
-	55, // 73: vxpu.Engine.GetVocab:input_type -> vxpu.GetVocabRequest
-	10, // 74: vxpu.Executor.LoadModel:input_type -> vxpu.LoadModelRequest
-	24, // 75: vxpu.Executor.NewSession:input_type -> vxpu.NewSessionRequest
-	29, // 76: vxpu.Executor.ExecuteChat:input_type -> vxpu.ExecuteChatRequest
-	36, // 77: vxpu.Executor.Execute:input_type -> vxpu.ExecuteRequest
-	40, // 78: vxpu.Executor.Describe:input_type -> vxpu.DescribeRequest
-	44, // 79: vxpu.Executor.DescribeNodes:input_type -> vxpu.DescribeNodesRequest
-	46, // 80: vxpu.Executor.ServeNodes:input_type -> vxpu.ServeNodesRequest
-	48, // 81: vxpu.Executor.ServeRange:input_type -> vxpu.ServeRangeRequest
-	50, // 82: vxpu.Executor.GetLoad:input_type -> vxpu.GetLoadRequest
-	53, // 83: vxpu.Executor.TokenizeChat:input_type -> vxpu.TokenizeChatRequest
-	55, // 84: vxpu.Executor.GetVocab:input_type -> vxpu.GetVocabRequest
-	57, // 85: vxpu.Compiler.Compile:input_type -> vxpu.CompileRequest
-	60, // 86: vxpu.Compiler.CompileBodies:input_type -> vxpu.CompileBodiesRequest
-	11, // 87: vxpu.Engine.LoadModel:output_type -> vxpu.LoadModelResponse
-	13, // 88: vxpu.Engine.RegisterModel:output_type -> vxpu.RegisterModelResponse
-	16, // 89: vxpu.Engine.ListModels:output_type -> vxpu.ListModelsResponse
-	19, // 90: vxpu.Engine.StartImportJob:output_type -> vxpu.Job
-	19, // 91: vxpu.Engine.GetJob:output_type -> vxpu.Job
-	23, // 92: vxpu.Engine.ListJobs:output_type -> vxpu.ListJobsResponse
-	25, // 93: vxpu.Engine.NewSession:output_type -> vxpu.NewSessionResponse
-	28, // 94: vxpu.Engine.Chat:output_type -> vxpu.ChatResponse
-	32, // 95: vxpu.Engine.Generate:output_type -> vxpu.GenerateResponse
-	39, // 96: vxpu.Engine.GetModelStats:output_type -> vxpu.GetModelStatsResponse
-	43, // 97: vxpu.Engine.ExplainModel:output_type -> vxpu.ExplainModelResponse
-	54, // 98: vxpu.Engine.TokenizeChat:output_type -> vxpu.TokenizeChatResponse
-	56, // 99: vxpu.Engine.GetVocab:output_type -> vxpu.GetVocabResponse
-	11, // 100: vxpu.Executor.LoadModel:output_type -> vxpu.LoadModelResponse
-	25, // 101: vxpu.Executor.NewSession:output_type -> vxpu.NewSessionResponse
-	30, // 102: vxpu.Executor.ExecuteChat:output_type -> vxpu.ExecuteChatResponse
-	37, // 103: vxpu.Executor.Execute:output_type -> vxpu.ExecuteResponse
-	41, // 104: vxpu.Executor.Describe:output_type -> vxpu.DescribeResponse
-	45, // 105: vxpu.Executor.DescribeNodes:output_type -> vxpu.DescribeNodesResponse
-	47, // 106: vxpu.Executor.ServeNodes:output_type -> vxpu.ServeNodesResponse
-	49, // 107: vxpu.Executor.ServeRange:output_type -> vxpu.ServeRangeResponse
-	51, // 108: vxpu.Executor.GetLoad:output_type -> vxpu.GetLoadResponse
-	54, // 109: vxpu.Executor.TokenizeChat:output_type -> vxpu.TokenizeChatResponse
-	56, // 110: vxpu.Executor.GetVocab:output_type -> vxpu.GetVocabResponse
-	58, // 111: vxpu.Compiler.Compile:output_type -> vxpu.CompileResponse
-	61, // 112: vxpu.Compiler.CompileBodies:output_type -> vxpu.CompileBodiesResponse
-	87, // [87:113] is the sub-list for method output_type
-	61, // [61:87] is the sub-list for method input_type
-	61, // [61:61] is the sub-list for extension type_name
-	61, // [61:61] is the sub-list for extension extendee
-	0,  // [0:61] is the sub-list for field type_name
+	84, // 36: vxpu.CompileBodiesResponse.outcomes:type_name -> vxpu.plan.v1alpha1.BodyCompileOutcome
+	62, // 37: vxpu.FleetModel.active_hardware:type_name -> vxpu.ModelHardwareSummary
+	4,  // 38: vxpu.FleetInstance.phase:type_name -> vxpu.InstancePhase
+	63, // 39: vxpu.RouterStatus.models:type_name -> vxpu.FleetModel
+	64, // 40: vxpu.RouterStatus.instances:type_name -> vxpu.FleetInstance
+	66, // 41: vxpu.InstanceEstimates.estimates:type_name -> vxpu.HardwareEstimate
+	68, // 42: vxpu.BenchmarkSummary.modes:type_name -> vxpu.BenchmarkModeResult
+	66, // 43: vxpu.ModelDetail.estimates:type_name -> vxpu.HardwareEstimate
+	69, // 44: vxpu.ModelDetail.benchmarks:type_name -> vxpu.BenchmarkSummary
+	70, // 45: vxpu.ModelDetail.measured:type_name -> vxpu.MeasuredHardwarePoint
+	64, // 46: vxpu.ModelDetail.instances:type_name -> vxpu.FleetInstance
+	62, // 47: vxpu.ModelDetail.active_hardware:type_name -> vxpu.ModelHardwareSummary
+	6,  // 48: vxpu.ExplainNode.kind:type_name -> vxpu.ExplainNodeKind
+	8,  // 49: vxpu.ExplainNode.bottleneck:type_name -> vxpu.ExplainBottleneck
+	85, // 50: vxpu.ExplainNode.segment_run:type_name -> vxpu.plan.v1alpha1.SegmentRun
+	73, // 51: vxpu.ExplainNode.children:type_name -> vxpu.ExplainNode
+	73, // 52: vxpu.ExplainNode.member_layers:type_name -> vxpu.ExplainNode
+	7,  // 53: vxpu.ExplainNode.attribution_method:type_name -> vxpu.ExplainAttributionMethod
+	9,  // 54: vxpu.ExplainTree.derivation:type_name -> vxpu.ExplainDerivation
+	73, // 55: vxpu.ExplainTree.root:type_name -> vxpu.ExplainNode
+	5,  // 56: vxpu.ModelHardwarePlan.source:type_name -> vxpu.HardwarePlanSource
+	66, // 57: vxpu.ModelHardwarePlan.estimate:type_name -> vxpu.HardwareEstimate
+	72, // 58: vxpu.ModelHardwarePlan.timing_parts:type_name -> vxpu.TimingPart
+	70, // 59: vxpu.ModelHardwarePlan.measured:type_name -> vxpu.MeasuredHardwarePoint
+	86, // 60: vxpu.ModelHardwarePlan.tree:type_name -> vxpu.plan.v1alpha1.ModelTree
+	74, // 61: vxpu.ModelHardwarePlan.explain_tree:type_name -> vxpu.ExplainTree
+	69, // 62: vxpu.StaticSnapshotMetadata.benchmarks:type_name -> vxpu.BenchmarkSummary
+	10, // 63: vxpu.Engine.LoadModel:input_type -> vxpu.LoadModelRequest
+	12, // 64: vxpu.Engine.RegisterModel:input_type -> vxpu.RegisterModelRequest
+	14, // 65: vxpu.Engine.ListModels:input_type -> vxpu.ListModelsRequest
+	20, // 66: vxpu.Engine.StartImportJob:input_type -> vxpu.StartImportJobRequest
+	21, // 67: vxpu.Engine.GetJob:input_type -> vxpu.GetJobRequest
+	22, // 68: vxpu.Engine.ListJobs:input_type -> vxpu.ListJobsRequest
+	24, // 69: vxpu.Engine.NewSession:input_type -> vxpu.NewSessionRequest
+	26, // 70: vxpu.Engine.Chat:input_type -> vxpu.ChatRequest
+	31, // 71: vxpu.Engine.Generate:input_type -> vxpu.GenerateRequest
+	38, // 72: vxpu.Engine.GetModelStats:input_type -> vxpu.GetModelStatsRequest
+	42, // 73: vxpu.Engine.ExplainModel:input_type -> vxpu.ExplainModelRequest
+	53, // 74: vxpu.Engine.TokenizeChat:input_type -> vxpu.TokenizeChatRequest
+	55, // 75: vxpu.Engine.GetVocab:input_type -> vxpu.GetVocabRequest
+	10, // 76: vxpu.Executor.LoadModel:input_type -> vxpu.LoadModelRequest
+	24, // 77: vxpu.Executor.NewSession:input_type -> vxpu.NewSessionRequest
+	29, // 78: vxpu.Executor.ExecuteChat:input_type -> vxpu.ExecuteChatRequest
+	36, // 79: vxpu.Executor.Execute:input_type -> vxpu.ExecuteRequest
+	40, // 80: vxpu.Executor.Describe:input_type -> vxpu.DescribeRequest
+	44, // 81: vxpu.Executor.DescribeNodes:input_type -> vxpu.DescribeNodesRequest
+	46, // 82: vxpu.Executor.ServeNodes:input_type -> vxpu.ServeNodesRequest
+	48, // 83: vxpu.Executor.ServeRange:input_type -> vxpu.ServeRangeRequest
+	50, // 84: vxpu.Executor.GetLoad:input_type -> vxpu.GetLoadRequest
+	53, // 85: vxpu.Executor.TokenizeChat:input_type -> vxpu.TokenizeChatRequest
+	55, // 86: vxpu.Executor.GetVocab:input_type -> vxpu.GetVocabRequest
+	57, // 87: vxpu.Compiler.Compile:input_type -> vxpu.CompileRequest
+	60, // 88: vxpu.Compiler.CompileBodies:input_type -> vxpu.CompileBodiesRequest
+	11, // 89: vxpu.Engine.LoadModel:output_type -> vxpu.LoadModelResponse
+	13, // 90: vxpu.Engine.RegisterModel:output_type -> vxpu.RegisterModelResponse
+	16, // 91: vxpu.Engine.ListModels:output_type -> vxpu.ListModelsResponse
+	19, // 92: vxpu.Engine.StartImportJob:output_type -> vxpu.Job
+	19, // 93: vxpu.Engine.GetJob:output_type -> vxpu.Job
+	23, // 94: vxpu.Engine.ListJobs:output_type -> vxpu.ListJobsResponse
+	25, // 95: vxpu.Engine.NewSession:output_type -> vxpu.NewSessionResponse
+	28, // 96: vxpu.Engine.Chat:output_type -> vxpu.ChatResponse
+	32, // 97: vxpu.Engine.Generate:output_type -> vxpu.GenerateResponse
+	39, // 98: vxpu.Engine.GetModelStats:output_type -> vxpu.GetModelStatsResponse
+	43, // 99: vxpu.Engine.ExplainModel:output_type -> vxpu.ExplainModelResponse
+	54, // 100: vxpu.Engine.TokenizeChat:output_type -> vxpu.TokenizeChatResponse
+	56, // 101: vxpu.Engine.GetVocab:output_type -> vxpu.GetVocabResponse
+	11, // 102: vxpu.Executor.LoadModel:output_type -> vxpu.LoadModelResponse
+	25, // 103: vxpu.Executor.NewSession:output_type -> vxpu.NewSessionResponse
+	30, // 104: vxpu.Executor.ExecuteChat:output_type -> vxpu.ExecuteChatResponse
+	37, // 105: vxpu.Executor.Execute:output_type -> vxpu.ExecuteResponse
+	41, // 106: vxpu.Executor.Describe:output_type -> vxpu.DescribeResponse
+	45, // 107: vxpu.Executor.DescribeNodes:output_type -> vxpu.DescribeNodesResponse
+	47, // 108: vxpu.Executor.ServeNodes:output_type -> vxpu.ServeNodesResponse
+	49, // 109: vxpu.Executor.ServeRange:output_type -> vxpu.ServeRangeResponse
+	51, // 110: vxpu.Executor.GetLoad:output_type -> vxpu.GetLoadResponse
+	54, // 111: vxpu.Executor.TokenizeChat:output_type -> vxpu.TokenizeChatResponse
+	56, // 112: vxpu.Executor.GetVocab:output_type -> vxpu.GetVocabResponse
+	58, // 113: vxpu.Compiler.Compile:output_type -> vxpu.CompileResponse
+	61, // 114: vxpu.Compiler.CompileBodies:output_type -> vxpu.CompileBodiesResponse
+	89, // [89:115] is the sub-list for method output_type
+	63, // [63:89] is the sub-list for method input_type
+	63, // [63:63] is the sub-list for extension type_name
+	63, // [63:63] is the sub-list for extension extendee
+	0,  // [0:63] is the sub-list for field type_name
 }
 
 func init() { file_proto_vxpu_proto_init() }
@@ -7331,15 +7491,15 @@ func file_proto_vxpu_proto_init() {
 	file_proto_vxpu_proto_msgTypes[17].OneofWrappers = []any{}
 	file_proto_vxpu_proto_msgTypes[21].OneofWrappers = []any{}
 	file_proto_vxpu_proto_msgTypes[43].OneofWrappers = []any{}
-	file_proto_vxpu_proto_msgTypes[62].OneofWrappers = []any{}
 	file_proto_vxpu_proto_msgTypes[63].OneofWrappers = []any{}
+	file_proto_vxpu_proto_msgTypes[64].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_vxpu_proto_rawDesc), len(file_proto_vxpu_proto_rawDesc)),
 			NumEnums:      10,
-			NumMessages:   68,
+			NumMessages:   69,
 			NumExtensions: 0,
 			NumServices:   3,
 		},
