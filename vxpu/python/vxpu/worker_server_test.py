@@ -20,8 +20,12 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 import gc
+import hashlib
+import json
+import os
 import struct
 import sys
+import tempfile
 import threading
 import time
 import types
@@ -768,6 +772,340 @@ class TestWorkerServicerGRPC(unittest.TestCase):
 
         self.assertEqual(set(session.tensors.keys()), tensors_before)
         self.assertEqual(session.next_handle, next_handle_before)
+
+
+def _write_safetensors_blob(blob_dir: str, tensors: dict[str, torch.Tensor]) -> str:
+    dtype_tags: dict[torch.dtype, str] = {
+        torch.float32: "F32",
+        torch.bfloat16: "BF16",
+        torch.int8: "I8",
+    }
+    header: dict[str, object] = {"__metadata__": {"format": "pt"}}
+    chunks: list[bytes] = []
+    offset = 0
+    for name, tensor in tensors.items():
+        raw = worker_server.tensor_to_bytes(tensor)
+        header[name] = {
+            "dtype": dtype_tags[tensor.dtype],
+            "shape": list(tensor.shape),
+            "data_offsets": [offset, offset + len(raw)],
+        }
+        chunks.append(raw)
+        offset += len(raw)
+    header_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    payload = struct.pack("<Q", len(header_bytes)) + header_bytes + b"".join(chunks)
+    sha = hashlib.sha256(payload).hexdigest()
+    with open(os.path.join(blob_dir, sha), "wb") as f:
+        f.write(payload)
+    return sha
+
+
+@unittest.skipUnless(_has_torch, "requires torch")
+class TestWorkerLoadModelWeights(unittest.TestCase):
+    """Tests loading staged safetensors shards into read-only TensorWorker handles."""
+
+    def test_load_weights_ops_readonly_sharing_and_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as blob_dir:
+            w = torch.tensor([[1.0, 2.0, -1.0], [0.5, -1.5, 3.0]], dtype=torch.float32)
+            b = torch.tensor([0.25, -0.5], dtype=torch.bfloat16)
+            q = torch.tensor([-4, 7], dtype=torch.int8)
+            empty = torch.empty((0, 2), dtype=torch.float32)
+            sha1 = _write_safetensors_blob(blob_dir, {"layer.weight": w, "layer.empty": empty})
+            sha2 = _write_safetensors_blob(blob_dir, {"layer.bias": b, "layer.q": q})
+            shards = [
+                worker_pb2.WeightShard(sha256=sha1, filename="shard-1.safetensors"),
+                worker_pb2.WeightShard(sha256=sha2, filename="shard-2.safetensors"),
+            ]
+
+            server, servicer = worker_server.create_server(
+                max_workers=2, device="cpu", keep_alive_s=0, blob_dir=blob_dir
+            )
+            port = server.add_insecure_port("127.0.0.1:0")
+            server.start()
+            channel = grpc.insecure_channel(f"127.0.0.1:{port}")
+            try:
+                stub = worker_pb2_grpc.TensorWorkerStub(channel)
+                sid1 = stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+                sid2 = stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+
+                # Selective load returns only requested tensors sorted by name.
+                sel = stub.LoadModelWeights(
+                    worker_pb2.LoadModelWeightsRequest(
+                        session_id=sid1,
+                        names=["layer.bias", "layer.weight"],
+                        shards=shards,
+                    )
+                )
+                self.assertEqual([item.name for item in sel.weights], ["layer.bias", "layer.weight"])
+                by_name = {item.name: item.tensor for item in sel.weights}
+                self.assertTrue(by_name["layer.weight"].read_only)
+                self.assertEqual(list(by_name["layer.weight"].shape), [2, 3])
+                self.assertEqual(by_name["layer.weight"].dtype, "float32")
+                self.assertEqual(by_name["layer.bias"].dtype, "bfloat16")
+
+                # Full load in session 2 shares immutable tensors with session 1.
+                full = stub.LoadModelWeights(
+                    worker_pb2.LoadModelWeightsRequest(session_id=sid2, shards=shards)
+                )
+                self.assertEqual(
+                    [item.name for item in full.weights],
+                    ["layer.bias", "layer.empty", "layer.q", "layer.weight"],
+                )
+                h_w1 = by_name["layer.weight"].handle
+                h_b1 = by_name["layer.bias"].handle
+                full_map = {item.name: item.tensor for item in full.weights}
+                self.assertIs(
+                    servicer._sessions[sid1].tensors[h_w1],  # pyright: ignore[reportPrivateUsage]
+                    servicer._sessions[sid2].tensors[full_map["layer.weight"].handle],  # pyright: ignore[reportPrivateUsage]
+                )
+
+                # RunOp and DefineFunction/CallFunction work seamlessly against loaded weights.
+                x = torch.tensor([[1.0, -2.0, 0.5]], dtype=torch.float32)
+                h_x = stub.PutTensor(
+                    worker_pb2.PutTensorRequest(
+                        session_id=sid1,
+                        shape=list(x.shape),
+                        dtype="float32",
+                        data=worker_server.tensor_to_bytes(x),
+                    )
+                ).tensor.handle
+                wt_view = stub.RunOp(
+                    worker_pb2.RunOpRequest(
+                        session_id=sid1,
+                        op="aten.t.default",
+                        args=[worker_pb2.OpArg(tensor_handle=h_w1)],
+                    )
+                ).result.tensor
+                self.assertTrue(wt_view.read_only)
+
+                fn = stub.DefineFunction(
+                    worker_pb2.DefineFunctionRequest(
+                        session_id=sid1,
+                        name="linear_bf16_bias",
+                        num_inputs=3,
+                        ops=[
+                            worker_pb2.FunctionOp(
+                                op="aten.t.default", args=[worker_pb2.OpArg(value_slot=1)]
+                            ),
+                            worker_pb2.FunctionOp(
+                                op="aten.mm.default",
+                                args=[
+                                    worker_pb2.OpArg(value_slot=0),
+                                    worker_pb2.OpArg(value_slot=3),
+                                ],
+                            ),
+                            worker_pb2.FunctionOp(
+                                op="aten._to_copy.default",
+                                args=[worker_pb2.OpArg(value_slot=2)],
+                                kwargs=[
+                                    worker_pb2.NamedOpArg(
+                                        name="dtype", value=worker_pb2.OpArg(dtype_val="float32")
+                                    )
+                                ],
+                            ),
+                            worker_pb2.FunctionOp(
+                                op="aten.add.Tensor",
+                                args=[
+                                    worker_pb2.OpArg(value_slot=4),
+                                    worker_pb2.OpArg(value_slot=5),
+                                ],
+                            ),
+                        ],
+                        output_slots=[6],
+                    )
+                )
+                call_out = stub.CallFunction(
+                    worker_pb2.CallFunctionRequest(
+                        session_id=sid1, handle=fn.handle, input_handles=[h_x, h_w1, h_b1]
+                    )
+                ).outputs[0]
+                self.assertFalse(call_out.read_only)
+                got = stub.GetTensor(
+                    worker_pb2.GetTensorRequest(session_id=sid1, handle=call_out.handle)
+                )
+                out_t = worker_server.bytes_to_tensor(
+                    got.data, list(got.tensor.shape), got.tensor.dtype, torch.device("cpu")
+                )
+                torch.testing.assert_close(out_t, x @ w.t() + b.to(torch.float32))
+
+                # Read-only protection blocks direct and view-based mutations in RunOp and CallFunction.
+                mut_fn = stub.DefineFunction(
+                    worker_pb2.DefineFunctionRequest(
+                        session_id=sid1,
+                        num_inputs=1,
+                        ops=[
+                            worker_pb2.FunctionOp(
+                                op="aten.t.default", args=[worker_pb2.OpArg(value_slot=0)]
+                            ),
+                            worker_pb2.FunctionOp(
+                                op="aten.zero_.default", args=[worker_pb2.OpArg(value_slot=1)]
+                            ),
+                        ],
+                        output_slots=[2],
+                    )
+                )
+                for label, call in [
+                    (
+                        "RunOp in-place on weight",
+                        lambda: stub.RunOp(
+                            worker_pb2.RunOpRequest(
+                                session_id=sid1,
+                                op="aten.zero_.default",
+                                args=[worker_pb2.OpArg(tensor_handle=h_w1)],
+                            )
+                        ),
+                    ),
+                    (
+                        "RunOp in-place on view",
+                        lambda: stub.RunOp(
+                            worker_pb2.RunOpRequest(
+                                session_id=sid1,
+                                op="aten.zero_.default",
+                                args=[worker_pb2.OpArg(tensor_handle=wt_view.handle)],
+                            )
+                        ),
+                    ),
+                    (
+                        "CallFunction in-place via view",
+                        lambda: stub.CallFunction(
+                            worker_pb2.CallFunctionRequest(
+                                session_id=sid1, handle=mut_fn.handle, input_handles=[h_w1]
+                            )
+                        ),
+                    ),
+                ]:
+                    with self.assertRaises(grpc.RpcError, msg=label) as ctx:
+                        call()
+                    self.assertEqual(ctx.exception.code(), grpc.StatusCode.FAILED_PRECONDITION, msg=label)
+
+                # Cloning a read-only weight yields a writable handle.
+                cloned = stub.RunOp(
+                    worker_pb2.RunOpRequest(
+                        session_id=sid1,
+                        op="aten.clone.default",
+                        args=[worker_pb2.OpArg(tensor_handle=h_w1)],
+                    )
+                ).result.tensor
+                self.assertFalse(cloned.read_only)
+                stub.RunOp(
+                    worker_pb2.RunOpRequest(
+                        session_id=sid1,
+                        op="aten.zero_.default",
+                        args=[worker_pb2.OpArg(tensor_handle=cloned.handle)],
+                    )
+                )
+
+                # Original weight values remain untouched after failed mutations and clone mutation.
+                got_w = stub.GetTensor(worker_pb2.GetTensorRequest(session_id=sid1, handle=h_w1))
+                self.assertTrue(got_w.tensor.read_only)
+                torch.testing.assert_close(
+                    worker_server.bytes_to_tensor(
+                        got_w.data, list(got_w.tensor.shape), got_w.tensor.dtype, torch.device("cpu")
+                    ),
+                    w,
+                )
+
+                # FreeTensors and CloseSession release weight handles cleanly.
+                self.assertEqual(
+                    stub.FreeTensors(
+                        worker_pb2.FreeTensorsRequest(session_id=sid1, handles=[h_w1, wt_view.handle])
+                    ).freed_count,
+                    2,
+                )
+                self.assertEqual(
+                    stub.CloseSession(worker_pb2.CloseSessionRequest(session_id=sid2)).freed_tensors,
+                    4,
+                )
+            finally:
+                channel.close()
+                server.stop(grace=1)
+                servicer.close()
+
+    def test_load_weights_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as blob_dir:
+            sha1 = _write_safetensors_blob(blob_dir, {"dup": torch.zeros(2, dtype=torch.float32)})
+            sha2 = _write_safetensors_blob(blob_dir, {"dup": torch.ones(2, dtype=torch.float32)})
+            missing_sha = "0" * 64
+
+            # Server without --blob-dir rejects LoadModelWeights with FAILED_PRECONDITION.
+            no_dir_srv, no_dir_servicer = worker_server.create_server(max_workers=1, device="cpu", keep_alive_s=0)
+            no_dir_port = no_dir_srv.add_insecure_port("127.0.0.1:0")
+            no_dir_srv.start()
+            no_dir_ch = grpc.insecure_channel(f"127.0.0.1:{no_dir_port}")
+            try:
+                no_dir_stub = worker_pb2_grpc.TensorWorkerStub(no_dir_ch)
+                sid0 = no_dir_stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+                with self.assertRaises(grpc.RpcError) as ctx:
+                    no_dir_stub.LoadModelWeights(
+                        worker_pb2.LoadModelWeightsRequest(
+                            session_id=sid0, shards=[worker_pb2.WeightShard(sha256=sha1)]
+                        )
+                    )
+                self.assertEqual(ctx.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+            finally:
+                no_dir_ch.close()
+                no_dir_srv.stop(grace=1)
+                no_dir_servicer.close()
+
+            server, servicer = worker_server.create_server(
+                max_workers=1, device="cpu", keep_alive_s=0, blob_dir=blob_dir
+            )
+            port = server.add_insecure_port("127.0.0.1:0")
+            server.start()
+            channel = grpc.insecure_channel(f"127.0.0.1:{port}")
+            try:
+                stub = worker_pb2_grpc.TensorWorkerStub(channel)
+                sid = stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+                cases: list[tuple[str, worker_pb2.LoadModelWeightsRequest, grpc.StatusCode]] = [
+                    ("empty shards", worker_pb2.LoadModelWeightsRequest(session_id=sid), grpc.StatusCode.INVALID_ARGUMENT),
+                    (
+                        "invalid sha256",
+                        worker_pb2.LoadModelWeightsRequest(
+                            session_id=sid, shards=[worker_pb2.WeightShard(sha256="../escape")]
+                        ),
+                        grpc.StatusCode.INVALID_ARGUMENT,
+                    ),
+                    (
+                        "missing blob file",
+                        worker_pb2.LoadModelWeightsRequest(
+                            session_id=sid, shards=[worker_pb2.WeightShard(sha256=missing_sha)]
+                        ),
+                        grpc.StatusCode.NOT_FOUND,
+                    ),
+                    (
+                        "missing requested name",
+                        worker_pb2.LoadModelWeightsRequest(
+                            session_id=sid,
+                            names=["absent"],
+                            shards=[worker_pb2.WeightShard(sha256=sha1)],
+                        ),
+                        grpc.StatusCode.NOT_FOUND,
+                    ),
+                    (
+                        "duplicate tensor across shards",
+                        worker_pb2.LoadModelWeightsRequest(
+                            session_id=sid,
+                            shards=[
+                                worker_pb2.WeightShard(sha256=sha1),
+                                worker_pb2.WeightShard(sha256=sha2),
+                            ],
+                        ),
+                        grpc.StatusCode.INVALID_ARGUMENT,
+                    ),
+                ]
+                for label, req, want_code in cases:
+                    with self.assertRaises(grpc.RpcError, msg=label) as ctx:
+                        stub.LoadModelWeights(req)
+                    self.assertEqual(ctx.exception.code(), want_code, msg=label)
+                # Failed loads leave no partial handles in the session.
+                self.assertEqual(
+                    stub.CloseSession(worker_pb2.CloseSessionRequest(session_id=sid)).freed_tensors,
+                    0,
+                )
+            finally:
+                channel.close()
+                server.stop(grace=1)
+                servicer.close()
 
 
 @unittest.skipUnless(_has_torch, "requires torch")
