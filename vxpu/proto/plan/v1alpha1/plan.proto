@@ -709,6 +709,12 @@ enum SegmentRun {
   // ahead-of-time compilation is selected on GPU targets (such as NVIDIA L4,
   // VXPU_SEGMENT_RUNTIME="aoti" and VXPU_SEGMENT_GRAPH=True).
   SEGMENT_RUN_CAPTURED = 4;
+
+  // SEGMENT_RUN_XLA lowers custom vXPU operations into XLA-compatible PyTorch ops and
+  // compiles the segment with OpenXLA (torch.compile with the openxla backend) on TPU
+  // devices. Dense segments on Cloud TPU targets use this mode instead of AOTInductor
+  // packages or CUDA graph capture, so package_key must remain empty.
+  SEGMENT_RUN_XLA = 5;
 }
 
 // ValueKind classifies a value read or written by a segment according to its lifecycle.

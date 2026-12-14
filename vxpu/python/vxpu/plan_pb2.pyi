@@ -48,6 +48,7 @@ class SegmentRun(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     SEGMENT_RUN_JIT: _ClassVar[SegmentRun]
     SEGMENT_RUN_PACKAGE: _ClassVar[SegmentRun]
     SEGMENT_RUN_CAPTURED: _ClassVar[SegmentRun]
+    SEGMENT_RUN_XLA: _ClassVar[SegmentRun]
 
 class ValueKind(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
@@ -71,6 +72,7 @@ SEGMENT_RUN_PLAIN_TORCH: SegmentRun
 SEGMENT_RUN_JIT: SegmentRun
 SEGMENT_RUN_PACKAGE: SegmentRun
 SEGMENT_RUN_CAPTURED: SegmentRun
+SEGMENT_RUN_XLA: SegmentRun
 VALUE_KIND_UNSPECIFIED: ValueKind
 VALUE_KIND_STEP_INPUT: ValueKind
 VALUE_KIND_RESIDENT: ValueKind
