@@ -651,8 +651,7 @@ func resolveBenchmarkMachine(bench *pb.BenchmarkSummary, estimates []*pb.Hardwar
 			if matchedMachine == "" {
 				matchedMachine = inst.GetMachine()
 			} else if matchedMachine != inst.GetMachine() {
-				matchedMachine = ""
-				break
+				return ""
 			}
 		}
 	}
@@ -705,7 +704,7 @@ func matchCatalogAcceleratorMachine(rawAccel, device string, estimates []*pb.Har
 	if accelName == "" {
 		return ""
 	}
-	var bestCurrent *pb.HardwareEstimate
+	var current string
 	for _, e := range estimates {
 		if !e.GetIsCurrent() || estimateDevice(e) != device {
 			continue
@@ -713,12 +712,14 @@ func matchCatalogAcceleratorMachine(rawAccel, device string, estimates []*pb.Har
 		if !strings.Contains(strings.ToLower(e.GetAccelerator()), accelName) {
 			continue
 		}
-		if bestCurrent == nil || isBetterGPUFallback(e, bestCurrent) {
-			bestCurrent = e
+		if current == "" {
+			current = e.GetMachine()
+		} else if current != e.GetMachine() {
+			return ""
 		}
 	}
-	if bestCurrent != nil {
-		return bestCurrent.GetMachine()
+	if current != "" {
+		return current
 	}
 	var best *pb.HardwareEstimate
 	for _, e := range estimates {

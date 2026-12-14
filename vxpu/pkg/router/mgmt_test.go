@@ -1184,6 +1184,32 @@ func TestMatchCatalogMachineByKind(t *testing.T) {
 	if got := matchCatalogMachineByKind("gpu:nvidia l4", estimates); got != "g2-standard-24" {
 		t.Errorf("matchCatalogMachineByKind(\"gpu:nvidia l4\") = %q, want feasible g2-standard-24", got)
 	}
+
+	// Ambiguous same-card active machines must leave a Machine-less benchmark unresolved
+	// rather than silently attaching it to the smaller catalog machine.
+	ambiguousEstimates := []*pb.HardwareEstimate{
+		{Machine: "g2-standard-8", Accelerator: "1x NVIDIA L4", IsGpu: true, AcceleratorDevice: "cuda", GpuCount: 1, Fits: true, IsCurrent: true, TokensPerSec: 45.0},
+		{Machine: "g2-standard-24", Accelerator: "2x NVIDIA L4", IsGpu: true, AcceleratorDevice: "cuda", GpuCount: 2, Fits: true, IsCurrent: true, TokensPerSec: 80.0},
+		{Machine: "ct6e-standard-1t", Accelerator: "1x Cloud TPU v6e", IsGpu: true, AcceleratorDevice: "tpu", GpuCount: 1, Fits: true, IsCurrent: true, TokensPerSec: 150.0},
+	}
+	ambiguousInstances := []*pb.FleetInstance{
+		{Key: "inst-l4-1x", Machine: "g2-standard-8", MachineKind: "gpu:nvidia l4", Phase: pb.InstancePhase_INSTANCE_PHASE_PASSED},
+		{Key: "inst-l4-2x", Machine: "g2-standard-24", MachineKind: "gpu:nvidia l4", Phase: pb.InstancePhase_INSTANCE_PHASE_PASSED},
+		{Key: "inst-tpu-1x", Machine: "ct6e-standard-1t", MachineKind: "tpu:cloud tpu v6e", Phase: pb.InstancePhase_INSTANCE_PHASE_PASSED},
+	}
+	if got := matchCatalogMachineByKind("gpu:nvidia l4", ambiguousEstimates); got != "" {
+		t.Errorf("matchCatalogMachineByKind(ambiguous L4) = %q, want empty", got)
+	}
+	if got := resolveBenchmarkMachine(&pb.BenchmarkSummary{MachineKind: "gpu:nvidia l4"}, ambiguousEstimates, ambiguousInstances); got != "" {
+		t.Errorf("resolveBenchmarkMachine(ambiguous L4) = %q, want empty", got)
+	}
+	// A distinct non-ambiguous card (TPU) and an explicit Machine must still resolve cleanly.
+	if got := resolveBenchmarkMachine(&pb.BenchmarkSummary{MachineKind: "tpu:cloud tpu v6e"}, ambiguousEstimates, ambiguousInstances); got != "ct6e-standard-1t" {
+		t.Errorf("resolveBenchmarkMachine(unambiguous TPU) = %q, want ct6e-standard-1t", got)
+	}
+	if got := resolveBenchmarkMachine(&pb.BenchmarkSummary{Machine: "g2-standard-24", MachineKind: "gpu:nvidia l4"}, ambiguousEstimates, ambiguousInstances); got != "g2-standard-24" {
+		t.Errorf("resolveBenchmarkMachine(explicit L4 machine) = %q, want g2-standard-24", got)
+	}
 }
 
 func TestShortMeasuredChartLabelAndModeSelection(t *testing.T) {
