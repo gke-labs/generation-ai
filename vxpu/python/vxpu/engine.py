@@ -1940,7 +1940,11 @@ class Engine:
         token_ids = []
         step_times = []
         decode_steps = 0
-        finish_reason = "cache_limit" if max_new_tokens > allowed_tokens else "length"
+        finish_reason = (
+            vxpu_pb2.FINISH_REASON_CACHE_LIMIT
+            if max_new_tokens > allowed_tokens
+            else vxpu_pb2.FINISH_REASON_LENGTH
+        )
         if logits_sink is not None:
             logits_sink(0, logits[0, -1])
         next_id = sampler.pick(logits[0, -1], ids)
@@ -1983,11 +1987,11 @@ class Engine:
                 token_ids.append(next_id)
                 yield {"token_ids": [next_id], "done": False}
                 if not ignore_eos and next_id in eos_ids:
-                    finish_reason = "eos"
+                    finish_reason = vxpu_pb2.FINISH_REASON_EOS
                     break
                 if len(cached) >= self.max_cache_len:
                     if len(token_ids) < max_new_tokens:
-                        finish_reason = "cache_limit"
+                        finish_reason = vxpu_pb2.FINISH_REASON_CACHE_LIMIT
                     break
                 remaining = max_tokens_to_generate - len(token_ids)
                 if spec_cfg is not None and remaining == 0:
@@ -2108,7 +2112,7 @@ class Engine:
                     token_ids.append(accepted_id)
                     yield {"token_ids": [accepted_id], "done": False}
                     if not ignore_eos and accepted_id in eos_ids:
-                        finish_reason = "eos"
+                        finish_reason = vxpu_pb2.FINISH_REASON_EOS
                         stopped = True
                         break
                     cached.append(accepted_id)

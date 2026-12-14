@@ -1498,7 +1498,7 @@ func (s *Server) proxyChat(ctx context.Context, modelKey, backendSessionID strin
 	if innerResp != nil {
 		r.PromptTokens, r.PrefilledTokens = innerResp.SessionTokens-innerResp.Generated, innerResp.NewPromptTokens
 		r.Generated, r.PrefillMs, r.MsPerToken = innerResp.Generated, innerResp.PrefillMs, innerResp.MsPerToken
-		r.FinishReason = innerResp.FinishReason
+		r.FinishReason = innerResp.GetFinishReason().Label()
 		r.PeakGPUBytes = innerResp.PeakGpuBytes
 	}
 	if resp.TelemetryJson != "" {
@@ -1606,7 +1606,7 @@ func (s *Server) proxyGenerate(ctx context.Context, modelKey, backendSessionID s
 				if recorded {
 					r := newRecord(ref, executor, "generate")
 					r.PromptTokens, r.PrefilledTokens, r.Generated = innerResp.PromptTokens, innerResp.PrefilledTokens, innerResp.Generated
-					r.PrefillMs, r.MsPerToken, r.FinishReason = innerResp.PrefillMs, innerResp.MsPerToken, innerResp.FinishReason
+					r.PrefillMs, r.MsPerToken, r.FinishReason = innerResp.PrefillMs, innerResp.MsPerToken, innerResp.GetFinishReason().Label()
 					r.PeakGPUBytes = innerResp.PeakGpuBytes
 					if resp.TelemetryJson != "" {
 						r.Telemetry = json.RawMessage(resp.TelemetryJson)

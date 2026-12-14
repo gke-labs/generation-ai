@@ -393,6 +393,23 @@ enum Telemetry {
   TELEMETRY_TRACE = 2;
 }
 
+// FinishReason reports why token generation stopped.
+enum FinishReason {
+  // FINISH_REASON_UNSPECIFIED indicates that the response carries no stop
+  // reason. Intermediate streaming GenerateResponse messages use this value.
+  FINISH_REASON_UNSPECIFIED = 0;
+  // FINISH_REASON_EOS indicates that generation emitted an end-of-sequence
+  // token.
+  FINISH_REASON_EOS = 1;
+  // FINISH_REASON_LENGTH indicates that generation reached the requested
+  // max_new_tokens limit.
+  FINISH_REASON_LENGTH = 2;
+  // FINISH_REASON_CACHE_LIMIT indicates that generation reached the session KV
+  // cache capacity max_cache_len before reaching max_new_tokens or an
+  // end-of-sequence token.
+  FINISH_REASON_CACHE_LIMIT = 3;
+}
+
 message ChatRequest {
   string session_id = 1;
   string text = 2;
@@ -441,11 +458,8 @@ message ChatResponse {
   // Speculation carries raw speculative decoding counts and step latencies when
   // speculative decoding ran during this turn. Unset when speculation did not run.
   SpeculationStats speculation = 8;
-  // FinishReason reports why generation stopped. The value is "eos" when
-  // generation hit an end-of-sequence token, "length" when it reached the
-  // requested max_new_tokens limit, or "cache_limit" when it reached the
-  // session KV cache capacity max_cache_len.
-  string finish_reason = 9;
+  // FinishReason reports why generation stopped.
+  FinishReason finish_reason = 9;
 }
 
 // ExecuteChatRequest is the internal chat request passed to executors.
@@ -493,11 +507,8 @@ message GenerateResponse {
   repeated int32 token_ids = 1;
   bool done = 2;
   // FinishReason reports why generation stopped on the final done message.
-  // The value is "eos" when generation hit an end-of-sequence token, "length"
-  // when it reached the requested max_new_tokens limit, or "cache_limit" when
-  // it reached the session KV cache capacity max_cache_len. It is empty
-  // while streaming.
-  string finish_reason = 3;
+  // It is FINISH_REASON_UNSPECIFIED on intermediate streaming messages.
+  FinishReason finish_reason = 3;
   int32 prompt_tokens = 4;
   // How many prompt tokens were actually prefilled (the rest were
   // already in the session's cache).

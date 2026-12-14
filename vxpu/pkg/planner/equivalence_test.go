@@ -105,7 +105,7 @@ func (f *fakeEquivalenceExecutor) Execute(_ *pb.ExecuteRequest, stream grpc.Serv
 	return stream.Send(&pb.ExecuteResponse{
 		Response: &pb.GenerateResponse{
 			Done:         true,
-			FinishReason: "length",
+			FinishReason: pb.FinishReason_FINISH_REASON_LENGTH,
 			Generated:    int32(len(toks)),
 			MsPerToken:   float32(run.msPerToken),
 			PrefillMs:    float32(run.prefillMs),

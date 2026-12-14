@@ -58,6 +58,7 @@ import tempfile
 import time
 
 from . import vxpu_pb2
+from .client import finish_reason_label
 from .export import assert_no_duplicate_constants
 
 PROMPTS = [
@@ -336,7 +337,7 @@ def record_vxpu_engine(model, revision, prompts, settings, artifact, device="cpu
             if event.get("done"):
                 stats = event
         out.append({**prompt, "input_ids": ids, "generated_ids": new,
-                    "finish": stats.get("finish_reason") if stats else None,
+                    "finish": finish_reason_label(stats["finish_reason"]) if stats else None,
                     "top_logits": top,
                     "prefill_ms": stats.get("prefill_ms") if stats else None,
                     "ms_per_token": _r(stats.get("ms_per_token")) if stats else None,
@@ -388,7 +389,7 @@ def record_vxpu_router(model, revision, prompts, settings, artifact,
             new = result[0, len(ids):].tolist()
             stats = lm.last
             out.append({**prompt, "input_ids": ids, "generated_ids": new,
-                        "finish": getattr(stats, "finish_reason", None),
+                        "finish": finish_reason_label(stats.finish_reason) if stats is not None else None,
                         "top_logits": [],
                         "prefill_ms": getattr(stats, "prefill_ms", None),
                         "ms_per_token": _r(getattr(stats, "ms_per_token", None)),
