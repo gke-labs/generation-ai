@@ -58,6 +58,25 @@ func TestCatalog(t *testing.T) {
 				}
 			}
 		}
+		if m.IsTPU() {
+			if m.GPUCount > 1 {
+				if !m.HasTPUInterconnect() {
+					t.Errorf("%s: multi-chip TPU missing ICI interconnect", name)
+				} else {
+					ic := m.Interconnect
+					if ic.Topology == "" {
+						t.Errorf("%s: interconnect missing topology", name)
+					}
+					bad("interconnect hop_latency_ns", ic.HopLatencyNs, 1)
+					if ic.BisectionBandwidthBytesPerSec < ic.LinkBandwidthBytesPerSec {
+						t.Errorf("%s: bisection bandwidth %g < link bandwidth %g",
+							name, ic.BisectionBandwidthBytesPerSec, ic.LinkBandwidthBytesPerSec)
+					}
+				}
+			} else if m.Interconnect != nil || m.HasTPUInterconnect() {
+				t.Errorf("%s: 1-chip TPU should not define interconnect: %+v", name, m.Interconnect)
+			}
+		}
 		if m.Storage != nil {
 			bad("storage read bandwidth", m.Storage.ReadBandwidthBytesPerSec, 1e6)
 		}
