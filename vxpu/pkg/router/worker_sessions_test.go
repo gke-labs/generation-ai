@@ -75,8 +75,9 @@ func TestWorkerSessions_RestartRecovery(t *testing.T) {
 	// Router 1 creates a session and uploads two tensors.
 	router1 := NewServer(clientset, namespace, "test-image", "nvidia-l4")
 	router1.agentDialer = fakeAgentDialer(t, agentSrv)
-	if err := router1.UseWorkerSessionClient(ctx, dynClient); err != nil {
-		t.Fatalf("router1.UseWorkerSessionClient: %v", err)
+	router1.UseWorkerSessionClient(dynClient)
+	if err := router1.ReloadWorkerSessions(ctx); err != nil {
+		t.Fatalf("router1.ReloadWorkerSessions: %v", err)
 	}
 	client1 := startRouterGRPC(t, router1)
 
@@ -118,8 +119,9 @@ func TestWorkerSessions_RestartRecovery(t *testing.T) {
 
 	router2 := NewServer(clientset, namespace, "test-image", "nvidia-l4")
 	router2.agentDialer = fakeAgentDialer(t, agentSrv)
-	if err := router2.UseWorkerSessionClient(ctx, dynClient); err != nil {
-		t.Fatalf("router2.UseWorkerSessionClient: %v", err)
+	router2.UseWorkerSessionClient(dynClient)
+	if err := router2.ReloadWorkerSessions(ctx); err != nil {
+		t.Fatalf("router2.ReloadWorkerSessions: %v", err)
 	}
 	client2 := startRouterGRPC(t, router2)
 
@@ -158,8 +160,9 @@ func TestWorkerSessions_RestartRecovery(t *testing.T) {
 
 	// A third router startup must not resurrect the closed session.
 	router3 := NewServer(clientset, namespace, "test-image", "nvidia-l4")
-	if err := router3.UseWorkerSessionClient(ctx, dynClient); err != nil {
-		t.Fatalf("router3.UseWorkerSessionClient: %v", err)
+	router3.UseWorkerSessionClient(dynClient)
+	if err := router3.ReloadWorkerSessions(ctx); err != nil {
+		t.Fatalf("router3.ReloadWorkerSessions: %v", err)
 	}
 	client3 := startRouterGRPC(t, router3)
 	if _, err := client3.PutTensor(ctx, &pb.PutTensorRequest{SessionId: sid}); status.Code(err) != codes.NotFound {
@@ -235,8 +238,9 @@ func TestWorkerSessions_ReconcileAndPrune(t *testing.T) {
 	srv.workerSessionKeepAlive = 5 * time.Minute
 	srv.workerSessionTouchFlushInterval = 1 * time.Minute
 	srv.workerSessionReconcileInterval = time.Hour
-	if err := srv.UseWorkerSessionClient(ctx, dynClient); err != nil {
-		t.Fatalf("UseWorkerSessionClient: %v", err)
+	srv.UseWorkerSessionClient(dynClient)
+	if err := srv.ReloadWorkerSessions(ctx); err != nil {
+		t.Fatalf("ReloadWorkerSessions: %v", err)
 	}
 	client := startRouterGRPC(t, srv)
 
@@ -324,8 +328,9 @@ func TestWorkerSessions_LocalAgentInMemory(t *testing.T) {
 	dynClient := newFakeWorkerSessionDynamicClient()
 	srv := NewServer(nil, "", "", "")
 	srv.UseLocalAgent(agentAddr)
-	if err := srv.UseWorkerSessionClient(ctx, dynClient); err != nil {
-		t.Fatalf("UseWorkerSessionClient in local-agent mode: %v", err)
+	srv.UseWorkerSessionClient(dynClient)
+	if err := srv.ReloadWorkerSessions(ctx); err != nil {
+		t.Fatalf("ReloadWorkerSessions in local-agent mode: %v", err)
 	}
 	client := startRouterGRPC(t, srv)
 
@@ -376,8 +381,9 @@ func TestWorkerSessions_PendingDeleteNoResurrection(t *testing.T) {
 	srv := NewServer(clientset, namespace, "test-image", "")
 	srv.agentDialer = fakeAgentDialer(t, agentSrv)
 	srv.workerSessionReconcileInterval = time.Hour
-	if err := srv.UseWorkerSessionClient(ctx, dynClient); err != nil {
-		t.Fatalf("UseWorkerSessionClient: %v", err)
+	srv.UseWorkerSessionClient(dynClient)
+	if err := srv.ReloadWorkerSessions(ctx); err != nil {
+		t.Fatalf("ReloadWorkerSessions: %v", err)
 	}
 	client := startRouterGRPC(t, srv)
 
@@ -541,8 +547,9 @@ func TestWorkerSessions_ConcurrentCreateNotEvictedByReconcile(t *testing.T) {
 	srv := NewServer(clientset, namespace, "test-image", "")
 	srv.agentDialer = fakeAgentDialer(t, agentSrv)
 	srv.workerSessionReconcileInterval = time.Hour
-	if err := srv.UseWorkerSessionClient(ctx, dynClient); err != nil {
-		t.Fatalf("UseWorkerSessionClient: %v", err)
+	srv.UseWorkerSessionClient(dynClient)
+	if err := srv.ReloadWorkerSessions(ctx); err != nil {
+		t.Fatalf("ReloadWorkerSessions: %v", err)
 	}
 	client := startRouterGRPC(t, srv)
 
