@@ -326,6 +326,75 @@ message SpeculationPlan {
   string draft_program = 7;
 }
 
+// ShardingStrategy names how the planner partitions weights and execution
+// across multiple accelerator chips on a host.
+enum ShardingStrategy {
+  // SHARDING_STRATEGY_UNSPECIFIED disables multi-chip sharding and runs on a
+  // single accelerator device.
+  SHARDING_STRATEGY_UNSPECIFIED = 0;
+
+  // SHARDING_STRATEGY_TENSOR_PARALLEL partitions attention and MLP projection
+  // weights across chips along the tensor-parallel mesh axis and synchronizes
+  // activations with inter-chip collectives.
+  SHARDING_STRATEGY_TENSOR_PARALLEL = 1;
+}
+
+// TensorShardingRule assigns an explicit SPMD partition specification to weight
+// tensors whose state-dictionary names match Pattern.
+message TensorShardingRule {
+  // Pattern is an fnmatch-style glob pattern matching parameter names in the
+  // model state dictionary (for example "*.q_proj.weight" or
+  // "*.down_proj.weight"), where "*" matches any sequence of characters, "?"
+  // matches one character, and "[...]" matches a character class.
+  string pattern = 1;
+
+  // PartitionSpec lists the mesh axis name assigned to each tensor dimension in
+  // order. An empty string marks a replicated dimension. Each non-empty axis
+  // name must appear in ShardingPlan.mesh_axes and may appear at most once per
+  // rule.
+  repeated string partition_spec = 2;
+}
+
+// ShardingPlan carries explicit multi-chip device mesh and tensor sharding
+// instructions from the Go planner to the executor. Leaving it unset or leaving
+// strategy unspecified instructs the executor to run without multi-chip
+// sharding.
+message ShardingPlan {
+  // Strategy selects the multi-chip sharding strategy that the executor applies.
+  ShardingStrategy strategy = 1;
+
+  // ChipCount is the total number of accelerator chips participating in the
+  // device mesh on the host (for example 4 or 8).
+  int32 chip_count = 2;
+
+  // Topology names the physical chip interconnect topology on the host (for
+  // example "2x2" or "2x4").
+  string topology = 3;
+
+  // MeshShape lists the logical SPMD device mesh dimensions. The product of
+  // MeshShape must equal ChipCount.
+  repeated int32 mesh_shape = 4;
+
+  // MeshAxes lists unique, non-empty axis names corresponding positionally to
+  // MeshShape. The "model" axis partitions tensor-parallel weights across
+  // TensorParallelDegree chips. When TensorParallelDegree is smaller than
+  // ChipCount, the "data" axis spans the remaining replication factor so each
+  // tensor-parallel group holds a replica across all chips on the host.
+  repeated string mesh_axes = 5;
+
+  // TensorParallelDegree is the number of chips sharding each layer's weights
+  // along the tensor-parallel axis. It must divide ChipCount and match the
+  // "model" axis dimension in MeshShape when present.
+  int32 tensor_parallel_degree = 6;
+
+  // TensorRules lists explicit per-tensor partition specifications referencing
+  // axis names in MeshAxes so the executor applies planner decisions without
+  // guessing sharding dimensions. The executor evaluates TensorRules in order
+  // and applies the first matching rule. Any parameter matching no rule is
+  // replicated across all chips in the mesh.
+  repeated TensorShardingRule tensor_rules = 7;
+}
+
 // Program describes one executable graph program planned within a PlanFile,
 // such as the primary decode or verify program or a separate draft model's
 // decode program. Each program owns its artifact metadata, call sites, tuning
@@ -389,11 +458,11 @@ message PlanFile {
   // PlanHash is the plan's content identity, computed once in Go.
   // It covers what the planner decided for this artifact and machine:
   // artifact_md5, goal, programs (excluding per-site and per-segment
-  // execution measurements), and speculation. It excludes build provenance
-  // (tree_commit), execution measurements (stats on PlanFile, PlanSite, and
-  // Segment), and any existing plan_hash. It travels with the plan so the
-  // executor reports it back and the router compares it without re-hashing
-  // non-canonical protobuf serialization across languages.
+  // execution measurements), speculation, and sharding. It excludes build
+  // provenance (tree_commit), execution measurements (stats on PlanFile,
+  // PlanSite, and Segment), and any existing plan_hash. It travels with the
+  // plan so the executor reports it back and the router compares it without
+  // re-hashing non-canonical protobuf serialization across languages.
   string plan_hash = 10;
   // Speculation instructs the executor whether and how to run speculative
   // decoding during decode. When unset or when policy is
@@ -405,6 +474,12 @@ message PlanFile {
   // plan holds a "verify" program and, for separate-model speculation, a
   // "draft" program.
   repeated Program programs = 12;
+  // Sharding instructs the executor whether and how to shard execution across
+  // multiple accelerator chips on the host (for example a 4-chip or 8-chip
+  // Cloud TPU). When unset or when strategy is SHARDING_STRATEGY_UNSPECIFIED,
+  // the executor runs on a single device. Sharding is part of the plan's
+  // identity in PlanHash.
+  ShardingPlan sharding = 13;
 }
 
 // PlanExecutionStats records execution measurements and facts known only to the

@@ -260,6 +260,81 @@ func ValidatePrograms(plan *planpb.PlanFile) error {
 			}
 		}
 	}
+	if err := validateShardingPlan(plan.Sharding); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateShardingPlan(sp *planpb.ShardingPlan) error {
+	if sp == nil {
+		return nil
+	}
+	switch sp.Strategy {
+	case planpb.ShardingStrategy_SHARDING_STRATEGY_UNSPECIFIED:
+		return nil
+	case planpb.ShardingStrategy_SHARDING_STRATEGY_TENSOR_PARALLEL:
+	default:
+		return fmt.Errorf("sharding strategy %v is not supported", sp.Strategy)
+	}
+	if sp.ChipCount <= 1 {
+		return fmt.Errorf("sharding chip_count must be > 1, got %d", sp.ChipCount)
+	}
+	if len(sp.MeshShape) == 0 || len(sp.MeshShape) != len(sp.MeshAxes) {
+		return fmt.Errorf("sharding mesh_shape (%v) and mesh_axes (%v) must be non-empty and have equal length",
+			sp.MeshShape, sp.MeshAxes)
+	}
+	var prod int64 = 1
+	axes := make(map[string]int32, len(sp.MeshAxes))
+	for i, dim := range sp.MeshShape {
+		if dim <= 0 || dim > sp.ChipCount {
+			return fmt.Errorf("sharding mesh_shape[%d] must be in [1, %d], got %d", i, sp.ChipCount, dim)
+		}
+		prod *= int64(dim)
+		if prod > int64(sp.ChipCount) {
+			return fmt.Errorf("sharding mesh_shape product exceeds chip_count %d", sp.ChipCount)
+		}
+		axis := sp.MeshAxes[i]
+		if axis == "" || strings.TrimSpace(axis) != axis {
+			return fmt.Errorf("sharding mesh_axes[%d] must be non-empty and trimmed, got %q", i, axis)
+		}
+		if _, dup := axes[axis]; dup {
+			return fmt.Errorf("sharding mesh_axes contains duplicate axis %q", axis)
+		}
+		axes[axis] = dim
+	}
+	if prod != int64(sp.ChipCount) {
+		return fmt.Errorf("sharding mesh_shape product %d does not match chip_count %d", prod, sp.ChipCount)
+	}
+	if sp.TensorParallelDegree <= 1 || sp.TensorParallelDegree > sp.ChipCount || sp.ChipCount%sp.TensorParallelDegree != 0 {
+		return fmt.Errorf("sharding tensor_parallel_degree %d must be in [2, %d] and divide chip_count",
+			sp.TensorParallelDegree, sp.ChipCount)
+	}
+	if modelDim, ok := axes["model"]; ok && modelDim != sp.TensorParallelDegree {
+		return fmt.Errorf("sharding mesh_shape \"model\" axis dimension %d does not match tensor_parallel_degree %d",
+			modelDim, sp.TensorParallelDegree)
+	}
+	for _, rule := range sp.TensorRules {
+		if rule == nil || strings.TrimSpace(rule.Pattern) == "" {
+			return errors.New("sharding tensor rule must specify a non-empty pattern")
+		}
+		if len(rule.PartitionSpec) == 0 {
+			return fmt.Errorf("sharding tensor rule %q must specify a non-empty partition_spec", rule.Pattern)
+		}
+		seenAxes := make(map[string]bool, len(rule.PartitionSpec))
+		for _, axis := range rule.PartitionSpec {
+			if axis == "" {
+				continue
+			}
+			if _, ok := axes[axis]; !ok {
+				return fmt.Errorf("sharding tensor rule %q references unknown mesh axis %q", rule.Pattern, axis)
+			}
+			if seenAxes[axis] {
+				return fmt.Errorf("sharding tensor rule %q repeats mesh axis %q in partition_spec", rule.Pattern, axis)
+			}
+			seenAxes[axis] = true
+		}
+	}
 	return nil
 }
 
@@ -302,9 +377,10 @@ func stripForHash(p *planpb.PlanFile) {
 // PlanHash computes the SHA-256 digest representing the plan's identity in Go.
 // It covers what the planner decided for this artifact and machine:
 // artifact_md5, goal, programs (excluding per-site and per-segment execution
-// measurements), and speculation. It excludes build provenance (tree_commit),
-// execution measurements (PlanFile.stats, each PlanSite's stats/executed_bodies/measured,
-// and each Segment.total_measured_time_us), and any existing plan_hash.
+// measurements), speculation, and sharding. It excludes build provenance
+// (tree_commit), execution measurements (PlanFile.stats, each PlanSite's
+// stats/executed_bodies/measured, and each Segment.total_measured_time_us),
+// and any existing plan_hash.
 func PlanHash(p *planpb.PlanFile) (string, error) {
 	if p == nil {
 		return "", errors.New("cannot compute hash of nil plan")
@@ -990,6 +1066,8 @@ type EmitOptions struct {
 	Store PackageStore
 	// Speculation configures planner-chosen speculative decoding when non-nil.
 	Speculation *SpeculationOptions
+	// Sharding configures planner-chosen multi-chip sharding when non-nil.
+	Sharding *planpb.ShardingPlan
 }
 
 func modelFromManifestBytes(manifestBytes []byte) string {
@@ -1156,6 +1234,9 @@ func PlanArtifact(ctx context.Context, opts EmitOptions) (*planpb.PlanFile, erro
 		ArtifactMd5: ComputeArtifactMD5(opts.ManifestBytes, opts.BindingBytes),
 		TreeCommit:  opts.TreeCommit,
 		Goal:        opts.Goal,
+	}
+	if opts.Sharding != nil {
+		plan.Sharding = proto.CloneOf(opts.Sharding)
 	}
 
 	primary := programInput{
