@@ -222,7 +222,8 @@ func run(ctx context.Context) error {
 	}
 	srv.UseAgentCredentials(agentCreds)
 	if dynamicClient != nil {
-		if err := srv.UseWorkerSessionClient(ctx, dynamicClient); err != nil {
+		srv.UseWorkerSessionClient(dynamicClient)
+		if err := srv.ReloadWorkerSessions(ctx); err != nil {
 			log.Error(err, "initial WorkerSession reload failed; background reconciliation will retry")
 		}
 	}

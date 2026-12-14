@@ -193,24 +193,29 @@ func (s *Server) getWorkerSessionStore() *workerSessionStore {
 }
 
 // UseWorkerSessionClient configures Kubernetes CRD persistence for active
-// TensorWorker sessions, reloads active sessions from the cluster, and starts
-// the background session reconciliation loop. In local --agent mode or when
-// dynClient is nil, worker sessions remain purely in memory.
-func (s *Server) UseWorkerSessionClient(ctx context.Context, dynClient dynamic.Interface) error {
+// TensorWorker sessions and starts the background reconciliation loop.
+// When dynClient is nil or the server runs in local --agent mode, worker
+// sessions remain in memory.
+func (s *Server) UseWorkerSessionClient(dynClient dynamic.Interface) {
 	if dynClient == nil || s.hasLocalAgent() {
-		return nil
+		return
 	}
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		return nil
+		return
 	}
 	s.workerSessionStore = newWorkerSessionStore(dynClient, s.namespace)
 	s.mu.Unlock()
 
-	err := s.reconcileWorkerSessions(ctx)
 	s.ensureWorkerSessionLoop()
-	return err
+}
+
+// ReloadWorkerSessions runs a synchronous reconciliation pass that loads
+// active TensorWorker sessions from Kubernetes WorkerSession custom resources
+// and prunes closed, expired, or dead-pod sessions.
+func (s *Server) ReloadWorkerSessions(ctx context.Context) error {
+	return s.reconcileWorkerSessions(ctx)
 }
 
 func (s *Server) ensureWorkerSessionLoop() {
