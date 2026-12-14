@@ -29,6 +29,7 @@ import (
 	"google.golang.org/protobuf/reflect/protoreflect"
 
 	planpb "github.com/gke-labs/generation-ai/vxpu/pkg/api/plan/v1alpha1"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/machines"
 )
 
 const testTreeCommit = "0123456789abcdef0123456789abcdef01234567"
@@ -1709,10 +1710,8 @@ func TestAttachPlan_BodyAndBodyReason(t *testing.T) {
 	}
 }
 
-func TestPlanArtifact_Int4LinearAndMoeSelectsGpuTriton(t *testing.T) {
-	manifestBytes := []byte(`{"tensors": {}}`)
-	bindingBytes := []byte(`{"bound": {}, "stacked": {}}`)
-
+func syntheticDecodeArchive(t *testing.T) []byte {
+	t.Helper()
 	modelJSON := `{
 		"schema_version": {"major": 8, "minor": 20},
 		"graph_module": {
@@ -1822,11 +1821,18 @@ func TestPlanArtifact_Int4LinearAndMoeSelectsGpuTriton(t *testing.T) {
 	if err := zw.Close(); err != nil {
 		t.Fatalf("zip close: %v", err)
 	}
+	return buf.Bytes()
+}
+
+func TestPlanArtifact_Int4LinearAndMoeSelectsGpuTriton(t *testing.T) {
+	manifestBytes := []byte(`{"tensors": {}}`)
+	bindingBytes := []byte(`{"bound": {}, "stacked": {}}`)
+	archive := syntheticDecodeArchive(t)
 
 	plan, err := PlanArtifact(t.Context(), EmitOptions{
 		ManifestBytes: manifestBytes,
 		BindingBytes:  bindingBytes,
-		DecodeGraph:   buf.Bytes(),
+		DecodeGraph:   archive,
 		MachineKind:   "gpu:nvidia l4",
 		TreeCommit:    testTreeCommit,
 		Goal:          planpb.PlanGoal_PLAN_GOAL_SPEED,
@@ -1867,7 +1873,7 @@ func TestPlanArtifact_Int4LinearAndMoeSelectsGpuTriton(t *testing.T) {
 	prefillPlan, err := PlanArtifact(t.Context(), EmitOptions{
 		ManifestBytes: manifestBytes,
 		BindingBytes:  bindingBytes,
-		DecodeGraph:   buf.Bytes(),
+		DecodeGraph:   archive,
 		MachineKind:   "gpu:nvidia l4",
 		TreeCommit:    testTreeCommit,
 		Goal:          planpb.PlanGoal_PLAN_GOAL_SPEED,
@@ -1928,5 +1934,114 @@ func TestEagerFallbackPlan(t *testing.T) {
 	// Original plan must remain untouched.
 	if compiled.PlanHash != origHash || compiled.Programs[0].Segments[0].PackageKey != "aaaa" {
 		t.Errorf("EagerFallbackPlan mutated input plan")
+	}
+}
+
+func TestPlanSites_TPUAndXLATargets(t *testing.T) {
+	cat, err := DefaultKernelCatalog()
+	if err != nil {
+		t.Fatalf("DefaultKernelCatalog: %v", err)
+	}
+	sites := []*planpb.CallSite{
+		{Node: "int4_lin", Op: "vxpu::int4_linear", Rows: 1, Dtype: "bfloat16"},
+		{Node: "fp8_lin", Op: "vxpu::fp8_linear", Rows: 1, Dtype: "bfloat16"},
+		{Node: "rmsnorm", Op: "vxpu::fused_add_rmsnorm", Rows: 1, Dtype: "bfloat16"},
+		{Node: "qk_rope", Op: "vxpu::fused_qk_norm_rope", Rows: 1, Dtype: "bfloat16"},
+		{Node: "rotary", Op: "vxpu::rotary", Rows: 1, Dtype: "bfloat16"},
+		{Node: "gqa", Op: "vxpu::gqa_attention", Rows: 1, Dtype: "bfloat16"},
+		{Node: "kv_write", Op: "vxpu::paged_kv_write", Rows: 1, Dtype: "bfloat16"},
+		{Node: "paged_attn", Op: "vxpu::paged_gqa_attention", Rows: 1, Dtype: "bfloat16"},
+		{Node: "topk", Op: "vxpu::moe_topk_softmax", Rows: 1, Dtype: "bfloat16"},
+		{Node: "moe", Op: "vxpu::int4_moe", Rows: 1, Dtype: "bfloat16"},
+		{Node: "moe_swiglu", Op: "vxpu::int4_moe_swiglu", Rows: 1, Dtype: "bfloat16"},
+		{Node: "head", Op: "vxpu::head_linear", Rows: 1, Dtype: "bfloat16"},
+	}
+	wantBodies := map[string]string{
+		"int4_lin":   "reference",
+		"fp8_lin":    "reference",
+		"rmsnorm":    "reference",
+		"qk_rope":    "reference",
+		"rotary":     "reference",
+		"gqa":        "reference",
+		"kv_write":   "reference",
+		"paged_attn": "reference",
+		"topk":       "reference",
+		"moe":        "reference",
+		"moe_swiglu": "reference",
+		"head":       "f32-copy",
+	}
+
+	for _, dev := range []string{"tpu", "tpu:0", "xla", "xla:0"} {
+		t.Run(dev, func(t *testing.T) {
+			planned, err := PlanSites(t.Context(), sites, cat, nil, dev, PlanOptions{})
+			if err != nil {
+				t.Fatalf("PlanSites(%q): %v", dev, err)
+			}
+			for _, ps := range planned {
+				if want := wantBodies[ps.Id]; ps.Body != want {
+					t.Errorf("site %q body = %q, want %q", ps.Id, ps.Body, want)
+				}
+			}
+		})
+	}
+
+	// CUDA-only Triton bodies must be refused on TPU/XLA targets.
+	tritonTable := &planpb.KernelTable{
+		Sites: []*planpb.SiteEntry{
+			{Op: "vxpu::int4_linear", Impl: "gpu_triton"},
+		},
+	}
+	if _, err := PlanSites(t.Context(), sites[:1], cat, tritonTable, "xla:0", PlanOptions{}); err == nil {
+		t.Errorf("PlanSites(xla:0) accepted CUDA-only gpu_triton body; want error")
+	}
+}
+
+func TestPlanArtifact_TPUMachineUsesXLAWithoutPackages(t *testing.T) {
+	tpu, err := machines.Lookup("ct6e-standard-1t")
+	if err != nil {
+		t.Fatalf("machines.Lookup(ct6e-standard-1t): %v", err)
+	}
+	mk, err := MachineKind(tpu)
+	if err != nil {
+		t.Fatalf("MachineKind(ct6e-standard-1t): %v", err)
+	}
+
+	plan, err := PlanArtifact(t.Context(), EmitOptions{
+		ManifestBytes: []byte(`{"tensors": {}}`),
+		BindingBytes:  []byte(`{"bound": {}, "stacked": {}}`),
+		DecodeGraph:   syntheticDecodeArchive(t),
+		MachineKind:   mk,
+		TreeCommit:    testTreeCommit,
+		Goal:          planpb.PlanGoal_PLAN_GOAL_SPEED,
+	})
+	if err != nil {
+		t.Fatalf("PlanArtifact(tpu): %v", err)
+	}
+	prog := PrimaryProgram(plan)
+	if prog == nil || len(prog.Segments) != 1 {
+		t.Fatalf("PrimaryProgram(plan) = %+v, want 1 segment", prog)
+	}
+	seg := prog.Segments[0]
+	if seg.Run != planpb.SegmentRun_SEGMENT_RUN_XLA {
+		t.Errorf("TPU segment run = %v, want SEGMENT_RUN_XLA", seg.Run)
+	}
+	if seg.PackageKey != "" {
+		t.Errorf("TPU SEGMENT_RUN_XLA package_key = %q, want empty", seg.PackageKey)
+	}
+	byID := make(map[string]*planpb.PlanSite, len(prog.Sites))
+	for _, s := range prog.Sites {
+		byID[s.Id] = s
+	}
+	for _, id := range []string{"int4_linear", "moe_topk_softmax", "int4_moe", "int4_moe_swiglu", "gqa_attention"} {
+		if ps := byID[id]; ps == nil || ps.Body != "reference" {
+			t.Errorf("site %q = %+v, want body \"reference\"", id, ps)
+		}
+	}
+	pkgs, err := RequiredPackages(plan, prog.Segments, mk)
+	if err != nil {
+		t.Fatalf("RequiredPackages(tpu): %v", err)
+	}
+	if len(pkgs) != 0 {
+		t.Errorf("RequiredPackages(tpu) = %+v, want none", pkgs)
 	}
 }

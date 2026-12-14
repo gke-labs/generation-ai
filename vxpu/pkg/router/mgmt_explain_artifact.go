@@ -1057,6 +1057,8 @@ func compiledKernelBodyLabel(run planpb.SegmentRun) string {
 		return "compiled (captured)"
 	case planpb.SegmentRun_SEGMENT_RUN_PACKAGE:
 		return "compiled (package)"
+	case planpb.SegmentRun_SEGMENT_RUN_XLA:
+		return "compiled (xla)"
 	case planpb.SegmentRun_SEGMENT_RUN_JIT:
 		return "compiled (jit)"
 	case planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH:

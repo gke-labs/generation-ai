@@ -611,9 +611,27 @@ func matchCondition(cond *planpb.KernelCondition, site *planpb.CallSite) bool {
 	return true
 }
 
+// NormalizeDeviceType maps a PyTorch or catalog device string (such as
+// "cuda:0", "tpu:0", "xla:0", or "cpu") to its canonical kernel catalog device
+// target ("cuda", "tpu", or "cpu").
+func NormalizeDeviceType(device string) string {
+	deviceType := strings.ToLower(strings.TrimSpace(strings.Split(device, ":")[0]))
+	switch deviceType {
+	case "":
+		return "cpu"
+	case "xla":
+		return "tpu"
+	default:
+		return deviceType
+	}
+}
+
 func isDeviceApplicable(b *planpb.KernelBody, deviceType string) bool {
-	if slices.Contains(b.Devices, deviceType) {
-		return true
+	target := NormalizeDeviceType(deviceType)
+	for _, d := range b.Devices {
+		if NormalizeDeviceType(d) == target {
+			return true
+		}
 	}
 	return b.Host && slices.Contains(b.Devices, "cpu")
 }
@@ -641,10 +659,7 @@ func matchSiteBody(
 	matchedEntries map[int]bool,
 	failedBodies map[opBodyKey]*planpb.BodyCompileOutcome,
 ) (string, planpb.SiteKind, *string, error) {
-	deviceType := strings.Split(device, ":")[0]
-	if deviceType == "" {
-		deviceType = "cpu"
-	}
+	deviceType := NormalizeDeviceType(device)
 	siteIdent := site.Node
 	if site.Site != "" {
 		siteIdent = fmt.Sprintf("%s (%s)", site.Node, site.Site)

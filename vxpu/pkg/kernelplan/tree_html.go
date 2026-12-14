@@ -49,6 +49,8 @@ var treeTemplate = template.Must(template.New("tree").Funcs(template.FuncMap{
 			return "package"
 		case planpb.SegmentRun_SEGMENT_RUN_CAPTURED:
 			return "captured"
+		case planpb.SegmentRun_SEGMENT_RUN_XLA:
+			return "xla"
 		default:
 			return ""
 		}

@@ -111,7 +111,7 @@ func DeviceForMachineKind(machineKind string) (string, error) {
 	switch {
 	case strings.HasPrefix(machineKind, "gpu:"):
 		return "cuda", nil
-	case strings.HasPrefix(machineKind, "tpu:"):
+	case strings.HasPrefix(machineKind, "tpu:"), strings.HasPrefix(machineKind, "xla:"):
 		return "tpu", nil
 	case strings.HasPrefix(machineKind, "cpu:"):
 		return "cpu", nil

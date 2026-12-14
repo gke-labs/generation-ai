@@ -398,10 +398,27 @@ func describe(p *pb.Probe) string {
 
 // placeOnGPUs chooses which of the engine's experts its GPUs hold: the
 // hottest by counts (which hold only the engine's layers).
+func isTPUProbe(probe *pb.Probe) bool {
+	if probe == nil {
+		return false
+	}
+	dev := strings.ToLower(strings.TrimSpace(strings.Split(probe.Device, ":")[0]))
+	if dev == "tpu" || dev == "xla" {
+		return true
+	}
+	if m := machines.Match(probe); m != nil && m.IsTPU() {
+		return true
+	}
+	return false
+}
+
 func placeOnGPUs(p *Plan, a Artifact, probe *pb.Probe, counts map[int]map[int]int64) {
 	switch {
 	case probe == nil:
 		p.Reasons = append(p.Reasons, "GPU experts: none (the executor did not describe its machine)")
+		return
+	case isTPUProbe(probe):
+		p.Reasons = append(p.Reasons, "GPU experts: none (TPU targets XLA compilation rather than CUDA hot-expert caching)")
 		return
 	case probe.Gpu == "" || probe.GpuCount == 0:
 		p.Reasons = append(p.Reasons, "GPU experts: none (the executor has no GPU)")

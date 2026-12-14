@@ -57,12 +57,13 @@ const (
 	// cpuKernelEfficiency is the share of a CPU's memory bandwidth the fp4
 	// expert kernel reaches, where it was not measured on the machine:
 	// 209 of 288 GB/s on a g4-standard-96, 121 of 154 on a c3d-standard-60.
-	cpuKernelEfficiency = 0.73
-	crossingMs          = 0.012 // per host op: the GPU's flag to the step host and the reply's back (#409: GPU events less host time)
-	engramMs            = 1.0   // per n-gram lookup: the host-parallel gather of a token's rows (#366; 2.0 ms for 2 on the L4 run)
-	gpuExpertsMs        = 0.14  // per layer with GPU experts in the step graph: their kernels and the combine
-	gpuExpertsNodesMs   = 0.11  // the same, node by node
-	peerGPUMs           = 0.15  // per layer with experts on a GPU other than the engine's
+	cpuKernelEfficiency  = 0.73
+	tpuComputeEfficiency = 0.65  // effective BF16 systolic array utilization for XLA-compiled dense matmuls
+	crossingMs           = 0.012 // per host op: the GPU's flag to the step host and the reply's back (#409: GPU events less host time)
+	engramMs             = 1.0   // per n-gram lookup: the host-parallel gather of a token's rows (#366; 2.0 ms for 2 on the L4 run)
+	gpuExpertsMs         = 0.14  // per layer with GPU experts in the step graph: their kernels and the combine
+	gpuExpertsNodesMs    = 0.11  // the same, node by node
+	peerGPUMs            = 0.15  // per layer with experts on a GPU other than the engine's
 	// remoteMs is the wire per layer on another executor: the network both
 	// ways, serialization, the server reading the request (#409: 1.10 ms
 	// measured between a g2-standard-24 and a c3d-standard-60 in one zone).
@@ -97,8 +98,10 @@ type LayerExpertCost struct {
 // per-layer cost parameters used by Predict so nested EXPLAIN trees attribute
 // timings that roll up identically to Prediction.MsPerToken.
 type StepCostModel struct {
-	// IsGPU reports whether dense operations execute on the engine's GPU.
+	// IsGPU reports whether dense operations execute on the engine's accelerator (GPU or TPU).
 	IsGPU bool
+	// IsTPU reports whether dense operations execute on a Cloud TPU accelerator.
+	IsTPU bool
 	// StepGraph reports whether VXPU_STEP_GRAPH=1 is active, omitting per-segment launch overhead.
 	StepGraph bool
 	// DenseDevice describes the hardware device executing dense weights.
@@ -107,6 +110,8 @@ type StepCostModel struct {
 	ExpertDevice string
 	// DenseBytesPerSec is the effective weight read rate for dense weights in bytes per second.
 	DenseBytesPerSec float64
+	// DenseBF16FLOPS is the effective BF16 compute throughput for dense operations in FLOPs per second.
+	DenseBF16FLOPS float64
 	// CPUExpertBytesPerSec is the effective weight read rate for CPU routed experts in bytes per second.
 	CPUExpertBytesPerSec float64
 	// CrossingMs is the fixed host crossing latency per host op in milliseconds.
@@ -150,25 +155,40 @@ func PredictWithCostModel(a Artifact, p Plan, engine *pb.Probe, others map[strin
 		return pr, cm
 	}
 	graph := p.Switches["VXPU_STEP_GRAPH"] == "1"
-	// the catalog machine has a GPU and the executor sees it (a CPU-only
-	// executor on a GPU machine runs everything on the CPU)
+	// the catalog machine has an accelerator (GPU or TPU) and the executor sees it
+	// (a CPU-only executor on an accelerator machine runs everything on the CPU)
 	gpu := m.GPU != nil && engine.Gpu != "" && engine.GpuCount > 0
+	tpu := gpu && m.IsTPU()
 	cm.IsGPU = gpu
+	cm.IsTPU = tpu
 	cm.StepGraph = graph
+	if tpu {
+		cm.SegmentMs = 0
+	}
 	cpuLabel := formatCPUDevice(m)
 	cm.ExpertDevice = cpuLabel
 
 	// dense
 	if gpu {
 		bw := gemvBandwidth(m)
+		effBF16 := effectiveBF16FLOPS(m)
 		cm.DenseBytesPerSec = bw
+		cm.DenseBF16FLOPS = effBF16
 		cm.DenseDevice = formatGPUDevice(m)
 		bytes := a.DecodeFP8Bytes + a.DecodeOtherBytes
-		pr.Parts["dense"] = ms(bytes, bw)
-		if a.DecodeFP8Bytes > 0 {
+		denseMs, computeBound := denseRooflineMs(bytes, denseFLOPsPerToken(a), bw, effBF16)
+		pr.Parts["dense"] = denseMs
+		switch {
+		case tpu && m.GPU.PeakComputeFLOPS != nil && m.GPU.PeakComputeFLOPS.BF16 > 0 && computeBound:
+			pr.Basis = append(pr.Basis, fmt.Sprintf("dense: %.1f GB a step (BF16 compute-bound at %.0f TFLOP/s effective, %.0f GB/s HBM) on %s",
+				gb(bytes), effBF16/1e12, gb(int64(bw)), m.GPU.Name))
+		case tpu && m.GPU.PeakComputeFLOPS != nil && m.GPU.PeakComputeFLOPS.BF16 > 0:
+			pr.Basis = append(pr.Basis, fmt.Sprintf("dense: %.1f GB a step at %.0f GB/s HBM (%.0f TFLOP/s BF16 peak) on %s",
+				gb(bytes), gb(int64(bw)), m.GPU.PeakComputeFLOPS.BF16/1e12, m.GPU.Name))
+		case a.DecodeFP8Bytes > 0:
 			pr.Basis = append(pr.Basis, fmt.Sprintf("dense: %.1f GB a step (the fp8 weights read as they are) at %.0f GB/s on %s",
 				gb(bytes), gb(int64(bw)), m.GPU.Name))
-		} else {
+		default:
 			pr.Basis = append(pr.Basis, fmt.Sprintf("dense: %.1f GB a step at %.0f GB/s on %s",
 				gb(bytes), gb(int64(bw)), m.GPU.Name))
 		}
@@ -185,7 +205,7 @@ func PredictWithCostModel(a Artifact, p Plan, engine *pb.Probe, others map[strin
 	if a.EngramLayers > 0 {
 		pr.Parts["n-gram"] = float64(a.EngramLayers) * engramMs
 	}
-	if !graph {
+	if !graph && !tpu {
 		pr.Parts["segments"] = float64(hostOps+1) * segmentMs
 	}
 
@@ -243,7 +263,11 @@ func PredictWithCostModel(a Artifact, p Plan, engine *pb.Probe, others map[strin
 			if cpuShare <= 1e-9 {
 				cost.Device = formatGPUDevice(m)
 			} else {
-				cost.Device = fmt.Sprintf("GPU+CPU (%s + %s)", m.GPU.Name, formatCPUShort(m))
+				accelKind := "GPU"
+				if tpu {
+					accelKind = "TPU"
+				}
+				cost.Device = fmt.Sprintf("%s+CPU (%s + %s)", accelKind, m.GPU.Name, formatCPUShort(m))
 			}
 		}
 		cm.LayerExperts[layer] = cost
@@ -386,4 +410,34 @@ func ms(bytes int64, bytesPerSec float64) float64 {
 		return 0
 	}
 	return 1e3 * float64(bytes) / bytesPerSec
+}
+
+func computeMs(flops, flopsPerSec float64) float64 {
+	if flops <= 0 || flopsPerSec <= 0 {
+		return 0
+	}
+	return 1e3 * flops / flopsPerSec
+}
+
+// denseFLOPsPerToken estimates dense matmul FLOPs per decode token assuming
+// 1-byte FP8 weights (2 FLOPs per byte) and 2-byte BF16/other weights
+// (1 FLOP per byte).
+func denseFLOPsPerToken(a Artifact) float64 {
+	return 2*float64(a.DecodeFP8Bytes) + float64(a.DecodeOtherBytes)
+}
+
+func effectiveBF16FLOPS(m *machines.Machine) float64 {
+	if m == nil || !m.IsTPU() || m.GPU == nil || m.GPU.PeakComputeFLOPS == nil || m.GPU.PeakComputeFLOPS.BF16 <= 0 {
+		return 0
+	}
+	return tpuComputeEfficiency * m.GPU.PeakComputeFLOPS.BF16
+}
+
+func denseRooflineMs(bytes int64, flops, bytesPerSec, effBF16FLOPS float64) (float64, bool) {
+	memMs := ms(bytes, bytesPerSec)
+	compMs := computeMs(flops, effBF16FLOPS)
+	if compMs > memMs {
+		return compMs, true
+	}
+	return memMs, false
 }

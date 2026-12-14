@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/machines"
 )
 
 // heldPlacement holds the first n[g] experts of every layer on GPU g;
@@ -198,5 +199,62 @@ func TestPredictWithCostModel_HybridGPUCPUDeviceLabel(t *testing.T) {
 	}
 	if !strings.HasPrefix(cost.Device, "GPU+CPU (") {
 		t.Errorf("hybrid device label = %q, want GPU+CPU (...) prefix", cost.Device)
+	}
+}
+
+func TestPredict_TPUHBMAndBF16Roofline(t *testing.T) {
+	v5e, err := machines.Lookup("ct5lp-hightpu-1t")
+	if err != nil {
+		t.Fatalf("Lookup(ct5lp-hightpu-1t): %v", err)
+	}
+	v6e, err := machines.Lookup("ct6e-standard-1t")
+	if err != nil {
+		t.Fatalf("Lookup(ct6e-standard-1t): %v", err)
+	}
+	// 10 GB BF16 dense model.
+	model := Artifact{
+		DenseBytes:       10e9,
+		DecodeOtherBytes: 10e9,
+		Experts:          map[int]Layer{},
+	}
+
+	v5eProbe := machines.ProbeOf(v5e)
+	v6eProbe := machines.ProbeOf(v6e)
+	v5ePlan := Choose(model, v5eProbe, nil, nil, nil)
+	v6ePlan := Choose(model, v6eProbe, nil, nil, nil)
+	v5ePred, v5eCM := PredictWithCostModel(model, v5ePlan, v5eProbe, nil, nil)
+	v6ePred, v6eCM := PredictWithCostModel(model, v6ePlan, v6eProbe, nil, nil)
+
+	if !v5eCM.IsTPU || !v6eCM.IsTPU {
+		t.Fatalf("expected IsTPU=true for TPU machines, got v5e=%v v6e=%v", v5eCM.IsTPU, v6eCM.IsTPU)
+	}
+	if v5eCM.DenseBF16FLOPS <= 0 || v6eCM.DenseBF16FLOPS <= v5eCM.DenseBF16FLOPS {
+		t.Errorf("DenseBF16FLOPS v5e=%g v6e=%g: expected 0 < v5e < v6e", v5eCM.DenseBF16FLOPS, v6eCM.DenseBF16FLOPS)
+	}
+	if v5ePred.Parts["segments"] != 0 || v6ePred.Parts["segments"] != 0 {
+		t.Errorf("TPU compiled decode must not add CUDA segment launch overhead: v5e=%v v6e=%v",
+			v5ePred.Parts["segments"], v6ePred.Parts["segments"])
+	}
+	if v6ePred.MsPerToken <= 0 || v6ePred.MsPerToken >= v5ePred.MsPerToken {
+		t.Errorf("expected 0 < v6e (%.3f ms) < v5e (%.3f ms)", v6ePred.MsPerToken, v5ePred.MsPerToken)
+	}
+	if !strings.Contains(strings.Join(v6ePred.Basis, "\n"), "BF16 peak") {
+		t.Errorf("v6e decode basis should cite HBM and BF16 peak: %v", v6ePred.Basis)
+	}
+
+	// Indexed TPU/XLA device strings (such as "xla:0" from vxpu.server) must
+	// never emit CUDA-only VXPU_GPU_EXPERTS even when expert counts exist.
+	moeModel := Artifact{
+		DenseBytes:       4e9,
+		DecodeOtherBytes: 4e9,
+		TopK:             2,
+		Experts:          map[int]Layer{0: {Experts: 8, BytesPerExpert: 100e6}},
+	}
+	xlaProbe := machines.ProbeOf(v6e)
+	xlaProbe.Device = "xla:0"
+	counts := map[int]map[int]int64{0: {0: 100, 1: 50}}
+	xlaPlan := Choose(moeModel, xlaProbe, nil, counts, nil)
+	if _, ok := xlaPlan.Switches["VXPU_GPU_EXPERTS"]; ok {
+		t.Errorf("xla:0 TPU probe must not emit VXPU_GPU_EXPERTS: %v", xlaPlan.Switches)
 	}
 }
