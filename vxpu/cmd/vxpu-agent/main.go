@@ -60,6 +60,8 @@ type agentOptions struct {
 	tlsDir string
 	// compileRequest is a modelstore reference (repository:tag) of a CompileRequest to execute once and exit.
 	compileRequest string
+	// copyOverlay copies the agent overlay (/bin and /python) into this directory and exits.
+	copyOverlay string
 }
 
 func main() {
@@ -73,6 +75,7 @@ func main() {
 	flag.StringVar(&opts.storeURL, "store", "", "URL of the content-addressed store (modelstore)")
 	flag.StringVar(&opts.tlsDir, "tls-dir", "", "directory containing ca.crt, tls.crt, and tls.key for agent mTLS; empty serves plaintext")
 	flag.StringVar(&opts.compileRequest, "compile-request", "", "modelstore reference (repository:tag) of a CompileRequest to build once and exit")
+	flag.StringVar(&opts.copyOverlay, "copy-overlay", "", "copy the agent overlay (/bin and /python) into this directory and exit")
 	klog.InitFlags(nil)
 	flag.Parse()
 	if err := run(ctx, opts); err != nil {
@@ -84,6 +87,10 @@ func main() {
 }
 
 func run(ctx context.Context, opts agentOptions) error {
+	if opts.copyOverlay != "" {
+		return copyOverlay("/", opts.copyOverlay)
+	}
+
 	ctx, cancel := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
