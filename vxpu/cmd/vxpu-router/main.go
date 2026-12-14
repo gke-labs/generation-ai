@@ -57,6 +57,8 @@ type routerOptions struct {
 	Image string `desc:"The executor image to run"`
 	// RuntimeImage is the stable ML runtime image (vxpu-runtime) to run and key compiled artifacts by.
 	RuntimeImage string `desc:"The stable runtime image (vxpu-runtime) to run and key compiled artifacts by; defaults to --image"`
+	// FallbackRuntimeImage is an optional previous vxpu-runtime image whose compiled artifacts keep serving while target runtime artifacts compile in the background.
+	FallbackRuntimeImage string `desc:"Optional previous vxpu-runtime image whose compiled artifacts keep serving while target runtime artifacts compile in the background"`
 	// AgentImage is the optional lightweight vxpu-agent overlay image mounted into executor and compile pods.
 	AgentImage string `desc:"Optional lightweight vxpu-agent overlay image mounted into executor and compile pods alongside the runtime image"`
 	// AgentMountMode selects how AgentImage is mounted into pods ("image" for OCI image volume mount, "init" for initContainer copy).
@@ -133,6 +135,7 @@ func parseRouterOptions(flagSet *flag.FlagSet, args []string, lookupEnv func(str
 	}
 	opts.Image = strings.TrimSpace(opts.Image)
 	opts.RuntimeImage = strings.TrimSpace(opts.RuntimeImage)
+	opts.FallbackRuntimeImage = strings.TrimSpace(opts.FallbackRuntimeImage)
 	opts.AgentImage = strings.TrimSpace(opts.AgentImage)
 	opts.AgentMountMode = strings.TrimSpace(opts.AgentMountMode)
 	opts.Agent = strings.TrimSpace(opts.Agent)
@@ -241,6 +244,9 @@ func run(ctx context.Context) error {
 
 	runtimeImage := opts.effectiveRuntimeImage()
 	srv := router.NewServer(clientset, namespace, runtimeImage, opts.Accelerator)
+	if opts.FallbackRuntimeImage != "" {
+		srv.UseFallbackRuntimeImage(opts.FallbackRuntimeImage)
+	}
 	if opts.AgentImage != "" {
 		mode, err := router.ParseAgentMountMode(opts.AgentMountMode)
 		if err != nil {
@@ -332,7 +338,7 @@ func run(ctx context.Context) error {
 	}()
 
 	log.Info("Starting vxpu-router gRPC server", "port", opts.Port, "namespace", namespace,
-		"runtimeImage", runtimeImage, "agentImage", opts.AgentImage, "agentMountMode", opts.AgentMountMode,
+		"runtimeImage", runtimeImage, "fallbackRuntimeImage", opts.FallbackRuntimeImage, "agentImage", opts.AgentImage, "agentMountMode", opts.AgentMountMode,
 		"accelerator", opts.Accelerator, "localAgent", opts.Agent, "externalExecutors", opts.ExternalExecutor, "agentMTLS", agentCreds != nil)
 	if err := s.Serve(lis); err != nil {
 		return fmt.Errorf("failed to serve: %w", err)

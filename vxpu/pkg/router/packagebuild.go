@@ -56,7 +56,7 @@ func (s *Server) canBuildPackages() bool {
 	if s.hasLocalAgent() {
 		return true
 	}
-	return s.clientset != nil && s.imageName != ""
+	return s.clientset != nil && s.runtimeImage() != ""
 }
 
 func (s *Server) packageBuildDedup() *collections.Deduplicator[string, struct{}] {
@@ -110,8 +110,12 @@ func sortedPackageKeys(pkgs []*planpb.Package) []string {
 }
 
 // packageCompileJob builds the Kubernetes Job that runs vxpu-agent in one-shot
-// compile mode against reqRef in modelstore.
-func (s *Server) packageCompileJob(name string, req *pb.CompileRequest, reqRef string, placement Placement) *batchv1.Job {
+// compile mode against reqRef in modelstore using runtimeImg (defaulting to
+// the server's target runtime image).
+func (s *Server) packageCompileJob(name string, req *pb.CompileRequest, reqRef string, placement Placement, runtimeImg string) *batchv1.Job {
+	if runtimeImg == "" {
+		runtimeImg = s.runtimeImage()
+	}
 	backoff := int32(1)
 	deadline := packageCompileJobTimeout
 	ttl := packageCompileJobTTL
@@ -162,7 +166,7 @@ func (s *Server) packageCompileJob(name string, req *pb.CompileRequest, reqRef s
 		annotationMachineKind:        req.GetMachineKind(),
 		annotationSoftwareVer:        req.GetSoftwareVersion(),
 		annotationPackageKeys:        strings.Join(keys, ","),
-		annotationImage:              s.runtimeImage(),
+		annotationImage:              runtimeImg,
 	}
 	s.annotateAgentOverlay(annotations)
 	job := &batchv1.Job{
@@ -192,7 +196,7 @@ func (s *Server) packageCompileJob(name string, req *pb.CompileRequest, reqRef s
 					}},
 					Containers: []corev1.Container{{
 						Name:  "compile",
-						Image: s.runtimeImage(),
+						Image: runtimeImg,
 						Args: []string{
 							"--compile-request=" + reqRef,
 							"--store=" + s.weightStore.URL(),
@@ -214,12 +218,16 @@ func (s *Server) packageCompileJob(name string, req *pb.CompileRequest, reqRef s
 }
 
 // ensurePackageCompileJob observes or creates the deterministic Kubernetes Job
-// that builds req's missing packages into modelstore. It returns errInstanceLoading
+// that builds req's missing packages into modelstore using runtimeImg
+// (defaulting to the server's target runtime image). It returns errInstanceLoading
 // while the Job is active, nil if the Job already succeeded and every required
 // package is now in modelstore, or a FailedPrecondition refusal if compilation
 // failed or finished without producing the required packages.
-func (s *Server) ensurePackageCompileJob(ctx context.Context, req *pb.CompileRequest, requiredKeys []string, placement Placement) error {
-	if s.clientset == nil || s.runtimeImage() == "" || s.weightStore == nil {
+func (s *Server) ensurePackageCompileJob(ctx context.Context, req *pb.CompileRequest, requiredKeys []string, placement Placement, runtimeImg string) error {
+	if runtimeImg == "" {
+		runtimeImg = s.runtimeImage()
+	}
+	if s.clientset == nil || runtimeImg == "" || s.weightStore == nil {
 		return status.Error(codes.FailedPrecondition, "on-demand package compilation requires Kubernetes, an executor image, and modelstore")
 	}
 	if req.GetArtifact() == "" {
@@ -230,7 +238,7 @@ func (s *Server) ensurePackageCompileJob(ctx context.Context, req *pb.CompileReq
 	}
 
 	log := klog.FromContext(ctx)
-	name := packageCompileJobName(req, requiredKeys, s.podImageIdentity())
+	name := packageCompileJobName(req, requiredKeys, s.podImageIdentityFor(runtimeImg))
 	keys := sortedPackageKeys(req.GetPackages())
 	jobs := s.clientset.BatchV1().Jobs(s.namespace)
 
@@ -248,7 +256,7 @@ func (s *Server) ensurePackageCompileJob(ctx context.Context, req *pb.CompileReq
 			}
 			return status.Errorf(codes.Unavailable, "storing compile request for %s: %v", req.GetModel(), storeErr)
 		}
-		_, createErr := jobs.Create(ctx, s.packageCompileJob(name, req, reqRef, jobPlacement), metav1.CreateOptions{})
+		_, createErr := jobs.Create(ctx, s.packageCompileJob(name, req, reqRef, jobPlacement, runtimeImg), metav1.CreateOptions{})
 		if createErr == nil {
 			log.Info("Created package compile job", "model", req.GetModel(), "job", name, "artifact", req.GetArtifact(), "device", req.GetDevice(), "packages", len(keys))
 			return errInstanceLoading

@@ -35,6 +35,7 @@ import (
 	planpb "github.com/gke-labs/generation-ai/vxpu/pkg/api/plan/v1alpha1"
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/kernelplan"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/weightstore"
 )
 
 // errInstanceLoading indicates that asynchronous progress is underway (manifest
@@ -45,6 +46,16 @@ var errInstanceLoading = stderrors.New("instance is loading on executor")
 // eager fallback plan while missing compiled packages build in the background
 // or wait for in-flight turns to finish before hot-upgrading.
 var errFallbackUpgrading = stderrors.New("instance serving eager fallback while upgrading")
+
+// errRuntimeUpgrading indicates that an instance is actively serving on its
+// previous vxpu-runtime image while the target runtime artifact compiles in
+// the background or waits for in-flight turns to finish before cutting over.
+var errRuntimeUpgrading = stderrors.New("instance serving previous runtime while upgrading")
+
+// errRuntimeUpgradeBackoff indicates a transient error while polling or
+// fetching a target runtime artifact for a live fallback instance. The loop
+// retries with backoff without marking the live instance Failed.
+var errRuntimeUpgradeBackoff = stderrors.New("transient error checking target runtime upgrade")
 
 // allowFallbackEnabled reports whether an optional allow_fallback flag allows
 // serving on the eager fallback plan (default true when unset).
@@ -125,8 +136,19 @@ type InstanceStatus struct {
 	CompilingPackages bool
 
 	// Upgrading reports whether the reconciler is hot-upgrading the executor from
-	// the eager fallback plan to the optimal compiled plan.
+	// the eager fallback plan or cutting over to a new vxpu-runtime image.
 	Upgrading bool
+
+	// RuntimeImage is the vxpu-runtime image currently serving or loading for this instance.
+	RuntimeImage string
+
+	// TargetRuntimeImage is the target vxpu-runtime image when a background
+	// runtime upgrade is compiling or cutting over.
+	TargetRuntimeImage string
+
+	// RuntimeUpgradeError records the last background target compile error while
+	// this instance continues serving on its previous runtime image.
+	RuntimeUpgradeError error
 }
 
 func (s InstanceStatus) String() string {
@@ -144,8 +166,18 @@ type InstanceDesired struct {
 	// Model is the model name or artifact key.
 	Model string
 
+	// Revision is the catalog model revision (branch, tag, or commit) for by-name models.
+	Revision string
+
+	// Commit is the resolved modelstore commit SHA for by-name models.
+	Commit string
+
 	// Artifact is the modelstore artifact reference ("repository:tag") when known.
 	Artifact string
+
+	// RuntimeImage is the vxpu-runtime image that should run this instance's pod.
+	// When empty, the server's current target runtime image is used.
+	RuntimeImage string
 
 	// Request is the load request containing manifest, binding, graphs, and plan.
 	Request *pb.LoadModelRequest
@@ -186,12 +218,16 @@ type instanceState struct {
 	passedGen int64
 	// fallbackActive reports whether loadedGen is serving the eager fallback plan.
 	fallbackActive bool
-	// upgrading reports whether loadedGen is hot-upgrading from eager fallback to optimalPlan.
+	// upgrading reports whether loadedGen is hot-upgrading from eager fallback or cutting over runtimes.
 	upgrading bool
 	// fallbackBuildFailed records that background compilation terminally failed while serving fallback.
 	fallbackBuildFailed bool
 	// fallbackBuildErr records the terminal background compilation error when fallbackBuildFailed is true.
 	fallbackBuildErr error
+	// runtimeUpgradeTarget is the target runtime image associated with runtimeUpgradeErr.
+	runtimeUpgradeTarget string
+	// runtimeUpgradeErr records the last background target compile error while serving on a previous runtime.
+	runtimeUpgradeErr error
 	// lastUsed stores monotonic nanoseconds since the reconciler epoch for keep-alive tracking.
 	lastUsed atomic.Int64
 	// turnMu guards inFlight, upgradePending, and upgradeBlocked to coordinate
@@ -254,6 +290,8 @@ func (inst *instanceState) resetFallbackLocked() {
 	inst.upgrading = false
 	inst.fallbackBuildFailed = false
 	inst.fallbackBuildErr = nil
+	inst.runtimeUpgradeTarget = ""
+	inst.runtimeUpgradeErr = nil
 	inst.setUpgradeBlocked(false)
 }
 
@@ -407,6 +445,42 @@ func (r *ModelReconciler) Desired(key string) (InstanceDesired, bool) {
 	return InstanceDesired{}, false
 }
 
+// ActiveByModelCommit returns the key and desired state of an active by-name
+// instance matching model and commit, regardless of its current runtime image.
+func (r *ModelReconciler) ActiveByModelCommit(model, commit string) (string, InstanceDesired, bool) {
+	if model == "" || commit == "" {
+		return "", InstanceDesired{}, false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	var foundKey string
+	var found InstanceDesired
+	r.instances.Range(func(k, v any) bool {
+		inst := v.(*instanceState)
+		if inst.desired != nil && inst.desired.ByName && inst.desired.Request != nil &&
+			inst.desired.Commit == commit && strings.EqualFold(inst.desired.Model, model) {
+			foundKey = k.(string)
+			found = *inst.desired
+			return false
+		}
+		return true
+	})
+	return foundKey, found, foundKey != ""
+}
+
+// Endpoint returns the reconciler's last observed executor endpoint for key,
+// or empty when none is recorded.
+func (r *ModelReconciler) Endpoint(key string) string {
+	inst := r.get(key)
+	if inst == nil {
+		return ""
+	}
+	r.mu.RLock()
+	ep := inst.endpoint
+	r.mu.RUnlock()
+	return ep
+}
+
 // Touch records activity for an instance, extending its keep-alive window.
 // Serving requests pay one lock-free sync.Map lookup and one atomic store without acquiring r.mu.
 func (r *ModelReconciler) Touch(key string) {
@@ -484,21 +558,27 @@ func (r *ModelReconciler) setStatus(ctx context.Context, key string, st Instance
 	}
 	prev := inst.status
 	inst.status = st
+	if st.Phase == InstancePhaseRefused || st.Phase == InstancePhaseFailed {
+		inst.upgrading = false
+		inst.setUpgradeBlocked(false)
+	}
 	if st.Phase == InstancePhasePassed && inst.passedGen != st.ObservedGeneration {
 		inst.passedGen = st.ObservedGeneration
 		inst.lastUsed.Store(int64(time.Since(r.epoch)))
 	}
 	inst.notifyLocked()
-	if prev.Phase != st.Phase || prev.ObservedGeneration != st.ObservedGeneration || prev.LastError != st.LastError || prev.PlanHash != st.PlanHash || prev.ServingFallback != st.ServingFallback || prev.TargetPlanHash != st.TargetPlanHash || prev.Upgrading != st.Upgrading {
+	if prev.Phase != st.Phase || prev.ObservedGeneration != st.ObservedGeneration || prev.LastError != st.LastError || prev.PlanHash != st.PlanHash || prev.ServingFallback != st.ServingFallback || prev.TargetPlanHash != st.TargetPlanHash || prev.Upgrading != st.Upgrading || prev.RuntimeImage != st.RuntimeImage || prev.TargetRuntimeImage != st.TargetRuntimeImage || prev.RuntimeUpgradeError != st.RuntimeUpgradeError {
 		klog.FromContext(ctx).Info("Instance status changed",
 			"key", key, "phase", st.Phase, "generation", st.ObservedGeneration,
 			"plan_hash", st.PlanHash, "serving_fallback", st.ServingFallback,
-			"target_plan_hash", st.TargetPlanHash, "error", st.LastError)
+			"target_plan_hash", st.TargetPlanHash, "runtime_image", st.RuntimeImage,
+			"target_runtime_image", st.TargetRuntimeImage, "runtime_upgrade_error", st.RuntimeUpgradeError,
+			"error", st.LastError)
 	}
 }
 
 func desiredEqual(a, b InstanceDesired, alreadyCompiled bool) bool {
-	if a.Key != b.Key || a.Model != b.Model || a.Artifact != b.Artifact || a.ByName != b.ByName || !proto.Equal(a.Golden, b.Golden) {
+	if a.Key != b.Key || a.Model != b.Model || a.Commit != b.Commit || a.Artifact != b.Artifact || a.RuntimeImage != b.RuntimeImage || a.ByName != b.ByName || !proto.Equal(a.Golden, b.Golden) {
 		return false
 	}
 	if proto.Equal(a.Request, b.Request) {
@@ -523,6 +603,7 @@ func desiredEqual(a, b InstanceDesired, alreadyCompiled bool) bool {
 // It returns the generation of the desired state.
 func (r *ModelReconciler) SetDesired(desired InstanceDesired) int64 {
 	localAgent := r.server.hasLocalAgent()
+	targetRuntime := r.server.runtimeImage()
 	var evicted []string
 
 	r.mu.Lock()
@@ -549,6 +630,20 @@ func (r *ModelReconciler) SetDesired(desired InstanceDesired) int64 {
 	inst.teardown = false
 	desired.Generation = 1
 	if inst.desired != nil {
+		if inst.desired.ByName && desired.ByName &&
+			inst.desired.Commit != "" && inst.desired.Commit == desired.Commit &&
+			targetRuntime != "" && inst.desired.RuntimeImage == targetRuntime &&
+			desired.RuntimeImage != "" && desired.RuntimeImage != targetRuntime {
+			// A background cutover already moved this instance to the target
+			// runtime; keep the upgraded desired state instead of downgrading.
+			inst.lastUsed.Store(int64(time.Since(r.epoch)))
+			gen := inst.desired.Generation
+			r.mu.Unlock()
+			for _, k := range evicted {
+				r.server.forgetLocalModel(k)
+			}
+			return gen
+		}
 		alreadyCompiled := inst.status.Phase == InstancePhasePassed && !inst.status.ServingFallback
 		if desiredEqual(*inst.desired, desired, alreadyCompiled) {
 			inst.lastUsed.Store(int64(time.Since(r.epoch)))
@@ -789,6 +884,23 @@ func (r *ModelReconciler) Enqueue(key string) {
 	r.queue.Add(key)
 }
 
+// EnqueueAll enqueues every active desired instance for immediate reconciliation.
+func (r *ModelReconciler) EnqueueAll() {
+	r.mu.RLock()
+	var keys []string
+	r.instances.Range(func(k, v any) bool {
+		key, inst := k.(string), v.(*instanceState)
+		if inst.desired != nil {
+			keys = append(keys, key)
+		}
+		return true
+	})
+	r.mu.RUnlock()
+	for _, k := range keys {
+		r.queue.Add(k)
+	}
+}
+
 // Start runs the worker loop in the background until ctx is canceled or Stop is called.
 func (r *ModelReconciler) Start(ctx context.Context) {
 	r.mu.Lock()
@@ -932,9 +1044,14 @@ func (r *ModelReconciler) handleResult(ctx context.Context, key string, err erro
 		}
 		return
 	}
-	if stderrors.Is(err, errFallbackUpgrading) {
+	if stderrors.Is(err, errFallbackUpgrading) || stderrors.Is(err, errRuntimeUpgrading) {
 		r.limiter.Forget(key)
 		r.queue.AddAfter(key, r.pollInterval)
+		return
+	}
+	if stderrors.Is(err, errRuntimeUpgradeBackoff) {
+		delay := r.limiter.When(key)
+		r.queue.AddAfter(key, delay)
 		return
 	}
 	if stderrors.Is(err, errInstanceLoading) {
@@ -1007,6 +1124,14 @@ func (r *ModelReconciler) Reconcile(ctx context.Context, key string) error {
 		r.mu.Unlock()
 		return fmt.Errorf("model load failed on executor: %s", loadResp.Error)
 	}
+	currentRuntime := r.server.instanceRuntimeImage(desired)
+	targetRuntime := r.server.runtimeImage()
+	upgradeTarget := ""
+	if desired.ByName && desired.Commit != "" && r.server.weightStore != nil && !r.server.hasLocalAgent() &&
+		targetRuntime != "" && currentRuntime != "" && currentRuntime != targetRuntime {
+		upgradeTarget = targetRuntime
+	}
+
 	if loadResp.State == pb.LoadState_LOAD_STATE_LOADING {
 		r.mu.RLock()
 		upgrading := inst.upgrading
@@ -1017,13 +1142,24 @@ func (r *ModelReconciler) Reconcile(ctx context.Context, key string) error {
 			ObservedGeneration: desired.Generation,
 			TargetPlanHash:     targetHash,
 			Upgrading:          upgrading,
+			RuntimeImage:       currentRuntime,
+			TargetRuntimeImage: upgradeTarget,
 		})
 		return r.handleRPCErr(ctx, agentClient, inst, errInstanceLoading)
 	}
 
 	if loadResp.State != pb.LoadState_LOAD_STATE_READY || loadedGen != desired.Generation {
-		if cur := r.Status(key); cur.Phase != InstancePhaseLoading || cur.ObservedGeneration != desired.Generation {
-			r.setStatus(ctx, key, InstanceStatus{Phase: InstancePhaseLoading, ObservedGeneration: desired.Generation})
+		r.mu.RLock()
+		upgrading := inst.upgrading
+		r.mu.RUnlock()
+		if cur := r.Status(key); cur.Phase != InstancePhaseLoading || cur.ObservedGeneration != desired.Generation || cur.Upgrading != upgrading || cur.RuntimeImage != currentRuntime {
+			r.setStatus(ctx, key, InstanceStatus{
+				Phase:              InstancePhaseLoading,
+				ObservedGeneration: desired.Generation,
+				Upgrading:          upgrading,
+				RuntimeImage:       currentRuntime,
+				TargetRuntimeImage: upgradeTarget,
+			})
 		}
 		reqCopy, err := r.prepareLoadRequest(ctx, inst, desired)
 		if err != nil {
@@ -1101,6 +1237,9 @@ func (r *ModelReconciler) Reconcile(ctx context.Context, key string) error {
 					ObservedGeneration: desired.Generation,
 					TargetPlanHash:     reqCopy.GetPlanFile().GetPlanHash(),
 					CompilingPackages:  true,
+					Upgrading:          upgrading,
+					RuntimeImage:       currentRuntime,
+					TargetRuntimeImage: upgradeTarget,
 				})
 				return errInstanceLoading
 			} else if isRefusal(stageErr) {
@@ -1123,10 +1262,11 @@ func (r *ModelReconciler) Reconcile(ctx context.Context, key string) error {
 		r.mu.Lock()
 		inst.loadedGen, inst.verifiedGen = desired.Generation, 0
 		inst.fallbackActive = loadingFallback
-		inst.upgrading = false
 		inst.fallbackBuildFailed = false
 		inst.fallbackBuildErr = nil
-		inst.setUpgradeBlocked(false)
+		if !inst.upgrading {
+			inst.setUpgradeBlocked(false)
+		}
 		r.mu.Unlock()
 		return errInstanceLoading
 	}
@@ -1136,6 +1276,10 @@ func (r *ModelReconciler) Reconcile(ctx context.Context, key string) error {
 	upgrading := inst.upgrading
 	fallbackBuildFailed := inst.fallbackBuildFailed
 	fallbackBuildErr := inst.fallbackBuildErr
+	runtimeUpgradeErr := error(nil)
+	if upgradeTarget != "" && inst.runtimeUpgradeTarget == upgradeTarget {
+		runtimeUpgradeErr = inst.runtimeUpgradeErr
+	}
 	var optimalPlan *planpb.PlanFile
 	if inst.optimalPlan != nil {
 		optimalPlan = proto.CloneOf(inst.optimalPlan)
@@ -1156,6 +1300,8 @@ func (r *ModelReconciler) Reconcile(ctx context.Context, key string) error {
 				ServingFallback:    fallbackActive,
 				TargetPlanHash:     targetPlanHash,
 				Upgrading:          upgrading,
+				RuntimeImage:       currentRuntime,
+				TargetRuntimeImage: upgradeTarget,
 			})
 			klog.FromContext(ctx).Info("Running golden check", "key", key, "generation", desired.Generation, "model", desired.Model)
 			if err := r.server.verifyGolden(ctx, execClient, key, desired.Golden); err != nil {
@@ -1187,17 +1333,30 @@ func (r *ModelReconciler) Reconcile(ctx context.Context, key string) error {
 	}
 
 	r.setStatus(ctx, key, InstanceStatus{
-		Phase:              InstancePhasePassed,
-		ObservedGeneration: desired.Generation,
-		PlanHash:           reportedPlanHash,
-		ServingFallback:    fallbackActive,
-		TargetPlanHash:     targetPlanHash,
-		LastError:          fallbackBuildErr,
+		Phase:               InstancePhasePassed,
+		ObservedGeneration:  desired.Generation,
+		PlanHash:            reportedPlanHash,
+		ServingFallback:     fallbackActive,
+		TargetPlanHash:      targetPlanHash,
+		RuntimeImage:        currentRuntime,
+		TargetRuntimeImage:  upgradeTarget,
+		LastError:           fallbackBuildErr,
+		RuntimeUpgradeError: runtimeUpgradeErr,
 	})
-	if fallbackActive && !fallbackBuildFailed && optimalPlan != nil {
-		return r.tryUpgradeFallback(ctx, key, inst, desired, agentClient, execClient, endpoint, placement, optimalPlan, reportedPlanHash)
+	var runtimeErr error
+	if upgradeTarget != "" {
+		var stop bool
+		stop, runtimeErr = r.tryUpgradeRuntime(ctx, key, inst, desired, currentRuntime, upgradeTarget, reportedPlanHash)
+		if stop {
+			return runtimeErr
+		}
 	}
-	return nil
+	if fallbackActive && !fallbackBuildFailed && optimalPlan != nil {
+		if err := r.tryUpgradeFallback(ctx, key, inst, desired, agentClient, execClient, endpoint, placement, optimalPlan, reportedPlanHash); err != nil {
+			return err
+		}
+	}
+	return runtimeErr
 }
 
 func (r *ModelReconciler) prepareLoadRequest(ctx context.Context, inst *instanceState, desired *InstanceDesired) (*pb.LoadModelRequest, error) {
@@ -1251,14 +1410,20 @@ func (r *ModelReconciler) recordFallbackBuildFailure(ctx context.Context, key st
 	inst.fallbackBuildErr = err
 	inst.upgrading = false
 	inst.setUpgradeBlocked(false)
+	runtimeImg := inst.status.RuntimeImage
+	targetRuntimeImg := inst.status.TargetRuntimeImage
+	runtimeUpgradeErr := inst.status.RuntimeUpgradeError
 	r.mu.Unlock()
 	r.setStatus(ctx, key, InstanceStatus{
-		Phase:              InstancePhasePassed,
-		ObservedGeneration: desired.Generation,
-		PlanHash:           reportedPlanHash,
-		ServingFallback:    true,
-		TargetPlanHash:     optimalPlan.GetPlanHash(),
-		LastError:          err,
+		Phase:               InstancePhasePassed,
+		ObservedGeneration:  desired.Generation,
+		PlanHash:            reportedPlanHash,
+		ServingFallback:     true,
+		TargetPlanHash:      optimalPlan.GetPlanHash(),
+		RuntimeImage:        runtimeImg,
+		TargetRuntimeImage:  targetRuntimeImg,
+		LastError:           err,
+		RuntimeUpgradeError: runtimeUpgradeErr,
 	})
 }
 
@@ -1371,6 +1536,166 @@ func (r *ModelReconciler) tryUpgradeFallback(ctx context.Context, key string, in
 
 	r.server.resetInstanceLatencyMetrics(key)
 	return errInstanceLoading
+}
+
+// tryUpgradeRuntime keeps an actively loaded instance serving on currentRuntime
+// while ensuring a background compile Job builds targetRuntime's artifact in
+// modelstore. Once the target artifact appears, it fetches the artifact, drains
+// in-flight turns, and cuts the instance over cleanly. When stop is true, the
+// caller must return err without running fallback upgrades on the old state.
+func (r *ModelReconciler) tryUpgradeRuntime(ctx context.Context, key string, inst *instanceState, desired *InstanceDesired, currentRuntime, targetRuntime, reportedPlanHash string) (bool, error) {
+	repo := weightstore.ArtifactRepository(desired.Model)
+	targetTag := artifactTag(desired.Commit, targetRuntime)
+	exists, err := r.server.weightStore.ManifestExists(ctx, repo, targetTag)
+	if err != nil {
+		if ctx.Err() != nil {
+			return true, ctx.Err()
+		}
+		klog.FromContext(ctx).V(1).Info("Transient error checking target runtime artifact; continuing on previous runtime",
+			"key", key, "model", desired.Model, "runtime", currentRuntime, "target_runtime", targetRuntime, "error", err)
+		return false, errRuntimeUpgradeBackoff
+	}
+	if !exists {
+		return r.ensureTargetRuntimeCompile(ctx, key, inst, desired, repo, targetTag, currentRuntime, targetRuntime, reportedPlanHash)
+	}
+
+	// Fetch the target artifact and metadata while the previous runtime stays live.
+	hints, err := r.server.getPlan(ctx, desired.Model)
+	if err != nil {
+		if ctx.Err() != nil {
+			return true, ctx.Err()
+		}
+		klog.FromContext(ctx).V(1).Info("Transient error reading plan before runtime cutover; continuing on previous runtime",
+			"key", key, "model", desired.Model, "target_runtime", targetRuntime, "error", err)
+		return false, errRuntimeUpgradeBackoff
+	}
+	targetReq, err := r.server.fetchArtifactFiles(ctx, repo, targetTag, hints)
+	if err != nil {
+		if ctx.Err() != nil {
+			return true, ctx.Err()
+		}
+		klog.FromContext(ctx).V(1).Info("Transient error fetching target runtime artifact; continuing on previous runtime",
+			"key", key, "model", desired.Model, "target_runtime", targetRuntime, "error", err)
+		return false, errRuntimeUpgradeBackoff
+	}
+	gf, err := r.server.getGolden(ctx, desired.Model)
+	if err != nil {
+		if ctx.Err() != nil {
+			return true, ctx.Err()
+		}
+		klog.FromContext(ctx).V(1).Info("Transient error reading golden file before runtime cutover; continuing on previous runtime",
+			"key", key, "model", desired.Model, "target_runtime", targetRuntime, "error", err)
+		return false, errRuntimeUpgradeBackoff
+	}
+	if r.server.runtimeImage() != targetRuntime {
+		return false, errRuntimeUpgrading
+	}
+	return r.commitRuntimeCutover(ctx, key, inst, desired, repo, targetTag, currentRuntime, targetRuntime, targetReq, gf)
+}
+
+func (r *ModelReconciler) ensureTargetRuntimeCompile(ctx context.Context, key string, inst *instanceState, desired *InstanceDesired, repo, targetTag, currentRuntime, targetRuntime, reportedPlanHash string) (bool, error) {
+	_, compileErr := r.server.ensureCompileJobForRuntime(ctx, desired.Model, desired.Revision, desired.Commit, repo, targetTag, targetRuntime)
+	if compileErr != nil {
+		if ctx.Err() != nil {
+			return true, ctx.Err()
+		}
+		klog.FromContext(ctx).Error(compileErr, "Background compile for target runtime failed; continuing on previous runtime",
+			"key", key, "model", desired.Model, "runtime", currentRuntime, "target_runtime", targetRuntime)
+		r.mu.Lock()
+		inst.runtimeUpgradeTarget = targetRuntime
+		inst.runtimeUpgradeErr = compileErr
+		servingFallback := inst.fallbackActive
+		fallbackErr := inst.fallbackBuildErr
+		targetPlanHash := ""
+		if servingFallback && inst.optimalPlan != nil {
+			targetPlanHash = inst.optimalPlan.GetPlanHash()
+		}
+		r.mu.Unlock()
+		r.setStatus(ctx, key, InstanceStatus{
+			Phase:               InstancePhasePassed,
+			ObservedGeneration:  desired.Generation,
+			PlanHash:            reportedPlanHash,
+			ServingFallback:     servingFallback,
+			TargetPlanHash:      targetPlanHash,
+			RuntimeImage:        currentRuntime,
+			TargetRuntimeImage:  targetRuntime,
+			LastError:           fallbackErr,
+			RuntimeUpgradeError: compileErr,
+		})
+		return false, nil
+	}
+	r.mu.Lock()
+	if inst.runtimeUpgradeTarget == targetRuntime && inst.runtimeUpgradeErr != nil {
+		inst.runtimeUpgradeErr = nil
+	}
+	r.mu.Unlock()
+	return false, errRuntimeUpgrading
+}
+
+func (r *ModelReconciler) commitRuntimeCutover(ctx context.Context, key string, inst *instanceState, desired *InstanceDesired, repo, targetTag, currentRuntime, targetRuntime string, targetReq *pb.LoadModelRequest, gf *planpb.GoldenFile) (bool, error) {
+	if !inst.tryClaimUpgradeGate() {
+		return true, errRuntimeUpgrading
+	}
+
+	targetArtifact := repo + ":" + targetTag
+	oldTag := artifactTag(desired.Commit, currentRuntime)
+
+	r.mu.Lock()
+	if inst.desired == nil || inst.desired.Generation != desired.Generation {
+		inst.setUpgradeBlocked(false)
+		r.mu.Unlock()
+		return true, nil
+	}
+	nextDesired := InstanceDesired{
+		Key:          key,
+		Model:        desired.Model,
+		Revision:     desired.Revision,
+		Commit:       desired.Commit,
+		Artifact:     targetArtifact,
+		RuntimeImage: targetRuntime,
+		Request:      targetReq,
+		Golden:       gf,
+		ByName:       desired.ByName,
+		Generation:   desired.Generation + 1,
+	}
+	inst.desired = &nextDesired
+	inst.plan = nil
+	inst.optimalPlan = nil
+	inst.fallbackActive = false
+	inst.fallbackBuildFailed = false
+	inst.fallbackBuildErr = nil
+	inst.runtimeUpgradeTarget = ""
+	inst.runtimeUpgradeErr = nil
+	inst.loadedGen = 0
+	inst.verifiedGen = 0
+	inst.cachedInfo = nil
+	inst.cachedInfoEndpoint = ""
+	inst.cancelRewriteLocked()
+	inst.upgrading = true
+	inst.status = InstanceStatus{
+		Phase:              InstancePhaseLoading,
+		ObservedGeneration: nextDesired.Generation,
+		Upgrading:          true,
+		RuntimeImage:       targetRuntime,
+	}
+	inst.notifyLocked()
+	r.mu.Unlock()
+
+	r.server.mu.Lock()
+	r.server.loadedTags[targetTag] = key
+	if oldTag != targetTag && r.server.loadedTags[oldTag] == key {
+		delete(r.server.loadedTags, oldTag)
+	}
+	r.server.keyModel[key] = modelRef{Model: desired.Model, Commit: desired.Commit, Artifact: targetArtifact}
+	r.server.mu.Unlock()
+	r.server.resetInstanceLatencyMetrics(key)
+
+	klog.FromContext(ctx).Info("Cutting over model instance to target runtime image",
+		"key", key, "model", desired.Model, "generation", nextDesired.Generation,
+		"from_runtime", currentRuntime, "to_runtime", targetRuntime, "artifact", targetArtifact)
+	r.limiter.Forget(key)
+	r.queue.Add(key)
+	return true, nil
 }
 
 func (r *ModelReconciler) stagePlanPackages(ctx context.Context, agentClient pb.AgentClient, execClient pb.ExecutorClient, endpoint string, desired *InstanceDesired, req *pb.LoadModelRequest, info **executorInfo, placement Placement) error {
@@ -1487,7 +1812,7 @@ func (r *ModelReconciler) buildMissingProgramPackages(ctx context.Context, agent
 	if r.server.hasLocalAgent() {
 		return r.ensureLocalPackageBuild(ctx, desired.Key, agentClient, compileReq, keys)
 	}
-	return r.server.ensurePackageCompileJob(ctx, compileReq, keys, placement)
+	return r.server.ensurePackageCompileJob(ctx, compileReq, keys, placement, r.server.instanceRuntimeImage(desired))
 }
 
 func programPackageKeys(prog *planpb.Program) []string {
@@ -1710,7 +2035,8 @@ func (r *ModelReconciler) resolveEndpoint(ctx context.Context, inst *instanceSta
 		return "", nil, Placement{}, invErr
 	}
 	placement := PlanPlacement(r.server.accelerator, bytes)
-	podIP, err := r.server.getOrStartPod(ctx, desired.Key, &placement)
+	runtimeImg := r.server.instanceRuntimeImage(desired)
+	podIP, err := r.server.getOrStartPodWithRuntime(ctx, desired.Key, &placement, runtimeImg)
 	if err != nil {
 		return "", nil, Placement{}, err
 	}
@@ -1741,8 +2067,15 @@ func (r *ModelReconciler) resolveEndpoint(ctx context.Context, inst *instanceSta
 				return "", nil, Placement{}, fmt.Errorf("agent reported running process %q with empty endpoint", "executor")
 			}
 			r.mu.Lock()
+			prev := inst.endpoint
 			inst.endpoint = pst.Endpoint
+			if prev != "" && prev != pst.Endpoint {
+				inst.loadedGen = 0
+			}
 			r.mu.Unlock()
+			if prev != "" && prev != pst.Endpoint {
+				r.server.RemoveExecutor(ctx, prev)
+			}
 			return pst.Endpoint, agentClient, placement, nil
 		}
 	}
@@ -1750,7 +2083,15 @@ func (r *ModelReconciler) resolveEndpoint(ctx context.Context, inst *instanceSta
 		return "", nil, Placement{}, pErr
 	}
 
-	r.setStatus(ctx, desired.Key, InstanceStatus{Phase: InstancePhaseLoading, ObservedGeneration: desired.Generation})
+	r.mu.RLock()
+	upgrading := inst.upgrading
+	r.mu.RUnlock()
+	r.setStatus(ctx, desired.Key, InstanceStatus{
+		Phase:              InstancePhaseLoading,
+		ObservedGeneration: desired.Generation,
+		Upgrading:          upgrading,
+		RuntimeImage:       runtimeImg,
+	})
 	ep, err := r.server.startRuntime(ctx, podIP)
 	if err != nil {
 		return "", nil, Placement{}, err

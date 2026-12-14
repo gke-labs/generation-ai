@@ -322,3 +322,48 @@ func TestParseRouterOptionsValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestParseRouterOptionsSplitImages(t *testing.T) {
+	env := map[string]string{
+		"VXPU_EXECUTOR_IMAGE":         "gcr.io/test/vxpu-executor:legacy",
+		"VXPU_RUNTIME_IMAGE":          "gcr.io/test/vxpu-runtime:v2",
+		"VXPU_FALLBACK_RUNTIME_IMAGE": "gcr.io/test/vxpu-runtime:v1",
+		"VXPU_AGENT_IMAGE":            "gcr.io/test/vxpu-agent:v7",
+		"VXPU_AGENT_MOUNT_MODE":       "init",
+	}
+	opts, _, err := parseRouterOptions(newTestFlagSet(), nil, envLookup(env))
+	if err != nil {
+		t.Fatalf("parseRouterOptions(split env): %v", err)
+	}
+	if opts.effectiveRuntimeImage() != "gcr.io/test/vxpu-runtime:v2" {
+		t.Errorf("effectiveRuntimeImage = %q, want %q", opts.effectiveRuntimeImage(), "gcr.io/test/vxpu-runtime:v2")
+	}
+	if opts.FallbackRuntimeImage != "gcr.io/test/vxpu-runtime:v1" {
+		t.Errorf("FallbackRuntimeImage = %q, want %q", opts.FallbackRuntimeImage, "gcr.io/test/vxpu-runtime:v1")
+	}
+	if opts.AgentImage != "gcr.io/test/vxpu-agent:v7" {
+		t.Errorf("AgentImage = %q, want %q", opts.AgentImage, "gcr.io/test/vxpu-agent:v7")
+	}
+	if opts.AgentMountMode != "init" {
+		t.Errorf("AgentMountMode = %q, want %q", opts.AgentMountMode, "init")
+	}
+
+	// RuntimeImage alone satisfies image configuration and defaults mount mode to "image".
+	optsFlag, _, err := parseRouterOptions(newTestFlagSet(), []string{
+		"--runtime-image=gcr.io/test/vxpu-runtime:v3",
+		"--fallback-runtime-image=gcr.io/test/vxpu-runtime:v2",
+		"--agent-image=gcr.io/test/vxpu-agent:v8",
+	}, envLookup(nil))
+	if err != nil {
+		t.Fatalf("parseRouterOptions(split flags): %v", err)
+	}
+	if optsFlag.effectiveRuntimeImage() != "gcr.io/test/vxpu-runtime:v3" {
+		t.Errorf("effectiveRuntimeImage = %q, want %q", optsFlag.effectiveRuntimeImage(), "gcr.io/test/vxpu-runtime:v3")
+	}
+	if optsFlag.FallbackRuntimeImage != "gcr.io/test/vxpu-runtime:v2" {
+		t.Errorf("FallbackRuntimeImage = %q, want %q", optsFlag.FallbackRuntimeImage, "gcr.io/test/vxpu-runtime:v2")
+	}
+	if optsFlag.AgentMountMode != "image" {
+		t.Errorf("AgentMountMode = %q, want %q", optsFlag.AgentMountMode, "image")
+	}
+}

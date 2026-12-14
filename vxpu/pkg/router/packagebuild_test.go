@@ -496,7 +496,7 @@ func TestPackageBuildJob_SpecAndLifecycle(t *testing.T) {
 		SoftwareVersion: "deadbeef",
 		Device:          "cpu",
 		Packages:        []*planpb.Package{{Name: "submod_0", Key: k1}},
-	}, "vxpu-compile-requests/org/m:vxpu-pkg-cpu", Placement{})
+	}, "vxpu-compile-requests/org/m:vxpu-pkg-cpu", Placement{}, "")
 	if len(cpuJob.Spec.Template.Spec.NodeSelector) != 0 || len(cpuJob.Spec.Template.Spec.Tolerations) != 0 {
 		t.Errorf("CPU job should have no GPU nodeSelector or tolerations: %+v", cpuJob.Spec.Template.Spec)
 	}
@@ -951,7 +951,7 @@ func TestBuildPackageCompileJob_TPU(t *testing.T) {
 		Device:          "tpu",
 		Packages:        []*planpb.Package{{Name: "submod_0", Key: strings.Repeat("a", 32)}},
 	}
-	job := s.packageCompileJob("vxpu-pkg-tpu-test", req, "http://modelstore/compile-requests/ref", placement)
+	job := s.packageCompileJob("vxpu-pkg-tpu-test", req, "http://modelstore/compile-requests/ref", placement, "")
 	podSpec := job.Spec.Template.Spec
 	if got := podSpec.NodeSelector[gkeTPUAcceleratorLabel]; got != "tpu-v5-lite-podslice" {
 		t.Errorf("nodeSelector[%s] = %q, want tpu-v5-lite-podslice", gkeTPUAcceleratorLabel, got)

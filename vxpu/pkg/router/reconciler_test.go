@@ -49,9 +49,16 @@ type reconcilerFakeExecutor struct {
 	state        pb.LoadState
 	lastPlan     map[string]string
 	lastPlanHash string
+	lastPrefill  []byte
 	unloaded     bool
 	lastModel    string
 	modelStates  map[string]pb.LoadState
+}
+
+func (e *reconcilerFakeExecutor) lastLoadedPrefill() string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return string(e.lastPrefill)
 }
 
 func (e *reconcilerFakeExecutor) Describe(ctx context.Context, req *pb.DescribeRequest) (*pb.DescribeResponse, error) {
@@ -90,6 +97,7 @@ func (e *reconcilerFakeExecutor) LoadModel(ctx context.Context, req *pb.LoadMode
 	e.unloaded = false
 	e.lastPlan = req.Plan
 	e.lastPlanHash = req.GetPlanFile().GetPlanHash()
+	e.lastPrefill = append([]byte(nil), req.GetPrefillGraph()...)
 	m := modelFromManifest(req.ManifestJson)
 	e.lastModel = m
 	if e.loadErr != nil {

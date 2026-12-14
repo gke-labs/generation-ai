@@ -296,7 +296,7 @@ func (s *Server) ListModels(ctx context.Context, _ *pb.ListModelsRequest) (*pb.L
 			return false
 		}
 		if artifact != "" && m.Artifact == "" && m.WeightsImported && !m.Compiled {
-			if s.imageName != "" || commit == "" || m.Commit != commit {
+			if s.runtimeImage() != "" || commit == "" || m.Commit != commit {
 				return false
 			}
 		}
@@ -481,6 +481,13 @@ func compilingStatus(model, revision, imageName string) error {
 // multiple revisions resolving to the same commit share one Job and a moving
 // branch's older finished Jobs never shadow a newer commit.
 func (s *Server) compileJob(model, revision, commit, repo, tag string) *batchv1.Job {
+	return s.compileJobForRuntime(model, revision, commit, repo, tag, s.runtimeImage())
+}
+
+func (s *Server) compileJobForRuntime(model, revision, commit, repo, tag, runtimeImg string) *batchv1.Job {
+	if runtimeImg == "" {
+		runtimeImg = s.runtimeImage()
+	}
 	if revision == "" {
 		revision = "main"
 	}
@@ -491,7 +498,7 @@ func (s *Server) compileJob(model, revision, commit, repo, tag string) *batchv1.
 		annotationRevision: revision,
 		annotationCommit:   commit,
 		annotationArtifact: repo + ":" + tag,
-		annotationImage:    s.runtimeImage(),
+		annotationImage:    runtimeImg,
 		annotationJobKind:  jobKindImport,
 	}
 	s.annotateAgentOverlay(annotations)
@@ -512,7 +519,7 @@ func (s *Server) compileJob(model, revision, commit, repo, tag string) *batchv1.
 					RestartPolicy: corev1.RestartPolicyNever,
 					Containers: []corev1.Container{{
 						Name:    "compile",
-						Image:   s.runtimeImage(),
+						Image:   runtimeImg,
 						Command: []string{"python", "-m", "vxpu.compile"},
 						Args: []string{model, "--modelstore", s.weightStore.URL(), "--tag", tag, "--revision", commit,
 							"--max-cache-len", fmt.Sprint(compileMaxCacheLen)},
@@ -548,29 +555,32 @@ func jobFailedAt(job *batchv1.Job, cond batchv1.JobCondition) time.Time {
 	return job.CreationTimestamp.Time
 }
 
-// replaceCompileJob deletes a finished compile Job and creates a fresh one
-// without sleeping in the request handler. If deletion is still completing,
-// AlreadyExists returns compilingStatus so the next client poll creates it.
-func (s *Server) replaceCompileJob(ctx context.Context, model, revision, commit, repo, tag string) error {
+// replaceCompileJobForRuntime deletes a finished compile Job and creates a
+// fresh one without sleeping in the caller. If deletion is still completing,
+// AlreadyExists reports compilation in progress so the next pass creates it.
+func (s *Server) replaceCompileJobForRuntime(ctx context.Context, model, revision, commit, repo, tag, runtimeImg string) (bool, error) {
 	name := compileJobName(repo, tag)
 	jobs := s.clientset.BatchV1().Jobs(s.namespace)
 	background := metav1.DeletePropagationBackground
 	if err := jobs.Delete(ctx, name, metav1.DeleteOptions{PropagationPolicy: &background}); err != nil && !errors.IsNotFound(err) {
-		return status.Errorf(codes.Internal, "deleting finished compile job %s: %v", name, err)
+		return false, status.Errorf(codes.Internal, "deleting finished compile job %s: %v", name, err)
 	}
-	if _, err := jobs.Create(ctx, s.compileJob(model, revision, commit, repo, tag), metav1.CreateOptions{}); err != nil && !errors.IsAlreadyExists(err) {
-		return status.Errorf(codes.Internal, "creating compile job %s: %v", name, err)
+	if _, err := jobs.Create(ctx, s.compileJobForRuntime(model, revision, commit, repo, tag, runtimeImg), metav1.CreateOptions{}); err != nil && !errors.IsAlreadyExists(err) {
+		return false, status.Errorf(codes.Internal, "creating compile job %s: %v", name, err)
 	}
-	return compilingStatus(model, revision, s.runtimeImage())
+	return true, nil
 }
 
-// ensureAutoCompile observes or creates the deterministic Kubernetes compile
-// Job for a model whose weights exist in modelstore without an artifact for
-// the current runtime image. It reads Kubernetes state fresh on each call
-// without spawning background goroutines or sleeping.
-func (s *Server) ensureAutoCompile(ctx context.Context, model, revision, commit, repo, tag string) error {
-	if err := s.checkCanCompile(); err != nil {
-		return err
+// ensureCompileJobForRuntime observes or creates the deterministic Kubernetes
+// compile Job for model@commit targeting runtimeImg. It returns (true, nil)
+// while compilation is active, or (false, err) if compilation cannot run or
+// failed within the backoff window.
+func (s *Server) ensureCompileJobForRuntime(ctx context.Context, model, revision, commit, repo, tag, runtimeImg string) (bool, error) {
+	if s.clientset == nil {
+		return false, status.Error(codes.FailedPrecondition, "compiling models requires a Kubernetes cluster; router is running in local agent mode")
+	}
+	if runtimeImg == "" {
+		return false, status.Error(codes.FailedPrecondition, "compiling models requires an executor image (--image or VXPU_EXECUTOR_IMAGE)")
 	}
 	log := klog.FromContext(ctx)
 	name := compileJobName(repo, tag)
@@ -578,39 +588,55 @@ func (s *Server) ensureAutoCompile(ctx context.Context, model, revision, commit,
 
 	current, err := jobs.Get(ctx, name, metav1.GetOptions{})
 	if errors.IsNotFound(err) {
-		_, createErr := jobs.Create(ctx, s.compileJob(model, revision, commit, repo, tag), metav1.CreateOptions{})
+		_, createErr := jobs.Create(ctx, s.compileJobForRuntime(model, revision, commit, repo, tag, runtimeImg), metav1.CreateOptions{})
 		if createErr == nil {
-			log.Info("Auto-triggered compile job for model without artifact for current runtime image",
-				"model", model, "revision", revision, "commit", commit, "job", name, "artifact", repo+":"+tag, "image", s.runtimeImage())
-			return compilingStatus(model, revision, s.runtimeImage())
+			log.Info("Auto-triggered compile job for model without artifact for target runtime image",
+				"model", model, "revision", revision, "commit", commit, "job", name, "artifact", repo+":"+tag, "image", runtimeImg)
+			return true, nil
 		}
 		if errors.IsAlreadyExists(createErr) {
-			return compilingStatus(model, revision, s.runtimeImage())
+			return true, nil
 		}
-		return status.Errorf(codes.Internal, "creating compile job %s: %v", name, createErr)
+		return false, status.Errorf(codes.Internal, "creating compile job %s: %v", name, createErr)
 	}
 	if err != nil {
-		return status.Errorf(codes.Internal, "reading compile job %s: %v", name, err)
+		return false, status.Errorf(codes.Internal, "reading compile job %s: %v", name, err)
 	}
 	if current.DeletionTimestamp != nil {
-		return compilingStatus(model, revision, s.runtimeImage())
+		return true, nil
 	}
 	if !jobFinished(current) {
 		if why, stuck := s.compileUnschedulableFor(ctx, name); stuck {
-			return status.Errorf(codes.ResourceExhausted, "compiling %s: job %s's pod cannot be scheduled: %s", model, name, why)
+			return false, status.Errorf(codes.ResourceExhausted, "compiling %s: job %s's pod cannot be scheduled: %s", model, name, why)
 		}
-		return compilingStatus(model, revision, s.runtimeImage())
+		return true, nil
 	}
 	if cond, failed := jobFailedCondition(current); failed {
 		failedAt := jobFailedAt(current, cond)
 		if !failedAt.IsZero() && time.Since(failedAt) < s.compileFailureBackoff() {
-			return status.Errorf(codes.Internal, "compiling %s failed (job %s: %s): %s", model, name, cond.Reason, s.compileLogTail(ctx, name, 20))
+			return false, status.Errorf(codes.Internal, "compiling %s failed (job %s: %s): %s", model, name, cond.Reason, s.compileLogTail(ctx, name, 20))
 		}
 		log.Info("Replacing expired failed compile job", "model", model, "commit", commit, "job", name, "artifact", repo+":"+tag)
-		return s.replaceCompileJob(ctx, model, revision, commit, repo, tag)
+		return s.replaceCompileJobForRuntime(ctx, model, revision, commit, repo, tag, runtimeImg)
 	}
 	log.Info("Replacing stale completed compile job whose artifact is missing", "model", model, "commit", commit, "job", name, "artifact", repo+":"+tag)
-	return s.replaceCompileJob(ctx, model, revision, commit, repo, tag)
+	return s.replaceCompileJobForRuntime(ctx, model, revision, commit, repo, tag, runtimeImg)
+}
+
+// ensureAutoCompile observes or creates the deterministic Kubernetes compile
+// Job for a model whose weights exist in modelstore without an artifact for
+// the current runtime image. It reads Kubernetes state fresh on each call
+// without spawning background goroutines or sleeping.
+func (s *Server) ensureAutoCompile(ctx context.Context, model, revision, commit, repo, tag string) error {
+	runtimeImg := s.runtimeImage()
+	inProgress, err := s.ensureCompileJobForRuntime(ctx, model, revision, commit, repo, tag, runtimeImg)
+	if err != nil {
+		return err
+	}
+	if inProgress {
+		return compilingStatus(model, revision, runtimeImg)
+	}
+	return nil
 }
 
 // compileJobName names the compile Job after the artifact it produces, so
@@ -693,19 +719,9 @@ func goldenKey(gf *planpb.GoldenFile) (string, error) {
 	return hex.EncodeToString(h[:16]), nil
 }
 
-// fetchCatalogArtifact checks that repo:tag is compiled and reads its artifact
-// files (including optional verify.pt2) into a LoadModelRequest carrying hints.
-// When the artifact is missing for the current executor image, it observes or
-// creates the deterministic compile Job in Kubernetes and returns a retryable
-// loading status or the Job's failure.
-func (s *Server) fetchCatalogArtifact(ctx context.Context, model, revision, commit, repo, tag string, hints map[string]string) (*pb.LoadModelRequest, error) {
-	exists, err := s.weightStore.ManifestExists(ctx, repo, tag)
-	if err != nil {
-		return nil, status.Errorf(codes.Unavailable, "%v", err)
-	}
-	if !exists {
-		return nil, s.ensureAutoCompile(ctx, model, revision, commit, repo, tag)
-	}
+// fetchArtifactFiles reads the compiled artifact files (including optional
+// verify.pt2) for repo:tag from modelstore into a LoadModelRequest carrying hints.
+func (s *Server) fetchArtifactFiles(ctx context.Context, repo, tag string, hints map[string]string) (*pb.LoadModelRequest, error) {
 	files := map[string][]byte{}
 	for _, f := range []string{"manifest.json", "binding.json", "prefill.pt2", "decode.pt2"} {
 		data, err := s.weightStore.FetchFile(ctx, repo, tag, f)
@@ -731,6 +747,41 @@ func (s *Server) fetchCatalogArtifact(ctx context.Context, model, revision, comm
 	}, nil
 }
 
+// fetchCatalogArtifact checks that repo:tag is compiled and reads its artifact
+// files (including optional verify.pt2) into a LoadModelRequest carrying hints.
+// When the artifact is missing for the current runtime image, it observes or
+// creates the deterministic compile Job in Kubernetes and returns a retryable
+// loading status or the Job's failure.
+func (s *Server) fetchCatalogArtifact(ctx context.Context, model, revision, commit, repo, tag string, hints map[string]string) (*pb.LoadModelRequest, error) {
+	exists, err := s.weightStore.ManifestExists(ctx, repo, tag)
+	if err != nil {
+		return nil, status.Errorf(codes.Unavailable, "%v", err)
+	}
+	if !exists {
+		return nil, s.ensureAutoCompile(ctx, model, revision, commit, repo, tag)
+	}
+	return s.fetchArtifactFiles(ctx, repo, tag, hints)
+}
+
+// activeLoadedInstance checks whether tag is already loaded and active in the
+// reconciler, returning its instance key and desired state if so.
+func (s *Server) activeLoadedInstance(tag string) (string, InstanceDesired, bool) {
+	if tag == "" {
+		return "", InstanceDesired{}, false
+	}
+	s.mu.RLock()
+	key, known := s.loadedTags[tag]
+	s.mu.RUnlock()
+	if !known {
+		return "", InstanceDesired{}, false
+	}
+	prev, ok := s.reconciler.Desired(key)
+	if !ok || prev.Request == nil {
+		return "", InstanceDesired{}, false
+	}
+	return key, prev, true
+}
+
 // loadByName returns the model key of a registered model, recording desired
 // state with the reconciler for pod executors or loading directly on an
 // external executor when configured. Unregistered models fail with FAILED_PRECONDITION.
@@ -749,7 +800,8 @@ func (s *Server) loadByName(ctx context.Context, model, revision string, allowFa
 		return "", status.Errorf(codes.Unavailable, "resolving %s@%s: %v", model, revision, err)
 	}
 	repo := weightstore.ArtifactRepository(model)
-	tag := artifactTag(commit, s.runtimeImage())
+	targetRuntime := s.runtimeImage()
+	tag := artifactTag(commit, targetRuntime)
 
 	gf, err := s.getGolden(ctx, model)
 	if err != nil {
@@ -761,28 +813,79 @@ func (s *Server) loadByName(ctx context.Context, model, revision string, allowFa
 		if err != nil {
 			return "", status.Errorf(codes.Unavailable, "reading the plan of %s: %v", model, err)
 		}
-		s.mu.RLock()
-		key, known := s.loadedTags[tag]
-		s.mu.RUnlock()
-		var req *pb.LoadModelRequest
-		if known {
-			if prev, ok := s.reconciler.Desired(key); ok && prev.Request != nil {
-				req = proto.CloneOf(prev.Request)
-				req.Plan = hints
-			}
+		fallbackRuntime := s.fallbackRuntimeImage()
+		fallbackTag := ""
+		if fallbackRuntime != "" {
+			fallbackTag = artifactTag(commit, fallbackRuntime)
+		}
+
+		var (
+			key            string
+			req            *pb.LoadModelRequest
+			activeRuntime  string
+			activeArtifact string
+		)
+		if k, prev, ok := s.activeLoadedInstance(tag); ok {
+			key = k
+			req = proto.CloneOf(prev.Request)
+			req.Plan = hints
+			activeRuntime = prev.RuntimeImage
+			activeArtifact = prev.Artifact
+		} else if k, prev, ok := s.reconciler.ActiveByModelCommit(model, commit); ok {
+			key = k
+			req = proto.CloneOf(prev.Request)
+			req.Plan = hints
+			activeRuntime = prev.RuntimeImage
+			activeArtifact = prev.Artifact
 		}
 		if req == nil {
-			req, err = s.fetchCatalogArtifact(ctx, model, revision, commit, repo, tag, hints)
+			targetExists, err := s.weightStore.ManifestExists(ctx, repo, tag)
 			if err != nil {
-				return "", err
+				return "", status.Errorf(codes.Unavailable, "%v", err)
 			}
+			activeTag := tag
+			activeRuntime = targetRuntime
+			if targetExists {
+				req, err = s.fetchArtifactFiles(ctx, repo, tag, hints)
+				if err != nil {
+					return "", err
+				}
+			} else if fallbackTag != "" {
+				fallbackExists, err := s.weightStore.ManifestExists(ctx, repo, fallbackTag)
+				if err != nil {
+					return "", status.Errorf(codes.Unavailable, "%v", err)
+				}
+				if fallbackExists {
+					req, err = s.fetchArtifactFiles(ctx, repo, fallbackTag, hints)
+					if err != nil {
+						return "", err
+					}
+					activeTag = fallbackTag
+					activeRuntime = fallbackRuntime
+				} else {
+					return "", s.ensureAutoCompile(ctx, model, revision, commit, repo, tag)
+				}
+			} else {
+				return "", s.ensureAutoCompile(ctx, model, revision, commit, repo, tag)
+			}
+			activeArtifact = repo + ":" + activeTag
 			key = artifactKey(req.ManifestJson)
 			s.mu.Lock()
-			s.loadedTags[tag] = key
-			s.keyModel[key] = modelRef{Model: model, Commit: commit, Artifact: repo + ":" + tag}
+			s.loadedTags[activeTag] = key
+			s.keyModel[key] = modelRef{Model: model, Commit: commit, Artifact: activeArtifact}
 			s.mu.Unlock()
 		}
-		st, err := s.reconcileAndWait(ctx, InstanceDesired{Key: key, Model: model, Artifact: repo + ":" + tag, Request: req, Golden: gf, ByName: true}, true)
+		st, err := s.reconcileAndWait(ctx, InstanceDesired{
+			Key:          key,
+			Model:        model,
+			Revision:     revision,
+			Commit:       commit,
+			Artifact:     activeArtifact,
+			RuntimeImage: activeRuntime,
+			Request:      req,
+			Golden:       gf,
+			ByName:       true,
+		}, true)
 		if err != nil {
 			return "", err
 		}
