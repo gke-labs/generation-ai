@@ -722,8 +722,11 @@ func buildSpeculationOptions(draftArtifact, runRecordPath string, specDepth int)
 }
 
 func bodyAppliesToDevice(body *planpb.KernelBody, deviceType string) bool {
-	if slices.Contains(body.GetDevices(), deviceType) {
-		return true
+	target := kernelplan.NormalizeDeviceType(deviceType)
+	for _, d := range body.GetDevices() {
+		if kernelplan.NormalizeDeviceType(d) == target {
+			return true
+		}
 	}
 	return body.GetHost() && slices.Contains(body.GetDevices(), "cpu")
 }
@@ -758,10 +761,7 @@ func applyTorchCompile(plan *planpb.PlanFile, cat *planpb.KernelCatalog, machine
 	if err != nil {
 		return fmt.Errorf("resolve device for %q: %w", machineKind, err)
 	}
-	deviceType := strings.Split(device, ":")[0]
-	if deviceType == "" {
-		deviceType = "cpu"
-	}
+	deviceType := kernelplan.NormalizeDeviceType(device)
 
 	bodiesByOp := make(map[string][]*planpb.KernelBody)
 	for _, b := range cat.GetBodies() {

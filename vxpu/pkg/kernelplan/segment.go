@@ -69,7 +69,8 @@ func HostOpNames() []string {
 // SaysPackage reports whether a segment's run mode requires an ahead-of-time compiled package.
 // Both an ahead-of-time compiled package called directly (SEGMENT_RUN_PACKAGE) and a package
 // captured into a CUDA graph (SEGMENT_RUN_CAPTURED) require a compiled package.
-// Plain PyTorch execution (SEGMENT_RUN_PLAIN_TORCH) and JIT compilation (SEGMENT_RUN_JIT) require none.
+// Plain PyTorch execution (SEGMENT_RUN_PLAIN_TORCH), JIT compilation (SEGMENT_RUN_JIT),
+// and OpenXLA compilation (SEGMENT_RUN_XLA) require none.
 func SaysPackage(run planpb.SegmentRun) bool {
 	return run == planpb.SegmentRun_SEGMENT_RUN_PACKAGE || run == planpb.SegmentRun_SEGMENT_RUN_CAPTURED
 }
@@ -89,11 +90,11 @@ func HasCapture(segments []*planpb.Segment) bool {
 // Host segments always run as plain PyTorch (SEGMENT_RUN_PLAIN_TORCH).
 // Under PLAN_GOAL_PASS_THROUGH, a model with no custom vxpu operations runs every
 // segment as plain PyTorch; for a model the planner has kernels for, each non-host
-// segment runs from an ahead-of-time compiled package (captured into a CUDA graph
-// on a GPU machine), matching the planner's standard plan.
-// Under PLAN_GOAL_SPEED, every non-host segment runs from an ahead-of-time
-// compiled package on CPU and CUDA targets, captured into a CUDA graph on CUDA
-// GPUs. TPU targets run as plain PyTorch until XLA compiled serving lands.
+// segment runs compiled for its target (captured AOTInductor package on CUDA GPUs,
+// OpenXLA on Cloud TPUs, or AOTInductor package on CPUs).
+// Under PLAN_GOAL_SPEED, every non-host segment compiles for its target:
+// SEGMENT_RUN_CAPTURED on CUDA GPUs, SEGMENT_RUN_XLA on Cloud TPUs, and
+// SEGMENT_RUN_PACKAGE on CPUs.
 func DecideSegmentRun(seg *planpb.Segment, hasCustomOps bool, m *machines.Machine, goal planpb.PlanGoal) planpb.SegmentRun {
 	if m != nil && m.GPU != nil && m.GPUCount > 0 {
 		return decideSegmentRunForDevice(seg, hasCustomOps, m.AcceleratorDevice(), goal)
@@ -102,16 +103,20 @@ func DecideSegmentRun(seg *planpb.Segment, hasCustomOps bool, m *machines.Machin
 }
 
 func decideSegmentRunForDevice(seg *planpb.Segment, hasCustomOps bool, device string, goal planpb.PlanGoal) planpb.SegmentRun {
-	if seg.Host || device == "tpu" {
+	if seg.Host {
 		return planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH
 	}
 	if goal == planpb.PlanGoal_PLAN_GOAL_PASS_THROUGH && !hasCustomOps {
 		return planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH
 	}
-	if device == "cuda" {
+	switch NormalizeDeviceType(device) {
+	case "cuda":
 		return planpb.SegmentRun_SEGMENT_RUN_CAPTURED
+	case "tpu":
+		return planpb.SegmentRun_SEGMENT_RUN_XLA
+	default:
+		return planpb.SegmentRun_SEGMENT_RUN_PACKAGE
 	}
-	return planpb.SegmentRun_SEGMENT_RUN_PACKAGE
 }
 
 // IsPassThrough reports whether a model plan is pass-through:

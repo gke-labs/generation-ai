@@ -1035,6 +1035,25 @@ and NVIDIA library paths. Separating the images keeps CUDA and CPU builds free
 of XLA and `libtpu` dependencies while preserving the same `vxpu-agent` process
 contract.
 
+**Compiled model serving on Cloud TPUs (#1145).** Single-host Cloud TPU serving
+runs through the same kernel catalog, Go planner, and Python executor pipeline
+as CPU and GPU serving. The kernel catalog marks portable pure-PyTorch
+implementations of core ops as supporting TPUs, and both Go and Python treat
+`xla` and `tpu` device specifiers as the canonical TPU target while refusing
+CUDA-only Triton kernels. When planning for a TPU machine, the Go planner
+assigns dense segments `SEGMENT_RUN_XLA` instead of AOTInductor packages or
+CUDA graphs, keeps host segments on plain PyTorch, omits CUDA-only runtime
+switches, and costs decode latency from a roofline combining the TPU catalog's
+HBM bandwidth and effective BF16 peak compute.
+
+On the executor, a shared lazy-import runtime loads `torch_xla` only when a
+worker or engine targets an XLA or TPU device so CPU and GPU hosts carry no XLA
+dependency. When a plan requests `SEGMENT_RUN_XLA`, the executor lowers custom
+ops into their XLA-compatible PyTorch bodies and compiles the dense prefill and
+decode segments with PyTorch's `openxla` backend. During generation, the engine
+triggers an XLA sync barrier after prefill and after each decode step to
+materialize KV-cache updates and keep compiled HLO graphs bounded per step.
+
 **Machine discovery and verification (#663).** The coordinator queries the
 agent (`DescribeMachine`) to learn the machine's hardware facts and the
 executor's software version (`Probe.software_version`) before assigning work. In

@@ -240,3 +240,51 @@ func TestEstimateCatalog_LargeMoERAMInfeasibility(t *testing.T) {
 		t.Errorf("expected dense-weight overflow reason on c3d-standard-16, got %+v", est)
 	}
 }
+
+func TestEstimateCatalog_TPUMachines(t *testing.T) {
+	// 16 GB dense model exceeds TPU v5e's 16 GiB HBM * 0.85 budget (13.6 GiB)
+	// but fits TPU v6e's 32 GiB HBM * 0.85 budget (27.2 GiB).
+	mid := Artifact{
+		DenseBytes:       16_000_000_000,
+		DecodeOtherBytes: 16_000_000_000,
+		Experts:          map[int]Layer{},
+	}
+	v5e, err := machines.Lookup("ct5lp-hightpu-1t")
+	if err != nil {
+		t.Fatalf("Lookup(ct5lp-hightpu-1t): %v", err)
+	}
+	v6e, err := machines.Lookup("ct6e-standard-1t")
+	if err != nil {
+		t.Fatalf("Lookup(ct6e-standard-1t): %v", err)
+	}
+	v5eEst, _ := EstimateMachineWithPlan(mid, v5e, nil, false)
+	if v5eEst.Fits || !strings.Contains(v5eEst.InfeasibleReason, "per-TPU budget") {
+		t.Errorf("expected ct5lp-hightpu-1t infeasible due to TPU HBM budget, got %+v", v5eEst)
+	}
+	v6eEst, v6ePlan := EstimateMachineWithPlan(mid, v6e, nil, false)
+	if !v6eEst.Fits || v6eEst.TokensPerSec <= 0 {
+		t.Fatalf("expected ct6e-standard-1t to fit 16 GB model, got %+v", v6eEst)
+	}
+	if _, hasCUDA := v6ePlan.Switches["VXPU_STEP_GRAPH"]; hasCUDA {
+		t.Errorf("TPU plan must not emit CUDA-only VXPU_STEP_GRAPH switch: %v", v6ePlan.Switches)
+	}
+	if _, hasCUDA := v6ePlan.Switches["VXPU_GPU_EXPERTS"]; hasCUDA {
+		t.Errorf("TPU plan must not emit CUDA-only VXPU_GPU_EXPERTS switch: %v", v6ePlan.Switches)
+	}
+
+	// An 8 GB dense model fits both v5e and v6e, with v6e faster due to higher HBM bandwidth.
+	small := Artifact{
+		DenseBytes:       8_000_000_000,
+		DecodeOtherBytes: 8_000_000_000,
+		Experts:          map[int]Layer{},
+	}
+	v5eSmall := EstimateMachine(small, v5e, nil, false)
+	v6eSmall := EstimateMachine(small, v6e, nil, false)
+	if !v5eSmall.Fits || !v6eSmall.Fits {
+		t.Fatalf("expected both TPUs to fit 8 GB model: v5e=%+v v6e=%+v", v5eSmall, v6eSmall)
+	}
+	if v6eSmall.TokensPerSec <= v5eSmall.TokensPerSec {
+		t.Errorf("expected ct6e-standard-1t (%.1f tok/s) > ct5lp-hightpu-1t (%.1f tok/s)",
+			v6eSmall.TokensPerSec, v5eSmall.TokensPerSec)
+	}
+}

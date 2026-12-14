@@ -205,7 +205,7 @@ class Int4MoeKernelTest(unittest.TestCase):
         ref_impl = next(im for im in impls if im.name == "reference")
         self.assertTrue(ref_impl.reference)
         self.assertEqual(ref_impl.numerics, "bit-identical")
-        self.assertEqual(ref_impl.devices, ("cpu", "cuda"))
+        self.assertEqual(ref_impl.devices, ("cpu", "cuda", "tpu"))
         self.assertEqual(ref_impl.kind, plan_pb2.SITE_KIND_EXPERT_OP)
 
         triton_impl = next(im for im in impls if im.name == "gpu_triton")

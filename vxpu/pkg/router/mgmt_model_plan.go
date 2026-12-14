@@ -752,13 +752,15 @@ func summarizeExecutionStrategy(plan *pb.ModelHardwarePlan) string {
 		}
 		return "CPU placement"
 	}
-	var captured, packaged, plain int
+	var captured, packaged, xla, plain int
 	for _, seg := range tree.GetSegments() {
 		switch seg.GetRun() {
 		case planpb.SegmentRun_SEGMENT_RUN_CAPTURED:
 			captured++
 		case planpb.SegmentRun_SEGMENT_RUN_PACKAGE:
 			packaged++
+		case planpb.SegmentRun_SEGMENT_RUN_XLA:
+			xla++
 		case planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH:
 			plain++
 		}
@@ -769,6 +771,9 @@ func summarizeExecutionStrategy(plan *pb.ModelHardwarePlan) string {
 	}
 	if packaged > 0 {
 		parts = append(parts, fmt.Sprintf("%d package", packaged))
+	}
+	if xla > 0 {
+		parts = append(parts, fmt.Sprintf("%d xla", xla))
 	}
 	if plain > 0 {
 		parts = append(parts, fmt.Sprintf("%d plain", plain))
@@ -844,6 +849,8 @@ func formatSegmentRunLabel(r planpb.SegmentRun) string {
 		return "package"
 	case planpb.SegmentRun_SEGMENT_RUN_CAPTURED:
 		return "captured"
+	case planpb.SegmentRun_SEGMENT_RUN_XLA:
+		return "xla"
 	default:
 		return ""
 	}
@@ -851,7 +858,7 @@ func formatSegmentRunLabel(r planpb.SegmentRun) string {
 
 func segmentRunBadgeClass(r planpb.SegmentRun) string {
 	switch r {
-	case planpb.SegmentRun_SEGMENT_RUN_CAPTURED:
+	case planpb.SegmentRun_SEGMENT_RUN_CAPTURED, planpb.SegmentRun_SEGMENT_RUN_XLA:
 		return "badge-green"
 	case planpb.SegmentRun_SEGMENT_RUN_PACKAGE:
 		return "badge-blue"

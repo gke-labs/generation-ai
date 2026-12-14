@@ -75,7 +75,8 @@
       "name": "reference",
       "devices": [
         "cpu",
-        "cuda"
+        "cuda",
+        "tpu"
       ],
       "numerics": "bit-identical",
       "kind": "SITE_KIND_EXPERT_OP",
@@ -112,7 +113,8 @@
       "name": "host-lookup",
       "devices": [
         "cpu",
-        "cuda"
+        "cuda",
+        "tpu"
       ],
       "numerics": "bit-identical",
       "kind": "SITE_KIND_DRAFTER",
@@ -157,7 +159,8 @@
       "name": "reference",
       "devices": [
         "cpu",
-        "cuda"
+        "cuda",
+        "tpu"
       ],
       "numerics": "bit-identical",
       "kind": "SITE_KIND_DENSE_GEMV"
@@ -167,7 +170,8 @@
       "name": "bf16_dequant",
       "devices": [
         "cpu",
-        "cuda"
+        "cuda",
+        "tpu"
       ],
       "numerics": "rounding",
       "kind": "SITE_KIND_DENSE_GEMV"
@@ -199,7 +203,8 @@
       "name": "reference",
       "devices": [
         "cpu",
-        "cuda"
+        "cuda",
+        "tpu"
       ],
       "numerics": "bit-identical",
       "kind": "SITE_KIND_DENSE_GEMV"
@@ -235,7 +240,8 @@
       "name": "reference",
       "devices": [
         "cpu",
-        "cuda"
+        "cuda",
+        "tpu"
       ],
       "numerics": "bit-identical",
       "kind": "SITE_KIND_ATTENTION"
@@ -259,7 +265,8 @@
       "name": "f32-copy",
       "devices": [
         "cpu",
-        "cuda"
+        "cuda",
+        "tpu"
       ],
       "numerics": "bit-identical",
       "kind": "SITE_KIND_DENSE_GEMV"
@@ -279,7 +286,8 @@
       "name": "reference",
       "devices": [
         "cpu",
-        "cuda"
+        "cuda",
+        "tpu"
       ],
       "numerics": "bit-identical",
       "kind": "SITE_KIND_ATTENTION"
@@ -289,7 +297,8 @@
       "name": "reference",
       "devices": [
         "cpu",
-        "cuda"
+        "cuda",
+        "tpu"
       ],
       "numerics": "bit-identical",
       "kind": "SITE_KIND_SUM_SITE"
@@ -299,7 +308,8 @@
       "name": "narrow",
       "devices": [
         "cpu",
-        "cuda"
+        "cuda",
+        "tpu"
       ],
       "numerics": "rounding",
       "kind": "SITE_KIND_SUM_SITE",
@@ -312,7 +322,8 @@
       "name": "one_shot",
       "devices": [
         "cpu",
-        "cuda"
+        "cuda",
+        "tpu"
       ],
       "numerics": "rounding",
       "kind": "SITE_KIND_SUM_SITE"
@@ -322,7 +333,8 @@
       "name": "scatter_gather",
       "devices": [
         "cpu",
-        "cuda"
+        "cuda",
+        "tpu"
       ],
       "numerics": "bit-identical",
       "kind": "SITE_KIND_SUM_SITE"
@@ -345,7 +357,8 @@
       "name": "reference",
       "devices": [
         "cpu",
-        "cuda"
+        "cuda",
+        "tpu"
       ],
       "numerics": "bit-identical",
       "lowerable": true,
@@ -369,7 +382,8 @@
       "name": "reference",
       "devices": [
         "cpu",
-        "cuda"
+        "cuda",
+        "tpu"
       ],
       "numerics": "bit-identical",
       "lowerable": true,
@@ -393,7 +407,8 @@
       "name": "reference",
       "devices": [
         "cpu",
-        "cuda"
+        "cuda",
+        "tpu"
       ],
       "numerics": "bit-identical",
       "lowerable": true,
@@ -414,7 +429,8 @@
       "name": "reference",
       "devices": [
         "cpu",
-        "cuda"
+        "cuda",
+        "tpu"
       ],
       "numerics": "bit-identical",
       "lowerable": true,
@@ -435,7 +451,8 @@
       "name": "reference",
       "devices": [
         "cpu",
-        "cuda"
+        "cuda",
+        "tpu"
       ],
       "numerics": "bit-identical",
       "lowerable": true,
@@ -459,7 +476,8 @@
       "name": "reference",
       "devices": [
         "cpu",
-        "cuda"
+        "cuda",
+        "tpu"
       ],
       "numerics": "bit-identical",
       "lowerable": true,
@@ -483,7 +501,8 @@
       "name": "reference",
       "devices": [
         "cpu",
-        "cuda"
+        "cuda",
+        "tpu"
       ],
       "numerics": "bit-identical",
       "lowerable": true,
@@ -504,7 +523,8 @@
       "name": "reference",
       "devices": [
         "cpu",
-        "cuda"
+        "cuda",
+        "tpu"
       ],
       "numerics": "bit-identical",
       "lowerable": true,
@@ -525,7 +545,8 @@
       "name": "reference",
       "devices": [
         "cpu",
-        "cuda"
+        "cuda",
+        "tpu"
       ],
       "numerics": "bit-identical",
       "lowerable": true,
@@ -536,7 +557,8 @@
       "name": "reference",
       "devices": [
         "cpu",
-        "cuda"
+        "cuda",
+        "tpu"
       ],
       "numerics": "bit-identical"
     },

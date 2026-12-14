@@ -238,6 +238,11 @@ const (
 	// ahead-of-time compilation is selected on GPU targets (such as NVIDIA L4,
 	// VXPU_SEGMENT_RUNTIME="aoti" and VXPU_SEGMENT_GRAPH=True).
 	SegmentRun_SEGMENT_RUN_CAPTURED SegmentRun = 4
+	// SEGMENT_RUN_XLA lowers custom vXPU operations into XLA-compatible PyTorch ops and
+	// compiles the segment with OpenXLA (torch.compile with the openxla backend) on TPU
+	// devices. Dense segments on Cloud TPU targets use this mode instead of AOTInductor
+	// packages or CUDA graph capture, so package_key must remain empty.
+	SegmentRun_SEGMENT_RUN_XLA SegmentRun = 5
 )
 
 // Enum value maps for SegmentRun.
@@ -248,6 +253,7 @@ var (
 		2: "SEGMENT_RUN_JIT",
 		3: "SEGMENT_RUN_PACKAGE",
 		4: "SEGMENT_RUN_CAPTURED",
+		5: "SEGMENT_RUN_XLA",
 	}
 	SegmentRun_value = map[string]int32{
 		"SEGMENT_RUN_UNSPECIFIED": 0,
@@ -255,6 +261,7 @@ var (
 		"SEGMENT_RUN_JIT":         2,
 		"SEGMENT_RUN_PACKAGE":     3,
 		"SEGMENT_RUN_CAPTURED":    4,
+		"SEGMENT_RUN_XLA":         5,
 	}
 )
 
@@ -4391,14 +4398,15 @@ const file_proto_plan_v1alpha1_plan_proto_rawDesc = "" +
 	"\x0fPLAN_GOAL_SPEED\x10\x01*U\n" +
 	"\x11SpeculationPolicy\x12\"\n" +
 	"\x1eSPECULATION_POLICY_UNSPECIFIED\x10\x00\x12\x1c\n" +
-	"\x18SPECULATION_POLICY_FIXED\x10\x01*\x8e\x01\n" +
+	"\x18SPECULATION_POLICY_FIXED\x10\x01*\xa3\x01\n" +
 	"\n" +
 	"SegmentRun\x12\x1b\n" +
 	"\x17SEGMENT_RUN_UNSPECIFIED\x10\x00\x12\x1b\n" +
 	"\x17SEGMENT_RUN_PLAIN_TORCH\x10\x01\x12\x13\n" +
 	"\x0fSEGMENT_RUN_JIT\x10\x02\x12\x17\n" +
 	"\x13SEGMENT_RUN_PACKAGE\x10\x03\x12\x18\n" +
-	"\x14SEGMENT_RUN_CAPTURED\x10\x04*\x94\x01\n" +
+	"\x14SEGMENT_RUN_CAPTURED\x10\x04\x12\x13\n" +
+	"\x0fSEGMENT_RUN_XLA\x10\x05*\x94\x01\n" +
 	"\tValueKind\x12\x1a\n" +
 	"\x16VALUE_KIND_UNSPECIFIED\x10\x00\x12\x19\n" +
 	"\x15VALUE_KIND_STEP_INPUT\x10\x01\x12\x17\n" +

@@ -52,7 +52,7 @@ import torch
 
 from typing import Any, NamedTuple
 
-from . import kernels, ops, paged_kv, physplan, plan_pb2, segment_runner, segments, speculation, vxpu_pb2  # noqa: F401  (registers vxpu::* before a graph that calls them is loaded)
+from . import kernels, ops, paged_kv, physplan, plan_pb2, segment_runner, segments, speculation, vxpu_pb2, xla_runtime  # noqa: F401  (registers vxpu::* before a graph that calls them is loaded)
 from .localblobs import external_files_dir
 from .plan import ConfigError, Plan, env_text
 from .plan import record as plan_record
@@ -575,7 +575,13 @@ class Engine:
             CONFIG_MAPPING)
 
         self.artifact_dir = artifact_dir
-        self.device = device
+        self._is_xla = xla_runtime.is_xla_device_name(str(device))
+        if self._is_xla:
+            self.device = str(xla_runtime.resolve_device(str(device)))
+            self._plan_device = "tpu"
+        else:
+            self.device = str(device)
+            self._plan_device = self.device
         self._cas_dir = cas_dir
         self._copy_worker_hook = _copy_worker_hook or self._copy_worker_hook
         self.progress_callback = progress_callback
@@ -617,7 +623,7 @@ class Engine:
         # The physical plan: every choice about how this engine runs the
         # artifact, made here once and reported by explain() (plan.py).
         self.plan = Plan(
-            device,
+            self._plan_device,
             external_dir=external_dir,
             given=merged_given,
             program=self._program,
@@ -625,7 +631,7 @@ class Engine:
         )
         speculation.check_plan_compatibility(self._plan_file, self.plan)
         if self._plan_file is not None and self._plan_file.programs:
-            segments.check_plan(self._plan_file, self.device, self.plan["aoti_cache_dir"])
+            segments.check_plan(self._plan_file, self._plan_device, self.plan["aoti_cache_dir"])
         self.step_plan_file = step_plan_file or self.plan["step_plan_file"]
         self.step_plan_out_file = step_plan_out_file or self.plan["step_plan_out_file"] or self.step_plan_file
         # Where the tensors the graphs call out for (expert banks, n-gram
@@ -1196,19 +1202,24 @@ class Engine:
                 1 for seg in self._program.segments
                 if seg.run == plan_pb2.SEGMENT_RUN_CAPTURED
             )
+            xla_segs = sum(
+                1 for seg in self._program.segments
+                if seg.run == plan_pb2.SEGMENT_RUN_XLA
+            )
             if self._speculation is not None:
                 assert self._verify is not None
                 self._verify_split = segments.apply_plan(
                     self._verify,
                     self._program,
-                    self.device,
+                    self._plan_device,
                     self.plan["aoti_cache_dir"],
                     direct=self.plan["direct_host_ops"],
+                    plan=self.plan,
                 )
                 self._segment_info = segment_info(self._verify_split.split)
                 total, packaged = self._verify_split.vxpu_segments
                 print(
-                    f"[vxpu] verify graph follows plan: {total} segments, {packaged} packaged, {captured} captured",
+                    f"[vxpu] verify graph follows plan: {total} segments, {packaged} packaged, {captured} captured, {xla_segs} xla",
                     flush=True,
                 )
                 self._verify_run = self._verify_split
@@ -1216,17 +1227,23 @@ class Engine:
                 self._decode_split = segments.apply_plan(
                     self._decode,
                     self._program,
-                    self.device,
+                    self._plan_device,
                     self.plan["aoti_cache_dir"],
                     direct=self.plan["direct_host_ops"],
+                    plan=self.plan,
                 )
                 self._segment_info = segment_info(self._decode_split.split)
                 total, packaged = self._decode_split.vxpu_segments
                 print(
-                    f"[vxpu] decode graph follows plan: {total} segments, {packaged} packaged, {captured} captured",
+                    f"[vxpu] decode graph follows plan: {total} segments, {packaged} packaged, {captured} captured, {xla_segs} xla",
                     flush=True,
                 )
                 self._decode_run = self._decode_split
+            if self._is_xla and xla_segs > 0:
+                self._prefill_run = segments.compile_prefill_xla(
+                    self._prefill,
+                    direct=self.plan["direct_host_ops"],
+                )
             self._resident = scratch
             self._resident_owner = None
             if packaged > 0 and str(self.device).startswith("cuda"):
@@ -1390,7 +1407,10 @@ class Engine:
             self._bind_session(session)
             values = {k: v.to(self.device) if isinstance(v, torch.Tensor) else v for k, v in values.items()}
             with self.external_scope():
-                return (self._decode_run if phase == "decode" else self._prefill_run)(**values)
+                out = (self._decode_run if phase == "decode" else self._prefill_run)(**values)
+                if self._is_xla:
+                    xla_runtime.sync()
+                return out
 
     def reset_range(self, session_id):
         """Zero a session's state here: the head engine started it over."""
@@ -1499,12 +1519,18 @@ class Engine:
     def prefill_step(self, input_ids: torch.Tensor, cache_position: torch.Tensor) -> torch.Tensor:
         """Runs one prefill graph invocation on the currently bound session state."""
         self._ensure_step_pages(cache_position)
-        return self._prefill_run(input_ids=input_ids, cache_position=cache_position)
+        out = self._prefill_run(input_ids=input_ids, cache_position=cache_position)
+        if self._is_xla:
+            xla_runtime.sync()
+        return out
 
     def decode_step(self, input_ids: torch.Tensor, cache_position: torch.Tensor) -> torch.Tensor:
         """Runs one decode graph invocation on the currently bound session state."""
         self._ensure_step_pages(cache_position)
-        return self._decode_run(input_ids=input_ids, cache_position=cache_position)
+        out = self._decode_run(input_ids=input_ids, cache_position=cache_position)
+        if self._is_xla:
+            xla_runtime.sync()
+        return out
 
     def _bind(self, state):
         """Make `state` the one the graphs read and write.
@@ -1978,12 +2004,16 @@ class Engine:
                 logits = self._decode_run(
                     input_ids=new_ids[:, i : i + 1],
                     cache_position=torch.tensor([start + i], device=self.device))
+                if self._is_xla:
+                    xla_runtime.sync()
             assert logits is not None
         else:
             logits = self._prefill_run(
                 input_ids=new_ids,
                 cache_position=torch.arange(start, total_len,
                                             device=self.device))
+            if self._is_xla:
+                xla_runtime.sync()
         if (
             spec_cfg is not None
             and self._drafter is not None
@@ -2126,6 +2156,8 @@ class Engine:
                         spec_cfg.spec.verify_step_tokens,
                         self.device,
                     )
+                    if self._is_xla:
+                        xla_runtime.sync()
                     cached.append(next_id)
                     if logits_sink is not None:
                         logits_sink(len(token_ids), verify_logits[0, 0])
@@ -2181,6 +2213,8 @@ class Engine:
                         logits = self._decode_run(
                             input_ids=torch.tensor([[next_id]], device=self.device),
                             cache_position=torch.tensor([pos], device=self.device))
+                        if self._is_xla:
+                            xla_runtime.sync()
                     cached.append(next_id)
                     if logits_sink is not None:
                         logits_sink(len(token_ids), logits[0, -1])

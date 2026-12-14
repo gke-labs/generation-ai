@@ -37,16 +37,48 @@ rather than re-pointing the graph.
 """
 
 
+from __future__ import annotations
+
 from collections import Counter
+from collections.abc import Callable
 import os
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch.fx.passes.split_module import split_module
 
+if TYPE_CHECKING:
+    from .plan import Plan
+
 HOST_OPS = ("vxpu.moe_experts.default", "vxpu.engram_rows.default")
 
-from . import lower, plan_pb2, rehydrate, segment_runner
+from . import lower, plan_pb2, rehydrate, segment_runner, xla_runtime
+
+
+def has_host_ops(gm: torch.fx.GraphModule) -> bool:
+    """Reports whether gm contains any host-op nodes that force a segment split."""
+    return any(
+        n.op == "call_function" and str(n.target) in HOST_OPS
+        for n in gm.graph.nodes
+    )
+
+
+def _populate_segment_placeholder_meta(
+    split: torch.fx.GraphModule,
+    host_set: set[str],
+) -> None:
+    """Copies get_attr tensor values into dense segment placeholders missing val meta."""
+    for node in split.graph.nodes:
+        if node.op != "call_module" or str(node.target) in host_set:
+            continue
+        sub = getattr(split, str(node.target))
+        placeholders = [n for n in sub.graph.nodes if n.op == "placeholder"]
+        for ph, arg in zip(placeholders, node.args):
+            if "val" not in ph.meta and isinstance(arg, torch.fx.Node) and arg.op == "get_attr":
+                obj: Any = split
+                for part in str(arg.target).split("."):
+                    obj = getattr(obj, part)
+                ph.meta["val"] = obj
 
 
 def decode_segments(gm: torch.fx.GraphModule, plan, device="cpu"):
@@ -62,17 +94,7 @@ def decode_segments(gm: torch.fx.GraphModule, plan, device="cpu"):
         inductor_config.prologue_fusion = True
     split, host = split_at_host_ops(gm)
     host_set = set(host)
-    for node in split.graph.nodes:
-        if node.op != "call_module" or str(node.target) in host_set:
-            continue
-        sub = getattr(split, str(node.target))
-        placeholders = [n for n in sub.graph.nodes if n.op == "placeholder"]
-        for ph, arg in zip(placeholders, node.args):
-            if "val" not in ph.meta and isinstance(arg, torch.fx.Node) and arg.op == "get_attr":
-                obj: Any = split
-                for part in str(arg.target).split("."):
-                    obj = getattr(obj, part)
-                ph.meta["val"] = obj
+    _populate_segment_placeholder_meta(split, host_set)
 
     plan.sites.clear()
     combined: dict[str, dict[str, Any]] = {}
@@ -214,6 +236,7 @@ def check_program(program: plan_pb2.Program, device: str, aoti_cache_dir: str) -
     seen: set[str] = set()
     required: list[tuple[str, str]] = []
     is_cuda = str(device).startswith("cuda")
+    is_xla = xla_runtime.is_xla_device_name(str(device))
     for seg in program.segments:
         name = seg.name
         if not name or name != name.strip():
@@ -226,6 +249,16 @@ def check_program(program: plan_pb2.Program, device: str, aoti_cache_dir: str) -
             if seg.package_key:
                 raise ValueError(
                     f"segment {name!r} runs as SEGMENT_RUN_PLAIN_TORCH but sets package_key {seg.package_key!r}"
+                )
+            continue
+        if run == plan_pb2.SEGMENT_RUN_XLA:
+            if not is_xla:
+                raise ValueError(
+                    f"segment {name!r} requires XLA compilation (SEGMENT_RUN_XLA) on non-XLA device {device!r}"
+                )
+            if seg.package_key:
+                raise ValueError(
+                    f"segment {name!r} runs as SEGMENT_RUN_XLA and must not set package_key {seg.package_key!r}"
                 )
             continue
         if run in (plan_pb2.SEGMENT_RUN_PACKAGE, plan_pb2.SEGMENT_RUN_CAPTURED):
@@ -329,6 +362,7 @@ def apply_plan(
     device: str,
     aoti_cache_dir: str,
     direct: bool = True,
+    plan: Plan | None = None,
 ) -> segment_runner.SegmentRunner:
     """Splits gm at host ops and builds a SegmentRunner strictly from program.segments."""
     check_program(program, device, aoti_cache_dir)
@@ -357,11 +391,18 @@ def apply_plan(
         seg.run in (plan_pb2.SEGMENT_RUN_PACKAGE, plan_pb2.SEGMENT_RUN_CAPTURED)
         for seg in program.segments
     )
+    has_xla = any(seg.run == plan_pb2.SEGMENT_RUN_XLA for seg in program.segments)
     pool: Any = torch.cuda.graph_pool_handle() if has_captured else None
     loaded = 0
-    from . import aoti
+    xla_compiled = 0
+
+    if has_xla:
+        _populate_segment_placeholder_meta(split, host_set)
+        if plan is not None:
+            plan.sites.clear()
 
     if has_packaged:
+        from . import aoti
         aoti.clean_cache_strays(os.path.abspath(aoti_cache_dir))
 
     callables: dict[str, segment_runner.SegmentCallable] = {}
@@ -380,6 +421,17 @@ def apply_plan(
             callables[name] = sub
             continue
 
+        if seg.run == plan_pb2.SEGMENT_RUN_XLA:
+            if plan is not None:
+                lower.lower(sub, plan, reset_sites=False, write_record=False)
+                rehydrate.strip_asserts(sub)
+            compiled: segment_runner.SegmentCallable = xla_runtime.compile_module(sub)
+            setattr(split, name, compiled)
+            callables[name] = compiled
+            xla_compiled += 1
+            continue
+
+        from . import aoti
         args = aoti.example_args(split, name, sub, device)
         runner = aoti.open_package(aoti_cache_dir, seg.package_key)
         static = aoti.static_arguments(split, name)
@@ -391,6 +443,13 @@ def apply_plan(
         callables[name] = wrapped
         loaded += 1
 
+    if has_xla and plan is not None:
+        plan.write_record()
+    if xla_compiled:
+        print(
+            f"[vxpu] OpenXLA segments: {xla_compiled} compiled",
+            flush=True,
+        )
     if loaded:
         print(
             f"[vxpu] AOTInductor segments: {loaded} loaded from the cache, 0 built",
@@ -406,3 +465,24 @@ def apply_plan(
         host_callables=host_callables,
         host_keys=host_keys,
     )
+
+
+def compile_prefill_xla(
+    prefill_gm: torch.fx.GraphModule,
+    *,
+    direct: bool = True,
+) -> Callable[..., Any]:
+    """Compiles dense prefill segment(s) with OpenXLA without specializing dynamic sequence lengths."""
+    rehydrate.strip_asserts(prefill_gm)
+    if has_host_ops(prefill_gm):
+        split, host = split_at_host_ops(prefill_gm)
+        host_set = set(host)
+        for name, sub in segments_of(split):
+            if name in host_set:
+                if direct:
+                    call_host_ops_directly(sub)
+                continue
+            rehydrate.strip_asserts(sub)
+            setattr(split, name, xla_runtime.compile_module(sub))
+        return split
+    return xla_runtime.compile_module(prefill_gm)

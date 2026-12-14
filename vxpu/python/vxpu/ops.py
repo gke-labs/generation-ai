@@ -48,7 +48,7 @@ from .kernels.int4_moe_swiglu import validate_int4_moe_swiglu_args
 from .kernels.moe_topk_softmax import validate_moe_topk_softmax_args
 from .kernels.paged_gqa_attention import validate_paged_gqa_attention_args
 from .kernels.paged_kv_write import validate_paged_kv_write_args
-from .plan import default_plan, implementation
+from .plan import Impl, Plan, default_plan, implementation
 
 
 class External:
@@ -1129,9 +1129,9 @@ def _int4_moe_reference(
     ids2 = topk_ids.reshape(M, top_k)
     weights2 = topk_weights.reshape(M, top_k).to(torch.float32)
 
-    if tk is not None:
-        # Use static-shape gathers during lowering so AOTInductor and CUDA
-        # graph capture compile without host synchronization.
+    if tk is not None or x.device.type == "xla":
+        # Use static-shape gathers during lowering and on XLA so AOTInductor,
+        # CUDA graph capture, and OpenXLA compile without host synchronization.
         flat_ids = ids2.reshape(-1).to(torch.int64)
         w_gate = _dequant_int4_batched(
             torch.index_select(gate_qweight, 0, flat_ids),
@@ -1309,7 +1309,7 @@ def _int4_moe_swiglu_reference(
 
     ids2 = topk_ids.reshape(M, top_k)
 
-    if tk is not None:
+    if tk is not None or x.device.type == "xla":
         flat_ids = ids2.reshape(-1).to(torch.int64)
         w_gate = _dequant_int4_batched(
             torch.index_select(gate_qweight, 0, flat_ids),
@@ -1928,13 +1928,20 @@ def context(op: str, *args: Any) -> tuple[str, str, dict[str, Any]]:
     return default_context(*args)
 
 
-def select(op, *args, plan=None, **extra):
+def select(
+    op: str,
+    *args: Any,
+    plan: Plan | None = None,
+    device_type: str | None = None,
+    **extra: Any,
+) -> Impl:
     """Returns the implementation to use for this op call.
 
     Dispatches with tensors when running eager ops, or with fake tensors
     when lowering a graph. Defaults to the plan of the bound engine."""
-    device_type, key, ctx = context(op, *args)
-    return (plan or _plan(device_type)).select(op, device_type, key=key, **ctx, **extra)
+    arg_device_type, key, ctx = context(op, *args)
+    target_device = device_type or arg_device_type
+    return (plan or _plan(target_device)).select(op, target_device, key=key, **ctx, **extra)
 
 
 def call(op, fn, *args):

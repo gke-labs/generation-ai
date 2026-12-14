@@ -59,7 +59,7 @@ from google.protobuf import descriptor as _descriptor
 from google.protobuf import json_format
 from google.protobuf.message import DecodeError
 
-from . import plan_pb2
+from . import plan_pb2, xla_runtime
 from .physplan import check_binary_path
 
 # ---------------------------------------------------------------------------
@@ -226,6 +226,8 @@ def probe_hardware(device: str) -> dict[str, Any]:
             props = torch.cuda.get_device_properties(idx)
             hw.update(gpu=props.name, gpu_memory_bytes=props.total_memory,
                       gpu_capability=f"{props.major}.{props.minor}", gpu_count=torch.cuda.device_count())
+    elif xla_runtime.is_xla_device_name(str(device)):
+        hw["accelerator"] = "tpu"
     return hw
 
 
@@ -450,7 +452,8 @@ def reference_of(op: str) -> Impl | None:
 
 def _available(impl, device_type):
     """Whether impl can run for an engine on device_type."""
-    return impl.reference or device_type in impl.devices or (impl.host and "cpu" in impl.devices)
+    target = xla_runtime.normalize_device_type(str(device_type))
+    return impl.reference or target in impl.devices or (impl.host and "cpu" in impl.devices)
 
 
 @dataclasses.dataclass
@@ -751,7 +754,7 @@ class Plan:
                 program: plan_pb2.Program | None = None,
                 apply_process_knobs: bool = True):
         self.device = str(device)
-        self.device_type = self.device.split(":")[0]
+        self.device_type = xla_runtime.normalize_device_type(self.device)
         self.hardware = probe_hardware(device)
         self.choices = {}
         self.notes = []
@@ -935,14 +938,15 @@ class Plan:
         entry = table_entry(self.table, op, site, key)
         if entry is None:
             return None
+        target_device = xla_runtime.normalize_device_type(str(device_type))
         impl = next(i for i in REGISTRY[op] if i.name == entry["impl"])
-        runs = impl.reference or (device_type in impl.devices and (impl.applies is None or impl.applies(self, **ctx)))
+        runs = impl.reference or (target_device in impl.devices and (impl.applies is None or impl.applies(self, **ctx)))
         if runs:
             return impl
         where = f"{op} at {site or key or 'every site'}"
         if ctx.get("lowering"):
             raise ConfigError(f"VXPU_PLAN_TABLE names {impl.name} for {where}, which cannot run here "
-                              f"(device {device_type}, {impl.when})")
+                              f"(device {target_device}, {impl.when})")
         self.note(f"the kernel table names {impl.name} for {where}; an eager call could not run it and took the "
                   f"registry's choice")
         return None
@@ -954,19 +958,20 @@ class Plan:
         Otherwise, selects the first registered candidate that runs on
         device_type and applies under this plan. Records the selection under
         the provided key."""
-        impl = self.table_choice(op, device_type, key, **ctx)
+        target_device = xla_runtime.normalize_device_type(str(device_type))
+        impl = self.table_choice(op, target_device, key, **ctx)
         if impl is not None:
             self.last_source = "table"
         else:
             self.last_source = "registry"
             for candidate in REGISTRY[op]:
                 # the reference computation runs anywhere torch does
-                if candidate.reference or (device_type in candidate.devices
+                if candidate.reference or (target_device in candidate.devices
                                            and (candidate.applies is None or candidate.applies(self, **ctx))):
                     impl = candidate
                     break
             else:
-                raise RuntimeError(f"no implementation of {op} for {device_type} ({ctx})")
+                raise RuntimeError(f"no implementation of {op} for {target_device} ({ctx})")
         self.last_key = key
         with self._lock:
             record = (op, impl.name, key)
@@ -1109,9 +1114,10 @@ _default = {}
 def default_plan(device_type):
     """The plan for op calls made outside any engine (direct calls in tests
     and tools): built from the environment once per device type."""
-    plan = _default.get(device_type)
+    key = xla_runtime.normalize_device_type(str(device_type))
+    plan = _default.get(key)
     if plan is None:
-        plan = _default[device_type] = Plan(device_type)
+        plan = _default[key] = Plan(key)
     return plan
 
 

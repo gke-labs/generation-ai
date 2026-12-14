@@ -120,7 +120,7 @@ func EstimateMachineWithPlan(a Artifact, m *machines.Machine, counts map[int]map
 	}
 
 	var hints map[string]string
-	if est.IsGpu {
+	if est.IsGpu && !m.IsTPU() {
 		hints = map[string]string{"VXPU_STEP_GRAPH": "1"}
 	}
 	plan := Choose(a, machines.ProbeOf(m), nil, counts, hints)
@@ -151,6 +151,10 @@ func singleMachineInfeasibleReason(a Artifact, m *machines.Machine, plan Plan, i
 	if isGPU {
 		gpuBudget := int64(singleGPUFitFraction * float64(m.GPU.MemoryBytes))
 		if a.DenseBytes > gpuBudget {
+			if m.IsTPU() {
+				return fmt.Sprintf("%.1f GB of dense weights exceed %.1f GB per-TPU budget (%.1f GB TPU HBM)",
+					gb(a.DenseBytes), gb(gpuBudget), gb(m.GPU.MemoryBytes))
+			}
 			return fmt.Sprintf("%.1f GB of dense weights exceed %.1f GB per-GPU budget (%.1f GB GPU)",
 				gb(a.DenseBytes), gb(gpuBudget), gb(m.GPU.MemoryBytes))
 		}

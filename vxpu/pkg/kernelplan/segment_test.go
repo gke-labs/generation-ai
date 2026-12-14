@@ -1531,14 +1531,21 @@ func TestDecideSegmentRun_TPU(t *testing.T) {
 		t.Fatalf("DeviceForMachineKind(%q) = (%q, %v), want (tpu, nil)", mk, dev, err)
 	}
 
-	seg := &planpb.Segment{Name: "submod_0"}
-	for _, goal := range []planpb.PlanGoal{planpb.PlanGoal_PLAN_GOAL_SPEED, planpb.PlanGoal_PLAN_GOAL_PASS_THROUGH} {
-		got := DecideSegmentRun(seg, false, tpu, goal)
-		if got != planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH {
-			t.Errorf("DecideSegmentRun(tpu, %v) = %v, want SEGMENT_RUN_PLAIN_TORCH", goal, got)
-		}
-		if SaysPackage(got) {
-			t.Errorf("TPU segment run %v must not require an AOTInductor package", got)
-		}
+	dense := &planpb.Segment{Name: "submod_0"}
+	if got := DecideSegmentRun(dense, false, tpu, planpb.PlanGoal_PLAN_GOAL_SPEED); got != planpb.SegmentRun_SEGMENT_RUN_XLA {
+		t.Errorf("DecideSegmentRun(tpu, SPEED) = %v, want SEGMENT_RUN_XLA", got)
+	} else if SaysPackage(got) {
+		t.Errorf("TPU segment run %v must not require an AOTInductor package", got)
+	}
+	if got := DecideSegmentRun(dense, true, tpu, planpb.PlanGoal_PLAN_GOAL_PASS_THROUGH); got != planpb.SegmentRun_SEGMENT_RUN_XLA {
+		t.Errorf("DecideSegmentRun(tpu, PASS_THROUGH, customOps=true) = %v, want SEGMENT_RUN_XLA", got)
+	}
+	if got := DecideSegmentRun(dense, false, tpu, planpb.PlanGoal_PLAN_GOAL_PASS_THROUGH); got != planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH {
+		t.Errorf("DecideSegmentRun(tpu, PASS_THROUGH, customOps=false) = %v, want SEGMENT_RUN_PLAIN_TORCH", got)
+	}
+
+	host := &planpb.Segment{Name: "submod_1", Host: true}
+	if got := DecideSegmentRun(host, true, tpu, planpb.PlanGoal_PLAN_GOAL_SPEED); got != planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH {
+		t.Errorf("DecideSegmentRun(tpu host, SPEED) = %v, want SEGMENT_RUN_PLAIN_TORCH", got)
 	}
 }
