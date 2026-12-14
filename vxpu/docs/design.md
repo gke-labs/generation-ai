@@ -908,12 +908,19 @@ for the convergence design and incremental steps.
 agent from `--agent` or a Kubernetes worker pod named `vxpu-executor-worker`.
 The router asks `vxpu-agent` to start the `worker` process, opens the session
 on the published worker endpoint, and tracks which worker owns each active
-session. The router forwards `PutTensor`, `GetTensor`, `RunOp`, `FreeTensors`,
-`Sync`, and `CloseSession` directly over a pooled gRPC connection, using mTLS
-when configured. Each forwarded RPC makes one attempt and returns worker errors
-without request-level retries. When `CloseSession` completes, when a worker
-restarts on a new endpoint, or when `PutTensor`, `FreeTensors`, or `Sync`
-reports `NotFound`, the router drops the stale session mapping.
+session. In Kubernetes mode, the router persists each active session in a
+namespaced `WorkerSession` custom resource (`vxpu.gke-labs.dev/v1alpha1`) so
+router restarts reload live sessions before serving RPCs and continue routing
+clients to existing worker pods and tensors. A single background reconciliation
+loop periodically flushes activity timestamps and prunes closed, expired, or
+dead-pod sessions. Local `--agent` development mode keeps sessions in memory
+without requiring a Kubernetes API server. The router forwards `PutTensor`,
+`GetTensor`, `RunOp`, `FreeTensors`, `Sync`, and `CloseSession` directly over a
+pooled gRPC connection, using mTLS when configured. Each forwarded RPC makes
+one attempt and returns worker errors without request-level retries. When
+`CloseSession` completes, when a worker restarts on a new endpoint, or when
+`PutTensor`, `FreeTensors`, or `Sync` reports `NotFound`, the router drops the
+stale session mapping and deletes its `WorkerSession` object.
 
 In CPU-only notebooks, `vxpu.remote.enable(...)` (`vxpu/python/vxpu/remote.py`,
 re-exported from `vxpu`) opens a `TensorWorker` session on `vxpu-router` (via

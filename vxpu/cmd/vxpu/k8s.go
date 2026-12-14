@@ -33,10 +33,12 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/apimachinery/pkg/util/yaml"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
@@ -52,9 +54,10 @@ var errPodNeedsRecreate = errors.New("router pod cannot be updated in place")
 
 // k8sClient wraps a Kubernetes clientset, REST configuration, and target namespace.
 type k8sClient struct {
-	clientset kubernetes.Interface
-	config    *rest.Config
-	namespace string
+	clientset     kubernetes.Interface
+	dynamicClient dynamic.Interface
+	config        *rest.Config
+	namespace     string
 }
 
 // newK8sClient initializes a Kubernetes client following standard clientcmd loading
@@ -87,10 +90,15 @@ func newK8sClientForContext(kubeContext string) (*k8sClient, error) {
 	if err != nil {
 		return nil, fmt.Errorf("creating kubernetes client: %w", err)
 	}
+	dynamicClient, err := dynamic.NewForConfig(config)
+	if err != nil {
+		return nil, fmt.Errorf("creating kubernetes dynamic client: %w", err)
+	}
 	return &k8sClient{
-		clientset: clientset,
-		config:    config,
-		namespace: namespace,
+		clientset:     clientset,
+		dynamicClient: dynamicClient,
+		config:        config,
+		namespace:     namespace,
 	}, nil
 }
 
@@ -320,6 +328,16 @@ func applyManifest(ctx context.Context, manifest string) error {
 			if err != nil && apierrors.IsInvalid(err) {
 				return fmt.Errorf("%w: %w", errPodNeedsRecreate, err)
 			}
+		case "CustomResourceDefinition":
+			if client.dynamicClient == nil {
+				return fmt.Errorf("dynamic client unavailable for %s %s", kind, name)
+			}
+			crdGVR := schema.GroupVersionResource{
+				Group:    "apiextensions.k8s.io",
+				Version:  "v1",
+				Resource: "customresourcedefinitions",
+			}
+			_, err = client.dynamicClient.Resource(crdGVR).Patch(ctx, name, types.ApplyPatchType, data, opts)
 		default:
 			return fmt.Errorf("unsupported resource kind: %s", kind)
 		}

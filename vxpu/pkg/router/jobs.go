@@ -78,12 +78,13 @@ func weightImportJobID(model, revision string) string {
 	return "import-" + hex.EncodeToString(h[:5])
 }
 
-func isValidJobID(id string) bool {
-	if len(id) == 0 || len(id) > 63 || id[0] == '-' || id[len(id)-1] == '-' {
+// isValidDNS1123Label reports whether s is a valid RFC 1123 DNS label.
+func isValidDNS1123Label(s string) bool {
+	if len(s) == 0 || len(s) > 63 || s[0] == '-' || s[len(s)-1] == '-' {
 		return false
 	}
-	for i := 0; i < len(id); i++ {
-		c := id[i]
+	for i := 0; i < len(s); i++ {
+		c := s[i]
 		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
 			return false
 		}
@@ -366,7 +367,7 @@ func (s *Server) GetJob(ctx context.Context, req *pb.GetJobRequest) (*pb.Job, er
 	if id == "" {
 		return nil, status.Error(codes.InvalidArgument, "job id is required")
 	}
-	if !isValidJobID(id) {
+	if !isValidDNS1123Label(id) {
 		return nil, status.Errorf(codes.NotFound, "job %q not found", id)
 	}
 	if strings.HasPrefix(id, "vxpu-compile-") && s.clientset != nil {

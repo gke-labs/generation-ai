@@ -51,6 +51,13 @@ rules:
   - apiGroups: ["batch"]
     resources: ["jobs"]
     verbs: ["get", "list", "create", "delete"]
+  # persist active TensorWorker sessions across router restarts
+  - apiGroups: ["vxpu.gke-labs.dev"]
+    resources: ["workersessions"]
+    verbs: ["get", "list", "create", "delete"]
+  - apiGroups: ["vxpu.gke-labs.dev"]
+    resources: ["workersessions/status"]
+    verbs: ["update"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
