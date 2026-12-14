@@ -27,6 +27,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc"
@@ -144,7 +145,27 @@ type Server struct {
 	// zero defaults to defaultWorkerCreateTimeout.
 	workerCreateTimeout time.Duration
 	// workerSessions maps each active TensorWorker session ID to its backend worker target.
-	workerSessions collections.ConcurrentHashMap[string, workerSession]
+	workerSessions collections.ConcurrentHashMap[string, *workerSession]
+	// workerSessionStore persists active TensorWorker sessions as Kubernetes WorkerSession objects.
+	workerSessionStore *workerSessionStore
+	// workerSessionKeepAlive overrides the idle expiry duration for WorkerSession objects when positive.
+	workerSessionKeepAlive time.Duration
+	// workerSessionReconcileInterval overrides the background WorkerSession reconcile interval when positive.
+	workerSessionReconcileInterval time.Duration
+	// workerSessionTouchFlushInterval overrides how often status.lastUsedAt is flushed to Kubernetes when positive.
+	workerSessionTouchFlushInterval time.Duration
+	// workerSessionNow supplies the current time for WorkerSession lifecycle calculations (defaults to time.Now).
+	workerSessionNow func() time.Time
+	// workerSessionPendingDeletes tracks session IDs whose CRD deletion failed transiently and must be retried.
+	workerSessionPendingDeletes map[string]struct{}
+	// workerSessionGen is a monotonic sequence counter ordering post-persist cache insertions against reconcile lists.
+	workerSessionGen atomic.Uint64
+	// workerSessionLoopCancel cancels the background WorkerSession reconciliation loop.
+	workerSessionLoopCancel context.CancelFunc
+	// workerSessionLoopDone is closed when the background WorkerSession reconciliation loop exits.
+	workerSessionLoopDone chan struct{}
+	// workerSessionWake signals the background WorkerSession loop to run a reconciliation pass immediately.
+	workerSessionWake chan struct{}
 	// pricingOptions holds the default owned-hardware pricing assumptions used in hardware estimates.
 	pricingOptions machines.PricingOptions
 	// pkgBuildDedup deduplicates concurrent local-agent package compilations.
@@ -558,6 +579,7 @@ func (s *Server) removeExecutorLocked(ctx context.Context, endpoint string) {
 // restarted router can adopt them.
 func (s *Server) Close() error {
 	s.stopJobLoop()
+	s.stopWorkerSessionLoop()
 	if s.reconciler != nil {
 		s.reconciler.Stop()
 	}

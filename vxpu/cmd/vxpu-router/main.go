@@ -31,6 +31,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/keepalive"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
@@ -168,6 +169,7 @@ func run(ctx context.Context) error {
 	log := klog.FromContext(ctx)
 
 	var clientset kubernetes.Interface
+	var dynamicClient dynamic.Interface
 	namespace := opts.Namespace
 	if opts.Agent == "" {
 		config, err := loadKubernetesConfig()
@@ -177,6 +179,10 @@ func run(ctx context.Context) error {
 		clientset, err = kubernetes.NewForConfig(config)
 		if err != nil {
 			return fmt.Errorf("failed to create kubernetes clientset: %w", err)
+		}
+		dynamicClient, err = dynamic.NewForConfig(config)
+		if err != nil {
+			return fmt.Errorf("failed to create kubernetes dynamic client: %w", err)
 		}
 		namespace = resolveNamespace(namespace)
 	}
@@ -215,6 +221,11 @@ func run(ctx context.Context) error {
 		srv.UseLocalAgent(opts.Agent)
 	}
 	srv.UseAgentCredentials(agentCreds)
+	if dynamicClient != nil {
+		if err := srv.UseWorkerSessionClient(ctx, dynamicClient); err != nil {
+			log.Error(err, "initial WorkerSession reload failed; background reconciliation will retry")
+		}
+	}
 	srv.UseWeightStore(weightstore.Discover(ctx, opts.Modelstore))
 	srv.UseExternalExecutors(ctx, opts.ExternalExecutor)
 	srv.UseExternalModelstoreURL(opts.ModelstoreExternalURL)

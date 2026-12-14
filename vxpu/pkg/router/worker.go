@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc"
@@ -49,13 +50,53 @@ const (
 	workerDiagnosticTimeout = 5 * time.Second
 )
 
-// workerSession records the backend worker target for an active TensorWorker session.
+// workerSession records the backend worker target and metadata for an active TensorWorker session.
 type workerSession struct {
 	// endpoint is the host:port of the backend TensorWorker gRPC server.
 	endpoint string
 
 	// agentHost is the agent host or host:port supervising the worker process.
 	agentHost string
+
+	// podName is the Kubernetes Pod hosting the worker agent, or empty in local-agent mode.
+	podName string
+
+	// device is the resolved PyTorch device assigned to the session.
+	device string
+
+	// keepAlive is the idle expiry duration for this session.
+	keepAlive time.Duration
+
+	// createdAt is the timestamp when the router recorded the session.
+	createdAt time.Time
+
+	// cachedGen is the monotonic generation assigned when this entry was inserted
+	// into workerSessions after durable persistence completed.
+	cachedGen uint64
+
+	// lastUsedUnixNano stores the Unix nanoseconds of the last observed RPC activity.
+	lastUsedUnixNano atomic.Int64
+}
+
+func newWorkerSession(endpoint, agentHost, podName, device string, keepAlive time.Duration, createdAt, lastUsedAt time.Time) *workerSession {
+	sess := &workerSession{
+		endpoint:  endpoint,
+		agentHost: agentHost,
+		podName:   podName,
+		device:    device,
+		keepAlive: keepAlive,
+		createdAt: createdAt,
+	}
+	sess.lastUsedUnixNano.Store(lastUsedAt.UnixNano())
+	return sess
+}
+
+func (w *workerSession) touch(now time.Time) {
+	w.lastUsedUnixNano.Store(now.UnixNano())
+}
+
+func (w *workerSession) lastUsed() time.Time {
+	return time.Unix(0, w.lastUsedUnixNano.Load())
 }
 
 func (s *Server) createWorkerTimeout() time.Duration {
@@ -145,9 +186,17 @@ func (s *Server) recordWorkerEndpoint(ctx context.Context, agentHost, endpoint s
 			klog.FromContext(ctx).Error(err, "closing stale worker connection", "endpoint", prev, "agent", agentHost)
 		}
 	}
-	s.workerSessions.DeleteFunc(func(_ string, sess workerSession) bool {
-		return sess.agentHost == agentHost && sess.endpoint == prev
+	var dropped []string
+	s.workerSessions.DeleteFunc(func(sid string, sess *workerSession) bool {
+		if sess.agentHost == agentHost && sess.endpoint == prev {
+			dropped = append(dropped, sid)
+			return true
+		}
+		return false
 	})
+	for _, sid := range dropped {
+		s.deleteWorkerSessionCR(ctx, sid)
+	}
 }
 
 // dropWorkerEndpoint closes and removes a dead worker endpoint's pooled
@@ -166,9 +215,17 @@ func (s *Server) dropWorkerEndpoint(ctx context.Context, agentHost, endpoint str
 			klog.FromContext(ctx).Error(err, "closing dead worker connection", "endpoint", endpoint, "agent", agentHost)
 		}
 	}
-	s.workerSessions.DeleteFunc(func(_ string, sess workerSession) bool {
-		return sess.agentHost == agentHost && sess.endpoint == endpoint
+	var dropped []string
+	s.workerSessions.DeleteFunc(func(sid string, sess *workerSession) bool {
+		if sess.agentHost == agentHost && sess.endpoint == endpoint {
+			dropped = append(dropped, sid)
+			return true
+		}
+		return false
 	})
+	for _, sid := range dropped {
+		s.deleteWorkerSessionCR(ctx, sid)
+	}
 }
 
 // startWorker asks the agent at host to start the TensorWorker process and
@@ -225,19 +282,22 @@ func formatWorkerExit(st *pb.ProcessStatus) string {
 }
 
 // workerClientForSession resolves the pooled TensorWorkerClient for sessionID.
-func (s *Server) workerClientForSession(sessionID string) (pb.TensorWorkerClient, error) {
+func (s *Server) workerClientForSession(ctx context.Context, sessionID string) (pb.TensorWorkerClient, *workerSession, error) {
 	if sessionID == "" {
-		return nil, status.Error(codes.InvalidArgument, "session_id is required")
+		return nil, nil, status.Error(codes.InvalidArgument, "session_id is required")
 	}
 	sess, ok := s.workerSessions.Get(sessionID)
 	if !ok {
-		return nil, status.Errorf(codes.NotFound, "session %q not found", sessionID)
+		sess, ok = s.lookupWorkerSessionFromStore(ctx, sessionID)
+		if !ok {
+			return nil, nil, status.Errorf(codes.NotFound, "session %q not found", sessionID)
+		}
 	}
 	conn, err := s.workerConn(sess.endpoint)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return pb.NewTensorWorkerClient(conn), nil
+	return pb.NewTensorWorkerClient(conn), sess, nil
 }
 
 // CreateSession places a TensorWorker session on a GPU agent, starts the
@@ -269,7 +329,8 @@ func (s *Server) CreateSession(ctx context.Context, req *pb.CreateSessionRequest
 
 	callCtx, cancel := withDefaultTimeout(ctx, s.createWorkerTimeout())
 	defer cancel()
-	resp, err := pb.NewTensorWorkerClient(conn).CreateSession(callCtx, req, grpc.WaitForReady(true))
+	workerClient := pb.NewTensorWorkerClient(conn)
+	resp, err := workerClient.CreateSession(callCtx, req, grpc.WaitForReady(true))
 	if err != nil {
 		return nil, s.diagnoseWorkerCreateError(ctx, agentHost, endpoint, err)
 	}
@@ -278,11 +339,27 @@ func (s *Server) CreateSession(ctx context.Context, req *pb.CreateSessionRequest
 		return nil, status.Error(codes.Internal, "worker returned empty session_id")
 	}
 
-	s.workerSessions.Put(sessionID, workerSession{
-		endpoint:  endpoint,
-		agentHost: agentHost,
-	})
-	log.Info("Created TensorWorker session", "session_id", sessionID, "device", resp.GetDevice(), "endpoint", endpoint, "agent", agentHost)
+	var podName string
+	if !s.hasLocalAgent() && s.clientset != nil {
+		podName = "vxpu-executor-" + workerPodID
+	}
+	now := s.workerSessionNowTime()
+	sess := newWorkerSession(endpoint, agentHost, podName, resp.GetDevice(), s.effectiveWorkerSessionKeepAlive(), now, now)
+	if err := s.persistWorkerSession(ctx, sessionID, sess); err != nil {
+		// Best-effort close on the backend worker so failed persistence does not leak a session.
+		if ctx.Err() == nil {
+			closeCtx, closeCancel := context.WithTimeout(ctx, workerDiagnosticTimeout)
+			if _, closeErr := workerClient.CloseSession(closeCtx, &pb.CloseSessionRequest{SessionId: sessionID}); closeErr != nil {
+				log.Error(closeErr, "closing orphaned worker session after persistence failure", "session_id", sessionID)
+			}
+			closeCancel()
+		}
+		return nil, status.Errorf(codes.Internal, "persisting worker session: %v", err)
+	}
+
+	sess.cachedGen = s.workerSessionGen.Add(1)
+	s.workerSessions.Put(sessionID, sess)
+	log.Info("Created TensorWorker session", "session_id", sessionID, "device", resp.GetDevice(), "endpoint", endpoint, "agent", agentHost, "pod", podName)
 	return resp, nil
 }
 
@@ -296,7 +373,10 @@ func (s *Server) CloseSession(ctx context.Context, req *pb.CloseSessionRequest) 
 	}
 	sess, ok := s.workerSessions.Get(sessionID)
 	if !ok {
-		return &pb.CloseSessionResponse{FreedTensors: 0}, nil
+		sess, ok = s.lookupWorkerSessionFromStore(ctx, sessionID)
+		if !ok {
+			return &pb.CloseSessionResponse{FreedTensors: 0}, nil
+		}
 	}
 	conn, err := s.workerConn(sess.endpoint)
 	if err != nil {
@@ -305,78 +385,91 @@ func (s *Server) CloseSession(ctx context.Context, req *pb.CloseSessionRequest) 
 	resp, err := pb.NewTensorWorkerClient(conn).CloseSession(ctx, req)
 	if err != nil {
 		if status.Code(err) == codes.NotFound {
-			s.workerSessions.Delete(sessionID)
+			s.deleteWorkerSession(ctx, sessionID)
 		}
 		return nil, err
 	}
-	s.workerSessions.Delete(sessionID)
+	s.deleteWorkerSession(ctx, sessionID)
 	klog.FromContext(ctx).Info("Closed TensorWorker session", "session_id", sessionID, "endpoint", sess.endpoint, "freed_tensors", resp.GetFreedTensors())
 	return resp, nil
 }
 
 // PutTensor forwards a tensor upload directly to the session's backend worker.
 func (s *Server) PutTensor(ctx context.Context, req *pb.PutTensorRequest) (*pb.PutTensorResponse, error) {
-	client, err := s.workerClientForSession(req.GetSessionId())
+	client, sess, err := s.workerClientForSession(ctx, req.GetSessionId())
 	if err != nil {
 		return nil, err
 	}
 	resp, err := client.PutTensor(ctx, req)
 	if err != nil {
 		if status.Code(err) == codes.NotFound {
-			s.workerSessions.Delete(req.GetSessionId())
+			s.deleteWorkerSession(ctx, req.GetSessionId())
 		}
 		return nil, err
 	}
+	sess.touch(s.workerSessionNowTime())
 	return resp, nil
 }
 
 // GetTensor forwards a tensor download directly to the session's backend worker.
 func (s *Server) GetTensor(ctx context.Context, req *pb.GetTensorRequest) (*pb.GetTensorResponse, error) {
-	client, err := s.workerClientForSession(req.GetSessionId())
+	client, sess, err := s.workerClientForSession(ctx, req.GetSessionId())
 	if err != nil {
 		return nil, err
 	}
-	return client.GetTensor(ctx, req)
+	resp, err := client.GetTensor(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	sess.touch(s.workerSessionNowTime())
+	return resp, nil
 }
 
 // RunOp forwards an operator invocation directly to the session's backend worker.
 func (s *Server) RunOp(ctx context.Context, req *pb.RunOpRequest) (*pb.RunOpResponse, error) {
-	client, err := s.workerClientForSession(req.GetSessionId())
+	client, sess, err := s.workerClientForSession(ctx, req.GetSessionId())
 	if err != nil {
 		return nil, err
 	}
-	return client.RunOp(ctx, req)
+	resp, err := client.RunOp(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	sess.touch(s.workerSessionNowTime())
+	return resp, nil
 }
 
 // FreeTensors forwards tensor handle release directly to the session's backend worker.
 func (s *Server) FreeTensors(ctx context.Context, req *pb.FreeTensorsRequest) (*pb.FreeTensorsResponse, error) {
-	client, err := s.workerClientForSession(req.GetSessionId())
+	client, sess, err := s.workerClientForSession(ctx, req.GetSessionId())
 	if err != nil {
 		return nil, err
 	}
 	resp, err := client.FreeTensors(ctx, req)
 	if err != nil {
 		if status.Code(err) == codes.NotFound {
-			s.workerSessions.Delete(req.GetSessionId())
+			s.deleteWorkerSession(ctx, req.GetSessionId())
 		}
 		return nil, err
 	}
+	sess.touch(s.workerSessionNowTime())
 	return resp, nil
 }
 
 // Sync forwards a device synchronization barrier directly to the session's
 // backend worker.
 func (s *Server) Sync(ctx context.Context, req *pb.SyncRequest) (*pb.SyncResponse, error) {
-	client, err := s.workerClientForSession(req.GetSessionId())
+	client, sess, err := s.workerClientForSession(ctx, req.GetSessionId())
 	if err != nil {
 		return nil, err
 	}
 	resp, err := client.Sync(ctx, req)
 	if err != nil {
 		if status.Code(err) == codes.NotFound {
-			s.workerSessions.Delete(req.GetSessionId())
+			s.deleteWorkerSession(ctx, req.GetSessionId())
 		}
 		return nil, err
 	}
+	sess.touch(s.workerSessionNowTime())
 	return resp, nil
 }

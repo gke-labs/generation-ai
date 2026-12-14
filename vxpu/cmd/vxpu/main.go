@@ -44,8 +44,10 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/klog/v2"
 
+	"github.com/gke-labs/generation-ai/vxpu/k8s/crds"
 	planpb "github.com/gke-labs/generation-ai/vxpu/pkg/api/plan/v1alpha1"
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/kernelplan"
@@ -727,6 +729,12 @@ func ensurePod(ctx context.Context, pod string, want routerSettings, reconfigure
 	fmt.Printf("applying router %s (image %s, executor-image %s, accelerator %s, modelstore %q, external executors %q, "+
 		"modelstore for them %q)\n", pod, image, executorImage, accelerator, want.modelstore, want.externalExecutors,
 		want.externalModelstore)
+	if err := applyManifest(ctx, crds.WorkerSessionCRD); err != nil {
+		if !apierrors.IsForbidden(err) {
+			return err
+		}
+		klog.FromContext(ctx).Info("Skipping WorkerSession CRD apply due to insufficient permissions; assuming cluster administrator installed it", "error", err)
+	}
 	manifest := strings.NewReplacer(
 		`"NAME"`, fmt.Sprintf("%q", pod),
 		`"IMAGE"`, fmt.Sprintf("%q", image),
