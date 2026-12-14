@@ -87,7 +87,7 @@ from typing import Any, Sequence
 
 import torch
 import torch.utils._pytree as pytree
-from torch._subclasses.fake_tensor import FakeTensorMode
+from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 from torch.fx.experimental.proxy_tensor import make_fx
 
 from . import ops, plan, plan_pb2, triton_ops
@@ -141,7 +141,11 @@ def site_bytes(gm: Any, node: torch.fx.Node) -> plan_pb2.SiteBytes:
                 continue
             if val is not None:
                 t_leaves, _ = pytree.tree_flatten(val)
-                t_bytes = sum(t.numel() * t.element_size() for t in t_leaves if isinstance(t, torch.Tensor))
+                t_bytes = sum(
+                    t.numel() * t.element_size()
+                    for t in t_leaves
+                    if isinstance(t, torch.Tensor) and all(isinstance(d, int) for d in t.shape)
+                )
                 if t_bytes > 0:
                     root = _root(arg)
                     if root.op == "get_attr":
@@ -226,9 +230,30 @@ def _inline(gm: torch.fx.GraphModule, node: torch.fx.Node, fn: Any, values: Any)
             vals[i] = t
         return fn(*pytree.tree_unflatten(vals, spec))
 
-    with FakeTensorMode():
-        examples = [torch.empty_strided(leaves[i].shape, leaves[i].stride(), dtype=leaves[i].dtype,
-                                        device=leaves[i].device) for i in at]
+    has_symbolic = any(
+        isinstance(d, torch.SymInt) for i in at for d in leaves[i].shape
+    )
+    if has_symbolic:
+        fake_mode = next(
+            (leaves[i].fake_mode for i in at if isinstance(leaves[i], FakeTensor)),
+            None,
+        )
+        examples: list[torch.Tensor] = []
+        for i in at:
+            t = leaves[i]
+            if isinstance(t, FakeTensor):
+                examples.append(t)
+            elif fake_mode is not None:
+                with fake_mode:
+                    examples.append(
+                        torch.empty_strided(t.shape, t.stride(), dtype=t.dtype, device=t.device)
+                    )
+            else:
+                examples.append(t)
+    else:
+        with FakeTensorMode():
+            examples = [torch.empty_strided(leaves[i].shape, leaves[i].stride(), dtype=leaves[i].dtype,
+                                            device=leaves[i].device) for i in at]
     traced = make_fx(flat, tracing_mode="fake")(*examples)
     kernel_names: list[str] = []
     for n in traced.graph.nodes:
@@ -247,7 +272,7 @@ def _inline(gm: torch.fx.GraphModule, node: torch.fx.Node, fn: Any, values: Any)
                 item: Any = out[idx]
                 user.replace_all_uses_with(item)
                 gm.graph.erase_node(user)
-    else:
+    elif node.users:
         out_node: Any = out
         node.replace_all_uses_with(out_node)
     if not node.users:

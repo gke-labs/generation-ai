@@ -150,6 +150,13 @@ def _validate_body_targets(
     return machine_kind.strip(), software_version.strip(), validated
 
 
+def _concrete_dim(dim: Any) -> int:
+    if isinstance(dim, torch.SymInt):
+        hint = dim.node.hint
+        return max(2, int(hint)) if isinstance(hint, int) else 2
+    return int(dim)
+
+
 def _build_body_module(
     fx_node: torch.fx.Node,
     op: str,
@@ -161,7 +168,11 @@ def _build_body_module(
     leaves, spec = pytree.tree_flatten(args)
     tensor_positions = [i for i, v in enumerate(leaves) if isinstance(v, torch.Tensor)]
     concrete_args = tuple(
-        torch.zeros(leaves[i].shape, dtype=leaves[i].dtype, device=device)
+        torch.zeros(
+            tuple(_concrete_dim(d) for d in leaves[i].shape),
+            dtype=leaves[i].dtype,
+            device=device,
+        )
         for i in tensor_positions
     )
     concrete_vals = list(leaves)

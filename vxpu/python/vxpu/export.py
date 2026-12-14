@@ -732,17 +732,18 @@ def export_deepseek_v41(repo_id: str, out_dir: str, manifest: dict[str, Any], ma
 def export_qwen3_moe(
     out_dir: str,
     manifest: dict[str, Any],
-    max_cache_len: int,
+    max_cache_len: int | None = None,
     *,
     step_tokens: int | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Builds a weightless artifact for a Qwen3-MoE checkpoint through qwen3_moe."""
+    """Builds a weightless paged-KV artifact for a Qwen3-MoE checkpoint through qwen3_moe."""
     from . import qwen3_moe
 
-    model, buffers, cfg = qwen3_moe.build(manifest, max_cache_len)
+    del max_cache_len
+    model, buffers, cfg = qwen3_moe.build(manifest)
     view = qwen3_moe.checkpoint_view(manifest["tensors"])
     prefill, decode, verify = qwen3_moe.export_graphs(
-        model, max_cache_len, MIN_PREFILL_LEN, step_tokens=step_tokens)
+        model, MIN_PREFILL_LEN, step_tokens=step_tokens)
 
     programs = [p for p in (prefill, decode, verify) if p is not None]
     aliases = constant_aliases(model, *programs)
@@ -775,7 +776,7 @@ def export_qwen3_moe(
         "aliases": aliases,
         "unused": unused,
         "constant": constant,
-        "max_cache_len": max_cache_len,
+        "max_cache_len": cfg.max_position_embeddings,
         "min_prefill_len": MIN_PREFILL_LEN,
         **qwen3_moe.binding_extras(cfg, model, step_tokens=step_tokens),
     }

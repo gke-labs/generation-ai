@@ -87,6 +87,7 @@ COORDINATOR_SWITCHES = frozenset({
     "VXPU_STEP_GRAPH", "VXPU_LAYER_RANGE", "VXPU_REMOTE_RANGES",
     "VXPU_GPU_EXPERTS", "VXPU_GPU_EXPERTS_MOVES", "VXPU_GPU_EXPERTS_REQUEST_WEIGHT",
     "VXPU_BF16_WEIGHT_CACHE", "VXPU_BF16_CACHE_HEADROOM_GB", "VXPU_PLAN_TABLE",
+    "VXPU_KV_POOL_PAGES",
 })
 
 
@@ -863,6 +864,8 @@ class Plan:
         base = os.path.join(home, ".cache") if home != "~" else tempfile.gettempdir()  # no HOME: not a relative "~"
         cache, src = env_text("VXPU_AOTI_CACHE_DIR", os.path.join(base, "vxpu", "aoti"))
         self._set("aoti_cache_dir", cache, src, (), "where AOTInductor segment packages are kept (the compiled plans)")
+        pages, psrc = env_number("VXPU_KV_POOL_PAGES", 0, kind=int, minimum=0)
+        self._set("kv_pool_pages", pages, psrc, (), "explicit physical KV page count for paged KV models (0 uses default)")
 
         # where the external tensors live
         if external_dir:  # an explicit argument wins over the environment, as it always has
