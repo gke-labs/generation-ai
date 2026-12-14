@@ -1843,3 +1843,53 @@ func TestMgmtUIMultiAcceleratorModel(t *testing.T) {
 		t.Errorf("TPU hardware plan HTML missing badge-tpu or /chip label")
 	}
 }
+
+func TestBuildModeledHardwareTree_MatchesExecutorCPUPlanHash(t *testing.T) {
+	ctx := t.Context()
+	m, err := machines.Lookup("c3d-standard-16")
+	if err != nil {
+		t.Fatalf("machines.Lookup(c3d-standard-16): %v", err)
+	}
+	mk, err := kernelplan.MachineKind(m)
+	if err != nil {
+		t.Fatalf("kernelplan.MachineKind: %v", err)
+	}
+	// 50 GB weights + 12 GiB full-context KV exceeds 85% of c3d-standard-16's 64 GiB RAM,
+	// so host RAM caps num_pages below max_blocks=8192.
+	refData := InstancePlanData{
+		ManifestJSON: `{"tensors":{"w":{"dtype":"BF16","shape":[1024,1024],"length":50000000000}}}`,
+		BindingJSON:  `{"bound":{"w":{"dtype":"BF16","shape":[1024,1024]}},"max_position_embeddings":131072,"paged_kv":{"page_size":16,"num_layers":48,"num_kv_heads":4,"head_dim":128,"dtype":"bfloat16","max_blocks":8192}}`,
+	}
+
+	_, gotHash, err := buildModeledHardwareTree(ctx, "test-model", refData, m, mk, "abc1234")
+	if err != nil {
+		t.Fatalf("buildModeledHardwareTree: %v", err)
+	}
+	execPlan, err := kernelplan.PlanArtifact(ctx, kernelplan.EmitOptions{
+		ManifestBytes: []byte(refData.ManifestJSON),
+		BindingBytes:  []byte(refData.BindingJSON),
+		TreeCommit:    "abc1234",
+		MachineKind:   mk,
+		Goal:          planpb.PlanGoal_PLAN_GOAL_SPEED,
+		RAMBytes:      m.RAMBytes,
+	})
+	if err != nil {
+		t.Fatalf("PlanArtifact(executor): %v", err)
+	}
+	uncappedPlan, err := kernelplan.PlanArtifact(ctx, kernelplan.EmitOptions{
+		ManifestBytes: []byte(refData.ManifestJSON),
+		BindingBytes:  []byte(refData.BindingJSON),
+		TreeCommit:    "abc1234",
+		MachineKind:   mk,
+		Goal:          planpb.PlanGoal_PLAN_GOAL_SPEED,
+	})
+	if err != nil {
+		t.Fatalf("PlanArtifact(uncapped): %v", err)
+	}
+	if execPlan.GetPlanHash() == uncappedPlan.GetPlanHash() {
+		t.Fatalf("test setup error: expected RAM cap to reduce num_pages below uncapped %d", uncappedPlan.GetKvPagePool().GetNumPages())
+	}
+	if gotHash != execPlan.GetPlanHash() {
+		t.Fatalf("buildModeledHardwareTree planHash = %q, want executor planHash %q (uncapped=%q)", gotHash, execPlan.GetPlanHash(), uncappedPlan.GetPlanHash())
+	}
+}

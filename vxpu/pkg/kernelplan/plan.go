@@ -89,8 +89,12 @@ type Manifest struct {
 
 // Binding represents the structure of binding.json needed by the planner.
 type Binding struct {
-	Bound    map[string]TensorMeta  `json:"bound"`
-	Stacked  map[string]TensorParts `json:"stacked,omitempty"`
+	Bound   map[string]TensorMeta  `json:"bound"`
+	Stacked map[string]TensorParts `json:"stacked,omitempty"`
+	// MaxPositionEmbeddings is the model's maximum sequence length recorded in binding.json.
+	MaxPositionEmbeddings int `json:"max_position_embeddings,omitempty"`
+	// PagedKV is the paged KV cache geometry recorded in binding.json for paged-KV artifacts.
+	PagedKV  *PagedKVSpec `json:"paged_kv,omitempty"`
 	External struct {
 		Experts map[string]map[string]TensorParts `json:"experts"`
 		Engram  map[string]EngramMeta             `json:"engram"`
@@ -263,6 +267,17 @@ func ValidatePrograms(plan *planpb.PlanFile) error {
 	if err := validateShardingPlan(plan.Sharding); err != nil {
 		return err
 	}
+	if kv := plan.KvPagePool; kv != nil {
+		if kv.NumPages < MinKVPoolPages {
+			return fmt.Errorf("kv_page_pool.num_pages must be at least %d, got %d", MinKVPoolPages, kv.NumPages)
+		}
+		if kv.PageSize < 0 {
+			return fmt.Errorf("kv_page_pool.page_size must be non-negative, got %d", kv.PageSize)
+		}
+		if kv.MaxConcurrency < 0 {
+			return fmt.Errorf("kv_page_pool.max_concurrency must be non-negative, got %d", kv.MaxConcurrency)
+		}
+	}
 	return nil
 }
 
@@ -377,7 +392,7 @@ func stripForHash(p *planpb.PlanFile) {
 // PlanHash computes the SHA-256 digest representing the plan's identity in Go.
 // It covers what the planner decided for this artifact and machine:
 // artifact_md5, goal, programs (excluding per-site and per-segment execution
-// measurements), speculation, and sharding. It excludes build provenance
+// measurements), speculation, sharding, and kv_page_pool. It excludes build provenance
 // (tree_commit), execution measurements (PlanFile.stats, each PlanSite's
 // stats/executed_bodies/measured, and each Segment.total_measured_time_us),
 // and any existing plan_hash.
@@ -1068,6 +1083,17 @@ type EmitOptions struct {
 	Speculation *SpeculationOptions
 	// Sharding configures planner-chosen multi-chip sharding when non-nil.
 	Sharding *planpb.ShardingPlan
+	// GPUMemoryBytes overrides the per-device accelerator memory in bytes used
+	// to size the KV page pool. When zero on a GPU or TPU target, PlanArtifact
+	// resolves the card's memory from vxpu/pkg/machines using MachineKind.
+	GPUMemoryBytes int64
+	// RAMBytes overrides the host RAM in bytes used to bound the KV page pool on
+	// CPU targets. When zero on a CPU target, PlanArtifact sizes the pool for
+	// full max_position_embeddings capacity without a RAM cap.
+	RAMBytes int64
+	// KVPoolConcurrency is the maximum number of concurrent full-context sessions
+	// to cap the planned KV page pool for. Zero defaults to one full context.
+	KVPoolConcurrency int
 }
 
 func modelFromManifestBytes(manifestBytes []byte) string {
@@ -1250,6 +1276,7 @@ func PlanArtifact(ctx context.Context, opts EmitOptions) (*planpb.PlanFile, erro
 	}
 	inputs := []programInput{primary}
 
+	var draftManifestBytes, draftBindingBytes []byte
 	if opts.Speculation != nil {
 		res, err := planSpeculation(opts.ManifestBytes, opts.BindingBytes, opts.Speculation)
 		if err != nil {
@@ -1262,6 +1289,8 @@ func PlanArtifact(ctx context.Context, opts EmitOptions) (*planpb.PlanFile, erro
 			inputs[0].graphBytes = opts.VerifyGraph
 
 			if res.plan.DraftProgram != "" {
+				draftManifestBytes = res.draftManifest
+				draftBindingBytes = res.draftBinding
 				var draftDecodeGraph []byte
 				if len(opts.VerifyGraph) > 0 {
 					decodePath := filepath.Join(opts.Speculation.DraftArtifact, "decode.pt2")
@@ -1283,6 +1312,22 @@ func PlanArtifact(ctx context.Context, opts EmitOptions) (*planpb.PlanFile, erro
 			}
 		}
 	}
+
+	kvPool, err := planKVPagePool(
+		opts.ManifestBytes,
+		opts.BindingBytes,
+		draftManifestBytes,
+		draftBindingBytes,
+		device,
+		opts.MachineKind,
+		opts.GPUMemoryBytes,
+		opts.RAMBytes,
+		opts.KVPoolConcurrency,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("plan kv page pool: %w", err)
+	}
+	plan.KvPagePool = kvPool
 
 	cat := opts.Catalog
 	anyGraph := false

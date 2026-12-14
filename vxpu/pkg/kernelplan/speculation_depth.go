@@ -679,29 +679,47 @@ func sumBindingDenseBytes(manifest *manifestWeightInfo, binding *Binding, expert
 	return total
 }
 
-func sumBindingExpertBytes(manifest *manifestWeightInfo, binding *Binding, seen map[string]bool) int64 {
+func sumTensorPartsBytes(manifest *manifestWeightInfo, parts TensorParts, seen map[string]bool) int64 {
 	var total int64
-	collect := func(parts TensorParts) {
-		for _, group := range parts.Parts {
-			for _, name := range group {
-				key, ok := manifest.resolveTensorKey(name)
-				if !ok || seen[key] {
-					continue
-				}
-				seen[key] = true
-				total += manifest.tensorBytes(key)
+	for _, group := range parts.Parts {
+		for _, name := range group {
+			key, ok := manifest.resolveTensorKey(name)
+			if !ok || seen[key] {
+				continue
 			}
-		}
-	}
-	for _, parts := range binding.Stacked {
-		collect(parts)
-	}
-	for _, banks := range binding.External.Experts {
-		for _, parts := range banks {
-			collect(parts)
+			seen[key] = true
+			total += manifest.tensorBytes(key)
 		}
 	}
 	return total
+}
+
+func sumBindingStackedBytes(manifest *manifestWeightInfo, binding *Binding, seen map[string]bool) int64 {
+	var total int64
+	for _, parts := range binding.Stacked {
+		total += sumTensorPartsBytes(manifest, parts, seen)
+	}
+	return total
+}
+
+func sumBindingExpertBytes(manifest *manifestWeightInfo, binding *Binding, seen map[string]bool) int64 {
+	total := sumBindingStackedBytes(manifest, binding, seen)
+	for _, banks := range binding.External.Experts {
+		for _, parts := range banks {
+			total += sumTensorPartsBytes(manifest, parts, seen)
+		}
+	}
+	return total
+}
+
+// artifactResidentWeightBytes sums the deduplicated byte sizes of bound and
+// stacked weights from manifest.json and binding.json while keeping external
+// host-resident expert tables excluded.
+func artifactResidentWeightBytes(manifest *manifestWeightInfo, binding *Binding) int64 {
+	seen := make(map[string]bool)
+	stacked := sumBindingStackedBytes(manifest, binding, seen)
+	bound := sumBindingDenseBytes(manifest, binding, seen)
+	return stacked + bound
 }
 
 func sumRemainingManifestBytes(manifest *manifestWeightInfo, excluded map[string]bool) int64 {

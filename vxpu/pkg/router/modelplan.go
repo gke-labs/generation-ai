@@ -383,6 +383,9 @@ func stripPlanReplacedSwitches(switches map[string]string, planFile *planpb.Plan
 			delete(out, "VXPU_EXPERT_MAILBOXES")
 		}
 	}
+	if planFile.GetKvPagePool() != nil {
+		delete(out, "VXPU_KV_POOL_PAGES")
+	}
 	if len(out) == 0 {
 		return nil
 	}
