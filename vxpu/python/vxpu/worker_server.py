@@ -18,8 +18,8 @@
 
 The worker process runs under vxpu-agent supervision and serves the TensorWorker
 gRPC API over the agent-assigned endpoint. Each session owns a table of tensors
-on its target device (CUDA or CPU) and executes torch.ops.aten operators on
-demand under torch.no_grad().
+on its target device (CUDA, XLA/TPU, or CPU) and executes torch.ops.aten
+operators on demand under torch.no_grad().
 """
 
 from __future__ import annotations
@@ -31,11 +31,12 @@ import contextlib
 import ctypes
 from dataclasses import dataclass, field
 import gc
+import importlib
 import math
 import re
 import threading
 import time
-from typing import Protocol, TypeGuard, TypeVar
+from typing import Protocol, TypeGuard, TypeVar, cast
 import uuid
 
 import grpc
@@ -77,8 +78,69 @@ def resolve_dtype(name: str) -> torch.dtype:
     return _lookup(_DTYPES, "dtype", name)
 
 
+class _TorchXLA(Protocol):
+    def device(self, index: int | None = None) -> torch.device: ...
+    def sync(self, wait: bool = False) -> None: ...
+
+
+def _import_torch_xla() -> _TorchXLA:
+    """Lazily imports torch_xla, raising RuntimeError when unavailable."""
+    try:
+        return cast(_TorchXLA, importlib.import_module("torch_xla"))
+    except ImportError as e:
+        raise RuntimeError(
+            "XLA/TPU device requested but torch_xla is not installed"
+        ) from e
+
+
+def _parse_xla_index(device_str: str) -> int | None:
+    if ":" not in device_str:
+        return None
+    _, idx_str = device_str.split(":", 1)
+    try:
+        idx = int(idx_str)
+    except ValueError as e:
+        raise ValueError(f"invalid device {device_str!r}: invalid index {idx_str!r}") from e
+    if idx < 0:
+        raise ValueError(f"invalid device {device_str!r}: device index must be non-negative")
+    return idx
+
+
+def _resolve_xla_device(index: int | None) -> torch.device:
+    xla = _import_torch_xla()
+    try:
+        return xla.device() if index is None else xla.device(index)
+    except (IndexError, ValueError) as e:
+        raise ValueError(f"XLA device index {index} out of range: {e}") from e
+    except (RuntimeError, OSError) as e:
+        raise RuntimeError(f"XLA/TPU device unavailable: {e}") from e
+
+
+def _try_default_xla_device() -> torch.device | None:
+    """Returns the default XLA device when torch_xla is installed and usable, else None."""
+    try:
+        return _resolve_xla_device(None)
+    except (RuntimeError, OSError, ValueError):
+        return None
+
+
+def xla_step_barrier(*, wait: bool = True) -> None:
+    """Triggers a PyTorch/XLA step barrier via torch_xla.sync."""
+    _import_torch_xla().sync(wait=wait)
+
+
+def sync_device(device: torch.device, *, wait: bool = True) -> None:
+    """Triggers an execution barrier on device when required by its backend."""
+    if device.type == "xla":
+        xla_step_barrier(wait=wait)
+    elif device.type == "cuda" and torch.cuda.is_available():
+        torch.cuda.synchronize(device)
+
+
 def resolve_device(device_str: str) -> torch.device:
     """Validates and resolves a requested PyTorch device string."""
+    if device_str in ("xla", "tpu") or device_str.startswith(("xla:", "tpu:")):
+        return _resolve_xla_device(_parse_xla_index(device_str))
     try:
         device = torch.device(device_str)
     except (RuntimeError, ValueError) as e:
@@ -93,7 +155,7 @@ def resolve_device(device_str: str) -> torch.device:
         if idx < 0 or idx >= count:
             raise ValueError(f"CUDA device index {idx} out of range (available: {count})")
         return torch.device("cuda", idx)
-    raise ValueError(f"unsupported device type {device.type!r}; expected cpu or cuda")
+    raise ValueError(f"unsupported device type {device.type!r}; expected cpu, cuda, xla, or tpu")
 
 
 class _OpPacket(Protocol):
@@ -274,18 +336,26 @@ def encode_result(value: object, session: _Session) -> worker_pb2.OpResult:
 
 
 def _release_device_memory(device: torch.device) -> None:
-    """Releases unreachable Python tensors and empties the CUDA cache when on GPU."""
+    """Releases unreachable Python tensors and flushes accelerator memory."""
     gc.collect()
     if device.type == "cuda" and torch.cuda.is_available():
         torch.cuda.empty_cache()
+    elif device.type == "xla":
+        xla_step_barrier(wait=False)
 
 
 class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
     """Serves session-scoped remote tensor storage and aten execution over gRPC."""
 
     def __init__(self, default_device: str = "", keep_alive_s: int = 3600) -> None:
-        dev_str = default_device or ("cuda" if torch.cuda.is_available() else "cpu")
-        self._default_device: torch.device = resolve_device(dev_str)
+        if default_device:
+            self._default_device: torch.device = resolve_device(default_device)
+        elif torch.cuda.is_available():
+            self._default_device = resolve_device("cuda")
+        elif (xla_dev := _try_default_xla_device()) is not None:
+            self._default_device = xla_dev
+        else:
+            self._default_device = torch.device("cpu")
         self._keep_alive_s: int = keep_alive_s
         self._lock = threading.Lock()
         self._sessions: dict[str, _Session] = {}
@@ -304,15 +374,18 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         with self._lock:
             sessions = list(self._sessions.values())
             self._sessions.clear()
-        cuda_freed = False
+        freed_devices: dict[str, torch.device] = {}
         for session in sessions:
             with session.lock:
                 session.closed = True
-                if session.tensors and session.device.type == "cuda":
-                    cuda_freed = True
+                if session.tensors:
+                    freed_devices.setdefault(session.device.type, session.device)
                 session.tensors.clear()
-        if sessions:
-            _release_device_memory(torch.device("cuda") if cuda_freed else torch.device("cpu"))
+        if freed_devices:
+            for dev in freed_devices.values():
+                _release_device_memory(dev)
+        elif sessions:
+            _release_device_memory(torch.device("cpu"))
 
     def _reap_idle(self) -> None:
         poll_s = min(5.0, max(0.1, self._keep_alive_s / 2.0))
@@ -428,6 +501,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                     stride=list(tensor.stride()),
                 )
                 try:
+                    sync_device(session.device, wait=True)
                     data = tensor_to_bytes(tensor)
                 except RuntimeError as e:
                     context.abort(grpc.StatusCode.INTERNAL, str(e))
@@ -487,6 +561,22 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                 freed = session.free_handles(list(request.handles))
         return worker_pb2.FreeTensorsResponse(freed_count=freed)
 
+    def Sync(
+        self,
+        request: worker_pb2.SyncRequest,
+        context: grpc.ServicerContext,
+    ) -> worker_pb2.SyncResponse:
+        """Flushes queued asynchronous work for the session and waits for completion."""
+        with self._use_session(request.session_id, context) as session:
+            with session.lock:
+                if session.closed:
+                    context.abort(grpc.StatusCode.NOT_FOUND, f"session {session.session_id!r} not found")
+                try:
+                    sync_device(session.device, wait=True)
+                except RuntimeError as e:
+                    context.abort(grpc.StatusCode.INTERNAL, str(e))
+        return worker_pb2.SyncResponse()
+
 
 def create_server(
     max_workers: int = 10,
@@ -525,7 +615,7 @@ def main() -> None:
     parser.add_argument(
         "--device",
         default="",
-        help="default PyTorch device (cuda or cpu); empty selects cuda when available else cpu",
+        help="default PyTorch device (cuda, xla, tpu, or cpu); empty selects cuda, then xla when available, else cpu",
     )
     parser.add_argument(
         "--keep-alive",

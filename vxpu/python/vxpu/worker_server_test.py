@@ -18,12 +18,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import gc
 import struct
+import sys
 import threading
 import time
+import types
 from typing import TYPE_CHECKING
 import unittest
+from unittest import mock
 
 if TYPE_CHECKING:
     import grpc
@@ -436,6 +440,177 @@ class TestWorkerServicerGRPC(unittest.TestCase):
         t_put.join(timeout=5.0)
         self.assertEqual(put_codes, [grpc.StatusCode.NOT_FOUND])
         self.assertEqual(len(session.tensors), 0)
+
+
+@unittest.skipUnless(_has_torch, "requires torch")
+class TestWorkerServicerXLA(unittest.TestCase):
+    """Verifies optional torch_xla device selection, fallback, and step barriers."""
+
+    def _make_xla_stub(self, sync_calls: list[bool]) -> types.ModuleType:
+        mod = types.ModuleType("torch_xla")
+
+        def _device(index: int | None = None) -> torch.device:
+            idx = 0 if index is None else index
+            if idx >= 4:
+                raise ValueError(f"device index {idx} exceeds 4 chips")
+            return torch.device("xla", idx)
+
+        def _sync(wait: bool = False) -> None:
+            sync_calls.append(wait)
+
+        setattr(mod, "device", _device)
+        setattr(mod, "sync", _sync)
+        return mod
+
+    def test_xla_unavailable_errors_and_default_fallback(self) -> None:
+        with mock.patch.dict(sys.modules, {"torch_xla": None}):
+            for dev in ("xla", "tpu", "xla:0", "tpu:0"):
+                with self.assertRaisesRegex(RuntimeError, "torch_xla"):
+                    worker_server.resolve_device(dev)
+            with self.assertRaises(ValueError):
+                worker_server.resolve_device("tpu:-1")
+            with self.assertRaises(ValueError):
+                worker_server.resolve_device("xla:abc")
+
+            with mock.patch.object(torch.cuda, "is_available", return_value=False):
+                servicer = worker_server.TensorWorkerServicer(default_device="", keep_alive_s=0)
+                try:
+                    self.assertEqual(servicer.default_device, torch.device("cpu"))
+                finally:
+                    servicer.close()
+
+            server, servicer = worker_server.create_server(max_workers=2, device="cpu", keep_alive_s=0)
+            port = server.add_insecure_port("127.0.0.1:0")
+            server.start()
+            channel = grpc.insecure_channel(f"127.0.0.1:{port}")
+            try:
+                stub = worker_pb2_grpc.TensorWorkerStub(channel)
+                for dev in ("tpu", "xla:0"):
+                    with self.assertRaises(grpc.RpcError) as ctx:
+                        stub.CreateSession(worker_pb2.CreateSessionRequest(device=dev))
+                    self.assertEqual(ctx.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+                    self.assertIn("torch_xla", ctx.exception.details() or "")
+            finally:
+                channel.close()
+                server.stop(grace=1)
+                servicer.close()
+
+        # When torch_xla is installed but TPU init fails, default device falls back to CPU
+        # while an explicit TPU request reports an unavailable error.
+        failing_mod = types.ModuleType("torch_xla")
+
+        def _fail_device(index: int | None = None) -> torch.device:
+            del index
+            raise RuntimeError("no TPU chips attached")
+
+        setattr(failing_mod, "device", _fail_device)
+        with (
+            mock.patch.dict(sys.modules, {"torch_xla": failing_mod}),
+            mock.patch.object(torch.cuda, "is_available", return_value=False),
+        ):
+            servicer = worker_server.TensorWorkerServicer(default_device="", keep_alive_s=0)
+            try:
+                self.assertEqual(servicer.default_device, torch.device("cpu"))
+            finally:
+                servicer.close()
+            with self.assertRaisesRegex(RuntimeError, "XLA/TPU device unavailable"):
+                worker_server.resolve_device("tpu")
+
+    def test_xla_device_selection(self) -> None:
+        sync_calls: list[bool] = []
+        stub_mod = self._make_xla_stub(sync_calls)
+        with (
+            mock.patch.dict(sys.modules, {"torch_xla": stub_mod}),
+            mock.patch.object(torch.cuda, "is_available", return_value=False),
+        ):
+            self.assertEqual(worker_server.resolve_device("xla"), torch.device("xla", 0))
+            self.assertEqual(worker_server.resolve_device("tpu"), torch.device("xla", 0))
+            self.assertEqual(worker_server.resolve_device("xla:2"), torch.device("xla", 2))
+            self.assertEqual(worker_server.resolve_device("tpu:3"), torch.device("xla", 3))
+            with self.assertRaises(ValueError):
+                worker_server.resolve_device("tpu:4")
+
+            servicer = worker_server.TensorWorkerServicer(default_device="", keep_alive_s=0)
+            try:
+                self.assertEqual(servicer.default_device, torch.device("xla", 0))
+            finally:
+                servicer.close()
+
+    def test_xla_session_step_barriers_over_grpc(self) -> None:
+        sync_calls: list[bool] = []
+        stub_mod = self._make_xla_stub(sync_calls)
+        orig_bytes_to_tensor = worker_server.bytes_to_tensor
+
+        def _cpu_backed_bytes_to_tensor(
+            data: bytes, shape: Sequence[int], dtype_name: str, device: torch.device
+        ) -> torch.Tensor:
+            target = torch.device("cpu") if device.type == "xla" else device
+            return orig_bytes_to_tensor(data, shape, dtype_name, target)
+
+        with (
+            mock.patch.dict(sys.modules, {"torch_xla": stub_mod}),
+            mock.patch.object(worker_server, "bytes_to_tensor", side_effect=_cpu_backed_bytes_to_tensor),
+        ):
+            server, servicer = worker_server.create_server(max_workers=2, device="tpu", keep_alive_s=0)
+            self.assertEqual(servicer.default_device, torch.device("xla", 0))
+            port = server.add_insecure_port("127.0.0.1:0")
+            server.start()
+            channel = grpc.insecure_channel(f"127.0.0.1:{port}")
+            try:
+                stub = worker_pb2_grpc.TensorWorkerStub(channel)
+                sess = stub.CreateSession(worker_pb2.CreateSessionRequest(device="tpu"))
+                self.assertEqual(sess.device, "xla:0")
+                sid = sess.session_id
+
+                a_bytes = struct.pack("<4f", 1.0, 2.0, 3.0, 4.0)
+                b_bytes = struct.pack("<4f", 5.0, 6.0, 7.0, 8.0)
+                h_a = stub.PutTensor(
+                    worker_pb2.PutTensorRequest(session_id=sid, shape=[2, 2], dtype="float32", data=a_bytes)
+                ).tensor.handle
+                h_b = stub.PutTensor(
+                    worker_pb2.PutTensorRequest(session_id=sid, shape=[2, 2], dtype="float32", data=b_bytes)
+                ).tensor.handle
+                self.assertEqual(sync_calls, [])
+
+                # RunOp builds the lazy XLA graph without triggering per-op barriers.
+                mm = stub.RunOp(
+                    worker_pb2.RunOpRequest(
+                        session_id=sid,
+                        op="aten.mm.default",
+                        args=[
+                            worker_pb2.OpArg(tensor_handle=h_a),
+                            worker_pb2.OpArg(tensor_handle=h_b),
+                        ],
+                    )
+                )
+                self.assertEqual(sync_calls, [])
+
+                # Explicit Sync triggers a blocking XLA step barrier.
+                stub.Sync(worker_pb2.SyncRequest(session_id=sid))
+                self.assertEqual(sync_calls, [True])
+
+                # GetTensor triggers a blocking XLA step barrier before copying bytes to host.
+                got = stub.GetTensor(worker_pb2.GetTensorRequest(session_id=sid, handle=mm.result.tensor.handle))
+                self.assertEqual(sync_calls, [True, True])
+                vals = list(struct.unpack("<4f", got.data))
+                self.assertEqual(vals, [19.0, 22.0, 43.0, 50.0])
+
+                # CloseSession flushes freed XLA buffers via a non-blocking step barrier.
+                close_resp = stub.CloseSession(worker_pb2.CloseSessionRequest(session_id=sid))
+                self.assertEqual(close_resp.freed_tensors, 3)
+                self.assertEqual(sync_calls, [True, True, False])
+
+                with self.assertRaises(grpc.RpcError) as closed_ctx:
+                    stub.Sync(worker_pb2.SyncRequest(session_id=sid))
+                self.assertEqual(closed_ctx.exception.code(), grpc.StatusCode.NOT_FOUND)
+
+                with self.assertRaises(grpc.RpcError) as empty_ctx:
+                    stub.Sync(worker_pb2.SyncRequest(session_id=""))
+                self.assertEqual(empty_ctx.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
+            finally:
+                channel.close()
+                server.stop(grace=1)
+                servicer.close()
 
 
 if _has_torch:

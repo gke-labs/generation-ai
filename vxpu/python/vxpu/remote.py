@@ -14,7 +14,7 @@
 
 # pyright: strict
 
-"""TorchDispatchMode remote-GPU frontend for vXPU passthrough execution."""
+"""TorchDispatchMode remote-accelerator frontend for vXPU passthrough execution."""
 
 from __future__ import annotations
 
@@ -32,7 +32,8 @@ from torch.utils._python_dispatch import TorchDispatchMode
 
 from . import client, plan, server_target, worker_pb2, worker_pb2_grpc, worker_server
 
-_REMOTE_DEVICE = torch.device("cuda", 0)
+_REMOTE_CUDA_DEVICE = torch.device("cuda", 0)
+_REMOTE_XLA_DEVICE = torch.device("xla", 0)
 _FREE_BATCH_LIMIT = 64
 _GRPC_OPTIONS = [
     ("grpc.max_send_message_length", worker_server.MAX_MESSAGE_BYTES),
@@ -79,14 +80,16 @@ def _to_device(value: object) -> torch.device | None:
     raise TypeError(f"unsupported device argument {value!r}")
 
 
-def _check_cuda(value: object) -> bool:
+def _check_remote_device(session: RemoteSession, value: object) -> bool:
     if not isinstance(value, (torch.device, str, int)) or isinstance(value, bool):
         return False
     dev = _to_device(value)
-    if dev is None or dev.type != "cuda":
+    if dev is None or dev.type != session.device.type:
         return False
     if dev.index not in (None, 0):
-        raise ValueError(f"remote CUDA device index {dev.index} out of range (available: 1)")
+        raise ValueError(
+            f"remote {session.device.type.upper()} device index {dev.index} out of range (available: 1)"
+        )
     return True
 
 
@@ -171,8 +174,8 @@ def _transfer(
         if dtype is not None and cpu_t.dtype != dtype:
             cpu_t = cpu_t.to(dtype=dtype)
         return cpu_t.to(memory_format=mf) if mf is not None else cpu_t
-    if device is not None and device.type == "cuda":
-        _check_cuda(device)
+    if device is not None and device.type == session.device.type:
+        _check_remote_device(session, device)
     elif not (isinstance(tensor, RemoteTensor) and device is None):
         return None
     if isinstance(tensor, RemoteTensor):
@@ -197,7 +200,7 @@ class _Transfer(torch.autograd.Function):
         dtype: torch.dtype | None, copy: bool, mf: torch.memory_format | None,
     ) -> torch.Tensor:
         ctx.session = session
-        ctx.src_device = _REMOTE_DEVICE if isinstance(tensor, RemoteTensor) else tensor.device
+        ctx.src_device = session.device if isinstance(tensor, RemoteTensor) else tensor.device
         ctx.src_dtype = tensor.dtype
         moved = _transfer(session, tensor, device, dtype, copy, mf)
         assert moved is not None
@@ -215,13 +218,13 @@ def _move_tensor(
     dtype: torch.dtype | None, copy: bool, mf: torch.memory_format | None,
 ) -> torch.Tensor | None:
     if isinstance(tensor, RemoteTensor) and tensor.session is session and (
-        device is None or device.type == "meta" or _check_cuda(device)
+        device is None or device.type == "meta" or _check_remote_device(session, device)
     ):
         needs_mf = mf is not None and mf != torch.preserve_format
         if not (copy or (dtype is not None and tensor.dtype != dtype) or needs_mf):
             return tensor
         return torch.Tensor.to(tensor, dtype=dtype or tensor.dtype, copy=copy, memory_format=mf or torch.preserve_format)
-    if not ((device is not None and device.type == "cuda") or (isinstance(tensor, RemoteTensor) and device is not None and device.type == "cpu")):
+    if not ((device is not None and device.type == session.device.type) or (isinstance(tensor, RemoteTensor) and device is not None and device.type == "cpu")):
         return None
     if torch.is_grad_enabled() and tensor.requires_grad and (dtype is None or dtype.is_floating_point or dtype.is_complex):
         return cast(torch.Tensor, _Transfer.apply(tensor, session, device, dtype, copy, mf))
@@ -257,7 +260,7 @@ def _encode_arg(value: object, session: RemoteSession, temp_tensors: list[Remote
         return worker_pb2.OpArg(tensor_handle=value.handle)
     if isinstance(value, torch.Tensor):
         if value.ndim != 0:
-            raise RuntimeError(f"Expected all tensors on the same device, got {value.device} and {_REMOTE_DEVICE}")
+            raise RuntimeError(f"Expected all tensors on the same device, got {value.device} and {session.device}")
         temp_tensors.append(session.put_tensor(value))
         return worker_pb2.OpArg(tensor_handle=temp_tensors[-1].handle)
     if value is None:
@@ -273,7 +276,7 @@ def _encode_arg(value: object, session: RemoteSession, temp_tensors: list[Remote
     if isinstance(value, torch.dtype):
         return worker_pb2.OpArg(dtype_val=worker_server.dtype_to_name(value))
     if isinstance(value, torch.device):
-        return worker_pb2.OpArg(device_val="" if _check_cuda(value) else str(value))
+        return worker_pb2.OpArg(device_val="" if _check_remote_device(session, value) else str(value))
     if isinstance(value, (torch.memory_format, torch.layout)):
         key = "memory_format_val" if isinstance(value, torch.memory_format) else "layout_val"
         return worker_pb2.OpArg(**{key: str(value).removeprefix("torch.")})  # pyright: ignore[reportArgumentType]
@@ -334,7 +337,7 @@ def _dispatch_to(
     else:
         return None
     if isinstance(args[0], RemoteTensor) and isinstance(dev, torch.device) and dev.type == "meta":
-        dev = _REMOTE_DEVICE
+        dev = session.device
     return _transfer(
         session,
         args[0],
@@ -345,15 +348,15 @@ def _dispatch_to(
     )
 
 
-def _dispatch_like_to_cuda(
+def _dispatch_like_to_remote(
     session: RemoteSession, func: Any, args: tuple[object, ...], kwargs: Mapping[str, object]
 ) -> object | None:
     if not (args and isinstance(args[0], torch.Tensor) and not isinstance(args[0], RemoteTensor)):
         return None
     target_dev = kwargs.get("device")
-    if not (isinstance(target_dev, torch.device) and target_dev.type == "cuda"):
+    if not (isinstance(target_dev, torch.device) and target_dev.type == session.device.type):
         return None
-    _check_cuda(target_dev)
+    _check_remote_device(session, target_dev)
     src = args[0]
     dt = kwargs.get("dtype")
     op_kw: dict[str, object] = {"dtype": dt if isinstance(dt, torch.dtype) else src.dtype, "device": target_dev}
@@ -376,10 +379,10 @@ def _dispatch_aten(session: RemoteSession, func: Any, args: tuple[object, ...], 
         return RemoteTensor(args[0].handle_ref, tuple(args[0].shape), args[0].dtype, stride=tuple(args[0].stride()))
     if _find_session(args) is not None and isinstance(target_dev := kwargs.get("device"), torch.device) and target_dev.type == "meta":
         # C++ kernels read self.device() as "meta" on meta-backed RemoteTensors; keep them remote.
-        kwargs = {**kwargs, "device": _REMOTE_DEVICE}
+        kwargs = {**kwargs, "device": session.device}
     if (moved := _dispatch_to(session, func, args, kwargs)) is not None:
         return moved
-    if (created := _dispatch_like_to_cuda(session, func, args, kwargs)) is not None:
+    if (created := _dispatch_like_to_remote(session, func, args, kwargs)) is not None:
         return created
     if func == torch.ops.aten.copy_.default and len(args) >= 2:
         dst, src = args[0], args[1]
@@ -388,7 +391,7 @@ def _dispatch_aten(session: RemoteSession, func: Any, args: tuple[object, ...], 
         if isinstance(dst, RemoteTensor) and isinstance(src, torch.Tensor) and not isinstance(src, RemoteTensor):
             session.run_op("aten.copy_.default", (dst, session.put_tensor(src), *args[2:]), kwargs, mutated_target=dst)
             return dst
-    if isinstance(target_dev := kwargs.get("device"), torch.device) and target_dev.type != "cuda":
+    if isinstance(target_dev := kwargs.get("device"), torch.device) and target_dev.type != session.device.type:
         # Factory-like ops targeting CPU/meta execute locally via meta stubs.
         local_args = tuple(torch.empty(a.shape, dtype=a.dtype, device="meta") if isinstance(a, RemoteTensor) else a for a in args)
         return func(*local_args, **dict(kwargs))
@@ -442,11 +445,11 @@ class RemoteTensor(torch.Tensor):
 
     @property
     def device(self) -> torch.device:  # pyright: ignore[reportIncompatibleVariableOverride]
-        return _REMOTE_DEVICE
+        return self.session.device
 
     @property
     def is_cuda(self) -> bool:  # pyright: ignore[reportIncompatibleVariableOverride]
-        return True
+        return self.session.device.type == "cuda"
 
     @property
     def is_meta(self) -> bool:  # pyright: ignore[reportIncompatibleVariableOverride]
@@ -484,8 +487,8 @@ class _RemoteFunctionMode(TorchFunctionMode):
             dev, dt, copy, mf = _parse_to_args(args[1:], kw)
             if (moved := _move_tensor(self._session, first, dev, dt, copy, mf)) is not None:
                 return moved
-        if func is torch.Tensor.cuda and isinstance(first, torch.Tensor):
-            dev = _to_device(args[1] if len(args) >= 2 else kw.get("device")) or _REMOTE_DEVICE
+        if func is torch.Tensor.cuda and self._session.device.type == "cuda" and isinstance(first, torch.Tensor):
+            dev = _to_device(args[1] if len(args) >= 2 else kw.get("device")) or self._session.device
             mf = kw.get("memory_format")
             moved = _move_tensor(self._session, first, dev, None, False, mf if isinstance(mf, torch.memory_format) else None)
             if moved is not None:
@@ -502,15 +505,15 @@ class _RemoteFunctionMode(TorchFunctionMode):
         if func is getattr(torch.Tensor, "tolist") and isinstance(first, RemoteTensor):
             tolist_fn: Callable[[], object] = getattr(first.session.get_tensor(first), "tolist")
             return tolist_fn()
-        if func in (torch.tensor, torch.as_tensor) and _check_cuda(kw.get("device")):
+        if func in (torch.tensor, torch.as_tensor) and _check_remote_device(self._session, kw.get("device")):
             dt = args[1] if func is torch.as_tensor and len(args) > 1 else kw.get("dtype")
             dtype = dt if isinstance(dt, torch.dtype) else None
             if func is torch.as_tensor and isinstance(first, torch.Tensor):
-                moved = _move_tensor(self._session, first, _REMOTE_DEVICE, dtype, False, None)
+                moved = _move_tensor(self._session, first, self._session.device, dtype, False, None)
                 assert moved is not None
                 return moved
             if isinstance(first, RemoteTensor):
-                copied = _transfer(self._session, first, _REMOTE_DEVICE, dtype, True, None)
+                copied = _transfer(self._session, first, self._session.device, dtype, True, None)
                 assert copied is not None
                 if kw.get("requires_grad"):
                     copied.requires_grad_(True)
@@ -538,7 +541,7 @@ class _RemoteDispatchMode(TorchDispatchMode):
         self, func: Any, types: tuple[type, ...], args: tuple[object, ...] = (), kwargs: Mapping[str, object] | None = None
     ) -> object:
         kw = kwargs or {}
-        if _find_session(args) is not None or _find_session(tuple(kw.values())) is not None or _check_cuda(kw.get("device")):
+        if _find_session(args) is not None or _find_session(tuple(kw.values())) is not None or _check_remote_device(self._session, kw.get("device")):
             return _dispatch_aten(self._session, func, args, kw)
         return func(*args, **kw)
 
@@ -559,7 +562,7 @@ def _cuda_shim(session: RemoteSession) -> Generator[None, None, None]:
 
     def _set_dev(device: object = None) -> None:
         if device is not None:
-            _check_cuda(_to_device(device))
+            _check_remote_device(session, _to_device(device))
 
     class _RemoteCudaDevice:
         def __init__(self, device: object = None) -> None:
@@ -572,8 +575,9 @@ def _cuda_shim(session: RemoteSession) -> Generator[None, None, None]:
         def __exit__(self, *exc: object) -> None:
             del exc
 
-    def _noop_sync(device: object = None) -> None:
-        del device
+    def _sync(device: object = None) -> None:
+        _set_dev(device)
+        session.sync()
 
     def _name(device: object = None) -> str:
         _set_dev(device)
@@ -619,7 +623,7 @@ def _cuda_shim(session: RemoteSession) -> Generator[None, None, None]:
         "_lazy_init": lambda: None, "is_available": lambda: True, "is_initialized": lambda: True,
         "is_bf16_supported": _bf16_supported,
         "device_count": lambda: 1, "current_device": lambda: 0, "set_device": _set_dev,
-        "device": _RemoteCudaDevice, "synchronize": _noop_sync, "empty_cache": session.flush_frees,
+        "device": _RemoteCudaDevice, "synchronize": _sync, "empty_cache": session.flush_frees,
         "get_device_name": _name, "get_device_properties": _props, **rng_overrides,
     }
     saved = {k: getattr(torch.cuda, k) for k in overrides}
@@ -679,12 +683,16 @@ class RemoteSession:
         try:
             resp = self._stub.CreateSession(worker_pb2.CreateSessionRequest(device=device), timeout=timeout)
             self.session_id, self.remote_device = resp.session_id, resp.device
-            for ctx in (
+            self.device: torch.device = (
+                _REMOTE_XLA_DEVICE if self.remote_device.startswith("xla") else _REMOTE_CUDA_DEVICE
+            )
+            contexts: list[contextlib.AbstractContextManager[object]] = [
                 plan.override_env("USE_HUB_KERNELS", "0"),
-                _cuda_shim(self),
-                _RemoteDispatchMode(self),
-                _RemoteFunctionMode(self),
-            ):
+            ]
+            if self.device.type == "cuda":
+                contexts.append(_cuda_shim(self))
+            contexts.extend((_RemoteDispatchMode(self), _RemoteFunctionMode(self)))
+            for ctx in contexts:
                 self._stack.enter_context(ctx)
         except BaseException:
             self.close()
@@ -731,6 +739,13 @@ class RemoteSession:
         self._require_open()
         resp = self._stub.GetTensor(worker_pb2.GetTensorRequest(session_id=self.session_id, handle=tensor.handle), timeout=self._timeout)
         return worker_server.bytes_to_tensor(resp.data, list(resp.tensor.shape), resp.tensor.dtype, torch.device("cpu"))
+
+    def sync(self) -> None:
+        """Flushes pending tensor frees and triggers a synchronization barrier on the worker."""
+        self._require_open(flush=False)
+        self.flush_frees()
+        req = worker_pb2.SyncRequest(session_id=self.session_id)
+        self._stub.Sync(req, timeout=self._timeout)
 
     def run_op(
         self, op_name: str, args: tuple[object, ...], kwargs: Mapping[str, object], mutated_target: RemoteTensor | None = None
@@ -806,7 +821,7 @@ def enable(
 
 
 def disable() -> None:
-    """Deactivates the active remote GPU session and restores local PyTorch."""
+    """Deactivates the active remote session and restores local PyTorch."""
     with _active_lock:
         session = _active_session
     if session is not None:
@@ -817,6 +832,14 @@ def active_session() -> RemoteSession | None:
     """Returns the active RemoteSession, or None when disabled."""
     with _active_lock:
         return _active_session
+
+
+def sync() -> None:
+    """Triggers a device synchronization barrier on the active remote session."""
+    session = active_session()
+    if session is None:
+        raise RuntimeError("no active remote session")
+    session.sync()
 
 
 atexit.register(disable)

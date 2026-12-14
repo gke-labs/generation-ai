@@ -81,6 +81,11 @@ class TensorWorkerStub:
                 request_serializer=worker__pb2.FreeTensorsRequest.SerializeToString,
                 response_deserializer=worker__pb2.FreeTensorsResponse.FromString,
                 _registered_method=True)
+        self.Sync = channel.unary_unary(
+                '/vxpu.TensorWorker/Sync',
+                request_serializer=worker__pb2.SyncRequest.SerializeToString,
+                response_deserializer=worker__pb2.SyncResponse.FromString,
+                _registered_method=True)
 
 
 class TensorWorkerServicer:
@@ -139,6 +144,16 @@ class TensorWorkerServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def Sync(self, request, context):
+        """Sync flushes queued asynchronous device work for a session and waits for
+        completion. On XLA/TPU sessions this triggers a torch_xla step barrier; on
+        CUDA sessions it synchronizes the session's GPU device; on CPU it is a
+        no-op.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_TensorWorkerServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -171,6 +186,11 @@ def add_TensorWorkerServicer_to_server(servicer, server):
                     servicer.FreeTensors,
                     request_deserializer=worker__pb2.FreeTensorsRequest.FromString,
                     response_serializer=worker__pb2.FreeTensorsResponse.SerializeToString,
+            ),
+            'Sync': grpc.unary_unary_rpc_method_handler(
+                    servicer.Sync,
+                    request_deserializer=worker__pb2.SyncRequest.FromString,
+                    response_serializer=worker__pb2.SyncResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -338,6 +358,33 @@ class TensorWorker:
             '/vxpu.TensorWorker/FreeTensors',
             worker__pb2.FreeTensorsRequest.SerializeToString,
             worker__pb2.FreeTensorsResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def Sync(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/vxpu.TensorWorker/Sync',
+            worker__pb2.SyncRequest.SerializeToString,
+            worker__pb2.SyncResponse.FromString,
             options,
             channel_credentials,
             insecure,

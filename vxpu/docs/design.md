@@ -881,12 +881,22 @@ caller polling a file.
 The `worker` task (`python3 -m vxpu.worker_server`, `service TensorWorker` in
 `proto/worker.proto`) provides session-scoped remote tensor storage and
 on-demand `torch.ops.aten.*` execution under `torch.no_grad()` for passthrough
-workloads (#1037). Each session owns a tensor table on its target device (CUDA
-or CPU) and reclaims device memory when handles are freed, when the session
-closes, or when an idle session expires. Because `TensorWorker` mediates every
-tensor handle and operator call, it also provides the virtual-memory boundary
-for multi-session GPU sharing, tiered swapping, and rematerialization (see
+workloads (#1037). Each session owns a tensor table on its target device (CUDA,
+XLA/TPU, or CPU) and reclaims device memory when handles are freed, when the
+session closes, or when an idle session expires. Because `TensorWorker` mediates
+every tensor handle and operator call, it also provides the virtual-memory
+boundary for multi-session accelerator sharing, tiered swapping, and
+rematerialization (see
 [concepts/hypervisor-for-gpus.md](concepts/hypervisor-for-gpus.md), #1055).
+
+**PyTorch/XLA backend for Cloud TPUs (#1142).** `worker_server.py` imports
+`torch_xla` lazily when a session requests an XLA or TPU device or when the
+worker selects a default device on a host without CUDA. CPU and CUDA hosts load
+no XLA packages. Requesting an XLA or TPU session without `torch_xla` fails
+with `FAILED_PRECONDITION`. `torch_xla` traces `RunOp` calls lazily into XLA
+HLO graphs without synchronizing after each operator. The worker calls
+`torch_xla.sync` before `GetTensor` copies tensor bytes to host memory, on
+`Sync` RPCs, and after `CloseSession` releases session tensors.
 
 vXPU converges `TensorWorker` and compiled `Executor` graphs into one remote GPU
 virtual machine where interpreted ops and compiled `.pt2` functions share live
@@ -899,33 +909,47 @@ agent from `--agent` or a Kubernetes worker pod named `vxpu-executor-worker`.
 The router asks `vxpu-agent` to start the `worker` process, opens the session
 on the published worker endpoint, and tracks which worker owns each active
 session. The router forwards `PutTensor`, `GetTensor`, `RunOp`, `FreeTensors`,
-and `CloseSession` directly over a pooled gRPC connection, using mTLS when
-configured. Each forwarded RPC makes one attempt and returns worker errors
+`Sync`, and `CloseSession` directly over a pooled gRPC connection, using mTLS
+when configured. Each forwarded RPC makes one attempt and returns worker errors
 without request-level retries. When `CloseSession` completes, when a worker
-restarts on a new endpoint, or when `PutTensor` or `FreeTensors` reports
-`NotFound`, the router drops the stale session mapping.
+restarts on a new endpoint, or when `PutTensor`, `FreeTensors`, or `Sync`
+reports `NotFound`, the router drops the stale session mapping.
 
 In CPU-only notebooks, `vxpu.remote.enable(...)` (`vxpu/python/vxpu/remote.py`,
 re-exported from `vxpu`) opens a `TensorWorker` session on `vxpu-router` (via
 an explicit address, `VXPU_SERVER`, `VXPU_ROUTER`, or `kubectl port-forward`)
 and activates PyTorch's `TorchDispatchMode`, a thin `TorchFunctionMode`, and a
 `RemoteTensor` subclass holding remote handles, shapes, strides, and dtypes.
-Factory ops targeting `"cuda"`, `.to("cuda")` transfers, and ATen compute ops
-stay on the remote worker until the caller materializes host bytes with
-`.cpu()`, `.numpy()`, `.tolist()`, or `.item()`. Because `TensorWorker` runs
+`RemoteSession.device` reflects the worker's resolved backend (`xla:0` for
+TPU/XLA workers and `cuda:0` otherwise). Factory ops targeting the session
+device, `.to(...)` transfers, and ATen compute ops stay on the remote worker
+until the caller materializes host bytes with `.cpu()`, `.numpy()`,
+`.tolist()`, or `.item()`. Callers can also trigger an explicit worker barrier
+with `session.sync()` or `vxpu.remote.sync()`. Because `TensorWorker` runs
 each `aten.*` operator under `torch.no_grad()`, PyTorch traces forward passes
 with client-side autograd and dispatches backward ops, gradient clipping, and
 optimizer updates back to the worker. Cross-device transfers preserve autograd
 edges, `scaled_dot_product_attention` decomposes through autograd when any
 input requires gradients, and `torch.amp.autocast("cuda", ...)` casts remote
 floating-point inputs above autograd so forward and backward dtypes stay
-aligned. A narrowly scoped, reversible `torch.cuda` shim supports device, `bfloat16`,
-and RNG queries on GPU-less hosts and restores every attribute on
-`vxpu.remote.disable()`. The RNG shim provides client-local compatibility so
-seeding and checkpoint helpers do not fail on GPU-less hosts; it does not seed
-random ops executed on the remote worker. Garbage-collected `RemoteTensor`
-handles piggyback onto `RunOp.free_handles` and flush in batches via
-`FreeTensors`.
+aligned. For CUDA sessions on GPU-less hosts, a narrowly scoped, reversible
+`torch.cuda` shim supports device, `bfloat16`, and RNG queries and restores
+every attribute on `vxpu.remote.disable()`. The RNG shim provides client-local
+compatibility so seeding and checkpoint helpers do not fail on GPU-less hosts;
+it does not seed random ops executed on the remote worker. XLA sessions omit
+the `torch.cuda` shim so libraries do not mistake a TPU worker for CUDA.
+Garbage-collected `RemoteTensor` handles piggyback onto `RunOp.free_handles`
+and flush in batches via `FreeTensors`.
+
+**TPU executor container image.** Cloud TPU workloads use a dedicated executor
+image (`vxpu/images/executor-tpu/Dockerfile`, built with
+`vxpu/cloudbuild-tpu.yaml`) separate from the CUDA executor image
+(`vxpu/images/executor/Dockerfile`). The TPU image packages `vxpu-agent`, the
+`vxpu` Python package, CPU-only PyTorch, `torch_xla[tpu]`, and `libtpu`, sets
+`PJRT_DEVICE=TPU` for supervised `worker` processes, and omits CUDA toolkits
+and NVIDIA library paths. Separating the images keeps CUDA and CPU builds free
+of XLA and `libtpu` dependencies while preserving the same `vxpu-agent` process
+contract.
 
 **Machine discovery and verification (#663).** The coordinator queries the
 agent (`DescribeMachine`) to learn the machine's hardware facts and the

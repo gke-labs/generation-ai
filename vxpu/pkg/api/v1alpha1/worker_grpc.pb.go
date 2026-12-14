@@ -39,6 +39,7 @@ const (
 	TensorWorker_GetTensor_FullMethodName     = "/vxpu.TensorWorker/GetTensor"
 	TensorWorker_RunOp_FullMethodName         = "/vxpu.TensorWorker/RunOp"
 	TensorWorker_FreeTensors_FullMethodName   = "/vxpu.TensorWorker/FreeTensors"
+	TensorWorker_Sync_FullMethodName          = "/vxpu.TensorWorker/Sync"
 )
 
 // TensorWorkerClient is the client API for TensorWorker service.
@@ -69,6 +70,11 @@ type TensorWorkerClient interface {
 	// device memory can be reclaimed. Unknown handles within an existing session
 	// are ignored.
 	FreeTensors(ctx context.Context, in *FreeTensorsRequest, opts ...grpc.CallOption) (*FreeTensorsResponse, error)
+	// Sync flushes queued asynchronous device work for a session and waits for
+	// completion. On XLA/TPU sessions this triggers a torch_xla step barrier; on
+	// CUDA sessions it synchronizes the session's GPU device; on CPU it is a
+	// no-op.
+	Sync(ctx context.Context, in *SyncRequest, opts ...grpc.CallOption) (*SyncResponse, error)
 }
 
 type tensorWorkerClient struct {
@@ -139,6 +145,16 @@ func (c *tensorWorkerClient) FreeTensors(ctx context.Context, in *FreeTensorsReq
 	return out, nil
 }
 
+func (c *tensorWorkerClient) Sync(ctx context.Context, in *SyncRequest, opts ...grpc.CallOption) (*SyncResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(SyncResponse)
+	err := c.cc.Invoke(ctx, TensorWorker_Sync_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // TensorWorkerServer is the server API for TensorWorker service.
 // All implementations must embed UnimplementedTensorWorkerServer
 // for forward compatibility.
@@ -167,6 +183,11 @@ type TensorWorkerServer interface {
 	// device memory can be reclaimed. Unknown handles within an existing session
 	// are ignored.
 	FreeTensors(context.Context, *FreeTensorsRequest) (*FreeTensorsResponse, error)
+	// Sync flushes queued asynchronous device work for a session and waits for
+	// completion. On XLA/TPU sessions this triggers a torch_xla step barrier; on
+	// CUDA sessions it synchronizes the session's GPU device; on CPU it is a
+	// no-op.
+	Sync(context.Context, *SyncRequest) (*SyncResponse, error)
 	mustEmbedUnimplementedTensorWorkerServer()
 }
 
@@ -194,6 +215,9 @@ func (UnimplementedTensorWorkerServer) RunOp(context.Context, *RunOpRequest) (*R
 }
 func (UnimplementedTensorWorkerServer) FreeTensors(context.Context, *FreeTensorsRequest) (*FreeTensorsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method FreeTensors not implemented")
+}
+func (UnimplementedTensorWorkerServer) Sync(context.Context, *SyncRequest) (*SyncResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method Sync not implemented")
 }
 func (UnimplementedTensorWorkerServer) mustEmbedUnimplementedTensorWorkerServer() {}
 func (UnimplementedTensorWorkerServer) testEmbeddedByValue()                      {}
@@ -324,6 +348,24 @@ func _TensorWorker_FreeTensors_Handler(srv interface{}, ctx context.Context, dec
 	return interceptor(ctx, in, info, handler)
 }
 
+func _TensorWorker_Sync_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SyncRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(TensorWorkerServer).Sync(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: TensorWorker_Sync_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(TensorWorkerServer).Sync(ctx, req.(*SyncRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // TensorWorker_ServiceDesc is the grpc.ServiceDesc for TensorWorker service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -354,6 +396,10 @@ var TensorWorker_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "FreeTensors",
 			Handler:    _TensorWorker_FreeTensors_Handler,
+		},
+		{
+			MethodName: "Sync",
+			Handler:    _TensorWorker_Sync_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

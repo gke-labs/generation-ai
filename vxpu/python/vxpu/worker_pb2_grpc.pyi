@@ -41,6 +41,9 @@ class TensorWorkerStub:
     FreeTensors: _UnaryCall[
         worker_pb2.FreeTensorsRequest, worker_pb2.FreeTensorsResponse
     ]
+    Sync: _UnaryCall[
+        worker_pb2.SyncRequest, worker_pb2.SyncResponse
+    ]
 
 class TensorWorkerServicer:
     def CreateSession(
@@ -73,6 +76,11 @@ class TensorWorkerServicer:
         request: worker_pb2.FreeTensorsRequest,
         context: grpc.ServicerContext,
     ) -> worker_pb2.FreeTensorsResponse: ...
+    def Sync(
+        self,
+        request: worker_pb2.SyncRequest,
+        context: grpc.ServicerContext,
+    ) -> worker_pb2.SyncResponse: ...
 
 def add_TensorWorkerServicer_to_server(
     servicer: TensorWorkerServicer,
