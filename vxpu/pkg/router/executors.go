@@ -82,10 +82,59 @@ func (s *Server) UseAgentOverlay(agentImage string, mode AgentMountMode) {
 	s.mu.Unlock()
 }
 
-// runtimeImage returns the stable runtime image (or combined executor image in
-// single-image mode) used as the pod base image and compiled artifact cache key.
+// UseFallbackRuntimeImage configures the previous vxpu-runtime image whose
+// compiled artifacts already exist in modelstore. When a named model lacks a
+// compiled artifact for the target runtime image, the router keeps serving it
+// on the fallback runtime while compiling the target artifact in the background.
+func (s *Server) UseFallbackRuntimeImage(image string) {
+	s.mu.Lock()
+	s.fallbackImageName = strings.TrimSpace(image)
+	s.mu.Unlock()
+}
+
+// SetRuntimeImage updates the target and fallback vxpu-runtime images and
+// enqueues active reconciler instances so actively loaded models compile for
+// the new target runtime in the background and cut over once ready.
+func (s *Server) SetRuntimeImage(target, fallback string) {
+	s.mu.Lock()
+	s.imageName = strings.TrimSpace(target)
+	s.fallbackImageName = strings.TrimSpace(fallback)
+	s.mu.Unlock()
+	if s.reconciler != nil {
+		s.reconciler.EnqueueAll()
+	}
+}
+
+// runtimeImage returns the target stable runtime image (or combined executor
+// image in single-image mode) used as the pod base image and compiled artifact
+// cache key.
 func (s *Server) runtimeImage() string {
-	return s.imageName
+	s.mu.RLock()
+	img := s.imageName
+	s.mu.RUnlock()
+	return img
+}
+
+// fallbackRuntimeImage returns the previous vxpu-runtime image configured for
+// zero-downtime upgrades, or empty when unset or identical to runtimeImage.
+func (s *Server) fallbackRuntimeImage() string {
+	s.mu.RLock()
+	target := s.imageName
+	fallback := s.fallbackImageName
+	s.mu.RUnlock()
+	if fallback == "" || fallback == target {
+		return ""
+	}
+	return fallback
+}
+
+// instanceRuntimeImage returns the runtime image configured for desired,
+// defaulting to the server's current target runtime image.
+func (s *Server) instanceRuntimeImage(desired *InstanceDesired) string {
+	if desired != nil && desired.RuntimeImage != "" {
+		return desired.RuntimeImage
+	}
+	return s.runtimeImage()
 }
 
 func (s *Server) agentOverlayConfig() (string, AgentMountMode) {
@@ -103,11 +152,18 @@ func (s *Server) agentOverlayConfig() (string, AgentMountMode) {
 // package compile job deduplication. When no agent overlay is configured, it
 // equals the runtime image.
 func (s *Server) podImageIdentity() string {
+	return s.podImageIdentityFor(s.runtimeImage())
+}
+
+func (s *Server) podImageIdentityFor(runtimeImg string) string {
+	if runtimeImg == "" {
+		runtimeImg = s.runtimeImage()
+	}
 	agentImg, mode := s.agentOverlayConfig()
 	if agentImg == "" {
-		return s.runtimeImage()
+		return runtimeImg
 	}
-	return s.runtimeImage() + "+" + agentImg + "@" + string(mode)
+	return runtimeImg + "+" + agentImg + "@" + string(mode)
 }
 
 // annotateAgentOverlay adds agent overlay annotations to a pod or job metadata

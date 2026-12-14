@@ -62,6 +62,10 @@ type Server struct {
 	clientset kubernetes.Interface
 	namespace string
 	imageName string
+	// fallbackImageName is an optional previous vxpu-runtime image whose
+	// compiled artifacts already exist in modelstore and keep serving while
+	// artifacts compile for imageName in the background.
+	fallbackImageName string
 	// agentImage is the optional lightweight vxpu-agent overlay image mounted
 	// into executor and compile pods alongside imageName (the runtime image).
 	agentImage string
@@ -691,14 +695,14 @@ func placementMatches(pod *corev1.Pod, p Placement, image, storeURL string, agen
 	return true
 }
 
-func (s *Server) executorAnnotations(p Placement, storeURL string, agentMTLS bool) map[string]string {
-	m := placementAnnotations(p, s.runtimeImage(), storeURL, agentMTLS)
+func (s *Server) executorAnnotations(p Placement, runtimeImg, storeURL string, agentMTLS bool) map[string]string {
+	m := placementAnnotations(p, runtimeImg, storeURL, agentMTLS)
 	s.annotateAgentOverlay(m)
 	return m
 }
 
-func (s *Server) executorPodMatches(pod *corev1.Pod, p Placement, storeURL string, agentMTLS bool) bool {
-	if !placementMatches(pod, p, s.runtimeImage(), storeURL, agentMTLS) {
+func (s *Server) executorPodMatches(pod *corev1.Pod, p Placement, runtimeImg, storeURL string, agentMTLS bool) bool {
+	if !placementMatches(pod, p, runtimeImg, storeURL, agentMTLS) {
 		return false
 	}
 	if _, ok := pod.Annotations[annotationWeightBytes]; !ok {
@@ -736,12 +740,18 @@ func (s *Server) waitDeleted(ctx context.Context, podName string) error {
 	return fmt.Errorf("pod %s still exists after deletion", podName)
 }
 
-// getOrStartPod returns the IP of the executor serving modelID. With a
-// placement (LoadModel) it creates the pod if absent and recreates it
-// if the existing pod was sized for a different placement or image; without one
-// (NewSession/Chat) it only finds an existing pod and otherwise returns
-// errNoExecutor.
+// getOrStartPod returns the IP of the executor serving modelID using the
+// server's target runtime image. With a placement (LoadModel) it creates the
+// pod if absent and recreates it if the existing pod was sized for a different
+// placement or image; without one (NewSession/Chat) it only finds an existing
+// pod and otherwise returns errNoExecutor.
 func (s *Server) getOrStartPod(ctx context.Context, modelID string, want *Placement) (string, error) {
+	return s.getOrStartPodWithRuntime(ctx, modelID, want, s.runtimeImage())
+}
+
+// getOrStartPodWithRuntime behaves like getOrStartPod using runtimeImg as the
+// expected pod container image and annotation.
+func (s *Server) getOrStartPodWithRuntime(ctx context.Context, modelID string, want *Placement, runtimeImg string) (string, error) {
 	log := klog.FromContext(ctx)
 	if modelID == "" {
 		return "", fmt.Errorf("modelID cannot be empty")
@@ -757,7 +767,10 @@ func (s *Server) getOrStartPod(ctx context.Context, modelID string, want *Placem
 	if s.clientset == nil {
 		return "", fmt.Errorf("no Kubernetes clientset or local agent configured on router")
 	}
-	if s.runtimeImage() == "" {
+	if runtimeImg == "" {
+		runtimeImg = s.runtimeImage()
+	}
+	if runtimeImg == "" {
 		return "", fmt.Errorf("no executor image configured on router")
 	}
 
@@ -783,7 +796,7 @@ func (s *Server) getOrStartPod(ctx context.Context, modelID string, want *Placem
 		log.Info("Found existing pod", "pod", podName, "phase", pod.Status.Phase)
 		recreate := ""
 		switch {
-		case !s.executorPodMatches(pod, *want, storeURL, agentMTLS):
+		case !s.executorPodMatches(pod, *want, runtimeImg, storeURL, agentMTLS):
 			recreate = "existing pod was sized for a different placement, image, agent overlay, store, or mTLS mode"
 		case pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodUnknown:
 			recreate = "existing pod is in bad state"
@@ -811,7 +824,7 @@ func (s *Server) getOrStartPod(ctx context.Context, modelID string, want *Placem
 	if errors.IsNotFound(err) {
 		placement := *want
 		agentImg, _ := s.agentOverlayConfig()
-		log.Info("Creating a new executor pod", "pod", podName, "image", s.runtimeImage(), "agentImage", agentImg,
+		log.Info("Creating a new executor pod", "pod", podName, "image", runtimeImg, "agentImage", agentImg,
 			"accelerator", placement.Accelerator, "weightBytes", placement.WeightBytes,
 			"cpu", placement.CPU.String(), "memory", placement.Memory.String(),
 			"reason", placement.Reason)
@@ -950,7 +963,7 @@ func (s *Server) getOrStartPod(ctx context.Context, modelID string, want *Placem
 					"app":      "vxpu-executor",
 					"model-id": modelID,
 				},
-				Annotations: s.executorAnnotations(placement, storeURL, agentMTLS),
+				Annotations: s.executorAnnotations(placement, runtimeImg, storeURL, agentMTLS),
 			},
 			Spec: corev1.PodSpec{
 				ServiceAccountName:           agentServiceAccountName,
@@ -961,7 +974,7 @@ func (s *Server) getOrStartPod(ctx context.Context, modelID string, want *Placem
 				Containers: []corev1.Container{
 					{
 						Name:  "executor",
-						Image: s.runtimeImage(),
+						Image: runtimeImg,
 						Args:  agentArgs,
 						Ports: []corev1.ContainerPort{
 							{
@@ -1433,6 +1446,31 @@ func (s *Server) NewSession(ctx context.Context, req *pb.NewSessionRequest) (*pb
 
 	client := pb.NewExecutorClient(conn)
 	sessResp, err := client.NewSession(ctx, &pb.NewSessionRequest{})
+	if err != nil && s.reconciler != nil && !s.isExternal(endpoint) {
+		st := s.reconciler.Status(modelKey)
+		moved := false
+		if st.Upgrading {
+			waited, waitErr := s.reconciler.Wait(ctx, modelKey, st.ObservedGeneration)
+			if err := statusToError(waited, waitErr, allowFallback); err != nil {
+				return nil, err
+			}
+			moved = true
+		} else if cur := s.reconciler.Endpoint(modelKey); cur != "" && cur != endpoint {
+			moved = true
+		}
+		if moved {
+			endpoint, err = s.executorEndpoint(ctx, modelKey)
+			if err != nil {
+				return nil, err
+			}
+			conn, err = s.executorConn(endpoint)
+			if err != nil {
+				return nil, err
+			}
+			client = pb.NewExecutorClient(conn)
+			sessResp, err = client.NewSession(ctx, &pb.NewSessionRequest{})
+		}
+	}
 	if err != nil {
 		loadResp, loadErr := client.GetLoad(ctx, &pb.GetLoadRequest{})
 		if loadErr != nil {
@@ -1449,19 +1487,6 @@ func (s *Server) NewSession(ctx context.Context, req *pb.NewSessionRequest) (*pb
 			s.reconciler.Enqueue(modelKey)
 			return nil, status.Errorf(codes.FailedPrecondition, "model is being reloaded (the executor no longer holds it)")
 		case pb.LoadState_LOAD_STATE_LOADING:
-			if s.reconciler != nil && !s.isExternal(endpoint) {
-				if st := s.reconciler.Status(modelKey); st.Upgrading {
-					waited, waitErr := s.reconciler.Wait(ctx, modelKey, st.ObservedGeneration)
-					if err := statusToError(waited, waitErr, allowFallback); err != nil {
-						return nil, err
-					}
-					sessResp, err = client.NewSession(ctx, &pb.NewSessionRequest{})
-					if err != nil {
-						return nil, err
-					}
-					break
-				}
-			}
 			if req.Model != "" {
 				return nil, status.Errorf(codes.FailedPrecondition, "%s is still loading", req.Model)
 			}

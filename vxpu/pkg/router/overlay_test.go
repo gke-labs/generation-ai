@@ -55,17 +55,17 @@ func TestExecutorPodMatchesAgentOverlay(t *testing.T) {
 	p := PlanPlacement("nvidia-l4", 16_000_000_000)
 	s := &Server{imageName: "gcr.io/test/vxpu-runtime:v1"}
 	s.UseAgentOverlay("gcr.io/test/vxpu-agent:v1", AgentMountImage)
-	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: s.executorAnnotations(p, "", false)}}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: s.executorAnnotations(p, s.runtimeImage(), "", false)}}
 
-	if !s.executorPodMatches(pod, p, "", false) {
+	if !s.executorPodMatches(pod, p, s.runtimeImage(), "", false) {
 		t.Error("unchanged overlay should match")
 	}
 	s.UseAgentOverlay("gcr.io/test/vxpu-agent:v2", AgentMountImage)
-	if s.executorPodMatches(pod, p, "", false) {
+	if s.executorPodMatches(pod, p, s.runtimeImage(), "", false) {
 		t.Error("updated agent image should not match")
 	}
 	s.UseAgentOverlay("gcr.io/test/vxpu-agent:v1", AgentMountInit)
-	if s.executorPodMatches(pod, p, "", false) {
+	if s.executorPodMatches(pod, p, s.runtimeImage(), "", false) {
 		t.Error("changed mount mode should not match")
 	}
 }

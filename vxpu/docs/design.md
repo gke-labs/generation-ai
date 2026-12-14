@@ -818,6 +818,37 @@ invalidates compiled `.pt2` artifacts in modelstore. The router still records
 executor pods so an agent-only upgrade replaces running executor pods while
 reusing existing compiled artifacts.
 
+**Zero-downtime runtime upgrades (#1166).** Updating `vxpu-runtime` (for
+example, a PyTorch or `transformers` upgrade) changes `artifactTag` and
+requires new compiled artifacts before models can serve on the new runtime.
+To roll out a new runtime without interrupting live traffic, the operator sets
+`--runtime-image` (`VXPU_RUNTIME_IMAGE`) to the target runtime image and sets
+`--fallback-runtime-image` (`VXPU_FALLBACK_RUNTIME_IMAGE`) to the previous
+runtime image:
+
+1. **Actively loaded models keep serving on the previous runtime.** Each
+   instance records the `vxpu-runtime` image backing its executor pod and
+   package compile Jobs. Already-loaded models continue serving on their
+   active runtime image. After a router restart, if a requested model lacks a
+   target artifact but has a compiled fallback artifact in modelstore, the
+   router adopts the running fallback pod without recreating it.
+2. **The reconciler compiles target artifacts in the background.** When an
+   active instance runs an older runtime image than `--runtime-image`, the
+   reconciler creates or observes the Kubernetes compile Job for the target
+   runtime artifact. If that compile Job fails, the reconciler records the
+   error separately and keeps the model serving on its current runtime.
+3. **Each model cuts over once its target artifact is ready.** When the target
+   artifact appears in modelstore, the reconciler fetches it while the previous
+   runtime continues serving. The reconciler waits for in-flight inference
+   turns to finish, holds new session requests across the swap, and replaces
+   that model's executor pod with the target runtime image. After the new
+   executor passes verification, traffic resumes on the target runtime. Models
+   cut over independently as each target artifact finishes compiling.
+4. **Idle models rely on lazy auto-compile.** The router never scans
+   modelstore to recompile unloaded models during a rollout. An idle model
+   compiles only when a client first loads it. Once active models finish
+   cutting over, the operator clears `--fallback-runtime-image`.
+
 When a client asks by name for a model whose weights exist in modelstore
 without a compiled artifact for the current runtime image, the router
 reads the deterministic compile Job from Kubernetes on each request. If
