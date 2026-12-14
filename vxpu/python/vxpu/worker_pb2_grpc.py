@@ -101,6 +101,11 @@ class TensorWorkerStub:
                 request_serializer=worker__pb2.FreeFunctionsRequest.SerializeToString,
                 response_deserializer=worker__pb2.FreeFunctionsResponse.FromString,
                 _registered_method=True)
+        self.LoadModelWeights = channel.unary_unary(
+                '/vxpu.TensorWorker/LoadModelWeights',
+                request_serializer=worker__pb2.LoadModelWeightsRequest.SerializeToString,
+                response_deserializer=worker__pb2.LoadModelWeightsResponse.FromString,
+                _registered_method=True)
 
 
 class TensorWorkerServicer:
@@ -193,6 +198,15 @@ class TensorWorkerServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def LoadModelWeights(self, request, context):
+        """LoadModelWeights loads checkpoint weights from a modelstore repository or
+        artifact into read-only session tensor handles on the worker device without
+        transferring weight bytes over the client RPC.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_TensorWorkerServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -245,6 +259,11 @@ def add_TensorWorkerServicer_to_server(servicer, server):
                     servicer.FreeFunctions,
                     request_deserializer=worker__pb2.FreeFunctionsRequest.FromString,
                     response_serializer=worker__pb2.FreeFunctionsResponse.SerializeToString,
+            ),
+            'LoadModelWeights': grpc.unary_unary_rpc_method_handler(
+                    servicer.LoadModelWeights,
+                    request_deserializer=worker__pb2.LoadModelWeightsRequest.FromString,
+                    response_serializer=worker__pb2.LoadModelWeightsResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -520,6 +539,33 @@ class TensorWorker:
             '/vxpu.TensorWorker/FreeFunctions',
             worker__pb2.FreeFunctionsRequest.SerializeToString,
             worker__pb2.FreeFunctionsResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def LoadModelWeights(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/vxpu.TensorWorker/LoadModelWeights',
+            worker__pb2.LoadModelWeightsRequest.SerializeToString,
+            worker__pb2.LoadModelWeightsResponse.FromString,
             options,
             channel_credentials,
             insecure,

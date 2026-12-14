@@ -21,16 +21,18 @@ from typing import ClassVar as _ClassVar, Optional as _Optional, Union as _Union
 DESCRIPTOR: _descriptor.FileDescriptor
 
 class TensorMeta(_message.Message):
-    __slots__ = ("handle", "shape", "dtype", "stride")
+    __slots__ = ("handle", "shape", "dtype", "stride", "read_only")
     HANDLE_FIELD_NUMBER: _ClassVar[int]
     SHAPE_FIELD_NUMBER: _ClassVar[int]
     DTYPE_FIELD_NUMBER: _ClassVar[int]
     STRIDE_FIELD_NUMBER: _ClassVar[int]
+    READ_ONLY_FIELD_NUMBER: _ClassVar[int]
     handle: int
     shape: _containers.RepeatedScalarFieldContainer[int]
     dtype: str
     stride: _containers.RepeatedScalarFieldContainer[int]
-    def __init__(self, handle: _Optional[int] = ..., shape: _Optional[_Iterable[int]] = ..., dtype: _Optional[str] = ..., stride: _Optional[_Iterable[int]] = ...) -> None: ...
+    read_only: bool
+    def __init__(self, handle: _Optional[int] = ..., shape: _Optional[_Iterable[int]] = ..., dtype: _Optional[str] = ..., stride: _Optional[_Iterable[int]] = ..., read_only: _Optional[bool] = ...) -> None: ...
 
 class CreateSessionRequest(_message.Message):
     __slots__ = ("device",)
@@ -277,3 +279,39 @@ class FreeFunctionsResponse(_message.Message):
     FREED_COUNT_FIELD_NUMBER: _ClassVar[int]
     freed_count: int
     def __init__(self, freed_count: _Optional[int] = ...) -> None: ...
+
+class WeightShard(_message.Message):
+    __slots__ = ("sha256", "filename")
+    SHA256_FIELD_NUMBER: _ClassVar[int]
+    FILENAME_FIELD_NUMBER: _ClassVar[int]
+    sha256: str
+    filename: str
+    def __init__(self, sha256: _Optional[str] = ..., filename: _Optional[str] = ...) -> None: ...
+
+class LoadedWeight(_message.Message):
+    __slots__ = ("name", "tensor")
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    TENSOR_FIELD_NUMBER: _ClassVar[int]
+    name: str
+    tensor: TensorMeta
+    def __init__(self, name: _Optional[str] = ..., tensor: _Optional[_Union[TensorMeta, _Mapping]] = ...) -> None: ...
+
+class LoadModelWeightsRequest(_message.Message):
+    __slots__ = ("session_id", "artifact", "revision", "names", "shards")
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    ARTIFACT_FIELD_NUMBER: _ClassVar[int]
+    REVISION_FIELD_NUMBER: _ClassVar[int]
+    NAMES_FIELD_NUMBER: _ClassVar[int]
+    SHARDS_FIELD_NUMBER: _ClassVar[int]
+    session_id: str
+    artifact: str
+    revision: str
+    names: _containers.RepeatedScalarFieldContainer[str]
+    shards: _containers.RepeatedCompositeFieldContainer[WeightShard]
+    def __init__(self, session_id: _Optional[str] = ..., artifact: _Optional[str] = ..., revision: _Optional[str] = ..., names: _Optional[_Iterable[str]] = ..., shards: _Optional[_Iterable[_Union[WeightShard, _Mapping]]] = ...) -> None: ...
+
+class LoadModelWeightsResponse(_message.Message):
+    __slots__ = ("weights",)
+    WEIGHTS_FIELD_NUMBER: _ClassVar[int]
+    weights: _containers.RepeatedCompositeFieldContainer[LoadedWeight]
+    def __init__(self, weights: _Optional[_Iterable[_Union[LoadedWeight, _Mapping]]] = ...) -> None: ...
