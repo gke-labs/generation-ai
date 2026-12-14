@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"net"
 	"strconv"
+	"strings"
 	"time"
 
 	"google.golang.org/grpc"
@@ -27,12 +28,149 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
 
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/machines"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/planner"
 )
+
+// AgentMountMode selects how the vxpu-agent overlay image is attached to
+// executor and compile pods when a separate agent image is configured.
+type AgentMountMode string
+
+const (
+	// AgentMountImage mounts the vxpu-agent image directly via a Kubernetes
+	// OCI Image Volume Mount (KEP-4639).
+	AgentMountImage AgentMountMode = "image"
+	// AgentMountInit copies the vxpu-agent overlay into an emptyDir volume
+	// via an initContainer for clusters without OCI image volume support.
+	AgentMountInit AgentMountMode = "init"
+
+	agentOverlayVolumeName    = "vxpu-agent"
+	agentOverlayMountPath     = "/opt/vxpu-agent"
+	agentOverlayBinaryPath    = agentOverlayMountPath + "/bin/vxpu-agent"
+	agentOverlayPythonPath    = agentOverlayMountPath + "/python"
+	agentOverlayExtensionsDir = "/tmp/vxpu/.torch_extensions"
+	agentOverlayInitName      = "vxpu-agent-init"
+)
+
+// ParseAgentMountMode parses an agent mount mode string. An empty value
+// defaults to AgentMountImage.
+func ParseAgentMountMode(raw string) (AgentMountMode, error) {
+	switch AgentMountMode(strings.TrimSpace(raw)) {
+	case "", AgentMountImage:
+		return AgentMountImage, nil
+	case AgentMountInit:
+		return AgentMountInit, nil
+	default:
+		return "", fmt.Errorf("invalid agent mount mode %q: must be %q or %q", raw, AgentMountImage, AgentMountInit)
+	}
+}
+
+// UseAgentOverlay configures an optional lightweight vxpu-agent overlay image
+// mounted into executor and compile pods alongside the stable runtime image.
+// Compiled artifacts remain keyed solely by the runtime image identity.
+func (s *Server) UseAgentOverlay(agentImage string, mode AgentMountMode) {
+	s.mu.Lock()
+	s.agentImage = strings.TrimSpace(agentImage)
+	if mode == "" {
+		mode = AgentMountImage
+	}
+	s.agentMountMode = mode
+	s.mu.Unlock()
+}
+
+// runtimeImage returns the stable runtime image (or combined executor image in
+// single-image mode) used as the pod base image and compiled artifact cache key.
+func (s *Server) runtimeImage() string {
+	return s.imageName
+}
+
+func (s *Server) agentOverlayConfig() (string, AgentMountMode) {
+	s.mu.RLock()
+	img := s.agentImage
+	mode := s.agentMountMode
+	s.mu.RUnlock()
+	if mode == "" {
+		mode = AgentMountImage
+	}
+	return img, mode
+}
+
+// podImageIdentity identifies the full container image configuration for
+// package compile job deduplication. When no agent overlay is configured, it
+// equals the runtime image.
+func (s *Server) podImageIdentity() string {
+	agentImg, mode := s.agentOverlayConfig()
+	if agentImg == "" {
+		return s.runtimeImage()
+	}
+	return s.runtimeImage() + "+" + agentImg + "@" + string(mode)
+}
+
+// annotateAgentOverlay adds agent overlay annotations to a pod or job metadata
+// map when a separate agent overlay image is configured.
+func (s *Server) annotateAgentOverlay(annotations map[string]string) {
+	agentImg, mode := s.agentOverlayConfig()
+	if agentImg == "" {
+		return
+	}
+	annotations[annotationAgentImage] = agentImg
+	annotations[annotationAgentMountMode] = string(mode)
+}
+
+// applyAgentOverlay attaches the vxpu-agent overlay volume, environment
+// variables, and optional initContainer to a pod spec when a separate agent
+// image is configured. When useAgentBinary is true, it sets the container's
+// command to the overlaid vxpu-agent binary path.
+func (s *Server) applyAgentOverlay(spec *corev1.PodSpec, container *corev1.Container, useAgentBinary bool) {
+	agentImg, mode := s.agentOverlayConfig()
+	if agentImg == "" {
+		return
+	}
+	if mode == AgentMountInit {
+		spec.Volumes = append(spec.Volumes, corev1.Volume{
+			Name: agentOverlayVolumeName,
+			VolumeSource: corev1.VolumeSource{
+				EmptyDir: &corev1.EmptyDirVolumeSource{},
+			},
+		})
+		spec.InitContainers = append(spec.InitContainers, corev1.Container{
+			Name:    agentOverlayInitName,
+			Image:   agentImg,
+			Command: []string{"/bin/vxpu-agent"},
+			Args:    []string{"--copy-overlay=" + agentOverlayMountPath},
+			VolumeMounts: []corev1.VolumeMount{{
+				Name:      agentOverlayVolumeName,
+				MountPath: agentOverlayMountPath,
+			}},
+		})
+	} else {
+		spec.Volumes = append(spec.Volumes, corev1.Volume{
+			Name: agentOverlayVolumeName,
+			VolumeSource: corev1.VolumeSource{
+				Image: &corev1.ImageVolumeSource{
+					Reference: agentImg,
+				},
+			},
+		})
+	}
+
+	container.VolumeMounts = append(container.VolumeMounts, corev1.VolumeMount{
+		Name:      agentOverlayVolumeName,
+		MountPath: agentOverlayMountPath,
+		ReadOnly:  true,
+	})
+	container.Env = append(container.Env,
+		corev1.EnvVar{Name: "PYTHONPATH", Value: agentOverlayPythonPath},
+		corev1.EnvVar{Name: "TORCH_EXTENSIONS_DIR", Value: agentOverlayExtensionsDir},
+	)
+	if useAgentBinary {
+		container.Command = []string{agentOverlayBinaryPath}
+	}
+}
 
 // executorInfo is what the coordinator knows about one executor (#394):
 // what it runs on, as it described itself, and the catalog machine that

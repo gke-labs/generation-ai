@@ -68,9 +68,11 @@ const defaultCompileFailureTTL = time.Minute
 
 var tagUnsafe = regexp.MustCompile(`[^A-Za-z0-9._-]`)
 
-// artifactTag is the catalog entry for a model commit compiled by an
-// executor image: the commit's first 12 characters and imageKey, as a
-// valid registry tag.
+// artifactTag is the catalog entry for a model commit compiled by a runtime
+// image: the commit's first 12 characters and imageKey, as a valid registry
+// tag. When vxpu-runtime and vxpu-agent are split, image is the stable
+// vxpu-runtime reference so vxpu-agent updates never invalidate compiled
+// artifacts.
 func artifactTag(commit, image string) string {
 	short := commit
 	if len(short) > 12 {
@@ -83,12 +85,12 @@ func artifactTag(commit, image string) string {
 	return tag
 }
 
-// imageKey names the executor image in the catalog: the first 12 hex
-// digits of its digest when the reference has one, else its repository's
-// last path element and tag ("vxpu-executor-v34"). Only a digest names
-// fixed contents: a tag such as :latest that is rebuilt keeps its key, so
-// artifacts compiled by the previous build are reused (the router warns
-// at startup when the image is not pinned by digest).
+// imageKey names the runtime image in the catalog: the first 12 hex digits of
+// its digest when the reference has one, else its repository's last path
+// element and tag ("vxpu-runtime-v34"). Only a digest names fixed contents: a
+// tag such as :latest that is rebuilt keeps its key, so artifacts compiled by
+// the previous build are reused (the router warns at startup when the runtime
+// image is not pinned by digest).
 func imageKey(image string) string {
 	if i := strings.LastIndex(image, "@sha256:"); i >= 0 {
 		digest := image[i+len("@sha256:"):]
@@ -393,11 +395,11 @@ func (s *Server) ListModels(ctx context.Context, _ *pb.ListModelsRequest) (*pb.L
 }
 
 func (s *Server) checkCompiledArtifact(ctx context.Context, repo, commit string, artifactTags map[string]map[string]bool) (bool, string, error) {
-	if commit == "" || s.imageName == "" {
+	if commit == "" || s.runtimeImage() == "" {
 		return false, "", nil
 	}
 	artRepo := weightstore.ArtifactRepository(repo)
-	tag := artifactTag(commit, s.imageName)
+	tag := artifactTag(commit, s.runtimeImage())
 	if tags, ok := artifactTags[artRepo]; ok {
 		if tags[tag] {
 			return true, artRepo + ":" + tag, nil
@@ -457,7 +459,7 @@ func (s *Server) checkCanCompile() error {
 	if s.clientset == nil {
 		return status.Error(codes.FailedPrecondition, "compiling models requires a Kubernetes cluster; router is running in local agent mode")
 	}
-	if s.imageName == "" {
+	if s.runtimeImage() == "" {
 		return status.Error(codes.FailedPrecondition, "compiling models requires an executor image (--image or VXPU_EXECUTOR_IMAGE)")
 	}
 	return nil
@@ -484,19 +486,21 @@ func (s *Server) compileJob(model, revision, commit, repo, tag string) *batchv1.
 	}
 	name := compileJobName(repo, tag)
 	backoff, deadline, ttl := int32(1), int64(3600), int32(86400)
-	return &batchv1.Job{
+	annotations := map[string]string{
+		annotationModel:    model,
+		annotationRevision: revision,
+		annotationCommit:   commit,
+		annotationArtifact: repo + ":" + tag,
+		annotationImage:    s.runtimeImage(),
+		annotationJobKind:  jobKindImport,
+	}
+	s.annotateAgentOverlay(annotations)
+	job := &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      name,
-			Namespace: s.namespace,
-			Labels:    map[string]string{"app": "vxpu-compile"},
-			Annotations: map[string]string{
-				annotationModel:    model,
-				annotationRevision: revision,
-				annotationCommit:   commit,
-				annotationArtifact: repo + ":" + tag,
-				annotationImage:    s.imageName,
-				annotationJobKind:  jobKindImport,
-			},
+			Name:        name,
+			Namespace:   s.namespace,
+			Labels:      map[string]string{"app": "vxpu-compile"},
+			Annotations: annotations,
 		},
 		Spec: batchv1.JobSpec{
 			BackoffLimit:            &backoff,
@@ -508,7 +512,7 @@ func (s *Server) compileJob(model, revision, commit, repo, tag string) *batchv1.
 					RestartPolicy: corev1.RestartPolicyNever,
 					Containers: []corev1.Container{{
 						Name:    "compile",
-						Image:   s.imageName,
+						Image:   s.runtimeImage(),
 						Command: []string{"python", "-m", "vxpu.compile"},
 						Args: []string{model, "--modelstore", s.weightStore.URL(), "--tag", tag, "--revision", commit,
 							"--max-cache-len", fmt.Sprint(compileMaxCacheLen)},
@@ -518,6 +522,8 @@ func (s *Server) compileJob(model, revision, commit, repo, tag string) *batchv1.
 			},
 		},
 	}
+	s.applyAgentOverlay(&job.Spec.Template.Spec, &job.Spec.Template.Spec.Containers[0], false)
+	return job
 }
 
 // jobFailedCondition returns the JobFailed condition when the Job has failed.
@@ -555,12 +561,12 @@ func (s *Server) replaceCompileJob(ctx context.Context, model, revision, commit,
 	if _, err := jobs.Create(ctx, s.compileJob(model, revision, commit, repo, tag), metav1.CreateOptions{}); err != nil && !errors.IsAlreadyExists(err) {
 		return status.Errorf(codes.Internal, "creating compile job %s: %v", name, err)
 	}
-	return compilingStatus(model, revision, s.imageName)
+	return compilingStatus(model, revision, s.runtimeImage())
 }
 
 // ensureAutoCompile observes or creates the deterministic Kubernetes compile
 // Job for a model whose weights exist in modelstore without an artifact for
-// the current executor image. It reads Kubernetes state fresh on each call
+// the current runtime image. It reads Kubernetes state fresh on each call
 // without spawning background goroutines or sleeping.
 func (s *Server) ensureAutoCompile(ctx context.Context, model, revision, commit, repo, tag string) error {
 	if err := s.checkCanCompile(); err != nil {
@@ -574,12 +580,12 @@ func (s *Server) ensureAutoCompile(ctx context.Context, model, revision, commit,
 	if errors.IsNotFound(err) {
 		_, createErr := jobs.Create(ctx, s.compileJob(model, revision, commit, repo, tag), metav1.CreateOptions{})
 		if createErr == nil {
-			log.Info("Auto-triggered compile job for model without artifact for current executor image",
-				"model", model, "revision", revision, "commit", commit, "job", name, "artifact", repo+":"+tag, "image", s.imageName)
-			return compilingStatus(model, revision, s.imageName)
+			log.Info("Auto-triggered compile job for model without artifact for current runtime image",
+				"model", model, "revision", revision, "commit", commit, "job", name, "artifact", repo+":"+tag, "image", s.runtimeImage())
+			return compilingStatus(model, revision, s.runtimeImage())
 		}
 		if errors.IsAlreadyExists(createErr) {
-			return compilingStatus(model, revision, s.imageName)
+			return compilingStatus(model, revision, s.runtimeImage())
 		}
 		return status.Errorf(codes.Internal, "creating compile job %s: %v", name, createErr)
 	}
@@ -587,13 +593,13 @@ func (s *Server) ensureAutoCompile(ctx context.Context, model, revision, commit,
 		return status.Errorf(codes.Internal, "reading compile job %s: %v", name, err)
 	}
 	if current.DeletionTimestamp != nil {
-		return compilingStatus(model, revision, s.imageName)
+		return compilingStatus(model, revision, s.runtimeImage())
 	}
 	if !jobFinished(current) {
 		if why, stuck := s.compileUnschedulableFor(ctx, name); stuck {
 			return status.Errorf(codes.ResourceExhausted, "compiling %s: job %s's pod cannot be scheduled: %s", model, name, why)
 		}
-		return compilingStatus(model, revision, s.imageName)
+		return compilingStatus(model, revision, s.runtimeImage())
 	}
 	if cond, failed := jobFailedCondition(current); failed {
 		failedAt := jobFailedAt(current, cond)
@@ -743,7 +749,7 @@ func (s *Server) loadByName(ctx context.Context, model, revision string, allowFa
 		return "", status.Errorf(codes.Unavailable, "resolving %s@%s: %v", model, revision, err)
 	}
 	repo := weightstore.ArtifactRepository(model)
-	tag := artifactTag(commit, s.imageName)
+	tag := artifactTag(commit, s.runtimeImage())
 
 	gf, err := s.getGolden(ctx, model)
 	if err != nil {

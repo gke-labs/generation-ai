@@ -59,11 +59,16 @@ type Server struct {
 	pb.UnimplementedEngineServer
 	pb.UnimplementedExecutorServer
 	pb.UnimplementedTensorWorkerServer
-	clientset   kubernetes.Interface
-	namespace   string
-	imageName   string
-	accelerator string
-	blobServer  *blobserver.Server
+	clientset kubernetes.Interface
+	namespace string
+	imageName string
+	// agentImage is the optional lightweight vxpu-agent overlay image mounted
+	// into executor and compile pods alongside imageName (the runtime image).
+	agentImage string
+	// agentMountMode selects how agentImage is attached to pods (image volume or initContainer).
+	agentMountMode AgentMountMode
+	accelerator    string
+	blobServer     *blobserver.Server
 	// weightStore, when set, holds the weights (modelstore in a
 	// bucket) and executors read it directly; otherwise the router
 	// caches weights itself and serves them through blobServer.
@@ -205,11 +210,13 @@ func (s *Server) pricingOptionsSnapshot() machines.PricingOptions {
 var errNoExecutor = stderrors.New("no executor for this model; call LoadModel")
 
 const (
-	annotationWeightBytes = "vxpu.gke-labs.dev/weight-bytes"
-	annotationAccelerator = "vxpu.gke-labs.dev/accelerator"
-	annotationImage       = "vxpu.gke-labs.dev/image"
-	annotationStore       = "vxpu.gke-labs.dev/store"
-	annotationAgentMTLS   = "vxpu.gke-labs.dev/agent-mtls"
+	annotationWeightBytes    = "vxpu.gke-labs.dev/weight-bytes"
+	annotationAccelerator    = "vxpu.gke-labs.dev/accelerator"
+	annotationImage          = "vxpu.gke-labs.dev/image"
+	annotationAgentImage     = "vxpu.gke-labs.dev/agent-image"
+	annotationAgentMountMode = "vxpu.gke-labs.dev/agent-mount-mode"
+	annotationStore          = "vxpu.gke-labs.dev/store"
+	annotationAgentMTLS      = "vxpu.gke-labs.dev/agent-mtls"
 
 	agentServiceAccountName = "vxpu-agent"
 	agentTLSVolumeName      = "vxpu-tls"
@@ -684,6 +691,28 @@ func placementMatches(pod *corev1.Pod, p Placement, image, storeURL string, agen
 	return true
 }
 
+func (s *Server) executorAnnotations(p Placement, storeURL string, agentMTLS bool) map[string]string {
+	m := placementAnnotations(p, s.runtimeImage(), storeURL, agentMTLS)
+	s.annotateAgentOverlay(m)
+	return m
+}
+
+func (s *Server) executorPodMatches(pod *corev1.Pod, p Placement, storeURL string, agentMTLS bool) bool {
+	if !placementMatches(pod, p, s.runtimeImage(), storeURL, agentMTLS) {
+		return false
+	}
+	if _, ok := pod.Annotations[annotationWeightBytes]; !ok {
+		return true
+	}
+	agentImg, mode := s.agentOverlayConfig()
+	wantMode := ""
+	if agentImg != "" {
+		wantMode = string(mode)
+	}
+	return pod.Annotations[annotationAgentImage] == agentImg &&
+		pod.Annotations[annotationAgentMountMode] == wantMode
+}
+
 func (s *Server) weightStoreURL() string {
 	if s.weightStore == nil {
 		return ""
@@ -728,7 +757,7 @@ func (s *Server) getOrStartPod(ctx context.Context, modelID string, want *Placem
 	if s.clientset == nil {
 		return "", fmt.Errorf("no Kubernetes clientset or local agent configured on router")
 	}
-	if s.imageName == "" {
+	if s.runtimeImage() == "" {
 		return "", fmt.Errorf("no executor image configured on router")
 	}
 
@@ -754,8 +783,8 @@ func (s *Server) getOrStartPod(ctx context.Context, modelID string, want *Placem
 		log.Info("Found existing pod", "pod", podName, "phase", pod.Status.Phase)
 		recreate := ""
 		switch {
-		case !placementMatches(pod, *want, s.imageName, storeURL, agentMTLS):
-			recreate = "existing pod was sized for a different placement, image, store, or mTLS mode"
+		case !s.executorPodMatches(pod, *want, storeURL, agentMTLS):
+			recreate = "existing pod was sized for a different placement, image, agent overlay, store, or mTLS mode"
 		case pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodUnknown:
 			recreate = "existing pod is in bad state"
 		case pod.Status.Phase == corev1.PodRunning && pod.Status.PodIP != "":
@@ -781,7 +810,8 @@ func (s *Server) getOrStartPod(ctx context.Context, modelID string, want *Placem
 	_, err = s.clientset.CoreV1().Pods(s.namespace).Get(ctx, podName, metav1.GetOptions{})
 	if errors.IsNotFound(err) {
 		placement := *want
-		log.Info("Creating a new executor pod", "pod", podName, "image", s.imageName,
+		agentImg, _ := s.agentOverlayConfig()
+		log.Info("Creating a new executor pod", "pod", podName, "image", s.runtimeImage(), "agentImage", agentImg,
 			"accelerator", placement.Accelerator, "weightBytes", placement.WeightBytes,
 			"cpu", placement.CPU.String(), "memory", placement.Memory.String(),
 			"reason", placement.Reason)
@@ -920,7 +950,7 @@ func (s *Server) getOrStartPod(ctx context.Context, modelID string, want *Placem
 					"app":      "vxpu-executor",
 					"model-id": modelID,
 				},
-				Annotations: placementAnnotations(placement, s.imageName, storeURL, agentMTLS),
+				Annotations: s.executorAnnotations(placement, storeURL, agentMTLS),
 			},
 			Spec: corev1.PodSpec{
 				ServiceAccountName:           agentServiceAccountName,
@@ -931,7 +961,7 @@ func (s *Server) getOrStartPod(ctx context.Context, modelID string, want *Placem
 				Containers: []corev1.Container{
 					{
 						Name:  "executor",
-						Image: s.imageName,
+						Image: s.runtimeImage(),
 						Args:  agentArgs,
 						Ports: []corev1.ContainerPort{
 							{
@@ -960,6 +990,7 @@ func (s *Server) getOrStartPod(ctx context.Context, modelID string, want *Placem
 				RestartPolicy: corev1.RestartPolicyNever,
 			},
 		}
+		s.applyAgentOverlay(&newPod.Spec, &newPod.Spec.Containers[0], true)
 
 		_, err = s.clientset.CoreV1().Pods(s.namespace).Create(ctx, newPod, metav1.CreateOptions{})
 		if err != nil && !errors.IsAlreadyExists(err) {

@@ -12,17 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-FROM golang:1.27.5 AS builder
+# Multi-stage executor build:
+#   --target runtime  builds vxpu-runtime (Python, torch, CUDA toolkit, transformers, deepseek_v41)
+#   --target agent    builds vxpu-agent (lightweight scratch overlay with /bin/vxpu-agent, /python/vxpu/, kernel_catalog.json)
+#   default target    builds the combined single-image executor for dev and CI
 
-WORKDIR /app
-COPY vxpu/go.mod vxpu/go.sum ./
-RUN go mod download
-
-COPY vxpu/ .
-ARG TREE_COMMIT=""
-RUN CGO_ENABLED=0 go build -ldflags "-X main.softwareVersion=${TREE_COMMIT}" -o vxpu-agent ./cmd/vxpu-agent
-
-FROM python:3.13-slim
+FROM python:3.13-slim AS runtime
 
 WORKDIR /app
 
@@ -65,7 +60,8 @@ RUN if [ -f /src/transformers/pyproject.toml ]; then \
         huggingface_hub \
         accelerate \
         sympy \
-        pillow
+        pillow \
+        ninja
 
 # Point PyTorch AOTInductor and Triton at the CUDA toolkit installed with
 # torch, and expose GKE-mounted NVIDIA driver libraries to C++ linkers.
@@ -93,19 +89,35 @@ RUN if [ ! -f /src/deepseek_v41/inference/model.py ]; then \
         && rm -rf /src/deepseek_v41/.git; \
     fi
 ENV VXPU_DEEPSEEK_V41=/src/deepseek_v41/inference
+ENV TORCH_EXTENSIONS_DIR=/tmp/vxpu/.torch_extensions
+RUN mkdir -p /mnt/ssd /mnt/vxpu-weights /tmp/vxpu
 
-COPY vxpu/python/vxpu/ /app/vxpu/
-COPY vxpu/pkg/kernelplan/catalog/kernel_catalog.json /app/vxpu/kernel_catalog.json
+FROM golang:1.27.5 AS agent-builder
+
+WORKDIR /app
+COPY vxpu/go.mod vxpu/go.sum ./
+RUN go mod download
+
+COPY vxpu/ .
+ARG TREE_COMMIT=""
+RUN CGO_ENABLED=0 go build -ldflags "-X main.softwareVersion=${TREE_COMMIT}" -o vxpu-agent ./cmd/vxpu-agent
+
+FROM scratch AS agent
+COPY --from=agent-builder /app/vxpu-agent /bin/vxpu-agent
+COPY vxpu/python/vxpu/ /python/vxpu/
+COPY vxpu/pkg/kernelplan/catalog/kernel_catalog.json /python/vxpu/kernel_catalog.json
+ENTRYPOINT ["/bin/vxpu-agent"]
+
+FROM runtime AS executor
+COPY --from=agent /python/vxpu/ /app/vxpu/
 ENV PYTHONPATH=/app
 
 # The CPU kernels (vxpu/csrc) are a C++ extension torch builds on first
 # use; build it here so a pod never compiles. The cache is keyed by the
 # sources' hash, so a changed kernel rebuilds at image build time.
 ENV TORCH_EXTENSIONS_DIR=/app/.torch_extensions
-RUN pip install --no-cache-dir ninja \
-    && cd /app && python -c "import vxpu.kernels as k; assert k.available(), k.why_not()"
+RUN cd /app && python -c "import vxpu.kernels as k; assert k.available(), k.why_not()"
 
-COPY --from=builder /app/vxpu-agent /usr/local/bin/vxpu-agent
-RUN mkdir -p /mnt/ssd /mnt/vxpu-weights
+COPY --from=agent /bin/vxpu-agent /usr/local/bin/vxpu-agent
 
 ENTRYPOINT ["vxpu-agent"]

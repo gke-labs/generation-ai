@@ -322,7 +322,7 @@ func (s *Server) startCompileForReadyModel(ctx context.Context, model, revision 
 		return nil, false, status.Errorf(codes.Internal, "resolving %s@%s: %v", model, revision, err)
 	}
 	repo := weightstore.ArtifactRepository(model)
-	tag := artifactTag(commit, s.imageName)
+	tag := artifactTag(commit, s.runtimeImage())
 	artifact, jobID := repo+":"+tag, compileJobName(repo, tag)
 
 	exists, err := s.weightStore.ManifestExists(ctx, repo, tag)
@@ -486,7 +486,7 @@ func (s *Server) observeModelstoreEntry(ctx context.Context, id, model, rev stri
 	if err != nil {
 		return jobFromModelstoreStatus(id, model, rev, ms, createdAt), nil
 	}
-	repo, tag := weightstore.ArtifactRepository(model), artifactTag(commit, s.imageName)
+	repo, tag := weightstore.ArtifactRepository(model), artifactTag(commit, s.runtimeImage())
 	k8sName := compileJobName(repo, tag)
 	if pending {
 		if job, err := s.cachedArtifactIfPresent(ctx, id, model, rev, commit, repo, tag, ms, createdAt); err != nil || job != nil {
@@ -607,8 +607,8 @@ func (s *Server) buildWeightsOnlyResult(ctx context.Context, id, model, revision
 	}
 	weightSize := max(m.TotalBytes(), ms.BytesImported)
 	var artifact string
-	if s.imageName != "" {
-		repo, tag := weightstore.ArtifactRepository(model), artifactTag(commit, s.imageName)
+	if s.runtimeImage() != "" {
+		repo, tag := weightstore.ArtifactRepository(model), artifactTag(commit, s.runtimeImage())
 		if exists, err := s.weightStore.ManifestExists(ctx, repo, tag); err != nil {
 			return nil, status.Errorf(codes.Unavailable, "%v", err)
 		} else if exists {
