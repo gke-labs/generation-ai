@@ -17,6 +17,7 @@
     --yellow: #d29922;
     --orange: #f0883e;
     --teal: #2dd4bf;
+    --cyan: #22d3ee;
     --red: #f85149;
     --purple: #a371f7;
   }
@@ -95,6 +96,7 @@
   .swatch { width: 11px; height: 11px; border-radius: 2px; display: inline-block; }
   .swatch-current { background: var(--green); }
   .swatch-gpu { background: var(--accent); }
+  .swatch-tpu { background: var(--cyan); }
   .swatch-cpu { background: var(--purple); }
   .swatch-measured { background: var(--orange); }
   .swatch-speculative { background: var(--teal); }
@@ -108,6 +110,7 @@
   .machine-label-speculative { fill: var(--teal); font-size: 11px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
   .bar-current { fill: var(--green); }
   .bar-gpu { fill: var(--accent); }
+  .bar-tpu { fill: var(--cyan); }
   .bar-cpu { fill: var(--purple); }
   .bar-measured { fill: var(--orange); }
   .bar-speculative { fill: var(--teal); }
@@ -196,6 +199,7 @@
   .badge-red { background: rgba(248, 81, 73, 0.18); color: var(--red); }
   .badge-muted { background: rgba(139, 148, 158, 0.18); color: var(--muted); }
   .badge-gpu { background: rgba(88, 166, 255, 0.15); color: var(--accent); }
+  .badge-tpu { background: rgba(34, 211, 238, 0.16); color: var(--cyan); }
   .badge-cpu { background: rgba(163, 113, 247, 0.16); color: var(--purple); }
   .phase-passed { background: rgba(63, 185, 80, 0.18); color: var(--green); }
   .phase-active { background: rgba(210, 153, 34, 0.18); color: var(--yellow); }
@@ -271,7 +275,7 @@
       Model slug <code>{{.Detail.Slug}}</code>
       {{if .Detail.Artifact}} &middot; artifact <code>{{.Detail.Artifact}}</code>{{end}}
       {{if .Detail.Commit}} &middot; commit <code>{{shortHash .Detail.Commit}}</code>{{end}}
-      {{if .Detail.CurrentMachine}} &middot; active machine <code>{{.Detail.CurrentMachine}}</code>{{else if .Detail.CurrentMachineKind}} &middot; hardware <code>{{.Detail.CurrentMachineKind}}</code>{{end}}
+      {{if .Detail.ActiveHardware}} &middot; active hardware: {{range $i, $hw := .Detail.ActiveHardware}}{{if gt $i 0}}, {{end}}<code>{{hardwareLabel $hw}}</code>{{if gt $hw.ExecutorCount 1}} &times;{{$hw.ExecutorCount}}{{end}}{{if deviceBadgeLabel $hw.Device}} <span class="badge {{deviceBadgeClass $hw.Device}}">{{deviceBadgeLabel $hw.Device}}</span>{{end}}{{end}}{{end}}
     </div>
   </header>
 
@@ -294,7 +298,7 @@
     <div class="meta-card">
       <div class="meta-label">Active Executors</div>
       <div class="meta-value">{{len .Instances}}</div>
-      <div class="meta-sub">{{if gt (len .Detail.Estimates) 0}}{{.FeasibleCount}} / {{len .Detail.Estimates}} catalog machines fit{{else}}no hardware estimates loaded{{end}}</div>
+      <div class="meta-sub">{{if gt (len .Detail.ActiveHardware) 1}}across {{len .Detail.ActiveHardware}} hardware profiles{{if gt (len .Detail.Estimates) 0}} &middot; {{.FeasibleCount}} / {{len .Detail.Estimates}} catalog machines fit{{end}}{{else if gt (len .Detail.Estimates) 0}}{{.FeasibleCount}} / {{len .Detail.Estimates}} catalog machines fit{{else}}no hardware estimates loaded{{end}}</div>
     </div>
   </div>
 
@@ -305,8 +309,9 @@
     <div class="chart-header">
       <div class="chart-title">{{.Chart.ScaleLabel}}</div>
       <div class="legend">
-        {{if .Detail.CurrentMachine}}<span class="legend-item"><span class="swatch swatch-current"></span>Predicted (current)</span>{{end}}
+        {{if .Chart.HasCurrent}}<span class="legend-item"><span class="swatch swatch-current"></span>Predicted (current)</span>{{end}}
         <span class="legend-item"><span class="swatch swatch-gpu"></span>Predicted (GPU)</span>
+        {{if .Chart.HasTPU}}<span class="legend-item"><span class="swatch swatch-tpu"></span>Predicted (TPU)</span>{{end}}
         <span class="legend-item"><span class="swatch swatch-cpu"></span>Predicted (CPU)</span>
         {{if .Chart.HasMeasured}}<span class="legend-item"><span class="swatch swatch-measured"></span>Measured</span>{{end}}
         {{if .Chart.HasSpeculative}}<span class="legend-item"><span class="swatch swatch-speculative"></span>Measured (speculative)</span>{{end}}
@@ -321,7 +326,7 @@
       {{range .Chart.Bars}}
       {{if .PlanHref}}<a class="chart-bar-link" href="{{.PlanHref}}">{{end}}
       <text class="{{if .IsSpeculative}}machine-label-speculative{{else if .IsMeasured}}machine-label-measured{{else if .IsCurrent}}machine-label-current{{else}}machine-label{{end}}" x="160" y="{{.TextY}}" text-anchor="end">{{.Machine}}</text>
-      <rect class="{{if .IsSpeculative}}bar-speculative{{else if .IsMeasured}}bar-measured{{else if .IsCurrent}}bar-current{{else if .IsGPU}}bar-gpu{{else}}bar-cpu{{end}}" x="170" y="{{.BarY}}" width="{{printf "%.1f" .BarWidth}}" height="{{.BarHeight}}" rx="3"><title>{{.Machine}}: {{.Label}}{{if .PlanHref}} (view execution plan){{end}}</title></rect>
+      <rect class="{{if .IsSpeculative}}bar-speculative{{else if .IsMeasured}}bar-measured{{else if .IsCurrent}}bar-current{{else if .IsTPU}}bar-tpu{{else if .IsGPU}}bar-gpu{{else}}bar-cpu{{end}}" x="170" y="{{.BarY}}" width="{{printf "%.1f" .BarWidth}}" height="{{.BarHeight}}" rx="3"><title>{{.Machine}}: {{.Label}}{{if .PlanHref}} (view execution plan){{end}}</title></rect>
       <text class="{{if .IsMeasured}}bar-label-measured{{else}}bar-label{{end}}" x="{{printf "%.1f" .LabelX}}" y="{{.TextY}}" text-anchor="start">{{.Label}}</text>
       {{if .PlanHref}}</a>{{end}}
       {{end}}
@@ -349,15 +354,16 @@
       </thead>
       <tbody>
         {{range .EstimateRows}}
+        {{$dev := estimateDevice .Estimate}}
         <tr class="{{if .Estimate.IsCurrent}}row-current{{end}}{{if not .Estimate.Fits}} row-infeasible{{end}}">
           <td>
             {{if .PlanHref}}<a href="{{.PlanHref}}"><code>{{.Estimate.Machine}}</code></a>{{else}}<code>{{.Estimate.Machine}}</code>{{end}}
             {{if .Estimate.IsCurrent}}<span class="badge badge-green">current</span>{{end}}
-            {{if .Estimate.IsGpu}}<span class="badge badge-gpu">GPU</span>{{else}}<span class="badge badge-cpu">CPU</span>{{end}}
+            {{if deviceBadgeLabel $dev}}<span class="badge {{deviceBadgeClass $dev}}">{{deviceBadgeLabel $dev}}</span>{{end}}
             {{if .Estimate.Description}}<div class="muted" style="font-size:12px">{{.Estimate.Description}}</div>{{end}}
           </td>
           <td class="mono">
-            {{if .Estimate.IsGpu}}<div>{{.Estimate.Accelerator}} ({{formatBytesGB .Estimate.GpuMemoryBytes}}/card)</div>{{end}}
+            {{if .Estimate.IsGpu}}<div>{{.Estimate.Accelerator}} ({{formatBytesGB .Estimate.GpuMemoryBytes}}/{{if eq $dev "tpu"}}chip{{else}}card{{end}})</div>{{end}}
             <div class="muted">{{.Estimate.CpuThreads}} vCPU &middot; {{formatBytesGB .Estimate.RamBytes}} RAM</div>
           </td>
           <td>
@@ -455,15 +461,16 @@
       </thead>
       <tbody>
         {{range .HiddenEstimateRows}}
+        {{$dev := estimateDevice .Estimate}}
         <tr class="{{if eq .Kind "infeasible"}}row-infeasible{{else}}row-dominated{{end}}">
           <td>
             {{if .PlanHref}}<a href="{{.PlanHref}}"><code>{{.Estimate.Machine}}</code></a>{{else}}<code>{{.Estimate.Machine}}</code>{{end}}
-            {{if .Estimate.IsGpu}}<span class="badge badge-gpu">GPU</span>{{else}}<span class="badge badge-cpu">CPU</span>{{end}}
+            {{if deviceBadgeLabel $dev}}<span class="badge {{deviceBadgeClass $dev}}">{{deviceBadgeLabel $dev}}</span>{{end}}
             {{if .Estimate.Description}}<div class="muted" style="font-size:12px">{{.Estimate.Description}}</div>{{end}}
           </td>
           <td class="mono muted">{{if .Family}}{{.Family}}{{else}}&mdash;{{end}}</td>
           <td class="mono">
-            {{if .Estimate.IsGpu}}<div>{{.Estimate.Accelerator}} ({{formatBytesGB .Estimate.GpuMemoryBytes}}/card)</div>{{end}}
+            {{if .Estimate.IsGpu}}<div>{{.Estimate.Accelerator}} ({{formatBytesGB .Estimate.GpuMemoryBytes}}/{{if eq $dev "tpu"}}chip{{else}}card{{end}})</div>{{end}}
             <div class="muted">{{.Estimate.CpuThreads}} vCPU &middot; {{formatBytesGB .Estimate.RamBytes}} RAM</div>
           </td>
           <td class="notes">
@@ -583,7 +590,8 @@
         <tr>
           <td class="mono" title="{{.Key}}">{{shortHash .Key}}</td>
           <td>
-            {{if .Machine}}<div><code>{{.Machine}}</code></div>{{end}}
+            {{$dev := instanceDevice .FleetInstance}}
+            {{if .Machine}}<div><code>{{.Machine}}</code>{{if deviceBadgeLabel $dev}} <span class="badge {{deviceBadgeClass $dev}}">{{deviceBadgeLabel $dev}}</span>{{end}}</div>{{else if deviceBadgeLabel $dev}}<div><span class="badge {{deviceBadgeClass $dev}}">{{deviceBadgeLabel $dev}}</span></div>{{end}}
             {{if .Accelerator}}<div class="muted">{{.Accelerator}}</div>{{end}}
             {{if .MachineKind}}<div class="muted mono">{{.MachineKind}}</div>{{else if and (not .Machine) (not .Accelerator)}}<span class="muted">&mdash;</span>{{end}}
           </td>

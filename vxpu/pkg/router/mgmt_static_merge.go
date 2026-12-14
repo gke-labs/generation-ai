@@ -148,18 +148,31 @@ func MergeStaticSites(snaps ...*StaticSiteSnapshot) (*StaticSiteSnapshot, error)
 func reconcileMergedModelFields(status *pb.RouterStatus, meta *pb.StaticSnapshotMetadata, estimates map[string]*pb.InstanceEstimates) {
 	applyResolvedSlugs(status, assignStaticModelSlugs(status, meta))
 	aggByModel := summarizeStaticModelMetrics(status.GetInstances(), nil)
+	instancesByModel := make(map[string][]*pb.FleetInstance)
+	for _, inst := range status.GetInstances() {
+		if inst.Device == "" {
+			inst.Device = instanceDevice(inst)
+		}
+		if inst.GetModel() != "" {
+			instancesByModel[inst.GetModel()] = append(instancesByModel[inst.GetModel()], inst)
+		}
+	}
 	for _, m := range status.GetModels() {
 		agg := aggByModel[m.GetModel()]
 		m.ActiveExecutorCount = agg.execCount
 		if agg.liveBestTok > m.BestMeasuredTokPerSec {
 			m.BestMeasuredTokPerSec = agg.liveBestTok
 		}
-		if m.DenseBytes == 0 && m.ActiveDecodeBytes == 0 {
-			if est := bestEstimatesForModel(m.GetModel(), status.GetInstances(), estimates); est != nil {
-				m.DenseBytes = est.GetDenseBytes()
-				m.ExpertBytes = est.GetExpertBytes()
-				m.ActiveDecodeBytes = est.GetActiveDecodeBytes()
-			}
+		est := bestEstimatesForModel(m.GetModel(), status.GetInstances(), estimates)
+		var estList []*pb.HardwareEstimate
+		if est != nil {
+			estList = est.GetEstimates()
+		}
+		m.ActiveHardware = summarizeModelHardware(instancesByModel[m.GetModel()], estList)
+		if m.DenseBytes == 0 && m.ActiveDecodeBytes == 0 && est != nil {
+			m.DenseBytes = est.GetDenseBytes()
+			m.ExpertBytes = est.GetExpertBytes()
+			m.ActiveDecodeBytes = est.GetActiveDecodeBytes()
 		}
 	}
 }
@@ -257,6 +270,7 @@ func mergeFleetInstances(snaps []*StaticSiteSnapshot, plans map[string]*planpb.M
 			if existing, exists := byKey[targetKey]; exists {
 				same := existing.keptOrigKey &&
 					existing.instance.GetModel() == instCopy.GetModel() &&
+					existing.instance.GetMachine() == instCopy.GetMachine() &&
 					existing.instance.GetMachineKind() == instCopy.GetMachineKind() &&
 					existing.instance.GetPlanHash() == instCopy.GetPlanHash()
 				if !same {
@@ -410,7 +424,7 @@ func mergeSnapshotMetadata(snaps []*StaticSiteSnapshot) *pb.StaticSnapshotMetada
 	}
 
 	slices.SortStableFunc(benchmarks, func(a, b *pb.BenchmarkSummary) int {
-		return cmp.Or(cmp.Compare(a.Model, b.Model), cmp.Compare(a.MachineKind, b.MachineKind))
+		return cmp.Or(cmp.Compare(a.Model, b.Model), cmp.Compare(a.Machine, b.Machine), cmp.Compare(a.MachineKind, b.MachineKind))
 	})
 	return &pb.StaticSnapshotMetadata{
 		Commit:            commit,

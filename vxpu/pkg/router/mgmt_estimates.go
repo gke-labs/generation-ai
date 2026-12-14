@@ -50,12 +50,15 @@ const (
 )
 
 var mgmtEstimatesTemplate = template.Must(template.New("mgmt-estimates").Funcs(template.FuncMap{
-	"shortHash":     shortHash,
-	"pathEscape":    url.PathEscape,
-	"joinStrings":   strings.Join,
-	"formatBytesGB": formatBytesGB,
-	"formatNum":     formatCompactFloat,
-	"formatUSD":     formatUSD,
+	"shortHash":        shortHash,
+	"pathEscape":       url.PathEscape,
+	"joinStrings":      strings.Join,
+	"formatBytesGB":    formatBytesGB,
+	"formatNum":        formatCompactFloat,
+	"formatUSD":        formatUSD,
+	"estimateDevice":   estimateDevice,
+	"deviceBadgeLabel": deviceBadgeLabel,
+	"deviceBadgeClass": deviceBadgeClass,
 }).Parse(mgmtEstimatesHTML))
 
 func formatBytesGB(b int64) string {
@@ -97,7 +100,9 @@ type estimatesChartBar struct {
 	PlanHref string
 	// IsGPU reports whether the bar represents a GPU machine.
 	IsGPU bool
-	// IsCurrent reports whether the bar represents the instance's active machine.
+	// IsTPU reports whether the bar represents a TPU machine.
+	IsTPU bool
+	// IsCurrent reports whether the bar represents an active catalog machine.
 	IsCurrent bool
 	// IsMeasured reports whether the bar represents a measured benchmark or live observation rather than a prediction.
 	IsMeasured bool
@@ -131,6 +136,10 @@ type estimatesChart struct {
 	AxisLabelY int
 	// ScaleLabel describes the throughput scale shown above the chart.
 	ScaleLabel string
+	// HasCurrent reports whether at least one predicted bar represents an active catalog machine.
+	HasCurrent bool
+	// HasTPU reports whether at least one predicted bar represents a TPU machine.
+	HasTPU bool
 	// HasMeasured reports whether at least one measured overlay bar appears in Bars.
 	HasMeasured bool
 	// HasSpeculative reports whether at least one speculative measured overlay bar appears in Bars.
@@ -162,6 +171,8 @@ type estimatesPageView struct {
 	InfeasibleCount int
 	// GPUCount is the number of GPU machines in the catalog comparison.
 	GPUCount int
+	// TPUCount is the number of TPU machines in the catalog comparison.
+	TPUCount int
 	// CPUCount is the number of pure-CPU machines in the catalog comparison.
 	CPUCount int
 	// Chart holds the precomputed inline SVG bar chart for the visible machines, or nil when no machine fits.
@@ -322,9 +333,12 @@ func renderEstimatesHTML(est *pb.InstanceEstimates, hasPlan bool, opts estimates
 		} else {
 			view.InfeasibleCount++
 		}
-		if e.IsGpu {
+		switch estimateDevice(e) {
+		case "tpu":
+			view.TPUCount++
+		case "cuda":
 			view.GPUCount++
-		} else {
+		default:
 			view.CPUCount++
 		}
 	}
@@ -350,14 +364,17 @@ func buildEstimatesChartWithLinks(estimates []*pb.HardwareEstimate, measured []*
 	scaleLabel, frac, ticks := chartScale(minTok, maxTok, plotWidth)
 	bars := make([]estimatesChartBar, 0, len(feasible)+len(measured))
 	y := chartPlotTop
-	hasMeasured, hasSpeculative := false, false
+	hasCurrent, hasTPU, hasMeasured, hasSpeculative := false, false, false, false
 	for _, e := range feasible {
 		href := ""
 		if planHref != nil {
 			href = planHref(e.Machine)
 		}
 		pts := measuredByMachine[e.Machine]
-		bars = append(bars, buildPredictedChartBar(e, len(pts) > 0, href, y, plotWidth, frac))
+		bar := buildPredictedChartBar(e, len(pts) > 0, href, y, plotWidth, frac)
+		hasCurrent = hasCurrent || bar.IsCurrent
+		hasTPU = hasTPU || bar.IsTPU
+		bars = append(bars, bar)
 		if len(pts) == 0 {
 			y += chartRowHeight
 			continue
@@ -374,6 +391,8 @@ func buildEstimatesChartWithLinks(estimates []*pb.HardwareEstimate, measured []*
 		PlotBottom:     y,
 		AxisLabelY:     y + chartAxisOffset,
 		ScaleLabel:     scaleLabel,
+		HasCurrent:     hasCurrent,
+		HasTPU:         hasTPU,
 		HasMeasured:    hasMeasured,
 		HasSpeculative: hasSpeculative,
 		Bars:           bars,
@@ -420,11 +439,13 @@ func buildPredictedChartBar(e *pb.HardwareEstimate, hasMeasured bool, planHref s
 	if e.IsCurrent {
 		label += " · current"
 	}
+	dev := estimateDevice(e)
 	return estimatesChartBar{
 		Machine:   e.Machine,
 		Label:     label,
 		PlanHref:  planHref,
-		IsGPU:     e.IsGpu,
+		IsGPU:     dev == "cuda",
+		IsTPU:     dev == "tpu",
 		IsCurrent: e.IsCurrent,
 		BarY:      barY,
 		BarHeight: chartBarHeight,
@@ -435,6 +456,12 @@ func buildPredictedChartBar(e *pb.HardwareEstimate, hasMeasured bool, planHref s
 }
 
 func appendMeasuredOverlayBars(bars []estimatesChartBar, pts []*pb.MeasuredHardwarePoint, planHref string, y int, plotWidth float64, frac func(float64) float64) ([]estimatesChartBar, int, bool) {
+	liveCount := 0
+	for _, pt := range pts {
+		if pt.GetSource() == "live" {
+			liveCount++
+		}
+	}
 	hasSpeculative := false
 	for _, pt := range pts {
 		if pt.GetIsSpeculative() {
@@ -442,8 +469,12 @@ func appendMeasuredOverlayBars(bars []estimatesChartBar, pts []*pb.MeasuredHardw
 		}
 		mBarW := math.Max(0.02, math.Min(1.0, frac(pt.GetTokPerSec()))) * plotWidth
 		mBarY := y + 2
+		subLabel := shortMeasuredChartLabel(pt)
+		if pt.GetSource() == "live" && liveCount > 1 && pt.GetInstanceKey() != "" {
+			subLabel = "live " + shortHash(pt.GetInstanceKey())
+		}
 		bars = append(bars, estimatesChartBar{
-			Machine:       "↳ " + shortMeasuredChartLabel(pt),
+			Machine:       "↳ " + subLabel,
 			Label:         formatMeasuredChartLabel(pt),
 			PlanHref:      planHref,
 			IsMeasured:    true,

@@ -140,6 +140,7 @@
     display: inline-block;
   }
   .dot-gpu { background: var(--accent); }
+  .dot-tpu { background: #22d3ee; }
   .dot-cpu { background: var(--purple); }
   .dot-observed { background: var(--green); }
   .dot-measured { background: var(--orange); }
@@ -231,8 +232,9 @@
   .badge-orange { background: rgba(240, 136, 62, 0.18); color: var(--orange); }
   .badge-teal { background: rgba(45, 212, 191, 0.18); color: var(--teal); }
   .badge-red { background: rgba(248, 81, 73, 0.18); color: var(--red); }
-  .badge-blue { background: rgba(88, 166, 255, 0.16); color: var(--accent); }
-  .badge-purple { background: rgba(163, 113, 247, 0.16); color: var(--purple); }
+  .badge-blue, .badge-gpu { background: rgba(88, 166, 255, 0.16); color: var(--accent); }
+  .badge-tpu { background: rgba(34, 211, 238, 0.16); color: #22d3ee; }
+  .badge-purple, .badge-cpu { background: rgba(163, 113, 247, 0.16); color: var(--purple); }
   .badge-muted { background: rgba(139, 148, 158, 0.18); color: var(--muted); }
   .timing-bar-track {
     width: 120px;
@@ -592,15 +594,14 @@
       <h1>{{.Plan.Model}} <span class="muted">on</span> <code>{{.Plan.Machine}}</code></h1>
       <span class="badge {{.SourceBadgeClass}}">{{.SourceLabel}}</span>
       {{if .Plan.Estimate}}
+        {{$dev := estimateDevice .Plan.Estimate}}
         {{if .Plan.Estimate.Fits}}
           <span class="badge badge-green">fits</span>
         {{else}}
           <span class="badge badge-red">infeasible</span>
         {{end}}
-        {{if .Plan.Estimate.IsGpu}}
-          <span class="badge badge-blue">GPU</span>
-        {{else}}
-          <span class="badge badge-purple">CPU</span>
+        {{if deviceBadgeLabel $dev}}
+          <span class="badge {{deviceBadgeClass $dev}}">{{deviceBadgeLabel $dev}}</span>
         {{end}}
       {{end}}
     </div>
@@ -619,7 +620,7 @@
     <div class="switcher-list">
       {{range .Switcher}}
       <a class="switcher-pill{{if .IsSelected}} active{{end}}{{if not .Fits}} infeasible{{end}}" href="{{.Href}}" title="{{.Title}}">
-        <span class="pill-dot {{if not .Fits}}dot-infeasible{{else if .IsMeasured}}dot-measured{{else if .IsCurrent}}dot-observed{{else if .IsGPU}}dot-gpu{{else}}dot-cpu{{end}}"></span>
+        <span class="pill-dot {{if not .Fits}}dot-infeasible{{else if .IsMeasured}}dot-measured{{else if .IsCurrent}}dot-observed{{else if .IsTPU}}dot-tpu{{else if .IsGPU}}dot-gpu{{else}}dot-cpu{{end}}"></span>
         <span class="pill-machine">{{.Machine}}</span>
         <span class="pill-perf">{{if .Fits}}{{formatNum .TokensPerSec}} tok/s{{else}}infeasible{{end}}</span>
       </a>
@@ -634,7 +635,8 @@
       <div class="meta-value">{{if and .Plan.Estimate .Plan.Estimate.IsGpu}}{{.Plan.Estimate.Accelerator}}{{else if .Plan.Estimate}}{{.Plan.Estimate.CpuThreads}} vCPU{{else}}{{.Plan.Machine}}{{end}}</div>
       <div class="meta-sub">
         {{if .Plan.Estimate}}
-          {{if .Plan.Estimate.IsGpu}}{{formatBytesGB .Plan.Estimate.GpuMemoryBytes}}/card &middot; {{end}}{{formatBytesGB .Plan.Estimate.RamBytes}} RAM{{if .Plan.Estimate.Description}} &middot; {{.Plan.Estimate.Description}}{{end}}
+          {{$dev := estimateDevice .Plan.Estimate}}
+          {{if .Plan.Estimate.IsGpu}}{{formatBytesGB .Plan.Estimate.GpuMemoryBytes}}/{{if eq $dev "tpu"}}chip{{else}}card{{end}} &middot; {{end}}{{formatBytesGB .Plan.Estimate.RamBytes}} RAM{{if .Plan.Estimate.Description}} &middot; {{.Plan.Estimate.Description}}{{end}}
         {{else}}
           catalog machine profile
         {{end}}

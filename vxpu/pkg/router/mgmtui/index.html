@@ -120,6 +120,11 @@
   .phase-refused { background: rgba(248, 81, 73, 0.18); color: var(--red); }
   .phase-failed { background: rgba(248, 81, 73, 0.18); color: var(--red); }
   .phase-idle { background: rgba(139, 148, 158, 0.18); color: var(--muted); }
+  .badge-gpu { background: rgba(88, 166, 255, 0.15); color: var(--accent); }
+  .badge-tpu { background: rgba(34, 211, 238, 0.16); color: #22d3ee; }
+  .badge-cpu { background: rgba(163, 113, 247, 0.16); color: #a371f7; }
+  .hw-list { display: flex; flex-direction: column; gap: 3px; align-items: flex-end; margin-top: 4px; }
+  .hw-item { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; color: var(--muted); }
   .muted { color: var(--muted); }
   .err { color: var(--red); font-size: 12px; max-width: 340px; word-break: break-word; }
   .empty { padding: 18px 14px; color: var(--muted); }
@@ -221,7 +226,20 @@
                 <span class="muted">&mdash;</span>
               {{end}}
             </td>
-            <td class="num mono">{{.DisplayExecutorCount}}</td>
+            <td class="num mono">
+              <div>{{.DisplayExecutorCount}}</div>
+              {{$hwCount := len .ActiveHardware}}
+              {{if gt $hwCount 0}}
+              <div class="hw-list">
+                {{range .ActiveHardware}}
+                <div class="hw-item">
+                  {{if deviceBadgeLabel .Device}}<span class="badge {{deviceBadgeClass .Device}}">{{deviceBadgeLabel .Device}}</span>{{end}}
+                  <code>{{hardwareLabel .}}</code>{{if gt .ExecutorCount 1}} &times;{{.ExecutorCount}}{{end}}{{if and (gt $hwCount 1) (gt .BestMeasuredTokPerSec 0.0)}} &middot; {{formatNum .BestMeasuredTokPerSec}} tok/s{{end}}
+                </div>
+                {{end}}
+              </div>
+              {{end}}
+            </td>
             <td class="num mono">
               {{if gt .BestTokPerSec 0.0}}
                 <div>{{formatNum .BestTokPerSec}} tok/s</div>
@@ -284,7 +302,8 @@
               {{if .Artifact}}<div class="muted mono">{{.Artifact}}</div>{{end}}
             </td>
             <td>
-              {{if .Machine}}<div><code>{{.Machine}}</code></div>{{end}}
+              {{$dev := instanceDevice .FleetInstance}}
+              {{if .Machine}}<div><code>{{.Machine}}</code>{{if deviceBadgeLabel $dev}} <span class="badge {{deviceBadgeClass $dev}}">{{deviceBadgeLabel $dev}}</span>{{end}}</div>{{else if deviceBadgeLabel $dev}}<div><span class="badge {{deviceBadgeClass $dev}}">{{deviceBadgeLabel $dev}}</span></div>{{end}}
               {{if .Accelerator}}<div class="muted">{{.Accelerator}}</div>{{end}}
               {{if .MachineKind}}<div class="muted mono">{{.MachineKind}}</div>{{else if and (not .Machine) (not .Accelerator)}}<span class="muted">&mdash;</span>{{end}}
             </td>

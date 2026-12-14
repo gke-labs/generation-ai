@@ -623,3 +623,136 @@ func TestMergeStaticSiteDirsReplacesModeledTreeWhenLegacySnapshotHasObservedInst
 
 	assertStaticSiteIntegrity(t, mergedDir, nil)
 }
+
+func TestMergeStaticSiteDirsHeterogeneousAccelerators(t *testing.T) {
+	tmp := t.TempDir()
+	gpuDir := filepath.Join(tmp, "gpu-l4")
+	tpuDir := filepath.Join(tmp, "tpu-v6e")
+	mergedDir := filepath.Join(tmp, "merged")
+
+	_, decodeGraph, manifestJSON, bindingJSON := testMgmtPlan(t)
+	l4, err := machines.Lookup("g2-standard-8")
+	if err != nil {
+		t.Fatalf("machines.Lookup(g2-standard-8): %v", err)
+	}
+	tpu, err := machines.Lookup("ct6e-standard-1t")
+	if err != nil {
+		t.Fatalf("machines.Lookup(ct6e-standard-1t): %v", err)
+	}
+
+	const (
+		modelName = "org/hetero-model"
+		sharedKey = "inst-shared-artifact-key"
+	)
+
+	exportOne := func(outDir string, m *machines.Machine, planHash string, msPerTok, benchTok float64, ts string) {
+		t.Helper()
+		s, _ := newTestMgmtServer(t)
+		ref := modelRef{Model: modelName, Commit: "abcdef0123456789", Artifact: "vxpu-org-hetero:test"}
+		s.registeredModels[modelName] = ref
+		s.keyModel[sharedKey] = ref
+		s.executors["10.0.0.1:35001"] = executorInfo{
+			Endpoint: "10.0.0.1:35001",
+			Probe:    machines.ProbeOf(m),
+			Machine:  m,
+		}
+		s.reconciler.instances.Store(sharedKey, &instanceState{
+			desired: &InstanceDesired{
+				Key:        sharedKey,
+				Model:      modelName,
+				Generation: 1,
+				Request: &pb.LoadModelRequest{
+					ManifestJson: manifestJSON,
+					BindingJson:  bindingJSON,
+					DecodeGraph:  decodeGraph,
+				},
+			},
+			status: InstanceStatus{
+				Phase:              InstancePhasePassed,
+				ObservedGeneration: 1,
+				PlanHash:           planHash,
+			},
+			endpoint: "10.0.0.1:35001",
+		})
+		s.recordInstanceMetrics(sharedKey, 20, msPerTok)
+		mk, err := executorMachineKind(&executorInfo{Probe: machines.ProbeOf(m), Machine: m})
+		if err != nil {
+			t.Fatalf("executorMachineKind(%s): %v", m.Name, err)
+		}
+		meta := &pb.StaticSnapshotMetadata{
+			Commit:            "abcdef0123456789",
+			CapturedAtRfc3339: ts,
+			Source:            "vxpu-bench",
+			Hardware:          mk,
+			Benchmarks: []*pb.BenchmarkSummary{{
+				Model:       modelName,
+				Machine:     m.Name,
+				MachineKind: mk,
+				TokensMatch: true,
+				Modes: []*pb.BenchmarkModeResult{{
+					Name:       "Optimized (--goal=speed)",
+					TokPerSec:  benchTok,
+					MsPerToken: 1000.0 / benchTok,
+					PlanHash:   planHash + "-bench",
+				}},
+			}},
+		}
+		if err := s.ExportStaticSite(outDir, meta); err != nil {
+			t.Fatalf("ExportStaticSite(%s): %v", m.Name, err)
+		}
+	}
+
+	exportOne(gpuDir, l4, "plan-gpu", 19.0, 54.0, "2026-12-14T10:00:00Z")
+	exportOne(tpuDir, tpu, "plan-tpu", 7.0, 148.0, "2026-12-14T10:05:00Z")
+
+	if err := MergeStaticSiteDirs(mergedDir, gpuDir, tpuDir); err != nil {
+		t.Fatalf("MergeStaticSiteDirs: %v", err)
+	}
+
+	status := readProtoJSONFile[pb.RouterStatus](t, filepath.Join(mergedDir, "status.json"))
+	if len(status.GetInstances()) != 2 {
+		t.Fatalf("merged len(Instances) = %d, want 2 (GPU + TPU must not collide)", len(status.GetInstances()))
+	}
+	if len(status.GetModels()) != 1 {
+		t.Fatalf("merged len(Models) = %d, want 1", len(status.GetModels()))
+	}
+	fm := status.GetModels()[0]
+	if fm.GetActiveExecutorCount() != 2 {
+		t.Errorf("merged FleetModel.ActiveExecutorCount = %d, want 2", fm.GetActiveExecutorCount())
+	}
+	if len(fm.GetActiveHardware()) != 2 {
+		t.Fatalf("merged FleetModel.ActiveHardware = %v, want 2 entries (GPU + TPU)", fm.GetActiveHardware())
+	}
+
+	slug := ModelSlug(modelName)
+	detail := readProtoJSONFile[pb.ModelDetail](t, filepath.Join(mergedDir, "models", slug, "model.json"))
+	if len(detail.GetActiveHardware()) != 2 {
+		t.Fatalf("merged ModelDetail.ActiveHardware = %v, want 2", detail.GetActiveHardware())
+	}
+	estByMachine := make(map[string]*pb.HardwareEstimate, len(detail.GetEstimates()))
+	for _, e := range detail.GetEstimates() {
+		estByMachine[e.GetMachine()] = e
+	}
+	if !estByMachine["g2-standard-8"].GetIsCurrent() || !estByMachine["ct6e-standard-1t"].GetIsCurrent() {
+		t.Errorf("expected both g2-standard-8 and ct6e-standard-1t marked IsCurrent in merged model.json")
+	}
+	measuredMachines := make(map[string]int)
+	for _, pt := range detail.GetMeasured() {
+		measuredMachines[pt.GetMachine()]++
+	}
+	if measuredMachines["g2-standard-8"] < 2 || measuredMachines["ct6e-standard-1t"] < 2 {
+		t.Errorf("merged measured overlays by machine = %v, want both GPU and TPU benchmark+live points", measuredMachines)
+	}
+
+	modelHTML, err := os.ReadFile(filepath.Join(mergedDir, "models", slug, "index.html"))
+	if err != nil {
+		t.Fatalf("ReadFile merged model index.html: %v", err)
+	}
+	for _, want := range []string{"g2-standard-8", "ct6e-standard-1t", "badge-gpu", "badge-tpu", "Predicted (TPU)"} {
+		if !strings.Contains(string(modelHTML), want) {
+			t.Errorf("merged model index.html missing %q", want)
+		}
+	}
+
+	assertStaticSiteIntegrity(t, mergedDir, nil)
+}

@@ -65,6 +65,9 @@ var mgmtModelPlanTemplate = template.Must(template.New("mgmt-model-plan").Funcs(
 	"explainCtx":         makeExplainNodeCtx,
 	"clampPct":           clampPercentWidth,
 	"nodeOpCount":        countExplainLeafOps,
+	"estimateDevice":     estimateDevice,
+	"deviceBadgeLabel":   deviceBadgeLabel,
+	"deviceBadgeClass":   deviceBadgeClass,
 }).Parse(mgmtModelPlanHTML))
 
 var (
@@ -100,6 +103,8 @@ type hardwareSwitcherItem struct {
 	Fits bool
 	// IsGPU reports whether this machine has a GPU.
 	IsGPU bool
+	// IsTPU reports whether this machine has a TPU.
+	IsTPU bool
 	// IsCurrent reports whether an active executor for this model runs on this machine.
 	IsCurrent bool
 	// IsMeasured reports whether measured observations exist for this machine.
@@ -247,7 +252,7 @@ func (s *Server) modelHardwarePlan(
 	}
 
 	log := klog.FromContext(ctx)
-	isCurrent := detail.GetCurrentMachine() == m.Name || matchingInst != nil
+	isCurrent := modelDetailHasActiveMachine(detail, m.Name) || matchingInst != nil
 	hwPlan, costModel, hasCostModel, err := evaluateHardwarePlanEstimate(ctx, detail, m, machineKind, refData, hasRefData, isCurrent, s.pricingOptionsSnapshot())
 	if err != nil {
 		return nil, err
@@ -586,13 +591,15 @@ func buildHardwareSwitcher(detail *pb.ModelDetail, selectedMachine string, hrefF
 		} else {
 			title += " · infeasible"
 		}
+		dev := estimateDevice(e)
 		items = append(items, hardwareSwitcherItem{
 			Machine:      e.GetMachine(),
 			Href:         hrefFn(e.GetMachine()),
 			Title:        title,
 			TokensPerSec: e.GetTokensPerSec(),
 			Fits:         e.GetFits(),
-			IsGPU:        e.GetIsGpu(),
+			IsGPU:        dev == "cuda",
+			IsTPU:        dev == "tpu",
 			IsCurrent:    e.GetIsCurrent(),
 			IsMeasured:   measuredMachines[e.GetMachine()],
 			IsSelected:   e.GetMachine() == selectedMachine,

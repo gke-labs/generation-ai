@@ -95,12 +95,13 @@ func EstimateMachine(a Artifact, m *machines.Machine, counts map[int]map[int]int
 // hardware.
 func EstimateMachineWithPlan(a Artifact, m *machines.Machine, counts map[int]map[int]int64, isCurrent bool, opts ...machines.PricingOptions) (*pb.HardwareEstimate, Plan) {
 	est := &pb.HardwareEstimate{
-		Machine:     m.Name,
-		Description: m.Description,
-		IsGpu:       m.GPU != nil && m.GPUCount > 0,
-		CpuThreads:  int32(m.CPU.Threads),
-		RamBytes:    m.RAMBytes,
-		IsCurrent:   isCurrent,
+		Machine:           m.Name,
+		Description:       m.Description,
+		IsGpu:             m.GPU != nil && m.GPUCount > 0,
+		AcceleratorDevice: m.AcceleratorDevice(),
+		CpuThreads:        int32(m.CPU.Threads),
+		RamBytes:          m.RAMBytes,
+		IsCurrent:         isCurrent,
 	}
 	if est.IsGpu {
 		est.GpuCount = int32(m.GPUCount)
