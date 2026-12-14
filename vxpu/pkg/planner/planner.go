@@ -30,6 +30,7 @@ import (
 	"strconv"
 	"strings"
 
+	planpb "github.com/gke-labs/generation-ai/vxpu/pkg/api/plan/v1alpha1"
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/machines"
 )
@@ -82,6 +83,16 @@ type Artifact struct {
 	StepTokens int
 	// DraftBlock is how many tokens the drafter proposes in one pass.
 	DraftBlock int
+	// NumLayers is the transformer decoder layer count from manifest config, or 0 when unspecified.
+	NumLayers int
+	// HiddenSize is the model hidden dimension from manifest config, or 0 when unspecified.
+	HiddenSize int
+	// VocabSize is the model vocabulary size from manifest config, or 0 when unspecified.
+	VocabSize int
+	// NumAttentionHeads is the query attention head count from manifest config, or 0 when unspecified.
+	NumAttentionHeads int
+	// NumKeyValueHeads is the key-value head count from manifest config, or 0 when unspecified.
+	NumKeyValueHeads int
 }
 
 // CanStart reports whether a range of whole layers may start at layer
@@ -132,16 +143,21 @@ type Layer struct {
 
 // ReadArtifact takes the inventory of an artifact's manifest and binding.
 func ReadArtifact(manifestJSON, bindingJSON []byte) (Artifact, error) {
-	type topK struct {
-		NumExpertsPerTok int `json:"num_experts_per_tok"`
+	type modelCfg struct {
+		NumExpertsPerTok  int `json:"num_experts_per_tok"`
+		NumHiddenLayers   int `json:"num_hidden_layers"`
+		HiddenSize        int `json:"hidden_size"`
+		VocabSize         int `json:"vocab_size"`
+		NumAttentionHeads int `json:"num_attention_heads"`
+		NumKeyValueHeads  int `json:"num_key_value_heads"`
 	}
 	var manifest struct {
 		Tensors map[string]struct {
 			Length int64 `json:"length"`
 		} `json:"tensors"`
 		Config struct {
-			topK
-			TextConfig topK `json:"text_config"`
+			modelCfg
+			TextConfig modelCfg `json:"text_config"`
 		} `json:"config"`
 	}
 	var binding struct {
@@ -184,10 +200,15 @@ func ReadArtifact(manifestJSON, bindingJSON []byte) (Artifact, error) {
 		return n, nil
 	}
 	a := Artifact{
-		Experts:      map[int]Layer{},
-		TopK:         max(manifest.Config.NumExpertsPerTok, manifest.Config.TextConfig.NumExpertsPerTok),
-		EngramLayers: len(binding.External.Engram),
-		StepTokens:   binding.StepTokens,
+		Experts:           map[int]Layer{},
+		TopK:              max(manifest.Config.NumExpertsPerTok, manifest.Config.TextConfig.NumExpertsPerTok),
+		EngramLayers:      len(binding.External.Engram),
+		StepTokens:        binding.StepTokens,
+		NumLayers:         max(manifest.Config.NumHiddenLayers, manifest.Config.TextConfig.NumHiddenLayers),
+		HiddenSize:        max(manifest.Config.HiddenSize, manifest.Config.TextConfig.HiddenSize),
+		VocabSize:         max(manifest.Config.VocabSize, manifest.Config.TextConfig.VocabSize),
+		NumAttentionHeads: max(manifest.Config.NumAttentionHeads, manifest.Config.TextConfig.NumAttentionHeads),
+		NumKeyValueHeads:  max(manifest.Config.NumKeyValueHeads, manifest.Config.TextConfig.NumKeyValueHeads),
 	}
 	if binding.Draft != nil {
 		a.DraftBlock = binding.Draft.Block
@@ -258,9 +279,11 @@ type Plan struct {
 	// Paged is the layers whose experts fit no machine's RAM: they stay
 	// on the engine, paged from its disk (which the cost model does not
 	// price).
-	Paged      []int      `json:"paged_layers,omitempty"`
-	Reasons    []string   `json:"reasons"`
-	Prediction Prediction `json:"prediction"`
+	Paged []int `json:"paged_layers,omitempty"`
+	// Sharding is the multi-chip tensor-sharding plan chosen for a multi-chip TPU host, or nil for single-device execution.
+	Sharding   *planpb.ShardingPlan `json:"sharding,omitempty"`
+	Reasons    []string             `json:"reasons"`
+	Prediction Prediction           `json:"prediction"`
 	// CostModel holds the resolved per-layer hardware cost parameters backing Prediction.
 	CostModel StepCostModel `json:"-"`
 }
@@ -271,6 +294,105 @@ type Executor struct {
 	Probe   *pb.Probe
 }
 
+func tpuPerChipWeightBudget(m *machines.Machine) int64 {
+	if m == nil || m.GPU == nil {
+		return 0
+	}
+	return int64(singleGPUFitFraction * float64(m.GPU.MemoryBytes))
+}
+
+func tpuHBMWeightBudget(m *machines.Machine) int64 {
+	if m == nil || m.GPU == nil || m.GPUCount <= 0 {
+		return 0
+	}
+	chips := 1
+	if m.HasTPUInterconnect() {
+		chips = m.GPUCount
+	}
+	return int64(chips) * tpuPerChipWeightBudget(m)
+}
+
+func defaultTPUTensorParallelRules() []*planpb.TensorShardingRule {
+	return []*planpb.TensorShardingRule{
+		{Pattern: "*.embed_tokens.weight", PartitionSpec: []string{"model", ""}},
+		{Pattern: "*.q_proj.weight", PartitionSpec: []string{"model", ""}},
+		{Pattern: "*.k_proj.weight", PartitionSpec: []string{"model", ""}},
+		{Pattern: "*.v_proj.weight", PartitionSpec: []string{"model", ""}},
+		{Pattern: "*.o_proj.weight", PartitionSpec: []string{"", "model"}},
+		{Pattern: "*.gate_proj.weight", PartitionSpec: []string{"model", ""}},
+		{Pattern: "*.up_proj.weight", PartitionSpec: []string{"model", ""}},
+		{Pattern: "*.down_proj.weight", PartitionSpec: []string{"", "model"}},
+		{Pattern: "lm_head.weight", PartitionSpec: []string{"model", ""}},
+	}
+}
+
+// PlanTPUSharding chooses a single-host multi-chip tensor-parallel sharding
+// plan for artifact a on a multi-chip Cloud TPU machine m. It evaluates every
+// power-of-two tensor-parallel degree dividing m.GPUCount (and dividing
+// a.NumAttentionHeads and a.NumKeyValueHeads when known) whose aggregate HBM
+// budget holds a.DenseBytes, prices each degree using the TPU HBM/BF16 roofline
+// plus ICI collective cost, and returns nil when single-chip execution is best,
+// when no valid degree fits, or when m has no TPU ICI interconnect.
+func PlanTPUSharding(a Artifact, m *machines.Machine) *planpb.ShardingPlan {
+	if m == nil || !m.HasTPUInterconnect() || m.GPU == nil {
+		return nil
+	}
+	perChipBudget := tpuPerChipWeightBudget(m)
+	bestTP := 0
+	bestMs := 0.0
+	for tp := 1; tp <= m.GPUCount; tp *= 2 {
+		if m.GPUCount%tp != 0 {
+			continue
+		}
+		if tp > 1 && a.NumAttentionHeads > 0 && a.NumAttentionHeads%tp != 0 {
+			continue
+		}
+		if tp > 1 && a.NumKeyValueHeads > 0 && a.NumKeyValueHeads%tp != 0 {
+			continue
+		}
+		if a.DenseBytes > int64(tp)*perChipBudget {
+			continue
+		}
+		msVal := tpuDenseStepMs(a, m, tp)
+		if bestTP == 0 || msVal < bestMs {
+			bestTP = tp
+			bestMs = msVal
+		}
+	}
+	if bestTP <= 1 {
+		return nil
+	}
+	meshShape := []int32{int32(bestTP)}
+	meshAxes := []string{"model"}
+	if replica := m.GPUCount / bestTP; replica > 1 {
+		meshShape = []int32{int32(replica), int32(bestTP)}
+		meshAxes = []string{"data", "model"}
+	}
+	return &planpb.ShardingPlan{
+		Strategy:             planpb.ShardingStrategy_SHARDING_STRATEGY_TENSOR_PARALLEL,
+		ChipCount:            int32(m.GPUCount),
+		Topology:             m.Interconnect.Topology,
+		MeshShape:            meshShape,
+		MeshAxes:             meshAxes,
+		TensorParallelDegree: int32(bestTP),
+		TensorRules:          defaultTPUTensorParallelRules(),
+	}
+}
+
+// PlanTPUShardingFromJSON reads artifact metadata from manifest and binding JSON
+// and returns the planned multi-chip TPU sharding plan for m, or (nil, nil) when
+// m has no TPU ICI interconnect or either payload is empty.
+func PlanTPUShardingFromJSON(manifestJSON, bindingJSON []byte, m *machines.Machine) (*planpb.ShardingPlan, error) {
+	if m == nil || !m.HasTPUInterconnect() || len(manifestJSON) == 0 || len(bindingJSON) == 0 {
+		return nil, nil
+	}
+	art, err := ReadArtifact(manifestJSON, bindingJSON)
+	if err != nil {
+		return nil, fmt.Errorf("read artifact for TPU sharding: %w", err)
+	}
+	return PlanTPUSharding(art, m), nil
+}
+
 // Choose plans a load of artifact for an engine on the machine probe
 // describes (nil: unknown), with others the free executors it may spread
 // the experts over, given the model's recorded decode selections (layer
@@ -279,9 +401,21 @@ type Executor struct {
 func Choose(a Artifact, probe *pb.Probe, others []Executor, counts map[int]map[int]int64,
 	hints map[string]string) Plan {
 	p := Plan{Switches: map[string]string{}}
+	if probe != nil && probe.Gpu != "" && probe.GpuCount > 0 {
+		if m := machines.Match(probe); m != nil && m.HasTPUInterconnect() {
+			if sharding := PlanTPUSharding(a, m); sharding != nil {
+				p.Sharding = sharding
+				tp := int(sharding.TensorParallelDegree)
+				p.Reasons = append(p.Reasons, fmt.Sprintf(
+					"TPU sharding: %d-way tensor parallel across %dx %s (%s ICI mesh %v); %.1f GB dense weights across %.1f GB aggregate HBM budget",
+					tp, m.GPUCount, m.GPU.Name, m.Interconnect.Topology, sharding.MeshShape,
+					gb(a.DenseBytes), gb(int64(tp)*tpuPerChipWeightBudget(m))))
+			}
+		}
+	}
 	if len(a.Experts) == 0 {
 		p.Reasons = append(p.Reasons, "experts: the model has no routed experts held outside its graphs")
-		sent := Plan{Switches: maps.Clone(p.Switches)}
+		sent := Plan{Switches: maps.Clone(p.Switches), Sharding: p.Sharding}
 		maps.Copy(sent.Switches, hints)
 		p.Prediction, p.CostModel = PredictWithCostModel(a, sent, probe, nil, counts)
 		return p
@@ -300,7 +434,7 @@ func Choose(a Artifact, probe *pb.Probe, others []Executor, counts map[int]map[i
 	}
 	// predicted as the executor will run it: the registered plan's
 	// switches (hints) win over the planner's, as the router applies them
-	sent := Plan{Switches: maps.Clone(p.Switches), ExpertExecutors: p.ExpertExecutors}
+	sent := Plan{Switches: maps.Clone(p.Switches), ExpertExecutors: p.ExpertExecutors, Sharding: p.Sharding}
 	maps.Copy(sent.Switches, hints)
 	p.Prediction, p.CostModel = PredictWithCostModel(a, sent, probe, machinesOf, counts)
 	return p

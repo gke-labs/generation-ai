@@ -338,6 +338,17 @@ func buildCostModelOverheads(
 			matchHost:     false,
 		})
 	}
+	if cm.ICICollectiveMs > 0 {
+		iciNode := newOverheadNode(
+			"overhead-ici",
+			fmt.Sprintf("TPU ICI collectives (%d-way TP)", cm.TensorParallelDegree),
+			"inter-chip all_reduce and all_gather across TPU ICI mesh",
+			cm.DenseDevice,
+			cm.ICICollectiveMs,
+		)
+		iciNode.Bottleneck = pb.ExplainBottleneck_EXPLAIN_BOTTLENECK_NETWORK
+		rootOverheads = append(rootOverheads, iciNode)
+	}
 	return bySeg, rootOverheads
 }
 

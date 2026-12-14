@@ -1085,6 +1085,26 @@ decode segments with PyTorch's `openxla` backend. During generation, the engine
 triggers an XLA sync barrier after prefill and after each decode step to
 materialize KV-cache updates and keep compiled HLO graphs bounded per step.
 
+**Multi-chip TPU ICI cost model and tensor sharding (#1180).** Single-host
+multi-chip Cloud TPU catalog entries record each host's Inter-Chip Interconnect
+(ICI) topology, per-link bandwidth, bisection bandwidth, and hop latency
+alongside its per-chip HBM and BF16 specifications.
+
+When planning for a multi-chip TPU host, the Go planner checks dense weight fit
+against the host's aggregate HBM budget across chips rather than a single chip.
+It evaluates every power-of-two tensor-parallel degree that divides the host
+chip count and the model's attention and key-value head counts. For each
+feasible degree, the planner scales aggregate HBM bandwidth and effective BF16
+compute by the shard count and adds ICI collective latency for activation
+reductions in each layer and embedding plus final logit gathering. Each
+collective uses an alpha-beta ring model combining fixed launch overhead, ring
+hop latency, and message volume over effective ICI bandwidth.
+
+The planner encodes the chosen device mesh and per-tensor partition rules in
+the plan file's sharding plan and folds that sharding plan into the canonical
+plan hash. Recording explicit mesh axes and tensor partition specifications in
+Go keeps future Python SPMD executors free of sharding heuristics.
+
 **Machine discovery and verification (#663).** The coordinator queries the
 agent (`DescribeMachine`) to learn the machine's hardware facts and the
 executor's software version (`Probe.software_version`) before assigning work. In

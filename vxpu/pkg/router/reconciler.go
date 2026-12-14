@@ -35,6 +35,8 @@ import (
 	planpb "github.com/gke-labs/generation-ai/vxpu/pkg/api/plan/v1alpha1"
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/kernelplan"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/machines"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/planner"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/weightstore"
 )
 
@@ -1866,6 +1868,10 @@ func emitPlanForExecutorInfo(ctx context.Context, info *executorInfo, agentClien
 	if store != nil && softwareVersion != "" {
 		planStore = store
 	}
+	sharding, err := planner.PlanTPUShardingFromJSON([]byte(req.ManifestJson), []byte(req.BindingJson), executorCatalogMachine(info))
+	if err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "plan emit: %v", err)
+	}
 	planFile, err := kernelplan.PlanArtifact(ctx, kernelplan.EmitOptions{
 		ManifestBytes: []byte(req.ManifestJson),
 		BindingBytes:  []byte(req.BindingJson),
@@ -1875,6 +1881,7 @@ func emitPlanForExecutorInfo(ctx context.Context, info *executorInfo, agentClien
 		MachineKind:   machineKind,
 		Goal:          req.Goal,
 		Store:         planStore,
+		Sharding:      sharding,
 	})
 	if err != nil {
 		if stderrors.Is(err, kernelplan.ErrSoftwareVersionRequired) {
@@ -1904,6 +1911,16 @@ func executorSoftwareVersion(ctx context.Context, agentClient pb.AgentClient, in
 		return strings.TrimSpace(info.Probe.GetSoftwareVersion()), nil
 	}
 	return "", nil
+}
+
+func executorCatalogMachine(info *executorInfo) *machines.Machine {
+	if info == nil {
+		return nil
+	}
+	if info.Machine != nil {
+		return info.Machine
+	}
+	return machines.Match(info.Probe)
 }
 
 // executorMachineKind derives the target hardware identifier for planning from

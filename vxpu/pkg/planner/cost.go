@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"strconv"
 
+	planpb "github.com/gke-labs/generation-ai/vxpu/pkg/api/plan/v1alpha1"
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/machines"
 )
@@ -58,12 +59,21 @@ const (
 	// expert kernel reaches, where it was not measured on the machine:
 	// 209 of 288 GB/s on a g4-standard-96, 121 of 154 on a c3d-standard-60.
 	cpuKernelEfficiency  = 0.73
-	tpuComputeEfficiency = 0.65  // effective BF16 systolic array utilization for XLA-compiled dense matmuls
-	crossingMs           = 0.012 // per host op: the GPU's flag to the step host and the reply's back (#409: GPU events less host time)
-	engramMs             = 1.0   // per n-gram lookup: the host-parallel gather of a token's rows (#366; 2.0 ms for 2 on the L4 run)
-	gpuExpertsMs         = 0.14  // per layer with GPU experts in the step graph: their kernels and the combine
-	gpuExpertsNodesMs    = 0.11  // the same, node by node
-	peerGPUMs            = 0.15  // per layer with experts on a GPU other than the engine's
+	tpuComputeEfficiency = 0.65 // effective BF16 systolic array utilization for XLA-compiled dense matmuls
+	// iciBandwidthEfficiency is the share of nominal Cloud TPU ICI link or
+	// bisection bandwidth achieved by XLA ring collectives.
+	iciBandwidthEfficiency = 0.85
+	// iciCollectiveOverheadMs is the fixed XLA collective launch and barrier
+	// synchronization overhead per ICI collective in milliseconds.
+	iciCollectiveOverheadMs = 0.005
+	defaultTPULayers        = 32
+	defaultTPUHiddenSize    = 4096
+	defaultTPUVocabSize     = 128000
+	crossingMs              = 0.012 // per host op: the GPU's flag to the step host and the reply's back (#409: GPU events less host time)
+	engramMs                = 1.0   // per n-gram lookup: the host-parallel gather of a token's rows (#366; 2.0 ms for 2 on the L4 run)
+	gpuExpertsMs            = 0.14  // per layer with GPU experts in the step graph: their kernels and the combine
+	gpuExpertsNodesMs       = 0.11  // the same, node by node
+	peerGPUMs               = 0.15  // per layer with experts on a GPU other than the engine's
 	// remoteMs is the wire per layer on another executor: the network both
 	// ways, serialization, the server reading the request (#409: 1.10 ms
 	// measured between a g2-standard-24 and a c3d-standard-60 in one zone).
@@ -120,6 +130,10 @@ type StepCostModel struct {
 	EngramMs float64
 	// SegmentMs is the fixed launch overhead per dense segment when StepGraph is false.
 	SegmentMs float64
+	// TensorParallelDegree is the number of TPU chips participating in tensor-parallel sharding (1 when unsharded).
+	TensorParallelDegree int
+	// ICICollectiveMs is the modeled per-step Cloud TPU ICI collective latency in milliseconds.
+	ICICollectiveMs float64
 	// LayerExperts maps each external expert layer index to its modeled cost and placement.
 	LayerExperts map[int]LayerExpertCost
 }
@@ -170,15 +184,29 @@ func PredictWithCostModel(a Artifact, p Plan, engine *pb.Probe, others map[strin
 
 	// dense
 	if gpu {
-		bw := gemvBandwidth(m)
-		effBF16 := effectiveBF16FLOPS(m)
+		tp := 1
+		if tpu && m.HasTPUInterconnect() &&
+			p.Sharding != nil &&
+			p.Sharding.Strategy == planpb.ShardingStrategy_SHARDING_STRATEGY_TENSOR_PARALLEL &&
+			p.Sharding.TensorParallelDegree > 1 {
+			tp = min(int(p.Sharding.TensorParallelDegree), m.GPUCount)
+		}
+		bw := float64(tp) * gemvBandwidth(m)
+		effBF16 := float64(tp) * effectiveBF16FLOPS(m)
 		cm.DenseBytesPerSec = bw
 		cm.DenseBF16FLOPS = effBF16
+		cm.TensorParallelDegree = tp
 		cm.DenseDevice = formatGPUDevice(m)
 		bytes := a.DecodeFP8Bytes + a.DecodeOtherBytes
 		denseMs, computeBound := denseRooflineMs(bytes, denseFLOPsPerToken(a), bw, effBF16)
 		pr.Parts["dense"] = denseMs
 		switch {
+		case tpu && tp > 1 && m.GPU.PeakComputeFLOPS != nil && m.GPU.PeakComputeFLOPS.BF16 > 0 && computeBound:
+			pr.Basis = append(pr.Basis, fmt.Sprintf("dense: %.1f GB a step (%d-way TP, BF16 compute-bound at %.0f TFLOP/s effective, %.0f GB/s aggregate HBM) on %dx %s",
+				gb(bytes), tp, effBF16/1e12, gb(int64(bw)), m.GPUCount, m.GPU.Name))
+		case tpu && tp > 1 && m.GPU.PeakComputeFLOPS != nil && m.GPU.PeakComputeFLOPS.BF16 > 0:
+			pr.Basis = append(pr.Basis, fmt.Sprintf("dense: %.1f GB a step (%d-way TP) at %.0f GB/s aggregate HBM (%.0f TFLOP/s BF16 peak) on %dx %s",
+				gb(bytes), tp, gb(int64(bw)), float64(tp)*m.GPU.PeakComputeFLOPS.BF16/1e12, m.GPUCount, m.GPU.Name))
 		case tpu && m.GPU.PeakComputeFLOPS != nil && m.GPU.PeakComputeFLOPS.BF16 > 0 && computeBound:
 			pr.Basis = append(pr.Basis, fmt.Sprintf("dense: %.1f GB a step (BF16 compute-bound at %.0f TFLOP/s effective, %.0f GB/s HBM) on %s",
 				gb(bytes), effBF16/1e12, gb(int64(bw)), m.GPU.Name))
@@ -191,6 +219,12 @@ func PredictWithCostModel(a Artifact, p Plan, engine *pb.Probe, others map[strin
 		default:
 			pr.Basis = append(pr.Basis, fmt.Sprintf("dense: %.1f GB a step at %.0f GB/s on %s",
 				gb(bytes), gb(int64(bw)), m.GPU.Name))
+		}
+		if tpu && tp > 1 {
+			iciMs, iciDesc := tpuICIStepMs(a, m, tp)
+			pr.Parts["ici"] = iciMs
+			cm.ICICollectiveMs = iciMs
+			pr.Basis = append(pr.Basis, iciDesc)
 		}
 	} else {
 		bw, basis := cpuDenseBandwidth(m)
@@ -440,4 +474,97 @@ func denseRooflineMs(bytes int64, flops, bytesPerSec, effBF16FLOPS float64) (flo
 		return compMs, true
 	}
 	return memMs, false
+}
+
+func iciEffectiveBandwidth(tp int, ic *machines.Interconnect) float64 {
+	if ic == nil || tp <= 1 {
+		return 0
+	}
+	bw := ic.LinkBandwidthBytesPerSec
+	if tp >= 4 {
+		if ic.BisectionBandwidthBytesPerSec > 0 {
+			bw = ic.BisectionBandwidthBytesPerSec
+		}
+		if ic.LinkBandwidthBytesPerSec > 0 && 2*ic.LinkBandwidthBytesPerSec < bw {
+			bw = 2 * ic.LinkBandwidthBytesPerSec
+		}
+	}
+	return iciBandwidthEfficiency * bw
+}
+
+func iciAllReduceMs(bytes int64, tp int, ic *machines.Interconnect) float64 {
+	if tp <= 1 || ic == nil {
+		return 0
+	}
+	effBW := iciEffectiveBandwidth(tp, ic)
+	ringHops := (tp + 1) / 2
+	hopMs := ic.HopLatencyNs / 1e6
+	vol := 2.0 * float64(bytes) * float64(tp-1) / float64(tp)
+	transferMs := 0.0
+	if effBW > 0 && vol > 0 {
+		transferMs = 1e3 * vol / effBW
+	}
+	return iciCollectiveOverheadMs + float64(2*ringHops)*hopMs + transferMs
+}
+
+func iciAllGatherMs(bytes int64, tp int, ic *machines.Interconnect) float64 {
+	if tp <= 1 || ic == nil {
+		return 0
+	}
+	effBW := iciEffectiveBandwidth(tp, ic)
+	ringHops := (tp + 1) / 2
+	hopMs := ic.HopLatencyNs / 1e6
+	vol := float64(bytes) * float64(tp-1) / float64(tp)
+	transferMs := 0.0
+	if effBW > 0 && vol > 0 {
+		transferMs = 1e3 * vol / effBW
+	}
+	return iciCollectiveOverheadMs + float64(ringHops)*hopMs + transferMs
+}
+
+func tpuICILayerCount(a Artifact) int {
+	if a.NumLayers > 0 {
+		return a.NumLayers
+	}
+	if len(a.Experts) > 0 {
+		return len(a.Experts)
+	}
+	return defaultTPULayers
+}
+
+func tpuICIStepMs(a Artifact, m *machines.Machine, tp int) (float64, string) {
+	if m == nil || m.Interconnect == nil || tp <= 1 {
+		return 0, ""
+	}
+	layers := tpuICILayerCount(a)
+	hidden := a.HiddenSize
+	if hidden <= 0 {
+		hidden = defaultTPUHiddenSize
+	}
+	vocab := a.VocabSize
+	if vocab <= 0 {
+		vocab = defaultTPUVocabSize
+	}
+	actBytes := int64(hidden) * 2
+	logitBytes := int64(vocab) * 2
+
+	allReduceCount := 2*layers + 1
+	totalMs := float64(allReduceCount)*iciAllReduceMs(actBytes, tp, m.Interconnect) +
+		iciAllGatherMs(logitBytes, tp, m.Interconnect)
+	effBW := iciEffectiveBandwidth(tp, m.Interconnect)
+	desc := fmt.Sprintf("ici: %.2f ms a step (%d layers × 2 all_reduce + embed all_reduce + lm_head all_gather across %d-way TP on %s ICI at %.0f GB/s eff)",
+		totalMs, layers, tp, m.Interconnect.Topology, effBW/1e9)
+	return totalMs, desc
+}
+
+func tpuDenseStepMs(a Artifact, m *machines.Machine, tp int) float64 {
+	bw := float64(tp) * gemvBandwidth(m)
+	effBF16 := float64(tp) * effectiveBF16FLOPS(m)
+	bytes := a.DecodeFP8Bytes + a.DecodeOtherBytes
+	denseMs, _ := denseRooflineMs(bytes, denseFLOPsPerToken(a), bw, effBF16)
+	if tp > 1 {
+		iciMs, _ := tpuICIStepMs(a, m, tp)
+		denseMs += iciMs
+	}
+	return denseMs
 }

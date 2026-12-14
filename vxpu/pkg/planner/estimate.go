@@ -19,6 +19,7 @@ import (
 	"math"
 	"sort"
 
+	planpb "github.com/gke-labs/generation-ai/vxpu/pkg/api/plan/v1alpha1"
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/machines"
 )
@@ -149,14 +150,16 @@ func EstimateMachineWithPlan(a Artifact, m *machines.Machine, counts map[int]map
 
 func singleMachineInfeasibleReason(a Artifact, m *machines.Machine, plan Plan, isGPU bool) string {
 	if isGPU {
-		gpuBudget := int64(singleGPUFitFraction * float64(m.GPU.MemoryBytes))
-		if a.DenseBytes > gpuBudget {
-			if m.IsTPU() {
-				return fmt.Sprintf("%.1f GB of dense weights exceed %.1f GB per-TPU budget (%.1f GB TPU HBM)",
+		if m.IsTPU() {
+			if reason := tpuDenseInfeasibleReason(a, m, plan.Sharding); reason != "" {
+				return reason
+			}
+		} else {
+			gpuBudget := int64(singleGPUFitFraction * float64(m.GPU.MemoryBytes))
+			if a.DenseBytes > gpuBudget {
+				return fmt.Sprintf("%.1f GB of dense weights exceed %.1f GB per-GPU budget (%.1f GB GPU)",
 					gb(a.DenseBytes), gb(gpuBudget), gb(m.GPU.MemoryBytes))
 			}
-			return fmt.Sprintf("%.1f GB of dense weights exceed %.1f GB per-GPU budget (%.1f GB GPU)",
-				gb(a.DenseBytes), gb(gpuBudget), gb(m.GPU.MemoryBytes))
 		}
 		if len(plan.Paged) > 0 {
 			return fmt.Sprintf("experts of %d of %d layers exceed %.1f GB RAM budget (%.1f GB RAM)",
@@ -177,6 +180,26 @@ func singleMachineInfeasibleReason(a Artifact, m *machines.Machine, plan Plan, i
 		remaining := max(int64(0), budget-a.DenseBytes)
 		return fmt.Sprintf("experts of %d of %d layers exceed %.1f GB remaining RAM budget after %.1f GB dense weights (%.1f GB RAM)",
 			len(plan.Paged), len(a.Experts), gb(remaining), gb(a.DenseBytes), gb(m.RAMBytes))
+	}
+	return ""
+}
+
+func tpuDenseInfeasibleReason(a Artifact, m *machines.Machine, sharding *planpb.ShardingPlan) string {
+	if m == nil || !m.IsTPU() || m.GPU == nil {
+		return ""
+	}
+	budget := tpuHBMWeightBudget(m)
+	if a.DenseBytes > budget {
+		if m.HasTPUInterconnect() {
+			return fmt.Sprintf("%.1f GB of dense weights exceed %.1f GB aggregate TPU budget (%dx %.1f GB TPU HBM)",
+				gb(a.DenseBytes), gb(budget), m.GPUCount, gb(m.GPU.MemoryBytes))
+		}
+		return fmt.Sprintf("%.1f GB of dense weights exceed %.1f GB per-TPU budget (%.1f GB TPU HBM)",
+			gb(a.DenseBytes), gb(budget), gb(m.GPU.MemoryBytes))
+	}
+	if m.HasTPUInterconnect() && a.DenseBytes > tpuPerChipWeightBudget(m) && sharding == nil {
+		return fmt.Sprintf("%.1f GB of dense weights exceed %.1f GB per-TPU budget and no valid tensor-parallel sharding fits %dx %.1f GB TPU HBM",
+			gb(a.DenseBytes), gb(tpuPerChipWeightBudget(m)), m.GPUCount, gb(m.GPU.MemoryBytes))
 	}
 	return ""
 }

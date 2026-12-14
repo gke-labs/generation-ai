@@ -287,4 +287,71 @@ func TestEstimateCatalog_TPUMachines(t *testing.T) {
 		t.Errorf("expected ct6e-standard-1t (%.1f tok/s) > ct5lp-hightpu-1t (%.1f tok/s)",
 			v6eSmall.TokensPerSec, v5eSmall.TokensPerSec)
 	}
+
+	// 32 GB dense model exceeds both 1-chip v5e (16 GiB) and 1-chip v6e (32 GiB * 0.85),
+	// but fits 4-chip and 8-chip TPU hosts via multi-chip tensor sharding.
+	large30B := Artifact{
+		DenseBytes:       32_000_000_000,
+		DecodeOtherBytes: 32_000_000_000,
+		NumLayers:        48,
+		HiddenSize:       4096,
+		Experts:          map[int]Layer{},
+	}
+	ests := EstimateCatalog(large30B, "", nil)
+	byName := make(map[string]*pb.HardwareEstimate, len(ests))
+	for _, e := range ests {
+		byName[e.Machine] = e
+	}
+	for _, single := range []string{"ct5lp-hightpu-1t", "ct6e-standard-1t"} {
+		if byName[single].Fits || !strings.Contains(byName[single].InfeasibleReason, "per-TPU budget") {
+			t.Errorf("%s should be infeasible for 32 GB model: %+v", single, byName[single])
+		}
+	}
+	for _, multi := range []string{"ct5lp-hightpu-4t", "ct5lp-hightpu-8t", "ct6e-standard-4t", "ct6e-standard-8t"} {
+		if !byName[multi].Fits || byName[multi].TokensPerSec <= 0 {
+			t.Errorf("%s should fit 32 GB model via multi-chip TPU sharding: %+v", multi, byName[multi])
+		}
+	}
+	if byName["ct6e-standard-8t"].TokensPerSec <= byName["ct6e-standard-4t"].TokensPerSec {
+		t.Errorf("expected ct6e-standard-8t (%.1f tok/s) > ct6e-standard-4t (%.1f tok/s)",
+			byName["ct6e-standard-8t"].TokensPerSec, byName["ct6e-standard-4t"].TokensPerSec)
+	}
+
+	// 150 GB model exceeds 4x v6e aggregate HBM (108.8 GiB) but fits 8x v6e (217.6 GiB).
+	huge := Artifact{
+		DenseBytes:       150_000_000_000,
+		DecodeOtherBytes: 150_000_000_000,
+		NumLayers:        64,
+		HiddenSize:       8192,
+		Experts:          map[int]Layer{},
+	}
+	v6e4, _ := machines.Lookup("ct6e-standard-4t")
+	v6e8, _ := machines.Lookup("ct6e-standard-8t")
+	est4 := EstimateMachine(huge, v6e4, nil, false)
+	est8, plan8 := EstimateMachineWithPlan(huge, v6e8, nil, false)
+	if est4.Fits || !strings.Contains(est4.InfeasibleReason, "aggregate TPU budget") {
+		t.Errorf("ct6e-standard-4t should fail aggregate TPU budget for 150 GB model: %+v", est4)
+	}
+	if !est8.Fits || plan8.Sharding == nil || plan8.Sharding.TensorParallelDegree != 8 {
+		t.Errorf("ct6e-standard-8t should fit 150 GB model with 8-way TP: est=%+v sharding=%+v", est8, plan8.Sharding)
+	}
+
+	// Candidates on a mixed 1-chip + 4-chip TPU fleet selects the 4-chip sharded layout.
+	v5e4, _ := machines.Lookup("ct5lp-hightpu-4t")
+	cands := Candidates(large30B, []Node{
+		{Name: "tpu-1", Probe: machines.ProbeOf(v5e)},
+		{Name: "tpu-4", Probe: machines.ProbeOf(v5e4)},
+	}, nil)
+	if len(cands) != 2 || cands[0].Infeasible != "" || cands[0].Placements[0].Machine != "ct5lp-hightpu-4t" {
+		t.Fatalf("expected ct5lp-hightpu-4t feasible first, got %+v", cands)
+	}
+	if cands[0].Plan == nil || cands[0].Plan.Sharding == nil || cands[0].Plan.Sharding.TensorParallelDegree != 4 {
+		t.Errorf("expected 4-way TPU sharding plan on winner: %+v", cands[0].Plan)
+	}
+	if _, hasCUDA := cands[0].Plan.Switches["VXPU_STEP_GRAPH"]; hasCUDA {
+		t.Errorf("TPU candidate must not emit CUDA switches: %v", cands[0].Plan.Switches)
+	}
+	if cands[1].Infeasible == "" {
+		t.Errorf("expected 1-chip TPU candidate to be infeasible for 32 GB model: %+v", cands[1])
+	}
 }
