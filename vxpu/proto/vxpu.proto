@@ -834,6 +834,26 @@ enum InstancePhase {
   INSTANCE_PHASE_FAILED = 6;
 }
 
+// ModelHardwareSummary aggregates active executor count and live decode
+// performance for one model on a single hardware profile (matched catalog
+// machine or probed accelerator kind).
+message ModelHardwareSummary {
+  // Machine is the matched catalog machine type name (such as "g2-standard-8" or "ct6e-standard-1t"), when known.
+  string machine = 1;
+  // MachineKind is the probed hardware identifier (such as "gpu:nvidia l4", "tpu:cloud tpu v6e", or "cpu:..."), when known.
+  string machine_kind = 2;
+  // Accelerator summarizes the accelerator count and model (such as "1x NVIDIA L4" or "1x Cloud TPU v6e"), or host CPU on pure-CPU machines.
+  string accelerator = 3;
+  // Device is the accelerator device category ("cuda", "tpu", or "cpu"), when known.
+  string device = 4;
+  // ExecutorCount is the number of active executor instances tracking this model on this hardware profile.
+  int32 executor_count = 5;
+  // BestMeasuredTokPerSec is the highest observed live single-stream decode throughput in tokens per second on this hardware profile, or 0 when unmeasured.
+  double best_measured_tok_per_sec = 6;
+  // BestMeasuredMsPerToken is the single-stream decode latency in milliseconds per token corresponding to best_measured_tok_per_sec, or 0 when unmeasured.
+  double best_measured_ms_per_token = 7;
+}
+
 // FleetModel describes one registered or active model known to the router.
 // Operational status lives on each physical instance rather than on the model,
 // so different physical plans are never aggregated together.
@@ -856,6 +876,10 @@ message FleetModel {
   int32 active_executor_count = 8;
   // BestMeasuredTokPerSec is the highest measured single-stream decode throughput in tokens per second from live traffic on this model, or 0 when unmeasured.
   double best_measured_tok_per_sec = 9;
+  // ActiveHardware lists per-hardware executor counts and live decode
+  // throughput across every distinct GPU, TPU, or CPU profile currently
+  // serving this model (instances in INSTANCE_PHASE_PASSED).
+  repeated ModelHardwareSummary active_hardware = 10;
 }
 
 // FleetInstance describes one physical model instance tracked by the router.
@@ -888,9 +912,9 @@ message FleetInstance {
   bool has_estimates = 13;
   // ModelSlug is the deterministic URL-safe slug of the model served by this instance, when model is known.
   string model_slug = 14;
-  // Machine is the matched catalog machine type name (such as "g2-standard-8"), when known.
+  // Machine is the matched catalog machine type name (such as "g2-standard-8" or "ct6e-standard-1t"), when known.
   string machine = 15;
-  // Accelerator summarizes the GPU count and card model (such as "1x NVIDIA L4"), when known.
+  // Accelerator summarizes the accelerator count and model (such as "1x NVIDIA L4" or "1x Cloud TPU v6e"), when known.
   string accelerator = 16;
   // MeasuredTokPerSec is the observed single-stream decode throughput in tokens per second from live traffic on this executor, or 0 when unmeasured.
   double measured_tok_per_sec = 17;
@@ -905,6 +929,8 @@ message FleetInstance {
   // TargetPlanHash is the canonical plan_hash of the optimal compiled plan the
   // reconciler is building packages for while ServingFallback is true.
   string target_plan_hash = 21;
+  // Device is the accelerator device category ("cuda", "tpu", or "cpu") of this executor, when known.
+  string device = 22;
 }
 
 // RouterStatus is the read-only snapshot of the router's models and physical instances
@@ -919,23 +945,23 @@ message RouterStatus {
 // HardwareEstimate records the planner's estimated decode performance and cost
 // for running one model instance on a single machine type from the catalog.
 message HardwareEstimate {
-  // Machine is the catalog machine type name (such as "g2-standard-8" or "c3d-standard-60").
+  // Machine is the catalog machine type name (such as "g2-standard-8", "ct6e-standard-1t", or "c3d-standard-60").
   string machine = 1;
   // Description summarizes the machine configuration from the catalog.
   string description = 2;
-  // IsGpu reports whether the machine includes at least one GPU accelerator. When false, the machine is pure-CPU.
+  // IsGpu reports whether the machine includes at least one accelerator (GPU or TPU). When false, the machine is pure-CPU.
   bool is_gpu = 3;
-  // Accelerator names the GPU count and card model (such as "1x NVIDIA L4"), or is empty on pure-CPU machines.
+  // Accelerator names the accelerator count and model (such as "1x NVIDIA L4" or "1x Cloud TPU v6e"), or is empty on pure-CPU machines.
   string accelerator = 4;
   // CpuThreads is the host CPU thread count from the catalog.
   int32 cpu_threads = 5;
   // RamBytes is the host RAM capacity in bytes from the catalog.
   int64 ram_bytes = 6;
-  // GpuMemoryBytes is the per-card GPU memory in bytes, or 0 on pure-CPU machines.
+  // GpuMemoryBytes is the per-card GPU or per-chip TPU memory in bytes, or 0 on pure-CPU machines.
   int64 gpu_memory_bytes = 7;
-  // GpuCount is the number of GPU cards on the machine, or 0 on pure-CPU machines.
+  // GpuCount is the number of GPU cards or TPU chips on the machine, or 0 on pure-CPU machines.
   int32 gpu_count = 8;
-  // IsCurrent reports whether this catalog entry matches the hardware the instance is currently running on.
+  // IsCurrent reports whether this catalog entry matches an active executor running this instance or model.
   bool is_current = 9;
   // Fits reports whether the model fits within this machine's memory budgets.
   bool fits = 10;
@@ -957,6 +983,8 @@ message HardwareEstimate {
   repeated string basis = 18;
   // PriceBasis describes how on_demand_usd_per_hour was derived for owned or leased hardware (such as "owned (3y + 155W @ $0.20/kWh)"), or is empty for direct cloud catalog pricing.
   string price_basis = 19;
+  // AcceleratorDevice is the accelerator device category ("cuda", "tpu", or "cpu").
+  string accelerator_device = 20;
 }
 
 // InstanceEstimates is the read-only hardware performance comparison for one
@@ -1056,6 +1084,10 @@ message MeasuredHardwarePoint {
   double percent_of_floor = 8;
   // IsSpeculative reports whether this measurement used speculative decoding.
   bool is_speculative = 9;
+  // Device is the accelerator device category ("cuda", "tpu", or "cpu") of this measurement, when known.
+  string device = 10;
+  // InstanceKey is the physical executor instance key when source is "live", or empty for benchmark summaries.
+  string instance_key = 11;
 }
 
 // ModelDetail is the read-only model-centric payload served at GET /models/{slug}
@@ -1075,11 +1107,9 @@ message ModelDetail {
   int64 expert_bytes = 6;
   // ActiveDecodeBytes is the estimated weight bytes read during one single-token decode step, when known.
   int64 active_decode_bytes = 7;
-  // CurrentMachine is the catalog machine name of an active executor for this model, when matched.
-  string current_machine = 8;
-  // CurrentMachineKind is the hardware identifier of an active executor for this model, when known.
-  string current_machine_kind = 9;
-  // Estimates lists the planner's predicted performance across catalog GPU and CPU machines.
+  reserved 8, 9;
+  reserved "current_machine", "current_machine_kind";
+  // Estimates lists the planner's predicted performance across catalog GPU, TPU, and CPU machines.
   repeated HardwareEstimate estimates = 10;
   // Benchmarks lists measured benchmark summaries captured for this model.
   repeated BenchmarkSummary benchmarks = 11;
@@ -1087,6 +1117,10 @@ message ModelDetail {
   repeated MeasuredHardwarePoint measured = 12;
   // Instances lists all active or recorded executor instances serving this model.
   repeated FleetInstance instances = 13;
+  // ActiveHardware lists per-hardware executor counts and live decode
+  // throughput across every distinct GPU, TPU, or CPU profile currently
+  // serving this model (instances in INSTANCE_PHASE_PASSED).
+  repeated ModelHardwareSummary active_hardware = 14;
 }
 
 // HardwarePlanSource reports whether a per-hardware execution plan was modeled

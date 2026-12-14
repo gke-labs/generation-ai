@@ -238,9 +238,11 @@ func TestModelAndEstimatesHTML_HiddenInstancesDisclosure(t *testing.T) {
 	infeasibleT4 := testInfeasibleEstimate("n1-standard-8-t4", "dense weights (18 GB) exceed GPU memory (15 GB)")
 
 	detail := &pb.ModelDetail{
-		Model:          "org/demo-model",
-		Slug:           "org-demo-model",
-		CurrentMachine: "g2-standard-24",
+		Model: "org/demo-model",
+		Slug:  "org-demo-model",
+		ActiveHardware: []*pb.ModelHardwareSummary{
+			{Machine: "g2-standard-24", Device: "cuda", ExecutorCount: 1},
+		},
 		Estimates: []*pb.HardwareEstimate{
 			testPricedEstimate("g4-standard-48", 210.0, 4.50),
 			testPricedEstimate("g4-standard-96", 210.0, 9.00),

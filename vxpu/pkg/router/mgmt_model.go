@@ -16,6 +16,7 @@ package router
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	_ "embed"
@@ -38,14 +39,19 @@ import (
 var mgmtModelHTML string
 
 var mgmtModelTemplate = template.Must(template.New("mgmt-model").Funcs(template.FuncMap{
-	"shortHash":     shortHash,
-	"phaseClass":    phaseClass,
-	"phaseLabel":    phaseLabel,
-	"joinStrings":   strings.Join,
-	"formatBytesGB": formatBytesGB,
-	"formatMiB":     formatMiB,
-	"formatNum":     formatCompactFloat,
-	"formatUSD":     formatUSD,
+	"shortHash":        shortHash,
+	"phaseClass":       phaseClass,
+	"phaseLabel":       phaseLabel,
+	"joinStrings":      strings.Join,
+	"formatBytesGB":    formatBytesGB,
+	"formatMiB":        formatMiB,
+	"formatNum":        formatCompactFloat,
+	"formatUSD":        formatUSD,
+	"estimateDevice":   estimateDevice,
+	"instanceDevice":   instanceDevice,
+	"deviceBadgeLabel": deviceBadgeLabel,
+	"deviceBadgeClass": deviceBadgeClass,
+	"hardwareLabel":    hardwareSummaryLabel,
 }).Parse(mgmtModelHTML))
 
 // ModelSlug returns a deterministic, URL-safe, static-site-safe directory and
@@ -312,6 +318,8 @@ func buildModelDetail(
 	applyModelMetadata(detail, models)
 	applyModelInstances(detail, instances)
 	applyModelEstimates(detail, est)
+	detail.ActiveHardware = summarizeModelHardware(detail.Instances, detail.Estimates)
+	markActiveHardwareEstimates(detail)
 	applyModelBenchmarks(detail, benchmarks)
 	detail.Measured = buildMeasuredHardwarePoints(detail)
 	return detail
@@ -349,15 +357,12 @@ func applyModelInstances(detail *pb.ModelDetail, instances []*pb.FleetInstance) 
 		if cp.ModelSlug == "" {
 			cp.ModelSlug = detail.Slug
 		}
+		if cp.Device == "" {
+			cp.Device = instanceDevice(cp)
+		}
 		detail.Instances = append(detail.Instances, cp)
 		if detail.Artifact == "" && cp.GetArtifact() != "" {
 			detail.Artifact = cp.GetArtifact()
-		}
-		if detail.CurrentMachine == "" && cp.GetMachine() != "" {
-			detail.CurrentMachine = cp.GetMachine()
-		}
-		if detail.CurrentMachineKind == "" && cp.GetMachineKind() != "" {
-			detail.CurrentMachineKind = cp.GetMachineKind()
 		}
 	}
 }
@@ -369,12 +374,6 @@ func applyModelEstimates(detail *pb.ModelDetail, est *pb.InstanceEstimates) {
 	if detail.Artifact == "" && est.GetArtifact() != "" {
 		detail.Artifact = est.GetArtifact()
 	}
-	if est.GetCurrentMachine() != "" {
-		detail.CurrentMachine = est.GetCurrentMachine()
-	}
-	if est.GetCurrentMachineKind() != "" {
-		detail.CurrentMachineKind = est.GetCurrentMachineKind()
-	}
 	if est.GetDenseBytes() > 0 {
 		detail.DenseBytes = est.GetDenseBytes()
 	}
@@ -385,8 +384,240 @@ func applyModelEstimates(detail *pb.ModelDetail, est *pb.InstanceEstimates) {
 		detail.ActiveDecodeBytes = est.GetActiveDecodeBytes()
 	}
 	for _, e := range est.GetEstimates() {
-		detail.Estimates = append(detail.Estimates, proto.CloneOf(e))
+		cp := proto.CloneOf(e)
+		if cp.AcceleratorDevice == "" {
+			cp.AcceleratorDevice = estimateDevice(cp)
+		}
+		detail.Estimates = append(detail.Estimates, cp)
 	}
+}
+
+func markActiveHardwareEstimates(detail *pb.ModelDetail) {
+	if len(detail.GetInstances()) == 0 {
+		return
+	}
+	activeMachines := make(map[string]bool, len(detail.GetActiveHardware()))
+	for _, hw := range detail.GetActiveHardware() {
+		if hw.GetMachine() != "" {
+			activeMachines[hw.GetMachine()] = true
+		}
+	}
+	for _, e := range detail.GetEstimates() {
+		e.IsCurrent = activeMachines[e.GetMachine()]
+	}
+}
+
+func modelDetailHasActiveMachine(detail *pb.ModelDetail, machine string) bool {
+	if detail == nil || machine == "" {
+		return false
+	}
+	for _, hw := range detail.GetActiveHardware() {
+		if hw.GetMachine() == machine {
+			return true
+		}
+	}
+	for _, e := range detail.GetEstimates() {
+		if e.GetMachine() == machine && e.GetIsCurrent() {
+			return true
+		}
+	}
+	return false
+}
+
+// summarizeModelHardware groups active executor instances for one model by
+// hardware profile (matched catalog machine or probed machine kind), preserving
+// per-hardware executor counts and best live decode throughput.
+func summarizeModelHardware(instances []*pb.FleetInstance, estimates []*pb.HardwareEstimate) []*pb.ModelHardwareSummary {
+	if len(instances) == 0 {
+		return nil
+	}
+	byKey := make(map[string]*pb.ModelHardwareSummary)
+	for _, inst := range instances {
+		if inst.GetPhase() != pb.InstancePhase_INSTANCE_PHASE_PASSED {
+			continue
+		}
+		machine := strings.TrimSpace(inst.GetMachine())
+		machineKind := strings.TrimSpace(inst.GetMachineKind())
+		if machine == "" && machineKind != "" && len(estimates) > 0 {
+			machine = matchCatalogMachineByKind(machineKind, estimates)
+		}
+		accelerator := strings.TrimSpace(inst.GetAccelerator())
+		device := instanceDevice(inst)
+		if machine != "" {
+			if m, ok := machines.Find(machine); ok {
+				if accelerator == "" {
+					accelerator = catalogMachineAccelerator(m)
+				}
+				if device == "" {
+					device = m.AcceleratorDevice()
+				}
+			}
+		}
+		groupKey := hardwareSummaryGroupKey(machine, machineKind, accelerator)
+		summary, ok := byKey[groupKey]
+		if !ok {
+			summary = &pb.ModelHardwareSummary{
+				Machine:     machine,
+				MachineKind: machineKind,
+				Accelerator: accelerator,
+				Device:      device,
+			}
+			byKey[groupKey] = summary
+		} else {
+			if summary.MachineKind == "" && machineKind != "" {
+				summary.MachineKind = machineKind
+			}
+			if summary.Accelerator == "" && accelerator != "" {
+				summary.Accelerator = accelerator
+			}
+			if summary.Device == "" && device != "" {
+				summary.Device = device
+			}
+		}
+		summary.ExecutorCount++
+		if inst.GetMeasuredTokPerSec() > summary.BestMeasuredTokPerSec {
+			summary.BestMeasuredTokPerSec = inst.GetMeasuredTokPerSec()
+			summary.BestMeasuredMsPerToken = inst.GetMeasuredMsPerToken()
+		}
+	}
+
+	out := make([]*pb.ModelHardwareSummary, 0, len(byKey))
+	for _, summary := range byKey {
+		out = append(out, summary)
+	}
+	slices.SortFunc(out, func(a, b *pb.ModelHardwareSummary) int {
+		return cmp.Or(
+			cmp.Compare(deviceSortRank(a.GetDevice()), deviceSortRank(b.GetDevice())),
+			cmp.Compare(a.GetMachine(), b.GetMachine()),
+			cmp.Compare(a.GetMachineKind(), b.GetMachineKind()),
+			cmp.Compare(a.GetAccelerator(), b.GetAccelerator()),
+		)
+	})
+	return out
+}
+
+func hardwareSummaryGroupKey(machine, machineKind, accelerator string) string {
+	switch {
+	case machine != "":
+		return "machine:" + machine
+	case machineKind != "":
+		return "kind:" + strings.ToLower(machineKind)
+	case accelerator != "":
+		return "accel:" + strings.ToLower(accelerator)
+	default:
+		return "unknown"
+	}
+}
+
+func deviceSortRank(dev string) int {
+	switch strings.ToLower(strings.TrimSpace(dev)) {
+	case "cuda":
+		return 0
+	case "tpu":
+		return 1
+	case "cpu":
+		return 2
+	default:
+		return 3
+	}
+}
+
+func deviceFromMachineKind(kind string) string {
+	lower := strings.ToLower(strings.TrimSpace(kind))
+	switch {
+	case strings.HasPrefix(lower, "tpu:"):
+		return "tpu"
+	case strings.HasPrefix(lower, "gpu:"):
+		return "cuda"
+	case strings.HasPrefix(lower, "cpu:"):
+		return "cpu"
+	default:
+		return ""
+	}
+}
+
+func estimateDevice(e *pb.HardwareEstimate) string {
+	if e == nil {
+		return ""
+	}
+	if dev := strings.ToLower(strings.TrimSpace(e.GetAcceleratorDevice())); dev != "" {
+		return dev
+	}
+	if e.GetMachine() != "" {
+		if m, ok := machines.Find(e.GetMachine()); ok {
+			return m.AcceleratorDevice()
+		}
+	}
+	if strings.Contains(strings.ToLower(e.GetAccelerator()), "tpu") {
+		return "tpu"
+	}
+	if e.GetIsGpu() {
+		return "cuda"
+	}
+	return "cpu"
+}
+
+func instanceDevice(inst *pb.FleetInstance) string {
+	if inst == nil {
+		return ""
+	}
+	if dev := strings.ToLower(strings.TrimSpace(inst.GetDevice())); dev != "" {
+		return dev
+	}
+	if inst.GetMachine() != "" {
+		if m, ok := machines.Find(inst.GetMachine()); ok {
+			return m.AcceleratorDevice()
+		}
+	}
+	if dev := deviceFromMachineKind(inst.GetMachineKind()); dev != "" {
+		return dev
+	}
+	if strings.Contains(strings.ToLower(inst.GetAccelerator()), "tpu") {
+		return "tpu"
+	}
+	return ""
+}
+
+func deviceBadgeLabel(dev string) string {
+	switch strings.ToLower(strings.TrimSpace(dev)) {
+	case "cuda":
+		return "GPU"
+	case "tpu":
+		return "TPU"
+	case "cpu":
+		return "CPU"
+	default:
+		return ""
+	}
+}
+
+func deviceBadgeClass(dev string) string {
+	switch strings.ToLower(strings.TrimSpace(dev)) {
+	case "cuda":
+		return "badge-gpu"
+	case "tpu":
+		return "badge-tpu"
+	case "cpu":
+		return "badge-cpu"
+	default:
+		return ""
+	}
+}
+
+func hardwareSummaryLabel(hw *pb.ModelHardwareSummary) string {
+	if hw == nil {
+		return ""
+	}
+	if hw.GetMachine() != "" {
+		return hw.GetMachine()
+	}
+	if hw.GetAccelerator() != "" {
+		return hw.GetAccelerator()
+	}
+	if hw.GetMachineKind() != "" {
+		return hw.GetMachineKind()
+	}
+	return "unknown"
 }
 
 func applyModelBenchmarks(detail *pb.ModelDetail, benchmarks []*pb.BenchmarkSummary) {
@@ -403,20 +634,29 @@ func applyModelBenchmarks(detail *pb.ModelDetail, benchmarks []*pb.BenchmarkSumm
 }
 
 // resolveBenchmarkMachine determines which catalog machine name (such as
-// "g2-standard-8") corresponds to a benchmark summary, checking explicit
-// machine fields, active model instances, and hardware estimate specs in order.
+// "g2-standard-8" or "ct6e-standard-1t") corresponds to a benchmark summary,
+// checking explicit machine fields, active model instances, and hardware
+// estimate specs in order.
 func resolveBenchmarkMachine(bench *pb.BenchmarkSummary, estimates []*pb.HardwareEstimate, instances []*pb.FleetInstance) string {
 	if m := strings.TrimSpace(bench.GetMachine()); m != "" {
 		return m
 	}
 	kind := strings.TrimSpace(bench.GetMachineKind())
+	var matchedMachine string
 	for _, inst := range instances {
 		if inst.GetMachine() == "" {
 			continue
 		}
 		if kind == "" || strings.EqualFold(inst.GetMachineKind(), kind) {
-			return inst.GetMachine()
+			if matchedMachine == "" {
+				matchedMachine = inst.GetMachine()
+			} else if matchedMachine != inst.GetMachine() {
+				return ""
+			}
 		}
+	}
+	if matchedMachine != "" {
+		return matchedMachine
 	}
 	return matchCatalogMachineByKind(kind, estimates)
 }
@@ -424,42 +664,66 @@ func resolveBenchmarkMachine(bench *pb.BenchmarkSummary, estimates []*pb.Hardwar
 func matchCatalogMachineByKind(kind string, estimates []*pb.HardwareEstimate) string {
 	lowerKind := strings.ToLower(strings.TrimSpace(kind))
 	if lowerKind == "" {
+		var current string
 		for _, e := range estimates {
-			if e.GetIsCurrent() {
-				return e.GetMachine()
+			if !e.GetIsCurrent() {
+				continue
+			}
+			if current == "" {
+				current = e.GetMachine()
+			} else if current != e.GetMachine() {
+				return ""
 			}
 		}
-		return ""
+		return current
 	}
 	if strings.HasPrefix(lowerKind, "gpu:") {
-		return matchCatalogGPUMachine(strings.TrimPrefix(lowerKind, "gpu:"), estimates)
+		return matchCatalogAcceleratorMachine(strings.TrimPrefix(lowerKind, "gpu:"), "cuda", estimates)
 	}
 	if strings.HasPrefix(lowerKind, "tpu:") {
-		return matchCatalogGPUMachine(strings.TrimPrefix(lowerKind, "tpu:"), estimates)
+		return matchCatalogAcceleratorMachine(strings.TrimPrefix(lowerKind, "tpu:"), "tpu", estimates)
 	}
 	if strings.HasPrefix(lowerKind, "cpu:") {
+		var current string
 		for _, e := range estimates {
-			if e.GetIsCurrent() && !e.GetIsGpu() {
-				return e.GetMachine()
+			if e.GetIsCurrent() && estimateDevice(e) == "cpu" {
+				if current == "" {
+					current = e.GetMachine()
+				} else if current != e.GetMachine() {
+					return ""
+				}
 			}
 		}
+		return current
 	}
 	return ""
 }
 
-func matchCatalogGPUMachine(rawGPU string, estimates []*pb.HardwareEstimate) string {
-	gpuName := machines.NormalizeCardName(rawGPU)
-	if gpuName == "" {
+func matchCatalogAcceleratorMachine(rawAccel, device string, estimates []*pb.HardwareEstimate) string {
+	accelName := machines.NormalizeCardName(rawAccel)
+	if accelName == "" {
 		return ""
 	}
+	var current string
 	for _, e := range estimates {
-		if e.GetIsCurrent() && e.GetIsGpu() && strings.Contains(strings.ToLower(e.GetAccelerator()), gpuName) {
-			return e.GetMachine()
+		if !e.GetIsCurrent() || estimateDevice(e) != device {
+			continue
 		}
+		if !strings.Contains(strings.ToLower(e.GetAccelerator()), accelName) {
+			continue
+		}
+		if current == "" {
+			current = e.GetMachine()
+		} else if current != e.GetMachine() {
+			return ""
+		}
+	}
+	if current != "" {
+		return current
 	}
 	var best *pb.HardwareEstimate
 	for _, e := range estimates {
-		if !e.GetIsGpu() || !strings.Contains(strings.ToLower(e.GetAccelerator()), gpuName) {
+		if estimateDevice(e) != device || !strings.Contains(strings.ToLower(e.GetAccelerator()), accelName) {
 			continue
 		}
 		if best == nil || isBetterGPUFallback(e, best) {
@@ -521,22 +785,28 @@ func buildMeasuredHardwarePoints(detail *pb.ModelDetail) []*pb.MeasuredHardwareP
 		estByMachine[e.GetMachine()] = e
 	}
 
-	benchPlanHashes := make(map[string]bool)
+	type machinePlanKey struct {
+		machine  string
+		planHash string
+	}
+	benchPlanHashes := make(map[machinePlanKey]bool)
 	var points []*pb.MeasuredHardwarePoint
 	for _, bench := range detail.GetBenchmarks() {
-		for _, m := range bench.GetModes() {
-			if m.GetPlanHash() != "" {
-				benchPlanHashes[m.GetPlanHash()] = true
-			}
-		}
 		machine := resolveBenchmarkMachine(bench, detail.GetEstimates(), detail.GetInstances())
 		est := estByMachine[machine]
+		device := measuredDevice(machine, bench.GetMachineKind(), est)
+		for _, m := range bench.GetModes() {
+			if m.GetPlanHash() != "" {
+				benchPlanHashes[machinePlanKey{machine: machine, planHash: m.GetPlanHash()}] = true
+			}
+		}
 		for _, m := range selectOverlayBenchmarkModes(bench.GetModes()) {
 			points = append(points, &pb.MeasuredHardwarePoint{
 				Label:              m.GetName(),
 				Source:             "benchmark",
 				Machine:            machine,
 				MachineKind:        bench.GetMachineKind(),
+				Device:             device,
 				TokPerSec:          m.GetTokPerSec(),
 				MsPerToken:         m.GetMsPerToken(),
 				PercentOfPredicted: percentOfPredicted(m.GetTokPerSec(), est),
@@ -550,24 +820,45 @@ func buildMeasuredHardwarePoints(detail *pb.ModelDetail) []*pb.MeasuredHardwareP
 		if inst.GetMeasuredTokPerSec() <= 0 {
 			continue
 		}
-		if inst.GetPlanHash() != "" && benchPlanHashes[inst.GetPlanHash()] {
-			continue
-		}
 		machine := inst.GetMachine()
 		if machine == "" {
 			machine = matchCatalogMachineByKind(inst.GetMachineKind(), detail.GetEstimates())
+		}
+		if inst.GetPlanHash() != "" && benchPlanHashes[machinePlanKey{machine: machine, planHash: inst.GetPlanHash()}] {
+			continue
+		}
+		est := estByMachine[machine]
+		device := instanceDevice(inst)
+		if device == "" {
+			device = measuredDevice(machine, inst.GetMachineKind(), est)
 		}
 		points = append(points, &pb.MeasuredHardwarePoint{
 			Label:              fmt.Sprintf("Live executor (%s)", shortHash(inst.GetKey())),
 			Source:             "live",
 			Machine:            machine,
 			MachineKind:        inst.GetMachineKind(),
+			Device:             device,
+			InstanceKey:        inst.GetKey(),
 			TokPerSec:          inst.GetMeasuredTokPerSec(),
 			MsPerToken:         inst.GetMeasuredMsPerToken(),
-			PercentOfPredicted: percentOfPredicted(inst.GetMeasuredTokPerSec(), estByMachine[machine]),
+			PercentOfPredicted: percentOfPredicted(inst.GetMeasuredTokPerSec(), est),
 		})
 	}
 	return points
+}
+
+func measuredDevice(machine, machineKind string, est *pb.HardwareEstimate) string {
+	if est != nil {
+		if dev := estimateDevice(est); dev != "" {
+			return dev
+		}
+	}
+	if machine != "" {
+		if m, ok := machines.Find(machine); ok {
+			return m.AcceleratorDevice()
+		}
+	}
+	return deviceFromMachineKind(machineKind)
 }
 
 func percentOfPredicted(tokPerSec float64, est *pb.HardwareEstimate) float64 {
@@ -609,10 +900,14 @@ func renderModelDetailHTML(detail *pb.ModelDetail, opts modelRenderOptions) ([]b
 	filtered := filterHardwareEstimates(detail.GetEstimates(), detail.GetMeasured(), detail.GetInstances())
 	estimateRows, hiddenRows := buildModelEstimateRows(filtered, detail.GetMeasured(), opts.PlanHref)
 	cards, bestTok, bestLabel := buildModelBenchmarkCards(detail, estByMachine, opts.PlanHref)
-	instances, liveBestTok := buildModelInstanceRows(detail, opts)
+	instances, liveBestTok, liveBestHW := buildModelInstanceRows(detail, opts)
 	if liveBestTok > bestTok {
 		bestTok = liveBestTok
-		bestLabel = "live executor"
+		if liveBestHW != "" {
+			bestLabel = "live executor · " + liveBestHW
+		} else {
+			bestLabel = "live executor"
+		}
 	}
 
 	view := modelPageView{
@@ -676,6 +971,7 @@ func buildModelBenchmarkCards(detail *pb.ModelDetail, estByMachine map[string]*p
 	cards := make([]modelBenchmarkCard, 0, len(detail.GetBenchmarks()))
 	var bestTok float64
 	var bestLabel string
+	multiHW := len(detail.GetBenchmarks()) > 1 || len(detail.GetActiveHardware()) > 1
 	for _, b := range detail.GetBenchmarks() {
 		resolved := resolveBenchmarkMachine(b, detail.GetEstimates(), detail.GetInstances())
 		est := estByMachine[resolved]
@@ -690,6 +986,10 @@ func buildModelBenchmarkCards(detail *pb.ModelDetail, estByMachine map[string]*p
 			card.PredictedTokPerSec = est.GetTokensPerSec()
 			card.PredictedMsPerToken = est.GetMsPerToken()
 		}
+		hwLabel := resolved
+		if hwLabel == "" {
+			hwLabel = strings.TrimSpace(b.GetMachineKind())
+		}
 		for _, m := range b.GetModes() {
 			card.Modes = append(card.Modes, modelBenchmarkModeRow{
 				Mode:               m,
@@ -698,6 +998,9 @@ func buildModelBenchmarkCards(detail *pb.ModelDetail, estByMachine map[string]*p
 			if m.GetTokPerSec() > bestTok {
 				bestTok = m.GetTokPerSec()
 				bestLabel = m.GetName()
+				if multiHW && hwLabel != "" {
+					bestLabel += " · " + hwLabel
+				}
 			}
 		}
 		cards = append(cards, card)
@@ -705,12 +1008,17 @@ func buildModelBenchmarkCards(detail *pb.ModelDetail, estByMachine map[string]*p
 	return cards, bestTok, bestLabel
 }
 
-func buildModelInstanceRows(detail *pb.ModelDetail, opts modelRenderOptions) ([]mgmtIndexInstance, float64) {
+func buildModelInstanceRows(detail *pb.ModelDetail, opts modelRenderOptions) ([]mgmtIndexInstance, float64, string) {
 	rows := make([]mgmtIndexInstance, 0, len(detail.GetInstances()))
 	var liveBestTok float64
+	var liveBestHW string
 	for _, inst := range detail.GetInstances() {
 		if inst.GetMeasuredTokPerSec() > liveBestTok {
 			liveBestTok = inst.GetMeasuredTokPerSec()
+			liveBestHW = inst.GetMachine()
+			if liveBestHW == "" {
+				liveBestHW = inst.GetMachineKind()
+			}
 		}
 		row := mgmtIndexInstance{
 			FleetInstance:     inst,
@@ -735,19 +1043,29 @@ func buildModelInstanceRows(detail *pb.ModelDetail, opts modelRenderOptions) ([]
 		}
 		rows = append(rows, row)
 	}
-	return rows, liveBestTok
+	return rows, liveBestTok, liveBestHW
+}
+
+func benchmarkMatchesInstanceHardware(inst *pb.FleetInstance, b *pb.BenchmarkSummary) bool {
+	if inst.GetMachine() != "" && b.GetMachine() != "" && inst.GetMachine() != b.GetMachine() {
+		return false
+	}
+	if inst.GetMachineKind() != "" && b.GetMachineKind() != "" && !strings.EqualFold(inst.GetMachineKind(), b.GetMachineKind()) {
+		return false
+	}
+	return true
 }
 
 // bestBenchmarkPerfForInstance finds the best matching measured benchmark mode
 // for an instance when no live traffic metrics exist (such as in a static
-// benchmark snapshot). It prefers an exact PlanHash match and otherwise uses
-// the highest-throughput mode for the same model and machine kind.
+// benchmark snapshot). It prefers an exact PlanHash match on matching hardware
+// and otherwise uses the highest-throughput mode for the same model and hardware.
 func bestBenchmarkPerfForInstance(inst *pb.FleetInstance, benchmarks []*pb.BenchmarkSummary) (float64, float64, string) {
 	if inst.GetModel() == "" {
 		return 0, 0, ""
 	}
 	for _, b := range benchmarks {
-		if b.GetModel() != inst.GetModel() {
+		if b.GetModel() != inst.GetModel() || !benchmarkMatchesInstanceHardware(inst, b) {
 			continue
 		}
 		if inst.GetPlanHash() != "" {
@@ -761,10 +1079,7 @@ func bestBenchmarkPerfForInstance(inst *pb.FleetInstance, benchmarks []*pb.Bench
 	var tokPerSec, msPerToken float64
 	var source string
 	for _, b := range benchmarks {
-		if b.GetModel() != inst.GetModel() {
-			continue
-		}
-		if inst.GetMachineKind() != "" && b.GetMachineKind() != "" && !strings.EqualFold(inst.GetMachineKind(), b.GetMachineKind()) {
+		if b.GetModel() != inst.GetModel() || !benchmarkMatchesInstanceHardware(inst, b) {
 			continue
 		}
 		for _, m := range b.GetModes() {

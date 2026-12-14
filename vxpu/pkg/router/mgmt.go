@@ -84,13 +84,17 @@ func formatMiB(b int64) string {
 }
 
 var mgmtIndexTemplate = template.Must(template.New("mgmt-index").Funcs(template.FuncMap{
-	"formatPhase":    phaseLabel,
-	"phaseClass":     phaseClass,
-	"shortHash":      shortHash,
-	"pathEscape":     url.PathEscape,
-	"formatBytesGB":  formatBytesGB,
-	"formatNum":      formatCompactFloat,
-	"formatBytesMiB": formatMiB,
+	"formatPhase":      phaseLabel,
+	"phaseClass":       phaseClass,
+	"shortHash":        shortHash,
+	"pathEscape":       url.PathEscape,
+	"formatBytesGB":    formatBytesGB,
+	"formatNum":        formatCompactFloat,
+	"formatBytesMiB":   formatMiB,
+	"deviceBadgeLabel": deviceBadgeLabel,
+	"deviceBadgeClass": deviceBadgeClass,
+	"hardwareLabel":    hardwareSummaryLabel,
+	"instanceDevice":   instanceDevice,
 	"formatFloat": func(v float64, decimals int) string {
 		return fmt.Sprintf(fmt.Sprintf("%%.%df", decimals), v)
 	},
@@ -364,15 +368,15 @@ func (s *Server) snapshotMgmtState() serverMgmtSnapshot {
 	}
 }
 
-func (snap *serverMgmtSnapshot) hardwareInfo(ctx context.Context, endpoint string) (string, string, string) {
+func (snap *serverMgmtSnapshot) hardwareInfo(ctx context.Context, endpoint string) (string, string, string, string) {
 	if endpoint == "" {
-		return "", "", ""
+		return "", "", "", ""
 	}
 	info, ok := snap.executors[endpoint]
 	if !ok {
-		return "", "", ""
+		return "", "", "", ""
 	}
-	var machineName, accelerator string
+	var machineName, accelerator, device string
 	m := info.Machine
 	if m == nil && info.Probe != nil {
 		m = machines.Match(info.Probe)
@@ -380,15 +384,20 @@ func (snap *serverMgmtSnapshot) hardwareInfo(ctx context.Context, endpoint strin
 	if m != nil {
 		machineName = m.Name
 		accelerator = catalogMachineAccelerator(m)
+		device = m.AcceleratorDevice()
 	} else if info.Probe != nil {
 		accelerator = probeAccelerator(info.Probe)
+		device = probeDevice(info.Probe)
 	}
 	mk, err := executorMachineKind(&info)
 	if err != nil {
 		klog.FromContext(ctx).V(2).Info("Executor machine kind unavailable", "endpoint", endpoint, "error", err)
-		return machineName, accelerator, ""
+		return machineName, accelerator, "", device
 	}
-	return machineName, accelerator, mk
+	if device == "" {
+		device = deviceFromMachineKind(mk)
+	}
+	return machineName, accelerator, mk, device
 }
 
 func catalogMachineAccelerator(m *machines.Machine) string {
@@ -410,6 +419,25 @@ func probeAccelerator(p *pb.Probe) string {
 		return fmt.Sprintf("%dx %s", cnt, gpu)
 	}
 	return strings.TrimSpace(p.GetCpu())
+}
+
+func probeDevice(p *pb.Probe) string {
+	if p == nil {
+		return ""
+	}
+	if dev := strings.ToLower(strings.TrimSpace(p.GetDevice())); dev != "" {
+		return dev
+	}
+	if p.GetGpuCount() > 0 || strings.TrimSpace(p.GetGpu()) != "" {
+		if strings.Contains(strings.ToLower(p.GetGpu()), "tpu") {
+			return "tpu"
+		}
+		return "cuda"
+	}
+	if strings.TrimSpace(p.GetCpu()) != "" || p.GetCpuThreads() > 0 {
+		return "cpu"
+	}
+	return ""
 }
 
 // RouterStatus returns a point-in-time read-only snapshot of registered and active
@@ -450,6 +478,7 @@ func (s *Server) populateFleetModelSummaries(ctx context.Context, models []*pb.F
 		activeBytes int64
 		execCount   int32
 		bestTokSec  float64
+		instances   []*pb.FleetInstance
 	}
 	statsByModel := make(map[string]*modelStats, len(models))
 	for _, inst := range instances {
@@ -463,6 +492,7 @@ func (s *Server) populateFleetModelSummaries(ctx context.Context, models []*pb.F
 			statsByModel[inst.Model] = ms
 		}
 		ms.execCount++
+		ms.instances = append(ms.instances, inst)
 		if inst.MeasuredTokPerSec > ms.bestTokSec {
 			ms.bestTokSec = inst.MeasuredTokPerSec
 		}
@@ -478,6 +508,7 @@ func (s *Server) populateFleetModelSummaries(ctx context.Context, models []*pb.F
 			m.ActiveDecodeBytes = ms.activeBytes
 			m.ActiveExecutorCount = ms.execCount
 			m.BestMeasuredTokPerSec = ms.bestTokSec
+			m.ActiveHardware = summarizeModelHardware(ms.instances, nil)
 		}
 	}
 }
@@ -515,7 +546,7 @@ func reconcilerFleetInstance(ctx context.Context, snap InstanceSnapshot, srv *se
 	if !snap.Status.NextAttempt.IsZero() {
 		nextAttempt = snap.Status.NextAttempt.UTC().Format(time.RFC3339)
 	}
-	machineName, accelerator, machineKind := srv.hardwareInfo(ctx, snap.Endpoint)
+	machineName, accelerator, machineKind, device := srv.hardwareInfo(ctx, snap.Endpoint)
 	live := srv.metrics[snap.Key]
 	msPerTok, tokPerSec := live.averageLatency()
 	return &pb.FleetInstance{
@@ -527,6 +558,7 @@ func reconcilerFleetInstance(ctx context.Context, snap InstanceSnapshot, srv *se
 		MachineKind:        machineKind,
 		Machine:            machineName,
 		Accelerator:        accelerator,
+		Device:             device,
 		Generation:         snap.Generation,
 		ObservedGeneration: snap.Status.ObservedGeneration,
 		PlanHash:           snap.Status.PlanHash,
@@ -570,7 +602,7 @@ func buildFleetInstances(ctx context.Context, reconcilerSnaps []InstanceSnapshot
 		if ms.err != nil {
 			lastErr = ms.err.Error()
 		}
-		machineName, accelerator, machineKind := srv.hardwareInfo(ctx, ep)
+		machineName, accelerator, machineKind, device := srv.hardwareInfo(ctx, ep)
 		live := srv.metrics[key]
 		msPerTok, tokPerSec := live.averageLatency()
 		instances = append(instances, &pb.FleetInstance{
@@ -582,6 +614,7 @@ func buildFleetInstances(ctx context.Context, reconcilerSnaps []InstanceSnapshot
 			MachineKind:        machineKind,
 			Machine:            machineName,
 			Accelerator:        accelerator,
+			Device:             device,
 			LastError:          lastErr,
 			MeasuredTokPerSec:  tokPerSec,
 			MeasuredMsPerToken: msPerTok,

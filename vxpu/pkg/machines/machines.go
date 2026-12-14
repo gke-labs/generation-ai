@@ -267,6 +267,12 @@ func lookupCatalog(name string) (*Machine, bool) {
 	return m, ok
 }
 
+// Find looks up a machine by name or alias, in any case, and reports whether
+// the catalog contains a match.
+func Find(name string) (*Machine, bool) {
+	return lookupCatalog(name)
+}
+
 // Lookup finds a machine by name or alias, in any case.
 func Lookup(name string) (*Machine, error) {
 	if m, ok := lookupCatalog(name); ok {

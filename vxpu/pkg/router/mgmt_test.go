@@ -321,8 +321,8 @@ func TestManagementHandler(t *testing.T) {
 				if detail.GetModel() != "org/model" || detail.GetSlug() != "org-model" {
 					t.Errorf("got model=%q slug=%q, want org/model / org-model", detail.GetModel(), detail.GetSlug())
 				}
-				if detail.GetCurrentMachine() != "g2-standard-24" {
-					t.Errorf("CurrentMachine = %q, want g2-standard-24", detail.GetCurrentMachine())
+				if len(detail.GetActiveHardware()) == 0 || detail.GetActiveHardware()[0].GetMachine() != "g2-standard-24" {
+					t.Errorf("ActiveHardware = %v, want g2-standard-24", detail.GetActiveHardware())
 				}
 				if len(detail.GetEstimates()) == 0 {
 					t.Errorf("expected catalog hardware estimates on ModelDetail")
@@ -890,9 +890,11 @@ func TestModelSlugAndCollisionDisambiguation(t *testing.T) {
 
 func TestMeasuredVsPredictedOverlayAndLiveMetrics(t *testing.T) {
 	detail := &pb.ModelDetail{
-		Model:          "Qwen/Qwen3-30B-A3B-GPTQ-Int4",
-		Slug:           "qwen-qwen3-30b-a3b-gptq-int4",
-		CurrentMachine: "g2-standard-8",
+		Model: "Qwen/Qwen3-30B-A3B-GPTQ-Int4",
+		Slug:  "qwen-qwen3-30b-a3b-gptq-int4",
+		ActiveHardware: []*pb.ModelHardwareSummary{
+			{Machine: "g2-standard-8", Accelerator: "1x NVIDIA L4", Device: "cuda", ExecutorCount: 1},
+		},
 		Estimates: []*pb.HardwareEstimate{
 			{
 				Machine:        "g2-standard-8",
@@ -1181,6 +1183,32 @@ func TestMatchCatalogMachineByKind(t *testing.T) {
 	// Fallback must prefer feasible multi-GPU row over infeasible 1-GPU row.
 	if got := matchCatalogMachineByKind("gpu:nvidia l4", estimates); got != "g2-standard-24" {
 		t.Errorf("matchCatalogMachineByKind(\"gpu:nvidia l4\") = %q, want feasible g2-standard-24", got)
+	}
+
+	// Ambiguous same-card active machines must leave a Machine-less benchmark unresolved
+	// rather than silently attaching it to the smaller catalog machine.
+	ambiguousEstimates := []*pb.HardwareEstimate{
+		{Machine: "g2-standard-8", Accelerator: "1x NVIDIA L4", IsGpu: true, AcceleratorDevice: "cuda", GpuCount: 1, Fits: true, IsCurrent: true, TokensPerSec: 45.0},
+		{Machine: "g2-standard-24", Accelerator: "2x NVIDIA L4", IsGpu: true, AcceleratorDevice: "cuda", GpuCount: 2, Fits: true, IsCurrent: true, TokensPerSec: 80.0},
+		{Machine: "ct6e-standard-1t", Accelerator: "1x Cloud TPU v6e", IsGpu: true, AcceleratorDevice: "tpu", GpuCount: 1, Fits: true, IsCurrent: true, TokensPerSec: 150.0},
+	}
+	ambiguousInstances := []*pb.FleetInstance{
+		{Key: "inst-l4-1x", Machine: "g2-standard-8", MachineKind: "gpu:nvidia l4", Phase: pb.InstancePhase_INSTANCE_PHASE_PASSED},
+		{Key: "inst-l4-2x", Machine: "g2-standard-24", MachineKind: "gpu:nvidia l4", Phase: pb.InstancePhase_INSTANCE_PHASE_PASSED},
+		{Key: "inst-tpu-1x", Machine: "ct6e-standard-1t", MachineKind: "tpu:cloud tpu v6e", Phase: pb.InstancePhase_INSTANCE_PHASE_PASSED},
+	}
+	if got := matchCatalogMachineByKind("gpu:nvidia l4", ambiguousEstimates); got != "" {
+		t.Errorf("matchCatalogMachineByKind(ambiguous L4) = %q, want empty", got)
+	}
+	if got := resolveBenchmarkMachine(&pb.BenchmarkSummary{MachineKind: "gpu:nvidia l4"}, ambiguousEstimates, ambiguousInstances); got != "" {
+		t.Errorf("resolveBenchmarkMachine(ambiguous L4) = %q, want empty", got)
+	}
+	// A distinct non-ambiguous card (TPU) and an explicit Machine must still resolve cleanly.
+	if got := resolveBenchmarkMachine(&pb.BenchmarkSummary{MachineKind: "tpu:cloud tpu v6e"}, ambiguousEstimates, ambiguousInstances); got != "ct6e-standard-1t" {
+		t.Errorf("resolveBenchmarkMachine(unambiguous TPU) = %q, want ct6e-standard-1t", got)
+	}
+	if got := resolveBenchmarkMachine(&pb.BenchmarkSummary{Machine: "g2-standard-24", MachineKind: "gpu:nvidia l4"}, ambiguousEstimates, ambiguousInstances); got != "g2-standard-24" {
+		t.Errorf("resolveBenchmarkMachine(explicit L4 machine) = %q, want g2-standard-24", got)
 	}
 }
 
@@ -1631,4 +1659,187 @@ func TestModelHardwarePlanLiveRoutes(t *testing.T) {
 			t.Errorf("pass-through plan HTML missing goal <code>pass-through</code>")
 		}
 	})
+}
+
+func TestMgmtUIMultiAcceleratorModel(t *testing.T) {
+	s, _ := newTestMgmtServer(t)
+	handler := s.ManagementHandler()
+	_, decodeGraph, manifestJSON, bindingJSON := testMgmtPlan(t)
+
+	l4, err := machines.Lookup("g2-standard-8")
+	if err != nil {
+		t.Fatalf("machines.Lookup(g2-standard-8): %v", err)
+	}
+	h100, err := machines.Lookup("a3-highgpu-8g")
+	if err != nil {
+		t.Fatalf("machines.Lookup(a3-highgpu-8g): %v", err)
+	}
+	tpu, err := machines.Lookup("ct6e-standard-1t")
+	if err != nil {
+		t.Fatalf("machines.Lookup(ct6e-standard-1t): %v", err)
+	}
+
+	const modelName = "org/multi-accel"
+	ref := modelRef{
+		Model:    modelName,
+		Commit:   "1234567890abcdef",
+		Artifact: "vxpu-org-multi-accel:12345678-test",
+	}
+	s.registeredModels[modelName] = ref
+
+	execSpecs := []struct {
+		key      string
+		endpoint string
+		machine  *machines.Machine
+		planHash string
+		msPerTok float64
+	}{
+		{key: "inst-l4-aaaa1111", endpoint: "10.0.1.1:35001", machine: l4, planHash: "plan-l4-a", msPerTok: 20.0},
+		{key: "inst-l4-bbbb2222", endpoint: "10.0.1.2:35001", machine: l4, planHash: "plan-l4-b", msPerTok: 18.0},
+		{key: "inst-h100-cccc3333", endpoint: "10.0.1.3:35001", machine: h100, planHash: "plan-h100", msPerTok: 5.0},
+		{key: "inst-tpu-dddd4444", endpoint: "10.0.1.4:35001", machine: tpu, planHash: "plan-tpu", msPerTok: 7.0},
+	}
+	for _, spec := range execSpecs {
+		s.executors[spec.endpoint] = executorInfo{
+			Endpoint: spec.endpoint,
+			Probe:    machines.ProbeOf(spec.machine),
+			Machine:  spec.machine,
+		}
+		s.keyModel[spec.key] = ref
+		s.reconciler.instances.Store(spec.key, &instanceState{
+			desired: &InstanceDesired{
+				Key:        spec.key,
+				Model:      modelName,
+				Generation: 1,
+				Request: &pb.LoadModelRequest{
+					ManifestJson: manifestJSON,
+					BindingJson:  bindingJSON,
+					DecodeGraph:  decodeGraph,
+				},
+			},
+			status: InstanceStatus{
+				Phase:              InstancePhasePassed,
+				ObservedGeneration: 1,
+				PlanHash:           spec.planHash,
+			},
+			endpoint: spec.endpoint,
+		})
+		s.recordInstanceMetrics(spec.key, 20, spec.msPerTok)
+	}
+
+	// 1. RouterStatus JSON preserves per-hardware ActiveHardware on FleetModel.
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Header.Set("Accept", "application/json")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET / JSON status = %d", rec.Code)
+	}
+	var st pb.RouterStatus
+	if err := protojson.Unmarshal(rec.Body.Bytes(), &st); err != nil {
+		t.Fatalf("protojson.Unmarshal RouterStatus: %v", err)
+	}
+	if len(st.GetModels()) != 1 {
+		t.Fatalf("len(Models) = %d, want 1", len(st.GetModels()))
+	}
+	fm := st.GetModels()[0]
+	if fm.GetActiveExecutorCount() != 4 {
+		t.Errorf("ActiveExecutorCount = %d, want 4", fm.GetActiveExecutorCount())
+	}
+	hwByMachine := make(map[string]*pb.ModelHardwareSummary, len(fm.GetActiveHardware()))
+	for _, hw := range fm.GetActiveHardware() {
+		hwByMachine[hw.GetMachine()] = hw
+	}
+	if len(hwByMachine) != 3 {
+		t.Fatalf("len(FleetModel.ActiveHardware) = %d, want 3 (g2-standard-8, a3-highgpu-8g, ct6e-standard-1t)", len(hwByMachine))
+	}
+	if hw := hwByMachine["g2-standard-8"]; hw == nil || hw.GetExecutorCount() != 2 || hw.GetDevice() != "cuda" || hw.GetBestMeasuredTokPerSec() < 55.0 {
+		t.Errorf("g2-standard-8 summary = %+v, want count=2 device=cuda bestTok>=55", hw)
+	}
+	if hw := hwByMachine["a3-highgpu-8g"]; hw == nil || hw.GetExecutorCount() != 1 || hw.GetDevice() != "cuda" || hw.GetBestMeasuredTokPerSec() < 199.0 {
+		t.Errorf("a3-highgpu-8g summary = %+v, want count=1 device=cuda bestTok>=199", hw)
+	}
+	if hw := hwByMachine["ct6e-standard-1t"]; hw == nil || hw.GetExecutorCount() != 1 || hw.GetDevice() != "tpu" || hw.GetBestMeasuredTokPerSec() < 142.0 {
+		t.Errorf("ct6e-standard-1t summary = %+v, want count=1 device=tpu bestTok>=142", hw)
+	}
+
+	// 2. /models/{slug} JSON marks all three active machines IsCurrent and attaches per-machine measured overlays.
+	req = httptest.NewRequest(http.MethodGet, "/models/org-multi-accel", nil)
+	req.Header.Set("Accept", "application/json")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /models/org-multi-accel JSON status = %d", rec.Code)
+	}
+	var detail pb.ModelDetail
+	if err := protojson.Unmarshal(rec.Body.Bytes(), &detail); err != nil {
+		t.Fatalf("protojson.Unmarshal ModelDetail: %v", err)
+	}
+	if len(detail.GetActiveHardware()) != 3 {
+		t.Fatalf("len(ModelDetail.ActiveHardware) = %d, want 3", len(detail.GetActiveHardware()))
+	}
+	estByMachine := make(map[string]*pb.HardwareEstimate, len(detail.GetEstimates()))
+	for _, e := range detail.GetEstimates() {
+		estByMachine[e.GetMachine()] = e
+	}
+	for _, wantCurrent := range []struct {
+		machine string
+		device  string
+	}{
+		{"g2-standard-8", "cuda"},
+		{"a3-highgpu-8g", "cuda"},
+		{"ct6e-standard-1t", "tpu"},
+	} {
+		e := estByMachine[wantCurrent.machine]
+		if e == nil {
+			t.Fatalf("missing estimate for %s", wantCurrent.machine)
+		}
+		if !e.GetIsCurrent() {
+			t.Errorf("%s IsCurrent = false, want true", wantCurrent.machine)
+		}
+		if e.GetAcceleratorDevice() != wantCurrent.device {
+			t.Errorf("%s AcceleratorDevice = %q, want %q", wantCurrent.machine, e.GetAcceleratorDevice(), wantCurrent.device)
+		}
+	}
+	measuredByMachine := make(map[string]int)
+	for _, pt := range detail.GetMeasured() {
+		measuredByMachine[pt.GetMachine()]++
+	}
+	if measuredByMachine["g2-standard-8"] != 2 || measuredByMachine["a3-highgpu-8g"] != 1 || measuredByMachine["ct6e-standard-1t"] != 1 {
+		t.Errorf("measured counts by machine = %v, want g2-standard-8:2 a3-highgpu-8g:1 ct6e-standard-1t:1", measuredByMachine)
+	}
+
+	// 3. /models/{slug} HTML renders GPU + TPU active hardware, badges, and disambiguated live overlays.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/models/org-multi-accel", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /models/org-multi-accel HTML status = %d", rec.Code)
+	}
+	html := rec.Body.String()
+	for _, want := range []string{
+		"g2-standard-8",
+		"a3-highgpu-8g",
+		"ct6e-standard-1t",
+		"across 3 hardware profiles",
+		"badge-tpu",
+		">TPU<",
+		"Predicted (TPU)",
+		"↳ live " + shortHash("inst-l4-aaaa1111"),
+		"↳ live " + shortHash("inst-l4-bbbb2222"),
+		"↳ live executor",
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("/models/org-multi-accel HTML missing %q", want)
+		}
+	}
+
+	// 4. Per-hardware plan page for the active TPU machine marks IsCurrent and renders TPU badge.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/models/org-multi-accel/plans/ct6e-standard-1t", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /models/org-multi-accel/plans/ct6e-standard-1t HTML status = %d", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "badge-tpu") || !strings.Contains(rec.Body.String(), "/chip") {
+		t.Errorf("TPU hardware plan HTML missing badge-tpu or /chip label")
+	}
 }

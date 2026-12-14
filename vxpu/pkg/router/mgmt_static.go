@@ -264,6 +264,8 @@ func WriteStaticSite(dir string, snap *StaticSiteSnapshot) error {
 		return err
 	}
 
+	syncStaticStatusHardware(statusCopy, detailsByModel)
+
 	if err := writeProtoJSONFile(filepath.Join(dir, staticStatusJSONFile), statusCopy); err != nil {
 		return err
 	}
@@ -323,6 +325,29 @@ func applyResolvedSlugs(status *pb.RouterStatus, slugByModel map[string]string) 
 		if slug := slugByModel[inst.GetModel()]; slug != "" {
 			inst.ModelSlug = slug
 		}
+	}
+}
+
+func syncStaticStatusHardware(status *pb.RouterStatus, detailsByModel map[string]*pb.ModelDetail) {
+	for _, inst := range status.GetInstances() {
+		if inst.Device == "" {
+			inst.Device = instanceDevice(inst)
+		}
+	}
+	for _, m := range status.GetModels() {
+		detail := detailsByModel[m.GetModel()]
+		if detail == nil {
+			continue
+		}
+		if len(detail.GetActiveHardware()) > 0 {
+			m.ActiveHardware = make([]*pb.ModelHardwareSummary, 0, len(detail.GetActiveHardware()))
+			for _, hw := range detail.GetActiveHardware() {
+				m.ActiveHardware = append(m.ActiveHardware, proto.CloneOf(hw))
+			}
+		} else {
+			m.ActiveHardware = nil
+		}
+		m.ActiveExecutorCount = int32(len(detail.GetInstances()))
 	}
 }
 
