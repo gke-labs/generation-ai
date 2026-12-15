@@ -447,3 +447,65 @@ class GetWorkerStatusResponse(_message.Message):
     shared_device_weights: int
     tiers: _containers.RepeatedCompositeFieldContainer[MemoryTierInfo]
     def __init__(self, device: _Optional[str] = ..., active_sessions: _Optional[int] = ..., shared_device_weights: _Optional[int] = ..., tiers: _Optional[_Iterable[_Union[MemoryTierInfo, _Mapping]]] = ...) -> None: ...
+
+class NamedTensorHandle(_message.Message):
+    __slots__ = ("name", "handle")
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    HANDLE_FIELD_NUMBER: _ClassVar[int]
+    name: str
+    handle: int
+    def __init__(self, name: _Optional[str] = ..., handle: _Optional[int] = ...) -> None: ...
+
+class ArtifactFile(_message.Message):
+    __slots__ = ("path", "data")
+    PATH_FIELD_NUMBER: _ClassVar[int]
+    DATA_FIELD_NUMBER: _ClassVar[int]
+    path: str
+    data: bytes
+    def __init__(self, path: _Optional[str] = ..., data: _Optional[bytes] = ...) -> None: ...
+
+class ArtifactAnnotation(_message.Message):
+    __slots__ = ("key", "value")
+    KEY_FIELD_NUMBER: _ClassVar[int]
+    VALUE_FIELD_NUMBER: _ClassVar[int]
+    key: str
+    value: str
+    def __init__(self, key: _Optional[str] = ..., value: _Optional[str] = ...) -> None: ...
+
+class SaveModelWeightsRequest(_message.Message):
+    __slots__ = ("session_id", "artifact", "tensors", "weights_filename", "files", "safetensors_metadata", "annotations", "base_artifact")
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    ARTIFACT_FIELD_NUMBER: _ClassVar[int]
+    TENSORS_FIELD_NUMBER: _ClassVar[int]
+    WEIGHTS_FILENAME_FIELD_NUMBER: _ClassVar[int]
+    FILES_FIELD_NUMBER: _ClassVar[int]
+    SAFETENSORS_METADATA_FIELD_NUMBER: _ClassVar[int]
+    ANNOTATIONS_FIELD_NUMBER: _ClassVar[int]
+    BASE_ARTIFACT_FIELD_NUMBER: _ClassVar[int]
+    session_id: str
+    artifact: str
+    tensors: _containers.RepeatedCompositeFieldContainer[NamedTensorHandle]
+    weights_filename: str
+    files: _containers.RepeatedCompositeFieldContainer[ArtifactFile]
+    safetensors_metadata: _containers.RepeatedCompositeFieldContainer[ArtifactAnnotation]
+    annotations: _containers.RepeatedCompositeFieldContainer[ArtifactAnnotation]
+    base_artifact: str
+    def __init__(self, session_id: _Optional[str] = ..., artifact: _Optional[str] = ..., tensors: _Optional[_Iterable[_Union[NamedTensorHandle, _Mapping]]] = ..., weights_filename: _Optional[str] = ..., files: _Optional[_Iterable[_Union[ArtifactFile, _Mapping]]] = ..., safetensors_metadata: _Optional[_Iterable[_Union[ArtifactAnnotation, _Mapping]]] = ..., annotations: _Optional[_Iterable[_Union[ArtifactAnnotation, _Mapping]]] = ..., base_artifact: _Optional[str] = ...) -> None: ...
+
+class SaveModelWeightsResponse(_message.Message):
+    __slots__ = ("artifact", "digest", "commit", "tensor_count", "total_bytes", "weights_digest", "weights_bytes")
+    ARTIFACT_FIELD_NUMBER: _ClassVar[int]
+    DIGEST_FIELD_NUMBER: _ClassVar[int]
+    COMMIT_FIELD_NUMBER: _ClassVar[int]
+    TENSOR_COUNT_FIELD_NUMBER: _ClassVar[int]
+    TOTAL_BYTES_FIELD_NUMBER: _ClassVar[int]
+    WEIGHTS_DIGEST_FIELD_NUMBER: _ClassVar[int]
+    WEIGHTS_BYTES_FIELD_NUMBER: _ClassVar[int]
+    artifact: str
+    digest: str
+    commit: str
+    tensor_count: int
+    total_bytes: int
+    weights_digest: str
+    weights_bytes: int
+    def __init__(self, artifact: _Optional[str] = ..., digest: _Optional[str] = ..., commit: _Optional[str] = ..., tensor_count: _Optional[int] = ..., total_bytes: _Optional[int] = ..., weights_digest: _Optional[str] = ..., weights_bytes: _Optional[int] = ...) -> None: ...

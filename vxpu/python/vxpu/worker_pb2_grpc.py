@@ -121,6 +121,11 @@ class TensorWorkerStub:
                 request_serializer=worker__pb2.GetWorkerStatusRequest.SerializeToString,
                 response_deserializer=worker__pb2.GetWorkerStatusResponse.FromString,
                 _registered_method=True)
+        self.SaveModelWeights = channel.unary_unary(
+                '/vxpu.TensorWorker/SaveModelWeights',
+                request_serializer=worker__pb2.SaveModelWeightsRequest.SerializeToString,
+                response_deserializer=worker__pb2.SaveModelWeightsResponse.FromString,
+                _registered_method=True)
 
 
 class TensorWorkerServicer:
@@ -252,6 +257,16 @@ class TensorWorkerServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def SaveModelWeights(self, request, context):
+        """SaveModelWeights exports session tensor handles into a safetensors blob
+        directly from the worker to modelstore and publishes the weights OCI
+        artifact with accompanying metadata files without transferring weight bytes
+        through the client RPC or router.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_TensorWorkerServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -324,6 +339,11 @@ def add_TensorWorkerServicer_to_server(servicer, server):
                     servicer.GetWorkerStatus,
                     request_deserializer=worker__pb2.GetWorkerStatusRequest.FromString,
                     response_serializer=worker__pb2.GetWorkerStatusResponse.SerializeToString,
+            ),
+            'SaveModelWeights': grpc.unary_unary_rpc_method_handler(
+                    servicer.SaveModelWeights,
+                    request_deserializer=worker__pb2.SaveModelWeightsRequest.FromString,
+                    response_serializer=worker__pb2.SaveModelWeightsResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -707,6 +727,33 @@ class TensorWorker:
             '/vxpu.TensorWorker/GetWorkerStatus',
             worker__pb2.GetWorkerStatusRequest.SerializeToString,
             worker__pb2.GetWorkerStatusResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def SaveModelWeights(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/vxpu.TensorWorker/SaveModelWeights',
+            worker__pb2.SaveModelWeightsRequest.SerializeToString,
+            worker__pb2.SaveModelWeightsResponse.FromString,
             options,
             channel_credentials,
             insecure,

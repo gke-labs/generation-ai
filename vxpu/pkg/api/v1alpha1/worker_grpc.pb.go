@@ -47,6 +47,7 @@ const (
 	TensorWorker_LoadModelWeights_FullMethodName     = "/vxpu.TensorWorker/LoadModelWeights"
 	TensorWorker_GetSessionStats_FullMethodName      = "/vxpu.TensorWorker/GetSessionStats"
 	TensorWorker_GetWorkerStatus_FullMethodName      = "/vxpu.TensorWorker/GetWorkerStatus"
+	TensorWorker_SaveModelWeights_FullMethodName     = "/vxpu.TensorWorker/SaveModelWeights"
 )
 
 // TensorWorkerClient is the client API for TensorWorker service.
@@ -110,6 +111,11 @@ type TensorWorkerClient interface {
 	// GetWorkerStatus reports the worker's active session count and live
 	// per-tier tensor memory occupancy without mutating worker state.
 	GetWorkerStatus(ctx context.Context, in *GetWorkerStatusRequest, opts ...grpc.CallOption) (*GetWorkerStatusResponse, error)
+	// SaveModelWeights exports session tensor handles into a safetensors blob
+	// directly from the worker to modelstore and publishes the weights OCI
+	// artifact with accompanying metadata files without transferring weight bytes
+	// through the client RPC or router.
+	SaveModelWeights(ctx context.Context, in *SaveModelWeightsRequest, opts ...grpc.CallOption) (*SaveModelWeightsResponse, error)
 }
 
 type tensorWorkerClient struct {
@@ -260,6 +266,16 @@ func (c *tensorWorkerClient) GetWorkerStatus(ctx context.Context, in *GetWorkerS
 	return out, nil
 }
 
+func (c *tensorWorkerClient) SaveModelWeights(ctx context.Context, in *SaveModelWeightsRequest, opts ...grpc.CallOption) (*SaveModelWeightsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(SaveModelWeightsResponse)
+	err := c.cc.Invoke(ctx, TensorWorker_SaveModelWeights_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // TensorWorkerServer is the server API for TensorWorker service.
 // All implementations must embed UnimplementedTensorWorkerServer
 // for forward compatibility.
@@ -321,6 +337,11 @@ type TensorWorkerServer interface {
 	// GetWorkerStatus reports the worker's active session count and live
 	// per-tier tensor memory occupancy without mutating worker state.
 	GetWorkerStatus(context.Context, *GetWorkerStatusRequest) (*GetWorkerStatusResponse, error)
+	// SaveModelWeights exports session tensor handles into a safetensors blob
+	// directly from the worker to modelstore and publishes the weights OCI
+	// artifact with accompanying metadata files without transferring weight bytes
+	// through the client RPC or router.
+	SaveModelWeights(context.Context, *SaveModelWeightsRequest) (*SaveModelWeightsResponse, error)
 	mustEmbedUnimplementedTensorWorkerServer()
 }
 
@@ -372,6 +393,9 @@ func (UnimplementedTensorWorkerServer) GetSessionStats(context.Context, *GetSess
 }
 func (UnimplementedTensorWorkerServer) GetWorkerStatus(context.Context, *GetWorkerStatusRequest) (*GetWorkerStatusResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetWorkerStatus not implemented")
+}
+func (UnimplementedTensorWorkerServer) SaveModelWeights(context.Context, *SaveModelWeightsRequest) (*SaveModelWeightsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method SaveModelWeights not implemented")
 }
 func (UnimplementedTensorWorkerServer) mustEmbedUnimplementedTensorWorkerServer() {}
 func (UnimplementedTensorWorkerServer) testEmbeddedByValue()                      {}
@@ -646,6 +670,24 @@ func _TensorWorker_GetWorkerStatus_Handler(srv interface{}, ctx context.Context,
 	return interceptor(ctx, in, info, handler)
 }
 
+func _TensorWorker_SaveModelWeights_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SaveModelWeightsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(TensorWorkerServer).SaveModelWeights(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: TensorWorker_SaveModelWeights_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(TensorWorkerServer).SaveModelWeights(ctx, req.(*SaveModelWeightsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // TensorWorker_ServiceDesc is the grpc.ServiceDesc for TensorWorker service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -708,6 +750,10 @@ var TensorWorker_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetWorkerStatus",
 			Handler:    _TensorWorker_GetWorkerStatus_Handler,
+		},
+		{
+			MethodName: "SaveModelWeights",
+			Handler:    _TensorWorker_SaveModelWeights_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

@@ -88,6 +88,12 @@ service TensorWorker {
   // GetWorkerStatus reports the worker's active session count and live
   // per-tier tensor memory occupancy without mutating worker state.
   rpc GetWorkerStatus(GetWorkerStatusRequest) returns (GetWorkerStatusResponse);
+
+  // SaveModelWeights exports session tensor handles into a safetensors blob
+  // directly from the worker to modelstore and publishes the weights OCI
+  // artifact with accompanying metadata files without transferring weight bytes
+  // through the client RPC or router.
+  rpc SaveModelWeights(SaveModelWeightsRequest) returns (SaveModelWeightsResponse);
 }
 
 // TensorMeta describes a tensor stored inside a worker session.
@@ -615,4 +621,88 @@ message GetWorkerStatusResponse {
   // tracked by the worker's memory manager, ordered across all five tiers
   // (device, host, disk, blob, dropped).
   repeated MemoryTierInfo tiers = 4;
+}
+
+// NamedTensorHandle binds a checkpoint tensor name to a live session handle.
+message NamedTensorHandle {
+  // Name is the checkpoint tensor name written into the safetensors header.
+  string name = 1;
+  // Handle identifies the live tensor in the worker session.
+  uint64 handle = 2;
+}
+
+// ArtifactFile carries one non-weight file bundled alongside exported weights.
+message ArtifactFile {
+  // Path is the forward-slash-delimited relative path recorded in the OCI layer
+  // title annotation.
+  string path = 1;
+  // Data holds the raw bytes of the file.
+  bytes data = 2;
+}
+
+// ArtifactAnnotation carries one key-value pair written to safetensors metadata
+// or OCI manifest annotations.
+message ArtifactAnnotation {
+  // Key is the annotation or metadata key.
+  string key = 1;
+  // Value is the annotation or metadata value.
+  string value = 2;
+}
+
+// SaveModelWeightsRequest publishes session tensor handles and accompanying
+// metadata files into a modelstore OCI artifact tag without streaming weight
+// bytes through the client or router.
+message SaveModelWeightsRequest {
+  // SessionId identifies the owning session.
+  string session_id = 1;
+  // Artifact names the target modelstore repository and tag separated by a
+  // colon.
+  string artifact = 2;
+  // Tensors binds each exported checkpoint tensor name to a live session handle.
+  // Names must be non-empty, unique, and distinct from "__metadata__".
+  repeated NamedTensorHandle tensors = 3;
+  // WeightsFilename names the safetensors file recorded in the OCI artifact.
+  // When empty, vxpu-router records "model.safetensors". Set this to
+  // "adapter_model.safetensors" when publishing a LoRA or PEFT adapter.
+  string weights_filename = 4;
+  // Files lists non-weight metadata files such as config.json, tokenizer.json,
+  // or adapter_config.json published alongside the safetensors weights.
+  repeated ArtifactFile files = 5;
+  // SafetensorsMetadata carries optional string key-value pairs written into
+  // the safetensors header's "__metadata__" object. The worker adds
+  // "format": "pt" by default unless overridden here.
+  repeated ArtifactAnnotation safetensors_metadata = 6;
+  // Annotations carries optional extra OCI manifest annotations attached to the
+  // published modelstore artifact. Callers must not set reserved
+  // vnd.gke-labs.huggingface.* keys.
+  repeated ArtifactAnnotation annotations = 7;
+  // BaseArtifact optionally names an existing modelstore repository and tag
+  // separated by a colon. Non-weight layers from BaseArtifact that are not
+  // overridden by Files carry forward into the published manifest without
+  // re-uploading bytes.
+  string base_artifact = 8;
+}
+
+// SaveModelWeightsResponse confirms publication of a modelstore artifact or a
+// worker safetensors blob upload.
+message SaveModelWeightsResponse {
+  // Artifact is the normalized repository:tag reference published to modelstore.
+  string artifact = 1;
+  // Digest is the published OCI manifest digest in "sha256:<hex>" format.
+  string digest = 2;
+  // Commit is the deterministic non-Hub commit hash recorded in the manifest's
+  // vnd.gke-labs.huggingface.commit annotation and tagged in modelstore so
+  // vxpu can compile and serve the published artifact immediately.
+  string commit = 3;
+  // TensorCount is the number of tensors written into the safetensors file.
+  uint64 tensor_count = 4;
+  // TotalBytes is the total size in bytes across all layers in the published
+  // OCI manifest.
+  uint64 total_bytes = 5;
+  // WeightsDigest is the uploaded safetensors blob digest in "sha256:<hex>"
+  // format returned by TensorWorker and echoed by vxpu-router.
+  string weights_digest = 6;
+  // WeightsBytes is the byte length of the uploaded safetensors blob returned
+  // by TensorWorker and echoed by vxpu-router.
+  uint64 weights_bytes = 7;
 }
