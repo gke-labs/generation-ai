@@ -52,12 +52,46 @@ def artifact_repository(repo_id):
     return "vxpu-artifacts/" + repo_id.lower()
 
 
-def _sha256(path):
+def _sha256(path: str) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def upload_blob(base_url: str, name: str, path: str) -> tuple[str, int]:
+    """Uploads path as a content-addressed blob under repository name if absent and returns (digest, size)."""
+    base = base_url.rstrip("/")
+    digest = "sha256:" + _sha256(path)
+    size = os.path.getsize(path)
+    head = requests.head(f"{base}/v2/{name}/blobs/{digest}", timeout=60)
+    if head.status_code == 200:
+        return digest, size
+    headers = {
+        "Content-Type": "application/octet-stream",
+        "Content-Length": str(size),
+    }
+    if size == 0:
+        resp = requests.post(
+            f"{base}/v2/{name}/blobs/uploads/",
+            params={"digest": digest},
+            data=b"",
+            headers=headers,
+            timeout=3600,
+        )
+    else:
+        with open(path, "rb") as f:
+            resp = requests.post(
+                f"{base}/v2/{name}/blobs/uploads/",
+                params={"digest": digest},
+                data=f,
+                headers=headers,
+                timeout=3600,
+            )
+    if resp.status_code != 201:
+        raise RuntimeError(f"uploading {os.path.basename(path)} to {name}: HTTP {resp.status_code} {resp.text[:200]}")
+    return digest, size
 
 
 def push_directory(
@@ -74,25 +108,16 @@ def push_directory(
     if not TAG_RE.fullmatch(tag):
         raise ValueError(f"{tag!r} is not a valid tag")
     base = base_url.rstrip("/")
-    layers = []
+    keyed_layers: list[tuple[str, dict[str, object]]] = []
     for root, _, files in os.walk(directory):
         for filename in sorted(files):
             path = os.path.join(root, filename)
             rel = os.path.relpath(path, directory).replace(os.sep, "/")
-            digest = "sha256:" + _sha256(path)
-            size = os.path.getsize(path)
-            layers.append({"mediaType": MEDIA_TYPE_FILE, "digest": digest, "size": size,
-                           "annotations": {ANNOTATION_TITLE: rel}})
-            head = requests.head(f"{base}/v2/{name}/blobs/{digest}", timeout=60)
-            if head.status_code == 200:
-                continue
-            with open(path, "rb") as f:
-                resp = requests.post(f"{base}/v2/{name}/blobs/uploads/", params={"digest": digest}, data=f,
-                                     headers={"Content-Type": "application/octet-stream",
-                                              "Content-Length": str(size)}, timeout=3600)
-            if resp.status_code != 201:
-                raise RuntimeError(f"uploading {rel} to {name}: HTTP {resp.status_code} {resp.text[:200]}")
-    layers.sort(key=lambda layer: layer["annotations"][ANNOTATION_TITLE])
+            digest, size = upload_blob(base, name, path)
+            keyed_layers.append((rel, {"mediaType": MEDIA_TYPE_FILE, "digest": digest, "size": size,
+                                       "annotations": {ANNOTATION_TITLE: rel}}))
+    keyed_layers.sort(key=lambda item: item[0])
+    layers = [layer for _, layer in keyed_layers]
     manifest = {"schemaVersion": 2, "mediaType": MEDIA_TYPE_MANIFEST, "artifactType": artifact_type,
                 "config": EMPTY_CONFIG, "layers": layers, "annotations": dict(annotations or {})}
     body = json.dumps(manifest, sort_keys=True).encode()

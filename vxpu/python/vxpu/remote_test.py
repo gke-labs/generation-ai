@@ -22,11 +22,14 @@ from collections.abc import Callable
 from concurrent import futures
 import copy
 import gc
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 import tempfile
+import threading
 from typing import TYPE_CHECKING, Any
 import unittest
 from unittest import mock
+from urllib.parse import parse_qs, urlparse
 
 if TYPE_CHECKING:
     import grpc
@@ -125,8 +128,19 @@ if TYPE_CHECKING or _has_torch:
     class _CountingServicer(worker_server.TensorWorkerServicer):
         """TensorWorkerServicer subclass that counts RPCs to verify zero round-trips."""
 
-        def __init__(self, device: str) -> None:
-            super().__init__(default_device=device, keep_alive_s=0)
+        def __init__(
+            self,
+            device: str,
+            *,
+            blob_dir: str = "",
+            modelstore_url: str = "",
+        ) -> None:
+            super().__init__(
+                default_device=device,
+                keep_alive_s=0,
+                blob_dir=blob_dir,
+                modelstore_url=modelstore_url,
+            )
             self.counts: dict[str, int] = {
                 "PutTensor": 0,
                 "GetTensor": 0,
@@ -902,6 +916,91 @@ class TestRemoteFrontend(unittest.TestCase):
                     assert rem_p.grad is not None and ref_p.grad is not None
                     torch.testing.assert_close(rem_p.grad.cpu(), ref_p.grad, atol=1e-5, rtol=1e-5)
                     torch.testing.assert_close(rem_p.detach().cpu(), ref_p.detach(), atol=1e-5, rtol=1e-5)
+
+    def test_save_and_load_model_weights_zero_get_tensor(self) -> None:
+        blobs: dict[str, bytes] = {}
+
+        class _BlobUploadHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                del format, args
+
+            def do_HEAD(self) -> None:
+                sha = urlparse(self.path).path.split("/blobs/", 1)[-1].removeprefix("sha256:")
+                self.send_response(200 if sha in blobs else 404)
+                self.end_headers()
+
+            def do_POST(self) -> None:
+                parsed = urlparse(self.path)
+                body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                digest = parse_qs(parsed.query).get("digest", [""])[0]
+                blobs[digest.removeprefix("sha256:")] = body
+                self.send_response(201)
+                self.send_header("Docker-Content-Digest", digest)
+                self.end_headers()
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), _BlobUploadHandler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                blob_dir = os.path.join(tmpdir, "blobs")
+                os.makedirs(blob_dir, exist_ok=True)
+                servicer = _CountingServicer(
+                    device="cpu",
+                    blob_dir=blob_dir,
+                    modelstore_url=f"http://127.0.0.1:{httpd.server_port}",
+                )
+                server = grpc.server(futures.ThreadPoolExecutor(max_workers=4))
+                worker_pb2_grpc.add_TensorWorkerServicer_to_server(servicer, server)
+                port = server.add_insecure_port("127.0.0.1:0")
+                server.start()
+                try:
+                    with remote.enable(router=f"127.0.0.1:{port}", device="cpu"):
+                        layer = torch.nn.Linear(4, 3)
+                        layer.to("cuda")
+                        opt = torch.optim.SGD(layer.parameters(), lr=0.1)
+                        x = torch.ones((2, 4), device="cuda")
+                        loss = layer(x).pow(2).mean()
+                        _backward(loss)
+                        _step(opt)
+
+                        get_before = servicer.counts["GetTensor"]
+                        saved = remote.save_model_weights(
+                            "org/linear-ft:main",
+                            layer.state_dict(),
+                            files={"config.json": b'{"in_features":4,"out_features":3}'},
+                        )
+                        # Publishing weights must not pull tensor bytes back to the client.
+                        self.assertEqual(servicer.counts["GetTensor"], get_before)
+                        self.assertEqual(saved.tensor_count, 2)
+                        self.assertTrue(saved.weights_digest.startswith("sha256:"))
+
+                        st_sha = saved.weights_digest.removeprefix("sha256:")
+                        self.assertEqual(saved.weights_bytes, len(blobs[st_sha]))
+                        with open(os.path.join(blob_dir, st_sha), "wb") as f:
+                            f.write(blobs[st_sha])
+                        sources = worker_server.inspect_safetensors_blobs(
+                            blob_dir,
+                            [worker_pb2.WeightBlob(sha256=st_sha, filename="model.safetensors")],
+                            [],
+                        )
+                        reloaded = {
+                            src.tensor_name: worker_server.bytes_to_tensor(
+                                blobs[st_sha][src.data_offset : src.data_offset + src.nbytes],
+                                list(src.shape),
+                                worker_server.dtype_to_name(src.dtype),
+                                torch.device("cpu"),
+                            )
+                            for src in sources
+                        }
+                        self.assertTrue(torch.equal(reloaded["weight"], layer.weight.detach().cpu()))
+                        self.assertTrue(torch.equal(reloaded["bias"], layer.bias.detach().cpu()))
+                finally:
+                    remote.disable()
+                    server.stop(grace=1)
+                    servicer.close()
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
 
 
 @unittest.skipUnless(_has_torch, "requires torch and grpc")

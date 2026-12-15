@@ -902,11 +902,10 @@ func (s *Server) LoadModelWeights(ctx context.Context, req *pb.LoadModelWeightsR
 		return nil, status.Error(codes.FailedPrecondition, "modelstore is not configured on router")
 	}
 
-	repo, tag, err := weightstore.ParseArtifactRef(artifact)
+	_, repo, tag, err := parseOCIArtifactRef(artifact)
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	repo = weightstore.RepositoryName(repo)
 
 	blobs, err := s.resolveModelWeightBlobs(ctx, artifact, repo, tag, req.GetTensorNames())
 	if err != nil {
@@ -1139,4 +1138,324 @@ func isValidSHA256Hex(s string) bool {
 		}
 	}
 	return true
+}
+
+type validatedSaveRequest struct {
+	repo            string
+	storeRepo       string
+	tag             string
+	weightsFilename string
+	baseArtifact    string
+	annotations     map[string]string
+	explicitPaths   map[string]bool
+	allPaths        []string
+}
+
+// SaveModelWeights validates the target artifact and metadata, resolves any
+// inherited non-weight layers from base_artifact, asks TensorWorker to export
+// and upload the safetensors blob directly to modelstore, uploads any bundled
+// metadata files, and publishes the OCI weights manifest.
+func (s *Server) SaveModelWeights(ctx context.Context, req *pb.SaveModelWeightsRequest) (*pb.SaveModelWeightsResponse, error) {
+	client, sess, err := s.workerClientForSession(ctx, req.GetSessionId())
+	if err != nil {
+		return nil, err
+	}
+	if s.weightStore == nil {
+		return nil, status.Error(codes.FailedPrecondition, "modelstore is not configured on router")
+	}
+	v, err := validateSaveModelWeightsRequest(req)
+	if err != nil {
+		return nil, err
+	}
+	var inherited []weightstore.Layer
+	if v.baseArtifact != "" {
+		inherited, err = s.resolveInheritedBaseLayers(ctx, v.baseArtifact, v.weightsFilename, v.explicitPaths)
+		if err != nil {
+			return nil, err
+		}
+		allPaths := append(append([]string(nil), v.allPaths...), layerTitles(inherited)...)
+		if err := checkPathConflicts(allPaths); err != nil {
+			return nil, err
+		}
+	}
+
+	workerResp, err := client.SaveModelWeights(ctx, &pb.SaveModelWeightsRequest{
+		SessionId:           req.GetSessionId(),
+		Artifact:            v.storeRepo + ":" + v.tag,
+		Tensors:             req.GetTensors(),
+		SafetensorsMetadata: req.GetSafetensorsMetadata(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	if _, ok := parseSHA256Digest(workerResp.GetWeightsDigest()); !ok || workerResp.GetWeightsBytes() == 0 {
+		return nil, status.Errorf(codes.Internal, "worker returned invalid weights blob metadata (%q, %d bytes)", workerResp.GetWeightsDigest(), workerResp.GetWeightsBytes())
+	}
+
+	layers, err := s.assemblePublishedLayers(ctx, v, workerResp, req.GetFiles(), inherited)
+	if err != nil {
+		return nil, err
+	}
+	commit, digest, totalBytes, err := s.weightStore.PublishWeightsArtifact(ctx, v.repo, v.tag, layers, v.annotations)
+	if err != nil {
+		return nil, status.Errorf(codes.Unavailable, "publishing manifest for %s:%s: %v", v.storeRepo, v.tag, err)
+	}
+	sess.touch(s.workerSessionNowTime())
+	klog.FromContext(ctx).Info(
+		"Saved TensorWorker weights to modelstore",
+		"session_id", req.GetSessionId(),
+		"artifact", v.storeRepo+":"+v.tag,
+		"commit", commit,
+		"tensors", workerResp.GetTensorCount(),
+		"total_bytes", totalBytes,
+	)
+	return &pb.SaveModelWeightsResponse{
+		Artifact:      v.storeRepo + ":" + v.tag,
+		Digest:        digest,
+		Commit:        commit,
+		TensorCount:   workerResp.GetTensorCount(),
+		TotalBytes:    uint64(totalBytes),
+		WeightsDigest: workerResp.GetWeightsDigest(),
+		WeightsBytes:  workerResp.GetWeightsBytes(),
+	}, nil
+}
+
+func parseOCIArtifactRef(ref string) (repo, storeRepo, tag string, err error) {
+	repo, tag, err = weightstore.ParseArtifactRef(ref)
+	if err != nil {
+		return "", "", "", err
+	}
+	storeRepo = weightstore.RepositoryName(repo)
+	if !weightstore.ValidRepositoryName(storeRepo) {
+		return "", "", "", fmt.Errorf("invalid modelstore repository name %q", repo)
+	}
+	if !weightstore.ValidTag(tag) {
+		return "", "", "", fmt.Errorf("invalid modelstore tag %q", tag)
+	}
+	return repo, storeRepo, tag, nil
+}
+
+func validateSaveModelWeightsRequest(req *pb.SaveModelWeightsRequest) (*validatedSaveRequest, error) {
+	artifact := strings.TrimSpace(req.GetArtifact())
+	if artifact == "" {
+		return nil, status.Error(codes.InvalidArgument, "artifact is required")
+	}
+	repo, storeRepo, tag, err := parseOCIArtifactRef(artifact)
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	if weightstore.IsInternalRepository(storeRepo) {
+		return nil, status.Errorf(codes.InvalidArgument, "cannot publish model weights to internal repository %q", storeRepo)
+	}
+	if len(req.GetTensors()) == 0 {
+		return nil, status.Error(codes.InvalidArgument, "tensors is required")
+	}
+	seenTensors := make(map[string]bool, len(req.GetTensors()))
+	for _, entry := range req.GetTensors() {
+		name := entry.GetName()
+		if name == "" || name == "__metadata__" {
+			return nil, status.Errorf(codes.InvalidArgument, "invalid tensor name %q", name)
+		}
+		if entry.GetHandle() == 0 {
+			return nil, status.Errorf(codes.InvalidArgument, "tensor %q handle must be non-zero", name)
+		}
+		if seenTensors[name] {
+			return nil, status.Errorf(codes.InvalidArgument, "duplicate tensor name %q", name)
+		}
+		seenTensors[name] = true
+	}
+
+	weightsFilename := strings.TrimSpace(req.GetWeightsFilename())
+	if weightsFilename == "" {
+		weightsFilename = "model.safetensors"
+	}
+	if !isSafeRelativePath(weightsFilename) || !strings.HasSuffix(weightsFilename, ".safetensors") {
+		return nil, status.Errorf(codes.InvalidArgument, "invalid weights_filename %q: expected a relative .safetensors path", weightsFilename)
+	}
+
+	explicitPaths := make(map[string]bool, len(req.GetFiles()))
+	allPaths := make([]string, 0, len(req.GetFiles())+1)
+	allPaths = append(allPaths, weightsFilename)
+	for _, f := range req.GetFiles() {
+		p := f.GetPath()
+		if !isSafeRelativePath(p) {
+			return nil, status.Errorf(codes.InvalidArgument, "invalid file path %q", p)
+		}
+		if isReservedWeightPath(p) {
+			return nil, status.Errorf(codes.InvalidArgument, "file path %q is reserved for weight and manifest files", p)
+		}
+		explicitPaths[p] = true
+		allPaths = append(allPaths, p)
+	}
+	if err := checkPathConflicts(allPaths); err != nil {
+		return nil, err
+	}
+	if _, err := validateAnnotations(req.GetSafetensorsMetadata(), "safetensors_metadata", false); err != nil {
+		return nil, err
+	}
+	annotations, err := validateAnnotations(req.GetAnnotations(), "annotations", true)
+	if err != nil {
+		return nil, err
+	}
+	return &validatedSaveRequest{
+		repo:            repo,
+		storeRepo:       storeRepo,
+		tag:             tag,
+		weightsFilename: weightsFilename,
+		baseArtifact:    strings.TrimSpace(req.GetBaseArtifact()),
+		annotations:     annotations,
+		explicitPaths:   explicitPaths,
+		allPaths:        allPaths,
+	}, nil
+}
+
+func (s *Server) assemblePublishedLayers(
+	ctx context.Context,
+	v *validatedSaveRequest,
+	workerResp *pb.SaveModelWeightsResponse,
+	files []*pb.ArtifactFile,
+	inherited []weightstore.Layer,
+) ([]weightstore.Layer, error) {
+	layers := make([]weightstore.Layer, 0, 1+len(files)+len(inherited))
+	layers = append(layers, weightstore.Layer{
+		MediaType:   weightstore.MediaTypeFile,
+		Digest:      workerResp.GetWeightsDigest(),
+		Size:        int64(workerResp.GetWeightsBytes()),
+		Annotations: map[string]string{weightstore.AnnotationTitle: v.weightsFilename},
+	})
+	for _, f := range files {
+		digest, err := s.weightStore.PutBlob(ctx, v.storeRepo, f.GetData())
+		if err != nil {
+			return nil, status.Errorf(codes.Unavailable, "uploading %q to modelstore: %v", f.GetPath(), err)
+		}
+		layers = append(layers, weightstore.Layer{
+			MediaType:   weightstore.MediaTypeFile,
+			Digest:      digest,
+			Size:        int64(len(f.GetData())),
+			Annotations: map[string]string{weightstore.AnnotationTitle: f.GetPath()},
+		})
+	}
+	return append(layers, inherited...), nil
+}
+
+func (s *Server) resolveInheritedBaseLayers(
+	ctx context.Context,
+	baseArtifact, weightsFilename string,
+	explicitPaths map[string]bool,
+) ([]weightstore.Layer, error) {
+	_, baseStoreRepo, baseTag, err := parseOCIArtifactRef(baseArtifact)
+	if err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "base_artifact: %v", err)
+	}
+	manifest, err := s.weightStore.GetManifest(ctx, baseStoreRepo, baseTag)
+	if errors.Is(err, weightstore.ErrNotFound) {
+		return nil, status.Errorf(codes.NotFound, "base_artifact %q not found in modelstore", baseArtifact)
+	}
+	if err != nil {
+		return nil, status.Errorf(codes.Unavailable, "fetching manifest for base_artifact %q: %v", baseArtifact, err)
+	}
+
+	seen := make(map[string]bool)
+	var layers []weightstore.Layer
+	for _, layer := range manifest.Layers {
+		title := layer.Annotations[weightstore.AnnotationTitle]
+		if title == "" || title == weightsFilename || isReservedWeightPath(title) ||
+			explicitPaths[title] || seen[title] {
+			continue
+		}
+		if !isSafeRelativePath(title) {
+			continue
+		}
+		if _, ok := parseSHA256Digest(layer.Digest); !ok {
+			return nil, status.Errorf(codes.FailedPrecondition, "base_artifact %q layer %q has invalid digest %q", baseArtifact, title, layer.Digest)
+		}
+		if layer.Size < 0 {
+			return nil, status.Errorf(codes.FailedPrecondition, "base_artifact %q layer %q has negative size %d", baseArtifact, title, layer.Size)
+		}
+		mediaType := layer.MediaType
+		if mediaType == "" {
+			mediaType = weightstore.MediaTypeFile
+		}
+		seen[title] = true
+		layers = append(layers, weightstore.Layer{
+			MediaType:   mediaType,
+			Digest:      layer.Digest,
+			Size:        layer.Size,
+			Annotations: map[string]string{weightstore.AnnotationTitle: title},
+		})
+	}
+	return layers, nil
+}
+
+func layerTitles(layers []weightstore.Layer) []string {
+	titles := make([]string, len(layers))
+	for i, l := range layers {
+		titles[i] = l.Annotations[weightstore.AnnotationTitle]
+	}
+	return titles
+}
+
+func isReservedWeightPath(p string) bool {
+	return p == "manifest.json" ||
+		strings.HasSuffix(p, ".safetensors") ||
+		strings.HasSuffix(p, ".safetensors.index.json")
+}
+
+func isSafeRelativePath(p string) bool {
+	if p == "" || strings.HasPrefix(p, "/") || strings.Contains(p, "\\") || strings.ContainsRune(p, 0) {
+		return false
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+// checkPathConflicts rejects duplicate paths and paths where one file is a
+// directory prefix of another (for example "dir" and "dir/file.json").
+func checkPathConflicts(paths []string) error {
+	files := make(map[string]bool, len(paths))
+	dirs := make(map[string]bool)
+	for _, p := range paths {
+		if files[p] {
+			return status.Errorf(codes.InvalidArgument, "duplicate artifact path %q", p)
+		}
+		if dirs[p] {
+			return status.Errorf(codes.InvalidArgument, "artifact path %q conflicts with directory prefix", p)
+		}
+		for idx := strings.IndexByte(p, '/'); idx >= 0; {
+			prefix := p[:idx]
+			if files[prefix] {
+				return status.Errorf(codes.InvalidArgument, "artifact path %q conflicts with file %q", p, prefix)
+			}
+			dirs[prefix] = true
+			next := strings.IndexByte(p[idx+1:], '/')
+			if next < 0 {
+				break
+			}
+			idx += 1 + next
+		}
+		files[p] = true
+	}
+	return nil
+}
+
+func validateAnnotations(items []*pb.ArtifactAnnotation, fieldName string, forbidHubKeys bool) (map[string]string, error) {
+	out := make(map[string]string, len(items))
+	for _, item := range items {
+		k := item.GetKey()
+		if k == "" {
+			return nil, status.Errorf(codes.InvalidArgument, "%s key must not be empty", fieldName)
+		}
+		if _, dup := out[k]; dup {
+			return nil, status.Errorf(codes.InvalidArgument, "duplicate %s key %q", fieldName, k)
+		}
+		if forbidHubKeys && strings.HasPrefix(k, "vnd.gke-labs.huggingface.") {
+			return nil, status.Errorf(codes.InvalidArgument, "%s key %q is reserved for modelstore identity", fieldName, k)
+		}
+		out[k] = item.GetValue()
+	}
+	return out, nil
 }

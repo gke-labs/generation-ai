@@ -975,6 +975,69 @@ class TensorMemoryManager:
         """Returns a handle's device tensor, faulting it in if it is currently swapped out."""
         return self.get_resident_entry(session_id, handle).tensor
 
+    def tensor_meta(self, session_id: str, handle: int) -> tuple[tuple[int, ...], torch.dtype, int]:
+        """Returns (shape, dtype, nbytes) for a handle without faulting swapped tensors onto device."""
+        key: HandleKey = (session_id, int(handle))
+        with self._lock:
+            entry = self._require_entry_locked(key)
+            if entry.shared is None and entry.tier == Tier.DEVICE and entry.tensor is not None:
+                shape = tuple(entry.tensor.shape)
+                dtype = entry.tensor.dtype
+                nbytes = entry.tensor.numel() * entry.tensor.element_size()
+                return shape, dtype, nbytes
+            return entry.shape, entry.dtype, entry.nbytes
+
+    def read_host_tensor(self, session_id: str, handle: int) -> torch.Tensor:
+        """Returns a contiguous CPU tensor for a handle from whichever tier currently holds it."""
+        key: HandleKey = (session_id, int(handle))
+        evicted_cuda = False
+        rematerialized = False
+        pinned_entry: _HandleEntry | None = None
+        try:
+            with self._lock:
+                entry = self._require_entry_locked(key)
+                self._pin_entry_locked(entry)
+                pinned_entry = entry
+                shared_source: WeightSource | None = None
+                tensor: torch.Tensor | None = None
+                ready_event: torch.cuda.Event | None = None
+                spill_path: Path | None = None
+                if entry.shared is not None:
+                    if entry.shared.tensor is not None:
+                        tensor = entry.shared.tensor
+                        ready_event = entry.shared.ready_event
+                    else:
+                        shared_source = entry.shared.source
+                elif entry.tier == Tier.DISK:
+                    spill_path = entry.spill_path
+                elif entry.tier == Tier.DROPPED:
+                    self._spilled_sessions.discard(session_id)
+                    evicted_cuda = self._fault_to_device_locked(entry)
+                    rematerialized = True
+                    tensor = entry.tensor
+                    ready_event = entry.ready_event
+                else:
+                    tensor = entry.tensor
+                    ready_event = entry.ready_event
+                shape = entry.shape
+                dtype = entry.dtype
+                nbytes = entry.nbytes
+            if shared_source is not None:
+                return _load_weight_tensor(shared_source, torch.device("cpu")).contiguous()
+            if spill_path is not None:
+                return _read_tensor_file(spill_path, shape, dtype, nbytes)
+            assert tensor is not None
+            _sync_ready_event(ready_event, tensor)
+            return tensor.detach().to(device="cpu").contiguous()
+        finally:
+            if pinned_entry is not None:
+                with self._lock:
+                    if self._entries.get(key) is pinned_entry:
+                        self._unpin_entry_locked(pinned_entry)
+                        if rematerialized:
+                            evicted_cuda = self._evict_device_for_locked(0) or evicted_cuda
+            _flush_cuda_cache(evicted_cuda)
+
     def enforce_budgets(self) -> None:
         """Evicts cold unpinned handles until device and host tiers fit within budgets."""
         with self._lock:

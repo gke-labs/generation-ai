@@ -432,6 +432,12 @@ func TestParseArtifactRef(t *testing.T) {
 			t.Errorf("ParseArtifactRef(%q) succeeded, want error", bad)
 		}
 	}
+	if !ValidRepositoryName("org/model-1_2.3") || ValidRepositoryName("Invalid!!Repo") || ValidRepositoryName("a//b") {
+		t.Fatal("ValidRepositoryName returned unexpected result")
+	}
+	if !ValidTag("main") || ValidTag("x/tags/list") || ValidTag("../evil") || ValidTag("tag?q=1") {
+		t.Fatal("ValidTag returned unexpected result")
+	}
 }
 
 func TestPutAndGetCompileRequest(t *testing.T) {

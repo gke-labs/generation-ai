@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -42,6 +43,10 @@ import (
 
 const (
 	mediaTypeManifest = "application/vnd.oci.image.manifest.v1+json"
+	// ArtifactWeights is the OCI artifactType for model weights and adapter manifests.
+	ArtifactWeights = "application/vnd.gke-labs.model.weights.v1+json"
+	// AnnotationTitle is the OCI layer annotation naming a file's relative path.
+	AnnotationTitle = "org.opencontainers.image.title"
 	// AnnotationHubRepo holds the original Hugging Face repository ID on an imported weights manifest.
 	AnnotationHubRepo = "vnd.gke-labs.huggingface.repo"
 	// AnnotationHubRevision holds the requested branch, tag, or commit on an imported weights manifest.
@@ -51,11 +56,26 @@ const (
 	annotationHubCommit = AnnotationHubCommit
 )
 
+var (
+	ociRepoNameRe = regexp.MustCompile(`^[a-z0-9]+(?:(?:\.|_|__|-+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:\.|_|__|-+)[a-z0-9]+)*)*$`)
+	ociTagRe      = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$`)
+)
+
 // ErrNotFound: modelstore holds no such repository or tag.
 var ErrNotFound = errors.New("not found in modelstore")
 
 // RepositoryName is modelstore's name for a Hub repository.
 func RepositoryName(repo string) string { return strings.ToLower(repo) }
+
+// ValidRepositoryName reports whether name matches modelstore's OCI repository grammar.
+func ValidRepositoryName(name string) bool {
+	return len(name) > 0 && len(name) <= 255 && ociRepoNameRe.MatchString(name)
+}
+
+// ValidTag reports whether tag matches modelstore's OCI tag grammar.
+func ValidTag(tag string) bool {
+	return ociTagRe.MatchString(tag)
+}
 
 // ArtifactRepository is where vxpu keeps a model's compiled artifacts
 // (vxpu.compile pushes them there).
@@ -625,24 +645,93 @@ func (c *Client) GetManifest(ctx context.Context, name, tag string) (*Manifest, 
 // PutManifest writes repository name's manifest at tag (every layer must
 // already be uploaded).
 func (c *Client) PutManifest(ctx context.Context, name, tag string, m *Manifest) error {
+	_, err := c.putManifestDigest(ctx, name, tag, m)
+	return err
+}
+
+func (c *Client) putManifestDigest(ctx context.Context, name, tag string, m *Manifest) (string, error) {
 	body, err := json.Marshal(m)
 	if err != nil {
-		return err
+		return "", err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, fmt.Sprintf("%s/v2/%s/manifests/%s", c.base, name, tag), bytes.NewReader(body))
 	if err != nil {
-		return err
+		return "", err
 	}
 	req.Header.Set("Content-Type", mediaTypeManifest)
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return fmt.Errorf("modelstore manifest %s:%s: %w", name, tag, err)
+		return "", fmt.Errorf("modelstore manifest %s:%s: %w", name, tag, err)
 	}
 	defer closeBody(ctx, resp)
 	if resp.StatusCode != http.StatusCreated {
-		return fmt.Errorf("modelstore manifest %s:%s: %s: %s", name, tag, resp.Status, errorBody(resp))
+		return "", fmt.Errorf("modelstore manifest %s:%s: %s: %s", name, tag, resp.Status, errorBody(resp))
 	}
-	return nil
+	if digest := resp.Header.Get("Docker-Content-Digest"); digest != "" {
+		return digest, nil
+	}
+	sum := sha256.Sum256(body)
+	return "sha256:" + hex.EncodeToString(sum[:]), nil
+}
+
+// PublishWeightsArtifact writes a weights OCI manifest to modelstore under a
+// deterministic 64-hex-character commit tag first and then under tag. Using a
+// 64-character digest instead of a 40-character Hub SHA keeps compiled
+// manifests pointing at modelstore rather than huggingface.co.
+func (c *Client) PublishWeightsArtifact(
+	ctx context.Context,
+	repo, tag string,
+	layers []Layer,
+	annotations map[string]string,
+) (commit, digest string, totalBytes int64, err error) {
+	storeRepo := RepositoryName(repo)
+	if !ValidRepositoryName(storeRepo) {
+		return "", "", 0, fmt.Errorf("invalid modelstore repository name %q", repo)
+	}
+	if !ValidTag(tag) {
+		return "", "", 0, fmt.Errorf("invalid modelstore tag %q", tag)
+	}
+	sortedLayers := append([]Layer(nil), layers...)
+	sort.Slice(sortedLayers, func(i, j int) bool {
+		return sortedLayers[i].Annotations[AnnotationTitle] < sortedLayers[j].Annotations[AnnotationTitle]
+	})
+
+	commitInput, err := json.Marshal(struct {
+		Layers      []Layer           `json:"layers"`
+		Annotations map[string]string `json:"annotations,omitempty"`
+	}{Layers: sortedLayers, Annotations: annotations})
+	if err != nil {
+		return "", "", 0, err
+	}
+	commitSum := sha256.Sum256(commitInput)
+	commit = hex.EncodeToString(commitSum[:])
+
+	manifestAnn := make(map[string]string, len(annotations)+3)
+	for k, v := range annotations {
+		manifestAnn[k] = v
+	}
+	manifestAnn[AnnotationHubRepo] = repo
+	manifestAnn[AnnotationHubRevision] = tag
+	manifestAnn[AnnotationHubCommit] = commit
+
+	m := &Manifest{
+		SchemaVersion: 2,
+		MediaType:     mediaTypeManifest,
+		ArtifactType:  ArtifactWeights,
+		Config:        EmptyConfig,
+		Layers:        sortedLayers,
+		Annotations:   manifestAnn,
+	}
+	if commit != tag {
+		if _, err := c.putManifestDigest(ctx, storeRepo, commit, m); err != nil {
+			return "", "", 0, err
+		}
+	}
+	digest, err = c.putManifestDigest(ctx, storeRepo, tag, m)
+	if err != nil {
+		return "", "", 0, err
+	}
+	return commit, digest, m.TotalBytes(), nil
 }
 
 // ListTags lists repository name's tags (none if it does not exist).
