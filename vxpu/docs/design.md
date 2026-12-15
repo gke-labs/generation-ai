@@ -1053,7 +1053,7 @@ during the same call. Faulting a handle from disk deletes its spill file
 immediately. When the call stores its outputs and unpins its inputs, the
 manager re-enforces budgets and rolls back newly stored handles if budget
 enforcement fails. `FreeTensors`, `CloseSession`, idle expiration, and worker
-shutdown reclaim handles across all three tiers and remove every spill file on
+shutdown reclaim handles across all four tiers and remove every spill file on
 local disk.
 
 vXPU converges `TensorWorker` and compiled `Executor` graphs into one remote GPU

@@ -570,8 +570,8 @@ class TestWorkerTieredSwapping(unittest.TestCase):
             blob = worker_pb2.WeightBlob(sha256=sha, filename="model.safetensors")
 
             cfg = worker_memory.SwapConfig(
-                device_budget_bytes=weight_bytes,
-                host_budget_bytes=weight_bytes,
+                device_budget_bytes=weight_bytes + 64,
+                host_budget_bytes=weight_bytes + 64,
                 spill_dir=spill_tmp,
             )
             server, servicer, channel, stub = _start_worker("cpu", cfg, blob_dir=blob_tmp)
@@ -663,7 +663,8 @@ class TestWorkerTieredSwapping(unittest.TestCase):
                 self.assertGreaterEqual(servicer.memory.stats().faults_from_blob, 1)
 
                 # Idle spill on session A alone keeps the shared weight resident while session B is active.
-                # Reload via CallFunction in session B after evicting both sessions.
+                # Waking session A via another allocation clears its idle-spilled state so spilling
+                # session B does not evict the shared weight out from under session A.
                 fn = stub.DefineFunction(
                     worker_pb2.DefineFunctionRequest(
                         session_id=sid_b,
@@ -681,15 +682,17 @@ class TestWorkerTieredSwapping(unittest.TestCase):
                         output_slots=[1],
                     )
                 )
-                # Ensure weight is resident and both sessions are active before testing idle spill.
-                self.assertTrue(torch.equal(_get(stub, sid_a, h_a), w))
                 self.assertTrue(torch.equal(_get(stub, sid_b, h_b), w))
                 self.assertEqual(servicer.memory.handle_tier(sid_a, h_a), worker_memory.Tier.DEVICE)
                 servicer.spill_session(sid_a)
                 self.assertEqual(servicer.memory.handle_tier(sid_b, h_b), worker_memory.Tier.DEVICE)
-                self.assertEqual(servicer.spill_session(sid_b), 1)
+                h_wake = _put(stub, sid_a, torch.ones((4,), dtype=torch.float32))
+                servicer.spill_session(sid_b)
+                self.assertEqual(servicer.memory.handle_tier(sid_a, h_a), worker_memory.Tier.DEVICE)
+                self.assertGreaterEqual(servicer.spill_session(sid_a), 1)
                 self.assertEqual(servicer.memory.handle_tier(sid_a, h_a), worker_memory.Tier.BLOB)
                 self.assertEqual(servicer.memory.handle_tier(sid_b, h_b), worker_memory.Tier.BLOB)
+                stub.FreeTensors(worker_pb2.FreeTensorsRequest(session_id=sid_a, handles=[h_wake]))
 
                 faults_before = servicer.memory.stats().faults_from_blob
                 call_resp = stub.CallFunction(
@@ -703,8 +706,19 @@ class TestWorkerTieredSwapping(unittest.TestCase):
                 self.assertTrue(torch.equal(_get(stub, sid_b, h_scaled), w * 2.0))
                 self.assertEqual(servicer.memory.stats().faults_from_blob, faults_before + 1)
 
-                # Closing session A keeps session B's shared weight intact; closing session B frees all.
+                # Pinning the shared weight in session A blocks budget eviction when session B allocates.
                 stub.FreeTensors(worker_pb2.FreeTensorsRequest(session_id=sid_b, handles=[h_scaled]))
+                self.assertTrue(torch.equal(_get(stub, sid_b, h_b), w))
+                with servicer.memory.pin_and_fault(sid_a, [h_a]):
+                    h_b_big = _put(stub, sid_b, x)
+                    self.assertEqual(servicer.memory.handle_tier(sid_a, h_a), worker_memory.Tier.DEVICE)
+                    self.assertEqual(servicer.memory.handle_tier(sid_b, h_b), worker_memory.Tier.DEVICE)
+                    self.assertEqual(servicer.memory.handle_tier(sid_b, h_b_big), worker_memory.Tier.HOST)
+                self.assertTrue(torch.equal(_get(stub, sid_b, h_b_big), x))
+                self.assertEqual(servicer.memory.handle_tier(sid_a, h_a), worker_memory.Tier.BLOB)
+                stub.FreeTensors(worker_pb2.FreeTensorsRequest(session_id=sid_b, handles=[h_b_big]))
+
+                # Closing session A keeps session B's shared weight intact; closing session B frees all.
                 self.assertTrue(torch.equal(_get(stub, sid_b, h_b), w))
                 stub.CloseSession(worker_pb2.CloseSessionRequest(session_id=sid_a))
                 mid_stats = servicer.memory.stats()

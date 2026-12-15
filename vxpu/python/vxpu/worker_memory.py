@@ -133,7 +133,6 @@ class _HandleEntry:
     pin_count: int = 0
     read_only: bool = False
     shared: _SharedWeight | None = None
-    spilled: bool = False
     last_used: int = 0
 
 
@@ -231,6 +230,7 @@ class TensorMemoryManager:
         self._lock = threading.Lock()
         self._entries: OrderedDict[HandleKey, _HandleEntry] = OrderedDict()
         self._shared_weights: OrderedDict[SharedWeightKey, _SharedWeight] = OrderedDict()
+        self._spilled_sessions: set[str] = set()
         self._device_bytes = self._host_bytes = self._disk_bytes = 0
         self._evictions_to_host = self._evictions_to_disk = self._clean_evictions = 0
         self._faults_from_host = self._faults_from_disk = self._faults_from_blob = 0
@@ -311,6 +311,7 @@ class TensorMemoryManager:
         """Registers a new device tensor handle and enforces budgets if requested."""
         evicted_cuda = False
         with self._lock:
+            self._spilled_sessions.discard(session_id)
             nbytes = tensor.numel() * tensor.element_size()
             skey = _storage_key(tensor)
             key: HandleKey = (session_id, handle)
@@ -347,6 +348,7 @@ class TensorMemoryManager:
         key: HandleKey = (session_id, handle)
         try:
             with self._lock:
+                self._spilled_sessions.discard(session_id)
                 shared = self._shared_weights.get(wkey)
                 if shared is not None and shared.tensor is not None:
                     stride = tuple(shared.tensor.stride())
@@ -402,10 +404,14 @@ class TensorMemoryManager:
         pinned_keys: list[HandleKey] = [
             (session_id, h) for h in dict.fromkeys(int(h) for h in handles)
         ]
-        if pinned_keys:
+        if not pinned_keys:
+            with self._lock:
+                self._spilled_sessions.discard(session_id)
+        else:
             evicted_cuda = False
             try:
                 with self._lock:
+                    self._spilled_sessions.discard(session_id)
                     entries = [self._require_entry_locked(key) for key in pinned_keys]
                     for entry in entries:
                         self._pin_entry_locked(entry)
@@ -451,8 +457,8 @@ class TensorMemoryManager:
         evicted_cuda = False
         try:
             with self._lock:
+                self._spilled_sessions.discard(session_id)
                 entry = self._require_entry_locked(key)
-                entry.spilled = False
                 if entry.shared is not None:
                     shared = entry.shared
                     if shared.tensor is None:
@@ -490,18 +496,19 @@ class TensorMemoryManager:
         try:
             with self._lock:
                 session_entries = [e for k, e in self._entries.items() if k[0] == session_id]
+                if session_entries and not any(e.pin_count > 0 for e in session_entries):
+                    self._spilled_sessions.add(session_id)
                 for entry in session_entries:
                     if entry.pin_count > 0:
                         continue
                     if entry.shared is not None:
                         shared = entry.shared
-                        entry.spilled = True
                         if (
                             shared.tensor is not None
                             and shared.pin_count == 0
                             and _is_swappable_device(shared.device)
-                            and not self._has_external_alias_locked(shared)
-                            and all(self._entries[k].spilled for k in shared.handles)
+                            and not self._is_storage_aliased_locked(shared.storage_key)
+                            and all(k[0] in self._spilled_sessions for k in shared.handles)
                         ):
                             dev_type = shared.device.type
                             self._evict_shared_weight_locked(shared)
@@ -509,7 +516,9 @@ class TensorMemoryManager:
                             spilled += 1
                         continue
                     if entry.tier == Tier.DEVICE:
-                        if not _is_swappable_device(entry.device) or self._is_aliased_locked(entry):
+                        if not _is_swappable_device(entry.device) or self._is_storage_aliased_locked(
+                            entry.storage_key
+                        ):
                             continue
                         dev_type = entry.device.type
                         self._evict_from_device_locked(entry, to_disk=to_disk)
@@ -525,11 +534,13 @@ class TensorMemoryManager:
     def free_handles(self, session_id: str, handles: Sequence[int]) -> int:
         """Removes the specified handles across all tiers and deletes their spill files."""
         with self._lock:
+            self._spilled_sessions.discard(session_id)
             return sum(1 for h in handles if self._remove_entry_locked((session_id, int(h))))
 
     def free_session(self, session_id: str) -> int:
         """Removes all handles belonging to session_id across all tiers and deletes spill files."""
         with self._lock:
+            self._spilled_sessions.discard(session_id)
             keys = [key for key in self._entries if key[0] == session_id]
             return sum(1 for key in keys if self._remove_entry_locked(key))
 
@@ -538,6 +549,7 @@ class TensorMemoryManager:
         with self._lock:
             for key in list(self._entries):
                 self._remove_entry_locked(key)
+            self._spilled_sessions.clear()
             if self._owns_spill_dir and self._spill_root is not None:
                 shutil.rmtree(self._spill_root, ignore_errors=True)
                 self._spill_root = None
@@ -557,7 +569,6 @@ class TensorMemoryManager:
 
     def _pin_entry_locked(self, entry: _HandleEntry) -> None:
         entry.pin_count += 1
-        entry.spilled = False
         if entry.shared is not None:
             entry.shared.pin_count += 1
 
@@ -597,16 +608,10 @@ class TensorMemoryManager:
         else:
             self._device_storage_refs[skey] = (cur[0] - 1, cur[1])
 
-    def _is_aliased_locked(self, entry: _HandleEntry) -> bool:
-        if entry.storage_key is None:
+    def _is_storage_aliased_locked(self, storage_key: StorageKey | None) -> bool:
+        if storage_key is None:
             return False
-        cur = self._device_storage_refs.get(entry.storage_key)
-        return cur is not None and cur[0] > 1
-
-    def _has_external_alias_locked(self, shared: _SharedWeight) -> bool:
-        if shared.storage_key is None:
-            return False
-        cur = self._device_storage_refs.get(shared.storage_key)
+        cur = self._device_storage_refs.get(storage_key)
         return cur is not None and cur[0] > 1
 
     def _refresh_device_entry_locked(self, entry: _HandleEntry) -> None:
@@ -677,7 +682,7 @@ class TensorMemoryManager:
                 and entry.pin_count == 0
                 and entry.nbytes > 0
                 and _is_swappable_device(entry.device)
-                and not self._is_aliased_locked(entry)
+                and not self._is_storage_aliased_locked(entry.storage_key)
             ):
                 return entry
         return None
@@ -691,7 +696,7 @@ class TensorMemoryManager:
                 and shared.pin_count == 0
                 and shared.nbytes > 0
                 and _is_swappable_device(shared.device)
-                and not self._has_external_alias_locked(shared)
+                and not self._is_storage_aliased_locked(shared.storage_key)
             ):
                 return shared
         return None
