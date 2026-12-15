@@ -1403,3 +1403,161 @@ var Compiler_ServiceDesc = grpc.ServiceDesc{
 	Streams:  []grpc.StreamDesc{},
 	Metadata: "proto/vxpu.proto",
 }
+
+const (
+	RouterControl_GetGenerationStatus_FullMethodName = "/vxpu.RouterControl/GetGenerationStatus"
+	RouterControl_WarmModel_FullMethodName           = "/vxpu.RouterControl/WarmModel"
+)
+
+// RouterControlClient is the client API for RouterControl service.
+//
+// For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
+//
+// RouterControl is the internal control service served by vxpu-router alongside
+// Engine and TensorWorker. A front routing layer or rollout controller calls
+// RouterControl to inspect a generation's active models and open session counts
+// during rollouts and to trigger non-blocking model pre-warming.
+type RouterControlClient interface {
+	// GetGenerationStatus returns this router's generation identifier, active and
+	// loading models, and open session counts.
+	GetGenerationStatus(ctx context.Context, in *GetGenerationStatusRequest, opts ...grpc.CallOption) (*GetGenerationStatusResponse, error)
+	// WarmModel starts compiling (when needed) and loading a registered model on
+	// this generation without waiting for compilation or loading to finish.
+	WarmModel(ctx context.Context, in *WarmModelRequest, opts ...grpc.CallOption) (*WarmModelResponse, error)
+}
+
+type routerControlClient struct {
+	cc grpc.ClientConnInterface
+}
+
+func NewRouterControlClient(cc grpc.ClientConnInterface) RouterControlClient {
+	return &routerControlClient{cc}
+}
+
+func (c *routerControlClient) GetGenerationStatus(ctx context.Context, in *GetGenerationStatusRequest, opts ...grpc.CallOption) (*GetGenerationStatusResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetGenerationStatusResponse)
+	err := c.cc.Invoke(ctx, RouterControl_GetGenerationStatus_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *routerControlClient) WarmModel(ctx context.Context, in *WarmModelRequest, opts ...grpc.CallOption) (*WarmModelResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(WarmModelResponse)
+	err := c.cc.Invoke(ctx, RouterControl_WarmModel_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// RouterControlServer is the server API for RouterControl service.
+// All implementations must embed UnimplementedRouterControlServer
+// for forward compatibility.
+//
+// RouterControl is the internal control service served by vxpu-router alongside
+// Engine and TensorWorker. A front routing layer or rollout controller calls
+// RouterControl to inspect a generation's active models and open session counts
+// during rollouts and to trigger non-blocking model pre-warming.
+type RouterControlServer interface {
+	// GetGenerationStatus returns this router's generation identifier, active and
+	// loading models, and open session counts.
+	GetGenerationStatus(context.Context, *GetGenerationStatusRequest) (*GetGenerationStatusResponse, error)
+	// WarmModel starts compiling (when needed) and loading a registered model on
+	// this generation without waiting for compilation or loading to finish.
+	WarmModel(context.Context, *WarmModelRequest) (*WarmModelResponse, error)
+	mustEmbedUnimplementedRouterControlServer()
+}
+
+// UnimplementedRouterControlServer must be embedded to have
+// forward compatible implementations.
+//
+// NOTE: this should be embedded by value instead of pointer to avoid a nil
+// pointer dereference when methods are called.
+type UnimplementedRouterControlServer struct{}
+
+func (UnimplementedRouterControlServer) GetGenerationStatus(context.Context, *GetGenerationStatusRequest) (*GetGenerationStatusResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetGenerationStatus not implemented")
+}
+func (UnimplementedRouterControlServer) WarmModel(context.Context, *WarmModelRequest) (*WarmModelResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method WarmModel not implemented")
+}
+func (UnimplementedRouterControlServer) mustEmbedUnimplementedRouterControlServer() {}
+func (UnimplementedRouterControlServer) testEmbeddedByValue()                       {}
+
+// UnsafeRouterControlServer may be embedded to opt out of forward compatibility for this service.
+// Use of this interface is not recommended, as added methods to RouterControlServer will
+// result in compilation errors.
+type UnsafeRouterControlServer interface {
+	mustEmbedUnimplementedRouterControlServer()
+}
+
+func RegisterRouterControlServer(s grpc.ServiceRegistrar, srv RouterControlServer) {
+	// If the following call panics, it indicates UnimplementedRouterControlServer was
+	// embedded by pointer and is nil.  This will cause panics if an
+	// unimplemented method is ever invoked, so we test this at initialization
+	// time to prevent it from happening at runtime later due to I/O.
+	if t, ok := srv.(interface{ testEmbeddedByValue() }); ok {
+		t.testEmbeddedByValue()
+	}
+	s.RegisterService(&RouterControl_ServiceDesc, srv)
+}
+
+func _RouterControl_GetGenerationStatus_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetGenerationStatusRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(RouterControlServer).GetGenerationStatus(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: RouterControl_GetGenerationStatus_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(RouterControlServer).GetGenerationStatus(ctx, req.(*GetGenerationStatusRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _RouterControl_WarmModel_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(WarmModelRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(RouterControlServer).WarmModel(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: RouterControl_WarmModel_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(RouterControlServer).WarmModel(ctx, req.(*WarmModelRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+// RouterControl_ServiceDesc is the grpc.ServiceDesc for RouterControl service.
+// It's only intended for direct use with grpc.RegisterService,
+// and not to be introspected or modified (even as a copy)
+var RouterControl_ServiceDesc = grpc.ServiceDesc{
+	ServiceName: "vxpu.RouterControl",
+	HandlerType: (*RouterControlServer)(nil),
+	Methods: []grpc.MethodDesc{
+		{
+			MethodName: "GetGenerationStatus",
+			Handler:    _RouterControl_GetGenerationStatus_Handler,
+		},
+		{
+			MethodName: "WarmModel",
+			Handler:    _RouterControl_WarmModel_Handler,
+		},
+	},
+	Streams:  []grpc.StreamDesc{},
+	Metadata: "proto/vxpu.proto",
+}

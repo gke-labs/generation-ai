@@ -6605,6 +6605,472 @@ func (x *StaticSnapshotMetadata) GetBenchmarks() []*BenchmarkSummary {
 	return nil
 }
 
+// GetGenerationStatusRequest requests a read-only rollout status snapshot from
+// a vxpu-router generation.
+type GetGenerationStatusRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetGenerationStatusRequest) Reset() {
+	*x = GetGenerationStatusRequest{}
+	mi := &file_proto_vxpu_proto_msgTypes[67]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetGenerationStatusRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetGenerationStatusRequest) ProtoMessage() {}
+
+func (x *GetGenerationStatusRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_vxpu_proto_msgTypes[67]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetGenerationStatusRequest.ProtoReflect.Descriptor instead.
+func (*GetGenerationStatusRequest) Descriptor() ([]byte, []int) {
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{67}
+}
+
+// GenerationModelStatus reports the rollout readiness of one active or loading
+// model instance on a vxpu-router generation.
+type GenerationModelStatus struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Model is the registered model name or Hugging Face repository identifier.
+	Model string `protobuf:"bytes,1,opt,name=model,proto3" json:"model,omitempty"`
+	// Revision is the requested repository revision (such as "main"), when known.
+	Revision string `protobuf:"bytes,2,opt,name=revision,proto3" json:"revision,omitempty"`
+	// Commit is the resolved repository commit hash, when known.
+	Commit string `protobuf:"bytes,3,opt,name=commit,proto3" json:"commit,omitempty"`
+	// Artifact is the compiled artifact reference (repository:tag), when known.
+	Artifact string `protobuf:"bytes,4,opt,name=artifact,proto3" json:"artifact,omitempty"`
+	// Key is the router's internal instance key (artifact digest or pending warm key).
+	Key string `protobuf:"bytes,5,opt,name=key,proto3" json:"key,omitempty"`
+	// Phase is the reconciler's lifecycle phase for this model instance.
+	Phase InstancePhase `protobuf:"varint,6,opt,name=phase,proto3,enum=vxpu.InstancePhase" json:"phase,omitempty"`
+	// Ready reports whether this model instance has passed verification and is
+	// serving traffic on this generation (phase == INSTANCE_PHASE_PASSED).
+	Ready bool `protobuf:"varint,7,opt,name=ready,proto3" json:"ready,omitempty"`
+	// ServingFallback reports whether this ready instance serves on an eager
+	// fallback plan while compiled packages build in the background.
+	ServingFallback bool `protobuf:"varint,8,opt,name=serving_fallback,json=servingFallback,proto3" json:"serving_fallback,omitempty"`
+	// ActiveInferenceSessions is the number of open, non-expired inference
+	// sessions routed to this model instance.
+	ActiveInferenceSessions int32 `protobuf:"varint,9,opt,name=active_inference_sessions,json=activeInferenceSessions,proto3" json:"active_inference_sessions,omitempty"`
+	// InFlightInferenceRequests is the number of Chat or Generate turns currently
+	// executing on this model instance.
+	InFlightInferenceRequests int32 `protobuf:"varint,10,opt,name=in_flight_inference_requests,json=inFlightInferenceRequests,proto3" json:"in_flight_inference_requests,omitempty"`
+	// LastError describes the latest failure when phase is FAILED or REFUSED.
+	LastError string `protobuf:"bytes,11,opt,name=last_error,json=lastError,proto3" json:"last_error,omitempty"`
+	// Compiling reports whether this instance is currently waiting on artifact or
+	// package compilation.
+	Compiling     bool `protobuf:"varint,12,opt,name=compiling,proto3" json:"compiling,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GenerationModelStatus) Reset() {
+	*x = GenerationModelStatus{}
+	mi := &file_proto_vxpu_proto_msgTypes[68]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GenerationModelStatus) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GenerationModelStatus) ProtoMessage() {}
+
+func (x *GenerationModelStatus) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_vxpu_proto_msgTypes[68]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GenerationModelStatus.ProtoReflect.Descriptor instead.
+func (*GenerationModelStatus) Descriptor() ([]byte, []int) {
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{68}
+}
+
+func (x *GenerationModelStatus) GetModel() string {
+	if x != nil {
+		return x.Model
+	}
+	return ""
+}
+
+func (x *GenerationModelStatus) GetRevision() string {
+	if x != nil {
+		return x.Revision
+	}
+	return ""
+}
+
+func (x *GenerationModelStatus) GetCommit() string {
+	if x != nil {
+		return x.Commit
+	}
+	return ""
+}
+
+func (x *GenerationModelStatus) GetArtifact() string {
+	if x != nil {
+		return x.Artifact
+	}
+	return ""
+}
+
+func (x *GenerationModelStatus) GetKey() string {
+	if x != nil {
+		return x.Key
+	}
+	return ""
+}
+
+func (x *GenerationModelStatus) GetPhase() InstancePhase {
+	if x != nil {
+		return x.Phase
+	}
+	return InstancePhase_INSTANCE_PHASE_UNSPECIFIED
+}
+
+func (x *GenerationModelStatus) GetReady() bool {
+	if x != nil {
+		return x.Ready
+	}
+	return false
+}
+
+func (x *GenerationModelStatus) GetServingFallback() bool {
+	if x != nil {
+		return x.ServingFallback
+	}
+	return false
+}
+
+func (x *GenerationModelStatus) GetActiveInferenceSessions() int32 {
+	if x != nil {
+		return x.ActiveInferenceSessions
+	}
+	return 0
+}
+
+func (x *GenerationModelStatus) GetInFlightInferenceRequests() int32 {
+	if x != nil {
+		return x.InFlightInferenceRequests
+	}
+	return 0
+}
+
+func (x *GenerationModelStatus) GetLastError() string {
+	if x != nil {
+		return x.LastError
+	}
+	return ""
+}
+
+func (x *GenerationModelStatus) GetCompiling() bool {
+	if x != nil {
+		return x.Compiling
+	}
+	return false
+}
+
+// GetGenerationStatusResponse reports the readiness, active models, and open
+// session counts of one vxpu-router generation. A front routing layer polls
+// this response to pre-warm a new generation and wait for an old generation to
+// drain to zero open sessions.
+type GetGenerationStatusResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Generation is the router's configured generation identifier, or empty when
+	// the router runs without generation scoping.
+	Generation string `protobuf:"bytes,1,opt,name=generation,proto3" json:"generation,omitempty"`
+	// RuntimeImage is the target vxpu-runtime image served by this generation.
+	RuntimeImage string `protobuf:"bytes,2,opt,name=runtime_image,json=runtimeImage,proto3" json:"runtime_image,omitempty"`
+	// Models lists every active, loading, or failed model instance tracked by
+	// this generation, sorted deterministically by model, revision, and key.
+	Models []*GenerationModelStatus `protobuf:"bytes,3,rep,name=models,proto3" json:"models,omitempty"`
+	// ActiveInferenceSessions is the total number of open, non-expired inference
+	// sessions across this generation.
+	ActiveInferenceSessions int32 `protobuf:"varint,4,opt,name=active_inference_sessions,json=activeInferenceSessions,proto3" json:"active_inference_sessions,omitempty"`
+	// InFlightInferenceRequests is the total number of Chat or Generate turns
+	// currently executing across this generation.
+	InFlightInferenceRequests int32 `protobuf:"varint,5,opt,name=in_flight_inference_requests,json=inFlightInferenceRequests,proto3" json:"in_flight_inference_requests,omitempty"`
+	// ActiveWorkerSessions is the total number of open, non-expired TensorWorker
+	// sessions tracked by this generation.
+	ActiveWorkerSessions int32 `protobuf:"varint,6,opt,name=active_worker_sessions,json=activeWorkerSessions,proto3" json:"active_worker_sessions,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
+}
+
+func (x *GetGenerationStatusResponse) Reset() {
+	*x = GetGenerationStatusResponse{}
+	mi := &file_proto_vxpu_proto_msgTypes[69]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetGenerationStatusResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetGenerationStatusResponse) ProtoMessage() {}
+
+func (x *GetGenerationStatusResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_vxpu_proto_msgTypes[69]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetGenerationStatusResponse.ProtoReflect.Descriptor instead.
+func (*GetGenerationStatusResponse) Descriptor() ([]byte, []int) {
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{69}
+}
+
+func (x *GetGenerationStatusResponse) GetGeneration() string {
+	if x != nil {
+		return x.Generation
+	}
+	return ""
+}
+
+func (x *GetGenerationStatusResponse) GetRuntimeImage() string {
+	if x != nil {
+		return x.RuntimeImage
+	}
+	return ""
+}
+
+func (x *GetGenerationStatusResponse) GetModels() []*GenerationModelStatus {
+	if x != nil {
+		return x.Models
+	}
+	return nil
+}
+
+func (x *GetGenerationStatusResponse) GetActiveInferenceSessions() int32 {
+	if x != nil {
+		return x.ActiveInferenceSessions
+	}
+	return 0
+}
+
+func (x *GetGenerationStatusResponse) GetInFlightInferenceRequests() int32 {
+	if x != nil {
+		return x.InFlightInferenceRequests
+	}
+	return 0
+}
+
+func (x *GetGenerationStatusResponse) GetActiveWorkerSessions() int32 {
+	if x != nil {
+		return x.ActiveWorkerSessions
+	}
+	return 0
+}
+
+// WarmModelRequest triggers non-blocking compilation (if needed) and loading of
+// a registered model on this vxpu-router generation.
+type WarmModelRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Model is the registered model name or Hugging Face repository identifier. Required.
+	Model string `protobuf:"bytes,1,opt,name=model,proto3" json:"model,omitempty"`
+	// Revision is the repository revision to warm. Defaults to "main" when empty.
+	Revision string `protobuf:"bytes,2,opt,name=revision,proto3" json:"revision,omitempty"`
+	// AllowFallback controls whether this model may become ready on an eager
+	// fallback plan while compiled packages build in the background. Defaults to
+	// true when unset.
+	AllowFallback *bool `protobuf:"varint,3,opt,name=allow_fallback,json=allowFallback,proto3,oneof" json:"allow_fallback,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *WarmModelRequest) Reset() {
+	*x = WarmModelRequest{}
+	mi := &file_proto_vxpu_proto_msgTypes[70]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *WarmModelRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*WarmModelRequest) ProtoMessage() {}
+
+func (x *WarmModelRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_vxpu_proto_msgTypes[70]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use WarmModelRequest.ProtoReflect.Descriptor instead.
+func (*WarmModelRequest) Descriptor() ([]byte, []int) {
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{70}
+}
+
+func (x *WarmModelRequest) GetModel() string {
+	if x != nil {
+		return x.Model
+	}
+	return ""
+}
+
+func (x *WarmModelRequest) GetRevision() string {
+	if x != nil {
+		return x.Revision
+	}
+	return ""
+}
+
+func (x *WarmModelRequest) GetAllowFallback() bool {
+	if x != nil && x.AllowFallback != nil {
+		return *x.AllowFallback
+	}
+	return false
+}
+
+// WarmModelResponse reports the immediate status after triggering or observing
+// pre-warming for a model on this generation.
+type WarmModelResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Model is the model name being warmed.
+	Model string `protobuf:"bytes,1,opt,name=model,proto3" json:"model,omitempty"`
+	// Revision is the resolved revision being warmed.
+	Revision string `protobuf:"bytes,2,opt,name=revision,proto3" json:"revision,omitempty"`
+	// Commit is the resolved repository commit hash.
+	Commit string `protobuf:"bytes,3,opt,name=commit,proto3" json:"commit,omitempty"`
+	// Artifact is the target compiled artifact reference (repository:tag).
+	Artifact string `protobuf:"bytes,4,opt,name=artifact,proto3" json:"artifact,omitempty"`
+	// Key is the router's instance key tracking this warm request.
+	Key string `protobuf:"bytes,5,opt,name=key,proto3" json:"key,omitempty"`
+	// Phase is the current lifecycle phase of the instance after initiating warm.
+	Phase InstancePhase `protobuf:"varint,6,opt,name=phase,proto3,enum=vxpu.InstancePhase" json:"phase,omitempty"`
+	// Ready reports whether the model is already verified and ready to serve.
+	Ready bool `protobuf:"varint,7,opt,name=ready,proto3" json:"ready,omitempty"`
+	// Compiling reports whether a compile Job is building the artifact before
+	// executor loading can start.
+	Compiling     bool `protobuf:"varint,8,opt,name=compiling,proto3" json:"compiling,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *WarmModelResponse) Reset() {
+	*x = WarmModelResponse{}
+	mi := &file_proto_vxpu_proto_msgTypes[71]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *WarmModelResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*WarmModelResponse) ProtoMessage() {}
+
+func (x *WarmModelResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_vxpu_proto_msgTypes[71]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use WarmModelResponse.ProtoReflect.Descriptor instead.
+func (*WarmModelResponse) Descriptor() ([]byte, []int) {
+	return file_proto_vxpu_proto_rawDescGZIP(), []int{71}
+}
+
+func (x *WarmModelResponse) GetModel() string {
+	if x != nil {
+		return x.Model
+	}
+	return ""
+}
+
+func (x *WarmModelResponse) GetRevision() string {
+	if x != nil {
+		return x.Revision
+	}
+	return ""
+}
+
+func (x *WarmModelResponse) GetCommit() string {
+	if x != nil {
+		return x.Commit
+	}
+	return ""
+}
+
+func (x *WarmModelResponse) GetArtifact() string {
+	if x != nil {
+		return x.Artifact
+	}
+	return ""
+}
+
+func (x *WarmModelResponse) GetKey() string {
+	if x != nil {
+		return x.Key
+	}
+	return ""
+}
+
+func (x *WarmModelResponse) GetPhase() InstancePhase {
+	if x != nil {
+		return x.Phase
+	}
+	return InstancePhase_INSTANCE_PHASE_UNSPECIFIED
+}
+
+func (x *WarmModelResponse) GetReady() bool {
+	if x != nil {
+		return x.Ready
+	}
+	return false
+}
+
+func (x *WarmModelResponse) GetCompiling() bool {
+	if x != nil {
+		return x.Compiling
+	}
+	return false
+}
+
 var File_proto_vxpu_proto protoreflect.FileDescriptor
 
 const file_proto_vxpu_proto_rawDesc = "" +
@@ -7157,7 +7623,46 @@ const file_proto_vxpu_proto_rawDesc = "" +
 	"\bhardware\x18\x04 \x01(\tR\bhardware\x126\n" +
 	"\n" +
 	"benchmarks\x18\x05 \x03(\v2\x16.vxpu.BenchmarkSummaryR\n" +
-	"benchmarks*\x82\x01\n" +
+	"benchmarks\"\x1c\n" +
+	"\x1aGetGenerationStatusRequest\"\xb5\x03\n" +
+	"\x15GenerationModelStatus\x12\x14\n" +
+	"\x05model\x18\x01 \x01(\tR\x05model\x12\x1a\n" +
+	"\brevision\x18\x02 \x01(\tR\brevision\x12\x16\n" +
+	"\x06commit\x18\x03 \x01(\tR\x06commit\x12\x1a\n" +
+	"\bartifact\x18\x04 \x01(\tR\bartifact\x12\x10\n" +
+	"\x03key\x18\x05 \x01(\tR\x03key\x12)\n" +
+	"\x05phase\x18\x06 \x01(\x0e2\x13.vxpu.InstancePhaseR\x05phase\x12\x14\n" +
+	"\x05ready\x18\a \x01(\bR\x05ready\x12)\n" +
+	"\x10serving_fallback\x18\b \x01(\bR\x0fservingFallback\x12:\n" +
+	"\x19active_inference_sessions\x18\t \x01(\x05R\x17activeInferenceSessions\x12?\n" +
+	"\x1cin_flight_inference_requests\x18\n" +
+	" \x01(\x05R\x19inFlightInferenceRequests\x12\x1d\n" +
+	"\n" +
+	"last_error\x18\v \x01(\tR\tlastError\x12\x1c\n" +
+	"\tcompiling\x18\f \x01(\bR\tcompiling\"\xca\x02\n" +
+	"\x1bGetGenerationStatusResponse\x12\x1e\n" +
+	"\n" +
+	"generation\x18\x01 \x01(\tR\n" +
+	"generation\x12#\n" +
+	"\rruntime_image\x18\x02 \x01(\tR\fruntimeImage\x123\n" +
+	"\x06models\x18\x03 \x03(\v2\x1b.vxpu.GenerationModelStatusR\x06models\x12:\n" +
+	"\x19active_inference_sessions\x18\x04 \x01(\x05R\x17activeInferenceSessions\x12?\n" +
+	"\x1cin_flight_inference_requests\x18\x05 \x01(\x05R\x19inFlightInferenceRequests\x124\n" +
+	"\x16active_worker_sessions\x18\x06 \x01(\x05R\x14activeWorkerSessions\"\x83\x01\n" +
+	"\x10WarmModelRequest\x12\x14\n" +
+	"\x05model\x18\x01 \x01(\tR\x05model\x12\x1a\n" +
+	"\brevision\x18\x02 \x01(\tR\brevision\x12*\n" +
+	"\x0eallow_fallback\x18\x03 \x01(\bH\x00R\rallowFallback\x88\x01\x01B\x11\n" +
+	"\x0f_allow_fallback\"\xea\x01\n" +
+	"\x11WarmModelResponse\x12\x14\n" +
+	"\x05model\x18\x01 \x01(\tR\x05model\x12\x1a\n" +
+	"\brevision\x18\x02 \x01(\tR\brevision\x12\x16\n" +
+	"\x06commit\x18\x03 \x01(\tR\x06commit\x12\x1a\n" +
+	"\bartifact\x18\x04 \x01(\tR\bartifact\x12\x10\n" +
+	"\x03key\x18\x05 \x01(\tR\x03key\x12)\n" +
+	"\x05phase\x18\x06 \x01(\x0e2\x13.vxpu.InstancePhaseR\x05phase\x12\x14\n" +
+	"\x05ready\x18\a \x01(\bR\x05ready\x12\x1c\n" +
+	"\tcompiling\x18\b \x01(\bR\tcompiling*\x82\x01\n" +
 	"\bJobPhase\x12\x19\n" +
 	"\x15JOB_PHASE_UNSPECIFIED\x10\x00\x12\x15\n" +
 	"\x11JOB_PHASE_PENDING\x10\x01\x12\x15\n" +
@@ -7253,7 +7758,10 @@ const file_proto_vxpu_proto_rawDesc = "" +
 	"\bGetVocab\x12\x15.vxpu.GetVocabRequest\x1a\x16.vxpu.GetVocabResponse\"\x002\x90\x01\n" +
 	"\bCompiler\x128\n" +
 	"\aCompile\x12\x14.vxpu.CompileRequest\x1a\x15.vxpu.CompileResponse\"\x00\x12J\n" +
-	"\rCompileBodies\x12\x1a.vxpu.CompileBodiesRequest\x1a\x1b.vxpu.CompileBodiesResponse\"\x00BBZ@github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1;v1alpha1b\x06proto3"
+	"\rCompileBodies\x12\x1a.vxpu.CompileBodiesRequest\x1a\x1b.vxpu.CompileBodiesResponse\"\x002\xad\x01\n" +
+	"\rRouterControl\x12\\\n" +
+	"\x13GetGenerationStatus\x12 .vxpu.GetGenerationStatusRequest\x1a!.vxpu.GetGenerationStatusResponse\"\x00\x12>\n" +
+	"\tWarmModel\x12\x16.vxpu.WarmModelRequest\x1a\x17.vxpu.WarmModelResponse\"\x00BBZ@github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1;v1alpha1b\x06proto3"
 
 var (
 	file_proto_vxpu_proto_rawDescOnce sync.Once
@@ -7268,7 +7776,7 @@ func file_proto_vxpu_proto_rawDescGZIP() []byte {
 }
 
 var file_proto_vxpu_proto_enumTypes = make([]protoimpl.EnumInfo, 10)
-var file_proto_vxpu_proto_msgTypes = make([]protoimpl.MessageInfo, 69)
+var file_proto_vxpu_proto_msgTypes = make([]protoimpl.MessageInfo, 74)
 var file_proto_vxpu_proto_goTypes = []any{
 	(JobPhase)(0),                       // 0: vxpu.JobPhase
 	(Telemetry)(0),                      // 1: vxpu.Telemetry
@@ -7347,25 +7855,30 @@ var file_proto_vxpu_proto_goTypes = []any{
 	(*ExplainTree)(nil),                 // 74: vxpu.ExplainTree
 	(*ModelHardwarePlan)(nil),           // 75: vxpu.ModelHardwarePlan
 	(*StaticSnapshotMetadata)(nil),      // 76: vxpu.StaticSnapshotMetadata
-	nil,                                 // 77: vxpu.LoadModelRequest.PlanEntry
-	nil,                                 // 78: vxpu.RegisterModelRequest.PlanEntry
-	(*v1alpha1.PlanFile)(nil),           // 79: vxpu.plan.v1alpha1.PlanFile
-	(v1alpha1.PlanGoal)(0),              // 80: vxpu.plan.v1alpha1.PlanGoal
-	(*v1alpha1.GoldenFile)(nil),         // 81: vxpu.plan.v1alpha1.GoldenFile
-	(*v1alpha1.Package)(nil),            // 82: vxpu.plan.v1alpha1.Package
-	(*v1alpha1.PackageReport)(nil),      // 83: vxpu.plan.v1alpha1.PackageReport
-	(*v1alpha1.BodyCompileOutcome)(nil), // 84: vxpu.plan.v1alpha1.BodyCompileOutcome
-	(v1alpha1.SegmentRun)(0),            // 85: vxpu.plan.v1alpha1.SegmentRun
-	(*v1alpha1.ModelTree)(nil),          // 86: vxpu.plan.v1alpha1.ModelTree
+	(*GetGenerationStatusRequest)(nil),  // 77: vxpu.GetGenerationStatusRequest
+	(*GenerationModelStatus)(nil),       // 78: vxpu.GenerationModelStatus
+	(*GetGenerationStatusResponse)(nil), // 79: vxpu.GetGenerationStatusResponse
+	(*WarmModelRequest)(nil),            // 80: vxpu.WarmModelRequest
+	(*WarmModelResponse)(nil),           // 81: vxpu.WarmModelResponse
+	nil,                                 // 82: vxpu.LoadModelRequest.PlanEntry
+	nil,                                 // 83: vxpu.RegisterModelRequest.PlanEntry
+	(*v1alpha1.PlanFile)(nil),           // 84: vxpu.plan.v1alpha1.PlanFile
+	(v1alpha1.PlanGoal)(0),              // 85: vxpu.plan.v1alpha1.PlanGoal
+	(*v1alpha1.GoldenFile)(nil),         // 86: vxpu.plan.v1alpha1.GoldenFile
+	(*v1alpha1.Package)(nil),            // 87: vxpu.plan.v1alpha1.Package
+	(*v1alpha1.PackageReport)(nil),      // 88: vxpu.plan.v1alpha1.PackageReport
+	(*v1alpha1.BodyCompileOutcome)(nil), // 89: vxpu.plan.v1alpha1.BodyCompileOutcome
+	(v1alpha1.SegmentRun)(0),            // 90: vxpu.plan.v1alpha1.SegmentRun
+	(*v1alpha1.ModelTree)(nil),          // 91: vxpu.plan.v1alpha1.ModelTree
 }
 var file_proto_vxpu_proto_depIdxs = []int32{
-	77, // 0: vxpu.LoadModelRequest.plan:type_name -> vxpu.LoadModelRequest.PlanEntry
-	79, // 1: vxpu.LoadModelRequest.plan_file:type_name -> vxpu.plan.v1alpha1.PlanFile
-	80, // 2: vxpu.LoadModelRequest.goal:type_name -> vxpu.plan.v1alpha1.PlanGoal
-	78, // 3: vxpu.RegisterModelRequest.plan:type_name -> vxpu.RegisterModelRequest.PlanEntry
-	81, // 4: vxpu.RegisterModelRequest.golden:type_name -> vxpu.plan.v1alpha1.GoldenFile
-	79, // 5: vxpu.RegisterModelRequest.plan_file:type_name -> vxpu.plan.v1alpha1.PlanFile
-	80, // 6: vxpu.RegisterModelRequest.goal:type_name -> vxpu.plan.v1alpha1.PlanGoal
+	82, // 0: vxpu.LoadModelRequest.plan:type_name -> vxpu.LoadModelRequest.PlanEntry
+	84, // 1: vxpu.LoadModelRequest.plan_file:type_name -> vxpu.plan.v1alpha1.PlanFile
+	85, // 2: vxpu.LoadModelRequest.goal:type_name -> vxpu.plan.v1alpha1.PlanGoal
+	83, // 3: vxpu.RegisterModelRequest.plan:type_name -> vxpu.RegisterModelRequest.PlanEntry
+	86, // 4: vxpu.RegisterModelRequest.golden:type_name -> vxpu.plan.v1alpha1.GoldenFile
+	84, // 5: vxpu.RegisterModelRequest.plan_file:type_name -> vxpu.plan.v1alpha1.PlanFile
+	85, // 6: vxpu.RegisterModelRequest.goal:type_name -> vxpu.plan.v1alpha1.PlanGoal
 	4,  // 7: vxpu.ModelInfo.phase:type_name -> vxpu.InstancePhase
 	15, // 8: vxpu.ListModelsResponse.models:type_name -> vxpu.ModelInfo
 	0,  // 9: vxpu.Job.phase:type_name -> vxpu.JobPhase
@@ -7385,17 +7898,17 @@ var file_proto_vxpu_proto_depIdxs = []int32{
 	31, // 23: vxpu.ExecuteRequest.request:type_name -> vxpu.GenerateRequest
 	1,  // 24: vxpu.ExecuteRequest.telemetry:type_name -> vxpu.Telemetry
 	32, // 25: vxpu.ExecuteResponse.response:type_name -> vxpu.GenerateResponse
-	79, // 26: vxpu.ExecuteResponse.run_record:type_name -> vxpu.plan.v1alpha1.PlanFile
+	84, // 26: vxpu.ExecuteResponse.run_record:type_name -> vxpu.plan.v1alpha1.PlanFile
 	35, // 27: vxpu.ExecuteResponse.decode_profile:type_name -> vxpu.DecodeKernelProfile
 	3,  // 28: vxpu.ServeRangeResponse.state:type_name -> vxpu.LoadState
 	3,  // 29: vxpu.GetLoadResponse.state:type_name -> vxpu.LoadState
 	52, // 30: vxpu.TokenizeChatRequest.messages:type_name -> vxpu.ChatMessage
-	79, // 31: vxpu.CompileRequest.plan:type_name -> vxpu.plan.v1alpha1.PlanFile
-	82, // 32: vxpu.CompileRequest.packages:type_name -> vxpu.plan.v1alpha1.Package
-	83, // 33: vxpu.CompileResponse.report:type_name -> vxpu.plan.v1alpha1.PackageReport
-	79, // 34: vxpu.CompileBodiesRequest.plan:type_name -> vxpu.plan.v1alpha1.PlanFile
+	84, // 31: vxpu.CompileRequest.plan:type_name -> vxpu.plan.v1alpha1.PlanFile
+	87, // 32: vxpu.CompileRequest.packages:type_name -> vxpu.plan.v1alpha1.Package
+	88, // 33: vxpu.CompileResponse.report:type_name -> vxpu.plan.v1alpha1.PackageReport
+	84, // 34: vxpu.CompileBodiesRequest.plan:type_name -> vxpu.plan.v1alpha1.PlanFile
 	59, // 35: vxpu.CompileBodiesRequest.targets:type_name -> vxpu.BodyCompileTarget
-	84, // 36: vxpu.CompileBodiesResponse.outcomes:type_name -> vxpu.plan.v1alpha1.BodyCompileOutcome
+	89, // 36: vxpu.CompileBodiesResponse.outcomes:type_name -> vxpu.plan.v1alpha1.BodyCompileOutcome
 	62, // 37: vxpu.FleetModel.active_hardware:type_name -> vxpu.ModelHardwareSummary
 	4,  // 38: vxpu.FleetInstance.phase:type_name -> vxpu.InstancePhase
 	63, // 39: vxpu.RouterStatus.models:type_name -> vxpu.FleetModel
@@ -7409,7 +7922,7 @@ var file_proto_vxpu_proto_depIdxs = []int32{
 	62, // 47: vxpu.ModelDetail.active_hardware:type_name -> vxpu.ModelHardwareSummary
 	6,  // 48: vxpu.ExplainNode.kind:type_name -> vxpu.ExplainNodeKind
 	8,  // 49: vxpu.ExplainNode.bottleneck:type_name -> vxpu.ExplainBottleneck
-	85, // 50: vxpu.ExplainNode.segment_run:type_name -> vxpu.plan.v1alpha1.SegmentRun
+	90, // 50: vxpu.ExplainNode.segment_run:type_name -> vxpu.plan.v1alpha1.SegmentRun
 	73, // 51: vxpu.ExplainNode.children:type_name -> vxpu.ExplainNode
 	73, // 52: vxpu.ExplainNode.member_layers:type_name -> vxpu.ExplainNode
 	7,  // 53: vxpu.ExplainNode.attribution_method:type_name -> vxpu.ExplainAttributionMethod
@@ -7419,66 +7932,73 @@ var file_proto_vxpu_proto_depIdxs = []int32{
 	66, // 57: vxpu.ModelHardwarePlan.estimate:type_name -> vxpu.HardwareEstimate
 	72, // 58: vxpu.ModelHardwarePlan.timing_parts:type_name -> vxpu.TimingPart
 	70, // 59: vxpu.ModelHardwarePlan.measured:type_name -> vxpu.MeasuredHardwarePoint
-	86, // 60: vxpu.ModelHardwarePlan.tree:type_name -> vxpu.plan.v1alpha1.ModelTree
+	91, // 60: vxpu.ModelHardwarePlan.tree:type_name -> vxpu.plan.v1alpha1.ModelTree
 	74, // 61: vxpu.ModelHardwarePlan.explain_tree:type_name -> vxpu.ExplainTree
 	69, // 62: vxpu.StaticSnapshotMetadata.benchmarks:type_name -> vxpu.BenchmarkSummary
-	10, // 63: vxpu.Engine.LoadModel:input_type -> vxpu.LoadModelRequest
-	12, // 64: vxpu.Engine.RegisterModel:input_type -> vxpu.RegisterModelRequest
-	14, // 65: vxpu.Engine.ListModels:input_type -> vxpu.ListModelsRequest
-	20, // 66: vxpu.Engine.StartImportJob:input_type -> vxpu.StartImportJobRequest
-	21, // 67: vxpu.Engine.GetJob:input_type -> vxpu.GetJobRequest
-	22, // 68: vxpu.Engine.ListJobs:input_type -> vxpu.ListJobsRequest
-	24, // 69: vxpu.Engine.NewSession:input_type -> vxpu.NewSessionRequest
-	26, // 70: vxpu.Engine.Chat:input_type -> vxpu.ChatRequest
-	31, // 71: vxpu.Engine.Generate:input_type -> vxpu.GenerateRequest
-	38, // 72: vxpu.Engine.GetModelStats:input_type -> vxpu.GetModelStatsRequest
-	42, // 73: vxpu.Engine.ExplainModel:input_type -> vxpu.ExplainModelRequest
-	53, // 74: vxpu.Engine.TokenizeChat:input_type -> vxpu.TokenizeChatRequest
-	55, // 75: vxpu.Engine.GetVocab:input_type -> vxpu.GetVocabRequest
-	10, // 76: vxpu.Executor.LoadModel:input_type -> vxpu.LoadModelRequest
-	24, // 77: vxpu.Executor.NewSession:input_type -> vxpu.NewSessionRequest
-	29, // 78: vxpu.Executor.ExecuteChat:input_type -> vxpu.ExecuteChatRequest
-	36, // 79: vxpu.Executor.Execute:input_type -> vxpu.ExecuteRequest
-	40, // 80: vxpu.Executor.Describe:input_type -> vxpu.DescribeRequest
-	44, // 81: vxpu.Executor.DescribeNodes:input_type -> vxpu.DescribeNodesRequest
-	46, // 82: vxpu.Executor.ServeNodes:input_type -> vxpu.ServeNodesRequest
-	48, // 83: vxpu.Executor.ServeRange:input_type -> vxpu.ServeRangeRequest
-	50, // 84: vxpu.Executor.GetLoad:input_type -> vxpu.GetLoadRequest
-	53, // 85: vxpu.Executor.TokenizeChat:input_type -> vxpu.TokenizeChatRequest
-	55, // 86: vxpu.Executor.GetVocab:input_type -> vxpu.GetVocabRequest
-	57, // 87: vxpu.Compiler.Compile:input_type -> vxpu.CompileRequest
-	60, // 88: vxpu.Compiler.CompileBodies:input_type -> vxpu.CompileBodiesRequest
-	11, // 89: vxpu.Engine.LoadModel:output_type -> vxpu.LoadModelResponse
-	13, // 90: vxpu.Engine.RegisterModel:output_type -> vxpu.RegisterModelResponse
-	16, // 91: vxpu.Engine.ListModels:output_type -> vxpu.ListModelsResponse
-	19, // 92: vxpu.Engine.StartImportJob:output_type -> vxpu.Job
-	19, // 93: vxpu.Engine.GetJob:output_type -> vxpu.Job
-	23, // 94: vxpu.Engine.ListJobs:output_type -> vxpu.ListJobsResponse
-	25, // 95: vxpu.Engine.NewSession:output_type -> vxpu.NewSessionResponse
-	28, // 96: vxpu.Engine.Chat:output_type -> vxpu.ChatResponse
-	32, // 97: vxpu.Engine.Generate:output_type -> vxpu.GenerateResponse
-	39, // 98: vxpu.Engine.GetModelStats:output_type -> vxpu.GetModelStatsResponse
-	43, // 99: vxpu.Engine.ExplainModel:output_type -> vxpu.ExplainModelResponse
-	54, // 100: vxpu.Engine.TokenizeChat:output_type -> vxpu.TokenizeChatResponse
-	56, // 101: vxpu.Engine.GetVocab:output_type -> vxpu.GetVocabResponse
-	11, // 102: vxpu.Executor.LoadModel:output_type -> vxpu.LoadModelResponse
-	25, // 103: vxpu.Executor.NewSession:output_type -> vxpu.NewSessionResponse
-	30, // 104: vxpu.Executor.ExecuteChat:output_type -> vxpu.ExecuteChatResponse
-	37, // 105: vxpu.Executor.Execute:output_type -> vxpu.ExecuteResponse
-	41, // 106: vxpu.Executor.Describe:output_type -> vxpu.DescribeResponse
-	45, // 107: vxpu.Executor.DescribeNodes:output_type -> vxpu.DescribeNodesResponse
-	47, // 108: vxpu.Executor.ServeNodes:output_type -> vxpu.ServeNodesResponse
-	49, // 109: vxpu.Executor.ServeRange:output_type -> vxpu.ServeRangeResponse
-	51, // 110: vxpu.Executor.GetLoad:output_type -> vxpu.GetLoadResponse
-	54, // 111: vxpu.Executor.TokenizeChat:output_type -> vxpu.TokenizeChatResponse
-	56, // 112: vxpu.Executor.GetVocab:output_type -> vxpu.GetVocabResponse
-	58, // 113: vxpu.Compiler.Compile:output_type -> vxpu.CompileResponse
-	61, // 114: vxpu.Compiler.CompileBodies:output_type -> vxpu.CompileBodiesResponse
-	89, // [89:115] is the sub-list for method output_type
-	63, // [63:89] is the sub-list for method input_type
-	63, // [63:63] is the sub-list for extension type_name
-	63, // [63:63] is the sub-list for extension extendee
-	0,  // [0:63] is the sub-list for field type_name
+	4,  // 63: vxpu.GenerationModelStatus.phase:type_name -> vxpu.InstancePhase
+	78, // 64: vxpu.GetGenerationStatusResponse.models:type_name -> vxpu.GenerationModelStatus
+	4,  // 65: vxpu.WarmModelResponse.phase:type_name -> vxpu.InstancePhase
+	10, // 66: vxpu.Engine.LoadModel:input_type -> vxpu.LoadModelRequest
+	12, // 67: vxpu.Engine.RegisterModel:input_type -> vxpu.RegisterModelRequest
+	14, // 68: vxpu.Engine.ListModels:input_type -> vxpu.ListModelsRequest
+	20, // 69: vxpu.Engine.StartImportJob:input_type -> vxpu.StartImportJobRequest
+	21, // 70: vxpu.Engine.GetJob:input_type -> vxpu.GetJobRequest
+	22, // 71: vxpu.Engine.ListJobs:input_type -> vxpu.ListJobsRequest
+	24, // 72: vxpu.Engine.NewSession:input_type -> vxpu.NewSessionRequest
+	26, // 73: vxpu.Engine.Chat:input_type -> vxpu.ChatRequest
+	31, // 74: vxpu.Engine.Generate:input_type -> vxpu.GenerateRequest
+	38, // 75: vxpu.Engine.GetModelStats:input_type -> vxpu.GetModelStatsRequest
+	42, // 76: vxpu.Engine.ExplainModel:input_type -> vxpu.ExplainModelRequest
+	53, // 77: vxpu.Engine.TokenizeChat:input_type -> vxpu.TokenizeChatRequest
+	55, // 78: vxpu.Engine.GetVocab:input_type -> vxpu.GetVocabRequest
+	10, // 79: vxpu.Executor.LoadModel:input_type -> vxpu.LoadModelRequest
+	24, // 80: vxpu.Executor.NewSession:input_type -> vxpu.NewSessionRequest
+	29, // 81: vxpu.Executor.ExecuteChat:input_type -> vxpu.ExecuteChatRequest
+	36, // 82: vxpu.Executor.Execute:input_type -> vxpu.ExecuteRequest
+	40, // 83: vxpu.Executor.Describe:input_type -> vxpu.DescribeRequest
+	44, // 84: vxpu.Executor.DescribeNodes:input_type -> vxpu.DescribeNodesRequest
+	46, // 85: vxpu.Executor.ServeNodes:input_type -> vxpu.ServeNodesRequest
+	48, // 86: vxpu.Executor.ServeRange:input_type -> vxpu.ServeRangeRequest
+	50, // 87: vxpu.Executor.GetLoad:input_type -> vxpu.GetLoadRequest
+	53, // 88: vxpu.Executor.TokenizeChat:input_type -> vxpu.TokenizeChatRequest
+	55, // 89: vxpu.Executor.GetVocab:input_type -> vxpu.GetVocabRequest
+	57, // 90: vxpu.Compiler.Compile:input_type -> vxpu.CompileRequest
+	60, // 91: vxpu.Compiler.CompileBodies:input_type -> vxpu.CompileBodiesRequest
+	77, // 92: vxpu.RouterControl.GetGenerationStatus:input_type -> vxpu.GetGenerationStatusRequest
+	80, // 93: vxpu.RouterControl.WarmModel:input_type -> vxpu.WarmModelRequest
+	11, // 94: vxpu.Engine.LoadModel:output_type -> vxpu.LoadModelResponse
+	13, // 95: vxpu.Engine.RegisterModel:output_type -> vxpu.RegisterModelResponse
+	16, // 96: vxpu.Engine.ListModels:output_type -> vxpu.ListModelsResponse
+	19, // 97: vxpu.Engine.StartImportJob:output_type -> vxpu.Job
+	19, // 98: vxpu.Engine.GetJob:output_type -> vxpu.Job
+	23, // 99: vxpu.Engine.ListJobs:output_type -> vxpu.ListJobsResponse
+	25, // 100: vxpu.Engine.NewSession:output_type -> vxpu.NewSessionResponse
+	28, // 101: vxpu.Engine.Chat:output_type -> vxpu.ChatResponse
+	32, // 102: vxpu.Engine.Generate:output_type -> vxpu.GenerateResponse
+	39, // 103: vxpu.Engine.GetModelStats:output_type -> vxpu.GetModelStatsResponse
+	43, // 104: vxpu.Engine.ExplainModel:output_type -> vxpu.ExplainModelResponse
+	54, // 105: vxpu.Engine.TokenizeChat:output_type -> vxpu.TokenizeChatResponse
+	56, // 106: vxpu.Engine.GetVocab:output_type -> vxpu.GetVocabResponse
+	11, // 107: vxpu.Executor.LoadModel:output_type -> vxpu.LoadModelResponse
+	25, // 108: vxpu.Executor.NewSession:output_type -> vxpu.NewSessionResponse
+	30, // 109: vxpu.Executor.ExecuteChat:output_type -> vxpu.ExecuteChatResponse
+	37, // 110: vxpu.Executor.Execute:output_type -> vxpu.ExecuteResponse
+	41, // 111: vxpu.Executor.Describe:output_type -> vxpu.DescribeResponse
+	45, // 112: vxpu.Executor.DescribeNodes:output_type -> vxpu.DescribeNodesResponse
+	47, // 113: vxpu.Executor.ServeNodes:output_type -> vxpu.ServeNodesResponse
+	49, // 114: vxpu.Executor.ServeRange:output_type -> vxpu.ServeRangeResponse
+	51, // 115: vxpu.Executor.GetLoad:output_type -> vxpu.GetLoadResponse
+	54, // 116: vxpu.Executor.TokenizeChat:output_type -> vxpu.TokenizeChatResponse
+	56, // 117: vxpu.Executor.GetVocab:output_type -> vxpu.GetVocabResponse
+	58, // 118: vxpu.Compiler.Compile:output_type -> vxpu.CompileResponse
+	61, // 119: vxpu.Compiler.CompileBodies:output_type -> vxpu.CompileBodiesResponse
+	79, // 120: vxpu.RouterControl.GetGenerationStatus:output_type -> vxpu.GetGenerationStatusResponse
+	81, // 121: vxpu.RouterControl.WarmModel:output_type -> vxpu.WarmModelResponse
+	94, // [94:122] is the sub-list for method output_type
+	66, // [66:94] is the sub-list for method input_type
+	66, // [66:66] is the sub-list for extension type_name
+	66, // [66:66] is the sub-list for extension extendee
+	0,  // [0:66] is the sub-list for field type_name
 }
 
 func init() { file_proto_vxpu_proto_init() }
@@ -7493,15 +8013,16 @@ func file_proto_vxpu_proto_init() {
 	file_proto_vxpu_proto_msgTypes[43].OneofWrappers = []any{}
 	file_proto_vxpu_proto_msgTypes[63].OneofWrappers = []any{}
 	file_proto_vxpu_proto_msgTypes[64].OneofWrappers = []any{}
+	file_proto_vxpu_proto_msgTypes[70].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_vxpu_proto_rawDesc), len(file_proto_vxpu_proto_rawDesc)),
 			NumEnums:      10,
-			NumMessages:   69,
+			NumMessages:   74,
 			NumExtensions: 0,
-			NumServices:   3,
+			NumServices:   4,
 		},
 		GoTypes:           file_proto_vxpu_proto_goTypes,
 		DependencyIndexes: file_proto_vxpu_proto_depIdxs,

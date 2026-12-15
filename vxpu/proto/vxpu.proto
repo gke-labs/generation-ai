@@ -144,6 +144,19 @@ service Compiler {
   rpc CompileBodies(CompileBodiesRequest) returns (CompileBodiesResponse) {}
 }
 
+// RouterControl is the internal control service served by vxpu-router alongside
+// Engine and TensorWorker. A front routing layer or rollout controller calls
+// RouterControl to inspect a generation's active models and open session counts
+// during rollouts and to trigger non-blocking model pre-warming.
+service RouterControl {
+  // GetGenerationStatus returns this router's generation identifier, active and
+  // loading models, and open session counts.
+  rpc GetGenerationStatus(GetGenerationStatusRequest) returns (GetGenerationStatusResponse) {}
+  // WarmModel starts compiling (when needed) and loading a registered model on
+  // this generation without waiting for compilation or loading to finish.
+  rpc WarmModel(WarmModelRequest) returns (WarmModelResponse) {}
+}
+
 message LoadModelRequest {
   string manifest_json = 1;
   string binding_json = 2;
@@ -1375,6 +1388,103 @@ message StaticSnapshotMetadata {
   string hardware = 4;
   // Benchmarks lists measured benchmark summaries captured alongside the router fleet status.
   repeated BenchmarkSummary benchmarks = 5;
+}
+
+// GetGenerationStatusRequest requests a read-only rollout status snapshot from
+// a vxpu-router generation.
+message GetGenerationStatusRequest {}
+
+// GenerationModelStatus reports the rollout readiness of one active or loading
+// model instance on a vxpu-router generation.
+message GenerationModelStatus {
+  // Model is the registered model name or Hugging Face repository identifier.
+  string model = 1;
+  // Revision is the requested repository revision (such as "main"), when known.
+  string revision = 2;
+  // Commit is the resolved repository commit hash, when known.
+  string commit = 3;
+  // Artifact is the compiled artifact reference (repository:tag), when known.
+  string artifact = 4;
+  // Key is the router's internal instance key (artifact digest or pending warm key).
+  string key = 5;
+  // Phase is the reconciler's lifecycle phase for this model instance.
+  InstancePhase phase = 6;
+  // Ready reports whether this model instance has passed verification and is
+  // serving traffic on this generation (phase == INSTANCE_PHASE_PASSED).
+  bool ready = 7;
+  // ServingFallback reports whether this ready instance serves on an eager
+  // fallback plan while compiled packages build in the background.
+  bool serving_fallback = 8;
+  // ActiveInferenceSessions is the number of open, non-expired inference
+  // sessions routed to this model instance.
+  int32 active_inference_sessions = 9;
+  // InFlightInferenceRequests is the number of Chat or Generate turns currently
+  // executing on this model instance.
+  int32 in_flight_inference_requests = 10;
+  // LastError describes the latest failure when phase is FAILED or REFUSED.
+  string last_error = 11;
+  // Compiling reports whether this instance is currently waiting on artifact or
+  // package compilation.
+  bool compiling = 12;
+}
+
+// GetGenerationStatusResponse reports the readiness, active models, and open
+// session counts of one vxpu-router generation. A front routing layer polls
+// this response to pre-warm a new generation and wait for an old generation to
+// drain to zero open sessions.
+message GetGenerationStatusResponse {
+  // Generation is the router's configured generation identifier, or empty when
+  // the router runs without generation scoping.
+  string generation = 1;
+  // RuntimeImage is the target vxpu-runtime image served by this generation.
+  string runtime_image = 2;
+  // Models lists every active, loading, or failed model instance tracked by
+  // this generation, sorted deterministically by model, revision, and key.
+  repeated GenerationModelStatus models = 3;
+  // ActiveInferenceSessions is the total number of open, non-expired inference
+  // sessions across this generation.
+  int32 active_inference_sessions = 4;
+  // InFlightInferenceRequests is the total number of Chat or Generate turns
+  // currently executing across this generation.
+  int32 in_flight_inference_requests = 5;
+  // ActiveWorkerSessions is the total number of open, non-expired TensorWorker
+  // sessions tracked by this generation.
+  int32 active_worker_sessions = 6;
+}
+
+// WarmModelRequest triggers non-blocking compilation (if needed) and loading of
+// a registered model on this vxpu-router generation.
+message WarmModelRequest {
+  // Model is the registered model name or Hugging Face repository identifier. Required.
+  string model = 1;
+  // Revision is the repository revision to warm. Defaults to "main" when empty.
+  string revision = 2;
+  // AllowFallback controls whether this model may become ready on an eager
+  // fallback plan while compiled packages build in the background. Defaults to
+  // true when unset.
+  optional bool allow_fallback = 3;
+}
+
+// WarmModelResponse reports the immediate status after triggering or observing
+// pre-warming for a model on this generation.
+message WarmModelResponse {
+  // Model is the model name being warmed.
+  string model = 1;
+  // Revision is the resolved revision being warmed.
+  string revision = 2;
+  // Commit is the resolved repository commit hash.
+  string commit = 3;
+  // Artifact is the target compiled artifact reference (repository:tag).
+  string artifact = 4;
+  // Key is the router's instance key tracking this warm request.
+  string key = 5;
+  // Phase is the current lifecycle phase of the instance after initiating warm.
+  InstancePhase phase = 6;
+  // Ready reports whether the model is already verified and ready to serve.
+  bool ready = 7;
+  // Compiling reports whether a compile Job is building the artifact before
+  // executor loading can start.
+  bool compiling = 8;
 }
 
 
