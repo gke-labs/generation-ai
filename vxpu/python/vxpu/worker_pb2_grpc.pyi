@@ -47,6 +47,9 @@ class TensorWorkerStub:
     DefineFunction: _UnaryCall[
         worker_pb2.DefineFunctionRequest, worker_pb2.DefineFunctionResponse
     ]
+    LoadCompiledFunction: _UnaryCall[
+        worker_pb2.LoadCompiledFunctionRequest, worker_pb2.LoadCompiledFunctionResponse
+    ]
     CallFunction: _UnaryCall[
         worker_pb2.CallFunctionRequest, worker_pb2.CallFunctionResponse
     ]
@@ -101,6 +104,11 @@ class TensorWorkerServicer:
         request: worker_pb2.DefineFunctionRequest,
         context: grpc.ServicerContext,
     ) -> worker_pb2.DefineFunctionResponse: ...
+    def LoadCompiledFunction(
+        self,
+        request: worker_pb2.LoadCompiledFunctionRequest,
+        context: grpc.ServicerContext,
+    ) -> worker_pb2.LoadCompiledFunctionResponse: ...
     def CallFunction(
         self,
         request: worker_pb2.CallFunctionRequest,

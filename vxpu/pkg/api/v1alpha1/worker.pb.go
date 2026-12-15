@@ -1697,15 +1697,16 @@ func (x *DefineFunctionResponse) GetNumOutputs() uint32 {
 	return 0
 }
 
-// CallFunctionRequest invokes a defined function on session tensor handles.
+// CallFunctionRequest invokes a defined or compiled function on session tensor
+// handles.
 type CallFunctionRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// SessionId identifies the owning session.
 	SessionId string `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
-	// Handle identifies the defined function to invoke.
+	// Handle identifies the function to invoke.
 	Handle uint64 `protobuf:"varint,2,opt,name=handle,proto3" json:"handle,omitempty"`
-	// InputHandles lists the session tensor handles bound to function input slots
-	// 0 through num_inputs - 1. Its length must match the function's num_inputs.
+	// InputHandles lists the session tensor handles bound to the function's
+	// positional inputs. Its length must match the function's num_inputs.
 	InputHandles []uint64 `protobuf:"varint,3,rep,packed,name=input_handles,json=inputHandles,proto3" json:"input_handles,omitempty"`
 	// FreeHandles lists tensor handles to drop from the session after the call
 	// succeeds, enabling batched cleanup without an extra RPC.
@@ -1775,8 +1776,8 @@ func (x *CallFunctionRequest) GetFreeHandles() []uint64 {
 // CallFunctionResponse returns metadata for each output tensor produced by the call.
 type CallFunctionResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Outputs describes the output tensors stored in the session, matching the
-	// order of DefineFunctionRequest.output_slots.
+	// Outputs describes the output tensors stored in the session, in the
+	// function's declared output order.
 	Outputs       []*TensorMeta `protobuf:"bytes,1,rep,name=outputs,proto3" json:"outputs,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -1819,6 +1820,164 @@ func (x *CallFunctionResponse) GetOutputs() []*TensorMeta {
 	return nil
 }
 
+// LoadCompiledFunctionRequest loads a compiled AOTInductor .pt2 graph package
+// from the worker's local package directory into a session as a callable
+// function handle.
+type LoadCompiledFunctionRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// SessionId identifies the owning session.
+	SessionId string `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	// Name is an optional human-readable label for diagnostics and error
+	// messages. When empty, the worker uses PackageKey.
+	Name string `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
+	// Model identifies the modelstore repository holding PackageKey, such as
+	// "org/model". When called through vxpu-router, the router passes Model and
+	// PackageKey to vxpu-agent StagePackages before loading the package on
+	// TensorWorker. Leave Model empty when the worker host already caches the
+	// package.
+	Model string `protobuf:"bytes,3,opt,name=model,proto3" json:"model,omitempty"`
+	// PackageKey identifies the compiled package file <package_key>.pt2 inside
+	// the worker's local package directory.
+	PackageKey    string `protobuf:"bytes,4,opt,name=package_key,json=packageKey,proto3" json:"package_key,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *LoadCompiledFunctionRequest) Reset() {
+	*x = LoadCompiledFunctionRequest{}
+	mi := &file_proto_worker_proto_msgTypes[25]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *LoadCompiledFunctionRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*LoadCompiledFunctionRequest) ProtoMessage() {}
+
+func (x *LoadCompiledFunctionRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_worker_proto_msgTypes[25]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use LoadCompiledFunctionRequest.ProtoReflect.Descriptor instead.
+func (*LoadCompiledFunctionRequest) Descriptor() ([]byte, []int) {
+	return file_proto_worker_proto_rawDescGZIP(), []int{25}
+}
+
+func (x *LoadCompiledFunctionRequest) GetSessionId() string {
+	if x != nil {
+		return x.SessionId
+	}
+	return ""
+}
+
+func (x *LoadCompiledFunctionRequest) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *LoadCompiledFunctionRequest) GetModel() string {
+	if x != nil {
+		return x.Model
+	}
+	return ""
+}
+
+func (x *LoadCompiledFunctionRequest) GetPackageKey() string {
+	if x != nil {
+		return x.PackageKey
+	}
+	return ""
+}
+
+// LoadCompiledFunctionResponse returns the handle and signature of a loaded
+// compiled function.
+type LoadCompiledFunctionResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Handle uniquely identifies the function within its session. It shares the
+	// same handle namespace, CallFunction, FreeFunctions, and CloseSession
+	// lifecycle as functions registered with DefineFunction.
+	Handle uint64 `protobuf:"varint,1,opt,name=handle,proto3" json:"handle,omitempty"`
+	// Name is the function label used for diagnostics. It echoes Name from the
+	// request, or falls back to PackageKey when Name is empty.
+	Name string `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
+	// NumInputs is the number of tensor inputs required by CallFunction.
+	NumInputs uint32 `protobuf:"varint,3,opt,name=num_inputs,json=numInputs,proto3" json:"num_inputs,omitempty"`
+	// NumOutputs is the number of output tensors returned by CallFunction.
+	NumOutputs    uint32 `protobuf:"varint,4,opt,name=num_outputs,json=numOutputs,proto3" json:"num_outputs,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *LoadCompiledFunctionResponse) Reset() {
+	*x = LoadCompiledFunctionResponse{}
+	mi := &file_proto_worker_proto_msgTypes[26]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *LoadCompiledFunctionResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*LoadCompiledFunctionResponse) ProtoMessage() {}
+
+func (x *LoadCompiledFunctionResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_worker_proto_msgTypes[26]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use LoadCompiledFunctionResponse.ProtoReflect.Descriptor instead.
+func (*LoadCompiledFunctionResponse) Descriptor() ([]byte, []int) {
+	return file_proto_worker_proto_rawDescGZIP(), []int{26}
+}
+
+func (x *LoadCompiledFunctionResponse) GetHandle() uint64 {
+	if x != nil {
+		return x.Handle
+	}
+	return 0
+}
+
+func (x *LoadCompiledFunctionResponse) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *LoadCompiledFunctionResponse) GetNumInputs() uint32 {
+	if x != nil {
+		return x.NumInputs
+	}
+	return 0
+}
+
+func (x *LoadCompiledFunctionResponse) GetNumOutputs() uint32 {
+	if x != nil {
+		return x.NumOutputs
+	}
+	return 0
+}
+
 // FreeFunctionsRequest releases function handles owned by a session.
 type FreeFunctionsRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -1832,7 +1991,7 @@ type FreeFunctionsRequest struct {
 
 func (x *FreeFunctionsRequest) Reset() {
 	*x = FreeFunctionsRequest{}
-	mi := &file_proto_worker_proto_msgTypes[25]
+	mi := &file_proto_worker_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1844,7 +2003,7 @@ func (x *FreeFunctionsRequest) String() string {
 func (*FreeFunctionsRequest) ProtoMessage() {}
 
 func (x *FreeFunctionsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_worker_proto_msgTypes[25]
+	mi := &file_proto_worker_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1857,7 +2016,7 @@ func (x *FreeFunctionsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FreeFunctionsRequest.ProtoReflect.Descriptor instead.
 func (*FreeFunctionsRequest) Descriptor() ([]byte, []int) {
-	return file_proto_worker_proto_rawDescGZIP(), []int{25}
+	return file_proto_worker_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *FreeFunctionsRequest) GetSessionId() string {
@@ -1885,7 +2044,7 @@ type FreeFunctionsResponse struct {
 
 func (x *FreeFunctionsResponse) Reset() {
 	*x = FreeFunctionsResponse{}
-	mi := &file_proto_worker_proto_msgTypes[26]
+	mi := &file_proto_worker_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1897,7 +2056,7 @@ func (x *FreeFunctionsResponse) String() string {
 func (*FreeFunctionsResponse) ProtoMessage() {}
 
 func (x *FreeFunctionsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_worker_proto_msgTypes[26]
+	mi := &file_proto_worker_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1910,7 +2069,7 @@ func (x *FreeFunctionsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FreeFunctionsResponse.ProtoReflect.Descriptor instead.
 func (*FreeFunctionsResponse) Descriptor() ([]byte, []int) {
-	return file_proto_worker_proto_rawDescGZIP(), []int{26}
+	return file_proto_worker_proto_rawDescGZIP(), []int{28}
 }
 
 func (x *FreeFunctionsResponse) GetFreedCount() uint64 {
@@ -1936,7 +2095,7 @@ type WeightBlob struct {
 
 func (x *WeightBlob) Reset() {
 	*x = WeightBlob{}
-	mi := &file_proto_worker_proto_msgTypes[27]
+	mi := &file_proto_worker_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1948,7 +2107,7 @@ func (x *WeightBlob) String() string {
 func (*WeightBlob) ProtoMessage() {}
 
 func (x *WeightBlob) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_worker_proto_msgTypes[27]
+	mi := &file_proto_worker_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1961,7 +2120,7 @@ func (x *WeightBlob) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WeightBlob.ProtoReflect.Descriptor instead.
 func (*WeightBlob) Descriptor() ([]byte, []int) {
-	return file_proto_worker_proto_rawDescGZIP(), []int{27}
+	return file_proto_worker_proto_rawDescGZIP(), []int{29}
 }
 
 func (x *WeightBlob) GetSha256() string {
@@ -1993,7 +2152,7 @@ type NamedTensorMeta struct {
 
 func (x *NamedTensorMeta) Reset() {
 	*x = NamedTensorMeta{}
-	mi := &file_proto_worker_proto_msgTypes[28]
+	mi := &file_proto_worker_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2005,7 +2164,7 @@ func (x *NamedTensorMeta) String() string {
 func (*NamedTensorMeta) ProtoMessage() {}
 
 func (x *NamedTensorMeta) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_worker_proto_msgTypes[28]
+	mi := &file_proto_worker_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2018,7 +2177,7 @@ func (x *NamedTensorMeta) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NamedTensorMeta.ProtoReflect.Descriptor instead.
 func (*NamedTensorMeta) Descriptor() ([]byte, []int) {
-	return file_proto_worker_proto_rawDescGZIP(), []int{28}
+	return file_proto_worker_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *NamedTensorMeta) GetName() string {
@@ -2060,7 +2219,7 @@ type LoadModelWeightsRequest struct {
 
 func (x *LoadModelWeightsRequest) Reset() {
 	*x = LoadModelWeightsRequest{}
-	mi := &file_proto_worker_proto_msgTypes[29]
+	mi := &file_proto_worker_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2072,7 +2231,7 @@ func (x *LoadModelWeightsRequest) String() string {
 func (*LoadModelWeightsRequest) ProtoMessage() {}
 
 func (x *LoadModelWeightsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_worker_proto_msgTypes[29]
+	mi := &file_proto_worker_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2085,7 +2244,7 @@ func (x *LoadModelWeightsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LoadModelWeightsRequest.ProtoReflect.Descriptor instead.
 func (*LoadModelWeightsRequest) Descriptor() ([]byte, []int) {
-	return file_proto_worker_proto_rawDescGZIP(), []int{29}
+	return file_proto_worker_proto_rawDescGZIP(), []int{31}
 }
 
 func (x *LoadModelWeightsRequest) GetSessionId() string {
@@ -2129,7 +2288,7 @@ type LoadModelWeightsResponse struct {
 
 func (x *LoadModelWeightsResponse) Reset() {
 	*x = LoadModelWeightsResponse{}
-	mi := &file_proto_worker_proto_msgTypes[30]
+	mi := &file_proto_worker_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2141,7 +2300,7 @@ func (x *LoadModelWeightsResponse) String() string {
 func (*LoadModelWeightsResponse) ProtoMessage() {}
 
 func (x *LoadModelWeightsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_worker_proto_msgTypes[30]
+	mi := &file_proto_worker_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2154,7 +2313,7 @@ func (x *LoadModelWeightsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LoadModelWeightsResponse.ProtoReflect.Descriptor instead.
 func (*LoadModelWeightsResponse) Descriptor() ([]byte, []int) {
-	return file_proto_worker_proto_rawDescGZIP(), []int{30}
+	return file_proto_worker_proto_rawDescGZIP(), []int{32}
 }
 
 func (x *LoadModelWeightsResponse) GetWeights() []*NamedTensorMeta {
@@ -2175,7 +2334,7 @@ type GetSessionStatsRequest struct {
 
 func (x *GetSessionStatsRequest) Reset() {
 	*x = GetSessionStatsRequest{}
-	mi := &file_proto_worker_proto_msgTypes[31]
+	mi := &file_proto_worker_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2187,7 +2346,7 @@ func (x *GetSessionStatsRequest) String() string {
 func (*GetSessionStatsRequest) ProtoMessage() {}
 
 func (x *GetSessionStatsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_worker_proto_msgTypes[31]
+	mi := &file_proto_worker_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2200,7 +2359,7 @@ func (x *GetSessionStatsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetSessionStatsRequest.ProtoReflect.Descriptor instead.
 func (*GetSessionStatsRequest) Descriptor() ([]byte, []int) {
-	return file_proto_worker_proto_rawDescGZIP(), []int{31}
+	return file_proto_worker_proto_rawDescGZIP(), []int{33}
 }
 
 func (x *GetSessionStatsRequest) GetSessionId() string {
@@ -2240,7 +2399,7 @@ type FunctionStatsInfo struct {
 
 func (x *FunctionStatsInfo) Reset() {
 	*x = FunctionStatsInfo{}
-	mi := &file_proto_worker_proto_msgTypes[32]
+	mi := &file_proto_worker_proto_msgTypes[34]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2252,7 +2411,7 @@ func (x *FunctionStatsInfo) String() string {
 func (*FunctionStatsInfo) ProtoMessage() {}
 
 func (x *FunctionStatsInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_worker_proto_msgTypes[32]
+	mi := &file_proto_worker_proto_msgTypes[34]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2265,7 +2424,7 @@ func (x *FunctionStatsInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FunctionStatsInfo.ProtoReflect.Descriptor instead.
 func (*FunctionStatsInfo) Descriptor() ([]byte, []int) {
-	return file_proto_worker_proto_rawDescGZIP(), []int{32}
+	return file_proto_worker_proto_rawDescGZIP(), []int{34}
 }
 
 func (x *FunctionStatsInfo) GetHandle() uint64 {
@@ -2337,7 +2496,7 @@ type TierOccupancyInfo struct {
 
 func (x *TierOccupancyInfo) Reset() {
 	*x = TierOccupancyInfo{}
-	mi := &file_proto_worker_proto_msgTypes[33]
+	mi := &file_proto_worker_proto_msgTypes[35]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2349,7 +2508,7 @@ func (x *TierOccupancyInfo) String() string {
 func (*TierOccupancyInfo) ProtoMessage() {}
 
 func (x *TierOccupancyInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_worker_proto_msgTypes[33]
+	mi := &file_proto_worker_proto_msgTypes[35]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2362,7 +2521,7 @@ func (x *TierOccupancyInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TierOccupancyInfo.ProtoReflect.Descriptor instead.
 func (*TierOccupancyInfo) Descriptor() ([]byte, []int) {
-	return file_proto_worker_proto_rawDescGZIP(), []int{33}
+	return file_proto_worker_proto_rawDescGZIP(), []int{35}
 }
 
 func (x *TierOccupancyInfo) GetTier() string {
@@ -2412,7 +2571,7 @@ type GetSessionStatsResponse struct {
 
 func (x *GetSessionStatsResponse) Reset() {
 	*x = GetSessionStatsResponse{}
-	mi := &file_proto_worker_proto_msgTypes[34]
+	mi := &file_proto_worker_proto_msgTypes[36]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2424,7 +2583,7 @@ func (x *GetSessionStatsResponse) String() string {
 func (*GetSessionStatsResponse) ProtoMessage() {}
 
 func (x *GetSessionStatsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_worker_proto_msgTypes[34]
+	mi := &file_proto_worker_proto_msgTypes[36]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2437,7 +2596,7 @@ func (x *GetSessionStatsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetSessionStatsResponse.ProtoReflect.Descriptor instead.
 func (*GetSessionStatsResponse) Descriptor() ([]byte, []int) {
-	return file_proto_worker_proto_rawDescGZIP(), []int{34}
+	return file_proto_worker_proto_rawDescGZIP(), []int{36}
 }
 
 func (x *GetSessionStatsResponse) GetSessionId() string {
@@ -2608,7 +2767,21 @@ const file_proto_worker_proto_rawDesc = "" +
 	"\rinput_handles\x18\x03 \x03(\x04R\finputHandles\x12!\n" +
 	"\ffree_handles\x18\x04 \x03(\x04R\vfreeHandles\"B\n" +
 	"\x14CallFunctionResponse\x12*\n" +
-	"\aoutputs\x18\x01 \x03(\v2\x10.vxpu.TensorMetaR\aoutputs\"O\n" +
+	"\aoutputs\x18\x01 \x03(\v2\x10.vxpu.TensorMetaR\aoutputs\"\x87\x01\n" +
+	"\x1bLoadCompiledFunctionRequest\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x12\n" +
+	"\x04name\x18\x02 \x01(\tR\x04name\x12\x14\n" +
+	"\x05model\x18\x03 \x01(\tR\x05model\x12\x1f\n" +
+	"\vpackage_key\x18\x04 \x01(\tR\n" +
+	"packageKey\"\x8a\x01\n" +
+	"\x1cLoadCompiledFunctionResponse\x12\x16\n" +
+	"\x06handle\x18\x01 \x01(\x04R\x06handle\x12\x12\n" +
+	"\x04name\x18\x02 \x01(\tR\x04name\x12\x1d\n" +
+	"\n" +
+	"num_inputs\x18\x03 \x01(\rR\tnumInputs\x12\x1f\n" +
+	"\vnum_outputs\x18\x04 \x01(\rR\n" +
+	"numOutputs\"O\n" +
 	"\x14FreeFunctionsRequest\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x18\n" +
@@ -2654,7 +2827,7 @@ const file_proto_worker_proto_rawDesc = "" +
 	"\flive_tensors\x18\x03 \x01(\x04R\vliveTensors\x12%\n" +
 	"\x0elive_functions\x18\x04 \x01(\x04R\rliveFunctions\x12-\n" +
 	"\x05tiers\x18\x05 \x03(\v2\x17.vxpu.TierOccupancyInfoR\x05tiers\x125\n" +
-	"\tfunctions\x18\x06 \x03(\v2\x17.vxpu.FunctionStatsInfoR\tfunctions2\xc1\x06\n" +
+	"\tfunctions\x18\x06 \x03(\v2\x17.vxpu.FunctionStatsInfoR\tfunctions2\xa0\a\n" +
 	"\fTensorWorker\x12H\n" +
 	"\rCreateSession\x12\x1a.vxpu.CreateSessionRequest\x1a\x1b.vxpu.CreateSessionResponse\x12E\n" +
 	"\fCloseSession\x12\x19.vxpu.CloseSessionRequest\x1a\x1a.vxpu.CloseSessionResponse\x12<\n" +
@@ -2663,7 +2836,8 @@ const file_proto_worker_proto_rawDesc = "" +
 	"\x05RunOp\x12\x12.vxpu.RunOpRequest\x1a\x13.vxpu.RunOpResponse\x12B\n" +
 	"\vFreeTensors\x12\x18.vxpu.FreeTensorsRequest\x1a\x19.vxpu.FreeTensorsResponse\x12-\n" +
 	"\x04Sync\x12\x11.vxpu.SyncRequest\x1a\x12.vxpu.SyncResponse\x12K\n" +
-	"\x0eDefineFunction\x12\x1b.vxpu.DefineFunctionRequest\x1a\x1c.vxpu.DefineFunctionResponse\x12E\n" +
+	"\x0eDefineFunction\x12\x1b.vxpu.DefineFunctionRequest\x1a\x1c.vxpu.DefineFunctionResponse\x12]\n" +
+	"\x14LoadCompiledFunction\x12!.vxpu.LoadCompiledFunctionRequest\x1a\".vxpu.LoadCompiledFunctionResponse\x12E\n" +
 	"\fCallFunction\x12\x19.vxpu.CallFunctionRequest\x1a\x1a.vxpu.CallFunctionResponse\x12H\n" +
 	"\rFreeFunctions\x12\x1a.vxpu.FreeFunctionsRequest\x1a\x1b.vxpu.FreeFunctionsResponse\x12Q\n" +
 	"\x10LoadModelWeights\x12\x1d.vxpu.LoadModelWeightsRequest\x1a\x1e.vxpu.LoadModelWeightsResponse\x12N\n" +
@@ -2681,43 +2855,45 @@ func file_proto_worker_proto_rawDescGZIP() []byte {
 	return file_proto_worker_proto_rawDescData
 }
 
-var file_proto_worker_proto_msgTypes = make([]protoimpl.MessageInfo, 35)
+var file_proto_worker_proto_msgTypes = make([]protoimpl.MessageInfo, 37)
 var file_proto_worker_proto_goTypes = []any{
-	(*TensorMeta)(nil),               // 0: vxpu.TensorMeta
-	(*CreateSessionRequest)(nil),     // 1: vxpu.CreateSessionRequest
-	(*CreateSessionResponse)(nil),    // 2: vxpu.CreateSessionResponse
-	(*CloseSessionRequest)(nil),      // 3: vxpu.CloseSessionRequest
-	(*CloseSessionResponse)(nil),     // 4: vxpu.CloseSessionResponse
-	(*PutTensorRequest)(nil),         // 5: vxpu.PutTensorRequest
-	(*PutTensorResponse)(nil),        // 6: vxpu.PutTensorResponse
-	(*GetTensorRequest)(nil),         // 7: vxpu.GetTensorRequest
-	(*GetTensorResponse)(nil),        // 8: vxpu.GetTensorResponse
-	(*OpArg)(nil),                    // 9: vxpu.OpArg
-	(*OpArgList)(nil),                // 10: vxpu.OpArgList
-	(*NamedOpArg)(nil),               // 11: vxpu.NamedOpArg
-	(*RunOpRequest)(nil),             // 12: vxpu.RunOpRequest
-	(*OpResult)(nil),                 // 13: vxpu.OpResult
-	(*OpResultList)(nil),             // 14: vxpu.OpResultList
-	(*RunOpResponse)(nil),            // 15: vxpu.RunOpResponse
-	(*FreeTensorsRequest)(nil),       // 16: vxpu.FreeTensorsRequest
-	(*FreeTensorsResponse)(nil),      // 17: vxpu.FreeTensorsResponse
-	(*SyncRequest)(nil),              // 18: vxpu.SyncRequest
-	(*SyncResponse)(nil),             // 19: vxpu.SyncResponse
-	(*FunctionOp)(nil),               // 20: vxpu.FunctionOp
-	(*DefineFunctionRequest)(nil),    // 21: vxpu.DefineFunctionRequest
-	(*DefineFunctionResponse)(nil),   // 22: vxpu.DefineFunctionResponse
-	(*CallFunctionRequest)(nil),      // 23: vxpu.CallFunctionRequest
-	(*CallFunctionResponse)(nil),     // 24: vxpu.CallFunctionResponse
-	(*FreeFunctionsRequest)(nil),     // 25: vxpu.FreeFunctionsRequest
-	(*FreeFunctionsResponse)(nil),    // 26: vxpu.FreeFunctionsResponse
-	(*WeightBlob)(nil),               // 27: vxpu.WeightBlob
-	(*NamedTensorMeta)(nil),          // 28: vxpu.NamedTensorMeta
-	(*LoadModelWeightsRequest)(nil),  // 29: vxpu.LoadModelWeightsRequest
-	(*LoadModelWeightsResponse)(nil), // 30: vxpu.LoadModelWeightsResponse
-	(*GetSessionStatsRequest)(nil),   // 31: vxpu.GetSessionStatsRequest
-	(*FunctionStatsInfo)(nil),        // 32: vxpu.FunctionStatsInfo
-	(*TierOccupancyInfo)(nil),        // 33: vxpu.TierOccupancyInfo
-	(*GetSessionStatsResponse)(nil),  // 34: vxpu.GetSessionStatsResponse
+	(*TensorMeta)(nil),                   // 0: vxpu.TensorMeta
+	(*CreateSessionRequest)(nil),         // 1: vxpu.CreateSessionRequest
+	(*CreateSessionResponse)(nil),        // 2: vxpu.CreateSessionResponse
+	(*CloseSessionRequest)(nil),          // 3: vxpu.CloseSessionRequest
+	(*CloseSessionResponse)(nil),         // 4: vxpu.CloseSessionResponse
+	(*PutTensorRequest)(nil),             // 5: vxpu.PutTensorRequest
+	(*PutTensorResponse)(nil),            // 6: vxpu.PutTensorResponse
+	(*GetTensorRequest)(nil),             // 7: vxpu.GetTensorRequest
+	(*GetTensorResponse)(nil),            // 8: vxpu.GetTensorResponse
+	(*OpArg)(nil),                        // 9: vxpu.OpArg
+	(*OpArgList)(nil),                    // 10: vxpu.OpArgList
+	(*NamedOpArg)(nil),                   // 11: vxpu.NamedOpArg
+	(*RunOpRequest)(nil),                 // 12: vxpu.RunOpRequest
+	(*OpResult)(nil),                     // 13: vxpu.OpResult
+	(*OpResultList)(nil),                 // 14: vxpu.OpResultList
+	(*RunOpResponse)(nil),                // 15: vxpu.RunOpResponse
+	(*FreeTensorsRequest)(nil),           // 16: vxpu.FreeTensorsRequest
+	(*FreeTensorsResponse)(nil),          // 17: vxpu.FreeTensorsResponse
+	(*SyncRequest)(nil),                  // 18: vxpu.SyncRequest
+	(*SyncResponse)(nil),                 // 19: vxpu.SyncResponse
+	(*FunctionOp)(nil),                   // 20: vxpu.FunctionOp
+	(*DefineFunctionRequest)(nil),        // 21: vxpu.DefineFunctionRequest
+	(*DefineFunctionResponse)(nil),       // 22: vxpu.DefineFunctionResponse
+	(*CallFunctionRequest)(nil),          // 23: vxpu.CallFunctionRequest
+	(*CallFunctionResponse)(nil),         // 24: vxpu.CallFunctionResponse
+	(*LoadCompiledFunctionRequest)(nil),  // 25: vxpu.LoadCompiledFunctionRequest
+	(*LoadCompiledFunctionResponse)(nil), // 26: vxpu.LoadCompiledFunctionResponse
+	(*FreeFunctionsRequest)(nil),         // 27: vxpu.FreeFunctionsRequest
+	(*FreeFunctionsResponse)(nil),        // 28: vxpu.FreeFunctionsResponse
+	(*WeightBlob)(nil),                   // 29: vxpu.WeightBlob
+	(*NamedTensorMeta)(nil),              // 30: vxpu.NamedTensorMeta
+	(*LoadModelWeightsRequest)(nil),      // 31: vxpu.LoadModelWeightsRequest
+	(*LoadModelWeightsResponse)(nil),     // 32: vxpu.LoadModelWeightsResponse
+	(*GetSessionStatsRequest)(nil),       // 33: vxpu.GetSessionStatsRequest
+	(*FunctionStatsInfo)(nil),            // 34: vxpu.FunctionStatsInfo
+	(*TierOccupancyInfo)(nil),            // 35: vxpu.TierOccupancyInfo
+	(*GetSessionStatsResponse)(nil),      // 36: vxpu.GetSessionStatsResponse
 }
 var file_proto_worker_proto_depIdxs = []int32{
 	0,  // 0: vxpu.PutTensorResponse.tensor:type_name -> vxpu.TensorMeta
@@ -2736,10 +2912,10 @@ var file_proto_worker_proto_depIdxs = []int32{
 	20, // 13: vxpu.DefineFunctionRequest.ops:type_name -> vxpu.FunctionOp
 	0,  // 14: vxpu.CallFunctionResponse.outputs:type_name -> vxpu.TensorMeta
 	0,  // 15: vxpu.NamedTensorMeta.tensor:type_name -> vxpu.TensorMeta
-	27, // 16: vxpu.LoadModelWeightsRequest.blobs:type_name -> vxpu.WeightBlob
-	28, // 17: vxpu.LoadModelWeightsResponse.weights:type_name -> vxpu.NamedTensorMeta
-	33, // 18: vxpu.GetSessionStatsResponse.tiers:type_name -> vxpu.TierOccupancyInfo
-	32, // 19: vxpu.GetSessionStatsResponse.functions:type_name -> vxpu.FunctionStatsInfo
+	29, // 16: vxpu.LoadModelWeightsRequest.blobs:type_name -> vxpu.WeightBlob
+	30, // 17: vxpu.LoadModelWeightsResponse.weights:type_name -> vxpu.NamedTensorMeta
+	35, // 18: vxpu.GetSessionStatsResponse.tiers:type_name -> vxpu.TierOccupancyInfo
+	34, // 19: vxpu.GetSessionStatsResponse.functions:type_name -> vxpu.FunctionStatsInfo
 	1,  // 20: vxpu.TensorWorker.CreateSession:input_type -> vxpu.CreateSessionRequest
 	3,  // 21: vxpu.TensorWorker.CloseSession:input_type -> vxpu.CloseSessionRequest
 	5,  // 22: vxpu.TensorWorker.PutTensor:input_type -> vxpu.PutTensorRequest
@@ -2748,24 +2924,26 @@ var file_proto_worker_proto_depIdxs = []int32{
 	16, // 25: vxpu.TensorWorker.FreeTensors:input_type -> vxpu.FreeTensorsRequest
 	18, // 26: vxpu.TensorWorker.Sync:input_type -> vxpu.SyncRequest
 	21, // 27: vxpu.TensorWorker.DefineFunction:input_type -> vxpu.DefineFunctionRequest
-	23, // 28: vxpu.TensorWorker.CallFunction:input_type -> vxpu.CallFunctionRequest
-	25, // 29: vxpu.TensorWorker.FreeFunctions:input_type -> vxpu.FreeFunctionsRequest
-	29, // 30: vxpu.TensorWorker.LoadModelWeights:input_type -> vxpu.LoadModelWeightsRequest
-	31, // 31: vxpu.TensorWorker.GetSessionStats:input_type -> vxpu.GetSessionStatsRequest
-	2,  // 32: vxpu.TensorWorker.CreateSession:output_type -> vxpu.CreateSessionResponse
-	4,  // 33: vxpu.TensorWorker.CloseSession:output_type -> vxpu.CloseSessionResponse
-	6,  // 34: vxpu.TensorWorker.PutTensor:output_type -> vxpu.PutTensorResponse
-	8,  // 35: vxpu.TensorWorker.GetTensor:output_type -> vxpu.GetTensorResponse
-	15, // 36: vxpu.TensorWorker.RunOp:output_type -> vxpu.RunOpResponse
-	17, // 37: vxpu.TensorWorker.FreeTensors:output_type -> vxpu.FreeTensorsResponse
-	19, // 38: vxpu.TensorWorker.Sync:output_type -> vxpu.SyncResponse
-	22, // 39: vxpu.TensorWorker.DefineFunction:output_type -> vxpu.DefineFunctionResponse
-	24, // 40: vxpu.TensorWorker.CallFunction:output_type -> vxpu.CallFunctionResponse
-	26, // 41: vxpu.TensorWorker.FreeFunctions:output_type -> vxpu.FreeFunctionsResponse
-	30, // 42: vxpu.TensorWorker.LoadModelWeights:output_type -> vxpu.LoadModelWeightsResponse
-	34, // 43: vxpu.TensorWorker.GetSessionStats:output_type -> vxpu.GetSessionStatsResponse
-	32, // [32:44] is the sub-list for method output_type
-	20, // [20:32] is the sub-list for method input_type
+	25, // 28: vxpu.TensorWorker.LoadCompiledFunction:input_type -> vxpu.LoadCompiledFunctionRequest
+	23, // 29: vxpu.TensorWorker.CallFunction:input_type -> vxpu.CallFunctionRequest
+	27, // 30: vxpu.TensorWorker.FreeFunctions:input_type -> vxpu.FreeFunctionsRequest
+	31, // 31: vxpu.TensorWorker.LoadModelWeights:input_type -> vxpu.LoadModelWeightsRequest
+	33, // 32: vxpu.TensorWorker.GetSessionStats:input_type -> vxpu.GetSessionStatsRequest
+	2,  // 33: vxpu.TensorWorker.CreateSession:output_type -> vxpu.CreateSessionResponse
+	4,  // 34: vxpu.TensorWorker.CloseSession:output_type -> vxpu.CloseSessionResponse
+	6,  // 35: vxpu.TensorWorker.PutTensor:output_type -> vxpu.PutTensorResponse
+	8,  // 36: vxpu.TensorWorker.GetTensor:output_type -> vxpu.GetTensorResponse
+	15, // 37: vxpu.TensorWorker.RunOp:output_type -> vxpu.RunOpResponse
+	17, // 38: vxpu.TensorWorker.FreeTensors:output_type -> vxpu.FreeTensorsResponse
+	19, // 39: vxpu.TensorWorker.Sync:output_type -> vxpu.SyncResponse
+	22, // 40: vxpu.TensorWorker.DefineFunction:output_type -> vxpu.DefineFunctionResponse
+	26, // 41: vxpu.TensorWorker.LoadCompiledFunction:output_type -> vxpu.LoadCompiledFunctionResponse
+	24, // 42: vxpu.TensorWorker.CallFunction:output_type -> vxpu.CallFunctionResponse
+	28, // 43: vxpu.TensorWorker.FreeFunctions:output_type -> vxpu.FreeFunctionsResponse
+	32, // 44: vxpu.TensorWorker.LoadModelWeights:output_type -> vxpu.LoadModelWeightsResponse
+	36, // 45: vxpu.TensorWorker.GetSessionStats:output_type -> vxpu.GetSessionStatsResponse
+	33, // [33:46] is the sub-list for method output_type
+	20, // [20:33] is the sub-list for method input_type
 	20, // [20:20] is the sub-list for extension type_name
 	20, // [20:20] is the sub-list for extension extendee
 	0,  // [0:20] is the sub-list for field type_name
@@ -2805,7 +2983,7 @@ func file_proto_worker_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_worker_proto_rawDesc), len(file_proto_worker_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   35,
+			NumMessages:   37,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

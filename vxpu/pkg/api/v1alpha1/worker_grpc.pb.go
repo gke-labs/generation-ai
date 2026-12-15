@@ -33,18 +33,19 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	TensorWorker_CreateSession_FullMethodName    = "/vxpu.TensorWorker/CreateSession"
-	TensorWorker_CloseSession_FullMethodName     = "/vxpu.TensorWorker/CloseSession"
-	TensorWorker_PutTensor_FullMethodName        = "/vxpu.TensorWorker/PutTensor"
-	TensorWorker_GetTensor_FullMethodName        = "/vxpu.TensorWorker/GetTensor"
-	TensorWorker_RunOp_FullMethodName            = "/vxpu.TensorWorker/RunOp"
-	TensorWorker_FreeTensors_FullMethodName      = "/vxpu.TensorWorker/FreeTensors"
-	TensorWorker_Sync_FullMethodName             = "/vxpu.TensorWorker/Sync"
-	TensorWorker_DefineFunction_FullMethodName   = "/vxpu.TensorWorker/DefineFunction"
-	TensorWorker_CallFunction_FullMethodName     = "/vxpu.TensorWorker/CallFunction"
-	TensorWorker_FreeFunctions_FullMethodName    = "/vxpu.TensorWorker/FreeFunctions"
-	TensorWorker_LoadModelWeights_FullMethodName = "/vxpu.TensorWorker/LoadModelWeights"
-	TensorWorker_GetSessionStats_FullMethodName  = "/vxpu.TensorWorker/GetSessionStats"
+	TensorWorker_CreateSession_FullMethodName        = "/vxpu.TensorWorker/CreateSession"
+	TensorWorker_CloseSession_FullMethodName         = "/vxpu.TensorWorker/CloseSession"
+	TensorWorker_PutTensor_FullMethodName            = "/vxpu.TensorWorker/PutTensor"
+	TensorWorker_GetTensor_FullMethodName            = "/vxpu.TensorWorker/GetTensor"
+	TensorWorker_RunOp_FullMethodName                = "/vxpu.TensorWorker/RunOp"
+	TensorWorker_FreeTensors_FullMethodName          = "/vxpu.TensorWorker/FreeTensors"
+	TensorWorker_Sync_FullMethodName                 = "/vxpu.TensorWorker/Sync"
+	TensorWorker_DefineFunction_FullMethodName       = "/vxpu.TensorWorker/DefineFunction"
+	TensorWorker_LoadCompiledFunction_FullMethodName = "/vxpu.TensorWorker/LoadCompiledFunction"
+	TensorWorker_CallFunction_FullMethodName         = "/vxpu.TensorWorker/CallFunction"
+	TensorWorker_FreeFunctions_FullMethodName        = "/vxpu.TensorWorker/FreeFunctions"
+	TensorWorker_LoadModelWeights_FullMethodName     = "/vxpu.TensorWorker/LoadModelWeights"
+	TensorWorker_GetSessionStats_FullMethodName      = "/vxpu.TensorWorker/GetSessionStats"
 )
 
 // TensorWorkerClient is the client API for TensorWorker service.
@@ -83,8 +84,14 @@ type TensorWorkerClient interface {
 	// DefineFunction validates and registers a reusable straight-line op graph
 	// within a session and returns the assigned function handle.
 	DefineFunction(ctx context.Context, in *DefineFunctionRequest, opts ...grpc.CallOption) (*DefineFunctionResponse, error)
-	// CallFunction executes a defined function over session tensor handles in one
-	// RPC and returns handles for the output tensors.
+	// LoadCompiledFunction stages a compiled AOTInductor .pt2 graph package on
+	// the session's worker host through vxpu-agent when requested via
+	// vxpu-router, loads the package from local disk, and registers it as a
+	// callable session function handle.
+	LoadCompiledFunction(ctx context.Context, in *LoadCompiledFunctionRequest, opts ...grpc.CallOption) (*LoadCompiledFunctionResponse, error)
+	// CallFunction executes a defined op-graph function or loaded compiled
+	// package function over session tensor handles in one RPC and returns handles
+	// for the output tensors.
 	CallFunction(ctx context.Context, in *CallFunctionRequest, opts ...grpc.CallOption) (*CallFunctionResponse, error)
 	// FreeFunctions releases one or more function handles from a session.
 	// Unknown handles within an existing session are ignored.
@@ -189,6 +196,16 @@ func (c *tensorWorkerClient) DefineFunction(ctx context.Context, in *DefineFunct
 	return out, nil
 }
 
+func (c *tensorWorkerClient) LoadCompiledFunction(ctx context.Context, in *LoadCompiledFunctionRequest, opts ...grpc.CallOption) (*LoadCompiledFunctionResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(LoadCompiledFunctionResponse)
+	err := c.cc.Invoke(ctx, TensorWorker_LoadCompiledFunction_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *tensorWorkerClient) CallFunction(ctx context.Context, in *CallFunctionRequest, opts ...grpc.CallOption) (*CallFunctionResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(CallFunctionResponse)
@@ -265,8 +282,14 @@ type TensorWorkerServer interface {
 	// DefineFunction validates and registers a reusable straight-line op graph
 	// within a session and returns the assigned function handle.
 	DefineFunction(context.Context, *DefineFunctionRequest) (*DefineFunctionResponse, error)
-	// CallFunction executes a defined function over session tensor handles in one
-	// RPC and returns handles for the output tensors.
+	// LoadCompiledFunction stages a compiled AOTInductor .pt2 graph package on
+	// the session's worker host through vxpu-agent when requested via
+	// vxpu-router, loads the package from local disk, and registers it as a
+	// callable session function handle.
+	LoadCompiledFunction(context.Context, *LoadCompiledFunctionRequest) (*LoadCompiledFunctionResponse, error)
+	// CallFunction executes a defined op-graph function or loaded compiled
+	// package function over session tensor handles in one RPC and returns handles
+	// for the output tensors.
 	CallFunction(context.Context, *CallFunctionRequest) (*CallFunctionResponse, error)
 	// FreeFunctions releases one or more function handles from a session.
 	// Unknown handles within an existing session are ignored.
@@ -314,6 +337,9 @@ func (UnimplementedTensorWorkerServer) Sync(context.Context, *SyncRequest) (*Syn
 }
 func (UnimplementedTensorWorkerServer) DefineFunction(context.Context, *DefineFunctionRequest) (*DefineFunctionResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method DefineFunction not implemented")
+}
+func (UnimplementedTensorWorkerServer) LoadCompiledFunction(context.Context, *LoadCompiledFunctionRequest) (*LoadCompiledFunctionResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method LoadCompiledFunction not implemented")
 }
 func (UnimplementedTensorWorkerServer) CallFunction(context.Context, *CallFunctionRequest) (*CallFunctionResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method CallFunction not implemented")
@@ -492,6 +518,24 @@ func _TensorWorker_DefineFunction_Handler(srv interface{}, ctx context.Context, 
 	return interceptor(ctx, in, info, handler)
 }
 
+func _TensorWorker_LoadCompiledFunction_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(LoadCompiledFunctionRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(TensorWorkerServer).LoadCompiledFunction(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: TensorWorker_LoadCompiledFunction_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(TensorWorkerServer).LoadCompiledFunction(ctx, req.(*LoadCompiledFunctionRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _TensorWorker_CallFunction_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(CallFunctionRequest)
 	if err := dec(in); err != nil {
@@ -602,6 +646,10 @@ var TensorWorker_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "DefineFunction",
 			Handler:    _TensorWorker_DefineFunction_Handler,
+		},
+		{
+			MethodName: "LoadCompiledFunction",
+			Handler:    _TensorWorker_LoadCompiledFunction_Handler,
 		},
 		{
 			MethodName: "CallFunction",

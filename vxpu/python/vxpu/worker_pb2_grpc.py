@@ -91,6 +91,11 @@ class TensorWorkerStub:
                 request_serializer=worker__pb2.DefineFunctionRequest.SerializeToString,
                 response_deserializer=worker__pb2.DefineFunctionResponse.FromString,
                 _registered_method=True)
+        self.LoadCompiledFunction = channel.unary_unary(
+                '/vxpu.TensorWorker/LoadCompiledFunction',
+                request_serializer=worker__pb2.LoadCompiledFunctionRequest.SerializeToString,
+                response_deserializer=worker__pb2.LoadCompiledFunctionResponse.FromString,
+                _registered_method=True)
         self.CallFunction = channel.unary_unary(
                 '/vxpu.TensorWorker/CallFunction',
                 request_serializer=worker__pb2.CallFunctionRequest.SerializeToString,
@@ -187,9 +192,20 @@ class TensorWorkerServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def LoadCompiledFunction(self, request, context):
+        """LoadCompiledFunction stages a compiled AOTInductor .pt2 graph package on
+        the session's worker host through vxpu-agent when requested via
+        vxpu-router, loads the package from local disk, and registers it as a
+        callable session function handle.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
     def CallFunction(self, request, context):
-        """CallFunction executes a defined function over session tensor handles in one
-        RPC and returns handles for the output tensors.
+        """CallFunction executes a defined op-graph function or loaded compiled
+        package function over session tensor handles in one RPC and returns handles
+        for the output tensors.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -265,6 +281,11 @@ def add_TensorWorkerServicer_to_server(servicer, server):
                     servicer.DefineFunction,
                     request_deserializer=worker__pb2.DefineFunctionRequest.FromString,
                     response_serializer=worker__pb2.DefineFunctionResponse.SerializeToString,
+            ),
+            'LoadCompiledFunction': grpc.unary_unary_rpc_method_handler(
+                    servicer.LoadCompiledFunction,
+                    request_deserializer=worker__pb2.LoadCompiledFunctionRequest.FromString,
+                    response_serializer=worker__pb2.LoadCompiledFunctionResponse.SerializeToString,
             ),
             'CallFunction': grpc.unary_unary_rpc_method_handler(
                     servicer.CallFunction,
@@ -614,6 +635,33 @@ class TensorWorker:
             '/vxpu.TensorWorker/GetSessionStats',
             worker__pb2.GetSessionStatsRequest.SerializeToString,
             worker__pb2.GetSessionStatsResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def LoadCompiledFunction(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/vxpu.TensorWorker/LoadCompiledFunction',
+            worker__pb2.LoadCompiledFunctionRequest.SerializeToString,
+            worker__pb2.LoadCompiledFunctionResponse.FromString,
             options,
             channel_credentials,
             insecure,
