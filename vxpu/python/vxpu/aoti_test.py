@@ -212,6 +212,7 @@ class CgroupCompileThreadsTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory(prefix="vxpu-compile-threads-") as td:
             pt2_path = os.path.join(td, "seg.pt2")
+            fake_ep = mock.Mock(spec=torch.export.ExportedProgram)
             env_without_override = {
                 k: v for k, v in os.environ.items() if k != "TORCHINDUCTOR_COMPILE_THREADS"
             }
@@ -221,11 +222,12 @@ class CgroupCompileThreadsTest(unittest.TestCase):
                 mock.patch.dict(os.environ, env_without_override, clear=True),
                 mock.patch.object(aoti, "_default_inductor_compile_threads", return_value=8),
                 mock.patch.object(aoti, "available_cpus", return_value=3),
+                mock.patch.object(aoti, "_mutated_user_input_indices", return_value=()),
                 mock.patch.object(inductor_mod, "aoti_compile_and_package", side_effect=fake_aoti_compile),
                 patch_cfg(compile_threads=8),
             ):
                 observed.clear()
-                aoti.compile_package(object(), pt2_path)
+                aoti.compile_package(fake_ep, pt2_path)
                 self.assertEqual(observed, [3])
                 self.assertEqual(inductor_config.compile_threads, 8)
 
@@ -234,11 +236,12 @@ class CgroupCompileThreadsTest(unittest.TestCase):
                 mock.patch.dict(os.environ, {**env_without_override, "TORCHINDUCTOR_COMPILE_THREADS": "6"}, clear=True),
                 mock.patch.object(aoti, "_default_inductor_compile_threads", return_value=6),
                 mock.patch.object(aoti, "available_cpus", return_value=2),
+                mock.patch.object(aoti, "_mutated_user_input_indices", return_value=()),
                 mock.patch.object(inductor_mod, "aoti_compile_and_package", side_effect=fake_aoti_compile),
                 patch_cfg(compile_threads=6),
             ):
                 observed.clear()
-                aoti.compile_package(object(), pt2_path)
+                aoti.compile_package(fake_ep, pt2_path)
                 self.assertEqual(observed, [6])
 
             # 3. Explicit programmatic inductor_config.compile_threads override is respected.
@@ -246,11 +249,12 @@ class CgroupCompileThreadsTest(unittest.TestCase):
                 mock.patch.dict(os.environ, env_without_override, clear=True),
                 mock.patch.object(aoti, "_default_inductor_compile_threads", return_value=8),
                 mock.patch.object(aoti, "available_cpus", return_value=2),
+                mock.patch.object(aoti, "_mutated_user_input_indices", return_value=()),
                 mock.patch.object(inductor_mod, "aoti_compile_and_package", side_effect=fake_aoti_compile),
                 patch_cfg(compile_threads=5),
             ):
                 observed.clear()
-                aoti.compile_package(object(), pt2_path)
+                aoti.compile_package(fake_ep, pt2_path)
                 self.assertEqual(observed, [5])
 
             # 4. Explicit max_compile_threads (per-worker budget) further caps default threads.
@@ -258,11 +262,12 @@ class CgroupCompileThreadsTest(unittest.TestCase):
                 mock.patch.dict(os.environ, env_without_override, clear=True),
                 mock.patch.object(aoti, "_default_inductor_compile_threads", return_value=8),
                 mock.patch.object(aoti, "available_cpus", return_value=4),
+                mock.patch.object(aoti, "_mutated_user_input_indices", return_value=()),
                 mock.patch.object(inductor_mod, "aoti_compile_and_package", side_effect=fake_aoti_compile),
                 patch_cfg(compile_threads=8),
             ):
                 observed.clear()
-                aoti.compile_package(object(), pt2_path, max_compile_threads=2)
+                aoti.compile_package(fake_ep, pt2_path, max_compile_threads=2)
                 self.assertEqual(observed, [2])
 
 

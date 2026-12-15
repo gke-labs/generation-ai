@@ -1013,6 +1013,22 @@ consumer finishes without adding intermediates to the session tensor table, and
 stores only the declared output tensors on success. Errors during definition or
 execution fail without mutating the session's tensor or function tables.
 
+`TensorWorker` also loads compiled AOTInductor `.pt2` graph packages into the
+same session function table through `LoadCompiledFunction`. `vxpu-agent` passes
+its staged package directory to the `worker` process. When a client calls
+`LoadCompiledFunction` through `vxpu-router`, the router stages the package on
+the worker host through `vxpu-agent` `StagePackages` and forwards the load
+request to the session's worker. The worker verifies that the package targets
+the session's device before loading its native shared object. Compiled functions
+share the session function handle namespace, `CallFunction`, `FreeFunctions`,
+and `CloseSession` lifecycle with op-graph functions. They accept read-only
+`LoadModelWeights` handles zero-copy in non-mutated positions and compose
+directly with eager `RunOp` tensors. Packages compiled by vXPU record their
+mutated input indices in package metadata so `CallFunction` rejects read-only
+handles in mutated positions. If a package lacks mutation metadata,
+`CallFunction` rejects read-only handles in any input position so no compiled
+call can overwrite read-only weights.
+
 `TensorWorker` records per-function call counts and execution latencies inside
 each session and exposes them alongside live tensor handle and per-tier memory
 occupancy through `GetSessionStats`. On CUDA sessions, `CallFunction` brackets
@@ -1130,8 +1146,10 @@ without requiring a Kubernetes API server. The router forwards `PutTensor`,
 `FreeFunctions`, and `CloseSession` directly over a pooled gRPC connection,
 using mTLS when configured. For `LoadModelWeights`, the router resolves the
 artifact in `modelstore`, stages its blobs through `vxpu-agent` `StageBlobs`,
-and forwards the staged blob descriptors to the session's worker. Each
-forwarded RPC makes one attempt and returns
+and forwards the staged blob descriptors to the session's worker. For
+`LoadCompiledFunction`, the router stages `<package_key>.pt2` through
+`vxpu-agent` `StagePackages` and forwards the load request to the session's
+worker. Each forwarded RPC makes one attempt and returns
 worker errors without request-level retries. When `CloseSession` completes,
 when a worker restarts on a new endpoint, or when `PutTensor`, `FreeTensors`,
 `Sync`, `DefineFunction`, or `FreeFunctions` reports `NotFound`, the router

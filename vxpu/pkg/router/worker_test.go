@@ -265,6 +265,27 @@ func (w *fakeTensorWorker) DefineFunction(_ context.Context, req *pb.DefineFunct
 	return &pb.DefineFunctionResponse{}, nil
 }
 
+func (w *fakeTensorWorker) LoadCompiledFunction(_ context.Context, req *pb.LoadCompiledFunctionRequest) (*pb.LoadCompiledFunctionResponse, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if err := w.recordCallLocked("LoadCompiledFunction"); err != nil {
+		return nil, err
+	}
+	if _, ok := w.sessions[req.GetSessionId()]; !ok {
+		return nil, status.Errorf(codes.NotFound, "session %q not found", req.GetSessionId())
+	}
+	name := req.GetName()
+	if name == "" {
+		name = req.GetPackageKey()
+	}
+	return &pb.LoadCompiledFunctionResponse{
+		Handle:     1,
+		Name:       name,
+		NumInputs:  2,
+		NumOutputs: 1,
+	}, nil
+}
+
 func (w *fakeTensorWorker) CallFunction(_ context.Context, req *pb.CallFunctionRequest) (*pb.CallFunctionResponse, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -363,6 +384,33 @@ func startFakeModelstoreForWeights(
 				}
 				_, _ = w.Write(data)
 				return
+			}
+			http.NotFound(w, r)
+		case strings.Contains(r.URL.Path, "/resolve/"):
+			trimmed := strings.TrimPrefix(r.URL.Path, "/")
+			idx := strings.Index(trimmed, "/resolve/")
+			repo := trimmed[:idx]
+			rest := trimmed[idx+len("/resolve/"):]
+			slash := strings.Index(rest, "/")
+			if slash <= 0 {
+				http.NotFound(w, r)
+				return
+			}
+			tag := rest[:slash]
+			title := rest[slash+1:]
+			m, ok := manifests[repo+":"+tag]
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			for _, layer := range m.Layers {
+				if layer.Annotations["org.opencontainers.image.title"] == title {
+					sha := strings.TrimPrefix(layer.Digest, "sha256:")
+					if data, ok := blobs[sha]; ok {
+						_, _ = w.Write(data)
+						return
+					}
+				}
 			}
 			http.NotFound(w, r)
 		default:
@@ -620,6 +668,14 @@ func TestTensorWorker_EndToEnd_FakeAgentAndWorker(t *testing.T) {
 		}},
 		{"DefineFunction", func() error {
 			_, err := client.DefineFunction(ctx, &pb.DefineFunctionRequest{SessionId: sid})
+			return err
+		}},
+		{"LoadCompiledFunction", func() error {
+			_, err := client.LoadCompiledFunction(ctx, &pb.LoadCompiledFunctionRequest{
+				SessionId:  sid,
+				Model:      "org/tiny",
+				PackageKey: "linear_add_pkg",
+			})
 			return err
 		}},
 		{"CallFunction", func() error {
@@ -1184,6 +1240,42 @@ func TestTensorWorker_LocalAgentRealPythonWorker(t *testing.T) {
 		t.Skipf("python vxpu.worker_server unavailable: %v (%s)", err, strings.TrimSpace(string(out)))
 	}
 
+	// Compile a small AOTInductor .pt2 package once for the test target device
+	// so both plaintext and mTLS runs exercise StagePackages -> LoadCompiledFunction.
+	reqDevice := os.Getenv("VXPU_TEST_DEVICE")
+	pkgPath := filepath.Join(t.TempDir(), "linear_add_pkg.pt2")
+	var pkgBytes []byte
+	var pkgSha string
+	if !strings.HasPrefix(reqDevice, "xla") && !strings.HasPrefix(reqDevice, "tpu") {
+		compileScript := `
+import sys, torch
+from vxpu import aoti
+class LinearAdd(torch.nn.Module):
+    def forward(self, a: torch.Tensor, w: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        return torch.mm(a, w) + b
+dev = sys.argv[2] or ("cuda" if torch.cuda.is_available() else "cpu")
+a = torch.zeros((2, 3), dtype=torch.float32, device=dev)
+w = torch.zeros((3, 2), dtype=torch.float32, device=dev)
+b = torch.zeros((2, 2), dtype=torch.float32, device=dev)
+ep = torch.export.export(LinearAdd(), (a, w, b))
+aoti.compile_package(ep, sys.argv[1])
+`
+		compileCmd := exec.Command(pyBin, "-c", compileScript, pkgPath, reqDevice)
+		if root != "" {
+			compileCmd.Env = append(os.Environ(), "PYTHONPATH="+filepath.Join(root, "vxpu/python"))
+		}
+		if out, err := compileCmd.CombinedOutput(); err != nil {
+			t.Fatalf("compiling test .pt2 package: %v\n%s", err, string(out))
+		}
+		var err error
+		pkgBytes, err = os.ReadFile(pkgPath)
+		if err != nil {
+			t.Fatalf("reading compiled test package: %v", err)
+		}
+		sum := sha256.Sum256(pkgBytes)
+		pkgSha = hex.EncodeToString(sum[:])
+	}
+
 	runCase := func(t *testing.T, useMTLS bool) {
 		ctx := t.Context()
 
@@ -1229,24 +1321,37 @@ func TestTensorWorker_LocalAgentRealPythonWorker(t *testing.T) {
 			"model.w": {shape: []int64{3, 2}, vals: []float32{1, -2, 0.5, 1.5, -1, 0.25}},
 			"model.b": {shape: []int64{2, 2}, vals: []float32{0.5, -0.5, 1, 2}},
 		})
-		storeSrv := startFakeModelstoreForWeights(
-			t,
-			map[string]weightstore.Manifest{
-				"org/tiny:main": {
-					SchemaVersion: 2,
-					Layers: []weightstore.Layer{
-						{
-							Digest: "sha256:" + weightSha,
-							Size:   int64(len(weightBytes)),
-							Annotations: map[string]string{
-								"org.opencontainers.image.title": "model.safetensors",
-							},
+		manifests := map[string]weightstore.Manifest{
+			"org/tiny:main": {
+				SchemaVersion: 2,
+				Layers: []weightstore.Layer{
+					{
+						Digest: "sha256:" + weightSha,
+						Size:   int64(len(weightBytes)),
+						Annotations: map[string]string{
+							"org.opencontainers.image.title": "model.safetensors",
 						},
 					},
 				},
 			},
-			map[string][]byte{weightSha: weightBytes},
-		)
+		}
+		blobs := map[string][]byte{weightSha: weightBytes}
+		if pkgSha != "" {
+			manifests[weightstore.PackageRepository("org/tiny")+":linear_add_pkg"] = weightstore.Manifest{
+				SchemaVersion: 2,
+				Layers: []weightstore.Layer{
+					{
+						Digest: "sha256:" + pkgSha,
+						Size:   int64(len(pkgBytes)),
+						Annotations: map[string]string{
+							"org.opencontainers.image.title": "linear_add_pkg.pt2",
+						},
+					},
+				},
+			}
+			blobs[pkgSha] = pkgBytes
+		}
+		storeSrv := startFakeModelstoreForWeights(t, manifests, blobs)
 		ws := weightstore.New(storeSrv.URL)
 
 		agentSrv := agent.NewServer("", t.TempDir(), ws)
@@ -1474,9 +1579,81 @@ func TestTensorWorker_LocalAgentRealPythonWorker(t *testing.T) {
 			}
 		}
 
+		wantFreedTensors := uint64(9)
+		wantFreedFunctions := uint64(0)
+		if pkgSha != "" {
+			// Load the compiled .pt2 package via agent StagePackages + VXPU_AOTI_CACHE_DIR
+			// and invoke it directly on the staged read-only weight handles.
+			compFn, err := client.LoadCompiledFunction(ctx, &pb.LoadCompiledFunctionRequest{
+				SessionId:  sid,
+				Name:       "compiled_linear_add",
+				Model:      "org/tiny",
+				PackageKey: "linear_add_pkg",
+			})
+			if err != nil {
+				t.Fatalf("LoadCompiledFunction: %v", err)
+			}
+			if compFn.GetName() != "compiled_linear_add" || compFn.GetNumInputs() != 3 || compFn.GetNumOutputs() != 1 {
+				t.Fatalf("LoadCompiledFunction = %+v, want name=compiled_linear_add inputs=3 outputs=1", compFn)
+			}
+			compCall, err := client.CallFunction(ctx, &pb.CallFunctionRequest{
+				SessionId: sid,
+				Handle:    compFn.GetHandle(),
+				InputHandles: []uint64{
+					putA.GetTensor().GetHandle(),
+					wMeta.GetHandle(),
+					bMeta.GetHandle(),
+				},
+			})
+			if err != nil || len(compCall.GetOutputs()) != 1 {
+				t.Fatalf("CallFunction(compiled) = (%+v, %v), want 1 output", compCall, err)
+			}
+			gotComp, err := client.GetTensor(ctx, &pb.GetTensorRequest{
+				SessionId: sid,
+				Handle:    compCall.GetOutputs()[0].GetHandle(),
+			})
+			if err != nil {
+				t.Fatalf("GetTensor(compiled): %v", err)
+			}
+			compVals := decodeFloat32Slice(gotComp.GetData())
+			for i, w := range want {
+				if math.Abs(float64(compVals[i]-w)) > 1e-5 {
+					t.Fatalf("compVals[%d] = %v, want %v", i, compVals[i], w)
+				}
+			}
+			// Compose the compiled output handle back into an eager RunOp call.
+			compPlusB, err := client.RunOp(ctx, &pb.RunOpRequest{
+				SessionId: sid,
+				Op:        "aten.add.Tensor",
+				Args: []*pb.OpArg{
+					{Kind: &pb.OpArg_TensorHandle{TensorHandle: compCall.GetOutputs()[0].GetHandle()}},
+					{Kind: &pb.OpArg_TensorHandle{TensorHandle: bMeta.GetHandle()}},
+				},
+			})
+			if err != nil {
+				t.Fatalf("RunOp(add after compiled): %v", err)
+			}
+			gotPost, err := client.GetTensor(ctx, &pb.GetTensorRequest{
+				SessionId: sid,
+				Handle:    compPlusB.GetResult().GetTensor().GetHandle(),
+			})
+			if err != nil {
+				t.Fatalf("GetTensor(post compiled RunOp): %v", err)
+			}
+			postVals := decodeFloat32Slice(gotPost.GetData())
+			wantPost := []float32{0.0, 0.75, 2.5, 5.0}
+			for i, w := range wantPost {
+				if math.Abs(float64(postVals[i]-w)) > 1e-5 {
+					t.Fatalf("postVals[%d] = %v, want %v", i, postVals[i], w)
+				}
+			}
+			wantFreedTensors += 2
+			wantFreedFunctions = 1
+		}
+
 		closeResp, err := client.CloseSession(ctx, &pb.CloseSessionRequest{SessionId: sid})
-		if err != nil || closeResp.GetFreedTensors() != 9 || closeResp.GetFreedFunctions() != 0 {
-			t.Fatalf("CloseSession = (%+v, %v), want (freed_tensors=9, freed_functions=0, nil)", closeResp, err)
+		if err != nil || closeResp.GetFreedTensors() != wantFreedTensors || closeResp.GetFreedFunctions() != wantFreedFunctions {
+			t.Fatalf("CloseSession = (%+v, %v), want (freed_tensors=%d, freed_functions=%d, nil)", closeResp, err, wantFreedTensors, wantFreedFunctions)
 		}
 
 		if _, err := client.GetTensor(ctx, &pb.GetTensorRequest{SessionId: sid, Handle: addResp.GetResult().GetTensor().GetHandle()}); status.Code(err) != codes.NotFound {
