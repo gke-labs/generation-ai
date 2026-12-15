@@ -866,7 +866,7 @@ class TestWorkerServicerGRPC(unittest.TestCase):
         h_ones = self._put_tensor(sid, torch.ones((2, 4), dtype=torch.float32)).handle
         h_mut = self._put_tensor(sid, torch.zeros((2, 4), dtype=torch.float32)).handle
         self.assertGreaterEqual(self.servicer.spill_session(sid, to_disk=True), 1)
-        self.assertEqual(self.servicer.memory.handle_tier(sid, h_w), worker_memory.Tier.DISK)
+        self.assertEqual(self.servicer.memory.handle_tier(sid, h_w), worker_memory.Tier.BLOB)
 
         def th(handle: int) -> worker_pb2.OpArg:
             return worker_pb2.OpArg(tensor_handle=handle)

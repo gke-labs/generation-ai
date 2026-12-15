@@ -14,16 +14,17 @@
 
 # pyright: strict
 
-"""Tiered device, host RAM, and local scratch disk memory manager for TensorWorker."""
+"""Tiered device, host RAM, local scratch disk, and shared blob memory manager for TensorWorker."""
 
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Generator, Sequence
+from collections.abc import Generator, Iterator, Sequence
 import contextlib
 import ctypes
 from dataclasses import dataclass
 import enum
+import io
 import math
 from pathlib import Path
 import shutil
@@ -34,6 +35,7 @@ import torch
 
 HandleKey = tuple[str, int]
 StorageKey = tuple[torch.device, int]
+SharedWeightKey = tuple[torch.device, str, int, tuple[int, ...], torch.dtype]
 
 
 class Tier(enum.Enum):
@@ -42,6 +44,20 @@ class Tier(enum.Enum):
     DEVICE = "device"
     HOST = "host"
     DISK = "disk"
+    BLOB = "blob"
+
+
+@dataclass(frozen=True)
+class WeightSource:
+    """Immutable content-addressed source for a staged safetensors weight tensor."""
+
+    blob_sha256: str
+    blob_path: str
+    tensor_name: str
+    data_offset: int
+    nbytes: int
+    shape: tuple[int, ...]
+    dtype: torch.dtype
 
 
 @dataclass(frozen=True)
@@ -76,6 +92,10 @@ class MemoryStats:
     evictions_to_disk: int
     faults_from_host: int
     faults_from_disk: int
+    blob_handles: int = 0
+    clean_evictions: int = 0
+    faults_from_blob: int = 0
+    shared_device_weights: int = 0
 
 
 @dataclass(frozen=True)
@@ -84,6 +104,19 @@ class ResidentTensor:
 
     tensor: torch.Tensor
     read_only: bool = False
+
+
+@dataclass
+class _SharedWeight:
+    key: SharedWeightKey
+    source: WeightSource
+    device: torch.device
+    nbytes: int
+    tensor: torch.Tensor | None
+    storage_key: StorageKey | None
+    handles: set[HandleKey]
+    pin_count: int = 0
+    last_used: int = 0
 
 
 @dataclass
@@ -99,6 +132,19 @@ class _HandleEntry:
     spill_path: Path | None = None
     pin_count: int = 0
     read_only: bool = False
+    shared: _SharedWeight | None = None
+    spilled: bool = False
+    last_used: int = 0
+
+
+def _shared_weight_key(device: torch.device, source: WeightSource) -> SharedWeightKey:
+    return (device, source.blob_sha256, source.data_offset, source.shape, source.dtype)
+
+
+def _entry_tier(entry: _HandleEntry) -> Tier:
+    if entry.shared is not None:
+        return Tier.DEVICE if entry.shared.tensor is not None else Tier.BLOB
+    return entry.tier
 
 
 def _is_swappable_device(device: torch.device) -> bool:
@@ -119,6 +165,30 @@ def _unlink_quietly(path: Path | None) -> None:
             path.unlink(missing_ok=True)
         except OSError:
             pass
+
+
+def _read_exact_into(f: io.BufferedReader, buf: bytearray) -> None:
+    mv = memoryview(buf)
+    pos = 0
+    total = len(buf)
+    while pos < total:
+        n = f.readinto(mv[pos:])
+        if not n:
+            raise RuntimeError(
+                f"unexpected EOF while reading weight bytes ({pos}/{total})"
+            )
+        pos += n
+
+
+def _load_weight_tensor(source: WeightSource, device: torch.device) -> torch.Tensor:
+    if source.nbytes == 0:
+        return torch.empty(source.shape, dtype=source.dtype, device=device)
+    buf = bytearray(source.nbytes)
+    with open(source.blob_path, "rb") as f:
+        f.seek(source.data_offset)
+        _read_exact_into(f, buf)
+    cpu_tensor = torch.frombuffer(buf, dtype=source.dtype).reshape(source.shape)
+    return cpu_tensor if device.type == "cpu" else cpu_tensor.to(device=device)
 
 
 def _write_tensor_file(tensor: torch.Tensor, path: Path) -> None:
@@ -154,16 +224,20 @@ def _flush_cuda_cache(evicted_cuda: bool) -> None:
 
 
 class TensorMemoryManager:
-    """Tracks tensor residency across device, host RAM, and local scratch disk."""
+    """Tracks tensor residency across device, host RAM, local scratch disk, and staged blobs."""
 
     def __init__(self, config: SwapConfig | None = None) -> None:
         self._config: SwapConfig = config if config is not None else SwapConfig()
         self._lock = threading.Lock()
         self._entries: OrderedDict[HandleKey, _HandleEntry] = OrderedDict()
+        self._shared_weights: OrderedDict[SharedWeightKey, _SharedWeight] = OrderedDict()
         self._device_bytes = self._host_bytes = self._disk_bytes = 0
-        self._evictions_to_host = self._evictions_to_disk = 0
-        self._faults_from_host = self._faults_from_disk = 0
-        # Maps each live swappable device storage to (handle_refcount, tracked_nbytes).
+        self._evictions_to_host = self._evictions_to_disk = self._clean_evictions = 0
+        self._faults_from_host = self._faults_from_disk = self._faults_from_blob = 0
+        self._use_seq = 0
+        # Maps each live swappable device storage to (refcount, tracked_nbytes).
+        # Each resident _SharedWeight holds one ref regardless of how many session
+        # handles point to it, so refcount > 1 detects external views aliasing it.
         self._device_storage_refs: dict[StorageKey, tuple[int, int]] = {}
         self._spill_root: Path | None = (
             Path(self._config.spill_dir) if self._config.spill_dir else None
@@ -177,24 +251,41 @@ class TensorMemoryManager:
 
     def stats(self) -> MemoryStats:
         with self._lock:
-            tiers = [entry.tier for entry in self._entries.values()]
+            device_handles = host_handles = disk_handles = blob_handles = 0
+            for entry in self._entries.values():
+                tier = _entry_tier(entry)
+                if tier == Tier.DEVICE:
+                    device_handles += 1
+                elif tier == Tier.HOST:
+                    host_handles += 1
+                elif tier == Tier.DISK:
+                    disk_handles += 1
+                else:
+                    blob_handles += 1
+            shared_device_weights = sum(
+                1 for shared in self._shared_weights.values() if shared.tensor is not None
+            )
             return MemoryStats(
                 device_bytes=self._device_bytes,
                 host_bytes=self._host_bytes,
                 disk_bytes=self._disk_bytes,
-                device_handles=tiers.count(Tier.DEVICE),
-                host_handles=tiers.count(Tier.HOST),
-                disk_handles=tiers.count(Tier.DISK),
+                device_handles=device_handles,
+                host_handles=host_handles,
+                disk_handles=disk_handles,
                 evictions_to_host=self._evictions_to_host,
                 evictions_to_disk=self._evictions_to_disk,
                 faults_from_host=self._faults_from_host,
                 faults_from_disk=self._faults_from_disk,
+                blob_handles=blob_handles,
+                clean_evictions=self._clean_evictions,
+                faults_from_blob=self._faults_from_blob,
+                shared_device_weights=shared_device_weights,
             )
 
     def handle_tier(self, session_id: str, handle: int) -> Tier | None:
         with self._lock:
             entry = self._entries.get((session_id, int(handle)))
-            return entry.tier if entry is not None else None
+            return _entry_tier(entry) if entry is not None else None
 
     def session_handles(self, session_id: str) -> list[int]:
         with self._lock:
@@ -223,7 +314,7 @@ class TensorMemoryManager:
             nbytes = tensor.numel() * tensor.element_size()
             skey = _storage_key(tensor)
             key: HandleKey = (session_id, handle)
-            self._entries[key] = _HandleEntry(
+            entry = _HandleEntry(
                 key=key,
                 device=tensor.device,
                 shape=tuple(tensor.shape),
@@ -234,11 +325,70 @@ class TensorMemoryManager:
                 storage_key=skey,
                 read_only=read_only,
             )
-            self._entries.move_to_end(key)
+            self._entries[key] = entry
+            self._touch_entry_locked(entry)
             self._acquire_device_bytes_locked(skey, nbytes)
             if enforce_budget:
                 evicted_cuda = self._evict_device_for_locked(0)
         _flush_cuda_cache(evicted_cuda)
+
+    def store_shared_weight(
+        self,
+        session_id: str,
+        handle: int,
+        source: WeightSource,
+        device: torch.device,
+        *,
+        enforce_budget: bool = True,
+    ) -> tuple[int, ...]:
+        """Registers a read-only handle backed by a shared content-addressed weight blob."""
+        evicted_cuda = False
+        wkey = _shared_weight_key(device, source)
+        key: HandleKey = (session_id, handle)
+        try:
+            with self._lock:
+                shared = self._shared_weights.get(wkey)
+                if shared is not None and shared.tensor is not None:
+                    stride = tuple(shared.tensor.stride())
+                    shared.handles.add(key)
+                else:
+                    evicted_cuda = self._evict_device_for_locked(source.nbytes)
+                    dev_tensor = _load_weight_tensor(source, device)
+                    stride = tuple(dev_tensor.stride())
+                    skey = _storage_key(dev_tensor)
+                    if shared is None:
+                        shared = _SharedWeight(
+                            key=wkey,
+                            source=source,
+                            device=device,
+                            nbytes=source.nbytes,
+                            tensor=dev_tensor,
+                            storage_key=skey,
+                            handles={key},
+                        )
+                        self._shared_weights[wkey] = shared
+                    else:
+                        shared.tensor = dev_tensor
+                        shared.storage_key = skey
+                        shared.handles.add(key)
+                    self._acquire_device_bytes_locked(skey, source.nbytes)
+                self._entries[key] = _HandleEntry(
+                    key=key,
+                    device=device,
+                    shape=source.shape,
+                    dtype=source.dtype,
+                    nbytes=source.nbytes,
+                    tier=Tier.DEVICE,
+                    tensor=None,
+                    read_only=True,
+                    shared=shared,
+                )
+                self._touch_shared_locked(shared)
+                if enforce_budget:
+                    evicted_cuda = self._evict_device_for_locked(0) or evicted_cuda
+        finally:
+            _flush_cuda_cache(evicted_cuda)
+        return stride
 
     @contextlib.contextmanager
     def pin_and_fault(
@@ -258,16 +408,24 @@ class TensorMemoryManager:
                 with self._lock:
                     entries = [self._require_entry_locked(key) for key in pinned_keys]
                     for entry in entries:
-                        entry.pin_count += 1
+                        self._pin_entry_locked(entry)
                     try:
                         for entry in entries:
-                            if entry.tier == Tier.DEVICE:
-                                self._entries.move_to_end(entry.key)
+                            if entry.shared is not None:
+                                if entry.shared.tensor is not None:
+                                    self._touch_shared_locked(entry.shared)
+                                else:
+                                    evicted_cuda = (
+                                        self._fault_shared_weight_locked(entry.shared)
+                                        or evicted_cuda
+                                    )
+                            elif entry.tier == Tier.DEVICE:
+                                self._touch_entry_locked(entry)
                             else:
                                 evicted_cuda = self._fault_to_device_locked(entry) or evicted_cuda
                     except BaseException:
                         for entry in entries:
-                            entry.pin_count = max(0, entry.pin_count - 1)
+                            self._unpin_entry_locked(entry)
                         raise
             finally:
                 _flush_cuda_cache(evicted_cuda)
@@ -280,7 +438,7 @@ class TensorMemoryManager:
                     for key in pinned_keys:
                         entry = self._entries.get(key)
                         if entry is not None:
-                            entry.pin_count = max(0, entry.pin_count - 1)
+                            self._unpin_entry_locked(entry)
                             self._refresh_device_entry_locked(entry)
                     if enforce_on_exit:
                         evicted_cuda = self._evict_device_for_locked(0)
@@ -294,12 +452,22 @@ class TensorMemoryManager:
         try:
             with self._lock:
                 entry = self._require_entry_locked(key)
-                if entry.tier != Tier.DEVICE:
-                    evicted_cuda = self._fault_to_device_locked(entry)
+                entry.spilled = False
+                if entry.shared is not None:
+                    shared = entry.shared
+                    if shared.tensor is None:
+                        evicted_cuda = self._fault_shared_weight_locked(shared)
+                    else:
+                        self._touch_shared_locked(shared)
+                    assert shared.tensor is not None
+                    resident = ResidentTensor(tensor=shared.tensor, read_only=entry.read_only)
                 else:
-                    self._entries.move_to_end(key)
-                assert entry.tensor is not None
-                resident = ResidentTensor(tensor=entry.tensor, read_only=entry.read_only)
+                    if entry.tier != Tier.DEVICE:
+                        evicted_cuda = self._fault_to_device_locked(entry)
+                    else:
+                        self._touch_entry_locked(entry)
+                    assert entry.tensor is not None
+                    resident = ResidentTensor(tensor=entry.tensor, read_only=entry.read_only)
         finally:
             _flush_cuda_cache(evicted_cuda)
         return resident
@@ -316,7 +484,7 @@ class TensorMemoryManager:
         _flush_cuda_cache(evicted_cuda)
 
     def spill_session(self, session_id: str, *, to_disk: bool = False) -> int:
-        """Evicts all unpinned cold handles in session_id from device to host or disk."""
+        """Evicts all unpinned cold handles in session_id from device to host, disk, or blob."""
         evicted_cuda = False
         spilled = 0
         try:
@@ -324,6 +492,21 @@ class TensorMemoryManager:
                 session_entries = [e for k, e in self._entries.items() if k[0] == session_id]
                 for entry in session_entries:
                     if entry.pin_count > 0:
+                        continue
+                    if entry.shared is not None:
+                        shared = entry.shared
+                        entry.spilled = True
+                        if (
+                            shared.tensor is not None
+                            and shared.pin_count == 0
+                            and _is_swappable_device(shared.device)
+                            and not self._has_external_alias_locked(shared)
+                            and all(self._entries[k].spilled for k in shared.handles)
+                        ):
+                            dev_type = shared.device.type
+                            self._evict_shared_weight_locked(shared)
+                            evicted_cuda = evicted_cuda or dev_type == "cuda"
+                            spilled += 1
                         continue
                     if entry.tier == Tier.DEVICE:
                         if not _is_swappable_device(entry.device) or self._is_aliased_locked(entry):
@@ -359,6 +542,30 @@ class TensorMemoryManager:
                 shutil.rmtree(self._spill_root, ignore_errors=True)
                 self._spill_root = None
                 self._owns_spill_dir = False
+
+    def _next_use_locked(self) -> int:
+        self._use_seq += 1
+        return self._use_seq
+
+    def _touch_entry_locked(self, entry: _HandleEntry) -> None:
+        entry.last_used = self._next_use_locked()
+        self._entries.move_to_end(entry.key)
+
+    def _touch_shared_locked(self, shared: _SharedWeight) -> None:
+        shared.last_used = self._next_use_locked()
+        self._shared_weights.move_to_end(shared.key)
+
+    def _pin_entry_locked(self, entry: _HandleEntry) -> None:
+        entry.pin_count += 1
+        entry.spilled = False
+        if entry.shared is not None:
+            entry.shared.pin_count += 1
+
+    def _unpin_entry_locked(self, entry: _HandleEntry) -> None:
+        if entry.pin_count > 0:
+            entry.pin_count -= 1
+            if entry.shared is not None:
+                entry.shared.pin_count = max(0, entry.shared.pin_count - 1)
 
     def _require_entry_locked(self, key: HandleKey) -> _HandleEntry:
         entry = self._entries.get(key)
@@ -396,8 +603,14 @@ class TensorMemoryManager:
         cur = self._device_storage_refs.get(entry.storage_key)
         return cur is not None and cur[0] > 1
 
+    def _has_external_alias_locked(self, shared: _SharedWeight) -> bool:
+        if shared.storage_key is None:
+            return False
+        cur = self._device_storage_refs.get(shared.storage_key)
+        return cur is not None and cur[0] > 1
+
     def _refresh_device_entry_locked(self, entry: _HandleEntry) -> None:
-        if entry.tier != Tier.DEVICE or entry.tensor is None:
+        if entry.shared is not None or entry.tier != Tier.DEVICE or entry.tensor is None:
             return
         tensor = entry.tensor
         new_nbytes = tensor.numel() * tensor.element_size()
@@ -423,6 +636,18 @@ class TensorMemoryManager:
         entry = self._entries.pop(key, None)
         if entry is None:
             return False
+        if entry.shared is not None:
+            shared = entry.shared
+            if entry.pin_count > 0:
+                shared.pin_count = max(0, shared.pin_count - entry.pin_count)
+            shared.handles.discard(key)
+            if not shared.handles:
+                self._shared_weights.pop(shared.key, None)
+                if shared.tensor is not None:
+                    self._release_device_bytes_locked(shared.storage_key, shared.nbytes)
+                    shared.tensor = None
+                    shared.storage_key = None
+            return True
         if entry.tier == Tier.DEVICE:
             self._release_device_bytes_locked(entry.storage_key, entry.nbytes)
         elif entry.tier == Tier.HOST:
@@ -442,25 +667,60 @@ class TensorMemoryManager:
             self._spill_root.mkdir(parents=True, exist_ok=True)
         return self._spill_root
 
+    def _next_evictable_entry_locked(
+        self, it: Iterator[_HandleEntry]
+    ) -> _HandleEntry | None:
+        for entry in it:
+            if (
+                entry.shared is None
+                and entry.tier == Tier.DEVICE
+                and entry.pin_count == 0
+                and entry.nbytes > 0
+                and _is_swappable_device(entry.device)
+                and not self._is_aliased_locked(entry)
+            ):
+                return entry
+        return None
+
+    def _next_evictable_shared_locked(
+        self, it: Iterator[_SharedWeight]
+    ) -> _SharedWeight | None:
+        for shared in it:
+            if (
+                shared.tensor is not None
+                and shared.pin_count == 0
+                and shared.nbytes > 0
+                and _is_swappable_device(shared.device)
+                and not self._has_external_alias_locked(shared)
+            ):
+                return shared
+        return None
+
     def _evict_device_for_locked(self, needed_bytes: int) -> bool:
         budget = self._config.device_budget_bytes
         if budget is None or self._device_bytes + needed_bytes <= budget:
             return False
         evicted_cuda = False
-        for entry in list(self._entries.values()):
-            if self._device_bytes + needed_bytes <= budget:
+        entry_it = iter(list(self._entries.values()))
+        shared_it = iter(list(self._shared_weights.values()))
+        next_entry = self._next_evictable_entry_locked(entry_it)
+        next_shared = self._next_evictable_shared_locked(shared_it)
+        while self._device_bytes + needed_bytes > budget:
+            if next_shared is None and next_entry is None:
                 break
-            if (
-                entry.tier != Tier.DEVICE
-                or entry.pin_count > 0
-                or entry.nbytes == 0
-                or not _is_swappable_device(entry.device)
-                or self._is_aliased_locked(entry)
+            if next_shared is not None and (
+                next_entry is None or next_shared.last_used <= next_entry.last_used
             ):
-                continue
-            dev_type = entry.device.type
-            self._evict_from_device_locked(entry)
-            evicted_cuda = evicted_cuda or dev_type == "cuda"
+                dev_type = next_shared.device.type
+                self._evict_shared_weight_locked(next_shared)
+                evicted_cuda = evicted_cuda or dev_type == "cuda"
+                next_shared = self._next_evictable_shared_locked(shared_it)
+            else:
+                assert next_entry is not None
+                dev_type = next_entry.device.type
+                self._evict_from_device_locked(next_entry)
+                evicted_cuda = evicted_cuda or dev_type == "cuda"
+                next_entry = self._next_evictable_entry_locked(entry_it)
         return evicted_cuda
 
     def _evict_host_for_locked(self, needed_bytes: int) -> None:
@@ -470,9 +730,27 @@ class TensorMemoryManager:
         for entry in list(self._entries.values()):
             if self._host_bytes + needed_bytes <= budget:
                 break
-            if entry.tier != Tier.HOST or entry.pin_count > 0 or entry.nbytes == 0:
+            if entry.shared is not None or entry.tier != Tier.HOST or entry.pin_count > 0 or entry.nbytes == 0:
                 continue
             self._evict_to_disk_locked(entry)
+
+    def _evict_shared_weight_locked(self, shared: _SharedWeight) -> None:
+        assert shared.tensor is not None
+        self._release_device_bytes_locked(shared.storage_key, shared.nbytes)
+        shared.tensor = None
+        shared.storage_key = None
+        self._clean_evictions += 1
+
+    def _fault_shared_weight_locked(self, shared: _SharedWeight) -> bool:
+        evicted_cuda = self._evict_device_for_locked(shared.nbytes)
+        dev_tensor = _load_weight_tensor(shared.source, shared.device)
+        skey = _storage_key(dev_tensor)
+        shared.tensor = dev_tensor
+        shared.storage_key = skey
+        self._acquire_device_bytes_locked(skey, shared.nbytes)
+        self._touch_shared_locked(shared)
+        self._faults_from_blob += 1
+        return evicted_cuda
 
     def _evict_from_device_locked(self, entry: _HandleEntry, *, to_disk: bool = False) -> None:
         assert entry.tier == Tier.DEVICE and entry.tensor is not None
@@ -528,6 +806,6 @@ class TensorMemoryManager:
         entry.tensor = dev_tensor
         entry.storage_key = skey
         entry.tier = Tier.DEVICE
-        self._entries.move_to_end(entry.key)
+        self._touch_entry_locked(entry)
         self._acquire_device_bytes_locked(skey, entry.nbytes)
         return evicted_cuda
