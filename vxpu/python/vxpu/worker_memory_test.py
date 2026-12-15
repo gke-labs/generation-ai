@@ -62,7 +62,13 @@ def _start_worker(
     )
     port = server.add_insecure_port("127.0.0.1:0")
     server.start()
-    channel = grpc.insecure_channel(f"127.0.0.1:{port}")
+    channel = grpc.insecure_channel(
+        f"127.0.0.1:{port}",
+        options=[
+            ("grpc.max_receive_message_length", worker_server.MAX_MESSAGE_BYTES),
+            ("grpc.max_send_message_length", worker_server.MAX_MESSAGE_BYTES),
+        ],
+    )
     stub = worker_pb2_grpc.TensorWorkerStub(channel)
     return server, servicer, channel, stub
 
@@ -116,6 +122,36 @@ def _get(
     return worker_server.bytes_to_tensor(
         resp.data, list(resp.tensor.shape), resp.tensor.dtype, torch.device("cpu")
     )
+
+
+def _h(handle: int) -> worker_pb2.OpArg:
+    return worker_pb2.OpArg(tensor_handle=handle)
+
+
+def _i(val: int) -> worker_pb2.OpArg:
+    return worker_pb2.OpArg(int_val=val)
+
+
+def _f(val: float) -> worker_pb2.OpArg:
+    return worker_pb2.OpArg(float_val=val)
+
+
+def _b(val: bool) -> worker_pb2.OpArg:
+    return worker_pb2.OpArg(bool_val=val)
+
+
+def _seq(*vals: int) -> worker_pb2.OpArg:
+    return worker_pb2.OpArg(sequence_val=worker_pb2.OpArgList(items=[_i(v) for v in vals]))
+
+
+def _run_op(
+    stub: worker_pb2_grpc.TensorWorkerStub,
+    sid: str,
+    op: str,
+    *args: worker_pb2.OpArg,
+) -> int:
+    resp = stub.RunOp(worker_pb2.RunOpRequest(session_id=sid, op=op, args=list(args)))
+    return int(resp.result.tensor.handle)
 
 
 @unittest.skipUnless(_has_torch, "requires torch")
@@ -737,6 +773,265 @@ class TestWorkerTieredSwapping(unittest.TestCase):
                 server.stop(grace=1)
                 servicer.close()
 
+    def test_rematerialize_run_op_and_call_function(self) -> None:
+        x = torch.linspace(-2.0, 2.0, 64 * 64, dtype=torch.float32).reshape(64, 64)
+        nbytes = x.numel() * x.element_size()
+        cfg = worker_memory.SwapConfig(
+            device_budget_bytes=2 * nbytes,
+            host_budget_bytes=2 * nbytes,
+            host_swap_bandwidth_bps=1e6,
+            disk_swap_bandwidth_bps=5e5,
+        )
+        server, servicer, channel, stub = _start_worker("cpu", cfg)
+        try:
+            sid = stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+            h_x = _put(stub, sid, x)
+            h_relu = _run_op(stub, sid, "aten.relu.default", _h(h_x))
+            fn_h = stub.DefineFunction(
+                worker_pb2.DefineFunctionRequest(
+                    session_id=sid,
+                    name="scale_shift",
+                    num_inputs=1,
+                    ops=[
+                        worker_pb2.FunctionOp(op="aten.mul.Scalar", args=[worker_pb2.OpArg(value_slot=0), _f(2.0)]),
+                        worker_pb2.FunctionOp(op="aten.add.Scalar", args=[worker_pb2.OpArg(value_slot=1), _f(1.5)]),
+                    ],
+                    output_slots=[2],
+                )
+            ).handle
+            h_fn = int(
+                stub.CallFunction(
+                    worker_pb2.CallFunctionRequest(session_id=sid, handle=fn_h, input_handles=[h_x])
+                ).outputs[0].handle
+            )
+            # Freeing the function handle must not break rematerialization of derived outputs.
+            stub.FreeFunctions(worker_pb2.FreeFunctionsRequest(session_id=sid, handles=[fn_h]))
+
+            _put(stub, sid, torch.ones_like(x))
+            _put(stub, sid, torch.full_like(x, 2.0))
+            self.assertEqual(servicer.memory.handle_tier(sid, h_relu), worker_memory.Tier.DROPPED)
+            self.assertEqual(servicer.memory.handle_tier(sid, h_fn), worker_memory.Tier.DROPPED)
+            self.assertGreaterEqual(servicer.memory.stats().evictions_by_drop, 2)
+
+            h_sum = _run_op(stub, sid, "aten.add.Tensor", _h(h_relu), _h(h_fn))
+            torch.testing.assert_close(_get(stub, sid, h_sum), torch.relu(x) + (x * 2.0 + 1.5))
+            torch.testing.assert_close(_get(stub, sid, h_fn), x * 2.0 + 1.5)
+            self.assertGreaterEqual(servicer.memory.stats().rematerializations, 2)
+        finally:
+            channel.close()
+            server.stop(grace=1)
+            servicer.close()
+
+    def test_remat_depth_bounds_chains_and_free_handles_protects_dropped(self) -> None:
+        x = torch.arange(64 * 64, dtype=torch.float32).reshape(64, 64)
+        nbytes = x.numel() * x.element_size()
+        cfg = worker_memory.SwapConfig(
+            device_budget_bytes=nbytes,
+            host_swap_bandwidth_bps=1e6,
+            disk_swap_bandwidth_bps=5e5,
+            max_remat_depth=2,
+        )
+        server, servicer, channel, stub = _start_worker("cpu", cfg)
+        try:
+            sid = stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+            h0 = _put(stub, sid, x)
+            h1 = _run_op(stub, sid, "aten.add.Scalar", _h(h0), _f(1.0))
+            h2 = _run_op(stub, sid, "aten.add.Scalar", _h(h1), _f(1.0))
+            h3 = _run_op(stub, sid, "aten.add.Scalar", _h(h2), _f(1.0))
+            h4 = _run_op(stub, sid, "aten.add.Scalar", _h(h3), _f(1.0))
+            # h1 and h2 drop; h3 hits max_remat_depth=2 and checkpoints to HOST.
+            self.assertEqual(
+                [servicer.memory.handle_tier(sid, h) for h in (h0, h1, h2, h3, h4)],
+                [
+                    worker_memory.Tier.HOST,
+                    worker_memory.Tier.DROPPED,
+                    worker_memory.Tier.DROPPED,
+                    worker_memory.Tier.HOST,
+                    worker_memory.Tier.DEVICE,
+                ],
+            )
+            stub.FreeTensors(worker_pb2.FreeTensorsRequest(session_id=sid, handles=[h0]))
+            servicer.memory.spill_session(sid)
+            self.assertEqual(servicer.memory.handle_tier(sid, h1), worker_memory.Tier.HOST)
+            torch.testing.assert_close(_get(stub, sid, h1), x + 1.0)
+            torch.testing.assert_close(_get(stub, sid, h2), x + 2.0)
+
+            # Freeing an input and its dropped dependent together avoids wasteful rematerialization.
+            h_base = _put(stub, sid, x)
+            h_dep = _run_op(stub, sid, "aten.add.Scalar", _h(h_base), _f(1.0))
+            _put(stub, sid, torch.zeros_like(x))
+            self.assertEqual(servicer.memory.handle_tier(sid, h_dep), worker_memory.Tier.DROPPED)
+            remats_before = servicer.memory.stats().rematerializations
+            stub.FreeTensors(worker_pb2.FreeTensorsRequest(session_id=sid, handles=[h_base, h_dep]))
+            self.assertEqual(servicer.memory.stats().rematerializations, remats_before)
+        finally:
+            channel.close()
+            server.stop(grace=1)
+            servicer.close()
+
+    def test_inplace_mutation_and_view_alias_protect_dependents(self) -> None:
+        base = torch.linspace(-4.0, 4.0, 64 * 64, dtype=torch.float32).reshape(64, 64)
+        nbytes = base.numel() * base.element_size()
+        cfg = worker_memory.SwapConfig(
+            device_budget_bytes=3 * nbytes, host_swap_bandwidth_bps=1e6, disk_swap_bandwidth_bps=5e5
+        )
+        server, servicer, channel, stub = _start_worker("cpu", cfg)
+        try:
+            sid = stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+            h_x = _put(stub, sid, base)
+            h_derived = _run_op(stub, sid, "aten.relu.default", _h(h_x))
+            h_ret = _run_op(stub, sid, "aten.add_.Scalar", _h(h_derived), _f(5.0))
+            stub.FreeTensors(worker_pb2.FreeTensorsRequest(session_id=sid, handles=[h_ret]))
+            servicer.memory.spill_session(sid)
+            self.assertEqual(servicer.memory.handle_tier(sid, h_derived), worker_memory.Tier.HOST)
+            torch.testing.assert_close(_get(stub, sid, h_derived), torch.relu(base) + 5.0)
+
+            # Mutating an input via aten.copy_ protects a DROPPED dependent.
+            h_dep = _run_op(stub, sid, "aten.relu.default", _h(h_x))
+            servicer.memory.spill_session(sid)
+            self.assertEqual(servicer.memory.handle_tier(sid, h_dep), worker_memory.Tier.DROPPED)
+            h_new = _put(stub, sid, torch.full_like(base, 9.0))
+            h_copy_ret = _run_op(stub, sid, "aten.copy_.default", _h(h_x), _h(h_new))
+            stub.FreeTensors(worker_pb2.FreeTensorsRequest(session_id=sid, handles=[h_copy_ret]))
+            servicer.memory.spill_session(sid)
+            self.assertEqual(servicer.memory.handle_tier(sid, h_dep), worker_memory.Tier.HOST)
+            torch.testing.assert_close(_get(stub, sid, h_dep), torch.relu(base))
+
+            # Mutating through a view alias protects a DROPPED dependent of the base handle.
+            h_src = _put(stub, sid, base)
+            h_view = _run_op(stub, sid, "aten.view.default", _h(h_src), _seq(-1))
+            h_from_src = _run_op(stub, sid, "aten.neg.default", _h(h_src))
+            servicer.memory.spill_session(sid)
+            self.assertEqual(servicer.memory.handle_tier(sid, h_from_src), worker_memory.Tier.DROPPED)
+            h_mut_view = _run_op(stub, sid, "aten.add_.Scalar", _h(h_view), _f(7.0))
+            stub.FreeTensors(worker_pb2.FreeTensorsRequest(session_id=sid, handles=[h_mut_view]))
+            torch.testing.assert_close(_get(stub, sid, h_from_src), -base)
+
+            # A mutating CallFunction protects dropped dependents and swaps its output.
+            mut_fn = stub.DefineFunction(
+                worker_pb2.DefineFunctionRequest(
+                    session_id=sid,
+                    name="inplace_inc",
+                    num_inputs=1,
+                    ops=[worker_pb2.FunctionOp(op="aten.add_.Scalar", args=[worker_pb2.OpArg(value_slot=0), _f(3.0)])],
+                    output_slots=[1],
+                )
+            ).handle
+            h_fn_in = _put(stub, sid, base)
+            h_fn_dep = _run_op(stub, sid, "aten.relu.default", _h(h_fn_in))
+            servicer.memory.spill_session(sid)
+            self.assertEqual(servicer.memory.handle_tier(sid, h_fn_dep), worker_memory.Tier.DROPPED)
+            h_mut_out = int(
+                stub.CallFunction(
+                    worker_pb2.CallFunctionRequest(session_id=sid, handle=mut_fn, input_handles=[h_fn_in])
+                ).outputs[0].handle
+            )
+            stub.FreeTensors(worker_pb2.FreeTensorsRequest(session_id=sid, handles=[h_fn_in]))
+            servicer.memory.spill_session(sid)
+            self.assertEqual(servicer.memory.handle_tier(sid, h_mut_out), worker_memory.Tier.HOST)
+            torch.testing.assert_close(_get(stub, sid, h_fn_dep), torch.relu(base))
+        finally:
+            channel.close()
+            server.stop(grace=1)
+            servicer.close()
+
+    def test_fallback_to_swap_for_expensive_nondet_and_aliasing_ops(self) -> None:
+        cfg = worker_memory.SwapConfig(
+            device_budget_bytes=4096, host_swap_bandwidth_bps=1e6, disk_swap_bandwidth_bps=5e5
+        )
+        server, servicer, channel, stub = _start_worker("cpu", cfg)
+        try:
+            sid = stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+            h_rand = _run_op(stub, sid, "aten.randn.default", _seq(32, 32))
+            expected_rand = _get(stub, sid, h_rand)
+            h_drop = _run_op(stub, sid, "aten.dropout.default", _h(h_rand), _f(0.5), _b(True))
+            expected_drop = _get(stub, sid, h_drop)
+            h_empty = _run_op(stub, sid, "aten.empty.memory_format", _seq(32, 32))
+            h_new_empty = _run_op(stub, sid, "aten.new_empty_strided.default", _h(h_rand), _seq(32, 32), _seq(32, 1))
+            # may_alias ops (like reshape on a non-contiguous tensor) swap rather than drop.
+            h_t = _run_op(stub, sid, "aten.transpose.int", _h(h_rand), _i(0), _i(1))
+            stub.FreeTensors(worker_pb2.FreeTensorsRequest(session_id=sid, handles=[h_rand]))
+            h_reshaped = _run_op(stub, sid, "aten.reshape.default", _h(h_t), _seq(-1))
+            servicer.memory.spill_session(sid)
+            for h in (h_drop, h_empty, h_new_empty, h_reshaped):
+                self.assertEqual(servicer.memory.handle_tier(sid, h), worker_memory.Tier.HOST)
+            self.assertTrue(torch.equal(_get(stub, sid, h_drop), expected_drop))
+            self.assertTrue(torch.equal(_get(stub, sid, h_reshaped), expected_rand.t().reshape(-1)))
+        finally:
+            channel.close()
+            server.stop(grace=1)
+            servicer.close()
+
+        # Cost model: expensive ops, tiny reductions of swapped inputs, and max_remat_depth=0 swap;
+        # rematerializing a view of a live handle clones it so storage never aliases silently.
+        big = torch.ones((64, 64), dtype=torch.float32)
+        nbytes = big.numel() * big.element_size()
+        mgr = worker_memory.TensorMemoryManager(
+            worker_memory.SwapConfig(device_budget_bytes=2 * nbytes, host_swap_bandwidth_bps=1e7)
+        )
+        try:
+            mgr.store("s", 1, big)
+            mgr.store("s", 2, big + 1.0, lineage=worker_memory.Lineage("expensive", ((1, 0),), lambda xs: xs[0] + 1.0, compute_s=1.0))
+            mgr.spill_session("s")
+            self.assertEqual(mgr.handle_tier("s", 2), worker_memory.Tier.HOST)
+            mgr.store("s", 3, big.sum(), lineage=worker_memory.Lineage("sum", ((1, 0),), lambda xs: xs[0].sum(), compute_s=1e-7))
+            mgr.spill_session("s")
+            self.assertEqual(mgr.handle_tier("s", 3), worker_memory.Tier.HOST)
+            mgr.store("s", 4, big.clone(), lineage=worker_memory.Lineage("alias_view", ((1, 0),), lambda xs: xs[0].view(-1), compute_s=1e-9))
+            mgr.spill_session("s")
+            self.assertEqual(mgr.handle_tier("s", 4), worker_memory.Tier.DROPPED)
+            self.assertNotEqual(
+                worker_memory.storage_key(mgr.get_resident("s", 4)),
+                worker_memory.storage_key(mgr.get_resident("s", 1)),
+            )
+        finally:
+            mgr.close()
+
+        mgr_off = worker_memory.TensorMemoryManager(
+            worker_memory.SwapConfig(device_budget_bytes=nbytes, host_swap_bandwidth_bps=1e5, max_remat_depth=0)
+        )
+        try:
+            mgr_off.store("s", 1, big)
+            mgr_off.store("s", 2, big + 1.0, lineage=worker_memory.Lineage("cheap", ((1, 0),), lambda xs: xs[0] + 1.0, compute_s=1e-9))
+            mgr_off.spill_session("s")
+            self.assertEqual(mgr_off.handle_tier("s", 2), worker_memory.Tier.HOST)
+        finally:
+            mgr_off.close()
+
+        # Shared modelstore weight evicts to Tier.BLOB while derived activation drops and faults both back.
+        with tempfile.TemporaryDirectory(prefix="vxpu-blob-remat-") as blob_tmp:
+            w = torch.linspace(-1.0, 1.0, 64 * 64, dtype=torch.float32).reshape(64, 64)
+            sha = _write_safetensors(Path(blob_tmp), {"w": w})
+            w_bytes = w.numel() * w.element_size()
+            blob_cfg = worker_memory.SwapConfig(
+                device_budget_bytes=w_bytes,
+                host_budget_bytes=0,
+                host_swap_bandwidth_bps=1e6,
+                disk_swap_bandwidth_bps=5e5,
+            )
+            server, servicer, channel, stub = _start_worker("cpu", blob_cfg, blob_dir=blob_tmp)
+            try:
+                sid = stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+                h_w = int(
+                    stub.LoadModelWeights(
+                        worker_pb2.LoadModelWeightsRequest(
+                            session_id=sid,
+                            blobs=[worker_pb2.WeightBlob(sha256=sha, filename="w.safetensors")],
+                        )
+                    ).weights[0].tensor.handle
+                )
+                h_act = _run_op(stub, sid, "aten.relu.default", _h(h_w))
+                servicer.memory.spill_session(sid)
+                self.assertEqual(servicer.memory.handle_tier(sid, h_w), worker_memory.Tier.BLOB)
+                self.assertEqual(servicer.memory.handle_tier(sid, h_act), worker_memory.Tier.DROPPED)
+                torch.testing.assert_close(_get(stub, sid, h_act), torch.relu(w))
+                self.assertGreaterEqual(servicer.memory.stats().faults_from_blob, 1)
+                self.assertGreaterEqual(servicer.memory.stats().rematerializations, 1)
+            finally:
+                channel.close()
+                server.stop(grace=1)
+                servicer.close()
+
 
 if _has_torch:
 
@@ -875,6 +1170,42 @@ if _has_torch:
                     channel.close()
                     server.stop(grace=1)
                     servicer.close()
+
+        def test_cuda_rematerialization_reclaims_hbm_and_matches_reference(self) -> None:
+            # Warm up the CUDA relu kernel so first-launch JIT overhead does not skew GPU timing.
+            _ = torch.relu(torch.zeros((16,), device="cuda", dtype=torch.float32))
+            torch.cuda.synchronize()
+            a = torch.randn((2048, 2048), dtype=torch.float32)
+            tensor_bytes = a.numel() * a.element_size()
+            cfg = worker_memory.SwapConfig(device_budget_bytes=2 * tensor_bytes)
+            server, servicer, channel, stub = _start_worker("cuda", cfg)
+            try:
+                gc.collect()
+                torch.cuda.empty_cache()
+                base_alloc = torch.cuda.memory_allocated()
+
+                sid = stub.CreateSession(
+                    worker_pb2.CreateSessionRequest(device="cuda")
+                ).session_id
+                h_a = _put(stub, sid, a)
+                h_relu = _run_op(stub, sid, "aten.relu.default", _h(h_a))
+                # Touch h_a so h_relu is LRU, then upload two tensors to force h_relu out.
+                _ = _get(stub, sid, h_a)
+                _put(stub, sid, torch.ones_like(a))
+                _put(stub, sid, torch.full_like(a, 2.0))
+                self.assertEqual(
+                    servicer.memory.handle_tier(sid, h_relu), worker_memory.Tier.DROPPED
+                )
+                self.assertLessEqual(torch.cuda.memory_allocated() - base_alloc, 2 * tensor_bytes)
+
+                torch.testing.assert_close(_get(stub, sid, h_relu), torch.relu(a))
+                self.assertGreaterEqual(servicer.memory.stats().rematerializations, 1)
+                stub.CloseSession(worker_pb2.CloseSessionRequest(session_id=sid))
+                self.assertLessEqual(torch.cuda.memory_allocated(), base_alloc)
+            finally:
+                channel.close()
+                server.stop(grace=1)
+                servicer.close()
 
 
 if __name__ == "__main__":
