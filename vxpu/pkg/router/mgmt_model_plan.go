@@ -289,7 +289,7 @@ func (s *Server) modelHardwarePlan(
 
 	if hwPlan.Tree == nil && hwPlan.GetEstimate().GetFits() && hasRefData && len(refData.DecodeGraph) > 0 {
 		treeCommit := modeledTreeCommit(refData, st, detail.GetModel())
-		tree, planHash, planErr := buildModeledHardwareTree(ctx, detail.GetModel(), refData, machineKind, treeCommit)
+		tree, planHash, planErr := buildModeledHardwareTree(ctx, detail.GetModel(), refData, m, machineKind, treeCommit)
 		if planErr != nil {
 			log.V(2).Info("Could not compute modeled kernel plan tree",
 				"model", detail.GetModel(), "machine", m.Name, "error", planErr)
@@ -483,9 +483,14 @@ func buildModeledHardwareTree(
 	ctx context.Context,
 	modelName string,
 	refData InstancePlanData,
+	m *machines.Machine,
 	machineKind string,
 	treeCommit string,
 ) (*planpb.ModelTree, string, error) {
+	sharding, err := planner.PlanTPUShardingFromJSON([]byte(refData.ManifestJSON), []byte(refData.BindingJSON), m)
+	if err != nil {
+		return nil, "", err
+	}
 	planFile, err := kernelplan.PlanArtifact(ctx, kernelplan.EmitOptions{
 		ManifestBytes: []byte(refData.ManifestJSON),
 		BindingBytes:  []byte(refData.BindingJSON),
@@ -493,6 +498,7 @@ func buildModeledHardwareTree(
 		TreeCommit:    treeCommit,
 		MachineKind:   machineKind,
 		Goal:          planpb.PlanGoal_PLAN_GOAL_SPEED,
+		Sharding:      sharding,
 	})
 	if err != nil {
 		return nil, "", fmt.Errorf("planning artifact for %s: %w", machineKind, err)

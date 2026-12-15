@@ -2045,3 +2045,167 @@ func TestPlanArtifact_TPUMachineUsesXLAWithoutPackages(t *testing.T) {
 		t.Errorf("RequiredPackages(tpu) = %+v, want none", pkgs)
 	}
 }
+
+func TestPlanArtifact_MultiChipTPUSharding(t *testing.T) {
+	tpu4, err := machines.Lookup("ct6e-standard-4t")
+	if err != nil {
+		t.Fatalf("machines.Lookup(ct6e-standard-4t): %v", err)
+	}
+	mk, err := MachineKind(tpu4)
+	if err != nil {
+		t.Fatalf("MachineKind(ct6e-standard-4t): %v", err)
+	}
+
+	sharding := &planpb.ShardingPlan{
+		Strategy:             planpb.ShardingStrategy_SHARDING_STRATEGY_TENSOR_PARALLEL,
+		ChipCount:            4,
+		Topology:             "2x2",
+		MeshShape:            []int32{4},
+		MeshAxes:             []string{"model"},
+		TensorParallelDegree: 4,
+		TensorRules: []*planpb.TensorShardingRule{
+			{Pattern: "*.q_proj.weight", PartitionSpec: []string{"model", ""}},
+			{Pattern: "*.o_proj.weight", PartitionSpec: []string{"", "model"}},
+		},
+	}
+
+	unsharded, err := PlanArtifact(t.Context(), EmitOptions{
+		ManifestBytes: []byte(`{"tensors": {}}`),
+		BindingBytes:  []byte(`{"bound": {}, "stacked": {}}`),
+		DecodeGraph:   syntheticDecodeArchive(t),
+		MachineKind:   mk,
+		TreeCommit:    testTreeCommit,
+		Goal:          planpb.PlanGoal_PLAN_GOAL_SPEED,
+	})
+	if err != nil {
+		t.Fatalf("PlanArtifact(unsharded): %v", err)
+	}
+
+	sharded, err := PlanArtifact(t.Context(), EmitOptions{
+		ManifestBytes: []byte(`{"tensors": {}}`),
+		BindingBytes:  []byte(`{"bound": {}, "stacked": {}}`),
+		DecodeGraph:   syntheticDecodeArchive(t),
+		MachineKind:   mk,
+		TreeCommit:    testTreeCommit,
+		Goal:          planpb.PlanGoal_PLAN_GOAL_SPEED,
+		Sharding:      sharding,
+	})
+	if err != nil {
+		t.Fatalf("PlanArtifact(sharded): %v", err)
+	}
+	if sharded.Sharding == nil || sharded.Sharding.TensorParallelDegree != 4 || sharded.Sharding.Topology != "2x2" {
+		t.Fatalf("unexpected emitted ShardingPlan: %+v", sharded.Sharding)
+	}
+	if sharded.PlanHash == "" || sharded.PlanHash == unsharded.PlanHash {
+		t.Errorf("sharded PlanHash %q should be non-empty and differ from unsharded %q", sharded.PlanHash, unsharded.PlanHash)
+	}
+
+	// Invalid sharding plans must be rejected by ValidatePrograms.
+	invalid := []struct {
+		name string
+		sp   *planpb.ShardingPlan
+	}{
+		{
+			name: "unknown strategy",
+			sp: &planpb.ShardingPlan{
+				Strategy:             planpb.ShardingStrategy(99),
+				ChipCount:            4,
+				MeshShape:            []int32{4},
+				MeshAxes:             []string{"model"},
+				TensorParallelDegree: 4,
+			},
+		},
+		{
+			name: "mismatched mesh product",
+			sp: &planpb.ShardingPlan{
+				Strategy:             planpb.ShardingStrategy_SHARDING_STRATEGY_TENSOR_PARALLEL,
+				ChipCount:            4,
+				MeshShape:            []int32{2},
+				MeshAxes:             []string{"model"},
+				TensorParallelDegree: 2,
+			},
+		},
+		{
+			name: "mesh_shape int32 overflow",
+			sp: &planpb.ShardingPlan{
+				Strategy:             planpb.ShardingStrategy_SHARDING_STRATEGY_TENSOR_PARALLEL,
+				ChipCount:            4,
+				MeshShape:            []int32{1073741825, 4},
+				MeshAxes:             []string{"data", "model"},
+				TensorParallelDegree: 4,
+			},
+		},
+		{
+			name: "duplicate mesh axis",
+			sp: &planpb.ShardingPlan{
+				Strategy:             planpb.ShardingStrategy_SHARDING_STRATEGY_TENSOR_PARALLEL,
+				ChipCount:            4,
+				MeshShape:            []int32{2, 2},
+				MeshAxes:             []string{"model", "model"},
+				TensorParallelDegree: 2,
+			},
+		},
+		{
+			name: "untrimmed mesh axis",
+			sp: &planpb.ShardingPlan{
+				Strategy:             planpb.ShardingStrategy_SHARDING_STRATEGY_TENSOR_PARALLEL,
+				ChipCount:            4,
+				MeshShape:            []int32{4},
+				MeshAxes:             []string{" model "},
+				TensorParallelDegree: 4,
+			},
+		},
+		{
+			name: "model axis dim disagrees with tensor_parallel_degree",
+			sp: &planpb.ShardingPlan{
+				Strategy:             planpb.ShardingStrategy_SHARDING_STRATEGY_TENSOR_PARALLEL,
+				ChipCount:            4,
+				MeshShape:            []int32{2, 2},
+				MeshAxes:             []string{"data", "model"},
+				TensorParallelDegree: 4,
+			},
+		},
+		{
+			name: "empty partition_spec",
+			sp: &planpb.ShardingPlan{
+				Strategy:             planpb.ShardingStrategy_SHARDING_STRATEGY_TENSOR_PARALLEL,
+				ChipCount:            4,
+				MeshShape:            []int32{4},
+				MeshAxes:             []string{"model"},
+				TensorParallelDegree: 4,
+				TensorRules:          []*planpb.TensorShardingRule{{Pattern: "*.q_proj.weight"}},
+			},
+		},
+		{
+			name: "unknown mesh axis in rule",
+			sp: &planpb.ShardingPlan{
+				Strategy:             planpb.ShardingStrategy_SHARDING_STRATEGY_TENSOR_PARALLEL,
+				ChipCount:            4,
+				MeshShape:            []int32{4},
+				MeshAxes:             []string{"model"},
+				TensorParallelDegree: 4,
+				TensorRules: []*planpb.TensorShardingRule{
+					{Pattern: "*.q_proj.weight", PartitionSpec: []string{"unknown", ""}},
+				},
+			},
+		},
+		{
+			name: "duplicate mesh axis in rule",
+			sp: &planpb.ShardingPlan{
+				Strategy:             planpb.ShardingStrategy_SHARDING_STRATEGY_TENSOR_PARALLEL,
+				ChipCount:            4,
+				MeshShape:            []int32{4},
+				MeshAxes:             []string{"model"},
+				TensorParallelDegree: 4,
+				TensorRules: []*planpb.TensorShardingRule{
+					{Pattern: "*.q_proj.weight", PartitionSpec: []string{"model", "model"}},
+				},
+			},
+		},
+	}
+	for _, tc := range invalid {
+		if err := ValidatePrograms(&planpb.PlanFile{Sharding: tc.sp}); err == nil {
+			t.Errorf("ValidatePrograms(%s): accepted invalid sharding plan", tc.name)
+		}
+	}
+}

@@ -41,6 +41,11 @@ class SpeculationPolicy(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     SPECULATION_POLICY_UNSPECIFIED: _ClassVar[SpeculationPolicy]
     SPECULATION_POLICY_FIXED: _ClassVar[SpeculationPolicy]
 
+class ShardingStrategy(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    SHARDING_STRATEGY_UNSPECIFIED: _ClassVar[ShardingStrategy]
+    SHARDING_STRATEGY_TENSOR_PARALLEL: _ClassVar[ShardingStrategy]
+
 class SegmentRun(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
     SEGMENT_RUN_UNSPECIFIED: _ClassVar[SegmentRun]
@@ -67,6 +72,8 @@ PLAN_GOAL_PASS_THROUGH: PlanGoal
 PLAN_GOAL_SPEED: PlanGoal
 SPECULATION_POLICY_UNSPECIFIED: SpeculationPolicy
 SPECULATION_POLICY_FIXED: SpeculationPolicy
+SHARDING_STRATEGY_UNSPECIFIED: ShardingStrategy
+SHARDING_STRATEGY_TENSOR_PARALLEL: ShardingStrategy
 SEGMENT_RUN_UNSPECIFIED: SegmentRun
 SEGMENT_RUN_PLAIN_TORCH: SegmentRun
 SEGMENT_RUN_JIT: SegmentRun
@@ -273,6 +280,32 @@ class SpeculationPlan(_message.Message):
     draft_program: str
     def __init__(self, policy: _Optional[_Union[SpeculationPolicy, str]] = ..., depth: _Optional[int] = ..., verify_program: _Optional[str] = ..., draft_program: _Optional[str] = ...) -> None: ...
 
+class TensorShardingRule(_message.Message):
+    __slots__ = ("pattern", "partition_spec")
+    PATTERN_FIELD_NUMBER: _ClassVar[int]
+    PARTITION_SPEC_FIELD_NUMBER: _ClassVar[int]
+    pattern: str
+    partition_spec: _containers.RepeatedScalarFieldContainer[str]
+    def __init__(self, pattern: _Optional[str] = ..., partition_spec: _Optional[_Iterable[str]] = ...) -> None: ...
+
+class ShardingPlan(_message.Message):
+    __slots__ = ("strategy", "chip_count", "topology", "mesh_shape", "mesh_axes", "tensor_parallel_degree", "tensor_rules")
+    STRATEGY_FIELD_NUMBER: _ClassVar[int]
+    CHIP_COUNT_FIELD_NUMBER: _ClassVar[int]
+    TOPOLOGY_FIELD_NUMBER: _ClassVar[int]
+    MESH_SHAPE_FIELD_NUMBER: _ClassVar[int]
+    MESH_AXES_FIELD_NUMBER: _ClassVar[int]
+    TENSOR_PARALLEL_DEGREE_FIELD_NUMBER: _ClassVar[int]
+    TENSOR_RULES_FIELD_NUMBER: _ClassVar[int]
+    strategy: ShardingStrategy
+    chip_count: int
+    topology: str
+    mesh_shape: _containers.RepeatedScalarFieldContainer[int]
+    mesh_axes: _containers.RepeatedScalarFieldContainer[str]
+    tensor_parallel_degree: int
+    tensor_rules: _containers.RepeatedCompositeFieldContainer[TensorShardingRule]
+    def __init__(self, strategy: _Optional[_Union[ShardingStrategy, str]] = ..., chip_count: _Optional[int] = ..., topology: _Optional[str] = ..., mesh_shape: _Optional[_Iterable[int]] = ..., mesh_axes: _Optional[_Iterable[str]] = ..., tensor_parallel_degree: _Optional[int] = ..., tensor_rules: _Optional[_Iterable[_Union[TensorShardingRule, _Mapping]]] = ...) -> None: ...
+
 class Program(_message.Message):
     __slots__ = ("name", "graph", "model", "artifact", "artifact_md5", "sites", "knobs", "segments")
     NAME_FIELD_NUMBER: _ClassVar[int]
@@ -294,7 +327,7 @@ class Program(_message.Message):
     def __init__(self, name: _Optional[str] = ..., graph: _Optional[str] = ..., model: _Optional[str] = ..., artifact: _Optional[str] = ..., artifact_md5: _Optional[str] = ..., sites: _Optional[_Iterable[_Union[PlanSite, _Mapping]]] = ..., knobs: _Optional[_Union[Knobs, _Mapping]] = ..., segments: _Optional[_Iterable[_Union[Segment, _Mapping]]] = ...) -> None: ...
 
 class PlanFile(_message.Message):
-    __slots__ = ("artifact_md5", "tree_commit", "stats", "goal", "plan_hash", "speculation", "programs")
+    __slots__ = ("artifact_md5", "tree_commit", "stats", "goal", "plan_hash", "speculation", "programs", "sharding")
     ARTIFACT_MD5_FIELD_NUMBER: _ClassVar[int]
     TREE_COMMIT_FIELD_NUMBER: _ClassVar[int]
     STATS_FIELD_NUMBER: _ClassVar[int]
@@ -302,6 +335,7 @@ class PlanFile(_message.Message):
     PLAN_HASH_FIELD_NUMBER: _ClassVar[int]
     SPECULATION_FIELD_NUMBER: _ClassVar[int]
     PROGRAMS_FIELD_NUMBER: _ClassVar[int]
+    SHARDING_FIELD_NUMBER: _ClassVar[int]
     artifact_md5: str
     tree_commit: str
     stats: PlanExecutionStats
@@ -309,7 +343,8 @@ class PlanFile(_message.Message):
     plan_hash: str
     speculation: SpeculationPlan
     programs: _containers.RepeatedCompositeFieldContainer[Program]
-    def __init__(self, artifact_md5: _Optional[str] = ..., tree_commit: _Optional[str] = ..., stats: _Optional[_Union[PlanExecutionStats, _Mapping]] = ..., goal: _Optional[_Union[PlanGoal, str]] = ..., plan_hash: _Optional[str] = ..., speculation: _Optional[_Union[SpeculationPlan, _Mapping]] = ..., programs: _Optional[_Iterable[_Union[Program, _Mapping]]] = ...) -> None: ...
+    sharding: ShardingPlan
+    def __init__(self, artifact_md5: _Optional[str] = ..., tree_commit: _Optional[str] = ..., stats: _Optional[_Union[PlanExecutionStats, _Mapping]] = ..., goal: _Optional[_Union[PlanGoal, str]] = ..., plan_hash: _Optional[str] = ..., speculation: _Optional[_Union[SpeculationPlan, _Mapping]] = ..., programs: _Optional[_Iterable[_Union[Program, _Mapping]]] = ..., sharding: _Optional[_Union[ShardingPlan, _Mapping]] = ...) -> None: ...
 
 class PlanExecutionStats(_message.Message):
     __slots__ = ("plan_hash", "knobs", "median_step_ms", "tokens_a_stream_a_step", "accepted_drafts_a_step", "checks", "per_card_peak_memory", "per_class_device_times", "decode_steps", "drafted_by_position", "accepted_by_position", "median_draft_ms", "median_verify_ms")

@@ -162,7 +162,7 @@ func machineName(p *pb.Probe) string {
 }
 
 func graphSwitches(p *pb.Probe) map[string]string {
-	if p != nil && p.Gpu != "" && p.GpuCount > 0 {
+	if p != nil && p.Gpu != "" && p.GpuCount > 0 && !isTPUProbe(p) {
 		// Request the step graph wherever there is a GPU; without packaged
 		// dense segments the engine turns it off and runs SegmentRunner in Python.
 		return map[string]string{"VXPU_STEP_GRAPH": "1", "VXPU_DATAFLOW": "1"}
@@ -197,14 +197,25 @@ func expertsSpread(a Artifact, engine Node, others []Executor, counts map[int]ma
 	switch {
 	case len(names) == 0:
 		c.Kind, c.Summary = "one-machine", engine.Name+" runs everything"
+		if p.Sharding != nil && p.Sharding.TensorParallelDegree > 1 {
+			c.Summary = fmt.Sprintf("%s runs everything (%d-way tensor parallel on %s TPU ICI)",
+				engine.Name, p.Sharding.TensorParallelDegree, p.Sharding.Topology)
+		}
 	default:
 		c.Summary = fmt.Sprintf("%s runs the step; the experts of layers %s", engine.Name, strings.Join(names, ", "))
 	}
-	if len(p.Paged) > 0 {
-		c.Infeasible = fmt.Sprintf("the experts of %d layers fit no machine's RAM (%s would page from disk, which is not priced)",
-			len(p.Paged), span(p.Paged))
-	} else if p.Prediction.MsPerToken == 0 {
-		c.Infeasible = "not predicted: " + strings.Join(p.Prediction.Basis, "; ")
+	if m := machines.Match(engine.Probe); m != nil && m.IsTPU() && engine.Probe.Gpu != "" && engine.Probe.GpuCount > 0 {
+		if reason := tpuDenseInfeasibleReason(a, m, p.Sharding); reason != "" {
+			c.Infeasible = reason
+		}
+	}
+	if c.Infeasible == "" {
+		if len(p.Paged) > 0 {
+			c.Infeasible = fmt.Sprintf("the experts of %d layers fit no machine's RAM (%s would page from disk, which is not priced)",
+				len(p.Paged), span(p.Paged))
+		} else if p.Prediction.MsPerToken == 0 {
+			c.Infeasible = "not predicted: " + strings.Join(p.Prediction.Basis, "; ")
+		}
 	}
 	return c
 }
@@ -317,7 +328,12 @@ func layerRanges(a Artifact, nodes []Node, counts map[int]map[int]int64) Candida
 		start += counts_[i]
 		sub := part(a, rng, len(layers))
 		if n.Probe.Gpu != "" {
-			if need := int64(denseFP8Factor * float64(sub.DenseBytes)); need > n.Probe.GpuMemoryBytes-gpuHeadroomBytes {
+			if m := machines.Match(n.Probe); m != nil && m.IsTPU() {
+				if budget := tpuPerChipWeightBudget(m); sub.DenseBytes > budget {
+					c.Infeasible = fmt.Sprintf("%s: layers %s need %.1f GB of dense weights on its TPU (%.1f GB per-TPU budget)",
+						n.Name, span(rng), gb(sub.DenseBytes), gb(budget))
+				}
+			} else if need := int64(denseFP8Factor * float64(sub.DenseBytes)); need > n.Probe.GpuMemoryBytes-gpuHeadroomBytes {
 				c.Infeasible = fmt.Sprintf("%s: layers %s need %.1f GB of dense weights on its GPU", n.Name, span(rng), gb(need))
 			}
 		}

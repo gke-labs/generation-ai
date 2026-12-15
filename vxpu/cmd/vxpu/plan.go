@@ -37,6 +37,7 @@ import (
 	"github.com/gke-labs/generation-ai/vxpu/pkg/kernelplan"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/machines"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/mtls"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/planner"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/stepplan"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/weightstore"
 )
@@ -907,13 +908,18 @@ func cmdPlanEmit(ctx context.Context, args []string) error {
 	}
 
 	var mk string
+	var targetMachine *machines.Machine
 	if *machineKind != "" {
 		if _, err := kernelplan.DeviceForMachineKind(*machineKind); err != nil {
 			return fmt.Errorf("resolving machine kind %q: %w", *machineKind, err)
 		}
 		mk = *machineKind
 	} else {
-		mk, err = kernelplan.MachineKindFromName(*machine)
+		targetMachine, err = machines.Lookup(*machine)
+		if err != nil {
+			return fmt.Errorf("resolving machine %q: %w", *machine, err)
+		}
+		mk, err = kernelplan.MachineKind(targetMachine)
 		if err != nil {
 			return fmt.Errorf("resolving machine %q: %w", *machine, err)
 		}
@@ -994,6 +1000,11 @@ func cmdPlanEmit(ctx context.Context, args []string) error {
 		return err
 	}
 
+	sharding, err := planner.PlanTPUShardingFromJSON(manifestBytes, bindingBytes, targetMachine)
+	if err != nil {
+		return err
+	}
+
 	plan, err := kernelplan.PlanArtifact(ctx, kernelplan.EmitOptions{
 		ManifestBytes: manifestBytes,
 		BindingBytes:  bindingBytes,
@@ -1007,6 +1018,7 @@ func cmdPlanEmit(ctx context.Context, args []string) error {
 		Table:         table,
 		Store:         store,
 		Speculation:   specOpts,
+		Sharding:      sharding,
 	})
 	if err != nil {
 		return fmt.Errorf("emit plan: %w", err)

@@ -32,6 +32,13 @@ gpu:
     bf16: 918e12
     fp32: 0
     fp8: 0
+interconnect:
+  type: ici
+  topology: 2x4
+  mesh_shape: [2, 4]
+  link_bandwidth_bytes_per_sec: 100e9  # 100 GB/s unidirectional (200 GB/s bidirectional) per ICI link
+  bisection_bandwidth_bytes_per_sec: 200e9  # 2 links crossing the 2x4 bisection cut
+  hop_latency_ns: 1000
 network:
   bandwidth_bytes_per_sec: 50e9
 price:

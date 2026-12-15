@@ -111,6 +111,38 @@ type Price struct {
 	ElectricityUSDPerKWh float64 `json:"electricity_usd_per_kwh,omitempty"`
 }
 
+// Interconnect describes the chip-to-chip interconnect connecting accelerators
+// within a multi-chip machine, such as Cloud TPU Inter-Chip Interconnect (ICI).
+type Interconnect struct {
+	// Type identifies the interconnect technology (for example "ici").
+	Type string `json:"type"`
+	// Topology names the physical chip grid topology (for example "2x2" or "2x4").
+	Topology string `json:"topology"`
+	// MeshShape lists the physical chip grid dimensions matching Topology (for example [2, 2] or [2, 4]).
+	MeshShape []int `json:"mesh_shape,omitempty"`
+	// LinkBandwidthBytesPerSec is the unidirectional bandwidth of one interconnect link in bytes per second.
+	LinkBandwidthBytesPerSec float64 `json:"link_bandwidth_bytes_per_sec"`
+	// BisectionBandwidthBytesPerSec is the aggregate unidirectional bisection bandwidth across the chip mesh in bytes per second.
+	BisectionBandwidthBytesPerSec float64 `json:"bisection_bandwidth_bytes_per_sec"`
+	// HopLatencyNs is the per-hop link transfer latency in nanoseconds.
+	HopLatencyNs float64 `json:"hop_latency_ns,omitempty"`
+}
+
+// ChipCount returns the product of MeshShape dimensions, or 0 when MeshShape is empty or invalid.
+func (ic *Interconnect) ChipCount() int {
+	if ic == nil || len(ic.MeshShape) == 0 {
+		return 0
+	}
+	n := 1
+	for _, dim := range ic.MeshShape {
+		if dim <= 0 {
+			return 0
+		}
+		n *= dim
+	}
+	return n
+}
+
 // Machine is one machine type.
 type Machine struct {
 	Name string `json:"name"`
@@ -121,11 +153,13 @@ type Machine struct {
 	CPU      CPU      `json:"cpu"`
 	RAMBytes int64    `json:"ram_bytes"`
 	// GPU is the configuration of each GPU.
-	GPU      *GPU          `json:"gpu,omitempty"`
-	GPUCount int           `json:"gpu_count"`
-	Storage  *LocalStorage `json:"storage,omitempty"`
-	Network  *Network      `json:"network,omitempty"`
-	Price    *Price        `json:"price,omitempty"`
+	GPU      *GPU `json:"gpu,omitempty"`
+	GPUCount int  `json:"gpu_count"`
+	// Interconnect is the chip-to-chip interconnect connecting accelerators within this machine.
+	Interconnect *Interconnect `json:"interconnect,omitempty"`
+	Storage      *LocalStorage `json:"storage,omitempty"`
+	Network      *Network      `json:"network,omitempty"`
+	Price        *Price        `json:"price,omitempty"`
 	// Measured maps benchmark metric names, such as kernel bandwidths or usable memory, to values recorded on this machine.
 	Measured    map[string]any `json:"measured,omitempty"`
 	Description string         `json:"description,omitempty"`
@@ -181,6 +215,13 @@ func (m *Machine) IsTPU() bool {
 	return m.AcceleratorDevice() == "tpu"
 }
 
+// HasTPUInterconnect reports whether m is a multi-chip Cloud TPU machine with
+// an ICI interconnect entry.
+func (m *Machine) HasTPUInterconnect() bool {
+	return m != nil && m.IsTPU() && m.GPUCount > 1 &&
+		m.Interconnect != nil && strings.EqualFold(strings.TrimSpace(m.Interconnect.Type), "ici")
+}
+
 // GPUMemoryBandwidthGBs returns the GPU's nominal memory bandwidth in GB/s,
 // or 0 when the machine has no GPU.
 func (m *Machine) GPUMemoryBandwidthGBs() float64 {
@@ -232,6 +273,15 @@ func init() {
 		}
 		if want := strings.TrimSuffix(f.Name(), ".yaml"); m.Name != want {
 			panic(fmt.Sprintf("machines: catalog/%s names machine %q, want %q", f.Name(), m.Name, want))
+		}
+		if ic := m.Interconnect; ic != nil {
+			if ic.ChipCount() != m.GPUCount {
+				panic(fmt.Sprintf("machines: catalog/%s interconnect mesh_shape %v has %d chips, want gpu_count %d",
+					f.Name(), ic.MeshShape, ic.ChipCount(), m.GPUCount))
+			}
+			if ic.LinkBandwidthBytesPerSec <= 0 || ic.BisectionBandwidthBytesPerSec <= 0 {
+				panic(fmt.Sprintf("machines: catalog/%s interconnect bandwidths must be positive", f.Name()))
+			}
 		}
 		catalog.Machines[m.Name] = m
 		for _, alias := range m.Aliases {

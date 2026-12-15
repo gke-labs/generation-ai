@@ -20,6 +20,7 @@ import (
 	"strings"
 	"testing"
 
+	planpb "github.com/gke-labs/generation-ai/vxpu/pkg/api/plan/v1alpha1"
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/machines"
 )
@@ -256,5 +257,121 @@ func TestPredict_TPUHBMAndBF16Roofline(t *testing.T) {
 	xlaPlan := Choose(moeModel, xlaProbe, nil, counts, nil)
 	if _, ok := xlaPlan.Switches["VXPU_GPU_EXPERTS"]; ok {
 		t.Errorf("xla:0 TPU probe must not emit VXPU_GPU_EXPERTS: %v", xlaPlan.Switches)
+	}
+}
+
+func TestPredict_MultiChipTPUICICollectiveCost(t *testing.T) {
+	v5e4, err := machines.Lookup("ct5lp-hightpu-4t")
+	if err != nil {
+		t.Fatalf("Lookup(ct5lp-hightpu-4t): %v", err)
+	}
+	v6e4, err := machines.Lookup("ct6e-standard-4t")
+	if err != nil {
+		t.Fatalf("Lookup(ct6e-standard-4t): %v", err)
+	}
+	v6e8, err := machines.Lookup("ct6e-standard-8t")
+	if err != nil {
+		t.Fatalf("Lookup(ct6e-standard-8t): %v", err)
+	}
+
+	// Verify ring collective ordering: all_reduce > all_gather, 2x ICI bandwidth on v6e beats v5e, 8-way > 4-way latency.
+	arV5 := iciAllReduceMs(1<<20, 4, v5e4.Interconnect)
+	agV5 := iciAllGatherMs(1<<20, 4, v5e4.Interconnect)
+	arV6 := iciAllReduceMs(1<<20, 4, v6e4.Interconnect)
+	arV6_8 := iciAllReduceMs(1<<20, 8, v6e8.Interconnect)
+	if !(arV5 > agV5 && arV5 > arV6 && arV6_8 > arV6) {
+		t.Errorf("unexpected ICI collective ordering: arV5=%.4f agV5=%.4f arV6=%.4f arV6_8=%.4f", arV5, agV5, arV6, arV6_8)
+	}
+
+	// 32 GB dense model (exceeds 1-chip v5e 16 GiB and 1-chip v6e 32 GiB budgets).
+	model30B := Artifact{
+		DenseBytes:       32e9,
+		DecodeOtherBytes: 32e9,
+		NumLayers:        48,
+		HiddenSize:       4096,
+		VocabSize:        151936,
+		Experts:          map[int]Layer{},
+	}
+
+	pV5_4 := Choose(model30B, machines.ProbeOf(v5e4), nil, nil, nil)
+	pV6_4 := Choose(model30B, machines.ProbeOf(v6e4), nil, nil, nil)
+	pV6_8 := Choose(model30B, machines.ProbeOf(v6e8), nil, nil, nil)
+
+	for _, tc := range []struct {
+		name string
+		plan Plan
+		tp   int32
+		topo string
+	}{
+		{"ct5lp-hightpu-4t", pV5_4, 4, "2x2"},
+		{"ct6e-standard-4t", pV6_4, 4, "2x2"},
+		{"ct6e-standard-8t", pV6_8, 8, "2x4"},
+	} {
+		sp := tc.plan.Sharding
+		if sp == nil || sp.Strategy != planpb.ShardingStrategy_SHARDING_STRATEGY_TENSOR_PARALLEL {
+			t.Fatalf("%s: expected tensor-parallel ShardingPlan, got %+v", tc.name, sp)
+		}
+		if sp.ChipCount != tc.tp || sp.TensorParallelDegree != tc.tp || sp.Topology != tc.topo || len(sp.TensorRules) == 0 {
+			t.Errorf("%s: unexpected ShardingPlan: %+v", tc.name, sp)
+		}
+		if tc.plan.Prediction.Parts["ici"] <= 0 || tc.plan.CostModel.ICICollectiveMs != tc.plan.Prediction.Parts["ici"] {
+			t.Errorf("%s: expected positive ICI cost matching CostModel, parts=%v cm=%+v", tc.name, tc.plan.Prediction.Parts, tc.plan.CostModel)
+		}
+		if tc.plan.CostModel.TensorParallelDegree != int(tc.tp) {
+			t.Errorf("%s: CostModel.TensorParallelDegree = %d, want %d", tc.name, tc.plan.CostModel.TensorParallelDegree, tc.tp)
+		}
+	}
+
+	if !(pV6_8.Prediction.MsPerToken < pV6_4.Prediction.MsPerToken && pV6_4.Prediction.MsPerToken < pV5_4.Prediction.MsPerToken) {
+		t.Errorf("expected 8x v6e (%.2f ms) < 4x v6e (%.2f ms) < 4x v5e (%.2f ms)",
+			pV6_8.Prediction.MsPerToken, pV6_4.Prediction.MsPerToken, pV5_4.Prediction.MsPerToken)
+	}
+
+	// Tiny model where ICI collective latency outweighs 4x HBM speedup stays unsharded.
+	tiny := Artifact{
+		DenseBytes:       50e6,
+		DecodeOtherBytes: 50e6,
+		NumLayers:        32,
+		HiddenSize:       4096,
+		Experts:          map[int]Layer{},
+	}
+	if sp := PlanTPUSharding(tiny, v6e4); sp != nil {
+		t.Errorf("tiny model should stay unsharded on ct6e-standard-4t, got %+v", sp)
+	}
+
+	// KV head divisibility: 4 KV heads cannot split 8-way, so 8-chip host picks 4-way TP with [2, 4] data/model mesh.
+	gqa4 := model30B
+	gqa4.NumAttentionHeads = 32
+	gqa4.NumKeyValueHeads = 4
+	spGQA := PlanTPUSharding(gqa4, v6e8)
+	if spGQA == nil || spGQA.TensorParallelDegree != 4 || len(spGQA.MeshShape) != 2 || spGQA.MeshShape[0] != 2 || spGQA.MeshShape[1] != 4 {
+		t.Errorf("expected 4-way TP with [2,4] mesh for 4 KV heads on 8x v6e, got %+v", spGQA)
+	}
+
+	// When weights exceed 4 chips' HBM and 8-way TP violates KV head divisibility, host must be marked infeasible.
+	gqa4Huge := gqa4
+	gqa4Huge.DenseBytes, gqa4Huge.DecodeOtherBytes = 150e9, 150e9
+	if est := EstimateMachine(gqa4Huge, v6e8, nil, false); est.Fits {
+		t.Errorf("expected 150 GB model with 4 KV heads to be infeasible on 8x v6e: %+v", est)
+	}
+
+	// PredictWithCostModel must clamp TensorParallelDegree to m.GPUCount.
+	oversized := Plan{Sharding: &planpb.ShardingPlan{
+		Strategy:             planpb.ShardingStrategy_SHARDING_STRATEGY_TENSOR_PARALLEL,
+		ChipCount:            16,
+		TensorParallelDegree: 16,
+	}}
+	_, clampedCM := PredictWithCostModel(model30B, oversized, machines.ProbeOf(v6e4), nil, nil)
+	if clampedCM.TensorParallelDegree != v6e4.GPUCount {
+		t.Errorf("TensorParallelDegree = %d, want clamped to %d", clampedCM.TensorParallelDegree, v6e4.GPUCount)
+	}
+
+	// Non-zero StepTokens (from --draft verify artifacts) must not inflate per-token ICI cost.
+	draftModel := model30B
+	draftModel.StepTokens = 8
+	pDraft := Choose(draftModel, machines.ProbeOf(v6e4), nil, nil, nil)
+	if pDraft.CostModel.ICICollectiveMs != pV6_4.CostModel.ICICollectiveMs {
+		t.Errorf("StepTokens=8 changed ICICollectiveMs: got %.6f, want %.6f",
+			pDraft.CostModel.ICICollectiveMs, pV6_4.CostModel.ICICollectiveMs)
 	}
 }
