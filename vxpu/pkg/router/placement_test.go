@@ -184,9 +184,37 @@ func TestBuildAcceleratorPodSpec_TPUAndGPU(t *testing.T) {
 	if _, hasGPU := tpuSpec.Limits[nvidiaGPUResource]; hasGPU {
 		t.Errorf("TPU pod spec must not set %s", nvidiaGPUResource)
 	}
-	if len(tpuSpec.Env) != 0 {
-		t.Errorf("TPU pod spec must not set NVIDIA env vars, got %+v", tpuSpec.Env)
+	wantEnv := func(env []corev1.EnvVar, want map[string]string) {
+		t.Helper()
+		got := make(map[string]string, len(env))
+		for _, e := range env {
+			got[e.Name] = e.Value
+		}
+		if len(got) != len(want) {
+			t.Errorf("pod env = %+v, want %+v", env, want)
+			return
+		}
+		for k, v := range want {
+			if got[k] != v {
+				t.Errorf("pod env[%q] = %q, want %q", k, got[k], v)
+			}
+		}
 	}
+	wantEnv(tpuSpec.Env, map[string]string{
+		"PJRT_DEVICE":  "TPU",
+		"XLA_USE_SPMD": "1",
+	})
+
+	tpu8Spec := buildAcceleratorPodSpec(PlanPlacement("tpu-v5-lite-podslice:2x4", 80_000_000_000))
+	wantEnv(tpu8Spec.Env, map[string]string{
+		"PJRT_DEVICE":  "TPU",
+		"XLA_USE_SPMD": "1",
+	})
+
+	tpu1Spec := buildAcceleratorPodSpec(PlanPlacement("tpu-v6e-slice", 16_000_000_000))
+	wantEnv(tpu1Spec.Env, map[string]string{
+		"PJRT_DEVICE": "TPU",
+	})
 
 	gpuSpec := buildAcceleratorPodSpec(PlanPlacement("nvidia-l4", 16_000_000_000))
 	if got := gpuSpec.NodeSelector[gkeGPUAcceleratorLabel]; got != "nvidia-l4" {

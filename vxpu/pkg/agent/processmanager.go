@@ -154,6 +154,9 @@ type processManager struct {
 	// stageArtifact stages a store artifact reference into a local directory.
 	stageArtifact func(ctx context.Context, ref, destDir string) error
 
+	// tpuChipCount returns the number of Cloud TPU chips accessible to the agent.
+	tpuChipCount func(ctx context.Context) int32
+
 	// mu synchronizes access to the processes table and reaper lifecycle.
 	mu sync.Mutex
 
@@ -336,6 +339,14 @@ func (m *processManager) StartProcess(ctx context.Context, req *pb.StartProcessR
 	env := os.Environ()
 	if cfg.AcceptsPackageDir && m.packageDir != "" {
 		env = append(env, "VXPU_AOTI_CACHE_DIR="+m.packageDir)
+	}
+	if m.tpuChipCount != nil {
+		if chips := m.tpuChipCount(ctx); chips > 0 {
+			env = appendEnvIfUnset(env, "PJRT_DEVICE", "TPU")
+			if chips > 1 {
+				env = appendEnvIfUnset(env, "XLA_USE_SPMD", "1")
+			}
+		}
 	}
 	env = append(env, cfg.Env...)
 	if req.Card != nil {
@@ -1038,4 +1049,14 @@ func (b *tailBuffer) String() string {
 		s = s[len(s)-b.maxBytes:]
 	}
 	return s
+}
+
+func appendEnvIfUnset(env []string, key, value string) []string {
+	prefix := key + "="
+	for _, entry := range env {
+		if strings.HasPrefix(entry, prefix) {
+			return env
+		}
+	}
+	return append(env, prefix+value)
 }
