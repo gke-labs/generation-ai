@@ -20,6 +20,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -62,6 +63,12 @@ type workerSessionStore struct {
 
 	// namespace is the Kubernetes namespace holding WorkerSession objects.
 	namespace string
+
+	// mu guards generation against concurrent updates during configuration.
+	mu sync.RWMutex
+
+	// generation scopes WorkerSession object names and label selectors when non-empty.
+	generation string
 }
 
 func newWorkerSessionStore(client dynamic.Interface, namespace string) *workerSessionStore {
@@ -69,6 +76,22 @@ func newWorkerSessionStore(client dynamic.Interface, namespace string) *workerSe
 		client:    client,
 		namespace: namespace,
 	}
+}
+
+func (st *workerSessionStore) getGeneration() string {
+	st.mu.RLock()
+	defer st.mu.RUnlock()
+	return st.generation
+}
+
+func (st *workerSessionStore) setGeneration(gen string) {
+	st.mu.Lock()
+	st.generation = gen
+	st.mu.Unlock()
+}
+
+func (st *workerSessionStore) objectName(sessionID string) string {
+	return workerSessionObjectNameForGeneration(st.getGeneration(), sessionID)
 }
 
 func (st *workerSessionStore) resource() dynamic.ResourceInterface {
@@ -111,15 +134,25 @@ func (st *workerSessionStore) Create(ctx context.Context, ws *k8sv1alpha1.Worker
 }
 
 func (st *workerSessionStore) Get(ctx context.Context, sessionID string) (*k8sv1alpha1.WorkerSession, error) {
-	u, err := st.resource().Get(ctx, workerSessionObjectName(sessionID), metav1.GetOptions{})
+	gen := st.getGeneration()
+	name := workerSessionObjectNameForGeneration(gen, sessionID)
+	u, err := st.resource().Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
 		return nil, err
 	}
-	return workerSessionFromUnstructured(u)
+	ws, err := workerSessionFromUnstructured(u)
+	if err != nil {
+		return nil, err
+	}
+	if !ownsGenerationLabels(ws.Labels, gen) {
+		return nil, apierrors.NewNotFound(k8sv1alpha1.WorkerSessionGVR.GroupResource(), name)
+	}
+	return ws, nil
 }
 
 func (st *workerSessionStore) List(ctx context.Context) ([]k8sv1alpha1.WorkerSession, error) {
-	list, err := st.resource().List(ctx, metav1.ListOptions{})
+	gen := st.getGeneration()
+	list, err := st.resource().List(ctx, metav1.ListOptions{LabelSelector: generationLabelSelector(gen)})
 	if err != nil {
 		return nil, err
 	}
@@ -128,6 +161,9 @@ func (st *workerSessionStore) List(ctx context.Context) ([]k8sv1alpha1.WorkerSes
 		ws, err := workerSessionFromUnstructured(&list.Items[i])
 		if err != nil {
 			return nil, err
+		}
+		if !ownsGenerationLabels(ws.Labels, gen) {
+			continue
 		}
 		out = append(out, *ws)
 	}
@@ -147,7 +183,7 @@ func (st *workerSessionStore) UpdateStatus(ctx context.Context, ws *k8sv1alpha1.
 }
 
 func (st *workerSessionStore) Delete(ctx context.Context, sessionID string) error {
-	return st.DeleteByName(ctx, workerSessionObjectName(sessionID))
+	return st.DeleteByName(ctx, st.objectName(sessionID))
 }
 
 func (st *workerSessionStore) DeleteByName(ctx context.Context, name string) error {
@@ -205,7 +241,9 @@ func (s *Server) UseWorkerSessionClient(dynClient dynamic.Interface) {
 		s.mu.Unlock()
 		return
 	}
-	s.workerSessionStore = newWorkerSessionStore(dynClient, s.namespace)
+	store := newWorkerSessionStore(dynClient, s.namespace)
+	store.setGeneration(s.generation)
+	s.workerSessionStore = store
 	s.mu.Unlock()
 
 	s.ensureWorkerSessionLoop()
@@ -330,13 +368,15 @@ func (s *Server) persistWorkerSession(ctx context.Context, sessionID string, ses
 	if keepAliveSec <= 0 {
 		keepAliveSec = int64(defaultWorkerSessionKeepAlive / time.Second)
 	}
+	labels := map[string]string{
+		"app.kubernetes.io/part-of": "vxpu-router",
+	}
+	s.applyGenerationLabel(labels)
 	obj := &k8sv1alpha1.WorkerSession{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      workerSessionObjectName(sessionID),
+			Name:      store.objectName(sessionID),
 			Namespace: s.namespace,
-			Labels: map[string]string{
-				"app.kubernetes.io/part-of": "vxpu-router",
-			},
+			Labels:    labels,
 		},
 		Spec: k8sv1alpha1.WorkerSessionSpec{
 			SessionID:        sessionID,

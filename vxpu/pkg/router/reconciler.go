@@ -135,6 +135,10 @@ type InstanceStatus struct {
 	// package compilation without serving an eager fallback plan.
 	CompilingPackages bool
 
+	// CompilingArtifact reports whether a pre-warm entry is waiting on a
+	// background model artifact compile Job before loading can begin.
+	CompilingArtifact bool
+
 	// Upgrading reports whether the reconciler is hot-upgrading the executor from
 	// the eager fallback plan or cutting over to a new vxpu-runtime image.
 	Upgrading bool
@@ -180,7 +184,12 @@ type InstanceDesired struct {
 	RuntimeImage string
 
 	// Request is the load request containing manifest, binding, graphs, and plan.
+	// Nil when a pre-warm entry is waiting on a background compile Job.
 	Request *pb.LoadModelRequest
+
+	// AllowFallback records the optional fallback preference for a pending
+	// pre-warm entry until Request is fetched from modelstore.
+	AllowFallback *bool
 
 	// Golden is the optional golden verification reference file.
 	Golden *planpb.GoldenFile
@@ -581,6 +590,9 @@ func desiredEqual(a, b InstanceDesired, alreadyCompiled bool) bool {
 	if a.Key != b.Key || a.Model != b.Model || a.Commit != b.Commit || a.Artifact != b.Artifact || a.RuntimeImage != b.RuntimeImage || a.ByName != b.ByName || !proto.Equal(a.Golden, b.Golden) {
 		return false
 	}
+	if a.Request == nil && b.Request == nil {
+		return allowFallbackEnabled(a.AllowFallback) == allowFallbackEnabled(b.AllowFallback)
+	}
 	if proto.Equal(a.Request, b.Request) {
 		return true
 	}
@@ -702,6 +714,12 @@ type InstanceSnapshot struct {
 	Key string
 	// Model is the model name or repository recorded in desired state.
 	Model string
+	// Revision is the catalog revision recorded in desired state, when known.
+	Revision string
+	// Commit is the resolved repository commit recorded in desired state, when known.
+	Commit string
+	// Artifact is the compiled artifact reference recorded in desired state, when known.
+	Artifact string
 	// Generation is the current desired generation.
 	Generation int64
 	// Status is the current observed lifecycle status of this instance.
@@ -755,6 +773,9 @@ func (r *ModelReconciler) Snapshot() []InstanceSnapshot {
 		out = append(out, InstanceSnapshot{
 			Key:          key,
 			Model:        inst.desired.Model,
+			Revision:     inst.desired.Revision,
+			Commit:       inst.desired.Commit,
+			Artifact:     inst.desired.Artifact,
 			Generation:   inst.desired.Generation,
 			Status:       st,
 			Endpoint:     inst.endpoint,
@@ -764,6 +785,22 @@ func (r *ModelReconciler) Snapshot() []InstanceSnapshot {
 		return true
 	})
 	return out
+}
+
+func (r *ModelReconciler) deleteWarmPlaceholder(key string) {
+	if !strings.HasPrefix(key, warmKeyPrefix) {
+		return
+	}
+	r.mu.Lock()
+	if inst := r.get(key); inst != nil {
+		inst.desired = nil
+		inst.teardown = false
+		inst.status = InstanceStatus{}
+		inst.notifyLocked()
+		r.instances.Delete(key)
+	}
+	r.limiter.Forget(key)
+	r.mu.Unlock()
 }
 
 // InstancePlan returns the execution plan and graph inputs for one instance key.
@@ -1098,6 +1135,9 @@ func (r *ModelReconciler) Reconcile(ctx context.Context, key string) error {
 	}
 	if st.Phase == InstancePhaseRefused && st.ObservedGeneration == desired.Generation {
 		return nil
+	}
+	if desired.ByName && desired.Request == nil {
+		return r.reconcileWarmCompile(ctx, key, desired)
 	}
 
 	endpoint, agentClient, placement, err := r.resolveEndpoint(ctx, inst, desired)
@@ -1989,7 +2029,49 @@ func (r *ModelReconciler) manifestNeedsAsyncRewrite(manifestJSON string) bool {
 	return json.Unmarshal([]byte(manifestJSON), &m) == nil && len(m.Files) > 0
 }
 
+func (r *ModelReconciler) reconcileWarmCompile(ctx context.Context, key string, desired *InstanceDesired) error {
+	if r.server.weightStore == nil {
+		return status.Error(codes.FailedPrecondition, "models by name need modelstore")
+	}
+	runtimeImg := r.server.instanceRuntimeImage(desired)
+	repo := weightstore.ArtifactRepository(desired.Model)
+	tag := artifactTag(desired.Commit, runtimeImg)
+
+	exists, err := r.server.weightStore.ManifestExists(ctx, repo, tag)
+	if err != nil {
+		return status.Errorf(codes.Unavailable, "%v", err)
+	}
+	if !exists {
+		inProgress, compileErr := r.server.ensureCompileJobForRuntime(ctx, desired.Model, desired.Revision, desired.Commit, repo, tag, runtimeImg)
+		if compileErr != nil {
+			return compileErr
+		}
+		if !inProgress {
+			exists, err = r.server.weightStore.ManifestExists(ctx, repo, tag)
+			if err != nil {
+				return status.Errorf(codes.Unavailable, "%v", err)
+			}
+		}
+		if !exists {
+			r.setStatus(ctx, key, InstanceStatus{
+				Phase:              InstancePhaseLoading,
+				ObservedGeneration: desired.Generation,
+				RuntimeImage:       runtimeImg,
+				CompilingArtifact:  true,
+			})
+			return errInstanceLoading
+		}
+	}
+
+	_, err = r.server.promoteWarmArtifact(ctx, desired.Model, desired.Revision, desired.Commit, repo, tag, runtimeImg, desired.AllowFallback, key)
+	return err
+}
+
 func (r *ModelReconciler) teardownInstance(ctx context.Context, key string, inst *instanceState) error {
+	r.server.forgetInferenceSessions(key)
+	if strings.HasPrefix(key, warmKeyPrefix) {
+		return nil
+	}
 	if r.server.hasLocalAgent() {
 		r.mu.Lock()
 		inst.endpoint, inst.loadedGen, inst.verifiedGen = "", 0, 0
@@ -2000,7 +2082,7 @@ func (r *ModelReconciler) teardownInstance(ctx context.Context, key string, inst
 	if r.server.clientset == nil {
 		return nil
 	}
-	podName := "vxpu-executor-" + key
+	podName := r.server.executorPodName(key)
 	err := r.server.clientset.CoreV1().Pods(r.server.namespace).Delete(ctx, podName, metav1.DeleteOptions{})
 	if err != nil && !apierrors.IsNotFound(err) {
 		return fmt.Errorf("deleting executor pod %s: %w", podName, err)

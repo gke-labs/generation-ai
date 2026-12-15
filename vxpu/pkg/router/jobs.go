@@ -323,7 +323,7 @@ func (s *Server) startCompileForReadyModel(ctx context.Context, model, revision 
 	}
 	repo := weightstore.ArtifactRepository(model)
 	tag := artifactTag(commit, s.runtimeImage())
-	artifact, jobID := repo+":"+tag, compileJobName(repo, tag)
+	artifact, jobID := repo+":"+tag, s.compileJobName(repo, tag)
 
 	exists, err := s.weightStore.ManifestExists(ctx, repo, tag)
 	if err != nil {
@@ -370,7 +370,7 @@ func (s *Server) GetJob(ctx context.Context, req *pb.GetJobRequest) (*pb.Job, er
 	if !isValidDNS1123Label(id) {
 		return nil, status.Errorf(codes.NotFound, "job %q not found", id)
 	}
-	if strings.HasPrefix(id, "vxpu-compile-") && s.clientset != nil {
+	if strings.HasPrefix(id, s.compileJobPrefix()) && s.clientset != nil {
 		if k8sJob, err := s.getCompileJob(ctx, id); err != nil {
 			return nil, err
 		} else if k8sJob != nil {
@@ -414,11 +414,15 @@ func (s *Server) ListJobs(ctx context.Context, req *pb.ListJobsRequest) (*pb.Lis
 		}
 	}
 	if s.clientset != nil {
-		list, err := s.clientset.BatchV1().Jobs(s.namespace).List(ctx, metav1.ListOptions{LabelSelector: "app=vxpu-compile"})
+		list, err := s.clientset.BatchV1().Jobs(s.namespace).List(ctx, metav1.ListOptions{LabelSelector: s.compileJobListSelector()})
 		if err != nil {
 			return nil, status.Errorf(codes.Internal, "listing compile jobs: %v", err)
 		}
+		gen := s.Generation()
 		for i := range list.Items {
+			if !ownsGenerationLabels(list.Items[i].Labels, gen) {
+				continue
+			}
 			job, err := s.observeCompileJob(ctx, &list.Items[i])
 			if err != nil {
 				return nil, err
@@ -487,7 +491,7 @@ func (s *Server) observeModelstoreEntry(ctx context.Context, id, model, rev stri
 		return jobFromModelstoreStatus(id, model, rev, ms, createdAt), nil
 	}
 	repo, tag := weightstore.ArtifactRepository(model), artifactTag(commit, s.runtimeImage())
-	k8sName := compileJobName(repo, tag)
+	k8sName := s.compileJobName(repo, tag)
 	if pending {
 		if job, err := s.cachedArtifactIfPresent(ctx, id, model, rev, commit, repo, tag, ms, createdAt); err != nil || job != nil {
 			return job, err
@@ -590,7 +594,7 @@ func (s *Server) getCompileJob(ctx context.Context, name string) (*batchv1.Job, 
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "reading compile job %s: %v", name, err)
 	}
-	if job.Labels["app"] != "vxpu-compile" {
+	if job.Labels["app"] != "vxpu-compile" || !ownsGenerationLabels(job.Labels, s.Generation()) {
 		return nil, nil
 	}
 	return job, nil
@@ -906,10 +910,11 @@ func (s *Server) replacingJobSnapshot(id string) *pb.Job {
 }
 
 func (s *Server) mergePendingReplacingJobs(byID map[string]*pb.Job) {
+	prefix := s.compileJobPrefix()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for id, p := range s.pendingImports {
-		if strings.HasPrefix(id, "vxpu-compile-") {
+		if strings.HasPrefix(id, prefix) {
 			byID[id] = newImportJob(id, p.model, p.revision, pb.JobPhase_JOB_PHASE_PENDING, "compiling", "Replacing",
 				fmt.Sprintf("replacing previous compile job %s", id), p.createdAt)
 		}

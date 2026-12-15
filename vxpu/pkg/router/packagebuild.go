@@ -160,6 +160,7 @@ func (s *Server) packageCompileJob(name string, req *pb.CompileRequest, reqRef s
 		"app":             labelPackageCompileApp,
 		labelPackageBuild: name,
 	}
+	s.applyGenerationLabel(labels)
 	annotations := map[string]string{
 		"vxpu.gke-labs.dev/model":    req.GetModel(),
 		"vxpu.gke-labs.dev/artifact": req.GetArtifact(),
@@ -238,7 +239,7 @@ func (s *Server) ensurePackageCompileJob(ctx context.Context, req *pb.CompileReq
 	}
 
 	log := klog.FromContext(ctx)
-	name := packageCompileJobName(req, requiredKeys, s.podImageIdentityFor(runtimeImg))
+	name := s.packageCompileJobName(req, requiredKeys, s.podImageIdentityFor(runtimeImg))
 	keys := sortedPackageKeys(req.GetPackages())
 	jobs := s.clientset.BatchV1().Jobs(s.namespace)
 
@@ -318,7 +319,7 @@ func (s *Server) compilePackagesViaAgent(ctx context.Context, agentClient pb.Age
 		return status.Errorf(codes.FailedPrecondition, "cannot compile packages for %s without machine kind and software version", req.GetModel())
 	}
 
-	dedupKey := packageCompileJobName(req, nil, s.podImageIdentity())
+	dedupKey := s.packageCompileJobName(req, nil, s.podImageIdentity())
 	_, err := s.packageBuildDedup().Do(ctx, dedupKey, func() (struct{}, bool, error) {
 		model := req.GetModel()
 		keys := sortedPackageKeys(req.GetPackages())
@@ -411,7 +412,7 @@ func (r *ModelReconciler) ensureLocalPackageBuild(ctx context.Context, instanceK
 		return status.Errorf(codes.FailedPrecondition, "cannot compile packages for %s without machine kind and software version", req.GetModel())
 	}
 
-	buildKey := packageCompileJobName(req, requiredKeys, r.server.podImageIdentity())
+	buildKey := r.server.packageCompileJobName(req, requiredKeys, r.server.podImageIdentity())
 	r.mu.Lock()
 	if r.localBuilds == nil {
 		r.localBuilds = make(map[string]*localPackageBuild)

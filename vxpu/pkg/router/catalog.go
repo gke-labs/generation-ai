@@ -491,7 +491,7 @@ func (s *Server) compileJobForRuntime(model, revision, commit, repo, tag, runtim
 	if revision == "" {
 		revision = "main"
 	}
-	name := compileJobName(repo, tag)
+	name := s.compileJobName(repo, tag)
 	backoff, deadline, ttl := int32(1), int64(3600), int32(86400)
 	annotations := map[string]string{
 		annotationModel:    model,
@@ -502,11 +502,15 @@ func (s *Server) compileJobForRuntime(model, revision, commit, repo, tag, runtim
 		annotationJobKind:  jobKindImport,
 	}
 	s.annotateAgentOverlay(annotations)
+	jobLabels := map[string]string{"app": "vxpu-compile"}
+	s.applyGenerationLabel(jobLabels)
+	podLabels := map[string]string{"app": "vxpu-compile", "vxpu.gke-labs.dev/compile": name}
+	s.applyGenerationLabel(podLabels)
 	job := &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        name,
 			Namespace:   s.namespace,
-			Labels:      map[string]string{"app": "vxpu-compile"},
+			Labels:      jobLabels,
 			Annotations: annotations,
 		},
 		Spec: batchv1.JobSpec{
@@ -514,7 +518,7 @@ func (s *Server) compileJobForRuntime(model, revision, commit, repo, tag, runtim
 			ActiveDeadlineSeconds:   &deadline,
 			TTLSecondsAfterFinished: &ttl,
 			Template: corev1.PodTemplateSpec{
-				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "vxpu-compile", "vxpu.gke-labs.dev/compile": name}},
+				ObjectMeta: metav1.ObjectMeta{Labels: podLabels},
 				Spec: corev1.PodSpec{
 					RestartPolicy: corev1.RestartPolicyNever,
 					Containers: []corev1.Container{{
@@ -559,7 +563,7 @@ func jobFailedAt(job *batchv1.Job, cond batchv1.JobCondition) time.Time {
 // fresh one without sleeping in the caller. If deletion is still completing,
 // AlreadyExists reports compilation in progress so the next pass creates it.
 func (s *Server) replaceCompileJobForRuntime(ctx context.Context, model, revision, commit, repo, tag, runtimeImg string) (bool, error) {
-	name := compileJobName(repo, tag)
+	name := s.compileJobName(repo, tag)
 	jobs := s.clientset.BatchV1().Jobs(s.namespace)
 	background := metav1.DeletePropagationBackground
 	if err := jobs.Delete(ctx, name, metav1.DeleteOptions{PropagationPolicy: &background}); err != nil && !errors.IsNotFound(err) {
@@ -583,7 +587,7 @@ func (s *Server) ensureCompileJobForRuntime(ctx context.Context, model, revision
 		return false, status.Error(codes.FailedPrecondition, "compiling models requires an executor image (--image or VXPU_EXECUTOR_IMAGE)")
 	}
 	log := klog.FromContext(ctx)
-	name := compileJobName(repo, tag)
+	name := s.compileJobName(repo, tag)
 	jobs := s.clientset.BatchV1().Jobs(s.namespace)
 
 	current, err := jobs.Get(ctx, name, metav1.GetOptions{})

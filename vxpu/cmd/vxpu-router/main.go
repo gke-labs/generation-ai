@@ -65,6 +65,8 @@ type routerOptions struct {
 	AgentMountMode string `desc:"How to attach --agent-image to pods: image (OCI image volume mount, default) or init (initContainer copy into emptyDir)"`
 	// Namespace is the Kubernetes namespace to use.
 	Namespace string `desc:"The Kubernetes namespace to use"`
+	// Generation is an optional DNS-1123 generation identifier scoping Kubernetes resources owned by this router.
+	Generation string `desc:"Optional generation identifier (DNS-1123 label, up to 16 chars, e.g. v1 or v2) scoping Kubernetes pods, jobs, and WorkerSession CRs owned by this router"`
 	// Accelerator is the GKE accelerator label for the executor pod.
 	Accelerator string `desc:"GKE accelerator label for the executor pod (e.g., nvidia-l4, tpu-v5-lite-podslice, tpu-v6e-slice:2x2)"`
 	// Modelstore is the modelstore URL used to keep weights.
@@ -144,6 +146,10 @@ func parseRouterOptions(flagSet *flag.FlagSet, args []string, lookupEnv func(str
 		return routerOptions{}, machines.PricingOptions{}, err
 	}
 	opts.AgentMountMode = string(mode)
+	opts.Generation, err = router.ParseGeneration(opts.Generation)
+	if err != nil {
+		return routerOptions{}, machines.PricingOptions{}, err
+	}
 	if opts.effectiveRuntimeImage() == "" && opts.Agent == "" {
 		return routerOptions{}, machines.PricingOptions{}, errors.New("no executor image configured; set --image or VXPU_EXECUTOR_IMAGE (or --runtime-image)")
 	}
@@ -244,6 +250,11 @@ func run(ctx context.Context) error {
 
 	runtimeImage := opts.effectiveRuntimeImage()
 	srv := router.NewServer(clientset, namespace, runtimeImage, opts.Accelerator)
+	if opts.Generation != "" {
+		if err := srv.UseGeneration(opts.Generation); err != nil {
+			return err
+		}
+	}
 	if opts.FallbackRuntimeImage != "" {
 		srv.UseFallbackRuntimeImage(opts.FallbackRuntimeImage)
 	}
@@ -275,6 +286,7 @@ func run(ctx context.Context) error {
 	srv.UseStats(opts.TelemetryEvery)
 	pb.RegisterEngineServer(s, srv)
 	pb.RegisterTensorWorkerServer(s, srv)
+	pb.RegisterRouterControlServer(s, srv)
 
 	if opts.AdminPort != 0 {
 		adminLis, err := net.Listen("tcp", fmt.Sprintf(":%d", opts.AdminPort))
@@ -338,7 +350,7 @@ func run(ctx context.Context) error {
 		s.Stop()
 	}()
 
-	log.Info("Starting vxpu-router gRPC server", "port", opts.Port, "namespace", namespace,
+	log.Info("Starting vxpu-router gRPC server", "port", opts.Port, "namespace", namespace, "generation", opts.Generation,
 		"runtimeImage", runtimeImage, "fallbackRuntimeImage", opts.FallbackRuntimeImage, "agentImage", opts.AgentImage, "agentMountMode", opts.AgentMountMode,
 		"accelerator", opts.Accelerator, "localAgent", opts.Agent, "externalExecutors", opts.ExternalExecutor, "agentMTLS", agentCreds != nil)
 	if err := s.Serve(lis); err != nil {

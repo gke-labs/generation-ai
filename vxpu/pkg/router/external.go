@@ -167,7 +167,6 @@ func (s *Server) executorEndpoint(ctx context.Context, modelKey string) (string,
 // executors that held its experts.
 func (s *Server) forgetModel(modelKey, endpoint string) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.releaseHelpersLocked(endpoint) // the executors holding its engine's experts
 	if addr, ok := s.modelEndpoint[modelKey]; ok && s.externalModel[addr] == modelKey {
 		delete(s.externalModel, addr)
@@ -181,4 +180,6 @@ func (s *Server) forgetModel(modelKey, endpoint string) {
 			delete(s.loadedTags, tag)
 		}
 	}
+	s.mu.Unlock()
+	s.forgetInferenceSessions(modelKey)
 }

@@ -849,6 +849,54 @@ runtime image:
    compiles only when a client first loads it. Once active models finish
    cutting over, the operator clears `--fallback-runtime-image`.
 
+**Generation-scoped resource isolation and `RouterControl` (#1190).** To roll
+out all vXPU components (`vxpu-router`, `vxpu-agent`, `vxpu-executor`, and
+`vxpu-compiler`) together as one versioned generation without internal version
+skew, two `vxpu-router` generations (such as `v1` and `v2`) can coexist in the
+same Kubernetes namespace. Setting `--generation` (`VXPU_GENERATION`) to a
+DNS-1123 label of at most 16 characters scopes every Kubernetes resource owned
+by that router:
+
+- **Executor pods** use the name `vxpu-executor-<generation>-<modelID>` (and
+  `vxpu-executor-<generation>-worker` for `TensorWorker`) and carry the label
+  `vxpu.gke-labs.dev/generation=<generation>`. Pod lookup, adoption, and
+  teardown match only pods with the router's generation label.
+- **Compile Jobs** use `vxpu-compile-<generation>-<hash>` and package compile
+  Jobs use `vxpu-pkg-<generation>-<hash>`. Both the Job and its pod template
+  carry `vxpu.gke-labs.dev/generation=<generation>`. `ListJobs` selects jobs
+  with that generation label, and `GetJob` ignores jobs owned by other
+  generations.
+- **`WorkerSession` CRs** use `ws-<generation>-<sessionID>` (or
+  `ws-<generation>-h-<hash>`) and carry
+  `vxpu.gke-labs.dev/generation=<generation>`. Their `spec.podName` points to
+  the generation-scoped worker pod, and `WorkerSession` listing and
+  reconciliation select only objects matching that generation label.
+- **Unscoped dev setups** omit `--generation`. The router keeps legacy
+  unprefixed resource names and selects only resources that lack
+  `vxpu.gke-labs.dev/generation`.
+
+Each `vxpu-router` serves the `RouterControl` gRPC service on its main port
+alongside `Engine` and `TensorWorker` so a front routing layer (`vxpu-gateway`)
+or rollout controller can pre-warm a new generation and drain an old one:
+
+- **`GetGenerationStatus`** returns a read-only in-memory snapshot containing
+  the generation identifier, target runtime image, every active or loading
+  model instance (`phase`, `ready`, `serving_fallback`, `compiling`,
+  `last_error`, and per-model session counts), and total
+  `active_inference_sessions`, `in_flight_inference_requests`, and
+  `active_worker_sessions`. Inference sessions are recorded on `NewSession`,
+  track in-flight `Chat` and `Generate` turns, drop on executor `NotFound` or
+  model teardown, and expire after the idle keep-alive window so a rollout
+  controller can observe when an old generation drains to zero.
+- **`WarmModel`** triggers non-blocking pre-warming of a registered model on
+  the target generation. If the compiled artifact already exists in modelstore,
+  `WarmModel` fetches it and registers desired state with `ModelReconciler`
+  without waiting for the executor load to finish. If the artifact is not yet
+  compiled, `WarmModel` creates or observes the generation-scoped compile Job
+  and records a pending warm entry in `ModelReconciler`, which automatically
+  promotes to the real artifact key and loads the executor once compilation
+  finishes.
+
 When a client asks by name for a model whose weights exist in modelstore
 without a compiled artifact for the current runtime image, the router
 reads the deterministic compile Job from Kubernetes on each request. If

@@ -59,9 +59,13 @@ type Server struct {
 	pb.UnimplementedEngineServer
 	pb.UnimplementedExecutorServer
 	pb.UnimplementedTensorWorkerServer
+	pb.UnimplementedRouterControlServer
 	clientset kubernetes.Interface
 	namespace string
 	imageName string
+	// generation is an optional DNS-1123 identifier scoping Kubernetes pods,
+	// jobs, and WorkerSession CRs owned by this router, guarded by mu.
+	generation string
 	// fallbackImageName is an optional previous vxpu-runtime image whose
 	// compiled artifacts already exist in modelstore and keep serving while
 	// artifacts compile for imageName in the background.
@@ -155,6 +159,13 @@ type Server struct {
 	workerCreateTimeout time.Duration
 	// workerSessions maps each active TensorWorker session ID to its backend worker target.
 	workerSessions collections.ConcurrentHashMap[string, *workerSession]
+	// inferenceSessions maps each active inference session ID (<modelKey>:<backendSessionID>)
+	// to its activity timestamps and in-flight turn counter for rollout drain reporting.
+	inferenceSessions collections.ConcurrentHashMap[string, *inferenceSession]
+	// inferenceSessionKeepAlive overrides the idle expiry duration for inference session tracking when positive.
+	inferenceSessionKeepAlive time.Duration
+	// inferenceSessionNow supplies the current time for inference session lifecycle calculations (defaults to time.Now).
+	inferenceSessionNow func() time.Time
 	// workerSessionStore persists active TensorWorker sessions as Kubernetes WorkerSession objects.
 	workerSessionStore *workerSessionStore
 	// workerSessionKeepAlive overrides the idle expiry duration for WorkerSession objects when positive.
@@ -345,7 +356,6 @@ func (s *Server) hasLocalAgent() bool {
 
 func (s *Server) forgetLocalModel(modelKey string) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	delete(s.vocabs, modelKey)
 	delete(s.instanceMetrics, modelKey)
 	for tag, key := range s.loadedTags {
@@ -353,6 +363,8 @@ func (s *Server) forgetLocalModel(modelKey string) {
 			delete(s.loadedTags, tag)
 		}
 	}
+	s.mu.Unlock()
+	s.forgetInferenceSessions(modelKey)
 }
 
 // UseAgentCredentials sets the gRPC transport credentials used when dialing
@@ -702,6 +714,9 @@ func (s *Server) executorAnnotations(p Placement, runtimeImg, storeURL string, a
 }
 
 func (s *Server) executorPodMatches(pod *corev1.Pod, p Placement, runtimeImg, storeURL string, agentMTLS bool) bool {
+	if !ownsGenerationLabels(pod.Labels, s.Generation()) {
+		return false
+	}
 	if !placementMatches(pod, p, runtimeImg, storeURL, agentMTLS) {
 		return false
 	}
@@ -774,7 +789,7 @@ func (s *Server) getOrStartPodWithRuntime(ctx context.Context, modelID string, w
 		return "", fmt.Errorf("no executor image configured on router")
 	}
 
-	podName := "vxpu-executor-" + modelID
+	podName := s.executorPodName(modelID)
 
 	// Check if pod already exists
 	pod, err := s.clientset.CoreV1().Pods(s.namespace).Get(ctx, podName, metav1.GetOptions{})
@@ -784,6 +799,9 @@ func (s *Server) getOrStartPodWithRuntime(ctx context.Context, modelID string, w
 				return "", errNoExecutor
 			}
 			return "", fmt.Errorf("failed to get pod: %w", err)
+		}
+		if !ownsGenerationLabels(pod.Labels, s.Generation()) {
+			return "", errNoExecutor
 		}
 		if pod.Status.Phase == corev1.PodRunning && pod.Status.PodIP != "" {
 			return pod.Status.PodIP, nil
@@ -955,14 +973,16 @@ func (s *Server) getOrStartPodWithRuntime(ctx context.Context, modelID string, w
 		}
 
 		automountServiceAccountToken := false
+		podLabels := map[string]string{
+			"app":      "vxpu-executor",
+			"model-id": modelID,
+		}
+		s.applyGenerationLabel(podLabels)
 		newPod := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:      podName,
-				Namespace: s.namespace,
-				Labels: map[string]string{
-					"app":      "vxpu-executor",
-					"model-id": modelID,
-				},
+				Name:        podName,
+				Namespace:   s.namespace,
+				Labels:      podLabels,
 				Annotations: s.executorAnnotations(placement, runtimeImg, storeURL, agentMTLS),
 			},
 			Spec: corev1.PodSpec{
@@ -1520,6 +1540,7 @@ func (s *Server) NewSession(ctx context.Context, req *pb.NewSessionRequest) (*pb
 	}
 
 	wrappedSessionID := fmt.Sprintf("%s:%s", modelKey, sessResp.SessionId)
+	s.recordInferenceSession(wrappedSessionID, modelKey)
 	log.Info("Successfully created routed session", "wrapped_session_id", wrappedSessionID, "serving_fallback", servingFallback)
 	return &pb.NewSessionResponse{
 		SessionId:       wrappedSessionID,
@@ -1530,7 +1551,7 @@ func (s *Server) NewSession(ctx context.Context, req *pb.NewSessionRequest) (*pb
 
 // proxyChat forwards a ChatRequest to the executor via ExecuteChat, sampling telemetry
 // for stats if configured.
-func (s *Server) proxyChat(ctx context.Context, modelKey, backendSessionID string, chatReq *pb.ChatRequest, telemetry pb.Telemetry) (*pb.ExecuteChatResponse, error) {
+func (s *Server) proxyChat(ctx context.Context, modelKey, backendSessionID string, chatReq *pb.ChatRequest, telemetry pb.Telemetry) (resp *pb.ExecuteChatResponse, err error) {
 	if s.reconciler != nil && !s.isExternalModel(modelKey) {
 		endTurn, ok := s.reconciler.BeginRequest(modelKey)
 		if !ok {
@@ -1538,6 +1559,10 @@ func (s *Server) proxyChat(ctx context.Context, modelKey, backendSessionID strin
 		}
 		defer endTurn()
 	}
+	endSession := s.beginInferenceSessionTurn(modelKey, backendSessionID)
+	defer func() {
+		endSession(err)
+	}()
 	endpoint, err := s.executorEndpoint(ctx, modelKey)
 	if err != nil {
 		return nil, err
@@ -1558,7 +1583,7 @@ func (s *Server) proxyChat(ctx context.Context, modelKey, backendSessionID strin
 	if recorded && !asked && s.stats.sampleTelemetry() {
 		backend.Telemetry = pb.Telemetry_TELEMETRY_SUMMARY
 	}
-	resp, err := client.ExecuteChat(ctx, backend)
+	resp, err = client.ExecuteChat(ctx, backend)
 	if err != nil {
 		return nil, err
 	}
@@ -1628,7 +1653,7 @@ func (s *Server) ExecuteChat(ctx context.Context, req *pb.ExecuteChatRequest) (*
 
 // proxyGenerate forwards a GenerateRequest to the executor via Execute, sampling telemetry
 // for stats if configured, and yielding each ExecuteResponse to send.
-func (s *Server) proxyGenerate(ctx context.Context, modelKey, backendSessionID string, genReq *pb.GenerateRequest, telemetry pb.Telemetry, recordRun bool, profileDecodeSteps int32, send func(*pb.ExecuteResponse) error) error {
+func (s *Server) proxyGenerate(ctx context.Context, modelKey, backendSessionID string, genReq *pb.GenerateRequest, telemetry pb.Telemetry, recordRun bool, profileDecodeSteps int32, send func(*pb.ExecuteResponse) error) (err error) {
 	if s.reconciler != nil && !s.isExternalModel(modelKey) {
 		endTurn, ok := s.reconciler.BeginRequest(modelKey)
 		if !ok {
@@ -1636,6 +1661,10 @@ func (s *Server) proxyGenerate(ctx context.Context, modelKey, backendSessionID s
 		}
 		defer endTurn()
 	}
+	endSession := s.beginInferenceSessionTurn(modelKey, backendSessionID)
+	defer func() {
+		endSession(err)
+	}()
 	endpoint, err := s.executorEndpoint(ctx, modelKey)
 	if err != nil {
 		return err

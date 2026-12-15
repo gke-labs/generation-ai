@@ -79,3 +79,15 @@ func (m *ConcurrentHashMap[K, V]) DeleteFunc(fn func(K, V) bool) {
 		}
 	}
 }
+
+// Range calls fn sequentially for each key and value present in the map under a
+// read lock. If fn returns false, Range stops iterating.
+func (m *ConcurrentHashMap[K, V]) Range(fn func(K, V) bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for k, v := range m.entries {
+		if !fn(k, v) {
+			return
+		}
+	}
+}

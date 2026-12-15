@@ -341,7 +341,7 @@ func (s *Server) CreateSession(ctx context.Context, req *pb.CreateSessionRequest
 
 	var podName string
 	if !s.hasLocalAgent() && s.clientset != nil {
-		podName = "vxpu-executor-" + workerPodID
+		podName = s.executorPodName(workerPodID)
 	}
 	now := s.workerSessionNowTime()
 	sess := newWorkerSession(endpoint, agentHost, podName, resp.GetDevice(), s.effectiveWorkerSessionKeepAlive(), now, now)

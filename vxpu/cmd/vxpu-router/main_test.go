@@ -308,6 +308,16 @@ func TestParseRouterOptionsValidation(t *testing.T) {
 			},
 			wantErr: "invalid agent mount mode",
 		},
+		{
+			name:    "invalid generation uppercase",
+			args:    []string{"--image=exec:v1", "--generation=V1"},
+			wantErr: "invalid generation",
+		},
+		{
+			name:    "invalid generation too long",
+			args:    []string{"--image=exec:v1", "--generation=gen-0123456789abcdef"},
+			wantErr: "invalid generation",
+		},
 	}
 
 	for _, tc := range cases {
@@ -330,10 +340,14 @@ func TestParseRouterOptionsSplitImages(t *testing.T) {
 		"VXPU_FALLBACK_RUNTIME_IMAGE": "gcr.io/test/vxpu-runtime:v1",
 		"VXPU_AGENT_IMAGE":            "gcr.io/test/vxpu-agent:v7",
 		"VXPU_AGENT_MOUNT_MODE":       "init",
+		"VXPU_GENERATION":             "v2",
 	}
 	opts, _, err := parseRouterOptions(newTestFlagSet(), nil, envLookup(env))
 	if err != nil {
 		t.Fatalf("parseRouterOptions(split env): %v", err)
+	}
+	if opts.Generation != "v2" {
+		t.Errorf("Generation = %q, want %q", opts.Generation, "v2")
 	}
 	if opts.effectiveRuntimeImage() != "gcr.io/test/vxpu-runtime:v2" {
 		t.Errorf("effectiveRuntimeImage = %q, want %q", opts.effectiveRuntimeImage(), "gcr.io/test/vxpu-runtime:v2")
