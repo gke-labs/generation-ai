@@ -187,6 +187,7 @@ class ExecutorServicer(vxpu_pb2_grpc.ExecutorServicer):
                 speculation.check_plan_compatibility(plan_file, plan_cfg)
                 if plan_file.programs:
                     segments.check_plan(plan_file, self.device, plan_cfg["aoti_cache_dir"])
+                xla_runtime.check_sharding_plan(plan_file, self.device)
                 binding_doc = None
                 if request.binding_json and (
                     plan_file.HasField("kv_page_pool")
@@ -636,12 +637,11 @@ class ExecutorServicer(vxpu_pb2_grpc.ExecutorServicer):
             context.abort(grpc.StatusCode.INTERNAL, str(e))
 
 
-def _default_device() -> str:
+def default_device() -> str:
     if torch.cuda.is_available():
         return "cuda"
-    xla_dev = xla_runtime.try_default_xla_device()
-    if xla_dev is not None:
-        return str(xla_dev)
+    if xla_runtime.is_torch_xla_available():
+        return "tpu"
     return "cpu"
 
 
@@ -649,9 +649,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", default="[::]", help="host address to bind")
     parser.add_argument("--port", type=int, default=50051)
-    parser.add_argument(
-        "--device",
-        default=_default_device())
+    parser.add_argument("--device", default=None)
     parser.add_argument("--keep-alive", type=int, default=3600,
                         help="seconds to keep an idle model loaded")
     parser.add_argument(
@@ -665,11 +663,12 @@ def main() -> None:
         help="directory containing ca.crt, tls.crt, and tls.key for coordinator mTLS; empty serves plaintext",
     )
     args = parser.parse_args()
+    device = args.device if args.device is not None else default_device()
 
     server_mtls: mtls.ServerMTLS | None = (
         mtls.load_server_mtls(args.tls_dir) if args.tls_dir else None
     )
-    print(f"[vxpu] executor on {args.host}:{args.port} (device={args.device}, "
+    print(f"[vxpu] executor on {args.host}:{args.port} (device={device}, "
           f"keep-alive={args.keep_alive}s, "
           f"threads={torch.get_num_threads()}, "
           f"mtls={server_mtls is not None})",
@@ -690,7 +689,7 @@ def main() -> None:
         options=options,
     )
     vxpu_pb2_grpc.add_ExecutorServicer_to_server(
-        ExecutorServicer(device=args.device,
+        ExecutorServicer(device=device,
                          keep_alive_s=args.keep_alive,
                          work_dir=args.work_dir), server)
     bind_addr = f"{args.host}:{args.port}"

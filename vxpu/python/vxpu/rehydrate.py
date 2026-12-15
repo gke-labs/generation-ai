@@ -841,7 +841,7 @@ def strip_asserts(module):
     return removed
 
 
-def load_program(graph_path, tensors, device):
+def load_program(graph_path, tensors, device, sharding=None):
     """Load an exported program or reuse an existing one. Place real tensors into it, and retarget them to the device."""
     if isinstance(graph_path, torch.export.ExportedProgram):
         exported = graph_path
@@ -854,16 +854,21 @@ def load_program(graph_path, tensors, device):
         # fp8 modules declare float32). Cast as from_pretrained would.
         expected = exported.state_dict.get(fqn, exported.constants.get(fqn))
         bytes_like = (torch.int8, torch.uint8)
+        replaced = False
         if (isinstance(expected, torch.Tensor) and expected.dtype != tensor.dtype
                 and expected.dtype in bytes_like and tensor.dtype in bytes_like):
             # Packed fp4 weights: the checkpoint says int8, the graph
             # keeps them as uint8 bytes. Same bytes, no cast.
             tensor = tensor.view(expected.dtype)
+            replaced = True
         elif (isinstance(expected, torch.Tensor)
                 and expected.dtype != tensor.dtype
                 and expected.is_floating_point()
                 and tensor.is_floating_point()):
             tensor = tensor.to(expected.dtype)
+            replaced = True
+        if replaced and sharding is not None:
+            sharding.shard_tensor(fqn, tensor)
         if fqn in exported.state_dict:
             exported.state_dict[fqn] = torch.nn.Parameter(
                 tensor, requires_grad=False)
@@ -885,6 +890,12 @@ def load_program(graph_path, tensors, device):
         {k: fix(v) for k, v in ex_kwargs.items()})
 
     exported = move_to_device_pass(exported, device)
+    if sharding is not None:
+        placed_fqns = set(tensors)
+        for table in (exported.state_dict, exported.constants):
+            for fqn, val in table.items():
+                if fqn not in placed_fqns and isinstance(val, torch.Tensor):
+                    sharding.shard_tensor(fqn, val)
     if device == "cpu":
         cpu_compat(exported)
     return exported

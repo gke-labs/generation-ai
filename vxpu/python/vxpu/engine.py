@@ -260,6 +260,7 @@ def fetch_bound_tensors(
     max_queue_items: int = PREFETCH_MAX_ITEMS,
     max_queue_bytes: int = PREFETCH_MAX_BYTES,
     pin_memory_max_bytes: int = PIN_MEMORY_MAX_BYTES,
+    sharding: xla_runtime.SPMDSharding | None = None,
 ) -> float:
     """Fetches bound tensors with coalesced range reads and copies them to device.
 
@@ -283,6 +284,7 @@ def fetch_bound_tensors(
     def device_copy_worker() -> None:
         nonlocal in_flight_items, in_flight_bytes
         pinned_since_sync = 0
+        sharded_since_sync = 0
         ctx = torch.cuda.stream(stream) if stream else contextlib.nullcontext()
         with ctx:
             while True:
@@ -321,8 +323,15 @@ def fetch_bound_tensors(
                             stream.synchronize()
                             pinned_since_sync = 0
                     else:
-                        shared[fqn] = tensor.to(device)
+                        device_tensor = tensor.to(device)
                         tensor = None
+                        if sharding is not None:
+                            sharding.shard_tensor(fqn, device_tensor)
+                            sharded_since_sync += nbytes
+                            if sharded_since_sync >= max_queue_bytes:
+                                xla_runtime.sync()
+                                sharded_since_sync = 0
+                        shared[fqn] = device_tensor
                     if bytes_callback:
                         bytes_callback(downloaded)
                 except Exception as e:  # noqa: BLE001
@@ -338,6 +347,11 @@ def fetch_bound_tensors(
         if stream and not copy_error:
             try:
                 stream.synchronize()
+            except Exception as e:  # noqa: BLE001
+                copy_error.append(e)
+        if sharding is not None and sharded_since_sync > 0 and not copy_error:
+            try:
+                xla_runtime.sync()
             except Exception as e:  # noqa: BLE001
                 copy_error.append(e)
 
@@ -405,21 +419,33 @@ def fetch_bound_tensors(
 
 
 def fetch_stacked_tensors(stacked, tensors_manifest, files, shared, device, cas_dir=None,
-                          stop_event=None, bytes_callback=None):
+                          stop_event=None, bytes_callback=None,
+                          sharding: xla_runtime.SPMDSharding | None = None):
     """Fetch stacked parameters assembled from checkpoint per-expert tensors."""
     if not stacked:
         return 0.0
     t_start = time.time()
+    sharded_since_sync = 0
     try:
         for fqn, tensor, downloaded in fetch_stacked_batch(
             stacked, tensors_manifest, files, cas_dir=cas_dir, stop_event=stop_event
         ):
             if stop_event is not None and stop_event.is_set():
                 return time.time() - t_start
-            shared[fqn] = tensor.to(device)
+            nbytes = tensor.numel() * tensor.element_size()
+            device_tensor = tensor.to(device)
             del tensor
+            if sharding is not None:
+                sharding.shard_tensor(fqn, device_tensor)
+                sharded_since_sync += nbytes
+                if sharded_since_sync >= PREFETCH_MAX_BYTES:
+                    xla_runtime.sync()
+                    sharded_since_sync = 0
+            shared[fqn] = device_tensor
             if bytes_callback:
                 bytes_callback(downloaded)
+        if sharding is not None and sharded_since_sync > 0:
+            xla_runtime.sync()
     except RuntimeError:
         if stop_event is None or not stop_event.is_set():
             raise
@@ -431,6 +457,7 @@ def _allocate_empty_weights(
     probe_meta: Mapping[str, Any],
     shared: dict[str, torch.Tensor],
     device: str | torch.device,
+    sharding: xla_runtime.SPMDSharding | None = None,
 ) -> None:
     """Allocates uninitialized device tensors for bound and stacked weights without fetching blobs.
 
@@ -452,12 +479,16 @@ def _allocate_empty_weights(
             if not isinstance(meta, torch.Tensor):
                 meta = alias_metas.get(fqn)
             if isinstance(meta, torch.Tensor):
-                shared[fqn] = torch.empty(meta.shape, dtype=meta.dtype, device=device)
+                tensor = torch.empty(meta.shape, dtype=meta.dtype, device=device)
+                if sharding is not None:
+                    sharding.shard_tensor(fqn, tensor)
+                shared[fqn] = tensor
 
 
 def load_dense_decode(artifact_dir, manifest, binding, config, device, cas_dir=None,
                       stop_event=None, bytes_callback=None, copy_worker_hook=None,
-                      program_name="decode.pt2", load_weights=True):
+                      program_name="decode.pt2", load_weights=True,
+                      sharding: xla_runtime.SPMDSharding | None = None):
     """Load the decode (or verify) program and dense weights without external expert banks.
 
     Uses the engine's 16-way concurrent fetch and dedicated CUDA stream copy
@@ -479,6 +510,7 @@ def load_dense_decode(artifact_dir, manifest, binding, config, device, cas_dir=N
                     stop_event=stop_event,
                     bytes_callback=bytes_callback,
                     copy_worker_hook=copy_worker_hook,
+                    sharding=sharding,
                 )
                 t_s = 0.0
                 if binding.get("stacked"):
@@ -491,6 +523,7 @@ def load_dense_decode(artifact_dir, manifest, binding, config, device, cas_dir=N
                         cas_dir=cas_dir,
                         stop_event=stop_event,
                         bytes_callback=bytes_callback,
+                        sharding=sharding,
                     )
                 return t_b, t_s
 
@@ -506,10 +539,13 @@ def load_dense_decode(artifact_dir, manifest, binding, config, device, cas_dir=N
         probe_meta = {**probe.state_dict, **probe.constants}
         t_probe = time.time() - t_probe_start
         timing_bound, timing_stacked = 0.0, 0.0
-        _allocate_empty_weights(binding, probe_meta, shared, device)
+        _allocate_empty_weights(binding, probe_meta, shared, device, sharding=sharding)
 
     for fqn in binding.get("derived", []):
-        shared[fqn] = derived_tensor(fqn, probe_meta[fqn], config).to(device)
+        tensor = derived_tensor(fqn, probe_meta[fqn], config).to(device)
+        if sharding is not None:
+            sharding.shard_tensor(fqn, tensor)
+        shared[fqn] = tensor
     for fqn in binding.get("unused", []):
         meta = probe_meta[fqn]
         shared[fqn] = torch.empty(0, dtype=meta.dtype, device=device)
@@ -521,12 +557,16 @@ def load_dense_decode(artifact_dir, manifest, binding, config, device, cas_dir=N
         fqn: torch.zeros(shape, dtype=dtype, device=device)
         for fqn, (shape, dtype) in state_specs.items()
     }
+    if sharding is not None:
+        for fqn, tensor in scratch.items():
+            sharding.shard_tensor(fqn, tensor)
+        xla_runtime.sync()
     tensors = {**shared, **scratch}
     aliases = binding.get("aliases", {})
     tensors.update({alias: tensors[canonical]
                     for alias, canonical in aliases.items()
                     if canonical in tensors})
-    decode = load_program(probe, tensors, device).module()
+    decode = load_program(probe, tensors, device, sharding=sharding).module()
     return decode, shared, state_specs, scratch, probe, t_probe, timing_bound, timing_stacked
 
 
@@ -576,6 +616,9 @@ class Engine:
 
         self.artifact_dir = artifact_dir
         self._is_xla = xla_runtime.is_xla_device_name(str(device))
+        self._sharding: xla_runtime.SPMDSharding | None = xla_runtime.activate_spmd(
+            plan, str(device)
+        )
         if self._is_xla:
             self.device = str(xla_runtime.resolve_device(str(device)))
             self._plan_device = "tpu"
@@ -730,6 +773,11 @@ class Engine:
                     "physical KV page count instructed by PlanFile.kv_page_pool",
                 )
             self._kv_pool = paged_kv.KVPagePool(self._paged_kv_spec, kv_num_pages, self.device)
+            if self._sharding is not None:
+                self._sharding.shard_tensor("k_pool", self._kv_pool.k_pool)
+                self._sharding.shard_tensor("v_pool", self._kv_pool.v_pool)
+                self._sharding.shard_tensor("block_table", self._kv_pool.block_table)
+                xla_runtime.sync()
 
         self.sessions = {}
         self._next_id = 0
@@ -778,7 +826,8 @@ class Engine:
              self._timing_bound, self._timing_stacked) = load_dense_decode(
                 artifact_dir, self.manifest, self.binding, self.config, self.device,
                 cas_dir=cas_dir, stop_event=stop_event, bytes_callback=on_bytes,
-                copy_worker_hook=self._copy_worker_hook)
+                copy_worker_hook=self._copy_worker_hook,
+                sharding=self._sharding)
 
             if f_external is not None and f_external.done() and f_external.exception() is not None:
                 raise f_external.exception()
@@ -1168,10 +1217,10 @@ class Engine:
                         if canonical in tensors})
         self._prefill = load_program(
             os.path.join(self.artifact_dir, "prefill.pt2"),
-            tensors, self.device).module()
+            tensors, self.device, sharding=self._sharding).module()
         self._decode = load_program(
             probe,
-            tensors, self.device).module()
+            tensors, self.device, sharding=self._sharding).module()
         if self._kv_pool is None:
             shared = share_state(self._prefill, self._decode,
                                  self.binding["state"])
@@ -1180,7 +1229,7 @@ class Engine:
             spec = self._speculation.spec
             self._verify = load_program(
                 os.path.join(self.artifact_dir, spec.verify_program),
-                tensors, self.device).module()
+                tensors, self.device, sharding=self._sharding).module()
             if self._kv_pool is None:
                 verify_shared = share_state(
                     self._prefill, self._verify, self.binding["state"])
@@ -1201,12 +1250,15 @@ class Engine:
             else:
                 self._draft = load_program(
                     os.path.join(self.artifact_dir, spec.draft_program),
-                    tensors, self.device).module()
+                    tensors, self.device, sharding=self._sharding).module()
                 if self._kv_pool is None:
                     draft_shared = share_state(
                         self._prefill, self._draft, self.binding["state"])
                     assert draft_shared > 0, "prefill/draft share no cache state"
         self._bind(scratch)  # aliases -> the canonical tensors, all graphs
+        if self._sharding is not None:
+            xla_runtime.sync()
+            self.plan.note(f"tpu spmd: {self._sharding.describe()}")
         self._decode_run = self._decode
         self._verify_run = self._verify
         self._prefill_run = self._prefill
@@ -1415,10 +1467,13 @@ class Engine:
             if session is None:
                 session = self.sessions[session_id] = {
                     "id": session_id, "messages": [], "cached_ids": [], "pages": [],
-                    "state": {fqn: torch.zeros(shape, dtype=dtype, device=self.device)
-                              for fqn, (shape, dtype) in self.state_specs.items()}}
+                    "state": self._new_state()}
             self._bind_session(session)
             values = {k: v.to(self.device) if isinstance(v, torch.Tensor) else v for k, v in values.items()}
+            if self._sharding is not None:
+                for v in values.values():
+                    if isinstance(v, torch.Tensor):
+                        self._sharding.replicate_tensor(v)
             with self.external_scope():
                 out = (self._decode_run if phase == "decode" else self._prefill_run)(**values)
                 if self._is_xla:
@@ -1480,6 +1535,25 @@ class Engine:
 
         return _run
 
+    def _new_state(self) -> dict[str, torch.Tensor]:
+        """Allocates zeroed session state buffers and applies planned SPMD sharding."""
+        state = {
+            fqn: torch.zeros(shape, dtype=dtype, device=self.device)
+            for fqn, (shape, dtype) in self.state_specs.items()
+        }
+        if self._sharding is not None and state:
+            for fqn, tensor in state.items():
+                self._sharding.shard_tensor(fqn, tensor)
+            xla_runtime.sync()
+        return state
+
+    def _replicate_step_inputs(
+        self, input_ids: torch.Tensor, cache_position: torch.Tensor
+    ) -> None:
+        if self._sharding is not None:
+            self._sharding.replicate_tensor(input_ids)
+            self._sharding.replicate_tensor(cache_position)
+
     def _reset_state(self, session):
         """Zero a session's state tensors in place (the graphs stay bound),
         here and in the ranges after this engine's (#387)."""
@@ -1532,6 +1606,7 @@ class Engine:
     def prefill_step(self, input_ids: torch.Tensor, cache_position: torch.Tensor) -> torch.Tensor:
         """Runs one prefill graph invocation on the currently bound session state."""
         self._ensure_step_pages(cache_position)
+        self._replicate_step_inputs(input_ids, cache_position)
         out = self._prefill_run(input_ids=input_ids, cache_position=cache_position)
         if self._is_xla:
             xla_runtime.sync()
@@ -1540,6 +1615,7 @@ class Engine:
     def decode_step(self, input_ids: torch.Tensor, cache_position: torch.Tensor) -> torch.Tensor:
         """Runs one decode graph invocation on the currently bound session state."""
         self._ensure_step_pages(cache_position)
+        self._replicate_step_inputs(input_ids, cache_position)
         out = self._decode_run(input_ids=input_ids, cache_position=cache_position)
         if self._is_xla:
             xla_runtime.sync()
@@ -1599,10 +1675,7 @@ class Engine:
             self._next_id += 1
             self.sessions[session_id] = {
                 "id": session_id,
-                "state": {
-                    fqn: torch.zeros(shape, dtype=dtype,
-                                     device=self.device)
-                    for fqn, (shape, dtype) in self.state_specs.items()},
+                "state": self._new_state(),
                 "pages": [],
                 "messages": [],
                 # Token ids whose KV entries are in the cache, kept in
@@ -2014,17 +2087,21 @@ class Engine:
             # which produces the same cache state and logits.
             logits = None
             for i in range(new_ids.shape[1]):
+                step_input = new_ids[:, i : i + 1]
+                step_pos = torch.tensor([start + i], device=self.device)
+                self._replicate_step_inputs(step_input, step_pos)
                 logits = self._decode_run(
-                    input_ids=new_ids[:, i : i + 1],
-                    cache_position=torch.tensor([start + i], device=self.device))
+                    input_ids=step_input,
+                    cache_position=step_pos)
                 if self._is_xla:
                     xla_runtime.sync()
             assert logits is not None
         else:
+            prefill_pos = torch.arange(start, total_len, device=self.device)
+            self._replicate_step_inputs(new_ids, prefill_pos)
             logits = self._prefill_run(
                 input_ids=new_ids,
-                cache_position=torch.arange(start, total_len,
-                                            device=self.device))
+                cache_position=prefill_pos)
             if self._is_xla:
                 xla_runtime.sync()
         if (
@@ -2223,9 +2300,12 @@ class Engine:
                             torch.cuda.synchronize(self.device)
                         unprofiled_profile_ms.append((time.perf_counter() - unprof_started) * 1e3)
                     else:
+                        step_input = torch.tensor([[next_id]], device=self.device)
+                        step_pos = torch.tensor([pos], device=self.device)
+                        self._replicate_step_inputs(step_input, step_pos)
                         logits = self._decode_run(
-                            input_ids=torch.tensor([[next_id]], device=self.device),
-                            cache_position=torch.tensor([pos], device=self.device))
+                            input_ids=step_input,
+                            cache_position=step_pos)
                         if self._is_xla:
                             xla_runtime.sync()
                     cached.append(next_id)
