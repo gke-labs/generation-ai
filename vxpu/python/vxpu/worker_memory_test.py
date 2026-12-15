@@ -1,0 +1,594 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# pyright: strict
+
+"""Tests for tiered TensorWorker memory management and swapping."""
+
+from __future__ import annotations
+
+import gc
+from pathlib import Path
+import tempfile
+import time
+from typing import TYPE_CHECKING
+import unittest
+
+if TYPE_CHECKING:
+    import grpc
+    import torch
+    from . import testutil, worker_memory, worker_pb2, worker_pb2_grpc, worker_server
+
+try:
+    import torch
+
+    _has_torch = True
+except ImportError:
+    _has_torch = False
+
+if _has_torch:
+    import grpc
+    from . import testutil, worker_memory, worker_pb2, worker_pb2_grpc, worker_server
+
+
+def _start_worker(
+    device: str,
+    swap_config: worker_memory.SwapConfig,
+    *,
+    keep_alive_s: int = 0,
+) -> tuple[grpc.Server, worker_server.TensorWorkerServicer, grpc.Channel, worker_pb2_grpc.TensorWorkerStub]:
+    server, servicer = worker_server.create_server(
+        max_workers=2,
+        device=device,
+        keep_alive_s=keep_alive_s,
+        swap_config=swap_config,
+    )
+    port = server.add_insecure_port("127.0.0.1:0")
+    server.start()
+    channel = grpc.insecure_channel(f"127.0.0.1:{port}")
+    stub = worker_pb2_grpc.TensorWorkerStub(channel)
+    return server, servicer, channel, stub
+
+
+def _put(
+    stub: worker_pb2_grpc.TensorWorkerStub,
+    sid: str,
+    tensor: torch.Tensor,
+) -> int:
+    resp = stub.PutTensor(
+        worker_pb2.PutTensorRequest(
+            session_id=sid,
+            shape=list(tensor.shape),
+            dtype=worker_server.dtype_to_name(tensor.dtype),
+            data=worker_server.tensor_to_bytes(tensor),
+        )
+    )
+    return int(resp.tensor.handle)
+
+
+def _get(
+    stub: worker_pb2_grpc.TensorWorkerStub,
+    sid: str,
+    handle: int,
+) -> torch.Tensor:
+    resp = stub.GetTensor(worker_pb2.GetTensorRequest(session_id=sid, handle=handle))
+    return worker_server.bytes_to_tensor(
+        resp.data, list(resp.tensor.shape), resp.tensor.dtype, torch.device("cpu")
+    )
+
+
+@unittest.skipUnless(_has_torch, "requires torch")
+class TestWorkerTieredSwapping(unittest.TestCase):
+    """Tests tiered device -> host RAM -> local disk swapping over TensorWorker RPCs."""
+
+    def test_factory_op_budget_and_direct_to_disk_spill(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="vxpu-swap-direct-") as tmp_dir:
+            # Budget holds 1024B on device and 1024B in host RAM.
+            cfg = worker_memory.SwapConfig(
+                device_budget_bytes=1024,
+                host_budget_bytes=1024,
+                spill_dir=tmp_dir,
+            )
+            server, servicer, channel, stub = _start_worker("cpu", cfg)
+            try:
+                sid_a = stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+                sid_b = stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+
+                # Put a 1024B tensor in session A, then create a 1024B tensor via a factory op
+                # (empty input_handles); pin_and_fault must still enforce device_budget_bytes on exit.
+                h_small = _put(stub, sid_a, torch.ones((16, 16), dtype=torch.float32))
+                zeros_resp = stub.RunOp(
+                    worker_pb2.RunOpRequest(
+                        session_id=sid_a,
+                        op="aten.zeros.default",
+                        args=[
+                            worker_pb2.OpArg(
+                                sequence_val=worker_pb2.OpArgList(
+                                    items=[worker_pb2.OpArg(int_val=16), worker_pb2.OpArg(int_val=16)],
+                                    is_tuple=False,
+                                )
+                            )
+                        ],
+                    )
+                )
+                h_factory = int(zeros_resp.result.tensor.handle)
+                self.assertEqual(servicer.memory.handle_tier(sid_a, h_small), worker_memory.Tier.HOST)
+                self.assertEqual(servicer.memory.handle_tier(sid_a, h_factory), worker_memory.Tier.DEVICE)
+                self.assertLessEqual(servicer.memory.stats().device_bytes, 1024)
+
+                # Spilling session B directly to disk must not disturb session A's host-tier tensor.
+                h_b = _put(stub, sid_b, torch.full((16, 16), 3.0, dtype=torch.float32))
+                # Putting h_b evicted h_factory to host and h_small to disk; bring h_small back to host
+                # by freeing h_factory and checking host occupancy before direct spill.
+                stub.FreeTensors(worker_pb2.FreeTensorsRequest(session_id=sid_a, handles=[h_factory]))
+                h_host = _put(stub, sid_a, torch.full((16, 16), 2.0, dtype=torch.float32))
+                # Now h_b (1024B) is in HOST and h_host (1024B) is on DEVICE.
+                self.assertEqual(servicer.memory.handle_tier(sid_b, h_b), worker_memory.Tier.HOST)
+                self.assertEqual(servicer.memory.handle_tier(sid_a, h_host), worker_memory.Tier.DEVICE)
+
+                # spill_session(..., to_disk=True) moves h_host straight to DISK while h_b stays in HOST.
+                self.assertEqual(servicer.spill_session(sid_a, to_disk=True), 1)
+                self.assertEqual(servicer.memory.handle_tier(sid_a, h_host), worker_memory.Tier.DISK)
+                self.assertEqual(servicer.memory.handle_tier(sid_b, h_b), worker_memory.Tier.HOST)
+
+                # Putting an oversized (2048B > host_budget_bytes=1024) tensor spills it straight to DISK
+                # without evicting h_b from HOST.
+                h_big = _put(stub, sid_a, torch.arange(512, dtype=torch.float32))
+                self.assertEqual(servicer.memory.handle_tier(sid_a, h_big), worker_memory.Tier.DISK)
+                self.assertEqual(servicer.memory.handle_tier(sid_b, h_b), worker_memory.Tier.HOST)
+                self.assertTrue(
+                    torch.equal(_get(stub, sid_a, h_big), torch.arange(512, dtype=torch.float32))
+                )
+            finally:
+                channel.close()
+                server.stop(grace=1)
+                servicer.close()
+
+    def test_non_swappable_device_stays_resident_and_alias_bytes_deduplicated(self) -> None:
+        cfg = worker_memory.SwapConfig(device_budget_bytes=64, host_budget_bytes=0)
+        mgr = worker_memory.TensorMemoryManager(cfg)
+        try:
+            # Non-CUDA/CPU tensors (such as XLA or meta) stay device-resident even with a tight budget.
+            meta_t = torch.empty((16, 16), dtype=torch.float32, device="meta")
+            mgr.store("s_meta", 1, meta_t)
+            self.assertEqual(mgr.handle_tier("s_meta", 1), worker_memory.Tier.DEVICE)
+            self.assertEqual(mgr.spill_session("s_meta", to_disk=True), 0)
+            self.assertEqual(mgr.handle_tier("s_meta", 1), worker_memory.Tier.DEVICE)
+            mgr.free_session("s_meta")
+
+            # Aliased storage is counted once in device_bytes and returns to 0 when all aliases free.
+            base = torch.zeros((4, 4), dtype=torch.float32)  # 64 bytes
+            view = base[0]  # 16-byte view over the same 64-byte storage
+            mgr.store("s_alias", 1, base)
+            mgr.store("s_alias", 2, view)
+            self.assertEqual(mgr.stats().device_bytes, 64)
+            self.assertEqual(mgr.handle_tier("s_alias", 1), worker_memory.Tier.DEVICE)
+            self.assertEqual(mgr.handle_tier("s_alias", 2), worker_memory.Tier.DEVICE)
+
+            # Freeing base first and view second must decrement by the tracked 64 bytes back to 0.
+            mgr.free_handles("s_alias", [1])
+            self.assertEqual(mgr.stats().device_bytes, 64)
+            mgr.free_handles("s_alias", [2])
+            self.assertEqual(mgr.stats().device_bytes, 0)
+        finally:
+            mgr.close()
+
+    def test_enforcement_failure_rolls_back_stored_handles(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="vxpu-swap-err-") as tmp_dir:
+            # Point spill_dir beneath a regular file so spill directory creation raises OSError.
+            blocker = Path(tmp_dir) / "blocker"
+            blocker.write_text("x", encoding="utf-8")
+            bad_spill_dir = str(blocker / "nested")
+            cfg = worker_memory.SwapConfig(
+                device_budget_bytes=0,
+                host_budget_bytes=0,
+                spill_dir=bad_spill_dir,
+            )
+            server, servicer, channel, stub = _start_worker("cpu", cfg)
+            try:
+                sid = stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+                session = servicer._sessions[sid]  # pyright: ignore[reportPrivateUsage]
+
+                # PutTensor rolls back its newly stored handle when post-store enforcement fails.
+                with self.assertRaises(grpc.RpcError) as put_ctx:
+                    _put(stub, sid, torch.ones((4, 4), dtype=torch.float32))
+                self.assertEqual(put_ctx.exception.code(), grpc.StatusCode.INTERNAL)
+                self.assertEqual(session.tensor_handles(), [])
+
+                # RunOp rolls back output handles when exit budget enforcement fails.
+                with self.assertRaises(grpc.RpcError) as op_ctx:
+                    stub.RunOp(
+                        worker_pb2.RunOpRequest(
+                            session_id=sid,
+                            op="aten.zeros.default",
+                            args=[
+                                worker_pb2.OpArg(
+                                    sequence_val=worker_pb2.OpArgList(
+                                        items=[worker_pb2.OpArg(int_val=4)],
+                                        is_tuple=False,
+                                    )
+                                )
+                            ],
+                        )
+                    )
+                self.assertEqual(op_ctx.exception.code(), grpc.StatusCode.INTERNAL)
+                self.assertEqual(session.tensor_handles(), [])
+
+                # CallFunction rolls back output handles and aborts with INTERNAL (not UNKNOWN).
+                fn = stub.DefineFunction(
+                    worker_pb2.DefineFunctionRequest(
+                        session_id=sid,
+                        name="make_zeros",
+                        num_inputs=0,
+                        ops=[
+                            worker_pb2.FunctionOp(
+                                op="aten.zeros.default",
+                                args=[
+                                    worker_pb2.OpArg(
+                                        sequence_val=worker_pb2.OpArgList(
+                                            items=[worker_pb2.OpArg(int_val=4)],
+                                            is_tuple=False,
+                                        )
+                                    )
+                                ],
+                            )
+                        ],
+                        output_slots=[0],
+                    )
+                )
+                with self.assertRaises(grpc.RpcError) as call_ctx:
+                    stub.CallFunction(
+                        worker_pb2.CallFunctionRequest(
+                            session_id=sid,
+                            handle=fn.handle,
+                            input_handles=[],
+                        )
+                    )
+                self.assertEqual(call_ctx.exception.code(), grpc.StatusCode.INTERNAL)
+                self.assertEqual(session.tensor_handles(), [])
+            finally:
+                channel.close()
+                server.stop(grace=1)
+                servicer.close()
+
+    def test_tiered_spill_and_fault_across_run_op_and_call_function(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="vxpu-swap-test-") as tmp_dir:
+            spill_path = Path(tmp_dir)
+            # Each 16x16 float32 tensor is 1024 bytes; budget holds 1 tensor on device and 1 in host RAM.
+            cfg = worker_memory.SwapConfig(
+                device_budget_bytes=1024,
+                host_budget_bytes=1024,
+                spill_dir=tmp_dir,
+            )
+            server, servicer, channel, stub = _start_worker("cpu", cfg)
+            try:
+                sid = stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+                gen = torch.Generator().manual_seed(7)
+                a = torch.randn((16, 16), dtype=torch.float32, generator=gen)
+                b = torch.randn((16, 16), dtype=torch.float32, generator=gen)
+                c = torch.randn((16, 16), dtype=torch.float32, generator=gen)
+
+                h_a = _put(stub, sid, a)
+                h_b = _put(stub, sid, b)
+                h_c = _put(stub, sid, c)
+
+                # Oldest tensor (a) spilled to disk, b to host RAM, newest (c) stays on device.
+                self.assertEqual(servicer.memory.handle_tier(sid, h_a), worker_memory.Tier.DISK)
+                self.assertEqual(servicer.memory.handle_tier(sid, h_b), worker_memory.Tier.HOST)
+                self.assertEqual(servicer.memory.handle_tier(sid, h_c), worker_memory.Tier.DEVICE)
+                self.assertEqual(len(list(spill_path.iterdir())), 1)
+
+                # RunOp uses a (on disk) and b (in host RAM) together; both stay pinned during execution.
+                mm_resp = stub.RunOp(
+                    worker_pb2.RunOpRequest(
+                        session_id=sid,
+                        op="aten.mm.default",
+                        args=[
+                            worker_pb2.OpArg(tensor_handle=h_a),
+                            worker_pb2.OpArg(tensor_handle=h_b),
+                        ],
+                    )
+                )
+                h_mm = int(mm_resp.result.tensor.handle)
+                self.assertTrue(torch.equal(_get(stub, sid, h_mm), a @ b))
+
+                # Budgets remain enforced after RunOp and GetTensor complete.
+                stats = servicer.memory.stats()
+                self.assertLessEqual(stats.device_bytes, 1024)
+                self.assertLessEqual(stats.host_bytes, 1024)
+                self.assertGreater(stats.evictions_to_disk, 0)
+                self.assertGreater(stats.faults_from_disk, 0)
+                self.assertGreater(stats.faults_from_host, 0)
+
+                # CallFunction faults handles from disk and host RAM and frees dead handle cleanly.
+                fn = stub.DefineFunction(
+                    worker_pb2.DefineFunctionRequest(
+                        session_id=sid,
+                        name="affine",
+                        num_inputs=3,
+                        ops=[
+                            worker_pb2.FunctionOp(
+                                op="aten.mm.default",
+                                args=[
+                                    worker_pb2.OpArg(value_slot=0),
+                                    worker_pb2.OpArg(value_slot=1),
+                                ],
+                            ),
+                            worker_pb2.FunctionOp(
+                                op="aten.add.Tensor",
+                                args=[
+                                    worker_pb2.OpArg(value_slot=3),
+                                    worker_pb2.OpArg(value_slot=2),
+                                ],
+                            ),
+                        ],
+                        output_slots=[4],
+                    )
+                )
+                call_resp = stub.CallFunction(
+                    worker_pb2.CallFunctionRequest(
+                        session_id=sid,
+                        handle=fn.handle,
+                        input_handles=[h_a, h_b, h_c],
+                        free_handles=[h_mm],
+                    )
+                )
+                h_out = int(call_resp.outputs[0].handle)
+                self.assertTrue(torch.equal(_get(stub, sid, h_out), a @ b + c))
+
+                # FreeTensors deletes spill files for freed disk handles.
+                disk_handles = [
+                    h
+                    for h in (h_a, h_b, h_c, h_out)
+                    if servicer.memory.handle_tier(sid, h) == worker_memory.Tier.DISK
+                ]
+                self.assertGreater(len(disk_handles), 0)
+                files_before = len(list(spill_path.iterdir()))
+                free_resp = stub.FreeTensors(
+                    worker_pb2.FreeTensorsRequest(session_id=sid, handles=[disk_handles[0]])
+                )
+                self.assertEqual(free_resp.freed_count, 1)
+                self.assertEqual(len(list(spill_path.iterdir())), files_before - 1)
+
+                # CloseSession cleans up all remaining handles and removes every spill file.
+                close_resp = stub.CloseSession(worker_pb2.CloseSessionRequest(session_id=sid))
+                self.assertEqual(close_resp.freed_tensors, 3)
+                self.assertEqual(list(spill_path.iterdir()), [])
+                end_stats = servicer.memory.stats()
+                self.assertEqual(end_stats.device_bytes, 0)
+                self.assertEqual(end_stats.host_bytes, 0)
+                self.assertEqual(end_stats.disk_bytes, 0)
+            finally:
+                channel.close()
+                server.stop(grace=1)
+                servicer.close()
+
+    def test_cross_session_eviction_and_idle_spilling(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="vxpu-swap-multi-") as tmp_dir:
+            spill_path = Path(tmp_dir)
+            cfg = worker_memory.SwapConfig(
+                device_budget_bytes=1024,
+                host_budget_bytes=0,
+                spill_dir=tmp_dir,
+            )
+            server, servicer, channel, stub = _start_worker("cpu", cfg)
+            try:
+                sid_a = stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+                sid_b = stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+
+                t_a = torch.arange(256, dtype=torch.float32).reshape(16, 16)
+                t_b = torch.arange(256, 512, dtype=torch.float32).reshape(16, 16)
+                h_a = _put(stub, sid_a, t_a)
+                self.assertEqual(servicer.memory.handle_tier(sid_a, h_a), worker_memory.Tier.DEVICE)
+
+                # Session B allocation evicts Session A's cold handle straight to disk (host budget = 0).
+                h_b = _put(stub, sid_b, t_b)
+                self.assertEqual(servicer.memory.handle_tier(sid_a, h_a), worker_memory.Tier.DISK)
+                self.assertEqual(servicer.memory.handle_tier(sid_b, h_b), worker_memory.Tier.DEVICE)
+
+                # Explicit spill_session moves Session B out of device memory too.
+                spilled = servicer.spill_session(sid_b, to_disk=True)
+                self.assertEqual(spilled, 1)
+                self.assertEqual(servicer.memory.handle_tier(sid_b, h_b), worker_memory.Tier.DISK)
+                self.assertEqual(servicer.memory.stats().device_bytes, 0)
+                self.assertEqual(len(list(spill_path.iterdir())), 2)
+
+                # Both sessions transparently fault back with exact data.
+                self.assertTrue(torch.equal(_get(stub, sid_a, h_a), t_a))
+                self.assertTrue(torch.equal(_get(stub, sid_b, h_b), t_b))
+
+                stub.CloseSession(worker_pb2.CloseSessionRequest(session_id=sid_a))
+                stub.CloseSession(worker_pb2.CloseSessionRequest(session_id=sid_b))
+                self.assertEqual(list(spill_path.iterdir()), [])
+            finally:
+                channel.close()
+                server.stop(grace=1)
+                servicer.close()
+
+    def test_inplace_mutation_and_dtypes_survive_disk_swap(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="vxpu-swap-mut-") as tmp_dir:
+            cfg = worker_memory.SwapConfig(
+                device_budget_bytes=0,
+                host_budget_bytes=0,
+                spill_dir=tmp_dir,
+            )
+            server, servicer, channel, stub = _start_worker("cpu", cfg)
+            try:
+                sid = stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+
+                # Verify varied dtypes round-trip through disk spill.
+                samples = [
+                    torch.tensor([[1.5, -2.25], [3.0, 0.5]], dtype=torch.bfloat16),
+                    torch.tensor([-128, 0, 127], dtype=torch.int8),
+                    torch.tensor([True, False, True], dtype=torch.bool),
+                    torch.tensor(7.5, dtype=torch.float32),
+                ]
+                for sample in samples:
+                    h = _put(stub, sid, sample)
+                    self.assertEqual(servicer.memory.handle_tier(sid, h), worker_memory.Tier.DISK)
+                    self.assertTrue(torch.equal(_get(stub, sid, h), sample))
+
+                # In-place mutation on a handle faulted from disk must persist across the next spill.
+                x = torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch.float32)
+                delta = torch.tensor([10.0, 20.0, 30.0, 40.0], dtype=torch.float32)
+                h_x = _put(stub, sid, x)
+                h_d = _put(stub, sid, delta)
+                self.assertEqual(servicer.memory.handle_tier(sid, h_x), worker_memory.Tier.DISK)
+
+                add_resp = stub.RunOp(
+                    worker_pb2.RunOpRequest(
+                        session_id=sid,
+                        op="aten.add_.Tensor",
+                        args=[
+                            worker_pb2.OpArg(tensor_handle=h_x),
+                            worker_pb2.OpArg(tensor_handle=h_d),
+                        ],
+                    )
+                )
+                stub.FreeTensors(
+                    worker_pb2.FreeTensorsRequest(
+                        session_id=sid, handles=[add_resp.result.tensor.handle]
+                    )
+                )
+                servicer.spill_session(sid, to_disk=True)
+                self.assertEqual(servicer.memory.handle_tier(sid, h_x), worker_memory.Tier.DISK)
+                self.assertTrue(torch.equal(_get(stub, sid, h_x), x + delta))
+
+                # Aliased view handles stay co-resident on device so in-place writes stay visible.
+                h_base = _put(stub, sid, torch.zeros((2, 2), dtype=torch.float32))
+                view_resp = stub.RunOp(
+                    worker_pb2.RunOpRequest(
+                        session_id=sid,
+                        op="aten.view.default",
+                        args=[
+                            worker_pb2.OpArg(tensor_handle=h_base),
+                            worker_pb2.OpArg(
+                                sequence_val=worker_pb2.OpArgList(
+                                    items=[worker_pb2.OpArg(int_val=4)],
+                                    is_tuple=False,
+                                )
+                            ),
+                        ],
+                    )
+                )
+                h_view = int(view_resp.result.tensor.handle)
+                self.assertEqual(servicer.memory.handle_tier(sid, h_base), worker_memory.Tier.DEVICE)
+                self.assertEqual(servicer.memory.handle_tier(sid, h_view), worker_memory.Tier.DEVICE)
+                stub.RunOp(
+                    worker_pb2.RunOpRequest(
+                        session_id=sid,
+                        op="aten.add_.Scalar",
+                        args=[
+                            worker_pb2.OpArg(tensor_handle=h_view),
+                            worker_pb2.OpArg(float_val=5.0),
+                        ],
+                    )
+                )
+                self.assertTrue(
+                    torch.equal(_get(stub, sid, h_base), torch.full((2, 2), 5.0, dtype=torch.float32))
+                )
+
+                stub.CloseSession(worker_pb2.CloseSessionRequest(session_id=sid))
+                self.assertEqual(list(Path(tmp_dir).iterdir()), [])
+            finally:
+                channel.close()
+                server.stop(grace=1)
+                servicer.close()
+
+    def test_automatic_idle_session_spilling(self) -> None:
+        cfg = worker_memory.SwapConfig(idle_spill_s=0.15)
+        server, servicer, channel, stub = _start_worker("cpu", cfg, keep_alive_s=0)
+        try:
+            sid = stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+            orig = torch.arange(64, dtype=torch.float32).reshape(8, 8)
+            h = _put(stub, sid, orig)
+            self.assertEqual(servicer.memory.handle_tier(sid, h), worker_memory.Tier.DEVICE)
+
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                if servicer.memory.handle_tier(sid, h) == worker_memory.Tier.HOST:
+                    break
+                time.sleep(0.05)
+            self.assertEqual(servicer.memory.handle_tier(sid, h), worker_memory.Tier.HOST)
+            self.assertTrue(torch.equal(_get(stub, sid, h), orig))
+        finally:
+            channel.close()
+            server.stop(grace=1)
+            servicer.close()
+
+
+if _has_torch:
+
+    @testutil.requires_cuda
+    class TestWorkerTieredSwappingCUDA(unittest.TestCase):
+        """Verifies CUDA HBM reclamation and transparent fault-in under tiered swapping."""
+
+        def test_cuda_tiered_swap_reclaims_hbm_and_matches_reference(self) -> None:
+            with tempfile.TemporaryDirectory(prefix="vxpu-swap-cuda-") as tmp_dir:
+                spill_path = Path(tmp_dir)
+                a = torch.randn((512, 512), dtype=torch.float32)
+                b = torch.randn((512, 512), dtype=torch.float32)
+                c = torch.randn((512, 512), dtype=torch.float32)
+                tensor_bytes = a.numel() * a.element_size()
+
+                cfg = worker_memory.SwapConfig(
+                    device_budget_bytes=tensor_bytes,
+                    host_budget_bytes=tensor_bytes,
+                    spill_dir=tmp_dir,
+                )
+                server, servicer, channel, stub = _start_worker("cuda", cfg)
+                try:
+                    gc.collect()
+                    torch.cuda.empty_cache()
+                    base_alloc = torch.cuda.memory_allocated()
+
+                    sid = stub.CreateSession(
+                        worker_pb2.CreateSessionRequest(device="cuda")
+                    ).session_id
+                    h_a = _put(stub, sid, a)
+                    h_b = _put(stub, sid, b)
+                    h_c = _put(stub, sid, c)
+
+                    self.assertEqual(servicer.memory.handle_tier(sid, h_a), worker_memory.Tier.DISK)
+                    self.assertEqual(servicer.memory.handle_tier(sid, h_b), worker_memory.Tier.HOST)
+                    self.assertEqual(servicer.memory.handle_tier(sid, h_c), worker_memory.Tier.DEVICE)
+                    self.assertLessEqual(torch.cuda.memory_allocated() - base_alloc, tensor_bytes)
+                    self.assertEqual(len(list(spill_path.iterdir())), 1)
+
+                    mm_resp = stub.RunOp(
+                        worker_pb2.RunOpRequest(
+                            session_id=sid,
+                            op="aten.mm.default",
+                            args=[
+                                worker_pb2.OpArg(tensor_handle=h_a),
+                                worker_pb2.OpArg(tensor_handle=h_b),
+                            ],
+                        )
+                    )
+                    h_mm = int(mm_resp.result.tensor.handle)
+                    torch.testing.assert_close(_get(stub, sid, h_mm), a @ b, rtol=1e-3, atol=1e-3)
+                    self.assertLessEqual(torch.cuda.memory_allocated() - base_alloc, tensor_bytes)
+
+                    close_resp = stub.CloseSession(worker_pb2.CloseSessionRequest(session_id=sid))
+                    self.assertEqual(close_resp.freed_tensors, 4)
+                    self.assertEqual(list(spill_path.iterdir()), [])
+                    self.assertLessEqual(torch.cuda.memory_allocated(), base_alloc)
+                finally:
+                    channel.close()
+                    server.stop(grace=1)
+                    servicer.close()
+
+
+if __name__ == "__main__":
+    unittest.main()
