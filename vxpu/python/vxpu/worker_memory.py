@@ -78,6 +78,14 @@ class MemoryStats:
     faults_from_disk: int
 
 
+@dataclass(frozen=True)
+class ResidentTensor:
+    """A resident device tensor paired with its read-only flag."""
+
+    tensor: torch.Tensor
+    read_only: bool = False
+
+
 @dataclass
 class _HandleEntry:
     key: HandleKey
@@ -90,6 +98,7 @@ class _HandleEntry:
     storage_key: StorageKey | None = None
     spill_path: Path | None = None
     pin_count: int = 0
+    read_only: bool = False
 
 
 def _is_swappable_device(device: torch.device) -> bool:
@@ -206,6 +215,7 @@ class TensorMemoryManager:
         tensor: torch.Tensor,
         *,
         enforce_budget: bool = True,
+        read_only: bool = False,
     ) -> None:
         """Registers a new device tensor handle and enforces budgets if requested."""
         evicted_cuda = False
@@ -222,6 +232,7 @@ class TensorMemoryManager:
                 tier=Tier.DEVICE,
                 tensor=tensor,
                 storage_key=skey,
+                read_only=read_only,
             )
             self._entries.move_to_end(key)
             self._acquire_device_bytes_locked(skey, nbytes)
@@ -276,8 +287,8 @@ class TensorMemoryManager:
             finally:
                 _flush_cuda_cache(evicted_cuda)
 
-    def get_resident(self, session_id: str, handle: int) -> torch.Tensor:
-        """Returns a handle's device tensor, faulting it in if it is currently swapped out."""
+    def get_resident_entry(self, session_id: str, handle: int) -> ResidentTensor:
+        """Returns a handle's device tensor and read-only flag, faulting it in if swapped out."""
         key: HandleKey = (session_id, int(handle))
         evicted_cuda = False
         try:
@@ -288,10 +299,14 @@ class TensorMemoryManager:
                 else:
                     self._entries.move_to_end(key)
                 assert entry.tensor is not None
-                tensor = entry.tensor
+                resident = ResidentTensor(tensor=entry.tensor, read_only=entry.read_only)
         finally:
             _flush_cuda_cache(evicted_cuda)
-        return tensor
+        return resident
+
+    def get_resident(self, session_id: str, handle: int) -> torch.Tensor:
+        """Returns a handle's device tensor, faulting it in if it is currently swapped out."""
+        return self.get_resident_entry(session_id, handle).tensor
 
     def enforce_budgets(self) -> None:
         """Evicts cold unpinned handles until device and host tiers fit within budgets."""

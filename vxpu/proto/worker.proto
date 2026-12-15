@@ -65,6 +65,12 @@ service TensorWorker {
   // FreeFunctions releases one or more function handles from a session.
   // Unknown handles within an existing session are ignored.
   rpc FreeFunctions(FreeFunctionsRequest) returns (FreeFunctionsResponse);
+
+  // LoadModelWeights stages a modelstore artifact's safetensors weight blobs on
+  // the worker host through vxpu-agent, loads the tensors directly onto the
+  // session's device as read-only handles, and returns their names and metadata
+  // without transferring weight bytes over the client RPC.
+  rpc LoadModelWeights(LoadModelWeightsRequest) returns (LoadModelWeightsResponse);
 }
 
 // TensorMeta describes a tensor stored inside a worker session.
@@ -78,6 +84,10 @@ message TensorMeta {
   string dtype = 3;
   // Stride lists the element stride of each dimension; empty when omitted or 0-D.
   repeated int64 stride = 4;
+  // ReadOnly reports whether the tensor handle is immutable. Loaded model
+  // weights and views aliasing them set ReadOnly to true, and the worker
+  // rejects in-place mutations against them.
+  bool read_only = 5;
 }
 
 // CreateSessionRequest configures a new remote tensor session.
@@ -346,4 +356,53 @@ message FreeFunctionsRequest {
 message FreeFunctionsResponse {
   // FreedCount is the number of handles that were present and released.
   uint64 freed_count = 1;
+}
+
+// WeightBlob identifies one staged safetensors blob file inside the worker's
+// local blob directory.
+message WeightBlob {
+  // Sha256 is the 64-character lowercase hex content hash matching the staged
+  // blob filename on the worker host.
+  string sha256 = 1;
+  // Filename is the logical safetensors filename used for ordering and
+  // diagnostics.
+  string filename = 2;
+}
+
+// NamedTensorMeta pairs a checkpoint tensor name with its session metadata.
+message NamedTensorMeta {
+  // Name is the checkpoint tensor name from the safetensors header (for example
+  // "model.layers.0.self_attn.q_proj.weight").
+  string name = 1;
+  // Tensor describes the loaded session tensor handle, shape, dtype, stride,
+  // and read-only status.
+  TensorMeta tensor = 2;
+}
+
+// LoadModelWeightsRequest loads checkpoint tensors from a modelstore artifact
+// directly into read-only tensor handles in a worker session.
+message LoadModelWeightsRequest {
+  // SessionId identifies the owning session.
+  string session_id = 1;
+  // Artifact names the modelstore repository and tag ("repository:tag") holding
+  // either safetensors checkpoint layers or a vXPU artifact manifest.json.
+  // Callers talking to vxpu-router set Artifact and leave Blobs empty.
+  string artifact = 2;
+  // TensorNames optionally restricts loading to the listed checkpoint tensor
+  // names. When empty, the worker loads every tensor in the resolved blobs.
+  // When non-empty, every requested name must exist in the artifact.
+  repeated string tensor_names = 3;
+  // Blobs lists the staged safetensors blobs to read from the worker's local
+  // blob directory. vxpu-router resolves Artifact in modelstore, stages these
+  // blobs through vxpu-agent, and populates Blobs before forwarding the request
+  // to TensorWorker.
+  repeated WeightBlob blobs = 4;
+}
+
+// LoadModelWeightsResponse returns the read-only tensor handles loaded for a
+// modelstore artifact.
+message LoadModelWeightsResponse {
+  // Weights lists each loaded checkpoint tensor and its session metadata,
+  // ordered deterministically by tensor name.
+  repeated NamedTensorMeta weights = 1;
 }

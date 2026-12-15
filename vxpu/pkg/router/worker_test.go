@@ -16,10 +16,15 @@ package router
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"math"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -43,6 +48,7 @@ import (
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/mtls"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/pki"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/weightstore"
 )
 
 type fakeTensor struct {
@@ -281,6 +287,158 @@ func (w *fakeTensorWorker) FreeFunctions(_ context.Context, req *pb.FreeFunction
 		return nil, status.Errorf(codes.NotFound, "session %q not found", req.GetSessionId())
 	}
 	return &pb.FreeFunctionsResponse{}, nil
+}
+
+func buildTestSafetensors(t *testing.T, tensors map[string]struct {
+	shape []int64
+	vals  []float32
+}) ([]byte, string) {
+	t.Helper()
+	type stEntry struct {
+		Dtype       string  `json:"dtype"`
+		Shape       []int64 `json:"shape"`
+		DataOffsets [2]int  `json:"data_offsets"`
+	}
+	header := make(map[string]stEntry, len(tensors))
+	var payload []byte
+	for name, spec := range tensors {
+		raw := encodeFloat32Slice(spec.vals)
+		start := len(payload)
+		payload = append(payload, raw...)
+		header[name] = stEntry{
+			Dtype:       "F32",
+			Shape:       spec.shape,
+			DataOffsets: [2]int{start, len(payload)},
+		}
+	}
+	hdrBytes, err := json.Marshal(header)
+	if err != nil {
+		t.Fatalf("marshaling safetensors header: %v", err)
+	}
+	out := make([]byte, 8+len(hdrBytes)+len(payload))
+	binary.LittleEndian.PutUint64(out[:8], uint64(len(hdrBytes)))
+	copy(out[8:], hdrBytes)
+	copy(out[8+len(hdrBytes):], payload)
+	sum := sha256.Sum256(out)
+	return out, hex.EncodeToString(sum[:])
+}
+
+func startFakeModelstoreForWeights(
+	t *testing.T,
+	manifests map[string]weightstore.Manifest,
+	blobs map[string][]byte,
+) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/blobs/"):
+			sha := strings.TrimPrefix(r.URL.Path, "/blobs/")
+			data, ok := blobs[sha]
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			_, _ = w.Write(data)
+		case strings.HasPrefix(r.URL.Path, "/v2/"):
+			rest := strings.TrimPrefix(r.URL.Path, "/v2/")
+			if idx := strings.Index(rest, "/manifests/"); idx >= 0 {
+				repo := rest[:idx]
+				tag := rest[idx+len("/manifests/"):]
+				m, ok := manifests[repo+":"+tag]
+				if !ok {
+					http.NotFound(w, r)
+					return
+				}
+				w.Header().Set("Content-Type", "application/vnd.oci.image.manifest.v1+json")
+				_ = json.NewEncoder(w).Encode(m)
+				return
+			}
+			if idx := strings.Index(rest, "/blobs/"); idx >= 0 {
+				digest := rest[idx+len("/blobs/"):]
+				sha := strings.TrimPrefix(digest, "sha256:")
+				data, ok := blobs[sha]
+				if !ok {
+					http.NotFound(w, r)
+					return
+				}
+				_, _ = w.Write(data)
+				return
+			}
+			http.NotFound(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestResolveModelWeightBlobs(t *testing.T) {
+	ctx := t.Context()
+	sha1, sha2, shaExtra := strings.Repeat("1", 64), strings.Repeat("2", 64), strings.Repeat("3", 64)
+
+	idxBody := []byte(`{"weight_map":{"layer0.w":"model-00001-of-00002.safetensors","layer1.w":"model-00002-of-00002.safetensors"}}`)
+	idxSum := sha256.Sum256(idxBody)
+	idxSha := hex.EncodeToString(idxSum[:])
+
+	vxpuBody := []byte(fmt.Sprintf(
+		`{"format":"vxpu-manifest/v1alpha1","files":{%q:{"name":"weights.safetensors"},%q:{"name":"weights.safetensors"}},"tensors":{"embed.weight":{"file_sha256":%q},"head.weight":{"file_sha256":%q}}}`,
+		sha1, sha2, sha1, sha2,
+	))
+	vxpuSum := sha256.Sum256(vxpuBody)
+	vxpuSha := hex.EncodeToString(vxpuSum[:])
+
+	storeSrv := startFakeModelstoreForWeights(t, map[string]weightstore.Manifest{
+		"org/sharded:main": {
+			SchemaVersion: 2,
+			Layers: []weightstore.Layer{
+				{Digest: "sha256:" + sha2, Annotations: map[string]string{"org.opencontainers.image.title": "model-00002-of-00002.safetensors"}},
+				{Digest: "sha256:" + sha1, Annotations: map[string]string{"org.opencontainers.image.title": "model-00001-of-00002.safetensors"}},
+				{Digest: "sha256:" + shaExtra, Annotations: map[string]string{"org.opencontainers.image.title": "original/consolidated.00.safetensors"}},
+				{Digest: "sha256:" + idxSha, Annotations: map[string]string{"org.opencontainers.image.title": "model.safetensors.index.json"}},
+			},
+		},
+		"vxpu-artifacts/org/compiled:v1": {
+			SchemaVersion: 2,
+			Layers: []weightstore.Layer{
+				{Digest: "sha256:" + vxpuSha, Annotations: map[string]string{"org.opencontainers.image.title": "manifest.json"}},
+			},
+		},
+	}, map[string][]byte{idxSha: idxBody, vxpuSha: vxpuBody})
+
+	srv := NewServer(nil, "", "", "")
+	srv.UseWeightStore(weightstore.New(storeSrv.URL))
+
+	for _, tc := range []struct {
+		name        string
+		repo, tag   string
+		tensorNames []string
+		wantSHAs    []string
+		wantCode    codes.Code
+	}{
+		{"sharded full skips unindexed", "org/sharded", "main", nil, []string{sha1, sha2}, codes.OK},
+		{"sharded narrowed", "org/sharded", "main", []string{"layer1.w"}, []string{sha2}, codes.OK},
+		{"sharded missing tensor", "org/sharded", "main", []string{"missing"}, nil, codes.NotFound},
+		{"vxpu full keyed by sha", "vxpu-artifacts/org/compiled", "v1", nil, []string{sha1, sha2}, codes.OK},
+		{"vxpu narrowed", "vxpu-artifacts/org/compiled", "v1", []string{"embed.weight"}, []string{sha1}, codes.OK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			blobs, err := srv.resolveModelWeightBlobs(ctx, tc.repo+":"+tc.tag, tc.repo, tc.tag, tc.tensorNames)
+			if status.Code(err) != tc.wantCode {
+				t.Fatalf("code = %v, want %v (err=%v)", status.Code(err), tc.wantCode, err)
+			}
+			if tc.wantCode != codes.OK {
+				return
+			}
+			got := make([]string, len(blobs))
+			for i, b := range blobs {
+				got[i] = b.GetSha256()
+			}
+			if strings.Join(got, ",") != strings.Join(tc.wantSHAs, ",") {
+				t.Fatalf("blobs = %v, want %v", got, tc.wantSHAs)
+			}
+		})
+	}
 }
 
 func encodeFloat32Slice(vals []float32) []byte {
@@ -1064,7 +1222,34 @@ func TestTensorWorker_LocalAgentRealPythonWorker(t *testing.T) {
 		}
 		procs["worker"] = cfg
 
-		agentSrv := agent.NewServer("", t.TempDir(), nil)
+		weightBytes, weightSha := buildTestSafetensors(t, map[string]struct {
+			shape []int64
+			vals  []float32
+		}{
+			"model.w": {shape: []int64{3, 2}, vals: []float32{1, -2, 0.5, 1.5, -1, 0.25}},
+			"model.b": {shape: []int64{2, 2}, vals: []float32{0.5, -0.5, 1, 2}},
+		})
+		storeSrv := startFakeModelstoreForWeights(
+			t,
+			map[string]weightstore.Manifest{
+				"org/tiny:main": {
+					SchemaVersion: 2,
+					Layers: []weightstore.Layer{
+						{
+							Digest: "sha256:" + weightSha,
+							Size:   int64(len(weightBytes)),
+							Annotations: map[string]string{
+								"org.opencontainers.image.title": "model.safetensors",
+							},
+						},
+					},
+				},
+			},
+			map[string][]byte{weightSha: weightBytes},
+		)
+		ws := weightstore.New(storeSrv.URL)
+
+		agentSrv := agent.NewServer("", t.TempDir(), ws)
 		agentSrv.Host = "127.0.0.1"
 		agentSrv.TLSDir = agentTLSDir
 		agentSrv.Processes = procs
@@ -1085,6 +1270,7 @@ func TestTensorWorker_LocalAgentRealPythonWorker(t *testing.T) {
 		})
 
 		routerSrv.UseLocalAgent(agentLis.Addr().String())
+		routerSrv.UseWeightStore(ws)
 		client := startRouterGRPC(t, routerSrv)
 
 		reqDevice := os.Getenv("VXPU_TEST_DEVICE")
@@ -1221,9 +1407,76 @@ func TestTensorWorker_LocalAgentRealPythonWorker(t *testing.T) {
 			t.Fatalf("FreeFunctions = (%+v, %v), want (freed=1, nil)", freeFnResp, err)
 		}
 
+		// Load model.w and model.b directly from modelstore via agent StageBlobs + --blob-dir.
+		loadResp, err := client.LoadModelWeights(ctx, &pb.LoadModelWeightsRequest{
+			SessionId: sid,
+			Artifact:  "org/tiny:main",
+		})
+		if err != nil {
+			t.Fatalf("LoadModelWeights: %v", err)
+		}
+		loadedByName := make(map[string]*pb.TensorMeta, len(loadResp.GetWeights()))
+		for _, item := range loadResp.GetWeights() {
+			loadedByName[item.GetName()] = item.GetTensor()
+			if !item.GetTensor().GetReadOnly() {
+				t.Fatalf("loaded weight %q read_only = false, want true", item.GetName())
+			}
+		}
+		wMeta, okW := loadedByName["model.w"]
+		bMeta, okB := loadedByName["model.b"]
+		if !okW || !okB {
+			t.Fatalf("loaded weights = %v, want model.w and model.b", loadedByName)
+		}
+
+		// Mutating a loaded weight handle in place is rejected.
+		if _, err := client.RunOp(ctx, &pb.RunOpRequest{
+			SessionId: sid,
+			Op:        "aten.zero_.default",
+			Args:      []*pb.OpArg{{Kind: &pb.OpArg_TensorHandle{TensorHandle: wMeta.GetHandle()}}},
+		}); status.Code(err) != codes.FailedPrecondition {
+			t.Fatalf("zero_ on loaded weight code = %v, want FailedPrecondition", status.Code(err))
+		}
+
+		// RunOp using the staged weight handle produces the same result as PutTensor.
+		stagedMM, err := client.RunOp(ctx, &pb.RunOpRequest{
+			SessionId: sid,
+			Op:        "aten.mm.default",
+			Args: []*pb.OpArg{
+				{Kind: &pb.OpArg_TensorHandle{TensorHandle: putA.GetTensor().GetHandle()}},
+				{Kind: &pb.OpArg_TensorHandle{TensorHandle: wMeta.GetHandle()}},
+			},
+		})
+		if err != nil {
+			t.Fatalf("RunOp(mm with staged weight): %v", err)
+		}
+		stagedAdd, err := client.RunOp(ctx, &pb.RunOpRequest{
+			SessionId: sid,
+			Op:        "aten.add.Tensor",
+			Args: []*pb.OpArg{
+				{Kind: &pb.OpArg_TensorHandle{TensorHandle: stagedMM.GetResult().GetTensor().GetHandle()}},
+				{Kind: &pb.OpArg_TensorHandle{TensorHandle: bMeta.GetHandle()}},
+			},
+		})
+		if err != nil {
+			t.Fatalf("RunOp(add with staged bias): %v", err)
+		}
+		gotStaged, err := client.GetTensor(ctx, &pb.GetTensorRequest{
+			SessionId: sid,
+			Handle:    stagedAdd.GetResult().GetTensor().GetHandle(),
+		})
+		if err != nil {
+			t.Fatalf("GetTensor(staged): %v", err)
+		}
+		stagedVals := decodeFloat32Slice(gotStaged.GetData())
+		for i, w := range want {
+			if math.Abs(float64(stagedVals[i]-w)) > 1e-5 {
+				t.Fatalf("stagedVals[%d] = %v, want %v", i, stagedVals[i], w)
+			}
+		}
+
 		closeResp, err := client.CloseSession(ctx, &pb.CloseSessionRequest{SessionId: sid})
-		if err != nil || closeResp.GetFreedTensors() != 5 || closeResp.GetFreedFunctions() != 0 {
-			t.Fatalf("CloseSession = (%+v, %v), want (freed_tensors=5, freed_functions=0, nil)", closeResp, err)
+		if err != nil || closeResp.GetFreedTensors() != 9 || closeResp.GetFreedFunctions() != 0 {
+			t.Fatalf("CloseSession = (%+v, %v), want (freed_tensors=9, freed_functions=0, nil)", closeResp, err)
 		}
 
 		if _, err := client.GetTensor(ctx, &pb.GetTensorRequest{SessionId: sid, Handle: addResp.GetResult().GetTensor().GetHandle()}); status.Code(err) != codes.NotFound {

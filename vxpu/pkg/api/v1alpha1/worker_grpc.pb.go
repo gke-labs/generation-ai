@@ -33,16 +33,17 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	TensorWorker_CreateSession_FullMethodName  = "/vxpu.TensorWorker/CreateSession"
-	TensorWorker_CloseSession_FullMethodName   = "/vxpu.TensorWorker/CloseSession"
-	TensorWorker_PutTensor_FullMethodName      = "/vxpu.TensorWorker/PutTensor"
-	TensorWorker_GetTensor_FullMethodName      = "/vxpu.TensorWorker/GetTensor"
-	TensorWorker_RunOp_FullMethodName          = "/vxpu.TensorWorker/RunOp"
-	TensorWorker_FreeTensors_FullMethodName    = "/vxpu.TensorWorker/FreeTensors"
-	TensorWorker_Sync_FullMethodName           = "/vxpu.TensorWorker/Sync"
-	TensorWorker_DefineFunction_FullMethodName = "/vxpu.TensorWorker/DefineFunction"
-	TensorWorker_CallFunction_FullMethodName   = "/vxpu.TensorWorker/CallFunction"
-	TensorWorker_FreeFunctions_FullMethodName  = "/vxpu.TensorWorker/FreeFunctions"
+	TensorWorker_CreateSession_FullMethodName    = "/vxpu.TensorWorker/CreateSession"
+	TensorWorker_CloseSession_FullMethodName     = "/vxpu.TensorWorker/CloseSession"
+	TensorWorker_PutTensor_FullMethodName        = "/vxpu.TensorWorker/PutTensor"
+	TensorWorker_GetTensor_FullMethodName        = "/vxpu.TensorWorker/GetTensor"
+	TensorWorker_RunOp_FullMethodName            = "/vxpu.TensorWorker/RunOp"
+	TensorWorker_FreeTensors_FullMethodName      = "/vxpu.TensorWorker/FreeTensors"
+	TensorWorker_Sync_FullMethodName             = "/vxpu.TensorWorker/Sync"
+	TensorWorker_DefineFunction_FullMethodName   = "/vxpu.TensorWorker/DefineFunction"
+	TensorWorker_CallFunction_FullMethodName     = "/vxpu.TensorWorker/CallFunction"
+	TensorWorker_FreeFunctions_FullMethodName    = "/vxpu.TensorWorker/FreeFunctions"
+	TensorWorker_LoadModelWeights_FullMethodName = "/vxpu.TensorWorker/LoadModelWeights"
 )
 
 // TensorWorkerClient is the client API for TensorWorker service.
@@ -87,6 +88,11 @@ type TensorWorkerClient interface {
 	// FreeFunctions releases one or more function handles from a session.
 	// Unknown handles within an existing session are ignored.
 	FreeFunctions(ctx context.Context, in *FreeFunctionsRequest, opts ...grpc.CallOption) (*FreeFunctionsResponse, error)
+	// LoadModelWeights stages a modelstore artifact's safetensors weight blobs on
+	// the worker host through vxpu-agent, loads the tensors directly onto the
+	// session's device as read-only handles, and returns their names and metadata
+	// without transferring weight bytes over the client RPC.
+	LoadModelWeights(ctx context.Context, in *LoadModelWeightsRequest, opts ...grpc.CallOption) (*LoadModelWeightsResponse, error)
 }
 
 type tensorWorkerClient struct {
@@ -197,6 +203,16 @@ func (c *tensorWorkerClient) FreeFunctions(ctx context.Context, in *FreeFunction
 	return out, nil
 }
 
+func (c *tensorWorkerClient) LoadModelWeights(ctx context.Context, in *LoadModelWeightsRequest, opts ...grpc.CallOption) (*LoadModelWeightsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(LoadModelWeightsResponse)
+	err := c.cc.Invoke(ctx, TensorWorker_LoadModelWeights_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // TensorWorkerServer is the server API for TensorWorker service.
 // All implementations must embed UnimplementedTensorWorkerServer
 // for forward compatibility.
@@ -239,6 +255,11 @@ type TensorWorkerServer interface {
 	// FreeFunctions releases one or more function handles from a session.
 	// Unknown handles within an existing session are ignored.
 	FreeFunctions(context.Context, *FreeFunctionsRequest) (*FreeFunctionsResponse, error)
+	// LoadModelWeights stages a modelstore artifact's safetensors weight blobs on
+	// the worker host through vxpu-agent, loads the tensors directly onto the
+	// session's device as read-only handles, and returns their names and metadata
+	// without transferring weight bytes over the client RPC.
+	LoadModelWeights(context.Context, *LoadModelWeightsRequest) (*LoadModelWeightsResponse, error)
 	mustEmbedUnimplementedTensorWorkerServer()
 }
 
@@ -278,6 +299,9 @@ func (UnimplementedTensorWorkerServer) CallFunction(context.Context, *CallFuncti
 }
 func (UnimplementedTensorWorkerServer) FreeFunctions(context.Context, *FreeFunctionsRequest) (*FreeFunctionsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method FreeFunctions not implemented")
+}
+func (UnimplementedTensorWorkerServer) LoadModelWeights(context.Context, *LoadModelWeightsRequest) (*LoadModelWeightsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method LoadModelWeights not implemented")
 }
 func (UnimplementedTensorWorkerServer) mustEmbedUnimplementedTensorWorkerServer() {}
 func (UnimplementedTensorWorkerServer) testEmbeddedByValue()                      {}
@@ -480,6 +504,24 @@ func _TensorWorker_FreeFunctions_Handler(srv interface{}, ctx context.Context, d
 	return interceptor(ctx, in, info, handler)
 }
 
+func _TensorWorker_LoadModelWeights_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(LoadModelWeightsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(TensorWorkerServer).LoadModelWeights(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: TensorWorker_LoadModelWeights_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(TensorWorkerServer).LoadModelWeights(ctx, req.(*LoadModelWeightsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // TensorWorker_ServiceDesc is the grpc.ServiceDesc for TensorWorker service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -526,6 +568,10 @@ var TensorWorker_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "FreeFunctions",
 			Handler:    _TensorWorker_FreeFunctions_Handler,
+		},
+		{
+			MethodName: "LoadModelWeights",
+			Handler:    _TensorWorker_LoadModelWeights_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

@@ -26,15 +26,19 @@ torch.no_grad().
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from concurrent import futures
 import contextlib
 import ctypes
 from dataclasses import dataclass, field, replace
 import gc
 import importlib
+import io
+import json
 import math
+import os
 import re
+import struct
 import threading
 import time
 from typing import Protocol, TypeGuard, TypeVar
@@ -49,6 +53,8 @@ from . import mtls, worker_memory, worker_pb2, worker_pb2_grpc, xla_runtime
 MAX_MESSAGE_BYTES: int = 1024 * 1024 * 1024
 
 _OP_SEGMENT_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9_]+$")
+_SHA256_RE: re.Pattern[str] = re.compile(r"[0-9a-f]{64}")
+_MAX_SAFETENSORS_HEADER_BYTES: int = 100 * 1024 * 1024
 _ALLOWED_OP_NAMESPACES: tuple[str, ...] = ("aten", "vxpu")
 _vxpu_ops_loaded: bool = False
 _vxpu_ops_lock = threading.Lock()
@@ -56,6 +62,24 @@ _T = TypeVar("_T")
 
 _DTYPES: dict[str, torch.dtype] = {
     name: val for name, val in vars(torch).items() if isinstance(val, torch.dtype)
+}
+_SAFETENSORS_DTYPES: dict[str, torch.dtype] = {
+    "F64": torch.float64,
+    "F32": torch.float32,
+    "F16": torch.float16,
+    "BF16": torch.bfloat16,
+    "I64": torch.int64,
+    "I32": torch.int32,
+    "I16": torch.int16,
+    "I8": torch.int8,
+    "U8": torch.uint8,
+    "U16": torch.uint16,
+    "U32": torch.uint32,
+    "U64": torch.uint64,
+    "BOOL": torch.bool,
+    "F8_E4M3": torch.float8_e4m3fn,
+    "F8_E5M2": torch.float8_e5m2,
+    "F8_E8M0": torch.float8_e8m0fnu,
 }
 _MEMORY_FORMATS: dict[str, torch.memory_format] = {
     name: val for name, val in vars(torch).items() if isinstance(val, torch.memory_format)
@@ -116,6 +140,42 @@ def resolve_device(device_str: str) -> torch.device:
     raise ValueError(f"unsupported device type {device.type!r}; expected cpu, cuda, xla, or tpu")
 
 
+class _ReadOnlyTensorError(Exception):
+    """Raised when an operator attempts to mutate a read-only tensor handle in place."""
+
+
+class _AliasInfo(Protocol):
+    is_write: bool
+
+
+class _SchemaType(Protocol):
+    def kind(self) -> str: ...
+
+
+class _SchemaArgument(Protocol):
+    name: str
+    kwarg_only: bool
+    alias_info: _AliasInfo | None
+    type: _SchemaType
+
+    def has_default_value(self) -> bool: ...
+
+
+class _SchemaReturn(Protocol):
+    alias_info: _AliasInfo | None
+
+
+class _FunctionSchema(Protocol):
+    arguments: Sequence[_SchemaArgument]
+    returns: Sequence[_SchemaReturn]
+
+
+class _OpOverload(Protocol):
+    _schema: _FunctionSchema
+
+    def __call__(self, *args: object, **kwargs: object) -> object: ...
+
+
 class _OpPacket(Protocol):
     def overloads(self) -> list[str]: ...
     def __call__(self, *args: object, **kwargs: object) -> object: ...
@@ -125,7 +185,7 @@ def _is_op_packet(obj: object) -> TypeGuard[_OpPacket]:
     return isinstance(obj, torch._ops.OpOverloadPacket)  # pyright: ignore[reportPrivateUsage]
 
 
-def _is_op_overload(obj: object) -> TypeGuard[Callable[..., object]]:
+def _is_op_overload(obj: object) -> TypeGuard[_OpOverload]:
     return isinstance(obj, torch._ops.OpOverload)  # pyright: ignore[reportPrivateUsage]
 
 
@@ -234,6 +294,300 @@ def _is_object_list(value: object) -> TypeGuard[list[object]]:
     return isinstance(value, list)
 
 
+def _is_str_object_dict(value: object) -> TypeGuard[dict[str, object]]:
+    return isinstance(value, dict)
+
+
+def _collect_tensors(value: object, out: list[torch.Tensor]) -> None:
+    if isinstance(value, torch.Tensor):
+        out.append(value)
+    elif _is_object_tuple(value) or _is_object_list(value):
+        for item in value:
+            _collect_tensors(item, out)
+
+
+def _contains_read_only(value: object, ro_ids: set[int]) -> bool:
+    if isinstance(value, torch.Tensor):
+        return id(value) in ro_ids
+    if _is_object_tuple(value) or _is_object_list(value):
+        return any(_contains_read_only(item, ro_ids) for item in value)
+    return False
+
+
+def _schema_matches_call(
+    schema: _FunctionSchema,
+    args: Sequence[object],
+    kwargs: Mapping[str, object],
+) -> bool:
+    pos_params = [a for a in schema.arguments if not a.kwarg_only]
+    if len(args) > len(pos_params):
+        return False
+    by_name = {a.name: a for a in schema.arguments}
+    for k in kwargs:
+        if k not in by_name:
+            return False
+    for idx, val in enumerate(args):
+        kind = pos_params[idx].type.kind()
+        if isinstance(val, torch.Tensor) and kind == "ListType":
+            return False
+        if (_is_object_list(val) or _is_object_tuple(val)) and kind == "TensorType":
+            return False
+    provided = {pos_params[i].name for i in range(len(args))} | set(kwargs.keys())
+    for param in schema.arguments:
+        if param.name not in provided and not param.has_default_value():
+            return False
+    return True
+
+
+def _get_op_schema(op: _OpOverload) -> _FunctionSchema:
+    return op._schema  # pyright: ignore[reportPrivateUsage]
+
+
+def _candidate_schemas(
+    op_fn: Callable[..., object],
+    args: Sequence[object],
+    kwargs: Mapping[str, object],
+) -> list[_FunctionSchema]:
+    if _is_op_overload(op_fn):
+        return [_get_op_schema(op_fn)]
+    if _is_op_packet(op_fn):
+        all_schemas: list[_FunctionSchema] = []
+        for ov_name in op_fn.overloads():
+            ov: object = getattr(op_fn, ov_name, None)
+            if _is_op_overload(ov):
+                all_schemas.append(_get_op_schema(ov))
+        matched = [s for s in all_schemas if _schema_matches_call(s, args, kwargs)]
+        return matched if matched else all_schemas
+    return []
+
+
+def _reject_read_only_mutation(
+    op_name: str,
+    op_fn: Callable[..., object],
+    args: Sequence[object],
+    kwargs: Mapping[str, object],
+    ro_tensors: Sequence[torch.Tensor],
+) -> bool:
+    """Rejects in-place mutations on read-only tensors and reports whether the op may alias inputs."""
+    if not ro_tensors:
+        return False
+    # aten.set_ can repoint a mutable tensor's storage at a read-only source
+    # tensor without annotating source as aliasing in its ATen schema.
+    if op_name == "aten.set_" or op_name.startswith("aten.set_."):
+        raise _ReadOnlyTensorError(f"cannot use {op_name} with a read-only tensor")
+    ro_ids = {id(t) for t in ro_tensors}
+    op_may_alias = False
+    for schema in _candidate_schemas(op_fn, args, kwargs):
+        pos_params = [a for a in schema.arguments if not a.kwarg_only]
+        for idx, val in enumerate(args):
+            if idx < len(pos_params):
+                ai = pos_params[idx].alias_info
+                if ai is not None and ai.is_write and _contains_read_only(val, ro_ids):
+                    raise _ReadOnlyTensorError(
+                        f"cannot mutate read-only tensor with {op_name} "
+                        f"(arg {pos_params[idx].name!r})"
+                    )
+        by_name = {a.name: a for a in schema.arguments}
+        for k, val in kwargs.items():
+            param = by_name.get(k)
+            if (
+                param is not None
+                and param.alias_info is not None
+                and param.alias_info.is_write
+                and _contains_read_only(val, ro_ids)
+            ):
+                raise _ReadOnlyTensorError(
+                    f"cannot mutate read-only tensor with {op_name} (kwarg {k!r})"
+                )
+        if any(ret.alias_info is not None for ret in schema.returns):
+            op_may_alias = True
+    return op_may_alias
+
+
+def _aliases_read_only(
+    tensor: torch.Tensor,
+    sources: Sequence[torch.Tensor],
+    op_may_alias: bool,
+) -> bool:
+    """Reports whether tensor shares underlying storage with any read-only source tensor."""
+    if not sources:
+        return False
+    for src in sources:
+        if tensor is src:
+            return True
+    if tensor.device.type in ("cpu", "cuda"):
+        t_storage = tensor.untyped_storage()
+        t_ptr = t_storage.data_ptr()
+        t_end = t_ptr + t_storage.nbytes()
+        t_base = tensor._base
+        for src in sources:
+            if src.device != tensor.device:
+                continue
+            s_storage = src.untyped_storage()
+            s_ptr = s_storage.data_ptr()
+            s_end = s_ptr + s_storage.nbytes()
+            if t_ptr != 0 and s_ptr != 0 and t_ptr < s_end and s_ptr < t_end:
+                return True
+            s_base = src._base
+            if t_base is src or (t_base is not None and t_base is s_base):
+                return True
+            if s_storage.nbytes() == 0 and t_storage.nbytes() == 0 and op_may_alias:
+                return True
+        return False
+    return op_may_alias
+
+
+def _value_aliases_read_only(
+    value: object,
+    sources: Sequence[torch.Tensor],
+    op_may_alias: bool,
+) -> bool:
+    if not sources:
+        return False
+    if isinstance(value, torch.Tensor):
+        return _aliases_read_only(value, sources, op_may_alias)
+    if _is_object_tuple(value) or _is_object_list(value):
+        return any(_value_aliases_read_only(item, sources, op_may_alias) for item in value)
+    return False
+
+
+def _read_exact_into(f: io.BufferedReader, buf: bytearray) -> None:
+    """Reads len(buf) bytes from a binary file object into buf."""
+    mv = memoryview(buf)
+    pos = 0
+    total = len(buf)
+    while pos < total:
+        n = f.readinto(mv[pos:])
+        if not n:
+            raise ValueError(f"unexpected EOF while reading tensor bytes ({pos}/{total})")
+        pos += n
+
+
+def _parse_nonneg_ints(value: object, err_msg: str) -> tuple[int, ...]:
+    if not _is_object_list(value):
+        raise ValueError(err_msg)
+    out: list[int] = []
+    for item in value:
+        if not isinstance(item, int) or isinstance(item, bool) or item < 0:
+            raise ValueError(err_msg)
+        out.append(item)
+    return tuple(out)
+
+
+def _read_safetensors_blob(
+    path: str,
+    label: str,
+    requested: set[str] | None,
+    device: torch.device,
+    loaded: dict[str, torch.Tensor],
+) -> None:
+    """Reads tensors from a single staged safetensors file into loaded."""
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"staged weight blob {label} not found")
+    with open(path, "rb") as f:
+        file_size = os.fstat(f.fileno()).st_size
+        if file_size < 8:
+            raise ValueError(f"weight blob {label}: file too short ({file_size} bytes)")
+        header_len: int = struct.unpack("<Q", f.read(8))[0]
+        if header_len > _MAX_SAFETENSORS_HEADER_BYTES or 8 + header_len > file_size:
+            raise ValueError(f"weight blob {label}: invalid safetensors header length {header_len}")
+        try:
+            raw_header: object = json.loads(f.read(header_len).decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as e:
+            raise ValueError(f"weight blob {label}: invalid safetensors header: {e}") from e
+        if not _is_str_object_dict(raw_header):
+            raise ValueError(f"weight blob {label}: safetensors header must be a JSON object")
+        data_start = 8 + header_len
+
+        for name, entry_obj in raw_header.items():
+            if name == "__metadata__" or (requested is not None and name not in requested):
+                continue
+            if name in loaded:
+                raise ValueError(f"duplicate tensor {name!r} across weight blobs")
+            if not _is_str_object_dict(entry_obj):
+                raise ValueError(f"weight blob {label}: invalid header entry for tensor {name!r}")
+            dtype_tag = entry_obj.get("dtype")
+            if not isinstance(dtype_tag, str) or dtype_tag not in _SAFETENSORS_DTYPES:
+                raise ValueError(
+                    f"weight blob {label}: unsupported dtype {dtype_tag!r} for tensor {name!r}"
+                )
+            dtype = _SAFETENSORS_DTYPES[dtype_tag]
+            dims = _parse_nonneg_ints(
+                entry_obj.get("shape"), f"weight blob {label}: invalid shape for tensor {name!r}"
+            )
+            offsets = _parse_nonneg_ints(
+                entry_obj.get("data_offsets"),
+                f"weight blob {label}: invalid data_offsets for tensor {name!r}",
+            )
+            if len(offsets) != 2 or offsets[1] < offsets[0] or data_start + offsets[1] > file_size:
+                raise ValueError(
+                    f"weight blob {label}: invalid data_offsets for tensor {name!r}"
+                )
+            begin, end = offsets
+            numel = math.prod(dims)
+            expected_bytes = numel * torch.empty((), dtype=dtype).element_size()
+            if end - begin != expected_bytes:
+                raise ValueError(
+                    f"weight blob {label}: tensor {name!r} byte length {end - begin} "
+                    f"does not match shape {list(dims)} and dtype {dtype_tag!r} "
+                    f"(expected {expected_bytes})"
+                )
+            if numel == 0:
+                loaded[name] = torch.empty(dims, dtype=dtype, device=device)
+                continue
+            f.seek(data_start + begin)
+            buf = bytearray(end - begin)
+            _read_exact_into(f, buf)
+            loaded[name] = torch.frombuffer(buf, dtype=dtype).reshape(dims).to(device=device)
+
+
+def load_safetensors_blobs(
+    blob_dir: str,
+    blobs: Sequence[worker_pb2.WeightBlob],
+    tensor_names: Sequence[str],
+    device: torch.device,
+) -> list[tuple[str, torch.Tensor]]:
+    """Loads tensors from staged safetensors files in blob_dir onto device."""
+    if not blobs:
+        raise ValueError("blobs is required")
+    requested: set[str] | None = None
+    if tensor_names:
+        if any(not name for name in tensor_names):
+            raise ValueError("tensor_names must not contain empty strings")
+        requested = set(tensor_names)
+
+    loaded: dict[str, torch.Tensor] = {}
+    seen_shas: set[str] = set()
+    for blob in blobs:
+        sha = blob.sha256
+        if not _SHA256_RE.fullmatch(sha):
+            raise ValueError(f"invalid blob sha256 {sha!r}")
+        if sha in seen_shas:
+            continue
+        seen_shas.add(sha)
+        label = f"{blob.filename} ({sha})" if blob.filename else sha
+        _read_safetensors_blob(os.path.join(blob_dir, sha), label, requested, device, loaded)
+
+    if requested is not None:
+        missing = sorted(requested - loaded.keys())
+        if missing:
+            raise FileNotFoundError(
+                f"requested tensor(s) not found in weight blobs: {', '.join(missing)}"
+            )
+    return sorted(loaded.items(), key=lambda pair: pair[0])
+
+
+@dataclass(frozen=True)
+class _SlotValue:
+    """An op-graph slot value paired with its read-only flag."""
+
+    value: object = None
+    read_only: bool = False
+
+
+_EMPTY_SLOT = _SlotValue()
+
+
 @dataclass(frozen=True)
 class _CompiledArg:
     literal: object = None
@@ -241,11 +595,18 @@ class _CompiledArg:
     items: tuple[_CompiledArg, ...] | None = None
     is_tuple: bool = False
 
-    def eval(self, slots: list[object]) -> object:
+    def eval_with_ro(
+        self,
+        slots: Sequence[_SlotValue],
+        ro_out: list[torch.Tensor],
+    ) -> object:
         if self.slot is not None:
-            return slots[self.slot]
+            entry = slots[self.slot]
+            if entry.read_only:
+                _collect_tensors(entry.value, ro_out)
+            return entry.value
         if self.items is not None:
-            vals = [item.eval(slots) for item in self.items]
+            vals = [item.eval_with_ro(slots, ro_out) for item in self.items]
             return tuple(vals) if self.is_tuple else vals
         return self.literal
 
@@ -308,6 +669,9 @@ class _Session:
             enforce_on_exit=enforce_on_exit,
         )
 
+    def get_tensor_entry(self, handle: int) -> worker_memory.ResidentTensor:
+        return self.memory.get_resident_entry(self.session_id, handle)
+
     def get_tensor(self, handle: int) -> torch.Tensor:
         return self.memory.get_resident(self.session_id, handle)
 
@@ -319,6 +683,7 @@ class _Session:
         tensor: torch.Tensor,
         *,
         enforce_budget: bool = True,
+        read_only: bool = False,
     ) -> worker_pb2.TensorMeta:
         handle = self.next_handle
         self.next_handle += 1
@@ -327,8 +692,15 @@ class _Session:
             shape=list(tensor.shape),
             dtype=dtype_to_name(tensor.dtype),
             stride=list(tensor.stride()),
+            read_only=read_only,
         )
-        self.memory.store(self.session_id, handle, tensor, enforce_budget=enforce_budget)
+        self.memory.store(
+            self.session_id,
+            handle,
+            tensor,
+            enforce_budget=enforce_budget,
+            read_only=read_only,
+        )
         return meta
 
     def free_handles(self, handles: Sequence[int]) -> int:
@@ -394,15 +766,22 @@ def _decode_literal_arg(kind: str | None, arg: worker_pb2.OpArg, device: torch.d
     raise ValueError("OpArg kind is not set")
 
 
-def decode_arg(arg: worker_pb2.OpArg, session: _Session) -> object:
+def decode_arg(
+    arg: worker_pb2.OpArg,
+    session: _Session,
+    ro_tensors: list[torch.Tensor] | None = None,
+) -> object:
     """Decodes a proto OpArg into a Python or PyTorch value within session."""
     kind = arg.WhichOneof("kind")
     if kind == "tensor_handle":
-        return session.get_tensor(int(arg.tensor_handle))
+        entry = session.get_tensor_entry(int(arg.tensor_handle))
+        if entry.read_only and ro_tensors is not None:
+            ro_tensors.append(entry.tensor)
+        return entry.tensor
     if kind == "value_slot":
         raise ValueError("value_slot is only valid inside DefineFunction")
     if kind == "sequence_val":
-        items = [decode_arg(item, session) for item in arg.sequence_val.items]
+        items = [decode_arg(item, session, ro_tensors) for item in arg.sequence_val.items]
         return tuple(items) if arg.sequence_val.is_tuple else items
     return _decode_literal_arg(kind, arg, session.device)
 
@@ -521,21 +900,28 @@ def compile_function(
 
 def execute_function(
     fn: _CompiledFunction,
-    inputs: Sequence[torch.Tensor],
-) -> list[torch.Tensor]:
+    inputs: Sequence[worker_memory.ResidentTensor],
+) -> list[worker_memory.ResidentTensor]:
     """Executes a compiled straight-line op graph under torch.no_grad()."""
     if len(inputs) != fn.num_inputs:
         raise ValueError(
             f"function {fn.name or '<unnamed>'!r} expects {fn.num_inputs} inputs, got {len(inputs)}"
         )
-    slots: list[object] = [None] * fn.num_slots
-    for idx, tensor in enumerate(inputs):
-        slots[idx] = tensor
+    slots: list[_SlotValue] = [_EMPTY_SLOT] * fn.num_slots
+    for idx, entry in enumerate(inputs):
+        slots[idx] = _SlotValue(value=entry.tensor, read_only=entry.read_only)
 
     with torch.no_grad():
         for op_idx, op in enumerate(fn.ops):
-            args = [a.eval(slots) for a in op.args]
-            kwargs = {k: v.eval(slots) for k, v in op.kwargs}
+            ro_tensors: list[torch.Tensor] = []
+            args = [a.eval_with_ro(slots, ro_tensors) for a in op.args]
+            kwargs = {k: v.eval_with_ro(slots, ro_tensors) for k, v in op.kwargs}
+            try:
+                op_may_alias = _reject_read_only_mutation(
+                    op.op_name, op.fn, args, kwargs, ro_tensors
+                )
+            except _ReadOnlyTensorError as e:
+                raise _ReadOnlyTensorError(f"op[{op_idx}] ({op.op_name}): {e}") from e
             try:
                 raw_out = op.fn(*args, **kwargs)
             except (TypeError, ValueError, IndexError) as e:
@@ -555,23 +941,32 @@ def execute_function(
                         f"got {len(raw_out)}"
                     )
                 for offset, item in enumerate(raw_out):
-                    slots[op.output_start + offset] = item
+                    slots[op.output_start + offset] = _SlotValue(
+                        value=item,
+                        read_only=_value_aliases_read_only(item, ro_tensors, op_may_alias),
+                    )
                 item = None
             else:
-                slots[op.output_start] = raw_out
+                slots[op.output_start] = _SlotValue(
+                    value=raw_out,
+                    read_only=_value_aliases_read_only(raw_out, ro_tensors, op_may_alias),
+                )
             raw_out = None
+            ro_tensors.clear()
 
             for dead_slot in op.release_slots:
-                slots[dead_slot] = None
+                slots[dead_slot] = _EMPTY_SLOT
 
-    outputs: list[torch.Tensor] = []
+    outputs: list[worker_memory.ResidentTensor] = []
     for out_idx, out_slot in enumerate(fn.output_slots):
-        val = slots[out_slot]
-        if not isinstance(val, torch.Tensor):
+        entry = slots[out_slot]
+        if not isinstance(entry.value, torch.Tensor):
             raise TypeError(
-                f"output[{out_idx}] (slot {out_slot}) produced {type(val).__name__}, expected torch.Tensor"
+                f"output[{out_idx}] (slot {out_slot}) produced {type(entry.value).__name__}, expected torch.Tensor"
             )
-        outputs.append(val)
+        outputs.append(
+            worker_memory.ResidentTensor(tensor=entry.value, read_only=entry.read_only)
+        )
     return outputs
 
 
@@ -581,12 +976,19 @@ def encode_result(
     *,
     enforce_budget: bool = True,
     created_handles: list[int] | None = None,
+    ro_sources: Sequence[torch.Tensor] = (),
+    op_may_alias: bool = False,
 ) -> worker_pb2.OpResult:
     """Encodes a PyTorch operator output into a proto OpResult, storing any tensors."""
     if value is None:
         return worker_pb2.OpResult(none_val=True)
     if isinstance(value, torch.Tensor):
-        meta = session.store_tensor(value, enforce_budget=enforce_budget)
+        is_ro = _aliases_read_only(value, ro_sources, op_may_alias)
+        meta = session.store_tensor(
+            value,
+            enforce_budget=enforce_budget,
+            read_only=is_ro,
+        )
         if created_handles is not None:
             created_handles.append(int(meta.handle))
         return worker_pb2.OpResult(tensor=meta)
@@ -605,6 +1007,8 @@ def encode_result(
                 session,
                 enforce_budget=enforce_budget,
                 created_handles=created_handles,
+                ro_sources=ro_sources,
+                op_may_alias=op_may_alias,
             )
             for item in value
         ]
@@ -618,6 +1022,8 @@ def encode_result(
                 session,
                 enforce_budget=enforce_budget,
                 created_handles=created_handles,
+                ro_sources=ro_sources,
+                op_may_alias=op_may_alias,
             )
             for item in value
         ]
@@ -644,6 +1050,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         default_device: str = "",
         keep_alive_s: int = 3600,
         swap_config: worker_memory.SwapConfig | None = None,
+        blob_dir: str = "",
     ) -> None:
         if default_device:
             self._default_device: torch.device = resolve_device(default_device)
@@ -656,6 +1063,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         self._keep_alive_s: int = keep_alive_s
         self._memory = worker_memory.TensorMemoryManager(swap_config)
         self._idle_spill_s: float = self._memory.config.idle_spill_s
+        self._blob_dir: str = blob_dir
         self._lock = threading.Lock()
         self._sessions: dict[str, _Session] = {}
         self._stop_event = threading.Event()
@@ -841,19 +1249,20 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                 handle = int(request.handle)
                 try:
                     with session.pin_handles([handle]):
-                        tensor: torch.Tensor | None = None
+                        entry: worker_memory.ResidentTensor | None = None
                         try:
-                            tensor = session.get_tensor(handle)
+                            entry = session.get_tensor_entry(handle)
                             meta = worker_pb2.TensorMeta(
                                 handle=request.handle,
-                                shape=list(tensor.shape),
-                                dtype=dtype_to_name(tensor.dtype),
-                                stride=list(tensor.stride()),
+                                shape=list(entry.tensor.shape),
+                                dtype=dtype_to_name(entry.tensor.dtype),
+                                stride=list(entry.tensor.stride()),
+                                read_only=entry.read_only,
                             )
                             sync_device(session.device, wait=True)
-                            data = tensor_to_bytes(tensor)
+                            data = tensor_to_bytes(entry.tensor)
                         finally:
-                            tensor = None
+                            entry = None
                 except KeyError as e:
                     context.abort(grpc.StatusCode.NOT_FOUND, str(e))
                 except (OSError, RuntimeError) as e:
@@ -889,17 +1298,26 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                     with _rollback_handles(session) as created, session.pin_handles(input_handles):
                         args: list[object] = []
                         kwargs: dict[str, object] = {}
+                        ro_tensors: list[torch.Tensor] = []
                         raw_out: object = None
                         try:
                             try:
-                                args = [decode_arg(arg, session) for arg in request.args]
+                                args = [decode_arg(arg, session, ro_tensors) for arg in request.args]
                                 for named in request.kwargs:
-                                    kwargs[named.name] = decode_arg(named.value, session)
+                                    kwargs[named.name] = decode_arg(
+                                        named.value, session, ro_tensors
+                                    )
                             except KeyError as e:
                                 context.abort(grpc.StatusCode.NOT_FOUND, str(e))
                             except ValueError as e:
                                 context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
                             except RuntimeError as e:
+                                context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(e))
+                            try:
+                                op_may_alias = _reject_read_only_mutation(
+                                    request.op, op_fn, args, kwargs, ro_tensors
+                                )
+                            except _ReadOnlyTensorError as e:
                                 context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(e))
                             try:
                                 with torch.no_grad():
@@ -909,6 +1327,8 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                                     session,
                                     enforce_budget=False,
                                     created_handles=created,
+                                    ro_sources=ro_tensors,
+                                    op_may_alias=op_may_alias,
                                 )
                             except (TypeError, ValueError, IndexError) as e:
                                 context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"{request.op}: {e}")
@@ -918,6 +1338,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                             raw_out = None
                             args.clear()
                             kwargs.clear()
+                            ro_tensors.clear()
                 except KeyError as e:
                     context.abort(grpc.StatusCode.NOT_FOUND, str(e))
                 except (OSError, RuntimeError) as e:
@@ -1004,24 +1425,32 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                 input_handles = [int(handle) for handle in request.input_handles]
                 try:
                     with _rollback_handles(session) as created, session.pin_handles(input_handles):
-                        inputs: list[torch.Tensor] = []
-                        out_tensors: list[torch.Tensor] = []
+                        inputs: list[worker_memory.ResidentTensor] = []
+                        out_entries: list[worker_memory.ResidentTensor] = []
                         try:
-                            inputs = [session.get_tensor(handle) for handle in input_handles]
-                            out_tensors = execute_function(fn, inputs)
+                            inputs = [
+                                session.get_tensor_entry(handle) for handle in input_handles
+                            ]
+                            out_entries = execute_function(fn, inputs)
                             inputs.clear()
                             if request.free_handles:
                                 session.free_handles(list(request.free_handles))
                             outputs = [
-                                session.store_tensor(tensor, enforce_budget=False)
-                                for tensor in out_tensors
+                                session.store_tensor(
+                                    entry.tensor,
+                                    enforce_budget=False,
+                                    read_only=entry.read_only,
+                                )
+                                for entry in out_entries
                             ]
                             created.extend(int(meta.handle) for meta in outputs)
                         finally:
                             inputs.clear()
-                            out_tensors.clear()
+                            out_entries.clear()
                 except KeyError as e:
                     context.abort(grpc.StatusCode.NOT_FOUND, str(e))
+                except _ReadOnlyTensorError as e:
+                    context.abort(grpc.StatusCode.FAILED_PRECONDITION, f"function {label}: {e}")
                 except (TypeError, ValueError, IndexError) as e:
                     context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"function {label}: {e}")
                 except (OSError, RuntimeError) as e:
@@ -1041,6 +1470,61 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                 freed = session.free_function_handles(list(request.handles))
         return worker_pb2.FreeFunctionsResponse(freed_count=freed)
 
+    def LoadModelWeights(
+        self,
+        request: worker_pb2.LoadModelWeightsRequest,
+        context: grpc.ServicerContext,
+    ) -> worker_pb2.LoadModelWeightsResponse:
+        """Loads staged safetensors weight blobs directly onto the session's device as read-only handles."""
+        with self._use_session(request.session_id, context) as session:
+            if not self._blob_dir:
+                context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    "worker has no blob directory configured (--blob-dir)",
+                )
+            try:
+                loaded = load_safetensors_blobs(
+                    self._blob_dir,
+                    list(request.blobs),
+                    list(request.tensor_names),
+                    session.device,
+                )
+            except ValueError as e:
+                context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
+            except FileNotFoundError as e:
+                context.abort(grpc.StatusCode.NOT_FOUND, str(e))
+            except (OSError, RuntimeError) as e:
+                context.abort(grpc.StatusCode.INTERNAL, str(e))
+            with session.lock:
+                if session.closed:
+                    loaded.clear()
+                    context.abort(
+                        grpc.StatusCode.NOT_FOUND,
+                        f"session {session.session_id!r} not found",
+                    )
+                try:
+                    with _rollback_handles(session) as created:
+                        weights: list[worker_pb2.NamedTensorMeta] = []
+                        try:
+                            while loaded:
+                                name, tensor = loaded.pop(0)
+                                meta = session.store_tensor(
+                                    tensor,
+                                    enforce_budget=False,
+                                    read_only=True,
+                                )
+                                created.append(int(meta.handle))
+                                weights.append(
+                                    worker_pb2.NamedTensorMeta(name=name, tensor=meta)
+                                )
+                                del tensor
+                        finally:
+                            loaded.clear()
+                        session.enforce_budgets()
+                except (OSError, RuntimeError) as e:
+                    context.abort(grpc.StatusCode.INTERNAL, str(e))
+        return worker_pb2.LoadModelWeightsResponse(weights=weights)
+
 
 def create_server(
     max_workers: int = 10,
@@ -1048,12 +1532,14 @@ def create_server(
     keep_alive_s: int = 3600,
     server_mtls: mtls.ServerMTLS | None = None,
     swap_config: worker_memory.SwapConfig | None = None,
+    blob_dir: str = "",
 ) -> tuple[grpc.Server, TensorWorkerServicer]:
     """Creates a configured gRPC server with the TensorWorker and Health services."""
     servicer = TensorWorkerServicer(
         default_device=device,
         keep_alive_s=keep_alive_s,
         swap_config=swap_config,
+        blob_dir=blob_dir,
     )
     options = [
         ("grpc.max_receive_message_length", MAX_MESSAGE_BYTES),
@@ -1120,6 +1606,11 @@ def main() -> None:
         default=0.0,
         help="seconds of inactivity before spilling a session's cold tensors out of device memory",
     )
+    parser.add_argument(
+        "--blob-dir",
+        default="",
+        help="directory containing sha256-named weight blobs staged by vxpu-agent",
+    )
     args = parser.parse_args()
 
     swap_config = worker_memory.SwapConfig(
@@ -1136,6 +1627,7 @@ def main() -> None:
         keep_alive_s=args.keep_alive,
         server_mtls=server_mtls,
         swap_config=swap_config,
+        blob_dir=args.blob_dir,
     )
     bind_addr = f"{args.host}:{args.port}"
     port = mtls.bind_port(server, bind_addr, server_mtls)

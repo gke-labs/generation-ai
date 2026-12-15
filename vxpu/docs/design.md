@@ -995,6 +995,15 @@ consumer finishes without adding intermediates to the session tensor table, and
 stores only the declared output tensors on success. Errors during definition or
 execution fail without mutating the session's tensor or function tables.
 
+Clients load model weights through `LoadModelWeights` by naming a `modelstore`
+artifact instead of streaming weight bytes through `vxpu-router`. `vxpu-router`
+resolves the required weight blobs from `modelstore`, stages them on the worker
+host via `vxpu-agent`, and forwards the blob descriptors to `TensorWorker`.
+`TensorWorker` loads those staged files directly from local disk into read-only
+session handles. `RunOp` and `CallFunction` reject in-place mutations against
+read-only handles and propagate read-only protection to aliased views, while
+leaving newly allocated outputs and clones mutable.
+
 **PyTorch/XLA backend for Cloud TPUs (#1142).** `worker_server.py` imports
 `torch_xla` lazily when a session requests an XLA or TPU device or when the
 worker selects a default device on a host without CUDA. CPU and CUDA hosts load
@@ -1050,7 +1059,10 @@ dead-pod sessions. Local `--agent` development mode keeps sessions in memory
 without requiring a Kubernetes API server. The router forwards `PutTensor`,
 `GetTensor`, `RunOp`, `FreeTensors`, `Sync`, `DefineFunction`, `CallFunction`,
 `FreeFunctions`, and `CloseSession` directly over a pooled gRPC connection,
-using mTLS when configured. Each forwarded RPC makes one attempt and returns
+using mTLS when configured. For `LoadModelWeights`, the router resolves the
+artifact in `modelstore`, stages its blobs through `vxpu-agent` `StageBlobs`,
+and forwards the staged blob descriptors to the session's worker. Each
+forwarded RPC makes one attempt and returns
 worker errors without request-level retries. When `CloseSession` completes,
 when a worker restarts on a new endpoint, or when `PutTensor`, `FreeTensors`,
 `Sync`, `DefineFunction`, or `FreeFunctions` reports `NotFound`, the router
