@@ -989,9 +989,55 @@ message WorkerPodInfo {
   string last_error = 8;
 }
 
+// SessionFunctionStats holds unified per-function execution statistics and
+// tensor handle occupancy fetched from a live TensorWorker session. Both
+// compiled serving sessions and interactive passthrough sessions populate this
+// message so management status and EXPLAIN ANALYZE inspect them through one
+// representation.
+message SessionFunctionStats {
+  // SessionId identifies the inspected session. Serving sessions use the
+  // routed "modelKey:sessionID" format, and interactive sessions use their
+  // TensorWorker session ID.
+  string session_id = 1;
+  // Workload identifies whether this session runs compiled serving
+  // ("serving") or interactive TensorWorker execution ("interactive").
+  string workload = 2;
+  // Model names the served model for serving sessions, or is empty for
+  // interactive sessions.
+  string model = 3;
+  // InstanceKey identifies the backing physical executor instance for serving
+  // sessions, or is empty for interactive sessions.
+  string instance_key = 4;
+  // Endpoint is the backend executor or worker gRPC address (host:port) that
+  // owns this session.
+  string endpoint = 5;
+  // Device names the PyTorch device bound to the session (such as "cuda:0",
+  // "xla:0", or "cpu").
+  string device = 6;
+  // LiveTensors is the total number of live tensor handles owned by the
+  // session across all residency tiers.
+  uint64 live_tensors = 7;
+  // LiveFunctions is the number of currently defined function handles in the
+  // session.
+  uint64 live_functions = 8;
+  // Tiers reports live tensor handle count and byte occupancy per residency
+  // tier ("device", "host", "disk", "blob", and "dropped").
+  repeated TierOccupancyInfo tiers = 9;
+  // Functions lists per-function call counts and latencies recorded by the
+  // worker in handle order.
+  repeated FunctionStatsInfo functions = 10;
+  // StatsUnavailable reports that the router could not fetch live
+  // GetSessionStats because dialing failed, the probe timed out, or the
+  // backend returned a gRPC error other than NotFound or Unimplemented. When
+  // true, live_tensors, live_functions, tiers, and functions are empty and
+  // callers must not interpret them as zero live handles; ExplainTree omits
+  // unavailable stats.
+  bool stats_unavailable = 11;
+}
+
 // RouterStatus is the read-only snapshot of the router's models, physical
-// instances, and active TensorWorker pods served by the management UI landing
-// page.
+// instances, active TensorWorker pods, and active sessions served by the
+// management UI landing page.
 message RouterStatus {
   // Models lists every registered or active model known to the router.
   repeated FleetModel models = 1;
@@ -1000,6 +1046,9 @@ message RouterStatus {
   // Workers lists each active TensorWorker pod known to the router alongside
   // its live session count and per-tier tensor memory occupancy.
   repeated WorkerPodInfo workers = 3;
+  // Sessions lists unified per-function execution statistics and tensor handle
+  // occupancy across active serving and interactive TensorWorker sessions.
+  repeated SessionFunctionStats sessions = 4;
 }
 
 // HardwareEstimate records the planner's estimated decode performance and cost
@@ -1378,6 +1427,11 @@ message ExplainTree {
   string profile_device = 15;
   // ActualPredictedRatio is TotalActualMs divided by TotalPredictedMs when both are positive.
   optional double actual_predicted_ratio = 16;
+  // FunctionStats holds unified per-function execution statistics and tensor
+  // handle occupancy fetched from the most recently active serving session on
+  // the backing instance when available. Omitting this field preserves all
+  // predicted timings and any DecodeKernelProfile actuals on the tree.
+  SessionFunctionStats function_stats = 17;
 }
 
 // ModelHardwarePlan is the read-only per-hardware execution plan payload served at
