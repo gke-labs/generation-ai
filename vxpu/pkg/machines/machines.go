@@ -683,25 +683,32 @@ func isM4Pro(s string) bool {
 }
 
 // AcceleratorSpec describes a GKE accelerator configuration parsed from a
-// router accelerator label (such as "nvidia-l4", "tpu-v5-lite-podslice", or
-// "tpu-v6e-slice:2x2").
+// router accelerator label (such as "nvidia-l4", "tpu-v5-lite-podslice",
+// "tpu-v6e-slice:2x2", or "tpu-v6e-slice:4x4").
 type AcceleratorSpec struct {
 	// Label is the GKE node selector accelerator value (such as "nvidia-l4" or "tpu-v5-lite-podslice").
 	Label string
 	// Device is the accelerator device category ("cuda" or "tpu").
 	Device string
-	// Topology is the GKE single-host TPU topology (such as "1x1", "2x2", or "2x4"), or empty for GPUs.
+	// Topology is the GKE TPU slice topology (such as "1x1", "2x2", "2x4", "4x4", or "4x8"), or empty for GPUs.
 	Topology string
 	// Count is the number of accelerator devices (GPUs or TPU chips) requested per pod.
 	Count int
-	// MemoryGB is the total on-board accelerator memory across Count devices in GB, or 0 if unknown.
+	// Hosts is the number of coordinated host pods in the slice (1 for GPUs and single-host TPUs, >1 for multi-host TPU slices).
+	Hosts int
+	// MemoryGB is the total on-board accelerator memory across all devices in the slice in GB, or 0 if unknown.
 	MemoryGB float64
 }
 
+// IsMultiHost reports whether the accelerator spans multiple coordinated host pods.
+func (s AcceleratorSpec) IsMultiHost() bool {
+	return s.Hosts > 1
+}
+
 // ParseAccelerator parses a GKE accelerator label (with an optional ":topology"
-// suffix for single-host TPU slices such as "tpu-v5-lite-podslice:2x2") into
-// an AcceleratorSpec. It returns (zero, false) for empty, "none", or
-// unsupported TPU topology inputs.
+// suffix for single-host or multi-host TPU slices such as
+// "tpu-v5-lite-podslice:2x2" or "tpu-v6e-slice:4x4") into an AcceleratorSpec.
+// It returns (zero, false) for empty, "none", or unsupported TPU topology inputs.
 func ParseAccelerator(raw string) (AcceleratorSpec, bool) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || strings.EqualFold(trimmed, "none") {
@@ -717,19 +724,24 @@ func ParseAccelerator(raw string) (AcceleratorSpec, bool) {
 		if !hasTopo {
 			topo = "1x1"
 		}
-		chips, knownTopo := singleHostTPUTopologyChips[topo]
+		topoSpec, knownTopo := tpuTopologies[topo]
 		if !knownTopo {
 			return AcceleratorSpec{}, false
 		}
+		if topoSpec.hosts > 1 && singleHostOnlyTPULabels[label] {
+			return AcceleratorSpec{}, false
+		}
+		totalChips := topoSpec.chipsPerHost * topoSpec.hosts
 		var totalGB float64
 		if perChipGB, ok := tpuChipMemoryGB[label]; ok {
-			totalGB = perChipGB * float64(chips)
+			totalGB = perChipGB * float64(totalChips)
 		}
 		return AcceleratorSpec{
 			Label:    label,
 			Device:   "tpu",
 			Topology: topo,
-			Count:    chips,
+			Count:    topoSpec.chipsPerHost,
+			Hosts:    topoSpec.hosts,
 			MemoryGB: totalGB,
 		}, true
 	}
@@ -737,6 +749,7 @@ func ParseAccelerator(raw string) (AcceleratorSpec, bool) {
 		Label:    label,
 		Device:   "cuda",
 		Count:    1,
+		Hosts:    1,
 		MemoryGB: acceleratorMemoryGB[label],
 	}, true
 }
@@ -754,10 +767,11 @@ func isTPULabel(label string) bool {
 	return strings.HasPrefix(strings.ToLower(label), "tpu-")
 }
 
-// AcceleratorMemoryGB is the on-board memory of a GKE accelerator, by
-// its node label (or TPU label with optional single-host topology such as
-// "tpu-v5-lite-podslice:2x2"). The router lets VXPU_ACCELERATOR_MEMORY_GIB
-// stand in for an unlisted (or MIG-partitioned) one.
+// AcceleratorMemoryGB is the total on-board memory of a GKE accelerator across
+// all devices in the slice, by its node label (or TPU label with optional
+// topology such as "tpu-v5-lite-podslice:2x2" or "tpu-v6e-slice:4x4"). The
+// router lets VXPU_ACCELERATOR_MEMORY_GIB stand in for an unlisted (or
+// MIG-partitioned) one.
 func AcceleratorMemoryGB(label string) (float64, bool) {
 	spec, ok := ParseAccelerator(label)
 	if !ok || spec.MemoryGB <= 0 {
@@ -772,11 +786,29 @@ var tpuChipMemoryGB = map[string]float64{
 	"tpu-v6e-slice":        32,
 }
 
-var singleHostTPUTopologyChips = map[string]int{
-	"1x1": 1,
-	"2x2": 4,
-	"2x4": 8,
-	"4x2": 8,
+type tpuTopologySpec struct {
+	// chipsPerHost is the number of TPU chips attached to each host VM.
+	chipsPerHost int
+	// hosts is the number of coordinated host VMs in the TPU slice.
+	hosts int
+}
+
+var singleHostOnlyTPULabels = map[string]bool{
+	"tpu-v5-lite-device": true,
+}
+
+var tpuTopologies = map[string]tpuTopologySpec{
+	"1x1":   {chipsPerHost: 1, hosts: 1},
+	"2x2":   {chipsPerHost: 4, hosts: 1},
+	"2x4":   {chipsPerHost: 8, hosts: 1},
+	"4x2":   {chipsPerHost: 8, hosts: 1},
+	"4x4":   {chipsPerHost: 4, hosts: 4},
+	"4x8":   {chipsPerHost: 4, hosts: 8},
+	"8x4":   {chipsPerHost: 4, hosts: 8},
+	"8x8":   {chipsPerHost: 4, hosts: 16},
+	"8x16":  {chipsPerHost: 4, hosts: 32},
+	"16x8":  {chipsPerHost: 4, hosts: 32},
+	"16x16": {chipsPerHost: 4, hosts: 64},
 }
 
 var acceleratorMemoryGB = map[string]float64{

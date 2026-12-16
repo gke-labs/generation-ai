@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	stderrors "errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,8 +28,6 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
 
@@ -202,8 +201,10 @@ type instanceState struct {
 	desired *InstanceDesired
 	// status holds the current observed lifecycle standing of this instance.
 	status InstanceStatus
-	// endpoint holds the last resolved executor endpoint for this instance.
+	// endpoint holds the last resolved primary (worker 0) executor endpoint for this instance.
 	endpoint string
+	// endpoints holds all resolved worker executor endpoints (0..N-1) for this instance.
+	endpoints []string
 	// plan holds the active execution plan loaded or emitted for this instance.
 	plan *planpb.PlanFile
 	// optimalPlan holds the optimal compiled plan before any eager fallback rewrite.
@@ -2042,7 +2043,7 @@ func (r *ModelReconciler) manifestNeedsAsyncRewrite(manifestJSON string) bool {
 func (r *ModelReconciler) teardownInstance(ctx context.Context, key string, inst *instanceState) error {
 	if r.server.hasLocalAgent() {
 		r.mu.Lock()
-		inst.endpoint, inst.loadedGen, inst.verifiedGen = "", 0, 0
+		inst.endpoint, inst.endpoints, inst.loadedGen, inst.verifiedGen = "", nil, 0, 0
 		r.mu.Unlock()
 		return nil
 	}
@@ -2050,15 +2051,7 @@ func (r *ModelReconciler) teardownInstance(ctx context.Context, key string, inst
 	if r.server.clientset == nil {
 		return nil
 	}
-	podName := "vxpu-executor-" + key
-	err := r.server.clientset.CoreV1().Pods(r.server.namespace).Delete(ctx, podName, metav1.DeleteOptions{})
-	if err != nil && !apierrors.IsNotFound(err) {
-		return fmt.Errorf("deleting executor pod %s: %w", podName, err)
-	}
-	if err == nil {
-		klog.FromContext(ctx).Info("Deleted executor pod; desired state removed", "key", key, "pod", podName)
-	}
-	return nil
+	return r.server.deleteExecutorResources(ctx, key)
 }
 
 func (r *ModelReconciler) handleRPCErr(ctx context.Context, agentClient pb.AgentClient, inst *instanceState, origErr error) error {
@@ -2086,51 +2079,31 @@ func (r *ModelReconciler) resolveEndpoint(ctx context.Context, inst *instanceSta
 	}
 	placement := PlanPlacement(r.server.accelerator, bytes)
 	runtimeImg := r.server.instanceRuntimeImage(desired)
-	podIP, err := r.server.getOrStartPodWithRuntime(ctx, desired.Key, &placement, runtimeImg)
+	podIPs, err := r.server.getOrStartPodsWithRuntime(ctx, desired.Key, &placement, runtimeImg)
 	if err != nil {
 		return "", nil, Placement{}, err
 	}
-	if podIP == "" {
+	if len(podIPs) == 0 || podIPs[0] == "" {
 		return "", nil, Placement{}, stderrors.New("pod has no IP assigned yet")
 	}
 
-	aConn, err := r.server.agentConn(podIP)
+	for i, ip := range podIPs {
+		if ip == "" {
+			return "", nil, Placement{}, fmt.Errorf("worker %d pod has no IP assigned yet", i)
+		}
+	}
+
+	runningEndpoints, allRunning, err := r.checkSliceRuntime(ctx, inst, podIPs)
 	if err != nil {
 		return "", nil, Placement{}, err
 	}
-	agentClient := pb.NewAgentClient(aConn)
-
-	pResp, pErr := agentClient.GetProcess(ctx, &pb.GetProcessRequest{Id: "executor"})
-	if pErr == nil && pResp.GetStatus() != nil {
-		pst := pResp.GetStatus()
-		if pst.State != "" && pst.State != "running" {
-			runErr := formatExitError(pst)
-			_, stopErr := agentClient.StopProcess(ctx, &pb.StopProcessRequest{Id: "executor"})
-			r.removeExecutorForInstance(ctx, inst)
-			if stopErr != nil {
-				return "", nil, Placement{}, stderrors.Join(runErr, fmt.Errorf("stopping runtime on agent: %w", stopErr))
-			}
-			return "", nil, Placement{}, runErr
+	if allRunning {
+		r.setInstanceEndpoints(ctx, inst, runningEndpoints)
+		aConn, err := r.server.agentConn(podIPs[0])
+		if err != nil {
+			return "", nil, Placement{}, err
 		}
-		if pst.State == "running" {
-			if pst.Endpoint == "" {
-				return "", nil, Placement{}, fmt.Errorf("agent reported running process %q with empty endpoint", "executor")
-			}
-			r.mu.Lock()
-			prev := inst.endpoint
-			inst.endpoint = pst.Endpoint
-			if prev != "" && prev != pst.Endpoint {
-				inst.loadedGen = 0
-			}
-			r.mu.Unlock()
-			if prev != "" && prev != pst.Endpoint {
-				r.server.RemoveExecutor(ctx, prev)
-			}
-			return pst.Endpoint, agentClient, placement, nil
-		}
-	}
-	if pErr != nil && status.Code(pErr) != codes.NotFound {
-		return "", nil, Placement{}, pErr
+		return runningEndpoints[0], pb.NewAgentClient(aConn), placement, nil
 	}
 
 	r.mu.RLock()
@@ -2142,33 +2115,89 @@ func (r *ModelReconciler) resolveEndpoint(ctx context.Context, inst *instanceSta
 		Upgrading:          upgrading,
 		RuntimeImage:       runtimeImg,
 	})
-	ep, err := r.server.startRuntime(ctx, podIP)
+	endpoints, err := r.server.startRuntimeSlice(ctx, podIPs)
 	if err != nil {
 		return "", nil, Placement{}, err
 	}
+	r.setInstanceEndpoints(ctx, inst, endpoints)
+	r.server.mu.Lock()
+	delete(r.server.executors, endpoints[0])
+	r.server.mu.Unlock()
+	aConn, err := r.server.agentConn(podIPs[0])
+	if err != nil {
+		return "", nil, Placement{}, err
+	}
+	return endpoints[0], pb.NewAgentClient(aConn), placement, nil
+}
+
+func (r *ModelReconciler) checkSliceRuntime(ctx context.Context, inst *instanceState, podIPs []string) ([]string, bool, error) {
+	st, err := r.server.inspectSliceProcess(ctx, podIPs, "executor")
+	if err != nil {
+		return nil, false, err
+	}
+	if st.exited != nil {
+		runErr := formatExitError(st.exited)
+		stopErrs := r.server.stopSliceProcess(ctx, podIPs, "executor")
+		r.removeExecutorForInstance(ctx, inst)
+		if len(stopErrs) > 0 {
+			return nil, false, stderrors.Join(append([]error{runErr}, stopErrs...)...)
+		}
+		return nil, false, runErr
+	}
+	if st.allRunning {
+		return st.endpoints, true, nil
+	}
+	if st.anyRunning {
+		stopErrs := r.server.stopSliceProcess(ctx, podIPs, "executor")
+		r.removeExecutorForInstance(ctx, inst)
+		if len(stopErrs) > 0 {
+			return nil, false, stderrors.Join(stopErrs...)
+		}
+	}
+	return nil, false, nil
+}
+
+func (r *ModelReconciler) setInstanceEndpoints(ctx context.Context, inst *instanceState, endpoints []string) {
+	primary := endpoints[0]
+	nextSet := make(map[string]bool, len(endpoints))
+	for _, ep := range endpoints {
+		nextSet[ep] = true
+	}
+
 	r.mu.Lock()
-	prev := inst.endpoint
-	inst.endpoint = ep
-	if prev != "" && prev != ep {
+	prevPrimary := inst.endpoint
+	prevEndpoints := inst.endpoints
+	if prevPrimary != "" && len(prevEndpoints) == 0 {
+		prevEndpoints = []string{prevPrimary}
+	}
+	changed := (prevPrimary != "" && prevPrimary != primary) ||
+		(len(prevEndpoints) > 0 && !slices.Equal(prevEndpoints, endpoints))
+	inst.endpoint = primary
+	inst.endpoints = append([]string(nil), endpoints...)
+	if changed {
 		inst.loadedGen = 0
 	}
 	r.mu.Unlock()
-	if prev != "" && prev != ep {
-		r.server.RemoveExecutor(ctx, prev)
+
+	for _, prev := range prevEndpoints {
+		if prev != "" && !nextSet[prev] {
+			r.server.RemoveExecutor(ctx, prev)
+		}
 	}
-	r.server.mu.Lock()
-	delete(r.server.executors, ep)
-	r.server.mu.Unlock()
-	return ep, agentClient, placement, nil
 }
 
 func (r *ModelReconciler) removeExecutorForInstance(ctx context.Context, inst *instanceState) {
 	r.mu.Lock()
-	ep := inst.endpoint
-	inst.endpoint, inst.loadedGen, inst.verifiedGen = "", 0, 0
+	eps := inst.endpoints
+	if inst.endpoint != "" && !slices.Contains(eps, inst.endpoint) {
+		eps = append(eps, inst.endpoint)
+	}
+	inst.endpoint, inst.endpoints, inst.loadedGen, inst.verifiedGen = "", nil, 0, 0
 	r.mu.Unlock()
-	if ep != "" {
-		r.server.RemoveExecutor(ctx, ep)
+	for _, ep := range eps {
+		if ep != "" {
+			r.server.RemoveExecutor(ctx, ep)
+		}
 	}
 }
 

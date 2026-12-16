@@ -1279,6 +1279,21 @@ chip count, sets `cloud.google.com/gke-tpu-accelerator` and
 `cloud.google.com/gke-tpu-topology` node selectors, tolerates
 `google.com/tpu`, and omits NVIDIA library paths.
 
+**Multi-host GKE TPU slices.** Larger Cloud TPU v5e and v6e topologies such as
+`4x4` and `4x8` span multiple hosts connected over ICI, so the router computes
+aggregate slice HBM from the topology and rejects invalid or single-host-only
+combinations. For a multi-host slice, `vxpu-router` creates a headless Service
+with `publishNotReadyAddresses: true` alongside indexed worker pods `0..N-1`
+that set `hostname`, `subdomain`, `TPU_WORKER_HOSTNAMES`, and `TPU_WORKER_ID`
+for peer discovery. The router Role grants access to `services` so it can create
+and delete these headless Services. The router starts runtimes concurrently
+across all workers `0..N-1` so lockstep SPMD initialization succeeds, then routes
+serving traffic to worker 0. Multi-host model-load fan-out and slice-wide
+sharding planning follow separately. When a model moves between a multi-host slice and a
+single pod, or when the router tears down a multi-host model, the router deletes
+all slice pods and the headless Service while leaving single-pod teardown free
+of `services` calls.
+
 **Blob staging onto local disk.** The coordinator asks the agent to make blobs
 present on local disk (`StageBlobs`), each identified by its sha256 content
 hash. The agent checks what is already on disk, fetches missing blobs from its

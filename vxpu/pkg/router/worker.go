@@ -305,27 +305,67 @@ func (s *Server) workerClientForSession(ctx context.Context, sessionID string) (
 	return pb.NewTensorWorkerClient(conn), sess, nil
 }
 
+func (s *Server) ensureWorkerSlice(ctx context.Context, agentHosts []string) ([]string, error) {
+	if len(agentHosts) == 1 {
+		ep, err := s.startWorker(ctx, agentHosts[0])
+		if err != nil {
+			return nil, err
+		}
+		return []string{ep}, nil
+	}
+	inspectCtx := ctx
+	var callOpts []grpc.CallOption
+	if !s.hasLocalAgent() {
+		var cancel context.CancelFunc
+		inspectCtx, cancel = withDefaultTimeout(ctx, s.createWorkerTimeout())
+		defer cancel()
+		callOpts = append(callOpts, grpc.WaitForReady(true))
+	}
+	st, err := s.inspectSliceProcess(inspectCtx, agentHosts, workerProcessName, callOpts...)
+	if err != nil {
+		return nil, err
+	}
+	if st.allRunning {
+		for i, host := range agentHosts {
+			s.recordWorkerEndpoint(ctx, host, st.endpoints[i])
+		}
+		return st.endpoints, nil
+	}
+	if st.anyRunning || st.exited != nil {
+		for i, host := range agentHosts {
+			if st.endpoints[i] != "" {
+				s.dropWorkerEndpoint(ctx, host, st.endpoints[i])
+			}
+		}
+		if stopErrs := s.stopSliceProcess(inspectCtx, agentHosts, workerProcessName); len(stopErrs) > 0 {
+			return nil, errors.Join(stopErrs...)
+		}
+	}
+	return s.startProcessSlice(ctx, agentHosts, workerProcessName, s.startWorker, s.dropWorkerEndpoint)
+}
+
 // CreateSession places a TensorWorker session on a GPU agent, starts the
 // worker process on that agent if needed, opens a session on the worker, and
 // records the session-to-worker mapping.
 func (s *Server) CreateSession(ctx context.Context, req *pb.CreateSessionRequest) (*pb.CreateSessionResponse, error) {
 	log := klog.FromContext(ctx)
 	placement := PlanPlacement(s.accelerator, 0)
-	agentHost, err := s.getOrStartPod(ctx, workerPodID, &placement)
+	agentHosts, err := s.getOrStartPods(ctx, workerPodID, &placement)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, status.FromContextError(ctx.Err()).Err()
 		}
 		return nil, status.Errorf(codes.Internal, "placing worker: %v", err)
 	}
-	if agentHost == "" {
+	if len(agentHosts) == 0 || agentHosts[0] == "" {
 		return nil, status.Error(codes.Unavailable, "worker pod has no IP assigned yet")
 	}
 
-	endpoint, err := s.startWorker(ctx, agentHost)
+	endpoints, err := s.ensureWorkerSlice(ctx, agentHosts)
 	if err != nil {
 		return nil, err
 	}
+	agentHost, endpoint := agentHosts[0], endpoints[0]
 
 	conn, err := s.workerConn(endpoint)
 	if err != nil {
@@ -346,7 +386,11 @@ func (s *Server) CreateSession(ctx context.Context, req *pb.CreateSessionRequest
 
 	var podName string
 	if !s.hasLocalAgent() && s.clientset != nil {
-		podName = "vxpu-executor-" + workerPodID
+		if placement.IsMultiHostTPU() {
+			podName = executorWorkerPodName(workerPodID, 0)
+		} else {
+			podName = executorPodName(workerPodID)
+		}
 	}
 	now := s.workerSessionNowTime()
 	sess := newWorkerSession(endpoint, agentHost, podName, resp.GetDevice(), s.effectiveWorkerSessionKeepAlive(), now, now)

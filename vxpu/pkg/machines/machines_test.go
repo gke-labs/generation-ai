@@ -709,28 +709,39 @@ func TestTPUCatalogAndProbeMatching(t *testing.T) {
 
 	// ParseAccelerator and AcceleratorMemoryGB for GKE TPU and GPU labels.
 	accelCases := []struct {
-		raw      string
-		wantOK   bool
-		wantDev  string
-		wantLbl  string
-		wantTopo string
-		wantCnt  int
-		wantGB   float64
+		raw       string
+		wantOK    bool
+		wantDev   string
+		wantLbl   string
+		wantTopo  string
+		wantCnt   int
+		wantHosts int
+		wantGB    float64
 	}{
-		{"", false, "", "", "", 0, 0},
-		{"none", false, "", "", "", 0, 0},
-		{"nvidia-l4", true, "cuda", "nvidia-l4", "", 1, 24},
-		{"tpu-v5-lite-podslice", true, "tpu", "tpu-v5-lite-podslice", "1x1", 1, 16},
-		{"tpu-v5-lite-device", true, "tpu", "tpu-v5-lite-device", "1x1", 1, 16},
-		{"tpu-v5-lite-podslice:2x2", true, "tpu", "tpu-v5-lite-podslice", "2x2", 4, 64},
-		{"tpu-v5-lite-podslice:2x4", true, "tpu", "tpu-v5-lite-podslice", "2x4", 8, 128},
-		{"tpu-v6e-slice", true, "tpu", "tpu-v6e-slice", "1x1", 1, 32},
-		{"tpu-v6e-slice:2X2", true, "tpu", "tpu-v6e-slice", "2x2", 4, 128},
-		{"tpu-v6e-slice:2x4", true, "tpu", "tpu-v6e-slice", "2x4", 8, 256},
-		{"tpu-future-slice", true, "tpu", "tpu-future-slice", "1x1", 1, 0},
-		{"tpu-v6e-slice:4x4", false, "", "", "", 0, 0},
-		{"tpu-v6e-slice:bogus", false, "", "", "", 0, 0},
-		{"tpu-v6e-slice:", false, "", "", "", 0, 0},
+		{"", false, "", "", "", 0, 0, 0},
+		{"none", false, "", "", "", 0, 0, 0},
+		{"nvidia-l4", true, "cuda", "nvidia-l4", "", 1, 1, 24},
+		{"tpu-v5-lite-podslice", true, "tpu", "tpu-v5-lite-podslice", "1x1", 1, 1, 16},
+		{"tpu-v5-lite-device", true, "tpu", "tpu-v5-lite-device", "1x1", 1, 1, 16},
+		{"tpu-v5-lite-podslice:2x2", true, "tpu", "tpu-v5-lite-podslice", "2x2", 4, 1, 64},
+		{"tpu-v5-lite-podslice:2x4", true, "tpu", "tpu-v5-lite-podslice", "2x4", 8, 1, 128},
+		{"tpu-v5-lite-podslice:4x4", true, "tpu", "tpu-v5-lite-podslice", "4x4", 4, 4, 256},
+		{"tpu-v5-lite-podslice:4x8", true, "tpu", "tpu-v5-lite-podslice", "4x8", 4, 8, 512},
+		{"tpu-v6e-slice", true, "tpu", "tpu-v6e-slice", "1x1", 1, 1, 32},
+		{"tpu-v6e-slice:2X2", true, "tpu", "tpu-v6e-slice", "2x2", 4, 1, 128},
+		{"tpu-v6e-slice:2x4", true, "tpu", "tpu-v6e-slice", "2x4", 8, 1, 256},
+		{"tpu-v6e-slice:4x4", true, "tpu", "tpu-v6e-slice", "4x4", 4, 4, 512},
+		{"tpu-v6e-slice:4X8", true, "tpu", "tpu-v6e-slice", "4x8", 4, 8, 1024},
+		{"tpu-v6e-slice:8x8", true, "tpu", "tpu-v6e-slice", "8x8", 4, 16, 2048},
+		{"tpu-v6e-slice:8x16", true, "tpu", "tpu-v6e-slice", "8x16", 4, 32, 4096},
+		{"tpu-v6e-slice:16x16", true, "tpu", "tpu-v6e-slice", "16x16", 4, 64, 8192},
+		{"tpu-future-slice", true, "tpu", "tpu-future-slice", "1x1", 1, 1, 0},
+		{"tpu-v5-lite-device:4x4", false, "", "", "", 0, 0, 0},
+		{"tpu-v6e-slice:3x3", false, "", "", "", 0, 0, 0},
+		{"tpu-v6e-slice:2x8", false, "", "", "", 0, 0, 0},
+		{"tpu-v6e-slice:2x2x2", false, "", "", "", 0, 0, 0},
+		{"tpu-v6e-slice:bogus", false, "", "", "", 0, 0, 0},
+		{"tpu-v6e-slice:", false, "", "", "", 0, 0, 0},
 	}
 	for _, tc := range accelCases {
 		spec, ok := ParseAccelerator(tc.raw)
@@ -741,9 +752,13 @@ func TestTPUCatalogAndProbeMatching(t *testing.T) {
 		if !ok {
 			continue
 		}
-		if spec.Device != tc.wantDev || spec.Label != tc.wantLbl || spec.Topology != tc.wantTopo || spec.Count != tc.wantCnt || spec.MemoryGB != tc.wantGB {
-			t.Errorf("ParseAccelerator(%q) = %+v, want {Label:%q Device:%q Topology:%q Count:%d MemoryGB:%v}",
-				tc.raw, spec, tc.wantLbl, tc.wantDev, tc.wantTopo, tc.wantCnt, tc.wantGB)
+		if spec.Device != tc.wantDev || spec.Label != tc.wantLbl || spec.Topology != tc.wantTopo ||
+			spec.Count != tc.wantCnt || spec.Hosts != tc.wantHosts || spec.MemoryGB != tc.wantGB {
+			t.Errorf("ParseAccelerator(%q) = %+v, want {Label:%q Device:%q Topology:%q Count:%d Hosts:%d MemoryGB:%v}",
+				tc.raw, spec, tc.wantLbl, tc.wantDev, tc.wantTopo, tc.wantCnt, tc.wantHosts, tc.wantGB)
+		}
+		if spec.IsMultiHost() != (tc.wantHosts > 1) {
+			t.Errorf("ParseAccelerator(%q).IsMultiHost() = %v, want %v", tc.raw, spec.IsMultiHost(), tc.wantHosts > 1)
 		}
 		gb, memOK := AcceleratorMemoryGB(tc.raw)
 		if memOK != (tc.wantGB > 0) || gb != tc.wantGB {

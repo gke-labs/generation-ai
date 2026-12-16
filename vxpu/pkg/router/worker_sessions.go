@@ -31,6 +31,7 @@ import (
 	"k8s.io/klog/v2"
 
 	k8sv1alpha1 "github.com/gke-labs/generation-ai/vxpu/pkg/apis/vxpu/v1alpha1"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/machines"
 )
 
 const (
@@ -580,14 +581,46 @@ func (s *Server) workerSessionPruneReason(ctx context.Context, cr *k8sv1alpha1.W
 			klog.FromContext(ctx).Error(res.err, "reading worker pod during WorkerSession reconciliation", "pod", cr.Spec.PodName, "session_id", sid)
 		} else if res.missing {
 			return "worker pod not found"
+		} else if res.pod.DeletionTimestamp != nil {
+			return "worker pod terminating"
 		} else if res.pod.Status.Phase == corev1.PodFailed || res.pod.Status.Phase == corev1.PodSucceeded {
 			return fmt.Sprintf("worker pod phase %s", res.pod.Status.Phase)
 		} else if res.pod.Status.PodIP != "" && cr.Spec.AgentHost != "" && res.pod.Status.PodIP != cr.Spec.AgentHost {
 			return "worker pod IP changed"
+		} else if reason := s.workerSlicePeerPruneReason(ctx, cr, res.pod, pods); reason != "" {
+			return reason
 		}
 	}
 	if cur := s.currentWorkerEndpoint(cr.Spec.AgentHost); cur != "" && cur != cr.Spec.Endpoint {
 		return "worker endpoint changed"
+	}
+	return ""
+}
+
+func (s *Server) workerSlicePeerPruneReason(ctx context.Context, cr *k8sv1alpha1.WorkerSession, worker0 *corev1.Pod, pods *workerSessionPodCache) string {
+	if cr.Spec.PodName != executorWorkerPodName(workerPodID, 0) || worker0 == nil {
+		return ""
+	}
+	spec, ok := machines.ParseAccelerator(worker0.Annotations[annotationAccelerator])
+	if !ok || spec.Device != "tpu" || !spec.IsMultiHost() {
+		return ""
+	}
+	for i := 1; i < spec.Hosts; i++ {
+		peerName := executorWorkerPodName(workerPodID, i)
+		peer := pods.lookup(ctx, peerName)
+		if peer.err != nil {
+			klog.FromContext(ctx).Error(peer.err, "reading slice worker pod during WorkerSession reconciliation", "pod", peerName, "session_id", cr.Spec.SessionID)
+			continue
+		}
+		if peer.missing {
+			return fmt.Sprintf("worker pod %s not found", peerName)
+		}
+		if peer.pod.DeletionTimestamp != nil {
+			return fmt.Sprintf("worker pod %s terminating", peerName)
+		}
+		if peer.pod.Status.Phase == corev1.PodFailed || peer.pod.Status.Phase == corev1.PodSucceeded {
+			return fmt.Sprintf("worker pod %s phase %s", peerName, peer.pod.Status.Phase)
+		}
 	}
 	return ""
 }
