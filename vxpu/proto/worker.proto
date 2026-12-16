@@ -423,14 +423,31 @@ message WeightBlob {
   string filename = 2;
 }
 
-// NamedTensorMeta pairs a checkpoint tensor name with its session metadata.
+// NamedTensorMeta pairs a tensor name with its worker session metadata, such as
+// a checkpoint weight from LoadModelWeights or a serving session's weight or
+// per-session KV-cache buffer.
 message NamedTensorMeta {
-  // Name is the checkpoint tensor name from the safetensors header (for example
-  // "model.layers.0.self_attn.q_proj.weight").
+  // Name identifies the tensor within its model or serving session, such as
+  // "model.layers.0.self_attn.q_proj.weight".
   string name = 1;
-  // Tensor describes the loaded session tensor handle, shape, dtype, stride,
-  // and read-only status.
+  // Tensor describes the session tensor handle, shape, dtype, stride, and
+  // read-only status.
   TensorMeta tensor = 2;
+}
+
+// FunctionInfo describes a callable function handle registered in a worker
+// session, such as a serving step function.
+message FunctionInfo {
+  // Handle uniquely identifies the function within its session for
+  // CallFunction.
+  uint64 handle = 1;
+  // Name identifies the function within its session, such as "prefill",
+  // "decode", or "verify".
+  string name = 2;
+  // NumInputs is the number of tensor handles required by CallFunction.
+  uint32 num_inputs = 3;
+  // NumOutputs is the number of output tensor handles returned by CallFunction.
+  uint32 num_outputs = 4;
 }
 
 // LoadModelWeightsRequest loads checkpoint tensors from a modelstore artifact
