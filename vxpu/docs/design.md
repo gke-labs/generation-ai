@@ -1401,6 +1401,26 @@ KV caches with the same rules, replicates step inputs across the mesh, and runs
 compiled OpenXLA prefill and decode graphs while XLA GSPMD inserts cross-chip
 ICI collectives.
 
+**Multi-chip SPMD TensorWorker sessions (#1185).** Interactive workloads such as
+large-model quantization and fine-tuning can open a multi-chip PyTorch/XLA SPMD
+session on a 4-chip or 8-chip TPU host through `TensorWorker`. The worker
+defers XLA device initialization until a session is created so standalone
+workers can activate SPMD mode before PJRT starts. Because PyTorch/XLA SPMD
+mode is process-global and irreversible, the worker tracks a one-way XLA mode
+under a lock, rejecting mixed SPMD and non-SPMD XLA sessions while leaving CPU
+sessions unaffected. When a session requests a device mesh, the worker
+validates the device target and mesh shape first, reuses an identical active
+mesh, and rejects conflicting meshes while another XLA session is open.
+
+Clients annotate uploaded tensors or existing handles, including read-only
+checkpoint weights, with explicit per-dimension partition specs. Sharding an
+unaliased sole reference to a shared read-only weight detaches it into a
+private read-only handle without copying, while handles backed by or aliasing a
+shared weight or another live handle are rejected so sharding never mutates
+another handle in place. Re-sharding a handle clears its previous XLA sharding
+annotation before applying the new spec. Non-TPU hosts never import
+`torch_xla`.
+
 **Machine discovery and verification (#663).** The coordinator queries the
 agent (`DescribeMachine`) to learn the machine's hardware facts and the
 executor's software version (`Probe.software_version`) before assigning work. In
