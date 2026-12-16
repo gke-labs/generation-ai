@@ -32,6 +32,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/gke-labs/generation-ai/vxpu/internal/testenv"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/agent"
 	planpb "github.com/gke-labs/generation-ai/vxpu/pkg/api/plan/v1alpha1"
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
@@ -387,15 +388,9 @@ export_artifact(model_dir, out_art, max_cache_len=64, step_tokens=4)
 	}
 	procs["compiler"] = compCfg
 
-	agentAddr, stopAgent := startRealAgentServer(t, "", pythonBin, agentStore, procs, "test-commit")
-	t.Cleanup(stopAgent)
-
-	agentConn, err := grpc.NewClient(agentAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
-		t.Fatalf("dial agent: %v", err)
-	}
-	t.Cleanup(func() { _ = agentConn.Close() })
-	agentClient := pb.NewAgentClient(agentConn)
+	realAgent := testenv.StartRealAgentServer(t, "", pythonBin, agentStore, procs, "test-commit")
+	agentAddr := realAgent.Addr
+	agentClient := realAgent.Client
 
 	routerSrv := router.NewServer(nil, "", "", "")
 	routerSrv.UseLocalAgent(agentAddr)

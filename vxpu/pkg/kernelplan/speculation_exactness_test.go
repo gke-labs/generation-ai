@@ -28,11 +28,13 @@ import (
 	"testing"
 	"time"
 
-	planpb "github.com/gke-labs/generation-ai/vxpu/pkg/api/plan/v1alpha1"
-	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/proto"
+
+	"github.com/gke-labs/generation-ai/vxpu/internal/testenv"
+	planpb "github.com/gke-labs/generation-ai/vxpu/pkg/api/plan/v1alpha1"
+	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
 )
 
 func almostEqual(a, b, tol float64) bool {
@@ -256,11 +258,11 @@ func TestVerifySpeculativeRun_NegativeCases(t *testing.T) {
 }
 
 func TestSpeculationExactnessThroughExecutor(t *testing.T) {
-	root := findGitRoot()
-	pyBin := findPythonBin(root)
+	root := testenv.FindGitRoot()
+	pyBin := testenv.FindPythonBin(root)
 
 	checkCmd := exec.Command(pyBin, "-c", "import grpc, torch, vxpu.server, vxpu.export, vxpu.fixtures.tiny_deepseek_v41; from vxpu.deepseek_v41 import _fork; _fork()")
-	checkCmd.Env = pythonEnv(root)
+	checkCmd.Env = testenv.PythonEnv(root)
 	if out, err := checkCmd.CombinedOutput(); err != nil {
 		if os.Getenv("VXPU_REQUIRE_MODEL_SOURCE") == "1" {
 			t.Fatalf("python executor environment unavailable (%s): %v\n%s", pyBin, err, string(out))
@@ -269,7 +271,7 @@ func TestSpeculationExactnessThroughExecutor(t *testing.T) {
 	}
 
 	device := "cpu"
-	if isCUDASupported(pyBin) {
+	if testenv.IsCUDASupported(pyBin) {
 		device = "cuda"
 	}
 
@@ -409,18 +411,6 @@ func TestSpeculationExactnessThroughExecutor(t *testing.T) {
 	)
 }
 
-func pythonEnv(root string) []string {
-	env := os.Environ()
-	if root != "" {
-		env = append(env, "PYTHONPATH="+filepath.Join(root, "vxpu/python"))
-		venvBin := filepath.Join(root, ".venv/bin")
-		if _, err := os.Stat(venvBin); err == nil {
-			env = append(env, "PATH="+venvBin+":"+os.Getenv("PATH"))
-		}
-	}
-	return env
-}
-
 func exportConsistentDrafterArtifact(t *testing.T, root, pyBin, baseDir, device string) string {
 	t.Helper()
 	pathFile := filepath.Join(baseDir, "art_dir.txt")
@@ -438,7 +428,7 @@ with open(sys.argv[3], "w", encoding="utf-8") as f:
     f.write(art_dir)
 `
 	cmd := exec.Command(pyBin, "-c", script, baseDir, device, pathFile)
-	cmd.Env = pythonEnv(root)
+	cmd.Env = testenv.PythonEnv(root)
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &out
@@ -496,7 +486,7 @@ func startExactnessExecutor(t *testing.T, ctx context.Context, root, pyBin, devi
 		"--device", device,
 		"--work-dir", workDir,
 	)
-	cmd.Env = append(pythonEnv(root), "VXPU_RUN_RECORD="+runRecordPath)
+	cmd.Env = append(testenv.PythonEnv(root), "VXPU_RUN_RECORD="+runRecordPath)
 	var logs bytes.Buffer
 	cmd.Stdout = &logs
 	cmd.Stderr = &logs

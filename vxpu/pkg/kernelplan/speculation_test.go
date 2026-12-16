@@ -30,13 +30,15 @@ import (
 	"testing"
 	"time"
 
-	planpb "github.com/gke-labs/generation-ai/vxpu/pkg/api/plan/v1alpha1"
-	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+
+	"github.com/gke-labs/generation-ai/vxpu/internal/testenv"
+	planpb "github.com/gke-labs/generation-ai/vxpu/pkg/api/plan/v1alpha1"
+	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
 )
 
 type executorArtifact struct {
@@ -227,8 +229,8 @@ func executeGreedy(
 // verifies KV rollback across partial and zero acceptance, and confirms
 // synchronous refusal of incompatible draft models at LoadModel.
 func TestSeparateDraftSpeculationOverGRPC(t *testing.T) {
-	root := findGitRoot()
-	pyBin := findPythonBin(root)
+	root := testenv.FindGitRoot()
+	pyBin := testenv.FindPythonBin(root)
 
 	checkCmd := exec.Command(pyBin, "-c", "import torch, transformers, vxpu.export, vxpu.server, vxpu.fixtures.tiny_qwen3_moe")
 	if root != "" {
@@ -243,7 +245,7 @@ func TestSeparateDraftSpeculationOverGRPC(t *testing.T) {
 
 	device := os.Getenv("VXPU_TEST_DEVICE")
 	if device == "" {
-		if isCUDASupported(pyBin) {
+		if testenv.IsCUDASupported(pyBin) {
 			device = "cuda"
 		} else {
 			device = "cpu"

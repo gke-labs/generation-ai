@@ -21,24 +21,19 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 
-	"google.golang.org/grpc"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/gke-labs/generation-ai/vxpu/pkg/agent"
+	"github.com/gke-labs/generation-ai/vxpu/internal/testenv"
 	planpb "github.com/gke-labs/generation-ai/vxpu/pkg/api/plan/v1alpha1"
-	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/kernelplan"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/machines"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/stepplan"
@@ -556,7 +551,7 @@ func TestCmdPlanEmitBinaryCatalog(t *testing.T) {
 }
 
 func TestCmdPlanEmit_TinyDeepSeek(t *testing.T) {
-	artifactDir := getTinyDeepSeekArtifactDir(t)
+	artifactDir := testenv.TinyDeepSeekArtifactDir(t)
 	tmpDir := t.TempDir()
 	planPath := filepath.Join(tmpDir, "plan.json")
 	treeHTMLPath := filepath.Join(tmpDir, "tree.html")
@@ -921,7 +916,7 @@ func TestCmdPlanEmit_TinyDeepSeek(t *testing.T) {
 
 func TestCmdPlanEmit_TinyLlama(t *testing.T) {
 	ctx := t.Context()
-	artifactDir := getTinyLlamaArtifactDir(t)
+	artifactDir := testenv.TinyLlamaArtifactDir(t)
 	tmpDir := t.TempDir()
 	planPath := filepath.Join(tmpDir, "plan.json")
 
@@ -1179,121 +1174,6 @@ func verifySelfContainedHTML(t *testing.T, html string, wantIdentifiers ...strin
 	}
 }
 
-func findGitRoot() string {
-	dir, err := os.Getwd()
-	if err != nil {
-		return ""
-	}
-	for {
-		if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
-			return dir
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			break
-		}
-		dir = parent
-	}
-	return ""
-}
-
-var (
-	tinyDeepSeekArtifactOnce sync.Once
-	tinyDeepSeekArtifactDir  string
-	tinyDeepSeekArtifactErr  string
-)
-
-func getTinyDeepSeekArtifactDir(t *testing.T) string {
-	t.Helper()
-	if dir := os.Getenv("TINY_DEEPSEEK_ARTIFACT"); dir != "" {
-		if _, err := os.Stat(filepath.Join(dir, "decode.pt2")); err == nil {
-			return dir
-		}
-	}
-	tinyDeepSeekArtifactOnce.Do(func() {
-		pyBin := "python3"
-		root := findGitRoot()
-		if root != "" {
-			venvPy := filepath.Join(root, ".venv/bin/python")
-			if _, err := os.Stat(venvPy); err == nil {
-				pyBin = venvPy
-			}
-		}
-		cmd := exec.Command(pyBin, "-c", "import sys; from vxpu.fixtures import tiny_deepseek_v41; sys.stdout.write(tiny_deepseek_v41.get_artifact_dir(max_cache_len=64))")
-		if root != "" {
-			cmd.Env = append(os.Environ(), "PYTHONPATH="+filepath.Join(root, "vxpu/python"))
-		}
-		var stdout, stderr bytes.Buffer
-		cmd.Stdout = &stdout
-		cmd.Stderr = &stderr
-		if err := cmd.Run(); err != nil {
-			tinyDeepSeekArtifactErr = fmt.Sprintf("tiny DeepSeek artifact unavailable: %v (stderr: %s)", err, stderr.String())
-			return
-		}
-		dir := strings.TrimSpace(stdout.String())
-		if _, err := os.Stat(filepath.Join(dir, "decode.pt2")); err != nil {
-			tinyDeepSeekArtifactErr = fmt.Sprintf("decode.pt2 not found in generated artifact dir %s: %v", dir, err)
-			return
-		}
-		tinyDeepSeekArtifactDir = dir
-	})
-	if tinyDeepSeekArtifactErr != "" {
-		t.Skip(tinyDeepSeekArtifactErr)
-	}
-	return tinyDeepSeekArtifactDir
-}
-
-func getTinyLlamaArtifactDir(t *testing.T) string {
-	t.Helper()
-	if dir := os.Getenv("TINY_LLAMA_ARTIFACT"); dir != "" {
-		if _, err := os.Stat(filepath.Join(dir, "decode.pt2")); err == nil {
-			return dir
-		}
-	}
-	if matches, err := filepath.Glob(filepath.Join(os.TempDir(), "tiny-llama-artifact-*", "decode.pt2")); err == nil && len(matches) > 0 {
-		return filepath.Dir(matches[len(matches)-1])
-	}
-	pyBin := "python3"
-	root := findGitRoot()
-	if root != "" {
-		venvPy := filepath.Join(root, ".venv/bin/python")
-		if _, err := os.Stat(venvPy); err == nil {
-			pyBin = venvPy
-		}
-	}
-	stagingDir, err := os.MkdirTemp(os.TempDir(), "staging-tiny-llama-*")
-	if err != nil {
-		t.Skipf("cannot create staging temp dir: %v", err)
-	}
-	defer func() {
-		_ = os.RemoveAll(stagingDir)
-	}()
-
-	cmd := exec.Command(pyBin, "-c", fmt.Sprintf("import sys; from vxpu.export import export_artifact; export_artifact('trl-internal-testing/tiny-random-LlamaForCausalLM', %q, max_cache_len=64)", stagingDir))
-	if root != "" {
-		cmd.Env = append(os.Environ(), "PYTHONPATH="+filepath.Join(root, "vxpu/python"))
-	}
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		t.Skipf("tiny Llama artifact unavailable: %v (stderr: %s)", err, stderr.String())
-	}
-	if _, err := os.Stat(filepath.Join(stagingDir, "decode.pt2")); err != nil {
-		t.Skipf("decode.pt2 not found in generated artifact dir %s: %v", stagingDir, err)
-	}
-
-	finalDir, err := os.MkdirTemp(os.TempDir(), "tiny-llama-artifact-*")
-	if err != nil {
-		return stagingDir
-	}
-	_ = os.Remove(finalDir)
-	if err := os.Rename(stagingDir, finalDir); err != nil {
-		return stagingDir
-	}
-	return finalDir
-}
-
 func assertSegmentReadsWritesInvariants(t *testing.T, segments []*planpb.Segment) {
 	t.Helper()
 	if len(segments) == 0 {
@@ -1446,7 +1326,7 @@ func testChecksumRefusal(t *testing.T, ctx context.Context, artifactDir string, 
 
 func TestCmdPlanTree_TinyDeepSeek(t *testing.T) {
 	ctx := t.Context()
-	artifactDir := getTinyDeepSeekArtifactDir(t)
+	artifactDir := testenv.TinyDeepSeekArtifactDir(t)
 
 	segs, err := kernelplan.ReadSegments(artifactDir)
 	if err != nil {
@@ -1494,8 +1374,9 @@ func TestCmdPlanTree_TinyDeepSeek(t *testing.T) {
 	}
 
 	// 2. Emit plan with vxpu plan emit without --sites
-	fixtureDir := filepath.Join(findGitRoot(), "vxpu", "pkg", "kernelplan", "testdata")
-	catalogDir := filepath.Join(findGitRoot(), "vxpu", "pkg", "kernelplan", "catalog")
+	root := testenv.FindGitRoot()
+	fixtureDir := filepath.Join(root, "vxpu", "pkg", "kernelplan", "testdata")
+	catalogDir := filepath.Join(root, "vxpu", "pkg", "kernelplan", "catalog")
 	planPath := filepath.Join(tmpDir, "emitted_plan.json")
 	if err := cmdPlan(ctx, []string{
 		"emit",
@@ -1853,9 +1734,9 @@ func TestCmdPlanTree_TinyDeepSeek(t *testing.T) {
 
 func TestCmdPlanGraph_TinyDeepSeek(t *testing.T) {
 	ctx := t.Context()
-	root := findGitRoot()
+	root := testenv.FindGitRoot()
 	if root == "" {
-		t.Fatalf("findGitRoot failed")
+		t.Fatalf("FindGitRoot failed")
 	}
 
 	fixturePath := filepath.Join(root, "vxpu", "pkg", "stepplan", "testdata", "stepgraph_chain.json")
@@ -3120,71 +3001,9 @@ func TestCmdPlanPackages_FlagValidation(t *testing.T) {
 	}
 }
 
-func startRealAgentServer(t *testing.T, root, pyBin string, store *weightstore.Client, customProcs map[string]agent.ProcessConfig, softwareVersion string) (string, func()) {
-	t.Helper()
-	workDir := t.TempDir()
-	procs := customProcs
-	if procs == nil {
-		procs = agent.DefaultProcesses()
-		cfg := procs["compiler"]
-		cfg.Binary = pyBin
-		if root != "" {
-			cfg.Env = append(cfg.Env, "PYTHONPATH="+filepath.Join(root, "vxpu/python"))
-			venvBin := filepath.Join(root, ".venv/bin")
-			if _, err := os.Stat(venvBin); err == nil {
-				cfg.Env = append(cfg.Env, "PATH="+venvBin+":"+os.Getenv("PATH"))
-			}
-		}
-		procs["compiler"] = cfg
-	}
-
-	srv, err := agent.NewServer("", workDir, store)
-	if err != nil {
-		t.Fatalf("agent.NewServer: %v", err)
-	}
-	srv.Host = "127.0.0.1"
-	srv.SoftwareVersion = softwareVersion
-	srv.Processes = procs
-
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen failed: %v", err)
-	}
-	grpcSrv := grpc.NewServer()
-	pb.RegisterAgentServer(grpcSrv, srv)
-	go func() {
-		_ = grpcSrv.Serve(lis)
-	}()
-
-	cleanup := func() {
-		srv.Stop()
-		grpcSrv.Stop()
-		_ = lis.Close()
-	}
-	return lis.Addr().String(), cleanup
-}
-
-func isCUDASupported(pyBin string) bool {
-	cmd := exec.Command(pyBin, "-c", "import torch, sys; sys.exit(0 if torch.cuda.is_available() else 1)")
-	return cmd.Run() == nil
-}
-
-func findPythonBin(root string) string {
-	if root != "" {
-		venvPy := filepath.Join(root, ".venv/bin/python")
-		if _, err := os.Stat(venvPy); err == nil {
-			return venvPy
-		}
-	}
-	if py, err := exec.LookPath("python3"); err == nil {
-		return py
-	}
-	return "python3"
-}
-
 func TestCmdPlanPackages_BuildThroughService(t *testing.T) {
-	root := findGitRoot()
-	pyBin := findPythonBin(root)
+	root := testenv.FindGitRoot()
+	pyBin := testenv.FindPythonBin(root)
 
 	if root != "" {
 		submoduleCheck := filepath.Join(root, "vxpu/third_party/deepseek_v41/inference/model.py")
@@ -3199,15 +3018,14 @@ func TestCmdPlanPackages_BuildThroughService(t *testing.T) {
 	ts := weightstoretest.NewServer(t)
 
 	agentStore := weightstore.New(ts.URL)
-	agentAddr, cleanup := startRealAgentServer(t, root, pyBin, agentStore, nil, "test-commit-123")
-	defer cleanup()
+	agentAddr := testenv.StartRealAgentServer(t, root, pyBin, agentStore, nil, "test-commit-123").Addr
 
 	ctx := t.Context()
-	artDir := getTinyDeepSeekArtifactDir(t)
+	artDir := testenv.TinyDeepSeekArtifactDir(t)
 	tmpDir := t.TempDir()
 
 	targetMachine := "c3d-standard-60"
-	if isCUDASupported(pyBin) {
+	if testenv.IsCUDASupported(pyBin) {
 		targetMachine = "g2-standard-48"
 	}
 
@@ -3266,7 +3084,7 @@ func TestCmdPlanPackages_BuildThroughService(t *testing.T) {
 	}
 
 	// Upload artifact to modelstore; the command uses tmpDir and the agent uses its own
-	// separate temporary root in startRealAgentServer, sharing no directory on disk.
+	// separate temporary root in testenv.StartRealAgentServer, sharing no directory on disk.
 	artRef := ts.PutArtifact(t, weightstore.ArtifactRepository("test-model"), "test-tag", artDir)
 
 	// 1. First run with --build and --agent
@@ -3640,17 +3458,16 @@ func TestPlanEmit_SegmentRunModes(t *testing.T) {
 }
 
 func TestCmdPlanPackages_StagingFailureNamesArtifact(t *testing.T) {
-	root := findGitRoot()
-	pyBin := findPythonBin(root)
+	root := testenv.FindGitRoot()
+	pyBin := testenv.FindPythonBin(root)
 
 	// Command sees the artifact in cmdStore, while the agent points at a store that does not
 	// hold the artifact, exercising the agent staging failure path end-to-end.
 	cmdStore := weightstoretest.NewServer(t)
 	agentFailingStore := httptest.NewServer(http.NotFoundHandler())
-	defer agentFailingStore.Close()
+	t.Cleanup(agentFailingStore.Close)
 
-	agentAddr, cleanup := startRealAgentServer(t, root, pyBin, weightstore.New(agentFailingStore.URL), nil, "commit123")
-	defer cleanup()
+	agentAddr := testenv.StartRealAgentServer(t, root, pyBin, weightstore.New(agentFailingStore.URL), nil, "commit123").Addr
 
 	ctx := t.Context()
 	tmpDir := t.TempDir()
@@ -3911,7 +3728,7 @@ func TestCmdPlanEmit_DefaultGoalMatchesPassThroughAndOmitsGoal(t *testing.T) {
 	})
 
 	t.Run("tiny_deepseek", func(t *testing.T) {
-		artifactDir := getTinyDeepSeekArtifactDir(t)
+		artifactDir := testenv.TinyDeepSeekArtifactDir(t)
 		tmpDir := t.TempDir()
 		catPath := filepath.Join("..", "..", "pkg", "kernelplan", "catalog", "kernel_catalog.json")
 		tablePath := filepath.Join(fixtureDir, "kernel_table.json")
