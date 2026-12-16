@@ -779,7 +779,7 @@ class TestWorkerServicerGRPC(unittest.TestCase):
 
         # Read-only protection must survive a disk spill and fault-in cycle.
         self.assertGreaterEqual(self.servicer.spill_session(sid, to_disk=True), 1)
-        self.assertEqual(self.servicer.memory.handle_tier(sid, h_w), worker_memory.Tier.BLOB)
+        self.assertEqual(self.servicer.memory.handle_tier(sid, h_w), worker_memory.Tier.DISK)
 
         def th(handle: int) -> worker_pb2.OpArg:
             return worker_pb2.OpArg(tensor_handle=handle)
