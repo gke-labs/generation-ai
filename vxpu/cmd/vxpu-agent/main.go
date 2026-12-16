@@ -121,11 +121,16 @@ func run(ctx context.Context, opts agentOptions) error {
 	if version == "" {
 		log.Info("vxpu-agent has no software version stamped; plans with packaged segments will be refused")
 	}
-	srv := agent.NewServer(opts.mountRoot, opts.workRoot, store)
+	srv, err := agent.NewServer(opts.mountRoot, opts.workRoot, store)
+	if err != nil {
+		return err
+	}
 	srv.Host = opts.host
 	srv.SoftwareVersion = version
 	srv.TLSDir = opts.tlsDir
-	srv.Start()
+	if err := srv.Start(); err != nil {
+		return err
+	}
 	defer srv.Stop()
 	pb.RegisterAgentServer(s, srv)
 
@@ -137,7 +142,7 @@ func run(ctx context.Context, opts agentOptions) error {
 
 	srv.StartReaper()
 
-	log.Info("vxpu-agent serving", "address", lis.Addr().String(), "mountRoot", opts.mountRoot, "workRoot", opts.workRoot, "softwareVersion", version, "mtls", opts.tlsDir != "")
+	log.Info("vxpu-agent serving", "address", lis.Addr().String(), "mountRoot", opts.mountRoot, "workRoot", srv.WorkRoot, "softwareVersion", version, "mtls", opts.tlsDir != "")
 	return s.Serve(lis)
 }
 
@@ -146,10 +151,15 @@ func runCompile(ctx context.Context, opts agentOptions) error {
 		return fmt.Errorf("--store is required with --compile-request")
 	}
 	store := weightstore.New(opts.storeURL)
-	srv := agent.NewServer(opts.mountRoot, opts.workRoot, store)
+	srv, err := agent.NewServer(opts.mountRoot, opts.workRoot, store)
+	if err != nil {
+		return err
+	}
 	srv.Host = "127.0.0.1"
 	srv.SoftwareVersion = strings.TrimSpace(softwareVersion)
-	srv.Start()
+	if err := srv.Start(); err != nil {
+		return err
+	}
 	defer srv.Stop()
 	srv.StartReaper()
 	return runCompileRequest(ctx, srv, store, opts.compileRequest)

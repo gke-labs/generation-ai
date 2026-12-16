@@ -1560,7 +1560,10 @@ func TestStartProcess_StagesArtifactViaStageBlobs(t *testing.T) {
 	fakePutArtifact(t, ts.URL, "vxpu-artifacts/test-model", "v1", srcDir)
 
 	workRoot := t.TempDir()
-	s := NewServer("", workRoot, weightstore.New(ts.URL))
+	s, err := NewServer("", workRoot, weightstore.New(ts.URL))
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
 	defer s.Stop()
 	s.Host = "127.0.0.1"
 	argsFile := filepath.Join(workRoot, "args.txt")
@@ -1573,7 +1576,7 @@ func TestStartProcess_StagesArtifactViaStageBlobs(t *testing.T) {
 		},
 	}
 
-	_, err := s.StartProcess(ctx, &pb.StartProcessRequest{
+	_, err = s.StartProcess(ctx, &pb.StartProcessRequest{
 		Id:       "comp-stage",
 		Process:  "compiler",
 		Artifact: artRef,
@@ -1628,7 +1631,10 @@ func TestStartProcess_ArtifactValidationAndStagingErrors(t *testing.T) {
 	defer ts.Close()
 
 	workRoot := t.TempDir()
-	s := NewServer("", workRoot, weightstore.New(ts.URL))
+	s, err := NewServer("", workRoot, weightstore.New(ts.URL))
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
 	defer s.Stop()
 	s.Host = "127.0.0.1"
 	s.Processes = map[string]ProcessConfig{
@@ -1637,7 +1643,7 @@ func TestStartProcess_ArtifactValidationAndStagingErrors(t *testing.T) {
 	}
 
 	// Process without AcceptsArtifact refuses artifact.
-	_, err := s.StartProcess(ctx, &pb.StartProcessRequest{
+	_, err = s.StartProcess(ctx, &pb.StartProcessRequest{
 		Id:       "exec-no-art",
 		Process:  "executor",
 		Artifact: "vxpu-artifacts/m:v1",
@@ -1687,7 +1693,10 @@ func TestStartProcess_AcceptsPackageDir(t *testing.T) {
 	outWith := filepath.Join(workRoot, "with.txt")
 	outWithout := filepath.Join(workRoot, "without.txt")
 
-	s := NewServer("", workRoot, nil)
+	s, err := NewServer("", workRoot, nil)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
 	defer s.Stop()
 	s.Host = "127.0.0.1"
 	s.Processes = map[string]ProcessConfig{
@@ -1731,12 +1740,15 @@ func TestStartProcess_SoftwareVersion(t *testing.T) {
 	ctx := t.Context()
 
 	// Unstamped agent refuses to start a process that requires software version.
-	unstamped := NewServer("", t.TempDir(), nil)
+	unstamped, err := NewServer("", t.TempDir(), nil)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
 	defer unstamped.Stop()
 	unstamped.Processes = map[string]ProcessConfig{
 		"compiler": {Binary: "sh", Args: []string{"-c", "echo \"$@\"", "--"}, AcceptsSoftwareVersion: true},
 	}
-	_, err := unstamped.StartProcess(ctx, &pb.StartProcessRequest{
+	_, err = unstamped.StartProcess(ctx, &pb.StartProcessRequest{
 		Id:      "comp-unstamped",
 		Process: "compiler",
 	})
@@ -1748,7 +1760,10 @@ func TestStartProcess_SoftwareVersion(t *testing.T) {
 	}
 
 	// Stamped agent passes --software-version to the child process.
-	stamped := NewServer("", t.TempDir(), nil)
+	stamped, err := NewServer("", t.TempDir(), nil)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
 	defer stamped.Stop()
 	stamped.SoftwareVersion = "abc123def456"
 	stamped.Processes = map[string]ProcessConfig{
@@ -1799,7 +1814,10 @@ func TestStartProcess_TLSDir(t *testing.T) {
 	}
 
 	// Serving process receives --tls-dir when TLSDir is configured; non-serving process does not.
-	withTLS := NewServer("", t.TempDir(), nil)
+	withTLS, err := NewServer("", t.TempDir(), nil)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
 	defer withTLS.Stop()
 	withTLS.Host = "127.0.0.1"
 	withTLS.TLSDir = "/var/run/vxpu/tls"
@@ -1828,7 +1846,10 @@ func TestStartProcess_TLSDir(t *testing.T) {
 	}
 
 	// Serving process omits --tls-dir when TLSDir is empty.
-	plain := NewServer("", t.TempDir(), nil)
+	plain, err := NewServer("", t.TempDir(), nil)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
 	defer plain.Stop()
 	plain.Host = "127.0.0.1"
 	plain.Processes = map[string]ProcessConfig{
@@ -1884,7 +1905,10 @@ func TestStartProcess_TPUEnvironment(t *testing.T) {
 		{"tpu-8chip", 8, "PJRT=TPU SPMD=1 BOUNDS=2,2,1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			srv := NewServer("", t.TempDir(), nil)
+			srv, err := NewServer("", t.TempDir(), nil)
+			if err != nil {
+				t.Fatalf("NewServer: %v", err)
+			}
 			defer srv.Stop()
 			srv.Host = "127.0.0.1"
 			srv.Processes = map[string]ProcessConfig{

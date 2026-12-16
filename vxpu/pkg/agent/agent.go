@@ -73,17 +73,20 @@ type Server struct {
 	// device name.
 	MountRoot string
 	// WorkRoot is the base directory under which process working directories
-	// and plan files must reside.
+	// and plan files must reside. NewServer and Start resolve a non-empty
+	// relative path to an absolute path.
 	WorkRoot string
 
-	// BlobDir is the directory where staged content-addressed blobs are stored,
-	// each named by its sha256. When empty, filepath.Join(WorkRoot, "blobs")
-	// is used.
+	// BlobDir is the directory where the server stores staged content-addressed
+	// blobs, each named by its sha256. NewServer and Start default an empty
+	// BlobDir to filepath.Join(WorkRoot, "blobs") when WorkRoot is non-empty,
+	// and resolve a non-empty relative path to an absolute path.
 	BlobDir string
 
-	// PackageDir is the directory where staged compiled packages are stored,
-	// each named <key>.pt2. When empty, filepath.Join(WorkRoot, "packages")
-	// is used.
+	// PackageDir is the directory where the server stores staged compiled
+	// packages, each named <key>.pt2. NewServer and Start default an empty
+	// PackageDir to filepath.Join(WorkRoot, "packages") when WorkRoot is
+	// non-empty, and resolve a non-empty relative path to an absolute path.
 	PackageDir string
 
 	// Store is the client used to fetch content-addressed blobs from modelstore.
@@ -156,14 +159,21 @@ type Server struct {
 	childStderr io.Writer
 }
 
-// NewServer returns a new agent Server configured to serve from mountRoot and workRoot.
-func NewServer(mountRoot, workRoot string, store *weightstore.Client) *Server {
-	return &Server{
+// NewServer returns a new agent Server configured to serve from mountRoot and
+// workRoot. When workRoot is non-empty, NewServer resolves it to an absolute
+// path and sets BlobDir and PackageDir to its blobs and packages
+// subdirectories.
+func NewServer(mountRoot, workRoot string, store *weightstore.Client) (*Server, error) {
+	s := &Server{
 		MountRoot:  mountRoot,
 		WorkRoot:   workRoot,
 		Store:      store,
 		stageDedup: collections.NewDeduplicator[string, int64](),
 	}
+	if err := s.resolveDirs(); err != nil {
+		return nil, err
+	}
+	return s, nil
 }
 
 func (s *Server) MountWeights(ctx context.Context, req *pb.MountWeightsRequest) (*pb.MountWeightsResponse, error) {
@@ -256,9 +266,9 @@ func (s *Server) StageBlobs(ctx context.Context, req *pb.StageBlobsRequest) (*pb
 		}
 	}
 
-	blobDir, err := s.blobDir()
-	if err != nil {
-		return nil, err
+	blobDir := s.BlobDir
+	if blobDir == "" {
+		return nil, status.Errorf(codes.FailedPrecondition, "agent has no blob directory configured")
 	}
 	if err := os.MkdirAll(blobDir, 0o755); err != nil {
 		return nil, status.Errorf(codes.Internal, "creating blob directory: %v", err)
@@ -313,12 +323,11 @@ func (s *Server) StageBlobs(ctx context.Context, req *pb.StageBlobsRequest) (*pb
 
 // ListBlobs reports which blobs are currently staged on local disk with their sizes.
 func (s *Server) ListBlobs(ctx context.Context, _ *pb.ListBlobsRequest) (*pb.ListBlobsResponse, error) {
-	blobDir, err := s.blobDir()
-	if err != nil {
-		return nil, err
+	if s.BlobDir == "" {
+		return nil, status.Errorf(codes.FailedPrecondition, "agent has no blob directory configured")
 	}
 
-	blobs, err := stagedBlobs(blobDir)
+	blobs, err := stagedBlobs(s.BlobDir)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "listing staged blobs: %v", err)
 	}
@@ -354,9 +363,9 @@ func (s *Server) stageArtifact(ctx context.Context, ref, destDir string) error {
 	if s.Store == nil {
 		return status.Errorf(codes.FailedPrecondition, "staging artifact %q: no store configured on agent", ref)
 	}
-	blobDir, err := s.blobDir()
-	if err != nil {
-		return status.Errorf(status.Code(err), "staging artifact %q: %v", ref, status.Convert(err).Message())
+	blobDir := s.BlobDir
+	if blobDir == "" {
+		return status.Errorf(codes.FailedPrecondition, "staging artifact %q: agent has no blob directory configured", ref)
 	}
 	manifest, err := s.Store.GetManifest(ctx, repo, tag)
 	if err != nil {
@@ -472,47 +481,46 @@ func (s *Server) downloadBlob(ctx context.Context, blobDir, sha string) (int64, 
 	return n, nil
 }
 
-// Start initializes the server and cleans stale temporary files from previous runs.
-func (s *Server) Start() {
+// Start resolves WorkRoot, BlobDir, and PackageDir to absolute paths,
+// initializes the process manager, and removes stale temporary files from
+// previous runs.
+func (s *Server) Start() error {
+	if err := s.resolveDirs(); err != nil {
+		return err
+	}
 	s.procMgr()
-	for _, dirFn := range []func() (string, error){s.blobDir, s.packageDir} {
-		dir, err := dirFn()
-		if err != nil {
-			klog.V(2).Info("skipping stale temp cleanup on start", "error", err)
+	for _, dir := range []string{s.BlobDir, s.PackageDir} {
+		if dir == "" {
 			continue
 		}
 		cleanStaleTempBlobs(dir)
 	}
+	return nil
 }
 
-func (s *Server) blobDir() (string, error) {
-	dir := s.BlobDir
-	if dir == "" {
-		if s.WorkRoot == "" {
-			return "", status.Errorf(codes.FailedPrecondition, "agent has no work root configured for blob staging")
-		}
-		dir = filepath.Join(s.WorkRoot, "blobs")
+func (s *Server) resolveDirs() error {
+	var err error
+	if s.WorkRoot, err = resolveDir(s.WorkRoot); err != nil {
+		return fmt.Errorf("resolving work root: %w", err)
 	}
-	absDir, err := filepath.Abs(dir)
-	if err != nil {
-		return "", status.Errorf(codes.Internal, "resolving blob directory: %v", err)
+	if s.BlobDir == "" && s.WorkRoot != "" {
+		s.BlobDir = filepath.Join(s.WorkRoot, "blobs")
+	} else if s.BlobDir, err = resolveDir(s.BlobDir); err != nil {
+		return fmt.Errorf("resolving blob directory: %w", err)
 	}
-	return absDir, nil
+	if s.PackageDir == "" && s.WorkRoot != "" {
+		s.PackageDir = filepath.Join(s.WorkRoot, "packages")
+	} else if s.PackageDir, err = resolveDir(s.PackageDir); err != nil {
+		return fmt.Errorf("resolving package directory: %w", err)
+	}
+	return nil
 }
 
-func (s *Server) packageDir() (string, error) {
-	dir := s.PackageDir
+func resolveDir(dir string) (string, error) {
 	if dir == "" {
-		if s.WorkRoot == "" {
-			return "", status.Errorf(codes.FailedPrecondition, "agent has no work root configured for package staging")
-		}
-		dir = filepath.Join(s.WorkRoot, "packages")
+		return "", nil
 	}
-	absDir, err := filepath.Abs(dir)
-	if err != nil {
-		return "", status.Errorf(codes.Internal, "resolving package directory: %v", err)
-	}
-	return absDir, nil
+	return filepath.Abs(dir)
 }
 
 // StagePackages makes the compiled packages named by key for model present in
@@ -534,9 +542,9 @@ func (s *Server) StagePackages(ctx context.Context, req *pb.StagePackagesRequest
 		}
 	}
 
-	pkgDir, err := s.packageDir()
-	if err != nil {
-		return nil, err
+	pkgDir := s.PackageDir
+	if pkgDir == "" {
+		return nil, status.Errorf(codes.FailedPrecondition, "agent has no package directory configured")
 	}
 	if len(unique) == 0 {
 		return &pb.StagePackagesResponse{PackageDir: pkgDir}, nil
@@ -651,15 +659,15 @@ func (s *Server) procMgr() *processManager {
 	if s.procs == nil {
 		s.procs = newProcessManager(s.WorkRoot, s.Host, s.Processes)
 		s.procs.stageArtifact = s.stageArtifact
-		if pkgDir, err := s.packageDir(); err != nil {
-			klog.V(2).Info("agent has no package directory configured for executor processes", "error", err)
+		if s.PackageDir == "" {
+			klog.V(2).Info("agent has no package directory configured for executor processes")
 		} else {
-			s.procs.packageDir = pkgDir
+			s.procs.packageDir = s.PackageDir
 		}
-		if blobDir, err := s.blobDir(); err != nil {
-			klog.V(2).Info("agent has no blob directory configured for worker processes", "error", err)
+		if s.BlobDir == "" {
+			klog.V(2).Info("agent has no blob directory configured for worker processes")
 		} else {
-			s.procs.blobDir = blobDir
+			s.procs.blobDir = s.BlobDir
 		}
 		s.procs.softwareVersion = s.SoftwareVersion
 		s.procs.tlsDir = s.TLSDir

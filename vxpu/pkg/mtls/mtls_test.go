@@ -114,7 +114,10 @@ func startAgentGRPC(t *testing.T, creds credentials.TransportCredentials) string
 		opts = append(opts, grpc.Creds(creds))
 	}
 	gs := grpc.NewServer(opts...)
-	srv := agent.NewServer(t.TempDir(), t.TempDir(), nil)
+	srv, err := agent.NewServer(t.TempDir(), t.TempDir(), nil)
+	if err != nil {
+		t.Fatalf("agent.NewServer: %v", err)
+	}
 	pb.RegisterAgentServer(gs, srv)
 	go func() {
 		_ = gs.Serve(lis)

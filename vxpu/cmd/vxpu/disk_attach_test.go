@@ -44,7 +44,11 @@ func TestDialAgentMTLS(t *testing.T) {
 		t.Fatalf("net.Listen: %v", err)
 	}
 	gs := grpc.NewServer(grpc.Creds(serverCreds))
-	pb.RegisterAgentServer(gs, agent.NewServer(t.TempDir(), t.TempDir(), nil))
+	agentSrv, err := agent.NewServer(t.TempDir(), t.TempDir(), nil)
+	if err != nil {
+		t.Fatalf("agent.NewServer: %v", err)
+	}
+	pb.RegisterAgentServer(gs, agentSrv)
 	go func() {
 		_ = gs.Serve(lis)
 	}()

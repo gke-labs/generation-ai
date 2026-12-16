@@ -650,8 +650,11 @@ func newStageServer(blobDir string, store *weightstore.Client) *Server {
 
 func TestNewServer(t *testing.T) {
 	store := weightstore.New("http://localhost:8080")
-	s := NewServer("/mount", "/work", store)
-	if s.MountRoot != "/mount" || s.WorkRoot != "/work" || s.Store != store {
+	s, err := NewServer("/mount", "/work", store)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	if s.MountRoot != "/mount" || s.WorkRoot != "/work" || s.BlobDir != "/work/blobs" || s.PackageDir != "/work/packages" || s.Store != store {
 		t.Errorf("NewServer fields mismatch: %+v", s)
 	}
 	if s.stageDedup == nil {
@@ -1381,21 +1384,48 @@ func TestStageBlobs_EmptyWorkRootRefused(t *testing.T) {
 }
 
 func TestRelativeDirsResolvedToAbsolute(t *testing.T) {
+	ctx := t.Context()
 	t.Chdir(t.TempDir())
 	wd, err := os.Getwd()
 	if err != nil {
 		t.Fatalf("os.Getwd: %v", err)
 	}
 
-	s := NewServer("", "work", nil)
+	s, err := NewServer("", "work", nil)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
 	wantBlobs := filepath.Join(wd, "work", "blobs")
 	wantPackages := filepath.Join(wd, "work", "packages")
 
-	if got, err := s.blobDir(); err != nil || got != wantBlobs {
-		t.Errorf("blobDir() = %q, %v; want %q, nil", got, err, wantBlobs)
+	afterNew, err := NewServer("", "work", nil)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
 	}
-	if got, err := s.packageDir(); err != nil || got != wantPackages {
-		t.Errorf("packageDir() = %q, %v; want %q, nil", got, err, wantPackages)
+	afterNew.BlobDir = "after-blobs"
+	afterNew.PackageDir = "after-pkgs"
+	if err := afterNew.Start(); err != nil {
+		t.Fatalf("afterNew.Start: %v", err)
+	}
+
+	workOnly := &Server{WorkRoot: "work-only"}
+	if err := workOnly.Start(); err != nil {
+		t.Fatalf("workOnly.Start: %v", err)
+	}
+
+	override := &Server{BlobDir: "custom-blobs", PackageDir: "custom-pkgs"}
+	if err := override.Start(); err != nil {
+		t.Fatalf("override.Start: %v", err)
+	}
+
+	// Change working directory after initialization to verify paths were resolved once.
+	t.Chdir(t.TempDir())
+
+	if s.BlobDir != wantBlobs {
+		t.Errorf("s.BlobDir = %q, want %q", s.BlobDir, wantBlobs)
+	}
+	if s.PackageDir != wantPackages {
+		t.Errorf("s.PackageDir = %q, want %q", s.PackageDir, wantPackages)
 	}
 
 	pm := s.procMgr()
@@ -1406,20 +1436,36 @@ func TestRelativeDirsResolvedToAbsolute(t *testing.T) {
 		t.Errorf("procMgr().packageDir = %q, want %q", pm.packageDir, wantPackages)
 	}
 
-	override := &Server{BlobDir: "custom-blobs", PackageDir: "custom-pkgs"}
-	if got, err := override.blobDir(); err != nil || got != filepath.Join(wd, "custom-blobs") {
-		t.Errorf("override.blobDir() = %q, %v; want %q, nil", got, err, filepath.Join(wd, "custom-blobs"))
+	if afterNew.BlobDir != filepath.Join(wd, "after-blobs") {
+		t.Errorf("afterNew.BlobDir = %q, want %q", afterNew.BlobDir, filepath.Join(wd, "after-blobs"))
 	}
-	if got, err := override.packageDir(); err != nil || got != filepath.Join(wd, "custom-pkgs") {
-		t.Errorf("override.packageDir() = %q, %v; want %q, nil", got, err, filepath.Join(wd, "custom-pkgs"))
+	if afterNew.PackageDir != filepath.Join(wd, "after-pkgs") {
+		t.Errorf("afterNew.PackageDir = %q, want %q", afterNew.PackageDir, filepath.Join(wd, "after-pkgs"))
+	}
+
+	if workOnly.BlobDir != filepath.Join(wd, "work-only", "blobs") {
+		t.Errorf("workOnly.BlobDir = %q, want %q", workOnly.BlobDir, filepath.Join(wd, "work-only", "blobs"))
+	}
+	if workOnly.PackageDir != filepath.Join(wd, "work-only", "packages") {
+		t.Errorf("workOnly.PackageDir = %q, want %q", workOnly.PackageDir, filepath.Join(wd, "work-only", "packages"))
+	}
+
+	if override.BlobDir != filepath.Join(wd, "custom-blobs") {
+		t.Errorf("override.BlobDir = %q, want %q", override.BlobDir, filepath.Join(wd, "custom-blobs"))
+	}
+	if override.PackageDir != filepath.Join(wd, "custom-pkgs") {
+		t.Errorf("override.PackageDir = %q, want %q", override.PackageDir, filepath.Join(wd, "custom-pkgs"))
 	}
 
 	empty := &Server{}
-	if _, err := empty.blobDir(); status.Code(err) != codes.FailedPrecondition {
-		t.Errorf("empty.blobDir() code = %v, want %v (err: %v)", status.Code(err), codes.FailedPrecondition, err)
+	if err := empty.Start(); err != nil {
+		t.Fatalf("empty.Start: %v", err)
 	}
-	if _, err := empty.packageDir(); status.Code(err) != codes.FailedPrecondition {
-		t.Errorf("empty.packageDir() code = %v, want %v (err: %v)", status.Code(err), codes.FailedPrecondition, err)
+	if _, err := empty.ListBlobs(ctx, &pb.ListBlobsRequest{}); status.Code(err) != codes.FailedPrecondition {
+		t.Errorf("empty.ListBlobs() code = %v, want %v (err: %v)", status.Code(err), codes.FailedPrecondition, err)
+	}
+	if _, err := empty.StagePackages(ctx, &pb.StagePackagesRequest{}); status.Code(err) != codes.FailedPrecondition {
+		t.Errorf("empty.StagePackages() code = %v, want %v (err: %v)", status.Code(err), codes.FailedPrecondition, err)
 	}
 }
 
@@ -1478,7 +1524,9 @@ func TestStageBlobs_CleansStaleTempFiles(t *testing.T) {
 	server := &Server{
 		BlobDir: blobDir,
 	}
-	server.Start()
+	if err := server.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
 
 	if _, err := os.Stat(staleTemp); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("expected stale temp file to be removed on server start, stat err: %v", err)
