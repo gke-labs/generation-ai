@@ -1013,6 +1013,17 @@ consumer finishes without adding intermediates to the session tensor table, and
 stores only the declared output tensors on success. Errors during definition or
 execution fail without mutating the session's tensor or function tables.
 
+`TensorWorker` records per-function call counts and execution latencies inside
+each session and exposes them alongside live tensor handle and per-tier memory
+occupancy through `GetSessionStats`. On CUDA sessions, `CallFunction` brackets
+execution with stream-scoped `torch.cuda.Event` timestamps and drains completed
+events without blocking on the hot path. `GetSessionStats` synchronizes and
+drains any remaining pending events before reporting totals and averages. On
+CPU and XLA sessions, `CallFunction` records host wall latency directly. Closing
+a session frees its recorded stats, and freeing a function preserves completed
+call counts and timings while marking the handle freed. `TensorWorker` serves
+`GetSessionStats` directly, and `vxpu-router` does not forward it yet.
+
 Clients load model weights through `LoadModelWeights` by naming a `modelstore`
 artifact instead of streaming weight bytes through `vxpu-router`. `vxpu-router`
 resolves the required weight blobs from `modelstore`, stages them on the worker

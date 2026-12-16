@@ -146,6 +146,15 @@ class ResidentTensor:
     read_only: bool = False
 
 
+@dataclass(frozen=True)
+class TierOccupancy:
+    """Live tensor handle count and byte occupancy for one storage tier in a session."""
+
+    tier: Tier
+    handle_count: int
+    bytes: int
+
+
 @dataclass
 class _SharedWeight:
     key: SharedWeightKey
@@ -338,6 +347,43 @@ class TensorMemoryManager:
     def session_handles(self, session_id: str) -> list[int]:
         with self._lock:
             return sorted(key[1] for key in self._entries if key[0] == session_id)
+
+    def session_occupancy(self, session_id: str) -> tuple[TierOccupancy, ...]:
+        """Returns live tensor handle counts and bytes for every residency tier in session_id."""
+        with self._lock:
+            counts: dict[Tier, int] = {t: 0 for t in Tier}
+            tier_bytes: dict[Tier, int] = {t: 0 for t in Tier}
+            seen_device_storages: set[StorageKey] = set()
+            seen_shared: set[SharedWeightKey] = set()
+            for (sid, _), entry in self._entries.items():
+                if sid != session_id:
+                    continue
+                tier = _entry_tier(entry)
+                counts[tier] += 1
+                if tier == Tier.DEVICE:
+                    skey = entry.shared.storage_key if entry.shared is not None else entry.storage_key
+                    nbytes = entry.shared.nbytes if entry.shared is not None else entry.nbytes
+                    if skey is not None:
+                        if skey not in seen_device_storages:
+                            seen_device_storages.add(skey)
+                            ref = self._device_storage_refs.get(skey)
+                            tier_bytes[Tier.DEVICE] += ref[1] if ref is not None else nbytes
+                    elif entry.shared is not None:
+                        if entry.shared.key not in seen_shared:
+                            seen_shared.add(entry.shared.key)
+                            tier_bytes[Tier.DEVICE] += nbytes
+                    else:
+                        tier_bytes[Tier.DEVICE] += nbytes
+                elif tier == Tier.BLOB:
+                    assert entry.shared is not None
+                    if entry.shared.key not in seen_shared:
+                        seen_shared.add(entry.shared.key)
+                        tier_bytes[Tier.BLOB] += entry.shared.nbytes
+                elif tier in (Tier.HOST, Tier.DISK):
+                    tier_bytes[tier] += entry.nbytes
+            return tuple(
+                TierOccupancy(tier=t, handle_count=counts[t], bytes=tier_bytes[t]) for t in Tier
+            )
 
     def prepare_device_allocation(self, nbytes: int) -> None:
         """Evicts cold handles so a new device allocation of nbytes fits within budget."""

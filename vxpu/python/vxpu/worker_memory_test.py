@@ -682,6 +682,10 @@ class TestWorkerTieredSwapping(unittest.TestCase):
                 self.assertEqual(evict_stats.blob_handles, 2)
                 self.assertEqual(evict_stats.shared_device_weights, 0)
                 self.assertEqual(list(spill_dir.iterdir()), [])
+                b_stats = stub.GetSessionStats(worker_pb2.GetSessionStatsRequest(session_id=sid_b))
+                self.assertEqual(b_stats.live_tensors, 1)
+                b_tiers = {t.tier: (t.handle_count, t.bytes) for t in b_stats.tiers}
+                self.assertEqual((b_tiers["device"], b_tiers["blob"]), ((0, 0), (1, weight_bytes)))
 
                 # RunOp in session A transparently reloads from the staged blob and restores both handles.
                 mm_resp = stub.RunOp(
@@ -921,6 +925,11 @@ class TestWorkerTieredSwapping(unittest.TestCase):
             h_fn_dep = _run_op(stub, sid, "aten.relu.default", _h(h_fn_in))
             servicer.memory.spill_session(sid)
             self.assertEqual(servicer.memory.handle_tier(sid, h_fn_dep), worker_memory.Tier.DROPPED)
+            drop_stats = stub.GetSessionStats(worker_pb2.GetSessionStatsRequest(session_id=sid))
+            self.assertEqual(sum(t.handle_count for t in drop_stats.tiers), drop_stats.live_tensors)
+            self.assertEqual(
+                {t.tier: (t.handle_count, t.bytes) for t in drop_stats.tiers}["dropped"], (1, 0)
+            )
             h_mut_out = int(
                 stub.CallFunction(
                     worker_pb2.CallFunctionRequest(session_id=sid, handle=mut_fn, input_handles=[h_fn_in])
