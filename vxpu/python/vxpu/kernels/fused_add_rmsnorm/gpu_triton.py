@@ -15,37 +15,25 @@
 
 """Fused Triton CUDA variant (gpu_triton) of vxpu::fused_add_rmsnorm."""
 
-import importlib
 from typing import Any, cast
 
 import torch
 
 from .. import variant
+from .._triton_util import (
+    launch_device_context,
+    load_triton_kernel,
+    make_triton_applies,
+    next_pow2,
+    register_triton_op,
+    require_cuda_triton,
+    wrap_triton,
+)
 from . import validate_fused_add_rmsnorm_args
 
 _SINGLE_PASS_MAX_N: int = 8192
 
-_triton: Any = None
-_kernel: Any = None
-try:
-    _triton = importlib.import_module("triton")
-    _kernel = importlib.import_module(f"{__package__}._triton_kernel").fused_add_rmsnorm_kernel
-except ImportError:
-    _triton = None
-    _kernel = None
-
-
-def _applies(plan: Any, **_: Any) -> bool:
-    """Returns True when Triton CUDA is available."""
-    return bool(plan["triton"] and _triton is not None and _kernel is not None and torch.cuda.is_available())
-
-
-def _next_pow2(n: int) -> int:
-    """Returns the smallest power of two >= max(16, n)."""
-    p = 16
-    while p < n:
-        p *= 2
-    return p
+_kernel: Any = load_triton_kernel(__package__, "fused_add_rmsnorm_kernel")
 
 
 def _launch(
@@ -61,10 +49,9 @@ def _launch(
     traced: bool,
 ) -> None:
     """Launches the fused add+RMSNorm Triton kernel across all rows."""
-    wrap_triton: Any = getattr(torch.library, "wrap_triton")
-    kern: Any = wrap_triton(_kernel) if traced else _kernel
+    kern: Any = wrap_triton(_kernel, traced=traced)
     single_pass = hidden_size <= _SINGLE_PASS_MAX_N
-    block_n = _next_pow2(hidden_size) if single_pass else 4096
+    block_n = next_pow2(hidden_size, minimum=16) if single_pass else 4096
     num_warps = 4 if block_n <= 2048 else 8
     kern[(rows,)](
         x2,
@@ -89,10 +76,7 @@ def _run_fused_add_rmsnorm(
     traced: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Validates inputs and executes fused add+RMSNorm eagerly or through wrap_triton."""
-    if _kernel is None:
-        raise RuntimeError("Triton is not available")
-    if not x.is_cuda:
-        raise ValueError(f"gpu_triton requires CUDA tensors, got {x.device}")
+    require_cuda_triton(x, _kernel)
 
     hidden_size = validate_fused_add_rmsnorm_args(x, residual, weight, eps)
     rows = x.numel() // hidden_size
@@ -107,30 +91,24 @@ def _run_fused_add_rmsnorm(
     normed = torch.empty((rows, hidden_size), dtype=x.dtype, device=x.device)
     hidden = torch.empty((rows, hidden_size), dtype=x.dtype, device=x.device)
     if rows > 0:
-        if traced or x.device.index == torch.cuda.current_device():
+        with launch_device_context(x.device, traced=traced):
             _launch(x2, res2, w, normed, hidden, rows, hidden_size, eps, traced=traced)
-        else:
-            with torch.cuda.device(x.device):
-                _launch(x2, res2, w, normed, hidden, rows, hidden_size, eps, traced=False)
     return normed.reshape(x.shape), hidden.reshape(x.shape)
 
 
-if _triton is not None:
-    _triton_op: Any = getattr(torch.library, "triton_op")
-
-    @_triton_op("vxpu_triton::fused_add_rmsnorm", mutates_args=())
-    def _fused_add_rmsnorm_triton_op(
-        x: torch.Tensor,
-        residual: torch.Tensor,
-        weight: torch.Tensor,
-        eps: float,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        return _run_fused_add_rmsnorm(x, residual, weight, eps, traced=True)
+@register_triton_op("vxpu_triton::fused_add_rmsnorm")
+def _fused_add_rmsnorm_triton_op(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return _run_fused_add_rmsnorm(x, residual, weight, eps, traced=True)
 
 
 @variant(
     when="fused Triton CUDA residual addition and RMSNorm in one launch",
-    applies=_applies,
+    applies=make_triton_applies(_kernel),
 )
 def gpu_triton(
     x: torch.Tensor,

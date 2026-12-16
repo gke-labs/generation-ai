@@ -15,35 +15,23 @@
 
 """Fused Triton CUDA variant (gpu_triton) of vxpu::fused_qk_norm_rope."""
 
-import importlib
 from typing import Any, cast
 
 import torch
 
 from .. import variant
+from .._triton_util import (
+    launch_device_context,
+    load_triton_kernel,
+    make_triton_applies,
+    next_pow2,
+    register_triton_op,
+    require_cuda_triton,
+    wrap_triton,
+)
 from . import validate_fused_qk_norm_rope_args
 
-_triton: Any = None
-_kernel: Any = None
-try:
-    _triton = importlib.import_module("triton")
-    _kernel = importlib.import_module(f"{__package__}._triton_kernel").fused_qk_norm_rope_kernel
-except ImportError:
-    _triton = None
-    _kernel = None
-
-
-def _applies(plan: Any, **_: Any) -> bool:
-    """Returns True when Triton CUDA is available."""
-    return bool(plan["triton"] and _triton is not None and _kernel is not None and torch.cuda.is_available())
-
-
-def _next_pow2(n: int) -> int:
-    """Returns the smallest power of two >= max(16, n)."""
-    p = 16
-    while p < n:
-        p *= 2
-    return p
+_kernel: Any = load_triton_kernel(__package__, "fused_qk_norm_rope_kernel")
 
 
 def _launch(
@@ -66,10 +54,9 @@ def _launch(
     traced: bool,
 ) -> None:
     """Launches the fused QK-Norm+RoPE Triton kernel across all (row, head) pairs."""
-    wrap_triton: Any = getattr(torch.library, "wrap_triton")
-    kern: Any = wrap_triton(_kernel) if traced else _kernel
+    kern: Any = wrap_triton(_kernel, traced=traced)
     half_d = d // 2
-    block_half = _next_pow2(half_d)
+    block_half = next_pow2(half_d, minimum=16)
     num_warps = 2 if block_half <= 128 else 4
     kern[(rows, hq + hkv)](
         q_c,
@@ -104,10 +91,7 @@ def _run_fused_qk_norm_rope(
     traced: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Validates inputs and executes fused QK-Norm+RoPE eagerly or through wrap_triton."""
-    if _kernel is None:
-        raise RuntimeError("Triton is not available")
-    if not q.is_cuda:
-        raise ValueError(f"gpu_triton requires CUDA tensors, got {q.device}")
+    require_cuda_triton(q, _kernel)
 
     hq, hkv, d = validate_fused_qk_norm_rope_args(q, k, q_weight, k_weight, cos, sin, eps)
     b, s = q.shape[0], q.shape[1]
@@ -123,39 +107,30 @@ def _run_fused_qk_norm_rope(
     rows = b * s
     cos_broadcast = cos.ndim == 2 or cos.shape[0] == 1
     if rows > 0:
-        if traced or q.device.index == torch.cuda.current_device():
+        with launch_device_context(q.device, traced=traced):
             _launch(
                 q_c, k_c, qw_c, kw_c, cos_c, sin_c, q_out, k_out,
                 rows, s, hq, hkv, d, cos_broadcast, eps, traced=traced,
             )
-        else:
-            with torch.cuda.device(q.device):
-                _launch(
-                    q_c, k_c, qw_c, kw_c, cos_c, sin_c, q_out, k_out,
-                    rows, s, hq, hkv, d, cos_broadcast, eps, traced=False,
-                )
     return q_out, k_out
 
 
-if _triton is not None:
-    _triton_op: Any = getattr(torch.library, "triton_op")
-
-    @_triton_op("vxpu_triton::fused_qk_norm_rope", mutates_args=())
-    def _fused_qk_norm_rope_triton_op(
-        q: torch.Tensor,
-        k: torch.Tensor,
-        q_weight: torch.Tensor,
-        k_weight: torch.Tensor,
-        cos: torch.Tensor,
-        sin: torch.Tensor,
-        eps: float,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        return _run_fused_qk_norm_rope(q, k, q_weight, k_weight, cos, sin, eps, traced=True)
+@register_triton_op("vxpu_triton::fused_qk_norm_rope")
+def _fused_qk_norm_rope_triton_op(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return _run_fused_qk_norm_rope(q, k, q_weight, k_weight, cos, sin, eps, traced=True)
 
 
 @variant(
     when="fused Triton CUDA per-head QK RMSNorm and rotate-half RoPE in one launch",
-    applies=_applies,
+    applies=make_triton_applies(_kernel),
 )
 def gpu_triton(
     q: torch.Tensor,

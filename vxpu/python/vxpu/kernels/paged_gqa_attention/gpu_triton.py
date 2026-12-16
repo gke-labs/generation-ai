@@ -15,48 +15,33 @@
 
 """Fused Triton CUDA FlashDecoding / prefill variant (gpu_triton) of vxpu::paged_gqa_attention."""
 
-import importlib
 import math
 from typing import Any, cast
 
 import torch
 
 from .. import variant
-from .._paged_kv import next_pow2
+from .._triton_util import (
+    launch_device_context,
+    load_triton_kernels,
+    make_triton_applies,
+    next_pow2,
+    register_triton_op,
+    require_cuda_triton,
+    wrap_triton,
+)
 from . import validate_paged_gqa_attention_args
 
 PAGED_GQA_DECODE_MAX_SEQ: int = 8
 PAGED_GQA_MAX_HEAD_DIM: int = 256
 _LOG2E: float = 1.0 / math.log(2.0)
 
-_triton: Any = None
-_decode_stage1_kernel: Any = None
-_split_reduce_kernel: Any = None
-_prefill_kernel: Any = None
-try:
-    _triton = importlib.import_module("triton")
-    _kernel_mod: Any = importlib.import_module(f"{__package__}._triton_kernel")
-    _decode_stage1_kernel = _kernel_mod.paged_gqa_decode_stage1_kernel
-    _split_reduce_kernel = _kernel_mod.paged_gqa_split_kv_reduce_kernel
-    _prefill_kernel = _kernel_mod.paged_gqa_prefill_kernel
-except ImportError:
-    _triton = None
-    _decode_stage1_kernel = None
-    _split_reduce_kernel = None
-    _prefill_kernel = None
-
-
-def _applies(plan: Any, head_dim: int = 0, **_: Any) -> bool:
-    """Returns True when Triton CUDA is available and head_dim fits paged_gqa_attention."""
-    return bool(
-        plan["triton"]
-        and head_dim <= PAGED_GQA_MAX_HEAD_DIM
-        and _triton is not None
-        and _decode_stage1_kernel is not None
-        and _split_reduce_kernel is not None
-        and _prefill_kernel is not None
-        and torch.cuda.is_available()
-    )
+_decode_stage1_kernel, _split_reduce_kernel, _prefill_kernel = load_triton_kernels(
+    __package__,
+    "paged_gqa_decode_stage1_kernel",
+    "paged_gqa_split_kv_reduce_kernel",
+    "paged_gqa_prefill_kernel",
+)
 
 
 def _select_block_n(page_size: int) -> tuple[int, bool]:
@@ -77,7 +62,7 @@ def _select_decode_config(
     page_size: int,
 ) -> tuple[int, int, bool, int, int, int]:
     """Selects (block_qm, block_n, page_aligned, num_splits, num_warps, num_stages)."""
-    block_qm = min(64, max(16, next_pow2(group_size * seq_len)))
+    block_qm = min(64, next_pow2(group_size * seq_len, minimum=16))
     block_n, page_aligned = _select_block_n(page_size)
     max_blocks = (s_cap + block_n - 1) // block_n
     if s_cap <= 64 or max_blocks <= 2:
@@ -109,10 +94,9 @@ def _launch_prefill(
     traced: bool,
 ) -> None:
     """Launches the tiled causal paged FlashAttention kernel for prefill."""
-    wrap_triton: Any = getattr(torch.library, "wrap_triton")
     block_m = 32
     block_n, page_aligned = _select_block_n(page_size)
-    k_prefill: Any = wrap_triton(_prefill_kernel) if traced else _prefill_kernel
+    k_prefill: Any = wrap_triton(_prefill_kernel, traced=traced)
     m_tiles = (seq_len + block_m - 1) // block_m
     k_prefill[(m_tiles, bsz * hq)](
         q,
@@ -173,7 +157,6 @@ def _launch_decode(
     traced: bool,
 ) -> None:
     """Launches FlashDecoding stage 1 (and split-KV reduction when num_splits > 1)."""
-    wrap_triton: Any = getattr(torch.library, "wrap_triton")
     m_pad = next_pow2(seq_len)
     block_qm, block_n, page_aligned, num_splits, num_warps, num_stages = _select_decode_config(
         bsz, hkv, group_size, seq_len, s_cap, page_size
@@ -190,7 +173,7 @@ def _launch_decode(
         sm_sp = stage1_o.stride(3)
         sl_b, sl_h, sl_m = stage1_lse.stride(0), stage1_lse.stride(1), stage1_lse.stride(2)
 
-    k_stage1: Any = wrap_triton(_decode_stage1_kernel) if traced else _decode_stage1_kernel
+    k_stage1: Any = wrap_triton(_decode_stage1_kernel, traced=traced)
     k_stage1[(bsz * hkv, num_splits, qm_tiles)](
         q,
         k_pool,
@@ -238,7 +221,7 @@ def _launch_decode(
     if num_splits == 1:
         return
 
-    k_reduce: Any = wrap_triton(_split_reduce_kernel) if traced else _split_reduce_kernel
+    k_reduce: Any = wrap_triton(_split_reduce_kernel, traced=traced)
     k_reduce[(bsz * hq, seq_len)](
         stage1_o,
         stage1_lse,
@@ -289,7 +272,7 @@ def _launch_paged_gqa_attention(
     if _decode_stage1_kernel is None or _split_reduce_kernel is None or _prefill_kernel is None:
         raise RuntimeError("Triton is not available")
     group_size = hq // hkv
-    bd = max(16, next_pow2(head_dim))
+    bd = next_pow2(head_dim, minimum=16)
     scale_log2 = float(scale) * _LOG2E
     if seq_len > PAGED_GQA_DECODE_MAX_SEQ:
         _launch_prefill(
@@ -314,10 +297,7 @@ def _run_paged_gqa_attention(
     traced: bool = False,
 ) -> torch.Tensor:
     """Validates inputs and executes fused paged GQA attention eagerly or via wrap_triton."""
-    if _decode_stage1_kernel is None:
-        raise RuntimeError("Triton is not available")
-    if not q.is_cuda:
-        raise ValueError(f"gpu_triton requires CUDA tensors, got {q.device}")
+    require_cuda_triton(q, _decode_stage1_kernel, _split_reduce_kernel, _prefill_kernel)
 
     bsz, hq, hkv, seq_len, _num_pages, page_size, max_blocks, head_dim = validate_paged_gqa_attention_args(
         q, k_pool, v_pool, block_table, cache_position, scale
@@ -337,36 +317,33 @@ def _run_paged_gqa_attention(
         return out
 
     s_cap = max_blocks * page_size
-    if traced or q.device.index == torch.cuda.current_device():
+    with launch_device_context(q.device, traced=traced):
         _launch_paged_gqa_attention(
             q_in, k_in, v_in, block_table, pos_in, out, scale, bsz, hq, hkv, seq_len, page_size, s_cap, head_dim, traced=traced
         )
-    else:
-        with torch.cuda.device(q.device):
-            _launch_paged_gqa_attention(
-                q_in, k_in, v_in, block_table, pos_in, out, scale, bsz, hq, hkv, seq_len, page_size, s_cap, head_dim, traced=False
-            )
     return out
 
 
-if _triton is not None:
-    _triton_op: Any = getattr(torch.library, "triton_op")
-
-    @_triton_op("vxpu_triton::paged_gqa_attention", mutates_args=())
-    def _paged_gqa_attention_triton_op(
-        q: torch.Tensor,
-        k_pool: torch.Tensor,
-        v_pool: torch.Tensor,
-        block_table: torch.Tensor,
-        cache_position: torch.Tensor,
-        scale: float,
-    ) -> torch.Tensor:
-        return _run_paged_gqa_attention(q, k_pool, v_pool, block_table, cache_position, scale, traced=True)
+@register_triton_op("vxpu_triton::paged_gqa_attention")
+def _paged_gqa_attention_triton_op(
+    q: torch.Tensor,
+    k_pool: torch.Tensor,
+    v_pool: torch.Tensor,
+    block_table: torch.Tensor,
+    cache_position: torch.Tensor,
+    scale: float,
+) -> torch.Tensor:
+    return _run_paged_gqa_attention(q, k_pool, v_pool, block_table, cache_position, scale, traced=True)
 
 
 @variant(
     when="fused Triton CUDA paged FlashDecoding split-KV (M <= 8) and tiled prefill (M > 8) GQA attention",
-    applies=_applies,
+    applies=make_triton_applies(
+        _decode_stage1_kernel,
+        _split_reduce_kernel,
+        _prefill_kernel,
+        max_head_dim=PAGED_GQA_MAX_HEAD_DIM,
+    ),
 )
 def gpu_triton(
     q: torch.Tensor,

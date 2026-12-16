@@ -15,67 +15,45 @@
 
 """Fused Triton CUDA GEMV variant (gpu_triton) of vxpu::int4_linear."""
 
-import importlib
 from typing import Any, cast
 
 import torch
 
 from .. import variant
+from .._triton_util import (
+    largest_pow2_divisor,
+    launch_device_context,
+    load_triton_kernels,
+    make_triton_applies,
+    register_triton_op,
+    require_cuda_triton,
+    wrap_triton,
+)
 from . import validate_int4_linear_args
 
 INT4_GEMV_MAX_ROWS: int = 8
 
-_triton: Any = None
-_m1_kernel: Any = None
-_tc_kernel: Any = None
-try:
-    _triton = importlib.import_module("triton")
-    _kernel_mod: Any = importlib.import_module(f"{__package__}._triton_kernel")
-    _m1_kernel = _kernel_mod.int4_gemv_m1_kernel
-    _tc_kernel = _kernel_mod.int4_gemm_tc_kernel
-except ImportError:
-    _triton = None
-    _m1_kernel = None
-    _tc_kernel = None
-
-
-def _applies(plan: Any, rows: int = 0, **_: Any) -> bool:
-    """Returns True when Triton CUDA is available and row count fits decode GEMV."""
-    return bool(
-        plan["triton"]
-        and rows <= INT4_GEMV_MAX_ROWS
-        and _triton is not None
-        and _m1_kernel is not None
-        and torch.cuda.is_available()
-    )
-
-
-def _largest_pow2_divisor(n: int, cap: int) -> int:
-    """Returns the largest power of two <= cap that divides n."""
-    p = 1
-    while p * 2 <= cap and n % (p * 2) == 0:
-        p *= 2
-    return p
+_m1_kernel, _tc_kernel = load_triton_kernels(__package__, "int4_gemv_m1_kernel", "int4_gemm_tc_kernel")
 
 
 def _select_m1_config(N: int, group_pack: int) -> tuple[int, int, int, int]:
     """Selects (BN, BK_PACK, num_warps, num_stages) tuned for NVIDIA L4 (58 SMs)."""
     if N > 16384:
-        return 128, _largest_pow2_divisor(group_pack, 8), 8, 2
+        return 128, largest_pow2_divisor(group_pack, 8), 8, 2
     if N >= 8192:
-        return 32, _largest_pow2_divisor(group_pack, 16), 2, 2
-    return 32, _largest_pow2_divisor(group_pack, 16), 4, 2
+        return 32, largest_pow2_divisor(group_pack, 16), 2, 2
+    return 32, largest_pow2_divisor(group_pack, 16), 4, 2
 
 
 def _select_tc_config(N: int, group_pack: int) -> tuple[int, int, int]:
     """Selects (BN, BK_PACK, num_warps) for Tensor Core decode on NVIDIA L4."""
     if N > 16384:
-        return 64, _largest_pow2_divisor(group_pack, 4), 4
+        return 64, largest_pow2_divisor(group_pack, 4), 4
     if N >= 8192:
-        return 64, _largest_pow2_divisor(group_pack, 8), 4
+        return 64, largest_pow2_divisor(group_pack, 8), 4
     if N <= 1024:
-        return 16, _largest_pow2_divisor(group_pack, 8), 2
-    return 32, _largest_pow2_divisor(group_pack, 16), 4
+        return 16, largest_pow2_divisor(group_pack, 8), 2
+    return 32, largest_pow2_divisor(group_pack, 16), 4
 
 
 def _launch_int4_linear(
@@ -92,9 +70,8 @@ def _launch_int4_linear(
     traced: bool = False,
 ) -> None:
     """Launches a row-count-invariant Triton kernel so M=1 and M>1 produce bit-identical results."""
-    wrap_triton: Any = getattr(torch.library, "wrap_triton")
-    m1_kernel: Any = wrap_triton(_m1_kernel) if traced else _m1_kernel
-    tc_kernel: Any = wrap_triton(_tc_kernel) if traced else _tc_kernel
+    m1_kernel: Any = wrap_triton(_m1_kernel, traced=traced)
+    tc_kernel: Any = wrap_triton(_tc_kernel, traced=traced)
     # Use the same Tensor Core accumulation path for M=1 and M>1 on fp16/bf16 so
     # single-token decode and multi-token verification match bit-for-bit. Fall back
     # uniformly to the fp32 scalar GEMV kernel for odd group_pack (where BK < 16)
@@ -166,10 +143,7 @@ def _run_int4_linear(
     traced: bool = False,
 ) -> torch.Tensor:
     """Validates inputs and executes packed INT4 linear eagerly or through wrap_triton."""
-    if _m1_kernel is None or _tc_kernel is None:
-        raise RuntimeError("Triton is not available")
-    if not x.is_cuda:
-        raise ValueError(f"gpu_triton requires CUDA tensors, got {x.device}")
+    require_cuda_triton(x, _m1_kernel, _tc_kernel)
 
     K, N, n_groups, group_size = validate_int4_linear_args(x, qweight, scales, qzeros)
 
@@ -187,30 +161,24 @@ def _run_int4_linear(
     qz_c = qzeros if qzeros.is_contiguous() else qzeros.contiguous()
     group_pack = group_size >> 3
 
-    if traced or x.device.index == torch.cuda.current_device():
+    with launch_device_context(x.device, traced=traced):
         _launch_int4_linear(x2, qw_c, sc_c, qz_c, y, M, N, K, n_groups, group_pack, traced=traced)
-    else:
-        with torch.cuda.device(x.device):
-            _launch_int4_linear(x2, qw_c, sc_c, qz_c, y, M, N, K, n_groups, group_pack, traced=False)
     return y if is_2d else y.reshape(tuple(x.shape[:-1]) + (N,))
 
 
-if _triton is not None:
-    _triton_op: Any = getattr(torch.library, "triton_op")
-
-    @_triton_op("vxpu_triton::int4_linear", mutates_args=())
-    def _int4_linear_triton_op(
-        x: torch.Tensor,
-        qweight: torch.Tensor,
-        scales: torch.Tensor,
-        qzeros: torch.Tensor,
-    ) -> torch.Tensor:
-        return _run_int4_linear(x, qweight, scales, qzeros, traced=True)
+@register_triton_op("vxpu_triton::int4_linear")
+def _int4_linear_triton_op(
+    x: torch.Tensor,
+    qweight: torch.Tensor,
+    scales: torch.Tensor,
+    qzeros: torch.Tensor,
+) -> torch.Tensor:
+    return _run_int4_linear(x, qweight, scales, qzeros, traced=True)
 
 
 @variant(
     when=f"fused Triton CUDA GEMV unpacking INT4 weights and zero points in registers for decode (M <= {INT4_GEMV_MAX_ROWS})",
-    applies=_applies,
+    applies=make_triton_applies(_m1_kernel, _tc_kernel, max_rows=INT4_GEMV_MAX_ROWS),
 )
 def gpu_triton(
     x: torch.Tensor,
