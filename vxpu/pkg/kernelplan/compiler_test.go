@@ -283,7 +283,10 @@ func startRealAgentServer(t *testing.T, root, pyBin string, store *weightstore.C
 		procs["compiler"] = cfg
 	}
 
-	srv := agent.NewServer("", workDir, store)
+	srv, err := agent.NewServer("", workDir, store)
+	if err != nil {
+		t.Fatalf("agent.NewServer: %v", err)
+	}
 	srv.Host = "127.0.0.1"
 	srv.Processes = procs
 

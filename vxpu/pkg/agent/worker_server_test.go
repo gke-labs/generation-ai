@@ -85,7 +85,10 @@ func startAgentWorker(t *testing.T, tlsDir string) (*Server, string) {
 	}
 	procs["worker"] = cfg
 
-	s := NewServer("", t.TempDir(), nil)
+	s, err := NewServer("", t.TempDir(), nil)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
 	s.Host = "127.0.0.1"
 	s.TLSDir = tlsDir
 	s.Processes = procs

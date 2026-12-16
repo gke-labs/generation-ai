@@ -300,7 +300,10 @@ func TestCompilerServingOverGRPC(t *testing.T) {
 
 	// Use 127.0.0.2 to verify that the agent passes its host through to the process
 	// and that the process binds to the assigned address, not a hardcoded default.
-	s := NewServer("", workDir, weightstore.New(ts.URL))
+	s, err := NewServer("", workDir, weightstore.New(ts.URL))
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
 	s.Host = "127.0.0.2"
 	s.SoftwareVersion = "test-software-v1"
 	s.Processes = procs
@@ -308,7 +311,7 @@ func TestCompilerServingOverGRPC(t *testing.T) {
 	ctx := t.Context()
 
 	// 1. Start the executor through the agent.
-	_, err := s.StartProcess(ctx, &pb.StartProcessRequest{
+	_, err = s.StartProcess(ctx, &pb.StartProcessRequest{
 		Id:       "compiler-test",
 		Process:  "compiler",
 		Artifact: artRef,
@@ -541,7 +544,10 @@ func TestCompilerServingOverGRPC_MTLS(t *testing.T) {
 	}
 	procs["compiler"] = cfg
 
-	s := NewServer("", t.TempDir(), weightstore.New(ts.URL))
+	s, err := NewServer("", t.TempDir(), weightstore.New(ts.URL))
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
 	s.Host = "127.0.0.1"
 	s.SoftwareVersion = "test-software-v1"
 	s.TLSDir = filepath.Join(pkiDir, "agent")

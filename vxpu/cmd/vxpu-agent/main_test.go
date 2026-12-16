@@ -107,7 +107,10 @@ func TestRunCompileRequest_RequiresStoreAndSkipsPresentPackages(t *testing.T) {
 	manifests[weightstore.PackageRepository("org/m")+":present-key"] = []byte(`{"schemaVersion":2}`)
 	mu.Unlock()
 
-	srv := agent.NewServer(t.TempDir(), t.TempDir(), store)
+	srv, err := agent.NewServer(t.TempDir(), t.TempDir(), store)
+	if err != nil {
+		t.Fatalf("agent.NewServer: %v", err)
+	}
 	srv.Host = "127.0.0.1"
 	srv.SoftwareVersion = "deadbeef"
 	if err := runCompileRequest(ctx, srv, store, ref); err != nil {

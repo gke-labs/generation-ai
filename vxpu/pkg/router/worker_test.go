@@ -1354,7 +1354,10 @@ aoti.compile_package(ep, sys.argv[1])
 		storeSrv := startFakeModelstoreForWeights(t, manifests, blobs)
 		ws := weightstore.New(storeSrv.URL)
 
-		agentSrv := agent.NewServer("", t.TempDir(), ws)
+		agentSrv, err := agent.NewServer("", t.TempDir(), ws)
+		if err != nil {
+			t.Fatalf("agent.NewServer: %v", err)
+		}
 		agentSrv.Host = "127.0.0.1"
 		agentSrv.TLSDir = agentTLSDir
 		agentSrv.Processes = procs
@@ -1691,7 +1694,10 @@ func startRouterWithRealWorker(t *testing.T, checkImport string) (string, string
 	}
 	procs["worker"] = cfg
 
-	agentSrv := agent.NewServer("", t.TempDir(), nil)
+	agentSrv, err := agent.NewServer("", t.TempDir(), nil)
+	if err != nil {
+		t.Fatalf("agent.NewServer: %v", err)
+	}
 	agentSrv.Host = "127.0.0.1"
 	agentSrv.Processes = procs
 
