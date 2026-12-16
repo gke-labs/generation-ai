@@ -1163,11 +1163,11 @@ and incremental steps.
 
 `vxpu-router` serves `TensorWorker` on its client gRPC listener alongside
 `Engine`. On `CreateSession`, the router selects either the configured local
-agent from `--agent` or a Kubernetes worker pod named `vxpu-executor-worker`.
-The router asks `vxpu-agent` to start the `worker` process, opens the session
-on the published worker endpoint, and tracks which worker owns each active
-session. In Kubernetes mode, the router persists each active session in a
-namespaced `WorkerSession` custom resource (`vxpu.gke-labs.dev/v1alpha1`) so
+agent from `--agent` or a Kubernetes worker pod starting with
+`vxpu-executor-worker`. The router asks `vxpu-agent` to start the `worker`
+process, opens the session on the published worker endpoint, and tracks which
+worker owns each active session. In Kubernetes mode, the router persists each
+active session in a namespaced `WorkerSession` custom resource (`vxpu.gke-labs.dev/v1alpha1`) so
 router restarts reload live sessions before serving RPCs and continue routing
 clients to existing worker pods and tensors. A single background reconciliation
 loop periodically flushes activity timestamps and prunes closed, expired, or
@@ -1185,6 +1185,20 @@ worker errors without request-level retries. When `CloseSession` completes,
 when a worker restarts on a new endpoint, or when `PutTensor`, `FreeTensors`,
 `Sync`, `DefineFunction`, or `FreeFunctions` reports `NotFound`, the router
 drops the stale session mapping and deletes its `WorkerSession` object.
+
+**Multi-session GPU multiplexing and overcommit (#1213).** Operators enable
+`TensorWorker` pod packing and scale-out with `--worker-max-sessions-per-pod`,
+`--worker-memory-overcommit-ratio`, and `--worker-max-pods`, or the matching
+`VXPU_` environment variables. When neither per-pod limit is set, the router
+keeps single-pod placement on `vxpu-executor-worker` or the local `--agent`.
+When a limit is active, the router packs compatible sessions onto the fullest
+healthy worker pod that still has session and five-tier memory headroom so
+co-located sessions share read-only `modelstore` weights while idle pods stay
+empty. When every compatible pod is full or unreachable, the router scales out
+to additional worker pools named `worker-p1`, `worker-p2`, and so on (avoiding
+collision with multi-host TPU slice peer pods `vxpu-executor-worker-0..N-1`) up
+to `--worker-max-pods`, and rejects further sessions with `RESOURCE_EXHAUSTED`
+once all pods reach capacity.
 
 In CPU-only notebooks, `vxpu.remote.enable(...)` (`vxpu/python/vxpu/remote.py`,
 re-exported from `vxpu`) opens a `TensorWorker` session on `vxpu-router` (via

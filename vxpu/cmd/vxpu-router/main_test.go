@@ -367,3 +367,45 @@ func TestParseRouterOptionsSplitImages(t *testing.T) {
 		t.Errorf("AgentMountMode = %q, want %q", optsFlag.AgentMountMode, "image")
 	}
 }
+
+func TestParseRouterOptions_WorkerMultiplexPolicy(t *testing.T) {
+	env := map[string]string{
+		"VXPU_EXECUTOR_IMAGE":                 "gcr.io/test/vxpu-runtime:v1",
+		"VXPU_WORKER_MAX_SESSIONS_PER_POD":    "4",
+		"VXPU_WORKER_MAX_PODS":                "3",
+		"VXPU_WORKER_MEMORY_OVERCOMMIT_RATIO": "2.5",
+	}
+	opts, _, err := parseRouterOptions(newTestFlagSet(), nil, envLookup(env))
+	if err != nil {
+		t.Fatalf("parseRouterOptions(env): %v", err)
+	}
+	got := opts.workerMultiplexPolicy()
+	if got.MaxSessionsPerPod != 4 || got.MaxPods != 3 || got.MemoryOvercommitRatio != 2.5 {
+		t.Fatalf("env policy = %+v, want {MaxSessionsPerPod:4 MaxPods:3 MemoryOvercommitRatio:2.5}", got)
+	}
+
+	optsFlag, _, err := parseRouterOptions(newTestFlagSet(), []string{
+		"--worker-max-sessions-per-pod=2",
+		"--worker-max-pods=5",
+		"--worker-memory-overcommit-ratio=1.5",
+	}, envLookup(env))
+	if err != nil {
+		t.Fatalf("parseRouterOptions(flags): %v", err)
+	}
+	gotFlag := optsFlag.workerMultiplexPolicy()
+	if gotFlag.MaxSessionsPerPod != 2 || gotFlag.MaxPods != 5 || gotFlag.MemoryOvercommitRatio != 1.5 {
+		t.Fatalf("flag policy = %+v, want {MaxSessionsPerPod:2 MaxPods:5 MemoryOvercommitRatio:1.5}", gotFlag)
+	}
+
+	for _, badArgs := range [][]string{
+		{"--worker-max-sessions-per-pod=-1"},
+		{"--worker-max-pods=-2"},
+		{"--worker-memory-overcommit-ratio=-0.5"},
+	} {
+		if _, _, err := parseRouterOptions(newTestFlagSet(), badArgs, envLookup(map[string]string{
+			"VXPU_EXECUTOR_IMAGE": "gcr.io/test/vxpu-runtime:v1",
+		})); err == nil {
+			t.Errorf("parseRouterOptions(%v) unexpectedly succeeded, want validation error", badArgs)
+		}
+	}
+}

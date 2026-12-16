@@ -87,6 +87,10 @@ type workerSession struct {
 	// into workerSessions after durable persistence completed.
 	cachedGen uint64
 
+	// acceptedGen is the monotonic generation assigned when the backend worker
+	// accepted CreateSession, used to avoid double-counting or stale overrides.
+	acceptedGen uint64
+
 	// lastUsedUnixNano stores the Unix nanoseconds of the last observed RPC activity.
 	lastUsedUnixNano atomic.Int64
 }
@@ -126,6 +130,15 @@ func (s *Server) workerStatusRPCTimeout() time.Duration {
 	return defaultWorkerStatusTimeout
 }
 
+// workerEndpoint tracks the active TensorWorker gRPC endpoint and optional
+// Kubernetes Pod name for one vxpu-agent host.
+type workerEndpoint struct {
+	// endpoint is the gRPC address of the TensorWorker process.
+	endpoint string
+	// podName is the Kubernetes Pod hosting the worker, or empty in local-agent mode or when unknown.
+	podName string
+}
+
 type workerTarget struct {
 	// podName is the Kubernetes Pod hosting the worker, or empty in local-agent mode.
 	podName string
@@ -156,9 +169,12 @@ func (s *Server) snapshotWorkerTargets() []workerTarget {
 		}
 		return t
 	}
-	for agentHost, endpoint := range endpoints {
-		if endpoint != "" {
-			getOrAdd(endpoint, agentHost)
+	for agentHost, entry := range endpoints {
+		if entry.endpoint != "" {
+			t := getOrAdd(entry.endpoint, agentHost)
+			if t.podName == "" && entry.podName != "" {
+				t.podName = entry.podName
+			}
 		}
 	}
 	for _, sess := range sessions {
@@ -298,21 +314,27 @@ func withDefaultTimeout(ctx context.Context, timeout time.Duration) (context.Con
 	return context.WithTimeout(ctx, timeout)
 }
 
-// recordWorkerEndpoint updates the active worker endpoint for agentHost.
-// When the worker restarts on a new port, recordWorkerEndpoint closes and
-// removes the previous endpoint's pooled connection and drops stale sessions
-// bound to that endpoint.
-func (s *Server) recordWorkerEndpoint(ctx context.Context, agentHost, endpoint string) {
+// recordWorkerEndpoint updates the active worker endpoint and optional pod name
+// for agentHost. When the worker restarts on a new port, it closes and removes
+// the previous endpoint's pooled connection and drops stale sessions bound to it.
+func (s *Server) recordWorkerEndpoint(ctx context.Context, agentHost, endpoint, podName string) {
 	s.mu.Lock()
 	if s.workerEndpoints == nil {
-		s.workerEndpoints = make(map[string]string)
+		s.workerEndpoints = make(map[string]workerEndpoint)
 	}
-	prev := s.workerEndpoints[agentHost]
+	prevEntry := s.workerEndpoints[agentHost]
+	prev := prevEntry.endpoint
+	if podName == "" {
+		podName = prevEntry.podName
+	}
 	if prev == endpoint {
+		if prevEntry.podName != podName {
+			s.workerEndpoints[agentHost] = workerEndpoint{endpoint: endpoint, podName: podName}
+		}
 		s.mu.Unlock()
 		return
 	}
-	s.workerEndpoints[agentHost] = endpoint
+	s.workerEndpoints[agentHost] = workerEndpoint{endpoint: endpoint, podName: podName}
 	var staleConn *grpc.ClientConn
 	if prev != "" {
 		staleConn = s.conns[prev]
@@ -348,7 +370,7 @@ func (s *Server) dropWorkerEndpointForHost(ctx context.Context, agentHost string
 		return
 	}
 	s.mu.Lock()
-	endpoint := s.workerEndpoints[agentHost]
+	endpoint := s.workerEndpoints[agentHost].endpoint
 	delete(s.workerEndpoints, agentHost)
 	var staleConn *grpc.ClientConn
 	if endpoint != "" {
@@ -368,7 +390,7 @@ func (s *Server) dropWorkerEndpointForHost(ctx context.Context, agentHost string
 // connection and drops any sessions bound to it.
 func (s *Server) dropWorkerEndpoint(ctx context.Context, agentHost, endpoint string) {
 	s.mu.Lock()
-	if s.workerEndpoints[agentHost] == endpoint {
+	if s.workerEndpoints[agentHost].endpoint == endpoint {
 		delete(s.workerEndpoints, agentHost)
 	}
 	staleConn := s.conns[endpoint]
@@ -410,7 +432,7 @@ func (s *Server) startWorker(ctx context.Context, host string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	s.recordWorkerEndpoint(ctx, host, endpoint)
+	s.recordWorkerEndpoint(ctx, host, endpoint, "")
 	return endpoint, nil
 }
 
@@ -487,7 +509,7 @@ func (s *Server) ensureWorkerSlice(ctx context.Context, agentHosts []string) ([]
 	}
 	if st.allRunning {
 		for i, host := range agentHosts {
-			s.recordWorkerEndpoint(ctx, host, st.endpoints[i])
+			s.recordWorkerEndpoint(ctx, host, st.endpoints[i], "")
 		}
 		return st.endpoints, nil
 	}
@@ -504,18 +526,30 @@ func (s *Server) ensureWorkerSlice(ctx context.Context, agentHosts []string) ([]
 	return s.startProcessSlice(ctx, agentHosts, workerProcessName, s.startWorker, s.dropWorkerEndpoint)
 }
 
-// CreateSession places a TensorWorker session on a GPU agent, starts the
-// worker process on that agent if needed, opens a session on the worker, and
-// records the session-to-worker mapping.
+// CreateSession places a TensorWorker session on a compatible worker pool (or
+// local agent) with available session and memory headroom, starts the worker
+// process or multi-host TPU slice if needed, opens a session on the worker,
+// and records the session-to-worker mapping.
 func (s *Server) CreateSession(ctx context.Context, req *pb.CreateSessionRequest) (*pb.CreateSessionResponse, error) {
 	log := klog.FromContext(ctx)
 	placement := PlanPlacement(s.accelerator, 0)
-	agentHosts, err := s.getOrStartPods(ctx, workerPodID, &placement)
+	chosen, err := s.reserveWorkerPlacement(ctx, placement, req.GetDevice())
 	if err != nil {
-		if ctx.Err() != nil {
-			return nil, status.FromContextError(ctx.Err()).Err()
+		return nil, err
+	}
+	stage := workerResPreCreate
+	var acceptGen uint64
+	defer func() { s.releaseWorkerReservation(chosen.reserveKey, stage, acceptGen) }()
+
+	agentHosts := chosen.agentHosts
+	if len(agentHosts) == 0 {
+		agentHosts, err = s.getOrStartPods(ctx, chosen.modelID, &placement)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, status.FromContextError(ctx.Err()).Err()
+			}
+			return nil, status.Errorf(codes.Internal, "placing worker: %v", err)
 		}
-		return nil, status.Errorf(codes.Internal, "placing worker: %v", err)
 	}
 	if len(agentHosts) == 0 || agentHosts[0] == "" {
 		return nil, status.Error(codes.Unavailable, "worker pod has no IP assigned yet")
@@ -524,6 +558,17 @@ func (s *Server) CreateSession(ctx context.Context, req *pb.CreateSessionRequest
 	endpoints, err := s.ensureWorkerSlice(ctx, agentHosts)
 	if err != nil {
 		return nil, err
+	}
+	var podName string
+	if !s.hasLocalAgent() && s.clientset != nil {
+		podName = chosen.podName
+		for i, host := range agentHosts {
+			name := podName
+			if len(agentHosts) > 1 && chosen.modelID != "" {
+				name = executorWorkerPodName(chosen.modelID, i)
+			}
+			s.recordWorkerEndpoint(ctx, host, endpoints[i], name)
+		}
 	}
 	agentHost, endpoint := agentHosts[0], endpoints[0]
 
@@ -544,14 +589,11 @@ func (s *Server) CreateSession(ctx context.Context, req *pb.CreateSessionRequest
 		return nil, status.Error(codes.Internal, "worker returned empty session_id")
 	}
 
-	var podName string
-	if !s.hasLocalAgent() && s.clientset != nil {
-		if placement.IsMultiHostTPU() {
-			podName = executorWorkerPodName(workerPodID, 0)
-		} else {
-			podName = executorPodName(workerPodID)
-		}
-	}
+	// Transition the reservation once the backend worker accepts the session so
+	// concurrent probes during persistWorkerSession do not double-count it.
+	acceptGen = s.markWorkerReservationPendingPersist(chosen.reserveKey)
+	stage = workerResPendingPersist
+
 	now := s.workerSessionNowTime()
 	sess := newWorkerSession(endpoint, agentHost, podName, resp.GetDevice(), s.effectiveWorkerSessionKeepAlive(), now, now)
 	if err := s.persistWorkerSession(ctx, sessionID, sess); err != nil {
@@ -566,8 +608,8 @@ func (s *Server) CreateSession(ctx context.Context, req *pb.CreateSessionRequest
 		return nil, status.Errorf(codes.Internal, "persisting worker session: %v", err)
 	}
 
-	sess.cachedGen = s.workerSessionGen.Add(1)
-	s.workerSessions.Put(sessionID, sess)
+	s.commitWorkerSession(chosen.reserveKey, acceptGen, sessionID, sess)
+	stage = workerResCommitted
 	log.Info("Created TensorWorker session", "session_id", sessionID, "device", resp.GetDevice(), "endpoint", endpoint, "agent", agentHost, "pod", podName)
 	return resp, nil
 }

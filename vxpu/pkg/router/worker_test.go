@@ -67,13 +67,15 @@ type fakeWorkerSession struct {
 type fakeTensorWorker struct {
 	pb.UnimplementedTensorWorkerServer
 
-	mu          sync.Mutex
-	nextSessID  int
-	sessions    map[string]*fakeWorkerSession
-	calls       map[string]int
-	nextErr     map[string]error
-	statusResp  *pb.GetWorkerStatusResponse
-	statusBlock <-chan struct{}
+	mu            sync.Mutex
+	sessionPrefix string
+	nextSessID    int
+	sessions      map[string]*fakeWorkerSession
+	calls         map[string]int
+	nextErr       map[string]error
+	statusResp    *pb.GetWorkerStatusResponse
+	statusBlock   <-chan struct{}
+	createHook    func(context.Context)
 }
 
 func newFakeTensorWorker() *fakeTensorWorker {
@@ -132,7 +134,14 @@ func (w *fakeTensorWorker) recordCallLocked(method string) error {
 	return nil
 }
 
-func (w *fakeTensorWorker) CreateSession(_ context.Context, req *pb.CreateSessionRequest) (*pb.CreateSessionResponse, error) {
+func (w *fakeTensorWorker) CreateSession(ctx context.Context, req *pb.CreateSessionRequest) (*pb.CreateSessionResponse, error) {
+	w.mu.Lock()
+	hook := w.createHook
+	w.mu.Unlock()
+	if hook != nil {
+		hook(ctx)
+	}
+
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if err := w.recordCallLocked("CreateSession"); err != nil {
@@ -140,6 +149,9 @@ func (w *fakeTensorWorker) CreateSession(_ context.Context, req *pb.CreateSessio
 	}
 	w.nextSessID++
 	sid := fmt.Sprintf("sess-%d", w.nextSessID)
+	if w.sessionPrefix != "" {
+		sid = fmt.Sprintf("%s-%s", w.sessionPrefix, sid)
+	}
 	dev := req.GetDevice()
 	if dev == "" {
 		dev = "cuda:0"

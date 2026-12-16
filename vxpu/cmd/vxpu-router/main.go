@@ -77,6 +77,12 @@ type routerOptions struct {
 	ExternalExecutor []string `desc:"comma-separated host:port of executors outside Kubernetes (GPU VMs, Macs) that models registered by name are placed on (default: VXPU_EXTERNAL_EXECUTORS)"`
 	// Agent is the host:port of a local vxpu-agent used to run without Kubernetes.
 	Agent string `desc:"host:port of a local vxpu-agent to run without Kubernetes (default: VXPU_AGENT)"`
+	// WorkerMaxSessionsPerPod caps active TensorWorker sessions per worker pod before spilling to another pool.
+	WorkerMaxSessionsPerPod int `desc:"maximum concurrent TensorWorker sessions per worker pod before scaling out; 0 disables the per-pod limit (default: VXPU_WORKER_MAX_SESSIONS_PER_POD, else 0)"`
+	// WorkerMaxPods caps the total number of Kubernetes TensorWorker pools the router may create.
+	WorkerMaxPods int `desc:"maximum Kubernetes TensorWorker pools the router may create; 0 defaults to 1 without per-pod limits and uncapped when scaling out (default: VXPU_WORKER_MAX_PODS, else 0)"`
+	// WorkerMemoryOvercommitRatio caps total virtual tensor bytes per worker pod as a multiple of pod reference memory capacity.
+	WorkerMemoryOvercommitRatio float64 `desc:"maximum ratio of TensorWorker virtual tensor bytes across tiers to pod reference memory before scaling out; 0 disables memory spill-over (default: VXPU_WORKER_MEMORY_OVERCOMMIT_RATIO, else 0)"`
 	// TLSDir is the directory containing coordinator mTLS credentials.
 	TLSDir string `desc:"directory containing ca.crt, tls.crt, and tls.key for coordinator mTLS when dialing agents and executors; empty dials plaintext"`
 
@@ -124,6 +130,14 @@ func (o routerOptions) effectiveRuntimeImage() string {
 	return o.Image
 }
 
+func (o routerOptions) workerMultiplexPolicy() router.WorkerMultiplexPolicy {
+	return router.WorkerMultiplexPolicy{
+		MaxSessionsPerPod:     o.WorkerMaxSessionsPerPod,
+		MaxPods:               o.WorkerMaxPods,
+		MemoryOvercommitRatio: o.WorkerMemoryOvercommitRatio,
+	}
+}
+
 func parseRouterOptions(flagSet *flag.FlagSet, args []string, lookupEnv func(string) (string, bool)) (routerOptions, machines.PricingOptions, error) {
 	var opts routerOptions
 	if err := options.Parse(flagSet, args, &opts, options.WithLookupEnv(routerLookupEnv(lookupEnv))); err != nil {
@@ -131,6 +145,9 @@ func parseRouterOptions(flagSet *flag.FlagSet, args []string, lookupEnv func(str
 	}
 	pricingOpts, err := opts.PricingOptions()
 	if err != nil {
+		return routerOptions{}, machines.PricingOptions{}, err
+	}
+	if err := opts.workerMultiplexPolicy().Validate(); err != nil {
 		return routerOptions{}, machines.PricingOptions{}, err
 	}
 	opts.Image = strings.TrimSpace(opts.Image)
@@ -255,6 +272,9 @@ func run(ctx context.Context) error {
 		srv.UseAgentOverlay(opts.AgentImage, mode)
 	}
 	srv.UsePricingOptions(pricingOpts)
+	if err := srv.UseWorkerMultiplexPolicy(opts.workerMultiplexPolicy()); err != nil {
+		return err
+	}
 	if opts.Agent != "" {
 		srv.UseLocalAgent(opts.Agent)
 	}
