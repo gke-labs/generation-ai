@@ -38,6 +38,7 @@ import (
 
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/weightstore"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/weightstore/weightstoretest"
 )
 
 func init() {
@@ -1554,10 +1555,8 @@ func TestStartProcess_StagesArtifactViaStageBlobs(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ts := fakeRegistry(t)
-	defer ts.Close()
-	artRef := "vxpu-artifacts/test-model:v1"
-	fakePutArtifact(t, ts.URL, "vxpu-artifacts/test-model", "v1", srcDir)
+	ts := weightstoretest.NewServer(t)
+	artRef := ts.PutArtifact(t, "vxpu-artifacts/test-model", "v1", srcDir)
 
 	workRoot := t.TempDir()
 	s, err := NewServer("", workRoot, weightstore.New(ts.URL))
@@ -1627,8 +1626,7 @@ func TestStartProcess_StagesArtifactViaStageBlobs(t *testing.T) {
 func TestStartProcess_ArtifactValidationAndStagingErrors(t *testing.T) {
 	ctx := t.Context()
 
-	ts := fakeRegistry(t)
-	defer ts.Close()
+	ts := weightstoretest.NewServer(t)
 
 	workRoot := t.TempDir()
 	s, err := NewServer("", workRoot, weightstore.New(ts.URL))

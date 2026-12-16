@@ -41,6 +41,7 @@ import (
 	"github.com/gke-labs/generation-ai/vxpu/pkg/machines"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/weightdisk"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/weightstore"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/weightstore/weightstoretest"
 )
 
 // fakeDisk writes a weights disk's contents into a directory, as the
@@ -1631,8 +1632,7 @@ func TestStagePackages(t *testing.T) {
 	}
 
 	t.Run("cached_makes_no_request", func(t *testing.T) {
-		srv, reqs := fakeRegistryWithCount(t)
-		defer srv.Close()
+		srv := weightstoretest.NewServer(t)
 		pkgDir := t.TempDir()
 		key := strings.Repeat("a", 32)
 		if err := os.WriteFile(filepath.Join(pkgDir, key+".pt2"), []byte("cached"), 0o644); err != nil {
@@ -1642,18 +1642,18 @@ func TestStagePackages(t *testing.T) {
 		if _, err := s.StagePackages(ctx, &pb.StagePackagesRequest{Model: model, Keys: []string{key}}); err != nil {
 			t.Fatalf("StagePackages: %v", err)
 		}
-		if got := reqs.Load(); got != 0 {
+		if got := srv.Requests(); got != 0 {
 			t.Errorf("store requests = %d, want 0", got)
 		}
 	})
 
 	t.Run("fetched_then_found_locally", func(t *testing.T) {
-		srv, reqs := fakeRegistryWithCount(t)
-		defer srv.Close()
+		srv := weightstoretest.NewServer(t)
 		store := weightstore.New(srv.URL)
 		key := strings.Repeat("b", 32)
 		payload := []byte("compiled-package-bytes")
 		putPackage(t, store, key, payload)
+		srv.ResetRequests()
 
 		pkgDir := t.TempDir()
 		s := &Server{PackageDir: pkgDir, Store: store}
@@ -1668,21 +1668,20 @@ func TestStagePackages(t *testing.T) {
 		if err != nil || string(gotBytes) != string(payload) {
 			t.Fatalf("staged file = %q (%v), want %q", string(gotBytes), err, string(payload))
 		}
-		if got := reqs.Load(); got != 1 {
+		if got := srv.Requests(); got != 1 {
 			t.Errorf("store requests after first call = %d, want 1", got)
 		}
 
 		if _, err := s.StagePackages(ctx, &pb.StagePackagesRequest{Model: model, Keys: []string{key}}); err != nil {
 			t.Fatalf("second StagePackages: %v", err)
 		}
-		if got := reqs.Load(); got != 1 {
+		if got := srv.Requests(); got != 1 {
 			t.Errorf("store requests after second call = %d, want 1", got)
 		}
 	})
 
 	t.Run("several_missing_all_listed", func(t *testing.T) {
-		srv, _ := fakeRegistryWithCount(t)
-		defer srv.Close()
+		srv := weightstoretest.NewServer(t)
 		store := weightstore.New(srv.URL)
 		present := strings.Repeat("1", 32)
 		missingA := strings.Repeat("2", 32)
@@ -1709,7 +1708,7 @@ func TestStagePackages(t *testing.T) {
 	})
 
 	t.Run("unreachable_store_returns_error", func(t *testing.T) {
-		srv, _ := fakeRegistryWithCount(t)
+		srv := weightstoretest.NewServer(t)
 		url := srv.URL
 		srv.Close()
 
