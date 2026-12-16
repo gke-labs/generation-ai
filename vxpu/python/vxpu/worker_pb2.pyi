@@ -313,3 +313,53 @@ class LoadModelWeightsResponse(_message.Message):
     WEIGHTS_FIELD_NUMBER: _ClassVar[int]
     weights: _containers.RepeatedCompositeFieldContainer[NamedTensorMeta]
     def __init__(self, weights: _Optional[_Iterable[_Union[NamedTensorMeta, _Mapping]]] = ...) -> None: ...
+
+class GetSessionStatsRequest(_message.Message):
+    __slots__ = ("session_id",)
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    session_id: str
+    def __init__(self, session_id: _Optional[str] = ...) -> None: ...
+
+class FunctionStatsInfo(_message.Message):
+    __slots__ = ("handle", "name", "call_count", "total_ms", "mean_ms", "last_ms", "freed")
+    HANDLE_FIELD_NUMBER: _ClassVar[int]
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    CALL_COUNT_FIELD_NUMBER: _ClassVar[int]
+    TOTAL_MS_FIELD_NUMBER: _ClassVar[int]
+    MEAN_MS_FIELD_NUMBER: _ClassVar[int]
+    LAST_MS_FIELD_NUMBER: _ClassVar[int]
+    FREED_FIELD_NUMBER: _ClassVar[int]
+    handle: int
+    name: str
+    call_count: int
+    total_ms: float
+    mean_ms: float
+    last_ms: float
+    freed: bool
+    def __init__(self, handle: _Optional[int] = ..., name: _Optional[str] = ..., call_count: _Optional[int] = ..., total_ms: _Optional[float] = ..., mean_ms: _Optional[float] = ..., last_ms: _Optional[float] = ..., freed: _Optional[bool] = ...) -> None: ...
+
+class TierOccupancyInfo(_message.Message):
+    __slots__ = ("tier", "handle_count", "bytes")
+    TIER_FIELD_NUMBER: _ClassVar[int]
+    HANDLE_COUNT_FIELD_NUMBER: _ClassVar[int]
+    BYTES_FIELD_NUMBER: _ClassVar[int]
+    tier: str
+    handle_count: int
+    bytes: int
+    def __init__(self, tier: _Optional[str] = ..., handle_count: _Optional[int] = ..., bytes: _Optional[int] = ...) -> None: ...
+
+class GetSessionStatsResponse(_message.Message):
+    __slots__ = ("session_id", "device", "live_tensors", "live_functions", "tiers", "functions")
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    DEVICE_FIELD_NUMBER: _ClassVar[int]
+    LIVE_TENSORS_FIELD_NUMBER: _ClassVar[int]
+    LIVE_FUNCTIONS_FIELD_NUMBER: _ClassVar[int]
+    TIERS_FIELD_NUMBER: _ClassVar[int]
+    FUNCTIONS_FIELD_NUMBER: _ClassVar[int]
+    session_id: str
+    device: str
+    live_tensors: int
+    live_functions: int
+    tiers: _containers.RepeatedCompositeFieldContainer[TierOccupancyInfo]
+    functions: _containers.RepeatedCompositeFieldContainer[FunctionStatsInfo]
+    def __init__(self, session_id: _Optional[str] = ..., device: _Optional[str] = ..., live_tensors: _Optional[int] = ..., live_functions: _Optional[int] = ..., tiers: _Optional[_Iterable[_Union[TierOccupancyInfo, _Mapping]]] = ..., functions: _Optional[_Iterable[_Union[FunctionStatsInfo, _Mapping]]] = ...) -> None: ...

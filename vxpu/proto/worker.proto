@@ -71,6 +71,12 @@ service TensorWorker {
   // session's device as read-only handles, and returns their names and metadata
   // without transferring weight bytes over the client RPC.
   rpc LoadModelWeights(LoadModelWeightsRequest) returns (LoadModelWeightsResponse);
+
+  // GetSessionStats drains pending execution timings and returns per-function
+  // execution statistics and live tensor handle occupancy for a session. It
+  // returns INVALID_ARGUMENT when session_id is empty and NOT_FOUND when the
+  // session does not exist or has closed.
+  rpc GetSessionStats(GetSessionStatsRequest) returns (GetSessionStatsResponse);
 }
 
 // TensorMeta describes a tensor stored inside a worker session.
@@ -405,4 +411,71 @@ message LoadModelWeightsResponse {
   // Weights lists each loaded checkpoint tensor and its session metadata,
   // ordered deterministically by tensor name.
   repeated NamedTensorMeta weights = 1;
+}
+
+// GetSessionStatsRequest identifies the session to inspect.
+message GetSessionStatsRequest {
+  // SessionId identifies the owning session.
+  string session_id = 1;
+}
+
+// FunctionStatsInfo reports execution statistics for one function in a session.
+// Latencies measure GPU stream-event duration on CUDA sessions and host wall
+// time on CPU and XLA sessions. The worker excludes failed calls and omits
+// uncalled freed functions.
+message FunctionStatsInfo {
+  // Handle uniquely identifies the function within its session.
+  uint64 handle = 1;
+  // Name holds the optional human-readable label from DefineFunction.
+  string name = 2;
+  // CallCount is the number of completed CallFunction calls for this function.
+  uint64 call_count = 3;
+  // TotalMs is the cumulative execution latency in milliseconds across all
+  // completed calls.
+  double total_ms = 4;
+  // MeanMs is the mean execution latency in milliseconds across all completed
+  // calls, or 0 when CallCount is 0.
+  double mean_ms = 5;
+  // LastMs is the execution latency in milliseconds of the most recently
+  // completed call, or 0 when CallCount is 0.
+  double last_ms = 6;
+  // Freed reports whether FreeFunctions released this handle while its
+  // recorded statistics remain in the session.
+  bool freed = 7;
+}
+
+// TierOccupancyInfo reports live tensor handle count and byte occupancy for one
+// storage tier in a session.
+message TierOccupancyInfo {
+  // Tier names one residency tier from "device", "host", "disk", "blob", or
+  // "dropped".
+  string tier = 1;
+  // HandleCount is the number of live session handles residing in this tier.
+  uint64 handle_count = 2;
+  // Bytes is the byte occupancy of the session's handles in this tier. Aliased
+  // device storage counts once per session, "blob" counts deduplicated staged
+  // blob bytes within the session, shared weights referenced by multiple
+  // sessions count once in each referencing session, and "dropped" reports 0.
+  uint64 bytes = 3;
+}
+
+// GetSessionStatsResponse returns per-function execution statistics and live
+// handle and memory occupancy for a worker session.
+message GetSessionStatsResponse {
+  // SessionId identifies the inspected session.
+  string session_id = 1;
+  // Device names the PyTorch device bound to the session.
+  string device = 2;
+  // LiveTensors is the count of live tensor handles owned by the session
+  // across all residency tiers.
+  uint64 live_tensors = 3;
+  // LiveFunctions is the count of currently defined function handles in the
+  // session.
+  uint64 live_functions = 4;
+  // Tiers reports live handle count and bytes for the "device", "host", "disk",
+  // "blob", and "dropped" residency tiers in deterministic Tier order.
+  repeated TierOccupancyInfo tiers = 5;
+  // Functions lists statistics for every live function and every previously
+  // called freed function in the session, ordered by handle.
+  repeated FunctionStatsInfo functions = 6;
 }

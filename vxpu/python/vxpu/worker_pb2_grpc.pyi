@@ -56,6 +56,9 @@ class TensorWorkerStub:
     LoadModelWeights: _UnaryCall[
         worker_pb2.LoadModelWeightsRequest, worker_pb2.LoadModelWeightsResponse
     ]
+    GetSessionStats: _UnaryCall[
+        worker_pb2.GetSessionStatsRequest, worker_pb2.GetSessionStatsResponse
+    ]
 
 class TensorWorkerServicer:
     def CreateSession(
@@ -113,6 +116,11 @@ class TensorWorkerServicer:
         request: worker_pb2.LoadModelWeightsRequest,
         context: grpc.ServicerContext,
     ) -> worker_pb2.LoadModelWeightsResponse: ...
+    def GetSessionStats(
+        self,
+        request: worker_pb2.GetSessionStatsRequest,
+        context: grpc.ServicerContext,
+    ) -> worker_pb2.GetSessionStatsResponse: ...
 
 def add_TensorWorkerServicer_to_server(
     servicer: TensorWorkerServicer,

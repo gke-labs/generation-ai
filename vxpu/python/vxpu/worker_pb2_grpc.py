@@ -106,6 +106,11 @@ class TensorWorkerStub:
                 request_serializer=worker__pb2.LoadModelWeightsRequest.SerializeToString,
                 response_deserializer=worker__pb2.LoadModelWeightsResponse.FromString,
                 _registered_method=True)
+        self.GetSessionStats = channel.unary_unary(
+                '/vxpu.TensorWorker/GetSessionStats',
+                request_serializer=worker__pb2.GetSessionStatsRequest.SerializeToString,
+                response_deserializer=worker__pb2.GetSessionStatsResponse.FromString,
+                _registered_method=True)
 
 
 class TensorWorkerServicer:
@@ -208,6 +213,16 @@ class TensorWorkerServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def GetSessionStats(self, request, context):
+        """GetSessionStats drains pending execution timings and returns per-function
+        execution statistics and live tensor handle occupancy for a session. It
+        returns INVALID_ARGUMENT when session_id is empty and NOT_FOUND when the
+        session does not exist or has closed.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_TensorWorkerServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -265,6 +280,11 @@ def add_TensorWorkerServicer_to_server(servicer, server):
                     servicer.LoadModelWeights,
                     request_deserializer=worker__pb2.LoadModelWeightsRequest.FromString,
                     response_serializer=worker__pb2.LoadModelWeightsResponse.SerializeToString,
+            ),
+            'GetSessionStats': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetSessionStats,
+                    request_deserializer=worker__pb2.GetSessionStatsRequest.FromString,
+                    response_serializer=worker__pb2.GetSessionStatsResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -567,6 +587,33 @@ class TensorWorker:
             '/vxpu.TensorWorker/LoadModelWeights',
             worker__pb2.LoadModelWeightsRequest.SerializeToString,
             worker__pb2.LoadModelWeightsResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GetSessionStats(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/vxpu.TensorWorker/GetSessionStats',
+            worker__pb2.GetSessionStatsRequest.SerializeToString,
+            worker__pb2.GetSessionStatsResponse.FromString,
             options,
             channel_credentials,
             insecure,
