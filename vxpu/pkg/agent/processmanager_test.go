@@ -1928,3 +1928,72 @@ func TestStartProcess_TPUEnvironment(t *testing.T) {
 		})
 	}
 }
+
+func TestStartProcess_ExecutorAcceptsModelstore(t *testing.T) {
+	ctx := t.Context()
+
+	if !DefaultProcesses()["executor"].AcceptsModelstore {
+		t.Fatal(`DefaultProcesses()["executor"].AcceptsModelstore = false, want true`)
+	}
+
+	waitOutput := func(srv *Server, id string) string {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			st, err := srv.GetProcess(ctx, &pb.GetProcessRequest{Id: id})
+			if err != nil {
+				t.Fatalf("GetProcess(%s): %v", id, err)
+			}
+			if st.GetStatus().GetState() != "running" {
+				return strings.TrimSpace(st.GetStatus().GetOutput())
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for process %s", id)
+		return ""
+	}
+
+	for _, tc := range []struct {
+		name     string
+		storeURL string
+		wantArgs string
+	}{
+		{
+			name:     "with-store",
+			storeURL: "http://modelstore.modelstore/",
+			wantArgs: "--modelstore http://modelstore.modelstore",
+		},
+		{
+			name:     "without-store",
+			storeURL: "",
+			wantArgs: "",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var store *weightstore.Client
+			if tc.storeURL != "" {
+				store = weightstore.New(tc.storeURL)
+			}
+			srv, err := NewServer("", t.TempDir(), store)
+			if err != nil {
+				t.Fatalf("NewServer: %v", err)
+			}
+			defer srv.Stop()
+			srv.Host = "127.0.0.1"
+			srv.Processes = map[string]ProcessConfig{
+				"echo-args": {
+					Binary:            "sh",
+					Args:              []string{"-c", `printf "%s\n" "$*"`, "--"},
+					AcceptsModelstore: true,
+				},
+			}
+
+			if _, err := srv.StartProcess(ctx, &pb.StartProcessRequest{Id: tc.name, Process: "echo-args"}); err != nil {
+				t.Fatalf("StartProcess: %v", err)
+			}
+			if got := waitOutput(srv, tc.name); got != tc.wantArgs {
+				t.Errorf("child args = %q, want %q", got, tc.wantArgs)
+			}
+		})
+	}
+}
