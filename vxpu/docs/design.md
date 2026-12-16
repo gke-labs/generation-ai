@@ -1017,10 +1017,25 @@ Clients load model weights through `LoadModelWeights` by naming a `modelstore`
 artifact instead of streaming weight bytes through `vxpu-router`. `vxpu-router`
 resolves the required weight blobs from `modelstore`, stages them on the worker
 host via `vxpu-agent`, and forwards the blob descriptors to `TensorWorker`.
-`TensorWorker` loads those staged files directly from local disk into read-only
-session handles. `RunOp` and `CallFunction` reject in-place mutations against
-read-only handles and propagate read-only protection to aliased views, while
-leaving newly allocated outputs and clones mutable.
+`TensorWorker` inspects the staged safetensors headers and registers read-only
+session handles backed by those local blobs. `RunOp` and `CallFunction` reject
+in-place mutations against read-only handles and propagate read-only protection
+to aliased views, while leaving newly allocated outputs and clones mutable.
+
+**Content-addressed weight sharing and clean eviction (#1181).**
+`TensorMemoryManager` deduplicates read-only `modelstore` weights across
+sessions on the same device by content hash, file offset, shape, and dtype. When
+a second session calls `LoadModelWeights` for a weight that is already resident,
+the worker attaches the new handle to the existing device tensor and counts its
+bytes once toward the device budget. Under device-memory pressure, the worker
+evicts unpinned clean weights in O(1) time by dropping the resident device
+tensor with zero writeback to host RAM or scratch disk. Idle spilling drops a
+shared weight only after every session referencing that weight is idle. On the
+next `RunOp`, `CallFunction`, or `GetTensor` that references an evicted weight,
+the worker reloads that tensor's byte range directly from its staged blob and
+restores residency for every session sharing it. Freeing handles or closing a
+session drops that session's reference and reclaims the shared device tensor
+when the last referencing handle closes.
 
 **PyTorch/XLA backend for Cloud TPUs (#1142).** `worker_server.py` imports
 `torch_xla` lazily when a session requests an XLA or TPU device or when the
@@ -1033,19 +1048,21 @@ HLO graphs without synchronizing after each operator. The worker calls
 
 **Tiered tensor residency and swapping (#1179).** `TensorMemoryManager` in
 `vxpu/python/vxpu/worker_memory.py` tracks every `TensorWorker` handle across
-three mutually exclusive residency tiers: device memory, host RAM, and local
-scratch disk. Each handle lives in one tier at a time so in-place writes never
-leave stale copies behind. The manager enforces worker-wide device-memory and
-host-RAM budgets across all sessions, evicting the least recently used unpinned
-CUDA or CPU handles from device memory to host RAM and from host RAM to raw
-binary spill files on local disk. Idle sessions can also spill out of device
-memory while staying alive. When a tensor exceeds the host-RAM budget or a
-caller spills directly to disk, the manager writes it from device straight to
-disk without disturbing existing host-tier handles. Handles that share device
-storage with another live device handle stay co-resident on device so views and
-in-place mutations keep PyTorch aliasing semantics, and shared storage counts
-once toward the device budget. XLA tensors stay device-resident because
-`torch_xla` does not expose raw storage pointers for view aliasing checks.
+four mutually exclusive residency tiers: device memory, host RAM, local scratch
+disk, and staged `modelstore` blobs. Each handle lives in one tier at a time so
+in-place writes never leave stale copies behind. The manager enforces
+worker-wide device-memory and host-RAM budgets across all sessions using global
+least-recently-used order. Clean `modelstore` weights evict straight to their
+staged blob with zero writeback, while mutable CUDA or CPU handles evict from
+device memory to host RAM and from host RAM to raw binary spill files on local
+disk. Idle sessions can also spill out of device memory while staying alive.
+When a mutable tensor exceeds the host-RAM budget or a caller spills directly
+to disk, the manager writes it from device straight to disk without disturbing
+existing host-tier handles. Handles that share device storage with another live
+device handle stay co-resident on device so views and in-place mutations keep
+PyTorch aliasing semantics, and shared storage counts once toward the device
+budget. XLA tensors stay device-resident because `torch_xla` does not expose raw
+storage pointers for view aliasing checks.
 
 Before `RunOp`, `CallFunction`, or `GetTensor` runs, the worker pins every
 required input handle and faults any swapped handle back into device memory.
@@ -1054,7 +1071,7 @@ during the same call. Faulting a handle from disk deletes its spill file
 immediately. When the call stores its outputs and unpins its inputs, the
 manager re-enforces budgets and rolls back newly stored handles if budget
 enforcement fails. `FreeTensors`, `CloseSession`, idle expiration, and worker
-shutdown reclaim handles across all three tiers and remove every spill file on
+shutdown reclaim handles across all four tiers and remove every spill file on
 local disk.
 
 vXPU converges `TensorWorker` and compiled `Executor` graphs into one remote GPU

@@ -33,7 +33,6 @@ import ctypes
 from dataclasses import dataclass, field, replace
 import gc
 import importlib
-import io
 import json
 import math
 import os
@@ -451,18 +450,6 @@ def _value_aliases_read_only(
     return False
 
 
-def _read_exact_into(f: io.BufferedReader, buf: bytearray) -> None:
-    """Reads len(buf) bytes from a binary file object into buf."""
-    mv = memoryview(buf)
-    pos = 0
-    total = len(buf)
-    while pos < total:
-        n = f.readinto(mv[pos:])
-        if not n:
-            raise ValueError(f"unexpected EOF while reading tensor bytes ({pos}/{total})")
-        pos += n
-
-
 def _parse_nonneg_ints(value: object, err_msg: str) -> tuple[int, ...]:
     if not _is_object_list(value):
         raise ValueError(err_msg)
@@ -474,17 +461,18 @@ def _parse_nonneg_ints(value: object, err_msg: str) -> tuple[int, ...]:
     return tuple(out)
 
 
-def _read_safetensors_blob(
+def _inspect_safetensors_blob(
     path: str,
+    sha: str,
     label: str,
     requested: set[str] | None,
-    device: torch.device,
-    loaded: dict[str, torch.Tensor],
+    sources: dict[str, worker_memory.WeightSource],
 ) -> None:
-    """Reads tensors from a single staged safetensors file into loaded."""
-    if not os.path.isfile(path):
+    """Validates a staged safetensors header and records WeightSource descriptors."""
+    abs_path = os.path.abspath(path)
+    if not os.path.isfile(abs_path):
         raise FileNotFoundError(f"staged weight blob {label} not found")
-    with open(path, "rb") as f:
+    with open(abs_path, "rb") as f:
         file_size = os.fstat(f.fileno()).st_size
         if file_size < 8:
             raise ValueError(f"weight blob {label}: file too short ({file_size} bytes)")
@@ -502,7 +490,7 @@ def _read_safetensors_blob(
         for name, entry_obj in raw_header.items():
             if name == "__metadata__" or (requested is not None and name not in requested):
                 continue
-            if name in loaded:
+            if name in sources:
                 raise ValueError(f"duplicate tensor {name!r} across weight blobs")
             if not _is_str_object_dict(entry_obj):
                 raise ValueError(f"weight blob {label}: invalid header entry for tensor {name!r}")
@@ -532,22 +520,23 @@ def _read_safetensors_blob(
                     f"does not match shape {list(dims)} and dtype {dtype_tag!r} "
                     f"(expected {expected_bytes})"
                 )
-            if numel == 0:
-                loaded[name] = torch.empty(dims, dtype=dtype, device=device)
-                continue
-            f.seek(data_start + begin)
-            buf = bytearray(end - begin)
-            _read_exact_into(f, buf)
-            loaded[name] = torch.frombuffer(buf, dtype=dtype).reshape(dims).to(device=device)
+            sources[name] = worker_memory.WeightSource(
+                blob_sha256=sha,
+                blob_path=abs_path,
+                tensor_name=name,
+                data_offset=data_start + begin,
+                nbytes=expected_bytes,
+                shape=dims,
+                dtype=dtype,
+            )
 
 
-def load_safetensors_blobs(
+def inspect_safetensors_blobs(
     blob_dir: str,
     blobs: Sequence[worker_pb2.WeightBlob],
     tensor_names: Sequence[str],
-    device: torch.device,
-) -> list[tuple[str, torch.Tensor]]:
-    """Loads tensors from staged safetensors files in blob_dir onto device."""
+) -> list[worker_memory.WeightSource]:
+    """Parses safetensors headers in blob_dir and returns sorted WeightSource descriptors."""
     if not blobs:
         raise ValueError("blobs is required")
     requested: set[str] | None = None
@@ -556,7 +545,7 @@ def load_safetensors_blobs(
             raise ValueError("tensor_names must not contain empty strings")
         requested = set(tensor_names)
 
-    loaded: dict[str, torch.Tensor] = {}
+    sources: dict[str, worker_memory.WeightSource] = {}
     seen_shas: set[str] = set()
     for blob in blobs:
         sha = blob.sha256
@@ -566,15 +555,15 @@ def load_safetensors_blobs(
             continue
         seen_shas.add(sha)
         label = f"{blob.filename} ({sha})" if blob.filename else sha
-        _read_safetensors_blob(os.path.join(blob_dir, sha), label, requested, device, loaded)
+        _inspect_safetensors_blob(os.path.join(blob_dir, sha), sha, label, requested, sources)
 
     if requested is not None:
-        missing = sorted(requested - loaded.keys())
+        missing = sorted(requested - sources.keys())
         if missing:
             raise FileNotFoundError(
                 f"requested tensor(s) not found in weight blobs: {', '.join(missing)}"
             )
-    return sorted(loaded.items(), key=lambda pair: pair[0])
+    return sorted(sources.values(), key=lambda src: src.tensor_name)
 
 
 @dataclass(frozen=True)
@@ -702,6 +691,29 @@ class _Session:
             read_only=read_only,
         )
         return meta
+
+    def store_shared_weight(
+        self,
+        source: worker_memory.WeightSource,
+        *,
+        enforce_budget: bool = True,
+    ) -> worker_pb2.TensorMeta:
+        handle = self.next_handle
+        self.next_handle += 1
+        stride = self.memory.store_shared_weight(
+            self.session_id,
+            handle,
+            source,
+            self.device,
+            enforce_budget=enforce_budget,
+        )
+        return worker_pb2.TensorMeta(
+            handle=handle,
+            shape=list(source.shape),
+            dtype=dtype_to_name(source.dtype),
+            stride=list(stride),
+            read_only=True,
+        )
 
     def free_handles(self, handles: Sequence[int]) -> int:
         return self.memory.free_handles(self.session_id, handles)
@@ -1483,11 +1495,10 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                     "worker has no blob directory configured (--blob-dir)",
                 )
             try:
-                loaded = load_safetensors_blobs(
+                sources = inspect_safetensors_blobs(
                     self._blob_dir,
                     list(request.blobs),
                     list(request.tensor_names),
-                    session.device,
                 )
             except ValueError as e:
                 context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
@@ -1497,7 +1508,6 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                 context.abort(grpc.StatusCode.INTERNAL, str(e))
             with session.lock:
                 if session.closed:
-                    loaded.clear()
                     context.abort(
                         grpc.StatusCode.NOT_FOUND,
                         f"session {session.session_id!r} not found",
@@ -1505,21 +1515,15 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                 try:
                     with _rollback_handles(session) as created:
                         weights: list[worker_pb2.NamedTensorMeta] = []
-                        try:
-                            while loaded:
-                                name, tensor = loaded.pop(0)
-                                meta = session.store_tensor(
-                                    tensor,
-                                    enforce_budget=False,
-                                    read_only=True,
-                                )
-                                created.append(int(meta.handle))
-                                weights.append(
-                                    worker_pb2.NamedTensorMeta(name=name, tensor=meta)
-                                )
-                                del tensor
-                        finally:
-                            loaded.clear()
+                        for source in sources:
+                            meta = session.store_shared_weight(
+                                source,
+                                enforce_budget=False,
+                            )
+                            created.append(int(meta.handle))
+                            weights.append(
+                                worker_pb2.NamedTensorMeta(name=source.tensor_name, tensor=meta)
+                            )
                         session.enforce_budgets()
                 except (OSError, RuntimeError) as e:
                     context.abort(grpc.StatusCode.INTERNAL, str(e))

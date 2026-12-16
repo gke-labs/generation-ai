@@ -18,8 +18,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import gc
+import hashlib
+import json
 from pathlib import Path
+import struct
 import tempfile
 import time
 from typing import TYPE_CHECKING
@@ -47,18 +51,44 @@ def _start_worker(
     swap_config: worker_memory.SwapConfig,
     *,
     keep_alive_s: int = 0,
+    blob_dir: str = "",
 ) -> tuple[grpc.Server, worker_server.TensorWorkerServicer, grpc.Channel, worker_pb2_grpc.TensorWorkerStub]:
     server, servicer = worker_server.create_server(
         max_workers=2,
         device=device,
         keep_alive_s=keep_alive_s,
         swap_config=swap_config,
+        blob_dir=blob_dir,
     )
     port = server.add_insecure_port("127.0.0.1:0")
     server.start()
     channel = grpc.insecure_channel(f"127.0.0.1:{port}")
     stub = worker_pb2_grpc.TensorWorkerStub(channel)
     return server, servicer, channel, stub
+
+
+def _write_safetensors(blob_dir: Path, tensors: Mapping[str, torch.Tensor]) -> str:
+    dtype_tags: dict[torch.dtype, str] = {
+        torch.float32: "F32",
+        torch.bfloat16: "BF16",
+    }
+    header: dict[str, object] = {}
+    chunks: list[bytes] = []
+    offset = 0
+    for name, tensor in tensors.items():
+        raw = worker_server.tensor_to_bytes(tensor)
+        header[name] = {
+            "dtype": dtype_tags[tensor.dtype],
+            "shape": list(tensor.shape),
+            "data_offsets": [offset, offset + len(raw)],
+        }
+        chunks.append(raw)
+        offset += len(raw)
+    header_bytes = json.dumps(header).encode("utf-8")
+    payload = struct.pack("<Q", len(header_bytes)) + header_bytes + b"".join(chunks)
+    sha = hashlib.sha256(payload).hexdigest()
+    (blob_dir / sha).write_bytes(payload)
+    return sha
 
 
 def _put(
@@ -527,6 +557,186 @@ class TestWorkerTieredSwapping(unittest.TestCase):
             server.stop(grace=1)
             servicer.close()
 
+    def test_shared_modelstore_weights_clean_eviction_and_reload(self) -> None:
+        with (
+            tempfile.TemporaryDirectory(prefix="vxpu-blobs-") as blob_tmp,
+            tempfile.TemporaryDirectory(prefix="vxpu-spill-") as spill_tmp,
+        ):
+            blob_dir = Path(blob_tmp)
+            spill_dir = Path(spill_tmp)
+            w = torch.arange(256, dtype=torch.float32).reshape(16, 16)
+            weight_bytes = w.numel() * w.element_size()
+            sha = _write_safetensors(blob_dir, {"layer.weight": w})
+            blob = worker_pb2.WeightBlob(sha256=sha, filename="model.safetensors")
+
+            cfg = worker_memory.SwapConfig(
+                device_budget_bytes=weight_bytes + 64,
+                host_budget_bytes=weight_bytes + 64,
+                spill_dir=spill_tmp,
+            )
+            server, servicer, channel, stub = _start_worker("cpu", cfg, blob_dir=blob_tmp)
+            try:
+                sid_a = stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+                sid_b = stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+
+                # Both sessions load the same content-addressed blob and share one resident tensor.
+                h_a = stub.LoadModelWeights(
+                    worker_pb2.LoadModelWeightsRequest(session_id=sid_a, artifact="org/m:main", blobs=[blob])
+                ).weights[0].tensor.handle
+                h_b = stub.LoadModelWeights(
+                    worker_pb2.LoadModelWeightsRequest(session_id=sid_b, artifact="org/m:main", blobs=[blob])
+                ).weights[0].tensor.handle
+
+                t_a = servicer.memory.get_resident(sid_a, h_a)
+                t_b = servicer.memory.get_resident(sid_b, h_b)
+                self.assertIs(t_a, t_b)
+                self.assertEqual(t_a.data_ptr(), t_b.data_ptr())
+                del t_a, t_b
+
+                stats = servicer.memory.stats()
+                self.assertEqual(stats.device_bytes, weight_bytes)
+                self.assertEqual(stats.device_handles, 2)
+                self.assertEqual(stats.shared_device_weights, 1)
+
+                # A view aliasing the shared weight shares its storage without double-counting
+                # device bytes and keeps the weight resident until the view is freed.
+                h_view = int(
+                    stub.RunOp(
+                        worker_pb2.RunOpRequest(
+                            session_id=sid_a,
+                            op="aten.transpose.int",
+                            args=[
+                                worker_pb2.OpArg(tensor_handle=h_a),
+                                worker_pb2.OpArg(int_val=0),
+                                worker_pb2.OpArg(int_val=1),
+                            ],
+                        )
+                    ).result.tensor.handle
+                )
+                self.assertEqual(servicer.memory.stats().device_bytes, weight_bytes)
+                self.assertEqual(servicer.spill_session(sid_a), 0)
+                self.assertEqual(servicer.spill_session(sid_b), 0)
+                self.assertEqual(servicer.memory.handle_tier(sid_a, h_a), worker_memory.Tier.DEVICE)
+                stub.FreeTensors(worker_pb2.FreeTensorsRequest(session_id=sid_a, handles=[h_view]))
+                self.assertEqual(servicer.memory.stats().device_bytes, weight_bytes)
+
+                # Mutating the shared weight from session A is rejected and leaves session B intact.
+                with self.assertRaises(grpc.RpcError) as mut_ctx:
+                    stub.RunOp(
+                        worker_pb2.RunOpRequest(
+                            session_id=sid_a,
+                            op="aten.zero_.default",
+                            args=[worker_pb2.OpArg(tensor_handle=h_a)],
+                        )
+                    )
+                self.assertEqual(mut_ctx.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+
+                # Allocating a mutable tensor that fills the device budget cleanly evicts the shared
+                # weight to Tier.BLOB with zero writeback to host RAM or scratch disk.
+                x = torch.eye(16, dtype=torch.float32)
+                h_x = _put(stub, sid_a, x)
+                self.assertEqual(servicer.memory.handle_tier(sid_a, h_a), worker_memory.Tier.BLOB)
+                self.assertEqual(servicer.memory.handle_tier(sid_b, h_b), worker_memory.Tier.BLOB)
+                evict_stats = servicer.memory.stats()
+                self.assertEqual(evict_stats.host_bytes, 0)
+                self.assertEqual(evict_stats.disk_bytes, 0)
+                self.assertEqual(evict_stats.evictions_to_host, 0)
+                self.assertEqual(evict_stats.evictions_to_disk, 0)
+                self.assertEqual(evict_stats.clean_evictions, 1)
+                self.assertEqual(evict_stats.blob_handles, 2)
+                self.assertEqual(evict_stats.shared_device_weights, 0)
+                self.assertEqual(list(spill_dir.iterdir()), [])
+
+                # RunOp in session A transparently reloads from the staged blob and restores both handles.
+                mm_resp = stub.RunOp(
+                    worker_pb2.RunOpRequest(
+                        session_id=sid_a,
+                        op="aten.mm.default",
+                        args=[
+                            worker_pb2.OpArg(tensor_handle=h_a),
+                            worker_pb2.OpArg(tensor_handle=h_x),
+                        ],
+                    )
+                )
+                h_mm = int(mm_resp.result.tensor.handle)
+                self.assertTrue(torch.equal(_get(stub, sid_a, h_mm), w @ x))
+                self.assertGreaterEqual(servicer.memory.stats().faults_from_blob, 1)
+
+                # Idle spill on session A alone keeps the shared weight resident while session B is active.
+                # Waking session A via another allocation clears its idle-spilled state so spilling
+                # session B does not evict the shared weight out from under session A.
+                fn = stub.DefineFunction(
+                    worker_pb2.DefineFunctionRequest(
+                        session_id=sid_b,
+                        name="scale_weight",
+                        num_inputs=1,
+                        ops=[
+                            worker_pb2.FunctionOp(
+                                op="aten.mul.Scalar",
+                                args=[
+                                    worker_pb2.OpArg(value_slot=0),
+                                    worker_pb2.OpArg(float_val=2.0),
+                                ],
+                            )
+                        ],
+                        output_slots=[1],
+                    )
+                )
+                self.assertTrue(torch.equal(_get(stub, sid_b, h_b), w))
+                self.assertEqual(servicer.memory.handle_tier(sid_a, h_a), worker_memory.Tier.DEVICE)
+                servicer.spill_session(sid_a)
+                self.assertEqual(servicer.memory.handle_tier(sid_b, h_b), worker_memory.Tier.DEVICE)
+                h_wake = _put(stub, sid_a, torch.ones((4,), dtype=torch.float32))
+                servicer.spill_session(sid_b)
+                self.assertEqual(servicer.memory.handle_tier(sid_a, h_a), worker_memory.Tier.DEVICE)
+                self.assertGreaterEqual(servicer.spill_session(sid_a), 1)
+                self.assertEqual(servicer.memory.handle_tier(sid_a, h_a), worker_memory.Tier.BLOB)
+                self.assertEqual(servicer.memory.handle_tier(sid_b, h_b), worker_memory.Tier.BLOB)
+                stub.FreeTensors(worker_pb2.FreeTensorsRequest(session_id=sid_a, handles=[h_wake]))
+
+                faults_before = servicer.memory.stats().faults_from_blob
+                call_resp = stub.CallFunction(
+                    worker_pb2.CallFunctionRequest(
+                        session_id=sid_b,
+                        handle=fn.handle,
+                        input_handles=[h_b],
+                    )
+                )
+                h_scaled = int(call_resp.outputs[0].handle)
+                self.assertTrue(torch.equal(_get(stub, sid_b, h_scaled), w * 2.0))
+                self.assertEqual(servicer.memory.stats().faults_from_blob, faults_before + 1)
+
+                # Pinning the shared weight in session A blocks budget eviction when session B allocates.
+                stub.FreeTensors(worker_pb2.FreeTensorsRequest(session_id=sid_b, handles=[h_scaled]))
+                self.assertTrue(torch.equal(_get(stub, sid_b, h_b), w))
+                with servicer.memory.pin_and_fault(sid_a, [h_a]):
+                    h_b_big = _put(stub, sid_b, x)
+                    self.assertEqual(servicer.memory.handle_tier(sid_a, h_a), worker_memory.Tier.DEVICE)
+                    self.assertEqual(servicer.memory.handle_tier(sid_b, h_b), worker_memory.Tier.DEVICE)
+                    self.assertEqual(servicer.memory.handle_tier(sid_b, h_b_big), worker_memory.Tier.HOST)
+                self.assertTrue(torch.equal(_get(stub, sid_b, h_b_big), x))
+                self.assertEqual(servicer.memory.handle_tier(sid_a, h_a), worker_memory.Tier.BLOB)
+                stub.FreeTensors(worker_pb2.FreeTensorsRequest(session_id=sid_b, handles=[h_b_big]))
+
+                # Closing session A keeps session B's shared weight intact; closing session B frees all.
+                self.assertTrue(torch.equal(_get(stub, sid_b, h_b), w))
+                stub.CloseSession(worker_pb2.CloseSessionRequest(session_id=sid_a))
+                mid_stats = servicer.memory.stats()
+                self.assertEqual(mid_stats.device_bytes, weight_bytes)
+                self.assertEqual(mid_stats.shared_device_weights, 1)
+                self.assertTrue(torch.equal(_get(stub, sid_b, h_b), w))
+
+                stub.CloseSession(worker_pb2.CloseSessionRequest(session_id=sid_b))
+                end_stats = servicer.memory.stats()
+                self.assertEqual(end_stats.device_bytes, 0)
+                self.assertEqual(end_stats.device_handles, 0)
+                self.assertEqual(end_stats.blob_handles, 0)
+                self.assertEqual(end_stats.shared_device_weights, 0)
+            finally:
+                channel.close()
+                server.stop(grace=1)
+                servicer.close()
+
 
 if _has_torch:
 
@@ -583,6 +793,83 @@ if _has_torch:
                     close_resp = stub.CloseSession(worker_pb2.CloseSessionRequest(session_id=sid))
                     self.assertEqual(close_resp.freed_tensors, 4)
                     self.assertEqual(list(spill_path.iterdir()), [])
+                    self.assertLessEqual(torch.cuda.memory_allocated(), base_alloc)
+                finally:
+                    channel.close()
+                    server.stop(grace=1)
+                    servicer.close()
+
+        def test_cuda_shared_weights_dedup_and_clean_eviction(self) -> None:
+            with (
+                tempfile.TemporaryDirectory(prefix="vxpu-blobs-cuda-") as blob_tmp,
+                tempfile.TemporaryDirectory(prefix="vxpu-spill-cuda-") as spill_tmp,
+            ):
+                blob_dir = Path(blob_tmp)
+                spill_dir = Path(spill_tmp)
+                w = torch.randn((512, 512), dtype=torch.float32)
+                weight_bytes = w.numel() * w.element_size()
+                sha = _write_safetensors(blob_dir, {"w": w})
+                blob = worker_pb2.WeightBlob(sha256=sha, filename="model.safetensors")
+
+                cfg = worker_memory.SwapConfig(
+                    device_budget_bytes=weight_bytes,
+                    host_budget_bytes=weight_bytes,
+                    spill_dir=spill_tmp,
+                )
+                server, servicer, channel, stub = _start_worker("cuda", cfg, blob_dir=blob_tmp)
+                try:
+                    gc.collect()
+                    torch.cuda.empty_cache()
+                    base_alloc = torch.cuda.memory_allocated()
+
+                    sid_a = stub.CreateSession(
+                        worker_pb2.CreateSessionRequest(device="cuda")
+                    ).session_id
+                    sid_b = stub.CreateSession(
+                        worker_pb2.CreateSessionRequest(device="cuda")
+                    ).session_id
+
+                    h_a = stub.LoadModelWeights(
+                        worker_pb2.LoadModelWeightsRequest(
+                            session_id=sid_a, artifact="org/m:main", blobs=[blob]
+                        )
+                    ).weights[0].tensor.handle
+                    alloc_after_first = torch.cuda.memory_allocated() - base_alloc
+                    self.assertEqual(alloc_after_first, weight_bytes)
+
+                    h_b = stub.LoadModelWeights(
+                        worker_pb2.LoadModelWeightsRequest(
+                            session_id=sid_b, artifact="org/m:main", blobs=[blob]
+                        )
+                    ).weights[0].tensor.handle
+                    self.assertEqual(torch.cuda.memory_allocated() - base_alloc, weight_bytes)
+
+                    # Pushing a mutable tensor evicts the shared weight cleanly with zero writeback.
+                    x = torch.eye(512, dtype=torch.float32)
+                    h_x = _put(stub, sid_a, x)
+                    self.assertEqual(servicer.memory.handle_tier(sid_a, h_a), worker_memory.Tier.BLOB)
+                    self.assertEqual(servicer.memory.handle_tier(sid_b, h_b), worker_memory.Tier.BLOB)
+                    self.assertLessEqual(torch.cuda.memory_allocated() - base_alloc, weight_bytes)
+                    self.assertEqual(list(spill_dir.iterdir()), [])
+                    self.assertEqual(servicer.memory.stats().evictions_to_host, 0)
+
+                    # RunOp transparently reloads the weight on GPU and computes the exact product.
+                    mm_resp = stub.RunOp(
+                        worker_pb2.RunOpRequest(
+                            session_id=sid_a,
+                            op="aten.mm.default",
+                            args=[
+                                worker_pb2.OpArg(tensor_handle=h_a),
+                                worker_pb2.OpArg(tensor_handle=h_x),
+                            ],
+                        )
+                    )
+                    torch.testing.assert_close(
+                        _get(stub, sid_a, int(mm_resp.result.tensor.handle)), w @ x, rtol=1e-3, atol=1e-3
+                    )
+
+                    stub.CloseSession(worker_pb2.CloseSessionRequest(session_id=sid_a))
+                    stub.CloseSession(worker_pb2.CloseSessionRequest(session_id=sid_b))
                     self.assertLessEqual(torch.cuda.memory_allocated(), base_alloc)
                 finally:
                     channel.close()
