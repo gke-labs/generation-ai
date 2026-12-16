@@ -689,6 +689,9 @@ class RemoteSession:
             )
             contexts: list[contextlib.AbstractContextManager[object]] = [
                 plan.override_env("USE_HUB_KERNELS", "0"),
+                # Keep transformers checkpoint loading on the session thread so
+                # thread-local TorchDispatchMode intercepts device_map="cuda".
+                plan.override_env("HF_DEACTIVATE_ASYNC_LOAD", "1"),
             ]
             if self.device.type == "cuda":
                 contexts.append(_cuda_shim(self))

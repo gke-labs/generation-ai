@@ -604,6 +604,7 @@ class TestRemoteFrontend(unittest.TestCase):
         auto_cls: Any = AutoModelForCausalLM
         ids = torch.tensor([[1, 5, 9, 13]], dtype=torch.long)
         prev_hub_kernels = os.environ.get("USE_HUB_KERNELS")
+        prev_async_load = os.environ.get("HF_DEACTIVATE_ASYNC_LOAD")
 
         with tempfile.TemporaryDirectory() as tmpdir:
             src_dir = os.path.join(tmpdir, "src")
@@ -620,9 +621,16 @@ class TestRemoteFrontend(unittest.TestCase):
 
             with remote.enable(router=self.addr, device="cpu"):
                 self.assertEqual(os.environ.get("USE_HUB_KERNELS"), "0")
+                self.assertEqual(os.environ.get("HF_DEACTIVATE_ASYNC_LOAD"), "1")
                 self.assertIsInstance(torch.cuda.device(0), torch.cuda.device)
                 from_meta = torch.empty_like(torch.empty((2, 3), dtype=torch.float32, device="meta"), device="cuda")
                 self.assertIsInstance(from_meta, remote.RemoteTensor)
+
+                plain_model: Any = auto_cls.from_pretrained(
+                    src_dir, dtype=torch.bfloat16, device_map="cuda"
+                ).eval()
+                self.assertIsInstance(plain_model.model.layers[0].self_attn.q_proj.weight, remote.RemoteTensor)
+                del plain_model
 
                 rem_model: Any = auto_cls.from_pretrained(
                     src_dir, dtype=torch.bfloat16, quantization_config=qcfg, device_map="cuda"
@@ -643,6 +651,7 @@ class TestRemoteFrontend(unittest.TestCase):
                 rem_model.save_pretrained(out_dir)
 
             self.assertEqual(os.environ.get("USE_HUB_KERNELS"), prev_hub_kernels)
+            self.assertEqual(os.environ.get("HF_DEACTIVATE_ASYNC_LOAD"), prev_async_load)
             self.assertTrue(os.path.exists(os.path.join(out_dir, "model.safetensors")))
             reloaded: Any = auto_cls.from_pretrained(
                 out_dir, dtype=torch.bfloat16, device_map="cpu"
