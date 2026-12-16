@@ -1240,8 +1240,11 @@ func (s *Server) NewSession(ctx context.Context, req *pb.NewSessionRequest) (*pb
 		return nil, err
 	}
 
+	backendReq := &pb.NewSessionRequest{
+		IncludeWorkerHandles: req.GetIncludeWorkerHandles(),
+	}
 	client := pb.NewExecutorClient(conn)
-	sessResp, err := client.NewSession(ctx, &pb.NewSessionRequest{})
+	sessResp, err := client.NewSession(ctx, backendReq)
 	if err != nil && s.reconciler != nil && !s.isExternal(endpoint) {
 		st := s.reconciler.Status(modelKey)
 		moved := false
@@ -1264,7 +1267,7 @@ func (s *Server) NewSession(ctx context.Context, req *pb.NewSessionRequest) (*pb
 				return nil, err
 			}
 			client = pb.NewExecutorClient(conn)
-			sessResp, err = client.NewSession(ctx, &pb.NewSessionRequest{})
+			sessResp, err = client.NewSession(ctx, backendReq)
 		}
 	}
 	if err != nil {
@@ -1298,7 +1301,7 @@ func (s *Server) NewSession(ctx context.Context, req *pb.NewSessionRequest) (*pb
 			return nil, status.Errorf(codes.Internal, "model load failed: %s", loadResp.Error)
 		case pb.LoadState_LOAD_STATE_READY:
 			// The model finished loading between NewSession and GetLoad: retry once.
-			if sessResp, err = client.NewSession(ctx, &pb.NewSessionRequest{}); err != nil {
+			if sessResp, err = client.NewSession(ctx, backendReq); err != nil {
 				return nil, err
 			}
 		default:
@@ -1317,11 +1320,10 @@ func (s *Server) NewSession(ctx context.Context, req *pb.NewSessionRequest) (*pb
 
 	wrappedSessionID := fmt.Sprintf("%s:%s", modelKey, sessResp.SessionId)
 	log.Info("Successfully created routed session", "wrapped_session_id", wrappedSessionID, "serving_fallback", servingFallback)
-	return &pb.NewSessionResponse{
-		SessionId:       wrappedSessionID,
-		PlanHash:        sessResp.GetPlanHash(),
-		ServingFallback: servingFallback,
-	}, nil
+	resp := proto.CloneOf(sessResp)
+	resp.SessionId = wrappedSessionID
+	resp.ServingFallback = servingFallback
+	return resp, nil
 }
 
 // proxyChat forwards a ChatRequest to the executor via ExecuteChat, sampling telemetry

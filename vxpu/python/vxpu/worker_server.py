@@ -2507,6 +2507,54 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                 session.protected_functions.add(handle)
             return handle
 
+    def describe_session_handles(
+        self,
+        session_id: str,
+        weight_handles: Mapping[str, int],
+        kv_handles: Mapping[str, int],
+        function_handles: Mapping[str, int],
+    ) -> tuple[
+        list[worker_pb2.NamedTensorMeta],
+        list[worker_pb2.NamedTensorMeta],
+        list[worker_pb2.FunctionInfo],
+    ]:
+        """Returns sorted protobuf handle descriptors for a serving session's weights, KV cache, and step functions."""
+        with self._locked_session_local(session_id) as session:
+            def _named_metas(handles: Mapping[str, int]) -> list[worker_pb2.NamedTensorMeta]:
+                metas: list[worker_pb2.NamedTensorMeta] = []
+                for name, handle in sorted(handles.items()):
+                    entry = session.get_tensor_entry(handle)
+                    metas.append(
+                        worker_pb2.NamedTensorMeta(
+                            name=name,
+                            tensor=worker_pb2.TensorMeta(
+                                handle=handle,
+                                shape=list(entry.tensor.shape),
+                                dtype=dtype_to_name(entry.tensor.dtype),
+                                stride=list(entry.tensor.stride()),
+                                read_only=entry.read_only,
+                            ),
+                        )
+                    )
+                return metas
+
+            functions: list[worker_pb2.FunctionInfo] = []
+            for name, handle in sorted(function_handles.items()):
+                fn = session.functions.get(int(handle))
+                if fn is None:
+                    raise KeyError(
+                        f"function handle {handle} not found in session {session_id!r}"
+                    )
+                functions.append(
+                    worker_pb2.FunctionInfo(
+                        handle=handle,
+                        name=name,
+                        num_inputs=fn.num_inputs,
+                        num_outputs=fn.num_outputs,
+                    )
+                )
+            return _named_metas(weight_handles), _named_metas(kv_handles), functions
+
     def invoke_serving_step(
         self,
         session_id: str,

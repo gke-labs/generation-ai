@@ -37,7 +37,7 @@ from concurrent import futures
 import grpc
 import torch
 
-from . import mtls, paged_kv, physplan, plan_pb2, segments, speculation, vxpu_pb2, vxpu_pb2_grpc, worker_pb2_grpc, worker_server, xla_runtime
+from . import mtls, paged_kv, physplan, plan_pb2, segments, speculation, vxpu_pb2, vxpu_pb2_grpc, worker_pb2, worker_pb2_grpc, worker_server, xla_runtime
 from .engine import Engine, SamplingParams
 from .paged_kv import KVPoolExhaustedError
 from .plan import ConfigError, Plan, env_text, probe_hardware
@@ -438,7 +438,11 @@ class ExecutorServicer(vxpu_pb2_grpc.ExecutorServicer):
         database (#394): the same probe its plans record."""
         return vxpu_pb2.DescribeResponse(hardware_json=json.dumps(probe_hardware(self.device)))
 
-    def NewSession(self, request, context):
+    def NewSession(
+        self,
+        request: vxpu_pb2.NewSessionRequest,
+        context: grpc.ServicerContext,
+    ) -> vxpu_pb2.NewSessionResponse:
         with self.lock:
             state = self._load_state()
             if state == vxpu_pb2.LOAD_STATE_LOADING:
@@ -453,11 +457,26 @@ class ExecutorServicer(vxpu_pb2_grpc.ExecutorServicer):
                 context.set_code(grpc.StatusCode.FAILED_PRECONDITION)
                 context.set_details("call LoadModel first")
                 return vxpu_pb2.NewSessionResponse()
+            session_id = ""
+            weights: list[worker_pb2.NamedTensorMeta] = []
+            kv_cache: list[worker_pb2.NamedTensorMeta] = []
+            functions: list[worker_pb2.FunctionInfo] = []
             try:
                 self._touch()
+                assert self.engine is not None
                 session_id = self.engine.new_session()
                 plan_hash = self.plan_hash
+                worker_session_id = session_id if self.engine.worker is self.worker else ""
+                if request.include_worker_handles and worker_session_id:
+                    weights, kv_cache, functions = self.engine.describe_session_handles(
+                        session_id
+                    )
             except Exception as e:  # noqa: BLE001
+                if session_id and self.engine is not None:
+                    try:
+                        self.engine.close_session(session_id)
+                    except Exception:  # noqa: BLE001
+                        pass
                 print(f"[vxpu] NewSession error: {e}", file=sys.stderr,
                       flush=True)
                 context.set_code(grpc.StatusCode.INTERNAL)
@@ -465,7 +484,14 @@ class ExecutorServicer(vxpu_pb2_grpc.ExecutorServicer):
                 return vxpu_pb2.NewSessionResponse()
 
         print(f"[vxpu] new session {session_id}", flush=True)
-        return vxpu_pb2.NewSessionResponse(session_id=session_id, plan_hash=plan_hash)
+        return vxpu_pb2.NewSessionResponse(
+            session_id=session_id,
+            plan_hash=plan_hash,
+            worker_session_id=worker_session_id,
+            weights=weights,
+            kv_cache=kv_cache,
+            functions=functions,
+        )
 
     def ExecuteChat(self, request, context):
         with self.lock:

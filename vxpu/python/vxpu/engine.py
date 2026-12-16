@@ -52,7 +52,7 @@ import torch
 
 from typing import Any, NamedTuple
 
-from . import kernels, ops, paged_kv, physplan, plan_pb2, segment_runner, segments, speculation, vxpu_pb2, worker_server, xla_runtime  # noqa: F401  (registers vxpu::* before a graph that calls them is loaded)
+from . import kernels, ops, paged_kv, physplan, plan_pb2, segment_runner, segments, speculation, vxpu_pb2, worker_pb2, worker_server, xla_runtime  # noqa: F401  (registers vxpu::* before a graph that calls them is loaded)
 from .localblobs import external_files_dir
 from .plan import ConfigError, Plan, env_text
 from .plan import record as plan_record
@@ -1747,6 +1747,23 @@ class Engine:
                 "kv_cache": dict(session["kv_handles"]),
                 "functions": dict(session["function_handles"]),
             }
+
+    def describe_session_handles(
+        self, session_id: str
+    ) -> tuple[
+        list[worker_pb2.NamedTensorMeta],
+        list[worker_pb2.NamedTensorMeta],
+        list[worker_pb2.FunctionInfo],
+    ]:
+        """Returns protobuf handle descriptors for session_id's weights, KV cache, and step functions."""
+        with self._lock:
+            session = self._session(session_id)
+            return self.worker.describe_session_handles(
+                session_id,
+                session["weight_handles"],
+                session["kv_handles"],
+                session["function_handles"],
+            )
 
     def _bind(self, state):
         """Make `state` the one the graphs read and write.
