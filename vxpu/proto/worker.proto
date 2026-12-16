@@ -96,6 +96,21 @@ service TensorWorker {
   // artifact with accompanying metadata files without transferring weight bytes
   // through the client RPC or router.
   rpc SaveModelWeights(SaveModelWeightsRequest) returns (SaveModelWeightsResponse);
+
+  // ShardTensor applies an XLA SPMD partition specification to a tensor handle
+  // in an active multi-chip SPMD session.
+  rpc ShardTensor(ShardTensorRequest) returns (ShardTensorResponse);
+}
+
+// MeshSpec configures an XLA SPMD device mesh for a multi-chip TPU session.
+message MeshSpec {
+  // Shape lists the size of each logical mesh axis (for example [4] or [2, 2]).
+  // Every entry must be positive, and the product of Shape must be greater than
+  // 1 and equal the number of visible TPU chips.
+  repeated int64 shape = 1;
+  // Axes lists unique non-empty names corresponding to Shape (for example
+  // ["model"] or ["data", "model"]).
+  repeated string axes = 2;
 }
 
 // TensorMeta describes a tensor stored inside a worker session.
@@ -121,13 +136,21 @@ message CreateSessionRequest {
   // "xla", "xla:0", "tpu", "tpu:0", or "cpu"). When empty, the worker uses its
   // configured default device.
   string device = 1;
-
   // Model is an optional advisory affinity hint naming a model or instance key
   // whose weights this session expects to use. When a ready single-host serving
   // pod already serves that model, matches the requested device, and has
   // headroom, vxpu-router places the session on that pod. Otherwise vxpu-router
   // falls back to standard worker-pool placement.
   string model = 2;
+
+  // Mesh configures the process-global PyTorch/XLA SPMD device mesh for this
+  // session. The session device must resolve to XLA or TPU device 0 (or be
+  // empty on a TPU worker), and a conflicting mesh is rejected while another
+  // SPMD session is active. XLA SPMD mode is one-way per worker process: once a
+  // worker enables SPMD, non-SPMD XLA sessions are rejected with
+  // FAILED_PRECONDITION, and once PJRT initializes in non-SPMD mode, SPMD
+  // sessions are rejected with FAILED_PRECONDITION.
+  MeshSpec mesh = 3;
 }
 
 // CreateSessionResponse returns the created session identity and device.
@@ -136,6 +159,9 @@ message CreateSessionResponse {
   string session_id = 1;
   // Device is the resolved PyTorch device string assigned to the session.
   string device = 2;
+  // Mesh echoes the active XLA SPMD device mesh when the session runs in
+  // multi-chip SPMD mode.
+  MeshSpec mesh = 3;
 }
 
 // CloseSessionRequest identifies the session to close.
@@ -162,6 +188,12 @@ message PutTensorRequest {
   string dtype = 3;
   // Data holds contiguous little-endian raw bytes matching shape and dtype.
   bytes data = 4;
+  // PartitionSpec optionally applies an XLA SPMD partition specification to the
+  // uploaded tensor in a multi-chip SPMD session. Leave it empty to skip
+  // sharding. When non-empty, its length must equal the tensor's rank, and each
+  // entry must name a mesh axis from MeshSpec or be empty to replicate that
+  // dimension.
+  repeated string partition_spec = 5;
 }
 
 // PutTensorResponse returns metadata for the uploaded tensor.
@@ -720,4 +752,32 @@ message SaveModelWeightsResponse {
   // WeightsBytes is the byte length of the uploaded safetensors blob returned
   // by TensorWorker and echoed by vxpu-router.
   uint64 weights_bytes = 7;
+}
+
+// ShardTensorRequest applies an XLA SPMD partition specification to an existing
+// tensor handle in an active multi-chip SPMD session. Both writable and
+// read-only handles (such as tensors loaded by LoadModelWeights) may be
+// sharded, except engine-managed protected handles which are rejected with
+// FAILED_PRECONDITION. When a handle is the sole unaliased reference to a
+// shared read-only weight, the worker detaches it into a private read-only
+// handle before sharding. A handle backed by or aliasing a shared weight or
+// another live handle is rejected with FAILED_PRECONDITION so sharding cannot
+// mutate other handles in place. Re-sharding an already-sharded handle clears
+// its prior sharding annotation before applying the new specification.
+message ShardTensorRequest {
+  // SessionId identifies the owning SPMD session.
+  string session_id = 1;
+  // Handle identifies the tensor to shard.
+  uint64 handle = 2;
+  // PartitionSpec maps each tensor dimension to a mesh axis name from the
+  // session's MeshSpec, or empty string to replicate along that dimension. Its
+  // length must equal the tensor's rank.
+  repeated string partition_spec = 3;
+}
+
+// ShardTensorResponse returns metadata for the sharded tensor handle.
+message ShardTensorResponse {
+  // Tensor describes the sharded tensor handle, shape, dtype, stride, and
+  // read-only status.
+  TensorMeta tensor = 1;
 }
