@@ -173,9 +173,15 @@ func TinyLlamaArtifactDir(t *testing.T) string {
 	if err != nil {
 		t.Skipf("cannot create staging temp dir: %v", err)
 	}
-	defer func() {
+	removeStaging := func() {
 		if err := os.RemoveAll(stagingDir); err != nil && !errors.Is(err, os.ErrNotExist) {
 			t.Logf("remove staging dir %s: %v", stagingDir, err)
+		}
+	}
+	keepStaging := false
+	defer func() {
+		if !keepStaging {
+			removeStaging()
 		}
 	}()
 
@@ -191,16 +197,21 @@ func TinyLlamaArtifactDir(t *testing.T) string {
 		t.Skipf("decode.pt2 not found in generated artifact dir %s: %v", stagingDir, err)
 	}
 
+	returnStaging := func() string {
+		keepStaging = true
+		t.Cleanup(removeStaging)
+		return stagingDir
+	}
 	finalDir, err := os.MkdirTemp(os.TempDir(), "tiny-llama-artifact-*")
 	if err != nil {
-		return stagingDir
+		return returnStaging()
 	}
 	if err := os.Remove(finalDir); err != nil {
 		t.Logf("remove placeholder dir %s: %v", finalDir, err)
-		return stagingDir
+		return returnStaging()
 	}
 	if err := os.Rename(stagingDir, finalDir); err != nil {
-		return stagingDir
+		return returnStaging()
 	}
 	return finalDir
 }
