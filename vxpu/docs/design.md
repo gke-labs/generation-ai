@@ -1011,21 +1011,23 @@ consumer finishes without adding intermediates to the session tensor table, and
 stores only the declared output tensors on success. Errors during definition or
 execution fail without mutating the session's tensor or function tables.
 
-`TensorWorker` also loads compiled AOTInductor `.pt2` graph packages into the
-same session function table through `LoadCompiledFunction`. `vxpu-agent` passes
-its staged package directory to the `worker` process. When a client calls
+`TensorWorker` also loads compiled `.pt2` graph packages into the same session
+function table through `LoadCompiledFunction`. `vxpu-agent` passes its staged
+package directory to the `worker` process. When a client calls
 `LoadCompiledFunction` through `vxpu-router`, the router stages the package on
 the worker host through `vxpu-agent` `StagePackages` and forwards the load
-request to the session's worker. The worker verifies that the package targets
-the session's device before loading its native shared object. Compiled functions
-share the session function handle namespace, `CallFunction`, `FreeFunctions`,
-and `CloseSession` lifecycle with op-graph functions. They accept read-only
-`LoadModelWeights` handles zero-copy in non-mutated positions and compose
-directly with eager `RunOp` tensors. Packages compiled by vXPU record their
-mutated input indices in package metadata so `CallFunction` rejects read-only
-handles in mutated positions. If a package lacks mutation metadata,
-`CallFunction` rejects read-only handles in any input position so no compiled
-call can overwrite read-only weights.
+request to the session's worker. CPU and CUDA sessions load AOTInductor native
+packages for their target device and reject exported programs. XLA and Cloud
+TPU sessions reject AOTInductor native packages and instead load staged
+exported programs, lower vXPU custom ops for TPU, preserve active SPMD
+sharding, and compile them with OpenXLA. Compiled functions share the session
+function handle namespace, `CallFunction`, `FreeFunctions`, and `CloseSession`
+lifecycle with op-graph functions. They accept read-only `LoadModelWeights`
+handles zero-copy in non-mutated positions and compose directly with eager
+`RunOp` tensors. `CallFunction` derives mutated input positions from package
+metadata on AOTInductor packages and from the exported graph signature on XLA
+programs, rejecting read-only handles in mutated positions and failing closed
+when an AOTInductor package lacks mutation metadata.
 
 `TensorWorker` records per-function call counts and execution latencies inside
 each session and exposes them alongside live tensor handle and per-tier memory

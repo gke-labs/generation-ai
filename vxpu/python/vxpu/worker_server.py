@@ -18,9 +18,10 @@
 
 The worker process runs under vxpu-agent supervision and serves the TensorWorker
 gRPC API over the agent-assigned endpoint. Each session owns tables of tensors,
-straight-line op-graph functions, and compiled AOTInductor .pt2 functions on its
-target device (CUDA, XLA/TPU, or CPU) and executes torch.ops.aten and
-torch.ops.vxpu operators under torch.no_grad().
+straight-line op-graph functions, and compiled .pt2 functions (AOTInductor
+packages on CPU and CUDA, OpenXLA-compiled exported programs on XLA/TPU) on its
+target device and executes torch.ops.aten and torch.ops.vxpu operators under
+torch.no_grad().
 """
 
 from __future__ import annotations
@@ -36,18 +37,20 @@ import gc
 import importlib
 import json
 import math
+import operator
 import os
 import re
 import struct
 import threading
 import time
-from typing import Protocol, TypeGuard, TypeVar
+from typing import Literal, Protocol, TypeGuard, TypeVar
 import uuid
 import zipfile
 
 import grpc
 from grpc_health.v1 import health, health_pb2, health_pb2_grpc
 import torch
+from torch.export.graph_signature import InputKind, OutputKind, TensorArgument
 from torch.utils import _pytree as pytree
 
 from . import aoti, mtls, plan, worker_memory, worker_pb2, worker_pb2_grpc, worker_stats, xla_runtime
@@ -931,6 +934,74 @@ def _execute_all_inputs_with_prefetch(
         inputs.clear()
 
 
+def _check_package_read_only_inputs(
+    name: str,
+    num_inputs: int,
+    mutated_inputs: frozenset[int] | None,
+    inputs: Sequence[worker_memory.ResidentTensor],
+) -> None:
+    """Validates input count and rejects read-only handles in mutated positions."""
+    if len(inputs) != num_inputs:
+        raise ValueError(f"function {name!r} expects {num_inputs} inputs, got {len(inputs)}")
+    if mutated_inputs is None:
+        for idx, entry in enumerate(inputs):
+            if entry.read_only:
+                raise _ReadOnlyTensorError(
+                    f"cannot pass read-only tensor as input[{idx}] to compiled function "
+                    f"{name!r}: package lacks {aoti.MUTATED_INPUTS_METADATA_KEY} metadata"
+                )
+        return
+    for idx in sorted(mutated_inputs):
+        if inputs[idx].read_only:
+            raise _ReadOnlyTensorError(
+                f"cannot mutate read-only tensor at input[{idx}] of compiled function {name!r}"
+            )
+
+
+def _unflatten_call_args(
+    name: str,
+    in_spec: pytree.TreeSpec,
+    tensors: Sequence[torch.Tensor],
+) -> tuple[tuple[object, ...], dict[str, object]]:
+    """Unflattens flat tensor inputs into (args, kwargs) matching an ExportedProgram call_spec."""
+    unflat = pytree.tree_unflatten(list(tensors), in_spec)
+    if not (_is_object_tuple(unflat) and len(unflat) == 2):
+        raise RuntimeError(f"compiled function {name!r} has invalid input call_spec")
+    args_obj, kwargs_obj = unflat
+    if not _is_object_tuple(args_obj) or not _is_str_object_dict(kwargs_obj):
+        raise RuntimeError(f"compiled function {name!r} has invalid input call_spec")
+    return args_obj, kwargs_obj
+
+
+def _wrap_package_outputs(
+    name: str,
+    num_outputs: int,
+    raw_outputs: Sequence[object],
+    inputs: Sequence[worker_memory.ResidentTensor],
+    output_input_aliases: tuple[frozenset[int], ...] = (),
+) -> list[worker_memory.ResidentTensor]:
+    """Validates compiled package tensor outputs and propagates read-only aliasing."""
+    if len(raw_outputs) != num_outputs:
+        raise RuntimeError(
+            f"compiled function {name!r} returned {len(raw_outputs)} outputs, expected {num_outputs}"
+        )
+    ro_tensors = [entry.tensor for entry in inputs if entry.read_only]
+    outputs: list[worker_memory.ResidentTensor] = []
+    for out_idx, value in enumerate(raw_outputs):
+        if not isinstance(value, torch.Tensor):
+            raise TypeError(f"output[{out_idx}] produced {type(value).__name__}, expected torch.Tensor")
+        may_alias_ro = out_idx < len(output_input_aliases) and any(
+            inputs[in_idx].read_only for in_idx in output_input_aliases[out_idx]
+        )
+        outputs.append(
+            worker_memory.ResidentTensor(
+                tensor=value,
+                read_only=may_alias_ro or _aliases_read_only(value, ro_tensors, op_may_alias=False),
+            )
+        )
+    return outputs
+
+
 @dataclass
 class _AOTIPackageFunction:
     name: str
@@ -966,24 +1037,7 @@ class _AOTIPackageFunction:
         """Checks loader liveness, arity, and read-only constraints before prepare_mutation runs."""
         if self._loader is None:
             raise RuntimeError(f"compiled function {self.name!r} has been closed")
-        if len(inputs) != self.num_inputs:
-            raise ValueError(
-                f"function {self.name!r} expects {self.num_inputs} inputs, got {len(inputs)}"
-            )
-        if self.mutated_inputs is None:
-            for idx, entry in enumerate(inputs):
-                if entry.read_only:
-                    raise _ReadOnlyTensorError(
-                        f"cannot pass read-only tensor as input[{idx}] to compiled function "
-                        f"{self.name!r}: package lacks {aoti.MUTATED_INPUTS_METADATA_KEY} metadata"
-                    )
-        else:
-            for idx in sorted(self.mutated_inputs):
-                if inputs[idx].read_only:
-                    raise _ReadOnlyTensorError(
-                        f"cannot mutate read-only tensor at input[{idx}] of compiled function "
-                        f"{self.name!r}"
-                    )
+        _check_package_read_only_inputs(self.name, self.num_inputs, self.mutated_inputs, inputs)
 
     def execute(
         self,
@@ -993,27 +1047,9 @@ class _AOTIPackageFunction:
         if loader is None:
             raise RuntimeError(f"compiled function {self.name!r} has been closed")
         self.validate_inputs(inputs)
-        ro_tensors = [entry.tensor for entry in inputs if entry.read_only]
         with torch.no_grad():
             raw_outputs = loader.run([entry.tensor for entry in inputs])
-        if len(raw_outputs) != self.num_outputs:
-            raise RuntimeError(
-                f"compiled function {self.name!r} returned {len(raw_outputs)} outputs, "
-                f"expected {self.num_outputs}"
-            )
-        outputs: list[worker_memory.ResidentTensor] = []
-        for out_idx, value in enumerate(raw_outputs):
-            if not isinstance(value, torch.Tensor):
-                raise TypeError(
-                    f"output[{out_idx}] produced {type(value).__name__}, expected torch.Tensor"
-                )
-            outputs.append(
-                worker_memory.ResidentTensor(
-                    tensor=value,
-                    read_only=_aliases_read_only(value, ro_tensors, op_may_alias=False),
-                )
-            )
-        return outputs
+        return _wrap_package_outputs(self.name, self.num_outputs, raw_outputs, inputs)
 
     def execute_with_prefetch(
         self,
@@ -1029,7 +1065,75 @@ class _AOTIPackageFunction:
         self._loader = None
 
 
-CompiledPackageFunction = _AOTIPackageFunction
+@dataclass
+class _XLAPackageFunction:
+    name: str
+    num_inputs: int
+    num_outputs: int
+    mutated_inputs: frozenset[int]
+    in_spec: pytree.TreeSpec
+    output_input_aliases: tuple[frozenset[int], ...]
+    _compiled: Callable[..., object] | None
+    deterministic: bool = False
+
+    @property
+    def mutates_input_slots(self) -> tuple[int, ...]:
+        return tuple(sorted(self.mutated_inputs))
+
+    @property
+    def aliased_output_indices(self) -> frozenset[int]:
+        return frozenset(idx for idx, srcs in enumerate(self.output_input_aliases) if srcs)
+
+    def validate_inputs(self, inputs: Sequence[worker_memory.ResidentTensor]) -> None:
+        """Checks compiled liveness, arity, and read-only constraints before prepare_mutation runs."""
+        if self._compiled is None:
+            raise RuntimeError(f"compiled function {self.name!r} has been closed")
+        _check_package_read_only_inputs(self.name, self.num_inputs, self.mutated_inputs, inputs)
+
+    def call_unpacked(self, *args: object) -> object:
+        """Invokes the compiled XLA program on tensor inputs and returns its output structure."""
+        compiled = self._compiled
+        if compiled is None:
+            raise RuntimeError(f"compiled function {self.name!r} has been closed")
+        flat_args, _ = pytree.tree_flatten(args)
+        tensor_inputs = [arg for arg in flat_args if isinstance(arg, torch.Tensor)]
+        args_obj, kwargs_obj = _unflatten_call_args(self.name, self.in_spec, tensor_inputs)
+        with torch.no_grad():
+            return compiled(*args_obj, **kwargs_obj)
+
+    def execute(
+        self,
+        inputs: Sequence[worker_memory.ResidentTensor],
+    ) -> list[worker_memory.ResidentTensor]:
+        compiled = self._compiled
+        if compiled is None:
+            raise RuntimeError(f"compiled function {self.name!r} has been closed")
+        self.validate_inputs(inputs)
+        args_obj, kwargs_obj = _unflatten_call_args(
+            self.name, self.in_spec, [entry.tensor for entry in inputs]
+        )
+        with torch.no_grad():
+            raw_out = compiled(*args_obj, **kwargs_obj)
+        flat_outputs, _ = pytree.tree_flatten(raw_out)
+        return _wrap_package_outputs(
+            self.name, self.num_outputs, flat_outputs, inputs, self.output_input_aliases
+        )
+
+    def execute_with_prefetch(
+        self,
+        input_handles: Sequence[int],
+        prefetcher: worker_memory.CallPrefetcher,
+        lookahead: int,
+        input_skeys: set[worker_memory.StorageKey] | None,
+    ) -> list[worker_memory.ResidentTensor]:
+        del lookahead
+        return _execute_all_inputs_with_prefetch(self, input_handles, prefetcher, input_skeys)
+
+    def close(self) -> None:
+        self._compiled = None
+
+
+CompiledPackageFunction = _AOTIPackageFunction | _XLAPackageFunction
 
 
 @dataclass
@@ -1808,26 +1912,244 @@ def execute_function(
     return _run_function_ops(fn, slots)
 
 
+def _classify_pt2_archive(pt2_path: str) -> Literal["aoti", "exported", "unknown"]:
+    """Inspects zip entry names to classify a .pt2 archive without loading native code."""
+    exported_files = ("models/model.json", "serialized_exported_program.json")
+    has_exported = False
+    with zipfile.ZipFile(pt2_path, "r") as zf:
+        for entry in zf.namelist():
+            norm = entry.replace("\\", "/")
+            rel = norm.split("/", 1)[1] if "/" in norm else norm
+            if rel.startswith("data/aotinductor/") or norm.startswith("data/aotinductor/"):
+                return "aoti"
+            if rel in exported_files or norm in exported_files:
+                has_exported = True
+    return "exported" if has_exported else "unknown"
+
+
+def _node_origins(val: object, origins: Mapping[str, frozenset[int]]) -> frozenset[int]:
+    return frozenset(
+        i
+        for leaf in pytree.tree_leaves(val)
+        if isinstance(leaf, torch.fx.Node)
+        for i in origins.get(leaf.name, frozenset())
+    )
+
+
+def _schema_output_origins(
+    schema: _FunctionSchema,
+    args: Sequence[object],
+    kwargs: Mapping[str, object],
+    origins: Mapping[str, frozenset[int]],
+) -> tuple[frozenset[int], ...]:
+    """Matches per-argument alias sets to each schema return's input origins."""
+    aliased_args: list[tuple[set[str], frozenset[int]]] = []
+    pos_params = [a for a in schema.arguments if not a.kwarg_only]
+    for idx, val in enumerate(args):
+        if idx < len(pos_params):
+            ai = pos_params[idx].alias_info
+            if ai is not None:
+                arg_orig = _node_origins(val, origins)
+                if arg_orig:
+                    arg_sets: set[str] = set()
+                    _add_alias_sets(ai, arg_sets)
+                    aliased_args.append((arg_sets, arg_orig))
+    by_name = {a.name: a for a in schema.arguments}
+    for key, val in kwargs.items():
+        param = by_name.get(key)
+        ai = param.alias_info if param is not None else None
+        if ai is not None:
+            arg_orig = _node_origins(val, origins)
+            if arg_orig:
+                arg_sets = set()
+                _add_alias_sets(ai, arg_sets)
+                aliased_args.append((arg_sets, arg_orig))
+    return tuple(
+        frozenset(
+            i
+            for arg_sets, arg_orig in aliased_args
+            if _return_aliases_sets(ret, arg_sets)
+            for i in arg_orig
+        )
+        for ret in schema.returns
+    )
+
+
+def _output_input_aliases(ep: torch.export.ExportedProgram) -> tuple[frozenset[int], ...]:
+    """Returns, for each tensor user output of ep, the flat user input indices it may alias."""
+    sig = ep.graph_signature
+    user_in_index: dict[str, int] = {}
+    for spec in sig.input_specs:
+        if spec.kind == InputKind.USER_INPUT and isinstance(spec.arg, TensorArgument):
+            user_in_index[spec.arg.name] = len(user_in_index)
+
+    origins: dict[str, frozenset[int]] = {}
+    tuple_origins: dict[str, tuple[frozenset[int], ...]] = {}
+    for node in ep.graph.nodes:
+        if node.op == "placeholder":
+            idx = user_in_index.get(node.name)
+            origins[node.name] = frozenset((idx,)) if idx is not None else frozenset()
+            continue
+        if node.op == "output":
+            continue
+        if node.op == "call_function":
+            target = node.target
+            if target is operator.getitem and node.args and isinstance(node.args[0], torch.fx.Node):
+                src = node.args[0].name
+                per_out = tuple_origins.get(src)
+                item_idx = node.args[1] if len(node.args) > 1 else None
+                if (
+                    per_out is not None
+                    and isinstance(item_idx, int)
+                    and not isinstance(item_idx, bool)
+                    and -len(per_out) <= item_idx < len(per_out)
+                ):
+                    origins[node.name] = per_out[item_idx]
+                else:
+                    origins[node.name] = origins.get(src, frozenset())
+                continue
+            if (
+                _is_op_overload(target)
+                and torch.Tag.maybe_aliasing_or_mutating not in target.tags
+                and not str(target).startswith("aten.set_")
+            ):
+                per_ret = _schema_output_origins(
+                    _get_op_schema(target), node.args, node.kwargs, origins
+                )
+                if len(per_ret) == 1:
+                    origins[node.name] = per_ret[0]
+                elif len(per_ret) > 1:
+                    tuple_origins[node.name] = per_ret
+                    origins[node.name] = frozenset().union(*per_ret)
+                else:
+                    origins[node.name] = frozenset()
+                continue
+        origins[node.name] = _node_origins((node.args, node.kwargs), origins)
+
+    return tuple(
+        origins.get(spec.arg.name, frozenset())
+        for spec in sig.output_specs
+        if spec.kind == OutputKind.USER_OUTPUT and isinstance(spec.arg, TensorArgument)
+    )
+
+
+def _validate_xla_exported_program(
+    ep: torch.export.ExportedProgram,
+    package_key: str,
+    extra_files: Mapping[str, object],
+) -> tuple[pytree.TreeSpec, int, int, frozenset[int], tuple[frozenset[int], ...]]:
+    """Validates an ExportedProgram signature and extracts mutation and aliasing metadata."""
+    in_spec, out_spec = ep.call_spec.in_spec, ep.call_spec.out_spec
+    if in_spec is None or out_spec is None:
+        raise ValueError(f"compiled package {package_key!r} has invalid call_spec")
+    sig = ep.graph_signature
+    user_in = [s for s in sig.input_specs if s.kind == InputKind.USER_INPUT]
+    if len(user_in) != in_spec.num_leaves or any(not isinstance(s.arg, TensorArgument) for s in user_in):
+        raise ValueError(f"compiled package {package_key!r} has non-tensor user inputs")
+    user_out = [s for s in sig.output_specs if s.kind == OutputKind.USER_OUTPUT]
+    if len(user_out) != out_spec.num_leaves or any(not isinstance(s.arg, TensorArgument) for s in user_out):
+        raise ValueError(f"compiled package {package_key!r} has non-tensor user outputs")
+    for table in (ep.state_dict, ep.constants):
+        for fqn, val in table.items():
+            if isinstance(val, torch.Tensor) and val.is_meta:
+                raise ValueError(f"compiled package {package_key!r} contains unmaterialized meta tensor {fqn!r}")
+
+    num_inputs = in_spec.num_leaves
+    mutated = frozenset(aoti.mutated_user_input_indices(ep))
+    raw_meta = extra_files.get(aoti.MUTATED_INPUTS_METADATA_KEY)
+    if raw_meta is not None:
+        if isinstance(raw_meta, bytes):
+            meta_str = raw_meta.decode("utf-8")
+        elif isinstance(raw_meta, str):
+            meta_str = raw_meta
+        else:
+            raise ValueError(f"invalid {aoti.MUTATED_INPUTS_METADATA_KEY} metadata type {type(raw_meta).__name__}")
+        parsed = aoti.parse_mutated_inputs({aoti.MUTATED_INPUTS_METADATA_KEY: meta_str}, num_inputs)
+        mutated = mutated | (parsed or frozenset())
+    return in_spec, num_inputs, out_spec.num_leaves, mutated, _output_input_aliases(ep)
+
+
+def _compile_xla_exported_program(
+    ep: torch.export.ExportedProgram,
+    device: torch.device,
+) -> Callable[..., object]:
+    """Moves an ExportedProgram to XLA, lowers vxpu ops if present, and compiles with OpenXLA."""
+    from . import lower, rehydrate
+
+    ep = rehydrate.move_exported_program(ep, device)
+    embedded = [
+        val
+        for table in (ep.state_dict, ep.constants)
+        for val in table.values()
+        if isinstance(val, torch.Tensor)
+    ]
+    if embedded:
+        xla_runtime.replicate_if_spmd(embedded)
+    gm = ep.module()
+    if any(n.op == "call_function" and str(n.target).startswith("vxpu.") for n in gm.graph.nodes):
+        tpu_plan = plan.Plan(str(device), triton_available=False, apply_process_knobs=False)
+        lower.lower(gm, tpu_plan, reset_sites=False, write_record=False)
+    rehydrate.strip_asserts(gm)
+    return xla_runtime.compile_module(gm)
+
+
+def _load_xla_compiled_function(
+    pt2_path: str,
+    package_key: str,
+    name: str,
+    device: torch.device,
+) -> _XLAPackageFunction:
+    """Loads an exported .pt2 program and compiles it for an XLA session."""
+    _ensure_vxpu_ops_loaded()
+    extra_files: dict[str, object] = {aoti.MUTATED_INPUTS_METADATA_KEY: None}
+    ep = torch.export.load(pt2_path, extra_files=extra_files)
+    in_spec, num_inputs, num_outputs, mutated, output_aliases = _validate_xla_exported_program(
+        ep, package_key, extra_files
+    )
+    return _XLAPackageFunction(
+        name=name or package_key,
+        num_inputs=num_inputs,
+        num_outputs=num_outputs,
+        mutated_inputs=mutated,
+        in_spec=in_spec,
+        output_input_aliases=output_aliases,
+        _compiled=_compile_xla_exported_program(ep, device),
+    )
+
+
 def load_compiled_function(
     package_dir: str,
     package_key: str,
     name: str,
     device: torch.device,
-) -> _AOTIPackageFunction:
-    """Loads a compiled AOTInductor .pt2 package from package_dir for device."""
+) -> CompiledPackageFunction:
+    """Loads a compiled .pt2 package from package_dir for a CPU, CUDA, or XLA session."""
     if not PACKAGE_KEY_RE.fullmatch(package_key):
         raise ValueError(f"invalid package_key {package_key!r}")
-    if device.type not in ("cpu", "cuda"):
-        raise _PackageDeviceError(
-            f"compiled AOTInductor packages are not supported on device {device}"
-        )
+    if device.type not in ("cpu", "cuda", "xla"):
+        raise _PackageDeviceError(f"compiled packages are not supported on device {device}")
     pt2_path = os.path.join(os.path.abspath(package_dir), f"{package_key}.pt2")
     if not os.path.isfile(pt2_path):
         raise FileNotFoundError(f"compiled package {package_key!r} not found")
     try:
-        extracted_dir, _ = aoti.extract(pt2_path)
+        kind = _classify_pt2_archive(pt2_path)
     except zipfile.BadZipFile as e:
         raise ValueError(f"invalid compiled package {package_key!r}: {e}") from e
+    if device.type == "xla":
+        if kind == "aoti":
+            raise _PackageDeviceError(
+                f"compiled package {package_key!r} is an AOTInductor native package and cannot run on device {device}"
+            )
+        if kind != "exported":
+            raise ValueError(f"invalid compiled package {package_key!r}: archive does not contain an exported program")
+        return _load_xla_compiled_function(pt2_path, package_key, name, device)
+    if kind == "exported":
+        raise _PackageDeviceError(
+            f"compiled package {package_key!r} is an exported program, not an AOTInductor package for device {device}"
+        )
+    if kind != "aoti":
+        raise ValueError(f"invalid compiled package {package_key!r}: archive does not contain an AOTInductor package")
+    extracted_dir, _ = aoti.extract(pt2_path)
     metadata = aoti.load_package_metadata(extracted_dir)
     device_key = metadata.get("AOTI_DEVICE_KEY", "")
     if device_key and device_key != device.type:
@@ -2325,7 +2647,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         request: worker_pb2.LoadCompiledFunctionRequest,
         context: grpc.ServicerContext,
     ) -> worker_pb2.LoadCompiledFunctionResponse:
-        """Loads a compiled AOTInductor .pt2 graph package as a callable session function."""
+        """Loads a compiled .pt2 graph package as a callable session function."""
         with self._use_session(request.session_id, context) as session:
             if not self._package_dir:
                 context.abort(

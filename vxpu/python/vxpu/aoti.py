@@ -475,6 +475,11 @@ def _mutated_user_input_indices(ep: torch.export.ExportedProgram) -> tuple[int, 
     return tuple(i for i, name in enumerate(tensor_inputs) if name in mutated_names)
 
 
+def mutated_user_input_indices(ep: torch.export.ExportedProgram) -> tuple[int, ...]:
+    """Returns sorted flat tensor input indices mutated in place by ep."""
+    return _mutated_user_input_indices(ep)
+
+
 def compile_package(
     ep: torch.export.ExportedProgram,
     pt2_path: str,
