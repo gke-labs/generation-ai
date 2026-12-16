@@ -336,6 +336,18 @@ class NamedTensorMeta(_message.Message):
     tensor: TensorMeta
     def __init__(self, name: _Optional[str] = ..., tensor: _Optional[_Union[TensorMeta, _Mapping]] = ...) -> None: ...
 
+class FunctionInfo(_message.Message):
+    __slots__ = ("handle", "name", "num_inputs", "num_outputs")
+    HANDLE_FIELD_NUMBER: _ClassVar[int]
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    NUM_INPUTS_FIELD_NUMBER: _ClassVar[int]
+    NUM_OUTPUTS_FIELD_NUMBER: _ClassVar[int]
+    handle: int
+    name: str
+    num_inputs: int
+    num_outputs: int
+    def __init__(self, handle: _Optional[int] = ..., name: _Optional[str] = ..., num_inputs: _Optional[int] = ..., num_outputs: _Optional[int] = ...) -> None: ...
+
 class LoadModelWeightsRequest(_message.Message):
     __slots__ = ("session_id", "artifact", "tensor_names", "blobs")
     SESSION_ID_FIELD_NUMBER: _ClassVar[int]

@@ -1081,10 +1081,16 @@ serializes managed-session RPCs under `Engine._lock` before acquiring
 `session.lock`, keeping one lock order while step functions run outside
 `session.lock`, and protects managed sessions and engine-owned handles from idle
 reaping, spilling, and external release. `ExecutorServicer` also counts
-`TensorWorker` RPC activity toward its model keep-alive timer. Workflows can run
-eager `RunOp`, `GetTensor`, and `CallFunction` calls directly on live serving
-session handles without reloading weights. Legacy multi-node and mailbox
-exchange transports remain separate until ported.
+`TensorWorker` RPC activity toward its model keep-alive timer.
+`Executor.NewSession` returns `worker_session_id` whenever the executor runs on
+`TensorWorker`. When a caller sets `NewSessionRequest.include_worker_handles`,
+the response also lists sorted handles for weights, per-session KV caches, and
+callable step functions. Gating those handle lists keeps ordinary chat sessions
+small on models with thousands of weights. `vxpu-router` forwards the request
+flag and the returned worker metadata transparently. Workflows can run eager
+`RunOp`, `GetTensor`, and `CallFunction` calls directly on live serving session
+handles without reloading weights. Legacy multi-node and mailbox exchange
+transports remain separate until ported.
 
 **Worker status reporting (#1211).** `TensorWorker` exposes a read-only
 `GetWorkerStatus` RPC returning its resolved default device, active session

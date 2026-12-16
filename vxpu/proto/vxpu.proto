@@ -373,6 +373,11 @@ message NewSessionRequest {
   // NewSession returns a retryable FailedPrecondition error until the optimal
   // compiled plan is active.
   optional bool allow_fallback = 3;
+  // IncludeWorkerHandles requests that NewSessionResponse include the session's
+  // live TensorWorker weight, per-session KV-cache, and callable step-function
+  // handle descriptors. Leave false for ordinary chat and generate sessions so
+  // models with thousands of weights keep NewSession responses small.
+  bool include_worker_handles = 4;
 }
 
 message NewSessionResponse {
@@ -383,6 +388,25 @@ message NewSessionResponse {
   // ServingFallback reports whether the session opened on an uncompiled eager
   // fallback plan while compiled AOTInductor packages build in the background.
   bool serving_fallback = 3;
+  // WorkerSessionId identifies the serving session on the executor's shared
+  // TensorWorker service. Callers pass this ID to TensorWorker RPCs such as
+  // RunOp, GetTensor, and CallFunction on the same executor. The executor
+  // leaves this field empty when it does not run on TensorWorker.
+  string worker_session_id = 4;
+  // Weights lists the pinned read-only model weight handles registered in the
+  // session, ordered by tensor name. The executor populates this field only
+  // when NewSessionRequest.include_worker_handles is true.
+  repeated NamedTensorMeta weights = 5;
+  // KvCache lists the pinned read-only per-session KV-cache tensor handles
+  // registered in the session, ordered by state buffer name. The executor omits
+  // shared physical paged KV pool tensors so one session cannot inspect or
+  // mutate another session's pages. The executor populates this field only when
+  // NewSessionRequest.include_worker_handles is true.
+  repeated NamedTensorMeta kv_cache = 6;
+  // Functions lists the callable serving step functions, such as "prefill",
+  // "decode", and "verify", ordered by function name. The executor populates
+  // this field only when NewSessionRequest.include_worker_handles is true.
+  repeated FunctionInfo functions = 7;
 }
 
 // What execution telemetry an executor records for a call.

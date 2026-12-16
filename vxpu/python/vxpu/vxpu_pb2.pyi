@@ -13,6 +13,7 @@
 # limitations under the License.
 
 from . import plan_pb2 as _plan_pb2
+from . import worker_pb2 as _worker_pb2
 from google.protobuf.internal import containers as _containers
 from google.protobuf.internal import enum_type_wrapper as _enum_type_wrapper
 from google.protobuf import descriptor as _descriptor
@@ -351,24 +352,34 @@ class ListJobsResponse(_message.Message):
     def __init__(self, jobs: _Optional[_Iterable[_Union[Job, _Mapping]]] = ...) -> None: ...
 
 class NewSessionRequest(_message.Message):
-    __slots__ = ("model", "revision", "allow_fallback")
+    __slots__ = ("model", "revision", "allow_fallback", "include_worker_handles")
     MODEL_FIELD_NUMBER: _ClassVar[int]
     REVISION_FIELD_NUMBER: _ClassVar[int]
     ALLOW_FALLBACK_FIELD_NUMBER: _ClassVar[int]
+    INCLUDE_WORKER_HANDLES_FIELD_NUMBER: _ClassVar[int]
     model: str
     revision: str
     allow_fallback: bool
-    def __init__(self, model: _Optional[str] = ..., revision: _Optional[str] = ..., allow_fallback: _Optional[bool] = ...) -> None: ...
+    include_worker_handles: bool
+    def __init__(self, model: _Optional[str] = ..., revision: _Optional[str] = ..., allow_fallback: _Optional[bool] = ..., include_worker_handles: _Optional[bool] = ...) -> None: ...
 
 class NewSessionResponse(_message.Message):
-    __slots__ = ("session_id", "plan_hash", "serving_fallback")
+    __slots__ = ("session_id", "plan_hash", "serving_fallback", "worker_session_id", "weights", "kv_cache", "functions")
     SESSION_ID_FIELD_NUMBER: _ClassVar[int]
     PLAN_HASH_FIELD_NUMBER: _ClassVar[int]
     SERVING_FALLBACK_FIELD_NUMBER: _ClassVar[int]
+    WORKER_SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    WEIGHTS_FIELD_NUMBER: _ClassVar[int]
+    KV_CACHE_FIELD_NUMBER: _ClassVar[int]
+    FUNCTIONS_FIELD_NUMBER: _ClassVar[int]
     session_id: str
     plan_hash: str
     serving_fallback: bool
-    def __init__(self, session_id: _Optional[str] = ..., plan_hash: _Optional[str] = ..., serving_fallback: _Optional[bool] = ...) -> None: ...
+    worker_session_id: str
+    weights: _containers.RepeatedCompositeFieldContainer[_worker_pb2.NamedTensorMeta]
+    kv_cache: _containers.RepeatedCompositeFieldContainer[_worker_pb2.NamedTensorMeta]
+    functions: _containers.RepeatedCompositeFieldContainer[_worker_pb2.FunctionInfo]
+    def __init__(self, session_id: _Optional[str] = ..., plan_hash: _Optional[str] = ..., serving_fallback: _Optional[bool] = ..., worker_session_id: _Optional[str] = ..., weights: _Optional[_Iterable[_Union[_worker_pb2.NamedTensorMeta, _Mapping]]] = ..., kv_cache: _Optional[_Iterable[_Union[_worker_pb2.NamedTensorMeta, _Mapping]]] = ..., functions: _Optional[_Iterable[_Union[_worker_pb2.FunctionInfo, _Mapping]]] = ...) -> None: ...
 
 class ChatRequest(_message.Message):
     __slots__ = ("session_id", "text", "max_new_tokens", "raw_prompt")
@@ -762,8 +773,26 @@ class CompileBodiesResponse(_message.Message):
     outcomes: _containers.RepeatedCompositeFieldContainer[_plan_pb2.BodyCompileOutcome]
     def __init__(self, outcomes: _Optional[_Iterable[_Union[_plan_pb2.BodyCompileOutcome, _Mapping]]] = ...) -> None: ...
 
+class ModelHardwareSummary(_message.Message):
+    __slots__ = ("machine", "machine_kind", "accelerator", "device", "executor_count", "best_measured_tok_per_sec", "best_measured_ms_per_token")
+    MACHINE_FIELD_NUMBER: _ClassVar[int]
+    MACHINE_KIND_FIELD_NUMBER: _ClassVar[int]
+    ACCELERATOR_FIELD_NUMBER: _ClassVar[int]
+    DEVICE_FIELD_NUMBER: _ClassVar[int]
+    EXECUTOR_COUNT_FIELD_NUMBER: _ClassVar[int]
+    BEST_MEASURED_TOK_PER_SEC_FIELD_NUMBER: _ClassVar[int]
+    BEST_MEASURED_MS_PER_TOKEN_FIELD_NUMBER: _ClassVar[int]
+    machine: str
+    machine_kind: str
+    accelerator: str
+    device: str
+    executor_count: int
+    best_measured_tok_per_sec: float
+    best_measured_ms_per_token: float
+    def __init__(self, machine: _Optional[str] = ..., machine_kind: _Optional[str] = ..., accelerator: _Optional[str] = ..., device: _Optional[str] = ..., executor_count: _Optional[int] = ..., best_measured_tok_per_sec: _Optional[float] = ..., best_measured_ms_per_token: _Optional[float] = ...) -> None: ...
+
 class FleetModel(_message.Message):
-    __slots__ = ("model", "commit", "artifact", "slug", "dense_bytes", "expert_bytes", "active_decode_bytes", "active_executor_count", "best_measured_tok_per_sec")
+    __slots__ = ("model", "commit", "artifact", "slug", "dense_bytes", "expert_bytes", "active_decode_bytes", "active_executor_count", "best_measured_tok_per_sec", "active_hardware")
     MODEL_FIELD_NUMBER: _ClassVar[int]
     COMMIT_FIELD_NUMBER: _ClassVar[int]
     ARTIFACT_FIELD_NUMBER: _ClassVar[int]
@@ -773,6 +802,7 @@ class FleetModel(_message.Message):
     ACTIVE_DECODE_BYTES_FIELD_NUMBER: _ClassVar[int]
     ACTIVE_EXECUTOR_COUNT_FIELD_NUMBER: _ClassVar[int]
     BEST_MEASURED_TOK_PER_SEC_FIELD_NUMBER: _ClassVar[int]
+    ACTIVE_HARDWARE_FIELD_NUMBER: _ClassVar[int]
     model: str
     commit: str
     artifact: str
@@ -782,10 +812,11 @@ class FleetModel(_message.Message):
     active_decode_bytes: int
     active_executor_count: int
     best_measured_tok_per_sec: float
-    def __init__(self, model: _Optional[str] = ..., commit: _Optional[str] = ..., artifact: _Optional[str] = ..., slug: _Optional[str] = ..., dense_bytes: _Optional[int] = ..., expert_bytes: _Optional[int] = ..., active_decode_bytes: _Optional[int] = ..., active_executor_count: _Optional[int] = ..., best_measured_tok_per_sec: _Optional[float] = ...) -> None: ...
+    active_hardware: _containers.RepeatedCompositeFieldContainer[ModelHardwareSummary]
+    def __init__(self, model: _Optional[str] = ..., commit: _Optional[str] = ..., artifact: _Optional[str] = ..., slug: _Optional[str] = ..., dense_bytes: _Optional[int] = ..., expert_bytes: _Optional[int] = ..., active_decode_bytes: _Optional[int] = ..., active_executor_count: _Optional[int] = ..., best_measured_tok_per_sec: _Optional[float] = ..., active_hardware: _Optional[_Iterable[_Union[ModelHardwareSummary, _Mapping]]] = ...) -> None: ...
 
 class FleetInstance(_message.Message):
-    __slots__ = ("key", "model", "artifact", "phase", "executor", "machine_kind", "generation", "observed_generation", "plan_hash", "has_plan", "last_error", "next_attempt_rfc3339", "has_estimates", "model_slug", "machine", "accelerator", "measured_tok_per_sec", "measured_ms_per_token", "requests_served", "serving_fallback", "target_plan_hash")
+    __slots__ = ("key", "model", "artifact", "phase", "executor", "machine_kind", "generation", "observed_generation", "plan_hash", "has_plan", "last_error", "next_attempt_rfc3339", "has_estimates", "model_slug", "machine", "accelerator", "measured_tok_per_sec", "measured_ms_per_token", "requests_served", "serving_fallback", "target_plan_hash", "device")
     KEY_FIELD_NUMBER: _ClassVar[int]
     MODEL_FIELD_NUMBER: _ClassVar[int]
     ARTIFACT_FIELD_NUMBER: _ClassVar[int]
@@ -807,6 +838,7 @@ class FleetInstance(_message.Message):
     REQUESTS_SERVED_FIELD_NUMBER: _ClassVar[int]
     SERVING_FALLBACK_FIELD_NUMBER: _ClassVar[int]
     TARGET_PLAN_HASH_FIELD_NUMBER: _ClassVar[int]
+    DEVICE_FIELD_NUMBER: _ClassVar[int]
     key: str
     model: str
     artifact: str
@@ -828,18 +860,41 @@ class FleetInstance(_message.Message):
     requests_served: int
     serving_fallback: bool
     target_plan_hash: str
-    def __init__(self, key: _Optional[str] = ..., model: _Optional[str] = ..., artifact: _Optional[str] = ..., phase: _Optional[_Union[InstancePhase, str]] = ..., executor: _Optional[str] = ..., machine_kind: _Optional[str] = ..., generation: _Optional[int] = ..., observed_generation: _Optional[int] = ..., plan_hash: _Optional[str] = ..., has_plan: _Optional[bool] = ..., last_error: _Optional[str] = ..., next_attempt_rfc3339: _Optional[str] = ..., has_estimates: _Optional[bool] = ..., model_slug: _Optional[str] = ..., machine: _Optional[str] = ..., accelerator: _Optional[str] = ..., measured_tok_per_sec: _Optional[float] = ..., measured_ms_per_token: _Optional[float] = ..., requests_served: _Optional[int] = ..., serving_fallback: _Optional[bool] = ..., target_plan_hash: _Optional[str] = ...) -> None: ...
+    device: str
+    def __init__(self, key: _Optional[str] = ..., model: _Optional[str] = ..., artifact: _Optional[str] = ..., phase: _Optional[_Union[InstancePhase, str]] = ..., executor: _Optional[str] = ..., machine_kind: _Optional[str] = ..., generation: _Optional[int] = ..., observed_generation: _Optional[int] = ..., plan_hash: _Optional[str] = ..., has_plan: _Optional[bool] = ..., last_error: _Optional[str] = ..., next_attempt_rfc3339: _Optional[str] = ..., has_estimates: _Optional[bool] = ..., model_slug: _Optional[str] = ..., machine: _Optional[str] = ..., accelerator: _Optional[str] = ..., measured_tok_per_sec: _Optional[float] = ..., measured_ms_per_token: _Optional[float] = ..., requests_served: _Optional[int] = ..., serving_fallback: _Optional[bool] = ..., target_plan_hash: _Optional[str] = ..., device: _Optional[str] = ...) -> None: ...
+
+class WorkerPodInfo(_message.Message):
+    __slots__ = ("pod_name", "agent_host", "endpoint", "device", "active_sessions", "shared_device_weights", "tiers", "last_error")
+    POD_NAME_FIELD_NUMBER: _ClassVar[int]
+    AGENT_HOST_FIELD_NUMBER: _ClassVar[int]
+    ENDPOINT_FIELD_NUMBER: _ClassVar[int]
+    DEVICE_FIELD_NUMBER: _ClassVar[int]
+    ACTIVE_SESSIONS_FIELD_NUMBER: _ClassVar[int]
+    SHARED_DEVICE_WEIGHTS_FIELD_NUMBER: _ClassVar[int]
+    TIERS_FIELD_NUMBER: _ClassVar[int]
+    LAST_ERROR_FIELD_NUMBER: _ClassVar[int]
+    pod_name: str
+    agent_host: str
+    endpoint: str
+    device: str
+    active_sessions: int
+    shared_device_weights: int
+    tiers: _containers.RepeatedCompositeFieldContainer[_worker_pb2.MemoryTierInfo]
+    last_error: str
+    def __init__(self, pod_name: _Optional[str] = ..., agent_host: _Optional[str] = ..., endpoint: _Optional[str] = ..., device: _Optional[str] = ..., active_sessions: _Optional[int] = ..., shared_device_weights: _Optional[int] = ..., tiers: _Optional[_Iterable[_Union[_worker_pb2.MemoryTierInfo, _Mapping]]] = ..., last_error: _Optional[str] = ...) -> None: ...
 
 class RouterStatus(_message.Message):
-    __slots__ = ("models", "instances")
+    __slots__ = ("models", "instances", "workers")
     MODELS_FIELD_NUMBER: _ClassVar[int]
     INSTANCES_FIELD_NUMBER: _ClassVar[int]
+    WORKERS_FIELD_NUMBER: _ClassVar[int]
     models: _containers.RepeatedCompositeFieldContainer[FleetModel]
     instances: _containers.RepeatedCompositeFieldContainer[FleetInstance]
-    def __init__(self, models: _Optional[_Iterable[_Union[FleetModel, _Mapping]]] = ..., instances: _Optional[_Iterable[_Union[FleetInstance, _Mapping]]] = ...) -> None: ...
+    workers: _containers.RepeatedCompositeFieldContainer[WorkerPodInfo]
+    def __init__(self, models: _Optional[_Iterable[_Union[FleetModel, _Mapping]]] = ..., instances: _Optional[_Iterable[_Union[FleetInstance, _Mapping]]] = ..., workers: _Optional[_Iterable[_Union[WorkerPodInfo, _Mapping]]] = ...) -> None: ...
 
 class HardwareEstimate(_message.Message):
-    __slots__ = ("machine", "description", "is_gpu", "accelerator", "cpu_threads", "ram_bytes", "gpu_memory_bytes", "gpu_count", "is_current", "fits", "infeasible_reason", "ms_per_token", "tokens_per_sec", "on_demand_usd_per_hour", "spot_usd_per_hour", "on_demand_usd_per_million_tokens", "spot_usd_per_million_tokens", "basis", "price_basis")
+    __slots__ = ("machine", "description", "is_gpu", "accelerator", "cpu_threads", "ram_bytes", "gpu_memory_bytes", "gpu_count", "is_current", "fits", "infeasible_reason", "ms_per_token", "tokens_per_sec", "on_demand_usd_per_hour", "spot_usd_per_hour", "on_demand_usd_per_million_tokens", "spot_usd_per_million_tokens", "basis", "price_basis", "accelerator_device")
     MACHINE_FIELD_NUMBER: _ClassVar[int]
     DESCRIPTION_FIELD_NUMBER: _ClassVar[int]
     IS_GPU_FIELD_NUMBER: _ClassVar[int]
@@ -859,6 +914,7 @@ class HardwareEstimate(_message.Message):
     SPOT_USD_PER_MILLION_TOKENS_FIELD_NUMBER: _ClassVar[int]
     BASIS_FIELD_NUMBER: _ClassVar[int]
     PRICE_BASIS_FIELD_NUMBER: _ClassVar[int]
+    ACCELERATOR_DEVICE_FIELD_NUMBER: _ClassVar[int]
     machine: str
     description: str
     is_gpu: bool
@@ -878,7 +934,8 @@ class HardwareEstimate(_message.Message):
     spot_usd_per_million_tokens: float
     basis: _containers.RepeatedScalarFieldContainer[str]
     price_basis: str
-    def __init__(self, machine: _Optional[str] = ..., description: _Optional[str] = ..., is_gpu: _Optional[bool] = ..., accelerator: _Optional[str] = ..., cpu_threads: _Optional[int] = ..., ram_bytes: _Optional[int] = ..., gpu_memory_bytes: _Optional[int] = ..., gpu_count: _Optional[int] = ..., is_current: _Optional[bool] = ..., fits: _Optional[bool] = ..., infeasible_reason: _Optional[str] = ..., ms_per_token: _Optional[float] = ..., tokens_per_sec: _Optional[float] = ..., on_demand_usd_per_hour: _Optional[float] = ..., spot_usd_per_hour: _Optional[float] = ..., on_demand_usd_per_million_tokens: _Optional[float] = ..., spot_usd_per_million_tokens: _Optional[float] = ..., basis: _Optional[_Iterable[str]] = ..., price_basis: _Optional[str] = ...) -> None: ...
+    accelerator_device: str
+    def __init__(self, machine: _Optional[str] = ..., description: _Optional[str] = ..., is_gpu: _Optional[bool] = ..., accelerator: _Optional[str] = ..., cpu_threads: _Optional[int] = ..., ram_bytes: _Optional[int] = ..., gpu_memory_bytes: _Optional[int] = ..., gpu_count: _Optional[int] = ..., is_current: _Optional[bool] = ..., fits: _Optional[bool] = ..., infeasible_reason: _Optional[str] = ..., ms_per_token: _Optional[float] = ..., tokens_per_sec: _Optional[float] = ..., on_demand_usd_per_hour: _Optional[float] = ..., spot_usd_per_hour: _Optional[float] = ..., on_demand_usd_per_million_tokens: _Optional[float] = ..., spot_usd_per_million_tokens: _Optional[float] = ..., basis: _Optional[_Iterable[str]] = ..., price_basis: _Optional[str] = ..., accelerator_device: _Optional[str] = ...) -> None: ...
 
 class InstanceEstimates(_message.Message):
     __slots__ = ("key", "model", "artifact", "current_machine", "current_machine_kind", "dense_bytes", "expert_bytes", "active_decode_bytes", "estimates")
@@ -953,7 +1010,7 @@ class BenchmarkSummary(_message.Message):
     def __init__(self, model: _Optional[str] = ..., machine_kind: _Optional[str] = ..., bandwidth_gbs: _Optional[float] = ..., active_bytes_per_token: _Optional[int] = ..., floor_ms_per_token: _Optional[float] = ..., floor_tok_per_sec: _Optional[float] = ..., tokens_match: _Optional[bool] = ..., modes: _Optional[_Iterable[_Union[BenchmarkModeResult, _Mapping]]] = ..., machine: _Optional[str] = ...) -> None: ...
 
 class MeasuredHardwarePoint(_message.Message):
-    __slots__ = ("label", "source", "machine", "machine_kind", "tok_per_sec", "ms_per_token", "percent_of_predicted", "percent_of_floor", "is_speculative")
+    __slots__ = ("label", "source", "machine", "machine_kind", "tok_per_sec", "ms_per_token", "percent_of_predicted", "percent_of_floor", "is_speculative", "device", "instance_key")
     LABEL_FIELD_NUMBER: _ClassVar[int]
     SOURCE_FIELD_NUMBER: _ClassVar[int]
     MACHINE_FIELD_NUMBER: _ClassVar[int]
@@ -963,6 +1020,8 @@ class MeasuredHardwarePoint(_message.Message):
     PERCENT_OF_PREDICTED_FIELD_NUMBER: _ClassVar[int]
     PERCENT_OF_FLOOR_FIELD_NUMBER: _ClassVar[int]
     IS_SPECULATIVE_FIELD_NUMBER: _ClassVar[int]
+    DEVICE_FIELD_NUMBER: _ClassVar[int]
+    INSTANCE_KEY_FIELD_NUMBER: _ClassVar[int]
     label: str
     source: str
     machine: str
@@ -972,10 +1031,12 @@ class MeasuredHardwarePoint(_message.Message):
     percent_of_predicted: float
     percent_of_floor: float
     is_speculative: bool
-    def __init__(self, label: _Optional[str] = ..., source: _Optional[str] = ..., machine: _Optional[str] = ..., machine_kind: _Optional[str] = ..., tok_per_sec: _Optional[float] = ..., ms_per_token: _Optional[float] = ..., percent_of_predicted: _Optional[float] = ..., percent_of_floor: _Optional[float] = ..., is_speculative: _Optional[bool] = ...) -> None: ...
+    device: str
+    instance_key: str
+    def __init__(self, label: _Optional[str] = ..., source: _Optional[str] = ..., machine: _Optional[str] = ..., machine_kind: _Optional[str] = ..., tok_per_sec: _Optional[float] = ..., ms_per_token: _Optional[float] = ..., percent_of_predicted: _Optional[float] = ..., percent_of_floor: _Optional[float] = ..., is_speculative: _Optional[bool] = ..., device: _Optional[str] = ..., instance_key: _Optional[str] = ...) -> None: ...
 
 class ModelDetail(_message.Message):
-    __slots__ = ("model", "slug", "commit", "artifact", "dense_bytes", "expert_bytes", "active_decode_bytes", "current_machine", "current_machine_kind", "estimates", "benchmarks", "measured", "instances")
+    __slots__ = ("model", "slug", "commit", "artifact", "dense_bytes", "expert_bytes", "active_decode_bytes", "estimates", "benchmarks", "measured", "instances", "active_hardware")
     MODEL_FIELD_NUMBER: _ClassVar[int]
     SLUG_FIELD_NUMBER: _ClassVar[int]
     COMMIT_FIELD_NUMBER: _ClassVar[int]
@@ -983,12 +1044,11 @@ class ModelDetail(_message.Message):
     DENSE_BYTES_FIELD_NUMBER: _ClassVar[int]
     EXPERT_BYTES_FIELD_NUMBER: _ClassVar[int]
     ACTIVE_DECODE_BYTES_FIELD_NUMBER: _ClassVar[int]
-    CURRENT_MACHINE_FIELD_NUMBER: _ClassVar[int]
-    CURRENT_MACHINE_KIND_FIELD_NUMBER: _ClassVar[int]
     ESTIMATES_FIELD_NUMBER: _ClassVar[int]
     BENCHMARKS_FIELD_NUMBER: _ClassVar[int]
     MEASURED_FIELD_NUMBER: _ClassVar[int]
     INSTANCES_FIELD_NUMBER: _ClassVar[int]
+    ACTIVE_HARDWARE_FIELD_NUMBER: _ClassVar[int]
     model: str
     slug: str
     commit: str
@@ -996,13 +1056,12 @@ class ModelDetail(_message.Message):
     dense_bytes: int
     expert_bytes: int
     active_decode_bytes: int
-    current_machine: str
-    current_machine_kind: str
     estimates: _containers.RepeatedCompositeFieldContainer[HardwareEstimate]
     benchmarks: _containers.RepeatedCompositeFieldContainer[BenchmarkSummary]
     measured: _containers.RepeatedCompositeFieldContainer[MeasuredHardwarePoint]
     instances: _containers.RepeatedCompositeFieldContainer[FleetInstance]
-    def __init__(self, model: _Optional[str] = ..., slug: _Optional[str] = ..., commit: _Optional[str] = ..., artifact: _Optional[str] = ..., dense_bytes: _Optional[int] = ..., expert_bytes: _Optional[int] = ..., active_decode_bytes: _Optional[int] = ..., current_machine: _Optional[str] = ..., current_machine_kind: _Optional[str] = ..., estimates: _Optional[_Iterable[_Union[HardwareEstimate, _Mapping]]] = ..., benchmarks: _Optional[_Iterable[_Union[BenchmarkSummary, _Mapping]]] = ..., measured: _Optional[_Iterable[_Union[MeasuredHardwarePoint, _Mapping]]] = ..., instances: _Optional[_Iterable[_Union[FleetInstance, _Mapping]]] = ...) -> None: ...
+    active_hardware: _containers.RepeatedCompositeFieldContainer[ModelHardwareSummary]
+    def __init__(self, model: _Optional[str] = ..., slug: _Optional[str] = ..., commit: _Optional[str] = ..., artifact: _Optional[str] = ..., dense_bytes: _Optional[int] = ..., expert_bytes: _Optional[int] = ..., active_decode_bytes: _Optional[int] = ..., estimates: _Optional[_Iterable[_Union[HardwareEstimate, _Mapping]]] = ..., benchmarks: _Optional[_Iterable[_Union[BenchmarkSummary, _Mapping]]] = ..., measured: _Optional[_Iterable[_Union[MeasuredHardwarePoint, _Mapping]]] = ..., instances: _Optional[_Iterable[_Union[FleetInstance, _Mapping]]] = ..., active_hardware: _Optional[_Iterable[_Union[ModelHardwareSummary, _Mapping]]] = ...) -> None: ...
 
 class TimingPart(_message.Message):
     __slots__ = ("name", "ms_per_token")

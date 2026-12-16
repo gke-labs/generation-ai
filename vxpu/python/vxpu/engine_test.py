@@ -678,6 +678,188 @@ class EngineTensorWorkerConvergenceTest(unittest.TestCase):
                 server.stop(grace=1)
                 servicer.close()
 
+    def test_executor_new_session_exposes_worker_handles_over_grpc(self) -> None:
+        from concurrent import futures
+        import grpc
+        from transformers import LlamaConfig, LlamaForCausalLM
+        from vxpu import (
+            export as export_mod,
+            server as server_mod,
+            vxpu_pb2,
+            vxpu_pb2_grpc,
+            worker_pb2,
+            worker_pb2_grpc,
+            worker_server,
+        )
+        from vxpu.fixtures import tiny_qwen3_moe
+
+        with tempfile.TemporaryDirectory(prefix="vxpu-newsession-handles-") as td:
+            # 1. Static per-session KV model: verify lean default vs opt-in handle discovery and TensorWorker calls.
+            llama_dir = os.path.join(td, "llama_model")
+            llama_art = os.path.join(td, "llama_art")
+            cfg = LlamaConfig(
+                vocab_size=64,
+                hidden_size=32,
+                intermediate_size=64,
+                num_hidden_layers=1,
+                num_attention_heads=2,
+                num_key_value_heads=2,
+                max_position_embeddings=32,
+                dtype=torch.float32,
+            )
+            llama_model: Any = LlamaForCausalLM(cfg)
+            llama_model.save_pretrained(llama_dir, safe_serialization=True)
+            export_fn: Any = export_mod.export_artifact
+            _ = export_fn(llama_dir, llama_art, max_cache_len=16)
+
+            exec_servicer = server_mod.ExecutorServicer(device="cpu")
+            grpc_server = grpc.server(futures.ThreadPoolExecutor(max_workers=4))
+            vxpu_grpc: Any = vxpu_pb2_grpc
+            vxpu_grpc.add_ExecutorServicer_to_server(exec_servicer, grpc_server)
+            worker_pb2_grpc.add_TensorWorkerServicer_to_server(exec_servicer.worker, grpc_server)
+            port = grpc_server.add_insecure_port("127.0.0.1:0")
+            grpc_server.start()
+            channel = grpc.insecure_channel(f"127.0.0.1:{port}")
+            exec_stub: Any = vxpu_grpc.ExecutorStub(channel)
+            worker_stub = worker_pb2_grpc.TensorWorkerStub(channel)
+            try:
+                eng = engine.Engine(llama_art, device="cpu", worker=exec_servicer.worker)
+                with exec_servicer.lock:
+                    exec_servicer.engine = eng
+                    exec_servicer.plan_hash = "static-kv-plan"
+
+                lean: vxpu_pb2.NewSessionResponse = exec_stub.NewSession(vxpu_pb2.NewSessionRequest())
+                self.assertTrue(lean.session_id)
+                self.assertEqual(lean.worker_session_id, lean.session_id)
+                self.assertEqual(lean.plan_hash, "static-kv-plan")
+                self.assertEqual(len(lean.weights), 0)
+                self.assertEqual(len(lean.kv_cache), 0)
+                self.assertEqual(len(lean.functions), 0)
+
+                full: vxpu_pb2.NewSessionResponse = exec_stub.NewSession(
+                    vxpu_pb2.NewSessionRequest(include_worker_handles=True)
+                )
+                wsid = full.worker_session_id
+                self.assertEqual(wsid, full.session_id)
+                self.assertGreater(len(full.weights), 0)
+                self.assertGreater(len(full.kv_cache), 0)
+                self.assertEqual([w.name for w in full.weights], sorted(w.name for w in full.weights))
+                self.assertEqual([k.name for k in full.kv_cache], sorted(k.name for k in full.kv_cache))
+                self.assertEqual([f.name for f in full.functions], ["decode", "prefill"])
+                self.assertTrue(all(w.tensor.read_only for w in full.weights))
+                self.assertTrue(all(k.tensor.read_only for k in full.kv_cache))
+                fn_by_name = {f.name: f for f in full.functions}
+                for fn_info in fn_by_name.values():
+                    self.assertEqual(fn_info.num_inputs, 2)
+                    self.assertEqual(fn_info.num_outputs, 1)
+
+                # Drive RunOp and CallFunction over TensorWorker using only handles from NewSessionResponse.
+                w_meta = full.weights[0]
+                kv_meta = full.kv_cache[0]
+                shared_weights: dict[str, torch.Tensor] = eng.shared
+                self.assertEqual(list(w_meta.tensor.shape), list(shared_weights[w_meta.name].shape))
+
+                w_sum = worker_stub.RunOp(
+                    worker_pb2.RunOpRequest(
+                        session_id=wsid,
+                        op="aten.sum.default",
+                        args=[worker_pb2.OpArg(tensor_handle=w_meta.tensor.handle)],
+                    )
+                )
+                w_sum_bytes = worker_stub.GetTensor(
+                    worker_pb2.GetTensorRequest(session_id=wsid, handle=w_sum.result.tensor.handle)
+                )
+                torch.testing.assert_close(
+                    worker_server.bytes_to_tensor(
+                        w_sum_bytes.data, list(w_sum_bytes.tensor.shape), w_sum_bytes.tensor.dtype, torch.device("cpu")
+                    ),
+                    shared_weights[w_meta.name].sum(),
+                )
+
+                kv_sum = worker_stub.RunOp(
+                    worker_pb2.RunOpRequest(
+                        session_id=wsid,
+                        op="aten.sum.default",
+                        args=[worker_pb2.OpArg(tensor_handle=kv_meta.tensor.handle)],
+                    )
+                )
+                self.assertGreater(kv_sum.result.tensor.handle, 0)
+
+                prefill_ids = worker_stub.PutTensor(
+                    worker_pb2.PutTensorRequest(
+                        session_id=wsid,
+                        shape=[1, 3],
+                        dtype="int64",
+                        data=worker_server.tensor_to_bytes(torch.tensor([[1, 2, 3]], dtype=torch.long)),
+                    )
+                ).tensor.handle
+                prefill_pos = worker_stub.PutTensor(
+                    worker_pb2.PutTensorRequest(
+                        session_id=wsid,
+                        shape=[3],
+                        dtype="int64",
+                        data=worker_server.tensor_to_bytes(torch.tensor([0, 1, 2], dtype=torch.long)),
+                    )
+                ).tensor.handle
+                prefill_out = worker_stub.CallFunction(
+                    worker_pb2.CallFunctionRequest(
+                        session_id=wsid,
+                        handle=fn_by_name["prefill"].handle,
+                        input_handles=[prefill_ids, prefill_pos],
+                    )
+                )
+                self.assertEqual(len(prefill_out.outputs), 1)
+                self.assertEqual(list(prefill_out.outputs[0].shape)[-1], 64)
+
+                # Read-only and protected guards remain enforced on discovered handles and session.
+                for ro_handle in (w_meta.tensor.handle, kv_meta.tensor.handle):
+                    with self.assertRaises(grpc.RpcError) as ro_ctx:
+                        worker_stub.RunOp(
+                            worker_pb2.RunOpRequest(
+                                session_id=wsid,
+                                op="aten.add_.Scalar",
+                                args=[worker_pb2.OpArg(tensor_handle=ro_handle), worker_pb2.OpArg(float_val=1.0)],
+                            )
+                        )
+                    self.assertEqual(ro_ctx.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+                with self.assertRaises(grpc.RpcError) as free_t_ctx:
+                    worker_stub.FreeTensors(
+                        worker_pb2.FreeTensorsRequest(session_id=wsid, handles=[w_meta.tensor.handle])
+                    )
+                self.assertEqual(free_t_ctx.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+                with self.assertRaises(grpc.RpcError) as free_f_ctx:
+                    worker_stub.FreeFunctions(
+                        worker_pb2.FreeFunctionsRequest(session_id=wsid, handles=[fn_by_name["decode"].handle])
+                    )
+                self.assertEqual(free_f_ctx.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+                with self.assertRaises(grpc.RpcError) as close_ctx:
+                    worker_stub.CloseSession(worker_pb2.CloseSessionRequest(session_id=wsid))
+                self.assertEqual(close_ctx.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+
+                # 2. Paged-KV model: shared physical paged KV pool remains excluded from kv_cache.
+                paged_model = tiny_qwen3_moe.write_draft(os.path.join(td, "paged_model"))
+                paged_art = os.path.join(td, "paged_art")
+                _ = export_fn(paged_model, paged_art, max_cache_len=32)
+                paged_eng = engine.Engine(paged_art, device="cpu", worker=exec_servicer.worker)
+                with exec_servicer.lock:
+                    exec_servicer.engine = paged_eng
+                eng.close()
+                paged_resp: vxpu_pb2.NewSessionResponse = exec_stub.NewSession(
+                    vxpu_pb2.NewSessionRequest(include_worker_handles=True)
+                )
+                self.assertGreater(len(paged_resp.weights), 0)
+                self.assertEqual(len(paged_resp.kv_cache), 0)
+                self.assertEqual([f.name for f in paged_resp.functions], ["decode", "prefill"])
+            finally:
+                with exec_servicer.lock:
+                    cur_eng = exec_servicer.engine
+                    exec_servicer.engine = None
+                if cur_eng is not None:
+                    cur_eng.close()
+                channel.close()
+                grpc_server.stop(grace=1)
+                exec_servicer.worker.close()
+
 
 if __name__ == "__main__":
     unittest.main()

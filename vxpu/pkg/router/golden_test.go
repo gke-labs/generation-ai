@@ -30,6 +30,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -51,6 +52,7 @@ type goldenFakeExecutor struct {
 	unloaded     bool
 	onExecute    func()
 	onLoad       func()
+	onNewSession func(*pb.NewSessionRequest) *pb.NewSessionResponse
 }
 
 func (e *goldenFakeExecutor) Describe(ctx context.Context, req *pb.DescribeRequest) (*pb.DescribeResponse, error) {
@@ -101,6 +103,9 @@ func (e *goldenFakeExecutor) NewSession(ctx context.Context, req *pb.NewSessionR
 		return nil, status.Error(codes.FailedPrecondition, "model not loaded")
 	}
 	e.sessions++
+	if e.onNewSession != nil {
+		return e.onNewSession(req), nil
+	}
 	return &pb.NewSessionResponse{SessionId: "sess"}, nil
 }
 
@@ -979,5 +984,95 @@ func TestModelStanding_ByNamePathAPIServerErrorDoesNotForgetModel(t *testing.T) 
 	}
 	if exec.loads != 1 {
 		t.Errorf("expected loads to remain 1, got %d", exec.loads)
+	}
+}
+
+func TestNewSession_ForwardsWorkerHandles(t *testing.T) {
+	f := newGoldenFixture(t, "org/worker-handles", []int32{10, 20, 30})
+	t.Cleanup(func() { _ = f.server.Close() })
+
+	var sawFlags []bool
+	wantWeights := []*pb.NamedTensorMeta{
+		{
+			Name: "model.embed_tokens.weight",
+			Tensor: &pb.TensorMeta{
+				Handle:   1,
+				Shape:    []int64{64, 32},
+				Dtype:    "float32",
+				Stride:   []int64{32, 1},
+				ReadOnly: true,
+			},
+		},
+	}
+	wantKV := []*pb.NamedTensorMeta{
+		{
+			Name: "past_key_values.key_cache.0",
+			Tensor: &pb.TensorMeta{
+				Handle:   2,
+				Shape:    []int64{1, 2, 16, 16},
+				Dtype:    "float32",
+				Stride:   []int64{512, 256, 16, 1},
+				ReadOnly: true,
+			},
+		},
+	}
+	wantFunctions := []*pb.FunctionInfo{
+		{Handle: 1, Name: "decode", NumInputs: 2, NumOutputs: 1},
+		{Handle: 2, Name: "prefill", NumInputs: 2, NumOutputs: 1},
+	}
+	if _, err := f.server.LoadModel(f.ctx, &pb.LoadModelRequest{ManifestJson: f.manifest}); err != nil {
+		t.Fatalf("LoadModel: %v", err)
+	}
+
+	f.exec.mu.Lock()
+	f.exec.onNewSession = func(req *pb.NewSessionRequest) *pb.NewSessionResponse {
+		sawFlags = append(sawFlags, req.GetIncludeWorkerHandles())
+		resp := &pb.NewSessionResponse{
+			SessionId:       fmt.Sprintf("exec-sess-%d", len(sawFlags)),
+			PlanHash:        "plan-abc",
+			WorkerSessionId: fmt.Sprintf("exec-sess-%d", len(sawFlags)),
+		}
+		if req.GetIncludeWorkerHandles() {
+			resp.Weights = wantWeights
+			resp.KvCache = wantKV
+			resp.Functions = wantFunctions
+		}
+		return resp
+	}
+	f.exec.mu.Unlock()
+
+	lean, err := f.server.NewSession(f.ctx, &pb.NewSessionRequest{})
+	if err != nil {
+		t.Fatalf("NewSession(default): %v", err)
+	}
+	if lean.GetSessionId() != f.modelKey+":exec-sess-1" {
+		t.Errorf("lean SessionId = %q, want %q", lean.GetSessionId(), f.modelKey+":exec-sess-1")
+	}
+	if lean.GetWorkerSessionId() != "exec-sess-1" || lean.GetPlanHash() != "plan-abc" {
+		t.Errorf("lean metadata = (worker=%q, plan=%q), want (exec-sess-1, plan-abc)",
+			lean.GetWorkerSessionId(), lean.GetPlanHash())
+	}
+	if len(lean.GetWeights()) != 0 || len(lean.GetKvCache()) != 0 || len(lean.GetFunctions()) != 0 {
+		t.Errorf("lean NewSession unexpectedly returned handles: weights=%d kv=%d fns=%d",
+			len(lean.GetWeights()), len(lean.GetKvCache()), len(lean.GetFunctions()))
+	}
+
+	full, err := f.server.NewSession(f.ctx, &pb.NewSessionRequest{IncludeWorkerHandles: true})
+	if err != nil {
+		t.Fatalf("NewSession(include_worker_handles=true): %v", err)
+	}
+	wantFull := &pb.NewSessionResponse{
+		SessionId:       f.modelKey + ":exec-sess-2",
+		PlanHash:        "plan-abc",
+		WorkerSessionId: "exec-sess-2",
+		Weights:         wantWeights,
+		KvCache:         wantKV,
+		Functions:       wantFunctions,
+	}
+	if !proto.Equal(full, wantFull) {
+		t.Errorf("full NewSession mismatch:\ngot:  %v\nwant: %v", full, wantFull)
+	}
+	if len(sawFlags) != 2 || sawFlags[0] || !sawFlags[1] {
+		t.Errorf("executor saw include_worker_handles = %v, want [false true]", sawFlags)
 	}
 }
