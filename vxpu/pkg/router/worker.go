@@ -826,6 +826,62 @@ func (s *Server) FreeFunctions(ctx context.Context, req *pb.FreeFunctionsRequest
 	return resp, nil
 }
 
+// GetSessionStats forwards per-function execution statistics and handle
+// occupancy queries to the session's backend TensorWorker. Routed serving
+// sessions ("modelKey:backendSessionID") dispatch directly to the serving
+// executor endpoint, while interactive sessions route through
+// workerClientForSession.
+func (s *Server) GetSessionStats(ctx context.Context, req *pb.GetSessionStatsRequest) (*pb.GetSessionStatsResponse, error) {
+	sessionID := req.GetSessionId()
+	if sessionID == "" {
+		return nil, status.Error(codes.InvalidArgument, "session_id is required")
+	}
+	if modelKey, backendSessionID, hasSep := strings.Cut(sessionID, ":"); hasSep {
+		return s.getServingSessionStats(ctx, sessionID, modelKey, backendSessionID)
+	}
+	client, sess, err := s.workerClientForSession(ctx, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := client.GetSessionStats(ctx, req)
+	if err != nil {
+		if status.Code(err) == codes.NotFound {
+			s.deleteWorkerSession(ctx, sessionID)
+		}
+		return nil, err
+	}
+	sess.touch(s.workerSessionNowTime())
+	return resp, nil
+}
+
+func (s *Server) getServingSessionStats(ctx context.Context, sessionID, modelKey, backendSessionID string) (*pb.GetSessionStatsResponse, error) {
+	if modelKey == "" || backendSessionID == "" {
+		return nil, status.Errorf(codes.NotFound, "session %q not found", sessionID)
+	}
+	endpoint := s.servingEndpointForKey(modelKey)
+	if endpoint == "" {
+		return nil, status.Errorf(codes.NotFound, "session %q not found", sessionID)
+	}
+	conn, err := s.executorConn(endpoint)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := pb.NewTensorWorkerClient(conn).GetSessionStats(ctx, &pb.GetSessionStatsRequest{
+		SessionId: backendSessionID,
+	})
+	if err != nil {
+		if status.Code(err) == codes.NotFound {
+			s.removeInstanceSession(modelKey, backendSessionID)
+		}
+		return nil, err
+	}
+	if s.reconciler != nil && !s.isExternalModel(modelKey) {
+		s.reconciler.Touch(modelKey)
+	}
+	resp.SessionId = sessionID
+	return resp, nil
+}
+
 // LoadModelWeights resolves a modelstore artifact's safetensors weight blobs,
 // stages them on the session's worker host via vxpu-agent StageBlobs, and
 // forwards the staged blob descriptors to TensorWorker without transferring

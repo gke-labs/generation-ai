@@ -16,11 +16,15 @@ package router
 
 import (
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 
@@ -841,5 +845,278 @@ func TestExplainActuals_NonFiniteInputsSafelyIgnored(t *testing.T) {
 	assertExplainTreeActualsInvariant(t, tree, 10.0)
 	if _, err := protojson.Marshal(tree); err != nil {
 		t.Fatalf("protojson.Marshal after non-finite filtering failed: %v", err)
+	}
+}
+
+func TestExplainFunctionStats_AndMgmtStatus(t *testing.T) {
+	// 1. applyExplainFunctionStats preserves DecodeKernelProfile actuals, sanitizes
+	//    non-finite values, and renders HTML and protojson cleanly.
+	manifestJSON, bindingJSON, modelTree := buildGemma4Fixture(t)
+	m, err := machines.Lookup("g2-standard-8")
+	if err != nil {
+		t.Fatalf("machines.Lookup: %v", err)
+	}
+	art, err := planner.ReadArtifact([]byte(manifestJSON), []byte(bindingJSON))
+	if err != nil {
+		t.Fatalf("planner.ReadArtifact: %v", err)
+	}
+	est, pPlan := planner.EstimateMachineWithPlan(art, m, nil, true)
+	tree := buildExplainTree(explainTreeInput{
+		Model:        "google/gemma-4-E4B-it",
+		Machine:      m.Name,
+		Estimate:     est,
+		TimingParts:  buildTimingParts(pPlan.Prediction.Parts),
+		Tree:         modelTree,
+		ManifestJSON: manifestJSON,
+		BindingJSON:  bindingJSON,
+		CostModel:    pPlan.CostModel,
+		HasCostModel: true,
+	})
+	profile := &pb.DecodeKernelProfile{
+		Device:         "NVIDIA L4",
+		Backend:        "torch.profiler.cupti",
+		MeasuredStepMs: 10.0,
+		Steps: []*pb.DecodeStepTrace{{
+			StepIndex: 0,
+			WallMs:    10.0,
+			Events:    []*pb.DecodeKernelEvent{{Name: "nvjet_bf16_gemv", Segment: "submod_0", DurationUs: 10_000.0, Order: 0}},
+		}},
+	}
+	applyExplainActuals(tree, profile, 10.0)
+	applyExplainFunctionStats(tree, &pb.SessionFunctionStats{
+		SessionId:     "inst-1:sess-serving",
+		Workload:      "serving",
+		Model:         "google/gemma-4-E4B-it",
+		InstanceKey:   "inst-1",
+		Device:        "cuda:0",
+		LiveTensors:   24,
+		LiveFunctions: 2,
+		Tiers:         []*pb.TierOccupancyInfo{{Tier: "device", HandleCount: 24, Bytes: 128 << 20}},
+		Functions: []*pb.FunctionStatsInfo{
+			{Handle: 1, Name: "prefill", CallCount: 1, TotalMs: 18.5, MeanMs: 18.5, LastMs: 18.5},
+			{Handle: 2, Name: "decode", CallCount: 16, TotalMs: 64.0, MeanMs: math.NaN(), LastMs: -1.0},
+		},
+	})
+	assertExplainTreeActualsInvariant(t, tree, 10.0)
+	if !explainHasFunctionStats(tree) || tree.GetFunctionStats().GetFunctions()[1].GetMeanMs() != 0 {
+		t.Fatalf("unexpected sanitized ExplainTree.FunctionStats: %+v", tree.GetFunctionStats())
+	}
+	if _, err := protojson.Marshal(tree); err != nil {
+		t.Fatalf("protojson.Marshal(tree): %v", err)
+	}
+	if _, err := renderModelHardwarePlanHTML(&pb.ModelHardwarePlan{
+		Model:       "google/gemma-4-E4B-it",
+		Slug:        "google-gemma-4-e4b-it",
+		Machine:     m.Name,
+		MachineKind: "gpu:nvidia l4",
+		Estimate:    est,
+		ExplainTree: tree,
+	}, modelPlanRenderOptions{HomeHref: "/", ModelHref: "/models/google-gemma-4-e4b-it"}); err != nil {
+		t.Fatalf("renderModelHardwarePlanHTML: %v", err)
+	}
+
+	// 2. RouterStatus surfaces serving + interactive sessions, fleetStatus makes no
+	//    RPCs, Server.mu is never held across probes (deterministic channel sync),
+	//    and DeadlineExceeded degrades to StatsUnavailable.
+	servingWorker := newFakeTensorWorker()
+	servingWorker.statsStarted = make(chan struct{}, 1)
+	unblockServing := make(chan struct{})
+	servingWorker.statsBlock = unblockServing
+	servingWorker.statsResp["serve-sid"] = &pb.GetSessionStatsResponse{
+		SessionId:     "serve-sid",
+		Device:        "cuda:0",
+		LiveTensors:   12,
+		LiveFunctions: 2,
+		Tiers:         []*pb.TierOccupancyInfo{{Tier: "device", HandleCount: 12, Bytes: 64 << 20}},
+		Functions: []*pb.FunctionStatsInfo{
+			{Handle: 1, Name: "prefill", CallCount: 1, TotalMs: 12.0, MeanMs: 12.0, LastMs: 12.0},
+			{Handle: 2, Name: "decode", CallCount: 8, TotalMs: 32.0, MeanMs: 4.0, LastMs: 3.9},
+		},
+	}
+	servingAddr := startFakeWorkerServer(t, servingWorker)
+
+	interactiveWorker := newFakeTensorWorker()
+	interactiveWorker.statsResp["interactive-sid"] = &pb.GetSessionStatsResponse{
+		SessionId:     "interactive-sid",
+		Device:        "cpu",
+		LiveTensors:   3,
+		LiveFunctions: 1,
+		Functions:     []*pb.FunctionStatsInfo{{Handle: 1, Name: "quantize_block", CallCount: 4, TotalMs: 20.0, MeanMs: 5.0, LastMs: 4.8}},
+	}
+	interactiveAddr := startFakeWorkerServer(t, interactiveWorker)
+
+	timeoutWorker := newFakeTensorWorker()
+	timeoutWorker.setNextError("GetSessionStats", status.Error(codes.DeadlineExceeded, "deadline exceeded"))
+	timeoutAddr := startFakeWorkerServer(t, timeoutWorker)
+
+	srv := NewServer(nil, "", "", "")
+	t.Cleanup(func() { _ = srv.Close() })
+	srv.mu.Lock()
+	srv.modelEndpoint["serve-key"] = servingAddr
+	srv.models["serve-key"] = modelState{standing: standingPassed}
+	srv.keyModel["serve-key"] = modelRef{Model: "google/gemma-4-E4B-it"}
+	srv.mu.Unlock()
+	srv.recordInstanceSession("serve-key", "serve-sid")
+	srv.workerSessions.Put("interactive-sid", &workerSession{endpoint: interactiveAddr, device: "cpu"})
+	srv.workerSessions.Put("timeout-sid", &workerSession{endpoint: timeoutAddr, device: "cuda:0"})
+
+	// fleetStatus must remain strictly in-memory without calling GetSessionStats.
+	if fs := srv.fleetStatus(t.Context()); len(fs.GetSessions()) != 0 {
+		t.Fatalf("fleetStatus unexpectedly queried sessions: %+v", fs.GetSessions())
+	}
+	if servingWorker.callCount("GetSessionStats") != 0 || interactiveWorker.callCount("GetSessionStats") != 0 {
+		t.Fatalf("fleetStatus triggered unexpected GetSessionStats RPCs")
+	}
+
+	// Deterministic lock-freedom check: wait until GetSessionStats is in flight,
+	// acquire and release srv.mu, then unblock the worker.
+	statusDone := make(chan *pb.RouterStatus, 1)
+	go func() {
+		statusDone <- srv.RouterStatus()
+	}()
+	<-servingWorker.statsStarted
+	srv.mu.Lock()
+	srv.mu.Unlock()
+	close(unblockServing)
+
+	st := <-statusDone
+	byID := make(map[string]*pb.SessionFunctionStats, len(st.GetSessions()))
+	for _, s := range st.GetSessions() {
+		byID[s.GetSessionId()] = s
+	}
+	if s := byID["serve-key:serve-sid"]; s == nil || s.GetWorkload() != "serving" || s.GetStatsUnavailable() || len(s.GetFunctions()) != 2 {
+		t.Errorf("unexpected serving session stats: %+v", s)
+	}
+	if s := byID["interactive-sid"]; s == nil || s.GetWorkload() != "interactive" || s.GetStatsUnavailable() || len(s.GetFunctions()) != 1 {
+		t.Errorf("unexpected interactive session stats: %+v", s)
+	}
+	if s := byID["timeout-sid"]; s == nil || s.GetWorkload() != "interactive" || !s.GetStatsUnavailable() {
+		t.Errorf("expected DeadlineExceeded session to degrade with StatsUnavailable=true, got %+v", s)
+	}
+
+	// Management HTTP "/" renders HTML cleanly and serves protojson with Sessions.
+	mux := srv.ManagementHandler()
+	timeoutWorker.setNextError("GetSessionStats", status.Error(codes.DeadlineExceeded, "deadline exceeded"))
+	recHTML := httptest.NewRecorder()
+	mux.ServeHTTP(recHTML, httptest.NewRequest(http.MethodGet, "/", nil))
+	if recHTML.Code != http.StatusOK {
+		t.Fatalf("GET / HTML status = %d, want 200", recHTML.Code)
+	}
+	timeoutWorker.setNextError("GetSessionStats", status.Error(codes.DeadlineExceeded, "deadline exceeded"))
+	reqJSON := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqJSON.Header.Set("Accept", "application/json")
+	recJSON := httptest.NewRecorder()
+	mux.ServeHTTP(recJSON, reqJSON)
+	if recJSON.Code != http.StatusOK {
+		t.Fatalf("GET / JSON status = %d, want 200", recJSON.Code)
+	}
+	var decoded pb.RouterStatus
+	if err := protojson.Unmarshal(recJSON.Body.Bytes(), &decoded); err != nil {
+		t.Fatalf("protojson.Unmarshal(RouterStatus): %v", err)
+	}
+	if len(decoded.GetSessions()) != 3 {
+		t.Errorf("decoded RouterStatus.Sessions len = %d, want 3", len(decoded.GetSessions()))
+	}
+
+	// 3. MergeStaticSites remaps ExplainTree.FunctionStats keys on colliding instance
+	//    keys and preserves distinct cross-cluster interactive sessions sharing a session_id.
+	snap1 := &StaticSiteSnapshot{
+		Status: &pb.RouterStatus{
+			Instances: []*pb.FleetInstance{{Key: "inst-1", Model: "org/m", Machine: "g2-standard-8", Executor: "10.0.0.1:50051"}},
+			Sessions: []*pb.SessionFunctionStats{
+				{SessionId: "inst-1:s1", Workload: "serving", Model: "org/m", InstanceKey: "inst-1", Endpoint: "10.0.0.1:50051"},
+				{SessionId: "shared-sid", Workload: "interactive", Endpoint: "10.0.0.1:50052"},
+			},
+		},
+		HardwarePlans: map[string]map[string]*pb.ModelHardwarePlan{
+			"org/m": {"g2-standard-8": {
+				Model: "org/m", Machine: "g2-standard-8", InstanceKey: "inst-1",
+				Source:      pb.HardwarePlanSource_HARDWARE_PLAN_SOURCE_OBSERVED,
+				ExplainTree: &pb.ExplainTree{Root: &pb.ExplainNode{Id: "root"}, FunctionStats: &pb.SessionFunctionStats{SessionId: "inst-1:s1", InstanceKey: "inst-1"}},
+			}},
+		},
+	}
+	snap2 := &StaticSiteSnapshot{
+		Status: &pb.RouterStatus{
+			Instances: []*pb.FleetInstance{{Key: "inst-1", Model: "org/m", Machine: "a3-highgpu-1g", Executor: "10.0.1.1:50051"}},
+			Sessions: []*pb.SessionFunctionStats{
+				{SessionId: "inst-1:s2", Workload: "serving", Model: "org/m", InstanceKey: "inst-1", Endpoint: "10.0.1.1:50051"},
+				{SessionId: "shared-sid", Workload: "interactive", Endpoint: "10.0.1.1:50052"},
+			},
+		},
+		HardwarePlans: map[string]map[string]*pb.ModelHardwarePlan{
+			"org/m": {"a3-highgpu-1g": {
+				Model: "org/m", Machine: "a3-highgpu-1g", InstanceKey: "inst-1",
+				Source:      pb.HardwarePlanSource_HARDWARE_PLAN_SOURCE_OBSERVED,
+				ExplainTree: &pb.ExplainTree{Root: &pb.ExplainNode{Id: "root"}, FunctionStats: &pb.SessionFunctionStats{SessionId: "inst-1:s2", InstanceKey: "inst-1"}},
+			}},
+		},
+	}
+	merged, err := MergeStaticSites(snap1, snap2)
+	if err != nil {
+		t.Fatalf("MergeStaticSites: %v", err)
+	}
+	plan2 := merged.HardwarePlans["org/m"]["a3-highgpu-1g"]
+	if got := plan2.GetExplainTree().GetFunctionStats(); got.GetInstanceKey() != "inst-1-2" || got.GetSessionId() != "inst-1-2:s2" {
+		t.Errorf("remapped hardware plan FunctionStats = (%q, %q), want (inst-1-2, inst-1-2:s2)", got.GetInstanceKey(), got.GetSessionId())
+	}
+	if len(merged.Status.GetSessions()) != 4 {
+		t.Errorf("merged RouterStatus.Sessions len = %d, want 4 (both serving + both distinct interactive endpoints): %+v", len(merged.Status.GetSessions()), merged.Status.GetSessions())
+	}
+
+	// 4. shortSessionID preserves both shortened halves of 32-hex routed serving
+	//    session IDs and falls back to shortHash for interactive IDs.
+	routedFull := "0123456789abcdef0123456789abcdef:fedcba9876543210fedcba9876543210"
+	if got := shortSessionID(routedFull); got != "0123456789ab:fedcba987654" {
+		t.Errorf("shortSessionID(routed) = %q, want 0123456789ab:fedcba987654", got)
+	}
+	if got := shortSessionID("fedcba9876543210fedcba9876543210"); got != "fedcba987654" {
+		t.Errorf("shortSessionID(interactive) = %q, want fedcba987654", got)
+	}
+
+	// 5. Overlapping serving sessions on one instance: both appear in
+	//    RouterStatus.Sessions, ExplainTree prefers the session with recorded
+	//    calls over a newer zero-call session, and closing the newer session
+	//    keeps the earlier session live.
+	servingWorker.mu.Lock()
+	servingWorker.statsResp["serve-sid-2"] = &pb.GetSessionStatsResponse{
+		SessionId:     "serve-sid-2",
+		Device:        "cuda:0",
+		LiveTensors:   4,
+		LiveFunctions: 2,
+		Functions:     []*pb.FunctionStatsInfo{{Handle: 1, Name: "prefill", CallCount: 0}},
+	}
+	servingWorker.mu.Unlock()
+	srv.recordInstanceSession("serve-key", "serve-sid-2")
+
+	inst := &pb.FleetInstance{Key: "serve-key", Model: "google/gemma-4-E4B-it", Executor: servingAddr, Phase: pb.InstancePhase_INSTANCE_PHASE_PASSED}
+	if picked := srv.fetchInstanceSessionStats(t.Context(), inst); picked == nil || picked.GetSessionId() != "serve-key:serve-sid" {
+		t.Fatalf("fetchInstanceSessionStats picked %+v, want earlier session with recorded calls serve-key:serve-sid", picked)
+	}
+	timeoutWorker.setNextError("GetSessionStats", status.Error(codes.DeadlineExceeded, "deadline exceeded"))
+	stOverlap := srv.RouterStatus()
+	var servingIDs []string
+	for _, s := range stOverlap.GetSessions() {
+		if s.GetInstanceKey() == "serve-key" {
+			servingIDs = append(servingIDs, s.GetSessionId())
+		}
+	}
+	if len(servingIDs) != 2 {
+		t.Fatalf("expected 2 concurrent serving sessions in RouterStatus.Sessions, got %v", servingIDs)
+	}
+	if picked := findSessionStatsForInstance(stOverlap, "serve-key", srv.instanceSessionIDs("serve-key")); picked == nil || picked.GetSessionId() != "serve-key:serve-sid" {
+		t.Fatalf("findSessionStatsForInstance picked %+v, want serve-key:serve-sid", picked)
+	}
+
+	// Closing the newer serving session (NotFound) evicts only serve-sid-2 and
+	// keeps serve-sid reported in both RouterStatus and ExplainTree.
+	servingWorker.mu.Lock()
+	delete(servingWorker.statsResp, "serve-sid-2")
+	servingWorker.mu.Unlock()
+	if picked := srv.fetchInstanceSessionStats(t.Context(), inst); picked == nil || picked.GetSessionId() != "serve-key:serve-sid" {
+		t.Fatalf("fetchInstanceSessionStats after newer session closed = %+v, want serve-key:serve-sid", picked)
+	}
+	if got := srv.instanceSessionIDs("serve-key"); len(got) != 1 || got[0] != "serve-sid" {
+		t.Errorf("instanceSessionIDs after newer session closed = %v, want [serve-sid]", got)
 	}
 }

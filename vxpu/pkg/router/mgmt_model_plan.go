@@ -68,6 +68,9 @@ var mgmtModelPlanTemplate = template.Must(template.New("mgmt-model-plan").Funcs(
 	"estimateDevice":     estimateDevice,
 	"deviceBadgeLabel":   deviceBadgeLabel,
 	"deviceBadgeClass":   deviceBadgeClass,
+	"hasFunctionStats":   explainHasFunctionStats,
+	"sessionTiers":       formatSessionTiersSummary,
+	"shortSessionID":     shortSessionID,
 }).Parse(mgmtModelPlanHTML))
 
 var (
@@ -319,6 +322,13 @@ func (s *Server) modelHardwarePlan(
 				measuredMs = profileMeasuredStepMs
 			}
 			applyExplainActuals(hwPlan.ExplainTree, decodeProfile, measuredMs)
+		}
+		if matchingInst != nil {
+			fnStats := findSessionStatsForInstance(st, matchingInst.GetKey(), s.instanceSessionIDs(matchingInst.GetKey()))
+			if fnStats == nil {
+				fnStats = s.fetchInstanceSessionStats(ctx, matchingInst)
+			}
+			applyExplainFunctionStats(hwPlan.ExplainTree, fnStats)
 		}
 	}
 

@@ -1474,3 +1474,81 @@ func attributionMethodLabel(m pb.ExplainAttributionMethod) string {
 		return ""
 	}
 }
+
+func sanitizeSessionFunctionStatsInPlace(stats *pb.SessionFunctionStats) {
+	for _, fn := range stats.GetFunctions() {
+		if fn == nil {
+			continue
+		}
+		if !isFiniteNonNeg(fn.GetTotalMs()) {
+			fn.TotalMs = 0
+		}
+		if !isFiniteNonNeg(fn.GetMeanMs()) {
+			fn.MeanMs = 0
+		}
+		if !isFiniteNonNeg(fn.GetLastMs()) {
+			fn.LastMs = 0
+		}
+	}
+}
+
+// applyExplainFunctionStats attaches unified per-function execution statistics
+// and handle occupancy from TensorWorker.GetSessionStats to tree. It degrades
+// gracefully when stats are absent or unavailable and preserves any existing
+// DecodeKernelProfile actuals on tree.
+func applyExplainFunctionStats(tree *pb.ExplainTree, stats *pb.SessionFunctionStats) {
+	if tree == nil || stats == nil || stats.GetStatsUnavailable() {
+		return
+	}
+	cp := proto.CloneOf(stats)
+	sanitizeSessionFunctionStatsInPlace(cp)
+	tree.FunctionStats = cp
+}
+
+func explainHasFunctionStats(tree *pb.ExplainTree) bool {
+	if tree == nil {
+		return false
+	}
+	fs := tree.GetFunctionStats()
+	return fs != nil && !fs.GetStatsUnavailable()
+}
+
+func formatSessionTiersSummary(tiers []*pb.TierOccupancyInfo) string {
+	parts := make([]string, 0, len(tiers))
+	for _, t := range tiers {
+		if t == nil || (t.GetHandleCount() == 0 && t.GetBytes() == 0) {
+			continue
+		}
+		b := t.GetBytes()
+		if b > uint64(math.MaxInt64) {
+			b = math.MaxInt64
+		}
+		parts = append(parts, fmt.Sprintf("%s: %d (%s)", t.GetTier(), t.GetHandleCount(), formatExplainBytes(int64(b))))
+	}
+	return strings.Join(parts, ", ")
+}
+
+func formatSessionFunctionsSummary(fns []*pb.FunctionStatsInfo) string {
+	if len(fns) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(fns))
+	for _, fn := range fns {
+		if fn == nil {
+			continue
+		}
+		name := fn.GetName()
+		if name == "" {
+			name = fmt.Sprintf("#%d", fn.GetHandle())
+		}
+		if fn.GetFreed() {
+			name += " [freed]"
+		}
+		if fn.GetCallCount() == 0 {
+			parts = append(parts, fmt.Sprintf("%s (0 calls)", name))
+			continue
+		}
+		parts = append(parts, fmt.Sprintf("%s (%dx, %s mean)", name, fn.GetCallCount(), formatExplainLatency(fn.GetMeanMs())))
+	}
+	return strings.Join(parts, ", ")
+}

@@ -140,6 +140,7 @@ func MergeStaticSites(snaps ...*StaticSiteSnapshot) (*StaticSiteSnapshot, error)
 	var keyRemaps []map[string]string
 	merged.Status.Instances, keyRemaps = mergeFleetInstances(snaps, merged.Plans, merged.Estimates)
 	merged.Status.Workers = mergeWorkerPods(snaps)
+	merged.Status.Sessions = mergeSessionFunctionStats(snaps, keyRemaps)
 	merged.HardwarePlans = mergeHardwarePlans(snaps, keyRemaps)
 	merged.Metadata = normalizeSnapshotMetadata(mergeSnapshotMetadata(snaps))
 	reconcileMergedModelFields(merged.Status, merged.Metadata, merged.Estimates)
@@ -374,6 +375,7 @@ func mergeHardwarePlans(snaps []*StaticSiteSnapshot, keyRemaps []map[string]stri
 				if origKey := planCopy.GetInstanceKey(); origKey != "" && i < len(keyRemaps) {
 					if remapped, ok := keyRemaps[i][origKey]; ok {
 						planCopy.InstanceKey = remapped
+						remapSessionFunctionStatsKey(planCopy.GetExplainTree().GetFunctionStats(), origKey, remapped)
 					}
 				}
 				if merged[modelName] == nil {
@@ -387,6 +389,18 @@ func mergeHardwarePlans(snaps []*StaticSiteSnapshot, keyRemaps []map[string]stri
 		}
 	}
 	return merged
+}
+
+func remapSessionFunctionStatsKey(fs *pb.SessionFunctionStats, origKey, remapped string) {
+	if fs == nil || origKey == "" || remapped == "" || origKey == remapped {
+		return
+	}
+	if fs.GetInstanceKey() == origKey {
+		fs.InstanceKey = remapped
+	}
+	if prefix := origKey + ":"; strings.HasPrefix(fs.GetSessionId(), prefix) {
+		fs.SessionId = remapped + ":" + strings.TrimPrefix(fs.GetSessionId(), prefix)
+	}
 }
 
 func isPreferredMergedHardwarePlan(cand, existing *pb.ModelHardwarePlan) bool {
@@ -415,7 +429,60 @@ func isPreferredMergedHardwarePlan(cand, existing *pb.ModelHardwarePlan) bool {
 	if candHasActuals != existingHasActuals {
 		return candHasActuals
 	}
+	candHasFnStats := explainHasFunctionStats(cand.GetExplainTree())
+	existingHasFnStats := explainHasFunctionStats(existing.GetExplainTree())
+	if candHasFnStats != existingHasFnStats {
+		return candHasFnStats
+	}
 	return len(cand.GetPlacementReasons()) > len(existing.GetPlacementReasons())
+}
+
+func mergeSessionFunctionStats(snaps []*StaticSiteSnapshot, keyRemaps []map[string]string) []*pb.SessionFunctionStats {
+	type sessionMergeKey struct {
+		sessionID   string
+		instanceKey string
+		endpoint    string
+	}
+	seen := make(map[sessionMergeKey]*pb.SessionFunctionStats)
+	for i, snap := range snaps {
+		for _, sess := range snap.Status.GetSessions() {
+			if sess == nil || sess.GetSessionId() == "" {
+				continue
+			}
+			cp := proto.CloneOf(sess)
+			if origKey := cp.GetInstanceKey(); origKey != "" && i < len(keyRemaps) {
+				if remapped, ok := keyRemaps[i][origKey]; ok {
+					remapSessionFunctionStatsKey(cp, origKey, remapped)
+				}
+			}
+			key := sessionMergeKey{
+				sessionID:   cp.GetSessionId(),
+				instanceKey: cp.GetInstanceKey(),
+				endpoint:    cp.GetEndpoint(),
+			}
+			existing := seen[key]
+			if existing == nil || (existing.GetStatsUnavailable() && !cp.GetStatsUnavailable()) {
+				seen[key] = cp
+			}
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]*pb.SessionFunctionStats, 0, len(seen))
+	for _, sess := range seen {
+		out = append(out, sess)
+	}
+	slices.SortFunc(out, func(a, b *pb.SessionFunctionStats) int {
+		return cmp.Or(
+			cmp.Compare(workloadSortOrder(a.GetWorkload()), workloadSortOrder(b.GetWorkload())),
+			cmp.Compare(a.GetModel(), b.GetModel()),
+			cmp.Compare(a.GetSessionId(), b.GetSessionId()),
+			cmp.Compare(a.GetInstanceKey(), b.GetInstanceKey()),
+			cmp.Compare(a.GetEndpoint(), b.GetEndpoint()),
+		)
+	})
+	return out
 }
 
 func hardwarePlanSourceRank(src pb.HardwarePlanSource) int {
