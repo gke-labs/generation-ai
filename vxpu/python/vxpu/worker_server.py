@@ -146,6 +146,8 @@ class _ReadOnlyTensorError(Exception):
 
 class _AliasInfo(Protocol):
     is_write: bool
+    before_set: set[str]
+    after_set: set[str]
 
 
 class _SchemaType(Protocol):
@@ -460,47 +462,101 @@ def _candidate_schemas(
     return []
 
 
+@dataclass(frozen=True)
+class _ReturnAliasing:
+    """Per-return read-only aliasing flags inferred from candidate operator schemas."""
+
+    single: bool = False
+    by_index: tuple[bool, ...] = ()
+
+    def for_item(self, index: int) -> bool:
+        """Reports whether top-level output `index` may alias a read-only input."""
+        if self.single:
+            return True
+        return index < len(self.by_index) and self.by_index[index]
+
+    def any_may_alias(self) -> bool:
+        """Reports whether any output of the operator may alias a read-only input."""
+        return self.single or any(self.by_index)
+
+
+_NO_RETURN_ALIASING = _ReturnAliasing()
+
+
+def _add_alias_sets(ai: _AliasInfo, out: set[str]) -> None:
+    sets = ai.before_set | ai.after_set
+    if sets:
+        out.update(sets)
+    else:
+        # Container parameters omit element alias sets in the Python binding.
+        out.add("*")
+
+
+def _return_aliases_sets(ret: _SchemaReturn, ro_alias_sets: set[str]) -> bool:
+    if not ro_alias_sets or ret.alias_info is None:
+        return False
+    ret_sets = ret.alias_info.before_set | ret.alias_info.after_set
+    if not ret_sets or "*" in ret_sets or "*" in ro_alias_sets:
+        return True
+    return bool(ret_sets & ro_alias_sets)
+
+
 def _reject_read_only_mutation(
     op_name: str,
     op_fn: Callable[..., object],
     args: Sequence[object],
     kwargs: Mapping[str, object],
     ro_tensors: Sequence[torch.Tensor],
-) -> bool:
-    """Rejects in-place mutations on read-only tensors and reports whether the op may alias inputs."""
+) -> _ReturnAliasing:
+    """Rejects in-place mutations on read-only tensors and reports which outputs may alias them."""
     if not ro_tensors:
-        return False
+        return _NO_RETURN_ALIASING
     # aten.set_ can repoint a mutable tensor's storage at a read-only source
     # tensor without annotating source as aliasing in its ATen schema.
     if op_name == "aten.set_" or op_name.startswith("aten.set_."):
         raise _ReadOnlyTensorError(f"cannot use {op_name} with a read-only tensor")
     ro_ids = {id(t) for t in ro_tensors}
-    op_may_alias = False
+    single = False
+    by_index: list[bool] = []
     for schema in _candidate_schemas(op_fn, args, kwargs):
+        ro_alias_sets: set[str] = set()
         pos_params = [a for a in schema.arguments if not a.kwarg_only]
         for idx, val in enumerate(args):
             if idx < len(pos_params):
-                ai = pos_params[idx].alias_info
-                if ai is not None and ai.is_write and _contains_read_only(val, ro_ids):
-                    raise _ReadOnlyTensorError(
-                        f"cannot mutate read-only tensor with {op_name} "
-                        f"(arg {pos_params[idx].name!r})"
-                    )
+                param = pos_params[idx]
+                ai = param.alias_info
+                if ai is not None and _contains_read_only(val, ro_ids):
+                    if ai.is_write:
+                        raise _ReadOnlyTensorError(
+                            f"cannot mutate read-only tensor with {op_name} "
+                            f"(arg {param.name!r})"
+                        )
+                    _add_alias_sets(ai, ro_alias_sets)
         by_name = {a.name: a for a in schema.arguments}
         for k, val in kwargs.items():
             param = by_name.get(k)
             if (
                 param is not None
                 and param.alias_info is not None
-                and param.alias_info.is_write
                 and _contains_read_only(val, ro_ids)
             ):
-                raise _ReadOnlyTensorError(
-                    f"cannot mutate read-only tensor with {op_name} (kwarg {k!r})"
-                )
-        if any(ret.alias_info is not None for ret in schema.returns):
-            op_may_alias = True
-    return op_may_alias
+                if param.alias_info.is_write:
+                    raise _ReadOnlyTensorError(
+                        f"cannot mutate read-only tensor with {op_name} (kwarg {k!r})"
+                    )
+                _add_alias_sets(param.alias_info, ro_alias_sets)
+        if not ro_alias_sets:
+            continue
+        if len(schema.returns) == 1:
+            if _return_aliases_sets(schema.returns[0], ro_alias_sets):
+                single = True
+        elif len(schema.returns) > 1:
+            for ret_idx, ret in enumerate(schema.returns):
+                if _return_aliases_sets(ret, ro_alias_sets):
+                    if len(by_index) <= ret_idx:
+                        by_index.extend([False] * (ret_idx + 1 - len(by_index)))
+                    by_index[ret_idx] = True
+    return _ReturnAliasing(single=single, by_index=tuple(by_index))
 
 
 def _aliases_read_only(
@@ -1014,7 +1070,7 @@ def _execute_run_op(
         slots = [_SlotValue(e.tensor, e.read_only) for e in input_entries]
         args = [a.eval_with_ro(slots, ro_tensors) for a in compiled_args]
         kwargs = {k: v.eval_with_ro(slots, ro_tensors) for k, v in compiled_kwargs}
-        op_may_alias = _reject_read_only_mutation(op_name, op_fn, args, kwargs, ro_tensors)
+        return_aliasing = _reject_read_only_mutation(op_name, op_fn, args, kwargs, ro_tensors)
         if mutated_handles:
             session.prepare_mutation(mutated_handles)
         input_versions = session.handle_versions(ordered_inputs) if can_record else ()
@@ -1037,7 +1093,7 @@ def _execute_run_op(
         )
         return encode_result(
             raw_out, session, enforce_budget=False, created_handles=created,
-            ro_sources=ro_tensors, op_may_alias=op_may_alias, lineage_factory=lineage_factory,
+            ro_sources=ro_tensors, return_aliasing=return_aliasing, lineage_factory=lineage_factory,
         )
     finally:
         raw_out = None
@@ -1326,7 +1382,7 @@ def execute_function(
             args = [a.eval_with_ro(slots, ro_tensors) for a in op.args]
             kwargs = {k: v.eval_with_ro(slots, ro_tensors) for k, v in op.kwargs}
             try:
-                op_may_alias = _reject_read_only_mutation(
+                return_aliasing = _reject_read_only_mutation(
                     op.op_name, op.fn, args, kwargs, ro_tensors
                 )
             except _ReadOnlyTensorError as e:
@@ -1352,13 +1408,17 @@ def execute_function(
                 for offset, item in enumerate(raw_out):
                     slots[op.output_start + offset] = _SlotValue(
                         value=item,
-                        read_only=_value_aliases_read_only(item, ro_tensors, op_may_alias),
+                        read_only=_value_aliases_read_only(
+                            item, ro_tensors, return_aliasing.for_item(offset)
+                        ),
                     )
                 item = None
             else:
                 slots[op.output_start] = _SlotValue(
                     value=raw_out,
-                    read_only=_value_aliases_read_only(raw_out, ro_tensors, op_may_alias),
+                    read_only=_value_aliases_read_only(
+                        raw_out, ro_tensors, return_aliasing.any_may_alias()
+                    ),
                 )
             raw_out = None
             ro_tensors.clear()
@@ -1386,7 +1446,7 @@ def encode_result(
     enforce_budget: bool = True,
     created_handles: list[int] | None = None,
     ro_sources: Sequence[torch.Tensor] = (),
-    op_may_alias: bool = False,
+    return_aliasing: _ReturnAliasing = _NO_RETURN_ALIASING,
     lineage_factory: Callable[[torch.Tensor, tuple[int, ...]], worker_memory.Lineage | None]
     | None = None,
     _path: tuple[int, ...] = (),
@@ -1395,7 +1455,7 @@ def encode_result(
     if value is None:
         return worker_pb2.OpResult(none_val=True)
     if isinstance(value, torch.Tensor):
-        is_ro = _aliases_read_only(value, ro_sources, op_may_alias)
+        is_ro = _aliases_read_only(value, ro_sources, return_aliasing.for_item(0))
         lineage = None if is_ro else (lineage_factory(value, _path) if lineage_factory is not None else None)
         meta = session.store_tensor(
             value, enforce_budget=enforce_budget, read_only=is_ro, lineage=lineage
@@ -1419,7 +1479,7 @@ def encode_result(
                 enforce_budget=enforce_budget,
                 created_handles=created_handles,
                 ro_sources=ro_sources,
-                op_may_alias=op_may_alias,
+                return_aliasing=_ReturnAliasing(single=return_aliasing.for_item(idx)),
                 lineage_factory=lineage_factory,
                 _path=(*_path, idx),
             )
@@ -1436,7 +1496,7 @@ def encode_result(
                 enforce_budget=enforce_budget,
                 created_handles=created_handles,
                 ro_sources=ro_sources,
-                op_may_alias=op_may_alias,
+                return_aliasing=_ReturnAliasing(single=return_aliasing.for_item(idx)),
                 lineage_factory=lineage_factory,
                 _path=(*_path, idx),
             )
