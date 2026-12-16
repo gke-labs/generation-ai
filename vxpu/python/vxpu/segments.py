@@ -49,6 +49,7 @@ from torch.fx.passes.split_module import split_module
 
 if TYPE_CHECKING:
     from .plan import Plan
+    from . import worker_server
 
 HOST_OPS = ("vxpu.moe_experts.default", "vxpu.engram_rows.default")
 
@@ -168,12 +169,12 @@ def _aliases(node):
     return schema is not None and any(r.alias_info is not None for r in schema.returns)
 
 
-def split_at_host_ops(gm):
+def split_at_host_ops(gm: torch.fx.GraphModule) -> tuple[torch.fx.GraphModule, list[str]]:
     """Cut gm at every host-op node. Returns (split GraphModule, names of
     the submodules that hold a host op and must stay eager)."""
     functionalize_host_outputs(gm)
     segment = 0
-    part = {}
+    part: dict[torch.fx.Node, int] = {}
     for node in gm.graph.nodes:
         if node.op == "call_function" and str(node.target) in HOST_OPS:
             part[node] = 2 * segment + 1  # a segment of its own
@@ -192,18 +193,23 @@ def split_at_host_ops(gm):
         keep_original_order=True,
         keep_original_node_name=True,
     )
-    host = []
+    host: list[str] = []
     for name, sub in segments_of(split):
-        if any(n.op == "call_function" and str(n.target) in HOST_OPS for n in sub.graph.nodes):
+        if isinstance(sub, torch.fx.GraphModule) and any(
+            n.op == "call_function" and str(n.target) in HOST_OPS for n in sub.graph.nodes
+        ):
             host.append(name)
     return split, host
 
 
-def segments_of(split):
-    """The (name, GraphModule) segments of a split module, in call order
+def segments_of(split: torch.fx.GraphModule) -> list[tuple[str, torch.nn.Module]]:
+    """The (name, segment module) children of a split module, in call order
     (its other children are the attribute holders split_module creates)."""
-    return [(name, sub) for name, sub in split.named_children()
-            if name.startswith("submod_") and isinstance(getattr(sub, "_orig_mod", sub), torch.fx.GraphModule)]
+    out: list[tuple[str, torch.nn.Module]] = []
+    for name, sub in split.named_children():
+        if name.startswith("submod_") and isinstance(getattr(sub, "_orig_mod", sub), torch.fx.GraphModule):
+            out.append((name, sub))
+    return out
 
 
 def call_host_ops_directly(sub):
@@ -266,8 +272,13 @@ def check_program(program: plan_pb2.Program, device: str, aoti_cache_dir: str) -
                 raise ValueError(
                     f"segment {name!r} requires CUDA graph capture (SEGMENT_RUN_CAPTURED) on non-CUDA device {device!r}"
                 )
+            if not (is_cuda or device == "cpu"):
+                raise ValueError(
+                    f"segment {name!r} requires a CPU or CUDA device for compiled AOTInductor package, got {device!r}"
+                )
+            from . import worker_server
             key = seg.package_key
-            if not key or key != key.strip() or "/" in key or "\\" in key or key in (".", ".."):
+            if not key or not worker_server.PACKAGE_KEY_RE.fullmatch(key):
                 raise ValueError(f"segment {name!r} requires a valid package_key, got {key!r}")
             required.append((name, key))
             continue
@@ -363,6 +374,8 @@ def apply_plan(
     aoti_cache_dir: str,
     direct: bool = True,
     plan: Plan | None = None,
+    worker: worker_server.TensorWorkerServicer | None = None,
+    worker_session_id: str | None = None,
 ) -> segment_runner.SegmentRunner:
     """Splits gm at host ops and builds a SegmentRunner strictly from program.segments."""
     check_program(program, device, aoti_cache_dir)
@@ -431,9 +444,24 @@ def apply_plan(
             xla_compiled += 1
             continue
 
-        from . import aoti
+        from . import aoti, worker_server
         args = aoti.example_args(split, name, sub, device)
-        runner = aoti.open_package(aoti_cache_dir, seg.package_key)
+        if worker is not None and worker_session_id is not None:
+            _, pkg_fn = worker.load_compiled_function_local(
+                worker_session_id,
+                aoti_cache_dir,
+                seg.package_key,
+                name=name,
+                protect=True,
+            )
+        else:
+            pkg_fn = worker_server.load_compiled_function(
+                aoti_cache_dir,
+                seg.package_key,
+                name,
+                worker_server.resolve_device(device),
+            )
+        runner = pkg_fn.call_unpacked
         static = aoti.static_arguments(split, name)
         if seg.run == plan_pb2.SEGMENT_RUN_CAPTURED:
             wrapped: torch.nn.Module = aoti.GraphedSegment(name, sub, static, runner, pool, example_args=args)

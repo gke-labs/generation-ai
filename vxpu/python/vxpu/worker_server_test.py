@@ -1208,6 +1208,174 @@ class TestWorkerServicerGRPC(unittest.TestCase):
         assert isinstance(fn_obj, worker_server._AOTIPackageFunction)  # pyright: ignore[reportPrivateUsage]
         self.assertIsNone(fn_obj._loader)  # pyright: ignore[reportPrivateUsage]
 
+    def test_managed_serving_step_rebind_and_protection(self) -> None:
+        # Lazy default_device avoids eager TPU/XLA initialization during __init__.
+        with mock.patch.dict(sys.modules, {"torch_xla": None}):
+            lazy = worker_server.TensorWorkerServicer(default_device="tpu", keep_alive_s=0)
+            try:
+                with self.assertRaisesRegex(RuntimeError, "torch_xla"):
+                    _ = lazy.default_device
+            finally:
+                lazy.close()
+
+        engine_lock = threading.Lock()
+        sid, _ = self.servicer.open_session("cpu", managed=True, engine_lock=engine_lock)
+        weight = torch.arange(8, dtype=torch.float32).reshape(2, 4)
+        kv = torch.zeros((2, 4), dtype=torch.float32)
+        h_weight = self.servicer.register_tensor(sid, weight, read_only=True, protect=True)
+        h_kv = self.servicer.register_tensor(sid, kv, read_only=True, protect=True)
+        rebound_kv = torch.full((2, 4), 5.0, dtype=torch.float32)
+
+        def _step_with_rebind(input_ids: torch.Tensor, cache_pos: torch.Tensor) -> torch.Tensor:
+            # Acquires session.lock via rebind_tensor inside the step; must not deadlock.
+            self.servicer.rebind_tensor(sid, h_kv, rebound_kv, allow_read_only=True)
+            return input_ids.float() + cache_pos.float().unsqueeze(0)
+
+        h_step = self.servicer.register_step_function(sid, "decode", _step_with_rebind, protect=True)
+
+        # Both in-process invoke_serving_step and gRPC CallFunction succeed without deadlock.
+        with engine_lock:
+            local_out = self.servicer.invoke_serving_step(
+                sid, h_step, torch.tensor([[2]]), torch.tensor([3])
+            )
+        torch.testing.assert_close(local_out, torch.tensor([[5.0]]))
+
+        h_ids = self._put_tensor(sid, torch.tensor([[4]], dtype=torch.long)).handle
+        h_pos = self._put_tensor(sid, torch.tensor([6], dtype=torch.long)).handle
+        rpc_out = self.stub.CallFunction(
+            worker_pb2.CallFunctionRequest(session_id=sid, handle=h_step, input_handles=[h_ids, h_pos])
+        )
+        torch.testing.assert_close(self._get_tensor(sid, rpc_out.outputs[0].handle), torch.tensor([[10.0]]))
+        torch.testing.assert_close(self._get_tensor(sid, h_kv), rebound_kv)
+
+        # Default rebind rejects read-only handles; external teardown and KV mutation fail.
+        with self.assertRaises(ValueError):
+            self.servicer.rebind_tensor(sid, h_weight, torch.ones((2, 4)))
+        for call in (
+            lambda: self.stub.CloseSession(worker_pb2.CloseSessionRequest(session_id=sid)),
+            lambda: self.stub.FreeTensors(worker_pb2.FreeTensorsRequest(session_id=sid, handles=[h_kv])),
+            lambda: self.stub.FreeFunctions(worker_pb2.FreeFunctionsRequest(session_id=sid, handles=[h_step])),
+            lambda: self.stub.RunOp(
+                worker_pb2.RunOpRequest(
+                    session_id=sid,
+                    op="aten.add_.Scalar",
+                    args=[worker_pb2.OpArg(tensor_handle=h_kv), worker_pb2.OpArg(float_val=1.0)],
+                )
+            ),
+        ):
+            with self.assertRaises(grpc.RpcError) as ctx:
+                call()
+            self.assertEqual(ctx.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+
+        # Managed sessions skip spill_session, and pinned protect=True handles stay on DEVICE
+        # under device_budget_bytes while unpinned lineage dependents drop and are protected before KV mutation.
+        self.assertEqual(self.servicer.spill_session(sid), 0)
+        budget_srv = worker_server.TensorWorkerServicer(
+            default_device="cpu",
+            keep_alive_s=0,
+            swap_config=worker_memory.SwapConfig(
+                device_budget_bytes=64,
+                host_swap_bandwidth_bps=1.0,
+                disk_swap_bandwidth_bps=1.0,
+            ),
+        )
+        try:
+            b_sid, _ = budget_srv.open_session("cpu", managed=True)
+            live_kv = torch.full((64,), 5.0, dtype=torch.float32)
+            b_kv = budget_srv.register_tensor(b_sid, live_kv, read_only=True, protect=True)
+            b_sess = budget_srv._sessions[b_sid]  # pyright: ignore[reportPrivateUsage]
+            b_derived = int(
+                b_sess.store_tensor(
+                    live_kv + 1.0,
+                    enforce_budget=False,
+                    read_only=False,
+                    lineage=worker_memory.Lineage(
+                        producer="aten.add.Scalar",
+                        inputs=((b_kv, 0),),
+                        recompute=lambda xs: xs[0] + 1.0,
+                        compute_s=0.0,
+                    ),
+                ).handle
+            )
+            budget_srv.memory.enforce_budgets()
+            self.assertEqual(budget_srv.memory.handle_tier(b_sid, b_kv), worker_memory.Tier.DEVICE)
+            self.assertEqual(budget_srv.memory.handle_tier(b_sid, b_derived), worker_memory.Tier.DROPPED)
+            expected_derived = live_kv + 1.0
+            budget_srv.prepare_mutation_local(b_sid, [b_kv])
+            live_kv.zero_()
+            torch.testing.assert_close(budget_srv.memory.get_resident(b_sid, b_derived), expected_derived)
+        finally:
+            budget_srv.close()
+
+        # Closing session while GetTensor or CallFunction waits on engine_lock aborts with NOT_FOUND.
+        ran_after_close = False
+
+        def _should_not_run(_ids: torch.Tensor, _pos: torch.Tensor) -> torch.Tensor:
+            nonlocal ran_after_close
+            ran_after_close = True
+            return torch.zeros((1, 1))
+
+        h_race = self.servicer.register_step_function(sid, "race", _should_not_run, protect=True)
+        race_errs: list[grpc.StatusCode] = []
+
+        def _invoke_race(call_fn: Callable[[], object]) -> None:
+            try:
+                call_fn()
+            except grpc.RpcError as exc:
+                race_errs.append(exc.code())
+
+        with engine_lock:
+            t1 = threading.Thread(
+                target=_invoke_race,
+                args=(
+                    lambda: self.stub.CallFunction(
+                        worker_pb2.CallFunctionRequest(
+                            session_id=sid, handle=h_race, input_handles=[h_ids, h_pos]
+                        )
+                    ),
+                ),
+            )
+            t2 = threading.Thread(
+                target=_invoke_race,
+                args=(
+                    lambda: self.stub.GetTensor(
+                        worker_pb2.GetTensorRequest(session_id=sid, handle=h_kv)
+                    ),
+                ),
+            )
+            t1.start()
+            t2.start()
+            time.sleep(0.05)
+            freed_t, freed_f = self.servicer.close_session_local(sid)
+        t1.join(timeout=5.0)
+        t2.join(timeout=5.0)
+        self.assertEqual(race_errs, [grpc.StatusCode.NOT_FOUND, grpc.StatusCode.NOT_FOUND])
+        self.assertFalse(ran_after_close)
+        self.assertGreaterEqual(freed_t, 2)
+        self.assertEqual(freed_f, 2)
+
+        # ExecutorServicer._reap_idle_once treats TensorWorker RPC activity as engine use.
+        from vxpu import server as vxpu_server
+
+        exec_srv = vxpu_server.ExecutorServicer(device="cpu", keep_alive_s=1)
+        orig_worker = exec_srv.worker
+        try:
+            stale = time.time() - 10.0
+            exec_srv.last_used = stale
+            act, _ = self.servicer.rpc_activity()
+            self.assertGreater(act, 0.0)
+            exec_srv.worker = self.servicer
+            with (
+                mock.patch.object(exec_srv, "engine", object()),
+                mock.patch.object(exec_srv, "_drop_engine") as drop_mock,
+            ):
+                _, seen_act = exec_srv._reap_idle_once(0, 0.0)  # pyright: ignore[reportPrivateUsage]
+                self.assertEqual(seen_act, act)
+                self.assertGreater(exec_srv.last_used, stale)
+                drop_mock.assert_not_called()
+        finally:
+            orig_worker.close()
+
 
 @unittest.skipUnless(_has_torch, "requires torch")
 class TestWorkerServicerXLA(unittest.TestCase):
