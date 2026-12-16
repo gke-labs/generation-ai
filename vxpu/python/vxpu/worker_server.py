@@ -2528,6 +2528,63 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
             with torch.no_grad():
                 return step_fn(input_ids, cache_position)
 
+    def GetWorkerStatus(
+        self,
+        request: worker_pb2.GetWorkerStatusRequest,
+        context: grpc.ServicerContext,
+    ) -> worker_pb2.GetWorkerStatusResponse:
+        """Reports the worker's active session count and live per-tier tensor occupancy."""
+        del request, context
+        with self._lock:
+            active_sessions = len(self._sessions)
+        stats = self._memory.stats()
+        cfg = self._memory.config
+        tiers = [
+            worker_pb2.MemoryTierInfo(
+                tier=worker_pb2.MEMORY_TIER_DEVICE,
+                used_bytes=stats.device_bytes,
+                budget_bytes=cfg.device_budget_bytes,
+                handle_count=stats.device_handles,
+                evictions=0,
+                faults=0,
+            ),
+            worker_pb2.MemoryTierInfo(
+                tier=worker_pb2.MEMORY_TIER_HOST,
+                used_bytes=stats.host_bytes,
+                budget_bytes=cfg.host_budget_bytes,
+                handle_count=stats.host_handles,
+                evictions=stats.evictions_to_host,
+                faults=stats.faults_from_host,
+            ),
+            worker_pb2.MemoryTierInfo(
+                tier=worker_pb2.MEMORY_TIER_DISK,
+                used_bytes=stats.disk_bytes,
+                handle_count=stats.disk_handles,
+                evictions=stats.evictions_to_disk,
+                faults=stats.faults_from_disk,
+            ),
+            worker_pb2.MemoryTierInfo(
+                tier=worker_pb2.MEMORY_TIER_BLOB,
+                used_bytes=stats.blob_bytes,
+                handle_count=stats.blob_handles,
+                evictions=stats.clean_evictions,
+                faults=stats.faults_from_blob,
+            ),
+            worker_pb2.MemoryTierInfo(
+                tier=worker_pb2.MEMORY_TIER_DROPPED,
+                used_bytes=0,
+                handle_count=stats.dropped_handles,
+                evictions=stats.evictions_by_drop,
+                faults=stats.rematerializations,
+            ),
+        ]
+        return worker_pb2.GetWorkerStatusResponse(
+            device=str(self.default_device),
+            active_sessions=active_sessions,
+            shared_device_weights=stats.shared_device_weights,
+            tiers=tiers,
+        )
+
 
 def create_server(
     max_workers: int = 10,

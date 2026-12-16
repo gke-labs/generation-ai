@@ -1041,6 +1041,118 @@ class TestWorkerTieredSwapping(unittest.TestCase):
                 server.stop(grace=1)
                 servicer.close()
 
+    def test_get_worker_status_across_tiers(self) -> None:
+        w = torch.linspace(-2.0, 2.0, 64 * 64, dtype=torch.float32).reshape(64, 64)
+        tensor_bytes = w.numel() * w.element_size()
+        with tempfile.TemporaryDirectory() as blob_tmp, tempfile.TemporaryDirectory() as spill_tmp:
+            digest = _write_safetensors(Path(blob_tmp), {"w": w})
+            blob = worker_pb2.WeightBlob(sha256=digest, filename="model.safetensors")
+            cfg = worker_memory.SwapConfig(
+                device_budget_bytes=tensor_bytes,
+                host_budget_bytes=tensor_bytes,
+                spill_dir=spill_tmp,
+                host_swap_bandwidth_bps=1e6,
+                disk_swap_bandwidth_bps=5e5,
+            )
+            server, servicer, channel, stub = _start_worker("cpu", cfg, blob_dir=blob_tmp)
+            try:
+                empty = stub.GetWorkerStatus(worker_pb2.GetWorkerStatusRequest())
+                self.assertEqual(empty.device, "cpu")
+                self.assertEqual(empty.active_sessions, 0)
+                self.assertEqual(empty.shared_device_weights, 0)
+                self.assertEqual(
+                    [t.tier for t in empty.tiers],
+                    [
+                        worker_pb2.MEMORY_TIER_DEVICE,
+                        worker_pb2.MEMORY_TIER_HOST,
+                        worker_pb2.MEMORY_TIER_DISK,
+                        worker_pb2.MEMORY_TIER_BLOB,
+                        worker_pb2.MEMORY_TIER_DROPPED,
+                    ],
+                )
+                self.assertTrue(empty.tiers[0].HasField("budget_bytes"))
+                self.assertEqual(empty.tiers[0].budget_bytes, tensor_bytes)
+                self.assertTrue(empty.tiers[1].HasField("budget_bytes"))
+                self.assertEqual(empty.tiers[1].budget_bytes, tensor_bytes)
+                for idx in (2, 3, 4):
+                    self.assertFalse(empty.tiers[idx].HasField("budget_bytes"))
+
+                sid_a = stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+                sid_b = stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+
+                # Load the same read-only weight into both sessions: 2 device handles, 1 shared weight.
+                h_w_a = stub.LoadModelWeights(
+                    worker_pb2.LoadModelWeightsRequest(
+                        session_id=sid_a, artifact="org/m:main", blobs=[blob]
+                    )
+                ).weights[0].tensor.handle
+                stub.LoadModelWeights(
+                    worker_pb2.LoadModelWeightsRequest(
+                        session_id=sid_b, artifact="org/m:main", blobs=[blob]
+                    )
+                )
+                loaded = stub.GetWorkerStatus(worker_pb2.GetWorkerStatusRequest())
+                by_tier = {t.tier: t for t in loaded.tiers}
+                self.assertEqual(loaded.active_sessions, 2)
+                self.assertEqual(loaded.shared_device_weights, 1)
+                self.assertEqual(by_tier[worker_pb2.MEMORY_TIER_DEVICE].used_bytes, tensor_bytes)
+                self.assertEqual(by_tier[worker_pb2.MEMORY_TIER_DEVICE].handle_count, 2)
+
+                # Derive a cheap relu tensor from w, then push across all five tiers simultaneously:
+                # w -> BLOB, h_relu -> DROPPED, t1 -> DISK, t2 -> HOST, t3 -> DEVICE.
+                h_relu = _run_op(stub, sid_a, "aten.relu.default", _h(h_w_a))
+                for val in (1.0, 2.0, 3.0):
+                    _put(stub, sid_a, torch.full_like(w, val))
+
+                spilled = stub.GetWorkerStatus(worker_pb2.GetWorkerStatusRequest())
+                by_tier = {t.tier: t for t in spilled.tiers}
+                self.assertEqual(spilled.active_sessions, 2)
+                self.assertEqual(spilled.shared_device_weights, 0)
+                self.assertEqual(by_tier[worker_pb2.MEMORY_TIER_DEVICE].used_bytes, tensor_bytes)
+                self.assertEqual(by_tier[worker_pb2.MEMORY_TIER_DEVICE].handle_count, 1)
+                self.assertEqual(by_tier[worker_pb2.MEMORY_TIER_HOST].used_bytes, tensor_bytes)
+                self.assertEqual(by_tier[worker_pb2.MEMORY_TIER_HOST].handle_count, 1)
+                self.assertGreaterEqual(by_tier[worker_pb2.MEMORY_TIER_HOST].evictions, 1)
+                self.assertEqual(by_tier[worker_pb2.MEMORY_TIER_DISK].used_bytes, tensor_bytes)
+                self.assertEqual(by_tier[worker_pb2.MEMORY_TIER_DISK].handle_count, 1)
+                self.assertEqual(by_tier[worker_pb2.MEMORY_TIER_DISK].evictions, 1)
+                self.assertEqual(by_tier[worker_pb2.MEMORY_TIER_BLOB].used_bytes, tensor_bytes)
+                self.assertEqual(by_tier[worker_pb2.MEMORY_TIER_BLOB].handle_count, 2)
+                self.assertEqual(by_tier[worker_pb2.MEMORY_TIER_BLOB].evictions, 1)
+                self.assertEqual(by_tier[worker_pb2.MEMORY_TIER_DROPPED].used_bytes, 0)
+                self.assertEqual(by_tier[worker_pb2.MEMORY_TIER_DROPPED].handle_count, 1)
+                self.assertEqual(by_tier[worker_pb2.MEMORY_TIER_DROPPED].evictions, 1)
+
+                # Faulting h_relu reloads w from blob and rematerializes h_relu from lineage.
+                torch.testing.assert_close(_get(stub, sid_a, h_relu), torch.relu(w))
+                remat = stub.GetWorkerStatus(worker_pb2.GetWorkerStatusRequest())
+                by_tier = {t.tier: t for t in remat.tiers}
+                self.assertEqual(by_tier[worker_pb2.MEMORY_TIER_DROPPED].used_bytes, 0)
+                self.assertEqual(by_tier[worker_pb2.MEMORY_TIER_DROPPED].handle_count, 0)
+                self.assertEqual(by_tier[worker_pb2.MEMORY_TIER_DROPPED].faults, 1)
+                self.assertGreaterEqual(by_tier[worker_pb2.MEMORY_TIER_BLOB].faults, 1)
+
+                # Faulting the shared weight back onto device restores shared_device_weights.
+                self.assertTrue(torch.equal(_get(stub, sid_a, h_w_a), w))
+                reloaded = stub.GetWorkerStatus(worker_pb2.GetWorkerStatusRequest())
+                by_tier = {t.tier: t for t in reloaded.tiers}
+                self.assertEqual(reloaded.shared_device_weights, 1)
+                self.assertEqual(by_tier[worker_pb2.MEMORY_TIER_BLOB].used_bytes, 0)
+                self.assertEqual(by_tier[worker_pb2.MEMORY_TIER_BLOB].handle_count, 0)
+
+                stub.CloseSession(worker_pb2.CloseSessionRequest(session_id=sid_a))
+                stub.CloseSession(worker_pb2.CloseSessionRequest(session_id=sid_b))
+                closed = stub.GetWorkerStatus(worker_pb2.GetWorkerStatusRequest())
+                self.assertEqual(closed.active_sessions, 0)
+                self.assertEqual(closed.shared_device_weights, 0)
+                for tier in closed.tiers:
+                    self.assertEqual(tier.used_bytes, 0)
+                    self.assertEqual(tier.handle_count, 0)
+            finally:
+                channel.close()
+                server.stop(grace=1)
+                servicer.close()
+
 
 if _has_torch:
 
