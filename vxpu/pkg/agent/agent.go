@@ -668,6 +668,7 @@ func (s *Server) procMgr() *processManager {
 		if s.childStderr != nil {
 			s.procs.childStderr = s.childStderr
 		}
+		s.procs.tpuChipCount = s.probeTPUChipCount
 	}
 	return s.procs
 }
@@ -1209,6 +1210,14 @@ func isGoogleTPUDevice(vendor, device, class string) (bool, bool) {
 		return false, true
 	}
 	return false, false
+}
+
+func (s *Server) probeTPUChipCount(ctx context.Context) int32 {
+	tpuCount, _ := s.probeVFIOTPUs(ctx)
+	if tpuCount == 0 {
+		tpuCount, _ = s.probeAccelTPUs(ctx)
+	}
+	return tpuCount
 }
 
 func (s *Server) probeTPUs(ctx context.Context, resp *pb.Probe) {

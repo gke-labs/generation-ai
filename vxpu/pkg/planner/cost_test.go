@@ -314,6 +314,18 @@ func TestPredict_MultiChipTPUICICollectiveCost(t *testing.T) {
 		if sp.ChipCount != tc.tp || sp.TensorParallelDegree != tc.tp || sp.Topology != tc.topo || len(sp.TensorRules) == 0 {
 			t.Errorf("%s: unexpected ShardingPlan: %+v", tc.name, sp)
 		}
+		var sawStaticKV, sawPagedKV bool
+		for _, r := range sp.TensorRules {
+			if r.Pattern == "key_cache_*" {
+				sawStaticKV = true
+			}
+			if r.Pattern == "k_pool" {
+				sawPagedKV = true
+			}
+		}
+		if !sawStaticKV || !sawPagedKV {
+			t.Errorf("%s: expected static and paged KV cache sharding rules, got %+v", tc.name, sp.TensorRules)
+		}
 		if tc.plan.Prediction.Parts["ici"] <= 0 || tc.plan.CostModel.ICICollectiveMs != tc.plan.Prediction.Parts["ici"] {
 			t.Errorf("%s: expected positive ICI cost matching CostModel, parts=%v cm=%+v", tc.name, tc.plan.Prediction.Parts, tc.plan.CostModel)
 		}

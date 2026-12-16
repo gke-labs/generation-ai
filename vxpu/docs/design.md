@@ -1175,8 +1175,30 @@ hop latency, and message volume over effective ICI bandwidth.
 
 The planner encodes the chosen device mesh and per-tensor partition rules in
 the plan file's sharding plan and folds that sharding plan into the canonical
-plan hash. Recording explicit mesh axes and tensor partition specifications in
-Go keeps future Python SPMD executors free of sharding heuristics.
+plan hash. The rules explicitly partition projection weights, embedding and
+language-model head weights, and both static and paged KV cache tensors along
+the model mesh axis. Recording explicit mesh axes and tensor partition rules in
+Go keeps the Python SPMD executor free of sharding heuristics.
+
+**Single-host multi-chip PyTorch/XLA SPMD execution (#1183).** Multi-chip
+single-host Cloud TPU serving runs one Python executor process across all chips
+on a 4-chip or 8-chip host using PyTorch/XLA SPMD. The router sets
+`PJRT_DEVICE=TPU` on TPU executor pods and adds `XLA_USE_SPMD=1` on multi-chip
+pods so the runtime initializes in SPMD mode from startup. The agent preserves
+inherited TPU environment variables and supplies the same defaults for
+supervised child processes on TPU hosts when the environment leaves them unset.
+
+The Python executor keeps `torch_xla` strictly optional so CPU and CUDA hosts
+incur no XLA dependency, and it refuses sharding plans on non-XLA devices.
+Before initializing the XLA device, the engine enables SPMD mode, verifies the
+visible chip count against the plan, and builds the planned device mesh. As
+weights stream onto the TPU, the engine applies the first matching planner rule
+to each tensor, replicates unmatched tensors, and flushes XLA barriers
+periodically so models larger than one chip's HBM partition across chips during
+loading rather than exhausting chip 0. The engine partitions static and paged
+KV caches with the same rules, replicates step inputs across the mesh, and runs
+compiled OpenXLA prefill and decode graphs while XLA GSPMD inserts cross-chip
+ICI collectives.
 
 **Machine discovery and verification (#663).** The coordinator queries the
 agent (`DescribeMachine`) to learn the machine's hardware facts and the

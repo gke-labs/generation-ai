@@ -323,6 +323,13 @@ func defaultTPUTensorParallelRules() []*planpb.TensorShardingRule {
 		{Pattern: "*.up_proj.weight", PartitionSpec: []string{"model", ""}},
 		{Pattern: "*.down_proj.weight", PartitionSpec: []string{"", "model"}},
 		{Pattern: "lm_head.weight", PartitionSpec: []string{"model", ""}},
+		{Pattern: "*.lm_head.weight", PartitionSpec: []string{"model", ""}},
+		{Pattern: "key_cache_*", PartitionSpec: []string{"", "model", "", ""}},
+		{Pattern: "value_cache_*", PartitionSpec: []string{"", "model", "", ""}},
+		{Pattern: "*.key_cache_*", PartitionSpec: []string{"", "model", "", ""}},
+		{Pattern: "*.value_cache_*", PartitionSpec: []string{"", "model", "", ""}},
+		{Pattern: "k_pool", PartitionSpec: []string{"", "", "model", "", ""}},
+		{Pattern: "v_pool", PartitionSpec: []string{"", "", "model", "", ""}},
 	}
 }
 

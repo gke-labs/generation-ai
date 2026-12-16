@@ -1841,3 +1841,68 @@ func TestStartProcess_TLSDir(t *testing.T) {
 		t.Errorf("plain serving child args = %q, want no --tls-dir", out)
 	}
 }
+
+func TestStartProcess_TPUEnvironment(t *testing.T) {
+	ctx := t.Context()
+	t.Setenv("PJRT_DEVICE", "")
+	t.Setenv("XLA_USE_SPMD", "")
+	t.Setenv("TPU_CHIPS_PER_HOST_BOUNDS", "2,2,1")
+
+	waitOutput := func(srv *Server, id string) string {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			st, err := srv.GetProcess(ctx, &pb.GetProcessRequest{Id: id})
+			if err != nil {
+				t.Fatalf("GetProcess(%s): %v", id, err)
+			}
+			if st.GetStatus().GetState() != "running" {
+				return st.GetStatus().GetOutput()
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for process %s", id)
+		return ""
+	}
+
+	// Ensure tests start with PJRT_DEVICE and XLA_USE_SPMD unset rather than empty.
+	if err := os.Unsetenv("PJRT_DEVICE"); err != nil {
+		t.Fatalf("Unsetenv(PJRT_DEVICE): %v", err)
+	}
+	if err := os.Unsetenv("XLA_USE_SPMD"); err != nil {
+		t.Fatalf("Unsetenv(XLA_USE_SPMD): %v", err)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		chips    int32
+		wantLine string
+	}{
+		{"non-tpu", 0, "PJRT= SPMD= BOUNDS=2,2,1"},
+		{"tpu-1chip", 1, "PJRT=TPU SPMD= BOUNDS=2,2,1"},
+		{"tpu-4chip", 4, "PJRT=TPU SPMD=1 BOUNDS=2,2,1"},
+		{"tpu-8chip", 8, "PJRT=TPU SPMD=1 BOUNDS=2,2,1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := NewServer("", t.TempDir(), nil)
+			defer srv.Stop()
+			srv.Host = "127.0.0.1"
+			srv.Processes = map[string]ProcessConfig{
+				"env": {
+					Binary: "sh",
+					Args:   []string{"-c", `printf "PJRT=%s SPMD=%s BOUNDS=%s\n" "$PJRT_DEVICE" "$XLA_USE_SPMD" "$TPU_CHIPS_PER_HOST_BOUNDS"`},
+				},
+			}
+			pm := srv.procMgr()
+			pm.tpuChipCount = func(context.Context) int32 { return tc.chips }
+
+			if _, err := srv.StartProcess(ctx, &pb.StartProcessRequest{Id: tc.name, Process: "env"}); err != nil {
+				t.Fatalf("StartProcess: %v", err)
+			}
+			got := strings.TrimSpace(waitOutput(srv, tc.name))
+			if got != tc.wantLine {
+				t.Errorf("child env = %q, want %q", got, tc.wantLine)
+			}
+		})
+	}
+}

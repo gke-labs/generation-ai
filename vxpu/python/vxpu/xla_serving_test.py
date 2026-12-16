@@ -35,16 +35,103 @@ from .fixtures import tiny_qwen3_moe
 class _FakeTorchXLA(ModuleType):
     """Minimal torch_xla stand-in backed by CPU tensors for non-TPU CI."""
 
-    def __init__(self) -> None:
+    def __init__(self, events: list[str] | None = None) -> None:
         super().__init__("torch_xla")
         self.sync_calls: list[bool] = []
+        self._events = events
 
     def device(self, index: int | None = None) -> torch.device:
         del index
+        if self._events is not None:
+            self._events.append("device")
         return torch.device("cpu")
 
     def sync(self, wait: bool = False) -> None:
         self.sync_calls.append(wait)
+
+
+class _FakeTorchXLARuntime(ModuleType):
+    """Minimal torch_xla.runtime stand-in for non-TPU SPMD tests."""
+
+    def __init__(self, chip_count: int, events: list[str]) -> None:
+        super().__init__("torch_xla.runtime")
+        self._chip_count = chip_count
+        self._events = events
+        self.spmd_enabled = False
+
+    def is_spmd(self) -> bool:
+        return self.spmd_enabled
+
+    def use_spmd(self) -> None:
+        self.spmd_enabled = True
+        self._events.append("use_spmd")
+
+    def global_runtime_device_count(self) -> int:
+        return self._chip_count
+
+
+class _FakeMesh:
+    """Records mesh arguments passed to torch_xla.distributed.spmd.Mesh."""
+
+    def __init__(
+        self,
+        device_ids: Any,
+        mesh_shape: tuple[int, ...],
+        axis_names: tuple[str, ...],
+    ) -> None:
+        self.device_ids = list(device_ids)
+        self.mesh_shape = mesh_shape
+        self.axis_names = axis_names
+
+
+class _FakeTorchXLASPMD(ModuleType):
+    """Minimal torch_xla.distributed.spmd stand-in recording Mesh and mark_sharding calls."""
+
+    def __init__(self) -> None:
+        super().__init__("torch_xla.distributed.spmd")
+        self.meshes: list[_FakeMesh] = []
+        self.global_mesh: _FakeMesh | None = None
+        self.marks: list[tuple[int, _FakeMesh, tuple[str | None, ...]]] = []
+
+    def Mesh(
+        self,
+        device_ids: Any,
+        mesh_shape: tuple[int, ...],
+        axis_names: tuple[str, ...],
+    ) -> _FakeMesh:
+        mesh = _FakeMesh(device_ids, mesh_shape, axis_names)
+        self.meshes.append(mesh)
+        return mesh
+
+    def set_global_mesh(self, mesh: _FakeMesh) -> None:
+        self.global_mesh = mesh
+
+    def mark_sharding(
+        self,
+        tensor: torch.Tensor,
+        mesh: _FakeMesh,
+        partition_spec: tuple[str | None, ...],
+    ) -> torch.Tensor:
+        self.marks.append((id(tensor), mesh, partition_spec))
+        return tensor
+
+
+def _tpu_4chip_sharding_plan() -> plan_pb2.ShardingPlan:
+    """Returns a 4-chip 2x2 tensor-parallel ShardingPlan with representative rules."""
+    return plan_pb2.ShardingPlan(
+        strategy=plan_pb2.SHARDING_STRATEGY_TENSOR_PARALLEL,
+        chip_count=4,
+        topology="2x2",
+        mesh_shape=[4],
+        mesh_axes=["model"],
+        tensor_parallel_degree=4,
+        tensor_rules=[
+            plan_pb2.TensorShardingRule(pattern="*.q_proj.weight", partition_spec=["model", ""]),
+            plan_pb2.TensorShardingRule(pattern="*.o_proj.weight", partition_spec=["", "model"]),
+            plan_pb2.TensorShardingRule(pattern="key_cache_*", partition_spec=["", "model", "", ""]),
+            plan_pb2.TensorShardingRule(pattern="k_pool", partition_spec=["", "", "model", "", ""]),
+        ],
+    )
 
 
 class _FusedAddRMSNormModule(torch.nn.Module):
@@ -185,6 +272,116 @@ class XLAServingTest(unittest.TestCase):
                 self.assertEqual(tpu_tokens, ref_tokens)
                 self.assertGreaterEqual(len(fake_xla.sync_calls), 4)
                 self.assertTrue(all(fake_xla.sync_calls))
+
+            # Exercise multi-chip SPMD sharding over the same exported artifact and reference.
+            spmd_pf = plan_pb2.PlanFile()
+            spmd_pf.CopyFrom(xla_pf)
+            spmd_pf.sharding.CopyFrom(_tpu_4chip_sharding_plan())
+
+            events: list[str] = []
+            spmd_xla = _FakeTorchXLA(events=events)
+            fake_runtime = _FakeTorchXLARuntime(chip_count=4, events=events)
+            fake_spmd = _FakeTorchXLASPMD()
+            fake_dist = ModuleType("torch_xla.distributed")
+            setattr(fake_dist, "spmd", fake_spmd)
+            setattr(spmd_xla, "runtime", fake_runtime)
+            setattr(spmd_xla, "distributed", fake_dist)
+            spmd_modules = {
+                "torch_xla": spmd_xla,
+                "torch_xla.runtime": fake_runtime,
+                "torch_xla.distributed": fake_dist,
+                "torch_xla.distributed.spmd": fake_spmd,
+            }
+            compile_backends.clear()
+            with (
+                mock.patch.dict(sys.modules, spmd_modules),
+                mock.patch.object(torch, "compile", side_effect=_fake_compile),
+            ):
+                from . import server as server_mod
+
+                with mock.patch.object(torch.cuda, "is_available", return_value=False):
+                    self.assertEqual(server_mod.default_device(), "tpu")
+                # Detecting default TPU device must not initialize PJRT before activate_spmd.
+                self.assertEqual(events, [])
+
+                spmd_eng: Any = Engine(art_dir, device="tpu", plan=spmd_pf)
+                self.assertEqual(events[:2], ["use_spmd", "device"])
+                mesh = fake_spmd.meshes[0]
+                self.assertEqual(
+                    (mesh.device_ids, mesh.mesh_shape, mesh.axis_names),
+                    ([0, 1, 2, 3], (4,), ("model",)),
+                )
+                self.assertIs(fake_spmd.global_mesh, mesh)
+                self.assertEqual(compile_backends, ["openxla", "openxla"])
+
+                # Every weight and KV tensor must be marked at most once during load.
+                marked_ids = [tid for tid, _, _ in fake_spmd.marks]
+                self.assertEqual(len(marked_ids), len(set(marked_ids)))
+                specs_seen = {spec for _, _, spec in fake_spmd.marks}
+                self.assertTrue(
+                    {
+                        ("model", None),
+                        (None, "model"),
+                        (None,),
+                        (None, None, "model", None, None),
+                        (None, None),
+                    }.issubset(specs_seen)
+                )
+                self.assertEqual(
+                    spmd_eng._sharding.shard_tensor("key_cache_0", torch.zeros(1, 4, 64, 16)),
+                    (None, "model", None, None),
+                )
+
+                spmd_tokens = [
+                    tok
+                    for ev in spmd_eng.generate(spmd_eng.new_session(), prompt, 4, params)
+                    for tok in ev["token_ids"]
+                ]
+                self.assertEqual(spmd_tokens, ref_tokens)
+                self.assertGreaterEqual(len(spmd_xla.sync_calls), 5)
+
+            bad_runtime = _FakeTorchXLARuntime(chip_count=2, events=[])
+            with mock.patch.dict(
+                sys.modules,
+                {**spmd_modules, "torch_xla.runtime": bad_runtime},
+            ):
+                with self.assertRaisesRegex(RuntimeError, "requires 4 TPU chips"):
+                    xla_runtime.activate_spmd(spmd_pf, "tpu")
+
+    def test_spmd_sharding_plan_rules_and_device_guard(self) -> None:
+        sp = _tpu_4chip_sharding_plan()
+        pf = plan_pb2.PlanFile(sharding=sp)
+
+        with mock.patch.dict(sys.modules, {"torch_xla": None}):
+            self.assertIsNone(xla_runtime.check_sharding_plan(plan_pb2.PlanFile(), "cpu"))
+            self.assertIsNotNone(xla_runtime.check_sharding_plan(pf, "tpu"))
+            with self.assertRaisesRegex(ValueError, "requires an XLA/TPU device"):
+                xla_runtime.check_sharding_plan(pf, "cpu")
+            with self.assertRaisesRegex(ValueError, "requires an XLA/TPU device"):
+                xla_runtime.check_sharding_plan(pf, "cuda")
+
+        self.assertEqual(
+            xla_runtime.resolve_partition_spec(sp, "model.layers.0.self_attn.q_proj.weight", 2),
+            ("model", None),
+        )
+        self.assertEqual(
+            xla_runtime.resolve_partition_spec(sp, "model.layers.0.self_attn.o_proj.weight", 2),
+            (None, "model"),
+        )
+        self.assertEqual(
+            xla_runtime.resolve_partition_spec(sp, "key_cache_0", 4),
+            (None, "model", None, None),
+        )
+        self.assertEqual(
+            xla_runtime.resolve_partition_spec(sp, "k_pool", 5),
+            (None, None, "model", None, None),
+        )
+        self.assertEqual(
+            xla_runtime.resolve_partition_spec(sp, "model.norm.weight", 1),
+            (None,),
+        )
+        with self.assertRaisesRegex(ValueError, "specifies 2 dimensions"):
+            xla_runtime.resolve_partition_spec(sp, "model.layers.0.self_attn.q_proj.weight", 3)
 
 
 if __name__ == "__main__":

@@ -107,6 +107,12 @@ func buildAcceleratorPodSpec(placement Placement) acceleratorPodSpec {
 	}
 	qty := resource.MustParse(strconv.Itoa(spec.Count))
 	if spec.Device == "tpu" {
+		env := []corev1.EnvVar{
+			{Name: "PJRT_DEVICE", Value: "TPU"},
+		}
+		if spec.Count > 1 {
+			env = append(env, corev1.EnvVar{Name: "XLA_USE_SPMD", Value: "1"})
+		}
 		return acceleratorPodSpec{
 			NodeSelector: map[string]string{
 				gkeTPUAcceleratorLabel: spec.Label,
@@ -119,6 +125,7 @@ func buildAcceleratorPodSpec(placement Placement) acceleratorPodSpec {
 			}},
 			Requests: corev1.ResourceList{googleTPUResource: qty},
 			Limits:   corev1.ResourceList{googleTPUResource: qty.DeepCopy()},
+			Env:      env,
 		}
 	}
 	return acceleratorPodSpec{
