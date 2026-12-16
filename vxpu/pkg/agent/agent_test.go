@@ -1380,6 +1380,49 @@ func TestStageBlobs_EmptyWorkRootRefused(t *testing.T) {
 	}
 }
 
+func TestRelativeDirsResolvedToAbsolute(t *testing.T) {
+	t.Chdir(t.TempDir())
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("os.Getwd: %v", err)
+	}
+
+	s := NewServer("", "work", nil)
+	wantBlobs := filepath.Join(wd, "work", "blobs")
+	wantPackages := filepath.Join(wd, "work", "packages")
+
+	if got, err := s.blobDir(); err != nil || got != wantBlobs {
+		t.Errorf("blobDir() = %q, %v; want %q, nil", got, err, wantBlobs)
+	}
+	if got, err := s.packageDir(); err != nil || got != wantPackages {
+		t.Errorf("packageDir() = %q, %v; want %q, nil", got, err, wantPackages)
+	}
+
+	pm := s.procMgr()
+	if pm.blobDir != wantBlobs {
+		t.Errorf("procMgr().blobDir = %q, want %q", pm.blobDir, wantBlobs)
+	}
+	if pm.packageDir != wantPackages {
+		t.Errorf("procMgr().packageDir = %q, want %q", pm.packageDir, wantPackages)
+	}
+
+	override := &Server{BlobDir: "custom-blobs", PackageDir: "custom-pkgs"}
+	if got, err := override.blobDir(); err != nil || got != filepath.Join(wd, "custom-blobs") {
+		t.Errorf("override.blobDir() = %q, %v; want %q, nil", got, err, filepath.Join(wd, "custom-blobs"))
+	}
+	if got, err := override.packageDir(); err != nil || got != filepath.Join(wd, "custom-pkgs") {
+		t.Errorf("override.packageDir() = %q, %v; want %q, nil", got, err, filepath.Join(wd, "custom-pkgs"))
+	}
+
+	empty := &Server{}
+	if _, err := empty.blobDir(); status.Code(err) != codes.FailedPrecondition {
+		t.Errorf("empty.blobDir() code = %v, want %v (err: %v)", status.Code(err), codes.FailedPrecondition, err)
+	}
+	if _, err := empty.packageDir(); status.Code(err) != codes.FailedPrecondition {
+		t.Errorf("empty.packageDir() code = %v, want %v (err: %v)", status.Code(err), codes.FailedPrecondition, err)
+	}
+}
+
 func TestListBlobs_ExcludesNonRegularFiles(t *testing.T) {
 	ctx := t.Context()
 	blobDir := t.TempDir()

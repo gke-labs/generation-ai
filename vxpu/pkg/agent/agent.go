@@ -486,23 +486,33 @@ func (s *Server) Start() {
 }
 
 func (s *Server) blobDir() (string, error) {
-	if s.BlobDir != "" {
-		return s.BlobDir, nil
+	dir := s.BlobDir
+	if dir == "" {
+		if s.WorkRoot == "" {
+			return "", status.Errorf(codes.FailedPrecondition, "agent has no work root configured for blob staging")
+		}
+		dir = filepath.Join(s.WorkRoot, "blobs")
 	}
-	if s.WorkRoot == "" {
-		return "", status.Errorf(codes.FailedPrecondition, "agent has no work root configured for blob staging")
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return "", status.Errorf(codes.Internal, "resolving blob directory: %v", err)
 	}
-	return filepath.Join(s.WorkRoot, "blobs"), nil
+	return absDir, nil
 }
 
 func (s *Server) packageDir() (string, error) {
-	if s.PackageDir != "" {
-		return s.PackageDir, nil
+	dir := s.PackageDir
+	if dir == "" {
+		if s.WorkRoot == "" {
+			return "", status.Errorf(codes.FailedPrecondition, "agent has no work root configured for package staging")
+		}
+		dir = filepath.Join(s.WorkRoot, "packages")
 	}
-	if s.WorkRoot == "" {
-		return "", status.Errorf(codes.FailedPrecondition, "agent has no work root configured for package staging")
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return "", status.Errorf(codes.Internal, "resolving package directory: %v", err)
 	}
-	return filepath.Join(s.WorkRoot, "packages"), nil
+	return absDir, nil
 }
 
 // StagePackages makes the compiled packages named by key for model present in
