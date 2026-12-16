@@ -1074,19 +1074,30 @@ restores residency for every session sharing it. Freeing handles or closing a
 session drops that session's reference and reclaims the shared device tensor
 when the last referencing handle closes.
 
-**Converged serving execution (#1146).** `ExecutorServicer` creates one shared
-`TensorWorkerServicer` with lazy device resolution, passes it to `Engine`, and
-registers both `Executor` and `TensorWorker` on the same gRPC server. `Engine`
-opens a managed `TensorWorker` model session to hold pinned, protected read-only
-weight handles and compiled `.pt2` segment packages loaded through
-`segments.apply_plan`. Each serving session uses a managed `TensorWorker`
-session with the same session ID, exposing pinned read-only weight handles,
-pinned read-only per-session KV-cache handles, and callable `prefill`, `decode`,
-and `verify` step functions. Shared physical paged KV pools are omitted from
-per-session handles so one session cannot read another session's pages. When
-split decode keeps fixed-address resident KV buffers for CUDA graph replay,
-`Engine` rebinds active and swapped-out KV handles without copying extra bytes
-and invalidates lineage dependents before in-place writes. `TensorWorker`
+**Converged serving execution (#1146, #1229).** `ExecutorServicer` creates one
+shared `TensorWorkerServicer` with lazy device resolution, passes it to `Engine`,
+and registers both `Executor` and `TensorWorker` on the same gRPC server.
+`Engine` opens a managed `TensorWorker` model session to hold pinned, protected
+read-only weight handles and compiled `.pt2` segment packages loaded through
+`segments.apply_plan`. When `vxpu-agent` stages `modelstore` checkpoint shards
+in the local blob directory (`--blob-dir` or `VXPU_BLOB_DIR`), `Engine` loads
+its non-repacked `bound` weights through `TensorWorker`'s shared
+content-addressed `_SharedWeight` pool and pins those handles while serving.
+Co-located `TensorWorker` sessions calling `LoadModelWeights` for the same
+staged blobs reuse those resident device tensors with zero duplicate allocation.
+Closing `Engine` unpins its handles so shared weights return to clean
+`Tier.BLOB` eviction. Graph dtype casts and packed byte-view reinterpretations
+run outside the shared tensor without mutating it in place. Unstaged HTTP blobs,
+repacked INT4 weights, multi-chip TPU SPMD weights, derived tensors, and
+external tables remain on their existing paths. Each serving session uses a
+managed `TensorWorker` session with the same session ID. It exposes pinned
+read-only weight handles that reuse the `_SharedWeight` entries for staged bound
+weights, pinned read-only per-session KV-cache handles, and callable `prefill`,
+`decode`, and `verify` step functions. Shared physical paged KV pools are
+omitted from per-session handles so one session cannot read another session's
+pages. When split decode keeps fixed-address resident KV buffers for CUDA graph
+replay, `Engine` rebinds active and swapped-out KV handles without copying extra
+bytes and invalidates lineage dependents before in-place writes. `TensorWorker`
 serializes managed-session RPCs under `Engine._lock` before acquiring
 `session.lock`, keeping one lock order while step functions run outside
 `session.lock`, and protects managed sessions and engine-owned handles from idle

@@ -53,7 +53,21 @@ import torch
 
 from typing import Any, NamedTuple
 
-from . import kernels, ops, paged_kv, physplan, plan_pb2, segment_runner, segments, speculation, vxpu_pb2, worker_pb2, worker_server, xla_runtime  # noqa: F401  (registers vxpu::* before a graph that calls them is loaded)
+from . import (
+    kernels,
+    ops,
+    paged_kv,
+    physplan,
+    plan_pb2,
+    segment_runner,
+    segments,
+    speculation,
+    vxpu_pb2,
+    worker_memory,
+    worker_pb2,
+    worker_server,
+    xla_runtime,
+)  # noqa: F401  (registers vxpu::* before a graph that calls them is loaded)
 from .localblobs import external_files_dir
 from .plan import ConfigError, Plan, env_text
 from .plan import record as plan_record
@@ -531,33 +545,177 @@ def _allocate_empty_weights(
                 shared[fqn] = tensor
 
 
-def load_dense_decode(artifact_dir, manifest, binding, config, device, cas_dir=None,
-                      stop_event=None, bytes_callback=None, copy_worker_hook=None,
-                      program_name="decode.pt2", load_weights=True,
-                      sharding: xla_runtime.SPMDSharding | None = None):
+def _split_staged_bound_weights(
+    bound: Sequence[tuple[str, Mapping[str, Any]]],
+    files: Mapping[str, Mapping[str, Any]],
+    blob_dir: str,
+    sharding: xla_runtime.SPMDSharding | None,
+) -> tuple[
+    list[tuple[str, worker_memory.WeightSource]],
+    list[tuple[str, Mapping[str, Any]]],
+]:
+    """Splits bound weights into staged safetensors WeightSources and fallback entries.
+
+    Returns shared WeightSources only for non-repacked entries whose complete
+    safetensors shard is staged under blob_dir and when multi-chip SPMD sharding
+    is inactive so shared read-only weights are never annotated in place.
+    """
+    if not blob_dir or not bound or sharding is not None:
+        return [], list(bound)
+
+    offsets_by_sha: dict[str, set[int]] = {}
+    for _, ref in bound:
+        if ref.get("repack"):
+            continue
+        sha = ref.get("file_sha256")
+        if not isinstance(sha, str) or not worker_server.SHA256_RE.fullmatch(sha):
+            continue
+        entry = files.get(sha)
+        if entry is None or not str(entry.get("name", "")).endswith(".safetensors"):
+            continue
+        if sha not in offsets_by_sha:
+            path = os.path.join(blob_dir, sha)
+            if not (os.path.isfile(path) and os.path.getsize(path) == int(entry["size"])):
+                continue
+            offsets_by_sha[sha] = set()
+        offsets_by_sha[sha].add(int(ref["offset"]))
+
+    if not offsets_by_sha:
+        return [], list(bound)
+
+    by_key: dict[
+        tuple[str, int, tuple[int, ...], torch.dtype],
+        worker_memory.WeightSource,
+    ] = {}
+    for sha in sorted(offsets_by_sha):
+        blob = worker_pb2.WeightBlob(
+            sha256=sha,
+            filename=str(files[sha].get("name", "")),
+        )
+        try:
+            inspected = worker_server.inspect_safetensors_blobs(
+                blob_dir,
+                [blob],
+                (),
+                requested_offsets=sorted(offsets_by_sha[sha]),
+            )
+        except (OSError, ValueError):
+            continue
+        for src in inspected:
+            by_key[(src.blob_sha256, src.data_offset, src.shape, src.dtype)] = src
+
+    shared_sources: list[tuple[str, worker_memory.WeightSource]] = []
+    fallback: list[tuple[str, Mapping[str, Any]]] = []
+    for fqn, ref in bound:
+        if ref.get("repack"):
+            fallback.append((fqn, ref))
+            continue
+        dtype = DTYPES.get(ref["dtype"])
+        src = (
+            by_key.get(
+                (
+                    str(ref["file_sha256"]),
+                    int(ref["offset"]),
+                    tuple(int(d) for d in ref["shape"]),
+                    dtype,
+                )
+            )
+            if dtype is not None
+            else None
+        )
+        if src is not None:
+            shared_sources.append((fqn, src))
+        else:
+            fallback.append((fqn, ref))
+    return shared_sources, fallback
+
+
+def load_dense_decode(
+    artifact_dir: str,
+    manifest: Mapping[str, Any],
+    binding: Mapping[str, Any],
+    config: Any,
+    device: str | torch.device,
+    cas_dir: str | None = None,
+    stop_event: threading.Event | None = None,
+    bytes_callback: Callable[[int], Any] | None = None,
+    copy_worker_hook: Callable[[str], Any] | None = None,
+    program_name: str = "decode.pt2",
+    load_weights: bool = True,
+    sharding: xla_runtime.SPMDSharding | None = None,
+    worker: worker_server.TensorWorkerServicer | None = None,
+    worker_session_id: str | None = None,
+    blob_dir: str = "",
+    weight_handles: dict[str, int] | None = None,
+    shared_weight_sources: dict[str, worker_memory.WeightSource] | None = None,
+) -> tuple[
+    torch.fx.GraphModule,
+    dict[str, torch.Tensor],
+    dict[str, tuple[torch.Size, torch.dtype]],
+    dict[str, torch.Tensor],
+    torch.export.ExportedProgram,
+    float,
+    float,
+    float,
+]:
     """Load the decode (or verify) program and dense weights without external expert banks.
 
-    Uses the engine's 16-way concurrent fetch and dedicated CUDA stream copy
-    while loading the decode program concurrently. When load_weights is False,
-    allocates uninitialized tensors matching each bound and stacked tensor's
-    shape and dtype on device instead of fetching checkpoint weights.
+    Uses TensorWorker's shared content-addressed weight pool for staged
+    safetensors bound weights when worker, worker_session_id, and blob_dir are
+    provided, and falls back to coalesced range reads for unstaged, repacked,
+    or SPMD-sharded weights. When load_weights is False, allocates uninitialized
+    tensors matching each bound and stacked tensor's shape and dtype on device
+    instead of fetching checkpoint weights.
     """
-    shared = {}
+    shared: dict[str, torch.Tensor] = {}
     if load_weights:
         stop_event = stop_event or threading.Event()
         with ThreadPoolExecutor(max_workers=1) as pool:
             def fetch_dense():
-                t_b = fetch_bound_tensors(
-                    list(binding.get("bound", {}).items()),
-                    manifest["files"],
-                    shared,
-                    device,
-                    cas_dir=cas_dir,
-                    stop_event=stop_event,
-                    bytes_callback=bytes_callback,
-                    copy_worker_hook=copy_worker_hook,
-                    sharding=sharding,
-                )
+                bound_items = list(binding.get("bound", {}).items())
+                t_b = 0.0
+                if worker is not None and worker_session_id and blob_dir:
+                    shared_sources, fallback_bound = _split_staged_bound_weights(
+                        bound_items,
+                        manifest["files"],
+                        blob_dir,
+                        sharding,
+                    )
+                    if shared_sources:
+                        t_shared = time.time()
+                        try:
+                            loaded = worker.load_shared_weights_local(
+                                worker_session_id,
+                                [src for _, src in shared_sources],
+                                protect=True,
+                                stop_event=stop_event,
+                                bytes_callback=bytes_callback,
+                            )
+                        except RuntimeError:
+                            if stop_event is None or not stop_event.is_set():
+                                raise
+                            return time.time() - t_shared, 0.0
+                        for (fqn, src), (handle, tensor) in zip(shared_sources, loaded):
+                            shared[fqn] = tensor
+                            if weight_handles is not None:
+                                weight_handles[fqn] = handle
+                            if shared_weight_sources is not None:
+                                shared_weight_sources[fqn] = src
+                        t_b += time.time() - t_shared
+                else:
+                    fallback_bound = bound_items
+                if fallback_bound:
+                    t_b += fetch_bound_tensors(
+                        fallback_bound,
+                        manifest["files"],
+                        shared,
+                        device,
+                        cas_dir=cas_dir,
+                        stop_event=stop_event,
+                        bytes_callback=bytes_callback,
+                        copy_worker_hook=copy_worker_hook,
+                        sharding=sharding,
+                    )
                 t_s = 0.0
                 if binding.get("stacked"):
                     t_s = fetch_stacked_tensors(
@@ -716,6 +874,7 @@ class Engine:
 
         # The physical plan: every choice about how this engine runs the
         # artifact, made here once and reported by explain() (plan.py).
+        effective_blob_dir = blob_dir or (worker.blob_dir if worker is not None else "") or None
         self.plan = Plan(
             self._plan_device,
             external_dir=external_dir,
@@ -723,7 +882,7 @@ class Engine:
             program=self._program,
             apply_process_knobs=apply_process_knobs,
             aoti_cache_dir=aoti_cache_dir,
-            blob_dir=blob_dir,
+            blob_dir=effective_blob_dir,
         )
         speculation.check_plan_compatibility(self._plan_file, self.plan)
         if self._plan_file is not None and self._plan_file.programs:
@@ -735,15 +894,17 @@ class Engine:
         # (local SSD) memory-maps them from files there, the page cache
         # being the RAM tier. VXPU_EXTERNAL_DIR sets it for the executor.
         self.external_dir = self.plan["external_dir"]
+        self._blob_dir: str = self.plan["blob_dir"] or ""
         with open(os.path.join(artifact_dir, "manifest.json")) as f:
             self.manifest = json.load(f)
         # this machine's local weight tier: read checkpoint files from local
         # disk, copying the missing ones from the weight bucket first
-        if self.plan["blob_dir"]:
+        if self._blob_dir:
             from . import localblobs
             self.manifest["files"], summary = localblobs.localize(
-                self.manifest["files"], self.plan["blob_dir"], self.plan["blob_bucket"])
-            print(f"[vxpu] local weight tier: {summary['local']} of {summary['files']} files on local disk", flush=True)
+                self.manifest["files"], self._blob_dir, self.plan["blob_bucket"])
+            if summary["local"] > 0 or self.plan["blob_dir"]:
+                print(f"[vxpu] local weight tier: {summary['local']} of {summary['files']} files on local disk", flush=True)
         with open(os.path.join(artifact_dir, "binding.json")) as f:
             self.binding = json.load(f)
         self._speculation = speculation.resolve_speculation(
@@ -786,8 +947,8 @@ class Engine:
         # in place), so a session costs cache memory, not a weight copy.
         self.shared = {}
         self._shard_cache = {}
-        self.bytes_fetched = 0
-        self.external_bytes_fetched = 0
+        self.bytes_fetched: int = 0
+        self.external_bytes_fetched: int = 0
         self._timing_bound = 0.0
         self._timing_banks = 0.0
         self._timing_stacked = 0.0
@@ -844,6 +1005,7 @@ class Engine:
             else worker_server.TensorWorkerServicer(
                 default_device=self.device,
                 keep_alive_s=0,
+                blob_dir=self._blob_dir,
                 package_dir=self.plan["aoti_cache_dir"],
             )
         )
@@ -852,11 +1014,14 @@ class Engine:
         )
         self.shared: dict[str, torch.Tensor]
         self.weight_handles: dict[str, int] = {}
+        self._shared_weight_sources: dict[str, worker_memory.WeightSource] = {}
         self._ranges = []  # the ranges of layers after this engine's, on other engines (attach_ranges)
         self._current = None  # the session being generated for
 
+        self._bytes_lock = threading.Lock()
+
         def on_bytes(downloaded):
-            with self._lock:
+            with self._bytes_lock:
                 self.bytes_fetched += downloaded
                 fetched = self.bytes_fetched
             if self.progress_callback:
@@ -888,9 +1053,14 @@ class Engine:
                 artifact_dir, self.manifest, self.binding, self.config, self.device,
                 cas_dir=cas_dir, stop_event=stop_event, bytes_callback=on_bytes,
                 copy_worker_hook=self._copy_worker_hook,
-                sharding=self._sharding)
+                sharding=self._sharding,
+                worker=self.worker,
+                worker_session_id=self._worker_model_session_id,
+                blob_dir=self._blob_dir,
+                weight_handles=self.weight_handles,
+                shared_weight_sources=self._shared_weight_sources)
             for name, tensor in sorted(self.shared.items()):
-                if isinstance(tensor, torch.Tensor):
+                if isinstance(tensor, torch.Tensor) and name not in self.weight_handles:
                     self.weight_handles[name] = self.worker.register_tensor(
                         self._worker_model_session_id,
                         tensor,
@@ -932,15 +1102,16 @@ class Engine:
             raise
         pool.shutdown(wait=True)
 
-        if self.plan["blob_dir"]:
+        if self._blob_dir:
             # the weights are loaded: the blob files' cached pages would only
             # crowd out what the engine reads every token (tables read every
             # token keep their pages)
             from . import localblobs
             keep_shas = {t.file_backed.sha for t in getattr(self.external, "engram", {}).values()
                          if getattr(t, "file_backed", None) is not None} if hasattr(self, "external") else set()
-            released = localblobs.release(self.manifest["files"], self.plan["blob_dir"], exclude_shas=keep_shas)
-            print(f"[vxpu] released the page cache of {released} local blob files", flush=True)
+            released = localblobs.release(self.manifest["files"], self._blob_dir, exclude_shas=keep_shas)
+            if released > 0 or self.plan["blob_dir"]:
+                print(f"[vxpu] released the page cache of {released} local blob files", flush=True)
 
         parts = []
         concurrent_fetch = []
@@ -967,7 +1138,7 @@ class Engine:
         print("[vxpu] " + self.plan.summary(self.plan_ops()).replace("\n", "\n[vxpu] "), flush=True)
 
     def _on_bytes(self, downloaded):
-        with self._lock:
+        with self._bytes_lock:
             self.bytes_fetched += downloaded
             fetched = self.bytes_fetched
         if self.progress_callback:
@@ -1054,7 +1225,7 @@ class Engine:
                 fetched_engram[layer] = file_table
                 continue
             weight, downloaded = fetch_tensor(w_ref, self.manifest["files"], cas_dir, mmap_dir=mm, stop_event=stop_event)
-            with self._lock:
+            with self._bytes_lock:
                 self.bytes_fetched += downloaded
                 self.external_bytes_fetched += downloaded
                 fetched = self.bytes_fetched
@@ -1063,7 +1234,7 @@ class Engine:
             if stop_event is not None and stop_event.is_set():
                 return None, None
             scale, downloaded = fetch_tensor(s_ref, self.manifest["files"], cas_dir, mmap_dir=mm, stop_event=stop_event)
-            with self._lock:
+            with self._bytes_lock:
                 self.bytes_fetched += downloaded
                 self.external_bytes_fetched += downloaded
                 fetched = self.bytes_fetched
@@ -1751,6 +1922,25 @@ class Engine:
             if self._worker_model_session_id:
                 self.worker.close_session_local(self._worker_model_session_id)
                 self._worker_model_session_id = ""
+            # Release direct Python references to shared weights and graph
+            # modules so Tier.BLOB eviction can reclaim device memory even if
+            # a caller retains the closed Engine instance briefly.
+            self.shared.clear()
+            self.weight_handles.clear()
+            self._shared_weight_sources.clear()
+            self._prefill = None
+            self._decode = None
+            self._verify = None
+            self._draft = None
+            self._drafter = None
+            self._prefill_run = None
+            self._decode_run = None
+            self._verify_run = None
+            self._decode_split = None
+            self._verify_split = None
+            self._dataflow_graph = None
+            self._resident = None
+            self._kv_pool = None
         if self._owns_worker:
             self.worker.close()
 
@@ -1932,8 +2122,17 @@ class Engine:
             )
             try:
                 weight_handles: dict[str, int] = {}
+                if self._shared_weight_sources:
+                    shared_items = sorted(self._shared_weight_sources.items())
+                    loaded = self.worker.load_shared_weights_local(
+                        session_id,
+                        [src for _, src in shared_items],
+                        protect=True,
+                    )
+                    for (name, _), (handle, _) in zip(shared_items, loaded):
+                        weight_handles[name] = handle
                 for name, tensor in sorted(self.shared.items()):
-                    if isinstance(tensor, torch.Tensor):
+                    if isinstance(tensor, torch.Tensor) and name not in weight_handles:
                         weight_handles[name] = self.worker.register_tensor(
                             session_id, tensor, read_only=True, protect=True
                         )

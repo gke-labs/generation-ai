@@ -59,7 +59,7 @@ from . import aoti, modelstore, mtls, plan, worker_memory, worker_pb2, worker_pb
 MAX_MESSAGE_BYTES: int = 1024 * 1024 * 1024
 
 _OP_SEGMENT_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9_]+$")
-_SHA256_RE: re.Pattern[str] = re.compile(r"[0-9a-f]{64}")
+SHA256_RE: re.Pattern[str] = re.compile(r"[0-9a-f]{64}")
 PACKAGE_KEY_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$")
 _MAX_SAFETENSORS_HEADER_BYTES: int = 100 * 1024 * 1024
 _ALLOWED_OP_NAMESPACES: tuple[str, ...] = ("aten", "vxpu")
@@ -600,6 +600,8 @@ def _inspect_safetensors_blob(
     label: str,
     requested: set[str] | None,
     sources: dict[str, worker_memory.WeightSource],
+    *,
+    requested_offsets: set[int] | None = None,
 ) -> None:
     """Validates a staged safetensors header and records WeightSource descriptors."""
     abs_path = os.path.abspath(path)
@@ -623,6 +625,15 @@ def _inspect_safetensors_blob(
         for name, entry_obj in raw_header.items():
             if name == "__metadata__" or (requested is not None and name not in requested):
                 continue
+            if requested_offsets is not None:
+                if not _is_str_object_dict(entry_obj):
+                    continue
+                try:
+                    raw_offsets = _parse_nonneg_ints(entry_obj.get("data_offsets"), "")
+                except ValueError:
+                    continue
+                if len(raw_offsets) != 2 or data_start + raw_offsets[0] not in requested_offsets:
+                    continue
             if name in sources:
                 raise ValueError(f"duplicate tensor {name!r} across weight blobs")
             if not _is_str_object_dict(entry_obj):
@@ -668,6 +679,8 @@ def inspect_safetensors_blobs(
     blob_dir: str,
     blobs: Sequence[worker_pb2.WeightBlob],
     tensor_names: Sequence[str],
+    *,
+    requested_offsets: Sequence[int] | None = None,
 ) -> list[worker_memory.WeightSource]:
     """Parses safetensors headers in blob_dir and returns sorted WeightSource descriptors."""
     if not blobs:
@@ -677,18 +690,26 @@ def inspect_safetensors_blobs(
         if any(not name for name in tensor_names):
             raise ValueError("tensor_names must not contain empty strings")
         requested = set(tensor_names)
+    offset_filter = set(requested_offsets) if requested_offsets is not None else None
 
     sources: dict[str, worker_memory.WeightSource] = {}
     seen_shas: set[str] = set()
     for blob in blobs:
         sha = blob.sha256
-        if not _SHA256_RE.fullmatch(sha):
+        if not SHA256_RE.fullmatch(sha):
             raise ValueError(f"invalid blob sha256 {sha!r}")
         if sha in seen_shas:
             continue
         seen_shas.add(sha)
         label = f"{blob.filename} ({sha})" if blob.filename else sha
-        _inspect_safetensors_blob(os.path.join(blob_dir, sha), sha, label, requested, sources)
+        _inspect_safetensors_blob(
+            os.path.join(blob_dir, sha),
+            sha,
+            label,
+            requested,
+            sources,
+            requested_offsets=offset_filter,
+        )
 
     if requested is not None:
         missing = sorted(requested - sources.keys())
@@ -1315,23 +1336,26 @@ class _Session:
         source: worker_memory.WeightSource,
         *,
         enforce_budget: bool = True,
-    ) -> worker_pb2.TensorMeta:
+        pin: bool = False,
+    ) -> tuple[worker_pb2.TensorMeta, torch.Tensor, int]:
         handle = self.next_handle
         self.next_handle += 1
-        stride = self.memory.store_shared_weight(
+        tensor, loaded_bytes = self.memory.store_shared_weight(
             self.session_id,
             handle,
             source,
             self.device,
             enforce_budget=enforce_budget,
+            pin=pin,
         )
-        return worker_pb2.TensorMeta(
+        meta = worker_pb2.TensorMeta(
             handle=handle,
             shape=list(source.shape),
             dtype=dtype_to_name(source.dtype),
-            stride=list(stride),
+            stride=list(tensor.stride()),
             read_only=True,
         )
+        return meta, tensor, loaded_bytes
 
     def free_handles(self, handles: Sequence[int]) -> int:
         return self.memory.free_handles(self.session_id, handles)
@@ -2290,6 +2314,11 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
             threading.Thread(target=self._reap_idle, daemon=True).start()
 
     @property
+    def blob_dir(self) -> str:
+        """Returns the local content-addressed blob directory configured on this worker."""
+        return self._blob_dir
+
+    @property
     def default_device(self) -> torch.device:
         """Returns the resolved default PyTorch device used for new sessions."""
         with self._lock:
@@ -2881,7 +2910,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                     with _rollback_handles(session) as created:
                         weights: list[worker_pb2.NamedTensorMeta] = []
                         for source in sources:
-                            meta = session.store_shared_weight(
+                            meta, _, _ = session.store_shared_weight(
                                 source,
                                 enforce_budget=False,
                             )
@@ -3002,6 +3031,45 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
             if protect:
                 session.protected_handles.add(handle)
             return handle
+
+    def load_shared_weights_local(
+        self,
+        session_id: str,
+        sources: Sequence[worker_memory.WeightSource],
+        *,
+        protect: bool = False,
+        stop_event: threading.Event | None = None,
+        bytes_callback: Callable[[int], object] | None = None,
+    ) -> list[tuple[int, torch.Tensor]]:
+        """Loads staged weight sources into session_id as shared content-addressed handles.
+
+        When protect is True, pins each handle in TensorMemoryManager and protects it
+        from remote FreeTensors calls so active serving weights stay device-resident.
+        """
+        if not sources:
+            return []
+        total_loaded_bytes = 0
+        with self._locked_session_local(session_id) as session:
+            out: list[tuple[int, torch.Tensor]] = []
+            with _rollback_handles(session) as created:
+                for source in sources:
+                    if stop_event is not None and stop_event.is_set():
+                        raise RuntimeError("load stopped")
+                    meta, tensor, loaded_bytes = session.store_shared_weight(
+                        source,
+                        enforce_budget=False,
+                        pin=protect,
+                    )
+                    handle = int(meta.handle)
+                    created.append(handle)
+                    out.append((handle, tensor))
+                    total_loaded_bytes += loaded_bytes
+                session.enforce_budgets()
+            if protect:
+                session.protected_handles.update(h for h, _ in out)
+        if bytes_callback is not None and total_loaded_bytes > 0:
+            bytes_callback(total_loaded_bytes)
+        return out
 
     def rebind_tensor(
         self,

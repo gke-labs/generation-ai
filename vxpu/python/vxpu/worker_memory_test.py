@@ -778,6 +778,55 @@ class TestWorkerTieredSwapping(unittest.TestCase):
                 server.stop(grace=1)
                 servicer.close()
 
+    def test_store_shared_weight_synchronizes_inflight_prefetch_event(self) -> None:
+        from unittest import mock
+
+        w = torch.arange(16, dtype=torch.float32).reshape(4, 4)
+        with tempfile.TemporaryDirectory(prefix="vxpu-shared-ready-event-") as tmpdir:
+            blob_dir = Path(tmpdir) / "blobs"
+            blob_dir.mkdir()
+            sha = _write_safetensors(blob_dir, {"w": w})
+            sources = worker_server.inspect_safetensors_blobs(
+                str(blob_dir),
+                [worker_pb2.WeightBlob(sha256=sha, filename="model.safetensors")],
+                ["w"],
+            )
+            source = sources[0]
+            dev = torch.device("cpu")
+
+            mem = worker_memory.TensorMemoryManager(worker_memory.SwapConfig())
+            try:
+                t1, loaded1 = mem.store_shared_weight("s1", 1, source, dev)
+                self.assertEqual(loaded1, source.nbytes)
+
+                # Attach an in-flight prefetch event to the resident _SharedWeight and reuse it.
+                wkey = (dev, source.blob_sha256, source.data_offset, source.shape, source.dtype)
+                shared = mem._shared_weights[wkey]  # pyright: ignore[reportPrivateUsage]
+                inflight = mock.create_autospec(torch.cuda.Event, instance=True)
+                inflight.query.return_value = False
+                shared.ready_event = inflight
+
+                t2, loaded2 = mem.store_shared_weight("s2", 1, source, dev, pin=True)
+                self.assertEqual(loaded2, 0)
+                inflight.query.assert_called_once_with()
+                inflight.synchronize.assert_called_once_with()
+                self.assertEqual(t2.untyped_storage().data_ptr(), t1.untyped_storage().data_ptr())
+
+                # Reloading an evicted _SharedWeight clears any stale ready_event without syncing it.
+                mem.free_session("s2")
+                mem.spill_session("s1")
+                self.assertIsNone(shared.tensor)
+                stale = mock.create_autospec(torch.cuda.Event, instance=True)
+                stale.query.return_value = False
+                shared.ready_event = stale
+                t3, loaded3 = mem.store_shared_weight("s3", 1, source, dev, pin=True)
+                self.assertEqual(loaded3, source.nbytes)
+                self.assertIsNone(shared.ready_event)
+                stale.synchronize.assert_not_called()
+                self.assertTrue(torch.equal(t3, w))
+            finally:
+                mem.close()
+
     def test_rematerialize_run_op_and_call_function(self) -> None:
         x = torch.linspace(-2.0, 2.0, 64 * 64, dtype=torch.float32).reshape(64, 64)
         nbytes = x.numel() * x.element_size()

@@ -594,9 +594,16 @@ class TensorMemoryManager:
         device: torch.device,
         *,
         enforce_budget: bool = True,
-    ) -> tuple[int, ...]:
-        """Registers a read-only handle backed by a shared content-addressed weight blob."""
+        pin: bool = False,
+    ) -> tuple[torch.Tensor, int]:
+        """Registers a read-only handle backed by a shared content-addressed weight blob.
+
+        Returns the resident device tensor and the number of bytes read from the
+        staged blob (0 when reusing an already-resident shared weight).
+        """
         evicted_cuda = False
+        loaded_bytes = 0
+        ready_event: torch.cuda.Event | None = None
         wkey = _shared_weight_key(device, source)
         key: HandleKey = (session_id, handle)
         try:
@@ -604,12 +611,13 @@ class TensorMemoryManager:
                 self._spilled_sessions.discard(session_id)
                 shared = self._shared_weights.get(wkey)
                 if shared is not None and shared.tensor is not None:
-                    stride = tuple(shared.tensor.stride())
+                    dev_tensor = shared.tensor
+                    ready_event = shared.ready_event
                     shared.handles.add(key)
                 else:
                     evicted_cuda = self._evict_device_for_locked(source.nbytes)
                     dev_tensor = _load_weight_tensor(source, device)
-                    stride = tuple(dev_tensor.stride())
+                    loaded_bytes = source.nbytes
                     skey = storage_key(dev_tensor)
                     if shared is None:
                         shared = _SharedWeight(
@@ -625,6 +633,7 @@ class TensorMemoryManager:
                     else:
                         shared.tensor = dev_tensor
                         shared.storage_key = skey
+                        shared.ready_event = None
                         shared.handles.add(key)
                     self._acquire_device_bytes_locked(skey, source.nbytes)
                 self._entries[key] = _HandleEntry(
@@ -635,15 +644,20 @@ class TensorMemoryManager:
                     nbytes=source.nbytes,
                     tier=Tier.DEVICE,
                     tensor=None,
+                    pin_count=1 if pin else 0,
                     read_only=True,
                     shared=shared,
                 )
+                if pin:
+                    shared.pin_count += 1
                 self._touch_shared_locked(shared)
                 if enforce_budget:
                     evicted_cuda = self._evict_device_for_locked(0) or evicted_cuda
         finally:
             _flush_cuda_cache(evicted_cuda)
-        return stride
+        if ready_event is not None and not ready_event.query():
+            ready_event.synchronize()
+        return dev_tensor, loaded_bytes
 
     def prepare_mutation(self, session_id: str, handles: Sequence[int]) -> None:
         """Preserves dependent handles and invalidates lineage before mutating handles in place."""
