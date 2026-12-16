@@ -943,6 +943,76 @@ class TestWorkerServicerGRPC(unittest.TestCase):
             ),
         )
 
+        # CallFunction rejects direct and view-mediated read-only writes without altering mutable inputs.
+        h_mut_derived = run_op("aten.add.Scalar", [th(h_mut), worker_pb2.OpArg(float_val=0.0)]).tensor.handle
+        mut_ver_before = self.servicer.memory.handle_versions(sid, [h_mut_derived])
+        self.assertIsNotNone(
+            self.servicer.memory._entries[(sid, h_mut_derived)].lineage  # pyright: ignore[reportPrivateUsage]
+        )
+        add_mut_op = worker_pb2.FunctionOp(
+            op="aten.add_.Scalar",
+            args=[worker_pb2.OpArg(value_slot=0), worker_pb2.OpArg(float_val=1.0)],
+        )
+        ro_mutation_graphs = [
+            (
+                "mutate_two",
+                [
+                    add_mut_op,
+                    worker_pb2.FunctionOp(op="aten.zero_.default", args=[worker_pb2.OpArg(value_slot=1)]),
+                ],
+            ),
+            (
+                "mutate_two_via_view",
+                [
+                    add_mut_op,
+                    worker_pb2.FunctionOp(
+                        op="aten.transpose.int",
+                        args=[
+                            worker_pb2.OpArg(value_slot=1),
+                            worker_pb2.OpArg(int_val=0),
+                            worker_pb2.OpArg(int_val=1),
+                        ],
+                    ),
+                    worker_pb2.FunctionOp(op="aten.zero_.default", args=[worker_pb2.OpArg(value_slot=3)]),
+                ],
+            ),
+            (
+                "mutate_two_via_split",
+                [
+                    add_mut_op,
+                    worker_pb2.FunctionOp(
+                        op="aten.split.Tensor",
+                        args=[
+                            worker_pb2.OpArg(value_slot=1),
+                            worker_pb2.OpArg(int_val=2),
+                            worker_pb2.OpArg(int_val=1),
+                        ],
+                        unpack_outputs=2,
+                    ),
+                    worker_pb2.FunctionOp(op="aten.zero_.default", args=[worker_pb2.OpArg(value_slot=4)]),
+                ],
+            ),
+        ]
+        for fn_name, ops in ro_mutation_graphs:
+            bad_fn = self.stub.DefineFunction(
+                worker_pb2.DefineFunctionRequest(
+                    session_id=sid, name=fn_name, num_inputs=2, ops=ops, output_slots=[2]
+                )
+            ).handle
+            assert_rejected(
+                f"CallFunction {fn_name}",
+                lambda: self.stub.CallFunction(
+                    worker_pb2.CallFunctionRequest(
+                        session_id=sid, handle=bad_fn, input_handles=[h_mut_derived, h_w]
+                    )
+                ),
+            )
+            self.assertEqual(self.servicer.memory.handle_versions(sid, [h_mut_derived]), mut_ver_before)
+            self.assertIsNotNone(
+                self.servicer.memory._entries[(sid, h_mut_derived)].lineage  # pyright: ignore[reportPrivateUsage]
+            )
+            self.assertTrue(torch.equal(self._get_tensor(sid, h_mut_derived), torch.zeros_like(w)))
+
         view_fn = self.stub.DefineFunction(
             worker_pb2.DefineFunctionRequest(
                 session_id=sid, name="return_view", num_inputs=1, ops=[transpose_op], output_slots=[1]
@@ -1238,6 +1308,19 @@ class TestWorkerServicerGRPC(unittest.TestCase):
                 )
         self.assertEqual(dev_err.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
 
+        # CallFunction validates read-only inputs before prepare_mutation alters mutable handles.
+        h_x_derived = self.stub.RunOp(
+            worker_pb2.RunOpRequest(
+                session_id=sid,
+                op="aten.add.Scalar",
+                args=[worker_pb2.OpArg(tensor_handle=h_x), worker_pb2.OpArg(float_val=0.0)],
+            )
+        ).result.tensor.handle
+        versions_before = self.servicer.memory.handle_versions(sid, [h_x_derived, h_cache])
+        self.assertIsNotNone(
+            self.servicer.memory._entries[(sid, h_x_derived)].lineage  # pyright: ignore[reportPrivateUsage]
+        )
+
         with mock.patch.object(
             aoti, "load_package_metadata", return_value={"AOTI_DEVICE_KEY": "cpu"}
         ):
@@ -1247,16 +1330,44 @@ class TestWorkerServicerGRPC(unittest.TestCase):
         with self.assertRaises(grpc.RpcError) as unmarked_ro_err:
             self.stub.CallFunction(
                 worker_pb2.CallFunctionRequest(
-                    session_id=sid, handle=unmarked.handle, input_handles=[h_x, h_w, h_b, h_cache]
+                    session_id=sid, handle=unmarked.handle, input_handles=[h_x_derived, h_w, h_b, h_cache]
                 )
             )
         self.assertEqual(unmarked_ro_err.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+        self.assertEqual(
+            self.servicer.memory.handle_versions(sid, [h_x_derived, h_cache]), versions_before
+        )
+        self.assertIsNotNone(
+            self.servicer.memory._entries[(sid, h_x_derived)].lineage  # pyright: ignore[reportPrivateUsage]
+        )
+
+        with mock.patch.object(
+            aoti,
+            "load_package_metadata",
+            return_value={"AOTI_DEVICE_KEY": "cpu", aoti.MUTATED_INPUTS_METADATA_KEY: "0,3"},
+        ):
+            multi_mut = self.stub.LoadCompiledFunction(
+                worker_pb2.LoadCompiledFunctionRequest(session_id=sid, package_key="mm_kv_step")
+            )
+        with self.assertRaises(grpc.RpcError) as multi_mut_ro_err:
+            self.stub.CallFunction(
+                worker_pb2.CallFunctionRequest(
+                    session_id=sid, handle=multi_mut.handle, input_handles=[h_x_derived, h_w, h_b, h_b]
+                )
+            )
+        self.assertEqual(multi_mut_ro_err.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+        self.assertEqual(
+            self.servicer.memory.handle_versions(sid, [h_x_derived, h_cache]), versions_before
+        )
+        self.assertIsNotNone(
+            self.servicer.memory._entries[(sid, h_x_derived)].lineage  # pyright: ignore[reportPrivateUsage]
+        )
 
         # FreeFunctions releases the handle; compiled and op-graph functions share CloseSession cleanup.
         free_resp = self.stub.FreeFunctions(
-            worker_pb2.FreeFunctionsRequest(session_id=sid, handles=[fn.handle, 9999])
+            worker_pb2.FreeFunctionsRequest(session_id=sid, handles=[fn.handle, multi_mut.handle, 9999])
         )
-        self.assertEqual(free_resp.freed_count, 1)
+        self.assertEqual(free_resp.freed_count, 2)
         with self.assertRaises(grpc.RpcError) as gone_err:
             self.stub.CallFunction(
                 worker_pb2.CallFunctionRequest(

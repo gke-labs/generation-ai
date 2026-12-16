@@ -760,6 +760,11 @@ class _SessionFunction(Protocol):
     @property
     def aliased_output_indices(self) -> frozenset[int]: ...
 
+    def validate_inputs(
+        self,
+        inputs: Sequence[worker_memory.ResidentTensor],
+    ) -> None: ...
+
     def execute(
         self,
         inputs: Sequence[worker_memory.ResidentTensor],
@@ -782,6 +787,40 @@ class _CompiledFunction:
     @property
     def num_outputs(self) -> int:
         return len(self.output_slots)
+
+    def validate_inputs(
+        self,
+        inputs: Sequence[worker_memory.ResidentTensor],
+    ) -> None:
+        """Rejects direct and view-mediated mutations of read-only inputs before prepare_mutation runs."""
+        if len(inputs) != self.num_inputs:
+            raise ValueError(
+                f"function {self.name or '<unnamed>'!r} expects {self.num_inputs} inputs, got {len(inputs)}"
+            )
+        if not any(inputs[s].read_only for s in self.mutates_input_slots):
+            return
+        slots: list[_SlotValue] = [_EMPTY_SLOT] * self.num_slots
+        for idx, entry in enumerate(inputs):
+            slots[idx] = _SlotValue(value=entry.tensor, read_only=entry.read_only)
+        for op_idx, op in enumerate(self.ops):
+            ro_tensors: list[torch.Tensor] = []
+            args = [a.eval_with_ro(slots, ro_tensors) for a in op.args]
+            kwargs = {k: v.eval_with_ro(slots, ro_tensors) for k, v in op.kwargs}
+            if not ro_tensors:
+                continue
+            try:
+                return_aliasing = _reject_read_only_mutation(
+                    op.op_name, op.fn, args, kwargs, ro_tensors
+                )
+            except _ReadOnlyTensorError as e:
+                raise _ReadOnlyTensorError(f"op[{op_idx}] ({op.op_name}): {e}") from e
+            ro_slot = _SlotValue(value=ro_tensors[0], read_only=True)
+            if op.unpack_outputs > 0:
+                for offset in range(op.unpack_outputs):
+                    if return_aliasing.for_item(offset):
+                        slots[op.output_start + offset] = ro_slot
+            elif return_aliasing.any_may_alias():
+                slots[op.output_start] = ro_slot
 
     def execute(
         self,
@@ -839,12 +878,12 @@ class _AOTIPackageFunction:
             raw_outputs = loader.run(tensor_inputs)
         return pytree.tree_unflatten(raw_outputs, self._out_spec)
 
-    def execute(
+    def validate_inputs(
         self,
         inputs: Sequence[worker_memory.ResidentTensor],
-    ) -> list[worker_memory.ResidentTensor]:
-        loader = self._loader
-        if loader is None:
+    ) -> None:
+        """Checks loader liveness, arity, and read-only constraints before prepare_mutation runs."""
+        if self._loader is None:
             raise RuntimeError(f"compiled function {self.name!r} has been closed")
         if len(inputs) != self.num_inputs:
             raise ValueError(
@@ -858,12 +897,21 @@ class _AOTIPackageFunction:
                         f"{self.name!r}: package lacks {aoti.MUTATED_INPUTS_METADATA_KEY} metadata"
                     )
         else:
-            for idx in self.mutated_inputs:
+            for idx in sorted(self.mutated_inputs):
                 if inputs[idx].read_only:
                     raise _ReadOnlyTensorError(
                         f"cannot mutate read-only tensor at input[{idx}] of compiled function "
                         f"{self.name!r}"
                     )
+
+    def execute(
+        self,
+        inputs: Sequence[worker_memory.ResidentTensor],
+    ) -> list[worker_memory.ResidentTensor]:
+        loader = self._loader
+        if loader is None:
+            raise RuntimeError(f"compiled function {self.name!r} has been closed")
+        self.validate_inputs(inputs)
         ro_tensors = [entry.tensor for entry in inputs if entry.read_only]
         with torch.no_grad():
             raw_outputs = loader.run([entry.tensor for entry in inputs])
@@ -911,6 +959,19 @@ class _ServingStepFunction:
     def num_outputs(self) -> int:
         return 1
 
+    def validate_inputs(
+        self,
+        inputs: Sequence[worker_memory.ResidentTensor],
+    ) -> None:
+        """Checks step callable liveness and input arity before execution."""
+        if self.step_fn is None:
+            raise RuntimeError(f"serving step function {self.name!r} has been closed")
+        if len(inputs) != 2:
+            raise ValueError(
+                f"function {self.name!r} expects 2 inputs (input_ids, cache_position), "
+                f"got {len(inputs)}"
+            )
+
     def execute(
         self,
         inputs: Sequence[worker_memory.ResidentTensor],
@@ -918,11 +979,7 @@ class _ServingStepFunction:
         fn = self.step_fn
         if fn is None:
             raise RuntimeError(f"serving step function {self.name!r} has been closed")
-        if len(inputs) != 2:
-            raise ValueError(
-                f"function {self.name!r} expects 2 inputs (input_ids, cache_position), "
-                f"got {len(inputs)}"
-            )
+        self.validate_inputs(inputs)
         with torch.no_grad():
             logits = fn(inputs[0].tensor, inputs[1].tensor)
         return [worker_memory.ResidentTensor(tensor=logits, read_only=False)]
@@ -1290,6 +1347,7 @@ def _execute_call_function(
     out_entries: list[worker_memory.ResidentTensor] = []
     try:
         inputs = [session.get_tensor_entry(h) for h in input_handles]
+        fn.validate_inputs(inputs)
         if fn.mutates_input_slots:
             mutated = [input_handles[s] for s in fn.mutates_input_slots if not inputs[s].read_only]
             if mutated:
