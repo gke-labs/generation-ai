@@ -287,7 +287,7 @@ func (s *Server) ListModels(ctx context.Context, _ *pb.ListModelsRequest) (*pb.L
 		}
 	}
 
-	routerStatus := s.routerStatus(ctx)
+	routerStatus := s.fleetStatus(ctx)
 	compatible := func(m *pb.ModelInfo, commit, artifact string) bool {
 		if commit != "" && m.Commit != "" && m.Commit != commit {
 			return false

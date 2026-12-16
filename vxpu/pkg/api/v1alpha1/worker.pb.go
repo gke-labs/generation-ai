@@ -35,6 +35,76 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
+// MemoryTier identifies a storage tier managed by TensorWorker.
+type MemoryTier int32
+
+const (
+	// MEMORY_TIER_UNSPECIFIED indicates an unset or unrecognized storage tier.
+	MemoryTier_MEMORY_TIER_UNSPECIFIED MemoryTier = 0
+	// MEMORY_TIER_DEVICE holds tensors resident in accelerator HBM or the
+	// worker's default device memory.
+	MemoryTier_MEMORY_TIER_DEVICE MemoryTier = 1
+	// MEMORY_TIER_HOST holds mutable tensors swapped from device memory into
+	// host RAM.
+	MemoryTier_MEMORY_TIER_HOST MemoryTier = 2
+	// MEMORY_TIER_DISK holds mutable tensors spilled from device or host memory
+	// onto local scratch disk or SSD.
+	MemoryTier_MEMORY_TIER_DISK MemoryTier = 3
+	// MEMORY_TIER_BLOB holds evicted read-only modelstore weights that the
+	// worker reloads on demand from its staged local blob directory.
+	MemoryTier_MEMORY_TIER_BLOB MemoryTier = 4
+	// MEMORY_TIER_DROPPED holds derived tensors dropped from memory that the
+	// worker rematerializes on demand from their recorded producer lineage.
+	MemoryTier_MEMORY_TIER_DROPPED MemoryTier = 5
+)
+
+// Enum value maps for MemoryTier.
+var (
+	MemoryTier_name = map[int32]string{
+		0: "MEMORY_TIER_UNSPECIFIED",
+		1: "MEMORY_TIER_DEVICE",
+		2: "MEMORY_TIER_HOST",
+		3: "MEMORY_TIER_DISK",
+		4: "MEMORY_TIER_BLOB",
+		5: "MEMORY_TIER_DROPPED",
+	}
+	MemoryTier_value = map[string]int32{
+		"MEMORY_TIER_UNSPECIFIED": 0,
+		"MEMORY_TIER_DEVICE":      1,
+		"MEMORY_TIER_HOST":        2,
+		"MEMORY_TIER_DISK":        3,
+		"MEMORY_TIER_BLOB":        4,
+		"MEMORY_TIER_DROPPED":     5,
+	}
+)
+
+func (x MemoryTier) Enum() *MemoryTier {
+	p := new(MemoryTier)
+	*p = x
+	return p
+}
+
+func (x MemoryTier) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (MemoryTier) Descriptor() protoreflect.EnumDescriptor {
+	return file_proto_worker_proto_enumTypes[0].Descriptor()
+}
+
+func (MemoryTier) Type() protoreflect.EnumType {
+	return &file_proto_worker_proto_enumTypes[0]
+}
+
+func (x MemoryTier) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use MemoryTier.Descriptor instead.
+func (MemoryTier) EnumDescriptor() ([]byte, []int) {
+	return file_proto_worker_proto_rawDescGZIP(), []int{0}
+}
+
 // TensorMeta describes a tensor stored inside a worker session.
 type TensorMeta struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -2641,6 +2711,227 @@ func (x *GetSessionStatsResponse) GetFunctions() []*FunctionStatsInfo {
 	return nil
 }
 
+// MemoryTierInfo reports live tensor occupancy and swap activity for one
+// storage tier on a TensorWorker.
+type MemoryTierInfo struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Tier identifies the storage tier described by this entry.
+	Tier MemoryTier `protobuf:"varint,1,opt,name=tier,proto3,enum=vxpu.MemoryTier" json:"tier,omitempty"`
+	// UsedBytes reports the deduplicated number of bytes currently occupied in
+	// this tier across all sessions. For MEMORY_TIER_BLOB, UsedBytes sums the
+	// byte size of unique evicted read-only weights backed by local blob files.
+	// For MEMORY_TIER_DROPPED, UsedBytes is 0 because dropped handles keep only
+	// their producer lineage.
+	UsedBytes int64 `protobuf:"varint,2,opt,name=used_bytes,json=usedBytes,proto3" json:"used_bytes,omitempty"`
+	// BudgetBytes reports the configured capacity limit in bytes for this tier.
+	// When unset, the worker enforces no explicit byte limit on this tier.
+	BudgetBytes *int64 `protobuf:"varint,3,opt,name=budget_bytes,json=budgetBytes,proto3,oneof" json:"budget_bytes,omitempty"`
+	// HandleCount reports the number of live session tensor handles currently
+	// residing in this tier.
+	HandleCount int64 `protobuf:"varint,4,opt,name=handle_count,json=handleCount,proto3" json:"handle_count,omitempty"`
+	// Evictions reports the cumulative number of tensors evicted into this tier,
+	// clean read-only weights dropped to MEMORY_TIER_BLOB, or derived tensors
+	// dropped to lineage in MEMORY_TIER_DROPPED. For MEMORY_TIER_DEVICE,
+	// Evictions is 0.
+	Evictions int64 `protobuf:"varint,5,opt,name=evictions,proto3" json:"evictions,omitempty"`
+	// Faults reports the cumulative number of tensors paged back into device
+	// memory from this tier, or rematerializations from MEMORY_TIER_DROPPED.
+	// For MEMORY_TIER_DEVICE, Faults is 0.
+	Faults        int64 `protobuf:"varint,6,opt,name=faults,proto3" json:"faults,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *MemoryTierInfo) Reset() {
+	*x = MemoryTierInfo{}
+	mi := &file_proto_worker_proto_msgTypes[37]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *MemoryTierInfo) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*MemoryTierInfo) ProtoMessage() {}
+
+func (x *MemoryTierInfo) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_worker_proto_msgTypes[37]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use MemoryTierInfo.ProtoReflect.Descriptor instead.
+func (*MemoryTierInfo) Descriptor() ([]byte, []int) {
+	return file_proto_worker_proto_rawDescGZIP(), []int{37}
+}
+
+func (x *MemoryTierInfo) GetTier() MemoryTier {
+	if x != nil {
+		return x.Tier
+	}
+	return MemoryTier_MEMORY_TIER_UNSPECIFIED
+}
+
+func (x *MemoryTierInfo) GetUsedBytes() int64 {
+	if x != nil {
+		return x.UsedBytes
+	}
+	return 0
+}
+
+func (x *MemoryTierInfo) GetBudgetBytes() int64 {
+	if x != nil && x.BudgetBytes != nil {
+		return *x.BudgetBytes
+	}
+	return 0
+}
+
+func (x *MemoryTierInfo) GetHandleCount() int64 {
+	if x != nil {
+		return x.HandleCount
+	}
+	return 0
+}
+
+func (x *MemoryTierInfo) GetEvictions() int64 {
+	if x != nil {
+		return x.Evictions
+	}
+	return 0
+}
+
+func (x *MemoryTierInfo) GetFaults() int64 {
+	if x != nil {
+		return x.Faults
+	}
+	return 0
+}
+
+// GetWorkerStatusRequest asks a TensorWorker for its live session count and
+// per-tier tensor memory occupancy.
+type GetWorkerStatusRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetWorkerStatusRequest) Reset() {
+	*x = GetWorkerStatusRequest{}
+	mi := &file_proto_worker_proto_msgTypes[38]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetWorkerStatusRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetWorkerStatusRequest) ProtoMessage() {}
+
+func (x *GetWorkerStatusRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_worker_proto_msgTypes[38]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetWorkerStatusRequest.ProtoReflect.Descriptor instead.
+func (*GetWorkerStatusRequest) Descriptor() ([]byte, []int) {
+	return file_proto_worker_proto_rawDescGZIP(), []int{38}
+}
+
+// GetWorkerStatusResponse reports a TensorWorker's active session count and
+// live per-tier tensor memory and handle occupancy.
+type GetWorkerStatusResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Device names the worker's resolved default PyTorch device, such as
+	// "cuda:0", "xla:0", or "cpu".
+	Device string `protobuf:"bytes,1,opt,name=device,proto3" json:"device,omitempty"`
+	// ActiveSessions reports the number of live tensor sessions currently open
+	// on this worker.
+	ActiveSessions int32 `protobuf:"varint,2,opt,name=active_sessions,json=activeSessions,proto3" json:"active_sessions,omitempty"`
+	// SharedDeviceWeights reports the number of unique content-addressed
+	// read-only weights currently resident in device memory and shareable across
+	// sessions.
+	SharedDeviceWeights int64 `protobuf:"varint,3,opt,name=shared_device_weights,json=sharedDeviceWeights,proto3" json:"shared_device_weights,omitempty"`
+	// Tiers lists live memory occupancy and swap counters for each storage tier
+	// tracked by the worker's memory manager, ordered across all five tiers
+	// (device, host, disk, blob, dropped).
+	Tiers         []*MemoryTierInfo `protobuf:"bytes,4,rep,name=tiers,proto3" json:"tiers,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetWorkerStatusResponse) Reset() {
+	*x = GetWorkerStatusResponse{}
+	mi := &file_proto_worker_proto_msgTypes[39]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetWorkerStatusResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetWorkerStatusResponse) ProtoMessage() {}
+
+func (x *GetWorkerStatusResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_worker_proto_msgTypes[39]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetWorkerStatusResponse.ProtoReflect.Descriptor instead.
+func (*GetWorkerStatusResponse) Descriptor() ([]byte, []int) {
+	return file_proto_worker_proto_rawDescGZIP(), []int{39}
+}
+
+func (x *GetWorkerStatusResponse) GetDevice() string {
+	if x != nil {
+		return x.Device
+	}
+	return ""
+}
+
+func (x *GetWorkerStatusResponse) GetActiveSessions() int32 {
+	if x != nil {
+		return x.ActiveSessions
+	}
+	return 0
+}
+
+func (x *GetWorkerStatusResponse) GetSharedDeviceWeights() int64 {
+	if x != nil {
+		return x.SharedDeviceWeights
+	}
+	return 0
+}
+
+func (x *GetWorkerStatusResponse) GetTiers() []*MemoryTierInfo {
+	if x != nil {
+		return x.Tiers
+	}
+	return nil
+}
+
 var File_proto_worker_proto protoreflect.FileDescriptor
 
 const file_proto_worker_proto_rawDesc = "" +
@@ -2827,7 +3118,30 @@ const file_proto_worker_proto_rawDesc = "" +
 	"\flive_tensors\x18\x03 \x01(\x04R\vliveTensors\x12%\n" +
 	"\x0elive_functions\x18\x04 \x01(\x04R\rliveFunctions\x12-\n" +
 	"\x05tiers\x18\x05 \x03(\v2\x17.vxpu.TierOccupancyInfoR\x05tiers\x125\n" +
-	"\tfunctions\x18\x06 \x03(\v2\x17.vxpu.FunctionStatsInfoR\tfunctions2\xa0\a\n" +
+	"\tfunctions\x18\x06 \x03(\v2\x17.vxpu.FunctionStatsInfoR\tfunctions\"\xe7\x01\n" +
+	"\x0eMemoryTierInfo\x12$\n" +
+	"\x04tier\x18\x01 \x01(\x0e2\x10.vxpu.MemoryTierR\x04tier\x12\x1d\n" +
+	"\n" +
+	"used_bytes\x18\x02 \x01(\x03R\tusedBytes\x12&\n" +
+	"\fbudget_bytes\x18\x03 \x01(\x03H\x00R\vbudgetBytes\x88\x01\x01\x12!\n" +
+	"\fhandle_count\x18\x04 \x01(\x03R\vhandleCount\x12\x1c\n" +
+	"\tevictions\x18\x05 \x01(\x03R\tevictions\x12\x16\n" +
+	"\x06faults\x18\x06 \x01(\x03R\x06faultsB\x0f\n" +
+	"\r_budget_bytes\"\x18\n" +
+	"\x16GetWorkerStatusRequest\"\xba\x01\n" +
+	"\x17GetWorkerStatusResponse\x12\x16\n" +
+	"\x06device\x18\x01 \x01(\tR\x06device\x12'\n" +
+	"\x0factive_sessions\x18\x02 \x01(\x05R\x0eactiveSessions\x122\n" +
+	"\x15shared_device_weights\x18\x03 \x01(\x03R\x13sharedDeviceWeights\x12*\n" +
+	"\x05tiers\x18\x04 \x03(\v2\x14.vxpu.MemoryTierInfoR\x05tiers*\x9c\x01\n" +
+	"\n" +
+	"MemoryTier\x12\x1b\n" +
+	"\x17MEMORY_TIER_UNSPECIFIED\x10\x00\x12\x16\n" +
+	"\x12MEMORY_TIER_DEVICE\x10\x01\x12\x14\n" +
+	"\x10MEMORY_TIER_HOST\x10\x02\x12\x14\n" +
+	"\x10MEMORY_TIER_DISK\x10\x03\x12\x14\n" +
+	"\x10MEMORY_TIER_BLOB\x10\x04\x12\x17\n" +
+	"\x13MEMORY_TIER_DROPPED\x10\x052\xf0\a\n" +
 	"\fTensorWorker\x12H\n" +
 	"\rCreateSession\x12\x1a.vxpu.CreateSessionRequest\x1a\x1b.vxpu.CreateSessionResponse\x12E\n" +
 	"\fCloseSession\x12\x19.vxpu.CloseSessionRequest\x1a\x1a.vxpu.CloseSessionResponse\x12<\n" +
@@ -2841,7 +3155,8 @@ const file_proto_worker_proto_rawDesc = "" +
 	"\fCallFunction\x12\x19.vxpu.CallFunctionRequest\x1a\x1a.vxpu.CallFunctionResponse\x12H\n" +
 	"\rFreeFunctions\x12\x1a.vxpu.FreeFunctionsRequest\x1a\x1b.vxpu.FreeFunctionsResponse\x12Q\n" +
 	"\x10LoadModelWeights\x12\x1d.vxpu.LoadModelWeightsRequest\x1a\x1e.vxpu.LoadModelWeightsResponse\x12N\n" +
-	"\x0fGetSessionStats\x12\x1c.vxpu.GetSessionStatsRequest\x1a\x1d.vxpu.GetSessionStatsResponseBBZ@github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1;v1alpha1b\x06proto3"
+	"\x0fGetSessionStats\x12\x1c.vxpu.GetSessionStatsRequest\x1a\x1d.vxpu.GetSessionStatsResponse\x12N\n" +
+	"\x0fGetWorkerStatus\x12\x1c.vxpu.GetWorkerStatusRequest\x1a\x1d.vxpu.GetWorkerStatusResponseBBZ@github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1;v1alpha1b\x06proto3"
 
 var (
 	file_proto_worker_proto_rawDescOnce sync.Once
@@ -2855,98 +3170,107 @@ func file_proto_worker_proto_rawDescGZIP() []byte {
 	return file_proto_worker_proto_rawDescData
 }
 
-var file_proto_worker_proto_msgTypes = make([]protoimpl.MessageInfo, 37)
+var file_proto_worker_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
+var file_proto_worker_proto_msgTypes = make([]protoimpl.MessageInfo, 40)
 var file_proto_worker_proto_goTypes = []any{
-	(*TensorMeta)(nil),                   // 0: vxpu.TensorMeta
-	(*CreateSessionRequest)(nil),         // 1: vxpu.CreateSessionRequest
-	(*CreateSessionResponse)(nil),        // 2: vxpu.CreateSessionResponse
-	(*CloseSessionRequest)(nil),          // 3: vxpu.CloseSessionRequest
-	(*CloseSessionResponse)(nil),         // 4: vxpu.CloseSessionResponse
-	(*PutTensorRequest)(nil),             // 5: vxpu.PutTensorRequest
-	(*PutTensorResponse)(nil),            // 6: vxpu.PutTensorResponse
-	(*GetTensorRequest)(nil),             // 7: vxpu.GetTensorRequest
-	(*GetTensorResponse)(nil),            // 8: vxpu.GetTensorResponse
-	(*OpArg)(nil),                        // 9: vxpu.OpArg
-	(*OpArgList)(nil),                    // 10: vxpu.OpArgList
-	(*NamedOpArg)(nil),                   // 11: vxpu.NamedOpArg
-	(*RunOpRequest)(nil),                 // 12: vxpu.RunOpRequest
-	(*OpResult)(nil),                     // 13: vxpu.OpResult
-	(*OpResultList)(nil),                 // 14: vxpu.OpResultList
-	(*RunOpResponse)(nil),                // 15: vxpu.RunOpResponse
-	(*FreeTensorsRequest)(nil),           // 16: vxpu.FreeTensorsRequest
-	(*FreeTensorsResponse)(nil),          // 17: vxpu.FreeTensorsResponse
-	(*SyncRequest)(nil),                  // 18: vxpu.SyncRequest
-	(*SyncResponse)(nil),                 // 19: vxpu.SyncResponse
-	(*FunctionOp)(nil),                   // 20: vxpu.FunctionOp
-	(*DefineFunctionRequest)(nil),        // 21: vxpu.DefineFunctionRequest
-	(*DefineFunctionResponse)(nil),       // 22: vxpu.DefineFunctionResponse
-	(*CallFunctionRequest)(nil),          // 23: vxpu.CallFunctionRequest
-	(*CallFunctionResponse)(nil),         // 24: vxpu.CallFunctionResponse
-	(*LoadCompiledFunctionRequest)(nil),  // 25: vxpu.LoadCompiledFunctionRequest
-	(*LoadCompiledFunctionResponse)(nil), // 26: vxpu.LoadCompiledFunctionResponse
-	(*FreeFunctionsRequest)(nil),         // 27: vxpu.FreeFunctionsRequest
-	(*FreeFunctionsResponse)(nil),        // 28: vxpu.FreeFunctionsResponse
-	(*WeightBlob)(nil),                   // 29: vxpu.WeightBlob
-	(*NamedTensorMeta)(nil),              // 30: vxpu.NamedTensorMeta
-	(*LoadModelWeightsRequest)(nil),      // 31: vxpu.LoadModelWeightsRequest
-	(*LoadModelWeightsResponse)(nil),     // 32: vxpu.LoadModelWeightsResponse
-	(*GetSessionStatsRequest)(nil),       // 33: vxpu.GetSessionStatsRequest
-	(*FunctionStatsInfo)(nil),            // 34: vxpu.FunctionStatsInfo
-	(*TierOccupancyInfo)(nil),            // 35: vxpu.TierOccupancyInfo
-	(*GetSessionStatsResponse)(nil),      // 36: vxpu.GetSessionStatsResponse
+	(MemoryTier)(0),                      // 0: vxpu.MemoryTier
+	(*TensorMeta)(nil),                   // 1: vxpu.TensorMeta
+	(*CreateSessionRequest)(nil),         // 2: vxpu.CreateSessionRequest
+	(*CreateSessionResponse)(nil),        // 3: vxpu.CreateSessionResponse
+	(*CloseSessionRequest)(nil),          // 4: vxpu.CloseSessionRequest
+	(*CloseSessionResponse)(nil),         // 5: vxpu.CloseSessionResponse
+	(*PutTensorRequest)(nil),             // 6: vxpu.PutTensorRequest
+	(*PutTensorResponse)(nil),            // 7: vxpu.PutTensorResponse
+	(*GetTensorRequest)(nil),             // 8: vxpu.GetTensorRequest
+	(*GetTensorResponse)(nil),            // 9: vxpu.GetTensorResponse
+	(*OpArg)(nil),                        // 10: vxpu.OpArg
+	(*OpArgList)(nil),                    // 11: vxpu.OpArgList
+	(*NamedOpArg)(nil),                   // 12: vxpu.NamedOpArg
+	(*RunOpRequest)(nil),                 // 13: vxpu.RunOpRequest
+	(*OpResult)(nil),                     // 14: vxpu.OpResult
+	(*OpResultList)(nil),                 // 15: vxpu.OpResultList
+	(*RunOpResponse)(nil),                // 16: vxpu.RunOpResponse
+	(*FreeTensorsRequest)(nil),           // 17: vxpu.FreeTensorsRequest
+	(*FreeTensorsResponse)(nil),          // 18: vxpu.FreeTensorsResponse
+	(*SyncRequest)(nil),                  // 19: vxpu.SyncRequest
+	(*SyncResponse)(nil),                 // 20: vxpu.SyncResponse
+	(*FunctionOp)(nil),                   // 21: vxpu.FunctionOp
+	(*DefineFunctionRequest)(nil),        // 22: vxpu.DefineFunctionRequest
+	(*DefineFunctionResponse)(nil),       // 23: vxpu.DefineFunctionResponse
+	(*CallFunctionRequest)(nil),          // 24: vxpu.CallFunctionRequest
+	(*CallFunctionResponse)(nil),         // 25: vxpu.CallFunctionResponse
+	(*LoadCompiledFunctionRequest)(nil),  // 26: vxpu.LoadCompiledFunctionRequest
+	(*LoadCompiledFunctionResponse)(nil), // 27: vxpu.LoadCompiledFunctionResponse
+	(*FreeFunctionsRequest)(nil),         // 28: vxpu.FreeFunctionsRequest
+	(*FreeFunctionsResponse)(nil),        // 29: vxpu.FreeFunctionsResponse
+	(*WeightBlob)(nil),                   // 30: vxpu.WeightBlob
+	(*NamedTensorMeta)(nil),              // 31: vxpu.NamedTensorMeta
+	(*LoadModelWeightsRequest)(nil),      // 32: vxpu.LoadModelWeightsRequest
+	(*LoadModelWeightsResponse)(nil),     // 33: vxpu.LoadModelWeightsResponse
+	(*GetSessionStatsRequest)(nil),       // 34: vxpu.GetSessionStatsRequest
+	(*FunctionStatsInfo)(nil),            // 35: vxpu.FunctionStatsInfo
+	(*TierOccupancyInfo)(nil),            // 36: vxpu.TierOccupancyInfo
+	(*GetSessionStatsResponse)(nil),      // 37: vxpu.GetSessionStatsResponse
+	(*MemoryTierInfo)(nil),               // 38: vxpu.MemoryTierInfo
+	(*GetWorkerStatusRequest)(nil),       // 39: vxpu.GetWorkerStatusRequest
+	(*GetWorkerStatusResponse)(nil),      // 40: vxpu.GetWorkerStatusResponse
 }
 var file_proto_worker_proto_depIdxs = []int32{
-	0,  // 0: vxpu.PutTensorResponse.tensor:type_name -> vxpu.TensorMeta
-	0,  // 1: vxpu.GetTensorResponse.tensor:type_name -> vxpu.TensorMeta
-	10, // 2: vxpu.OpArg.sequence_val:type_name -> vxpu.OpArgList
-	9,  // 3: vxpu.OpArgList.items:type_name -> vxpu.OpArg
-	9,  // 4: vxpu.NamedOpArg.value:type_name -> vxpu.OpArg
-	9,  // 5: vxpu.RunOpRequest.args:type_name -> vxpu.OpArg
-	11, // 6: vxpu.RunOpRequest.kwargs:type_name -> vxpu.NamedOpArg
-	0,  // 7: vxpu.OpResult.tensor:type_name -> vxpu.TensorMeta
-	14, // 8: vxpu.OpResult.sequence_val:type_name -> vxpu.OpResultList
-	13, // 9: vxpu.OpResultList.items:type_name -> vxpu.OpResult
-	13, // 10: vxpu.RunOpResponse.result:type_name -> vxpu.OpResult
-	9,  // 11: vxpu.FunctionOp.args:type_name -> vxpu.OpArg
-	11, // 12: vxpu.FunctionOp.kwargs:type_name -> vxpu.NamedOpArg
-	20, // 13: vxpu.DefineFunctionRequest.ops:type_name -> vxpu.FunctionOp
-	0,  // 14: vxpu.CallFunctionResponse.outputs:type_name -> vxpu.TensorMeta
-	0,  // 15: vxpu.NamedTensorMeta.tensor:type_name -> vxpu.TensorMeta
-	29, // 16: vxpu.LoadModelWeightsRequest.blobs:type_name -> vxpu.WeightBlob
-	30, // 17: vxpu.LoadModelWeightsResponse.weights:type_name -> vxpu.NamedTensorMeta
-	35, // 18: vxpu.GetSessionStatsResponse.tiers:type_name -> vxpu.TierOccupancyInfo
-	34, // 19: vxpu.GetSessionStatsResponse.functions:type_name -> vxpu.FunctionStatsInfo
-	1,  // 20: vxpu.TensorWorker.CreateSession:input_type -> vxpu.CreateSessionRequest
-	3,  // 21: vxpu.TensorWorker.CloseSession:input_type -> vxpu.CloseSessionRequest
-	5,  // 22: vxpu.TensorWorker.PutTensor:input_type -> vxpu.PutTensorRequest
-	7,  // 23: vxpu.TensorWorker.GetTensor:input_type -> vxpu.GetTensorRequest
-	12, // 24: vxpu.TensorWorker.RunOp:input_type -> vxpu.RunOpRequest
-	16, // 25: vxpu.TensorWorker.FreeTensors:input_type -> vxpu.FreeTensorsRequest
-	18, // 26: vxpu.TensorWorker.Sync:input_type -> vxpu.SyncRequest
-	21, // 27: vxpu.TensorWorker.DefineFunction:input_type -> vxpu.DefineFunctionRequest
-	25, // 28: vxpu.TensorWorker.LoadCompiledFunction:input_type -> vxpu.LoadCompiledFunctionRequest
-	23, // 29: vxpu.TensorWorker.CallFunction:input_type -> vxpu.CallFunctionRequest
-	27, // 30: vxpu.TensorWorker.FreeFunctions:input_type -> vxpu.FreeFunctionsRequest
-	31, // 31: vxpu.TensorWorker.LoadModelWeights:input_type -> vxpu.LoadModelWeightsRequest
-	33, // 32: vxpu.TensorWorker.GetSessionStats:input_type -> vxpu.GetSessionStatsRequest
-	2,  // 33: vxpu.TensorWorker.CreateSession:output_type -> vxpu.CreateSessionResponse
-	4,  // 34: vxpu.TensorWorker.CloseSession:output_type -> vxpu.CloseSessionResponse
-	6,  // 35: vxpu.TensorWorker.PutTensor:output_type -> vxpu.PutTensorResponse
-	8,  // 36: vxpu.TensorWorker.GetTensor:output_type -> vxpu.GetTensorResponse
-	15, // 37: vxpu.TensorWorker.RunOp:output_type -> vxpu.RunOpResponse
-	17, // 38: vxpu.TensorWorker.FreeTensors:output_type -> vxpu.FreeTensorsResponse
-	19, // 39: vxpu.TensorWorker.Sync:output_type -> vxpu.SyncResponse
-	22, // 40: vxpu.TensorWorker.DefineFunction:output_type -> vxpu.DefineFunctionResponse
-	26, // 41: vxpu.TensorWorker.LoadCompiledFunction:output_type -> vxpu.LoadCompiledFunctionResponse
-	24, // 42: vxpu.TensorWorker.CallFunction:output_type -> vxpu.CallFunctionResponse
-	28, // 43: vxpu.TensorWorker.FreeFunctions:output_type -> vxpu.FreeFunctionsResponse
-	32, // 44: vxpu.TensorWorker.LoadModelWeights:output_type -> vxpu.LoadModelWeightsResponse
-	36, // 45: vxpu.TensorWorker.GetSessionStats:output_type -> vxpu.GetSessionStatsResponse
-	33, // [33:46] is the sub-list for method output_type
-	20, // [20:33] is the sub-list for method input_type
-	20, // [20:20] is the sub-list for extension type_name
-	20, // [20:20] is the sub-list for extension extendee
-	0,  // [0:20] is the sub-list for field type_name
+	1,  // 0: vxpu.PutTensorResponse.tensor:type_name -> vxpu.TensorMeta
+	1,  // 1: vxpu.GetTensorResponse.tensor:type_name -> vxpu.TensorMeta
+	11, // 2: vxpu.OpArg.sequence_val:type_name -> vxpu.OpArgList
+	10, // 3: vxpu.OpArgList.items:type_name -> vxpu.OpArg
+	10, // 4: vxpu.NamedOpArg.value:type_name -> vxpu.OpArg
+	10, // 5: vxpu.RunOpRequest.args:type_name -> vxpu.OpArg
+	12, // 6: vxpu.RunOpRequest.kwargs:type_name -> vxpu.NamedOpArg
+	1,  // 7: vxpu.OpResult.tensor:type_name -> vxpu.TensorMeta
+	15, // 8: vxpu.OpResult.sequence_val:type_name -> vxpu.OpResultList
+	14, // 9: vxpu.OpResultList.items:type_name -> vxpu.OpResult
+	14, // 10: vxpu.RunOpResponse.result:type_name -> vxpu.OpResult
+	10, // 11: vxpu.FunctionOp.args:type_name -> vxpu.OpArg
+	12, // 12: vxpu.FunctionOp.kwargs:type_name -> vxpu.NamedOpArg
+	21, // 13: vxpu.DefineFunctionRequest.ops:type_name -> vxpu.FunctionOp
+	1,  // 14: vxpu.CallFunctionResponse.outputs:type_name -> vxpu.TensorMeta
+	1,  // 15: vxpu.NamedTensorMeta.tensor:type_name -> vxpu.TensorMeta
+	30, // 16: vxpu.LoadModelWeightsRequest.blobs:type_name -> vxpu.WeightBlob
+	31, // 17: vxpu.LoadModelWeightsResponse.weights:type_name -> vxpu.NamedTensorMeta
+	36, // 18: vxpu.GetSessionStatsResponse.tiers:type_name -> vxpu.TierOccupancyInfo
+	35, // 19: vxpu.GetSessionStatsResponse.functions:type_name -> vxpu.FunctionStatsInfo
+	0,  // 20: vxpu.MemoryTierInfo.tier:type_name -> vxpu.MemoryTier
+	38, // 21: vxpu.GetWorkerStatusResponse.tiers:type_name -> vxpu.MemoryTierInfo
+	2,  // 22: vxpu.TensorWorker.CreateSession:input_type -> vxpu.CreateSessionRequest
+	4,  // 23: vxpu.TensorWorker.CloseSession:input_type -> vxpu.CloseSessionRequest
+	6,  // 24: vxpu.TensorWorker.PutTensor:input_type -> vxpu.PutTensorRequest
+	8,  // 25: vxpu.TensorWorker.GetTensor:input_type -> vxpu.GetTensorRequest
+	13, // 26: vxpu.TensorWorker.RunOp:input_type -> vxpu.RunOpRequest
+	17, // 27: vxpu.TensorWorker.FreeTensors:input_type -> vxpu.FreeTensorsRequest
+	19, // 28: vxpu.TensorWorker.Sync:input_type -> vxpu.SyncRequest
+	22, // 29: vxpu.TensorWorker.DefineFunction:input_type -> vxpu.DefineFunctionRequest
+	26, // 30: vxpu.TensorWorker.LoadCompiledFunction:input_type -> vxpu.LoadCompiledFunctionRequest
+	24, // 31: vxpu.TensorWorker.CallFunction:input_type -> vxpu.CallFunctionRequest
+	28, // 32: vxpu.TensorWorker.FreeFunctions:input_type -> vxpu.FreeFunctionsRequest
+	32, // 33: vxpu.TensorWorker.LoadModelWeights:input_type -> vxpu.LoadModelWeightsRequest
+	34, // 34: vxpu.TensorWorker.GetSessionStats:input_type -> vxpu.GetSessionStatsRequest
+	39, // 35: vxpu.TensorWorker.GetWorkerStatus:input_type -> vxpu.GetWorkerStatusRequest
+	3,  // 36: vxpu.TensorWorker.CreateSession:output_type -> vxpu.CreateSessionResponse
+	5,  // 37: vxpu.TensorWorker.CloseSession:output_type -> vxpu.CloseSessionResponse
+	7,  // 38: vxpu.TensorWorker.PutTensor:output_type -> vxpu.PutTensorResponse
+	9,  // 39: vxpu.TensorWorker.GetTensor:output_type -> vxpu.GetTensorResponse
+	16, // 40: vxpu.TensorWorker.RunOp:output_type -> vxpu.RunOpResponse
+	18, // 41: vxpu.TensorWorker.FreeTensors:output_type -> vxpu.FreeTensorsResponse
+	20, // 42: vxpu.TensorWorker.Sync:output_type -> vxpu.SyncResponse
+	23, // 43: vxpu.TensorWorker.DefineFunction:output_type -> vxpu.DefineFunctionResponse
+	27, // 44: vxpu.TensorWorker.LoadCompiledFunction:output_type -> vxpu.LoadCompiledFunctionResponse
+	25, // 45: vxpu.TensorWorker.CallFunction:output_type -> vxpu.CallFunctionResponse
+	29, // 46: vxpu.TensorWorker.FreeFunctions:output_type -> vxpu.FreeFunctionsResponse
+	33, // 47: vxpu.TensorWorker.LoadModelWeights:output_type -> vxpu.LoadModelWeightsResponse
+	37, // 48: vxpu.TensorWorker.GetSessionStats:output_type -> vxpu.GetSessionStatsResponse
+	40, // 49: vxpu.TensorWorker.GetWorkerStatus:output_type -> vxpu.GetWorkerStatusResponse
+	36, // [36:50] is the sub-list for method output_type
+	22, // [22:36] is the sub-list for method input_type
+	22, // [22:22] is the sub-list for extension type_name
+	22, // [22:22] is the sub-list for extension extendee
+	0,  // [0:22] is the sub-list for field type_name
 }
 
 func init() { file_proto_worker_proto_init() }
@@ -2977,18 +3301,20 @@ func file_proto_worker_proto_init() {
 		(*OpResult_NoneVal)(nil),
 		(*OpResult_SequenceVal)(nil),
 	}
+	file_proto_worker_proto_msgTypes[37].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_worker_proto_rawDesc), len(file_proto_worker_proto_rawDesc)),
-			NumEnums:      0,
-			NumMessages:   37,
+			NumEnums:      1,
+			NumMessages:   40,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
 		GoTypes:           file_proto_worker_proto_goTypes,
 		DependencyIndexes: file_proto_worker_proto_depIdxs,
+		EnumInfos:         file_proto_worker_proto_enumTypes,
 		MessageInfos:      file_proto_worker_proto_msgTypes,
 	}.Build()
 	File_proto_worker_proto = out.File

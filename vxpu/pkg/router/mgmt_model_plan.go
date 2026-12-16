@@ -169,7 +169,7 @@ type modelPlanPageView struct {
 func (s *Server) handleMgmtModelHardwarePlan(w http.ResponseWriter, r *http.Request) {
 	slug := r.PathValue("slug")
 	machineParam := r.PathValue("machine")
-	st := s.routerStatus(r.Context())
+	st := s.fleetStatus(r.Context())
 	detail, ok := s.modelDetailFromStatus(r.Context(), st, slug)
 	if !ok {
 		http.Error(w, fmt.Sprintf("model %q not found", slug), http.StatusNotFound)

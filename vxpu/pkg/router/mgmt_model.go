@@ -255,7 +255,7 @@ func (s *Server) handleMgmtModelDetail(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) modelDetailBySlug(ctx context.Context, slug string) (*pb.ModelDetail, bool) {
-	return s.modelDetailFromStatus(ctx, s.routerStatus(ctx), slug)
+	return s.modelDetailFromStatus(ctx, s.fleetStatus(ctx), slug)
 }
 
 func (s *Server) modelDetailFromStatus(ctx context.Context, st *pb.RouterStatus, slug string) (*pb.ModelDetail, bool) {

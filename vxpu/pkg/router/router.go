@@ -150,6 +150,9 @@ type Server struct {
 	// workerCreateTimeout bounds CreateSession calls that lack a caller deadline;
 	// zero defaults to defaultWorkerCreateTimeout.
 	workerCreateTimeout time.Duration
+	// workerStatusTimeout bounds GetWorkerStatus queries from the management UI;
+	// zero defaults to defaultWorkerStatusTimeout.
+	workerStatusTimeout time.Duration
 	// workerSessions maps each active TensorWorker session ID to its backend worker target.
 	workerSessions collections.ConcurrentHashMap[string, *workerSession]
 	// workerSessionStore persists active TensorWorker sessions as Kubernetes WorkerSession objects.

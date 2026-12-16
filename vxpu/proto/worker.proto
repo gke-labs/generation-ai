@@ -84,6 +84,10 @@ service TensorWorker {
   // returns INVALID_ARGUMENT when session_id is empty and NOT_FOUND when the
   // session does not exist or has closed.
   rpc GetSessionStats(GetSessionStatsRequest) returns (GetSessionStatsResponse);
+
+  // GetWorkerStatus reports the worker's active session count and live
+  // per-tier tensor memory occupancy without mutating worker state.
+  rpc GetWorkerStatus(GetWorkerStatusRequest) returns (GetWorkerStatusResponse);
 }
 
 // TensorMeta describes a tensor stored inside a worker session.
@@ -522,4 +526,76 @@ message GetSessionStatsResponse {
   // Functions lists statistics for every live function and every previously
   // called freed function in the session, ordered by handle.
   repeated FunctionStatsInfo functions = 6;
+}
+
+// MemoryTier identifies a storage tier managed by TensorWorker.
+enum MemoryTier {
+  // MEMORY_TIER_UNSPECIFIED indicates an unset or unrecognized storage tier.
+  MEMORY_TIER_UNSPECIFIED = 0;
+  // MEMORY_TIER_DEVICE holds tensors resident in accelerator HBM or the
+  // worker's default device memory.
+  MEMORY_TIER_DEVICE = 1;
+  // MEMORY_TIER_HOST holds mutable tensors swapped from device memory into
+  // host RAM.
+  MEMORY_TIER_HOST = 2;
+  // MEMORY_TIER_DISK holds mutable tensors spilled from device or host memory
+  // onto local scratch disk or SSD.
+  MEMORY_TIER_DISK = 3;
+  // MEMORY_TIER_BLOB holds evicted read-only modelstore weights that the
+  // worker reloads on demand from its staged local blob directory.
+  MEMORY_TIER_BLOB = 4;
+  // MEMORY_TIER_DROPPED holds derived tensors dropped from memory that the
+  // worker rematerializes on demand from their recorded producer lineage.
+  MEMORY_TIER_DROPPED = 5;
+}
+
+// MemoryTierInfo reports live tensor occupancy and swap activity for one
+// storage tier on a TensorWorker.
+message MemoryTierInfo {
+  // Tier identifies the storage tier described by this entry.
+  MemoryTier tier = 1;
+  // UsedBytes reports the deduplicated number of bytes currently occupied in
+  // this tier across all sessions. For MEMORY_TIER_BLOB, UsedBytes sums the
+  // byte size of unique evicted read-only weights backed by local blob files.
+  // For MEMORY_TIER_DROPPED, UsedBytes is 0 because dropped handles keep only
+  // their producer lineage.
+  int64 used_bytes = 2;
+  // BudgetBytes reports the configured capacity limit in bytes for this tier.
+  // When unset, the worker enforces no explicit byte limit on this tier.
+  optional int64 budget_bytes = 3;
+  // HandleCount reports the number of live session tensor handles currently
+  // residing in this tier.
+  int64 handle_count = 4;
+  // Evictions reports the cumulative number of tensors evicted into this tier,
+  // clean read-only weights dropped to MEMORY_TIER_BLOB, or derived tensors
+  // dropped to lineage in MEMORY_TIER_DROPPED. For MEMORY_TIER_DEVICE,
+  // Evictions is 0.
+  int64 evictions = 5;
+  // Faults reports the cumulative number of tensors paged back into device
+  // memory from this tier, or rematerializations from MEMORY_TIER_DROPPED.
+  // For MEMORY_TIER_DEVICE, Faults is 0.
+  int64 faults = 6;
+}
+
+// GetWorkerStatusRequest asks a TensorWorker for its live session count and
+// per-tier tensor memory occupancy.
+message GetWorkerStatusRequest {}
+
+// GetWorkerStatusResponse reports a TensorWorker's active session count and
+// live per-tier tensor memory and handle occupancy.
+message GetWorkerStatusResponse {
+  // Device names the worker's resolved default PyTorch device, such as
+  // "cuda:0", "xla:0", or "cpu".
+  string device = 1;
+  // ActiveSessions reports the number of live tensor sessions currently open
+  // on this worker.
+  int32 active_sessions = 2;
+  // SharedDeviceWeights reports the number of unique content-addressed
+  // read-only weights currently resident in device memory and shareable across
+  // sessions.
+  int64 shared_device_weights = 3;
+  // Tiers lists live memory occupancy and swap counters for each storage tier
+  // tracked by the worker's memory manager, ordered across all five tiers
+  // (device, host, disk, blob, dropped).
+  repeated MemoryTierInfo tiers = 4;
 }

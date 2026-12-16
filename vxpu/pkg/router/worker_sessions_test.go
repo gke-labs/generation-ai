@@ -305,6 +305,9 @@ func TestWorkerSessions_ReconcileAndPrune(t *testing.T) {
 	}
 
 	// 3. Deleting the backing worker pod prunes sessions bound to that pod on reconcile.
+	if ep := srv.currentWorkerEndpoint(podIP); ep != addr2 {
+		t.Fatalf("workerEndpoints[%s] = %q before pod deletion, want %q", podIP, ep, addr2)
+	}
 	if err := clientset.CoreV1().Pods(namespace).Delete(ctx, "vxpu-executor-worker", metav1.DeleteOptions{}); err != nil {
 		t.Fatalf("deleting worker pod: %v", err)
 	}
@@ -316,6 +319,102 @@ func TestWorkerSessions_ReconcileAndPrune(t *testing.T) {
 	}
 	if _, err := store.Get(ctx, sessNew.GetSessionId()); !apierrors.IsNotFound(err) {
 		t.Errorf("session %q bound to deleted pod should be pruned from CRD store, got err=%v", sessNew.GetSessionId(), err)
+	}
+	if ep := srv.currentWorkerEndpoint(podIP); ep != "" {
+		t.Errorf("workerEndpoints[%s] = %q after pod deletion, want empty", podIP, ep)
+	}
+}
+
+func TestWorkerEndpoints_PruneStalePodIPs(t *testing.T) {
+	ctx := t.Context()
+	const namespace = "test-ns"
+
+	worker1 := newFakeTensorWorker()
+	addr1 := startFakeWorkerServer(t, worker1)
+	worker2 := newFakeTensorWorker()
+	addr2 := startFakeWorkerServer(t, worker2)
+
+	clientset := fake.NewSimpleClientset(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "vxpu-executor-worker", Namespace: namespace},
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.0.0.10"},
+	})
+	var failPodGet atomic.Bool
+	clientset.PrependReactor("get", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if failPodGet.Load() {
+			return true, nil, errors.New("transient apiserver error")
+		}
+		return false, nil, nil
+	})
+
+	dynClient := newFakeWorkerSessionDynamicClient()
+	srv := NewServer(clientset, namespace, "test-image", "")
+	t.Cleanup(func() { _ = srv.Close() })
+	srv.workerSessionReconcileInterval = time.Hour
+	srv.UseWorkerSessionClient(dynClient)
+	srv.recordWorkerEndpoint(ctx, "10.0.0.10", addr1)
+
+	// 1. Transient Kubernetes pod lookup errors must not drop the tracked endpoint.
+	failPodGet.Store(true)
+	if err := srv.reconcileWorkerSessions(ctx); err != nil {
+		t.Fatalf("reconcileWorkerSessions(transient pod error): %v", err)
+	}
+	if got := srv.currentWorkerEndpoint("10.0.0.10"); got != addr1 {
+		t.Fatalf("workerEndpoints[10.0.0.10] = %q after transient error, want %q", got, addr1)
+	}
+	failPodGet.Store(false)
+
+	// 2. When the idle worker pod moves to a new IP, reconciliation drops the old IP
+	// while keeping the live pod IP (and preserving singlePodFallback).
+	pod, err := clientset.CoreV1().Pods(namespace).Get(ctx, "vxpu-executor-worker", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get worker pod: %v", err)
+	}
+	pod.Status.PodIP = "10.0.0.20"
+	if _, err := clientset.CoreV1().Pods(namespace).UpdateStatus(ctx, pod, metav1.UpdateOptions{}); err != nil {
+		t.Fatalf("update worker pod IP: %v", err)
+	}
+	srv.recordWorkerEndpoint(ctx, "10.0.0.20", addr2)
+	if err := srv.reconcileWorkerSessions(ctx); err != nil {
+		t.Fatalf("reconcileWorkerSessions(IP changed): %v", err)
+	}
+	if got := srv.currentWorkerEndpoint("10.0.0.10"); got != "" {
+		t.Fatalf("stale workerEndpoints[10.0.0.10] = %q, want empty", got)
+	}
+	workers := srv.RouterStatus().GetWorkers()
+	if len(workers) != 1 || workers[0].GetEndpoint() != addr2 || workers[0].GetPodName() != "vxpu-executor-worker" {
+		t.Fatalf("RouterStatus.Workers after IP change = %+v, want single live worker %q with pod name vxpu-executor-worker", workers, addr2)
+	}
+
+	// 3. Deleting an idle worker pod outside the router prunes its endpoint on reconcile.
+	if err := clientset.CoreV1().Pods(namespace).Delete(ctx, "vxpu-executor-worker", metav1.DeleteOptions{}); err != nil {
+		t.Fatalf("delete worker pod: %v", err)
+	}
+	if err := srv.reconcileWorkerSessions(ctx); err != nil {
+		t.Fatalf("reconcileWorkerSessions(idle pod deleted): %v", err)
+	}
+	if got := srv.currentWorkerEndpoint("10.0.0.20"); got != "" {
+		t.Fatalf("deleted idle pod workerEndpoints[10.0.0.20] = %q, want empty", got)
+	}
+
+	// 4. Recreating a failed pod via getOrStartPodWithRuntime drops the old pod IP immediately.
+	if _, err := clientset.CoreV1().Pods(namespace).Create(ctx, &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "vxpu-executor-worker", Namespace: namespace},
+		Status:     corev1.PodStatus{Phase: corev1.PodFailed, PodIP: "10.0.0.30"},
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("create failed worker pod: %v", err)
+	}
+	srv.recordWorkerEndpoint(ctx, "10.0.0.30", addr1)
+	now := time.Now()
+	srv.workerSessions.Put("sess-dead", newWorkerSession(addr1, "10.0.0.30", "vxpu-executor-worker", "cpu", time.Hour, now, now))
+	placement := PlanPlacement(srv.accelerator, 0)
+	recreateCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	_, _ = srv.getOrStartPodsWithRuntime(recreateCtx, workerPodID, &placement, "test-image")
+	if got := srv.currentWorkerEndpoint("10.0.0.30"); got != "" {
+		t.Fatalf("recreated pod workerEndpoints[10.0.0.30] = %q, want empty", got)
+	}
+	if _, ok := srv.workerSessions.Get("sess-dead"); ok {
+		t.Fatalf("dead session on recreated pod still tracked in workerSessions")
 	}
 }
 

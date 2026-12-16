@@ -756,3 +756,86 @@ func TestMergeStaticSiteDirsHeterogeneousAccelerators(t *testing.T) {
 
 	assertStaticSiteIntegrity(t, mergedDir, nil)
 }
+
+func TestMergeStaticSitesPreservesWorkers(t *testing.T) {
+	snapA := &StaticSiteSnapshot{
+		Metadata: &pb.StaticSnapshotMetadata{Source: "cluster-a"},
+		Status: &pb.RouterStatus{
+			Workers: []*pb.WorkerPodInfo{
+				{
+					PodName:        "vxpu-executor-worker",
+					Endpoint:       "10.0.0.1:50052",
+					Device:         "cuda:0",
+					ActiveSessions: 1,
+				},
+			},
+		},
+	}
+	snapAUpdated := &StaticSiteSnapshot{
+		Metadata: &pb.StaticSnapshotMetadata{Source: "cluster-a"},
+		Status: &pb.RouterStatus{
+			Workers: []*pb.WorkerPodInfo{
+				{
+					PodName:        "vxpu-executor-worker",
+					Endpoint:       "10.0.0.1:50052",
+					Device:         "cuda:0",
+					ActiveSessions: 3,
+					Tiers: []*pb.MemoryTierInfo{
+						{Tier: pb.MemoryTier_MEMORY_TIER_DEVICE, UsedBytes: 128 * 1024 * 1024, HandleCount: 5},
+					},
+				},
+			},
+		},
+	}
+	snapB := &StaticSiteSnapshot{
+		Metadata: &pb.StaticSnapshotMetadata{Source: "cluster-b"},
+		Status: &pb.RouterStatus{
+			Workers: []*pb.WorkerPodInfo{
+				{
+					PodName:        "vxpu-executor-worker",
+					Endpoint:       "10.1.0.2:50052",
+					Device:         "cuda:0",
+					ActiveSessions: 2,
+				},
+			},
+		},
+	}
+
+	merged, err := MergeStaticSites(snapA, snapB, snapAUpdated)
+	if err != nil {
+		t.Fatalf("MergeStaticSites: %v", err)
+	}
+	workers := merged.Status.GetWorkers()
+	if len(workers) != 2 {
+		t.Fatalf("len(merged.Status.Workers) = %d, want 2: %+v", len(workers), workers)
+	}
+	if workers[0].GetEndpoint() != "10.0.0.1:50052" || workers[0].GetActiveSessions() != 3 {
+		t.Fatalf("workers[0] = (%q, sessions=%d), want (10.0.0.1:50052, sessions=3)", workers[0].GetEndpoint(), workers[0].GetActiveSessions())
+	}
+	if workers[1].GetEndpoint() != "10.1.0.2:50052" || workers[1].GetActiveSessions() != 2 {
+		t.Fatalf("workers[1] = (%q, sessions=%d), want (10.1.0.2:50052, sessions=2)", workers[1].GetEndpoint(), workers[1].GetActiveSessions())
+	}
+	// Mutating the source snapshot must not mutate the merged copy.
+	snapAUpdated.Status.Workers[0].ActiveSessions = 99
+	if workers[0].GetActiveSessions() != 3 {
+		t.Fatalf("merged worker aliased source snapshot: active_sessions = %d, want 3", workers[0].GetActiveSessions())
+	}
+
+	outDir := filepath.Join(t.TempDir(), "merged")
+	if err := WriteStaticSite(outDir, merged); err != nil {
+		t.Fatalf("WriteStaticSite: %v", err)
+	}
+	written := readProtoJSONFile[pb.RouterStatus](t, filepath.Join(outDir, "status.json"))
+	if len(written.GetWorkers()) != 2 {
+		t.Fatalf("written status.json workers = %d, want 2", len(written.GetWorkers()))
+	}
+	indexHTML, err := os.ReadFile(filepath.Join(outDir, "index.html"))
+	if err != nil {
+		t.Fatalf("ReadFile index.html: %v", err)
+	}
+	for _, want := range []string{"10.0.0.1:50052", "10.1.0.2:50052", "128.0 MiB"} {
+		if !strings.Contains(string(indexHTML), want) {
+			t.Errorf("merged index.html missing %q", want)
+		}
+	}
+}

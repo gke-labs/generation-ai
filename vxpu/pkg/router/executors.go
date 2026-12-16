@@ -952,6 +952,9 @@ func (s *Server) deleteExecutorPods(ctx context.Context, pods []*corev1.Pod, wai
 	for _, pod := range pods {
 		if pod.Status.PodIP != "" {
 			s.RemoveExecutor(ctx, fmt.Sprintf("%s:%d", pod.Status.PodIP, s.executorPort))
+			if ep := s.currentWorkerEndpoint(pod.Status.PodIP); ep != "" {
+				s.dropWorkerEndpoint(ctx, pod.Status.PodIP, ep)
+			}
 		}
 		err := s.clientset.CoreV1().Pods(s.namespace).Delete(ctx, pod.Name, metav1.DeleteOptions{})
 		if err != nil {

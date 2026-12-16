@@ -139,6 +139,7 @@ func MergeStaticSites(snaps ...*StaticSiteSnapshot) (*StaticSiteSnapshot, error)
 	merged.Status.Models = mergeFleetModels(snaps)
 	var keyRemaps []map[string]string
 	merged.Status.Instances, keyRemaps = mergeFleetInstances(snaps, merged.Plans, merged.Estimates)
+	merged.Status.Workers = mergeWorkerPods(snaps)
 	merged.HardwarePlans = mergeHardwarePlans(snaps, keyRemaps)
 	merged.Metadata = normalizeSnapshotMetadata(mergeSnapshotMetadata(snaps))
 	reconcileMergedModelFields(merged.Status, merged.Metadata, merged.Estimates)
@@ -233,6 +234,52 @@ func mergeFleetModels(snaps []*StaticSiteSnapshot) []*pb.FleetModel {
 		return cmp.Or(cmp.Compare(a.Model, b.Model), cmp.Compare(a.Artifact, b.Artifact), cmp.Compare(a.Commit, b.Commit))
 	})
 	return models
+}
+
+type workerPodMergeKey struct {
+	// source identifies the snapshot cluster or producer metadata source.
+	source string
+	// podName identifies the worker's Kubernetes Pod name.
+	podName string
+	// endpoint identifies the worker's gRPC address.
+	endpoint string
+	// agentHost identifies the vxpu-agent host supervising the worker.
+	agentHost string
+}
+
+func mergeWorkerPods(snaps []*StaticSiteSnapshot) []*pb.WorkerPodInfo {
+	seen := make(map[workerPodMergeKey]*pb.WorkerPodInfo)
+	for _, snap := range snaps {
+		source := ""
+		if snap.Metadata != nil {
+			source = snap.Metadata.GetSource()
+		}
+		for _, w := range snap.Status.GetWorkers() {
+			key := workerPodMergeKey{
+				source:    source,
+				podName:   w.GetPodName(),
+				endpoint:  w.GetEndpoint(),
+				agentHost: w.GetAgentHost(),
+			}
+			seen[key] = proto.CloneOf(w)
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	workers := make([]*pb.WorkerPodInfo, 0, len(seen))
+	for _, w := range seen {
+		workers = append(workers, w)
+	}
+	slices.SortFunc(workers, func(a, b *pb.WorkerPodInfo) int {
+		return cmp.Or(
+			cmp.Compare(a.GetPodName(), b.GetPodName()),
+			cmp.Compare(a.GetEndpoint(), b.GetEndpoint()),
+			cmp.Compare(a.GetAgentHost(), b.GetAgentHost()),
+			cmp.Compare(a.GetDevice(), b.GetDevice()),
+		)
+	})
+	return workers
 }
 
 func mergeFleetInstances(snaps []*StaticSiteSnapshot, plans map[string]*planpb.ModelTree, estimates map[string]*pb.InstanceEstimates) ([]*pb.FleetInstance, []map[string]string) {

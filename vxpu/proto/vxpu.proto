@@ -17,6 +17,7 @@ syntax = "proto3";
 package vxpu;
 
 import "proto/plan/v1alpha1/plan.proto";
+import "proto/worker.proto";
 
 option go_package = "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1;v1alpha1";
 
@@ -933,13 +934,48 @@ message FleetInstance {
   string device = 22;
 }
 
-// RouterStatus is the read-only snapshot of the router's models and physical instances
-// served by the management UI landing page.
+// WorkerPodInfo describes the live session count and per-tier tensor memory
+// occupancy of one active TensorWorker pod known to the router.
+message WorkerPodInfo {
+  // PodName identifies the Kubernetes Pod hosting the worker, or is empty in
+  // local-agent mode.
+  string pod_name = 1;
+  // AgentHost identifies the vxpu-agent host or host:port supervising the
+  // worker process.
+  string agent_host = 2;
+  // Endpoint is the gRPC address (host:port) of the TensorWorker process.
+  string endpoint = 3;
+  // Device names the worker's resolved default PyTorch device, such as
+  // "cuda:0", "xla:0", or "cpu", or is empty when the router could not reach
+  // the worker.
+  string device = 4;
+  // ActiveSessions reports the number of live tensor sessions returned by the
+  // worker. When LastError is non-empty, ActiveSessions falls back to the
+  // router's tracked session count for this endpoint.
+  int32 active_sessions = 5;
+  // SharedDeviceWeights reports the number of unique content-addressed
+  // read-only weights currently resident in device memory on this worker.
+  int64 shared_device_weights = 6;
+  // Tiers lists live per-tier tensor memory occupancy and swap counters
+  // reported by the worker.
+  repeated MemoryTierInfo tiers = 7;
+  // LastError describes why the router could not query live status from this
+  // worker, such as a timeout or connection error, or is empty when the query
+  // succeeded.
+  string last_error = 8;
+}
+
+// RouterStatus is the read-only snapshot of the router's models, physical
+// instances, and active TensorWorker pods served by the management UI landing
+// page.
 message RouterStatus {
   // Models lists every registered or active model known to the router.
   repeated FleetModel models = 1;
   // Instances lists each physical model instance and its reconciler status.
   repeated FleetInstance instances = 2;
+  // Workers lists each active TensorWorker pod known to the router alongside
+  // its live session count and per-tier tensor memory occupancy.
+  repeated WorkerPodInfo workers = 3;
 }
 
 // HardwareEstimate records the planner's estimated decode performance and cost

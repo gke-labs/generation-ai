@@ -104,6 +104,7 @@ class MemoryStats:
     evictions_to_disk: int
     faults_from_host: int
     faults_from_disk: int
+    blob_bytes: int = 0
     blob_handles: int = 0
     clean_evictions: int = 0
     faults_from_blob: int = 0
@@ -309,9 +310,13 @@ class TensorMemoryManager:
     def stats(self) -> MemoryStats:
         with self._lock:
             tiers = [_entry_tier(entry) for entry in self._entries.values()]
-            shared_device_weights = sum(
-                1 for shared in self._shared_weights.values() if shared.tensor is not None
-            )
+            blob_bytes = 0
+            shared_device_weights = 0
+            for shared in self._shared_weights.values():
+                if shared.tensor is not None:
+                    shared_device_weights += 1
+                else:
+                    blob_bytes += shared.nbytes
             return MemoryStats(
                 device_bytes=self._device_bytes,
                 host_bytes=self._host_bytes,
@@ -323,6 +328,7 @@ class TensorMemoryManager:
                 evictions_to_disk=self._evictions_to_disk,
                 faults_from_host=self._faults_from_host,
                 faults_from_disk=self._faults_from_disk,
+                blob_bytes=blob_bytes,
                 blob_handles=tiers.count(Tier.BLOB),
                 clean_evictions=self._clean_evictions,
                 faults_from_blob=self._faults_from_blob,

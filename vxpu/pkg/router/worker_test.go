@@ -37,6 +37,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -66,11 +67,13 @@ type fakeWorkerSession struct {
 type fakeTensorWorker struct {
 	pb.UnimplementedTensorWorkerServer
 
-	mu         sync.Mutex
-	nextSessID int
-	sessions   map[string]*fakeWorkerSession
-	calls      map[string]int
-	nextErr    map[string]error
+	mu          sync.Mutex
+	nextSessID  int
+	sessions    map[string]*fakeWorkerSession
+	calls       map[string]int
+	nextErr     map[string]error
+	statusResp  *pb.GetWorkerStatusResponse
+	statusBlock <-chan struct{}
 }
 
 func newFakeTensorWorker() *fakeTensorWorker {
@@ -79,6 +82,33 @@ func newFakeTensorWorker() *fakeTensorWorker {
 		calls:    make(map[string]int),
 		nextErr:  make(map[string]error),
 	}
+}
+
+func (w *fakeTensorWorker) GetWorkerStatus(ctx context.Context, _ *pb.GetWorkerStatusRequest) (*pb.GetWorkerStatusResponse, error) {
+	w.mu.Lock()
+	if err := w.recordCallLocked("GetWorkerStatus"); err != nil {
+		w.mu.Unlock()
+		return nil, err
+	}
+	block := w.statusBlock
+	resp := proto.CloneOf(w.statusResp)
+	active := int32(len(w.sessions))
+	w.mu.Unlock()
+
+	if block != nil {
+		select {
+		case <-block:
+		case <-ctx.Done():
+			return nil, status.FromContextError(ctx.Err()).Err()
+		}
+	}
+	if resp != nil {
+		return resp, nil
+	}
+	return &pb.GetWorkerStatusResponse{
+		Device:         "cuda:0",
+		ActiveSessions: active,
+	}, nil
 }
 
 func (w *fakeTensorWorker) setNextError(method string, err error) {
@@ -1582,6 +1612,24 @@ aoti.compile_package(ep, sys.argv[1])
 			}
 		}
 
+		// Verify live RouterStatus reports the active worker, session, shared
+		// weights, and per-tier occupancy over plaintext and mTLS.
+		liveStatus := routerSrv.RouterStatus()
+		if len(liveStatus.GetWorkers()) != 1 {
+			t.Fatalf("len(RouterStatus.Workers) = %d, want 1", len(liveStatus.GetWorkers()))
+		}
+		workerInfo := liveStatus.GetWorkers()[0]
+		if workerInfo.GetLastError() != "" {
+			t.Fatalf("RouterStatus.Workers[0].LastError = %q, want empty", workerInfo.GetLastError())
+		}
+		if workerInfo.GetDevice() != sess.GetDevice() || workerInfo.GetActiveSessions() != 1 || workerInfo.GetSharedDeviceWeights() != 2 {
+			t.Fatalf("RouterStatus.Workers[0] = (device=%q, sessions=%d, shared=%d), want (%q, 1, 2)",
+				workerInfo.GetDevice(), workerInfo.GetActiveSessions(), workerInfo.GetSharedDeviceWeights(), sess.GetDevice())
+		}
+		if len(workerInfo.GetTiers()) != 5 || workerInfo.GetTiers()[0].GetHandleCount() != 9 || workerInfo.GetTiers()[0].GetUsedBytes() <= 0 {
+			t.Fatalf("RouterStatus.Workers[0].Tiers = %+v, want 5 tiers with 9 device handles", workerInfo.GetTiers())
+		}
+
 		wantFreedTensors := uint64(9)
 		wantFreedFunctions := uint64(0)
 		if pkgSha != "" {
@@ -1657,6 +1705,11 @@ aoti.compile_package(ep, sys.argv[1])
 		closeResp, err := client.CloseSession(ctx, &pb.CloseSessionRequest{SessionId: sid})
 		if err != nil || closeResp.GetFreedTensors() != wantFreedTensors || closeResp.GetFreedFunctions() != wantFreedFunctions {
 			t.Fatalf("CloseSession = (%+v, %v), want (freed_tensors=%d, freed_functions=%d, nil)", closeResp, err, wantFreedTensors, wantFreedFunctions)
+		}
+
+		afterCloseStatus := routerSrv.RouterStatus()
+		if len(afterCloseStatus.GetWorkers()) != 1 || afterCloseStatus.GetWorkers()[0].GetActiveSessions() != 0 || afterCloseStatus.GetWorkers()[0].GetTiers()[0].GetHandleCount() != 0 {
+			t.Fatalf("RouterStatus after CloseSession = %+v, want 0 active sessions and 0 device handles", afterCloseStatus.GetWorkers())
 		}
 
 		if _, err := client.GetTensor(ctx, &pb.GetTensorRequest{SessionId: sid, Handle: addResp.GetResult().GetTensor().GetHandle()}); status.Code(err) != codes.NotFound {

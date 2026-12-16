@@ -116,6 +116,11 @@ class TensorWorkerStub:
                 request_serializer=worker__pb2.GetSessionStatsRequest.SerializeToString,
                 response_deserializer=worker__pb2.GetSessionStatsResponse.FromString,
                 _registered_method=True)
+        self.GetWorkerStatus = channel.unary_unary(
+                '/vxpu.TensorWorker/GetWorkerStatus',
+                request_serializer=worker__pb2.GetWorkerStatusRequest.SerializeToString,
+                response_deserializer=worker__pb2.GetWorkerStatusResponse.FromString,
+                _registered_method=True)
 
 
 class TensorWorkerServicer:
@@ -239,6 +244,14 @@ class TensorWorkerServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def GetWorkerStatus(self, request, context):
+        """GetWorkerStatus reports the worker's active session count and live
+        per-tier tensor memory occupancy without mutating worker state.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_TensorWorkerServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -306,6 +319,11 @@ def add_TensorWorkerServicer_to_server(servicer, server):
                     servicer.GetSessionStats,
                     request_deserializer=worker__pb2.GetSessionStatsRequest.FromString,
                     response_serializer=worker__pb2.GetSessionStatsResponse.SerializeToString,
+            ),
+            'GetWorkerStatus': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetWorkerStatus,
+                    request_deserializer=worker__pb2.GetWorkerStatusRequest.FromString,
+                    response_serializer=worker__pb2.GetWorkerStatusResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -662,6 +680,33 @@ class TensorWorker:
             '/vxpu.TensorWorker/LoadCompiledFunction',
             worker__pb2.LoadCompiledFunctionRequest.SerializeToString,
             worker__pb2.LoadCompiledFunctionResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GetWorkerStatus(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/vxpu.TensorWorker/GetWorkerStatus',
+            worker__pb2.GetWorkerStatusRequest.SerializeToString,
+            worker__pb2.GetWorkerStatusResponse.FromString,
             options,
             channel_credentials,
             insecure,
