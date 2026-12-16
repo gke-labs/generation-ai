@@ -19,10 +19,7 @@ import (
 	stderrors "errors"
 	"fmt"
 	"net"
-	"net/http"
-	"net/http/httptest"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -40,27 +37,37 @@ import (
 
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/weightstore"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/weightstore/weightstoretest"
 )
 
-// multiModelArtifactStore is an in-memory modelstore fake serving multiple
-// models and runtime-keyed compiled artifacts.
+// multiModelArtifactStore wraps weightstoretest.Server with model and
+// runtime-keyed artifact helpers for runtime-upgrade tests.
 type multiModelArtifactStore struct {
-	mu        sync.Mutex
-	commits   map[string]string
-	artifacts map[string]map[string][]byte
+	*weightstoretest.Server
 }
 
-func newMultiModelArtifactStore() *multiModelArtifactStore {
-	return &multiModelArtifactStore{
-		commits:   map[string]string{},
-		artifacts: map[string]map[string][]byte{},
+func newMultiModelArtifactStore(t *testing.T) *multiModelArtifactStore {
+	t.Helper()
+	return &multiModelArtifactStore{Server: weightstoretest.NewServer(t)}
+}
+
+func (m *multiModelArtifactStore) addModel(t *testing.T, repo, commit string) {
+	t.Helper()
+	repoName := weightstore.RepositoryName(repo)
+	for _, tag := range []string{"main", commit} {
+		raw, err := json.Marshal(weightstore.Manifest{
+			SchemaVersion: 2,
+			Annotations: map[string]string{
+				weightstore.AnnotationHubRepo:     repo,
+				weightstore.AnnotationHubRevision: tag,
+				weightstore.AnnotationHubCommit:   commit,
+			},
+		})
+		if err != nil {
+			t.Fatalf("marshal model manifest: %v", err)
+		}
+		m.PutManifest(repoName, tag, raw)
 	}
-}
-
-func (m *multiModelArtifactStore) addModel(repo, commit string) {
-	m.mu.Lock()
-	m.commits[strings.ToLower(repo)] = commit
-	m.mu.Unlock()
 }
 
 func (m *multiModelArtifactStore) addArtifact(t *testing.T, repo, commit, runtimeImg, manifestJSON string, prefillBytes []byte) {
@@ -70,60 +77,12 @@ func (m *multiModelArtifactStore) addArtifact(t *testing.T, repo, commit, runtim
 	decodeGraph := makePT2DecodeGraph(t, `[
 		{"name": "linear_q", "target": "torch.ops.aten.linear.default", "outputs": [{"as_tensor": {"name": "linear_q"}}]}
 	]`, "linear_q")
-	m.mu.Lock()
-	m.artifacts[artRepo+":"+tag] = map[string][]byte{
+	m.PutFiles(artRepo, tag, map[string][]byte{
 		"manifest.json": []byte(manifestJSON),
 		"binding.json":  []byte(`{}`),
 		"prefill.pt2":   prefillBytes,
 		"decode.pt2":    decodeGraph,
-	}
-	m.mu.Unlock()
-}
-
-func (m *multiModelArtifactStore) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/import") {
-		w.WriteHeader(http.StatusCreated)
-		return
-	}
-	if strings.HasPrefix(r.URL.Path, "/v2/") {
-		repo, tag, ok := strings.Cut(strings.TrimPrefix(r.URL.Path, "/v2/"), "/manifests/")
-		if !ok {
-			http.NotFound(w, r)
-			return
-		}
-		if strings.HasPrefix(repo, "vxpu-artifacts/") {
-			if _, exists := m.artifacts[repo+":"+tag]; !exists {
-				http.NotFound(w, r)
-				return
-			}
-			w.WriteHeader(http.StatusOK)
-			return
-		}
-		if commit, ok := m.commits[strings.ToLower(repo)]; ok {
-			_ = json.NewEncoder(w).Encode(weightstore.Manifest{
-				SchemaVersion: 2,
-				Annotations: map[string]string{
-					weightstore.AnnotationHubRepo:     repo,
-					weightstore.AnnotationHubRevision: tag,
-					weightstore.AnnotationHubCommit:   commit,
-				},
-			})
-			return
-		}
-		http.NotFound(w, r)
-		return
-	}
-	if repo, rest, ok := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/resolve/"); ok {
-		if tag, file, ok := strings.Cut(rest, "/"); ok {
-			if data, ok := m.artifacts[repo+":"+tag][file]; ok {
-				_, _ = w.Write(data)
-				return
-			}
-		}
-	}
-	http.NotFound(w, r)
+	})
 }
 
 type runtimeUpgradeFixture struct {
@@ -138,9 +97,7 @@ type runtimeUpgradeFixture struct {
 
 func newRuntimeUpgradeFixture(t *testing.T, targetRuntime, fallbackRuntime string, preExisting ...k8sruntime.Object) *runtimeUpgradeFixture {
 	t.Helper()
-	store := newMultiModelArtifactStore()
-	ms := httptest.NewServer(store)
-	t.Cleanup(ms.Close)
+	store := newMultiModelArtifactStore(t)
 
 	exec := &reconcilerFakeExecutor{}
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
@@ -154,7 +111,7 @@ func newRuntimeUpgradeFixture(t *testing.T, targetRuntime, fallbackRuntime strin
 
 	f := &runtimeUpgradeFixture{
 		store:     store,
-		storeURL:  ms.URL,
+		storeURL:  store.URL,
 		exec:      exec,
 		clientset: fake.NewSimpleClientset(preExisting...),
 	}
@@ -175,7 +132,7 @@ func newRuntimeUpgradeFixture(t *testing.T, targetRuntime, fallbackRuntime strin
 		s.UseFallbackRuntimeImage(fallbackRuntime)
 	}
 	s.agentDialer = fakeAgentDialer(t, &reconcilerFakeAgent{endpoint: lis.Addr().String()})
-	s.UseWeightStore(weightstore.New(ms.URL))
+	s.UseWeightStore(weightstore.New(store.URL))
 	s.Reconciler().Stop()
 	s.reconciler = NewModelReconciler(s,
 		WithPollInterval(15*time.Millisecond),
@@ -208,10 +165,10 @@ func TestRuntimeUpgrade_FallbackServingAndPerModelCutover(t *testing.T) {
 	manifestA := testModelManifest("org/alpha", commitA)
 	manifestB := testModelManifest("org/beta", commitB)
 	manifestIdle := testModelManifest("org/idle", commitI)
-	f.store.addModel("org/alpha", commitA)
-	f.store.addModel("org/beta", commitB)
-	f.store.addModel("org/idle", commitI)
-	f.store.addModel("org/weights-only", commitW)
+	f.store.addModel(t, "org/alpha", commitA)
+	f.store.addModel(t, "org/beta", commitB)
+	f.store.addModel(t, "org/idle", commitI)
+	f.store.addModel(t, "org/weights-only", commitW)
 	f.store.addArtifact(t, "org/alpha", commitA, runtimeV1, manifestA, []byte("alpha-v1"))
 	f.store.addArtifact(t, "org/beta", commitB, runtimeV1, manifestB, []byte("beta-v1"))
 	f.store.addArtifact(t, "org/idle", commitI, runtimeV1, manifestIdle, []byte("idle-v1"))
@@ -329,7 +286,7 @@ func TestRuntimeUpgrade_RestartAdoptsFallbackPodAndSurvivesCompileFailure(t *tes
 
 	f := newRuntimeUpgradeFixture(t, runtimeV2, runtimeV1)
 	manifestA := testModelManifest("org/alpha", commitA)
-	f.store.addModel("org/alpha", commitA)
+	f.store.addModel(t, "org/alpha", commitA)
 	f.store.addArtifact(t, "org/alpha", commitA, runtimeV1, manifestA, []byte("alpha-v1"))
 
 	keyA := artifactKey(manifestA)
