@@ -12,9 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# vXPU router: a ServiceAccount allowed to manage executor pods, a
-# zero-RBAC vxpu-agent ServiceAccount for executor pods, the router pod
-# itself, and a Service so in-cluster clients (e.g. a notebook pod) can
+# vXPU router: a ServiceAccount allowed to manage executor pods and headless
+# services, a zero-RBAC vxpu-agent ServiceAccount for executor pods, the router
+# pod itself, and a Service so in-cluster clients (e.g. a notebook pod) can
 # reach it at vxpu-router:50051. Every object carries
 # app.kubernetes.io/part-of: vxpu-router so `vxpu down` can remove them.
 # Placeholders (IMAGE, NAME, EXECUTOR_IMAGE, ACCELERATOR, MODELSTORE) are substituted at apply time.
@@ -44,6 +44,10 @@ rules:
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["get", "list", "create", "delete"]
+  # headless services for multi-host TPU slices
+  - apiGroups: [""]
+    resources: ["services"]
+    verbs: ["get", "create", "delete"]
   # compile jobs for models registered by name, and their logs
   - apiGroups: [""]
     resources: ["pods/log"]

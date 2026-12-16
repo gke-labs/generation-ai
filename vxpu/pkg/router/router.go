@@ -39,9 +39,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/klog/v2"
 
@@ -51,7 +49,6 @@ import (
 	"github.com/gke-labs/generation-ai/vxpu/pkg/collections"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/kernelplan"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/machines"
-	"github.com/gke-labs/generation-ai/vxpu/pkg/pki"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/weightstore"
 )
 
@@ -724,104 +721,106 @@ func (s *Server) weightStoreURL() string {
 	return s.weightStore.URL()
 }
 
-// waitDeleted blocks until the pod is gone (or ctx ends).
-func (s *Server) waitDeleted(ctx context.Context, podName string) error {
-	for i := 0; i < 60; i++ {
-		_, err := s.clientset.CoreV1().Pods(s.namespace).Get(ctx, podName, metav1.GetOptions{})
-		if errors.IsNotFound(err) {
-			return nil
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(time.Second):
-		}
-	}
-	return fmt.Errorf("pod %s still exists after deletion", podName)
+// getOrStartPods returns the pod IPs (ordered worker 0..N-1) of the executor
+// pod or multi-host TPU slice serving modelID using the server's target
+// runtime image. With a placement (LoadModel) it creates the pod or multi-host
+// slice if absent and recreates it if existing pods were sized for a different
+// placement or image; without one (NewSession/Chat) it only finds existing
+// running pods and otherwise returns errNoExecutor.
+func (s *Server) getOrStartPods(ctx context.Context, modelID string, want *Placement) ([]string, error) {
+	return s.getOrStartPodsWithRuntime(ctx, modelID, want, s.runtimeImage())
 }
 
-// getOrStartPod returns the IP of the executor serving modelID using the
-// server's target runtime image. With a placement (LoadModel) it creates the
-// pod if absent and recreates it if the existing pod was sized for a different
-// placement or image; without one (NewSession/Chat) it only finds an existing
-// pod and otherwise returns errNoExecutor.
-func (s *Server) getOrStartPod(ctx context.Context, modelID string, want *Placement) (string, error) {
-	return s.getOrStartPodWithRuntime(ctx, modelID, want, s.runtimeImage())
-}
-
-// getOrStartPodWithRuntime behaves like getOrStartPod using runtimeImg as the
-// expected pod container image and annotation.
-func (s *Server) getOrStartPodWithRuntime(ctx context.Context, modelID string, want *Placement, runtimeImg string) (string, error) {
+// getOrStartPodsWithRuntime returns the pod IPs (ordered worker 0..N-1) for
+// modelID using runtimeImg, managing either a single pod or a coordinated
+// multi-host TPU slice and cleaning up stale resources across transitions.
+func (s *Server) getOrStartPodsWithRuntime(ctx context.Context, modelID string, want *Placement, runtimeImg string) ([]string, error) {
 	log := klog.FromContext(ctx)
 	if modelID == "" {
-		return "", fmt.Errorf("modelID cannot be empty")
+		return nil, fmt.Errorf("modelID cannot be empty")
 	}
 
 	s.mu.RLock()
 	localAgent := s.localAgent
 	s.mu.RUnlock()
 	if localAgent != "" {
-		return localAgent, nil
+		return []string{localAgent}, nil
 	}
 
 	if s.clientset == nil {
-		return "", fmt.Errorf("no Kubernetes clientset or local agent configured on router")
+		return nil, fmt.Errorf("no Kubernetes clientset or local agent configured on router")
 	}
 	if runtimeImg == "" {
 		runtimeImg = s.runtimeImage()
 	}
 	if runtimeImg == "" {
-		return "", fmt.Errorf("no executor image configured on router")
+		return nil, fmt.Errorf("no executor image configured on router")
 	}
 
-	podName := "vxpu-executor-" + modelID
-
-	// Check if pod already exists
-	pod, err := s.clientset.CoreV1().Pods(s.namespace).Get(ctx, podName, metav1.GetOptions{})
 	if want == nil {
-		if err != nil {
-			if errors.IsNotFound(err) {
-				return "", errNoExecutor
-			}
-			return "", fmt.Errorf("failed to get pod: %w", err)
-		}
-		if pod.Status.Phase == corev1.PodRunning && pod.Status.PodIP != "" {
-			return pod.Status.PodIP, nil
-		}
-		return "", errNoExecutor
+		return s.lookupRunningExecutorPods(ctx, modelID)
 	}
+	if want.IsMultiHostTPU() {
+		return s.getOrStartTPUSlice(ctx, modelID, *want, runtimeImg)
+	}
+
+	// Single-pod placement: remove any stale multi-host slice pods and headless
+	// Service left over from a previous multi-host TPU placement.
+	existingPods, err := s.listExecutorPods(ctx, modelID)
+	if err != nil {
+		return nil, err
+	}
+	podName := executorPodName(modelID)
+	var pod *corev1.Pod
+	var staleSlicePods []*corev1.Pod
+	for _, p := range existingPods {
+		if p.Name == podName {
+			pod = p
+		} else {
+			staleSlicePods = append(staleSlicePods, p)
+		}
+	}
+	if len(staleSlicePods) > 0 {
+		log.Info("Deleting stale multi-host slice resources before single-pod placement", "modelID", modelID, "count", len(staleSlicePods))
+		// Delete the headless Service before slice pods so a transient Service
+		// delete failure still finds staleSlicePods on retry instead of leaking.
+		if err := s.deleteExecutorHeadlessService(ctx, modelID); err != nil {
+			return nil, err
+		}
+		if err := s.deleteExecutorPods(ctx, staleSlicePods, true); err != nil {
+			return nil, err
+		}
+	}
+
 	storeURL := s.weightStoreURL()
 	agentMTLS := s.agentCreds != nil
-	if err == nil {
+	if pod != nil {
 		log.Info("Found existing pod", "pod", podName, "phase", pod.Status.Phase)
 		recreate := ""
 		switch {
 		case !s.executorPodMatches(pod, *want, runtimeImg, storeURL, agentMTLS):
 			recreate = "existing pod was sized for a different placement, image, agent overlay, store, or mTLS mode"
-		case pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodUnknown:
+		case podNeedsRecreation(pod):
 			recreate = "existing pod is in bad state"
 		case pod.Status.Phase == corev1.PodRunning && pod.Status.PodIP != "":
-			return pod.Status.PodIP, nil
+			return []string{pod.Status.PodIP}, nil
 		}
 		if recreate != "" {
 			log.Info("Deleting executor pod", "pod", podName, "phase", pod.Status.Phase, "reason", recreate)
-			if pod.Status.PodIP != "" {
-				s.RemoveExecutor(ctx, fmt.Sprintf("%s:%d", pod.Status.PodIP, s.executorPort))
+			if err := s.deleteExecutorPods(ctx, []*corev1.Pod{pod}, true); err != nil {
+				return nil, err
 			}
-			if err := s.clientset.CoreV1().Pods(s.namespace).Delete(ctx, podName, metav1.DeleteOptions{}); err != nil && !errors.IsNotFound(err) {
-				return "", fmt.Errorf("failed to delete pod: %w", err)
-			}
-			if err := s.waitDeleted(ctx, podName); err != nil {
-				return "", err
-			}
+			pod = nil
 		}
-	} else if !errors.IsNotFound(err) {
-		return "", fmt.Errorf("failed to get pod: %w", err)
 	}
 
-	// Create a new Pod if it didn't exist or was deleted
-	_, err = s.clientset.CoreV1().Pods(s.namespace).Get(ctx, podName, metav1.GetOptions{})
-	if errors.IsNotFound(err) {
+	// Create a new Pod if it didn't exist or was deleted.
+	if pod == nil {
+		if len(staleSlicePods) == 0 && s.hasMultiHostTPU() {
+			if err := s.deleteExecutorHeadlessService(ctx, modelID); err != nil {
+				return nil, err
+			}
+		}
 		placement := *want
 		agentImg, _ := s.agentOverlayConfig()
 		log.Info("Creating a new executor pod", "pod", podName, "image", runtimeImg, "agentImage", agentImg,
@@ -829,219 +828,13 @@ func (s *Server) getOrStartPodWithRuntime(ctx context.Context, modelID string, w
 			"cpu", placement.CPU.String(), "memory", placement.Memory.String(),
 			"reason", placement.Reason)
 
-		// Build pod spec from the placement decision.
-		var nodeSelector map[string]string
-		var tolerations []corev1.Toleration
-		var resources corev1.ResourceRequirements
-		var containerEnv []corev1.EnvVar
-
-		if placement.IsAccelerator() {
-			accelSpec := buildAcceleratorPodSpec(placement)
-			nodeSelector = accelSpec.NodeSelector
-			tolerations = accelSpec.Tolerations
-			resources = corev1.ResourceRequirements{
-				Requests: corev1.ResourceList{
-					corev1.ResourceCPU:    placement.CPU,
-					corev1.ResourceMemory: placement.Memory,
-					// Request 4Gi of ephemeral storage so executor pods schedule on
-					// standard 100 GB boot-disk accelerator nodes and pack onto multi-device nodes.
-					// Executors stream weights into memory and stage only compact
-					// compiled artifacts and compile scratch in /tmp/vxpu.
-					// The work emptyDir still allows up to 80Gi on nodes with larger disks.
-					corev1.ResourceEphemeralStorage: resource.MustParse("4Gi"),
-				},
-				Limits: corev1.ResourceList{
-					corev1.ResourceMemory: placement.MemoryLimit,
-				},
-			}
-			for k, v := range accelSpec.Requests {
-				resources.Requests[k] = v.DeepCopy()
-			}
-			for k, v := range accelSpec.Limits {
-				resources.Limits[k] = v.DeepCopy()
-			}
-			containerEnv = append(containerEnv, accelSpec.Env...)
-		} else {
-			// CPU executor: weights are resident in RAM, so memory is
-			// sized from the manifest; no CPU limit so the bandwidth-
-			// bound decode loop can use what the node has spare.
-			resources = corev1.ResourceRequirements{
-				Requests: corev1.ResourceList{
-					corev1.ResourceCPU:    placement.CPU,
-					corev1.ResourceMemory: placement.Memory,
-				},
-				Limits: corev1.ResourceList{
-					corev1.ResourceMemory: placement.MemoryLimit,
-				},
-			}
-			containerEnv = []corev1.EnvVar{
-				{
-					Name:  "OMP_NUM_THREADS",
-					Value: fmt.Sprintf("%d", placement.Threads),
-				},
-			}
-		}
-		containerEnv = append(containerEnv, corev1.EnvVar{
-			Name: "POD_IP",
-			ValueFrom: &corev1.EnvVarSource{
-				FieldRef: &corev1.ObjectFieldSelector{
-					FieldPath: "status.podIP",
-				},
-			},
-		})
-
-		agentArgs := []string{"--host=$(POD_IP)"}
-		if storeURL != "" {
-			agentArgs = append(agentArgs, "--store="+storeURL)
-		}
-
-		volumes := []corev1.Volume{
-			{
-				Name: "work",
-				VolumeSource: corev1.VolumeSource{
-					EmptyDir: &corev1.EmptyDirVolumeSource{
-						SizeLimit: func() *resource.Quantity {
-							q := resource.MustParse("80Gi")
-							return &q
-						}(),
-					},
-				},
-			},
-		}
-		volumeMounts := []corev1.VolumeMount{
-			{
-				Name:      "work",
-				MountPath: "/tmp/vxpu",
-			},
-		}
-		if agentMTLS {
-			mode0400 := int32(0o400)
-			volumes = append(volumes, corev1.Volume{
-				Name: agentTLSVolumeName,
-				VolumeSource: corev1.VolumeSource{
-					Projected: &corev1.ProjectedVolumeSource{
-						Sources: []corev1.VolumeProjection{
-							{
-								ConfigMap: &corev1.ConfigMapProjection{
-									LocalObjectReference: corev1.LocalObjectReference{
-										Name: pki.CABundleConfigMapName,
-									},
-									Items: []corev1.KeyToPath{
-										{Key: "ca.crt", Path: "ca.crt"},
-									},
-								},
-							},
-							{
-								Secret: &corev1.SecretProjection{
-									LocalObjectReference: corev1.LocalObjectReference{
-										Name: pki.AgentSecretName,
-									},
-									Items: []corev1.KeyToPath{
-										{Key: corev1.TLSCertKey, Path: corev1.TLSCertKey, Mode: &mode0400},
-										{Key: corev1.TLSPrivateKeyKey, Path: corev1.TLSPrivateKeyKey, Mode: &mode0400},
-									},
-								},
-							},
-						},
-					},
-				},
-			})
-			volumeMounts = append(volumeMounts, corev1.VolumeMount{
-				Name:      agentTLSVolumeName,
-				MountPath: agentTLSMountPath,
-				ReadOnly:  true,
-			})
-			agentArgs = append(agentArgs, "--tls-dir="+agentTLSMountPath)
-		}
-
-		automountServiceAccountToken := false
-		newPod := &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      podName,
-				Namespace: s.namespace,
-				Labels: map[string]string{
-					"app":      "vxpu-executor",
-					"model-id": modelID,
-				},
-				Annotations: s.executorAnnotations(placement, runtimeImg, storeURL, agentMTLS),
-			},
-			Spec: corev1.PodSpec{
-				ServiceAccountName:           agentServiceAccountName,
-				AutomountServiceAccountToken: &automountServiceAccountToken,
-				NodeSelector:                 nodeSelector,
-				Tolerations:                  tolerations,
-				Volumes:                      volumes,
-				Containers: []corev1.Container{
-					{
-						Name:  "executor",
-						Image: runtimeImg,
-						Args:  agentArgs,
-						Ports: []corev1.ContainerPort{
-							{
-								Name:          "executor",
-								ContainerPort: int32(s.executorPort),
-							},
-							{
-								Name:          "agent",
-								ContainerPort: int32(s.agentPort),
-							},
-						},
-						ReadinessProbe: &corev1.Probe{
-							ProbeHandler: corev1.ProbeHandler{
-								TCPSocket: &corev1.TCPSocketAction{
-									Port: intstr.FromInt32(int32(s.agentPort)),
-								},
-							},
-							InitialDelaySeconds: 1,
-							PeriodSeconds:       2,
-						},
-						VolumeMounts: volumeMounts,
-						Env:          containerEnv,
-						Resources:    resources,
-					},
-				},
-				RestartPolicy: corev1.RestartPolicyNever,
-			},
-		}
-		s.applyAgentOverlay(&newPod.Spec, &newPod.Spec.Containers[0], true)
-
-		_, err = s.clientset.CoreV1().Pods(s.namespace).Create(ctx, newPod, metav1.CreateOptions{})
-		if err != nil && !errors.IsAlreadyExists(err) {
-			return "", fmt.Errorf("failed to create pod: %w", err)
+		newPod := s.buildExecutorPod(modelID, placement, runtimeImg, storeURL, agentMTLS, 0, 1)
+		if _, err := s.clientset.CoreV1().Pods(s.namespace).Create(ctx, newPod, metav1.CreateOptions{}); err != nil && !errors.IsAlreadyExists(err) {
+			return nil, fmt.Errorf("failed to create pod: %w", err)
 		}
 	}
 
-	// Wait for the Pod to be running and have an IP
-	log.Info("Waiting for pod to be running and get an IP", "pod", podName)
-	var podIP string
-	for i := 0; i < 300; i++ {
-		if ctx.Err() != nil {
-			return "", ctx.Err()
-		}
-		pod, err = s.clientset.CoreV1().Pods(s.namespace).Get(ctx, podName, metav1.GetOptions{})
-		if err != nil {
-			log.Error(err, "failed to get pod status, retrying", "pod", podName)
-		} else {
-			if pod.Status.Phase == corev1.PodRunning && pod.Status.PodIP != "" {
-				podIP = pod.Status.PodIP
-				break
-			}
-			if pod.Status.Phase == corev1.PodFailed {
-				return "", fmt.Errorf("pod failed to start")
-			}
-		}
-		select {
-		case <-ctx.Done():
-			return "", ctx.Err()
-		case <-time.After(2 * time.Second):
-		}
-	}
-
-	if podIP == "" {
-		return "", fmt.Errorf("timed out waiting for pod to get an IP")
-	}
-
-	return podIP, nil
+	return s.waitForPodIPs(ctx, modelID, []string{podName})
 }
 
 func grpcError(err error) error {

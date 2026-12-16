@@ -153,20 +153,35 @@ func TestPlanPlacement_TPU(t *testing.T) {
 		t.Fatalf("expected unknown TPU accelerator to assume fit, got %+v (spec=%+v)", p, spec)
 	}
 
-	// Unsupported multi-host TPU topology is rejected rather than emitting an invalid pod spec.
-	p = PlanPlacement("tpu-v6e-slice:4x4", 12_000_000_000)
-	if p.IsAccelerator() || p.IsTPU() {
-		t.Fatalf("expected unsupported multi-host TPU topology to fall back to CPU, got %+v", p)
+	// 400 GB fits a 16-chip multi-host TPU v6e 4x4 slice (512 GB * 0.85 = 435.2 GB).
+	p = PlanPlacement("tpu-v6e-slice:4x4", 400_000_000_000)
+	spec, ok = p.AcceleratorSpec()
+	if !ok || !p.IsTPU() || !p.IsMultiHostTPU() || p.WorkerCount() != 4 || spec.Count != 4 || spec.Hosts != 4 || spec.Topology != "4x4" {
+		t.Fatalf("expected 4-host v6e 4x4 TPU placement, got %+v (spec=%+v)", p, spec)
+	}
+
+	// 460 GB exceeds the v6e 4x4 HBM budget (435.2 GB) and spills to CPU.
+	p = PlanPlacement("tpu-v6e-slice:4x4", 460_000_000_000)
+	if p.IsAccelerator() || p.IsMultiHostTPU() || p.WorkerCount() != 1 {
+		t.Fatalf("expected CPU spill for 460 GB on v6e 4x4, got %+v", p)
+	}
+
+	// Invalid TPU topologies and multi-host on tpu-v5-lite-device fall back to CPU.
+	for _, invalid := range []string{"tpu-v6e-slice:3x3", "tpu-v5-lite-device:4x4"} {
+		p = PlanPlacement(invalid, 12_000_000_000)
+		if p.IsAccelerator() || p.IsTPU() {
+			t.Fatalf("expected invalid TPU topology %q to fall back to CPU, got %+v", invalid, p)
+		}
 	}
 }
 
 func TestBuildAcceleratorPodSpec_TPUAndGPU(t *testing.T) {
-	tpuSpec := buildAcceleratorPodSpec(PlanPlacement("tpu-v6e-slice:2x2", 80_000_000_000))
+	tpuSpec := buildAcceleratorPodSpec(PlanPlacement("tpu-v6e-slice:4x4", 300_000_000_000))
 	if got := tpuSpec.NodeSelector[gkeTPUAcceleratorLabel]; got != "tpu-v6e-slice" {
 		t.Errorf("TPU accelerator selector = %q, want tpu-v6e-slice", got)
 	}
-	if got := tpuSpec.NodeSelector[gkeTPUTopologyLabel]; got != "2x2" {
-		t.Errorf("TPU topology selector = %q, want 2x2", got)
+	if got := tpuSpec.NodeSelector[gkeTPUTopologyLabel]; got != "4x4" {
+		t.Errorf("TPU topology selector = %q, want 4x4", got)
 	}
 	if _, hasGPUSelector := tpuSpec.NodeSelector[gkeGPUAcceleratorLabel]; hasGPUSelector {
 		t.Errorf("TPU pod spec must not set %s", gkeGPUAcceleratorLabel)
@@ -176,10 +191,10 @@ func TestBuildAcceleratorPodSpec_TPUAndGPU(t *testing.T) {
 	}
 	wantFour := resource.MustParse("4")
 	if got := tpuSpec.Requests[googleTPUResource]; got.Cmp(wantFour) != 0 {
-		t.Errorf("TPU request = %v, want 4", got)
+		t.Errorf("TPU per-host request = %v, want 4", got)
 	}
 	if got := tpuSpec.Limits[googleTPUResource]; got.Cmp(wantFour) != 0 {
-		t.Errorf("TPU limit = %v, want 4", got)
+		t.Errorf("TPU per-host limit = %v, want 4", got)
 	}
 	if _, hasGPU := tpuSpec.Limits[nvidiaGPUResource]; hasGPU {
 		t.Errorf("TPU pod spec must not set %s", nvidiaGPUResource)

@@ -908,8 +908,8 @@ func TestModelStanding_ByNamePathAPIServerErrorDoesNotForgetModel(t *testing.T) 
 	s.executorPort = lis.Addr().(*net.TCPAddr).Port
 
 	var failPodGet atomic.Bool
-	clientset.PrependReactor("get", "pods", func(action clienttesting.Action) (handled bool, ret runtime.Object, err error) {
-		if failPodGet.Load() {
+	clientset.PrependReactor("*", "pods", func(action clienttesting.Action) (handled bool, ret runtime.Object, err error) {
+		if failPodGet.Load() && (action.GetVerb() == "get" || action.GetVerb() == "list") {
 			return true, nil, apierrors.NewInternalError(errors.New("api server connection lost"))
 		}
 		return false, nil, nil

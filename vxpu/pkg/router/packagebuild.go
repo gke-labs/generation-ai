@@ -236,6 +236,9 @@ func (s *Server) ensurePackageCompileJob(ctx context.Context, req *pb.CompileReq
 	if req.GetMachineKind() == "" || req.GetSoftwareVersion() == "" {
 		return status.Errorf(codes.FailedPrecondition, "cannot compile packages for %s without machine kind and software version", req.GetModel())
 	}
+	if req.GetDevice() != "cpu" && placement.IsMultiHostTPU() {
+		return status.Errorf(codes.FailedPrecondition, "on-demand package compilation is not yet supported for multi-host TPU slices (%s)", placement.Accelerator)
+	}
 
 	log := klog.FromContext(ctx)
 	name := packageCompileJobName(req, requiredKeys, s.podImageIdentityFor(runtimeImg))

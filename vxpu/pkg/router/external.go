@@ -143,7 +143,7 @@ func (s *Server) executorEndpoint(ctx context.Context, modelKey string) (string,
 	default:
 		return "", status.Error(codes.FailedPrecondition, "model has not passed verification check; call LoadModel")
 	}
-	podIP, err := s.getOrStartPod(ctx, modelKey, nil)
+	podIPs, err := s.getOrStartPods(ctx, modelKey, nil)
 	if stderrors.Is(err, errNoExecutor) {
 		// Request observations never edit desired state; nudge the loop to recreate the pod.
 		s.reconciler.Enqueue(modelKey)
@@ -152,14 +152,28 @@ func (s *Server) executorEndpoint(ctx context.Context, modelKey string) (string,
 	if err != nil {
 		return "", status.Errorf(codes.Internal, "failed to get or start pod: %v", err)
 	}
-	ep, err := s.startRuntime(ctx, podIP)
-	if err != nil {
-		return "", status.Errorf(codes.Internal, "failed to get or start pod: %v", err)
+	var endpoint string
+	if len(podIPs) == 1 {
+		ep, err := s.startRuntime(ctx, podIPs[0])
+		if err != nil {
+			return "", status.Errorf(codes.Internal, "failed to get or start pod: %v", err)
+		}
+		endpoint = ep
+	} else {
+		st, err := s.inspectSliceProcess(ctx, podIPs, "executor")
+		if err != nil {
+			return "", status.Errorf(codes.Internal, "inspecting slice runtime: %v", err)
+		}
+		if !st.allRunning {
+			s.reconciler.Enqueue(modelKey)
+			return "", status.Error(codes.FailedPrecondition, errNoExecutor.Error())
+		}
+		endpoint = st.endpoints[0]
 	}
 	if s.reconciler != nil {
 		s.reconciler.Touch(modelKey)
 	}
-	return ep, nil
+	return endpoint, nil
 }
 
 // forgetModel drops what the router knows about where an external executor

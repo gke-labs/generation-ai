@@ -20,6 +20,7 @@ import (
 	"math"
 	"os"
 	"strconv"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -56,8 +57,8 @@ const (
 // accelerator.
 type Placement struct {
 	// Accelerator is the GKE accelerator label (with an optional ":topology"
-	// suffix for single-host TPU slices such as "tpu-v5-lite-podslice:2x2"),
-	// or "" for CPU.
+	// suffix for single-host or multi-host TPU slices such as
+	// "tpu-v5-lite-podslice:2x2" or "tpu-v6e-slice:4x4"), or "" for CPU.
 	Accelerator string
 	// WeightBytes is the total size of the weights the executor will
 	// rehydrate (0 when unknown).
@@ -82,6 +83,51 @@ func (p Placement) AcceleratorSpec() (machines.AcceleratorSpec, bool) {
 // IsTPU reports whether the placement targets Cloud TPU accelerators.
 func (p Placement) IsTPU() bool {
 	return machines.IsTPUAccelerator(p.Accelerator)
+}
+
+// IsMultiHostTPU reports whether the placement targets a multi-host Cloud TPU slice.
+func (p Placement) IsMultiHostTPU() bool {
+	spec, ok := p.AcceleratorSpec()
+	return ok && spec.Device == "tpu" && spec.IsMultiHost()
+}
+
+// WorkerCount returns the number of coordinated executor pods for p (1 for CPU,
+// GPU, and single-host TPU placements; N > 1 for multi-host TPU slices).
+func (p Placement) WorkerCount() int {
+	if spec, ok := p.AcceleratorSpec(); ok && spec.Hosts > 1 {
+		return spec.Hosts
+	}
+	return 1
+}
+
+// tpuWorkerHostnames formats the comma-separated TPU_WORKER_HOSTNAMES list for
+// worker pods 0..workerCount-1 backed by headless serviceName in namespace.
+func tpuWorkerHostnames(serviceName, namespace string, workerCount int) string {
+	hosts := make([]string, workerCount)
+	for i := 0; i < workerCount; i++ {
+		hostname := fmt.Sprintf("%s-%d", serviceName, i)
+		if namespace != "" {
+			hosts[i] = fmt.Sprintf("%s.%s.%s.svc.cluster.local", hostname, serviceName, namespace)
+		} else {
+			hosts[i] = fmt.Sprintf("%s.%s", hostname, serviceName)
+		}
+	}
+	return strings.Join(hosts, ",")
+}
+
+// tpuWorkerEnv returns the GKE multi-host TPU coordination environment
+// variables for worker workerID in a slice of workerCount hosts.
+func tpuWorkerEnv(serviceName, namespace string, workerID, workerCount int) []corev1.EnvVar {
+	return []corev1.EnvVar{
+		{
+			Name:  "TPU_WORKER_HOSTNAMES",
+			Value: tpuWorkerHostnames(serviceName, namespace, workerCount),
+		},
+		{
+			Name:  "TPU_WORKER_ID",
+			Value: strconv.Itoa(workerID),
+		},
+	}
 }
 
 type acceleratorPodSpec struct {
