@@ -395,6 +395,32 @@ message ShardingPlan {
   repeated TensorShardingRule tensor_rules = 7;
 }
 
+// KVPagePoolPlan instructs the executor how many physical KV cache pages to
+// allocate for a paged-KV artifact. The planner computes this configuration
+// from the target machine's memory budget, estimated resident weight and
+// runtime memory, and the paged KV geometry recorded in binding.json. Leaving
+// this message unset on PlanFile means the artifact does not use a paged KV
+// pool or the plan did not size one.
+message KVPagePoolPlan {
+  // NumPages is the exact number of physical KV cache pages the executor
+  // allocates in the shared KV page pool at model load time. Each page holds
+  // PageSize token positions across every model layer. The executor allocates
+  // this exact count and refuses values below 2, which is the symbolic lower
+  // bound of exported paged-KV graphs.
+  int32 num_pages = 1;
+
+  // PageSize is the number of token positions stored in each physical KV page,
+  // copied from binding.json. When positive, the executor verifies that
+  // PageSize matches the loaded artifact's paged_kv.page_size before allocating
+  // the pool. Zero omits that page-size check on the executor.
+  int32 page_size = 2;
+
+  // MaxConcurrency is the maximum number of concurrent full-context sessions
+  // that the planner capped NumPages for. Zero means the planner capped
+  // NumPages for a single full-context session.
+  int32 max_concurrency = 3;
+}
+
 // Program describes one executable graph program planned within a PlanFile,
 // such as the primary decode or verify program or a separate draft model's
 // decode program. Each program owns its artifact metadata, call sites, tuning
@@ -458,11 +484,11 @@ message PlanFile {
   // PlanHash is the plan's content identity, computed once in Go.
   // It covers what the planner decided for this artifact and machine:
   // artifact_md5, goal, programs (excluding per-site and per-segment
-  // execution measurements), speculation, and sharding. It excludes build
-  // provenance (tree_commit), execution measurements (stats on PlanFile,
-  // PlanSite, and Segment), and any existing plan_hash. It travels with the
-  // plan so the executor reports it back and the router compares it without
-  // re-hashing non-canonical protobuf serialization across languages.
+  // execution measurements), speculation, sharding, and kv_page_pool. It
+  // excludes build provenance (tree_commit), execution measurements (stats on
+  // PlanFile, PlanSite, and Segment), and any existing plan_hash. It travels
+  // with the plan so the executor reports it back and the router compares it
+  // without re-hashing non-canonical protobuf serialization across languages.
   string plan_hash = 10;
   // Speculation instructs the executor whether and how to run speculative
   // decoding during decode. When unset or when policy is
@@ -480,6 +506,14 @@ message PlanFile {
   // the executor runs on a single device. Sharding is part of the plan's
   // identity in PlanHash.
   ShardingPlan sharding = 13;
+  // KvPagePool instructs the executor how many physical KV cache pages to
+  // allocate for a paged-KV artifact. The planner computes this configuration
+  // from the target machine's free VRAM budget and the artifact's paged_kv
+  // geometry, capped at max_position_embeddings times the configured
+  // concurrency. Leaving KvPagePool unset means the artifact uses static KV
+  // caches or the plan does not size a page pool. KvPagePool is part of the
+  // plan's identity in PlanHash.
+  KVPagePoolPlan kv_page_pool = 14;
 }
 
 // PlanExecutionStats records execution measurements and facts known only to the

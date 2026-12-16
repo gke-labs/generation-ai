@@ -714,15 +714,22 @@ class Engine:
         # and as a constant); bound to the same tensor as the canonical.
         self.aliases = self.binding.get("aliases", {})
         self.min_prefill_len = self.binding.get("min_prefill_len", 1)
-        paged_raw = self.binding.get("paged_kv")
-        self._paged_kv_spec: paged_kv.PagedKVSpec | None = (
-            paged_kv.parse_paged_kv_spec(paged_raw) if isinstance(paged_raw, dict) else None
+        self._paged_kv_spec, kv_num_pages = paged_kv.resolve_plan_kv_pool(
+            self._plan_file,
+            self.binding,
+            int(self.plan["kv_pool_pages"]) or None,
         )
         self._kv_pool: paged_kv.KVPagePool | None = None
-        if self._paged_kv_spec is not None:
-            requested_pages = int(self.plan["kv_pool_pages"]) or None
-            num_pages = paged_kv.resolve_pool_pages(self._paged_kv_spec, requested_pages)
-            self._kv_pool = paged_kv.KVPagePool(self._paged_kv_spec, num_pages, self.device)
+        if self._paged_kv_spec is not None and kv_num_pages is not None:
+            if self._plan_file is not None and self._plan_file.HasField("kv_page_pool"):
+                self.plan._set(
+                    "kv_pool_pages",
+                    kv_num_pages,
+                    "plan_file",
+                    (),
+                    "physical KV page count instructed by PlanFile.kv_page_pool",
+                )
+            self._kv_pool = paged_kv.KVPagePool(self._paged_kv_spec, kv_num_pages, self.device)
 
         self.sessions = {}
         self._next_id = 0
@@ -1179,11 +1186,17 @@ class Engine:
                     self._prefill, self._verify, self.binding["state"])
                 assert verify_shared > 0, "prefill/verify share no cache state"
             if spec.is_separate_model:
+                draft_kv_pool = (
+                    self._plan_file.kv_page_pool
+                    if self._plan_file is not None and self._plan_file.HasField("kv_page_pool")
+                    else None
+                )
                 self._drafter = self._speculation.adapter.load_draft_runtime(
                     spec,
                     self.device,
                     cas_dir=self._cas_dir,
                     draft_program=self._speculation.draft_program,
+                    kv_page_pool=draft_kv_pool,
                 )
             else:
                 self._draft = load_program(

@@ -304,14 +304,32 @@ across different GPU memory budgets. `binding.json` records
 compute exact per-page memory cost without inspecting Python.
 
 At load time, the executor allocates one shared physical KV page pool and one
-resident `block_table` at fixed device addresses, sized by the plan's page-pool
-switch. Each session owns only a list of physical page IDs. Switching sessions
-updates `block_table` in place without invalidating captured CUDA graphs,
-prefill trims excess pages and allocates missing pages atomically (returning
-`RESOURCE_EXHAUSTED` over gRPC if the pool is full), decode allocates new pages
-on demand at page boundaries (stopping cleanly with `FINISH_REASON_CACHE_LIMIT`
-if the pool runs out), and resetting or closing a session returns its pages to
-the free pool for reuse.
+resident `block_table` at fixed device addresses. Each session owns only a list
+of physical page IDs. Switching sessions updates `block_table` in place without
+invalidating captured CUDA graphs. Prefill trims excess pages and allocates
+missing pages atomically, returning `RESOURCE_EXHAUSTED` over gRPC if the pool
+is full. Decode allocates new pages on demand at page boundaries, stopping
+cleanly with `FINISH_REASON_CACHE_LIMIT` if the pool runs out. Resetting or
+closing a session returns its pages to the free pool for reuse.
+
+**Planner KV Page Pool Sizing.**
+The Go planner owns KV page pool sizing and writes the result to
+`PlanFile.kv_page_pool`. For any artifact whose `binding.json` declares
+`paged_kv`, the planner resolves the target machine's device memory from
+`vxpu/pkg/machines` or the executor's hardware probe, subtracts resident
+weights and runtime headroom, and divides the remaining free memory by the
+exact per-page byte cost. For separate-draft speculative plans, the planner
+counts both models' resident weights and per-page KV costs in the same budget
+and requires matching page sizes. The planner caps `num_pages` at the pages
+needed for `max_position_embeddings` times the configured concurrency and
+returns an error if free memory cannot fit the minimum two pages required by
+exported graphs. Large-VRAM GPUs therefore serve full context length while
+smaller GPUs scale `num_pages` down to fit safely. AOTInductor package keys
+exclude `kv_page_pool` so one compiled package runs across GPUs of different
+sizes, while `PlanHash` includes it so plans with different pool sizes carry
+distinct identities. At `LoadModel` time, the Python executor validates
+`PlanFile.kv_page_pool` synchronously and allocates the exact instructed page
+count.
 
 The coordinator can set the plan's switches. A model imported with
 `vxpu import --plan VXPU_NAME=VALUE` keeps that plan in modelstore, and

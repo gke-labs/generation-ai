@@ -306,6 +306,16 @@ class ShardingPlan(_message.Message):
     tensor_rules: _containers.RepeatedCompositeFieldContainer[TensorShardingRule]
     def __init__(self, strategy: _Optional[_Union[ShardingStrategy, str]] = ..., chip_count: _Optional[int] = ..., topology: _Optional[str] = ..., mesh_shape: _Optional[_Iterable[int]] = ..., mesh_axes: _Optional[_Iterable[str]] = ..., tensor_parallel_degree: _Optional[int] = ..., tensor_rules: _Optional[_Iterable[_Union[TensorShardingRule, _Mapping]]] = ...) -> None: ...
 
+class KVPagePoolPlan(_message.Message):
+    __slots__ = ("num_pages", "page_size", "max_concurrency")
+    NUM_PAGES_FIELD_NUMBER: _ClassVar[int]
+    PAGE_SIZE_FIELD_NUMBER: _ClassVar[int]
+    MAX_CONCURRENCY_FIELD_NUMBER: _ClassVar[int]
+    num_pages: int
+    page_size: int
+    max_concurrency: int
+    def __init__(self, num_pages: _Optional[int] = ..., page_size: _Optional[int] = ..., max_concurrency: _Optional[int] = ...) -> None: ...
+
 class Program(_message.Message):
     __slots__ = ("name", "graph", "model", "artifact", "artifact_md5", "sites", "knobs", "segments")
     NAME_FIELD_NUMBER: _ClassVar[int]
@@ -327,7 +337,7 @@ class Program(_message.Message):
     def __init__(self, name: _Optional[str] = ..., graph: _Optional[str] = ..., model: _Optional[str] = ..., artifact: _Optional[str] = ..., artifact_md5: _Optional[str] = ..., sites: _Optional[_Iterable[_Union[PlanSite, _Mapping]]] = ..., knobs: _Optional[_Union[Knobs, _Mapping]] = ..., segments: _Optional[_Iterable[_Union[Segment, _Mapping]]] = ...) -> None: ...
 
 class PlanFile(_message.Message):
-    __slots__ = ("artifact_md5", "tree_commit", "stats", "goal", "plan_hash", "speculation", "programs", "sharding")
+    __slots__ = ("artifact_md5", "tree_commit", "stats", "goal", "plan_hash", "speculation", "programs", "sharding", "kv_page_pool")
     ARTIFACT_MD5_FIELD_NUMBER: _ClassVar[int]
     TREE_COMMIT_FIELD_NUMBER: _ClassVar[int]
     STATS_FIELD_NUMBER: _ClassVar[int]
@@ -336,6 +346,7 @@ class PlanFile(_message.Message):
     SPECULATION_FIELD_NUMBER: _ClassVar[int]
     PROGRAMS_FIELD_NUMBER: _ClassVar[int]
     SHARDING_FIELD_NUMBER: _ClassVar[int]
+    KV_PAGE_POOL_FIELD_NUMBER: _ClassVar[int]
     artifact_md5: str
     tree_commit: str
     stats: PlanExecutionStats
@@ -344,7 +355,8 @@ class PlanFile(_message.Message):
     speculation: SpeculationPlan
     programs: _containers.RepeatedCompositeFieldContainer[Program]
     sharding: ShardingPlan
-    def __init__(self, artifact_md5: _Optional[str] = ..., tree_commit: _Optional[str] = ..., stats: _Optional[_Union[PlanExecutionStats, _Mapping]] = ..., goal: _Optional[_Union[PlanGoal, str]] = ..., plan_hash: _Optional[str] = ..., speculation: _Optional[_Union[SpeculationPlan, _Mapping]] = ..., programs: _Optional[_Iterable[_Union[Program, _Mapping]]] = ..., sharding: _Optional[_Union[ShardingPlan, _Mapping]] = ...) -> None: ...
+    kv_page_pool: KVPagePoolPlan
+    def __init__(self, artifact_md5: _Optional[str] = ..., tree_commit: _Optional[str] = ..., stats: _Optional[_Union[PlanExecutionStats, _Mapping]] = ..., goal: _Optional[_Union[PlanGoal, str]] = ..., plan_hash: _Optional[str] = ..., speculation: _Optional[_Union[SpeculationPlan, _Mapping]] = ..., programs: _Optional[_Iterable[_Union[Program, _Mapping]]] = ..., sharding: _Optional[_Union[ShardingPlan, _Mapping]] = ..., kv_page_pool: _Optional[_Union[KVPagePoolPlan, _Mapping]] = ...) -> None: ...
 
 class PlanExecutionStats(_message.Message):
     __slots__ = ("plan_hash", "knobs", "median_step_ms", "tokens_a_stream_a_step", "accepted_drafts_a_step", "checks", "per_card_peak_memory", "per_class_device_times", "decode_steps", "drafted_by_position", "accepted_by_position", "median_draft_ms", "median_verify_ms")

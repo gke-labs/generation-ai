@@ -1873,15 +1873,17 @@ func emitPlanForExecutorInfo(ctx context.Context, info *executorInfo, agentClien
 		return nil, status.Errorf(codes.InvalidArgument, "plan emit: %v", err)
 	}
 	planFile, err := kernelplan.PlanArtifact(ctx, kernelplan.EmitOptions{
-		ManifestBytes: []byte(req.ManifestJson),
-		BindingBytes:  []byte(req.BindingJson),
-		DecodeGraph:   req.DecodeGraph,
-		VerifyGraph:   req.VerifyGraph,
-		TreeCommit:    softwareVersion,
-		MachineKind:   machineKind,
-		Goal:          req.Goal,
-		Store:         planStore,
-		Sharding:      sharding,
+		ManifestBytes:  []byte(req.ManifestJson),
+		BindingBytes:   []byte(req.BindingJson),
+		DecodeGraph:    req.DecodeGraph,
+		VerifyGraph:    req.VerifyGraph,
+		TreeCommit:     softwareVersion,
+		MachineKind:    machineKind,
+		Goal:           req.Goal,
+		Store:          planStore,
+		Sharding:       sharding,
+		GPUMemoryBytes: executorGPUMemoryBytes(info),
+		RAMBytes:       executorRAMBytes(info),
 	})
 	if err != nil {
 		if stderrors.Is(err, kernelplan.ErrSoftwareVersionRequired) {
@@ -1941,6 +1943,37 @@ func executorMachineKind(info *executorInfo) (string, error) {
 		return kernelplan.MachineKindFromProbe(info.Probe)
 	}
 	return "", stderrors.New("executor machine is not known: executor reported neither catalog machine nor hardware probe")
+}
+
+// executorGPUMemoryBytes returns the per-device accelerator memory in bytes
+// from the executor's matched catalog machine, falling back to its hardware
+// probe when the machine is outside the catalog.
+func executorGPUMemoryBytes(info *executorInfo) int64 {
+	if info == nil {
+		return 0
+	}
+	if info.Machine != nil && info.Machine.GPU != nil && info.Machine.GPU.MemoryBytes > 0 {
+		return info.Machine.GPU.MemoryBytes
+	}
+	if info.Probe != nil && info.Probe.GpuMemoryBytes > 0 {
+		return info.Probe.GpuMemoryBytes
+	}
+	return 0
+}
+
+// executorRAMBytes returns the host RAM in bytes from the executor's matched
+// catalog machine, falling back to its hardware probe.
+func executorRAMBytes(info *executorInfo) int64 {
+	if info == nil {
+		return 0
+	}
+	if info.Machine != nil && info.Machine.RAMBytes > 0 {
+		return info.Machine.RAMBytes
+	}
+	if info.Probe != nil && info.Probe.RamBytes > 0 {
+		return info.Probe.RamBytes
+	}
+	return 0
 }
 
 // resolveRewrittenManifest caches weights asynchronously so a multi-GB download

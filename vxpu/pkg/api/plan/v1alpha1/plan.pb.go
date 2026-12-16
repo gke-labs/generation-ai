@@ -1658,6 +1658,84 @@ func (x *ShardingPlan) GetTensorRules() []*TensorShardingRule {
 	return nil
 }
 
+// KVPagePoolPlan instructs the executor how many physical KV cache pages to
+// allocate for a paged-KV artifact. The planner computes this configuration
+// from the target machine's memory budget, estimated resident weight and
+// runtime memory, and the paged KV geometry recorded in binding.json. Leaving
+// this message unset on PlanFile means the artifact does not use a paged KV
+// pool or the plan did not size one.
+type KVPagePoolPlan struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// NumPages is the exact number of physical KV cache pages the executor
+	// allocates in the shared KV page pool at model load time. Each page holds
+	// PageSize token positions across every model layer. The executor allocates
+	// this exact count and refuses values below 2, which is the symbolic lower
+	// bound of exported paged-KV graphs.
+	NumPages int32 `protobuf:"varint,1,opt,name=num_pages,json=numPages,proto3" json:"num_pages,omitempty"`
+	// PageSize is the number of token positions stored in each physical KV page,
+	// copied from binding.json. When positive, the executor verifies that
+	// PageSize matches the loaded artifact's paged_kv.page_size before allocating
+	// the pool. Zero omits that page-size check on the executor.
+	PageSize int32 `protobuf:"varint,2,opt,name=page_size,json=pageSize,proto3" json:"page_size,omitempty"`
+	// MaxConcurrency is the maximum number of concurrent full-context sessions
+	// that the planner capped NumPages for. Zero means the planner capped
+	// NumPages for a single full-context session.
+	MaxConcurrency int32 `protobuf:"varint,3,opt,name=max_concurrency,json=maxConcurrency,proto3" json:"max_concurrency,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *KVPagePoolPlan) Reset() {
+	*x = KVPagePoolPlan{}
+	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *KVPagePoolPlan) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*KVPagePoolPlan) ProtoMessage() {}
+
+func (x *KVPagePoolPlan) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use KVPagePoolPlan.ProtoReflect.Descriptor instead.
+func (*KVPagePoolPlan) Descriptor() ([]byte, []int) {
+	return file_proto_plan_v1alpha1_plan_proto_rawDescGZIP(), []int{10}
+}
+
+func (x *KVPagePoolPlan) GetNumPages() int32 {
+	if x != nil {
+		return x.NumPages
+	}
+	return 0
+}
+
+func (x *KVPagePoolPlan) GetPageSize() int32 {
+	if x != nil {
+		return x.PageSize
+	}
+	return 0
+}
+
+func (x *KVPagePoolPlan) GetMaxConcurrency() int32 {
+	if x != nil {
+		return x.MaxConcurrency
+	}
+	return 0
+}
+
 // Program describes one executable graph program planned within a PlanFile,
 // such as the primary decode or verify program or a separate draft model's
 // decode program. Each program owns its artifact metadata, call sites, tuning
@@ -1697,7 +1775,7 @@ type Program struct {
 
 func (x *Program) Reset() {
 	*x = Program{}
-	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[10]
+	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1709,7 +1787,7 @@ func (x *Program) String() string {
 func (*Program) ProtoMessage() {}
 
 func (x *Program) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[10]
+	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1722,7 +1800,7 @@ func (x *Program) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Program.ProtoReflect.Descriptor instead.
 func (*Program) Descriptor() ([]byte, []int) {
-	return file_proto_plan_v1alpha1_plan_proto_rawDescGZIP(), []int{10}
+	return file_proto_plan_v1alpha1_plan_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *Program) GetName() string {
@@ -1802,11 +1880,11 @@ type PlanFile struct {
 	// PlanHash is the plan's content identity, computed once in Go.
 	// It covers what the planner decided for this artifact and machine:
 	// artifact_md5, goal, programs (excluding per-site and per-segment
-	// execution measurements), speculation, and sharding. It excludes build
-	// provenance (tree_commit), execution measurements (stats on PlanFile,
-	// PlanSite, and Segment), and any existing plan_hash. It travels with the
-	// plan so the executor reports it back and the router compares it without
-	// re-hashing non-canonical protobuf serialization across languages.
+	// execution measurements), speculation, sharding, and kv_page_pool. It
+	// excludes build provenance (tree_commit), execution measurements (stats on
+	// PlanFile, PlanSite, and Segment), and any existing plan_hash. It travels
+	// with the plan so the executor reports it back and the router compares it
+	// without re-hashing non-canonical protobuf serialization across languages.
 	PlanHash string `protobuf:"bytes,10,opt,name=plan_hash,json=planHash,proto3" json:"plan_hash,omitempty"`
 	// Speculation instructs the executor whether and how to run speculative
 	// decoding during decode. When unset or when policy is
@@ -1823,14 +1901,22 @@ type PlanFile struct {
 	// Cloud TPU). When unset or when strategy is SHARDING_STRATEGY_UNSPECIFIED,
 	// the executor runs on a single device. Sharding is part of the plan's
 	// identity in PlanHash.
-	Sharding      *ShardingPlan `protobuf:"bytes,13,opt,name=sharding,proto3" json:"sharding,omitempty"`
+	Sharding *ShardingPlan `protobuf:"bytes,13,opt,name=sharding,proto3" json:"sharding,omitempty"`
+	// KvPagePool instructs the executor how many physical KV cache pages to
+	// allocate for a paged-KV artifact. The planner computes this configuration
+	// from the target machine's free VRAM budget and the artifact's paged_kv
+	// geometry, capped at max_position_embeddings times the configured
+	// concurrency. Leaving KvPagePool unset means the artifact uses static KV
+	// caches or the plan does not size a page pool. KvPagePool is part of the
+	// plan's identity in PlanHash.
+	KvPagePool    *KVPagePoolPlan `protobuf:"bytes,14,opt,name=kv_page_pool,json=kvPagePool,proto3" json:"kv_page_pool,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *PlanFile) Reset() {
 	*x = PlanFile{}
-	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[11]
+	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1842,7 +1928,7 @@ func (x *PlanFile) String() string {
 func (*PlanFile) ProtoMessage() {}
 
 func (x *PlanFile) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[11]
+	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1855,7 +1941,7 @@ func (x *PlanFile) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PlanFile.ProtoReflect.Descriptor instead.
 func (*PlanFile) Descriptor() ([]byte, []int) {
-	return file_proto_plan_v1alpha1_plan_proto_rawDescGZIP(), []int{11}
+	return file_proto_plan_v1alpha1_plan_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *PlanFile) GetArtifactMd5() string {
@@ -1914,6 +2000,13 @@ func (x *PlanFile) GetSharding() *ShardingPlan {
 	return nil
 }
 
+func (x *PlanFile) GetKvPagePool() *KVPagePoolPlan {
+	if x != nil {
+		return x.KvPagePool
+	}
+	return nil
+}
+
 // PlanExecutionStats records execution measurements and facts known only to the
 // executor from a real run, such as effective knobs, plan hash, and verification checks.
 // In database terms, this is the EXPLAIN ANALYZE side of the plan file.
@@ -1955,7 +2048,7 @@ type PlanExecutionStats struct {
 
 func (x *PlanExecutionStats) Reset() {
 	*x = PlanExecutionStats{}
-	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[12]
+	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1967,7 +2060,7 @@ func (x *PlanExecutionStats) String() string {
 func (*PlanExecutionStats) ProtoMessage() {}
 
 func (x *PlanExecutionStats) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[12]
+	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1980,7 +2073,7 @@ func (x *PlanExecutionStats) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PlanExecutionStats.ProtoReflect.Descriptor instead.
 func (*PlanExecutionStats) Descriptor() ([]byte, []int) {
-	return file_proto_plan_v1alpha1_plan_proto_rawDescGZIP(), []int{12}
+	return file_proto_plan_v1alpha1_plan_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *PlanExecutionStats) GetPlanHash() string {
@@ -2087,7 +2180,7 @@ type GoldenPrompt struct {
 
 func (x *GoldenPrompt) Reset() {
 	*x = GoldenPrompt{}
-	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[13]
+	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2099,7 +2192,7 @@ func (x *GoldenPrompt) String() string {
 func (*GoldenPrompt) ProtoMessage() {}
 
 func (x *GoldenPrompt) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[13]
+	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2112,7 +2205,7 @@ func (x *GoldenPrompt) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GoldenPrompt.ProtoReflect.Descriptor instead.
 func (*GoldenPrompt) Descriptor() ([]byte, []int) {
-	return file_proto_plan_v1alpha1_plan_proto_rawDescGZIP(), []int{13}
+	return file_proto_plan_v1alpha1_plan_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *GoldenPrompt) GetIds() []int32 {
@@ -2146,7 +2239,7 @@ type GoldenFile struct {
 
 func (x *GoldenFile) Reset() {
 	*x = GoldenFile{}
-	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[14]
+	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2158,7 +2251,7 @@ func (x *GoldenFile) String() string {
 func (*GoldenFile) ProtoMessage() {}
 
 func (x *GoldenFile) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[14]
+	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2171,7 +2264,7 @@ func (x *GoldenFile) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GoldenFile.ProtoReflect.Descriptor instead.
 func (*GoldenFile) Descriptor() ([]byte, []int) {
-	return file_proto_plan_v1alpha1_plan_proto_rawDescGZIP(), []int{14}
+	return file_proto_plan_v1alpha1_plan_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *GoldenFile) GetFormat() string {
@@ -2217,7 +2310,7 @@ type SiteBytes struct {
 
 func (x *SiteBytes) Reset() {
 	*x = SiteBytes{}
-	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[15]
+	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2229,7 +2322,7 @@ func (x *SiteBytes) String() string {
 func (*SiteBytes) ProtoMessage() {}
 
 func (x *SiteBytes) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[15]
+	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2242,7 +2335,7 @@ func (x *SiteBytes) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SiteBytes.ProtoReflect.Descriptor instead.
 func (*SiteBytes) Descriptor() ([]byte, []int) {
-	return file_proto_plan_v1alpha1_plan_proto_rawDescGZIP(), []int{15}
+	return file_proto_plan_v1alpha1_plan_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *SiteBytes) GetWeights() int64 {
@@ -2305,7 +2398,7 @@ type SiteRecord struct {
 
 func (x *SiteRecord) Reset() {
 	*x = SiteRecord{}
-	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[16]
+	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2317,7 +2410,7 @@ func (x *SiteRecord) String() string {
 func (*SiteRecord) ProtoMessage() {}
 
 func (x *SiteRecord) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[16]
+	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2330,7 +2423,7 @@ func (x *SiteRecord) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SiteRecord.ProtoReflect.Descriptor instead.
 func (*SiteRecord) Descriptor() ([]byte, []int) {
-	return file_proto_plan_v1alpha1_plan_proto_rawDescGZIP(), []int{16}
+	return file_proto_plan_v1alpha1_plan_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *SiteRecord) GetOp() string {
@@ -2459,7 +2552,7 @@ type KernelCondition struct {
 
 func (x *KernelCondition) Reset() {
 	*x = KernelCondition{}
-	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[17]
+	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2471,7 +2564,7 @@ func (x *KernelCondition) String() string {
 func (*KernelCondition) ProtoMessage() {}
 
 func (x *KernelCondition) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[17]
+	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2484,7 +2577,7 @@ func (x *KernelCondition) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use KernelCondition.ProtoReflect.Descriptor instead.
 func (*KernelCondition) Descriptor() ([]byte, []int) {
-	return file_proto_plan_v1alpha1_plan_proto_rawDescGZIP(), []int{17}
+	return file_proto_plan_v1alpha1_plan_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *KernelCondition) GetMaxRows() int32 {
@@ -2554,7 +2647,7 @@ type KernelBody struct {
 
 func (x *KernelBody) Reset() {
 	*x = KernelBody{}
-	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[18]
+	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2566,7 +2659,7 @@ func (x *KernelBody) String() string {
 func (*KernelBody) ProtoMessage() {}
 
 func (x *KernelBody) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[18]
+	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2579,7 +2672,7 @@ func (x *KernelBody) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use KernelBody.ProtoReflect.Descriptor instead.
 func (*KernelBody) Descriptor() ([]byte, []int) {
-	return file_proto_plan_v1alpha1_plan_proto_rawDescGZIP(), []int{18}
+	return file_proto_plan_v1alpha1_plan_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *KernelBody) GetOp() string {
@@ -2648,7 +2741,7 @@ type KernelCatalog struct {
 
 func (x *KernelCatalog) Reset() {
 	*x = KernelCatalog{}
-	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[19]
+	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2660,7 +2753,7 @@ func (x *KernelCatalog) String() string {
 func (*KernelCatalog) ProtoMessage() {}
 
 func (x *KernelCatalog) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[19]
+	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2673,7 +2766,7 @@ func (x *KernelCatalog) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use KernelCatalog.ProtoReflect.Descriptor instead.
 func (*KernelCatalog) Descriptor() ([]byte, []int) {
-	return file_proto_plan_v1alpha1_plan_proto_rawDescGZIP(), []int{19}
+	return file_proto_plan_v1alpha1_plan_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *KernelCatalog) GetBodies() []*KernelBody {
@@ -2700,7 +2793,7 @@ type KernelRecord struct {
 
 func (x *KernelRecord) Reset() {
 	*x = KernelRecord{}
-	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[20]
+	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2712,7 +2805,7 @@ func (x *KernelRecord) String() string {
 func (*KernelRecord) ProtoMessage() {}
 
 func (x *KernelRecord) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[20]
+	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2725,7 +2818,7 @@ func (x *KernelRecord) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use KernelRecord.ProtoReflect.Descriptor instead.
 func (*KernelRecord) Descriptor() ([]byte, []int) {
-	return file_proto_plan_v1alpha1_plan_proto_rawDescGZIP(), []int{20}
+	return file_proto_plan_v1alpha1_plan_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *KernelRecord) GetKnobs() *Knobs {
@@ -2769,7 +2862,7 @@ type Package struct {
 
 func (x *Package) Reset() {
 	*x = Package{}
-	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[21]
+	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2781,7 +2874,7 @@ func (x *Package) String() string {
 func (*Package) ProtoMessage() {}
 
 func (x *Package) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[21]
+	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2794,7 +2887,7 @@ func (x *Package) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Package.ProtoReflect.Descriptor instead.
 func (*Package) Descriptor() ([]byte, []int) {
-	return file_proto_plan_v1alpha1_plan_proto_rawDescGZIP(), []int{21}
+	return file_proto_plan_v1alpha1_plan_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *Package) GetName() string {
@@ -2834,7 +2927,7 @@ type CompileFailure struct {
 
 func (x *CompileFailure) Reset() {
 	*x = CompileFailure{}
-	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[22]
+	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2846,7 +2939,7 @@ func (x *CompileFailure) String() string {
 func (*CompileFailure) ProtoMessage() {}
 
 func (x *CompileFailure) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[22]
+	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2859,7 +2952,7 @@ func (x *CompileFailure) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CompileFailure.ProtoReflect.Descriptor instead.
 func (*CompileFailure) Descriptor() ([]byte, []int) {
-	return file_proto_plan_v1alpha1_plan_proto_rawDescGZIP(), []int{22}
+	return file_proto_plan_v1alpha1_plan_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *CompileFailure) GetPackage() *Package {
@@ -2913,7 +3006,7 @@ type BodyCompileOutcome struct {
 
 func (x *BodyCompileOutcome) Reset() {
 	*x = BodyCompileOutcome{}
-	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[23]
+	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2925,7 +3018,7 @@ func (x *BodyCompileOutcome) String() string {
 func (*BodyCompileOutcome) ProtoMessage() {}
 
 func (x *BodyCompileOutcome) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[23]
+	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2938,7 +3031,7 @@ func (x *BodyCompileOutcome) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BodyCompileOutcome.ProtoReflect.Descriptor instead.
 func (*BodyCompileOutcome) Descriptor() ([]byte, []int) {
-	return file_proto_plan_v1alpha1_plan_proto_rawDescGZIP(), []int{23}
+	return file_proto_plan_v1alpha1_plan_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *BodyCompileOutcome) GetOp() string {
@@ -3006,7 +3099,7 @@ type PackageReport struct {
 
 func (x *PackageReport) Reset() {
 	*x = PackageReport{}
-	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[24]
+	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3018,7 +3111,7 @@ func (x *PackageReport) String() string {
 func (*PackageReport) ProtoMessage() {}
 
 func (x *PackageReport) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[24]
+	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3031,7 +3124,7 @@ func (x *PackageReport) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PackageReport.ProtoReflect.Descriptor instead.
 func (*PackageReport) Descriptor() ([]byte, []int) {
-	return file_proto_plan_v1alpha1_plan_proto_rawDescGZIP(), []int{24}
+	return file_proto_plan_v1alpha1_plan_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *PackageReport) GetRequired() []*Package {
@@ -3120,7 +3213,7 @@ type CallSite struct {
 
 func (x *CallSite) Reset() {
 	*x = CallSite{}
-	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[25]
+	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3132,7 +3225,7 @@ func (x *CallSite) String() string {
 func (*CallSite) ProtoMessage() {}
 
 func (x *CallSite) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[25]
+	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3145,7 +3238,7 @@ func (x *CallSite) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CallSite.ProtoReflect.Descriptor instead.
 func (*CallSite) Descriptor() ([]byte, []int) {
-	return file_proto_plan_v1alpha1_plan_proto_rawDescGZIP(), []int{25}
+	return file_proto_plan_v1alpha1_plan_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *CallSite) GetOp() string {
@@ -3287,7 +3380,7 @@ type Value struct {
 
 func (x *Value) Reset() {
 	*x = Value{}
-	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[26]
+	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3299,7 +3392,7 @@ func (x *Value) String() string {
 func (*Value) ProtoMessage() {}
 
 func (x *Value) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[26]
+	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3312,7 +3405,7 @@ func (x *Value) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Value.ProtoReflect.Descriptor instead.
 func (*Value) Descriptor() ([]byte, []int) {
-	return file_proto_plan_v1alpha1_plan_proto_rawDescGZIP(), []int{26}
+	return file_proto_plan_v1alpha1_plan_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *Value) GetName() string {
@@ -3389,7 +3482,7 @@ type Segment struct {
 
 func (x *Segment) Reset() {
 	*x = Segment{}
-	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[27]
+	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3401,7 +3494,7 @@ func (x *Segment) String() string {
 func (*Segment) ProtoMessage() {}
 
 func (x *Segment) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[27]
+	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3414,7 +3507,7 @@ func (x *Segment) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Segment.ProtoReflect.Descriptor instead.
 func (*Segment) Descriptor() ([]byte, []int) {
-	return file_proto_plan_v1alpha1_plan_proto_rawDescGZIP(), []int{27}
+	return file_proto_plan_v1alpha1_plan_proto_rawDescGZIP(), []int{28}
 }
 
 func (x *Segment) GetName() string {
@@ -3488,7 +3581,7 @@ type PlanKnob struct {
 
 func (x *PlanKnob) Reset() {
 	*x = PlanKnob{}
-	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[28]
+	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3500,7 +3593,7 @@ func (x *PlanKnob) String() string {
 func (*PlanKnob) ProtoMessage() {}
 
 func (x *PlanKnob) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[28]
+	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3513,7 +3606,7 @@ func (x *PlanKnob) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PlanKnob.ProtoReflect.Descriptor instead.
 func (*PlanKnob) Descriptor() ([]byte, []int) {
-	return file_proto_plan_v1alpha1_plan_proto_rawDescGZIP(), []int{28}
+	return file_proto_plan_v1alpha1_plan_proto_rawDescGZIP(), []int{29}
 }
 
 func (x *PlanKnob) GetName() string {
@@ -3560,7 +3653,7 @@ type SlowestCallSite struct {
 
 func (x *SlowestCallSite) Reset() {
 	*x = SlowestCallSite{}
-	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[29]
+	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3572,7 +3665,7 @@ func (x *SlowestCallSite) String() string {
 func (*SlowestCallSite) ProtoMessage() {}
 
 func (x *SlowestCallSite) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[29]
+	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3585,7 +3678,7 @@ func (x *SlowestCallSite) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SlowestCallSite.ProtoReflect.Descriptor instead.
 func (*SlowestCallSite) Descriptor() ([]byte, []int) {
-	return file_proto_plan_v1alpha1_plan_proto_rawDescGZIP(), []int{29}
+	return file_proto_plan_v1alpha1_plan_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *SlowestCallSite) GetRank() int32 {
@@ -3679,7 +3772,7 @@ type ModelTree struct {
 
 func (x *ModelTree) Reset() {
 	*x = ModelTree{}
-	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[30]
+	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3691,7 +3784,7 @@ func (x *ModelTree) String() string {
 func (*ModelTree) ProtoMessage() {}
 
 func (x *ModelTree) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[30]
+	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3704,7 +3797,7 @@ func (x *ModelTree) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ModelTree.ProtoReflect.Descriptor instead.
 func (*ModelTree) Descriptor() ([]byte, []int) {
-	return file_proto_plan_v1alpha1_plan_proto_rawDescGZIP(), []int{30}
+	return file_proto_plan_v1alpha1_plan_proto_rawDescGZIP(), []int{31}
 }
 
 func (x *ModelTree) GetModel() string {
@@ -3858,7 +3951,7 @@ type PromptEquivalence struct {
 
 func (x *PromptEquivalence) Reset() {
 	*x = PromptEquivalence{}
-	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[31]
+	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3870,7 +3963,7 @@ func (x *PromptEquivalence) String() string {
 func (*PromptEquivalence) ProtoMessage() {}
 
 func (x *PromptEquivalence) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[31]
+	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3883,7 +3976,7 @@ func (x *PromptEquivalence) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PromptEquivalence.ProtoReflect.Descriptor instead.
 func (*PromptEquivalence) Descriptor() ([]byte, []int) {
-	return file_proto_plan_v1alpha1_plan_proto_rawDescGZIP(), []int{31}
+	return file_proto_plan_v1alpha1_plan_proto_rawDescGZIP(), []int{32}
 }
 
 func (x *PromptEquivalence) GetPromptIndex() int32 {
@@ -3962,7 +4055,7 @@ type EquivalenceTiming struct {
 
 func (x *EquivalenceTiming) Reset() {
 	*x = EquivalenceTiming{}
-	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[32]
+	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3974,7 +4067,7 @@ func (x *EquivalenceTiming) String() string {
 func (*EquivalenceTiming) ProtoMessage() {}
 
 func (x *EquivalenceTiming) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[32]
+	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3987,7 +4080,7 @@ func (x *EquivalenceTiming) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EquivalenceTiming.ProtoReflect.Descriptor instead.
 func (*EquivalenceTiming) Descriptor() ([]byte, []int) {
-	return file_proto_plan_v1alpha1_plan_proto_rawDescGZIP(), []int{32}
+	return file_proto_plan_v1alpha1_plan_proto_rawDescGZIP(), []int{33}
 }
 
 func (x *EquivalenceTiming) GetReferenceMsPerToken() float64 {
@@ -4058,7 +4151,7 @@ type PlanEquivalenceReport struct {
 
 func (x *PlanEquivalenceReport) Reset() {
 	*x = PlanEquivalenceReport{}
-	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[33]
+	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[34]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4070,7 +4163,7 @@ func (x *PlanEquivalenceReport) String() string {
 func (*PlanEquivalenceReport) ProtoMessage() {}
 
 func (x *PlanEquivalenceReport) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[33]
+	mi := &file_proto_plan_v1alpha1_plan_proto_msgTypes[34]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4083,7 +4176,7 @@ func (x *PlanEquivalenceReport) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PlanEquivalenceReport.ProtoReflect.Descriptor instead.
 func (*PlanEquivalenceReport) Descriptor() ([]byte, []int) {
-	return file_proto_plan_v1alpha1_plan_proto_rawDescGZIP(), []int{33}
+	return file_proto_plan_v1alpha1_plan_proto_rawDescGZIP(), []int{34}
 }
 
 func (x *PlanEquivalenceReport) GetEquivalent() bool {
@@ -4386,7 +4479,11 @@ const file_proto_plan_v1alpha1_plan_proto_rawDesc = "" +
 	"mesh_shape\x18\x04 \x03(\x05R\tmeshShape\x12\x1b\n" +
 	"\tmesh_axes\x18\x05 \x03(\tR\bmeshAxes\x124\n" +
 	"\x16tensor_parallel_degree\x18\x06 \x01(\x05R\x14tensorParallelDegree\x12I\n" +
-	"\ftensor_rules\x18\a \x03(\v2&.vxpu.plan.v1alpha1.TensorShardingRuleR\vtensorRules\"\xa6\x02\n" +
+	"\ftensor_rules\x18\a \x03(\v2&.vxpu.plan.v1alpha1.TensorShardingRuleR\vtensorRules\"s\n" +
+	"\x0eKVPagePoolPlan\x12\x1b\n" +
+	"\tnum_pages\x18\x01 \x01(\x05R\bnumPages\x12\x1b\n" +
+	"\tpage_size\x18\x02 \x01(\x05R\bpageSize\x12'\n" +
+	"\x0fmax_concurrency\x18\x03 \x01(\x05R\x0emaxConcurrency\"\xa6\x02\n" +
 	"\aProgram\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x14\n" +
 	"\x05graph\x18\x02 \x01(\tR\x05graph\x12\x14\n" +
@@ -4395,7 +4492,7 @@ const file_proto_plan_v1alpha1_plan_proto_rawDesc = "" +
 	"\fartifact_md5\x18\x05 \x01(\tR\vartifactMd5\x122\n" +
 	"\x05sites\x18\x06 \x03(\v2\x1c.vxpu.plan.v1alpha1.PlanSiteR\x05sites\x12/\n" +
 	"\x05knobs\x18\a \x01(\v2\x19.vxpu.plan.v1alpha1.KnobsR\x05knobs\x127\n" +
-	"\bsegments\x18\b \x03(\v2\x1b.vxpu.plan.v1alpha1.SegmentR\bsegments\"\xc3\x03\n" +
+	"\bsegments\x18\b \x03(\v2\x1b.vxpu.plan.v1alpha1.SegmentR\bsegments\"\x89\x04\n" +
 	"\bPlanFile\x12!\n" +
 	"\fartifact_md5\x18\x01 \x01(\tR\vartifactMd5\x12\x1f\n" +
 	"\vtree_commit\x18\x02 \x01(\tR\n" +
@@ -4406,7 +4503,9 @@ const file_proto_plan_v1alpha1_plan_proto_rawDesc = "" +
 	" \x01(\tR\bplanHash\x12E\n" +
 	"\vspeculation\x18\v \x01(\v2#.vxpu.plan.v1alpha1.SpeculationPlanR\vspeculation\x127\n" +
 	"\bprograms\x18\f \x03(\v2\x1b.vxpu.plan.v1alpha1.ProgramR\bprograms\x12<\n" +
-	"\bsharding\x18\r \x01(\v2 .vxpu.plan.v1alpha1.ShardingPlanR\bshardingJ\x04\b\x03\x10\x04J\x04\b\x05\x10\x06J\x04\b\x06\x10\aR\x05sitesR\x05knobsR\bsegments\"\xf2\a\n" +
+	"\bsharding\x18\r \x01(\v2 .vxpu.plan.v1alpha1.ShardingPlanR\bsharding\x12D\n" +
+	"\fkv_page_pool\x18\x0e \x01(\v2\".vxpu.plan.v1alpha1.KVPagePoolPlanR\n" +
+	"kvPagePoolJ\x04\b\x03\x10\x04J\x04\b\x05\x10\x06J\x04\b\x06\x10\aR\x05sitesR\x05knobsR\bsegments\"\xf2\a\n" +
 	"\x12PlanExecutionStats\x12 \n" +
 	"\tplan_hash\x18\x01 \x01(\tH\x00R\bplanHash\x88\x01\x01\x12/\n" +
 	"\x05knobs\x18\x02 \x01(\v2\x19.vxpu.plan.v1alpha1.KnobsR\x05knobs\x12)\n" +
@@ -4690,7 +4789,7 @@ func file_proto_plan_v1alpha1_plan_proto_rawDescGZIP() []byte {
 }
 
 var file_proto_plan_v1alpha1_plan_proto_enumTypes = make([]protoimpl.EnumInfo, 6)
-var file_proto_plan_v1alpha1_plan_proto_msgTypes = make([]protoimpl.MessageInfo, 36)
+var file_proto_plan_v1alpha1_plan_proto_msgTypes = make([]protoimpl.MessageInfo, 37)
 var file_proto_plan_v1alpha1_plan_proto_goTypes = []any{
 	(SiteKind)(0),                     // 0: vxpu.plan.v1alpha1.SiteKind
 	(PlanGoal)(0),                     // 1: vxpu.plan.v1alpha1.PlanGoal
@@ -4708,33 +4807,34 @@ var file_proto_plan_v1alpha1_plan_proto_goTypes = []any{
 	(*SpeculationPlan)(nil),           // 13: vxpu.plan.v1alpha1.SpeculationPlan
 	(*TensorShardingRule)(nil),        // 14: vxpu.plan.v1alpha1.TensorShardingRule
 	(*ShardingPlan)(nil),              // 15: vxpu.plan.v1alpha1.ShardingPlan
-	(*Program)(nil),                   // 16: vxpu.plan.v1alpha1.Program
-	(*PlanFile)(nil),                  // 17: vxpu.plan.v1alpha1.PlanFile
-	(*PlanExecutionStats)(nil),        // 18: vxpu.plan.v1alpha1.PlanExecutionStats
-	(*GoldenPrompt)(nil),              // 19: vxpu.plan.v1alpha1.GoldenPrompt
-	(*GoldenFile)(nil),                // 20: vxpu.plan.v1alpha1.GoldenFile
-	(*SiteBytes)(nil),                 // 21: vxpu.plan.v1alpha1.SiteBytes
-	(*SiteRecord)(nil),                // 22: vxpu.plan.v1alpha1.SiteRecord
-	(*KernelCondition)(nil),           // 23: vxpu.plan.v1alpha1.KernelCondition
-	(*KernelBody)(nil),                // 24: vxpu.plan.v1alpha1.KernelBody
-	(*KernelCatalog)(nil),             // 25: vxpu.plan.v1alpha1.KernelCatalog
-	(*KernelRecord)(nil),              // 26: vxpu.plan.v1alpha1.KernelRecord
-	(*Package)(nil),                   // 27: vxpu.plan.v1alpha1.Package
-	(*CompileFailure)(nil),            // 28: vxpu.plan.v1alpha1.CompileFailure
-	(*BodyCompileOutcome)(nil),        // 29: vxpu.plan.v1alpha1.BodyCompileOutcome
-	(*PackageReport)(nil),             // 30: vxpu.plan.v1alpha1.PackageReport
-	(*CallSite)(nil),                  // 31: vxpu.plan.v1alpha1.CallSite
-	(*Value)(nil),                     // 32: vxpu.plan.v1alpha1.Value
-	(*Segment)(nil),                   // 33: vxpu.plan.v1alpha1.Segment
-	(*PlanKnob)(nil),                  // 34: vxpu.plan.v1alpha1.PlanKnob
-	(*SlowestCallSite)(nil),           // 35: vxpu.plan.v1alpha1.SlowestCallSite
-	(*ModelTree)(nil),                 // 36: vxpu.plan.v1alpha1.ModelTree
-	(*PromptEquivalence)(nil),         // 37: vxpu.plan.v1alpha1.PromptEquivalence
-	(*EquivalenceTiming)(nil),         // 38: vxpu.plan.v1alpha1.EquivalenceTiming
-	(*PlanEquivalenceReport)(nil),     // 39: vxpu.plan.v1alpha1.PlanEquivalenceReport
-	nil,                               // 40: vxpu.plan.v1alpha1.PlanExecutionStats.ChecksEntry
-	nil,                               // 41: vxpu.plan.v1alpha1.PlanExecutionStats.PerClassDeviceTimesEntry
-	(*descriptorpb.FieldOptions)(nil), // 42: google.protobuf.FieldOptions
+	(*KVPagePoolPlan)(nil),            // 16: vxpu.plan.v1alpha1.KVPagePoolPlan
+	(*Program)(nil),                   // 17: vxpu.plan.v1alpha1.Program
+	(*PlanFile)(nil),                  // 18: vxpu.plan.v1alpha1.PlanFile
+	(*PlanExecutionStats)(nil),        // 19: vxpu.plan.v1alpha1.PlanExecutionStats
+	(*GoldenPrompt)(nil),              // 20: vxpu.plan.v1alpha1.GoldenPrompt
+	(*GoldenFile)(nil),                // 21: vxpu.plan.v1alpha1.GoldenFile
+	(*SiteBytes)(nil),                 // 22: vxpu.plan.v1alpha1.SiteBytes
+	(*SiteRecord)(nil),                // 23: vxpu.plan.v1alpha1.SiteRecord
+	(*KernelCondition)(nil),           // 24: vxpu.plan.v1alpha1.KernelCondition
+	(*KernelBody)(nil),                // 25: vxpu.plan.v1alpha1.KernelBody
+	(*KernelCatalog)(nil),             // 26: vxpu.plan.v1alpha1.KernelCatalog
+	(*KernelRecord)(nil),              // 27: vxpu.plan.v1alpha1.KernelRecord
+	(*Package)(nil),                   // 28: vxpu.plan.v1alpha1.Package
+	(*CompileFailure)(nil),            // 29: vxpu.plan.v1alpha1.CompileFailure
+	(*BodyCompileOutcome)(nil),        // 30: vxpu.plan.v1alpha1.BodyCompileOutcome
+	(*PackageReport)(nil),             // 31: vxpu.plan.v1alpha1.PackageReport
+	(*CallSite)(nil),                  // 32: vxpu.plan.v1alpha1.CallSite
+	(*Value)(nil),                     // 33: vxpu.plan.v1alpha1.Value
+	(*Segment)(nil),                   // 34: vxpu.plan.v1alpha1.Segment
+	(*PlanKnob)(nil),                  // 35: vxpu.plan.v1alpha1.PlanKnob
+	(*SlowestCallSite)(nil),           // 36: vxpu.plan.v1alpha1.SlowestCallSite
+	(*ModelTree)(nil),                 // 37: vxpu.plan.v1alpha1.ModelTree
+	(*PromptEquivalence)(nil),         // 38: vxpu.plan.v1alpha1.PromptEquivalence
+	(*EquivalenceTiming)(nil),         // 39: vxpu.plan.v1alpha1.EquivalenceTiming
+	(*PlanEquivalenceReport)(nil),     // 40: vxpu.plan.v1alpha1.PlanEquivalenceReport
+	nil,                               // 41: vxpu.plan.v1alpha1.PlanExecutionStats.ChecksEntry
+	nil,                               // 42: vxpu.plan.v1alpha1.PlanExecutionStats.PerClassDeviceTimesEntry
+	(*descriptorpb.FieldOptions)(nil), // 43: google.protobuf.FieldOptions
 }
 var file_proto_plan_v1alpha1_plan_proto_depIdxs = []int32{
 	9,  // 0: vxpu.plan.v1alpha1.KernelTable.knobs:type_name -> vxpu.plan.v1alpha1.Knobs
@@ -4749,51 +4849,52 @@ var file_proto_plan_v1alpha1_plan_proto_depIdxs = []int32{
 	14, // 9: vxpu.plan.v1alpha1.ShardingPlan.tensor_rules:type_name -> vxpu.plan.v1alpha1.TensorShardingRule
 	12, // 10: vxpu.plan.v1alpha1.Program.sites:type_name -> vxpu.plan.v1alpha1.PlanSite
 	9,  // 11: vxpu.plan.v1alpha1.Program.knobs:type_name -> vxpu.plan.v1alpha1.Knobs
-	33, // 12: vxpu.plan.v1alpha1.Program.segments:type_name -> vxpu.plan.v1alpha1.Segment
-	18, // 13: vxpu.plan.v1alpha1.PlanFile.stats:type_name -> vxpu.plan.v1alpha1.PlanExecutionStats
+	34, // 12: vxpu.plan.v1alpha1.Program.segments:type_name -> vxpu.plan.v1alpha1.Segment
+	19, // 13: vxpu.plan.v1alpha1.PlanFile.stats:type_name -> vxpu.plan.v1alpha1.PlanExecutionStats
 	1,  // 14: vxpu.plan.v1alpha1.PlanFile.goal:type_name -> vxpu.plan.v1alpha1.PlanGoal
 	13, // 15: vxpu.plan.v1alpha1.PlanFile.speculation:type_name -> vxpu.plan.v1alpha1.SpeculationPlan
-	16, // 16: vxpu.plan.v1alpha1.PlanFile.programs:type_name -> vxpu.plan.v1alpha1.Program
+	17, // 16: vxpu.plan.v1alpha1.PlanFile.programs:type_name -> vxpu.plan.v1alpha1.Program
 	15, // 17: vxpu.plan.v1alpha1.PlanFile.sharding:type_name -> vxpu.plan.v1alpha1.ShardingPlan
-	9,  // 18: vxpu.plan.v1alpha1.PlanExecutionStats.knobs:type_name -> vxpu.plan.v1alpha1.Knobs
-	40, // 19: vxpu.plan.v1alpha1.PlanExecutionStats.checks:type_name -> vxpu.plan.v1alpha1.PlanExecutionStats.ChecksEntry
-	41, // 20: vxpu.plan.v1alpha1.PlanExecutionStats.per_class_device_times:type_name -> vxpu.plan.v1alpha1.PlanExecutionStats.PerClassDeviceTimesEntry
-	19, // 21: vxpu.plan.v1alpha1.GoldenFile.prompts:type_name -> vxpu.plan.v1alpha1.GoldenPrompt
-	21, // 22: vxpu.plan.v1alpha1.SiteRecord.bytes:type_name -> vxpu.plan.v1alpha1.SiteBytes
-	0,  // 23: vxpu.plan.v1alpha1.KernelBody.kind:type_name -> vxpu.plan.v1alpha1.SiteKind
-	23, // 24: vxpu.plan.v1alpha1.KernelBody.condition:type_name -> vxpu.plan.v1alpha1.KernelCondition
-	24, // 25: vxpu.plan.v1alpha1.KernelCatalog.bodies:type_name -> vxpu.plan.v1alpha1.KernelBody
-	9,  // 26: vxpu.plan.v1alpha1.KernelRecord.knobs:type_name -> vxpu.plan.v1alpha1.Knobs
-	22, // 27: vxpu.plan.v1alpha1.KernelRecord.sites:type_name -> vxpu.plan.v1alpha1.SiteRecord
-	27, // 28: vxpu.plan.v1alpha1.CompileFailure.package:type_name -> vxpu.plan.v1alpha1.Package
-	27, // 29: vxpu.plan.v1alpha1.PackageReport.required:type_name -> vxpu.plan.v1alpha1.Package
-	27, // 30: vxpu.plan.v1alpha1.PackageReport.present:type_name -> vxpu.plan.v1alpha1.Package
-	27, // 31: vxpu.plan.v1alpha1.PackageReport.missing:type_name -> vxpu.plan.v1alpha1.Package
-	28, // 32: vxpu.plan.v1alpha1.PackageReport.failed:type_name -> vxpu.plan.v1alpha1.CompileFailure
-	29, // 33: vxpu.plan.v1alpha1.PackageReport.body_outcomes:type_name -> vxpu.plan.v1alpha1.BodyCompileOutcome
-	12, // 34: vxpu.plan.v1alpha1.CallSite.plan_site:type_name -> vxpu.plan.v1alpha1.PlanSite
-	10, // 35: vxpu.plan.v1alpha1.CallSite.stats:type_name -> vxpu.plan.v1alpha1.SiteExecutionStats
-	11, // 36: vxpu.plan.v1alpha1.CallSite.executed_bodies:type_name -> vxpu.plan.v1alpha1.ExecutedBody
-	5,  // 37: vxpu.plan.v1alpha1.Value.kind:type_name -> vxpu.plan.v1alpha1.ValueKind
-	31, // 38: vxpu.plan.v1alpha1.Segment.call_sites:type_name -> vxpu.plan.v1alpha1.CallSite
-	4,  // 39: vxpu.plan.v1alpha1.Segment.run:type_name -> vxpu.plan.v1alpha1.SegmentRun
-	32, // 40: vxpu.plan.v1alpha1.Segment.reads:type_name -> vxpu.plan.v1alpha1.Value
-	32, // 41: vxpu.plan.v1alpha1.Segment.writes:type_name -> vxpu.plan.v1alpha1.Value
-	33, // 42: vxpu.plan.v1alpha1.ModelTree.segments:type_name -> vxpu.plan.v1alpha1.Segment
-	34, // 43: vxpu.plan.v1alpha1.ModelTree.knobs:type_name -> vxpu.plan.v1alpha1.PlanKnob
-	12, // 44: vxpu.plan.v1alpha1.ModelTree.unmatched_plan_sites:type_name -> vxpu.plan.v1alpha1.PlanSite
-	18, // 45: vxpu.plan.v1alpha1.ModelTree.stats:type_name -> vxpu.plan.v1alpha1.PlanExecutionStats
-	12, // 46: vxpu.plan.v1alpha1.ModelTree.unmatched_measurements:type_name -> vxpu.plan.v1alpha1.PlanSite
-	35, // 47: vxpu.plan.v1alpha1.ModelTree.slowest_call_sites:type_name -> vxpu.plan.v1alpha1.SlowestCallSite
-	1,  // 48: vxpu.plan.v1alpha1.ModelTree.goal:type_name -> vxpu.plan.v1alpha1.PlanGoal
-	37, // 49: vxpu.plan.v1alpha1.PlanEquivalenceReport.prompts:type_name -> vxpu.plan.v1alpha1.PromptEquivalence
-	38, // 50: vxpu.plan.v1alpha1.PlanEquivalenceReport.timing:type_name -> vxpu.plan.v1alpha1.EquivalenceTiming
-	42, // 51: vxpu.plan.v1alpha1.compiled_in:extendee -> google.protobuf.FieldOptions
-	52, // [52:52] is the sub-list for method output_type
-	52, // [52:52] is the sub-list for method input_type
-	52, // [52:52] is the sub-list for extension type_name
-	51, // [51:52] is the sub-list for extension extendee
-	0,  // [0:51] is the sub-list for field type_name
+	16, // 18: vxpu.plan.v1alpha1.PlanFile.kv_page_pool:type_name -> vxpu.plan.v1alpha1.KVPagePoolPlan
+	9,  // 19: vxpu.plan.v1alpha1.PlanExecutionStats.knobs:type_name -> vxpu.plan.v1alpha1.Knobs
+	41, // 20: vxpu.plan.v1alpha1.PlanExecutionStats.checks:type_name -> vxpu.plan.v1alpha1.PlanExecutionStats.ChecksEntry
+	42, // 21: vxpu.plan.v1alpha1.PlanExecutionStats.per_class_device_times:type_name -> vxpu.plan.v1alpha1.PlanExecutionStats.PerClassDeviceTimesEntry
+	20, // 22: vxpu.plan.v1alpha1.GoldenFile.prompts:type_name -> vxpu.plan.v1alpha1.GoldenPrompt
+	22, // 23: vxpu.plan.v1alpha1.SiteRecord.bytes:type_name -> vxpu.plan.v1alpha1.SiteBytes
+	0,  // 24: vxpu.plan.v1alpha1.KernelBody.kind:type_name -> vxpu.plan.v1alpha1.SiteKind
+	24, // 25: vxpu.plan.v1alpha1.KernelBody.condition:type_name -> vxpu.plan.v1alpha1.KernelCondition
+	25, // 26: vxpu.plan.v1alpha1.KernelCatalog.bodies:type_name -> vxpu.plan.v1alpha1.KernelBody
+	9,  // 27: vxpu.plan.v1alpha1.KernelRecord.knobs:type_name -> vxpu.plan.v1alpha1.Knobs
+	23, // 28: vxpu.plan.v1alpha1.KernelRecord.sites:type_name -> vxpu.plan.v1alpha1.SiteRecord
+	28, // 29: vxpu.plan.v1alpha1.CompileFailure.package:type_name -> vxpu.plan.v1alpha1.Package
+	28, // 30: vxpu.plan.v1alpha1.PackageReport.required:type_name -> vxpu.plan.v1alpha1.Package
+	28, // 31: vxpu.plan.v1alpha1.PackageReport.present:type_name -> vxpu.plan.v1alpha1.Package
+	28, // 32: vxpu.plan.v1alpha1.PackageReport.missing:type_name -> vxpu.plan.v1alpha1.Package
+	29, // 33: vxpu.plan.v1alpha1.PackageReport.failed:type_name -> vxpu.plan.v1alpha1.CompileFailure
+	30, // 34: vxpu.plan.v1alpha1.PackageReport.body_outcomes:type_name -> vxpu.plan.v1alpha1.BodyCompileOutcome
+	12, // 35: vxpu.plan.v1alpha1.CallSite.plan_site:type_name -> vxpu.plan.v1alpha1.PlanSite
+	10, // 36: vxpu.plan.v1alpha1.CallSite.stats:type_name -> vxpu.plan.v1alpha1.SiteExecutionStats
+	11, // 37: vxpu.plan.v1alpha1.CallSite.executed_bodies:type_name -> vxpu.plan.v1alpha1.ExecutedBody
+	5,  // 38: vxpu.plan.v1alpha1.Value.kind:type_name -> vxpu.plan.v1alpha1.ValueKind
+	32, // 39: vxpu.plan.v1alpha1.Segment.call_sites:type_name -> vxpu.plan.v1alpha1.CallSite
+	4,  // 40: vxpu.plan.v1alpha1.Segment.run:type_name -> vxpu.plan.v1alpha1.SegmentRun
+	33, // 41: vxpu.plan.v1alpha1.Segment.reads:type_name -> vxpu.plan.v1alpha1.Value
+	33, // 42: vxpu.plan.v1alpha1.Segment.writes:type_name -> vxpu.plan.v1alpha1.Value
+	34, // 43: vxpu.plan.v1alpha1.ModelTree.segments:type_name -> vxpu.plan.v1alpha1.Segment
+	35, // 44: vxpu.plan.v1alpha1.ModelTree.knobs:type_name -> vxpu.plan.v1alpha1.PlanKnob
+	12, // 45: vxpu.plan.v1alpha1.ModelTree.unmatched_plan_sites:type_name -> vxpu.plan.v1alpha1.PlanSite
+	19, // 46: vxpu.plan.v1alpha1.ModelTree.stats:type_name -> vxpu.plan.v1alpha1.PlanExecutionStats
+	12, // 47: vxpu.plan.v1alpha1.ModelTree.unmatched_measurements:type_name -> vxpu.plan.v1alpha1.PlanSite
+	36, // 48: vxpu.plan.v1alpha1.ModelTree.slowest_call_sites:type_name -> vxpu.plan.v1alpha1.SlowestCallSite
+	1,  // 49: vxpu.plan.v1alpha1.ModelTree.goal:type_name -> vxpu.plan.v1alpha1.PlanGoal
+	38, // 50: vxpu.plan.v1alpha1.PlanEquivalenceReport.prompts:type_name -> vxpu.plan.v1alpha1.PromptEquivalence
+	39, // 51: vxpu.plan.v1alpha1.PlanEquivalenceReport.timing:type_name -> vxpu.plan.v1alpha1.EquivalenceTiming
+	43, // 52: vxpu.plan.v1alpha1.compiled_in:extendee -> google.protobuf.FieldOptions
+	53, // [53:53] is the sub-list for method output_type
+	53, // [53:53] is the sub-list for method input_type
+	53, // [53:53] is the sub-list for extension type_name
+	52, // [52:53] is the sub-list for extension extendee
+	0,  // [0:52] is the sub-list for field type_name
 }
 
 func init() { file_proto_plan_v1alpha1_plan_proto_init() }
@@ -4807,21 +4908,21 @@ func file_proto_plan_v1alpha1_plan_proto_init() {
 	file_proto_plan_v1alpha1_plan_proto_msgTypes[3].OneofWrappers = []any{}
 	file_proto_plan_v1alpha1_plan_proto_msgTypes[4].OneofWrappers = []any{}
 	file_proto_plan_v1alpha1_plan_proto_msgTypes[6].OneofWrappers = []any{}
-	file_proto_plan_v1alpha1_plan_proto_msgTypes[12].OneofWrappers = []any{}
-	file_proto_plan_v1alpha1_plan_proto_msgTypes[16].OneofWrappers = []any{}
+	file_proto_plan_v1alpha1_plan_proto_msgTypes[13].OneofWrappers = []any{}
 	file_proto_plan_v1alpha1_plan_proto_msgTypes[17].OneofWrappers = []any{}
-	file_proto_plan_v1alpha1_plan_proto_msgTypes[20].OneofWrappers = []any{}
-	file_proto_plan_v1alpha1_plan_proto_msgTypes[25].OneofWrappers = []any{}
-	file_proto_plan_v1alpha1_plan_proto_msgTypes[27].OneofWrappers = []any{}
-	file_proto_plan_v1alpha1_plan_proto_msgTypes[30].OneofWrappers = []any{}
+	file_proto_plan_v1alpha1_plan_proto_msgTypes[18].OneofWrappers = []any{}
+	file_proto_plan_v1alpha1_plan_proto_msgTypes[21].OneofWrappers = []any{}
+	file_proto_plan_v1alpha1_plan_proto_msgTypes[26].OneofWrappers = []any{}
+	file_proto_plan_v1alpha1_plan_proto_msgTypes[28].OneofWrappers = []any{}
 	file_proto_plan_v1alpha1_plan_proto_msgTypes[31].OneofWrappers = []any{}
+	file_proto_plan_v1alpha1_plan_proto_msgTypes[32].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_plan_v1alpha1_plan_proto_rawDesc), len(file_proto_plan_v1alpha1_plan_proto_rawDesc)),
 			NumEnums:      6,
-			NumMessages:   36,
+			NumMessages:   37,
 			NumExtensions: 1,
 			NumServices:   0,
 		},

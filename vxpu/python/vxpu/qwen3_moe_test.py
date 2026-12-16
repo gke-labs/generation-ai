@@ -451,9 +451,17 @@ class Qwen3MoeAdapterTest(unittest.TestCase):
             prompt_22 = [3 + (i * 7) % 100 for i in range(22)]
             eager_tokens, eager_logits = _eager_greedy(eager, prompt_22, 14, "cpu")
 
-            engine = Engine(art_dir, device="cpu", plan_given={"VXPU_KV_POOL_PAGES": "4"})
+            plan_4 = plan_pb2.PlanFile(
+                kv_page_pool=plan_pb2.KVPagePoolPlan(
+                    num_pages=4,
+                    page_size=paged_kv.DEFAULT_PAGE_SIZE,
+                    max_concurrency=1,
+                )
+            )
+            engine = Engine(art_dir, device="cpu", plan=plan_4)
             pool = engine._kv_pool  # pyright: ignore[reportPrivateUsage]
             assert pool is not None
+            self.assertEqual(pool.num_pages, 4)
             self.assertEqual(pool.free_pages, 4)
 
             s1 = engine.new_session()
@@ -938,14 +946,25 @@ class Qwen3MoeVerifyParityGPUTest(unittest.TestCase):
                 prompt = [3 + (i * 11) % 120 for i in range(22)]
                 eager_tokens, _ = _eager_greedy(eager, prompt, 20, "cuda")
 
-                # Run the SAME compiled AOTI package under two distinct GPU pool sizes (6 pages and 12 pages).
+                # Run the SAME compiled AOTI package under two distinct GPU pool sizes (6 pages and 12 pages)
+                # instructed via PlanFile.kv_page_pool.
                 for pool_pages in (6, 12):
+                    sized_plan = plan_pb2.PlanFile()
+                    sized_plan.CopyFrom(plan_file)
+                    sized_plan.kv_page_pool.CopyFrom(
+                        plan_pb2.KVPagePoolPlan(
+                            num_pages=pool_pages,
+                            page_size=paged_kv.DEFAULT_PAGE_SIZE,
+                        )
+                    )
                     engine = Engine(
                         art_dir,
                         device="cuda",
-                        plan=plan_file,
-                        plan_given={"VXPU_KV_POOL_PAGES": str(pool_pages)},
+                        plan=sized_plan,
                     )
+                    pool = engine._kv_pool  # pyright: ignore[reportPrivateUsage]
+                    assert pool is not None
+                    self.assertEqual(pool.num_pages, pool_pages)
                     decode_split: Any = engine._decode_split  # pyright: ignore[reportPrivateUsage]
                     graphed_seg = cast(aoti.GraphedSegment, getattr(decode_split.split, "submod_0"))
 

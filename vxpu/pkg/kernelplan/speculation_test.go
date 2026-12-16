@@ -384,8 +384,18 @@ export_artifact(bad_model, bad_art, max_cache_len=64)
 		verifyGraph []byte
 		spec        *planpb.SpeculationPlan
 		programs    []*planpb.Program
+		kvPool      *planpb.KVPagePoolPlan
 		wantSubstr  string
 	}{
+		{
+			name:        "kv page size mismatch",
+			verifyGraph: art.verifyGraph,
+			kvPool: &planpb.KVPagePoolPlan{
+				NumPages: 8,
+				PageSize: 32,
+			},
+			wantSubstr: "page_size",
+		},
 		{
 			name:        "vocab mismatch",
 			verifyGraph: art.verifyGraph,
@@ -438,6 +448,7 @@ export_artifact(bad_model, bad_art, max_cache_len=64)
 				ArtifactMd5: art.md5,
 				Speculation: tc.spec,
 				Programs:    tc.programs,
+				KvPagePool:  tc.kvPool,
 			}
 			_, err := execClient.LoadModel(ctx, &pb.LoadModelRequest{
 				ManifestJson: art.manifestJSON,
@@ -489,6 +500,9 @@ export_artifact(bad_model, bad_art, max_cache_len=64)
 		ProgramByName(specPlan, ProgramNameDraft).GetArtifact() != draftArtDir {
 		t.Fatalf("planned speculation = %+v (draft=%+v), want depth=3 verify=%q draft=%q artifact=%q",
 			specPlan.GetSpeculation(), ProgramByName(specPlan, ProgramNameDraft), ProgramNameVerify, ProgramNameDraft, draftArtDir)
+	}
+	if kv := specPlan.GetKvPagePool(); kv == nil || kv.GetNumPages() != 64 || kv.GetPageSize() != 16 {
+		t.Fatalf("planned kv_page_pool = %+v, want num_pages=64 page_size=16", kv)
 	}
 	if len(ProgramByName(specPlan, ProgramNameVerify).GetSegments()) != 0 {
 		t.Fatalf("speculative plan without verify graph must omit verify segments, got %d", len(ProgramByName(specPlan, ProgramNameVerify).GetSegments()))

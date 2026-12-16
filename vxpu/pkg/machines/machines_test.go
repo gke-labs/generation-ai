@@ -754,3 +754,49 @@ func TestTPUCatalogAndProbeMatching(t *testing.T) {
 		}
 	}
 }
+
+func TestLookupCardMemoryBytes(t *testing.T) {
+	mustMachineVRAM := func(machine string) int64 {
+		t.Helper()
+		m, err := Lookup(machine)
+		if err != nil || m.GPU == nil {
+			t.Fatalf("Lookup(%q): m=%v err=%v", machine, m, err)
+		}
+		return m.GPU.MemoryBytes
+	}
+	h200GB, ok := AcceleratorMemoryGB("nvidia-h200-141gb")
+	if !ok {
+		t.Fatal("AcceleratorMemoryGB(nvidia-h200-141gb) not found")
+	}
+	cases := []struct {
+		name      string
+		wantBytes int64
+		wantErr   bool
+	}{
+		{name: "NVIDIA L4", wantBytes: mustMachineVRAM("g2-standard-8")},
+		{name: "l4", wantBytes: mustMachineVRAM("g2-standard-8")},
+		{name: "NVIDIA RTX PRO 6000 Blackwell Server Edition", wantBytes: mustMachineVRAM("g4-standard-48")},
+		{name: "NVIDIA H100 80GB HBM3", wantBytes: mustMachineVRAM("a3-highgpu-8g")},
+		{name: "nvidia a100-sxm4-40gb", wantBytes: mustMachineVRAM("a2-highgpu-1g")},
+		{name: "nvidia h200 141gb", wantBytes: int64(h200GB * float64(int64(1)<<30))},
+		{name: "a100", wantErr: true},
+		{name: "unknown-gpu-9999", wantErr: true},
+		{name: "", wantErr: true},
+	}
+	for _, tc := range cases {
+		got, err := LookupCardMemoryBytes(tc.name)
+		if tc.wantErr {
+			if err == nil {
+				t.Errorf("LookupCardMemoryBytes(%q) = %d, want error", tc.name, got)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("LookupCardMemoryBytes(%q) error = %v, want %d", tc.name, err, tc.wantBytes)
+			continue
+		}
+		if got != tc.wantBytes {
+			t.Errorf("LookupCardMemoryBytes(%q) = %d, want %d", tc.name, got, tc.wantBytes)
+		}
+	}
+}

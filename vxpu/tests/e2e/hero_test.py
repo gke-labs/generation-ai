@@ -98,6 +98,10 @@ def diff_plans(plan1_path: str, plan2_path: str) -> tuple[bool, list[str]]:
     if pf1.speculation != pf2.speculation:
         differences.append(f"speculation changed: {pf1.speculation} -> {pf2.speculation}")
 
+    # Check KV page pool
+    if pf1.kv_page_pool != pf2.kv_page_pool:
+        differences.append(f"kv_page_pool changed: {pf1.kv_page_pool} -> {pf2.kv_page_pool}")
+
     # Check programs (knobs, sites, segments)
     progs1 = {p.name: p for p in pf1.programs}
     progs2 = {p.name: p for p in pf2.programs}

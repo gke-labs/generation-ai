@@ -382,13 +382,38 @@ func LookupCardReadRate(name string) (CardReadRate, error) {
 	if target == "a100" {
 		return CardReadRate{}, fmt.Errorf("ambiguous card %q: specify 40gb or 80gb (e.g. \"a100-40gb\")", name)
 	}
-	for _, m := range catalog.Machines {
+	for _, mName := range Names() {
+		m := catalog.Machines[mName]
 		if m.GPU != nil && strings.EqualFold(m.GPU.Name, target) {
 			rate, measured := m.GPUMeasuredReadRateGBs()
 			return CardReadRate{RateGBs: rate, Measured: measured}, nil
 		}
 	}
 	return CardReadRate{}, fmt.Errorf("unknown card %q in machine catalog", name)
+}
+
+// LookupCardMemoryBytes returns the per-device accelerator memory in bytes for
+// a GPU or TPU card name. It checks the machine catalog first for measured
+// usable device memory and falls back to the GKE accelerator memory table.
+func LookupCardMemoryBytes(name string) (int64, error) {
+	target := NormalizeCardName(name)
+	if target == "" {
+		return 0, fmt.Errorf("empty card name")
+	}
+	if target == "a100" {
+		return 0, fmt.Errorf("ambiguous card %q: specify 40gb or 80gb (e.g. \"a100-40gb\")", name)
+	}
+	for _, mName := range Names() {
+		m := catalog.Machines[mName]
+		if m.GPU != nil && m.GPU.MemoryBytes > 0 && strings.EqualFold(m.GPU.Name, target) {
+			return m.GPU.MemoryBytes, nil
+		}
+	}
+	label := strings.ReplaceAll(target, " ", "-")
+	if gb, ok := acceleratorMemoryGB[label]; ok && gb > 0 {
+		return int64(gb * float64(int64(1)<<30)), nil
+	}
+	return 0, fmt.Errorf("unknown card %q in machine catalog", name)
 }
 
 // ProbeOf is what an executor on m would report (Match(ProbeOf(m)) is m):

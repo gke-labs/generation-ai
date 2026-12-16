@@ -37,7 +37,7 @@ from concurrent import futures
 import grpc
 import torch
 
-from . import mtls, physplan, plan_pb2, segments, speculation, vxpu_pb2, vxpu_pb2_grpc, xla_runtime
+from . import mtls, paged_kv, physplan, plan_pb2, segments, speculation, vxpu_pb2, vxpu_pb2_grpc, xla_runtime
 from .engine import Engine, SamplingParams
 from .paged_kv import KVPoolExhaustedError
 from .plan import ConfigError, Plan, probe_hardware
@@ -187,6 +187,23 @@ class ExecutorServicer(vxpu_pb2_grpc.ExecutorServicer):
                 speculation.check_plan_compatibility(plan_file, plan_cfg)
                 if plan_file.programs:
                     segments.check_plan(plan_file, self.device, plan_cfg["aoti_cache_dir"])
+                binding_doc = None
+                if request.binding_json and (
+                    plan_file.HasField("kv_page_pool")
+                    or speculation.validate_plan(plan_file) > 0
+                ):
+                    try:
+                        binding_doc = json.loads(request.binding_json)
+                    except json.JSONDecodeError as e:
+                        raise ValueError(f"invalid binding_json: {e}") from e
+                    if not isinstance(binding_doc, dict):
+                        raise ValueError("binding_json must be a JSON object")
+                if plan_file.HasField("kv_page_pool"):
+                    paged_kv.resolve_plan_kv_pool(
+                        plan_file,
+                        binding_doc if binding_doc is not None else {},
+                        int(plan_cfg["kv_pool_pages"]) or None,
+                    )
                 if speculation.validate_plan(plan_file) > 0:
                     try:
                         manifest_doc = (
@@ -198,20 +215,10 @@ class ExecutorServicer(vxpu_pb2_grpc.ExecutorServicer):
                         raise ValueError(f"invalid manifest_json: {e}") from e
                     if not isinstance(manifest_doc, dict):
                         raise ValueError("manifest_json must be a JSON object")
-                    try:
-                        binding = (
-                            json.loads(request.binding_json)
-                            if request.binding_json
-                            else {}
-                        )
-                    except json.JSONDecodeError as e:
-                        raise ValueError(f"invalid binding_json: {e}") from e
-                    if not isinstance(binding, dict):
-                        raise ValueError("binding_json must be a JSON object")
                     speculation.resolve_speculation(
                         plan_file,
                         artifact_dir,
-                        binding,
+                        binding_doc if binding_doc is not None else {},
                         manifest=manifest_doc,
                         has_verify_graph=bool(request.verify_graph),
                         has_draft_graph=bool(request.draft_graph),

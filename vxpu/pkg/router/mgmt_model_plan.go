@@ -491,14 +491,23 @@ func buildModeledHardwareTree(
 	if err != nil {
 		return nil, "", err
 	}
+	var gpuMemoryBytes, ramBytes int64
+	if m != nil {
+		ramBytes = m.RAMBytes
+		if m.GPU != nil {
+			gpuMemoryBytes = m.GPU.MemoryBytes
+		}
+	}
 	planFile, err := kernelplan.PlanArtifact(ctx, kernelplan.EmitOptions{
-		ManifestBytes: []byte(refData.ManifestJSON),
-		BindingBytes:  []byte(refData.BindingJSON),
-		DecodeGraph:   refData.DecodeGraph,
-		TreeCommit:    treeCommit,
-		MachineKind:   machineKind,
-		Goal:          planpb.PlanGoal_PLAN_GOAL_SPEED,
-		Sharding:      sharding,
+		ManifestBytes:  []byte(refData.ManifestJSON),
+		BindingBytes:   []byte(refData.BindingJSON),
+		DecodeGraph:    refData.DecodeGraph,
+		TreeCommit:     treeCommit,
+		MachineKind:    machineKind,
+		Goal:           planpb.PlanGoal_PLAN_GOAL_SPEED,
+		Sharding:       sharding,
+		GPUMemoryBytes: gpuMemoryBytes,
+		RAMBytes:       ramBytes,
 	})
 	if err != nil {
 		return nil, "", fmt.Errorf("planning artifact for %s: %w", machineKind, err)
