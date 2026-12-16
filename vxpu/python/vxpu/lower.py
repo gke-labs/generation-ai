@@ -292,12 +292,6 @@ def is_compiled_in_knob(knob: str) -> bool:
     return bool(opts.Extensions[ext])
 
 
-def _outside_segments(knob: str) -> bool:
-    """Returns True if the knob is read only by routed expert kernels or
-    collectives, which run outside dense compiled packages."""
-    return not is_compiled_in_knob(knob)
-
-
 def _lowerable_kernel_sources() -> list[tuple[str, bytes]]:
     """Returns sorted (module_name, source_bytes) pairs for lowerable kernel modules outside triton_ops.
 
