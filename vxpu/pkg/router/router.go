@@ -145,8 +145,16 @@ type Server struct {
 	compileFailureTTL time.Duration
 	// reconciler drives model loading through reconciliation.
 	reconciler *ModelReconciler
-	// workerEndpoints maps each agent host to its currently active TensorWorker endpoint.
-	workerEndpoints map[string]string
+	// workerEndpoints maps each agent host to its active TensorWorker endpoint and pod identity.
+	workerEndpoints map[string]workerEndpoint
+	// workerMultiplexPolicy configures multi-session GPU pod multiplexing and overcommit limits.
+	workerMultiplexPolicy WorkerMultiplexPolicy
+	// workerPlacementMu serializes in-memory TensorWorker placement and slot reservations without ever being held across RPCs.
+	workerPlacementMu sync.Mutex
+	// workerReservations tracks in-flight CreateSession placements per worker target.
+	workerReservations map[string]*workerPodReservation
+	// workerAcceptGen orders worker-accepted sessions against live GetWorkerStatus probes.
+	workerAcceptGen atomic.Uint64
 	// workerCreateTimeout bounds CreateSession calls that lack a caller deadline;
 	// zero defaults to defaultWorkerCreateTimeout.
 	workerCreateTimeout time.Duration
@@ -258,7 +266,8 @@ func NewServer(clientset kubernetes.Interface, namespace, imageName, accelerator
 		compilePoll:          5 * time.Second,
 		compileUnschedulable: 5 * time.Minute,
 		compileFailureTTL:    defaultCompileFailureTTL,
-		workerEndpoints:      make(map[string]string),
+		workerEndpoints:      make(map[string]workerEndpoint),
+		workerReservations:   make(map[string]*workerPodReservation),
 		workerCreateTimeout:  defaultWorkerCreateTimeout,
 		pricingOptions:       machines.DefaultPricingOptions(),
 		pkgBuildDedup:        collections.NewDeduplicator[string, struct{}](),

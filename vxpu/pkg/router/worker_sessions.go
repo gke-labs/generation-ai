@@ -436,7 +436,7 @@ func (s *Server) lookupWorkerSessionFromStore(ctx context.Context, sessionID str
 	sess := newWorkerSession(cr.Spec.Endpoint, cr.Spec.AgentHost, cr.Spec.PodName, cr.Spec.Device, timing.keepAlive, timing.createdAt, timing.lastUsed)
 	sess.cachedGen = s.workerSessionGen.Add(1)
 	s.workerSessions.Put(sessionID, sess)
-	s.seedWorkerEndpoint(cr.Spec.AgentHost, cr.Spec.Endpoint)
+	s.seedWorkerPodEndpoint(cr.Spec.AgentHost, cr.Spec.Endpoint, cr.Spec.PodName)
 	return sess, true
 }
 
@@ -499,20 +499,25 @@ func (s *Server) currentWorkerEndpoint(agentHost string) string {
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.workerEndpoints[agentHost]
+	return s.workerEndpoints[agentHost].endpoint
 }
 
-func (s *Server) seedWorkerEndpoint(agentHost, endpoint string) {
+func (s *Server) seedWorkerPodEndpoint(agentHost, endpoint, podName string) {
 	if agentHost == "" || endpoint == "" {
 		return
 	}
 	s.mu.Lock()
 	if s.workerEndpoints == nil {
-		s.workerEndpoints = make(map[string]string)
+		s.workerEndpoints = make(map[string]workerEndpoint)
 	}
-	if s.workerEndpoints[agentHost] == "" {
-		s.workerEndpoints[agentHost] = endpoint
+	entry := s.workerEndpoints[agentHost]
+	if entry.endpoint == "" {
+		entry.endpoint = endpoint
 	}
+	if entry.podName == "" && podName != "" {
+		entry.podName = podName
+	}
+	s.workerEndpoints[agentHost] = entry
 	s.mu.Unlock()
 }
 
@@ -598,7 +603,14 @@ func (s *Server) workerSessionPruneReason(ctx context.Context, cr *k8sv1alpha1.W
 }
 
 func (s *Server) workerSlicePeerPruneReason(ctx context.Context, cr *k8sv1alpha1.WorkerSession, worker0 *corev1.Pod, pods *workerSessionPodCache) string {
-	if cr.Spec.PodName != executorWorkerPodName(workerPodID, 0) || worker0 == nil {
+	if worker0 == nil {
+		return ""
+	}
+	modelID := worker0.Labels["model-id"]
+	if modelID == "" {
+		modelID = workerPodID
+	}
+	if cr.Spec.PodName != executorWorkerPodName(modelID, 0) {
 		return ""
 	}
 	spec, ok := machines.ParseAccelerator(worker0.Annotations[annotationAccelerator])
@@ -606,7 +618,7 @@ func (s *Server) workerSlicePeerPruneReason(ctx context.Context, cr *k8sv1alpha1
 		return ""
 	}
 	for i := 1; i < spec.Hosts; i++ {
-		peerName := executorWorkerPodName(workerPodID, i)
+		peerName := executorWorkerPodName(modelID, i)
 		peer := pods.lookup(ctx, peerName)
 		if peer.err != nil {
 			klog.FromContext(ctx).Error(peer.err, "reading slice worker pod during WorkerSession reconciliation", "pod", peerName, "session_id", cr.Spec.SessionID)
@@ -686,7 +698,7 @@ func (s *Server) reconcileWorkerSessionCR(ctx context.Context, store *workerSess
 		sess := newWorkerSession(cr.Spec.Endpoint, cr.Spec.AgentHost, cr.Spec.PodName, cr.Spec.Device, timing.keepAlive, timing.createdAt, timing.lastUsed)
 		sess.cachedGen = s.workerSessionGen.Add(1)
 		s.workerSessions.Put(sid, sess)
-		s.seedWorkerEndpoint(cr.Spec.AgentHost, cr.Spec.Endpoint)
+		s.seedWorkerPodEndpoint(cr.Spec.AgentHost, cr.Spec.Endpoint, cr.Spec.PodName)
 		klog.FromContext(ctx).Info("Recovered TensorWorker session from CRD", "session_id", sid, "endpoint", cr.Spec.Endpoint, "agent", cr.Spec.AgentHost, "pod", cr.Spec.PodName)
 	}
 	s.syncWorkerSessionStatus(ctx, store, cr, timing)
@@ -694,20 +706,20 @@ func (s *Server) reconcileWorkerSessionCR(ctx context.Context, store *workerSess
 }
 
 // pruneStaleWorkerEndpoints removes cached Kubernetes worker endpoints when the
-// backing worker pod is confirmed missing, terminated, or moved to another IP
-// and no live session still references that host. Transient Kubernetes API
-// errors leave tracked endpoints untouched.
+// backing worker pod is confirmed missing, terminating, terminated, or moved to
+// another IP and no live session still references that host. Transient
+// Kubernetes API errors leave tracked endpoints untouched.
 func (s *Server) pruneStaleWorkerEndpoints(ctx context.Context, pods *workerSessionPodCache) {
 	if s.hasLocalAgent() || s.clientset == nil {
 		return
 	}
 	s.mu.RLock()
-	hosts := make([]string, 0, len(s.workerEndpoints))
-	for host := range s.workerEndpoints {
-		hosts = append(hosts, host)
+	tracked := make(map[string]workerEndpoint, len(s.workerEndpoints))
+	for host, entry := range s.workerEndpoints {
+		tracked[host] = entry
 	}
 	s.mu.RUnlock()
-	if len(hosts) == 0 {
+	if len(tracked) == 0 {
 		return
 	}
 
@@ -718,20 +730,23 @@ func (s *Server) pruneStaleWorkerEndpoints(ctx context.Context, pods *workerSess
 		}
 	}
 
-	podName := "vxpu-executor-" + workerPodID
-	res := pods.lookup(ctx, podName)
-	if res.err != nil {
-		klog.FromContext(ctx).Error(res.err, "reading worker pod while pruning stale worker endpoints", "pod", podName)
-		return
-	}
-	podDead := res.missing || res.pod.DeletionTimestamp != nil || res.pod.Status.Phase == corev1.PodFailed || res.pod.Status.Phase == corev1.PodSucceeded
-	livePodIP := ""
-	if !podDead {
-		livePodIP = res.pod.Status.PodIP
-	}
-	for _, host := range hosts {
+	for host, entry := range tracked {
 		if liveHosts[host] {
 			continue
+		}
+		podName := entry.podName
+		if podName == "" {
+			podName = executorPodName(workerPodID)
+		}
+		res := pods.lookup(ctx, podName)
+		if res.err != nil {
+			klog.FromContext(ctx).Error(res.err, "reading worker pod while pruning stale worker endpoints", "pod", podName)
+			continue
+		}
+		podDead := res.missing || res.pod.DeletionTimestamp != nil || res.pod.Status.Phase == corev1.PodFailed || res.pod.Status.Phase == corev1.PodSucceeded
+		livePodIP := ""
+		if !podDead {
+			livePodIP = res.pod.Status.PodIP
 		}
 		if podDead || (livePodIP != "" && host != livePodIP) {
 			s.dropWorkerEndpointForHost(ctx, host)

@@ -351,7 +351,7 @@ func TestWorkerEndpoints_PruneStalePodIPs(t *testing.T) {
 	t.Cleanup(func() { _ = srv.Close() })
 	srv.workerSessionReconcileInterval = time.Hour
 	srv.UseWorkerSessionClient(dynClient)
-	srv.recordWorkerEndpoint(ctx, "10.0.0.10", addr1)
+	srv.recordWorkerEndpoint(ctx, "10.0.0.10", addr1, "")
 
 	// 1. Transient Kubernetes pod lookup errors must not drop the tracked endpoint.
 	failPodGet.Store(true)
@@ -373,7 +373,7 @@ func TestWorkerEndpoints_PruneStalePodIPs(t *testing.T) {
 	if _, err := clientset.CoreV1().Pods(namespace).UpdateStatus(ctx, pod, metav1.UpdateOptions{}); err != nil {
 		t.Fatalf("update worker pod IP: %v", err)
 	}
-	srv.recordWorkerEndpoint(ctx, "10.0.0.20", addr2)
+	srv.recordWorkerEndpoint(ctx, "10.0.0.20", addr2, "")
 	if err := srv.reconcileWorkerSessions(ctx); err != nil {
 		t.Fatalf("reconcileWorkerSessions(IP changed): %v", err)
 	}
@@ -403,7 +403,7 @@ func TestWorkerEndpoints_PruneStalePodIPs(t *testing.T) {
 	}, metav1.CreateOptions{}); err != nil {
 		t.Fatalf("create failed worker pod: %v", err)
 	}
-	srv.recordWorkerEndpoint(ctx, "10.0.0.30", addr1)
+	srv.recordWorkerEndpoint(ctx, "10.0.0.30", addr1, "")
 	now := time.Now()
 	srv.workerSessions.Put("sess-dead", newWorkerSession(addr1, "10.0.0.30", "vxpu-executor-worker", "cpu", time.Hour, now, now))
 	placement := PlanPlacement(srv.accelerator, 0)

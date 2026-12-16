@@ -1928,9 +1928,9 @@ func TestMgmtIndexWorkerStatusAndGracefulDegradation(t *testing.T) {
 
 	s, _ := newTestMgmtServer(t)
 	s.workerStatusTimeout = 150 * time.Millisecond
-	s.workerEndpoints = map[string]string{
-		"10.0.0.1": healthyAddr,
-		"10.0.0.2": slowAddr,
+	s.workerEndpoints = map[string]workerEndpoint{
+		"10.0.0.1": {endpoint: healthyAddr, podName: "vxpu-worker-a"},
+		"10.0.0.2": {endpoint: slowAddr, podName: "vxpu-worker-b"},
 	}
 	now := time.Now()
 	s.workerSessions.Put("sess-1", newWorkerSession(healthyAddr, "10.0.0.1", "vxpu-worker-a", "cuda:0", time.Hour, now, now))
