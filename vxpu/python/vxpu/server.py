@@ -37,10 +37,10 @@ from concurrent import futures
 import grpc
 import torch
 
-from . import mtls, paged_kv, physplan, plan_pb2, segments, speculation, vxpu_pb2, vxpu_pb2_grpc, xla_runtime
+from . import mtls, paged_kv, physplan, plan_pb2, segments, speculation, vxpu_pb2, vxpu_pb2_grpc, worker_pb2_grpc, worker_server, xla_runtime
 from .engine import Engine, SamplingParams
 from .paged_kv import KVPoolExhaustedError
-from .plan import ConfigError, Plan, probe_hardware
+from .plan import ConfigError, Plan, env_text, probe_hardware
 
 MAX_MESSAGE_BYTES = 128 * 1024 * 1024
 
@@ -61,6 +61,12 @@ class ExecutorServicer(vxpu_pb2_grpc.ExecutorServicer):
         self.node_server = None  # ((artifact digest, nodes), the NodeServer) this executor serves (ServeNodes)
         self.serve_lock = threading.Lock()  # one ServeNodes at a time, start to finish
         self.range_server = None  # (the engine, its RangeServer): the loaded engine's range of layers (ServeRange)
+        package_dir, _ = env_text("VXPU_AOTI_CACHE_DIR", "")
+        self.worker = worker_server.TensorWorkerServicer(
+            default_device=device,
+            keep_alive_s=keep_alive_s,
+            package_dir=package_dir or "",
+        )
         threading.Thread(target=self._reap_idle, daemon=True).start()
 
     def _touch(self):
@@ -82,31 +88,46 @@ class ExecutorServicer(vxpu_pb2_grpc.ExecutorServicer):
         if self.range_server is not None:
             self.range_server[1].stop()
             self.range_server = None
+        if self.engine is not None:
+            self.engine.close()
         self.engine = None
         self.digest = None
         self.plan_hash = ""
         self.load_error = None
         self.bytes_rehydrated = 0
 
+    def _reap_idle_once(
+        self, range_messages: int, worker_activity: float
+    ) -> tuple[int, float]:
+        with self.lock:
+            if self.range_server is not None:  # steps another engine sends this one's range count as use
+                n = self.range_server[1].messages()
+                if n != range_messages:
+                    range_messages = n
+                    self._touch()
+            last_worker_activity, active_worker_rpc = self.worker.rpc_activity()
+            if active_worker_rpc or last_worker_activity != worker_activity:
+                worker_activity = last_worker_activity
+                self._touch()
+            idle = time.time() - self.last_used
+            if self.engine is not None and not active_worker_rpc and idle > self.keep_alive_s:
+                print(f"[vxpu] evicting model after {idle:.0f}s idle",
+                      flush=True)
+                self._drop_engine()
+                range_messages = 0
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+        return range_messages, worker_activity
+
     def _reap_idle(self):
         range_messages = 0
+        worker_activity = 0.0
         while True:
             time.sleep(5)
-            with self.lock:
-                if self.range_server is not None:  # steps another engine sends this one's range count as use
-                    n = self.range_server[1].messages()
-                    if n != range_messages:
-                        range_messages = n
-                        self._touch()
-                idle = time.time() - self.last_used
-                if self.engine is not None and idle > self.keep_alive_s:
-                    print(f"[vxpu] evicting model after {idle:.0f}s idle",
-                          flush=True)
-                    self._drop_engine()
-                    range_messages = 0
-                    gc.collect()
-                    if torch.cuda.is_available():
-                        torch.cuda.empty_cache()
+            range_messages, worker_activity = self._reap_idle_once(
+                range_messages, worker_activity
+            )
 
     def _load(self, digest: str, artifact_dir: str, total_bytes: int,
               plan_given: dict[str, str], plan_file: plan_pb2.PlanFile) -> None:
@@ -125,7 +146,9 @@ class ExecutorServicer(vxpu_pb2_grpc.ExecutorServicer):
             engine = Engine(artifact_dir, device=self.device,
                             plan_given=plan_given,
                             plan=plan_file,
-                            progress_callback=on_progress)
+                            progress_callback=on_progress,
+                            worker=self.worker)
+            adopted = False
             with self.lock:
                 if self.loading == digest:
                     self.engine = engine
@@ -134,6 +157,10 @@ class ExecutorServicer(vxpu_pb2_grpc.ExecutorServicer):
                     self.loading = None
                     self.bytes_rehydrated = engine.bytes_fetched
                     self._touch()  # idle clock starts after the work
+                    adopted = True
+            if not adopted:
+                engine.close()
+                return
             print(f"[vxpu] ready in {time.time() - started:.0f}s "
                   f"({engine.load_breakdown}; "
                   f"{engine.bytes_fetched / 1e9:.1f} GB downloaded)",
@@ -688,10 +715,13 @@ def main() -> None:
         interceptors=interceptors,
         options=options,
     )
-    vxpu_pb2_grpc.add_ExecutorServicer_to_server(
-        ExecutorServicer(device=device,
-                         keep_alive_s=args.keep_alive,
-                         work_dir=args.work_dir), server)
+    servicer = ExecutorServicer(
+        device=device,
+        keep_alive_s=args.keep_alive,
+        work_dir=args.work_dir,
+    )
+    vxpu_pb2_grpc.add_ExecutorServicer_to_server(servicer, server)
+    worker_pb2_grpc.add_TensorWorkerServicer_to_server(servicer.worker, server)
     bind_addr = f"{args.host}:{args.port}"
     port = mtls.bind_port(server, bind_addr, server_mtls)
     if port == 0:
@@ -700,7 +730,10 @@ def main() -> None:
     if port == 0:
         raise RuntimeError(f"failed to bind executor server on {bind_addr}")
     server.start()
-    server.wait_for_termination()
+    try:
+        server.wait_for_termination()
+    finally:
+        servicer.worker.close()
 
 
 if __name__ == "__main__":

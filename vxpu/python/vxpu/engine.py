@@ -35,7 +35,7 @@ follow-up turn prefills only the tokens beyond the cached prefix.
 """
 
 import collections
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 import concurrent.futures
 import contextlib
 import hashlib
@@ -52,7 +52,7 @@ import torch
 
 from typing import Any, NamedTuple
 
-from . import kernels, ops, paged_kv, physplan, plan_pb2, segment_runner, segments, speculation, vxpu_pb2, xla_runtime  # noqa: F401  (registers vxpu::* before a graph that calls them is loaded)
+from . import kernels, ops, paged_kv, physplan, plan_pb2, segment_runner, segments, speculation, vxpu_pb2, worker_server, xla_runtime  # noqa: F401  (registers vxpu::* before a graph that calls them is loaded)
 from .localblobs import external_files_dir
 from .plan import ConfigError, Plan, env_text
 from .plan import record as plan_record
@@ -609,7 +609,8 @@ class Engine:
                  plan: plan_pb2.PlanFile | None = None,
                  run_record_file=None, step_plan_file=None,
                  step_plan_out_file=None,
-                 apply_process_knobs: bool = True):
+                 apply_process_knobs: bool = True,
+                 worker: worker_server.TensorWorkerServicer | None = None):
         from transformers import AutoTokenizer
         from transformers.models.auto.configuration_auto import (
             CONFIG_MAPPING)
@@ -780,7 +781,6 @@ class Engine:
                 xla_runtime.sync()
 
         self.sessions = {}
-        self._next_id = 0
         self._lock = threading.Lock()
         self._draft = None
         self._drafter: speculation.DraftRuntime | None = None
@@ -791,6 +791,22 @@ class Engine:
         self._dataflow_graph = None
         self._resident = None  # set when the split decode keeps one bound state
         self._resident_owner = None
+        self._resident_owner_session: dict[str, Any] | None = None
+        self._owns_worker = worker is None
+        self.worker: worker_server.TensorWorkerServicer = (
+            worker
+            if worker is not None
+            else worker_server.TensorWorkerServicer(
+                default_device=self.device,
+                keep_alive_s=0,
+                package_dir=self.plan["aoti_cache_dir"],
+            )
+        )
+        self._worker_model_session_id, _ = self.worker.open_session(
+            self.device, managed=True, engine_lock=self._lock
+        )
+        self.shared: dict[str, torch.Tensor]
+        self.weight_handles: dict[str, int] = {}
         self._ranges = []  # the ranges of layers after this engine's, on other engines (attach_ranges)
         self._current = None  # the session being generated for
 
@@ -828,6 +844,14 @@ class Engine:
                 cas_dir=cas_dir, stop_event=stop_event, bytes_callback=on_bytes,
                 copy_worker_hook=self._copy_worker_hook,
                 sharding=self._sharding)
+            for name, tensor in sorted(self.shared.items()):
+                if isinstance(tensor, torch.Tensor):
+                    self.weight_handles[name] = self.worker.register_tensor(
+                        self._worker_model_session_id,
+                        tensor,
+                        read_only=True,
+                        protect=True,
+                    )
 
             if f_external is not None and f_external.done() and f_external.exception() is not None:
                 raise f_external.exception()
@@ -859,6 +883,7 @@ class Engine:
         except Exception:
             stop_event.set()
             pool.shutdown(wait=True)
+            self.close()
             raise
         pool.shutdown(wait=True)
 
@@ -1280,6 +1305,8 @@ class Engine:
                     self.plan["aoti_cache_dir"],
                     direct=self.plan["direct_host_ops"],
                     plan=self.plan,
+                    worker=self.worker,
+                    worker_session_id=self._worker_model_session_id,
                 )
                 self._segment_info = segment_info(self._verify_split.split)
                 total, packaged = self._verify_split.vxpu_segments
@@ -1296,6 +1323,8 @@ class Engine:
                     self.plan["aoti_cache_dir"],
                     direct=self.plan["direct_host_ops"],
                     plan=self.plan,
+                    worker=self.worker,
+                    worker_session_id=self._worker_model_session_id,
                 )
                 self._segment_info = segment_info(self._decode_split.split)
                 total, packaged = self._decode_split.vxpu_segments
@@ -1554,9 +1583,17 @@ class Engine:
             self._sharding.replicate_tensor(input_ids)
             self._sharding.replicate_tensor(cache_position)
 
+    def _prepare_kv_mutation(self, session: dict[str, Any]) -> None:
+        kv_handles = session.get("kv_handles")
+        if kv_handles:
+            self.worker.prepare_mutation_local(
+                str(session["id"]), tuple(kv_handles.values())
+            )
+
     def _reset_state(self, session):
         """Zero a session's state tensors in place (the graphs stay bound),
         here and in the ranges after this engine's (#387)."""
+        self._prepare_kv_mutation(session)
         for r in self._ranges:
             r.reset(session["id"])
         if self._kv_pool is not None:
@@ -1571,30 +1608,81 @@ class Engine:
 
     def reset_session(self, session_id: str) -> None:
         """Zeroes the KV cache state and cached token history for session_id."""
-        session = self.sessions[session_id]
-        self._reset_state(session)
-        session["cached_ids"] = []
+        with self._lock:
+            session = self._session(session_id)
+            self._reset_state(session)
+            session["cached_ids"] = []
 
     def close_session(self, session_id: str) -> None:
-        """Closes session_id and returns any allocated KV pages to the pool."""
+        """Closes session_id, returns any allocated KV pages, and releases TensorWorker handles."""
         with self._lock:
             session = self._session(session_id)
             self._reset_state(session)
             if self._current is session:
                 self._current = None
+            if self._resident_owner_session is session:
+                self._resident_owner = None
+                self._resident_owner_session = None
+            self.worker.close_session_local(session_id)
             del self.sessions[session_id]
+
+    def close(self) -> None:
+        """Closes all serving sessions and releases engine-owned TensorWorker resources."""
+        with self._lock:
+            sessions = list(self.sessions.values())
+            self.sessions.clear()
+            self._current = None
+            self._resident_owner = None
+            self._resident_owner_session = None
+            for session in sessions:
+                self._reset_state(session)
+                self.worker.close_session_local(session["id"])
+            if self._worker_model_session_id:
+                self.worker.close_session_local(self._worker_model_session_id)
+                self._worker_model_session_id = ""
+        if self._owns_worker:
+            self.worker.close()
+
+    def _rebind_session_kv_handles(
+        self,
+        session: dict[str, Any],
+        tensors: Mapping[str, torch.Tensor],
+    ) -> None:
+        kv_handles = session.get("kv_handles")
+        if not kv_handles:
+            return
+        sid = str(session["id"])
+        for fqn, handle in kv_handles.items():
+            tensor = tensors.get(fqn)
+            if tensor is not None:
+                self.worker.rebind_tensor(sid, handle, tensor, allow_read_only=True)
 
     def _bind_session(self, session: dict[str, Any]) -> None:
         if self._kv_pool is not None:
             if self._current is not session:
                 self._kv_pool.bind(session["pages"])
         else:
+            prev_owner = self._resident_owner_session
+            if (
+                self._resident is not None
+                and prev_owner is not None
+                and prev_owner is not session
+            ):
+                # Materialize any dropped dependents of prev_owner's KV handles
+                # while self._resident still holds prev_owner's data.
+                self._prepare_kv_mutation(prev_owner)
             self._bind(session["state"])
+            if self._resident is not None and prev_owner is not session:
+                if prev_owner is not None:
+                    self._rebind_session_kv_handles(prev_owner, prev_owner["state"])
+                self._rebind_session_kv_handles(session, self._resident)
+                self._resident_owner_session = session
         self._current = session
 
     def bind_session(self, session_id: str) -> None:
         """Binds this engine's graphs to session_id's KV cache state."""
-        self._bind_session(self.sessions[session_id])
+        with self._lock:
+            self._bind_session(self._session(session_id))
 
     def _ensure_step_pages(self, cache_position: torch.Tensor) -> None:
         if self._kv_pool is None or self._current is None or cache_position.numel() == 0:
@@ -1603,23 +1691,62 @@ class Engine:
         if needed > 0:
             self._kv_pool.ensure_capacity(self._current["pages"], needed)
 
+    def _make_step_callable(
+        self,
+        phase_runner_name: str,
+        session: dict[str, Any],
+    ) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
+        def _run(input_ids: torch.Tensor, cache_position: torch.Tensor) -> torch.Tensor:
+            if self.sessions.get(session["id"]) is not session:
+                raise KeyError(f"session {session['id']!r} not found")
+            self._bind_session(session)
+            self._prepare_kv_mutation(session)
+            self._ensure_step_pages(cache_position)
+            self._replicate_step_inputs(input_ids, cache_position)
+            with self.external_scope():
+                runner = getattr(self, phase_runner_name)
+                out = runner(input_ids=input_ids, cache_position=cache_position)
+            if self._is_xla:
+                xla_runtime.sync()
+            return out
+
+        return _run
+
+    def _run_session_step(
+        self,
+        session: dict[str, Any],
+        step_name: str,
+        input_ids: torch.Tensor,
+        cache_position: torch.Tensor,
+    ) -> torch.Tensor:
+        handle = session["function_handles"][step_name]
+        return self.worker.invoke_serving_step(
+            session["id"], handle, input_ids, cache_position
+        )
+
     def prefill_step(self, input_ids: torch.Tensor, cache_position: torch.Tensor) -> torch.Tensor:
         """Runs one prefill graph invocation on the currently bound session state."""
-        self._ensure_step_pages(cache_position)
-        self._replicate_step_inputs(input_ids, cache_position)
-        out = self._prefill_run(input_ids=input_ids, cache_position=cache_position)
-        if self._is_xla:
-            xla_runtime.sync()
-        return out
+        with self._lock:
+            if self._current is None:
+                raise RuntimeError("prefill_step requires a bound session")
+            return self._run_session_step(self._current, "prefill", input_ids, cache_position)
 
     def decode_step(self, input_ids: torch.Tensor, cache_position: torch.Tensor) -> torch.Tensor:
         """Runs one decode graph invocation on the currently bound session state."""
-        self._ensure_step_pages(cache_position)
-        self._replicate_step_inputs(input_ids, cache_position)
-        out = self._decode_run(input_ids=input_ids, cache_position=cache_position)
-        if self._is_xla:
-            xla_runtime.sync()
-        return out
+        with self._lock:
+            if self._current is None:
+                raise RuntimeError("decode_step requires a bound session")
+            return self._run_session_step(self._current, "decode", input_ids, cache_position)
+
+    def session_handles(self, session_id: str) -> dict[str, dict[str, int]]:
+        """Returns live TensorWorker weight, KV-cache, and step function handles for session_id."""
+        with self._lock:
+            session = self._session(session_id)
+            return {
+                "weights": dict(session["weight_handles"]),
+                "kv_cache": dict(session["kv_handles"]),
+                "functions": dict(session["function_handles"]),
+            }
 
     def _bind(self, state):
         """Make `state` the one the graphs read and write.
@@ -1669,24 +1796,63 @@ class Engine:
                     # the unlifted module, not a registered buffer.
                     setattr(target, name, tensor)
 
-    def new_session(self):
+    def new_session(self) -> str:
         with self._lock:
-            session_id = f"s{self._next_id}"
-            self._next_id += 1
-            self.sessions[session_id] = {
-                "id": session_id,
-                "state": self._new_state(),
-                "pages": [],
-                "messages": [],
-                # Token ids whose KV entries are in the cache, kept in
-                # step with every prefill/decode so an interrupted
-                # stream never leaves it describing a cache that is not
-                # there.
-                "cached_ids": [],
-                "draft_session_id": (
-                    self._drafter.new_session() if self._drafter is not None else None
-                ),
-            }
+            state = self._new_state()
+            session_id, _ = self.worker.open_session(
+                self.device, managed=True, engine_lock=self._lock
+            )
+            try:
+                weight_handles: dict[str, int] = {}
+                for name, tensor in sorted(self.shared.items()):
+                    if isinstance(tensor, torch.Tensor):
+                        weight_handles[name] = self.worker.register_tensor(
+                            session_id, tensor, read_only=True, protect=True
+                        )
+                # Per-session KV handles are read-only to external TensorWorker
+                # ops so RunOp cannot mutate or reallocate captured static KV
+                # buffers; Engine still updates them directly and invalidates
+                # lineage via prepare_mutation_local. Shared paged KV pool
+                # buffers are omitted to prevent cross-session KV reads.
+                kv_handles: dict[str, int] = {}
+                for fqn, tensor in sorted(state.items()):
+                    kv_handles[fqn] = self.worker.register_tensor(
+                        session_id, tensor, read_only=True, protect=True
+                    )
+                session: dict[str, Any] = {
+                    "id": session_id,
+                    "weight_handles": weight_handles,
+                    "kv_handles": kv_handles,
+                    "function_handles": {},
+                    "state": state,
+                    "pages": [],
+                    "messages": [],
+                    # Token ids whose KV entries are in the cache, kept in
+                    # step with every prefill/decode so an interrupted
+                    # stream never leaves it describing a cache that is not
+                    # there.
+                    "cached_ids": [],
+                    "draft_session_id": (
+                        self._drafter.new_session() if self._drafter is not None else None
+                    ),
+                }
+                steps: list[tuple[str, str]] = [
+                    ("prefill", "_prefill_run"),
+                    ("decode", "_decode_run"),
+                ]
+                if self._verify_run is not None:
+                    steps.append(("verify", "_verify_run"))
+                for step_name, runner_attr in steps:
+                    session["function_handles"][step_name] = self.worker.register_step_function(
+                        session_id,
+                        step_name,
+                        self._make_step_callable(runner_attr, session),
+                        protect=True,
+                    )
+                self.sessions[session_id] = session
+            except Exception:
+                self.worker.close_session_local(session_id)
+                raise
         return session_id
 
     def chat(self, session_id, text, max_new_tokens=96, raw_prompt=False,
@@ -1783,12 +1949,13 @@ class Engine:
             **({"telemetry": stats["telemetry"]} if "telemetry" in stats else {}),
         }
 
-    def generate(self, session_id, input_ids, max_new_tokens, params,
-                 extra_eos_ids=(), logits_sink=None,
-                 telemetry=vxpu_pb2.TELEMETRY_NONE,
-                 ignore_eos=False,
-                 record_run=False,
-                 profile_decode_steps: int = 0):
+    def generate(self, session_id: str, input_ids: Sequence[int], max_new_tokens: int,
+                 params: "SamplingParams",
+                 extra_eos_ids: Sequence[int] = (), logits_sink: Callable[..., Any] | None = None,
+                 telemetry: vxpu_pb2.Telemetry = vxpu_pb2.TELEMETRY_NONE,
+                 ignore_eos: bool = False,
+                 record_run: bool = False,
+                 profile_decode_steps: int = 0) -> Iterator[dict[str, Any]]:
         """transformers' generate() loop, streamed.
 
         Yields dicts {"token_ids": [...], "done": bool, ...}; the last
@@ -2087,23 +2254,20 @@ class Engine:
             # which produces the same cache state and logits.
             logits = None
             for i in range(new_ids.shape[1]):
-                step_input = new_ids[:, i : i + 1]
-                step_pos = torch.tensor([start + i], device=self.device)
-                self._replicate_step_inputs(step_input, step_pos)
-                logits = self._decode_run(
-                    input_ids=step_input,
-                    cache_position=step_pos)
-                if self._is_xla:
-                    xla_runtime.sync()
+                logits = self._run_session_step(
+                    session,
+                    "decode",
+                    new_ids[:, i : i + 1],
+                    torch.tensor([start + i], device=self.device),
+                )
             assert logits is not None
         else:
-            prefill_pos = torch.arange(start, total_len, device=self.device)
-            self._replicate_step_inputs(new_ids, prefill_pos)
-            logits = self._prefill_run(
-                input_ids=new_ids,
-                cache_position=prefill_pos)
-            if self._is_xla:
-                xla_runtime.sync()
+            logits = self._run_session_step(
+                session,
+                "prefill",
+                new_ids,
+                torch.arange(start, total_len, device=self.device),
+            )
         if (
             spec_cfg is not None
             and self._drafter is not None
@@ -2169,6 +2333,13 @@ class Engine:
         profile_start_step = max(0, total_planned_decode_steps - profile_steps_target)
         eos_set = None if ignore_eos else frozenset(eos_ids)
         loop_started = time.perf_counter()
+        def _verify_step(
+            *,
+            input_ids: torch.Tensor,
+            cache_position: torch.Tensor,
+        ) -> torch.Tensor:
+            return self._run_session_step(session, "verify", input_ids, cache_position)
+
         try:
             while len(token_ids) < max_tokens_to_generate:
                 token_ids.append(next_id)
@@ -2202,7 +2373,7 @@ class Engine:
                     accepted_drafts, verified_next = speculation.step_fixed(
                         spec_cfg,
                         self._draft,
-                        self._verify_run,
+                        _verify_step,
                         next_id,
                         pos,
                         cached,
@@ -2239,15 +2410,13 @@ class Engine:
                         self._kv_pool.ensure_capacity(session["pages"], pos + spec_cfg.spec.verify_step_tokens)
                     assert self._verify_run is not None
                     verify_logits = spec_cfg.adapter.verify_logits(
-                        self._verify_run,
+                        _verify_step,
                         next_id,
                         (),
                         pos,
                         spec_cfg.spec.verify_step_tokens,
                         self.device,
                     )
-                    if self._is_xla:
-                        xla_runtime.sync()
                     cached.append(next_id)
                     if logits_sink is not None:
                         logits_sink(len(token_ids), verify_logits[0, 0])
@@ -2278,9 +2447,8 @@ class Engine:
                             runner.set_trace_segments(True)
                         try:
                             logits, step_trace = decode_profile.profile_decode_step(
-                                lambda: self._decode_run(
-                                    input_ids=step_input,
-                                    cache_position=step_pos,
+                                lambda: self._run_session_step(
+                                    session, "decode", step_input, step_pos
                                 ),
                                 self.device,
                                 len(profile_traces),
@@ -2293,21 +2461,22 @@ class Engine:
                         if cuda_idx is not None:
                             torch.cuda.synchronize(self.device)
                         unprof_started = time.perf_counter()
-                        logits = self._decode_run(
-                            input_ids=torch.tensor([[next_id]], device=self.device),
-                            cache_position=torch.tensor([pos], device=self.device))
+                        logits = self._run_session_step(
+                            session,
+                            "decode",
+                            torch.tensor([[next_id]], device=self.device),
+                            torch.tensor([pos], device=self.device),
+                        )
                         if cuda_idx is not None:
                             torch.cuda.synchronize(self.device)
                         unprofiled_profile_ms.append((time.perf_counter() - unprof_started) * 1e3)
                     else:
-                        step_input = torch.tensor([[next_id]], device=self.device)
-                        step_pos = torch.tensor([pos], device=self.device)
-                        self._replicate_step_inputs(step_input, step_pos)
-                        logits = self._decode_run(
-                            input_ids=step_input,
-                            cache_position=step_pos)
-                        if self._is_xla:
-                            xla_runtime.sync()
+                        logits = self._run_session_step(
+                            session,
+                            "decode",
+                            torch.tensor([[next_id]], device=self.device),
+                            torch.tensor([pos], device=self.device),
+                        )
                     cached.append(next_id)
                     if logits_sink is not None:
                         logits_sink(len(token_ids), logits[0, -1])

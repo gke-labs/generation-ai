@@ -290,6 +290,7 @@ class TensorMemoryManager:
         self._evictions_by_drop = 0
         self._faults_from_host = self._faults_from_disk = self._faults_from_blob = 0
         self._rematerializations = 0
+        self._lineage_entries = 0
         self._use_seq = 0
         # Maps each live swappable device storage to (refcount, tracked_nbytes).
         # Each resident _SharedWeight holds one ref regardless of how many session
@@ -385,6 +386,54 @@ class TensorMemoryManager:
                 TierOccupancy(tier=t, handle_count=counts[t], bytes=tier_bytes[t]) for t in Tier
             )
 
+    def has_lineage(self) -> bool:
+        """Returns whether any tracked handle currently carries rematerialization lineage."""
+        return self._lineage_entries > 0
+
+    def rebind_tensor(
+        self,
+        session_id: str,
+        handle: int,
+        tensor: torch.Tensor,
+        *,
+        allow_read_only: bool = False,
+    ) -> None:
+        """Repoints a handle to a live device tensor without copying bytes."""
+        key: HandleKey = (session_id, int(handle))
+        evicted_cuda = False
+        try:
+            with self._lock:
+                self._spilled_sessions.discard(session_id)
+                entry = self._require_entry_locked(key)
+                if entry.shared is not None or (entry.read_only and not allow_read_only):
+                    raise ValueError(f"cannot rebind read-only or shared tensor handle {handle}")
+                evicted_cuda, materialized = self._protect_dependents_locked({key}, {key})
+                self._clear_lineage_locked(entry)
+                entry.version += 1
+                if entry.tier == Tier.DEVICE:
+                    self._release_device_bytes_locked(entry.storage_key, entry.nbytes)
+                elif entry.tier == Tier.HOST:
+                    self._host_bytes -= entry.nbytes
+                elif entry.tier == Tier.DISK:
+                    self._disk_bytes -= entry.nbytes
+                    _unlink_quietly(entry.spill_path)
+                    entry.spill_path = None
+                nbytes = tensor.numel() * tensor.element_size()
+                skey = storage_key(tensor)
+                entry.device = tensor.device
+                entry.shape = tuple(tensor.shape)
+                entry.dtype = tensor.dtype
+                entry.nbytes = nbytes
+                entry.tier = Tier.DEVICE
+                entry.tensor = tensor
+                entry.storage_key = skey
+                self._touch_entry_locked(entry)
+                self._acquire_device_bytes_locked(skey, nbytes)
+                if materialized:
+                    evicted_cuda = self._evict_device_for_locked(0) or evicted_cuda
+        finally:
+            _flush_cuda_cache(evicted_cuda)
+
     def prepare_device_allocation(self, nbytes: int) -> None:
         """Evicts cold handles so a new device allocation of nbytes fits within budget."""
         if nbytes <= 0 or self._config.device_budget_bytes is None:
@@ -402,6 +451,7 @@ class TensorMemoryManager:
         enforce_budget: bool = True,
         read_only: bool = False,
         lineage: Lineage | None = None,
+        pin: bool = False,
     ) -> None:
         """Registers a new device tensor handle with optional producer lineage."""
         evicted_cuda = False
@@ -419,6 +469,7 @@ class TensorMemoryManager:
                 tier=Tier.DEVICE,
                 tensor=tensor,
                 storage_key=skey,
+                pin_count=1 if pin else 0,
                 read_only=read_only,
             )
             self._entries[key] = entry
@@ -752,6 +803,7 @@ class TensorMemoryManager:
                 return
             inputs.append(inp)
         entry.lineage = lineage
+        self._lineage_entries += 1
         for inp in inputs:
             inp.dependents.add(entry.key)
 
@@ -764,6 +816,7 @@ class TensorMemoryManager:
             if (inp := self._entries.get((session_id, inp_handle))) is not None:
                 inp.dependents.discard(entry.key)
         entry.lineage = None
+        self._lineage_entries -= 1
 
     def _protect_dependents_locked(
         self,

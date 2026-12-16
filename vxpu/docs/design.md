@@ -1064,6 +1064,28 @@ restores residency for every session sharing it. Freeing handles or closing a
 session drops that session's reference and reclaims the shared device tensor
 when the last referencing handle closes.
 
+**Converged serving execution (#1146).** `ExecutorServicer` creates one shared
+`TensorWorkerServicer` with lazy device resolution, passes it to `Engine`, and
+registers both `Executor` and `TensorWorker` on the same gRPC server. `Engine`
+opens a managed `TensorWorker` model session to hold pinned, protected read-only
+weight handles and compiled `.pt2` segment packages loaded through
+`segments.apply_plan`. Each serving session uses a managed `TensorWorker`
+session with the same session ID, exposing pinned read-only weight handles,
+pinned read-only per-session KV-cache handles, and callable `prefill`, `decode`,
+and `verify` step functions. Shared physical paged KV pools are omitted from
+per-session handles so one session cannot read another session's pages. When
+split decode keeps fixed-address resident KV buffers for CUDA graph replay,
+`Engine` rebinds active and swapped-out KV handles without copying extra bytes
+and invalidates lineage dependents before in-place writes. `TensorWorker`
+serializes managed-session RPCs under `Engine._lock` before acquiring
+`session.lock`, keeping one lock order while step functions run outside
+`session.lock`, and protects managed sessions and engine-owned handles from idle
+reaping, spilling, and external release. `ExecutorServicer` also counts
+`TensorWorker` RPC activity toward its model keep-alive timer. Workflows can run
+eager `RunOp`, `GetTensor`, and `CallFunction` calls directly on live serving
+session handles without reloading weights. Legacy multi-node and mailbox
+exchange transports remain separate until ported.
+
 **PyTorch/XLA backend for Cloud TPUs (#1142).** `worker_server.py` imports
 `torch_xla` lazily when a session requests an XLA or TPU device or when the
 worker selects a default device on a host without CUDA. CPU and CUDA hosts load

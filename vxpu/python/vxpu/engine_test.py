@@ -499,5 +499,185 @@ class WeightlessDecodeLoadTest(unittest.TestCase):
             self.assertTrue(torch.equal(state["const_mask"], torch.tensor([1.0, 2.0, 3.0, 4.0])))
 
 
+class EngineTensorWorkerConvergenceTest(unittest.TestCase):
+    """Verifies compiled serving loops execute through shared TensorWorker handles and functions."""
+
+    def test_serving_loops_share_worker_handles_and_compiled_segments(self) -> None:
+        import grpc
+        from vxpu import aoti, export as export_mod, plan_pb2, segments, worker_pb2, worker_pb2_grpc, worker_server
+        from vxpu.fixtures import tiny_qwen3_moe
+
+        with tempfile.TemporaryDirectory(prefix="vxpu-engine-worker-") as td:
+            model_dir = tiny_qwen3_moe.write_draft(os.path.join(td, "model"))
+            art_dir = os.path.join(td, "artifact")
+            export_fn: Any = export_mod.export_artifact
+            _ = export_fn(model_dir, art_dir, max_cache_len=32)
+
+            prompt = [1, 2, 3, 4]
+            params = engine.SamplingParams(do_sample=False)
+
+            ref_eng = engine.Engine(art_dir, device="cpu")
+            try:
+                ref_sid = ref_eng.new_session()
+                ref_tokens = [
+                    tok for ev in ref_eng.generate(ref_sid, prompt, 3, params) for tok in ev["token_ids"]
+                ]
+
+                # Compile the decode segment into a .pt2 package and build a PlanFile for it.
+                aoti_cache = os.path.join(td, "aoti_cache")
+                os.makedirs(aoti_cache, exist_ok=True)
+                decode_gm: torch.fx.GraphModule = ref_eng._decode  # pyright: ignore[reportPrivateUsage]
+                attr_targets = {
+                    n.name: str(n.target) for n in decode_gm.graph.nodes if n.op == "get_attr"
+                }
+                split_gm, _ = segments.split_at_host_ops(decode_gm)
+                seg_name, sub_mod = segments.segments_of(split_gm)[0]
+                assert isinstance(sub_mod, torch.fx.GraphModule)
+                sub_gm = sub_mod
+                pkg_key = "tiny_decode_seg"
+                ex_args = aoti.example_args(split_gm, seg_name, sub_gm, "cpu")
+                aoti.compile_package(
+                    torch.export.export(sub_gm, ex_args, strict=False),
+                    os.path.join(aoti_cache, f"{pkg_key}.pt2"),
+                )
+                reads = [
+                    plan_pb2.Value(name=attr_targets[ph.name], kind=plan_pb2.VALUE_KIND_RESIDENT, resident=attr_targets[ph.name])
+                    if ph.name in attr_targets
+                    else plan_pb2.Value(name=ph.name, kind=plan_pb2.VALUE_KIND_STEP_INPUT)
+                    for ph in sub_gm.graph.nodes
+                    if ph.op == "placeholder"
+                ]
+                out_node = next(n for n in reversed(list(sub_gm.graph.nodes)) if n.op == "output")
+                raw_outs: Any = out_node.args[0]
+                out_nodes: list[torch.fx.Node] = []
+                if isinstance(raw_outs, torch.fx.Node):
+                    out_nodes.append(raw_outs)
+                else:
+                    seq_outs: Sequence[object] = raw_outs
+                    out_nodes.extend(n for n in seq_outs if isinstance(n, torch.fx.Node))
+                writes = [plan_pb2.Value(name=n.name, kind=plan_pb2.VALUE_KIND_STEP_OUTPUT) for n in out_nodes]
+                pkg_plan = plan_pb2.PlanFile(
+                    plan_hash="tiny-pkg-plan",
+                    programs=[
+                        plan_pb2.Program(
+                            name="decode",
+                            graph="decode",
+                            segments=[
+                                plan_pb2.Segment(
+                                    name=seg_name,
+                                    run=plan_pb2.SEGMENT_RUN_PACKAGE,
+                                    package_key=pkg_key,
+                                    reads=reads,
+                                    writes=writes,
+                                )
+                            ],
+                        )
+                    ],
+                )
+            finally:
+                ref_eng.close()
+
+            # Use a short keep_alive_s to verify managed engine sessions are never idle-reaped.
+            server, servicer = worker_server.create_server(
+                max_workers=2, device="cpu", keep_alive_s=1, package_dir=aoti_cache
+            )
+            port = server.add_insecure_port("127.0.0.1:0")
+            server.start()
+            channel = grpc.insecure_channel(f"127.0.0.1:{port}")
+            stub = worker_pb2_grpc.TensorWorkerStub(channel)
+            eng: engine.Engine | None = None
+            try:
+                with mock.patch.dict(os.environ, {"VXPU_AOTI_CACHE_DIR": aoti_cache}):
+                    eng = engine.Engine(art_dir, device="cpu", plan=pkg_plan, worker=servicer)
+
+                s1 = eng.new_session()
+                s2 = eng.new_session()
+                h1 = eng.session_handles(s1)
+                h2 = eng.session_handles(s2)
+
+                # Serving parity on split-decode compiled package through TensorWorker.
+                got_tokens = [tok for ev in eng.generate(s1, prompt, 3, params) for tok in ev["token_ids"]]
+                self.assertEqual(got_tokens, ref_tokens)
+
+                # Switch to s2 and back to s1 to exercise split-decode resident KV rebind with zero deadlock.
+                got_s2 = [tok for ev in eng.generate(s2, [2, 3, 4, 5], 2, params) for tok in ev["token_ids"]]
+                self.assertEqual(len(got_s2), 2)
+
+                # Invoke decode on s1 over gRPC CallFunction after s2 held _resident (triggers rebind).
+                put_ids = stub.PutTensor(
+                    worker_pb2.PutTensorRequest(
+                        session_id=s1, shape=[1, 1], dtype="int64",
+                        data=worker_server.tensor_to_bytes(torch.tensor([[got_tokens[-1]]], dtype=torch.long)),
+                    )
+                ).tensor.handle
+                put_pos = stub.PutTensor(
+                    worker_pb2.PutTensorRequest(
+                        session_id=s1, shape=[1], dtype="int64",
+                        data=worker_server.tensor_to_bytes(torch.tensor([len(prompt) + 3], dtype=torch.long)),
+                    )
+                ).tensor.handle
+                step_resp = stub.CallFunction(
+                    worker_pb2.CallFunctionRequest(
+                        session_id=s1, handle=h1["functions"]["decode"], input_handles=[put_ids, put_pos]
+                    )
+                )
+                self.assertEqual(len(step_resp.outputs), 1)
+
+                # Shared physical paged KV pools must not be exposed on per-session handles.
+                self.assertEqual(h1["kv_cache"], {})
+                w_name, w_handle = next(iter(h1["weights"].items()))
+                sum_resp = stub.RunOp(
+                    worker_pb2.RunOpRequest(
+                        session_id=s1, op="aten.sum.default",
+                        args=[worker_pb2.OpArg(tensor_handle=w_handle)],
+                    )
+                )
+                got_sum = stub.GetTensor(
+                    worker_pb2.GetTensorRequest(session_id=s1, handle=sum_resp.result.tensor.handle)
+                )
+                shared_weights: dict[str, torch.Tensor] = eng.shared
+                torch.testing.assert_close(
+                    worker_server.bytes_to_tensor(got_sum.data, list(got_sum.tensor.shape), got_sum.tensor.dtype, torch.device("cpu")),
+                    shared_weights[w_name].sum(),
+                )
+                with self.assertRaises(grpc.RpcError) as ro_ctx:
+                    stub.RunOp(
+                        worker_pb2.RunOpRequest(
+                            session_id=s1, op="aten.add_.Scalar",
+                            args=[worker_pb2.OpArg(tensor_handle=w_handle), worker_pb2.OpArg(float_val=1.0)],
+                        )
+                    )
+                self.assertEqual(ro_ctx.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+
+                # Pre-flight check_program rejects keys outside PACKAGE_KEY_RE and non-CPU/CUDA devices.
+                with self.assertRaises(ValueError):
+                    segments.check_program(
+                        plan_pb2.Program(
+                            segments=[plan_pb2.Segment(name="submod_0", run=plan_pb2.SEGMENT_RUN_PACKAGE, package_key=".bad")]
+                        ),
+                        "cpu",
+                        aoti_cache,
+                    )
+                with self.assertRaises(ValueError):
+                    segments.check_program(pkg_plan.programs[0], "tpu", aoti_cache)
+
+                # Engine-owned model and serving sessions survive past keep_alive_s=1 without reaping.
+                time.sleep(1.3)
+                after_idle = [tok for ev in eng.generate(s2, [2, 3, 4, 5], 1, params) for tok in ev["token_ids"]]
+                self.assertEqual(len(after_idle), 1)
+                self.assertIn(next(iter(h2["weights"].values())), servicer.memory.session_handles(s2))
+
+                eng.close_session(s1)
+                with self.assertRaises(grpc.RpcError) as closed_ctx:
+                    stub.GetTensor(worker_pb2.GetTensorRequest(session_id=s1, handle=w_handle))
+                self.assertEqual(closed_ctx.exception.code(), grpc.StatusCode.NOT_FOUND)
+            finally:
+                if eng is not None:
+                    eng.close()
+                channel.close()
+                server.stop(grace=1)
+                servicer.close()
+
+
 if __name__ == "__main__":
     unittest.main()
