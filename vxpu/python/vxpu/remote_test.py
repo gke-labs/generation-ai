@@ -150,6 +150,7 @@ if TYPE_CHECKING or _has_torch:
                 "CallFunction": 0,
                 "FreeFunctions": 0,
                 "Sync": 0,
+                "ShardTensor": 0,
                 "CloseSession": 0,
             }
             self.piggybacked_frees: int = 0
@@ -230,6 +231,8 @@ if TYPE_CHECKING or _has_torch:
         def __init__(self) -> None:
             super().__init__(device="cpu")
             self.requested_devices: list[str] = []
+            self.requested_meshes: list[tuple[tuple[int, ...], tuple[str, ...]]] = []
+            self.sharded_handles: list[tuple[int, tuple[str, ...]]] = []
 
         def CreateSession(
             self, request: worker_pb2.CreateSessionRequest, context: grpc.ServicerContext
@@ -238,7 +241,35 @@ if TYPE_CHECKING or _has_torch:
             if request.device not in ("", "tpu", "tpu:0", "xla", "xla:0"):
                 context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"unexpected device {request.device!r}")
             resp = super().CreateSession(worker_pb2.CreateSessionRequest(device="cpu"), context)
-            return worker_pb2.CreateSessionResponse(session_id=resp.session_id, device="xla:0")
+            mesh = request.mesh if request.HasField("mesh") else None
+            if mesh is not None:
+                self.requested_meshes.append((tuple(mesh.shape), tuple(mesh.axes)))
+            return worker_pb2.CreateSessionResponse(session_id=resp.session_id, device="xla:0", mesh=mesh)
+
+        def PutTensor(
+            self, request: worker_pb2.PutTensorRequest, context: grpc.ServicerContext
+        ) -> worker_pb2.PutTensorResponse:
+            spec = tuple(request.partition_spec)
+            plain_req = worker_pb2.PutTensorRequest(
+                session_id=request.session_id,
+                shape=list(request.shape),
+                dtype=request.dtype,
+                data=request.data,
+            )
+            resp = super().PutTensor(plain_req, context)
+            if spec:
+                self.sharded_handles.append((int(resp.tensor.handle), spec))
+            return resp
+
+        def ShardTensor(
+            self, request: worker_pb2.ShardTensorRequest, context: grpc.ServicerContext
+        ) -> worker_pb2.ShardTensorResponse:
+            del context
+            self.counts["ShardTensor"] += 1
+            self.sharded_handles.append((int(request.handle), tuple(request.partition_spec)))
+            return worker_pb2.ShardTensorResponse(
+                tensor=worker_pb2.TensorMeta(handle=request.handle)
+            )
 
 
 @unittest.skipUnless(_has_torch, "requires torch and grpc")
@@ -1545,6 +1576,41 @@ class TestRemoteFrontendXLA(unittest.TestCase):
                     torch.testing.assert_close(gp.detach().cpu(), wp.detach(), atol=1e-5, rtol=1e-5)
 
         self.assertEqual(self.servicer.counts["CloseSession"], 1)
+
+    def test_remote_tpu_spmd_session_and_sharding(self) -> None:
+        with self.assertRaises(ValueError):
+            remote.enable(router=self.addr, device="tpu", mesh_shape=(1,), mesh_axes=("model",))
+
+        with remote.enable(
+            router=self.addr,
+            device="tpu",
+            mesh_shape=(4,),
+            mesh_axes=("model",),
+        ) as sess:
+            self.assertEqual((sess.mesh_shape, sess.mesh_axes), ((4,), ("model",)))
+            self.assertEqual(self.servicer.requested_meshes, [((4,), ("model",))])
+
+            w = sess.put_tensor(torch.ones((4, 8)), partition_spec=("model", None))
+            x = torch.ones((2, 4), device="xla")
+            sharded_x = remote.shard(x, (None, "model"))
+            self.assertEqual(
+                self.servicer.sharded_handles,
+                [(w.handle, ("model", "")), (sharded_x.handle, ("", "model"))],
+            )
+            self.assertEqual(self.servicer.counts["ShardTensor"], 1)
+
+            # Calling remote.shard() inside remote.capture() aborts capture and stays eager.
+            def _sharded_step(inp: torch.Tensor) -> torch.Tensor:
+                out = inp + 1.0
+                remote.shard(out, (None, "model"))
+                return out
+
+            captured = remote.capture(_sharded_step, name="sharded_step")
+            for _ in range(2):
+                res = captured(x)
+                self.assertTrue(torch.equal(res.cpu(), torch.full((2, 4), 2.0)))
+            self.assertEqual(self.servicer.counts["DefineFunction"], 0)
+            self.assertEqual(self.servicer.counts["ShardTensor"], 3)
 
 
 def _apply_requires_cuda(cls: type[unittest.TestCase]) -> type[unittest.TestCase]:

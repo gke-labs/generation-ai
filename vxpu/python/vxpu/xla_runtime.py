@@ -19,11 +19,12 @@ All ``torch_xla`` imports happen on demand inside helper calls so CPU and CUDA
 hosts incur zero XLA dependencies at module import or runtime.
 """
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 import dataclasses
 import fnmatch
 import importlib
 import importlib.util
+import math
 import sys
 from typing import Any, Protocol, cast
 import weakref
@@ -72,6 +73,8 @@ class _TorchXLASPMD(Protocol):
         partition_spec: tuple[str | None, ...],
     ) -> Any: ...
 
+    def clear_sharding(self, tensor: torch.Tensor) -> None: ...
+
 
 def is_xla_device_name(device: str) -> bool:
     """Reports whether device targets an XLA or Cloud TPU backend."""
@@ -110,10 +113,12 @@ def _import_torch_xla() -> _TorchXLA:
     return cast(_TorchXLA, _import_xla_module("torch_xla", "XLA/TPU device"))
 
 
-def _parse_xla_index(device_str: str) -> int | None:
-    if ":" not in device_str:
+def parse_xla_device_index(device_str: str) -> int | None:
+    """Parses and validates the optional numeric index of an xla/tpu device specifier."""
+    spec = device_str.strip()
+    if ":" not in spec:
         return None
-    _, idx_str = device_str.split(":", 1)
+    _, idx_str = spec.split(":", 1)
     try:
         idx = int(idx_str)
     except ValueError as exc:
@@ -121,6 +126,17 @@ def _parse_xla_index(device_str: str) -> int | None:
     if idx < 0:
         raise ValueError(f"invalid device {device_str!r}: device index must be non-negative")
     return idx
+
+
+def validate_spmd_device(device: str, label: str = "SPMD mesh") -> None:
+    """Validates that device targets XLA/TPU device 0 or unspecified without initializing PJRT."""
+    if not is_xla_device_name(device):
+        raise ValueError(f"{label} requires an XLA/TPU device, got {device!r}")
+    idx = parse_xla_device_index(device)
+    if idx is not None and idx != 0:
+        raise ValueError(
+            f"{label} requires XLA/TPU device 0 or unspecified, got {device!r}"
+        )
 
 
 def _resolve_xla_device(index: int | None) -> torch.device:
@@ -138,7 +154,7 @@ def format_xla_device_name(device_str: str) -> str:
     spec = device_str.strip()
     if not spec:
         return "xla:0"
-    idx = _parse_xla_index(spec)
+    idx = parse_xla_device_index(spec)
     return f"xla:{0 if idx is None else idx}"
 
 
@@ -147,7 +163,7 @@ def resolve_device(device_str: str) -> torch.device:
     spec = device_str.strip()
     if not is_xla_device_name(spec):
         return torch.device(spec or "cpu")
-    return _resolve_xla_device(_parse_xla_index(spec))
+    return _resolve_xla_device(parse_xla_device_index(spec))
 
 
 def try_default_xla_device() -> torch.device | None:
@@ -176,6 +192,28 @@ def has_sharding_plan(plan: plan_pb2.PlanFile | None) -> bool:
     return plan.sharding.strategy != plan_pb2.SHARDING_STRATEGY_UNSPECIFIED
 
 
+def validate_mesh_spec(
+    mesh_shape: Sequence[int],
+    mesh_axes: Sequence[str],
+) -> tuple[tuple[int, ...], tuple[str, ...], int]:
+    """Validates a multi-chip SPMD mesh shape and axis names."""
+    shape = tuple(int(d) for d in mesh_shape)
+    axes = tuple(mesh_axes)
+    if not shape or len(shape) != len(axes):
+        raise ValueError(
+            f"invalid mesh spec: shape={list(shape)} and axes={list(axes)} "
+            "must be non-empty with equal length"
+        )
+    if any(d <= 0 for d in shape):
+        raise ValueError(f"invalid mesh shape {list(shape)}: all dimensions must be positive")
+    chip_count = math.prod(shape)
+    if chip_count <= 1:
+        raise ValueError(f"SPMD mesh requires more than 1 chip, got shape {list(shape)}")
+    if any(not ax for ax in axes) or len(set(axes)) != len(axes):
+        raise ValueError(f"invalid mesh axes {list(axes)}: axes must be non-empty and unique")
+    return shape, axes, chip_count
+
+
 def check_sharding_plan(
     plan: plan_pb2.PlanFile | None,
     device: str,
@@ -192,15 +230,9 @@ def check_sharding_plan(
     sp = plan.sharding
     if sp.strategy != plan_pb2.SHARDING_STRATEGY_TENSOR_PARALLEL:
         raise ValueError(f"unsupported sharding strategy {sp.strategy}")
-    if not is_xla_device_name(device):
-        raise ValueError(
-            f"multi-chip sharding plan requires an XLA/TPU device, got {device!r}"
-        )
-    if (
-        sp.chip_count <= 1
-        or len(sp.mesh_shape) == 0
-        or len(sp.mesh_shape) != len(sp.mesh_axes)
-    ):
+    validate_spmd_device(device, "multi-chip sharding plan")
+    _, _, product = validate_mesh_spec(sp.mesh_shape, sp.mesh_axes)
+    if sp.chip_count != product:
         raise ValueError(
             f"invalid sharding mesh: chip_count={sp.chip_count}, "
             f"mesh_shape={list(sp.mesh_shape)}, mesh_axes={list(sp.mesh_axes)}"
@@ -234,10 +266,9 @@ def _empty_sharded() -> dict[int, weakref.ref[torch.Tensor]]:
 
 
 @dataclasses.dataclass
-class SPMDSharding:
-    """Active PyTorch/XLA SPMD mesh and rule applier built from a Go ShardingPlan."""
+class SPMDMesh:
+    """Active PyTorch/XLA SPMD device mesh for marking tensor sharding."""
 
-    plan: plan_pb2.ShardingPlan
     mesh: Any
     mesh_shape: tuple[int, ...]
     mesh_axes: tuple[str, ...]
@@ -249,6 +280,86 @@ class SPMDSharding:
     def _drop_sharded(self, tid: int, ref: weakref.ref[torch.Tensor]) -> None:
         if self._sharded.get(tid) is ref:
             del self._sharded[tid]
+
+    def validate_partition_spec(
+        self,
+        partition_spec: Sequence[str | None],
+        ndim: int,
+    ) -> tuple[str | None, ...]:
+        """Validates partition_spec against tensor rank and mesh axis names."""
+        if len(partition_spec) != ndim:
+            raise ValueError(
+                f"partition_spec length {len(partition_spec)} does not match "
+                f"tensor rank {ndim}"
+            )
+        axis_set = set(self.mesh_axes)
+        used: set[str] = set()
+        resolved: list[str | None] = []
+        for entry in partition_spec:
+            axis = entry or None
+            if axis is not None:
+                if axis not in axis_set:
+                    raise ValueError(
+                        f"unknown mesh axis {axis!r}; expected one of {list(self.mesh_axes)}"
+                    )
+                if axis in used:
+                    raise ValueError(f"duplicate mesh axis {axis!r} in partition_spec")
+                used.add(axis)
+            resolved.append(axis)
+        return tuple(resolved)
+
+    def mark_sharding(
+        self,
+        tensor: torch.Tensor,
+        partition_spec: Sequence[str | None],
+        *,
+        clear_existing: bool = True,
+    ) -> tuple[str | None, ...]:
+        """Applies partition_spec to tensor in place on this mesh."""
+        spec = self.validate_partition_spec(partition_spec, tensor.ndim)
+        if tensor.ndim == 0 or tensor.numel() == 0:
+            return spec
+        tid = id(tensor)
+        existing = self._sharded.get(tid)
+        already_sharded = existing is not None and existing() is tensor
+        if already_sharded:
+            if not clear_existing:
+                return spec
+            self._spmd.clear_sharding(tensor)
+            self._sharded.pop(tid, None)
+        self._spmd.mark_sharding(tensor, self.mesh, spec)
+        self._sharded[tid] = weakref.ref(
+            tensor, lambda ref, key=tid: self._drop_sharded(key, ref)
+        )
+        return spec
+
+    def replicate_tensor(self, tensor: torch.Tensor) -> tuple[None, ...] | None:
+        """Marks tensor as replicated across every chip in the mesh."""
+        if tensor.ndim == 0 or tensor.numel() == 0:
+            return None
+        spec = tuple(None for _ in range(tensor.ndim))
+        self._spmd.mark_sharding(tensor, self.mesh, spec)
+        return spec
+
+
+@dataclasses.dataclass
+class SPMDSharding:
+    """Active PyTorch/XLA SPMD mesh and rule applier built from a Go ShardingPlan."""
+
+    plan: plan_pb2.ShardingPlan
+    spmd_mesh: SPMDMesh
+
+    @property
+    def mesh(self) -> Any:
+        return self.spmd_mesh.mesh
+
+    @property
+    def mesh_shape(self) -> tuple[int, ...]:
+        return self.spmd_mesh.mesh_shape
+
+    @property
+    def mesh_axes(self) -> tuple[str, ...]:
+        return self.spmd_mesh.mesh_axes
 
     def describe(self) -> str:
         """Returns a compact description of the active multi-chip TPU mesh."""
@@ -268,23 +379,58 @@ class SPMDSharding:
         if tensor.ndim == 0 or tensor.numel() == 0:
             return None
         spec = resolve_partition_spec(self.plan, name, tensor.ndim)
-        tid = id(tensor)
-        existing = self._sharded.get(tid)
-        if existing is not None and existing() is tensor:
-            return spec
-        self._spmd.mark_sharding(tensor, self.mesh, spec)
-        self._sharded[tid] = weakref.ref(
-            tensor, lambda ref, key=tid: self._drop_sharded(key, ref)
-        )
-        return spec
+        return self.spmd_mesh.mark_sharding(tensor, spec, clear_existing=False)
 
     def replicate_tensor(self, tensor: torch.Tensor) -> tuple[None, ...] | None:
         """Marks tensor as replicated across every chip in the mesh."""
-        if tensor.ndim == 0 or tensor.numel() == 0:
-            return None
-        spec = tuple(None for _ in range(tensor.ndim))
-        self._spmd.mark_sharding(tensor, self.mesh, spec)
-        return spec
+        return self.spmd_mesh.replicate_tensor(tensor)
+
+
+def _activate_mesh(
+    mesh_shape: tuple[int, ...],
+    mesh_axes: tuple[str, ...],
+    chip_count: int,
+    label: str,
+    on_spmd_enabled: Callable[[], None] | None = None,
+) -> SPMDMesh:
+    xr = cast(
+        _TorchXLARuntime,
+        _import_xla_module("torch_xla.runtime", "XLA/TPU SPMD"),
+    )
+    if not xr.is_spmd():
+        xr.use_spmd()
+    if on_spmd_enabled is not None:
+        on_spmd_enabled()
+    num_devices = xr.global_runtime_device_count()
+    if num_devices != chip_count:
+        raise RuntimeError(
+            f"{label} requires {chip_count} TPU chips, "
+            f"but XLA runtime reports {num_devices} devices"
+        )
+    xs = cast(
+        _TorchXLASPMD,
+        _import_xla_module("torch_xla.distributed.spmd", "XLA/TPU SPMD"),
+    )
+    np_mod: Any = importlib.import_module("numpy")
+    mesh = xs.Mesh(np_mod.arange(chip_count), mesh_shape, mesh_axes)
+    xs.set_global_mesh(mesh)
+    return SPMDMesh(mesh=mesh, mesh_shape=mesh_shape, mesh_axes=mesh_axes, _spmd=xs)
+
+
+def activate_spmd_mesh(
+    mesh_shape: Sequence[int],
+    mesh_axes: Sequence[str],
+    *,
+    on_spmd_enabled: Callable[[], None] | None = None,
+) -> SPMDMesh:
+    """Activates PyTorch/XLA SPMD mode and creates a logical multi-chip mesh.
+
+    Call this before resolving the XLA device so PJRT initializes in SPMD mode.
+    """
+    shape, axes, chip_count = validate_mesh_spec(mesh_shape, mesh_axes)
+    return _activate_mesh(
+        shape, axes, chip_count, "SPMD mesh", on_spmd_enabled=on_spmd_enabled
+    )
 
 
 def activate_spmd(
@@ -299,34 +445,10 @@ def activate_spmd(
     sp = check_sharding_plan(plan, device)
     if sp is None:
         return None
-    xr = cast(
-        _TorchXLARuntime,
-        _import_xla_module("torch_xla.runtime", "XLA/TPU SPMD"),
-    )
-    if not xr.is_spmd():
-        xr.use_spmd()
-    num_devices = xr.global_runtime_device_count()
-    if num_devices != sp.chip_count:
-        raise RuntimeError(
-            f"sharding plan requires {sp.chip_count} TPU chips, "
-            f"but XLA runtime reports {num_devices} devices"
-        )
-    xs = cast(
-        _TorchXLASPMD,
-        _import_xla_module("torch_xla.distributed.spmd", "XLA/TPU SPMD"),
-    )
-    np_mod: Any = importlib.import_module("numpy")
-    mesh_shape = tuple(int(d) for d in sp.mesh_shape)
-    mesh_axes = tuple(sp.mesh_axes)
-    mesh = xs.Mesh(np_mod.arange(sp.chip_count), mesh_shape, mesh_axes)
-    xs.set_global_mesh(mesh)
-    return SPMDSharding(
-        plan=sp,
-        mesh=mesh,
-        mesh_shape=mesh_shape,
-        mesh_axes=mesh_axes,
-        _spmd=xs,
-    )
+    shape = tuple(int(d) for d in sp.mesh_shape)
+    axes = tuple(sp.mesh_axes)
+    spmd_mesh = _activate_mesh(shape, axes, sp.chip_count, "sharding plan")
+    return SPMDSharding(plan=sp, spmd_mesh=spmd_mesh)
 
 
 def replicate_if_spmd(tensors: Iterable[torch.Tensor]) -> int:

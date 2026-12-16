@@ -1010,8 +1010,9 @@ class Engine:
                 package_dir=self.plan["aoti_cache_dir"],
             )
         )
+        spmd_mesh = self._sharding.spmd_mesh if self._sharding is not None else None
         self._worker_model_session_id, _ = self.worker.open_session(
-            self.device, managed=True, engine_lock=self._lock
+            self.device, managed=True, engine_lock=self._lock, spmd=spmd_mesh
         )
         self.shared: dict[str, torch.Tensor]
         self.weight_handles: dict[str, int] = {}
@@ -2053,8 +2054,9 @@ class Engine:
     def new_session(self) -> str:
         with self._lock:
             state = self._new_state()
+            spmd_mesh = self._sharding.spmd_mesh if self._sharding is not None else None
             session_id, _ = self.worker.open_session(
-                self.device, managed=True, engine_lock=self._lock
+                self.device, managed=True, engine_lock=self._lock, spmd=spmd_mesh
             )
             try:
                 weight_handles: dict[str, int] = {}

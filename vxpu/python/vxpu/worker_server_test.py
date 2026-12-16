@@ -2477,6 +2477,431 @@ class TestWorkerServicerXLA(unittest.TestCase):
                 server.stop(grace=1)
                 servicer.close()
 
+    def test_xla_spmd_session_and_handle_sharding(self) -> None:
+        from . import xla_serving_test
+
+        events: list[str] = []
+        fake_modules, _, _, fake_spmd = xla_serving_test.make_fake_spmd_modules(
+            chip_count=4, events=events, device_type="xla"
+        )
+        orig_bytes_to_tensor = worker_server.bytes_to_tensor
+
+        def _cpu_backed(
+            data: bytes, shape: Sequence[int], dtype_name: str, device: torch.device
+        ) -> torch.Tensor:
+            return orig_bytes_to_tensor(
+                data, shape, dtype_name, torch.device("cpu") if device.type == "xla" else device
+            )
+
+        with (
+            tempfile.TemporaryDirectory() as pkg_dir,
+            mock.patch.dict(sys.modules, fake_modules),
+            mock.patch.object(worker_server, "bytes_to_tensor", side_effect=_cpu_backed),
+        ):
+            server, servicer = worker_server.create_server(
+                max_workers=2, device="tpu", keep_alive_s=0, package_dir=pkg_dir
+            )
+            # Starting a TPU worker must defer torch_xla.device() and still report normalized xla:N.
+            self.assertEqual(events, [])
+            self.assertEqual(servicer.default_device_label, "xla:0")
+            with mock.patch.object(torch.cuda, "is_available", return_value=False):
+                for raw_spec, want_label in (
+                    ("", "xla:0"),
+                    ("   ", "xla:0"),
+                    ("tpu", "xla:0"),
+                    ("XLA", "xla:0"),
+                    (" tpu:2 ", "xla:2"),
+                    ("XLA:3", "xla:3"),
+                ):
+                    probe = worker_server.TensorWorkerServicer(default_device=raw_spec, keep_alive_s=0)
+                    try:
+                        self.assertEqual(probe.default_device_label, want_label)
+                    finally:
+                        probe.close()
+            self.assertEqual(events, [])
+            port = server.add_insecure_port("127.0.0.1:0")
+            server.start()
+            channel = grpc.insecure_channel(f"127.0.0.1:{port}")
+            try:
+                stub = worker_pb2_grpc.TensorWorkerStub(channel)
+                mesh = worker_pb2.MeshSpec(shape=[2, 2], axes=["data", "model"])
+
+                # Status polls before the first session must not initialize PJRT and must match xla:0.
+                pre_status = stub.GetWorkerStatus(worker_pb2.GetWorkerStatusRequest())
+                self.assertEqual(pre_status.device, "xla:0")
+                self.assertEqual(events, [])
+
+                # Invalid or non-zero devices fail before mutating process-global SPMD state.
+                for bad_dev in ("cpu", "tpu:abc", "tpu:-1", "tpu:1"):
+                    with self.assertRaises(grpc.RpcError) as err:
+                        stub.CreateSession(worker_pb2.CreateSessionRequest(device=bad_dev, mesh=mesh))
+                    self.assertEqual(err.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
+                self.assertEqual(events, [])
+                self.assertEqual(fake_spmd.meshes, [])
+
+                # Empty device uses deferred TPU default and activates SPMD before torch_xla.device().
+                sess = stub.CreateSession(worker_pb2.CreateSessionRequest(mesh=mesh))
+                self.assertEqual(sess.device, "xla:0")
+                self.assertEqual((list(sess.mesh.shape), list(sess.mesh.axes)), ([2, 2], ["data", "model"]))
+                self.assertEqual(events, ["use_spmd", "device"])
+                self.assertEqual(len(fake_spmd.meshes), 1)
+                self.assertEqual(
+                    stub.GetWorkerStatus(worker_pb2.GetWorkerStatusRequest()).device, "xla:0"
+                )
+
+                # Overlapping session with identical mesh reuses it; conflicting mesh is rejected.
+                sess2 = stub.CreateSession(worker_pb2.CreateSessionRequest(device="tpu:0", mesh=mesh))
+                self.assertEqual(len(fake_spmd.meshes), 1)
+                mesh_1d = worker_pb2.MeshSpec(shape=[4], axes=["model"])
+                with self.assertRaises(grpc.RpcError) as conflict:
+                    stub.CreateSession(worker_pb2.CreateSessionRequest(device="tpu", mesh=mesh_1d))
+                self.assertEqual(conflict.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+
+                # PutTensor shards on upload; ShardTensor clears prior sharding before re-sharding.
+                w_bytes = struct.pack("<16f", *range(16))
+                put = stub.PutTensor(
+                    worker_pb2.PutTensorRequest(
+                        session_id=sess.session_id,
+                        shape=[4, 4],
+                        dtype="float32",
+                        data=w_bytes,
+                        partition_spec=["model", ""],
+                    )
+                )
+                self.assertEqual(fake_spmd.marks[-1][2], ("model", None))
+                self.assertEqual(fake_spmd.clears, [])
+
+                sh = stub.ShardTensor(
+                    worker_pb2.ShardTensorRequest(
+                        session_id=sess.session_id,
+                        handle=put.tensor.handle,
+                        partition_spec=["data", "model"],
+                    )
+                )
+                self.assertEqual(sh.tensor.handle, put.tensor.handle)
+                self.assertEqual(len(fake_spmd.clears), 1)
+                self.assertEqual(fake_spmd.marks[-1][2], ("data", "model"))
+
+                # Shared read-only weights detach zero-copy when sole-referenced and reject
+                # sharding with FAILED_PRECONDITION when referenced by multiple handles.
+                with tempfile.TemporaryDirectory() as blob_dir:
+                    blob_path = os.path.join(blob_dir, "w.bin")
+                    with open(blob_path, "wb") as f:
+                        f.write(w_bytes)
+                    src = worker_memory.WeightSource(
+                        blob_sha256="a" * 64,
+                        blob_path=blob_path,
+                        tensor_name="w",
+                        data_offset=0,
+                        nbytes=len(w_bytes),
+                        shape=(4, 4),
+                        dtype=torch.float32,
+                    )
+                    servicer.memory.store_shared_weight(sess.session_id, 901, src, torch.device("cpu"))
+                    orig_tid = id(servicer.memory.get_resident(sess.session_id, 901))
+                    self.assertEqual(servicer.memory.stats().shared_device_weights, 1)
+
+                    # Invalid partition_spec fails before detaching the shared weight.
+                    with self.assertRaises(grpc.RpcError) as bad_spec:
+                        stub.ShardTensor(
+                            worker_pb2.ShardTensorRequest(
+                                session_id=sess.session_id,
+                                handle=901,
+                                partition_spec=["unknown", ""],
+                            )
+                        )
+                    self.assertEqual(bad_spec.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
+                    self.assertEqual(servicer.memory.stats().shared_device_weights, 1)
+
+                    # Sole reference detaches zero-copy and removes the weight from the shared table.
+                    ro_sh = stub.ShardTensor(
+                        worker_pb2.ShardTensorRequest(
+                            session_id=sess.session_id,
+                            handle=901,
+                            partition_spec=["model", ""],
+                        )
+                    )
+                    self.assertTrue(ro_sh.tensor.read_only)
+                    self.assertEqual(fake_spmd.marks[-1][0], orig_tid)
+                    self.assertEqual(fake_spmd.marks[-1][2], ("model", None))
+                    self.assertEqual(servicer.memory.stats().shared_device_weights, 0)
+
+                    # A later load allocates a fresh unsharded shared weight instead of reusing the
+                    # detached sharded tensor, and sharding a multi-reference handle is rejected.
+                    servicer.memory.store_shared_weight(sess.session_id, 902, src, torch.device("cpu"))
+                    servicer.memory.store_shared_weight(sess2.session_id, 903, src, torch.device("cpu"))
+                    shared_tid = id(servicer.memory.get_resident(sess.session_id, 902))
+                    self.assertNotEqual(shared_tid, orig_tid)
+                    self.assertEqual(servicer.memory.stats().shared_device_weights, 1)
+                    marks_before = len(fake_spmd.marks)
+                    with self.assertRaises(grpc.RpcError) as shared_err:
+                        stub.ShardTensor(
+                            worker_pb2.ShardTensorRequest(
+                                session_id=sess.session_id,
+                                handle=902,
+                                partition_spec=["model", ""],
+                            )
+                        )
+                    self.assertEqual(shared_err.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+                    self.assertEqual(len(fake_spmd.marks), marks_before)
+                    self.assertEqual(servicer.memory.stats().shared_device_weights, 1)
+
+                    # Passthrough CallFunction + free_handles and XLA view aliases (storage_key=None)
+                    # must also be blocked while the shared weight or alias remains live.
+                    with mock.patch.object(worker_memory, "storage_key", return_value=None):
+                        pass_fn = stub.DefineFunction(
+                            worker_pb2.DefineFunctionRequest(
+                                session_id=sess.session_id,
+                                name="id",
+                                num_inputs=1,
+                                output_slots=[0],
+                            )
+                        ).handle
+                        orig_free_handles = servicer.memory.free_handles
+                        checked_after_free = False
+
+                        def _free_and_check_alias(sid: str, handles: Sequence[int]) -> int:
+                            nonlocal checked_after_free
+                            freed = orig_free_handles(sid, handles)
+                            if sid == sess.session_id and 902 in handles:
+                                with self.assertRaises(worker_memory.SharedHandleError):
+                                    servicer.memory.detach_shared_handle(sess2.session_id, 903)
+                                checked_after_free = True
+                            return freed
+
+                        with mock.patch.object(
+                            servicer.memory, "free_handles", side_effect=_free_and_check_alias
+                        ):
+                            pass_h = stub.CallFunction(
+                                worker_pb2.CallFunctionRequest(
+                                    session_id=sess.session_id,
+                                    handle=pass_fn,
+                                    input_handles=[902],
+                                    free_handles=[902],
+                                )
+                            ).outputs[0].handle
+                        self.assertTrue(checked_after_free)
+                        with self.assertRaises(grpc.RpcError) as alias_err:
+                            stub.ShardTensor(
+                                worker_pb2.ShardTensorRequest(
+                                    session_id=sess.session_id,
+                                    handle=pass_h,
+                                    partition_spec=["model", ""],
+                                )
+                            )
+                        self.assertEqual(alias_err.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+
+                        # Free sess's passthrough so sess2's 903 is the sole shared ref, then create
+                        # an XLA-like view (distinct Tensor object, storage_key=None) on 903.
+                        stub.FreeTensors(
+                            worker_pb2.FreeTensorsRequest(session_id=sess.session_id, handles=[pass_h])
+                        )
+                        view_h = stub.RunOp(
+                            worker_pb2.RunOpRequest(
+                                session_id=sess2.session_id,
+                                op="aten.view.default",
+                                args=[
+                                    worker_pb2.OpArg(tensor_handle=903),
+                                    worker_pb2.OpArg(
+                                        sequence_val=worker_pb2.OpArgList(
+                                            items=[
+                                                worker_pb2.OpArg(int_val=2),
+                                                worker_pb2.OpArg(int_val=8),
+                                            ]
+                                        )
+                                    ),
+                                ],
+                            )
+                        ).result.tensor.handle
+                        for target_h in (903, view_h):
+                            with self.assertRaises(grpc.RpcError) as view_err:
+                                stub.ShardTensor(
+                                    worker_pb2.ShardTensorRequest(
+                                        session_id=sess2.session_id,
+                                        handle=target_h,
+                                        partition_spec=["model", ""],
+                                    )
+                                )
+                            self.assertEqual(view_err.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+
+                        # Freeing the view allows detaching and sharding 903, plus re-sharding it.
+                        stub.FreeTensors(
+                            worker_pb2.FreeTensorsRequest(session_id=sess2.session_id, handles=[view_h])
+                        )
+
+                        # Compiled XLA package aliased outputs must also carry shared-weight
+                        # provenance when storage_key is None.
+                        class _ViewPkg(torch.nn.Module):
+                            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                                return x.view(2, 8)
+
+                        torch.export.save(
+                            torch.export.export(_ViewPkg().eval(), (torch.zeros(4, 4),)),
+                            os.path.join(pkg_dir, "view_pkg.pt2"),
+                        )
+                        orig_move = rehydrate.move_exported_program
+
+                        def _cpu_move(
+                            ep: torch.export.ExportedProgram, dev: torch.device
+                        ) -> torch.export.ExportedProgram:
+                            return orig_move(ep, torch.device("cpu") if dev.type == "xla" else dev)
+
+                        def _noop_compile(mod: torch.nn.Module, **kwargs: object) -> torch.nn.Module:
+                            del kwargs
+                            return mod
+
+                        with (
+                            mock.patch.object(
+                                rehydrate, "move_exported_program", side_effect=_cpu_move
+                            ),
+                            mock.patch.object(torch, "compile", side_effect=_noop_compile),
+                        ):
+                            pkg_fn_h = stub.LoadCompiledFunction(
+                                worker_pb2.LoadCompiledFunctionRequest(
+                                    session_id=sess2.session_id, package_key="view_pkg"
+                                )
+                            ).handle
+                            pkg_h = stub.CallFunction(
+                                worker_pb2.CallFunctionRequest(
+                                    session_id=sess2.session_id,
+                                    handle=pkg_fn_h,
+                                    input_handles=[903],
+                                )
+                            ).outputs[0].handle
+                        for target_h in (903, pkg_h):
+                            with self.assertRaises(grpc.RpcError) as pkg_err:
+                                stub.ShardTensor(
+                                    worker_pb2.ShardTensorRequest(
+                                        session_id=sess2.session_id,
+                                        handle=target_h,
+                                        partition_spec=["model", ""],
+                                    )
+                                )
+                            self.assertEqual(pkg_err.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+                        stub.FreeTensors(
+                            worker_pb2.FreeTensorsRequest(session_id=sess2.session_id, handles=[pkg_h])
+                        )
+
+                        stub.ShardTensor(
+                            worker_pb2.ShardTensorRequest(
+                                session_id=sess2.session_id,
+                                handle=903,
+                                partition_spec=["model", ""],
+                            )
+                        )
+                        stub.ShardTensor(
+                            worker_pb2.ShardTensorRequest(
+                                session_id=sess2.session_id,
+                                handle=903,
+                                partition_spec=["data", "model"],
+                            )
+                        )
+
+                # Protected engine-managed handles cannot be re-sharded via ShardTensor.
+                prot_h = servicer.register_tensor(
+                    sess.session_id, torch.zeros((4, 4)), read_only=True, protect=True
+                )
+                with self.assertRaises(grpc.RpcError) as prot_err:
+                    stub.ShardTensor(
+                        worker_pb2.ShardTensorRequest(
+                            session_id=sess.session_id,
+                            handle=prot_h,
+                            partition_spec=["model", ""],
+                        )
+                    )
+                self.assertEqual(prot_err.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+                self.assertIn("cannot shard engine-managed", prot_err.exception.details() or "")
+
+                # Once active SPMD sessions close, a new session may switch the global mesh.
+                stub.CloseSession(worker_pb2.CloseSessionRequest(session_id=sess.session_id))
+                stub.CloseSession(worker_pb2.CloseSessionRequest(session_id=sess2.session_id))
+                sess3 = stub.CreateSession(worker_pb2.CreateSessionRequest(device="tpu", mesh=mesh_1d))
+                self.assertEqual(list(sess3.mesh.shape), [4])
+                self.assertEqual(len(fake_spmd.meshes), 2)
+            finally:
+                channel.close()
+                server.stop(grace=1)
+                servicer.close()
+
+    def test_xla_one_way_spmd_mode_enforcement(self) -> None:
+        from . import xla_serving_test
+
+        # Case 1: failed chip-count activation still locks the worker into SPMD mode,
+        # rejects non-SPMD XLA sessions, allows CPU sessions, and allows retrying a valid mesh.
+        fake_modules, _, _, _ = xla_serving_test.make_fake_spmd_modules(
+            chip_count=4, device_type="xla"
+        )
+        with mock.patch.dict(sys.modules, fake_modules):
+            server, servicer = worker_server.create_server(max_workers=2, device="tpu", keep_alive_s=0)
+            port = server.add_insecure_port("127.0.0.1:0")
+            server.start()
+            channel = grpc.insecure_channel(f"127.0.0.1:{port}")
+            try:
+                stub = worker_pb2_grpc.TensorWorkerStub(channel)
+                with self.assertRaises(grpc.RpcError) as mismatch:
+                    stub.CreateSession(
+                        worker_pb2.CreateSessionRequest(
+                            device="tpu",
+                            mesh=worker_pb2.MeshSpec(shape=[8], axes=["model"]),
+                        )
+                    )
+                self.assertEqual(mismatch.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+
+                with self.assertRaises(grpc.RpcError) as non_spmd:
+                    stub.CreateSession(worker_pb2.CreateSessionRequest(device="tpu"))
+                self.assertEqual(non_spmd.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+
+                cpu_sess = stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu"))
+                self.assertEqual(cpu_sess.device, "cpu")
+
+                ok_spmd = stub.CreateSession(
+                    worker_pb2.CreateSessionRequest(
+                        device="tpu",
+                        mesh=worker_pb2.MeshSpec(shape=[4], axes=["model"]),
+                    )
+                )
+                self.assertEqual(list(ok_spmd.mesh.shape), [4])
+                with self.assertRaises(RuntimeError):
+                    servicer.open_session("tpu", managed=True)
+            finally:
+                channel.close()
+                server.stop(grace=1)
+                servicer.close()
+
+        # Case 2: once PJRT initializes in non-SPMD mode, SPMD mesh requests are rejected.
+        fake_modules2, _, _, fake_spmd2 = xla_serving_test.make_fake_spmd_modules(
+            chip_count=4, device_type="xla"
+        )
+        with mock.patch.dict(sys.modules, fake_modules2):
+            server, servicer = worker_server.create_server(max_workers=2, device="tpu", keep_alive_s=0)
+            port = server.add_insecure_port("127.0.0.1:0")
+            server.start()
+            channel = grpc.insecure_channel(f"127.0.0.1:{port}")
+            try:
+                stub = worker_pb2_grpc.TensorWorkerStub(channel)
+                plain = stub.CreateSession(worker_pb2.CreateSessionRequest(device="tpu"))
+                self.assertEqual(plain.device, "xla:0")
+                with self.assertRaises(grpc.RpcError) as spmd_err:
+                    stub.CreateSession(
+                        worker_pb2.CreateSessionRequest(
+                            device="tpu",
+                            mesh=worker_pb2.MeshSpec(shape=[4], axes=["model"]),
+                        )
+                    )
+                self.assertEqual(spmd_err.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+                self.assertEqual(fake_spmd2.meshes, [])
+                from . import xla_runtime
+
+                dummy_mesh = xla_runtime.SPMDMesh(
+                    mesh=None, mesh_shape=(4,), mesh_axes=("model",), _spmd=fake_spmd2
+                )
+                with self.assertRaises(RuntimeError):
+                    servicer.open_session("tpu", managed=True, spmd=dummy_mesh)
+            finally:
+                channel.close()
+                server.stop(grace=1)
+                servicer.close()
+
 
 if _has_torch:
 
