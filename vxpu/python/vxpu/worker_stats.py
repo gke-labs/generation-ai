@@ -1,0 +1,192 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# pyright: strict
+
+"""Per-session function execution statistics and thread-safe CPU/CUDA timers for TensorWorker."""
+
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass, replace
+import time
+
+import torch
+
+# Number of pending CUDA timers before attempting a non-blocking drain.
+DRAIN_EVERY: int = 8
+# Hard cap on pending CUDA timers to bound event memory when CPU outruns GPU.
+MAX_PENDING_CUDA_EVENTS: int = 256
+
+
+class OpTimer:
+    """Measures operator or function duration eagerly on CPU/XLA or lazily via CUDA events.
+
+    Safe for concurrent readers once stop() returns: another session's eviction
+    may read elapsed_s() through Lineage while the owning session polls or drains
+    the same timer.
+    """
+
+    def __init__(self, device: torch.device) -> None:
+        self._t0 = time.perf_counter()
+        self._events: tuple[torch.cuda.Event, torch.cuda.Event] | None = None
+        self._start_ev: torch.cuda.Event | None = None
+        self._stream: torch.cuda.Stream | None = None
+        self._elapsed_s: float | None = None
+        if device.type == "cuda" and torch.cuda.is_available():
+            self._stream = torch.cuda.current_stream(device)
+            self._start_ev = torch.cuda.Event(enable_timing=True)
+            self._start_ev.record(self._stream)
+
+    def stop(self) -> None:
+        """Stops timing immediately after the timed operator or function finishes."""
+        if self._start_ev is not None and self._stream is not None:
+            end_ev = torch.cuda.Event(enable_timing=True)
+            end_ev.record(self._stream)
+            self._events = (self._start_ev, end_ev)
+            self._start_ev = self._stream = None
+        else:
+            self._elapsed_s = max(0.0, time.perf_counter() - self._t0)
+
+    @property
+    def resolved_s(self) -> float | None:
+        """Returns the resolved duration in seconds if already measured, else None."""
+        return self._elapsed_s
+
+    def is_ready(self) -> bool:
+        """Reports whether elapsed_s() can return without synchronizing."""
+        if self._elapsed_s is not None:
+            return True
+        events = self._events
+        return events is None or events[1].query()
+
+    def synchronize(self) -> None:
+        """Waits for the CUDA end event when the duration is not yet resolved."""
+        if self._elapsed_s is not None:
+            return
+        events = self._events
+        if events is not None:
+            events[1].synchronize()
+
+    def elapsed_s(self) -> float:
+        """Returns elapsed duration in seconds, synchronizing CUDA events once if needed."""
+        elapsed = self._elapsed_s
+        if elapsed is not None:
+            return elapsed
+        events = self._events
+        if events is None:
+            return self._elapsed_s or 0.0
+        start_ev, end_ev = events
+        if not end_ev.query():
+            end_ev.synchronize()
+        elapsed = max(0.0, float(start_ev.elapsed_time(end_ev)) / 1000.0)
+        self._elapsed_s = elapsed
+        self._events = None
+        return elapsed
+
+
+@dataclass
+class FunctionStats:
+    """Execution statistics for one function handle within a worker session."""
+
+    handle: int
+    name: str
+    call_count: int = 0
+    total_ms: float = 0.0
+    last_ms: float = 0.0
+    freed: bool = False
+
+    @property
+    def mean_ms(self) -> float:
+        return self.total_ms / self.call_count if self.call_count > 0 else 0.0
+
+
+class SessionStatsTracker:
+    """Tracks per-function call counts and latencies for one worker session.
+
+    Callers must hold the owning session lock around all methods.
+    """
+
+    def __init__(self) -> None:
+        self._records: dict[int, FunctionStats] = {}
+        self._pending: deque[tuple[int, str, OpTimer]] = deque()
+
+    def register_function(self, handle: int, name: str) -> None:
+        self._records[handle] = FunctionStats(handle=handle, name=name)
+
+    def mark_freed(self, handle: int) -> None:
+        """Marks a freed function while keeping stats for called or pending work."""
+        rec = self._records.get(handle)
+        if rec is None:
+            return
+        rec.freed = True
+        if rec.call_count == 0 and not any(h == handle for h, _, _ in self._pending):
+            self._records.pop(handle, None)
+
+    def commit_call(self, handle: int, name: str, timer: OpTimer) -> None:
+        """Commits a stopped timer into the session's per-function counters."""
+        if (elapsed_s := timer.resolved_s) is not None and not any(
+            h == handle for h, _, _ in self._pending
+        ):
+            self._accumulate(handle, name, elapsed_s * 1e3)
+            return
+        if len(self._pending) >= MAX_PENDING_CUDA_EVENTS - 1:
+            self.drain(wait=False)
+            if len(self._pending) >= MAX_PENDING_CUDA_EVENTS - 1:
+                self._pending[len(self._pending) // 2][2].synchronize()
+                self.drain(wait=False)
+        elif len(self._pending) >= DRAIN_EVERY - 1:
+            self.drain(wait=False)
+        if (elapsed_s := timer.resolved_s) is not None and not any(
+            h == handle for h, _, _ in self._pending
+        ):
+            self._accumulate(handle, name, elapsed_s * 1e3)
+            return
+        self._records.setdefault(handle, FunctionStats(handle=handle, name=name))
+        self._pending.append((handle, name, timer))
+
+    def drain(self, *, wait: bool) -> None:
+        """Reads back pending CUDA timers.
+
+        When wait is False, drains only timers already completed on the GPU.
+        When wait is True, synchronizes and drains every pending timer.
+        """
+        if not self._pending:
+            return
+        if wait:
+            self._pending[-1][2].synchronize()
+        while self._pending:
+            handle, name, timer = self._pending[0]
+            if not wait and not timer.is_ready():
+                break
+            self._pending.popleft()
+            self._accumulate(handle, name, timer.elapsed_s() * 1e3)
+
+    def _accumulate(self, handle: int, name: str, elapsed_ms: float) -> None:
+        rec = self._records.get(handle)
+        if rec is None:
+            rec = FunctionStats(handle=handle, name=name, freed=True)
+            self._records[handle] = rec
+        rec.call_count += 1
+        rec.total_ms += elapsed_ms
+        rec.last_ms = elapsed_ms
+
+    def snapshot(self) -> list[FunctionStats]:
+        """Drains pending timers and returns per-function stats ordered by handle."""
+        self.drain(wait=True)
+        return [replace(self._records[h]) for h in sorted(self._records)]
+
+    def clear(self) -> None:
+        self._pending.clear()
+        self._records.clear()

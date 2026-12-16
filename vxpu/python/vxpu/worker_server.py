@@ -48,7 +48,7 @@ import grpc
 from grpc_health.v1 import health, health_pb2, health_pb2_grpc
 import torch
 
-from . import mtls, worker_memory, worker_pb2, worker_pb2_grpc, xla_runtime
+from . import mtls, worker_memory, worker_pb2, worker_pb2_grpc, worker_stats, xla_runtime
 
 MAX_MESSAGE_BYTES: int = 1024 * 1024 * 1024
 
@@ -253,39 +253,6 @@ def _inspect_op(op_name: str, op_fn: Callable[..., object]) -> _OpTraits:
         all_mutable or base.endswith("_"),
         may_alias,
     )
-
-
-class _OpTimer:
-    """Measures operator duration eagerly on CPU or lazily via CUDA events on GPU."""
-
-    def __init__(self, device: torch.device) -> None:
-        self._t0 = time.perf_counter()
-        self._events: tuple[torch.cuda.Event, torch.cuda.Event] | None = None
-        self._start_ev: torch.cuda.Event | None = None
-        self._stream: torch.cuda.Stream | None = None
-        self._elapsed_s: float | None = None
-        if device.type == "cuda" and torch.cuda.is_available():
-            self._stream = torch.cuda.current_stream(device)
-            self._start_ev = torch.cuda.Event(enable_timing=True)
-            self._start_ev.record(self._stream)
-
-    def stop(self) -> None:
-        if self._start_ev is not None and self._stream is not None:
-            end_ev = torch.cuda.Event(enable_timing=True)
-            end_ev.record(self._stream)
-            self._events = (self._start_ev, end_ev)
-            self._start_ev = self._stream = None
-        else:
-            self._elapsed_s = max(0.0, time.perf_counter() - self._t0)
-
-    def elapsed_s(self) -> float:
-        if self._elapsed_s is None and self._events is not None:
-            start_ev, end_ev = self._events
-            if not end_ev.query():
-                end_ev.synchronize()
-            self._elapsed_s = max(0.0, float(start_ev.elapsed_time(end_ev)) / 1000.0)
-            self._events = None
-        return self._elapsed_s or 0.0
 
 
 def _ensure_vxpu_ops_loaded() -> None:
@@ -735,6 +702,9 @@ class _Session:
     next_handle: int = 1
     functions: dict[int, _CompiledFunction] = field(default_factory=_new_function_table)
     next_function_handle: int = 1
+    stats: worker_stats.SessionStatsTracker = field(
+        default_factory=worker_stats.SessionStatsTracker
+    )
     last_used: float = field(default_factory=time.monotonic)
     active_rpcs: int = 0
     closed: bool = False
@@ -842,12 +812,15 @@ class _Session:
         handle = self.next_function_handle
         self.next_function_handle += 1
         self.functions[handle] = fn
+        self.stats.register_function(handle, fn.name)
         return handle
 
     def free_function_handles(self, handles: Sequence[int]) -> int:
         freed = 0
         for handle in handles:
-            if self.functions.pop(int(handle), None) is not None:
+            h = int(handle)
+            if self.functions.pop(h, None) is not None:
+                self.stats.mark_freed(h)
                 freed += 1
         return freed
 
@@ -939,7 +912,7 @@ def _prepare_run_op_args(
 
 
 def _make_lineage_builder(
-    timer: _OpTimer,
+    timer: worker_stats.OpTimer,
     producer: str,
     input_versions: tuple[tuple[int, int], ...],
     input_skeys: set[worker_memory.StorageKey],
@@ -949,8 +922,8 @@ def _make_lineage_builder(
 ) -> Callable[[torch.Tensor, tuple[int, ...]], worker_memory.Lineage | None]:
     out_skeys: dict[worker_memory.StorageKey, int] = {}
     _collect_tensor_storage_keys(raw_out, out_skeys)
-    # _OpTimer resolves CPU durations eagerly and CUDA stream events lazily.
-    eager_s = timer.elapsed_s() if timer._elapsed_s is not None else None  # pyright: ignore[reportPrivateUsage]
+    # OpTimer resolves CPU/XLA durations eagerly and CUDA stream events lazily.
+    eager_s = timer.resolved_s
     lazy_timer = None if eager_s is not None else timer.elapsed_s
 
     def build(tensor: torch.Tensor, path: tuple[int, ...]) -> worker_memory.Lineage | None:
@@ -1022,7 +995,7 @@ def _execute_run_op(
             _tensor_storage_keys([e.tensor for e in input_entries]) if can_record else set()
         )
         input_entries.clear()
-        timer = _OpTimer(session.device) if can_record else None
+        timer = worker_stats.OpTimer(session.device) if can_record else None
         with torch.no_grad():
             raw_out = op_fn(*args, **kwargs)
         if timer is not None:
@@ -1055,8 +1028,8 @@ def _execute_call_function(
     free_handles: Sequence[int],
     can_record: bool,
     created: list[int],
-) -> list[worker_pb2.TensorMeta]:
-    """Runs one compiled function on pinned session inputs and stores its outputs with optional lineage."""
+) -> tuple[list[worker_pb2.TensorMeta], worker_stats.OpTimer]:
+    """Runs one compiled function on pinned inputs, returning stored outputs and its stopped timer."""
     inputs: list[worker_memory.ResidentTensor] = []
     out_entries: list[worker_memory.ResidentTensor] = []
     try:
@@ -1071,10 +1044,9 @@ def _execute_call_function(
         input_skeys: set[worker_memory.StorageKey] = (
             _tensor_storage_keys([e.tensor for e in inputs]) if can_record else set()
         )
-        timer = _OpTimer(session.device) if can_record else None
+        timer = worker_stats.OpTimer(session.device)
         out_entries = execute_function(fn, inputs)
-        if timer is not None:
-            timer.stop()
+        timer.stop()
         inputs.clear()
         if free_handles:
             session.free_handles(list(free_handles))
@@ -1086,7 +1058,7 @@ def _execute_call_function(
                 )[i].tensor,
                 skip_indices=fn.aliased_output_indices,
             )
-            if timer is not None
+            if can_record
             else None
         )
         outputs = [
@@ -1097,7 +1069,7 @@ def _execute_call_function(
             for idx, entry in enumerate(out_entries)
         ]
         created.extend(int(meta.handle) for meta in outputs)
-        return outputs
+        return outputs, timer
     finally:
         inputs.clear()
         out_entries.clear()
@@ -1519,6 +1491,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                 if session.clear_tensors() > 0:
                     freed_devices.setdefault(session.device.type, session.device)
                 session.functions.clear()
+                session.stats.clear()
         self._memory.close()
         if freed_devices:
             for dev in freed_devices.values():
@@ -1547,6 +1520,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                     session.closed = True
                     session.clear_tensors()
                     session.functions.clear()
+                    session.stats.clear()
                 _release_device_memory(session.device)
             for session in to_spill:
                 with session.lock:
@@ -1611,6 +1585,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
             freed_tensors = session.clear_tensors()
             freed_functions = len(session.functions)
             session.functions.clear()
+            session.stats.clear()
         _release_device_memory(session.device)
         return worker_pb2.CloseSessionResponse(
             freed_tensors=freed_tensors,
@@ -1764,6 +1739,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                     context.abort(grpc.StatusCode.NOT_FOUND, f"session {session.session_id!r} not found")
                 try:
                     sync_device(session.device, wait=True)
+                    session.stats.drain(wait=False)
                 except RuntimeError as e:
                     context.abort(grpc.StatusCode.INTERNAL, str(e))
         return worker_pb2.SyncResponse()
@@ -1823,10 +1799,12 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                     and not ({int(h) for h in request.free_handles}.intersection(input_handles))
                 )
                 try:
-                    with _rollback_handles(session) as created, session.pin_handles(input_handles):
-                        outputs = _execute_call_function(
-                            session, fn, label, input_handles, request.free_handles, can_record, created
-                        )
+                    with _rollback_handles(session) as created:
+                        with session.pin_handles(input_handles):
+                            outputs, timer = _execute_call_function(
+                                session, fn, label, input_handles, request.free_handles, can_record, created
+                            )
+                        session.stats.commit_call(int(request.handle), fn.name, timer)
                 except KeyError as e:
                     context.abort(grpc.StatusCode.NOT_FOUND, str(e))
                 except _ReadOnlyTensorError as e:
@@ -1896,6 +1874,51 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                 except (OSError, RuntimeError) as e:
                     context.abort(grpc.StatusCode.INTERNAL, str(e))
         return worker_pb2.LoadModelWeightsResponse(weights=weights)
+
+    def GetSessionStats(
+        self,
+        request: worker_pb2.GetSessionStatsRequest,
+        context: grpc.ServicerContext,
+    ) -> worker_pb2.GetSessionStatsResponse:
+        """Drains pending execution timings and returns per-function stats and handle occupancy."""
+        with self._use_session(request.session_id, context) as session:
+            with session.lock:
+                if session.closed:
+                    context.abort(
+                        grpc.StatusCode.NOT_FOUND,
+                        f"session {session.session_id!r} not found",
+                    )
+                try:
+                    fn_stats = session.stats.snapshot()
+                except RuntimeError as e:
+                    context.abort(grpc.StatusCode.INTERNAL, str(e))
+                tiers = session.memory.session_occupancy(session.session_id)
+                live_functions = len(session.functions)
+                device_str = str(session.device)
+        return worker_pb2.GetSessionStatsResponse(
+            session_id=request.session_id,
+            device=device_str,
+            live_tensors=sum(t.handle_count for t in tiers),
+            live_functions=live_functions,
+            tiers=[
+                worker_pb2.TierOccupancyInfo(
+                    tier=t.tier.value, handle_count=t.handle_count, bytes=t.bytes
+                )
+                for t in tiers
+            ],
+            functions=[
+                worker_pb2.FunctionStatsInfo(
+                    handle=entry.handle,
+                    name=entry.name,
+                    call_count=entry.call_count,
+                    total_ms=entry.total_ms,
+                    mean_ms=entry.mean_ms,
+                    last_ms=entry.last_ms,
+                    freed=entry.freed,
+                )
+                for entry in fn_stats
+            ],
+        )
 
 
 def create_server(

@@ -33,7 +33,7 @@ if TYPE_CHECKING:
     import grpc
     from grpc_health.v1 import health_pb2, health_pb2_grpc
     import torch
-    from . import testutil, worker_memory, worker_pb2, worker_pb2_grpc, worker_server
+    from . import testutil, worker_memory, worker_pb2, worker_pb2_grpc, worker_server, worker_stats
 
 try:
     import torch
@@ -45,7 +45,7 @@ except ImportError:
 if _has_torch:
     import grpc
     from grpc_health.v1 import health_pb2, health_pb2_grpc
-    from . import testutil, worker_memory, worker_pb2, worker_pb2_grpc, worker_server
+    from . import testutil, worker_memory, worker_pb2, worker_pb2_grpc, worker_server, worker_stats
 
 
 @unittest.skipUnless(_has_torch, "requires torch")
@@ -862,6 +862,217 @@ class TestWorkerServicerGRPC(unittest.TestCase):
         self.assertTrue(torch.equal(self._get_tensor(sid, clone_meta.handle), torch.zeros_like(w)))
         self.assertTrue(torch.equal(self._get_tensor(sid, h_w), w))
 
+    def test_get_session_stats_functions_occupancy_and_errors(self) -> None:
+        with self.assertRaises(grpc.RpcError) as missing_ctx:
+            self.stub.GetSessionStats(worker_pb2.GetSessionStatsRequest(session_id="unknown"))
+        self.assertEqual(missing_ctx.exception.code(), grpc.StatusCode.NOT_FOUND)
+
+        sid = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+        other_sid = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+        self._put_tensor(other_sid, torch.ones((8,), dtype=torch.float32))
+
+        h_a = self._put_tensor(sid, torch.ones((4,), dtype=torch.float32)).handle
+        h_b = self._put_tensor(sid, torch.full((4,), 2.0, dtype=torch.float32)).handle
+        # An aliased slice view adds a live handle without double-counting device bytes.
+        h_view = self.stub.RunOp(
+            worker_pb2.RunOpRequest(
+                session_id=sid,
+                op="aten.slice.Tensor",
+                args=[
+                    worker_pb2.OpArg(tensor_handle=h_a),
+                    worker_pb2.OpArg(int_val=0),
+                    worker_pb2.OpArg(int_val=0),
+                    worker_pb2.OpArg(int_val=2),
+                ],
+            )
+        ).result.tensor.handle
+
+        def tier_map(resp: worker_pb2.GetSessionStatsResponse) -> dict[str, tuple[int, int]]:
+            return {t.tier: (t.handle_count, t.bytes) for t in resp.tiers}
+
+        occ = self.stub.GetSessionStats(worker_pb2.GetSessionStatsRequest(session_id=sid))
+        self.assertEqual([t.tier for t in occ.tiers], ["device", "host", "disk", "blob", "dropped"])
+        self.assertEqual(occ.live_tensors, 3)
+        self.assertEqual(tier_map(occ)["device"], (3, 32))
+
+        self.assertEqual(self.servicer.spill_session(sid, to_disk=False), 1)
+        self.assertEqual(
+            tier_map(self.stub.GetSessionStats(worker_pb2.GetSessionStatsRequest(session_id=sid)))["host"],
+            (1, 16),
+        )
+        self.assertEqual(self.servicer.spill_session(sid, to_disk=True), 1)
+        self.assertEqual(
+            tier_map(self.stub.GetSessionStats(worker_pb2.GetSessionStatsRequest(session_id=sid)))["disk"],
+            (1, 16),
+        )
+
+        f_add = self.stub.DefineFunction(
+            worker_pb2.DefineFunctionRequest(
+                session_id=sid,
+                name="add_pair",
+                num_inputs=2,
+                ops=[
+                    worker_pb2.FunctionOp(
+                        op="aten.add.Tensor",
+                        args=[worker_pb2.OpArg(value_slot=0), worker_pb2.OpArg(value_slot=1)],
+                    )
+                ],
+                output_slots=[2],
+            )
+        ).handle
+        f_unused = self.stub.DefineFunction(
+            worker_pb2.DefineFunctionRequest(
+                session_id=sid, name="unused_id", num_inputs=1, ops=[], output_slots=[0]
+            )
+        ).handle
+
+        for _ in range(2):
+            self.stub.CallFunction(
+                worker_pb2.CallFunctionRequest(session_id=sid, handle=f_add, input_handles=[h_a, h_b])
+            )
+        # Execution-time shape mismatch fails after OpTimer starts and must not count.
+        with self.assertRaises(grpc.RpcError) as bad_call:
+            self.stub.CallFunction(
+                worker_pb2.CallFunctionRequest(
+                    session_id=sid, handle=f_add, input_handles=[h_a, h_view]
+                )
+            )
+        self.assertEqual(bad_call.exception.code(), grpc.StatusCode.INTERNAL)
+
+        after_calls = self.stub.GetSessionStats(worker_pb2.GetSessionStatsRequest(session_id=sid))
+        self.assertEqual(after_calls.live_functions, 2)
+        self.assertEqual(after_calls.live_tensors, 5)
+        self.assertEqual([f.handle for f in after_calls.functions], [f_add, f_unused])
+        add_info = after_calls.functions[0]
+        self.assertEqual((add_info.name, add_info.call_count, add_info.freed), ("add_pair", 2, False))
+        self.assertGreaterEqual(add_info.total_ms, 0.0)
+        self.assertAlmostEqual(add_info.mean_ms, add_info.total_ms / 2.0, places=9)
+        self.assertEqual(after_calls.functions[1].call_count, 0)
+
+        # Repeated reads without intervening calls must not double-count.
+        repeat = self.stub.GetSessionStats(worker_pb2.GetSessionStatsRequest(session_id=sid))
+        self.assertEqual((repeat.functions[0].call_count, repeat.functions[0].total_ms), (2, add_info.total_ms))
+
+        # A RuntimeError while draining in commit_call rolls back newly created output handles.
+        session = self.servicer._sessions[sid]  # pyright: ignore[reportPrivateUsage]
+        with mock.patch.object(session.stats, "commit_call", side_effect=RuntimeError("cuda fault")):
+            with self.assertRaises(grpc.RpcError) as drain_err:
+                self.stub.CallFunction(
+                    worker_pb2.CallFunctionRequest(session_id=sid, handle=f_add, input_handles=[h_a, h_b])
+                )
+        self.assertEqual(drain_err.exception.code(), grpc.StatusCode.INTERNAL)
+        after_err = self.stub.GetSessionStats(worker_pb2.GetSessionStatsRequest(session_id=sid))
+        self.assertEqual((after_err.live_tensors, after_err.functions[0].call_count), (5, 2))
+
+        # Freeing functions keeps called stats (marked freed) and drops uncalled entries cleanly.
+        self.stub.FreeFunctions(
+            worker_pb2.FreeFunctionsRequest(session_id=sid, handles=[f_add, f_unused, 9999])
+        )
+        after_free = self.stub.GetSessionStats(worker_pb2.GetSessionStatsRequest(session_id=sid))
+        self.assertEqual(after_free.live_functions, 0)
+        self.assertEqual([(f.handle, f.call_count, f.freed) for f in after_free.functions], [(f_add, 2, True)])
+
+        self.stub.CloseSession(worker_pb2.CloseSessionRequest(session_id=sid))
+        with self.assertRaises(grpc.RpcError) as closed_ctx:
+            self.stub.GetSessionStats(worker_pb2.GetSessionStatsRequest(session_id=sid))
+        self.assertEqual(closed_ctx.exception.code(), grpc.StatusCode.NOT_FOUND)
+
+    def test_cuda_event_stats_drain_without_stalls_or_double_count(self) -> None:
+        sync_count = query_count = 0
+        clock_ms = ready_ms = 0.0
+
+        class _FakeEvent:
+            def __init__(self, *, enable_timing: bool = False) -> None:
+                del enable_timing
+                self.ts_ms = 0.0
+                self.synced = False
+
+            def record(self, stream: object = None) -> None:
+                del stream
+                self.ts_ms = clock_ms
+
+            def query(self) -> bool:
+                nonlocal query_count
+                query_count += 1
+                return self.synced or self.ts_ms <= ready_ms
+
+            def synchronize(self) -> None:
+                nonlocal sync_count, ready_ms
+                sync_count += 1
+                ready_ms = max(ready_ms, self.ts_ms)
+                self.synced = True
+
+            def elapsed_time(self, end_event: _FakeEvent) -> float:
+                return end_event.ts_ms - self.ts_ms
+
+        with (
+            mock.patch.object(torch.cuda, "is_available", return_value=True),
+            mock.patch.object(torch.cuda, "current_stream", return_value=object()),
+            mock.patch.object(torch.cuda, "Event", side_effect=_FakeEvent),
+        ):
+            dev = torch.device("cuda", 0)
+            tracker = worker_stats.SessionStatsTracker()
+            tracker.register_function(1, "prefill")
+            tracker.register_function(2, "decode")
+
+            def record_call(handle: int, name: str, duration_ms: float) -> worker_stats.OpTimer:
+                nonlocal clock_ms
+                timer = worker_stats.OpTimer(dev)
+                clock_ms += duration_ms
+                timer.stop()
+                tracker.commit_call(handle, name, timer)
+                return timer
+
+            # Uncommitted timer (failed call) must not record an event or count.
+            failed_timer = worker_stats.OpTimer(dev)
+            clock_ms += 9.0
+            del failed_timer
+
+            # Non-blocking drain at DRAIN_EVERY drains completed events without synchronizing.
+            for _ in range(4):
+                record_call(1, "prefill", 2.0)
+            ready_ms = clock_ms
+            for _ in range(worker_stats.DRAIN_EVERY - 4):
+                record_call(2, "decode", 1.5)
+            self.assertEqual(sync_count, 0)
+
+            # mark_freed avoids CUDA queries while keeping pending events for snapshot() to drain.
+            queries_before_free = query_count
+            tracker.mark_freed(2)
+            self.assertEqual(query_count, queries_before_free)
+
+            # A pre-resolved timer queues behind an older pending timer for the same handle
+            # so last_ms reflects the newer call, without issuing extra CUDA queries on itself.
+            record_call(1, "prefill", 1.0)
+            pre_resolved = worker_stats.OpTimer(dev)
+            clock_ms += 4.0
+            pre_resolved.stop()
+            self.assertAlmostEqual(pre_resolved.elapsed_s(), 0.004, places=6)
+            queries_before_commit = query_count
+            tracker.commit_call(1, "prefill", pre_resolved)
+            self.assertEqual(query_count, queries_before_commit)
+            # Queue one more unready decode call so snapshot() exercises tail synchronization.
+            record_call(2, "decode", 1.5)
+
+            syncs_before_snap = sync_count
+            snap1 = tracker.snapshot()
+            self.assertEqual(sync_count, syncs_before_snap + 1)
+            self.assertEqual((snap1[0].call_count, snap1[0].freed), (6, False))
+            self.assertAlmostEqual(snap1[0].total_ms, 13.0, places=6)
+            self.assertAlmostEqual(snap1[0].mean_ms, 13.0 / 6.0, places=6)
+            self.assertAlmostEqual(snap1[0].last_ms, 4.0, places=6)
+            decode_calls = worker_stats.DRAIN_EVERY - 3
+            self.assertEqual((snap1[1].call_count, snap1[1].freed), (decode_calls, True))
+            self.assertAlmostEqual(snap1[1].total_ms, 1.5 * decode_calls, places=6)
+
+            # Repeated snapshot performs no extra sync and does not double-count; clear drops pending.
+            self.assertEqual(tracker.snapshot(), snap1)
+            self.assertEqual(sync_count, syncs_before_snap + 1)
+            record_call(1, "prefill", 3.0)
+            tracker.clear()
+            self.assertEqual(tracker.snapshot(), [])
+            self.assertEqual(sync_count, syncs_before_snap + 1)
+
 
 @unittest.skipUnless(_has_torch, "requires torch")
 class TestWorkerServicerXLA(unittest.TestCase):
@@ -1198,6 +1409,19 @@ if _has_torch:
                     got.data, list(got.tensor.shape), got.tensor.dtype, torch.device("cpu")
                 )
                 torch.testing.assert_close(out, (a @ b + a) * 2.0, rtol=1e-3, atol=1e-3)
+
+                stats = stub.GetSessionStats(worker_pb2.GetSessionStatsRequest(session_id=sid))
+                self.assertEqual(stats.live_tensors, 3)
+                self.assertEqual(stats.live_functions, 1)
+                self.assertEqual(
+                    {t.tier: (t.handle_count, t.bytes) for t in stats.tiers}["device"],
+                    (3, 3 * tensor_bytes),
+                )
+                self.assertEqual(len(stats.functions), 1)
+                self.assertEqual((stats.functions[0].name, stats.functions[0].call_count), ("cuda_chain", 1))
+                self.assertGreater(stats.functions[0].total_ms, 0.0)
+                repeat = stub.GetSessionStats(worker_pb2.GetSessionStatsRequest(session_id=sid))
+                self.assertEqual(repeat.functions[0].total_ms, stats.functions[0].total_ms)
 
                 close_resp = stub.CloseSession(worker_pb2.CloseSessionRequest(session_id=sid))
                 self.assertEqual(close_resp.freed_tensors, 3)
