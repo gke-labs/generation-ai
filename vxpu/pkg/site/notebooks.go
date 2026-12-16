@@ -77,6 +77,7 @@ var (
 // so rendered walkthrough pages can link to the source notebook on GitHub.
 var knownNotebookRepoPaths = map[string]string{
 	"quantize-on-vxpu.ipynb": "vxpu/examples/quantize/quantize-on-vxpu.ipynb",
+	"finetune-on-vxpu.ipynb": "vxpu/examples/finetune/finetune-on-vxpu.ipynb",
 	"gemma4-on-vxpu.ipynb":   "vxpu/examples/gemma4/gemma4-on-vxpu.ipynb",
 }
 
