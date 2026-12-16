@@ -23,13 +23,10 @@ model-agnostic.
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-import json
 import os
 import re
-import struct
 from typing import Any, cast
 
-import safetensors
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -771,149 +768,6 @@ def checkpoint_view(manifest_tensors: dict[str, Any]) -> tuple[dict[str, str], d
             ex = sorted(int4[(p, proj, kind)])
             merged[f"{p}.{stem}_{kind}"] = {"parts": [[int4[(p, proj, kind)][e]] for e in ex], "cat_dim": 0, "stack": True}
     return direct, merged
-
-
-def _checkpoint_shards(model_dir: str) -> tuple[list[str], dict[str, str] | None]:
-    """Resolves ordered safetensors shard filenames from model.safetensors.index.json or single-shard files."""
-    root = os.path.abspath(model_dir)
-    index_path = os.path.join(root, "model.safetensors.index.json")
-    if os.path.isfile(index_path):
-        with open(index_path, encoding="utf-8") as f:
-            index = cast(dict[str, Any], json.load(f))
-        wm_raw = index.get("weight_map")
-        if not isinstance(wm_raw, dict) or not wm_raw:
-            raise ValueError(f"qwen3_moe: {index_path} weight_map must be a non-empty object")
-        weight_map: dict[str, str] = {}
-        for tname, shard in cast(dict[Any, Any], wm_raw).items():
-            if not isinstance(tname, str) or not isinstance(shard, str) or not shard:
-                raise ValueError(f"qwen3_moe: invalid weight_map entry ({tname!r}: {shard!r}) in {index_path}")
-            shard_path = os.path.abspath(os.path.join(root, shard))
-            if os.path.commonpath([root, shard_path]) != root:
-                raise ValueError(f"qwen3_moe: shard path escapes checkpoint directory: {shard!r}")
-            if not os.path.isfile(shard_path):
-                raise FileNotFoundError(f"qwen3_moe: shard {shard!r} referenced by {index_path} does not exist")
-            weight_map[tname] = shard
-        return sorted(set(weight_map.values())), weight_map
-
-    single = os.path.join(root, "model.safetensors")
-    if os.path.isfile(single):
-        return ["model.safetensors"], None
-    shards = sorted(n for n in os.listdir(root) if n.endswith(".safetensors"))
-    if not shards:
-        raise FileNotFoundError(f"qwen3_moe: no .safetensors files found in {root}")
-    return shards, None
-
-
-def _read_shard_headers(model_dir: str, shards: list[str], weight_map: dict[str, str] | None) -> dict[str, Any]:
-    """Reads safetensors JSON headers across shards without loading any tensor payload bytes."""
-    tensors: dict[str, Any] = {}
-    tensor_shard: dict[str, str] = {}
-    for shard in shards:
-        with open(os.path.join(model_dir, shard), "rb") as f:
-            (header_len,) = struct.unpack("<Q", f.read(8))
-            header = cast(dict[str, Any], json.loads(f.read(header_len)))
-        for name, meta in header.items():
-            if name == "__metadata__":
-                continue
-            m = cast(dict[str, Any], meta)
-            tensors[name] = {"shape": list(cast(list[int], m["shape"])), "dtype": str(m["dtype"])}
-            tensor_shard[name] = shard
-    if weight_map is not None:
-        for tname, expected in weight_map.items():
-            actual = tensor_shard.get(tname)
-            if actual is None:
-                raise ValueError(f"qwen3_moe: tensor {tname!r} listed in index is missing from {expected!r}")
-            if actual != expected:
-                raise ValueError(f"qwen3_moe: tensor {tname!r} maps to {expected!r} in index but lives in {actual!r}")
-    return tensors
-
-
-_LoadTarget = tuple[str, int | None, int, int, str | None]
-
-
-def _build_load_plan(
-    model_dir: str,
-    cfg: Qwen3MoeConfig,
-    model: Qwen3MoeForCausalLM,
-    tensors: dict[str, Any],
-    params: dict[str, nn.Parameter],
-) -> tuple[dict[str, list[_LoadTarget]], dict[str, int]]:
-    """Maps checkpoint tensor names to destination parameter slices and counts expected slices."""
-    direct, merged = checkpoint_view(tensors)
-    repacks = _repack_map(model)
-    plan: dict[str, list[_LoadTarget]] = {}
-    expected_slices: dict[str, int] = {}
-    for fqn in params:
-        rk = repacks.get(fqn)
-        if fqn in merged:
-            spec = cast(dict[str, Any], merged[fqn])
-            cat_dim = int(spec["cat_dim"])
-            parts = cast(list[list[str]], spec["parts"])
-            expected_slices[fqn] = sum(len(row) for row in parts)
-            for row_idx, row in enumerate(parts):
-                offset = 0
-                for ckpt_name in row:
-                    plan.setdefault(ckpt_name, []).append((fqn, row_idx, cat_dim, offset, rk))
-                    shape = list(cast(list[int], tensors[ckpt_name]["shape"]))
-                    if rk == "awq_qweight":
-                        shape[-2] = shape[-2] // 8
-                        shape[-1] = shape[-1] * 8
-                    offset += shape[cat_dim]
-        elif fqn in direct:
-            expected_slices[fqn] = 1
-            plan.setdefault(direct[fqn], []).append((fqn, None, 0, 0, rk))
-        elif not (cfg.tie_word_embeddings and fqn == "lm_head.weight"):
-            raise ValueError(f"qwen3_moe: checkpoint {model_dir!r} is missing parameter {fqn!r}")
-    return plan, expected_slices
-
-
-def load_checkpoint(model_dir: str, device: str = "cpu") -> Qwen3MoeForCausalLM:
-    """Loads a single- or multi-shard Qwen3-MoE checkpoint directly onto device shard by shard.
-
-    Reads only safetensors headers first to allocate packed parameters directly on the target
-    device, then streams one tensor at a time from each shard, repacking AWQ or GPTQ v1
-    weights per slice so INT4 layers never materialize in BF16 or hold duplicate copies.
-    """
-    with open(os.path.join(model_dir, "config.json"), encoding="utf-8") as f:
-        cfg = config_from_dict(cast(dict[str, Any], json.load(f)))
-    shards, weight_map = _checkpoint_shards(model_dir)
-    tensors = _read_shard_headers(model_dir, shards, weight_map)
-
-    with torch.device("meta"):
-        model = Qwen3MoeForCausalLM(cfg, tensors).eval()
-    model.to_empty(device=device)
-    with torch.no_grad():
-        inv_freq = 1.0 / (cfg.rope_theta ** (torch.arange(0, cfg.head_dim, 2, dtype=torch.float32, device=device) / cfg.head_dim))
-        model.model.inv_freq.copy_(inv_freq)
-        if cfg.tie_word_embeddings and "lm_head.weight" not in tensors and isinstance(model.lm_head, nn.Linear):
-            model.lm_head.weight = model.model.embed_tokens.weight
-
-    params: dict[str, nn.Parameter] = dict(cast(Any, model.named_parameters()))
-    plan, expected_slices = _build_load_plan(model_dir, cfg, model, tensors, params)
-    loaded_slices: dict[str, int] = {fqn: 0 for fqn in expected_slices}
-    safe_open_fn: Any = getattr(safetensors, "safe_open")
-    with torch.no_grad():
-        for shard in shards:
-            with safe_open_fn(os.path.join(model_dir, shard), framework="pt", device="cpu") as sf:
-                for ckpt_name in cast(list[str], sf.keys()):
-                    targets = plan.get(ckpt_name)
-                    if not targets:
-                        continue
-                    src = cast(torch.Tensor, sf.get_tensor(ckpt_name))
-                    for fqn, row_idx, cat_dim, offset, rk in targets:
-                        tensor = repack_int4(src, rk) if rk is not None else src
-                        dst: torch.Tensor = params[fqn]
-                        if row_idx is not None:
-                            dst = dst[row_idx].narrow(cat_dim, offset, int(tensor.shape[cat_dim]))
-                        dst.copy_(tensor, non_blocking=False)
-                        del tensor
-                        loaded_slices[fqn] += 1
-                    del src
-
-    missing = [fqn for fqn, want in expected_slices.items() if loaded_slices[fqn] != want]
-    if missing:
-        raise ValueError(f"qwen3_moe: incomplete checkpoint load, missing slices for {missing[:5]}")
-    return model
 
 
 def export_graphs(

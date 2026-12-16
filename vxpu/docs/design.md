@@ -903,9 +903,7 @@ The adapter validates quantization settings early, maps both per-expert and
 pre-stacked multi-shard weights onto `vxpu::int4_linear`, `vxpu::int4_moe`,
 and `vxpu::int4_moe_swiglu`, and exports standard `prefill.pt2` and
 `decode.pt2` graphs so the executor, lowering passes, kernels, and Go planner
-remain model-agnostic. Its direct loader streams tensors shard by shard into
-packed device buffers so large checkpoints never materialize in BF16 or hold
-duplicate copies in memory.
+remain model-agnostic.
 
 Executors are of two kinds today:
 - pods the router creates;

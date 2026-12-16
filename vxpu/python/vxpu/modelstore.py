@@ -60,15 +60,6 @@ def _sha256(path):
     return h.hexdigest()
 
 
-def manifest_exists(base_url, name, tag):
-    resp = requests.head(f"{base_url.rstrip('/')}/v2/{name}/manifests/{tag}",
-                         headers={"Accept": MEDIA_TYPE_MANIFEST}, timeout=60)
-    if resp.status_code == 404:
-        return False
-    resp.raise_for_status()
-    return True
-
-
 def push_directory(
     base_url: str,
     name: str,
