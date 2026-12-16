@@ -17,10 +17,10 @@
 """gRPC remote tensor worker for vXPU passthrough execution.
 
 The worker process runs under vxpu-agent supervision and serves the TensorWorker
-gRPC API over the agent-assigned endpoint. Each session owns tables of tensors
-and straight-line op-graph functions on its target device (CUDA, XLA/TPU, or
-CPU) and executes torch.ops.aten and torch.ops.vxpu operators under
-torch.no_grad().
+gRPC API over the agent-assigned endpoint. Each session owns tables of tensors,
+straight-line op-graph functions, and compiled AOTInductor .pt2 functions on its
+target device (CUDA, XLA/TPU, or CPU) and executes torch.ops.aten and
+torch.ops.vxpu operators under torch.no_grad().
 """
 
 from __future__ import annotations
@@ -43,17 +43,20 @@ import threading
 import time
 from typing import Protocol, TypeGuard, TypeVar
 import uuid
+import zipfile
 
 import grpc
 from grpc_health.v1 import health, health_pb2, health_pb2_grpc
 import torch
+from torch.utils import _pytree as pytree
 
-from . import mtls, worker_memory, worker_pb2, worker_pb2_grpc, worker_stats, xla_runtime
+from . import aoti, mtls, plan, worker_memory, worker_pb2, worker_pb2_grpc, worker_stats, xla_runtime
 
 MAX_MESSAGE_BYTES: int = 1024 * 1024 * 1024
 
 _OP_SEGMENT_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9_]+$")
 _SHA256_RE: re.Pattern[str] = re.compile(r"[0-9a-f]{64}")
+_PACKAGE_KEY_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$")
 _MAX_SAFETENSORS_HEADER_BYTES: int = 100 * 1024 * 1024
 _ALLOWED_OP_NAMESPACES: tuple[str, ...] = ("aten", "vxpu")
 _vxpu_ops_loaded: bool = False
@@ -350,7 +353,7 @@ def bytes_to_tensor(
     return cpu_tensor.to(device=device)
 
 
-def _new_function_table() -> dict[int, _CompiledFunction]:
+def _new_function_table() -> dict[int, _SessionFunction]:
     return {}
 
 
@@ -734,6 +737,37 @@ class _CompiledOp:
     release_slots: tuple[int, ...] = ()
 
 
+class _PackageDeviceError(Exception):
+    """Raised when a compiled package cannot run on the session's target device."""
+
+
+class _SessionFunction(Protocol):
+    @property
+    def name(self) -> str: ...
+
+    @property
+    def num_inputs(self) -> int: ...
+
+    @property
+    def num_outputs(self) -> int: ...
+
+    @property
+    def deterministic(self) -> bool: ...
+
+    @property
+    def mutates_input_slots(self) -> tuple[int, ...]: ...
+
+    @property
+    def aliased_output_indices(self) -> frozenset[int]: ...
+
+    def execute(
+        self,
+        inputs: Sequence[worker_memory.ResidentTensor],
+    ) -> list[worker_memory.ResidentTensor]: ...
+
+    def close(self) -> None: ...
+
+
 @dataclass(frozen=True)
 class _CompiledFunction:
     name: str
@@ -744,6 +778,86 @@ class _CompiledFunction:
     deterministic: bool = False
     mutates_input_slots: tuple[int, ...] = ()
     aliased_output_indices: frozenset[int] = frozenset()
+
+    @property
+    def num_outputs(self) -> int:
+        return len(self.output_slots)
+
+    def execute(
+        self,
+        inputs: Sequence[worker_memory.ResidentTensor],
+    ) -> list[worker_memory.ResidentTensor]:
+        return execute_function(self, inputs)
+
+    def close(self) -> None:
+        return None
+
+
+@dataclass
+class _AOTIPackageFunction:
+    name: str
+    num_inputs: int
+    num_outputs: int
+    mutated_inputs: frozenset[int] | None
+    _loader: aoti.PackageLoader | None
+    deterministic: bool = False
+    aliased_output_indices: frozenset[int] = frozenset()
+
+    @property
+    def mutates_input_slots(self) -> tuple[int, ...]:
+        if self.mutated_inputs is None:
+            return tuple(range(self.num_inputs))
+        return tuple(sorted(self.mutated_inputs))
+
+    def execute(
+        self,
+        inputs: Sequence[worker_memory.ResidentTensor],
+    ) -> list[worker_memory.ResidentTensor]:
+        loader = self._loader
+        if loader is None:
+            raise RuntimeError(f"compiled function {self.name!r} has been closed")
+        if len(inputs) != self.num_inputs:
+            raise ValueError(
+                f"function {self.name!r} expects {self.num_inputs} inputs, got {len(inputs)}"
+            )
+        if self.mutated_inputs is None:
+            for idx, entry in enumerate(inputs):
+                if entry.read_only:
+                    raise _ReadOnlyTensorError(
+                        f"cannot pass read-only tensor as input[{idx}] to compiled function "
+                        f"{self.name!r}: package lacks {aoti.MUTATED_INPUTS_METADATA_KEY} metadata"
+                    )
+        else:
+            for idx in self.mutated_inputs:
+                if inputs[idx].read_only:
+                    raise _ReadOnlyTensorError(
+                        f"cannot mutate read-only tensor at input[{idx}] of compiled function "
+                        f"{self.name!r}"
+                    )
+        ro_tensors = [entry.tensor for entry in inputs if entry.read_only]
+        with torch.no_grad():
+            raw_outputs = loader.run([entry.tensor for entry in inputs])
+        if len(raw_outputs) != self.num_outputs:
+            raise RuntimeError(
+                f"compiled function {self.name!r} returned {len(raw_outputs)} outputs, "
+                f"expected {self.num_outputs}"
+            )
+        outputs: list[worker_memory.ResidentTensor] = []
+        for out_idx, value in enumerate(raw_outputs):
+            if not isinstance(value, torch.Tensor):
+                raise TypeError(
+                    f"output[{out_idx}] produced {type(value).__name__}, expected torch.Tensor"
+                )
+            outputs.append(
+                worker_memory.ResidentTensor(
+                    tensor=value,
+                    read_only=_aliases_read_only(value, ro_tensors, op_may_alias=False),
+                )
+            )
+        return outputs
+
+    def close(self) -> None:
+        self._loader = None
 
 
 @dataclass
@@ -756,7 +870,7 @@ class _Session:
         default_factory=worker_memory.TensorMemoryManager
     )
     next_handle: int = 1
-    functions: dict[int, _CompiledFunction] = field(default_factory=_new_function_table)
+    functions: dict[int, _SessionFunction] = field(default_factory=_new_function_table)
     next_function_handle: int = 1
     stats: worker_stats.SessionStatsTracker = field(
         default_factory=worker_stats.SessionStatsTracker
@@ -864,7 +978,7 @@ class _Session:
     def clear_tensors(self) -> int:
         return self.memory.free_session(self.session_id)
 
-    def store_function(self, fn: _CompiledFunction) -> int:
+    def store_function(self, fn: _SessionFunction) -> int:
         handle = self.next_function_handle
         self.next_function_handle += 1
         self.functions[handle] = fn
@@ -875,9 +989,18 @@ class _Session:
         freed = 0
         for handle in handles:
             h = int(handle)
-            if self.functions.pop(h, None) is not None:
+            fn = self.functions.pop(h, None)
+            if fn is not None:
+                fn.close()
                 self.stats.mark_freed(h)
                 freed += 1
+        return freed
+
+    def clear_functions(self) -> int:
+        freed = len(self.functions)
+        for fn in self.functions.values():
+            fn.close()
+        self.functions.clear()
         return freed
 
 
@@ -1078,14 +1201,14 @@ def _execute_run_op(
 
 def _execute_call_function(
     session: _Session,
-    fn: _CompiledFunction,
+    fn: _SessionFunction,
     label: str,
     input_handles: list[int],
     free_handles: Sequence[int],
     can_record: bool,
     created: list[int],
 ) -> tuple[list[worker_pb2.TensorMeta], worker_stats.OpTimer]:
-    """Runs one compiled function on pinned inputs, returning stored outputs and its stopped timer."""
+    """Runs one session function on pinned inputs, returning stored outputs and its stopped timer."""
     inputs: list[worker_memory.ResidentTensor] = []
     out_entries: list[worker_memory.ResidentTensor] = []
     try:
@@ -1101,7 +1224,7 @@ def _execute_call_function(
             _tensor_storage_keys([e.tensor for e in inputs]) if can_record else set()
         )
         timer = worker_stats.OpTimer(session.device)
-        out_entries = execute_function(fn, inputs)
+        out_entries = fn.execute(inputs)
         timer.stop()
         inputs.clear()
         if free_handles:
@@ -1109,8 +1232,8 @@ def _execute_call_function(
         build_lineage = (
             _make_lineage_builder(
                 timer, f"fn:{label}", input_versions, input_skeys, [e.tensor for e in out_entries],
-                lambda path: lambda xs, i=path[0]: execute_function(
-                    fn, [worker_memory.ResidentTensor(xs[j]) for j in slot_map]
+                lambda path: lambda xs, i=path[0]: fn.execute(
+                    [worker_memory.ResidentTensor(xs[j]) for j in slot_map]
                 )[i].tensor,
                 skip_indices=fn.aliased_output_indices,
             )
@@ -1411,6 +1534,49 @@ def execute_function(
     return outputs
 
 
+def load_compiled_function(
+    package_dir: str,
+    package_key: str,
+    name: str,
+    device: torch.device,
+) -> _AOTIPackageFunction:
+    """Loads a compiled AOTInductor .pt2 package from package_dir for device."""
+    if not _PACKAGE_KEY_RE.fullmatch(package_key):
+        raise ValueError(f"invalid package_key {package_key!r}")
+    if device.type not in ("cpu", "cuda"):
+        raise _PackageDeviceError(
+            f"compiled AOTInductor packages are not supported on device {device}"
+        )
+    pt2_path = os.path.join(os.path.abspath(package_dir), f"{package_key}.pt2")
+    if not os.path.isfile(pt2_path):
+        raise FileNotFoundError(f"compiled package {package_key!r} not found")
+    try:
+        extracted_dir, _ = aoti.extract(pt2_path)
+    except zipfile.BadZipFile as e:
+        raise ValueError(f"invalid compiled package {package_key!r}: {e}") from e
+    metadata = aoti.load_package_metadata(extracted_dir)
+    device_key = metadata.get("AOTI_DEVICE_KEY", "")
+    if device_key and device_key != device.type:
+        raise _PackageDeviceError(
+            f"compiled package {package_key!r} targets device {device_key!r}, session uses {device}"
+        )
+    device_index = device.index if device.type == "cuda" else -1
+    loader = aoti.load_package_loader(extracted_dir, device_index=device_index)
+    call_spec = loader.get_call_spec()
+    if len(call_spec) < 2:
+        raise RuntimeError(f"compiled package {package_key!r} has invalid call_spec")
+    in_spec = pytree.treespec_loads(call_spec[0])
+    out_spec = pytree.treespec_loads(call_spec[1])
+    mutated_inputs = aoti.parse_mutated_inputs(metadata, in_spec.num_leaves)
+    return _AOTIPackageFunction(
+        name=name or package_key,
+        num_inputs=in_spec.num_leaves,
+        num_outputs=out_spec.num_leaves,
+        mutated_inputs=mutated_inputs,
+        _loader=loader,
+    )
+
+
 def encode_result(
     value: object,
     session: _Session,
@@ -1490,7 +1656,7 @@ def _release_device_memory(device: torch.device) -> None:
 
 
 class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
-    """Serves session-scoped remote tensor storage, op execution, and op-graph functions over gRPC."""
+    """Serves session-scoped remote tensor storage, op execution, and functions over gRPC."""
 
     def __init__(
         self,
@@ -1498,6 +1664,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         keep_alive_s: int = 3600,
         swap_config: worker_memory.SwapConfig | None = None,
         blob_dir: str = "",
+        package_dir: str = "",
     ) -> None:
         if default_device:
             self._default_device: torch.device = resolve_device(default_device)
@@ -1511,6 +1678,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         self._memory = worker_memory.TensorMemoryManager(swap_config)
         self._idle_spill_s: float = self._memory.config.idle_spill_s
         self._blob_dir: str = blob_dir
+        self._package_dir: str = package_dir
         self._lock = threading.Lock()
         self._sessions: dict[str, _Session] = {}
         self._stop_event = threading.Event()
@@ -1548,9 +1716,10 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         for session in sessions:
             with session.lock:
                 session.closed = True
-                if session.clear_tensors() > 0:
+                freed_tensors = session.clear_tensors()
+                freed_functions = session.clear_functions()
+                if freed_tensors > 0 or freed_functions > 0:
                     freed_devices.setdefault(session.device.type, session.device)
-                session.functions.clear()
                 session.stats.clear()
         self._memory.close()
         if freed_devices:
@@ -1579,7 +1748,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                 with session.lock:
                     session.closed = True
                     session.clear_tensors()
-                    session.functions.clear()
+                    session.clear_functions()
                     session.stats.clear()
                 _release_device_memory(session.device)
             for session in to_spill:
@@ -1643,8 +1812,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         with session.lock:
             session.closed = True
             freed_tensors = session.clear_tensors()
-            freed_functions = len(session.functions)
-            session.functions.clear()
+            freed_functions = session.clear_functions()
             session.stats.clear()
         _release_device_memory(session.device)
         return worker_pb2.CloseSessionResponse(
@@ -1828,12 +1996,54 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
             num_outputs=len(fn.output_slots),
         )
 
+    def LoadCompiledFunction(
+        self,
+        request: worker_pb2.LoadCompiledFunctionRequest,
+        context: grpc.ServicerContext,
+    ) -> worker_pb2.LoadCompiledFunctionResponse:
+        """Loads a compiled AOTInductor .pt2 graph package as a callable session function."""
+        with self._use_session(request.session_id, context) as session:
+            if not self._package_dir:
+                context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    "worker has no package directory configured (--package-dir or VXPU_AOTI_CACHE_DIR)",
+                )
+            try:
+                fn = load_compiled_function(
+                    self._package_dir,
+                    request.package_key.strip(),
+                    request.name,
+                    session.device,
+                )
+            except ValueError as e:
+                context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
+            except FileNotFoundError as e:
+                context.abort(grpc.StatusCode.NOT_FOUND, str(e))
+            except _PackageDeviceError as e:
+                context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(e))
+            except (OSError, RuntimeError) as e:
+                context.abort(grpc.StatusCode.INTERNAL, str(e))
+            with session.lock:
+                if session.closed:
+                    fn.close()
+                    context.abort(
+                        grpc.StatusCode.NOT_FOUND,
+                        f"session {session.session_id!r} not found",
+                    )
+                handle = session.store_function(fn)
+        return worker_pb2.LoadCompiledFunctionResponse(
+            handle=handle,
+            name=fn.name,
+            num_inputs=fn.num_inputs,
+            num_outputs=fn.num_outputs,
+        )
+
     def CallFunction(
         self,
         request: worker_pb2.CallFunctionRequest,
         context: grpc.ServicerContext,
     ) -> worker_pb2.CallFunctionResponse:
-        """Executes a defined op-graph function on session tensor handles in one RPC."""
+        """Executes a defined or compiled function on session tensor handles in one RPC."""
         with self._use_session(request.session_id, context) as session:
             with session.lock:
                 if session.closed:
@@ -1988,6 +2198,7 @@ def create_server(
     server_mtls: mtls.ServerMTLS | None = None,
     swap_config: worker_memory.SwapConfig | None = None,
     blob_dir: str = "",
+    package_dir: str = "",
 ) -> tuple[grpc.Server, TensorWorkerServicer]:
     """Creates a configured gRPC server with the TensorWorker and Health services."""
     servicer = TensorWorkerServicer(
@@ -1995,6 +2206,7 @@ def create_server(
         keep_alive_s=keep_alive_s,
         swap_config=swap_config,
         blob_dir=blob_dir,
+        package_dir=package_dir,
     )
     options = [
         ("grpc.max_receive_message_length", MAX_MESSAGE_BYTES),
@@ -2067,6 +2279,11 @@ def main() -> None:
         help="directory containing sha256-named weight blobs staged by vxpu-agent",
     )
     parser.add_argument(
+        "--package-dir",
+        default="",
+        help="directory containing compiled <package_key>.pt2 packages staged by vxpu-agent; defaults to VXPU_AOTI_CACHE_DIR",
+    )
+    parser.add_argument(
         "--host-swap-bandwidth-bps",
         type=float,
         default=12e9,
@@ -2098,12 +2315,14 @@ def main() -> None:
     server_mtls: mtls.ServerMTLS | None = (
         mtls.load_server_mtls(args.tls_dir) if args.tls_dir else None
     )
+    package_dir: str = args.package_dir or plan.env_text("VXPU_AOTI_CACHE_DIR", "")[0]
     server, servicer = create_server(
         device=args.device,
         keep_alive_s=args.keep_alive,
         server_mtls=server_mtls,
         swap_config=swap_config,
         blob_dir=args.blob_dir,
+        package_dir=package_dir,
     )
     bind_addr = f"{args.host}:{args.port}"
     port = mtls.bind_port(server, bind_addr, server_mtls)

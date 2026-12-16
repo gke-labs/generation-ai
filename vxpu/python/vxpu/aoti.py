@@ -52,14 +52,14 @@ segments read them within the step, and the step's result is cloned
 """
 
 import collections
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import hashlib
 import multiprocessing as mp
 import os
 import queue
 import shutil
 import time
-from typing import Any, Callable, NamedTuple
+from typing import Any, Callable, NamedTuple, Protocol
 import zipfile
 
 import torch
@@ -93,7 +93,7 @@ def clean_cache_strays(cache_dir):
                             pass
 
 
-def extract(path):
+def extract(path: str) -> tuple[str, int]:
     """Extract a .pt2 package archive once into a keyed .d directory beside it.
 
     Returns (dir_path, extracted_bytes). Reuses an existing directory.
@@ -120,12 +120,60 @@ def extract(path):
     return package_dir, extracted_bytes
 
 
-def load_package(path):
+MUTATED_INPUTS_METADATA_KEY: str = "VXPU_MUTATED_INPUTS"
+
+
+class PackageLoader(Protocol):
+    """Typed view of the native AOTInductor AOTIModelPackageLoader runner."""
+
+    def get_call_spec(self) -> Sequence[str]: ...
+    def run(self, inputs: list[torch.Tensor]) -> list[object]: ...
+
+
+def load_package_metadata(package_dir: str) -> dict[str, str]:
+    """Reads AOTInductor package metadata without loading its native shared object."""
+    raw = torch._C._aoti.AOTIModelPackageLoader.load_metadata_from_package(
+        package_dir, "model"
+    )
+    return dict(raw)
+
+
+def load_package_loader(path: str, device_index: int = -1) -> PackageLoader:
+    """Loads an extracted AOTInductor package directory and returns its native loader."""
+    return torch._C._aoti.AOTIModelPackageLoader(path, "model", True, 1, device_index)
+
+
+def parse_mutated_inputs(
+    metadata: Mapping[str, str], num_inputs: int
+) -> frozenset[int] | None:
+    """Parses mutated flat tensor input indices recorded in package metadata.
+
+    Returns None when the package does not carry mutation metadata.
+    """
+    raw = metadata.get(MUTATED_INPUTS_METADATA_KEY)
+    if raw is None:
+        return None
+    if not raw.strip():
+        return frozenset()
+    indices: set[int] = set()
+    for token in raw.split(","):
+        part = token.strip()
+        if not part:
+            raise ValueError(f"invalid {MUTATED_INPUTS_METADATA_KEY} metadata {raw!r}")
+        idx = int(part)
+        if idx < 0 or idx >= num_inputs:
+            raise ValueError(
+                f"{MUTATED_INPUTS_METADATA_KEY} index {idx} out of range for {num_inputs} inputs"
+            )
+        indices.add(idx)
+    return frozenset(indices)
+
+
+def load_package(path: str) -> Any:
     """Load an AOTInductor package from an extracted directory or .pt2 archive."""
     if os.path.isdir(path):
         from torch.export.pt2_archive._package import AOTICompiledModel
-        loader = torch._C._aoti.AOTIModelPackageLoader(path, "model", True, 1, -1)
-        return AOTICompiledModel(loader)
+        return AOTICompiledModel(load_package_loader(path))
     return torch._inductor.aoti_load_package(path, run_single_threaded=True)
 
 
@@ -412,13 +460,38 @@ def _inductor_compile_patch(max_threads: int | None = None) -> dict[str, Any]:
     return patch
 
 
-def compile_package(ep: Any, pt2_path: str, max_compile_threads: int | None = None) -> None:
+def _mutated_user_input_indices(ep: torch.export.ExportedProgram) -> tuple[int, ...]:
+    """Returns sorted flat tensor input indices mutated in place by ep."""
+    from torch.export.graph_signature import InputKind, TensorArgument
+
+    decomposed = ep.run_decompositions(decomp_table={})
+    sig = decomposed.graph_signature
+    mutated_names = set(sig.user_inputs_to_mutate.values())
+    tensor_inputs = [
+        spec.arg.name
+        for spec in sig.input_specs
+        if spec.kind == InputKind.USER_INPUT and isinstance(spec.arg, TensorArgument)
+    ]
+    return tuple(i for i, name in enumerate(tensor_inputs) if name in mutated_names)
+
+
+def compile_package(
+    ep: torch.export.ExportedProgram,
+    pt2_path: str,
+    max_compile_threads: int | None = None,
+) -> None:
     """Compile an ExportedProgram with AOTInductor and atomically place it at pt2_path."""
     import torch._inductor.config as inductor_config
     stem = pt2_path[:-len(".pt2")] if pt2_path.endswith(".pt2") else pt2_path
     staging_file = f"{stem}.{time.time_ns()}.{os.getpid()}.tmp.pt2"
+    patch = _inductor_compile_patch(max_compile_threads)
+    mutated = _mutated_user_input_indices(ep)
+    patch["aot_inductor.metadata"] = {
+        **inductor_config.aot_inductor.metadata,
+        MUTATED_INPUTS_METADATA_KEY: ",".join(str(i) for i in mutated),
+    }
     try:
-        with inductor_config.patch(**_inductor_compile_patch(max_compile_threads)):
+        with inductor_config.patch(patch):
             torch._inductor.aoti_compile_and_package(ep, package_path=staging_file)
             os.replace(staging_file, pt2_path)
     finally:

@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -493,6 +494,58 @@ func (s *Server) DefineFunction(ctx context.Context, req *pb.DefineFunctionReque
 		return nil, err
 	}
 	sess.touch(s.workerSessionNowTime())
+	return resp, nil
+}
+
+// workerPackageKeyPattern validates compiled package keys before staging or
+// forwarding to TensorWorker, matching vxpu-agent's StagePackages validation.
+var workerPackageKeyPattern = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$`)
+
+// LoadCompiledFunction stages a compiled .pt2 graph package on the session's
+// worker host via vxpu-agent StagePackages and loads it into the TensorWorker
+// session as a callable function handle.
+func (s *Server) LoadCompiledFunction(ctx context.Context, req *pb.LoadCompiledFunctionRequest) (*pb.LoadCompiledFunctionResponse, error) {
+	client, sess, err := s.workerClientForSession(ctx, req.GetSessionId())
+	if err != nil {
+		return nil, err
+	}
+	key := strings.TrimSpace(req.GetPackageKey())
+	if !workerPackageKeyPattern.MatchString(key) {
+		return nil, status.Errorf(codes.InvalidArgument, "invalid package_key %q", req.GetPackageKey())
+	}
+	model := strings.TrimSpace(req.GetModel())
+
+	agentConn, err := s.agentConn(sess.agentHost)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := pb.NewAgentClient(agentConn).StagePackages(ctx, &pb.StagePackagesRequest{
+		Model: model,
+		Keys:  []string{key},
+	}); err != nil {
+		return nil, status.Errorf(status.Code(err), "staging package %q: %s", key, status.Convert(err).Message())
+	}
+
+	fwd := &pb.LoadCompiledFunctionRequest{
+		SessionId:  req.GetSessionId(),
+		Name:       req.GetName(),
+		Model:      model,
+		PackageKey: key,
+	}
+	resp, err := client.LoadCompiledFunction(ctx, fwd)
+	if err != nil {
+		return nil, err
+	}
+	sess.touch(s.workerSessionNowTime())
+	klog.FromContext(ctx).Info(
+		"Loaded compiled package into TensorWorker session",
+		"session_id", req.GetSessionId(),
+		"package_key", key,
+		"model", model,
+		"handle", resp.GetHandle(),
+		"num_inputs", resp.GetNumInputs(),
+		"num_outputs", resp.GetNumOutputs(),
+	)
 	return resp, nil
 }
 

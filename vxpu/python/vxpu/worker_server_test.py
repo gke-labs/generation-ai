@@ -20,8 +20,10 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 import gc
+import os
 import struct
 import sys
+import tempfile
 import threading
 import time
 import types
@@ -33,7 +35,7 @@ if TYPE_CHECKING:
     import grpc
     from grpc_health.v1 import health_pb2, health_pb2_grpc
     import torch
-    from . import testutil, worker_memory, worker_pb2, worker_pb2_grpc, worker_server, worker_stats
+    from . import aoti, testutil, worker_memory, worker_pb2, worker_pb2_grpc, worker_server, worker_stats
 
 try:
     import torch
@@ -45,7 +47,7 @@ except ImportError:
 if _has_torch:
     import grpc
     from grpc_health.v1 import health_pb2, health_pb2_grpc
-    from . import testutil, worker_memory, worker_pb2, worker_pb2_grpc, worker_server, worker_stats
+    from . import aoti, testutil, worker_memory, worker_pb2, worker_pb2_grpc, worker_server, worker_stats
 
 
 @unittest.skipUnless(_has_torch, "requires torch")
@@ -273,6 +275,8 @@ class TestWorkerCodec(unittest.TestCase):
 class TestWorkerServicerGRPC(unittest.TestCase):
     """Tests TensorWorkerServicer over a loopback gRPC channel."""
 
+    _pkg_tmp: tempfile.TemporaryDirectory[str]
+    package_dir: str
     server: grpc.Server
     servicer: worker_server.TensorWorkerServicer
     channel: grpc.Channel
@@ -280,7 +284,13 @@ class TestWorkerServicerGRPC(unittest.TestCase):
     health_stub: health_pb2_grpc.HealthStub
 
     def setUp(self) -> None:
-        self.server, self.servicer = worker_server.create_server(device="cpu", keep_alive_s=0)
+        self._pkg_tmp = tempfile.TemporaryDirectory()
+        self.package_dir = self._pkg_tmp.name
+        self.server, self.servicer = worker_server.create_server(
+            device="cpu",
+            keep_alive_s=0,
+            package_dir=self.package_dir,
+        )
         port = self.server.add_insecure_port("127.0.0.1:0")
         self.assertGreater(port, 0)
         self.server.start()
@@ -292,6 +302,7 @@ class TestWorkerServicerGRPC(unittest.TestCase):
         self.channel.close()
         self.server.stop(grace=1)
         self.servicer.close()
+        self._pkg_tmp.cleanup()
 
     def test_health_and_end_to_end_ops(self) -> None:
         check_fn = getattr(self.health_stub, "Check")
@@ -1160,6 +1171,130 @@ class TestWorkerServicerGRPC(unittest.TestCase):
             tracker.clear()
             self.assertEqual(tracker.snapshot(), [])
             self.assertEqual(sync_count, syncs_before_snap + 1)
+
+    def test_compiled_package_function_lifecycle_and_read_only_protection(self) -> None:
+        class _LinearKVStep(torch.nn.Module):
+            def forward(
+                self,
+                x: torch.Tensor,
+                w: torch.Tensor,
+                b: torch.Tensor,
+                cache: torch.Tensor,
+            ) -> tuple[torch.Tensor, torch.Tensor]:
+                y = torch.mm(x, w) + b
+                cache.add_(y)
+                return y, y * 2.0
+
+        x = torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], dtype=torch.float32)
+        w = torch.tensor([[1.0, -2.0], [0.5, 1.5], [-1.0, 0.25]], dtype=torch.float32)
+        b = torch.tensor([[0.5, -0.5], [1.0, 2.0]], dtype=torch.float32)
+        ep = torch.export.export(_LinearKVStep(), (x, w, b, torch.zeros(2, 2)))
+        aoti.compile_package(ep, os.path.join(self.package_dir, "mm_kv_step.pt2"))
+
+        sid = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+        session = self.servicer._sessions[sid]  # pyright: ignore[reportPrivateUsage]
+        with session.lock:
+            h_w = session.store_tensor(w.clone(), read_only=True).handle
+            h_b = session.store_tensor(b.clone(), read_only=True).handle
+        h_x = self._put_tensor(sid, x).handle
+        h_cache = self._put_tensor(sid, torch.zeros(2, 2)).handle
+
+        fn = self.stub.LoadCompiledFunction(
+            worker_pb2.LoadCompiledFunctionRequest(
+                session_id=sid, name="kv_step", package_key="mm_kv_step"
+            )
+        )
+        self.assertEqual((fn.name, fn.num_inputs, fn.num_outputs), ("kv_step", 4, 2))
+
+        # Reject a read-only weight handle in the mutated cache slot without altering it.
+        with self.assertRaises(grpc.RpcError) as ro_err:
+            self.stub.CallFunction(
+                worker_pb2.CallFunctionRequest(
+                    session_id=sid, handle=fn.handle, input_handles=[h_x, h_w, h_b, h_b]
+                )
+            )
+        self.assertEqual(ro_err.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+        torch.testing.assert_close(self._get_tensor(sid, h_b), b)
+
+        # Accept read-only weights zero-copy in non-mutated positions and mutate cache in place.
+        call1 = self.stub.CallFunction(
+            worker_pb2.CallFunctionRequest(
+                session_id=sid, handle=fn.handle, input_handles=[h_x, h_w, h_b, h_cache]
+            )
+        )
+        expected = torch.mm(x, w) + b
+        self.assertFalse(call1.outputs[0].read_only)
+        torch.testing.assert_close(self._get_tensor(sid, call1.outputs[0].handle), expected)
+        torch.testing.assert_close(self._get_tensor(sid, call1.outputs[1].handle), expected * 2.0)
+        torch.testing.assert_close(self._get_tensor(sid, h_cache), expected)
+
+        # Device mismatch and absent VXPU_MUTATED_INPUTS metadata both fail closed.
+        with mock.patch.object(
+            aoti, "load_package_metadata", return_value={"AOTI_DEVICE_KEY": "cuda"}
+        ):
+            with self.assertRaises(grpc.RpcError) as dev_err:
+                self.stub.LoadCompiledFunction(
+                    worker_pb2.LoadCompiledFunctionRequest(session_id=sid, package_key="mm_kv_step")
+                )
+        self.assertEqual(dev_err.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+
+        with mock.patch.object(
+            aoti, "load_package_metadata", return_value={"AOTI_DEVICE_KEY": "cpu"}
+        ):
+            unmarked = self.stub.LoadCompiledFunction(
+                worker_pb2.LoadCompiledFunctionRequest(session_id=sid, package_key="mm_kv_step")
+            )
+        with self.assertRaises(grpc.RpcError) as unmarked_ro_err:
+            self.stub.CallFunction(
+                worker_pb2.CallFunctionRequest(
+                    session_id=sid, handle=unmarked.handle, input_handles=[h_x, h_w, h_b, h_cache]
+                )
+            )
+        self.assertEqual(unmarked_ro_err.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+
+        # FreeFunctions releases the handle; compiled and op-graph functions share CloseSession cleanup.
+        free_resp = self.stub.FreeFunctions(
+            worker_pb2.FreeFunctionsRequest(session_id=sid, handles=[fn.handle, 9999])
+        )
+        self.assertEqual(free_resp.freed_count, 1)
+        with self.assertRaises(grpc.RpcError) as gone_err:
+            self.stub.CallFunction(
+                worker_pb2.CallFunctionRequest(
+                    session_id=sid, handle=fn.handle, input_handles=[h_x, h_w, h_b, h_cache]
+                )
+            )
+        self.assertEqual(gone_err.exception.code(), grpc.StatusCode.NOT_FOUND)
+
+        op_fn = self.stub.DefineFunction(
+            worker_pb2.DefineFunctionRequest(
+                session_id=sid,
+                name="add_one",
+                num_inputs=1,
+                ops=[
+                    worker_pb2.FunctionOp(
+                        op="aten.add.Scalar",
+                        args=[worker_pb2.OpArg(value_slot=0), worker_pb2.OpArg(float_val=1.0)],
+                    )
+                ],
+                output_slots=[1],
+            )
+        )
+        self.assertNotEqual(unmarked.handle, op_fn.handle)
+        close_resp = self.stub.CloseSession(worker_pb2.CloseSessionRequest(session_id=sid))
+        self.assertEqual(close_resp.freed_functions, 2)
+
+        # Servicer shutdown clears and closes loaded functions even when live tensors exist.
+        s_sid = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+        self._put_tensor(s_sid, torch.ones(2))
+        s_fn = self.stub.LoadCompiledFunction(
+            worker_pb2.LoadCompiledFunctionRequest(session_id=s_sid, package_key="mm_kv_step")
+        )
+        session_obj = self.servicer._sessions[s_sid]  # pyright: ignore[reportPrivateUsage]
+        fn_obj = session_obj.functions[s_fn.handle]
+        self.servicer.close()
+        self.assertEqual(len(session_obj.functions), 0)
+        assert isinstance(fn_obj, worker_server._AOTIPackageFunction)  # pyright: ignore[reportPrivateUsage]
+        self.assertIsNone(fn_obj._loader)  # pyright: ignore[reportPrivateUsage]
 
 
 @unittest.skipUnless(_has_torch, "requires torch")

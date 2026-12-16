@@ -58,8 +58,15 @@ service TensorWorker {
   // within a session and returns the assigned function handle.
   rpc DefineFunction(DefineFunctionRequest) returns (DefineFunctionResponse);
 
-  // CallFunction executes a defined function over session tensor handles in one
-  // RPC and returns handles for the output tensors.
+  // LoadCompiledFunction stages a compiled AOTInductor .pt2 graph package on
+  // the session's worker host through vxpu-agent when requested via
+  // vxpu-router, loads the package from local disk, and registers it as a
+  // callable session function handle.
+  rpc LoadCompiledFunction(LoadCompiledFunctionRequest) returns (LoadCompiledFunctionResponse);
+
+  // CallFunction executes a defined op-graph function or loaded compiled
+  // package function over session tensor handles in one RPC and returns handles
+  // for the output tensors.
   rpc CallFunction(CallFunctionRequest) returns (CallFunctionResponse);
 
   // FreeFunctions releases one or more function handles from a session.
@@ -329,14 +336,15 @@ message DefineFunctionResponse {
   uint32 num_outputs = 4;
 }
 
-// CallFunctionRequest invokes a defined function on session tensor handles.
+// CallFunctionRequest invokes a defined or compiled function on session tensor
+// handles.
 message CallFunctionRequest {
   // SessionId identifies the owning session.
   string session_id = 1;
-  // Handle identifies the defined function to invoke.
+  // Handle identifies the function to invoke.
   uint64 handle = 2;
-  // InputHandles lists the session tensor handles bound to function input slots
-  // 0 through num_inputs - 1. Its length must match the function's num_inputs.
+  // InputHandles lists the session tensor handles bound to the function's
+  // positional inputs. Its length must match the function's num_inputs.
   repeated uint64 input_handles = 3;
   // FreeHandles lists tensor handles to drop from the session after the call
   // succeeds, enabling batched cleanup without an extra RPC.
@@ -345,9 +353,45 @@ message CallFunctionRequest {
 
 // CallFunctionResponse returns metadata for each output tensor produced by the call.
 message CallFunctionResponse {
-  // Outputs describes the output tensors stored in the session, matching the
-  // order of DefineFunctionRequest.output_slots.
+  // Outputs describes the output tensors stored in the session, in the
+  // function's declared output order.
   repeated TensorMeta outputs = 1;
+}
+
+// LoadCompiledFunctionRequest loads a compiled AOTInductor .pt2 graph package
+// from the worker's local package directory into a session as a callable
+// function handle.
+message LoadCompiledFunctionRequest {
+  // SessionId identifies the owning session.
+  string session_id = 1;
+  // Name is an optional human-readable label for diagnostics and error
+  // messages. When empty, the worker uses PackageKey.
+  string name = 2;
+  // Model identifies the modelstore repository holding PackageKey, such as
+  // "org/model". When called through vxpu-router, the router passes Model and
+  // PackageKey to vxpu-agent StagePackages before loading the package on
+  // TensorWorker. Leave Model empty when the worker host already caches the
+  // package.
+  string model = 3;
+  // PackageKey identifies the compiled package file <package_key>.pt2 inside
+  // the worker's local package directory.
+  string package_key = 4;
+}
+
+// LoadCompiledFunctionResponse returns the handle and signature of a loaded
+// compiled function.
+message LoadCompiledFunctionResponse {
+  // Handle uniquely identifies the function within its session. It shares the
+  // same handle namespace, CallFunction, FreeFunctions, and CloseSession
+  // lifecycle as functions registered with DefineFunction.
+  uint64 handle = 1;
+  // Name is the function label used for diagnostics. It echoes Name from the
+  // request, or falls back to PackageKey when Name is empty.
+  string name = 2;
+  // NumInputs is the number of tensor inputs required by CallFunction.
+  uint32 num_inputs = 3;
+  // NumOutputs is the number of output tensors returned by CallFunction.
+  uint32 num_outputs = 4;
 }
 
 // FreeFunctionsRequest releases function handles owned by a session.
