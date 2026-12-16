@@ -605,7 +605,7 @@ func TestMultiHostTPUSlice_ProvisionLifecycleAndGuards(t *testing.T) {
 	cr := &k8sv1alpha1.WorkerSession{
 		Spec: k8sv1alpha1.WorkerSessionSpec{SessionID: "s1", Endpoint: "10.0.4.0:50052", AgentHost: "10.0.4.0", PodName: "vxpu-executor-worker-0"},
 	}
-	if reason := wsSrv.workerSessionPruneReason(ctx, cr, &workerSessionPodCache{server: wsSrv, entries: map[string]workerPodLookup{}}); !strings.Contains(reason, "vxpu-executor-worker-1") {
+	if reason, _ := wsSrv.workerSessionPruneReason(ctx, cr, &workerSessionPodCache{server: wsSrv, entries: map[string]workerPodLookup{}}); !strings.Contains(reason, "vxpu-executor-worker-1") {
 		t.Fatalf("workerSessionPruneReason = %q, want mention of dead peer vxpu-executor-worker-1", reason)
 	}
 }

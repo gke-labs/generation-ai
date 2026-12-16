@@ -564,37 +564,37 @@ func (s *Server) drainPendingWorkerSessionDeletes(ctx context.Context, store *wo
 	}
 }
 
-func (s *Server) workerSessionPruneReason(ctx context.Context, cr *k8sv1alpha1.WorkerSession, pods *workerSessionPodCache) string {
+func (s *Server) workerSessionPruneReason(ctx context.Context, cr *k8sv1alpha1.WorkerSession, pods *workerSessionPodCache) (reason string, podDead bool) {
 	sid := cr.Spec.SessionID
 	if sid == "" || cr.Spec.Endpoint == "" {
-		return "missing sessionID or endpoint"
+		return "missing sessionID or endpoint", false
 	}
 	if cr.Status.Phase == k8sv1alpha1.WorkerSessionPhaseClosed {
-		return "session closed"
+		return "session closed", false
 	}
 	if cr.Status.Phase == k8sv1alpha1.WorkerSessionPhaseExpired {
-		return "session expired"
+		return "session expired", false
 	}
 	if cr.Spec.PodName != "" && s.clientset != nil {
 		res := pods.lookup(ctx, cr.Spec.PodName)
 		if res.err != nil {
 			klog.FromContext(ctx).Error(res.err, "reading worker pod during WorkerSession reconciliation", "pod", cr.Spec.PodName, "session_id", sid)
 		} else if res.missing {
-			return "worker pod not found"
+			return "worker pod not found", true
 		} else if res.pod.DeletionTimestamp != nil {
-			return "worker pod terminating"
+			return "worker pod terminating", true
 		} else if res.pod.Status.Phase == corev1.PodFailed || res.pod.Status.Phase == corev1.PodSucceeded {
-			return fmt.Sprintf("worker pod phase %s", res.pod.Status.Phase)
+			return fmt.Sprintf("worker pod phase %s", res.pod.Status.Phase), true
 		} else if res.pod.Status.PodIP != "" && cr.Spec.AgentHost != "" && res.pod.Status.PodIP != cr.Spec.AgentHost {
-			return "worker pod IP changed"
+			return "worker pod IP changed", true
 		} else if reason := s.workerSlicePeerPruneReason(ctx, cr, res.pod, pods); reason != "" {
-			return reason
+			return reason, false
 		}
 	}
 	if cur := s.currentWorkerEndpoint(cr.Spec.AgentHost); cur != "" && cur != cr.Spec.Endpoint {
-		return "worker endpoint changed"
+		return "worker endpoint changed", false
 	}
-	return ""
+	return "", false
 }
 
 func (s *Server) workerSlicePeerPruneReason(ctx context.Context, cr *k8sv1alpha1.WorkerSession, worker0 *corev1.Pod, pods *workerSessionPodCache) string {
@@ -667,7 +667,10 @@ func (s *Server) reconcileWorkerSessionCR(ctx context.Context, store *workerSess
 		s.workerSessions.Delete(sid)
 		return false
 	}
-	if reason := s.workerSessionPruneReason(ctx, cr, pods); reason != "" {
+	if reason, podDead := s.workerSessionPruneReason(ctx, cr, pods); reason != "" {
+		if podDead {
+			s.dropWorkerEndpointForHost(ctx, cr.Spec.AgentHost)
+		}
 		s.pruneWorkerSessionCR(ctx, store, cr, reason)
 		return false
 	}
@@ -688,6 +691,52 @@ func (s *Server) reconcileWorkerSessionCR(ctx context.Context, store *workerSess
 	}
 	s.syncWorkerSessionStatus(ctx, store, cr, timing)
 	return true
+}
+
+// pruneStaleWorkerEndpoints removes cached Kubernetes worker endpoints when the
+// backing worker pod is confirmed missing, terminated, or moved to another IP
+// and no live session still references that host. Transient Kubernetes API
+// errors leave tracked endpoints untouched.
+func (s *Server) pruneStaleWorkerEndpoints(ctx context.Context, pods *workerSessionPodCache) {
+	if s.hasLocalAgent() || s.clientset == nil {
+		return
+	}
+	s.mu.RLock()
+	hosts := make([]string, 0, len(s.workerEndpoints))
+	for host := range s.workerEndpoints {
+		hosts = append(hosts, host)
+	}
+	s.mu.RUnlock()
+	if len(hosts) == 0 {
+		return
+	}
+
+	liveHosts := make(map[string]bool)
+	for _, sess := range s.workerSessions.Snapshot() {
+		if sess != nil && sess.agentHost != "" {
+			liveHosts[sess.agentHost] = true
+		}
+	}
+
+	podName := "vxpu-executor-" + workerPodID
+	res := pods.lookup(ctx, podName)
+	if res.err != nil {
+		klog.FromContext(ctx).Error(res.err, "reading worker pod while pruning stale worker endpoints", "pod", podName)
+		return
+	}
+	podDead := res.missing || res.pod.DeletionTimestamp != nil || res.pod.Status.Phase == corev1.PodFailed || res.pod.Status.Phase == corev1.PodSucceeded
+	livePodIP := ""
+	if !podDead {
+		livePodIP = res.pod.Status.PodIP
+	}
+	for _, host := range hosts {
+		if liveHosts[host] {
+			continue
+		}
+		if podDead || (livePodIP != "" && host != livePodIP) {
+			s.dropWorkerEndpointForHost(ctx, host)
+		}
+	}
 }
 
 // reconcileWorkerSessions synchronizes in-memory workerSessions with Kubernetes
@@ -727,5 +776,6 @@ func (s *Server) reconcileWorkerSessions(ctx context.Context) error {
 		}
 		return sess.cachedGen < listGen
 	})
+	s.pruneStaleWorkerEndpoints(ctx, pods)
 	return nil
 }

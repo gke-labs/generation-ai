@@ -83,18 +83,67 @@ func formatMiB(b int64) string {
 	return fmt.Sprintf("%.1f MiB", float64(b)/(1024*1024))
 }
 
+func formatBytesHuman(b int64) string {
+	switch {
+	case b <= 0:
+		return "0 B"
+	case b < 1024:
+		return fmt.Sprintf("%d B", b)
+	case b < 1024*1024:
+		return fmt.Sprintf("%.1f KiB", float64(b)/1024)
+	case b < 1024*1024*1024:
+		return fmt.Sprintf("%.1f MiB", float64(b)/(1024*1024))
+	default:
+		return fmt.Sprintf("%.2f GiB", float64(b)/(1024*1024*1024))
+	}
+}
+
+func memoryTierLabel(tier pb.MemoryTier) string {
+	switch tier {
+	case pb.MemoryTier_MEMORY_TIER_DEVICE:
+		return "Device"
+	case pb.MemoryTier_MEMORY_TIER_HOST:
+		return "Host RAM"
+	case pb.MemoryTier_MEMORY_TIER_DISK:
+		return "Local Disk"
+	case pb.MemoryTier_MEMORY_TIER_BLOB:
+		return "Shared Blobs"
+	case pb.MemoryTier_MEMORY_TIER_DROPPED:
+		return "Dropped Lineage"
+	default:
+		return "Unknown"
+	}
+}
+
+func workerDeviceCategory(device string) string {
+	dev := strings.ToLower(strings.TrimSpace(device))
+	switch {
+	case strings.HasPrefix(dev, "cuda"):
+		return "cuda"
+	case strings.HasPrefix(dev, "xla"), strings.HasPrefix(dev, "tpu"):
+		return "tpu"
+	case strings.HasPrefix(dev, "cpu"):
+		return "cpu"
+	default:
+		return ""
+	}
+}
+
 var mgmtIndexTemplate = template.Must(template.New("mgmt-index").Funcs(template.FuncMap{
-	"formatPhase":      phaseLabel,
-	"phaseClass":       phaseClass,
-	"shortHash":        shortHash,
-	"pathEscape":       url.PathEscape,
-	"formatBytesGB":    formatBytesGB,
-	"formatNum":        formatCompactFloat,
-	"formatBytesMiB":   formatMiB,
-	"deviceBadgeLabel": deviceBadgeLabel,
-	"deviceBadgeClass": deviceBadgeClass,
-	"hardwareLabel":    hardwareSummaryLabel,
-	"instanceDevice":   instanceDevice,
+	"formatPhase":          phaseLabel,
+	"phaseClass":           phaseClass,
+	"shortHash":            shortHash,
+	"pathEscape":           url.PathEscape,
+	"formatBytesGB":        formatBytesGB,
+	"formatBytesHuman":     formatBytesHuman,
+	"formatNum":            formatCompactFloat,
+	"formatBytesMiB":       formatMiB,
+	"deviceBadgeLabel":     deviceBadgeLabel,
+	"deviceBadgeClass":     deviceBadgeClass,
+	"hardwareLabel":        hardwareSummaryLabel,
+	"instanceDevice":       instanceDevice,
+	"memoryTierLabel":      memoryTierLabel,
+	"workerDeviceCategory": workerDeviceCategory,
 	"formatFloat": func(v float64, decimals int) string {
 		return fmt.Sprintf(fmt.Sprintf("%%.%df", decimals), v)
 	},
@@ -246,12 +295,14 @@ var (
 )
 
 // ManagementHandler returns a read-only HTTP handler for the router management UI.
-// It serves the Models & Active Executors home page at GET /, each model's detail
-// page (with predicted and measured benchmarks) at GET /models/{slug}, per-hardware
-// execution plans at GET /models/{slug}/plans/{machine}, each instance's EXPLAIN
-// plan tree at GET /instances/{key}/plan, and per-instance catalog hardware
-// estimates at GET /instances/{key}/estimates. Every URL returns HTML by default
-// and protobuf JSON when requested with Accept: application/json.
+// It serves the Models, Active Executors & Tensor Workers home page at GET /
+// (querying active workers concurrently with a bounded timeout when present),
+// each model's detail page (with predicted and measured benchmarks) at
+// GET /models/{slug}, per-hardware execution plans at
+// GET /models/{slug}/plans/{machine}, each instance's EXPLAIN plan tree at
+// GET /instances/{key}/plan, and per-instance catalog hardware estimates at
+// GET /instances/{key}/estimates. Every URL returns HTML by default and
+// protobuf JSON when requested with Accept: application/json.
 func (s *Server) ManagementHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", s.handleMgmtIndex)
@@ -330,7 +381,7 @@ func (s *Server) liveInstanceModelName(key string) string {
 }
 
 func (s *Server) liveModelSlug(ctx context.Context, modelName string) string {
-	for _, m := range s.routerStatus(ctx).GetModels() {
+	for _, m := range s.fleetStatus(ctx).GetModels() {
 		if m.GetModel() == modelName && m.GetSlug() != "" {
 			return m.GetSlug()
 		}
@@ -441,13 +492,14 @@ func probeDevice(p *pb.Probe) string {
 }
 
 // RouterStatus returns a point-in-time read-only snapshot of registered and active
-// models alongside each physical instance's status. It reads strictly from
-// in-memory state and never holds locks across network or Kubernetes API calls.
+// models, physical executor instances, and active TensorWorker pods. It never
+// holds Server.mu across network or Kubernetes API calls and queries active
+// workers concurrently with a bounded per-worker timeout.
 func (s *Server) RouterStatus() *pb.RouterStatus {
 	return s.routerStatus(context.Background())
 }
 
-func (s *Server) routerStatus(ctx context.Context) *pb.RouterStatus {
+func (s *Server) fleetStatus(ctx context.Context) *pb.RouterStatus {
 	var reconcilerSnaps []InstanceSnapshot
 	if s.reconciler != nil {
 		reconcilerSnaps = s.reconciler.Snapshot()
@@ -460,6 +512,12 @@ func (s *Server) routerStatus(ctx context.Context) *pb.RouterStatus {
 		Models:    models,
 		Instances: instances,
 	}
+}
+
+func (s *Server) routerStatus(ctx context.Context) *pb.RouterStatus {
+	st := s.fleetStatus(ctx)
+	st.Workers = s.queryWorkerStatuses(ctx)
+	return st
 }
 
 func (s *Server) populateFleetModelSummaries(ctx context.Context, models []*pb.FleetModel, instances []*pb.FleetInstance) {

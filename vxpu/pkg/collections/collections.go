@@ -15,7 +15,10 @@
 // Package collections provides synchronized collection types for concurrent use.
 package collections
 
-import "sync"
+import (
+	"maps"
+	"sync"
+)
 
 // ConcurrentHashMap is a generic hash map that synchronizes its own operations.
 // Callers can read and write keys concurrently without holding an external lock.
@@ -78,4 +81,11 @@ func (m *ConcurrentHashMap[K, V]) DeleteFunc(fn func(K, V) bool) {
 			delete(m.entries, k)
 		}
 	}
+}
+
+// Snapshot returns a shallow copy of the current key-value entries.
+func (m *ConcurrentHashMap[K, V]) Snapshot() map[K]V {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return maps.Clone(m.entries)
 }

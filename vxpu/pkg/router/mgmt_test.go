@@ -1893,3 +1893,103 @@ func TestBuildModeledHardwareTree_MatchesExecutorCPUPlanHash(t *testing.T) {
 		t.Fatalf("buildModeledHardwareTree planHash = %q, want executor planHash %q (uncapped=%q)", gotHash, execPlan.GetPlanHash(), uncappedPlan.GetPlanHash())
 	}
 }
+
+func TestMgmtIndexWorkerStatusAndGracefulDegradation(t *testing.T) {
+	deviceBudget := int64(256 * 1024 * 1024)
+
+	healthyWorker := newFakeTensorWorker()
+	healthyWorker.statusResp = &pb.GetWorkerStatusResponse{
+		Device:              "cuda:0",
+		ActiveSessions:      2,
+		SharedDeviceWeights: 4,
+		Tiers: []*pb.MemoryTierInfo{
+			{
+				Tier:        pb.MemoryTier_MEMORY_TIER_DEVICE,
+				UsedBytes:   128 * 1024 * 1024,
+				BudgetBytes: &deviceBudget,
+				HandleCount: 6,
+			},
+			{
+				Tier:        pb.MemoryTier_MEMORY_TIER_DROPPED,
+				UsedBytes:   0,
+				HandleCount: 2,
+				Evictions:   3,
+				Faults:      1,
+			},
+		},
+	}
+	healthyAddr := startFakeWorkerServer(t, healthyWorker)
+
+	slowBlock := make(chan struct{})
+	t.Cleanup(func() { close(slowBlock) })
+	slowWorker := newFakeTensorWorker()
+	slowWorker.statusBlock = slowBlock
+	slowAddr := startFakeWorkerServer(t, slowWorker)
+
+	s, _ := newTestMgmtServer(t)
+	s.workerStatusTimeout = 150 * time.Millisecond
+	s.workerEndpoints = map[string]string{
+		"10.0.0.1": healthyAddr,
+		"10.0.0.2": slowAddr,
+	}
+	now := time.Now()
+	s.workerSessions.Put("sess-1", newWorkerSession(healthyAddr, "10.0.0.1", "vxpu-worker-a", "cuda:0", time.Hour, now, now))
+	s.workerSessions.Put("sess-2", newWorkerSession(slowAddr, "10.0.0.2", "vxpu-worker-b", "cuda:0", time.Hour, now, now))
+
+	h := s.ManagementHandler()
+
+	// Verify Accept: application/json returns live occupancy for the healthy
+	// worker and degrades gracefully within the bounded timeout for the slow worker.
+	start := time.Now()
+	reqJSON := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqJSON.Header.Set("Accept", "application/json")
+	recJSON := httptest.NewRecorder()
+	h.ServeHTTP(recJSON, reqJSON)
+	elapsed := time.Since(start)
+
+	if recJSON.Code != http.StatusOK {
+		t.Fatalf("GET / JSON status = %d, want 200: %s", recJSON.Code, recJSON.Body.String())
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("GET / JSON took %v, expected bounded timeout near 150ms", elapsed)
+	}
+
+	var st pb.RouterStatus
+	if err := protojson.Unmarshal(recJSON.Body.Bytes(), &st); err != nil {
+		t.Fatalf("protojson.Unmarshal RouterStatus: %v\n%s", err, recJSON.Body.String())
+	}
+	if len(st.GetWorkers()) != 2 {
+		t.Fatalf("len(RouterStatus.Workers) = %d, want 2: %+v", len(st.GetWorkers()), st.GetWorkers())
+	}
+
+	wHealthy := st.GetWorkers()[0]
+	if wHealthy.GetPodName() != "vxpu-worker-a" || wHealthy.GetEndpoint() != healthyAddr || wHealthy.GetLastError() != "" {
+		t.Fatalf("unexpected healthy worker identity/error: %+v", wHealthy)
+	}
+	if wHealthy.GetDevice() != "cuda:0" || wHealthy.GetActiveSessions() != 2 || wHealthy.GetSharedDeviceWeights() != 4 {
+		t.Fatalf("healthy worker summary = (device=%q, sessions=%d, shared=%d), want (cuda:0, 2, 4)",
+			wHealthy.GetDevice(), wHealthy.GetActiveSessions(), wHealthy.GetSharedDeviceWeights())
+	}
+	if len(wHealthy.GetTiers()) != 2 || wHealthy.GetTiers()[0].GetUsedBytes() != 128*1024*1024 || wHealthy.GetTiers()[0].GetBudgetBytes() != deviceBudget || wHealthy.GetTiers()[1].BudgetBytes != nil {
+		t.Fatalf("unexpected healthy worker tiers: %+v", wHealthy.GetTiers())
+	}
+
+	wSlow := st.GetWorkers()[1]
+	if wSlow.GetPodName() != "vxpu-worker-b" || wSlow.GetEndpoint() != slowAddr || wSlow.GetLastError() == "" || wSlow.GetActiveSessions() != 1 {
+		t.Fatalf("unexpected slow worker fallback: %+v", wSlow)
+	}
+
+	// Verify HTML renders the dynamic worker identities, formatted occupancy, and timeout error.
+	reqHTML := httptest.NewRequest(http.MethodGet, "/", nil)
+	recHTML := httptest.NewRecorder()
+	h.ServeHTTP(recHTML, reqHTML)
+	if recHTML.Code != http.StatusOK {
+		t.Fatalf("GET / HTML status = %d, want 200", recHTML.Code)
+	}
+	body := recHTML.Body.String()
+	for _, want := range []string{"vxpu-worker-a", "vxpu-worker-b", "128.0 MiB / 256.0 MiB", "DeadlineExceeded"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("GET / HTML missing %q", want)
+		}
+	}
+}

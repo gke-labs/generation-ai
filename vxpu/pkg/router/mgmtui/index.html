@@ -161,6 +161,8 @@
     background: var(--surface-2);
   }
   .bench-meta { display: flex; flex-wrap: wrap; gap: 10px; font-size: 12px; color: var(--muted); }
+  .tier-list { display: flex; flex-direction: column; gap: 3px; }
+  .tier-item { display: flex; flex-wrap: wrap; gap: 6px; font-size: 12px; }
   footer { margin-top: 24px; color: var(--muted); font-size: 12px; }
 </style>
 </head>
@@ -181,12 +183,13 @@
 
   <header>
     <h1>vXPU Router</h1>
-    <div class="subtitle">Read-only management view &middot; {{len .Models}} models &middot; {{len .Instances}} active executors</div>
+    <div class="subtitle">Read-only management view &middot; {{len .Models}} models &middot; {{len .Instances}} active executors{{if and .Status .Status.Workers}} &middot; {{len .Status.Workers}} tensor workers{{end}}</div>
   </header>
 
   <nav class="top-nav" aria-label="Primary sections">
     <a class="nav-pill" href="#models">Models <span class="nav-count">{{len .Models}}</span></a>
     <a class="nav-pill" href="#executors">Active Executors <span class="nav-count">{{len .Instances}}</span></a>
+    <a class="nav-pill" href="#workers">Tensor Workers <span class="nav-count">{{if .Status}}{{len .Status.Workers}}{{else}}0{{end}}</span></a>
     {{if .Benchmarks}}<a class="nav-pill" href="#benchmarks">Measured Benchmarks <span class="nav-count">{{len .Benchmarks}}</span></a>{{end}}
   </nav>
 
@@ -355,6 +358,73 @@
       </table>
       {{else}}
       <div class="empty">No active executors tracked by the reconciler.</div>
+      {{end}}
+    </div>
+  </section>
+
+  <section id="workers">
+    <h2>Tensor Workers</h2>
+    <div class="card">
+      {{if and .Status .Status.Workers}}
+      <table>
+        <thead>
+          <tr>
+            <th>Worker</th>
+            <th>Device</th>
+            <th class="num">Sessions</th>
+            <th>Memory Tiers</th>
+            <th>Status</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{range .Status.Workers}}
+          <tr>
+            <td>
+              {{if .PodName}}<div><strong><code>{{.PodName}}</code></strong></div>{{end}}
+              <div class="mono{{if .PodName}} muted{{end}}">{{if .Endpoint}}{{.Endpoint}}{{else}}&mdash;{{end}}</div>
+              {{if .AgentHost}}<div class="muted mono">agent {{.AgentHost}}</div>{{end}}
+            </td>
+            <td>
+              {{$wdev := workerDeviceCategory .Device}}
+              {{if .Device}}
+                <div>{{if deviceBadgeLabel $wdev}}<span class="badge {{deviceBadgeClass $wdev}}">{{deviceBadgeLabel $wdev}}</span> {{end}}<code>{{.Device}}</code></div>
+              {{else}}
+                <span class="muted">&mdash;</span>
+              {{end}}
+            </td>
+            <td class="num mono">
+              <div>{{.ActiveSessions}}</div>
+              {{if gt .SharedDeviceWeights 0}}<div class="muted">{{.SharedDeviceWeights}} shared weights</div>{{end}}
+            </td>
+            <td class="mono">
+              {{if .Tiers}}
+              <div class="tier-list">
+                {{range .Tiers}}
+                <div class="tier-item">
+                  <span>{{memoryTierLabel .Tier}}</span>
+                  <span>{{formatBytesHuman .UsedBytes}}{{if .BudgetBytes}} / {{formatBytesHuman .GetBudgetBytes}}{{end}}</span>
+                  <span class="muted">({{.HandleCount}} handles{{if gt .Evictions 0}}, {{.Evictions}} evict{{end}}{{if gt .Faults 0}}, {{.Faults}} fault{{end}})</span>
+                </div>
+                {{end}}
+              </div>
+              {{else}}
+              <span class="muted">&mdash;</span>
+              {{end}}
+            </td>
+            <td>
+              {{if .LastError}}
+                <div><span class="badge phase-failed">error</span></div>
+                <div class="err">{{.LastError}}</div>
+              {{else}}
+                <span class="badge phase-passed">online</span>
+              {{end}}
+            </td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+      {{else}}
+      <div class="empty">No active tensor workers.</div>
       {{end}}
     </div>
   </section>

@@ -15,13 +15,17 @@
 package router
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -53,6 +57,10 @@ const (
 	// workerDiagnosticTimeout bounds the single GetProcess lookup made when
 	// CreateSession fails on the worker RPC.
 	workerDiagnosticTimeout = 5 * time.Second
+
+	// defaultWorkerStatusTimeout bounds each live GetWorkerStatus RPC made while
+	// assembling RouterStatus so slow or unreachable workers degrade gracefully.
+	defaultWorkerStatusTimeout = 2 * time.Second
 )
 
 // workerSession records the backend worker target and metadata for an active TensorWorker session.
@@ -109,6 +117,135 @@ func (s *Server) createWorkerTimeout() time.Duration {
 		return s.workerCreateTimeout
 	}
 	return defaultWorkerCreateTimeout
+}
+
+func (s *Server) workerStatusRPCTimeout() time.Duration {
+	if s.workerStatusTimeout > 0 {
+		return s.workerStatusTimeout
+	}
+	return defaultWorkerStatusTimeout
+}
+
+type workerTarget struct {
+	// podName is the Kubernetes Pod hosting the worker, or empty in local-agent mode.
+	podName string
+	// agentHost is the vxpu-agent address supervising the worker process.
+	agentHost string
+	// endpoint is the gRPC address of the TensorWorker process.
+	endpoint string
+	// routerSessions is the number of live sessions the router currently tracks for endpoint.
+	routerSessions int32
+}
+
+func (s *Server) snapshotWorkerTargets() []workerTarget {
+	s.mu.RLock()
+	endpoints := maps.Clone(s.workerEndpoints)
+	s.mu.RUnlock()
+
+	sessions := s.workerSessions.Snapshot()
+	byEndpoint := make(map[string]*workerTarget, len(endpoints))
+	getOrAdd := func(endpoint, agentHost string) *workerTarget {
+		t, ok := byEndpoint[endpoint]
+		if !ok {
+			t = &workerTarget{agentHost: agentHost, endpoint: endpoint}
+			byEndpoint[endpoint] = t
+			return t
+		}
+		if t.agentHost == "" || (agentHost != "" && agentHost < t.agentHost) {
+			t.agentHost = agentHost
+		}
+		return t
+	}
+	for agentHost, endpoint := range endpoints {
+		if endpoint != "" {
+			getOrAdd(endpoint, agentHost)
+		}
+	}
+	for _, sess := range sessions {
+		if sess == nil || sess.endpoint == "" {
+			continue
+		}
+		t := getOrAdd(sess.endpoint, sess.agentHost)
+		t.routerSessions++
+		if t.podName == "" && sess.podName != "" {
+			t.podName = sess.podName
+		}
+	}
+	if len(byEndpoint) == 0 {
+		return nil
+	}
+
+	singlePodFallback := len(byEndpoint) == 1 && !s.hasLocalAgent() && s.clientset != nil
+	targets := make([]workerTarget, 0, len(byEndpoint))
+	for _, t := range byEndpoint {
+		if t.podName == "" && singlePodFallback {
+			t.podName = "vxpu-executor-" + workerPodID
+		}
+		targets = append(targets, *t)
+	}
+	slices.SortFunc(targets, func(a, b workerTarget) int {
+		return cmp.Or(
+			cmp.Compare(a.podName, b.podName),
+			cmp.Compare(a.endpoint, b.endpoint),
+			cmp.Compare(a.agentHost, b.agentHost),
+		)
+	})
+	return targets
+}
+
+func formatWorkerStatusError(err error) string {
+	if st, ok := status.FromError(err); ok {
+		return fmt.Sprintf("%s: %s", st.Code(), st.Message())
+	}
+	return err.Error()
+}
+
+// queryWorkerStatuses queries GetWorkerStatus concurrently across every active
+// TensorWorker endpoint known to the router with a bounded per-worker timeout.
+// It never holds Server.mu across RPCs and records per-worker failures in
+// WorkerPodInfo.LastError instead of failing the caller.
+func (s *Server) queryWorkerStatuses(ctx context.Context) []*pb.WorkerPodInfo {
+	targets := s.snapshotWorkerTargets()
+	if len(targets) == 0 {
+		return nil
+	}
+
+	timeout := s.workerStatusRPCTimeout()
+	results := make([]*pb.WorkerPodInfo, len(targets))
+	var wg sync.WaitGroup
+	for i, target := range targets {
+		wg.Add(1)
+		go func(idx int, tgt workerTarget) {
+			defer wg.Done()
+			info := &pb.WorkerPodInfo{
+				PodName:        tgt.podName,
+				AgentHost:      tgt.agentHost,
+				Endpoint:       tgt.endpoint,
+				ActiveSessions: tgt.routerSessions,
+			}
+			conn, err := s.workerConn(tgt.endpoint)
+			if err != nil {
+				info.LastError = formatWorkerStatusError(err)
+				results[idx] = info
+				return
+			}
+			callCtx, cancel := context.WithTimeout(ctx, timeout)
+			defer cancel()
+			resp, err := pb.NewTensorWorkerClient(conn).GetWorkerStatus(callCtx, &pb.GetWorkerStatusRequest{})
+			if err != nil {
+				info.LastError = formatWorkerStatusError(err)
+				results[idx] = info
+				return
+			}
+			info.Device = resp.GetDevice()
+			info.ActiveSessions = resp.GetActiveSessions()
+			info.SharedDeviceWeights = resp.GetSharedDeviceWeights()
+			info.Tiers = resp.GetTiers()
+			results[idx] = info
+		}(i, target)
+	}
+	wg.Wait()
+	return results
 }
 
 // workerConn returns a pooled gRPC connection to the TensorWorker at endpoint.
@@ -201,6 +338,29 @@ func (s *Server) recordWorkerEndpoint(ctx context.Context, agentHost, endpoint s
 	})
 	for _, sid := range dropped {
 		s.deleteWorkerSessionCR(ctx, sid)
+	}
+}
+
+// dropWorkerEndpointForHost removes any tracked worker endpoint for agentHost
+// and closes its pooled gRPC connection.
+func (s *Server) dropWorkerEndpointForHost(ctx context.Context, agentHost string) {
+	if agentHost == "" {
+		return
+	}
+	s.mu.Lock()
+	endpoint := s.workerEndpoints[agentHost]
+	delete(s.workerEndpoints, agentHost)
+	var staleConn *grpc.ClientConn
+	if endpoint != "" {
+		staleConn = s.conns[endpoint]
+		delete(s.conns, endpoint)
+	}
+	s.mu.Unlock()
+
+	if staleConn != nil {
+		if err := staleConn.Close(); err != nil {
+			klog.FromContext(ctx).Error(err, "closing dead worker connection", "endpoint", endpoint, "agent", agentHost)
+		}
 	}
 }
 

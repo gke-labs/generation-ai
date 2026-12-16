@@ -77,9 +77,10 @@ type instanceLoader struct {
 	loadHardwarePlan func(modelName, slug, machine string) (*pb.ModelHardwarePlan, bool, error)
 }
 
-// ExportStaticSite exports the router's current in-memory management UI as a
+// ExportStaticSite exports the router's current management UI as a
 // self-contained read-only static directory with subpath-safe relative links
-// and protojson snapshots.
+// and protojson snapshots, querying active workers with a bounded timeout when
+// present.
 func (s *Server) ExportStaticSite(dir string, meta *pb.StaticSnapshotMetadata) error {
 	ctx := context.Background()
 	st := s.RouterStatus()
