@@ -180,6 +180,94 @@ class TestWorkerCodec(unittest.TestCase):
         self.assertEqual(res_tuple.sequence_val.items[0].WhichOneof("kind"), "tensor")
         self.assertEqual(res_tuple.sequence_val.items[1].float_val, 3.5)
 
+    def test_non_cpu_cuda_read_only_aliasing(self) -> None:
+        meta = torch.device("meta")
+        session = worker_server._Session(session_id="s-meta", device=meta)  # pyright: ignore[reportPrivateUsage]
+        ro = torch.empty((2, 4), dtype=torch.float32, device=meta)
+        mut = torch.empty((2, 4), dtype=torch.float32, device=meta)
+        other = torch.empty((2, 4), dtype=torch.float32, device=meta)
+        mut_i = torch.empty((2, 4), dtype=torch.int64, device=meta)
+
+        cases: list[tuple[str, list[object], dict[str, object], list[bool]]] = [
+            ("aten.add_.Tensor", [mut, ro], {}, [False]),
+            ("aten.add", [ro, other], {"out": mut}, [False]),
+            ("aten.sort.values", [ro], {"values": mut, "indices": mut_i}, [False, False]),
+            ("aten.view.default", [ro, [4, 2]], {}, [True]),
+            ("aten.split.Tensor", [ro, 2, 1], {}, [True, True]),
+        ]
+        for op_name, args, kwargs, want in cases:
+            op_fn = worker_server.resolve_op(op_name)
+            aliasing = worker_server._reject_read_only_mutation(  # pyright: ignore[reportPrivateUsage]
+                op_name, op_fn, args, kwargs, [ro]
+            )
+            res = worker_server.encode_result(
+                op_fn(*args, **kwargs), session, enforce_budget=False, ro_sources=[ro], return_aliasing=aliasing
+            )
+            got = (
+                [item.tensor.read_only for item in res.sequence_val.items]
+                if res.WhichOneof("kind") == "sequence_val"
+                else [res.tensor.read_only]
+            )
+            self.assertEqual(got, want, msg=op_name)
+
+        # Mixed multi-output op where only output 0 shares an alias set with the read-only input.
+        dual_aliasing = worker_server._reject_read_only_mutation(  # pyright: ignore[reportPrivateUsage]
+            "aten._unpack_dual.default", worker_server.resolve_op("aten._unpack_dual.default"), [ro, 0], {}, [ro]
+        )
+        dual_res = worker_server.encode_result(
+            (torch.empty((2, 4), dtype=torch.float32, device=meta), other),
+            session,
+            enforce_budget=False,
+            ro_sources=[ro],
+            return_aliasing=dual_aliasing,
+        )
+        self.assertEqual([item.tensor.read_only for item in dual_res.sequence_val.items], [True, False])
+
+        for op_name, args in [("aten.add_.Tensor", [ro, mut]), ("aten._foreach_add_.Scalar", [[mut, ro], 1.0])]:
+            with self.assertRaises(worker_server._ReadOnlyTensorError, msg=op_name):  # pyright: ignore[reportPrivateUsage]
+                worker_server._reject_read_only_mutation(  # pyright: ignore[reportPrivateUsage]
+                    op_name, worker_server.resolve_op(op_name), args, {}, [ro]
+                )
+
+        def slot(idx: int) -> worker_pb2.OpArg:
+            return worker_pb2.OpArg(value_slot=idx)
+
+        def run_fn(
+            ops: list[worker_pb2.FunctionOp],
+            inputs: list[tuple[torch.Tensor, bool]],
+            output_slots: list[int],
+        ) -> list[bool]:
+            compiled = worker_server.compile_function(
+                worker_pb2.DefineFunctionRequest(
+                    name="fn", num_inputs=len(inputs), ops=ops, output_slots=output_slots
+                ),
+                meta,
+            )
+            resident = [worker_memory.ResidentTensor(tensor=t, read_only=r) for t, r in inputs]
+            return [e.read_only for e in worker_server.execute_function(compiled, resident)]
+
+        add_ops = [
+            worker_pb2.FunctionOp(op="aten.add_.Tensor", args=[slot(0), slot(1)]),
+            worker_pb2.FunctionOp(op="aten.add_.Tensor", args=[slot(2), slot(1)]),
+        ]
+        split_op = worker_pb2.FunctionOp(
+            op="aten.split.Tensor",
+            args=[slot(0), worker_pb2.OpArg(int_val=2), worker_pb2.OpArg(int_val=1)],
+            unpack_outputs=2,
+        )
+        sort_op = worker_pb2.FunctionOp(
+            op="aten.sort.values",
+            args=[slot(0)],
+            kwargs=[
+                worker_pb2.NamedOpArg(name="values", value=slot(1)),
+                worker_pb2.NamedOpArg(name="indices", value=slot(2)),
+            ],
+            unpack_outputs=2,
+        )
+        self.assertEqual(run_fn(add_ops, [(mut, False), (ro, True)], [3]), [False])
+        self.assertEqual(run_fn([split_op], [(ro, True)], [1, 2]), [True, True])
+        self.assertEqual(run_fn([sort_op], [(ro, True), (mut, False), (mut_i, False)], [3, 4]), [False, False])
+
 
 @unittest.skipUnless(_has_torch, "requires torch")
 class TestWorkerServicerGRPC(unittest.TestCase):
