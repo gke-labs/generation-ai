@@ -1163,9 +1163,17 @@ non-aliasing operator or op-graph function, the worker records its producer
 recipe, its input handles with their version numbers, and its measured compute
 duration without retaining tensor references. On CUDA sessions the worker
 records stream events and resolves elapsed GPU time lazily during eviction so
-the execution path avoids synchronization. Non-deterministic operators such as
-`aten.randn`, `aten.dropout`, and uninitialized `aten.empty` factories carry no
-lineage and always swap. Under memory pressure or idle spilling, the worker
+the execution path avoids synchronization. For seeded random operators tagged
+`torch.Tag.nondeterministic_seeded` on CPU or CUDA, the worker snapshots the
+default generator state for the op's device under a worker-wide RNG lock before
+execution. During recomputation, the worker restores that snapshot in a scoped
+block and puts back the live RNG state on exit so subsequent random calls see an
+unchanged stream. On CUDA, `torch.cuda.get_rng_state` and
+`torch.cuda.set_rng_state` touch only host-side state and avoid GPU
+synchronization. Operators tagged `torch.Tag.nondeterministic_bitwise`, calls
+with an explicit external `torch.Generator`, XLA/TPU seeded operators, aliasing
+wrappers such as `aten.dropout`, and uninitialized `aten.empty` factories carry
+no lineage and always swap. Under memory pressure or idle spilling, the worker
 compares the estimated round-trip swap cost against the total recomputation
 cost, including any reload or recursive recomputation cost for non-resident
 inputs. When recomputation is cheaper and the chain of consecutive dropped

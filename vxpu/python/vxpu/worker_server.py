@@ -196,17 +196,18 @@ def _is_op_overload(obj: object) -> TypeGuard[_OpOverload]:
 
 
 _NON_REMAT_VXPU_OPS: frozenset[str] = frozenset({"allreduce"})
-_NONDET_TAGS: frozenset[object] = frozenset({
-    torch.Tag.nondeterministic_seeded,
-    torch.Tag.nondeterministic_bitwise,
-})
+_RngSnapshot = tuple[tuple[torch.device, torch.Tensor], ...]
+_RNG_LOCK = threading.Lock()
+_DYNAMIC_SLOT = object()
 
 
 @dataclass(frozen=True)
 class _OpTraits:
-    """Static determinism, mutation, and aliasing properties for a resolved operator."""
+    """Static determinism, RNG, mutation, and aliasing properties for a resolved operator."""
 
     deterministic: bool
+    seeded_rng: bool
+    uses_rng: bool
     write_arg_indices: frozenset[int]
     write_kwarg_names: frozenset[str]
     mutates_all_inputs: bool
@@ -224,16 +225,17 @@ def _inspect_op(op_name: str, op_fn: Callable[..., object]) -> _OpTraits:
         else []
     )
     if not overloads:
-        return _OpTraits(False, frozenset(), frozenset(), True, True, True)
+        return _OpTraits(False, False, False, frozenset(), frozenset(), True, True, True)
 
     parts = op_name.split(".")
     ns, base = (parts[0], parts[1]) if len(parts) >= 2 else ("", "")
     write_indices: set[int] = set()
     write_names: set[str] = set()
-    nondet = mutates_all = may_alias = False
+    has_seeded = has_bitwise = mutates_all = may_alias = False
     all_mutable = True
     for ov in overloads:
-        nondet = nondet or any(t in _NONDET_TAGS for t in ov.tags)
+        has_seeded = has_seeded or torch.Tag.nondeterministic_seeded in ov.tags
+        has_bitwise = has_bitwise or torch.Tag.nondeterministic_bitwise in ov.tags
         if torch.Tag.maybe_aliasing_or_mutating in ov.tags:
             mutates_all = may_alias = True
         schema = ov._schema  # pyright: ignore[reportPrivateUsage]
@@ -245,19 +247,149 @@ def _inspect_op(op_name: str, op_fn: Callable[..., object]) -> _OpTraits:
                 write_names.add(arg.name)
         may_alias = may_alias or any(ret.alias_info is not None for ret in schema.returns)
 
-    deterministic = (
-        not nondet
+    remat_allowed = (
+        not has_bitwise
         and not base.startswith(("empty", "new_empty", "_empty_"))
         and not (ns == "vxpu" and base in _NON_REMAT_VXPU_OPS)
     )
     return _OpTraits(
-        deterministic,
-        frozenset(write_indices),
-        frozenset(write_names),
-        mutates_all,
-        all_mutable or base.endswith("_"),
-        may_alias,
+        deterministic=remat_allowed and not has_seeded,
+        seeded_rng=remat_allowed and has_seeded,
+        uses_rng=has_seeded,
+        write_arg_indices=frozenset(write_indices),
+        write_kwarg_names=frozenset(write_names),
+        mutates_all_inputs=mutates_all,
+        always_mutating=all_mutable or base.endswith("_"),
+        may_alias=may_alias,
     )
+
+
+def _parse_rng_device(val: object) -> torch.device | None:
+    """Parses a torch.device, str, or int into a canonical CPU/CUDA device, or None if unsupported."""
+    if isinstance(val, torch.device):
+        dev = val
+    elif isinstance(val, str) or (isinstance(val, int) and not isinstance(val, bool)):
+        try:
+            dev = torch.device(val)
+        except (RuntimeError, ValueError):
+            return None
+    else:
+        return None
+    if dev.type == "cpu":
+        return torch.device("cpu")
+    if dev.type == "cuda" and torch.cuda.is_available():
+        idx = dev.index if ":" in str(dev) else torch.cuda.current_device()
+        if 0 <= idx < torch.cuda.device_count():
+            return torch.device("cuda", idx)
+    return None
+
+
+def _capture_rng_states(devices: Sequence[torch.device]) -> _RngSnapshot:
+    return tuple(
+        (d, torch.get_rng_state() if d.type == "cpu" else torch.cuda.get_rng_state(d))
+        for d in devices
+    )
+
+
+def _run_with_rng_snapshot(snapshot: _RngSnapshot, fn: Callable[[], _T]) -> _T:
+    """Runs fn under a restored RNG snapshot and restores live RNG state before returning."""
+    with _RNG_LOCK:
+        saved = _capture_rng_states([dev for dev, _ in snapshot])
+        try:
+            for dev, state in snapshot:
+                torch.set_rng_state(state) if dev.type == "cpu" else torch.cuda.set_rng_state(state, dev)
+            return fn()
+        finally:
+            for dev, state in saved:
+                torch.set_rng_state(state) if dev.type == "cpu" else torch.cuda.set_rng_state(state, dev)
+
+
+def _timed_exec(
+    device: torch.device,
+    measure: bool,
+    uses_rng: bool,
+    rng_devices: tuple[torch.device, ...] | None,
+    fn: Callable[[], _T],
+) -> tuple[_T, worker_stats.OpTimer | None, _RngSnapshot]:
+    """Runs fn with optional timing and, for RNG ops, under _RNG_LOCK with state capture."""
+    with _RNG_LOCK if uses_rng else contextlib.nullcontext():
+        snapshot = _capture_rng_states(rng_devices) if uses_rng and rng_devices else ()
+        timer = worker_stats.OpTimer(device) if measure else None
+        out = fn()
+        if timer is not None:
+            timer.stop()
+    return out, timer, snapshot
+
+
+def _contains_generator(value: object) -> bool:
+    return isinstance(value, torch.Generator) or (
+        (_is_object_tuple(value) or _is_object_list(value))
+        and any(_contains_generator(item) for item in value)
+    )
+
+
+def _normalize_rng_devices(devices: Sequence[torch.device]) -> tuple[torch.device, ...] | None:
+    normalized: set[torch.device] = set()
+    for dev in devices:
+        norm = _parse_rng_device(dev)
+        if norm is None:
+            return None
+        normalized.add(norm)
+    return tuple(sorted(normalized, key=lambda d: (d.type, -1 if d.type == "cpu" else d.index)))
+
+
+def _extract_schema_devices(
+    op_fn: Callable[..., object],
+    args: Sequence[object],
+    kwargs: Mapping[str, object],
+) -> tuple[list[torch.device], bool] | None:
+    """Extracts CPU/CUDA devices bound to Device schema params and flags unspecified ones."""
+    if any(_contains_generator(v) for v in (*args, *kwargs.values())):
+        return None
+    devices: list[torch.device] = []
+    unspecified = False
+    for schema in _candidate_schemas(op_fn, args, kwargs):
+        pos_idx = 0
+        for param in schema.arguments:
+            is_pos = not param.kwarg_only
+            if str(param.type) in ("Device", "Optional[Device]"):
+                val = args[pos_idx] if is_pos and pos_idx < len(args) else kwargs.get(param.name)
+                if val is None:
+                    unspecified = True
+                elif (norm := _parse_rng_device(val)) is None:
+                    return None
+                else:
+                    devices.append(norm)
+            if is_pos:
+                pos_idx += 1
+    return devices, unspecified
+
+
+def _op_rng_devices(
+    op_fn: Callable[..., object],
+    args: Sequence[object],
+    kwargs: Mapping[str, object],
+    input_tensors: Sequence[torch.Tensor],
+) -> tuple[torch.device, ...] | None:
+    """Returns canonical CPU/CUDA devices whose default RNG an op uses, or None to opt out."""
+    extracted = _extract_schema_devices(op_fn, args, kwargs)
+    if extracted is None:
+        return None
+    raw = extracted[0] or ([t.device for t in input_tensors] if input_tensors else [torch.get_default_device()])
+    return _normalize_rng_devices(raw)
+
+
+def _collect_tensor_devices(value: object, out: set[torch.device]) -> None:
+    if isinstance(value, torch.Tensor):
+        out.add(value.device)
+    elif _is_object_tuple(value) or _is_object_list(value):
+        for item in value:
+            _collect_tensor_devices(item, out)
+
+
+def _devices_within_snapshot(observed: set[torch.device], snapshot: _RngSnapshot) -> bool:
+    allowed = {dev for dev, _ in snapshot}
+    return all(_parse_rng_device(d) in allowed for d in observed)
 
 
 def _ensure_vxpu_ops_loaded() -> None:
@@ -756,6 +888,18 @@ class _SessionFunction(Protocol):
     def deterministic(self) -> bool: ...
 
     @property
+    def seeded_rng(self) -> bool: ...
+
+    @property
+    def uses_rng(self) -> bool: ...
+
+    @property
+    def literal_devices(self) -> tuple[torch.device, ...]: ...
+
+    @property
+    def rng_uses_default_device(self) -> bool: ...
+
+    @property
     def mutates_input_slots(self) -> tuple[int, ...]: ...
 
     @property
@@ -769,6 +913,8 @@ class _SessionFunction(Protocol):
     def execute(
         self,
         inputs: Sequence[worker_memory.ResidentTensor],
+        *,
+        observed_devices: set[torch.device] | None = None,
     ) -> list[worker_memory.ResidentTensor]: ...
 
     def execute_with_prefetch(
@@ -790,6 +936,10 @@ class _CompiledFunction:
     ops: tuple[_CompiledOp, ...]
     output_slots: tuple[int, ...]
     deterministic: bool = False
+    seeded_rng: bool = False
+    uses_rng: bool = False
+    literal_devices: tuple[torch.device, ...] = ()
+    rng_uses_default_device: bool = False
     mutates_input_slots: tuple[int, ...] = ()
     aliased_output_indices: frozenset[int] = frozenset()
     passthrough_input_slots: tuple[int, ...] = ()
@@ -835,8 +985,10 @@ class _CompiledFunction:
     def execute(
         self,
         inputs: Sequence[worker_memory.ResidentTensor],
+        *,
+        observed_devices: set[torch.device] | None = None,
     ) -> list[worker_memory.ResidentTensor]:
-        return execute_function(self, inputs)
+        return execute_function(self, inputs, observed_devices=observed_devices)
 
     def execute_with_prefetch(
         self,
@@ -940,6 +1092,10 @@ class _AOTIPackageFunction:
     _loader: aoti.PackageLoader | None
     _out_spec: pytree.TreeSpec
     deterministic: bool = False
+    seeded_rng: bool = False
+    uses_rng: bool = False
+    literal_devices: tuple[torch.device, ...] = ()
+    rng_uses_default_device: bool = False
     aliased_output_indices: frozenset[int] = frozenset()
 
     @property
@@ -988,6 +1144,8 @@ class _AOTIPackageFunction:
     def execute(
         self,
         inputs: Sequence[worker_memory.ResidentTensor],
+        *,
+        observed_devices: set[torch.device] | None = None,
     ) -> list[worker_memory.ResidentTensor]:
         loader = self._loader
         if loader is None:
@@ -1039,6 +1197,10 @@ class _ServingStepFunction:
     name: str
     step_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None
     deterministic: bool = False
+    seeded_rng: bool = False
+    uses_rng: bool = False
+    literal_devices: tuple[torch.device, ...] = ()
+    rng_uses_default_device: bool = False
     mutates_input_slots: tuple[int, ...] = ()
     aliased_output_indices: frozenset[int] = frozenset()
 
@@ -1066,6 +1228,8 @@ class _ServingStepFunction:
     def execute(
         self,
         inputs: Sequence[worker_memory.ResidentTensor],
+        *,
+        observed_devices: set[torch.device] | None = None,
     ) -> list[worker_memory.ResidentTensor]:
         fn = self.step_fn
         if fn is None:
@@ -1368,13 +1532,17 @@ def _make_op_recomputer(
     compiled_args: tuple[_CompiledArg, ...],
     compiled_kwargs: tuple[tuple[str, _CompiledArg], ...],
     output_path: tuple[int, ...],
+    rng_snapshot: _RngSnapshot = (),
 ) -> Callable[[Sequence[torch.Tensor]], torch.Tensor]:
     def recompute(input_tensors: Sequence[torch.Tensor]) -> torch.Tensor:
         slots = [_SlotValue(t) for t in input_tensors]
         ro_unused: list[torch.Tensor] = []
-        raw: object = op_fn(
-            *[a.eval_with_ro(slots, ro_unused) for a in compiled_args],
-            **{k: v.eval_with_ro(slots, ro_unused) for k, v in compiled_kwargs},
+        args = [a.eval_with_ro(slots, ro_unused) for a in compiled_args]
+        kwargs = {k: v.eval_with_ro(slots, ro_unused) for k, v in compiled_kwargs}
+        raw: object = (
+            _run_with_rng_snapshot(rng_snapshot, lambda: op_fn(*args, **kwargs))
+            if rng_snapshot
+            else op_fn(*args, **kwargs)
         )
         for idx in output_path:
             if not (_is_object_tuple(raw) or _is_object_list(raw)):
@@ -1395,6 +1563,7 @@ def _execute_run_op(
     session: _Session,
     op_name: str,
     op_fn: Callable[..., object],
+    traits: _OpTraits,
     compiled_args: tuple[_CompiledArg, ...],
     compiled_kwargs: tuple[tuple[str, _CompiledArg], ...],
     ordered_inputs: tuple[int, ...],
@@ -1416,20 +1585,33 @@ def _execute_run_op(
         return_aliasing = _reject_read_only_mutation(op_name, op_fn, args, kwargs, ro_tensors)
         if mutated_handles:
             session.prepare_mutation(mutated_handles)
+        rng_devices = (
+            _op_rng_devices(op_fn, args, kwargs, [e.tensor for e in input_entries])
+            if can_record and traits.seeded_rng
+            else None
+        )
+        can_record = can_record and (not traits.seeded_rng or rng_devices is not None)
         input_versions = session.handle_versions(ordered_inputs) if can_record else ()
         input_skeys: set[worker_memory.StorageKey] = (
             _tensor_storage_keys([e.tensor for e in input_entries]) if can_record else set()
         )
         input_entries.clear()
-        timer = worker_stats.OpTimer(session.device) if can_record else None
         with torch.no_grad():
-            raw_out = op_fn(*args, **kwargs)
-        if timer is not None:
-            timer.stop()
+            raw_out, timer, rng_snapshot = _timed_exec(
+                session.device, can_record, traits.uses_rng, rng_devices,
+                lambda: op_fn(*args, **kwargs),
+            )
+        if rng_snapshot:
+            observed: set[torch.device] = set()
+            _collect_tensor_devices(raw_out, observed)
+            if not _devices_within_snapshot(observed, rng_snapshot):
+                timer = None
         lineage_factory = (
             _make_lineage_builder(
                 timer, op_name, input_versions, input_skeys, raw_out,
-                lambda path: _make_op_recomputer(op_fn, compiled_args, compiled_kwargs, path),
+                lambda path: _make_op_recomputer(
+                    op_fn, compiled_args, compiled_kwargs, path, rng_snapshot
+                ),
             )
             if timer is not None
             else None
@@ -1472,26 +1654,58 @@ def _execute_call_function(
             mutated = [h for h, entry in mutated_entries if not entry.read_only]
             if mutated:
                 session.prepare_mutation(mutated)
+        if fn.uses_rng:
+            prefetcher.schedule(input_handles)
+            inputs = [prefetcher.await_handle(h) for h in input_handles]
+            fn_devs = [*fn.literal_devices, *(e.tensor.device for e in inputs)]
+            if fn.rng_uses_default_device or not fn_devs:
+                fn_devs.append(torch.get_default_device())
+            rng_devices = _normalize_rng_devices(fn_devs) if can_record and fn.seeded_rng else None
+            can_record = can_record and (not fn.seeded_rng or rng_devices is not None)
+            if can_record:
+                input_skeys = _tensor_storage_keys([e.tensor for e in inputs])
+            observed_devices: set[torch.device] | None = set() if rng_devices else None
+            try:
+                out_entries, timer, rng_snapshot = _timed_exec(
+                    session.device, True, True, rng_devices,
+                    lambda: fn.execute(inputs, observed_devices=observed_devices),
+                )
+            finally:
+                inputs.clear()
+            assert timer is not None
+        else:
+            observed_devices = None
+            rng_snapshot = ()
+            timer = worker_stats.OpTimer(session.device)
+            out_entries = fn.execute_with_prefetch(
+                input_handles,
+                prefetcher,
+                session.memory.config.prefetch_ops,
+                input_skeys if can_record else None,
+            )
+            timer.stop()
+        if rng_snapshot and observed_devices is not None and not _devices_within_snapshot(
+            observed_devices, rng_snapshot
+        ):
+            can_record = False
         unique_inputs = list(dict.fromkeys(input_handles)) if can_record else []
         slot_map = tuple(unique_inputs.index(h) for h in input_handles) if can_record else ()
         input_versions = session.handle_versions(unique_inputs) if can_record else ()
-
-        timer = worker_stats.OpTimer(session.device)
-        out_entries = fn.execute_with_prefetch(
-            input_handles,
-            prefetcher,
-            session.memory.config.prefetch_ops,
-            input_skeys if can_record else None,
-        )
-        timer.stop()
         if free_handles:
             session.free_handles(list(free_handles))
+
+        def recompute_out(out_idx: int, xs: Sequence[torch.Tensor]) -> torch.Tensor:
+            fn_inputs = [worker_memory.ResidentTensor(xs[j]) for j in slot_map]
+            if rng_snapshot:
+                return _run_with_rng_snapshot(
+                    rng_snapshot, lambda: fn.execute(fn_inputs)[out_idx].tensor
+                )
+            return fn.execute(fn_inputs)[out_idx].tensor
+
         build_lineage = (
             _make_lineage_builder(
                 timer, f"fn:{label}", input_versions, input_skeys, [e.tensor for e in out_entries],
-                lambda path: lambda xs, i=path[0]: fn.execute(
-                    [worker_memory.ResidentTensor(xs[j]) for j in slot_map]
-                )[i].tensor,
+                lambda path: functools.partial(recompute_out, path[0]),
                 skip_indices=fn.aliased_output_indices,
             )
             if can_record
@@ -1639,7 +1853,9 @@ def compile_function(
     # Track which input slots each slot may alias so writes through views taint the input.
     slot_input_origins: list[frozenset[int]] = [frozenset({i}) for i in range(num_inputs)]
     mutated_inputs: set[int] = set()
-    all_ops_deterministic = True
+    all_ops_deterministic = all_ops_remat = rng_capturable = True
+    any_seeded_rng = any_uses_rng = rng_uses_default_device = False
+    literal_devices: list[torch.device] = []
 
     for op_idx, op_proto in enumerate(request.ops):
         used_slots: list[int] = []
@@ -1651,8 +1867,22 @@ def compile_function(
         for slot in used_slots:
             last_use[slot] = op_idx
         traits = _inspect_op(op.op_name, op.fn)
-        if not traits.deterministic:
-            all_ops_deterministic = False
+        all_ops_deterministic = all_ops_deterministic and traits.deterministic
+        all_ops_remat = all_ops_remat and (traits.deterministic or traits.seeded_rng)
+        any_seeded_rng = any_seeded_rng or traits.seeded_rng
+        any_uses_rng = any_uses_rng or traits.uses_rng
+        static_slots = [_SlotValue(_DYNAMIC_SLOT)] * num_slots
+        ro_unused: list[torch.Tensor] = []
+        extracted = _extract_schema_devices(
+            op.fn,
+            [a.eval_with_ro(static_slots, ro_unused) for a in op.args],
+            {k: v.eval_with_ro(static_slots, ro_unused) for k, v in op.kwargs},
+        )
+        if extracted is None:
+            rng_capturable = False
+        else:
+            literal_devices.extend(extracted[0])
+            rng_uses_default_device = rng_uses_default_device or extracted[1]
         written_slots: set[int] = set()
         if traits.mutates_all_inputs:
             written_slots.update(used_slots)
@@ -1714,6 +1944,10 @@ def compile_function(
         ops=compiled_ops,
         output_slots=output_slots,
         deterministic=all_ops_deterministic and not mutated_inputs,
+        seeded_rng=all_ops_remat and any_seeded_rng and rng_capturable and not mutated_inputs,
+        uses_rng=any_uses_rng,
+        literal_devices=tuple(dict.fromkeys(literal_devices)),
+        rng_uses_default_device=rng_uses_default_device,
         mutates_input_slots=tuple(sorted(mutated_inputs)),
         aliased_output_indices=aliased_outputs,
         passthrough_input_slots=passthrough_inputs,
@@ -1725,6 +1959,8 @@ def _run_function_ops(
     slots: list[_SlotValue],
     before_op: Callable[[int], None] | None = None,
     after_ops: Callable[[], None] | None = None,
+    *,
+    observed_devices: set[torch.device] | None = None,
 ) -> list[worker_memory.ResidentTensor]:
     with torch.no_grad():
         for op_idx, op in enumerate(fn.ops):
@@ -1745,6 +1981,8 @@ def _run_function_ops(
                 raise ValueError(f"op[{op_idx}] ({op.op_name}): {e}") from e
             except RuntimeError as e:
                 raise RuntimeError(f"op[{op_idx}] ({op.op_name}): {e}") from e
+            if observed_devices is not None:
+                _collect_tensor_devices(raw_out, observed_devices)
 
             if op.unpack_outputs > 0:
                 if not (_is_object_tuple(raw_out) or _is_object_list(raw_out)):
@@ -1796,6 +2034,8 @@ def _run_function_ops(
 def execute_function(
     fn: _CompiledFunction,
     inputs: Sequence[worker_memory.ResidentTensor],
+    *,
+    observed_devices: set[torch.device] | None = None,
 ) -> list[worker_memory.ResidentTensor]:
     """Executes a compiled straight-line op graph under torch.no_grad()."""
     if len(inputs) != fn.num_inputs:
@@ -1805,7 +2045,7 @@ def execute_function(
     slots: list[_SlotValue] = [_EMPTY_SLOT] * fn.num_slots
     for idx, entry in enumerate(inputs):
         slots[idx] = _SlotValue(value=entry.tensor, read_only=entry.read_only)
-    return _run_function_ops(fn, slots)
+    return _run_function_ops(fn, slots, observed_devices=observed_devices)
 
 
 def load_compiled_function(
@@ -2241,7 +2481,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                 except RuntimeError as e:
                     context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(e))
                 can_record = (
-                    traits.deterministic
+                    (traits.deterministic or traits.seeded_rng)
                     and not traits.may_alias
                     and not is_mutating
                     and session.can_rematerialize()
@@ -2249,7 +2489,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                 try:
                     with _rollback_handles(session) as created, session.pin_handles(ordered_inputs):
                         encoded = _execute_run_op(
-                            session, request.op, op_fn, compiled_args, compiled_kwargs,
+                            session, request.op, op_fn, traits, compiled_args, compiled_kwargs,
                             ordered_inputs, mutated_handles, can_record, created,
                         )
                 except KeyError as e:
@@ -2461,7 +2701,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                         context.abort(grpc.StatusCode.INTERNAL, f"function {label}: {e}")
                 else:
                     can_record = (
-                        fn.deterministic
+                        (fn.deterministic or fn.seeded_rng)
                         and session.can_rematerialize()
                         and not ({int(h) for h in request.free_handles}.intersection(input_handles))
                     )

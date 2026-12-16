@@ -1391,6 +1391,212 @@ class TestWorkerTieredSwapping(unittest.TestCase):
                 server.stop(grace=1)
                 servicer.close()
 
+    def test_rematerialize_seeded_rng_ops_and_preserve_live_stream(self) -> None:
+        nbytes = 64 * 64 * 4
+        cfg = worker_memory.SwapConfig(
+            device_budget_bytes=nbytes,
+            host_swap_bandwidth_bps=1e6,
+            disk_swap_bandwidth_bps=5e5,
+        )
+        server, servicer, channel, stub = _start_worker("cpu", cfg)
+        try:
+            sid_a = stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+            sid_b = stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+
+            # Record a reference sequence with direct PyTorch calls under a fixed seed.
+            torch.default_generator.manual_seed(1234)
+            ref_randn = torch.ops.aten.randn.default([64, 64])
+            ref_randn_gen = torch.ops.aten.randn.generator([64, 64], generator=None, device="cpu")
+            ref_drop_out, ref_drop_mask = torch.ops.aten.native_dropout.default(ref_randn, 0.5, True)
+            ref_fn_out = torch.ops.aten.mul.Scalar(torch.ops.aten.randn.default([64, 64]), 2.5)
+            ref_perm = torch.ops.aten.randperm.default(torch.ops.aten.numel.default(ref_randn))
+            ref_after = torch.ops.aten.randn.default([64, 64])
+
+            fn_h = stub.DefineFunction(
+                worker_pb2.DefineFunctionRequest(
+                    session_id=sid_a,
+                    name="scaled_randn",
+                    num_inputs=0,
+                    ops=[
+                        worker_pb2.FunctionOp(
+                            op="aten.randn.default",
+                            args=[_seq(64, 64)],
+                            kwargs=[
+                                worker_pb2.NamedOpArg(
+                                    name="device", value=worker_pb2.OpArg(string_val="cpu")
+                                )
+                            ],
+                        ),
+                        worker_pb2.FunctionOp(
+                            op="aten.mul.Scalar", args=[worker_pb2.OpArg(value_slot=0), _f(2.5)]
+                        ),
+                    ],
+                    output_slots=[1],
+                )
+            ).handle
+            # Non-tensor value_slot (int from numel) feeding a factory op without a device kwarg.
+            perm_fn_req = worker_pb2.DefineFunctionRequest(
+                session_id=sid_a,
+                name="slot_randperm",
+                num_inputs=1,
+                ops=[
+                    worker_pb2.FunctionOp(
+                        op="aten.numel.default", args=[worker_pb2.OpArg(value_slot=0)]
+                    ),
+                    worker_pb2.FunctionOp(
+                        op="aten.randperm.default", args=[worker_pb2.OpArg(value_slot=1)]
+                    ),
+                ],
+                output_slots=[2],
+            )
+            perm_compiled = worker_server.compile_function(perm_fn_req, torch.device("cpu"))
+            self.assertTrue(perm_compiled.seeded_rng)
+            self.assertTrue(perm_compiled.rng_uses_default_device)
+            perm_fn_h = stub.DefineFunction(perm_fn_req).handle
+
+            # Unsupported string_val intermediate device opts out of RNG-captured lineage.
+            meta_fn_req = worker_pb2.DefineFunctionRequest(
+                session_id=sid_a,
+                name="meta_to_cpu",
+                num_inputs=0,
+                ops=[
+                    worker_pb2.FunctionOp(
+                        op="aten.randn.default",
+                        args=[_seq(64, 64)],
+                        kwargs=[
+                            worker_pb2.NamedOpArg(
+                                name="device", value=worker_pb2.OpArg(string_val="meta")
+                            )
+                        ],
+                    ),
+                    worker_pb2.FunctionOp(
+                        op="aten.zeros_like.default",
+                        args=[worker_pb2.OpArg(value_slot=0)],
+                        kwargs=[
+                            worker_pb2.NamedOpArg(
+                                name="device", value=worker_pb2.OpArg(string_val="cpu")
+                            )
+                        ],
+                    ),
+                ],
+                output_slots=[1],
+            )
+            self.assertFalse(worker_server.compile_function(meta_fn_req, torch.device("cpu")).seeded_rng)
+            meta_fn_h = stub.DefineFunction(meta_fn_req).handle
+
+            torch.default_generator.manual_seed(1234)
+            h_randn = _run_op(stub, sid_a, "aten.randn.default", _seq(64, 64))
+            h_randn_gen = int(
+                stub.RunOp(
+                    worker_pb2.RunOpRequest(
+                        session_id=sid_a,
+                        op="aten.randn.generator",
+                        args=[_seq(64, 64)],
+                        kwargs=[
+                            worker_pb2.NamedOpArg(
+                                name="generator", value=worker_pb2.OpArg(none_val=True)
+                            ),
+                            worker_pb2.NamedOpArg(
+                                name="device", value=worker_pb2.OpArg(string_val="cpu")
+                            ),
+                        ],
+                    )
+                ).result.tensor.handle
+            )
+            drop_resp = stub.RunOp(
+                worker_pb2.RunOpRequest(
+                    session_id=sid_a,
+                    op="aten.native_dropout.default",
+                    args=[_h(h_randn), _f(0.5), _b(True)],
+                )
+            )
+            h_drop_out = int(drop_resp.result.sequence_val.items[0].tensor.handle)
+            h_drop_mask = int(drop_resp.result.sequence_val.items[1].tensor.handle)
+            h_fn = int(
+                stub.CallFunction(
+                    worker_pb2.CallFunctionRequest(session_id=sid_a, handle=fn_h, input_handles=[])
+                ).outputs[0].handle
+            )
+            h_perm = int(
+                stub.CallFunction(
+                    worker_pb2.CallFunctionRequest(
+                        session_id=sid_a, handle=perm_fn_h, input_handles=[h_randn]
+                    )
+                ).outputs[0].handle
+            )
+            h_meta = int(
+                stub.CallFunction(
+                    worker_pb2.CallFunctionRequest(
+                        session_id=sid_a, handle=meta_fn_h, input_handles=[]
+                    )
+                ).outputs[0].handle
+            )
+
+            servicer.memory.spill_session(sid_a)
+            for h in (h_randn, h_randn_gen, h_drop_out, h_drop_mask, h_fn, h_perm):
+                self.assertEqual(servicer.memory.handle_tier(sid_a, h), worker_memory.Tier.DROPPED)
+            self.assertEqual(servicer.memory.handle_tier(sid_a, h_meta), worker_memory.Tier.HOST)
+
+            # Rematerialize every dropped seeded handle and verify exact bit-identity.
+            self.assertTrue(torch.equal(_get(stub, sid_a, h_randn), ref_randn))
+            self.assertTrue(torch.equal(_get(stub, sid_a, h_randn_gen), ref_randn_gen))
+            self.assertTrue(torch.equal(_get(stub, sid_a, h_drop_out), ref_drop_out))
+            self.assertTrue(torch.equal(_get(stub, sid_a, h_drop_mask), ref_drop_mask))
+            self.assertTrue(torch.equal(_get(stub, sid_a, h_fn), ref_fn_out))
+            self.assertTrue(torch.equal(_get(stub, sid_a, h_perm), ref_perm))
+            servicer.memory.spill_session(sid_a)
+            self.assertEqual(servicer.memory.handle_tier(sid_a, h_randn), worker_memory.Tier.DROPPED)
+            self.assertTrue(torch.equal(_get(stub, sid_a, h_randn), ref_randn))
+            self.assertGreaterEqual(servicer.memory.stats().rematerializations, 6)
+
+            # Rematerialization in session A must not perturb subsequent random draws in session B.
+            h_after = _run_op(stub, sid_b, "aten.randn.default", _seq(64, 64))
+            self.assertTrue(torch.equal(_get(stub, sid_b, h_after), ref_after))
+        finally:
+            channel.close()
+            server.stop(grace=1)
+            servicer.close()
+
+        # Explicit external generators, invalid/unsupported devices, and bitwise ops opt out.
+        self.assertEqual(
+            worker_server._op_rng_devices(  # pyright: ignore[reportPrivateUsage]
+                torch.ops.aten.randn.generator, [[4, 4]], {"generator": None, "device": "cpu"}, []
+            ),
+            (torch.device("cpu"),),
+        )
+        self.assertIsNone(
+            worker_server._op_rng_devices(  # pyright: ignore[reportPrivateUsage]
+                torch.ops.aten.randn.generator, [[4, 4]], {"generator": torch.Generator()}, []
+            )
+        )
+        self.assertIsNone(
+            worker_server._op_rng_devices(  # pyright: ignore[reportPrivateUsage]
+                torch.ops.aten.randn.default, [[4, 4]], {"device": "cuda:99"}, []
+            )
+        )
+        self.assertIsNone(
+            worker_server._op_rng_devices(  # pyright: ignore[reportPrivateUsage]
+                torch.ops.aten.randn.default, [[4, 4]], {"device": "meta"}, []
+            )
+        )
+        if not hasattr(torch.ops, "vxpu_test_rng") or not hasattr(
+            torch.ops.vxpu_test_rng, "bitwise_op"
+        ):
+            @torch.library.custom_op(
+                "vxpu_test_rng::bitwise_op",
+                mutates_args=(),
+                tags=(torch.Tag.nondeterministic_seeded, torch.Tag.nondeterministic_bitwise),
+            )
+            def _bitwise_op(x: torch.Tensor) -> torch.Tensor:
+                return x.clone()
+
+        traits = worker_server._inspect_op(  # pyright: ignore[reportPrivateUsage]
+            "vxpu_test_rng.bitwise_op.default", torch.ops.vxpu_test_rng.bitwise_op.default
+        )
+        self.assertFalse(traits.deterministic)
+        self.assertFalse(traits.seeded_rng)
+        self.assertTrue(traits.uses_rng)
+
 
 def _define_prefetch_chain(
     stub: worker_pb2_grpc.TensorWorkerStub, sid: str, name: str
@@ -1655,6 +1861,64 @@ if _has_torch:
                     channel.close()
                     server.stop(grace=1)
                     servicer.close()
+
+        def test_cuda_rematerialize_seeded_randn_and_preserve_live_stream(self) -> None:
+            _ = torch.randn((16,), device="cuda", dtype=torch.float32)
+            torch.cuda.synchronize()
+            tensor_bytes = 2048 * 2048 * 4
+            cfg = worker_memory.SwapConfig(device_budget_bytes=tensor_bytes)
+            server, servicer, channel, stub = _start_worker("cuda", cfg)
+            try:
+                gc.collect()
+                torch.cuda.empty_cache()
+                base_alloc = torch.cuda.memory_allocated()
+
+                torch.cuda.manual_seed(42)
+                ref_1 = torch.ops.aten.randn.default([2048, 2048], device=torch.device("cuda")).cpu()
+                ref_2 = torch.ops.aten.randn.default([2048, 2048], device=torch.device("cuda")).cpu()
+
+                sid = stub.CreateSession(
+                    worker_pb2.CreateSessionRequest(device="cuda")
+                ).session_id
+                cuda_dev_kwarg = [
+                    worker_pb2.NamedOpArg(name="device", value=worker_pb2.OpArg(device_val=""))
+                ]
+                torch.cuda.manual_seed(42)
+                h_1 = int(
+                    stub.RunOp(
+                        worker_pb2.RunOpRequest(
+                            session_id=sid,
+                            op="aten.randn.default",
+                            args=[_seq(2048, 2048)],
+                            kwargs=cuda_dev_kwarg,
+                        )
+                    ).result.tensor.handle
+                )
+                servicer.memory.spill_session(sid)
+                self.assertEqual(
+                    servicer.memory.handle_tier(sid, h_1), worker_memory.Tier.DROPPED
+                )
+                self.assertLessEqual(torch.cuda.memory_allocated(), base_alloc)
+                self.assertTrue(torch.equal(_get(stub, sid, h_1), ref_1))
+                self.assertGreaterEqual(servicer.memory.stats().rematerializations, 1)
+
+                h_2 = int(
+                    stub.RunOp(
+                        worker_pb2.RunOpRequest(
+                            session_id=sid,
+                            op="aten.randn.default",
+                            args=[_seq(2048, 2048)],
+                            kwargs=cuda_dev_kwarg,
+                        )
+                    ).result.tensor.handle
+                )
+                self.assertTrue(torch.equal(_get(stub, sid, h_2), ref_2))
+                stub.CloseSession(worker_pb2.CloseSessionRequest(session_id=sid))
+                self.assertLessEqual(torch.cuda.memory_allocated(), base_alloc)
+            finally:
+                channel.close()
+                server.stop(grace=1)
+                servicer.close()
 
 
 if __name__ == "__main__":
