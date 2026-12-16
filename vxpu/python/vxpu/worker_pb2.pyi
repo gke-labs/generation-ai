@@ -13,12 +13,28 @@
 # limitations under the License.
 
 from google.protobuf.internal import containers as _containers
+from google.protobuf.internal import enum_type_wrapper as _enum_type_wrapper
 from google.protobuf import descriptor as _descriptor
 from google.protobuf import message as _message
 from collections.abc import Iterable as _Iterable, Mapping as _Mapping
 from typing import ClassVar as _ClassVar, Optional as _Optional, Union as _Union
 
 DESCRIPTOR: _descriptor.FileDescriptor
+
+class MemoryTier(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    MEMORY_TIER_UNSPECIFIED: _ClassVar[MemoryTier]
+    MEMORY_TIER_DEVICE: _ClassVar[MemoryTier]
+    MEMORY_TIER_HOST: _ClassVar[MemoryTier]
+    MEMORY_TIER_DISK: _ClassVar[MemoryTier]
+    MEMORY_TIER_BLOB: _ClassVar[MemoryTier]
+    MEMORY_TIER_DROPPED: _ClassVar[MemoryTier]
+MEMORY_TIER_UNSPECIFIED: MemoryTier
+MEMORY_TIER_DEVICE: MemoryTier
+MEMORY_TIER_HOST: MemoryTier
+MEMORY_TIER_DISK: MemoryTier
+MEMORY_TIER_BLOB: MemoryTier
+MEMORY_TIER_DROPPED: MemoryTier
 
 class TensorMeta(_message.Message):
     __slots__ = ("handle", "shape", "dtype", "stride", "read_only")
@@ -387,3 +403,35 @@ class GetSessionStatsResponse(_message.Message):
     tiers: _containers.RepeatedCompositeFieldContainer[TierOccupancyInfo]
     functions: _containers.RepeatedCompositeFieldContainer[FunctionStatsInfo]
     def __init__(self, session_id: _Optional[str] = ..., device: _Optional[str] = ..., live_tensors: _Optional[int] = ..., live_functions: _Optional[int] = ..., tiers: _Optional[_Iterable[_Union[TierOccupancyInfo, _Mapping]]] = ..., functions: _Optional[_Iterable[_Union[FunctionStatsInfo, _Mapping]]] = ...) -> None: ...
+
+class MemoryTierInfo(_message.Message):
+    __slots__ = ("tier", "used_bytes", "budget_bytes", "handle_count", "evictions", "faults")
+    TIER_FIELD_NUMBER: _ClassVar[int]
+    USED_BYTES_FIELD_NUMBER: _ClassVar[int]
+    BUDGET_BYTES_FIELD_NUMBER: _ClassVar[int]
+    HANDLE_COUNT_FIELD_NUMBER: _ClassVar[int]
+    EVICTIONS_FIELD_NUMBER: _ClassVar[int]
+    FAULTS_FIELD_NUMBER: _ClassVar[int]
+    tier: MemoryTier
+    used_bytes: int
+    budget_bytes: int
+    handle_count: int
+    evictions: int
+    faults: int
+    def __init__(self, tier: _Optional[_Union[MemoryTier, str]] = ..., used_bytes: _Optional[int] = ..., budget_bytes: _Optional[int] = ..., handle_count: _Optional[int] = ..., evictions: _Optional[int] = ..., faults: _Optional[int] = ...) -> None: ...
+
+class GetWorkerStatusRequest(_message.Message):
+    __slots__ = ()
+    def __init__(self) -> None: ...
+
+class GetWorkerStatusResponse(_message.Message):
+    __slots__ = ("device", "active_sessions", "shared_device_weights", "tiers")
+    DEVICE_FIELD_NUMBER: _ClassVar[int]
+    ACTIVE_SESSIONS_FIELD_NUMBER: _ClassVar[int]
+    SHARED_DEVICE_WEIGHTS_FIELD_NUMBER: _ClassVar[int]
+    TIERS_FIELD_NUMBER: _ClassVar[int]
+    device: str
+    active_sessions: int
+    shared_device_weights: int
+    tiers: _containers.RepeatedCompositeFieldContainer[MemoryTierInfo]
+    def __init__(self, device: _Optional[str] = ..., active_sessions: _Optional[int] = ..., shared_device_weights: _Optional[int] = ..., tiers: _Optional[_Iterable[_Union[MemoryTierInfo, _Mapping]]] = ...) -> None: ...

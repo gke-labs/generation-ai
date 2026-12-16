@@ -46,6 +46,7 @@ const (
 	TensorWorker_FreeFunctions_FullMethodName        = "/vxpu.TensorWorker/FreeFunctions"
 	TensorWorker_LoadModelWeights_FullMethodName     = "/vxpu.TensorWorker/LoadModelWeights"
 	TensorWorker_GetSessionStats_FullMethodName      = "/vxpu.TensorWorker/GetSessionStats"
+	TensorWorker_GetWorkerStatus_FullMethodName      = "/vxpu.TensorWorker/GetWorkerStatus"
 )
 
 // TensorWorkerClient is the client API for TensorWorker service.
@@ -106,6 +107,9 @@ type TensorWorkerClient interface {
 	// returns INVALID_ARGUMENT when session_id is empty and NOT_FOUND when the
 	// session does not exist or has closed.
 	GetSessionStats(ctx context.Context, in *GetSessionStatsRequest, opts ...grpc.CallOption) (*GetSessionStatsResponse, error)
+	// GetWorkerStatus reports the worker's active session count and live
+	// per-tier tensor memory occupancy without mutating worker state.
+	GetWorkerStatus(ctx context.Context, in *GetWorkerStatusRequest, opts ...grpc.CallOption) (*GetWorkerStatusResponse, error)
 }
 
 type tensorWorkerClient struct {
@@ -246,6 +250,16 @@ func (c *tensorWorkerClient) GetSessionStats(ctx context.Context, in *GetSession
 	return out, nil
 }
 
+func (c *tensorWorkerClient) GetWorkerStatus(ctx context.Context, in *GetWorkerStatusRequest, opts ...grpc.CallOption) (*GetWorkerStatusResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetWorkerStatusResponse)
+	err := c.cc.Invoke(ctx, TensorWorker_GetWorkerStatus_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // TensorWorkerServer is the server API for TensorWorker service.
 // All implementations must embed UnimplementedTensorWorkerServer
 // for forward compatibility.
@@ -304,6 +318,9 @@ type TensorWorkerServer interface {
 	// returns INVALID_ARGUMENT when session_id is empty and NOT_FOUND when the
 	// session does not exist or has closed.
 	GetSessionStats(context.Context, *GetSessionStatsRequest) (*GetSessionStatsResponse, error)
+	// GetWorkerStatus reports the worker's active session count and live
+	// per-tier tensor memory occupancy without mutating worker state.
+	GetWorkerStatus(context.Context, *GetWorkerStatusRequest) (*GetWorkerStatusResponse, error)
 	mustEmbedUnimplementedTensorWorkerServer()
 }
 
@@ -352,6 +369,9 @@ func (UnimplementedTensorWorkerServer) LoadModelWeights(context.Context, *LoadMo
 }
 func (UnimplementedTensorWorkerServer) GetSessionStats(context.Context, *GetSessionStatsRequest) (*GetSessionStatsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetSessionStats not implemented")
+}
+func (UnimplementedTensorWorkerServer) GetWorkerStatus(context.Context, *GetWorkerStatusRequest) (*GetWorkerStatusResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetWorkerStatus not implemented")
 }
 func (UnimplementedTensorWorkerServer) mustEmbedUnimplementedTensorWorkerServer() {}
 func (UnimplementedTensorWorkerServer) testEmbeddedByValue()                      {}
@@ -608,6 +628,24 @@ func _TensorWorker_GetSessionStats_Handler(srv interface{}, ctx context.Context,
 	return interceptor(ctx, in, info, handler)
 }
 
+func _TensorWorker_GetWorkerStatus_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetWorkerStatusRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(TensorWorkerServer).GetWorkerStatus(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: TensorWorker_GetWorkerStatus_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(TensorWorkerServer).GetWorkerStatus(ctx, req.(*GetWorkerStatusRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // TensorWorker_ServiceDesc is the grpc.ServiceDesc for TensorWorker service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -666,6 +704,10 @@ var TensorWorker_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetSessionStats",
 			Handler:    _TensorWorker_GetSessionStats_Handler,
+		},
+		{
+			MethodName: "GetWorkerStatus",
+			Handler:    _TensorWorker_GetWorkerStatus_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},
