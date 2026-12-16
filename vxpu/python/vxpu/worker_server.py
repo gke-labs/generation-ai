@@ -735,6 +735,7 @@ class _CompiledOp:
     output_start: int
     unpack_outputs: int
     release_slots: tuple[int, ...] = ()
+    input_slots: tuple[int, ...] = ()
 
 
 class _PackageDeviceError(Exception):
@@ -770,6 +771,14 @@ class _SessionFunction(Protocol):
         inputs: Sequence[worker_memory.ResidentTensor],
     ) -> list[worker_memory.ResidentTensor]: ...
 
+    def execute_with_prefetch(
+        self,
+        input_handles: Sequence[int],
+        prefetcher: worker_memory.CallPrefetcher,
+        lookahead: int,
+        input_skeys: set[worker_memory.StorageKey] | None,
+    ) -> list[worker_memory.ResidentTensor]: ...
+
     def close(self) -> None: ...
 
 
@@ -783,6 +792,7 @@ class _CompiledFunction:
     deterministic: bool = False
     mutates_input_slots: tuple[int, ...] = ()
     aliased_output_indices: frozenset[int] = frozenset()
+    passthrough_input_slots: tuple[int, ...] = ()
 
     @property
     def num_outputs(self) -> int:
@@ -828,6 +838,55 @@ class _CompiledFunction:
     ) -> list[worker_memory.ResidentTensor]:
         return execute_function(self, inputs)
 
+    def execute_with_prefetch(
+        self,
+        input_handles: Sequence[int],
+        prefetcher: worker_memory.CallPrefetcher,
+        lookahead: int,
+        input_skeys: set[worker_memory.StorageKey] | None,
+    ) -> list[worker_memory.ResidentTensor]:
+        slots: list[_SlotValue] = [_EMPTY_SLOT] * self.num_slots
+        loaded_inputs: set[int] = set()
+        num_ops = len(self.ops)
+
+        def step_handles(step_idx: int) -> list[int]:
+            if step_idx < num_ops:
+                return [input_handles[s] for s in self.ops[step_idx].input_slots]
+            if step_idx == num_ops:
+                return [input_handles[s] for s in self.passthrough_input_slots]
+            return []
+
+        def load_input_slots(slot_indices: Sequence[int]) -> None:
+            for slot in slot_indices:
+                if slot not in loaded_inputs:
+                    entry = prefetcher.await_handle(input_handles[slot])
+                    slots[slot] = _SlotValue(value=entry.tensor, read_only=entry.read_only)
+                    loaded_inputs.add(slot)
+                    if (
+                        input_skeys is not None
+                        and (skey := worker_memory.storage_key(entry.tensor)) is not None
+                    ):
+                        input_skeys.add(skey)
+
+        try:
+            if lookahead > 0:
+                initial = [
+                    h for idx in range(min(num_ops + 1, lookahead)) for h in step_handles(idx)
+                ]
+                prefetcher.schedule(initial)
+
+            def before_op(op_idx: int) -> None:
+                prefetcher.schedule(step_handles(op_idx + lookahead if lookahead > 0 else op_idx))
+                load_input_slots(self.ops[op_idx].input_slots)
+
+            def after_ops() -> None:
+                prefetcher.schedule(step_handles(num_ops))
+                load_input_slots(self.passthrough_input_slots)
+
+            return _run_function_ops(self, slots, before_op, after_ops)
+        finally:
+            slots.clear()
+
     def close(self) -> None:
         return None
 
@@ -848,6 +907,28 @@ def _abort_if_protected(
 
 def _new_int_set() -> set[int]:
     return set()
+
+
+def _execute_all_inputs_with_prefetch(
+    fn: _SessionFunction,
+    input_handles: Sequence[int],
+    prefetcher: worker_memory.CallPrefetcher,
+    input_skeys: set[worker_memory.StorageKey] | None,
+) -> list[worker_memory.ResidentTensor]:
+    prefetcher.schedule(input_handles)
+    inputs: list[worker_memory.ResidentTensor] = []
+    try:
+        for handle in input_handles:
+            entry = prefetcher.await_handle(handle)
+            inputs.append(entry)
+            if (
+                input_skeys is not None
+                and (skey := worker_memory.storage_key(entry.tensor)) is not None
+            ):
+                input_skeys.add(skey)
+        return fn.execute(inputs)
+    finally:
+        inputs.clear()
 
 
 @dataclass
@@ -934,6 +1015,16 @@ class _AOTIPackageFunction:
             )
         return outputs
 
+    def execute_with_prefetch(
+        self,
+        input_handles: Sequence[int],
+        prefetcher: worker_memory.CallPrefetcher,
+        lookahead: int,
+        input_skeys: set[worker_memory.StorageKey] | None,
+    ) -> list[worker_memory.ResidentTensor]:
+        del lookahead
+        return _execute_all_inputs_with_prefetch(self, input_handles, prefetcher, input_skeys)
+
     def close(self) -> None:
         self._loader = None
 
@@ -983,6 +1074,16 @@ class _ServingStepFunction:
         with torch.no_grad():
             logits = fn(inputs[0].tensor, inputs[1].tensor)
         return [worker_memory.ResidentTensor(tensor=logits, read_only=False)]
+
+    def execute_with_prefetch(
+        self,
+        input_handles: Sequence[int],
+        prefetcher: worker_memory.CallPrefetcher,
+        lookahead: int,
+        input_skeys: set[worker_memory.StorageKey] | None,
+    ) -> list[worker_memory.ResidentTensor]:
+        del lookahead
+        return _execute_all_inputs_with_prefetch(self, input_handles, prefetcher, input_skeys)
 
     def close(self) -> None:
         self.step_fn = None
@@ -1040,6 +1141,18 @@ class _Session:
         enforce_on_exit: bool = True,
     ) -> contextlib.AbstractContextManager[None]:
         return self.memory.pin_and_fault(
+            self.session_id,
+            handles,
+            enforce_on_exit=enforce_on_exit,
+        )
+
+    def call_prefetcher(
+        self,
+        handles: Sequence[int],
+        *,
+        enforce_on_exit: bool = True,
+    ) -> contextlib.AbstractContextManager[worker_memory.CallPrefetcher]:
+        return self.memory.call_prefetcher(
             self.session_id,
             handles,
             enforce_on_exit=enforce_on_exit,
@@ -1339,29 +1452,38 @@ def _execute_call_function(
     label: str,
     input_handles: list[int],
     free_handles: Sequence[int],
+    prefetcher: worker_memory.CallPrefetcher,
     can_record: bool,
     created: list[int],
 ) -> tuple[list[worker_pb2.TensorMeta], worker_stats.OpTimer]:
-    """Runs one session function on pinned inputs, returning stored outputs and its stopped timer."""
-    inputs: list[worker_memory.ResidentTensor] = []
+    """Runs one session function with lookahead prefetching, returning stored outputs and its stopped timer."""
+    input_skeys: set[worker_memory.StorageKey] = set()
     out_entries: list[worker_memory.ResidentTensor] = []
     try:
-        inputs = [session.get_tensor_entry(h) for h in input_handles]
-        fn.validate_inputs(inputs)
         if fn.mutates_input_slots:
-            mutated = [input_handles[s] for s in fn.mutates_input_slots if not inputs[s].read_only]
+            prefetcher.schedule([input_handles[s] for s in fn.mutates_input_slots])
+            mutated_entries = [
+                (input_handles[s], prefetcher.await_handle(input_handles[s]))
+                for s in fn.mutates_input_slots
+            ]
+            if any(entry.read_only for _, entry in mutated_entries):
+                prefetcher.schedule(input_handles)
+                fn.validate_inputs([prefetcher.await_handle(h) for h in input_handles])
+            mutated = [h for h, entry in mutated_entries if not entry.read_only]
             if mutated:
                 session.prepare_mutation(mutated)
         unique_inputs = list(dict.fromkeys(input_handles)) if can_record else []
         slot_map = tuple(unique_inputs.index(h) for h in input_handles) if can_record else ()
         input_versions = session.handle_versions(unique_inputs) if can_record else ()
-        input_skeys: set[worker_memory.StorageKey] = (
-            _tensor_storage_keys([e.tensor for e in inputs]) if can_record else set()
-        )
+
         timer = worker_stats.OpTimer(session.device)
-        out_entries = fn.execute(inputs)
+        out_entries = fn.execute_with_prefetch(
+            input_handles,
+            prefetcher,
+            session.memory.config.prefetch_ops,
+            input_skeys if can_record else None,
+        )
         timer.stop()
-        inputs.clear()
         if free_handles:
             session.free_handles(list(free_handles))
         build_lineage = (
@@ -1385,7 +1507,6 @@ def _execute_call_function(
         created.extend(int(meta.handle) for meta in outputs)
         return outputs, timer
     finally:
-        inputs.clear()
         out_entries.clear()
 
 
@@ -1523,6 +1644,10 @@ def compile_function(
     for op_idx, op_proto in enumerate(request.ops):
         used_slots: list[int] = []
         op = _compile_op(op_idx, op_proto, num_slots, device, used_slots)
+        op = replace(
+            op,
+            input_slots=tuple(dict.fromkeys(slot for slot in used_slots if slot < num_inputs)),
+        )
         for slot in used_slots:
             last_use[slot] = op_idx
         traits = _inspect_op(op.op_name, op.fn)
@@ -1581,6 +1706,7 @@ def compile_function(
     aliased_outputs = frozenset(
         idx for idx, slot in enumerate(output_slots) if slot_input_origins[slot]
     )
+    passthrough_inputs = tuple(dict.fromkeys(slot for slot in output_slots if slot < num_inputs))
     return _CompiledFunction(
         name=request.name,
         num_inputs=num_inputs,
@@ -1590,24 +1716,20 @@ def compile_function(
         deterministic=all_ops_deterministic and not mutated_inputs,
         mutates_input_slots=tuple(sorted(mutated_inputs)),
         aliased_output_indices=aliased_outputs,
+        passthrough_input_slots=passthrough_inputs,
     )
 
 
-def execute_function(
+def _run_function_ops(
     fn: _CompiledFunction,
-    inputs: Sequence[worker_memory.ResidentTensor],
+    slots: list[_SlotValue],
+    before_op: Callable[[int], None] | None = None,
+    after_ops: Callable[[], None] | None = None,
 ) -> list[worker_memory.ResidentTensor]:
-    """Executes a compiled straight-line op graph under torch.no_grad()."""
-    if len(inputs) != fn.num_inputs:
-        raise ValueError(
-            f"function {fn.name or '<unnamed>'!r} expects {fn.num_inputs} inputs, got {len(inputs)}"
-        )
-    slots: list[_SlotValue] = [_EMPTY_SLOT] * fn.num_slots
-    for idx, entry in enumerate(inputs):
-        slots[idx] = _SlotValue(value=entry.tensor, read_only=entry.read_only)
-
     with torch.no_grad():
         for op_idx, op in enumerate(fn.ops):
+            if before_op is not None:
+                before_op(op_idx)
             ro_tensors: list[torch.Tensor] = []
             args = [a.eval_with_ro(slots, ro_tensors) for a in op.args]
             kwargs = {k: v.eval_with_ro(slots, ro_tensors) for k, v in op.kwargs}
@@ -1656,6 +1778,8 @@ def execute_function(
             for dead_slot in op.release_slots:
                 slots[dead_slot] = _EMPTY_SLOT
 
+    if after_ops is not None:
+        after_ops()
     outputs: list[worker_memory.ResidentTensor] = []
     for out_idx, out_slot in enumerate(fn.output_slots):
         entry = slots[out_slot]
@@ -1667,6 +1791,21 @@ def execute_function(
             worker_memory.ResidentTensor(tensor=entry.value, read_only=entry.read_only)
         )
     return outputs
+
+
+def execute_function(
+    fn: _CompiledFunction,
+    inputs: Sequence[worker_memory.ResidentTensor],
+) -> list[worker_memory.ResidentTensor]:
+    """Executes a compiled straight-line op graph under torch.no_grad()."""
+    if len(inputs) != fn.num_inputs:
+        raise ValueError(
+            f"function {fn.name or '<unnamed>'!r} expects {fn.num_inputs} inputs, got {len(inputs)}"
+        )
+    slots: list[_SlotValue] = [_EMPTY_SLOT] * fn.num_slots
+    for idx, entry in enumerate(inputs):
+        slots[idx] = _SlotValue(value=entry.tensor, read_only=entry.read_only)
+    return _run_function_ops(fn, slots)
 
 
 def load_compiled_function(
@@ -2328,9 +2467,16 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                     )
                     try:
                         with _rollback_handles(session) as created:
-                            with session.pin_handles(input_handles):
+                            with session.call_prefetcher(input_handles) as prefetcher:
                                 outputs, timer = _execute_call_function(
-                                    session, fn, label, input_handles, request.free_handles, can_record, created
+                                    session,
+                                    fn,
+                                    label,
+                                    input_handles,
+                                    request.free_handles,
+                                    prefetcher,
+                                    can_record,
+                                    created,
                                 )
                             session.stats.commit_call(int(request.handle), fn.name, timer)
                     except KeyError as e:
@@ -2802,6 +2948,12 @@ def main() -> None:
         default=4,
         help="maximum consecutive dropped handles allowed in a rematerialization chain; zero disables rematerialization",
     )
+    parser.add_argument(
+        "--prefetch-ops",
+        type=int,
+        default=2,
+        help="number of upcoming CallFunction ops to prefetch asynchronously; 0 disables prefetching",
+    )
     args = parser.parse_args()
 
     swap_config = worker_memory.SwapConfig(
@@ -2812,6 +2964,7 @@ def main() -> None:
         host_swap_bandwidth_bps=args.host_swap_bandwidth_bps,
         disk_swap_bandwidth_bps=args.disk_swap_bandwidth_bps,
         max_remat_depth=args.max_remat_depth,
+        prefetch_ops=args.prefetch_ops,
     )
     server_mtls: mtls.ServerMTLS | None = (
         mtls.load_server_mtls(args.tls_dir) if args.tls_dir else None

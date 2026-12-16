@@ -1128,15 +1128,34 @@ shared storage counts once toward the device budget. XLA tensors stay
 device-resident because `torch_xla` does not expose raw storage pointers for
 view aliasing checks.
 
-Before `RunOp`, `CallFunction`, or `GetTensor` runs, the worker pins every
-required input handle and faults any swapped handle back into device memory.
-Pinning all inputs up front prevents one input from evicting another input
-during the same call. Faulting a handle from disk deletes its spill file
-immediately. When the call stores its outputs and unpins its inputs, the
-manager re-enforces budgets and rolls back newly stored handles if budget
-enforcement fails. `FreeTensors`, `CloseSession`, idle expiration, and worker
-shutdown reclaim handles across all five tiers and remove every spill file on
-local disk.
+Before `RunOp` or `GetTensor` runs, the worker pins every required input handle
+and faults any swapped handle back into device memory. Pinning all inputs up
+front prevents one input from evicting another input during the same call.
+Faulting a handle from disk deletes its spill file immediately. When the call
+stores its outputs and unpins its inputs, the manager re-enforces budgets and
+rolls back newly stored handles if budget enforcement fails. `FreeTensors`,
+`CloseSession`, idle expiration, and worker shutdown reclaim handles across all
+five tiers and remove every spill file on local disk.
+
+**Function-graph asynchronous tensor prefetching (#1184).** To hide host RAM,
+local scratch disk, and staged `modelstore` blob transfer latency behind op
+execution, `compile_function` records which input slots each op reads and which
+input slots pass straight to `output_slots`. During `CallFunction`,
+`CallPrefetcher` validates every input handle first and looks ahead up to
+`--prefetch-ops` upcoming ops. That flag defaults to `2`, and setting it to `0`
+disables asynchronous prefetching. Before dispatching any transfer for a
+lookahead window or an op's inputs, `TensorMemoryManager` pins the full batch
+of unscheduled handles under one lock so faulting one input cannot evict a
+resident co-input. It then dispatches paged-out handles in host RAM, on local
+scratch disk, or in staged blobs to a background transfer worker. On CUDA, the
+transfer worker stages host buffers in pinned memory, issues asynchronous
+host-to-device copies on a dedicated transfer stream, and records a CUDA event.
+Before an op executes, the compute stream waits on any incomplete event and
+calls `record_stream` on the tensor so compute and swap-in transfers overlap
+without corrupting allocator lifetimes. `CallPrefetcher` keeps every prefetched
+handle pinned until `CallFunction` finishes, cancels any queued lookahead
+transfers on early exit, unpins all handles, and lets `TensorMemoryManager`
+enforce device budgets.
 
 **Lineage tracking and cost-based rematerialization (#1182).** When `RunOp` or
 `CallFunction` produces a fresh tensor from a deterministic, non-mutating,

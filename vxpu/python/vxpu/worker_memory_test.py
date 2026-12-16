@@ -1153,6 +1153,273 @@ class TestWorkerTieredSwapping(unittest.TestCase):
                 server.stop(grace=1)
                 servicer.close()
 
+    def test_call_function_prefetches_paged_out_inputs(self) -> None:
+        x = torch.arange(16, dtype=torch.float32).reshape(4, 4)
+        w0 = torch.eye(4, dtype=torch.float32) * 2.0
+        b1 = torch.ones((4, 4), dtype=torch.float32) * 3.0
+        s2 = torch.full((4, 4), 0.5, dtype=torch.float32)
+        expected = ((x @ w0) + b1) * s2
+        tensor_bytes = x.numel() * x.element_size()
+
+        for prefetch_ops in (2, 0):
+            with (
+                self.subTest(prefetch_ops=prefetch_ops),
+                tempfile.TemporaryDirectory(prefix="vxpu-prefetch-blobs-") as blob_tmp,
+                tempfile.TemporaryDirectory(prefix="vxpu-prefetch-spill-") as spill_tmp,
+            ):
+                sha = _write_safetensors(Path(blob_tmp), {"w0": w0})
+                blob = worker_pb2.WeightBlob(sha256=sha, filename="model.safetensors")
+                cfg = worker_memory.SwapConfig(
+                    device_budget_bytes=tensor_bytes,
+                    host_budget_bytes=tensor_bytes,
+                    spill_dir=spill_tmp,
+                    max_remat_depth=0,
+                    prefetch_ops=prefetch_ops,
+                )
+                server, servicer, channel, stub = _start_worker("cpu", cfg, blob_dir=blob_tmp)
+                try:
+                    sid = stub.CreateSession(
+                        worker_pb2.CreateSessionRequest(device="cpu")
+                    ).session_id
+                    h_w0 = int(
+                        stub.LoadModelWeights(
+                            worker_pb2.LoadModelWeightsRequest(
+                                session_id=sid, artifact="org/m:main", blobs=[blob]
+                            )
+                        ).weights[0].tensor.handle
+                    )
+                    h_b1 = _put(stub, sid, b1)
+                    h_s2 = _put(stub, sid, s2)
+                    h_x = _put(stub, sid, x)
+
+                    # Budget fits 1 tensor on device and 1 in host: w0 -> BLOB, b1 -> DISK, s2 -> HOST, x -> DEVICE.
+                    self.assertEqual(servicer.memory.handle_tier(sid, h_w0), worker_memory.Tier.BLOB)
+                    self.assertEqual(servicer.memory.handle_tier(sid, h_b1), worker_memory.Tier.DISK)
+                    self.assertEqual(servicer.memory.handle_tier(sid, h_s2), worker_memory.Tier.HOST)
+                    self.assertEqual(servicer.memory.handle_tier(sid, h_x), worker_memory.Tier.DEVICE)
+
+                    fn_handle = _define_prefetch_chain(stub, sid, "prefetch_chain")
+                    call_resp = stub.CallFunction(
+                        worker_pb2.CallFunctionRequest(
+                            session_id=sid,
+                            handle=fn_handle,
+                            input_handles=[h_x, h_w0, h_b1, h_s2],
+                        )
+                    )
+                    out = _get(stub, sid, int(call_resp.outputs[0].handle))
+                    self.assertTrue(torch.equal(out, expected))
+
+                    st = servicer.memory.stats()
+                    self.assertGreaterEqual(st.faults_from_blob, 1)
+                    self.assertGreaterEqual(st.faults_from_disk, 1)
+                    self.assertGreaterEqual(st.faults_from_host, 1)
+                    if prefetch_ops > 0:
+                        self.assertGreaterEqual(st.prefetches, 3)
+                    else:
+                        self.assertEqual(st.prefetches, 0)
+
+                    # Co-input pinning: paged-out slot 0 ordered before resident slot 1 must not evict slot 1.
+                    h_cold = _put(stub, sid, b1)
+                    h_hot = _put(stub, sid, x)
+                    self.assertNotEqual(
+                        servicer.memory.handle_tier(sid, h_cold), worker_memory.Tier.DEVICE
+                    )
+                    self.assertEqual(
+                        servicer.memory.handle_tier(sid, h_hot), worker_memory.Tier.DEVICE
+                    )
+                    add_fn = stub.DefineFunction(
+                        worker_pb2.DefineFunctionRequest(
+                            session_id=sid,
+                            name="paged_then_resident",
+                            num_inputs=2,
+                            ops=[
+                                worker_pb2.FunctionOp(
+                                    op="aten.add.Tensor",
+                                    args=[
+                                        worker_pb2.OpArg(value_slot=0),
+                                        worker_pb2.OpArg(value_slot=1),
+                                    ],
+                                )
+                            ],
+                            output_slots=[2],
+                        )
+                    ).handle
+                    before_faults = (
+                        servicer.memory.stats().faults_from_host
+                        + servicer.memory.stats().faults_from_disk
+                    )
+                    add_resp = stub.CallFunction(
+                        worker_pb2.CallFunctionRequest(
+                            session_id=sid, handle=add_fn, input_handles=[h_cold, h_hot]
+                        )
+                    )
+                    after_faults = (
+                        servicer.memory.stats().faults_from_host
+                        + servicer.memory.stats().faults_from_disk
+                    )
+                    self.assertEqual(after_faults - before_faults, 1)
+                    self.assertTrue(
+                        torch.equal(_get(stub, sid, int(add_resp.outputs[0].handle)), b1 + x)
+                    )
+
+                    # Error cleanup: failing op 0 cancels/drains queued prefetches, unpins, and leaks no handles.
+                    handles_before = servicer.memory.session_handles(sid)
+                    fail_fn = stub.DefineFunction(
+                        worker_pb2.DefineFunctionRequest(
+                            session_id=sid,
+                            name="failing_prefetch",
+                            num_inputs=3,
+                            ops=[
+                                worker_pb2.FunctionOp(
+                                    op="aten.add_.Tensor",
+                                    args=[
+                                        worker_pb2.OpArg(value_slot=0),
+                                        worker_pb2.OpArg(value_slot=0),
+                                    ],
+                                ),
+                                worker_pb2.FunctionOp(
+                                    op="aten.add.Tensor",
+                                    args=[
+                                        worker_pb2.OpArg(value_slot=3),
+                                        worker_pb2.OpArg(value_slot=1),
+                                    ],
+                                ),
+                                worker_pb2.FunctionOp(
+                                    op="aten.mul.Tensor",
+                                    args=[
+                                        worker_pb2.OpArg(value_slot=4),
+                                        worker_pb2.OpArg(value_slot=2),
+                                    ],
+                                ),
+                            ],
+                            output_slots=[5],
+                        )
+                    ).handle
+                    with self.assertRaises(grpc.RpcError) as ctx:
+                        stub.CallFunction(
+                            worker_pb2.CallFunctionRequest(
+                                session_id=sid,
+                                handle=fail_fn,
+                                input_handles=[h_w0, h_b1, h_s2],
+                            )
+                        )
+                    self.assertEqual(ctx.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+                    self.assertEqual(servicer.memory.session_handles(sid), handles_before)
+                    self.assertLessEqual(servicer.memory.stats().device_bytes, tensor_bytes)
+
+                    stub.CloseSession(worker_pb2.CloseSessionRequest(session_id=sid))
+                    self.assertEqual(list(Path(spill_tmp).iterdir()), [])
+                finally:
+                    channel.close()
+                    server.stop(grace=1)
+                    servicer.close()
+
+    def test_prefetch_recovers_when_rematerialization_unlinks_disk_spill(self) -> None:
+        base = torch.linspace(-2.0, 2.0, 64 * 64, dtype=torch.float32).reshape(64, 64)
+        tensor_bytes = base.numel() * base.element_size()
+        with tempfile.TemporaryDirectory(prefix="vxpu-prefetch-remat-") as spill_tmp:
+            cfg = worker_memory.SwapConfig(
+                device_budget_bytes=tensor_bytes,
+                host_budget_bytes=0,
+                spill_dir=spill_tmp,
+                host_swap_bandwidth_bps=1e6,
+                disk_swap_bandwidth_bps=5e5,
+                prefetch_ops=2,
+            )
+            server, servicer, channel, stub = _start_worker("cpu", cfg)
+            try:
+                sid = stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+                h_base = _put(stub, sid, base)
+                h_dropped = _run_op(stub, sid, "aten.relu.default", _h(h_base))
+                servicer.memory.spill_session(sid)
+                self.assertEqual(servicer.memory.handle_tier(sid, h_base), worker_memory.Tier.DISK)
+                self.assertEqual(
+                    servicer.memory.handle_tier(sid, h_dropped), worker_memory.Tier.DROPPED
+                )
+
+                fn_handle = int(
+                    stub.DefineFunction(
+                        worker_pb2.DefineFunctionRequest(
+                            session_id=sid,
+                            name="dropped_then_disk_dep",
+                            num_inputs=2,
+                            ops=[
+                                worker_pb2.FunctionOp(
+                                    op="aten.neg.default",
+                                    args=[worker_pb2.OpArg(value_slot=0)],
+                                ),
+                                worker_pb2.FunctionOp(
+                                    op="aten.add.Tensor",
+                                    args=[
+                                        worker_pb2.OpArg(value_slot=2),
+                                        worker_pb2.OpArg(value_slot=1),
+                                    ],
+                                ),
+                            ],
+                            output_slots=[3],
+                        )
+                    ).handle
+                )
+
+                for _ in range(4):
+                    servicer.memory.spill_session(sid)
+                    self.assertEqual(
+                        servicer.memory.handle_tier(sid, h_base), worker_memory.Tier.DISK
+                    )
+                    self.assertEqual(
+                        servicer.memory.handle_tier(sid, h_dropped), worker_memory.Tier.DROPPED
+                    )
+                    resp = stub.CallFunction(
+                        worker_pb2.CallFunctionRequest(
+                            session_id=sid,
+                            handle=fn_handle,
+                            input_handles=[h_dropped, h_base],
+                        )
+                    )
+                    out_h = int(resp.outputs[0].handle)
+                    torch.testing.assert_close(
+                        _get(stub, sid, out_h),
+                        (-torch.relu(base)) + base,
+                    )
+                    stub.FreeTensors(
+                        worker_pb2.FreeTensorsRequest(session_id=sid, handles=[out_h])
+                    )
+                stub.CloseSession(worker_pb2.CloseSessionRequest(session_id=sid))
+                self.assertEqual(list(Path(spill_tmp).iterdir()), [])
+            finally:
+                channel.close()
+                server.stop(grace=1)
+                servicer.close()
+
+
+def _define_prefetch_chain(
+    stub: worker_pb2_grpc.TensorWorkerStub, sid: str, name: str
+) -> int:
+    return int(
+        stub.DefineFunction(
+            worker_pb2.DefineFunctionRequest(
+                session_id=sid,
+                name=name,
+                num_inputs=4,
+                ops=[
+                    worker_pb2.FunctionOp(
+                        op="aten.mm.default",
+                        args=[worker_pb2.OpArg(value_slot=0), worker_pb2.OpArg(value_slot=1)],
+                    ),
+                    worker_pb2.FunctionOp(
+                        op="aten.add.Tensor",
+                        args=[worker_pb2.OpArg(value_slot=4), worker_pb2.OpArg(value_slot=2)],
+                    ),
+                    worker_pb2.FunctionOp(
+                        op="aten.mul.Tensor",
+                        args=[worker_pb2.OpArg(value_slot=5), worker_pb2.OpArg(value_slot=3)],
+                    ),
+                ],
+                output_slots=[6],
+            )
+        ).handle
+    )
+
 
 if _has_torch:
 
@@ -1327,6 +1594,67 @@ if _has_torch:
                 channel.close()
                 server.stop(grace=1)
                 servicer.close()
+
+        def test_cuda_call_function_async_prefetch_matches_reference(self) -> None:
+            with (
+                tempfile.TemporaryDirectory(prefix="vxpu-prefetch-blobs-cuda-") as blob_tmp,
+                tempfile.TemporaryDirectory(prefix="vxpu-prefetch-spill-cuda-") as spill_tmp,
+            ):
+                x = torch.randn((256, 256), dtype=torch.float32)
+                w0 = torch.randn((256, 256), dtype=torch.float32)
+                b1 = torch.randn((256, 256), dtype=torch.float32)
+                s2 = torch.randn((256, 256), dtype=torch.float32)
+                expected = ((x @ w0) + b1) * s2
+                tensor_bytes = x.numel() * x.element_size()
+
+                sha = _write_safetensors(Path(blob_tmp), {"w0": w0})
+                blob = worker_pb2.WeightBlob(sha256=sha, filename="model.safetensors")
+                cfg = worker_memory.SwapConfig(
+                    device_budget_bytes=tensor_bytes,
+                    host_budget_bytes=tensor_bytes,
+                    spill_dir=spill_tmp,
+                    max_remat_depth=0,
+                    prefetch_ops=2,
+                )
+                server, servicer, channel, stub = _start_worker("cuda", cfg, blob_dir=blob_tmp)
+                try:
+                    gc.collect()
+                    torch.cuda.empty_cache()
+                    base_alloc = torch.cuda.memory_allocated()
+
+                    sid = stub.CreateSession(
+                        worker_pb2.CreateSessionRequest(device="cuda")
+                    ).session_id
+                    h_w0 = int(
+                        stub.LoadModelWeights(
+                            worker_pb2.LoadModelWeightsRequest(
+                                session_id=sid, artifact="org/m:main", blobs=[blob]
+                            )
+                        ).weights[0].tensor.handle
+                    )
+                    h_b1 = _put(stub, sid, b1)
+                    h_s2 = _put(stub, sid, s2)
+                    h_x = _put(stub, sid, x)
+
+                    fn_handle = _define_prefetch_chain(stub, sid, "cuda_prefetch_chain")
+                    call_resp = stub.CallFunction(
+                        worker_pb2.CallFunctionRequest(
+                            session_id=sid,
+                            handle=fn_handle,
+                            input_handles=[h_x, h_w0, h_b1, h_s2],
+                        )
+                    )
+                    out = _get(stub, sid, int(call_resp.outputs[0].handle))
+                    torch.testing.assert_close(out, expected, rtol=1e-3, atol=1e-3)
+                    self.assertGreaterEqual(servicer.memory.stats().prefetches, 3)
+
+                    stub.CloseSession(worker_pb2.CloseSessionRequest(session_id=sid))
+                    self.assertEqual(list(Path(spill_tmp).iterdir()), [])
+                    self.assertLessEqual(torch.cuda.memory_allocated(), base_alloc)
+                finally:
+                    channel.close()
+                    server.stop(grace=1)
+                    servicer.close()
 
 
 if __name__ == "__main__":
