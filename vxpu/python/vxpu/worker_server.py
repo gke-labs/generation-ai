@@ -31,6 +31,7 @@ from concurrent import futures
 import contextlib
 import ctypes
 from dataclasses import dataclass, field, replace
+import functools
 import gc
 import importlib
 import json
@@ -165,13 +166,14 @@ class _SchemaReturn(Protocol):
 
 
 class _FunctionSchema(Protocol):
+    is_mutable: bool
     arguments: Sequence[_SchemaArgument]
     returns: Sequence[_SchemaReturn]
 
 
 class _OpOverload(Protocol):
+    tags: Sequence[object]
     _schema: _FunctionSchema
-
     def __call__(self, *args: object, **kwargs: object) -> object: ...
 
 
@@ -186,6 +188,104 @@ def _is_op_packet(obj: object) -> TypeGuard[_OpPacket]:
 
 def _is_op_overload(obj: object) -> TypeGuard[_OpOverload]:
     return isinstance(obj, torch._ops.OpOverload)  # pyright: ignore[reportPrivateUsage]
+
+
+_NON_REMAT_VXPU_OPS: frozenset[str] = frozenset({"allreduce"})
+_NONDET_TAGS: frozenset[object] = frozenset({
+    torch.Tag.nondeterministic_seeded,
+    torch.Tag.nondeterministic_bitwise,
+})
+
+
+@dataclass(frozen=True)
+class _OpTraits:
+    """Static determinism, mutation, and aliasing properties for a resolved operator."""
+
+    deterministic: bool
+    write_arg_indices: frozenset[int]
+    write_kwarg_names: frozenset[str]
+    mutates_all_inputs: bool
+    always_mutating: bool
+    may_alias: bool
+
+
+@functools.lru_cache(maxsize=512)
+def _inspect_op(op_name: str, op_fn: Callable[..., object]) -> _OpTraits:
+    overloads: list[_OpOverload] = (
+        [op_fn]
+        if _is_op_overload(op_fn)
+        else [ov for n in op_fn.overloads() if _is_op_overload(ov := getattr(op_fn, n, None))]
+        if _is_op_packet(op_fn)
+        else []
+    )
+    if not overloads:
+        return _OpTraits(False, frozenset(), frozenset(), True, True, True)
+
+    parts = op_name.split(".")
+    ns, base = (parts[0], parts[1]) if len(parts) >= 2 else ("", "")
+    write_indices: set[int] = set()
+    write_names: set[str] = set()
+    nondet = mutates_all = may_alias = False
+    all_mutable = True
+    for ov in overloads:
+        nondet = nondet or any(t in _NONDET_TAGS for t in ov.tags)
+        if torch.Tag.maybe_aliasing_or_mutating in ov.tags:
+            mutates_all = may_alias = True
+        schema = ov._schema  # pyright: ignore[reportPrivateUsage]
+        all_mutable = all_mutable and schema.is_mutable
+        for idx, arg in enumerate(schema.arguments):
+            if arg.alias_info is not None and arg.alias_info.is_write:
+                if not arg.kwarg_only:
+                    write_indices.add(idx)
+                write_names.add(arg.name)
+        may_alias = may_alias or any(ret.alias_info is not None for ret in schema.returns)
+
+    deterministic = (
+        not nondet
+        and not base.startswith(("empty", "new_empty", "_empty_"))
+        and not (ns == "vxpu" and base in _NON_REMAT_VXPU_OPS)
+    )
+    return _OpTraits(
+        deterministic,
+        frozenset(write_indices),
+        frozenset(write_names),
+        mutates_all,
+        all_mutable or base.endswith("_"),
+        may_alias,
+    )
+
+
+class _OpTimer:
+    """Measures operator duration eagerly on CPU or lazily via CUDA events on GPU."""
+
+    def __init__(self, device: torch.device) -> None:
+        self._t0 = time.perf_counter()
+        self._events: tuple[torch.cuda.Event, torch.cuda.Event] | None = None
+        self._start_ev: torch.cuda.Event | None = None
+        self._stream: torch.cuda.Stream | None = None
+        self._elapsed_s: float | None = None
+        if device.type == "cuda" and torch.cuda.is_available():
+            self._stream = torch.cuda.current_stream(device)
+            self._start_ev = torch.cuda.Event(enable_timing=True)
+            self._start_ev.record(self._stream)
+
+    def stop(self) -> None:
+        if self._start_ev is not None and self._stream is not None:
+            end_ev = torch.cuda.Event(enable_timing=True)
+            end_ev.record(self._stream)
+            self._events = (self._start_ev, end_ev)
+            self._start_ev = self._stream = None
+        else:
+            self._elapsed_s = max(0.0, time.perf_counter() - self._t0)
+
+    def elapsed_s(self) -> float:
+        if self._elapsed_s is None and self._events is not None:
+            start_ev, end_ev = self._events
+            if not end_ev.query():
+                end_ev.synchronize()
+            self._elapsed_s = max(0.0, float(start_ev.elapsed_time(end_ev)) / 1000.0)
+            self._events = None
+        return self._elapsed_s or 0.0
 
 
 def _ensure_vxpu_ops_loaded() -> None:
@@ -618,6 +718,9 @@ class _CompiledFunction:
     num_slots: int
     ops: tuple[_CompiledOp, ...]
     output_slots: tuple[int, ...]
+    deterministic: bool = False
+    mutates_input_slots: tuple[int, ...] = ()
+    aliased_output_indices: frozenset[int] = frozenset()
 
 
 @dataclass
@@ -642,6 +745,18 @@ class _Session:
 
     def tensor_handles(self) -> list[int]:
         return self.memory.session_handles(self.session_id)
+
+    def can_rematerialize(self) -> bool:
+        return (
+            worker_memory.is_swappable_device(self.device)
+            and self.memory.config.max_remat_depth > 0
+        )
+
+    def handle_versions(self, handles: Sequence[int]) -> tuple[tuple[int, int], ...]:
+        return self.memory.handle_versions(self.session_id, handles)
+
+    def prepare_mutation(self, handles: Sequence[int]) -> None:
+        self.memory.prepare_mutation(self.session_id, handles)
 
     def prepare_device_allocation(self, nbytes: int) -> None:
         self.memory.prepare_device_allocation(nbytes)
@@ -673,6 +788,7 @@ class _Session:
         *,
         enforce_budget: bool = True,
         read_only: bool = False,
+        lineage: worker_memory.Lineage | None = None,
     ) -> worker_pb2.TensorMeta:
         handle = self.next_handle
         self.next_handle += 1
@@ -689,6 +805,7 @@ class _Session:
             tensor,
             enforce_budget=enforce_budget,
             read_only=read_only,
+            lineage=lineage,
         )
         return meta
 
@@ -735,13 +852,255 @@ class _Session:
         return freed
 
 
-def _collect_arg_handles(arg: worker_pb2.OpArg, out: list[int]) -> None:
+def _collect_compiled_arg_slots(arg: _CompiledArg, out: set[int]) -> None:
+    if arg.slot is not None:
+        out.add(arg.slot)
+    elif arg.items is not None:
+        for item in arg.items:
+            _collect_compiled_arg_slots(item, out)
+
+
+def _collect_tensor_storage_keys(
+    value: object,
+    counts: dict[worker_memory.StorageKey, int],
+) -> None:
+    if isinstance(value, torch.Tensor):
+        if (skey := worker_memory.storage_key(value)) is not None:
+            counts[skey] = counts.get(skey, 0) + 1
+    elif _is_object_tuple(value) or _is_object_list(value):
+        for item in value:
+            _collect_tensor_storage_keys(item, counts)
+
+
+def _compile_run_op_arg(
+    arg: worker_pb2.OpArg,
+    device: torch.device,
+    handle_to_slot: dict[int, int],
+    mutated_out: list[int] | None,
+) -> _CompiledArg:
     kind = arg.WhichOneof("kind")
     if kind == "tensor_handle":
-        out.append(int(arg.tensor_handle))
-    elif kind == "sequence_val":
-        for item in arg.sequence_val.items:
-            _collect_arg_handles(item, out)
+        handle = int(arg.tensor_handle)
+        slot = handle_to_slot.setdefault(handle, len(handle_to_slot))
+        if mutated_out is not None:
+            mutated_out.append(handle)
+        return _CompiledArg(slot=slot)
+    if kind == "value_slot":
+        raise ValueError("value_slot is only valid inside DefineFunction")
+    if kind == "sequence_val":
+        items = tuple(
+            _compile_run_op_arg(item, device, handle_to_slot, mutated_out)
+            for item in arg.sequence_val.items
+        )
+        return _CompiledArg(items=items, is_tuple=bool(arg.sequence_val.is_tuple))
+    return _CompiledArg(literal=_decode_literal_arg(kind, arg, device))
+
+
+def _prepare_run_op_args(
+    request: worker_pb2.RunOpRequest,
+    traits: _OpTraits,
+    device: torch.device,
+) -> tuple[
+    tuple[_CompiledArg, ...],
+    tuple[tuple[str, _CompiledArg], ...],
+    tuple[int, ...],
+    list[int],
+    bool,
+]:
+    """Compiles RunOp args once while collecting input handles and mutated handles."""
+    handle_to_slot: dict[int, int] = {}
+    mutated: list[int] = []
+    compiled_args = tuple(
+        _compile_run_op_arg(
+            arg, device, handle_to_slot, mutated if idx in traits.write_arg_indices else None
+        )
+        for idx, arg in enumerate(request.args)
+    )
+    compiled_kwargs_list: list[tuple[str, _CompiledArg]] = []
+    has_write_kwarg = False
+    for named in request.kwargs:
+        if not named.name:
+            raise ValueError("kwarg name must not be empty")
+        is_write = named.name in traits.write_kwarg_names
+        has_write_kwarg = has_write_kwarg or is_write
+        compiled_kwargs_list.append(
+            (
+                named.name,
+                _compile_run_op_arg(named.value, device, handle_to_slot, mutated if is_write else None),
+            )
+        )
+    ordered_inputs = tuple(handle_to_slot)
+    if traits.mutates_all_inputs:
+        mutated = list(ordered_inputs)
+    is_mutating = (
+        bool(mutated) or traits.always_mutating or traits.mutates_all_inputs or has_write_kwarg
+    )
+    return compiled_args, tuple(compiled_kwargs_list), ordered_inputs, mutated, is_mutating
+
+
+def _make_lineage_builder(
+    timer: _OpTimer,
+    producer: str,
+    input_versions: tuple[tuple[int, int], ...],
+    input_skeys: set[worker_memory.StorageKey],
+    raw_out: object,
+    make_recompute: Callable[[tuple[int, ...]], Callable[[Sequence[torch.Tensor]], torch.Tensor]],
+    skip_indices: frozenset[int] = frozenset(),
+) -> Callable[[torch.Tensor, tuple[int, ...]], worker_memory.Lineage | None]:
+    out_skeys: dict[worker_memory.StorageKey, int] = {}
+    _collect_tensor_storage_keys(raw_out, out_skeys)
+    # _OpTimer resolves CPU durations eagerly and CUDA stream events lazily.
+    eager_s = timer.elapsed_s() if timer._elapsed_s is not None else None  # pyright: ignore[reportPrivateUsage]
+    lazy_timer = None if eager_s is not None else timer.elapsed_s
+
+    def build(tensor: torch.Tensor, path: tuple[int, ...]) -> worker_memory.Lineage | None:
+        if len(path) == 1 and path[0] in skip_indices:
+            return None
+        skey = worker_memory.storage_key(tensor)
+        if skey is None or skey in input_skeys or out_skeys.get(skey, 0) > 1:
+            return None
+        return worker_memory.Lineage(producer, input_versions, make_recompute(path), eager_s, lazy_timer)
+
+    return build
+
+
+def _make_op_recomputer(
+    op_fn: Callable[..., object],
+    compiled_args: tuple[_CompiledArg, ...],
+    compiled_kwargs: tuple[tuple[str, _CompiledArg], ...],
+    output_path: tuple[int, ...],
+) -> Callable[[Sequence[torch.Tensor]], torch.Tensor]:
+    def recompute(input_tensors: Sequence[torch.Tensor]) -> torch.Tensor:
+        slots = [_SlotValue(t) for t in input_tensors]
+        ro_unused: list[torch.Tensor] = []
+        raw: object = op_fn(
+            *[a.eval_with_ro(slots, ro_unused) for a in compiled_args],
+            **{k: v.eval_with_ro(slots, ro_unused) for k, v in compiled_kwargs},
+        )
+        for idx in output_path:
+            if not (_is_object_tuple(raw) or _is_object_list(raw)):
+                raise RuntimeError(f"rematerialization expected sequence at index {idx}")
+            raw = raw[idx]
+        if not isinstance(raw, torch.Tensor):
+            raise RuntimeError(f"rematerialization expected torch.Tensor, got {type(raw).__name__}")
+        return raw
+
+    return recompute
+
+
+def _tensor_storage_keys(tensors: Sequence[torch.Tensor]) -> set[worker_memory.StorageKey]:
+    return {sk for t in tensors if (sk := worker_memory.storage_key(t)) is not None}
+
+
+def _execute_run_op(
+    session: _Session,
+    op_name: str,
+    op_fn: Callable[..., object],
+    compiled_args: tuple[_CompiledArg, ...],
+    compiled_kwargs: tuple[tuple[str, _CompiledArg], ...],
+    ordered_inputs: tuple[int, ...],
+    mutated_handles: list[int],
+    can_record: bool,
+    created: list[int],
+) -> worker_pb2.OpResult:
+    """Runs one resolved operator on pinned session inputs and encodes its outputs with optional lineage."""
+    slots: list[_SlotValue] = []
+    args: list[object] = []
+    kwargs: dict[str, object] = {}
+    ro_tensors: list[torch.Tensor] = []
+    raw_out: object = None
+    try:
+        input_entries = [session.get_tensor_entry(h) for h in ordered_inputs]
+        slots = [_SlotValue(e.tensor, e.read_only) for e in input_entries]
+        args = [a.eval_with_ro(slots, ro_tensors) for a in compiled_args]
+        kwargs = {k: v.eval_with_ro(slots, ro_tensors) for k, v in compiled_kwargs}
+        op_may_alias = _reject_read_only_mutation(op_name, op_fn, args, kwargs, ro_tensors)
+        if mutated_handles:
+            session.prepare_mutation(mutated_handles)
+        input_versions = session.handle_versions(ordered_inputs) if can_record else ()
+        input_skeys: set[worker_memory.StorageKey] = (
+            _tensor_storage_keys([e.tensor for e in input_entries]) if can_record else set()
+        )
+        input_entries.clear()
+        timer = _OpTimer(session.device) if can_record else None
+        with torch.no_grad():
+            raw_out = op_fn(*args, **kwargs)
+        if timer is not None:
+            timer.stop()
+        lineage_factory = (
+            _make_lineage_builder(
+                timer, op_name, input_versions, input_skeys, raw_out,
+                lambda path: _make_op_recomputer(op_fn, compiled_args, compiled_kwargs, path),
+            )
+            if timer is not None
+            else None
+        )
+        return encode_result(
+            raw_out, session, enforce_budget=False, created_handles=created,
+            ro_sources=ro_tensors, op_may_alias=op_may_alias, lineage_factory=lineage_factory,
+        )
+    finally:
+        raw_out = None
+        slots.clear()
+        args.clear()
+        kwargs.clear()
+        ro_tensors.clear()
+
+
+def _execute_call_function(
+    session: _Session,
+    fn: _CompiledFunction,
+    label: str,
+    input_handles: list[int],
+    free_handles: Sequence[int],
+    can_record: bool,
+    created: list[int],
+) -> list[worker_pb2.TensorMeta]:
+    """Runs one compiled function on pinned session inputs and stores its outputs with optional lineage."""
+    inputs: list[worker_memory.ResidentTensor] = []
+    out_entries: list[worker_memory.ResidentTensor] = []
+    try:
+        inputs = [session.get_tensor_entry(h) for h in input_handles]
+        if fn.mutates_input_slots:
+            mutated = [input_handles[s] for s in fn.mutates_input_slots if not inputs[s].read_only]
+            if mutated:
+                session.prepare_mutation(mutated)
+        unique_inputs = list(dict.fromkeys(input_handles)) if can_record else []
+        slot_map = tuple(unique_inputs.index(h) for h in input_handles) if can_record else ()
+        input_versions = session.handle_versions(unique_inputs) if can_record else ()
+        input_skeys: set[worker_memory.StorageKey] = (
+            _tensor_storage_keys([e.tensor for e in inputs]) if can_record else set()
+        )
+        timer = _OpTimer(session.device) if can_record else None
+        out_entries = execute_function(fn, inputs)
+        if timer is not None:
+            timer.stop()
+        inputs.clear()
+        if free_handles:
+            session.free_handles(list(free_handles))
+        build_lineage = (
+            _make_lineage_builder(
+                timer, f"fn:{label}", input_versions, input_skeys, [e.tensor for e in out_entries],
+                lambda path: lambda xs, i=path[0]: execute_function(
+                    fn, [worker_memory.ResidentTensor(xs[j]) for j in slot_map]
+                )[i].tensor,
+                skip_indices=fn.aliased_output_indices,
+            )
+            if timer is not None
+            else None
+        )
+        outputs = [
+            session.store_tensor(
+                entry.tensor, enforce_budget=False, read_only=entry.read_only,
+                lineage=None if entry.read_only else (build_lineage(entry.tensor, (idx,)) if build_lineage else None),
+            )
+            for idx, entry in enumerate(out_entries)
+        ]
+        created.extend(int(meta.handle) for meta in outputs)
+        return outputs
+    finally:
+        inputs.clear()
+        out_entries.clear()
 
 
 @contextlib.contextmanager
@@ -870,15 +1229,47 @@ def compile_function(
     defined_at: dict[int, int] = {}
     last_use: dict[int, int] = {}
     ops: list[_CompiledOp] = []
+    # Track which input slots each slot may alias so writes through views taint the input.
+    slot_input_origins: list[frozenset[int]] = [frozenset({i}) for i in range(num_inputs)]
+    mutated_inputs: set[int] = set()
+    all_ops_deterministic = True
 
     for op_idx, op_proto in enumerate(request.ops):
         used_slots: list[int] = []
         op = _compile_op(op_idx, op_proto, num_slots, device, used_slots)
         for slot in used_slots:
             last_use[slot] = op_idx
+        traits = _inspect_op(op.op_name, op.fn)
+        if not traits.deterministic:
+            all_ops_deterministic = False
+        written_slots: set[int] = set()
+        if traits.mutates_all_inputs:
+            written_slots.update(used_slots)
+        else:
+            for arg_idx, arg in enumerate(op.args):
+                if arg_idx in traits.write_arg_indices:
+                    _collect_compiled_arg_slots(arg, written_slots)
+            for kw_name, kw_arg in op.kwargs:
+                if kw_name in traits.write_kwarg_names:
+                    _collect_compiled_arg_slots(kw_arg, written_slots)
+        if written_slots:
+            tainted = used_slots if traits.may_alias else written_slots
+            mutated_origins = frozenset(i for s in tainted for i in slot_input_origins[s])
+            mutated_inputs.update(mutated_origins)
+            if traits.may_alias:
+                for slot in written_slots:
+                    slot_input_origins[slot] = slot_input_origins[slot] | mutated_origins
+
+        out_origin: frozenset[int] = (
+            frozenset(i for s in used_slots for i in slot_input_origins[s])
+            if traits.may_alias
+            else frozenset()
+        )
+
         produced = op.unpack_outputs if op.unpack_outputs > 0 else 1
         for slot in range(op.output_start, op.output_start + produced):
             defined_at[slot] = op_idx
+            slot_input_origins.append(out_origin)
         num_slots += produced
         ops.append(op)
 
@@ -901,12 +1292,18 @@ def compile_function(
     compiled_ops = tuple(
         replace(op, release_slots=tuple(release_after[idx])) for idx, op in enumerate(ops)
     )
+    aliased_outputs = frozenset(
+        idx for idx, slot in enumerate(output_slots) if slot_input_origins[slot]
+    )
     return _CompiledFunction(
         name=request.name,
         num_inputs=num_inputs,
         num_slots=num_slots,
         ops=compiled_ops,
         output_slots=output_slots,
+        deterministic=all_ops_deterministic and not mutated_inputs,
+        mutates_input_slots=tuple(sorted(mutated_inputs)),
+        aliased_output_indices=aliased_outputs,
     )
 
 
@@ -990,16 +1387,18 @@ def encode_result(
     created_handles: list[int] | None = None,
     ro_sources: Sequence[torch.Tensor] = (),
     op_may_alias: bool = False,
+    lineage_factory: Callable[[torch.Tensor, tuple[int, ...]], worker_memory.Lineage | None]
+    | None = None,
+    _path: tuple[int, ...] = (),
 ) -> worker_pb2.OpResult:
     """Encodes a PyTorch operator output into a proto OpResult, storing any tensors."""
     if value is None:
         return worker_pb2.OpResult(none_val=True)
     if isinstance(value, torch.Tensor):
         is_ro = _aliases_read_only(value, ro_sources, op_may_alias)
+        lineage = None if is_ro else (lineage_factory(value, _path) if lineage_factory is not None else None)
         meta = session.store_tensor(
-            value,
-            enforce_budget=enforce_budget,
-            read_only=is_ro,
+            value, enforce_budget=enforce_budget, read_only=is_ro, lineage=lineage
         )
         if created_handles is not None:
             created_handles.append(int(meta.handle))
@@ -1021,8 +1420,10 @@ def encode_result(
                 created_handles=created_handles,
                 ro_sources=ro_sources,
                 op_may_alias=op_may_alias,
+                lineage_factory=lineage_factory,
+                _path=(*_path, idx),
             )
-            for item in value
+            for idx, item in enumerate(value)
         ]
         return worker_pb2.OpResult(
             sequence_val=worker_pb2.OpResultList(items=items, is_tuple=True)
@@ -1036,8 +1437,10 @@ def encode_result(
                 created_handles=created_handles,
                 ro_sources=ro_sources,
                 op_may_alias=op_may_alias,
+                lineage_factory=lineage_factory,
+                _path=(*_path, idx),
             )
-            for item in value
+            for idx, item in enumerate(value)
         ]
         return worker_pb2.OpResult(
             sequence_val=worker_pb2.OpResultList(items=items, is_tuple=False)
@@ -1294,65 +1697,41 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                 op_fn = resolve_op(request.op)
             except ValueError as e:
                 context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
+            traits = _inspect_op(request.op, op_fn)
             with session.lock:
                 if session.closed:
                     context.abort(grpc.StatusCode.NOT_FOUND, f"session {session.session_id!r} not found")
                 if request.free_handles:
-                    session.free_handles(list(request.free_handles))
-                input_handles: list[int] = []
-                for arg in request.args:
-                    _collect_arg_handles(arg, input_handles)
-                for named in request.kwargs:
-                    if not named.name:
-                        context.abort(grpc.StatusCode.INVALID_ARGUMENT, "kwarg name must not be empty")
-                    _collect_arg_handles(named.value, input_handles)
+                    try:
+                        session.free_handles(list(request.free_handles))
+                    except (OSError, RuntimeError) as e:
+                        context.abort(grpc.StatusCode.INTERNAL, str(e))
                 try:
-                    with _rollback_handles(session) as created, session.pin_handles(input_handles):
-                        args: list[object] = []
-                        kwargs: dict[str, object] = {}
-                        ro_tensors: list[torch.Tensor] = []
-                        raw_out: object = None
-                        try:
-                            try:
-                                args = [decode_arg(arg, session, ro_tensors) for arg in request.args]
-                                for named in request.kwargs:
-                                    kwargs[named.name] = decode_arg(
-                                        named.value, session, ro_tensors
-                                    )
-                            except KeyError as e:
-                                context.abort(grpc.StatusCode.NOT_FOUND, str(e))
-                            except ValueError as e:
-                                context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
-                            except RuntimeError as e:
-                                context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(e))
-                            try:
-                                op_may_alias = _reject_read_only_mutation(
-                                    request.op, op_fn, args, kwargs, ro_tensors
-                                )
-                            except _ReadOnlyTensorError as e:
-                                context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(e))
-                            try:
-                                with torch.no_grad():
-                                    raw_out = op_fn(*args, **kwargs)
-                                encoded = encode_result(
-                                    raw_out,
-                                    session,
-                                    enforce_budget=False,
-                                    created_handles=created,
-                                    ro_sources=ro_tensors,
-                                    op_may_alias=op_may_alias,
-                                )
-                            except (TypeError, ValueError, IndexError) as e:
-                                context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"{request.op}: {e}")
-                            except (OSError, RuntimeError) as e:
-                                context.abort(grpc.StatusCode.INTERNAL, f"{request.op}: {e}")
-                        finally:
-                            raw_out = None
-                            args.clear()
-                            kwargs.clear()
-                            ro_tensors.clear()
+                    compiled_args, compiled_kwargs, ordered_inputs, mutated_handles, is_mutating = (
+                        _prepare_run_op_args(request, traits, session.device)
+                    )
+                except ValueError as e:
+                    context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
+                except RuntimeError as e:
+                    context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(e))
+                can_record = (
+                    traits.deterministic
+                    and not traits.may_alias
+                    and not is_mutating
+                    and session.can_rematerialize()
+                )
+                try:
+                    with _rollback_handles(session) as created, session.pin_handles(ordered_inputs):
+                        encoded = _execute_run_op(
+                            session, request.op, op_fn, compiled_args, compiled_kwargs,
+                            ordered_inputs, mutated_handles, can_record, created,
+                        )
                 except KeyError as e:
                     context.abort(grpc.StatusCode.NOT_FOUND, str(e))
+                except _ReadOnlyTensorError as e:
+                    context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(e))
+                except (TypeError, ValueError, IndexError) as e:
+                    context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"{request.op}: {e}")
                 except (OSError, RuntimeError) as e:
                     context.abort(grpc.StatusCode.INTERNAL, f"{request.op}: {e}")
         return worker_pb2.RunOpResponse(result=encoded)
@@ -1367,7 +1746,10 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
             with session.lock:
                 if session.closed:
                     context.abort(grpc.StatusCode.NOT_FOUND, f"session {session.session_id!r} not found")
-                freed = session.free_handles(list(request.handles))
+                try:
+                    freed = session.free_handles(list(request.handles))
+                except (OSError, RuntimeError) as e:
+                    context.abort(grpc.StatusCode.INTERNAL, str(e))
         return worker_pb2.FreeTensorsResponse(freed_count=freed)
 
     def Sync(
@@ -1435,30 +1817,16 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                         f"got {len(request.input_handles)}",
                     )
                 input_handles = [int(handle) for handle in request.input_handles]
+                can_record = (
+                    fn.deterministic
+                    and session.can_rematerialize()
+                    and not ({int(h) for h in request.free_handles}.intersection(input_handles))
+                )
                 try:
                     with _rollback_handles(session) as created, session.pin_handles(input_handles):
-                        inputs: list[worker_memory.ResidentTensor] = []
-                        out_entries: list[worker_memory.ResidentTensor] = []
-                        try:
-                            inputs = [
-                                session.get_tensor_entry(handle) for handle in input_handles
-                            ]
-                            out_entries = execute_function(fn, inputs)
-                            inputs.clear()
-                            if request.free_handles:
-                                session.free_handles(list(request.free_handles))
-                            outputs = [
-                                session.store_tensor(
-                                    entry.tensor,
-                                    enforce_budget=False,
-                                    read_only=entry.read_only,
-                                )
-                                for entry in out_entries
-                            ]
-                            created.extend(int(meta.handle) for meta in outputs)
-                        finally:
-                            inputs.clear()
-                            out_entries.clear()
+                        outputs = _execute_call_function(
+                            session, fn, label, input_handles, request.free_handles, can_record, created
+                        )
                 except KeyError as e:
                     context.abort(grpc.StatusCode.NOT_FOUND, str(e))
                 except _ReadOnlyTensorError as e:
@@ -1615,6 +1983,24 @@ def main() -> None:
         default="",
         help="directory containing sha256-named weight blobs staged by vxpu-agent",
     )
+    parser.add_argument(
+        "--host-swap-bandwidth-bps",
+        type=float,
+        default=12e9,
+        help="estimated device-to-host transfer bandwidth in bytes per second for rematerialization cost checks",
+    )
+    parser.add_argument(
+        "--disk-swap-bandwidth-bps",
+        type=float,
+        default=2e9,
+        help="estimated device-to-disk transfer bandwidth in bytes per second for rematerialization cost checks",
+    )
+    parser.add_argument(
+        "--max-remat-depth",
+        type=int,
+        default=4,
+        help="maximum consecutive dropped handles allowed in a rematerialization chain; zero disables rematerialization",
+    )
     args = parser.parse_args()
 
     swap_config = worker_memory.SwapConfig(
@@ -1622,6 +2008,9 @@ def main() -> None:
         host_budget_bytes=args.host_budget_bytes,
         spill_dir=args.spill_dir or None,
         idle_spill_s=args.idle_spill,
+        host_swap_bandwidth_bps=args.host_swap_bandwidth_bps,
+        disk_swap_bandwidth_bps=args.disk_swap_bandwidth_bps,
+        max_remat_depth=args.max_remat_depth,
     )
     server_mtls: mtls.ServerMTLS | None = (
         mtls.load_server_mtls(args.tls_dir) if args.tls_dir else None

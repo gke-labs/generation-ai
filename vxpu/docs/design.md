@@ -1048,21 +1048,23 @@ HLO graphs without synchronizing after each operator. The worker calls
 
 **Tiered tensor residency and swapping (#1179).** `TensorMemoryManager` in
 `vxpu/python/vxpu/worker_memory.py` tracks every `TensorWorker` handle across
-four mutually exclusive residency tiers: device memory, host RAM, local scratch
-disk, and staged `modelstore` blobs. Each handle lives in one tier at a time so
-in-place writes never leave stale copies behind. The manager enforces
-worker-wide device-memory and host-RAM budgets across all sessions using global
-least-recently-used order. Clean `modelstore` weights evict straight to their
-staged blob with zero writeback, while mutable CUDA or CPU handles evict from
-device memory to host RAM and from host RAM to raw binary spill files on local
-disk. Idle sessions can also spill out of device memory while staying alive.
-When a mutable tensor exceeds the host-RAM budget or a caller spills directly
-to disk, the manager writes it from device straight to disk without disturbing
-existing host-tier handles. Handles that share device storage with another live
-device handle stay co-resident on device so views and in-place mutations keep
-PyTorch aliasing semantics, and shared storage counts once toward the device
-budget. XLA tensors stay device-resident because `torch_xla` does not expose raw
-storage pointers for view aliasing checks.
+five mutually exclusive residency tiers: device memory, host RAM, local scratch
+disk, staged `modelstore` blobs, and dropped lineage. Each handle lives in one
+tier at a time so in-place writes never leave stale copies behind. The manager
+enforces worker-wide device-memory and host-RAM budgets across all sessions
+using global least-recently-used order. Clean `modelstore` weights evict
+straight to their staged blob with zero writeback, cheap derived intermediates
+drop to their producer lineage when recomputation beats swapping, and other
+mutable CUDA or CPU handles evict from device memory to host RAM and from host
+RAM to raw binary spill files on local disk. Idle sessions can also spill out
+of device memory while staying alive. When a mutable tensor exceeds the
+host-RAM budget or a caller spills directly to disk, the manager writes it from
+device straight to disk without disturbing existing host-tier handles. Handles
+that share device storage with another live device handle stay co-resident on
+device so views and in-place mutations keep PyTorch aliasing semantics, and
+shared storage counts once toward the device budget. XLA tensors stay
+device-resident because `torch_xla` does not expose raw storage pointers for
+view aliasing checks.
 
 Before `RunOp`, `CallFunction`, or `GetTensor` runs, the worker pins every
 required input handle and faults any swapped handle back into device memory.
@@ -1071,8 +1073,29 @@ during the same call. Faulting a handle from disk deletes its spill file
 immediately. When the call stores its outputs and unpins its inputs, the
 manager re-enforces budgets and rolls back newly stored handles if budget
 enforcement fails. `FreeTensors`, `CloseSession`, idle expiration, and worker
-shutdown reclaim handles across all four tiers and remove every spill file on
+shutdown reclaim handles across all five tiers and remove every spill file on
 local disk.
+
+**Lineage tracking and cost-based rematerialization (#1182).** When `RunOp` or
+`CallFunction` produces a fresh tensor from a deterministic, non-mutating,
+non-aliasing operator or op-graph function, the worker records its producer
+recipe, its input handles with their version numbers, and its measured compute
+duration without retaining tensor references. On CUDA sessions the worker
+records stream events and resolves elapsed GPU time lazily during eviction so
+the execution path avoids synchronization. Non-deterministic operators such as
+`aten.randn`, `aten.dropout`, and uninitialized `aten.empty` factories carry no
+lineage and always swap. Under memory pressure or idle spilling, the worker
+compares the estimated round-trip swap cost against the total recomputation
+cost, including any reload or recursive recomputation cost for non-resident
+inputs. When recomputation is cheaper and the chain of consecutive dropped
+handles stays within the configured depth bound across both ancestors and
+descendants, the worker drops the handle instead of copying it to host RAM or
+disk. Handles that hit the depth bound swap normally and serve as materialized
+checkpoints. Faulting a dropped handle inside `RunOp`, `CallFunction`, or
+`GetTensor` pins its lineage inputs and recomputes the tensor transparently.
+Before an in-place mutation or handle release, the worker detaches materialized
+direct dependents and materializes any surviving dropped direct dependents
+across all live storage aliases so recomputation always yields exact results.
 
 vXPU converges `TensorWorker` and compiled `Executor` graphs into one remote GPU
 virtual machine where interpreted ops, op-graph functions, and compiled `.pt2`
