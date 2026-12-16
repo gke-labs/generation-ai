@@ -38,6 +38,7 @@ import (
 	"github.com/gke-labs/generation-ai/vxpu/pkg/kernelplan"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/router"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/weightstore"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/weightstore/weightstoretest"
 )
 
 func TestCmdPlanEmit_SpeculationFlags(t *testing.T) {
@@ -364,8 +365,7 @@ export_artifact(model_dir, out_art, max_cache_len=64, step_tokens=4)
 
 	// Start fake modelstore + real vxpu-agent + vxpu-router, letting the agent
 	// supervise both the Python compiler and executor processes.
-	ts := fakeModelstoreServer(t)
-	t.Cleanup(ts.Close)
+	ts := weightstoretest.NewServer(t)
 	agentStore := weightstore.New(ts.URL)
 
 	procs := agent.DefaultProcesses()
@@ -599,8 +599,8 @@ export_artifact(draft_model, draft_art, max_cache_len=64)
 	}
 	targetModel := readModelName(manifestBytes)
 	draftModel := draftProg.GetModel()
-	targetArtRef := fakePutArtifact(t, ts.URL, weightstore.ArtifactRepository(targetModel), "spec-tag", targetArtDir)
-	draftArtRef := fakePutArtifact(t, ts.URL, weightstore.ArtifactRepository(draftModel), "spec-tag", draftArtDir)
+	targetArtRef := ts.PutArtifact(t, weightstore.ArtifactRepository(targetModel), "spec-tag", targetArtDir)
+	draftArtRef := ts.PutArtifact(t, weightstore.ArtifactRepository(draftModel), "spec-tag", draftArtDir)
 	if err := cmdPlanPackages(ctx, []string{
 		"--plan", specPlanPath,
 		"--artifact", targetArtRef,

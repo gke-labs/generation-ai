@@ -15,16 +15,9 @@
 package kernelplan
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/json"
 	"errors"
-	"fmt"
-	"io"
 	"net"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -45,111 +38,8 @@ import (
 	"github.com/gke-labs/generation-ai/vxpu/pkg/mtls"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/pki"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/weightstore"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/weightstore/weightstoretest"
 )
-
-func fakeModelstoreServer(t *testing.T) *httptest.Server {
-	t.Helper()
-	blobs := map[string][]byte{}
-	manifests := map[string][]byte{}
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if sha, ok := strings.CutPrefix(r.URL.Path, "/blobs/"); ok {
-			if data, ok := blobs["sha256:"+sha]; ok {
-				if r.Method == http.MethodHead {
-					w.WriteHeader(http.StatusOK)
-				} else {
-					_, _ = w.Write(data)
-				}
-				return
-			}
-			http.NotFound(w, r)
-			return
-		}
-		path := strings.TrimPrefix(r.URL.Path, "/v2/")
-		switch {
-		case r.Method == http.MethodPost && strings.Contains(path, "/blobs/uploads/"):
-			digest := r.URL.Query().Get("digest")
-			data, _ := io.ReadAll(r.Body)
-			blobs[digest] = data
-			w.WriteHeader(http.StatusCreated)
-		case (r.Method == http.MethodGet || r.Method == http.MethodHead) && strings.Contains(path, "/blobs/"):
-			digest := path[strings.LastIndex(path, "/")+1:]
-			if data, ok := blobs[digest]; ok {
-				if r.Method == http.MethodHead {
-					w.WriteHeader(http.StatusOK)
-				} else {
-					_, _ = w.Write(data)
-				}
-			} else {
-				http.NotFound(w, r)
-			}
-		case strings.Contains(path, "/manifests/"):
-			i := strings.Index(path, "/manifests/")
-			key := path[:i] + ":" + path[i+len("/manifests/"):]
-			if r.Method == http.MethodPut {
-				data, _ := io.ReadAll(r.Body)
-				manifests[key] = data
-				w.WriteHeader(http.StatusCreated)
-			} else if data, ok := manifests[key]; ok {
-				if r.Method == http.MethodHead {
-					w.WriteHeader(http.StatusOK)
-				} else {
-					_, _ = w.Write(data)
-				}
-			} else {
-				http.NotFound(w, r)
-			}
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-}
-
-func fakePutArtifact(t *testing.T, storeURL, repo, tag, artDir string) {
-	t.Helper()
-	var layers []weightstore.Layer
-	for _, name := range []string{"manifest.json", "binding.json", "decode.pt2"} {
-		data, err := os.ReadFile(filepath.Join(artDir, name))
-		if err != nil {
-			if os.IsNotExist(err) && name != "decode.pt2" {
-				continue
-			}
-			t.Fatalf("read %s: %v", name, err)
-		}
-		digest := fmt.Sprintf("sha256:%x", sha256.Sum256(data))
-		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, fmt.Sprintf("%s/v2/%s/blobs/uploads/?digest=%s", storeURL, repo, digest), bytes.NewReader(data))
-		if err != nil {
-			t.Fatalf("upload req %s: %v", name, err)
-		}
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil || resp.StatusCode != http.StatusCreated {
-			t.Fatalf("upload blob %s: %v", name, err)
-		}
-		_ = resp.Body.Close()
-		layers = append(layers, weightstore.Layer{
-			MediaType:   "application/octet-stream",
-			Digest:      digest,
-			Size:        int64(len(data)),
-			Annotations: map[string]string{"org.opencontainers.image.title": name},
-		})
-	}
-	body, err := json.Marshal(weightstore.Manifest{
-		SchemaVersion: 2,
-		MediaType:     "application/vnd.oci.image.manifest.v1+json",
-		Layers:        layers,
-	})
-	if err != nil {
-		t.Fatalf("marshal manifest: %v", err)
-	}
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodPut, fmt.Sprintf("%s/v2/%s/manifests/%s", storeURL, repo, tag), bytes.NewReader(body))
-	if err != nil {
-		t.Fatalf("manifest req: %v", err)
-	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil || resp.StatusCode != http.StatusCreated {
-		t.Fatalf("put manifest: %v", err)
-	}
-	_ = resp.Body.Close()
-}
 
 type bodyOutcomeKey struct {
 	op              string
@@ -337,15 +227,13 @@ func TestCompilerClient_ThroughRealAgentAndService(t *testing.T) {
 		}
 	}
 
-	ts := fakeModelstoreServer(t)
-	defer ts.Close()
+	ts := weightstoretest.NewServer(t)
 
 	agentStore := weightstore.New(ts.URL)
 	artDir := getTinyDeepSeekArtifactDir(t)
 	artRepo := weightstore.ArtifactRepository("test-model")
 	artTag := "v1"
-	fakePutArtifact(t, ts.URL, artRepo, artTag, artDir)
-	artRef := artRepo + ":" + artTag
+	artRef := ts.PutArtifact(t, artRepo, artTag, artDir)
 
 	agentClient, srv, cleanup := startRealAgentServer(t, root, pyBin, agentStore, nil)
 	defer cleanup()

@@ -25,58 +25,8 @@ import (
 
 	planpb "github.com/gke-labs/generation-ai/vxpu/pkg/api/plan/v1alpha1"
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/weightstore/weightstoretest"
 )
-
-// fakeRegistry serves the /v2/ OCI routes for testing package and failure storage.
-func fakeRegistry(t *testing.T) *httptest.Server {
-	t.Helper()
-	blobs := map[string][]byte{}
-	manifests := map[string][]byte{}
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		path := strings.TrimPrefix(r.URL.Path, "/v2/")
-		switch {
-		case r.Method == http.MethodPost && strings.Contains(path, "/blobs/uploads/"):
-			digest := r.URL.Query().Get("digest")
-			data, _ := io.ReadAll(r.Body)
-			blobs[digest] = data
-			w.WriteHeader(http.StatusCreated)
-		case r.Method == http.MethodGet && strings.Contains(path, "/blobs/"):
-			digest := path[strings.LastIndex(path, "/")+1:]
-			if data, ok := blobs[digest]; ok {
-				_, _ = w.Write(data)
-			} else {
-				http.NotFound(w, r)
-			}
-		case strings.Contains(path, "/manifests/"):
-			i := strings.Index(path, "/manifests/")
-			key := path[:i] + ":" + path[i+len("/manifests/"):]
-			if r.Method == http.MethodPut {
-				data, _ := io.ReadAll(r.Body)
-				manifests[key] = data
-				w.WriteHeader(http.StatusCreated)
-			} else if data, ok := manifests[key]; ok {
-				if r.Method == http.MethodHead {
-					w.WriteHeader(http.StatusOK)
-				} else {
-					_, _ = w.Write(data)
-				}
-			} else {
-				http.NotFound(w, r)
-			}
-		case strings.HasSuffix(path, "/tags/list"):
-			name := strings.TrimSuffix(path, "/tags/list")
-			var tags []string
-			for k := range manifests {
-				if n, tag, _ := strings.Cut(k, ":"); n == name {
-					tags = append(tags, tag)
-				}
-			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"name": name, "tags": tags})
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-}
 
 // fakeModelstore answers the calls the router makes.
 func fakeModelstore(t *testing.T) *httptest.Server {
@@ -193,8 +143,7 @@ func TestDiscoverExplicit(t *testing.T) {
 
 func TestCompileFailureStore(t *testing.T) {
 	ctx := t.Context()
-	srv := fakeRegistry(t)
-	defer srv.Close()
+	srv := weightstoretest.NewServer(t)
 	c := New(srv.URL)
 	model := "test-model"
 	key := "0123456789abcdef0123456789abcdef"
@@ -275,8 +224,7 @@ func TestCompileFailureStore_ErrorPropagated(t *testing.T) {
 
 func TestHasPackage(t *testing.T) {
 	ctx := t.Context()
-	ts := fakeRegistry(t)
-	defer ts.Close()
+	ts := weightstoretest.NewServer(t)
 
 	c := New(ts.URL)
 	model := "test-model"
@@ -313,8 +261,7 @@ func TestHasPackage(t *testing.T) {
 
 func TestBodyCompileOutcomeStore(t *testing.T) {
 	ctx := t.Context()
-	srv := fakeRegistry(t)
-	defer srv.Close()
+	srv := weightstoretest.NewServer(t)
 
 	c := New(srv.URL)
 	op := "vxpu::fp8_linear"
@@ -446,8 +393,7 @@ func TestBodyCompileOutcomeStore(t *testing.T) {
 
 func TestBodyCompileOutcomeStore_NoLayersError(t *testing.T) {
 	ctx := t.Context()
-	srv := fakeRegistry(t)
-	defer srv.Close()
+	srv := weightstoretest.NewServer(t)
 
 	c := New(srv.URL)
 	op := "vxpu::fp8_linear"
@@ -489,8 +435,7 @@ func TestParseArtifactRef(t *testing.T) {
 }
 
 func TestPutAndGetCompileRequest(t *testing.T) {
-	ts := fakeRegistry(t)
-	t.Cleanup(ts.Close)
+	ts := weightstoretest.NewServer(t)
 	c := New(ts.URL)
 	ctx := t.Context()
 

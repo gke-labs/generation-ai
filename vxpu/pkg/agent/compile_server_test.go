@@ -17,20 +17,13 @@ package agent
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -46,166 +39,8 @@ import (
 	"github.com/gke-labs/generation-ai/vxpu/pkg/mtls"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/pki"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/weightstore"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/weightstore/weightstoretest"
 )
-
-func fakeRegistry(t *testing.T) *httptest.Server {
-	t.Helper()
-	srv, _ := fakeRegistryWithCount(t)
-	return srv
-}
-
-func fakeRegistryWithCount(t *testing.T) (*httptest.Server, *atomic.Int32) {
-	t.Helper()
-	var mu sync.Mutex
-	var resolveRequests atomic.Int32
-	blobs := map[string][]byte{}
-	manifests := map[string][]byte{}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/resolve/") {
-			resolveRequests.Add(1)
-			before, rest, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/resolve/")
-			tag, file, ok := strings.Cut(rest, "/")
-			if !ok {
-				http.NotFound(w, r)
-				return
-			}
-			mu.Lock()
-			raw, hasManifest := manifests[before+":"+tag]
-			var data []byte
-			var found bool
-			if hasManifest {
-				var m weightstore.Manifest
-				if json.Unmarshal(raw, &m) == nil {
-					for _, l := range m.Layers {
-						if l.Annotations["org.opencontainers.image.title"] == file {
-							data, found = blobs[l.Digest]
-							break
-						}
-					}
-				}
-			}
-			mu.Unlock()
-			if !found {
-				http.NotFound(w, r)
-				return
-			}
-			_, _ = w.Write(data)
-			return
-		}
-		if sha, ok := strings.CutPrefix(r.URL.Path, "/blobs/"); ok {
-			mu.Lock()
-			data, ok := blobs["sha256:"+sha]
-			mu.Unlock()
-			if ok {
-				if r.Method == http.MethodHead {
-					w.WriteHeader(http.StatusOK)
-				} else {
-					_, _ = w.Write(data)
-				}
-				return
-			}
-			http.NotFound(w, r)
-			return
-		}
-		path := strings.TrimPrefix(r.URL.Path, "/v2/")
-		switch {
-		case r.Method == http.MethodPost && strings.Contains(path, "/blobs/uploads/"):
-			digest := r.URL.Query().Get("digest")
-			data, _ := io.ReadAll(r.Body)
-			mu.Lock()
-			blobs[digest] = data
-			mu.Unlock()
-			w.WriteHeader(http.StatusCreated)
-		case (r.Method == http.MethodGet || r.Method == http.MethodHead) && strings.Contains(path, "/blobs/"):
-			digest := path[strings.LastIndex(path, "/")+1:]
-			mu.Lock()
-			data, ok := blobs[digest]
-			mu.Unlock()
-			if ok {
-				if r.Method == http.MethodHead {
-					w.WriteHeader(http.StatusOK)
-				} else {
-					_, _ = w.Write(data)
-				}
-			} else {
-				http.NotFound(w, r)
-			}
-		case strings.Contains(path, "/manifests/"):
-			i := strings.Index(path, "/manifests/")
-			key := path[:i] + ":" + path[i+len("/manifests/"):]
-			if r.Method == http.MethodPut {
-				data, _ := io.ReadAll(r.Body)
-				mu.Lock()
-				manifests[key] = data
-				mu.Unlock()
-				w.WriteHeader(http.StatusCreated)
-			} else {
-				mu.Lock()
-				data, ok := manifests[key]
-				mu.Unlock()
-				if ok {
-					if r.Method == http.MethodHead {
-						w.WriteHeader(http.StatusOK)
-					} else {
-						_, _ = w.Write(data)
-					}
-				} else {
-					http.NotFound(w, r)
-				}
-			}
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	return srv, &resolveRequests
-}
-
-func fakePutArtifact(t *testing.T, storeURL, repo, tag, artDir string) {
-	t.Helper()
-	var layers []weightstore.Layer
-	for _, name := range []string{"manifest.json", "binding.json", "decode.pt2"} {
-		data, err := os.ReadFile(filepath.Join(artDir, name))
-		if err != nil {
-			if os.IsNotExist(err) && name != "decode.pt2" {
-				continue
-			}
-			t.Fatalf("read %s: %v", name, err)
-		}
-		digest := fmt.Sprintf("sha256:%x", sha256.Sum256(data))
-		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, fmt.Sprintf("%s/v2/%s/blobs/uploads/?digest=%s", storeURL, repo, digest), bytes.NewReader(data))
-		if err != nil {
-			t.Fatalf("upload req %s: %v", name, err)
-		}
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil || resp.StatusCode != http.StatusCreated {
-			t.Fatalf("upload blob %s: %v", name, err)
-		}
-		_ = resp.Body.Close()
-		layers = append(layers, weightstore.Layer{
-			MediaType:   "application/octet-stream",
-			Digest:      digest,
-			Size:        int64(len(data)),
-			Annotations: map[string]string{"org.opencontainers.image.title": name},
-		})
-	}
-	body, err := json.Marshal(weightstore.Manifest{
-		SchemaVersion: 2,
-		MediaType:     "application/vnd.oci.image.manifest.v1+json",
-		Layers:        layers,
-	})
-	if err != nil {
-		t.Fatalf("marshal manifest: %v", err)
-	}
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodPut, fmt.Sprintf("%s/v2/%s/manifests/%s", storeURL, repo, tag), bytes.NewReader(body))
-	if err != nil {
-		t.Fatalf("manifest req: %v", err)
-	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil || resp.StatusCode != http.StatusCreated {
-		t.Fatalf("put manifest: %v", err)
-	}
-	_ = resp.Body.Close()
-}
 
 func findGitRoot() string {
 	dir, err := os.Getwd()
@@ -290,13 +125,11 @@ func TestCompilerServingOverGRPC(t *testing.T) {
 	}
 	procs["compiler"] = cfg
 
-	ts := fakeRegistry(t)
-	defer ts.Close()
+	ts := weightstoretest.NewServer(t)
 
 	artRepo := weightstore.ArtifactRepository("test-model")
 	artTag := "v1"
-	fakePutArtifact(t, ts.URL, artRepo, artTag, artDir)
-	artRef := artRepo + ":" + artTag
+	artRef := ts.PutArtifact(t, artRepo, artTag, artDir)
 
 	// Use 127.0.0.2 to verify that the agent passes its host through to the process
 	// and that the process binds to the assigned address, not a hardcoded default.
@@ -522,15 +355,14 @@ func TestCompilerServingOverGRPC_MTLS(t *testing.T) {
 		t.Fatalf("pki.EnsureDir: %v", err)
 	}
 
-	// Stage a minimal artifact so fakePutArtifact and vxpu-agent can start the compiler process.
+	// Stage a minimal artifact so vxpu-agent can start the compiler process.
 	artDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(artDir, "decode.pt2"), []byte("stub"), 0o644); err != nil {
 		t.Fatalf("writing decode.pt2: %v", err)
 	}
-	ts := fakeRegistry(t)
-	defer ts.Close()
+	ts := weightstoretest.NewServer(t)
 	artRepo := weightstore.ArtifactRepository("mtls-test-model")
-	fakePutArtifact(t, ts.URL, artRepo, "v1", artDir)
+	ts.PutArtifact(t, artRepo, "v1", artDir)
 
 	procs := DefaultProcesses()
 	cfg := procs["compiler"]

@@ -18,7 +18,6 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -31,7 +30,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 
 	"google.golang.org/grpc"
@@ -45,6 +43,7 @@ import (
 	"github.com/gke-labs/generation-ai/vxpu/pkg/machines"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/stepplan"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/weightstore"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/weightstore/weightstoretest"
 )
 
 func TestCmdPlanStep(t *testing.T) {
@@ -2763,170 +2762,6 @@ func createArtifactWithNodes(t *testing.T, dir string, nodesJSON []string) {
 	}
 }
 
-func fakeModelstoreServer(t *testing.T) *httptest.Server {
-	t.Helper()
-	blobs := map[string][]byte{}
-	manifests := map[string][]byte{}
-	files := map[string][]byte{}
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if sha, ok := strings.CutPrefix(r.URL.Path, "/blobs/"); ok {
-			if data, ok := blobs["sha256:"+sha]; ok {
-				if r.Method == http.MethodHead {
-					w.WriteHeader(http.StatusOK)
-				} else {
-					_, _ = w.Write(data)
-				}
-				return
-			}
-			http.NotFound(w, r)
-			return
-		}
-		if strings.Contains(r.URL.Path, "/resolve/") {
-			key := r.URL.Path
-			if r.Method == http.MethodPut {
-				data, _ := io.ReadAll(r.Body)
-				files[key] = data
-				w.WriteHeader(http.StatusOK)
-			} else if data, ok := files[key]; ok {
-				if r.Method == http.MethodHead {
-					w.WriteHeader(http.StatusOK)
-				} else {
-					_, _ = w.Write(data)
-				}
-			} else if repo, rest, ok := strings.Cut(strings.TrimPrefix(key, "/"), "/resolve/"); ok {
-				if tag, fname, ok := strings.Cut(rest, "/"); ok {
-					if raw, ok := manifests[repo+":"+tag]; ok {
-						var m weightstore.Manifest
-						if err := json.Unmarshal(raw, &m); err == nil {
-							for _, l := range m.Layers {
-								if l.Annotations["org.opencontainers.image.title"] == fname {
-									if data, ok := blobs[l.Digest]; ok {
-										if r.Method == http.MethodHead {
-											w.WriteHeader(http.StatusOK)
-										} else {
-											_, _ = w.Write(data)
-										}
-										return
-									}
-								}
-							}
-						}
-					}
-				}
-				http.NotFound(w, r)
-			} else {
-				http.NotFound(w, r)
-			}
-			return
-		}
-		path := strings.TrimPrefix(r.URL.Path, "/v2/")
-		switch {
-		case r.Method == http.MethodPost && strings.Contains(path, "/blobs/uploads/"):
-			digest := r.URL.Query().Get("digest")
-			data, _ := io.ReadAll(r.Body)
-			blobs[digest] = data
-			w.WriteHeader(http.StatusCreated)
-		case (r.Method == http.MethodGet || r.Method == http.MethodHead) && strings.Contains(path, "/blobs/"):
-			digest := path[strings.LastIndex(path, "/")+1:]
-			if data, ok := blobs[digest]; ok {
-				if r.Method == http.MethodHead {
-					w.WriteHeader(http.StatusOK)
-				} else {
-					_, _ = w.Write(data)
-				}
-			} else {
-				http.NotFound(w, r)
-			}
-		case strings.Contains(path, "/manifests/"):
-			i := strings.Index(path, "/manifests/")
-			key := path[:i] + ":" + path[i+len("/manifests/"):]
-			if r.Method == http.MethodPut {
-				data, _ := io.ReadAll(r.Body)
-				manifests[key] = data
-				w.WriteHeader(http.StatusCreated)
-			} else if data, ok := manifests[key]; ok {
-				if r.Method == http.MethodHead {
-					w.WriteHeader(http.StatusOK)
-				} else {
-					_, _ = w.Write(data)
-				}
-			} else {
-				http.NotFound(w, r)
-			}
-		case strings.HasSuffix(path, "/tags/list"):
-			name := strings.TrimSuffix(path, "/tags/list")
-			var tags []string
-			for k := range manifests {
-				if n, tag, _ := strings.Cut(k, ":"); n == name {
-					tags = append(tags, tag)
-				}
-			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"name": name, "tags": tags})
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-}
-
-func fakePutArtifact(t *testing.T, storeURL, repo, tag, artDir string) string {
-	t.Helper()
-	var layers []weightstore.Layer
-	for _, name := range []string{"manifest.json", "binding.json", "decode.pt2", "verify.pt2"} {
-		data, err := os.ReadFile(filepath.Join(artDir, name))
-		if err != nil {
-			if os.IsNotExist(err) && name != "decode.pt2" {
-				continue
-			}
-			t.Fatalf("read %s: %v", name, err)
-		}
-		digest := fmt.Sprintf("sha256:%x", sha256.Sum256(data))
-		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, fmt.Sprintf("%s/v2/%s/blobs/uploads/?digest=%s", storeURL, repo, digest), bytes.NewReader(data))
-		if err != nil {
-			t.Fatalf("upload req %s: %v", name, err)
-		}
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil || resp.StatusCode != http.StatusCreated {
-			t.Fatalf("upload blob %s: %v", name, err)
-		}
-		_ = resp.Body.Close()
-
-		reqResolve, err := http.NewRequestWithContext(t.Context(), http.MethodPut, fmt.Sprintf("%s/%s/resolve/%s/%s", storeURL, repo, tag, name), bytes.NewReader(data))
-		if err != nil {
-			t.Fatalf("resolve req %s: %v", name, err)
-		}
-		rResp, err := http.DefaultClient.Do(reqResolve)
-		if err != nil || rResp.StatusCode != http.StatusOK {
-			t.Fatalf("put resolve %s: %v", name, err)
-		}
-		_ = rResp.Body.Close()
-
-		layers = append(layers, weightstore.Layer{
-			MediaType:   "application/octet-stream",
-			Digest:      digest,
-			Size:        int64(len(data)),
-			Annotations: map[string]string{"org.opencontainers.image.title": name},
-		})
-	}
-	body, err := json.Marshal(weightstore.Manifest{
-		SchemaVersion: 2,
-		MediaType:     "application/vnd.oci.image.manifest.v1+json",
-		Layers:        layers,
-	})
-	if err != nil {
-		t.Fatalf("marshal manifest: %v", err)
-	}
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodPut, fmt.Sprintf("%s/v2/%s/manifests/%s", storeURL, repo, tag), bytes.NewReader(body))
-	if err != nil {
-		t.Fatalf("manifest req: %v", err)
-	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil || resp.StatusCode != http.StatusCreated {
-		t.Fatalf("put manifest: %v", err)
-	}
-	_ = resp.Body.Close()
-	return repo + ":" + tag
-}
-
 func fakePutPackageManifest(t *testing.T, storeURL, model, key string) {
 	t.Helper()
 	repo := "vxpu-packages/" + strings.ToLower(model)
@@ -2958,8 +2793,7 @@ func TestCmdPlanPackagesWithFailures(t *testing.T) {
 		`{"name": "s6", "target": "torch.ops.vxpu.fp8_linear.default", "outputs": [{"as_tensor": {"name": "s6"}}]}`,
 	})
 
-	ts := fakeModelstoreServer(t)
-	defer ts.Close()
+	ts := weightstoretest.NewServer(t)
 
 	plan := &planpb.PlanFile{
 		TreeCommit:  "commit123",
@@ -3034,7 +2868,7 @@ func TestCmdPlanPackagesWithFailures(t *testing.T) {
 		t.Fatalf("RecordBodyCompileOutcome: %v", err)
 	}
 
-	artRef := fakePutArtifact(t, ts.URL, weightstore.ArtifactRepository("test-model"), "v1", tmpDir)
+	artRef := ts.PutArtifact(t, weightstore.ArtifactRepository("test-model"), "v1", tmpDir)
 
 	for _, p := range pkgs {
 		if p.Name == "submod_6" {
@@ -3222,9 +3056,8 @@ func TestCmdPlanPackages(t *testing.T) {
 		t.Fatalf("write plan.pb: %v", err)
 	}
 
-	ts := fakeModelstoreServer(t)
-	defer ts.Close()
-	artRef := fakePutArtifact(t, ts.URL, weightstore.ArtifactRepository("test-model"), "v1", tmpDir)
+	ts := weightstoretest.NewServer(t)
+	artRef := ts.PutArtifact(t, weightstore.ArtifactRepository("test-model"), "v1", tmpDir)
 
 	// Missing --artifact
 	if err := cmdPlan(ctx, []string{"packages", "--plan", planPath, "--machine", "g2-standard-48", "--model", "test-model", "--modelstore", ts.URL}); err == nil {
@@ -3448,9 +3281,8 @@ func TestPassThroughPlan_NoOpsModel(t *testing.T) {
 	}
 
 	// 3. vxpu plan packages asks for nothing (Required: 0, Missing: 0)
-	ts := fakeModelstoreServer(t)
-	defer ts.Close()
-	artRef := fakePutArtifact(t, ts.URL, weightstore.ArtifactRepository("test-model"), "v1", tmpDir)
+	ts := weightstoretest.NewServer(t)
+	artRef := ts.PutArtifact(t, weightstore.ArtifactRepository("test-model"), "v1", tmpDir)
 
 	outTxt := filepath.Join(tmpDir, "packages.txt")
 	if err := cmdPlan(ctx, []string{
@@ -3627,9 +3459,8 @@ func TestCmdPlanPackages_FlagValidation(t *testing.T) {
 	planPath := filepath.Join(tmpDir, "plan.pb")
 	_ = os.WriteFile(planPath, planBytes, 0644)
 
-	ts := fakeModelstoreServer(t)
-	defer ts.Close()
-	artRef := fakePutArtifact(t, ts.URL, weightstore.ArtifactRepository("test-model"), "v1", tmpDir)
+	ts := weightstoretest.NewServer(t)
+	artRef := ts.PutArtifact(t, weightstore.ArtifactRepository("test-model"), "v1", tmpDir)
 
 	// 1. --build without --agent fails
 	err := cmdPlan(ctx, []string{
@@ -3808,8 +3639,7 @@ func TestCmdPlanPackages_BuildThroughService(t *testing.T) {
 		}
 	}
 
-	ts := fakeModelstoreServer(t)
-	defer ts.Close()
+	ts := weightstoretest.NewServer(t)
 
 	agentStore := weightstore.New(ts.URL)
 	agentAddr, cleanup := startRealAgentServer(t, root, pyBin, agentStore, nil, "test-commit-123")
@@ -3880,7 +3710,7 @@ func TestCmdPlanPackages_BuildThroughService(t *testing.T) {
 
 	// Upload artifact to modelstore; the command uses tmpDir and the agent uses its own
 	// separate temporary root in startRealAgentServer, sharing no directory on disk.
-	artRef := fakePutArtifact(t, ts.URL, weightstore.ArtifactRepository("test-model"), "test-tag", artDir)
+	artRef := ts.PutArtifact(t, weightstore.ArtifactRepository("test-model"), "test-tag", artDir)
 
 	// 1. First run with --build and --agent
 	outJSON := filepath.Join(tmpDir, "report1.json")
@@ -4258,8 +4088,7 @@ func TestCmdPlanPackages_StagingFailureNamesArtifact(t *testing.T) {
 
 	// Command sees the artifact in cmdStore, while the agent points at a store that does not
 	// hold the artifact, exercising the agent staging failure path end-to-end.
-	cmdStore := fakeModelstoreServer(t)
-	defer cmdStore.Close()
+	cmdStore := weightstoretest.NewServer(t)
 	agentFailingStore := httptest.NewServer(http.NotFoundHandler())
 	defer agentFailingStore.Close()
 
@@ -4271,7 +4100,7 @@ func TestCmdPlanPackages_StagingFailureNamesArtifact(t *testing.T) {
 	createArtifactWithNodes(t, tmpDir, []string{
 		`{"name": "s0", "target": "torch.ops.vxpu.fp8_linear.default", "outputs": [{"as_tensor": {"name": "s0"}}]}`,
 	})
-	artRef := fakePutArtifact(t, cmdStore.URL, weightstore.ArtifactRepository("test-model"), "missing-on-agent", tmpDir)
+	artRef := cmdStore.PutArtifact(t, weightstore.ArtifactRepository("test-model"), "missing-on-agent", tmpDir)
 
 	plan := &planpb.PlanFile{
 		ArtifactMd5: "cc56a287aa327e84649b8737b964449e",
@@ -4556,57 +4385,6 @@ func TestCmdPlanEmit_DefaultGoalMatchesPassThroughAndOmitsGoal(t *testing.T) {
 	})
 }
 
-func countingModelstoreServer(t *testing.T, reqCount *atomic.Int64) *httptest.Server {
-	t.Helper()
-	blobs := map[string][]byte{}
-	manifests := map[string][]byte{}
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		reqCount.Add(1)
-		path := strings.TrimPrefix(r.URL.Path, "/v2/")
-		switch {
-		case r.Method == http.MethodPost && strings.Contains(path, "/blobs/uploads/"):
-			digest := r.URL.Query().Get("digest")
-			data, _ := io.ReadAll(r.Body)
-			blobs[digest] = data
-			w.WriteHeader(http.StatusCreated)
-		case r.Method == http.MethodGet && strings.Contains(path, "/blobs/"):
-			digest := path[strings.LastIndex(path, "/")+1:]
-			if data, ok := blobs[digest]; ok {
-				_, _ = w.Write(data)
-			} else {
-				http.NotFound(w, r)
-			}
-		case strings.Contains(path, "/manifests/"):
-			i := strings.Index(path, "/manifests/")
-			key := path[:i] + ":" + path[i+len("/manifests/"):]
-			if r.Method == http.MethodPut {
-				data, _ := io.ReadAll(r.Body)
-				manifests[key] = data
-				w.WriteHeader(http.StatusCreated)
-			} else if data, ok := manifests[key]; ok {
-				if r.Method == http.MethodHead {
-					w.WriteHeader(http.StatusOK)
-				} else {
-					_, _ = w.Write(data)
-				}
-			} else {
-				http.NotFound(w, r)
-			}
-		case strings.HasSuffix(path, "/tags/list"):
-			name := strings.TrimSuffix(path, "/tags/list")
-			var tags []string
-			for k := range manifests {
-				if n, tag, _ := strings.Cut(k, ":"); n == name {
-					tags = append(tags, tag)
-				}
-			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"name": name, "tags": tags})
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-}
-
 func createPlanEmitTestArtifact(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -4643,9 +4421,7 @@ func TestCmdPlanEmit_ByteIdenticalAndStoreRequestCount(t *testing.T) {
 		t.Fatalf("emit baseline plan failed: %v", err)
 	}
 
-	var reqCount atomic.Int64
-	ts := countingModelstoreServer(t, &reqCount)
-	defer ts.Close()
+	ts := weightstoretest.NewServer(t)
 
 	outWithStore := filepath.Join(tmpDir, "with_store_plan.pb")
 	if err := cmdPlan(ctx, []string{
@@ -4661,7 +4437,7 @@ func TestCmdPlanEmit_ByteIdenticalAndStoreRequestCount(t *testing.T) {
 	}
 
 	// Exactly 1 request to the store during emit (listing tags in vxpu-body-outcomes).
-	if got := reqCount.Load(); got != 1 {
+	if got := ts.Requests(); got != 1 {
 		t.Errorf("got %d store requests during emit, want 1", got)
 	}
 
@@ -4741,8 +4517,7 @@ func TestCmdPlanEmit_PlanAroundFailedBody(t *testing.T) {
 	artDir := createPlanEmitTestArtifact(t)
 	tmpDir := t.TempDir()
 
-	ts := fakeModelstoreServer(t)
-	defer ts.Close()
+	ts := weightstoretest.NewServer(t)
 
 	targetMachine := "c3d-standard-60"
 	mk, err := kernelplan.MachineKindFromName(targetMachine)
@@ -4811,7 +4586,7 @@ func TestCmdPlanEmit_PlanAroundFailedBody(t *testing.T) {
 	}
 
 	// Verify vxpu plan packages reports 0 failed packages for this plan.
-	artRef := fakePutArtifact(t, ts.URL, weightstore.ArtifactRepository("tiny-model"), "v1", artDir)
+	artRef := ts.PutArtifact(t, weightstore.ArtifactRepository("tiny-model"), "v1", artDir)
 	outReport := filepath.Join(tmpDir, "packages.json")
 	if err := cmdPlan(ctx, []string{
 		"packages",
@@ -4873,8 +4648,7 @@ func TestCmdPlanEmit_RefusalWhenNoAlternative(t *testing.T) {
 	artDir := createPlanEmitTestArtifact(t)
 	tmpDir := t.TempDir()
 
-	ts := fakeModelstoreServer(t)
-	defer ts.Close()
+	ts := weightstoretest.NewServer(t)
 
 	targetMachine := "c3d-standard-60"
 	mk, err := kernelplan.MachineKindFromName(targetMachine)
@@ -5356,10 +5130,9 @@ func TestCmdPlanPackages_DraftPlanRequiredAndClear(t *testing.T) {
 		t.Fatal("expected non-empty draft package key")
 	}
 
-	ts := fakeModelstoreServer(t)
-	defer ts.Close()
-	targetRef := fakePutArtifact(t, ts.URL, weightstore.ArtifactRepository("org/target"), "t1", targetArtDir)
-	draftRef := fakePutArtifact(t, ts.URL, weightstore.ArtifactRepository("org/draft"), "t1", draftArtDir)
+	ts := weightstoretest.NewServer(t)
+	targetRef := ts.PutArtifact(t, weightstore.ArtifactRepository("org/target"), "t1", targetArtDir)
+	draftRef := ts.PutArtifact(t, weightstore.ArtifactRepository("org/draft"), "t1", draftArtDir)
 
 	// 1. Omitting --artifact draft=... must fail instead of silently skipping draft packages.
 	if err := cmdPlanPackages(ctx, []string{
