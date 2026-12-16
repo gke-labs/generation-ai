@@ -505,21 +505,20 @@ const executorServiceConfig = `{
 	}]
 }`
 
-// dialExecutor connects to the executor at addr using creds (or plaintext when
-// creds is nil), with room for an artifact's graphs in one message. It
-// configures retries for methods that are safe to repeat if an executor
-// restarts.
+// dialExecutor connects to the unified executor/worker server at addr using
+// creds (or plaintext when creds is nil), with room for large model graphs and
+// tensor transfers in one message. It configures retries only for idempotent
+// Executor methods that are safe to repeat if the server restarts.
 func dialExecutor(addr string, creds credentials.TransportCredentials) (*grpc.ClientConn, error) {
 	if creds == nil {
 		creds = insecure.NewCredentials()
 	}
-	maxMsgSize := 128 * 1024 * 1024
 	return grpc.NewClient(
 		addr,
 		grpc.WithTransportCredentials(creds),
 		grpc.WithDefaultCallOptions(
-			grpc.MaxCallRecvMsgSize(maxMsgSize),
-			grpc.MaxCallSendMsgSize(maxMsgSize),
+			grpc.MaxCallRecvMsgSize(workerMaxMsgSize),
+			grpc.MaxCallSendMsgSize(workerMaxMsgSize),
 		),
 		grpc.WithDefaultServiceConfig(executorServiceConfig),
 	)
@@ -1359,5 +1358,5 @@ func (s *Server) stopProcessSliceBestEffort(ctx context.Context, hosts, endpoint
 // startRuntimeSlice starts the executor runtime across all worker hosts
 // concurrently and returns their endpoints ordered 0..N-1.
 func (s *Server) startRuntimeSlice(ctx context.Context, hosts []string) ([]string, error) {
-	return s.startProcessSlice(ctx, hosts, "executor", s.startRuntime, nil)
+	return s.startProcessSlice(ctx, hosts, executorProcessName, s.startRuntime, s.dropWorkerEndpoint)
 }

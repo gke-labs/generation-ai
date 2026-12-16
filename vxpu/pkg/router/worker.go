@@ -31,7 +31,6 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"k8s.io/klog/v2"
 
@@ -43,10 +42,7 @@ const (
 	// workerPodID is the pod name suffix used when placing a TensorWorker pod in Kubernetes.
 	workerPodID = "worker"
 
-	// workerProcessName is the process name registered on vxpu-agent for TensorWorker.
-	workerProcessName = "worker"
-
-	// workerMaxMsgSize matches vxpu.worker_server.MAX_MESSAGE_BYTES (1 GiB)
+	// workerMaxMsgSize matches vxpu.server.MAX_MESSAGE_BYTES (1 GiB)
 	// so large tensor transfers pass through without extra framing.
 	workerMaxMsgSize = 1024 * 1024 * 1024
 
@@ -264,47 +260,17 @@ func (s *Server) queryWorkerStatuses(ctx context.Context) []*pb.WorkerPodInfo {
 	return results
 }
 
-// workerConn returns a pooled gRPC connection to the TensorWorker at endpoint.
+// workerConn returns a pooled gRPC connection to the unified runtime server
+// serving TensorWorker at endpoint.
 func (s *Server) workerConn(endpoint string) (*grpc.ClientConn, error) {
 	if endpoint == "" {
 		return nil, status.Error(codes.InvalidArgument, "worker endpoint cannot be empty")
 	}
-	s.mu.RLock()
-	conn, ok := s.conns[endpoint]
-	s.mu.RUnlock()
-	if ok {
-		return conn, nil
-	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if conn, ok := s.conns[endpoint]; ok {
-		return conn, nil
-	}
-	conn, err := s.dialWorker(endpoint)
+	conn, err := s.executorConn(endpoint)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "connecting to worker at %s: %v", endpoint, err)
 	}
-	if s.conns == nil {
-		s.conns = make(map[string]*grpc.ClientConn)
-	}
-	s.conns[endpoint] = conn
 	return conn, nil
-}
-
-func (s *Server) dialWorker(endpoint string) (*grpc.ClientConn, error) {
-	creds := s.agentCreds
-	if creds == nil {
-		creds = insecure.NewCredentials()
-	}
-	return grpc.NewClient(
-		endpoint,
-		grpc.WithTransportCredentials(creds),
-		grpc.WithDefaultCallOptions(
-			grpc.MaxCallRecvMsgSize(workerMaxMsgSize),
-			grpc.MaxCallSendMsgSize(workerMaxMsgSize),
-		),
-	)
 }
 
 func withDefaultTimeout(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
@@ -312,6 +278,44 @@ func withDefaultTimeout(ctx context.Context, timeout time.Duration) (context.Con
 		return ctx, func() {}
 	}
 	return context.WithTimeout(ctx, timeout)
+}
+
+// pruneWorkerSessionsForEndpoint removes all worker sessions bound to endpoint
+// (and matching agentHost when non-empty) and deletes their WorkerSession CRs.
+// Callers must not hold s.mu.
+func (s *Server) pruneWorkerSessionsForEndpoint(ctx context.Context, agentHost, endpoint string) {
+	if endpoint == "" {
+		return
+	}
+	var dropped []string
+	s.workerSessions.DeleteFunc(func(sid string, sess *workerSession) bool {
+		if sess.endpoint != endpoint {
+			return false
+		}
+		if agentHost != "" && sess.agentHost != agentHost {
+			return false
+		}
+		dropped = append(dropped, sid)
+		return true
+	})
+	for _, sid := range dropped {
+		s.deleteWorkerSessionCR(ctx, sid)
+	}
+}
+
+// syncWorkerEndpointIfTracked updates an existing workerEndpoints entry when
+// startRuntime observes a new port on an agent host already tracked for
+// TensorWorker sessions. Hosts not tracked in workerEndpoints (such as
+// dedicated model-serving pods) are left untouched so worker-pod pruning does
+// not interfere with serving connections.
+func (s *Server) syncWorkerEndpointIfTracked(ctx context.Context, agentHost, endpoint string) {
+	s.mu.RLock()
+	prevEntry, ok := s.workerEndpoints[agentHost]
+	s.mu.RUnlock()
+	if !ok || prevEntry.endpoint == endpoint {
+		return
+	}
+	s.recordWorkerEndpoint(ctx, agentHost, endpoint, prevEntry.podName)
 }
 
 // recordWorkerEndpoint updates the active worker endpoint and optional pod name
@@ -350,21 +354,11 @@ func (s *Server) recordWorkerEndpoint(ctx context.Context, agentHost, endpoint, 
 			klog.FromContext(ctx).Error(err, "closing stale worker connection", "endpoint", prev, "agent", agentHost)
 		}
 	}
-	var dropped []string
-	s.workerSessions.DeleteFunc(func(sid string, sess *workerSession) bool {
-		if sess.agentHost == agentHost && sess.endpoint == prev {
-			dropped = append(dropped, sid)
-			return true
-		}
-		return false
-	})
-	for _, sid := range dropped {
-		s.deleteWorkerSessionCR(ctx, sid)
-	}
+	s.pruneWorkerSessionsForEndpoint(ctx, agentHost, prev)
 }
 
 // dropWorkerEndpointForHost removes any tracked worker endpoint for agentHost
-// and closes its pooled gRPC connection.
+// and closes its pooled gRPC connection unless a serving executor still owns it.
 func (s *Server) dropWorkerEndpointForHost(ctx context.Context, agentHost string) {
 	if agentHost == "" {
 		return
@@ -374,8 +368,10 @@ func (s *Server) dropWorkerEndpointForHost(ctx context.Context, agentHost string
 	delete(s.workerEndpoints, agentHost)
 	var staleConn *grpc.ClientConn
 	if endpoint != "" {
-		staleConn = s.conns[endpoint]
-		delete(s.conns, endpoint)
+		if _, serving := s.executors[endpoint]; !serving {
+			staleConn = s.conns[endpoint]
+			delete(s.conns, endpoint)
+		}
 	}
 	s.mu.Unlock()
 
@@ -402,32 +398,22 @@ func (s *Server) dropWorkerEndpoint(ctx context.Context, agentHost, endpoint str
 			klog.FromContext(ctx).Error(err, "closing dead worker connection", "endpoint", endpoint, "agent", agentHost)
 		}
 	}
-	var dropped []string
-	s.workerSessions.DeleteFunc(func(sid string, sess *workerSession) bool {
-		if sess.agentHost == agentHost && sess.endpoint == endpoint {
-			dropped = append(dropped, sid)
-			return true
-		}
-		return false
-	})
-	for _, sid := range dropped {
-		s.deleteWorkerSessionCR(ctx, sid)
-	}
+	s.pruneWorkerSessionsForEndpoint(ctx, agentHost, endpoint)
 }
 
-// startWorker asks the agent at host to start the TensorWorker process and
-// returns its published endpoint.
+// startWorker asks the agent at host to start the unified executor process
+// that serves TensorWorker and returns its published endpoint.
 func (s *Server) startWorker(ctx context.Context, host string) (string, error) {
 	var (
 		endpoint string
 		err      error
 	)
 	if s.hasLocalAgent() {
-		endpoint, err = s.startAgentProcess(ctx, host, workerProcessName)
+		endpoint, err = s.startAgentProcess(ctx, host, executorProcessName)
 	} else {
 		callCtx, cancel := withDefaultTimeout(ctx, s.createWorkerTimeout())
 		defer cancel()
-		endpoint, err = s.startAgentProcess(callCtx, host, workerProcessName, grpc.WaitForReady(true))
+		endpoint, err = s.startAgentProcess(callCtx, host, executorProcessName, grpc.WaitForReady(true))
 	}
 	if err != nil {
 		return "", err
@@ -438,7 +424,7 @@ func (s *Server) startWorker(ctx context.Context, host string) (string, error) {
 
 // diagnoseWorkerCreateError queries the agent's process table once after a
 // failed CreateSession RPC to surface crash exit status and output when the
-// worker process is no longer running.
+// runtime process is no longer running.
 func (s *Server) diagnoseWorkerCreateError(ctx context.Context, agentHost, endpoint string, origErr error) error {
 	if ctx.Err() != nil {
 		return origErr
@@ -449,7 +435,7 @@ func (s *Server) diagnoseWorkerCreateError(ctx context.Context, agentHost, endpo
 	}
 	diagCtx, cancel := context.WithTimeout(ctx, workerDiagnosticTimeout)
 	defer cancel()
-	resp, err := pb.NewAgentClient(conn).GetProcess(diagCtx, &pb.GetProcessRequest{Id: workerProcessName})
+	resp, err := pb.NewAgentClient(conn).GetProcess(diagCtx, &pb.GetProcessRequest{Id: executorProcessName})
 	if err != nil {
 		return origErr
 	}
@@ -503,7 +489,7 @@ func (s *Server) ensureWorkerSlice(ctx context.Context, agentHosts []string) ([]
 		defer cancel()
 		callOpts = append(callOpts, grpc.WaitForReady(true))
 	}
-	st, err := s.inspectSliceProcess(inspectCtx, agentHosts, workerProcessName, callOpts...)
+	st, err := s.inspectSliceProcess(inspectCtx, agentHosts, executorProcessName, callOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -519,11 +505,11 @@ func (s *Server) ensureWorkerSlice(ctx context.Context, agentHosts []string) ([]
 				s.dropWorkerEndpoint(ctx, host, st.endpoints[i])
 			}
 		}
-		if stopErrs := s.stopSliceProcess(inspectCtx, agentHosts, workerProcessName); len(stopErrs) > 0 {
+		if stopErrs := s.stopSliceProcess(inspectCtx, agentHosts, executorProcessName); len(stopErrs) > 0 {
 			return nil, errors.Join(stopErrs...)
 		}
 	}
-	return s.startProcessSlice(ctx, agentHosts, workerProcessName, s.startWorker, s.dropWorkerEndpoint)
+	return s.startProcessSlice(ctx, agentHosts, executorProcessName, s.startWorker, s.dropWorkerEndpoint)
 }
 
 // CreateSession places a TensorWorker session on a compatible worker pool (or

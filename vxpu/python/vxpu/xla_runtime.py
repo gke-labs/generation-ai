@@ -133,6 +133,15 @@ def _resolve_xla_device(index: int | None) -> torch.device:
         raise RuntimeError(f"XLA/TPU device unavailable: {exc}") from exc
 
 
+def format_xla_device_name(device_str: str) -> str:
+    """Normalizes an XLA/TPU device specifier to 'xla:N' without initializing PJRT."""
+    spec = device_str.strip()
+    if not spec:
+        return "xla:0"
+    idx = _parse_xla_index(spec)
+    return f"xla:{0 if idx is None else idx}"
+
+
 def resolve_device(device_str: str) -> torch.device:
     """Resolves a tpu/xla device specifier into a concrete PyTorch/XLA device."""
     spec = device_str.strip()

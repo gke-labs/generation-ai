@@ -2631,5 +2631,189 @@ if _has_torch:
                 servicer.close()
 
 
+@unittest.skipUnless(_has_torch, "requires torch")
+class TestUnifiedServer(unittest.TestCase):
+    """Verifies vxpu.server CLI worker flags, lazy device resolution, and shared services."""
+
+    def test_lazy_device_and_worker_cli_flags(self) -> None:
+        from vxpu import server as vxpu_server
+
+        with tempfile.TemporaryDirectory(prefix="vxpu-unified-flags-") as td:
+            blob_dir = os.path.join(td, "blobs")
+            pkg_dir = os.path.join(td, "packages")
+            os.makedirs(blob_dir)
+            os.makedirs(pkg_dir)
+
+            args = vxpu_server.build_parser().parse_args(
+                ["--blob-dir", blob_dir, "--package-dir", pkg_dir, "--device-budget-bytes", "4096"]
+            )
+            swap_cfg = worker_server.swap_config_from_args(args)
+
+            # Empty --device stays lazy on startup and does not initialize torch_xla.
+            xla_device_called = False
+            stub_xla = types.ModuleType("torch_xla")
+
+            def _record_device(index: int | None = None) -> torch.device:
+                nonlocal xla_device_called
+                del index
+                xla_device_called = True
+                return torch.device("cpu")
+
+            setattr(stub_xla, "device", _record_device)
+            with (
+                mock.patch.dict(sys.modules, {"torch_xla": stub_xla}),
+                mock.patch.object(torch.cuda, "is_available", return_value=False),
+            ):
+                _, servicer = vxpu_server.create_server(
+                    device=args.device,
+                    keep_alive_s=0,
+                    work_dir=td,
+                    swap_config=swap_cfg,
+                    blob_dir=args.blob_dir,
+                    package_dir=args.package_dir,
+                    max_workers=2,
+                )
+                try:
+                    self.assertEqual(servicer.device, "tpu")
+                    self.assertFalse(xla_device_called)
+                    self.assertIsNone(servicer.worker._default_device_resolved)  # pyright: ignore[reportPrivateUsage]
+                    for spec, want_device in (
+                        ("", "xla:0"),
+                        ("tpu", "xla:0"),
+                        (" TPU ", "xla:0"),
+                        ("tpu:2", "xla:2"),
+                        (" XLA:2 ", "xla:2"),
+                    ):
+                        servicer.worker._default_device_spec = spec  # pyright: ignore[reportPrivateUsage]
+                        status_resp = servicer.worker.GetWorkerStatus(
+                            worker_pb2.GetWorkerStatusRequest(),
+                            mock.MagicMock(),
+                        )
+                        self.assertEqual(status_resp.device, want_device)
+                    self.assertFalse(xla_device_called)
+                    self.assertIsNone(servicer.worker._default_device_resolved)  # pyright: ignore[reportPrivateUsage]
+                    self.assertEqual(servicer.worker._blob_dir, blob_dir)  # pyright: ignore[reportPrivateUsage]
+                    self.assertEqual(servicer.worker._package_dir, pkg_dir)  # pyright: ignore[reportPrivateUsage]
+                    self.assertEqual(servicer.worker.memory.config.device_budget_bytes, 4096)
+                finally:
+                    servicer.close()
+
+    def test_shared_worker_and_memory_across_session_and_load_model(self) -> None:
+        from pathlib import Path
+
+        from grpc_health.v1 import health_pb2, health_pb2_grpc
+
+        from vxpu import export as export_mod, nodeserver, plan_pb2, server as vxpu_server, speculation, vxpu_pb2, vxpu_pb2_grpc
+        from vxpu.fixtures import tiny_qwen3_moe
+
+        with tempfile.TemporaryDirectory(prefix="vxpu-unified-srv-") as td:
+            model_dir = tiny_qwen3_moe.write_draft(os.path.join(td, "model"))
+            art_dir = os.path.join(td, "artifact")
+            blob_dir = os.path.join(td, "blobs")
+            pkg_dir = os.path.join(td, "packages")
+            os.makedirs(blob_dir)
+            os.makedirs(pkg_dir)
+            export_mod.export_artifact(model_dir, art_dir, max_cache_len=32)
+
+            clean_env = {k: v for k, v in os.environ.items() if k not in ("VXPU_BLOB_DIR", "VXPU_AOTI_CACHE_DIR")}
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                grpc_server, servicer = vxpu_server.create_server(
+                    device="cpu",
+                    keep_alive_s=0,
+                    work_dir=os.path.join(td, "work"),
+                    blob_dir=blob_dir,
+                    package_dir=pkg_dir,
+                    max_workers=4,
+                )
+                port = grpc_server.add_insecure_port("127.0.0.1:0")
+                grpc_server.start()
+                channel = grpc.insecure_channel(f"127.0.0.1:{port}")
+                try:
+                    health_stub = health_pb2_grpc.HealthStub(channel)  # pyright: ignore[reportUnknownMemberType]
+                    check_fn = getattr(health_stub, "Check")
+                    h_resp: health_pb2.HealthCheckResponse = check_fn(health_pb2.HealthCheckRequest(service=""))
+                    self.assertEqual(h_resp.status, health_pb2.HealthCheckResponse.SERVING)
+
+                    exec_stub = vxpu_pb2_grpc.ExecutorStub(channel)
+                    get_load_fn = getattr(exec_stub, "GetLoad")
+                    load_model_fn = getattr(exec_stub, "LoadModel")
+                    load_resp: vxpu_pb2.GetLoadResponse = get_load_fn(vxpu_pb2.GetLoadRequest())
+                    self.assertEqual(load_resp.state, vxpu_pb2.LOAD_STATE_NONE)
+
+                    # Create a TensorWorker session before any LoadModel call.
+                    worker_stub = worker_pb2_grpc.TensorWorkerStub(channel)
+                    sid = worker_stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+                    put_resp = worker_stub.PutTensor(
+                        worker_pb2.PutTensorRequest(
+                            session_id=sid,
+                            shape=[2],
+                            dtype="float32",
+                            data=worker_server.tensor_to_bytes(torch.tensor([1.0, 2.0], dtype=torch.float32)),
+                        )
+                    )
+                    worker_bytes_before = servicer.worker.memory.stats().device_bytes
+                    self.assertGreater(worker_bytes_before, 0)
+
+                    # Load a model onto the same server and verify shared worker, memory, and CLI staging dirs.
+                    art_path = Path(art_dir)
+                    loaded: vxpu_pb2.LoadModelResponse = load_model_fn(
+                        vxpu_pb2.LoadModelRequest(
+                            manifest_json=(art_path / "manifest.json").read_text(encoding="utf-8"),
+                            binding_json=(art_path / "binding.json").read_text(encoding="utf-8"),
+                            prefill_graph=(art_path / "prefill.pt2").read_bytes(),
+                            decode_graph=(art_path / "decode.pt2").read_bytes(),
+                            plan_file=plan_pb2.PlanFile(plan_hash="unified-server-test"),
+                        )
+                    )
+                    self.assertTrue(loaded.success)
+                    deadline = time.monotonic() + 15.0
+                    ready_resp: vxpu_pb2.GetLoadResponse = get_load_fn(vxpu_pb2.GetLoadRequest())
+                    while ready_resp.state == vxpu_pb2.LOAD_STATE_LOADING and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                        ready_resp = get_load_fn(vxpu_pb2.GetLoadRequest())
+                    self.assertEqual(ready_resp.state, vxpu_pb2.LOAD_STATE_READY, ready_resp.error)
+                    assert servicer.engine is not None
+                    self.assertIs(servicer.engine.worker, servicer.worker)
+                    self.assertIs(servicer.engine.worker.memory, servicer.worker.memory)
+                    self.assertEqual(servicer.engine.plan["blob_dir"], blob_dir)
+                    self.assertEqual(servicer.engine.plan["aoti_cache_dir"], pkg_dir)
+                    self.assertIn(put_resp.tensor.handle, servicer.worker.memory.session_handles(sid))
+                    self.assertGreater(servicer.worker.memory.stats().device_bytes, worker_bytes_before)
+
+                    # Verify ServeNodes and SeparateModelDrafter receive CLI blob_dir and package_dir.
+                    fake_node_srv = mock.MagicMock()
+                    fake_node_srv.port.return_value = 50099
+                    with mock.patch.object(nodeserver, "start", return_value=fake_node_srv) as start_nodes:
+                        serve_nodes_fn = getattr(exec_stub, "ServeNodes")
+                        sn_resp: vxpu_pb2.ServeNodesResponse = serve_nodes_fn(
+                            vxpu_pb2.ServeNodesRequest(
+                                manifest_json=(art_path / "manifest.json").read_text(encoding="utf-8"),
+                                binding_json=(art_path / "binding.json").read_text(encoding="utf-8"),
+                                decode_graph=(art_path / "decode.pt2").read_bytes(),
+                                nodes=["experts_0"],
+                            )
+                        )
+                        self.assertEqual(sn_resp.port, 50099)
+                        self.assertEqual(start_nodes.call_args.kwargs["cache_dir"], pkg_dir)
+                        self.assertEqual(start_nodes.call_args.kwargs["blob_dir"], blob_dir)
+
+                    drafter = speculation.SeparateModelDrafter(
+                        art_dir,
+                        device="cpu",
+                        aoti_cache_dir=pkg_dir,
+                        blob_dir=blob_dir,
+                    )
+                    draft_plan = getattr(drafter._engine, "plan")  # pyright: ignore[reportPrivateUsage]
+                    self.assertEqual(draft_plan["blob_dir"], blob_dir)
+                    self.assertEqual(draft_plan["aoti_cache_dir"], pkg_dir)
+
+                    worker_stub.CloseSession(worker_pb2.CloseSessionRequest(session_id=sid))
+                    self.assertEqual(servicer.worker.memory.session_handles(sid), [])
+                finally:
+                    channel.close()
+                    grpc_server.stop(grace=1)
+                    servicer.close()
+
+
 if __name__ == "__main__":
     unittest.main()

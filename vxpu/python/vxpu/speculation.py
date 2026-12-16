@@ -136,6 +136,8 @@ class DrafterAdapter(Protocol):
         cas_dir: str | None = None,
         draft_program: plan_pb2.Program | None = None,
         kv_page_pool: plan_pb2.KVPagePoolPlan | None = None,
+        aoti_cache_dir: str | None = None,
+        blob_dir: str | None = None,
     ) -> DraftRuntime | None: ...
 
     def draft_tokens(
@@ -330,6 +332,8 @@ class SeparateModelDrafter:
         cas_dir: str | None = None,
         program: plan_pb2.Program | None = None,
         kv_page_pool: plan_pb2.KVPagePoolPlan | None = None,
+        aoti_cache_dir: str | None = None,
+        blob_dir: str | None = None,
     ) -> None:
         from . import engine as engine_mod
 
@@ -382,6 +386,8 @@ class SeparateModelDrafter:
                 plan_given=None,
                 run_record_file="",
                 apply_process_knobs=False,
+                aoti_cache_dir=aoti_cache_dir,
+                blob_dir=blob_dir,
             ),
         )
         self._cached_ids: dict[str, list[int]] = {}

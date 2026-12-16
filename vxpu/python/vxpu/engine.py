@@ -657,7 +657,10 @@ class Engine:
                  step_plan_out_file=None,
                  apply_process_knobs: bool = True,
                  worker: worker_server.TensorWorkerServicer | None = None,
-                 modelstore_url: str = ""):
+                 modelstore_url: str = "",
+                 aoti_cache_dir: str | None = None,
+                 blob_dir: str | None = None):
+        from transformers import AutoTokenizer
         from transformers.models.auto.configuration_auto import (
             CONFIG_MAPPING)
 
@@ -719,6 +722,8 @@ class Engine:
             given=merged_given,
             program=self._program,
             apply_process_knobs=apply_process_knobs,
+            aoti_cache_dir=aoti_cache_dir,
+            blob_dir=blob_dir,
         )
         speculation.check_plan_compatibility(self._plan_file, self.plan)
         if self._plan_file is not None and self._plan_file.programs:
@@ -1375,6 +1380,8 @@ class Engine:
                     cas_dir=self._cas_dir,
                     draft_program=self._speculation.draft_program,
                     kv_page_pool=draft_kv_pool,
+                    aoti_cache_dir=self.plan["aoti_cache_dir"],
+                    blob_dir=self.plan["blob_dir"],
                 )
             else:
                 self._draft = load_program(

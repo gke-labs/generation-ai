@@ -2131,13 +2131,13 @@ func (r *ModelReconciler) resolveEndpoint(ctx context.Context, inst *instanceSta
 }
 
 func (r *ModelReconciler) checkSliceRuntime(ctx context.Context, inst *instanceState, podIPs []string) ([]string, bool, error) {
-	st, err := r.server.inspectSliceProcess(ctx, podIPs, "executor")
+	st, err := r.server.inspectSliceProcess(ctx, podIPs, executorProcessName)
 	if err != nil {
 		return nil, false, err
 	}
 	if st.exited != nil {
 		runErr := formatExitError(st.exited)
-		stopErrs := r.server.stopSliceProcess(ctx, podIPs, "executor")
+		stopErrs := r.server.stopSliceProcess(ctx, podIPs, executorProcessName)
 		r.removeExecutorForInstance(ctx, inst)
 		if len(stopErrs) > 0 {
 			return nil, false, stderrors.Join(append([]error{runErr}, stopErrs...)...)
@@ -2148,7 +2148,7 @@ func (r *ModelReconciler) checkSliceRuntime(ctx context.Context, inst *instanceS
 		return st.endpoints, true, nil
 	}
 	if st.anyRunning {
-		stopErrs := r.server.stopSliceProcess(ctx, podIPs, "executor")
+		stopErrs := r.server.stopSliceProcess(ctx, podIPs, executorProcessName)
 		r.removeExecutorForInstance(ctx, inst)
 		if len(stopErrs) > 0 {
 			return nil, false, stderrors.Join(stopErrs...)
@@ -2205,13 +2205,13 @@ func (r *ModelReconciler) checkRuntimeDied(ctx context.Context, agentClient pb.A
 	if agentClient == nil {
 		return nil
 	}
-	pResp, err := agentClient.GetProcess(ctx, &pb.GetProcessRequest{Id: "executor"})
+	pResp, err := agentClient.GetProcess(ctx, &pb.GetProcessRequest{Id: executorProcessName})
 	if err != nil {
 		return fmt.Errorf("querying agent process table: %w", err)
 	}
 	if st := pResp.GetStatus(); st != nil && st.State != "" && st.State != "running" {
 		runErr := formatExitError(st)
-		_, stopErr := agentClient.StopProcess(ctx, &pb.StopProcessRequest{Id: "executor"})
+		_, stopErr := agentClient.StopProcess(ctx, &pb.StopProcessRequest{Id: executorProcessName})
 		r.removeExecutorForInstance(ctx, inst)
 		if stopErr != nil {
 			return &runtimeDeadError{err: stderrors.Join(runErr, fmt.Errorf("stopping runtime on agent: %w", stopErr))}

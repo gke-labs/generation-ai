@@ -574,7 +574,7 @@ func TestWorkerMultiplex_CrashedWorkerRecoveryAndSlowProbeSpill(t *testing.T) {
 		respawned.sessionPrefix = "respawned"
 		respawnedAddr := startFakeWorkerServer(t, respawned)
 		inst.agent.setEndpoint(respawnedAddr)
-		inst.agent.setStatus(&pb.ProcessStatus{Id: "worker", Process: "worker", State: "exited", ExitCode: 137})
+		inst.agent.setStatus(&pb.ProcessStatus{Id: "executor", Process: "executor", State: "exited", ExitCode: 137})
 
 		s2, err := client.CreateSession(ctx, &pb.CreateSessionRequest{Device: "cuda"})
 		if err != nil {
@@ -613,7 +613,7 @@ func TestWorkerMultiplex_CrashedWorkerRecoveryAndSlowProbeSpill(t *testing.T) {
 		respawned := newFakeTensorWorker()
 		respawnedAddr := startFakeWorkerServer(t, respawned)
 		ag.setEndpoint(respawnedAddr)
-		ag.setStatus(&pb.ProcessStatus{Id: "worker", Process: "worker", State: "exited", ExitCode: 1})
+		ag.setStatus(&pb.ProcessStatus{Id: "executor", Process: "executor", State: "exited", ExitCode: 1})
 
 		s2, err := client.CreateSession(ctx, &pb.CreateSessionRequest{Device: "cuda"})
 		if err != nil {

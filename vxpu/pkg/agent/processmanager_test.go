@@ -1675,15 +1675,18 @@ func TestStartProcess_AcceptsPackageDir(t *testing.T) {
 	ctx := t.Context()
 	t.Setenv("VXPU_AOTI_CACHE_DIR", "")
 
-	if !DefaultProcesses()["executor"].AcceptsPackageDir {
-		t.Fatal("DefaultProcesses()[\"executor\"].AcceptsPackageDir = false, want true")
+	execCfg, ok := DefaultProcesses()["executor"]
+	if !ok || !execCfg.Serves || !execCfg.AcceptsPackageDir || !execCfg.AcceptsBlobDir || !execCfg.AcceptsModelstore {
+		t.Fatalf("DefaultProcesses()[\"executor\"] = %+v (ok=%v), want Serves=true AcceptsPackageDir=true AcceptsBlobDir=true AcceptsModelstore=true", execCfg, ok)
+	}
+	if strings.Join(execCfg.Args, " ") != "-m vxpu.server" {
+		t.Fatalf("DefaultProcesses()[\"executor\"].Args = %v, want [-m vxpu.server]", execCfg.Args)
+	}
+	if _, ok := DefaultProcesses()["worker"]; ok {
+		t.Fatal("DefaultProcesses()[\"worker\"] exists, want unified \"executor\" entry only")
 	}
 	if DefaultProcesses()["compiler"].AcceptsPackageDir {
 		t.Fatal("DefaultProcesses()[\"compiler\"].AcceptsPackageDir = true, want false")
-	}
-	workerCfg, ok := DefaultProcesses()["worker"]
-	if !ok || !workerCfg.Serves || !workerCfg.AcceptsPackageDir || !workerCfg.AcceptsBlobDir || !workerCfg.AcceptsModelstore {
-		t.Fatalf("DefaultProcesses()[\"worker\"] = %+v (ok=%v), want Serves=true AcceptsPackageDir=true AcceptsBlobDir=true AcceptsModelstore=true", workerCfg, ok)
 	}
 
 	workRoot := t.TempDir()

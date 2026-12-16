@@ -17,6 +17,8 @@ package router
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -415,6 +417,64 @@ func TestWorkerEndpoints_PruneStalePodIPs(t *testing.T) {
 	}
 	if _, ok := srv.workerSessions.Get("sess-dead"); ok {
 		t.Fatalf("dead session on recreated pod still tracked in workerSessions")
+	}
+}
+
+func TestWorkerEndpoints_PrunePreservesLiveModelServingExecutor(t *testing.T) {
+	ctx := t.Context()
+	const namespace = "test-ns"
+
+	execSrv := newFakeTensorWorker()
+	execAddr := startFakeWorkerServer(t, execSrv)
+	agentAddr := startWorkerTestAgent(t, &workerTestAgent{endpoint: execAddr})
+	agentHost, agentPortStr, err := net.SplitHostPort(agentAddr)
+	if err != nil {
+		t.Fatalf("SplitHostPort(%q): %v", agentAddr, err)
+	}
+	var agentPort int
+	if _, err := fmt.Sscanf(agentPortStr, "%d", &agentPort); err != nil {
+		t.Fatalf("parse agent port %q: %v", agentPortStr, err)
+	}
+
+	// Only a model-serving pod exists; vxpu-executor-worker is absent.
+	clientset := fake.NewSimpleClientset(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "vxpu-executor-model1", Namespace: namespace},
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning, PodIP: agentHost},
+	})
+	dynClient := newFakeWorkerSessionDynamicClient()
+	srv := NewServer(clientset, namespace, "test-image", "")
+	t.Cleanup(func() { _ = srv.Close() })
+	srv.agentPort = agentPort
+	srv.workerSessionReconcileInterval = time.Hour
+	srv.UseWorkerSessionClient(dynClient)
+
+	ep, err := srv.startRuntime(ctx, agentHost)
+	if err != nil {
+		t.Fatalf("startRuntime: %v", err)
+	}
+	if ep != execAddr {
+		t.Fatalf("startRuntime endpoint = %q, want %q", ep, execAddr)
+	}
+	connBefore, err := srv.executorConn(ep)
+	if err != nil {
+		t.Fatalf("executorConn: %v", err)
+	}
+
+	if err := srv.reconcileWorkerSessions(ctx); err != nil {
+		t.Fatalf("reconcileWorkerSessions: %v", err)
+	}
+
+	srv.mu.RLock()
+	connAfter := srv.conns[ep]
+	srv.mu.RUnlock()
+	if connAfter != connBefore {
+		t.Fatal("reconcileWorkerSessions dropped or closed live model-serving executor connection")
+	}
+	if _, err := pb.NewTensorWorkerClient(connAfter).GetWorkerStatus(ctx, &pb.GetWorkerStatusRequest{}); err != nil {
+		t.Fatalf("live serving connection failed after reconcileWorkerSessions: %v", err)
+	}
+	if workers := srv.RouterStatus().GetWorkers(); len(workers) != 0 {
+		t.Fatalf("RouterStatus.Workers = %+v, want empty (model pod must not be mislabeled as vxpu-executor-worker)", workers)
 	}
 }
 

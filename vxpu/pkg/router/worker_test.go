@@ -796,7 +796,7 @@ func TestTensorWorker_EndToEnd_FakeAgentAndWorker(t *testing.T) {
 	routerSrv.UseLocalAgent(agentLis.Addr().String())
 	client := startRouterGRPC(t, routerSrv)
 
-	// 1. CreateSession starts "worker" on the local agent and tracks the session.
+	// 1. CreateSession starts "executor" on the local agent and tracks the session.
 	sessResp, err := client.CreateSession(ctx, &pb.CreateSessionRequest{Device: "cuda:0"})
 	if err != nil {
 		t.Fatalf("CreateSession: %v", err)
@@ -805,7 +805,7 @@ func TestTensorWorker_EndToEnd_FakeAgentAndWorker(t *testing.T) {
 	if sid == "" || sessResp.GetDevice() != "cuda:0" {
 		t.Fatalf("unexpected CreateSession response: %+v", sessResp)
 	}
-	if len(agentSrv.startCalls) != 1 || agentSrv.startCalls[0].GetId() != "worker" || agentSrv.startCalls[0].GetProcess() != "worker" {
+	if len(agentSrv.startCalls) != 1 || agentSrv.startCalls[0].GetId() != "executor" || agentSrv.startCalls[0].GetProcess() != "executor" {
 		t.Fatalf("unexpected StartProcess calls: %+v", agentSrv.startCalls)
 	}
 
@@ -1025,8 +1025,17 @@ func TestTensorWorker_EndToEnd_FakeAgentAndWorker(t *testing.T) {
 	if pooledConnAfter != pooledConn {
 		t.Fatal("expected second session on same worker endpoint to reuse pooled connection")
 	}
-	if _, err := client.CloseSession(ctx, &pb.CloseSessionRequest{SessionId: sess2.GetSessionId()}); err != nil {
-		t.Fatalf("CloseSession(sess2): %v", err)
+
+	// 5. RemoveExecutor clears matching workerEndpoints and prunes active sessions.
+	routerSrv.RemoveExecutor(ctx, workerAddr)
+	if _, ok := routerSrv.workerSessions.Get(sess2.GetSessionId()); ok {
+		t.Fatalf("session %q still tracked after RemoveExecutor", sess2.GetSessionId())
+	}
+	routerSrv.mu.RLock()
+	_, epTracked := routerSrv.workerEndpoints[agentLis.Addr().String()]
+	routerSrv.mu.RUnlock()
+	if epTracked {
+		t.Fatalf("workerEndpoints still tracks %q after RemoveExecutor", agentLis.Addr().String())
 	}
 }
 
@@ -1299,8 +1308,8 @@ func TestTensorWorker_CreateSessionCrashDiagnostics(t *testing.T) {
 	agentSrv := &workerTestAgent{
 		endpoint: deadAddr,
 		procStatus: &pb.ProcessStatus{
-			Id:       "worker",
-			Process:  "worker",
+			Id:       "executor",
+			Process:  "executor",
 			State:    "exited with code 1",
 			ExitCode: 1,
 			Output:   "RuntimeError: CUDA initialization failed",
@@ -1337,7 +1346,7 @@ func TestTensorWorker_CreateSessionCrashDiagnostics(t *testing.T) {
 	liveAddr := startFakeWorkerServer(t, liveWorker)
 	liveWorker.setNextError("CreateSession", status.Error(codes.InvalidArgument, "unsupported device"))
 	agentSrv.setEndpoint(liveAddr)
-	agentSrv.setStatus(&pb.ProcessStatus{Id: "worker", Process: "worker", State: "running", Endpoint: liveAddr})
+	agentSrv.setStatus(&pb.ProcessStatus{Id: "executor", Process: "executor", State: "running", Endpoint: liveAddr})
 
 	_, err = client.CreateSession(ctx, &pb.CreateSessionRequest{Device: "tpu"})
 	if status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), "unsupported device") {
@@ -1467,12 +1476,12 @@ func TestTensorWorker_LocalAgentRealPythonWorker(t *testing.T) {
 	root := findRouterTestGitRoot()
 	pyBin := findRouterTestPythonBin(root)
 
-	checkCmd := exec.Command(pyBin, "-c", "import vxpu.worker_server")
+	checkCmd := exec.Command(pyBin, "-c", "import vxpu.server")
 	if root != "" {
 		checkCmd.Env = append(os.Environ(), "PYTHONPATH="+filepath.Join(root, "vxpu/python"))
 	}
 	if out, err := checkCmd.CombinedOutput(); err != nil {
-		t.Skipf("python vxpu.worker_server unavailable: %v (%s)", err, strings.TrimSpace(string(out)))
+		t.Skipf("python vxpu.server unavailable: %v (%s)", err, strings.TrimSpace(string(out)))
 	}
 
 	// Compile a small AOTInductor .pt2 package once for the test target device
@@ -1538,7 +1547,7 @@ aoti.compile_package(ep, sys.argv[1])
 		}
 
 		procs := agent.DefaultProcesses()
-		cfg := procs["worker"]
+		cfg := procs["executor"]
 		cfg.Binary = pyBin
 		if root != "" {
 			cfg.Env = append(cfg.Env, "PYTHONPATH="+filepath.Join(root, "vxpu/python"))
@@ -1547,7 +1556,7 @@ aoti.compile_package(ep, sys.argv[1])
 				cfg.Env = append(cfg.Env, "PATH="+venvBin+":"+os.Getenv("PATH"))
 			}
 		}
-		procs["worker"] = cfg
+		procs["executor"] = cfg
 
 		weightBytes, weightSha := buildTestSafetensors(t, map[string]struct {
 			shape []int64
@@ -1617,7 +1626,7 @@ aoti.compile_package(ep, sys.argv[1])
 		t.Cleanup(func() {
 			stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer cancel()
-			_, _ = agentSrv.StopProcess(stopCtx, &pb.StopProcessRequest{Id: "worker"})
+			_, _ = agentSrv.StopProcess(stopCtx, &pb.StopProcessRequest{Id: "executor"})
 			agentGRPC.Stop()
 			_ = agentLis.Close()
 		})
@@ -1634,6 +1643,39 @@ aoti.compile_package(ep, sys.argv[1])
 		sid := sess.GetSessionId()
 		if reqDevice == "cuda" && !strings.HasPrefix(sess.GetDevice(), "cuda:") {
 			t.Fatalf("CreateSession device = %q, want cuda:*", sess.GetDevice())
+		}
+
+		// Calling startRuntime on the same agent reuses the single running "executor"
+		// process and pooled connection without spawning a second Python process.
+		beforeList, err := agentSrv.ListProcesses(ctx, &pb.ListProcessesRequest{})
+		if err != nil || len(beforeList.GetProcesses()) != 1 {
+			t.Fatalf("ListProcesses after CreateSession = (%+v, %v), want 1 process", beforeList, err)
+		}
+		execEp, err := routerSrv.startRuntime(ctx, agentLis.Addr().String())
+		if err != nil {
+			t.Fatalf("startRuntime on active TensorWorker agent: %v", err)
+		}
+		if execEp != beforeList.GetProcesses()[0].GetEndpoint() {
+			t.Fatalf("startRuntime endpoint = %q, want %q", execEp, beforeList.GetProcesses()[0].GetEndpoint())
+		}
+		afterList, err := agentSrv.ListProcesses(ctx, &pb.ListProcessesRequest{})
+		if err != nil || len(afterList.GetProcesses()) != 1 || afterList.GetProcesses()[0].GetPid() != beforeList.GetProcesses()[0].GetPid() {
+			t.Fatalf("ListProcesses after startRuntime = (%+v, %v), want single pid %d", afterList, err, beforeList.GetProcesses()[0].GetPid())
+		}
+		execConn, err := routerSrv.executorConn(execEp)
+		if err != nil {
+			t.Fatalf("executorConn(%s): %v", execEp, err)
+		}
+		workerConn, err := routerSrv.workerConn(execEp)
+		if err != nil {
+			t.Fatalf("workerConn(%s): %v", execEp, err)
+		}
+		if execConn != workerConn {
+			t.Fatal("executorConn and workerConn returned different connections for the unified endpoint")
+		}
+		loadRespBefore, err := pb.NewExecutorClient(execConn).GetLoad(ctx, &pb.GetLoadRequest{})
+		if err != nil || loadRespBefore.GetState() != pb.LoadState_LOAD_STATE_NONE {
+			t.Fatalf("Executor.GetLoad on unified server = (%+v, %v), want LOAD_STATE_NONE", loadRespBefore, err)
 		}
 
 		putA, err := client.PutTensor(ctx, &pb.PutTensorRequest{
@@ -2048,13 +2090,13 @@ func startRouterWithRealWorker(t *testing.T, checkImport string) (string, string
 	ctx := t.Context()
 
 	procs := agent.DefaultProcesses()
-	cfg := procs["worker"]
+	cfg := procs["executor"]
 	cfg.Binary = pyBin
 	cfg.Env = append(cfg.Env, "PYTHONPATH="+pyPath)
 	if venvBin := filepath.Join(root, ".venv/bin"); func() bool { _, err := os.Stat(venvBin); return err == nil }() {
 		cfg.Env = append(cfg.Env, "PATH="+venvBin+":"+os.Getenv("PATH"))
 	}
-	procs["worker"] = cfg
+	procs["executor"] = cfg
 
 	agentSrv, err := agent.NewServer("", t.TempDir(), nil)
 	if err != nil {
@@ -2073,7 +2115,7 @@ func startRouterWithRealWorker(t *testing.T, checkImport string) (string, string
 	t.Cleanup(func() {
 		stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		_, _ = agentSrv.StopProcess(stopCtx, &pb.StopProcessRequest{Id: "worker"})
+		_, _ = agentSrv.StopProcess(stopCtx, &pb.StopProcessRequest{Id: "executor"})
 		agentGRPC.Stop()
 		_ = agentLis.Close()
 	})

@@ -987,16 +987,22 @@ when the process exits. The agent tracks each process: when a process exits or
 is killed, the agent reports its exit status and recent output without the
 caller polling a file.
 
-The `worker` task (`python3 -m vxpu.worker_server`, `service TensorWorker` in
-`proto/worker.proto`) provides session-scoped remote tensor storage and
-on-demand `torch.ops.aten.*` and `torch.ops.vxpu.*` execution under
-`torch.no_grad()` for passthrough workloads (#1037). Each session owns a tensor
-table and a function table on its target device (CUDA, XLA/TPU, or CPU) and
-reclaims device memory and functions when handles are freed, when the session
-closes, or when an idle session expires. Because `TensorWorker` mediates every
-tensor handle, operator call, and function call, it also provides the
-virtual-memory boundary for multi-session accelerator sharing, tiered swapping,
-and rematerialization (see
+The `executor` process (`python3 -m vxpu.server`) hosts `Executor`,
+`TensorWorker`, and gRPC `Health` in one Python process per accelerator pod.
+Running one process per pod gives serving and `TensorWorker` workloads a single
+accelerator context, weight pool, swap budget, and rematerialization table
+instead of splitting device memory across two competing processes. Default-device
+resolution stays lazy so TPU SPMD initialization waits for `LoadModel` or the
+first `TensorWorker` session, and a pod can serve `TensorWorker` sessions before
+any `LoadModel` call. `TensorWorker` (`proto/worker.proto`) provides
+session-scoped remote tensor storage and on-demand `torch.ops.aten.*` and
+`torch.ops.vxpu.*` execution under `torch.no_grad()` for passthrough workloads
+(#1037). Each session owns a tensor table and a function table on its target
+device (CUDA, XLA/TPU, or CPU) and reclaims device memory and functions when
+handles are freed, when the session closes, or when an idle session expires.
+Because `TensorWorker` mediates every tensor handle, operator call, and function
+call, it also provides the virtual-memory boundary for multi-session accelerator
+sharing, tiered swapping, and rematerialization (see
 [concepts/hypervisor-for-gpus.md](concepts/hypervisor-for-gpus.md), #1055).
 
 To eliminate per-op gRPC round-trip overhead in multi-layer workflows such as
@@ -1013,7 +1019,7 @@ execution fail without mutating the session's tensor or function tables.
 
 `TensorWorker` also loads compiled `.pt2` graph packages into the same session
 function table through `LoadCompiledFunction`. `vxpu-agent` passes its staged
-package directory to the `worker` process. When a client calls
+package and blob directories to the `executor` process. When a client calls
 `LoadCompiledFunction` through `vxpu-router`, the router stages the package on
 the worker host through `vxpu-agent` `StagePackages` and forwards the load
 request to the session's worker. CPU and CUDA sessions load AOTInductor native
@@ -1204,8 +1210,8 @@ and incremental steps.
 `vxpu-router` serves `TensorWorker` on its client gRPC listener alongside
 `Engine`. On `CreateSession`, the router selects either the configured local
 agent from `--agent` or a Kubernetes worker pod starting with
-`vxpu-executor-worker`. The router asks `vxpu-agent` to start the `worker`
-process, opens the session on the published worker endpoint, and tracks which
+`vxpu-executor-worker`. The router asks `vxpu-agent` to start the `executor`
+process, opens the session on the published runtime endpoint, and tracks which
 worker owns each active session. In Kubernetes mode, the router persists each
 active session in a namespaced `WorkerSession` custom resource (`vxpu.gke-labs.dev/v1alpha1`) so
 router restarts reload live sessions before serving RPCs and continue routing
@@ -1418,7 +1424,7 @@ once placed, the agent treats the file as the complete blob.
 The agent only reports facts; decisions belong to the coordinator.
 
 **Trust model and mutual TLS (#662).** Only the coordinator may call
-`vxpu-agent` and its serving children (`executor`, `compiler`, and `worker`). The
+`vxpu-agent` and its serving children (`executor` and `compiler`). The
 coordinator is `vxpu-router` or an operator CLI command holding the coordinator
 certificate. Both sides negotiate TLS 1.3 and verify a single SPIFFE URI Subject
 Alternative Name chained to the deployment certificate authority (`vxpu-ca`).
@@ -1456,7 +1462,7 @@ cryptographic identity rather than network addresses.
   `--tls-dir=/var/run/vxpu/tls`. The pod agent presents
   `spiffe://<trust-domain>/ns/<ns>/sa/vxpu-agent` with `ServerAuth` extended key
   usage. `vxpu-agent` forwards `--tls-dir` to its serving child processes
-  (`executor`, `compiler`, and `worker`), which present the same certificate and
+  (`executor` and `compiler`), which present the same certificate and
   enforce the same coordinator SPIFFE check.
 - **VM agent.** A VM agent presents a per-VM leaf
   `spiffe://<trust-domain>/ns/<ns>/vm/<vm-name>` with `ServerAuth` extended key
