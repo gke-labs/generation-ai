@@ -121,6 +121,13 @@ message CreateSessionRequest {
   // "xla", "xla:0", "tpu", "tpu:0", or "cpu"). When empty, the worker uses its
   // configured default device.
   string device = 1;
+
+  // Model is an optional advisory affinity hint naming a model or instance key
+  // whose weights this session expects to use. When a ready single-host serving
+  // pod already serves that model, matches the requested device, and has
+  // headroom, vxpu-router places the session on that pod. Otherwise vxpu-router
+  // falls back to standard worker-pool placement.
+  string model = 2;
 }
 
 // CreateSessionResponse returns the created session identity and device.
@@ -618,8 +625,8 @@ message GetWorkerStatusResponse {
   // Device names the worker's resolved default PyTorch device, such as
   // "cuda:0", "xla:0", or "cpu".
   string device = 1;
-  // ActiveSessions reports the number of live tensor sessions currently open
-  // on this worker.
+  // ActiveSessions reports the number of live unmanaged TensorWorker sessions
+  // currently open on this worker, excluding engine-managed serving sessions.
   int32 active_sessions = 2;
   // SharedDeviceWeights reports the number of unique content-addressed
   // read-only weights currently resident in device memory and shareable across

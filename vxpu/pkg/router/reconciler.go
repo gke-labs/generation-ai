@@ -205,6 +205,10 @@ type instanceState struct {
 	endpoint string
 	// endpoints holds all resolved worker executor endpoints (0..N-1) for this instance.
 	endpoints []string
+	// agentHost holds the primary vxpu-agent host (pod IP or local-agent address) for this instance.
+	agentHost string
+	// placement holds the resolved pod placement for this instance's live runtime.
+	placement Placement
 	// plan holds the active execution plan loaded or emitted for this instance.
 	plan *planpb.PlanFile
 	// optimalPlan holds the optimal compiled plan before any eager fallback rewrite.
@@ -711,10 +715,50 @@ type InstanceSnapshot struct {
 	Status InstanceStatus
 	// Endpoint is the last resolved executor runtime endpoint for this instance.
 	Endpoint string
+	// Endpoints lists all resolved worker endpoints when the instance spans a multi-host slice.
+	Endpoints []string
+	// AgentHost is the primary vxpu-agent host (pod IP or local-agent address) for this instance.
+	AgentHost string
+	// Placement is the resolved pod placement for this instance's live runtime.
+	Placement Placement
 	// HasPlan reports whether the reconciler holds an execution plan for this instance.
 	HasPlan bool
 	// HasEstimates reports whether the reconciler holds manifest and binding metadata for hardware estimates.
 	HasEstimates bool
+}
+
+func instanceSnapshotLocked(key string, inst *instanceState) InstanceSnapshot {
+	st := inst.status
+	if st.Phase == "" {
+		st.Phase = InstancePhaseNotLoaded
+	}
+	return InstanceSnapshot{
+		Key:          key,
+		Model:        inst.desired.Model,
+		Generation:   inst.desired.Generation,
+		Status:       st,
+		Endpoint:     inst.endpoint,
+		Endpoints:    slices.Clone(inst.endpoints),
+		AgentHost:    inst.agentHost,
+		Placement:    inst.placement,
+		HasPlan:      inst.plan != nil || inst.desired.Request.GetPlanFile() != nil,
+		HasEstimates: inst.desired.Request.GetManifestJson() != "" && inst.desired.Request.GetBindingJson() != "",
+	}
+}
+
+// Instance returns a read-only snapshot of one active desired instance tracked
+// by the reconciler, or false when key has no active desired state.
+func (r *ModelReconciler) Instance(key string) (InstanceSnapshot, bool) {
+	inst := r.get(key)
+	if inst == nil {
+		return InstanceSnapshot{}, false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if inst.desired == nil {
+		return InstanceSnapshot{}, false
+	}
+	return instanceSnapshotLocked(key, inst), true
 }
 
 // InstancePlanData holds the execution plan and artifact inputs needed to render
@@ -749,21 +793,7 @@ func (r *ModelReconciler) Snapshot() []InstanceSnapshot {
 		if inst.desired == nil {
 			return true
 		}
-		st := inst.status
-		if st.Phase == "" {
-			st.Phase = InstancePhaseNotLoaded
-		}
-		hasPlan := inst.plan != nil || inst.desired.Request.GetPlanFile() != nil
-		hasEstimates := inst.desired.Request.GetManifestJson() != "" && inst.desired.Request.GetBindingJson() != ""
-		out = append(out, InstanceSnapshot{
-			Key:          key,
-			Model:        inst.desired.Model,
-			Generation:   inst.desired.Generation,
-			Status:       st,
-			Endpoint:     inst.endpoint,
-			HasPlan:      hasPlan,
-			HasEstimates: hasEstimates,
-		})
+		out = append(out, instanceSnapshotLocked(key, inst))
 		return true
 	})
 	return out
@@ -2043,7 +2073,7 @@ func (r *ModelReconciler) manifestNeedsAsyncRewrite(manifestJSON string) bool {
 func (r *ModelReconciler) teardownInstance(ctx context.Context, key string, inst *instanceState) error {
 	if r.server.hasLocalAgent() {
 		r.mu.Lock()
-		inst.endpoint, inst.endpoints, inst.loadedGen, inst.verifiedGen = "", nil, 0, 0
+		inst.endpoint, inst.endpoints, inst.agentHost, inst.placement, inst.loadedGen, inst.verifiedGen = "", nil, "", Placement{}, 0, 0
 		r.mu.Unlock()
 		return nil
 	}
@@ -2098,7 +2128,7 @@ func (r *ModelReconciler) resolveEndpoint(ctx context.Context, inst *instanceSta
 		return "", nil, Placement{}, err
 	}
 	if allRunning {
-		r.setInstanceEndpoints(ctx, inst, runningEndpoints)
+		r.setInstanceEndpoints(ctx, inst, podIPs[0], runningEndpoints, placement)
 		aConn, err := r.server.agentConn(podIPs[0])
 		if err != nil {
 			return "", nil, Placement{}, err
@@ -2119,7 +2149,7 @@ func (r *ModelReconciler) resolveEndpoint(ctx context.Context, inst *instanceSta
 	if err != nil {
 		return "", nil, Placement{}, err
 	}
-	r.setInstanceEndpoints(ctx, inst, endpoints)
+	r.setInstanceEndpoints(ctx, inst, podIPs[0], endpoints, placement)
 	r.server.mu.Lock()
 	delete(r.server.executors, endpoints[0])
 	r.server.mu.Unlock()
@@ -2157,7 +2187,7 @@ func (r *ModelReconciler) checkSliceRuntime(ctx context.Context, inst *instanceS
 	return nil, false, nil
 }
 
-func (r *ModelReconciler) setInstanceEndpoints(ctx context.Context, inst *instanceState, endpoints []string) {
+func (r *ModelReconciler) setInstanceEndpoints(ctx context.Context, inst *instanceState, agentHost string, endpoints []string, placement Placement) {
 	primary := endpoints[0]
 	nextSet := make(map[string]bool, len(endpoints))
 	for _, ep := range endpoints {
@@ -2174,6 +2204,8 @@ func (r *ModelReconciler) setInstanceEndpoints(ctx context.Context, inst *instan
 		(len(prevEndpoints) > 0 && !slices.Equal(prevEndpoints, endpoints))
 	inst.endpoint = primary
 	inst.endpoints = append([]string(nil), endpoints...)
+	inst.agentHost = agentHost
+	inst.placement = placement
 	if changed {
 		inst.loadedGen = 0
 	}
@@ -2192,7 +2224,7 @@ func (r *ModelReconciler) removeExecutorForInstance(ctx context.Context, inst *i
 	if inst.endpoint != "" && !slices.Contains(eps, inst.endpoint) {
 		eps = append(eps, inst.endpoint)
 	}
-	inst.endpoint, inst.endpoints, inst.loadedGen, inst.verifiedGen = "", nil, 0, 0
+	inst.endpoint, inst.endpoints, inst.agentHost, inst.placement, inst.loadedGen, inst.verifiedGen = "", nil, "", Placement{}, 0, 0
 	r.mu.Unlock()
 	for _, ep := range eps {
 		if ep != "" {

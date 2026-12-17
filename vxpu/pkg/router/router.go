@@ -1672,27 +1672,6 @@ func (s *Server) instanceSessionIDs(key string) []string {
 	return out
 }
 
-// servingEndpointForKey returns the current executor endpoint serving modelKey
-// without blocking on reconciler upgrades, or "" when modelKey is not serving.
-func (s *Server) servingEndpointForKey(modelKey string) string {
-	if modelKey == "" {
-		return ""
-	}
-	s.mu.RLock()
-	addr, isExt := s.modelEndpoint[modelKey]
-	s.mu.RUnlock()
-	if isExt {
-		if s.modelStanding(modelKey).standing != standingPassed {
-			return ""
-		}
-		return addr
-	}
-	if s.reconciler == nil || s.reconciler.Status(modelKey).Phase != InstancePhasePassed {
-		return ""
-	}
-	return s.reconciler.Endpoint(modelKey)
-}
-
 func (s *Server) recordInstanceMetrics(key string, generated int32, msPerToken float64) {
 	if key == "" {
 		return

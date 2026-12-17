@@ -2814,6 +2814,14 @@ class TestUnifiedServer(unittest.TestCase):
                     self.assertIn(put_resp.tensor.handle, servicer.worker.memory.session_handles(sid))
                     self.assertGreater(servicer.worker.memory.stats().device_bytes, worker_bytes_before)
 
+                    new_sess_fn = getattr(exec_stub, "NewSession")
+                    serving_sess: vxpu_pb2.NewSessionResponse = new_sess_fn(vxpu_pb2.NewSessionRequest())
+                    self.assertNotEqual(serving_sess.session_id, "")
+                    self.assertEqual(
+                        worker_stub.GetWorkerStatus(worker_pb2.GetWorkerStatusRequest()).active_sessions,
+                        1,
+                    )
+
                     # Verify ServeNodes and SeparateModelDrafter receive CLI blob_dir and package_dir.
                     fake_node_srv = mock.MagicMock()
                     fake_node_srv.port.return_value = 50099
@@ -2843,6 +2851,10 @@ class TestUnifiedServer(unittest.TestCase):
 
                     worker_stub.CloseSession(worker_pb2.CloseSessionRequest(session_id=sid))
                     self.assertEqual(servicer.worker.memory.session_handles(sid), [])
+                    self.assertEqual(
+                        worker_stub.GetWorkerStatus(worker_pb2.GetWorkerStatusRequest()).active_sessions,
+                        0,
+                    )
                 finally:
                     channel.close()
                     grpc_server.stop(grace=1)
