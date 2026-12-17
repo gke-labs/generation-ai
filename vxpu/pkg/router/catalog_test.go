@@ -1443,41 +1443,65 @@ func TestStripPlanReplacedSwitches(t *testing.T) {
 	}
 }
 
-func TestLoadByName_PodEmitsPlanAndStagesPackages(t *testing.T) {
+func TestLoadByName_EmitsPlan(t *testing.T) {
 	ctx := t.Context()
-	passThroughNodes := `[
-		{"name": "linear_q", "target": "torch.ops.aten.linear.default", "outputs": [{"as_tensor": {"name": "linear_q"}}]},
-		{"name": "linear_gate", "target": "torch.ops.aten.linear.default", "outputs": [{"as_tensor": {"name": "linear_gate"}}]}
-	]`
-	customOpsNodes := `[
-		{
-			"name": "fp8_linear_0",
-			"target": "torch.ops.vxpu.fp8_linear.default",
-			"outputs": [{"as_tensor": {"name": "fp8_linear_0"}}],
-			"metadata": {"nn_module_stack": "L__self__,,Decode;L__self__model.layers.0.attn.wq_a,model.layers.0.attn.wq_a,Linear"}
-		},
-		{
-			"name": "moe_experts_0",
-			"target": "torch.ops.vxpu.moe_experts.default",
-			"outputs": [{"as_tensor": {"name": "moe_experts_0"}}],
-			"metadata": {"nn_module_stack": "L__self__,,Decode;L__self__model.layers.0.ffn,model.layers.0.ffn,MoE"}
-		},
-		{
-			"name": "fp8_linear_1",
-			"target": "torch.ops.vxpu.fp8_linear.default",
-			"outputs": [{"as_tensor": {"name": "fp8_linear_1"}}],
-			"metadata": {"nn_module_stack": "L__self__,,Decode;L__self__model.layers.0.ffn.shared_experts.w1,model.layers.0.ffn.shared_experts.w1,Linear"}
-		}
-	]`
-	customManifest := `{"format":"vxpu-manifest/v1alpha1","source":{"repo":"org/M","revision":"main","commit_sha":"` + testCommit + `"},"config":{"model_type":"deepseek_v3"},"files":{"abc":{"size":42,"name":"model.safetensors","source":"https://huggingface.co/org/M/resolve/c/model.safetensors"}},"tensors":{}}`
-	customBinding := `{"bound":{"model.layers.0.attn.wq_a.weight":{"shape":[16,16],"dtype":"float8_e4m3fn"}}}`
 	const reportedVersion = "0123456789abcdef0123456789abcdef01234567"
 
-	cases := []struct {
+	type planFixture struct {
+		manifest    string
+		binding     string
+		decodeGraph []byte
+	}
+	passThrough := planFixture{
+		manifest: testManifest,
+		binding:  "{}",
+		decodeGraph: makePT2DecodeGraph(t, `[
+			{"name": "linear_q", "target": "torch.ops.aten.linear.default", "outputs": [{"as_tensor": {"name": "linear_q"}}]},
+			{"name": "linear_gate", "target": "torch.ops.aten.linear.default", "outputs": [{"as_tensor": {"name": "linear_gate"}}]}
+		]`, "linear_gate"),
+	}
+	customOps := planFixture{
+		manifest: `{"format":"vxpu-manifest/v1alpha1","source":{"repo":"org/M","revision":"main","commit_sha":"` + testCommit + `"},"config":{"model_type":"deepseek_v3"},"files":{"abc":{"size":42,"name":"model.safetensors","source":"https://huggingface.co/org/M/resolve/c/model.safetensors"}},"tensors":{}}`,
+		binding:  `{"bound":{"model.layers.0.attn.wq_a.weight":{"shape":[16,16],"dtype":"float8_e4m3fn"}}}`,
+		decodeGraph: makePT2DecodeGraph(t, `[
+			{
+				"name": "fp8_linear_0",
+				"target": "torch.ops.vxpu.fp8_linear.default",
+				"outputs": [{"as_tensor": {"name": "fp8_linear_0"}}],
+				"metadata": {"nn_module_stack": "L__self__,,Decode;L__self__model.layers.0.attn.wq_a,model.layers.0.attn.wq_a,Linear"}
+			},
+			{
+				"name": "moe_experts_0",
+				"target": "torch.ops.vxpu.moe_experts.default",
+				"outputs": [{"as_tensor": {"name": "moe_experts_0"}}],
+				"metadata": {"nn_module_stack": "L__self__,,Decode;L__self__model.layers.0.ffn,model.layers.0.ffn,MoE"}
+			},
+			{
+				"name": "fp8_linear_1",
+				"target": "torch.ops.vxpu.fp8_linear.default",
+				"outputs": [{"as_tensor": {"name": "fp8_linear_1"}}],
+				"metadata": {"nn_module_stack": "L__self__,,Decode;L__self__model.layers.0.ffn.shared_experts.w1,model.layers.0.ffn.shared_experts.w1,Linear"}
+			}
+		]`, "fp8_linear_1"),
+	}
+
+	g2ProbeWithVersion := func() string {
+		m, err := machines.Lookup("g2-standard-48")
+		if err != nil {
+			t.Fatalf("machines.Lookup: %v", err)
+		}
+		p := machines.ProbeOf(m)
+		p.SoftwareVersion = reportedVersion
+		data, err := json.Marshal(p)
+		if err != nil {
+			t.Fatalf("marshal probe: %v", err)
+		}
+		return string(data)
+	}()
+
+	type planEmitCase struct {
 		name            string
-		manifest        string
-		binding         string
-		decodeGraph     []byte
+		fixture         planFixture
 		machine         string
 		probeOverride   string
 		softwareVersion string
@@ -1488,38 +1512,18 @@ func TestLoadByName_PodEmitsPlanAndStagesPackages(t *testing.T) {
 		wantErrSubstr   string
 		wantPlan        map[string]string
 		wantStagePkgs   bool
-	}{
+	}
+
+	commonCases := []planEmitCase{
 		{
 			name:            "pass_through_cpu_emits_plan_without_packages",
-			manifest:        testManifest,
-			binding:         "{}",
-			decodeGraph:     makePT2DecodeGraph(t, passThroughNodes, "linear_gate"),
+			fixture:         passThrough,
 			machine:         "c3d-standard-60",
 			softwareVersion: reportedVersion,
-		},
-		{
-			name:            "custom_ops_gpu_emits_plan_and_stages_packages",
-			manifest:        customManifest,
-			binding:         customBinding,
-			decodeGraph:     makePT2DecodeGraph(t, customOpsNodes, "fp8_linear_1"),
-			machine:         "g2-standard-48",
-			softwareVersion: reportedVersion,
-			wantStagePkgs:   true,
-		},
-		{
-			name:            "custom_ops_cpu_emits_plan_and_stages_packages",
-			manifest:        customManifest,
-			binding:         customBinding,
-			decodeGraph:     makePT2DecodeGraph(t, customOpsNodes, "fp8_linear_1"),
-			machine:         "c3d-standard-60",
-			softwareVersion: reportedVersion,
-			wantStagePkgs:   true,
 		},
 		{
 			name:            "strips_plan_replaced_switches_preserves_other_hints",
-			manifest:        testManifest,
-			binding:         "{}",
-			decodeGraph:     makePT2DecodeGraph(t, passThroughNodes, "linear_gate"),
+			fixture:         passThrough,
 			machine:         "c3d-standard-60",
 			softwareVersion: reportedVersion,
 			registeredPlan: map[string]string{
@@ -1533,9 +1537,7 @@ func TestLoadByName_PodEmitsPlanAndStagesPackages(t *testing.T) {
 		},
 		{
 			name:            "strips_all_plan_replaced_switches_omits_switch_map",
-			manifest:        testManifest,
-			binding:         "{}",
-			decodeGraph:     makePT2DecodeGraph(t, passThroughNodes, "linear_gate"),
+			fixture:         passThrough,
 			machine:         "c3d-standard-60",
 			softwareVersion: reportedVersion,
 			registeredPlan: map[string]string{
@@ -1544,20 +1546,15 @@ func TestLoadByName_PodEmitsPlanAndStagesPackages(t *testing.T) {
 			},
 		},
 		{
-			name:            "refuses_missing_software_version_for_packaged_plan",
-			manifest:        customManifest,
-			binding:         customBinding,
-			decodeGraph:     makePT2DecodeGraph(t, customOpsNodes, "fp8_linear_1"),
-			machine:         "g2-standard-48",
-			softwareVersion: "",
-			wantErrCode:     codes.FailedPrecondition,
-			wantErrSubstr:   "does not yet know the executor's software version",
+			name:          "refuses_missing_software_version_for_packaged_plan",
+			fixture:       customOps,
+			machine:       "g2-standard-48",
+			wantErrCode:   codes.FailedPrecondition,
+			wantErrSubstr: "does not yet know the executor's software version",
 		},
 		{
 			name:            "refuses_unknown_machine_probe",
-			manifest:        testManifest,
-			binding:         "{}",
-			decodeGraph:     makePT2DecodeGraph(t, passThroughNodes, "linear_gate"),
+			fixture:         passThrough,
 			probeOverride:   `{"cpu_threads":4}`,
 			softwareVersion: reportedVersion,
 			wantErrCode:     codes.FailedPrecondition,
@@ -1565,19 +1562,32 @@ func TestLoadByName_PodEmitsPlanAndStagesPackages(t *testing.T) {
 		},
 		{
 			name:            "refuses_corrupt_decode_graph",
-			manifest:        testManifest,
-			binding:         "{}",
-			decodeGraph:     []byte("not-a-valid-pt2-zip"),
+			fixture:         planFixture{manifest: testManifest, binding: "{}", decodeGraph: []byte("not-a-valid-pt2-zip")},
 			machine:         "c3d-standard-60",
 			softwareVersion: reportedVersion,
 			wantErrCode:     codes.InvalidArgument,
 			wantErrSubstr:   "plan emit",
 		},
+	}
+
+	podCases := []planEmitCase{
+		{
+			name:            "custom_ops_gpu_emits_plan_and_stages_packages",
+			fixture:         customOps,
+			machine:         "g2-standard-48",
+			softwareVersion: reportedVersion,
+			wantStagePkgs:   true,
+		},
+		{
+			name:            "custom_ops_cpu_emits_plan_and_stages_packages",
+			fixture:         customOps,
+			machine:         "c3d-standard-60",
+			softwareVersion: reportedVersion,
+			wantStagePkgs:   true,
+		},
 		{
 			name:            "refuses_stage_packages_failure_when_packages_present",
-			manifest:        customManifest,
-			binding:         customBinding,
-			decodeGraph:     makePT2DecodeGraph(t, customOpsNodes, "fp8_linear_1"),
+			fixture:         customOps,
 			machine:         "g2-standard-48",
 			softwareVersion: reportedVersion,
 			packagesPresent: true,
@@ -1587,385 +1597,247 @@ func TestLoadByName_PodEmitsPlanAndStagesPackages(t *testing.T) {
 		},
 	}
 
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			probe := tc.probeOverride
-			if probe == "" {
-				probe = probeJSONForMachine(t, tc.machine)
-			}
-			executor := &loadingExecutor{acceptAnyGraph: true, probe: probe}
-			ms := &fakeModelstore{
-				compiled:        true,
-				packagesPresent: tc.packagesPresent,
-				manifest:        tc.manifest,
-				binding:         tc.binding,
-				decodeGraph:     tc.decodeGraph,
-			}
-			s := startCatalogPodExecutorWithStore(t, tc.manifest, executor, ms)
-			agent := &fakeAgent{
+	externalCases := []planEmitCase{
+		{
+			name:          "refuses_packaged_plan_without_agent_when_version_present",
+			fixture:       customOps,
+			probeOverride: g2ProbeWithVersion,
+			wantErrCode:   codes.FailedPrecondition,
+			wantErrSubstr: "has no agent to stage them",
+		},
+	}
+
+	runCase := func(t *testing.T, external bool, tc planEmitCase) {
+		probe := tc.probeOverride
+		if probe == "" {
+			probe = probeJSONForMachine(t, tc.machine)
+		}
+		executor := &loadingExecutor{acceptAnyGraph: true, probe: probe}
+		ms := &fakeModelstore{
+			compiled:        true,
+			packagesPresent: tc.packagesPresent,
+			manifest:        tc.fixture.manifest,
+			binding:         tc.fixture.binding,
+			decodeGraph:     tc.fixture.decodeGraph,
+		}
+
+		var s *Server
+		var agent *fakeAgent
+		treeCommit := ""
+		if external {
+			s, _ = newCatalogServer(t, ms)
+			s.UseExternalExecutors(ctx, []string{startExecutor(t, executor)})
+		} else {
+			s = startCatalogPodExecutorWithStore(t, tc.fixture.manifest, executor, ms)
+			agent = &fakeAgent{
 				endpoint:        fmt.Sprintf("127.0.0.1:%d", s.executorPort),
 				softwareVersion: tc.softwareVersion,
 				stagePkgErr:     tc.stagePkgErr,
 			}
 			s.agentDialer = fakeAgentDialer(t, agent)
+			treeCommit = tc.softwareVersion
+		}
 
-			if len(tc.registeredPlan) > 0 {
-				if _, err := s.RegisterModel(ctx, &pb.RegisterModelRequest{
-					Model: "org/M",
-					Plan:  tc.registeredPlan,
-				}); err != nil {
-					t.Fatalf("RegisterModel: %v", err)
-				}
+		if len(tc.registeredPlan) > 0 {
+			if _, err := s.RegisterModel(ctx, &pb.RegisterModelRequest{
+				Model: "org/M",
+				Plan:  tc.registeredPlan,
+			}); err != nil {
+				t.Fatalf("RegisterModel: %v", err)
 			}
+		}
 
-			sessResp, err := s.NewSession(ctx, &pb.NewSessionRequest{Model: "org/M"})
-			key := artifactKey(tc.manifest)
-			if tc.wantErrCode != codes.OK {
-				if status.Code(err) != tc.wantErrCode {
-					t.Fatalf("NewSession err code = %v (%v), want %v", status.Code(err), err, tc.wantErrCode)
-				}
-				if tc.wantErrSubstr != "" && !strings.Contains(err.Error(), tc.wantErrSubstr) {
-					t.Errorf("error %q does not contain %q", err.Error(), tc.wantErrSubstr)
-				}
-				if executor.loads != 0 {
-					t.Errorf("executor.loads = %d, want 0 after refusal", executor.loads)
-				}
+		sessResp, err := s.NewSession(ctx, &pb.NewSessionRequest{Model: "org/M"})
+		key := artifactKey(tc.fixture.manifest)
+		if tc.wantErrCode != codes.OK {
+			if status.Code(err) != tc.wantErrCode {
+				t.Fatalf("NewSession err code = %v (%v), want %v", status.Code(err), err, tc.wantErrCode)
+			}
+			if tc.wantErrSubstr != "" && !strings.Contains(err.Error(), tc.wantErrSubstr) {
+				t.Errorf("error %q does not contain %q", err.Error(), tc.wantErrSubstr)
+			}
+			if executor.loads != 0 {
+				t.Errorf("executor.loads = %d, want 0 after refusal", executor.loads)
+			}
+			if !external {
 				if st := s.ModelStatus(key); st.Phase != InstancePhaseRefused {
 					t.Errorf("status phase = %v, want %v", st.Phase, InstancePhaseRefused)
 				}
-				return
 			}
-			if err != nil {
-				t.Fatalf("NewSession: %v", err)
-			}
+			return
+		}
+		if err != nil {
+			t.Fatalf("NewSession: %v", err)
+		}
 
-			m, err := machines.Lookup(tc.machine)
-			if err != nil {
-				t.Fatalf("machines.Lookup(%q): %v", tc.machine, err)
-			}
-			kind, err := kernelplan.MachineKind(m)
-			if err != nil {
-				t.Fatalf("kernelplan.MachineKind(%q): %v", tc.machine, err)
-			}
-			wantPlanFile, err := kernelplan.PlanArtifact(ctx, kernelplan.EmitOptions{
-				ManifestBytes: []byte(tc.manifest),
-				BindingBytes:  []byte(tc.binding),
-				DecodeGraph:   tc.decodeGraph,
-				TreeCommit:    tc.softwareVersion,
-				MachineKind:   kind,
-			})
-			if err != nil {
-				t.Fatalf("kernelplan.PlanArtifact: %v", err)
-			}
-
-			if !proto.Equal(executor.lastPlanFile, wantPlanFile) {
-				t.Errorf("emitted PlanFile mismatch:\ngot:  %v\nwant: %v", executor.lastPlanFile, wantPlanFile)
-			}
-			if !reflect.DeepEqual(executor.lastPlan, tc.wantPlan) {
-				t.Errorf("executor.lastPlan = %#v, want %#v", executor.lastPlan, tc.wantPlan)
-			}
-			if desired, ok := s.reconciler.Desired(key); !ok || desired.Request.PlanFile != nil {
-				t.Errorf("desired state must leave PlanFile unset, got ok=%v plan=%v", ok, desired.Request)
-			}
-			if st := s.ModelStatus(key); st.PlanHash != wantPlanFile.PlanHash {
-				t.Errorf("ModelStatus.PlanHash = %q, want %q", st.PlanHash, wantPlanFile.PlanHash)
-			}
-			if sessResp.GetPlanHash() != wantPlanFile.PlanHash {
-				t.Errorf("NewSession.PlanHash = %q, want %q", sessResp.GetPlanHash(), wantPlanFile.PlanHash)
-			}
-
-			wantKeys := planPackageKeys(wantPlanFile)
-			agent.mu.Lock()
-			stageCalls := append([]*pb.StagePackagesRequest(nil), agent.stagePkgCalls...)
-			agent.mu.Unlock()
-			if tc.wantStagePkgs {
-				if len(wantKeys) == 0 {
-					t.Fatal("test setup bug: expected packaged segments in wantPlanFile")
-				}
-				if len(stageCalls) != 1 {
-					t.Fatalf("StagePackages calls = %d, want 1", len(stageCalls))
-				}
-				if stageCalls[0].Model != "org/M" || !reflect.DeepEqual(stageCalls[0].Keys, wantKeys) {
-					t.Errorf("StagePackages = (%q, %v), want (%q, %v)", stageCalls[0].Model, stageCalls[0].Keys, "org/M", wantKeys)
-				}
-			} else if len(stageCalls) != 0 {
-				t.Errorf("expected no StagePackages calls, got %d", len(stageCalls))
-			}
-
-			// A repeat NewSession reuses the loaded instance without reloading.
-			if _, err := s.NewSession(ctx, &pb.NewSessionRequest{Model: "org/M"}); err != nil {
-				t.Fatalf("second NewSession: %v", err)
-			}
-			if executor.loads != 1 {
-				t.Errorf("executor.loads after second NewSession = %d, want 1", executor.loads)
-			}
+		m, err := machines.Lookup(tc.machine)
+		if err != nil {
+			t.Fatalf("machines.Lookup(%q): %v", tc.machine, err)
+		}
+		kind, err := kernelplan.MachineKind(m)
+		if err != nil {
+			t.Fatalf("kernelplan.MachineKind(%q): %v", tc.machine, err)
+		}
+		wantPlanFile, err := kernelplan.PlanArtifact(ctx, kernelplan.EmitOptions{
+			ManifestBytes: []byte(tc.fixture.manifest),
+			BindingBytes:  []byte(tc.fixture.binding),
+			DecodeGraph:   tc.fixture.decodeGraph,
+			TreeCommit:    treeCommit,
+			MachineKind:   kind,
 		})
-	}
-}
-
-func TestLoadByName_ExternalExecutorEmitsPlan(t *testing.T) {
-	ctx := t.Context()
-	passThroughNodes := `[
-		{"name": "linear_q", "target": "torch.ops.aten.linear.default", "outputs": [{"as_tensor": {"name": "linear_q"}}]},
-		{"name": "linear_gate", "target": "torch.ops.aten.linear.default", "outputs": [{"as_tensor": {"name": "linear_gate"}}]}
-	]`
-	customOpsNodes := `[
-		{
-			"name": "fp8_linear_0",
-			"target": "torch.ops.vxpu.fp8_linear.default",
-			"outputs": [{"as_tensor": {"name": "fp8_linear_0"}}],
-			"metadata": {"nn_module_stack": "L__self__,,Decode;L__self__model.layers.0.attn.wq_a,model.layers.0.attn.wq_a,Linear"}
-		},
-		{
-			"name": "moe_experts_0",
-			"target": "torch.ops.vxpu.moe_experts.default",
-			"outputs": [{"as_tensor": {"name": "moe_experts_0"}}],
-			"metadata": {"nn_module_stack": "L__self__,,Decode;L__self__model.layers.0.ffn,model.layers.0.ffn,MoE"}
-		},
-		{
-			"name": "fp8_linear_1",
-			"target": "torch.ops.vxpu.fp8_linear.default",
-			"outputs": [{"as_tensor": {"name": "fp8_linear_1"}}],
-			"metadata": {"nn_module_stack": "L__self__,,Decode;L__self__model.layers.0.ffn.shared_experts.w1,model.layers.0.ffn.shared_experts.w1,Linear"}
-		}
-	]`
-	customManifest := `{"format":"vxpu-manifest/v1alpha1","source":{"repo":"org/M","revision":"main","commit_sha":"` + testCommit + `"},"config":{"model_type":"deepseek_v3"},"files":{"abc":{"size":42,"name":"model.safetensors","source":"https://huggingface.co/org/M/resolve/c/model.safetensors"}},"tensors":{}}`
-	customBinding := `{"bound":{"model.layers.0.attn.wq_a.weight":{"shape":[16,16],"dtype":"float8_e4m3fn"}}}`
-
-	g2ProbeWithVersion := func() string {
-		m, err := machines.Lookup("g2-standard-48")
 		if err != nil {
-			t.Fatalf("machines.Lookup: %v", err)
+			t.Fatalf("kernelplan.PlanArtifact: %v", err)
 		}
-		p := machines.ProbeOf(m)
-		p.SoftwareVersion = "0123456789abcdef0123456789abcdef01234567"
-		data, err := json.Marshal(p)
-		if err != nil {
-			t.Fatalf("marshal probe: %v", err)
-		}
-		return string(data)
-	}()
 
-	cases := []struct {
-		name           string
-		manifest       string
-		binding        string
-		decodeGraph    []byte
-		machine        string
-		probeOverride  string
-		registeredPlan map[string]string
-		wantErrCode    codes.Code
-		wantErrSubstr  string
-		wantPlan       map[string]string
-	}{
-		{
-			name:        "pass_through_cpu_emits_plan",
-			manifest:    testManifest,
-			binding:     "{}",
-			decodeGraph: makePT2DecodeGraph(t, passThroughNodes, "linear_gate"),
-			machine:     "c3d-standard-60",
-		},
-		{
-			name:        "strips_plan_replaced_switches_preserves_other_hints",
-			manifest:    testManifest,
-			binding:     "{}",
-			decodeGraph: makePT2DecodeGraph(t, passThroughNodes, "linear_gate"),
-			machine:     "c3d-standard-60",
-			registeredPlan: map[string]string{
-				"VXPU_SEGMENT_RUNTIME": "aoti",
-				"VXPU_FUSED_EXPERTS":   "0",
-			},
-			wantPlan: map[string]string{"VXPU_FUSED_EXPERTS": "0"},
-		},
-		{
-			name:          "refuses_packaged_plan_without_software_version",
-			manifest:      customManifest,
-			binding:       customBinding,
-			decodeGraph:   makePT2DecodeGraph(t, customOpsNodes, "fp8_linear_1"),
-			machine:       "g2-standard-48",
-			wantErrCode:   codes.FailedPrecondition,
-			wantErrSubstr: "does not yet know the executor's software version",
-		},
-		{
-			name:          "refuses_packaged_plan_without_agent_when_version_present",
-			manifest:      customManifest,
-			binding:       customBinding,
-			decodeGraph:   makePT2DecodeGraph(t, customOpsNodes, "fp8_linear_1"),
-			probeOverride: g2ProbeWithVersion,
-			wantErrCode:   codes.FailedPrecondition,
-			wantErrSubstr: "has no agent to stage them",
-		},
-		{
-			name:          "refuses_unknown_hardware_probe",
-			manifest:      testManifest,
-			binding:       "{}",
-			decodeGraph:   makePT2DecodeGraph(t, passThroughNodes, "linear_gate"),
-			probeOverride: `{"cpu_threads":4}`,
-			wantErrCode:   codes.FailedPrecondition,
-			wantErrSubstr: "plan emit",
-		},
+		if !proto.Equal(executor.lastPlanFile, wantPlanFile) {
+			t.Errorf("emitted PlanFile mismatch:\ngot:  %v\nwant: %v", executor.lastPlanFile, wantPlanFile)
+		}
+		if !reflect.DeepEqual(executor.lastPlan, tc.wantPlan) {
+			t.Errorf("executor.lastPlan = %#v, want %#v", executor.lastPlan, tc.wantPlan)
+		}
+		if sessResp.GetPlanHash() != wantPlanFile.PlanHash {
+			t.Errorf("NewSession.PlanHash = %q, want %q", sessResp.GetPlanHash(), wantPlanFile.PlanHash)
+		}
+		if external {
+			return
+		}
+
+		if desired, ok := s.reconciler.Desired(key); !ok || desired.Request.PlanFile != nil {
+			t.Errorf("desired state must leave PlanFile unset, got ok=%v plan=%v", ok, desired.Request)
+		}
+		if st := s.ModelStatus(key); st.PlanHash != wantPlanFile.PlanHash {
+			t.Errorf("ModelStatus.PlanHash = %q, want %q", st.PlanHash, wantPlanFile.PlanHash)
+		}
+
+		wantKeys := planPackageKeys(wantPlanFile)
+		agent.mu.Lock()
+		stageCalls := append([]*pb.StagePackagesRequest(nil), agent.stagePkgCalls...)
+		agent.mu.Unlock()
+		if tc.wantStagePkgs {
+			if len(wantKeys) == 0 {
+				t.Fatal("test setup bug: expected packaged segments in wantPlanFile")
+			}
+			if len(stageCalls) != 1 {
+				t.Fatalf("StagePackages calls = %d, want 1", len(stageCalls))
+			}
+			if stageCalls[0].Model != "org/M" || !reflect.DeepEqual(stageCalls[0].Keys, wantKeys) {
+				t.Errorf("StagePackages = (%q, %v), want (%q, %v)", stageCalls[0].Model, stageCalls[0].Keys, "org/M", wantKeys)
+			}
+		} else if len(stageCalls) != 0 {
+			t.Errorf("expected no StagePackages calls, got %d", len(stageCalls))
+		}
+
+		// A repeat NewSession reuses the loaded instance without reloading.
+		if _, err := s.NewSession(ctx, &pb.NewSessionRequest{Model: "org/M"}); err != nil {
+			t.Fatalf("second NewSession: %v", err)
+		}
+		if executor.loads != 1 {
+			t.Errorf("executor.loads after second NewSession = %d, want 1", executor.loads)
+		}
 	}
 
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			probe := tc.probeOverride
-			if probe == "" {
-				probe = probeJSONForMachine(t, tc.machine)
+	runCases := func(t *testing.T, external bool, groups ...[]planEmitCase) {
+		for _, cases := range groups {
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) { runCase(t, external, tc) })
 			}
-			executor := &loadingExecutor{acceptAnyGraph: true, probe: probe}
-			ms := &fakeModelstore{
-				compiled:    true,
-				manifest:    tc.manifest,
-				binding:     tc.binding,
-				decodeGraph: tc.decodeGraph,
-			}
-			s, _ := newCatalogServer(t, ms)
+		}
+	}
+
+	t.Run("pod", func(t *testing.T) {
+		runCases(t, false, commonCases, podCases)
+	})
+
+	t.Run("external", func(t *testing.T) {
+		runCases(t, true, commonCases, externalCases)
+
+		t.Run("direct_load_preserves_supplied_plan_and_refuses_packaged_plan", func(t *testing.T) {
+			executor := &loadingExecutor{acceptAnyGraph: true, probe: probeJSONForMachine(t, "c3d-standard-60")}
+			s, _ := newCatalogServer(t, &fakeModelstore{compiled: true})
 			s.UseExternalExecutors(ctx, []string{startExecutor(t, executor)})
 
-			if len(tc.registeredPlan) > 0 {
-				if _, err := s.RegisterModel(ctx, &pb.RegisterModelRequest{
-					Model: "org/M",
-					Plan:  tc.registeredPlan,
-				}); err != nil {
-					t.Fatalf("RegisterModel: %v", err)
-				}
+			supplied := &planpb.PlanFile{
+				ArtifactMd5: "abc",
+				Programs: []*planpb.Program{{
+					Name:     kernelplan.ProgramNameDecode,
+					Segments: []*planpb.Segment{{Name: "submod_0", Run: planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH}},
+				}},
+			}
+			if err := kernelplan.EnsurePlanIdentity(supplied); err != nil {
+				t.Fatalf("EnsurePlanIdentity: %v", err)
+			}
+			if _, err := s.loadExternalArtifact(ctx, &pb.LoadModelRequest{
+				ManifestJson: testManifest,
+				BindingJson:  "{}",
+				PlanFile:     supplied,
+			}, nil); err != nil {
+				t.Fatalf("loadExternalArtifact with supplied plan: %v", err)
+			}
+			if !proto.Equal(executor.lastPlanFile, supplied) {
+				t.Errorf("supplied PlanFile not preserved:\ngot:  %v\nwant: %v", executor.lastPlanFile, supplied)
 			}
 
-			sessResp, err := s.NewSession(ctx, &pb.NewSessionRequest{Model: "org/M"})
-			if tc.wantErrCode != codes.OK {
-				if status.Code(err) != tc.wantErrCode {
-					t.Fatalf("NewSession err code = %v (%v), want %v", status.Code(err), err, tc.wantErrCode)
+			refusedPlans := []struct {
+				name string
+				plan *planpb.PlanFile
+			}{
+				{
+					name: "packaged",
+					plan: &planpb.PlanFile{
+						ArtifactMd5: "abc",
+						Programs: []*planpb.Program{{
+							Name: kernelplan.ProgramNameDecode,
+							Segments: []*planpb.Segment{{
+								Name:       "submod_0",
+								Run:        planpb.SegmentRun_SEGMENT_RUN_PACKAGE,
+								PackageKey: "pkg-key-1",
+							}},
+						}},
+					},
+				},
+				{
+					name: "draft_packaged",
+					plan: &planpb.PlanFile{
+						ArtifactMd5: "abc",
+						Speculation: &planpb.SpeculationPlan{
+							Policy:        planpb.SpeculationPolicy_SPECULATION_POLICY_FIXED,
+							Depth:         2,
+							VerifyProgram: kernelplan.ProgramNameVerify,
+							DraftProgram:  kernelplan.ProgramNameDraft,
+						},
+						Programs: []*planpb.Program{
+							{
+								Name:     kernelplan.ProgramNameVerify,
+								Segments: []*planpb.Segment{{Name: "submod_0", Run: planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH}},
+							},
+							{
+								Name:        kernelplan.ProgramNameDraft,
+								Artifact:    "/tmp/draft",
+								ArtifactMd5: "def",
+								Segments: []*planpb.Segment{{
+									Name:       "submod_0",
+									Run:        planpb.SegmentRun_SEGMENT_RUN_PACKAGE,
+									PackageKey: "draft-pkg-key-1",
+								}},
+							},
+						},
+					},
+				},
+			}
+			for _, rp := range refusedPlans {
+				if err := kernelplan.EnsurePlanIdentity(rp.plan); err != nil {
+					t.Fatalf("EnsurePlanIdentity(%s): %v", rp.name, err)
 				}
-				if tc.wantErrSubstr != "" && !strings.Contains(err.Error(), tc.wantErrSubstr) {
-					t.Errorf("error %q does not contain %q", err.Error(), tc.wantErrSubstr)
+				_, err := s.loadExternalArtifact(ctx, &pb.LoadModelRequest{
+					ManifestJson: testManifest,
+					BindingJson:  "{}",
+					PlanFile:     rp.plan,
+				}, nil)
+				if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "has no agent to stage them") {
+					t.Errorf("%s loadExternalArtifact got %v, want FailedPrecondition mentioning no agent", rp.name, err)
 				}
-				if executor.loads != 0 {
-					t.Errorf("executor.loads = %d, want 0 after refusal", executor.loads)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("NewSession: %v", err)
-			}
-
-			m, err := machines.Lookup(tc.machine)
-			if err != nil {
-				t.Fatalf("machines.Lookup(%q): %v", tc.machine, err)
-			}
-			kind, err := kernelplan.MachineKind(m)
-			if err != nil {
-				t.Fatalf("kernelplan.MachineKind(%q): %v", tc.machine, err)
-			}
-			wantPlanFile, err := kernelplan.PlanArtifact(ctx, kernelplan.EmitOptions{
-				ManifestBytes: []byte(tc.manifest),
-				BindingBytes:  []byte(tc.binding),
-				DecodeGraph:   tc.decodeGraph,
-				MachineKind:   kind,
-			})
-			if err != nil {
-				t.Fatalf("kernelplan.PlanArtifact: %v", err)
-			}
-
-			if !proto.Equal(executor.lastPlanFile, wantPlanFile) {
-				t.Errorf("emitted PlanFile mismatch:\ngot:  %v\nwant: %v", executor.lastPlanFile, wantPlanFile)
-			}
-			if !reflect.DeepEqual(executor.lastPlan, tc.wantPlan) {
-				t.Errorf("executor.lastPlan = %#v, want %#v", executor.lastPlan, tc.wantPlan)
-			}
-			if sessResp.GetPlanHash() != wantPlanFile.PlanHash {
-				t.Errorf("NewSession.PlanHash = %q, want %q", sessResp.GetPlanHash(), wantPlanFile.PlanHash)
 			}
 		})
-	}
-
-	t.Run("direct_load_preserves_supplied_plan_and_refuses_packaged_plan", func(t *testing.T) {
-		executor := &loadingExecutor{acceptAnyGraph: true, probe: probeJSONForMachine(t, "c3d-standard-60")}
-		s, _ := newCatalogServer(t, &fakeModelstore{compiled: true})
-		s.UseExternalExecutors(ctx, []string{startExecutor(t, executor)})
-
-		supplied := &planpb.PlanFile{
-			ArtifactMd5: "abc",
-			Programs: []*planpb.Program{{
-				Name:     kernelplan.ProgramNameDecode,
-				Segments: []*planpb.Segment{{Name: "submod_0", Run: planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH}},
-			}},
-		}
-		if err := kernelplan.EnsurePlanIdentity(supplied); err != nil {
-			t.Fatalf("EnsurePlanIdentity: %v", err)
-		}
-		if _, err := s.loadExternalArtifact(ctx, &pb.LoadModelRequest{
-			ManifestJson: testManifest,
-			BindingJson:  "{}",
-			PlanFile:     supplied,
-		}, nil); err != nil {
-			t.Fatalf("loadExternalArtifact with supplied plan: %v", err)
-		}
-		if !proto.Equal(executor.lastPlanFile, supplied) {
-			t.Errorf("supplied PlanFile not preserved:\ngot:  %v\nwant: %v", executor.lastPlanFile, supplied)
-		}
-
-		packaged := &planpb.PlanFile{
-			ArtifactMd5: "abc",
-			Programs: []*planpb.Program{{
-				Name: kernelplan.ProgramNameDecode,
-				Segments: []*planpb.Segment{{
-					Name:       "submod_0",
-					Run:        planpb.SegmentRun_SEGMENT_RUN_PACKAGE,
-					PackageKey: "pkg-key-1",
-				}},
-			}},
-		}
-		if err := kernelplan.EnsurePlanIdentity(packaged); err != nil {
-			t.Fatalf("EnsurePlanIdentity: %v", err)
-		}
-		_, err := s.loadExternalArtifact(ctx, &pb.LoadModelRequest{
-			ManifestJson: testManifest,
-			BindingJson:  "{}",
-			PlanFile:     packaged,
-		}, nil)
-		if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "has no agent to stage them") {
-			t.Errorf("packaged loadExternalArtifact got %v, want FailedPrecondition mentioning no agent", err)
-		}
-
-		draftPackaged := &planpb.PlanFile{
-			ArtifactMd5: "abc",
-			Speculation: &planpb.SpeculationPlan{
-				Policy:        planpb.SpeculationPolicy_SPECULATION_POLICY_FIXED,
-				Depth:         2,
-				VerifyProgram: kernelplan.ProgramNameVerify,
-				DraftProgram:  kernelplan.ProgramNameDraft,
-			},
-			Programs: []*planpb.Program{
-				{
-					Name: kernelplan.ProgramNameVerify,
-					Segments: []*planpb.Segment{{
-						Name: "submod_0",
-						Run:  planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH,
-					}},
-				},
-				{
-					Name:        kernelplan.ProgramNameDraft,
-					Artifact:    "/tmp/draft",
-					ArtifactMd5: "def",
-					Segments: []*planpb.Segment{{
-						Name:       "submod_0",
-						Run:        planpb.SegmentRun_SEGMENT_RUN_PACKAGE,
-						PackageKey: "draft-pkg-key-1",
-					}},
-				},
-			},
-		}
-		if err := kernelplan.EnsurePlanIdentity(draftPackaged); err != nil {
-			t.Fatalf("EnsurePlanIdentity(draftPackaged): %v", err)
-		}
-		_, err = s.loadExternalArtifact(ctx, &pb.LoadModelRequest{
-			ManifestJson: testManifest,
-			BindingJson:  "{}",
-			PlanFile:     draftPackaged,
-		}, nil)
-		if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "has no agent to stage them") {
-			t.Errorf("draft-packaged loadExternalArtifact got %v, want FailedPrecondition mentioning no agent", err)
-		}
 	})
 }
 
