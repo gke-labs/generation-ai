@@ -122,10 +122,15 @@ def xla_step_barrier(*, wait: bool = True) -> None:
 
 
 def sync_device(device: torch.device, *, wait: bool = True) -> None:
-    """Triggers an execution barrier on device when required by its backend."""
+    """Triggers an execution barrier on device when required by its backend.
+
+    On XLA/TPU sessions, passes wait directly to xla_runtime.sync so wait=False
+    issues a non-blocking step barrier. On CUDA sessions, synchronizes only
+    when wait is True so non-blocking barriers do not stall the caller.
+    """
     if device.type == "xla":
         xla_runtime.sync(wait=wait)
-    elif device.type == "cuda" and torch.cuda.is_available():
+    elif wait and device.type == "cuda" and torch.cuda.is_available():
         torch.cuda.synchronize(device)
 
 
@@ -2635,13 +2640,14 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         request: worker_pb2.SyncRequest,
         context: grpc.ServicerContext,
     ) -> worker_pb2.SyncResponse:
-        """Flushes queued asynchronous work for the session and waits for completion."""
+        """Flushes queued asynchronous work for the session, optionally waiting for completion."""
+        wait = request.wait if request.HasField("wait") else True
         with self._use_session(request.session_id, context) as session:
             with session.lock:
                 if session.closed:
                     context.abort(grpc.StatusCode.NOT_FOUND, f"session {session.session_id!r} not found")
                 try:
-                    sync_device(session.device, wait=True)
+                    sync_device(session.device, wait=wait)
                     session.stats.drain(wait=False)
                 except RuntimeError as e:
                     context.abort(grpc.StatusCode.INTERNAL, str(e))

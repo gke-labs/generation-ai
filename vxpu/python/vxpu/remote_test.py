@@ -151,6 +151,7 @@ if TYPE_CHECKING or _has_torch:
             }
             self.piggybacked_frees: int = 0
             self.fail_next_free: bool = False
+            self.sync_waits: list[bool | None] = []
 
         def PutTensor(
             self, request: worker_pb2.PutTensorRequest, context: grpc.ServicerContext
@@ -184,6 +185,7 @@ if TYPE_CHECKING or _has_torch:
             self, request: worker_pb2.SyncRequest, context: grpc.ServicerContext
         ) -> worker_pb2.SyncResponse:
             self.counts["Sync"] += 1
+            self.sync_waits.append(request.wait if request.HasField("wait") else None)
             return super().Sync(request, context)
 
         def CloseSession(
@@ -1064,6 +1066,8 @@ class TestRemoteFrontendXLA(unittest.TestCase):
     def test_remote_tpu_xla_session_dispatch_sync_and_parity(self) -> None:
         with self.assertRaisesRegex(RuntimeError, "no active remote session"):
             remote.sync()
+        with self.assertRaisesRegex(RuntimeError, "no active remote session"):
+            remote.mark_step()
 
         orig_cuda_avail = torch.cuda.is_available
         with remote.enable(router=self.addr, device="tpu") as sess:
@@ -1094,14 +1098,29 @@ class TestRemoteFrontendXLA(unittest.TestCase):
             y = (a + b + like_xla) * 2.0 + z
             self.assertEqual(self.servicer.counts["GetTensor"], 0)
 
-            # Drop a temporary remote tensor and verify sync() flushes frees and calls Sync.
+            # Drop a temporary remote tensor and verify sync() flushes frees and calls Sync(wait=True).
             tmp = torch.ones((2, 2), device="xla")
             del tmp
             gc.collect()
             sess.sync()
             remote.sync()
-            self.assertEqual(self.servicer.counts["Sync"], 2)
             self.assertGreaterEqual(self.servicer.counts["FreeTensors"], 1)
+
+            # Verify non-blocking step barriers flush frees and pass wait=False.
+            frees_before = self.servicer.counts["FreeTensors"]
+            tmp2 = torch.ones((2, 2), device="xla")
+            del tmp2
+            gc.collect()
+            sess.sync(wait=False)
+            remote.sync(wait=False)
+            sess.mark_step()
+            remote.mark_step()
+            self.assertGreater(self.servicer.counts["FreeTensors"], frees_before)
+            self.assertEqual(self.servicer.counts["Sync"], 6)
+            self.assertEqual(
+                self.servicer.sync_waits,
+                [True, True, False, False, False, False],
+            )
 
             torch.testing.assert_close(
                 y.cpu(),

@@ -48,10 +48,12 @@ service TensorWorker {
   // are ignored.
   rpc FreeTensors(FreeTensorsRequest) returns (FreeTensorsResponse);
 
-  // Sync flushes queued asynchronous device work for a session and waits for
-  // completion. On XLA/TPU sessions this triggers a torch_xla step barrier; on
-  // CUDA sessions it synchronizes the session's GPU device; on CPU it is a
-  // no-op.
+  // Sync flushes queued asynchronous device work for a session. When
+  // SyncRequest.wait is unset or true, Sync calls torch_xla.sync(wait=True) on
+  // XLA/TPU, synchronizes the device on CUDA, and is a no-op on CPU. When
+  // SyncRequest.wait is false, Sync calls torch_xla.sync(wait=False) on XLA/TPU
+  // and is a no-op on CUDA and CPU so callers can bound lazy XLA graph growth
+  // without stalling.
   rpc Sync(SyncRequest) returns (SyncResponse);
 
   // DefineFunction validates and registers a reusable straight-line op graph
@@ -290,13 +292,19 @@ message FreeTensorsResponse {
   uint64 freed_count = 1;
 }
 
-// SyncRequest triggers an explicit device synchronization barrier for a session.
+// SyncRequest triggers an explicit device synchronization or step barrier for a session.
 message SyncRequest {
   // SessionId identifies the owning session.
   string session_id = 1;
+  // Wait controls whether Sync blocks until queued device work completes.
+  // When unset or true, Sync flushes queued work and waits for completion.
+  // When false, Sync triggers a non-blocking step barrier such as
+  // torch_xla.sync(wait=False) on XLA/TPU without waiting for device
+  // completion.
+  optional bool wait = 2;
 }
 
-// SyncResponse confirms that the session's device synchronization barrier completed.
+// SyncResponse confirms that the session's synchronization or step barrier request completed.
 message SyncResponse {}
 
 // FunctionOp describes one operator invocation inside a straight-line op graph.

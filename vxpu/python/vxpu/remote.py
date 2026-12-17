@@ -779,12 +779,22 @@ class RemoteSession:
         resp = self._stub.GetTensor(worker_pb2.GetTensorRequest(session_id=self.session_id, handle=tensor.handle), timeout=self._timeout)
         return worker_server.bytes_to_tensor(resp.data, list(resp.tensor.shape), resp.tensor.dtype, torch.device("cpu"))
 
-    def sync(self) -> None:
-        """Flushes pending tensor frees and triggers a synchronization barrier on the worker."""
+    def sync(self, wait: bool = True) -> None:
+        """Flushes pending tensor frees and triggers an execution barrier on the worker.
+
+        When wait is True, the worker blocks until queued device work completes.
+        When wait is False, the worker issues a non-blocking step barrier such
+        as torch_xla.sync(wait=False) on XLA/TPU without stalling for
+        completion.
+        """
         self._require_open(flush=False)
         self.flush_frees()
-        req = worker_pb2.SyncRequest(session_id=self.session_id)
+        req = worker_pb2.SyncRequest(session_id=self.session_id, wait=wait)
         self._stub.Sync(req, timeout=self._timeout)
+
+    def mark_step(self) -> None:
+        """Flushes pending tensor frees and triggers a non-blocking step barrier."""
+        self.sync(wait=False)
 
     def load_model_weights(
         self,
@@ -949,12 +959,21 @@ def active_session() -> RemoteSession | None:
         return _active_session
 
 
-def sync() -> None:
-    """Triggers a device synchronization barrier on the active remote session."""
+def sync(wait: bool = True) -> None:
+    """Triggers a device synchronization or step barrier on the active remote session.
+
+    When wait is True, the worker blocks until queued device work completes.
+    When wait is False, the worker issues a non-blocking step barrier.
+    """
     session = active_session()
     if session is None:
         raise RuntimeError("no active remote session")
-    session.sync()
+    session.sync(wait=wait)
+
+
+def mark_step() -> None:
+    """Triggers a non-blocking step barrier on the active remote session."""
+    sync(wait=False)
 
 
 @dataclass(frozen=True)

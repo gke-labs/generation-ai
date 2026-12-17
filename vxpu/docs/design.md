@@ -1146,7 +1146,9 @@ no XLA packages. Requesting an XLA or TPU session without `torch_xla` fails
 with `FAILED_PRECONDITION`. `torch_xla` traces `RunOp` calls lazily into XLA
 HLO graphs without synchronizing after each operator. The worker calls
 `torch_xla.sync` before `GetTensor` copies tensor bytes to host memory, on
-`Sync` RPCs, and after `CloseSession` releases session tensors.
+`Sync` RPCs, and after `CloseSession` releases session tensors. `Sync` blocks
+by default when `SyncRequest.wait` is unset or true, and calls
+`torch_xla.sync(wait=False)` when `wait` is false.
 
 **Tiered tensor residency and swapping (#1179).** `TensorMemoryManager` in
 `vxpu/python/vxpu/worker_memory.py` tracks every `TensorWorker` handle across
@@ -1277,7 +1279,9 @@ TPU/XLA workers and `cuda:0` otherwise). Factory ops targeting the session
 device, `.to(...)` transfers, and ATen compute ops stay on the remote worker
 until the caller materializes host bytes with `.cpu()`, `.numpy()`,
 `.tolist()`, or `.item()`. Callers can also trigger an explicit worker barrier
-with `session.sync()` or `vxpu.remote.sync()`. Because `TensorWorker` runs
+with `session.sync()` or `vxpu.remote.sync()`, or issue a non-blocking step
+barrier with `session.sync(wait=False)`, `session.mark_step()`, or
+`vxpu.remote.mark_step()`. Because `TensorWorker` runs
 each `aten.*` operator under `torch.no_grad()`, PyTorch traces forward passes
 with client-side autograd and dispatches backward ops, gradient clipping, and
 optimizer updates back to the worker. Cross-device transfers preserve autograd

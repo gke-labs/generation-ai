@@ -81,6 +81,7 @@ type fakeTensorWorker struct {
 	statsResp     map[string]*pb.GetSessionStatsResponse
 	statsStarted  chan struct{}
 	statsBlock    <-chan struct{}
+	syncWaits     []*bool
 }
 
 func newFakeTensorWorker() *fakeTensorWorker {
@@ -298,6 +299,12 @@ func (w *fakeTensorWorker) Sync(_ context.Context, req *pb.SyncRequest) (*pb.Syn
 	if _, ok := w.sessions[req.GetSessionId()]; !ok {
 		return nil, status.Errorf(codes.NotFound, "session %q not found", req.GetSessionId())
 	}
+	var waitCopy *bool
+	if req.Wait != nil {
+		v := *req.Wait
+		waitCopy = &v
+	}
+	w.syncWaits = append(w.syncWaits, waitCopy)
 	return &pb.SyncResponse{}, nil
 }
 
@@ -868,6 +875,15 @@ func TestTensorWorker_EndToEnd_FakeAgentAndWorker(t *testing.T) {
 
 	if _, err := client.Sync(ctx, &pb.SyncRequest{SessionId: sid}); err != nil {
 		t.Fatalf("Sync: %v", err)
+	}
+	if _, err := client.Sync(ctx, &pb.SyncRequest{SessionId: sid, Wait: proto.Bool(false)}); err != nil {
+		t.Fatalf("Sync(wait=false): %v", err)
+	}
+	worker.mu.Lock()
+	gotSyncWaits := append([]*bool(nil), worker.syncWaits...)
+	worker.mu.Unlock()
+	if len(gotSyncWaits) != 2 || gotSyncWaits[0] != nil || gotSyncWaits[1] == nil || *gotSyncWaits[1] {
+		t.Fatalf("forwarded Sync wait flags = %v, want [nil, false]", gotSyncWaits)
 	}
 
 	// Verify callee errors pass through directly with one attempt (no retries).
