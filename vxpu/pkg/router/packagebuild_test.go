@@ -18,7 +18,6 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -72,64 +71,24 @@ func (s *pkgTestStore) artifactTags(model string) []string {
 	return s.Tags(weightstore.ArtifactRepository(model))
 }
 
-// storeBackedAgent stages packages only when they exist in store.
-type storeBackedAgent struct {
-	pb.UnimplementedAgentServer
-	mu              sync.Mutex
-	store           *pkgTestStore
-	endpoint        string
-	softwareVersion string
-	compilerAddr    string
-	onStageMissing  func(model string, keys []string)
-}
-
-func (a *storeBackedAgent) DescribeMachine(context.Context, *pb.DescribeMachineRequest) (*pb.Probe, error) {
-	return &pb.Probe{SoftwareVersion: a.softwareVersion}, nil
-}
-
-func (a *storeBackedAgent) GetProcess(_ context.Context, req *pb.GetProcessRequest) (*pb.GetProcessResponse, error) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	id := req.GetId()
-	if id == "executor" {
-		return &pb.GetProcessResponse{Status: &pb.ProcessStatus{Id: id, State: "running", Endpoint: a.endpoint}}, nil
-	}
-	if strings.HasPrefix(id, "compiler") && a.compilerAddr != "" {
-		return &pb.GetProcessResponse{Status: &pb.ProcessStatus{Id: id, State: "running", Endpoint: a.compilerAddr}}, nil
-	}
-	return nil, status.Error(codes.NotFound, "not found")
-}
-
-func (a *storeBackedAgent) StartProcess(_ context.Context, req *pb.StartProcessRequest) (*pb.StartProcessResponse, error) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if req.GetProcess() == "compiler" && a.compilerAddr != "" {
-		return &pb.StartProcessResponse{Status: &pb.ProcessStatus{Id: req.GetId(), State: "running", Endpoint: a.compilerAddr}}, nil
-	}
-	return &pb.StartProcessResponse{Status: &pb.ProcessStatus{Id: req.GetId(), State: "running", Endpoint: a.endpoint}}, nil
-}
-
-func (a *storeBackedAgent) StopProcess(context.Context, *pb.StopProcessRequest) (*pb.StopProcessResponse, error) {
-	return &pb.StopProcessResponse{}, nil
-}
-
-func (a *storeBackedAgent) StagePackages(_ context.Context, req *pb.StagePackagesRequest) (*pb.StagePackagesResponse, error) {
-	var missing []string
-	for _, k := range req.GetKeys() {
-		if !a.store.hasPackage(req.GetModel(), k) {
-			missing = append(missing, k)
+// stagePackages returns a fakeAgent onStage callback that stages packages only
+// when they exist in s.
+func (s *pkgTestStore) stagePackages(onMissing func(model string, keys []string)) func(*pb.StagePackagesRequest) error {
+	return func(req *pb.StagePackagesRequest) error {
+		var missing []string
+		for _, k := range req.GetKeys() {
+			if !s.hasPackage(req.GetModel(), k) {
+				missing = append(missing, k)
+			}
 		}
-	}
-	if len(missing) > 0 {
-		a.mu.Lock()
-		hook := a.onStageMissing
-		a.mu.Unlock()
-		if hook != nil {
-			hook(req.GetModel(), missing)
+		if len(missing) > 0 {
+			if onMissing != nil {
+				onMissing(req.GetModel(), missing)
+			}
+			return status.Errorf(codes.FailedPrecondition, "missing package(s) [%s]", strings.Join(missing, ", "))
 		}
-		return nil, status.Errorf(codes.FailedPrecondition, "missing package(s) [%s]", strings.Join(missing, ", "))
+		return nil
 	}
-	return &pb.StagePackagesResponse{}, nil
 }
 
 // pkgJobFixture wires a router Server + ModelReconciler against a fake K8s
@@ -139,8 +98,8 @@ type pkgJobFixture struct {
 	clientset *fake.Clientset
 	store     *pkgTestStore
 	wsClient  *weightstore.Client
-	exec      *loadingExecutor
-	agent     *storeBackedAgent
+	exec      *fakeExecutor
+	agent     *fakeAgent
 	namespace string
 }
 
@@ -153,15 +112,14 @@ func newPkgJobFixture(t *testing.T, clientset *fake.Clientset, st *pkgTestStore,
 		st, ws = newPkgTestStore(t)
 	}
 
-	exec := &loadingExecutor{
-		acceptAnyGraph: true,
-		probe:          probeJSONForMachine(t, machineKind),
+	exec := &fakeExecutor{
+		probe: probeJSONForMachine(t, machineKind),
 	}
 	execAddr := startExecutor(t, exec)
-	agent := &storeBackedAgent{
-		store:           st,
+	agent := &fakeAgent{
 		endpoint:        execAddr,
 		softwareVersion: "deadbeef",
+		onStage:         st.stagePackages(nil),
 	}
 
 	const ns = "ns"
@@ -571,12 +529,14 @@ func TestPackageBuild_RaceAndArtifactSafeguards(t *testing.T) {
 		seedRunningExecutorPod(t, f.clientset, f.namespace, key, "nvidia-l4", f.server.imageName, f.wsClient.URL(), manifest)
 
 		pkgKey := strings.Repeat("e", 32)
-		f.agent.onStageMissing = func(model string, keys []string) {
+		f.agent.mu.Lock()
+		f.agent.onStage = f.store.stagePackages(func(model string, keys []string) {
 			// Simulate another build uploading the package right after StagePackages failed.
 			for _, k := range keys {
 				f.store.putPackage(model, k)
 			}
-		}
+		})
+		f.agent.mu.Unlock()
 
 		gen := f.server.reconciler.SetDesired(InstanceDesired{
 			Key: key, Model: "org/m", Artifact: "vxpu-artifacts/org/m:v1",
@@ -720,7 +680,7 @@ func TestPackageBuild_LocalAgentModeAndWaiterRetryOnLeaderFailure(t *testing.T) 
 	}
 	compAddr := startCompiler(t, fakeComp)
 
-	agent := &storeBackedAgent{store: st, softwareVersion: "deadbeef", compilerAddr: compAddr}
+	agent := &fakeAgent{softwareVersion: "deadbeef", compilerAddr: compAddr, onStage: st.stagePackages(nil)}
 	agentAddr := startAgent(t, agent)
 
 	agentConn, err := grpc.NewClient(agentAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))

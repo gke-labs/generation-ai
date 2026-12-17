@@ -86,7 +86,7 @@ func (m *multiModelArtifactStore) addArtifact(t *testing.T, repo, commit, runtim
 type runtimeUpgradeFixture struct {
 	store     *multiModelArtifactStore
 	storeURL  string
-	exec      *reconcilerFakeExecutor
+	exec      *fakeExecutor
 	clientset *fake.Clientset
 	server    *Server
 	creates   atomic.Int32
@@ -97,7 +97,7 @@ func newRuntimeUpgradeFixture(t *testing.T, targetRuntime, fallbackRuntime strin
 	t.Helper()
 	store := newMultiModelArtifactStore(t)
 
-	exec := &reconcilerFakeExecutor{}
+	exec := &fakeExecutor{}
 	execAddr := startExecutor(t, exec)
 
 	f := &runtimeUpgradeFixture{
@@ -122,7 +122,7 @@ func newRuntimeUpgradeFixture(t *testing.T, targetRuntime, fallbackRuntime strin
 	if fallbackRuntime != "" {
 		s.UseFallbackRuntimeImage(fallbackRuntime)
 	}
-	s.agentDialer = fakeAgentDialer(t, &reconcilerFakeAgent{endpoint: execAddr})
+	s.agentDialer = fakeAgentDialer(t, &fakeAgent{endpoint: execAddr})
 	s.UseWeightStore(weightstore.New(store.URL))
 	s.Reconciler().Stop()
 	s.reconciler = NewModelReconciler(s,

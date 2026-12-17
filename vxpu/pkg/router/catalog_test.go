@@ -210,167 +210,13 @@ func (f *fakeModelstore) handler(t *testing.T) http.Handler {
 	})
 }
 
-// loadingExecutor is a fake executor that records loads and can be made
-// to forget its model (as an idle keep-alive eviction does).
-type loadingExecutor struct {
-	pb.UnimplementedExecutorServer
-	mu      sync.Mutex
-	loads   int
-	evicted bool
-	loading bool
-	// loadFailed causes GetLoad to report an asynchronous load failure until the next LoadModel.
-	loadFailed bool
-	// lastManifest records the manifest provided to the most recent LoadModel call.
-	lastManifest string
-	// lastPlan records the plan provided to the most recent LoadModel call.
-	lastPlan map[string]string
-	// lastPlanFile records the plan file provided to the most recent LoadModel call.
-	lastPlanFile *planpb.PlanFile
-	// refused counts how many LoadModel calls were rejected because of their plan.
-	refused int
-	// probe is what Describe returns, defaulting to a g4-standard-96 probe.
-	probe string
-	// emptyProbe forces Describe to return an empty HardwareJson instead of the default probe.
-	emptyProbe bool
-	// describeErr, when non-nil, is returned by Describe.
-	describeErr error
-	// describes counts how many times Describe was called on this executor.
-	describes int
-	// acceptAnyGraph skips the dummy "graph" DecodeGraph check when true.
-	acceptAnyGraph bool
-	// served records the nodes provided to the most recent ServeNodes call.
-	served []string
-	// servedFrom records the manifest provided to the most recent ServeNodes call.
-	servedFrom string
-	// readyBetween causes NewSession to fail once as loading, after which GetLoad reports READY.
-	readyBetween bool
-	// loadGate blocks in LoadModel until closed, if not nil.
-	loadGate chan struct{}
-	// loadStarted is closed when LoadModel begins, if not nil.
-	loadStarted chan struct{}
-}
-
-func (e *loadingExecutor) reportedPlanHashLocked() string {
-	return e.lastPlanFile.GetPlanHash()
-}
-
-// DescribeNodes: two layers of experts, each its own node, as a split
-// decode step names them.
-func (e *loadingExecutor) DescribeNodes(context.Context, *pb.DescribeNodesRequest) (*pb.DescribeNodesResponse, error) {
-	return &pb.DescribeNodesResponse{NodesJson: `[{"name":"submod_0","kind":"dense"},` +
-		`{"name":"submod_1","kind":"experts","collection":"experts","index":0,"resident_bytes":4000000000},` +
-		`{"name":"submod_2","kind":"dense"},` +
-		`{"name":"submod_3","kind":"experts","collection":"experts","index":1,"resident_bytes":4000000000}]`}, nil
-}
-
-func (e *loadingExecutor) ServeNodes(_ context.Context, req *pb.ServeNodesRequest) (*pb.ServeNodesResponse, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.served, e.servedFrom = req.Nodes, req.ManifestJson
-	return &pb.ServeNodesResponse{Port: 7000}, nil
-}
-
-func (e *loadingExecutor) Describe(context.Context, *pb.DescribeRequest) (*pb.DescribeResponse, error) {
-	e.mu.Lock()
-	e.describes++
-	e.mu.Unlock()
-	if e.describeErr != nil {
-		return nil, e.describeErr
+// newCatalogExecutor returns a fakeExecutor configured with the default
+// catalog GPU probe and strict artifact validation.
+func newCatalogExecutor() *fakeExecutor {
+	return &fakeExecutor{
+		probe:                  defaultFakeGPUProbe,
+		requireCatalogArtifact: true,
 	}
-	if e.emptyProbe {
-		return &pb.DescribeResponse{}, nil
-	}
-	if e.probe != "" {
-		return &pb.DescribeResponse{HardwareJson: e.probe}, nil
-	}
-	return &pb.DescribeResponse{HardwareJson: `{"device":"cuda","cpu":"AMD EPYC 9B45 48-Core Processor",` +
-		`"cpu_threads":96,"simd":"avx512","gpu":"NVIDIA RTX PRO 6000","gpu_memory_bytes":102005473280,"gpu_count":2}`}, nil
-}
-
-func (e *loadingExecutor) LoadModel(_ context.Context, req *pb.LoadModelRequest) (*pb.LoadModelResponse, error) {
-	e.mu.Lock()
-	started := e.loadStarted
-	gate := e.loadGate
-	e.mu.Unlock()
-	if started != nil {
-		select {
-		case <-started:
-		default:
-			close(started)
-		}
-	}
-	if gate != nil {
-		<-gate
-	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if _, bad := req.Plan["VXPU_REFUSED"]; bad { // as the executor refuses a switch it may not take
-		e.refused++
-		return nil, status.Error(codes.InvalidArgument, "plan refused: VXPU_REFUSED")
-	}
-	if !e.acceptAnyGraph && (len(req.DecodeGraph) == 0 || !strings.Contains(req.ManifestJson, "/blobs/abc")) {
-		return nil, status.Error(codes.InvalidArgument, "unexpected artifact")
-	}
-	e.loads++
-	e.evicted = false
-	e.loadFailed = false
-	e.lastManifest = req.ManifestJson
-	e.lastPlan = req.Plan
-	e.lastPlanFile = req.PlanFile
-	return &pb.LoadModelResponse{Success: true}, nil
-}
-
-const testTelemetry = `{"format":"vxpu-telemetry/1","by_kind_ms_per_step":{"dense":20,"experts":18},` +
-	`"host_ops":{"decode":{"moe_experts":{"impl_ms":15}}},"experts":{"decode":{"0":{"1":5,"2":1},"1":{"3":6}}}}`
-
-func (e *loadingExecutor) ExecuteChat(_ context.Context, req *pb.ExecuteChatRequest) (*pb.ExecuteChatResponse, error) {
-	resp := &pb.ExecuteChatResponse{
-		Response: &pb.ChatResponse{Text: "yes", SessionTokens: 12, NewPromptTokens: 2, Generated: 10, PrefillMs: 5, MsPerToken: 40},
-	}
-	if req.GetTelemetry() != pb.Telemetry_TELEMETRY_NONE {
-		resp.TelemetryJson = testTelemetry
-	}
-	return resp, nil
-}
-
-func (e *loadingExecutor) GetLoad(context.Context, *pb.GetLoadRequest) (*pb.GetLoadResponse, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.readyBetween {
-		return &pb.GetLoadResponse{State: pb.LoadState_LOAD_STATE_READY, PlanHash: e.reportedPlanHashLocked()}, nil
-	}
-	if e.evicted {
-		return &pb.GetLoadResponse{State: pb.LoadState_LOAD_STATE_NONE}, nil
-	}
-	if e.loadFailed {
-		return &pb.GetLoadResponse{State: pb.LoadState_LOAD_STATE_FAILED, Error: "weights unreachable"}, nil
-	}
-	if e.loading {
-		return &pb.GetLoadResponse{State: pb.LoadState_LOAD_STATE_LOADING}, nil
-	}
-	if e.loads == 0 {
-		return &pb.GetLoadResponse{State: pb.LoadState_LOAD_STATE_NONE}, nil
-	}
-	return &pb.GetLoadResponse{State: pb.LoadState_LOAD_STATE_READY, PlanHash: e.reportedPlanHashLocked()}, nil
-}
-
-func (e *loadingExecutor) NewSession(context.Context, *pb.NewSessionRequest) (*pb.NewSessionResponse, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.readyBetween {
-		e.readyBetween = false
-		return nil, status.Error(codes.FailedPrecondition, "model still loading")
-	}
-	if e.evicted {
-		return nil, status.Error(codes.FailedPrecondition, "call LoadModel first")
-	}
-	if e.loadFailed {
-		return nil, status.Error(codes.Internal, "model load failed: weights unreachable")
-	}
-	if e.loading {
-		return nil, status.Error(codes.FailedPrecondition, "model still loading")
-	}
-	return &pb.NewSessionResponse{SessionId: "s1", PlanHash: e.reportedPlanHashLocked()}, nil
 }
 
 func newCatalogServer(t *testing.T, store *fakeModelstore) (*Server, *fake.Clientset) {
@@ -398,7 +244,9 @@ func newCatalogServer(t *testing.T, store *fakeModelstore) (*Server, *fake.Clien
 	s.reconciler = NewModelReconciler(s)
 	s.reconciler.Start(t.Context())
 	s.agentDialer = func(addr string) (*grpc.ClientConn, error) {
+		agent.mu.Lock()
 		agent.endpoint = fmt.Sprintf("127.0.0.1:%d", s.executorPort)
+		agent.mu.Unlock()
 		return fakeAgentDialer(t, agent)(addr)
 	}
 	t.Cleanup(func() { _ = s.Close() })
@@ -445,7 +293,7 @@ func TestRegisterModel_EmptySwitchRefused(t *testing.T) {
 func TestRegisterModel_PlanGoesWithEveryLoad(t *testing.T) {
 	ctx := t.Context()
 	s, _ := newCatalogServer(t, &fakeModelstore{compiled: true})
-	executor := &loadingExecutor{}
+	executor := newCatalogExecutor()
 	s.UseExternalExecutors(ctx, []string{startExecutor(t, executor)})
 
 	plan := map[string]string{"VXPU_EXPERT_MAILBOXES": "1"}
@@ -538,7 +386,7 @@ func TestLoadModel_RefusesBogusPlanHash(t *testing.T) {
 	}
 }
 
-func startCatalogPodExecutorWithStore(t *testing.T, manifest string, executor *loadingExecutor, ms *fakeModelstore) *Server {
+func startCatalogPodExecutorWithStore(t *testing.T, manifest string, executor *fakeExecutor, ms *fakeModelstore) *Server {
 	t.Helper()
 	ctx := t.Context()
 	s, clientset := newCatalogServer(t, ms)
@@ -554,13 +402,13 @@ func startCatalogPodExecutorWithStore(t *testing.T, manifest string, executor *l
 	return s
 }
 
-func startCatalogPodExecutor(t *testing.T, manifest string, executor *loadingExecutor) *Server {
+func startCatalogPodExecutor(t *testing.T, manifest string, executor *fakeExecutor) *Server {
 	return startCatalogPodExecutorWithStore(t, manifest, executor, &fakeModelstore{compiled: true})
 }
 
 func TestLoadModel_EmitsPlanAndReloads(t *testing.T) {
 	ctx := t.Context()
-	executor := &loadingExecutor{acceptAnyGraph: true}
+	executor := &fakeExecutor{probe: defaultFakeGPUProbe}
 	s := startCatalogPodExecutor(t, testManifest, executor)
 	modelKey := artifactKey(testManifest)
 
@@ -648,7 +496,7 @@ func TestLoadModel_PlanEmitWaitsForManifestRewrite(t *testing.T) {
 		importGate:    importGate,
 		importStarted: importStarted,
 	}
-	executor := &loadingExecutor{acceptAnyGraph: true}
+	executor := &fakeExecutor{probe: defaultFakeGPUProbe}
 	s := startCatalogPodExecutorWithStore(t, testManifest, executor, ms)
 	s.reconciler.pollInterval = 5 * time.Millisecond
 
@@ -707,42 +555,42 @@ func TestLoadModel_PlanEmitErrors(t *testing.T) {
 
 	for _, tc := range []struct {
 		name       string
-		executor   *loadingExecutor
+		executor   *fakeExecutor
 		req        *pb.LoadModelRequest
 		wantCode   codes.Code
 		wantSubstr string
 	}{
 		{
 			name:       "corrupt_decode_graph",
-			executor:   &loadingExecutor{},
+			executor:   newCatalogExecutor(),
 			req:        &pb.LoadModelRequest{ManifestJson: testManifest, BindingJson: "{}", DecodeGraph: []byte("not a zip")},
 			wantCode:   codes.InvalidArgument,
 			wantSubstr: "read segments",
 		},
 		{
 			name:       "malformed_binding",
-			executor:   &loadingExecutor{},
+			executor:   newCatalogExecutor(),
 			req:        &pb.LoadModelRequest{ManifestJson: testManifest, BindingJson: "{not json"},
 			wantCode:   codes.InvalidArgument,
 			wantSubstr: "parse binding",
 		},
 		{
 			name:       "describe_unimplemented",
-			executor:   &loadingExecutor{describeErr: status.Error(codes.Unimplemented, "Describe not implemented")},
+			executor:   &fakeExecutor{probe: defaultFakeGPUProbe, requireCatalogArtifact: true, describeErr: status.Error(codes.Unimplemented, "Describe not implemented")},
 			req:        &pb.LoadModelRequest{ManifestJson: testManifest, BindingJson: "{}"},
 			wantCode:   codes.FailedPrecondition,
 			wantSubstr: "executor machine is not known",
 		},
 		{
 			name:       "empty_hardware_json",
-			executor:   &loadingExecutor{emptyProbe: true},
+			executor:   &fakeExecutor{probe: defaultFakeGPUProbe, requireCatalogArtifact: true, emptyProbe: true},
 			req:        &pb.LoadModelRequest{ManifestJson: testManifest, BindingJson: "{}"},
 			wantCode:   codes.FailedPrecondition,
 			wantSubstr: "executor machine is not known",
 		},
 		{
 			name:       "probe_without_gpu_or_cpu",
-			executor:   &loadingExecutor{probe: `{"cpu_threads":4}`},
+			executor:   &fakeExecutor{probe: `{"cpu_threads":4}`, requireCatalogArtifact: true},
 			req:        &pb.LoadModelRequest{ManifestJson: testManifest, BindingJson: "{}"},
 			wantCode:   codes.FailedPrecondition,
 			wantSubstr: "executor machine is not known",
@@ -842,7 +690,7 @@ func TestRegisterModel_PlanFileRefusedForNow(t *testing.T) {
 func TestRegisterModel_RefusedPlanFailsOnce(t *testing.T) {
 	ctx := t.Context()
 	s, _ := newCatalogServer(t, &fakeModelstore{compiled: true})
-	executor := &loadingExecutor{}
+	executor := newCatalogExecutor()
 	s.UseExternalExecutors(ctx, []string{startExecutor(t, executor)})
 	if _, err := s.RegisterModel(ctx, &pb.RegisterModelRequest{Model: "org/M", Plan: map[string]string{"VXPU_REFUSED": "1"}}); err != nil {
 		t.Fatalf("RegisterModel: %v", err)
@@ -868,7 +716,7 @@ func TestNewSessionByName_PlansFromTheModelsTraffic(t *testing.T) {
 	binding := `{"bound":{"embed":{"length":1000}},"external":{"experts":{"0":` + layer + `,"1":` + layer + `}}}`
 	s, _ := newCatalogServer(t, &fakeModelstore{compiled: true, manifest: manifest, binding: binding})
 	s.UseStats(1)
-	executor := &loadingExecutor{}
+	executor := newCatalogExecutor()
 	s.UseExternalExecutors(ctx, []string{startExecutor(t, executor)})
 
 	if _, err := s.NewSession(ctx, &pb.NewSessionRequest{Model: "org/M"}); err != nil {
@@ -880,7 +728,7 @@ func TestNewSessionByName_PlansFromTheModelsTraffic(t *testing.T) {
 	s.stats.record(ctx, requestRecord{Format: requestFormat, Model: "org/M", RPC: "chat", Telemetry: json.RawMessage(testTelemetry)})
 
 	executor.mu.Lock()
-	executor.evicted = true // the next load plans again
+	executor.unloaded = true // the next load plans again
 	executor.mu.Unlock()
 	_, _ = s.NewSession(ctx, &pb.NewSessionRequest{Model: "org/M"}) // "being reloaded"
 	if _, err := s.NewSession(ctx, &pb.NewSessionRequest{Model: "org/M"}); err != nil {
@@ -911,8 +759,8 @@ func TestNewSessionByName_SpreadsExpertsOverExecutors(t *testing.T) {
 	binding := `{"bound":{"embed":{"length":1000}},"external":{"experts":{"0":` + layer + `,"1":` + layer + `}}}`
 	s, _ := newCatalogServer(t, &fakeModelstore{compiled: true, manifest: manifest, binding: binding})
 	// 0.85 x 26 GB - 16 GiB: room for one layer; the other machine, for both
-	engine := &loadingExecutor{probe: `{"device":"cpu","cpu":"AMD EPYC 9B14","cpu_threads":8,"ram_bytes":26000000000}`}
-	helper := &loadingExecutor{probe: `{"device":"cpu","cpu":"AMD EPYC 9B14","cpu_threads":60,"ram_bytes":100000000000}`}
+	engine := &fakeExecutor{probe: `{"device":"cpu","cpu":"AMD EPYC 9B14","cpu_threads":8,"ram_bytes":26000000000}`, requireCatalogArtifact: true}
+	helper := &fakeExecutor{probe: `{"device":"cpu","cpu":"AMD EPYC 9B14","cpu_threads":60,"ram_bytes":100000000000}`, requireCatalogArtifact: true}
 	helperAddr := startExecutor(t, helper)
 	s.UseExternalExecutors(ctx, []string{startExecutor(t, engine), helperAddr})
 
@@ -989,7 +837,7 @@ func TestRegisterModel_RunsCompileJob(t *testing.T) {
 func TestNewSessionByName_ExternalExecutor(t *testing.T) {
 	ctx := t.Context()
 	s, _ := newCatalogServer(t, &fakeModelstore{compiled: true})
-	executor := &loadingExecutor{}
+	executor := newCatalogExecutor()
 	addr := startExecutor(t, executor)
 	s.UseExternalExecutors(ctx, []string{addr})
 
@@ -1019,7 +867,7 @@ func TestNewSessionByName_ExternalExecutor(t *testing.T) {
 	// the executor evicts the model: the next call says it is being
 	// reloaded, and the one after that loads it again
 	executor.mu.Lock()
-	executor.evicted = true
+	executor.unloaded = true
 	executor.mu.Unlock()
 	if _, err := s.NewSession(ctx, &pb.NewSessionRequest{Model: "org/M"}); status.Code(err) != codes.FailedPrecondition {
 		t.Errorf("after eviction: got %v, want FAILED_PRECONDITION", err)
@@ -1035,7 +883,7 @@ func TestNewSessionByName_ExternalExecutor(t *testing.T) {
 func TestNewSessionByName_FailedLoadIsForgotten(t *testing.T) {
 	ctx := t.Context()
 	s, _ := newCatalogServer(t, &fakeModelstore{compiled: true})
-	executor := &loadingExecutor{}
+	executor := newCatalogExecutor()
 	s.UseExternalExecutors(ctx, []string{startExecutor(t, executor)})
 	if _, err := s.NewSession(ctx, &pb.NewSessionRequest{Model: "org/M"}); err != nil {
 		t.Fatalf("NewSession by name: %v", err)
@@ -1060,13 +908,14 @@ func TestNewSessionByName_FailedLoadIsForgotten(t *testing.T) {
 func TestNewSessionByName_LoadingStateReportsFailedPrecondition(t *testing.T) {
 	ctx := t.Context()
 	s, _ := newCatalogServer(t, &fakeModelstore{compiled: true})
-	executor := &loadingExecutor{loading: true}
+	executor := newCatalogExecutor()
+	executor.state = pb.LoadState_LOAD_STATE_LOADING
 	s.UseExternalExecutors(ctx, []string{startExecutor(t, executor)})
 	if _, err := s.NewSession(ctx, &pb.NewSessionRequest{Model: "org/M"}); status.Code(err) != codes.FailedPrecondition {
 		t.Errorf("while loading: got %v, want FAILED_PRECONDITION", err)
 	}
 	executor.mu.Lock()
-	executor.loading = false
+	executor.state = pb.LoadState_LOAD_STATE_NONE
 	executor.mu.Unlock()
 	if _, err := s.NewSession(ctx, &pb.NewSessionRequest{Model: "org/M"}); err != nil {
 		t.Fatalf("NewSession once ready: %v", err)
@@ -1078,7 +927,8 @@ func TestNewSessionByName_LoadingStateReportsFailedPrecondition(t *testing.T) {
 func TestNewSessionByName_ReadyBetweenNewSessionAndGetLoad(t *testing.T) {
 	ctx := t.Context()
 	s, _ := newCatalogServer(t, &fakeModelstore{compiled: true})
-	executor := &loadingExecutor{readyBetween: true}
+	executor := newCatalogExecutor()
+	executor.readyBetween = true
 	s.UseExternalExecutors(ctx, []string{startExecutor(t, executor)})
 	if _, err := s.NewSession(ctx, &pb.NewSessionRequest{Model: "org/M"}); err != nil {
 		t.Fatalf("NewSession should retry and succeed when GetLoad reports READY: %v", err)
@@ -1088,7 +938,7 @@ func TestNewSessionByName_ReadyBetweenNewSessionAndGetLoad(t *testing.T) {
 func TestNewSessionByName_ExternalModelstoreURL(t *testing.T) {
 	ctx := t.Context()
 	s, _ := newCatalogServer(t, &fakeModelstore{compiled: true})
-	executor := &loadingExecutor{}
+	executor := newCatalogExecutor()
 	s.UseExternalExecutors(ctx, []string{startExecutor(t, executor)})
 	s.UseExternalModelstoreURL("http://10.0.0.7:8080/")
 	if _, err := s.NewSession(ctx, &pb.NewSessionRequest{Model: "org/M"}); err != nil {
@@ -1166,7 +1016,8 @@ func TestLoadByName_DeduplicatesConcurrentLoads(t *testing.T) {
 	ctx := t.Context()
 	s, _ := newCatalogServer(t, &fakeModelstore{compiled: true})
 	gate := make(chan struct{})
-	executor := &loadingExecutor{loadGate: gate}
+	executor := newCatalogExecutor()
+	executor.loadGate = gate
 	s.UseExternalExecutors(ctx, []string{startExecutor(t, executor)})
 
 	if _, err := s.RegisterModel(ctx, &pb.RegisterModelRequest{Model: "org/M"}); err != nil {
@@ -1210,7 +1061,8 @@ func TestLoadByName_WaiterContextCancelled(t *testing.T) {
 	s, _ := newCatalogServer(t, &fakeModelstore{compiled: true})
 	gate := make(chan struct{})
 	started := make(chan struct{})
-	executor := &loadingExecutor{loadGate: gate, loadStarted: started}
+	executor := newCatalogExecutor()
+	executor.loadGate, executor.loadStarted = gate, started
 	s.UseExternalExecutors(ctxLeader, []string{startExecutor(t, executor)})
 
 	if _, err := s.RegisterModel(ctxLeader, &pb.RegisterModelRequest{Model: "org/M"}); err != nil {
@@ -1582,7 +1434,7 @@ func TestLoadByName_EmitsPlan(t *testing.T) {
 		if probe == "" {
 			probe = probeJSONForMachine(t, tc.machine)
 		}
-		executor := &loadingExecutor{acceptAnyGraph: true, probe: probe}
+		executor := &fakeExecutor{probe: probe}
 		ms := &fakeModelstore{
 			compiled:        true,
 			packagesPresent: tc.packagesPresent,
@@ -1722,7 +1574,7 @@ func TestLoadByName_EmitsPlan(t *testing.T) {
 		runCases(t, true, commonCases, externalCases)
 
 		t.Run("direct_load_preserves_supplied_plan_and_refuses_packaged_plan", func(t *testing.T) {
-			executor := &loadingExecutor{acceptAnyGraph: true, probe: probeJSONForMachine(t, "c3d-standard-60")}
+			executor := &fakeExecutor{probe: probeJSONForMachine(t, "c3d-standard-60")}
 			s, _ := newCatalogServer(t, &fakeModelstore{compiled: true})
 			s.UseExternalExecutors(ctx, []string{startExecutor(t, executor)})
 
@@ -2337,7 +2189,9 @@ func newCatalogServerWithClientset(t *testing.T, storeURL string, clientset *fak
 	s.reconciler = NewModelReconciler(s)
 	s.reconciler.Start(t.Context())
 	s.agentDialer = func(addr string) (*grpc.ClientConn, error) {
+		agent.mu.Lock()
 		agent.endpoint = fmt.Sprintf("127.0.0.1:%d", s.executorPort)
+		agent.mu.Unlock()
 		return fakeAgentDialer(t, agent)(addr)
 	}
 	t.Cleanup(func() { _ = s.Close() })
@@ -2355,7 +2209,7 @@ func TestNewSessionByName_AutoCompilesOnMissingArtifact(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			store := &fakeModelstore{compiled: false}
-			executor := &loadingExecutor{acceptAnyGraph: true}
+			executor := &fakeExecutor{probe: defaultFakeGPUProbe}
 			var (
 				s         *Server
 				clientset *fake.Clientset
@@ -2450,7 +2304,7 @@ func TestLoadByName_AutoCompileDeduplicatesConcurrentCalls(t *testing.T) {
 			store := &fakeModelstore{compiled: false}
 			s, clientset := newCatalogServer(t, store)
 			if tc.external {
-				s.UseExternalExecutors(ctx, []string{startExecutor(t, &loadingExecutor{})})
+				s.UseExternalExecutors(ctx, []string{startExecutor(t, newCatalogExecutor())})
 			}
 
 			var wg sync.WaitGroup

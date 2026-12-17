@@ -15,9 +15,7 @@
 package router
 
 import (
-	"context"
 	"strings"
-	"sync"
 	"testing"
 
 	"google.golang.org/grpc/codes"
@@ -28,36 +26,6 @@ import (
 	"github.com/gke-labs/generation-ai/vxpu/pkg/machines"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/planner"
 )
-
-// rangeExecutor loads what it is sent and serves its range once loaded:
-// the first ServeRange finds it still loading.
-type rangeExecutor struct {
-	pb.UnimplementedExecutorServer
-	mu       sync.Mutex
-	plan     map[string]string
-	planFile *planpb.PlanFile
-	served   int
-}
-
-func (e *rangeExecutor) LoadModel(_ context.Context, req *pb.LoadModelRequest) (*pb.LoadModelResponse, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if req.PlanFile == nil {
-		return nil, status.Error(codes.InvalidArgument, "LoadModel requires plan_file")
-	}
-	e.plan = req.Plan
-	e.planFile = req.PlanFile
-	return &pb.LoadModelResponse{Success: true}, nil
-}
-
-func (e *rangeExecutor) ServeRange(context.Context, *pb.ServeRangeRequest) (*pb.ServeRangeResponse, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.served++; e.served == 1 {
-		return &pb.ServeRangeResponse{State: pb.LoadState_LOAD_STATE_LOADING}, nil
-	}
-	return &pb.ServeRangeResponse{Port: 7100, LayerRange: e.plan["VXPU_LAYER_RANGE"], State: pb.LoadState_LOAD_STATE_READY}, nil
-}
 
 func deepseekArtifact() planner.Artifact {
 	a := planner.Artifact{DenseBytes: 9_800_000_000, Experts: map[int]planner.Layer{}, TopK: 6, EngramLayers: 2,
@@ -73,7 +41,24 @@ func deepseekArtifact() planner.Artifact {
 // range, waits for it to serve, and wires the engine to it.
 func TestChooseRanges_LoadsAndWiresTheOtherRange(t *testing.T) {
 	ctx := t.Context()
-	other := &rangeExecutor{}
+	var served int
+	var other *fakeExecutor
+	other = &fakeExecutor{
+		onLoad: func(req *pb.LoadModelRequest) error {
+			if req.PlanFile == nil {
+				return status.Error(codes.InvalidArgument, "LoadModel requires plan_file")
+			}
+			return nil
+		},
+		onServeRange: func(*pb.ServeRangeRequest) (*pb.ServeRangeResponse, error) {
+			other.mu.Lock()
+			defer other.mu.Unlock()
+			if served++; served == 1 {
+				return &pb.ServeRangeResponse{State: pb.LoadState_LOAD_STATE_LOADING}, nil
+			}
+			return &pb.ServeRangeResponse{Port: 7100, LayerRange: other.lastPlan["VXPU_LAYER_RANGE"], State: pb.LoadState_LOAD_STATE_READY}, nil
+		},
+	}
 	otherAddr := startExecutor(t, other)
 
 	g2, err := machines.Lookup("g2-standard-48")
@@ -92,15 +77,15 @@ func TestChooseRanges_LoadsAndWiresTheOtherRange(t *testing.T) {
 	if sw["VXPU_LAYER_RANGE"] != "0:20" || sw["VXPU_REMOTE_RANGES"] != "20:=tcp://127.0.0.1:7100" || sw["VXPU_DATAFLOW"] != "1" {
 		t.Errorf("engine switches %v", sw)
 	}
-	if other.plan["VXPU_LAYER_RANGE"] != "20:" || other.plan["VXPU_DATAFLOW"] != "1" ||
-		other.plan["VXPU_STEP_GRAPH"] != "1" {
-		t.Errorf("the other range's plan %v", other.plan)
+	if other.lastPlan["VXPU_LAYER_RANGE"] != "20:" || other.lastPlan["VXPU_DATAFLOW"] != "1" ||
+		other.lastPlan["VXPU_STEP_GRAPH"] != "1" {
+		t.Errorf("the other range's plan %v", other.lastPlan)
 	}
-	if _, has := other.plan["VXPU_SEGMENT_RUNTIME"]; has {
-		t.Errorf("the other range's plan must not send removed VXPU_SEGMENT_RUNTIME: %v", other.plan)
+	if _, has := other.lastPlan["VXPU_SEGMENT_RUNTIME"]; has {
+		t.Errorf("the other range's plan must not send removed VXPU_SEGMENT_RUNTIME: %v", other.lastPlan)
 	}
-	if other.planFile == nil || other.planFile.PlanHash != pf.PlanHash {
-		t.Errorf("the other range's plan_file = %v, want hash %q", other.planFile, pf.PlanHash)
+	if other.lastPlanFile == nil || other.lastPlanFile.PlanHash != pf.PlanHash {
+		t.Errorf("the other range's plan_file = %v, want hash %q", other.lastPlanFile, pf.PlanHash)
 	}
 	if s.expertHolders[otherAddr] != "10.0.0.1:50051" {
 		t.Errorf("the other executor is not claimed for the engine: %v", s.expertHolders)
@@ -125,22 +110,14 @@ func TestChooseRanges_NotWithoutCuts(t *testing.T) {
 	}
 }
 
-type unexpectedRangeExecutor struct {
-	pb.UnimplementedExecutorServer
-}
-
-func (e *unexpectedRangeExecutor) LoadModel(context.Context, *pb.LoadModelRequest) (*pb.LoadModelResponse, error) {
-	return &pb.LoadModelResponse{Success: true}, nil
-}
-
-func (e *unexpectedRangeExecutor) ServeRange(context.Context, *pb.ServeRangeRequest) (*pb.ServeRangeResponse, error) {
-	return &pb.ServeRangeResponse{State: pb.LoadState_LOAD_STATE_NONE, Port: 0}, nil
-}
-
 // An unexpected ServeRange response returns an error immediately.
 func TestLoadRange_UnexpectedResponseReturnsError(t *testing.T) {
 	ctx := t.Context()
-	addr := startExecutor(t, &unexpectedRangeExecutor{})
+	addr := startExecutor(t, &fakeExecutor{
+		onServeRange: func(*pb.ServeRangeRequest) (*pb.ServeRangeResponse, error) {
+			return &pb.ServeRangeResponse{State: pb.LoadState_LOAD_STATE_NONE, Port: 0}, nil
+		},
+	})
 
 	s := &Server{}
 	_, err := s.loadRange(ctx, addr, map[string]string{"VXPU_LAYER_RANGE": "20:"}, nil, nil, nil, nil, nil)

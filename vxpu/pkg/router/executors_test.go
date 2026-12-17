@@ -15,7 +15,6 @@
 package router
 
 import (
-	"context"
 	"fmt"
 	"io"
 	"net"
@@ -75,14 +74,6 @@ func (l *countedListener) Accept() (net.Conn, error) {
 	return c, err
 }
 
-type mockExecutorServer struct {
-	pb.UnimplementedExecutorServer
-}
-
-func (m *mockExecutorServer) TokenizeChat(ctx context.Context, req *pb.TokenizeChatRequest) (*pb.TokenizeChatResponse, error) {
-	return &pb.TokenizeChatResponse{InputIds: []int32{1, 2, 3}}, nil
-}
-
 // Many calls to one executor use one connection, and a call after the executor restarted succeeds.
 func TestExecutorConnectionReuseAndRestart(t *testing.T) {
 	ctx := t.Context()
@@ -94,7 +85,7 @@ func TestExecutorConnectionReuseAndRestart(t *testing.T) {
 	addr := rawLis.Addr().String()
 	lis := &countedListener{Listener: rawLis}
 
-	exec := &mockExecutorServer{}
+	exec := &fakeExecutor{}
 	srv := grpc.NewServer()
 	pb.RegisterExecutorServer(srv, exec)
 	go func() { _ = srv.Serve(lis) }()
@@ -163,7 +154,7 @@ func TestExecutorConnectionReuseAndRestart(t *testing.T) {
 func TestExecutorConnectionsClosedOnRemovalAndShutdown(t *testing.T) {
 	ctx := t.Context()
 
-	addr := startExecutor(t, &mockExecutorServer{})
+	addr := startExecutor(t, &fakeExecutor{})
 
 	router := NewServer(fake.NewSimpleClientset(), "default", "img", "")
 	modelKey := "test-model"
@@ -217,47 +208,26 @@ func TestExecutorConnectionsClosedOnRemovalAndShutdown(t *testing.T) {
 	}
 }
 
-type streamBlockerExecutor struct {
-	pb.UnimplementedExecutorServer
-	streamStarted chan struct{}
-	releaseStream chan struct{}
-}
-
-func (e *streamBlockerExecutor) Describe(ctx context.Context, req *pb.DescribeRequest) (*pb.DescribeResponse, error) {
-	return &pb.DescribeResponse{
-		HardwareJson: `{"cpu": "fake-cpu", "cpu_threads": 4, "ram_bytes": 1000000000}`,
-	}, nil
-}
-
-func (e *streamBlockerExecutor) GetLoad(ctx context.Context, req *pb.GetLoadRequest) (*pb.GetLoadResponse, error) {
-	return &pb.GetLoadResponse{State: pb.LoadState_LOAD_STATE_READY}, nil
-}
-
-func (e *streamBlockerExecutor) LoadModel(ctx context.Context, req *pb.LoadModelRequest) (*pb.LoadModelResponse, error) {
-	return &pb.LoadModelResponse{Success: true}, nil
-}
-
-func (e *streamBlockerExecutor) Execute(req *pb.ExecuteRequest, stream grpc.ServerStreamingServer[pb.ExecuteResponse]) error {
-	if err := stream.Send(&pb.ExecuteResponse{Response: &pb.GenerateResponse{TokenIds: []int32{1}}}); err != nil {
-		return err
-	}
-	close(e.streamStarted)
-	select {
-	case <-e.releaseStream:
-	case <-stream.Context().Done():
-		return stream.Context().Err()
-	}
-	return stream.Send(&pb.ExecuteResponse{Response: &pb.GenerateResponse{TokenIds: []int32{2}, Done: true}})
-}
-
 // Loading an artifact that is already served leaves the pooled connection open
 // so requests in flight on it are not canceled.
 func TestLoadArtifact_PreservesInFlightStream(t *testing.T) {
 	ctx := t.Context()
 
-	exec := &streamBlockerExecutor{
-		streamStarted: make(chan struct{}),
-		releaseStream: make(chan struct{}),
+	streamStarted := make(chan struct{})
+	releaseStream := make(chan struct{})
+	exec := &fakeExecutor{
+		executeStream: func(_ *pb.ExecuteRequest, stream grpc.ServerStreamingServer[pb.ExecuteResponse]) error {
+			if err := stream.Send(&pb.ExecuteResponse{Response: &pb.GenerateResponse{TokenIds: []int32{1}}}); err != nil {
+				return err
+			}
+			close(streamStarted)
+			select {
+			case <-releaseStream:
+			case <-stream.Context().Done():
+				return stream.Context().Err()
+			}
+			return stream.Send(&pb.ExecuteResponse{Response: &pb.GenerateResponse{TokenIds: []int32{2}, Done: true}})
+		},
 	}
 	addr := startExecutor(t, exec)
 
@@ -302,14 +272,14 @@ func TestLoadArtifact_PreservesInFlightStream(t *testing.T) {
 	}
 
 	// Stream is now in flight. Concurrently, a second load runs for the already-served model.
-	<-exec.streamStarted
+	<-streamStarted
 
 	if _, err := router.LoadModel(ctx, &pb.LoadModelRequest{ManifestJson: manifestJSON}); err != nil {
 		t.Fatalf("concurrent LoadModel failed: %v", err)
 	}
 
 	// Release stream on executor and verify it completes without being canceled.
-	close(exec.releaseStream)
+	close(releaseStream)
 
 	resp, err = stream.Recv()
 	if err != nil {
