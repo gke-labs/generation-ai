@@ -99,55 +99,6 @@ func (s *Server) jobPollInterval() time.Duration {
 	return 5 * time.Second
 }
 
-func (s *Server) ensureJobLoop() {
-	s.mu.Lock()
-	if s.closed || s.jobLoopCancel != nil {
-		wake := s.jobWake
-		s.mu.Unlock()
-		if wake != nil {
-			select {
-			case wake <- struct{}{}:
-			default:
-			}
-		}
-		return
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	done, wake := make(chan struct{}), make(chan struct{}, 1)
-	s.jobLoopCancel, s.jobLoopDone, s.jobWake = cancel, done, wake
-	s.mu.Unlock()
-
-	go func() {
-		defer close(done)
-		ticker := time.NewTicker(s.jobPollInterval())
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-wake:
-			case <-ticker.C:
-			}
-			s.reconcilePendingImports(ctx)
-		}
-	}()
-	select {
-	case wake <- struct{}{}:
-	default:
-	}
-}
-
-func (s *Server) stopJobLoop() {
-	s.mu.Lock()
-	s.closed = true
-	cancel, done := s.jobLoopCancel, s.jobLoopDone
-	s.mu.Unlock()
-	if cancel != nil {
-		cancel()
-		<-done
-	}
-}
-
 func (s *Server) reconcilePendingImports(ctx context.Context) {
 	s.mu.RLock()
 	pending := make([]pendingImport, 0, len(s.pendingImports))
@@ -891,7 +842,8 @@ func (s *Server) trackPendingImport(p pendingImport) {
 	s.pendingImports[p.id] = p
 	delete(s.localJobs, p.id)
 	s.mu.Unlock()
-	s.ensureJobLoop()
+	s.jobLoop.ensure(s.jobPollInterval(), s.reconcilePendingImports)
+	s.jobLoop.wake()
 }
 
 func (s *Server) replacingJobSnapshot(id string) *pb.Job {

@@ -381,7 +381,7 @@ func TestImportJob_ReplacingGapStaleWeightsOnlyAndSucceededCancel(t *testing.T) 
 		}
 
 		// Pause background recreation so we deterministically observe the gap after deletion finishes.
-		s.stopJobLoop()
+		s.jobLoop.stop()
 		if err := clientset.BatchV1().Jobs("ns").Delete(ctx, k8sName, metav1.DeleteOptions{}); err != nil {
 			t.Fatalf("Delete terminating job: %v", err)
 		}
@@ -478,7 +478,7 @@ func TestImportJob_ReplacingGapStaleWeightsOnlyAndSucceededCancel(t *testing.T) 
 		}
 
 		// Modelstore returns to Ready: GetJob must report Compiled=false before pending eviction...
-		s.stopJobLoop()
+		s.jobLoop.stop()
 		store.mu.Lock()
 		store.importStatus = weightstore.ModelStatus{Phase: "Ready"}
 		store.mu.Unlock()
