@@ -59,7 +59,7 @@ echo "packages ok"
 # the Python environment at the image's pins
 [ -x /mnt/ssd/venv/bin/python ] || python3 -m venv /mnt/ssd/venv
 /mnt/ssd/venv/bin/pip install -q --upgrade pip
-/mnt/ssd/venv/bin/pip install -q "torch==$TORCH" grpcio 'protobuf>=6.30' requests huggingface_hub accelerate sympy pillow ninja safetensors numpy
+/mnt/ssd/venv/bin/pip install -q "torch==$TORCH" grpcio 'protobuf>=7.37.0' requests huggingface_hub accelerate sympy pillow ninja safetensors numpy
 /mnt/ssd/venv/bin/pip install -q "git+$TRANSFORMERS_REPO@$TRANSFORMERS_COMMIT"
 if [ ! -d /mnt/ssd/deepseek_v41 ]; then git clone -q "$DEEPSEEK_REPO" /mnt/ssd/deepseek_v41; fi
 git -C /mnt/ssd/deepseek_v41 fetch -q origin && git -C /mnt/ssd/deepseek_v41 checkout -q "$DEEPSEEK_COMMIT"

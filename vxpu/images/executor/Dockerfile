@@ -55,7 +55,7 @@ RUN if [ -f /src/transformers/pyproject.toml ]; then \
         "${TRANSFORMERS}" \
         grpcio \
         grpcio-health-checking \
-        "protobuf>=7.36.2" \
+        "protobuf>=7.37.0" \
         requests \
         huggingface_hub \
         accelerate \

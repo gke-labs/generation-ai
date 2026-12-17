@@ -43,7 +43,7 @@ RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu 
         "torch_xla[tpu]==2.9.0" \
         grpcio \
         grpcio-health-checking \
-        "protobuf>=7.36.2" \
+        "protobuf>=7.37.0" \
         requests \
         huggingface_hub \
         accelerate \

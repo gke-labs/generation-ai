@@ -18,7 +18,7 @@ from google.protobuf.internal import enum_type_wrapper as _enum_type_wrapper
 from google.protobuf import descriptor as _descriptor
 from google.protobuf import message as _message
 from collections.abc import Iterable as _Iterable, Mapping as _Mapping
-from typing import ClassVar as _ClassVar, Optional as _Optional, Union as _Union
+from typing import Any as _Any, ClassVar as _ClassVar, Optional as _Optional, Union as _Union
 
 DESCRIPTOR: _descriptor.FileDescriptor
 
@@ -85,7 +85,7 @@ VALUE_KIND_STEP_INPUT: ValueKind
 VALUE_KIND_RESIDENT: ValueKind
 VALUE_KIND_INTERMEDIATE: ValueKind
 VALUE_KIND_STEP_OUTPUT: ValueKind
-COMPILED_IN_FIELD_NUMBER: _ClassVar[int]
+COMPILED_IN_FIELD_NUMBER: int
 compiled_in: _descriptor.FieldDescriptor
 
 class KernelTable(_message.Message):
@@ -98,7 +98,7 @@ class KernelTable(_message.Message):
     knobs: Knobs
     sites: _containers.RepeatedCompositeFieldContainer[SiteEntry]
     knobs_by_rows: _containers.RepeatedCompositeFieldContainer[KnobsByRows]
-    def __init__(self, gpu: _Optional[str] = ..., knobs: _Optional[_Union[Knobs, _Mapping]] = ..., sites: _Optional[_Iterable[_Union[SiteEntry, _Mapping]]] = ..., knobs_by_rows: _Optional[_Iterable[_Union[KnobsByRows, _Mapping]]] = ...) -> None: ...
+    def __init__(self, gpu: _Optional[str] = ..., knobs: _Optional[_Union[Knobs, _Mapping[_Any, _Any]]] = ..., sites: _Optional[_Iterable[_Union[SiteEntry, _Mapping[_Any, _Any]]]] = ..., knobs_by_rows: _Optional[_Iterable[_Union[KnobsByRows, _Mapping[_Any, _Any]]]] = ...) -> None: ...
 
 class KnobsByRows(_message.Message):
     __slots__ = ("rows_max", "knobs")
@@ -106,7 +106,7 @@ class KnobsByRows(_message.Message):
     KNOBS_FIELD_NUMBER: _ClassVar[int]
     rows_max: int
     knobs: Knobs
-    def __init__(self, rows_max: _Optional[int] = ..., knobs: _Optional[_Union[Knobs, _Mapping]] = ...) -> None: ...
+    def __init__(self, rows_max: _Optional[int] = ..., knobs: _Optional[_Union[Knobs, _Mapping[_Any, _Any]]] = ...) -> None: ...
 
 class SiteEntry(_message.Message):
     __slots__ = ("op", "site", "shapes", "impl")
@@ -266,7 +266,7 @@ class PlanSite(_message.Message):
     executed_bodies: _containers.RepeatedCompositeFieldContainer[ExecutedBody]
     measured: bool
     body_reason: str
-    def __init__(self, id: _Optional[str] = ..., kind: _Optional[_Union[SiteKind, str]] = ..., shape: _Optional[_Iterable[int]] = ..., row_counts: _Optional[_Iterable[int]] = ..., strategy: _Optional[str] = ..., stats: _Optional[_Union[SiteExecutionStats, _Mapping]] = ..., body: _Optional[str] = ..., executed_bodies: _Optional[_Iterable[_Union[ExecutedBody, _Mapping]]] = ..., measured: _Optional[bool] = ..., body_reason: _Optional[str] = ...) -> None: ...
+    def __init__(self, id: _Optional[str] = ..., kind: _Optional[_Union[SiteKind, str]] = ..., shape: _Optional[_Iterable[int]] = ..., row_counts: _Optional[_Iterable[int]] = ..., strategy: _Optional[str] = ..., stats: _Optional[_Union[SiteExecutionStats, _Mapping[_Any, _Any]]] = ..., body: _Optional[str] = ..., executed_bodies: _Optional[_Iterable[_Union[ExecutedBody, _Mapping[_Any, _Any]]]] = ..., measured: _Optional[bool] = ..., body_reason: _Optional[str] = ...) -> None: ...
 
 class SpeculationPlan(_message.Message):
     __slots__ = ("policy", "depth", "verify_program", "draft_program")
@@ -304,7 +304,7 @@ class ShardingPlan(_message.Message):
     mesh_axes: _containers.RepeatedScalarFieldContainer[str]
     tensor_parallel_degree: int
     tensor_rules: _containers.RepeatedCompositeFieldContainer[TensorShardingRule]
-    def __init__(self, strategy: _Optional[_Union[ShardingStrategy, str]] = ..., chip_count: _Optional[int] = ..., topology: _Optional[str] = ..., mesh_shape: _Optional[_Iterable[int]] = ..., mesh_axes: _Optional[_Iterable[str]] = ..., tensor_parallel_degree: _Optional[int] = ..., tensor_rules: _Optional[_Iterable[_Union[TensorShardingRule, _Mapping]]] = ...) -> None: ...
+    def __init__(self, strategy: _Optional[_Union[ShardingStrategy, str]] = ..., chip_count: _Optional[int] = ..., topology: _Optional[str] = ..., mesh_shape: _Optional[_Iterable[int]] = ..., mesh_axes: _Optional[_Iterable[str]] = ..., tensor_parallel_degree: _Optional[int] = ..., tensor_rules: _Optional[_Iterable[_Union[TensorShardingRule, _Mapping[_Any, _Any]]]] = ...) -> None: ...
 
 class KVPagePoolPlan(_message.Message):
     __slots__ = ("num_pages", "page_size", "max_concurrency")
@@ -334,7 +334,7 @@ class Program(_message.Message):
     sites: _containers.RepeatedCompositeFieldContainer[PlanSite]
     knobs: Knobs
     segments: _containers.RepeatedCompositeFieldContainer[Segment]
-    def __init__(self, name: _Optional[str] = ..., graph: _Optional[str] = ..., model: _Optional[str] = ..., artifact: _Optional[str] = ..., artifact_md5: _Optional[str] = ..., sites: _Optional[_Iterable[_Union[PlanSite, _Mapping]]] = ..., knobs: _Optional[_Union[Knobs, _Mapping]] = ..., segments: _Optional[_Iterable[_Union[Segment, _Mapping]]] = ...) -> None: ...
+    def __init__(self, name: _Optional[str] = ..., graph: _Optional[str] = ..., model: _Optional[str] = ..., artifact: _Optional[str] = ..., artifact_md5: _Optional[str] = ..., sites: _Optional[_Iterable[_Union[PlanSite, _Mapping[_Any, _Any]]]] = ..., knobs: _Optional[_Union[Knobs, _Mapping[_Any, _Any]]] = ..., segments: _Optional[_Iterable[_Union[Segment, _Mapping[_Any, _Any]]]] = ...) -> None: ...
 
 class PlanFile(_message.Message):
     __slots__ = ("artifact_md5", "tree_commit", "stats", "goal", "plan_hash", "speculation", "programs", "sharding", "kv_page_pool")
@@ -356,7 +356,7 @@ class PlanFile(_message.Message):
     programs: _containers.RepeatedCompositeFieldContainer[Program]
     sharding: ShardingPlan
     kv_page_pool: KVPagePoolPlan
-    def __init__(self, artifact_md5: _Optional[str] = ..., tree_commit: _Optional[str] = ..., stats: _Optional[_Union[PlanExecutionStats, _Mapping]] = ..., goal: _Optional[_Union[PlanGoal, str]] = ..., plan_hash: _Optional[str] = ..., speculation: _Optional[_Union[SpeculationPlan, _Mapping]] = ..., programs: _Optional[_Iterable[_Union[Program, _Mapping]]] = ..., sharding: _Optional[_Union[ShardingPlan, _Mapping]] = ..., kv_page_pool: _Optional[_Union[KVPagePoolPlan, _Mapping]] = ...) -> None: ...
+    def __init__(self, artifact_md5: _Optional[str] = ..., tree_commit: _Optional[str] = ..., stats: _Optional[_Union[PlanExecutionStats, _Mapping[_Any, _Any]]] = ..., goal: _Optional[_Union[PlanGoal, str]] = ..., plan_hash: _Optional[str] = ..., speculation: _Optional[_Union[SpeculationPlan, _Mapping[_Any, _Any]]] = ..., programs: _Optional[_Iterable[_Union[Program, _Mapping[_Any, _Any]]]] = ..., sharding: _Optional[_Union[ShardingPlan, _Mapping[_Any, _Any]]] = ..., kv_page_pool: _Optional[_Union[KVPagePoolPlan, _Mapping[_Any, _Any]]] = ...) -> None: ...
 
 class PlanExecutionStats(_message.Message):
     __slots__ = ("plan_hash", "knobs", "median_step_ms", "tokens_a_stream_a_step", "accepted_drafts_a_step", "checks", "per_card_peak_memory", "per_class_device_times", "decode_steps", "drafted_by_position", "accepted_by_position", "median_draft_ms", "median_verify_ms")
@@ -400,7 +400,7 @@ class PlanExecutionStats(_message.Message):
     accepted_by_position: _containers.RepeatedScalarFieldContainer[int]
     median_draft_ms: float
     median_verify_ms: float
-    def __init__(self, plan_hash: _Optional[str] = ..., knobs: _Optional[_Union[Knobs, _Mapping]] = ..., median_step_ms: _Optional[float] = ..., tokens_a_stream_a_step: _Optional[float] = ..., accepted_drafts_a_step: _Optional[float] = ..., checks: _Optional[_Mapping[str, bool]] = ..., per_card_peak_memory: _Optional[_Iterable[int]] = ..., per_class_device_times: _Optional[_Mapping[str, float]] = ..., decode_steps: _Optional[int] = ..., drafted_by_position: _Optional[_Iterable[int]] = ..., accepted_by_position: _Optional[_Iterable[int]] = ..., median_draft_ms: _Optional[float] = ..., median_verify_ms: _Optional[float] = ...) -> None: ...
+    def __init__(self, plan_hash: _Optional[str] = ..., knobs: _Optional[_Union[Knobs, _Mapping[_Any, _Any]]] = ..., median_step_ms: _Optional[float] = ..., tokens_a_stream_a_step: _Optional[float] = ..., accepted_drafts_a_step: _Optional[float] = ..., checks: _Optional[_Mapping[str, bool]] = ..., per_card_peak_memory: _Optional[_Iterable[int]] = ..., per_class_device_times: _Optional[_Mapping[str, float]] = ..., decode_steps: _Optional[int] = ..., drafted_by_position: _Optional[_Iterable[int]] = ..., accepted_by_position: _Optional[_Iterable[int]] = ..., median_draft_ms: _Optional[float] = ..., median_verify_ms: _Optional[float] = ...) -> None: ...
 
 class GoldenPrompt(_message.Message):
     __slots__ = ("ids", "tokens")
@@ -420,7 +420,7 @@ class GoldenFile(_message.Message):
     tokens_per_prompt: int
     source: str
     prompts: _containers.RepeatedCompositeFieldContainer[GoldenPrompt]
-    def __init__(self, format: _Optional[str] = ..., tokens_per_prompt: _Optional[int] = ..., source: _Optional[str] = ..., prompts: _Optional[_Iterable[_Union[GoldenPrompt, _Mapping]]] = ...) -> None: ...
+    def __init__(self, format: _Optional[str] = ..., tokens_per_prompt: _Optional[int] = ..., source: _Optional[str] = ..., prompts: _Optional[_Iterable[_Union[GoldenPrompt, _Mapping[_Any, _Any]]]] = ...) -> None: ...
 
 class SiteBytes(_message.Message):
     __slots__ = ("weights", "activations", "state")
@@ -464,7 +464,7 @@ class SiteRecord(_message.Message):
     rows: int
     dtype: str
     sinkhorn_supported: bool
-    def __init__(self, op: _Optional[str] = ..., site: _Optional[str] = ..., node: _Optional[str] = ..., shapes: _Optional[str] = ..., layer: _Optional[int] = ..., chosen: _Optional[str] = ..., source: _Optional[str] = ..., why: _Optional[str] = ..., fused: _Optional[bool] = ..., kernels: _Optional[_Iterable[str]] = ..., measured_us: _Optional[float] = ..., bytes: _Optional[_Union[SiteBytes, _Mapping]] = ..., rows: _Optional[int] = ..., dtype: _Optional[str] = ..., sinkhorn_supported: _Optional[bool] = ...) -> None: ...
+    def __init__(self, op: _Optional[str] = ..., site: _Optional[str] = ..., node: _Optional[str] = ..., shapes: _Optional[str] = ..., layer: _Optional[int] = ..., chosen: _Optional[str] = ..., source: _Optional[str] = ..., why: _Optional[str] = ..., fused: _Optional[bool] = ..., kernels: _Optional[_Iterable[str]] = ..., measured_us: _Optional[float] = ..., bytes: _Optional[_Union[SiteBytes, _Mapping[_Any, _Any]]] = ..., rows: _Optional[int] = ..., dtype: _Optional[str] = ..., sinkhorn_supported: _Optional[bool] = ...) -> None: ...
 
 class KernelCondition(_message.Message):
     __slots__ = ("max_rows", "exact_rows", "min_rows", "dtype", "require_sinkhorn_supported", "require_external_fact")
@@ -500,13 +500,13 @@ class KernelBody(_message.Message):
     kind: SiteKind
     condition: KernelCondition
     host: bool
-    def __init__(self, op: _Optional[str] = ..., name: _Optional[str] = ..., devices: _Optional[_Iterable[str]] = ..., numerics: _Optional[str] = ..., lowerable: _Optional[bool] = ..., kind: _Optional[_Union[SiteKind, str]] = ..., condition: _Optional[_Union[KernelCondition, _Mapping]] = ..., host: _Optional[bool] = ...) -> None: ...
+    def __init__(self, op: _Optional[str] = ..., name: _Optional[str] = ..., devices: _Optional[_Iterable[str]] = ..., numerics: _Optional[str] = ..., lowerable: _Optional[bool] = ..., kind: _Optional[_Union[SiteKind, str]] = ..., condition: _Optional[_Union[KernelCondition, _Mapping[_Any, _Any]]] = ..., host: _Optional[bool] = ...) -> None: ...
 
 class KernelCatalog(_message.Message):
     __slots__ = ("bodies",)
     BODIES_FIELD_NUMBER: _ClassVar[int]
     bodies: _containers.RepeatedCompositeFieldContainer[KernelBody]
-    def __init__(self, bodies: _Optional[_Iterable[_Union[KernelBody, _Mapping]]] = ...) -> None: ...
+    def __init__(self, bodies: _Optional[_Iterable[_Union[KernelBody, _Mapping[_Any, _Any]]]] = ...) -> None: ...
 
 class KernelRecord(_message.Message):
     __slots__ = ("knobs", "device", "gpu_capability", "sites")
@@ -518,7 +518,7 @@ class KernelRecord(_message.Message):
     device: str
     gpu_capability: str
     sites: _containers.RepeatedCompositeFieldContainer[SiteRecord]
-    def __init__(self, knobs: _Optional[_Union[Knobs, _Mapping]] = ..., device: _Optional[str] = ..., gpu_capability: _Optional[str] = ..., sites: _Optional[_Iterable[_Union[SiteRecord, _Mapping]]] = ...) -> None: ...
+    def __init__(self, knobs: _Optional[_Union[Knobs, _Mapping[_Any, _Any]]] = ..., device: _Optional[str] = ..., gpu_capability: _Optional[str] = ..., sites: _Optional[_Iterable[_Union[SiteRecord, _Mapping[_Any, _Any]]]] = ...) -> None: ...
 
 class Package(_message.Message):
     __slots__ = ("name", "key")
@@ -538,7 +538,7 @@ class CompileFailure(_message.Message):
     machine_kind: str
     software_version: str
     reason: str
-    def __init__(self, package: _Optional[_Union[Package, _Mapping]] = ..., machine_kind: _Optional[str] = ..., software_version: _Optional[str] = ..., reason: _Optional[str] = ...) -> None: ...
+    def __init__(self, package: _Optional[_Union[Package, _Mapping[_Any, _Any]]] = ..., machine_kind: _Optional[str] = ..., software_version: _Optional[str] = ..., reason: _Optional[str] = ...) -> None: ...
 
 class BodyCompileOutcome(_message.Message):
     __slots__ = ("op", "body", "machine_kind", "software_version", "compiled", "reason")
@@ -570,7 +570,7 @@ class PackageReport(_message.Message):
     failed: _containers.RepeatedCompositeFieldContainer[CompileFailure]
     machine_kind: str
     body_outcomes: _containers.RepeatedCompositeFieldContainer[BodyCompileOutcome]
-    def __init__(self, required: _Optional[_Iterable[_Union[Package, _Mapping]]] = ..., present: _Optional[_Iterable[_Union[Package, _Mapping]]] = ..., missing: _Optional[_Iterable[_Union[Package, _Mapping]]] = ..., failed: _Optional[_Iterable[_Union[CompileFailure, _Mapping]]] = ..., machine_kind: _Optional[str] = ..., body_outcomes: _Optional[_Iterable[_Union[BodyCompileOutcome, _Mapping]]] = ...) -> None: ...
+    def __init__(self, required: _Optional[_Iterable[_Union[Package, _Mapping[_Any, _Any]]]] = ..., present: _Optional[_Iterable[_Union[Package, _Mapping[_Any, _Any]]]] = ..., missing: _Optional[_Iterable[_Union[Package, _Mapping[_Any, _Any]]]] = ..., failed: _Optional[_Iterable[_Union[CompileFailure, _Mapping[_Any, _Any]]]] = ..., machine_kind: _Optional[str] = ..., body_outcomes: _Optional[_Iterable[_Union[BodyCompileOutcome, _Mapping[_Any, _Any]]]] = ...) -> None: ...
 
 class CallSite(_message.Message):
     __slots__ = ("op", "node", "site", "plan_site", "stats", "shapes", "rows", "dtype", "sinkhorn_supported", "row_counts", "body", "executed_bodies", "in_record", "measured", "body_reason")
@@ -604,7 +604,7 @@ class CallSite(_message.Message):
     in_record: bool
     measured: bool
     body_reason: str
-    def __init__(self, op: _Optional[str] = ..., node: _Optional[str] = ..., site: _Optional[str] = ..., plan_site: _Optional[_Union[PlanSite, _Mapping]] = ..., stats: _Optional[_Union[SiteExecutionStats, _Mapping]] = ..., shapes: _Optional[str] = ..., rows: _Optional[int] = ..., dtype: _Optional[str] = ..., sinkhorn_supported: _Optional[bool] = ..., row_counts: _Optional[_Iterable[int]] = ..., body: _Optional[str] = ..., executed_bodies: _Optional[_Iterable[_Union[ExecutedBody, _Mapping]]] = ..., in_record: _Optional[bool] = ..., measured: _Optional[bool] = ..., body_reason: _Optional[str] = ...) -> None: ...
+    def __init__(self, op: _Optional[str] = ..., node: _Optional[str] = ..., site: _Optional[str] = ..., plan_site: _Optional[_Union[PlanSite, _Mapping[_Any, _Any]]] = ..., stats: _Optional[_Union[SiteExecutionStats, _Mapping[_Any, _Any]]] = ..., shapes: _Optional[str] = ..., rows: _Optional[int] = ..., dtype: _Optional[str] = ..., sinkhorn_supported: _Optional[bool] = ..., row_counts: _Optional[_Iterable[int]] = ..., body: _Optional[str] = ..., executed_bodies: _Optional[_Iterable[_Union[ExecutedBody, _Mapping[_Any, _Any]]]] = ..., in_record: _Optional[bool] = ..., measured: _Optional[bool] = ..., body_reason: _Optional[str] = ...) -> None: ...
 
 class Value(_message.Message):
     __slots__ = ("name", "kind", "resident")
@@ -634,7 +634,7 @@ class Segment(_message.Message):
     reads: _containers.RepeatedCompositeFieldContainer[Value]
     writes: _containers.RepeatedCompositeFieldContainer[Value]
     package_key: str
-    def __init__(self, name: _Optional[str] = ..., host: _Optional[bool] = ..., call_sites: _Optional[_Iterable[_Union[CallSite, _Mapping]]] = ..., total_measured_time_us: _Optional[float] = ..., run: _Optional[_Union[SegmentRun, str]] = ..., reads: _Optional[_Iterable[_Union[Value, _Mapping]]] = ..., writes: _Optional[_Iterable[_Union[Value, _Mapping]]] = ..., package_key: _Optional[str] = ...) -> None: ...
+    def __init__(self, name: _Optional[str] = ..., host: _Optional[bool] = ..., call_sites: _Optional[_Iterable[_Union[CallSite, _Mapping[_Any, _Any]]]] = ..., total_measured_time_us: _Optional[float] = ..., run: _Optional[_Union[SegmentRun, str]] = ..., reads: _Optional[_Iterable[_Union[Value, _Mapping[_Any, _Any]]]] = ..., writes: _Optional[_Iterable[_Union[Value, _Mapping[_Any, _Any]]]] = ..., package_key: _Optional[str] = ...) -> None: ...
 
 class PlanKnob(_message.Message):
     __slots__ = ("name", "value", "compiled_in")
@@ -700,7 +700,7 @@ class ModelTree(_message.Message):
     differing_call_sites: int
     unmeasured_call_sites: int
     goal: PlanGoal
-    def __init__(self, model: _Optional[str] = ..., segments: _Optional[_Iterable[_Union[Segment, _Mapping]]] = ..., planned_call_sites: _Optional[int] = ..., knobs: _Optional[_Iterable[_Union[PlanKnob, _Mapping]]] = ..., artifact_md5: _Optional[str] = ..., tree_commit: _Optional[str] = ..., unmatched_plan_sites: _Optional[_Iterable[_Union[PlanSite, _Mapping]]] = ..., stats: _Optional[_Union[PlanExecutionStats, _Mapping]] = ..., total_measured_time_us: _Optional[float] = ..., measured_call_sites: _Optional[int] = ..., unmatched_measurements: _Optional[_Iterable[_Union[PlanSite, _Mapping]]] = ..., slowest_call_sites: _Optional[_Iterable[_Union[SlowestCallSite, _Mapping]]] = ..., total_call_sites: _Optional[int] = ..., has_plan: _Optional[bool] = ..., has_measurements: _Optional[bool] = ..., differing_call_sites: _Optional[int] = ..., unmeasured_call_sites: _Optional[int] = ..., goal: _Optional[_Union[PlanGoal, str]] = ...) -> None: ...
+    def __init__(self, model: _Optional[str] = ..., segments: _Optional[_Iterable[_Union[Segment, _Mapping[_Any, _Any]]]] = ..., planned_call_sites: _Optional[int] = ..., knobs: _Optional[_Iterable[_Union[PlanKnob, _Mapping[_Any, _Any]]]] = ..., artifact_md5: _Optional[str] = ..., tree_commit: _Optional[str] = ..., unmatched_plan_sites: _Optional[_Iterable[_Union[PlanSite, _Mapping[_Any, _Any]]]] = ..., stats: _Optional[_Union[PlanExecutionStats, _Mapping[_Any, _Any]]] = ..., total_measured_time_us: _Optional[float] = ..., measured_call_sites: _Optional[int] = ..., unmatched_measurements: _Optional[_Iterable[_Union[PlanSite, _Mapping[_Any, _Any]]]] = ..., slowest_call_sites: _Optional[_Iterable[_Union[SlowestCallSite, _Mapping[_Any, _Any]]]] = ..., total_call_sites: _Optional[int] = ..., has_plan: _Optional[bool] = ..., has_measurements: _Optional[bool] = ..., differing_call_sites: _Optional[int] = ..., unmeasured_call_sites: _Optional[int] = ..., goal: _Optional[_Union[PlanGoal, str]] = ...) -> None: ...
 
 class PromptEquivalence(_message.Message):
     __slots__ = ("prompt_index", "input_ids", "reference_tokens", "optimized_tokens", "equivalent", "mismatch_position", "reference_token", "optimized_token")
@@ -760,4 +760,4 @@ class PlanEquivalenceReport(_message.Message):
     optimized_observed_bodies: _containers.RepeatedScalarFieldContainer[str]
     prompts: _containers.RepeatedCompositeFieldContainer[PromptEquivalence]
     timing: EquivalenceTiming
-    def __init__(self, equivalent: _Optional[bool] = ..., discrepancy: _Optional[str] = ..., reference_plan_hash: _Optional[str] = ..., optimized_plan_hash: _Optional[str] = ..., target_op: _Optional[str] = ..., reference_body: _Optional[str] = ..., optimized_body: _Optional[str] = ..., reference_observed_bodies: _Optional[_Iterable[str]] = ..., optimized_observed_bodies: _Optional[_Iterable[str]] = ..., prompts: _Optional[_Iterable[_Union[PromptEquivalence, _Mapping]]] = ..., timing: _Optional[_Union[EquivalenceTiming, _Mapping]] = ...) -> None: ...
+    def __init__(self, equivalent: _Optional[bool] = ..., discrepancy: _Optional[str] = ..., reference_plan_hash: _Optional[str] = ..., optimized_plan_hash: _Optional[str] = ..., target_op: _Optional[str] = ..., reference_body: _Optional[str] = ..., optimized_body: _Optional[str] = ..., reference_observed_bodies: _Optional[_Iterable[str]] = ..., optimized_observed_bodies: _Optional[_Iterable[str]] = ..., prompts: _Optional[_Iterable[_Union[PromptEquivalence, _Mapping[_Any, _Any]]]] = ..., timing: _Optional[_Union[EquivalenceTiming, _Mapping[_Any, _Any]]] = ...) -> None: ...

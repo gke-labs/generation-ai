@@ -17,7 +17,7 @@ from google.protobuf.internal import enum_type_wrapper as _enum_type_wrapper
 from google.protobuf import descriptor as _descriptor
 from google.protobuf import message as _message
 from collections.abc import Iterable as _Iterable, Mapping as _Mapping
-from typing import ClassVar as _ClassVar, Optional as _Optional, Union as _Union
+from typing import Any as _Any, ClassVar as _ClassVar, Optional as _Optional, Union as _Union
 
 DESCRIPTOR: _descriptor.FileDescriptor
 
@@ -66,7 +66,7 @@ class CreateSessionRequest(_message.Message):
     device: str
     model: str
     mesh: MeshSpec
-    def __init__(self, device: _Optional[str] = ..., model: _Optional[str] = ..., mesh: _Optional[_Union[MeshSpec, _Mapping]] = ...) -> None: ...
+    def __init__(self, device: _Optional[str] = ..., model: _Optional[str] = ..., mesh: _Optional[_Union[MeshSpec, _Mapping[_Any, _Any]]] = ...) -> None: ...
 
 class CreateSessionResponse(_message.Message):
     __slots__ = ("session_id", "device", "mesh")
@@ -76,7 +76,7 @@ class CreateSessionResponse(_message.Message):
     session_id: str
     device: str
     mesh: MeshSpec
-    def __init__(self, session_id: _Optional[str] = ..., device: _Optional[str] = ..., mesh: _Optional[_Union[MeshSpec, _Mapping]] = ...) -> None: ...
+    def __init__(self, session_id: _Optional[str] = ..., device: _Optional[str] = ..., mesh: _Optional[_Union[MeshSpec, _Mapping[_Any, _Any]]] = ...) -> None: ...
 
 class CloseSessionRequest(_message.Message):
     __slots__ = ("session_id",)
@@ -110,7 +110,7 @@ class PutTensorResponse(_message.Message):
     __slots__ = ("tensor",)
     TENSOR_FIELD_NUMBER: _ClassVar[int]
     tensor: TensorMeta
-    def __init__(self, tensor: _Optional[_Union[TensorMeta, _Mapping]] = ...) -> None: ...
+    def __init__(self, tensor: _Optional[_Union[TensorMeta, _Mapping[_Any, _Any]]] = ...) -> None: ...
 
 class GetTensorRequest(_message.Message):
     __slots__ = ("session_id", "handle")
@@ -126,7 +126,7 @@ class GetTensorResponse(_message.Message):
     DATA_FIELD_NUMBER: _ClassVar[int]
     tensor: TensorMeta
     data: bytes
-    def __init__(self, tensor: _Optional[_Union[TensorMeta, _Mapping]] = ..., data: _Optional[bytes] = ...) -> None: ...
+    def __init__(self, tensor: _Optional[_Union[TensorMeta, _Mapping[_Any, _Any]]] = ..., data: _Optional[bytes] = ...) -> None: ...
 
 class OpArg(_message.Message):
     __slots__ = ("tensor_handle", "bool_val", "int_val", "float_val", "string_val", "none_val", "dtype_val", "device_val", "memory_format_val", "layout_val", "sequence_val", "value_slot")
@@ -154,7 +154,7 @@ class OpArg(_message.Message):
     layout_val: str
     sequence_val: OpArgList
     value_slot: int
-    def __init__(self, tensor_handle: _Optional[int] = ..., bool_val: _Optional[bool] = ..., int_val: _Optional[int] = ..., float_val: _Optional[float] = ..., string_val: _Optional[str] = ..., none_val: _Optional[bool] = ..., dtype_val: _Optional[str] = ..., device_val: _Optional[str] = ..., memory_format_val: _Optional[str] = ..., layout_val: _Optional[str] = ..., sequence_val: _Optional[_Union[OpArgList, _Mapping]] = ..., value_slot: _Optional[int] = ...) -> None: ...
+    def __init__(self, tensor_handle: _Optional[int] = ..., bool_val: _Optional[bool] = ..., int_val: _Optional[int] = ..., float_val: _Optional[float] = ..., string_val: _Optional[str] = ..., none_val: _Optional[bool] = ..., dtype_val: _Optional[str] = ..., device_val: _Optional[str] = ..., memory_format_val: _Optional[str] = ..., layout_val: _Optional[str] = ..., sequence_val: _Optional[_Union[OpArgList, _Mapping[_Any, _Any]]] = ..., value_slot: _Optional[int] = ...) -> None: ...
 
 class OpArgList(_message.Message):
     __slots__ = ("items", "is_tuple")
@@ -162,7 +162,7 @@ class OpArgList(_message.Message):
     IS_TUPLE_FIELD_NUMBER: _ClassVar[int]
     items: _containers.RepeatedCompositeFieldContainer[OpArg]
     is_tuple: bool
-    def __init__(self, items: _Optional[_Iterable[_Union[OpArg, _Mapping]]] = ..., is_tuple: _Optional[bool] = ...) -> None: ...
+    def __init__(self, items: _Optional[_Iterable[_Union[OpArg, _Mapping[_Any, _Any]]]] = ..., is_tuple: _Optional[bool] = ...) -> None: ...
 
 class NamedOpArg(_message.Message):
     __slots__ = ("name", "value")
@@ -170,7 +170,7 @@ class NamedOpArg(_message.Message):
     VALUE_FIELD_NUMBER: _ClassVar[int]
     name: str
     value: OpArg
-    def __init__(self, name: _Optional[str] = ..., value: _Optional[_Union[OpArg, _Mapping]] = ...) -> None: ...
+    def __init__(self, name: _Optional[str] = ..., value: _Optional[_Union[OpArg, _Mapping[_Any, _Any]]] = ...) -> None: ...
 
 class RunOpRequest(_message.Message):
     __slots__ = ("session_id", "op", "args", "kwargs", "free_handles")
@@ -184,7 +184,7 @@ class RunOpRequest(_message.Message):
     args: _containers.RepeatedCompositeFieldContainer[OpArg]
     kwargs: _containers.RepeatedCompositeFieldContainer[NamedOpArg]
     free_handles: _containers.RepeatedScalarFieldContainer[int]
-    def __init__(self, session_id: _Optional[str] = ..., op: _Optional[str] = ..., args: _Optional[_Iterable[_Union[OpArg, _Mapping]]] = ..., kwargs: _Optional[_Iterable[_Union[NamedOpArg, _Mapping]]] = ..., free_handles: _Optional[_Iterable[int]] = ...) -> None: ...
+    def __init__(self, session_id: _Optional[str] = ..., op: _Optional[str] = ..., args: _Optional[_Iterable[_Union[OpArg, _Mapping[_Any, _Any]]]] = ..., kwargs: _Optional[_Iterable[_Union[NamedOpArg, _Mapping[_Any, _Any]]]] = ..., free_handles: _Optional[_Iterable[int]] = ...) -> None: ...
 
 class OpResult(_message.Message):
     __slots__ = ("tensor", "bool_val", "int_val", "float_val", "string_val", "none_val", "sequence_val")
@@ -202,7 +202,7 @@ class OpResult(_message.Message):
     string_val: str
     none_val: bool
     sequence_val: OpResultList
-    def __init__(self, tensor: _Optional[_Union[TensorMeta, _Mapping]] = ..., bool_val: _Optional[bool] = ..., int_val: _Optional[int] = ..., float_val: _Optional[float] = ..., string_val: _Optional[str] = ..., none_val: _Optional[bool] = ..., sequence_val: _Optional[_Union[OpResultList, _Mapping]] = ...) -> None: ...
+    def __init__(self, tensor: _Optional[_Union[TensorMeta, _Mapping[_Any, _Any]]] = ..., bool_val: _Optional[bool] = ..., int_val: _Optional[int] = ..., float_val: _Optional[float] = ..., string_val: _Optional[str] = ..., none_val: _Optional[bool] = ..., sequence_val: _Optional[_Union[OpResultList, _Mapping[_Any, _Any]]] = ...) -> None: ...
 
 class OpResultList(_message.Message):
     __slots__ = ("items", "is_tuple")
@@ -210,13 +210,13 @@ class OpResultList(_message.Message):
     IS_TUPLE_FIELD_NUMBER: _ClassVar[int]
     items: _containers.RepeatedCompositeFieldContainer[OpResult]
     is_tuple: bool
-    def __init__(self, items: _Optional[_Iterable[_Union[OpResult, _Mapping]]] = ..., is_tuple: _Optional[bool] = ...) -> None: ...
+    def __init__(self, items: _Optional[_Iterable[_Union[OpResult, _Mapping[_Any, _Any]]]] = ..., is_tuple: _Optional[bool] = ...) -> None: ...
 
 class RunOpResponse(_message.Message):
     __slots__ = ("result",)
     RESULT_FIELD_NUMBER: _ClassVar[int]
     result: OpResult
-    def __init__(self, result: _Optional[_Union[OpResult, _Mapping]] = ...) -> None: ...
+    def __init__(self, result: _Optional[_Union[OpResult, _Mapping[_Any, _Any]]] = ...) -> None: ...
 
 class FreeTensorsRequest(_message.Message):
     __slots__ = ("session_id", "handles")
@@ -254,7 +254,7 @@ class FunctionOp(_message.Message):
     args: _containers.RepeatedCompositeFieldContainer[OpArg]
     kwargs: _containers.RepeatedCompositeFieldContainer[NamedOpArg]
     unpack_outputs: int
-    def __init__(self, op: _Optional[str] = ..., args: _Optional[_Iterable[_Union[OpArg, _Mapping]]] = ..., kwargs: _Optional[_Iterable[_Union[NamedOpArg, _Mapping]]] = ..., unpack_outputs: _Optional[int] = ...) -> None: ...
+    def __init__(self, op: _Optional[str] = ..., args: _Optional[_Iterable[_Union[OpArg, _Mapping[_Any, _Any]]]] = ..., kwargs: _Optional[_Iterable[_Union[NamedOpArg, _Mapping[_Any, _Any]]]] = ..., unpack_outputs: _Optional[int] = ...) -> None: ...
 
 class DefineFunctionRequest(_message.Message):
     __slots__ = ("session_id", "name", "num_inputs", "ops", "output_slots")
@@ -268,7 +268,7 @@ class DefineFunctionRequest(_message.Message):
     num_inputs: int
     ops: _containers.RepeatedCompositeFieldContainer[FunctionOp]
     output_slots: _containers.RepeatedScalarFieldContainer[int]
-    def __init__(self, session_id: _Optional[str] = ..., name: _Optional[str] = ..., num_inputs: _Optional[int] = ..., ops: _Optional[_Iterable[_Union[FunctionOp, _Mapping]]] = ..., output_slots: _Optional[_Iterable[int]] = ...) -> None: ...
+    def __init__(self, session_id: _Optional[str] = ..., name: _Optional[str] = ..., num_inputs: _Optional[int] = ..., ops: _Optional[_Iterable[_Union[FunctionOp, _Mapping[_Any, _Any]]]] = ..., output_slots: _Optional[_Iterable[int]] = ...) -> None: ...
 
 class DefineFunctionResponse(_message.Message):
     __slots__ = ("handle", "name", "num_inputs", "num_outputs")
@@ -298,7 +298,7 @@ class CallFunctionResponse(_message.Message):
     __slots__ = ("outputs",)
     OUTPUTS_FIELD_NUMBER: _ClassVar[int]
     outputs: _containers.RepeatedCompositeFieldContainer[TensorMeta]
-    def __init__(self, outputs: _Optional[_Iterable[_Union[TensorMeta, _Mapping]]] = ...) -> None: ...
+    def __init__(self, outputs: _Optional[_Iterable[_Union[TensorMeta, _Mapping[_Any, _Any]]]] = ...) -> None: ...
 
 class LoadCompiledFunctionRequest(_message.Message):
     __slots__ = ("session_id", "name", "model", "package_key")
@@ -352,7 +352,7 @@ class NamedTensorMeta(_message.Message):
     TENSOR_FIELD_NUMBER: _ClassVar[int]
     name: str
     tensor: TensorMeta
-    def __init__(self, name: _Optional[str] = ..., tensor: _Optional[_Union[TensorMeta, _Mapping]] = ...) -> None: ...
+    def __init__(self, name: _Optional[str] = ..., tensor: _Optional[_Union[TensorMeta, _Mapping[_Any, _Any]]] = ...) -> None: ...
 
 class FunctionInfo(_message.Message):
     __slots__ = ("handle", "name", "num_inputs", "num_outputs")
@@ -376,13 +376,13 @@ class LoadModelWeightsRequest(_message.Message):
     artifact: str
     tensor_names: _containers.RepeatedScalarFieldContainer[str]
     blobs: _containers.RepeatedCompositeFieldContainer[WeightBlob]
-    def __init__(self, session_id: _Optional[str] = ..., artifact: _Optional[str] = ..., tensor_names: _Optional[_Iterable[str]] = ..., blobs: _Optional[_Iterable[_Union[WeightBlob, _Mapping]]] = ...) -> None: ...
+    def __init__(self, session_id: _Optional[str] = ..., artifact: _Optional[str] = ..., tensor_names: _Optional[_Iterable[str]] = ..., blobs: _Optional[_Iterable[_Union[WeightBlob, _Mapping[_Any, _Any]]]] = ...) -> None: ...
 
 class LoadModelWeightsResponse(_message.Message):
     __slots__ = ("weights",)
     WEIGHTS_FIELD_NUMBER: _ClassVar[int]
     weights: _containers.RepeatedCompositeFieldContainer[NamedTensorMeta]
-    def __init__(self, weights: _Optional[_Iterable[_Union[NamedTensorMeta, _Mapping]]] = ...) -> None: ...
+    def __init__(self, weights: _Optional[_Iterable[_Union[NamedTensorMeta, _Mapping[_Any, _Any]]]] = ...) -> None: ...
 
 class GetSessionStatsRequest(_message.Message):
     __slots__ = ("session_id",)
@@ -432,7 +432,7 @@ class GetSessionStatsResponse(_message.Message):
     live_functions: int
     tiers: _containers.RepeatedCompositeFieldContainer[TierOccupancyInfo]
     functions: _containers.RepeatedCompositeFieldContainer[FunctionStatsInfo]
-    def __init__(self, session_id: _Optional[str] = ..., device: _Optional[str] = ..., live_tensors: _Optional[int] = ..., live_functions: _Optional[int] = ..., tiers: _Optional[_Iterable[_Union[TierOccupancyInfo, _Mapping]]] = ..., functions: _Optional[_Iterable[_Union[FunctionStatsInfo, _Mapping]]] = ...) -> None: ...
+    def __init__(self, session_id: _Optional[str] = ..., device: _Optional[str] = ..., live_tensors: _Optional[int] = ..., live_functions: _Optional[int] = ..., tiers: _Optional[_Iterable[_Union[TierOccupancyInfo, _Mapping[_Any, _Any]]]] = ..., functions: _Optional[_Iterable[_Union[FunctionStatsInfo, _Mapping[_Any, _Any]]]] = ...) -> None: ...
 
 class MemoryTierInfo(_message.Message):
     __slots__ = ("tier", "used_bytes", "budget_bytes", "handle_count", "evictions", "faults")
@@ -464,7 +464,7 @@ class GetWorkerStatusResponse(_message.Message):
     active_sessions: int
     shared_device_weights: int
     tiers: _containers.RepeatedCompositeFieldContainer[MemoryTierInfo]
-    def __init__(self, device: _Optional[str] = ..., active_sessions: _Optional[int] = ..., shared_device_weights: _Optional[int] = ..., tiers: _Optional[_Iterable[_Union[MemoryTierInfo, _Mapping]]] = ...) -> None: ...
+    def __init__(self, device: _Optional[str] = ..., active_sessions: _Optional[int] = ..., shared_device_weights: _Optional[int] = ..., tiers: _Optional[_Iterable[_Union[MemoryTierInfo, _Mapping[_Any, _Any]]]] = ...) -> None: ...
 
 class NamedTensorHandle(_message.Message):
     __slots__ = ("name", "handle")
@@ -508,7 +508,7 @@ class SaveModelWeightsRequest(_message.Message):
     safetensors_metadata: _containers.RepeatedCompositeFieldContainer[ArtifactAnnotation]
     annotations: _containers.RepeatedCompositeFieldContainer[ArtifactAnnotation]
     base_artifact: str
-    def __init__(self, session_id: _Optional[str] = ..., artifact: _Optional[str] = ..., tensors: _Optional[_Iterable[_Union[NamedTensorHandle, _Mapping]]] = ..., weights_filename: _Optional[str] = ..., files: _Optional[_Iterable[_Union[ArtifactFile, _Mapping]]] = ..., safetensors_metadata: _Optional[_Iterable[_Union[ArtifactAnnotation, _Mapping]]] = ..., annotations: _Optional[_Iterable[_Union[ArtifactAnnotation, _Mapping]]] = ..., base_artifact: _Optional[str] = ...) -> None: ...
+    def __init__(self, session_id: _Optional[str] = ..., artifact: _Optional[str] = ..., tensors: _Optional[_Iterable[_Union[NamedTensorHandle, _Mapping[_Any, _Any]]]] = ..., weights_filename: _Optional[str] = ..., files: _Optional[_Iterable[_Union[ArtifactFile, _Mapping[_Any, _Any]]]] = ..., safetensors_metadata: _Optional[_Iterable[_Union[ArtifactAnnotation, _Mapping[_Any, _Any]]]] = ..., annotations: _Optional[_Iterable[_Union[ArtifactAnnotation, _Mapping[_Any, _Any]]]] = ..., base_artifact: _Optional[str] = ...) -> None: ...
 
 class SaveModelWeightsResponse(_message.Message):
     __slots__ = ("artifact", "digest", "commit", "tensor_count", "total_bytes", "weights_digest", "weights_bytes")
@@ -542,4 +542,4 @@ class ShardTensorResponse(_message.Message):
     __slots__ = ("tensor",)
     TENSOR_FIELD_NUMBER: _ClassVar[int]
     tensor: TensorMeta
-    def __init__(self, tensor: _Optional[_Union[TensorMeta, _Mapping]] = ...) -> None: ...
+    def __init__(self, tensor: _Optional[_Union[TensorMeta, _Mapping[_Any, _Any]]] = ...) -> None: ...
