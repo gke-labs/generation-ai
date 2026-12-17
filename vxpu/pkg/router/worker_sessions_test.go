@@ -68,7 +68,7 @@ func TestWorkerSessions_RestartRecovery(t *testing.T) {
 
 	worker := newFakeTensorWorker()
 	workerAddr := startFakeWorkerServer(t, worker)
-	agentSrv := &workerTestAgent{endpoint: workerAddr}
+	agentSrv := &fakeAgent{endpoint: workerAddr}
 
 	clientset := newRunningWorkerPodClientset(podIP)
 	dynClient := newFakeWorkerSessionDynamicClient()
@@ -183,7 +183,7 @@ func TestWorkerSessions_ReconcileAndPrune(t *testing.T) {
 	worker2.nextSessID = 100
 	addr2 := startFakeWorkerServer(t, worker2)
 
-	agentSrv := &workerTestAgent{endpoint: addr1}
+	agentSrv := &fakeAgent{endpoint: addr1}
 	clientset := newRunningWorkerPodClientset(podIP)
 
 	var clockMu sync.Mutex
@@ -426,7 +426,7 @@ func TestWorkerEndpoints_PrunePreservesLiveModelServingExecutor(t *testing.T) {
 
 	execSrv := newFakeTensorWorker()
 	execAddr := startFakeWorkerServer(t, execSrv)
-	agentAddr := startWorkerTestAgent(t, &workerTestAgent{endpoint: execAddr})
+	agentAddr := startAgent(t, &fakeAgent{endpoint: execAddr})
 	agentHost, agentPortStr, err := net.SplitHostPort(agentAddr)
 	if err != nil {
 		t.Fatalf("SplitHostPort(%q): %v", agentAddr, err)
@@ -482,7 +482,7 @@ func TestWorkerSessions_LocalAgentInMemory(t *testing.T) {
 	ctx := t.Context()
 	worker := newFakeTensorWorker()
 	workerAddr := startFakeWorkerServer(t, worker)
-	agentAddr := startWorkerTestAgent(t, &workerTestAgent{endpoint: workerAddr})
+	agentAddr := startAgent(t, &fakeAgent{endpoint: workerAddr})
 
 	dynClient := newFakeWorkerSessionDynamicClient()
 	srv := NewServer(nil, "", "", "")
@@ -525,7 +525,7 @@ func TestWorkerSessions_PendingDeleteNoResurrection(t *testing.T) {
 
 	worker := newFakeTensorWorker()
 	workerAddr := startFakeWorkerServer(t, worker)
-	agentSrv := &workerTestAgent{endpoint: workerAddr}
+	agentSrv := &fakeAgent{endpoint: workerAddr}
 
 	clientset := newRunningWorkerPodClientset(podIP)
 	dynClient := newFakeWorkerSessionDynamicClient()
@@ -585,7 +585,7 @@ func TestWorkerSessions_ReplaceStaleSpecOnAlreadyExists(t *testing.T) {
 
 	worker := newFakeTensorWorker()
 	workerAddr := startFakeWorkerServer(t, worker)
-	agentSrv := &workerTestAgent{endpoint: workerAddr}
+	agentSrv := &fakeAgent{endpoint: workerAddr}
 
 	clientset := newRunningWorkerPodClientset(podIP)
 	dynClient := newFakeWorkerSessionDynamicClient()
@@ -674,7 +674,7 @@ func TestWorkerSessions_ConcurrentCreateNotEvictedByReconcile(t *testing.T) {
 
 	worker := newFakeTensorWorker()
 	workerAddr := startFakeWorkerServer(t, worker)
-	agentSrv := &workerTestAgent{endpoint: workerAddr}
+	agentSrv := &fakeAgent{endpoint: workerAddr}
 
 	clientset := newRunningWorkerPodClientset(podIP)
 	baseDyn := newFakeWorkerSessionDynamicClient()

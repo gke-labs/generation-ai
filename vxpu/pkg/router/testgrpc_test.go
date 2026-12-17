@@ -33,22 +33,35 @@ import (
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
 )
 
-// startTestGRPC binds an ephemeral localhost TCP port, registers services on a
-// new gRPC server, starts serving, and stops the server during test cleanup.
-func startTestGRPC(t *testing.T, register func(*grpc.Server)) string {
+// startStoppableTestGRPC binds an ephemeral localhost TCP port, registers
+// services on a new gRPC server, starts serving, and returns its address and an
+// idempotent stop function. The stop function also runs during test cleanup.
+func startStoppableTestGRPC(t *testing.T, register func(*grpc.Server), opts ...grpc.ServerOption) (string, func()) {
 	t.Helper()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("net.Listen: %v", err)
 	}
-	srv := grpc.NewServer()
+	srv := grpc.NewServer(opts...)
 	register(srv)
 	go func() { _ = srv.Serve(lis) }()
-	t.Cleanup(func() {
-		srv.Stop()
-		_ = lis.Close()
-	})
-	return lis.Addr().String()
+	var once sync.Once
+	stop := func() {
+		once.Do(func() {
+			srv.Stop()
+			_ = lis.Close()
+		})
+	}
+	t.Cleanup(stop)
+	return lis.Addr().String(), stop
+}
+
+// startTestGRPC binds an ephemeral localhost TCP port, registers services on a
+// new gRPC server, starts serving, and stops the server during test cleanup.
+func startTestGRPC(t *testing.T, register func(*grpc.Server), opts ...grpc.ServerOption) string {
+	t.Helper()
+	addr, _ := startStoppableTestGRPC(t, register, opts...)
+	return addr
 }
 
 // startExecutor serves a fake executor on a local port.
@@ -60,11 +73,11 @@ func startExecutor(t *testing.T, executor pb.ExecutorServer) string {
 }
 
 // startAgent serves a fake agent on a local port.
-func startAgent(t *testing.T, agent pb.AgentServer) string {
+func startAgent(t *testing.T, agent pb.AgentServer, opts ...grpc.ServerOption) string {
 	t.Helper()
 	return startTestGRPC(t, func(s *grpc.Server) {
 		pb.RegisterAgentServer(s, agent)
-	})
+	}, opts...)
 }
 
 // startCompiler serves a fake compiler and a serving gRPC health endpoint on a
@@ -108,6 +121,7 @@ type fakeAgent struct {
 	compilerAddr        string
 	softwareVersion     string
 	processStatus       *pb.ProcessStatus
+	postStartStatus     *pb.ProcessStatus
 	startCalls          []*pb.StartProcessRequest
 	stopCalls           []*pb.StopProcessRequest
 	startErrors         []error
@@ -120,6 +134,18 @@ type fakeAgent struct {
 	stagePkgErrors      []error
 	onStart             func(context.Context, *pb.StartProcessRequest) error
 	onStage             func(*pb.StagePackagesRequest) error
+}
+
+func (f *fakeAgent) setEndpoint(ep string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.endpoint = ep
+}
+
+func (f *fakeAgent) setStatus(st *pb.ProcessStatus) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.processStatus = st
 }
 
 func (f *fakeAgent) DescribeMachine(_ context.Context, _ *pb.DescribeMachineRequest) (*pb.Probe, error) {
@@ -164,7 +190,11 @@ func (f *fakeAgent) StartProcess(ctx context.Context, req *pb.StartProcessReques
 		Pid:      1234,
 		Endpoint: ep,
 	}
-	f.processStatus = pst
+	if f.postStartStatus != nil {
+		f.processStatus = f.postStartStatus
+	} else {
+		f.processStatus = pst
+	}
 	return &pb.StartProcessResponse{Status: pst}, nil
 }
 

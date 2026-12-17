@@ -52,7 +52,7 @@ type podWorkerInstance struct {
 	podIP     string
 	worker    *fakeTensorWorker
 	addr      string
-	agent     *workerTestAgent
+	agent     *fakeAgent
 	agentAddr string
 }
 
@@ -87,8 +87,8 @@ func (h *multiPodWorkerHarness) ensurePodInstance(podName string) *podWorkerInst
 		h.configure(podName, w)
 	}
 	addr := startFakeWorkerServer(h.t, w)
-	ag := &workerTestAgent{endpoint: addr}
-	agentAddr := startWorkerTestAgent(h.t, ag)
+	ag := &fakeAgent{endpoint: addr}
+	agentAddr := startAgent(h.t, ag)
 	podIP := fmt.Sprintf("10.244.9.%d", h.nextOctet)
 	h.nextOctet++
 	inst := &podWorkerInstance{podName: podName, podIP: podIP, worker: w, addr: addr, agent: ag, agentAddr: agentAddr}
@@ -420,7 +420,7 @@ func TestWorkerMultiplex_IdleExpiryAndLiveProbeReclamation(t *testing.T) {
 	ctx := t.Context()
 	worker := newFakeTensorWorker()
 	workerAddr := startFakeWorkerServer(t, worker)
-	agentAddr := startWorkerTestAgent(t, &workerTestAgent{endpoint: workerAddr})
+	agentAddr := startAgent(t, &fakeAgent{endpoint: workerAddr})
 
 	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
 	srv := NewServer(nil, "", "", "")
@@ -587,17 +587,12 @@ func TestWorkerMultiplex_CrashedWorkerRecoveryAndSlowProbeSpill(t *testing.T) {
 
 	t.Run("crashed subprocess recovers in local --agent mode", func(t *testing.T) {
 		deadWorker := newFakeTensorWorker()
-		deadLis, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		deadSrv := grpc.NewServer()
-		pb.RegisterTensorWorkerServer(deadSrv, deadWorker)
-		go func() { _ = deadSrv.Serve(deadLis) }()
-		deadAddr := deadLis.Addr().String()
+		deadAddr, stopDead := startStoppableTestGRPC(t, func(s *grpc.Server) {
+			pb.RegisterTensorWorkerServer(s, deadWorker)
+		})
 
-		ag := &workerTestAgent{endpoint: deadAddr}
-		agentAddr := startWorkerTestAgent(t, ag)
+		ag := &fakeAgent{endpoint: deadAddr}
+		agentAddr := startAgent(t, ag)
 		srv := NewServer(nil, "", "", "")
 		srv.UseLocalAgent(agentAddr)
 		srv.workerStatusTimeout = 200 * time.Millisecond
@@ -609,7 +604,7 @@ func TestWorkerMultiplex_CrashedWorkerRecoveryAndSlowProbeSpill(t *testing.T) {
 		if _, err := client.CreateSession(ctx, &pb.CreateSessionRequest{Device: "cuda"}); err != nil {
 			t.Fatalf("CreateSession(1): %v", err)
 		}
-		deadSrv.Stop()
+		stopDead()
 		respawned := newFakeTensorWorker()
 		respawnedAddr := startFakeWorkerServer(t, respawned)
 		ag.setEndpoint(respawnedAddr)
