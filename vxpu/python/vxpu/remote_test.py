@@ -243,15 +243,37 @@ class TestRemoteFrontend(unittest.TestCase):
             orig_count = torch.cuda.device_count
             orig_lazy = getattr(torch.cuda, "_lazy_init")
             orig_bf16 = torch.cuda.is_bf16_supported
+            orig_capturing = torch.cuda.is_current_stream_capturing
             orig_seed = torch.cuda.manual_seed
             orig_rand_seed = torch.cuda.random.manual_seed
+            orig_accel_idx = torch.accelerator.current_device_index
+            orig_accel_set = torch.accelerator.set_device_index
+            orig_accel_stream = torch.accelerator.current_stream
+            orig_accel_sync = torch.accelerator.synchronize
+            orig_accel_empty = torch.accelerator.empty_cache
 
             with remote.enable(router=self.addr, device="cpu") as sess:
                 self.assertIs(remote.active_session(), sess)
                 self.assertTrue(torch.cuda.is_available())
                 self.assertTrue(torch.cuda.is_bf16_supported())
+                self.assertFalse(torch.cuda.is_current_stream_capturing())
                 self.assertEqual(torch.cuda.device_count(), 1)
                 self.assertEqual(torch.cuda.current_device(), 0)
+                self.assertEqual(torch.accelerator.current_device_index(), 0)
+                torch.accelerator.set_device_index(0)
+                stream = torch.accelerator.current_stream()
+                self.assertFalse(stream.is_capturing())
+                stream.synchronize()
+                torch.accelerator.synchronize()
+                torch.accelerator.empty_cache()
+                # Simulate a CUDA-built PyTorch wheel with CUDA_VISIBLE_DEVICES="" where
+                # torch.optim runs _accelerator_graph_capture_health_check().
+                p = torch.nn.Parameter(torch.ones((2, 2), device="cuda"))
+                opt = torch.optim.AdamW([p], lr=1e-3)
+                with mock.patch.object(
+                    torch.accelerator, "current_accelerator", return_value=torch.device("cuda")
+                ):
+                    getattr(opt, "_accelerator_graph_capture_health_check")()
                 self.assertIn("vXPU Remote", torch.cuda.get_device_name(0))
                 props: Any = getattr(torch.cuda, "get_device_properties")(0)
                 self.assertEqual(props.major, 0)
@@ -286,8 +308,14 @@ class TestRemoteFrontend(unittest.TestCase):
             self.assertIs(torch.cuda.device_count, orig_count)
             self.assertIs(getattr(torch.cuda, "_lazy_init"), orig_lazy)
             self.assertIs(torch.cuda.is_bf16_supported, orig_bf16)
+            self.assertIs(torch.cuda.is_current_stream_capturing, orig_capturing)
             self.assertIs(torch.cuda.manual_seed, orig_seed)
             self.assertIs(torch.cuda.random.manual_seed, orig_rand_seed)
+            self.assertIs(torch.accelerator.current_device_index, orig_accel_idx)
+            self.assertIs(torch.accelerator.set_device_index, orig_accel_set)
+            self.assertIs(torch.accelerator.current_stream, orig_accel_stream)
+            self.assertIs(torch.accelerator.synchronize, orig_accel_sync)
+            self.assertIs(torch.accelerator.empty_cache, orig_accel_empty)
         self.assertEqual(self.servicer.counts["CloseSession"], 1)
         remote.disable()
 
@@ -604,6 +632,7 @@ class TestRemoteFrontend(unittest.TestCase):
         auto_cls: Any = AutoModelForCausalLM
         ids = torch.tensor([[1, 5, 9, 13]], dtype=torch.long)
         prev_hub_kernels = os.environ.get("USE_HUB_KERNELS")
+        prev_async_load = os.environ.get("HF_DEACTIVATE_ASYNC_LOAD")
 
         with tempfile.TemporaryDirectory() as tmpdir:
             src_dir = os.path.join(tmpdir, "src")
@@ -620,9 +649,16 @@ class TestRemoteFrontend(unittest.TestCase):
 
             with remote.enable(router=self.addr, device="cpu"):
                 self.assertEqual(os.environ.get("USE_HUB_KERNELS"), "0")
+                self.assertEqual(os.environ.get("HF_DEACTIVATE_ASYNC_LOAD"), "1")
                 self.assertIsInstance(torch.cuda.device(0), torch.cuda.device)
                 from_meta = torch.empty_like(torch.empty((2, 3), dtype=torch.float32, device="meta"), device="cuda")
                 self.assertIsInstance(from_meta, remote.RemoteTensor)
+
+                plain_model: Any = auto_cls.from_pretrained(
+                    src_dir, dtype=torch.bfloat16, device_map="cuda"
+                ).eval()
+                self.assertIsInstance(plain_model.model.layers[0].self_attn.q_proj.weight, remote.RemoteTensor)
+                del plain_model
 
                 rem_model: Any = auto_cls.from_pretrained(
                     src_dir, dtype=torch.bfloat16, quantization_config=qcfg, device_map="cuda"
@@ -643,6 +679,7 @@ class TestRemoteFrontend(unittest.TestCase):
                 rem_model.save_pretrained(out_dir)
 
             self.assertEqual(os.environ.get("USE_HUB_KERNELS"), prev_hub_kernels)
+            self.assertEqual(os.environ.get("HF_DEACTIVATE_ASYNC_LOAD"), prev_async_load)
             self.assertTrue(os.path.exists(os.path.join(out_dir, "model.safetensors")))
             reloaded: Any = auto_cls.from_pretrained(
                 out_dir, dtype=torch.bfloat16, device_map="cpu"

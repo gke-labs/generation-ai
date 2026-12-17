@@ -2032,6 +2032,11 @@ aoti.compile_package(ep, sys.argv[1])
 
 func startRouterWithRealWorker(t *testing.T, checkImport string) (string, string, string) {
 	t.Helper()
+	return startRouterWithRealWorkerAndStore(t, checkImport, "")
+}
+
+func startRouterWithRealWorkerAndStore(t *testing.T, checkImport string, modelstoreURL string) (string, string, string) {
+	t.Helper()
 	root := findRouterTestGitRoot()
 	if root == "" {
 		t.Skip("repo root with vxpu/python not found")
@@ -2056,7 +2061,12 @@ func startRouterWithRealWorker(t *testing.T, checkImport string) (string, string
 	}
 	procs["worker"] = cfg
 
-	agentSrv, err := agent.NewServer("", t.TempDir(), nil)
+	var ws *weightstore.Client
+	if modelstoreURL != "" {
+		ws = weightstore.New(modelstoreURL)
+	}
+
+	agentSrv, err := agent.NewServer("", t.TempDir(), ws)
 	if err != nil {
 		t.Fatalf("agent.NewServer: %v", err)
 	}
@@ -2079,6 +2089,9 @@ func startRouterWithRealWorker(t *testing.T, checkImport string) (string, string
 	})
 
 	routerSrv := NewServer(nil, "", "", "")
+	if ws != nil {
+		routerSrv.UseWeightStore(ws)
+	}
 	routerSrv.UseLocalAgent(agentLis.Addr().String())
 	routerLis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -2518,5 +2531,289 @@ func TestTensorWorker_GetSessionStats_RoutingAndEviction(t *testing.T) {
 	}
 	if got := routerSrv.instanceSessionIDs("model-key"); len(got) != 0 {
 		t.Errorf("expected evicted serving session to be removed, got %v", got)
+	}
+}
+
+func TestTensorWorker_LoRAFineTuningParity(t *testing.T) {
+	ms := startFakeModelstoreForWeights(t, make(map[string]weightstore.Manifest), make(map[string][]byte))
+	pyBin, pyPath, routerAddr := startRouterWithRealWorkerAndStore(t, "import vxpu.remote, transformers", ms.URL)
+	ctx := t.Context()
+
+	tmpDir := t.TempDir()
+	srcDir := filepath.Join(tmpDir, "src")
+	refFile := filepath.Join(tmpDir, "ref.pt")
+	reqDevice := os.Getenv("VXPU_TEST_DEVICE")
+	const artifactRef = "local/tiny-qwen2-lora:main"
+
+	const loraHelpers = `
+import math, torch, torch.nn as nn, torch.nn.functional as F
+
+class LoRALinear(nn.Module):
+    def __init__(self, base, rank=8, alpha=16.0, generator=None):
+        super().__init__()
+        self.base = base
+        self.scale = alpha / rank
+        device = base.weight.device
+        a_init = torch.empty((rank, base.in_features), dtype=torch.float32)
+        nn.init.kaiming_uniform_(a_init, a=math.sqrt(5), generator=generator)
+        self.lora_a = nn.Parameter(a_init.to(device))
+        self.lora_b = nn.Parameter(torch.zeros((base.out_features, rank), device=device, dtype=torch.float32))
+        self.base.weight.requires_grad_(False)
+        if self.base.bias is not None:
+            self.base.bias.requires_grad_(False)
+
+    def forward(self, x):
+        out = self.base(x)
+        delta = F.linear(F.linear(x.float(), self.lora_a), self.lora_b) * self.scale
+        return out + delta.to(out.dtype)
+
+def attach_lora(model, targets=("q_proj", "k_proj", "v_proj", "o_proj"), rank=8, alpha=16.0, seed=42):
+    for p in model.parameters():
+        p.requires_grad_(False)
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    replaced = 0
+    for name, mod in list(model.named_modules()):
+        if isinstance(mod, nn.Linear) and name.split(".")[-1] in targets:
+            parent_name, _, attr = name.rpartition(".")
+            parent = model.get_submodule(parent_name) if parent_name else model
+            setattr(parent, attr, LoRALinear(mod, rank=rank, alpha=alpha, generator=gen))
+            replaced += 1
+    return replaced
+
+def merge_lora(model):
+    merged = 0
+    with torch.no_grad():
+        for name, mod in list(model.named_modules()):
+            if isinstance(mod, LoRALinear):
+                delta = (mod.lora_b.detach() @ mod.lora_a.detach()) * mod.scale
+                merged_w = mod.base.weight.detach() + delta.to(mod.base.weight.dtype)
+                mod.base.weight = nn.Parameter(merged_w, requires_grad=False)
+                parent_name, _, attr = name.rpartition(".")
+                parent = model.get_submodule(parent_name) if parent_name else model
+                setattr(parent, attr, mod.base)
+                merged += 1
+    return merged
+
+def run_lora_finetune(model, batch_ids, batch_mask, batch_labels, prompt_ids, device, math_sdpa=False):
+    import contextlib
+    sdpa_ctx = (
+        (lambda: torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.MATH))
+        if math_sdpa
+        else contextlib.nullcontext
+    )
+    model.config.use_cache = False
+    n_lora = attach_lora(model)
+    assert n_lora == 8, f"expected 8 LoRA layers, got {n_lora}"
+    model.train()
+
+    trainable = [p for p in model.parameters() if p.requires_grad]
+    optimizer = torch.optim.AdamW(trainable, lr=5e-3, weight_decay=0.01)
+    ids_dev = batch_ids.to(device)
+    mask_dev = batch_mask.to(device)
+    labels_dev = batch_labels.to(device)
+    losses = []
+    for _ in range(6):
+        optimizer.zero_grad(set_to_none=True)
+        with sdpa_ctx():
+            loss = model(input_ids=ids_dev, attention_mask=mask_dev, labels=labels_dev).loss
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(trainable, max_norm=1.0)
+        optimizer.step()
+        losses.append(float(loss.item()))
+    assert losses[-1] < losses[0], f"loss did not decrease: {losses}"
+
+    assert merge_lora(model) == n_lora
+    model.config.use_cache = True
+    model.eval()
+    with torch.no_grad():
+        with sdpa_ctx():
+            gen_ids = model.generate(prompt_ids.to(device), max_new_tokens=6, do_sample=False).cpu()
+    return n_lora, losses, gen_ids
+`
+
+	localRefScript := loraHelpers + `
+import os, sys
+from transformers import AutoModelForCausalLM, Qwen2Config, Qwen2ForCausalLM
+
+os.environ["USE_HUB_KERNELS"] = "0"
+src_dir, ref_path, req_device = sys.argv[1], sys.argv[2], sys.argv[3]
+dev = "cuda" if (req_device == "cuda" or (req_device == "" and torch.cuda.is_available())) else "cpu"
+if req_device == "cuda":
+    assert torch.cuda.is_available(), "VXPU_TEST_DEVICE=cuda but torch.cuda.is_available() is False"
+card = torch.cuda.get_device_name(0) if dev == "cuda" else "cpu"
+
+torch.manual_seed(0)
+cfg = Qwen2Config(
+    vocab_size=64,
+    hidden_size=64,
+    intermediate_size=128,
+    num_hidden_layers=2,
+    num_attention_heads=4,
+    num_key_value_heads=2,
+    tie_word_embeddings=True,
+)
+Qwen2ForCausalLM(cfg).to(torch.bfloat16).eval().save_pretrained(src_dir)
+
+batch_ids = torch.tensor(
+    [[1, 5, 9, 13, 19, 23, 27, 31], [1, 7, 11, 15, 21, 25, 0, 0]],
+    dtype=torch.long,
+)
+batch_mask = torch.tensor(
+    [[1, 1, 1, 1, 1, 1, 1, 1], [1, 1, 1, 1, 1, 1, 0, 0]],
+    dtype=torch.long,
+)
+batch_labels = torch.tensor(
+    [[-100, -100, -100, 13, 19, 23, 27, 31], [-100, -100, -100, 15, 21, 25, -100, -100]],
+    dtype=torch.long,
+)
+prompt_ids = batch_ids[:1, :4]
+
+model = AutoModelForCausalLM.from_pretrained(src_dir, dtype=torch.bfloat16, device_map=dev)
+n_lora, losses, gen_ids = run_lora_finetune(
+    model, batch_ids, batch_mask, batch_labels, prompt_ids, device=dev, math_sdpa=True
+)
+
+weights = {k: v.detach().cpu() for k, v in model.state_dict().items()}
+torch.save({
+    "dev": dev,
+    "card": card,
+    "batch_ids": batch_ids,
+    "batch_mask": batch_mask,
+    "batch_labels": batch_labels,
+    "prompt_ids": prompt_ids,
+    "losses": losses,
+    "weights": weights,
+    "gen_ids": gen_ids,
+}, ref_path)
+print(
+    f"LOCAL_LORA_REF device={dev} card={card!r} lora_layers={n_lora} "
+    f"loss={losses[0]:.4f}->{losses[-1]:.4f} tokens={gen_ids.tolist()}"
+)
+`
+
+	remoteFinetuneScript := loraHelpers + `
+import pathlib, sys, tempfile, vxpu
+from transformers import AutoModelForCausalLM
+
+src_dir, ref_path, router_addr, req_device, artifact_ref = sys.argv[1:6]
+assert not torch.cuda.is_available(), "remote client must have no local CUDA visible"
+ref = torch.load(ref_path, map_location="cpu", weights_only=False)
+
+with vxpu.remote.enable(router=router_addr, device=req_device) as sess:
+    assert torch.cuda.is_available(), "torch.cuda.is_available() should be True while enabled"
+    if req_device == "cuda":
+        assert sess.remote_device.startswith("cuda:"), f"unexpected remote_device={sess.remote_device}"
+    remote_dev = sess.remote_device
+
+    model = AutoModelForCausalLM.from_pretrained(src_dir, dtype=torch.bfloat16, device_map="cuda")
+    assert isinstance(model.model.layers[0].self_attn.q_proj.weight, vxpu.remote.RemoteTensor)
+    n_lora, rem_losses, rem_gen = run_lora_finetune(
+        model, ref["batch_ids"], ref["batch_mask"], ref["batch_labels"], ref["prompt_ids"], device="cuda"
+    )
+    model_config = model.config
+
+    rem_weights = {k: v.detach().cpu() for k, v in model.state_dict().items()}
+
+    export_tensors = {k: v.detach() for k, v in model.state_dict().items()}
+    if getattr(model_config, "tie_word_embeddings", False):
+        export_tensors.pop("lm_head.weight", None)
+    with tempfile.TemporaryDirectory() as meta_dir:
+        model_config.save_pretrained(meta_dir)
+        if model.generation_config is not None:
+            model.generation_config.save_pretrained(meta_dir)
+        meta_root = pathlib.Path(meta_dir)
+        metadata_files = {
+            p.relative_to(meta_root).as_posix(): p.read_bytes()
+            for p in sorted(meta_root.rglob("*"))
+            if p.is_file()
+        }
+    saved = vxpu.remote.save_model_weights(
+        artifact_ref,
+        export_tensors,
+        files=metadata_files,
+        safetensors_metadata={"format": "pt", "base_model": "tiny-qwen2", "lora_rank": "8"},
+    )
+    assert saved.artifact == artifact_ref, f"unexpected artifact={saved.artifact}"
+    assert saved.tensor_count == len(export_tensors), f"tensor_count={saved.tensor_count}"
+    assert len(saved.commit) == 64, f"unexpected commit={saved.commit}"
+    assert saved.weights_bytes > 0, f"weights_bytes={saved.weights_bytes}"
+
+assert not torch.cuda.is_available(), "torch.cuda.is_available() must restore after disable()"
+
+# Reload published artifact from modelstore in a fresh session and verify generation.
+with vxpu.remote.enable(router=router_addr, device=req_device):
+    loaded = vxpu.remote.load_model_weights(saved.artifact)
+    assert len(loaded) == len(export_tensors), f"loaded={len(loaded)} != {len(export_tensors)}"
+    with torch.device("meta"):
+        reloaded = AutoModelForCausalLM.from_config(model_config, dtype=torch.bfloat16)
+    reloaded.load_state_dict(loaded, strict=False, assign=True)
+    reloaded.tie_weights()
+    reloaded.model.rotary_emb = type(reloaded.model.rotary_emb)(reloaded.config).to("cuda")
+    reloaded.eval()
+    with torch.no_grad():
+        reloaded_gen = reloaded.generate(ref["prompt_ids"].to("cuda"), max_new_tokens=6, do_sample=False).cpu()
+
+assert not torch.cuda.is_available(), "torch.cuda.is_available() must restore after second disable()"
+
+max_loss_diff = max(abs(a - b) for a, b in zip(rem_losses, ref["losses"]))
+max_weight_diff = 0.0
+for name, ref_w in ref["weights"].items():
+    diff = (rem_weights[name].float() - ref_w.float()).abs().max().item()
+    max_weight_diff = max(max_weight_diff, diff)
+greedy_match = bool(torch.equal(rem_gen, ref["gen_ids"]))
+reload_match = bool(torch.equal(reloaded_gen, ref["gen_ids"]))
+
+print(
+    f"LORA_PARITY ref_card={ref['card']!r} worker_device={remote_dev} "
+    f"lora_layers={n_lora} loss={rem_losses[0]:.4f}->{rem_losses[-1]:.4f} "
+    f"loss_max_diff={max_loss_diff:.3e} weight_max_diff={max_weight_diff:.3e} "
+    f"greedy_match={greedy_match} reload_match={reload_match} "
+    f"artifact={saved.artifact} commit={saved.commit[:12]} weights_bytes={saved.weights_bytes}"
+)
+assert max_loss_diff <= 1e-2, f"max_loss_diff={max_loss_diff}"
+assert max_weight_diff <= 2e-2, f"max_weight_diff={max_weight_diff}"
+assert greedy_match, f"remote greedy tokens {rem_gen.tolist()} != local {ref['gen_ids'].tolist()}"
+assert reload_match, f"reloaded greedy tokens {reloaded_gen.tolist()} != local {ref['gen_ids'].tolist()}"
+`
+
+	baseEnv := append(os.Environ(), "PYTHONPATH="+pyPath, "PYTHONDONTWRITEBYTECODE=1")
+
+	refCmd := exec.CommandContext(ctx, pyBin, "-c", localRefScript, srcDir, refFile, reqDevice)
+	refCmd.Env = baseEnv
+	refOut, err := refCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("local LoRA reference script failed: %v\n%s", err, string(refOut))
+	}
+	t.Logf("%s", strings.TrimSpace(string(refOut)))
+
+	remCmd := exec.CommandContext(ctx, pyBin, "-c", remoteFinetuneScript, srcDir, refFile, routerAddr, reqDevice, artifactRef)
+	remCmd.Env = envWithoutCUDA(baseEnv)
+	remOut, err := remCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("remote LoRA fine-tuning script failed: %v\n%s", err, string(remOut))
+	}
+	t.Logf("%s", strings.TrimSpace(string(remOut)))
+
+	// Verify modelstore published a valid weights artifact with metadata files so vxpu ask can serve it.
+	ws := weightstore.New(ms.URL)
+	commit, err := ws.ResolveCommit(ctx, "local/tiny-qwen2-lora", "main")
+	if err != nil || len(commit) != 64 {
+		t.Fatalf("ResolveCommit(local/tiny-qwen2-lora, main) = (%q, %v), want 64-char commit", commit, err)
+	}
+	manifest, err := ws.GetManifest(ctx, "local/tiny-qwen2-lora", commit)
+	if err != nil {
+		t.Fatalf("GetManifest: %v", err)
+	}
+	if manifest.ArtifactType != weightstore.ArtifactWeights {
+		t.Fatalf("published artifactType = %q, want %q", manifest.ArtifactType, weightstore.ArtifactWeights)
+	}
+	titles := make(map[string]bool, len(manifest.Layers))
+	for _, layer := range manifest.Layers {
+		titles[layer.Annotations[weightstore.AnnotationTitle]] = true
+	}
+	for _, want := range []string{"config.json", "generation_config.json", "model.safetensors"} {
+		if !titles[want] {
+			t.Fatalf("published manifest missing layer %q (got %v)", want, titles)
+		}
 	}
 }

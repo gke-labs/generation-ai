@@ -150,6 +150,20 @@ if ! grep -F -q -e "--- PASS: TestTensorWorker_TorchAoQuantizationParity" /tmp/r
 fi
 rm -f /tmp/router_torchao_quant_test.out
 
+# Run acceptance test exercising LoRA fine-tuning and modelstore publish through vxpu-router and vxpu-agent.
+# In this job a skip or failure is fatal.
+if ! (cd "${REPO_ROOT}/vxpu" && go test -v -count=1 -run TestTensorWorker_LoRAFineTuningParity ./pkg/router) > /tmp/router_lora_finetune_test.out 2>&1; then
+  cat /tmp/router_lora_finetune_test.out
+  echo "Error: TestTensorWorker_LoRAFineTuningParity did not pass" >&2
+  exit 1
+fi
+cat /tmp/router_lora_finetune_test.out
+if ! grep -F -q -e "--- PASS: TestTensorWorker_LoRAFineTuningParity" /tmp/router_lora_finetune_test.out; then
+  echo "Error: TestTensorWorker_LoRAFineTuningParity skipped or did not pass" >&2
+  exit 1
+fi
+rm -f /tmp/router_lora_finetune_test.out
+
 # Run acceptance test for CompilerClient through real agent and service to built package and failure.
 # In this job a skip or failure is fatal.
 if ! (cd "${REPO_ROOT}/vxpu" && go test -v -count=1 -run TestCompilerClient ./pkg/kernelplan) > /tmp/compiler_client_test.out 2>&1; then

@@ -549,11 +549,14 @@ class _RemoteDispatchMode(TorchDispatchMode):
 
 @contextlib.contextmanager
 def _cuda_shim(session: RemoteSession) -> Generator[None, None, None]:
-    """Installs a narrowly scoped, reversible torch.cuda shim on GPU-less hosts only.
+    """Installs a narrowly scoped, reversible torch.cuda and torch.accelerator shim on GPU-less hosts only.
 
-    The RNG shims back torch.cuda seed and state calls with a client-local
-    torch.Generator for compatibility on GPU-less hosts; they do not seed or
-    synchronize random ops executed on the remote TensorWorker.
+    The shim overrides torch.cuda device/stream queries and torch.accelerator
+    stream/device queries so CUDA-built PyTorch wheels do not query a local GPU
+    when none is visible. The RNG shims back torch.cuda seed and state calls
+    with a client-local torch.Generator for compatibility on GPU-less hosts;
+    they do not seed or synchronize random ops executed on the remote
+    TensorWorker.
     """
     if torch.cuda.is_available():
         yield
@@ -614,6 +617,25 @@ def _cuda_shim(session: RemoteSession) -> Generator[None, None, None]:
         del including_emulation
         return True
 
+    class _RemoteStream:
+        def __init__(self) -> None:
+            self.device = _REMOTE_CUDA_DEVICE
+            self.device_index = 0
+            self.stream_id = 0
+
+        def is_capturing(self) -> bool:
+            return False
+
+        def synchronize(self) -> None:
+            session.sync()
+
+        def query(self) -> bool:
+            return True
+
+    def _current_stream(device: object = None, /) -> _RemoteStream:
+        _set_dev(device)
+        return _RemoteStream()
+
     rng_overrides: dict[str, object] = {
         "manual_seed": _manual_seed, "manual_seed_all": _manual_seed,
         "seed": rng.seed, "seed_all": rng.seed, "initial_seed": lambda: int(rng.initial_seed()),
@@ -623,17 +645,28 @@ def _cuda_shim(session: RemoteSession) -> Generator[None, None, None]:
     overrides: dict[str, object] = {
         "_lazy_init": lambda: None, "is_available": lambda: True, "is_initialized": lambda: True,
         "is_bf16_supported": _bf16_supported,
+        "is_current_stream_capturing": lambda: False,
         "device_count": lambda: 1, "current_device": lambda: 0, "set_device": _set_dev,
         "device": _RemoteCudaDevice, "synchronize": _sync, "empty_cache": session.flush_frees,
         "get_device_name": _name, "get_device_properties": _props, **rng_overrides,
     }
+    accel_overrides: dict[str, object] = {
+        "current_device_index": lambda: 0,
+        "set_device_index": _set_dev,
+        "current_stream": _current_stream,
+        "synchronize": _sync,
+        "empty_cache": session.flush_frees,
+    }
     saved = {k: getattr(torch.cuda, k) for k in overrides}
     cuda_random = torch.cuda.random
     saved_rng = {k: getattr(cuda_random, k) for k in rng_overrides}
+    saved_accel = {k: getattr(torch.accelerator, k) for k in accel_overrides}
     for k, v in overrides.items():
         setattr(torch.cuda, k, v)
     for k in saved_rng:
         setattr(cuda_random, k, rng_overrides[k])
+    for k, v in accel_overrides.items():
+        setattr(torch.accelerator, k, v)
     try:
         yield
     finally:
@@ -641,6 +674,8 @@ def _cuda_shim(session: RemoteSession) -> Generator[None, None, None]:
             setattr(torch.cuda, k, v)
         for k, v in saved_rng.items():
             setattr(cuda_random, k, v)
+        for k, v in saved_accel.items():
+            setattr(torch.accelerator, k, v)
 
 
 class RemoteSession:
@@ -689,6 +724,9 @@ class RemoteSession:
             )
             contexts: list[contextlib.AbstractContextManager[object]] = [
                 plan.override_env("USE_HUB_KERNELS", "0"),
+                # Keep transformers checkpoint loading on the session thread so
+                # thread-local TorchDispatchMode intercepts device_map="cuda".
+                plan.override_env("HF_DEACTIVATE_ASYNC_LOAD", "1"),
             ]
             if self.device.type == "cuda":
                 contexts.append(_cuda_shim(self))
