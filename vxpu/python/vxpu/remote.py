@@ -20,15 +20,19 @@ from __future__ import annotations
 
 import atexit
 import collections
-from collections.abc import Callable, Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 import contextlib
 from dataclasses import dataclass
+import functools
+import math
 import threading
-from typing import Any, TypeGuard, cast
+import types
+from typing import Any, TypeGuard, cast, overload
 
 import grpc
 import torch
 from torch.overrides import TorchFunctionMode
+from torch.utils import _pytree as pytree
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from . import client, plan, server_target, worker_pb2, worker_pb2_grpc, worker_server
@@ -394,6 +398,7 @@ def _dispatch_aten(session: RemoteSession, func: Any, args: tuple[object, ...], 
             return dst
     if isinstance(target_dev := kwargs.get("device"), torch.device) and target_dev.type != session.device.type:
         # Factory-like ops targeting CPU/meta execute locally via meta stubs.
+        session.abort_capture(f"local host op {func}")
         local_args = tuple(torch.empty(a.shape, dtype=a.dtype, device="meta") if isinstance(a, RemoteTensor) else a for a in args)
         return func(*local_args, **dict(kwargs))
     return session.run_op(str(func), args, kwargs, mutated_target=_mutated_target(func, args, kwargs))
@@ -527,6 +532,8 @@ class _RemoteFunctionMode(TorchFunctionMode):
                 rem.requires_grad_(True)
             return rem
         if (_find_session(args) or _find_session(tuple(kw.values()))) is self._session:
+            if func is getattr(torch.Tensor, "backward") or func is getattr(torch.autograd, "backward"):
+                self._session.record_backward(args, kw)
             args, kw = _apply_autocast(func, args, kw)
             if func is torch.nn.functional.scaled_dot_product_attention:
                 return _dispatch_sdpa(self._session, func, args, kw)
@@ -544,6 +551,8 @@ class _RemoteDispatchMode(TorchDispatchMode):
         kw = kwargs or {}
         if _find_session(args) is not None or _find_session(tuple(kw.values())) is not None or _check_remote_device(self._session, kw.get("device")):
             return _dispatch_aten(self._session, func, args, kw)
+        if not str(func).startswith("profiler."):
+            self._session.abort_capture(f"local host op {func}")
         return func(*args, **kw)
 
 
@@ -700,6 +709,8 @@ class RemoteSession:
                 ) from e
         self.router_address = address
         self._pending_frees: collections.deque[int] = collections.deque()
+        self._pending_fn_frees: collections.deque[int] = collections.deque()
+        self._recorder: _StepRecorder | None = None
         self._closed, self._stack = False, contextlib.ExitStack()
         channel: grpc.Channel | None = None
         try:
@@ -737,26 +748,113 @@ class RemoteSession:
             self.close()
             raise
 
+    @property
+    def closed(self) -> bool:
+        """Returns True after this remote session closes."""
+        return self._closed
+
+    @property
+    def capturing(self) -> bool:
+        return self._recorder is not None
+
+    def abort_capture(self, reason: str) -> None:
+        if self._recorder is not None:
+            self._recorder.abort(reason)
+
+    def record_backward(self, args: tuple[object, ...], kwargs: Mapping[str, object]) -> None:
+        if self._recorder is not None and not kwargs.get("retain_graph") and args:
+            self._recorder.record_backward(args[0])
+
+    @contextlib.contextmanager
+    def recording(self, recorder: _StepRecorder) -> Generator[None, None, None]:
+        prev, self._recorder = self._recorder, recorder
+        try:
+            yield
+        finally:
+            self._recorder = prev
+
     def _require_open(self, flush: bool = True) -> None:
         if self._closed:
             raise RuntimeError("remote session is closed")
-        if flush and len(self._pending_frees) >= _FREE_BATCH_LIMIT:
+        if flush and max(len(self._pending_frees), len(self._pending_fn_frees)) >= _FREE_BATCH_LIMIT:
             self.flush_frees()
 
     def enqueue_free(self, handle: int) -> None:
         if not self._closed:
             self._pending_frees.append(handle)
 
-    def _drain_frees(self) -> list[int]:
-        handles: list[int] = []
+    def enqueue_free_function(self, handle: int) -> None:
+        if not self._closed:
+            self._pending_fn_frees.append(handle)
+
+    @staticmethod
+    def _drain(queue: collections.deque[int]) -> list[int]:
+        out: list[int] = []
         while True:
             try:
-                handles.append(self._pending_frees.popleft())
+                out.append(queue.popleft())
             except IndexError:
-                return handles
+                return out
+
+    def free_functions(self, handles: Sequence[int]) -> int:
+        if self._closed or not handles:
+            return 0
+        req = worker_pb2.FreeFunctionsRequest(session_id=self.session_id, handles=list(handles))
+        return int(self._stub.FreeFunctions(req, timeout=self._timeout).freed_count)
+
+    def _flush_fn_frees(self) -> None:
+        if self._closed or not (handles := self._drain(self._pending_fn_frees)):
+            return
+        try:
+            self.free_functions(handles)
+        except BaseException:
+            if not self._closed:
+                self._pending_fn_frees.extend(handles)
+            raise
+
+    def define_function(
+        self,
+        *,
+        name: str,
+        num_inputs: int,
+        ops: Sequence[worker_pb2.FunctionOp],
+        output_slots: Sequence[int],
+    ) -> _FunctionHandle:
+        self._require_open(flush=False)
+        self._flush_fn_frees()
+        req = worker_pb2.DefineFunctionRequest(
+            session_id=self.session_id,
+            name=name,
+            num_inputs=num_inputs,
+            ops=list(ops),
+            output_slots=list(output_slots),
+        )
+        return _FunctionHandle(self, int(self._stub.DefineFunction(req, timeout=self._timeout).handle))
+
+    def call_function(self, handle: int, input_handles: Sequence[int]) -> list[RemoteTensor]:
+        self._require_open(flush=False)
+        free_handles = self._drain(self._pending_frees)
+        try:
+            req = worker_pb2.CallFunctionRequest(
+                session_id=self.session_id,
+                handle=handle,
+                input_handles=list(input_handles),
+                free_handles=free_handles,
+            )
+            resp = self._stub.CallFunction(req, timeout=self._timeout)
+        except BaseException:
+            if free_handles and not self._closed:
+                self._pending_frees.extend(free_handles)
+            raise
+        return [RemoteTensor.from_meta(self, meta) for meta in resp.outputs]
+
+    def capture(self, fn: Callable[..., Any], *, name: str = "", warmup: int = 0) -> CapturedFunction:
+        """Wraps a callable so this session traces its ops once and replays via CallFunction."""
+        return CapturedFunction(fn, name=name, session=self, warmup=warmup)
 
     def flush_frees(self) -> int:
-        if self._closed or not (handles := self._drain_frees()):
+        self._flush_fn_frees()
+        if self._closed or not (handles := self._drain(self._pending_frees)):
             return 0
         try:
             req = worker_pb2.FreeTensorsRequest(session_id=self.session_id, handles=handles)
@@ -768,6 +866,7 @@ class RemoteSession:
 
     def put_tensor(self, tensor: torch.Tensor) -> RemoteTensor:
         self._require_open()
+        self.abort_capture("host tensor upload via PutTensor")
         req = worker_pb2.PutTensorRequest(
             session_id=self.session_id, shape=list(tensor.shape),
             dtype=worker_server.dtype_to_name(tensor.dtype), data=worker_server.tensor_to_bytes(tensor),
@@ -776,6 +875,7 @@ class RemoteSession:
 
     def get_tensor(self, tensor: RemoteTensor) -> torch.Tensor:
         self._require_open()
+        self.abort_capture("host readback via GetTensor")
         resp = self._stub.GetTensor(worker_pb2.GetTensorRequest(session_id=self.session_id, handle=tensor.handle), timeout=self._timeout)
         return worker_server.bytes_to_tensor(resp.data, list(resp.tensor.shape), resp.tensor.dtype, torch.device("cpu"))
 
@@ -788,6 +888,7 @@ class RemoteSession:
         completion.
         """
         self._require_open(flush=False)
+        self.abort_capture("device sync inside captured step")
         self.flush_frees()
         req = worker_pb2.SyncRequest(session_id=self.session_id, wait=wait)
         self._stub.Sync(req, timeout=self._timeout)
@@ -804,6 +905,7 @@ class RemoteSession:
     ) -> dict[str, RemoteTensor]:
         """Loads safetensors weights from a modelstore artifact into read-only worker handles."""
         self._require_open()
+        self.abort_capture("load_model_weights inside captured step")
         req = worker_pb2.LoadModelWeightsRequest(
             session_id=self.session_id,
             artifact=artifact,
@@ -828,6 +930,7 @@ class RemoteSession:
     ) -> SavedArtifact:
         """Publishes named session tensors and metadata directly from the worker to modelstore."""
         self._require_open()
+        self.abort_capture("save_model_weights inside captured step")
         named_handles: list[worker_pb2.NamedTensorHandle] = []
         for name in sorted(tensors):
             tensor = tensors[name]
@@ -879,7 +982,7 @@ class RemoteSession:
         temp_tensors: list[RemoteTensor] = []
         enc_args = [_encode_arg(item, self, temp_tensors) for item in args]
         enc_kwargs = [worker_pb2.NamedOpArg(name=k, value=_encode_arg(v, self, temp_tensors)) for k, v in kwargs.items()]
-        free_handles = self._drain_frees()
+        free_handles = self._drain(self._pending_frees)
         try:
             req = worker_pb2.RunOpRequest(
                 session_id=self.session_id, op=op_name, args=enc_args, kwargs=enc_kwargs, free_handles=free_handles
@@ -891,6 +994,8 @@ class RemoteSession:
             raise
         del temp_tensors
         decoded = _decode_result(resp.result, self)
+        if self._recorder is not None:
+            self._recorder.record_op(op_name, args, kwargs, enc_args, enc_kwargs, resp.result)
         if (
             mutated_target is not None
             and isinstance(decoded, RemoteTensor)
@@ -908,6 +1013,7 @@ class RemoteSession:
             return
         self._closed = True
         self._pending_frees.clear()
+        self._pending_fn_frees.clear()
         with _active_lock:
             if _active_session is self:
                 _active_session = None
@@ -931,6 +1037,391 @@ class RemoteSession:
     def __exit__(self, *exc: object) -> None:
         del exc
         self.close()
+
+
+class _FunctionHandle:
+    __slots__ = ("session", "handle")
+
+    def __init__(self, session: RemoteSession, handle: int) -> None:
+        self.session, self.handle = session, handle
+
+    def __del__(self) -> None:
+        if self.handle:
+            self.session.enqueue_free_function(self.handle)
+
+
+_STATIC_ARG_TYPES = (
+    type(None), bool, int, float, str, bytes, torch.dtype, torch.device, torch.memory_format, torch.layout
+)
+
+
+def _collect_remote(value: object, out: list[RemoteTensor]) -> None:
+    if isinstance(value, RemoteTensor):
+        out.append(value)
+    elif _is_seq(value):
+        for item in value:
+            _collect_remote(item, out)
+
+
+_SKIP_SCAN_TYPES = (torch.Tensor, RemoteSession, types.ModuleType, type, *_STATIC_ARG_TYPES)
+
+
+def _reachable_handles(root: object, session: RemoteSession) -> set[int]:
+    handles, seen, stack = set[int](), set[int](), [root]
+    while stack and len(seen) < 4096:
+        if (oid := id(obj := stack.pop())) in seen:
+            continue
+        seen.add(oid)
+        if isinstance(obj, RemoteTensor):
+            if obj.session is session:
+                handles.add(obj.handle)
+        elif isinstance(obj, _SKIP_SCAN_TYPES) or isinstance(obj, CapturedFunction):
+            continue
+        elif isinstance(obj, (list, tuple, set, frozenset)):
+            stack.extend(cast(Iterable[object], obj))
+        elif isinstance(obj, dict):
+            stack.extend(cast(dict[object, object], obj).values())
+        elif isinstance(obj, functools.partial):
+            stack.extend((obj.func, obj.args, obj.keywords))
+        elif isinstance(obj, types.MethodType):
+            stack.extend((obj.__func__, obj.__self__))
+        elif isinstance(obj, types.FunctionType):
+            for cell in obj.__closure__ or ():
+                with contextlib.suppress(ValueError):
+                    stack.append(cell.cell_contents)
+            stack.extend((*((obj.__defaults__) or ()), *(obj.__kwdefaults__ or {}).values()))
+            stack.extend(obj.__globals__[n] for n in obj.__code__.co_names if n in obj.__globals__)
+        elif hasattr(obj, "__dict__"):
+            stack.extend(vars(obj).values())
+    return handles
+
+
+def _rewrite_arg_slots(arg: worker_pb2.OpArg, slot_map: Mapping[int, int]) -> worker_pb2.OpArg | None:
+    if (kind := arg.WhichOneof("kind")) == "tensor_handle":
+        return None if (slot := slot_map.get(int(arg.tensor_handle))) is None else worker_pb2.OpArg(value_slot=slot)
+    if kind == "sequence_val":
+        items = [_rewrite_arg_slots(i, slot_map) for i in arg.sequence_val.items]
+        if any(i is None for i in items):
+            return None
+        return worker_pb2.OpArg(
+            sequence_val=worker_pb2.OpArgList(
+                items=[i for i in items if i is not None], is_tuple=arg.sequence_val.is_tuple
+            )
+        )
+    return arg
+
+
+def _remote_grad(tensor: RemoteTensor) -> RemoteTensor | None:
+    if not (tensor.is_leaf or tensor.retains_grad):
+        return None
+    return tensor.grad if isinstance(tensor.grad, RemoteTensor) else None
+
+
+def _call_signature(
+    args: tuple[object, ...], kwargs: Mapping[str, object], session: RemoteSession
+) -> tuple[object, list[RemoteTensor], str | None]:
+    flat_args, spec = pytree.tree_flatten((args, kwargs))
+    arg_tensors, seen, aliases, leaves = list[RemoteTensor](), dict[int, int](), list[int](), list[object]()
+    for leaf in flat_args:
+        if isinstance(leaf, RemoteTensor):
+            if leaf.session is not session:
+                return None, [], "input tensor belongs to a different session"
+            aliases.append(seen.setdefault(leaf.handle, len(arg_tensors)))
+            arg_tensors.append(leaf)
+            meta = (tuple(leaf.shape), leaf.dtype, tuple(leaf.stride()), leaf.requires_grad, _remote_grad(leaf) is None)
+            leaves.append(("remote", meta))
+        elif isinstance(leaf, torch.Tensor):
+            return None, [], "non-remote tensor input"
+        elif isinstance(leaf, _STATIC_ARG_TYPES):
+            if isinstance(leaf, float) and math.isnan(leaf):
+                return None, [], "NaN scalar argument"
+            leaves.append((type(leaf), leaf))
+        else:
+            return None, [], f"unsupported argument type {type(leaf).__name__}"
+    ac = torch.is_autocast_enabled("cuda")
+    mode = (torch.is_grad_enabled(), ac, torch.get_autocast_dtype("cuda") if ac else None)
+    return (spec, mode, tuple(leaves), tuple(aliases)), arg_tensors, None
+
+
+_OutEntry = None | int | tuple[int] | RemoteTensor
+
+
+@dataclass
+class _CompiledStep:
+    session: RemoteSession
+    fn_handle: _FunctionHandle
+    signature: object
+    arg_indices: tuple[int, ...]
+    cap_refs: tuple[_Handle, ...]
+    out_spec: pytree.TreeSpec
+    out_plan: tuple[_OutEntry, ...]
+    arg_grads: tuple[tuple[int, int], ...]
+    cap_grads: tuple[tuple[RemoteTensor, int, bool], ...]
+    exp_grads: tuple[tuple[RemoteTensor, int], ...]
+
+
+class _StepRecorder:
+    """Traces RunOp calls on a RemoteSession into a DefineFunction op DAG."""
+
+    def __init__(self, session: RemoteSession, arg_tensors: list[RemoteTensor]) -> None:
+        self.session, self.arg_tensors = session, arg_tensors
+        self.arg_handles: dict[int, int] = {}
+        for idx, t in enumerate(arg_tensors):
+            self.arg_handles.setdefault(t.handle, idx)
+        self.captured, self.op_slots = dict[int, RemoteTensor](), dict[int, int]()
+        self.mutated, self.backward_handles = set[int](), set[int]()
+        self.ops: list[tuple[str, tuple[worker_pb2.OpArg, ...], tuple[worker_pb2.NamedOpArg, ...], int]] = []
+        self.next_slot, self.abort_reason = 0, cast(str | None, None)
+
+    def abort(self, reason: str) -> None:
+        self.abort_reason = self.abort_reason or reason
+
+    def record_backward(self, target: object) -> None:
+        targets: list[RemoteTensor] = []
+        _collect_remote(target, targets)
+        self.backward_handles.update(t.handle for t in targets)
+
+    def record_op(
+        self, op_name: str, args: tuple[object, ...], kwargs: Mapping[str, object],
+        enc_args: Sequence[worker_pb2.OpArg], enc_kwargs: Sequence[worker_pb2.NamedOpArg], result: worker_pb2.OpResult,
+    ) -> None:
+        if self.abort_reason is not None:
+            return
+        used, muts = list[RemoteTensor](), list[RemoteTensor]()
+        _collect_remote((args, tuple(kwargs.values())), used)
+        for t in used:
+            if t.handle not in self.arg_handles and t.handle not in self.op_slots:
+                self.captured.setdefault(t.handle, t)
+        if len(parts := op_name.split(".")) >= 2 and parts[1].endswith("_") and args:
+            _collect_remote(args[0], muts)
+        if "out" in kwargs:
+            _collect_remote(kwargs["out"], muts)
+        self.mutated.update(t.handle for t in muts)
+
+        if (kind := result.WhichOneof("kind")) == "tensor":
+            unpack, self.op_slots[int(result.tensor.handle)], self.next_slot = 0, self.next_slot, self.next_slot + 1
+        elif kind == "none_val":
+            unpack, self.next_slot = 0, self.next_slot + 1
+        elif kind == "sequence_val":
+            unpack = len(items := result.sequence_val.items)
+            for off, item in enumerate(items):
+                if (ikind := item.WhichOneof("kind")) == "tensor":
+                    self.op_slots[int(item.tensor.handle)] = self.next_slot + off
+                elif ikind != "none_val":
+                    what = "nested sequence output" if ikind == "sequence_val" else "host scalar readback"
+                    return self.abort(f"{what} from {op_name}")
+            self.next_slot += max(unpack, 1)
+        else:
+            return self.abort(f"host scalar readback from {op_name}")
+        self.ops.append((op_name, tuple(enc_args), tuple(enc_kwargs), unpack))
+
+    def compile(self, name: str, signature: object, result: object) -> tuple[_CompiledStep | None, str | None]:
+        if self.abort_reason is not None or not self.ops:
+            return None, self.abort_reason or "no remote ops recorded"
+        if any((g := _remote_grad(t)) is not None and g.handle in self.captured for t in self.arg_tensors):
+            return None, "pre-existing grad on input tensor mutated during trace"
+        arg_indices, cap_refs = list(self.arg_handles.values()), [t.handle_ref for t in self.captured.values()]
+        n_in = len(arg_indices) + len(cap_refs)
+        slot_map = {
+            **{h: i for i, h in enumerate(self.arg_handles)},
+            **{h: len(arg_indices) + i for i, h in enumerate(self.captured)},
+            **{h: n_in + off for h, off in self.op_slots.items()},
+        }
+        fn_ops: list[worker_pb2.FunctionOp] = []
+        for op_name, op_args, op_kwargs, unpack in self.ops:
+            s_args = [_rewrite_arg_slots(a, slot_map) for a in op_args]
+            s_kwargs = [(kw.name, _rewrite_arg_slots(kw.value, slot_map)) for kw in op_kwargs]
+            if any(a is None for a in s_args) or any(v is None for _, v in s_kwargs):
+                return None, f"unresolved tensor handle in {op_name}"
+            fn_ops.append(worker_pb2.FunctionOp(
+                op=op_name, args=[a for a in s_args if a is not None], unpack_outputs=unpack,
+                kwargs=[worker_pb2.NamedOpArg(name=k, value=v) for k, v in s_kwargs if v is not None],
+            ))
+
+        output_slots, slot_to_out = list[int](), dict[int, int]()
+
+        def _add_out(slot: int) -> int:
+            if (idx := slot_to_out.get(slot)) is None:
+                slot_to_out[slot] = idx = len(output_slots)
+                output_slots.append(slot)
+            return idx
+
+        flat_out, out_spec = pytree.tree_flatten(result)
+        out_plan: list[_OutEntry] = []
+        for leaf in flat_out:
+            if leaf is None:
+                out_plan.append(None)
+            elif not isinstance(leaf, RemoteTensor):
+                return None, f"unsupported output type {type(leaf).__name__}"
+            elif leaf.session is not self.session:
+                return None, "output tensor belongs to a different session"
+            elif leaf.requires_grad and leaf.grad_fn is not None and leaf.handle not in self.backward_handles:
+                return None, "output tensor requires_grad with an active autograd graph"
+            elif (
+                (g := _remote_grad(leaf)) is not None
+                and g.handle in self.op_slots
+                and leaf.handle not in self.arg_handles
+                and leaf.handle not in self.captured
+            ):
+                return None, "retained grad on intermediate output tensor"
+            elif leaf.handle in self.arg_handles and leaf is self.arg_tensors[self.arg_handles[leaf.handle]]:
+                out_plan.append((self.arg_handles[leaf.handle],))
+            elif (slot := slot_map.get(leaf.handle)) is not None:
+                out_plan.append(_add_out(slot))
+            else:
+                out_plan.append(leaf)
+
+        arg_grads = tuple(
+            (i, _add_out(slot_map[g.handle]))
+            for i, t in enumerate(self.arg_tensors)
+            if (g := _remote_grad(t)) is not None and g.handle in self.op_slots
+        )
+        cap_grads = tuple(
+            (t, _add_out(slot_map[g.handle]), t.handle not in self.mutated)
+            for t in self.captured.values()
+            if (g := _remote_grad(t)) is not None and g.handle in self.op_slots
+        )
+        exp_grads = tuple(
+            (t, g.handle)
+            for t in self.captured.values()
+            if (g := _remote_grad(t)) is not None and g.handle in self.captured
+        )
+        try:
+            fn_handle = self.session.define_function(
+                name=name, num_inputs=n_in, ops=fn_ops, output_slots=output_slots
+            )
+        except (grpc.RpcError, ValueError, RuntimeError) as e:
+            return None, f"DefineFunction failed: {e}"
+        compiled = _CompiledStep(
+            self.session, fn_handle, signature, tuple(arg_indices), tuple(cap_refs),
+            out_spec, tuple(out_plan), arg_grads, cap_grads, exp_grads,
+        )
+        return compiled, None
+
+
+class CapturedFunction:
+    """Captures a repeated PyTorch callable into DefineFunction and replays via CallFunction.
+
+    On the first traced call, CapturedFunction executes eagerly while recording its
+    remote ops, registers the resulting DAG with TensorWorker.DefineFunction, and
+    replays matching subsequent calls in one CallFunction RPC. Set warmup >= 1 (or
+    run one eager step before tracing) for stateful optimizers that lazily allocate
+    device state on step 0, such as SGD with momentum or AdamW(capturable=True), so
+    capture records steady-state in-place updates rather than zero initialization.
+    """
+
+    def __init__(
+        self, fn: Callable[..., Any], *, name: str = "", session: RemoteSession | None = None, warmup: int = 0
+    ) -> None:
+        self._fn, self._name, self._bound_session = fn, name or str(getattr(fn, "__name__", "")), session
+        self._warmup = self._warmup_remaining = max(0, int(warmup))
+        self._compiled: _CompiledStep | None = None
+        self._capture_attempted = False
+        self.fallback_reason: str | None = None
+        self.replay_count = 0
+
+    @property
+    def captured(self) -> bool:
+        """Reports whether a compiled remote function is active for replay."""
+        return self._compiled is not None and not self._compiled.session.closed
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        session = self._bound_session if self._bound_session is not None else active_session()
+        if session is None:
+            self.fallback_reason = "no active remote session"
+            return self._fn(*args, **kwargs)
+        if session.capturing:
+            return self._fn(*args, **kwargs)
+        if self._compiled is not None and (self._compiled.session is not session or self._compiled.session.closed):
+            self.reset()
+        if self._compiled is None and self._warmup_remaining > 0:
+            self._warmup_remaining -= 1
+            return self._fn(*args, **kwargs)
+        if self._compiled is None and self._capture_attempted:
+            return self._fn(*args, **kwargs)
+
+        sig, arg_tensors, err = _call_signature(args, kwargs, session)
+        if (step := self._compiled) is not None:
+            grads_ok = all(t.grad is None for t, _, req in step.cap_grads if req) and all(
+                isinstance(t.grad, RemoteTensor) and t.grad.handle == h for t, h in step.exp_grads
+            )
+            if err is None and sig == step.signature and grads_ok:
+                self.replay_count += 1
+                handles = [arg_tensors[i].handle for i in step.arg_indices] + [r.handle for r in step.cap_refs]
+                outputs = step.session.call_function(step.fn_handle.handle, handles)
+                for idx, out_idx in step.arg_grads:
+                    arg_tensors[idx].grad = outputs[out_idx]
+                for tensor, out_idx, _ in step.cap_grads:
+                    tensor.grad = outputs[out_idx]
+                flat = [
+                    outputs[e] if isinstance(e, int) else arg_tensors[e[0]] if isinstance(e, tuple) else e
+                    for e in step.out_plan
+                ]
+                return pytree.tree_unflatten(flat, step.out_spec)
+            self.fallback_reason = err or "input shape, dtype, stride, grad, or execution mode changed"
+            return self._fn(*args, **kwargs)
+
+        self._capture_attempted = True
+        if err is not None:
+            self.fallback_reason = err
+            return self._fn(*args, **kwargs)
+        if arg_tensors and _reachable_handles(self._fn, session).intersection(t.handle for t in arg_tensors):
+            self.fallback_reason = "input tensor aliases a closed-over tensor"
+            return self._fn(*args, **kwargs)
+
+        recorder = _StepRecorder(session, arg_tensors)
+        with session.recording(recorder):
+            try:
+                result = self._fn(*args, **kwargs)
+            except BaseException:
+                self._capture_attempted = False
+                raise
+        self._compiled, self.fallback_reason = recorder.compile(self._name, sig, result)
+        return result
+
+    def reset(self) -> None:
+        """Frees any registered remote function and resets capture state."""
+        self.close()
+        self._capture_attempted, self._warmup_remaining = False, self._warmup
+
+    def close(self) -> None:
+        """Releases the registered remote function handle on the worker."""
+        if (step := self._compiled) is not None:
+            self._compiled = None
+            if handle := step.fn_handle.handle:
+                step.fn_handle.handle = 0
+                if not step.session.closed:
+                    step.session.free_functions([handle])
+
+    def __enter__(self) -> CapturedFunction:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        del exc
+        self.close()
+
+
+@overload
+def capture(
+    fn: Callable[..., Any], *, name: str = "", session: RemoteSession | None = None, warmup: int = 0
+) -> CapturedFunction: ...
+@overload
+def capture(
+    fn: None = None, *, name: str = "", session: RemoteSession | None = None, warmup: int = 0
+) -> Callable[[Callable[..., Any]], CapturedFunction]: ...
+def capture(
+    fn: Callable[..., Any] | None = None, *, name: str = "", session: RemoteSession | None = None, warmup: int = 0
+) -> CapturedFunction | Callable[[Callable[..., Any]], CapturedFunction]:
+    """Wraps a PyTorch callable to capture its remote op DAG once and replay via CallFunction.
+
+    Pass warmup >= 1 for stateful optimizers that lazily allocate device state on
+    step 0 so capture traces steady-state in-place updates instead of initialization.
+    """
+    if fn is None:
+        def _wrap(target: Callable[..., Any]) -> CapturedFunction:
+            return CapturedFunction(target, name=name, session=session, warmup=warmup)
+        return _wrap
+    return CapturedFunction(fn, name=name, session=session, warmup=warmup)
 
 
 def enable(

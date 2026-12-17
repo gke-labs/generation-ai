@@ -1313,7 +1313,17 @@ compatibility so seeding and checkpoint helpers do not fail on GPU-less hosts;
 it does not seed random ops executed on the remote worker. XLA sessions omit
 the `torch.cuda` shim so libraries do not mistake a TPU worker for CUDA.
 Garbage-collected `RemoteTensor` handles piggyback onto `RunOp.free_handles`
-and flush in batches via `FreeTensors`.
+and flush in batches via `FreeTensors`. Callers can wrap repeated evaluation
+or training steps with `vxpu.remote.capture` to trace the first step's remote
+ops into a `TensorWorker.DefineFunction` DAG. Subsequent matching calls replay
+through a single `CallFunction` RPC that also piggybacks pending tensor frees.
+Replaying a step in one `CallFunction` RPC avoids per-op gRPC overhead and
+keeps each XLA step contiguous on the worker. Stateful optimizers that lazily
+allocate device state on their first step, such as `SGD` with momentum or
+`AdamW(capturable=True)`, must pass `warmup=1` or run one eager step before
+tracing so capture records steady-state in-place updates rather than step-0
+zero initialization. Input signature changes, host readbacks, local host ops,
+and unrepresentable ops fall back transparently to eager `RunOp` execution.
 
 **TPU executor container image.** Cloud TPU workloads use a dedicated executor
 image (`vxpu/images/executor-tpu/Dockerfile`, built with
