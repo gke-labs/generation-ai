@@ -17,7 +17,6 @@ package kernelplan
 import (
 	"archive/zip"
 	"bytes"
-	"context"
 	"os"
 	"path/filepath"
 	"slices"
@@ -1426,30 +1425,6 @@ func TestEnsurePlanIdentity(t *testing.T) {
 	}
 }
 
-type outcomeStore struct {
-	outcomes  []*planpb.BodyCompileOutcome
-	listCalls int
-}
-
-func (s *outcomeStore) HasPackage(context.Context, string, string) (bool, error) { return false, nil }
-func (s *outcomeStore) GetCompileFailure(context.Context, string, string) (*planpb.CompileFailure, error) {
-	return nil, nil
-}
-func (s *outcomeStore) RecordCompileFailure(context.Context, string, *planpb.CompileFailure) error {
-	return nil
-}
-func (s *outcomeStore) ClearCompileFailure(context.Context, string, string) error { return nil }
-func (s *outcomeStore) GetBodyCompileOutcome(context.Context, string, string, string, string) (*planpb.BodyCompileOutcome, error) {
-	return nil, nil
-}
-func (s *outcomeStore) RecordBodyCompileOutcome(context.Context, *planpb.BodyCompileOutcome) error {
-	return nil
-}
-func (s *outcomeStore) ListBodyCompileOutcomes(_ context.Context, _ string) ([]*planpb.BodyCompileOutcome, error) {
-	s.listCalls++
-	return s.outcomes, nil
-}
-
 func TestPlanSites_OutcomeSemantics(t *testing.T) {
 	cat, err := DefaultKernelCatalog()
 	if err != nil {
@@ -1468,18 +1443,14 @@ func TestPlanSites_OutcomeSemantics(t *testing.T) {
 	}
 
 	// 1. Recorded as not compiling -> takes catalog's next body and sets body_reason, one store read.
-	failStore := &outcomeStore{
-		outcomes: []*planpb.BodyCompileOutcome{
-			{
-				Op:              "vxpu::fp8_linear",
-				Body:            "reference",
-				MachineKind:     mk,
-				SoftwareVersion: "v1",
-				Compiled:        false,
-				Reason:          "compiler cast error",
-			},
-		},
-	}
+	failStore := NewMemoryPackageStore(&planpb.BodyCompileOutcome{
+		Op:              "vxpu::fp8_linear",
+		Body:            "reference",
+		MachineKind:     mk,
+		SoftwareVersion: "v1",
+		Compiled:        false,
+		Reason:          "compiler cast error",
+	})
 	planned, err := PlanSites(t.Context(), []*planpb.CallSite{site}, cat, nil, "cpu", PlanOptions{
 		Store:           failStore,
 		MachineKind:     mk,
@@ -1488,8 +1459,8 @@ func TestPlanSites_OutcomeSemantics(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PlanSites with failure outcome: %v", err)
 	}
-	if failStore.listCalls != 1 {
-		t.Errorf("ListBodyCompileOutcomes calls = %d, want 1", failStore.listCalls)
+	if failStore.ListCalls() != 1 {
+		t.Errorf("ListBodyCompileOutcomes calls = %d, want 1", failStore.ListCalls())
 	}
 	if planned[0].Body != "bf16_dequant" {
 		t.Errorf("planned Body = %q, want bf16_dequant", planned[0].Body)
@@ -1500,17 +1471,13 @@ func TestPlanSites_OutcomeSemantics(t *testing.T) {
 	}
 
 	// 2. Recorded as compiling -> treated identically to not known.
-	okStore := &outcomeStore{
-		outcomes: []*planpb.BodyCompileOutcome{
-			{
-				Op:              "vxpu::fp8_linear",
-				Body:            "reference",
-				MachineKind:     mk,
-				SoftwareVersion: "v1",
-				Compiled:        true,
-			},
-		},
-	}
+	okStore := NewMemoryPackageStore(&planpb.BodyCompileOutcome{
+		Op:              "vxpu::fp8_linear",
+		Body:            "reference",
+		MachineKind:     mk,
+		SoftwareVersion: "v1",
+		Compiled:        true,
+	})
 	compiledPlanned, err := PlanSites(t.Context(), []*planpb.CallSite{site}, cat, nil, "cpu", PlanOptions{
 		Store:           okStore,
 		MachineKind:     mk,
@@ -1526,26 +1493,24 @@ func TestPlanSites_OutcomeSemantics(t *testing.T) {
 	}
 
 	// 3. Different software version does not match (and empty version in record does not match).
-	otherVersionStore := &outcomeStore{
-		outcomes: []*planpb.BodyCompileOutcome{
-			{
-				Op:              "vxpu::fp8_linear",
-				Body:            "reference",
-				MachineKind:     mk,
-				SoftwareVersion: "v0",
-				Compiled:        false,
-				Reason:          "old compiler error",
-			},
-			{
-				Op:              "vxpu::fp8_linear",
-				Body:            "reference",
-				MachineKind:     mk,
-				SoftwareVersion: "",
-				Compiled:        false,
-				Reason:          "empty version",
-			},
+	otherVersionStore := NewMemoryPackageStore(
+		&planpb.BodyCompileOutcome{
+			Op:              "vxpu::fp8_linear",
+			Body:            "reference",
+			MachineKind:     mk,
+			SoftwareVersion: "v0",
+			Compiled:        false,
+			Reason:          "old compiler error",
 		},
-	}
+		&planpb.BodyCompileOutcome{
+			Op:              "vxpu::fp8_linear",
+			Body:            "reference",
+			MachineKind:     mk,
+			SoftwareVersion: "",
+			Compiled:        false,
+			Reason:          "empty version",
+		},
+	)
 	otherVerPlanned, err := PlanSites(t.Context(), []*planpb.CallSite{site}, cat, nil, "cpu", PlanOptions{
 		Store:           otherVersionStore,
 		MachineKind:     mk,
@@ -1585,18 +1550,14 @@ func TestPlanSites_RefuseWhenNoAlternative(t *testing.T) {
 	}
 	mk := "cpu:amd epyc 9b14:avx512"
 
-	store := &outcomeStore{
-		outcomes: []*planpb.BodyCompileOutcome{
-			{
-				Op:              "vxpu::rotary",
-				Body:            "reference",
-				MachineKind:     mk,
-				SoftwareVersion: "v1",
-				Compiled:        false,
-				Reason:          "toolchain internal failure",
-			},
-		},
-	}
+	store := NewMemoryPackageStore(&planpb.BodyCompileOutcome{
+		Op:              "vxpu::rotary",
+		Body:            "reference",
+		MachineKind:     mk,
+		SoftwareVersion: "v1",
+		Compiled:        false,
+		Reason:          "toolchain internal failure",
+	})
 
 	_, err = PlanSites(t.Context(), []*planpb.CallSite{site}, cat, nil, "cpu", PlanOptions{
 		Store:           store,

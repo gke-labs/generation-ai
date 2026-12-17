@@ -17,7 +17,6 @@ package kernelplan_test
 import (
 	"archive/zip"
 	"bytes"
-	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -32,67 +31,6 @@ import (
 	"github.com/gke-labs/generation-ai/vxpu/pkg/kernelplan"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/machines"
 )
-
-type standInStore struct {
-	packages     map[string]bool
-	failures     map[string]*planpb.CompileFailure
-	bodyOutcomes map[string]*planpb.BodyCompileOutcome
-	listErr      error
-}
-
-func newStandInStore() *standInStore {
-	return &standInStore{
-		packages:     make(map[string]bool),
-		failures:     make(map[string]*planpb.CompileFailure),
-		bodyOutcomes: make(map[string]*planpb.BodyCompileOutcome),
-	}
-}
-
-func (s *standInStore) HasPackage(ctx context.Context, model, key string) (bool, error) {
-	return s.packages[key], nil
-}
-
-func (s *standInStore) GetCompileFailure(ctx context.Context, model, key string) (*planpb.CompileFailure, error) {
-	return s.failures[key], nil
-}
-
-func (s *standInStore) RecordCompileFailure(ctx context.Context, model string, failure *planpb.CompileFailure) error {
-	if failure != nil && failure.Package != nil && failure.Package.Key != "" {
-		s.failures[failure.Package.Key] = failure
-	}
-	return nil
-}
-
-func (s *standInStore) ClearCompileFailure(ctx context.Context, model, key string) error {
-	delete(s.failures, key)
-	return nil
-}
-
-func (s *standInStore) GetBodyCompileOutcome(ctx context.Context, op, body, machineKind, softwareVersion string) (*planpb.BodyCompileOutcome, error) {
-	k := fmt.Sprintf("%s--%s--%s--%s", op, body, machineKind, softwareVersion)
-	return s.bodyOutcomes[k], nil
-}
-
-func (s *standInStore) RecordBodyCompileOutcome(ctx context.Context, outcome *planpb.BodyCompileOutcome) error {
-	if outcome != nil && outcome.Body != "" {
-		k := fmt.Sprintf("%s--%s--%s--%s", outcome.Op, outcome.Body, outcome.MachineKind, outcome.SoftwareVersion)
-		s.bodyOutcomes[k] = outcome
-	}
-	return nil
-}
-
-func (s *standInStore) ListBodyCompileOutcomes(ctx context.Context, machineKind string) ([]*planpb.BodyCompileOutcome, error) {
-	if s.listErr != nil {
-		return nil, s.listErr
-	}
-	var list []*planpb.BodyCompileOutcome
-	for _, f := range s.bodyOutcomes {
-		if machineKind == "" || f.MachineKind == machineKind {
-			list = append(list, f)
-		}
-	}
-	return list, nil
-}
 
 func baseSpec() kernelplan.PackageSpec {
 	return kernelplan.PackageSpec{
@@ -681,7 +619,7 @@ func TestCheckPackages(t *testing.T) {
 	}
 
 	// 1. Empty store: all missing
-	emptyStore := newStandInStore()
+	emptyStore := kernelplan.NewMemoryPackageStore()
 	repEmpty, err := kernelplan.CheckPackages(ctx, emptyStore, "test-model", plan, segments, machineKind)
 	if err != nil {
 		t.Fatalf("CheckPackages empty: %v", err)
@@ -691,9 +629,8 @@ func TestCheckPackages(t *testing.T) {
 	}
 
 	// 2. Partial store: reports present and missing accurately
-	partialStore := newStandInStore()
-	partialStore.packages[pkgs[0].Key] = true
-	partialStore.packages[pkgs[2].Key] = true
+	partialStore := kernelplan.NewMemoryPackageStore()
+	partialStore.AddPackage(pkgs[0].Key, pkgs[2].Key)
 	repPartial, err := kernelplan.CheckPackages(ctx, partialStore, "test-model", plan, segments, machineKind)
 	if err != nil {
 		t.Fatalf("CheckPackages partial: %v", err)
@@ -726,7 +663,7 @@ func TestPackageCompileFailureThreeCases(t *testing.T) {
 		t.Fatalf("expected 3 packages, got %d", len(pkgs))
 	}
 
-	store := newStandInStore()
+	store := kernelplan.NewMemoryPackageStore()
 	model := "test-model"
 
 	// Case 1: After a compile task reports a failure, the store holds a record of it.
@@ -851,7 +788,7 @@ func TestPackageCompileFailureThreeCases(t *testing.T) {
 		t.Fatalf("RecordCompileFailure: %v", err)
 	}
 	// Simulate successful build of submod_2 placed into store
-	store.packages[pkgs[1].Key] = true
+	store.AddPackage(pkgs[1].Key)
 	rep3Success, err := kernelplan.CheckPackages(ctx, store, model, plan, segments, machineKind)
 	if err != nil {
 		t.Fatalf("CheckPackages Case 3 success: %v", err)
@@ -944,7 +881,7 @@ func TestCheckPackages_BodyCompileOutcomes(t *testing.T) {
 	markTestSegmentsRun(segments)
 	machineKind := "gpu:nvidia l4"
 	plan := newSmallGraphPlan()
-	store := newStandInStore()
+	store := kernelplan.NewMemoryPackageStore()
 
 	// Record a body compile outcome for vxpu::fp8_linear:reference (failed)
 	bo := &planpb.BodyCompileOutcome{
@@ -971,7 +908,7 @@ func TestCheckPackages_BodyCompileOutcomes(t *testing.T) {
 	}
 
 	// An error during ListBodyCompileOutcomes must not be swallowed.
-	store.listErr = errors.New("simulated store list failure")
+	store.SetListErr(errors.New("simulated store list failure"))
 	_, err = kernelplan.CheckPackages(ctx, store, "model1", plan, segments, machineKind)
 	if err == nil || !strings.Contains(err.Error(), "listing body compile outcomes") {
 		t.Fatalf("expected error from CheckPackages when ListBodyCompileOutcomes fails, got: %v", err)
