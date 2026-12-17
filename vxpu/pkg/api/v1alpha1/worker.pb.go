@@ -196,7 +196,13 @@ type CreateSessionRequest struct {
 	// Device is the requested PyTorch device (for example "cuda", "cuda:0",
 	// "xla", "xla:0", "tpu", "tpu:0", or "cpu"). When empty, the worker uses its
 	// configured default device.
-	Device        string `protobuf:"bytes,1,opt,name=device,proto3" json:"device,omitempty"`
+	Device string `protobuf:"bytes,1,opt,name=device,proto3" json:"device,omitempty"`
+	// Model is an optional advisory affinity hint naming a model or instance key
+	// whose weights this session expects to use. When a ready single-host serving
+	// pod already serves that model, matches the requested device, and has
+	// headroom, vxpu-router places the session on that pod. Otherwise vxpu-router
+	// falls back to standard worker-pool placement.
+	Model         string `protobuf:"bytes,2,opt,name=model,proto3" json:"model,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -234,6 +240,13 @@ func (*CreateSessionRequest) Descriptor() ([]byte, []int) {
 func (x *CreateSessionRequest) GetDevice() string {
 	if x != nil {
 		return x.Device
+	}
+	return ""
+}
+
+func (x *CreateSessionRequest) GetModel() string {
+	if x != nil {
+		return x.Model
 	}
 	return ""
 }
@@ -2950,8 +2963,8 @@ type GetWorkerStatusResponse struct {
 	// Device names the worker's resolved default PyTorch device, such as
 	// "cuda:0", "xla:0", or "cpu".
 	Device string `protobuf:"bytes,1,opt,name=device,proto3" json:"device,omitempty"`
-	// ActiveSessions reports the number of live tensor sessions currently open
-	// on this worker.
+	// ActiveSessions reports the number of live unmanaged TensorWorker sessions
+	// currently open on this worker, excluding engine-managed serving sessions.
 	ActiveSessions int32 `protobuf:"varint,2,opt,name=active_sessions,json=activeSessions,proto3" json:"active_sessions,omitempty"`
 	// SharedDeviceWeights reports the number of unique content-addressed
 	// read-only weights currently resident in device memory and shareable across
@@ -3430,9 +3443,10 @@ const file_proto_worker_proto_rawDesc = "" +
 	"\x05shape\x18\x02 \x03(\x03R\x05shape\x12\x14\n" +
 	"\x05dtype\x18\x03 \x01(\tR\x05dtype\x12\x16\n" +
 	"\x06stride\x18\x04 \x03(\x03R\x06stride\x12\x1b\n" +
-	"\tread_only\x18\x05 \x01(\bR\breadOnly\".\n" +
+	"\tread_only\x18\x05 \x01(\bR\breadOnly\"D\n" +
 	"\x14CreateSessionRequest\x12\x16\n" +
-	"\x06device\x18\x01 \x01(\tR\x06device\"N\n" +
+	"\x06device\x18\x01 \x01(\tR\x06device\x12\x14\n" +
+	"\x05model\x18\x02 \x01(\tR\x05model\"N\n" +
 	"\x15CreateSessionResponse\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x16\n" +
