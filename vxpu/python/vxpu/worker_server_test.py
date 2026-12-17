@@ -1940,20 +1940,28 @@ class TestWorkerServicerXLA(unittest.TestCase):
                 )
                 self.assertEqual(sync_calls, [])
 
-                # Explicit Sync triggers a blocking XLA step barrier.
+                # Explicit Sync with wait unset defaults to a blocking XLA step barrier.
                 stub.Sync(worker_pb2.SyncRequest(session_id=sid))
                 self.assertEqual(sync_calls, [True])
 
+                # Explicit Sync with wait=True triggers a blocking XLA step barrier.
+                stub.Sync(worker_pb2.SyncRequest(session_id=sid, wait=True))
+                self.assertEqual(sync_calls, [True, True])
+
+                # Explicit Sync with wait=False triggers a non-blocking XLA step barrier.
+                stub.Sync(worker_pb2.SyncRequest(session_id=sid, wait=False))
+                self.assertEqual(sync_calls, [True, True, False])
+
                 # GetTensor triggers a blocking XLA step barrier before copying bytes to host.
                 got = stub.GetTensor(worker_pb2.GetTensorRequest(session_id=sid, handle=mm.result.tensor.handle))
-                self.assertEqual(sync_calls, [True, True])
+                self.assertEqual(sync_calls, [True, True, False, True])
                 vals = list(struct.unpack("<4f", got.data))
                 self.assertEqual(vals, [19.0, 22.0, 43.0, 50.0])
 
                 # CloseSession flushes freed XLA buffers via a non-blocking step barrier.
                 close_resp = stub.CloseSession(worker_pb2.CloseSessionRequest(session_id=sid))
                 self.assertEqual(close_resp.freed_tensors, 3)
-                self.assertEqual(sync_calls, [True, True, False])
+                self.assertEqual(sync_calls, [True, True, False, True, False])
 
                 with self.assertRaises(grpc.RpcError) as closed_ctx:
                     stub.Sync(worker_pb2.SyncRequest(session_id=sid))
@@ -1966,6 +1974,22 @@ class TestWorkerServicerXLA(unittest.TestCase):
                 channel.close()
                 server.stop(grace=1)
                 servicer.close()
+
+    def test_sync_device_cuda_and_cpu_wait_behavior(self) -> None:
+        cuda_sync_devices: list[torch.device] = []
+        with (
+            mock.patch.object(torch.cuda, "is_available", return_value=True),
+            mock.patch.object(
+                torch.cuda,
+                "synchronize",
+                side_effect=cuda_sync_devices.append,
+            ),
+        ):
+            worker_server.sync_device(torch.device("cuda", 0), wait=True)
+            worker_server.sync_device(torch.device("cuda", 0), wait=False)
+            worker_server.sync_device(torch.device("cpu"), wait=True)
+            worker_server.sync_device(torch.device("cpu"), wait=False)
+        self.assertEqual(cuda_sync_devices, [torch.device("cuda", 0)])
 
     def _put_tensor(
         self, stub: worker_pb2_grpc.TensorWorkerStub, sid: str, tensor: torch.Tensor
