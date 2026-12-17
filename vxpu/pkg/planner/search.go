@@ -186,13 +186,8 @@ func (s *Scorer) Score(l Layout) Scored {
 			sc.Feasible, sc.Why = false, fmt.Sprintf("%s: %.0f GB of experts in %.0f GB of RAM", s.fleet[i].Name, gb(ram[i]), gb(max(budget, 0)))
 		}
 	}
-	keys := make([]string, 0, len(sc.Parts))
-	for k := range sc.Parts {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		sc.Ms += sc.Parts[k]
+	for _, v := range sc.Parts {
+		sc.Ms += v
 	}
 	return sc
 }

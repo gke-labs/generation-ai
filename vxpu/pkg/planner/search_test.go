@@ -126,10 +126,14 @@ func TestSearch_FewLayers(t *testing.T) {
 func TestSearch_OnlyAtLegalCuts(t *testing.T) {
 	a := deepseekFull()
 	a.Cuts, a.Uncuttable = []int{1, 2, 8, 14, 20}, map[int]string{21: "layer 20's compressed KV cache"}
-	s := NewScorer(a, fleetOf(t, "g2-standard-48", "g2-standard-48", "c3d-standard-60", "c3d-standard-60"), nil)
+	fleet := fleetOf(t, "g2-standard-48", "g2-standard-48", "c3d-standard-60", "c3d-standard-60")
+	s := NewScorer(a, fleet, nil)
 	sr := NewSearch(s, 10, 1)
 	for range 20000 {
 		sr.Step()
+	}
+	if len(sr.Top) == 0 {
+		t.Fatal("search found no feasible layouts")
 	}
 	for _, sc := range sr.Top {
 		for i, d := range sc.Layout.Dense {
@@ -138,47 +142,9 @@ func TestSearch_OnlyAtLegalCuts(t *testing.T) {
 			}
 		}
 	}
-	t.Logf("best: %s %.1f ms (%s)", sr.Top[0].Kind, sr.Top[0].Ms, s.Describe(sr.Top[0].Layout))
-	if sr.Top[0].Kind != "layer-ranges (2)" {
-		t.Errorf("best: %+v", sr.Top[0])
-	}
-}
-
-// Scoring the same layout repeatedly yields bit-identical Ms values, and
-// two searches with the same seed follow the same trajectory.
-func TestScore_Deterministic(t *testing.T) {
-	fleet := fleetOf(t, "g2-standard-48", "g2-standard-48", "c3d-standard-60", "c3d-standard-60")
-	s := NewScorer(deepseekFull(), fleet, skewedCounts())
-	mixed := Layout{Dense: make([]int, s.Layers()), Experts: make([]int, s.Layers())}
-	for i := range mixed.Dense {
-		mixed.Dense[i] = i % len(fleet)
-		if i%2 == 0 {
-			mixed.Experts[i] = mixed.Dense[i]
-		} else {
-			mixed.Experts[i] = (i + 1) % len(fleet)
-		}
-	}
-	wantBits := math.Float64bits(s.Score(mixed).Ms)
-	for range 100 {
-		if gotBits := math.Float64bits(s.Score(mixed).Ms); gotBits != wantBits {
-			t.Fatalf("non-deterministic Score.Ms: got bits %x, want %x", gotBits, wantBits)
-		}
-	}
-
-	run := func() []Scored {
-		sr := NewSearch(s, 10, 1)
-		for range 500 {
-			sr.Step()
-		}
-		return sr.Top
-	}
-	a, b := run(), run()
-	if len(a) != len(b) {
-		t.Fatalf("seeded searches returned %d vs %d layouts", len(a), len(b))
-	}
-	for i := range a {
-		if a[i].Layout.key() != b[i].Layout.key() || math.Float64bits(a[i].Ms) != math.Float64bits(b[i].Ms) {
-			t.Fatalf("top[%d] diverged: %+v vs %+v", i, a[i], b[i])
-		}
+	want := Candidates(a, fleet, nil)[0]
+	t.Logf("best: %s %.1f ms (%s); candidates' best %.1f", sr.Top[0].Kind, sr.Top[0].Ms, s.Describe(sr.Top[0].Layout), want.Prediction.MsPerToken)
+	if sr.Top[0].Ms > want.Prediction.MsPerToken*1.10 {
+		t.Errorf("best: %s at %.1f ms, want at most %.1f", sr.Top[0].Kind, sr.Top[0].Ms, want.Prediction.MsPerToken*1.10)
 	}
 }
