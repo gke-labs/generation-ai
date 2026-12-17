@@ -26,14 +26,12 @@ requests from racing on process-global Inductor configuration, environment
 variables, and kernel knobs.
 """
 
-from concurrent import futures
 import argparse
 import os
 import tempfile
 import threading
 
 import grpc
-from grpc_health.v1 import health, health_pb2, health_pb2_grpc
 import requests
 
 from . import (
@@ -238,25 +236,8 @@ def create_server(
 ) -> grpc.Server:
     """Creates a configured gRPC server with the Compiler and Health services."""
     servicer = CompilerServicer(modelstore, artifact_dir, artifact_ref, software_version)
-    options = [
-        ("grpc.max_receive_message_length", MAX_MESSAGE_BYTES),
-        ("grpc.max_send_message_length", MAX_MESSAGE_BYTES),
-        ("grpc.http2.min_recv_ping_interval_without_data_ms", 10000),
-        ("grpc.keepalive_permit_without_calls", 1),
-        ("grpc.http2.max_pings_without_data", 0),
-    ]
-    interceptors = [server_mtls.interceptor] if server_mtls is not None else None
-    server = grpc.server(
-        futures.ThreadPoolExecutor(max_workers=max_workers),
-        interceptors=interceptors,
-        options=options,
-    )
+    server = mtls.new_grpc_server(max_workers, MAX_MESSAGE_BYTES, server_mtls)
     vxpu_pb2_grpc.add_CompilerServicer_to_server(servicer, server)
-
-    health_servicer = health.HealthServicer()
-    health_servicer.set("", health_pb2.HealthCheckResponse.SERVING)
-    health_pb2_grpc.add_HealthServicer_to_server(health_servicer, server)  # pyright: ignore[reportUnknownMemberType]
-
     return server
 
 
@@ -268,16 +249,10 @@ def main() -> None:
     parser.add_argument("--artifact", required=True, help="path to staged artifact directory")
     parser.add_argument("--artifact-ref", required=True, help="store reference of the staged artifact")
     parser.add_argument("--software-version", required=True, help="executor software version reported by the agent")
-    parser.add_argument(
-        "--tls-dir",
-        default="",
-        help="directory containing ca.crt, tls.crt, and tls.key for coordinator mTLS; empty serves plaintext",
-    )
+    mtls.add_tls_argument(parser)
     args = parser.parse_args()
 
-    server_mtls: mtls.ServerMTLS | None = (
-        mtls.load_server_mtls(args.tls_dir) if args.tls_dir else None
-    )
+    server_mtls = mtls.load_server_mtls(args.tls_dir) if args.tls_dir else None
     server = create_server(
         modelstore=args.modelstore,
         artifact_dir=args.artifact,
@@ -286,12 +261,10 @@ def main() -> None:
         server_mtls=server_mtls,
     )
     bind_addr = f"{args.host}:{args.port}"
-    port = mtls.bind_port(server, bind_addr, server_mtls)
-    if port == 0:
-        raise RuntimeError(f"failed to bind compiler server on {bind_addr}")
-    server.start()
-    print(f"[vxpu] compiler serving on {bind_addr} (mtls={server_mtls is not None})", flush=True)
-    server.wait_for_termination()
+    mtls.serve(
+        server, (bind_addr,), server_mtls, "compiler server",
+        f"[vxpu] compiler serving on {bind_addr} (mtls={server_mtls is not None})",
+    )
 
 
 if __name__ == "__main__":

@@ -32,10 +32,8 @@ import os
 import sys
 import threading
 import time
-from concurrent import futures
 
 import grpc
-from grpc_health.v1 import health, health_pb2, health_pb2_grpc
 import torch
 
 from . import mtls, paged_kv, physplan, plan_pb2, segments, speculation, vxpu_pb2, vxpu_pb2_grpc, worker_memory, worker_pb2, worker_pb2_grpc, worker_server, xla_runtime
@@ -761,11 +759,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="/tmp/vxpu",
         help="directory where received artifacts are staged",
     )
-    parser.add_argument(
-        "--tls-dir",
-        default="",
-        help="directory containing ca.crt, tls.crt, and tls.key for coordinator mTLS; empty serves plaintext",
-    )
+    mtls.add_tls_argument(parser)
     parser.add_argument(
         "--modelstore",
         default="",
@@ -788,21 +782,6 @@ def create_server(
     max_workers: int = 10,
 ) -> tuple[grpc.Server, ExecutorServicer]:
     """Creates one gRPC server hosting Executor, TensorWorker, and Health services."""
-    options = [
-        ("grpc.max_receive_message_length", MAX_MESSAGE_BYTES),
-        ("grpc.max_send_message_length", MAX_MESSAGE_BYTES),
-        # Clients ping to keep port-forward tunnels alive through
-        # long LoadModel calls; accept them.
-        ("grpc.http2.min_recv_ping_interval_without_data_ms", 10000),
-        ("grpc.keepalive_permit_without_calls", 1),
-        ("grpc.http2.max_pings_without_data", 0),
-    ]
-    interceptors = [server_mtls.interceptor] if server_mtls is not None else None
-    server = grpc.server(
-        futures.ThreadPoolExecutor(max_workers=max_workers),
-        interceptors=interceptors,
-        options=options,
-    )
     servicer = ExecutorServicer(
         device=device,
         keep_alive_s=keep_alive_s,
@@ -812,20 +791,16 @@ def create_server(
         blob_dir=blob_dir,
         package_dir=package_dir,
     )
+    server = mtls.new_grpc_server(max_workers, MAX_MESSAGE_BYTES, server_mtls)
     vxpu_pb2_grpc.add_ExecutorServicer_to_server(servicer, server)
     worker_pb2_grpc.add_TensorWorkerServicer_to_server(servicer.worker, server)
-    health_servicer = health.HealthServicer()
-    health_servicer.set("", health_pb2.HealthCheckResponse.SERVING)
-    health_pb2_grpc.add_HealthServicer_to_server(health_servicer, server)
     return server, servicer
 
 
 def main() -> None:
     args = build_parser().parse_args()
     swap_config = worker_server.swap_config_from_args(args)
-    server_mtls: mtls.ServerMTLS | None = (
-        mtls.load_server_mtls(args.tls_dir) if args.tls_dir else None
-    )
+    server_mtls = mtls.load_server_mtls(args.tls_dir) if args.tls_dir else None
     server, servicer = create_server(
         device=args.device,
         keep_alive_s=args.keep_alive,
@@ -836,23 +811,12 @@ def main() -> None:
         blob_dir=args.blob_dir,
         package_dir=args.package_dir,
     )
-    print(f"[vxpu] executor on {args.host}:{args.port} (device={servicer.device}, "
-          f"keep-alive={args.keep_alive}s, "
-          f"threads={torch.get_num_threads()}, "
-          f"mtls={server_mtls is not None})",
-          flush=True)
-    bind_addr = f"{args.host}:{args.port}"
-    port = mtls.bind_port(server, bind_addr, server_mtls)
-    if port == 0:
-        bind_addr = f"[::]:{args.port}"
-        port = mtls.bind_port(server, bind_addr, server_mtls)
-    if port == 0:
-        raise RuntimeError(f"failed to bind executor server on {bind_addr}")
-    server.start()
-    try:
-        server.wait_for_termination()
-    finally:
-        servicer.close()
+    mtls.serve(
+        server, (f"{args.host}:{args.port}", f"[::]:{args.port}"), server_mtls, "executor server",
+        f"[vxpu] executor on {args.host}:{args.port} (device={servicer.device}, "
+        f"keep-alive={args.keep_alive}s, threads={torch.get_num_threads()}, mtls={server_mtls is not None})",
+        on_close=servicer.close,
+    )
 
 
 if __name__ == "__main__":
