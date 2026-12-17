@@ -29,11 +29,18 @@ from torch.overrides import TorchFunctionMode
 from torch.utils import _pytree as pytree
 from torch.utils._python_dispatch import TorchDispatchMode
 
-from . import remote, worker_pb2, worker_server
+from . import remote, worker_pb2
 
 _ALLOWED_NAMESPACES = ("aten", "vxpu")
 _STATIC_OUT_TYPES = (bool, int, float, str, bytes)
 _PASSTHROUGH_ARG_TYPES = (bool, int, float, str, torch.dtype, torch.device, torch.memory_format, torch.layout)
+_HOST_FUNCS = frozenset((
+    torch.tensor,
+    torch.as_tensor,
+    torch.Tensor.cpu,
+    torch.Tensor.numpy,
+    getattr(torch.Tensor, "tolist"),
+))
 
 
 class _LoweringAbort(Exception):
@@ -44,13 +51,13 @@ class _HandleLike(Protocol):
     handle: int
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _SlotRef:
     kind: Literal["input", "capture", "op"]
     index: int
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _OutSlot:
     kind: Literal["input", "result", "static"]
     value: object
@@ -62,69 +69,40 @@ def _resolve_slot(ref: _SlotRef, num_inputs: int, num_captures: int) -> int:
     return num_inputs + ref.index if ref.kind == "capture" else num_inputs + num_captures + ref.index
 
 
-def _to_op_arg(
+def _encode_fn_arg(
     value: object, session: remote.RemoteSession, num_inputs: int, num_captures: int
 ) -> worker_pb2.OpArg:
-    if isinstance(value, _SlotRef):
-        return worker_pb2.OpArg(value_slot=_resolve_slot(value, num_inputs, num_captures))
-    if value is None:
-        return worker_pb2.OpArg(none_val=True)
-    if isinstance(value, bool):
-        return worker_pb2.OpArg(bool_val=value)
-    if isinstance(value, int):
-        return worker_pb2.OpArg(int_val=value)
-    if isinstance(value, float):
-        return worker_pb2.OpArg(float_val=value)
-    if isinstance(value, str):
-        return worker_pb2.OpArg(string_val=value)
-    if isinstance(value, torch.dtype):
-        return worker_pb2.OpArg(dtype_val=worker_server.dtype_to_name(value))
-    if isinstance(value, torch.device):
-        return worker_pb2.OpArg(device_val="" if remote.is_remote_device(session, value) else str(value))
-    if isinstance(value, torch.memory_format):
-        return worker_pb2.OpArg(memory_format_val=str(value).removeprefix("torch."))
-    if isinstance(value, torch.layout):
-        return worker_pb2.OpArg(layout_val=str(value).removeprefix("torch."))
-    if isinstance(value, (tuple, list)):
-        items = [_to_op_arg(i, session, num_inputs, num_captures) for i in cast(Sequence[object], value)]
-        return worker_pb2.OpArg(sequence_val=worker_pb2.OpArgList(items=items, is_tuple=isinstance(value, tuple)))
-    raise _LoweringAbort(f"unsupported op argument type {type(value).__name__}")
+    def _encode_ref(item: object) -> worker_pb2.OpArg | None:
+        return (
+            worker_pb2.OpArg(value_slot=_resolve_slot(item, num_inputs, num_captures))
+            if isinstance(item, _SlotRef)
+            else None
+        )
 
-
-def _target_device(func: Any, args: tuple[object, ...], kwargs: Mapping[str, object]) -> torch.device | None:
-    if isinstance(dev := kwargs.get("device"), torch.device):
-        return dev
-    if func == torch.ops.aten.to.device and len(args) >= 2 and isinstance(args[1], torch.device):
-        return args[1]
-    if func == torch.ops.aten.to.other and len(args) >= 2 and isinstance(args[1], torch.Tensor):
-        return args[1].device
-    return None
+    try:
+        return remote.encode_op_arg(value, session, _encode_ref)
+    except TypeError as exc:
+        raise _LoweringAbort(str(exc)) from exc
 
 
 class _FXLowerer:
     """Traces a Dynamo FX GraphModule with FakeTensors into a DefineFunction op DAG."""
 
-    def __init__(self, session: remote.RemoteSession, fake_mode: FakeTensorMode) -> None:
-        self.session, self.fake_mode = session, fake_mode
+    def __init__(self, session: remote.RemoteSession, fake_mode: FakeTensorMode, grad_enabled: bool) -> None:
+        self.session, self.fake_mode, self.grad_enabled = session, fake_mode, grad_enabled
         self.slot_refs: dict[int, _SlotRef] = {}
         self.cap_refs: list[_HandleLike] = []
         self._cap_fakes: dict[int, remote.RemoteTensor] = {}
+        self.cap_fake_to_real: dict[int, remote.RemoteTensor] = {}
         self.ops: list[tuple[str, tuple[object, ...], tuple[tuple[str, object], ...], int]] = []
         self.next_op_slot = 0
         self.bypass_dispatch = False
 
-    def has_remote(self, value: object) -> bool:
-        if isinstance(value, remote.RemoteTensor):
-            return True
-        if isinstance(value, (tuple, list)):
-            return any(self.has_remote(i) for i in cast(Sequence[object], value))
-        if isinstance(value, Mapping):
-            return any(self.has_remote(i) for i in cast(Mapping[object, object], value).values())
-        return False
-
     def _track_remote(self, tensor: remote.RemoteTensor) -> remote.RemoteTensor:
         if tensor.session is not self.session:
             raise _LoweringAbort("cannot mix RemoteTensors from different sessions")
+        if self.grad_enabled and tensor.requires_grad:
+            raise _LoweringAbort("grad-enabled RemoteTensor requires eager autograd")
         if tensor.is_fake:
             return tensor
         if (cached := self._cap_fakes.get(tensor.handle)) is not None:
@@ -132,38 +110,40 @@ class _FXLowerer:
         cap_idx = len(self.cap_refs)
         self.cap_refs.append(tensor.handle_ref)
         with self.fake_mode:
-            elem = torch.empty_strided(
-                tuple(tensor.shape), tuple(tensor.stride()), dtype=tensor.dtype, device="meta"
-            )
+            elem = torch.empty_strided(tuple(tensor.shape), tuple(tensor.stride()), dtype=tensor.dtype, device="meta")
             fake_t = remote.RemoteTensor.from_fake(self.session, elem)
         self._cap_fakes[tensor.handle] = fake_t
+        self.cap_fake_to_real[id(fake_t)] = tensor
         self.slot_refs[id(fake_t)] = _SlotRef("capture", cap_idx)
         return fake_t
 
     def _encode_arg(self, value: object) -> object:
-        if isinstance(value, remote.RemoteTensor):
-            tracked = self._track_remote(value)
-            if (ref := self.slot_refs.get(id(tracked))) is None:
-                raise _LoweringAbort("untracked RemoteTensor argument")
-            return ref
-        if isinstance(value, torch.Tensor):
-            raise _LoweringAbort(f"non-remote tensor argument on {value.device}")
-        if value is None or isinstance(value, _PASSTHROUGH_ARG_TYPES):
-            return value
-        if isinstance(value, tuple):
-            return tuple(self._encode_arg(i) for i in cast(tuple[object, ...], value))
-        if isinstance(value, list):
-            return [self._encode_arg(i) for i in cast(list[object], value)]
-        raise _LoweringAbort(f"unsupported op argument type {type(value).__name__}")
+        def _leaf(item: object) -> object:
+            if isinstance(item, remote.RemoteTensor):
+                tracked = self._track_remote(item)
+                if (ref := self.slot_refs.get(id(tracked))) is None:
+                    raise _LoweringAbort("untracked RemoteTensor argument")
+                return ref
+            if isinstance(item, torch.Tensor):
+                raise _LoweringAbort(f"non-remote tensor argument on {item.device}")
+            if item is None or isinstance(item, _PASSTHROUGH_ARG_TYPES):
+                return item
+            raise _LoweringAbort(f"unsupported op argument type {type(item).__name__}")
+
+        return pytree.tree_map(_leaf, value)
 
     def _unwrap_fake(self, value: object) -> object:
-        if isinstance(value, remote.RemoteTensor):
-            return self._track_remote(value).fake_elem
-        if isinstance(value, tuple):
-            return tuple(self._unwrap_fake(i) for i in cast(tuple[object, ...], value))
-        if isinstance(value, list):
-            return [self._unwrap_fake(i) for i in cast(list[object], value)]
-        return value
+        def _leaf(item: object) -> object:
+            return self._track_remote(item).fake_elem if isinstance(item, remote.RemoteTensor) else item
+
+        return pytree.tree_map(_leaf, value)
+
+    def _wrap_meta(self, item: torch.Tensor, op_name: str, slot_idx: int) -> remote.RemoteTensor:
+        if item.device.type != "meta":
+            raise _LoweringAbort(f"op {op_name} produced non-remote tensor on {item.device}")
+        wrapped = remote.RemoteTensor.from_fake(self.session, item)
+        self.slot_refs[id(wrapped)] = _SlotRef("op", slot_idx)
+        return wrapped
 
     def _record_outputs(
         self,
@@ -176,7 +156,7 @@ class _FXLowerer:
         if isinstance(raw_out, torch.Tensor):
             if raw_out.device.type != "meta":
                 raise _LoweringAbort(f"op {op_name} produced non-remote tensor on {raw_out.device}")
-            ref = _SlotRef("op", self.next_op_slot)
+            slot_idx = self.next_op_slot
             self.next_op_slot += 1
             self.ops.append((op_name, enc_args, enc_kwargs, 0))
             if mutated is not None:
@@ -186,11 +166,9 @@ class _FXLowerer:
                     or raw_out.dtype != mutated.dtype
                 ):
                     raise _LoweringAbort(f"in-place metadata change in {op_name}")
-                self.slot_refs[id(mutated)] = ref
+                self.slot_refs[id(mutated)] = _SlotRef("op", slot_idx)
                 return mutated
-            wrapped = remote.RemoteTensor.from_fake(self.session, raw_out)
-            self.slot_refs[id(wrapped)] = ref
-            return wrapped
+            return self._wrap_meta(raw_out, op_name, slot_idx)
         if raw_out is None:
             self.next_op_slot += 1
             self.ops.append((op_name, enc_args, enc_kwargs, 0))
@@ -199,20 +177,16 @@ class _FXLowerer:
             seq = cast(Sequence[object], raw_out)
             unpack, start = len(seq), self.next_op_slot
             self.next_op_slot += max(unpack, 1)
-            wrapped_items: list[object] = []
+            items: list[object] = []
             for offset, item in enumerate(seq):
                 if isinstance(item, torch.Tensor):
-                    if item.device.type != "meta":
-                        raise _LoweringAbort(f"op {op_name} produced non-remote tensor on {item.device}")
-                    wrapped_item = remote.RemoteTensor.from_fake(self.session, item)
-                    self.slot_refs[id(wrapped_item)] = _SlotRef("op", start + offset)
-                    wrapped_items.append(wrapped_item)
+                    items.append(self._wrap_meta(item, op_name, start + offset))
                 elif item is None:
-                    wrapped_items.append(None)
+                    items.append(None)
                 else:
                     raise _LoweringAbort(f"unsupported sequence output {type(item).__name__} from {op_name}")
             self.ops.append((op_name, enc_args, enc_kwargs, unpack))
-            return tuple(wrapped_items) if isinstance(raw_out, tuple) else wrapped_items
+            return tuple(items) if isinstance(raw_out, tuple) else items
         raise _LoweringAbort(f"non-tensor output {type(raw_out).__name__} from {op_name}")
 
     def dispatch_aten(self, func: Any, args: tuple[object, ...], kwargs: Mapping[str, object]) -> object:
@@ -220,40 +194,36 @@ class _FXLowerer:
         parts = op_name.split(".")
         if len(parts) not in (2, 3) or parts[0] not in _ALLOWED_NAMESPACES:
             raise _LoweringAbort(f"unsupported op {op_name}")
+        if self.grad_enabled and kwargs.get("requires_grad"):
+            raise _LoweringAbort(f"grad-enabled op {op_name}")
 
-        has_remote = self.has_remote(args) or self.has_remote(kwargs)
-        enc_kw, enc_pos = dict(kwargs), list(args)
-        target_dev = _target_device(func, args, kwargs)
+        has_remote = next(remote.iter_remote_tensors((args, kwargs)), None) is not None
+        enc_pos, enc_kw = args, dict(kwargs)
+        target_dev = remote.target_device(func, args, kwargs)
         if has_remote:
             if target_dev is not None and target_dev.type == "meta":
-                if isinstance(enc_kw.get("device"), torch.device):
-                    enc_kw["device"] = self.session.device
-                elif func == torch.ops.aten.to.device and len(enc_pos) >= 2:
-                    enc_pos[1] = self.session.device
+                enc_pos, enc_kw = remote.rewrite_device_arg(func, enc_pos, enc_kw, self.session.device)
             elif target_dev is not None and not remote.is_remote_device(self.session, target_dev):
                 raise _LoweringAbort(f"non-remote target device {target_dev} in {op_name}")
         elif target_dev is None or not remote.is_remote_device(self.session, target_dev):
             raise _LoweringAbort(f"local host op {op_name}")
 
-        enc_args = tuple(self._encode_arg(a) for a in enc_pos)
+        enc_args = cast(tuple[object, ...], self._encode_arg(enc_pos))
         enc_kwargs = tuple((k, self._encode_arg(v)) for k, v in enc_kw.items())
+        u_args = cast(tuple[object, ...], self._unwrap_fake(args))
+        u_kw = cast(dict[str, object], self._unwrap_fake(dict(kwargs)))
+        if (dev := remote.target_device(func, u_args, u_kw)) is not None and remote.is_remote_device(self.session, dev):
+            u_args, u_kw = remote.rewrite_device_arg(func, u_args, u_kw, torch.device("meta"))
 
-        u_args = tuple(self._unwrap_fake(a) for a in args)
-        u_kw = {k: self._unwrap_fake(v) for k, v in kwargs.items()}
-        if isinstance(dev := u_kw.get("device"), torch.device) and remote.is_remote_device(self.session, dev):
-            u_kw["device"] = torch.device("meta")
-        if func == torch.ops.aten.to.device and len(u_args) >= 2 and isinstance(u_args[1], torch.device):
-            if remote.is_remote_device(self.session, u_args[1]):
-                u_args = (u_args[0], torch.device("meta"), *u_args[2:])
-
-        raw_out = func(*u_args, **u_kw)
-        return self._record_outputs(op_name, enc_args, enc_kwargs, raw_out, remote.mutated_target(func, args, kwargs))
+        raw_mutated = remote.mutated_target(func, args, kwargs)
+        mutated = self._track_remote(raw_mutated) if raw_mutated is not None else None
+        return self._record_outputs(op_name, enc_args, enc_kwargs, func(*u_args, **u_kw), mutated)
 
     def dispatch_sdpa(self, args: tuple[object, ...], kwargs: Mapping[str, object]) -> object:
-        enc_args = tuple(self._encode_arg(a) for a in args)
+        enc_args = cast(tuple[object, ...], self._encode_arg(args))
         enc_kwargs = tuple((k, self._encode_arg(v)) for k, v in kwargs.items())
-        u_args = tuple(self._unwrap_fake(a) for a in args)
-        u_kw = {k: self._unwrap_fake(v) for k, v in kwargs.items()}
+        u_args = cast(tuple[object, ...], self._unwrap_fake(args))
+        u_kw = cast(dict[str, object], self._unwrap_fake(dict(kwargs)))
         prev = self.bypass_dispatch
         self.bypass_dispatch = True
         try:
@@ -284,7 +254,9 @@ class _LoweringFunctionMode(TorchFunctionMode):
         self, func: Any, types: tuple[type, ...], args: tuple[object, ...] = (), kwargs: Mapping[str, object] | None = None
     ) -> object:
         kw = dict(kwargs) if kwargs else {}
-        if self._lowerer.has_remote(args) or self._lowerer.has_remote(kw):
+        if func in _HOST_FUNCS or (func is torch.Tensor.requires_grad_ and self._lowerer.grad_enabled):
+            raise _LoweringAbort(f"unsupported lowering op {func}")
+        if next(remote.iter_remote_tensors((args, kw)), None) is not None:
             args, kw = remote.apply_autocast(func, args, kw)
             if func is torch.nn.functional.scaled_dot_product_attention:
                 return self._lowerer.dispatch_sdpa(args, kw)
@@ -349,20 +321,6 @@ def _resolve_inputs(
     return (None, []) if session is None or session.closed else (session, tensor_inputs)
 
 
-def _placeholder_meta(gm: torch.fx.GraphModule, count: int) -> tuple[list[object], FakeTensorMode | None]:
-    placeholders = [node for node in gm.graph.nodes if node.op == "placeholder"]
-    if len(placeholders) != count:
-        return [None] * count, None
-    values: list[object] = []
-    fake_mode: FakeTensorMode | None = None
-    for node in placeholders:
-        ev = node.meta.get("example_value")
-        values.append(ev)
-        if fake_mode is None and isinstance(ev, remote.RemoteTensor) and ev.is_fake:
-            fake_mode = maybe_get_fake_mode(ev.fake_elem)
-    return values, fake_mode
-
-
 def backend(gm: torch.fx.GraphModule, example_inputs: Sequence[object]) -> Callable[..., Any]:
     """Lowers a TorchDynamo FX GraphModule into a TensorWorker.DefineFunction callable.
 
@@ -370,12 +328,18 @@ def backend(gm: torch.fx.GraphModule, example_inputs: Sequence[object]) -> Calla
     grad-enabled inputs fall back cleanly to eager execution via gm.forward.
     """
     session, tensor_inputs = _resolve_inputs(example_inputs)
-    if session is None or (torch.is_grad_enabled() and any(t.requires_grad for _, t in tensor_inputs)):
+    grad_enabled = torch.is_grad_enabled()
+    if session is None or (grad_enabled and any(t.requires_grad for _, t in tensor_inputs)):
         return gm.forward
 
-    meta_values, graph_fake_mode = _placeholder_meta(gm, len(example_inputs))
+    placeholders = [n for n in gm.graph.nodes if n.op == "placeholder"]
+    meta_values = [n.meta.get("example_value") for n in placeholders] if len(placeholders) == len(example_inputs) else [None] * len(example_inputs)
+    graph_fake_mode = next(
+        (maybe_get_fake_mode(ev.fake_elem) for ev in meta_values if isinstance(ev, remote.RemoteTensor) and ev.is_fake),
+        None,
+    )
     fake_mode = graph_fake_mode if graph_fake_mode is not None else FakeTensorMode(allow_non_fake_inputs=False)
-    lowerer = _FXLowerer(session, fake_mode)
+    lowerer = _FXLowerer(session, fake_mode, grad_enabled)
     placeholder_arg_by_id: dict[int, int] = {}
     tensor_slot_by_arg = {arg_idx: slot_idx for slot_idx, (arg_idx, _) in enumerate(tensor_inputs)}
     try:
@@ -405,9 +369,9 @@ def backend(gm: torch.fx.GraphModule, example_inputs: Sequence[object]) -> Calla
         fn_ops = [
             worker_pb2.FunctionOp(
                 op=op_name,
-                args=[_to_op_arg(a, session, num_inputs, num_captures) for a in op_args],
+                args=[_encode_fn_arg(a, session, num_inputs, num_captures) for a in op_args],
                 kwargs=[
-                    worker_pb2.NamedOpArg(name=k, value=_to_op_arg(v, session, num_inputs, num_captures))
+                    worker_pb2.NamedOpArg(name=k, value=_encode_fn_arg(v, session, num_inputs, num_captures))
                     for k, v in op_kwargs
                 ],
                 unpack_outputs=unpack,
@@ -424,6 +388,12 @@ def backend(gm: torch.fx.GraphModule, example_inputs: Sequence[object]) -> Calla
             elif isinstance(leaf, remote.RemoteTensor):
                 if (arg_idx := placeholder_arg_by_id.get(id(leaf))) is not None:
                     out_plan.append(_OutSlot("input", arg_idx))
+                elif (cap_real := lowerer.cap_fake_to_real.get(id(leaf))) is not None:
+                    out_plan.append(_OutSlot("static", cap_real))
+                elif not leaf.is_fake:
+                    if leaf.session is not session or (grad_enabled and leaf.requires_grad):
+                        return gm.forward
+                    out_plan.append(_OutSlot("static", leaf))
                 elif (ref := lowerer.slot_refs.get(id(leaf))) is not None:
                     slot = _resolve_slot(ref, num_inputs, num_captures)
                     if (out_idx := slot_to_out.get(slot)) is None:

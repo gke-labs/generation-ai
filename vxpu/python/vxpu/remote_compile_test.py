@@ -21,6 +21,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from concurrent import futures
 import gc
+import operator
 import unittest
 
 import grpc
@@ -62,12 +63,28 @@ class _CountingServicer(worker_server.TensorWorkerServicer):
         self.define_ops: list[list[str]] = []
         self.call_handles: list[int] = []
         self.freed_functions: list[int] = []
+        self.put_count = 0
+        self.get_count = 0
 
     def reset_counts(self) -> None:
         self.run_ops.clear()
         self.define_ops.clear()
         self.call_handles.clear()
         self.freed_functions.clear()
+        self.put_count = 0
+        self.get_count = 0
+
+    def PutTensor(
+        self, request: worker_pb2.PutTensorRequest, context: grpc.ServicerContext
+    ) -> worker_pb2.PutTensorResponse:
+        self.put_count += 1
+        return super().PutTensor(request, context)
+
+    def GetTensor(
+        self, request: worker_pb2.GetTensorRequest, context: grpc.ServicerContext
+    ) -> worker_pb2.GetTensorResponse:
+        self.get_count += 1
+        return super().GetTensor(request, context)
 
     def RunOp(
         self, request: worker_pb2.RunOpRequest, context: grpc.ServicerContext
@@ -413,6 +430,163 @@ class TestRemoteCompileBackend(unittest.TestCase):
                 self.assertEqual(self.servicer.call_handles, [])
             finally:
                 other_sess.close()
+
+    def test_captured_grad_params_inplace_capture_host_rpc_leaks_and_autocast(self) -> None:
+        """Covers captured grad params, in-place captured buffers, zero RPC leaks, and autocast."""
+        with remote.enable(router=self.address, device="cpu"):
+            # 1. Closed-over / module parameters with requires_grad=True outside torch.no_grad()
+            # must fall back to eager and preserve gradients even when input x.requires_grad=False.
+            x = torch.randn(2, 4, device="cuda")
+            lin = nn.Linear(4, 2).to("cuda")
+            self.servicer.reset_counts()
+            compiled_lin = torch.compile(lin, backend=remote.backend)
+            out_lin = compiled_lin(x)
+            self.assertTrue(out_lin.requires_grad)
+            _backward(out_lin.sum())
+            self.assertEqual(self.servicer.define_ops, [])
+            self.assertEqual(self.servicer.call_handles, [])
+            assert lin.weight.grad is not None
+            torch.testing.assert_close(
+                lin.weight.grad.cpu(),
+                x.cpu().sum(dim=0, keepdim=True).expand(2, 4),
+            )
+
+            # Direct get_attr parameter inside an FX GraphModule also falls back when grad is enabled.
+            class _GetAttrParam(nn.Module):
+                def __init__(self, weight: torch.Tensor) -> None:
+                    super().__init__()
+                    self.weight = nn.Parameter(weight, requires_grad=True)
+
+                def forward(self, t: torch.Tensor) -> torch.Tensor:
+                    return t + self.weight
+
+            w_param = torch.randn(2, 4, device="cuda")
+            gm_param = torch.fx.symbolic_trace(_GetAttrParam(w_param))
+            self.servicer.reset_counts()
+            lowered_param = remote.backend(gm_param, [x])
+            self.assertEqual(self.servicer.define_ops, [])
+            out_param = lowered_param(x)
+            self.assertTrue(out_param.requires_grad)
+            _backward(out_param.sum())
+            assert gm_param.weight.grad is not None
+            torch.testing.assert_close(gm_param.weight.grad.cpu(), torch.ones(2, 4))
+
+            # 2. In-place mutation of a captured real RemoteTensor (get_attr) preserves identity
+            # and updates slot_refs so subsequent get_attr reads in the same graph see the mutated value.
+            class _BufHolder(nn.Module):
+                buf: torch.Tensor
+
+                def __init__(self, buf: torch.Tensor) -> None:
+                    super().__init__()
+                    self.register_buffer("buf", buf)
+
+            buf_init = torch.ones(2, 4, device="cuda")
+            delta = torch.full((2, 4), 1.5, device="cuda")
+            fx_graph = torch.fx.Graph()
+            n_delta = fx_graph.placeholder("delta")
+            n_buf0 = fx_graph.get_attr("buf")
+            n_add = fx_graph.call_method("add_", (n_buf0, n_delta))
+            n_buf1 = fx_graph.get_attr("buf")
+            n_mul = fx_graph.call_function(operator.mul, (n_buf1, 2.0))
+            fx_graph.output((n_add, n_mul))
+            gm_buf = torch.fx.GraphModule(_BufHolder(buf_init), fx_graph)
+
+            self.servicer.reset_counts()
+            compiled_buf = remote.backend(gm_buf, [delta])
+            self.assertEqual(self.servicer.run_ops, [])
+            self.assertEqual(len(self.servicer.define_ops), 1)
+            with torch.no_grad():
+                out_b1, out_s1 = compiled_buf(delta)
+                out_b2, out_s2 = compiled_buf(delta)
+            self.assertIs(out_b1, buf_init)
+            self.assertIs(out_b2, buf_init)
+            self.assertEqual(self.servicer.run_ops, [])
+            self.assertEqual(len(self.servicer.call_handles), 2)
+            torch.testing.assert_close(out_s1.cpu(), torch.full((2, 4), 5.0))
+            torch.testing.assert_close(out_s2.cpu(), torch.full((2, 4), 8.0))
+            torch.testing.assert_close(buf_init.cpu(), torch.full((2, 4), 4.0))
+
+            # 3. No live PutTensor or GetTensor RPCs leak during tracing or backend lowering.
+            def add_const_tensor(t: torch.Tensor) -> torch.Tensor:
+                return t + torch.tensor([1.0, 2.0, 3.0, 4.0], device="cuda")
+
+            with torch.no_grad():
+                want_const = add_const_tensor(x).cpu()
+
+            # Direct lowering of an FX graph containing torch.tensor(..., device="cuda") issues 0 PutTensors.
+            const_graph = torch.fx.Graph()
+            n_t = const_graph.placeholder("t")
+            n_c = const_graph.call_function(torch.tensor, ([1.0, 2.0, 3.0, 4.0],), {"device": "cuda"})
+            n_sum = const_graph.call_function(operator.add, (n_t, n_c))
+            const_graph.output(n_sum)
+            gm_const = torch.fx.GraphModule(nn.Module(), const_graph)
+            self.servicer.reset_counts()
+            with torch.no_grad():
+                lowered_const = remote.backend(gm_const, [x])
+            self.assertEqual(self.servicer.define_ops, [])
+            self.assertEqual(self.servicer.put_count, 0)
+            self.assertEqual(self.servicer.get_count, 0)
+            with torch.no_grad():
+                torch.testing.assert_close(lowered_const(x).cpu(), want_const)
+
+            # Under torch.compile, torch.tensor(..., device="cuda") graph-breaks cleanly:
+            # exactly one PutTensor for runtime execution, zero during tracing/lowering.
+            self.servicer.reset_counts()
+            compiled_const = torch.compile(add_const_tensor, backend=remote.backend)
+            with torch.no_grad():
+                got_const = compiled_const(x)
+            self.assertEqual(self.servicer.put_count, 1)
+            self.assertEqual(self.servicer.get_count, 0)
+            torch.testing.assert_close(got_const.cpu(), want_const)
+
+            for method_name, method_args in (("cpu", ()), ("to", ("cpu",))):
+                cpu_graph = torch.fx.Graph()
+                cpu_graph.placeholder("t")
+                n_b = cpu_graph.get_attr("buf")
+                n_host = cpu_graph.call_method(method_name, (n_b, *method_args))
+                n_out = cpu_graph.call_function(operator.add, (n_host, 1.0))
+                cpu_graph.output(n_out)
+                gm_cpu_read = torch.fx.GraphModule(_BufHolder(buf_init), cpu_graph)
+                self.servicer.reset_counts()
+                with torch.no_grad():
+                    lowered_cpu_read = remote.backend(gm_cpu_read, [x])
+                self.assertEqual(self.servicer.define_ops, [])
+                self.assertEqual(self.servicer.put_count, 0)
+                self.assertEqual(self.servicer.get_count, 0)
+                with torch.no_grad():
+                    torch.testing.assert_close(lowered_cpu_read(x), buf_init.cpu() + 1.0)
+
+            # 4. CUDA autocast dtype matches between Dynamo tracing (branches on y.dtype) and lowering.
+            w_ac = torch.randn(4, 4, device="cuda")
+            b_ac = torch.randn(4, device="cuda")
+            other_ac = torch.randn(2, 4, device="cuda")
+
+            def autocast_branch(
+                a: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, other: torch.Tensor
+            ) -> tuple[torch.Tensor, torch.Tensor]:
+                y = nn.functional.linear(a, weight, bias)
+                if y.dtype == torch.bfloat16:
+                    combined = y + other.to(y.dtype)
+                else:
+                    combined = y * 100.0
+                probs = nn.functional.softmax(combined, dim=-1)
+                return combined, probs
+
+            with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                want_comb, want_probs = autocast_branch(x, w_ac, b_ac, other_ac)
+                want_comb_cpu, want_probs_cpu = want_comb.cpu(), want_probs.cpu()
+
+            self.servicer.reset_counts()
+            compiled_ac = torch.compile(autocast_branch, backend=remote.backend, fullgraph=True)
+            with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                got_comb, got_probs = compiled_ac(x, w_ac, b_ac, other_ac)
+            self.assertEqual(self.servicer.run_ops, [])
+            self.assertEqual(len(self.servicer.define_ops), 1)
+            self.assertEqual(len(self.servicer.call_handles), 1)
+            self.assertEqual(got_comb.dtype, torch.bfloat16)
+            self.assertEqual(got_probs.dtype, torch.float32)
+            torch.testing.assert_close(got_comb.cpu(), want_comb_cpu)
+            torch.testing.assert_close(got_probs.cpu(), want_probs_cpu)
 
 
 if __name__ == "__main__":
