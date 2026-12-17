@@ -209,7 +209,11 @@ func (s *Server) UseWorkerSessionClient(dynClient dynamic.Interface) {
 	s.workerSessionStore = newWorkerSessionStore(dynClient, s.namespace)
 	s.mu.Unlock()
 
-	s.ensureWorkerSessionLoop()
+	s.workerSessionLoop.ensure(s.effectiveWorkerSessionReconcileInterval(), func(ctx context.Context) {
+		if err := s.reconcileWorkerSessions(ctx); err != nil && ctx.Err() == nil {
+			klog.FromContext(ctx).Error(err, "reconciling WorkerSession custom resources")
+		}
+	})
 }
 
 // ReloadWorkerSessions runs a synchronous reconciliation pass that loads
@@ -219,69 +223,6 @@ func (s *Server) ReloadWorkerSessions(ctx context.Context) error {
 	return s.reconcileWorkerSessions(ctx)
 }
 
-func (s *Server) ensureWorkerSessionLoop() {
-	s.mu.Lock()
-	if s.closed || s.workerSessionLoopCancel != nil {
-		wake := s.workerSessionWake
-		s.mu.Unlock()
-		if wake != nil {
-			select {
-			case wake <- struct{}{}:
-			default:
-			}
-		}
-		return
-	}
-	loopCtx, cancel := context.WithCancel(context.Background())
-	done, wake := make(chan struct{}), make(chan struct{}, 1)
-	s.workerSessionLoopCancel = cancel
-	s.workerSessionLoopDone = done
-	s.workerSessionWake = wake
-	s.mu.Unlock()
-
-	go func() {
-		defer close(done)
-		ticker := time.NewTicker(s.effectiveWorkerSessionReconcileInterval())
-		defer ticker.Stop()
-		for {
-			select {
-			case <-loopCtx.Done():
-				return
-			case <-wake:
-			case <-ticker.C:
-			}
-			if err := s.reconcileWorkerSessions(loopCtx); err != nil && loopCtx.Err() == nil {
-				klog.FromContext(loopCtx).Error(err, "reconciling WorkerSession custom resources")
-			}
-		}
-	}()
-}
-
-func (s *Server) wakeWorkerSessionLoop() {
-	s.mu.RLock()
-	wake := s.workerSessionWake
-	s.mu.RUnlock()
-	if wake != nil {
-		select {
-		case wake <- struct{}{}:
-		default:
-		}
-	}
-}
-
-func (s *Server) stopWorkerSessionLoop() {
-	s.mu.Lock()
-	cancel, done := s.workerSessionLoopCancel, s.workerSessionLoopDone
-	s.workerSessionLoopCancel = nil
-	s.workerSessionLoopDone = nil
-	s.workerSessionWake = nil
-	s.mu.Unlock()
-	if cancel != nil {
-		cancel()
-		<-done
-	}
-}
-
 func (s *Server) recordPendingWorkerSessionDelete(sessionID string) {
 	s.mu.Lock()
 	if s.workerSessionPendingDeletes == nil {
@@ -289,7 +230,7 @@ func (s *Server) recordPendingWorkerSessionDelete(sessionID string) {
 	}
 	s.workerSessionPendingDeletes[sessionID] = struct{}{}
 	s.mu.Unlock()
-	s.wakeWorkerSessionLoop()
+	s.workerSessionLoop.wake()
 }
 
 func (s *Server) isPendingWorkerSessionDelete(sessionID string) bool {
@@ -381,7 +322,7 @@ func (s *Server) persistWorkerSession(ctx context.Context, sessionID string, ses
 	if _, err := store.UpdateStatus(ctx, created); err != nil {
 		// Spec is already durably stored; the background reconciler will populate status.
 		klog.FromContext(ctx).Error(err, "updating initial WorkerSession status", "session_id", sessionID)
-		s.wakeWorkerSessionLoop()
+		s.workerSessionLoop.wake()
 	}
 	return nil
 }

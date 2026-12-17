@@ -177,12 +177,8 @@ type Server struct {
 	workerSessionPendingDeletes map[string]struct{}
 	// workerSessionGen is a monotonic sequence counter ordering post-persist cache insertions against reconcile lists.
 	workerSessionGen atomic.Uint64
-	// workerSessionLoopCancel cancels the background WorkerSession reconciliation loop.
-	workerSessionLoopCancel context.CancelFunc
-	// workerSessionLoopDone is closed when the background WorkerSession reconciliation loop exits.
-	workerSessionLoopDone chan struct{}
-	// workerSessionWake signals the background WorkerSession loop to run a reconciliation pass immediately.
-	workerSessionWake chan struct{}
+	// workerSessionLoop runs the periodic background WorkerSession reconciliation loop.
+	workerSessionLoop reconcileLoop
 	// pricingOptions holds the default owned-hardware pricing assumptions used in hardware estimates.
 	pricingOptions machines.PricingOptions
 	// pkgBuildDedup deduplicates concurrent local-agent package compilations.
@@ -191,12 +187,8 @@ type Server struct {
 	pendingImports map[string]pendingImport
 	// localJobs holds fallback Job snapshots for non-Kubernetes mode, weights-only imports, and cached artifacts.
 	localJobs map[string]*pb.Job
-	// jobLoopCancel cancels the single background import-job reconciliation loop.
-	jobLoopCancel context.CancelFunc
-	// jobLoopDone is closed when the background import-job loop exits.
-	jobLoopDone chan struct{}
-	// jobWake signals the background import-job loop to run a reconciliation pass immediately.
-	jobWake chan struct{}
+	// jobLoop runs the periodic background import-job reconciliation loop.
+	jobLoop reconcileLoop
 	// closed reports whether Server.Close has been called.
 	closed bool
 }
@@ -611,12 +603,15 @@ func (s *Server) removeExecutorLocked(ctx context.Context, endpoint string) {
 	delete(s.expertHolders, endpoint)
 }
 
-// Close stops the reconcile loop, closes all pooled connections to executors,
+// Close stops the reconcile loops, closes all pooled connections to executors,
 // and closes the local blob server. Close leaves executor pods running so a
 // restarted router can adopt them.
 func (s *Server) Close() error {
-	s.stopJobLoop()
-	s.stopWorkerSessionLoop()
+	s.mu.Lock()
+	s.closed = true
+	s.mu.Unlock()
+	s.jobLoop.stop()
+	s.workerSessionLoop.stop()
 	if s.reconciler != nil {
 		s.reconciler.Stop()
 	}
