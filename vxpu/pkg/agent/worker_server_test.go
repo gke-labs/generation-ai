@@ -67,19 +67,19 @@ func startAgentWorker(t *testing.T, tlsDir string) (*agent.Server, string) {
 	root := testenv.FindGitRoot()
 	pyBin := testenv.FindPythonBin(root)
 
-	checkCmd := exec.Command(pyBin, "-c", "import vxpu.worker_server")
+	checkCmd := exec.Command(pyBin, "-c", "import vxpu.server")
 	if root != "" {
 		checkCmd.Env = append(os.Environ(), "PYTHONPATH="+filepath.Join(root, "vxpu/python"))
 	}
 	if out, err := checkCmd.CombinedOutput(); err != nil {
-		t.Skipf("python vxpu.worker_server unavailable: %v (%s)", err, strings.TrimSpace(string(out)))
+		t.Skipf("python vxpu.server unavailable: %v (%s)", err, strings.TrimSpace(string(out)))
 	}
 
 	procs := agent.DefaultProcesses()
-	cfg := procs["worker"]
+	cfg := procs["executor"]
 	cfg.Binary = pyBin
 	cfg.Env = append(cfg.Env, testenv.PythonProcessEnv(root)...)
-	procs["worker"] = cfg
+	procs["executor"] = cfg
 
 	s, err := agent.NewServer("", t.TempDir(), nil)
 	if err != nil {
@@ -91,24 +91,24 @@ func startAgentWorker(t *testing.T, tlsDir string) (*agent.Server, string) {
 
 	ctx := t.Context()
 	if _, err := s.StartProcess(ctx, &pb.StartProcessRequest{
-		Id:      "worker-1",
-		Process: "worker",
+		Id:      "executor",
+		Process: "executor",
 	}); err != nil {
-		t.Fatalf("StartProcess(worker) failed: %v", err)
+		t.Fatalf("StartProcess(executor) failed: %v", err)
 	}
 	t.Cleanup(func() {
 		stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		_, _ = s.StopProcess(stopCtx, &pb.StopProcessRequest{Id: "worker-1"})
+		_, _ = s.StopProcess(stopCtx, &pb.StopProcessRequest{Id: "executor"})
 	})
 
-	stResp, err := s.GetProcess(ctx, &pb.GetProcessRequest{Id: "worker-1"})
+	stResp, err := s.GetProcess(ctx, &pb.GetProcessRequest{Id: "executor"})
 	if err != nil {
 		t.Fatalf("GetProcess: %v", err)
 	}
 	endpoint := stResp.GetStatus().GetEndpoint()
 	if endpoint == "" {
-		t.Fatalf("worker published empty endpoint: %+v", stResp.GetStatus())
+		t.Fatalf("executor published empty endpoint: %+v", stResp.GetStatus())
 	}
 	return s, endpoint
 }
@@ -127,8 +127,8 @@ func waitWorkerHealthy(t *testing.T, s *agent.Server, conn *grpc.ClientConn) {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	st, _ := s.GetProcess(ctx, &pb.GetProcessRequest{Id: "worker-1"})
-	t.Fatalf("worker never became SERVING (status=%+v)", st.GetStatus())
+	st, _ := s.GetProcess(ctx, &pb.GetProcessRequest{Id: "executor"})
+	t.Fatalf("executor never became SERVING (status=%+v)", st.GetStatus())
 }
 
 func TestWorkerServingOverGRPC(t *testing.T) {
@@ -137,10 +137,40 @@ func TestWorkerServingOverGRPC(t *testing.T) {
 
 	conn, err := grpc.NewClient(endpoint, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
-		t.Fatalf("dialing worker: %v", err)
+		t.Fatalf("dialing executor: %v", err)
 	}
 	defer conn.Close()
 	waitWorkerHealthy(t, s, conn)
+
+	// Re-requesting the unified executor process reuses the single running PID and endpoint.
+	firstStatus, err := s.GetProcess(ctx, &pb.GetProcessRequest{Id: "executor"})
+	if err != nil {
+		t.Fatalf("GetProcess(executor): %v", err)
+	}
+	reuseResp, err := s.StartProcess(ctx, &pb.StartProcessRequest{
+		Id:      "executor",
+		Process: "executor",
+	})
+	if err != nil {
+		t.Fatalf("second StartProcess(executor): %v", err)
+	}
+	if !reuseResp.GetAlreadyRunning() || reuseResp.GetStatus().GetPid() != firstStatus.GetStatus().GetPid() || reuseResp.GetStatus().GetEndpoint() != endpoint {
+		t.Fatalf("second StartProcess(executor) = %+v, want AlreadyRunning=true pid=%d endpoint=%q", reuseResp, firstStatus.GetStatus().GetPid(), endpoint)
+	}
+	listResp, err := s.ListProcesses(ctx, &pb.ListProcessesRequest{})
+	if err != nil || len(listResp.GetProcesses()) != 1 {
+		t.Fatalf("ListProcesses = (%+v, %v), want 1 unified process", listResp, err)
+	}
+
+	// Both TensorWorker and Executor RPCs are served on the same endpoint before any LoadModel call.
+	execClient := pb.NewExecutorClient(conn)
+	loadState, err := execClient.GetLoad(ctx, &pb.GetLoadRequest{})
+	if err != nil {
+		t.Fatalf("Executor.GetLoad: %v", err)
+	}
+	if loadState.GetState() != pb.LoadState_LOAD_STATE_NONE {
+		t.Fatalf("Executor.GetLoad state = %v, want LOAD_STATE_NONE", loadState.GetState())
+	}
 
 	client := pb.NewTensorWorkerClient(conn)
 	reqDevice := os.Getenv("VXPU_TEST_DEVICE")

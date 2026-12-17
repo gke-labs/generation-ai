@@ -91,6 +91,7 @@ func DefaultProcesses() map[string]ProcessConfig {
 			Args:              []string{"-m", "vxpu.server"},
 			Serves:            true,
 			AcceptsPackageDir: true,
+			AcceptsBlobDir:    true,
 			AcceptsModelstore: true,
 		},
 		"nodeserver": {
@@ -104,14 +105,6 @@ func DefaultProcesses() map[string]ProcessConfig {
 			AcceptsModelstore:      true,
 			AcceptsArtifact:        true,
 			AcceptsSoftwareVersion: true,
-		},
-		"worker": {
-			Binary:            "python3",
-			Args:              []string{"-m", "vxpu.worker_server"},
-			Serves:            true,
-			AcceptsModelstore: true,
-			AcceptsPackageDir: true,
-			AcceptsBlobDir:    true,
 		},
 	}
 }

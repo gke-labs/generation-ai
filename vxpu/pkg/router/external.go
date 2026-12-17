@@ -38,17 +38,22 @@ func (s *Server) UseExternalExecutors(ctx context.Context, addrs []string) {
 		ctx = context.Background()
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	newAddrs := make(map[string]bool, len(addrs))
 	for _, a := range addrs {
 		newAddrs[a] = true
 	}
+	var removed []string
 	for _, old := range s.externalExecutors {
 		if !newAddrs[old] {
 			s.removeExecutorLocked(ctx, old)
+			removed = append(removed, old)
 		}
 	}
 	s.externalExecutors = append([]string(nil), addrs...)
+	s.mu.Unlock()
+	for _, old := range removed {
+		s.pruneWorkerSessionsForEndpoint(ctx, "", old)
+	}
 }
 
 // UseExternalModelstoreURL sets the address external executors fetch
@@ -160,7 +165,7 @@ func (s *Server) executorEndpoint(ctx context.Context, modelKey string) (string,
 		}
 		endpoint = ep
 	} else {
-		st, err := s.inspectSliceProcess(ctx, podIPs, "executor")
+		st, err := s.inspectSliceProcess(ctx, podIPs, executorProcessName)
 		if err != nil {
 			return "", status.Errorf(codes.Internal, "inspecting slice runtime: %v", err)
 		}

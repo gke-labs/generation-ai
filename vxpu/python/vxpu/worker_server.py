@@ -3137,6 +3137,20 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                     session.stats.commit_call(int(handle), fn_name, timer)
             return out
 
+    def _status_device_name(self) -> str:
+        """Returns the worker's canonical device string without eagerly initializing XLA/TPU."""
+        with self._lock:
+            if self._default_device_resolved is not None:
+                return str(self._default_device_resolved)
+            spec = self._default_device_spec
+        if xla_runtime.is_xla_device_name(spec) or (
+            not spec
+            and not torch.cuda.is_available()
+            and xla_runtime.is_torch_xla_available()
+        ):
+            return xla_runtime.format_xla_device_name(spec)
+        return str(self.default_device)
+
     def GetWorkerStatus(
         self,
         request: worker_pb2.GetWorkerStatusRequest,
@@ -3188,7 +3202,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
             ),
         ]
         return worker_pb2.GetWorkerStatusResponse(
-            device=str(self.default_device),
+            device=self._status_device_name(),
             active_sessions=active_sessions,
             shared_device_weights=stats.shared_device_weights,
             tiers=tiers,
@@ -3388,26 +3402,8 @@ def create_server(
     return server, servicer
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="vXPU gRPC remote tensor worker")
-    parser.add_argument("--host", default="[::]", help="host address to bind")
-    parser.add_argument("--port", type=int, default=50052, help="port to listen on")
-    parser.add_argument(
-        "--device",
-        default="",
-        help="default PyTorch device (cuda, xla, tpu, or cpu); empty selects cuda, then xla when available, else cpu",
-    )
-    parser.add_argument(
-        "--keep-alive",
-        type=int,
-        default=3600,
-        help="seconds to retain an idle session before evicting its tensors",
-    )
-    parser.add_argument(
-        "--tls-dir",
-        default="",
-        help="directory containing ca.crt, tls.crt, and tls.key for coordinator mTLS; empty serves plaintext",
-    )
+def add_worker_arguments(parser: argparse.ArgumentParser) -> None:
+    """Adds TensorWorker memory, staging, and rematerialization flags to parser."""
     parser.add_argument(
         "--device-budget-bytes",
         type=int,
@@ -3465,14 +3461,11 @@ def main() -> None:
         default=2,
         help="number of upcoming CallFunction ops to prefetch asynchronously; 0 disables prefetching",
     )
-    parser.add_argument(
-        "--modelstore",
-        default="",
-        help="modelstore base URL for publishing exported session weights and metadata",
-    )
-    args = parser.parse_args()
 
-    swap_config = worker_memory.SwapConfig(
+
+def swap_config_from_args(args: argparse.Namespace) -> worker_memory.SwapConfig:
+    """Builds a SwapConfig from parsed worker CLI arguments."""
+    return worker_memory.SwapConfig(
         device_budget_bytes=args.device_budget_bytes,
         host_budget_bytes=args.host_budget_bytes,
         spill_dir=args.spill_dir or None,
@@ -3482,6 +3475,37 @@ def main() -> None:
         max_remat_depth=args.max_remat_depth,
         prefetch_ops=args.prefetch_ops,
     )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="vXPU gRPC remote tensor worker")
+    parser.add_argument("--host", default="[::]", help="host address to bind")
+    parser.add_argument("--port", type=int, default=50052, help="port to listen on")
+    parser.add_argument(
+        "--device",
+        default="",
+        help="default PyTorch device (cuda, xla, tpu, or cpu); empty selects cuda, then xla when available, else cpu",
+    )
+    parser.add_argument(
+        "--keep-alive",
+        type=int,
+        default=3600,
+        help="seconds to retain an idle session before evicting its tensors",
+    )
+    parser.add_argument(
+        "--tls-dir",
+        default="",
+        help="directory containing ca.crt, tls.crt, and tls.key for coordinator mTLS; empty serves plaintext",
+    )
+    parser.add_argument(
+        "--modelstore",
+        default="",
+        help="modelstore base URL for publishing exported session weights and metadata",
+    )
+    add_worker_arguments(parser)
+    args = parser.parse_args()
+
+    swap_config = swap_config_from_args(args)
     server_mtls: mtls.ServerMTLS | None = (
         mtls.load_server_mtls(args.tls_dir) if args.tls_dir else None
     )

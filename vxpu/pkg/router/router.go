@@ -532,10 +532,20 @@ func executorKeepAliveSeconds() int32 {
 	return 3600
 }
 
-// startRuntime asks the agent at host to start the executor runtime,
-// and returns the published endpoint (host:port) from the process table.
+// executorProcessName is the unified runtime process name registered on
+// vxpu-agent serving both Executor and TensorWorker over one endpoint.
+const executorProcessName = "executor"
+
+// startRuntime asks the agent at host to start the unified executor runtime,
+// syncs any already-tracked TensorWorker endpoint for that host if its port
+// changed, and returns the published endpoint (host:port) from the process table.
 func (s *Server) startRuntime(ctx context.Context, host string) (string, error) {
-	return s.startAgentProcess(ctx, host, "executor")
+	endpoint, err := s.startAgentProcess(ctx, host, executorProcessName)
+	if err != nil {
+		return "", err
+	}
+	s.syncWorkerEndpointIfTracked(ctx, host, endpoint)
+	return endpoint, nil
 }
 
 // startAgentProcess asks the agent at host to start process and returns its
@@ -563,11 +573,13 @@ func (s *Server) startAgentProcess(ctx context.Context, host, process string, op
 }
 
 // RemoveExecutor closes the connection to the executor at endpoint and drops
-// what the router knows about it.
+// what the router knows about it, including any worker endpoints and sessions
+// bound to that runtime.
 func (s *Server) RemoveExecutor(ctx context.Context, endpoint string) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.removeExecutorLocked(ctx, endpoint)
+	s.mu.Unlock()
+	s.pruneWorkerSessionsForEndpoint(ctx, "", endpoint)
 }
 
 func (s *Server) removeExecutorLocked(ctx context.Context, endpoint string) {
@@ -588,6 +600,11 @@ func (s *Server) removeExecutorLocked(ctx context.Context, endpoint string) {
 				klog.FromContext(ctx).Error(err, "closing agent connection", "endpoint", agentEndpoint)
 			}
 			delete(s.conns, agentEndpoint)
+		}
+	}
+	for host, ep := range s.workerEndpoints {
+		if ep.endpoint == endpoint {
+			delete(s.workerEndpoints, host)
 		}
 	}
 	delete(s.executors, endpoint)

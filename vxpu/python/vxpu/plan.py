@@ -724,7 +724,9 @@ class Plan:
 
     def __init__(self, device, external_dir=None, triton_available=None, given=None,
                  program: plan_pb2.Program | None = None,
-                 apply_process_knobs: bool = True):
+                 apply_process_knobs: bool = True,
+                 aoti_cache_dir: str | None = None,
+                 blob_dir: str | None = None):
         """given: the switches the coordinator set ({VXPU_NAME: value}),
         read ahead of the environment."""
         given = dict(given or {})
@@ -746,13 +748,17 @@ class Plan:
         token = _given.set(given)
         try:
             self._choose(device, external_dir, triton_available, program,
-                         apply_process_knobs=apply_process_knobs)
+                         apply_process_knobs=apply_process_knobs,
+                         aoti_cache_dir=aoti_cache_dir,
+                         blob_dir=blob_dir)
         finally:
             _given.reset(token)
 
     def _choose(self, device, external_dir, triton_available,
                 program: plan_pb2.Program | None = None,
-                apply_process_knobs: bool = True):
+                apply_process_knobs: bool = True,
+                aoti_cache_dir: str | None = None,
+                blob_dir: str | None = None):
         self.device = str(device)
         self.device_type = xla_runtime.normalize_device_type(self.device)
         self.hardware = probe_hardware(device)
@@ -865,7 +871,10 @@ class Plan:
         self.sites: list[plan_pb2.SiteRecord] = []
         home = os.path.expanduser("~")
         base = os.path.join(home, ".cache") if home != "~" else tempfile.gettempdir()  # no HOME: not a relative "~"
-        cache, src = env_text("VXPU_AOTI_CACHE_DIR", os.path.join(base, "vxpu", "aoti"))
+        if aoti_cache_dir:
+            cache, src = aoti_cache_dir, "argument"
+        else:
+            cache, src = env_text("VXPU_AOTI_CACHE_DIR", os.path.join(base, "vxpu", "aoti"))
         self._set("aoti_cache_dir", cache, src, (), "where AOTInductor segment packages are kept (the compiled plans)")
         pages, psrc = env_number("VXPU_KV_POOL_PAGES", 0, kind=int, minimum=0)
         self._set("kv_pool_pages", pages, psrc, (), "explicit physical KV page count for paged KV models (0 uses default)")
@@ -876,8 +885,11 @@ class Plan:
         else:
             ext_dir, src = env_text("VXPU_EXTERNAL_DIR", None)
         self._set("external_dir", ext_dir, src, (), "directory for memory-mapped external tensors")
-        blob_dir, src = env_text("VXPU_BLOB_DIR", None)
-        self._set("blob_dir", blob_dir, src, (),
+        if blob_dir:
+            resolved_blob_dir, src = blob_dir, "argument"
+        else:
+            resolved_blob_dir, src = env_text("VXPU_BLOB_DIR", None)
+        self._set("blob_dir", resolved_blob_dir, src, (),
                   "this machine's local weight tier: checkpoint files by sha256, read instead of their sources (localblobs.py)")
         bucket, src = env_text("VXPU_BLOB_BUCKET", None)
         self._set("blob_bucket", bucket, src, (),

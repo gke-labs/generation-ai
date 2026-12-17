@@ -35,14 +35,15 @@ import time
 from concurrent import futures
 
 import grpc
+from grpc_health.v1 import health, health_pb2, health_pb2_grpc
 import torch
 
-from . import mtls, paged_kv, physplan, plan_pb2, segments, speculation, vxpu_pb2, vxpu_pb2_grpc, worker_pb2, worker_pb2_grpc, worker_server, xla_runtime
+from . import mtls, paged_kv, physplan, plan_pb2, segments, speculation, vxpu_pb2, vxpu_pb2_grpc, worker_memory, worker_pb2, worker_pb2_grpc, worker_server, xla_runtime
 from .engine import Engine, SamplingParams
 from .paged_kv import KVPoolExhaustedError
 from .plan import ConfigError, Plan, env_text, probe_hardware
 
-MAX_MESSAGE_BYTES = 128 * 1024 * 1024
+MAX_MESSAGE_BYTES = worker_server.MAX_MESSAGE_BYTES
 
 
 class ExecutorServicer(vxpu_pb2_grpc.ExecutorServicer):
@@ -52,10 +53,15 @@ class ExecutorServicer(vxpu_pb2_grpc.ExecutorServicer):
         keep_alive_s: int = 3600,
         work_dir: str = "/tmp/vxpu",
         modelstore_url: str = "",
+        swap_config: worker_memory.SwapConfig | None = None,
+        blob_dir: str = "",
+        package_dir: str = "",
     ) -> None:
-        self.device = device
+        self.device = device or default_device()
         self.work_dir = work_dir
         self.modelstore_url = modelstore_url.rstrip("/")
+        self.blob_dir = blob_dir or env_text("VXPU_BLOB_DIR", "")[0]
+        self.package_dir = package_dir or env_text("VXPU_AOTI_CACHE_DIR", "")[0]
         self.engine = None
         self.digest = None
         self.plan_hash: str = ""
@@ -65,16 +71,31 @@ class ExecutorServicer(vxpu_pb2_grpc.ExecutorServicer):
         self.last_used = time.time()
         self.keep_alive_s = keep_alive_s
         self.lock = threading.Lock()
+        self._stop_event = threading.Event()
         self.node_server = None  # ((artifact digest, nodes), the NodeServer) this executor serves (ServeNodes)
         self.serve_lock = threading.Lock()  # one ServeNodes at a time, start to finish
         self.range_server = None  # (the engine, its RangeServer): the loaded engine's range of layers (ServeRange)
-        package_dir, _ = env_text("VXPU_AOTI_CACHE_DIR", "")
         self.worker = worker_server.TensorWorkerServicer(
             default_device=device,
             keep_alive_s=keep_alive_s,
-            package_dir=package_dir or "",
+            swap_config=swap_config,
+            blob_dir=self.blob_dir,
+            package_dir=self.package_dir,
+            modelstore_url=self.modelstore_url,
         )
-        threading.Thread(target=self._reap_idle, daemon=True).start()
+        if self.keep_alive_s > 0:
+            threading.Thread(target=self._reap_idle, daemon=True).start()
+
+    def close(self) -> None:
+        """Stops idle reaping, auxiliary servers, any loaded engine, and the shared TensorWorker."""
+        self._stop_event.set()
+        with self.lock:
+            node_server = self.node_server
+            self.node_server = None
+            self._drop_engine()
+        if node_server is not None:
+            node_server[1].stop()
+        self.worker.close()
 
     def _touch(self):
         self.last_used = time.time()
@@ -117,7 +138,12 @@ class ExecutorServicer(vxpu_pb2_grpc.ExecutorServicer):
                 worker_activity = last_worker_activity
                 self._touch()
             idle = time.time() - self.last_used
-            if self.engine is not None and not active_worker_rpc and idle > self.keep_alive_s:
+            if (
+                self.keep_alive_s > 0
+                and self.engine is not None
+                and not active_worker_rpc
+                and idle > self.keep_alive_s
+            ):
                 print(f"[vxpu] evicting model after {idle:.0f}s idle",
                       flush=True)
                 self._drop_engine()
@@ -127,11 +153,10 @@ class ExecutorServicer(vxpu_pb2_grpc.ExecutorServicer):
                     torch.cuda.empty_cache()
         return range_messages, worker_activity
 
-    def _reap_idle(self):
+    def _reap_idle(self) -> None:
         range_messages = 0
         worker_activity = 0.0
-        while True:
-            time.sleep(5)
+        while not self._stop_event.wait(5):
             range_messages, worker_activity = self._reap_idle_once(
                 range_messages, worker_activity
             )
@@ -155,7 +180,9 @@ class ExecutorServicer(vxpu_pb2_grpc.ExecutorServicer):
                             plan=plan_file,
                             progress_callback=on_progress,
                             worker=self.worker,
-                            modelstore_url=self.modelstore_url)
+                            modelstore_url=self.modelstore_url,
+                            aoti_cache_dir=self.package_dir or None,
+                            blob_dir=self.blob_dir or None)
             adopted = False
             with self.lock:
                 if self.loading == digest:
@@ -218,6 +245,8 @@ class ExecutorServicer(vxpu_pb2_grpc.ExecutorServicer):
                     given=merged_given,
                     program=physplan.select_program(plan_file),
                     apply_process_knobs=False,
+                    aoti_cache_dir=self.package_dir or None,
+                    blob_dir=self.blob_dir or None,
                 )
                 speculation.check_plan_compatibility(plan_file, plan_cfg)
                 if plan_file.programs:
@@ -377,7 +406,12 @@ class ExecutorServicer(vxpu_pb2_grpc.ExecutorServicer):
                     self.node_server = None
                 if current is not None:
                     current[1].stop()
-                server = nodeserver.start(artifact_dir, list(request.nodes))
+                server = nodeserver.start(
+                    artifact_dir,
+                    list(request.nodes),
+                    cache_dir=self.package_dir or None,
+                    blob_dir=self.blob_dir or None,
+                )
                 if not context.is_active():  # the caller gave up: no engine will be wired to these
                     server.stop()
                     context.set_code(grpc.StatusCode.CANCELLED)
@@ -706,13 +740,22 @@ def default_device() -> str:
     return "cpu"
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser()
+def build_parser() -> argparse.ArgumentParser:
+    """Builds the CLI argument parser for the unified Executor and TensorWorker server."""
+    parser = argparse.ArgumentParser(description="vXPU unified Executor and TensorWorker server")
     parser.add_argument("--host", default="[::]", help="host address to bind")
     parser.add_argument("--port", type=int, default=50051)
-    parser.add_argument("--device", default=None)
-    parser.add_argument("--keep-alive", type=int, default=3600,
-                        help="seconds to keep an idle model loaded")
+    parser.add_argument(
+        "--device",
+        default="",
+        help="default PyTorch device (cuda, xla, tpu, or cpu); empty resolves lazily on first LoadModel or session",
+    )
+    parser.add_argument(
+        "--keep-alive",
+        type=int,
+        default=3600,
+        help="seconds to keep an idle model or TensorWorker session alive",
+    )
     parser.add_argument(
         "--work-dir",
         default="/tmp/vxpu",
@@ -728,17 +771,23 @@ def main() -> None:
         default="",
         help="base URL of modelstore for fetching tokenizer and generation config files",
     )
-    args = parser.parse_args()
-    device = args.device if args.device is not None else default_device()
+    worker_server.add_worker_arguments(parser)
+    return parser
 
-    server_mtls: mtls.ServerMTLS | None = (
-        mtls.load_server_mtls(args.tls_dir) if args.tls_dir else None
-    )
-    print(f"[vxpu] executor on {args.host}:{args.port} (device={device}, "
-          f"keep-alive={args.keep_alive}s, "
-          f"threads={torch.get_num_threads()}, "
-          f"mtls={server_mtls is not None})",
-          flush=True)
+
+def create_server(
+    *,
+    device: str = "",
+    keep_alive_s: int = 3600,
+    work_dir: str = "/tmp/vxpu",
+    modelstore_url: str = "",
+    server_mtls: mtls.ServerMTLS | None = None,
+    swap_config: worker_memory.SwapConfig | None = None,
+    blob_dir: str = "",
+    package_dir: str = "",
+    max_workers: int = 10,
+) -> tuple[grpc.Server, ExecutorServicer]:
+    """Creates one gRPC server hosting Executor, TensorWorker, and Health services."""
     options = [
         ("grpc.max_receive_message_length", MAX_MESSAGE_BYTES),
         ("grpc.max_send_message_length", MAX_MESSAGE_BYTES),
@@ -750,18 +799,48 @@ def main() -> None:
     ]
     interceptors = [server_mtls.interceptor] if server_mtls is not None else None
     server = grpc.server(
-        futures.ThreadPoolExecutor(max_workers=10),
+        futures.ThreadPoolExecutor(max_workers=max_workers),
         interceptors=interceptors,
         options=options,
     )
     servicer = ExecutorServicer(
         device=device,
-        keep_alive_s=args.keep_alive,
-        work_dir=args.work_dir,
-        modelstore_url=args.modelstore,
+        keep_alive_s=keep_alive_s,
+        work_dir=work_dir,
+        modelstore_url=modelstore_url,
+        swap_config=swap_config,
+        blob_dir=blob_dir,
+        package_dir=package_dir,
     )
     vxpu_pb2_grpc.add_ExecutorServicer_to_server(servicer, server)
     worker_pb2_grpc.add_TensorWorkerServicer_to_server(servicer.worker, server)
+    health_servicer = health.HealthServicer()
+    health_servicer.set("", health_pb2.HealthCheckResponse.SERVING)
+    health_pb2_grpc.add_HealthServicer_to_server(health_servicer, server)
+    return server, servicer
+
+
+def main() -> None:
+    args = build_parser().parse_args()
+    swap_config = worker_server.swap_config_from_args(args)
+    server_mtls: mtls.ServerMTLS | None = (
+        mtls.load_server_mtls(args.tls_dir) if args.tls_dir else None
+    )
+    server, servicer = create_server(
+        device=args.device,
+        keep_alive_s=args.keep_alive,
+        work_dir=args.work_dir,
+        modelstore_url=args.modelstore,
+        server_mtls=server_mtls,
+        swap_config=swap_config,
+        blob_dir=args.blob_dir,
+        package_dir=args.package_dir,
+    )
+    print(f"[vxpu] executor on {args.host}:{args.port} (device={servicer.device}, "
+          f"keep-alive={args.keep_alive}s, "
+          f"threads={torch.get_num_threads()}, "
+          f"mtls={server_mtls is not None})",
+          flush=True)
     bind_addr = f"{args.host}:{args.port}"
     port = mtls.bind_port(server, bind_addr, server_mtls)
     if port == 0:
@@ -773,7 +852,7 @@ def main() -> None:
     try:
         server.wait_for_termination()
     finally:
-        servicer.worker.close()
+        servicer.close()
 
 
 if __name__ == "__main__":

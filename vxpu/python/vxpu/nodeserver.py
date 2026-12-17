@@ -54,7 +54,7 @@ def _example_inputs(sub):
     return out
 
 
-def _residents(artifact_dir, subs):
+def _residents(artifact_dir, subs, blob_dir=None):
     """The modules the nodes' host ops read, loaded as the engine loads
     them: an External with the experts layers and n-gram tables they
     call, and nothing else."""
@@ -65,7 +65,7 @@ def _residents(artifact_dir, subs):
         manifest = json.load(f)
     with open(os.path.join(artifact_dir, "binding.json")) as f:
         binding = json.load(f)
-    plan = Plan("cpu")
+    plan = Plan("cpu", blob_dir=blob_dir)
     if plan["blob_dir"]:  # this machine's local weight tier
         from . import localblobs
         manifest["files"], _ = localblobs.localize(manifest["files"], plan["blob_dir"], plan["blob_bucket"])
@@ -85,7 +85,7 @@ def _residents(artifact_dir, subs):
     return external
 
 
-def start(artifact_dir, names, port=0, cache_dir=None):
+def start(artifact_dir, names, port=0, cache_dir=None, blob_dir=None):
     """Serve the nodes `names` of the artifact's decode step on `port`
     (0: any free one). Returns the kernels' NodeServer (port(), stop());
     a message's node index is the node's position in `names`."""
@@ -99,7 +99,7 @@ def start(artifact_dir, names, port=0, cache_dir=None):
         if sub is None or not nodes.is_native(sub):
             raise ValueError(f"{name} is not a host node of this artifact's decode step")
         subs.append(sub)
-    external = _residents(artifact_dir, subs)
+    external = _residents(artifact_dir, subs, blob_dir=blob_dir)
     from .plan import Plan
     cache = aoti.Packages(cache_dir or Plan("cpu")["aoti_cache_dir"])  # the dense segments' cache too
     paths, residents = [], []

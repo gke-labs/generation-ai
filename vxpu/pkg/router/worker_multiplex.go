@@ -244,7 +244,7 @@ func (s *Server) recoverOrFailWorkerProbe(ctx context.Context, agentHost, endpoi
 	}
 	checkCtx, cancel := context.WithTimeout(ctx, s.workerStatusRPCTimeout())
 	defer cancel()
-	resp, err := pb.NewAgentClient(conn).GetProcess(checkCtx, &pb.GetProcessRequest{Id: workerProcessName})
+	resp, err := pb.NewAgentClient(conn).GetProcess(checkCtx, &pb.GetProcessRequest{Id: executorProcessName})
 	if err != nil {
 		if status.Code(err) == codes.NotFound {
 			s.dropWorkerEndpoint(ctx, agentHost, endpoint)
