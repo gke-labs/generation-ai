@@ -27,7 +27,7 @@ torch.no_grad().
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable, Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from concurrent import futures
 import contextlib
 import ctypes
@@ -789,6 +789,12 @@ class _SessionFunction(Protocol):
     @property
     def aliased_output_indices(self) -> frozenset[int]: ...
 
+    @property
+    def output_origins(self) -> tuple[frozenset[int], ...]: ...
+
+    @property
+    def input_alias_groups(self) -> tuple[frozenset[int], ...]: ...
+
     def validate_inputs(
         self,
         inputs: Sequence[worker_memory.ResidentTensor],
@@ -820,6 +826,8 @@ class _CompiledFunction:
     deterministic: bool = False
     mutates_input_slots: tuple[int, ...] = ()
     aliased_output_indices: frozenset[int] = frozenset()
+    output_origins: tuple[frozenset[int], ...] = ()
+    input_alias_groups: tuple[frozenset[int], ...] = ()
     passthrough_input_slots: tuple[int, ...] = ()
 
     @property
@@ -1037,6 +1045,8 @@ class _AOTIPackageFunction:
     _out_spec: pytree.TreeSpec
     deterministic: bool = False
     aliased_output_indices: frozenset[int] = frozenset()
+    output_origins: tuple[frozenset[int], ...] = ()
+    input_alias_groups: tuple[frozenset[int], ...] = ()
 
     @property
     def mutates_input_slots(self) -> tuple[int, ...]:
@@ -1094,6 +1104,7 @@ class _XLAPackageFunction:
     output_input_aliases: tuple[frozenset[int], ...]
     _compiled: Callable[..., object] | None
     deterministic: bool = False
+    input_alias_groups: tuple[frozenset[int], ...] = ()
 
     @property
     def mutates_input_slots(self) -> tuple[int, ...]:
@@ -1102,6 +1113,10 @@ class _XLAPackageFunction:
     @property
     def aliased_output_indices(self) -> frozenset[int]:
         return frozenset(idx for idx, srcs in enumerate(self.output_input_aliases) if srcs)
+
+    @property
+    def output_origins(self) -> tuple[frozenset[int], ...]:
+        return self.output_input_aliases
 
     def unflatten_outputs(self, outputs: Sequence[worker_memory.ResidentTensor]) -> object:
         """Unflattens executed output entries back into the compiled graph's return pytree."""
@@ -1157,6 +1172,8 @@ class _ServingStepFunction:
     deterministic: bool = False
     mutates_input_slots: tuple[int, ...] = ()
     aliased_output_indices: frozenset[int] = frozenset()
+    output_origins: tuple[frozenset[int], ...] = ()
+    input_alias_groups: tuple[frozenset[int], ...] = ()
 
     @property
     def num_inputs(self) -> int:
@@ -1237,7 +1254,7 @@ class _Session:
 
     def can_rematerialize(self) -> bool:
         return (
-            worker_memory.is_swappable_device(self.device)
+            worker_memory.supports_storage_key(self.device)
             and self.memory.config.max_remat_depth > 0
         )
 
@@ -1516,10 +1533,172 @@ def _tensor_storage_keys(tensors: Sequence[torch.Tensor]) -> set[worker_memory.S
     return {sk for t in tensors if (sk := worker_memory.storage_key(t)) is not None}
 
 
+def _collect_result_handles(result: worker_pb2.OpResult, out: list[int]) -> None:
+    kind = result.WhichOneof("kind")
+    if kind == "tensor":
+        out.append(int(result.tensor.handle))
+    elif kind == "sequence_val":
+        for item in result.sequence_val.items:
+            _collect_result_handles(item, out)
+
+
+def _compiled_candidate_schemas(
+    op_fn: Callable[..., object],
+    compiled_args: tuple[_CompiledArg, ...],
+    compiled_kwargs: tuple[tuple[str, _CompiledArg], ...],
+) -> list[_FunctionSchema]:
+    """Returns candidate ATen schemas matching compiled call arity, kwargs, and container shape."""
+    if _is_op_overload(op_fn):
+        return [_get_op_schema(op_fn)]
+    if not _is_op_packet(op_fn):
+        return []
+    all_schemas = [
+        _get_op_schema(ov)
+        for ov_name in op_fn.overloads()
+        if _is_op_overload(ov := getattr(op_fn, ov_name, None))
+    ]
+    kw_names = {k for k, _ in compiled_kwargs}
+    matched: list[_FunctionSchema] = []
+    for schema in all_schemas:
+        pos_params = [a for a in schema.arguments if not a.kwarg_only]
+        by_name = {a.name: a for a in schema.arguments}
+        if len(compiled_args) > len(pos_params) or not kw_names.issubset(by_name):
+            continue
+        type_ok = True
+        for idx, arg in enumerate(compiled_args):
+            kind = pos_params[idx].type.kind()
+            if arg.slot is not None and kind == "ListType":
+                type_ok = False
+                break
+            if arg.items is not None and kind == "TensorType":
+                type_ok = False
+                break
+        if not type_ok:
+            continue
+        provided = {pos_params[i].name for i in range(len(compiled_args))} | kw_names
+        if all(p.name in provided or p.has_default_value() for p in schema.arguments):
+            matched.append(schema)
+    return matched if matched else all_schemas
+
+
+def _schema_aliased_arg_slots(
+    schema: _FunctionSchema,
+    compiled_args: tuple[_CompiledArg, ...],
+    compiled_kwargs: tuple[tuple[str, _CompiledArg], ...],
+) -> list[tuple[set[str], set[int]]]:
+    """Pairs each schema parameter with alias_info against the slot indices passed to it."""
+    pos_params = [a for a in schema.arguments if not a.kwarg_only]
+    by_name = {a.name: a for a in schema.arguments}
+    paired_args: list[tuple[_SchemaArgument, _CompiledArg]] = [
+        (pos_params[i], arg) for i, arg in enumerate(compiled_args) if i < len(pos_params)
+    ]
+    paired_args.extend((p, arg) for k, arg in compiled_kwargs if (p := by_name.get(k)) is not None)
+    aliased_args: list[tuple[set[str], set[int]]] = []
+    for param, compiled_arg in paired_args:
+        if param.alias_info is None:
+            continue
+        arg_slots: set[int] = set()
+        _collect_compiled_arg_slots(compiled_arg, arg_slots)
+        if arg_slots:
+            arg_sets: set[str] = set()
+            _add_alias_sets(param.alias_info, arg_sets)
+            aliased_args.append((arg_sets, arg_slots))
+    return aliased_args
+
+
+def _link_op_aliases(
+    session: _Session,
+    op_name: str,
+    op_fn: Callable[..., object],
+    traits: _OpTraits,
+    args: Sequence[object],
+    kwargs: Mapping[str, object],
+    compiled_args: tuple[_CompiledArg, ...],
+    compiled_kwargs: tuple[tuple[str, _CompiledArg], ...],
+    ordered_inputs: Sequence[int],
+    result: worker_pb2.OpResult,
+) -> None:
+    """Links live handles that may share storage after an aliasing op on devices without storage pointers."""
+    all_created: list[int] = []
+    _collect_result_handles(result, all_created)
+    schemas = _candidate_schemas(op_fn, args, kwargs)
+    if (
+        traits.mutates_all_inputs
+        or op_name == "aten.set_"
+        or op_name.startswith("aten.set_.")
+        or not schemas
+    ):
+        session.memory.link_aliases(session.session_id, [*ordered_inputs, *all_created])
+        return
+
+    for schema in schemas:
+        aliased_args = [
+            (arg_sets, [ordered_inputs[s] for s in arg_slots])
+            for arg_sets, arg_slots in _schema_aliased_arg_slots(
+                schema, compiled_args, compiled_kwargs
+            )
+        ]
+
+        for i, (sets_i, handles_i) in enumerate(aliased_args):
+            for sets_j, handles_j in aliased_args[i + 1 :]:
+                if "*" in sets_i or "*" in sets_j or (sets_i & sets_j):
+                    session.memory.link_aliases(session.session_id, [*handles_i, *handles_j])
+
+        if not all_created:
+            continue
+        ret_groups: list[tuple[_SchemaReturn, list[int]]] = []
+        if len(schema.returns) == 1:
+            ret_groups.append((schema.returns[0], all_created))
+        elif len(schema.returns) > 1 and result.WhichOneof("kind") == "sequence_val":
+            for ret, item in zip(schema.returns, result.sequence_val.items, strict=False):
+                item_handles: list[int] = []
+                _collect_result_handles(item, item_handles)
+                if item_handles:
+                    ret_groups.append((ret, item_handles))
+        for ret, out_handles in ret_groups:
+            if ret.alias_info is None:
+                continue
+            src_handles = [
+                h for arg_sets, hs in aliased_args if _return_aliases_sets(ret, arg_sets) for h in hs
+            ]
+            session.memory.link_aliases(session.session_id, [*src_handles, *out_handles])
+
+
+def _link_function_aliases(
+    session: _Session,
+    fn: _SessionFunction,
+    input_handles: Sequence[int],
+    out_entries: Sequence[worker_memory.ResidentTensor],
+    outputs: Sequence[worker_pb2.TensorMeta],
+) -> None:
+    """Links live handles that may share storage after a function call on devices without storage pointers."""
+    for input_group in fn.input_alias_groups:
+        handles = [input_handles[i] for i in input_group if i < len(input_handles)]
+        if len(handles) >= 2:
+            session.memory.link_aliases(session.session_id, handles)
+    origin_groups: dict[int, list[int]] = {}
+    output_origins = fn.output_origins
+    for idx, meta in enumerate(outputs):
+        out_handle = int(meta.handle)
+        if idx < len(output_origins):
+            for origin in output_origins[idx]:
+                group = origin_groups.setdefault(origin, [])
+                if origin < len(input_handles) and not group:
+                    group.append(input_handles[origin])
+                group.append(out_handle)
+    by_tensor_id: dict[int, list[int]] = {}
+    for entry, meta in zip(out_entries, outputs, strict=True):
+        by_tensor_id.setdefault(id(entry.tensor), []).append(int(meta.handle))
+    for group in (*origin_groups.values(), *by_tensor_id.values()):
+        if len(group) >= 2:
+            session.memory.link_aliases(session.session_id, group)
+
+
 def _execute_run_op(
     session: _Session,
     op_name: str,
     op_fn: Callable[..., object],
+    traits: _OpTraits,
     compiled_args: tuple[_CompiledArg, ...],
     compiled_kwargs: tuple[tuple[str, _CompiledArg], ...],
     ordered_inputs: tuple[int, ...],
@@ -1559,10 +1738,16 @@ def _execute_run_op(
             if timer is not None
             else None
         )
-        return encode_result(
+        encoded = encode_result(
             raw_out, session, enforce_budget=False, created_handles=created,
             ro_sources=ro_tensors, return_aliasing=return_aliasing, lineage_factory=lineage_factory,
         )
+        if traits.may_alias and not worker_memory.supports_storage_key(session.device):
+            _link_op_aliases(
+                session, op_name, op_fn, traits, args, kwargs,
+                compiled_args, compiled_kwargs, ordered_inputs, encoded,
+            )
+        return encoded
     finally:
         raw_out = None
         slots.clear()
@@ -1609,8 +1794,6 @@ def _execute_call_function(
             input_skeys if can_record else None,
         )
         timer.stop()
-        if free_handles:
-            session.free_handles(list(free_handles))
         build_lineage = (
             _make_lineage_builder(
                 timer, f"fn:{label}", input_versions, input_skeys, [e.tensor for e in out_entries],
@@ -1630,6 +1813,10 @@ def _execute_call_function(
             for idx, entry in enumerate(out_entries)
         ]
         created.extend(int(meta.handle) for meta in outputs)
+        if not worker_memory.supports_storage_key(session.device):
+            _link_function_aliases(session, fn, input_handles, out_entries, outputs)
+        if free_handles:
+            session.free_handles(list(free_handles))
         return outputs, timer
     finally:
         out_entries.clear()
@@ -1751,6 +1938,15 @@ def _compile_op(
     )
 
 
+def _merge_slot_origins(slot_origins: list[frozenset[int]], slots: Iterable[int]) -> None:
+    merged = frozenset(o for s in slots for o in slot_origins[s])
+    if len(merged) < 2:
+        return
+    for idx, origins in enumerate(slot_origins):
+        if origins & merged:
+            slot_origins[idx] = origins | merged
+
+
 def compile_function(
     request: worker_pb2.DefineFunctionRequest,
     device: torch.device,
@@ -1761,8 +1957,8 @@ def compile_function(
     defined_at: dict[int, int] = {}
     last_use: dict[int, int] = {}
     ops: list[_CompiledOp] = []
-    # Track which input slots each slot may alias so writes through views taint the input.
-    slot_input_origins: list[frozenset[int]] = [frozenset({i}) for i in range(num_inputs)]
+    # Track slot origins so writes through views taint inputs and XLA outputs link aliases.
+    slot_origins: list[frozenset[int]] = [frozenset({i}) for i in range(num_inputs)]
     mutated_inputs: set[int] = set()
     all_ops_deterministic = True
 
@@ -1788,24 +1984,67 @@ def compile_function(
             for kw_name, kw_arg in op.kwargs:
                 if kw_name in traits.write_kwarg_names:
                     _collect_compiled_arg_slots(kw_arg, written_slots)
-        if written_slots:
-            tainted = used_slots if traits.may_alias else written_slots
-            mutated_origins = frozenset(i for s in tainted for i in slot_input_origins[s])
-            mutated_inputs.update(mutated_origins)
-            if traits.may_alias:
-                for slot in written_slots:
-                    slot_input_origins[slot] = slot_input_origins[slot] | mutated_origins
-
-        out_origin: frozenset[int] = (
-            frozenset(i for s in used_slots for i in slot_input_origins[s])
-            if traits.may_alias
-            else frozenset()
-        )
-
         produced = op.unpack_outputs if op.unpack_outputs > 0 else 1
-        for slot in range(op.output_start, op.output_start + produced):
-            defined_at[slot] = op_idx
-            slot_input_origins.append(out_origin)
+        if not traits.may_alias:
+            if written_slots:
+                mutated_inputs.update(
+                    i for s in written_slots for i in slot_origins[s] if i < num_inputs
+                )
+            for slot in range(op.output_start, op.output_start + produced):
+                defined_at[slot] = op_idx
+                slot_origins.append(frozenset({slot}))
+        else:
+            schemas = _compiled_candidate_schemas(op.fn, op.args, op.kwargs)
+            conservative = (
+                traits.mutates_all_inputs
+                or op.op_name == "aten.set_"
+                or op.op_name.startswith("aten.set_.")
+                or not schemas
+            )
+            if conservative:
+                if written_slots:
+                    mutated_inputs.update(
+                        i for s in used_slots for i in slot_origins[s] if i < num_inputs
+                    )
+                    _merge_slot_origins(slot_origins, used_slots)
+                out_origin = (
+                    frozenset(o for s in used_slots for o in slot_origins[s])
+                    if used_slots
+                    else frozenset({op.output_start})
+                )
+                for slot in range(op.output_start, op.output_start + produced):
+                    defined_at[slot] = op_idx
+                    slot_origins.append(out_origin)
+            else:
+                schema_aliased = [
+                    (schema, _schema_aliased_arg_slots(schema, op.args, op.kwargs))
+                    for schema in schemas
+                ]
+                for _, aliased_args in schema_aliased:
+                    for i, (sets_i, slots_i) in enumerate(aliased_args):
+                        for sets_j, slots_j in aliased_args[i + 1 :]:
+                            if "*" in sets_i or "*" in sets_j or (sets_i & sets_j):
+                                _merge_slot_origins(slot_origins, slots_i | slots_j)
+                if written_slots:
+                    mutated_inputs.update(
+                        i for s in written_slots for i in slot_origins[s] if i < num_inputs
+                    )
+                for out_idx in range(produced):
+                    slot = op.output_start + out_idx
+                    defined_at[slot] = op_idx
+                    matched: set[int] = set()
+                    for schema, aliased_args in schema_aliased:
+                        ret: _SchemaReturn | None = None
+                        if len(schema.returns) == 1:
+                            ret = schema.returns[0]
+                        elif out_idx < len(schema.returns):
+                            ret = schema.returns[out_idx]
+                        if ret is not None and ret.alias_info is not None:
+                            for arg_sets, arg_slots in aliased_args:
+                                if _return_aliases_sets(ret, arg_sets):
+                                    for src_slot in arg_slots:
+                                        matched.update(slot_origins[src_slot])
+                    slot_origins.append(frozenset(matched) if matched else frozenset({slot}))
         num_slots += produced
         ops.append(op)
 
@@ -1828,8 +2067,16 @@ def compile_function(
     compiled_ops = tuple(
         replace(op, release_slots=tuple(release_after[idx])) for idx, op in enumerate(ops)
     )
+    output_origins = tuple(slot_origins[slot] for slot in output_slots)
+    input_alias_groups = tuple(
+        dict.fromkeys(
+            group
+            for origins in slot_origins[:num_inputs]
+            if len(group := frozenset(i for i in origins if i < num_inputs)) >= 2
+        )
+    )
     aliased_outputs = frozenset(
-        idx for idx, slot in enumerate(output_slots) if slot_input_origins[slot]
+        idx for idx, origins in enumerate(output_origins) if any(o < num_inputs for o in origins)
     )
     passthrough_inputs = tuple(dict.fromkeys(slot for slot in output_slots if slot < num_inputs))
     return _CompiledFunction(
@@ -1841,6 +2088,8 @@ def compile_function(
         deterministic=all_ops_deterministic and not mutated_inputs,
         mutates_input_slots=tuple(sorted(mutated_inputs)),
         aliased_output_indices=aliased_outputs,
+        output_origins=output_origins,
+        input_alias_groups=input_alias_groups,
         passthrough_input_slots=passthrough_inputs,
     )
 
@@ -2600,7 +2849,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                 try:
                     with _rollback_handles(session) as created, session.pin_handles(ordered_inputs):
                         encoded = _execute_run_op(
-                            session, request.op, op_fn, compiled_args, compiled_kwargs,
+                            session, request.op, op_fn, traits, compiled_args, compiled_kwargs,
                             ordered_inputs, mutated_handles, can_record, created,
                         )
                 except KeyError as e:

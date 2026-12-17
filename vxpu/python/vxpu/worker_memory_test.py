@@ -18,7 +18,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Generator, Mapping, Sequence
+import contextlib
 import gc
 import hashlib
 import json
@@ -29,11 +30,12 @@ import time
 from typing import TYPE_CHECKING, cast
 import unittest
 from unittest import mock
+import weakref
 
 if TYPE_CHECKING:
     import grpc
     import torch
-    from . import testutil, worker_memory, worker_pb2, worker_pb2_grpc, worker_server
+    from . import testutil, worker_memory, worker_pb2, worker_pb2_grpc, worker_server, xla_runtime
 
 try:
     import torch
@@ -44,7 +46,7 @@ except ImportError:
 
 if _has_torch:
     import grpc
-    from . import testutil, worker_memory, worker_pb2, worker_pb2_grpc, worker_server
+    from . import testutil, worker_memory, worker_pb2, worker_pb2_grpc, worker_server, xla_runtime
 
 
 def _start_worker(
@@ -226,7 +228,7 @@ class TestWorkerTieredSwapping(unittest.TestCase):
         cfg = worker_memory.SwapConfig(device_budget_bytes=64, host_budget_bytes=0)
         mgr = worker_memory.TensorMemoryManager(cfg)
         try:
-            # Non-CUDA/CPU tensors (such as XLA or meta) stay device-resident even with a tight budget.
+            # Non-swappable devices (such as meta) stay device-resident even with a tight budget.
             meta_t = torch.empty((16, 16), dtype=torch.float32, device="meta")
             mgr.store("s_meta", 1, meta_t)
             self.assertEqual(mgr.handle_tier("s_meta", 1), worker_memory.Tier.DEVICE)
@@ -1756,6 +1758,499 @@ if _has_torch:
                     channel.close()
                     server.stop(grace=1)
                     servicer.close()
+
+
+if _has_torch:
+
+    class _FakeXLATensor(torch.Tensor):
+        """CPU-backed torch.Tensor subclass simulating an xla device without raw storage pointers."""
+
+        _xla_device: torch.device
+
+        @staticmethod
+        def __new__(
+            cls: type[_FakeXLATensor],
+            data: torch.Tensor,
+            device: torch.device = torch.device("xla", 0),
+        ) -> _FakeXLATensor:
+            base = data.as_subclass(torch.Tensor).detach()
+            t = torch.Tensor._make_subclass(cls, base, require_grad=False)  # pyright: ignore[reportPrivateUsage]
+            t._xla_device = device
+            return t
+
+        @property
+        def device(self) -> torch.device:  # pyright: ignore[reportIncompatibleVariableOverride]
+            return self._xla_device
+
+        def untyped_storage(self) -> torch.UntypedStorage:
+            raise AssertionError("untyped_storage() must not be called on xla tensors")
+
+        def detach(self) -> _FakeXLATensor:
+            return _FakeXLATensor(self.as_subclass(torch.Tensor).detach(), self._xla_device)
+
+        def to(self, *args: object, **kwargs: object) -> torch.Tensor:  # pyright: ignore[reportIncompatibleMethodOverride]
+            dev = kwargs.get("device", args[0] if args else None)
+            if dev is not None and torch.device(str(dev)).type == "cpu":
+                return self.as_subclass(torch.Tensor).clone()
+            return self
+
+        @classmethod
+        def __torch_function__(
+            cls,
+            func: Callable[..., object],
+            types: tuple[type[object], ...],
+            args: tuple[object, ...] = (),
+            kwargs: Mapping[str, object] | None = None,
+        ) -> object:
+            del types
+            kw = dict(kwargs) if kwargs is not None else {}
+            target_dev = torch.device("xla", 0)
+
+            def _unwrap(val: object) -> object:
+                nonlocal target_dev
+                if isinstance(val, _FakeXLATensor):
+                    target_dev = val._xla_device
+                    return val.as_subclass(torch.Tensor)
+                if isinstance(val, tuple):
+                    return tuple(_unwrap(item) for item in cast(tuple[object, ...], val))
+                if isinstance(val, list):
+                    return [_unwrap(item) for item in cast(list[object], val)]
+                return val
+
+            def _wrap(val: object) -> object:
+                if isinstance(val, torch.Tensor) and not isinstance(val, _FakeXLATensor):
+                    return _FakeXLATensor(val, target_dev)
+                if isinstance(val, tuple):
+                    return tuple(_wrap(item) for item in cast(tuple[object, ...], val))
+                if isinstance(val, list):
+                    return [_wrap(item) for item in cast(list[object], val)]
+                return val
+
+            unwrapped_args = cast(tuple[object, ...], _unwrap(args))
+            unwrapped_kw = {k: _unwrap(v) for k, v in kw.items()}
+            return _wrap(func(*unwrapped_args, **unwrapped_kw))
+
+
+@contextlib.contextmanager
+def _fake_xla_runtime(
+    on_sync: Callable[[bool], None] | None = None,
+) -> Generator[list[bool]]:
+    """Patches XLA runtime sync and device transfer helpers so xla tests run on CPU CI."""
+    sync_calls: list[bool] = []
+    real_to_device = worker_memory._to_device  # pyright: ignore[reportPrivateUsage]
+    real_bytes_to_tensor = worker_server.bytes_to_tensor
+
+    def _sync(wait: bool = True) -> None:
+        sync_calls.append(wait)
+        if on_sync is not None:
+            on_sync(wait)
+
+    def _to_device(cpu_tensor: torch.Tensor, device: torch.device) -> torch.Tensor:
+        if device.type == "xla":
+            return _FakeXLATensor(cpu_tensor.clone(), device)
+        return real_to_device(cpu_tensor, device)
+
+    def _bytes_to_tensor(
+        data: bytes, shape: Sequence[int], dtype_name: str, device: torch.device
+    ) -> torch.Tensor:
+        if device.type == "xla":
+            cpu_t = real_bytes_to_tensor(data, shape, dtype_name, torch.device("cpu"))
+            return _FakeXLATensor(cpu_t, device)
+        return real_bytes_to_tensor(data, shape, dtype_name, device)
+
+    with (
+        mock.patch.object(xla_runtime, "sync", side_effect=_sync),
+        mock.patch.object(
+            xla_runtime, "_resolve_xla_device", return_value=torch.device("xla", 0)
+        ),
+        mock.patch.object(worker_memory, "_to_device", side_effect=_to_device),
+        mock.patch.object(worker_server, "bytes_to_tensor", side_effect=_bytes_to_tensor),
+    ):
+        yield sync_calls
+
+
+@unittest.skipUnless(_has_torch, "PyTorch is not installed")
+class TestXLASwapping(unittest.TestCase):
+    def test_xla_tiered_eviction_host_disk_fault_and_hbm_flush(self) -> None:
+        xla_dev = torch.device("xla", 0)
+        self.assertTrue(worker_memory.is_swappable_device(xla_dev))
+        self.assertFalse(worker_memory.supports_storage_key(xla_dev))
+
+        t1_ref: weakref.ReferenceType[_FakeXLATensor] | None = None
+        alive_on_async_flush: list[bool] = []
+
+        def _check_released(wait: bool) -> None:
+            if not wait and t1_ref is not None:
+                alive_on_async_flush.append(t1_ref() is not None)
+
+        with tempfile.TemporaryDirectory() as tmpdir, _fake_xla_runtime(_check_released) as syncs:
+            cfg = worker_memory.SwapConfig(
+                device_budget_bytes=64,
+                host_budget_bytes=64,
+                spill_dir=tmpdir,
+                max_remat_depth=0,
+            )
+            mgr = worker_memory.TensorMemoryManager(cfg)
+            try:
+                src1 = torch.arange(16, dtype=torch.float32)
+                src2 = torch.arange(16, 32, dtype=torch.float32)
+                src3 = torch.arange(32, 48, dtype=torch.float32)
+
+                x1 = _FakeXLATensor(src1.clone(), xla_dev)
+                t1_ref = weakref.ref(x1)
+                self.assertIsNone(worker_memory.storage_key(x1))
+
+                mgr.store("s", 1, x1)
+                del x1
+                self.assertEqual(mgr.handle_tier("s", 1), worker_memory.Tier.DEVICE)
+                self.assertEqual(syncs, [])
+
+                # Storing handle 2 evicts handle 1 to HOST: sync(wait=True) before D2H copy,
+                # then sync(wait=False) after releasing the XLA tensor reference.
+                mgr.store("s", 2, _FakeXLATensor(src2.clone(), xla_dev))
+                self.assertEqual(mgr.handle_tier("s", 1), worker_memory.Tier.HOST)
+                self.assertEqual(mgr.handle_tier("s", 2), worker_memory.Tier.DEVICE)
+                self.assertEqual(syncs, [True, False])
+                self.assertEqual(alive_on_async_flush, [False])
+
+                # Storing handle 3 evicts handle 2 to HOST and spills handle 1 to DISK.
+                syncs.clear()
+                mgr.store("s", 3, _FakeXLATensor(src3.clone(), xla_dev))
+                self.assertEqual(mgr.handle_tier("s", 1), worker_memory.Tier.DISK)
+                self.assertEqual(mgr.handle_tier("s", 2), worker_memory.Tier.HOST)
+                self.assertEqual(mgr.handle_tier("s", 3), worker_memory.Tier.DEVICE)
+                self.assertEqual(syncs, [True, False])
+                self.assertEqual(len(list(Path(tmpdir).iterdir())), 1)
+
+                # Reading handle 2 from HOST and handle 1 from DISK skips XLA sync.
+                syncs.clear()
+                torch.testing.assert_close(mgr.read_host_tensor("s", 2), src2)
+                torch.testing.assert_close(mgr.read_host_tensor("s", 1), src1)
+                self.assertEqual(syncs, [])
+
+                # Reading handle 3 from DEVICE synchronizes pending lazy XLA work first.
+                torch.testing.assert_close(mgr.read_host_tensor("s", 3), src3)
+                self.assertEqual(syncs, [True])
+
+                # Faulting handle 1 back from DISK restores it onto xla:0 and deletes its spill file.
+                syncs.clear()
+                with mgr.pin_and_fault("s", [1]):
+                    res1 = mgr.get_resident("s", 1)
+                    self.assertEqual(res1.device, xla_dev)
+                    self.assertEqual(mgr.handle_tier("s", 1), worker_memory.Tier.DEVICE)
+                    torch.testing.assert_close(res1.to(device="cpu"), src1)
+                # Evicting handle 3 during fault-in flushed TPU HBM asynchronously.
+                self.assertEqual(syncs, [True, False])
+
+                # Idle session spill moves resident XLA handles off HBM and flushes.
+                syncs.clear()
+                spilled = mgr.spill_session("s", to_disk=True)
+                self.assertGreaterEqual(spilled, 1)
+                self.assertEqual(mgr.handle_tier("s", 1), worker_memory.Tier.DISK)
+                self.assertEqual(mgr.stats().device_bytes, 0)
+                self.assertEqual(syncs, [True, False])
+            finally:
+                mgr.close()
+                self.assertEqual(list(Path(tmpdir).iterdir()), [])
+
+    def test_xla_shared_read_only_weights_clean_evict_to_blob_and_fault(self) -> None:
+        xla_dev = torch.device("xla", 0)
+        with tempfile.TemporaryDirectory() as tmpdir, _fake_xla_runtime() as syncs:
+            w_src = torch.linspace(1.0, 16.0, 16, dtype=torch.float32).reshape(4, 4)
+            blob_sha = _write_safetensors(Path(tmpdir), {"w": w_src})
+            blob_path = Path(tmpdir) / blob_sha
+            source = worker_memory.WeightSource(
+                blob_sha256=blob_sha,
+                blob_path=str(blob_path),
+                tensor_name="w",
+                data_offset=8 + struct.unpack("<Q", blob_path.read_bytes()[:8])[0],
+                shape=(4, 4),
+                dtype=torch.float32,
+                nbytes=64,
+            )
+            cfg = worker_memory.SwapConfig(
+                device_budget_bytes=64,
+                host_budget_bytes=64,
+                spill_dir=tmpdir,
+                max_remat_depth=0,
+            )
+            mgr = worker_memory.TensorMemoryManager(cfg)
+            try:
+                mgr.store_shared_weight("s1", 1, source, xla_dev)
+                mgr.store_shared_weight("s2", 1, source, xla_dev)
+                self.assertEqual(mgr.stats().device_bytes, 64)
+                self.assertEqual(mgr.stats().shared_device_weights, 1)
+
+                # Mutable XLA tensor pressure cleanly evicts shared weight in O(1) to BLOB
+                # with async HBM flush and no D2H sync(wait=True) copy.
+                mgr.store("s1", 2, _FakeXLATensor(torch.ones((4, 4)), xla_dev))
+                self.assertEqual(mgr.handle_tier("s1", 1), worker_memory.Tier.BLOB)
+                self.assertEqual(mgr.handle_tier("s2", 1), worker_memory.Tier.BLOB)
+                self.assertEqual(mgr.stats().clean_evictions, 1)
+                self.assertEqual(mgr.stats().evictions_to_host, 0)
+                self.assertEqual(syncs, [False])
+
+                # Faulting the shared weight back restores it on xla:0 for both sessions.
+                syncs.clear()
+                with mgr.pin_and_fault("s2", [1]):
+                    res = mgr.get_resident("s2", 1)
+                    self.assertEqual(res.device, xla_dev)
+                    self.assertEqual(mgr.handle_tier("s1", 1), worker_memory.Tier.DEVICE)
+                    torch.testing.assert_close(res.to(device="cpu"), w_src)
+                self.assertEqual(mgr.stats().faults_from_blob, 1)
+                self.assertEqual(mgr.handle_tier("s1", 2), worker_memory.Tier.HOST)
+                self.assertEqual(syncs, [True, False])
+            finally:
+                mgr.close()
+
+    def test_xla_may_alias_handles_stay_resident_until_isolated_over_grpc(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir, _fake_xla_runtime() as syncs:
+            cfg = worker_memory.SwapConfig(
+                device_budget_bytes=64,
+                host_budget_bytes=64,
+                spill_dir=tmpdir,
+                max_remat_depth=4,
+                prefetch_ops=2,
+            )
+            server, servicer, channel, stub = _start_worker("xla:0", cfg)
+            try:
+                sid_a = stub.CreateSession(
+                    worker_pb2.CreateSessionRequest(device="xla:0")
+                ).session_id
+                sid_b = stub.CreateSession(
+                    worker_pb2.CreateSessionRequest(device="xla:0")
+                ).session_id
+
+                base_src = torch.arange(16, dtype=torch.float32).reshape(4, 4)
+                h_base = _put(stub, sid_a, base_src)
+                # Create an aliased view via a may_alias op on XLA (storage_key is None).
+                view_resp = stub.RunOp(
+                    worker_pb2.RunOpRequest(
+                        session_id=sid_a,
+                        op="aten.transpose.int",
+                        args=[
+                            worker_pb2.OpArg(tensor_handle=h_base),
+                            worker_pb2.OpArg(int_val=0),
+                            worker_pb2.OpArg(int_val=1),
+                        ],
+                    )
+                )
+                h_view = int(view_resp.result.tensor.handle)
+
+                # Pressure from session B evicts isolated mutable handles, but keeps aliased
+                # XLA handles (h_base and h_view) pinned in DEVICE tier.
+                b1_src = torch.full((4, 4), 3.0, dtype=torch.float32)
+                b2_src = torch.full((4, 4), 5.0, dtype=torch.float32)
+                h_b1 = _put(stub, sid_b, b1_src)
+                h_b2 = _put(stub, sid_b, b2_src)
+                self.assertEqual(servicer.memory.handle_tier(sid_a, h_base), worker_memory.Tier.DEVICE)
+                self.assertEqual(servicer.memory.handle_tier(sid_a, h_view), worker_memory.Tier.DEVICE)
+                self.assertEqual(servicer.memory.handle_tier(sid_b, h_b1), worker_memory.Tier.DISK)
+                self.assertEqual(servicer.memory.handle_tier(sid_b, h_b2), worker_memory.Tier.HOST)
+
+                # Mutating h_view in place with a non-aliasing delta keeps h_base synchronized
+                # and does not link the non-aliasing delta operand into the alias group.
+                h_delta = _put(stub, sid_a, torch.ones((4, 4), dtype=torch.float32))
+                add_resp = stub.RunOp(
+                    worker_pb2.RunOpRequest(
+                        session_id=sid_a,
+                        op="aten.add_.Tensor",
+                        args=[
+                            worker_pb2.OpArg(tensor_handle=h_view),
+                            worker_pb2.OpArg(tensor_handle=h_delta),
+                        ],
+                    )
+                )
+                h_add_ret = int(add_resp.result.tensor.handle)
+                # h_delta was evicted on budget enforcement because aten.add_.Tensor's second
+                # argument does not alias self.
+                self.assertNotEqual(
+                    servicer.memory.handle_tier(sid_a, h_delta), worker_memory.Tier.DEVICE
+                )
+                torch.testing.assert_close(_get(stub, sid_a, h_base), base_src + 1.0)
+
+                # Freeing h_view and h_add_ret isolates h_base so it can evict cleanly to HOST.
+                stub.FreeTensors(
+                    worker_pb2.FreeTensorsRequest(
+                        session_id=sid_a, handles=[h_view, h_add_ret]
+                    )
+                )
+                syncs.clear()
+                spilled = servicer.memory.spill_session(sid_a)
+                self.assertGreaterEqual(spilled, 1)
+                self.assertEqual(servicer.memory.handle_tier(sid_a, h_base), worker_memory.Tier.HOST)
+                self.assertIn(False, syncs)
+
+                # CallFunction transparently faults swapped XLA handles (h_b1, h_b2) and links
+                # aliased function outputs without calling untyped_storage().
+                fn_id = int(
+                    stub.DefineFunction(
+                        worker_pb2.DefineFunctionRequest(
+                            session_id=sid_b,
+                            name="add_and_view",
+                            num_inputs=2,
+                            ops=[
+                                worker_pb2.FunctionOp(
+                                    op="aten.add.Tensor",
+                                    args=[
+                                        worker_pb2.OpArg(value_slot=0),
+                                        worker_pb2.OpArg(value_slot=1),
+                                    ],
+                                ),
+                                worker_pb2.FunctionOp(
+                                    op="aten.transpose.int",
+                                    args=[
+                                        worker_pb2.OpArg(value_slot=2),
+                                        worker_pb2.OpArg(int_val=0),
+                                        worker_pb2.OpArg(int_val=1),
+                                    ],
+                                ),
+                            ],
+                            output_slots=[2, 3],
+                        )
+                    ).handle
+                )
+                call_resp = stub.CallFunction(
+                    worker_pb2.CallFunctionRequest(
+                        session_id=sid_b, handle=fn_id, input_handles=[h_b1, h_b2]
+                    )
+                )
+                h_sum = int(call_resp.outputs[0].handle)
+                h_sum_t = int(call_resp.outputs[1].handle)
+                self.assertEqual(servicer.memory.handle_tier(sid_b, h_sum), worker_memory.Tier.DEVICE)
+                self.assertEqual(servicer.memory.handle_tier(sid_b, h_sum_t), worker_memory.Tier.DEVICE)
+                # Spill session B: h_sum and h_sum_t alias each other so they stay resident,
+                # while isolated h_b1/h_b2 spill.
+                servicer.memory.spill_session(sid_b)
+                self.assertEqual(servicer.memory.handle_tier(sid_b, h_sum), worker_memory.Tier.DEVICE)
+                self.assertEqual(servicer.memory.handle_tier(sid_b, h_sum_t), worker_memory.Tier.DEVICE)
+                torch.testing.assert_close(_get(stub, sid_b, h_sum), b1_src + b2_src)
+
+                # In-place aten.add_.Tensor inside DefineFunction links only self with the
+                # returned handle; non-aliasing operands (delta) stay evictable from TPU HBM.
+                stub.FreeTensors(
+                    worker_pb2.FreeTensorsRequest(session_id=sid_b, handles=[h_sum, h_sum_t])
+                )
+                inplace_fn_id = int(
+                    stub.DefineFunction(
+                        worker_pb2.DefineFunctionRequest(
+                            session_id=sid_b,
+                            name="inplace_add",
+                            num_inputs=2,
+                            ops=[
+                                worker_pb2.FunctionOp(
+                                    op="aten.add_.Tensor",
+                                    args=[
+                                        worker_pb2.OpArg(value_slot=0),
+                                        worker_pb2.OpArg(value_slot=1),
+                                    ],
+                                ),
+                            ],
+                            output_slots=[2],
+                        )
+                    ).handle
+                )
+                inplace_resp = stub.CallFunction(
+                    worker_pb2.CallFunctionRequest(
+                        session_id=sid_b, handle=inplace_fn_id, input_handles=[h_b1, h_b2]
+                    )
+                )
+                h_b1_ret = int(inplace_resp.outputs[0].handle)
+                servicer.memory.spill_session(sid_b)
+                self.assertNotEqual(
+                    servicer.memory.handle_tier(sid_b, h_b2), worker_memory.Tier.DEVICE
+                )
+                self.assertEqual(
+                    servicer.memory.handle_tier(sid_b, h_b1), worker_memory.Tier.DEVICE
+                )
+                self.assertEqual(
+                    servicer.memory.handle_tier(sid_b, h_b1_ret), worker_memory.Tier.DEVICE
+                )
+                stub.FreeTensors(
+                    worker_pb2.FreeTensorsRequest(session_id=sid_b, handles=[h_b1_ret])
+                )
+                servicer.memory.spill_session(sid_b)
+                self.assertNotEqual(
+                    servicer.memory.handle_tier(sid_b, h_b1), worker_memory.Tier.DEVICE
+                )
+                torch.testing.assert_close(_get(stub, sid_b, h_b1), b1_src + b2_src)
+
+                # Input-to-input aliasing via aten.set_.source_Tensor inside DefineFunction links
+                # both inputs even when the function returns a separate third tensor.
+                h_set_dst = _put(stub, sid_b, torch.zeros((4, 4), dtype=torch.float32))
+                h_set_src = _put(stub, sid_b, torch.full((4, 4), 7.0, dtype=torch.float32))
+                h_set_other = _put(stub, sid_b, torch.full((4, 4), 2.0, dtype=torch.float32))
+                set_fn_id = int(
+                    stub.DefineFunction(
+                        worker_pb2.DefineFunctionRequest(
+                            session_id=sid_b,
+                            name="set_and_return_third",
+                            num_inputs=3,
+                            ops=[
+                                worker_pb2.FunctionOp(
+                                    op="aten.set_.source_Tensor",
+                                    args=[
+                                        worker_pb2.OpArg(value_slot=0),
+                                        worker_pb2.OpArg(value_slot=1),
+                                    ],
+                                ),
+                                worker_pb2.FunctionOp(
+                                    op="aten.add.Tensor",
+                                    args=[
+                                        worker_pb2.OpArg(value_slot=2),
+                                        worker_pb2.OpArg(value_slot=2),
+                                    ],
+                                ),
+                            ],
+                            output_slots=[4],
+                        )
+                    ).handle
+                )
+                set_resp = stub.CallFunction(
+                    worker_pb2.CallFunctionRequest(
+                        session_id=sid_b,
+                        handle=set_fn_id,
+                        input_handles=[h_set_dst, h_set_src, h_set_other],
+                    )
+                )
+                h_set_out = int(set_resp.outputs[0].handle)
+                servicer.memory.spill_session(sid_b)
+                self.assertEqual(
+                    servicer.memory.handle_tier(sid_b, h_set_dst), worker_memory.Tier.DEVICE
+                )
+                self.assertEqual(
+                    servicer.memory.handle_tier(sid_b, h_set_src), worker_memory.Tier.DEVICE
+                )
+                self.assertNotEqual(
+                    servicer.memory.handle_tier(sid_b, h_set_out), worker_memory.Tier.DEVICE
+                )
+                stub.FreeTensors(
+                    worker_pb2.FreeTensorsRequest(session_id=sid_b, handles=[h_set_src])
+                )
+                servicer.memory.spill_session(sid_b)
+                self.assertNotEqual(
+                    servicer.memory.handle_tier(sid_b, h_set_dst), worker_memory.Tier.DEVICE
+                )
+
+                # SaveModelWeights export reads swapped (HOST) and resident (DEVICE) XLA handles.
+                export_path = Path(tmpdir) / "export.safetensors"
+                with servicer._use_session_local(sid_a) as session_a:  # pyright: ignore[reportPrivateUsage]
+                    worker_server.write_safetensors_file(
+                        str(export_path),
+                        session_a,
+                        [("adapter", h_base)],
+                        {"format": "pt"},
+                    )
+                raw = export_path.read_bytes()
+                hdr_len = struct.unpack("<Q", raw[:8])[0]
+                exported = torch.frombuffer(
+                    bytearray(raw[8 + hdr_len :]), dtype=torch.float32
+                ).reshape(4, 4)
+                torch.testing.assert_close(exported, base_src + 1.0)
+            finally:
+                channel.close()
+                server.stop(grace=1)
+                servicer.close()
 
 
 if __name__ == "__main__":

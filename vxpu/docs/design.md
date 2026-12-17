@@ -1155,18 +1155,23 @@ disk, staged `modelstore` blobs, and dropped lineage. Each handle lives in one
 tier at a time so in-place writes never leave stale copies behind. The manager
 enforces worker-wide device-memory and host-RAM budgets across all sessions
 using global least-recently-used order. Clean `modelstore` weights evict
-straight to their staged blob with zero writeback, cheap derived intermediates
-drop to their producer lineage when recomputation beats swapping, and other
-mutable CUDA or CPU handles evict from device memory to host RAM and from host
-RAM to raw binary spill files on local disk. Idle sessions can also spill out
-of device memory while staying alive. When a mutable tensor exceeds the
-host-RAM budget or a caller spills directly to disk, the manager writes it from
-device straight to disk without disturbing existing host-tier handles. Handles
-that share device storage with another live device handle stay co-resident on
-device so views and in-place mutations keep PyTorch aliasing semantics, and
-shared storage counts once toward the device budget. XLA tensors stay
-device-resident because `torch_xla` does not expose raw storage pointers for
-view aliasing checks.
+straight to their staged blob with zero writeback, cheap derived CUDA and CPU
+intermediates drop to their producer lineage when recomputation beats swapping,
+and other mutable CUDA, CPU, and XLA handles evict from device memory to host
+RAM and from host RAM to raw binary spill files on local disk. Idle sessions
+can also spill out of device memory while staying alive. When a mutable tensor
+exceeds the host-RAM budget or a caller spills directly to disk, the manager
+writes it from device straight to disk without disturbing existing host-tier
+handles. Handles that share device storage with another live device handle stay
+co-resident on device so views and in-place mutations keep PyTorch aliasing
+semantics, and shared storage counts once toward the device budget. On XLA,
+`torch_xla` does not expose raw storage pointers, so the worker links live
+handles produced by aliasing operators and functions into explicit alias
+groups. Handles in an alias group stay device-resident until freeing peer
+handles isolates them. Before copying an XLA tensor to host RAM or disk, the
+manager synchronizes pending lazy XLA work, and after releasing evicted XLA
+handles it triggers an asynchronous `torch_xla.sync(wait=False)` barrier so TPU
+HBM buffers reclaim.
 
 Before `RunOp` or `GetTensor` runs, the worker pins every required input handle
 and faults any swapped handle back into device memory. Pinning all inputs up
