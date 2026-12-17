@@ -861,5 +861,208 @@ class EngineTensorWorkerConvergenceTest(unittest.TestCase):
                 exec_servicer.worker.close()
 
 
+class ManifestRevisionLoadTest(unittest.TestCase):
+    """Verifies Engine loads tokenizer and generation config via modelstore, manifest revision, and local paths."""
+
+    def _engine_with_source(
+        self,
+        source: dict[str, Any],
+        *,
+        modelstore_url: str = "",
+    ) -> Any:
+        eng: Any = engine.Engine.__new__(engine.Engine)
+        eng.manifest = {"source": source}
+        eng.modelstore_url = modelstore_url.rstrip("/")
+        return eng
+
+    def test_non_local_manifest_forwards_commit_sha_and_revision(self) -> None:
+        """Non-local repos without modelstore forward commit_sha, else revision, else omit revision."""
+        from transformers import AutoTokenizer, GenerationConfig
+
+        cases: list[tuple[dict[str, Any], dict[str, Any]]] = [
+            (
+                {"repo": "org/ft-model", "revision": "v1", "commit_sha": "abc1234"},
+                {"revision": "abc1234"},
+            ),
+            (
+                {"repo": "org/ft-model", "revision": "v2", "commit_sha": ""},
+                {"revision": "v2"},
+            ),
+            (
+                {"repo": "org/ft-model", "revision": "v3"},
+                {"revision": "v3"},
+            ),
+            (
+                {"repo": "org/ft-model"},
+                {},
+            ),
+        ]
+        for source, want_kwargs in cases:
+            with self.subTest(source=source):
+                eng = self._engine_with_source(source)
+                fake_tok = object()
+                fake_gen_cfg = GenerationConfig(eos_token_id=7)
+                with (
+                    mock.patch.object(AutoTokenizer, "from_pretrained", return_value=fake_tok) as tok_mock,
+                    mock.patch.object(GenerationConfig, "from_pretrained", return_value=fake_gen_cfg) as gen_mock,
+                ):
+                    tok, gen_cfg = eng._load_tokenizer_and_generation_config()
+                    self.assertIs(tok, fake_tok)
+                    self.assertEqual(gen_cfg["eos_token_id"], 7)
+
+                tok_mock.assert_called_once_with(source["repo"], **want_kwargs)
+                gen_mock.assert_called_once_with(source["repo"], **want_kwargs)
+
+    def test_modelstore_fetch_uses_per_call_endpoint_and_cleans_temp_dir(self) -> None:
+        """When modelstore_url is set, Engine fetches metadata from modelstore without mutating HF_ENDPOINT."""
+        import huggingface_hub
+        from transformers import AutoTokenizer, GenerationConfig
+        from vxpu.plan import env_text
+
+        source: dict[str, Any] = {
+            "repo": "org/ft-model",
+            "revision": "v1",
+            "commit_sha": "abc1234",
+        }
+        eng = self._engine_with_source(source, modelstore_url="http://modelstore.modelstore/")
+        fake_tok = object()
+        fake_gen_cfg = GenerationConfig(eos_token_id=11)
+        captured: dict[str, Any] = {}
+        env_before = env_text("HF_ENDPOINT", None)
+
+        def fake_snapshot_download(repo_id: str, **kwargs: Any) -> str:
+            captured["repo_id"] = repo_id
+            captured["kwargs"] = kwargs
+            os.makedirs(kwargs["local_dir"], exist_ok=True)
+            return str(kwargs["local_dir"])
+
+        with (
+            mock.patch.object(huggingface_hub, "snapshot_download", side_effect=fake_snapshot_download),
+            mock.patch.object(AutoTokenizer, "from_pretrained", return_value=fake_tok) as tok_mock,
+            mock.patch.object(GenerationConfig, "from_pretrained", return_value=fake_gen_cfg) as gen_mock,
+        ):
+            tok, gen_cfg = eng._load_tokenizer_and_generation_config()
+
+        self.assertIs(tok, fake_tok)
+        self.assertEqual(gen_cfg["eos_token_id"], 11)
+        self.assertEqual(env_text("HF_ENDPOINT", None), env_before)
+        self.assertEqual(captured["repo_id"], "org/ft-model")
+        self.assertEqual(captured["kwargs"]["revision"], "abc1234")
+        self.assertEqual(captured["kwargs"]["endpoint"], "http://modelstore.modelstore")
+        local_dir = str(captured["kwargs"]["local_dir"])
+        tok_mock.assert_called_once_with(local_dir)
+        gen_mock.assert_called_once_with(local_dir)
+        # Temporary snapshot directory is removed once loading finishes.
+        self.assertFalse(os.path.exists(os.path.dirname(local_dir)))
+
+    def test_modelstore_not_found_falls_back_to_default_hub(self) -> None:
+        """A 404 from modelstore falls back to the default Hub with the manifest revision."""
+        import huggingface_hub
+        from huggingface_hub.errors import (
+            HfHubHTTPError,
+            LocalEntryNotFoundError,
+            RepositoryNotFoundError,
+            RevisionNotFoundError,
+        )
+        from transformers import AutoTokenizer, GenerationConfig
+
+        resp_404 = mock.MagicMock()
+        resp_404.status_code = 404
+        resp_404.headers = {}
+        wrapped_404 = LocalEntryNotFoundError("not cached")
+        wrapped_404.__cause__ = HfHubHTTPError("404", response=resp_404)
+
+        errors: list[Exception] = [
+            RepositoryNotFoundError("missing repo", response=resp_404),
+            RevisionNotFoundError("missing rev", response=resp_404),
+            wrapped_404,
+        ]
+        source: dict[str, Any] = {
+            "repo": "org/unimported",
+            "revision": "main",
+            "commit_sha": "deadbeef",
+        }
+        for err in errors:
+            with self.subTest(err=type(err).__name__):
+                eng = self._engine_with_source(source, modelstore_url="http://modelstore.modelstore")
+                fake_tok = object()
+                fake_gen_cfg = GenerationConfig(eos_token_id=13)
+                with (
+                    mock.patch.object(huggingface_hub, "snapshot_download", side_effect=err),
+                    mock.patch.object(AutoTokenizer, "from_pretrained", return_value=fake_tok) as tok_mock,
+                    mock.patch.object(GenerationConfig, "from_pretrained", return_value=fake_gen_cfg) as gen_mock,
+                ):
+                    tok, gen_cfg = eng._load_tokenizer_and_generation_config()
+
+                self.assertIs(tok, fake_tok)
+                self.assertEqual(gen_cfg["eos_token_id"], 13)
+                tok_mock.assert_called_once_with("org/unimported", revision="deadbeef")
+                gen_mock.assert_called_once_with("org/unimported", revision="deadbeef")
+
+    def test_modelstore_transient_error_fails_load(self) -> None:
+        """Non-404 modelstore failures propagate instead of silently falling back or dropping the tokenizer."""
+        import huggingface_hub
+        from huggingface_hub.errors import HfHubHTTPError, LocalEntryNotFoundError
+
+        resp_503 = mock.MagicMock()
+        resp_503.status_code = 503
+        resp_503.headers = {}
+        wrapped_503 = LocalEntryNotFoundError("unavailable")
+        wrapped_503.__cause__ = HfHubHTTPError("503", response=resp_503)
+
+        eng = self._engine_with_source(
+            {"repo": "org/ft-model", "revision": "v1"},
+            modelstore_url="http://modelstore.modelstore",
+        )
+        with (
+            mock.patch.object(huggingface_hub, "snapshot_download", side_effect=wrapped_503),
+            self.assertRaises(LocalEntryNotFoundError),
+        ):
+            eng._load_tokenizer_and_generation_config()
+
+    def test_local_directory_checkpoint_omits_revision_and_skips_modelstore(self) -> None:
+        """Local checkpoint directories skip modelstore, omit revision, and tolerate missing tokenizer files."""
+        import huggingface_hub
+        from transformers import AutoTokenizer, GenerationConfig
+
+        with tempfile.TemporaryDirectory(prefix="vxpu-local-ckpt-") as local_dir:
+            source: dict[str, Any] = {
+                "repo": local_dir,
+                "revision": "local",
+                "commit_sha": "local",
+            }
+            eng = self._engine_with_source(source, modelstore_url="http://modelstore.modelstore")
+            fake_gen_cfg = GenerationConfig(eos_token_id=9)
+
+            # Without tokenizer files, tokenizer is None and neither snapshot_download nor AutoTokenizer runs.
+            with (
+                mock.patch.object(huggingface_hub, "snapshot_download") as snap_mock,
+                mock.patch.object(AutoTokenizer, "from_pretrained") as tok_mock,
+                mock.patch.object(GenerationConfig, "from_pretrained", return_value=fake_gen_cfg) as gen_mock,
+            ):
+                tok, gen_cfg = eng._load_tokenizer_and_generation_config()
+                self.assertIsNone(tok)
+                self.assertEqual(gen_cfg["eos_token_id"], 9)
+            snap_mock.assert_not_called()
+            tok_mock.assert_not_called()
+            gen_mock.assert_called_once_with(local_dir)
+
+            # With a tokenizer file present, both loaders receive the local path with no revision kwarg.
+            with open(os.path.join(local_dir, "tokenizer.json"), "w", encoding="utf-8") as f:
+                f.write("{}")
+            fake_tok = object()
+            with (
+                mock.patch.object(huggingface_hub, "snapshot_download") as snap_mock,
+                mock.patch.object(AutoTokenizer, "from_pretrained", return_value=fake_tok) as tok_mock,
+                mock.patch.object(GenerationConfig, "from_pretrained", return_value=fake_gen_cfg) as gen_mock,
+            ):
+                tok, gen_cfg = eng._load_tokenizer_and_generation_config()
+                self.assertIs(tok, fake_tok)
+                self.assertEqual(gen_cfg["eos_token_id"], 9)
+            snap_mock.assert_not_called()
+            tok_mock.assert_called_once_with(local_dir)
+            gen_mock.assert_called_once_with(local_dir)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -46,9 +46,16 @@ MAX_MESSAGE_BYTES = 128 * 1024 * 1024
 
 
 class ExecutorServicer(vxpu_pb2_grpc.ExecutorServicer):
-    def __init__(self, device="cpu", keep_alive_s=3600, work_dir="/tmp/vxpu"):
+    def __init__(
+        self,
+        device: str = "cpu",
+        keep_alive_s: int = 3600,
+        work_dir: str = "/tmp/vxpu",
+        modelstore_url: str = "",
+    ) -> None:
         self.device = device
         self.work_dir = work_dir
+        self.modelstore_url = modelstore_url.rstrip("/")
         self.engine = None
         self.digest = None
         self.plan_hash: str = ""
@@ -147,7 +154,8 @@ class ExecutorServicer(vxpu_pb2_grpc.ExecutorServicer):
                             plan_given=plan_given,
                             plan=plan_file,
                             progress_callback=on_progress,
-                            worker=self.worker)
+                            worker=self.worker,
+                            modelstore_url=self.modelstore_url)
             adopted = False
             with self.lock:
                 if self.loading == digest:
@@ -715,6 +723,11 @@ def main() -> None:
         default="",
         help="directory containing ca.crt, tls.crt, and tls.key for coordinator mTLS; empty serves plaintext",
     )
+    parser.add_argument(
+        "--modelstore",
+        default="",
+        help="base URL of modelstore for fetching tokenizer and generation config files",
+    )
     args = parser.parse_args()
     device = args.device if args.device is not None else default_device()
 
@@ -745,6 +758,7 @@ def main() -> None:
         device=device,
         keep_alive_s=args.keep_alive,
         work_dir=args.work_dir,
+        modelstore_url=args.modelstore,
     )
     vxpu_pb2_grpc.add_ExecutorServicer_to_server(servicer, server)
     worker_pb2_grpc.add_TensorWorkerServicer_to_server(servicer.worker, server)

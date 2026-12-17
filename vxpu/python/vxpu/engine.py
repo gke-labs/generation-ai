@@ -43,6 +43,7 @@ import json
 import os
 import re
 import statistics
+import tempfile
 import threading
 import time
 import weakref
@@ -241,6 +242,51 @@ def _has_tokenizer_files(repo):
     if not os.path.isdir(repo):
         return True
     return any(os.path.exists(os.path.join(repo, f)) for f in TOKENIZER_FILES)
+
+
+_METADATA_ALLOW_PATTERNS: tuple[str, ...] = (
+    "config.json",
+    "generation_config.json",
+    "*tokenizer*",
+    "*vocab*",
+    "merges.txt",
+    "special_tokens_map.json",
+    "added_tokens.json",
+    "chat_template*",
+    "*.model",
+    "*.tiktoken",
+    "processor_config.json",
+    "preprocessor_config.json",
+)
+
+
+def _source_revision(source: Mapping[str, Any]) -> str | None:
+    """Returns the Hub revision for a non-local manifest source, or None for a local directory."""
+    repo = str(source["repo"])
+    if os.path.isdir(repo):
+        return None
+    rev = source.get("commit_sha") or source.get("revision")
+    return str(rev) if rev else None
+
+
+def _is_modelstore_not_found(err: BaseException) -> bool:
+    """Reports whether err or its cause indicates a 404 repo or revision miss in modelstore."""
+    from huggingface_hub.errors import (
+        HfHubHTTPError,
+        RepositoryNotFoundError,
+        RevisionNotFoundError,
+    )
+
+    cur: BaseException | None = err
+    while cur is not None:
+        if isinstance(cur, (RepositoryNotFoundError, RevisionNotFoundError)):
+            return True
+        if isinstance(cur, HfHubHTTPError):
+            resp = cur.response
+            if resp is not None and resp.status_code == 404:
+                return True
+        cur = cur.__cause__
+    return False
 
 
 PREFETCH_MAX_ITEMS = 32
@@ -610,12 +656,13 @@ class Engine:
                  run_record_file=None, step_plan_file=None,
                  step_plan_out_file=None,
                  apply_process_knobs: bool = True,
-                 worker: worker_server.TensorWorkerServicer | None = None):
-        from transformers import AutoTokenizer
+                 worker: worker_server.TensorWorkerServicer | None = None,
+                 modelstore_url: str = ""):
         from transformers.models.auto.configuration_auto import (
             CONFIG_MAPPING)
 
         self.artifact_dir = artifact_dir
+        self.modelstore_url = modelstore_url.rstrip("/")
         self._is_xla = xla_runtime.is_xla_device_name(str(device))
         self._sharding: xla_runtime.SPMDSharding | None = xla_runtime.activate_spmd(
             plan, str(device)
@@ -716,14 +763,7 @@ class Engine:
         # without one; for a Hub repo a failed fetch fails the load, so
         # a transient Hub error is reported as one rather than as a
         # model with no tokenizer.
-        repo = self.manifest["source"]["repo"]
-        if _has_tokenizer_files(repo):
-            self.tokenizer = AutoTokenizer.from_pretrained(repo)
-        else:
-            print(f"[vxpu] {repo} has no tokenizer files; "
-                  "Chat is unavailable, Generate works", flush=True)
-            self.tokenizer = None
-        self.generation_config = self._generation_config()
+        self.tokenizer, self.generation_config = self._load_tokenizer_and_generation_config()
         self.eos_ids = self._eos_ids()
         self._vocab_cache = None
         if self.tokenizer is not None and getattr(self.tokenizer, "chat_template", None) is None:
@@ -1191,22 +1231,86 @@ class Engine:
         a caller invoking the programs directly (a per-layer probe) must."""
         return ops.bound(self.external)
 
-    def _generation_config(self):
-        """The model's generation_config.json as a dict (may be empty).
+    def _load_tokenizer_from(
+        self,
+        repo: str,
+        revision: str | None,
+        *,
+        check_local_files: bool = True,
+    ) -> Any:
+        """Loads a tokenizer from repo at revision, or returns None for a local checkpoint without tokenizer files."""
+        from transformers import AutoTokenizer
 
-        It carries the ids a chat model actually stops on (Gemma 4:
-        <end_of_turn>, <turn|>, and <|tool_response> after a tool call)
-        and the sampling defaults transformers' generate() would use.
-        Like the tokenizer, it is fetched from the source repo until it
-        is part of the manifest.
+        if check_local_files and not _has_tokenizer_files(repo):
+            print(f"[vxpu] {repo} has no tokenizer files; "
+                  "Chat is unavailable, Generate works", flush=True)
+            return None
+        if revision is not None:
+            return AutoTokenizer.from_pretrained(repo, revision=revision)
+        return AutoTokenizer.from_pretrained(repo)
+
+    def _load_generation_config_from(self, repo: str, revision: str | None) -> dict[str, Any]:
+        """Returns generation_config.json from repo as a dict, or an empty dict if unavailable.
+
+        It carries the token IDs that end a chat turn (for example, Gemma 4's
+        <end_of_turn>, <turn|>, and <|tool_response>) and the sampling defaults
+        that transformers' generate() uses. Like the tokenizer, Engine fetches
+        it from the source repo until it is part of the manifest.
         """
         from transformers import GenerationConfig
+
         try:
-            return GenerationConfig.from_pretrained(
-                self.manifest["source"]["repo"]).to_dict()
+            if revision is not None:
+                return GenerationConfig.from_pretrained(repo, revision=revision).to_dict()
+            return GenerationConfig.from_pretrained(repo).to_dict()
         except Exception as e:  # noqa: BLE001
             print(f"[vxpu] no generation_config: {e}", flush=True)
             return {}
+
+    def _load_tokenizer_and_generation_config(self) -> tuple[Any, dict[str, Any]]:
+        """Loads tokenizer and generation config from a local checkpoint, modelstore, or the default Hub."""
+        source = self.manifest["source"]
+        repo = str(source["repo"])
+        if os.path.isdir(repo):
+            return (
+                self._load_tokenizer_from(repo, None),
+                self._load_generation_config_from(repo, None),
+            )
+
+        revision = _source_revision(source)
+        if self.modelstore_url:
+            from huggingface_hub import snapshot_download
+
+            with tempfile.TemporaryDirectory(prefix="vxpu-modelstore-meta-") as tmp_dir:
+                local_dir = os.path.join(tmp_dir, "repo")
+                cache_dir = os.path.join(tmp_dir, "cache")
+                try:
+                    snapshot_download(
+                        repo,
+                        revision=revision,
+                        endpoint=self.modelstore_url,
+                        local_dir=local_dir,
+                        cache_dir=cache_dir,
+                        allow_patterns=list(_METADATA_ALLOW_PATTERNS),
+                    )
+                except Exception as e:  # noqa: BLE001
+                    if not _is_modelstore_not_found(e):
+                        raise
+                    print(
+                        f"[vxpu] {repo} not found in modelstore ({self.modelstore_url}); "
+                        "falling back to default Hub",
+                        flush=True,
+                    )
+                else:
+                    return (
+                        self._load_tokenizer_from(local_dir, None, check_local_files=False),
+                        self._load_generation_config_from(local_dir, None),
+                    )
+
+        return (
+            self._load_tokenizer_from(repo, revision),
+            self._load_generation_config_from(repo, revision),
+        )
 
     def _eos_ids(self):
         """Every id that ends a turn.
