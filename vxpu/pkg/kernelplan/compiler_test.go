@@ -19,7 +19,6 @@ import (
 	"errors"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -28,10 +27,10 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health"
 	"google.golang.org/grpc/health/grpc_health_v1"
 
+	"github.com/gke-labs/generation-ai/vxpu/internal/testenv"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/agent"
 	planpb "github.com/gke-labs/generation-ai/vxpu/pkg/api/plan/v1alpha1"
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
@@ -133,89 +132,12 @@ func (s *testStore) ListBodyCompileOutcomes(ctx context.Context, machineKind str
 	return out, nil
 }
 
-func findPythonBin(root string) string {
-	if py := os.Getenv("VXPU_PYTHON"); py != "" {
-		return py
-	}
-	if venv := os.Getenv("VIRTUAL_ENV"); venv != "" {
-		py := filepath.Join(venv, "bin/python")
-		if _, err := os.Stat(py); err == nil {
-			return py
-		}
-	}
-	if root != "" {
-		venvPy := filepath.Join(root, ".venv/bin/python")
-		if _, err := os.Stat(venvPy); err == nil {
-			return venvPy
-		}
-	}
-	if py, err := exec.LookPath("python3"); err == nil {
-		return py
-	}
-	return "python3"
-}
-
-func startRealAgentServer(t *testing.T, root, pyBin string, store *weightstore.Client, customProcs map[string]agent.ProcessConfig) (pb.AgentClient, *agent.Server, func()) {
-	t.Helper()
-	workDir := t.TempDir()
-	procs := customProcs
-	if procs == nil {
-		procs = agent.DefaultProcesses()
-		cfg := procs["compiler"]
-		cfg.Binary = pyBin
-		if root != "" {
-			cfg.Env = append(cfg.Env, "PYTHONPATH="+filepath.Join(root, "vxpu/python"))
-			venvBin := filepath.Join(root, ".venv/bin")
-			if _, err := os.Stat(venvBin); err == nil {
-				cfg.Env = append(cfg.Env, "PATH="+venvBin+":"+os.Getenv("PATH"))
-			}
-		}
-		procs["compiler"] = cfg
-	}
-
-	srv, err := agent.NewServer("", workDir, store)
-	if err != nil {
-		t.Fatalf("agent.NewServer: %v", err)
-	}
-	srv.Host = "127.0.0.1"
-	srv.Processes = procs
-
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen failed: %v", err)
-	}
-	grpcSrv := grpc.NewServer()
-	pb.RegisterAgentServer(grpcSrv, srv)
-	go func() {
-		_ = grpcSrv.Serve(lis)
-	}()
-
-	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
-		t.Fatalf("dial agent failed: %v", err)
-	}
-	client := pb.NewAgentClient(conn)
-
-	cleanup := func() {
-		_ = conn.Close()
-		srv.Stop()
-		grpcSrv.Stop()
-		_ = lis.Close()
-	}
-	return client, srv, cleanup
-}
-
-func isCUDASupported(pyBin string) bool {
-	cmd := exec.Command(pyBin, "-c", "import torch, sys; sys.exit(0 if torch.cuda.is_available() else 1)")
-	return cmd.Run() == nil
-}
-
 // TestCompilerClient_ThroughRealAgentAndService verifies the compiler client against
 // a real agent starting the real Python compiler service process on the tiny DeepSeek model.
 // Where a skip is a failure: when VXPU_REQUIRE_MODEL_SOURCE=1, any missing dependency fails.
 func TestCompilerClient_ThroughRealAgentAndService(t *testing.T) {
-	root := findGitRoot()
-	pyBin := findPythonBin(root)
+	root := testenv.FindGitRoot()
+	pyBin := testenv.FindPythonBin(root)
 
 	if root != "" {
 		submoduleCheck := filepath.Join(root, "vxpu/third_party/deepseek_v41/inference/model.py")
@@ -230,21 +152,19 @@ func TestCompilerClient_ThroughRealAgentAndService(t *testing.T) {
 	ts := weightstoretest.NewServer(t)
 
 	agentStore := weightstore.New(ts.URL)
-	artDir := getTinyDeepSeekArtifactDir(t)
+	artDir := testenv.TinyDeepSeekArtifactDir(t)
 	artRepo := weightstore.ArtifactRepository("test-model")
 	artTag := "v1"
 	artRef := ts.PutArtifact(t, artRepo, artTag, artDir)
 
-	agentClient, srv, cleanup := startRealAgentServer(t, root, pyBin, agentStore, nil)
-	defer cleanup()
-	srv.SoftwareVersion = "test-software-v1"
+	agentClient := testenv.StartRealAgentServer(t, root, pyBin, agentStore, nil, "test-software-v1").Client
 
 	store := newTestStore()
 	client := NewCompilerClient(agentClient, store)
 
 	device := "cpu"
 	machineKind := "cpu:test:avx512"
-	if isCUDASupported(pyBin) {
+	if testenv.IsCUDASupported(pyBin) {
 		device = "cuda"
 		machineKind = "gpu:nvidia l4"
 	}
@@ -388,15 +308,13 @@ func TestCompilerClient_ThroughRealAgentAndService(t *testing.T) {
 			t.Errorf("expected compiler process %s stopped after cancellation, got running", p.GetId())
 		}
 	}
-
-	_ = srv
 }
 
 // TestCompilerClient_ProcessExitsBeforeServing verifies that a process that terminates
 // before serving is reported immediately with the agent's exit status and output tail.
 func TestCompilerClient_ProcessExitsBeforeServing(t *testing.T) {
-	root := findGitRoot()
-	pyBin := findPythonBin(root)
+	root := testenv.FindGitRoot()
+	pyBin := testenv.FindPythonBin(root)
 
 	// Custom process config that exits immediately with code 42 and prints an error message.
 	badProcs := map[string]agent.ProcessConfig{
@@ -407,8 +325,7 @@ func TestCompilerClient_ProcessExitsBeforeServing(t *testing.T) {
 		},
 	}
 
-	agentClient, _, cleanup := startRealAgentServer(t, root, pyBin, nil, badProcs)
-	defer cleanup()
+	agentClient := testenv.StartRealAgentServer(t, root, pyBin, nil, badProcs, "").Client
 
 	store := newTestStore()
 	client := NewCompilerClient(agentClient, store)

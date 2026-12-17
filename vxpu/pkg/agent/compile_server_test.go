@@ -12,10 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package agent
+package agent_test
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -34,6 +33,8 @@ import (
 	"google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/status"
 
+	"github.com/gke-labs/generation-ai/vxpu/internal/testenv"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/agent"
 	planpb "github.com/gke-labs/generation-ai/vxpu/pkg/api/plan/v1alpha1"
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/mtls"
@@ -42,63 +43,9 @@ import (
 	"github.com/gke-labs/generation-ai/vxpu/pkg/weightstore/weightstoretest"
 )
 
-func findGitRoot() string {
-	dir, err := os.Getwd()
-	if err != nil {
-		return ""
-	}
-	for {
-		if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
-			return dir
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			return ""
-		}
-		dir = parent
-	}
-}
-
-func findPythonBin(root string) string {
-	if root != "" {
-		venvPy := filepath.Join(root, ".venv/bin/python")
-		if _, err := os.Stat(venvPy); err == nil {
-			return venvPy
-		}
-	}
-	if py, err := exec.LookPath("python3"); err == nil {
-		return py
-	}
-	return "python3"
-}
-
-func getTinyDeepSeekArtifactDir(t *testing.T, root, pyBin string) string {
-	t.Helper()
-
-	cmd := exec.Command(pyBin, "-c", "import sys; from vxpu.fixtures import tiny_deepseek_v41; sys.stdout.write(tiny_deepseek_v41.get_artifact_dir(max_cache_len=64))")
-	if root != "" {
-		cmd.Env = append(os.Environ(), "PYTHONPATH="+filepath.Join(root, "vxpu/python"))
-		venvBin := filepath.Join(root, ".venv/bin")
-		if _, err := os.Stat(venvBin); err == nil {
-			cmd.Env = append(cmd.Env, "PATH="+venvBin+":"+os.Getenv("PATH"))
-		}
-	}
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		t.Skipf("tiny DeepSeek artifact unavailable: %v (stderr: %s)", err, stderr.String())
-	}
-	dir := strings.TrimSpace(stdout.String())
-	if _, err := os.Stat(filepath.Join(dir, "decode.pt2")); err != nil {
-		t.Skipf("decode.pt2 not found in generated artifact dir %s: %v", dir, err)
-	}
-	return dir
-}
-
 func TestCompilerServingOverGRPC(t *testing.T) {
-	root := findGitRoot()
-	pyBin := findPythonBin(root)
+	root := testenv.FindGitRoot()
+	pyBin := testenv.FindPythonBin(root)
 
 	// Check if deepseek submodule and python modules are available.
 	if root != "" {
@@ -108,21 +55,15 @@ func TestCompilerServingOverGRPC(t *testing.T) {
 		}
 	}
 
-	artDir := getTinyDeepSeekArtifactDir(t, root, pyBin)
+	artDir := testenv.TinyDeepSeekArtifactDir(t)
 
 	// Configure agent server with compiler task.
 	workDir := t.TempDir()
 
-	procs := DefaultProcesses()
+	procs := agent.DefaultProcesses()
 	cfg := procs["compiler"]
 	cfg.Binary = pyBin
-	if root != "" {
-		cfg.Env = append(cfg.Env, "PYTHONPATH="+filepath.Join(root, "vxpu/python"))
-		venvBin := filepath.Join(root, ".venv/bin")
-		if _, err := os.Stat(venvBin); err == nil {
-			cfg.Env = append(cfg.Env, "PATH="+venvBin+":"+os.Getenv("PATH"))
-		}
-	}
+	cfg.Env = append(cfg.Env, testenv.PythonProcessEnv(root)...)
 	procs["compiler"] = cfg
 
 	ts := weightstoretest.NewServer(t)
@@ -133,7 +74,7 @@ func TestCompilerServingOverGRPC(t *testing.T) {
 
 	// Use 127.0.0.2 to verify that the agent passes its host through to the process
 	// and that the process binds to the assigned address, not a hardcoded default.
-	s, err := NewServer("", workDir, weightstore.New(ts.URL))
+	s, err := agent.NewServer("", workDir, weightstore.New(ts.URL))
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
@@ -338,8 +279,8 @@ func TestCompilerServingOverGRPC(t *testing.T) {
 }
 
 func TestCompilerServingOverGRPC_MTLS(t *testing.T) {
-	root := findGitRoot()
-	pyBin := findPythonBin(root)
+	root := testenv.FindGitRoot()
+	pyBin := testenv.FindPythonBin(root)
 
 	checkCmd := exec.Command(pyBin, "-c", "import vxpu.compile_server")
 	if root != "" {
@@ -364,19 +305,13 @@ func TestCompilerServingOverGRPC_MTLS(t *testing.T) {
 	artRepo := weightstore.ArtifactRepository("mtls-test-model")
 	ts.PutArtifact(t, artRepo, "v1", artDir)
 
-	procs := DefaultProcesses()
+	procs := agent.DefaultProcesses()
 	cfg := procs["compiler"]
 	cfg.Binary = pyBin
-	if root != "" {
-		cfg.Env = append(cfg.Env, "PYTHONPATH="+filepath.Join(root, "vxpu/python"))
-		venvBin := filepath.Join(root, ".venv/bin")
-		if _, err := os.Stat(venvBin); err == nil {
-			cfg.Env = append(cfg.Env, "PATH="+venvBin+":"+os.Getenv("PATH"))
-		}
-	}
+	cfg.Env = append(cfg.Env, testenv.PythonProcessEnv(root)...)
 	procs["compiler"] = cfg
 
-	s, err := NewServer("", t.TempDir(), weightstore.New(ts.URL))
+	s, err := agent.NewServer("", t.TempDir(), weightstore.New(ts.URL))
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}

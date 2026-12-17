@@ -21,15 +21,16 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"google.golang.org/protobuf/proto"
+
+	"github.com/gke-labs/generation-ai/vxpu/internal/testenv"
 	planpb "github.com/gke-labs/generation-ai/vxpu/pkg/api/plan/v1alpha1"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/machines"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/weightstore"
-	"google.golang.org/protobuf/proto"
 )
 
 func createTestArchive(t *testing.T, format, version string, major, minor int, nodesJSON string) string {
@@ -751,59 +752,8 @@ func assertSegmentReadsWritesInvariants(t *testing.T, segments []*planpb.Segment
 	}
 }
 
-func getTinyLlamaArtifactDir(t *testing.T) string {
-	t.Helper()
-	if dir := os.Getenv("TINY_LLAMA_ARTIFACT"); dir != "" {
-		if _, err := os.Stat(filepath.Join(dir, "decode.pt2")); err == nil {
-			return dir
-		}
-	}
-	if matches, err := filepath.Glob(filepath.Join(os.TempDir(), "tiny-llama-artifact-*", "decode.pt2")); err == nil && len(matches) > 0 {
-		return filepath.Dir(matches[len(matches)-1])
-	}
-	pyBin := "python3"
-	root := findGitRoot()
-	if root != "" {
-		venvPy := filepath.Join(root, ".venv/bin/python")
-		if _, err := os.Stat(venvPy); err == nil {
-			pyBin = venvPy
-		}
-	}
-	stagingDir, err := os.MkdirTemp(os.TempDir(), "staging-tiny-llama-*")
-	if err != nil {
-		t.Skipf("cannot create staging temp dir: %v", err)
-	}
-	defer func() {
-		_ = os.RemoveAll(stagingDir)
-	}()
-
-	cmd := exec.Command(pyBin, "-c", fmt.Sprintf("import sys; from vxpu.export import export_artifact; export_artifact('trl-internal-testing/tiny-random-LlamaForCausalLM', %q, max_cache_len=64)", stagingDir))
-	if root != "" {
-		cmd.Env = append(os.Environ(), "PYTHONPATH="+filepath.Join(root, "vxpu/python"))
-	}
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		t.Skipf("tiny Llama artifact unavailable: %v (stderr: %s)", err, stderr.String())
-	}
-	if _, err := os.Stat(filepath.Join(stagingDir, "decode.pt2")); err != nil {
-		t.Skipf("decode.pt2 not found in generated artifact dir %s: %v", stagingDir, err)
-	}
-
-	finalDir, err := os.MkdirTemp(os.TempDir(), "tiny-llama-artifact-*")
-	if err != nil {
-		return stagingDir
-	}
-	_ = os.Remove(finalDir)
-	if err := os.Rename(stagingDir, finalDir); err != nil {
-		return stagingDir
-	}
-	return finalDir
-}
-
 func TestReadSegments_ReadsWrites_TinyDeepSeek(t *testing.T) {
-	artDir := getTinyDeepSeekArtifactDir(t)
+	artDir := testenv.TinyDeepSeekArtifactDir(t)
 	segments, err := ReadSegments(artDir)
 	if err != nil {
 		t.Fatalf("ReadSegments failed: %v", err)
@@ -812,7 +762,7 @@ func TestReadSegments_ReadsWrites_TinyDeepSeek(t *testing.T) {
 }
 
 func TestReadSegments_ReadsWrites_TinyLlama(t *testing.T) {
-	artDir := getTinyLlamaArtifactDir(t)
+	artDir := testenv.TinyLlamaArtifactDir(t)
 	segments, err := ReadSegments(artDir)
 	if err != nil {
 		t.Fatalf("ReadSegments failed: %v", err)

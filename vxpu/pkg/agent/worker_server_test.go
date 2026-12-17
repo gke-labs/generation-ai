@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package agent
+package agent_test
 
 import (
 	"context"
@@ -35,6 +35,8 @@ import (
 	"google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/status"
 
+	"github.com/gke-labs/generation-ai/vxpu/internal/testenv"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/agent"
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/mtls"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/pki"
@@ -60,10 +62,10 @@ func decodeFloat32LE(t *testing.T, buf []byte) []float32 {
 	return out
 }
 
-func startAgentWorker(t *testing.T, tlsDir string) (*Server, string) {
+func startAgentWorker(t *testing.T, tlsDir string) (*agent.Server, string) {
 	t.Helper()
-	root := findGitRoot()
-	pyBin := findPythonBin(root)
+	root := testenv.FindGitRoot()
+	pyBin := testenv.FindPythonBin(root)
 
 	checkCmd := exec.Command(pyBin, "-c", "import vxpu.worker_server")
 	if root != "" {
@@ -73,19 +75,13 @@ func startAgentWorker(t *testing.T, tlsDir string) (*Server, string) {
 		t.Skipf("python vxpu.worker_server unavailable: %v (%s)", err, strings.TrimSpace(string(out)))
 	}
 
-	procs := DefaultProcesses()
+	procs := agent.DefaultProcesses()
 	cfg := procs["worker"]
 	cfg.Binary = pyBin
-	if root != "" {
-		cfg.Env = append(cfg.Env, "PYTHONPATH="+filepath.Join(root, "vxpu/python"))
-		venvBin := filepath.Join(root, ".venv/bin")
-		if _, err := os.Stat(venvBin); err == nil {
-			cfg.Env = append(cfg.Env, "PATH="+venvBin+":"+os.Getenv("PATH"))
-		}
-	}
+	cfg.Env = append(cfg.Env, testenv.PythonProcessEnv(root)...)
 	procs["worker"] = cfg
 
-	s, err := NewServer("", t.TempDir(), nil)
+	s, err := agent.NewServer("", t.TempDir(), nil)
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
@@ -117,7 +113,7 @@ func startAgentWorker(t *testing.T, tlsDir string) (*Server, string) {
 	return s, endpoint
 }
 
-func waitWorkerHealthy(t *testing.T, s *Server, conn *grpc.ClientConn) {
+func waitWorkerHealthy(t *testing.T, s *agent.Server, conn *grpc.ClientConn) {
 	t.Helper()
 	ctx := t.Context()
 	healthClient := grpc_health_v1.NewHealthClient(conn)

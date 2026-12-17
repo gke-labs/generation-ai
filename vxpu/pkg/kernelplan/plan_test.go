@@ -19,7 +19,6 @@ import (
 	"bytes"
 	"context"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -28,6 +27,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 
+	"github.com/gke-labs/generation-ai/vxpu/internal/testenv"
 	planpb "github.com/gke-labs/generation-ai/vxpu/pkg/api/plan/v1alpha1"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/machines"
 )
@@ -847,54 +847,9 @@ func TestKernelBodySelectionRefusals(t *testing.T) {
 	})
 }
 
-func findGitRoot() string {
-	dir, err := os.Getwd()
-	if err != nil {
-		return ""
-	}
-	for {
-		if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
-			return dir
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			break
-		}
-		dir = parent
-	}
-	return ""
-}
-
-func getTinyDeepSeekArtifactDir(t *testing.T) string {
-	t.Helper()
-	pyBin := "python3"
-	root := findGitRoot()
-	if root != "" {
-		venvPy := filepath.Join(root, ".venv/bin/python")
-		if _, err := os.Stat(venvPy); err == nil {
-			pyBin = venvPy
-		}
-	}
-	cmd := exec.Command(pyBin, "-c", "import sys; from vxpu.fixtures import tiny_deepseek_v41; sys.stdout.write(tiny_deepseek_v41.get_artifact_dir(max_cache_len=64))")
-	if root != "" {
-		cmd.Env = append(os.Environ(), "PYTHONPATH="+filepath.Join(root, "vxpu/python"))
-	}
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		t.Skipf("tiny DeepSeek artifact unavailable: %v (stderr: %s)", err, stderr.String())
-	}
-	dir := strings.TrimSpace(stdout.String())
-	if _, err := os.Stat(filepath.Join(dir, "decode.pt2")); err != nil {
-		t.Skipf("decode.pt2 not found in generated artifact dir %s: %v", dir, err)
-	}
-	return dir
-}
-
 func loadTinyDeepSeekCallSites(t *testing.T) []*planpb.CallSite {
 	t.Helper()
-	artDir := getTinyDeepSeekArtifactDir(t)
+	artDir := testenv.TinyDeepSeekArtifactDir(t)
 	sites, err := ReadCallSites(artDir)
 	if err != nil {
 		t.Fatalf("ReadCallSites failed: %v", err)
