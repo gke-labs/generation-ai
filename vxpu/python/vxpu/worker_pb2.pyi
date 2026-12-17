@@ -36,6 +36,14 @@ MEMORY_TIER_DISK: MemoryTier
 MEMORY_TIER_BLOB: MemoryTier
 MEMORY_TIER_DROPPED: MemoryTier
 
+class MeshSpec(_message.Message):
+    __slots__ = ("shape", "axes")
+    SHAPE_FIELD_NUMBER: _ClassVar[int]
+    AXES_FIELD_NUMBER: _ClassVar[int]
+    shape: _containers.RepeatedScalarFieldContainer[int]
+    axes: _containers.RepeatedScalarFieldContainer[str]
+    def __init__(self, shape: _Optional[_Iterable[int]] = ..., axes: _Optional[_Iterable[str]] = ...) -> None: ...
+
 class TensorMeta(_message.Message):
     __slots__ = ("handle", "shape", "dtype", "stride", "read_only")
     HANDLE_FIELD_NUMBER: _ClassVar[int]
@@ -51,20 +59,24 @@ class TensorMeta(_message.Message):
     def __init__(self, handle: _Optional[int] = ..., shape: _Optional[_Iterable[int]] = ..., dtype: _Optional[str] = ..., stride: _Optional[_Iterable[int]] = ..., read_only: _Optional[bool] = ...) -> None: ...
 
 class CreateSessionRequest(_message.Message):
-    __slots__ = ("device", "model")
+    __slots__ = ("device", "model", "mesh")
     DEVICE_FIELD_NUMBER: _ClassVar[int]
     MODEL_FIELD_NUMBER: _ClassVar[int]
+    MESH_FIELD_NUMBER: _ClassVar[int]
     device: str
     model: str
-    def __init__(self, device: _Optional[str] = ..., model: _Optional[str] = ...) -> None: ...
+    mesh: MeshSpec
+    def __init__(self, device: _Optional[str] = ..., model: _Optional[str] = ..., mesh: _Optional[_Union[MeshSpec, _Mapping]] = ...) -> None: ...
 
 class CreateSessionResponse(_message.Message):
-    __slots__ = ("session_id", "device")
+    __slots__ = ("session_id", "device", "mesh")
     SESSION_ID_FIELD_NUMBER: _ClassVar[int]
     DEVICE_FIELD_NUMBER: _ClassVar[int]
+    MESH_FIELD_NUMBER: _ClassVar[int]
     session_id: str
     device: str
-    def __init__(self, session_id: _Optional[str] = ..., device: _Optional[str] = ...) -> None: ...
+    mesh: MeshSpec
+    def __init__(self, session_id: _Optional[str] = ..., device: _Optional[str] = ..., mesh: _Optional[_Union[MeshSpec, _Mapping]] = ...) -> None: ...
 
 class CloseSessionRequest(_message.Message):
     __slots__ = ("session_id",)
@@ -81,16 +93,18 @@ class CloseSessionResponse(_message.Message):
     def __init__(self, freed_tensors: _Optional[int] = ..., freed_functions: _Optional[int] = ...) -> None: ...
 
 class PutTensorRequest(_message.Message):
-    __slots__ = ("session_id", "shape", "dtype", "data")
+    __slots__ = ("session_id", "shape", "dtype", "data", "partition_spec")
     SESSION_ID_FIELD_NUMBER: _ClassVar[int]
     SHAPE_FIELD_NUMBER: _ClassVar[int]
     DTYPE_FIELD_NUMBER: _ClassVar[int]
     DATA_FIELD_NUMBER: _ClassVar[int]
+    PARTITION_SPEC_FIELD_NUMBER: _ClassVar[int]
     session_id: str
     shape: _containers.RepeatedScalarFieldContainer[int]
     dtype: str
     data: bytes
-    def __init__(self, session_id: _Optional[str] = ..., shape: _Optional[_Iterable[int]] = ..., dtype: _Optional[str] = ..., data: _Optional[bytes] = ...) -> None: ...
+    partition_spec: _containers.RepeatedScalarFieldContainer[str]
+    def __init__(self, session_id: _Optional[str] = ..., shape: _Optional[_Iterable[int]] = ..., dtype: _Optional[str] = ..., data: _Optional[bytes] = ..., partition_spec: _Optional[_Iterable[str]] = ...) -> None: ...
 
 class PutTensorResponse(_message.Message):
     __slots__ = ("tensor",)
@@ -513,3 +527,19 @@ class SaveModelWeightsResponse(_message.Message):
     weights_digest: str
     weights_bytes: int
     def __init__(self, artifact: _Optional[str] = ..., digest: _Optional[str] = ..., commit: _Optional[str] = ..., tensor_count: _Optional[int] = ..., total_bytes: _Optional[int] = ..., weights_digest: _Optional[str] = ..., weights_bytes: _Optional[int] = ...) -> None: ...
+
+class ShardTensorRequest(_message.Message):
+    __slots__ = ("session_id", "handle", "partition_spec")
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    HANDLE_FIELD_NUMBER: _ClassVar[int]
+    PARTITION_SPEC_FIELD_NUMBER: _ClassVar[int]
+    session_id: str
+    handle: int
+    partition_spec: _containers.RepeatedScalarFieldContainer[str]
+    def __init__(self, session_id: _Optional[str] = ..., handle: _Optional[int] = ..., partition_spec: _Optional[_Iterable[str]] = ...) -> None: ...
+
+class ShardTensorResponse(_message.Message):
+    __slots__ = ("tensor",)
+    TENSOR_FIELD_NUMBER: _ClassVar[int]
+    tensor: TensorMeta
+    def __init__(self, tensor: _Optional[_Union[TensorMeta, _Mapping]] = ...) -> None: ...

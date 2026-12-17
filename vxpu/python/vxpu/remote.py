@@ -35,7 +35,7 @@ from torch.overrides import TorchFunctionMode
 from torch.utils import _pytree as pytree
 from torch.utils._python_dispatch import TorchDispatchMode
 
-from . import client, plan, server_target, worker_pb2, worker_pb2_grpc, worker_server
+from . import client, plan, server_target, worker_pb2, worker_pb2_grpc, worker_server, xla_runtime
 
 _REMOTE_CUDA_DEVICE = torch.device("cuda", 0)
 _REMOTE_XLA_DEVICE = torch.device("xla", 0)
@@ -690,7 +690,20 @@ def _cuda_shim(session: RemoteSession) -> Generator[None, None, None]:
 class RemoteSession:
     """Manages a TensorWorker gRPC session and active PyTorch dispatch modes."""
 
-    def __init__(self, router: str, device: str, target: str, namespace: str, timeout: float) -> None:
+    def __init__(
+        self,
+        router: str,
+        device: str,
+        target: str,
+        namespace: str,
+        timeout: float,
+        mesh_shape: Sequence[int] = (),
+        mesh_axes: Sequence[str] = (),
+    ) -> None:
+        mesh_proto: worker_pb2.MeshSpec | None = None
+        if mesh_shape or mesh_axes:
+            shape, axes, _ = xla_runtime.validate_mesh_spec(mesh_shape, mesh_axes)
+            mesh_proto = worker_pb2.MeshSpec(shape=list(shape), axes=list(axes))
         self._timeout = timeout
         self._forward: client.PortForward | None = None
         spec = server_target.resolve_server_spec(router)
@@ -728,8 +741,15 @@ class RemoteSession:
                     forward.stop()
             raise
         try:
-            resp = self._stub.CreateSession(worker_pb2.CreateSessionRequest(device=device), timeout=timeout)
+            req = worker_pb2.CreateSessionRequest(device=device, mesh=mesh_proto)
+            resp = self._stub.CreateSession(req, timeout=timeout)
             self.session_id, self.remote_device = resp.session_id, resp.device
+            self.mesh_shape: tuple[int, ...] = (
+                tuple(int(d) for d in resp.mesh.shape) if resp.HasField("mesh") else ()
+            )
+            self.mesh_axes: tuple[str, ...] = (
+                tuple(resp.mesh.axes) if resp.HasField("mesh") else ()
+            )
             self.device: torch.device = (
                 _REMOTE_XLA_DEVICE if self.remote_device.startswith("xla") else _REMOTE_CUDA_DEVICE
             )
@@ -864,14 +884,39 @@ class RemoteSession:
                 self._pending_frees.extend(handles)
             raise
 
-    def put_tensor(self, tensor: torch.Tensor) -> RemoteTensor:
+    def put_tensor(
+        self,
+        tensor: torch.Tensor,
+        partition_spec: Sequence[str | None] = (),
+    ) -> RemoteTensor:
         self._require_open()
         self.abort_capture("host tensor upload via PutTensor")
         req = worker_pb2.PutTensorRequest(
-            session_id=self.session_id, shape=list(tensor.shape),
-            dtype=worker_server.dtype_to_name(tensor.dtype), data=worker_server.tensor_to_bytes(tensor),
+            session_id=self.session_id,
+            shape=list(tensor.shape),
+            dtype=worker_server.dtype_to_name(tensor.dtype),
+            data=worker_server.tensor_to_bytes(tensor),
+            partition_spec=[axis or "" for axis in partition_spec],
         )
         return RemoteTensor.from_meta(self, self._stub.PutTensor(req, timeout=self._timeout).tensor)
+
+    def shard(
+        self,
+        tensor: RemoteTensor,
+        partition_spec: Sequence[str | None],
+    ) -> RemoteTensor:
+        """Applies an XLA SPMD partition specification to a remote tensor handle."""
+        self._require_open()
+        if tensor.session is not self:
+            raise ValueError("cannot shard tensor belonging to a different remote session")
+        self.abort_capture("tensor sharding via ShardTensor")
+        req = worker_pb2.ShardTensorRequest(
+            session_id=self.session_id,
+            handle=tensor.handle,
+            partition_spec=[axis or "" for axis in partition_spec],
+        )
+        self._stub.ShardTensor(req, timeout=self._timeout)
+        return tensor
 
     def get_tensor(self, tensor: RemoteTensor) -> torch.Tensor:
         self._require_open()
@@ -1425,12 +1470,26 @@ def capture(
 
 
 def enable(
-    router: str = "", device: str = "", target: str = "pod/vxpu-router", namespace: str = "", timeout: float = 300.0
+    router: str = "",
+    device: str = "",
+    target: str = "pod/vxpu-router",
+    namespace: str = "",
+    timeout: float = 300.0,
+    mesh_shape: Sequence[int] = (),
+    mesh_axes: Sequence[str] = (),
 ) -> RemoteSession:
     """Opens a remote TensorWorker session and activates PyTorch dispatch."""
     global _active_session
     disable()
-    session = RemoteSession(router=router, device=device, target=target, namespace=namespace, timeout=timeout)
+    session = RemoteSession(
+        router=router,
+        device=device,
+        target=target,
+        namespace=namespace,
+        timeout=timeout,
+        mesh_shape=mesh_shape,
+        mesh_axes=mesh_axes,
+    )
     with _active_lock:
         _active_session = session
     return session
@@ -1465,6 +1524,13 @@ def sync(wait: bool = True) -> None:
 def mark_step() -> None:
     """Triggers a non-blocking step barrier on the active remote session."""
     sync(wait=False)
+
+
+def shard(tensor: torch.Tensor, partition_spec: Sequence[str | None]) -> RemoteTensor:
+    """Applies an XLA SPMD partition specification to a RemoteTensor."""
+    if not isinstance(tensor, RemoteTensor):
+        raise TypeError(f"shard requires a RemoteTensor, got {type(tensor).__name__}")
+    return tensor.session.shard(tensor, partition_spec)
 
 
 @dataclass(frozen=True)

@@ -815,7 +815,10 @@ func (s *Server) CreateSession(ctx context.Context, req *pb.CreateSessionRequest
 	if !colocated {
 		callOpts = append(callOpts, grpc.WaitForReady(true))
 	}
-	resp, err := workerClient.CreateSession(callCtx, &pb.CreateSessionRequest{Device: req.GetDevice()}, callOpts...)
+	resp, err := workerClient.CreateSession(callCtx, &pb.CreateSessionRequest{
+		Device: req.GetDevice(),
+		Mesh:   req.GetMesh(),
+	}, callOpts...)
 	if err != nil {
 		if colocated {
 			return nil, err
@@ -1063,6 +1066,14 @@ func (s *Server) GetSessionStats(ctx context.Context, req *pb.GetSessionStatsReq
 		resp.SessionId = sessionID
 	}
 	return resp, nil
+}
+
+// ShardTensor forwards an XLA SPMD tensor sharding request directly to the
+// session's backend worker.
+func (s *Server) ShardTensor(ctx context.Context, req *pb.ShardTensorRequest) (*pb.ShardTensorResponse, error) {
+	return forwardSessionRPC(ctx, s, req.GetSessionId(), req, func(r *pb.ShardTensorRequest, sid string) { r.SessionId = sid }, false, func(c pb.TensorWorkerClient, r *pb.ShardTensorRequest) (*pb.ShardTensorResponse, error) {
+		return c.ShardTensor(ctx, r)
+	})
 }
 
 // LoadModelWeights resolves a modelstore artifact's safetensors weight blobs,

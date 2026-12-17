@@ -588,6 +588,45 @@ def _value_aliases_read_only(
     return False
 
 
+_SharedSource = tuple[torch.Tensor, tuple[int, ...]]
+
+
+def _aliased_shared_ids(
+    tensor: torch.Tensor,
+    sources: Sequence[_SharedSource],
+    op_may_alias: bool,
+) -> tuple[int, ...]:
+    """Returns shared-weight provenance IDs for any shared source tensor aliased by tensor."""
+    if not sources:
+        return ()
+    found: list[int] = []
+    for src, sids in sources:
+        if _aliases_read_only(tensor, (src,), op_may_alias):
+            for sid in sids:
+                if sid not in found:
+                    found.append(sid)
+    return tuple(found)
+
+
+def _value_aliased_shared_ids(
+    value: object,
+    sources: Sequence[_SharedSource],
+    op_may_alias: bool,
+) -> tuple[int, ...]:
+    if not sources:
+        return ()
+    if isinstance(value, torch.Tensor):
+        return _aliased_shared_ids(value, sources, op_may_alias)
+    if _is_object_tuple(value) or _is_object_list(value):
+        found: list[int] = []
+        for item in value:
+            for sid in _value_aliased_shared_ids(item, sources, op_may_alias):
+                if sid not in found:
+                    found.append(sid)
+        return tuple(found)
+    return ()
+
+
 def _parse_nonneg_ints(value: object, err_msg: str) -> tuple[int, ...]:
     if not _is_object_list(value):
         raise ValueError(err_msg)
@@ -727,10 +766,11 @@ def inspect_safetensors_blobs(
 
 @dataclass(frozen=True)
 class _SlotValue:
-    """An op-graph slot value paired with its read-only flag."""
+    """An op-graph slot value paired with its read-only flag and shared-weight provenance."""
 
     value: object = None
     read_only: bool = False
+    shared_keys: tuple[int, ...] = ()
 
 
 _EMPTY_SLOT = _SlotValue()
@@ -747,14 +787,20 @@ class _CompiledArg:
         self,
         slots: Sequence[_SlotValue],
         ro_out: list[torch.Tensor],
+        shared_out: list[_SharedSource] | None = None,
     ) -> object:
         if self.slot is not None:
             entry = slots[self.slot]
             if entry.read_only:
                 _collect_tensors(entry.value, ro_out)
+            if shared_out is not None and entry.shared_keys:
+                shared_tensors: list[torch.Tensor] = []
+                _collect_tensors(entry.value, shared_tensors)
+                for t in shared_tensors:
+                    shared_out.append((t, entry.shared_keys))
             return entry.value
         if self.items is not None:
-            vals = [item.eval_with_ro(slots, ro_out) for item in self.items]
+            vals = [item.eval_with_ro(slots, ro_out, shared_out) for item in self.items]
             return tuple(vals) if self.is_tuple else vals
         return self.literal
 
@@ -901,7 +947,11 @@ class _CompiledFunction:
             for slot in slot_indices:
                 if slot not in loaded_inputs:
                     entry = prefetcher.await_handle(input_handles[slot])
-                    slots[slot] = _SlotValue(value=entry.tensor, read_only=entry.read_only)
+                    slots[slot] = _SlotValue(
+                        value=entry.tensor,
+                        read_only=entry.read_only,
+                        shared_keys=entry.shared_weight_ids,
+                    )
                     loaded_inputs.add(slot)
                     if (
                         input_skeys is not None
@@ -937,12 +987,13 @@ def _abort_if_protected(
     protected: set[int],
     kind: str,
     context: grpc.ServicerContext,
+    action: str = "free",
 ) -> None:
     blocked = [int(h) for h in handles if int(h) in protected]
     if blocked:
         context.abort(
             grpc.StatusCode.FAILED_PRECONDITION,
-            f"cannot free engine-managed {kind} handles {blocked}",
+            f"cannot {action} engine-managed {kind} handles {blocked}",
         )
 
 
@@ -1024,17 +1075,30 @@ def _wrap_package_outputs(
             f"compiled function {name!r} returned {len(raw_outputs)} outputs, expected {num_outputs}"
         )
     ro_tensors = [entry.tensor for entry in inputs if entry.read_only]
+    shared_sources: list[_SharedSource] = [
+        (entry.tensor, entry.shared_weight_ids) for entry in inputs if entry.shared_weight_ids
+    ]
     outputs: list[worker_memory.ResidentTensor] = []
     for out_idx, value in enumerate(raw_outputs):
         if not isinstance(value, torch.Tensor):
             raise TypeError(f"output[{out_idx}] produced {type(value).__name__}, expected torch.Tensor")
-        may_alias_ro = out_idx < len(output_input_aliases) and any(
-            inputs[in_idx].read_only for in_idx in output_input_aliases[out_idx]
+        alias_indices: frozenset[int] = (
+            output_input_aliases[out_idx] if out_idx < len(output_input_aliases) else frozenset()
         )
+        may_alias_ro = any(inputs[in_idx].read_only for in_idx in alias_indices)
+        shared_ids: list[int] = []
+        for in_idx in sorted(alias_indices):
+            for sid in inputs[in_idx].shared_weight_ids:
+                if sid not in shared_ids:
+                    shared_ids.append(sid)
+        for sid in _aliased_shared_ids(value, shared_sources, op_may_alias=False):
+            if sid not in shared_ids:
+                shared_ids.append(sid)
         outputs.append(
             worker_memory.ResidentTensor(
                 tensor=value,
                 read_only=may_alias_ro or _aliases_read_only(value, ro_tensors, op_may_alias=False),
+                shared_weight_ids=tuple(shared_ids),
             )
         )
     return outputs
@@ -1236,6 +1300,7 @@ class _Session:
     memory: worker_memory.TensorMemoryManager = field(
         default_factory=worker_memory.TensorMemoryManager
     )
+    spmd: xla_runtime.SPMDMesh | None = None
     next_handle: int = 1
     functions: dict[int, _SessionFunction] = field(default_factory=_new_function_table)
     next_function_handle: int = 1
@@ -1319,6 +1384,7 @@ class _Session:
         read_only: bool = False,
         lineage: worker_memory.Lineage | None = None,
         pin: bool = False,
+        shared_aliases: Sequence[int] = (),
     ) -> worker_pb2.TensorMeta:
         handle = self.next_handle
         self.next_handle += 1
@@ -1337,6 +1403,7 @@ class _Session:
             read_only=read_only,
             lineage=lineage,
             pin=pin,
+            shared_aliases=shared_aliases,
         )
         return meta
 
@@ -1716,12 +1783,17 @@ def _execute_run_op(
     args: list[object] = []
     kwargs: dict[str, object] = {}
     ro_tensors: list[torch.Tensor] = []
+    shared_sources: list[_SharedSource] = []
     raw_out: object = None
     try:
         input_entries = [session.get_tensor_entry(h) for h in ordered_inputs]
-        slots = [_SlotValue(e.tensor, e.read_only) for e in input_entries]
-        args = [a.eval_with_ro(slots, ro_tensors) for a in compiled_args]
-        kwargs = {k: v.eval_with_ro(slots, ro_tensors) for k, v in compiled_kwargs}
+        slots = [
+            _SlotValue(e.tensor, e.read_only, e.shared_weight_ids) for e in input_entries
+        ]
+        args = [a.eval_with_ro(slots, ro_tensors, shared_sources) for a in compiled_args]
+        kwargs = {
+            k: v.eval_with_ro(slots, ro_tensors, shared_sources) for k, v in compiled_kwargs
+        }
         return_aliasing = _reject_read_only_mutation(op_name, op_fn, args, kwargs, ro_tensors)
         if mutated_handles:
             session.prepare_mutation(mutated_handles)
@@ -1745,7 +1817,8 @@ def _execute_run_op(
         )
         encoded = encode_result(
             raw_out, session, enforce_budget=False, created_handles=created,
-            ro_sources=ro_tensors, return_aliasing=return_aliasing, lineage_factory=lineage_factory,
+            ro_sources=ro_tensors, shared_sources=shared_sources,
+            return_aliasing=return_aliasing, lineage_factory=lineage_factory,
         )
         if traits.may_alias and not worker_memory.supports_storage_key(session.device):
             _link_op_aliases(
@@ -1759,6 +1832,7 @@ def _execute_run_op(
         args.clear()
         kwargs.clear()
         ro_tensors.clear()
+        shared_sources.clear()
 
 
 def _execute_call_function(
@@ -1814,6 +1888,7 @@ def _execute_call_function(
             session.store_tensor(
                 entry.tensor, enforce_budget=False, read_only=entry.read_only,
                 lineage=None if entry.read_only else (build_lineage(entry.tensor, (idx,)) if build_lineage else None),
+                shared_aliases=entry.shared_weight_ids,
             )
             for idx, entry in enumerate(out_entries)
         ]
@@ -2110,8 +2185,11 @@ def _run_function_ops(
             if before_op is not None:
                 before_op(op_idx)
             ro_tensors: list[torch.Tensor] = []
-            args = [a.eval_with_ro(slots, ro_tensors) for a in op.args]
-            kwargs = {k: v.eval_with_ro(slots, ro_tensors) for k, v in op.kwargs}
+            shared_sources: list[_SharedSource] = []
+            args = [a.eval_with_ro(slots, ro_tensors, shared_sources) for a in op.args]
+            kwargs = {
+                k: v.eval_with_ro(slots, ro_tensors, shared_sources) for k, v in op.kwargs
+            }
             try:
                 return_aliasing = _reject_read_only_mutation(
                     op.op_name, op.fn, args, kwargs, ro_tensors
@@ -2137,22 +2215,23 @@ def _run_function_ops(
                         f"got {len(raw_out)}"
                     )
                 for offset, item in enumerate(raw_out):
+                    item_may_alias = return_aliasing.for_item(offset)
                     slots[op.output_start + offset] = _SlotValue(
                         value=item,
-                        read_only=_value_aliases_read_only(
-                            item, ro_tensors, return_aliasing.for_item(offset)
-                        ),
+                        read_only=_value_aliases_read_only(item, ro_tensors, item_may_alias),
+                        shared_keys=_value_aliased_shared_ids(item, shared_sources, item_may_alias),
                     )
                 item = None
             else:
+                any_may_alias = return_aliasing.any_may_alias()
                 slots[op.output_start] = _SlotValue(
                     value=raw_out,
-                    read_only=_value_aliases_read_only(
-                        raw_out, ro_tensors, return_aliasing.any_may_alias()
-                    ),
+                    read_only=_value_aliases_read_only(raw_out, ro_tensors, any_may_alias),
+                    shared_keys=_value_aliased_shared_ids(raw_out, shared_sources, any_may_alias),
                 )
             raw_out = None
             ro_tensors.clear()
+            shared_sources.clear()
 
             for dead_slot in op.release_slots:
                 slots[dead_slot] = _EMPTY_SLOT
@@ -2167,7 +2246,11 @@ def _run_function_ops(
                 f"output[{out_idx}] (slot {out_slot}) produced {type(entry.value).__name__}, expected torch.Tensor"
             )
         outputs.append(
-            worker_memory.ResidentTensor(tensor=entry.value, read_only=entry.read_only)
+            worker_memory.ResidentTensor(
+                tensor=entry.value,
+                read_only=entry.read_only,
+                shared_weight_ids=entry.shared_keys,
+            )
         )
     return outputs
 
@@ -2183,7 +2266,11 @@ def execute_function(
         )
     slots: list[_SlotValue] = [_EMPTY_SLOT] * fn.num_slots
     for idx, entry in enumerate(inputs):
-        slots[idx] = _SlotValue(value=entry.tensor, read_only=entry.read_only)
+        slots[idx] = _SlotValue(
+            value=entry.tensor,
+            read_only=entry.read_only,
+            shared_keys=entry.shared_weight_ids,
+        )
     return _run_function_ops(fn, slots)
 
 
@@ -2457,6 +2544,7 @@ def encode_result(
     enforce_budget: bool = True,
     created_handles: list[int] | None = None,
     ro_sources: Sequence[torch.Tensor] = (),
+    shared_sources: Sequence[_SharedSource] = (),
     return_aliasing: _ReturnAliasing = _NO_RETURN_ALIASING,
     lineage_factory: Callable[[torch.Tensor, tuple[int, ...]], worker_memory.Lineage | None]
     | None = None,
@@ -2466,10 +2554,16 @@ def encode_result(
     if value is None:
         return worker_pb2.OpResult(none_val=True)
     if isinstance(value, torch.Tensor):
-        is_ro = _aliases_read_only(value, ro_sources, return_aliasing.for_item(0))
+        may_alias = return_aliasing.for_item(0)
+        is_ro = _aliases_read_only(value, ro_sources, may_alias)
+        shared_ids = _aliased_shared_ids(value, shared_sources, may_alias)
         lineage = None if is_ro else (lineage_factory(value, _path) if lineage_factory is not None else None)
         meta = session.store_tensor(
-            value, enforce_budget=enforce_budget, read_only=is_ro, lineage=lineage
+            value,
+            enforce_budget=enforce_budget,
+            read_only=is_ro,
+            lineage=lineage,
+            shared_aliases=shared_ids,
         )
         if created_handles is not None:
             created_handles.append(int(meta.handle))
@@ -2490,6 +2584,7 @@ def encode_result(
                 enforce_budget=enforce_budget,
                 created_handles=created_handles,
                 ro_sources=ro_sources,
+                shared_sources=shared_sources,
                 return_aliasing=_ReturnAliasing(single=return_aliasing.for_item(idx)),
                 lineage_factory=lineage_factory,
                 _path=(*_path, idx),
@@ -2507,6 +2602,7 @@ def encode_result(
                 enforce_budget=enforce_budget,
                 created_handles=created_handles,
                 ro_sources=ro_sources,
+                shared_sources=shared_sources,
                 return_aliasing=_ReturnAliasing(single=return_aliasing.for_item(idx)),
                 lineage_factory=lineage_factory,
                 _path=(*_path, idx),
@@ -2526,6 +2622,20 @@ def _release_device_memory(device: torch.device) -> None:
         torch.cuda.empty_cache()
     elif device.type == "xla":
         xla_step_barrier(wait=False)
+
+
+def _normalize_device_label(spec: str) -> str:
+    """Normalizes a device specifier to canonical torch.device form without initializing PJRT."""
+    trimmed = spec.strip().lower()
+    if xla_runtime.is_xla_device_name(trimmed):
+        try:
+            idx = xla_runtime.parse_xla_device_index(trimmed)
+        except ValueError:
+            return trimmed
+        return f"xla:{0 if idx is None else idx}"
+    if trimmed == "cuda":
+        return "cuda:0"
+    return trimmed
 
 
 class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
@@ -2551,9 +2661,38 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         self._lock = threading.Lock()
         self._sessions: dict[str, _Session] = {}
         self._last_rpc_activity: float = 0.0
+        self._active_spmd: xla_runtime.SPMDMesh | None = None
+        self._xla_mode: Literal["spmd", "non_spmd"] | None = None
         self._stop_event = threading.Event()
         if keep_alive_s > 0 or self._idle_spill_s > 0.0:
             threading.Thread(target=self._reap_idle, daemon=True).start()
+
+    def _default_device_spec_locked(self) -> str:
+        if self._default_device_resolved is not None:
+            return str(self._default_device_resolved)
+        if spec := self._default_device_spec.strip():
+            return spec
+        if torch.cuda.is_available():
+            return "cuda"
+        if xla_runtime.is_torch_xla_available():
+            return "tpu"
+        return "cpu"
+
+    def _resolve_default_device_locked(self) -> torch.device:
+        if self._default_device_resolved is not None:
+            return self._default_device_resolved
+        if spec := self._default_device_spec.strip():
+            dev = resolve_device(spec)
+        elif torch.cuda.is_available():
+            dev = resolve_device("cuda")
+        elif (xla_dev := xla_runtime.try_default_xla_device()) is not None:
+            dev = xla_dev
+        else:
+            dev = torch.device("cpu")
+        self._default_device_resolved = dev
+        if dev.type == "xla" and self._xla_mode is None:
+            self._xla_mode = "non_spmd"
+        return dev
 
     @property
     def blob_dir(self) -> str:
@@ -2564,16 +2703,13 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
     def default_device(self) -> torch.device:
         """Returns the resolved default PyTorch device used for new sessions."""
         with self._lock:
-            if self._default_device_resolved is None:
-                if self._default_device_spec:
-                    self._default_device_resolved = resolve_device(self._default_device_spec)
-                elif torch.cuda.is_available():
-                    self._default_device_resolved = resolve_device("cuda")
-                elif (xla_dev := xla_runtime.try_default_xla_device()) is not None:
-                    self._default_device_resolved = xla_dev
-                else:
-                    self._default_device_resolved = torch.device("cpu")
-            return self._default_device_resolved
+            return self._resolve_default_device_locked()
+
+    @property
+    def default_device_label(self) -> str:
+        """Returns the normalized default device label without initializing PJRT."""
+        with self._lock:
+            return _normalize_device_label(self._default_device_spec_locked())
 
     @property
     def memory(self) -> worker_memory.TensorMemoryManager:
@@ -2704,17 +2840,95 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         context: grpc.ServicerContext,
     ) -> worker_pb2.CreateSessionResponse:
         """Creates a new tensor session bound to the requested or default device."""
-        try:
-            device = resolve_device(request.device) if request.device else self.default_device
-        except ValueError as e:
-            context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
-        except RuntimeError as e:
-            context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(e))
-        session_id = uuid.uuid4().hex
-        session = _Session(session_id=session_id, device=device, memory=self._memory)
+        spmd: xla_runtime.SPMDMesh | None = None
         with self._lock:
+            target_spec = request.device or self._default_device_spec_locked()
+            if request.HasField("mesh"):
+                try:
+                    xla_runtime.validate_spmd_device(target_spec)
+                    shape, axes, _ = xla_runtime.validate_mesh_spec(
+                        list(request.mesh.shape),
+                        list(request.mesh.axes),
+                    )
+                except ValueError as e:
+                    context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
+                if self._xla_mode == "non_spmd":
+                    context.abort(
+                        grpc.StatusCode.FAILED_PRECONDITION,
+                        "cannot open an XLA SPMD session after PJRT initialized in non-SPMD mode",
+                    )
+                for active in self._sessions.values():
+                    if active.device.type != "xla" and active.spmd is None:
+                        continue
+                    if active.spmd is None:
+                        context.abort(
+                            grpc.StatusCode.FAILED_PRECONDITION,
+                            "cannot activate or change SPMD mesh while a non-SPMD XLA session is active",
+                        )
+                    if (active.spmd.mesh_shape, active.spmd.mesh_axes) != (shape, axes):
+                        context.abort(
+                            grpc.StatusCode.FAILED_PRECONDITION,
+                            f"SPMD mesh {list(shape)}/{list(axes)} conflicts with active "
+                            f"session mesh {list(active.spmd.mesh_shape)}/{list(active.spmd.mesh_axes)}",
+                        )
+                    spmd = active.spmd
+                if spmd is None:
+                    if (
+                        self._active_spmd is not None
+                        and (self._active_spmd.mesh_shape, self._active_spmd.mesh_axes)
+                        == (shape, axes)
+                    ):
+                        spmd = self._active_spmd
+                    else:
+                        def _mark_spmd() -> None:
+                            self._xla_mode = "spmd"
+
+                        try:
+                            spmd = xla_runtime.activate_spmd_mesh(
+                                shape, axes, on_spmd_enabled=_mark_spmd
+                            )
+                        except ValueError as e:
+                            context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
+                        except RuntimeError as e:
+                            context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(e))
+                        self._active_spmd = spmd
+            elif xla_runtime.is_xla_device_name(target_spec):
+                try:
+                    xla_runtime.parse_xla_device_index(target_spec)
+                except ValueError as e:
+                    context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
+                if self._xla_mode == "spmd":
+                    context.abort(
+                        grpc.StatusCode.FAILED_PRECONDITION,
+                        "cannot open a non-SPMD XLA session after XLA SPMD mode is enabled",
+                    )
+            try:
+                if request.device:
+                    device = resolve_device(request.device)
+                elif spmd is not None:
+                    device = resolve_device(target_spec)
+                    self._default_device_resolved = device
+                else:
+                    device = self._resolve_default_device_locked()
+            except ValueError as e:
+                context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
+            except RuntimeError as e:
+                context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(e))
+            if device.type == "xla" and spmd is None and self._xla_mode is None:
+                self._xla_mode = "non_spmd"
+            session_id = uuid.uuid4().hex
+            session = _Session(session_id=session_id, device=device, memory=self._memory, spmd=spmd)
             self._sessions[session_id] = session
-        return worker_pb2.CreateSessionResponse(session_id=session_id, device=str(device))
+        resp_mesh = (
+            worker_pb2.MeshSpec(shape=list(spmd.mesh_shape), axes=list(spmd.mesh_axes))
+            if spmd is not None
+            else None
+        )
+        return worker_pb2.CreateSessionResponse(
+            session_id=session_id,
+            device=str(device),
+            mesh=resp_mesh,
+        )
 
     def CloseSession(
         self,
@@ -2754,6 +2968,18 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         with self._use_session(request.session_id, context) as session:
             if not request.dtype:
                 context.abort(grpc.StatusCode.INVALID_ARGUMENT, "dtype is required")
+            partition_spec = list(request.partition_spec)
+            if partition_spec:
+                if session.spmd is None:
+                    context.abort(
+                        grpc.StatusCode.FAILED_PRECONDITION,
+                        "partition_spec requires an XLA SPMD session",
+                    )
+                assert session.spmd is not None
+                try:
+                    session.spmd.validate_partition_spec(partition_spec, len(request.shape))
+                except ValueError as e:
+                    context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
             try:
                 _, _, nbytes = _validated_tensor_nbytes(
                     request.data, list(request.shape), request.dtype
@@ -2769,6 +2995,9 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                         tensor = bytes_to_tensor(
                             request.data, list(request.shape), request.dtype, session.device
                         )
+                        if partition_spec:
+                            assert session.spmd is not None
+                            session.spmd.mark_sharding(tensor, partition_spec)
                         meta = session.store_tensor(tensor, enforce_budget=False)
                         created.append(int(meta.handle))
                         del tensor
@@ -3149,18 +3378,55 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         *,
         managed: bool = False,
         engine_lock: threading.Lock | None = None,
+        spmd: xla_runtime.SPMDMesh | None = None,
     ) -> tuple[str, torch.device]:
         """Creates a live worker session in-process and returns (session_id, device)."""
-        dev = resolve_device(device) if device else self.default_device
-        session_id = uuid.uuid4().hex
-        session = _Session(
-            session_id=session_id,
-            device=dev,
-            memory=self._memory,
-            managed=managed,
-            engine_lock=engine_lock,
-        )
         with self._lock:
+            target_spec = device or self._default_device_spec_locked()
+            if spmd is not None:
+                if self._xla_mode == "non_spmd":
+                    raise RuntimeError(
+                        "cannot open an XLA SPMD session after PJRT initialized in non-SPMD mode"
+                    )
+                for active in self._sessions.values():
+                    if active.device.type != "xla" and active.spmd is None:
+                        continue
+                    if active.spmd is None:
+                        raise RuntimeError(
+                            "cannot open an XLA SPMD session while a non-SPMD XLA session is active"
+                        )
+                    if (active.spmd.mesh_shape, active.spmd.mesh_axes) != (
+                        spmd.mesh_shape,
+                        spmd.mesh_axes,
+                    ):
+                        raise RuntimeError(
+                            f"SPMD mesh {list(spmd.mesh_shape)}/{list(spmd.mesh_axes)} conflicts with "
+                            f"active session mesh {list(active.spmd.mesh_shape)}/{list(active.spmd.mesh_axes)}"
+                        )
+                if device:
+                    dev = resolve_device(device)
+                else:
+                    dev = resolve_device(target_spec)
+                    self._default_device_resolved = dev
+                self._xla_mode = "spmd"
+                self._active_spmd = spmd
+            else:
+                if xla_runtime.is_xla_device_name(target_spec) and self._xla_mode == "spmd":
+                    raise RuntimeError(
+                        "cannot open a non-SPMD XLA session after XLA SPMD mode is enabled"
+                    )
+                dev = resolve_device(device) if device else self._resolve_default_device_locked()
+                if dev.type == "xla" and self._xla_mode is None:
+                    self._xla_mode = "non_spmd"
+            session_id = uuid.uuid4().hex
+            session = _Session(
+                session_id=session_id,
+                device=dev,
+                memory=self._memory,
+                spmd=spmd,
+                managed=managed,
+                engine_lock=engine_lock,
+            )
             self._sessions[session_id] = session
         return session_id, dev
 
@@ -3477,6 +3743,54 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
             shared_device_weights=stats.shared_device_weights,
             tiers=tiers,
         )
+
+    def ShardTensor(
+        self,
+        request: worker_pb2.ShardTensorRequest,
+        context: grpc.ServicerContext,
+    ) -> worker_pb2.ShardTensorResponse:
+        """Applies an XLA SPMD partition specification to a session tensor handle."""
+        with self._use_session(request.session_id, context) as session:
+            with session.lock:
+                if session.closed:
+                    context.abort(grpc.StatusCode.NOT_FOUND, f"session {session.session_id!r} not found")
+                if session.spmd is None:
+                    context.abort(
+                        grpc.StatusCode.FAILED_PRECONDITION,
+                        "ShardTensor requires an XLA SPMD session",
+                    )
+                assert session.spmd is not None
+                handle = int(request.handle)
+                _abort_if_protected(
+                    [handle], session.protected_handles, "tensor", context, action="shard"
+                )
+                partition_spec = list(request.partition_spec)
+                try:
+                    with session.pin_handles([handle]):
+                        entry: worker_memory.ResidentTensor | None = None
+                        try:
+                            entry = session.get_tensor_entry(handle)
+                            session.spmd.validate_partition_spec(partition_spec, entry.tensor.ndim)
+                            entry = session.memory.detach_shared_handle(session.session_id, handle)
+                            session.spmd.mark_sharding(entry.tensor, partition_spec)
+                            meta = worker_pb2.TensorMeta(
+                                handle=request.handle,
+                                shape=list(entry.tensor.shape),
+                                dtype=dtype_to_name(entry.tensor.dtype),
+                                stride=list(entry.tensor.stride()),
+                                read_only=entry.read_only,
+                            )
+                        finally:
+                            entry = None
+                except KeyError as e:
+                    context.abort(grpc.StatusCode.NOT_FOUND, str(e))
+                except worker_memory.SharedHandleError as e:
+                    context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(e))
+                except ValueError as e:
+                    context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
+                except (OSError, RuntimeError) as e:
+                    context.abort(grpc.StatusCode.INTERNAL, str(e))
+        return worker_pb2.ShardTensorResponse(tensor=meta)
 
     def _export_scratch_dir(self) -> str | None:
         if self._memory.config.spill_dir:
@@ -3795,7 +4109,7 @@ def main() -> None:
         raise RuntimeError(f"failed to bind tensor worker on {bind_addr}")
     server.start()
     print(
-        f"[vxpu] worker serving on {bind_addr} (device={servicer.default_device}, mtls={server_mtls is not None})",
+        f"[vxpu] worker serving on {bind_addr} (device={servicer.default_device_label}, mtls={server_mtls is not None})",
         flush=True,
     )
     try:

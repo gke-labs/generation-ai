@@ -33,18 +33,25 @@ from .fixtures import tiny_qwen3_moe
 
 
 class _FakeTorchXLA(ModuleType):
-    """Minimal torch_xla stand-in backed by CPU tensors for non-TPU CI."""
+    """Minimal torch_xla stand-in for non-TPU CI."""
 
-    def __init__(self, events: list[str] | None = None) -> None:
+    def __init__(
+        self,
+        events: list[str] | None = None,
+        *,
+        device_type: str = "cpu",
+    ) -> None:
         super().__init__("torch_xla")
         self.sync_calls: list[bool] = []
         self._events = events
+        self._device_type = device_type
 
     def device(self, index: int | None = None) -> torch.device:
-        del index
         if self._events is not None:
             self._events.append("device")
-        return torch.device("cpu")
+        if self._device_type == "xla":
+            return torch.device("xla", 0 if index is None else index)
+        return torch.device(self._device_type)
 
     def sync(self, wait: bool = False) -> None:
         self.sync_calls.append(wait)
@@ -85,13 +92,14 @@ class _FakeMesh:
 
 
 class _FakeTorchXLASPMD(ModuleType):
-    """Minimal torch_xla.distributed.spmd stand-in recording Mesh and mark_sharding calls."""
+    """Minimal torch_xla.distributed.spmd stand-in recording Mesh and sharding calls."""
 
     def __init__(self) -> None:
         super().__init__("torch_xla.distributed.spmd")
         self.meshes: list[_FakeMesh] = []
         self.global_mesh: _FakeMesh | None = None
         self.marks: list[tuple[int, _FakeMesh, tuple[str | None, ...]]] = []
+        self.clears: list[int] = []
 
     def Mesh(
         self,
@@ -106,6 +114,9 @@ class _FakeTorchXLASPMD(ModuleType):
     def set_global_mesh(self, mesh: _FakeMesh) -> None:
         self.global_mesh = mesh
 
+    def get_global_mesh(self) -> _FakeMesh | None:
+        return self.global_mesh
+
     def mark_sharding(
         self,
         tensor: torch.Tensor,
@@ -114,6 +125,33 @@ class _FakeTorchXLASPMD(ModuleType):
     ) -> torch.Tensor:
         self.marks.append((id(tensor), mesh, partition_spec))
         return tensor
+
+    def clear_sharding(self, tensor: torch.Tensor) -> None:
+        self.clears.append(id(tensor))
+
+
+def make_fake_spmd_modules(
+    chip_count: int = 4,
+    *,
+    events: list[str] | None = None,
+    device_type: str = "cpu",
+) -> tuple[dict[str, ModuleType], _FakeTorchXLA, _FakeTorchXLARuntime, _FakeTorchXLASPMD]:
+    """Builds a coordinated set of fake torch_xla modules for non-TPU SPMD tests."""
+    ev = events if events is not None else []
+    fake_xla = _FakeTorchXLA(events=ev, device_type=device_type)
+    fake_runtime = _FakeTorchXLARuntime(chip_count=chip_count, events=ev)
+    fake_spmd = _FakeTorchXLASPMD()
+    fake_dist = ModuleType("torch_xla.distributed")
+    setattr(fake_dist, "spmd", fake_spmd)
+    setattr(fake_xla, "runtime", fake_runtime)
+    setattr(fake_xla, "distributed", fake_dist)
+    modules: dict[str, ModuleType] = {
+        "torch_xla": fake_xla,
+        "torch_xla.runtime": fake_runtime,
+        "torch_xla.distributed": fake_dist,
+        "torch_xla.distributed.spmd": fake_spmd,
+    }
+    return modules, fake_xla, fake_runtime, fake_spmd
 
 
 def _tpu_4chip_sharding_plan() -> plan_pb2.ShardingPlan:
@@ -279,19 +317,9 @@ class XLAServingTest(unittest.TestCase):
             spmd_pf.sharding.CopyFrom(_tpu_4chip_sharding_plan())
 
             events: list[str] = []
-            spmd_xla = _FakeTorchXLA(events=events)
-            fake_runtime = _FakeTorchXLARuntime(chip_count=4, events=events)
-            fake_spmd = _FakeTorchXLASPMD()
-            fake_dist = ModuleType("torch_xla.distributed")
-            setattr(fake_dist, "spmd", fake_spmd)
-            setattr(spmd_xla, "runtime", fake_runtime)
-            setattr(spmd_xla, "distributed", fake_dist)
-            spmd_modules = {
-                "torch_xla": spmd_xla,
-                "torch_xla.runtime": fake_runtime,
-                "torch_xla.distributed": fake_dist,
-                "torch_xla.distributed.spmd": fake_spmd,
-            }
+            spmd_modules, spmd_xla, _, fake_spmd = make_fake_spmd_modules(
+                chip_count=4, events=events
+            )
             compile_backends.clear()
             with (
                 mock.patch.dict(sys.modules, spmd_modules),
@@ -355,10 +383,20 @@ class XLAServingTest(unittest.TestCase):
         with mock.patch.dict(sys.modules, {"torch_xla": None}):
             self.assertIsNone(xla_runtime.check_sharding_plan(plan_pb2.PlanFile(), "cpu"))
             self.assertIsNotNone(xla_runtime.check_sharding_plan(pf, "tpu"))
+            self.assertIsNotNone(xla_runtime.check_sharding_plan(pf, "tpu:0"))
             with self.assertRaisesRegex(ValueError, "requires an XLA/TPU device"):
                 xla_runtime.check_sharding_plan(pf, "cpu")
             with self.assertRaisesRegex(ValueError, "requires an XLA/TPU device"):
                 xla_runtime.check_sharding_plan(pf, "cuda")
+
+        events: list[str] = []
+        spmd_modules, _, _, fake_spmd = make_fake_spmd_modules(chip_count=4, events=events)
+        with mock.patch.dict(sys.modules, spmd_modules):
+            for bad_dev in ("tpu:1", "tpu:-1", "tpu:bad"):
+                with self.assertRaises(ValueError):
+                    xla_runtime.activate_spmd(pf, bad_dev)
+            self.assertEqual(events, [])
+            self.assertEqual(fake_spmd.meshes, [])
 
         self.assertEqual(
             xla_runtime.resolve_partition_spec(sp, "model.layers.0.self_attn.q_proj.weight", 2),

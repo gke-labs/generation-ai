@@ -48,6 +48,7 @@ const (
 	TensorWorker_GetSessionStats_FullMethodName      = "/vxpu.TensorWorker/GetSessionStats"
 	TensorWorker_GetWorkerStatus_FullMethodName      = "/vxpu.TensorWorker/GetWorkerStatus"
 	TensorWorker_SaveModelWeights_FullMethodName     = "/vxpu.TensorWorker/SaveModelWeights"
+	TensorWorker_ShardTensor_FullMethodName          = "/vxpu.TensorWorker/ShardTensor"
 )
 
 // TensorWorkerClient is the client API for TensorWorker service.
@@ -118,6 +119,9 @@ type TensorWorkerClient interface {
 	// artifact with accompanying metadata files without transferring weight bytes
 	// through the client RPC or router.
 	SaveModelWeights(ctx context.Context, in *SaveModelWeightsRequest, opts ...grpc.CallOption) (*SaveModelWeightsResponse, error)
+	// ShardTensor applies an XLA SPMD partition specification to a tensor handle
+	// in an active multi-chip SPMD session.
+	ShardTensor(ctx context.Context, in *ShardTensorRequest, opts ...grpc.CallOption) (*ShardTensorResponse, error)
 }
 
 type tensorWorkerClient struct {
@@ -278,6 +282,16 @@ func (c *tensorWorkerClient) SaveModelWeights(ctx context.Context, in *SaveModel
 	return out, nil
 }
 
+func (c *tensorWorkerClient) ShardTensor(ctx context.Context, in *ShardTensorRequest, opts ...grpc.CallOption) (*ShardTensorResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ShardTensorResponse)
+	err := c.cc.Invoke(ctx, TensorWorker_ShardTensor_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // TensorWorkerServer is the server API for TensorWorker service.
 // All implementations must embed UnimplementedTensorWorkerServer
 // for forward compatibility.
@@ -346,6 +360,9 @@ type TensorWorkerServer interface {
 	// artifact with accompanying metadata files without transferring weight bytes
 	// through the client RPC or router.
 	SaveModelWeights(context.Context, *SaveModelWeightsRequest) (*SaveModelWeightsResponse, error)
+	// ShardTensor applies an XLA SPMD partition specification to a tensor handle
+	// in an active multi-chip SPMD session.
+	ShardTensor(context.Context, *ShardTensorRequest) (*ShardTensorResponse, error)
 	mustEmbedUnimplementedTensorWorkerServer()
 }
 
@@ -400,6 +417,9 @@ func (UnimplementedTensorWorkerServer) GetWorkerStatus(context.Context, *GetWork
 }
 func (UnimplementedTensorWorkerServer) SaveModelWeights(context.Context, *SaveModelWeightsRequest) (*SaveModelWeightsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method SaveModelWeights not implemented")
+}
+func (UnimplementedTensorWorkerServer) ShardTensor(context.Context, *ShardTensorRequest) (*ShardTensorResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ShardTensor not implemented")
 }
 func (UnimplementedTensorWorkerServer) mustEmbedUnimplementedTensorWorkerServer() {}
 func (UnimplementedTensorWorkerServer) testEmbeddedByValue()                      {}
@@ -692,6 +712,24 @@ func _TensorWorker_SaveModelWeights_Handler(srv interface{}, ctx context.Context
 	return interceptor(ctx, in, info, handler)
 }
 
+func _TensorWorker_ShardTensor_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ShardTensorRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(TensorWorkerServer).ShardTensor(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: TensorWorker_ShardTensor_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(TensorWorkerServer).ShardTensor(ctx, req.(*ShardTensorRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // TensorWorker_ServiceDesc is the grpc.ServiceDesc for TensorWorker service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -758,6 +796,10 @@ var TensorWorker_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "SaveModelWeights",
 			Handler:    _TensorWorker_SaveModelWeights_Handler,
+		},
+		{
+			MethodName: "ShardTensor",
+			Handler:    _TensorWorker_ShardTensor_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

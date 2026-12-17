@@ -126,6 +126,11 @@ class TensorWorkerStub:
                 request_serializer=worker__pb2.SaveModelWeightsRequest.SerializeToString,
                 response_deserializer=worker__pb2.SaveModelWeightsResponse.FromString,
                 _registered_method=True)
+        self.ShardTensor = channel.unary_unary(
+                '/vxpu.TensorWorker/ShardTensor',
+                request_serializer=worker__pb2.ShardTensorRequest.SerializeToString,
+                response_deserializer=worker__pb2.ShardTensorResponse.FromString,
+                _registered_method=True)
 
 
 class TensorWorkerServicer:
@@ -267,6 +272,14 @@ class TensorWorkerServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def ShardTensor(self, request, context):
+        """ShardTensor applies an XLA SPMD partition specification to a tensor handle
+        in an active multi-chip SPMD session.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_TensorWorkerServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -344,6 +357,11 @@ def add_TensorWorkerServicer_to_server(servicer, server):
                     servicer.SaveModelWeights,
                     request_deserializer=worker__pb2.SaveModelWeightsRequest.FromString,
                     response_serializer=worker__pb2.SaveModelWeightsResponse.SerializeToString,
+            ),
+            'ShardTensor': grpc.unary_unary_rpc_method_handler(
+                    servicer.ShardTensor,
+                    request_deserializer=worker__pb2.ShardTensorRequest.FromString,
+                    response_serializer=worker__pb2.ShardTensorResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -754,6 +772,33 @@ class TensorWorker:
             '/vxpu.TensorWorker/SaveModelWeights',
             worker__pb2.SaveModelWeightsRequest.SerializeToString,
             worker__pb2.SaveModelWeightsResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ShardTensor(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/vxpu.TensorWorker/ShardTensor',
+            worker__pb2.ShardTensorRequest.SerializeToString,
+            worker__pb2.ShardTensorResponse.FromString,
             options,
             channel_credentials,
             insecure,

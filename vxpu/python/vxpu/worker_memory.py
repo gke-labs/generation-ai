@@ -148,10 +148,15 @@ def _new_key_set() -> set[HandleKey]:
 
 @dataclass(frozen=True)
 class ResidentTensor:
-    """A resident device tensor paired with its read-only flag."""
+    """A resident device tensor paired with its read-only flag and shared-weight provenance."""
 
     tensor: torch.Tensor
     read_only: bool = False
+    shared_weight_ids: tuple[int, ...] = ()
+
+
+class SharedHandleError(RuntimeError):
+    """Raised when an operation cannot mutate a shared weight referenced by multiple handles."""
 
 
 @dataclass(frozen=True)
@@ -165,6 +170,7 @@ class TierOccupancy:
 
 @dataclass
 class _SharedWeight:
+    shared_id: int
     key: SharedWeightKey
     source: WeightSource
     device: torch.device
@@ -172,6 +178,7 @@ class _SharedWeight:
     tensor: torch.Tensor | None
     storage_key: StorageKey | None
     handles: set[HandleKey]
+    alias_handles: set[HandleKey] = field(default_factory=_new_key_set)
     pin_count: int = 0
     last_used: int = 0
     ready_event: torch.cuda.Event | None = None
@@ -191,6 +198,7 @@ class _HandleEntry:
     pin_count: int = 0
     read_only: bool = False
     shared: _SharedWeight | None = None
+    shared_aliases: tuple[int, ...] = ()
     last_used: int = 0
     version: int = 0
     lineage: Lineage | None = None
@@ -409,6 +417,8 @@ class TensorMemoryManager:
         self._lock = threading.Lock()
         self._entries: OrderedDict[HandleKey, _HandleEntry] = OrderedDict()
         self._shared_weights: OrderedDict[SharedWeightKey, _SharedWeight] = OrderedDict()
+        self._shared_by_id: dict[int, _SharedWeight] = {}
+        self._next_shared_id = 1
         self._spilled_sessions: set[str] = set()
         self._device_bytes = self._host_bytes = self._disk_bytes = 0
         self._evictions_to_host = self._evictions_to_disk = self._clean_evictions = 0
@@ -558,6 +568,11 @@ class TensorMemoryManager:
             materialized = self._protect_dependents_locked({key}, {key})
             self._clear_lineage_locked(entry)
             self._unlink_alias_locked(entry)
+            for sid in entry.shared_aliases:
+                sw = self._shared_by_id.get(sid)
+                if sw is not None:
+                    sw.alias_handles.discard(key)
+            entry.shared_aliases = ()
             entry.version += 1
             if entry.tier == Tier.DEVICE:
                 self._release_device_bytes_locked(entry.storage_key, entry.nbytes)
@@ -599,6 +614,7 @@ class TensorMemoryManager:
         read_only: bool = False,
         lineage: Lineage | None = None,
         pin: bool = False,
+        shared_aliases: Sequence[int] = (),
     ) -> None:
         """Registers a new device tensor handle with optional producer lineage."""
         with self._locked_flush():
@@ -606,6 +622,17 @@ class TensorMemoryManager:
             nbytes = tensor.numel() * tensor.element_size()
             skey = storage_key(tensor)
             key: HandleKey = (session_id, handle)
+            alias_list: list[int] = list(dict.fromkeys(shared_aliases))
+            for sw in self._shared_by_id.values():
+                if sw.shared_id in alias_list:
+                    continue
+                if sw.tensor is tensor or (skey is not None and sw.storage_key == skey):
+                    alias_list.append(sw.shared_id)
+            aliases = tuple(alias_list)
+            for sid in aliases:
+                sw = self._shared_by_id.get(sid)
+                if sw is not None:
+                    sw.alias_handles.add(key)
             entry = _HandleEntry(
                 key=key,
                 device=tensor.device,
@@ -617,6 +644,7 @@ class TensorMemoryManager:
                 storage_key=skey,
                 pin_count=1 if pin else 0,
                 read_only=read_only,
+                shared_aliases=aliases,
             )
             self._entries[key] = entry
             self._touch_entry_locked(entry)
@@ -671,7 +699,10 @@ class TensorMemoryManager:
                 loaded_bytes = source.nbytes
                 skey = storage_key(dev_tensor)
                 if shared is None:
+                    sid = self._next_shared_id
+                    self._next_shared_id += 1
                     shared = _SharedWeight(
+                        shared_id=sid,
                         key=wkey,
                         source=source,
                         device=device,
@@ -681,6 +712,7 @@ class TensorMemoryManager:
                         handles={key},
                     )
                     self._shared_weights[wkey] = shared
+                    self._shared_by_id[sid] = shared
                 else:
                     shared.tensor = dev_tensor
                     shared.storage_key = skey
@@ -962,7 +994,11 @@ class TensorMemoryManager:
                     self._touch_entry_locked(entry)
                     assert entry.tensor is not None
                     return (
-                        ResidentTensor(tensor=entry.tensor, read_only=entry.read_only),
+                        ResidentTensor(
+                            tensor=entry.tensor,
+                            read_only=entry.read_only,
+                            shared_weight_ids=entry.shared_aliases,
+                        ),
                         entry.ready_event,
                     )
             raise
@@ -984,7 +1020,11 @@ class TensorMemoryManager:
                 self._touch_shared_locked(shared)
             assert shared.tensor is not None
             return (
-                ResidentTensor(tensor=shared.tensor, read_only=entry.read_only),
+                ResidentTensor(
+                    tensor=shared.tensor,
+                    read_only=entry.read_only,
+                    shared_weight_ids=(shared.shared_id,),
+                ),
                 shared.ready_event,
             )
         if entry.tier != Tier.DEVICE:
@@ -993,7 +1033,11 @@ class TensorMemoryManager:
             self._touch_entry_locked(entry)
         assert entry.tensor is not None
         return (
-            ResidentTensor(tensor=entry.tensor, read_only=entry.read_only),
+            ResidentTensor(
+                tensor=entry.tensor,
+                read_only=entry.read_only,
+                shared_weight_ids=entry.shared_aliases,
+            ),
             entry.ready_event,
         )
 
@@ -1018,11 +1062,25 @@ class TensorMemoryManager:
                     self._prefetches += 1
             self._touch_shared_locked(shared)
             assert shared.tensor is not None
-            return ResidentTensor(tensor=shared.tensor, read_only=entry.read_only), shared.ready_event
+            return (
+                ResidentTensor(
+                    tensor=shared.tensor,
+                    read_only=entry.read_only,
+                    shared_weight_ids=(shared.shared_id,),
+                ),
+                shared.ready_event,
+            )
         if entry.tier == Tier.DEVICE:
             self._touch_entry_locked(entry)
             assert entry.tensor is not None
-            return ResidentTensor(tensor=entry.tensor, read_only=entry.read_only), entry.ready_event
+            return (
+                ResidentTensor(
+                    tensor=entry.tensor,
+                    read_only=entry.read_only,
+                    shared_weight_ids=entry.shared_aliases,
+                ),
+                entry.ready_event,
+            )
         if entry.tier == Tier.DISK:
             _unlink_quietly(entry.spill_path)
             entry.spill_path = None
@@ -1040,7 +1098,14 @@ class TensorMemoryManager:
         self._acquire_device_bytes_locked(skey, entry.nbytes)
         if count_prefetch:
             self._prefetches += 1
-        return ResidentTensor(tensor=dev_tensor, read_only=entry.read_only), ready_event
+        return (
+            ResidentTensor(
+                tensor=dev_tensor,
+                read_only=entry.read_only,
+                shared_weight_ids=entry.shared_aliases,
+            ),
+            ready_event,
+        )
 
     def get_resident(self, session_id: str, handle: int) -> torch.Tensor:
         """Returns a handle's device tensor, faulting it in if it is currently swapped out."""
@@ -1106,6 +1171,75 @@ class TensorMemoryManager:
                         self._unpin_entry_locked(pinned_entry)
                         if rematerialized:
                             self._evict_device_for_locked(0)
+
+    def _is_handle_aliased_locked(
+        self,
+        entry: _HandleEntry,
+        target: torch.Tensor,
+        target_skey: StorageKey | None,
+    ) -> bool:
+        if self._is_storage_aliased_locked(target_skey):
+            return True
+        if entry.alias_group is not None and len(entry.alias_group) > 1:
+            return True
+        shared = entry.shared
+        if shared is not None:
+            if len(shared.handles) > 1 or bool(shared.alias_handles):
+                return True
+        else:
+            if any(sid in self._shared_by_id for sid in entry.shared_aliases):
+                return True
+            if any(sw.tensor is target for sw in self._shared_by_id.values()):
+                return True
+        alias_set: set[int] = set(entry.shared_aliases) if shared is None else set()
+        for other_key, other in self._entries.items():
+            if other_key == entry.key:
+                continue
+            if other.shared is None and other.tier == Tier.DEVICE and other.tensor is target:
+                return True
+            if alias_set and other.shared_aliases and any(
+                sid in alias_set for sid in other.shared_aliases
+            ):
+                return True
+        return False
+
+    def detach_shared_handle(self, session_id: str, handle: int) -> ResidentTensor:
+        """Detaches an unaliased sole-reference shared weight into a private resident handle.
+
+        Raises SharedHandleError when the handle's tensor or storage is shared
+        with a resident shared weight or another live handle so callers cannot
+        mutate other handles in place.
+        """
+        key: HandleKey = (session_id, int(handle))
+        with self._lock:
+            entry = self._require_entry_locked(key)
+            shared = entry.shared
+            target = shared.tensor if shared is not None else entry.tensor
+            target_skey = shared.storage_key if shared is not None else entry.storage_key
+            assert target is not None
+            if self._is_handle_aliased_locked(entry, target, target_skey):
+                raise SharedHandleError(
+                    f"cannot shard tensor handle {handle} because its storage is "
+                    "aliased by another handle or shared weight; clone the tensor first"
+                )
+            if shared is None:
+                return ResidentTensor(
+                    tensor=target,
+                    read_only=entry.read_only,
+                    shared_weight_ids=entry.shared_aliases,
+                )
+            self._shared_weights.pop(shared.key, None)
+            self._shared_by_id.pop(shared.shared_id, None)
+            shared.handles.discard(key)
+            shared.tensor = None
+            shared.storage_key = None
+            shared.pin_count = 0
+            entry.shared = None
+            entry.tier = Tier.DEVICE
+            entry.tensor = target
+            entry.storage_key = target_skey
+            self._touch_entry_locked(entry)
+            return ResidentTensor(tensor=target, read_only=entry.read_only)
 
     def enforce_budgets(self) -> None:
         """Evicts cold unpinned handles until device and host tiers fit within budgets."""
@@ -1379,6 +1513,11 @@ class TensorMemoryManager:
             return False
         self._clear_lineage_locked(entry)
         self._unlink_alias_locked(entry)
+        for sid in entry.shared_aliases:
+            sw = self._shared_by_id.get(sid)
+            if sw is not None:
+                sw.alias_handles.discard(key)
+        entry.shared_aliases = ()
         if entry.shared is not None:
             shared = entry.shared
             if entry.pin_count > 0:
@@ -1386,6 +1525,7 @@ class TensorMemoryManager:
             shared.handles.discard(key)
             if not shared.handles:
                 self._shared_weights.pop(shared.key, None)
+                self._shared_by_id.pop(shared.shared_id, None)
                 if shared.tensor is not None:
                     self._release_device_bytes_locked(shared.storage_key, shared.nbytes)
                     shared.tensor = None
