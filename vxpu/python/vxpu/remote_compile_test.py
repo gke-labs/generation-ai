@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from concurrent import futures
+import copy
 import gc
 import operator
 import unittest
@@ -33,8 +34,21 @@ from vxpu import ops as _vxpu_ops, remote, worker_pb2, worker_pb2_grpc, worker_s
 del _vxpu_ops
 
 
-def _backward(loss: torch.Tensor) -> None:
-    fn: Callable[[], object] = getattr(loss, "backward")
+def _backward(loss: torch.Tensor, grad: torch.Tensor | None = None) -> None:
+    fn: Callable[..., object] = getattr(loss, "backward")
+    if grad is None:
+        fn()
+    else:
+        fn(grad)
+
+
+def _manual_seed(seed: int) -> None:
+    fn: Callable[[int], object] = getattr(torch, "manual_seed")
+    fn(seed)
+
+
+def _opt_step(opt: torch.optim.Optimizer) -> None:
+    fn: Callable[[], object] = getattr(opt, "step")
     fn()
 
 
@@ -59,6 +73,8 @@ class _CountingServicer(worker_server.TensorWorkerServicer):
     def __init__(self) -> None:
         super().__init__(default_device="cpu", keep_alive_s=0)
         self.reject_define = False
+        self.reject_define_after: int | None = None
+        self._define_attempts = 0
         self.run_ops: list[str] = []
         self.define_ops: list[list[str]] = []
         self.call_handles: list[int] = []
@@ -67,6 +83,7 @@ class _CountingServicer(worker_server.TensorWorkerServicer):
         self.get_count = 0
 
     def reset_counts(self) -> None:
+        self._define_attempts = 0
         self.run_ops.clear()
         self.define_ops.clear()
         self.call_handles.clear()
@@ -95,7 +112,9 @@ class _CountingServicer(worker_server.TensorWorkerServicer):
     def DefineFunction(
         self, request: worker_pb2.DefineFunctionRequest, context: grpc.ServicerContext
     ) -> worker_pb2.DefineFunctionResponse:
-        if self.reject_define:
+        attempt = self._define_attempts
+        self._define_attempts += 1
+        if self.reject_define or (self.reject_define_after is not None and attempt >= self.reject_define_after):
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, "injected DefineFunction rejection")
         self.define_ops.append([op.op for op in request.ops])
         return super().DefineFunction(request, context)
@@ -401,7 +420,7 @@ class TestRemoteCompileBackend(unittest.TestCase):
             self.assertEqual(self.servicer.run_ops, [])
             torch.testing.assert_close(got_cpu, torch.relu(cpu_x + 1.0))
 
-            # 5. Grad-enabled inputs fall back cleanly and preserve autograd gradients.
+            # 5. Grad-enabled inputs compile both forward and backward graphs via AOTAutograd.
             def sum_scaled(t: torch.Tensor) -> torch.Tensor:
                 return (t * 3.0).sum()
 
@@ -410,8 +429,8 @@ class TestRemoteCompileBackend(unittest.TestCase):
             compiled_grad = torch.compile(sum_scaled, backend=remote.backend)
             loss = compiled_grad(gx)
             _backward(loss)
-            self.assertEqual(self.servicer.define_ops, [])
-            self.assertEqual(self.servicer.call_handles, [])
+            self.assertEqual(len(self.servicer.define_ops), 2)
+            self.assertEqual(len(self.servicer.call_handles), 2)
             assert gx.grad is not None
             torch.testing.assert_close(gx.grad.cpu(), torch.full((2, 4), 3.0))
 
@@ -434,8 +453,8 @@ class TestRemoteCompileBackend(unittest.TestCase):
     def test_captured_grad_params_inplace_capture_host_rpc_leaks_and_autocast(self) -> None:
         """Covers captured grad params, in-place captured buffers, zero RPC leaks, and autocast."""
         with remote.enable(router=self.address, device="cpu"):
-            # 1. Closed-over / module parameters with requires_grad=True outside torch.no_grad()
-            # must fall back to eager and preserve gradients even when input x.requires_grad=False.
+            # 1. Module parameters with requires_grad=True outside torch.no_grad() compile both
+            # forward and backward passes via AOTAutograd even when input x.requires_grad=False.
             x = torch.randn(2, 4, device="cuda")
             lin = nn.Linear(4, 2).to("cuda")
             self.servicer.reset_counts()
@@ -443,8 +462,8 @@ class TestRemoteCompileBackend(unittest.TestCase):
             out_lin = compiled_lin(x)
             self.assertTrue(out_lin.requires_grad)
             _backward(out_lin.sum())
-            self.assertEqual(self.servicer.define_ops, [])
-            self.assertEqual(self.servicer.call_handles, [])
+            self.assertEqual(len(self.servicer.define_ops), 2)
+            self.assertEqual(len(self.servicer.call_handles), 2)
             assert lin.weight.grad is not None
             torch.testing.assert_close(
                 lin.weight.grad.cpu(),
@@ -587,6 +606,217 @@ class TestRemoteCompileBackend(unittest.TestCase):
             self.assertEqual(got_probs.dtype, torch.float32)
             torch.testing.assert_close(got_comb.cpu(), want_comb_cpu)
             torch.testing.assert_close(got_probs.cpu(), want_probs_cpu)
+
+    def test_aot_autograd_lora_mlp_training_and_inplace_buffers(self) -> None:
+        """Verifies multi-step LoRA+MLP AdamW parity, in-place buffers, SDPA, and autocast training."""
+        class _LoRAMLP(nn.Module):
+            step_buf: torch.Tensor
+            ema_a: torch.Tensor
+
+            def __init__(self) -> None:
+                super().__init__()
+                self.norm = nn.LayerNorm(8)
+                self.base = nn.Linear(8, 16)
+                self.base.weight.requires_grad_(False)
+                self.base.bias.requires_grad_(False)
+                self.lora_a = nn.Parameter(torch.randn(8, 4) * 0.1)
+                self.lora_b = nn.Parameter(torch.randn(4, 16) * 0.1)
+                self.head = nn.Linear(16, 4)
+                self.register_buffer("step_buf", torch.zeros(1))
+                self.register_buffer("ema_a", torch.zeros(8, 4))
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                self.step_buf.add_(1.0)
+                with torch.no_grad():
+                    self.ema_a.lerp_(self.lora_a, 0.1)
+                h = self.norm(x)
+                h = self.base(h) + (h @ self.lora_a) @ self.lora_b * 0.5
+                return self.head(nn.functional.silu(h))
+
+        with remote.enable(router=self.address, device="cpu"):
+            _manual_seed(0)
+            base_model = _LoRAMLP()
+            eager_model = copy.deepcopy(base_model).to("cuda")
+            comp_model = copy.deepcopy(base_model).to("cuda")
+            opt_e = torch.optim.AdamW([p for p in eager_model.parameters() if p.requires_grad], lr=1e-2)
+            opt_c = torch.optim.AdamW([p for p in comp_model.parameters() if p.requires_grad], lr=1e-2)
+            xs = [torch.randn(3, 8, device="cuda") for _ in range(4)]
+            ys = [torch.randn(3, 4, device="cuda") for _ in range(4)]
+            grad_one = torch.ones((), device="cuda")
+
+            def train_step(m: nn.Module, inp: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+                return nn.functional.mse_loss(m(inp), target)
+
+            compiled_step = torch.compile(train_step, backend=remote.backend)
+            for step in range(4):
+                opt_e.zero_grad()
+                loss_e = train_step(eager_model, xs[step], ys[step])
+                _backward(loss_e, grad_one)
+                _opt_step(opt_e)
+
+                opt_c.zero_grad()
+                self.servicer.reset_counts()
+                loss_c = compiled_step(comp_model, xs[step], ys[step])
+                _backward(loss_c, grad_one)
+                if step == 0:
+                    self.assertEqual(len(self.servicer.define_ops), 2)
+                    self.assertEqual(len(self.servicer.call_handles), 2)
+                else:
+                    self.assertEqual(self.servicer.define_ops, [])
+                    self.assertEqual(len(self.servicer.call_handles), 2)
+                    self.assertEqual(self.servicer.run_ops, [])
+                _opt_step(opt_c)
+
+                torch.testing.assert_close(loss_c.cpu(), loss_e.cpu(), rtol=1e-4, atol=1e-4)
+                torch.testing.assert_close(comp_model.step_buf.cpu(), eager_model.step_buf.cpu())
+                torch.testing.assert_close(comp_model.ema_a.cpu(), eager_model.ema_a.cpu(), rtol=1e-4, atol=1e-4)
+                for p_e, p_c in zip(eager_model.parameters(), comp_model.parameters(), strict=True):
+                    torch.testing.assert_close(p_c.cpu(), p_e.cpu(), rtol=1e-4, atol=1e-4)
+
+            # BatchNorm1d updates running_mean, running_var, and num_batches_tracked in place.
+            torch.compiler.reset()
+            bn_base = nn.BatchNorm1d(4)
+            bn_e = copy.deepcopy(bn_base).to("cuda")
+            bn_c = copy.deepcopy(bn_base).to("cuda")
+            compiled_bn = torch.compile(bn_c, backend=remote.backend)
+            for _ in range(2):
+                bx_e = torch.randn(5, 4, device="cuda", requires_grad=True)
+                bx_c = bx_e.detach().clone().requires_grad_(True)
+                bn_e.zero_grad()
+                bn_c.zero_grad()
+                le = bn_e(bx_e).sum()
+                _backward(le)
+                lc = compiled_bn(bx_c).sum()
+                _backward(lc)
+                torch.testing.assert_close(lc.cpu(), le.cpu(), rtol=1e-4, atol=1e-4)
+                assert bx_c.grad is not None and bx_e.grad is not None
+                torch.testing.assert_close(bx_c.grad.cpu(), bx_e.grad.cpu(), rtol=1e-4, atol=1e-4)
+                assert bn_c.running_mean is not None and bn_e.running_mean is not None
+                assert bn_c.running_var is not None and bn_e.running_var is not None
+                torch.testing.assert_close(bn_c.running_mean.cpu(), bn_e.running_mean.cpu(), rtol=1e-4, atol=1e-4)
+                torch.testing.assert_close(bn_c.running_var.cpu(), bn_e.running_var.cpu(), rtol=1e-4, atol=1e-4)
+
+            # CrossEntropy, causal SDPA, and CUDA autocast all compile fw+bw via DefineFunction.
+            torch.compiler.reset()
+            logits_e = torch.randn(4, 6, device="cuda", requires_grad=True)
+            logits_c = logits_e.detach().clone().requires_grad_(True)
+            targets = torch.tensor([0, 2, 5, 1], device="cuda")
+
+            def ce_loss(logits: torch.Tensor, tgt: torch.Tensor) -> torch.Tensor:
+                return nn.functional.cross_entropy(logits, tgt)
+
+            _backward(ce_loss(logits_e, targets))
+            self.servicer.reset_counts()
+            compiled_ce = torch.compile(ce_loss, backend=remote.backend)
+            _backward(compiled_ce(logits_c, targets))
+            self.assertEqual(len(self.servicer.define_ops), 2)
+            self.assertEqual(len(self.servicer.call_handles), 2)
+            assert logits_c.grad is not None and logits_e.grad is not None
+            torch.testing.assert_close(logits_c.grad.cpu(), logits_e.grad.cpu())
+
+            torch.compiler.reset()
+            qe = torch.randn(1, 2, 6, 8, device="cuda", requires_grad=True)
+            ke = torch.randn(1, 2, 6, 8, device="cuda", requires_grad=True)
+            ve = torch.randn(1, 2, 6, 8, device="cuda", requires_grad=True)
+            qc = qe.detach().clone().requires_grad_(True)
+            kc = ke.detach().clone().requires_grad_(True)
+            vc = ve.detach().clone().requires_grad_(True)
+
+            def sdpa_ac_loss(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+                return nn.functional.scaled_dot_product_attention(q, k, v, is_causal=True).sum()
+
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                want_sdpa = sdpa_ac_loss(qe, ke, ve)
+            _backward(want_sdpa)
+            self.servicer.reset_counts()
+            compiled_sdpa = torch.compile(sdpa_ac_loss, backend=remote.backend)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                got_sdpa = compiled_sdpa(qc, kc, vc)
+            _backward(got_sdpa)
+            self.assertEqual(len(self.servicer.define_ops), 2)
+            self.assertEqual(len(self.servicer.call_handles), 2)
+            for ops in self.servicer.define_ops:
+                self.assertFalse(any("for_cpu" in op for op in ops))
+            torch.testing.assert_close(got_sdpa.cpu(), want_sdpa.cpu(), rtol=1e-2, atol=1e-2)
+            assert qc.grad is not None and qe.grad is not None
+            torch.testing.assert_close(qc.grad.cpu(), qe.grad.cpu(), rtol=1e-2, atol=1e-2)
+
+    def test_aot_autograd_graph_breaks_guards_fallbacks_and_gc(self) -> None:
+        """Verifies graph breaks, Python guards, backward fallback, host fallback, and GC cleanup."""
+        with remote.enable(router=self.address, device="cpu") as sess:
+            t_in = torch.ones(2, 4, device="cuda")
+
+            # 1. Graph break (.item()) and Python branch guard during training preserve gradients.
+            def guarded_train(t: torch.Tensor, w: torch.Tensor, scale_up: bool) -> torch.Tensor:
+                h = torch.relu(t @ w)
+                if h.detach().sum().item() > 0.0:
+                    return (h * (2.0 if scale_up else 0.5)).sum()
+                return (h * -1.0).sum()
+
+            compiled_guarded = torch.compile(guarded_train, backend=remote.backend)
+            for flag in (True, False, True):
+                w_e = torch.randn(4, 4, device="cuda", requires_grad=True)
+                w_c = w_e.detach().clone().requires_grad_(True)
+                _backward(guarded_train(t_in, w_e, flag))
+                _backward(compiled_guarded(t_in, w_c, flag))
+                assert w_c.grad is not None and w_e.grad is not None
+                torch.testing.assert_close(w_c.grad.cpu(), w_e.grad.cpu())
+
+            # 2. Backward-only DefineFunction rejection replays forward and falls back backward cleanly.
+            torch.compiler.reset()
+            lin_base = nn.Linear(4, 2)
+            lin_e = copy.deepcopy(lin_base).to("cuda")
+            lin_c = copy.deepcopy(lin_base).to("cuda")
+            _backward(lin_e(t_in).sum())
+
+            self.servicer.reset_counts()
+            self.servicer.reject_define_after = 1
+            compiled_lin = torch.compile(lin_c, backend=remote.backend)
+            _backward(compiled_lin(t_in).sum())
+            self.servicer.reject_define_after = None
+            self.assertEqual(len(self.servicer.define_ops), 1)
+            self.assertEqual(len(self.servicer.call_handles), 1)
+            assert lin_c.weight.grad is not None and lin_e.weight.grad is not None
+            assert lin_c.bias.grad is not None and lin_e.bias.grad is not None
+            torch.testing.assert_close(lin_c.weight.grad.cpu(), lin_e.weight.grad.cpu())
+            torch.testing.assert_close(lin_c.bias.grad.cpu(), lin_e.bias.grad.cpu())
+
+            # 3. Host transfer inside a grad-enabled graph falls back cleanly to eager autograd.
+            torch.compiler.reset()
+            gx_e = torch.randn(2, 4, device="cuda", requires_grad=True)
+            gx_c = gx_e.detach().clone().requires_grad_(True)
+
+            def to_cpu_grad(t: torch.Tensor) -> torch.Tensor:
+                return (t.to("cpu") * 3.0).sum()
+
+            _backward(to_cpu_grad(gx_e))
+            self.servicer.reset_counts()
+            compiled_host_grad = torch.compile(to_cpu_grad, backend=remote.backend)
+            _backward(compiled_host_grad(gx_c))
+            self.assertEqual(self.servicer.define_ops, [])
+            self.assertEqual(self.servicer.call_handles, [])
+            assert gx_c.grad is not None and gx_e.grad is not None
+            torch.testing.assert_close(gx_c.grad.cpu(), gx_e.grad.cpu())
+
+            # 4. Deleting a compiled training graph frees both forward and backward function handles.
+            torch.compiler.reset()
+            self.servicer.reset_counts()
+
+            def gc_train(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+                return torch.relu(a @ b).sum()
+
+            compiled_gc = torch.compile(gc_train, backend=remote.backend)
+            ga = torch.randn(2, 4, device="cuda", requires_grad=True)
+            gb = torch.randn(4, 3, device="cuda", requires_grad=True)
+            _backward(compiled_gc(ga, gb))
+            handles = list(dict.fromkeys(self.servicer.call_handles))
+            self.assertEqual(len(handles), 2)
+            del compiled_gc, ga, gb
+            torch.compiler.reset()
+            gc.collect()
+            sess.flush_frees()
+            for handle in handles:
+                self.assertIn(handle, self.servicer.freed_functions)
 
 
 if __name__ == "__main__":

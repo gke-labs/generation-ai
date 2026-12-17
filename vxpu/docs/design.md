@@ -1329,16 +1329,19 @@ allocate device state on their first step, such as `SGD` with momentum or
 tracing so capture records steady-state in-place updates rather than step-0
 zero initialization. Input signature changes, host readbacks, local host ops,
 and unrepresentable ops fall back transparently to eager `RunOp` execution.
-For inference workloads that need Python-level guards and automatic graph
-breaks, callers can pass `backend=vxpu.remote.backend`
-(`vxpu/python/vxpu/remote_compile.py`) to `torch.compile`. `RemoteTensor`
-implements PyTorch's traceable wrapper subclass protocol backed by a `meta`
-tensor so TorchDynamo traces functions and `nn.Module`s under `FakeTensorMode`
-without sending `RunOp` RPCs. The backend lowers each Dynamo FX `GraphModule`
-into `aten.*` and `vxpu.*` ops via `TensorWorker.DefineFunction`, replays
-matching invocations through `CallFunction`, and falls back to eager execution
-for unsupported ops, host transfers, mixed-session or non-remote inputs, and
-grad-enabled inputs.
+For workloads that need Python-level guards and automatic graph breaks, callers
+can pass `backend=vxpu.remote.backend` (`vxpu/python/vxpu/remote_compile.py`)
+to `torch.compile`. `RemoteTensor` implements PyTorch's traceable wrapper
+subclass protocol backed by a non-traceable zero-storage `RemoteData` inner
+tensor so TorchDynamo and `AOTAutograd` trace functions and `nn.Module`s under
+`FakeTensorMode` without sending `RunOp` RPCs while preserving remote handles
+across runtime unwrap and wrap boundaries. Inference graphs lower directly into
+`TensorWorker.DefineFunction`. Grad-enabled graphs route through PyTorch
+`aot_autograd` (`fw_compiler`, `bw_compiler`, and `inference_compiler`) so both
+forward and backward passes compile into `TensorWorker.DefineFunction`, replay
+through `CallFunction`, and handle in-place buffer and parameter mutations.
+Unsupported ops, host transfers, and mixed-session or non-remote inputs fall
+back cleanly to eager execution.
 
 **TPU executor container image.** Cloud TPU workloads use a dedicated executor
 image (`vxpu/images/executor-tpu/Dockerfile`, built with

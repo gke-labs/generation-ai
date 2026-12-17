@@ -33,13 +33,17 @@ import weakref
 import grpc
 import torch
 from torch._guards import detect_fake_mode
-from torch._subclasses.fake_tensor import is_fake_tensor, maybe_get_fake_mode
+from torch._subclasses.fake_tensor import maybe_get_fake_mode
 from torch.overrides import TorchFunctionMode
-from torch.utils import _pytree as pytree
+from torch.utils import _python_dispatch as _py_dispatch, _pytree as pytree
 from torch.utils._mode_utils import no_dispatch
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from . import client, plan, server_target, worker_pb2, worker_pb2_grpc, worker_server
+
+_return_and_correct_aliasing: Callable[[Any, tuple[object, ...], Mapping[str, object], object], object] = getattr(
+    _py_dispatch, "return_and_correct_aliasing"
+)
 
 _REMOTE_CUDA_DEVICE = torch.device("cuda", 0)
 _REMOTE_XLA_DEVICE = torch.device("xla", 0)
@@ -471,6 +475,92 @@ class _Handle:
             self.session.enqueue_free(self.handle)
 
 
+def _make_wrapper_tensor(
+    cls: type[torch.Tensor],
+    shape: Sequence[int | torch.SymInt],
+    dtype: torch.dtype,
+    device: str | torch.device,
+    requires_grad: bool = False,
+    stride: Sequence[int | torch.SymInt] | None = None,
+) -> Any:
+    make_sub: Callable[..., Any] = getattr(torch.Tensor, "_make_wrapper_subclass")
+    sub_kw: dict[str, object] = {"dtype": dtype, "device": device, "requires_grad": requires_grad}
+    if stride is not None:
+        sub_kw["strides"] = tuple(stride)
+    return make_sub(cls, tuple(shape), **sub_kw)
+
+
+class RemoteData(torch.Tensor):
+    """Non-traceable inner tensor carrying a worker handle through AOTAutograd."""
+
+    handle_ref: _Handle
+    handle: int
+    session: RemoteSession
+
+    @staticmethod
+    def __new__(
+        cls: type[RemoteData],
+        handle_ref: _Handle,
+        shape: tuple[int, ...],
+        dtype: torch.dtype,
+        stride: tuple[int, ...] | None = None,
+    ) -> RemoteData:
+        # Use zero-storage device="cpu" so AOTAutograd uses AutogradCPU rather than AutogradMeta,
+        # preserving CompositeImplicitAutograd decompositions such as mse_loss and cross_entropy.
+        tensor = cast(RemoteData, _make_wrapper_tensor(cls, shape, dtype, "cpu", stride=stride))
+        tensor.handle_ref, tensor.handle, tensor.session = handle_ref, handle_ref.handle, handle_ref.session
+        return tensor
+
+    def __init__(
+        self, handle_ref: _Handle, shape: tuple[int, ...], dtype: torch.dtype, stride: tuple[int, ...] | None = None
+    ) -> None:
+        del handle_ref, shape, dtype, stride
+
+    def __coerce_same_metadata_as_tangent__(
+        self, expected_metadata: object, expected_type: type | None = None
+    ) -> RemoteData | None:
+        return self if expected_metadata is None and expected_type in (None, torch.Tensor, RemoteData) else None
+
+    @classmethod
+    def __torch_dispatch__(  # pyright: ignore[reportIncompatibleMethodOverride]
+        cls, func: Any, types: tuple[type, ...], args: tuple[object, ...] = (), kwargs: Mapping[str, object] | None = None
+    ) -> object:
+        kw = kwargs or {}
+        session = _find_data_session((args, kw))
+        return NotImplemented if session is None else dispatch_remote_data(session, func, args, kw)
+
+
+def _find_data_session(value: object) -> RemoteSession | None:
+    return next((item.session for item in pytree.tree_leaves(value) if isinstance(item, RemoteData)), None)
+
+
+def _wrap_remote_data(v: object) -> object:
+    return RemoteTensor.from_data(v) if isinstance(v, RemoteData) else v
+
+
+def _unwrap_remote_data(v: object) -> object:
+    return v.remote_data if isinstance(v, RemoteTensor) and not v.is_fake else v
+
+
+def dispatch_remote_data(
+    session: RemoteSession, func: Any, args: tuple[object, ...], kwargs: Mapping[str, object]
+) -> object:
+    """Dispatches an ATen op on unwrapped RemoteData tensors via the remote session."""
+    if (fake_mode := detect_fake_mode()) is not None:
+        def _to_fake(v: object) -> object:
+            return fake_mode.from_tensor(v) if isinstance(v, RemoteData) else v
+
+        return func(
+            *cast(tuple[object, ...], pytree.tree_map(_to_fake, args)),
+            **cast(dict[str, object], pytree.tree_map(_to_fake, dict(kwargs))),
+        )
+    w_args = cast(tuple[object, ...], pytree.tree_map(_wrap_remote_data, args))
+    w_kw = cast(dict[str, object], pytree.tree_map(_wrap_remote_data, dict(kwargs)))
+    if (dev := target_device(func, w_args, w_kw)) is not None and dev.type in ("meta", "cpu"):
+        w_args, w_kw = rewrite_device_arg(func, w_args, w_kw, session.device)
+    return pytree.tree_map(_unwrap_remote_data, _dispatch_aten(session, func, w_args, w_kw))
+
+
 def _dispatch_fake(
     func: Any,
     args: tuple[object, ...],
@@ -478,40 +568,30 @@ def _dispatch_fake(
     first: RemoteTensor,
 ) -> object:
     session = first.session
-    fake_mode = maybe_get_fake_mode(first._elem) or detect_fake_mode()  # pyright: ignore[reportPrivateUsage]
+    fake_elem = first._elem  # pyright: ignore[reportPrivateUsage]
+    fake_mode = maybe_get_fake_mode(fake_elem) or detect_fake_mode()
+    fake_dev = fake_elem.device if not isinstance(fake_elem, RemoteData) else torch.device("cpu")
 
     def _unwrap(value: object) -> object:
         if isinstance(value, RemoteTensor):
             elem = value._elem  # pyright: ignore[reportPrivateUsage]
-            return fake_mode.from_tensor(elem) if not is_fake_tensor(elem) and fake_mode is not None else elem
-        if isinstance(value, torch.Tensor) and is_fake_tensor(value) and value.device.type == session.device.type:
-            return value.to("meta")
+            return fake_mode.from_tensor(elem) if isinstance(elem, RemoteData) and fake_mode is not None else elem
+        if isinstance(value, torch.Tensor) and value.device.type == session.device.type:
+            return value.to(fake_dev)
         return value
 
     u_args = cast(tuple[object, ...], pytree.tree_map(_unwrap, args))
     u_kw = cast(dict[str, object], pytree.tree_map(_unwrap, dict(kwargs)))
     if (dev := target_device(func, u_args, u_kw)) is not None and dev.type == session.device.type:
-        u_args, u_kw = rewrite_device_arg(func, u_args, u_kw, torch.device("meta"))
+        u_args, u_kw = rewrite_device_arg(func, u_args, u_kw, fake_dev)
     out = func(*u_args, **u_kw)
-    mutated = _mutated_target(func, args, kwargs)
-    if (
-        mutated is not None
-        and isinstance(out, torch.Tensor)
-        and out is mutated._elem  # pyright: ignore[reportPrivateUsage]
-        and tuple(out.shape) == tuple(mutated.shape)
-        and tuple(out.stride()) == tuple(mutated.stride())
-        and out.dtype == mutated.dtype
-    ):
-        return mutated
-    return pytree.tree_map(
-        _wrap_fake_meta_fn(session),
-        out,
-    )
+    wrapped = pytree.tree_map(_wrap_fake_fn(session, fake_dev), out)
+    return _return_and_correct_aliasing(func, args, kwargs, wrapped) if isinstance(func, torch._ops.OpOverload) else wrapped  # pyright: ignore[reportPrivateUsage]
 
 
-def _wrap_fake_meta_fn(session: RemoteSession) -> Callable[[object], object]:
+def _wrap_fake_fn(session: RemoteSession, fake_dev: torch.device) -> Callable[[object], object]:
     def _wrap(value: object) -> object:
-        return RemoteTensor.from_fake(session, value) if isinstance(value, torch.Tensor) and value.device.type == "meta" else value
+        return RemoteTensor.from_fake(session, value) if isinstance(value, torch.Tensor) and value.device.type == fake_dev.type else value
 
     return _wrap
 
@@ -540,18 +620,9 @@ class RemoteTensor(torch.Tensor):
         stride: tuple[int, ...] | None = None,
     ) -> RemoteTensor:
         # Back with "meta" storage so C++ indexing never opens a local CUDA DeviceGuard on CPU-only hosts.
-        make_sub: Callable[..., RemoteTensor] = getattr(torch.Tensor, "_make_wrapper_subclass")
-        sub_kw: dict[str, object] = {"dtype": dtype, "device": "meta", "requires_grad": requires_grad}
-        if stride is not None:
-            sub_kw["strides"] = stride
-        tensor = make_sub(cls, shape, **sub_kw)
+        tensor = cast(RemoteTensor, _make_wrapper_tensor(cls, shape, dtype, "meta", requires_grad, stride))
         with no_dispatch():
-            elem = (
-                torch.empty_strided(shape, stride, dtype=dtype, device="meta")
-                if stride is not None
-                else torch.empty(shape, dtype=dtype, device="meta")
-            )
-        tensor._elem = elem
+            tensor._elem = RemoteData(handle_ref, shape, dtype, stride=stride)
         tensor.handle_ref, tensor.handle, tensor.session = handle_ref, handle_ref.handle, handle_ref.session
         return tensor
 
@@ -566,6 +637,31 @@ class RemoteTensor(torch.Tensor):
         del handle_ref, shape, dtype, requires_grad, stride
 
     @classmethod
+    def from_data(
+        cls,
+        data: RemoteData,
+        *,
+        outer_size: Sequence[int | torch.SymInt] | None = None,
+        outer_stride: Sequence[int | torch.SymInt] | None = None,
+        requires_grad: bool = False,
+    ) -> RemoteTensor:
+        """Wraps a live RemoteData handle carrier in a RemoteTensor without allocating."""
+        tensor = cast(
+            RemoteTensor,
+            _make_wrapper_tensor(
+                cls,
+                outer_size if outer_size is not None else data.shape,
+                data.dtype,
+                "meta",
+                requires_grad,
+                outer_stride if outer_stride is not None else data.stride(),
+            ),
+        )
+        tensor._elem = data
+        tensor.handle_ref, tensor.handle, tensor.session = data.handle_ref, data.handle, data.session
+        return tensor
+
+    @classmethod
     def from_fake(
         cls,
         session: RemoteSession,
@@ -575,11 +671,17 @@ class RemoteTensor(torch.Tensor):
         outer_stride: Sequence[int | torch.SymInt] | None = None,
     ) -> RemoteTensor:
         """Creates a trace-only RemoteTensor wrapping a FakeTensor without a worker handle."""
-        make_sub: Callable[..., RemoteTensor] = getattr(torch.Tensor, "_make_wrapper_subclass")
-        size = tuple(outer_size) if outer_size is not None else tuple(elem.shape)
-        stride = tuple(outer_stride) if outer_stride is not None else tuple(elem.stride())
-        tensor = make_sub(
-            cls, size, strides=stride, dtype=elem.dtype, device="meta", requires_grad=elem.requires_grad
+        dev = elem.device if elem.device.type in ("meta", "cpu") else torch.device("meta")
+        tensor = cast(
+            RemoteTensor,
+            _make_wrapper_tensor(
+                cls,
+                outer_size if outer_size is not None else elem.shape,
+                elem.dtype,
+                dev,
+                elem.requires_grad,
+                outer_stride if outer_stride is not None else elem.stride(),
+            ),
         )
         tensor._elem = elem
         tensor.handle_ref, tensor.handle, tensor.session = _Handle(session, 0), 0, session
@@ -587,12 +689,18 @@ class RemoteTensor(torch.Tensor):
 
     @property
     def is_fake(self) -> bool:
-        """Returns True when this RemoteTensor wraps a FakeTensor for tracing."""
-        return is_fake_tensor(self._elem)
+        """Returns True when this RemoteTensor wraps a trace or fake tensor without a worker handle."""
+        return not isinstance(self._elem, RemoteData)
 
     @property
     def fake_elem(self) -> torch.Tensor:
         """Returns the inner meta or FakeTensor backing this RemoteTensor."""
+        return self._elem
+
+    @property
+    def remote_data(self) -> RemoteData:
+        """Returns the inner RemoteData handle carrier for a live RemoteTensor."""
+        assert isinstance(self._elem, RemoteData)
         return self._elem
 
     def __tensor_flatten__(self) -> tuple[list[str], tuple[str, str]]:
@@ -613,6 +721,10 @@ class RemoteTensor(torch.Tensor):
             raise RuntimeError(f"remote session {session_id!r} is no longer active")
         elem = inner_tensors["_elem"]
         assert isinstance(elem, torch.Tensor)
+        if isinstance(elem, RemoteData):
+            return cls.from_data(elem, outer_size=outer_size, outer_stride=outer_stride, requires_grad=elem.requires_grad)
+        if isinstance(elem, RemoteTensor) and isinstance(elem._elem, RemoteData):
+            return cls.from_data(elem._elem, outer_size=outer_size, outer_stride=outer_stride, requires_grad=elem.requires_grad)
         return cls.from_fake(session, elem, outer_size=outer_size, outer_stride=outer_stride)
 
     @property
@@ -743,8 +855,18 @@ class _RemoteDispatchMode(TorchDispatchMode):
         self, func: Any, types: tuple[type, ...], args: tuple[object, ...] = (), kwargs: Mapping[str, object] | None = None
     ) -> object:
         kw = kwargs or {}
-        if (first_fake := _fake_remote_for_dispatch(args, kw)) is not None:
+        if detect_fake_mode() is not None:
+            if (first_fake := _fake_remote_for_dispatch(args, kw)) is not None:
+                return _dispatch_fake(func, args, kw, first_fake)
+            if (dev := target_device(func, args, kw)) is not None and _check_remote_device(self._session, dev):
+                fake_dev = torch.device("cpu")
+                u_args, u_kw = rewrite_device_arg(func, args, kw, fake_dev)
+                return pytree.tree_map(_wrap_fake_fn(self._session, fake_dev), func(*u_args, **u_kw))
+            return func(*args, **kw)
+        if (first_fake := _first_fake_remote((args, kw))) is not None:
             return _dispatch_fake(func, args, kw, first_fake)
+        if (data_session := _find_data_session((args, kw))) is not None:
+            return dispatch_remote_data(data_session, func, args, kw)
         if _find_session((args, kw)) is not None or _check_remote_device(self._session, kw.get("device")):
             return _dispatch_aten(self._session, func, args, kw)
         if not str(func).startswith("profiler."):
