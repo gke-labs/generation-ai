@@ -128,7 +128,7 @@ class LowerTest(unittest.TestCase):
             triton_ops.GEMV_ROWS_MAX = 16
             triton_ops.FP4_NATIVE = False
             digest = lower.kernel_digest()
-            self.assertEqual(digest, "e0904ec93185876c")
+            self.assertEqual(digest, "cc59c9393169f61e")
 
             # Outside-segment knobs do not alter the kernel digest.
             triton_ops.ALLREDUCE_BLOCK = 1024
@@ -149,6 +149,7 @@ class LowerTest(unittest.TestCase):
         names = [name for name, _ in sources]
         self.assertEqual(names, sorted(names))
         expected = [
+            "vxpu.kernels._triton_util",
             "vxpu.kernels.fused_add_rmsnorm._triton_kernel",
             "vxpu.kernels.fused_add_rmsnorm.gpu_triton",
             "vxpu.kernels.fused_qk_norm_rope._triton_kernel",

@@ -18,14 +18,6 @@
 import torch
 
 
-def next_pow2(n: int) -> int:
-    """Returns the smallest power of two >= max(1, n)."""
-    p = 1
-    while p < n:
-        p *= 2
-    return p
-
-
 def validate_paged_kv_pool_args(
     op_name: str,
     expected_device: torch.device,

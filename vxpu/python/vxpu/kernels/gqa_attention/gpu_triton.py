@@ -15,56 +15,33 @@
 
 """Fused Triton CUDA FlashDecoding / split-KV variant (gpu_triton) of vxpu::gqa_attention."""
 
-import importlib
 import math
 from typing import Any, cast
 
 import torch
 
 from .. import variant
+from .._triton_util import (
+    launch_device_context,
+    load_triton_kernels,
+    make_triton_applies,
+    next_pow2,
+    register_triton_op,
+    require_cuda_triton,
+    wrap_triton,
+)
 from . import validate_gqa_attention_args
 
 GQA_ATTENTION_MAX_ROWS: int = 8
 GQA_ATTENTION_MAX_HEAD_DIM: int = 256
 _LOG2E: float = 1.0 / math.log(2.0)
 
-_triton: Any = None
-_single_stage_kernel: Any = None
-_split_stage1_kernel: Any = None
-_split_reduce_kernel: Any = None
-try:
-    _triton = importlib.import_module("triton")
-    _kernel_mod: Any = importlib.import_module(f"{__package__}._triton_kernel")
-    _single_stage_kernel = _kernel_mod.gqa_decode_single_stage_kernel
-    _split_stage1_kernel = _kernel_mod.gqa_decode_split_kv_stage1_kernel
-    _split_reduce_kernel = _kernel_mod.gqa_decode_split_kv_reduce_kernel
-except ImportError:
-    _triton = None
-    _single_stage_kernel = None
-    _split_stage1_kernel = None
-    _split_reduce_kernel = None
-
-
-def _next_pow2(n: int) -> int:
-    """Returns the smallest power of two >= max(1, n)."""
-    p = 1
-    while p < n:
-        p *= 2
-    return p
-
-
-def _applies(plan: Any, rows: int = 0, head_dim: int = 0, **_: Any) -> bool:
-    """Returns True when Triton CUDA is available and shape fits decode GQA attention."""
-    return bool(
-        plan["triton"]
-        and rows <= GQA_ATTENTION_MAX_ROWS
-        and head_dim <= GQA_ATTENTION_MAX_HEAD_DIM
-        and _triton is not None
-        and _single_stage_kernel is not None
-        and _split_stage1_kernel is not None
-        and _split_reduce_kernel is not None
-        and torch.cuda.is_available()
-    )
+_single_stage_kernel, _split_stage1_kernel, _split_reduce_kernel = load_triton_kernels(
+    __package__,
+    "gqa_decode_single_stage_kernel",
+    "gqa_decode_split_kv_stage1_kernel",
+    "gqa_decode_split_kv_reduce_kernel",
+)
 
 
 def _select_launch_config(
@@ -75,7 +52,7 @@ def _select_launch_config(
     s_max: int,
 ) -> tuple[int, int, int, int, int]:
     """Selects (block_qm, block_n, num_splits, num_warps, num_stages) tuned for L4."""
-    block_qm = min(64, max(16, _next_pow2(group_size * seq_len)))
+    block_qm = min(64, next_pow2(group_size * seq_len, minimum=16))
     block_n = 32
     max_blocks = (s_max + block_n - 1) // block_n
     if s_max <= 64 or max_blocks <= 2:
@@ -109,10 +86,9 @@ def _launch_gqa_attention(
     """Launches single-stage or FlashDecoding split-KV Triton kernels into out."""
     if _single_stage_kernel is None or _split_stage1_kernel is None or _split_reduce_kernel is None:
         raise RuntimeError("Triton is not available")
-    wrap_triton: Any = getattr(torch.library, "wrap_triton")
     group_size = hq // hkv
-    bd = max(16, _next_pow2(head_dim))
-    m_pad = _next_pow2(seq_len)
+    bd = next_pow2(head_dim, minimum=16)
+    m_pad = next_pow2(seq_len)
     block_qm, block_n, num_splits, num_warps, num_stages = _select_launch_config(
         bsz, hkv, group_size, seq_len, s_max
     )
@@ -121,7 +97,7 @@ def _launch_gqa_attention(
     is_fp32 = q.dtype == torch.float32
 
     if num_splits == 1:
-        k_single: Any = wrap_triton(_single_stage_kernel) if traced else _single_stage_kernel
+        k_single: Any = wrap_triton(_single_stage_kernel, traced=traced)
         k_single[(bsz * hkv, qm_tiles)](
             q,
             k_cache,
@@ -158,9 +134,9 @@ def _launch_gqa_attention(
 
     mid_o = torch.empty((bsz, hq, seq_len, num_splits, head_dim), dtype=torch.float32, device=q.device)
     mid_lse = torch.empty((bsz, hq, seq_len, num_splits), dtype=torch.float32, device=q.device)
-    split_pad = _next_pow2(num_splits)
+    split_pad = next_pow2(num_splits)
 
-    k_stage1: Any = wrap_triton(_split_stage1_kernel) if traced else _split_stage1_kernel
+    k_stage1: Any = wrap_triton(_split_stage1_kernel, traced=traced)
     k_stage1[(bsz * hkv, num_splits, qm_tiles)](
         q,
         k_cache,
@@ -200,7 +176,7 @@ def _launch_gqa_attention(
         num_stages=num_stages,
     )
 
-    k_reduce: Any = wrap_triton(_split_reduce_kernel) if traced else _split_reduce_kernel
+    k_reduce: Any = wrap_triton(_split_reduce_kernel, traced=traced)
     k_reduce[(bsz * hq, seq_len)](
         mid_o,
         mid_lse,
@@ -239,10 +215,7 @@ def _run_gqa_attention(
     traced: bool = False,
 ) -> torch.Tensor:
     """Validates inputs and executes fused GQA decode attention eagerly or via wrap_triton."""
-    if _single_stage_kernel is None:
-        raise RuntimeError("Triton is not available")
-    if not q.is_cuda:
-        raise ValueError(f"gpu_triton requires CUDA tensors, got {q.device}")
+    require_cuda_triton(q, _single_stage_kernel, _split_stage1_kernel, _split_reduce_kernel)
 
     bsz, hq, hkv, seq_len, s_max, head_dim = validate_gqa_attention_args(
         q, k_cache, v_cache, cache_position, scale
@@ -261,7 +234,7 @@ def _run_gqa_attention(
     if seq_len == 0:
         return out
 
-    if traced or q.device.index == torch.cuda.current_device():
+    with launch_device_context(q.device, traced=traced):
         _launch_gqa_attention(
             q_in,
             k_in,
@@ -277,38 +250,18 @@ def _run_gqa_attention(
             head_dim,
             traced=traced,
         )
-    else:
-        with torch.cuda.device(q.device):
-            _launch_gqa_attention(
-                q_in,
-                k_in,
-                v_in,
-                pos_in,
-                out,
-                scale,
-                bsz,
-                hq,
-                hkv,
-                seq_len,
-                s_max,
-                head_dim,
-                traced=False,
-            )
     return out
 
 
-if _triton is not None:
-    _triton_op: Any = getattr(torch.library, "triton_op")
-
-    @_triton_op("vxpu_triton::gqa_attention", mutates_args=())
-    def _gqa_attention_triton_op(
-        q: torch.Tensor,
-        k_cache: torch.Tensor,
-        v_cache: torch.Tensor,
-        cache_position: torch.Tensor,
-        scale: float,
-    ) -> torch.Tensor:
-        return _run_gqa_attention(q, k_cache, v_cache, cache_position, scale, traced=True)
+@register_triton_op("vxpu_triton::gqa_attention")
+def _gqa_attention_triton_op(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    cache_position: torch.Tensor,
+    scale: float,
+) -> torch.Tensor:
+    return _run_gqa_attention(q, k_cache, v_cache, cache_position, scale, traced=True)
 
 
 @variant(
@@ -316,7 +269,13 @@ if _triton is not None:
         "fused Triton CUDA FlashDecoding split-KV GQA decode attention over static KV caches "
         f"(M <= {GQA_ATTENTION_MAX_ROWS})"
     ),
-    applies=_applies,
+    applies=make_triton_applies(
+        _single_stage_kernel,
+        _split_stage1_kernel,
+        _split_reduce_kernel,
+        max_rows=GQA_ATTENTION_MAX_ROWS,
+        max_head_dim=GQA_ATTENTION_MAX_HEAD_DIM,
+    ),
 )
 def gpu_triton(
     q: torch.Tensor,

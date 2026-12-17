@@ -15,44 +15,25 @@
 
 """Fused Triton CUDA MoE router top-k softmax variant (gpu_triton) of vxpu::moe_topk_softmax."""
 
-import importlib
 from typing import Any, cast
 
 import torch
 
 from .. import variant
+from .._triton_util import (
+    launch_device_context,
+    load_triton_kernel,
+    make_triton_applies,
+    next_pow2,
+    register_triton_op,
+    require_cuda_triton,
+    wrap_triton,
+)
 from . import validate_moe_topk_softmax_args
 
 MOE_TOPK_SOFTMAX_MAX_ROWS: int = 8
 
-_triton: Any = None
-_kernel: Any = None
-try:
-    _triton = importlib.import_module("triton")
-    _kernel_mod: Any = importlib.import_module(f"{__package__}._triton_kernel")
-    _kernel = _kernel_mod.moe_topk_softmax_kernel
-except ImportError:
-    _triton = None
-    _kernel = None
-
-
-def _applies(plan: Any, rows: int = 0, **_: Any) -> bool:
-    """Returns True when Triton CUDA is available and row count fits decode routing."""
-    return bool(
-        plan["triton"]
-        and rows <= MOE_TOPK_SOFTMAX_MAX_ROWS
-        and _triton is not None
-        and _kernel is not None
-        and torch.cuda.is_available()
-    )
-
-
-def _next_pow2(n: int, minimum: int = 16) -> int:
-    """Returns the smallest power of two >= max(n, minimum)."""
-    p = minimum
-    while p < n:
-        p *= 2
-    return p
+_kernel: Any = load_triton_kernel(__package__, "moe_topk_softmax_kernel")
 
 
 def _launch_moe_topk_softmax(
@@ -69,10 +50,9 @@ def _launch_moe_topk_softmax(
     """Launches the fused router top-k softmax Triton kernel."""
     if _kernel is None:
         raise RuntimeError("Triton is not available")
-    wrap_triton: Any = getattr(torch.library, "wrap_triton")
-    kernel: Any = wrap_triton(_kernel) if traced else _kernel
-    block_e = _next_pow2(num_experts, minimum=16)
-    k_pad = _next_pow2(top_k, minimum=16)
+    kernel: Any = wrap_triton(_kernel, traced=traced)
+    block_e = next_pow2(num_experts, minimum=16)
+    k_pad = next_pow2(top_k, minimum=16)
     num_warps = 1 if block_e <= 256 else (2 if block_e <= 512 else 4)
     kernel[(rows,)](
         logits2,
@@ -95,10 +75,7 @@ def _run_moe_topk_softmax(
     traced: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Validates inputs and runs fused router top-k softmax eagerly or through wrap_triton."""
-    if _kernel is None:
-        raise RuntimeError("Triton is not available")
-    if not logits.is_cuda:
-        raise ValueError(f"gpu_triton requires CUDA tensors, got {logits.device}")
+    require_cuda_triton(logits, _kernel)
 
     num_experts = validate_moe_topk_softmax_args(logits, top_k, renormalize)
     out_shape = tuple(logits.shape[:-1]) + (top_k,)
@@ -112,24 +89,18 @@ def _run_moe_topk_softmax(
     if rows == 0:
         return weights.reshape(out_shape), ids.reshape(out_shape)
 
-    if traced or logits.device.index == torch.cuda.current_device():
+    with launch_device_context(logits.device, traced=traced):
         _launch_moe_topk_softmax(logits2, weights, ids, rows, num_experts, top_k, renormalize, traced=traced)
-    else:
-        with torch.cuda.device(logits.device):
-            _launch_moe_topk_softmax(logits2, weights, ids, rows, num_experts, top_k, renormalize, traced=False)
     return weights.reshape(out_shape), ids.reshape(out_shape)
 
 
-if _triton is not None:
-    _triton_op: Any = getattr(torch.library, "triton_op")
-
-    @_triton_op("vxpu_triton::moe_topk_softmax", mutates_args=())
-    def _moe_topk_softmax_triton_op(
-        logits: torch.Tensor,
-        top_k: int,
-        renormalize: bool,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        return _run_moe_topk_softmax(logits, top_k, renormalize, traced=True)
+@register_triton_op("vxpu_triton::moe_topk_softmax")
+def _moe_topk_softmax_triton_op(
+    logits: torch.Tensor,
+    top_k: int,
+    renormalize: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return _run_moe_topk_softmax(logits, top_k, renormalize, traced=True)
 
 
 @variant(
@@ -137,7 +108,7 @@ if _triton is not None:
         "fused Triton CUDA MoE router fp32 softmax, deterministic top-k selection, "
         f"and optional weight renormalization for decode (M <= {MOE_TOPK_SOFTMAX_MAX_ROWS})"
     ),
-    applies=_applies,
+    applies=make_triton_applies(_kernel, max_rows=MOE_TOPK_SOFTMAX_MAX_ROWS),
 )
 def gpu_triton(
     logits: torch.Tensor,

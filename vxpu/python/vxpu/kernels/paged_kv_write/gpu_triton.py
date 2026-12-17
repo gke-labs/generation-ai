@@ -15,37 +15,25 @@
 
 """Fused Triton CUDA scatter variant (gpu_triton) of vxpu::paged_kv_write."""
 
-import importlib
 from typing import Any
 
 import torch
 
 from .. import variant
-from .._paged_kv import next_pow2
+from .._triton_util import (
+    launch_device_context,
+    load_triton_kernel,
+    make_triton_applies,
+    next_pow2,
+    register_triton_op,
+    require_cuda_triton,
+    wrap_triton,
+)
 from . import validate_paged_kv_write_args
 
 PAGED_KV_WRITE_MAX_HEAD_DIM: int = 256
 
-_triton: Any = None
-_write_kernel: Any = None
-try:
-    _triton = importlib.import_module("triton")
-    _kernel_mod: Any = importlib.import_module(f"{__package__}._triton_kernel")
-    _write_kernel = _kernel_mod.paged_kv_write_kernel
-except ImportError:
-    _triton = None
-    _write_kernel = None
-
-
-def _applies(plan: Any, head_dim: int = 0, **_: Any) -> bool:
-    """Returns True when Triton CUDA is available and head_dim fits paged_kv_write."""
-    return bool(
-        plan["triton"]
-        and head_dim <= PAGED_KV_WRITE_MAX_HEAD_DIM
-        and _triton is not None
-        and _write_kernel is not None
-        and torch.cuda.is_available()
-    )
+_write_kernel: Any = load_triton_kernel(__package__, "paged_kv_write_kernel")
 
 
 def _launch_paged_kv_write(
@@ -68,9 +56,8 @@ def _launch_paged_kv_write(
     """Launches the fused Triton K/V scatter kernel into k_pool and v_pool."""
     if _write_kernel is None:
         raise RuntimeError("Triton is not available")
-    wrap_triton: Any = getattr(torch.library, "wrap_triton")
-    kernel: Any = wrap_triton(_write_kernel) if traced else _write_kernel
-    bd = max(16, next_pow2(head_dim))
+    kernel: Any = wrap_triton(_write_kernel, traced=traced)
+    bd = next_pow2(head_dim, minimum=16)
     kernel[(seq_len, bsz * hkv)](
         k,
         v,
@@ -115,10 +102,7 @@ def _run_paged_kv_write(
     traced: bool = False,
 ) -> None:
     """Validates inputs and scatters K/V tokens into paged KV pools on CUDA."""
-    if _write_kernel is None:
-        raise RuntimeError("Triton is not available")
-    if not k.is_cuda:
-        raise ValueError(f"gpu_triton requires CUDA tensors, got {k.device}")
+    require_cuda_triton(k, _write_kernel)
 
     bsz, hkv, seq_len, num_pages, page_size, max_blocks, head_dim = validate_paged_kv_write_args(
         k, v, k_pool, v_pool, block_table, cache_position
@@ -135,7 +119,7 @@ def _run_paged_kv_write(
     pos_in = cache_position if cache_position.is_contiguous() else cache_position.contiguous()
     s_cap = max_blocks * page_size
 
-    if traced or k.device.index == torch.cuda.current_device():
+    with launch_device_context(k.device, traced=traced):
         _launch_paged_kv_write(
             k_in,
             v_in,
@@ -152,44 +136,23 @@ def _run_paged_kv_write(
             head_dim,
             traced=traced,
         )
-    else:
-        with torch.cuda.device(k.device):
-            _launch_paged_kv_write(
-                k_in,
-                v_in,
-                k_pool,
-                v_pool,
-                block_table,
-                pos_in,
-                bsz,
-                hkv,
-                seq_len,
-                num_pages,
-                page_size,
-                s_cap,
-                head_dim,
-                traced=False,
-            )
 
 
-if _triton is not None:
-    _triton_op: Any = getattr(torch.library, "triton_op")
-
-    @_triton_op("vxpu_triton::paged_kv_write", mutates_args=("k_pool", "v_pool"))
-    def _paged_kv_write_triton_op(
-        k: torch.Tensor,
-        v: torch.Tensor,
-        k_pool: torch.Tensor,
-        v_pool: torch.Tensor,
-        block_table: torch.Tensor,
-        cache_position: torch.Tensor,
-    ) -> None:
-        _run_paged_kv_write(k, v, k_pool, v_pool, block_table, cache_position, traced=True)
+@register_triton_op("vxpu_triton::paged_kv_write", mutates_args=("k_pool", "v_pool"))
+def _paged_kv_write_triton_op(
+    k: torch.Tensor,
+    v: torch.Tensor,
+    k_pool: torch.Tensor,
+    v_pool: torch.Tensor,
+    block_table: torch.Tensor,
+    cache_position: torch.Tensor,
+) -> None:
+    _run_paged_kv_write(k, v, k_pool, v_pool, block_table, cache_position, traced=True)
 
 
 @variant(
     when="fused Triton CUDA kernel that scatters K and V tokens into paged KV pool slots in one launch",
-    applies=_applies,
+    applies=make_triton_applies(_write_kernel, max_head_dim=PAGED_KV_WRITE_MAX_HEAD_DIM),
 )
 def gpu_triton(
     k: torch.Tensor,

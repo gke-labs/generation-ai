@@ -15,49 +15,28 @@
 
 """Fused Triton CUDA grouped INT4 MoE variant (gpu_triton) of vxpu::int4_moe."""
 
-import importlib
 from typing import Any, cast
 
 import torch
 
 from .. import variant
+from .._triton_util import (
+    largest_pow2_divisor,
+    launch_device_context,
+    load_triton_kernels,
+    make_triton_applies,
+    register_triton_op,
+    require_cuda_triton,
+    wrap_triton,
+)
 from ..int4_moe_swiglu.gpu_triton import launch_int4_moe_swiglu
 from . import validate_int4_moe_args
 
 INT4_MOE_MAX_ROWS: int = 8
 
-_triton: Any = None
-_down_proj_kernel: Any = None
-_reduce_kernel: Any = None
-try:
-    _triton = importlib.import_module("triton")
-    _kernel_mod: Any = importlib.import_module(f"{__package__}._triton_kernel")
-    _down_proj_kernel = _kernel_mod.int4_moe_down_proj_kernel
-    _reduce_kernel = _kernel_mod.int4_moe_reduce_kernel
-except ImportError:
-    _triton = None
-    _down_proj_kernel = None
-    _reduce_kernel = None
-
-
-def _applies(plan: Any, rows: int = 0, **_: Any) -> bool:
-    """Returns True when Triton CUDA is available and row count fits decode MoE."""
-    return bool(
-        plan["triton"]
-        and rows <= INT4_MOE_MAX_ROWS
-        and _triton is not None
-        and _down_proj_kernel is not None
-        and _reduce_kernel is not None
-        and torch.cuda.is_available()
-    )
-
-
-def _largest_pow2_divisor(n: int, cap: int) -> int:
-    """Returns the largest power of two <= cap that divides n."""
-    p = 1
-    while p * 2 <= cap and n % (p * 2) == 0:
-        p *= 2
-    return p
+_down_proj_kernel, _reduce_kernel = load_triton_kernels(
+    __package__, "int4_moe_down_proj_kernel", "int4_moe_reduce_kernel"
+)
 
 
 def _launch_int4_moe(
@@ -86,9 +65,8 @@ def _launch_int4_moe(
     traced: bool = False,
 ) -> None:
     """Launches fused gate+up+SwiGLU, parallel weighted down projection, and atomic-free reduction."""
-    wrap_triton: Any = getattr(torch.library, "wrap_triton")
-    down_proj_kernel: Any = wrap_triton(_down_proj_kernel) if traced else _down_proj_kernel
-    reduce_kernel: Any = wrap_triton(_reduce_kernel) if traced else _reduce_kernel
+    down_proj_kernel: Any = wrap_triton(_down_proj_kernel, traced=traced)
+    reduce_kernel: Any = wrap_triton(_reduce_kernel, traced=traced)
 
     pairs = M * top_k
     h = torch.empty((pairs, I), dtype=torch.float32, device=x2.device)
@@ -115,7 +93,7 @@ def _launch_int4_moe(
 
     partial = torch.empty((pairs, K), dtype=torch.float32, device=x2.device)
     bn = 64
-    bk_pack_i = _largest_pow2_divisor(group_pack_i, 16)
+    bk_pack_i = largest_pow2_divisor(group_pack_i, 16)
     down_proj_kernel[((K + bn - 1) // bn, pairs)](
         h,
         ids_flat,
@@ -163,10 +141,7 @@ def _run_int4_moe(
     traced: bool = False,
 ) -> torch.Tensor:
     """Validates inputs and executes fused grouped INT4 MoE eagerly or through wrap_triton."""
-    if _down_proj_kernel is None or _reduce_kernel is None:
-        raise RuntimeError("Triton is not available")
-    if not x.is_cuda:
-        raise ValueError(f"gpu_triton requires CUDA tensors, got {x.device}")
+    require_cuda_triton(x, _down_proj_kernel, _reduce_kernel)
 
     E, K, I, top_k, n_groups_k, group_size_k, n_groups_i, group_size_i = validate_int4_moe_args(
         x,
@@ -212,7 +187,7 @@ def _run_int4_moe(
     group_pack_k = group_size_k >> 3
     group_pack_i = group_size_i >> 3
 
-    if traced or x.device.index == torch.cuda.current_device():
+    with launch_device_context(x.device, traced=traced):
         _launch_int4_moe(
             x2,
             ids_flat,
@@ -238,69 +213,39 @@ def _run_int4_moe(
             group_pack_i,
             traced=traced,
         )
-    else:
-        with torch.cuda.device(x.device):
-            _launch_int4_moe(
-                x2,
-                ids_flat,
-                weights_flat,
-                gate_qw,
-                gate_sc,
-                gate_qz,
-                up_qw,
-                up_sc,
-                up_qz,
-                down_qw,
-                down_sc,
-                down_qz,
-                y,
-                M,
-                E,
-                K,
-                I,
-                top_k,
-                n_groups_k,
-                group_pack_k,
-                n_groups_i,
-                group_pack_i,
-                traced=False,
-            )
     return y if is_2d else y.reshape(x.shape)
 
 
-if _triton is not None:
-    _triton_op: Any = getattr(torch.library, "triton_op")
-
-    @_triton_op("vxpu_triton::int4_moe", mutates_args=())
-    def _int4_moe_triton_op(
-        x: torch.Tensor,
-        topk_ids: torch.Tensor,
-        topk_weights: torch.Tensor,
-        gate_qweight: torch.Tensor,
-        gate_scales: torch.Tensor,
-        gate_qzeros: torch.Tensor,
-        up_qweight: torch.Tensor,
-        up_scales: torch.Tensor,
-        up_qzeros: torch.Tensor,
-        down_qweight: torch.Tensor,
-        down_scales: torch.Tensor,
-        down_qzeros: torch.Tensor,
-    ) -> torch.Tensor:
-        return _run_int4_moe(
-            x,
-            topk_ids,
-            topk_weights,
-            gate_qweight,
-            gate_scales,
-            gate_qzeros,
-            up_qweight,
-            up_scales,
-            up_qzeros,
-            down_qweight,
-            down_scales,
-            down_qzeros,
-            traced=True,
-        )
+@register_triton_op("vxpu_triton::int4_moe")
+def _int4_moe_triton_op(
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    gate_qweight: torch.Tensor,
+    gate_scales: torch.Tensor,
+    gate_qzeros: torch.Tensor,
+    up_qweight: torch.Tensor,
+    up_scales: torch.Tensor,
+    up_qzeros: torch.Tensor,
+    down_qweight: torch.Tensor,
+    down_scales: torch.Tensor,
+    down_qzeros: torch.Tensor,
+) -> torch.Tensor:
+    return _run_int4_moe(
+        x,
+        topk_ids,
+        topk_weights,
+        gate_qweight,
+        gate_scales,
+        gate_qzeros,
+        up_qweight,
+        up_scales,
+        up_qzeros,
+        down_qweight,
+        down_scales,
+        down_qzeros,
+        traced=True,
+    )
 
 
 @variant(
@@ -308,7 +253,7 @@ if _triton is not None:
         "fused Triton CUDA grouped INT4 MoE unpacking gate/up/down weights in registers "
         f"for decode (M <= {INT4_MOE_MAX_ROWS})"
     ),
-    applies=_applies,
+    applies=make_triton_applies(_down_proj_kernel, _reduce_kernel, max_rows=INT4_MOE_MAX_ROWS),
 )
 def gpu_triton(
     x: torch.Tensor,

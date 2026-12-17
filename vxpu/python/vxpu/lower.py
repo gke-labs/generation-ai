@@ -323,13 +323,17 @@ def _lowerable_kernel_sources() -> list[tuple[str, bytes]]:
                 if spec is not None and spec.origin is not None and os.path.isfile(spec.origin):
                     with open(spec.origin, "rb") as f:
                         seen[kern_name] = f.read()
+    util_name = "vxpu.kernels._triton_util"
+    if any(name.startswith("vxpu.kernels.") for name in seen):
+        util_mod = sys.modules.get(util_name) or importlib.import_module(util_name)
+        seen[util_name] = inspect.getsource(util_mod).encode()
     return sorted(seen.items())
 
 
 def kernel_digest() -> str:
     """Returns a 16-hex-digit SHA256 digest of triton_ops, all lowerable
-    kernel implementation and backing _triton_kernel modules, and the
-    sorted in-segment knobs from effective_knobs()."""
+    kernel implementation, shared Triton utility, and backing _triton_kernel
+    modules, and the sorted in-segment knobs from effective_knobs()."""
     h = hashlib.sha256(inspect.getsource(triton_ops).encode())
     for mod_name, src in _lowerable_kernel_sources():
         h.update(f"\n# {mod_name}\n".encode())
