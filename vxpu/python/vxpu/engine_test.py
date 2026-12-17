@@ -526,6 +526,7 @@ class EngineTensorWorkerConvergenceTest(unittest.TestCase):
                 # Compile the decode segment into a .pt2 package and build a PlanFile for it.
                 aoti_cache = os.path.join(td, "aoti_cache")
                 os.makedirs(aoti_cache, exist_ok=True)
+                assert ref_eng._decode is not None  # pyright: ignore[reportPrivateUsage]
                 decode_gm: torch.fx.GraphModule = ref_eng._decode  # pyright: ignore[reportPrivateUsage]
                 attr_targets = {
                     n.name: str(n.target) for n in decode_gm.graph.nodes if n.op == "get_attr"
@@ -859,6 +860,451 @@ class EngineTensorWorkerConvergenceTest(unittest.TestCase):
                 channel.close()
                 grpc_server.stop(grace=1)
                 exec_servicer.worker.close()
+
+    def test_staged_modelstore_weights_shared_pinned_and_cleanly_evictable(self) -> None:
+        """Verifies Engine and TensorWorker share staged safetensors storage, pin while serving, and evict cleanly after close."""
+        import json
+        import shutil
+        import grpc
+
+        from . import export as export_mod, worker_memory, worker_pb2, worker_pb2_grpc, worker_server
+        from .fixtures import tiny_qwen3_moe
+
+        prompt = [3, 17, 42, 91]
+        params = engine.SamplingParams(do_sample=False)
+        with tempfile.TemporaryDirectory(prefix="vxpu-shared-weights-") as td:
+            model_dir = tiny_qwen3_moe.write_draft(os.path.join(td, "model"))
+            art_dir = os.path.join(td, "artifact")
+            blob_dir = os.path.join(td, "blobs")
+            spill_dir = os.path.join(td, "spill")
+            os.makedirs(blob_dir)
+            os.makedirs(spill_dir)
+            export_mod.export_artifact(model_dir, art_dir, max_cache_len=32)
+
+            with open(os.path.join(art_dir, "manifest.json"), encoding="utf-8") as f:
+                manifest: dict[str, Any] = json.load(f)
+            with open(os.path.join(art_dir, "binding.json"), encoding="utf-8") as f:
+                binding: dict[str, Any] = json.load(f)
+
+            # Direct local fallback (no blob_dir) establishes reference serving tokens.
+            ref_eng = engine.Engine(art_dir, device="cpu")
+            try:
+                ref_sid = ref_eng.new_session()
+                ref_tokens = [
+                    tok for ev in ref_eng.generate(ref_sid, prompt, 3, params) for tok in ev["token_ids"]
+                ]
+            finally:
+                ref_eng.close()
+
+            # Stage checkpoint safetensors blobs by sha256 as vxpu-agent StageBlobs does.
+            weight_blobs: list[worker_pb2.WeightBlob] = []
+            for sha, entry in manifest["files"].items():
+                src_url = str(entry["source"])
+                self.assertTrue(src_url.startswith("file://"))
+                shutil.copyfile(src_url.removeprefix("file://"), os.path.join(blob_dir, sha))
+                weight_blobs.append(worker_pb2.WeightBlob(sha256=sha, filename=str(entry["name"])))
+
+            bound_count = len(binding["bound"])
+            self.assertGreater(bound_count, 0)
+            bound_bytes = sum(int(ref["length"]) for ref in binding["bound"].values())
+
+            swap_cfg = worker_memory.SwapConfig(
+                device_budget_bytes=bound_bytes,
+                host_budget_bytes=bound_bytes,
+                spill_dir=spill_dir,
+            )
+            server, servicer = worker_server.create_server(
+                max_workers=2,
+                device="cpu",
+                keep_alive_s=0,
+                swap_config=swap_cfg,
+                blob_dir=blob_dir,
+            )
+            port = server.add_insecure_port("127.0.0.1:0")
+            server.start()
+            channel = grpc.insecure_channel(f"127.0.0.1:{port}")
+            stub = worker_pb2_grpc.TensorWorkerStub(channel)
+            eng: engine.Engine | None = None
+            eng2: engine.Engine | None = None
+            try:
+                # 1. Engine loads staged weights first into TensorWorker's shared pool.
+                # worker.blob_dir must take precedence over a stale VXPU_BLOB_DIR env var.
+                other_blob_dir = os.path.join(td, "other_blobs")
+                os.makedirs(other_blob_dir)
+                with mock.patch.dict(os.environ, {"VXPU_BLOB_DIR": other_blob_dir}):
+                    eng = engine.Engine(art_dir, device="cpu", worker=servicer)
+                s1 = eng.new_session()
+                h1 = eng.session_handles(s1)
+                got_tokens = [
+                    tok for ev in eng.generate(s1, prompt, 3, params) for tok in ev["token_ids"]
+                ]
+                self.assertEqual(got_tokens, ref_tokens)
+
+                stats_after_engine = servicer.memory.stats()
+                self.assertEqual(stats_after_engine.shared_device_weights, bound_count)
+
+                # 2. Co-located TensorWorker session calling LoadModelWeights reuses resident storage.
+                co_sid = stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+                load_resp = stub.LoadModelWeights(
+                    worker_pb2.LoadModelWeightsRequest(
+                        session_id=co_sid,
+                        artifact="org/tiny-draft:main",
+                        blobs=weight_blobs,
+                    )
+                )
+                co_handles = {w.name: int(w.tensor.handle) for w in load_resp.weights}
+                stats_after_co = servicer.memory.stats()
+                self.assertEqual(stats_after_co.shared_device_weights, bound_count)
+                self.assertEqual(stats_after_co.device_bytes, stats_after_engine.device_bytes)
+
+                sample_fqn = next(fqn for fqn in binding["bound"] if fqn in co_handles)
+                eng_ptr = eng.shared[sample_fqn].untyped_storage().data_ptr()
+                s1_ptr = servicer.memory.get_resident(s1, h1["weights"][sample_fqn]).untyped_storage().data_ptr()
+                co_ptr = servicer.memory.get_resident(co_sid, co_handles[sample_fqn]).untyped_storage().data_ptr()
+                self.assertEqual(eng_ptr, co_ptr)
+                self.assertEqual(s1_ptr, co_ptr)
+                expected_sample = eng.shared[sample_fqn].clone()
+                sample_ref = weakref.ref(eng.shared[sample_fqn])
+
+                # 3. Memory pressure while Engine is serving must not evict pinned shared weights.
+                pressure = torch.ones((max(bound_bytes // 4, 64),), dtype=torch.float32)
+                stub.PutTensor(
+                    worker_pb2.PutTensorRequest(
+                        session_id=co_sid,
+                        shape=list(pressure.shape),
+                        dtype="float32",
+                        data=worker_server.tensor_to_bytes(pressure),
+                    )
+                )
+                self.assertEqual(servicer.memory.stats().clean_evictions, 0)
+                self.assertEqual(servicer.memory.stats().shared_device_weights, bound_count)
+
+                # 4. Closing Engine unpins and drops direct references so co_sid can cleanly
+                # evict to Tier.BLOB and reclaim memory even while eng is still referenced.
+                eng.close()
+                self.assertEqual(eng.shared, {})
+                servicer.memory.spill_session(co_sid)
+                gc.collect()
+                self.assertIsNone(sample_ref())
+                eng = None
+                stats_evicted = servicer.memory.stats()
+                self.assertGreaterEqual(stats_evicted.clean_evictions, bound_count)
+                self.assertEqual(stats_evicted.shared_device_weights, 0)
+
+                fetched = stub.GetTensor(
+                    worker_pb2.GetTensorRequest(session_id=co_sid, handle=co_handles[sample_fqn])
+                )
+                got_tensor = worker_server.bytes_to_tensor(
+                    fetched.data, list(fetched.tensor.shape), fetched.tensor.dtype, torch.device("cpu")
+                )
+                self.assertTrue(torch.equal(got_tensor, expected_sample))
+                self.assertGreaterEqual(servicer.memory.stats().faults_from_blob, 1)
+
+                # 5. Reverse order: Engine loading after co_sid already resident reuses weights with 0 disk bytes.
+                for handle in co_handles.values():
+                    servicer.memory.get_resident(co_sid, handle)
+                eng2 = engine.Engine(art_dir, device="cpu", worker=servicer)
+                self.assertEqual(eng2.bytes_fetched, 0)
+                self.assertEqual(
+                    eng2.shared[sample_fqn].untyped_storage().data_ptr(),
+                    servicer.memory.get_resident(co_sid, co_handles[sample_fqn]).untyped_storage().data_ptr(),
+                )
+                s2 = eng2.new_session()
+                got_tokens2 = [
+                    tok for ev in eng2.generate(s2, prompt, 3, params) for tok in ev["token_ids"]
+                ]
+                self.assertEqual(got_tokens2, ref_tokens)
+            finally:
+                if eng2 is not None:
+                    eng2.close()
+                if eng is not None:
+                    eng.close()
+                channel.close()
+                server.stop(grace=1)
+                servicer.close()
+
+    def test_staged_shared_weights_preserve_casts_views_and_spmd_sharding(self) -> None:
+        """Verifies dtype casts, byte views, and TPU SPMD sharding never mutate shared read-only weights in place."""
+        import hashlib
+        import json
+        import struct
+
+        from . import worker_pb2, worker_server
+
+        class _CastAndViewModule(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.w_cast = torch.nn.Parameter(torch.zeros((2, 3), dtype=torch.float32), requires_grad=False)
+                self.w_bytes = torch.nn.Parameter(torch.zeros((2, 3), dtype=torch.uint8), requires_grad=False)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return x + self.w_cast.sum() + self.w_bytes.to(torch.float32).sum()
+
+        w_cast_ckpt = torch.tensor([[1.5, -2.0, 0.25], [3.0, 0.5, -1.25]], dtype=torch.float16)
+        w_bytes_ckpt = torch.tensor([[-1, 0, 127], [-128, 42, -5]], dtype=torch.int8)
+
+        with tempfile.TemporaryDirectory(prefix="vxpu-cast-shard-") as td:
+            blob_dir = os.path.join(td, "blobs")
+            os.makedirs(blob_dir)
+            cast_raw = worker_server.tensor_to_bytes(w_cast_ckpt)
+            bytes_raw = worker_server.tensor_to_bytes(w_bytes_ckpt)
+            header = {
+                "w_cast": {
+                    "dtype": "F16",
+                    "shape": list(w_cast_ckpt.shape),
+                    "data_offsets": [0, len(cast_raw)],
+                },
+                "w_bytes": {
+                    "dtype": "I8",
+                    "shape": list(w_bytes_ckpt.shape),
+                    "data_offsets": [len(cast_raw), len(cast_raw) + len(bytes_raw)],
+                },
+            }
+            header_bytes = json.dumps(header).encode("utf-8")
+            payload = struct.pack("<Q", len(header_bytes)) + header_bytes + cast_raw + bytes_raw
+            sha = hashlib.sha256(payload).hexdigest()
+            blob_path = os.path.join(blob_dir, sha)
+            with open(blob_path, "wb") as f:
+                f.write(payload)
+
+            data_start = 8 + len(header_bytes)
+            manifest: dict[str, Any] = {
+                "config": {"model_type": "custom_dummy"},
+                "files": {
+                    sha: {
+                        "name": "model.safetensors",
+                        "size": len(payload),
+                        "source": f"file://{blob_path}",
+                    }
+                },
+                "tensors": {},
+            }
+            binding: dict[str, Any] = {
+                "bound": {
+                    "w_cast": {
+                        "file_sha256": sha,
+                        "offset": data_start,
+                        "length": len(cast_raw),
+                        "dtype": "F16",
+                        "shape": list(w_cast_ckpt.shape),
+                    },
+                    "w_bytes": {
+                        "file_sha256": sha,
+                        "offset": data_start + len(cast_raw),
+                        "length": len(bytes_raw),
+                        "dtype": "I8",
+                        "shape": list(w_bytes_ckpt.shape),
+                    },
+                },
+                "stacked": {},
+                "derived": [],
+                "state": [],
+                "unused": [],
+                "aliases": {},
+            }
+            exported = torch.export.export(_CastAndViewModule(), (torch.zeros((1,), dtype=torch.float32),))
+            torch.export.save(exported, os.path.join(td, "decode.pt2"))
+
+            servicer = worker_server.TensorWorkerServicer(
+                default_device="cpu", keep_alive_s=0, blob_dir=blob_dir
+            )
+            try:
+                co_sid, _ = servicer.open_session("cpu")
+                sources = worker_server.inspect_safetensors_blobs(
+                    blob_dir, [worker_pb2.WeightBlob(sha256=sha, filename="model.safetensors")], ()
+                )
+                co_loaded = servicer.load_shared_weights_local(co_sid, sources)
+                co_tensors = {src.tensor_name: t for src, (_, t) in zip(sources, co_loaded)}
+
+                eng_sid, _ = servicer.open_session("cpu", managed=True)
+                handles: dict[str, int] = {}
+                decode_mod, shared_loaded, _, _, _, _, _, _ = engine.load_dense_decode(
+                    td,
+                    manifest,
+                    binding,
+                    {},
+                    "cpu",
+                    worker=servicer,
+                    worker_session_id=eng_sid,
+                    blob_dir=blob_dir,
+                    weight_handles=handles,
+                )
+                state = decode_mod.state_dict()
+                self.assertEqual(state["w_cast"].dtype, torch.float32)
+                self.assertTrue(torch.equal(state["w_cast"], w_cast_ckpt.to(torch.float32)))
+                self.assertEqual(state["w_bytes"].dtype, torch.uint8)
+                self.assertTrue(torch.equal(state["w_bytes"], w_bytes_ckpt.view(torch.uint8)))
+
+                # Shared TensorWorker tensors remain unmutated with their original checkpoint dtypes.
+                self.assertEqual(co_tensors["w_cast"].dtype, torch.float16)
+                self.assertTrue(torch.equal(co_tensors["w_cast"], w_cast_ckpt))
+                self.assertEqual(co_tensors["w_bytes"].dtype, torch.int8)
+                self.assertTrue(torch.equal(co_tensors["w_bytes"], w_bytes_ckpt))
+                self.assertEqual(
+                    shared_loaded["w_cast"].untyped_storage().data_ptr(),
+                    co_tensors["w_cast"].untyped_storage().data_ptr(),
+                )
+                self.assertEqual(
+                    shared_loaded["w_bytes"].untyped_storage().data_ptr(),
+                    co_tensors["w_bytes"].untyped_storage().data_ptr(),
+                )
+
+                # With SPMD sharding active, shard_tensor runs on Engine's private tensors, never on co_sid's shared tensors.
+                sharded_calls: list[tuple[str, int]] = []
+
+                class _FakeSharding:
+                    def shard_tensor(self, name: str, tensor: torch.Tensor) -> None:
+                        sharded_calls.append((name, id(tensor)))
+
+                fake_sharding: Any = _FakeSharding()
+                sharded_handles: dict[str, int] = {}
+                with mock.patch.object(engine.xla_runtime, "sync"):
+                    sharded_mod, _, _, _, _, _, _, _ = engine.load_dense_decode(
+                        td,
+                        manifest,
+                        binding,
+                        {},
+                        "cpu",
+                        sharding=fake_sharding,
+                        worker=servicer,
+                        worker_session_id=eng_sid,
+                        blob_dir=blob_dir,
+                        weight_handles=sharded_handles,
+                    )
+                sharded_names = {name for name, _ in sharded_calls}
+                sharded_ids = {tid for _, tid in sharded_calls}
+                self.assertIn("w_cast", sharded_names)
+                self.assertIn("w_bytes", sharded_names)
+                self.assertNotIn(id(co_tensors["w_cast"]), sharded_ids)
+                self.assertNotIn(id(co_tensors["w_bytes"]), sharded_ids)
+                self.assertEqual(sharded_handles, {})
+                self.assertTrue(torch.equal(sharded_mod.state_dict()["w_cast"], w_cast_ckpt.to(torch.float32)))
+                self.assertTrue(torch.equal(sharded_mod.state_dict()["w_bytes"], w_bytes_ckpt.view(torch.uint8)))
+            finally:
+                servicer.close()
+
+    def test_staged_bound_weights_ignore_unbound_dtypes_duplicates_and_corrupt_shard(self) -> None:
+        """Verifies per-shard inspection ignores unbound unsupported dtypes and cross-shard duplicate names and falls back per shard on header errors."""
+        import hashlib
+        import json
+        import struct
+
+        from . import worker_server
+
+        class _ThreeWeightModule(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.w1 = torch.nn.Parameter(torch.zeros((2,), dtype=torch.float32), requires_grad=False)
+                self.w2 = torch.nn.Parameter(torch.zeros((2,), dtype=torch.float32), requires_grad=False)
+                self.w3 = torch.nn.Parameter(torch.zeros((2,), dtype=torch.float32), requires_grad=False)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return x + self.w1.sum() + self.w2.sum() + self.w3.sum()
+
+        w1_val = torch.tensor([1.0, 2.0], dtype=torch.float32)
+        w2_val = torch.tensor([3.0, 4.0], dtype=torch.float32)
+        w3_val = torch.tensor([5.0, 6.0], dtype=torch.float32)
+        dup_val = torch.tensor([9.0, 10.0], dtype=torch.float32)
+
+        def _make_safetensors(header: dict[str, Any], body: bytes) -> tuple[bytes, int]:
+            hb = json.dumps(header).encode("utf-8")
+            return struct.pack("<Q", len(hb)) + hb + body, 8 + len(hb)
+
+        with tempfile.TemporaryDirectory(prefix="vxpu-shard-fallback-") as td:
+            blob_dir = os.path.join(td, "blobs")
+            os.makedirs(blob_dir)
+
+            # Shard 1: valid bound w1, unbound tensor with unsupported dtype "F4", and unbound "dup".
+            w1_raw = worker_server.tensor_to_bytes(w1_val)
+            dup_raw = worker_server.tensor_to_bytes(dup_val)
+            fp4_raw = b"\x00\x01\x02\x03"
+            s1_payload, s1_data = _make_safetensors(
+                {
+                    "w1": {"dtype": "F32", "shape": [2], "data_offsets": [0, len(w1_raw)]},
+                    "extra_fp4": {"dtype": "F4", "shape": [8], "data_offsets": [len(w1_raw), len(w1_raw) + len(fp4_raw)]},
+                    "dup": {"dtype": "F32", "shape": [2], "data_offsets": [len(w1_raw) + len(fp4_raw), len(w1_raw) + len(fp4_raw) + len(dup_raw)]},
+                },
+                w1_raw + fp4_raw + dup_raw,
+            )
+            s1_sha = hashlib.sha256(s1_payload).hexdigest()
+            s1_path = os.path.join(blob_dir, s1_sha)
+            with open(s1_path, "wb") as f:
+                f.write(s1_payload)
+
+            # Shard 2: valid bound w2 and cross-shard duplicate name "dup".
+            w2_raw = worker_server.tensor_to_bytes(w2_val)
+            s2_payload, s2_data = _make_safetensors(
+                {
+                    "w2": {"dtype": "F32", "shape": [2], "data_offsets": [0, len(w2_raw)]},
+                    "dup": {"dtype": "F32", "shape": [2], "data_offsets": [len(w2_raw), len(w2_raw) + len(dup_raw)]},
+                },
+                w2_raw + dup_raw,
+            )
+            s2_sha = hashlib.sha256(s2_payload).hexdigest()
+            s2_path = os.path.join(blob_dir, s2_sha)
+            with open(s2_path, "wb") as f:
+                f.write(s2_payload)
+
+            # Shard 3: staged file has a corrupt header so inspection fails and w3 falls back cleanly.
+            w3_raw = worker_server.tensor_to_bytes(w3_val)
+            corrupt_header = b"not-json-header!"
+            s3_payload = struct.pack("<Q", len(corrupt_header)) + corrupt_header + w3_raw
+            s3_sha = hashlib.sha256(s3_payload).hexdigest()
+            s3_path = os.path.join(blob_dir, s3_sha)
+            with open(s3_path, "wb") as f:
+                f.write(s3_payload)
+            s3_data = 8 + len(corrupt_header)
+
+            manifest: dict[str, Any] = {
+                "config": {"model_type": "custom_dummy"},
+                "files": {
+                    s1_sha: {"name": "model-00001.safetensors", "size": len(s1_payload), "source": f"file://{s1_path}"},
+                    s2_sha: {"name": "model-00002.safetensors", "size": len(s2_payload), "source": f"file://{s2_path}"},
+                    s3_sha: {"name": "model-00003.safetensors", "size": len(s3_payload), "source": f"file://{s3_path}"},
+                },
+                "tensors": {},
+            }
+            binding: dict[str, Any] = {
+                "bound": {
+                    "w1": {"file_sha256": s1_sha, "offset": s1_data, "length": len(w1_raw), "dtype": "F32", "shape": [2]},
+                    "w2": {"file_sha256": s2_sha, "offset": s2_data, "length": len(w2_raw), "dtype": "F32", "shape": [2]},
+                    "w3": {"file_sha256": s3_sha, "offset": s3_data, "length": len(w3_raw), "dtype": "F32", "shape": [2]},
+                },
+                "stacked": {},
+                "derived": [],
+                "state": [],
+                "unused": [],
+                "aliases": {},
+            }
+            exported = torch.export.export(_ThreeWeightModule(), (torch.zeros((1,), dtype=torch.float32),))
+            torch.export.save(exported, os.path.join(td, "decode.pt2"))
+
+            servicer = worker_server.TensorWorkerServicer(
+                default_device="cpu", keep_alive_s=0, blob_dir=blob_dir
+            )
+            try:
+                eng_sid, _ = servicer.open_session("cpu", managed=True)
+                handles: dict[str, int] = {}
+                decode_mod, _, _, _, _, _, _, _ = engine.load_dense_decode(
+                    td,
+                    manifest,
+                    binding,
+                    {},
+                    "cpu",
+                    worker=servicer,
+                    worker_session_id=eng_sid,
+                    blob_dir=blob_dir,
+                    weight_handles=handles,
+                )
+                # w1 and w2 loaded through TensorWorker's shared pool; w3 fell back to fetch_bound_tensors.
+                self.assertEqual(set(handles.keys()), {"w1", "w2"})
+                self.assertEqual(servicer.memory.stats().shared_device_weights, 2)
+                state = decode_mod.state_dict()
+                self.assertTrue(torch.equal(state["w1"], w1_val))
+                self.assertTrue(torch.equal(state["w2"], w2_val))
+                self.assertTrue(torch.equal(state["w3"], w3_val))
+            finally:
+                servicer.close()
 
 
 class ManifestRevisionLoadTest(unittest.TestCase):
