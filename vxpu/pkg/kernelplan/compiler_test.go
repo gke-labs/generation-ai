@@ -40,98 +40,6 @@ import (
 	"github.com/gke-labs/generation-ai/vxpu/pkg/weightstore/weightstoretest"
 )
 
-type bodyOutcomeKey struct {
-	op              string
-	body            string
-	machineKind     string
-	softwareVersion string
-}
-
-type testStore struct {
-	mu           sync.Mutex
-	failures     map[string]*planpb.CompileFailure
-	packages     map[string]bool
-	bodyOutcomes map[bodyOutcomeKey]*planpb.BodyCompileOutcome
-}
-
-func newTestStore() *testStore {
-	return &testStore{
-		failures:     make(map[string]*planpb.CompileFailure),
-		packages:     make(map[string]bool),
-		bodyOutcomes: make(map[bodyOutcomeKey]*planpb.BodyCompileOutcome),
-	}
-}
-
-func (s *testStore) HasPackage(ctx context.Context, model, key string) (bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.packages[key], nil
-}
-
-func (s *testStore) RecordCompileFailure(ctx context.Context, model string, fail *planpb.CompileFailure) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if fail != nil && fail.GetPackage() != nil {
-		s.failures[fail.GetPackage().GetKey()] = fail
-	}
-	return nil
-}
-
-func (s *testStore) ClearCompileFailure(ctx context.Context, model, key string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.failures, key)
-	return nil
-}
-
-func (s *testStore) GetCompileFailure(ctx context.Context, model, key string) (*planpb.CompileFailure, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	fail, ok := s.failures[key]
-	if !ok {
-		return nil, errors.New("not found")
-	}
-	return fail, nil
-}
-
-func (s *testStore) GetBodyCompileOutcome(ctx context.Context, op, body, machineKind, softwareVersion string) (*planpb.BodyCompileOutcome, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.bodyOutcomes[bodyOutcomeKey{
-		op:              op,
-		body:            body,
-		machineKind:     machineKind,
-		softwareVersion: softwareVersion,
-	}], nil
-}
-
-func (s *testStore) RecordBodyCompileOutcome(ctx context.Context, outcome *planpb.BodyCompileOutcome) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if outcome == nil {
-		return nil
-	}
-	s.bodyOutcomes[bodyOutcomeKey{
-		op:              outcome.GetOp(),
-		body:            outcome.GetBody(),
-		machineKind:     outcome.GetMachineKind(),
-		softwareVersion: outcome.GetSoftwareVersion(),
-	}] = outcome
-	return nil
-}
-
-func (s *testStore) ListBodyCompileOutcomes(ctx context.Context, machineKind string) ([]*planpb.BodyCompileOutcome, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var out []*planpb.BodyCompileOutcome
-	for k, v := range s.bodyOutcomes {
-		if machineKind == "" || k.machineKind == machineKind {
-			out = append(out, v)
-		}
-	}
-	return out, nil
-}
-
 // TestCompilerClient_ThroughRealAgentAndService verifies the compiler client against
 // a real agent starting the real Python compiler service process on the tiny DeepSeek model.
 // Where a skip is a failure: when VXPU_REQUIRE_MODEL_SOURCE=1, any missing dependency fails.
@@ -159,7 +67,7 @@ func TestCompilerClient_ThroughRealAgentAndService(t *testing.T) {
 
 	agentClient := testenv.StartRealAgentServer(t, root, pyBin, agentStore, nil, "test-software-v1").Client
 
-	store := newTestStore()
+	store := NewMemoryPackageStore()
 	client := NewCompilerClient(agentClient, store)
 
 	device := "cpu"
@@ -327,7 +235,7 @@ func TestCompilerClient_ProcessExitsBeforeServing(t *testing.T) {
 
 	agentClient := testenv.StartRealAgentServer(t, root, pyBin, nil, badProcs, "").Client
 
-	store := newTestStore()
+	store := NewMemoryPackageStore()
 	client := NewCompilerClient(agentClient, store)
 	req := &pb.CompileRequest{
 		MachineKind: "gpu:l4",
@@ -398,7 +306,7 @@ func TestCompilerClient_FailedStopSeparatedFromWaiters(t *testing.T) {
 		return errors.New("agent simulated StopProcess failure")
 	}
 
-	store := newTestStore()
+	store := NewMemoryPackageStore()
 	client := NewCompilerClient(agentMock, store)
 
 	req := &pb.CompileRequest{
@@ -485,7 +393,7 @@ func TestCompilerClient_DeduplicationSharedVerdict(t *testing.T) {
 		}, nil
 	}
 
-	store := newTestStore()
+	store := NewMemoryPackageStore()
 	client := NewCompilerClient(agentMock, store)
 
 	req := &pb.CompileRequest{
@@ -743,7 +651,7 @@ func TestCompilerClient_MTLS(t *testing.T) {
 	}
 
 	// Valid coordinator credentials compile successfully.
-	client := NewCompilerClient(agentMock, newTestStore())
+	client := NewCompilerClient(agentMock, NewMemoryPackageStore())
 	client.UseCredentials(coordCreds)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -756,7 +664,7 @@ func TestCompilerClient_MTLS(t *testing.T) {
 	}
 
 	// Plaintext CompilerClient fails against the mTLS compiler.
-	plainClient := NewCompilerClient(agentMock, newTestStore())
+	plainClient := NewCompilerClient(agentMock, NewMemoryPackageStore())
 	plainCtx, plainCancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
 	defer plainCancel()
 	if _, err := plainClient.Compile(plainCtx, "test-model", req); err == nil {
@@ -772,7 +680,7 @@ func TestCompilerClient_MTLS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadCoordinatorClientCredentials(other): %v", err)
 	}
-	wrongClient := NewCompilerClient(agentMock, newTestStore())
+	wrongClient := NewCompilerClient(agentMock, NewMemoryPackageStore())
 	wrongClient.UseCredentials(wrongCreds)
 	wrongCtx, wrongCancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
 	defer wrongCancel()
@@ -920,7 +828,7 @@ func TestCompilerClient_IsolatesDistinctBodiesAndReplans(t *testing.T) {
 		}},
 	}
 
-	store := newTestStore()
+	store := NewMemoryPackageStore()
 	client := NewCompilerClient(agentMock, store)
 
 	rep, err := client.Compile(t.Context(), "test-model", &pb.CompileRequest{
@@ -1042,7 +950,7 @@ func TestCompilerClient_CombinationFailureBlamesNoBody(t *testing.T) {
 		}},
 	}
 
-	store := newTestStore()
+	store := NewMemoryPackageStore()
 	client := NewCompilerClient(agentMock, store)
 	_, err := client.Compile(t.Context(), "test-model", &pb.CompileRequest{
 		Artifact:        "vxpu-artifacts/test-model:v1",
