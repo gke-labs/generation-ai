@@ -821,7 +821,7 @@ def cpu_compat(exported):
     return replaced
 
 
-def strip_asserts(module):
+def strip_asserts(module: torch.nn.Module) -> int:
     """Remove _assert_tensor_metadata guard nodes.
 
     They are eager-mode sanity checks Dynamo cannot re-trace when
@@ -839,6 +839,15 @@ def strip_asserts(module):
                 removed += 1
         sub.recompile()
     return removed
+
+
+def move_exported_program(
+    ep: torch.export.ExportedProgram,
+    device: torch.device,
+) -> torch.export.ExportedProgram:
+    """Moves an ExportedProgram onto device without moving unused example inputs."""
+    ep._example_inputs = None
+    return move_to_device_pass(ep, device)
 
 
 def load_program(graph_path, tensors, device, sharding=None):

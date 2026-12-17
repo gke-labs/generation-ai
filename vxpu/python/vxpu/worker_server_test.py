@@ -18,7 +18,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Generator, Sequence
+import contextlib
 import gc
 import os
 import struct
@@ -30,12 +31,24 @@ import types
 from typing import TYPE_CHECKING
 import unittest
 from unittest import mock
+import zipfile
 
 if TYPE_CHECKING:
     import grpc
     from grpc_health.v1 import health_pb2, health_pb2_grpc
     import torch
-    from . import aoti, testutil, worker_memory, worker_pb2, worker_pb2_grpc, worker_server, worker_stats
+    from . import (
+        aoti,
+        ops,
+        rehydrate,
+        testutil,
+        worker_memory,
+        worker_pb2,
+        worker_pb2_grpc,
+        worker_server,
+        worker_stats,
+        xla_runtime,
+    )
 
 try:
     import torch
@@ -47,7 +60,18 @@ except ImportError:
 if _has_torch:
     import grpc
     from grpc_health.v1 import health_pb2, health_pb2_grpc
-    from . import aoti, testutil, worker_memory, worker_pb2, worker_pb2_grpc, worker_server, worker_stats
+    from . import (
+        aoti,
+        ops,
+        rehydrate,
+        testutil,
+        worker_memory,
+        worker_pb2,
+        worker_pb2_grpc,
+        worker_server,
+        worker_stats,
+        xla_runtime,
+    )
 
 
 @unittest.skipUnless(_has_torch, "requires torch")
@@ -1763,6 +1787,482 @@ class TestWorkerServicerXLA(unittest.TestCase):
                 with self.assertRaises(grpc.RpcError) as empty_ctx:
                     stub.Sync(worker_pb2.SyncRequest(session_id=""))
                 self.assertEqual(empty_ctx.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
+            finally:
+                channel.close()
+                server.stop(grace=1)
+                servicer.close()
+
+    def _put_tensor(
+        self, stub: worker_pb2_grpc.TensorWorkerStub, sid: str, tensor: torch.Tensor
+    ) -> int:
+        return int(
+            stub.PutTensor(
+                worker_pb2.PutTensorRequest(
+                    session_id=sid,
+                    shape=list(tensor.shape),
+                    dtype=worker_server.dtype_to_name(tensor.dtype),
+                    data=worker_server.tensor_to_bytes(tensor),
+                )
+            ).tensor.handle
+        )
+
+    def _get_tensor(
+        self, stub: worker_pb2_grpc.TensorWorkerStub, sid: str, handle: int
+    ) -> torch.Tensor:
+        resp = stub.GetTensor(worker_pb2.GetTensorRequest(session_id=sid, handle=handle))
+        return worker_server.bytes_to_tensor(
+            resp.data, list(resp.tensor.shape), resp.tensor.dtype, torch.device("cpu")
+        )
+
+    @contextlib.contextmanager
+    def _xla_compiled_server(
+        self, pkg_dir: str
+    ) -> Generator[
+        tuple[
+            worker_pb2_grpc.TensorWorkerStub,
+            worker_server.TensorWorkerServicer,
+            list[bool],
+            list[tuple[int, object, tuple[str | None, ...]]],
+            list[str],
+            object,
+        ]
+    ]:
+        sync_calls: list[bool] = []
+        spmd_marks: list[tuple[int, object, tuple[str | None, ...]]] = []
+        compile_backends: list[str] = []
+        fake_mesh = object()
+        stub_xla = self._make_xla_stub(sync_calls)
+        runtime_mod = types.ModuleType("torch_xla.runtime")
+        setattr(runtime_mod, "is_spmd", lambda: True)
+        spmd_mod = types.ModuleType("torch_xla.distributed.spmd")
+        setattr(spmd_mod, "get_global_mesh", lambda: fake_mesh)
+
+        def _mark_sharding(
+            tensor: torch.Tensor, mesh: object, spec: tuple[str | None, ...]
+        ) -> torch.Tensor:
+            spmd_marks.append((id(tensor), mesh, spec))
+            return tensor
+
+        setattr(spmd_mod, "mark_sharding", _mark_sharding)
+        dist_mod = types.ModuleType("torch_xla.distributed")
+        setattr(dist_mod, "spmd", spmd_mod)
+        setattr(stub_xla, "runtime", runtime_mod)
+        setattr(stub_xla, "distributed", dist_mod)
+
+        orig_bytes = worker_server.bytes_to_tensor
+        orig_move = rehydrate.move_exported_program
+
+        def _cpu_bytes(
+            data: bytes, shape: Sequence[int], dtype_name: str, device: torch.device
+        ) -> torch.Tensor:
+            return orig_bytes(
+                data, shape, dtype_name, torch.device("cpu") if device.type == "xla" else device
+            )
+
+        def _cpu_move(
+            ep: torch.export.ExportedProgram, device: torch.device
+        ) -> torch.export.ExportedProgram:
+            return orig_move(ep, torch.device("cpu") if device.type == "xla" else device)
+
+        def _fake_compile(
+            mod: torch.nn.Module, *, backend: str = "inductor", **kwargs: object
+        ) -> torch.nn.Module:
+            del kwargs
+            compile_backends.append(backend)
+            return mod
+
+        mods = {
+            "torch_xla": stub_xla,
+            "torch_xla.runtime": runtime_mod,
+            "torch_xla.distributed": dist_mod,
+            "torch_xla.distributed.spmd": spmd_mod,
+        }
+        with (
+            mock.patch.dict(sys.modules, mods),
+            mock.patch.object(worker_server, "bytes_to_tensor", side_effect=_cpu_bytes),
+            mock.patch.object(rehydrate, "move_exported_program", side_effect=_cpu_move),
+            mock.patch.object(torch, "compile", side_effect=_fake_compile),
+        ):
+            server, servicer = worker_server.create_server(
+                max_workers=2, device="tpu", keep_alive_s=0, package_dir=pkg_dir
+            )
+            port = server.add_insecure_port("127.0.0.1:0")
+            server.start()
+            channel = grpc.insecure_channel(f"127.0.0.1:{port}")
+            try:
+                yield (
+                    worker_pb2_grpc.TensorWorkerStub(channel),
+                    servicer,
+                    sync_calls,
+                    spmd_marks,
+                    compile_backends,
+                    fake_mesh,
+                )
+            finally:
+                channel.close()
+                server.stop(grace=1)
+                servicer.close()
+
+    def test_xla_load_compiled_function_mismatch_and_invalid_archives(self) -> None:
+        class _Add(torch.nn.Module):
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return x + 1.0
+
+        class _WithBuf(torch.nn.Module):
+            buf: torch.Tensor
+
+            def __init__(self) -> None:
+                super().__init__()
+                self.register_buffer("buf", torch.ones(2, 2))
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return x + self.buf
+
+        with tempfile.TemporaryDirectory() as pkg_dir:
+            torch.export.save(
+                torch.export.export(_Add().eval(), (torch.zeros(2, 2),)),
+                os.path.join(pkg_dir, "xla_add.pt2"),
+            )
+            meta_ep = torch.export.export(_WithBuf().eval(), (torch.zeros(2, 2),))
+            meta_ep.state_dict["buf"] = torch.empty(2, 2, device="meta")
+            torch.export.save(meta_ep, os.path.join(pkg_dir, "meta_state.pt2"))
+            with zipfile.ZipFile(os.path.join(pkg_dir, "native_aoti.pt2"), "w") as zf:
+                zf.writestr("native_aoti/data/aotinductor/model/model.wrapper.so", b"")
+            with zipfile.ZipFile(os.path.join(pkg_dir, "bad_pkg.pt2"), "w") as zf:
+                zf.writestr("bad_pkg/README.txt", "not a program")
+
+            with self._xla_compiled_server(pkg_dir) as (stub, _, _, _, _, _):
+                sids = {
+                    dev: stub.CreateSession(worker_pb2.CreateSessionRequest(device=dev)).session_id
+                    for dev in ("tpu", "cpu")
+                }
+                cases = [
+                    ("tpu", "native_aoti", grpc.StatusCode.FAILED_PRECONDITION),
+                    ("tpu", "bad_pkg", grpc.StatusCode.INVALID_ARGUMENT),
+                    ("cpu", "xla_add", grpc.StatusCode.FAILED_PRECONDITION),
+                    ("cpu", "bad_pkg", grpc.StatusCode.INVALID_ARGUMENT),
+                ]
+                with (
+                    mock.patch.object(torch.export, "load", side_effect=AssertionError("must not load")),
+                    mock.patch.object(
+                        aoti, "load_package_loader", side_effect=AssertionError("must not dlopen")
+                    ),
+                ):
+                    for dev, key, want_code in cases:
+                        with self.subTest(device=dev, package_key=key):
+                            with self.assertRaises(grpc.RpcError) as err:
+                                stub.LoadCompiledFunction(
+                                    worker_pb2.LoadCompiledFunctionRequest(
+                                        session_id=sids[dev], package_key=key
+                                    )
+                                )
+                            self.assertEqual(err.exception.code(), want_code)
+                self.assertFalse(os.path.exists(os.path.join(pkg_dir, "bad_pkg.d")))
+
+                # Meta state tensors fail fast with INVALID_ARGUMENT before run_decompositions.
+                with mock.patch.object(
+                    aoti, "mutated_user_input_indices", side_effect=AssertionError("must fail before decomp")
+                ):
+                    with self.assertRaises(grpc.RpcError) as meta_err:
+                        stub.LoadCompiledFunction(
+                            worker_pb2.LoadCompiledFunctionRequest(
+                                session_id=sids["tpu"], package_key="meta_state"
+                            )
+                        )
+                self.assertEqual(meta_err.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
+
+    def test_xla_load_compiled_function_execution_and_read_only(self) -> None:
+        class _XLAStep(torch.nn.Module):
+            scale: torch.Tensor
+
+            def __init__(self) -> None:
+                super().__init__()
+                self.register_buffer("scale", torch.tensor([2.0], dtype=torch.float32))
+
+            def forward(
+                self, x: torch.Tensor, w: torch.Tensor, c1: torch.Tensor, c2: torch.Tensor
+            ) -> tuple[torch.Tensor, torch.Tensor]:
+                y = torch.mm(x, w) * self.scale
+                c1.add_(y)
+                c2.add_(y * 0.5)
+                return y, w.t()
+
+        class _PureAdd(torch.nn.Module):
+            def forward(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+                return x + y
+
+        x = torch.tensor([[1.0, 2.0], [3.0, 4.0]], dtype=torch.float32)
+        w = torch.tensor([[1.0, 0.5], [-1.0, 2.0]], dtype=torch.float32)
+        with tempfile.TemporaryDirectory() as pkg_dir:
+            torch.export.save(
+                torch.export.export(_XLAStep().eval(), (x, w, torch.zeros(2, 2), torch.zeros(2, 2))),
+                os.path.join(pkg_dir, "xla_step.pt2"),
+            )
+            torch.export.save(
+                torch.export.export(_PureAdd().eval(), (x, w)),
+                os.path.join(pkg_dir, "meta_mut.pt2"),
+                extra_files={aoti.MUTATED_INPUTS_METADATA_KEY: "0"},
+            )
+            with self._xla_compiled_server(pkg_dir) as (
+                stub, servicer, _, spmd_marks, compile_backends, fake_mesh
+            ):
+                sid = stub.CreateSession(worker_pb2.CreateSessionRequest(device="tpu")).session_id
+                session = servicer._sessions[sid]  # pyright: ignore[reportPrivateUsage]
+                with session.lock:
+                    h_w = session.store_tensor(w.clone(), read_only=True).handle
+                h_x = self._put_tensor(stub, sid, x)
+                h_c1 = self._put_tensor(stub, sid, torch.zeros(2, 2))
+                h_c2 = self._put_tensor(stub, sid, torch.zeros(2, 2))
+
+                fn = stub.LoadCompiledFunction(
+                    worker_pb2.LoadCompiledFunctionRequest(
+                        session_id=sid, name="step_fn", package_key="xla_step"
+                    )
+                )
+                self.assertEqual((fn.name, fn.num_inputs, fn.num_outputs), ("step_fn", 4, 2))
+                self.assertEqual(compile_backends, ["openxla"])
+                self.assertEqual([(m, s) for _, m, s in spmd_marks], [(fake_mesh, (None,))])
+                shared_t = torch.ones(2, 2)
+                self.assertEqual(xla_runtime.replicate_if_spmd([shared_t, shared_t]), 1)
+
+                # Reject read-only input in mutated position before prepare_mutation runs.
+                with mock.patch.object(
+                    servicer.memory, "prepare_mutation", wraps=servicer.memory.prepare_mutation
+                ) as prep_spy:
+                    with self.assertRaises(grpc.RpcError) as ro_err:
+                        stub.CallFunction(
+                            worker_pb2.CallFunctionRequest(
+                                session_id=sid, handle=fn.handle, input_handles=[h_x, h_w, h_c1, h_w]
+                            )
+                        )
+                    self.assertEqual(ro_err.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+                    prep_spy.assert_not_called()
+
+                out = stub.CallFunction(
+                    worker_pb2.CallFunctionRequest(
+                        session_id=sid, handle=fn.handle, input_handles=[h_x, h_w, h_c1, h_c2]
+                    )
+                )
+                self.assertEqual([o.read_only for o in out.outputs], [False, True])
+                expected_y = torch.mm(x, w) * 2.0
+                torch.testing.assert_close(self._get_tensor(stub, sid, out.outputs[0].handle), expected_y)
+                torch.testing.assert_close(self._get_tensor(stub, sid, out.outputs[1].handle), w.t())
+                torch.testing.assert_close(self._get_tensor(stub, sid, h_c1), expected_y)
+                torch.testing.assert_close(self._get_tensor(stub, sid, h_c2), expected_y * 0.5)
+
+                sum_op = stub.RunOp(
+                    worker_pb2.RunOpRequest(
+                        session_id=sid,
+                        op="aten.add.Tensor",
+                        args=[
+                            worker_pb2.OpArg(tensor_handle=out.outputs[0].handle),
+                            worker_pb2.OpArg(tensor_handle=h_c1),
+                        ],
+                    )
+                )
+                torch.testing.assert_close(
+                    self._get_tensor(stub, sid, sum_op.result.tensor.handle), expected_y * 2.0
+                )
+
+                # Local call_unpacked and VXPU_MUTATED_INPUTS extra_file metadata work cleanly.
+                _, local_fn = servicer.load_compiled_function_local(sid, pkg_dir, "meta_mut")
+                local_out = local_fn.call_unpacked(x, w)
+                self.assertIsInstance(local_out, torch.Tensor)
+                assert isinstance(local_out, torch.Tensor)
+                torch.testing.assert_close(local_out, x + w)
+                fn_meta = stub.LoadCompiledFunction(
+                    worker_pb2.LoadCompiledFunctionRequest(session_id=sid, package_key="meta_mut")
+                )
+                with self.assertRaises(grpc.RpcError) as meta_ro:
+                    stub.CallFunction(
+                        worker_pb2.CallFunctionRequest(
+                            session_id=sid, handle=fn_meta.handle, input_handles=[h_w, h_x]
+                        )
+                    )
+                self.assertEqual(meta_ro.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+
+    def test_xla_load_compiled_function_vxpu_ops_and_cleanup(self) -> None:
+        class _VxpuNorm(torch.nn.Module):
+            def forward(
+                self, x: torch.Tensor, res: torch.Tensor, w: torch.Tensor
+            ) -> tuple[torch.Tensor, torch.Tensor]:
+                return ops.fused_add_rmsnorm(x, res, w, 1e-5)
+
+        nx = torch.randn(1, 32, dtype=torch.bfloat16)
+        nres = torch.randn(1, 32, dtype=torch.bfloat16)
+        nw = torch.ones(32, dtype=torch.bfloat16)
+        with tempfile.TemporaryDirectory() as pkg_dir:
+            torch.export.save(
+                torch.export.export(_VxpuNorm().eval(), (nx, nres, nw)),
+                os.path.join(pkg_dir, "vxpu_norm.pt2"),
+            )
+            with self._xla_compiled_server(pkg_dir) as (stub, servicer, sync_calls, _, _, _):
+                sid = stub.CreateSession(worker_pb2.CreateSessionRequest(device="tpu")).session_id
+                with mock.patch.object(worker_server, "_vxpu_ops_loaded", False):
+                    fn1 = stub.LoadCompiledFunction(
+                        worker_pb2.LoadCompiledFunctionRequest(session_id=sid, package_key="vxpu_norm")
+                    )
+                stub.LoadCompiledFunction(
+                    worker_pb2.LoadCompiledFunctionRequest(session_id=sid, package_key="vxpu_norm")
+                )
+                h_nx = self._put_tensor(stub, sid, nx)
+                h_nres = self._put_tensor(stub, sid, nres)
+                h_nw = self._put_tensor(stub, sid, nw)
+                out = stub.CallFunction(
+                    worker_pb2.CallFunctionRequest(
+                        session_id=sid, handle=fn1.handle, input_handles=[h_nx, h_nres, h_nw]
+                    )
+                )
+                want_y, want_r = _VxpuNorm()(nx, nres, nw)
+                torch.testing.assert_close(self._get_tensor(stub, sid, out.outputs[0].handle), want_y)
+                torch.testing.assert_close(self._get_tensor(stub, sid, out.outputs[1].handle), want_r)
+
+                fn1_obj = servicer._sessions[sid].functions[int(fn1.handle)]  # pyright: ignore[reportPrivateUsage]
+                freed = stub.FreeFunctions(
+                    worker_pb2.FreeFunctionsRequest(session_id=sid, handles=[fn1.handle])
+                )
+                self.assertEqual(freed.freed_count, 1)
+                with self.assertRaises(RuntimeError):
+                    fn1_obj.execute([])
+
+                syncs_before = len(sync_calls)
+                closed = stub.CloseSession(worker_pb2.CloseSessionRequest(session_id=sid))
+                self.assertEqual(closed.freed_functions, 1)
+                self.assertEqual(sync_calls[syncs_before:], [False])
+
+                sid2 = stub.CreateSession(worker_pb2.CreateSessionRequest(device="tpu")).session_id
+                fn3 = stub.LoadCompiledFunction(
+                    worker_pb2.LoadCompiledFunctionRequest(session_id=sid2, package_key="vxpu_norm")
+                )
+                fn3_obj = servicer._sessions[sid2].functions[int(fn3.handle)]  # pyright: ignore[reportPrivateUsage]
+                servicer.close()
+                with self.assertRaises(RuntimeError):
+                    fn3_obj.execute([])
+
+    def test_xla_output_aliasing_matches_per_return_alias_sets(self) -> None:
+        class _MixedAlias(torch.nn.Module):
+            def forward(
+                self,
+                mut: torch.Tensor,
+                ro: torch.Tensor,
+                out_v: torch.Tensor,
+                out_i: torch.Tensor,
+            ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+                viewed = mut.view_as(ro)
+                updated = mut.add_(ro)
+                vals, idxs = torch.sort(ro, out=(out_v, out_i))
+                return viewed, updated, vals, idxs, ro.t()
+
+        ro = torch.tensor([[3.0, 1.0], [4.0, 2.0]], dtype=torch.float32)
+        ep = torch.export.export(
+            _MixedAlias().eval(),
+            (torch.zeros(2, 2), ro, torch.zeros(2, 2), torch.zeros(2, 2, dtype=torch.int64)),
+        )
+        self.assertEqual(
+            worker_server._output_input_aliases(ep),  # pyright: ignore[reportPrivateUsage]
+            (frozenset({0}), frozenset({0}), frozenset({2}), frozenset({3}), frozenset({1})),
+        )
+        with tempfile.TemporaryDirectory() as pkg_dir:
+            torch.export.save(ep, os.path.join(pkg_dir, "mixed_alias.pt2"))
+            with self._xla_compiled_server(pkg_dir) as (stub, servicer, _, _, _, _):
+                sid = stub.CreateSession(worker_pb2.CreateSessionRequest(device="tpu")).session_id
+                session = servicer._sessions[sid]  # pyright: ignore[reportPrivateUsage]
+                with session.lock:
+                    h_ro = session.store_tensor(ro.clone(), read_only=True).handle
+                h_mut = self._put_tensor(stub, sid, torch.zeros(2, 2))
+                h_v = self._put_tensor(stub, sid, torch.zeros(2, 2))
+                h_i = self._put_tensor(stub, sid, torch.zeros(2, 2, dtype=torch.int64))
+
+                fn = stub.LoadCompiledFunction(
+                    worker_pb2.LoadCompiledFunctionRequest(session_id=sid, package_key="mixed_alias")
+                )
+                out = stub.CallFunction(
+                    worker_pb2.CallFunctionRequest(
+                        session_id=sid, handle=fn.handle, input_handles=[h_mut, h_ro, h_v, h_i]
+                    )
+                )
+                self.assertEqual([o.read_only for o in out.outputs], [False, False, False, False, True])
+
+                # Mutable outputs written or viewed alongside a read-only operand stay mutable.
+                stub.RunOp(
+                    worker_pb2.RunOpRequest(
+                        session_id=sid,
+                        op="aten.add_.Tensor",
+                        args=[
+                            worker_pb2.OpArg(tensor_handle=out.outputs[1].handle),
+                            worker_pb2.OpArg(tensor_handle=h_ro),
+                        ],
+                    )
+                )
+                stub.RunOp(
+                    worker_pb2.RunOpRequest(
+                        session_id=sid,
+                        op="aten.add_.Tensor",
+                        args=[
+                            worker_pb2.OpArg(tensor_handle=out.outputs[2].handle),
+                            worker_pb2.OpArg(tensor_handle=h_ro),
+                        ],
+                    )
+                )
+                # The view of the read-only operand stays read-only.
+                with self.assertRaises(grpc.RpcError) as ro_err:
+                    stub.RunOp(
+                        worker_pb2.RunOpRequest(
+                            session_id=sid,
+                            op="aten.add_.Tensor",
+                            args=[
+                                worker_pb2.OpArg(tensor_handle=out.outputs[4].handle),
+                                worker_pb2.OpArg(tensor_handle=h_ro),
+                            ],
+                        )
+                    )
+                self.assertEqual(ro_err.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+
+    @unittest.skipUnless(
+        _has_torch and xla_runtime.is_torch_xla_available(),
+        "requires torch_xla",
+    )
+    def test_xla_load_compiled_function_real_device(self) -> None:
+        if xla_runtime.try_default_xla_device() is None:
+            self.skipTest("no attached XLA/TPU device")
+
+        class _AddStep(torch.nn.Module):
+            def forward(
+                self, x: torch.Tensor, w: torch.Tensor, cache: torch.Tensor
+            ) -> torch.Tensor:
+                y = torch.mm(x, w)
+                cache.add_(y)
+                return y
+
+        x = torch.tensor([[1.0, 2.0], [3.0, 4.0]], dtype=torch.float32)
+        w = torch.tensor([[1.0, 0.0], [0.0, 2.0]], dtype=torch.float32)
+        with tempfile.TemporaryDirectory() as pkg_dir:
+            torch.export.save(
+                torch.export.export(_AddStep().eval(), (x, w, torch.zeros(2, 2))),
+                os.path.join(pkg_dir, "real_step.pt2"),
+            )
+            server, servicer = worker_server.create_server(
+                max_workers=2, device="tpu", keep_alive_s=0, package_dir=pkg_dir
+            )
+            port = server.add_insecure_port("127.0.0.1:0")
+            server.start()
+            channel = grpc.insecure_channel(f"127.0.0.1:{port}")
+            try:
+                stub = worker_pb2_grpc.TensorWorkerStub(channel)
+                sid = stub.CreateSession(worker_pb2.CreateSessionRequest(device="tpu")).session_id
+                h_x = self._put_tensor(stub, sid, x)
+                h_w = self._put_tensor(stub, sid, w)
+                h_c = self._put_tensor(stub, sid, torch.zeros(2, 2))
+                fn = stub.LoadCompiledFunction(
+                    worker_pb2.LoadCompiledFunctionRequest(session_id=sid, package_key="real_step")
+                )
+                out = stub.CallFunction(
+                    worker_pb2.CallFunctionRequest(
+                        session_id=sid, handle=fn.handle, input_handles=[h_x, h_w, h_c]
+                    )
+                )
+                torch.testing.assert_close(self._get_tensor(stub, sid, out.outputs[0].handle), torch.mm(x, w))
+                stub.CloseSession(worker_pb2.CloseSessionRequest(session_id=sid))
             finally:
                 channel.close()
                 server.stop(grace=1)

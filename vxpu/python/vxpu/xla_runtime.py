@@ -19,7 +19,7 @@ All ``torch_xla`` imports happen on demand inside helper calls so CPU and CUDA
 hosts incur zero XLA dependencies at module import or runtime.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 import dataclasses
 import fnmatch
 import importlib
@@ -60,6 +60,8 @@ class _TorchXLASPMD(Protocol):
         mesh_shape: tuple[int, ...],
         axis_names: tuple[str, ...],
     ) -> Any: ...
+
+    def get_global_mesh(self) -> Any: ...
 
     def set_global_mesh(self, mesh: Any) -> None: ...
 
@@ -316,3 +318,27 @@ def activate_spmd(
         mesh_axes=mesh_axes,
         _spmd=xs,
     )
+
+
+def replicate_if_spmd(tensors: Iterable[torch.Tensor]) -> int:
+    """Marks distinct tensors replicated on the active global mesh when XLA SPMD is enabled."""
+    try:
+        xr = cast(_TorchXLARuntime, importlib.import_module("torch_xla.runtime"))
+        if not xr.is_spmd():
+            return 0
+        xs = cast(_TorchXLASPMD, importlib.import_module("torch_xla.distributed.spmd"))
+    except ImportError:
+        return 0
+    mesh = xs.get_global_mesh()
+    if mesh is None:
+        return 0
+    seen: set[int] = set()
+    marked = 0
+    for tensor in tensors:
+        tid = id(tensor)
+        if tid in seen or tensor.ndim == 0 or tensor.numel() == 0:
+            continue
+        seen.add(tid)
+        xs.mark_sharding(tensor, mesh, tuple(None for _ in range(tensor.ndim)))
+        marked += 1
+    return marked
