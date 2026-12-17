@@ -1329,16 +1329,23 @@ allocate device state on their first step, such as `SGD` with momentum or
 tracing so capture records steady-state in-place updates rather than step-0
 zero initialization. Input signature changes, host readbacks, local host ops,
 and unrepresentable ops fall back transparently to eager `RunOp` execution.
-For inference workloads that need Python-level guards and automatic graph
-breaks, callers can pass `backend=vxpu.remote.backend`
-(`vxpu/python/vxpu/remote_compile.py`) to `torch.compile`. `RemoteTensor`
-implements PyTorch's traceable wrapper subclass protocol backed by a `meta`
-tensor so TorchDynamo traces functions and `nn.Module`s under `FakeTensorMode`
-without sending `RunOp` RPCs. The backend lowers each Dynamo FX `GraphModule`
-into `aten.*` and `vxpu.*` ops via `TensorWorker.DefineFunction`, replays
-matching invocations through `CallFunction`, and falls back to eager execution
-for unsupported ops, host transfers, mixed-session or non-remote inputs, and
-grad-enabled inputs.
+For workloads that need Python-level guards and automatic graph breaks, callers
+can pass `backend=vxpu.remote.backend` (`vxpu/python/vxpu/remote_compile.py`) to
+`torch.compile`. `RemoteTensor` implements PyTorch's traceable wrapper subclass
+protocol backed by a `meta` tensor so TorchDynamo traces functions and
+`nn.Module`s under `FakeTensorMode` without sending `RunOp` RPCs. For inference
+graphs, the backend lowers each Dynamo FX `GraphModule` directly into `aten.*`
+and `vxpu.*` ops via `TensorWorker.DefineFunction` and replays matching calls
+through `CallFunction`. When autograd is active and at least one remote input or
+`nn.Parameter` requires gradients, the backend wraps lowering with PyTorch's
+`aot_autograd` (`fw_compiler` and `bw_compiler`, with
+`keep_inference_input_mutations=True`) so both the forward and backward graphs
+compile into `TensorWorker.DefineFunction` callables, including in-place buffer
+and parameter mutations handled by `AOTAutograd`. A weak-referenced registry in
+`vxpu/python/vxpu/remote.py` tracks the worker handle backing each unwrapped
+`_elem` tensor across saved activations and backward execution without
+introducing reference cycles. Unsupported ops, host transfers, and
+mixed-session or non-remote inputs fall back cleanly to eager execution.
 
 **TPU executor container image.** Cloud TPU workloads use a dedicated executor
 image (`vxpu/images/executor-tpu/Dockerfile`, built with

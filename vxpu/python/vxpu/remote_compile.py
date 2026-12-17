@@ -19,12 +19,15 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+import contextlib
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol, cast
 
 import grpc
 import torch
-from torch._subclasses.fake_tensor import FakeTensorMode, maybe_get_fake_mode
+from torch._dynamo.backends.common import aot_autograd
+import torch._functorch.config as functorch_config
+from torch._subclasses.fake_tensor import FakeTensorMode, is_fake_tensor, maybe_get_fake_mode
 from torch.overrides import TorchFunctionMode
 from torch.utils import _pytree as pytree
 from torch.utils._python_dispatch import TorchDispatchMode
@@ -86,10 +89,18 @@ def _encode_fn_arg(
 
 
 class _FXLowerer:
-    """Traces a Dynamo FX GraphModule with FakeTensors into a DefineFunction op DAG."""
+    """Traces an FX GraphModule with FakeTensors into a DefineFunction op DAG."""
 
-    def __init__(self, session: remote.RemoteSession, fake_mode: FakeTensorMode, grad_enabled: bool) -> None:
+    def __init__(
+        self,
+        session: remote.RemoteSession,
+        fake_mode: FakeTensorMode,
+        grad_enabled: bool,
+        *,
+        meta_as_remote: bool = False,
+    ) -> None:
         self.session, self.fake_mode, self.grad_enabled = session, fake_mode, grad_enabled
+        self.meta_as_remote = meta_as_remote
         self.slot_refs: dict[int, _SlotRef] = {}
         self.cap_refs: list[_HandleLike] = []
         self._cap_fakes: dict[int, remote.RemoteTensor] = {}
@@ -205,6 +216,8 @@ class _FXLowerer:
                 enc_pos, enc_kw = remote.rewrite_device_arg(func, enc_pos, enc_kw, self.session.device)
             elif target_dev is not None and not remote.is_remote_device(self.session, target_dev):
                 raise _LoweringAbort(f"non-remote target device {target_dev} in {op_name}")
+        elif self.meta_as_remote and target_dev is not None and target_dev.type == "meta":
+            enc_pos, enc_kw = remote.rewrite_device_arg(func, enc_pos, enc_kw, self.session.device)
         elif target_dev is None or not remote.is_remote_device(self.session, target_dev):
             raise _LoweringAbort(f"local host op {op_name}")
 
@@ -254,7 +267,11 @@ class _LoweringFunctionMode(TorchFunctionMode):
         self, func: Any, types: tuple[type, ...], args: tuple[object, ...] = (), kwargs: Mapping[str, object] | None = None
     ) -> object:
         kw = dict(kwargs) if kwargs else {}
-        if func in _HOST_FUNCS or (func is torch.Tensor.requires_grad_ and self._lowerer.grad_enabled):
+        if (
+            func in _HOST_FUNCS
+            or (func is torch.Tensor.requires_grad_ and self._lowerer.grad_enabled)
+            or remote.is_host_transfer(self._lowerer.session, func, args, kw)
+        ):
             raise _LoweringAbort(f"unsupported lowering op {func}")
         if next(remote.iter_remote_tensors((args, kw)), None) is not None:
             args, kw = remote.apply_autocast(func, args, kw)
@@ -263,44 +280,120 @@ class _LoweringFunctionMode(TorchFunctionMode):
         return func(*args, **kw)
 
 
+@dataclass(frozen=True, slots=True)
+class _LoweredPlan:
+    fn_handle: _HandleLike | None
+    tensor_arg_indices: tuple[int, ...]
+    cap_refs: tuple[_HandleLike, ...]
+    out_spec: pytree.TreeSpec
+    out_plan: tuple[_OutSlot, ...]
+
+
+def _rewrite_meta_device(gm: torch.fx.GraphModule, device: torch.device) -> torch.fx.GraphModule:
+    new_graph = torch.fx.Graph()
+    val_map: dict[torch.fx.Node, torch.fx.Node] = {}
+
+    def _replace(item: object) -> object:
+        return device if isinstance(item, torch.device) and item.type == "meta" else item
+
+    for node in gm.graph.nodes:
+        n = new_graph.node_copy(node, lambda orig: val_map[orig])
+        n.args = cast(tuple[Any, ...], pytree.tree_map(_replace, n.args))
+        n.kwargs = cast(dict[str, Any], pytree.tree_map(_replace, n.kwargs))
+        val_map[node] = n
+    return torch.fx.GraphModule(gm, new_graph)
+
+
+def _unwrap_remote_elem(value: object) -> object:
+    return value.fake_elem if isinstance(value, remote.RemoteTensor) else value
+
+
+def _box_callable(fn: Callable[[list[object]], object]) -> Callable[[list[object]], object]:
+    def _boxed(args: list[object]) -> object:
+        return fn(args)
+
+    setattr(_boxed, "_boxed_call", True)
+    return _boxed
+
+
+def _make_aot_fallback(gm: torch.fx.GraphModule, session: remote.RemoteSession) -> Callable[[list[object]], object]:
+    rewritten = _rewrite_meta_device(gm, session.device)
+
+    def _run(args: list[object]) -> object:
+        raw = list(args)
+        args.clear()
+        wrapped = [
+            remote.RemoteTensor.from_elem(a, ref)
+            if isinstance(a, torch.Tensor)
+            and not isinstance(a, remote.RemoteTensor)
+            and a.device.type == "meta"
+            and (ref := remote.elem_handle_ref(a)) is not None
+            else a
+            for a in raw
+        ]
+        return pytree.tree_map(_unwrap_remote_elem, rewritten(*wrapped))
+
+    return _box_callable(_run)
+
+
 class _CompiledFXGraph:
-    """Replays a lowered FX graph through one TensorWorker.CallFunction RPC."""
+    """Replays a lowered Dynamo or AOTAutograd FX graph through TensorWorker.CallFunction."""
 
     def __init__(
         self,
         session: remote.RemoteSession,
-        fn_handle: _HandleLike,
+        plan: _LoweredPlan,
         num_args: int,
-        tensor_arg_indices: tuple[int, ...],
-        cap_refs: tuple[_HandleLike, ...],
-        out_spec: pytree.TreeSpec,
-        out_plan: tuple[_OutSlot, ...],
         fallback: Callable[..., Any],
+        *,
+        aot: bool = False,
     ) -> None:
-        self._session, self._fn_handle = session, fn_handle
-        self._num_args, self._tensor_arg_indices, self._cap_refs = num_args, tensor_arg_indices, cap_refs
-        self._out_spec, self._out_plan, self._fallback = out_spec, out_plan, fallback
+        self._session, self._fn_handle, self._aot = session, plan.fn_handle, aot
+        self._num_args, self._tensor_arg_indices = num_args, plan.tensor_arg_indices
+        self._cap_refs, self._out_spec, self._out_plan = plan.cap_refs, plan.out_spec, plan.out_plan
+        self._passthrough = tuple(dict.fromkeys(cast(int, e.value) for e in plan.out_plan if e.kind == "input"))
+        self._fallback = fallback
 
-    def __call__(self, *args: object) -> object:
+    def _replay(self, args: Sequence[object], *, clear_box: list[object] | None = None) -> object:
         if self._session.closed or len(args) != self._num_args:
-            return self._fallback(*args)
+            return self._fallback(clear_box) if clear_box is not None else self._fallback(*args)
+        input_refs: list[_HandleLike] = []
         input_handles: list[int] = []
-        for idx in self._tensor_arg_indices:
-            arg = args[idx]
-            if not isinstance(arg, remote.RemoteTensor) or arg.session is not self._session:
-                return self._fallback(*args)
-            input_handles.append(arg.handle)
-        input_handles.extend(ref.handle for ref in self._cap_refs)
-        outputs = self._session.call_function(self._fn_handle.handle, input_handles)
-        flat = [
+        if self._fn_handle is not None:
+            for idx in self._tensor_arg_indices:
+                arg = args[idx]
+                if isinstance(arg, remote.RemoteTensor):
+                    ref = arg.handle_ref
+                elif self._aot and isinstance(arg, torch.Tensor):
+                    ref = remote.elem_handle_ref(arg)
+                else:
+                    ref = None
+                if ref is None or ref.session is not self._session:
+                    return self._fallback(clear_box) if clear_box is not None else self._fallback(*args)
+                input_refs.append(ref)
+                input_handles.append(ref.handle)
+            input_handles.extend(ref.handle for ref in self._cap_refs)
+        saved_inputs = {idx: args[idx] for idx in self._passthrough}
+        if clear_box is not None:
+            clear_box.clear()
+        outputs = self._session.call_function(self._fn_handle.handle, input_handles) if self._fn_handle is not None else []
+        del input_refs
+        raw_out = [
             outputs[cast(int, e.value)]
             if e.kind == "result"
-            else args[cast(int, e.value)]
+            else saved_inputs[cast(int, e.value)]
             if e.kind == "input"
             else e.value
             for e in self._out_plan
         ]
+        flat = [_unwrap_remote_elem(v) for v in raw_out] if self._aot else raw_out
         return pytree.tree_unflatten(flat, self._out_spec)
+
+    def __call__(self, *args: object) -> object:
+        return self._replay(args)
+
+    def call_boxed(self, args: list[object]) -> object:
+        return self._replay(args, clear_box=args)
 
 
 def _resolve_inputs(
@@ -321,34 +414,51 @@ def _resolve_inputs(
     return (None, []) if session is None or session.closed else (session, tensor_inputs)
 
 
-def backend(gm: torch.fx.GraphModule, example_inputs: Sequence[object]) -> Callable[..., Any]:
-    """Lowers a TorchDynamo FX GraphModule into a TensorWorker.DefineFunction callable.
+def _resolve_aot_inputs(example_inputs: Sequence[object]) -> list[tuple[int, torch.Tensor]] | None:
+    tensor_inputs: list[tuple[int, torch.Tensor]] = []
+    for idx, item in enumerate(example_inputs):
+        if isinstance(item, torch.Tensor):
+            if not is_fake_tensor(item) or item.device.type != "meta":
+                return None
+            tensor_inputs.append((idx, item))
+        elif not isinstance(item, torch.SymInt):
+            return None
+    return tensor_inputs
 
-    Unsupported ops, host transfers, mixed-session or non-remote inputs, and
-    grad-enabled inputs fall back cleanly to eager execution via gm.forward.
-    """
-    session, tensor_inputs = _resolve_inputs(example_inputs)
-    grad_enabled = torch.is_grad_enabled()
-    if session is None or (grad_enabled and any(t.requires_grad for _, t in tensor_inputs)):
-        return gm.forward
 
+def _lower_graph(
+    gm: torch.fx.GraphModule,
+    example_inputs: Sequence[object],
+    session: remote.RemoteSession,
+    tensor_inputs: Sequence[tuple[int, torch.Tensor]],
+    *,
+    grad_enabled: bool,
+    meta_as_remote: bool,
+    allow_empty_ops: bool,
+    fn_name: str,
+) -> _LoweredPlan | None:
     placeholders = [n for n in gm.graph.nodes if n.op == "placeholder"]
     meta_values = [n.meta.get("example_value") for n in placeholders] if len(placeholders) == len(example_inputs) else [None] * len(example_inputs)
     graph_fake_mode = next(
-        (maybe_get_fake_mode(ev.fake_elem) for ev in meta_values if isinstance(ev, remote.RemoteTensor) and ev.is_fake),
+        (
+            maybe_get_fake_mode(ev.fake_elem if isinstance(ev, remote.RemoteTensor) else ev)
+            for ev in (*meta_values, *(t for _, t in tensor_inputs))
+            if (isinstance(ev, remote.RemoteTensor) and ev.is_fake) or (isinstance(ev, torch.Tensor) and is_fake_tensor(ev))
+        ),
         None,
     )
     fake_mode = graph_fake_mode if graph_fake_mode is not None else FakeTensorMode(allow_non_fake_inputs=False)
-    lowerer = _FXLowerer(session, fake_mode, grad_enabled)
+    lowerer = _FXLowerer(session, fake_mode, grad_enabled, meta_as_remote=meta_as_remote)
     placeholder_arg_by_id: dict[int, int] = {}
     tensor_slot_by_arg = {arg_idx: slot_idx for slot_idx, (arg_idx, _) in enumerate(tensor_inputs)}
     try:
         with torch.no_grad(), fake_mode:
             fake_inputs: list[object] = []
             for arg_idx, item in enumerate(example_inputs):
-                if isinstance(item, remote.RemoteTensor):
+                if arg_idx in tensor_slot_by_arg:
+                    assert isinstance(item, torch.Tensor)
                     meta_t = meta_values[arg_idx]
-                    src = meta_t if isinstance(meta_t, remote.RemoteTensor) else item
+                    src = meta_t if isinstance(meta_t, torch.Tensor) else item
                     elem = torch.empty_strided(tuple(src.shape), tuple(src.stride()), dtype=src.dtype, device="meta")
                     fake_t = remote.RemoteTensor.from_fake(session, elem)
                     lowerer.slot_refs[id(fake_t)] = _SlotRef("input", tensor_slot_by_arg[arg_idx])
@@ -359,25 +469,12 @@ def backend(gm: torch.fx.GraphModule, example_inputs: Sequence[object]) -> Calla
             with _LoweringDispatchMode(lowerer), _LoweringFunctionMode(lowerer):
                 fake_out = gm(*fake_inputs)
     except (_LoweringAbort, RuntimeError, TypeError, ValueError):
-        return gm.forward
-
-    if not lowerer.ops:
-        return gm.forward
+        return None
+    if not lowerer.ops and not allow_empty_ops:
+        return None
 
     num_inputs, num_captures = len(tensor_inputs), len(lowerer.cap_refs)
     try:
-        fn_ops = [
-            worker_pb2.FunctionOp(
-                op=op_name,
-                args=[_encode_fn_arg(a, session, num_inputs, num_captures) for a in op_args],
-                kwargs=[
-                    worker_pb2.NamedOpArg(name=k, value=_encode_fn_arg(v, session, num_inputs, num_captures))
-                    for k, v in op_kwargs
-                ],
-                unpack_outputs=unpack,
-            )
-            for op_name, op_args, op_kwargs, unpack in lowerer.ops
-        ]
         flat_out, out_spec = pytree.tree_flatten(fake_out)
         output_slots: list[int] = []
         slot_to_out: dict[int, int] = {}
@@ -392,7 +489,7 @@ def backend(gm: torch.fx.GraphModule, example_inputs: Sequence[object]) -> Calla
                     out_plan.append(_OutSlot("static", cap_real))
                 elif not leaf.is_fake:
                     if leaf.session is not session or (grad_enabled and leaf.requires_grad):
-                        return gm.forward
+                        return None
                     out_plan.append(_OutSlot("static", leaf))
                 elif (ref := lowerer.slot_refs.get(id(leaf))) is not None:
                     slot = _resolve_slot(ref, num_inputs, num_captures)
@@ -401,25 +498,101 @@ def backend(gm: torch.fx.GraphModule, example_inputs: Sequence[object]) -> Calla
                         output_slots.append(slot)
                     out_plan.append(_OutSlot("result", out_idx))
                 else:
-                    return gm.forward
+                    return None
             else:
-                return gm.forward
-        fn_handle = session.define_function(
-            name=str(getattr(gm, "_name", "") or "dynamo_graph"),
-            num_inputs=num_inputs + num_captures,
-            ops=fn_ops,
-            output_slots=output_slots,
-        )
+                return None
+        fn_handle: _HandleLike | None = None
+        if lowerer.ops:
+            fn_ops = [
+                worker_pb2.FunctionOp(
+                    op=op_name,
+                    args=[_encode_fn_arg(a, session, num_inputs, num_captures) for a in op_args],
+                    kwargs=[
+                        worker_pb2.NamedOpArg(name=k, value=_encode_fn_arg(v, session, num_inputs, num_captures))
+                        for k, v in op_kwargs
+                    ],
+                    unpack_outputs=unpack,
+                )
+                for op_name, op_args, op_kwargs, unpack in lowerer.ops
+            ]
+            fn_handle = session.define_function(
+                name=str(getattr(gm, "_name", "") or fn_name),
+                num_inputs=num_inputs + num_captures,
+                ops=fn_ops,
+                output_slots=output_slots,
+            )
     except (_LoweringAbort, grpc.RpcError, ValueError, RuntimeError):
-        return gm.forward
-
-    return _CompiledFXGraph(
-        session=session,
+        return None
+    return _LoweredPlan(
         fn_handle=fn_handle,
-        num_args=len(example_inputs),
         tensor_arg_indices=tuple(arg_idx for arg_idx, _ in tensor_inputs),
         cap_refs=tuple(lowerer.cap_refs),
         out_spec=out_spec,
         out_plan=tuple(out_plan),
-        fallback=gm.forward,
     )
+
+
+def _compile_aot_subgraph(
+    gm: torch.fx.GraphModule, example_inputs: Sequence[object], session: remote.RemoteSession, fn_name: str
+) -> Callable[..., Any]:
+    fallback = _make_aot_fallback(gm, session)
+    tensor_inputs = _resolve_aot_inputs(example_inputs)
+    if tensor_inputs is None:
+        return fallback
+    plan = _lower_graph(
+        gm, example_inputs, session, tensor_inputs,
+        grad_enabled=False, meta_as_remote=True, allow_empty_ops=True, fn_name=fn_name,
+    )
+    if plan is None:
+        return fallback
+    return _box_callable(_CompiledFXGraph(session, plan, len(example_inputs), fallback, aot=True).call_boxed)
+
+
+def _compile_aot(
+    gm: torch.fx.GraphModule, example_inputs: Sequence[object], session: remote.RemoteSession
+) -> Callable[..., Any]:
+    def _fw(sub_gm: torch.fx.GraphModule, sub_in: Sequence[object]) -> Callable[..., Any]:
+        return _compile_aot_subgraph(sub_gm, sub_in, session, "aot_forward")
+
+    def _bw(sub_gm: torch.fx.GraphModule, sub_in: Sequence[object]) -> Callable[..., Any]:
+        return _compile_aot_subgraph(sub_gm, sub_in, session, "aot_backward")
+
+    patch_config: Callable[..., contextlib.AbstractContextManager[None]] = getattr(functorch_config, "patch")
+    try:
+        with patch_config(disable_guess_zero_tangent_for_mutated_input_subclass=True):
+            compiled: Callable[..., Any] = aot_autograd(
+                fw_compiler=_fw, bw_compiler=_bw, keep_inference_input_mutations=True
+            )(gm, list(example_inputs))
+    except (RuntimeError, TypeError, ValueError):
+        return gm.forward
+    return compiled
+
+
+def backend(gm: torch.fx.GraphModule, example_inputs: Sequence[object]) -> Callable[..., Any]:
+    """Lowers a TorchDynamo FX GraphModule into TensorWorker.DefineFunction callables.
+
+    When autograd is active and at least one remote input requires gradients,
+    delegates to PyTorch AOTAutograd to compile both forward and backward
+    subgraphs into TensorWorker functions. Unsupported ops, host transfers,
+    and mixed-session or non-remote inputs fall back cleanly to eager execution.
+    """
+    session, tensor_inputs = _resolve_inputs(example_inputs)
+    if session is None:
+        return gm.forward
+    grad_enabled = torch.is_grad_enabled()
+    if grad_enabled and any(t.requires_grad for _, t in tensor_inputs):
+        return _compile_aot(gm, example_inputs, session)
+
+    plan = _lower_graph(
+        gm,
+        example_inputs,
+        session,
+        tensor_inputs,
+        grad_enabled=grad_enabled,
+        meta_as_remote=False,
+        allow_empty_ops=False,
+        fn_name="dynamo_graph",
+    )
+    if plan is None:
+        return gm.forward
+    return _CompiledFXGraph(session=session, plan=plan, num_args=len(example_inputs), fallback=gm.forward)

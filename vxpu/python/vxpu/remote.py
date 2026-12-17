@@ -34,6 +34,7 @@ import grpc
 import torch
 from torch._guards import detect_fake_mode
 from torch._subclasses.fake_tensor import is_fake_tensor, maybe_get_fake_mode
+from torch._subclasses.functional_tensor import FunctionalTensor
 from torch.overrides import TorchFunctionMode
 from torch.utils import _pytree as pytree
 from torch.utils._mode_utils import no_dispatch
@@ -78,6 +79,31 @@ _AUTOCAST_FP32: frozenset[object] = frozenset({
 _active_lock = threading.Lock()
 _active_session: RemoteSession | None = None
 _sessions_by_id: weakref.WeakValueDictionary[str, RemoteSession] = weakref.WeakValueDictionary()
+_elem_handles_lock = threading.Lock()
+_elem_handles: dict[int, tuple[weakref.ref[torch.Tensor], _Handle]] = {}
+
+
+def _register_elem_handle(elem: torch.Tensor, handle_ref: _Handle) -> None:
+    key = id(elem)
+
+    def _cleanup(ref: weakref.ref[torch.Tensor], k: int = key) -> None:
+        with _elem_handles_lock:
+            entry = _elem_handles.get(k)
+            if entry is not None and entry[0] is ref:
+                del _elem_handles[k]
+
+    weak = weakref.ref(elem, _cleanup)
+    with _elem_handles_lock:
+        _elem_handles[key] = (weak, handle_ref)
+
+
+def elem_handle_ref(elem: torch.Tensor) -> _Handle | None:
+    """Returns the worker handle backing an unwrapped RemoteTensor._elem, if any."""
+    with _elem_handles_lock:
+        entry = _elem_handles.get(id(elem))
+        if entry is not None and entry[0]() is elem:
+            return entry[1]
+    return None
 
 
 def _to_device(value: object) -> torch.device | None:
@@ -483,14 +509,21 @@ def _dispatch_fake(
     def _unwrap(value: object) -> object:
         if isinstance(value, RemoteTensor):
             elem = value._elem  # pyright: ignore[reportPrivateUsage]
-            return fake_mode.from_tensor(elem) if not is_fake_tensor(elem) and fake_mode is not None else elem
+            return fake_mode.from_tensor(elem) if type(elem) is torch.Tensor and fake_mode is not None else elem
         if isinstance(value, torch.Tensor) and is_fake_tensor(value) and value.device.type == session.device.type:
             return value.to("meta")
         return value
 
     u_args = cast(tuple[object, ...], pytree.tree_map(_unwrap, args))
     u_kw = cast(dict[str, object], pytree.tree_map(_unwrap, dict(kwargs)))
-    if (dev := target_device(func, u_args, u_kw)) is not None and dev.type == session.device.type:
+    if (dev := target_device(func, u_args, u_kw)) is not None and (
+        dev.type == session.device.type
+        or (
+            dev.type == "cpu"
+            and not torch.is_grad_enabled()
+            and isinstance(first._elem, FunctionalTensor)  # pyright: ignore[reportPrivateUsage]
+        )
+    ):
         u_args, u_kw = rewrite_device_arg(func, u_args, u_kw, torch.device("meta"))
     out = func(*u_args, **u_kw)
     mutated = _mutated_target(func, args, kwargs)
@@ -551,6 +584,7 @@ class RemoteTensor(torch.Tensor):
                 if stride is not None
                 else torch.empty(shape, dtype=dtype, device="meta")
             )
+        _register_elem_handle(elem, handle_ref)
         tensor._elem = elem
         tensor.handle_ref, tensor.handle, tensor.session = handle_ref, handle_ref.handle, handle_ref.session
         return tensor
@@ -566,6 +600,24 @@ class RemoteTensor(torch.Tensor):
         del handle_ref, shape, dtype, requires_grad, stride
 
     @classmethod
+    def from_elem(
+        cls,
+        elem: torch.Tensor,
+        handle_ref: _Handle,
+        *,
+        outer_size: Sequence[int] | None = None,
+        outer_stride: Sequence[int] | None = None,
+    ) -> RemoteTensor:
+        """Reconstructs a live RemoteTensor from an unwrapped _elem tensor and its worker handle."""
+        make_sub: Callable[..., RemoteTensor] = getattr(torch.Tensor, "_make_wrapper_subclass")
+        size = tuple(outer_size) if outer_size is not None else tuple(elem.shape)
+        stride = tuple(outer_stride) if outer_stride is not None else tuple(elem.stride())
+        tensor = make_sub(cls, size, strides=stride, dtype=elem.dtype, device="meta", requires_grad=False)
+        tensor._elem = elem
+        tensor.handle_ref, tensor.handle, tensor.session = handle_ref, handle_ref.handle, handle_ref.session
+        return tensor
+
+    @classmethod
     def from_fake(
         cls,
         session: RemoteSession,
@@ -574,12 +626,13 @@ class RemoteTensor(torch.Tensor):
         outer_size: Sequence[int | torch.SymInt] | None = None,
         outer_stride: Sequence[int | torch.SymInt] | None = None,
     ) -> RemoteTensor:
-        """Creates a trace-only RemoteTensor wrapping a FakeTensor without a worker handle."""
+        """Creates a trace-only RemoteTensor wrapping a FakeTensor or FunctionalTensor without a worker handle."""
         make_sub: Callable[..., RemoteTensor] = getattr(torch.Tensor, "_make_wrapper_subclass")
         size = tuple(outer_size) if outer_size is not None else tuple(elem.shape)
         stride = tuple(outer_stride) if outer_stride is not None else tuple(elem.stride())
+        # Use device="cpu" on the zero-storage wrapper so AutogradCPU decomposes CompositeImplicitAutograd ops.
         tensor = make_sub(
-            cls, size, strides=stride, dtype=elem.dtype, device="meta", requires_grad=elem.requires_grad
+            cls, size, strides=stride, dtype=elem.dtype, device="cpu", requires_grad=elem.requires_grad
         )
         tensor._elem = elem
         tensor.handle_ref, tensor.handle, tensor.session = _Handle(session, 0), 0, session
@@ -587,8 +640,8 @@ class RemoteTensor(torch.Tensor):
 
     @property
     def is_fake(self) -> bool:
-        """Returns True when this RemoteTensor wraps a FakeTensor for tracing."""
-        return is_fake_tensor(self._elem)
+        """Returns True when this RemoteTensor is a trace-only wrapper without a worker handle."""
+        return self.handle_ref.handle == 0 or is_fake_tensor(self._elem)
 
     @property
     def fake_elem(self) -> torch.Tensor:
@@ -613,11 +666,22 @@ class RemoteTensor(torch.Tensor):
             raise RuntimeError(f"remote session {session_id!r} is no longer active")
         elem = inner_tensors["_elem"]
         assert isinstance(elem, torch.Tensor)
+        if (handle_ref := elem_handle_ref(elem)) is not None:
+            return cls.from_elem(
+                elem,
+                handle_ref,
+                outer_size=tuple(int(d) for d in outer_size),
+                outer_stride=tuple(int(s) for s in outer_stride),
+            )
         return cls.from_fake(session, elem, outer_size=outer_size, outer_stride=outer_stride)
 
     @property
     def device(self) -> torch.device:  # pyright: ignore[reportIncompatibleVariableOverride]
         return self.session.device
+
+    @property
+    def is_cpu(self) -> bool:  # pyright: ignore[reportIncompatibleVariableOverride]
+        return self.session.device.type == "cpu"
 
     @property
     def is_cuda(self) -> bool:  # pyright: ignore[reportIncompatibleVariableOverride]
@@ -658,6 +722,30 @@ _disable_compile: Callable[[Callable[..., object]], Callable[..., object]] = get
 _call_eager_tf_disabled = _disable_compile(_call_eager_tf)
 
 
+def _device_type_hint(value: object) -> str | None:
+    if isinstance(value, torch.device):
+        return value.type
+    if isinstance(value, str):
+        return value.split(":", 1)[0]
+    return None
+
+
+def is_host_transfer(session: RemoteSession, func: Any, args: tuple[object, ...], kw: Mapping[str, object]) -> bool:
+    """Returns True when func transfers a RemoteTensor to a non-remote device."""
+    first = args[0] if args else None
+    if func is torch.Tensor.cpu and isinstance(first, RemoteTensor) and session.device.type != "cpu":
+        return True
+    if func is torch.Tensor.to and isinstance(first, RemoteTensor):
+        dev_type = _device_type_hint(kw.get("device"))
+        if dev_type is None and len(args) > 1:
+            dev_type = _device_type_hint(args[1])
+            if dev_type is None and isinstance(args[1], torch.Tensor):
+                dev_type = args[1].device.type
+        if dev_type is not None and dev_type != session.device.type and dev_type != "meta":
+            return True
+    return False
+
+
 class _RemoteFunctionMode(TorchFunctionMode):
     def __init__(self, session: RemoteSession) -> None:
         super().__init__()
@@ -668,7 +756,9 @@ class _RemoteFunctionMode(TorchFunctionMode):
     ) -> object:
         kw = dict(kwargs) if kwargs else {}
         if torch.compiler.is_compiling():
-            if func in (torch.tensor, torch.as_tensor) and kw.get("device") is not None:
+            if (func in (torch.tensor, torch.as_tensor) and kw.get("device") is not None) or is_host_transfer(
+                self._session, func, args, kw
+            ):
                 return _call_eager_tf_disabled(self, func, args, kw)
             args, kw = _apply_autocast(func, args, kw)
             return func(*args, **kw)
@@ -730,6 +820,26 @@ class _RemoteFunctionMode(TorchFunctionMode):
         return func(*args, **kw)
 
 
+def _copy_meta_elem(dst: torch.Tensor, src: torch.Tensor, src_ref: _Handle) -> torch.Tensor:
+    session = src_ref.session
+    src_remote = RemoteTensor.from_elem(src, src_ref)
+    if (dst_ref := elem_handle_ref(dst)) is not None:
+        if dst_ref.session is not session:
+            raise RuntimeError("cannot mix RemoteTensors from different sessions")
+        dst_remote = RemoteTensor.from_elem(dst, dst_ref)
+        session.run_op("aten.copy_.default", (dst_remote, src_remote), {}, mutated_target=dst_remote)
+        return dst
+    restrided = session.run_op(
+        "aten.empty_strided.default",
+        (tuple(dst.shape), tuple(dst.stride())),
+        {"dtype": dst.dtype, "device": session.device},
+    )
+    assert isinstance(restrided, RemoteTensor)
+    session.run_op("aten.copy_.default", (restrided, src_remote), {}, mutated_target=restrided)
+    _register_elem_handle(dst, restrided.handle_ref)
+    return dst
+
+
 class _RemoteDispatchMode(TorchDispatchMode):
     def __init__(self, session: RemoteSession) -> None:
         super().__init__()  # pyright: ignore[reportUnknownMemberType]
@@ -747,6 +857,24 @@ class _RemoteDispatchMode(TorchDispatchMode):
             return _dispatch_fake(func, args, kw, first_fake)
         if _find_session((args, kw)) is not None or _check_remote_device(self._session, kw.get("device")):
             return _dispatch_aten(self._session, func, args, kw)
+        if (
+            func == torch.ops.aten.zeros.default
+            and isinstance(dev := kw.get("device"), torch.device)
+            and dev.type == "meta"
+            and torch._C._current_graph_task_id() != -1  # pyright: ignore[reportPrivateUsage]
+        ):
+            # C++ autograd materializes zero tangents on self.device() ("meta" for RemoteTensor).
+            return _dispatch_aten(self._session, func, args, {**kw, "device": self._session.device})
+        if (
+            func == torch.ops.aten.copy_.default
+            and len(args) >= 2
+            and isinstance(dst := args[0], torch.Tensor)
+            and isinstance(src := args[1], torch.Tensor)
+            and dst.device.type == "meta"
+            and src.device.type == "meta"
+            and (src_ref := elem_handle_ref(src)) is not None
+        ):
+            return _copy_meta_elem(dst, src, src_ref)
         if not str(func).startswith("profiler."):
             self._session.abort_capture(f"local host op {func}")
         return func(*args, **kw)
