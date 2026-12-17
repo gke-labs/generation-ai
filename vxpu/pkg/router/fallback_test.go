@@ -40,10 +40,10 @@ import (
 	"github.com/gke-labs/generation-ai/vxpu/pkg/weightstore"
 )
 
-// chatGatingExecutor wraps loadingExecutor and optionally pauses ExecuteChat so
+// chatGatingExecutor wraps fakeExecutor and optionally pauses ExecuteChat so
 // tests can assert that hot-upgrade waits for in-flight turns to finish.
 type chatGatingExecutor struct {
-	loadingExecutor
+	fakeExecutor
 	chatMu      sync.Mutex
 	chatStarted chan struct{}
 	chatGate    chan struct{}
@@ -235,9 +235,8 @@ func TestEagerFallback_HotUpgradeWaitsForInFlightRequest(t *testing.T) {
 	f := newPkgJobFixture(t, nil, nil, nil, "nvidia-l4", "g2-standard-48")
 	// Wire a gating executor into the fixture's agent so we can pause ExecuteChat.
 	gateExec := &chatGatingExecutor{
-		loadingExecutor: loadingExecutor{
-			acceptAnyGraph: true,
-			probe:          probeJSONForMachine(t, "g2-standard-48"),
+		fakeExecutor: fakeExecutor{
+			probe: probeJSONForMachine(t, "g2-standard-48"),
 		},
 		chatStarted: make(chan struct{}),
 		chatGate:    make(chan struct{}),
@@ -508,16 +507,15 @@ func TestEagerFallback_LocalAgentAsyncBuildAndHotUpgrade(t *testing.T) {
 		},
 	})
 
-	exec := &loadingExecutor{
-		acceptAnyGraph: true,
-		probe:          probeJSONForMachine(t, "g2-standard-48"),
+	exec := &fakeExecutor{
+		probe: probeJSONForMachine(t, "g2-standard-48"),
 	}
 	execAddr := startExecutor(t, exec)
-	agent := &storeBackedAgent{
-		store:           st,
+	agent := &fakeAgent{
 		endpoint:        execAddr,
 		compilerAddr:    compAddr,
 		softwareVersion: "deadbeef",
+		onStage:         st.stagePackages(nil),
 	}
 	agentAddr := startAgent(t, agent)
 
@@ -756,9 +754,9 @@ func TestEagerFallback_DeleteDesiredCleansUpLocalBuild(t *testing.T) {
 		},
 	})
 
-	exec := &loadingExecutor{acceptAnyGraph: true, probe: probeJSONForMachine(t, "g2-standard-48")}
+	exec := &fakeExecutor{probe: probeJSONForMachine(t, "g2-standard-48")}
 	execAddr := startExecutor(t, exec)
-	agent := &storeBackedAgent{store: st, endpoint: execAddr, compilerAddr: compAddr, softwareVersion: "deadbeef"}
+	agent := &fakeAgent{endpoint: execAddr, compilerAddr: compAddr, softwareVersion: "deadbeef", onStage: st.stagePackages(nil)}
 	agentAddr := startAgent(t, agent)
 
 	srv := NewServer(nil, "default", "vxpu-executor:v1", "nvidia-l4")
@@ -796,7 +794,7 @@ func TestEagerFallback_DeleteDesiredCleansUpLocalBuild(t *testing.T) {
 // test can verify that Upgrading status and the turn gate are active before
 // LoadModel returns.
 type upgradePausingExecutor struct {
-	loadingExecutor
+	fakeExecutor
 	upgradeStarted chan struct{}
 	upgradeGate    chan struct{}
 }
@@ -817,7 +815,7 @@ func (e *upgradePausingExecutor) LoadModel(ctx context.Context, req *pb.LoadMode
 			return nil, ctx.Err()
 		}
 	}
-	return e.loadingExecutor.LoadModel(ctx, req)
+	return e.fakeExecutor.LoadModel(ctx, req)
 }
 
 func TestEagerFallback_UpgradeGateBlocksTurnsAndPublishesUpgradingBeforeLoadModel(t *testing.T) {
@@ -827,9 +825,8 @@ func TestEagerFallback_UpgradeGateBlocksTurnsAndPublishesUpgradingBeforeLoadMode
 
 	f := newPkgJobFixture(t, nil, nil, nil, "nvidia-l4", "g2-standard-48")
 	pauseExec := &upgradePausingExecutor{
-		loadingExecutor: loadingExecutor{
-			acceptAnyGraph: true,
-			probe:          probeJSONForMachine(t, "g2-standard-48"),
+		fakeExecutor: fakeExecutor{
+			probe: probeJSONForMachine(t, "g2-standard-48"),
 		},
 		upgradeStarted: make(chan struct{}),
 		upgradeGate:    make(chan struct{}),
@@ -943,9 +940,9 @@ func TestEagerFallback_LocalCompilerInternalFailureStopsLoopAndUnblocksStrict(t 
 		},
 	})
 
-	exec := &loadingExecutor{acceptAnyGraph: true, probe: probeJSONForMachine(t, "g2-standard-48")}
+	exec := &fakeExecutor{probe: probeJSONForMachine(t, "g2-standard-48")}
 	execAddr := startExecutor(t, exec)
-	agent := &storeBackedAgent{store: st, endpoint: execAddr, compilerAddr: compAddr, softwareVersion: "deadbeef"}
+	agent := &fakeAgent{endpoint: execAddr, compilerAddr: compAddr, softwareVersion: "deadbeef", onStage: st.stagePackages(nil)}
 	agentAddr := startAgent(t, agent)
 
 	srv := NewServer(nil, "default", "vxpu-executor:v1", "nvidia-l4")

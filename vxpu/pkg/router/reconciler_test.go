@@ -37,196 +37,11 @@ import (
 	"k8s.io/client-go/util/workqueue"
 )
 
-type reconcilerFakeExecutor struct {
-	pb.UnimplementedExecutorServer
-	mu           sync.Mutex
-	loads        int
-	sessions     int
-	tokens       [][]int32
-	loadErr      error
-	getLoadErr   error
-	execErr      error
-	state        pb.LoadState
-	lastPlan     map[string]string
-	lastPlanHash string
-	lastPrefill  []byte
-	unloaded     bool
-	lastModel    string
-	modelStates  map[string]pb.LoadState
-}
-
-func (e *reconcilerFakeExecutor) lastLoadedPrefill() string {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return string(e.lastPrefill)
-}
-
-func (e *reconcilerFakeExecutor) Describe(ctx context.Context, req *pb.DescribeRequest) (*pb.DescribeResponse, error) {
-	return &pb.DescribeResponse{
-		HardwareJson: `{"cpu": "fake-cpu", "cpu_threads": 4, "ram_bytes": 1000000000}`,
-	}, nil
-}
-
-func (e *reconcilerFakeExecutor) GetLoad(ctx context.Context, req *pb.GetLoadRequest) (*pb.GetLoadResponse, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.getLoadErr != nil {
-		return nil, e.getLoadErr
-	}
-	if e.unloaded {
-		return &pb.GetLoadResponse{State: pb.LoadState_LOAD_STATE_NONE}, nil
-	}
-	if e.modelStates != nil {
-		if st, ok := e.modelStates[e.lastModel]; ok {
-			return &pb.GetLoadResponse{State: st, PlanHash: e.lastPlanHash}, nil
-		}
-	}
-	if e.state != pb.LoadState_LOAD_STATE_NONE {
-		return &pb.GetLoadResponse{State: e.state, PlanHash: e.lastPlanHash}, nil
-	}
-	if e.loads == 0 {
-		return &pb.GetLoadResponse{State: pb.LoadState_LOAD_STATE_NONE}, nil
-	}
-	return &pb.GetLoadResponse{State: pb.LoadState_LOAD_STATE_READY, PlanHash: e.lastPlanHash}, nil
-}
-
-func (e *reconcilerFakeExecutor) LoadModel(ctx context.Context, req *pb.LoadModelRequest) (*pb.LoadModelResponse, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.loads++
-	e.unloaded = false
-	e.lastPlan = req.Plan
-	e.lastPlanHash = req.GetPlanFile().GetPlanHash()
-	e.lastPrefill = append([]byte(nil), req.GetPrefillGraph()...)
-	m := modelFromManifest(req.ManifestJson)
-	e.lastModel = m
-	if e.loadErr != nil {
-		return nil, e.loadErr
-	}
-	if e.modelStates == nil {
-		e.modelStates = make(map[string]pb.LoadState)
-	}
-	if _, ok := e.modelStates[m]; !ok {
-		e.modelStates[m] = pb.LoadState_LOAD_STATE_READY
-	}
-	return &pb.LoadModelResponse{Success: true}, nil
-}
-
-func (e *reconcilerFakeExecutor) NewSession(ctx context.Context, req *pb.NewSessionRequest) (*pb.NewSessionResponse, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.sessions++
-	return &pb.NewSessionResponse{SessionId: "test-session"}, nil
-}
-
-func (e *reconcilerFakeExecutor) Execute(req *pb.ExecuteRequest, stream grpc.ServerStreamingServer[pb.ExecuteResponse]) error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.execErr != nil {
-		return e.execErr
-	}
-	toks := []int32{10, 20, 30}
-	if len(e.tokens) > 0 {
-		toks = e.tokens[0]
-		e.tokens = e.tokens[1:]
-	}
-	if err := stream.Send(&pb.ExecuteResponse{
-		Response: &pb.GenerateResponse{TokenIds: toks},
-	}); err != nil {
-		return err
-	}
-	return stream.Send(&pb.ExecuteResponse{
-		Response: &pb.GenerateResponse{Done: true},
-	})
-}
-
-type reconcilerFakeAgent struct {
-	pb.UnimplementedAgentServer
-	mu                  sync.Mutex
-	endpoint            string
-	processStatus       *pb.ProcessStatus
-	startCalls          int
-	stopCalls           int
-	stopErr             error
-	getProcessErr       error
-	getProcessCalls     int
-	failGetProcessAfter int
-	stagePkgCalls       []*pb.StagePackagesRequest
-	stagePkgErrors      []error
-	softwareVersion     string
-}
-
-func (f *reconcilerFakeAgent) StartProcess(ctx context.Context, req *pb.StartProcessRequest) (*pb.StartProcessResponse, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.startCalls++
-	ep := f.endpoint
-	if ep == "" {
-		ep = "127.0.0.1:50051"
-	}
-	pst := &pb.ProcessStatus{
-		Id:       req.Id,
-		Process:  req.Process,
-		State:    "running",
-		Pid:      1234,
-		Endpoint: ep,
-	}
-	f.processStatus = pst
-	return &pb.StartProcessResponse{
-		AlreadyRunning: false,
-		Status:         pst,
-	}, nil
-}
-
-func (f *reconcilerFakeAgent) StopProcess(ctx context.Context, req *pb.StopProcessRequest) (*pb.StopProcessResponse, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.stopCalls++
-	if f.stopErr != nil {
-		return nil, f.stopErr
-	}
-	f.processStatus = nil
-	return &pb.StopProcessResponse{}, nil
-}
-
-func (f *reconcilerFakeAgent) GetProcess(ctx context.Context, req *pb.GetProcessRequest) (*pb.GetProcessResponse, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.getProcessCalls++
-	if f.getProcessErr != nil && (f.failGetProcessAfter == 0 || f.getProcessCalls > f.failGetProcessAfter) {
-		return nil, f.getProcessErr
-	}
-	if f.processStatus == nil {
-		return nil, status.Errorf(codes.NotFound, "process %q not found", req.Id)
-	}
-	return &pb.GetProcessResponse{Status: f.processStatus}, nil
-}
-
-func (f *reconcilerFakeAgent) StagePackages(ctx context.Context, req *pb.StagePackagesRequest) (*pb.StagePackagesResponse, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.stagePkgCalls = append(f.stagePkgCalls, req)
-	if len(f.stagePkgErrors) > 0 {
-		err := f.stagePkgErrors[0]
-		f.stagePkgErrors = f.stagePkgErrors[1:]
-		if err != nil {
-			return nil, err
-		}
-	}
-	return &pb.StagePackagesResponse{}, nil
-}
-
-func (f *reconcilerFakeAgent) DescribeMachine(_ context.Context, _ *pb.DescribeMachineRequest) (*pb.Probe, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return &pb.Probe{SoftwareVersion: f.softwareVersion}, nil
-}
-
 type reconcilerFixture struct {
 	server      *Server
 	reconciler  *ModelReconciler
-	exec        *reconcilerFakeExecutor
-	agent       *reconcilerFakeAgent
+	exec        *fakeExecutor
+	agent       *fakeAgent
 	instanceKey string
 	desired     InstanceDesired
 	execAddr    string
@@ -236,9 +51,9 @@ type reconcilerFixture struct {
 func newReconcilerFixture(t *testing.T, golden *planpb.GoldenFile) *reconcilerFixture {
 	t.Helper()
 
-	exec := &reconcilerFakeExecutor{}
+	exec := &fakeExecutor{}
 	execAddr := startExecutor(t, exec)
-	agent := &reconcilerFakeAgent{endpoint: execAddr}
+	agent := &fakeAgent{endpoint: execAddr}
 
 	instanceKey := "test-instance-key"
 	pod := &corev1.Pod{
@@ -478,9 +293,9 @@ func TestModelReconciler_AsynchronousLoadingDoesNotBlockOtherInstances(t *testin
 	}
 
 	// Instance B runs on its own pod (127.0.0.2) with its own executor and agent.
-	execB := &reconcilerFakeExecutor{state: pb.LoadState_LOAD_STATE_READY}
+	execB := &fakeExecutor{state: pb.LoadState_LOAD_STATE_READY}
 	execAddrB := startExecutor(t, execB)
-	agentB := &reconcilerFakeAgent{endpoint: execAddrB}
+	agentB := &fakeAgent{endpoint: execAddrB}
 	agentAddrB := startAgent(t, agentB)
 
 	origDialer := f.server.agentDialer
@@ -701,7 +516,7 @@ func TestModelReconciler_RuntimeDiesThenRecovers(t *testing.T) {
 	}
 
 	f.agent.mu.Lock()
-	stopCalls := f.agent.stopCalls
+	stopCalls := len(f.agent.stopCalls)
 	f.agent.mu.Unlock()
 	if stopCalls == 0 {
 		t.Errorf("expected StopProcess call on agent for dead runtime")
@@ -1147,9 +962,9 @@ func TestLocalAgentMode_LoadAndSessionWithoutKubernetes(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
-	fakeExec := &reconcilerFakeExecutor{}
+	fakeExec := &fakeExecutor{sessionID: "test-session"}
 	execAddr := startExecutor(t, fakeExec)
-	fakeAg := &reconcilerFakeAgent{endpoint: execAddr}
+	fakeAg := &fakeAgent{endpoint: execAddr}
 	agentAddr := startAgent(t, fakeAg)
 
 	srv := NewServer(nil, "", "", "")
@@ -1183,7 +998,7 @@ func TestLocalAgentMode_LoadAndSessionWithoutKubernetes(t *testing.T) {
 	}
 
 	fakeAg.mu.Lock()
-	startCalls := fakeAg.startCalls
+	startCalls := len(fakeAg.startCalls)
 	stageCalls := len(fakeAg.stagePkgCalls)
 	fakeAg.mu.Unlock()
 	if startCalls == 0 {
@@ -1198,9 +1013,9 @@ func TestLocalAgentMode_EvictsPreviousModelOnSwitch(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
-	fakeExec := &reconcilerFakeExecutor{}
+	fakeExec := &fakeExecutor{}
 	execAddr := startExecutor(t, fakeExec)
-	fakeAg := &reconcilerFakeAgent{endpoint: execAddr}
+	fakeAg := &fakeAgent{endpoint: execAddr}
 	agentAddr := startAgent(t, fakeAg)
 
 	srv := NewServer(nil, "", "", "")
@@ -1252,11 +1067,11 @@ func TestLocalAgentMode_RemoveExecutorKeepsSharedAgentConnOpen(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
-	ep1 := startExecutor(t, &reconcilerFakeExecutor{})
-	exec2 := &reconcilerFakeExecutor{}
+	ep1 := startExecutor(t, &fakeExecutor{})
+	exec2 := &fakeExecutor{}
 	ep2 := startExecutor(t, exec2)
 
-	fakeAg := &reconcilerFakeAgent{endpoint: ep1}
+	fakeAg := &fakeAgent{endpoint: ep1}
 	agentAddr := startAgent(t, fakeAg)
 
 	srv := NewServer(nil, "", "", "")

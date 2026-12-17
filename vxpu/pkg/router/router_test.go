@@ -26,7 +26,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -609,64 +608,40 @@ func TestMultiHostTPUSlice_ProvisionLifecycleAndGuards(t *testing.T) {
 	}
 }
 
-type lockstepAgent struct {
-	pb.UnimplementedAgentServer
-	endpoint string
-	started  *atomic.Int32
-	stopped  *atomic.Int32
-	barrier  chan struct{}
-	want     int32
-	fail     bool
-	getErr   error
-	running  atomic.Bool
-}
-
-func (a *lockstepAgent) GetProcess(_ context.Context, req *pb.GetProcessRequest) (*pb.GetProcessResponse, error) {
-	if a.getErr != nil {
-		return nil, a.getErr
-	}
-	if !a.running.Load() {
-		return nil, status.Error(codes.NotFound, "not started")
-	}
-	return &pb.GetProcessResponse{Status: &pb.ProcessStatus{Id: req.Id, State: "running", Endpoint: a.endpoint}}, nil
-}
-
-func (a *lockstepAgent) StartProcess(ctx context.Context, req *pb.StartProcessRequest) (*pb.StartProcessResponse, error) {
-	if a.fail {
-		return nil, status.Error(codes.Internal, "worker init failed")
-	}
-	if a.started != nil && a.started.Add(1) == a.want && a.barrier != nil {
-		close(a.barrier)
-	}
-	if a.barrier != nil {
-		select {
-		case <-a.barrier:
-		case <-ctx.Done():
-			return nil, status.FromContextError(ctx.Err()).Err()
-		}
-	}
-	a.running.Store(true)
-	return &pb.StartProcessResponse{Status: &pb.ProcessStatus{Id: req.Id, State: "running", Endpoint: a.endpoint}}, nil
-}
-
-func (a *lockstepAgent) StopProcess(_ context.Context, _ *pb.StopProcessRequest) (*pb.StopProcessResponse, error) {
-	a.running.Store(false)
-	a.stopped.Add(1)
-	return &pb.StopProcessResponse{}, nil
-}
-
 func TestStartRuntimeSlice_ConcurrentAndPartialFailure(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
 	const workers = 4
-	var started, stopped atomic.Int32
+	var started atomic.Int32
 	barrier := make(chan struct{})
-	hosts, wantEndpoints, agents := make([]string, workers), make([]string, workers), make([]*lockstepAgent, workers)
+	hosts, wantEndpoints, agents := make([]string, workers), make([]string, workers), make([]*fakeAgent, workers)
 	for i := 0; i < workers; i++ {
 		wantEndpoints[i] = fmt.Sprintf("10.0.9.%d:50051", i)
-		agents[i] = &lockstepAgent{endpoint: wantEndpoints[i], started: &started, stopped: &stopped, barrier: barrier, want: workers}
+		agents[i] = &fakeAgent{
+			endpoint: wantEndpoints[i],
+			onStart: func(ctx context.Context, _ *pb.StartProcessRequest) error {
+				if started.Add(1) == workers {
+					close(barrier)
+				}
+				select {
+				case <-barrier:
+					return nil
+				case <-ctx.Done():
+					return status.FromContextError(ctx.Err()).Err()
+				}
+			},
+		}
 		hosts[i] = startAgent(t, agents[i])
+	}
+	stoppedCount := func() int {
+		total := 0
+		for _, a := range agents {
+			a.mu.Lock()
+			total += len(a.stopCalls)
+			a.mu.Unlock()
+		}
+		return total
 	}
 
 	cs := fake.NewSimpleClientset()
@@ -696,21 +671,27 @@ func TestStartRuntimeSlice_ConcurrentAndPartialFailure(t *testing.T) {
 	if eps, err := s.ensureWorkerSlice(ctx, hosts); err != nil || !slices.Equal(eps, wantEndpoints) {
 		t.Fatalf("ensureWorkerSlice(healthy) = (%v, %v), want %v", eps, err, wantEndpoints)
 	}
-	stoppedBefore := stopped.Load()
-	agents[2].getErr = status.Error(codes.Unavailable, "transient peer blip")
+	stoppedBefore := stoppedCount()
+	agents[2].mu.Lock()
+	agents[2].getProcessErr = status.Error(codes.Unavailable, "transient peer blip")
+	agents[2].mu.Unlock()
 	if _, err := s.executorEndpoint(ctx, "spmd-model"); status.Code(err) != codes.Internal {
 		t.Fatalf("executorEndpoint(peer error) = %v, want Internal", err)
 	}
 	if _, err := s.ensureWorkerSlice(ctx, hosts); status.Code(err) != codes.Unavailable {
 		t.Fatalf("ensureWorkerSlice(peer error) = %v, want Unavailable", err)
 	}
-	if stopped.Load() != stoppedBefore {
-		t.Fatalf("transient GetProcess error must not stop peers, got %d stops", stopped.Load()-stoppedBefore)
+	if got := stoppedCount() - stoppedBefore; got != 0 {
+		t.Fatalf("transient GetProcess error must not stop peers, got %d stops", got)
 	}
-	agents[2].getErr = nil
+	agents[2].mu.Lock()
+	agents[2].getProcessErr = nil
+	agents[2].mu.Unlock()
 
 	// Stopped worker makes executorEndpoint return FailedPrecondition (leaving restart to reconciler).
-	agents[3].running.Store(false)
+	agents[3].mu.Lock()
+	agents[3].processStatus = nil
+	agents[3].mu.Unlock()
 	startedBefore := started.Load()
 	if _, err := s.executorEndpoint(ctx, "spmd-model"); status.Code(err) != codes.FailedPrecondition || started.Load() != startedBefore {
 		t.Fatalf("executorEndpoint(stopped worker) = %v (starts=%d), want FailedPrecondition and 0 starts", err, started.Load()-startedBefore)
@@ -718,7 +699,9 @@ func TestStartRuntimeSlice_ConcurrentAndPartialFailure(t *testing.T) {
 
 	// Partially running slice (worker 3 missing) stops peers, restarts in lockstep, and returns a live agent client.
 	for _, a := range agents {
-		a.barrier = nil
+		a.mu.Lock()
+		a.onStart = nil
+		a.mu.Unlock()
 	}
 	_, ac, _, err := s.reconciler.resolveEndpoint(ctx, inst, &InstanceDesired{Key: "spmd-model", Generation: 1})
 	if err != nil {
@@ -729,10 +712,12 @@ func TestStartRuntimeSlice_ConcurrentAndPartialFailure(t *testing.T) {
 	}
 
 	// Partial failure on one worker triggers best-effort StopProcess across peers.
-	stoppedBefore = stopped.Load()
-	agents[3].fail = true
-	if _, err := s.startRuntimeSlice(ctx, hosts); err == nil || stopped.Load()-stoppedBefore < workers-1 {
-		t.Fatalf("partial failure: err=%v stops=%d, want error and >= %d stops", err, stopped.Load()-stoppedBefore, workers-1)
+	stoppedBefore = stoppedCount()
+	agents[3].mu.Lock()
+	agents[3].startErrors = []error{status.Error(codes.Internal, "worker init failed")}
+	agents[3].mu.Unlock()
+	if _, err := s.startRuntimeSlice(ctx, hosts); err == nil || stoppedCount()-stoppedBefore < workers-1 {
+		t.Fatalf("partial failure: err=%v stops=%d, want error and >= %d stops", err, stoppedCount()-stoppedBefore, workers-1)
 	}
 }
 
@@ -846,93 +831,6 @@ func TestRewriteViaWeightStore_PreservesConfigVerbatim(t *testing.T) {
 	}
 	if want := store.URL + "/blobs/abc"; got.Files["abc"].Source != want {
 		t.Errorf("source: got %q want %q", got.Files["abc"].Source, want)
-	}
-}
-
-type fakeAgent struct {
-	pb.UnimplementedAgentServer
-	mu              sync.Mutex
-	endpoint        string
-	softwareVersion string
-	startCalls      []*pb.StartProcessRequest
-	stopCalls       []*pb.StopProcessRequest
-	stagePkgCalls   []*pb.StagePackagesRequest
-	stagePkgErr     error
-	startErrors     []error
-	processStatus   *pb.ProcessStatus
-}
-
-func (f *fakeAgent) DescribeMachine(_ context.Context, _ *pb.DescribeMachineRequest) (*pb.Probe, error) {
-	return &pb.Probe{SoftwareVersion: f.softwareVersion}, nil
-}
-
-func (f *fakeAgent) StartProcess(ctx context.Context, req *pb.StartProcessRequest) (*pb.StartProcessResponse, error) {
-	f.startCalls = append(f.startCalls, req)
-	if len(f.startErrors) > 0 {
-		err := f.startErrors[0]
-		f.startErrors = f.startErrors[1:]
-		if err != nil {
-			return nil, err
-		}
-	}
-	endpoint := f.endpoint
-	if f.processStatus != nil && f.processStatus.Endpoint != "" {
-		endpoint = f.processStatus.Endpoint
-	}
-	if endpoint == "" {
-		endpoint = "127.0.0.1:50051"
-	}
-	return &pb.StartProcessResponse{
-		AlreadyRunning: false,
-		Status: &pb.ProcessStatus{
-			Id:       req.Id,
-			Process:  req.Process,
-			State:    "running",
-			Pid:      1234,
-			Endpoint: endpoint,
-		},
-	}, nil
-}
-
-func (f *fakeAgent) StopProcess(ctx context.Context, req *pb.StopProcessRequest) (*pb.StopProcessResponse, error) {
-	f.stopCalls = append(f.stopCalls, req)
-	return &pb.StopProcessResponse{}, nil
-}
-
-func (f *fakeAgent) StagePackages(ctx context.Context, req *pb.StagePackagesRequest) (*pb.StagePackagesResponse, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.stagePkgCalls = append(f.stagePkgCalls, req)
-	if f.stagePkgErr != nil {
-		return nil, f.stagePkgErr
-	}
-	return &pb.StagePackagesResponse{}, nil
-}
-
-func (f *fakeAgent) GetProcess(ctx context.Context, req *pb.GetProcessRequest) (*pb.GetProcessResponse, error) {
-	if f.processStatus != nil {
-		return &pb.GetProcessResponse{Status: f.processStatus}, nil
-	}
-	endpoint := f.endpoint
-	if endpoint == "" {
-		endpoint = "127.0.0.1:50051"
-	}
-	return &pb.GetProcessResponse{
-		Status: &pb.ProcessStatus{
-			Id:       req.Id,
-			Process:  "executor",
-			State:    "running",
-			Pid:      1234,
-			Endpoint: endpoint,
-		},
-	}, nil
-}
-
-func fakeAgentDialer(t *testing.T, agentSrv pb.AgentServer) func(string) (*grpc.ClientConn, error) {
-	t.Helper()
-	addr := startAgent(t, agentSrv)
-	return func(string) (*grpc.ClientConn, error) {
-		return grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	}
 }
 

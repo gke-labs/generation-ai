@@ -52,9 +52,10 @@ func TestLoadModel_CancelledCallerStopsWaitingAndLoadContinues(t *testing.T) {
 	gateLoad := make(chan struct{})
 
 	f := newGoldenFixture(t, "test-cancel-load-continues", []int32{10, 20, 30})
-	f.exec.onLoad = func() {
+	f.exec.onLoad = func(*pb.LoadModelRequest) error {
 		close(loadStarted)
 		<-gateLoad
+		return nil
 	}
 
 	cancelCtx, cancel := context.WithCancel(f.ctx)
@@ -104,11 +105,12 @@ func TestLoadModel_ConcurrentCallsProduceOneLoad(t *testing.T) {
 	var loadOnce sync.Once
 
 	f := newGoldenFixture(t, "test-concurrent-one-load", []int32{10, 20, 30})
-	f.exec.onLoad = func() {
+	f.exec.onLoad = func(*pb.LoadModelRequest) error {
 		loadOnce.Do(func() {
 			close(loadStarted)
 			<-gateLoad
 		})
+		return nil
 	}
 
 	const callers = 2
@@ -287,10 +289,11 @@ func TestLoadModel_ExecutorLoadStateFailedCanRetry(t *testing.T) {
 	f := newGoldenFixture(t, "test-load-failed-retry", []int32{10, 20, 30})
 	var failNext bool = true
 	f.exec.mu.Lock()
-	f.exec.onLoad = func() {
+	f.exec.onLoad = func(*pb.LoadModelRequest) error {
 		f.exec.mu.Lock()
 		f.exec.loadFailed = failNext
 		f.exec.mu.Unlock()
+		return nil
 	}
 	f.exec.mu.Unlock()
 
@@ -318,10 +321,11 @@ func TestLoadModel_WaitUnblocksWhenNewerGenerationAdvances(t *testing.T) {
 	f := newGoldenFixture(t, "test-wait-advances", []int32{10, 20, 30})
 	loadGate := make(chan struct{})
 	var loadOnce sync.Once
-	f.exec.onLoad = func() {
+	f.exec.onLoad = func(*pb.LoadModelRequest) error {
 		loadOnce.Do(func() {
 			<-loadGate
 		})
+		return nil
 	}
 
 	gen1Done := make(chan error, 1)
@@ -427,8 +431,8 @@ func TestLoadModel_SlowManifestRewriteDoesNotBlockOtherInstances(t *testing.T) {
 	}))
 	t.Cleanup(store.Close)
 
-	addrA := startExecutor(t, &goldenFakeExecutor{})
-	addrB := startExecutor(t, &goldenFakeExecutor{})
+	addrA := startExecutor(t, &fakeExecutor{})
+	addrB := startExecutor(t, &fakeExecutor{})
 
 	podA := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "vxpu-executor-" + keyA, Namespace: "default"},
@@ -713,7 +717,7 @@ func TestRequestObservation_SessionUnloadAndFailedDoNotRemoveDesiredState(t *tes
 	// Subcase 2: executor reports LOAD_STATE_FAILED.
 	f.exec.mu.Lock()
 	f.exec.loadFailed = true
-	f.exec.transportErr = status.Error(codes.FailedPrecondition, "not loaded")
+	f.exec.newSessionErr = status.Error(codes.FailedPrecondition, "not loaded")
 	f.exec.mu.Unlock()
 
 	if _, err := f.server.NewSession(f.ctx, &pb.NewSessionRequest{}); status.Code(err) != codes.Internal {
@@ -722,7 +726,7 @@ func TestRequestObservation_SessionUnloadAndFailedDoNotRemoveDesiredState(t *tes
 
 	// Clear the synthetic NewSession error; the reconciler must reload without another LoadModel call.
 	f.exec.mu.Lock()
-	f.exec.transportErr = nil
+	f.exec.newSessionErr = nil
 	f.exec.mu.Unlock()
 
 	deadline = time.Now().Add(3 * time.Second)
@@ -763,7 +767,7 @@ func TestModelReconciler_StopCancelsInFlightRewrite(t *testing.T) {
 		store.Close()
 	})
 
-	addr := startExecutor(t, &goldenFakeExecutor{})
+	addr := startExecutor(t, &fakeExecutor{})
 
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "vxpu-executor-" + key, Namespace: "default"},
@@ -817,7 +821,8 @@ func TestLoadByNamePod_WaitsWithinContextAndSucceeds(t *testing.T) {
 	ctx := t.Context()
 	gate := make(chan struct{})
 	started := make(chan struct{})
-	exec := &loadingExecutor{loadGate: gate, loadStarted: started}
+	exec := newCatalogExecutor()
+	exec.loadGate, exec.loadStarted = gate, started
 	s, _ := newByNamePodServer(t, exec)
 
 	if _, err := s.RegisterModel(ctx, &pb.RegisterModelRequest{
@@ -877,7 +882,8 @@ func TestLoadByNamePod_CancelledCallerDoesNotStopLoad(t *testing.T) {
 	ctx := t.Context()
 	gate := make(chan struct{})
 	started := make(chan struct{})
-	exec := &loadingExecutor{loadGate: gate, loadStarted: started}
+	exec := newCatalogExecutor()
+	exec.loadGate, exec.loadStarted = gate, started
 	s, _ := newByNamePodServer(t, exec)
 
 	if _, err := s.RegisterModel(ctx, &pb.RegisterModelRequest{Model: "org/M"}); err != nil {
@@ -924,7 +930,7 @@ func TestLoadByNamePod_CancelledCallerDoesNotStopLoad(t *testing.T) {
 // and returns the refusal at once to later callers until the plan changes.
 func TestLoadByNamePod_RefusedPlanAskedOnceAndReturnedAtOnce(t *testing.T) {
 	ctx := t.Context()
-	exec := &loadingExecutor{}
+	exec := newCatalogExecutor()
 	s, _ := newByNamePodServer(t, exec)
 
 	if _, err := s.RegisterModel(ctx, &pb.RegisterModelRequest{
@@ -990,7 +996,7 @@ func TestLoadByNamePod_RefusedPlanAskedOnceAndReturnedAtOnce(t *testing.T) {
 // and returns FailedPrecondition at once to later callers until the golden changes.
 func TestLoadByNamePod_GoldenMismatchAskedOnceAndReturnedAtOnce(t *testing.T) {
 	ctx := t.Context()
-	exec := &goldenFakeExecutor{tokens: [][]int32{{10, 999, 30}, {10, 20, 30}}}
+	exec := &fakeExecutor{tokens: [][]int32{{10, 999, 30}, {10, 20, 30}}}
 	s, _ := newByNamePodServer(t, exec)
 
 	badGolden := &planpb.GoldenFile{
@@ -1055,7 +1061,7 @@ func TestLoadByNamePod_GoldenMismatchAskedOnceAndReturnedAtOnce(t *testing.T) {
 // made while the pod is missing or Pending neither removes desired state nor hangs.
 func TestLoadByNamePod_ExternalPodDeletionRestoredAndRequestDoesNotHang(t *testing.T) {
 	ctx := t.Context()
-	exec := &goldenFakeExecutor{tokens: [][]int32{{10, 20, 30}, {10, 20, 30}}}
+	exec := &fakeExecutor{tokens: [][]int32{{10, 20, 30}, {10, 20, 30}}}
 	s, clientset := newByNamePodServer(t, exec, WithResyncPeriod(50*time.Millisecond))
 
 	if _, err := s.RegisterModel(ctx, &pb.RegisterModelRequest{Model: "org/M"}); err != nil {
@@ -1362,10 +1368,10 @@ func TestModelReconciler_RestartAdoptsRunningPod(t *testing.T) {
 	fakePeer := &peer.Peer{Addr: &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 23456}}
 	ctx := peer.NewContext(t.Context(), fakePeer)
 
-	exec := &goldenFakeExecutor{tokens: [][]int32{{10, 20, 30}, {10, 20, 30}, {10, 20, 30}}}
+	exec := &fakeExecutor{tokens: [][]int32{{10, 20, 30}, {10, 20, 30}, {10, 20, 30}}}
 	execAddr := startExecutor(t, exec)
 
-	agent := &reconcilerFakeAgent{endpoint: execAddr}
+	agent := &fakeAgent{endpoint: execAddr}
 	agentDialer := fakeAgentDialer(t, agent)
 
 	var creates, deletes atomic.Int32
@@ -1412,7 +1418,7 @@ func TestModelReconciler_RestartAdoptsRunningPod(t *testing.T) {
 		t.Fatalf("pod missing after router 1 shutdown: %v", err)
 	}
 	agent.mu.Lock()
-	r1Starts, r1Stops := agent.startCalls, agent.stopCalls
+	r1Starts, r1Stops := len(agent.startCalls), len(agent.stopCalls)
 	agent.mu.Unlock()
 	if r1Stops != 0 {
 		t.Fatalf("after router 1 shutdown: agent stops=%d, want 0", r1Stops)
@@ -1448,7 +1454,7 @@ func TestModelReconciler_RestartAdoptsRunningPod(t *testing.T) {
 		t.Fatalf("router 2 did not adopt pod: creates=%d deletes=%d, want 1/0", creates.Load(), deletes.Load())
 	}
 	agent.mu.Lock()
-	r2Starts := agent.startCalls
+	r2Starts := len(agent.startCalls)
 	agent.mu.Unlock()
 	if r2Starts != r1Starts {
 		t.Fatalf("router 2 restarted executor process: agent starts=%d, want %d", r2Starts, r1Starts)
@@ -1502,7 +1508,7 @@ func TestModelReconciler_RestartAdoptsRunningPod(t *testing.T) {
 // desired until it finishes loading and passes, and only expires once idle
 // after passing.
 func TestModelReconciler_SlowPodSchedulingDoesNotExpire(t *testing.T) {
-	exec := &goldenFakeExecutor{}
+	exec := &fakeExecutor{}
 	execAddr := startExecutor(t, exec)
 
 	manifest := `{"model":"test-slow-pod-schedule"}`
@@ -1521,7 +1527,7 @@ func TestModelReconciler_SlowPodSchedulingDoesNotExpire(t *testing.T) {
 
 	s := NewServer(clientset, "default", "img", "")
 	t.Cleanup(func() { _ = s.Close() })
-	s.agentDialer = fakeAgentDialer(t, &reconcilerFakeAgent{endpoint: execAddr})
+	s.agentDialer = fakeAgentDialer(t, &fakeAgent{endpoint: execAddr})
 
 	const keepAlive = 120 * time.Millisecond
 	s.Reconciler().Stop()

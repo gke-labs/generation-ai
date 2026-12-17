@@ -26,7 +26,6 @@ import (
 
 	planpb "github.com/gke-labs/generation-ai/vxpu/pkg/api/plan/v1alpha1"
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
-	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
@@ -39,103 +38,11 @@ import (
 	clienttesting "k8s.io/client-go/testing"
 )
 
-type goldenFakeExecutor struct {
-	pb.UnimplementedExecutorServer
-	mu           sync.Mutex
-	loads        int
-	sessions     int
-	tokens       [][]int32
-	transportErr error
-	loadErr      error
-	getLoadErr   error
-	loadFailed   bool
-	unloaded     bool
-	onExecute    func()
-	onLoad       func()
-	onNewSession func(*pb.NewSessionRequest) *pb.NewSessionResponse
-}
-
-func (e *goldenFakeExecutor) Describe(ctx context.Context, req *pb.DescribeRequest) (*pb.DescribeResponse, error) {
-	return &pb.DescribeResponse{
-		HardwareJson: `{"cpu": "fake-cpu", "cpu_threads": 4, "ram_bytes": 1000000000}`,
-	}, nil
-}
-
-func (e *goldenFakeExecutor) LoadModel(ctx context.Context, req *pb.LoadModelRequest) (*pb.LoadModelResponse, error) {
-	e.mu.Lock()
-	onLoad := e.onLoad
-	e.loads++
-	e.unloaded = false
-	e.loadFailed = false
-	err := e.loadErr
-	e.mu.Unlock()
-	if onLoad != nil {
-		onLoad()
-	}
-	if err != nil {
-		return nil, err
-	}
-	return &pb.LoadModelResponse{Success: true}, nil
-}
-
-func (e *goldenFakeExecutor) GetLoad(ctx context.Context, req *pb.GetLoadRequest) (*pb.GetLoadResponse, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.getLoadErr != nil {
-		return nil, e.getLoadErr
-	}
-	if e.loadFailed {
-		return &pb.GetLoadResponse{State: pb.LoadState_LOAD_STATE_FAILED, Error: "simulated executor load error"}, nil
-	}
-	if e.unloaded {
-		return &pb.GetLoadResponse{State: pb.LoadState_LOAD_STATE_NONE}, nil
-	}
-	return &pb.GetLoadResponse{State: pb.LoadState_LOAD_STATE_READY}, nil
-}
-
-func (e *goldenFakeExecutor) NewSession(ctx context.Context, req *pb.NewSessionRequest) (*pb.NewSessionResponse, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.transportErr != nil {
-		return nil, e.transportErr
-	}
-	if e.unloaded {
-		return nil, status.Error(codes.FailedPrecondition, "model not loaded")
-	}
-	e.sessions++
-	if e.onNewSession != nil {
-		return e.onNewSession(req), nil
-	}
-	return &pb.NewSessionResponse{SessionId: "sess"}, nil
-}
-
-func (e *goldenFakeExecutor) Execute(req *pb.ExecuteRequest, stream grpc.ServerStreamingServer[pb.ExecuteResponse]) error {
-	e.mu.Lock()
-	onExec := e.onExecute
-	toks := []int32{1, 2, 3}
-	if len(e.tokens) > 0 {
-		toks = e.tokens[0]
-		e.tokens = e.tokens[1:]
-	}
-	e.mu.Unlock()
-	if onExec != nil {
-		onExec()
-	}
-	if err := stream.Send(&pb.ExecuteResponse{
-		Response: &pb.GenerateResponse{TokenIds: toks},
-	}); err != nil {
-		return err
-	}
-	return stream.Send(&pb.ExecuteResponse{
-		Response: &pb.GenerateResponse{Done: true},
-	})
-}
-
 // goldenFixture encapsulates a common test environment for model verification tests.
 type goldenFixture struct {
 	ctx       context.Context
 	server    *Server
-	exec      *goldenFakeExecutor
+	exec      *fakeExecutor
 	manifest  string
 	modelKey  string
 	golden    *planpb.GoldenFile
@@ -147,7 +54,7 @@ func newGoldenFixture(t *testing.T, modelName string, tokens ...[]int32) *golden
 	fakePeer := &peer.Peer{Addr: &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 12345}}
 	ctx := peer.NewContext(t.Context(), fakePeer)
 
-	exec := &goldenFakeExecutor{tokens: tokens}
+	exec := &fakeExecutor{tokens: tokens}
 	addr := startExecutor(t, exec)
 
 	golden := &planpb.GoldenFile{
@@ -197,7 +104,7 @@ func TestVerifyGolden_CancellationReportedAccurately(t *testing.T) {
 
 func TestModelStanding_ModelFailsThenLaterPassesIsServed(t *testing.T) {
 	ctx := t.Context()
-	exec := &goldenFakeExecutor{tokens: [][]int32{{10, 999, 30}, {10, 20, 30}}}
+	exec := &fakeExecutor{tokens: [][]int32{{10, 999, 30}, {10, 20, 30}}}
 	s, _ := newCatalogServer(t, &fakeModelstore{compiled: true})
 	s.UseExternalExecutors(ctx, []string{startExecutor(t, exec)})
 
@@ -353,7 +260,7 @@ func TestModelStanding_SessionDuringFirstCheckIsRefused(t *testing.T) {
 
 func TestModelStanding_TransportErrorDoesNotRefuseModel(t *testing.T) {
 	f := newGoldenFixture(t, "test-transport-standing", []int32{10, 20, 30})
-	f.exec.transportErr = status.Error(codes.Unavailable, "network connection dropped")
+	f.exec.newSessionErr = status.Error(codes.Unavailable, "network connection dropped")
 
 	ctxTimeout, cancel := context.WithTimeout(f.ctx, 50*time.Millisecond)
 	defer cancel()
@@ -366,7 +273,7 @@ func TestModelStanding_TransportErrorDoesNotRefuseModel(t *testing.T) {
 	}
 
 	f.exec.mu.Lock()
-	f.exec.transportErr = nil
+	f.exec.newSessionErr = nil
 	f.exec.mu.Unlock()
 
 	if _, err := f.server.LoadModel(f.ctx, &pb.LoadModelRequest{ManifestJson: f.manifest}); err != nil {
@@ -492,7 +399,7 @@ func TestModelStanding_ExecutorGoneAllowsReload(t *testing.T) {
 
 func TestModelStanding_ExternalExecutorEvictedModelNotPassed(t *testing.T) {
 	ctx := t.Context()
-	exec := &goldenFakeExecutor{
+	exec := &fakeExecutor{
 		tokens: [][]int32{
 			{10, 20, 30},  // Model A passes
 			{10, 999, 30}, // Model B fails
@@ -560,7 +467,7 @@ func TestModelStanding_ExternalExecutorEvictedModelNotPassed(t *testing.T) {
 
 func TestModelStanding_PodLossOnByNamePathReloads(t *testing.T) {
 	ctx := t.Context()
-	exec := &goldenFakeExecutor{tokens: [][]int32{{10, 20, 30}, {10, 20, 30}}}
+	exec := &fakeExecutor{tokens: [][]int32{{10, 20, 30}, {10, 20, 30}}}
 	addr := startExecutor(t, exec)
 
 	golden := &planpb.GoldenFile{
@@ -641,7 +548,7 @@ func TestModelStanding_PodLossOnByNamePathReloads(t *testing.T) {
 
 func TestModelStanding_RefusedModelWithPlanDoesNotReloadEveryCall(t *testing.T) {
 	ctx := t.Context()
-	exec := &goldenFakeExecutor{tokens: [][]int32{{10, 999, 30}, {10, 20, 30}}}
+	exec := &fakeExecutor{tokens: [][]int32{{10, 999, 30}, {10, 20, 30}}}
 	s, _ := newCatalogServer(t, &fakeModelstore{compiled: true})
 	s.UseExternalExecutors(ctx, []string{startExecutor(t, exec)})
 
@@ -755,7 +662,7 @@ func TestModelStanding_ReloadTransportErrorDoesNotForgetModel(t *testing.T) {
 
 func TestModelStanding_GoldenLookupFailureDoesNotForgetModel(t *testing.T) {
 	ctx := t.Context()
-	exec := &goldenFakeExecutor{tokens: [][]int32{{10, 20, 30}}}
+	exec := &fakeExecutor{tokens: [][]int32{{10, 20, 30}}}
 	ms := &fakeModelstore{compiled: true}
 	s, _ := newCatalogServer(t, ms)
 	s.UseExternalExecutors(ctx, []string{startExecutor(t, exec)})
@@ -846,12 +753,15 @@ func TestModelStanding_ConcurrentLoadsShareGoldenVerdict(t *testing.T) {
 func TestModelStanding_FailedPreconditionWithoutMismatchIsNotSharedAsVerdict(t *testing.T) {
 	f := newGoldenFixture(t, "test-non-verdict-fp", []int32{10, 20, 30})
 	var attemptCount atomic.Int32
-	f.exec.onLoad = func() {
+	f.exec.onLoad = func(*pb.LoadModelRequest) error {
+		f.exec.mu.Lock()
 		if attemptCount.Add(1) == 1 {
 			f.exec.loadErr = status.Error(codes.FailedPrecondition, "device temporarily busy")
 		} else {
 			f.exec.loadErr = nil
 		}
+		f.exec.mu.Unlock()
+		return nil
 	}
 
 	var wg sync.WaitGroup
@@ -879,7 +789,7 @@ func TestModelStanding_FailedPreconditionWithoutMismatchIsNotSharedAsVerdict(t *
 
 func TestModelStanding_ByNamePathAPIServerErrorDoesNotForgetModel(t *testing.T) {
 	ctx := t.Context()
-	exec := &goldenFakeExecutor{tokens: [][]int32{{10, 20, 30}}}
+	exec := &fakeExecutor{tokens: [][]int32{{10, 20, 30}}}
 	addr := startExecutor(t, exec)
 
 	golden := &planpb.GoldenFile{
