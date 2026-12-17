@@ -34,6 +34,8 @@ import threading
 
 import torch
 
+from . import xla_runtime
+
 HandleKey = tuple[str, int]
 StorageKey = tuple[torch.device, int]
 SharedWeightKey = tuple[torch.device, str, int, tuple[int, ...], torch.dtype]
@@ -193,6 +195,7 @@ class _HandleEntry:
     version: int = 0
     lineage: Lineage | None = None
     dependents: set[HandleKey] = field(default_factory=_new_key_set)
+    alias_group: set[HandleKey] | None = None
     ready_event: torch.cuda.Event | None = None
 
 
@@ -207,13 +210,18 @@ def _entry_tier(entry: _HandleEntry) -> Tier:
 
 
 def is_swappable_device(device: torch.device) -> bool:
-    """Reports whether tensors on device support tiered swapping and rematerialization."""
+    """Reports whether tensors on device support tiered swapping."""
+    return device.type in ("cuda", "cpu", "xla")
+
+
+def supports_storage_key(device: torch.device) -> bool:
+    """Reports whether tensors on device expose raw storage pointers for view checks."""
     return device.type in ("cuda", "cpu")
 
 
 def storage_key(tensor: torch.Tensor) -> StorageKey | None:
     """Returns a stable device-storage identity for aliasing checks, or None if unavailable."""
-    if not is_swappable_device(tensor.device) or tensor.numel() == 0:
+    if not supports_storage_key(tensor.device) or tensor.numel() == 0:
         return None
     storage = tensor.untyped_storage()
     ptr = storage.data_ptr() if storage.nbytes() > 0 else 0
@@ -251,11 +259,23 @@ def _read_weight_cpu(source: WeightSource) -> torch.Tensor:
     return torch.frombuffer(buf, dtype=source.dtype).reshape(source.shape)
 
 
+def _to_device(cpu_tensor: torch.Tensor, device: torch.device) -> torch.Tensor:
+    return cpu_tensor if device.type == "cpu" else cpu_tensor.to(device=device)
+
+
+def _copy_to_host(tensor: torch.Tensor) -> torch.Tensor:
+    src = tensor.detach()
+    if src.device.type == "cpu":
+        return src.contiguous()
+    if src.device.type == "xla":
+        xla_runtime.sync(wait=True)
+    return src.to(device="cpu").contiguous()
+
+
 def _load_weight_tensor(source: WeightSource, device: torch.device) -> torch.Tensor:
     if source.nbytes == 0:
-        return torch.empty(source.shape, dtype=source.dtype, device=device)
-    cpu_tensor = _read_weight_cpu(source)
-    return cpu_tensor if device.type == "cpu" else cpu_tensor.to(device=device)
+        return _to_device(torch.empty(source.shape, dtype=source.dtype, device="cpu"), device)
+    return _to_device(_read_weight_cpu(source), device)
 
 
 def _transfer_to_device(
@@ -272,8 +292,7 @@ def _transfer_to_device(
             ready_event = torch.cuda.Event()
             ready_event.record(stream)
         return dev_tensor, ready_event
-    dev_tensor = cpu_tensor if device.type == "cpu" else cpu_tensor.to(device=device)
-    return dev_tensor, None
+    return _to_device(cpu_tensor, device), None
 
 
 def _sync_ready_event(event: torch.cuda.Event | None, tensor: torch.Tensor) -> None:
@@ -335,7 +354,7 @@ class CallPrefetcher:
 
 
 def _write_tensor_file(tensor: torch.Tensor, path: Path) -> None:
-    cpu_tensor = tensor.detach().to(device="cpu").contiguous()
+    cpu_tensor = _copy_to_host(tensor)
     nbytes = cpu_tensor.numel() * cpu_tensor.element_size()
     try:
         with path.open("wb") as f:
@@ -361,9 +380,25 @@ def _read_tensor_file(
     return torch.frombuffer(buf, dtype=dtype).reshape(shape)
 
 
-def _flush_cuda_cache(evicted_cuda: bool) -> None:
-    if evicted_cuda and torch.cuda.is_available():
+class _FlushMask(enum.IntFlag):
+    NONE = 0
+    CUDA = 1
+    XLA = 2
+
+
+def _flush_for_device(device: torch.device) -> _FlushMask:
+    if device.type == "cuda":
+        return _FlushMask.CUDA
+    if device.type == "xla":
+        return _FlushMask.XLA
+    return _FlushMask.NONE
+
+
+def _flush_device_cache(mask: _FlushMask) -> None:
+    if mask & _FlushMask.CUDA and torch.cuda.is_available():
         torch.cuda.empty_cache()
+    if mask & _FlushMask.XLA:
+        xla_runtime.sync(wait=False)
 
 
 class TensorMemoryManager:
@@ -394,6 +429,22 @@ class TensorMemoryManager:
         self._closed = False
         self._prefetch_executor: concurrent.futures.ThreadPoolExecutor | None = None
         self._cuda_streams: dict[int, torch.cuda.Stream] = {}
+        self._pending_flush = _FlushMask.NONE
+
+    @contextlib.contextmanager
+    def _locked_flush(self) -> Generator[None]:
+        """Holds self._lock, drains pending device flushes before unlocking, and flushes outside the lock."""
+        mask = _FlushMask.NONE
+        try:
+            with self._lock:
+                try:
+                    yield
+                finally:
+                    mask = self._pending_flush
+                    self._pending_flush = _FlushMask.NONE
+        finally:
+            if mask:
+                _flush_device_cache(mask)
 
     @property
     def config(self) -> SwapConfig:
@@ -499,48 +550,44 @@ class TensorMemoryManager:
     ) -> None:
         """Repoints a handle to a live device tensor without copying bytes."""
         key: HandleKey = (session_id, int(handle))
-        evicted_cuda = False
-        try:
-            with self._lock:
-                self._spilled_sessions.discard(session_id)
-                entry = self._require_entry_locked(key)
-                if entry.shared is not None or (entry.read_only and not allow_read_only):
-                    raise ValueError(f"cannot rebind read-only or shared tensor handle {handle}")
-                evicted_cuda, materialized = self._protect_dependents_locked({key}, {key})
-                self._clear_lineage_locked(entry)
-                entry.version += 1
-                if entry.tier == Tier.DEVICE:
-                    self._release_device_bytes_locked(entry.storage_key, entry.nbytes)
-                elif entry.tier == Tier.HOST:
-                    self._host_bytes -= entry.nbytes
-                elif entry.tier == Tier.DISK:
-                    self._disk_bytes -= entry.nbytes
-                    _unlink_quietly(entry.spill_path)
-                    entry.spill_path = None
-                nbytes = tensor.numel() * tensor.element_size()
-                skey = storage_key(tensor)
-                entry.device = tensor.device
-                entry.shape = tuple(tensor.shape)
-                entry.dtype = tensor.dtype
-                entry.nbytes = nbytes
-                entry.tier = Tier.DEVICE
-                entry.tensor = tensor
-                entry.storage_key = skey
-                entry.ready_event = None
-                self._touch_entry_locked(entry)
-                self._acquire_device_bytes_locked(skey, nbytes)
-                if materialized:
-                    evicted_cuda = self._evict_device_for_locked(0) or evicted_cuda
-        finally:
-            _flush_cuda_cache(evicted_cuda)
+        with self._locked_flush():
+            self._spilled_sessions.discard(session_id)
+            entry = self._require_entry_locked(key)
+            if entry.shared is not None or (entry.read_only and not allow_read_only):
+                raise ValueError(f"cannot rebind read-only or shared tensor handle {handle}")
+            materialized = self._protect_dependents_locked({key}, {key})
+            self._clear_lineage_locked(entry)
+            self._unlink_alias_locked(entry)
+            entry.version += 1
+            if entry.tier == Tier.DEVICE:
+                self._release_device_bytes_locked(entry.storage_key, entry.nbytes)
+            elif entry.tier == Tier.HOST:
+                self._host_bytes -= entry.nbytes
+            elif entry.tier == Tier.DISK:
+                self._disk_bytes -= entry.nbytes
+                _unlink_quietly(entry.spill_path)
+                entry.spill_path = None
+            nbytes = tensor.numel() * tensor.element_size()
+            skey = storage_key(tensor)
+            entry.device = tensor.device
+            entry.shape = tuple(tensor.shape)
+            entry.dtype = tensor.dtype
+            entry.nbytes = nbytes
+            entry.tier = Tier.DEVICE
+            entry.tensor = tensor
+            entry.storage_key = skey
+            entry.ready_event = None
+            self._touch_entry_locked(entry)
+            self._acquire_device_bytes_locked(skey, nbytes)
+            if materialized:
+                self._evict_device_for_locked(0)
 
     def prepare_device_allocation(self, nbytes: int) -> None:
         """Evicts cold handles so a new device allocation of nbytes fits within budget."""
         if nbytes <= 0 or self._config.device_budget_bytes is None:
             return
-        with self._lock:
-            evicted_cuda = self._evict_device_for_locked(nbytes)
-        _flush_cuda_cache(evicted_cuda)
+        with self._locked_flush():
+            self._evict_device_for_locked(nbytes)
 
     def store(
         self,
@@ -554,8 +601,7 @@ class TensorMemoryManager:
         pin: bool = False,
     ) -> None:
         """Registers a new device tensor handle with optional producer lineage."""
-        evicted_cuda = False
-        with self._lock:
+        with self._locked_flush():
             self._spilled_sessions.discard(session_id)
             nbytes = tensor.numel() * tensor.element_size()
             skey = storage_key(tensor)
@@ -579,12 +625,19 @@ class TensorMemoryManager:
                 lineage is not None
                 and not read_only
                 and nbytes > 0
-                and is_swappable_device(tensor.device)
+                and supports_storage_key(tensor.device)
+                and not self._is_entry_aliased_locked(entry)
             ):
                 self._attach_lineage_locked(entry, lineage)
             if enforce_budget:
-                evicted_cuda = self._evict_device_for_locked(0)
-        _flush_cuda_cache(evicted_cuda)
+                self._evict_device_for_locked(0)
+
+    def link_aliases(self, session_id: str, handles: Sequence[int]) -> None:
+        """Links live handles that may share device storage when raw storage pointers are unavailable."""
+        if len(handles) < 2:
+            return
+        with self._lock:
+            self._link_aliases_locked(session_id, handles)
 
     def store_shared_weight(
         self,
@@ -601,60 +654,56 @@ class TensorMemoryManager:
         Returns the resident device tensor and the number of bytes read from the
         staged blob (0 when reusing an already-resident shared weight).
         """
-        evicted_cuda = False
         loaded_bytes = 0
         ready_event: torch.cuda.Event | None = None
         wkey = _shared_weight_key(device, source)
         key: HandleKey = (session_id, handle)
-        try:
-            with self._lock:
-                self._spilled_sessions.discard(session_id)
-                shared = self._shared_weights.get(wkey)
-                if shared is not None and shared.tensor is not None:
-                    dev_tensor = shared.tensor
-                    ready_event = shared.ready_event
-                    shared.handles.add(key)
+        with self._locked_flush():
+            self._spilled_sessions.discard(session_id)
+            shared = self._shared_weights.get(wkey)
+            if shared is not None and shared.tensor is not None:
+                dev_tensor = shared.tensor
+                ready_event = shared.ready_event
+                shared.handles.add(key)
+            else:
+                self._evict_device_for_locked(source.nbytes)
+                dev_tensor = _load_weight_tensor(source, device)
+                loaded_bytes = source.nbytes
+                skey = storage_key(dev_tensor)
+                if shared is None:
+                    shared = _SharedWeight(
+                        key=wkey,
+                        source=source,
+                        device=device,
+                        nbytes=source.nbytes,
+                        tensor=dev_tensor,
+                        storage_key=skey,
+                        handles={key},
+                    )
+                    self._shared_weights[wkey] = shared
                 else:
-                    evicted_cuda = self._evict_device_for_locked(source.nbytes)
-                    dev_tensor = _load_weight_tensor(source, device)
-                    loaded_bytes = source.nbytes
-                    skey = storage_key(dev_tensor)
-                    if shared is None:
-                        shared = _SharedWeight(
-                            key=wkey,
-                            source=source,
-                            device=device,
-                            nbytes=source.nbytes,
-                            tensor=dev_tensor,
-                            storage_key=skey,
-                            handles={key},
-                        )
-                        self._shared_weights[wkey] = shared
-                    else:
-                        shared.tensor = dev_tensor
-                        shared.storage_key = skey
-                        shared.ready_event = None
-                        shared.handles.add(key)
-                    self._acquire_device_bytes_locked(skey, source.nbytes)
-                self._entries[key] = _HandleEntry(
-                    key=key,
-                    device=device,
-                    shape=source.shape,
-                    dtype=source.dtype,
-                    nbytes=source.nbytes,
-                    tier=Tier.DEVICE,
-                    tensor=None,
-                    pin_count=1 if pin else 0,
-                    read_only=True,
-                    shared=shared,
-                )
-                if pin:
-                    shared.pin_count += 1
-                self._touch_shared_locked(shared)
-                if enforce_budget:
-                    evicted_cuda = self._evict_device_for_locked(0) or evicted_cuda
-        finally:
-            _flush_cuda_cache(evicted_cuda)
+                    shared.tensor = dev_tensor
+                    shared.storage_key = skey
+                    shared.ready_event = None
+                    shared.handles.add(key)
+                self._acquire_device_bytes_locked(skey, source.nbytes)
+            self._entries[key] = _HandleEntry(
+                key=key,
+                device=device,
+                shape=source.shape,
+                dtype=source.dtype,
+                nbytes=source.nbytes,
+                tier=Tier.DEVICE,
+                tensor=None,
+                pin_count=1 if pin else 0,
+                read_only=True,
+                shared=shared,
+            )
+            if pin:
+                shared.pin_count += 1
+            self._touch_shared_locked(shared)
+            if enforce_budget:
+                self._evict_device_for_locked(0)
         if ready_event is not None and not ready_event.query():
             ready_event.synchronize()
         return dev_tensor, loaded_bytes
@@ -663,37 +712,36 @@ class TensorMemoryManager:
         """Preserves dependent handles and invalidates lineage before mutating handles in place."""
         if not handles:
             return
-        evicted_cuda = False
-        try:
-            with self._lock:
-                self._spilled_sessions.discard(session_id)
-                mutated = {
-                    k for h in handles if (k := (session_id, int(h))) in self._entries
-                }
-                if not mutated:
-                    return
-                # In-place writes also mutate any live device handle sharing the same storage.
-                skeys = {
-                    e.storage_key
-                    for k in mutated
-                    if (e := self._entries[k]).shared is None
-                    and e.tier == Tier.DEVICE
-                    and e.storage_key is not None
-                }
-                if skeys:
-                    mutated.update(
-                        e.key for e in self._entries.values()
-                        if e.shared is None and e.tier == Tier.DEVICE and e.storage_key in skeys
-                    )
-                evicted_cuda, materialized = self._protect_dependents_locked(mutated, mutated)
-                for key in mutated:
-                    if (entry := self._entries.get(key)) is not None:
-                        self._clear_lineage_locked(entry)
-                        entry.version += 1
-                if materialized:
-                    evicted_cuda = self._evict_device_for_locked(0) or evicted_cuda
-        finally:
-            _flush_cuda_cache(evicted_cuda)
+        with self._locked_flush():
+            self._spilled_sessions.discard(session_id)
+            mutated = {
+                k for h in handles if (k := (session_id, int(h))) in self._entries
+            }
+            if not mutated:
+                return
+            # In-place writes also mutate any live device handle sharing the same storage.
+            skeys = {
+                e.storage_key
+                for k in mutated
+                if (e := self._entries[k]).shared is None
+                and e.tier == Tier.DEVICE
+                and e.storage_key is not None
+            }
+            if skeys:
+                mutated.update(
+                    e.key for e in self._entries.values()
+                    if e.shared is None and e.tier == Tier.DEVICE and e.storage_key in skeys
+                )
+            for k in list(mutated):
+                if (entry := self._entries.get(k)) is not None and entry.alias_group is not None:
+                    mutated.update(entry.alias_group)
+            materialized = self._protect_dependents_locked(mutated, mutated)
+            for key in mutated:
+                if (entry := self._entries.get(key)) is not None:
+                    self._clear_lineage_locked(entry)
+                    entry.version += 1
+            if materialized:
+                self._evict_device_for_locked(0)
 
     @contextlib.contextmanager
     def pin_and_fault(
@@ -711,26 +759,21 @@ class TensorMemoryManager:
             with self._lock:
                 self._spilled_sessions.discard(session_id)
         else:
-            evicted_cuda = False
             pending_sync: list[tuple[torch.cuda.Event, torch.Tensor]] = []
-            try:
-                with self._lock:
-                    self._spilled_sessions.discard(session_id)
-                    entries = [self._require_entry_locked(key) for key in pinned_keys]
+            with self._locked_flush():
+                self._spilled_sessions.discard(session_id)
+                entries = [self._require_entry_locked(key) for key in pinned_keys]
+                for entry in entries:
+                    self._pin_entry_locked(entry)
+                try:
                     for entry in entries:
-                        self._pin_entry_locked(entry)
-                    try:
-                        for entry in entries:
-                            resident, event, evicted = self._fault_entry_locked(entry)
-                            evicted_cuda = evicted_cuda or evicted
-                            if event is not None:
-                                pending_sync.append((event, resident.tensor))
-                    except BaseException:
-                        for entry in entries:
-                            self._unpin_entry_locked(entry)
-                        raise
-            finally:
-                _flush_cuda_cache(evicted_cuda)
+                        resident, event = self._fault_entry_locked(entry)
+                        if event is not None:
+                            pending_sync.append((event, resident.tensor))
+                except BaseException:
+                    for entry in entries:
+                        self._unpin_entry_locked(entry)
+                    raise
             for event, tensor in pending_sync:
                 _sync_ready_event(event, tensor)
         try:
@@ -828,7 +871,7 @@ class TensorMemoryManager:
                         self._touch_shared_locked(entry.shared)
                     else:
                         self._touch_entry_locked(entry)
-                elif tier in (Tier.HOST, Tier.DISK, Tier.BLOB):
+                elif tier in (Tier.HOST, Tier.DISK, Tier.BLOB) and entry.device.type != "xla":
                     to_prefetch.append((h, entry.key))
             if to_prefetch and self._config.prefetch_ops > 0 and not self._closed:
                 if self._prefetch_executor is None:
@@ -848,19 +891,14 @@ class TensorMemoryManager:
         wake_session: bool = False,
     ) -> _PrefetchResult:
         key: HandleKey = (session_id, int(handle))
-        evicted_cuda = False
-        try:
-            with self._lock:
-                if wake_session:
-                    self._spilled_sessions.discard(session_id)
-                entry = self._require_entry_locked(key)
-                if pinned is not None:
-                    self._pin_entry_locked(entry)
-                    pinned.append(key)
-                resident, ready_event, evicted_cuda = self._fault_entry_locked(entry)
-                return resident, ready_event
-        finally:
-            _flush_cuda_cache(evicted_cuda)
+        with self._locked_flush():
+            if wake_session:
+                self._spilled_sessions.discard(session_id)
+            entry = self._require_entry_locked(key)
+            if pinned is not None:
+                self._pin_entry_locked(entry)
+                pinned.append(key)
+            return self._fault_entry_locked(entry)
 
     def _unpin_and_enforce(
         self,
@@ -868,21 +906,17 @@ class TensorMemoryManager:
         enforce_on_exit: bool,
         suppress_enforce_error: bool,
     ) -> None:
-        evicted_cuda = False
-        try:
-            with self._lock:
-                for key in pinned:
-                    if (entry := self._entries.get(key)) is not None:
-                        self._unpin_entry_locked(entry)
-                        self._refresh_device_entry_locked(entry)
-                if enforce_on_exit:
-                    try:
-                        evicted_cuda = self._evict_device_for_locked(0)
-                    except BaseException:
-                        if not suppress_enforce_error:
-                            raise
-        finally:
-            _flush_cuda_cache(evicted_cuda)
+        with self._locked_flush():
+            for key in pinned:
+                if (entry := self._entries.get(key)) is not None:
+                    self._unpin_entry_locked(entry)
+                    self._refresh_device_entry_locked(entry)
+            if enforce_on_exit:
+                try:
+                    self._evict_device_for_locked(0)
+                except BaseException:
+                    if not suppress_enforce_error:
+                        raise
 
     def _get_cuda_transfer_stream(self, device: torch.device) -> torch.cuda.Stream | None:
         if device.type != "cuda" or not torch.cuda.is_available():
@@ -898,11 +932,10 @@ class TensorMemoryManager:
     def _prefetch_key(self, key: HandleKey) -> _PrefetchResult:
         """Loads a pinned paged-out handle onto its device on the background transfer worker."""
         is_disk = False
-        with self._lock:
+        with self._locked_flush():
             entry = self._require_entry_locked(key)
             if _entry_tier(entry) in (Tier.DEVICE, Tier.DROPPED):
-                resident, event, _ = self._fault_entry_locked(entry)
-                return resident, event
+                return self._fault_entry_locked(entry)
             self._evict_device_for_locked(entry.nbytes)
             if entry.shared is not None:
                 device, src = entry.shared.device, entry.shared.source
@@ -942,32 +975,26 @@ class TensorMemoryManager:
                 self._require_entry_locked(key), dev_tensor, ready_event, count_prefetch=True
             )
 
-    def _fault_entry_locked(
-        self, entry: _HandleEntry
-    ) -> tuple[ResidentTensor, torch.cuda.Event | None, bool]:
+    def _fault_entry_locked(self, entry: _HandleEntry) -> _PrefetchResult:
         if entry.shared is not None:
             shared = entry.shared
-            evicted = False
             if shared.tensor is None:
-                evicted = self._fault_shared_weight_locked(shared)
+                self._fault_shared_weight_locked(shared)
             else:
                 self._touch_shared_locked(shared)
             assert shared.tensor is not None
             return (
                 ResidentTensor(tensor=shared.tensor, read_only=entry.read_only),
                 shared.ready_event,
-                evicted,
             )
-        evicted = False
         if entry.tier != Tier.DEVICE:
-            evicted = self._fault_to_device_locked(entry)
+            self._fault_to_device_locked(entry)
         else:
             self._touch_entry_locked(entry)
         assert entry.tensor is not None
         return (
             ResidentTensor(tensor=entry.tensor, read_only=entry.read_only),
             entry.ready_event,
-            evicted,
         )
 
     def _commit_device_tensor_locked(
@@ -1034,11 +1061,10 @@ class TensorMemoryManager:
     def read_host_tensor(self, session_id: str, handle: int) -> torch.Tensor:
         """Returns a contiguous CPU tensor for a handle from whichever tier currently holds it."""
         key: HandleKey = (session_id, int(handle))
-        evicted_cuda = False
         rematerialized = False
         pinned_entry: _HandleEntry | None = None
         try:
-            with self._lock:
+            with self._locked_flush():
                 entry = self._require_entry_locked(key)
                 self._pin_entry_locked(entry)
                 pinned_entry = entry
@@ -1056,7 +1082,7 @@ class TensorMemoryManager:
                     spill_path = entry.spill_path
                 elif entry.tier == Tier.DROPPED:
                     self._spilled_sessions.discard(session_id)
-                    evicted_cuda = self._fault_to_device_locked(entry)
+                    self._fault_to_device_locked(entry)
                     rematerialized = True
                     tensor = entry.tensor
                     ready_event = entry.ready_event
@@ -1072,90 +1098,74 @@ class TensorMemoryManager:
                 return _read_tensor_file(spill_path, shape, dtype, nbytes)
             assert tensor is not None
             _sync_ready_event(ready_event, tensor)
-            return tensor.detach().to(device="cpu").contiguous()
+            return _copy_to_host(tensor)
         finally:
             if pinned_entry is not None:
-                with self._lock:
+                with self._locked_flush():
                     if self._entries.get(key) is pinned_entry:
                         self._unpin_entry_locked(pinned_entry)
                         if rematerialized:
-                            evicted_cuda = self._evict_device_for_locked(0) or evicted_cuda
-            _flush_cuda_cache(evicted_cuda)
+                            self._evict_device_for_locked(0)
 
     def enforce_budgets(self) -> None:
         """Evicts cold unpinned handles until device and host tiers fit within budgets."""
-        with self._lock:
-            evicted_cuda = self._evict_device_for_locked(0)
+        with self._locked_flush():
+            self._evict_device_for_locked(0)
             self._evict_host_for_locked(0)
-        _flush_cuda_cache(evicted_cuda)
 
     def spill_session(self, session_id: str, *, to_disk: bool = False) -> int:
         """Evicts unpinned cold handles in session_id from device to host, disk, blob, or dropped."""
-        evicted_cuda = False
         spilled = 0
-        try:
-            with self._lock:
-                session_entries = [e for k, e in self._entries.items() if k[0] == session_id]
-                if session_entries and not any(e.pin_count > 0 for e in session_entries):
-                    self._spilled_sessions.add(session_id)
-                for entry in session_entries:
-                    if entry.pin_count > 0:
-                        continue
-                    if entry.shared is not None:
-                        shared = entry.shared
-                        if (
-                            shared.tensor is not None
-                            and shared.pin_count == 0
-                            and is_swappable_device(shared.device)
-                            and not self._is_storage_aliased_locked(shared.storage_key)
-                            and all(k[0] in self._spilled_sessions for k in shared.handles)
-                        ):
-                            dev_type = shared.device.type
-                            self._evict_shared_weight_locked(shared)
-                            evicted_cuda = evicted_cuda or dev_type == "cuda"
-                            spilled += 1
-                        continue
-                    if entry.tier == Tier.DEVICE:
-                        if not is_swappable_device(entry.device) or self._is_storage_aliased_locked(
-                            entry.storage_key
-                        ):
-                            continue
-                        dev_type = entry.device.type
-                        self._evict_from_device_locked(entry, to_disk=to_disk)
-                        evicted_cuda = evicted_cuda or dev_type == "cuda"
+        with self._locked_flush():
+            session_entries = [e for k, e in self._entries.items() if k[0] == session_id]
+            if session_entries and not any(e.pin_count > 0 for e in session_entries):
+                self._spilled_sessions.add(session_id)
+            for entry in session_entries:
+                if entry.pin_count > 0:
+                    continue
+                if entry.shared is not None:
+                    shared = entry.shared
+                    if (
+                        shared.tensor is not None
+                        and shared.pin_count == 0
+                        and is_swappable_device(shared.device)
+                        and not self._is_storage_aliased_locked(shared.storage_key)
+                        and all(k[0] in self._spilled_sessions for k in shared.handles)
+                    ):
+                        self._evict_shared_weight_locked(shared)
                         spilled += 1
-                    elif to_disk and entry.tier == Tier.HOST:
-                        if self._should_rematerialize_locked(entry, to_disk=True):
-                            self._drop_entry_locked(entry)
-                        else:
-                            self._evict_to_disk_locked(entry)
-                        spilled += 1
-        finally:
-            _flush_cuda_cache(evicted_cuda)
+                    continue
+                if entry.tier == Tier.DEVICE:
+                    if not is_swappable_device(entry.device) or self._is_entry_aliased_locked(entry):
+                        continue
+                    self._evict_from_device_locked(entry, to_disk=to_disk)
+                    spilled += 1
+                elif to_disk and entry.tier == Tier.HOST:
+                    if self._should_rematerialize_locked(entry, to_disk=True):
+                        self._drop_entry_locked(entry)
+                    else:
+                        self._evict_to_disk_locked(entry)
+                    spilled += 1
         return spilled
 
     def free_handles(self, session_id: str, handles: Sequence[int]) -> int:
         """Removes the specified handles across all tiers after protecting surviving dependents."""
-        evicted_cuda = False
         freed = 0
-        try:
-            with self._lock:
-                self._spilled_sessions.discard(session_id)
-                free_keys: set[HandleKey] = {
-                    (session_id, int(h))
-                    for h in handles
-                    if (session_id, int(h)) in self._entries
-                }
-                if not free_keys:
-                    return 0
-                evicted_cuda, materialized = self._protect_dependents_locked(free_keys, free_keys)
-                for key in free_keys:
-                    if self._remove_entry_locked(key):
-                        freed += 1
-                if materialized:
-                    evicted_cuda = self._evict_device_for_locked(0) or evicted_cuda
-        finally:
-            _flush_cuda_cache(evicted_cuda)
+        with self._locked_flush():
+            self._spilled_sessions.discard(session_id)
+            free_keys: set[HandleKey] = {
+                (session_id, int(h))
+                for h in handles
+                if (session_id, int(h)) in self._entries
+            }
+            if not free_keys:
+                return 0
+            materialized = self._protect_dependents_locked(free_keys, free_keys)
+            for key in free_keys:
+                if self._remove_entry_locked(key):
+                    freed += 1
+            if materialized:
+                self._evict_device_for_locked(0)
         return freed
 
     def free_session(self, session_id: str) -> int:
@@ -1240,7 +1250,7 @@ class TensorMemoryManager:
         self,
         source_keys: set[HandleKey],
         skip_keys: set[HandleKey],
-    ) -> tuple[bool, bool]:
+    ) -> bool:
         """Detaches materialized dependents and rematerializes dropped dependents before mutation or free."""
         dep_keys = {
             d
@@ -1250,19 +1260,19 @@ class TensorMemoryManager:
             if d not in skip_keys
         }
         if not dep_keys:
-            return False, False
+            return False
         # Clear lineage on materialized dependents first so later evictions cannot drop them.
         for dep_key in dep_keys:
             if (dep := self._entries.get(dep_key)) is not None and dep.tier != Tier.DROPPED:
                 self._clear_lineage_locked(dep)
-        evicted_cuda = materialized = False
+        materialized = False
         # Ascending handle IDs visit parents before children.
         for dep_key in sorted(dep_keys, key=lambda k: k[1]):
             if (dep := self._entries.get(dep_key)) is not None and dep.tier == Tier.DROPPED:
-                evicted_cuda = self._fault_to_device_locked(dep) or evicted_cuda
+                self._fault_to_device_locked(dep)
                 self._clear_lineage_locked(dep)
                 materialized = True
-        return evicted_cuda, materialized
+        return materialized
 
     def _acquire_device_bytes_locked(self, skey: StorageKey | None, nbytes: int) -> None:
         if skey is None:
@@ -1294,6 +1304,51 @@ class TensorMemoryManager:
         cur = self._device_storage_refs.get(storage_key)
         return cur is not None and cur[0] > 1
 
+    def _is_entry_aliased_locked(self, entry: _HandleEntry) -> bool:
+        if self._is_storage_aliased_locked(entry.storage_key):
+            return True
+        return entry.alias_group is not None and len(entry.alias_group) > 1
+
+    def _link_aliases_locked(self, session_id: str, handles: Sequence[int]) -> None:
+        entries: list[_HandleEntry] = []
+        seen: set[HandleKey] = set()
+        for raw_h in handles:
+            key: HandleKey = (session_id, int(raw_h))
+            if key in seen:
+                continue
+            seen.add(key)
+            entry = self._entries.get(key)
+            if (
+                entry is not None
+                and entry.shared is None
+                and entry.tier == Tier.DEVICE
+                and entry.storage_key is None
+            ):
+                entries.append(entry)
+        if len(entries) < 2 or all(entry.read_only for entry in entries):
+            return
+        merged: set[HandleKey] = set()
+        for entry in entries:
+            if entry.alias_group is not None:
+                merged.update(entry.alias_group)
+            else:
+                merged.add(entry.key)
+        for key in merged:
+            if (member := self._entries.get(key)) is not None:
+                member.alias_group = merged
+
+    def _unlink_alias_locked(self, entry: _HandleEntry) -> None:
+        group = entry.alias_group
+        if group is None:
+            return
+        entry.alias_group = None
+        group.discard(entry.key)
+        if len(group) == 1:
+            remaining_key = next(iter(group))
+            group.clear()
+            if (remaining := self._entries.get(remaining_key)) is not None:
+                remaining.alias_group = None
+
     def _refresh_device_entry_locked(self, entry: _HandleEntry) -> None:
         if entry.shared is not None or entry.tier != Tier.DEVICE or entry.tensor is None:
             return
@@ -1323,6 +1378,7 @@ class TensorMemoryManager:
         if entry is None:
             return False
         self._clear_lineage_locked(entry)
+        self._unlink_alias_locked(entry)
         if entry.shared is not None:
             shared = entry.shared
             if entry.pin_count > 0:
@@ -1364,7 +1420,7 @@ class TensorMemoryManager:
                 and entry.pin_count == 0
                 and entry.nbytes > 0
                 and is_swappable_device(entry.device)
-                and not self._is_storage_aliased_locked(entry.storage_key)
+                and not self._is_entry_aliased_locked(entry)
             ):
                 return entry
         return None
@@ -1385,7 +1441,13 @@ class TensorMemoryManager:
 
     def _should_rematerialize_locked(self, entry: _HandleEntry, *, to_disk: bool) -> bool:
         max_depth = self._config.max_remat_depth
-        if max_depth <= 0 or entry.shared is not None or entry.read_only or entry.lineage is None:
+        if (
+            max_depth <= 0
+            or entry.shared is not None
+            or entry.read_only
+            or entry.lineage is None
+            or self._is_entry_aliased_locked(entry)
+        ):
             return False
         sid = entry.key[0]
         visited: set[HandleKey] = {entry.key}
@@ -1454,6 +1516,7 @@ class TensorMemoryManager:
         if entry.tier == Tier.DEVICE:
             self._release_device_bytes_locked(entry.storage_key, entry.nbytes)
             entry.storage_key = None
+            self._pending_flush |= _flush_for_device(entry.device)
         else:
             self._host_bytes -= entry.nbytes
         entry.ready_event = None
@@ -1461,11 +1524,10 @@ class TensorMemoryManager:
         entry.tier = Tier.DROPPED
         self._evictions_by_drop += 1
 
-    def _evict_device_for_locked(self, needed_bytes: int) -> bool:
+    def _evict_device_for_locked(self, needed_bytes: int) -> None:
         budget = self._config.device_budget_bytes
         if budget is None or self._device_bytes + needed_bytes <= budget:
-            return False
-        evicted_cuda = False
+            return
         entry_it = iter(list(self._entries.values()))
         shared_it = iter(list(self._shared_weights.values()))
         next_entry = self._next_evictable_entry_locked(entry_it)
@@ -1476,17 +1538,12 @@ class TensorMemoryManager:
             if next_shared is not None and (
                 next_entry is None or next_shared.last_used <= next_entry.last_used
             ):
-                dev_type = next_shared.device.type
                 self._evict_shared_weight_locked(next_shared)
-                evicted_cuda = evicted_cuda or dev_type == "cuda"
                 next_shared = self._next_evictable_shared_locked(shared_it)
             else:
                 assert next_entry is not None
-                dev_type = next_entry.device.type
                 self._evict_from_device_locked(next_entry)
-                evicted_cuda = evicted_cuda or dev_type == "cuda"
                 next_entry = self._next_evictable_entry_locked(entry_it)
-        return evicted_cuda
 
     def _evict_host_for_locked(self, needed_bytes: int) -> None:
         budget = self._config.host_budget_bytes
@@ -1508,10 +1565,11 @@ class TensorMemoryManager:
         shared.tensor = None
         shared.storage_key = None
         shared.ready_event = None
+        self._pending_flush |= _flush_for_device(shared.device)
         self._clean_evictions += 1
 
-    def _fault_shared_weight_locked(self, shared: _SharedWeight) -> bool:
-        evicted_cuda = self._evict_device_for_locked(shared.nbytes)
+    def _fault_shared_weight_locked(self, shared: _SharedWeight) -> None:
+        self._evict_device_for_locked(shared.nbytes)
         dev_tensor = _load_weight_tensor(shared.source, shared.device)
         skey = storage_key(dev_tensor)
         shared.tensor = dev_tensor
@@ -1520,7 +1578,6 @@ class TensorMemoryManager:
         self._acquire_device_bytes_locked(skey, shared.nbytes)
         self._touch_shared_locked(shared)
         self._faults_from_blob += 1
-        return evicted_cuda
 
     def _evict_from_device_locked(self, entry: _HandleEntry, *, to_disk: bool = False) -> None:
         assert entry.tier == Tier.DEVICE and entry.tensor is not None
@@ -1533,12 +1590,12 @@ class TensorMemoryManager:
             self._evict_to_disk_locked(entry)
             return
         self._evict_host_for_locked(entry.nbytes)
-        src = entry.tensor.detach()
-        host_tensor = src.contiguous() if entry.device.type == "cpu" else src.to("cpu").contiguous()
+        host_tensor = _copy_to_host(entry.tensor)
         self._release_device_bytes_locked(entry.storage_key, entry.nbytes)
         entry.storage_key = None
         entry.tensor = host_tensor
         entry.tier = Tier.HOST
+        self._pending_flush |= _flush_for_device(entry.device)
         self._entries.move_to_end(entry.key)
         self._host_bytes += entry.nbytes
         self._evictions_to_host += 1
@@ -1552,6 +1609,7 @@ class TensorMemoryManager:
         if entry.tier == Tier.DEVICE:
             self._release_device_bytes_locked(entry.storage_key, entry.nbytes)
             entry.storage_key = None
+            self._pending_flush |= _flush_for_device(entry.device)
         else:
             self._host_bytes -= entry.nbytes
         entry.tensor = None
@@ -1560,7 +1618,7 @@ class TensorMemoryManager:
         self._disk_bytes += entry.nbytes
         self._evictions_to_disk += 1
 
-    def _rematerialize_to_device_locked(self, entry: _HandleEntry) -> bool:
+    def _rematerialize_to_device_locked(self, entry: _HandleEntry) -> None:
         lineage = entry.lineage
         if lineage is None:
             raise RuntimeError(f"dropped tensor handle {entry.key[1]} has no lineage")
@@ -1572,17 +1630,15 @@ class TensorMemoryManager:
                 raise RuntimeError(f"cannot rematerialize handle {entry.key[1]}: stale input {inp_h}")
             input_entries.append(inp)
 
-        evicted_cuda = False
         for inp in input_entries:
             self._pin_entry_locked(inp)
         try:
             input_tensors: list[torch.Tensor] = []
             for inp in input_entries:
-                resident, event, evicted = self._fault_entry_locked(inp)
-                evicted_cuda = evicted_cuda or evicted
+                resident, event = self._fault_entry_locked(inp)
                 _sync_ready_event(event, resident.tensor)
                 input_tensors.append(resident.tensor)
-            evicted_cuda = self._evict_device_for_locked(entry.nbytes) or evicted_cuda
+            self._evict_device_for_locked(entry.nbytes)
             with torch.no_grad():
                 dev_tensor = lineage.recompute(input_tensors)
             input_tensors.clear()
@@ -1605,21 +1661,20 @@ class TensorMemoryManager:
         # Keep the target resident while evicting any temporary input pressure.
         self._pin_entry_locked(entry)
         try:
-            evicted_cuda = self._evict_device_for_locked(0) or evicted_cuda
+            self._evict_device_for_locked(0)
         finally:
             self._unpin_entry_locked(entry)
-        return evicted_cuda
 
-    def _fault_to_device_locked(self, entry: _HandleEntry) -> bool:
+    def _fault_to_device_locked(self, entry: _HandleEntry) -> None:
         if entry.tier == Tier.DROPPED:
-            return self._rematerialize_to_device_locked(entry)
-        evicted_cuda = self._evict_device_for_locked(entry.nbytes)
+            self._rematerialize_to_device_locked(entry)
+            return
+        self._evict_device_for_locked(entry.nbytes)
         if entry.tier == Tier.DISK:
             assert entry.spill_path is not None
             src = _read_tensor_file(entry.spill_path, entry.shape, entry.dtype, entry.nbytes)
         else:
             assert entry.tier == Tier.HOST and entry.tensor is not None
             src = entry.tensor
-        dev_tensor = src if entry.device.type == "cpu" else src.to(device=entry.device)
+        dev_tensor = _to_device(src, entry.device)
         self._commit_device_tensor_locked(entry, dev_tensor, None, count_prefetch=False)
-        return evicted_cuda
