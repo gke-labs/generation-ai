@@ -1447,11 +1447,17 @@ func (x *FreeTensorsResponse) GetFreedCount() uint64 {
 	return 0
 }
 
-// SyncRequest triggers an explicit device synchronization barrier for a session.
+// SyncRequest triggers an explicit device synchronization or step barrier for a session.
 type SyncRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// SessionId identifies the owning session.
-	SessionId     string `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	SessionId string `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	// Wait controls whether Sync blocks until queued device work completes.
+	// When unset or true, Sync flushes queued work and waits for completion.
+	// When false, Sync triggers a non-blocking step barrier such as
+	// torch_xla.sync(wait=False) on XLA/TPU without waiting for device
+	// completion.
+	Wait          *bool `protobuf:"varint,2,opt,name=wait,proto3,oneof" json:"wait,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1493,7 +1499,14 @@ func (x *SyncRequest) GetSessionId() string {
 	return ""
 }
 
-// SyncResponse confirms that the session's device synchronization barrier completed.
+func (x *SyncRequest) GetWait() bool {
+	if x != nil && x.Wait != nil {
+		return *x.Wait
+	}
+	return false
+}
+
+// SyncResponse confirms that the session's synchronization or step barrier request completed.
 type SyncResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	unknownFields protoimpl.UnknownFields
@@ -3499,10 +3512,12 @@ const file_proto_worker_proto_rawDesc = "" +
 	"\ahandles\x18\x02 \x03(\x04R\ahandles\"6\n" +
 	"\x13FreeTensorsResponse\x12\x1f\n" +
 	"\vfreed_count\x18\x01 \x01(\x04R\n" +
-	"freedCount\",\n" +
+	"freedCount\"N\n" +
 	"\vSyncRequest\x12\x1d\n" +
 	"\n" +
-	"session_id\x18\x01 \x01(\tR\tsessionId\"\x0e\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x17\n" +
+	"\x04wait\x18\x02 \x01(\bH\x00R\x04wait\x88\x01\x01B\a\n" +
+	"\x05_wait\"\x0e\n" +
 	"\fSyncResponse\"\x8e\x01\n" +
 	"\n" +
 	"FunctionOp\x12\x0e\n" +
@@ -3823,6 +3838,7 @@ func file_proto_worker_proto_init() {
 		(*OpResult_NoneVal)(nil),
 		(*OpResult_SequenceVal)(nil),
 	}
+	file_proto_worker_proto_msgTypes[18].OneofWrappers = []any{}
 	file_proto_worker_proto_msgTypes[38].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{

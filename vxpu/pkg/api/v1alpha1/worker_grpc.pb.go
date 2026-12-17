@@ -78,10 +78,12 @@ type TensorWorkerClient interface {
 	// device memory can be reclaimed. Unknown handles within an existing session
 	// are ignored.
 	FreeTensors(ctx context.Context, in *FreeTensorsRequest, opts ...grpc.CallOption) (*FreeTensorsResponse, error)
-	// Sync flushes queued asynchronous device work for a session and waits for
-	// completion. On XLA/TPU sessions this triggers a torch_xla step barrier; on
-	// CUDA sessions it synchronizes the session's GPU device; on CPU it is a
-	// no-op.
+	// Sync flushes queued asynchronous device work for a session. When
+	// SyncRequest.wait is unset or true, Sync calls torch_xla.sync(wait=True) on
+	// XLA/TPU, synchronizes the device on CUDA, and is a no-op on CPU. When
+	// SyncRequest.wait is false, Sync calls torch_xla.sync(wait=False) on XLA/TPU
+	// and is a no-op on CUDA and CPU so callers can bound lazy XLA graph growth
+	// without stalling.
 	Sync(ctx context.Context, in *SyncRequest, opts ...grpc.CallOption) (*SyncResponse, error)
 	// DefineFunction validates and registers a reusable straight-line op graph
 	// within a session and returns the assigned function handle.
@@ -304,10 +306,12 @@ type TensorWorkerServer interface {
 	// device memory can be reclaimed. Unknown handles within an existing session
 	// are ignored.
 	FreeTensors(context.Context, *FreeTensorsRequest) (*FreeTensorsResponse, error)
-	// Sync flushes queued asynchronous device work for a session and waits for
-	// completion. On XLA/TPU sessions this triggers a torch_xla step barrier; on
-	// CUDA sessions it synchronizes the session's GPU device; on CPU it is a
-	// no-op.
+	// Sync flushes queued asynchronous device work for a session. When
+	// SyncRequest.wait is unset or true, Sync calls torch_xla.sync(wait=True) on
+	// XLA/TPU, synchronizes the device on CUDA, and is a no-op on CPU. When
+	// SyncRequest.wait is false, Sync calls torch_xla.sync(wait=False) on XLA/TPU
+	// and is a no-op on CUDA and CPU so callers can bound lazy XLA graph growth
+	// without stalling.
 	Sync(context.Context, *SyncRequest) (*SyncResponse, error)
 	// DefineFunction validates and registers a reusable straight-line op graph
 	// within a session and returns the assigned function handle.

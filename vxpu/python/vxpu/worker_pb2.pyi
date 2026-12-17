@@ -217,10 +217,12 @@ class FreeTensorsResponse(_message.Message):
     def __init__(self, freed_count: _Optional[int] = ...) -> None: ...
 
 class SyncRequest(_message.Message):
-    __slots__ = ("session_id",)
+    __slots__ = ("session_id", "wait")
     SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    WAIT_FIELD_NUMBER: _ClassVar[int]
     session_id: str
-    def __init__(self, session_id: _Optional[str] = ...) -> None: ...
+    wait: bool
+    def __init__(self, session_id: _Optional[str] = ..., wait: _Optional[bool] = ...) -> None: ...
 
 class SyncResponse(_message.Message):
     __slots__ = ()
