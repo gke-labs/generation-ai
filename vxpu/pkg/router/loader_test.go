@@ -427,19 +427,8 @@ func TestLoadModel_SlowManifestRewriteDoesNotBlockOtherInstances(t *testing.T) {
 	}))
 	t.Cleanup(store.Close)
 
-	startExec := func(e *goldenFakeExecutor) string {
-		lis, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatalf("net.Listen: %v", err)
-		}
-		srv := grpc.NewServer()
-		pb.RegisterExecutorServer(srv, e)
-		go func() { _ = srv.Serve(lis) }()
-		t.Cleanup(srv.Stop)
-		return lis.Addr().String()
-	}
-	addrA := startExec(&goldenFakeExecutor{})
-	addrB := startExec(&goldenFakeExecutor{})
+	addrA := startExecutor(t, &goldenFakeExecutor{})
+	addrB := startExecutor(t, &goldenFakeExecutor{})
 
 	podA := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "vxpu-executor-" + keyA, Namespace: "default"},
@@ -774,14 +763,7 @@ func TestModelReconciler_StopCancelsInFlightRewrite(t *testing.T) {
 		store.Close()
 	})
 
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("net.Listen: %v", err)
-	}
-	srv := grpc.NewServer()
-	pb.RegisterExecutorServer(srv, &goldenFakeExecutor{})
-	go func() { _ = srv.Serve(lis) }()
-	t.Cleanup(srv.Stop)
+	addr := startExecutor(t, &goldenFakeExecutor{})
 
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "vxpu-executor-" + key, Namespace: "default"},
@@ -789,7 +771,7 @@ func TestModelReconciler_StopCancelsInFlightRewrite(t *testing.T) {
 	}
 	s := NewServer(fake.NewSimpleClientset(pod), "default", "img", "")
 	s.UseWeightStore(weightstore.New(store.URL))
-	s.agentDialer = fakeAgentDialer(t, &fakeAgent{endpoint: lis.Addr().String()})
+	s.agentDialer = fakeAgentDialer(t, &fakeAgent{endpoint: addr})
 
 	s.Reconciler().SetDesired(InstanceDesired{
 		Key:     key,
@@ -814,18 +796,9 @@ func TestModelReconciler_StopCancelsInFlightRewrite(t *testing.T) {
 
 func newByNamePodServer(t *testing.T, exec pb.ExecutorServer, opts ...ReconcilerOption) (*Server, *fake.Clientset) {
 	t.Helper()
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("net.Listen: %v", err)
-	}
-	srv := grpc.NewServer()
-	pb.RegisterExecutorServer(srv, exec)
-	go func() { _ = srv.Serve(lis) }()
-	t.Cleanup(srv.Stop)
-
 	s, clientset := newCatalogServer(t, &fakeModelstore{compiled: true})
 	s.reconciler.Stop()
-	s.executorPort = lis.Addr().(*net.TCPAddr).Port
+	s.executorPort = testAddrPort(t, startExecutor(t, exec))
 	allOpts := append([]ReconcilerOption{WithPollInterval(15 * time.Millisecond)}, opts...)
 	s.reconciler = NewModelReconciler(s, allOpts...)
 	s.reconciler.Start(t.Context())
@@ -1390,16 +1363,9 @@ func TestModelReconciler_RestartAdoptsRunningPod(t *testing.T) {
 	ctx := peer.NewContext(t.Context(), fakePeer)
 
 	exec := &goldenFakeExecutor{tokens: [][]int32{{10, 20, 30}, {10, 20, 30}, {10, 20, 30}}}
-	execLis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("net.Listen: %v", err)
-	}
-	execSrv := grpc.NewServer()
-	pb.RegisterExecutorServer(execSrv, exec)
-	go func() { _ = execSrv.Serve(execLis) }()
-	t.Cleanup(execSrv.Stop)
+	execAddr := startExecutor(t, exec)
 
-	agent := &reconcilerFakeAgent{endpoint: execLis.Addr().String()}
+	agent := &reconcilerFakeAgent{endpoint: execAddr}
 	agentDialer := fakeAgentDialer(t, agent)
 
 	var creates, deletes atomic.Int32
@@ -1537,14 +1503,7 @@ func TestModelReconciler_RestartAdoptsRunningPod(t *testing.T) {
 // after passing.
 func TestModelReconciler_SlowPodSchedulingDoesNotExpire(t *testing.T) {
 	exec := &goldenFakeExecutor{}
-	execLis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("net.Listen: %v", err)
-	}
-	execSrv := grpc.NewServer()
-	pb.RegisterExecutorServer(execSrv, exec)
-	go func() { _ = execSrv.Serve(execLis) }()
-	t.Cleanup(execSrv.Stop)
+	execAddr := startExecutor(t, exec)
 
 	manifest := `{"model":"test-slow-pod-schedule"}`
 	modelKey := artifactKey(manifest)
@@ -1562,7 +1521,7 @@ func TestModelReconciler_SlowPodSchedulingDoesNotExpire(t *testing.T) {
 
 	s := NewServer(clientset, "default", "img", "")
 	t.Cleanup(func() { _ = s.Close() })
-	s.agentDialer = fakeAgentDialer(t, &reconcilerFakeAgent{endpoint: execLis.Addr().String()})
+	s.agentDialer = fakeAgentDialer(t, &reconcilerFakeAgent{endpoint: execAddr})
 
 	const keepAlive = 120 * time.Millisecond
 	s.Reconciler().Stop()

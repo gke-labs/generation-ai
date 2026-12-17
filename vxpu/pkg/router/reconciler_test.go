@@ -237,30 +237,8 @@ func newReconcilerFixture(t *testing.T, golden *planpb.GoldenFile) *reconcilerFi
 	t.Helper()
 
 	exec := &reconcilerFakeExecutor{}
-	execLis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("exec net.Listen: %v", err)
-	}
-	execSrv := grpc.NewServer()
-	pb.RegisterExecutorServer(execSrv, exec)
-	go func() { _ = execSrv.Serve(execLis) }()
-	t.Cleanup(func() {
-		execSrv.Stop()
-		_ = execLis.Close()
-	})
-
-	agent := &reconcilerFakeAgent{endpoint: execLis.Addr().String()}
-	agentLis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("agent net.Listen: %v", err)
-	}
-	agentSrv := grpc.NewServer()
-	pb.RegisterAgentServer(agentSrv, agent)
-	go func() { _ = agentSrv.Serve(agentLis) }()
-	t.Cleanup(func() {
-		agentSrv.Stop()
-		_ = agentLis.Close()
-	})
+	execAddr := startExecutor(t, exec)
+	agent := &reconcilerFakeAgent{endpoint: execAddr}
 
 	instanceKey := "test-instance-key"
 	pod := &corev1.Pod{
@@ -269,10 +247,8 @@ func newReconcilerFixture(t *testing.T, golden *planpb.GoldenFile) *reconcilerFi
 	}
 	clientset := fake.NewSimpleClientset(pod)
 	s := NewServer(clientset, "default", "img", "")
-	s.executorPort = execLis.Addr().(*net.TCPAddr).Port
-	s.agentDialer = func(string) (*grpc.ClientConn, error) {
-		return grpc.NewClient(agentLis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
-	}
+	s.executorPort = testAddrPort(t, execAddr)
+	s.agentDialer = fakeAgentDialer(t, agent)
 
 	fastLimiter := workqueue.NewTypedItemExponentialFailureRateLimiter[string](2*time.Millisecond, 20*time.Millisecond)
 	recon := NewModelReconciler(s, WithRateLimiter(fastLimiter), WithPollInterval(2*time.Millisecond))
@@ -291,7 +267,7 @@ func newReconcilerFixture(t *testing.T, golden *planpb.GoldenFile) *reconcilerFi
 		agent:       agent,
 		instanceKey: instanceKey,
 		desired:     desired,
-		execAddr:    execLis.Addr().String(),
+		execAddr:    execAddr,
 		limiter:     fastLimiter,
 	}
 }
@@ -503,35 +479,14 @@ func TestModelReconciler_AsynchronousLoadingDoesNotBlockOtherInstances(t *testin
 
 	// Instance B runs on its own pod (127.0.0.2) with its own executor and agent.
 	execB := &reconcilerFakeExecutor{state: pb.LoadState_LOAD_STATE_READY}
-	execLisB, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("execLisB: %v", err)
-	}
-	execSrvB := grpc.NewServer()
-	pb.RegisterExecutorServer(execSrvB, execB)
-	go func() { _ = execSrvB.Serve(execLisB) }()
-	t.Cleanup(func() {
-		execSrvB.Stop()
-		_ = execLisB.Close()
-	})
-
-	agentB := &reconcilerFakeAgent{endpoint: execLisB.Addr().String()}
-	agentLisB, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("agentLisB: %v", err)
-	}
-	agentSrvB := grpc.NewServer()
-	pb.RegisterAgentServer(agentSrvB, agentB)
-	go func() { _ = agentSrvB.Serve(agentLisB) }()
-	t.Cleanup(func() {
-		agentSrvB.Stop()
-		_ = agentLisB.Close()
-	})
+	execAddrB := startExecutor(t, execB)
+	agentB := &reconcilerFakeAgent{endpoint: execAddrB}
+	agentAddrB := startAgent(t, agentB)
 
 	origDialer := f.server.agentDialer
 	f.server.agentDialer = func(host string) (*grpc.ClientConn, error) {
 		if strings.HasPrefix(host, "127.0.0.2") {
-			return grpc.NewClient(agentLisB.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+			return grpc.NewClient(agentAddrB, grpc.WithTransportCredentials(insecure.NewCredentials()))
 		}
 		return origDialer(host)
 	}
@@ -1192,34 +1147,13 @@ func TestLocalAgentMode_LoadAndSessionWithoutKubernetes(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
-	execLis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen executor: %v", err)
-	}
 	fakeExec := &reconcilerFakeExecutor{}
-	execSrv := grpc.NewServer()
-	pb.RegisterExecutorServer(execSrv, fakeExec)
-	go func() { _ = execSrv.Serve(execLis) }()
-	t.Cleanup(func() {
-		execSrv.Stop()
-		_ = execLis.Close()
-	})
-
-	agentLis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen agent: %v", err)
-	}
-	fakeAg := &reconcilerFakeAgent{endpoint: execLis.Addr().String()}
-	agentSrv := grpc.NewServer()
-	pb.RegisterAgentServer(agentSrv, fakeAg)
-	go func() { _ = agentSrv.Serve(agentLis) }()
-	t.Cleanup(func() {
-		agentSrv.Stop()
-		_ = agentLis.Close()
-	})
+	execAddr := startExecutor(t, fakeExec)
+	fakeAg := &reconcilerFakeAgent{endpoint: execAddr}
+	agentAddr := startAgent(t, fakeAg)
 
 	srv := NewServer(nil, "", "", "")
-	srv.UseLocalAgent(agentLis.Addr().String())
+	srv.UseLocalAgent(agentAddr)
 	t.Cleanup(func() { _ = srv.Close() })
 
 	planWithPkg := &planpb.PlanFile{
@@ -1264,34 +1198,13 @@ func TestLocalAgentMode_EvictsPreviousModelOnSwitch(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
-	execLis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen executor: %v", err)
-	}
 	fakeExec := &reconcilerFakeExecutor{}
-	execSrv := grpc.NewServer()
-	pb.RegisterExecutorServer(execSrv, fakeExec)
-	go func() { _ = execSrv.Serve(execLis) }()
-	t.Cleanup(func() {
-		execSrv.Stop()
-		_ = execLis.Close()
-	})
-
-	agentLis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen agent: %v", err)
-	}
-	fakeAg := &reconcilerFakeAgent{endpoint: execLis.Addr().String()}
-	agentSrv := grpc.NewServer()
-	pb.RegisterAgentServer(agentSrv, fakeAg)
-	go func() { _ = agentSrv.Serve(agentLis) }()
-	t.Cleanup(func() {
-		agentSrv.Stop()
-		_ = agentLis.Close()
-	})
+	execAddr := startExecutor(t, fakeExec)
+	fakeAg := &reconcilerFakeAgent{endpoint: execAddr}
+	agentAddr := startAgent(t, fakeAg)
 
 	srv := NewServer(nil, "", "", "")
-	srv.UseLocalAgent(agentLis.Addr().String())
+	srv.UseLocalAgent(agentAddr)
 	t.Cleanup(func() { _ = srv.Close() })
 
 	plan := &planpb.PlanFile{
@@ -1339,40 +1252,15 @@ func TestLocalAgentMode_RemoveExecutorKeepsSharedAgentConnOpen(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
-	startFakeExec := func() (string, *reconcilerFakeExecutor) {
-		lis, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatalf("listen executor: %v", err)
-		}
-		exec := &reconcilerFakeExecutor{}
-		srv := grpc.NewServer()
-		pb.RegisterExecutorServer(srv, exec)
-		go func() { _ = srv.Serve(lis) }()
-		t.Cleanup(func() {
-			srv.Stop()
-			_ = lis.Close()
-		})
-		return lis.Addr().String(), exec
-	}
+	ep1 := startExecutor(t, &reconcilerFakeExecutor{})
+	exec2 := &reconcilerFakeExecutor{}
+	ep2 := startExecutor(t, exec2)
 
-	ep1, _ := startFakeExec()
-	ep2, exec2 := startFakeExec()
-
-	agentLis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen agent: %v", err)
-	}
 	fakeAg := &reconcilerFakeAgent{endpoint: ep1}
-	agentSrv := grpc.NewServer()
-	pb.RegisterAgentServer(agentSrv, fakeAg)
-	go func() { _ = agentSrv.Serve(agentLis) }()
-	t.Cleanup(func() {
-		agentSrv.Stop()
-		_ = agentLis.Close()
-	})
+	agentAddr := startAgent(t, fakeAg)
 
 	srv := NewServer(nil, "", "", "")
-	srv.UseLocalAgent(agentLis.Addr().String())
+	srv.UseLocalAgent(agentAddr)
 	t.Cleanup(func() { _ = srv.Close() })
 
 	plan := &planpb.PlanFile{

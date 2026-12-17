@@ -25,10 +25,7 @@ import (
 	"testing"
 	"time"
 
-	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/health"
-	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -486,15 +483,10 @@ func TestEagerFallback_LocalAgentAsyncBuildAndHotUpgrade(t *testing.T) {
 	st, ws := newPkgTestStore(t)
 
 	// Start a fake compiler service that pauses until compileGate closes, then uploads the package.
-	compLis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen compiler: %v", err)
-	}
 	compileStarted := make(chan struct{})
 	compileGate := make(chan struct{})
 	pkgKey := strings.Repeat("5", 32)
-	compSrv := grpc.NewServer()
-	pb.RegisterCompilerServer(compSrv, &fakeCompilerRPC{
+	compAddr := startCompiler(t, &fakeCompilerRPC{
 		store: st,
 		onCompile: func(callCtx context.Context, req *pb.CompileRequest) (*pb.CompileResponse, error) {
 			select {
@@ -515,14 +507,6 @@ func TestEagerFallback_LocalAgentAsyncBuildAndHotUpgrade(t *testing.T) {
 			}, nil
 		},
 	})
-	hs := health.NewServer()
-	hs.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
-	healthpb.RegisterHealthServer(compSrv, hs)
-	go func() { _ = compSrv.Serve(compLis) }()
-	t.Cleanup(func() {
-		compSrv.Stop()
-		_ = compLis.Close()
-	})
 
 	exec := &loadingExecutor{
 		acceptAnyGraph: true,
@@ -532,25 +516,15 @@ func TestEagerFallback_LocalAgentAsyncBuildAndHotUpgrade(t *testing.T) {
 	agent := &storeBackedAgent{
 		store:           st,
 		endpoint:        execAddr,
-		compilerAddr:    compLis.Addr().String(),
+		compilerAddr:    compAddr,
 		softwareVersion: "deadbeef",
 	}
-	agentLis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen agent: %v", err)
-	}
-	agentSrv := grpc.NewServer()
-	pb.RegisterAgentServer(agentSrv, agent)
-	go func() { _ = agentSrv.Serve(agentLis) }()
-	t.Cleanup(func() {
-		agentSrv.Stop()
-		_ = agentLis.Close()
-	})
+	agentAddr := startAgent(t, agent)
 
 	srv := NewServer(nil, "default", "vxpu-executor:v1", "nvidia-l4")
 	srv.Reconciler().Stop()
 	srv.UseWeightStore(ws)
-	srv.UseLocalAgent(agentLis.Addr().String())
+	srv.UseLocalAgent(agentAddr)
 	srv.reconciler = NewModelReconciler(srv,
 		WithPollInterval(15*time.Millisecond),
 		WithResyncPeriod(0),
@@ -765,15 +739,10 @@ func TestEagerFallback_DeleteDesiredCleansUpLocalBuild(t *testing.T) {
 	defer cancel()
 
 	st, ws := newPkgTestStore(t)
-	compLis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen compiler: %v", err)
-	}
 	compileStarted := make(chan struct{})
 	compileCanceled := make(chan struct{})
 	pkgKey := strings.Repeat("4", 32)
-	compSrv := grpc.NewServer()
-	pb.RegisterCompilerServer(compSrv, &fakeCompilerRPC{
+	compAddr := startCompiler(t, &fakeCompilerRPC{
 		store: st,
 		onCompile: func(callCtx context.Context, _ *pb.CompileRequest) (*pb.CompileResponse, error) {
 			select {
@@ -786,34 +755,16 @@ func TestEagerFallback_DeleteDesiredCleansUpLocalBuild(t *testing.T) {
 			return nil, callCtx.Err()
 		},
 	})
-	hs := health.NewServer()
-	hs.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
-	healthpb.RegisterHealthServer(compSrv, hs)
-	go func() { _ = compSrv.Serve(compLis) }()
-	t.Cleanup(func() {
-		compSrv.Stop()
-		_ = compLis.Close()
-	})
 
 	exec := &loadingExecutor{acceptAnyGraph: true, probe: probeJSONForMachine(t, "g2-standard-48")}
 	execAddr := startExecutor(t, exec)
-	agent := &storeBackedAgent{store: st, endpoint: execAddr, compilerAddr: compLis.Addr().String(), softwareVersion: "deadbeef"}
-	agentLis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen agent: %v", err)
-	}
-	agentSrv := grpc.NewServer()
-	pb.RegisterAgentServer(agentSrv, agent)
-	go func() { _ = agentSrv.Serve(agentLis) }()
-	t.Cleanup(func() {
-		agentSrv.Stop()
-		_ = agentLis.Close()
-	})
+	agent := &storeBackedAgent{store: st, endpoint: execAddr, compilerAddr: compAddr, softwareVersion: "deadbeef"}
+	agentAddr := startAgent(t, agent)
 
 	srv := NewServer(nil, "default", "vxpu-executor:v1", "nvidia-l4")
 	srv.Reconciler().Stop()
 	srv.UseWeightStore(ws)
-	srv.UseLocalAgent(agentLis.Addr().String())
+	srv.UseLocalAgent(agentAddr)
 	srv.reconciler = NewModelReconciler(srv, WithPollInterval(15*time.Millisecond), WithResyncPeriod(0), WithKeepAlive(0))
 	srv.reconciler.Start(ctx)
 	t.Cleanup(func() { _ = srv.Close() })
@@ -982,48 +933,25 @@ func TestEagerFallback_LocalCompilerInternalFailureStopsLoopAndUnblocksStrict(t 
 	ctx = withTestPeer(ctx, "127.0.0.8")
 
 	st, ws := newPkgTestStore(t)
-	compLis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen compiler: %v", err)
-	}
 	var compileCalls atomic.Int32
 	pkgKey := strings.Repeat("2", 32)
-	compSrv := grpc.NewServer()
-	pb.RegisterCompilerServer(compSrv, &fakeCompilerRPC{
+	compAddr := startCompiler(t, &fakeCompilerRPC{
 		store: st,
 		onCompile: func(_ context.Context, _ *pb.CompileRequest) (*pb.CompileResponse, error) {
 			compileCalls.Add(1)
 			return nil, status.Error(codes.Internal, "compiler subprocess exited with code 1")
 		},
 	})
-	hs := health.NewServer()
-	hs.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
-	healthpb.RegisterHealthServer(compSrv, hs)
-	go func() { _ = compSrv.Serve(compLis) }()
-	t.Cleanup(func() {
-		compSrv.Stop()
-		_ = compLis.Close()
-	})
 
 	exec := &loadingExecutor{acceptAnyGraph: true, probe: probeJSONForMachine(t, "g2-standard-48")}
 	execAddr := startExecutor(t, exec)
-	agent := &storeBackedAgent{store: st, endpoint: execAddr, compilerAddr: compLis.Addr().String(), softwareVersion: "deadbeef"}
-	agentLis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen agent: %v", err)
-	}
-	agentSrv := grpc.NewServer()
-	pb.RegisterAgentServer(agentSrv, agent)
-	go func() { _ = agentSrv.Serve(agentLis) }()
-	t.Cleanup(func() {
-		agentSrv.Stop()
-		_ = agentLis.Close()
-	})
+	agent := &storeBackedAgent{store: st, endpoint: execAddr, compilerAddr: compAddr, softwareVersion: "deadbeef"}
+	agentAddr := startAgent(t, agent)
 
 	srv := NewServer(nil, "default", "vxpu-executor:v1", "nvidia-l4")
 	srv.Reconciler().Stop()
 	srv.UseWeightStore(ws)
-	srv.UseLocalAgent(agentLis.Addr().String())
+	srv.UseLocalAgent(agentAddr)
 	srv.reconciler = NewModelReconciler(srv, WithPollInterval(15*time.Millisecond), WithResyncPeriod(0), WithKeepAlive(0))
 	srv.reconciler.Start(ctx)
 	t.Cleanup(func() { _ = srv.Close() })
