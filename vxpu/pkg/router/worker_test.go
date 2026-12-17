@@ -76,13 +76,17 @@ type fakeTensorWorker struct {
 	statusResp    *pb.GetWorkerStatusResponse
 	statusBlock   <-chan struct{}
 	createHook    func(context.Context)
+	statsResp     map[string]*pb.GetSessionStatsResponse
+	statsStarted  chan struct{}
+	statsBlock    <-chan struct{}
 }
 
 func newFakeTensorWorker() *fakeTensorWorker {
 	return &fakeTensorWorker{
-		sessions: make(map[string]*fakeWorkerSession),
-		calls:    make(map[string]int),
-		nextErr:  make(map[string]error),
+		sessions:  make(map[string]*fakeWorkerSession),
+		calls:     make(map[string]int),
+		nextErr:   make(map[string]error),
+		statsResp: make(map[string]*pb.GetSessionStatsResponse),
 	}
 }
 
@@ -350,6 +354,50 @@ func (w *fakeTensorWorker) FreeFunctions(_ context.Context, req *pb.FreeFunction
 		return nil, status.Errorf(codes.NotFound, "session %q not found", req.GetSessionId())
 	}
 	return &pb.FreeFunctionsResponse{}, nil
+}
+
+func (w *fakeTensorWorker) GetSessionStats(ctx context.Context, req *pb.GetSessionStatsRequest) (*pb.GetSessionStatsResponse, error) {
+	w.mu.Lock()
+	started := w.statsStarted
+	block := w.statsBlock
+	w.mu.Unlock()
+	if started != nil {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+	}
+	if block != nil {
+		select {
+		case <-block:
+		case <-ctx.Done():
+			return nil, status.FromContextError(ctx.Err()).Err()
+		}
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if err := w.recordCallLocked("GetSessionStats"); err != nil {
+		return nil, err
+	}
+	if resp, ok := w.statsResp[req.GetSessionId()]; ok {
+		return proto.CloneOf(resp), nil
+	}
+	sess, ok := w.sessions[req.GetSessionId()]
+	if !ok {
+		return nil, status.Errorf(codes.NotFound, "session %q not found", req.GetSessionId())
+	}
+	var totalBytes uint64
+	for _, t := range sess.tensors {
+		totalBytes += uint64(len(t.data))
+	}
+	return &pb.GetSessionStatsResponse{
+		SessionId:   req.GetSessionId(),
+		Device:      sess.device,
+		LiveTensors: uint64(len(sess.tensors)),
+		Tiers: []*pb.TierOccupancyInfo{
+			{Tier: "device", HandleCount: uint64(len(sess.tensors)), Bytes: totalBytes},
+		},
+	}, nil
 }
 
 func buildTestSafetensors(t *testing.T, tensors map[string]struct {
@@ -791,6 +839,9 @@ func TestTensorWorker_EndToEnd_FakeAgentAndWorker(t *testing.T) {
 		if _, err := client.FreeFunctions(ctx, &pb.FreeFunctionsRequest{SessionId: badSID}); status.Code(err) != codes.NotFound {
 			t.Errorf("FreeFunctions(%q) code = %v, want NotFound", badSID, status.Code(err))
 		}
+		if _, err := client.GetSessionStats(ctx, &pb.GetSessionStatsRequest{SessionId: badSID}); status.Code(err) != codes.NotFound {
+			t.Errorf("GetSessionStats(%q) code = %v, want NotFound", badSID, status.Code(err))
+		}
 	}
 
 	if _, err := client.PutTensor(ctx, &pb.PutTensorRequest{}); status.Code(err) != codes.InvalidArgument {
@@ -816,6 +867,9 @@ func TestTensorWorker_EndToEnd_FakeAgentAndWorker(t *testing.T) {
 	}
 	if _, err := client.FreeFunctions(ctx, &pb.FreeFunctionsRequest{}); status.Code(err) != codes.InvalidArgument {
 		t.Errorf("FreeFunctions(empty) code = %v, want InvalidArgument", status.Code(err))
+	}
+	if _, err := client.GetSessionStats(ctx, &pb.GetSessionStatsRequest{}); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("GetSessionStats(empty) code = %v, want InvalidArgument", status.Code(err))
 	}
 	if _, err := client.CloseSession(ctx, &pb.CloseSessionRequest{}); status.Code(err) != codes.InvalidArgument {
 		t.Errorf("CloseSession(empty) code = %v, want InvalidArgument", status.Code(err))
@@ -1714,6 +1768,23 @@ aoti.compile_package(ep, sys.argv[1])
 			wantFreedFunctions = 1
 		}
 
+		// Verify GetSessionStats proxying and RouterStatus.Sessions against the
+		// real Python TensorWorker over plaintext and mTLS.
+		sessStats, err := client.GetSessionStats(ctx, &pb.GetSessionStatsRequest{SessionId: sid})
+		if err != nil {
+			t.Fatalf("GetSessionStats: %v", err)
+		}
+		if sessStats.GetSessionId() != sid || sessStats.GetLiveTensors() != wantFreedTensors || sessStats.GetLiveFunctions() != wantFreedFunctions {
+			t.Fatalf("GetSessionStats = %+v, want session=%q tensors=%d functions=%d", sessStats, sid, wantFreedTensors, wantFreedFunctions)
+		}
+		if pkgSha != "" && (len(sessStats.GetFunctions()) == 0 || sessStats.GetFunctions()[len(sessStats.GetFunctions())-1].GetCallCount() < 1) {
+			t.Fatalf("GetSessionStats.Functions = %+v, want recorded compiled_linear_add call", sessStats.GetFunctions())
+		}
+		withStatsStatus := routerSrv.RouterStatus()
+		if len(withStatsStatus.GetSessions()) != 1 || withStatsStatus.GetSessions()[0].GetSessionId() != sid || withStatsStatus.GetSessions()[0].GetStatsUnavailable() {
+			t.Fatalf("RouterStatus.Sessions = %+v, want 1 live interactive session %q", withStatsStatus.GetSessions(), sid)
+		}
+
 		closeResp, err := client.CloseSession(ctx, &pb.CloseSessionRequest{SessionId: sid})
 		if err != nil || closeResp.GetFreedTensors() != wantFreedTensors || closeResp.GetFreedFunctions() != wantFreedFunctions {
 			t.Fatalf("CloseSession = (%+v, %v), want (freed_tensors=%d, freed_functions=%d, nil)", closeResp, err, wantFreedTensors, wantFreedFunctions)
@@ -1722,6 +1793,9 @@ aoti.compile_package(ep, sys.argv[1])
 		afterCloseStatus := routerSrv.RouterStatus()
 		if len(afterCloseStatus.GetWorkers()) != 1 || afterCloseStatus.GetWorkers()[0].GetActiveSessions() != 0 || afterCloseStatus.GetWorkers()[0].GetTiers()[0].GetHandleCount() != 0 {
 			t.Fatalf("RouterStatus after CloseSession = %+v, want 0 active sessions and 0 device handles", afterCloseStatus.GetWorkers())
+		}
+		if len(afterCloseStatus.GetSessions()) != 0 {
+			t.Fatalf("RouterStatus.Sessions after CloseSession = %+v, want empty", afterCloseStatus.GetSessions())
 		}
 
 		if _, err := client.GetTensor(ctx, &pb.GetTensorRequest{SessionId: sid, Handle: addResp.GetResult().GetTensor().GetHandle()}); status.Code(err) != codes.NotFound {
@@ -2147,4 +2221,79 @@ assert reload_match, f"reloaded greedy tokens {rel_gen.tolist()} != local {ref['
 		t.Fatalf("remote TorchAO quantization script failed: %v\n%s", err, string(remOut))
 	}
 	t.Logf("%s", strings.TrimSpace(string(remOut)))
+}
+
+func TestTensorWorker_GetSessionStats_RoutingAndEviction(t *testing.T) {
+	ctx := t.Context()
+	worker := newFakeTensorWorker()
+	workerAddr := startFakeWorkerServer(t, worker)
+
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	routerSrv := NewServer(nil, "", "", "")
+	t.Cleanup(func() { _ = routerSrv.Close() })
+	routerSrv.workerSessionNow = func() time.Time { return now }
+
+	// Interactive session: touches lastUsed and evicts on backend NotFound.
+	worker.mu.Lock()
+	worker.statsResp["int-1"] = &pb.GetSessionStatsResponse{
+		SessionId:     "int-1",
+		Device:        "cuda:0",
+		LiveTensors:   4,
+		LiveFunctions: 1,
+		Functions:     []*pb.FunctionStatsInfo{{Handle: 1, Name: "rmsnorm", CallCount: 3, TotalMs: 1.5, MeanMs: 0.5, LastMs: 0.4}},
+	}
+	worker.mu.Unlock()
+	routerSrv.workerSessions.Put("int-1", &workerSession{endpoint: workerAddr, device: "cuda:0"})
+
+	now = now.Add(45 * time.Second)
+	resp, err := routerSrv.GetSessionStats(ctx, &pb.GetSessionStatsRequest{SessionId: "int-1"})
+	if err != nil || resp.GetLiveTensors() != 4 || len(resp.GetFunctions()) != 1 {
+		t.Fatalf("GetSessionStats(interactive) = (%+v, %v)", resp, err)
+	}
+	if tracked, ok := routerSrv.workerSessions.Get("int-1"); !ok || !tracked.lastUsed().Equal(now) {
+		t.Fatalf("expected interactive session lastUsed = %v, got ok=%v tracked=%+v", now, ok, tracked)
+	}
+	worker.setNextError("GetSessionStats", status.Error(codes.NotFound, "expired"))
+	if _, err := routerSrv.GetSessionStats(ctx, &pb.GetSessionStatsRequest{SessionId: "int-1"}); status.Code(err) != codes.NotFound {
+		t.Fatalf("expected NotFound from expired interactive session, got %v", err)
+	}
+	if _, ok := routerSrv.workerSessions.Get("int-1"); ok {
+		t.Errorf("expected backend NotFound to evict interactive session")
+	}
+
+	// Routed serving session ("modelKey:backendSessionID"): dispatches directly
+	// to serving executor, preserves routed SessionId, and clears lastSessionID on NotFound.
+	worker.mu.Lock()
+	worker.statsResp["eng-1"] = &pb.GetSessionStatsResponse{
+		SessionId:     "eng-1",
+		Device:        "cuda:0",
+		LiveTensors:   18,
+		LiveFunctions: 2,
+		Functions: []*pb.FunctionStatsInfo{
+			{Handle: 1, Name: "prefill", CallCount: 1, TotalMs: 14.0, MeanMs: 14.0, LastMs: 14.0},
+			{Handle: 2, Name: "decode", CallCount: 10, TotalMs: 42.0, MeanMs: 4.2, LastMs: 4.1},
+		},
+	}
+	worker.mu.Unlock()
+	routerSrv.mu.Lock()
+	routerSrv.modelEndpoint["model-key"] = workerAddr
+	routerSrv.models["model-key"] = modelState{standing: standingPassed}
+	routerSrv.mu.Unlock()
+	routerSrv.recordInstanceSession("model-key", "eng-1")
+
+	routedSID := "model-key:eng-1"
+	servingResp, err := routerSrv.GetSessionStats(ctx, &pb.GetSessionStatsRequest{SessionId: routedSID})
+	if err != nil || servingResp.GetSessionId() != routedSID || len(servingResp.GetFunctions()) != 2 {
+		t.Fatalf("GetSessionStats(serving) = (%+v, %v)", servingResp, err)
+	}
+
+	worker.mu.Lock()
+	delete(worker.statsResp, "eng-1")
+	worker.mu.Unlock()
+	if _, err := routerSrv.GetSessionStats(ctx, &pb.GetSessionStatsRequest{SessionId: routedSID}); status.Code(err) != codes.NotFound {
+		t.Fatalf("expected NotFound for closed serving session, got %v", err)
+	}
+	if got := routerSrv.instanceSessionIDs("model-key"); len(got) != 0 {
+		t.Errorf("expected evicted serving session to be removed, got %v", got)
+	}
 }

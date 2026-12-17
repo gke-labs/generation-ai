@@ -429,6 +429,40 @@
     </div>
   </section>
 
+  {{if .Status.Sessions}}
+  <section id="sessions">
+    <h2>Active Sessions</h2>
+    <div class="card">
+      <table>
+        <thead>
+          <tr>
+            <th>Session</th>
+            <th>Workload</th>
+            <th>Model / Endpoint</th>
+            <th>Device</th>
+            <th>Handle Occupancy</th>
+            <th>Functions</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{range .Status.Sessions}}
+          <tr>
+            <td class="mono" title="{{.SessionId}}">{{shortSessionID .SessionId}}</td>
+            <td><span class="badge {{if eq .Workload "serving"}}phase-passed{{else}}phase-active{{end}}">{{if .Workload}}{{.Workload}}{{else}}interactive{{end}}</span></td>
+            <td>{{if .Model}}<div><strong>{{.Model}}</strong></div>{{end}}{{if .Endpoint}}<div class="muted mono">{{.Endpoint}}</div>{{end}}</td>
+            <td class="mono">{{if .Device}}{{.Device}}{{else}}<span class="muted">&mdash;</span>{{end}}</td>
+            <td class="mono">
+              {{if .StatsUnavailable}}<span class="badge phase-refused">stats unavailable</span>{{else}}<div>{{.LiveTensors}} tensors &middot; {{.LiveFunctions}} functions</div>{{if sessionTiers .Tiers}}<div class="muted">{{sessionTiers .Tiers}}</div>{{end}}{{end}}
+            </td>
+            <td class="mono">{{if .StatsUnavailable}}<span class="muted">&mdash;</span>{{else if sessionFunctions .Functions}}{{sessionFunctions .Functions}}{{else}}<span class="muted">no functions called</span>{{end}}</td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+  </section>
+  {{end}}
+
   {{if .Benchmarks}}
   <section id="benchmarks">
     <h2>Measured Benchmarks</h2>

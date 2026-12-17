@@ -1447,6 +1447,28 @@ class TestWorkerServicerGRPC(unittest.TestCase):
         torch.testing.assert_close(self._get_tensor(sid, rpc_out.outputs[0].handle), torch.tensor([[10.0]]))
         torch.testing.assert_close(self._get_tensor(sid, h_kv), rebound_kv)
 
+        # Both in-process invoke_serving_step and gRPC CallFunction record into GetSessionStats.
+        # GetSessionStats must also stay read-only: it succeeds while engine_lock is
+        # held (for example during an active generation turn) and does not advance
+        # servicer.rpc_activity() or session.last_used.
+        activity_before = self.servicer.rpc_activity()
+        session_obj = self.servicer._sessions[sid]  # pyright: ignore[reportPrivateUsage]
+        last_used_before = session_obj.last_used
+        with engine_lock:
+            step_stats = self.stub.GetSessionStats(
+                worker_pb2.GetSessionStatsRequest(session_id=sid), timeout=2.0
+            )
+        self.assertEqual(self.servicer.rpc_activity(), activity_before)
+        self.assertEqual(session_obj.last_used, last_used_before)
+        fn_by_handle = {f.handle: f for f in step_stats.functions}
+        self.assertIn(h_step, fn_by_handle)
+        decode_stats = fn_by_handle[h_step]
+        self.assertEqual(decode_stats.name, "decode")
+        self.assertEqual(decode_stats.call_count, 2)
+        self.assertGreaterEqual(decode_stats.total_ms, 0.0)
+        self.assertAlmostEqual(decode_stats.mean_ms, decode_stats.total_ms / 2.0, places=6)
+        self.assertGreaterEqual(step_stats.live_tensors, 5)
+
         # Default rebind rejects read-only handles; external teardown and KV mutation fail.
         with self.assertRaises(ValueError):
             self.servicer.rebind_tensor(sid, h_weight, torch.ones((2, 4)))

@@ -704,7 +704,7 @@ Each management URL renders a single protobuf message. Requests receive self-con
 - **Instance execution plan (`GET /instances/{key}/plan`, `ModelTree`):** Clicking an instance's plan opens its `EXPLAIN` model tree rendered by the shared HTML tree renderer (`vxpu/pkg/kernelplan.RenderTreeHTML`), showing the same segment partitions, call sites, chosen bodies, and knobs as `vxpu plan tree`, with navigation links back to the home page, model detail page, and hardware estimates.
 - **Instance hardware estimates (`GET /instances/{key}/estimates`, `InstanceEstimates`):** Preserves direct per-instance catalog hardware comparisons across every GPU and pure-CPU machine in `vxpu/pkg/machines/catalog`, computed by `vxpu/pkg/planner.EstimateCatalog`, and links directly to the parent model detail page and plan page. The HTML view applies the same default infeasibility and intra-family dominance filtering with a collapsible hidden-instances section, while `estimates.json` retains the complete catalog list.
 
-Management handlers read model and executor fleet state strictly from in-memory router and reconciler snapshots without holding locks across network RPCs or Kubernetes API calls, and omit secrets, tokens, prompt text, and environment variables. To populate `RouterStatus.workers` on `GET /`, the router queries active `TensorWorker` endpoints concurrently via `GetWorkerStatus` with a bounded per-worker timeout (default 2s) and without holding `Server.mu`, recording per-worker failures in `WorkerPodInfo.last_error` so slow or unreachable pods degrade gracefully.
+Management handlers read model and executor fleet state strictly from in-memory router and reconciler snapshots without holding locks across network RPCs or Kubernetes API calls, and omit secrets, tokens, prompt text, and environment variables. To populate `RouterStatus.workers` and `RouterStatus.sessions` on `GET /` and static site exports, the router queries active `TensorWorker` endpoints concurrently via `GetWorkerStatus` and queries tracked serving and interactive sessions via `GetSessionStats` with bounded timeouts and without holding `Server.mu`. Model listing, model detail, and instance plan handlers read only in-memory `fleetStatus`, while per-hardware execution plan pages query only the matching serving instance's tracked sessions once to attach `ExplainTree.function_stats` alongside any `DecodeKernelProfile` actuals. Per-worker failures record `WorkerPodInfo.last_error`. Per-session probe failures set `SessionFunctionStats.stats_unavailable`, and `ExplainTree` omits unavailable stats so slow or unreachable backends degrade gracefully.
 
 The router also exports the management UI as a self-contained read-only static site (`index.html`, `models/{slug}/index.html`, `models/{slug}/model.json`, `models/{slug}/plans/{machine}/index.html`, `models/{slug}/plans/{machine}/plan.json`, and `instances/{dir}/...`) so operators can inspect models, active executors, per-hardware execution plans, `EXPLAIN` and `EXPLAIN ANALYZE` plans, hardware estimates, and measured-vs-predicted benchmark comparisons offline without running a live cluster. The static exporter reuses the live HTML templates and protobuf JSON payloads, marks live-only API controls as disabled behind a read-only snapshot banner, and resolves all links relatively so the site opens from disk or under any URL prefix. Benchmark runs in `vxpu-bench` keep the timed decode loop completely unprofiled, run a short post-warmup GPU kernel trace window on the exact same warm optimized engine, and capture this snapshot from the live router before teardown alongside the matched catalog machine and measured modes while omitting prompt text, generated text, and token IDs. `MergeStaticSiteDirs` (exposed via `vxpu-bench merge-site`) reads multiple captured snapshots and re-renders them into one combined static site with per-model detail pages and per-machine execution plans (preferring observed or measured plans and plans carrying live `EXPLAIN ANALYZE` actuals over modeled plans when merging snapshots of the same model across hardware).
 
@@ -1028,15 +1028,19 @@ handles in mutated positions. If a package lacks mutation metadata,
 call can overwrite read-only weights.
 
 `TensorWorker` records per-function call counts and execution latencies inside
-each session and exposes them alongside live tensor handle and per-tier memory
-occupancy through `GetSessionStats`. On CUDA sessions, `CallFunction` brackets
-execution with stream-scoped `torch.cuda.Event` timestamps and drains completed
-events without blocking on the hot path. `GetSessionStats` synchronizes and
-drains any remaining pending events before reporting totals and averages. On
-CPU and XLA sessions, `CallFunction` records host wall latency directly. Closing
-a session frees its recorded stats, and freeing a function preserves completed
-call counts and timings while marking the handle freed. `TensorWorker` serves
-`GetSessionStats` directly, and `vxpu-router` does not forward it yet.
+each session (for op-graph functions, compiled `.pt2` packages, and serving step
+functions) and exposes them alongside live tensor handle and per-tier memory
+occupancy through `GetSessionStats`. On CUDA sessions, function execution
+brackets work with stream-scoped `torch.cuda.Event` timestamps and drains
+completed events without blocking on the hot path. `GetSessionStats`
+synchronizes and drains any remaining pending events before reporting totals and
+averages. On CPU and XLA sessions, execution records host wall latency directly.
+Closing a session frees its recorded stats, and freeing a function preserves
+completed call counts and timings while marking the handle freed. `vxpu-router`
+forwards `GetSessionStats` for interactive `TensorWorker` sessions and for
+routed serving sessions (`modelKey:backendSessionID`), and surfaces the unified
+per-function stats on `RouterStatus` and `ExplainTree` so operators inspect
+serving and interactive workloads through the same representation.
 
 Clients load model weights through `LoadModelWeights` by naming a `modelstore`
 artifact instead of streaming weight bytes through `vxpu-router`. `vxpu-router`
@@ -1197,8 +1201,11 @@ loop periodically flushes activity timestamps and prunes closed, expired, or
 dead-pod sessions. Local `--agent` development mode keeps sessions in memory
 without requiring a Kubernetes API server. The router forwards `PutTensor`,
 `GetTensor`, `RunOp`, `FreeTensors`, `Sync`, `DefineFunction`, `CallFunction`,
-`FreeFunctions`, and `CloseSession` directly over a pooled gRPC connection,
-using mTLS when configured. For `LoadModelWeights`, the router resolves the
+`FreeFunctions`, `GetSessionStats`, and `CloseSession` directly over a pooled
+gRPC connection, using mTLS when configured. For routed serving session IDs
+(`modelKey:backendSessionID`), `GetSessionStats` dispatches directly to the
+serving executor's `TensorWorker` endpoint without querying Kubernetes
+`WorkerSession` objects. For `LoadModelWeights`, the router resolves the
 artifact in `modelstore`, stages its blobs through `vxpu-agent` `StageBlobs`,
 and forwards the staged blob descriptors to the session's worker. For
 `LoadCompiledFunction`, the router stages `<package_key>.pt2` through
@@ -1206,8 +1213,9 @@ and forwards the staged blob descriptors to the session's worker. For
 worker. Each forwarded RPC makes one attempt and returns
 worker errors without request-level retries. When `CloseSession` completes,
 when a worker restarts on a new endpoint, or when `PutTensor`, `FreeTensors`,
-`Sync`, `DefineFunction`, or `FreeFunctions` reports `NotFound`, the router
-drops the stale session mapping and deletes its `WorkerSession` object.
+`Sync`, `DefineFunction`, `FreeFunctions`, or `GetSessionStats` reports
+`NotFound`, the router drops the stale session mapping and deletes its
+`WorkerSession` object.
 
 **Multi-session GPU multiplexing and overcommit (#1213).** Operators enable
 `TensorWorker` pod packing and scale-out with `--worker-max-sessions-per-pod`,

@@ -16,6 +16,7 @@ package router
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	_ "embed"
 	stderrors "errors"
@@ -24,10 +25,15 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"k8s.io/klog/v2"
@@ -133,6 +139,7 @@ var mgmtIndexTemplate = template.Must(template.New("mgmt-index").Funcs(template.
 	"formatPhase":          phaseLabel,
 	"phaseClass":           phaseClass,
 	"shortHash":            shortHash,
+	"shortSessionID":       shortSessionID,
 	"pathEscape":           url.PathEscape,
 	"formatBytesGB":        formatBytesGB,
 	"formatBytesHuman":     formatBytesHuman,
@@ -144,6 +151,8 @@ var mgmtIndexTemplate = template.Must(template.New("mgmt-index").Funcs(template.
 	"instanceDevice":       instanceDevice,
 	"memoryTierLabel":      memoryTierLabel,
 	"workerDeviceCategory": workerDeviceCategory,
+	"sessionTiers":         formatSessionTiersSummary,
+	"sessionFunctions":     formatSessionFunctionsSummary,
 	"formatFloat": func(v float64, decimals int) string {
 		return fmt.Sprintf(fmt.Sprintf("%%.%df", decimals), v)
 	},
@@ -492,11 +501,19 @@ func probeDevice(p *pb.Probe) string {
 }
 
 // RouterStatus returns a point-in-time read-only snapshot of registered and active
-// models, physical executor instances, and active TensorWorker pods. It never
-// holds Server.mu across network or Kubernetes API calls and queries active
-// workers concurrently with a bounded per-worker timeout.
+// models, physical executor instances, active TensorWorker pods, and active
+// serving and interactive sessions. It never holds Server.mu across network or
+// Kubernetes API calls and queries active workers and sessions concurrently
+// with bounded timeouts.
 func (s *Server) RouterStatus() *pb.RouterStatus {
 	return s.routerStatus(context.Background())
+}
+
+func shortSessionID(id string) string {
+	if prefix, suffix, ok := strings.Cut(id, ":"); ok {
+		return shortHash(prefix) + ":" + shortHash(suffix)
+	}
+	return shortHash(id)
 }
 
 func (s *Server) fleetStatus(ctx context.Context) *pb.RouterStatus {
@@ -517,7 +534,261 @@ func (s *Server) fleetStatus(ctx context.Context) *pb.RouterStatus {
 func (s *Server) routerStatus(ctx context.Context) *pb.RouterStatus {
 	st := s.fleetStatus(ctx)
 	st.Workers = s.queryWorkerStatuses(ctx)
+	st.Sessions = s.collectSessionStats(ctx, st.GetInstances())
 	return st
+}
+
+const (
+	// defaultSessionStatsTimeout bounds best-effort GetSessionStats probes for
+	// management status and EXPLAIN ANALYZE views.
+	defaultSessionStatsTimeout = 500 * time.Millisecond
+	// maxConcurrentSessionStatsProbes caps concurrent GetSessionStats fan-out.
+	maxConcurrentSessionStatsProbes = 8
+)
+
+type sessionStatsTarget struct {
+	// sessionID is the display session identifier (routed "key:sid" for serving, or worker sid).
+	sessionID string
+	// backendSessionID is the raw session identifier sent to TensorWorker.GetSessionStats.
+	backendSessionID string
+	// workload identifies whether the session is "serving" or "interactive".
+	workload string
+	// model names the served model for serving sessions, or is empty for interactive sessions.
+	model string
+	// instanceKey identifies the backing physical instance for serving sessions.
+	instanceKey string
+	// endpoint is the backend executor or worker gRPC address (host:port).
+	endpoint string
+	// device is the fallback device label when GetSessionStats fails or omits it.
+	device string
+	// useWorkerConn dials through workerConn instead of executorConn for interactive workers.
+	useWorkerConn bool
+}
+
+func (s *Server) collectSessionStats(ctx context.Context, instances []*pb.FleetInstance) []*pb.SessionFunctionStats {
+	var targets []sessionStatsTarget
+	for _, inst := range instances {
+		if inst.GetPhase() != pb.InstancePhase_INSTANCE_PHASE_PASSED || inst.GetExecutor() == "" {
+			continue
+		}
+		for _, sid := range s.instanceSessionIDs(inst.GetKey()) {
+			targets = append(targets, sessionStatsTarget{
+				sessionID:        fmt.Sprintf("%s:%s", inst.GetKey(), sid),
+				backendSessionID: sid,
+				workload:         "serving",
+				model:            inst.GetModel(),
+				instanceKey:      inst.GetKey(),
+				endpoint:         inst.GetExecutor(),
+				device:           inst.GetDevice(),
+			})
+		}
+	}
+	for sid, sess := range s.workerSessions.Snapshot() {
+		if sess == nil || sess.endpoint == "" {
+			continue
+		}
+		targets = append(targets, sessionStatsTarget{
+			sessionID:        sid,
+			backendSessionID: sid,
+			workload:         "interactive",
+			endpoint:         sess.endpoint,
+			device:           sess.device,
+			useWorkerConn:    true,
+		})
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+	slices.SortFunc(targets, func(a, b sessionStatsTarget) int {
+		return cmp.Or(
+			cmp.Compare(workloadSortOrder(a.workload), workloadSortOrder(b.workload)),
+			cmp.Compare(a.model, b.model),
+			cmp.Compare(a.sessionID, b.sessionID),
+		)
+	})
+
+	results := s.probeSessionTargets(ctx, targets)
+	out := make([]*pb.SessionFunctionStats, 0, len(results))
+	for _, item := range results {
+		if item != nil {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+func (s *Server) probeSessionTargets(ctx context.Context, targets []sessionStatsTarget) []*pb.SessionFunctionStats {
+	results := make([]*pb.SessionFunctionStats, len(targets))
+	sem := make(chan struct{}, maxConcurrentSessionStatsProbes)
+	var wg sync.WaitGroup
+	for i, target := range targets {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(idx int, tgt sessionStatsTarget) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			results[idx] = s.fetchSessionFunctionStats(ctx, tgt)
+		}(i, target)
+	}
+	wg.Wait()
+	return results
+}
+
+func workloadSortOrder(workload string) int {
+	if workload == "serving" {
+		return 0
+	}
+	return 1
+}
+
+func sessionHasCalledFunctions(sess *pb.SessionFunctionStats) bool {
+	if sess == nil || sess.GetStatsUnavailable() {
+		return false
+	}
+	for _, fn := range sess.GetFunctions() {
+		if fn.GetCallCount() > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// pickBestSessionStats selects the most recent available session (earliest in
+// MRU-ordered candidates) that has recorded function calls, falling back to the
+// most recent available live session when none have calls yet.
+func pickBestSessionStats(candidates []*pb.SessionFunctionStats) *pb.SessionFunctionStats {
+	var fallback *pb.SessionFunctionStats
+	for _, sess := range candidates {
+		if sess == nil || sess.GetStatsUnavailable() {
+			continue
+		}
+		if sessionHasCalledFunctions(sess) {
+			return sess
+		}
+		if fallback == nil {
+			fallback = sess
+		}
+	}
+	return fallback
+}
+
+func (s *Server) fetchInstanceSessionStats(ctx context.Context, inst *pb.FleetInstance) *pb.SessionFunctionStats {
+	if inst == nil || inst.GetExecutor() == "" || inst.GetPhase() != pb.InstancePhase_INSTANCE_PHASE_PASSED {
+		return nil
+	}
+	sids := s.instanceSessionIDs(inst.GetKey())
+	if len(sids) == 0 {
+		return nil
+	}
+	targets := make([]sessionStatsTarget, 0, len(sids))
+	for _, sid := range sids {
+		targets = append(targets, sessionStatsTarget{
+			sessionID:        fmt.Sprintf("%s:%s", inst.GetKey(), sid),
+			backendSessionID: sid,
+			workload:         "serving",
+			model:            inst.GetModel(),
+			instanceKey:      inst.GetKey(),
+			endpoint:         inst.GetExecutor(),
+			device:           inst.GetDevice(),
+		})
+	}
+	return pickBestSessionStats(s.probeSessionTargets(ctx, targets))
+}
+
+func findSessionStatsForInstance(st *pb.RouterStatus, instanceKey string, mruSIDs []string) *pb.SessionFunctionStats {
+	if st == nil || instanceKey == "" {
+		return nil
+	}
+	byID := make(map[string]*pb.SessionFunctionStats)
+	var unmatched []*pb.SessionFunctionStats
+	var firstUnavailable *pb.SessionFunctionStats
+	for _, sess := range st.GetSessions() {
+		if sess.GetInstanceKey() != instanceKey {
+			continue
+		}
+		if sess.GetStatsUnavailable() {
+			if firstUnavailable == nil {
+				firstUnavailable = sess
+			}
+			continue
+		}
+		byID[sess.GetSessionId()] = sess
+		unmatched = append(unmatched, sess)
+	}
+	if len(unmatched) == 0 {
+		return firstUnavailable
+	}
+	ordered := make([]*pb.SessionFunctionStats, 0, len(unmatched))
+	seen := make(map[string]bool, len(mruSIDs))
+	for _, sid := range mruSIDs {
+		routed := fmt.Sprintf("%s:%s", instanceKey, sid)
+		if sess, ok := byID[routed]; ok {
+			ordered = append(ordered, sess)
+			seen[routed] = true
+		}
+	}
+	for _, sess := range unmatched {
+		if !seen[sess.GetSessionId()] {
+			ordered = append(ordered, sess)
+		}
+	}
+	return pickBestSessionStats(ordered)
+}
+
+func (s *Server) fetchSessionFunctionStats(ctx context.Context, target sessionStatsTarget) *pb.SessionFunctionStats {
+	out := &pb.SessionFunctionStats{
+		SessionId:   target.sessionID,
+		Workload:    target.workload,
+		Model:       target.model,
+		InstanceKey: target.instanceKey,
+		Endpoint:    target.endpoint,
+		Device:      target.device,
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, defaultSessionStatsTimeout)
+	defer cancel()
+
+	var (
+		conn *grpc.ClientConn
+		err  error
+	)
+	if target.useWorkerConn {
+		conn, err = s.workerConn(target.endpoint)
+	} else {
+		conn, err = s.executorConn(target.endpoint)
+	}
+	if err != nil {
+		klog.FromContext(ctx).V(2).Info("Session stats probe could not connect", "session_id", target.sessionID, "endpoint", target.endpoint, "error", err)
+		out.StatsUnavailable = true
+		return out
+	}
+
+	resp, err := pb.NewTensorWorkerClient(conn).GetSessionStats(probeCtx, &pb.GetSessionStatsRequest{
+		SessionId: target.backendSessionID,
+	})
+	if err != nil {
+		code := status.Code(err)
+		if code == codes.NotFound {
+			if target.workload == "serving" {
+				s.removeInstanceSession(target.instanceKey, target.backendSessionID)
+			}
+			return nil
+		}
+		if code == codes.Unimplemented && target.workload == "serving" {
+			return nil
+		}
+		klog.FromContext(ctx).V(2).Info("Session stats probe failed", "session_id", target.sessionID, "endpoint", target.endpoint, "code", code, "error", err)
+		out.StatsUnavailable = true
+		return out
+	}
+	if resp.GetDevice() != "" {
+		out.Device = resp.GetDevice()
+	}
+	out.LiveTensors = resp.GetLiveTensors()
+	out.LiveFunctions = resp.GetLiveFunctions()
+	out.Tiers = resp.GetTiers()
+	out.Functions = resp.GetFunctions()
+	sanitizeSessionFunctionStatsInPlace(out)
+	return out
 }
 
 func (s *Server) populateFleetModelSummaries(ctx context.Context, models []*pb.FleetModel, instances []*pb.FleetInstance) {

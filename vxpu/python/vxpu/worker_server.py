@@ -2365,6 +2365,8 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
     def _run_serving_step_rpc(
         self,
         session: _Session,
+        handle: int,
+        fn_name: str,
         label: str,
         step_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
         in0: torch.Tensor,
@@ -2377,9 +2379,11 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         # session.lock while preventing concurrent close or KV mutation races.
         err: tuple[grpc.StatusCode, str] | None = None
         logits: torch.Tensor | None = None
+        timer = worker_stats.OpTimer(session.device)
         try:
             with torch.no_grad():
                 logits = step_fn(in0, in1)
+            timer.stop()
         except KeyError as e:
             err = (grpc.StatusCode.NOT_FOUND, str(e))
         except (TypeError, ValueError, IndexError) as e:
@@ -2408,6 +2412,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                     created.append(int(meta.handle))
                     del logits
                     session.enforce_budgets()
+                    session.stats.commit_call(handle, fn_name, timer)
             except (OSError, RuntimeError) as e:
                 context.abort(grpc.StatusCode.INTERNAL, f"function {label}: {e}")
         return worker_pb2.CallFunctionResponse(outputs=[meta])
@@ -2489,7 +2494,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                         context.abort(grpc.StatusCode.INTERNAL, f"function {label}: {e}")
                     return worker_pb2.CallFunctionResponse(outputs=outputs)
             return self._run_serving_step_rpc(
-                session, label, step_fn, in0, in1, request.free_handles, context
+                session, int(request.handle), fn.name, label, step_fn, in0, in1, request.free_handles, context
             )
 
     def FreeFunctions(
@@ -2561,20 +2566,29 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         context: grpc.ServicerContext,
     ) -> worker_pb2.GetSessionStatsResponse:
         """Drains pending execution timings and returns per-function stats and handle occupancy."""
-        with self._use_session(request.session_id, context) as session:
-            with session.lock:
-                if session.closed:
-                    context.abort(
-                        grpc.StatusCode.NOT_FOUND,
-                        f"session {session.session_id!r} not found",
-                    )
-                try:
-                    fn_stats = session.stats.snapshot()
-                except RuntimeError as e:
-                    context.abort(grpc.StatusCode.INTERNAL, str(e))
-                tiers = session.memory.session_occupancy(session.session_id)
-                live_functions = len(session.functions)
-                device_str = str(session.device)
+        if not request.session_id:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "session_id is required")
+        with self._lock:
+            session = self._sessions.get(request.session_id)
+        if session is None:
+            context.abort(
+                grpc.StatusCode.NOT_FOUND,
+                f"session {request.session_id!r} not found",
+            )
+        assert session is not None
+        with session.lock:
+            if session.closed:
+                context.abort(
+                    grpc.StatusCode.NOT_FOUND,
+                    f"session {session.session_id!r} not found",
+                )
+            try:
+                fn_stats = session.stats.snapshot()
+            except RuntimeError as e:
+                context.abort(grpc.StatusCode.INTERNAL, str(e))
+            tiers = session.memory.session_occupancy(session.session_id)
+            live_functions = len(session.functions)
+            device_str = str(session.device)
         return worker_pb2.GetSessionStatsResponse(
             session_id=request.session_id,
             device=device_str,
@@ -2633,6 +2647,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
             session.protected_functions.clear()
             freed_tensors = session.clear_tensors()
             freed_functions = session.clear_functions()
+            session.stats.clear()
         return freed_tensors, freed_functions
 
     def register_tensor(
@@ -2777,8 +2792,16 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                         f"serving step function handle {handle} not found in session {session_id!r}"
                     )
                 step_fn = fn.step_fn
+                fn_name = fn.name
+                device = session.device
+            timer = worker_stats.OpTimer(device)
             with torch.no_grad():
-                return step_fn(input_ids, cache_position)
+                out = step_fn(input_ids, cache_position)
+            timer.stop()
+            with session.lock:
+                if not session.closed:
+                    session.stats.commit_call(int(handle), fn_name, timer)
+            return out
 
     def GetWorkerStatus(
         self,

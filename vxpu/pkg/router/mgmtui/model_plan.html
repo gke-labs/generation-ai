@@ -810,6 +810,9 @@
         <span class="badge badge-blue">EXPLAIN</span>
       {{end}}
       <span class="badge badge-blue">{{derivationLabel .ExplainTree.Derivation}}</span>
+      {{if hasFunctionStats .ExplainTree}}
+        <span class="badge badge-purple">TensorWorker stats</span>
+      {{end}}
       {{if gt .ExplainTree.LayerCount 0}}
         <span><strong>{{.ExplainTree.LayerCount}}</strong> layers &rarr; <strong>{{.ExplainTree.CollapsedGroupCount}}</strong> {{if eq .ExplainTree.CollapsedGroupCount 1}}group{{else}}groups{{end}}</span>
       {{end}}
@@ -844,6 +847,53 @@
         {{end}}
       </span>
     </div>
+
+    {{if hasFunctionStats .ExplainTree}}
+    {{$fs := .ExplainTree.FunctionStats}}
+    <div class="card" style="margin-bottom: 16px;">
+      <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; padding:12px 16px; border-bottom:1px solid var(--border);">
+        <div style="display:flex; flex-wrap:wrap; align-items:center; gap:8px;">
+          <strong>Session Function Stats</strong>
+          {{if $fs.Workload}}<span class="badge badge-blue">{{$fs.Workload}}</span>{{end}}
+          {{if $fs.Device}}<span class="badge badge-green mono">{{$fs.Device}}</span>{{end}}
+          <span class="muted mono" title="{{$fs.SessionId}}">session={{shortSessionID $fs.SessionId}}</span>
+        </div>
+        <div class="muted mono" style="font-size:12px;">
+          {{$fs.LiveTensors}} live tensors &middot; {{$fs.LiveFunctions}} live functions{{if sessionTiers $fs.Tiers}} &middot; {{sessionTiers $fs.Tiers}}{{end}}
+        </div>
+      </div>
+      {{if $fs.Functions}}
+      <table>
+        <thead>
+          <tr>
+            <th class="num">Handle</th>
+            <th>Function</th>
+            <th>Status</th>
+            <th class="num">Calls</th>
+            <th class="num">Mean</th>
+            <th class="num">Last</th>
+            <th class="num">Total</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{range $fs.Functions}}
+          <tr>
+            <td class="num mono">#{{.Handle}}</td>
+            <td class="mono">{{if .Name}}{{.Name}}{{else}}#{{.Handle}}{{end}}</td>
+            <td>{{if .Freed}}<span class="badge badge-muted">freed</span>{{else}}<span class="badge badge-green">live</span>{{end}}</td>
+            <td class="num mono">{{.CallCount}}</td>
+            <td class="num mono">{{if gt .CallCount 0}}{{formatLatency .MeanMs}}{{else}}<span class="muted">&mdash;</span>{{end}}</td>
+            <td class="num mono">{{if gt .CallCount 0}}{{formatLatency .LastMs}}{{else}}<span class="muted">&mdash;</span>{{end}}</td>
+            <td class="num mono">{{if gt .CallCount 0}}{{formatLatency .TotalMs}}{{else}}<span class="muted">&mdash;</span>{{end}}</td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+      {{else}}
+      <div class="empty">No functions invoked in this session yet.</div>
+      {{end}}
+    </div>
+    {{end}}
 
     <div class="explain-tree">
       {{template "explain-node" (explainCtx .ExplainTree.Root .ExplainTree.HasActuals)}}

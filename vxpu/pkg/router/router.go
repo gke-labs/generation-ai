@@ -1327,6 +1327,7 @@ func (s *Server) NewSession(ctx context.Context, req *pb.NewSessionRequest) (*pb
 		}
 	}
 
+	s.recordInstanceSession(modelKey, sessResp.SessionId)
 	wrappedSessionID := fmt.Sprintf("%s:%s", modelKey, sessResp.SessionId)
 	log.Info("Successfully created routed session", "wrapped_session_id", wrappedSessionID, "serving_fallback", servingFallback)
 	resp := proto.CloneOf(sessResp)
@@ -1372,6 +1373,7 @@ func (s *Server) proxyChat(ctx context.Context, modelKey, backendSessionID strin
 	if s.reconciler != nil {
 		s.reconciler.Touch(modelKey)
 	}
+	s.recordInstanceSession(modelKey, backendSessionID)
 	innerResp := resp.GetResponse()
 	if innerResp != nil {
 		s.recordInstanceMetrics(modelKey, innerResp.Generated, float64(innerResp.MsPerToken))
@@ -1482,6 +1484,7 @@ func (s *Server) proxyGenerate(ctx context.Context, modelKey, backendSessionID s
 		}
 		innerResp := resp.GetResponse()
 		if innerResp != nil && innerResp.Done {
+			s.recordInstanceSession(modelKey, backendSessionID)
 			if profileDecodeSteps > 0 {
 				if resp.GetDecodeProfile() != nil {
 					s.recordInstanceProfile(modelKey, resp.GetDecodeProfile())
@@ -1564,7 +1567,13 @@ type instanceLiveMetrics struct {
 	profileMeasuredStepMs float64
 	// profileTree snapshots the ModelTree of the profiled decode plan so later plan switches preserve single-token attribution.
 	profileTree *planpb.ModelTree
+	// recentSessionIDs tracks active backend serving session IDs on this instance
+	// in most-recently-used order (index 0 is most recent), bounded by
+	// maxTrackedServingSessions.
+	recentSessionIDs []string
 }
+
+const maxTrackedServingSessions = 16
 
 func (m instanceLiveMetrics) averageLatency() (float64, float64) {
 	if m.weightedTokens <= 0 || m.weightedDecodeMs <= 0 {
@@ -1575,6 +1584,96 @@ func (m instanceLiveMetrics) averageLatency() (float64, float64) {
 		return 0, 0
 	}
 	return msPerTok, 1000.0 / msPerTok
+}
+
+func (s *Server) recordInstanceSession(key, backendSessionID string) {
+	if key == "" || backendSessionID == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.instanceMetrics == nil {
+		s.instanceMetrics = make(map[string]instanceLiveMetrics)
+	}
+	m := s.instanceMetrics[key]
+	next := make([]string, 0, min(len(m.recentSessionIDs)+1, maxTrackedServingSessions))
+	next = append(next, backendSessionID)
+	for _, existing := range m.recentSessionIDs {
+		if existing == backendSessionID {
+			continue
+		}
+		if len(next) >= maxTrackedServingSessions {
+			break
+		}
+		next = append(next, existing)
+	}
+	m.recentSessionIDs = next
+	s.instanceMetrics[key] = m
+}
+
+func (s *Server) removeInstanceSession(key, backendSessionID string) {
+	if key == "" || backendSessionID == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, ok := s.instanceMetrics[key]
+	if !ok || len(m.recentSessionIDs) == 0 {
+		return
+	}
+	next := make([]string, 0, len(m.recentSessionIDs))
+	removed := false
+	for _, existing := range m.recentSessionIDs {
+		if existing == backendSessionID {
+			removed = true
+			continue
+		}
+		next = append(next, existing)
+	}
+	if !removed {
+		return
+	}
+	if len(next) == 0 {
+		next = nil
+	}
+	m.recentSessionIDs = next
+	s.instanceMetrics[key] = m
+}
+
+func (s *Server) instanceSessionIDs(key string) []string {
+	if key == "" {
+		return nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	ids := s.instanceMetrics[key].recentSessionIDs
+	if len(ids) == 0 {
+		return nil
+	}
+	out := make([]string, len(ids))
+	copy(out, ids)
+	return out
+}
+
+// servingEndpointForKey returns the current executor endpoint serving modelKey
+// without blocking on reconciler upgrades, or "" when modelKey is not serving.
+func (s *Server) servingEndpointForKey(modelKey string) string {
+	if modelKey == "" {
+		return ""
+	}
+	s.mu.RLock()
+	addr, isExt := s.modelEndpoint[modelKey]
+	s.mu.RUnlock()
+	if isExt {
+		if s.modelStanding(modelKey).standing != standingPassed {
+			return ""
+		}
+		return addr
+	}
+	if s.reconciler == nil || s.reconciler.Status(modelKey).Phase != InstancePhasePassed {
+		return ""
+	}
+	return s.reconciler.Endpoint(modelKey)
 }
 
 func (s *Server) recordInstanceMetrics(key string, generated int32, msPerToken float64) {
@@ -1667,6 +1766,7 @@ func (s *Server) resetInstanceLatencyMetrics(key string) {
 	m.weightedDecodeMs = 0
 	m.weightedTokens = 0
 	m.lastMsPerToken = 0
+	m.recentSessionIDs = nil
 	s.instanceMetrics[key] = m
 }
 
