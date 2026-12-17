@@ -28,11 +28,15 @@ import math
 import threading
 import types
 from typing import Any, TypeGuard, cast, overload
+import weakref
 
 import grpc
 import torch
+from torch._guards import detect_fake_mode
+from torch._subclasses.fake_tensor import is_fake_tensor, maybe_get_fake_mode
 from torch.overrides import TorchFunctionMode
 from torch.utils import _pytree as pytree
+from torch.utils._mode_utils import no_dispatch
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from . import client, plan, server_target, worker_pb2, worker_pb2_grpc, worker_server, xla_runtime
@@ -73,6 +77,7 @@ _AUTOCAST_FP32: frozenset[object] = frozenset({
 })
 _active_lock = threading.Lock()
 _active_session: RemoteSession | None = None
+_sessions_by_id: weakref.WeakValueDictionary[str, RemoteSession] = weakref.WeakValueDictionary()
 
 
 def _to_device(value: object) -> torch.device | None:
@@ -102,14 +107,51 @@ def _is_seq(value: object) -> TypeGuard[tuple[object, ...] | list[object]]:
     return isinstance(value, (tuple, list))
 
 
-def _find_session(value: object) -> RemoteSession | None:
+def iter_remote_tensors(value: object) -> Generator[RemoteTensor, None, None]:
+    """Yields every RemoteTensor nested inside tuples, lists, or mappings."""
     if isinstance(value, RemoteTensor):
-        return value.session
-    if _is_seq(value):
+        yield value
+    elif _is_seq(value):
         for item in value:
-            if (found := _find_session(item)) is not None:
-                return found
+            yield from iter_remote_tensors(item)
+    elif isinstance(value, Mapping):
+        for item in cast(Mapping[object, object], value).values():
+            yield from iter_remote_tensors(item)
+
+
+def _find_session(value: object) -> RemoteSession | None:
+    return next((t.session for t in iter_remote_tensors(value)), None)
+
+
+def _first_fake_remote(value: object) -> RemoteTensor | None:
+    return next((t for t in iter_remote_tensors(value) if t.is_fake), None)
+
+
+def target_device(func: Any, args: tuple[object, ...], kwargs: Mapping[str, object]) -> torch.device | None:
+    """Returns the explicit target device of an ATen op call, or None."""
+    if isinstance(dev := kwargs.get("device"), torch.device):
+        return dev
+    if func == torch.ops.aten.to.device and len(args) >= 2 and isinstance(args[1], torch.device):
+        return args[1]
+    if func == torch.ops.aten.to.other and len(args) >= 2 and isinstance(args[1], torch.Tensor):
+        return args[1].device
     return None
+
+
+def rewrite_device_arg(
+    func: Any,
+    args: tuple[object, ...],
+    kwargs: Mapping[str, object],
+    new_device: torch.device,
+) -> tuple[tuple[object, ...], dict[str, object]]:
+    """Replaces an op's explicit device argument (kwarg or aten.to.device arg) with new_device."""
+    new_kw = dict(kwargs)
+    new_args = args
+    if isinstance(new_kw.get("device"), torch.device):
+        new_kw["device"] = new_device
+    elif func == torch.ops.aten.to.device and len(new_args) >= 2 and isinstance(new_args[1], torch.device):
+        new_args = (new_args[0], new_device, *new_args[2:])
+    return new_args, new_kw
 
 
 def _any_requires_grad(value: object) -> bool:
@@ -258,16 +300,14 @@ def _dispatch_sdpa(session: RemoteSession, func: Any, args: tuple[object, ...], 
     return func(query, key, value, attn_mask=attn_mask, dropout_p=dropout_p, is_causal=is_causal, scale=scale, enable_gqa=enable_gqa)
 
 
-def _encode_arg(value: object, session: RemoteSession, temp_tensors: list[RemoteTensor]) -> worker_pb2.OpArg:
-    if isinstance(value, RemoteTensor):
-        if value.session is not session:
-            raise RuntimeError("cannot mix RemoteTensors from different sessions")
-        return worker_pb2.OpArg(tensor_handle=value.handle)
-    if isinstance(value, torch.Tensor):
-        if value.ndim != 0:
-            raise RuntimeError(f"Expected all tensors on the same device, got {value.device} and {session.device}")
-        temp_tensors.append(session.put_tensor(value))
-        return worker_pb2.OpArg(tensor_handle=temp_tensors[-1].handle)
+def encode_op_arg(
+    value: object,
+    session: RemoteSession,
+    encode_custom: Callable[[object], worker_pb2.OpArg | None],
+) -> worker_pb2.OpArg:
+    """Encodes an op argument into worker_pb2.OpArg, delegating custom leaves to encode_custom."""
+    if (custom := encode_custom(value)) is not None:
+        return custom
     if value is None:
         return worker_pb2.OpArg(none_val=True)
     if isinstance(value, bool):
@@ -286,9 +326,25 @@ def _encode_arg(value: object, session: RemoteSession, temp_tensors: list[Remote
         key = "memory_format_val" if isinstance(value, torch.memory_format) else "layout_val"
         return worker_pb2.OpArg(**{key: str(value).removeprefix("torch.")})  # pyright: ignore[reportArgumentType]
     if _is_seq(value):
-        items = [_encode_arg(item, session, temp_tensors) for item in value]
+        items = [encode_op_arg(item, session, encode_custom) for item in value]
         return worker_pb2.OpArg(sequence_val=worker_pb2.OpArgList(items=items, is_tuple=isinstance(value, tuple)))
     raise TypeError(f"unsupported remote ATen argument type {type(value).__name__}")
+
+
+def _encode_arg(value: object, session: RemoteSession, temp_tensors: list[RemoteTensor]) -> worker_pb2.OpArg:
+    def _encode_tensor(item: object) -> worker_pb2.OpArg | None:
+        if isinstance(item, RemoteTensor):
+            if item.session is not session:
+                raise RuntimeError("cannot mix RemoteTensors from different sessions")
+            return worker_pb2.OpArg(tensor_handle=item.handle)
+        if isinstance(item, torch.Tensor):
+            if item.ndim != 0:
+                raise RuntimeError(f"Expected all tensors on the same device, got {item.device} and {session.device}")
+            temp_tensors.append(session.put_tensor(item))
+            return worker_pb2.OpArg(tensor_handle=temp_tensors[-1].handle)
+        return None
+
+    return encode_op_arg(value, session, _encode_tensor)
 
 
 def _decode_result(result: worker_pb2.OpResult, session: RemoteSession) -> object:
@@ -411,7 +467,59 @@ class _Handle:
         self.session, self.handle = session, handle
 
     def __del__(self) -> None:
-        self.session.enqueue_free(self.handle)
+        if self.handle:
+            self.session.enqueue_free(self.handle)
+
+
+def _dispatch_fake(
+    func: Any,
+    args: tuple[object, ...],
+    kwargs: Mapping[str, object],
+    first: RemoteTensor,
+) -> object:
+    session = first.session
+    fake_mode = maybe_get_fake_mode(first._elem) or detect_fake_mode()  # pyright: ignore[reportPrivateUsage]
+
+    def _unwrap(value: object) -> object:
+        if isinstance(value, RemoteTensor):
+            elem = value._elem  # pyright: ignore[reportPrivateUsage]
+            return fake_mode.from_tensor(elem) if not is_fake_tensor(elem) and fake_mode is not None else elem
+        if isinstance(value, torch.Tensor) and is_fake_tensor(value) and value.device.type == session.device.type:
+            return value.to("meta")
+        return value
+
+    u_args = cast(tuple[object, ...], pytree.tree_map(_unwrap, args))
+    u_kw = cast(dict[str, object], pytree.tree_map(_unwrap, dict(kwargs)))
+    if (dev := target_device(func, u_args, u_kw)) is not None and dev.type == session.device.type:
+        u_args, u_kw = rewrite_device_arg(func, u_args, u_kw, torch.device("meta"))
+    out = func(*u_args, **u_kw)
+    mutated = _mutated_target(func, args, kwargs)
+    if (
+        mutated is not None
+        and isinstance(out, torch.Tensor)
+        and out is mutated._elem  # pyright: ignore[reportPrivateUsage]
+        and tuple(out.shape) == tuple(mutated.shape)
+        and tuple(out.stride()) == tuple(mutated.stride())
+        and out.dtype == mutated.dtype
+    ):
+        return mutated
+    return pytree.tree_map(
+        _wrap_fake_meta_fn(session),
+        out,
+    )
+
+
+def _wrap_fake_meta_fn(session: RemoteSession) -> Callable[[object], object]:
+    def _wrap(value: object) -> object:
+        return RemoteTensor.from_fake(session, value) if isinstance(value, torch.Tensor) and value.device.type == "meta" else value
+
+    return _wrap
+
+
+def _fake_remote_for_dispatch(args: tuple[object, ...], kwargs: Mapping[str, object]) -> RemoteTensor | None:
+    if (first := _first_fake_remote((args, kwargs))) is not None:
+        return first
+    return next(iter_remote_tensors((args, kwargs)), None) if detect_fake_mode() is not None else None
 
 
 class RemoteTensor(torch.Tensor):
@@ -420,6 +528,7 @@ class RemoteTensor(torch.Tensor):
     handle_ref: _Handle
     handle: int
     session: RemoteSession
+    _elem: torch.Tensor
 
     @staticmethod
     def __new__(
@@ -436,6 +545,13 @@ class RemoteTensor(torch.Tensor):
         if stride is not None:
             sub_kw["strides"] = stride
         tensor = make_sub(cls, shape, **sub_kw)
+        with no_dispatch():
+            elem = (
+                torch.empty_strided(shape, stride, dtype=dtype, device="meta")
+                if stride is not None
+                else torch.empty(shape, dtype=dtype, device="meta")
+            )
+        tensor._elem = elem
         tensor.handle_ref, tensor.handle, tensor.session = handle_ref, handle_ref.handle, handle_ref.session
         return tensor
 
@@ -448,6 +564,56 @@ class RemoteTensor(torch.Tensor):
         stride: tuple[int, ...] | None = None,
     ) -> None:
         del handle_ref, shape, dtype, requires_grad, stride
+
+    @classmethod
+    def from_fake(
+        cls,
+        session: RemoteSession,
+        elem: torch.Tensor,
+        *,
+        outer_size: Sequence[int | torch.SymInt] | None = None,
+        outer_stride: Sequence[int | torch.SymInt] | None = None,
+    ) -> RemoteTensor:
+        """Creates a trace-only RemoteTensor wrapping a FakeTensor without a worker handle."""
+        make_sub: Callable[..., RemoteTensor] = getattr(torch.Tensor, "_make_wrapper_subclass")
+        size = tuple(outer_size) if outer_size is not None else tuple(elem.shape)
+        stride = tuple(outer_stride) if outer_stride is not None else tuple(elem.stride())
+        tensor = make_sub(
+            cls, size, strides=stride, dtype=elem.dtype, device="meta", requires_grad=elem.requires_grad
+        )
+        tensor._elem = elem
+        tensor.handle_ref, tensor.handle, tensor.session = _Handle(session, 0), 0, session
+        return tensor
+
+    @property
+    def is_fake(self) -> bool:
+        """Returns True when this RemoteTensor wraps a FakeTensor for tracing."""
+        return is_fake_tensor(self._elem)
+
+    @property
+    def fake_elem(self) -> torch.Tensor:
+        """Returns the inner meta or FakeTensor backing this RemoteTensor."""
+        return self._elem
+
+    def __tensor_flatten__(self) -> tuple[list[str], tuple[str, str]]:
+        return ["_elem"], (self.session.session_id, str(self.session.device))
+
+    @classmethod
+    def __tensor_unflatten__(
+        cls,
+        inner_tensors: Mapping[str, object],
+        metadata: tuple[str, str],
+        outer_size: Sequence[int | torch.SymInt],
+        outer_stride: Sequence[int | torch.SymInt],
+    ) -> RemoteTensor:
+        session_id, _ = metadata
+        with _active_lock:
+            session = _sessions_by_id.get(session_id)
+        if session is None:
+            raise RuntimeError(f"remote session {session_id!r} is no longer active")
+        elem = inner_tensors["_elem"]
+        assert isinstance(elem, torch.Tensor)
+        return cls.from_fake(session, elem, outer_size=outer_size, outer_stride=outer_stride)
 
     @property
     def device(self) -> torch.device:  # pyright: ignore[reportIncompatibleVariableOverride]
@@ -476,8 +642,20 @@ class RemoteTensor(torch.Tensor):
         cls, func: Any, types: tuple[type, ...], args: tuple[object, ...] = (), kwargs: Mapping[str, object] | None = None
     ) -> object:
         kw = kwargs or {}
-        session = _find_session(args) or _find_session(tuple(kw.values()))
+        if (first_fake := _fake_remote_for_dispatch(args, kw)) is not None:
+            return _dispatch_fake(func, args, kw, first_fake)
+        session = _find_session((args, kw))
         return NotImplemented if session is None else _dispatch_aten(session, func, args, kw)
+
+
+def _call_eager_tf(
+    mode: _RemoteFunctionMode, func: Any, args: tuple[object, ...], kw: dict[str, object]
+) -> object:
+    return mode.dispatch_eager(func, args, kw)
+
+
+_disable_compile: Callable[[Callable[..., object]], Callable[..., object]] = getattr(torch.compiler, "disable")
+_call_eager_tf_disabled = _disable_compile(_call_eager_tf)
 
 
 class _RemoteFunctionMode(TorchFunctionMode):
@@ -488,7 +666,19 @@ class _RemoteFunctionMode(TorchFunctionMode):
     def __torch_function__(  # pyright: ignore[reportIncompatibleMethodOverride]
         self, func: Any, types: tuple[type, ...], args: tuple[object, ...] = (), kwargs: Mapping[str, object] | None = None
     ) -> object:
-        kw, first = dict(kwargs) if kwargs else {}, args[0] if args else None
+        kw = dict(kwargs) if kwargs else {}
+        if torch.compiler.is_compiling():
+            if func in (torch.tensor, torch.as_tensor) and kw.get("device") is not None:
+                return _call_eager_tf_disabled(self, func, args, kw)
+            args, kw = _apply_autocast(func, args, kw)
+            return func(*args, **kw)
+        if detect_fake_mode() is not None or _first_fake_remote((args, kw)) is not None:
+            args, kw = _apply_autocast(func, args, kw)
+            return func(*args, **kw)
+        return self.dispatch_eager(func, args, kw)
+
+    def dispatch_eager(self, func: Any, args: tuple[object, ...], kw: dict[str, object]) -> object:
+        first = args[0] if args else None
         if func is torch.Tensor.to and isinstance(first, torch.Tensor):
             dev, dt, copy, mf = _parse_to_args(args[1:], kw)
             if (moved := _move_tensor(self._session, first, dev, dt, copy, mf)) is not None:
@@ -531,7 +721,7 @@ class _RemoteFunctionMode(TorchFunctionMode):
             if cpu_t.requires_grad:
                 rem.requires_grad_(True)
             return rem
-        if (_find_session(args) or _find_session(tuple(kw.values()))) is self._session:
+        if _find_session((args, kw)) is self._session:
             if func is getattr(torch.Tensor, "backward") or func is getattr(torch.autograd, "backward"):
                 self._session.record_backward(args, kw)
             args, kw = _apply_autocast(func, args, kw)
@@ -545,11 +735,17 @@ class _RemoteDispatchMode(TorchDispatchMode):
         super().__init__()  # pyright: ignore[reportUnknownMemberType]
         self._session = session
 
+    @classmethod
+    def ignore_compile_internals(cls) -> bool:
+        return True
+
     def __torch_dispatch__(  # pyright: ignore[reportIncompatibleMethodOverride]
         self, func: Any, types: tuple[type, ...], args: tuple[object, ...] = (), kwargs: Mapping[str, object] | None = None
     ) -> object:
         kw = kwargs or {}
-        if _find_session(args) is not None or _find_session(tuple(kw.values())) is not None or _check_remote_device(self._session, kw.get("device")):
+        if (first_fake := _fake_remote_for_dispatch(args, kw)) is not None:
+            return _dispatch_fake(func, args, kw, first_fake)
+        if _find_session((args, kw)) is not None or _check_remote_device(self._session, kw.get("device")):
             return _dispatch_aten(self._session, func, args, kw)
         if not str(func).startswith("profiler."):
             self._session.abort_capture(f"local host op {func}")
@@ -645,9 +841,21 @@ def _cuda_shim(session: RemoteSession) -> Generator[None, None, None]:
         _set_dev(device)
         return _RemoteStream()
 
+    def _manual_seed_all(seed: int) -> None:
+        _manual_seed(seed)
+
+    def _accel_set_dev(device: object = None) -> None:
+        _set_dev(device)
+
+    def _accel_sync(device: object = None) -> None:
+        _sync(device)
+
+    # Keep distinct callables across torch.cuda and torch.accelerator so TorchDynamo's
+    # function handler registry never sees the same function object twice.
     rng_overrides: dict[str, object] = {
-        "manual_seed": _manual_seed, "manual_seed_all": _manual_seed,
-        "seed": rng.seed, "seed_all": rng.seed, "initial_seed": lambda: int(rng.initial_seed()),
+        "manual_seed": _manual_seed, "manual_seed_all": _manual_seed_all,
+        "seed": lambda: int(rng.seed()), "seed_all": lambda: int(rng.seed()),
+        "initial_seed": lambda: int(rng.initial_seed()),
         "get_rng_state": _get_rng_state, "get_rng_state_all": lambda: [rng.get_state()],
         "set_rng_state": _set_rng_state, "set_rng_state_all": _set_rng_state_all,
     }
@@ -656,15 +864,15 @@ def _cuda_shim(session: RemoteSession) -> Generator[None, None, None]:
         "is_bf16_supported": _bf16_supported,
         "is_current_stream_capturing": lambda: False,
         "device_count": lambda: 1, "current_device": lambda: 0, "set_device": _set_dev,
-        "device": _RemoteCudaDevice, "synchronize": _sync, "empty_cache": session.flush_frees,
+        "device": _RemoteCudaDevice, "synchronize": _sync, "empty_cache": lambda: session.flush_frees(),
         "get_device_name": _name, "get_device_properties": _props, **rng_overrides,
     }
     accel_overrides: dict[str, object] = {
         "current_device_index": lambda: 0,
-        "set_device_index": _set_dev,
+        "set_device_index": _accel_set_dev,
         "current_stream": _current_stream,
-        "synchronize": _sync,
-        "empty_cache": session.flush_frees,
+        "synchronize": _accel_sync,
+        "empty_cache": lambda: session.flush_frees(),
     }
     saved = {k: getattr(torch.cuda, k) for k in overrides}
     cuda_random = torch.cuda.random
@@ -753,6 +961,8 @@ class RemoteSession:
             self.device: torch.device = (
                 _REMOTE_XLA_DEVICE if self.remote_device.startswith("xla") else _REMOTE_CUDA_DEVICE
             )
+            with _active_lock:
+                _sessions_by_id[self.session_id] = self
             contexts: list[contextlib.AbstractContextManager[object]] = [
                 plan.override_env("USE_HUB_KERNELS", "0"),
                 # Keep transformers checkpoint loading on the session thread so
@@ -1062,6 +1272,8 @@ class RemoteSession:
         with _active_lock:
             if _active_session is self:
                 _active_session = None
+            if hasattr(self, "session_id") and _sessions_by_id.get(self.session_id) is self:
+                del _sessions_by_id[self.session_id]
         try:
             if hasattr(self, "session_id"):
                 self._stub.CloseSession(worker_pb2.CloseSessionRequest(session_id=self.session_id), timeout=min(self._timeout, 30.0))
@@ -1581,6 +1793,21 @@ def save_model_weights(
         annotations=annotations,
         base_artifact=base_artifact,
     )
+
+
+is_remote_device = _check_remote_device
+apply_autocast = _apply_autocast
+mutated_target = _mutated_target
+
+
+def backend(
+    gm: torch.fx.GraphModule,
+    example_inputs: Sequence[object],
+) -> Callable[..., Any]:
+    """TorchDynamo backend that lowers FX graphs into TensorWorker.DefineFunction."""
+    from . import remote_compile
+
+    return remote_compile.backend(gm, example_inputs)
 
 
 atexit.register(disable)
