@@ -3010,6 +3010,402 @@ func (x *GetWorkerStatusResponse) GetTiers() []*MemoryTierInfo {
 	return nil
 }
 
+// NamedTensorHandle binds a checkpoint tensor name to a live session handle.
+type NamedTensorHandle struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Name is the checkpoint tensor name written into the safetensors header.
+	Name string `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	// Handle identifies the live tensor in the worker session.
+	Handle        uint64 `protobuf:"varint,2,opt,name=handle,proto3" json:"handle,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *NamedTensorHandle) Reset() {
+	*x = NamedTensorHandle{}
+	mi := &file_proto_worker_proto_msgTypes[41]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *NamedTensorHandle) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*NamedTensorHandle) ProtoMessage() {}
+
+func (x *NamedTensorHandle) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_worker_proto_msgTypes[41]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use NamedTensorHandle.ProtoReflect.Descriptor instead.
+func (*NamedTensorHandle) Descriptor() ([]byte, []int) {
+	return file_proto_worker_proto_rawDescGZIP(), []int{41}
+}
+
+func (x *NamedTensorHandle) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *NamedTensorHandle) GetHandle() uint64 {
+	if x != nil {
+		return x.Handle
+	}
+	return 0
+}
+
+// ArtifactFile carries one non-weight file bundled alongside exported weights.
+type ArtifactFile struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Path is the forward-slash-delimited relative path recorded in the OCI layer
+	// title annotation.
+	Path string `protobuf:"bytes,1,opt,name=path,proto3" json:"path,omitempty"`
+	// Data holds the raw bytes of the file.
+	Data          []byte `protobuf:"bytes,2,opt,name=data,proto3" json:"data,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ArtifactFile) Reset() {
+	*x = ArtifactFile{}
+	mi := &file_proto_worker_proto_msgTypes[42]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ArtifactFile) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ArtifactFile) ProtoMessage() {}
+
+func (x *ArtifactFile) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_worker_proto_msgTypes[42]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ArtifactFile.ProtoReflect.Descriptor instead.
+func (*ArtifactFile) Descriptor() ([]byte, []int) {
+	return file_proto_worker_proto_rawDescGZIP(), []int{42}
+}
+
+func (x *ArtifactFile) GetPath() string {
+	if x != nil {
+		return x.Path
+	}
+	return ""
+}
+
+func (x *ArtifactFile) GetData() []byte {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+// ArtifactAnnotation carries one key-value pair written to safetensors metadata
+// or OCI manifest annotations.
+type ArtifactAnnotation struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Key is the annotation or metadata key.
+	Key string `protobuf:"bytes,1,opt,name=key,proto3" json:"key,omitempty"`
+	// Value is the annotation or metadata value.
+	Value         string `protobuf:"bytes,2,opt,name=value,proto3" json:"value,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ArtifactAnnotation) Reset() {
+	*x = ArtifactAnnotation{}
+	mi := &file_proto_worker_proto_msgTypes[43]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ArtifactAnnotation) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ArtifactAnnotation) ProtoMessage() {}
+
+func (x *ArtifactAnnotation) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_worker_proto_msgTypes[43]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ArtifactAnnotation.ProtoReflect.Descriptor instead.
+func (*ArtifactAnnotation) Descriptor() ([]byte, []int) {
+	return file_proto_worker_proto_rawDescGZIP(), []int{43}
+}
+
+func (x *ArtifactAnnotation) GetKey() string {
+	if x != nil {
+		return x.Key
+	}
+	return ""
+}
+
+func (x *ArtifactAnnotation) GetValue() string {
+	if x != nil {
+		return x.Value
+	}
+	return ""
+}
+
+// SaveModelWeightsRequest publishes session tensor handles and accompanying
+// metadata files into a modelstore OCI artifact tag without streaming weight
+// bytes through the client or router.
+type SaveModelWeightsRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// SessionId identifies the owning session.
+	SessionId string `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	// Artifact names the target modelstore repository and tag separated by a
+	// colon.
+	Artifact string `protobuf:"bytes,2,opt,name=artifact,proto3" json:"artifact,omitempty"`
+	// Tensors binds each exported checkpoint tensor name to a live session handle.
+	// Names must be non-empty, unique, and distinct from "__metadata__".
+	Tensors []*NamedTensorHandle `protobuf:"bytes,3,rep,name=tensors,proto3" json:"tensors,omitempty"`
+	// WeightsFilename names the safetensors file recorded in the OCI artifact.
+	// When empty, vxpu-router records "model.safetensors". Set this to
+	// "adapter_model.safetensors" when publishing a LoRA or PEFT adapter.
+	WeightsFilename string `protobuf:"bytes,4,opt,name=weights_filename,json=weightsFilename,proto3" json:"weights_filename,omitempty"`
+	// Files lists non-weight metadata files such as config.json, tokenizer.json,
+	// or adapter_config.json published alongside the safetensors weights.
+	Files []*ArtifactFile `protobuf:"bytes,5,rep,name=files,proto3" json:"files,omitempty"`
+	// SafetensorsMetadata carries optional string key-value pairs written into
+	// the safetensors header's "__metadata__" object. The worker adds
+	// "format": "pt" by default unless overridden here.
+	SafetensorsMetadata []*ArtifactAnnotation `protobuf:"bytes,6,rep,name=safetensors_metadata,json=safetensorsMetadata,proto3" json:"safetensors_metadata,omitempty"`
+	// Annotations carries optional extra OCI manifest annotations attached to the
+	// published modelstore artifact. Callers must not set reserved
+	// vnd.gke-labs.huggingface.* keys.
+	Annotations []*ArtifactAnnotation `protobuf:"bytes,7,rep,name=annotations,proto3" json:"annotations,omitempty"`
+	// BaseArtifact optionally names an existing modelstore repository and tag
+	// separated by a colon. Non-weight layers from BaseArtifact that are not
+	// overridden by Files carry forward into the published manifest without
+	// re-uploading bytes.
+	BaseArtifact  string `protobuf:"bytes,8,opt,name=base_artifact,json=baseArtifact,proto3" json:"base_artifact,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SaveModelWeightsRequest) Reset() {
+	*x = SaveModelWeightsRequest{}
+	mi := &file_proto_worker_proto_msgTypes[44]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SaveModelWeightsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SaveModelWeightsRequest) ProtoMessage() {}
+
+func (x *SaveModelWeightsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_worker_proto_msgTypes[44]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SaveModelWeightsRequest.ProtoReflect.Descriptor instead.
+func (*SaveModelWeightsRequest) Descriptor() ([]byte, []int) {
+	return file_proto_worker_proto_rawDescGZIP(), []int{44}
+}
+
+func (x *SaveModelWeightsRequest) GetSessionId() string {
+	if x != nil {
+		return x.SessionId
+	}
+	return ""
+}
+
+func (x *SaveModelWeightsRequest) GetArtifact() string {
+	if x != nil {
+		return x.Artifact
+	}
+	return ""
+}
+
+func (x *SaveModelWeightsRequest) GetTensors() []*NamedTensorHandle {
+	if x != nil {
+		return x.Tensors
+	}
+	return nil
+}
+
+func (x *SaveModelWeightsRequest) GetWeightsFilename() string {
+	if x != nil {
+		return x.WeightsFilename
+	}
+	return ""
+}
+
+func (x *SaveModelWeightsRequest) GetFiles() []*ArtifactFile {
+	if x != nil {
+		return x.Files
+	}
+	return nil
+}
+
+func (x *SaveModelWeightsRequest) GetSafetensorsMetadata() []*ArtifactAnnotation {
+	if x != nil {
+		return x.SafetensorsMetadata
+	}
+	return nil
+}
+
+func (x *SaveModelWeightsRequest) GetAnnotations() []*ArtifactAnnotation {
+	if x != nil {
+		return x.Annotations
+	}
+	return nil
+}
+
+func (x *SaveModelWeightsRequest) GetBaseArtifact() string {
+	if x != nil {
+		return x.BaseArtifact
+	}
+	return ""
+}
+
+// SaveModelWeightsResponse confirms publication of a modelstore artifact or a
+// worker safetensors blob upload.
+type SaveModelWeightsResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Artifact is the normalized repository:tag reference published to modelstore.
+	Artifact string `protobuf:"bytes,1,opt,name=artifact,proto3" json:"artifact,omitempty"`
+	// Digest is the published OCI manifest digest in "sha256:<hex>" format.
+	Digest string `protobuf:"bytes,2,opt,name=digest,proto3" json:"digest,omitempty"`
+	// Commit is the deterministic non-Hub commit hash recorded in the manifest's
+	// vnd.gke-labs.huggingface.commit annotation and tagged in modelstore so
+	// vxpu can compile and serve the published artifact immediately.
+	Commit string `protobuf:"bytes,3,opt,name=commit,proto3" json:"commit,omitempty"`
+	// TensorCount is the number of tensors written into the safetensors file.
+	TensorCount uint64 `protobuf:"varint,4,opt,name=tensor_count,json=tensorCount,proto3" json:"tensor_count,omitempty"`
+	// TotalBytes is the total size in bytes across all layers in the published
+	// OCI manifest.
+	TotalBytes uint64 `protobuf:"varint,5,opt,name=total_bytes,json=totalBytes,proto3" json:"total_bytes,omitempty"`
+	// WeightsDigest is the uploaded safetensors blob digest in "sha256:<hex>"
+	// format returned by TensorWorker and echoed by vxpu-router.
+	WeightsDigest string `protobuf:"bytes,6,opt,name=weights_digest,json=weightsDigest,proto3" json:"weights_digest,omitempty"`
+	// WeightsBytes is the byte length of the uploaded safetensors blob returned
+	// by TensorWorker and echoed by vxpu-router.
+	WeightsBytes  uint64 `protobuf:"varint,7,opt,name=weights_bytes,json=weightsBytes,proto3" json:"weights_bytes,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SaveModelWeightsResponse) Reset() {
+	*x = SaveModelWeightsResponse{}
+	mi := &file_proto_worker_proto_msgTypes[45]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SaveModelWeightsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SaveModelWeightsResponse) ProtoMessage() {}
+
+func (x *SaveModelWeightsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_worker_proto_msgTypes[45]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SaveModelWeightsResponse.ProtoReflect.Descriptor instead.
+func (*SaveModelWeightsResponse) Descriptor() ([]byte, []int) {
+	return file_proto_worker_proto_rawDescGZIP(), []int{45}
+}
+
+func (x *SaveModelWeightsResponse) GetArtifact() string {
+	if x != nil {
+		return x.Artifact
+	}
+	return ""
+}
+
+func (x *SaveModelWeightsResponse) GetDigest() string {
+	if x != nil {
+		return x.Digest
+	}
+	return ""
+}
+
+func (x *SaveModelWeightsResponse) GetCommit() string {
+	if x != nil {
+		return x.Commit
+	}
+	return ""
+}
+
+func (x *SaveModelWeightsResponse) GetTensorCount() uint64 {
+	if x != nil {
+		return x.TensorCount
+	}
+	return 0
+}
+
+func (x *SaveModelWeightsResponse) GetTotalBytes() uint64 {
+	if x != nil {
+		return x.TotalBytes
+	}
+	return 0
+}
+
+func (x *SaveModelWeightsResponse) GetWeightsDigest() string {
+	if x != nil {
+		return x.WeightsDigest
+	}
+	return ""
+}
+
+func (x *SaveModelWeightsResponse) GetWeightsBytes() uint64 {
+	if x != nil {
+		return x.WeightsBytes
+	}
+	return 0
+}
+
 var File_proto_worker_proto protoreflect.FileDescriptor
 
 const file_proto_worker_proto_rawDesc = "" +
@@ -3218,7 +3614,35 @@ const file_proto_worker_proto_rawDesc = "" +
 	"\x06device\x18\x01 \x01(\tR\x06device\x12'\n" +
 	"\x0factive_sessions\x18\x02 \x01(\x05R\x0eactiveSessions\x122\n" +
 	"\x15shared_device_weights\x18\x03 \x01(\x03R\x13sharedDeviceWeights\x12*\n" +
-	"\x05tiers\x18\x04 \x03(\v2\x14.vxpu.MemoryTierInfoR\x05tiers*\x9c\x01\n" +
+	"\x05tiers\x18\x04 \x03(\v2\x14.vxpu.MemoryTierInfoR\x05tiers\"?\n" +
+	"\x11NamedTensorHandle\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12\x16\n" +
+	"\x06handle\x18\x02 \x01(\x04R\x06handle\"6\n" +
+	"\fArtifactFile\x12\x12\n" +
+	"\x04path\x18\x01 \x01(\tR\x04path\x12\x12\n" +
+	"\x04data\x18\x02 \x01(\fR\x04data\"<\n" +
+	"\x12ArtifactAnnotation\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value\"\x8a\x03\n" +
+	"\x17SaveModelWeightsRequest\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1a\n" +
+	"\bartifact\x18\x02 \x01(\tR\bartifact\x121\n" +
+	"\atensors\x18\x03 \x03(\v2\x17.vxpu.NamedTensorHandleR\atensors\x12)\n" +
+	"\x10weights_filename\x18\x04 \x01(\tR\x0fweightsFilename\x12(\n" +
+	"\x05files\x18\x05 \x03(\v2\x12.vxpu.ArtifactFileR\x05files\x12K\n" +
+	"\x14safetensors_metadata\x18\x06 \x03(\v2\x18.vxpu.ArtifactAnnotationR\x13safetensorsMetadata\x12:\n" +
+	"\vannotations\x18\a \x03(\v2\x18.vxpu.ArtifactAnnotationR\vannotations\x12#\n" +
+	"\rbase_artifact\x18\b \x01(\tR\fbaseArtifact\"\xf6\x01\n" +
+	"\x18SaveModelWeightsResponse\x12\x1a\n" +
+	"\bartifact\x18\x01 \x01(\tR\bartifact\x12\x16\n" +
+	"\x06digest\x18\x02 \x01(\tR\x06digest\x12\x16\n" +
+	"\x06commit\x18\x03 \x01(\tR\x06commit\x12!\n" +
+	"\ftensor_count\x18\x04 \x01(\x04R\vtensorCount\x12\x1f\n" +
+	"\vtotal_bytes\x18\x05 \x01(\x04R\n" +
+	"totalBytes\x12%\n" +
+	"\x0eweights_digest\x18\x06 \x01(\tR\rweightsDigest\x12#\n" +
+	"\rweights_bytes\x18\a \x01(\x04R\fweightsBytes*\x9c\x01\n" +
 	"\n" +
 	"MemoryTier\x12\x1b\n" +
 	"\x17MEMORY_TIER_UNSPECIFIED\x10\x00\x12\x16\n" +
@@ -3226,7 +3650,7 @@ const file_proto_worker_proto_rawDesc = "" +
 	"\x10MEMORY_TIER_HOST\x10\x02\x12\x14\n" +
 	"\x10MEMORY_TIER_DISK\x10\x03\x12\x14\n" +
 	"\x10MEMORY_TIER_BLOB\x10\x04\x12\x17\n" +
-	"\x13MEMORY_TIER_DROPPED\x10\x052\xf0\a\n" +
+	"\x13MEMORY_TIER_DROPPED\x10\x052\xc3\b\n" +
 	"\fTensorWorker\x12H\n" +
 	"\rCreateSession\x12\x1a.vxpu.CreateSessionRequest\x1a\x1b.vxpu.CreateSessionResponse\x12E\n" +
 	"\fCloseSession\x12\x19.vxpu.CloseSessionRequest\x1a\x1a.vxpu.CloseSessionResponse\x12<\n" +
@@ -3241,7 +3665,8 @@ const file_proto_worker_proto_rawDesc = "" +
 	"\rFreeFunctions\x12\x1a.vxpu.FreeFunctionsRequest\x1a\x1b.vxpu.FreeFunctionsResponse\x12Q\n" +
 	"\x10LoadModelWeights\x12\x1d.vxpu.LoadModelWeightsRequest\x1a\x1e.vxpu.LoadModelWeightsResponse\x12N\n" +
 	"\x0fGetSessionStats\x12\x1c.vxpu.GetSessionStatsRequest\x1a\x1d.vxpu.GetSessionStatsResponse\x12N\n" +
-	"\x0fGetWorkerStatus\x12\x1c.vxpu.GetWorkerStatusRequest\x1a\x1d.vxpu.GetWorkerStatusResponseBBZ@github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1;v1alpha1b\x06proto3"
+	"\x0fGetWorkerStatus\x12\x1c.vxpu.GetWorkerStatusRequest\x1a\x1d.vxpu.GetWorkerStatusResponse\x12Q\n" +
+	"\x10SaveModelWeights\x12\x1d.vxpu.SaveModelWeightsRequest\x1a\x1e.vxpu.SaveModelWeightsResponseBBZ@github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1;v1alpha1b\x06proto3"
 
 var (
 	file_proto_worker_proto_rawDescOnce sync.Once
@@ -3256,7 +3681,7 @@ func file_proto_worker_proto_rawDescGZIP() []byte {
 }
 
 var file_proto_worker_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_proto_worker_proto_msgTypes = make([]protoimpl.MessageInfo, 41)
+var file_proto_worker_proto_msgTypes = make([]protoimpl.MessageInfo, 46)
 var file_proto_worker_proto_goTypes = []any{
 	(MemoryTier)(0),                      // 0: vxpu.MemoryTier
 	(*TensorMeta)(nil),                   // 1: vxpu.TensorMeta
@@ -3300,6 +3725,11 @@ var file_proto_worker_proto_goTypes = []any{
 	(*MemoryTierInfo)(nil),               // 39: vxpu.MemoryTierInfo
 	(*GetWorkerStatusRequest)(nil),       // 40: vxpu.GetWorkerStatusRequest
 	(*GetWorkerStatusResponse)(nil),      // 41: vxpu.GetWorkerStatusResponse
+	(*NamedTensorHandle)(nil),            // 42: vxpu.NamedTensorHandle
+	(*ArtifactFile)(nil),                 // 43: vxpu.ArtifactFile
+	(*ArtifactAnnotation)(nil),           // 44: vxpu.ArtifactAnnotation
+	(*SaveModelWeightsRequest)(nil),      // 45: vxpu.SaveModelWeightsRequest
+	(*SaveModelWeightsResponse)(nil),     // 46: vxpu.SaveModelWeightsResponse
 }
 var file_proto_worker_proto_depIdxs = []int32{
 	1,  // 0: vxpu.PutTensorResponse.tensor:type_name -> vxpu.TensorMeta
@@ -3324,39 +3754,45 @@ var file_proto_worker_proto_depIdxs = []int32{
 	36, // 19: vxpu.GetSessionStatsResponse.functions:type_name -> vxpu.FunctionStatsInfo
 	0,  // 20: vxpu.MemoryTierInfo.tier:type_name -> vxpu.MemoryTier
 	39, // 21: vxpu.GetWorkerStatusResponse.tiers:type_name -> vxpu.MemoryTierInfo
-	2,  // 22: vxpu.TensorWorker.CreateSession:input_type -> vxpu.CreateSessionRequest
-	4,  // 23: vxpu.TensorWorker.CloseSession:input_type -> vxpu.CloseSessionRequest
-	6,  // 24: vxpu.TensorWorker.PutTensor:input_type -> vxpu.PutTensorRequest
-	8,  // 25: vxpu.TensorWorker.GetTensor:input_type -> vxpu.GetTensorRequest
-	13, // 26: vxpu.TensorWorker.RunOp:input_type -> vxpu.RunOpRequest
-	17, // 27: vxpu.TensorWorker.FreeTensors:input_type -> vxpu.FreeTensorsRequest
-	19, // 28: vxpu.TensorWorker.Sync:input_type -> vxpu.SyncRequest
-	22, // 29: vxpu.TensorWorker.DefineFunction:input_type -> vxpu.DefineFunctionRequest
-	26, // 30: vxpu.TensorWorker.LoadCompiledFunction:input_type -> vxpu.LoadCompiledFunctionRequest
-	24, // 31: vxpu.TensorWorker.CallFunction:input_type -> vxpu.CallFunctionRequest
-	28, // 32: vxpu.TensorWorker.FreeFunctions:input_type -> vxpu.FreeFunctionsRequest
-	33, // 33: vxpu.TensorWorker.LoadModelWeights:input_type -> vxpu.LoadModelWeightsRequest
-	35, // 34: vxpu.TensorWorker.GetSessionStats:input_type -> vxpu.GetSessionStatsRequest
-	40, // 35: vxpu.TensorWorker.GetWorkerStatus:input_type -> vxpu.GetWorkerStatusRequest
-	3,  // 36: vxpu.TensorWorker.CreateSession:output_type -> vxpu.CreateSessionResponse
-	5,  // 37: vxpu.TensorWorker.CloseSession:output_type -> vxpu.CloseSessionResponse
-	7,  // 38: vxpu.TensorWorker.PutTensor:output_type -> vxpu.PutTensorResponse
-	9,  // 39: vxpu.TensorWorker.GetTensor:output_type -> vxpu.GetTensorResponse
-	16, // 40: vxpu.TensorWorker.RunOp:output_type -> vxpu.RunOpResponse
-	18, // 41: vxpu.TensorWorker.FreeTensors:output_type -> vxpu.FreeTensorsResponse
-	20, // 42: vxpu.TensorWorker.Sync:output_type -> vxpu.SyncResponse
-	23, // 43: vxpu.TensorWorker.DefineFunction:output_type -> vxpu.DefineFunctionResponse
-	27, // 44: vxpu.TensorWorker.LoadCompiledFunction:output_type -> vxpu.LoadCompiledFunctionResponse
-	25, // 45: vxpu.TensorWorker.CallFunction:output_type -> vxpu.CallFunctionResponse
-	29, // 46: vxpu.TensorWorker.FreeFunctions:output_type -> vxpu.FreeFunctionsResponse
-	34, // 47: vxpu.TensorWorker.LoadModelWeights:output_type -> vxpu.LoadModelWeightsResponse
-	38, // 48: vxpu.TensorWorker.GetSessionStats:output_type -> vxpu.GetSessionStatsResponse
-	41, // 49: vxpu.TensorWorker.GetWorkerStatus:output_type -> vxpu.GetWorkerStatusResponse
-	36, // [36:50] is the sub-list for method output_type
-	22, // [22:36] is the sub-list for method input_type
-	22, // [22:22] is the sub-list for extension type_name
-	22, // [22:22] is the sub-list for extension extendee
-	0,  // [0:22] is the sub-list for field type_name
+	42, // 22: vxpu.SaveModelWeightsRequest.tensors:type_name -> vxpu.NamedTensorHandle
+	43, // 23: vxpu.SaveModelWeightsRequest.files:type_name -> vxpu.ArtifactFile
+	44, // 24: vxpu.SaveModelWeightsRequest.safetensors_metadata:type_name -> vxpu.ArtifactAnnotation
+	44, // 25: vxpu.SaveModelWeightsRequest.annotations:type_name -> vxpu.ArtifactAnnotation
+	2,  // 26: vxpu.TensorWorker.CreateSession:input_type -> vxpu.CreateSessionRequest
+	4,  // 27: vxpu.TensorWorker.CloseSession:input_type -> vxpu.CloseSessionRequest
+	6,  // 28: vxpu.TensorWorker.PutTensor:input_type -> vxpu.PutTensorRequest
+	8,  // 29: vxpu.TensorWorker.GetTensor:input_type -> vxpu.GetTensorRequest
+	13, // 30: vxpu.TensorWorker.RunOp:input_type -> vxpu.RunOpRequest
+	17, // 31: vxpu.TensorWorker.FreeTensors:input_type -> vxpu.FreeTensorsRequest
+	19, // 32: vxpu.TensorWorker.Sync:input_type -> vxpu.SyncRequest
+	22, // 33: vxpu.TensorWorker.DefineFunction:input_type -> vxpu.DefineFunctionRequest
+	26, // 34: vxpu.TensorWorker.LoadCompiledFunction:input_type -> vxpu.LoadCompiledFunctionRequest
+	24, // 35: vxpu.TensorWorker.CallFunction:input_type -> vxpu.CallFunctionRequest
+	28, // 36: vxpu.TensorWorker.FreeFunctions:input_type -> vxpu.FreeFunctionsRequest
+	33, // 37: vxpu.TensorWorker.LoadModelWeights:input_type -> vxpu.LoadModelWeightsRequest
+	35, // 38: vxpu.TensorWorker.GetSessionStats:input_type -> vxpu.GetSessionStatsRequest
+	40, // 39: vxpu.TensorWorker.GetWorkerStatus:input_type -> vxpu.GetWorkerStatusRequest
+	45, // 40: vxpu.TensorWorker.SaveModelWeights:input_type -> vxpu.SaveModelWeightsRequest
+	3,  // 41: vxpu.TensorWorker.CreateSession:output_type -> vxpu.CreateSessionResponse
+	5,  // 42: vxpu.TensorWorker.CloseSession:output_type -> vxpu.CloseSessionResponse
+	7,  // 43: vxpu.TensorWorker.PutTensor:output_type -> vxpu.PutTensorResponse
+	9,  // 44: vxpu.TensorWorker.GetTensor:output_type -> vxpu.GetTensorResponse
+	16, // 45: vxpu.TensorWorker.RunOp:output_type -> vxpu.RunOpResponse
+	18, // 46: vxpu.TensorWorker.FreeTensors:output_type -> vxpu.FreeTensorsResponse
+	20, // 47: vxpu.TensorWorker.Sync:output_type -> vxpu.SyncResponse
+	23, // 48: vxpu.TensorWorker.DefineFunction:output_type -> vxpu.DefineFunctionResponse
+	27, // 49: vxpu.TensorWorker.LoadCompiledFunction:output_type -> vxpu.LoadCompiledFunctionResponse
+	25, // 50: vxpu.TensorWorker.CallFunction:output_type -> vxpu.CallFunctionResponse
+	29, // 51: vxpu.TensorWorker.FreeFunctions:output_type -> vxpu.FreeFunctionsResponse
+	34, // 52: vxpu.TensorWorker.LoadModelWeights:output_type -> vxpu.LoadModelWeightsResponse
+	38, // 53: vxpu.TensorWorker.GetSessionStats:output_type -> vxpu.GetSessionStatsResponse
+	41, // 54: vxpu.TensorWorker.GetWorkerStatus:output_type -> vxpu.GetWorkerStatusResponse
+	46, // 55: vxpu.TensorWorker.SaveModelWeights:output_type -> vxpu.SaveModelWeightsResponse
+	41, // [41:56] is the sub-list for method output_type
+	26, // [26:41] is the sub-list for method input_type
+	26, // [26:26] is the sub-list for extension type_name
+	26, // [26:26] is the sub-list for extension extendee
+	0,  // [0:26] is the sub-list for field type_name
 }
 
 func init() { file_proto_worker_proto_init() }
@@ -3394,7 +3830,7 @@ func file_proto_worker_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_worker_proto_rawDesc), len(file_proto_worker_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   41,
+			NumMessages:   46,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

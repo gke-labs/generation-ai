@@ -15,12 +15,14 @@
 package router
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"net"
 	"net/http"
@@ -440,11 +442,14 @@ func startFakeModelstoreForWeights(
 	blobs map[string][]byte,
 ) *httptest.Server {
 	t.Helper()
+	var mu sync.Mutex
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.HasPrefix(r.URL.Path, "/blobs/"):
 			sha := strings.TrimPrefix(r.URL.Path, "/blobs/")
+			mu.Lock()
 			data, ok := blobs[sha]
+			mu.Unlock()
 			if !ok {
 				http.NotFound(w, r)
 				return
@@ -452,24 +457,83 @@ func startFakeModelstoreForWeights(
 			_, _ = w.Write(data)
 		case strings.HasPrefix(r.URL.Path, "/v2/"):
 			rest := strings.TrimPrefix(r.URL.Path, "/v2/")
+			if idx := strings.Index(rest, "/blobs/uploads/"); idx >= 0 && r.Method == http.MethodPost {
+				digest := r.URL.Query().Get("digest")
+				sha := strings.TrimPrefix(digest, "sha256:")
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				sum := sha256.Sum256(body)
+				if hex.EncodeToString(sum[:]) != sha {
+					http.Error(w, "digest mismatch", http.StatusBadRequest)
+					return
+				}
+				mu.Lock()
+				blobs[sha] = body
+				mu.Unlock()
+				w.Header().Set("Docker-Content-Digest", digest)
+				w.WriteHeader(http.StatusCreated)
+				return
+			}
 			if idx := strings.Index(rest, "/manifests/"); idx >= 0 {
 				repo := rest[:idx]
 				tag := rest[idx+len("/manifests/"):]
+				if r.Method == http.MethodPut {
+					body, err := io.ReadAll(r.Body)
+					if err != nil {
+						http.Error(w, err.Error(), http.StatusBadRequest)
+						return
+					}
+					var m weightstore.Manifest
+					if err := json.Unmarshal(body, &m); err != nil {
+						http.Error(w, err.Error(), http.StatusBadRequest)
+						return
+					}
+					mu.Lock()
+					for _, l := range m.Layers {
+						sha := strings.TrimPrefix(l.Digest, "sha256:")
+						if _, ok := blobs[sha]; !ok {
+							mu.Unlock()
+							http.Error(w, "missing blob "+l.Digest, http.StatusBadRequest)
+							return
+						}
+					}
+					manifests[repo+":"+tag] = m
+					mu.Unlock()
+					sum := sha256.Sum256(body)
+					w.Header().Set("Docker-Content-Digest", "sha256:"+hex.EncodeToString(sum[:]))
+					w.WriteHeader(http.StatusCreated)
+					return
+				}
+				mu.Lock()
 				m, ok := manifests[repo+":"+tag]
+				mu.Unlock()
 				if !ok {
 					http.NotFound(w, r)
 					return
 				}
 				w.Header().Set("Content-Type", "application/vnd.oci.image.manifest.v1+json")
+				if r.Method == http.MethodHead {
+					w.WriteHeader(http.StatusOK)
+					return
+				}
 				_ = json.NewEncoder(w).Encode(m)
 				return
 			}
 			if idx := strings.Index(rest, "/blobs/"); idx >= 0 {
 				digest := rest[idx+len("/blobs/"):]
 				sha := strings.TrimPrefix(digest, "sha256:")
+				mu.Lock()
 				data, ok := blobs[sha]
+				mu.Unlock()
 				if !ok {
 					http.NotFound(w, r)
+					return
+				}
+				if r.Method == http.MethodHead {
+					w.WriteHeader(http.StatusOK)
 					return
 				}
 				_, _ = w.Write(data)
@@ -509,6 +573,81 @@ func startFakeModelstoreForWeights(
 	}))
 	t.Cleanup(srv.Close)
 	return srv
+}
+
+func TestSaveModelWeights_RouterValidation(t *testing.T) {
+	ctx := t.Context()
+	worker := newFakeTensorWorker()
+	workerAddr := startFakeWorkerServer(t, worker)
+
+	agentSrv := &workerTestAgent{endpoint: workerAddr}
+	agentAddr := startWorkerTestAgent(t, agentSrv)
+
+	sha := strings.Repeat("a", 64)
+	storeSrv := startFakeModelstoreForWeights(t, map[string]weightstore.Manifest{
+		"org/base-dir:main": {
+			SchemaVersion: 2,
+			Layers: []weightstore.Layer{
+				{Digest: "sha256:" + sha, Size: 4, Annotations: map[string]string{weightstore.AnnotationTitle: "dir"}},
+			},
+		},
+		"org/base-neg:main": {
+			SchemaVersion: 2,
+			Layers: []weightstore.Layer{
+				{Digest: "sha256:" + sha, Size: -1, Annotations: map[string]string{weightstore.AnnotationTitle: "config.json"}},
+			},
+		},
+	}, map[string][]byte{sha: []byte("data")})
+	routerSrv := NewServer(nil, "", "", "")
+	routerSrv.UseLocalAgent(agentAddr)
+	client := startRouterGRPC(t, routerSrv)
+
+	sess, err := client.CreateSession(ctx, &pb.CreateSessionRequest{})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	sid := sess.GetSessionId()
+	validTensor := []*pb.NamedTensorHandle{{Name: "w", Handle: 1}}
+
+	// Without weightStore configured, router rejects SaveModelWeights with FailedPrecondition.
+	if _, err := client.SaveModelWeights(ctx, &pb.SaveModelWeightsRequest{
+		SessionId: sid, Artifact: "org/model:main", Tensors: validTensor,
+	}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("without store code = %v, want FailedPrecondition", status.Code(err))
+	}
+
+	routerSrv.UseWeightStore(weightstore.New(storeSrv.URL))
+	if _, err := client.LoadModelWeights(ctx, &pb.LoadModelWeightsRequest{
+		SessionId: sid, Artifact: "Invalid!!Repo:main",
+	}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("LoadModelWeights invalid repo code = %v, want InvalidArgument", status.Code(err))
+	}
+	cases := []struct {
+		name string
+		req  *pb.SaveModelWeightsRequest
+		want codes.Code
+	}{
+		{"internal repo", &pb.SaveModelWeightsRequest{SessionId: sid, Artifact: "vxpu-artifacts/org/m:v1", Tensors: validTensor}, codes.InvalidArgument},
+		{"empty tensors", &pb.SaveModelWeightsRequest{SessionId: sid, Artifact: "org/m:v1"}, codes.InvalidArgument},
+		{"bad weights filename", &pb.SaveModelWeightsRequest{SessionId: sid, Artifact: "org/m:v1", Tensors: validTensor, WeightsFilename: "../evil.safetensors"}, codes.InvalidArgument},
+		{"reserved manifest.json file", &pb.SaveModelWeightsRequest{SessionId: sid, Artifact: "org/m:v1", Tensors: validTensor, Files: []*pb.ArtifactFile{{Path: "manifest.json", Data: []byte("{}")}}}, codes.InvalidArgument},
+		{"reserved safetensors file", &pb.SaveModelWeightsRequest{SessionId: sid, Artifact: "org/m:v1", Tensors: validTensor, Files: []*pb.ArtifactFile{{Path: "extra.safetensors", Data: []byte("x")}}}, codes.InvalidArgument},
+		{"reserved safetensors index file", &pb.SaveModelWeightsRequest{SessionId: sid, Artifact: "org/m:v1", Tensors: validTensor, Files: []*pb.ArtifactFile{{Path: "model.safetensors.index.json", Data: []byte("{}")}}}, codes.InvalidArgument},
+		{"reserved hub annotation prefix", &pb.SaveModelWeightsRequest{SessionId: sid, Artifact: "org/m:v1", Tensors: validTensor, Annotations: []*pb.ArtifactAnnotation{{Key: "vnd.gke-labs.huggingface.custom", Value: "abc"}}}, codes.InvalidArgument},
+		{"invalid base tag with slash", &pb.SaveModelWeightsRequest{SessionId: sid, Artifact: "org/m:v1", Tensors: validTensor, BaseArtifact: "org/model:x/tags/list"}, codes.InvalidArgument},
+		{"missing base artifact", &pb.SaveModelWeightsRequest{SessionId: sid, Artifact: "org/m:v1", Tensors: validTensor, BaseArtifact: "org/missing:main"}, codes.NotFound},
+		{"weights prefix clashes with file", &pb.SaveModelWeightsRequest{SessionId: sid, Artifact: "org/m:v1", Tensors: validTensor, WeightsFilename: "adapter/adapter_model.safetensors", Files: []*pb.ArtifactFile{{Path: "adapter", Data: []byte("x")}}}, codes.InvalidArgument},
+		{"file prefix clashes with nested file", &pb.SaveModelWeightsRequest{SessionId: sid, Artifact: "org/m:v1", Tensors: validTensor, Files: []*pb.ArtifactFile{{Path: "dir", Data: []byte("x")}, {Path: "dir-other", Data: []byte("y")}, {Path: "dir/file.json", Data: []byte("{}")}}}, codes.InvalidArgument},
+		{"inherited layer clashes with nested file", &pb.SaveModelWeightsRequest{SessionId: sid, Artifact: "org/m:v1", Tensors: validTensor, BaseArtifact: "org/base-dir:main", Files: []*pb.ArtifactFile{{Path: "dir/file.json", Data: []byte("{}")}}}, codes.InvalidArgument},
+		{"negative inherited layer size", &pb.SaveModelWeightsRequest{SessionId: sid, Artifact: "org/m:v1", Tensors: validTensor, BaseArtifact: "org/base-neg:main"}, codes.FailedPrecondition},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := client.SaveModelWeights(ctx, tc.req); status.Code(err) != tc.want {
+				t.Fatalf("code = %v, want %v (err=%v)", status.Code(err), tc.want, err)
+			}
+		})
+	}
 }
 
 func TestResolveModelWeightBlobs(t *testing.T) {
@@ -1417,6 +1556,9 @@ aoti.compile_package(ep, sys.argv[1])
 			"model.w": {shape: []int64{3, 2}, vals: []float32{1, -2, 0.5, 1.5, -1, 0.25}},
 			"model.b": {shape: []int64{2, 2}, vals: []float32{0.5, -0.5, 1, 2}},
 		})
+		tokBytes := []byte(`{"version":"1.0","model":{"type":"BPE"}}`)
+		tokSum := sha256.Sum256(tokBytes)
+		tokSha := hex.EncodeToString(tokSum[:])
 		manifests := map[string]weightstore.Manifest{
 			"org/tiny:main": {
 				SchemaVersion: 2,
@@ -1428,10 +1570,17 @@ aoti.compile_package(ep, sys.argv[1])
 							"org.opencontainers.image.title": "model.safetensors",
 						},
 					},
+					{
+						Digest: "sha256:" + tokSha,
+						Size:   int64(len(tokBytes)),
+						Annotations: map[string]string{
+							"org.opencontainers.image.title": "tokenizer.json",
+						},
+					},
 				},
 			},
 		}
-		blobs := map[string][]byte{weightSha: weightBytes}
+		blobs := map[string][]byte{weightSha: weightBytes, tokSha: tokBytes}
 		if pkgSha != "" {
 			manifests[weightstore.PackageRepository("org/tiny")+":linear_add_pkg"] = weightstore.Manifest{
 				SchemaVersion: 2,
@@ -1783,6 +1932,80 @@ aoti.compile_package(ep, sys.argv[1])
 		withStatsStatus := routerSrv.RouterStatus()
 		if len(withStatsStatus.GetSessions()) != 1 || withStatsStatus.GetSessions()[0].GetSessionId() != sid || withStatsStatus.GetSessions()[0].GetStatsUnavailable() {
 			t.Fatalf("RouterStatus.Sessions = %+v, want 1 live interactive session %q", withStatsStatus.GetSessions(), sid)
+		}
+
+		// Save computed/fine-tuned handles directly from the worker to modelstore,
+		// inheriting tokenizer.json from org/tiny:main and bundling config.json.
+		saveResp, err := client.SaveModelWeights(ctx, &pb.SaveModelWeightsRequest{
+			SessionId: sid,
+			Artifact:  "Org/Tiny-FT:main",
+			Tensors: []*pb.NamedTensorHandle{
+				{Name: "model.out", Handle: stagedAdd.GetResult().GetTensor().GetHandle()},
+				{Name: "model.w", Handle: wMeta.GetHandle()},
+			},
+			Files: []*pb.ArtifactFile{
+				{Path: "config.json", Data: []byte(`{"model_type":"tiny","hidden_size":2}`)},
+			},
+			BaseArtifact: "org/tiny:main",
+		})
+		if err != nil {
+			t.Fatalf("SaveModelWeights: %v", err)
+		}
+		if saveResp.GetArtifact() != "org/tiny-ft:main" || saveResp.GetTensorCount() != 2 || len(saveResp.GetCommit()) != 64 || !strings.HasPrefix(saveResp.GetWeightsDigest(), "sha256:") || saveResp.GetWeightsBytes() == 0 {
+			t.Fatalf("SaveModelWeights = %+v, want artifact=org/tiny-ft:main tensor_count=2 64-char non-Hub commit and weights blob metadata", saveResp)
+		}
+
+		// Verify modelstore serves the published artifact with Hub commit metadata
+		// so vxpu can compile and serve it immediately.
+		resolvedCommit, err := ws.ResolveCommit(ctx, "Org/Tiny-FT", "main")
+		if err != nil || resolvedCommit != saveResp.GetCommit() {
+			t.Fatalf("ResolveCommit = (%q, %v), want (%q, nil)", resolvedCommit, err, saveResp.GetCommit())
+		}
+		pubManifest, err := ws.GetManifest(ctx, "org/tiny-ft", saveResp.GetCommit())
+		if err != nil {
+			t.Fatalf("GetManifest(commit): %v", err)
+		}
+		if pubManifest.ArtifactType != weightstore.ArtifactWeights ||
+			pubManifest.Annotations[weightstore.AnnotationHubRepo] != "Org/Tiny-FT" ||
+			pubManifest.Annotations[weightstore.AnnotationHubRevision] != "main" {
+			t.Fatalf("published manifest metadata = %+v", pubManifest)
+		}
+		var titles []string
+		for _, l := range pubManifest.Layers {
+			titles = append(titles, l.Annotations["org.opencontainers.image.title"])
+		}
+		if strings.Join(titles, ",") != "config.json,model.safetensors,tokenizer.json" {
+			t.Fatalf("published layer titles = %v, want [config.json model.safetensors tokenizer.json]", titles)
+		}
+
+		// Reload the published artifact in a fresh session and verify bit-identical bytes.
+		sess2, err := client.CreateSession(ctx, &pb.CreateSessionRequest{Device: reqDevice})
+		if err != nil {
+			t.Fatalf("CreateSession(reload): %v", err)
+		}
+		reloaded, err := client.LoadModelWeights(ctx, &pb.LoadModelWeightsRequest{
+			SessionId: sess2.GetSessionId(),
+			Artifact:  "Org/Tiny-FT:main",
+		})
+		if err != nil {
+			t.Fatalf("LoadModelWeights(published): %v", err)
+		}
+		reloadedByName := make(map[string]uint64, len(reloaded.GetWeights()))
+		for _, item := range reloaded.GetWeights() {
+			reloadedByName[item.GetName()] = item.GetTensor().GetHandle()
+		}
+		gotReloadedOut, err := client.GetTensor(ctx, &pb.GetTensorRequest{
+			SessionId: sess2.GetSessionId(),
+			Handle:    reloadedByName["model.out"],
+		})
+		if err != nil {
+			t.Fatalf("GetTensor(reloaded model.out): %v", err)
+		}
+		if !bytes.Equal(gotReloadedOut.GetData(), gotStaged.GetData()) {
+			t.Fatalf("reloaded model.out bytes differ from saved tensor")
+		}
+		if _, err := client.CloseSession(ctx, &pb.CloseSessionRequest{SessionId: sess2.GetSessionId()}); err != nil {
+			t.Fatalf("CloseSession(reload): %v", err)
 		}
 
 		closeResp, err := client.CloseSession(ctx, &pb.CloseSessionRequest{SessionId: sid})

@@ -20,8 +20,9 @@ from __future__ import annotations
 
 import atexit
 import collections
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Callable, Generator, Mapping, Sequence
 import contextlib
+from dataclasses import dataclass
 import threading
 from typing import Any, TypeGuard, cast
 
@@ -747,6 +748,82 @@ class RemoteSession:
         req = worker_pb2.SyncRequest(session_id=self.session_id)
         self._stub.Sync(req, timeout=self._timeout)
 
+    def load_model_weights(
+        self,
+        artifact: str,
+        *,
+        tensor_names: Sequence[str] | None = None,
+    ) -> dict[str, RemoteTensor]:
+        """Loads safetensors weights from a modelstore artifact into read-only worker handles."""
+        self._require_open()
+        req = worker_pb2.LoadModelWeightsRequest(
+            session_id=self.session_id,
+            artifact=artifact,
+            tensor_names=list(tensor_names or ()),
+        )
+        resp = self._stub.LoadModelWeights(req, timeout=self._timeout)
+        return {
+            item.name: RemoteTensor.from_meta(self, item.tensor)
+            for item in resp.weights
+        }
+
+    def save_model_weights(
+        self,
+        artifact: str,
+        tensors: Mapping[str, torch.Tensor],
+        *,
+        weights_filename: str = "model.safetensors",
+        files: Mapping[str, bytes] | None = None,
+        safetensors_metadata: Mapping[str, str] | None = None,
+        annotations: Mapping[str, str] | None = None,
+        base_artifact: str = "",
+    ) -> SavedArtifact:
+        """Publishes named session tensors and metadata directly from the worker to modelstore."""
+        self._require_open()
+        named_handles: list[worker_pb2.NamedTensorHandle] = []
+        for name in sorted(tensors):
+            tensor = tensors[name]
+            if not isinstance(tensor, RemoteTensor):
+                raise TypeError(
+                    f"tensor {name!r} must be a RemoteTensor, got {type(tensor).__name__}"
+                )
+            if tensor.session is not self:
+                raise RuntimeError(f"tensor {name!r} belongs to a different remote session")
+            named_handles.append(
+                worker_pb2.NamedTensorHandle(name=name, handle=tensor.handle)
+            )
+
+        bundled = files or {}
+        req = worker_pb2.SaveModelWeightsRequest(
+            session_id=self.session_id,
+            artifact=artifact,
+            tensors=named_handles,
+            weights_filename=weights_filename,
+            files=[
+                worker_pb2.ArtifactFile(path=path, data=bundled[path])
+                for path in sorted(bundled)
+            ],
+            safetensors_metadata=[
+                worker_pb2.ArtifactAnnotation(key=k, value=v)
+                for k, v in sorted((safetensors_metadata or {}).items())
+            ],
+            annotations=[
+                worker_pb2.ArtifactAnnotation(key=k, value=v)
+                for k, v in sorted((annotations or {}).items())
+            ],
+            base_artifact=base_artifact,
+        )
+        resp = self._stub.SaveModelWeights(req, timeout=self._timeout)
+        return SavedArtifact(
+            artifact=resp.artifact,
+            digest=resp.digest,
+            commit=resp.commit,
+            tensor_count=int(resp.tensor_count),
+            total_bytes=int(resp.total_bytes),
+            weights_digest=resp.weights_digest,
+            weights_bytes=int(resp.weights_bytes),
+        )
+
     def run_op(
         self, op_name: str, args: tuple[object, ...], kwargs: Mapping[str, object], mutated_target: RemoteTensor | None = None
     ) -> object:
@@ -840,6 +917,56 @@ def sync() -> None:
     if session is None:
         raise RuntimeError("no active remote session")
     session.sync()
+
+
+@dataclass(frozen=True)
+class SavedArtifact:
+    """Metadata returned after publishing session weights to modelstore."""
+
+    artifact: str
+    digest: str
+    commit: str
+    tensor_count: int
+    total_bytes: int
+    weights_digest: str
+    weights_bytes: int
+
+
+def load_model_weights(
+    artifact: str,
+    *,
+    tensor_names: Sequence[str] | None = None,
+) -> dict[str, RemoteTensor]:
+    """Loads safetensors weights from a modelstore artifact on the active remote session."""
+    session = active_session()
+    if session is None:
+        raise RuntimeError("no active remote session")
+    return session.load_model_weights(artifact, tensor_names=tensor_names)
+
+
+def save_model_weights(
+    artifact: str,
+    tensors: Mapping[str, torch.Tensor],
+    *,
+    weights_filename: str = "model.safetensors",
+    files: Mapping[str, bytes] | None = None,
+    safetensors_metadata: Mapping[str, str] | None = None,
+    annotations: Mapping[str, str] | None = None,
+    base_artifact: str = "",
+) -> SavedArtifact:
+    """Publishes named session tensors and metadata to modelstore from the active remote session."""
+    session = active_session()
+    if session is None:
+        raise RuntimeError("no active remote session")
+    return session.save_model_weights(
+        artifact,
+        tensors,
+        weights_filename=weights_filename,
+        files=files,
+        safetensors_metadata=safetensors_metadata,
+        annotations=annotations,
+        base_artifact=base_artifact,
+    )
 
 
 atexit.register(disable)

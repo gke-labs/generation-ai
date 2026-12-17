@@ -21,6 +21,9 @@ from __future__ import annotations
 from collections.abc import Callable, Generator, Sequence
 import contextlib
 import gc
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 import os
 import struct
 import sys
@@ -31,6 +34,7 @@ import types
 from typing import TYPE_CHECKING
 import unittest
 from unittest import mock
+from urllib.parse import parse_qs, urlparse
 import zipfile
 
 if TYPE_CHECKING:
@@ -1620,6 +1624,177 @@ class TestWorkerServicerGRPC(unittest.TestCase):
                 drop_mock.assert_not_called()
         finally:
             orig_worker.close()
+
+    def test_save_model_weights_roundtrip_and_spilled_tensors(self) -> None:
+        blobs: dict[str, bytes] = {}
+
+        class _BlobUploadHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                del format, args
+
+            def do_HEAD(self) -> None:
+                sha = urlparse(self.path).path.split("/blobs/", 1)[-1].removeprefix("sha256:")
+                self.send_response(200 if sha in blobs else 404)
+                self.end_headers()
+
+            def do_POST(self) -> None:
+                parsed = urlparse(self.path)
+                body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                digest = parse_qs(parsed.query).get("digest", [""])[0]
+                sha = digest.removeprefix("sha256:")
+                if hashlib.sha256(body).hexdigest() != sha:
+                    self.send_response(400)
+                    self.end_headers()
+                    return
+                blobs[sha] = body
+                self.send_response(201)
+                self.send_header("Docker-Content-Digest", digest)
+                self.end_headers()
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), _BlobUploadHandler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            store_url = f"http://127.0.0.1:{httpd.server_port}"
+            with tempfile.TemporaryDirectory() as tmpdir:
+                blob_dir = os.path.join(tmpdir, "blobs")
+                spill_dir = os.path.join(tmpdir, "spill")
+                os.makedirs(blob_dir, exist_ok=True)
+                server, servicer = worker_server.create_server(
+                    device="cpu",
+                    keep_alive_s=0,
+                    swap_config=worker_memory.SwapConfig(
+                        device_budget_bytes=256,
+                        host_budget_bytes=0,
+                        spill_dir=spill_dir,
+                        disk_swap_bandwidth_bps=1.0,
+                    ),
+                    blob_dir=blob_dir,
+                    modelstore_url=store_url,
+                )
+                port = server.add_insecure_port("127.0.0.1:0")
+                server.start()
+                channel = grpc.insecure_channel(f"127.0.0.1:{port}")
+                stub = worker_pb2_grpc.TensorWorkerStub(channel)
+                try:
+                    sid = stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+
+                    def put(t: torch.Tensor) -> int:
+                        return int(
+                            stub.PutTensor(
+                                worker_pb2.PutTensorRequest(
+                                    session_id=sid,
+                                    shape=list(t.shape),
+                                    dtype=worker_server.dtype_to_name(t.dtype),
+                                    data=worker_server.tensor_to_bytes(t),
+                                )
+                            ).tensor.handle
+                        )
+
+                    # Large tensor spills to disk once a second tensor arrives under the 256-byte budget.
+                    w_spilled = torch.arange(128, dtype=torch.float32).reshape(16, 8)
+                    w_bf16 = torch.tensor([[1.25, -2.5], [0.5, 3.75]], dtype=torch.bfloat16)
+                    w_i64 = torch.tensor([10, -20, 30], dtype=torch.int64)
+                    w_scalar = torch.tensor(42.5, dtype=torch.float32)
+
+                    h_spilled = put(w_spilled)
+                    h_bf16 = put(w_bf16)
+                    h_i64 = put(w_i64)
+                    h_scalar = put(w_scalar)
+                    h_dropped = int(
+                        stub.RunOp(
+                            worker_pb2.RunOpRequest(
+                                session_id=sid,
+                                op="aten.mul.Scalar",
+                                args=[
+                                    worker_pb2.OpArg(tensor_handle=h_bf16),
+                                    worker_pb2.OpArg(float_val=2.0),
+                                ],
+                            )
+                        ).result.tensor.handle
+                    )
+                    h_transposed = int(
+                        stub.RunOp(
+                            worker_pb2.RunOpRequest(
+                                session_id=sid,
+                                op="aten.transpose.int",
+                                args=[
+                                    worker_pb2.OpArg(tensor_handle=h_bf16),
+                                    worker_pb2.OpArg(int_val=0),
+                                    worker_pb2.OpArg(int_val=1),
+                                ],
+                            )
+                        ).result.tensor.handle
+                    )
+                    self.assertGreaterEqual(servicer.spill_session(sid, to_disk=True), 1)
+                    self.assertEqual(
+                        servicer.memory.handle_tier(sid, h_spilled), worker_memory.Tier.DISK
+                    )
+                    self.assertEqual(
+                        servicer.memory.handle_tier(sid, h_dropped), worker_memory.Tier.DROPPED
+                    )
+                    faults_before = servicer.memory.stats().faults_from_disk
+                    remat_before = servicer.memory.stats().rematerializations
+
+                    resp = stub.SaveModelWeights(
+                        worker_pb2.SaveModelWeightsRequest(
+                            session_id=sid,
+                            artifact="myorg/tiny-lora:v1",
+                            tensors=[
+                                worker_pb2.NamedTensorHandle(name="lora.spilled", handle=h_spilled),
+                                worker_pb2.NamedTensorHandle(name="lora.bf16_t", handle=h_transposed),
+                                worker_pb2.NamedTensorHandle(name="lora.dropped", handle=h_dropped),
+                                worker_pb2.NamedTensorHandle(name="lora.i64", handle=h_i64),
+                                worker_pb2.NamedTensorHandle(name="lora.scalar", handle=h_scalar),
+                            ],
+                            safetensors_metadata=[
+                                worker_pb2.ArtifactAnnotation(key="adapter", value="lora")
+                            ],
+                        )
+                    )
+                    self.assertEqual(resp.tensor_count, 5)
+                    self.assertTrue(resp.weights_digest.startswith("sha256:"))
+                    # Disk-spilled tensors stream from disk without faulting to device,
+                    # while dropped tensors rematerialize on demand.
+                    self.assertEqual(servicer.memory.stats().faults_from_disk, faults_before)
+                    self.assertEqual(servicer.memory.stats().rematerializations, remat_before + 1)
+
+                    st_sha = resp.weights_digest.removeprefix("sha256:")
+                    st_bytes = blobs[st_sha]
+                    self.assertEqual(resp.weights_bytes, len(st_bytes))
+                    hdr_len = struct.unpack("<Q", st_bytes[:8])[0]
+                    hdr = json.loads(st_bytes[8 : 8 + hdr_len].decode("utf-8"))
+                    self.assertEqual(hdr["__metadata__"], {"adapter": "lora", "format": "pt"})
+
+                    with open(os.path.join(blob_dir, st_sha), "wb") as f:
+                        f.write(st_bytes)
+                    sid2 = stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+                    loaded = stub.LoadModelWeights(
+                        worker_pb2.LoadModelWeightsRequest(
+                            session_id=sid2,
+                            blobs=[worker_pb2.WeightBlob(sha256=st_sha, filename="adapter_model.safetensors")],
+                        )
+                    )
+                    loaded_map = {item.name: int(item.tensor.handle) for item in loaded.weights}
+                    expected = {
+                        "lora.spilled": w_spilled,
+                        "lora.bf16_t": w_bf16.transpose(0, 1).contiguous(),
+                        "lora.dropped": (w_bf16 * 2.0),
+                        "lora.i64": w_i64,
+                        "lora.scalar": w_scalar,
+                    }
+                    self.assertEqual(sorted(loaded_map), sorted(expected))
+                    for name, want_t in expected.items():
+                        got = stub.GetTensor(
+                            worker_pb2.GetTensorRequest(session_id=sid2, handle=loaded_map[name])
+                        )
+                        self.assertEqual(got.data, worker_server.tensor_to_bytes(want_t))
+                finally:
+                    channel.close()
+                    server.stop(grace=1)
+                    servicer.close()
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
 
 
 @unittest.skipUnless(_has_torch, "requires torch")

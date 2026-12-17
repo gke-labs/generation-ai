@@ -109,6 +109,7 @@ func DefaultProcesses() map[string]ProcessConfig {
 			Binary:            "python3",
 			Args:              []string{"-m", "vxpu.worker_server"},
 			Serves:            true,
+			AcceptsModelstore: true,
 			AcceptsPackageDir: true,
 			AcceptsBlobDir:    true,
 		},

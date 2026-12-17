@@ -41,6 +41,7 @@ import operator
 import os
 import re
 import struct
+import tempfile
 import threading
 import time
 from typing import Literal, Protocol, TypeGuard, TypeVar
@@ -53,7 +54,7 @@ import torch
 from torch.export.graph_signature import InputKind, OutputKind, TensorArgument
 from torch.utils import _pytree as pytree
 
-from . import aoti, mtls, plan, worker_memory, worker_pb2, worker_pb2_grpc, worker_stats, xla_runtime
+from . import aoti, modelstore, mtls, plan, worker_memory, worker_pb2, worker_pb2_grpc, worker_stats, xla_runtime
 
 MAX_MESSAGE_BYTES: int = 1024 * 1024 * 1024
 
@@ -86,6 +87,9 @@ _SAFETENSORS_DTYPES: dict[str, torch.dtype] = {
     "F8_E4M3": torch.float8_e4m3fn,
     "F8_E5M2": torch.float8_e5m2,
     "F8_E8M0": torch.float8_e8m0fnu,
+}
+_TORCH_TO_SAFETENSORS_DTYPE: dict[torch.dtype, str] = {
+    dtype: tag for tag, dtype in _SAFETENSORS_DTYPES.items()
 }
 _MEMORY_FORMATS: dict[str, torch.memory_format] = {
     name: val for name, val in vars(torch).items() if isinstance(val, torch.memory_format)
@@ -1268,6 +1272,12 @@ class _Session:
     def get_tensor(self, handle: int) -> torch.Tensor:
         return self.memory.get_resident(self.session_id, handle)
 
+    def tensor_meta(self, handle: int) -> tuple[tuple[int, ...], torch.dtype, int]:
+        return self.memory.tensor_meta(self.session_id, handle)
+
+    def read_host_tensor(self, handle: int) -> torch.Tensor:
+        return self.memory.read_host_tensor(self.session_id, handle)
+
     def enforce_budgets(self) -> None:
         self.memory.enforce_budgets()
 
@@ -2262,6 +2272,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         swap_config: worker_memory.SwapConfig | None = None,
         blob_dir: str = "",
         package_dir: str = "",
+        modelstore_url: str = "",
     ) -> None:
         self._default_device_spec: str = default_device
         self._default_device_resolved: torch.device | None = None
@@ -2270,6 +2281,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         self._idle_spill_s: float = self._memory.config.idle_spill_s
         self._blob_dir: str = blob_dir
         self._package_dir: str = package_dir
+        self._modelstore_url: str = modelstore_url
         self._lock = threading.Lock()
         self._sessions: dict[str, _Session] = {}
         self._last_rpc_activity: float = 0.0
@@ -3182,6 +3194,158 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
             tiers=tiers,
         )
 
+    def _export_scratch_dir(self) -> str | None:
+        if self._memory.config.spill_dir:
+            os.makedirs(self._memory.config.spill_dir, exist_ok=True)
+            return self._memory.config.spill_dir
+        if self._blob_dir:
+            parent = os.path.dirname(os.path.abspath(self._blob_dir))
+            if os.path.isdir(parent):
+                return parent
+        return None
+
+    def SaveModelWeights(
+        self,
+        request: worker_pb2.SaveModelWeightsRequest,
+        context: grpc.ServicerContext,
+    ) -> worker_pb2.SaveModelWeightsResponse:
+        """Streams named session handles into a safetensors blob and uploads it to modelstore."""
+        with self._use_session(request.session_id, context) as session:
+            if not self._modelstore_url:
+                context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    "worker has no modelstore configured (--modelstore)",
+                )
+            try:
+                repo_name = _target_repository(request.artifact)
+                tensor_pairs = _validate_named_tensor_handles(request.tensors)
+                st_metadata = _validate_safetensors_metadata(request.safetensors_metadata)
+                st_metadata.setdefault("format", "pt")
+            except ValueError as e:
+                context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
+
+            with tempfile.TemporaryDirectory(
+                prefix="vxpu-worker-export-", dir=self._export_scratch_dir()
+            ) as tmpdir:
+                weights_path = os.path.join(tmpdir, "weights.safetensors")
+                with session.lock:
+                    if session.closed:
+                        context.abort(
+                            grpc.StatusCode.NOT_FOUND,
+                            f"session {session.session_id!r} not found",
+                        )
+                    try:
+                        write_safetensors_file(weights_path, session, tensor_pairs, st_metadata)
+                    except KeyError as e:
+                        context.abort(grpc.StatusCode.NOT_FOUND, str(e))
+                    except ValueError as e:
+                        context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
+                    except (OSError, RuntimeError) as e:
+                        context.abort(grpc.StatusCode.INTERNAL, str(e))
+                try:
+                    digest, size = modelstore.upload_blob(
+                        self._modelstore_url, repo_name, weights_path
+                    )
+                except (OSError, RuntimeError) as e:
+                    context.abort(grpc.StatusCode.INTERNAL, str(e))
+
+        return worker_pb2.SaveModelWeightsResponse(
+            tensor_count=len(tensor_pairs),
+            weights_digest=digest,
+            weights_bytes=size,
+        )
+
+
+def _target_repository(artifact: str) -> str:
+    ref = artifact.strip()
+    repo = ref.split(":", 1)[0] if ":" in ref else ref
+    name = repo.lower()
+    if not name or any(ch in name for ch in " \t\n\r"):
+        raise ValueError(f"invalid artifact reference {artifact!r}")
+    return name
+
+
+def _validate_named_tensor_handles(
+    entries: Sequence[worker_pb2.NamedTensorHandle],
+) -> list[tuple[str, int]]:
+    if not entries:
+        raise ValueError("tensors is required")
+    seen: set[str] = set()
+    pairs: list[tuple[str, int]] = []
+    for entry in entries:
+        if not entry.name or entry.name == "__metadata__":
+            raise ValueError(f"invalid tensor name {entry.name!r}")
+        if entry.handle == 0:
+            raise ValueError(f"tensor {entry.name!r} handle must be non-zero")
+        if entry.name in seen:
+            raise ValueError(f"duplicate tensor name {entry.name!r}")
+        seen.add(entry.name)
+        pairs.append((entry.name, int(entry.handle)))
+    return pairs
+
+
+def _validate_safetensors_metadata(
+    entries: Sequence[worker_pb2.ArtifactAnnotation],
+) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for entry in entries:
+        if not entry.key:
+            raise ValueError("safetensors_metadata key must not be empty")
+        if entry.key in out:
+            raise ValueError(f"duplicate safetensors_metadata key {entry.key!r}")
+        out[entry.key] = entry.value
+    return out
+
+
+def write_safetensors_file(
+    path: str,
+    session: _Session,
+    tensors: Sequence[tuple[str, int]],
+    metadata: Mapping[str, str],
+) -> None:
+    """Streams session tensors one by one into a safetensors file without materializing all tensors in host RAM."""
+    ordered = sorted(tensors, key=lambda item: item[0])
+    header: dict[str, object] = {}
+    if metadata:
+        header["__metadata__"] = dict(sorted(metadata.items()))
+    expected_sizes: list[tuple[str, int, int]] = []
+    offset = 0
+    for name, handle in ordered:
+        shape, dtype, nbytes = session.tensor_meta(handle)
+        st_dtype = _TORCH_TO_SAFETENSORS_DTYPE.get(dtype)
+        if st_dtype is None:
+            raise ValueError(
+                f"tensor {name!r} has unsupported safetensors dtype {dtype_to_name(dtype)!r}"
+            )
+        end = offset + nbytes
+        header[name] = {
+            "dtype": st_dtype,
+            "shape": list(shape),
+            "data_offsets": [offset, end],
+        }
+        expected_sizes.append((name, handle, nbytes))
+        offset = end
+
+    header_bytes = json.dumps(header, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    if len(header_bytes) > _MAX_SAFETENSORS_HEADER_BYTES:
+        raise ValueError(
+            f"safetensors header length {len(header_bytes)} exceeds limit {_MAX_SAFETENSORS_HEADER_BYTES}"
+        )
+    sync_device(session.device, wait=True)
+    with open(path, "wb") as f:
+        f.write(struct.pack("<Q", len(header_bytes)))
+        f.write(header_bytes)
+        for name, handle, expected_nbytes in expected_sizes:
+            cpu_tensor = session.read_host_tensor(handle)
+            actual_nbytes = cpu_tensor.numel() * cpu_tensor.element_size()
+            if actual_nbytes != expected_nbytes:
+                raise RuntimeError(
+                    f"tensor {name!r} size changed during export ({actual_nbytes} != {expected_nbytes})"
+                )
+            if actual_nbytes > 0:
+                f.write((ctypes.c_char * actual_nbytes).from_address(cpu_tensor.data_ptr()))
+            del cpu_tensor
+
 
 def create_server(
     max_workers: int = 10,
@@ -3191,6 +3355,7 @@ def create_server(
     swap_config: worker_memory.SwapConfig | None = None,
     blob_dir: str = "",
     package_dir: str = "",
+    modelstore_url: str = "",
 ) -> tuple[grpc.Server, TensorWorkerServicer]:
     """Creates a configured gRPC server with the TensorWorker and Health services."""
     servicer = TensorWorkerServicer(
@@ -3199,6 +3364,7 @@ def create_server(
         swap_config=swap_config,
         blob_dir=blob_dir,
         package_dir=package_dir,
+        modelstore_url=modelstore_url,
     )
     options = [
         ("grpc.max_receive_message_length", MAX_MESSAGE_BYTES),
@@ -3299,6 +3465,11 @@ def main() -> None:
         default=2,
         help="number of upcoming CallFunction ops to prefetch asynchronously; 0 disables prefetching",
     )
+    parser.add_argument(
+        "--modelstore",
+        default="",
+        help="modelstore base URL for publishing exported session weights and metadata",
+    )
     args = parser.parse_args()
 
     swap_config = worker_memory.SwapConfig(
@@ -3322,6 +3493,7 @@ def main() -> None:
         swap_config=swap_config,
         blob_dir=args.blob_dir,
         package_dir=package_dir,
+        modelstore_url=args.modelstore,
     )
     bind_addr = f"{args.host}:{args.port}"
     port = mtls.bind_port(server, bind_addr, server_mtls)

@@ -1105,6 +1105,17 @@ drops, and faults or rematerializations). `vxpu-router` queries active worker
 endpoints via `GetWorkerStatus` with a bounded timeout to surface live worker
 occupancy on `RouterStatus` and the management UI landing page.
 
+Clients publish fine-tuned checkpoints and adapters back to `modelstore`
+through `SaveModelWeights` without downloading weight bytes through the client
+or `vxpu-router`. `vxpu-router` validates the target reference and metadata,
+resolves any non-weight files inherited from a base artifact, and asks
+`TensorWorker` to export only the requested tensor handles. `TensorWorker`
+streams each tensor from its current memory tier into a single safetensors file
+on local scratch storage and uploads that blob directly to `modelstore`.
+`vxpu-router` then uploads any bundled metadata files, records a deterministic
+non-Hub commit hash, and writes the weights manifest so `vxpu` can compile and
+serve the published artifact immediately or reload it in a later session.
+
 **PyTorch/XLA backend for Cloud TPUs (#1142).** `worker_server.py` imports
 `torch_xla` lazily when a session requests an XLA or TPU device or when the
 worker selects a default device on a host without CUDA. CPU and CUDA hosts load

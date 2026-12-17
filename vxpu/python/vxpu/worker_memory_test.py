@@ -26,8 +26,9 @@ from pathlib import Path
 import struct
 import tempfile
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 import unittest
+from unittest import mock
 
 if TYPE_CHECKING:
     import grpc
@@ -1390,6 +1391,57 @@ class TestWorkerTieredSwapping(unittest.TestCase):
                 channel.close()
                 server.stop(grace=1)
                 servicer.close()
+
+    def test_read_host_tensor_syncs_ready_event_for_shared_and_private_entries(self) -> None:
+        mgr = worker_memory.TensorMemoryManager(worker_memory.SwapConfig())
+        try:
+            priv_t = torch.tensor([1.0, 2.0, 3.0], dtype=torch.float32)
+            shared_t = torch.tensor([4.0, 5.0, 6.0], dtype=torch.float32)
+            with tempfile.TemporaryDirectory(prefix="vxpu-read-host-sync-") as blob_tmp:
+                sha = _write_safetensors(Path(blob_tmp), {"w": shared_t})
+                src = worker_memory.WeightSource(
+                    blob_sha256=sha,
+                    blob_path=str(Path(blob_tmp) / sha),
+                    tensor_name="w",
+                    shape=tuple(shared_t.shape),
+                    dtype=shared_t.dtype,
+                    data_offset=0,
+                    nbytes=shared_t.numel() * shared_t.element_size(),
+                )
+                mgr.store("s1", 1, priv_t)
+                mgr.store_shared_weight("s1", 2, src, torch.device("cpu"))
+
+                priv_event = cast("torch.cuda.Event", object())
+                shared_event = cast("torch.cuda.Event", object())
+                priv_entry = mgr._entries[("s1", 1)]  # pyright: ignore[reportPrivateUsage]
+                shared_entry = mgr._entries[("s1", 2)]  # pyright: ignore[reportPrivateUsage]
+                priv_entry.ready_event = priv_event
+                assert shared_entry.shared is not None
+                shared_entry.shared.tensor = shared_t
+                shared_entry.shared.ready_event = shared_event
+
+                synced: list[tuple[object, torch.Tensor, bool]] = []
+
+                def record_sync(event: object, tensor: torch.Tensor) -> None:
+                    # Sync must run outside mgr._lock so concurrent memory operations are not blocked.
+                    acquired = mgr._lock.acquire(blocking=False)  # pyright: ignore[reportPrivateUsage]
+                    if acquired:
+                        mgr._lock.release()  # pyright: ignore[reportPrivateUsage]
+                    synced.append((event, tensor, acquired))
+
+                with mock.patch.object(worker_memory, "_sync_ready_event", side_effect=record_sync):
+                    got_priv = mgr.read_host_tensor("s1", 1)
+                    got_shared = mgr.read_host_tensor("s1", 2)
+
+                self.assertTrue(torch.equal(got_priv, priv_t))
+                self.assertTrue(torch.equal(got_shared, shared_t))
+                self.assertEqual(len(synced), 2)
+                self.assertIs(synced[0][0], priv_event)
+                self.assertTrue(synced[0][2])
+                self.assertIs(synced[1][0], shared_event)
+                self.assertTrue(synced[1][2])
+        finally:
+            mgr.close()
 
 
 def _define_prefetch_chain(
