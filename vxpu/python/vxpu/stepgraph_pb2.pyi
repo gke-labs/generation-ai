@@ -17,7 +17,7 @@ from google.protobuf.internal import enum_type_wrapper as _enum_type_wrapper
 from google.protobuf import descriptor as _descriptor
 from google.protobuf import message as _message
 from collections.abc import Iterable as _Iterable, Mapping as _Mapping
-from typing import ClassVar as _ClassVar, Optional as _Optional, Union as _Union
+from typing import Any as _Any, ClassVar as _ClassVar, Optional as _Optional, Union as _Union
 
 DESCRIPTOR: _descriptor.FileDescriptor
 
@@ -62,7 +62,7 @@ class StepGraphDescription(_message.Message):
     inputs: _containers.RepeatedScalarFieldContainer[str]
     outputs: _containers.RepeatedCompositeFieldContainer[ValueRef]
     host_mappings: _containers.RepeatedCompositeFieldContainer[HostMapping]
-    def __init__(self, nodes: _Optional[_Iterable[_Union[StepNode, _Mapping]]] = ..., inputs: _Optional[_Iterable[str]] = ..., outputs: _Optional[_Iterable[_Union[ValueRef, _Mapping]]] = ..., host_mappings: _Optional[_Iterable[_Union[HostMapping, _Mapping]]] = ...) -> None: ...
+    def __init__(self, nodes: _Optional[_Iterable[_Union[StepNode, _Mapping[_Any, _Any]]]] = ..., inputs: _Optional[_Iterable[str]] = ..., outputs: _Optional[_Iterable[_Union[ValueRef, _Mapping[_Any, _Any]]]] = ..., host_mappings: _Optional[_Iterable[_Union[HostMapping, _Mapping[_Any, _Any]]]] = ...) -> None: ...
 
 class HostMapping(_message.Message):
     __slots__ = ("name", "file_backed")
@@ -90,7 +90,7 @@ class StepNode(_message.Message):
     host: HostCall
     execution: Execution
     answer: Answer
-    def __init__(self, name: _Optional[str] = ..., kind: _Optional[str] = ..., layers: _Optional[_Iterable[int]] = ..., reads: _Optional[_Iterable[_Union[ValueRef, _Mapping]]] = ..., writes: _Optional[_Iterable[str]] = ..., host: _Optional[_Union[HostCall, _Mapping]] = ..., execution: _Optional[_Union[Execution, str]] = ..., answer: _Optional[_Union[Answer, str]] = ...) -> None: ...
+    def __init__(self, name: _Optional[str] = ..., kind: _Optional[str] = ..., layers: _Optional[_Iterable[int]] = ..., reads: _Optional[_Iterable[_Union[ValueRef, _Mapping[_Any, _Any]]]] = ..., writes: _Optional[_Iterable[str]] = ..., host: _Optional[_Union[HostCall, _Mapping[_Any, _Any]]] = ..., execution: _Optional[_Union[Execution, str]] = ..., answer: _Optional[_Union[Answer, str]] = ...) -> None: ...
 
 class HostCall(_message.Message):
     __slots__ = ("collection", "index")
@@ -118,7 +118,7 @@ class ValueRef(_message.Message):
     resident: str
     edge: EdgeRef
     host_mapping: str
-    def __init__(self, input: _Optional[str] = ..., resident: _Optional[str] = ..., edge: _Optional[_Union[EdgeRef, _Mapping]] = ..., host_mapping: _Optional[str] = ...) -> None: ...
+    def __init__(self, input: _Optional[str] = ..., resident: _Optional[str] = ..., edge: _Optional[_Union[EdgeRef, _Mapping[_Any, _Any]]] = ..., host_mapping: _Optional[str] = ...) -> None: ...
 
 class StepPlan(_message.Message):
     __slots__ = ("nodes", "release_host_mappings", "stats")
@@ -128,7 +128,7 @@ class StepPlan(_message.Message):
     nodes: _containers.RepeatedCompositeFieldContainer[NodePlan]
     release_host_mappings: _containers.RepeatedScalarFieldContainer[str]
     stats: StepPlanExecutionStats
-    def __init__(self, nodes: _Optional[_Iterable[_Union[NodePlan, _Mapping]]] = ..., release_host_mappings: _Optional[_Iterable[str]] = ..., stats: _Optional[_Union[StepPlanExecutionStats, _Mapping]] = ...) -> None: ...
+    def __init__(self, nodes: _Optional[_Iterable[_Union[NodePlan, _Mapping[_Any, _Any]]]] = ..., release_host_mappings: _Optional[_Iterable[str]] = ..., stats: _Optional[_Union[StepPlanExecutionStats, _Mapping[_Any, _Any]]] = ...) -> None: ...
 
 class HostMappingReleaseStats(_message.Message):
     __slots__ = ("mapping", "bytes_before", "bytes_after", "errno")
@@ -146,7 +146,7 @@ class StepPlanExecutionStats(_message.Message):
     __slots__ = ("host_mappings",)
     HOST_MAPPINGS_FIELD_NUMBER: _ClassVar[int]
     host_mappings: _containers.RepeatedCompositeFieldContainer[HostMappingReleaseStats]
-    def __init__(self, host_mappings: _Optional[_Iterable[_Union[HostMappingReleaseStats, _Mapping]]] = ...) -> None: ...
+    def __init__(self, host_mappings: _Optional[_Iterable[_Union[HostMappingReleaseStats, _Mapping[_Any, _Any]]]] = ...) -> None: ...
 
 class NodeExecutionStats(_message.Message):
     __slots__ = ("device_time_ms", "sample_count")
@@ -166,7 +166,7 @@ class NodePlan(_message.Message):
     stream: Stream
     waits: _containers.RepeatedScalarFieldContainer[str]
     stats: NodeExecutionStats
-    def __init__(self, name: _Optional[str] = ..., stream: _Optional[_Union[Stream, str]] = ..., waits: _Optional[_Iterable[str]] = ..., stats: _Optional[_Union[NodeExecutionStats, _Mapping]] = ...) -> None: ...
+    def __init__(self, name: _Optional[str] = ..., stream: _Optional[_Union[Stream, str]] = ..., waits: _Optional[_Iterable[str]] = ..., stats: _Optional[_Union[NodeExecutionStats, _Mapping[_Any, _Any]]] = ...) -> None: ...
 
 class StepGraphBox(_message.Message):
     __slots__ = ("x", "y", "width", "height")
@@ -208,7 +208,7 @@ class StepGraphNode(_message.Message):
     depth: int
     measured_time_ms: float
     box: StepGraphBox
-    def __init__(self, name: _Optional[str] = ..., stream: _Optional[_Union[Stream, str]] = ..., waits: _Optional[_Iterable[str]] = ..., kind: _Optional[str] = ..., execution: _Optional[_Union[Execution, str]] = ..., answer: _Optional[_Union[Answer, str]] = ..., depth: _Optional[int] = ..., measured_time_ms: _Optional[float] = ..., box: _Optional[_Union[StepGraphBox, _Mapping]] = ...) -> None: ...
+    def __init__(self, name: _Optional[str] = ..., stream: _Optional[_Union[Stream, str]] = ..., waits: _Optional[_Iterable[str]] = ..., kind: _Optional[str] = ..., execution: _Optional[_Union[Execution, str]] = ..., answer: _Optional[_Union[Answer, str]] = ..., depth: _Optional[int] = ..., measured_time_ms: _Optional[float] = ..., box: _Optional[_Union[StepGraphBox, _Mapping[_Any, _Any]]] = ...) -> None: ...
 
 class StepGraphEdge(_message.Message):
     __slots__ = ("to", "crosses_cards", "crosses_streams", "path", "points")
@@ -223,7 +223,7 @@ class StepGraphEdge(_message.Message):
     crosses_streams: bool
     path: str
     points: _containers.RepeatedCompositeFieldContainer[StepGraphPoint]
-    def __init__(self, to: _Optional[str] = ..., crosses_cards: _Optional[bool] = ..., crosses_streams: _Optional[bool] = ..., path: _Optional[str] = ..., points: _Optional[_Iterable[_Union[StepGraphPoint, _Mapping]]] = ..., **kwargs) -> None: ...
+    def __init__(self, to: _Optional[str] = ..., crosses_cards: _Optional[bool] = ..., crosses_streams: _Optional[bool] = ..., path: _Optional[str] = ..., points: _Optional[_Iterable[_Union[StepGraphPoint, _Mapping[_Any, _Any]]]] = ..., **kwargs) -> None: ...
 
 class StepGraphLayer(_message.Message):
     __slots__ = ("depth", "node_names", "y")
@@ -283,4 +283,4 @@ class StepPlanGraph(_message.Message):
     width: float
     height: float
     edge_crossings: int
-    def __init__(self, nodes: _Optional[_Iterable[_Union[StepGraphNode, _Mapping]]] = ..., layers: _Optional[_Iterable[_Union[StepGraphLayer, _Mapping]]] = ..., streams: _Optional[_Iterable[_Union[StepStreamGroup, _Mapping]]] = ..., edges: _Optional[_Iterable[_Union[StepGraphEdge, _Mapping]]] = ..., total_waits: _Optional[int] = ..., total_crossings: _Optional[int] = ..., measured_nodes: _Optional[int] = ..., total_measured_time_ms: _Optional[float] = ..., unmatched_waits: _Optional[_Iterable[_Union[UnmatchedWait, _Mapping]]] = ..., unmatched_nodes: _Optional[_Iterable[str]] = ..., width: _Optional[float] = ..., height: _Optional[float] = ..., edge_crossings: _Optional[int] = ...) -> None: ...
+    def __init__(self, nodes: _Optional[_Iterable[_Union[StepGraphNode, _Mapping[_Any, _Any]]]] = ..., layers: _Optional[_Iterable[_Union[StepGraphLayer, _Mapping[_Any, _Any]]]] = ..., streams: _Optional[_Iterable[_Union[StepStreamGroup, _Mapping[_Any, _Any]]]] = ..., edges: _Optional[_Iterable[_Union[StepGraphEdge, _Mapping[_Any, _Any]]]] = ..., total_waits: _Optional[int] = ..., total_crossings: _Optional[int] = ..., measured_nodes: _Optional[int] = ..., total_measured_time_ms: _Optional[float] = ..., unmatched_waits: _Optional[_Iterable[_Union[UnmatchedWait, _Mapping[_Any, _Any]]]] = ..., unmatched_nodes: _Optional[_Iterable[str]] = ..., width: _Optional[float] = ..., height: _Optional[float] = ..., edge_crossings: _Optional[int] = ...) -> None: ...
