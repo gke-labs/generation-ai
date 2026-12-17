@@ -597,8 +597,46 @@ class EngineTensorWorkerConvergenceTest(unittest.TestCase):
                 h2 = eng.session_handles(s2)
 
                 # Serving parity on split-decode compiled package through TensorWorker.
-                got_tokens = [tok for ev in eng.generate(s1, prompt, 3, params) for tok in ev["token_ids"]]
+                with mock.patch.object(
+                    servicer,
+                    "call_compiled_function_local",
+                    wraps=servicer.call_compiled_function_local,
+                ) as spy_compiled:
+                    got_tokens = [tok for ev in eng.generate(s1, prompt, 3, params) for tok in ev["token_ids"]]
                 self.assertEqual(got_tokens, ref_tokens)
+                self.assertGreater(spy_compiled.call_count, 0)
+                self.assertFalse(hasattr(worker_server._AOTIPackageFunction, "call_unpacked"))  # pyright: ignore[reportPrivateUsage]
+
+                # Compiled segments reuse Engine.weight_handles across torch.nn.Parameter wrappers
+                # without registering duplicate weight handles in _worker_model_session_id.
+                weight_handle_set = set(eng.weight_handles.values())
+                weight_views = {
+                    segments.tensor_view_key(t)
+                    for name, t in eng.shared.items()
+                    if name in eng.weight_handles
+                }
+                model_sid: str = eng._worker_model_session_id  # pyright: ignore[reportPrivateUsage]
+                used_pinned: set[int] = set()
+                for call in spy_compiled.call_args_list:
+                    pinned_arg = call.args[2]
+                    used_pinned.update(h for h in pinned_arg if h > 0)
+                used_weight_handles = {
+                    h
+                    for h in used_pinned
+                    if segments.tensor_view_key(servicer.memory.get_resident_entry(model_sid, h).tensor)
+                    in weight_views
+                }
+                self.assertGreater(len(used_weight_handles), 0)
+                self.assertTrue(used_weight_handles.issubset(weight_handle_set))
+                extra_model_handles = set(servicer.memory.session_handles(model_sid)) - weight_handle_set
+                for h in extra_model_handles:
+                    self.assertNotIn(
+                        segments.tensor_view_key(servicer.memory.get_resident_entry(model_sid, h).tensor),
+                        weight_views,
+                    )
+                s1_stats = stub.GetSessionStats(worker_pb2.GetSessionStatsRequest(session_id=s1))
+                s1_fn_counts = {f.name: f.call_count for f in s1_stats.functions}
+                self.assertGreater(s1_fn_counts.get("decode", 0), 0)
 
                 # Switch to s2 and back to s1 to exercise split-decode resident KV rebind with zero deadlock.
                 got_s2 = [tok for ev in eng.generate(s2, [2, 3, 4, 5], 2, params) for tok in ev["token_ids"]]

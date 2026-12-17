@@ -1326,6 +1326,17 @@ class TestWorkerServicerGRPC(unittest.TestCase):
         torch.testing.assert_close(self._get_tensor(sid, call1.outputs[1].handle), expected * 2.0)
         torch.testing.assert_close(self._get_tensor(sid, h_cache), expected)
 
+        # In-process call_compiled_function_local reuses pinned handles and enforces read-only inputs.
+        with self.assertRaises(worker_server._ReadOnlyTensorError):  # pyright: ignore[reportPrivateUsage]
+            self.servicer.call_compiled_function_local(sid, fn.handle, (0, h_w, h_b, h_b), [x])
+        local_out = self.servicer.call_compiled_function_local(
+            sid, fn.handle, (0, h_w, h_b, h_cache), [x]
+        )
+        assert isinstance(local_out, tuple)
+        torch.testing.assert_close(local_out[0], expected)
+        torch.testing.assert_close(local_out[1], expected * 2.0)
+        torch.testing.assert_close(self._get_tensor(sid, h_cache), expected * 2.0)
+
         # Device mismatch and absent VXPU_MUTATED_INPUTS metadata both fail closed.
         with mock.patch.object(
             aoti, "load_package_metadata", return_value={"AOTI_DEVICE_KEY": "cuda"}
@@ -1460,13 +1471,7 @@ class TestWorkerServicerGRPC(unittest.TestCase):
 
         h_step = self.servicer.register_step_function(sid, "decode", _step_with_rebind, protect=True)
 
-        # Both in-process invoke_serving_step and gRPC CallFunction succeed without deadlock.
-        with engine_lock:
-            local_out = self.servicer.invoke_serving_step(
-                sid, h_step, torch.tensor([[2]]), torch.tensor([3])
-            )
-        torch.testing.assert_close(local_out, torch.tensor([[5.0]]))
-
+        # gRPC CallFunction re-enters session.lock via rebind_tensor without deadlock and records stats.
         h_ids = self._put_tensor(sid, torch.tensor([[4]], dtype=torch.long)).handle
         h_pos = self._put_tensor(sid, torch.tensor([6], dtype=torch.long)).handle
         rpc_out = self.stub.CallFunction(
@@ -1475,7 +1480,12 @@ class TestWorkerServicerGRPC(unittest.TestCase):
         torch.testing.assert_close(self._get_tensor(sid, rpc_out.outputs[0].handle), torch.tensor([[10.0]]))
         torch.testing.assert_close(self._get_tensor(sid, h_kv), rebound_kv)
 
-        # Both in-process invoke_serving_step and gRPC CallFunction record into GetSessionStats.
+        # Both in-process record_function_call and gRPC CallFunction record into GetSessionStats.
+        local_timer = worker_stats.OpTimer(torch.device("cpu"))
+        local_timer.stop()
+        with engine_lock:
+            self.servicer.record_function_call(sid, h_step, "decode", local_timer)
+
         # GetSessionStats must also stay read-only: it succeeds while engine_lock is
         # held (for example during an active generation turn) and does not advance
         # servicer.rpc_activity() or session.last_used.
@@ -2239,9 +2249,9 @@ class TestWorkerServicerXLA(unittest.TestCase):
                     self._get_tensor(stub, sid, sum_op.result.tensor.handle), expected_y * 2.0
                 )
 
-                # Local call_unpacked and VXPU_MUTATED_INPUTS extra_file metadata work cleanly.
-                _, local_fn = servicer.load_compiled_function_local(sid, pkg_dir, "meta_mut")
-                local_out = local_fn.call_unpacked(x, w)
+                # Local call_compiled_function_local and VXPU_MUTATED_INPUTS extra_file metadata work cleanly.
+                local_handle = servicer.load_compiled_function_local(sid, pkg_dir, "meta_mut")
+                local_out = servicer.call_compiled_function_local(sid, local_handle, (0, 0), [x, w])
                 self.assertIsInstance(local_out, torch.Tensor)
                 assert isinstance(local_out, torch.Tensor)
                 torch.testing.assert_close(local_out, x + w)

@@ -1044,16 +1044,9 @@ class _AOTIPackageFunction:
             return tuple(range(self.num_inputs))
         return tuple(sorted(self.mutated_inputs))
 
-    def call_unpacked(self, *args: object) -> object:
-        """Invokes the compiled package on tensor inputs and unflattens outputs."""
-        loader = self._loader
-        if loader is None:
-            raise RuntimeError(f"compiled function {self.name!r} has been closed")
-        flat_args, _ = pytree.tree_flatten(args)
-        tensor_inputs = [arg for arg in flat_args if isinstance(arg, torch.Tensor)]
-        with torch.no_grad():
-            raw_outputs = loader.run(tensor_inputs)
-        return pytree.tree_unflatten(raw_outputs, self._out_spec)
+    def unflatten_outputs(self, outputs: Sequence[worker_memory.ResidentTensor]) -> object:
+        """Unflattens executed output entries back into the compiled graph's return pytree."""
+        return pytree.tree_unflatten([entry.tensor for entry in outputs], self._out_spec)
 
     def validate_inputs(
         self,
@@ -1097,6 +1090,7 @@ class _XLAPackageFunction:
     num_outputs: int
     mutated_inputs: frozenset[int]
     in_spec: pytree.TreeSpec
+    _out_spec: pytree.TreeSpec
     output_input_aliases: tuple[frozenset[int], ...]
     _compiled: Callable[..., object] | None
     deterministic: bool = False
@@ -1109,22 +1103,15 @@ class _XLAPackageFunction:
     def aliased_output_indices(self) -> frozenset[int]:
         return frozenset(idx for idx, srcs in enumerate(self.output_input_aliases) if srcs)
 
+    def unflatten_outputs(self, outputs: Sequence[worker_memory.ResidentTensor]) -> object:
+        """Unflattens executed output entries back into the compiled graph's return pytree."""
+        return pytree.tree_unflatten([entry.tensor for entry in outputs], self._out_spec)
+
     def validate_inputs(self, inputs: Sequence[worker_memory.ResidentTensor]) -> None:
         """Checks compiled liveness, arity, and read-only constraints before prepare_mutation runs."""
         if self._compiled is None:
             raise RuntimeError(f"compiled function {self.name!r} has been closed")
         _check_package_read_only_inputs(self.name, self.num_inputs, self.mutated_inputs, inputs)
-
-    def call_unpacked(self, *args: object) -> object:
-        """Invokes the compiled XLA program on tensor inputs and returns its output structure."""
-        compiled = self._compiled
-        if compiled is None:
-            raise RuntimeError(f"compiled function {self.name!r} has been closed")
-        flat_args, _ = pytree.tree_flatten(args)
-        tensor_inputs = [arg for arg in flat_args if isinstance(arg, torch.Tensor)]
-        args_obj, kwargs_obj = _unflatten_call_args(self.name, self.in_spec, tensor_inputs)
-        with torch.no_grad():
-            return compiled(*args_obj, **kwargs_obj)
 
     def execute(
         self,
@@ -1240,7 +1227,7 @@ class _Session:
     last_used: float = field(default_factory=time.monotonic)
     active_rpcs: int = 0
     closed: bool = False
-    lock: threading.Lock = field(default_factory=threading.Lock)
+    lock: threading.RLock = field(default_factory=threading.RLock)
 
     def touch(self) -> None:
         self.last_used = time.monotonic()
@@ -2071,7 +2058,7 @@ def _validate_xla_exported_program(
     ep: torch.export.ExportedProgram,
     package_key: str,
     extra_files: Mapping[str, object],
-) -> tuple[pytree.TreeSpec, int, int, frozenset[int], tuple[frozenset[int], ...]]:
+) -> tuple[pytree.TreeSpec, pytree.TreeSpec, int, int, frozenset[int], tuple[frozenset[int], ...]]:
     """Validates an ExportedProgram signature and extracts mutation and aliasing metadata."""
     in_spec, out_spec = ep.call_spec.in_spec, ep.call_spec.out_spec
     if in_spec is None or out_spec is None:
@@ -2100,7 +2087,7 @@ def _validate_xla_exported_program(
             raise ValueError(f"invalid {aoti.MUTATED_INPUTS_METADATA_KEY} metadata type {type(raw_meta).__name__}")
         parsed = aoti.parse_mutated_inputs({aoti.MUTATED_INPUTS_METADATA_KEY: meta_str}, num_inputs)
         mutated = mutated | (parsed or frozenset())
-    return in_spec, num_inputs, out_spec.num_leaves, mutated, _output_input_aliases(ep)
+    return in_spec, out_spec, num_inputs, out_spec.num_leaves, mutated, _output_input_aliases(ep)
 
 
 def _compile_xla_exported_program(
@@ -2137,7 +2124,7 @@ def _load_xla_compiled_function(
     _ensure_vxpu_ops_loaded()
     extra_files: dict[str, object] = {aoti.MUTATED_INPUTS_METADATA_KEY: None}
     ep = torch.export.load(pt2_path, extra_files=extra_files)
-    in_spec, num_inputs, num_outputs, mutated, output_aliases = _validate_xla_exported_program(
+    in_spec, out_spec, num_inputs, num_outputs, mutated, output_aliases = _validate_xla_exported_program(
         ep, package_key, extra_files
     )
     return _XLAPackageFunction(
@@ -2146,6 +2133,7 @@ def _load_xla_compiled_function(
         num_outputs=num_outputs,
         mutated_inputs=mutated,
         in_spec=in_spec,
+        _out_spec=out_spec,
         output_input_aliases=output_aliases,
         _compiled=_compile_xla_exported_program(ep, device),
     )
@@ -2725,61 +2713,6 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
             num_outputs=fn.num_outputs,
         )
 
-    def _run_serving_step_rpc(
-        self,
-        session: _Session,
-        handle: int,
-        fn_name: str,
-        label: str,
-        step_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
-        in0: torch.Tensor,
-        in1: torch.Tensor,
-        free_handles: Sequence[int],
-        context: grpc.ServicerContext,
-    ) -> worker_pb2.CallFunctionResponse:
-        # _use_session already holds session.engine_lock (when present), so
-        # running step_fn outside session.lock keeps lock order engine_lock ->
-        # session.lock while preventing concurrent close or KV mutation races.
-        err: tuple[grpc.StatusCode, str] | None = None
-        logits: torch.Tensor | None = None
-        timer = worker_stats.OpTimer(session.device)
-        try:
-            with torch.no_grad():
-                logits = step_fn(in0, in1)
-            timer.stop()
-        except KeyError as e:
-            err = (grpc.StatusCode.NOT_FOUND, str(e))
-        except (TypeError, ValueError, IndexError) as e:
-            err = (grpc.StatusCode.INVALID_ARGUMENT, f"function {label}: {e}")
-        except (OSError, RuntimeError) as e:
-            err = (grpc.StatusCode.INTERNAL, f"function {label}: {e}")
-        finally:
-            del in0, in1
-
-        if err is not None:
-            with session.lock:
-                if not session.closed:
-                    session.enforce_budgets()
-            context.abort(err[0], err[1])
-        assert logits is not None
-
-        with session.lock:
-            if session.closed:
-                session.enforce_budgets()
-                context.abort(grpc.StatusCode.NOT_FOUND, f"session {session.session_id!r} not found")
-            try:
-                with _rollback_handles(session) as created:
-                    if free_handles:
-                        session.free_handles(list(free_handles))
-                    meta = session.store_tensor(logits, enforce_budget=False, read_only=False)
-                    created.append(int(meta.handle))
-                    del logits
-                    session.enforce_budgets()
-                    session.stats.commit_call(handle, fn_name, timer)
-            except (OSError, RuntimeError) as e:
-                context.abort(grpc.StatusCode.INTERNAL, f"function {label}: {e}")
-        return worker_pb2.CallFunctionResponse(outputs=[meta])
-
     def CallFunction(
         self,
         request: worker_pb2.CallFunctionRequest,
@@ -2809,56 +2742,34 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                         request.free_handles, session.protected_handles, "tensor", context
                     )
                 input_handles = [int(handle) for handle in request.input_handles]
-                if isinstance(fn, _ServingStepFunction):
-                    # Release session.lock before running step_fn so rebind_tensor
-                    # and prepare_mutation_local do not self-deadlock on session.lock.
-                    step_fn = fn.step_fn
-                    if step_fn is None:
-                        context.abort(
-                            grpc.StatusCode.INTERNAL,
-                            f"function {label}: serving step function has been closed",
-                        )
-                    assert step_fn is not None
-                    try:
-                        with session.pin_handles(input_handles, enforce_on_exit=False):
-                            in0 = session.get_tensor_entry(input_handles[0]).tensor
-                            in1 = session.get_tensor_entry(input_handles[1]).tensor
-                    except KeyError as e:
-                        context.abort(grpc.StatusCode.NOT_FOUND, str(e))
-                    except (OSError, RuntimeError) as e:
-                        context.abort(grpc.StatusCode.INTERNAL, f"function {label}: {e}")
-                else:
-                    can_record = (
-                        fn.deterministic
-                        and session.can_rematerialize()
-                        and not ({int(h) for h in request.free_handles}.intersection(input_handles))
-                    )
-                    try:
-                        with _rollback_handles(session) as created:
-                            with session.call_prefetcher(input_handles) as prefetcher:
-                                outputs, timer = _execute_call_function(
-                                    session,
-                                    fn,
-                                    label,
-                                    input_handles,
-                                    request.free_handles,
-                                    prefetcher,
-                                    can_record,
-                                    created,
-                                )
-                            session.stats.commit_call(int(request.handle), fn.name, timer)
-                    except KeyError as e:
-                        context.abort(grpc.StatusCode.NOT_FOUND, str(e))
-                    except _ReadOnlyTensorError as e:
-                        context.abort(grpc.StatusCode.FAILED_PRECONDITION, f"function {label}: {e}")
-                    except (TypeError, ValueError, IndexError) as e:
-                        context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"function {label}: {e}")
-                    except (OSError, RuntimeError) as e:
-                        context.abort(grpc.StatusCode.INTERNAL, f"function {label}: {e}")
-                    return worker_pb2.CallFunctionResponse(outputs=outputs)
-            return self._run_serving_step_rpc(
-                session, int(request.handle), fn.name, label, step_fn, in0, in1, request.free_handles, context
-            )
+                can_record = (
+                    fn.deterministic
+                    and session.can_rematerialize()
+                    and not ({int(h) for h in request.free_handles}.intersection(input_handles))
+                )
+                try:
+                    with _rollback_handles(session) as created:
+                        with session.call_prefetcher(input_handles) as prefetcher:
+                            outputs, timer = _execute_call_function(
+                                session,
+                                fn,
+                                label,
+                                input_handles,
+                                request.free_handles,
+                                prefetcher,
+                                can_record,
+                                created,
+                            )
+                        session.stats.commit_call(int(request.handle), fn.name, timer)
+                except KeyError as e:
+                    context.abort(grpc.StatusCode.NOT_FOUND, str(e))
+                except _ReadOnlyTensorError as e:
+                    context.abort(grpc.StatusCode.FAILED_PRECONDITION, f"function {label}: {e}")
+                except (TypeError, ValueError, IndexError) as e:
+                    context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"function {label}: {e}")
+                except (OSError, RuntimeError) as e:
+                    context.abort(grpc.StatusCode.INTERNAL, f"function {label}: {e}")
+                return worker_pb2.CallFunctionResponse(outputs=outputs)
 
     def FreeFunctions(
         self,
@@ -3100,7 +3011,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         name: str = "",
         *,
         protect: bool = False,
-    ) -> tuple[int, CompiledPackageFunction]:
+    ) -> int:
         """Loads a compiled .pt2 package and registers it as a session function handle."""
         with self._use_session_local(session_id) as session:
             fn = load_compiled_function(package_dir, package_key.strip(), name, session.device)
@@ -3111,7 +3022,56 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                 handle = session.store_function(fn)
                 if protect:
                     session.protected_functions.add(handle)
-                return handle, fn
+                return handle
+
+    def call_compiled_function_local(
+        self,
+        session_id: str,
+        handle: int,
+        pinned_handles: Sequence[int],
+        dynamic_tensors: Sequence[torch.Tensor],
+    ) -> object:
+        """Executes a compiled .pt2 session function through TensorWorker's function contract.
+
+        Entries greater than 0 in pinned_handles resolve zero-copy from TensorMemoryManager
+        with their read-only flags validated against the package's mutated-input metadata.
+        Zero entries consume consecutive dynamic_tensors. Avoids CUDA event allocation and
+        synchronization so callers can capture the invocation into a CUDA graph.
+        """
+        with self._locked_session_local(session_id) as session:
+            fn = session.functions.get(int(handle))
+            if not isinstance(fn, (_AOTIPackageFunction, _XLAPackageFunction)):
+                raise KeyError(
+                    f"compiled function handle {handle} not found in session {session_id!r}"
+                )
+            expected_dyn = sum(1 for h in pinned_handles if h == 0)
+            if expected_dyn != len(dynamic_tensors):
+                raise ValueError(
+                    f"function {fn.name!r} expected {expected_dyn} dynamic tensors, "
+                    f"got {len(dynamic_tensors)}"
+                )
+            resolved = iter(
+                self._memory.get_resident_entries(
+                    session_id, [h for h in pinned_handles if h > 0]
+                )
+            )
+            dyn_iter = iter(dynamic_tensors)
+            inputs = [
+                next(resolved) if h > 0 else worker_memory.ResidentTensor(next(dyn_iter))
+                for h in pinned_handles
+            ]
+            fn.validate_inputs(inputs)
+            if fn.mutates_input_slots and self._memory.has_lineage():
+                mutated = [
+                    pinned_handles[slot]
+                    for slot in fn.mutates_input_slots
+                    if slot < len(pinned_handles)
+                    and pinned_handles[slot] > 0
+                    and not inputs[slot].read_only
+                ]
+                if mutated:
+                    session.prepare_mutation(mutated)
+            return fn.unflatten_outputs(fn.execute(inputs))
 
     def register_step_function(
         self,
@@ -3176,34 +3136,21 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                 )
             return _named_metas(weight_handles), _named_metas(kv_handles), functions
 
-    def invoke_serving_step(
+    def record_function_call(
         self,
         session_id: str,
         handle: int,
-        input_ids: torch.Tensor,
-        cache_position: torch.Tensor,
-    ) -> torch.Tensor:
-        """Executes a registered serving step function in-process outside session.lock."""
-        with self._use_session_local(session_id) as session:
-            with session.lock:
-                if session.closed:
-                    raise KeyError(f"session {session_id!r} not found")
-                fn = session.functions.get(int(handle))
-                if not isinstance(fn, _ServingStepFunction) or fn.step_fn is None:
-                    raise KeyError(
-                        f"serving step function handle {handle} not found in session {session_id!r}"
-                    )
-                step_fn = fn.step_fn
-                fn_name = fn.name
-                device = session.device
-            timer = worker_stats.OpTimer(device)
-            with torch.no_grad():
-                out = step_fn(input_ids, cache_position)
-            timer.stop()
-            with session.lock:
-                if not session.closed:
-                    session.stats.commit_call(int(handle), fn_name, timer)
-            return out
+        name: str,
+        timer: worker_stats.OpTimer,
+    ) -> None:
+        """Commits an in-process function execution timer into session stats."""
+        with self._lock:
+            session = self._sessions.get(session_id)
+        if session is None:
+            return
+        with session.lock:
+            if not session.closed:
+                session.stats.commit_call(int(handle), name, timer)
 
     def _status_device_name(self) -> str:
         """Returns the worker's canonical device string without eagerly initializing XLA/TPU."""

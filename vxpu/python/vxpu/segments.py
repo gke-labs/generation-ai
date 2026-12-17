@@ -40,7 +40,7 @@ rather than re-pointing the graph.
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Sequence
 import os
 from typing import TYPE_CHECKING, Any
 
@@ -367,15 +367,84 @@ def _extract_host_segment(
     raise ValueError(f"host segment {seg_name!r}: unsupported host op {target!r}")
 
 
+TensorViewKey = tuple[torch.device, int, int, tuple[int, ...], tuple[int, ...], torch.dtype]
+
+
+def tensor_view_key(tensor: torch.Tensor) -> TensorViewKey:
+    """Returns a tensor view identity key shared across torch.nn.Parameter wrappers and aliases."""
+    storage_ptr = tensor.untyped_storage().data_ptr()
+    if storage_ptr == 0:
+        storage_ptr = -id(tensor)
+    return (
+        tensor.device,
+        storage_ptr,
+        tensor.storage_offset(),
+        tuple(tensor.shape),
+        tuple(tensor.stride()),
+        tensor.dtype,
+    )
+
+
+def _bind_compiled_segment_runner(
+    split: torch.fx.GraphModule,
+    name: str,
+    example_args: tuple[Any, ...],
+    worker: worker_server.TensorWorkerServicer,
+    worker_session_id: str,
+    fn_handle: int,
+    handle_by_view: dict[TensorViewKey, int],
+    mutable_views: Collection[TensorViewKey],
+) -> Callable[..., Any]:
+    """Binds a compiled segment's static get_attr inputs to pinned worker handles."""
+    call_node = next(
+        node for node in split.graph.nodes if node.op == "call_module" and node.target == name
+    )
+    pinned_slots: list[int] = []
+    dynamic_arg_indices: list[int] = []
+    for arg_idx, (node_arg, ex) in enumerate(zip(call_node.args, example_args)):
+        if not isinstance(ex, torch.Tensor):
+            continue
+        if isinstance(node_arg, torch.fx.Node) and node_arg.op == "get_attr":
+            key = tensor_view_key(ex)
+            handle = handle_by_view.get(key)
+            if handle is None:
+                handle = worker.register_tensor(
+                    worker_session_id,
+                    ex,
+                    read_only=key not in mutable_views,
+                    protect=True,
+                )
+                handle_by_view[key] = handle
+            pinned_slots.append(handle)
+        else:
+            pinned_slots.append(0)
+            dynamic_arg_indices.append(arg_idx)
+    pinned_tuple = tuple(pinned_slots)
+    dyn_tuple = tuple(dynamic_arg_indices)
+
+    def _run(*call_args: Any) -> Any:
+        return worker.call_compiled_function_local(
+            worker_session_id,
+            fn_handle,
+            pinned_tuple,
+            [call_args[i] for i in dyn_tuple],
+        )
+
+    return _run
+
+
 def apply_plan(
     gm: torch.fx.GraphModule,
     program: plan_pb2.Program,
     device: str,
     aoti_cache_dir: str,
+    worker: worker_server.TensorWorkerServicer,
+    worker_session_id: str,
+    *,
     direct: bool = True,
     plan: Plan | None = None,
-    worker: worker_server.TensorWorkerServicer | None = None,
-    worker_session_id: str | None = None,
+    pinned_handles: Sequence[tuple[torch.Tensor, int]] = (),
+    mutable_tensors: Sequence[torch.Tensor] = (),
 ) -> segment_runner.SegmentRunner:
     """Splits gm at host ops and builds a SegmentRunner strictly from program.segments."""
     check_program(program, device, aoti_cache_dir)
@@ -408,6 +477,8 @@ def apply_plan(
     pool: Any = torch.cuda.graph_pool_handle() if has_captured else None
     loaded = 0
     xla_compiled = 0
+    handle_by_view: dict[TensorViewKey, int] = {}
+    mutable_views: set[TensorViewKey] = set()
 
     if has_xla:
         _populate_segment_placeholder_meta(split, host_set)
@@ -417,6 +488,8 @@ def apply_plan(
     if has_packaged:
         from . import aoti
         aoti.clean_cache_strays(os.path.abspath(aoti_cache_dir))
+        handle_by_view = {tensor_view_key(tensor): handle for tensor, handle in pinned_handles}
+        mutable_views = {tensor_view_key(tensor) for tensor in mutable_tensors}
 
     callables: dict[str, segment_runner.SegmentCallable] = {}
     host_callables: dict[str, segment_runner.HostSegmentCallable] = {}
@@ -444,24 +517,25 @@ def apply_plan(
             xla_compiled += 1
             continue
 
-        from . import aoti, worker_server
+        from . import aoti
         args = aoti.example_args(split, name, sub, device)
-        if worker is not None and worker_session_id is not None:
-            _, pkg_fn = worker.load_compiled_function_local(
-                worker_session_id,
-                aoti_cache_dir,
-                seg.package_key,
-                name=name,
-                protect=True,
-            )
-        else:
-            pkg_fn = worker_server.load_compiled_function(
-                aoti_cache_dir,
-                seg.package_key,
-                name,
-                worker_server.resolve_device(device),
-            )
-        runner = pkg_fn.call_unpacked
+        fn_handle = worker.load_compiled_function_local(
+            worker_session_id,
+            aoti_cache_dir,
+            seg.package_key,
+            name=name,
+            protect=True,
+        )
+        runner = _bind_compiled_segment_runner(
+            split,
+            name,
+            args,
+            worker,
+            worker_session_id,
+            fn_handle,
+            handle_by_view,
+            mutable_views,
+        )
         static = aoti.static_arguments(split, name)
         if seg.run == plan_pb2.SEGMENT_RUN_CAPTURED:
             wrapped: torch.nn.Module = aoti.GraphedSegment(name, sub, static, runner, pool, example_args=args)
