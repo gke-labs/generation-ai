@@ -62,6 +62,7 @@ type fakeTensor struct {
 
 type fakeWorkerSession struct {
 	device     string
+	managed    bool
 	nextHandle uint64
 	tensors    map[uint64]fakeTensor
 }
@@ -101,7 +102,12 @@ func (w *fakeTensorWorker) GetWorkerStatus(ctx context.Context, _ *pb.GetWorkerS
 	}
 	block := w.statusBlock
 	resp := proto.CloneOf(w.statusResp)
-	active := int32(len(w.sessions))
+	var active int32
+	for _, sess := range w.sessions {
+		if !sess.managed {
+			active++
+		}
+	}
 	w.mu.Unlock()
 
 	if block != nil {
@@ -168,6 +174,18 @@ func (w *fakeTensorWorker) CreateSession(ctx context.Context, req *pb.CreateSess
 		tensors: make(map[uint64]fakeTensor),
 	}
 	return &pb.CreateSessionResponse{SessionId: sid, Device: dev}, nil
+}
+
+func (w *fakeTensorWorker) addManagedSession(sid, device string, tensors map[uint64]fakeTensor) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	copied := make(map[uint64]fakeTensor, len(tensors))
+	var maxH uint64
+	for h, t := range tensors {
+		copied[h] = t
+		maxH = max(maxH, h)
+	}
+	w.sessions[sid] = &fakeWorkerSession{device: device, managed: true, nextHandle: maxH, tensors: copied}
 }
 
 func (w *fakeTensorWorker) CloseSession(_ context.Context, req *pb.CloseSessionRequest) (*pb.CloseSessionResponse, error) {
@@ -2873,5 +2891,137 @@ assert reload_match, f"reloaded greedy tokens {reloaded_gen.tolist()} != local {
 		if !titles[want] {
 			t.Fatalf("published manifest missing layer %q (got %v)", want, titles)
 		}
+	}
+}
+
+func TestTensorWorker_ColocateAndDirectServingSession(t *testing.T) {
+	ctx := t.Context()
+	const (
+		namespace  = "test-ns"
+		modelKey   = "deadbeef00112233445566778899aabb"
+		modelName  = "org/live-model"
+		managedSID = "serving-sess-1"
+	)
+
+	h := newMultiPodWorkerHarness(t, nil)
+	servingPod := executorPodName(modelKey)
+	servingInst := h.ensurePodInstance(servingPod)
+	servingInst.worker.addManagedSession("engine-model", "cuda:0", nil)
+	servingInst.worker.addManagedSession(managedSID, "cuda:0", map[uint64]fakeTensor{
+		1: {shape: []int64{2}, dtype: "float32", data: encodeFloat32Slice([]float32{3, 4})},
+	})
+	if _, err := h.clientset.CoreV1().Pods(namespace).Create(ctx, &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: servingPod, Namespace: namespace},
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("create serving pod: %v", err)
+	}
+
+	dynClient := newFakeWorkerSessionDynamicClient()
+	store := newWorkerSessionStore(dynClient, namespace)
+
+	srv := NewServer(h.clientset, namespace, "test-image", "nvidia-l4")
+	srv.agentDialer = h.dialer
+	srv.UseWorkerSessionClient(dynClient)
+	if err := srv.UseWorkerMultiplexPolicy(WorkerMultiplexPolicy{MaxSessionsPerPod: 1, MaxPods: 2}); err != nil {
+		t.Fatalf("UseWorkerMultiplexPolicy: %v", err)
+	}
+	srv.reconciler.mu.Lock()
+	inst := srv.reconciler.getOrCreateLocked(modelKey)
+	inst.desired = &InstanceDesired{Key: modelKey, Model: modelName, Generation: 1}
+	inst.status = InstanceStatus{Phase: InstancePhasePassed}
+	inst.endpoint = servingInst.addr
+	inst.endpoints = []string{servingInst.addr}
+	inst.agentHost = servingInst.podIP
+	inst.placement = PlanPlacement("nvidia-l4", 0)
+	srv.reconciler.mu.Unlock()
+	client := startRouterGRPC(t, srv)
+
+	// 1. Advisory model hint (case-insensitive) places on the ready serving pod even
+	// with multiple engine-managed sessions open, persisting its WorkerSession CRD.
+	coLoc, err := client.CreateSession(ctx, &pb.CreateSessionRequest{Device: "cuda", Model: "ORG/LIVE-MODEL"})
+	if err != nil {
+		t.Fatalf("CreateSession(model hint): %v", err)
+	}
+	if h.instance("vxpu-executor-worker") != nil {
+		t.Fatalf("advisory model hint unexpectedly created standalone worker pod")
+	}
+	cr, err := store.Get(ctx, coLoc.GetSessionId())
+	if err != nil {
+		t.Fatalf("WorkerSession CR missing: %v", err)
+	}
+	if cr.Spec.PodName != servingPod || cr.Spec.AgentHost != servingInst.podIP || cr.Spec.Endpoint != servingInst.addr {
+		t.Fatalf("WorkerSession CR spec = %+v, want pod=%q agent=%q endpoint=%q", cr.Spec, servingPod, servingInst.podIP, servingInst.addr)
+	}
+
+	// 2. When the serving pod is full (1/1 unmanaged), or the hinted model is unserved,
+	// CreateSession falls back transparently to standalone worker-pool placement.
+	overflow, err := client.CreateSession(ctx, &pb.CreateSessionRequest{Device: "cuda", Model: modelName})
+	if err != nil {
+		t.Fatalf("CreateSession(overflow fallback): %v", err)
+	}
+	if sess, ok := srv.workerSessions.Get(overflow.GetSessionId()); !ok || sess.podName != "vxpu-executor-worker" {
+		t.Fatalf("overflow session = (%+v, %v), want fallback to vxpu-executor-worker", sess, ok)
+	}
+	unserved, err := client.CreateSession(ctx, &pb.CreateSessionRequest{Device: "cuda", Model: "org/not-served"})
+	if err != nil {
+		t.Fatalf("CreateSession(unserved fallback): %v", err)
+	}
+	if sess, ok := srv.workerSessions.Get(unserved.GetSessionId()); !ok || sess.podName == servingPod {
+		t.Fatalf("unserved hint unexpectedly placed on serving pod: %+v", sess)
+	}
+
+	// Closing the co-located session removes only its tracking and leaves the serving pod running.
+	if _, err := client.CloseSession(ctx, &pb.CloseSessionRequest{SessionId: coLoc.GetSessionId()}); err != nil {
+		t.Fatalf("CloseSession(co-located): %v", err)
+	}
+	if _, err := h.clientset.CoreV1().Pods(namespace).Get(ctx, servingPod, metav1.GetOptions{}); err != nil {
+		t.Fatalf("serving pod missing after closing co-located session: %v", err)
+	}
+
+	// 3. Routed serving session IDs ("modelKey:backendSessionID") dispatch directly to
+	// the serving pod without CreateSession, and CloseSession refuses them.
+	routedSID := modelKey + ":" + managedSID
+	gotTensor, err := client.GetTensor(ctx, &pb.GetTensorRequest{SessionId: routedSID, Handle: 1})
+	if err != nil {
+		t.Fatalf("GetTensor(routed serving session): %v", err)
+	}
+	if vals := decodeFloat32Slice(gotTensor.GetData()); len(vals) != 2 || vals[0] != 3 || vals[1] != 4 {
+		t.Fatalf("GetTensor values = %v, want [3 4]", vals)
+	}
+	putResp, err := client.PutTensor(ctx, &pb.PutTensorRequest{
+		SessionId: routedSID, Shape: []int64{1}, Dtype: "float32", Data: encodeFloat32Slice([]float32{7}),
+	})
+	if err != nil {
+		t.Fatalf("PutTensor(routed serving session): %v", err)
+	}
+	if _, err := client.FreeTensors(ctx, &pb.FreeTensorsRequest{SessionId: routedSID, Handles: []uint64{putResp.GetTensor().GetHandle()}}); err != nil {
+		t.Fatalf("FreeTensors(routed serving session): %v", err)
+	}
+	if _, err := client.CloseSession(ctx, &pb.CloseSessionRequest{SessionId: routedSID}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("CloseSession(routed serving session) code = %v, want FailedPrecondition", status.Code(err))
+	}
+
+	// 4. External serving executors support advisory co-location and reject agent staging with FailedPrecondition.
+	extWorker := newFakeTensorWorker()
+	extWorker.addManagedSession("ext-1", "cuda:0", nil)
+	extAddr := startFakeWorkerServer(t, extWorker)
+	extSrv := NewServer(nil, "", "", "")
+	extSrv.UseExternalExecutors(ctx, []string{extAddr})
+	extSrv.mu.Lock()
+	extSrv.keyModel["ext-key"] = modelRef{Model: "org/ext"}
+	extSrv.mu.Unlock()
+	extSrv.setModelStanding("ext-key", standingPassed, nil)
+	extSrv.placedExternally("ext-key", extAddr)
+	extClient := startRouterGRPC(t, extSrv)
+
+	extSess, err := extClient.CreateSession(ctx, &pb.CreateSessionRequest{Model: "org/ext"})
+	if err != nil {
+		t.Fatalf("CreateSession(external model hint): %v", err)
+	}
+	if _, err := extClient.LoadModelWeights(ctx, &pb.LoadModelWeightsRequest{SessionId: extSess.GetSessionId(), Artifact: "org/ext:main"}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("LoadModelWeights(external) code = %v, want FailedPrecondition", status.Code(err))
+	}
+	if _, err := extClient.LoadCompiledFunction(ctx, &pb.LoadCompiledFunctionRequest{SessionId: "ext-key:ext-1", PackageKey: "decode_pkg"}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("LoadCompiledFunction(external serving session) code = %v, want FailedPrecondition", status.Code(err))
 	}
 }

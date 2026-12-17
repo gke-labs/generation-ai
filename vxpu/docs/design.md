@@ -1269,6 +1269,24 @@ collision with multi-host TPU slice peer pods `vxpu-executor-worker-0..N-1`) up
 to `--worker-max-pods`, and rejects further sessions with `RESOURCE_EXHAUSTED`
 once all pods reach capacity.
 
+**Co-locating `TensorWorker` sessions on live serving pods (#1230).** Each
+accelerator pod runs `Executor` and `TensorWorker` in one `vxpu.server`
+process. Callers set `CreateSessionRequest.model` as an advisory affinity hint
+to prefer a live single-host serving pod that already holds that model's
+weights. When a matching serving pod is ready, device-compatible, and has
+headroom under `WorkerMultiplexPolicy`, `vxpu-router` places the new session on
+that pod and leaves the pod running when the session closes. Otherwise
+`vxpu-router` falls back transparently to standalone worker-pool placement.
+Engine-managed serving sessions do not count toward
+`GetWorkerStatus.active_sessions`, so serving traffic does not consume
+`MaxSessionsPerPod`, while serving weights and KV caches still count toward
+memory overcommit. Callers can also pass a routed serving session ID
+(`modelKey:backendSessionID`) from `Executor.NewSession` directly to
+`TensorWorker` RPCs. `vxpu-router` unwraps the backend session ID and forwards
+the RPC to the live serving pod. Calling `CloseSession` on a routed serving
+session ID fails with `FAILED_PRECONDITION` so engine-owned serving state stays
+intact.
+
 In CPU-only notebooks, `vxpu.remote.enable(...)` (`vxpu/python/vxpu/remote.py`,
 re-exported from `vxpu`) opens a `TensorWorker` session on `vxpu-router` (via
 an explicit address, `VXPU_SERVER`, `VXPU_ROUTER`, or `kubectl port-forward`)

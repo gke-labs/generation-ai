@@ -173,14 +173,14 @@ func workerDeviceCompatible(reqFamily, workerDevice string) bool {
 
 // workerReferenceMemoryBytes prefers explicit worker device budget, then known
 // accelerator memory, and falls back to pod MemoryLimit only on Kubernetes CPU pods.
-func workerReferenceMemoryBytes(placement Placement, isLocalAgent bool, probe workerProbeResult) int64 {
+func workerReferenceMemoryBytes(placement Placement, isUnmanaged bool, probe workerProbeResult) int64 {
 	if probe.deviceBudgetBytes > 0 {
 		return probe.deviceBudgetBytes
 	}
 	if placement.IsAccelerator() {
 		return acceleratorMemoryBytes(placement.Accelerator)
 	}
-	if isLocalAgent {
+	if isUnmanaged {
 		return 0
 	}
 	if devFamily, err := parseRequestedDevice(probe.device); err == nil && (devFamily == "cuda" || devFamily == "xla") {
@@ -204,16 +204,16 @@ type workerProbeResult struct {
 	deviceBudgetBytes int64
 }
 
-func (s *Server) probeWorkerEndpoint(ctx context.Context, agentHost, endpoint string) workerProbeResult {
+func (s *Server) probeWorkerStatus(ctx context.Context, endpoint string) (workerProbeResult, error) {
 	conn, err := s.workerConn(endpoint)
 	if err != nil {
-		return s.recoverOrFailWorkerProbe(ctx, agentHost, endpoint, err)
+		return workerProbeResult{}, err
 	}
 	callCtx, cancel := context.WithTimeout(ctx, s.workerStatusRPCTimeout())
 	defer cancel()
 	resp, err := pb.NewTensorWorkerClient(conn).GetWorkerStatus(callCtx, &pb.GetWorkerStatusRequest{})
 	if err != nil {
-		return s.recoverOrFailWorkerProbe(ctx, agentHost, endpoint, err)
+		return workerProbeResult{}, err
 	}
 	var committed, budget int64
 	for _, tier := range resp.GetTiers() {
@@ -228,7 +228,15 @@ func (s *Server) probeWorkerEndpoint(ctx context.Context, agentHost, endpoint st
 	return workerProbeResult{
 		probed: true, device: resp.GetDevice(), activeSessions: int(resp.GetActiveSessions()),
 		committedBytes: committed, deviceBudgetBytes: budget,
+	}, nil
+}
+
+func (s *Server) probeWorkerEndpoint(ctx context.Context, agentHost, endpoint string) workerProbeResult {
+	res, err := s.probeWorkerStatus(ctx, endpoint)
+	if err != nil {
+		return s.recoverOrFailWorkerProbe(ctx, agentHost, endpoint, err)
 	}
+	return res
 }
 
 // recoverOrFailWorkerProbe asks the supervising agent whether a failed worker
@@ -393,6 +401,8 @@ func (s *Server) snapshotLiveWorkerSessionCounts(localAgent string, probeGen uin
 				continue
 			}
 			key = localAgent
+		} else if key == "" {
+			key = sess.endpoint
 		}
 		if key == "" {
 			continue
@@ -497,6 +507,45 @@ func (s *Server) reserveLocalWorkerPlacement(ctx context.Context, policy WorkerM
 	}
 	s.addWorkerReservationLocked(localAgent, "", 0)
 	return workerPlacement{agentHosts: []string{localAgent}, reserveKey: localAgent}, nil
+}
+
+// tryReserveServingWorkerSlot checks whether a live serving pod is device-compatible
+// and has headroom under WorkerMultiplexPolicy, reserving an in-flight slot under
+// workerPlacementMu when limits are active. It returns ok=false on probe failure,
+// incompatible device, or exhausted capacity so CreateSession falls back to
+// standalone worker-pool placement.
+func (s *Server) tryReserveServingWorkerSlot(ctx context.Context, target servingWorkerTarget, reqDevice, reqFamily string) (string, bool) {
+	s.mu.RLock()
+	policy := s.workerMultiplexPolicy
+	s.mu.RUnlock()
+
+	probeGen := s.workerAcceptGen.Load()
+	probe, err := s.probeWorkerStatus(ctx, target.endpoint)
+	if err != nil {
+		return "", false
+	}
+	if !workerDeviceCompatible(reqFamily, probe.device) {
+		return "", false
+	}
+	if !policy.hasLimits() {
+		return "", true
+	}
+
+	reserveKey := target.reservationKey()
+	localAgentKey := ""
+	if target.isLocalAgent {
+		localAgentKey = target.agentHost
+	}
+
+	s.workerPlacementMu.Lock()
+	defer s.workerPlacementMu.Unlock()
+
+	counts := s.snapshotLiveWorkerSessionCounts(localAgentKey, probeGen)[reserveKey]
+	if _, code, _ := evaluateWorkerTarget(policy, target.placement, target.isUnmanaged(), reqDevice, reqFamily, probe, probeGen, counts, s.workerReservations[reserveKey]); code != codes.OK {
+		return "", false
+	}
+	s.addWorkerReservationLocked(reserveKey, "", 0)
+	return reserveKey, true
 }
 
 func betterWorkerCandidate(a, b workerPodCandidate) bool {

@@ -3177,10 +3177,10 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         request: worker_pb2.GetWorkerStatusRequest,
         context: grpc.ServicerContext,
     ) -> worker_pb2.GetWorkerStatusResponse:
-        """Reports the worker's active session count and live per-tier tensor occupancy."""
+        """Reports the worker's unmanaged session count and live per-tier tensor occupancy."""
         del request, context
         with self._lock:
-            active_sessions = len(self._sessions)
+            active_sessions = sum(1 for s in self._sessions.values() if not s.managed)
         stats = self._memory.stats()
         cfg = self._memory.config
         tiers = [

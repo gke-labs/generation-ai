@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net"
 	"regexp"
 	"slices"
 	"sort"
@@ -32,6 +33,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"k8s.io/klog/v2"
 
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
@@ -87,18 +89,37 @@ type workerSession struct {
 	// accepted CreateSession, used to avoid double-counting or stale overrides.
 	acceptedGen uint64
 
+	// servingModelKey is the serving instance key when this session is
+	// co-located on a model-serving pod, or empty for standalone worker pods.
+	servingModelKey string
+
 	// lastUsedUnixNano stores the Unix nanoseconds of the last observed RPC activity.
 	lastUsedUnixNano atomic.Int64
 }
 
+func servingModelKeyFromPodName(podName string) string {
+	mid, ok := strings.CutPrefix(podName, "vxpu-executor-")
+	if !ok || mid == "" {
+		return ""
+	}
+	if _, isPool := parseWorkerPoolModelID(mid); isPool {
+		return ""
+	}
+	if strings.HasPrefix(mid, workerPodID+"-") {
+		return ""
+	}
+	return mid
+}
+
 func newWorkerSession(endpoint, agentHost, podName, device string, keepAlive time.Duration, createdAt, lastUsedAt time.Time) *workerSession {
 	sess := &workerSession{
-		endpoint:  endpoint,
-		agentHost: agentHost,
-		podName:   podName,
-		device:    device,
-		keepAlive: keepAlive,
-		createdAt: createdAt,
+		endpoint:        endpoint,
+		agentHost:       agentHost,
+		podName:         podName,
+		device:          device,
+		keepAlive:       keepAlive,
+		createdAt:       createdAt,
+		servingModelKey: servingModelKeyFromPodName(podName),
 	}
 	sess.lastUsedUnixNano.Store(lastUsedAt.UnixNano())
 	return sess
@@ -190,7 +211,7 @@ func (s *Server) snapshotWorkerTargets() []workerTarget {
 	singlePodFallback := len(byEndpoint) == 1 && !s.hasLocalAgent() && s.clientset != nil
 	targets := make([]workerTarget, 0, len(byEndpoint))
 	for _, t := range byEndpoint {
-		if t.podName == "" && singlePodFallback {
+		if t.podName == "" && singlePodFallback && !s.isExternal(t.endpoint) {
 			t.podName = "vxpu-executor-" + workerPodID
 		}
 		targets = append(targets, *t)
@@ -454,23 +475,226 @@ func formatWorkerExit(st *pb.ProcessStatus) string {
 	return st.GetState()
 }
 
-// workerClientForSession resolves the pooled TensorWorkerClient for sessionID.
-func (s *Server) workerClientForSession(ctx context.Context, sessionID string) (pb.TensorWorkerClient, *workerSession, error) {
+// servingWorkerTarget describes a live single-host serving pod's unified
+// Executor/TensorWorker endpoint for co-located TensorWorker routing.
+type servingWorkerTarget struct {
+	// modelKey is the serving instance key.
+	modelKey string
+	// endpoint is the unified Executor/TensorWorker gRPC address (host:port).
+	endpoint string
+	// agentHost is the pod IP or local-agent address supervising the unified runtime, or empty for external executors.
+	agentHost string
+	// podName is the Kubernetes Pod hosting the serving runtime, or empty for local-agent or external executors.
+	podName string
+	// servingFallback reports whether the serving pod is currently on an eager fallback plan.
+	servingFallback bool
+	// isLocalAgent reports whether the serving pod runs on the router's local agent.
+	isLocalAgent bool
+	// placement is the resolved Kubernetes pod placement, or empty for unmanaged external executors.
+	placement Placement
+}
+
+func (t servingWorkerTarget) isUnmanaged() bool {
+	return t.isLocalAgent || t.agentHost == ""
+}
+
+func (t servingWorkerTarget) reservationKey() string {
+	if t.podName != "" {
+		return t.podName
+	}
+	if t.isLocalAgent {
+		return t.agentHost
+	}
+	return t.endpoint
+}
+
+func servingTargetFromSnapshot(snap InstanceSnapshot, localAgent string, hasK8s bool) servingWorkerTarget {
+	agentHost := snap.AgentHost
+	if agentHost == "" {
+		if localAgent != "" {
+			agentHost = localAgent
+		} else {
+			host, _, err := net.SplitHostPort(snap.Endpoint)
+			if err != nil {
+				agentHost = snap.Endpoint
+			} else {
+				agentHost = host
+			}
+		}
+	}
+	var podName string
+	if localAgent == "" && hasK8s {
+		podName = executorPodName(snap.Key)
+	}
+	return servingWorkerTarget{
+		modelKey:        snap.Key,
+		endpoint:        snap.Endpoint,
+		agentHost:       agentHost,
+		podName:         podName,
+		servingFallback: snap.Status.ServingFallback,
+		isLocalAgent:    localAgent != "",
+		placement:       snap.Placement,
+	}
+}
+
+func (s *Server) servingTargetForKey(modelKey string) (servingWorkerTarget, bool) {
+	if modelKey == "" {
+		return servingWorkerTarget{}, false
+	}
+	s.mu.RLock()
+	extAddr, isExt := s.modelEndpoint[modelKey]
+	extState := s.models[modelKey]
+	localAgent, hasK8s := s.localAgent, s.clientset != nil
+	s.mu.RUnlock()
+
+	if isExt {
+		if extState.standing != standingPassed || extAddr == "" {
+			return servingWorkerTarget{}, false
+		}
+		return servingWorkerTarget{modelKey: modelKey, endpoint: extAddr}, true
+	}
+	if s.reconciler == nil {
+		return servingWorkerTarget{}, false
+	}
+	snap, ok := s.reconciler.Instance(modelKey)
+	if !ok || snap.Status.Phase != InstancePhasePassed || snap.Endpoint == "" {
+		return servingWorkerTarget{}, false
+	}
+	return servingTargetFromSnapshot(snap, localAgent, hasK8s), true
+}
+
+func (s *Server) resolveServingTargetsByModel(targetModel string) []servingWorkerTarget {
+	var snaps []InstanceSnapshot
+	if s.reconciler != nil {
+		snaps = s.reconciler.Snapshot()
+	}
+	s.mu.RLock()
+	keyModel := maps.Clone(s.keyModel)
+	modelEndpoints := maps.Clone(s.modelEndpoint)
+	modelStates := maps.Clone(s.models)
+	localAgent, hasK8s := s.localAgent, s.clientset != nil
+	s.mu.RUnlock()
+
+	var ready []servingWorkerTarget
+	for _, snap := range snaps {
+		if snap.Key != targetModel && !strings.EqualFold(snap.Model, targetModel) && !strings.EqualFold(keyModel[snap.Key].Model, targetModel) {
+			continue
+		}
+		if snap.Status.Phase != InstancePhasePassed || snap.Status.Upgrading || snap.Endpoint == "" || len(snap.Endpoints) > 1 {
+			continue
+		}
+		ready = append(ready, servingTargetFromSnapshot(snap, localAgent, hasK8s))
+	}
+	for key, ep := range modelEndpoints {
+		if key != targetModel && !strings.EqualFold(keyModel[key].Model, targetModel) {
+			continue
+		}
+		if modelStates[key].standing != standingPassed || ep == "" {
+			continue
+		}
+		ready = append(ready, servingWorkerTarget{modelKey: key, endpoint: ep})
+	}
+	slices.SortFunc(ready, func(a, b servingWorkerTarget) int {
+		if a.servingFallback != b.servingFallback {
+			if !a.servingFallback {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Or(cmp.Compare(a.modelKey, b.modelKey), cmp.Compare(a.endpoint, b.endpoint))
+	})
+	return ready
+}
+
+// resolvedWorkerSession identifies the backend TensorWorker connection and
+// session metadata for either an interactive/co-located session or a direct
+// routed serving session ("modelKey:backendSessionID").
+type resolvedWorkerSession struct {
+	// client is the pooled TensorWorkerClient for the resolved pod.
+	client pb.TensorWorkerClient
+	// session is the tracked interactive/co-located workerSession, or nil for routed serving sessions.
+	session *workerSession
+	// backendSessionID is the unwrapped session ID expected by the backend TensorWorker.
+	backendSessionID string
+	// agentHost is the supervising vxpu-agent host, or empty for external executors.
+	agentHost string
+	// servingModelKey is the serving instance key to touch on RPC activity, if any.
+	servingModelKey string
+	// isServingSession reports whether the caller passed a routed "modelKey:backendSessionID".
+	isServingSession bool
+}
+
+func (r resolvedWorkerSession) touch(s *Server) {
+	if r.session != nil {
+		r.session.touch(s.workerSessionNowTime())
+	}
+	if s.reconciler != nil && r.servingModelKey != "" && !s.isExternalModel(r.servingModelKey) {
+		s.reconciler.Touch(r.servingModelKey)
+	}
+}
+
+func (r resolvedWorkerSession) onNotFound(ctx context.Context, s *Server, sessionID string) {
+	if r.isServingSession {
+		s.removeInstanceSession(r.servingModelKey, r.backendSessionID)
+		return
+	}
+	s.deleteWorkerSession(ctx, sessionID)
+}
+
+// resolveWorkerSession resolves the pooled TensorWorkerClient for either an
+// interactive/co-located session ID or a routed serving session ID
+// ("modelKey:backendSessionID") returned by Executor.NewSession.
+func (s *Server) resolveWorkerSession(ctx context.Context, sessionID string) (resolvedWorkerSession, error) {
 	if sessionID == "" {
-		return nil, nil, status.Error(codes.InvalidArgument, "session_id is required")
+		return resolvedWorkerSession{}, status.Error(codes.InvalidArgument, "session_id is required")
+	}
+	if modelKey, backendSessionID, hasSep := strings.Cut(sessionID, ":"); hasSep {
+		if modelKey == "" || backendSessionID == "" {
+			return resolvedWorkerSession{}, status.Errorf(codes.NotFound, "session %q not found", sessionID)
+		}
+		target, ok := s.servingTargetForKey(modelKey)
+		if !ok {
+			return resolvedWorkerSession{}, status.Errorf(codes.NotFound, "session %q not found", sessionID)
+		}
+		conn, err := s.workerConn(target.endpoint)
+		if err != nil {
+			return resolvedWorkerSession{}, err
+		}
+		return resolvedWorkerSession{
+			client:           pb.NewTensorWorkerClient(conn),
+			backendSessionID: backendSessionID,
+			agentHost:        target.agentHost,
+			servingModelKey:  target.modelKey,
+			isServingSession: true,
+		}, nil
 	}
 	sess, ok := s.workerSessions.Get(sessionID)
 	if !ok {
 		sess, ok = s.lookupWorkerSessionFromStore(ctx, sessionID)
 		if !ok {
-			return nil, nil, status.Errorf(codes.NotFound, "session %q not found", sessionID)
+			return resolvedWorkerSession{}, status.Errorf(codes.NotFound, "session %q not found", sessionID)
 		}
 	}
 	conn, err := s.workerConn(sess.endpoint)
 	if err != nil {
-		return nil, nil, err
+		return resolvedWorkerSession{}, err
 	}
-	return pb.NewTensorWorkerClient(conn), sess, nil
+	return resolvedWorkerSession{
+		client:           pb.NewTensorWorkerClient(conn),
+		session:          sess,
+		backendSessionID: sessionID,
+		agentHost:        sess.agentHost,
+		servingModelKey:  sess.servingModelKey,
+	}, nil
+}
+
+func (s *Server) tryReserveServingPod(ctx context.Context, reqDevice, reqFamily, targetModel string) (servingWorkerTarget, string, bool) {
+	for _, target := range s.resolveServingTargetsByModel(targetModel) {
+		if reserveKey, ok := s.tryReserveServingWorkerSlot(ctx, target, reqDevice, reqFamily); ok {
+			return target, reserveKey, true
+		}
+	}
+	return servingWorkerTarget{}, "", false
 }
 
 func (s *Server) ensureWorkerSlice(ctx context.Context, agentHosts []string) ([]string, error) {
@@ -512,51 +736,72 @@ func (s *Server) ensureWorkerSlice(ctx context.Context, agentHosts []string) ([]
 	return s.startProcessSlice(ctx, agentHosts, executorProcessName, s.startWorker, s.dropWorkerEndpoint)
 }
 
-// CreateSession places a TensorWorker session on a compatible worker pool (or
-// local agent) with available session and memory headroom, starts the worker
-// process or multi-host TPU slice if needed, opens a session on the worker,
-// and records the session-to-worker mapping.
+// CreateSession places a TensorWorker session on a ready serving pod matching
+// the optional advisory req.Model hint when device-compatible and within
+// capacity, or falls back to a compatible standalone worker pool (or local
+// agent) and records the session-to-worker mapping.
 func (s *Server) CreateSession(ctx context.Context, req *pb.CreateSessionRequest) (*pb.CreateSessionResponse, error) {
 	log := klog.FromContext(ctx)
-	placement := PlanPlacement(s.accelerator, 0)
-	chosen, err := s.reserveWorkerPlacement(ctx, placement, req.GetDevice())
-	if err != nil {
-		return nil, err
+	var (
+		reserveKey      string
+		agentHost       string
+		endpoint        string
+		podName         string
+		servingModelKey string
+		colocated       bool
+	)
+	if hint := strings.TrimSpace(req.GetModel()); hint != "" {
+		reqFamily, err := parseRequestedDevice(req.GetDevice())
+		if err != nil {
+			return nil, err
+		}
+		if target, rKey, ok := s.tryReserveServingPod(ctx, req.GetDevice(), reqFamily, hint); ok {
+			reserveKey, agentHost, endpoint, podName, servingModelKey, colocated = rKey, target.agentHost, target.endpoint, target.podName, target.modelKey, true
+		}
 	}
+
 	stage := workerResPreCreate
 	var acceptGen uint64
-	defer func() { s.releaseWorkerReservation(chosen.reserveKey, stage, acceptGen) }()
+	defer func() { s.releaseWorkerReservation(reserveKey, stage, acceptGen) }()
 
-	agentHosts := chosen.agentHosts
-	if len(agentHosts) == 0 {
-		agentHosts, err = s.getOrStartPods(ctx, chosen.modelID, &placement)
+	if !colocated {
+		placement := PlanPlacement(s.accelerator, 0)
+		chosen, err := s.reserveWorkerPlacement(ctx, placement, req.GetDevice())
 		if err != nil {
-			if ctx.Err() != nil {
-				return nil, status.FromContextError(ctx.Err()).Err()
-			}
-			return nil, status.Errorf(codes.Internal, "placing worker: %v", err)
+			return nil, err
 		}
-	}
-	if len(agentHosts) == 0 || agentHosts[0] == "" {
-		return nil, status.Error(codes.Unavailable, "worker pod has no IP assigned yet")
-	}
+		reserveKey = chosen.reserveKey
 
-	endpoints, err := s.ensureWorkerSlice(ctx, agentHosts)
-	if err != nil {
-		return nil, err
-	}
-	var podName string
-	if !s.hasLocalAgent() && s.clientset != nil {
-		podName = chosen.podName
-		for i, host := range agentHosts {
-			name := podName
-			if len(agentHosts) > 1 && chosen.modelID != "" {
-				name = executorWorkerPodName(chosen.modelID, i)
+		agentHosts := chosen.agentHosts
+		if len(agentHosts) == 0 {
+			agentHosts, err = s.getOrStartPods(ctx, chosen.modelID, &placement)
+			if err != nil {
+				if ctx.Err() != nil {
+					return nil, status.FromContextError(ctx.Err()).Err()
+				}
+				return nil, status.Errorf(codes.Internal, "placing worker: %v", err)
 			}
-			s.recordWorkerEndpoint(ctx, host, endpoints[i], name)
 		}
+		if len(agentHosts) == 0 || agentHosts[0] == "" {
+			return nil, status.Error(codes.Unavailable, "worker pod has no IP assigned yet")
+		}
+
+		endpoints, err := s.ensureWorkerSlice(ctx, agentHosts)
+		if err != nil {
+			return nil, err
+		}
+		if !s.hasLocalAgent() && s.clientset != nil {
+			podName = chosen.podName
+			for i, host := range agentHosts {
+				name := podName
+				if len(agentHosts) > 1 && chosen.modelID != "" {
+					name = executorWorkerPodName(chosen.modelID, i)
+				}
+				s.recordWorkerEndpoint(ctx, host, endpoints[i], name)
+			}
+		}
+		agentHost, endpoint = agentHosts[0], endpoints[0]
 	}
-	agentHost, endpoint := agentHosts[0], endpoints[0]
 
 	conn, err := s.workerConn(endpoint)
 	if err != nil {
@@ -566,8 +811,15 @@ func (s *Server) CreateSession(ctx context.Context, req *pb.CreateSessionRequest
 	callCtx, cancel := withDefaultTimeout(ctx, s.createWorkerTimeout())
 	defer cancel()
 	workerClient := pb.NewTensorWorkerClient(conn)
-	resp, err := workerClient.CreateSession(callCtx, req, grpc.WaitForReady(true))
+	var callOpts []grpc.CallOption
+	if !colocated {
+		callOpts = append(callOpts, grpc.WaitForReady(true))
+	}
+	resp, err := workerClient.CreateSession(callCtx, &pb.CreateSessionRequest{Device: req.GetDevice()}, callOpts...)
 	if err != nil {
+		if colocated {
+			return nil, err
+		}
 		return nil, s.diagnoseWorkerCreateError(ctx, agentHost, endpoint, err)
 	}
 	sessionID := resp.GetSessionId()
@@ -577,11 +829,14 @@ func (s *Server) CreateSession(ctx context.Context, req *pb.CreateSessionRequest
 
 	// Transition the reservation once the backend worker accepts the session so
 	// concurrent probes during persistWorkerSession do not double-count it.
-	acceptGen = s.markWorkerReservationPendingPersist(chosen.reserveKey)
+	acceptGen = s.markWorkerReservationPendingPersist(reserveKey)
 	stage = workerResPendingPersist
 
 	now := s.workerSessionNowTime()
 	sess := newWorkerSession(endpoint, agentHost, podName, resp.GetDevice(), s.effectiveWorkerSessionKeepAlive(), now, now)
+	if servingModelKey != "" {
+		sess.servingModelKey = servingModelKey
+	}
 	if err := s.persistWorkerSession(ctx, sessionID, sess); err != nil {
 		// Best-effort close on the backend worker so failed persistence does not leak a session.
 		if ctx.Err() == nil {
@@ -593,20 +848,30 @@ func (s *Server) CreateSession(ctx context.Context, req *pb.CreateSessionRequest
 		}
 		return nil, status.Errorf(codes.Internal, "persisting worker session: %v", err)
 	}
+	if colocated && agentHost != "" {
+		s.recordWorkerEndpoint(ctx, agentHost, endpoint, podName)
+	}
 
-	s.commitWorkerSession(chosen.reserveKey, acceptGen, sessionID, sess)
+	s.commitWorkerSession(reserveKey, acceptGen, sessionID, sess)
 	stage = workerResCommitted
-	log.Info("Created TensorWorker session", "session_id", sessionID, "device", resp.GetDevice(), "endpoint", endpoint, "agent", agentHost, "pod", podName)
+	if s.reconciler != nil && servingModelKey != "" && !s.isExternalModel(servingModelKey) {
+		s.reconciler.Touch(servingModelKey)
+	}
+	log.Info("Created TensorWorker session", "session_id", sessionID, "device", resp.GetDevice(), "endpoint", endpoint, "agent", agentHost, "pod", podName, "colocated", colocated)
 	return resp, nil
 }
 
 // CloseSession forwards session closure to the backend worker and releases the
 // router's session tracking. Closing an unknown session succeeds with zero
-// freed tensors.
+// freed tensors, while closing a routed serving session fails with
+// FailedPrecondition.
 func (s *Server) CloseSession(ctx context.Context, req *pb.CloseSessionRequest) (*pb.CloseSessionResponse, error) {
 	sessionID := req.GetSessionId()
 	if sessionID == "" {
 		return nil, status.Error(codes.InvalidArgument, "session_id is required")
+	}
+	if _, _, isServing := strings.Cut(sessionID, ":"); isServing {
+		return nil, status.Errorf(codes.FailedPrecondition, "session %q is managed by the serving engine; close it through Executor", sessionID)
 	}
 	sess, ok := s.workerSessions.Get(sessionID)
 	if !ok {
@@ -631,102 +896,78 @@ func (s *Server) CloseSession(ctx context.Context, req *pb.CloseSessionRequest) 
 	return resp, nil
 }
 
+func forwardSessionRPC[Req proto.Message, Resp any](
+	ctx context.Context,
+	s *Server,
+	sessionID string,
+	req Req,
+	setSessionID func(Req, string),
+	evictOnNotFound bool,
+	call func(pb.TensorWorkerClient, Req) (Resp, error),
+) (Resp, error) {
+	var zero Resp
+	rs, err := s.resolveWorkerSession(ctx, sessionID)
+	if err != nil {
+		return zero, err
+	}
+	fwd := req
+	if rs.isServingSession {
+		fwd = proto.CloneOf(req)
+		setSessionID(fwd, rs.backendSessionID)
+	}
+	resp, err := call(rs.client, fwd)
+	if err != nil {
+		if evictOnNotFound && status.Code(err) == codes.NotFound {
+			rs.onNotFound(ctx, s, sessionID)
+		}
+		return zero, err
+	}
+	rs.touch(s)
+	return resp, nil
+}
+
 // PutTensor forwards a tensor upload directly to the session's backend worker.
 func (s *Server) PutTensor(ctx context.Context, req *pb.PutTensorRequest) (*pb.PutTensorResponse, error) {
-	client, sess, err := s.workerClientForSession(ctx, req.GetSessionId())
-	if err != nil {
-		return nil, err
-	}
-	resp, err := client.PutTensor(ctx, req)
-	if err != nil {
-		if status.Code(err) == codes.NotFound {
-			s.deleteWorkerSession(ctx, req.GetSessionId())
-		}
-		return nil, err
-	}
-	sess.touch(s.workerSessionNowTime())
-	return resp, nil
+	return forwardSessionRPC(ctx, s, req.GetSessionId(), req, func(r *pb.PutTensorRequest, sid string) { r.SessionId = sid }, true, func(c pb.TensorWorkerClient, r *pb.PutTensorRequest) (*pb.PutTensorResponse, error) {
+		return c.PutTensor(ctx, r)
+	})
 }
 
 // GetTensor forwards a tensor download directly to the session's backend worker.
 func (s *Server) GetTensor(ctx context.Context, req *pb.GetTensorRequest) (*pb.GetTensorResponse, error) {
-	client, sess, err := s.workerClientForSession(ctx, req.GetSessionId())
-	if err != nil {
-		return nil, err
-	}
-	resp, err := client.GetTensor(ctx, req)
-	if err != nil {
-		return nil, err
-	}
-	sess.touch(s.workerSessionNowTime())
-	return resp, nil
+	return forwardSessionRPC(ctx, s, req.GetSessionId(), req, func(r *pb.GetTensorRequest, sid string) { r.SessionId = sid }, false, func(c pb.TensorWorkerClient, r *pb.GetTensorRequest) (*pb.GetTensorResponse, error) {
+		return c.GetTensor(ctx, r)
+	})
 }
 
 // RunOp forwards an operator invocation directly to the session's backend worker.
 func (s *Server) RunOp(ctx context.Context, req *pb.RunOpRequest) (*pb.RunOpResponse, error) {
-	client, sess, err := s.workerClientForSession(ctx, req.GetSessionId())
-	if err != nil {
-		return nil, err
-	}
-	resp, err := client.RunOp(ctx, req)
-	if err != nil {
-		return nil, err
-	}
-	sess.touch(s.workerSessionNowTime())
-	return resp, nil
+	return forwardSessionRPC(ctx, s, req.GetSessionId(), req, func(r *pb.RunOpRequest, sid string) { r.SessionId = sid }, false, func(c pb.TensorWorkerClient, r *pb.RunOpRequest) (*pb.RunOpResponse, error) {
+		return c.RunOp(ctx, r)
+	})
 }
 
 // FreeTensors forwards tensor handle release directly to the session's backend worker.
 func (s *Server) FreeTensors(ctx context.Context, req *pb.FreeTensorsRequest) (*pb.FreeTensorsResponse, error) {
-	client, sess, err := s.workerClientForSession(ctx, req.GetSessionId())
-	if err != nil {
-		return nil, err
-	}
-	resp, err := client.FreeTensors(ctx, req)
-	if err != nil {
-		if status.Code(err) == codes.NotFound {
-			s.deleteWorkerSession(ctx, req.GetSessionId())
-		}
-		return nil, err
-	}
-	sess.touch(s.workerSessionNowTime())
-	return resp, nil
+	return forwardSessionRPC(ctx, s, req.GetSessionId(), req, func(r *pb.FreeTensorsRequest, sid string) { r.SessionId = sid }, true, func(c pb.TensorWorkerClient, r *pb.FreeTensorsRequest) (*pb.FreeTensorsResponse, error) {
+		return c.FreeTensors(ctx, r)
+	})
 }
 
 // Sync forwards a device synchronization barrier directly to the session's
 // backend worker.
 func (s *Server) Sync(ctx context.Context, req *pb.SyncRequest) (*pb.SyncResponse, error) {
-	client, sess, err := s.workerClientForSession(ctx, req.GetSessionId())
-	if err != nil {
-		return nil, err
-	}
-	resp, err := client.Sync(ctx, req)
-	if err != nil {
-		if status.Code(err) == codes.NotFound {
-			s.deleteWorkerSession(ctx, req.GetSessionId())
-		}
-		return nil, err
-	}
-	sess.touch(s.workerSessionNowTime())
-	return resp, nil
+	return forwardSessionRPC(ctx, s, req.GetSessionId(), req, func(r *pb.SyncRequest, sid string) { r.SessionId = sid }, true, func(c pb.TensorWorkerClient, r *pb.SyncRequest) (*pb.SyncResponse, error) {
+		return c.Sync(ctx, r)
+	})
 }
 
 // DefineFunction forwards a straight-line op-graph function definition directly
 // to the session's backend worker.
 func (s *Server) DefineFunction(ctx context.Context, req *pb.DefineFunctionRequest) (*pb.DefineFunctionResponse, error) {
-	client, sess, err := s.workerClientForSession(ctx, req.GetSessionId())
-	if err != nil {
-		return nil, err
-	}
-	resp, err := client.DefineFunction(ctx, req)
-	if err != nil {
-		if status.Code(err) == codes.NotFound {
-			s.deleteWorkerSession(ctx, req.GetSessionId())
-		}
-		return nil, err
-	}
-	sess.touch(s.workerSessionNowTime())
-	return resp, nil
+	return forwardSessionRPC(ctx, s, req.GetSessionId(), req, func(r *pb.DefineFunctionRequest, sid string) { r.SessionId = sid }, true, func(c pb.TensorWorkerClient, r *pb.DefineFunctionRequest) (*pb.DefineFunctionResponse, error) {
+		return c.DefineFunction(ctx, r)
+	})
 }
 
 // workerPackageKeyPattern validates compiled package keys before staging or
@@ -737,7 +978,7 @@ var workerPackageKeyPattern = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._-]{0,
 // worker host via vxpu-agent StagePackages and loads it into the TensorWorker
 // session as a callable function handle.
 func (s *Server) LoadCompiledFunction(ctx context.Context, req *pb.LoadCompiledFunctionRequest) (*pb.LoadCompiledFunctionResponse, error) {
-	client, sess, err := s.workerClientForSession(ctx, req.GetSessionId())
+	rs, err := s.resolveWorkerSession(ctx, req.GetSessionId())
 	if err != nil {
 		return nil, err
 	}
@@ -746,8 +987,11 @@ func (s *Server) LoadCompiledFunction(ctx context.Context, req *pb.LoadCompiledF
 		return nil, status.Errorf(codes.InvalidArgument, "invalid package_key %q", req.GetPackageKey())
 	}
 	model := strings.TrimSpace(req.GetModel())
+	if rs.agentHost == "" {
+		return nil, status.Error(codes.FailedPrecondition, "session runs on an external executor without a supervising vxpu-agent")
+	}
 
-	agentConn, err := s.agentConn(sess.agentHost)
+	agentConn, err := s.agentConn(rs.agentHost)
 	if err != nil {
 		return nil, err
 	}
@@ -759,16 +1003,16 @@ func (s *Server) LoadCompiledFunction(ctx context.Context, req *pb.LoadCompiledF
 	}
 
 	fwd := &pb.LoadCompiledFunctionRequest{
-		SessionId:  req.GetSessionId(),
+		SessionId:  rs.backendSessionID,
 		Name:       req.GetName(),
 		Model:      model,
 		PackageKey: key,
 	}
-	resp, err := client.LoadCompiledFunction(ctx, fwd)
+	resp, err := rs.client.LoadCompiledFunction(ctx, fwd)
 	if err != nil {
 		return nil, err
 	}
-	sess.touch(s.workerSessionNowTime())
+	rs.touch(s)
 	klog.FromContext(ctx).Info(
 		"Loaded compiled package into TensorWorker session",
 		"session_id", req.GetSessionId(),
@@ -783,88 +1027,41 @@ func (s *Server) LoadCompiledFunction(ctx context.Context, req *pb.LoadCompiledF
 
 // CallFunction forwards a function invocation directly to the session's backend worker.
 func (s *Server) CallFunction(ctx context.Context, req *pb.CallFunctionRequest) (*pb.CallFunctionResponse, error) {
-	client, sess, err := s.workerClientForSession(ctx, req.GetSessionId())
-	if err != nil {
-		return nil, err
-	}
-	resp, err := client.CallFunction(ctx, req)
-	if err != nil {
-		return nil, err
-	}
-	sess.touch(s.workerSessionNowTime())
-	return resp, nil
+	return forwardSessionRPC(ctx, s, req.GetSessionId(), req, func(r *pb.CallFunctionRequest, sid string) { r.SessionId = sid }, false, func(c pb.TensorWorkerClient, r *pb.CallFunctionRequest) (*pb.CallFunctionResponse, error) {
+		return c.CallFunction(ctx, r)
+	})
 }
 
 // FreeFunctions forwards function handle release directly to the session's backend worker.
 func (s *Server) FreeFunctions(ctx context.Context, req *pb.FreeFunctionsRequest) (*pb.FreeFunctionsResponse, error) {
-	client, sess, err := s.workerClientForSession(ctx, req.GetSessionId())
-	if err != nil {
-		return nil, err
-	}
-	resp, err := client.FreeFunctions(ctx, req)
-	if err != nil {
-		if status.Code(err) == codes.NotFound {
-			s.deleteWorkerSession(ctx, req.GetSessionId())
-		}
-		return nil, err
-	}
-	sess.touch(s.workerSessionNowTime())
-	return resp, nil
+	return forwardSessionRPC(ctx, s, req.GetSessionId(), req, func(r *pb.FreeFunctionsRequest, sid string) { r.SessionId = sid }, true, func(c pb.TensorWorkerClient, r *pb.FreeFunctionsRequest) (*pb.FreeFunctionsResponse, error) {
+		return c.FreeFunctions(ctx, r)
+	})
 }
 
 // GetSessionStats forwards per-function execution statistics and handle
-// occupancy queries to the session's backend TensorWorker. Routed serving
-// sessions ("modelKey:backendSessionID") dispatch directly to the serving
-// executor endpoint, while interactive sessions route through
-// workerClientForSession.
+// occupancy queries to the session's backend TensorWorker.
 func (s *Server) GetSessionStats(ctx context.Context, req *pb.GetSessionStatsRequest) (*pb.GetSessionStatsResponse, error) {
 	sessionID := req.GetSessionId()
-	if sessionID == "" {
-		return nil, status.Error(codes.InvalidArgument, "session_id is required")
-	}
-	if modelKey, backendSessionID, hasSep := strings.Cut(sessionID, ":"); hasSep {
-		return s.getServingSessionStats(ctx, sessionID, modelKey, backendSessionID)
-	}
-	client, sess, err := s.workerClientForSession(ctx, sessionID)
+	rs, err := s.resolveWorkerSession(ctx, sessionID)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := client.GetSessionStats(ctx, req)
+	fwd := req
+	if rs.isServingSession {
+		fwd = &pb.GetSessionStatsRequest{SessionId: rs.backendSessionID}
+	}
+	resp, err := rs.client.GetSessionStats(ctx, fwd)
 	if err != nil {
 		if status.Code(err) == codes.NotFound {
-			s.deleteWorkerSession(ctx, sessionID)
+			rs.onNotFound(ctx, s, sessionID)
 		}
 		return nil, err
 	}
-	sess.touch(s.workerSessionNowTime())
-	return resp, nil
-}
-
-func (s *Server) getServingSessionStats(ctx context.Context, sessionID, modelKey, backendSessionID string) (*pb.GetSessionStatsResponse, error) {
-	if modelKey == "" || backendSessionID == "" {
-		return nil, status.Errorf(codes.NotFound, "session %q not found", sessionID)
+	rs.touch(s)
+	if rs.isServingSession {
+		resp.SessionId = sessionID
 	}
-	endpoint := s.servingEndpointForKey(modelKey)
-	if endpoint == "" {
-		return nil, status.Errorf(codes.NotFound, "session %q not found", sessionID)
-	}
-	conn, err := s.executorConn(endpoint)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := pb.NewTensorWorkerClient(conn).GetSessionStats(ctx, &pb.GetSessionStatsRequest{
-		SessionId: backendSessionID,
-	})
-	if err != nil {
-		if status.Code(err) == codes.NotFound {
-			s.removeInstanceSession(modelKey, backendSessionID)
-		}
-		return nil, err
-	}
-	if s.reconciler != nil && !s.isExternalModel(modelKey) {
-		s.reconciler.Touch(modelKey)
-	}
-	resp.SessionId = sessionID
 	return resp, nil
 }
 
@@ -873,7 +1070,7 @@ func (s *Server) getServingSessionStats(ctx context.Context, sessionID, modelKey
 // forwards the staged blob descriptors to TensorWorker without transferring
 // weight bytes through the client RPC or router.
 func (s *Server) LoadModelWeights(ctx context.Context, req *pb.LoadModelWeightsRequest) (*pb.LoadModelWeightsResponse, error) {
-	client, sess, err := s.workerClientForSession(ctx, req.GetSessionId())
+	rs, err := s.resolveWorkerSession(ctx, req.GetSessionId())
 	if err != nil {
 		return nil, err
 	}
@@ -884,6 +1081,9 @@ func (s *Server) LoadModelWeights(ctx context.Context, req *pb.LoadModelWeightsR
 	if len(req.GetBlobs()) > 0 {
 		return nil, status.Error(codes.InvalidArgument, "blobs must not be set on router requests; specify artifact")
 	}
+	if rs.agentHost == "" {
+		return nil, status.Error(codes.FailedPrecondition, "session runs on an external executor without a supervising vxpu-agent")
+	}
 	if s.weightStore == nil {
 		return nil, status.Error(codes.FailedPrecondition, "modelstore is not configured on router")
 	}
@@ -892,7 +1092,6 @@ func (s *Server) LoadModelWeights(ctx context.Context, req *pb.LoadModelWeightsR
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-
 	blobs, err := s.resolveModelWeightBlobs(ctx, artifact, repo, tag, req.GetTensorNames())
 	if err != nil {
 		return nil, err
@@ -907,7 +1106,7 @@ func (s *Server) LoadModelWeights(ctx context.Context, req *pb.LoadModelWeightsR
 		}
 	}
 
-	agentConn, err := s.agentConn(sess.agentHost)
+	agentConn, err := s.agentConn(rs.agentHost)
 	if err != nil {
 		return nil, err
 	}
@@ -916,16 +1115,16 @@ func (s *Server) LoadModelWeights(ctx context.Context, req *pb.LoadModelWeightsR
 	}
 
 	fwd := &pb.LoadModelWeightsRequest{
-		SessionId:   req.GetSessionId(),
+		SessionId:   rs.backendSessionID,
 		Artifact:    artifact,
 		TensorNames: req.GetTensorNames(),
 		Blobs:       blobs,
 	}
-	resp, err := client.LoadModelWeights(ctx, fwd)
+	resp, err := rs.client.LoadModelWeights(ctx, fwd)
 	if err != nil {
 		return nil, err
 	}
-	sess.touch(s.workerSessionNowTime())
+	rs.touch(s)
 	klog.FromContext(ctx).Info(
 		"Loaded modelstore weights into TensorWorker session",
 		"session_id", req.GetSessionId(),
@@ -1142,7 +1341,7 @@ type validatedSaveRequest struct {
 // and upload the safetensors blob directly to modelstore, uploads any bundled
 // metadata files, and publishes the OCI weights manifest.
 func (s *Server) SaveModelWeights(ctx context.Context, req *pb.SaveModelWeightsRequest) (*pb.SaveModelWeightsResponse, error) {
-	client, sess, err := s.workerClientForSession(ctx, req.GetSessionId())
+	rs, err := s.resolveWorkerSession(ctx, req.GetSessionId())
 	if err != nil {
 		return nil, err
 	}
@@ -1165,8 +1364,8 @@ func (s *Server) SaveModelWeights(ctx context.Context, req *pb.SaveModelWeightsR
 		}
 	}
 
-	workerResp, err := client.SaveModelWeights(ctx, &pb.SaveModelWeightsRequest{
-		SessionId:           req.GetSessionId(),
+	workerResp, err := rs.client.SaveModelWeights(ctx, &pb.SaveModelWeightsRequest{
+		SessionId:           rs.backendSessionID,
 		Artifact:            v.storeRepo + ":" + v.tag,
 		Tensors:             req.GetTensors(),
 		SafetensorsMetadata: req.GetSafetensorsMetadata(),
@@ -1186,7 +1385,7 @@ func (s *Server) SaveModelWeights(ctx context.Context, req *pb.SaveModelWeightsR
 	if err != nil {
 		return nil, status.Errorf(codes.Unavailable, "publishing manifest for %s:%s: %v", v.storeRepo, v.tag, err)
 	}
-	sess.touch(s.workerSessionNowTime())
+	rs.touch(s)
 	klog.FromContext(ctx).Info(
 		"Saved TensorWorker weights to modelstore",
 		"session_id", req.GetSessionId(),
