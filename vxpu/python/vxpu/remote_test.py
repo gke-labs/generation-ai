@@ -146,12 +146,17 @@ if TYPE_CHECKING or _has_torch:
                 "GetTensor": 0,
                 "RunOp": 0,
                 "FreeTensors": 0,
+                "DefineFunction": 0,
+                "CallFunction": 0,
+                "FreeFunctions": 0,
                 "Sync": 0,
                 "CloseSession": 0,
             }
             self.piggybacked_frees: int = 0
             self.fail_next_free: bool = False
             self.sync_waits: list[bool | None] = []
+            self.fail_next_define: bool = False
+            self.fail_next_free_fn: bool = False
 
         def PutTensor(
             self, request: worker_pb2.PutTensorRequest, context: grpc.ServicerContext
@@ -180,6 +185,31 @@ if TYPE_CHECKING or _has_torch:
                 self.fail_next_free = False
                 context.abort(grpc.StatusCode.UNAVAILABLE, "injected FreeTensors failure")
             return super().FreeTensors(request, context)
+
+        def DefineFunction(
+            self, request: worker_pb2.DefineFunctionRequest, context: grpc.ServicerContext
+        ) -> worker_pb2.DefineFunctionResponse:
+            self.counts["DefineFunction"] += 1
+            if self.fail_next_define:
+                self.fail_next_define = False
+                context.abort(grpc.StatusCode.INVALID_ARGUMENT, "injected DefineFunction rejection")
+            return super().DefineFunction(request, context)
+
+        def CallFunction(
+            self, request: worker_pb2.CallFunctionRequest, context: grpc.ServicerContext
+        ) -> worker_pb2.CallFunctionResponse:
+            self.counts["CallFunction"] += 1
+            self.piggybacked_frees += len(request.free_handles)
+            return super().CallFunction(request, context)
+
+        def FreeFunctions(
+            self, request: worker_pb2.FreeFunctionsRequest, context: grpc.ServicerContext
+        ) -> worker_pb2.FreeFunctionsResponse:
+            self.counts["FreeFunctions"] += 1
+            if self.fail_next_free_fn:
+                self.fail_next_free_fn = False
+                context.abort(grpc.StatusCode.UNAVAILABLE, "injected FreeFunctions failure")
+            return super().FreeFunctions(request, context)
 
         def Sync(
             self, request: worker_pb2.SyncRequest, context: grpc.ServicerContext
@@ -1041,6 +1071,332 @@ class TestRemoteFrontend(unittest.TestCase):
             httpd.shutdown()
             httpd.server_close()
 
+    def test_capture_eval_inplace_and_cleanup(self) -> None:
+        _manual_seed(42)
+        ref_mlp = torch.nn.Sequential(torch.nn.Linear(8, 16), torch.nn.SiLU(), torch.nn.Linear(16, 4)).eval()
+        rem_mlp = copy.deepcopy(ref_mlp).eval()
+
+        with remote.enable(router=self.addr, device="cpu") as sess:
+            rem_mlp.to("cuda")
+            inputs = [torch.randn((3, 8)) for _ in range(4)]
+            rem_inputs = [x.to("cuda") for x in inputs]
+
+            @remote.capture(name="eval_mlp")
+            def eval_step(x: torch.Tensor) -> torch.Tensor:
+                with torch.no_grad():
+                    return rem_mlp(x)
+
+            with eval_step:
+                outs = [eval_step(rem_inputs[0])]
+                self.assertTrue(eval_step.captured)
+                self.assertEqual(self.servicer.counts["DefineFunction"], 1)
+                run_after_trace = self.servicer.counts["RunOp"]
+                for x in rem_inputs[1:]:
+                    outs.append(eval_step(x))
+                self.assertEqual(self.servicer.counts["RunOp"], run_after_trace)
+                self.assertEqual(self.servicer.counts["CallFunction"], 3)
+                self.assertEqual(eval_step.replay_count, 3)
+                self.assertEqual(self.servicer.counts["GetTensor"], 0)
+                with torch.no_grad():
+                    for got, x_cpu in zip(outs, inputs, strict=True):
+                        torch.testing.assert_close(got.cpu(), ref_mlp(x_cpu), atol=1e-5, rtol=1e-5)
+            self.assertEqual(self.servicer.counts["FreeFunctions"], 1)
+
+            # In-place mutation on an explicit RemoteTensor input preserves identity and semantics.
+            def mutate_step(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+                a.add_(b)
+                return a.mul_(2.0)
+
+            captured_mut = sess.capture(mutate_step, name="mutate_step")
+
+            buf_ref, inc_ref = torch.tensor([[1.0, 2.0], [3.0, 4.0]]), torch.tensor([[0.5, -1.0], [2.0, 0.25]])
+            buf, inc = buf_ref.to("cuda"), inc_ref.to("cuda")
+            for idx in range(3):
+                run_before = self.servicer.counts["RunOp"]
+                self.assertIs(captured_mut(buf, inc), buf)
+                buf_ref.add_(inc_ref).mul_(2.0)
+                if idx > 0:
+                    self.assertEqual(self.servicer.counts["RunOp"], run_before)
+            torch.testing.assert_close(buf.cpu(), buf_ref, atol=1e-6, rtol=1e-6)
+
+            # GC queues function frees without issuing RPCs inside __del__, and RPC errors requeue them.
+            frees_before = self.servicer.counts["FreeFunctions"]
+            del captured_mut
+            gc.collect()
+            self.assertEqual(self.servicer.counts["FreeFunctions"], frees_before)
+            self.servicer.fail_next_free_fn = True
+            with self.assertRaises(grpc.RpcError):
+                sess.define_function(name="noop", num_inputs=1, ops=[], output_slots=[0])
+            self.assertEqual(self.servicer.counts["FreeFunctions"], frees_before + 1)
+            sess.flush_frees()
+            self.assertEqual(self.servicer.counts["FreeFunctions"], frees_before + 2)
+
+    def test_capture_training_steps_and_external_optimizer_parity(self) -> None:
+        _manual_seed(11)
+        batches = [(torch.randn((4, 8)), torch.randint(0, 5, (4,))) for _ in range(5)]
+        base = torch.nn.Sequential(torch.nn.Linear(8, 12), torch.nn.SiLU(), torch.nn.Linear(12, 5))
+
+        def _assert_close_params(a: torch.nn.Module, b: torch.nn.Module) -> None:
+            for pa, pb in zip(a.parameters(), b.parameters(), strict=True):
+                torch.testing.assert_close(pa.detach().cpu(), pb.detach().cpu(), atol=1e-5, rtol=1e-5)
+
+        with remote.enable(router=self.addr, device="cpu") as sess:
+            rem_batches = [(x.to("cuda"), y.to("cuda")) for x, y in batches]
+
+            # 1. Full SGD step (warmup=0, clip_grad_norm_) and capturable AdamW + bf16 autocast (warmup=1).
+            for use_adam, warmup in ((False, 0), (True, 1)):
+                eager_m, cap_m = copy.deepcopy(base).to("cuda"), copy.deepcopy(base).to("cuda")
+
+                def _make_opt(m: torch.nn.Module) -> torch.optim.Optimizer:
+                    if use_adam:
+                        return torch.optim.AdamW(m.parameters(), lr=1e-2, capturable=True)
+                    return torch.optim.SGD(m.parameters(), lr=0.1)
+
+                eager_opt, cap_opt = _make_opt(eager_m), _make_opt(cap_m)
+
+                def _one_step(
+                    m: torch.nn.Module, opt: torch.optim.Optimizer, x: torch.Tensor, y: torch.Tensor
+                ) -> torch.Tensor:
+                    opt.zero_grad(set_to_none=True)
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_adam):
+                        loss = torch.nn.functional.cross_entropy(m(x), y)
+                    _backward(loss)
+                    if not use_adam:
+                        torch.nn.utils.clip_grad_norm_(m.parameters(), max_norm=1.0)
+                    _step(opt)
+                    return loss if not use_adam else loss.detach()
+
+                eager_losses = [float(_one_step(eager_m, eager_opt, x, y).cpu().item()) for x, y in rem_batches]
+
+                @remote.capture(name="adamw" if use_adam else "sgd", session=sess, warmup=warmup)
+                def cap_step(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+                    return _one_step(cap_m, cap_opt, x, y)
+
+                with cap_step:
+                    self.servicer.counts["GetTensor"] = 0
+                    loss_ts: list[torch.Tensor] = []
+                    for idx, (x, y) in enumerate(rem_batches):
+                        run_b, call_b = self.servicer.counts["RunOp"], self.servicer.counts["CallFunction"]
+                        loss_ts.append(cap_step(x, y))
+                        if idx > warmup:
+                            self.assertEqual(self.servicer.counts["RunOp"], run_b)
+                            self.assertEqual(self.servicer.counts["CallFunction"], call_b + 1)
+                    self.assertEqual(self.servicer.counts["GetTensor"], 0)
+                    for got_t, want in zip(loss_ts, eager_losses, strict=True):
+                        self.assertAlmostEqual(float(got_t.cpu().item()), want, places=5)
+                    _assert_close_params(cap_m, eager_m)
+
+            # 2. Captured fwd+bwd with external zero_grad and opt.step(), plus grad accumulation fallback.
+            eager_ext, cap_ext = copy.deepcopy(base).to("cuda"), copy.deepcopy(base).to("cuda")
+            e_opt = torch.optim.SGD(eager_ext.parameters(), lr=0.1)
+            c_opt = torch.optim.SGD(cap_ext.parameters(), lr=0.1)
+            for x, y in rem_batches[:3]:
+                e_opt.zero_grad(set_to_none=True)
+                _backward(torch.nn.functional.cross_entropy(eager_ext(x), y))
+                _step(e_opt)
+
+            @remote.capture(name="fwd_bwd", session=sess)
+            def fwd_bwd(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+                loss = torch.nn.functional.cross_entropy(cap_ext(x), y)
+                _backward(loss)
+                return loss.detach()
+
+            with fwd_bwd:
+                for idx, (x, y) in enumerate(rem_batches[:3]):
+                    c_opt.zero_grad(set_to_none=True)
+                    call_b = self.servicer.counts["CallFunction"]
+                    _ = fwd_bwd(x, y)
+                    if idx > 0:
+                        self.assertEqual(self.servicer.counts["CallFunction"], call_b + 1)
+                    self.assertTrue(all(p.grad is not None for p in cap_ext.parameters()))
+                    _step(c_opt)
+                _assert_close_params(cap_ext, eager_ext)
+
+                # Skipping zero_grad() (gradient accumulation) falls back to eager and accumulates exact grads.
+                e_opt.zero_grad(set_to_none=True)
+                c_opt.zero_grad(set_to_none=True)
+                for x, y in rem_batches[3:5]:
+                    _backward(torch.nn.functional.cross_entropy(eager_ext(x), y))
+                call_b = self.servicer.counts["CallFunction"]
+                _ = fwd_bwd(*rem_batches[3])
+                self.assertEqual(self.servicer.counts["CallFunction"], call_b + 1)
+                _ = fwd_bwd(*rem_batches[4])
+                self.assertEqual(self.servicer.counts["CallFunction"], call_b + 1)
+                for pc, pe in zip(cap_ext.parameters(), eager_ext.parameters(), strict=True):
+                    assert pc.grad is not None and pe.grad is not None
+                    torch.testing.assert_close(pc.grad.cpu(), pe.grad.cpu(), atol=1e-5, rtol=1e-5)
+
+            # 3. Explicit requires_grad=True input rebinds .grad on replay, and pre-existing arg.grad aborts capture.
+            w_in = torch.tensor([[2.0, -3.0]], device="cuda")
+
+            @remote.capture(name="input_grad", session=sess)
+            def input_grad_step(x: torch.Tensor) -> torch.Tensor:
+                loss = (x * w_in).sum()
+                _backward(loss)
+                return loss.detach()
+
+            with input_grad_step:
+                x_a = torch.tensor([[1.0, 2.0]], device="cuda", requires_grad=True)
+                x_b = torch.tensor([[4.0, 5.0]], device="cuda", requires_grad=True)
+                _ = input_grad_step(x_a)
+                call_b = self.servicer.counts["CallFunction"]
+                _ = input_grad_step(x_b)
+                self.assertEqual(self.servicer.counts["CallFunction"], call_b + 1)
+                assert x_b.grad is not None
+                torch.testing.assert_close(x_b.grad.cpu(), torch.tensor([[2.0, -3.0]]))
+
+            @remote.capture(name="preexisting_input_grad", session=sess)
+            def pre_grad_step(x: torch.Tensor) -> torch.Tensor:
+                loss = (x * w_in).sum()
+                _backward(loss)
+                return loss.detach()
+
+            x_p1 = torch.tensor([[1.0, 2.0]], device="cuda", requires_grad=True)
+            x_p2 = torch.tensor([[4.0, 5.0]], device="cuda", requires_grad=True)
+            x_p1.grad = torch.tensor([[1.0, 1.0]], device="cuda")
+            x_p2.grad = torch.tensor([[10.0, 10.0]], device="cuda")
+            _ = pre_grad_step(x_p1)
+            self.assertFalse(pre_grad_step.captured)
+            self.assertIn("pre-existing grad", pre_grad_step.fallback_reason or "")
+            _ = pre_grad_step(x_p2)
+            torch.testing.assert_close(x_p1.grad.cpu(), torch.tensor([[3.0, -2.0]]))
+            torch.testing.assert_close(x_p2.grad.cpu(), torch.tensor([[12.0, 7.0]]))
+
+    def test_capture_guards_and_fallbacks(self) -> None:
+        with remote.enable(router=self.addr, device="cpu") as sess:
+            w = torch.randn((4, 4), device="cuda")
+            a, b = torch.tensor([1.0, 2.0], device="cuda"), torch.tensor([10.0, 20.0], device="cuda")
+
+            # 1. Shape, arg-count, and dtype changes fall back cleanly while preserving replay for matching calls.
+            @remote.capture(name="guarded")
+            def guarded(*xs: torch.Tensor) -> torch.Tensor:
+                out = xs[0] @ w
+                for extra in xs[1:]:
+                    out = out + extra
+                return out
+
+            with guarded:
+                x1, x2 = torch.randn((2, 4), device="cuda"), torch.randn((2, 4), device="cuda")
+                x_big = torch.randn((3, 4), device="cuda")
+                with torch.no_grad():
+                    _ = guarded(x1)
+                    run_traced = self.servicer.counts["RunOp"]
+                    torch.testing.assert_close(guarded(x2).cpu(), x2.cpu() @ w.cpu(), atol=1e-5, rtol=1e-5)
+                    self.assertEqual(self.servicer.counts["RunOp"], run_traced)
+                    torch.testing.assert_close(guarded(x_big).cpu(), x_big.cpu() @ w.cpu(), atol=1e-5, rtol=1e-5)
+                    want_two = (x1.cpu() @ w.cpu()) + x2.cpu()
+                    torch.testing.assert_close(guarded(x1, x2).cpu(), want_two, atol=1e-5, rtol=1e-5)
+                    self.assertEqual(guarded.replay_count, 1)
+                    run_resume = self.servicer.counts["RunOp"]
+                    torch.testing.assert_close(guarded(x2).cpu(), x2.cpu() @ w.cpu(), atol=1e-5, rtol=1e-5)
+                    self.assertEqual(self.servicer.counts["RunOp"], run_resume)
+                    self.assertEqual(guarded.replay_count, 2)
+
+            @remote.capture(name="poly")
+            def scale_poly(t: torch.Tensor) -> torch.Tensor:
+                return t * 2.0 + 1.0
+
+            with scale_poly:
+                _ = scale_poly(a)
+                calls_b = self.servicer.counts["CallFunction"]
+                out_bf16: torch.Tensor = scale_poly(a.to(torch.bfloat16))
+                self.assertEqual(self.servicer.counts["CallFunction"], calls_b)
+                self.assertEqual(out_bf16.dtype, torch.bfloat16)
+
+            # 2. Host readbacks, local host ops, active autograd outputs, and worker DefineFunction rejection.
+            @remote.capture
+            def with_item(t: torch.Tensor) -> torch.Tensor:
+                return t + float(t.sum().item())
+
+            torch.testing.assert_close(with_item(a).cpu(), torch.tensor([4.0, 5.0]))
+            self.assertFalse(with_item.captured)
+            self.assertIn("readback", with_item.fallback_reason or "")
+            torch.testing.assert_close(with_item(b).cpu(), torch.tensor([40.0, 50.0]))
+
+            @remote.capture
+            def with_cpu(t: torch.Tensor) -> torch.Tensor:
+                _ = t.cpu()
+                return t * 3.0
+
+            _ = with_cpu(a)
+            self.assertIn("GetTensor", with_cpu.fallback_reason or "")
+
+            lin = torch.nn.Linear(4, 2).to("cuda")
+            opt_nc = torch.optim.AdamW(lin.parameters(), lr=1e-2, capturable=False)
+            x_nc = torch.randn((2, 4), device="cuda")
+
+            @remote.capture
+            def step_nc(t: torch.Tensor) -> torch.Tensor:
+                opt_nc.zero_grad(set_to_none=True)
+                loss = lin(t).pow(2).mean()
+                _backward(loss)
+                _step(opt_nc)
+                return loss.detach()
+
+            _ = step_nc(x_nc)
+            self.assertIn("local host op", step_nc.fallback_reason or "")
+
+            @remote.capture
+            def fwd_with_grad(t: torch.Tensor) -> torch.Tensor:
+                return lin(t)
+
+            y_ag: torch.Tensor = fwd_with_grad(x_nc)
+            self.assertIn("autograd", fwd_with_grad.fallback_reason or "")
+            _backward(y_ag.sum())
+            self.assertIsNotNone(lin.weight.grad)
+
+            self.servicer.fail_next_define = True
+
+            @sess.capture
+            def worker_reject(t: torch.Tensor) -> torch.Tensor:
+                return t + 1.0
+
+            torch.testing.assert_close(worker_reject(a).cpu(), torch.tensor([2.0, 3.0]))
+            self.assertIn("DefineFunction failed", worker_reject.fallback_reason or "")
+
+            # 3. Closure tensor aliased to an explicit arg during tracing refuses capture rather than compiling x + x.
+            @sess.capture
+            def add_closed_over(t: torch.Tensor) -> torch.Tensor:
+                return t + a
+
+            torch.testing.assert_close(add_closed_over(a).cpu(), torch.tensor([2.0, 4.0]))
+            self.assertFalse(add_closed_over.captured)
+            self.assertIn("closed-over", add_closed_over.fallback_reason or "")
+            torch.testing.assert_close(add_closed_over(b).cpu(), torch.tensor([11.0, 22.0]))
+
+            # 4. Non-primitive / temporary arguments reject capture rather than matching by id().
+            @sess.capture
+            def slice_step(t: torch.Tensor, s: slice) -> torch.Tensor:
+                return t[s] * 2.0
+
+            vec = torch.tensor([1.0, 2.0, 3.0, 4.0], device="cuda")
+            torch.testing.assert_close(slice_step(vec, slice(0, 2)).cpu(), torch.tensor([2.0, 4.0]))
+            self.assertFalse(slice_step.captured)
+            self.assertIn("unsupported argument type", slice_step.fallback_reason or "")
+            torch.testing.assert_close(slice_step(vec, slice(2, 4)).cpu(), torch.tensor([6.0, 8.0]))
+
+            # 5. Pairwise input aliasing guard and reset() re-capture with dict/duplicate/None outputs.
+            @sess.capture
+            def pair_add(u: torch.Tensor, v: torch.Tensor) -> dict[str, torch.Tensor | None]:
+                s = u + v * 2.0
+                return {"sum": s, "dup": s, "none": None}
+
+            with pair_add:
+                _ = pair_add(a, a)
+                calls_b = self.servicer.counts["CallFunction"]
+                out_d: dict[str, torch.Tensor | None] = pair_add(a, b)
+                self.assertEqual(self.servicer.counts["CallFunction"], calls_b)
+                assert out_d["sum"] is not None
+                torch.testing.assert_close(out_d["sum"].cpu(), torch.tensor([21.0, 42.0]))
+                pair_add.reset()
+                _ = pair_add(a, b)
+                out_r: dict[str, torch.Tensor | None] = pair_add(b, a)
+                self.assertEqual(self.servicer.counts["CallFunction"], calls_b + 1)
+                self.assertIs(out_r["sum"], out_r["dup"])
+                self.assertIsNone(out_r["none"])
+                assert out_r["sum"] is not None
+                torch.testing.assert_close(out_r["sum"].cpu(), torch.tensor([12.0, 24.0]))
+
 
 @unittest.skipUnless(_has_torch, "requires torch and grpc")
 class TestRemoteFrontendXLA(unittest.TestCase):
@@ -1144,6 +1500,49 @@ class TestRemoteFrontendXLA(unittest.TestCase):
             self.assertIsInstance(rem_out, remote.RemoteTensor)
             self.assertEqual(rem_out.device, torch.device("xla", 0))
             torch.testing.assert_close(rem_out.cpu(), ref_out, atol=1e-5, rtol=1e-5)
+
+            # Verify captured training loop on XLA replays in one CallFunction RPC per step with mark_step().
+            ref_train = torch.nn.Sequential(torch.nn.Linear(8, 12), torch.nn.SiLU(), torch.nn.Linear(12, 4))
+            xla_train = copy.deepcopy(ref_train).to("xla")
+            ref_opt = torch.optim.SGD(ref_train.parameters(), lr=0.05)
+            xla_opt = torch.optim.SGD(xla_train.parameters(), lr=0.05)
+            train_batches = [
+                (torch.randn((3, 8), generator=gen), torch.randint(0, 4, (3,), generator=gen))
+                for _ in range(4)
+            ]
+
+            ref_losses: list[float] = []
+            for bx, by in train_batches:
+                ref_opt.zero_grad(set_to_none=True)
+                loss = torch.nn.functional.cross_entropy(ref_train(bx), by)
+                _backward(loss)
+                _step(ref_opt)
+                ref_losses.append(float(loss.item()))
+
+            @remote.capture(name="xla_train_step", session=sess)
+            def xla_step(bx: torch.Tensor, by: torch.Tensor) -> torch.Tensor:
+                xla_opt.zero_grad(set_to_none=True)
+                loss = torch.nn.functional.cross_entropy(xla_train(bx), by)
+                _backward(loss)
+                _step(xla_opt)
+                return loss.detach()
+
+            with xla_step:
+                self.servicer.counts["GetTensor"] = 0
+                xla_losses: list[torch.Tensor] = []
+                for idx, (bx, by) in enumerate((bx.to("xla"), by.to("xla")) for bx, by in train_batches):
+                    run_b, call_b = self.servicer.counts["RunOp"], self.servicer.counts["CallFunction"]
+                    xla_losses.append(xla_step(bx, by))
+                    sess.mark_step()
+                    if idx > 0:
+                        self.assertEqual(self.servicer.counts["RunOp"], run_b)
+                        self.assertEqual(self.servicer.counts["CallFunction"], call_b + 1)
+                sess.sync()
+                self.assertEqual(self.servicer.counts["GetTensor"], 0)
+                for got_t, want in zip(xla_losses, ref_losses, strict=True):
+                    self.assertAlmostEqual(float(got_t.cpu().item()), want, places=5)
+                for gp, wp in zip(xla_train.parameters(), ref_train.parameters(), strict=True):
+                    torch.testing.assert_close(gp.detach().cpu(), wp.detach(), atol=1e-5, rtol=1e-5)
 
         self.assertEqual(self.servicer.counts["CloseSession"], 1)
 
