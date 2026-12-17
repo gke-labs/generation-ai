@@ -605,8 +605,8 @@ func TestSaveModelWeights_RouterValidation(t *testing.T) {
 	worker := newFakeTensorWorker()
 	workerAddr := startFakeWorkerServer(t, worker)
 
-	agentSrv := &workerTestAgent{endpoint: workerAddr}
-	agentAddr := startWorkerTestAgent(t, agentSrv)
+	agentSrv := &fakeAgent{endpoint: workerAddr}
+	agentAddr := startAgent(t, agentSrv)
 
 	sha := strings.Repeat("a", 64)
 	storeSrv := startFakeModelstoreForWeights(t, map[string]weightstore.Manifest{
@@ -761,37 +761,20 @@ func decodeFloat32Slice(buf []byte) []float32 {
 
 func startFakeWorkerServer(t *testing.T, worker pb.TensorWorkerServer) string {
 	t.Helper()
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv := grpc.NewServer()
-	pb.RegisterTensorWorkerServer(srv, worker)
-	go func() { _ = srv.Serve(lis) }()
-	t.Cleanup(func() {
-		srv.Stop()
-		_ = lis.Close()
+	return startTestGRPC(t, func(s *grpc.Server) {
+		pb.RegisterTensorWorkerServer(s, worker)
 	})
-	return lis.Addr().String()
 }
 
 func startRouterGRPC(t *testing.T, routerSrv *Server) pb.TensorWorkerClient {
 	t.Helper()
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	grpcSrv := grpc.NewServer()
-	pb.RegisterEngineServer(grpcSrv, routerSrv)
-	pb.RegisterTensorWorkerServer(grpcSrv, routerSrv)
-	go func() { _ = grpcSrv.Serve(lis) }()
-	t.Cleanup(func() {
-		grpcSrv.Stop()
-		_ = lis.Close()
-		_ = routerSrv.Close()
+	t.Cleanup(func() { _ = routerSrv.Close() })
+	addr := startTestGRPC(t, func(s *grpc.Server) {
+		pb.RegisterEngineServer(s, routerSrv)
+		pb.RegisterTensorWorkerServer(s, routerSrv)
 	})
 
-	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -805,20 +788,10 @@ func TestTensorWorker_EndToEnd_FakeAgentAndWorker(t *testing.T) {
 	workerAddr := startFakeWorkerServer(t, worker)
 
 	agentSrv := &fakeAgent{endpoint: workerAddr}
-	agentLis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	agentGRPC := grpc.NewServer()
-	pb.RegisterAgentServer(agentGRPC, agentSrv)
-	go func() { _ = agentGRPC.Serve(agentLis) }()
-	t.Cleanup(func() {
-		agentGRPC.Stop()
-		_ = agentLis.Close()
-	})
+	agentAddr := startAgent(t, agentSrv)
 
 	routerSrv := NewServer(nil, "", "", "")
-	routerSrv.UseLocalAgent(agentLis.Addr().String())
+	routerSrv.UseLocalAgent(agentAddr)
 	client := startRouterGRPC(t, routerSrv)
 
 	// 1. CreateSession starts "executor" on the local agent and tracks the session.
@@ -1066,10 +1039,10 @@ func TestTensorWorker_EndToEnd_FakeAgentAndWorker(t *testing.T) {
 		t.Fatalf("session %q still tracked after RemoveExecutor", sess2.GetSessionId())
 	}
 	routerSrv.mu.RLock()
-	_, epTracked := routerSrv.workerEndpoints[agentLis.Addr().String()]
+	_, epTracked := routerSrv.workerEndpoints[agentAddr]
 	routerSrv.mu.RUnlock()
 	if epTracked {
-		t.Fatalf("workerEndpoints still tracks %q after RemoveExecutor", agentLis.Addr().String())
+		t.Fatalf("workerEndpoints still tracks %q after RemoveExecutor", agentAddr)
 	}
 }
 
@@ -1132,81 +1105,6 @@ func TestTensorWorker_K8sPodPlacement(t *testing.T) {
 	}
 }
 
-type workerTestAgent struct {
-	pb.UnimplementedAgentServer
-
-	mu         sync.Mutex
-	endpoint   string
-	procStatus *pb.ProcessStatus
-	startCalls int
-	getCalls   int
-}
-
-func (a *workerTestAgent) setEndpoint(ep string) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.endpoint = ep
-}
-
-func (a *workerTestAgent) setStatus(st *pb.ProcessStatus) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.procStatus = st
-}
-
-func (a *workerTestAgent) getProcessCalls() int {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.getCalls
-}
-
-func (a *workerTestAgent) StartProcess(_ context.Context, req *pb.StartProcessRequest) (*pb.StartProcessResponse, error) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.startCalls++
-	return &pb.StartProcessResponse{
-		Status: &pb.ProcessStatus{
-			Id:       req.GetId(),
-			Process:  req.GetProcess(),
-			State:    "running",
-			Endpoint: a.endpoint,
-		},
-	}, nil
-}
-
-func (a *workerTestAgent) GetProcess(_ context.Context, req *pb.GetProcessRequest) (*pb.GetProcessResponse, error) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.getCalls++
-	if a.procStatus != nil {
-		return &pb.GetProcessResponse{Status: a.procStatus}, nil
-	}
-	return &pb.GetProcessResponse{
-		Status: &pb.ProcessStatus{
-			Id:       req.GetId(),
-			Process:  req.GetId(),
-			State:    "running",
-			Endpoint: a.endpoint,
-		},
-	}, nil
-}
-
-func startWorkerTestAgent(t *testing.T, srv *workerTestAgent) string {
-	t.Helper()
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	grpcSrv := grpc.NewServer()
-	pb.RegisterAgentServer(grpcSrv, srv)
-	go func() { _ = grpcSrv.Serve(lis) }()
-	t.Cleanup(func() {
-		grpcSrv.Stop()
-		_ = lis.Close()
-	})
-	return lis.Addr().String()
-}
-
 func TestTensorWorker_K8sPodPlacement_ConcurrentCreateSession(t *testing.T) {
 	ctx := t.Context()
 	worker := newFakeTensorWorker()
@@ -1240,7 +1138,7 @@ func TestTensorWorker_K8sPodPlacement_ConcurrentCreateSession(t *testing.T) {
 		return true, nil, apierrors.NewAlreadyExists(corev1.Resource("pods"), pod.Name)
 	})
 
-	agentSrv := &workerTestAgent{endpoint: workerAddr}
+	agentSrv := &fakeAgent{endpoint: workerAddr}
 	routerSrv := NewServer(clientset, "test-ns", "test-image", "nvidia-l4")
 	routerSrv.agentDialer = fakeAgentDialer(t, agentSrv)
 	client := startRouterGRPC(t, routerSrv)
@@ -1285,8 +1183,8 @@ func TestTensorWorker_WorkerRestartCleanup(t *testing.T) {
 	worker2.nextSessID = 100
 	addr2 := startFakeWorkerServer(t, worker2)
 
-	agentSrv := &workerTestAgent{endpoint: addr1}
-	agentAddr := startWorkerTestAgent(t, agentSrv)
+	agentSrv := &fakeAgent{endpoint: addr1}
+	agentAddr := startAgent(t, agentSrv)
 
 	routerSrv := NewServer(nil, "", "", "")
 	routerSrv.UseLocalAgent(agentAddr)
@@ -1339,9 +1237,9 @@ func TestTensorWorker_CreateSessionCrashDiagnostics(t *testing.T) {
 	deadAddr := deadLis.Addr().String()
 	_ = deadLis.Close()
 
-	agentSrv := &workerTestAgent{
+	agentSrv := &fakeAgent{
 		endpoint: deadAddr,
-		procStatus: &pb.ProcessStatus{
+		postStartStatus: &pb.ProcessStatus{
 			Id:       "executor",
 			Process:  "executor",
 			State:    "exited with code 1",
@@ -1349,7 +1247,7 @@ func TestTensorWorker_CreateSessionCrashDiagnostics(t *testing.T) {
 			Output:   "RuntimeError: CUDA initialization failed",
 		},
 	}
-	agentAddr := startWorkerTestAgent(t, agentSrv)
+	agentAddr := startAgent(t, agentSrv)
 
 	routerSrv := NewServer(nil, "", "", "")
 	routerSrv.workerCreateTimeout = 100 * time.Millisecond
@@ -1363,8 +1261,11 @@ func TestTensorWorker_CreateSessionCrashDiagnostics(t *testing.T) {
 	if !strings.Contains(err.Error(), "exited with code 1") || !strings.Contains(err.Error(), "CUDA initialization failed") {
 		t.Fatalf("CreateSession error = %q, want worker exit state and output", err.Error())
 	}
-	if got := agentSrv.getProcessCalls(); got != 1 {
-		t.Fatalf("GetProcess calls = %d, want 1", got)
+	agentSrv.mu.Lock()
+	gotCalls := agentSrv.getProcessCalls
+	agentSrv.mu.Unlock()
+	if gotCalls != 1 {
+		t.Fatalf("GetProcess calls = %d, want 1", gotCalls)
 	}
 
 	routerSrv.mu.RLock()
@@ -1379,8 +1280,10 @@ func TestTensorWorker_CreateSessionCrashDiagnostics(t *testing.T) {
 	liveWorker := newFakeTensorWorker()
 	liveAddr := startFakeWorkerServer(t, liveWorker)
 	liveWorker.setNextError("CreateSession", status.Error(codes.InvalidArgument, "unsupported device"))
-	agentSrv.setEndpoint(liveAddr)
-	agentSrv.setStatus(&pb.ProcessStatus{Id: "executor", Process: "executor", State: "running", Endpoint: liveAddr})
+	agentSrv.mu.Lock()
+	agentSrv.endpoint = liveAddr
+	agentSrv.postStartStatus = nil
+	agentSrv.mu.Unlock()
 
 	_, err = client.CreateSession(ctx, &pb.CreateSessionRequest{Device: "tpu"})
 	if status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), "unsupported device") {
@@ -1393,8 +1296,8 @@ func TestTensorWorker_PruneExpiredSessionOnNotFound(t *testing.T) {
 	worker := newFakeTensorWorker()
 	workerAddr := startFakeWorkerServer(t, worker)
 
-	agentSrv := &workerTestAgent{endpoint: workerAddr}
-	agentAddr := startWorkerTestAgent(t, agentSrv)
+	agentSrv := &fakeAgent{endpoint: workerAddr}
+	agentAddr := startAgent(t, agentSrv)
 
 	routerSrv := NewServer(nil, "", "", "")
 	routerSrv.UseLocalAgent(agentAddr)
@@ -1650,22 +1553,14 @@ aoti.compile_package(ep, sys.argv[1])
 		agentSrv.TLSDir = agentTLSDir
 		agentSrv.Processes = procs
 
-		agentLis, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		agentGRPC := grpc.NewServer(agentOpts...)
-		pb.RegisterAgentServer(agentGRPC, agentSrv)
-		go func() { _ = agentGRPC.Serve(agentLis) }()
+		agentAddr := startAgent(t, agentSrv, agentOpts...)
 		t.Cleanup(func() {
 			stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer cancel()
 			_, _ = agentSrv.StopProcess(stopCtx, &pb.StopProcessRequest{Id: "executor"})
-			agentGRPC.Stop()
-			_ = agentLis.Close()
 		})
 
-		routerSrv.UseLocalAgent(agentLis.Addr().String())
+		routerSrv.UseLocalAgent(agentAddr)
 		routerSrv.UseWeightStore(ws)
 		client := startRouterGRPC(t, routerSrv)
 
@@ -1685,7 +1580,7 @@ aoti.compile_package(ep, sys.argv[1])
 		if err != nil || len(beforeList.GetProcesses()) != 1 {
 			t.Fatalf("ListProcesses after CreateSession = (%+v, %v), want 1 process", beforeList, err)
 		}
-		execEp, err := routerSrv.startRuntime(ctx, agentLis.Addr().String())
+		execEp, err := routerSrv.startRuntime(ctx, agentAddr)
 		if err != nil {
 			t.Fatalf("startRuntime on active TensorWorker agent: %v", err)
 		}
@@ -2149,42 +2044,23 @@ func startRouterWithRealWorkerAndStore(t *testing.T, checkImport string, modelst
 	agentSrv.Host = "127.0.0.1"
 	agentSrv.Processes = procs
 
-	agentLis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	agentGRPC := grpc.NewServer()
-	pb.RegisterAgentServer(agentGRPC, agentSrv)
-	go func() { _ = agentGRPC.Serve(agentLis) }()
+	agentAddr := startAgent(t, agentSrv)
 	t.Cleanup(func() {
 		stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		_, _ = agentSrv.StopProcess(stopCtx, &pb.StopProcessRequest{Id: "executor"})
-		agentGRPC.Stop()
-		_ = agentLis.Close()
 	})
 
 	routerSrv := NewServer(nil, "", "", "")
 	if ws != nil {
 		routerSrv.UseWeightStore(ws)
 	}
-	routerSrv.UseLocalAgent(agentLis.Addr().String())
-	routerLis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	routerGRPC := grpc.NewServer(
-		grpc.MaxRecvMsgSize(workerMaxMsgSize),
-		grpc.MaxSendMsgSize(workerMaxMsgSize),
-	)
-	pb.RegisterTensorWorkerServer(routerGRPC, routerSrv)
-	go func() { _ = routerGRPC.Serve(routerLis) }()
-	t.Cleanup(func() {
-		routerGRPC.Stop()
-		_ = routerLis.Close()
-	})
+	routerSrv.UseLocalAgent(agentAddr)
+	routerAddr := startTestGRPC(t, func(s *grpc.Server) {
+		pb.RegisterTensorWorkerServer(s, routerSrv)
+	}, grpc.MaxRecvMsgSize(workerMaxMsgSize), grpc.MaxSendMsgSize(workerMaxMsgSize))
 
-	return pyBin, pyPath, routerLis.Addr().String()
+	return pyBin, pyPath, routerAddr
 }
 
 func envWithoutCUDA(baseEnv []string) []string {
