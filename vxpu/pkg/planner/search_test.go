@@ -143,3 +143,42 @@ func TestSearch_OnlyAtLegalCuts(t *testing.T) {
 		t.Errorf("best: %+v", sr.Top[0])
 	}
 }
+
+// Scoring the same layout repeatedly yields bit-identical Ms values, and
+// two searches with the same seed follow the same trajectory.
+func TestScore_Deterministic(t *testing.T) {
+	fleet := fleetOf(t, "g2-standard-48", "g2-standard-48", "c3d-standard-60", "c3d-standard-60")
+	s := NewScorer(deepseekFull(), fleet, skewedCounts())
+	mixed := Layout{Dense: make([]int, s.Layers()), Experts: make([]int, s.Layers())}
+	for i := range mixed.Dense {
+		mixed.Dense[i] = i % len(fleet)
+		if i%2 == 0 {
+			mixed.Experts[i] = mixed.Dense[i]
+		} else {
+			mixed.Experts[i] = (i + 1) % len(fleet)
+		}
+	}
+	wantBits := math.Float64bits(s.Score(mixed).Ms)
+	for range 100 {
+		if gotBits := math.Float64bits(s.Score(mixed).Ms); gotBits != wantBits {
+			t.Fatalf("non-deterministic Score.Ms: got bits %x, want %x", gotBits, wantBits)
+		}
+	}
+
+	run := func() []Scored {
+		sr := NewSearch(s, 10, 1)
+		for range 500 {
+			sr.Step()
+		}
+		return sr.Top
+	}
+	a, b := run(), run()
+	if len(a) != len(b) {
+		t.Fatalf("seeded searches returned %d vs %d layouts", len(a), len(b))
+	}
+	for i := range a {
+		if a[i].Layout.key() != b[i].Layout.key() || math.Float64bits(a[i].Ms) != math.Float64bits(b[i].Ms) {
+			t.Fatalf("top[%d] diverged: %+v vs %+v", i, a[i], b[i])
+		}
+	}
+}
