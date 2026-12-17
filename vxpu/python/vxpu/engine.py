@@ -66,6 +66,7 @@ from . import (
     worker_memory,
     worker_pb2,
     worker_server,
+    worker_stats,
     xla_runtime,
 )  # noqa: F401  (registers vxpu::* before a graph that calls them is loaded)
 from .localblobs import external_files_dir
@@ -1137,42 +1138,6 @@ class Engine:
 
         print("[vxpu] " + self.plan.summary(self.plan_ops()).replace("\n", "\n[vxpu] "), flush=True)
 
-    def _on_bytes(self, downloaded):
-        with self._bytes_lock:
-            self.bytes_fetched += downloaded
-            fetched = self.bytes_fetched
-        if self.progress_callback:
-            self.progress_callback(fetched)
-
-    def _fetch_bound(self, cas_dir, stop_event=None):
-        """Fetch bound tensors concurrently. Copy them to the device on a
-        worker thread, using a dedicated CUDA stream when running on CUDA.
-        Stop early if stop_event is set."""
-        self._timing_bound = fetch_bound_tensors(
-            list(self.binding.get("bound", {}).items()),
-            self.manifest["files"],
-            self.shared,
-            self.device,
-            cas_dir=cas_dir,
-            stop_event=stop_event,
-            bytes_callback=self._on_bytes,
-            copy_worker_hook=self._copy_worker_hook,
-        )
-
-    def _fetch_stacked(self, cas_dir, stop_event=None):
-        """Fetch stacked parameters assembled from checkpoint per-expert tensors.
-        Stop early if stop_event is set."""
-        self._timing_stacked = fetch_stacked_tensors(
-            self.binding.get("stacked", {}),
-            self.manifest["tensors"],
-            self.manifest["files"],
-            self.shared,
-            self.device,
-            cas_dir=cas_dir,
-            stop_event=stop_event,
-            bytes_callback=self._on_bytes,
-        )
-
     def _fetch_external_tensors(self, external, cas_dir, mm, local_experts, local_tables, stop_event=None):
         """Fetch expert tables and n-gram table tensors into host memory without
         constructing modules. Stop early if stop_event is set."""
@@ -1291,27 +1256,6 @@ class Engine:
                     self.plan.note("n-gram tables: rows read straight from checkpoint files with pread (io_uring unavailable)")
         for key in remote_tables:
             ops.ENGRAM_DIM[key] = external.get("engram", {})[str(key)]["dim"]
-
-    def _bind_external(self, external, cas_dir):
-        """Tensors the graphs call out for (ops.py): the expert banks and
-        the n-gram tables. They stay on the host, assembled as the model's
-        own modules so the fork's code computes on them; the graphs, on
-        whatever device they run, reach them through the ops. A device
-        copy of 272 GB of experts is exactly what this avoids."""
-        from . import deepseek_v41 as ds
-        args = ds.model_args(self.manifest["source"]["repo"], self.max_cache_len)
-        mm = external_files_dir(self.external_dir, self.manifest)
-        self.external.remote_nodes = self._connect_remote_nodes()
-        self._remote_layers = {i for kind, i in self.external.remote_nodes if kind == "experts"}
-        remote_tables = {i for kind, i in self.external.remote_nodes if kind == "engram"}
-        specs = external.get("experts", {})
-        if self.plan["layer_range"]:  # another executor runs the other ranges, with their experts (#387)
-            self._remote_layers |= {int(layer) for layer in specs if not self._in_range(int(layer))}
-            remote_tables |= {int(k) for k in external.get("engram", {}) if not self._in_range(int(k))}
-        local = {int(layer) for layer in specs} - self._remote_layers
-        local_tables = {int(k) for k in external.get("engram", {})} - remote_tables
-        fetched_experts, fetched_engram = self._fetch_external_tensors(external, cas_dir, mm, local, local_tables)
-        self._assemble_external(external, args, mm, local, remote_tables, fetched_experts, fetched_engram)
 
     def _in_range(self, layer):
         """Whether this engine runs `layer` (all of them without a layer range)."""
@@ -1578,43 +1522,38 @@ class Engine:
                 1 for seg in self._program.segments
                 if seg.run == plan_pb2.SEGMENT_RUN_XLA
             )
-            if self._speculation is not None:
-                assert self._verify is not None
-                self._verify_split = segments.apply_plan(
-                    self._verify,
-                    self._program,
-                    self._plan_device,
-                    self.plan["aoti_cache_dir"],
-                    direct=self.plan["direct_host_ops"],
-                    plan=self.plan,
-                    worker=self.worker,
-                    worker_session_id=self._worker_model_session_id,
-                )
-                self._segment_info = segment_info(self._verify_split.split)
-                total, packaged = self._verify_split.vxpu_segments
-                print(
-                    f"[vxpu] verify graph follows plan: {total} segments, {packaged} packaged, {captured} captured, {xla_segs} xla",
-                    flush=True,
-                )
-                self._verify_run = self._verify_split
+            pinned_handles = [
+                (self.shared[name], handle)
+                for name, handle in self.weight_handles.items()
+                if name in self.shared
+            ]
+            mutable_tensors = list(scratch.values())
+            is_verify = self._speculation is not None
+            target_gm = self._verify if is_verify else self._decode
+            assert target_gm is not None
+            applied = segments.apply_plan(
+                target_gm,
+                self._program,
+                self._plan_device,
+                self.plan["aoti_cache_dir"],
+                self.worker,
+                self._worker_model_session_id,
+                direct=self.plan["direct_host_ops"],
+                plan=self.plan,
+                pinned_handles=pinned_handles,
+                mutable_tensors=mutable_tensors,
+            )
+            self._segment_info = segment_info(applied.split)
+            total, packaged = applied.vxpu_segments
+            phase_name = "verify" if is_verify else "decode"
+            print(
+                f"[vxpu] {phase_name} graph follows plan: {total} segments, {packaged} packaged, {captured} captured, {xla_segs} xla",
+                flush=True,
+            )
+            if is_verify:
+                self._verify_split = self._verify_run = applied
             else:
-                self._decode_split = segments.apply_plan(
-                    self._decode,
-                    self._program,
-                    self._plan_device,
-                    self.plan["aoti_cache_dir"],
-                    direct=self.plan["direct_host_ops"],
-                    plan=self.plan,
-                    worker=self.worker,
-                    worker_session_id=self._worker_model_session_id,
-                )
-                self._segment_info = segment_info(self._decode_split.split)
-                total, packaged = self._decode_split.vxpu_segments
-                print(
-                    f"[vxpu] decode graph follows plan: {total} segments, {packaged} packaged, {captured} captured, {xla_segs} xla",
-                    flush=True,
-                )
-                self._decode_run = self._decode_split
+                self._decode_split = self._decode_run = applied
             if self._is_xla and xla_segs > 0:
                 self._prefill_run = segments.compile_prefill_xla(
                     self._prefill,
@@ -1992,52 +1931,49 @@ class Engine:
         if needed > 0:
             self._kv_pool.ensure_capacity(self._current["pages"], needed)
 
-    def _make_step_callable(
+    def _run_step(
         self,
+        session: dict[str, Any],
         phase_runner_name: str,
-        session: dict[str, Any],
-    ) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
-        def _run(input_ids: torch.Tensor, cache_position: torch.Tensor) -> torch.Tensor:
-            if self.sessions.get(session["id"]) is not session:
-                raise KeyError(f"session {session['id']!r} not found")
-            self._bind_session(session)
-            self._prepare_kv_mutation(session)
-            self._ensure_step_pages(cache_position)
-            self._replicate_step_inputs(input_ids, cache_position)
-            with self.external_scope():
-                runner = getattr(self, phase_runner_name)
-                out = runner(input_ids=input_ids, cache_position=cache_position)
-            if self._is_xla:
-                xla_runtime.sync()
-            return out
-
-        return _run
-
-    def _run_session_step(
-        self,
-        session: dict[str, Any],
-        step_name: str,
         input_ids: torch.Tensor,
         cache_position: torch.Tensor,
+        *,
+        ensure_pages: bool = True,
+        record_stats: bool = True,
     ) -> torch.Tensor:
-        handle = session["function_handles"][step_name]
-        return self.worker.invoke_serving_step(
-            session["id"], handle, input_ids, cache_position
-        )
+        if self.sessions.get(session["id"]) is not session:
+            raise KeyError(f"session {session['id']!r} not found")
+        step_name = phase_runner_name.removeprefix("_").removesuffix("_run")
+        fn_handle = session["function_handles"].get(step_name) if record_stats else None
+        timer = worker_stats.OpTimer(input_ids.device) if fn_handle is not None else None
+        self._bind_session(session)
+        self._prepare_kv_mutation(session)
+        if ensure_pages:
+            self._ensure_step_pages(cache_position)
+        self._replicate_step_inputs(input_ids, cache_position)
+        with self.external_scope():
+            runner = getattr(self, phase_runner_name)
+            out = runner(input_ids=input_ids, cache_position=cache_position)
+        if self._is_xla:
+            xla_runtime.sync()
+        if timer is not None and fn_handle is not None:
+            timer.stop()
+            self.worker.record_function_call(session["id"], fn_handle, step_name, timer)
+        return out
 
     def prefill_step(self, input_ids: torch.Tensor, cache_position: torch.Tensor) -> torch.Tensor:
         """Runs one prefill graph invocation on the currently bound session state."""
         with self._lock:
             if self._current is None:
                 raise RuntimeError("prefill_step requires a bound session")
-            return self._run_session_step(self._current, "prefill", input_ids, cache_position)
+            return self._run_step(self._current, "_prefill_run", input_ids, cache_position)
 
     def decode_step(self, input_ids: torch.Tensor, cache_position: torch.Tensor) -> torch.Tensor:
         """Runs one decode graph invocation on the currently bound session state."""
         with self._lock:
             if self._current is None:
                 raise RuntimeError("decode_step requires a bound session")
-            return self._run_session_step(self._current, "decode", input_ids, cache_position)
+            return self._run_step(self._current, "_decode_run", input_ids, cache_position)
 
     def session_handles(self, session_id: str) -> dict[str, dict[str, int]]:
         """Returns live TensorWorker weight, KV-cache, and step function handles for session_id."""
@@ -2170,10 +2106,17 @@ class Engine:
                 if self._verify_run is not None:
                     steps.append(("verify", "_verify_run"))
                 for step_name, runner_attr in steps:
+                    def _step_fn(
+                        ids: torch.Tensor,
+                        pos: torch.Tensor,
+                        _runner_attr: str = runner_attr,
+                    ) -> torch.Tensor:
+                        return self._run_step(session, _runner_attr, ids, pos, record_stats=False)
+
                     session["function_handles"][step_name] = self.worker.register_step_function(
                         session_id,
                         step_name,
-                        self._make_step_callable(runner_attr, session),
+                        _step_fn,
                         protect=True,
                     )
                 self.sessions[session_id] = session
@@ -2581,19 +2524,21 @@ class Engine:
             # which produces the same cache state and logits.
             logits = None
             for i in range(new_ids.shape[1]):
-                logits = self._run_session_step(
+                logits = self._run_step(
                     session,
-                    "decode",
+                    "_decode_run",
                     new_ids[:, i : i + 1],
                     torch.tensor([start + i], device=self.device),
+                    ensure_pages=False,
                 )
             assert logits is not None
         else:
-            logits = self._run_session_step(
+            logits = self._run_step(
                 session,
-                "prefill",
+                "_prefill_run",
                 new_ids,
                 torch.arange(start, total_len, device=self.device),
+                ensure_pages=False,
             )
         if (
             spec_cfg is not None
@@ -2665,7 +2610,9 @@ class Engine:
             input_ids: torch.Tensor,
             cache_position: torch.Tensor,
         ) -> torch.Tensor:
-            return self._run_session_step(session, "verify", input_ids, cache_position)
+            return self._run_step(
+                session, "_verify_run", input_ids, cache_position, ensure_pages=False
+            )
 
         try:
             while len(token_ids) < max_tokens_to_generate:
@@ -2774,8 +2721,12 @@ class Engine:
                             runner.set_trace_segments(True)
                         try:
                             logits, step_trace = decode_profile.profile_decode_step(
-                                lambda: self._run_session_step(
-                                    session, "decode", step_input, step_pos
+                                lambda: self._run_step(
+                                    session,
+                                    "_decode_run",
+                                    step_input,
+                                    step_pos,
+                                    ensure_pages=False,
                                 ),
                                 self.device,
                                 len(profile_traces),
@@ -2788,21 +2739,23 @@ class Engine:
                         if cuda_idx is not None:
                             torch.cuda.synchronize(self.device)
                         unprof_started = time.perf_counter()
-                        logits = self._run_session_step(
+                        logits = self._run_step(
                             session,
-                            "decode",
+                            "_decode_run",
                             torch.tensor([[next_id]], device=self.device),
                             torch.tensor([pos], device=self.device),
+                            ensure_pages=False,
                         )
                         if cuda_idx is not None:
                             torch.cuda.synchronize(self.device)
                         unprofiled_profile_ms.append((time.perf_counter() - unprof_started) * 1e3)
                     else:
-                        logits = self._run_session_step(
+                        logits = self._run_step(
                             session,
-                            "decode",
+                            "_decode_run",
                             torch.tensor([[next_id]], device=self.device),
                             torch.tensor([pos], device=self.device),
+                            ensure_pages=False,
                         )
                     cached.append(next_id)
                     if logits_sink is not None:

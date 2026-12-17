@@ -1074,14 +1074,19 @@ restores residency for every session sharing it. Freeing handles or closing a
 session drops that session's reference and reclaims the shared device tensor
 when the last referencing handle closes.
 
-**Converged serving execution (#1146, #1229).** `ExecutorServicer` creates one
-shared `TensorWorkerServicer` with lazy device resolution, passes it to `Engine`,
-and registers both `Executor` and `TensorWorker` on the same gRPC server.
-`Engine` opens a managed `TensorWorker` model session to hold pinned, protected
-read-only weight handles and compiled `.pt2` segment packages loaded through
-`segments.apply_plan`. When `vxpu-agent` stages `modelstore` checkpoint shards
-in the local blob directory (`--blob-dir` or `VXPU_BLOB_DIR`), `Engine` loads
-its non-repacked `bound` weights through `TensorWorker`'s shared
+**Converged serving execution (#1146, #1229, #1231).** `ExecutorServicer` creates
+one shared `TensorWorkerServicer` with lazy device resolution, passes it to
+`Engine`, and registers both `Executor` and `TensorWorker` on the same gRPC
+server. `Engine` opens a managed `TensorWorker` model session to hold pinned,
+protected read-only weight handles, pinned resident state handles, and compiled
+`.pt2` segment packages loaded through `segments.apply_plan`. Each compiled
+segment binds its static `get_attr` weights and resident state to those pinned
+handles and executes through `TensorWorker`'s `call_compiled_function_local`
+contract, enforcing read-only weight protection against `VXPU_MUTATED_INPUTS`
+without allocating CUDA events or synchronizing so `GraphedSegment` captures
+and replays CUDA graphs at full speed. When `vxpu-agent` stages `modelstore`
+checkpoint shards in the local blob directory (`--blob-dir` or `VXPU_BLOB_DIR`),
+`Engine` loads its non-repacked `bound` weights through `TensorWorker`'s shared
 content-addressed `_SharedWeight` pool and pins those handles while serving.
 Co-located `TensorWorker` sessions calling `LoadModelWeights` for the same
 staged blobs reuse those resident device tensors with zero duplicate allocation.
@@ -1098,20 +1103,21 @@ omitted from per-session handles so one session cannot read another session's
 pages. When split decode keeps fixed-address resident KV buffers for CUDA graph
 replay, `Engine` rebinds active and swapped-out KV handles without copying extra
 bytes and invalidates lineage dependents before in-place writes. `TensorWorker`
-serializes managed-session RPCs under `Engine._lock` before acquiring
-`session.lock`, keeping one lock order while step functions run outside
-`session.lock`, and protects managed sessions and engine-owned handles from idle
-reaping, spilling, and external release. `ExecutorServicer` also counts
-`TensorWorker` RPC activity toward its model keep-alive timer.
-`Executor.NewSession` returns `worker_session_id` whenever the executor runs on
-`TensorWorker`. When a caller sets `NewSessionRequest.include_worker_handles`,
-the response also lists sorted handles for weights, per-session KV caches, and
-callable step functions. Gating those handle lists keeps ordinary chat sessions
-small on models with thousands of weights. `vxpu-router` forwards the request
-flag and the returned worker metadata transparently. Workflows can run eager
-`RunOp`, `GetTensor`, and `CallFunction` calls directly on live serving session
-handles without reloading weights. Legacy multi-node and mailbox exchange
-transports remain separate until ported.
+serializes managed-session RPCs under `Engine._lock` before acquiring a
+re-entrant `session.lock`, runs all defined, compiled, and step functions
+through one `CallFunction` execution path, and protects managed sessions and
+engine-owned handles from idle reaping, spilling, and external release.
+`ExecutorServicer` also counts `TensorWorker` RPC activity toward its model
+keep-alive timer. `Executor.NewSession` returns `worker_session_id` whenever
+the executor runs on `TensorWorker`. When a caller sets
+`NewSessionRequest.include_worker_handles`, the response also lists sorted
+handles for weights, per-session KV caches, and callable step functions. Gating
+those handle lists keeps ordinary chat sessions small on models with thousands
+of weights. `vxpu-router` forwards the request flag and the returned worker
+metadata transparently. Workflows can run eager `RunOp`, `GetTensor`, and
+`CallFunction` calls directly on live serving session handles without reloading
+weights. Legacy multi-node and mailbox exchange transports remain separate
+until ported.
 
 **Worker status reporting (#1211).** `TensorWorker` exposes a read-only
 `GetWorkerStatus` RPC returning its resolved default device, active session

@@ -778,6 +778,36 @@ class TensorMemoryManager:
         _sync_ready_event(ready_event, resident.tensor)
         return resident
 
+    def get_resident_entries(
+        self, session_id: str, handles: Sequence[int]
+    ) -> list[ResidentTensor]:
+        """Returns resident entries for handles, using one lock pass when all are ready on device."""
+        if not handles:
+            return []
+        missing: list[int] = []
+        results: list[ResidentTensor | None] = [None] * len(handles)
+        with self._lock:
+            self._spilled_sessions.discard(session_id)
+            for idx, handle in enumerate(handles):
+                entry = self._require_entry_locked((session_id, int(handle)))
+                shared = entry.shared
+                if shared is not None and shared.tensor is not None and shared.ready_event is None:
+                    self._touch_shared_locked(shared)
+                    results[idx] = ResidentTensor(tensor=shared.tensor, read_only=entry.read_only)
+                elif (
+                    shared is None
+                    and entry.tier == Tier.DEVICE
+                    and entry.ready_event is None
+                    and entry.tensor is not None
+                ):
+                    self._touch_entry_locked(entry)
+                    results[idx] = ResidentTensor(tensor=entry.tensor, read_only=entry.read_only)
+                else:
+                    missing.append(idx)
+        for idx in missing:
+            results[idx] = self.get_resident_entry(session_id, handles[idx])
+        return [entry for entry in results if entry is not None]
+
     def _schedule_prefetch_batch(
         self,
         session_id: str,
