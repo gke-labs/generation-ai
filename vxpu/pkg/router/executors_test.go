@@ -163,17 +163,7 @@ func TestExecutorConnectionReuseAndRestart(t *testing.T) {
 func TestExecutorConnectionsClosedOnRemovalAndShutdown(t *testing.T) {
 	ctx := t.Context()
 
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := lis.Addr().String()
-
-	exec := &mockExecutorServer{}
-	srv := grpc.NewServer()
-	pb.RegisterExecutorServer(srv, exec)
-	go func() { _ = srv.Serve(lis) }()
-	defer srv.Stop()
+	addr := startExecutor(t, &mockExecutorServer{})
 
 	router := NewServer(fake.NewSimpleClientset(), "default", "img", "")
 	modelKey := "test-model"
@@ -265,18 +255,11 @@ func (e *streamBlockerExecutor) Execute(req *pb.ExecuteRequest, stream grpc.Serv
 func TestLoadArtifact_PreservesInFlightStream(t *testing.T) {
 	ctx := t.Context()
 
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
 	exec := &streamBlockerExecutor{
 		streamStarted: make(chan struct{}),
 		releaseStream: make(chan struct{}),
 	}
-	srv := grpc.NewServer()
-	pb.RegisterExecutorServer(srv, exec)
-	go func() { _ = srv.Serve(lis) }()
-	defer srv.Stop()
+	addr := startExecutor(t, exec)
 
 	manifestJSON := `{}`
 	modelKey := artifactKey(manifestJSON)
@@ -288,8 +271,8 @@ func TestLoadArtifact_PreservesInFlightStream(t *testing.T) {
 		Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "127.0.0.1"},
 	}
 	router := NewServer(fake.NewSimpleClientset(pod), "default", "img", "")
-	router.executorPort = lis.Addr().(*net.TCPAddr).Port
-	router.agentDialer = fakeAgentDialer(t, &fakeAgent{endpoint: lis.Addr().String()})
+	router.executorPort = testAddrPort(t, addr)
+	router.agentDialer = fakeAgentDialer(t, &fakeAgent{endpoint: addr})
 
 	// Initial load places and connects to the executor.
 	if _, err := router.LoadModel(ctx, &pb.LoadModelRequest{ManifestJson: manifestJSON}); err != nil {

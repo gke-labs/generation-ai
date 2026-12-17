@@ -20,7 +20,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -543,15 +542,7 @@ func startCatalogPodExecutorWithStore(t *testing.T, manifest string, executor *l
 	t.Helper()
 	ctx := t.Context()
 	s, clientset := newCatalogServer(t, ms)
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("net.Listen: %v", err)
-	}
-	srv := grpc.NewServer()
-	pb.RegisterExecutorServer(srv, executor)
-	go func() { _ = srv.Serve(lis) }()
-	t.Cleanup(srv.Stop)
-	s.executorPort = lis.Addr().(*net.TCPAddr).Port
+	s.executorPort = testAddrPort(t, startExecutor(t, executor))
 
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "vxpu-executor-" + artifactKey(manifest), Namespace: "ns"},
@@ -998,16 +989,9 @@ func TestRegisterModel_RunsCompileJob(t *testing.T) {
 func TestNewSessionByName_ExternalExecutor(t *testing.T) {
 	ctx := t.Context()
 	s, _ := newCatalogServer(t, &fakeModelstore{compiled: true})
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
 	executor := &loadingExecutor{}
-	srv := grpc.NewServer()
-	pb.RegisterExecutorServer(srv, executor)
-	go func() { _ = srv.Serve(lis) }()
-	defer srv.Stop()
-	s.UseExternalExecutors(ctx, []string{lis.Addr().String()})
+	addr := startExecutor(t, executor)
+	s.UseExternalExecutors(ctx, []string{addr})
 
 	// unregistered models are refused
 	if _, err := s.NewSession(ctx, &pb.NewSessionRequest{Model: "org/Other"}); status.Code(err) != codes.FailedPrecondition {
@@ -1029,7 +1013,7 @@ func TestNewSessionByName_ExternalExecutor(t *testing.T) {
 		t.Errorf("the artifact should be loaded once, loaded %d times", executor.loads)
 	}
 	// sessions route to the external executor, not to a pod
-	if endpoint, err := s.executorEndpoint(ctx, modelKey); err != nil || endpoint != lis.Addr().String() {
+	if endpoint, err := s.executorEndpoint(ctx, modelKey); err != nil || endpoint != addr {
 		t.Errorf("executorEndpoint = %q, %v; want the external executor", endpoint, err)
 	}
 	// the executor evicts the model: the next call says it is being
@@ -1046,20 +1030,6 @@ func TestNewSessionByName_ExternalExecutor(t *testing.T) {
 	if executor.loads != 2 {
 		t.Errorf("the evicted model should be loaded again, loads = %d", executor.loads)
 	}
-}
-
-// startExecutor serves a fake executor on a local port.
-func startExecutor(t *testing.T, executor pb.ExecutorServer) string {
-	t.Helper()
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv := grpc.NewServer()
-	pb.RegisterExecutorServer(srv, executor)
-	go func() { _ = srv.Serve(lis) }()
-	t.Cleanup(srv.Stop)
-	return lis.Addr().String()
 }
 
 func TestNewSessionByName_FailedLoadIsForgotten(t *testing.T) {

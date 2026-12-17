@@ -148,14 +148,7 @@ func newGoldenFixture(t *testing.T, modelName string, tokens ...[]int32) *golden
 	ctx := peer.NewContext(t.Context(), fakePeer)
 
 	exec := &goldenFakeExecutor{tokens: tokens}
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("net.Listen: %v", err)
-	}
-	srv := grpc.NewServer()
-	pb.RegisterExecutorServer(srv, exec)
-	go func() { _ = srv.Serve(lis) }()
-	t.Cleanup(srv.Stop)
+	addr := startExecutor(t, exec)
 
 	golden := &planpb.GoldenFile{
 		Format:          "vxpu-golden/1",
@@ -177,8 +170,8 @@ func newGoldenFixture(t *testing.T, modelName string, tokens ...[]int32) *golden
 		return false, nil, nil
 	})
 	s := NewServer(clientset, "default", "img", "")
-	s.executorPort = lis.Addr().(*net.TCPAddr).Port
-	s.agentDialer = fakeAgentDialer(t, &fakeAgent{endpoint: lis.Addr().String()})
+	s.executorPort = testAddrPort(t, addr)
+	s.agentDialer = fakeAgentDialer(t, &fakeAgent{endpoint: addr})
 	_ = s.putGolden(ctx, modelName, golden)
 
 	return &goldenFixture{
@@ -568,14 +561,7 @@ func TestModelStanding_ExternalExecutorEvictedModelNotPassed(t *testing.T) {
 func TestModelStanding_PodLossOnByNamePathReloads(t *testing.T) {
 	ctx := t.Context()
 	exec := &goldenFakeExecutor{tokens: [][]int32{{10, 20, 30}, {10, 20, 30}}}
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("net.Listen: %v", err)
-	}
-	srv := grpc.NewServer()
-	pb.RegisterExecutorServer(srv, exec)
-	go func() { _ = srv.Serve(lis) }()
-	t.Cleanup(srv.Stop)
+	addr := startExecutor(t, exec)
 
 	golden := &planpb.GoldenFile{
 		Format:          "vxpu-golden/1",
@@ -584,7 +570,7 @@ func TestModelStanding_PodLossOnByNamePathReloads(t *testing.T) {
 	}
 
 	s, clientset := newCatalogServer(t, &fakeModelstore{compiled: true})
-	s.executorPort = lis.Addr().(*net.TCPAddr).Port
+	s.executorPort = testAddrPort(t, addr)
 
 	go func() {
 		for {
@@ -894,14 +880,7 @@ func TestModelStanding_FailedPreconditionWithoutMismatchIsNotSharedAsVerdict(t *
 func TestModelStanding_ByNamePathAPIServerErrorDoesNotForgetModel(t *testing.T) {
 	ctx := t.Context()
 	exec := &goldenFakeExecutor{tokens: [][]int32{{10, 20, 30}}}
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("net.Listen: %v", err)
-	}
-	srv := grpc.NewServer()
-	pb.RegisterExecutorServer(srv, exec)
-	go func() { _ = srv.Serve(lis) }()
-	t.Cleanup(srv.Stop)
+	addr := startExecutor(t, exec)
 
 	golden := &planpb.GoldenFile{
 		Format:          "vxpu-golden/1",
@@ -910,7 +889,7 @@ func TestModelStanding_ByNamePathAPIServerErrorDoesNotForgetModel(t *testing.T) 
 	}
 
 	s, clientset := newCatalogServer(t, &fakeModelstore{compiled: true})
-	s.executorPort = lis.Addr().(*net.TCPAddr).Port
+	s.executorPort = testAddrPort(t, addr)
 
 	var failPodGet atomic.Bool
 	clientset.PrependReactor("*", "pods", func(action clienttesting.Action) (handled bool, ret runtime.Object, err error) {

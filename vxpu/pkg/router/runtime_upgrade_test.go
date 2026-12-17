@@ -18,13 +18,11 @@ import (
 	"encoding/json"
 	stderrors "errors"
 	"fmt"
-	"net"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	batchv1 "k8s.io/api/batch/v1"
@@ -100,14 +98,7 @@ func newRuntimeUpgradeFixture(t *testing.T, targetRuntime, fallbackRuntime strin
 	store := newMultiModelArtifactStore(t)
 
 	exec := &reconcilerFakeExecutor{}
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("net.Listen: %v", err)
-	}
-	gs := grpc.NewServer()
-	pb.RegisterExecutorServer(gs, exec)
-	go func() { _ = gs.Serve(lis) }()
-	t.Cleanup(gs.Stop)
+	execAddr := startExecutor(t, exec)
 
 	f := &runtimeUpgradeFixture{
 		store:     store,
@@ -131,7 +122,7 @@ func newRuntimeUpgradeFixture(t *testing.T, targetRuntime, fallbackRuntime strin
 	if fallbackRuntime != "" {
 		s.UseFallbackRuntimeImage(fallbackRuntime)
 	}
-	s.agentDialer = fakeAgentDialer(t, &reconcilerFakeAgent{endpoint: lis.Addr().String()})
+	s.agentDialer = fakeAgentDialer(t, &reconcilerFakeAgent{endpoint: execAddr})
 	s.UseWeightStore(weightstore.New(store.URL))
 	s.Reconciler().Stop()
 	s.reconciler = NewModelReconciler(s,

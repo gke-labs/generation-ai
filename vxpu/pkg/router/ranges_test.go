@@ -16,12 +16,10 @@ package router
 
 import (
 	"context"
-	"net"
 	"strings"
 	"sync"
 	"testing"
 
-	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -75,15 +73,8 @@ func deepseekArtifact() planner.Artifact {
 // range, waits for it to serve, and wires the engine to it.
 func TestChooseRanges_LoadsAndWiresTheOtherRange(t *testing.T) {
 	ctx := t.Context()
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
 	other := &rangeExecutor{}
-	srv := grpc.NewServer()
-	pb.RegisterExecutorServer(srv, other)
-	go func() { _ = srv.Serve(lis) }()
-	defer srv.Stop()
+	otherAddr := startExecutor(t, other)
 
 	g2, err := machines.Lookup("g2-standard-48")
 	if err != nil {
@@ -93,7 +84,7 @@ func TestChooseRanges_LoadsAndWiresTheOtherRange(t *testing.T) {
 	mp := modelPlan{}
 	pf := &planpb.PlanFile{PlanHash: "test-range-plan"}
 	sw, _ := s.chooseRanges(ctx, "m", deepseekArtifact(), &executorInfo{Endpoint: "10.0.0.1:50051", Probe: machines.ProbeOf(g2)},
-		[]planner.Executor{{Address: lis.Addr().String(), Probe: machines.ProbeOf(g2)}}, nil,
+		[]planner.Executor{{Address: otherAddr, Probe: machines.ProbeOf(g2)}}, nil,
 		map[string]string{"VXPU_SEGMENT_RUNTIME": "aoti"}, []byte("{}"), []byte("{}"), nil, nil, pf, &mp)
 	if sw == nil {
 		t.Fatalf("no layer ranges: %v (candidates %+v)", mp.Reasons, mp.Candidates)
@@ -111,7 +102,7 @@ func TestChooseRanges_LoadsAndWiresTheOtherRange(t *testing.T) {
 	if other.planFile == nil || other.planFile.PlanHash != pf.PlanHash {
 		t.Errorf("the other range's plan_file = %v, want hash %q", other.planFile, pf.PlanHash)
 	}
-	if s.expertHolders[lis.Addr().String()] != "10.0.0.1:50051" {
+	if s.expertHolders[otherAddr] != "10.0.0.1:50051" {
 		t.Errorf("the other executor is not claimed for the engine: %v", s.expertHolders)
 	}
 	if len(mp.Candidates) < 2 || mp.Candidates[0].Kind != "layer-ranges" {
@@ -149,18 +140,10 @@ func (e *unexpectedRangeExecutor) ServeRange(context.Context, *pb.ServeRangeRequ
 // An unexpected ServeRange response returns an error immediately.
 func TestLoadRange_UnexpectedResponseReturnsError(t *testing.T) {
 	ctx := t.Context()
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	unexpected := &unexpectedRangeExecutor{}
-	srv := grpc.NewServer()
-	pb.RegisterExecutorServer(srv, unexpected)
-	go func() { _ = srv.Serve(lis) }()
-	defer srv.Stop()
+	addr := startExecutor(t, &unexpectedRangeExecutor{})
 
 	s := &Server{}
-	_, err = s.loadRange(ctx, lis.Addr().String(), map[string]string{"VXPU_LAYER_RANGE": "20:"}, nil, nil, nil, nil, nil)
+	_, err := s.loadRange(ctx, addr, map[string]string{"VXPU_LAYER_RANGE": "20:"}, nil, nil, nil, nil, nil)
 	if err == nil || !strings.Contains(err.Error(), "unexpected response") {
 		t.Errorf("got %v, want unexpected response error", err)
 	}

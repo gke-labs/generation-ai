@@ -17,7 +17,6 @@ package router
 import (
 	"context"
 	"fmt"
-	"net"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,8 +26,6 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
-	"google.golang.org/grpc/health"
-	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	batchv1 "k8s.io/api/batch/v1"
@@ -156,46 +153,22 @@ func newPkgJobFixture(t *testing.T, clientset *fake.Clientset, st *pkgTestStore,
 		st, ws = newPkgTestStore(t)
 	}
 
-	execLis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen executor: %v", err)
-	}
 	exec := &loadingExecutor{
 		acceptAnyGraph: true,
 		probe:          probeJSONForMachine(t, machineKind),
 	}
-	execSrv := grpc.NewServer()
-	pb.RegisterExecutorServer(execSrv, exec)
-	go func() { _ = execSrv.Serve(execLis) }()
-	t.Cleanup(func() {
-		execSrv.Stop()
-		_ = execLis.Close()
-	})
-
-	agentLis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen agent: %v", err)
-	}
+	execAddr := startExecutor(t, exec)
 	agent := &storeBackedAgent{
 		store:           st,
-		endpoint:        execLis.Addr().String(),
+		endpoint:        execAddr,
 		softwareVersion: "deadbeef",
 	}
-	agentSrv := grpc.NewServer()
-	pb.RegisterAgentServer(agentSrv, agent)
-	go func() { _ = agentSrv.Serve(agentLis) }()
-	t.Cleanup(func() {
-		agentSrv.Stop()
-		_ = agentLis.Close()
-	})
 
 	const ns = "ns"
 	s := NewServer(clientset, ns, "registry/vxpu-executor:v42", accelerator)
 	s.Reconciler().Stop()
 	s.UseWeightStore(ws)
-	s.agentDialer = func(string) (*grpc.ClientConn, error) {
-		return grpc.NewClient(agentLis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
-	}
+	s.agentDialer = fakeAgentDialer(t, agent)
 	limiter := workqueue.NewTypedItemExponentialFailureRateLimiter[string](15*time.Millisecond, 50*time.Millisecond)
 	s.reconciler = NewModelReconciler(s,
 		WithPollInterval(15*time.Millisecond),
@@ -721,10 +694,6 @@ func TestPackageBuild_LocalAgentModeAndWaiterRetryOnLeaderFailure(t *testing.T) 
 
 	st, ws := newPkgTestStore(t)
 
-	compLis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen compiler: %v", err)
-	}
 	leaderStarted := make(chan struct{})
 	releaseLeader := make(chan struct{})
 	var calls atomic.Int32
@@ -749,31 +718,12 @@ func TestPackageBuild_LocalAgentModeAndWaiterRetryOnLeaderFailure(t *testing.T) 
 			return &pb.CompileResponse{Report: &planpb.PackageReport{Present: present}}, nil
 		},
 	}
-	compSrv := grpc.NewServer()
-	pb.RegisterCompilerServer(compSrv, fakeComp)
-	hs := health.NewServer()
-	hs.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
-	healthpb.RegisterHealthServer(compSrv, hs)
-	go func() { _ = compSrv.Serve(compLis) }()
-	t.Cleanup(func() {
-		compSrv.Stop()
-		_ = compLis.Close()
-	})
+	compAddr := startCompiler(t, fakeComp)
 
-	agentLis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen agent: %v", err)
-	}
-	agent := &storeBackedAgent{store: st, softwareVersion: "deadbeef", compilerAddr: compLis.Addr().String()}
-	agentSrv := grpc.NewServer()
-	pb.RegisterAgentServer(agentSrv, agent)
-	go func() { _ = agentSrv.Serve(agentLis) }()
-	t.Cleanup(func() {
-		agentSrv.Stop()
-		_ = agentLis.Close()
-	})
+	agent := &storeBackedAgent{store: st, softwareVersion: "deadbeef", compilerAddr: compAddr}
+	agentAddr := startAgent(t, agent)
 
-	agentConn, err := grpc.NewClient(agentLis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	agentConn, err := grpc.NewClient(agentAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		t.Fatalf("dial agent: %v", err)
 	}
@@ -783,7 +733,7 @@ func TestPackageBuild_LocalAgentModeAndWaiterRetryOnLeaderFailure(t *testing.T) 
 	s := NewServer(nil, "ns", "registry/vxpu-executor:v42", "")
 	t.Cleanup(func() { _ = s.Close() })
 	s.UseWeightStore(ws)
-	s.UseLocalAgent(agentLis.Addr().String())
+	s.UseLocalAgent(agentAddr)
 
 	pkgKey := strings.Repeat("f", 32)
 	req := &pb.CompileRequest{

@@ -21,7 +21,6 @@ import (
 	"encoding/json"
 	stderrors "errors"
 	"fmt"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -665,17 +664,9 @@ func TestStartRuntimeSlice_ConcurrentAndPartialFailure(t *testing.T) {
 	barrier := make(chan struct{})
 	hosts, wantEndpoints, agents := make([]string, workers), make([]string, workers), make([]*lockstepAgent, workers)
 	for i := 0; i < workers; i++ {
-		lis, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
 		wantEndpoints[i] = fmt.Sprintf("10.0.9.%d:50051", i)
-		hosts[i] = lis.Addr().String()
 		agents[i] = &lockstepAgent{endpoint: wantEndpoints[i], started: &started, stopped: &stopped, barrier: barrier, want: workers}
-		srv := grpc.NewServer()
-		pb.RegisterAgentServer(srv, agents[i])
-		go func() { _ = srv.Serve(lis) }()
-		t.Cleanup(srv.Stop)
+		hosts[i] = startAgent(t, agents[i])
 	}
 
 	cs := fake.NewSimpleClientset()
@@ -751,17 +742,12 @@ func TestPublicListenerServesNoExecutorMethods(t *testing.T) {
 	ctx := t.Context()
 
 	router := NewServer(fake.NewSimpleClientset(), "default", "img", "")
-	rlis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	routerSrv := grpc.NewServer()
-	pb.RegisterEngineServer(routerSrv, router)
-	pb.RegisterTensorWorkerServer(routerSrv, router)
-	go func() { _ = routerSrv.Serve(rlis) }()
-	defer routerSrv.Stop()
+	addr := startTestGRPC(t, func(s *grpc.Server) {
+		pb.RegisterEngineServer(s, router)
+		pb.RegisterTensorWorkerServer(s, router)
+	})
 
-	conn, err := grpc.NewClient(rlis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -944,19 +930,9 @@ func (f *fakeAgent) GetProcess(ctx context.Context, req *pb.GetProcessRequest) (
 
 func fakeAgentDialer(t *testing.T, agentSrv pb.AgentServer) func(string) (*grpc.ClientConn, error) {
 	t.Helper()
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	s := grpc.NewServer()
-	pb.RegisterAgentServer(s, agentSrv)
-	go s.Serve(lis)
-	t.Cleanup(func() {
-		s.Stop()
-		lis.Close()
-	})
-	return func(addr string) (*grpc.ClientConn, error) {
-		return grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	addr := startAgent(t, agentSrv)
+	return func(string) (*grpc.ClientConn, error) {
+		return grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	}
 }
 
