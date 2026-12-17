@@ -124,14 +124,8 @@ func TestStats_FlushStatsWritesEveryBuffer(t *testing.T) {
 	if err := s.FlushStats(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	store.mu.Lock()
-	defer store.mu.Unlock()
-	written := false
-	for key := range store.manifests {
-		written = written || strings.HasPrefix(key, "vxpu-stats/org/m:")
-	}
-	if !written {
-		t.Errorf("FlushStats should have written the buffered record; manifests: %v", store.manifests)
+	if tags := store.oci.Tags("vxpu-stats/org/m"); len(tags) == 0 {
+		t.Errorf("FlushStats should have written the buffered record; tags: %v", tags)
 	}
 }
 

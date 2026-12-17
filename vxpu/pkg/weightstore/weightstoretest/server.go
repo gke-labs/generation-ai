@@ -61,23 +61,32 @@ type ociManifest struct {
 	Layers        []ociLayer `json:"layers"`
 }
 
+// NewHandler creates an in-memory OCI and Hub-compatible HTTP handler without
+// starting a network listener. Callers that wrap extra routes around the
+// registry can delegate OCI and file-resolution requests to ServeHTTP.
+func NewHandler() *Server {
+	return &Server{
+		blobs:     make(map[string][]byte),
+		manifests: make(map[string][]byte),
+	}
+}
+
 // NewServer starts an in-memory OCI and Hub-compatible test server and closes
 // it automatically when the test finishes.
 func NewServer(t testing.TB) *Server {
 	t.Helper()
-	s := &Server{
-		blobs:     make(map[string][]byte),
-		manifests: make(map[string][]byte),
-	}
-	s.srv = httptest.NewServer(http.HandlerFunc(s.serveHTTP))
+	s := NewHandler()
+	s.srv = httptest.NewServer(s)
 	s.URL = s.srv.URL
 	t.Cleanup(s.Close)
 	return s
 }
 
-// Close shuts down the underlying HTTP test server.
+// Close shuts down the underlying HTTP test server, if one was started.
 func (s *Server) Close() {
-	s.srv.Close()
+	if s.srv != nil {
+		s.srv.Close()
+	}
 }
 
 // Requests returns the number of HTTP requests the server has handled since
@@ -91,23 +100,22 @@ func (s *Server) ResetRequests() {
 	s.requests.Store(0)
 }
 
-// PutArtifact loads an artifact directory into the server under repo and tag
-// and returns the "repo:tag" reference.
-func (s *Server) PutArtifact(t testing.TB, repo, tag, artDir string) string {
-	t.Helper()
-	var layers []ociLayer
-	for _, name := range []string{"manifest.json", "binding.json", "decode.pt2", "verify.pt2"} {
-		data, err := os.ReadFile(filepath.Join(artDir, name))
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) && name != "decode.pt2" {
-				continue
-			}
-			t.Fatalf("read %s: %v", name, err)
-		}
+// PutFiles stores each named file as a blob and writes an OCI manifest for
+// repo and tag whose layers carry the filenames as OCI titles.
+func (s *Server) PutFiles(repo, tag string, files map[string][]byte) {
+	names := make([]string, 0, len(files))
+	for name := range files {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	layers := make([]ociLayer, 0, len(names))
+	for _, name := range names {
+		data := files[name]
 		digest := fmt.Sprintf("sha256:%x", sha256.Sum256(data))
-		s.mu.Lock()
 		s.blobs[digest] = data
-		s.mu.Unlock()
 		layers = append(layers, ociLayer{
 			MediaType:   "application/octet-stream",
 			Digest:      digest,
@@ -121,15 +129,61 @@ func (s *Server) PutArtifact(t testing.TB, repo, tag, artDir string) string {
 		Layers:        layers,
 	})
 	if err != nil {
-		t.Fatalf("marshal manifest: %v", err)
+		panic(fmt.Sprintf("marshal oci manifest: %v", err))
 	}
+	s.manifests[repo+":"+tag] = body
+}
+
+// PutManifest stores raw manifest bytes under repo and tag.
+func (s *Server) PutManifest(repo, tag string, body []byte) {
 	s.mu.Lock()
 	s.manifests[repo+":"+tag] = body
 	s.mu.Unlock()
+}
+
+// HasManifest reports whether a manifest exists for repo and tag.
+func (s *Server) HasManifest(repo, tag string) bool {
+	s.mu.Lock()
+	_, ok := s.manifests[repo+":"+tag]
+	s.mu.Unlock()
+	return ok
+}
+
+// Tags returns the sorted non-digest tags stored for repo.
+func (s *Server) Tags(repo string) []string {
+	tags := []string{}
+	s.mu.Lock()
+	for k := range s.manifests {
+		if n, tag, ok := strings.Cut(k, ":"); ok && n == repo && !strings.HasPrefix(tag, "sha256:") {
+			tags = append(tags, tag)
+		}
+	}
+	s.mu.Unlock()
+	slices.Sort(tags)
+	return tags
+}
+
+// PutArtifact loads an artifact directory into the server under repo and tag
+// and returns the "repo:tag" reference.
+func (s *Server) PutArtifact(t testing.TB, repo, tag, artDir string) string {
+	t.Helper()
+	files := make(map[string][]byte, 4)
+	for _, name := range []string{"manifest.json", "binding.json", "decode.pt2", "verify.pt2"} {
+		data, err := os.ReadFile(filepath.Join(artDir, name))
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) && name != "decode.pt2" {
+				continue
+			}
+			t.Fatalf("read %s: %v", name, err)
+		}
+		files[name] = data
+	}
+	s.PutFiles(repo, tag, files)
 	return repo + ":" + tag
 }
 
-func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
+// ServeHTTP handles OCI /v2/, blob /blobs/, and Hub-compatible /resolve/ routes.
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.requests.Add(1)
 
 	if path, ok := strings.CutPrefix(r.URL.Path, "/v2/"); ok {
@@ -137,13 +191,17 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if sha, ok := strings.CutPrefix(r.URL.Path, "/blobs/"); ok {
-		if (r.Method != http.MethodGet && r.Method != http.MethodHead) || sha == "" || strings.Contains(sha, "/") {
+	if rest, ok := strings.CutPrefix(r.URL.Path, "/blobs/"); ok {
+		if sha, ok := strings.CutSuffix(rest, "/import"); ok && r.Method == http.MethodPost && sha != "" && !strings.Contains(sha, "/") {
+			w.WriteHeader(http.StatusCreated)
+			return
+		}
+		if (r.Method != http.MethodGet && r.Method != http.MethodHead) || rest == "" || strings.Contains(rest, "/") {
 			http.NotFound(w, r)
 			return
 		}
 		s.mu.Lock()
-		data, found := s.blobs["sha256:"+sha]
+		data, found := s.blobs["sha256:"+rest]
 		s.mu.Unlock()
 		if !found {
 			http.NotFound(w, r)
@@ -205,11 +263,14 @@ func (s *Server) serveV2(w http.ResponseWriter, r *http.Request, path string) {
 			http.NotFound(w, r)
 			return
 		}
-		digest := r.URL.Query().Get("digest")
 		data, err := io.ReadAll(r.Body)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
+		}
+		digest := r.URL.Query().Get("digest")
+		if digest == "" {
+			digest = fmt.Sprintf("sha256:%x", sha256.Sum256(data))
 		}
 		s.mu.Lock()
 		s.blobs[digest] = data
@@ -262,16 +323,7 @@ func (s *Server) serveV2(w http.ResponseWriter, r *http.Request, path string) {
 			http.NotFound(w, r)
 			return
 		}
-		tags := []string{}
-		s.mu.Lock()
-		for k := range s.manifests {
-			if n, tag, ok := strings.Cut(k, ":"); ok && n == repo && !strings.HasPrefix(tag, "sha256:") {
-				tags = append(tags, tag)
-			}
-		}
-		s.mu.Unlock()
-		slices.Sort(tags)
-		data, err := json.Marshal(map[string]any{"name": repo, "tags": tags})
+		data, err := json.Marshal(map[string]any{"name": repo, "tags": s.Tags(repo)})
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return

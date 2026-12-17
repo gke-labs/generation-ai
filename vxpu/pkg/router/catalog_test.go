@@ -20,7 +20,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -46,6 +45,7 @@ import (
 	"github.com/gke-labs/generation-ai/vxpu/pkg/kernelplan"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/machines"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/weightstore"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/weightstore/weightstoretest"
 )
 
 const testCommit = "0123456789abcdef0123"
@@ -71,10 +71,8 @@ type fakeModelstore struct {
 	decodeGraph []byte
 	// verifyGraph is the optional verify.pt2 content served by the fake modelstore.
 	verifyGraph []byte
-	// blobs maps content digests to blob bytes, written by the registry when storing statistics.
-	blobs map[string][]byte
-	// manifests maps artifact tags to manifests.
-	manifests map[string][]byte
+	// oci serves the generic OCI and resolve routes for stats, plans, and goldens.
+	oci *weightstoretest.Server
 	// importGate, when non-nil, blocks /import responses until closed.
 	importGate chan struct{}
 	// importStarted, when non-nil, is closed when an /import request arrives.
@@ -85,77 +83,44 @@ type fakeModelstore struct {
 	importStatus weightstore.ModelStatus
 }
 
-// registry serves the generic registry routes statistics and plans use,
-// and the file route plans are read by; false if r is not one of them.
-func (f *fakeModelstore) registry(w http.ResponseWriter, r *http.Request) bool {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.blobs == nil {
-		f.blobs, f.manifests = map[string][]byte{}, map[string][]byte{}
-	}
-	if name, file, ok := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/resolve/"); ok && (strings.HasPrefix(name, "vxpu-plans/") || strings.HasPrefix(name, "vxpu-golden/")) {
-		if strings.HasPrefix(name, "vxpu-golden/") && f.failGolden {
-			http.Error(w, "modelstore unavailable", http.StatusServiceUnavailable)
-			return true
-		}
-		tag, title, _ := strings.Cut(file, "/")
-		var m weightstore.Manifest
-		if err := json.Unmarshal(f.manifests[name+":"+tag], &m); err == nil {
-			for _, l := range m.Layers {
-				if l.Annotations["org.opencontainers.image.title"] == title {
-					_, _ = w.Write(f.blobs[l.Digest])
-					return true
-				}
+// registry delegates generic OCI and file-resolve routes for stats, plans, and
+// goldens to weightstoretest. It returns false when r targets another route.
+func (f *fakeModelstore) registry(oci *weightstoretest.Server, w http.ResponseWriter, r *http.Request) bool {
+	if name, _, ok := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/resolve/"); ok &&
+		(strings.HasPrefix(name, "vxpu-plans/") || strings.HasPrefix(name, "vxpu-golden/")) {
+		if strings.HasPrefix(name, "vxpu-golden/") {
+			f.mu.Lock()
+			fail := f.failGolden
+			f.mu.Unlock()
+			if fail {
+				http.Error(w, "modelstore unavailable", http.StatusServiceUnavailable)
+				return true
 			}
 		}
-		http.NotFound(w, r)
+		oci.ServeHTTP(w, r)
 		return true
 	}
-	path := strings.TrimPrefix(r.URL.Path, "/v2/")
-	if !strings.HasPrefix(path, "vxpu-stats/") && !strings.HasPrefix(path, "vxpu-plans/") && !strings.HasPrefix(path, "vxpu-golden/") {
-		return false
+	if path, ok := strings.CutPrefix(r.URL.Path, "/v2/"); ok &&
+		(strings.HasPrefix(path, "vxpu-stats/") || strings.HasPrefix(path, "vxpu-plans/") || strings.HasPrefix(path, "vxpu-golden/")) {
+		oci.ServeHTTP(w, r)
+		return true
 	}
-	switch {
-	case r.Method == http.MethodPost && strings.HasSuffix(path, "/blobs/uploads/"):
-		body, _ := io.ReadAll(r.Body)
-		f.blobs[r.URL.Query().Get("digest")] = body
-		w.WriteHeader(http.StatusCreated)
-	case r.Method == http.MethodGet && strings.Contains(path, "/blobs/"):
-		_, _ = w.Write(f.blobs[path[strings.LastIndex(path, "/")+1:]])
-	case strings.Contains(path, "/manifests/"):
-		i := strings.Index(path, "/manifests/")
-		key := path[:i] + ":" + path[i+len("/manifests/"):]
-		if r.Method == http.MethodPut {
-			body, _ := io.ReadAll(r.Body)
-			f.manifests[key] = body
-			w.WriteHeader(http.StatusCreated)
-		} else if m, ok := f.manifests[key]; ok {
-			_, _ = w.Write(m)
-		} else {
-			http.NotFound(w, r)
-		}
-	case strings.HasSuffix(path, "/tags/list"):
-		name := strings.TrimSuffix(path, "/tags/list")
-		var tags []string
-		for key := range f.manifests {
-			if n, tag, _ := strings.Cut(key, ":"); n == name {
-				tags = append(tags, tag)
-			}
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"name": name, "tags": tags})
-	default:
-		http.NotFound(w, r)
-	}
-	return true
+	return false
 }
 
 func (f *fakeModelstore) handler(t *testing.T) http.Handler {
+	f.mu.Lock()
+	if f.oci == nil {
+		f.oci = weightstoretest.NewHandler()
+	}
+	oci := f.oci
+	f.mu.Unlock()
 	defaultDecode := makePT2DecodeGraph(t, `[
 		{"name": "linear_q", "target": "torch.ops.aten.linear.default", "outputs": [{"as_tensor": {"name": "linear_q"}}]},
 		{"name": "linear_gate", "target": "torch.ops.aten.linear.default", "outputs": [{"as_tensor": {"name": "linear_gate"}}]}
 	]`, "linear_gate")
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if f.registry(w, r) {
+		if f.registry(oci, w, r) {
 			return
 		}
 		f.mu.Lock()

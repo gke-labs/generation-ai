@@ -16,14 +16,8 @@ package router
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"fmt"
-	"io"
 	"net"
-	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -52,127 +46,33 @@ import (
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/kernelplan"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/weightstore"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/weightstore/weightstoretest"
 )
 
-// pkgTestStore is a minimal in-process OCI modelstore supporting packages,
-// compile requests, compile failures, and uploaded artifacts.
+// pkgTestStore wraps weightstoretest.Server with package and artifact helpers
+// for package-build router tests.
 type pkgTestStore struct {
-	mu        sync.Mutex
-	blobs     map[string][]byte
-	manifests map[string][]byte
-	srv       *httptest.Server
+	*weightstoretest.Server
 }
 
 func newPkgTestStore(t *testing.T) (*pkgTestStore, *weightstore.Client) {
 	t.Helper()
-	st := &pkgTestStore{
-		blobs:     make(map[string][]byte),
-		manifests: make(map[string][]byte),
-	}
-	st.srv = httptest.NewServer(http.HandlerFunc(st.serveHTTP))
-	t.Cleanup(st.srv.Close)
-	return st, weightstore.New(st.srv.URL)
-}
-
-func (s *pkgTestStore) serveHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/import") {
-		w.WriteHeader(http.StatusCreated)
-		return
-	}
-	if !strings.HasPrefix(r.URL.Path, "/v2/") {
-		http.NotFound(w, r)
-		return
-	}
-	path := strings.TrimPrefix(r.URL.Path, "/v2/")
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	switch {
-	case r.Method == http.MethodPost && strings.HasSuffix(path, "/blobs/uploads/"):
-		body, _ := io.ReadAll(r.Body)
-		digest := r.URL.Query().Get("digest")
-		if digest == "" {
-			sum := sha256.Sum256(body)
-			digest = "sha256:" + hex.EncodeToString(sum[:])
-		}
-		s.blobs[digest] = body
-		w.WriteHeader(http.StatusCreated)
-	case r.Method == http.MethodGet && strings.Contains(path, "/blobs/"):
-		digest := path[strings.LastIndex(path, "/")+1:]
-		body, ok := s.blobs[digest]
-		if !ok {
-			http.NotFound(w, r)
-			return
-		}
-		_, _ = w.Write(body)
-	case strings.Contains(path, "/manifests/"):
-		i := strings.Index(path, "/manifests/")
-		key := path[:i] + ":" + path[i+len("/manifests/"):]
-		switch r.Method {
-		case http.MethodPut:
-			body, _ := io.ReadAll(r.Body)
-			s.manifests[key] = body
-			w.WriteHeader(http.StatusCreated)
-		case http.MethodHead:
-			if _, ok := s.manifests[key]; ok {
-				w.WriteHeader(http.StatusOK)
-			} else {
-				http.NotFound(w, r)
-			}
-		case http.MethodGet:
-			if m, ok := s.manifests[key]; ok {
-				_, _ = w.Write(m)
-			} else {
-				http.NotFound(w, r)
-			}
-		default:
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		}
-	default:
-		http.NotFound(w, r)
-	}
+	srv := weightstoretest.NewServer(t)
+	return &pkgTestStore{Server: srv}, weightstore.New(srv.URL)
 }
 
 func (s *pkgTestStore) putPackage(model, key string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	repo := weightstore.PackageRepository(model)
-	data := []byte("pt2-" + key)
-	sum := sha256.Sum256(data)
-	digest := "sha256:" + hex.EncodeToString(sum[:])
-	s.blobs[digest] = data
-	m, _ := json.Marshal(weightstore.Manifest{
-		SchemaVersion: 2,
-		MediaType:     "application/vnd.oci.image.manifest.v1+json",
-		Config:        weightstore.EmptyConfig,
-		Layers: []weightstore.Layer{{
-			MediaType:   weightstore.MediaTypeFile,
-			Digest:      digest,
-			Size:        int64(len(data)),
-			Annotations: map[string]string{"org.opencontainers.image.title": key + ".pt2"},
-		}},
+	s.PutFiles(weightstore.PackageRepository(model), key, map[string][]byte{
+		key + ".pt2": []byte("pt2-" + key),
 	})
-	s.manifests[repo+":"+key] = m
 }
 
 func (s *pkgTestStore) hasPackage(model, key string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	_, ok := s.manifests[weightstore.PackageRepository(model)+":"+key]
-	return ok
+	return s.HasManifest(weightstore.PackageRepository(model), key)
 }
 
 func (s *pkgTestStore) artifactTags(model string) []string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	prefix := weightstore.ArtifactRepository(model) + ":"
-	var tags []string
-	for k := range s.manifests {
-		if strings.HasPrefix(k, prefix) {
-			tags = append(tags, strings.TrimPrefix(k, prefix))
-		}
-	}
-	return tags
+	return s.Tags(weightstore.ArtifactRepository(model))
 }
 
 // storeBackedAgent stages packages only when they exist in store.

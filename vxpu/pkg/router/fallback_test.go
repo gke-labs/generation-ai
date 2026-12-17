@@ -605,9 +605,7 @@ func TestEagerFallback_ByNameStrictWaitsForCompilation(t *testing.T) {
 	seedRunningExecutorPod(t, f.clientset, f.namespace, key, "nvidia-l4", f.server.imageName, f.wsClient.URL(), manifest)
 
 	const commit = "0123456789abcdef0123"
-	f.store.mu.Lock()
-	f.store.manifests["org/m:main"] = []byte(`{"annotations":{"` + weightstore.AnnotationHubCommit + `":"` + commit + `"}}`)
-	f.store.mu.Unlock()
+	f.store.PutManifest("org/m", "main", []byte(`{"annotations":{"`+weightstore.AnnotationHubCommit+`":"`+commit+`"}}`))
 
 	pkgKey := strings.Repeat("8", 32)
 	optimalPlan := testPackagedPlan(pkgKey)
