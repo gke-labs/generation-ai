@@ -416,6 +416,10 @@ roleRef:
 		testFacadeEquivalence(t, h, gitRoot, artifactDir, hostMirrorURL)
 	})
 
+	t.Run("remote_tensor_worker", func(t *testing.T) {
+		testRemoteTensorWorker(t, h, gitRoot)
+	})
+
 	// Start modelstore and wire its URL into the router before the hero journey so
 	// the router and executor agent can stage compiled packages from modelstore.
 	deployModelstore(t, h, gitRoot)
@@ -914,6 +918,84 @@ func testFacadeEquivalence(t *testing.T, h *Harness, gitRoot, artifactDir, hostM
 		t.Fatalf("facade equivalence test failed: %v\nOutput: %s", err, string(out))
 	}
 	h.t.Logf("Facade equivalence test passed:\n%s", string(out))
+}
+
+// checkRemotePythonImports tests whether pythonBin can import torch, grpc, and vxpu.remote.
+func checkRemotePythonImports(pythonBin, gitRoot string) error {
+	cmd := exec.Command(pythonBin, "-c", "import torch; import grpc; import vxpu.remote")
+	cmd.Env = append(os.Environ(),
+		fmt.Sprintf("PYTHONPATH=%s", filepath.Join(gitRoot, "vxpu/python")),
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("%s remote import check failed: %w (output: %s)", pythonBin, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// testRemoteTensorWorker verifies vxpu.remote eager execution, torch.compile
+// forward and backward gradients, GetSessionStats, and session cleanup through
+// the live vxpu-router and mTLS TensorWorker executor in kind.
+func testRemoteTensorWorker(t *testing.T, h *Harness, gitRoot string) {
+	t.Helper()
+	h.t.Log("Testing vxpu.remote TensorWorker and torch.compile through vxpu-router")
+
+	pyBin, err := findClientPython(gitRoot)
+	if err != nil {
+		if os.Getenv("CI") != "" || os.Getenv("GITHUB_ACTIONS") != "" {
+			t.Fatalf("remote tensor worker test requires client python: %v", err)
+		}
+		t.Logf("skipping remote tensor worker test: %v", err)
+		return
+	}
+	if err := checkRemotePythonImports(pyBin, gitRoot); err != nil {
+		if os.Getenv("CI") != "" || os.Getenv("GITHUB_ACTIONS") != "" {
+			t.Fatalf("remote tensor worker test requires client python with torch, grpc, and vxpu.remote: %v", err)
+		}
+		t.Logf("skipping remote tensor worker test: %v", err)
+		return
+	}
+
+	// Remove the standalone worker pod after the subtest finishes so later
+	// subtests see only the serving executor pod and reclaim its node CPU.
+	t.Cleanup(func() {
+		delCtx, cancelDel := context.WithTimeout(context.Background(), 1*time.Minute)
+		defer cancelDel()
+		delCmd := exec.CommandContext(delCtx, "kubectl", "delete", "pod", "vxpu-executor-worker", "-n", "default", "--ignore-not-found", "--wait", "--timeout=1m")
+		delCmd.WaitDelay = 5 * time.Second
+		if out, delErr := delCmd.CombinedOutput(); delErr != nil {
+			t.Logf("cleanup deleting vxpu-executor-worker failed (ignored): %v: %s", delErr, out)
+		}
+	})
+
+	routerAddr, stopPF := startPortForward(t, "default", "pod/vxpu-router", 50051)
+	defer stopPF()
+
+	testCtx, cancelTest := context.WithTimeout(t.Context(), 5*time.Minute)
+	defer cancelTest()
+
+	testScript := filepath.Join(gitRoot, "vxpu/tests/e2e/remote_test.py")
+	cmd := exec.CommandContext(testCtx, pyBin, testScript, "--router", routerAddr)
+	cmd.WaitDelay = 5 * time.Second
+	cmd.Env = append(os.Environ(),
+		fmt.Sprintf("PYTHONPATH=%s", filepath.Join(gitRoot, "vxpu/python")),
+	)
+
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "router logs:\n%s\n", h.GetPodLogs("app=vxpu-router", "default"))
+		fmt.Fprintf(os.Stderr, "executor logs:\n%s\n", h.GetPodLogs("app=vxpu-executor", "default"))
+		t.Fatalf("remote tensor worker test failed: %v\nOutput: %s", err, string(out))
+	}
+	h.t.Logf("Remote tensor worker test passed:\n%s", string(out))
+
+	// Confirm vxpu.remote.disable() removed the persisted WorkerSession CR.
+	wsOut, err := exec.CommandContext(testCtx, "kubectl", "get", "workersessions", "-n", "default", "-o", "name").CombinedOutput()
+	if err != nil {
+		t.Fatalf("listing WorkerSessions after disable: %v\nOutput: %s", err, string(wsOut))
+	}
+	if remaining := strings.TrimSpace(string(wsOut)); remaining != "" {
+		t.Errorf("expected no WorkerSessions after vxpu.remote.disable(), found:\n%s", remaining)
+	}
 }
 
 // startPortForward opens a kubectl port-forward to namespace/target:remotePort
