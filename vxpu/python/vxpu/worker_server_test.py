@@ -1405,6 +1405,251 @@ class TestWorkerServicerGRPC(unittest.TestCase):
         xla_fb_out = xla_fb_fn.execute([worker_memory.ResidentTensor(ro_src)])
         torch.testing.assert_close(xla_fb_out[0].tensor, ro_src + 3.0)
 
+    def test_define_function_compiled_graph_cache_cross_session_lru_and_fallback(self) -> None:
+        def define_scale(
+            stub: worker_pb2_grpc.TensorWorkerStub,
+            sid: str,
+            name: str,
+            scale: float,
+            *,
+            compile_fn: bool = True,
+        ) -> int:
+            return int(
+                stub.DefineFunction(
+                    worker_pb2.DefineFunctionRequest(
+                        session_id=sid,
+                        name=name,
+                        num_inputs=1,
+                        ops=[
+                            worker_pb2.FunctionOp(
+                                op="aten.mul.Scalar",
+                                args=[
+                                    worker_pb2.OpArg(value_slot=0),
+                                    worker_pb2.OpArg(float_val=scale),
+                                ],
+                            ),
+                            worker_pb2.FunctionOp(
+                                op="aten.add.Scalar",
+                                args=[
+                                    worker_pb2.OpArg(value_slot=1),
+                                    worker_pb2.OpArg(float_val=1.0),
+                                ],
+                            ),
+                        ],
+                        output_slots=[2],
+                        compile=compile_fn,
+                    )
+                ).handle
+            )
+
+        def call_one(sid: str, fn_handle: int, inp_handle: int) -> torch.Tensor:
+            out = self.stub.CallFunction(
+                worker_pb2.CallFunctionRequest(
+                    session_id=sid, handle=fn_handle, input_handles=[inp_handle]
+                )
+            ).outputs[0]
+            return self._get_tensor(sid, out.handle)
+
+        s1 = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+        s2 = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+
+        # 1. Identical op DAG across sessions with different names compiles once;
+        # compile=False bypasses cache, and a distinct DAG compiles separately.
+        with mock.patch.object(
+            worker_server, "_compile_op_graph", wraps=worker_server._compile_op_graph  # pyright: ignore[reportPrivateUsage]
+        ) as compile_spy:
+            f1 = define_scale(self.stub, s1, "alpha", 2.0)
+            f2 = define_scale(self.stub, s2, "beta", 2.0)
+            self.assertEqual(compile_spy.call_count, 1)
+
+            f_eager = define_scale(self.stub, s2, "eager_same_ops", 2.0, compile_fn=False)
+            self.assertEqual(compile_spy.call_count, 1)
+
+            f_other = define_scale(self.stub, s2, "different_scale", 3.0)
+            self.assertEqual(compile_spy.call_count, 2)
+
+        # Both sessions execute cleanly, including concurrent cold first-time calls.
+        x1 = torch.tensor([1.0, -2.0, 4.0], dtype=torch.float32)
+        x2 = torch.tensor([0.5, 3.0, -1.5], dtype=torch.float32)
+        h1 = self._put_tensor(s1, x1).handle
+        h2 = self._put_tensor(s2, x2).handle
+
+        barrier = threading.Barrier(2)
+        results: dict[str, torch.Tensor] = {}
+        errors: list[BaseException] = []
+
+        def _invoke(tag: str, sid: str, fn_handle: int, inp_handle: int) -> None:
+            try:
+                barrier.wait(timeout=10.0)
+                results[tag] = call_one(sid, fn_handle, inp_handle)
+            except BaseException as exc:
+                errors.append(exc)
+
+        t1 = threading.Thread(target=_invoke, args=("s1", s1, f1, h1))
+        t2 = threading.Thread(target=_invoke, args=("s2", s2, f2, h2))
+        t1.start()
+        t2.start()
+        t1.join(timeout=60.0)
+        t2.join(timeout=60.0)
+        self.assertEqual(errors, [])
+        torch.testing.assert_close(results["s1"], x1 * 2.0 + 1.0)
+        torch.testing.assert_close(results["s2"], x2 * 2.0 + 1.0)
+        torch.testing.assert_close(call_one(s2, f_eager, h2), x2 * 2.0 + 1.0)
+        torch.testing.assert_close(call_one(s2, f_other, h2), x2 * 3.0 + 1.0)
+
+        # Per-session function names stay isolated, and closing s1 keeps the cache warm for s3.
+        s1_stats = {
+            f.handle: f
+            for f in self.stub.GetSessionStats(
+                worker_pb2.GetSessionStatsRequest(session_id=s1)
+            ).functions
+        }
+        s2_stats = {
+            f.handle: f
+            for f in self.stub.GetSessionStats(
+                worker_pb2.GetSessionStatsRequest(session_id=s2)
+            ).functions
+        }
+        self.assertEqual(s1_stats[f1].name, "alpha")
+        self.assertEqual(s2_stats[f2].name, "beta")
+        self.stub.CloseSession(worker_pb2.CloseSessionRequest(session_id=s1))
+        s3 = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+        with mock.patch.object(
+            worker_server, "_compile_op_graph", wraps=worker_server._compile_op_graph  # pyright: ignore[reportPrivateUsage]
+        ) as compile_spy:
+            f3 = define_scale(self.stub, s3, "gamma", 2.0)
+            self.assertEqual(compile_spy.call_count, 0)
+        h3 = self._put_tensor(s3, x1).handle
+        torch.testing.assert_close(call_one(s3, f3, h3), x1 * 2.0 + 1.0)
+
+        # 2. Concurrent cold calls serialize under the per-entry lock without overlapping.
+        active_cold = 0
+        max_concurrent_cold = 0
+        cold_entered = threading.Event()
+        cold_release = threading.Event()
+        cold_calls = 0
+
+        def _slow_cold_compiled(t: torch.Tensor) -> tuple[torch.Tensor]:
+            nonlocal active_cold, max_concurrent_cold, cold_calls
+            cold_calls += 1
+            if cold_calls == 1:
+                active_cold += 1
+                max_concurrent_cold = max(max_concurrent_cold, active_cold)
+                cold_entered.set()
+                cold_release.wait(timeout=5.0)
+                active_cold -= 1
+            return (t * 4.0 + 1.0,)
+
+        with mock.patch.object(
+            worker_server,
+            "_compile_op_graph",
+            return_value=(_slow_cold_compiled, "inductor"),
+        ):
+            c2 = define_scale(self.stub, s2, "cold_lock_a", 4.0)
+            c3 = define_scale(self.stub, s3, "cold_lock_b", 4.0)
+
+        lock_results: dict[str, torch.Tensor] = {}
+        lock_errors: list[BaseException] = []
+
+        def _call_cold(tag: str, sid: str, fn_handle: int, inp_handle: int) -> None:
+            try:
+                lock_results[tag] = call_one(sid, fn_handle, inp_handle)
+            except BaseException as exc:
+                lock_errors.append(exc)
+
+        tc1 = threading.Thread(target=_call_cold, args=("s2", s2, c2, h2))
+        tc1.start()
+        self.assertTrue(cold_entered.wait(timeout=5.0))
+        tc2 = threading.Thread(target=_call_cold, args=("s3", s3, c3, h3))
+        tc2.start()
+        time.sleep(0.05)
+        self.assertEqual(cold_calls, 1)
+        cold_release.set()
+        tc1.join(timeout=10.0)
+        tc2.join(timeout=10.0)
+        self.assertEqual(lock_errors, [])
+        self.assertEqual(max_concurrent_cold, 1)
+        self.assertEqual(cold_calls, 2)
+        torch.testing.assert_close(lock_results["s2"], x2 * 4.0 + 1.0)
+        torch.testing.assert_close(lock_results["s3"], x1 * 4.0 + 1.0)
+
+        # 3. Define-time and call-time failures evict and do not poison the cache.
+        with (
+            mock.patch.object(torch, "compile", side_effect=RuntimeError("define boom")),
+            self.assertLogs("vxpu.worker_server", level="WARNING"),
+        ):
+            define_scale(self.stub, s2, "define_fail", 5.0)
+
+        bad_calls = 0
+
+        def _failing_compiled(*_args: object) -> object:
+            nonlocal bad_calls
+            bad_calls += 1
+            raise RuntimeError("cold backend boom")
+
+        with mock.patch.object(torch, "compile", return_value=_failing_compiled) as bad_compile:
+            fb_s2 = define_scale(self.stub, s2, "call_fail_s2", 5.0)
+            fb_s3 = define_scale(self.stub, s3, "call_fail_s3", 5.0)
+            self.assertEqual(bad_compile.call_count, 1)
+
+        with self.assertLogs("vxpu.worker_server", level="WARNING"):
+            out_fb_s2 = call_one(s2, fb_s2, h2)
+        # Session 3 shares the invalidated entry and runs eagerly without calling it again.
+        out_fb_s3 = call_one(s3, fb_s3, h3)
+        self.assertEqual(bad_calls, 1)
+        torch.testing.assert_close(out_fb_s2, x2 * 5.0 + 1.0)
+        torch.testing.assert_close(out_fb_s3, x1 * 5.0 + 1.0)
+
+        # Because the failed entry was evicted, a subsequent DefineFunction compiles fresh.
+        with mock.patch.object(
+            worker_server, "_compile_op_graph", wraps=worker_server._compile_op_graph  # pyright: ignore[reportPrivateUsage]
+        ) as recover_spy:
+            recovered = define_scale(self.stub, s3, "recovered", 5.0)
+            self.assertEqual(recover_spy.call_count, 1)
+        torch.testing.assert_close(call_one(s3, recovered, h3), x1 * 5.0 + 1.0)
+
+        # 4. Bounded LRU eviction and servicer.close() cache cleanup.
+        lru_server, lru_servicer = worker_server.create_server(
+            device="cpu", keep_alive_s=0, max_compiled_functions=2
+        )
+        lru_port = lru_server.add_insecure_port("127.0.0.1:0")
+        lru_server.start()
+        lru_channel = grpc.insecure_channel(f"127.0.0.1:{lru_port}")
+        try:
+            lru_stub = worker_pb2_grpc.TensorWorkerStub(lru_channel)
+            lsid = lru_stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+
+            def _fake_compile(
+                _fn: object,
+                _dev: torch.device,
+            ) -> tuple[Callable[[torch.Tensor], tuple[torch.Tensor]], str]:
+                def _run(x: torch.Tensor) -> tuple[torch.Tensor]:
+                    return (x,)
+
+                return (_run, "inductor")
+
+            with mock.patch.object(
+                worker_server,
+                "_compile_op_graph",
+                side_effect=_fake_compile,
+            ) as lru_compile:
+                for name, scale in (
+                    ("g1", 1.0),
+                    ("g2", 2.0),
+                    ("g1_hit", 1.0),
+                    ("g3", 3.0),
+                    ("g1_still_hit", 1.0),
+                    ("g2_evicted", 2.0),
+                ):
+                    define_scale(lru_stub, lsid, name, scale)
+                self.assertEqual(lru_compile.call_count, 4)
+            self.assertEqual(len(lru_servicer._compiled_graph_cache), 2)  # pyright: ignore[reportPrivateUsage]
+        finally:
+            lru_channel.close()
+            lru_server.stop(grace=1)
+            lru_servicer.close()
+        self.assertEqual(len(lru_servicer._compiled_graph_cache), 0)  # pyright: ignore[reportPrivateUsage]
+
     def test_cuda_event_stats_drain_without_stalls_or_double_count(self) -> None:
         sync_count = query_count = 0
         clock_ms = ready_ms = 0.0

@@ -27,12 +27,14 @@ torch.no_grad().
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 import contextlib
 import ctypes
 from dataclasses import dataclass, field, replace
 import functools
 import gc
+import hashlib
 import importlib
 import json
 import logging
@@ -59,6 +61,7 @@ from . import aoti, modelstore, mtls, plan, rehydrate, worker_memory, worker_pb2
 
 _LOG = logging.getLogger(__name__)
 MAX_MESSAGE_BYTES: int = 1024 * 1024 * 1024
+DEFAULT_MAX_COMPILED_FUNCTIONS: int = 64
 
 _OP_SEGMENT_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9_]+$")
 SHA256_RE: re.Pattern[str] = re.compile(r"[0-9a-f]{64}")
@@ -863,6 +866,91 @@ def _is_compiler_error(exc: Exception) -> bool:
 
 
 @dataclass
+class _CompiledGraphCacheEntry:
+    """Shared compiled op-graph callable cached across TensorWorker sessions."""
+
+    key: tuple[str, str]
+    compiled: Callable[..., object] | None
+    backend: str
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    warmed: bool = False
+    on_invalidate: Callable[[_CompiledGraphCacheEntry], None] | None = None
+
+    def invalidate(self) -> None:
+        """Clears the compiled callable and evicts this entry from its owning cache."""
+        self.compiled = None
+        cb = self.on_invalidate
+        self.on_invalidate = None
+        if cb is not None:
+            cb(self)
+
+
+class _CompiledGraphCache:
+    """Bounded thread-safe LRU cache of compiled DefineFunction op graphs."""
+
+    def __init__(self, max_entries: int = DEFAULT_MAX_COMPILED_FUNCTIONS) -> None:
+        if max_entries < 0:
+            raise ValueError(f"max_compiled_functions must be >= 0, got {max_entries}")
+        self._max_entries: int = max_entries
+        self._lock = threading.Lock()
+        self._entries: OrderedDict[tuple[str, str], _CompiledGraphCacheEntry] = OrderedDict()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._entries)
+
+    def get_or_compile(
+        self,
+        fn: _CompiledFunction,
+        device: torch.device,
+    ) -> _CompiledGraphCacheEntry | None:
+        """Returns a cached compiled entry for fn on device, compiling on a miss."""
+        if not fn.ops or not _compile_backend_for_device(device):
+            return None
+        key = _compiled_graph_cache_key(fn, device)
+        if self._max_entries == 0:
+            compiled, backend = _compile_op_graph(fn, device)
+            if compiled is None:
+                return None
+            return _CompiledGraphCacheEntry(key=key, compiled=compiled, backend=backend)
+
+        with self._lock:
+            existing = self._entries.get(key)
+            if existing is not None and existing.compiled is not None:
+                self._entries.move_to_end(key)
+                return existing
+            if existing is not None:
+                del self._entries[key]
+
+            compiled, backend = _compile_op_graph(fn, device)
+            if compiled is None:
+                return None
+
+            entry = _CompiledGraphCacheEntry(
+                key=key,
+                compiled=compiled,
+                backend=backend,
+                on_invalidate=self.evict,
+            )
+            self._entries[key] = entry
+            self._entries.move_to_end(key)
+            while len(self._entries) > self._max_entries:
+                self._entries.popitem(last=False)
+            return entry
+
+    def evict(self, entry: _CompiledGraphCacheEntry) -> None:
+        """Removes entry from the cache when it is still the active entry for its key."""
+        with self._lock:
+            if self._entries.get(entry.key) is entry:
+                del self._entries[entry.key]
+
+    def clear(self) -> None:
+        """Removes all cached compiled entries."""
+        with self._lock:
+            self._entries.clear()
+
+
+@dataclass
 class _CompiledFunction:
     name: str
     num_inputs: int
@@ -877,17 +965,27 @@ class _CompiledFunction:
     input_alias_groups: tuple[frozenset[int], ...] = ()
     passthrough_input_slots: tuple[int, ...] = ()
     device: torch.device = field(default_factory=_default_cpu_device)
-    _compiled: Callable[..., object] | None = None
-    _compile_backend: str = ""
+    _compiled_entry: _CompiledGraphCacheEntry | None = None
     _compiled_succeeded: bool = False
 
     @property
     def num_outputs(self) -> int:
         return len(self.output_slots)
 
-    def compile(self) -> None:
-        """Compiles the op graph for self.device with Inductor or OpenXLA."""
-        self._compiled, self._compile_backend = _compile_op_graph(self, self.device)
+    def compile(self, compiled_cache: _CompiledGraphCache | None = None) -> None:
+        """Compiles the op graph for self.device, reusing compiled_cache when provided."""
+        if compiled_cache is not None:
+            self._compiled_entry = compiled_cache.get_or_compile(self, self.device)
+            return
+        compiled, backend = _compile_op_graph(self, self.device)
+        if compiled is None:
+            self._compiled_entry = None
+            return
+        self._compiled_entry = _CompiledGraphCacheEntry(
+            key=_compiled_graph_cache_key(self, self.device),
+            compiled=compiled,
+            backend=backend,
+        )
 
     def validate_inputs(
         self,
@@ -927,27 +1025,70 @@ class _CompiledFunction:
         self,
         inputs: Sequence[worker_memory.ResidentTensor],
     ) -> list[worker_memory.ResidentTensor]:
-        compiled = self._compiled
-        if compiled is None:
+        entry = self._compiled_entry
+        if entry is None or entry.compiled is None:
+            self._compiled_entry = None
             return execute_function(self, inputs)
         self.validate_inputs(inputs)
-        try:
-            with torch.no_grad():
-                raw_out = compiled(*(entry.tensor for entry in inputs))
-        except Exception as exc:
-            if self._compiled_succeeded and self.mutates_input_slots and not _is_compiler_error(exc):
-                raise
+        return self._execute_compiled(entry, inputs)
+
+    def _execute_compiled(
+        self,
+        entry: _CompiledGraphCacheEntry,
+        inputs: Sequence[worker_memory.ResidentTensor],
+    ) -> list[worker_memory.ResidentTensor]:
+        def _fallback(exc: Exception, *, already_warmed: bool) -> list[worker_memory.ResidentTensor]:
+            if (
+                (self._compiled_succeeded or already_warmed)
+                and self.mutates_input_slots
+                and not _is_compiler_error(exc)
+            ):
+                raise exc
             outputs = execute_function(self, inputs)
             _LOG.warning(
                 "DefineFunction compiled execution failed; falling back to eager execution "
                 "function=%s device=%s backend=%s error=%s",
                 self.name or "<unnamed>",
                 self.device,
-                self._compile_backend,
+                entry.backend,
                 exc,
             )
-            self._compiled = None
+            self._compiled_entry = None
             return outputs
+
+        ran_cold = False
+        raw_out: object = None
+        if not entry.warmed:
+            with entry.lock:
+                compiled = entry.compiled
+                if compiled is None:
+                    self._compiled_entry = None
+                    return execute_function(self, inputs)
+                if not entry.warmed:
+                    try:
+                        with torch.no_grad():
+                            raw_out = compiled(*(e.tensor for e in inputs))
+                    except Exception as exc:
+                        outputs = _fallback(exc, already_warmed=False)
+                        entry.invalidate()
+                        return outputs
+                    entry.warmed = True
+                    ran_cold = True
+
+        if not ran_cold:
+            compiled = entry.compiled
+            if compiled is None:
+                self._compiled_entry = None
+                return execute_function(self, inputs)
+            try:
+                with torch.no_grad():
+                    raw_out = compiled(*(e.tensor for e in inputs))
+            except Exception as exc:
+                outputs = _fallback(exc, already_warmed=True)
+                with entry.lock:
+                    entry.invalidate()
+                return outputs
+
         self._compiled_succeeded = True
         raw_outputs: Sequence[object] = (
             raw_out if (_is_object_tuple(raw_out) or _is_object_list(raw_out)) else (raw_out,)
@@ -967,8 +1108,11 @@ class _CompiledFunction:
         lookahead: int,
         input_skeys: set[worker_memory.StorageKey] | None,
     ) -> list[worker_memory.ResidentTensor]:
-        if self._compiled is not None:
-            return _execute_all_inputs_with_prefetch(self, input_handles, prefetcher, input_skeys)
+        entry = self._compiled_entry
+        if entry is not None:
+            if entry.compiled is not None:
+                return _execute_all_inputs_with_prefetch(self, input_handles, prefetcher, input_skeys)
+            self._compiled_entry = None
         slots: list[_SlotValue] = [_EMPTY_SLOT] * self.num_slots
         loaded_inputs: set[int] = set()
         num_ops = len(self.ops)
@@ -1016,7 +1160,7 @@ class _CompiledFunction:
             slots.clear()
 
     def close(self) -> None:
-        self._compiled = None
+        self._compiled_entry = None
 
 
 def _abort_if_protected(
@@ -2067,6 +2211,8 @@ def _merge_slot_origins(slot_origins: list[frozenset[int]], slots: Iterable[int]
 def compile_function(
     request: worker_pb2.DefineFunctionRequest,
     device: torch.device,
+    *,
+    compiled_cache: _CompiledGraphCache | None = None,
 ) -> _CompiledFunction:
     """Validates and compiles a DefineFunctionRequest into an executable op graph."""
     num_inputs = int(request.num_inputs)
@@ -2215,8 +2361,91 @@ def compile_function(
         device=device,
     )
     if request.compile:
-        fn.compile()
+        fn.compile(compiled_cache)
     return fn
+
+
+def _compile_backend_for_device(device: torch.device) -> str:
+    if device.type in ("cpu", "cuda"):
+        return "inductor"
+    if device.type == "xla":
+        return "openxla"
+    return ""
+
+
+def _compiled_graph_cache_key(
+    fn: _CompiledFunction,
+    device: torch.device,
+) -> tuple[str, str]:
+    """Computes a canonical cache key for fn's op graph on device.
+
+    The key covers the device, backend, input count, operator definitions, and
+    output slots. It excludes session_id and function name so sessions running
+    identical graphs share one compiled callable.
+    """
+    hasher = hashlib.sha256()
+
+    def update_str(text: str) -> None:
+        encoded = text.encode("utf-8")
+        hasher.update(struct.pack("!Q", len(encoded)))
+        hasher.update(encoded)
+
+    def update_arg(arg: _CompiledArg) -> None:
+        if arg.slot is not None:
+            hasher.update(b"S")
+            hasher.update(struct.pack("!Q", arg.slot))
+            return
+        if arg.items is not None:
+            hasher.update(b"T" if arg.is_tuple else b"L")
+            hasher.update(struct.pack("!Q", len(arg.items)))
+            for item in arg.items:
+                update_arg(item)
+            return
+        lit = arg.literal
+        if lit is None:
+            hasher.update(b"N")
+        elif isinstance(lit, bool):
+            hasher.update(b"B1" if lit else b"B0")
+        elif isinstance(lit, int):
+            hasher.update(b"I")
+            update_str(str(lit))
+        elif isinstance(lit, float):
+            hasher.update(b"F")
+            hasher.update(struct.pack("!d", lit))
+        elif isinstance(lit, str):
+            hasher.update(b"U")
+            update_str(lit)
+        elif isinstance(lit, torch.dtype):
+            hasher.update(b"D")
+            update_str(str(lit))
+        elif isinstance(lit, torch.device):
+            hasher.update(b"V")
+            update_str(str(lit))
+        elif isinstance(lit, torch.memory_format):
+            hasher.update(b"M")
+            update_str(str(lit))
+        elif isinstance(lit, torch.layout):
+            hasher.update(b"Y")
+            update_str(str(lit))
+        else:
+            raise TypeError(f"unsupported literal argument type {type(lit).__name__}")
+
+    update_str(_compile_backend_for_device(device))
+    hasher.update(struct.pack("!QQ", fn.num_inputs, len(fn.ops)))
+    for op in fn.ops:
+        update_str(op.op_name)
+        hasher.update(struct.pack("!QQ", op.unpack_outputs, len(op.args)))
+        for arg in op.args:
+            update_arg(arg)
+        sorted_kwargs = sorted(op.kwargs, key=lambda kv: kv[0])
+        hasher.update(struct.pack("!Q", len(sorted_kwargs)))
+        for kw_name, kw_arg in sorted_kwargs:
+            update_str(kw_name)
+            update_arg(kw_arg)
+    hasher.update(struct.pack("!Q", len(fn.output_slots)))
+    for slot in fn.output_slots:
+        hasher.update(struct.pack("!Q", slot))
+    return (str(device), hasher.hexdigest())
 
 
 def _unpack_op_outputs(raw_out: object, expected: int) -> tuple[object, ...]:
@@ -2286,11 +2515,8 @@ def _compile_op_graph(
     """
     if not fn.ops:
         return None, ""
-    if device.type in ("cpu", "cuda"):
-        backend_name = "inductor"
-    elif device.type == "xla":
-        backend_name = "openxla"
-    else:
+    backend_name = _compile_backend_for_device(device)
+    if not backend_name:
         return None, ""
     try:
         module = _build_op_graph_module(fn)
@@ -2786,6 +3012,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         blob_dir: str = "",
         package_dir: str = "",
         modelstore_url: str = "",
+        max_compiled_functions: int = DEFAULT_MAX_COMPILED_FUNCTIONS,
     ) -> None:
         self._default_device_spec: str = default_device
         self._default_device_resolved: torch.device | None = None
@@ -2795,6 +3022,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         self._blob_dir: str = blob_dir
         self._package_dir: str = package_dir
         self._modelstore_url: str = modelstore_url
+        self._compiled_graph_cache = _CompiledGraphCache(max_compiled_functions)
         self._lock = threading.Lock()
         self._sessions: dict[str, _Session] = {}
         self._last_rpc_activity: float = 0.0
@@ -2871,11 +3099,12 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
             return self._memory.spill_session(session_id, to_disk=to_disk)
 
     def close(self) -> None:
-        """Stops the idle reaper and releases all live sessions and spill files."""
+        """Stops the idle reaper and releases all live sessions, cached graphs, and spill files."""
         self._stop_event.set()
         with self._lock:
             sessions = list(self._sessions.values())
             self._sessions.clear()
+        self._compiled_graph_cache.clear()
         freed_devices: dict[str, torch.device] = {}
         for session in sessions:
             with session.lock:
@@ -3276,7 +3505,11 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         """Validates and registers a straight-line op-graph function in the session."""
         with self._use_session(request.session_id, context) as session:
             try:
-                fn = compile_function(request, session.device)
+                fn = compile_function(
+                    request,
+                    session.device,
+                    compiled_cache=self._compiled_graph_cache,
+                )
             except ValueError as e:
                 context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
             except RuntimeError as e:
@@ -4091,6 +4324,7 @@ def create_server(
     blob_dir: str = "",
     package_dir: str = "",
     modelstore_url: str = "",
+    max_compiled_functions: int = DEFAULT_MAX_COMPILED_FUNCTIONS,
 ) -> tuple[grpc.Server, TensorWorkerServicer]:
     """Creates a configured gRPC server with the TensorWorker and Health services."""
     servicer = TensorWorkerServicer(
@@ -4100,6 +4334,7 @@ def create_server(
         blob_dir=blob_dir,
         package_dir=package_dir,
         modelstore_url=modelstore_url,
+        max_compiled_functions=max_compiled_functions,
     )
     server = mtls.new_grpc_server(max_workers, MAX_MESSAGE_BYTES, server_mtls)
     worker_pb2_grpc.add_TensorWorkerServicer_to_server(servicer, server)
