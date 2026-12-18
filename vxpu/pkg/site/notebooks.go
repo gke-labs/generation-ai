@@ -78,6 +78,7 @@ var (
 var knownNotebookRepoPaths = map[string]string{
 	"quantize-on-vxpu.ipynb": "vxpu/examples/quantize/quantize-on-vxpu.ipynb",
 	"finetune-on-vxpu.ipynb": "vxpu/examples/finetune/finetune-on-vxpu.ipynb",
+	"rl-grpo-on-vxpu.ipynb":  "vxpu/examples/rl-grpo/rl-grpo-on-vxpu.ipynb",
 	"gemma4-on-vxpu.ipynb":   "vxpu/examples/gemma4/gemma4-on-vxpu.ipynb",
 }
 
