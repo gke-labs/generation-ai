@@ -1746,7 +1746,11 @@ type DefineFunctionRequest struct {
 	Ops []*FunctionOp `protobuf:"bytes,4,rep,name=ops,proto3" json:"ops,omitempty"`
 	// OutputSlots lists the value slot indices returned as output tensors by
 	// CallFunction, in order.
-	OutputSlots   []uint32 `protobuf:"varint,5,rep,packed,name=output_slots,json=outputSlots,proto3" json:"output_slots,omitempty"`
+	OutputSlots []uint32 `protobuf:"varint,5,rep,packed,name=output_slots,json=outputSlots,proto3" json:"output_slots,omitempty"`
+	// Compile requests that the worker compile the op graph on the session's
+	// target accelerator with PyTorch Inductor on CUDA or CPU, or with OpenXLA
+	// on XLA/TPU. When false, CallFunction runs the recorded operators eagerly.
+	Compile       bool `protobuf:"varint,6,opt,name=compile,proto3" json:"compile,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1814,6 +1818,13 @@ func (x *DefineFunctionRequest) GetOutputSlots() []uint32 {
 		return x.OutputSlots
 	}
 	return nil
+}
+
+func (x *DefineFunctionRequest) GetCompile() bool {
+	if x != nil {
+		return x.Compile
+	}
+	return false
 }
 
 // DefineFunctionResponse returns the handle and signature of a defined function.
@@ -3762,7 +3773,7 @@ const file_proto_worker_proto_rawDesc = "" +
 	"\x02op\x18\x01 \x01(\tR\x02op\x12\x1f\n" +
 	"\x04args\x18\x02 \x03(\v2\v.vxpu.OpArgR\x04args\x12(\n" +
 	"\x06kwargs\x18\x03 \x03(\v2\x10.vxpu.NamedOpArgR\x06kwargs\x12%\n" +
-	"\x0eunpack_outputs\x18\x04 \x01(\rR\runpackOutputs\"\xb0\x01\n" +
+	"\x0eunpack_outputs\x18\x04 \x01(\rR\runpackOutputs\"\xca\x01\n" +
 	"\x15DefineFunctionRequest\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x12\n" +
@@ -3770,7 +3781,8 @@ const file_proto_worker_proto_rawDesc = "" +
 	"\n" +
 	"num_inputs\x18\x03 \x01(\rR\tnumInputs\x12\"\n" +
 	"\x03ops\x18\x04 \x03(\v2\x10.vxpu.FunctionOpR\x03ops\x12!\n" +
-	"\foutput_slots\x18\x05 \x03(\rR\voutputSlots\"\x84\x01\n" +
+	"\foutput_slots\x18\x05 \x03(\rR\voutputSlots\x12\x18\n" +
+	"\acompile\x18\x06 \x01(\bR\acompile\"\x84\x01\n" +
 	"\x16DefineFunctionResponse\x12\x16\n" +
 	"\x06handle\x18\x01 \x01(\x04R\x06handle\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x1d\n" +

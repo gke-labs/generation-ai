@@ -379,6 +379,10 @@ message DefineFunctionRequest {
   // OutputSlots lists the value slot indices returned as output tensors by
   // CallFunction, in order.
   repeated uint32 output_slots = 5;
+  // Compile requests that the worker compile the op graph on the session's
+  // target accelerator with PyTorch Inductor on CUDA or CPU, or with OpenXLA
+  // on XLA/TPU. When false, CallFunction runs the recorded operators eagerly.
+  bool compile = 6;
 }
 
 // DefineFunctionResponse returns the handle and signature of a defined function.
