@@ -23,6 +23,7 @@ from concurrent import futures
 import copy
 import gc
 import operator
+import threading
 from typing import Any
 import unittest
 from unittest import mock
@@ -31,6 +32,9 @@ import grpc
 import torch
 from torch import nn
 import torch.nn.functional as F
+from torch.utils._python_dispatch import (
+    _get_current_dispatch_mode_stack,  # pyright: ignore[reportPrivateUsage]
+)
 
 from vxpu import ops as _vxpu_ops, remote, worker_pb2, worker_pb2_grpc, worker_server
 
@@ -1193,6 +1197,57 @@ class TestRemoteCompileBackend(unittest.TestCase):
                         sess.flush_frees()
                         cap_live.append(self._live_tensors(sess.session_id))
                     self.assertEqual(cap_live[0], cap_live[-1])
+
+    def test_dynamo_factory_callbacks_isolated_to_session_thread(self) -> None:
+        """Verifies torch.compile on another thread stays isolated from an active remote session."""
+        with remote.enable(router=self.address, device="cpu"):
+            self.servicer.reset_counts()
+            bg_modes: list[str] = []
+            bg_error: list[BaseException] = []
+            bg_result: list[torch.Tensor] = []
+
+            def bg_backend(gm: torch.fx.GraphModule, example_inputs: list[object]) -> Callable[..., Any]:
+                del example_inputs
+                bg_modes.extend(type(m).__name__ for m in _get_current_dispatch_mode_stack())
+                return gm.forward
+
+            def bg_worker() -> None:
+                try:
+                    def add_one(x: torch.Tensor) -> torch.Tensor:
+                        return x * 2.0 + 1.0
+
+                    compiled_bg = torch.compile(add_one, backend=bg_backend)
+                    bg_result.append(compiled_bg(torch.tensor([1.0, 2.0, 3.0])))
+                except BaseException as exc:
+                    bg_error.append(exc)
+
+            thread = threading.Thread(target=bg_worker)
+            thread.start()
+            thread.join()
+
+            self.assertEqual(bg_error, [])
+            self.assertEqual(len(bg_result), 1)
+            torch.testing.assert_close(bg_result[0], torch.tensor([3.0, 5.0, 7.0]))
+            self.assertNotIn("_DynamoEagerRemoteMode", bg_modes)
+            self.assertEqual(self.servicer.run_ops, [])
+            self.assertEqual(self.servicer.define_ops, [])
+            self.assertEqual(self.servicer.call_handles, [])
+            self.assertEqual(self.servicer.put_count, 0)
+            self.assertEqual(self.servicer.get_count, 0)
+
+            # Session thread compilation still initializes remote AdamW state cleanly afterwards.
+            param = nn.Parameter(torch.tensor([1.0, 2.0], device="cuda"))
+            opt = torch.optim.AdamW([param], lr=1e-2, capturable=True)
+            step_fn: Callable[[], object] = getattr(opt, "step")
+            compiled_step = torch.compile(step_fn, backend=remote.compiled_backend)
+            for step in range(2):
+                opt.zero_grad()
+                _backward((param * param).sum())
+                self.servicer.reset_counts()
+                compiled_step()
+                self.assertEqual(len(self.servicer.call_handles), 1)
+                if step == 1:
+                    self.assertEqual(self.servicer.run_ops, [])
 
 
 if __name__ == "__main__":

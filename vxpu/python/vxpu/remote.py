@@ -933,14 +933,19 @@ class _DynamoEagerRemoteMode(TorchDispatchMode):
 
 
 class _DynamoFactoryCallbacks:
-    """Keeps remote factory dispatch active for eager Dynamo optimizer helpers."""
+    """Keeps remote factory dispatch active for eager Dynamo optimizer helpers on the session thread."""
 
     def __init__(self, session: RemoteSession) -> None:
         self._session = session
+        self._thread_id = threading.get_ident()
         self._mode_stacks: list[contextlib.ExitStack] = []
 
     def _on_start(self, cb_args: CallbackArgs) -> None:
-        if cb_args.callback_trigger != CallbackTrigger.DYNAMO or self._session.closed:
+        if (
+            threading.get_ident() != self._thread_id
+            or cb_args.callback_trigger != CallbackTrigger.DYNAMO
+            or self._session.closed
+        ):
             return
         if active_session() is not None and active_session() is not self._session:
             return
@@ -949,7 +954,11 @@ class _DynamoFactoryCallbacks:
         self._mode_stacks.append(stack)
 
     def _on_end(self, cb_args: CallbackArgs) -> None:
-        if cb_args.callback_trigger != CallbackTrigger.DYNAMO or not self._mode_stacks:
+        if (
+            threading.get_ident() != self._thread_id
+            or cb_args.callback_trigger != CallbackTrigger.DYNAMO
+            or not self._mode_stacks
+        ):
             return
         self._mode_stacks.pop().close()
 
@@ -971,8 +980,11 @@ class _DynamoFactoryCallbacks:
             callback_handler.remove_start_callback(self._on_start)
         if self._on_end in callback_handler.end_callbacks:
             callback_handler.remove_end_callback(self._on_end)
-        while self._mode_stacks:
-            self._mode_stacks.pop().close()
+        if threading.get_ident() == self._thread_id:
+            while self._mode_stacks:
+                self._mode_stacks.pop().close()
+        else:
+            self._mode_stacks.clear()
 
 
 @contextlib.contextmanager
