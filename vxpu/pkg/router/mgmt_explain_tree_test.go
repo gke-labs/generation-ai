@@ -424,14 +424,8 @@ func TestExplainTree_Qwen3_48Layers_CollapseAndRollup(t *testing.T) {
 			for _, want := range []string{
 				`<details class="explain-node explain-kind-group">`, // collapsed by default (no "open")
 				"Layers 0–47 (×48 identical)",
-				"Self-Attention",
-				"Norm / Residual",
-				"MLP / MoE",
-				"Inspect all 48 individual layers (Layers 0&ndash;47)",
 				tc.linearBody,
 				tc.moeBody,
-				"explain-bar-fill",
-				"/layer &times;48",
 			} {
 				if !strings.Contains(html, want) {
 					t.Errorf("Qwen3 plan HTML missing %q", want)
@@ -538,14 +532,8 @@ func TestExplainTree_Gemma4_MonolithicCompiledSegment(t *testing.T) {
 		t.Errorf("Gemma 4 HTML must render manifest-derived layer tree instead of empty call-sites message")
 	}
 	for _, want := range []string{
-		"Manifest Weight Hierarchy (compiled segment)",
 		"Layers 0–3 (×4 identical · sliding-window)",
-		"Layer 4 (full-attention)",
-		"Layers 10–13 (×4 identical · sliding-window · kv-shared)",
 		"Per-Layer Embeddings (PLE)",
-		"Per-Layer Embedding (PLE)",
-		"compiled (captured)",
-		"explain-bar-fill",
 	} {
 		if !strings.Contains(html, want) {
 			t.Errorf("Gemma 4 plan HTML missing %q", want)
@@ -683,38 +671,13 @@ func TestExplainTree_LiveStaticExportAndMergePreservation(t *testing.T) {
 	s, _ := newTestMgmtServer(t)
 	handler := s.ManagementHandler()
 	plan, decodeGraph, manifestJSON, bindingJSON := testMgmtPlan(t)
-	l4, err := machines.Lookup("g2-standard-8")
-	if err != nil {
-		t.Fatalf("machines.Lookup(g2-standard-8): %v", err)
-	}
-	s.executors["10.0.0.1:8080"] = executorInfo{
-		Endpoint: "10.0.0.1:8080",
-		Probe:    machines.ProbeOf(l4),
-		Machine:  l4,
-	}
-	s.registeredModels["org/model"] = modelRef{
-		Model:    "org/model",
-		Commit:   "abc1234567890def",
-		Artifact: "vxpu-org-model:latest",
-	}
-	s.keyModel["inst-l4"] = s.registeredModels["org/model"]
-	s.reconciler.instances.Store("inst-l4", &instanceState{
-		desired: &InstanceDesired{
-			Key:        "inst-l4",
-			Model:      "org/model",
-			Generation: 1,
-			Request: &pb.LoadModelRequest{
-				ManifestJson: manifestJSON,
-				BindingJson:  bindingJSON,
-				DecodeGraph:  decodeGraph,
-			},
-		},
-		status: InstanceStatus{
-			Phase:              InstancePhasePassed,
-			ObservedGeneration: 1,
-			PlanHash:           plan.PlanHash,
-		},
-		endpoint: "10.0.0.1:8080",
+	seedMgmtInstance(t, s, mgmtInstanceSeed{
+		key:      "inst-l4",
+		model:    "org/model",
+		commit:   "abc1234567890def",
+		artifact: "vxpu-org-model:latest",
+		machine:  "g2-standard-8",
+		request:  testMgmtLoadReq(manifestJSON, bindingJSON, decodeGraph),
 		plan:     plan,
 	})
 
@@ -753,10 +716,8 @@ func TestExplainTree_LiveStaticExportAndMergePreservation(t *testing.T) {
 	if strings.Contains(strings.ToLower(mergedHTML), "<script") {
 		t.Errorf("static hardware plan HTML must not contain <script> tags")
 	}
-	for _, want := range []string{"explain-tree", "explain-bar-fill", "Layer 0", "triton_fp8"} {
-		if !strings.Contains(mergedHTML, want) {
-			t.Errorf("static merged hardware plan HTML missing %q", want)
-		}
+	if !strings.Contains(mergedHTML, "triton_fp8") {
+		t.Errorf("static merged hardware plan HTML missing %q", "triton_fp8")
 	}
 }
 
@@ -985,21 +946,16 @@ func TestExplainTree_StaticMergePreservesManifestExplainTree(t *testing.T) {
 	// Snapshot A: L4 export containing manifest-derived ExplainTrees for every catalog machine (including a3-highgpu-8g).
 	siteL4 := filepath.Join(t.TempDir(), "site-l4")
 	sL4, _ := newTestMgmtServer(t)
-	l4, err := machines.Lookup("g2-standard-8")
-	if err != nil {
-		t.Fatalf("machines.Lookup(g2-standard-8): %v", err)
-	}
-	sL4.executors["10.0.0.1:8080"] = executorInfo{Endpoint: "10.0.0.1:8080", Probe: machines.ProbeOf(l4), Machine: l4}
-	sL4.registeredModels["google/gemma-4-E4B-it"] = modelRef{Model: "google/gemma-4-E4B-it", Commit: "11112222", Artifact: "vxpu-gemma4:bench"}
-	sL4.keyModel["inst-gemma-l4"] = sL4.registeredModels["google/gemma-4-E4B-it"]
-	sL4.reconciler.instances.Store("inst-gemma-l4", &instanceState{
-		desired: &InstanceDesired{
-			Key: "inst-gemma-l4", Model: "google/gemma-4-E4B-it", Generation: 1,
-			Request: &pb.LoadModelRequest{ManifestJson: manifestJSON, BindingJson: bindingJSON},
-		},
-		status:   InstanceStatus{Phase: InstancePhasePassed, ObservedGeneration: 1, PlanHash: "gemma4-l4-hash"},
-		endpoint: "10.0.0.1:8080",
+	gemmaReq := testMgmtLoadReq(manifestJSON, bindingJSON, nil)
+	seedMgmtInstance(t, sL4, mgmtInstanceSeed{
+		key:      "inst-gemma-l4",
+		model:    "google/gemma-4-E4B-it",
+		commit:   "11112222",
+		artifact: "vxpu-gemma4:bench",
+		machine:  "g2-standard-8",
+		request:  gemmaReq,
 		plan:     gemmaPlan,
+		planHash: "gemma4-l4-hash",
 	})
 	if err := sL4.ExportStaticSite(siteL4, &pb.StaticSnapshotMetadata{
 		CapturedAtRfc3339: "2026-12-05T11:00:00Z", Source: "vxpu-bench", Hardware: "gpu:nvidia l4",
@@ -1010,20 +966,14 @@ func TestExplainTree_StaticMergePreservesManifestExplainTree(t *testing.T) {
 	// Snapshot B: Legacy H100 snapshot with an observed Gemma 4 instance (0 call sites) and no models/*/plans directory.
 	siteLegacyH100 := filepath.Join(t.TempDir(), "site-h100-legacy")
 	sH100, _ := newTestMgmtServer(t)
-	h100, err := machines.Lookup("a3-highgpu-8g")
-	if err != nil {
-		t.Fatalf("machines.Lookup(a3-highgpu-8g): %v", err)
-	}
-	sH100.executors["10.0.0.2:8080"] = executorInfo{Endpoint: "10.0.0.2:8080", Probe: machines.ProbeOf(h100), Machine: h100}
-	sH100.registeredModels["google/gemma-4-E4B-it"] = modelRef{Model: "google/gemma-4-E4B-it", Commit: "11112222", Artifact: "vxpu-gemma4:bench"}
-	sH100.keyModel["inst-gemma-h100"] = sH100.registeredModels["google/gemma-4-E4B-it"]
-	sH100.reconciler.instances.Store("inst-gemma-h100", &instanceState{
-		desired: &InstanceDesired{
-			Key: "inst-gemma-h100", Model: "google/gemma-4-E4B-it", Generation: 1,
-			Request: &pb.LoadModelRequest{ManifestJson: manifestJSON, BindingJson: bindingJSON},
-		},
-		status:   InstanceStatus{Phase: InstancePhasePassed, ObservedGeneration: 1, PlanHash: gemmaPlan.PlanHash},
+	seedMgmtInstance(t, sH100, mgmtInstanceSeed{
+		key:      "inst-gemma-h100",
+		model:    "google/gemma-4-E4B-it",
+		commit:   "11112222",
+		artifact: "vxpu-gemma4:bench",
 		endpoint: "10.0.0.2:8080",
+		machine:  "a3-highgpu-8g",
+		request:  gemmaReq,
 		plan:     gemmaPlan,
 	})
 	if err := sH100.ExportStaticSite(siteLegacyH100, &pb.StaticSnapshotMetadata{

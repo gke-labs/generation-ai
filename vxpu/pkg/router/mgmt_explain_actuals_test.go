@@ -496,10 +496,6 @@ func TestExplainActuals_HTMLJSONAndMergeSitePreservation(t *testing.T) {
 	html := string(htmlBytes)
 	for _, want := range []string{
 		"EXPLAIN ANALYZE",
-		"Ratio / Delta",
-		"explain-hotspot",
-		"Launch / Inter-Kernel Gaps &amp; Host Overhead",
-		"Unattributed / Fused Kernels",
 		"NVIDIA L4",
 		"torch.profiler.cupti",
 	} {

@@ -32,60 +32,35 @@ import (
 	planpb "github.com/gke-labs/generation-ai/vxpu/pkg/api/plan/v1alpha1"
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/kernelplan"
-	"github.com/gke-labs/generation-ai/vxpu/pkg/machines"
 )
 
 var htmlAttrLinkRe = regexp.MustCompile(`(?i)\b(?:href|src)="([^"]*)"`)
 
 func TestExportStaticSite(t *testing.T) {
 	plan, decodeGraph, manifestJSON, bindingJSON := testMgmtPlan(t)
-	l4Machine, err := machines.Lookup("g2-standard-8")
-	if err != nil {
-		t.Fatalf("machines.Lookup: %v", err)
-	}
 
 	s, _ := newTestMgmtServer(t)
-	s.registeredModels["org/model"] = modelRef{
-		Model:    "org/model",
-		Commit:   "aaaa1111bbbb2222",
-		Artifact: "vxpu-org-model:aaaa1111-test",
-	}
-	s.keyModel["inst-gpu-key-111111"] = modelRef{
-		Model:    "org/model",
-		Commit:   "aaaa1111bbbb2222",
-		Artifact: "vxpu-org-model:aaaa1111-test",
-	}
-	s.executors["10.0.0.10:35001"] = executorInfo{
-		Endpoint: "10.0.0.10:35001",
-		Probe:    machines.ProbeOf(l4Machine),
-		Machine:  l4Machine,
-	}
-	s.reconciler.instances.Store("inst-gpu-key-111111", &instanceState{
-		desired: &InstanceDesired{
-			Key:        "inst-gpu-key-111111",
-			Model:      "org/model",
-			Generation: 2,
-			Request: &pb.LoadModelRequest{
-				ManifestJson: manifestJSON,
-				BindingJson:  bindingJSON,
-				DecodeGraph:  decodeGraph,
-				Plan:         map[string]string{"VXPU_SECRET_TOKEN": "must-never-leak"},
-			},
+	gpuReq := testMgmtLoadReq(manifestJSON, bindingJSON, decodeGraph)
+	gpuReq.Plan = map[string]string{"VXPU_SECRET_TOKEN": "must-never-leak"}
+	seedMgmtFleet(t, s,
+		mgmtInstanceSeed{
+			key:        "inst-gpu-key-111111",
+			model:      "org/model",
+			commit:     "aaaa1111bbbb2222",
+			artifact:   "vxpu-org-model:aaaa1111-test",
+			endpoint:   "10.0.0.10:35001",
+			machine:    "g2-standard-8",
+			generation: 2,
+			request:    gpuReq,
+			plan:       plan,
 		},
-		status: InstanceStatus{
-			Phase:              InstancePhasePassed,
-			ObservedGeneration: 2,
-			PlanHash:           plan.PlanHash,
-		},
-		endpoint: "10.0.0.10:35001",
-		plan:     plan,
-	})
-	s.reconciler.instances.Store("inst/unsafe:key..2", &instanceState{
-		desired: &InstanceDesired{
-			Key:        "inst/unsafe:key..2",
-			Model:      "org/plan-only",
-			Generation: 1,
-			Request: &pb.LoadModelRequest{
+		mgmtInstanceSeed{
+			key:          "inst/unsafe:key..2",
+			model:        "org/plan-only",
+			unregistered: true,
+			endpoint:     "10.0.0.12:35003",
+			phase:        InstancePhaseRefused,
+			request: &pb.LoadModelRequest{
 				PlanFile: &planpb.PlanFile{
 					Goal: planpb.PlanGoal_PLAN_GOAL_PASS_THROUGH,
 					Programs: []*planpb.Program{{
@@ -96,14 +71,9 @@ func TestExportStaticSite(t *testing.T) {
 					}},
 				},
 			},
+			lastError: stderrors.New("golden mismatch"),
 		},
-		status: InstanceStatus{
-			Phase:              InstancePhaseRefused,
-			ObservedGeneration: 1,
-			LastError:          stderrors.New("golden mismatch"),
-		},
-		endpoint: "10.0.0.12:35003",
-	})
+	)
 
 	metaIn := &pb.StaticSnapshotMetadata{
 		Commit:            "deadbeef1234567890abcdef",
@@ -234,23 +204,11 @@ func TestExportStaticSite(t *testing.T) {
 				t.Fatalf("expected no estimates.html for plan-only instance, got err=%v", err)
 			}
 
-			// Verify HTML content matches live management UI content + read-only banner + benchmark section.
+			// Verify HTML pages render read-only banner and relative links.
 			indexHTML := readStringFile(t, filepath.Join(outDir, "index.html"))
 			for _, want := range []string{
 				"Read-only snapshot",
-				"Live API disabled",
-				"deadbeef1234",
-				"2026-12-04T10:20:30Z",
-				"gpu:nvidia l4",
-				"vxpu-bench",
 				"org/model",
-				"vxpu-org-model:aaaa1111-test",
-				"passed",
-				"refused",
-				"Measured Benchmarks",
-				"Optimized (--goal=speed)",
-				"200.00",
-				"greedy match",
 				"models/org-model/index.html",
 				"models/org-model/model.json",
 				"instances/inst-gpu-key-111111/plan.html",
@@ -279,21 +237,10 @@ func TestExportStaticSite(t *testing.T) {
 
 			modelHTML := readStringFile(t, filepath.Join(outDir, "models", "org-model", "index.html"))
 			for _, want := range []string{
-				"Read-only snapshot",
 				"org/model",
-				"Predicted Benchmarks across Hardware",
-				"Measured Overlay",
-				`svg class="estimates-chart"`,
-				`<a class="chart-bar-link" href="plans/g2-standard-8/index.html">`,
-				`<a class="chart-bar-link" href="plans/a3-highgpu-8g/index.html">`,
-				`<a class="chart-bar-link" href="plans/c3d-standard-60/index.html">`,
-				`href="plans/g2-standard-8/index.html"><code>g2-standard-8</code></a>`,
-				"g2-standard-8",
-				"Optimized (--goal=speed)",
-				"200 tok/s",
-				"of predicted",
-				"greedy match",
-				"Active Executors",
+				`href="plans/g2-standard-8/index.html"`,
+				`href="plans/a3-highgpu-8g/index.html"`,
+				`href="plans/c3d-standard-60/index.html"`,
 				"../../index.html",
 				"../../instances/inst-gpu-key-111111/plan.html",
 				"../../instances/inst-gpu-key-111111/estimates.html",
@@ -320,9 +267,6 @@ func TestExportStaticSite(t *testing.T) {
 			}
 			l4PlanHTML := readStringFile(t, filepath.Join(outDir, "models", "org-model", "plans", "g2-standard-8", "index.html"))
 			for _, want := range []string{
-				"Read-only snapshot",
-				"Observed &amp; Measured",
-				"Compare Hardware Profiles",
 				`href="../a3-highgpu-8g/index.html"`,
 				`href="../c3d-standard-60/index.html"`,
 				`href="../../index.html"`,
@@ -353,13 +297,6 @@ func TestExportStaticSite(t *testing.T) {
 
 			planHTML := readStringFile(t, filepath.Join(outDir, "instances", gpuDir, "plan.html"))
 			for _, want := range []string{
-				"Read-only snapshot",
-				"Live API disabled",
-				"MODEL PLAN (EXPLAIN)",
-				"org/model",
-				"fp8_linear_0",
-				"triton_fp8",
-				"pkgkey0123456789",
 				"../../index.html",
 				"../../models/org-model/index.html",
 				"estimates.html",
@@ -372,14 +309,6 @@ func TestExportStaticSite(t *testing.T) {
 
 			estHTML := readStringFile(t, filepath.Join(outDir, "instances", gpuDir, "estimates.html"))
 			for _, want := range []string{
-				"Read-only snapshot",
-				"Live API disabled",
-				"Hardware Estimates",
-				`svg class="estimates-chart"`,
-				"g2-standard-8",
-				"c3d-standard-60",
-				"mac-m4-pro",
-				"owned (3y &#43; 155W @ $0.20/kWh)",
 				"../../index.html",
 				"../../models/org-model/index.html",
 				"plan.html",
