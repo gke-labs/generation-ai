@@ -836,16 +836,30 @@ class TestPortForwardAndClientDispatch(unittest.TestCase):
             "sys.stdout.write('x' * 200000); "
             "sys.stdout.flush()"
         )
+        spawned: list[subprocess.Popen[str]] = []
 
         def spawn_writer(*args: Any, **kwargs: Any) -> subprocess.Popen[str]:
             del args
-            return real_popen([sys.executable, "-c", script], **kwargs)
+            proc = real_popen([sys.executable, "-c", script], **kwargs)
+            spawned.append(proc)
+            return proc
 
-        with mock.patch("subprocess.Popen", side_effect=spawn_writer):
+        def wait_until_stopped(
+            stop_event: threading.Event, timeout: float
+        ) -> bool:
+            del timeout
+            return stop_event.wait(timeout=5.0)
+
+        with (
+            mock.patch("subprocess.Popen", side_effect=spawn_writer),
+            mock.patch.object(
+                client, "_wait_for_stop", side_effect=wait_until_stopped
+            ),
+        ):
             pf = client.PortForward("svc/my-router")
             addr = pf.start()
-            proc = pf.process
-            assert proc is not None
+            self.assertEqual(len(spawned), 1)
+            proc = spawned[0]
             stdout = proc.stdout
             assert stdout is not None
             try:
@@ -854,6 +868,7 @@ class TestPortForwardAndClientDispatch(unittest.TestCase):
                 self.assertEqual(proc.wait(timeout=5), 0)
             finally:
                 pf.stop()
+            self.assertEqual(len(spawned), 1)
             self.assertIsNone(pf.process)
             self.assertTrue(stdout.closed)
             # Finalizer was disarmed by stop(); GC must not fail or re-run it.

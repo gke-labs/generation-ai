@@ -514,6 +514,82 @@ def _stop_state(state: _PortForwardState) -> None:
                 pass
 
 
+def _drain_and_reap_port_forward(
+    state: _PortForwardState,
+    proc: subprocess.Popen[str],
+    local_port: int,
+    awaiting_ready: bool,
+    backoff: float,
+) -> float:
+    """Drains one kubectl child until exit, reaps it, and returns the next backoff."""
+    ready = not awaiting_ready
+    output_tail: list[str] = []
+    stdout = proc.stdout
+    if stdout is not None:
+        try:
+            for line in stdout:
+                if not ready and not state.stop_event.is_set():
+                    stripped = line.strip()
+                    if stripped and len(output_tail) < 5:
+                        output_tail.append(stripped)
+                    m = _FORWARDING_RE.search(line)
+                    if m and int(m.group(1)) == local_port:
+                        ready = True
+                        backoff = _PORT_FORWARD_INITIAL_BACKOFF_S
+                        _LOG.info(
+                            "kubectl port-forward reconnected "
+                            "target=%s local_port=%d remote_port=%d",
+                            state.target,
+                            local_port,
+                            state.remote_port,
+                        )
+        except (OSError, ValueError):
+            pass
+        finally:
+            try:
+                stdout.close()
+            except OSError:
+                pass
+
+    returncode: int | None = None
+    try:
+        returncode = proc.wait()
+    except OSError:
+        pass
+    if proc.poll() is not None:
+        with state.lock:
+            if state.process is proc:
+                state.process = None
+    if state.stop_event.is_set():
+        return backoff
+
+    if not ready:
+        detail = "; ".join(output_tail)
+        _LOG.warning(
+            "kubectl port-forward restart exited before listening "
+            "target=%s local_port=%d remote_port=%d returncode=%s "
+            "backoff_s=%.2f detail=%s",
+            state.target,
+            local_port,
+            state.remote_port,
+            returncode,
+            backoff,
+            detail or "<none>",
+        )
+    else:
+        _LOG.warning(
+            "kubectl port-forward exited unexpectedly; restarting "
+            "target=%s local_port=%d remote_port=%d returncode=%s "
+            "backoff_s=%.2f",
+            state.target,
+            local_port,
+            state.remote_port,
+            returncode,
+            backoff,
+        )
+    return backoff
+
+
 def _supervise_port_forward(
     state: _PortForwardState,
     initial_proc: subprocess.Popen[str],
@@ -534,69 +610,11 @@ def _supervise_port_forward(
 
     while True:
         if proc is not None:
-            ready = not awaiting_ready
-            output_tail: list[str] = []
-            stdout = proc.stdout
-            if stdout is not None:
-                try:
-                    for line in stdout:
-                        if not ready and not state.stop_event.is_set():
-                            stripped = line.strip()
-                            if stripped and len(output_tail) < 5:
-                                output_tail.append(stripped)
-                            m = _FORWARDING_RE.search(line)
-                            if m and int(m.group(1)) == local_port:
-                                ready = True
-                                backoff = _PORT_FORWARD_INITIAL_BACKOFF_S
-                                _LOG.info(
-                                    "kubectl port-forward reconnected "
-                                    "target=%s local_port=%d remote_port=%d",
-                                    state.target,
-                                    local_port,
-                                    state.remote_port,
-                                )
-                except (OSError, ValueError):
-                    pass
-                finally:
-                    try:
-                        stdout.close()
-                    except OSError:
-                        pass
-            returncode: int | None = None
-            try:
-                returncode = proc.wait()
-            except OSError:
-                pass
-            if proc.poll() is not None:
-                with state.lock:
-                    if state.process is proc:
-                        state.process = None
+            backoff = _drain_and_reap_port_forward(
+                state, proc, local_port, awaiting_ready, backoff
+            )
             if state.stop_event.is_set():
                 return
-            if not ready:
-                detail = "; ".join(output_tail)
-                _LOG.warning(
-                    "kubectl port-forward restart exited before listening "
-                    "target=%s local_port=%d remote_port=%d returncode=%s "
-                    "backoff_s=%.2f detail=%s",
-                    state.target,
-                    local_port,
-                    state.remote_port,
-                    returncode,
-                    backoff,
-                    detail or "<none>",
-                )
-            else:
-                _LOG.warning(
-                    "kubectl port-forward exited unexpectedly; restarting "
-                    "target=%s local_port=%d remote_port=%d returncode=%s "
-                    "backoff_s=%.2f",
-                    state.target,
-                    local_port,
-                    state.remote_port,
-                    returncode,
-                    backoff,
-                )
 
         if _wait_for_stop(state.stop_event, backoff):
             return
