@@ -53,6 +53,8 @@ from transformers.integrations.executorch import (
     TorchExportableModuleForDecoderOnlyLM,
 )
 
+from . import export_paged
+from .export_paged import supports_paged_kv as supports_paged_kv
 from .fp8 import apply_fp8, fp8_config, set_experts_implementation
 from .manifest import build_manifest
 
@@ -549,12 +551,22 @@ def clamp_max_cache_len(requested: int, config: Mapping[str, Any]) -> int:
     return requested
 
 
-def export_artifact(repo_id: str, out_dir: str, max_cache_len: int = DEFAULT_MAX_CACHE_LEN, revision: str = "main", step_tokens: int | None = None, draft: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
+def export_artifact(
+    repo_id: str,
+    out_dir: str,
+    max_cache_len: int = DEFAULT_MAX_CACHE_LEN,
+    revision: str = "main",
+    step_tokens: int | None = None,
+    draft: bool = False,
+    paged_kv: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any]]:
     """Build the complete artifact directory for repo_id."""
     os.makedirs(out_dir, exist_ok=True)
     manifest = build_manifest(repo_id, revision)
     max_cache_len = clamp_max_cache_len(max_cache_len, manifest["config"])
     if manifest["config"].get("model_type") == "deepseek_v41":
+        if paged_kv:
+            raise ValueError("paged KV export is not supported for deepseek_v41 checkpoints")
         # No transformers implementation: the model maker's own module,
         # from the fork in third_party (see deepseek_v41.py).
         return export_deepseek_v41(
@@ -565,6 +577,8 @@ def export_artifact(repo_id: str, out_dir: str, max_cache_len: int = DEFAULT_MAX
         return export_qwen3_moe(
             out_dir, manifest, max_cache_len, step_tokens=step_tokens)
     config = AutoConfig.from_pretrained(repo_id, revision=revision)
+    if paged_kv:
+        export_paged.require_paged_kv(config)
 
     quantization = fp8_config(config)
     # Size-oblivious reasoning for the prefill's symbolic length: without
@@ -585,48 +599,60 @@ def export_artifact(repo_id: str, out_dir: str, max_cache_len: int = DEFAULT_MAX
     dtype = (getattr(config, "dtype", None)
              or getattr(text_config, "dtype", None) or torch.bfloat16)
     buffers = buffer_values(config, dtype)
+    paged_geom: export_paged.PagedKVGeometry | None = None
+    model_dtype = dtype
     with torch.device("meta"):
         model = AutoModelForCausalLM.from_config(config, dtype=dtype).eval()
+        model_dtype = model.dtype
         # A model-maker fp8 checkpoint: transformers' own fp8 modules,
         # whose graph consumes the fp8 weights and block scales directly
         # (see fp8.py and third_party/transformers).
         view = checkpoint_view(model, manifest["tensors"])
         swapped = (apply_fp8(model, config, view, manifest["tensors"])
                    if quantization else 0)
-        model.generation_config.cache_implementation = "static"
-        exportable = TorchExportableModuleForDecoderOnlyLM(
-            model, batch_size=1, max_cache_len=max_cache_len)
+        if paged_kv:
+            exportable, prefill, decode, paged_geom = export_paged.export_graphs(
+                model,
+                config,
+                model_dtype,
+                MIN_PREFILL_LEN,
+                set_experts_impl=set_experts_implementation,
+            )
+        else:
+            model.generation_config.cache_implementation = "static"
+            exportable = TorchExportableModuleForDecoderOnlyLM(
+                model, batch_size=1, max_cache_len=max_cache_len)
 
-        # A prefill of one token is served by the decode graph (see the
-        # engine), so the prefill graph starts at two: the symbolic
-        # reasoner otherwise case-splits "is the length 1?" at every
-        # transposed-then-reshaped activation.
-        seq = torch.export.Dim("seq", min=MIN_PREFILL_LEN, max=max_cache_len)
-        # Experts: grouped_mm for prefill (routed pairs sorted by expert,
-        # one grouped matmul per projection), batched_mm for decode (one
-        # gathered block per pair). Both are static-shape; both are the
-        # sparse routing transformers runs eagerly.
-        set_experts_implementation(model, "grouped_mm")
-        # Non-strict export runs the model's Python as is on fake tensors
-        # (strict mode re-traces it through Dynamo, which trips on the
-        # Python-heavy hybrid models); the captured graph is the same.
-        ex_len = min(8, max_cache_len)
-        prefill = exportable.export(
-            input_ids=torch.zeros(1, ex_len, dtype=torch.long),
-            cache_position=torch.arange(ex_len),
-            dynamic_shapes={"input_ids": {1: seq},
-                            "cache_position": {0: seq}},
-            strict=False)
-        set_experts_implementation(model, "batched_mm")
-        # Linear-attention / conv states branch in Python on whether a
-        # previous state exists; the decode graph is the "yes" branch.
-        set_state_flag = getattr(exportable.model, "set_has_previous_state", None)
-        if set_state_flag is not None:
-            set_state_flag(True)
-        decode = exportable.export(
-            input_ids=torch.zeros(1, 1, dtype=torch.long),
-            cache_position=torch.zeros(1, dtype=torch.long),
-            strict=False)
+            # A prefill of one token is served by the decode graph (see the
+            # engine), so the prefill graph starts at two: the symbolic
+            # reasoner otherwise case-splits "is the length 1?" at every
+            # transposed-then-reshaped activation.
+            seq = torch.export.Dim("seq", min=MIN_PREFILL_LEN, max=max_cache_len)
+            # Experts: grouped_mm for prefill (routed pairs sorted by expert,
+            # one grouped matmul per projection), batched_mm for decode (one
+            # gathered block per pair). Both are static-shape; both are the
+            # sparse routing transformers runs eagerly.
+            set_experts_implementation(model, "grouped_mm")
+            # Non-strict export runs the model's Python as is on fake tensors
+            # (strict mode re-traces it through Dynamo, which trips on the
+            # Python-heavy hybrid models); the captured graph is the same.
+            ex_len = min(8, max_cache_len)
+            prefill = exportable.export(
+                input_ids=torch.zeros(1, ex_len, dtype=torch.long),
+                cache_position=torch.arange(ex_len),
+                dynamic_shapes={"input_ids": {1: seq},
+                                "cache_position": {0: seq}},
+                strict=False)
+            set_experts_implementation(model, "batched_mm")
+            # Linear-attention / conv states branch in Python on whether a
+            # previous state exists; the decode graph is the "yes" branch.
+            set_state_flag = getattr(exportable.model, "set_has_previous_state", None)
+            if set_state_flag is not None:
+                set_state_flag(True)
+            decode = exportable.export(
+                input_ids=torch.zeros(1, 1, dtype=torch.long),
+                cache_position=torch.zeros(1, dtype=torch.long),
+                strict=False)
 
     aliases = constant_aliases(exportable, prefill, decode)
     state_fqns = set().union(*(mutated_fqns(p) for p in (prefill, decode)))
@@ -646,11 +672,16 @@ def export_artifact(repo_id: str, out_dir: str, max_cache_len: int = DEFAULT_MAX
     if unbound:
         raise RuntimeError(
             f"unbound tensors (artifact would be incomplete): {unbound}")
+    effective_max_cache_len = (
+        paged_geom.max_position_embeddings if paged_geom is not None else max_cache_len
+    )
     binding = {"bound": bound, "derived": derived, "state": state,
                "stacked": stacked, "aliases": aliases, "unused": unused,
                "constant": constant,
-               "max_cache_len": max_cache_len,
+               "max_cache_len": effective_max_cache_len,
                "min_prefill_len": MIN_PREFILL_LEN}
+    if paged_geom is not None:
+        binding.update(export_paged.binding_extras(paged_geom, model_dtype))
     if quantization:
         binding["quantization"] = {
             "quant_method": "fp8",
@@ -799,11 +830,13 @@ def main() -> int:
     parser.add_argument("--step-tokens", type=int, default=None, help="tokens verified per row in a decode step")
     parser.add_argument("--draft", action="store_true",
                         help="export the checkpoint's own drafter as draft.pt2 and verify program as verify.pt2")
+    parser.add_argument("--paged-kv", action="store_true",
+                        help="export uniform full-attention GQA models with paged KV cache pool inputs")
     args = parser.parse_args()
 
     manifest, binding = export_artifact(
         args.repo_id, args.out, args.max_cache_len, args.revision,
-        step_tokens=args.step_tokens, draft=args.draft)
+        step_tokens=args.step_tokens, draft=args.draft, paged_kv=args.paged_kv)
     total = sum(f["size"] for f in manifest["files"].values())
     print(f"artifact: {args.out}")
     print(f"  model: {args.repo_id} ({len(manifest['tensors'])} tensors, "
