@@ -1174,6 +1174,237 @@ class TestWorkerServicerGRPC(unittest.TestCase):
             self.stub.GetSessionStats(worker_pb2.GetSessionStatsRequest(session_id=sid))
         self.assertEqual(closed_ctx.exception.code(), grpc.StatusCode.NOT_FOUND)
 
+    def test_define_function_compile_inductor_parity_fallback_readonly_and_stats(self) -> None:
+        sid = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+
+        def slot(idx: int) -> worker_pb2.OpArg:
+            return worker_pb2.OpArg(value_slot=idx)
+
+        chain_ops = [
+            worker_pb2.FunctionOp(op="aten.mm.default", args=[slot(0), slot(1)]),
+            worker_pb2.FunctionOp(op="aten.add.Tensor", args=[slot(3), slot(2)]),
+            worker_pb2.FunctionOp(op="aten.relu.default", args=[slot(4)]),
+            worker_pb2.FunctionOp(
+                op="aten.mul.Scalar", args=[slot(5), worker_pb2.OpArg(float_val=0.5)]
+            ),
+        ]
+
+        # 1. Compilation is skipped by default and invoked with Inductor when compile=True.
+        with mock.patch.object(torch, "compile", wraps=torch.compile) as compile_spy:
+            eager_fn = self.stub.DefineFunction(
+                worker_pb2.DefineFunctionRequest(
+                    session_id=sid,
+                    name="mlp_eager",
+                    num_inputs=3,
+                    ops=chain_ops,
+                    output_slots=[6],
+                )
+            ).handle
+            self.assertEqual(compile_spy.call_count, 0)
+
+            compiled_fn = self.stub.DefineFunction(
+                worker_pb2.DefineFunctionRequest(
+                    session_id=sid,
+                    name="mlp_compiled",
+                    num_inputs=3,
+                    ops=chain_ops,
+                    output_slots=[6],
+                    compile=True,
+                )
+            ).handle
+            self.assertEqual(compile_spy.call_count, 1)
+            self.assertEqual(compile_spy.call_args.kwargs.get("backend"), "inductor")
+
+        # 2. Numerical parity across dynamic batch sizes and spilled-input prefetch, plus stats.
+        w = torch.tensor([[1.0, -0.5], [0.25, 2.0], [-1.5, 0.75]], dtype=torch.float32)
+        b = torch.tensor([0.2, -0.3], dtype=torch.float32)
+        h_w = self._put_tensor(sid, w).handle
+        h_b = self._put_tensor(sid, b).handle
+        with self.assertNoLogs("vxpu.worker_server", level="WARNING"):
+            for rows in (2, 4):
+                x = torch.arange(rows * 3, dtype=torch.float32).reshape(rows, 3) * 0.25 - 0.5
+                h_x = self._put_tensor(sid, x).handle
+                if rows == 4:
+                    self.servicer.spill_session(sid)
+                out_eager = self.stub.CallFunction(
+                    worker_pb2.CallFunctionRequest(
+                        session_id=sid, handle=eager_fn, input_handles=[h_x, h_w, h_b]
+                    )
+                ).outputs[0]
+                out_compiled = self.stub.CallFunction(
+                    worker_pb2.CallFunctionRequest(
+                        session_id=sid, handle=compiled_fn, input_handles=[h_x, h_w, h_b]
+                    )
+                ).outputs[0]
+                torch.testing.assert_close(
+                    self._get_tensor(sid, out_compiled.handle),
+                    self._get_tensor(sid, out_eager.handle),
+                )
+
+        stats = self.stub.GetSessionStats(worker_pb2.GetSessionStatsRequest(session_id=sid))
+        by_handle = {f.handle: f for f in stats.functions}
+        self.assertEqual(by_handle[compiled_fn].name, "mlp_compiled")
+        self.assertEqual(by_handle[compiled_fn].call_count, 2)
+        self.assertGreaterEqual(by_handle[compiled_fn].total_ms, 0.0)
+        self.assertAlmostEqual(
+            by_handle[compiled_fn].mean_ms, by_handle[compiled_fn].total_ms / 2.0, places=9
+        )
+
+        # 3. Legitimate runtime shape mismatch still fails with INTERNAL (not masked by fallback).
+        h_bad = self._put_tensor(sid, torch.ones((2, 5), dtype=torch.float32)).handle
+        with self.assertRaises(grpc.RpcError) as bad_ctx:
+            self.stub.CallFunction(
+                worker_pb2.CallFunctionRequest(
+                    session_id=sid, handle=compiled_fn, input_handles=[h_bad, h_w, h_b]
+                )
+            )
+        self.assertEqual(bad_ctx.exception.code(), grpc.StatusCode.INTERNAL)
+
+        # 4. Read-only input protection and aliased view propagation remain intact.
+        session = self.servicer._sessions[sid]  # pyright: ignore[reportPrivateUsage]
+        ro_src = torch.tensor([[1.0, 2.0], [3.0, 4.0]], dtype=torch.float32)
+        h_ro = int(session.store_tensor(ro_src.clone(), read_only=True).handle)
+        view_and_mul = self.stub.DefineFunction(
+            worker_pb2.DefineFunctionRequest(
+                session_id=sid,
+                name="compiled_view_and_mul",
+                num_inputs=1,
+                ops=[
+                    worker_pb2.FunctionOp(
+                        op="aten.transpose.int",
+                        args=[slot(0), worker_pb2.OpArg(int_val=0), worker_pb2.OpArg(int_val=1)],
+                    ),
+                    worker_pb2.FunctionOp(
+                        op="aten.mul.Scalar",
+                        args=[slot(0), worker_pb2.OpArg(float_val=2.0)],
+                    ),
+                ],
+                output_slots=[1, 2],
+                compile=True,
+            )
+        ).handle
+        vm_outs = self.stub.CallFunction(
+            worker_pb2.CallFunctionRequest(session_id=sid, handle=view_and_mul, input_handles=[h_ro])
+        ).outputs
+        self.assertTrue(vm_outs[0].read_only)
+        self.assertFalse(vm_outs[1].read_only)
+        torch.testing.assert_close(self._get_tensor(sid, vm_outs[0].handle), ro_src.t())
+        torch.testing.assert_close(self._get_tensor(sid, vm_outs[1].handle), ro_src * 2.0)
+
+        mutate_fn = self.stub.DefineFunction(
+            worker_pb2.DefineFunctionRequest(
+                session_id=sid,
+                name="compiled_mutate",
+                num_inputs=1,
+                ops=[
+                    worker_pb2.FunctionOp(
+                        op="aten.add_.Scalar",
+                        args=[slot(0), worker_pb2.OpArg(float_val=1.0)],
+                    )
+                ],
+                output_slots=[1],
+                compile=True,
+            )
+        ).handle
+        with self.assertRaises(grpc.RpcError) as ro_ctx:
+            self.stub.CallFunction(
+                worker_pb2.CallFunctionRequest(session_id=sid, handle=mutate_fn, input_handles=[h_ro])
+            )
+        self.assertEqual(ro_ctx.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+        torch.testing.assert_close(self._get_tensor(sid, h_ro), ro_src)
+        stats_after_ro = self.stub.GetSessionStats(worker_pb2.GetSessionStatsRequest(session_id=sid))
+        by_handle_after = {f.handle: f for f in stats_after_ro.functions}
+        self.assertEqual(by_handle_after[mutate_fn].call_count, 0)
+
+        # 5. Clean fallback to eager execution when compilation fails at define time or call time.
+        add_ops = [
+            worker_pb2.FunctionOp(
+                op="aten.add.Scalar",
+                args=[slot(0), worker_pb2.OpArg(float_val=3.0)],
+            )
+        ]
+        with (
+            mock.patch.object(torch, "compile", side_effect=RuntimeError("inductor unavailable")),
+            self.assertLogs("vxpu.worker_server", level="WARNING") as def_logs,
+        ):
+            def_fallback_fn = self.stub.DefineFunction(
+                worker_pb2.DefineFunctionRequest(
+                    session_id=sid,
+                    name="define_fallback",
+                    num_inputs=1,
+                    ops=add_ops,
+                    output_slots=[1],
+                    compile=True,
+                )
+            ).handle
+        self.assertTrue(any("falling back to eager" in msg for msg in def_logs.output))
+        fb_out = self.stub.CallFunction(
+            worker_pb2.CallFunctionRequest(session_id=sid, handle=def_fallback_fn, input_handles=[h_ro])
+        ).outputs[0]
+        torch.testing.assert_close(self._get_tensor(sid, fb_out.handle), ro_src + 3.0)
+
+        wrapper_calls = 0
+
+        def _failing_compiled(*_args: object) -> object:
+            nonlocal wrapper_calls
+            wrapper_calls += 1
+            raise RuntimeError("injected backend codegen error")
+
+        with mock.patch.object(torch, "compile", return_value=_failing_compiled):
+            call_fallback_fn = self.stub.DefineFunction(
+                worker_pb2.DefineFunctionRequest(
+                    session_id=sid,
+                    name="call_fallback",
+                    num_inputs=1,
+                    ops=add_ops,
+                    output_slots=[1],
+                    compile=True,
+                )
+            ).handle
+        with self.assertLogs("vxpu.worker_server", level="WARNING") as call_logs:
+            fb1 = self.stub.CallFunction(
+                worker_pb2.CallFunctionRequest(session_id=sid, handle=call_fallback_fn, input_handles=[h_ro])
+            ).outputs[0]
+        self.assertTrue(any("falling back to eager" in msg for msg in call_logs.output))
+        fb2 = self.stub.CallFunction(
+            worker_pb2.CallFunctionRequest(session_id=sid, handle=call_fallback_fn, input_handles=[h_ro])
+        ).outputs[0]
+        # Subsequent call runs eagerly directly without re-invoking the failed compiled wrapper.
+        self.assertEqual(wrapper_calls, 1)
+        torch.testing.assert_close(self._get_tensor(sid, fb1.handle), ro_src + 3.0)
+        torch.testing.assert_close(self._get_tensor(sid, fb2.handle), ro_src + 3.0)
+
+        # 6. XLA sessions dispatch to xla_runtime.compile_module and fall back cleanly on failure.
+        xla_req_eager = worker_pb2.DefineFunctionRequest(
+            session_id=sid, name="xla_eager", num_inputs=1, ops=add_ops, output_slots=[1], compile=False
+        )
+        xla_req_compiled = worker_pb2.DefineFunctionRequest(
+            session_id=sid, name="xla_compiled", num_inputs=1, ops=add_ops, output_slots=[1], compile=True
+        )
+        def _identity_module(mod: torch.nn.Module) -> torch.nn.Module:
+            return mod
+
+        with mock.patch.object(
+            worker_server.xla_runtime, "compile_module", side_effect=_identity_module
+        ) as xla_compile:
+            worker_server.compile_function(xla_req_eager, torch.device("xla:0"))
+            self.assertEqual(xla_compile.call_count, 0)
+            compiled_xla_fn = worker_server.compile_function(xla_req_compiled, torch.device("xla:0"))
+            self.assertEqual(xla_compile.call_count, 1)
+            self.assertIsInstance(xla_compile.call_args.args[0], torch.nn.Module)
+            xla_out = compiled_xla_fn.execute([worker_memory.ResidentTensor(ro_src)])
+            torch.testing.assert_close(xla_out[0].tensor, ro_src + 3.0)
+
+        with (
+            mock.patch.object(
+                worker_server.xla_runtime, "compile_module", side_effect=RuntimeError("openxla failed")
+            ),
+            self.assertLogs("vxpu.worker_server", level="WARNING"),
+        ):
+            xla_fb_fn = worker_server.compile_function(xla_req_compiled, torch.device("xla:0"))
+        xla_fb_out = xla_fb_fn.execute([worker_memory.ResidentTensor(ro_src)])
+        torch.testing.assert_close(xla_fb_out[0].tensor, ro_src + 3.0)
+
     def test_cuda_event_stats_drain_without_stalls_or_double_count(self) -> None:
         sync_count = query_count = 0
         clock_ms = ready_ms = 0.0

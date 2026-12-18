@@ -1014,8 +1014,17 @@ slot references and argument types up front, and assigns a session-scoped
 function handle. `CallFunction` runs the entire op graph in one RPC over
 session tensor handles, drops dead intermediate slots as soon as their final
 consumer finishes without adding intermediates to the session tensor table, and
-stores only the declared output tensors on success. Errors during definition or
-execution fail without mutating the session's tensor or function tables.
+stores only the declared output tensors on success. When a caller sets
+`DefineFunctionRequest.compile`, the worker builds a straight-line FX
+`GraphModule` from the validated op graph and compiles it on the session's
+device with PyTorch Inductor in default fusion mode on CUDA or CPU, or with
+OpenXLA on XLA/TPU. Before invoking a compiled op graph, `CallFunction`
+synchronizes any async-prefetched input `ready_event`s and enforces the same
+read-only mutation checks, output alias propagation, and `GetSessionStats`
+accounting as eager execution. If compilation fails, the worker logs a warning
+and falls back to eager op execution without failing `DefineFunction` or
+`CallFunction`. Errors during definition or execution fail without mutating the
+session's tensor or function tables.
 
 `TensorWorker` also loads compiled `.pt2` graph packages into the same session
 function table through `LoadCompiledFunction`. `vxpu-agent` passes its staged
@@ -1345,8 +1354,12 @@ compile into `TensorWorker.DefineFunction` callables, including in-place buffer
 and parameter mutations handled by `AOTAutograd`. A weak-referenced registry in
 `vxpu/python/vxpu/remote.py` tracks the worker handle backing each unwrapped
 `_elem` tensor across saved activations and backward execution without
-introducing reference cycles. Unsupported ops, host transfers, and
-mixed-session or non-remote inputs fall back cleanly to eager execution.
+introducing reference cycles. Callers who want fused accelerator kernels on the
+worker can pass `backend=vxpu.remote.compiled_backend` or
+`backend=vxpu.remote.make_backend(compile=True)` so lowered forward and backward
+graphs set `DefineFunctionRequest.compile` on `TensorWorker`. Unsupported ops,
+host transfers, and mixed-session or non-remote inputs fall back cleanly to
+eager execution.
 
 **TPU executor container image.** Cloud TPU workloads use a dedicated executor
 image (`vxpu/images/executor-tpu/Dockerfile`, built with
