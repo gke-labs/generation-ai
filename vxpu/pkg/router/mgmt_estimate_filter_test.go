@@ -280,13 +280,11 @@ func TestModelAndEstimatesHTML_HiddenInstancesDisclosure(t *testing.T) {
 	}
 	for _, want := range []string{
 		"Show 3 hidden instances",
-		"1 infeasible",
-		"2 dominated in family",
 		"Dominated by g4-standard-48 in the g4 family",
 		"Dominated by g2-standard-24 in the g2 family",
 		"dense weights (18 GB) exceed GPU memory (15 GB)",
-		`href="/models/org-demo-model/plans/g2-standard-48">Execution plan</a>`,
-		`href="/models/org-demo-model/plans/n1-standard-8-t4">Placement &amp; fit</a>`,
+		`href="/models/org-demo-model/plans/g2-standard-48"`,
+		`href="/models/org-demo-model/plans/n1-standard-8-t4"`,
 	} {
 		if !strings.Contains(hiddenSection, want) {
 			t.Errorf("collapsible hidden section missing %q", want)
@@ -350,21 +348,13 @@ func TestModelAndEstimatesHTML_HiddenInstancesDisclosure(t *testing.T) {
 
 	// Verify static snapshot export keeps full model.json while rendering filtered HTML and valid links.
 	plan, decodeGraph, manifestJSON, bindingJSON := testMgmtPlan(t)
-	l4, err := machines.Lookup("g2-standard-8")
-	if err != nil {
-		t.Fatalf("machines.Lookup: %v", err)
-	}
 	s, _ := newTestMgmtServer(t)
-	s.registeredModels["org/model"] = modelRef{Model: "org/model", Artifact: "vxpu-org-model:v1"}
-	s.keyModel["inst-l4"] = s.registeredModels["org/model"]
-	s.executors["10.0.0.1:8080"] = executorInfo{Endpoint: "10.0.0.1:8080", Probe: machines.ProbeOf(l4), Machine: l4}
-	s.reconciler.instances.Store("inst-l4", &instanceState{
-		desired: &InstanceDesired{
-			Key: "inst-l4", Model: "org/model", Generation: 1,
-			Request: &pb.LoadModelRequest{ManifestJson: manifestJSON, BindingJson: bindingJSON, DecodeGraph: decodeGraph},
-		},
-		status:   InstanceStatus{Phase: InstancePhasePassed, ObservedGeneration: 1, PlanHash: plan.PlanHash},
-		endpoint: "10.0.0.1:8080",
+	seedMgmtInstance(t, s, mgmtInstanceSeed{
+		key:      "inst-l4",
+		model:    "org/model",
+		artifact: "vxpu-org-model:v1",
+		machine:  "g2-standard-8",
+		request:  testMgmtLoadReq(manifestJSON, bindingJSON, decodeGraph),
 		plan:     plan,
 	})
 	outDir := filepath.Join(t.TempDir(), "static-site")

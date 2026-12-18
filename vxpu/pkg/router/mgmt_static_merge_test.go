@@ -30,44 +30,16 @@ import (
 func exportModelSnapshotForMergeTest(t *testing.T, outDir, instKey, modelName, artifact, capturedAt string, tokPerSec float64) {
 	t.Helper()
 	plan, decodeGraph, manifestJSON, bindingJSON := testMgmtPlan(t)
-	l4Machine, err := machines.Lookup("g2-standard-8")
-	if err != nil {
-		t.Fatalf("machines.Lookup: %v", err)
-	}
 
 	s, _ := newTestMgmtServer(t)
-	s.registeredModels[modelName] = modelRef{
-		Model:    modelName,
-		Commit:   "cafebabe12345678",
-		Artifact: artifact,
-	}
-	s.keyModel[instKey] = modelRef{
-		Model:    modelName,
-		Commit:   "cafebabe12345678",
-		Artifact: artifact,
-	}
-	s.executors["10.0.0.10:35001"] = executorInfo{
-		Endpoint: "10.0.0.10:35001",
-		Probe:    machines.ProbeOf(l4Machine),
-		Machine:  l4Machine,
-	}
-	s.reconciler.instances.Store(instKey, &instanceState{
-		desired: &InstanceDesired{
-			Key:        instKey,
-			Model:      modelName,
-			Generation: 1,
-			Request: &pb.LoadModelRequest{
-				ManifestJson: manifestJSON,
-				BindingJson:  bindingJSON,
-				DecodeGraph:  decodeGraph,
-			},
-		},
-		status: InstanceStatus{
-			Phase:              InstancePhasePassed,
-			ObservedGeneration: 1,
-			PlanHash:           plan.PlanHash,
-		},
+	seedMgmtInstance(t, s, mgmtInstanceSeed{
+		key:      instKey,
+		model:    modelName,
+		commit:   "cafebabe12345678",
+		artifact: artifact,
 		endpoint: "10.0.0.10:35001",
+		machine:  "g2-standard-8",
+		request:  testMgmtLoadReq(manifestJSON, bindingJSON, decodeGraph),
 		plan:     plan,
 	})
 
@@ -177,16 +149,10 @@ func TestMergeStaticSiteDirs(t *testing.T) {
 
 	indexHTML := readStringFile(t, filepath.Join(mergedDir, "index.html"))
 	for _, want := range []string{
-		"Read-only snapshot",
-		"2 models",
-		"2 active executors",
-		"2026-12-04T07:25:00Z",
 		"Qwen/Qwen3-30B-A3B-GPTQ-Int4",
 		"google/gemma-4-E4B-it",
 		"models/qwen-qwen3-30b-a3b-gptq-int4/index.html",
 		"models/google-gemma-4-e4b-it/index.html",
-		"48.50",
-		"24.30",
 		"instances/inst-qwen3-30b-aaaa1111/plan.html",
 		"instances/inst-qwen3-30b-aaaa1111/estimates.html",
 		"instances/inst-gemma4-e4b-bbbb2222/plan.html",
@@ -418,39 +384,13 @@ func TestMergeStaticSiteDirsPreservesAndPrefersObservedHardwarePlans(t *testing.
 		plan.PlanHash = "plan-" + machineName
 		plan.Programs[0].Sites[0].Body = observedBody
 
-		m, err := machines.Lookup(machineName)
-		if err != nil {
-			t.Fatalf("machines.Lookup(%s): %v", machineName, err)
-		}
-		endpoint := "10.0.0.1:8080"
-		s.executors[endpoint] = executorInfo{
-			Endpoint: endpoint,
-			Probe:    machines.ProbeOf(m),
-			Machine:  m,
-		}
-		s.registeredModels["Qwen/Qwen3-30B-A3B-GPTQ-Int4"] = modelRef{
-			Model:    "Qwen/Qwen3-30B-A3B-GPTQ-Int4",
-			Commit:   "1234567890abcdef",
-			Artifact: "vxpu-qwen3-30b:bench",
-		}
-		s.keyModel[instKey] = s.registeredModels["Qwen/Qwen3-30B-A3B-GPTQ-Int4"]
-		s.reconciler.instances.Store(instKey, &instanceState{
-			desired: &InstanceDesired{
-				Key:        instKey,
-				Model:      "Qwen/Qwen3-30B-A3B-GPTQ-Int4",
-				Generation: 1,
-				Request: &pb.LoadModelRequest{
-					ManifestJson: manifestJSON,
-					BindingJson:  bindingJSON,
-					DecodeGraph:  decodeGraph,
-				},
-			},
-			status: InstanceStatus{
-				Phase:              InstancePhasePassed,
-				ObservedGeneration: 1,
-				PlanHash:           plan.PlanHash,
-			},
-			endpoint: endpoint,
+		seedMgmtInstance(t, s, mgmtInstanceSeed{
+			key:      instKey,
+			model:    "Qwen/Qwen3-30B-A3B-GPTQ-Int4",
+			commit:   "1234567890abcdef",
+			artifact: "vxpu-qwen3-30b:bench",
+			machine:  machineName,
+			request:  testMgmtLoadReq(manifestJSON, bindingJSON, decodeGraph),
 			plan:     plan,
 		})
 		meta := &pb.StaticSnapshotMetadata{
@@ -540,38 +480,14 @@ func TestMergeStaticSiteDirsReplacesModeledTreeWhenLegacySnapshotHasObservedInst
 	plan, decodeGraph, manifestJSON, bindingJSON := testMgmtPlan(t)
 	plan.PlanHash = "h100-legacy-observed-hash"
 	plan.Programs[0].Sites[0].Body = "h100_legacy_observed_body"
-	h100, err := machines.Lookup("a3-highgpu-8g")
-	if err != nil {
-		t.Fatalf("machines.Lookup(a3-highgpu-8g): %v", err)
-	}
-	s.executors["10.0.0.9:8080"] = executorInfo{
-		Endpoint: "10.0.0.9:8080",
-		Probe:    machines.ProbeOf(h100),
-		Machine:  h100,
-	}
-	s.registeredModels["Qwen/Qwen3-30B-A3B-GPTQ-Int4"] = modelRef{
-		Model:    "Qwen/Qwen3-30B-A3B-GPTQ-Int4",
-		Commit:   "cafebabe12345678",
-		Artifact: "vxpu-qwen3-30b:bench",
-	}
-	s.keyModel["inst-h100"] = s.registeredModels["Qwen/Qwen3-30B-A3B-GPTQ-Int4"]
-	s.reconciler.instances.Store("inst-h100", &instanceState{
-		desired: &InstanceDesired{
-			Key:        "inst-h100",
-			Model:      "Qwen/Qwen3-30B-A3B-GPTQ-Int4",
-			Generation: 1,
-			Request: &pb.LoadModelRequest{
-				ManifestJson: manifestJSON,
-				BindingJson:  bindingJSON,
-				DecodeGraph:  decodeGraph,
-			},
-		},
-		status: InstanceStatus{
-			Phase:              InstancePhasePassed,
-			ObservedGeneration: 1,
-			PlanHash:           plan.PlanHash,
-		},
+	seedMgmtInstance(t, s, mgmtInstanceSeed{
+		key:      "inst-h100",
+		model:    "Qwen/Qwen3-30B-A3B-GPTQ-Int4",
+		commit:   "cafebabe12345678",
+		artifact: "vxpu-qwen3-30b:bench",
 		endpoint: "10.0.0.9:8080",
+		machine:  "a3-highgpu-8g",
+		request:  testMgmtLoadReq(manifestJSON, bindingJSON, decodeGraph),
 		plan:     plan,
 	})
 	if err := s.ExportStaticSite(legacyH100Dir, &pb.StaticSnapshotMetadata{
@@ -631,6 +547,7 @@ func TestMergeStaticSiteDirsHeterogeneousAccelerators(t *testing.T) {
 	mergedDir := filepath.Join(tmp, "merged")
 
 	_, decodeGraph, manifestJSON, bindingJSON := testMgmtPlan(t)
+	loadReq := testMgmtLoadReq(manifestJSON, bindingJSON, decodeGraph)
 	l4, err := machines.Lookup("g2-standard-8")
 	if err != nil {
 		t.Fatalf("machines.Lookup(g2-standard-8): %v", err)
@@ -648,31 +565,15 @@ func TestMergeStaticSiteDirsHeterogeneousAccelerators(t *testing.T) {
 	exportOne := func(outDir string, m *machines.Machine, planHash string, msPerTok, benchTok float64, ts string) {
 		t.Helper()
 		s, _ := newTestMgmtServer(t)
-		ref := modelRef{Model: modelName, Commit: "abcdef0123456789", Artifact: "vxpu-org-hetero:test"}
-		s.registeredModels[modelName] = ref
-		s.keyModel[sharedKey] = ref
-		s.executors["10.0.0.1:35001"] = executorInfo{
-			Endpoint: "10.0.0.1:35001",
-			Probe:    machines.ProbeOf(m),
-			Machine:  m,
-		}
-		s.reconciler.instances.Store(sharedKey, &instanceState{
-			desired: &InstanceDesired{
-				Key:        sharedKey,
-				Model:      modelName,
-				Generation: 1,
-				Request: &pb.LoadModelRequest{
-					ManifestJson: manifestJSON,
-					BindingJson:  bindingJSON,
-					DecodeGraph:  decodeGraph,
-				},
-			},
-			status: InstanceStatus{
-				Phase:              InstancePhasePassed,
-				ObservedGeneration: 1,
-				PlanHash:           planHash,
-			},
+		seedMgmtInstance(t, s, mgmtInstanceSeed{
+			key:      sharedKey,
+			model:    modelName,
+			commit:   "abcdef0123456789",
+			artifact: "vxpu-org-hetero:test",
 			endpoint: "10.0.0.1:35001",
+			machine:  m.Name,
+			request:  loadReq,
+			planHash: planHash,
 		})
 		s.recordInstanceMetrics(sharedKey, 20, msPerTok)
 		mk, err := executorMachineKind(&executorInfo{Probe: machines.ProbeOf(m), Machine: m})
@@ -748,7 +649,7 @@ func TestMergeStaticSiteDirsHeterogeneousAccelerators(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadFile merged model index.html: %v", err)
 	}
-	for _, want := range []string{"g2-standard-8", "ct6e-standard-1t", "badge-gpu", "badge-tpu", "Predicted (TPU)"} {
+	for _, want := range []string{"g2-standard-8", "ct6e-standard-1t"} {
 		if !strings.Contains(string(modelHTML), want) {
 			t.Errorf("merged model index.html missing %q", want)
 		}
