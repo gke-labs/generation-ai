@@ -486,7 +486,7 @@ func compileSpeedPackages(
 	}
 }
 
-func exportMultiShardFixture(t *testing.T, ctx context.Context, pythonExe string, fixtureArgs []string) exportedArtifactFiles {
+func exportTinyQwen3MoeArtifact(t *testing.T, ctx context.Context, pythonExe string, fixtureArgs ...string) (string, string) {
 	t.Helper()
 	td := t.TempDir()
 	ckptDir := filepath.Join(td, "ckpt")
@@ -494,14 +494,20 @@ func exportMultiShardFixture(t *testing.T, ctx context.Context, pythonExe string
 
 	genArgs := append([]string{"-m", "vxpu.fixtures.tiny_qwen3_moe", ckptDir}, fixtureArgs...)
 	if out, err := exec.CommandContext(ctx, pythonExe, genArgs...).CombinedOutput(); err != nil {
-		t.Fatalf("generate multi-shard fixture failed: %v; output: %s", err, string(out))
-	}
-	if _, err := os.Stat(filepath.Join(ckptDir, "model.safetensors.index.json")); err != nil {
-		t.Fatalf("expected model.safetensors.index.json in %s: %v", ckptDir, err)
+		t.Fatalf("generate tiny_qwen3_moe fixture failed: %v; output: %s", err, string(out))
 	}
 	exportCmd := exec.CommandContext(ctx, pythonExe, "-m", "vxpu.export", ckptDir, "-o", artDir, "--max-cache-len", "64")
 	if out, err := exportCmd.CombinedOutput(); err != nil {
 		t.Fatalf("vxpu.export failed: %v; output: %s", err, string(out))
+	}
+	return ckptDir, artDir
+}
+
+func exportMultiShardFixture(t *testing.T, ctx context.Context, pythonExe string, fixtureArgs []string) exportedArtifactFiles {
+	t.Helper()
+	ckptDir, artDir := exportTinyQwen3MoeArtifact(t, ctx, pythonExe, fixtureArgs...)
+	if _, err := os.Stat(filepath.Join(ckptDir, "model.safetensors.index.json")); err != nil {
+		t.Fatalf("expected model.safetensors.index.json in %s: %v", ckptDir, err)
 	}
 	readArtifactFile := func(name string) []byte {
 		data, err := os.ReadFile(filepath.Join(artDir, name))
