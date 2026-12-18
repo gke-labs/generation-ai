@@ -1674,6 +1674,14 @@ func TestStartProcess_ArtifactValidationAndStagingErrors(t *testing.T) {
 func TestStartProcess_AcceptsPackageDir(t *testing.T) {
 	ctx := t.Context()
 	t.Setenv("VXPU_AOTI_CACHE_DIR", "")
+	t.Setenv("TORCHINDUCTOR_CACHE_DIR", "")
+	t.Setenv("TORCHINDUCTOR_FX_GRAPH_CACHE", "")
+	if err := os.Unsetenv("TORCHINDUCTOR_CACHE_DIR"); err != nil {
+		t.Fatalf("Unsetenv(TORCHINDUCTOR_CACHE_DIR): %v", err)
+	}
+	if err := os.Unsetenv("TORCHINDUCTOR_FX_GRAPH_CACHE"); err != nil {
+		t.Fatalf("Unsetenv(TORCHINDUCTOR_FX_GRAPH_CACHE): %v", err)
+	}
 
 	execCfg, ok := DefaultProcesses()["executor"]
 	if !ok || !execCfg.Serves || !execCfg.AcceptsPackageDir || !execCfg.AcceptsBlobDir || !execCfg.AcceptsModelstore {
@@ -1691,6 +1699,7 @@ func TestStartProcess_AcceptsPackageDir(t *testing.T) {
 
 	workRoot := t.TempDir()
 	wantDir := filepath.Join(workRoot, "packages")
+	wantInductorDir := filepath.Join(wantDir, "inductor")
 	outWith := filepath.Join(workRoot, "with.txt")
 	outWithout := filepath.Join(workRoot, "without.txt")
 
@@ -1703,12 +1712,12 @@ func TestStartProcess_AcceptsPackageDir(t *testing.T) {
 	s.Processes = map[string]ProcessConfig{
 		"with": {
 			Binary:            "sh",
-			Args:              []string{"-c", fmt.Sprintf(`printf '%%s\n' "$VXPU_AOTI_CACHE_DIR" > %q; sleep 30`, outWith)},
+			Args:              []string{"-c", fmt.Sprintf(`printf '%%s|%%s|%%s\n' "$VXPU_AOTI_CACHE_DIR" "$TORCHINDUCTOR_CACHE_DIR" "$TORCHINDUCTOR_FX_GRAPH_CACHE" > %q; sleep 30`, outWith)},
 			AcceptsPackageDir: true,
 		},
 		"without": {
 			Binary: "sh",
-			Args:   []string{"-c", fmt.Sprintf(`printf '%%s\n' "$VXPU_AOTI_CACHE_DIR" > %q; sleep 30`, outWithout)},
+			Args:   []string{"-c", fmt.Sprintf(`printf '%%s|%%s|%%s\n' "$VXPU_AOTI_CACHE_DIR" "$TORCHINDUCTOR_CACHE_DIR" "$TORCHINDUCTOR_FX_GRAPH_CACHE" > %q; sleep 30`, outWithout)},
 		},
 	}
 
@@ -1729,11 +1738,28 @@ func TestStartProcess_AcceptsPackageDir(t *testing.T) {
 		t.Fatalf("timed out waiting for %s", path)
 		return ""
 	}
-	if got := waitLine(outWith); got != wantDir {
-		t.Errorf("VXPU_AOTI_CACHE_DIR with AcceptsPackageDir = %q, want %q", got, wantDir)
+	if got, want := waitLine(outWith), wantDir+"|"+wantInductorDir+"|1"; got != want {
+		t.Errorf("env with AcceptsPackageDir = %q, want %q", got, want)
 	}
-	if got := waitLine(outWithout); got != "" {
-		t.Errorf("VXPU_AOTI_CACHE_DIR without AcceptsPackageDir = %q, want empty", got)
+	if got := waitLine(outWithout); got != "||" {
+		t.Errorf("env without AcceptsPackageDir = %q, want %q", got, "||")
+	}
+
+	// Explicit TORCHINDUCTOR_CACHE_DIR and TORCHINDUCTOR_FX_GRAPH_CACHE overrides are preserved.
+	customDir := filepath.Join(workRoot, "custom-inductor")
+	t.Setenv("TORCHINDUCTOR_CACHE_DIR", customDir)
+	t.Setenv("TORCHINDUCTOR_FX_GRAPH_CACHE", "0")
+	outOverride := filepath.Join(workRoot, "override.txt")
+	s.Processes["override"] = ProcessConfig{
+		Binary:            "sh",
+		Args:              []string{"-c", fmt.Sprintf(`printf '%%s|%%s|%%s\n' "$VXPU_AOTI_CACHE_DIR" "$TORCHINDUCTOR_CACHE_DIR" "$TORCHINDUCTOR_FX_GRAPH_CACHE" > %q; sleep 30`, outOverride)},
+		AcceptsPackageDir: true,
+	}
+	if _, err := s.StartProcess(ctx, &pb.StartProcessRequest{Id: "override", Process: "override"}); err != nil {
+		t.Fatalf("StartProcess(override): %v", err)
+	}
+	if got, want := waitLine(outOverride), wantDir+"|"+customDir+"|0"; got != want {
+		t.Errorf("env with explicit overrides = %q, want %q", got, want)
 	}
 }
 

@@ -173,6 +173,14 @@ def override_env(name: str, value: str) -> Iterator[None]:
             os.environ[name] = prev
 
 
+def set_env_if_unset(name: str, value: str) -> bool:
+    """Sets environment variable name to value when unset or empty. Returns True if set."""
+    if os.environ.get(name):
+        return False
+    os.environ[name] = value
+    return True
+
+
 def require_model_source() -> bool:
     """Whether tests and loaders must fail when the model source is absent,
     controlled by VXPU_REQUIRE_MODEL_SOURCE. Only CI sets this switch."""
