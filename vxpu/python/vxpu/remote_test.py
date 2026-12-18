@@ -156,8 +156,15 @@ if TYPE_CHECKING or _has_torch:
             self.piggybacked_frees: int = 0
             self.fail_next_free: bool = False
             self.sync_waits: list[bool | None] = []
+            self.create_models: list[str] = []
             self.fail_next_define: bool = False
             self.fail_next_free_fn: bool = False
+
+        def CreateSession(
+            self, request: worker_pb2.CreateSessionRequest, context: grpc.ServicerContext
+        ) -> worker_pb2.CreateSessionResponse:
+            self.create_models.append(request.model)
+            return super().CreateSession(request, context)
 
         def PutTensor(
             self, request: worker_pb2.PutTensorRequest, context: grpc.ServicerContext
@@ -296,6 +303,20 @@ class TestRemoteFrontend(unittest.TestCase):
         remote.disable()
         self.server.stop(grace=1)
         self.servicer.close()
+
+    def test_enable_model_hint_forwarded(self) -> None:
+        with remote.enable(router=self.addr, device="cpu") as default_sess:
+            self.assertEqual(default_sess.model, "")
+            self.assertEqual(self.servicer.create_models, [""])
+
+        with remote.enable(
+            router=self.addr, device="cpu", model="Qwen/Qwen2.5-0.5B-Instruct"
+        ) as hinted_sess:
+            self.assertEqual(hinted_sess.model, "Qwen/Qwen2.5-0.5B-Instruct")
+            self.assertEqual(
+                self.servicer.create_models,
+                ["", "Qwen/Qwen2.5-0.5B-Instruct"],
+            )
 
     def test_lazy_reexport_and_cuda_shim_reversibility(self) -> None:
         import vxpu
