@@ -185,6 +185,210 @@ mod.write_player(recording, shared_prefix_path, assets, shared_assets="/assets/p
 	}
 }
 
+func TestRecordNotebookRunErrorReporting(t *testing.T) {
+	pythonBin, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skipf("python3 not available: %v", err)
+	}
+
+	script := `
+import contextlib
+import importlib.machinery
+import importlib.util
+import io
+import os
+import sys
+import types
+
+recorder_path = os.path.abspath(os.path.join("..", "record-notebook-run"))
+loader = importlib.machinery.SourceFileLoader("record_notebook_run", recorder_path)
+spec = importlib.util.spec_from_loader("record_notebook_run", loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+
+
+class CellExecutionError(Exception):
+    def __init__(self, traceback_text, ename, evalue):
+        super().__init__(traceback_text)
+        self.traceback = traceback_text
+        self.ename = ename
+        self.evalue = evalue
+
+
+class CellTimeoutError(Exception):
+    pass
+
+
+class DeadKernelError(Exception):
+    pass
+
+
+class FakeNotebookClient:
+    behavior = None
+
+    def __init__(self, nb, **kwargs):
+        self.nb = nb
+        self.kwargs = kwargs
+
+    def process_message(self, msg, cell, cell_index):
+        return msg
+
+    def execute(self):
+        return self.behavior(self)
+
+
+nbclient_mod = types.ModuleType("nbclient")
+nbclient_mod.NotebookClient = FakeNotebookClient
+nbclient_exc = types.ModuleType("nbclient.exceptions")
+nbclient_exc.CellExecutionError = CellExecutionError
+nbclient_exc.CellTimeoutError = CellTimeoutError
+nbclient_exc.DeadKernelError = DeadKernelError
+
+nbformat_mod = types.ModuleType("nbformat")
+
+
+def fake_read(path, as_version=4):
+    cell0 = types.SimpleNamespace(cell_type="code", source="x = 1")
+    cell1 = types.SimpleNamespace(cell_type="code", source="run_rpc()")
+    cell2 = types.SimpleNamespace(cell_type="code", source="fail_rpc()")
+    return types.SimpleNamespace(cells=[cell0, cell1, cell2], metadata={})
+
+
+nbformat_mod.read = fake_read
+
+pygments_mod = types.ModuleType("pygments")
+pygments_mod.highlight = lambda src, lexer, fmt: src
+pygments_fmt = types.ModuleType("pygments.formatters")
+pygments_fmt.HtmlFormatter = lambda nowrap=True: object()
+pygments_lex = types.ModuleType("pygments.lexers")
+pygments_lex.PythonLexer = lambda: object()
+
+sys.modules["nbclient"] = nbclient_mod
+sys.modules["nbclient.exceptions"] = nbclient_exc
+sys.modules["nbformat"] = nbformat_mod
+sys.modules["pygments"] = pygments_mod
+sys.modules["pygments.formatters"] = pygments_fmt
+sys.modules["pygments.lexers"] = pygments_lex
+
+grpc_evalue = (
+    "<_InactiveRpcError of RPC that terminated with:\n"
+    "\tstatus = StatusCode.INTERNAL\n"
+    '\tdetails = "worker crashed on op"\n'
+    '\tdebug_error_string = "UNKNOWN:peer reset"\n'
+    ">"
+)
+grpc_traceback_lines = [
+    "\x1b[0;31m---------------------------------------------------------------------------\x1b[0m",
+    "\x1b[0;31m_InactiveRpcError\x1b[0m                         Traceback (most recent call last)",
+    "Cell In[3], line 1\n----> 1 fail_rpc()",
+    f"\x1b[0;31m_InactiveRpcError\x1b[0m: {grpc_evalue}",
+]
+
+
+def run_grpc_abort(client):
+    client.process_message(
+        {
+            "msg_type": "error",
+            "content": {
+                "ename": "_InactiveRpcError",
+                "evalue": grpc_evalue,
+                "traceback": grpc_traceback_lines,
+            },
+        },
+        client.nb.cells[2],
+        2,
+    )
+    raise CellExecutionError(
+        "An error occurred while executing the following cell:\n"
+        + "\n".join(grpc_traceback_lines),
+        "_InactiveRpcError",
+        grpc_evalue,
+    )
+
+
+FakeNotebookClient.behavior = staticmethod(run_grpc_abort)
+buf = io.StringIO()
+with contextlib.redirect_stderr(buf):
+    rec = mod.record("demo.ipynb", 60, "python3", allow_errors=False)
+stderr = buf.getvalue()
+
+assert rec["errors"] == 1, rec
+assert rec["aborted"] is not None, rec
+assert "\n" not in rec["aborted"], rec["aborted"]
+assert rec["aborted"] != "CellExecutionError: >", rec["aborted"]
+assert "_InactiveRpcError" in rec["aborted"], rec["aborted"]
+assert "StatusCode.INTERNAL" in rec["aborted"], rec["aborted"]
+assert "\x1b[" not in stderr, stderr
+assert "cell 2 error:\n" in stderr, stderr
+assert "status = StatusCode.INTERNAL" in stderr, stderr
+assert 'details = "worker crashed on op"' in stderr, stderr
+assert 'debug_error_string = "UNKNOWN:peer reset"' in stderr, stderr
+assert "\n>\n" in stderr, stderr
+assert stderr.count("Traceback (most recent call last)") == 1, stderr
+
+
+def run_allowed_error(client):
+    client.process_message(
+        {
+            "msg_type": "error",
+            "content": {
+                "ename": "_InactiveRpcError",
+                "evalue": grpc_evalue,
+                "traceback": grpc_traceback_lines,
+            },
+        },
+        client.nb.cells[1],
+        1,
+    )
+
+
+FakeNotebookClient.behavior = staticmethod(run_allowed_error)
+buf = io.StringIO()
+with contextlib.redirect_stderr(buf):
+    rec = mod.record("demo.ipynb", 60, "python3", allow_errors=True)
+stderr = buf.getvalue()
+
+assert rec["errors"] == 1, rec
+assert rec["aborted"] is None, rec
+assert "cell 1 error:\n" in stderr, stderr
+assert 'details = "worker crashed on op"' in stderr, stderr
+
+
+def run_timeout(client):
+    raise CellTimeoutError(
+        "\x1b[31mA cell timed out while it was being executed, after 60 seconds.\x1b[0m\n"
+        "The message was: Cell execution timed out.\n"
+        "Cell source: wait_forever()"
+    )
+
+
+FakeNotebookClient.behavior = staticmethod(run_timeout)
+buf = io.StringIO()
+with contextlib.redirect_stderr(buf):
+    rec = mod.record("demo.ipynb", 60, "python3", allow_errors=False)
+stderr = buf.getvalue()
+
+assert rec["errors"] == 0, rec
+assert rec["aborted"] == "CellTimeoutError: A cell timed out while it was being executed, after 60 seconds.", rec["aborted"]
+assert "\x1b[" not in stderr, stderr
+assert "The message was: Cell execution timed out." in stderr, stderr
+assert "Cell source: wait_forever()" in stderr, stderr
+
+
+FakeNotebookClient.behavior = staticmethod(lambda client: None)
+buf = io.StringIO()
+with contextlib.redirect_stderr(buf):
+    rec = mod.record("demo.ipynb", 60, "python3", allow_errors=False)
+assert rec["errors"] == 0, rec
+assert rec["aborted"] is None, rec
+assert buf.getvalue() == "", buf.getvalue()
+`
+	cmd := exec.Command(pythonBin, "-c", script)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("record-notebook-run error reporting test failed: %v\n%s", err, out)
+	}
+}
+
 func TestPlayerInteractiveStepThroughBehavior(t *testing.T) {
 	nodeBin, err := exec.LookPath("node")
 	if err != nil {

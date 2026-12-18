@@ -37,6 +37,8 @@ mistune and pygments (all dependencies of jupyter/nbconvert); the
 notebook's own requirements apply as usual.
 """
 
+from __future__ import annotations
+
 import argparse
 import datetime
 import functools
@@ -46,11 +48,13 @@ import os
 import re
 import sys
 import time
+from typing import Any, TextIO
 
 # CSI sequences and OSC strings; \r and \b are kept for the player, which
 # applies them the way a notebook output area does.
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 DEFAULT_OUT = os.path.join(os.path.expanduser("~"), ".cache", "vxpu", "recordings")
+MAX_ABORT_SUMMARY_CHARS = 160
 
 
 @functools.lru_cache(maxsize=1)
@@ -122,7 +126,72 @@ def _make_recording_client(nb, events, **kwargs):
     return RecordingClient(nb, events, **kwargs)
 
 
-def record(path, timeout, kernel_name, allow_errors):
+def _truncate(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    return text[: limit - 3].rstrip() + "..."
+
+
+def summarize_abort(exc: BaseException) -> str:
+    """Return a concise single-line abort summary for the HTML header."""
+    name = type(exc).__name__
+    ename = strip_ansi(str(getattr(exc, "ename", "") or "")).strip()
+    evalue = strip_ansi(str(getattr(exc, "evalue", "") or "")).strip()
+    if ename:
+        value_summary = " ".join(
+            line.strip() for line in evalue.splitlines() if line.strip()
+        )
+        detail = f"{ename}: {value_summary}" if value_summary else ename
+    else:
+        lines = [
+            line.strip()
+            for line in strip_ansi(str(exc)).splitlines()
+            if line.strip()
+        ]
+        detail = lines[0] if lines else ""
+    if not detail:
+        return name
+    return f"{name}: {_truncate(detail, MAX_ABORT_SUMMARY_CHARS)}"
+
+
+def print_recording_errors(
+    recording: dict[str, Any],
+    abort_detail: str = "",
+    stream: TextIO | None = None,
+) -> None:
+    """Write recorded cell error tracebacks or abort details to stream."""
+    out = sys.stderr if stream is None else stream
+    aborted = recording.get("aborted")
+    error_events = [
+        event for event in recording.get("events", [])
+        if event.get("type") == "error"
+    ]
+    if not error_events and not recording.get("errors") and not aborted:
+        return
+    for event in error_events:
+        cell = event.get("cell")
+        text = strip_ansi(str(event.get("text", ""))).rstrip()
+        header = f"cell {cell} error:" if cell is not None else "cell error:"
+        print(header, file=out)
+        if text:
+            print(text, file=out)
+    aborted_str = str(aborted or "").strip()
+    is_cell_exec_abort = (
+        aborted_str == "CellExecutionError"
+        or aborted_str.startswith("CellExecutionError:")
+    )
+    if not error_events or (aborted_str and not is_cell_exec_abort):
+        detail = strip_ansi(abort_detail).strip() or aborted_str
+        if detail:
+            print(detail, file=out)
+
+
+def record(
+    path: str,
+    timeout: int,
+    kernel_name: str | None,
+    allow_errors: bool,
+) -> dict[str, Any]:
     import nbformat
     from nbclient.exceptions import CellExecutionError, CellTimeoutError, DeadKernelError
     from pygments import highlight
@@ -130,27 +199,28 @@ def record(path, timeout, kernel_name, allow_errors):
     from pygments.lexers import PythonLexer
 
     nb = nbformat.read(path, as_version=4)
-    events = []
+    events: list[dict[str, Any]] = []
     kernel = kernel_name or nb.metadata.get("kernelspec", {}).get("name", "python3")
     client = _make_recording_client(
         nb, events, timeout=timeout, kernel_name=kernel,
         allow_errors=allow_errors,
         resources={"metadata": {"path": os.path.dirname(os.path.abspath(path)) or "."}})
     started = datetime.datetime.now(datetime.timezone.utc)
-    aborted = None
+    aborted: str | None = None
+    abort_detail = ""
     try:
         client.execute()
     except (CellExecutionError, CellTimeoutError, DeadKernelError,
             KeyboardInterrupt) as e:
         # Keep what was recorded: a late failure in a long run is
         # exactly when the recording is most useful.
-        detail = strip_ansi(str(e)).strip().splitlines()
-        aborted = f"{type(e).__name__}: {detail[-1] if detail else ''}"
+        abort_detail = strip_ansi(str(e)).strip()
+        aborted = summarize_abort(e)
         print(f"run aborted ({aborted}); writing the partial recording",
               file=sys.stderr)
     formatter = HtmlFormatter(nowrap=True)
-    cells = []
-    for i, cell in enumerate(nb.cells):
+    cells: list[dict[str, Any]] = []
+    for cell in nb.cells:
         source = "".join(cell.source)
         if cell.cell_type == "markdown":
             cells.append({"type": "markdown", "html": _markdown()(source)})
@@ -161,7 +231,7 @@ def record(path, timeout, kernel_name, allow_errors):
             cells.append({"type": "raw", "html": f"<pre>{html.escape(source)}</pre>"})
     duration = events[-1]["t"] if events else 0.0
     errors = sum(1 for e in events if e["type"] == "error")
-    return {
+    recording: dict[str, Any] = {
         "format": "vxpu-notebook-recording/v1",
         "notebook": os.path.basename(path),
         "recorded": started.isoformat(timespec="seconds"),
@@ -171,6 +241,8 @@ def record(path, timeout, kernel_name, allow_errors):
         "cells": cells,
         "events": events,
     }
+    print_recording_errors(recording, abort_detail=abort_detail)
+    return recording
 
 
 ASSETS_DIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "notebook-player")
