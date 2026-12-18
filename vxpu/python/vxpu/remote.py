@@ -32,13 +32,17 @@ import weakref
 
 import grpc
 import torch
+from torch._dynamo.callback import CallbackArgs, CallbackTrigger, callback_handler
 from torch._guards import detect_fake_mode
-from torch._subclasses.fake_tensor import is_fake_tensor, maybe_get_fake_mode
+from torch._subclasses.fake_tensor import FakeTensorMode, is_fake_tensor, maybe_get_fake_mode
 from torch._subclasses.functional_tensor import FunctionalTensor
 from torch.overrides import TorchFunctionMode
 from torch.utils import _pytree as pytree
 from torch.utils._mode_utils import no_dispatch
-from torch.utils._python_dispatch import TorchDispatchMode
+from torch.utils._python_dispatch import (
+    TorchDispatchMode,
+    _get_current_dispatch_mode_stack,  # pyright: ignore[reportPrivateUsage]
+)
 
 from . import client, plan, server_target, worker_pb2, worker_pb2_grpc, worker_server, xla_runtime
 
@@ -464,6 +468,10 @@ def _dispatch_like_to_remote(
 def _dispatch_aten(session: RemoteSession, func: Any, args: tuple[object, ...], kwargs: Mapping[str, object]) -> object:
     if func in (torch.ops.aten.detach.default, torch.ops.aten.alias.default) and args and isinstance(args[0], RemoteTensor):
         return RemoteTensor(args[0].handle_ref, tuple(args[0].shape), args[0].dtype, stride=tuple(args[0].stride()))
+    if str(func) == "prims.fma.default" and len(args) == 3 and not kwargs:
+        a, b, c = args
+        if isinstance(a, torch.Tensor) and isinstance(b, (torch.Tensor, int, float)) and isinstance(c, torch.Tensor):
+            return torch.add(torch.mul(a, b), c)
     if _find_session(args) is not None and isinstance(target_dev := kwargs.get("device"), torch.device) and target_dev.type == "meta":
         # C++ kernels read self.device() as "meta" on meta-backed RemoteTensors; keep them remote.
         kwargs = {**kwargs, "device": session.device}
@@ -497,6 +505,14 @@ class _Handle:
             self.session.enqueue_free(self.handle)
 
 
+def _active_fake_mode() -> FakeTensorMode | None:
+    """Returns the innermost active FakeTensorMode on the dispatch stack, or None."""
+    for mode in reversed(_get_current_dispatch_mode_stack()):
+        if isinstance(mode, FakeTensorMode):
+            return mode
+    return None
+
+
 def _dispatch_fake(
     func: Any,
     args: tuple[object, ...],
@@ -504,7 +520,7 @@ def _dispatch_fake(
     first: RemoteTensor,
 ) -> object:
     session = first.session
-    fake_mode = maybe_get_fake_mode(first._elem) or detect_fake_mode()  # pyright: ignore[reportPrivateUsage]
+    fake_mode = maybe_get_fake_mode(first._elem) or _active_fake_mode() or detect_fake_mode()  # pyright: ignore[reportPrivateUsage]
 
     def _unwrap(value: object) -> object:
         if isinstance(value, RemoteTensor):
@@ -552,7 +568,7 @@ def _wrap_fake_meta_fn(session: RemoteSession) -> Callable[[object], object]:
 def _fake_remote_for_dispatch(args: tuple[object, ...], kwargs: Mapping[str, object]) -> RemoteTensor | None:
     if (first := _first_fake_remote((args, kwargs))) is not None:
         return first
-    return next(iter_remote_tensors((args, kwargs)), None) if detect_fake_mode() is not None else None
+    return next(iter_remote_tensors((args, kwargs)), None) if _active_fake_mode() is not None else None
 
 
 class RemoteTensor(torch.Tensor):
@@ -762,7 +778,7 @@ class _RemoteFunctionMode(TorchFunctionMode):
                 return _call_eager_tf_disabled(self, func, args, kw)
             args, kw = _apply_autocast(func, args, kw)
             return func(*args, **kw)
-        if detect_fake_mode() is not None or _first_fake_remote((args, kw)) is not None:
+        if _active_fake_mode() is not None or _first_fake_remote((args, kw)) is not None:
             args, kw = _apply_autocast(func, args, kw)
             return func(*args, **kw)
         return self.dispatch_eager(func, args, kw)
@@ -878,6 +894,97 @@ class _RemoteDispatchMode(TorchDispatchMode):
         if not str(func).startswith("profiler."):
             self._session.abort_capture(f"local host op {func}")
         return func(*args, **kw)
+
+
+class _DynamoEagerRemoteMode(TorchDispatchMode):
+    """Routes eager remote factory and transfer ops during Dynamo tracing to the session.
+
+    TorchDynamo clears active TorchDispatchModes while tracing frames before it runs
+    eager Python helpers such as OptimizerVariable._init_group and move_step_if_cpu.
+    This mode intercepts only non-fake ops targeting the remote device while no
+    FakeTensorMode is active on the dispatch stack.
+    """
+
+    def __init__(self, session: RemoteSession) -> None:
+        super().__init__()  # pyright: ignore[reportUnknownMemberType]
+        self._session = session
+
+    @classmethod
+    def ignore_compile_internals(cls) -> bool:
+        return True
+
+    def __torch_dispatch__(  # pyright: ignore[reportIncompatibleMethodOverride]
+        self,
+        func: Any,
+        types: tuple[type, ...],
+        args: tuple[object, ...] = (),
+        kwargs: Mapping[str, object] | None = None,
+    ) -> object:
+        kw = kwargs or {}
+        if (
+            _active_fake_mode() is not None
+            or _first_fake_remote((args, kw)) is not None
+            or any(isinstance(t, torch.Tensor) and is_fake_tensor(t) for t in pytree.tree_leaves((args, kw)))
+        ):
+            return func(*args, **kw)
+        if _check_remote_device(self._session, target_device(func, args, kw)):
+            return _dispatch_aten(self._session, func, args, kw)
+        return func(*args, **kw)
+
+
+class _DynamoFactoryCallbacks:
+    """Keeps remote factory dispatch active for eager Dynamo optimizer helpers on the session thread."""
+
+    def __init__(self, session: RemoteSession) -> None:
+        self._session = session
+        self._thread_id = threading.get_ident()
+        self._mode_stacks: list[contextlib.ExitStack] = []
+
+    def _on_start(self, cb_args: CallbackArgs) -> None:
+        if (
+            threading.get_ident() != self._thread_id
+            or cb_args.callback_trigger != CallbackTrigger.DYNAMO
+            or self._session.closed
+        ):
+            return
+        if active_session() is not None and active_session() is not self._session:
+            return
+        stack = contextlib.ExitStack()
+        stack.enter_context(_DynamoEagerRemoteMode(self._session))
+        self._mode_stacks.append(stack)
+
+    def _on_end(self, cb_args: CallbackArgs) -> None:
+        if (
+            threading.get_ident() != self._thread_id
+            or cb_args.callback_trigger != CallbackTrigger.DYNAMO
+            or not self._mode_stacks
+        ):
+            return
+        self._mode_stacks.pop().close()
+
+    def ensure_registered(self) -> None:
+        if self._session.closed:
+            return
+        if self._on_start not in callback_handler.start_callbacks:
+            callback_handler.register_start_callback(self._on_start)
+        if self._on_end not in callback_handler.end_callbacks:
+            callback_handler.register_end_callback(self._on_end)
+
+    def __enter__(self) -> _DynamoFactoryCallbacks:
+        self.ensure_registered()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        del exc
+        if self._on_start in callback_handler.start_callbacks:
+            callback_handler.remove_start_callback(self._on_start)
+        if self._on_end in callback_handler.end_callbacks:
+            callback_handler.remove_end_callback(self._on_end)
+        if threading.get_ident() == self._thread_id:
+            while self._mode_stacks:
+                self._mode_stacks.pop().close()
+        else:
+            self._mode_stacks.clear()
 
 
 @contextlib.contextmanager
@@ -1102,12 +1209,17 @@ class RemoteSession:
             ]
             if self.device.type == "cuda":
                 contexts.append(_cuda_shim(self))
-            contexts.extend((_RemoteDispatchMode(self), _RemoteFunctionMode(self)))
+            self._dynamo_callbacks: _DynamoFactoryCallbacks = _DynamoFactoryCallbacks(self)
+            contexts.extend((_RemoteDispatchMode(self), _RemoteFunctionMode(self), self._dynamo_callbacks))
             for ctx in contexts:
                 self._stack.enter_context(ctx)
         except BaseException:
             self.close()
             raise
+
+    def ensure_dynamo_callbacks(self) -> None:
+        """Re-registers Dynamo factory callbacks if torch.compiler.reset() cleared them."""
+        self._dynamo_callbacks.ensure_registered()
 
     @property
     def closed(self) -> bool:

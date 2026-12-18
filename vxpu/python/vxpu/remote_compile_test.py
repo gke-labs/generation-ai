@@ -18,11 +18,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from concurrent import futures
 import copy
 import gc
 import operator
+import threading
+from typing import Any
 import unittest
 from unittest import mock
 
@@ -30,6 +32,9 @@ import grpc
 import torch
 from torch import nn
 import torch.nn.functional as F
+from torch.utils._python_dispatch import (
+    _get_current_dispatch_mode_stack,  # pyright: ignore[reportPrivateUsage]
+)
 
 from vxpu import ops as _vxpu_ops, remote, worker_pb2, worker_pb2_grpc, worker_server
 
@@ -950,6 +955,299 @@ class TestRemoteCompileBackend(unittest.TestCase):
             self.assertEqual(self.servicer.define_compiles, [True])
             self.assertEqual(len(self.servicer.call_handles), 1)
             torch.testing.assert_close(y_fb.cpu(), simple_add(x_cpu))
+
+    def _live_tensors(self, session_id: str) -> int:
+        with grpc.insecure_channel(self.address) as channel:
+            stub = worker_pb2_grpc.TensorWorkerStub(channel)
+            resp = stub.GetSessionStats(worker_pb2.GetSessionStatsRequest(session_id=session_id))
+        return int(resp.live_tensors)
+
+    def test_compiled_optimizer_step_and_clip_grad_norm(self) -> None:
+        """Verifies compiled model + optimizer.step (AdamW, SGD) and clip_grad_norm_ parity with zero warm RunOps."""
+        _manual_seed(23)
+        base_model = nn.Sequential(nn.Linear(4, 8), nn.SiLU(), nn.Linear(8, 3))
+        batches = [(torch.randn(4, 4), torch.randn(4, 3)) for _ in range(4)]
+        opt_cases: list[
+            tuple[
+                str,
+                Callable[[Iterable[nn.Parameter]], torch.optim.Optimizer],
+                Callable[[Iterable[nn.Parameter]], torch.optim.Optimizer],
+                Callable[..., Any],
+                bool,
+                bool,
+            ]
+        ] = [
+            (
+                "adamw_cap_foreach_compiled",
+                lambda p: torch.optim.AdamW(p, lr=1e-2, foreach=True),
+                lambda p: torch.optim.AdamW(p, lr=1e-2, capturable=True, foreach=True),
+                remote.compiled_backend,
+                False,
+                False,
+            ),
+            (
+                "adamw_cap_single_compiled",
+                lambda p: torch.optim.AdamW(p, lr=1e-2, foreach=False),
+                lambda p: torch.optim.AdamW(p, lr=1e-2, capturable=True, foreach=False),
+                remote.compiled_backend,
+                False,
+                False,
+            ),
+            (
+                "adamw_default_cold_compiled",
+                lambda p: torch.optim.AdamW(p, lr=1e-2, foreach=True),
+                lambda p: torch.optim.AdamW(p, lr=1e-2, capturable=False, foreach=True),
+                remote.compiled_backend,
+                False,
+                False,
+            ),
+            (
+                "adamw_default_prewarm_compiled",
+                lambda p: torch.optim.AdamW(p, lr=1e-2, foreach=True),
+                lambda p: torch.optim.AdamW(p, lr=1e-2, capturable=False, foreach=True),
+                remote.compiled_backend,
+                True,
+                False,
+            ),
+            (
+                "adamw_cap_foreach_eager_backend",
+                lambda p: torch.optim.AdamW(p, lr=1e-2, foreach=True),
+                lambda p: torch.optim.AdamW(p, lr=1e-2, capturable=True, foreach=True),
+                remote.backend,
+                False,
+                False,
+            ),
+            (
+                "sgd_no_momentum_compiled",
+                lambda p: torch.optim.SGD(p, lr=1e-2),
+                lambda p: torch.optim.SGD(p, lr=1e-2),
+                remote.compiled_backend,
+                False,
+                False,
+            ),
+            (
+                "sgd_momentum_with_clip_compiled",
+                lambda p: torch.optim.SGD(p, lr=1e-2, momentum=0.9),
+                lambda p: torch.optim.SGD(p, lr=1e-2, momentum=0.9),
+                remote.compiled_backend,
+                False,
+                True,
+            ),
+        ]
+
+        for label, ref_opt_fn, rem_opt_fn, backend_fn, prewarm_eager, use_clip in opt_cases:
+            with self.subTest(case=label):
+                remote.disable()
+                torch.compiler.reset()
+                ref_model = copy.deepcopy(base_model)
+                ref_opt = ref_opt_fn(ref_model.parameters())
+                want_compile = backend_fn is remote.compiled_backend
+
+                with remote.enable(router=self.address, device="cpu") as sess:
+                    rem_model = copy.deepcopy(base_model).to("cuda")
+                    rem_params = list(rem_model.parameters())
+                    rem_opt = rem_opt_fn(rem_params)
+
+                    def rem_loss_fn(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+                        return F.mse_loss(rem_model(x), t)
+
+                    compiled_loss = torch.compile(rem_loss_fn, backend=backend_fn)
+                    compiled_step: Callable[[], object] = torch.compile(rem_opt.step, backend=backend_fn)
+                    compiled_clip: Callable[..., torch.Tensor] | None = (
+                        torch.compile(torch.nn.utils.clip_grad_norm_, backend=backend_fn) if use_clip else None
+                    )
+
+                    live_counts: list[int] = []
+                    for step, (bx, bt) in enumerate(batches):
+                        ref_opt.zero_grad()
+                        ref_loss = F.mse_loss(ref_model(bx), bt)
+                        _backward(ref_loss)
+                        ref_norm = (
+                            torch.nn.utils.clip_grad_norm_(ref_model.parameters(), max_norm=0.5) if use_clip else None
+                        )
+                        _opt_step(ref_opt)
+
+                        rem_opt.zero_grad()
+                        bx_rem, bt_rem = bx.to("cuda"), bt.to("cuda")
+                        self.servicer.reset_counts()
+                        rem_loss = compiled_loss(bx_rem, bt_rem)
+                        fw_calls = len(self.servicer.call_handles)
+                        fw_run_ops = list(self.servicer.run_ops)
+                        _backward(rem_loss)
+                        bw_calls = len(self.servicer.call_handles) - fw_calls
+                        bw_run_ops = self.servicer.run_ops[len(fw_run_ops) :]
+                        if step >= 1:
+                            self.assertEqual(fw_calls, 1)
+                            self.assertEqual(bw_calls, 1)
+                            self.assertEqual(fw_run_ops, [])
+                            self.assertEqual(bw_run_ops, ["aten.ones_like.default"])
+
+                        if compiled_clip is not None and ref_norm is not None:
+                            self.servicer.reset_counts()
+                            rem_norm = compiled_clip(rem_params, max_norm=0.5)
+                            torch.testing.assert_close(rem_norm.cpu(), ref_norm, atol=1e-5, rtol=1e-4)
+                            self.assertEqual(self.servicer.run_ops, [])
+                            self.assertEqual(len(self.servicer.call_handles), 1)
+                            if step == 0:
+                                self.assertEqual(self.servicer.define_compiles, [want_compile])
+
+                        self.servicer.reset_counts()
+                        if prewarm_eager and step == 0:
+                            _opt_step(rem_opt)
+                        else:
+                            compiled_step()
+                            self.assertEqual(len(self.servicer.call_handles), 1)
+                            if step >= 2:
+                                self.assertEqual(self.servicer.define_ops, [])
+                                self.assertEqual(self.servicer.run_ops, [])
+                            elif self.servicer.define_compiles:
+                                self.assertEqual(self.servicer.define_compiles, [want_compile])
+
+                        torch.testing.assert_close(rem_loss.cpu(), ref_loss, atol=1e-5, rtol=1e-4)
+                        for p_rem, p_ref in zip(rem_model.parameters(), ref_model.parameters(), strict=True):
+                            torch.testing.assert_close(p_rem.cpu(), p_ref, atol=1e-5, rtol=1e-4)
+
+                        gc.collect()
+                        sess.flush_frees()
+                        live_counts.append(self._live_tensors(sess.session_id))
+
+                    self.assertEqual(live_counts[-2], live_counts[-1])
+                    for state in rem_opt.state.values():
+                        for val in state.values():
+                            if isinstance(val, torch.Tensor):
+                                self.assertIsInstance(val, remote.RemoteTensor)
+
+    def test_zero_output_inplace_foreach_graphs_and_handle_stability(self) -> None:
+        """Verifies zero-output _foreach_*_ and mixed in-place graphs preserve values and handles."""
+        foreach_add_: Callable[[list[torch.Tensor], float], None] = getattr(torch, "_foreach_add_")
+        foreach_mul_: Callable[[list[torch.Tensor], float], None] = getattr(torch, "_foreach_mul_")
+        for label, backend_fn in (("eager_backend", remote.backend), ("compiled_backend", remote.compiled_backend)):
+            with self.subTest(backend=label):
+                remote.disable()
+                torch.compiler.reset()
+                with remote.enable(router=self.address, device="cpu") as sess:
+                    # 1. Zero-output purely mutating _foreach_*_ graph on input tensors.
+                    def foreach_update(a: torch.Tensor, b: torch.Tensor) -> None:
+                        foreach_add_([a, b], 1.5)
+                        foreach_mul_([a, b], 0.5)
+
+                    a_ref = torch.tensor([1.0, 2.0, 3.0])
+                    b_ref = torch.tensor([4.0, 5.0, 6.0])
+                    a_rem = a_ref.to("cuda")
+                    b_rem = b_ref.to("cuda")
+                    assert isinstance(a_rem, remote.RemoteTensor) and isinstance(b_rem, remote.RemoteTensor)
+                    a_handle, b_handle = a_rem.handle, b_rem.handle
+                    compiled_foreach = torch.compile(foreach_update, backend=backend_fn)
+
+                    live_counts: list[int] = []
+                    for step in range(4):
+                        foreach_update(a_ref, b_ref)
+                        self.servicer.reset_counts()
+                        with torch.no_grad():
+                            out = compiled_foreach(a_rem, b_rem)
+                        self.assertIsNone(out)
+                        self.assertEqual(self.servicer.run_ops, [])
+                        self.assertEqual(len(self.servicer.define_ops), 1 if step == 0 else 0)
+                        self.assertEqual(len(self.servicer.call_handles), 1)
+                        self.assertEqual(a_rem.handle, a_handle)
+                        self.assertEqual(b_rem.handle, b_handle)
+                        torch.testing.assert_close(a_rem.cpu(), a_ref)
+                        torch.testing.assert_close(b_rem.cpu(), b_ref)
+                        gc.collect()
+                        sess.flush_frees()
+                        live_counts.append(self._live_tensors(sess.session_id))
+                    self.assertEqual(live_counts[0], live_counts[-1])
+
+                    # 2. Captured zero-input graph mixing single-tensor in-place ops (prims.fma) and _foreach_*_.
+                    c1_ref = torch.tensor([2.0, -1.0, 0.5])
+                    c2_ref = torch.tensor([1.5, 3.0, -2.0])
+                    g_ref = torch.tensor([0.25, -0.5, 1.0])
+                    c1_rem = c1_ref.to("cuda")
+                    c2_rem = c2_ref.to("cuda")
+                    g_rem = g_ref.to("cuda")
+                    assert isinstance(c1_rem, remote.RemoteTensor) and isinstance(c2_rem, remote.RemoteTensor)
+                    c1_handle, c2_handle = c1_rem.handle, c2_rem.handle
+
+                    def mixed_captured_update() -> None:
+                        c1_rem.mul_(0.9).addcmul_(g_rem, g_rem, value=0.1)
+                        foreach_add_([c1_rem, c2_rem], 0.5)
+                        foreach_mul_([c1_rem, c2_rem], 2.0)
+
+                    def mixed_ref_update() -> None:
+                        c1_ref.mul_(0.9).addcmul_(g_ref, g_ref, value=0.1)
+                        foreach_add_([c1_ref, c2_ref], 0.5)
+                        foreach_mul_([c1_ref, c2_ref], 2.0)
+
+                    compiled_mixed = torch.compile(mixed_captured_update, backend=backend_fn)
+                    cap_live: list[int] = []
+                    for step in range(4):
+                        mixed_ref_update()
+                        self.servicer.reset_counts()
+                        with torch.no_grad():
+                            out_cap = compiled_mixed()
+                        self.assertIsNone(out_cap)
+                        self.assertEqual(self.servicer.run_ops, [])
+                        self.assertEqual(len(self.servicer.define_ops), 1 if step == 0 else 0)
+                        self.assertEqual(len(self.servicer.call_handles), 1)
+                        self.assertEqual(c1_rem.handle, c1_handle)
+                        self.assertEqual(c2_rem.handle, c2_handle)
+                        torch.testing.assert_close(c1_rem.cpu(), c1_ref, atol=1e-5, rtol=1e-4)
+                        torch.testing.assert_close(c2_rem.cpu(), c2_ref, atol=1e-5, rtol=1e-4)
+                        gc.collect()
+                        sess.flush_frees()
+                        cap_live.append(self._live_tensors(sess.session_id))
+                    self.assertEqual(cap_live[0], cap_live[-1])
+
+    def test_dynamo_factory_callbacks_isolated_to_session_thread(self) -> None:
+        """Verifies torch.compile on another thread stays isolated from an active remote session."""
+        with remote.enable(router=self.address, device="cpu"):
+            self.servicer.reset_counts()
+            bg_modes: list[str] = []
+            bg_error: list[BaseException] = []
+            bg_result: list[torch.Tensor] = []
+
+            def bg_backend(gm: torch.fx.GraphModule, example_inputs: list[object]) -> Callable[..., Any]:
+                del example_inputs
+                bg_modes.extend(type(m).__name__ for m in _get_current_dispatch_mode_stack())
+                return gm.forward
+
+            def bg_worker() -> None:
+                try:
+                    def add_one(x: torch.Tensor) -> torch.Tensor:
+                        return x * 2.0 + 1.0
+
+                    compiled_bg = torch.compile(add_one, backend=bg_backend)
+                    bg_result.append(compiled_bg(torch.tensor([1.0, 2.0, 3.0])))
+                except BaseException as exc:
+                    bg_error.append(exc)
+
+            thread = threading.Thread(target=bg_worker)
+            thread.start()
+            thread.join()
+
+            self.assertEqual(bg_error, [])
+            self.assertEqual(len(bg_result), 1)
+            torch.testing.assert_close(bg_result[0], torch.tensor([3.0, 5.0, 7.0]))
+            self.assertNotIn("_DynamoEagerRemoteMode", bg_modes)
+            self.assertEqual(self.servicer.run_ops, [])
+            self.assertEqual(self.servicer.define_ops, [])
+            self.assertEqual(self.servicer.call_handles, [])
+            self.assertEqual(self.servicer.put_count, 0)
+            self.assertEqual(self.servicer.get_count, 0)
+
+            # Session thread compilation still initializes remote AdamW state cleanly afterwards.
+            param = nn.Parameter(torch.tensor([1.0, 2.0], device="cuda"))
+            opt = torch.optim.AdamW([param], lr=1e-2, capturable=True)
+            step_fn: Callable[[], object] = getattr(opt, "step")
+            compiled_step = torch.compile(step_fn, backend=remote.compiled_backend)
+            for step in range(2):
+                opt.zero_grad()
+                _backward((param * param).sum())
+                self.servicer.reset_counts()
+                compiled_step()
+                self.assertEqual(len(self.servicer.call_handles), 1)
+                if step == 1:
+                    self.assertEqual(self.servicer.run_ops, [])
 
 
 if __name__ == "__main__":

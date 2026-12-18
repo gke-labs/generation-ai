@@ -202,6 +202,12 @@ class _FXLowerer:
 
     def dispatch_aten(self, func: Any, args: tuple[object, ...], kwargs: Mapping[str, object]) -> object:
         op_name = str(func)
+        if op_name == "prims.fma.default" and len(args) == 3 and not kwargs:
+            # TorchDynamo lowers in-place addcmul_, addcdiv_, and tensor-alpha add_ to prims.fma.
+            a, b, c = args
+            if isinstance(a, torch.Tensor) and isinstance(b, (torch.Tensor, int, float)) and isinstance(c, torch.Tensor):
+                with _LoweringDispatchMode(self):
+                    return torch.add(torch.mul(a, b), c)
         parts = op_name.split(".")
         if len(parts) not in (2, 3) or parts[0] not in _ALLOWED_NAMESPACES:
             raise _LoweringAbort(f"unsupported op {op_name}")
@@ -588,6 +594,7 @@ def _run_backend(
     session, tensor_inputs = _resolve_inputs(example_inputs)
     if session is None:
         return gm.forward
+    session.ensure_dynamo_callbacks()
     grad_enabled = torch.is_grad_enabled()
     if grad_enabled and any(t.requires_grad for _, t in tensor_inputs):
         return _compile_aot(gm, example_inputs, session, compile=compile)
@@ -617,6 +624,9 @@ def make_backend(
     When compile is True, the backend requests Inductor (CUDA/CPU) or OpenXLA
     (XLA/TPU) compilation on TensorWorker.
     """
+    if (session := remote.active_session()) is not None and not session.closed:
+        session.ensure_dynamo_callbacks()
+
     def _backend(gm: torch.fx.GraphModule, example_inputs: Sequence[object]) -> Callable[..., Any]:
         return _run_backend(gm, example_inputs, compile=compile)
 
