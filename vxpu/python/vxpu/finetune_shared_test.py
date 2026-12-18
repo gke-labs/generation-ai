@@ -18,8 +18,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Generator, Mapping
 from concurrent import futures
+import contextlib
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -57,9 +58,6 @@ class _SessionConfig(TypedDict):
 
 
 class _SessionOutcome(TypedDict):
-    label: str
-    session_id: str
-    error: str
     read_only_rejected: bool
     losses: list[float]
     saved_artifact: str
@@ -69,6 +67,14 @@ class _SessionOutcome(TypedDict):
     grad_b: bytes
     base_fc1: bytes
     base_fc2: bytes
+
+
+class _WorkerMsg(TypedDict):
+    phase: str
+    label: str
+    session_id: str
+    error: str
+    outcome: _SessionOutcome | None
 
 
 def _manual_seed(seed: int) -> None:
@@ -126,6 +132,41 @@ def _decode_safetensors(blob_dir: str, sha: str, payload: bytes) -> dict[str, to
     }
 
 
+@contextlib.contextmanager
+def _start_blob_server() -> Generator[tuple[str, dict[str, bytes], threading.Lock]]:
+    blobs: dict[str, bytes] = {}
+    lock = threading.Lock()
+
+    class _BlobHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+        def do_HEAD(self) -> None:
+            sha = urlparse(self.path).path.split("/blobs/", 1)[-1].removeprefix("sha256:")
+            with lock:
+                exists = sha in blobs
+            self.send_response(200 if exists else 404)
+            self.end_headers()
+
+        def do_POST(self) -> None:
+            parsed = urlparse(self.path)
+            body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            digest = parse_qs(parsed.query).get("digest", [""])[0]
+            with lock:
+                blobs[digest.removeprefix("sha256:")] = body
+            self.send_response(201)
+            self.send_header("Docker-Content-Digest", digest)
+            self.end_headers()
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _BlobHandler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{httpd.server_port}", blobs, lock
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
 class _SharedBaseLoRA(nn.Module):
     """Frozen two-layer base MLP with a trainable low-rank adapter on layer 1."""
 
@@ -143,6 +184,29 @@ class _SharedBaseLoRA(nn.Module):
         return F.linear(F.silu(h), self.fc2_weight)
 
 
+def _train_lora_steps(
+    model: _SharedBaseLoRA,
+    forward_fn: Callable[[torch.Tensor], torch.Tensor],
+    x: torch.Tensor,
+    target: torch.Tensor,
+) -> tuple[list[float], torch.Tensor, torch.Tensor]:
+    opt = torch.optim.AdamW([model.lora_a, model.lora_b], lr=_LR)
+    losses: list[float] = []
+    last_grad_a: torch.Tensor | None = None
+    last_grad_b: torch.Tensor | None = None
+    for _ in range(_STEPS):
+        opt.zero_grad()
+        loss = F.mse_loss(forward_fn(x), target)
+        losses.append(float(loss.item()))
+        _backward(loss)
+        assert model.lora_a.grad is not None and model.lora_b.grad is not None
+        last_grad_a = model.lora_a.grad.detach().clone()
+        last_grad_b = model.lora_b.grad.detach().clone()
+        _opt_step(opt)
+    assert last_grad_a is not None and last_grad_b is not None
+    return losses, last_grad_a, last_grad_b
+
+
 def _train_cpu_reference(
     fc1: torch.Tensor,
     fc2: torch.Tensor,
@@ -152,18 +216,9 @@ def _train_cpu_reference(
     target: torch.Tensor,
 ) -> tuple[list[float], dict[str, torch.Tensor], dict[str, torch.Tensor]]:
     model = _SharedBaseLoRA(fc1.clone(), fc2.clone(), lora_a.clone(), lora_b.clone())
-    opt = torch.optim.AdamW([model.lora_a, model.lora_b], lr=_LR)
-    losses: list[float] = []
-    last_grads: dict[str, torch.Tensor] = {}
-    for _ in range(_STEPS):
-        opt.zero_grad()
-        loss = F.mse_loss(model(x), target)
-        losses.append(float(loss.item()))
-        _backward(loss)
-        assert model.lora_a.grad is not None and model.lora_b.grad is not None
-        last_grads = {"lora_a": model.lora_a.grad.detach().clone(), "lora_b": model.lora_b.grad.detach().clone()}
-        _opt_step(opt)
-    return losses, {"lora_a": model.lora_a.detach().clone(), "lora_b": model.lora_b.detach().clone()}, last_grads
+    losses, grad_a, grad_b = _train_lora_steps(model, model, x, target)
+    weights = {"lora_a": model.lora_a.detach().clone(), "lora_b": model.lora_b.detach().clone()}
+    return losses, weights, {"lora_a": grad_a, "lora_b": grad_b}
 
 
 class _LocalModelstoreServicer(worker_server.TensorWorkerServicer):
@@ -177,7 +232,6 @@ class _LocalModelstoreServicer(worker_server.TensorWorkerServicer):
         self.define_counts: dict[str, int] = {}
         self.call_counts: dict[str, int] = {}
         self.get_counts: dict[str, int] = {}
-        self.save_get_deltas: dict[str, int] = {}
 
     def CreateSession(
         self, request: worker_pb2.CreateSessionRequest, context: grpc.ServicerContext
@@ -226,13 +280,10 @@ class _LocalModelstoreServicer(worker_server.TensorWorkerServicer):
     def SaveModelWeights(
         self, request: worker_pb2.SaveModelWeightsRequest, context: grpc.ServicerContext
     ) -> worker_pb2.SaveModelWeightsResponse:
-        with self._stats_lock:
-            get_before = self.get_counts.get(request.session_id, 0)
         resp = super().SaveModelWeights(request, context)
         sha = resp.weights_digest.removeprefix("sha256:")
         with self._stats_lock:
             self.artifacts[request.artifact] = sha
-            self.save_get_deltas[request.session_id] = self.get_counts.get(request.session_id, 0) - get_before
         return worker_pb2.SaveModelWeightsResponse(
             artifact=request.artifact,
             digest=resp.weights_digest,
@@ -244,19 +295,37 @@ class _LocalModelstoreServicer(worker_server.TensorWorkerServicer):
         )
 
 
+@contextlib.contextmanager
+def _start_worker_server(
+    blob_dir: str, modelstore_url: str, base_sha: str
+) -> Generator[tuple[str, _LocalModelstoreServicer, worker_pb2_grpc.TensorWorkerStub]]:
+    servicer = _LocalModelstoreServicer(blob_dir=blob_dir, modelstore_url=modelstore_url)
+    servicer.artifacts[_BASE_ARTIFACT] = base_sha
+    server = grpc.server(futures.ThreadPoolExecutor(max_workers=8))
+    worker_pb2_grpc.add_TensorWorkerServicer_to_server(servicer, server)
+    port = server.add_insecure_port("127.0.0.1:0")
+    server.start()
+    addr = f"127.0.0.1:{port}"
+    channel = grpc.insecure_channel(addr)
+    try:
+        yield addr, servicer, worker_pb2_grpc.TensorWorkerStub(channel)
+    finally:
+        channel.close()
+        server.stop(grace=1)
+        servicer.close()
+
+
 def _run_session_worker(
     cfg: _SessionConfig,
-    loaded_evt: MpEvent,
     train_evt: MpEvent,
-    saved_evt: MpEvent,
     close_evt: MpEvent,
-    out_queue: MpQueue[_SessionOutcome],
+    msg_q: MpQueue[_WorkerMsg],
 ) -> None:
     """Runs one researcher's RemoteSession: load shared base, compile+train LoRA, and publish."""
     try:
         with remote.enable(router=cfg["addr"], device="cpu", model=cfg["base_artifact"]) as sess:
             loaded = remote.load_model_weights(cfg["base_artifact"])
-            loaded_evt.set()
+            msg_q.put({"phase": "loaded", "label": cfg["label"], "session_id": sess.session_id, "error": "", "outcome": None})
             if not train_evt.wait(timeout=30.0):
                 raise TimeoutError(f"{cfg['label']}: timed out waiting for train barrier")
 
@@ -273,258 +342,189 @@ def _run_session_worker(
                 _f32_from_bytes(cfg["lora_a"], [_RANK, _IN_DIM]).to("cuda"),
                 _f32_from_bytes(cfg["lora_b"], [_HIDDEN_DIM, _RANK]).to("cuda"),
             )
-            compiled = torch.compile(model, backend=remote.backend)
-            opt = torch.optim.AdamW([model.lora_a, model.lora_b], lr=_LR)
-            x_rem = _f32_from_bytes(cfg["x"], [4, _IN_DIM]).to("cuda")
-            target_rem = _f32_from_bytes(cfg["target"], [4, _OUT_DIM]).to("cuda")
-
-            losses: list[float] = []
-            last_grad_a: torch.Tensor | None = None
-            last_grad_b: torch.Tensor | None = None
-            for _ in range(_STEPS):
-                opt.zero_grad()
-                loss = F.mse_loss(compiled(x_rem), target_rem)
-                losses.append(float(loss.item()))
-                _backward(loss)
-                assert model.lora_a.grad is not None and model.lora_b.grad is not None
-                last_grad_a = model.lora_a.grad.detach().clone()
-                last_grad_b = model.lora_b.grad.detach().clone()
-                _opt_step(opt)
-
+            compiled: Callable[[torch.Tensor], torch.Tensor] = torch.compile(model, backend=remote.backend)
+            losses, grad_a, grad_b = _train_lora_steps(
+                model,
+                compiled,
+                _f32_from_bytes(cfg["x"], [4, _IN_DIM]).to("cuda"),
+                _f32_from_bytes(cfg["target"], [4, _OUT_DIM]).to("cuda"),
+            )
             saved = remote.save_model_weights(
                 cfg["save_artifact"],
                 {"lora_a": model.lora_a.detach(), "lora_b": model.lora_b.detach()},
                 base_artifact=cfg["base_artifact"],
                 safetensors_metadata={"session": cfg["label"]},
             )
-            saved_evt.set()
+            msg_q.put({"phase": "saved", "label": cfg["label"], "session_id": sess.session_id, "error": "", "outcome": None})
             if not close_evt.wait(timeout=30.0):
                 raise TimeoutError(f"{cfg['label']}: timed out waiting for close barrier")
 
-            assert last_grad_a is not None and last_grad_b is not None
-            out_queue.put(
-                {
-                    "label": cfg["label"],
-                    "session_id": sess.session_id,
-                    "error": "",
-                    "read_only_rejected": read_only_rejected,
-                    "losses": losses,
-                    "saved_artifact": saved.artifact,
-                    "saved_digest": saved.weights_digest,
-                    "saved_tensor_count": saved.tensor_count,
-                    "grad_a": worker_server.tensor_to_bytes(last_grad_a.cpu()),
-                    "grad_b": worker_server.tensor_to_bytes(last_grad_b.cpu()),
-                    "base_fc1": worker_server.tensor_to_bytes(loaded["fc1.weight"].cpu()),
-                    "base_fc2": worker_server.tensor_to_bytes(loaded["fc2.weight"].cpu()),
-                }
-            )
-    except BaseException as exc:
-        loaded_evt.set()
-        saved_evt.set()
-        out_queue.put(
-            {
-                "label": cfg["label"],
-                "session_id": "",
-                "error": f"{type(exc).__name__}: {exc}",
-                "read_only_rejected": False,
-                "losses": [],
-                "saved_artifact": "",
-                "saved_digest": "",
-                "saved_tensor_count": 0,
-                "grad_a": b"",
-                "grad_b": b"",
-                "base_fc1": b"",
-                "base_fc2": b"",
+            outcome: _SessionOutcome = {
+                "read_only_rejected": read_only_rejected,
+                "losses": losses,
+                "saved_artifact": saved.artifact,
+                "saved_digest": saved.weights_digest,
+                "saved_tensor_count": saved.tensor_count,
+                "grad_a": worker_server.tensor_to_bytes(grad_a.cpu()),
+                "grad_b": worker_server.tensor_to_bytes(grad_b.cpu()),
+                "base_fc1": worker_server.tensor_to_bytes(loaded["fc1.weight"].cpu()),
+                "base_fc2": worker_server.tensor_to_bytes(loaded["fc2.weight"].cpu()),
             }
-        )
+            msg_q.put({"phase": "done", "label": cfg["label"], "session_id": sess.session_id, "error": "", "outcome": outcome})
+    except BaseException as exc:
+        msg_q.put({"phase": "error", "label": cfg["label"], "session_id": "", "error": f"{type(exc).__name__}: {exc}", "outcome": None})
 
 
 class TestMultiSessionSharedBaseLoRA(unittest.TestCase):
     """Tests concurrent multi-session LoRA training over shared read-only modelstore weights."""
 
-    def test_concurrent_shared_base_lora_finetune_and_publish(self) -> None:
-        blobs: dict[str, bytes] = {}
-        blobs_lock = threading.Lock()
+    def _await_phase(
+        self, msg_q: MpQueue[_WorkerMsg], expected_phase: str, timeout: float = 60.0
+    ) -> dict[str, _WorkerMsg]:
+        msgs: dict[str, _WorkerMsg] = {}
+        for _ in range(2):
+            msg = msg_q.get(timeout=timeout)
+            if msg["error"]:
+                self.fail(f"{msg['label']} failed during {expected_phase}: {msg['error']}")
+            self.assertEqual(msg["phase"], expected_phase)
+            msgs[msg["label"]] = msg
+        return msgs
 
-        class _BlobHandler(BaseHTTPRequestHandler):
-            def log_message(self, format: str, *args: object) -> None:
-                del format, args
-
-            def do_HEAD(self) -> None:
-                sha = urlparse(self.path).path.split("/blobs/", 1)[-1].removeprefix("sha256:")
-                with blobs_lock:
-                    exists = sha in blobs
-                self.send_response(200 if exists else 404)
-                self.end_headers()
-
-            def do_POST(self) -> None:
-                parsed = urlparse(self.path)
-                body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
-                digest = parse_qs(parsed.query).get("digest", [""])[0]
-                with blobs_lock:
-                    blobs[digest.removeprefix("sha256:")] = body
-                self.send_response(201)
-                self.send_header("Docker-Content-Digest", digest)
-                self.end_headers()
-
-        httpd = ThreadingHTTPServer(("127.0.0.1", 0), _BlobHandler)
-        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    def _run_concurrent_sessions(
+        self,
+        configs: list[_SessionConfig],
+        servicer: _LocalModelstoreServicer,
+        stub: worker_pb2_grpc.TensorWorkerStub,
+        base_bytes: int,
+    ) -> dict[str, _SessionOutcome]:
+        mp_ctx = multiprocessing.get_context("spawn")
+        train_evt, close_evt = mp_ctx.Event(), mp_ctx.Event()
+        msg_q: MpQueue[_WorkerMsg] = mp_ctx.Queue()
+        procs = [mp_ctx.Process(target=_run_session_worker, args=(cfg, train_evt, close_evt, msg_q)) for cfg in configs]
         try:
-            with tempfile.TemporaryDirectory() as tmpdir:
-                blob_dir = os.path.join(tmpdir, "blobs")
-                os.makedirs(blob_dir, exist_ok=True)
+            for proc in procs:
+                proc.start()
 
-                _manual_seed(17)
-                base_fc1 = torch.randn(_HIDDEN_DIM, _IN_DIM, dtype=torch.float32) * 0.4
-                base_fc2 = torch.randn(_OUT_DIM, _HIDDEN_DIM, dtype=torch.float32) * 0.4
-                lora_a_init = torch.randn(_RANK, _IN_DIM, dtype=torch.float32) * 0.1
-                lora_b_init = torch.randn(_HIDDEN_DIM, _RANK, dtype=torch.float32) * 0.1
-                x_input = torch.randn(4, _IN_DIM, dtype=torch.float32)
-                target_a = torch.full((4, _OUT_DIM), 1.5, dtype=torch.float32)
-                target_b = torch.full((4, _OUT_DIM), -1.5, dtype=torch.float32)
+            # Both concurrent sessions share frozen base weights with zero duplicate allocation.
+            loaded_msgs = self._await_phase(msg_q, "loaded", timeout=30.0)
+            status_loaded = stub.GetWorkerStatus(worker_pb2.GetWorkerStatusRequest())
+            self.assertEqual(status_loaded.active_sessions, 2)
+            self.assertEqual(status_loaded.shared_device_weights, 2)
+            dev_tier = next(t for t in status_loaded.tiers if t.tier == worker_pb2.MEMORY_TIER_DEVICE)
+            self.assertEqual(dev_tier.used_bytes, base_bytes)
+            self.assertEqual(dev_tier.handle_count, 4)
+            self.assertEqual(servicer.create_models, [_BASE_ARTIFACT, _BASE_ARTIFACT])
 
-                base_sha, base_payload = _write_safetensors(
-                    blob_dir, {"fc1.weight": base_fc1, "fc2.weight": base_fc2}
-                )
-                with blobs_lock:
-                    blobs[base_sha] = base_payload
-                base_bytes = base_fc1.numel() * base_fc1.element_size() + base_fc2.numel() * base_fc2.element_size()
+            # Train independent AOTAutograd LoRA adapters and publish without client-side GetTensor readbacks.
+            train_evt.set()
+            self._await_phase(msg_q, "saved", timeout=60.0)
+            status_trained = stub.GetWorkerStatus(worker_pb2.GetWorkerStatusRequest())
+            self.assertEqual(status_trained.active_sessions, 2)
+            self.assertEqual(status_trained.shared_device_weights, 2)
+            for msg in loaded_msgs.values():
+                sid = msg["session_id"]
+                self.assertGreaterEqual(servicer.define_counts.get(sid, 0), 2)
+                self.assertGreaterEqual(servicer.call_counts.get(sid, 0), _STEPS * 2)
+                self.assertEqual(servicer.get_counts.get(sid, 0), 0)
 
-                servicer = _LocalModelstoreServicer(
-                    blob_dir=blob_dir, modelstore_url=f"http://127.0.0.1:{httpd.server_port}"
-                )
-                servicer.artifacts[_BASE_ARTIFACT] = base_sha
-                server = grpc.server(futures.ThreadPoolExecutor(max_workers=8))
-                worker_pb2_grpc.add_TensorWorkerServicer_to_server(servicer, server)
-                port = server.add_insecure_port("127.0.0.1:0")
-                server.start()
-                addr = f"127.0.0.1:{port}"
-                channel = grpc.insecure_channel(addr)
-                stub = worker_pb2_grpc.TensorWorkerStub(channel)
+            close_evt.set()
+            done_msgs = self._await_phase(msg_q, "done", timeout=30.0)
+            for proc in procs:
+                proc.join(timeout=30.0)
+                self.assertEqual(proc.exitcode, 0)
+        finally:
+            train_evt.set()
+            close_evt.set()
+            for proc in procs:
+                if proc.is_alive():
+                    proc.terminate()
+                    proc.join(timeout=5.0)
 
-                mp_ctx = multiprocessing.get_context("spawn")
-                loaded_a, loaded_b, train_evt = mp_ctx.Event(), mp_ctx.Event(), mp_ctx.Event()
-                saved_a, saved_b, close_evt = mp_ctx.Event(), mp_ctx.Event(), mp_ctx.Event()
-                out_queue: MpQueue[_SessionOutcome] = mp_ctx.Queue()
+        status_closed = stub.GetWorkerStatus(worker_pb2.GetWorkerStatusRequest())
+        self.assertEqual(status_closed.active_sessions, 0)
+        self.assertEqual(status_closed.shared_device_weights, 0)
+        outcomes: dict[str, _SessionOutcome] = {}
+        for label, msg in done_msgs.items():
+            assert msg["outcome"] is not None
+            outcomes[label] = msg["outcome"]
+        return outcomes
 
-                def _cfg(label: str, save_artifact: str, target: torch.Tensor) -> _SessionConfig:
-                    return {
+    def _verify_session_outcome(
+        self,
+        outcome: _SessionOutcome,
+        published: Mapping[str, torch.Tensor],
+        ref: tuple[list[float], dict[str, torch.Tensor], dict[str, torch.Tensor]],
+        base_fc1: torch.Tensor,
+        base_fc2: torch.Tensor,
+    ) -> None:
+        ref_losses, ref_weights, ref_grads = ref
+        self.assertTrue(outcome["read_only_rejected"])
+        self.assertLess(outcome["losses"][-1], outcome["losses"][0])
+        for got_l, want_l in zip(outcome["losses"], ref_losses, strict=True):
+            self.assertAlmostEqual(got_l, want_l, places=4)
+        torch.testing.assert_close(published["lora_a"], ref_weights["lora_a"])
+        torch.testing.assert_close(published["lora_b"], ref_weights["lora_b"])
+        torch.testing.assert_close(_f32_from_bytes(outcome["grad_a"], [_RANK, _IN_DIM]), ref_grads["lora_a"])
+        torch.testing.assert_close(_f32_from_bytes(outcome["grad_b"], [_HIDDEN_DIM, _RANK]), ref_grads["lora_b"])
+        self.assertTrue(torch.equal(_f32_from_bytes(outcome["base_fc1"], [_HIDDEN_DIM, _IN_DIM]), base_fc1))
+        self.assertTrue(torch.equal(_f32_from_bytes(outcome["base_fc2"], [_OUT_DIM, _HIDDEN_DIM]), base_fc2))
+
+    def test_concurrent_shared_base_lora_finetune_and_publish(self) -> None:
+        _manual_seed(17)
+        base_fc1 = torch.randn(_HIDDEN_DIM, _IN_DIM, dtype=torch.float32) * 0.4
+        base_fc2 = torch.randn(_OUT_DIM, _HIDDEN_DIM, dtype=torch.float32) * 0.4
+        lora_a_init = torch.randn(_RANK, _IN_DIM, dtype=torch.float32) * 0.1
+        lora_b_init = torch.randn(_HIDDEN_DIM, _RANK, dtype=torch.float32) * 0.1
+        x_input = torch.randn(4, _IN_DIM, dtype=torch.float32)
+        target_a = torch.full((4, _OUT_DIM), 1.5, dtype=torch.float32)
+        target_b = torch.full((4, _OUT_DIM), -1.5, dtype=torch.float32)
+        base_bytes = base_fc1.numel() * base_fc1.element_size() + base_fc2.numel() * base_fc2.element_size()
+
+        with tempfile.TemporaryDirectory() as tmpdir, _start_blob_server() as (store_url, blobs, blobs_lock):
+            blob_dir = os.path.join(tmpdir, "blobs")
+            os.makedirs(blob_dir, exist_ok=True)
+            base_sha, base_payload = _write_safetensors(blob_dir, {"fc1.weight": base_fc1, "fc2.weight": base_fc2})
+            with blobs_lock:
+                blobs[base_sha] = base_payload
+
+            with _start_worker_server(blob_dir, store_url, base_sha) as (addr, servicer, stub):
+                configs: list[_SessionConfig] = [
+                    {
                         "label": label,
                         "addr": addr,
                         "base_artifact": _BASE_ARTIFACT,
-                        "save_artifact": save_artifact,
+                        "save_artifact": artifact,
                         "lora_a": worker_server.tensor_to_bytes(lora_a_init),
                         "lora_b": worker_server.tensor_to_bytes(lora_b_init),
                         "x": worker_server.tensor_to_bytes(x_input),
                         "target": worker_server.tensor_to_bytes(target),
                     }
+                    for label, artifact, target in (
+                        ("session_a", "org/lora-a:v1", target_a),
+                        ("session_b", "org/lora-b:v1", target_b),
+                    )
+                ]
+                outcomes = self._run_concurrent_sessions(configs, servicer, stub, base_bytes)
 
-                proc_a = mp_ctx.Process(
-                    target=_run_session_worker,
-                    args=(_cfg("session_a", "org/lora-a:v1", target_a), loaded_a, train_evt, saved_a, close_evt, out_queue),
-                )
-                proc_b = mp_ctx.Process(
-                    target=_run_session_worker,
-                    args=(_cfg("session_b", "org/lora-b:v1", target_b), loaded_b, train_evt, saved_b, close_evt, out_queue),
-                )
-                try:
-                    proc_a.start()
-                    proc_b.start()
-                    self.assertTrue(loaded_a.wait(timeout=30.0), "session_a did not load base weights")
-                    self.assertTrue(loaded_b.wait(timeout=30.0), "session_b did not load base weights")
-                    if not out_queue.empty():
-                        self.fail(f"worker failed during load: {out_queue.get_nowait()['error']}")
+            res_a, res_b = outcomes["session_a"], outcomes["session_b"]
+            self.assertEqual(res_a["saved_artifact"], "org/lora-a:v1")
+            self.assertEqual(res_b["saved_artifact"], "org/lora-b:v1")
+            self.assertEqual(res_a["saved_tensor_count"], 2)
+            self.assertEqual(res_b["saved_tensor_count"], 2)
+            self.assertNotEqual(res_a["saved_digest"], res_b["saved_digest"])
 
-                    # Both concurrent sessions share frozen base weights with zero duplicate allocation.
-                    status_loaded = stub.GetWorkerStatus(worker_pb2.GetWorkerStatusRequest())
-                    self.assertEqual(status_loaded.active_sessions, 2)
-                    self.assertEqual(status_loaded.shared_device_weights, 2)
-                    dev_tier = next(t for t in status_loaded.tiers if t.tier == worker_pb2.MEMORY_TIER_DEVICE)
-                    self.assertEqual(dev_tier.used_bytes, base_bytes)
-                    self.assertEqual(dev_tier.handle_count, 4)
-                    self.assertEqual(servicer.create_models, [_BASE_ARTIFACT, _BASE_ARTIFACT])
+            sha_a = res_a["saved_digest"].removeprefix("sha256:")
+            sha_b = res_b["saved_digest"].removeprefix("sha256:")
+            with blobs_lock:
+                pub_a = _decode_safetensors(blob_dir, sha_a, blobs[sha_a])
+                pub_b = _decode_safetensors(blob_dir, sha_b, blobs[sha_b])
 
-                    # Train independent AOTAutograd LoRA adapters and publish distinct artifacts concurrently.
-                    train_evt.set()
-                    self.assertTrue(saved_a.wait(timeout=60.0), "session_a did not finish training")
-                    self.assertTrue(saved_b.wait(timeout=60.0), "session_b did not finish training")
-
-                    status_trained = stub.GetWorkerStatus(worker_pb2.GetWorkerStatusRequest())
-                    self.assertEqual(status_trained.active_sessions, 2)
-                    self.assertEqual(status_trained.shared_device_weights, 2)
-
-                    close_evt.set()
-                    results: dict[str, _SessionOutcome] = {}
-                    for _ in range(2):
-                        item = out_queue.get(timeout=30.0)
-                        results[item["label"]] = item
-                    proc_a.join(timeout=30.0)
-                    proc_b.join(timeout=30.0)
-                    self.assertEqual(proc_a.exitcode, 0)
-                    self.assertEqual(proc_b.exitcode, 0)
-
-                    res_a, res_b = results["session_a"], results["session_b"]
-                    self.assertEqual(res_a["error"], "")
-                    self.assertEqual(res_b["error"], "")
-                    self.assertTrue(res_a["read_only_rejected"])
-                    self.assertTrue(res_b["read_only_rejected"])
-
-                    for res in (res_a, res_b):
-                        sid = res["session_id"]
-                        self.assertGreaterEqual(servicer.define_counts.get(sid, 0), 2)
-                        self.assertGreaterEqual(servicer.call_counts.get(sid, 0), _STEPS * 2)
-                        self.assertEqual(servicer.save_get_deltas.get(sid, -1), 0)
-
-                    status_closed = stub.GetWorkerStatus(worker_pb2.GetWorkerStatusRequest())
-                    self.assertEqual(status_closed.active_sessions, 0)
-                    self.assertEqual(status_closed.shared_device_weights, 0)
-
-                    ref_a = _train_cpu_reference(base_fc1, base_fc2, lora_a_init, lora_b_init, x_input, target_a)
-                    ref_b = _train_cpu_reference(base_fc1, base_fc2, lora_a_init, lora_b_init, x_input, target_b)
-
-                    self.assertEqual(res_a["saved_artifact"], "org/lora-a:v1")
-                    self.assertEqual(res_b["saved_artifact"], "org/lora-b:v1")
-                    self.assertEqual(res_a["saved_tensor_count"], 2)
-                    self.assertEqual(res_b["saved_tensor_count"], 2)
-                    self.assertNotEqual(res_a["saved_digest"], res_b["saved_digest"])
-
-                    sha_a = res_a["saved_digest"].removeprefix("sha256:")
-                    sha_b = res_b["saved_digest"].removeprefix("sha256:")
-                    with blobs_lock:
-                        pub_a = _decode_safetensors(blob_dir, sha_a, blobs[sha_a])
-                        pub_b = _decode_safetensors(blob_dir, sha_b, blobs[sha_b])
-
-                    for res, pub, (ref_losses, ref_weights, ref_grads) in (
-                        (res_a, pub_a, ref_a),
-                        (res_b, pub_b, ref_b),
-                    ):
-                        self.assertLess(res["losses"][-1], res["losses"][0])
-                        for got_l, want_l in zip(res["losses"], ref_losses, strict=True):
-                            self.assertAlmostEqual(got_l, want_l, places=4)
-                        torch.testing.assert_close(pub["lora_a"], ref_weights["lora_a"])
-                        torch.testing.assert_close(pub["lora_b"], ref_weights["lora_b"])
-                        torch.testing.assert_close(_f32_from_bytes(res["grad_a"], [_RANK, _IN_DIM]), ref_grads["lora_a"])
-                        torch.testing.assert_close(
-                            _f32_from_bytes(res["grad_b"], [_HIDDEN_DIM, _RANK]), ref_grads["lora_b"]
-                        )
-                        self.assertTrue(torch.equal(_f32_from_bytes(res["base_fc1"], [_HIDDEN_DIM, _IN_DIM]), base_fc1))
-                        self.assertTrue(torch.equal(_f32_from_bytes(res["base_fc2"], [_OUT_DIM, _HIDDEN_DIM]), base_fc2))
-
-                    self.assertGreater((pub_a["lora_a"] - pub_b["lora_a"]).abs().max().item(), 1e-2)
-                    self.assertGreater((pub_a["lora_b"] - pub_b["lora_b"]).abs().max().item(), 1e-2)
-                finally:
-                    train_evt.set()
-                    close_evt.set()
-                    for proc in (proc_a, proc_b):
-                        if proc.is_alive():
-                            proc.terminate()
-                            proc.join(timeout=5.0)
-                    channel.close()
-                    server.stop(grace=1)
-                    servicer.close()
-        finally:
-            httpd.shutdown()
-            httpd.server_close()
+            ref_a = _train_cpu_reference(base_fc1, base_fc2, lora_a_init, lora_b_init, x_input, target_a)
+            ref_b = _train_cpu_reference(base_fc1, base_fc2, lora_a_init, lora_b_init, x_input, target_b)
+            self._verify_session_outcome(res_a, pub_a, ref_a, base_fc1, base_fc2)
+            self._verify_session_outcome(res_b, pub_b, ref_b, base_fc1, base_fc2)
+            self.assertGreater((pub_a["lora_a"] - pub_b["lora_a"]).abs().max().item(), 1e-2)
+            self.assertGreater((pub_a["lora_b"] - pub_b["lora_b"]).abs().max().item(), 1e-2)
 
 
 if __name__ == "__main__":
