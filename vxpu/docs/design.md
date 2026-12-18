@@ -1018,11 +1018,17 @@ stores only the declared output tensors on success. When a caller sets
 `DefineFunctionRequest.compile`, the worker builds a straight-line FX
 `GraphModule` from the validated op graph and compiles it on the session's
 device with PyTorch Inductor in default fusion mode on CUDA or CPU, or with
-OpenXLA on XLA/TPU. Before invoking a compiled op graph, `CallFunction`
-synchronizes any async-prefetched input `ready_event`s and enforces the same
-read-only mutation checks, output alias propagation, and `GetSessionStats`
-accounting as eager execution. If compilation fails, the worker logs a warning
-and falls back to eager op execution without failing `DefineFunction` or
+OpenXLA on XLA/TPU. `TensorWorkerServicer` caches compiled op graphs across
+sessions in a bounded LRU cache keyed by device and a canonical digest of the
+validated op graph. The digest excludes `session_id` and function `name` so
+sessions running identical graphs share one compiled callable. Each cached entry
+serializes its first cold invocation under a per-entry lock so concurrent
+sessions do not race inside lazy tracing. Before invoking a compiled op graph,
+`CallFunction` synchronizes any async-prefetched input `ready_event`s and
+enforces the same read-only mutation checks, output alias propagation, and
+`GetSessionStats` accounting as eager execution. If compilation fails at define
+time or call time, the worker evicts the broken cache entry, logs a warning, and
+falls back to eager op execution without failing `DefineFunction` or
 `CallFunction`. Errors during definition or execution fail without mutating the
 session's tensor or function tables.
 
