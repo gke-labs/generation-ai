@@ -17,6 +17,7 @@
 package agent
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -39,9 +40,7 @@ func TestProcess1ReapsOrphanChildren(t *testing.T) {
 	s.StartReaper()
 	defer s.Stop()
 
-	cmd := exec.Command(os.Args[0], "spawn-orphan")
-	cmd.Env = append(os.Environ(), "TEST_STANDIN=1")
-	out, err := cmd.CombinedOutput()
+	out, err := s.run(t.Context(), "env", "TEST_STANDIN=1", os.Args[0], "spawn-orphan")
 	if err != nil {
 		t.Fatalf("spawn-orphan failed: %v (%s)", err, out)
 	}
@@ -139,4 +138,59 @@ func TestReaperDoesNotStealHelperExitStatus(t *testing.T) {
 
 	close(stopOrphans)
 	orphanWg.Wait()
+}
+
+func TestStopWaitsForReaperExit(t *testing.T) {
+	// Run back-to-back reaper lifecycles across servers so a lingering reaper
+	// from a stopped server would race with the next server's helper commands.
+	for i := range 10 {
+		prev := testServer(t)
+		prev.forceReaper = true
+		prev.StartReaper()
+		prev.Stop()
+		prev.Stop()
+
+		next := testServer(t)
+		next.forceReaper = true
+		next.StartReaper()
+
+		runCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		var wg sync.WaitGroup
+		for j := range 4 {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				expected := fmt.Sprintf("iter-%d-helper-%d", i, idx)
+				out, err := next.run(runCtx, "echo", expected)
+				if err != nil {
+					t.Errorf("iteration %d helper %d failed: %v", i, idx, err)
+					return
+				}
+				if !strings.Contains(string(out), expected) {
+					t.Errorf("iteration %d helper %d output = %q, want %q", i, idx, string(out), expected)
+				}
+			}(j)
+		}
+		wg.Wait()
+		cancel()
+		next.Stop()
+	}
+
+	// Verify a server can restart its reaper cleanly after Stop.
+	s := testServer(t)
+	s.forceReaper = true
+	s.StartReaper()
+	s.Stop()
+	s.StartReaper()
+	defer s.Stop()
+
+	runCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	out, err := s.run(runCtx, "echo", "restarted")
+	if err != nil {
+		t.Fatalf("helper after reaper restart failed: %v", err)
+	}
+	if !strings.Contains(string(out), "restarted") {
+		t.Fatalf("helper output = %q, want restarted", string(out))
+	}
 }

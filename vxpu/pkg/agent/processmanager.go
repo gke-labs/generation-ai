@@ -473,7 +473,8 @@ func (m *processManager) ListProcesses(ctx context.Context, req *pb.ListProcesse
 	return &pb.ListProcessesResponse{Processes: list}, nil
 }
 
-// Stop terminates all running processes and waits for in-flight helper commands.
+// Stop terminates all running processes, waits for in-flight helper commands,
+// and waits for the orphan reaper to exit.
 func (m *processManager) Stop() {
 	ctx := context.Background()
 	m.mu.Lock()
@@ -513,10 +514,20 @@ func (m *processManager) Stop() {
 		m.reaperCancel()
 		m.reaperCancel = nil
 	}
+	reaperDone := m.reaperDone
 	m.reaperActive = false
 	m.processes = make(map[string]*trackedProcess)
 	m.pids = make(map[int]*trackedProcess)
 	m.mu.Unlock()
+
+	if reaperDone != nil {
+		<-reaperDone
+		m.mu.Lock()
+		if m.reaperDone == reaperDone {
+			m.reaperDone = nil
+		}
+		m.mu.Unlock()
+	}
 }
 
 // StartReaper starts background orphan child reaping when the agent is PID 1.
@@ -525,23 +536,38 @@ func (m *processManager) StartReaper() {
 	if os.Getpid() != 1 && !m.forceReaper {
 		return
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.processes == nil {
-		m.processes = make(map[string]*trackedProcess)
+	for {
+		m.mu.Lock()
+		if m.reaperCancel != nil {
+			m.mu.Unlock()
+			return
+		}
+		prevDone := m.reaperDone
+		if prevDone == nil {
+			if m.processes == nil {
+				m.processes = make(map[string]*trackedProcess)
+			}
+			m.reaperActive = true
+			reaperCtx, cancel := context.WithCancel(context.Background())
+			reaperDone := make(chan struct{})
+			m.reaperCancel = cancel
+			m.reaperDone = reaperDone
+			go m.runReaper(reaperCtx, reaperDone)
+			m.mu.Unlock()
+			return
+		}
+		m.mu.Unlock()
+		<-prevDone
+		m.mu.Lock()
+		if m.reaperDone == prevDone {
+			m.reaperDone = nil
+		}
+		m.mu.Unlock()
 	}
-	if m.reaperCancel != nil {
-		return
-	}
-	m.reaperActive = true
-	reaperCtx, cancel := context.WithCancel(context.Background())
-	m.reaperCancel = cancel
-	m.reaperDone = make(chan struct{})
-	go m.runReaper(reaperCtx)
 }
 
-func (m *processManager) runReaper(ctx context.Context) {
-	defer close(m.reaperDone)
+func (m *processManager) runReaper(ctx context.Context, done chan struct{}) {
+	defer close(done)
 	sigCh := make(chan os.Signal, 10)
 	signal.Notify(sigCh, syscall.SIGCHLD)
 	defer signal.Stop(sigCh)
