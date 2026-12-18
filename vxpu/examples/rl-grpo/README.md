@@ -58,8 +58,8 @@ uv pip install -e python/ jupyter
 Or run it headless with `nbconvert`:
 
 ```sh
-.venv/bin/jupyter nbconvert --to notebook --execute 
-    --ExecutePreprocessor.timeout=900 examples/rl-grpo/rl-grpo-on-vxpu.ipynb 
+.venv/bin/jupyter nbconvert --to notebook --execute \
+    --ExecutePreprocessor.timeout=900 examples/rl-grpo/rl-grpo-on-vxpu.ipynb \
     --output /tmp/rl-grpo-on-vxpu.executed.ipynb
 ```
 
@@ -80,7 +80,7 @@ After the notebook publishes the merged weights artifact to `modelstore`, `vxpu`
 can compile and serve it immediately:
 
 ```sh
-bin/vxpu ask --model local/qwen2.5-0.5b-grpo 
+bin/vxpu ask --model local/qwen2.5-0.5b-grpo \
     "Compute (7 * 8) + 12. Reply using <reasoning>...</reasoning><answer>INT</answer>."
 ```
 
