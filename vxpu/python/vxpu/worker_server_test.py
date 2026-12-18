@@ -1543,7 +1543,7 @@ class TestWorkerServicerGRPC(unittest.TestCase):
         with mock.patch.object(
             worker_server,
             "_compile_op_graph",
-            return_value=(_slow_cold_compiled, "inductor"),
+            return_value=worker_server._CompiledOpGraph(_slow_cold_compiled, "inductor"),  # pyright: ignore[reportPrivateUsage]
         ):
             c2 = define_scale(self.stub, s2, "cold_lock_a", 4.0)
             c3 = define_scale(self.stub, s3, "cold_lock_b", 4.0)
@@ -1624,13 +1624,13 @@ class TestWorkerServicerGRPC(unittest.TestCase):
                 _dev: torch.device,
                 *,
                 inductor_cache_dir: str = "",
-            ) -> tuple[Callable[[torch.Tensor], tuple[torch.Tensor]], str]:
+            ) -> worker_server._CompiledOpGraph:  # pyright: ignore[reportPrivateUsage]
                 del inductor_cache_dir
 
                 def _run(x: torch.Tensor) -> tuple[torch.Tensor]:
                     return (x,)
 
-                return (_run, "inductor")
+                return worker_server._CompiledOpGraph(_run, "inductor")  # pyright: ignore[reportPrivateUsage]
 
             with mock.patch.object(
                 worker_server,
@@ -1844,6 +1844,268 @@ class TestWorkerServicerGRPC(unittest.TestCase):
                 torch.compiler.reset()
                 inductor_utils.clear_caches()
                 counters.clear()
+
+    def test_define_function_many_distinct_compiled_graphs_and_dynamo_cleanup(self) -> None:
+        from torch._dynamo import config as dynamo_config, eval_frame as dynamo_eval_frame
+        from torch._dynamo.utils import counters
+
+        def slot(idx: int) -> worker_pb2.OpArg:
+            return worker_pb2.OpArg(value_slot=idx)
+
+        def build_distinct_graph(
+            idx: int,
+        ) -> tuple[int, list[worker_pb2.FunctionOp], int, Callable[[list[torch.Tensor]], torch.Tensor]]:
+            arity = (idx % 3) + 1
+            scale = float(idx + 2) * 0.5
+            bias = float(idx + 1) * 0.25
+            ops_list: list[worker_pb2.FunctionOp] = []
+            cur_slot = 0
+            next_slot = arity
+            for inp_idx in range(1, arity):
+                ops_list.append(
+                    worker_pb2.FunctionOp(
+                        op="aten.add.Tensor",
+                        args=[slot(cur_slot), slot(inp_idx)],
+                    )
+                )
+                cur_slot = next_slot
+                next_slot += 1
+            ops_list.append(
+                worker_pb2.FunctionOp(
+                    op="aten.mul.Scalar",
+                    args=[slot(cur_slot), worker_pb2.OpArg(float_val=scale)],
+                )
+            )
+            cur_slot = next_slot
+            next_slot += 1
+            if idx % 2 == 0:
+                ops_list.append(
+                    worker_pb2.FunctionOp(
+                        op="aten.relu.default",
+                        args=[slot(cur_slot)],
+                    )
+                )
+                cur_slot = next_slot
+                next_slot += 1
+            ops_list.append(
+                worker_pb2.FunctionOp(
+                    op="aten.add.Scalar",
+                    args=[slot(cur_slot), worker_pb2.OpArg(float_val=bias)],
+                )
+            )
+            out_slot = next_slot
+
+            def reference(xs: list[torch.Tensor]) -> torch.Tensor:
+                acc = xs[0]
+                for extra in xs[1:]:
+                    acc = acc + extra
+                acc = acc * scale
+                if idx % 2 == 0:
+                    acc = torch.relu(acc)
+                return acc + bias
+
+            return arity, ops_list, out_slot, reference
+
+        # 1. Compile and invoke > recompile_limit distinct graphs on one servicer with zero fallbacks.
+        num_graphs = max(10, int(dynamo_config.recompile_limit) + 2)
+        sid = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+        inputs = [
+            torch.tensor([[1.0, -2.0, 0.5], [-0.5, 3.0, -1.0]], dtype=torch.float32),
+            torch.tensor([[0.25, 1.5, -0.75], [2.0, -1.0, 0.5]], dtype=torch.float32),
+            torch.tensor([[-1.0, 0.5, 2.0], [0.75, 1.25, -0.25]], dtype=torch.float32),
+        ]
+        input_handles = [self._put_tensor(sid, t).handle for t in inputs]
+
+        torch.compiler.reset()
+        counters.clear()
+        with self.assertNoLogs("vxpu.worker_server", level="WARNING"):
+            for idx in range(num_graphs):
+                arity, ops_list, out_slot, ref_fn = build_distinct_graph(idx)
+                fn_handle = int(
+                    self.stub.DefineFunction(
+                        worker_pb2.DefineFunctionRequest(
+                            session_id=sid,
+                            name=f"distinct_graph_{idx}",
+                            num_inputs=arity,
+                            ops=ops_list,
+                            output_slots=[out_slot],
+                            compile=True,
+                        )
+                    ).handle
+                )
+                out = self.stub.CallFunction(
+                    worker_pb2.CallFunctionRequest(
+                        session_id=sid,
+                        handle=fn_handle,
+                        input_handles=input_handles[:arity],
+                    )
+                ).outputs[0]
+                torch.testing.assert_close(
+                    self._get_tensor(sid, out.handle),
+                    ref_fn(inputs[:arity]),
+                )
+        self.assertGreaterEqual(counters["stats"]["unique_graphs"], num_graphs)
+        self.assertGreaterEqual(counters["aot_autograd"]["ok"], num_graphs)
+
+        # 2. Holder-based deterministic Dynamo cache cleanup across LRU eviction, FreeFunctions, and close.
+        bounded_server, bounded_servicer = worker_server.create_server(
+            device="cpu", keep_alive_s=0, max_compiled_functions=2
+        )
+        bounded_port = bounded_server.add_insecure_port("127.0.0.1:0")
+        bounded_server.start()
+        bounded_channel = grpc.insecure_channel(f"127.0.0.1:{bounded_port}")
+        graph_codes: list[types.CodeType] = []
+        try:
+            bounded_stub = worker_pb2_grpc.TensorWorkerStub(bounded_channel)
+            bsid = bounded_stub.CreateSession(
+                worker_pb2.CreateSessionRequest(device="cpu")
+            ).session_id
+            x0 = inputs[0]
+            h0 = int(
+                bounded_stub.PutTensor(
+                    worker_pb2.PutTensorRequest(
+                        session_id=bsid,
+                        shape=list(x0.shape),
+                        dtype=worker_server.dtype_to_name(x0.dtype),
+                        data=worker_server.tensor_to_bytes(x0),
+                    )
+                ).tensor.handle
+            )
+
+            def define_and_call(scale: float, name: str) -> tuple[int, types.CodeType]:
+                handle = int(
+                    bounded_stub.DefineFunction(
+                        worker_pb2.DefineFunctionRequest(
+                            session_id=bsid,
+                            name=name,
+                            num_inputs=1,
+                            ops=[
+                                worker_pb2.FunctionOp(
+                                    op="aten.mul.Scalar",
+                                    args=[slot(0), worker_pb2.OpArg(float_val=scale)],
+                                ),
+                                worker_pb2.FunctionOp(
+                                    op="aten.add.Scalar",
+                                    args=[slot(1), worker_pb2.OpArg(float_val=1.0)],
+                                ),
+                            ],
+                            output_slots=[2],
+                            compile=True,
+                        )
+                    ).handle
+                )
+                call_resp = bounded_stub.CallFunction(
+                    worker_pb2.CallFunctionRequest(
+                        session_id=bsid, handle=handle, input_handles=[h0]
+                    )
+                )
+                got_resp = bounded_stub.GetTensor(
+                    worker_pb2.GetTensorRequest(
+                        session_id=bsid, handle=call_resp.outputs[0].handle
+                    )
+                )
+                got = worker_server.bytes_to_tensor(
+                    got_resp.data,
+                    list(got_resp.tensor.shape),
+                    got_resp.tensor.dtype,
+                    torch.device("cpu"),
+                )
+                torch.testing.assert_close(got, x0 * scale + 1.0)
+                fn_obj = bounded_servicer._sessions[bsid].functions[handle]  # pyright: ignore[reportPrivateUsage]
+                self.assertIsInstance(fn_obj, worker_server._CompiledFunction)  # pyright: ignore[reportPrivateUsage]
+                assert isinstance(fn_obj, worker_server._CompiledFunction)  # pyright: ignore[reportPrivateUsage]
+                entry = fn_obj._compiled_entry  # pyright: ignore[reportPrivateUsage]
+                assert entry is not None and entry.forward_code is not None
+                return handle, entry.forward_code
+
+            with self.assertNoLogs("vxpu.worker_server", level="WARNING"):
+                h_fn0, code0 = define_and_call(2.0, "evict_0")
+                h_fn1, code1 = define_and_call(3.0, "evict_1")
+                graph_codes.extend([code0, code1])
+                self.assertGreaterEqual(
+                    len(dynamo_eval_frame._debug_get_cache_entry_list(code0)), 1  # pyright: ignore[reportPrivateUsage]
+                )
+                self.assertGreaterEqual(
+                    len(dynamo_eval_frame._debug_get_cache_entry_list(code1)), 1  # pyright: ignore[reportPrivateUsage]
+                )
+
+                # (a) LRU eviction while h_fn0 is still open keeps code0 compiled without recompiling.
+                _, code2 = define_and_call(4.0, "evict_2")
+                graph_codes.append(code2)
+                self.assertGreaterEqual(
+                    len(dynamo_eval_frame._debug_get_cache_entry_list(code0)), 1  # pyright: ignore[reportPrivateUsage]
+                )
+                self.assertGreaterEqual(
+                    len(dynamo_eval_frame._debug_get_cache_entry_list(code1)), 1  # pyright: ignore[reportPrivateUsage]
+                )
+                self.assertGreaterEqual(
+                    len(dynamo_eval_frame._debug_get_cache_entry_list(code2)), 1  # pyright: ignore[reportPrivateUsage]
+                )
+
+                unique_before_replay = counters["stats"]["unique_graphs"]
+                replay_resp = bounded_stub.CallFunction(
+                    worker_pb2.CallFunctionRequest(
+                        session_id=bsid, handle=h_fn0, input_handles=[h0]
+                    )
+                )
+                replay_got = bounded_stub.GetTensor(
+                    worker_pb2.GetTensorRequest(
+                        session_id=bsid, handle=replay_resp.outputs[0].handle
+                    )
+                )
+                torch.testing.assert_close(
+                    worker_server.bytes_to_tensor(
+                        replay_got.data,
+                        list(replay_got.tensor.shape),
+                        replay_got.tensor.dtype,
+                        torch.device("cpu"),
+                    ),
+                    x0 * 2.0 + 1.0,
+                )
+                self.assertEqual(counters["stats"]["unique_graphs"], unique_before_replay)
+
+                # (b) Freeing the evicted function releases code0's Dynamo cache immediately without gc.collect().
+                bounded_stub.FreeFunctions(
+                    worker_pb2.FreeFunctionsRequest(session_id=bsid, handles=[h_fn0])
+                )
+                self.assertEqual(
+                    len(dynamo_eval_frame._debug_get_cache_entry_list(code0)), 0  # pyright: ignore[reportPrivateUsage]
+                )
+                self.assertGreaterEqual(
+                    len(dynamo_eval_frame._debug_get_cache_entry_list(code1)), 1  # pyright: ignore[reportPrivateUsage]
+                )
+                self.assertGreaterEqual(
+                    len(dynamo_eval_frame._debug_get_cache_entry_list(code2)), 1  # pyright: ignore[reportPrivateUsage]
+                )
+
+                # (c) Freeing h_fn1 leaves code1 cached until LRU evicts it, which releases code1 immediately.
+                bounded_stub.FreeFunctions(
+                    worker_pb2.FreeFunctionsRequest(session_id=bsid, handles=[h_fn1])
+                )
+                self.assertGreaterEqual(
+                    len(dynamo_eval_frame._debug_get_cache_entry_list(code1)), 1  # pyright: ignore[reportPrivateUsage]
+                )
+                _, code3 = define_and_call(5.0, "evict_3")
+                graph_codes.append(code3)
+                self.assertEqual(
+                    len(dynamo_eval_frame._debug_get_cache_entry_list(code1)), 0  # pyright: ignore[reportPrivateUsage]
+                )
+                self.assertGreaterEqual(
+                    len(dynamo_eval_frame._debug_get_cache_entry_list(code2)), 1  # pyright: ignore[reportPrivateUsage]
+                )
+                self.assertGreaterEqual(
+                    len(dynamo_eval_frame._debug_get_cache_entry_list(code3)), 1  # pyright: ignore[reportPrivateUsage]
+                )
+        finally:
+            bounded_channel.close()
+            bounded_server.stop(grace=1)
+            bounded_servicer.close()
+
+        # (d) servicer.close() clears all remaining cached entries deterministically without gc.collect().
+        for code in graph_codes:
+            self.assertEqual(
+                len(dynamo_eval_frame._debug_get_cache_entry_list(code)), 0  # pyright: ignore[reportPrivateUsage]
+            )
 
     def test_cuda_event_stats_drain_without_stalls_or_double_count(self) -> None:
         sync_count = query_count = 0

@@ -36,7 +36,9 @@ import functools
 import gc
 import hashlib
 import importlib
+import itertools
 import json
+import linecache
 import logging
 import math
 import operator
@@ -46,12 +48,17 @@ import struct
 import tempfile
 import threading
 import time
+import types
 from typing import Literal, Protocol, TypeGuard, TypeVar
 import uuid
+import weakref
 import zipfile
 
 import grpc
 import torch
+from torch._C._dynamo.eval_frame import reset_code as _dynamo_reset_code
+from torch._dynamo.code_context import code_context as _dynamo_code_context
+from torch._dynamo.eval_frame import OptimizedModule as _OptimizedModule
 import torch._dynamo.exc as _dynamo_exc
 from torch.export.graph_signature import InputKind, OutputKind, TensorArgument
 from torch.fx.node import Argument as FxArgument
@@ -865,6 +872,16 @@ def _is_compiler_error(exc: Exception) -> bool:
     )
 
 
+@dataclass(frozen=True)
+class _CompiledOpGraph:
+    """Result of compiling a DefineFunction op graph."""
+
+    compiled: Callable[..., object]
+    backend: str
+    forward_code: types.CodeType | None = None
+    linecache_key: str | None = None
+
+
 @dataclass
 class _CompiledGraphCacheEntry:
     """Shared compiled op-graph callable cached across TensorWorker sessions."""
@@ -872,13 +889,46 @@ class _CompiledGraphCacheEntry:
     key: tuple[str, str]
     compiled: Callable[..., object] | None
     backend: str
+    forward_code: types.CodeType | None = None
+    linecache_key: str | None = None
     lock: threading.Lock = field(default_factory=threading.Lock)
     warmed: bool = False
     on_invalidate: Callable[[_CompiledGraphCacheEntry], None] | None = None
+    _ref_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+    _holders: int = 1
+
+    def acquire_holder(self) -> None:
+        """Records an additional cache or _CompiledFunction holder for this entry."""
+        with self._ref_lock:
+            self._holders += 1
+
+    def release_holder(self) -> None:
+        """Drops one holder and releases Dynamo cache state when the last holder leaves."""
+        code: types.CodeType | None = None
+        linecache_key: str | None = None
+        with self._ref_lock:
+            self._holders -= 1
+            if self._holders != 0:
+                return
+            code = self.forward_code
+            linecache_key = self.linecache_key
+            self.forward_code = None
+            self.linecache_key = None
+            self.compiled = None
+            self.warmed = False
+            self.on_invalidate = None
+        if code is not None:
+            _release_compiled_code(code, linecache_key=linecache_key)
 
     def invalidate(self) -> None:
-        """Clears the compiled callable and evicts this entry from its owning cache."""
+        """Clears the compiled callable and evicts this entry from its owning cache.
+
+        Dynamo cache state stays intact until release_holder() sees zero active
+        holders so in-flight CallFunction executions on other sessions cannot
+        race with _dynamo_reset_code.
+        """
         self.compiled = None
+        self.warmed = False
         cb = self.on_invalidate
         self.on_invalidate = None
         if cb is not None:
@@ -915,49 +965,73 @@ class _CompiledGraphCache:
             return None
         key = _compiled_graph_cache_key(fn, device)
         if self._max_entries == 0:
-            compiled, backend = _compile_op_graph(
+            compiled_graph = _compile_op_graph(
                 fn, device, inductor_cache_dir=self._inductor_cache_dir
             )
-            if compiled is None:
+            if compiled_graph is None:
                 return None
-            return _CompiledGraphCacheEntry(key=key, compiled=compiled, backend=backend)
-
-        with self._lock:
-            existing = self._entries.get(key)
-            if existing is not None and existing.compiled is not None:
-                self._entries.move_to_end(key)
-                return existing
-            if existing is not None:
-                del self._entries[key]
-
-            compiled, backend = _compile_op_graph(
-                fn, device, inductor_cache_dir=self._inductor_cache_dir
-            )
-            if compiled is None:
-                return None
-
-            entry = _CompiledGraphCacheEntry(
+            return _CompiledGraphCacheEntry(
                 key=key,
-                compiled=compiled,
-                backend=backend,
-                on_invalidate=self.evict,
+                compiled=compiled_graph.compiled,
+                backend=compiled_graph.backend,
+                forward_code=compiled_graph.forward_code,
+                linecache_key=compiled_graph.linecache_key,
             )
-            self._entries[key] = entry
-            self._entries.move_to_end(key)
-            while len(self._entries) > self._max_entries:
-                self._entries.popitem(last=False)
+
+        evicted: list[_CompiledGraphCacheEntry] = []
+        try:
+            with self._lock:
+                existing = self._entries.get(key)
+                if existing is not None and existing.compiled is not None:
+                    existing.acquire_holder()
+                    self._entries.move_to_end(key)
+                    return existing
+                if existing is not None:
+                    del self._entries[key]
+                    evicted.append(existing)
+
+                compiled_graph = _compile_op_graph(
+                    fn, device, inductor_cache_dir=self._inductor_cache_dir
+                )
+                if compiled_graph is None:
+                    return None
+
+                entry = _CompiledGraphCacheEntry(
+                    key=key,
+                    compiled=compiled_graph.compiled,
+                    backend=compiled_graph.backend,
+                    forward_code=compiled_graph.forward_code,
+                    linecache_key=compiled_graph.linecache_key,
+                    on_invalidate=self.evict,
+                    _holders=2,
+                )
+                self._entries[key] = entry
+                self._entries.move_to_end(key)
+                while len(self._entries) > self._max_entries:
+                    _, dropped = self._entries.popitem(last=False)
+                    evicted.append(dropped)
             return entry
+        finally:
+            for dropped in evicted:
+                dropped.release_holder()
 
     def evict(self, entry: _CompiledGraphCacheEntry) -> None:
         """Removes entry from the cache when it is still the active entry for its key."""
+        removed = False
         with self._lock:
             if self._entries.get(entry.key) is entry:
                 del self._entries[entry.key]
+                removed = True
+        if removed:
+            entry.release_holder()
 
     def clear(self) -> None:
-        """Removes all cached compiled entries."""
+        """Removes all cached compiled entries and drops the cache's holder on each."""
         with self._lock:
+            entries = list(self._entries.values())
             self._entries.clear()
+        for entry in entries:
+            entry.release_holder()
 
 
 @dataclass
@@ -982,6 +1056,13 @@ class _CompiledFunction:
     def num_outputs(self) -> int:
         return len(self.output_slots)
 
+    def _detach_compiled_entry(self) -> None:
+        entry = self._compiled_entry
+        if entry is None:
+            return
+        self._compiled_entry = None
+        entry.release_holder()
+
     def compile(
         self,
         compiled_cache: _CompiledGraphCache | None = None,
@@ -989,19 +1070,21 @@ class _CompiledFunction:
         inductor_cache_dir: str = "",
     ) -> None:
         """Compiles the op graph for self.device, reusing compiled_cache when provided."""
+        self._detach_compiled_entry()
         if compiled_cache is not None:
             self._compiled_entry = compiled_cache.get_or_compile(self, self.device)
             return
-        compiled, backend = _compile_op_graph(
+        compiled_graph = _compile_op_graph(
             self, self.device, inductor_cache_dir=inductor_cache_dir
         )
-        if compiled is None:
-            self._compiled_entry = None
+        if compiled_graph is None:
             return
         self._compiled_entry = _CompiledGraphCacheEntry(
             key=_compiled_graph_cache_key(self, self.device),
-            compiled=compiled,
-            backend=backend,
+            compiled=compiled_graph.compiled,
+            backend=compiled_graph.backend,
+            forward_code=compiled_graph.forward_code,
+            linecache_key=compiled_graph.linecache_key,
         )
 
     def validate_inputs(
@@ -1044,7 +1127,7 @@ class _CompiledFunction:
     ) -> list[worker_memory.ResidentTensor]:
         entry = self._compiled_entry
         if entry is None or entry.compiled is None:
-            self._compiled_entry = None
+            self._detach_compiled_entry()
             return execute_function(self, inputs)
         self.validate_inputs(inputs)
         return self._execute_compiled(entry, inputs)
@@ -1070,7 +1153,7 @@ class _CompiledFunction:
                 entry.backend,
                 exc,
             )
-            self._compiled_entry = None
+            self._detach_compiled_entry()
             return outputs
 
         ran_cold = False
@@ -1079,7 +1162,7 @@ class _CompiledFunction:
             with entry.lock:
                 compiled = entry.compiled
                 if compiled is None:
-                    self._compiled_entry = None
+                    self._detach_compiled_entry()
                     return execute_function(self, inputs)
                 if not entry.warmed:
                     try:
@@ -1095,7 +1178,7 @@ class _CompiledFunction:
         if not ran_cold:
             compiled = entry.compiled
             if compiled is None:
-                self._compiled_entry = None
+                self._detach_compiled_entry()
                 return execute_function(self, inputs)
             try:
                 with torch.no_grad():
@@ -1129,7 +1212,7 @@ class _CompiledFunction:
         if entry is not None:
             if entry.compiled is not None:
                 return _execute_all_inputs_with_prefetch(self, input_handles, prefetcher, input_skeys)
-            self._compiled_entry = None
+            self._detach_compiled_entry()
         slots: list[_SlotValue] = [_EMPTY_SLOT] * self.num_slots
         loaded_inputs: set[int] = set()
         num_ops = len(self.ops)
@@ -1177,7 +1260,7 @@ class _CompiledFunction:
             slots.clear()
 
     def close(self) -> None:
-        self._compiled_entry = None
+        self._detach_compiled_entry()
 
 
 def _abort_if_protected(
@@ -2491,18 +2574,55 @@ def _arg_to_fx(arg: _CompiledArg, nodes: Sequence[torch.fx.Node]) -> FxArgument:
     raise TypeError(f"unsupported FX literal argument type {type(lit).__name__}")
 
 
+_op_graph_seq = itertools.count()
+
+
+def _release_compiled_code(
+    code: types.CodeType,
+    *,
+    linecache_key: str | None = None,
+) -> None:
+    """Clears TorchDynamo cache state for a compiled op-graph code object."""
+    _dynamo_reset_code(code)
+    if _dynamo_code_context.has_context(code):
+        _dynamo_code_context.pop_context(code)
+    if linecache_key:
+        linecache.cache.pop(linecache_key, None)
+
+
 class _OpGraphModule(torch.nn.Module):
-    """Wraps a generated FX GraphModule in a plain nn.Module so TorchDynamo always traces forward."""
+    """Wraps a generated FX GraphModule in a plain nn.Module with a unique forward code object.
+
+    Wrapping in a plain nn.Module ensures TorchDynamo traces forward even when
+    invoked under another active compilation context. Giving each instance a
+    distinct forward CodeType prevents distinct DefineFunction graphs from
+    sharing TorchDynamo's per-code-object recompile_limit.
+    """
 
     def __init__(self, graph_module: torch.fx.GraphModule) -> None:
         super().__init__()
         self._graph_module = graph_module
 
-    def forward(self, *args: torch.Tensor) -> object:
-        return self._graph_module(*args)
+        def _forward(*args: torch.Tensor) -> object:
+            return graph_module(*args)
+
+        code = _forward.__code__.replace(co_name=f"_op_graph_forward_{next(_op_graph_seq)}")
+        fn = types.FunctionType(
+            code,
+            _forward.__globals__,
+            code.co_name,
+            _forward.__defaults__,
+            _forward.__closure__,
+        )
+        self.forward_code: types.CodeType = code
+        gm_code: object = getattr(graph_module.forward, "__code__", None)
+        self.graph_linecache_key: str | None = (
+            gm_code.co_filename if isinstance(gm_code, types.CodeType) else None
+        )
+        self.forward = fn
 
 
-def _build_op_graph_module(fn: _CompiledFunction) -> torch.nn.Module:
+def _build_op_graph_module(fn: _CompiledFunction) -> _OpGraphModule:
     """Builds a straight-line nn.Module executing fn's validated operator DAG."""
     graph = torch.fx.Graph()
     nodes: list[torch.fx.Node] = [graph.placeholder(f"in_{i}") for i in range(fn.num_inputs)]
@@ -2571,18 +2691,19 @@ def _compile_op_graph(
     device: torch.device,
     *,
     inductor_cache_dir: str = "",
-) -> tuple[Callable[..., object] | None, str]:
+) -> _CompiledOpGraph | None:
     """Compiles a DefineFunction op graph with Inductor on CUDA/CPU or OpenXLA on XLA/TPU.
 
     Uses Inductor's default fusion mode without fixed-address CUDA graphs so
-    dynamic tensor handles never alias across calls. Returns (None, "") on
+    dynamic tensor handles never alias across calls. Returns None on
     compilation failure so CallFunction falls back cleanly to eager execution.
     """
     if not fn.ops:
-        return None, ""
+        return None
     backend_name = _compile_backend_for_device(device)
     if not backend_name:
-        return None, ""
+        return None
+    module: _OpGraphModule | None = None
     try:
         module = _build_op_graph_module(fn)
         if backend_name == "openxla":
@@ -2590,8 +2711,29 @@ def _compile_op_graph(
         else:
             _configure_inductor_cache(inductor_cache_dir)
             compiled = torch.compile(module, backend="inductor", fullgraph=True)
-        return compiled, backend_name
+        forward_code: types.CodeType | None = None
+        linecache_key: str | None = None
+        if isinstance(compiled, _OptimizedModule):
+            forward_code = module.forward_code
+            linecache_key = module.graph_linecache_key
+            weakref.finalize(
+                compiled,
+                _release_compiled_code,
+                forward_code,
+                linecache_key=linecache_key,
+            )
+        return _CompiledOpGraph(
+            compiled=compiled,
+            backend=backend_name,
+            forward_code=forward_code,
+            linecache_key=linecache_key,
+        )
     except Exception as exc:
+        if module is not None:
+            _release_compiled_code(
+                module.forward_code,
+                linecache_key=module.graph_linecache_key,
+            )
         _LOG.warning(
             "DefineFunction compilation failed; falling back to eager execution "
             "function=%s device=%s backend=%s error=%s",
@@ -2600,7 +2742,7 @@ def _compile_op_graph(
             backend_name,
             exc,
         )
-        return None, ""
+        return None
 
 
 def _run_function_ops(
@@ -3590,6 +3732,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                 context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(e))
             with session.lock:
                 if session.closed:
+                    fn.close()
                     context.abort(grpc.StatusCode.NOT_FOUND, f"session {session.session_id!r} not found")
                 handle = session.store_function(fn)
         return worker_pb2.DefineFunctionResponse(
