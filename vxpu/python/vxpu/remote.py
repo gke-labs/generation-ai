@@ -1035,11 +1035,13 @@ class RemoteSession:
         timeout: float,
         mesh_shape: Sequence[int] = (),
         mesh_axes: Sequence[str] = (),
+        model: str = "",
     ) -> None:
         mesh_proto: worker_pb2.MeshSpec | None = None
         if mesh_shape or mesh_axes:
             shape, axes, _ = xla_runtime.validate_mesh_spec(mesh_shape, mesh_axes)
             mesh_proto = worker_pb2.MeshSpec(shape=list(shape), axes=list(axes))
+        self.model: str = model
         self._timeout = timeout
         self._forward: client.PortForward | None = None
         spec = server_target.resolve_server_spec(router)
@@ -1077,7 +1079,7 @@ class RemoteSession:
                     forward.stop()
             raise
         try:
-            req = worker_pb2.CreateSessionRequest(device=device, mesh=mesh_proto)
+            req = worker_pb2.CreateSessionRequest(device=device, model=model, mesh=mesh_proto)
             resp = self._stub.CreateSession(req, timeout=timeout)
             self.session_id, self.remote_device = resp.session_id, resp.device
             self.mesh_shape: tuple[int, ...] = (
@@ -1817,8 +1819,14 @@ def enable(
     timeout: float = 300.0,
     mesh_shape: Sequence[int] = (),
     mesh_axes: Sequence[str] = (),
+    model: str = "",
 ) -> RemoteSession:
-    """Opens a remote TensorWorker session and activates PyTorch dispatch."""
+    """Opens a remote TensorWorker session and activates PyTorch dispatch.
+
+    Pass model as an optional advisory affinity hint naming a model or instance
+    key so vxpu-router can co-locate the session onto a ready serving pod
+    holding that model's weights.
+    """
     global _active_session
     disable()
     session = RemoteSession(
@@ -1829,6 +1837,7 @@ def enable(
         timeout=timeout,
         mesh_shape=mesh_shape,
         mesh_axes=mesh_axes,
+        model=model,
     )
     with _active_lock:
         _active_session = session

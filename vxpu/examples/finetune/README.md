@@ -15,7 +15,9 @@ vxpu.remote.save_model_weights(OUTPUT_ARTIFACT, export_tensors, files=metadata_f
 ```
 
 `vxpu.remote.enable()` opens a `TensorWorker` session through `vxpu-router` and
-installs PyTorch's `TorchDispatchMode`. Forward passes, autograd backward
+installs PyTorch's `TorchDispatchMode`. Pass `model=...` as an advisory
+affinity hint to co-locate the session onto a ready serving pod that already
+holds the base model's weights. Forward passes, autograd backward
 passes, gradient clipping, `AdamW` updates, and LoRA weight merging execute on
 the remote accelerator while the notebook runs on a GPU-less host. Calling
 `vxpu.remote.save_model_weights(...)` streams the merged `model.safetensors`
