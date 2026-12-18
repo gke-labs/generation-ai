@@ -1,0 +1,19 @@
+{
+  "title": "vxpu ask",
+  "command": "VXPU_SERVER=k8s:// vxpu ask --model google/gemma-4-E4B-it \"Explain weightless export in one sentence.\"",
+  "cols": 100,
+  "rows": 16,
+  "duration_ms": "259",
+  "events": [
+    {
+      "offset_ms": "71",
+      "stream": "TERMINAL_STREAM_STDOUT",
+      "text": "session on google/gemma-4-E4B-it ready in 0.0s\n"
+    },
+    {
+      "offset_ms": "253",
+      "stream": "TERMINAL_STREAM_STDOUT",
+      "text": "\n>>> Explain weightless export in one sentence.\nWeightless export traces the model's compute graph and records content-addressed weight references without copying gigabytes of parameters into the artifact.\n\n(24 tokens, 12.8 ms/token on the executor, 0.2s round trip)\n"
+    }
+  ]
+}
