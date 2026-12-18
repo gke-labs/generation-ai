@@ -927,6 +927,7 @@ def _cuda_shim(session: RemoteSession) -> Generator[None, None, None]:
             self.minor = 0
             self.total_memory = 0
             self.multi_processor_count = 0
+            self.gcnArchName = ""
 
     def _props(device: object = None) -> _RemoteDeviceProperties:
         return _RemoteDeviceProperties(_name(device))
@@ -1177,6 +1178,7 @@ class RemoteSession:
         num_inputs: int,
         ops: Sequence[worker_pb2.FunctionOp],
         output_slots: Sequence[int],
+        compile: bool = False,
     ) -> _FunctionHandle:
         self._require_open(flush=False)
         self._flush_fn_frees()
@@ -1186,6 +1188,7 @@ class RemoteSession:
             num_inputs=num_inputs,
             ops=list(ops),
             output_slots=list(output_slots),
+            compile=compile,
         )
         return _FunctionHandle(self, int(self._stub.DefineFunction(req, timeout=self._timeout).handle))
 
@@ -1928,6 +1931,20 @@ apply_autocast = _apply_autocast
 mutated_target = _mutated_target
 
 
+def make_backend(
+    *,
+    compile: bool = False,
+) -> Callable[[torch.fx.GraphModule, Sequence[object]], Callable[..., Any]]:
+    """Returns a TorchDynamo backend that lowers FX graphs into TensorWorker.DefineFunction.
+
+    When compile is True, the backend requests Inductor (CUDA/CPU) or OpenXLA
+    (XLA/TPU) compilation on TensorWorker.
+    """
+    from . import remote_compile
+
+    return remote_compile.make_backend(compile=compile)
+
+
 def backend(
     gm: torch.fx.GraphModule,
     example_inputs: Sequence[object],
@@ -1936,6 +1953,16 @@ def backend(
     from . import remote_compile
 
     return remote_compile.backend(gm, example_inputs)
+
+
+def compiled_backend(
+    gm: torch.fx.GraphModule,
+    example_inputs: Sequence[object],
+) -> Callable[..., Any]:
+    """TorchDynamo backend that lowers FX graphs and compiles them on TensorWorker."""
+    from . import remote_compile
+
+    return remote_compile.compiled_backend(gm, example_inputs)
 
 
 atexit.register(disable)

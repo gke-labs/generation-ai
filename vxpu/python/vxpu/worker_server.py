@@ -35,6 +35,7 @@ import functools
 import gc
 import importlib
 import json
+import logging
 import math
 import operator
 import os
@@ -49,11 +50,14 @@ import zipfile
 
 import grpc
 import torch
+import torch._dynamo.exc as _dynamo_exc
 from torch.export.graph_signature import InputKind, OutputKind, TensorArgument
+from torch.fx.node import Argument as FxArgument
 from torch.utils import _pytree as pytree
 
 from . import aoti, modelstore, mtls, plan, rehydrate, worker_memory, worker_pb2, worker_pb2_grpc, worker_stats, xla_runtime
 
+_LOG = logging.getLogger(__name__)
 MAX_MESSAGE_BYTES: int = 1024 * 1024 * 1024
 
 _OP_SEGMENT_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9_]+$")
@@ -847,7 +851,18 @@ class _SessionFunction(Protocol):
     def close(self) -> None: ...
 
 
-@dataclass(frozen=True)
+def _default_cpu_device() -> torch.device:
+    return torch.device("cpu")
+
+
+def _is_compiler_error(exc: Exception) -> bool:
+    """Reports whether exc originated from Dynamo or a compiler backend rather than user op execution."""
+    return isinstance(exc, _dynamo_exc.TorchDynamoException) and not isinstance(
+        exc, _dynamo_exc.TorchRuntimeError
+    )
+
+
+@dataclass
 class _CompiledFunction:
     name: str
     num_inputs: int
@@ -858,12 +873,21 @@ class _CompiledFunction:
     mutates_input_slots: tuple[int, ...] = ()
     aliased_output_indices: frozenset[int] = frozenset()
     output_origins: tuple[frozenset[int], ...] = ()
+    output_input_aliases: tuple[frozenset[int], ...] = ()
     input_alias_groups: tuple[frozenset[int], ...] = ()
     passthrough_input_slots: tuple[int, ...] = ()
+    device: torch.device = field(default_factory=_default_cpu_device)
+    _compiled: Callable[..., object] | None = None
+    _compile_backend: str = ""
+    _compiled_succeeded: bool = False
 
     @property
     def num_outputs(self) -> int:
         return len(self.output_slots)
+
+    def compile(self) -> None:
+        """Compiles the op graph for self.device with Inductor or OpenXLA."""
+        self._compiled, self._compile_backend = _compile_op_graph(self, self.device)
 
     def validate_inputs(
         self,
@@ -903,7 +927,38 @@ class _CompiledFunction:
         self,
         inputs: Sequence[worker_memory.ResidentTensor],
     ) -> list[worker_memory.ResidentTensor]:
-        return execute_function(self, inputs)
+        compiled = self._compiled
+        if compiled is None:
+            return execute_function(self, inputs)
+        self.validate_inputs(inputs)
+        try:
+            with torch.no_grad():
+                raw_out = compiled(*(entry.tensor for entry in inputs))
+        except Exception as exc:
+            if self._compiled_succeeded and self.mutates_input_slots and not _is_compiler_error(exc):
+                raise
+            outputs = execute_function(self, inputs)
+            _LOG.warning(
+                "DefineFunction compiled execution failed; falling back to eager execution "
+                "function=%s device=%s backend=%s error=%s",
+                self.name or "<unnamed>",
+                self.device,
+                self._compile_backend,
+                exc,
+            )
+            self._compiled = None
+            return outputs
+        self._compiled_succeeded = True
+        raw_outputs: Sequence[object] = (
+            raw_out if (_is_object_tuple(raw_out) or _is_object_list(raw_out)) else (raw_out,)
+        )
+        return _wrap_package_outputs(
+            self.name or "<unnamed>",
+            self.num_outputs,
+            raw_outputs,
+            inputs,
+            self.output_input_aliases,
+        )
 
     def execute_with_prefetch(
         self,
@@ -912,6 +967,8 @@ class _CompiledFunction:
         lookahead: int,
         input_skeys: set[worker_memory.StorageKey] | None,
     ) -> list[worker_memory.ResidentTensor]:
+        if self._compiled is not None:
+            return _execute_all_inputs_with_prefetch(self, input_handles, prefetcher, input_skeys)
         slots: list[_SlotValue] = [_EMPTY_SLOT] * self.num_slots
         loaded_inputs: set[int] = set()
         num_ops = len(self.ops)
@@ -959,7 +1016,7 @@ class _CompiledFunction:
             slots.clear()
 
     def close(self) -> None:
-        return None
+        self._compiled = None
 
 
 def _abort_if_protected(
@@ -2138,8 +2195,11 @@ def compile_function(
     aliased_outputs = frozenset(
         idx for idx, origins in enumerate(output_origins) if any(o < num_inputs for o in origins)
     )
+    output_input_aliases = tuple(
+        frozenset(o for o in origins if o < num_inputs) for origins in output_origins
+    )
     passthrough_inputs = tuple(dict.fromkeys(slot for slot in output_slots if slot < num_inputs))
-    return _CompiledFunction(
+    fn = _CompiledFunction(
         name=request.name,
         num_inputs=num_inputs,
         num_slots=num_slots,
@@ -2149,9 +2209,106 @@ def compile_function(
         mutates_input_slots=tuple(sorted(mutated_inputs)),
         aliased_output_indices=aliased_outputs,
         output_origins=output_origins,
+        output_input_aliases=output_input_aliases,
         input_alias_groups=input_alias_groups,
         passthrough_input_slots=passthrough_inputs,
+        device=device,
     )
+    if request.compile:
+        fn.compile()
+    return fn
+
+
+def _unpack_op_outputs(raw_out: object, expected: int) -> tuple[object, ...]:
+    if not (_is_object_tuple(raw_out) or _is_object_list(raw_out)):
+        raise ValueError(
+            f"expected tuple or list of length {expected}, got {type(raw_out).__name__}"
+        )
+    if len(raw_out) != expected:
+        raise ValueError(f"expected {expected} outputs, got {len(raw_out)}")
+    return tuple(raw_out)
+
+
+def _arg_to_fx(arg: _CompiledArg, nodes: Sequence[torch.fx.Node]) -> FxArgument:
+    if arg.slot is not None:
+        return nodes[arg.slot]
+    if arg.items is not None:
+        vals: list[FxArgument] = [_arg_to_fx(item, nodes) for item in arg.items]
+        return tuple(vals) if arg.is_tuple else vals
+    lit = arg.literal
+    if lit is None or isinstance(
+        lit,
+        (bool, int, float, str, torch.dtype, torch.device, torch.memory_format, torch.layout),
+    ):
+        return lit
+    raise TypeError(f"unsupported FX literal argument type {type(lit).__name__}")
+
+
+class _OpGraphModule(torch.nn.Module):
+    """Wraps a generated FX GraphModule in a plain nn.Module so TorchDynamo always traces forward."""
+
+    def __init__(self, graph_module: torch.fx.GraphModule) -> None:
+        super().__init__()
+        self._graph_module = graph_module
+
+    def forward(self, *args: torch.Tensor) -> object:
+        return self._graph_module(*args)
+
+
+def _build_op_graph_module(fn: _CompiledFunction) -> torch.nn.Module:
+    """Builds a straight-line nn.Module executing fn's validated operator DAG."""
+    graph = torch.fx.Graph()
+    nodes: list[torch.fx.Node] = [graph.placeholder(f"in_{i}") for i in range(fn.num_inputs)]
+    for op in fn.ops:
+        fx_args = tuple(_arg_to_fx(a, nodes) for a in op.args)
+        fx_kwargs = {k: _arg_to_fx(v, nodes) for k, v in op.kwargs}
+        node = graph.call_function(op.fn, args=fx_args, kwargs=fx_kwargs)
+        if op.unpack_outputs > 0:
+            unpacked = graph.call_function(_unpack_op_outputs, args=(node, op.unpack_outputs))
+            for offset in range(op.unpack_outputs):
+                nodes.append(graph.call_function(operator.getitem, args=(unpacked, offset)))
+        else:
+            nodes.append(node)
+    graph.output(tuple(nodes[slot] for slot in fn.output_slots))
+    graph.lint()
+    return _OpGraphModule(torch.fx.GraphModule(torch.nn.Module(), graph))
+
+
+def _compile_op_graph(
+    fn: _CompiledFunction,
+    device: torch.device,
+) -> tuple[Callable[..., object] | None, str]:
+    """Compiles a DefineFunction op graph with Inductor on CUDA/CPU or OpenXLA on XLA/TPU.
+
+    Uses Inductor's default fusion mode without fixed-address CUDA graphs so
+    dynamic tensor handles never alias across calls. Returns (None, "") on
+    compilation failure so CallFunction falls back cleanly to eager execution.
+    """
+    if not fn.ops:
+        return None, ""
+    if device.type in ("cpu", "cuda"):
+        backend_name = "inductor"
+    elif device.type == "xla":
+        backend_name = "openxla"
+    else:
+        return None, ""
+    try:
+        module = _build_op_graph_module(fn)
+        if backend_name == "openxla":
+            compiled: Callable[..., object] = xla_runtime.compile_module(module)
+        else:
+            compiled = torch.compile(module, backend="inductor", fullgraph=True)
+        return compiled, backend_name
+    except Exception as exc:
+        _LOG.warning(
+            "DefineFunction compilation failed; falling back to eager execution "
+            "function=%s device=%s backend=%s error=%s",
+            fn.name or "<unnamed>",
+            device,
+            backend_name,
+            exc,
+        )
+        return None, ""
 
 
 def _run_function_ops(

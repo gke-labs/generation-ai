@@ -24,6 +24,7 @@ import copy
 import gc
 import operator
 import unittest
+from unittest import mock
 
 import grpc
 import torch
@@ -76,6 +77,7 @@ class _CountingServicer(worker_server.TensorWorkerServicer):
         self.reject_define = False
         self.run_ops: list[str] = []
         self.define_ops: list[list[str]] = []
+        self.define_compiles: list[bool] = []
         self.call_handles: list[int] = []
         self.freed_functions: list[int] = []
         self.put_count = 0
@@ -84,6 +86,7 @@ class _CountingServicer(worker_server.TensorWorkerServicer):
     def reset_counts(self) -> None:
         self.run_ops.clear()
         self.define_ops.clear()
+        self.define_compiles.clear()
         self.call_handles.clear()
         self.freed_functions.clear()
         self.put_count = 0
@@ -113,6 +116,7 @@ class _CountingServicer(worker_server.TensorWorkerServicer):
         if self.reject_define:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, "injected DefineFunction rejection")
         self.define_ops.append([op.op for op in request.ops])
+        self.define_compiles.append(bool(request.compile))
         return super().DefineFunction(request, context)
 
     def CallFunction(
@@ -846,6 +850,106 @@ class TestRemoteCompileBackend(unittest.TestCase):
                 compiled_ug(torch.randn(2, 4, device="cuda", requires_grad=True))
             self.assertEqual(self.servicer.define_ops, [])
             self.assertEqual(self.servicer.call_handles, [])
+
+    def test_compiled_backend_inductor_parity_aot_training_and_fallback(self) -> None:
+        """Verifies compiled_backend / make_backend(compile=True) parity, AOT training, and fallback."""
+        _manual_seed(17)
+        real_compile: Callable[..., object] = getattr(torch, "compile")
+        inductor_calls = 0
+
+        def _spy_compile(*args: object, **kwargs: object) -> object:
+            nonlocal inductor_calls
+            if kwargs.get("backend") == "inductor":
+                inductor_calls += 1
+            return real_compile(*args, **kwargs)
+
+        with remote.enable(router=self.address, device="cpu"):
+            # 1. Default backend skips worker compilation; make_backend(compile=True) invokes it.
+            def chain(x: torch.Tensor, w: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+                return F.silu(x @ w + b) * 0.5 + b
+
+            x_cpu = torch.randn(3, 4)
+            w_cpu = torch.randn(4, 5)
+            b_cpu = torch.randn(5)
+            want = chain(x_cpu, w_cpu, b_cpu)
+
+            with (
+                mock.patch.object(torch, "compile", side_effect=_spy_compile),
+                self.assertNoLogs("vxpu.worker_server", level="WARNING"),
+            ):
+                eager_remote = torch.compile(chain, backend=remote.backend)
+                self.servicer.reset_counts()
+                with torch.no_grad():
+                    y_eager = eager_remote(x_cpu.to("cuda"), w_cpu.to("cuda"), b_cpu.to("cuda"))
+                self.assertEqual(self.servicer.define_compiles, [False])
+                self.assertEqual(inductor_calls, 0)
+                torch.testing.assert_close(y_eager.cpu(), want)
+
+                compiled_remote = torch.compile(chain, backend=remote.make_backend(compile=True))
+                self.servicer.reset_counts()
+                with torch.no_grad():
+                    y_comp1 = compiled_remote(x_cpu.to("cuda"), w_cpu.to("cuda"), b_cpu.to("cuda"))
+                    y_comp2 = compiled_remote(x_cpu.to("cuda"), w_cpu.to("cuda"), b_cpu.to("cuda"))
+                self.assertEqual(self.servicer.define_compiles, [True])
+                self.assertEqual(inductor_calls, 1)
+                self.assertEqual(self.servicer.run_ops, [])
+                self.assertEqual(len(self.servicer.call_handles), 2)
+                torch.testing.assert_close(y_comp1.cpu(), want)
+                torch.testing.assert_close(y_comp2.cpu(), want)
+
+                # 2. AOTAutograd forward+backward training with AdamW updates under compiled_backend.
+                base_model = nn.Sequential(nn.Linear(4, 8), nn.SiLU(), nn.Linear(8, 3))
+                ref_model = copy.deepcopy(base_model)
+                rem_model = copy.deepcopy(base_model).to("cuda")
+                ref_opt = torch.optim.AdamW(ref_model.parameters(), lr=1e-2)
+                rem_opt = torch.optim.AdamW(rem_model.parameters(), lr=1e-2)
+                compiled_train = torch.compile(rem_model, backend=remote.compiled_backend)
+
+                inductor_before_train = inductor_calls
+                self.servicer.reset_counts()
+                for step in range(2):
+                    bx = torch.randn(4, 4)
+                    bt = torch.randn(4, 3)
+
+                    ref_opt.zero_grad()
+                    ref_loss = F.mse_loss(ref_model(bx), bt)
+                    _backward(ref_loss)
+                    _opt_step(ref_opt)
+
+                    rem_opt.zero_grad()
+                    rem_loss = F.mse_loss(compiled_train(bx.to("cuda")), bt.to("cuda"))
+                    _backward(rem_loss)
+                    _opt_step(rem_opt)
+
+                    torch.testing.assert_close(rem_loss.cpu(), ref_loss, atol=1e-5, rtol=1e-4)
+                    if step == 0:
+                        self.assertEqual(self.servicer.define_compiles, [True, True])
+                        self.assertEqual(inductor_calls - inductor_before_train, 2)
+
+                self.assertEqual(len(self.servicer.call_handles), 4)
+                for p_rem, p_ref in zip(rem_model.parameters(), ref_model.parameters(), strict=True):
+                    torch.testing.assert_close(p_rem.cpu(), p_ref, atol=1e-5, rtol=1e-4)
+
+            # 3. Worker-side Inductor failure falls back cleanly to eager op replay.
+            def _fail_inductor(*args: object, **kwargs: object) -> object:
+                if kwargs.get("backend") == "inductor":
+                    raise RuntimeError("injected inductor toolchain error")
+                return real_compile(*args, **kwargs)
+
+            def simple_add(x: torch.Tensor) -> torch.Tensor:
+                return (x + 1.0) * 2.0
+
+            with (
+                mock.patch.object(torch, "compile", side_effect=_fail_inductor),
+                self.assertLogs("vxpu.worker_server", level="WARNING"),
+            ):
+                fb_remote = torch.compile(simple_add, backend=remote.compiled_backend)
+                self.servicer.reset_counts()
+                with torch.no_grad():
+                    y_fb = fb_remote(x_cpu.to("cuda"))
+            self.assertEqual(self.servicer.define_compiles, [True])
+            self.assertEqual(len(self.servicer.call_handles), 1)
+            torch.testing.assert_close(y_fb.cpu(), simple_add(x_cpu))
 
 
 if __name__ == "__main__":

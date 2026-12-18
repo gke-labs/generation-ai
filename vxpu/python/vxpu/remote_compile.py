@@ -436,6 +436,7 @@ def _lower_graph(
     meta_as_remote: bool,
     allow_empty_ops: bool,
     fn_name: str,
+    compile: bool = False,
 ) -> _LoweredPlan | None:
     placeholders = [n for n in gm.graph.nodes if n.op == "placeholder"]
     meta_values = [n.meta.get("example_value") for n in placeholders] if len(placeholders) == len(example_inputs) else [None] * len(example_inputs)
@@ -520,6 +521,7 @@ def _lower_graph(
                 num_inputs=num_inputs + num_captures,
                 ops=fn_ops,
                 output_slots=output_slots,
+                compile=compile,
             )
     except (_LoweringAbort, grpc.RpcError, ValueError, RuntimeError):
         return None
@@ -533,7 +535,12 @@ def _lower_graph(
 
 
 def _compile_aot_subgraph(
-    gm: torch.fx.GraphModule, example_inputs: Sequence[object], session: remote.RemoteSession, fn_name: str
+    gm: torch.fx.GraphModule,
+    example_inputs: Sequence[object],
+    session: remote.RemoteSession,
+    fn_name: str,
+    *,
+    compile: bool = False,
 ) -> Callable[..., Any]:
     fallback = _make_aot_fallback(gm, session)
     tensor_inputs = _resolve_aot_inputs(example_inputs)
@@ -541,7 +548,7 @@ def _compile_aot_subgraph(
         return fallback
     plan = _lower_graph(
         gm, example_inputs, session, tensor_inputs,
-        grad_enabled=False, meta_as_remote=True, allow_empty_ops=True, fn_name=fn_name,
+        grad_enabled=False, meta_as_remote=True, allow_empty_ops=True, fn_name=fn_name, compile=compile,
     )
     if plan is None:
         return fallback
@@ -549,13 +556,17 @@ def _compile_aot_subgraph(
 
 
 def _compile_aot(
-    gm: torch.fx.GraphModule, example_inputs: Sequence[object], session: remote.RemoteSession
+    gm: torch.fx.GraphModule,
+    example_inputs: Sequence[object],
+    session: remote.RemoteSession,
+    *,
+    compile: bool = False,
 ) -> Callable[..., Any]:
     def _fw(sub_gm: torch.fx.GraphModule, sub_in: Sequence[object]) -> Callable[..., Any]:
-        return _compile_aot_subgraph(sub_gm, sub_in, session, "aot_forward")
+        return _compile_aot_subgraph(sub_gm, sub_in, session, "aot_forward", compile=compile)
 
     def _bw(sub_gm: torch.fx.GraphModule, sub_in: Sequence[object]) -> Callable[..., Any]:
-        return _compile_aot_subgraph(sub_gm, sub_in, session, "aot_backward")
+        return _compile_aot_subgraph(sub_gm, sub_in, session, "aot_backward", compile=compile)
 
     patch_config: Callable[..., contextlib.AbstractContextManager[None]] = getattr(functorch_config, "patch")
     try:
@@ -568,20 +579,18 @@ def _compile_aot(
     return compiled
 
 
-def backend(gm: torch.fx.GraphModule, example_inputs: Sequence[object]) -> Callable[..., Any]:
-    """Lowers a TorchDynamo FX GraphModule into TensorWorker.DefineFunction callables.
-
-    When autograd is active and at least one remote input requires gradients,
-    delegates to PyTorch AOTAutograd to compile both forward and backward
-    subgraphs into TensorWorker functions. Unsupported ops, host transfers,
-    and mixed-session or non-remote inputs fall back cleanly to eager execution.
-    """
+def _run_backend(
+    gm: torch.fx.GraphModule,
+    example_inputs: Sequence[object],
+    *,
+    compile: bool,
+) -> Callable[..., Any]:
     session, tensor_inputs = _resolve_inputs(example_inputs)
     if session is None:
         return gm.forward
     grad_enabled = torch.is_grad_enabled()
     if grad_enabled and any(t.requires_grad for _, t in tensor_inputs):
-        return _compile_aot(gm, example_inputs, session)
+        return _compile_aot(gm, example_inputs, session, compile=compile)
 
     plan = _lower_graph(
         gm,
@@ -592,7 +601,39 @@ def backend(gm: torch.fx.GraphModule, example_inputs: Sequence[object]) -> Calla
         meta_as_remote=False,
         allow_empty_ops=False,
         fn_name="dynamo_graph",
+        compile=compile,
     )
     if plan is None:
         return gm.forward
     return _CompiledFXGraph(session=session, plan=plan, num_args=len(example_inputs), fallback=gm.forward)
+
+
+def make_backend(
+    *,
+    compile: bool = False,
+) -> Callable[[torch.fx.GraphModule, Sequence[object]], Callable[..., Any]]:
+    """Returns a TorchDynamo backend that lowers FX graphs into TensorWorker.DefineFunction.
+
+    When compile is True, the backend requests Inductor (CUDA/CPU) or OpenXLA
+    (XLA/TPU) compilation on TensorWorker.
+    """
+    def _backend(gm: torch.fx.GraphModule, example_inputs: Sequence[object]) -> Callable[..., Any]:
+        return _run_backend(gm, example_inputs, compile=compile)
+
+    return _backend
+
+
+def backend(gm: torch.fx.GraphModule, example_inputs: Sequence[object]) -> Callable[..., Any]:
+    """Lowers a TorchDynamo FX GraphModule into TensorWorker.DefineFunction callables.
+
+    When autograd is active and at least one remote input requires gradients,
+    delegates to PyTorch AOTAutograd to compile both forward and backward
+    subgraphs into TensorWorker functions. Unsupported ops, host transfers,
+    and mixed-session or non-remote inputs fall back cleanly to eager execution.
+    """
+    return _run_backend(gm, example_inputs, compile=False)
+
+
+def compiled_backend(gm: torch.fx.GraphModule, example_inputs: Sequence[object]) -> Callable[..., Any]:
+    """Lowers a TorchDynamo FX GraphModule and requests worker-side Inductor or OpenXLA compilation."""
+    return _run_backend(gm, example_inputs, compile=True)
