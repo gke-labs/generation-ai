@@ -1282,6 +1282,12 @@ class RemoteSession:
         """Flushes pending tensor frees and triggers a non-blocking step barrier."""
         self.sync(wait=False)
 
+    def stats(self) -> worker_pb2.GetSessionStatsResponse:
+        """Returns live tensor occupancy and per-function statistics for this session."""
+        self._require_open(flush=False)
+        req = worker_pb2.GetSessionStatsRequest(session_id=self.session_id)
+        return self._stub.GetSessionStats(req, timeout=self._timeout)
+
     def load_model_weights(
         self,
         artifact: str,
