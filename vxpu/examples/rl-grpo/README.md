@@ -15,20 +15,22 @@ three vXPU entry points:
 import vxpu
 
 vxpu.remote.enable(model=MODEL_ID)
-policy_fn = torch.compile(policy_module, backend=vxpu.remote.compiled_backend)
-# ... sample GRPO rollouts, score rewards on CPU, update LoRA weights, merge ...
+compiled_fn = torch.compile(module, backend=vxpu.remote.compiled_backend)
+# ... sample static-KV rollouts, score rewards on CPU, update LoRA weights, merge ...
 vxpu.remote.save_model_weights(OUTPUT_ARTIFACT, export_tensors, files=metadata_files)
 ```
 
 `vxpu.remote.enable(model=MODEL_ID)` opens a `TensorWorker` session through
 `vxpu-router` with an advisory model affinity hint so the router can co-locate
-the session on a serving pod that already holds the base weights. Passing
-`backend=vxpu.remote.compiled_backend` to `torch.compile(...)` lowers the
-policy forward/backward pass and `AdamW` step into compiled worker functions.
-Toggling the LoRA adapters off runs the reference policy KL pass over the same
-frozen `bfloat16` base weights in device memory without duplicating the model.
-Finally, `vxpu.remote.save_model_weights(...)` streams the merged
-`model.safetensors` blob directly from the worker into `modelstore`.
+the session on a serving pod that already holds the base weights. When
+`VXPU_RL_COMPILE=1`, `torch.compile(..., backend=vxpu.remote.compiled_backend)`
+lowers `StaticCache` rollout prefill and decode steps, frozen-reference
+log-probabilities, LoRA policy forward/backward passes, and `AdamW` updates
+into compiled `TensorWorker` functions. Toggling the LoRA adapters off runs the
+compiled reference KL pass over the same frozen `bfloat16` base weights in
+device memory without duplicating the model. Finally,
+`vxpu.remote.save_model_weights(...)` streams the merged `model.safetensors`
+blob directly from the worker into `modelstore`.
 
 ## Prerequisites
 
