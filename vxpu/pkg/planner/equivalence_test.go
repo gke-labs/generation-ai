@@ -1043,6 +1043,37 @@ func TestVerifyPlanEquivalence_GPU_LowerableOps(t *testing.T) {
 	}
 }
 
+func TestVerifyPlanEquivalence_GPU_PagedKV(t *testing.T) {
+	py, machineKind := requirePythonVxpu(t, true)
+	_, artDir := exportTinyQwen3MoeArtifact(t, t.Context(), py)
+
+	callSites, err := kernelplan.ReadCallSites(artDir)
+	if err != nil {
+		t.Fatalf("ReadCallSites: %v", err)
+	}
+	cat, err := kernelplan.DefaultKernelCatalog()
+	if err != nil {
+		t.Fatalf("DefaultKernelCatalog: %v", err)
+	}
+
+	wantOps := []string{"vxpu::paged_kv_write", "vxpu::paged_gqa_attention"}
+	var targets []gpuEquivalenceTarget
+	for _, target := range discoverGPUEquivalenceTargets(callSites, cat) {
+		if slices.Contains(wantOps, target.op) {
+			targets = append(targets, target)
+		}
+	}
+	if len(targets) != len(wantOps) {
+		t.Fatalf("discovered paged KV targets %+v, want ops %v", targets, wantOps)
+	}
+
+	for _, target := range targets {
+		t.Run(target.op, func(t *testing.T) {
+			runRealGPUOpEquivalenceTest(t, py, machineKind, artDir, target)
+		})
+	}
+}
+
 func TestVerifyPlanEquivalence_GPU_FullPlan(t *testing.T) {
 	py, machineKind := requirePythonVxpu(t, true)
 	ctx := t.Context()
