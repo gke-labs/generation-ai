@@ -14,19 +14,24 @@
 
 # pyright: strict
 
-"""SPIFFE mTLS credentials and caller-identity verification for Python gRPC servers."""
+"""SPIFFE mTLS credentials, caller-identity verification, and bootstrap helpers for Python gRPC servers."""
 
 from __future__ import annotations
 
+import argparse
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent import futures
 from dataclasses import dataclass
 from pathlib import Path
+import signal
 import ssl
 import sys
+import threading
 from typing import Protocol, TypeVar
 from urllib.parse import urlsplit, urlunsplit
 
 import grpc
+from grpc_health.v1 import health, health_pb2, health_pb2_grpc
 
 _SAN_OID_DER: bytes = b"\x55\x1d\x11"  # 2.5.29.17 (id-ce-subjectAltName)
 _PEM_BEGIN: str = "-----BEGIN CERTIFICATE-----"
@@ -238,3 +243,76 @@ def bind_port(server: grpc.Server, address: str, server_mtls: ServerMTLS | None)
     if server_mtls is not None:
         return server.add_secure_port(address, server_mtls.credentials)
     return server.add_insecure_port(address)
+
+
+def add_tls_argument(parser: argparse.ArgumentParser) -> None:
+    """Adds the standard --tls-dir flag for coordinator mTLS to parser."""
+    parser.add_argument(
+        "--tls-dir",
+        default="",
+        help="directory containing ca.crt, tls.crt, and tls.key for coordinator mTLS; empty serves plaintext",
+    )
+
+
+def new_grpc_server(
+    max_workers: int = 10,
+    max_message_bytes: int | None = None,
+    server_mtls: ServerMTLS | None = None,
+) -> grpc.Server:
+    """Creates a gRPC server with keepalive options, optional mTLS, and Health SERVING."""
+    # Clients ping to keep port-forward tunnels alive through long RPCs; accept them.
+    options: list[tuple[str, int]] = [
+        ("grpc.http2.min_recv_ping_interval_without_data_ms", 10000),
+        ("grpc.keepalive_permit_without_calls", 1),
+        ("grpc.http2.max_pings_without_data", 0),
+    ]
+    if max_message_bytes is not None:
+        options += [
+            ("grpc.max_receive_message_length", max_message_bytes),
+            ("grpc.max_send_message_length", max_message_bytes),
+        ]
+    server = grpc.server(
+        futures.ThreadPoolExecutor(max_workers=max_workers),
+        interceptors=[server_mtls.interceptor] if server_mtls is not None else None,
+        options=options,
+    )
+    health_servicer = health.HealthServicer()
+    health_servicer.set("", health_pb2.HealthCheckResponse.SERVING)
+    health_pb2_grpc.add_HealthServicer_to_server(health_servicer, server)  # pyright: ignore[reportUnknownMemberType]
+    return server
+
+
+def serve(
+    server: grpc.Server,
+    bind_addrs: Sequence[str],
+    server_mtls: ServerMTLS | None,
+    label: str,
+    ready_message: str,
+    on_close: Callable[[], None] | None = None,
+) -> None:
+    """Binds, starts, and runs a gRPC server until termination or SIGTERM/SIGINT."""
+    last_addr = ""
+    for addr in bind_addrs:
+        last_addr = addr
+        if bind_port(server, addr, server_mtls) != 0:
+            break
+    else:
+        if on_close is not None:
+            on_close()
+        raise RuntimeError(f"failed to bind {label} on {last_addr}")
+
+    prev = None
+    if threading.current_thread() is threading.main_thread():
+        prev = signal.signal(signal.SIGTERM, lambda _s, _f: sys.exit(0))
+    server.start()
+    print(ready_message, flush=True)
+    try:
+        server.wait_for_termination()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.stop(0)
+        if prev is not None:
+            signal.signal(signal.SIGTERM, prev)
+        if on_close is not None:
+            on_close()

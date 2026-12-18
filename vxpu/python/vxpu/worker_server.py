@@ -28,7 +28,6 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
-from concurrent import futures
 import contextlib
 import ctypes
 from dataclasses import dataclass, field, replace
@@ -49,12 +48,11 @@ import uuid
 import zipfile
 
 import grpc
-from grpc_health.v1 import health, health_pb2, health_pb2_grpc
 import torch
 from torch.export.graph_signature import InputKind, OutputKind, TensorArgument
 from torch.utils import _pytree as pytree
 
-from . import aoti, modelstore, mtls, plan, worker_memory, worker_pb2, worker_pb2_grpc, worker_stats, xla_runtime
+from . import aoti, modelstore, mtls, plan, rehydrate, worker_memory, worker_pb2, worker_pb2_grpc, worker_stats, xla_runtime
 
 MAX_MESSAGE_BYTES: int = 1024 * 1024 * 1024
 
@@ -70,26 +68,8 @@ _T = TypeVar("_T")
 _DTYPES: dict[str, torch.dtype] = {
     name: val for name, val in vars(torch).items() if isinstance(val, torch.dtype)
 }
-_SAFETENSORS_DTYPES: dict[str, torch.dtype] = {
-    "F64": torch.float64,
-    "F32": torch.float32,
-    "F16": torch.float16,
-    "BF16": torch.bfloat16,
-    "I64": torch.int64,
-    "I32": torch.int32,
-    "I16": torch.int16,
-    "I8": torch.int8,
-    "U8": torch.uint8,
-    "U16": torch.uint16,
-    "U32": torch.uint32,
-    "U64": torch.uint64,
-    "BOOL": torch.bool,
-    "F8_E4M3": torch.float8_e4m3fn,
-    "F8_E5M2": torch.float8_e5m2,
-    "F8_E8M0": torch.float8_e8m0fnu,
-}
 _TORCH_TO_SAFETENSORS_DTYPE: dict[torch.dtype, str] = {
-    dtype: tag for tag, dtype in _SAFETENSORS_DTYPES.items()
+    dtype: tag for tag, dtype in rehydrate.DTYPES.items()
 }
 _MEMORY_FORMATS: dict[str, torch.memory_format] = {
     name: val for name, val in vars(torch).items() if isinstance(val, torch.memory_format)
@@ -683,11 +663,11 @@ def _inspect_safetensors_blob(
             if not _is_str_object_dict(entry_obj):
                 raise ValueError(f"weight blob {label}: invalid header entry for tensor {name!r}")
             dtype_tag = entry_obj.get("dtype")
-            if not isinstance(dtype_tag, str) or dtype_tag not in _SAFETENSORS_DTYPES:
+            if not isinstance(dtype_tag, str) or dtype_tag not in rehydrate.DTYPES:
                 raise ValueError(
                     f"weight blob {label}: unsupported dtype {dtype_tag!r} for tensor {name!r}"
                 )
-            dtype = _SAFETENSORS_DTYPES[dtype_tag]
+            dtype = rehydrate.DTYPES[dtype_tag]
             dims = _parse_nonneg_ints(
                 entry_obj.get("shape"), f"weight blob {label}: invalid shape for tensor {name!r}"
             )
@@ -2436,7 +2416,7 @@ def _compile_xla_exported_program(
     device: torch.device,
 ) -> Callable[..., object]:
     """Moves an ExportedProgram to XLA, lowers vxpu ops if present, and compiles with OpenXLA."""
-    from . import lower, rehydrate
+    from . import lower
 
     ep = rehydrate.move_exported_program(ep, device)
     embedded = [
@@ -3964,25 +3944,8 @@ def create_server(
         package_dir=package_dir,
         modelstore_url=modelstore_url,
     )
-    options = [
-        ("grpc.max_receive_message_length", MAX_MESSAGE_BYTES),
-        ("grpc.max_send_message_length", MAX_MESSAGE_BYTES),
-        ("grpc.http2.min_recv_ping_interval_without_data_ms", 10000),
-        ("grpc.keepalive_permit_without_calls", 1),
-        ("grpc.http2.max_pings_without_data", 0),
-    ]
-    interceptors = [server_mtls.interceptor] if server_mtls is not None else None
-    server = grpc.server(
-        futures.ThreadPoolExecutor(max_workers=max_workers),
-        interceptors=interceptors,
-        options=options,
-    )
+    server = mtls.new_grpc_server(max_workers, MAX_MESSAGE_BYTES, server_mtls)
     worker_pb2_grpc.add_TensorWorkerServicer_to_server(servicer, server)
-
-    health_servicer = health.HealthServicer()
-    health_servicer.set("", health_pb2.HealthCheckResponse.SERVING)
-    health_pb2_grpc.add_HealthServicer_to_server(health_servicer, server)  # pyright: ignore[reportUnknownMemberType]
-
     return server, servicer
 
 
@@ -4076,11 +4039,7 @@ def main() -> None:
         default=3600,
         help="seconds to retain an idle session before evicting its tensors",
     )
-    parser.add_argument(
-        "--tls-dir",
-        default="",
-        help="directory containing ca.crt, tls.crt, and tls.key for coordinator mTLS; empty serves plaintext",
-    )
+    mtls.add_tls_argument(parser)
     parser.add_argument(
         "--modelstore",
         default="",
@@ -4090,9 +4049,7 @@ def main() -> None:
     args = parser.parse_args()
 
     swap_config = swap_config_from_args(args)
-    server_mtls: mtls.ServerMTLS | None = (
-        mtls.load_server_mtls(args.tls_dir) if args.tls_dir else None
-    )
+    server_mtls = mtls.load_server_mtls(args.tls_dir) if args.tls_dir else None
     package_dir: str = args.package_dir or plan.env_text("VXPU_AOTI_CACHE_DIR", "")[0]
     server, servicer = create_server(
         device=args.device,
@@ -4104,18 +4061,11 @@ def main() -> None:
         modelstore_url=args.modelstore,
     )
     bind_addr = f"{args.host}:{args.port}"
-    port = mtls.bind_port(server, bind_addr, server_mtls)
-    if port == 0:
-        raise RuntimeError(f"failed to bind tensor worker on {bind_addr}")
-    server.start()
-    print(
+    mtls.serve(
+        server, (bind_addr,), server_mtls, "tensor worker",
         f"[vxpu] worker serving on {bind_addr} (device={servicer.default_device_label}, mtls={server_mtls is not None})",
-        flush=True,
+        on_close=servicer.close,
     )
-    try:
-        server.wait_for_termination()
-    finally:
-        servicer.close()
 
 
 if __name__ == "__main__":

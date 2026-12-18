@@ -17,14 +17,13 @@
 """Tests for vxpu.mtls server credentials and coordinator SPIFFE interceptor."""
 
 from collections.abc import Mapping, Sequence
-from concurrent import futures
 import os
 import subprocess
 import tempfile
 import unittest
 
 import grpc
-from grpc_health.v1 import health, health_pb2, health_pb2_grpc
+from grpc_health.v1 import health_pb2
 
 from . import mtls
 
@@ -242,13 +241,7 @@ class ServerMTLSTest(unittest.TestCase):
             self.assertEqual(server_mtls.identity, "spiffe://cluster.local/ns/default/sa/vxpu-agent")
             self.assertEqual(server_mtls.expected_coordinator, "spiffe://cluster.local/ns/default/sa/vxpu-router")
 
-            server = grpc.server(
-                futures.ThreadPoolExecutor(max_workers=4),
-                interceptors=[server_mtls.interceptor],
-            )
-            health_servicer = health.HealthServicer()
-            health_servicer.set("", health_pb2.HealthCheckResponse.SERVING)
-            health_pb2_grpc.add_HealthServicer_to_server(health_servicer, server)  # pyright: ignore[reportUnknownMemberType]
+            server = mtls.new_grpc_server(max_workers=4, server_mtls=server_mtls)
             port = mtls.bind_port(server, "127.0.0.1:0", server_mtls)
             self.assertGreater(port, 0)
             server.start()
