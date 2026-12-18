@@ -762,6 +762,18 @@ def is_host_transfer(session: RemoteSession, func: Any, args: tuple[object, ...]
     return False
 
 
+def _unavailable_remote_indexing(session: RemoteSession, func: object, args: tuple[object, ...]) -> bool:
+    """Returns True when indexing a raw remote-device FakeTensor would fail without a local device."""
+    if func not in (torch.Tensor.__getitem__, torch.Tensor.__setitem__):
+        return False
+    if not (args and isinstance(args[0], torch.Tensor) and not isinstance(args[0], RemoteTensor)):
+        return False
+    dev_type = args[0].device.type
+    if dev_type != session.device.type:
+        return False
+    return (dev_type == "cuda" and session.cuda_shimmed) or dev_type == "xla"
+
+
 class _RemoteFunctionMode(TorchFunctionMode):
     def __init__(self, session: RemoteSession) -> None:
         super().__init__()
@@ -772,8 +784,10 @@ class _RemoteFunctionMode(TorchFunctionMode):
     ) -> object:
         kw = dict(kwargs) if kwargs else {}
         if torch.compiler.is_compiling():
-            if (func in (torch.tensor, torch.as_tensor) and kw.get("device") is not None) or is_host_transfer(
-                self._session, func, args, kw
+            if (
+                (func in (torch.tensor, torch.as_tensor) and kw.get("device") is not None)
+                or is_host_transfer(self._session, func, args, kw)
+                or _unavailable_remote_indexing(self._session, func, args)
             ):
                 return _call_eager_tf_disabled(self, func, args, kw)
             args, kw = _apply_autocast(func, args, kw)
@@ -1120,9 +1134,11 @@ def _cuda_shim(session: RemoteSession) -> Generator[None, None, None]:
         setattr(cuda_random, k, rng_overrides[k])
     for k, v in accel_overrides.items():
         setattr(torch.accelerator, k, v)
+    session.cuda_shimmed = True
     try:
         yield
     finally:
+        session.cuda_shimmed = False
         for k, v in saved.items():
             setattr(torch.cuda, k, v)
         for k, v in saved_rng.items():
@@ -1170,6 +1186,7 @@ class RemoteSession:
         self._pending_frees: collections.deque[int] = collections.deque()
         self._pending_fn_frees: collections.deque[int] = collections.deque()
         self._recorder: _StepRecorder | None = None
+        self.cuda_shimmed: bool = False
         self._closed, self._stack = False, contextlib.ExitStack()
         channel: grpc.Channel | None = None
         try:
@@ -1397,11 +1414,38 @@ class RemoteSession:
         """Flushes pending tensor frees and triggers a non-blocking step barrier."""
         self.sync(wait=False)
 
-    def stats(self) -> worker_pb2.GetSessionStatsResponse:
-        """Returns live tensor occupancy and per-function statistics for this session."""
+    def stats(self) -> SessionStats:
+        """Returns live handle counts, tier occupancy, and CallFunction stats for this session."""
         self._require_open(flush=False)
+        self.flush_frees()
         req = worker_pb2.GetSessionStatsRequest(session_id=self.session_id)
-        return self._stub.GetSessionStats(req, timeout=self._timeout)
+        resp = self._stub.GetSessionStats(req, timeout=self._timeout)
+        return SessionStats(
+            session_id=resp.session_id,
+            device=resp.device,
+            live_tensors=int(resp.live_tensors),
+            live_functions=int(resp.live_functions),
+            tiers=tuple(
+                TierOccupancy(
+                    tier=t.tier,
+                    handle_count=int(t.handle_count),
+                    bytes=int(t.bytes),
+                )
+                for t in resp.tiers
+            ),
+            functions=tuple(
+                FunctionStats(
+                    handle=int(fn.handle),
+                    name=fn.name,
+                    call_count=int(fn.call_count),
+                    total_ms=float(fn.total_ms),
+                    mean_ms=float(fn.mean_ms),
+                    last_ms=float(fn.last_ms),
+                    freed=bool(fn.freed),
+                )
+                for fn in resp.functions
+            ),
+        )
 
     def load_model_weights(
         self,
@@ -1994,6 +2038,48 @@ def sync(wait: bool = True) -> None:
 def mark_step() -> None:
     """Triggers a non-blocking step barrier on the active remote session."""
     sync(wait=False)
+
+
+@dataclass(frozen=True)
+class FunctionStats:
+    """Per-function CallFunction execution statistics for a remote session."""
+
+    handle: int
+    name: str
+    call_count: int
+    total_ms: float
+    mean_ms: float
+    last_ms: float
+    freed: bool
+
+
+@dataclass(frozen=True)
+class TierOccupancy:
+    """Live tensor handle count and byte occupancy for one worker residency tier."""
+
+    tier: str
+    handle_count: int
+    bytes: int
+
+
+@dataclass(frozen=True)
+class SessionStats:
+    """Live handle counts, tier occupancy, and CallFunction stats for a remote session."""
+
+    session_id: str
+    device: str
+    live_tensors: int
+    live_functions: int
+    tiers: tuple[TierOccupancy, ...]
+    functions: tuple[FunctionStats, ...]
+
+
+def stats() -> SessionStats:
+    """Returns live handle counts, tier occupancy, and CallFunction stats for the active session."""
+    session = active_session()
+    if session is None:
+        raise RuntimeError("no active remote session")
+    return session.stats()
 
 
 def shard(tensor: torch.Tensor, partition_spec: Sequence[str | None]) -> RemoteTensor:

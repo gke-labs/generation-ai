@@ -956,6 +956,68 @@ class TestRemoteCompileBackend(unittest.TestCase):
             self.assertEqual(len(self.servicer.call_handles), 1)
             torch.testing.assert_close(y_fb.cpu(), simple_add(x_cpu))
 
+        # 4. Indexing a factory tensor created with device="cuda" works without a local GPU,
+        # including on CUDA-linked wheels (torch.version.cuda != None) with CUDA_VISIBLE_DEVICES="".
+        torch.compiler.reset()
+        with (
+            mock.patch.object(torch.version, "cuda", "13.0"),
+            mock.patch.object(torch.cuda, "is_available", return_value=False),
+            remote.enable(router=self.address, device="cpu") as sess_no_gpu,
+        ):
+            self.assertTrue(sess_no_gpu.cuda_shimmed)
+
+            def arange_mask_add(x: torch.Tensor) -> torch.Tensor:
+                idx = torch.arange(x.shape[0], device=x.device)[:, None]
+                return x + idx.to(x.dtype)
+
+            want_mask = arange_mask_add(x_cpu)
+            compiled_mask = torch.compile(arange_mask_add, backend=remote.compiled_backend)
+            with torch.no_grad():
+                got_mask = compiled_mask(x_cpu.to("cuda"))
+            torch.testing.assert_close(got_mask.cpu(), want_mask)
+
+            # 5. Grad-enabled SDPA with a boolean mask compiles both forward and backward
+            # with device-agnostic math ops and rewrites AOTAutograd's CPU scalar_tensor.
+            _manual_seed(31)
+            q_ref = torch.randn(2, 4, 8, 8, dtype=torch.bfloat16, requires_grad=True)
+            k_ref = torch.randn(2, 4, 8, 8, dtype=torch.bfloat16, requires_grad=True)
+            v_ref = torch.randn(2, 4, 8, 8, dtype=torch.bfloat16, requires_grad=True)
+            mask_cpu = torch.tril(torch.ones(8, 8, dtype=torch.bool)).view(1, 1, 8, 8).expand(2, 1, 8, 8).clone()
+
+            def sdpa_bool_mask(
+                q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor
+            ) -> torch.Tensor:
+                return nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=mask, scale=0.25)
+
+            with torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.MATH):
+                want_out = sdpa_bool_mask(q_ref, k_ref, v_ref, mask_cpu)
+                _backward(want_out.sum())
+            assert q_ref.grad is not None and k_ref.grad is not None and v_ref.grad is not None
+
+            q_r = q_ref.detach().to("cuda").requires_grad_(True)
+            k_r = k_ref.detach().to("cuda").requires_grad_(True)
+            v_r = v_ref.detach().to("cuda").requires_grad_(True)
+            mask_r = mask_cpu.to("cuda")
+
+            self.servicer.reset_counts()
+            compiled_sdpa_grad = torch.compile(sdpa_bool_mask, backend=remote.compiled_backend)
+            got_out = compiled_sdpa_grad(q_r, k_r, v_r, mask_r)
+            self.assertEqual(self.servicer.run_ops, [])
+            self.assertEqual(len(self.servicer.call_handles), 1)
+            _backward(got_out.sum())
+            self.assertEqual(len(self.servicer.call_handles), 2)
+            all_ops = [op for ops in self.servicer.define_ops for op in ops]
+            self.assertFalse(any("_for_cpu" in op for op in all_ops), f"unexpected CPU-only op in {all_ops}")
+            self.assertFalse(
+                any("_for_cpu" in op for op in self.servicer.run_ops),
+                f"unexpected CPU-only fallback op in {self.servicer.run_ops}",
+            )
+            torch.testing.assert_close(got_out.cpu(), want_out.detach(), rtol=2e-2, atol=2e-2)
+            assert q_r.grad is not None and k_r.grad is not None and v_r.grad is not None
+            torch.testing.assert_close(q_r.grad.cpu(), q_ref.grad, rtol=2e-2, atol=2e-2)
+            torch.testing.assert_close(k_r.grad.cpu(), k_ref.grad, rtol=2e-2, atol=2e-2)
+            torch.testing.assert_close(v_r.grad.cpu(), v_ref.grad, rtol=2e-2, atol=2e-2)
+
     def _live_tensors(self, session_id: str) -> int:
         with grpc.insecure_channel(self.address) as channel:
             stub = worker_pb2_grpc.TensorWorkerStub(channel)

@@ -222,7 +222,10 @@ class _FXLowerer:
                 enc_pos, enc_kw = remote.rewrite_device_arg(func, enc_pos, enc_kw, self.session.device)
             elif target_dev is not None and not remote.is_remote_device(self.session, target_dev):
                 raise _LoweringAbort(f"non-remote target device {target_dev} in {op_name}")
-        elif self.meta_as_remote and target_dev is not None and target_dev.type == "meta":
+        elif self.meta_as_remote and target_dev is not None and (
+            target_dev.type == "meta"
+            or (op_name == "aten.scalar_tensor.default" and target_dev.type == "cpu")
+        ):
             enc_pos, enc_kw = remote.rewrite_device_arg(func, enc_pos, enc_kw, self.session.device)
         elif target_dev is None or not remote.is_remote_device(self.session, target_dev):
             raise _LoweringAbort(f"local host op {op_name}")
@@ -231,7 +234,10 @@ class _FXLowerer:
         enc_kwargs = tuple((k, self._encode_arg(v)) for k, v in enc_kw.items())
         u_args = cast(tuple[object, ...], self._unwrap_fake(args))
         u_kw = cast(dict[str, object], self._unwrap_fake(dict(kwargs)))
-        if (dev := remote.target_device(func, u_args, u_kw)) is not None and remote.is_remote_device(self.session, dev):
+        if (dev := remote.target_device(func, u_args, u_kw)) is not None and (
+            remote.is_remote_device(self.session, dev)
+            or (self.meta_as_remote and op_name == "aten.scalar_tensor.default" and dev.type == "cpu")
+        ):
             u_args, u_kw = remote.rewrite_device_arg(func, u_args, u_kw, torch.device("meta"))
 
         raw_mutated = remote.mutated_target(func, args, kwargs)
@@ -576,7 +582,10 @@ def _compile_aot(
 
     patch_config: Callable[..., contextlib.AbstractContextManager[None]] = getattr(functorch_config, "patch")
     try:
-        with patch_config(disable_guess_zero_tangent_for_mutated_input_subclass=True):
+        with (
+            patch_config(disable_guess_zero_tangent_for_mutated_input_subclass=True),
+            torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.MATH),
+        ):
             compiled: Callable[..., Any] = aot_autograd(
                 fw_compiler=_fw, bw_compiler=_bw, keep_inference_input_mutations=True
             )(gm, list(example_inputs))
