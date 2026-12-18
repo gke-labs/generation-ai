@@ -1449,6 +1449,28 @@ class TestRemoteFrontend(unittest.TestCase):
                 assert out_r["sum"] is not None
                 torch.testing.assert_close(out_r["sum"].cpu(), torch.tensor([12.0, 24.0]))
 
+    def test_session_stats_reports_tensors_and_functions(self) -> None:
+        with remote.enable(router=self.addr, device="cpu") as sess:
+            x = torch.arange(8, dtype=torch.float32).to("cuda")
+
+            @remote.capture(name="double_add")
+            def double_add(t: torch.Tensor) -> torch.Tensor:
+                return (t * 2.0) + 1.0
+
+            _ = double_add(x)
+            y = double_add(x)
+            st = sess.stats()
+            self.assertEqual(st, remote.stats())
+            self.assertEqual(st.session_id, sess.session_id)
+            self.assertGreaterEqual(st.live_tensors, 2)
+            self.assertEqual(st.live_functions, 1)
+            self.assertTrue(any(tier.handle_count >= 2 for tier in st.tiers))
+            self.assertEqual(len(st.functions), 1)
+            self.assertEqual(st.functions[0].name, "double_add")
+            self.assertEqual(st.functions[0].call_count, 1)
+            self.assertGreaterEqual(st.functions[0].total_ms, 0.0)
+            del y
+
 
 @unittest.skipUnless(_has_torch, "requires torch and grpc")
 class TestRemoteFrontendXLA(unittest.TestCase):

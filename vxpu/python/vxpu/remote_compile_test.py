@@ -956,6 +956,26 @@ class TestRemoteCompileBackend(unittest.TestCase):
             self.assertEqual(len(self.servicer.call_handles), 1)
             torch.testing.assert_close(y_fb.cpu(), simple_add(x_cpu))
 
+        # 4. Indexing a factory tensor created with device="cuda" works without a local GPU,
+        # including on CUDA-linked wheels (torch.version.cuda != None) with CUDA_VISIBLE_DEVICES="".
+        torch.compiler.reset()
+        with (
+            mock.patch.object(torch.version, "cuda", "13.0"),
+            mock.patch.object(torch.cuda, "is_available", return_value=False),
+            remote.enable(router=self.address, device="cpu") as sess_no_gpu,
+        ):
+            self.assertTrue(sess_no_gpu.cuda_shimmed)
+
+            def arange_mask_add(x: torch.Tensor) -> torch.Tensor:
+                idx = torch.arange(x.shape[0], device=x.device)[:, None]
+                return x + idx.to(x.dtype)
+
+            want_mask = arange_mask_add(x_cpu)
+            compiled_mask = torch.compile(arange_mask_add, backend=remote.compiled_backend)
+            with torch.no_grad():
+                got_mask = compiled_mask(x_cpu.to("cuda"))
+            torch.testing.assert_close(got_mask.cpu(), want_mask)
+
     def _live_tensors(self, session_id: str) -> int:
         with grpc.insecure_channel(self.address) as channel:
             stub = worker_pb2_grpc.TensorWorkerStub(channel)
