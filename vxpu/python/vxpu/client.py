@@ -26,21 +26,28 @@ chats with the model wherever the router placed it. Mirrors the Go CLI
 
 from collections.abc import Callable
 import json
+import logging
 import os
 import re
 import subprocess
 import threading
 import time
-from typing import Any, IO
+from typing import Any
 import weakref
 
 import grpc
 
 from . import plan, plan_pb2, server_target, vxpu_pb2, vxpu_pb2_grpc
 
+_LOG = logging.getLogger(__name__)
 MAX_MESSAGE_BYTES = 128 * 1024 * 1024
 ARTIFACT_FILES = ("manifest.json", "binding.json", "prefill.pt2",
                   "decode.pt2")
+_PORT_FORWARD_INITIAL_BACKOFF_S: float = 0.5
+_PORT_FORWARD_MAX_BACKOFF_S: float = 10.0
+_FORWARDING_RE: re.Pattern[str] = re.compile(
+    r"Forwarding from (?:127\.0\.0\.1|\[::1\]):(\d+)"
+)
 
 _FINISH_REASON_LABELS: dict[vxpu_pb2.FinishReason, str] = {
     vxpu_pb2.FINISH_REASON_UNSPECIFIED: "",
@@ -426,50 +433,228 @@ class Client:
         return list(resp.pieces), set(resp.special_token_ids)
 
 
-def _drain_stdout(stream: IO[str]) -> None:
-    """Drains a child process pipe until EOF so kubectl never blocks on a full pipe."""
-    try:
-        for _ in stream:
-            pass
-    except (OSError, ValueError):
-        pass
-    finally:
+def _wait_for_stop(stop_event: threading.Event, timeout: float) -> bool:
+    """Waits up to timeout seconds for stop_event to be set."""
+    return stop_event.wait(timeout)
+
+
+def _port_forward_cmd(
+    target: str,
+    local_port: int | None,
+    remote_port: int,
+    namespace: str | None,
+    context: str | None,
+) -> list[str]:
+    """Builds the kubectl port-forward command line for target and ports."""
+    port_spec = (
+        f"{local_port}:{remote_port}"
+        if local_port is not None
+        else f":{remote_port}"
+    )
+    cmd = ["kubectl", "port-forward", target, port_spec]
+    if namespace:
+        cmd += ["-n", namespace]
+    if context:
+        cmd.append(f"--context={context}")
+    return cmd
+
+
+class _PortForwardState:
+    """Mutable lifecycle state shared by PortForward, its supervisor thread, and its finalizer."""
+
+    def __init__(
+        self,
+        target: str,
+        remote_port: int,
+        namespace: str | None,
+        context: str | None,
+        process: subprocess.Popen[str],
+    ) -> None:
+        self.target: str = target
+        self.remote_port: int = remote_port
+        self.namespace: str | None = namespace
+        self.context: str | None = context
+        self.local_port: int | None = None
+        self.lock: threading.Lock = threading.Lock()
+        self.stop_event: threading.Event = threading.Event()
+        self.process: subprocess.Popen[str] | None = process
+        self.thread: threading.Thread | None = None
+
+
+def _stop_state(state: _PortForwardState) -> None:
+    """Stops supervision, terminates the active kubectl process, and closes its pipe."""
+    with state.lock:
+        state.stop_event.set()
+        proc = state.process
+        state.process = None
+        thread = state.thread
+        state.thread = None
+
+    if proc is not None:
         try:
-            stream.close()
+            if proc.poll() is None:
+                proc.kill()
         except OSError:
             pass
 
-
-def _terminate_process(
-    proc: subprocess.Popen[str],
-    drain_threads: list[threading.Thread] | None = None,
-) -> None:
-    """Kills and reaps a port-forward child process and closes its stdout pipe."""
-    try:
-        if proc.poll() is None:
-            proc.kill()
-    except OSError:
-        pass
-    try:
-        proc.wait()
-    except OSError:
-        pass
-    if drain_threads:
-        drain_threads[0].join(timeout=1.0)
-        if not drain_threads[0].is_alive():
+    if thread is not None and thread is not threading.current_thread():
+        thread.join(timeout=1.0)
+        if not thread.is_alive():
             return
-    if proc.stdout is not None:
+
+    if proc is not None:
         try:
-            proc.stdout.close()
+            proc.wait()
+        except OSError:
+            pass
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except (OSError, ValueError):
+                pass
+
+
+def _drain_and_reap_port_forward(
+    state: _PortForwardState,
+    proc: subprocess.Popen[str],
+    local_port: int,
+    awaiting_ready: bool,
+    backoff: float,
+) -> float:
+    """Drains one kubectl child until exit, reaps it, and returns the next backoff."""
+    ready = not awaiting_ready
+    output_tail: list[str] = []
+    stdout = proc.stdout
+    if stdout is not None:
+        try:
+            for line in stdout:
+                if not ready and not state.stop_event.is_set():
+                    stripped = line.strip()
+                    if stripped and len(output_tail) < 5:
+                        output_tail.append(stripped)
+                    m = _FORWARDING_RE.search(line)
+                    if m and int(m.group(1)) == local_port:
+                        ready = True
+                        backoff = _PORT_FORWARD_INITIAL_BACKOFF_S
+                        _LOG.info(
+                            "kubectl port-forward reconnected "
+                            "target=%s local_port=%d remote_port=%d",
+                            state.target,
+                            local_port,
+                            state.remote_port,
+                        )
         except (OSError, ValueError):
             pass
+        finally:
+            try:
+                stdout.close()
+            except OSError:
+                pass
+
+    returncode: int | None = None
+    try:
+        returncode = proc.wait()
+    except OSError:
+        pass
+    if proc.poll() is not None:
+        with state.lock:
+            if state.process is proc:
+                state.process = None
+    if state.stop_event.is_set():
+        return backoff
+
+    if not ready:
+        detail = "; ".join(output_tail)
+        _LOG.warning(
+            "kubectl port-forward restart exited before listening "
+            "target=%s local_port=%d remote_port=%d returncode=%s "
+            "backoff_s=%.2f detail=%s",
+            state.target,
+            local_port,
+            state.remote_port,
+            returncode,
+            backoff,
+            detail or "<none>",
+        )
+    else:
+        _LOG.warning(
+            "kubectl port-forward exited unexpectedly; restarting "
+            "target=%s local_port=%d remote_port=%d returncode=%s "
+            "backoff_s=%.2f",
+            state.target,
+            local_port,
+            state.remote_port,
+            returncode,
+            backoff,
+        )
+    return backoff
+
+
+def _supervise_port_forward(
+    state: _PortForwardState,
+    initial_proc: subprocess.Popen[str],
+) -> None:
+    """Drains kubectl output and restarts port-forward on the same local port on exit."""
+    local_port = state.local_port
+    assert local_port is not None
+    cmd = _port_forward_cmd(
+        state.target,
+        local_port,
+        state.remote_port,
+        state.namespace,
+        state.context,
+    )
+    proc: subprocess.Popen[str] | None = initial_proc
+    awaiting_ready = False
+    backoff = _PORT_FORWARD_INITIAL_BACKOFF_S
+
+    while True:
+        if proc is not None:
+            backoff = _drain_and_reap_port_forward(
+                state, proc, local_port, awaiting_ready, backoff
+            )
+            if state.stop_event.is_set():
+                return
+
+        if _wait_for_stop(state.stop_event, backoff):
+            return
+
+        next_backoff = min(backoff * 2.0, _PORT_FORWARD_MAX_BACKOFF_S)
+        try:
+            with state.lock:
+                if state.stop_event.is_set():
+                    return
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                )
+                state.process = proc
+        except OSError as exc:
+            proc = None
+            backoff = next_backoff
+            _LOG.warning(
+                "kubectl port-forward restart failed to launch "
+                "target=%s local_port=%d remote_port=%d error=%s backoff_s=%.2f",
+                state.target,
+                local_port,
+                state.remote_port,
+                exc,
+                backoff,
+            )
+            continue
+        awaiting_ready = True
+        backoff = next_backoff
 
 
 class PortForward:
-    """``kubectl port-forward`` to the router, as a context manager.
+    """Manages a supervised ``kubectl port-forward`` tunnel to the router.
 
-    For notebooks outside the cluster. Inside the cluster, connect to
-    the router Service directly (``vxpu-router:50051``).
+    Use this from notebooks or tools outside the cluster. Inside the cluster,
+    connect to the router Service directly at ``vxpu-router:50051``. A
+    background supervisor restarts ``kubectl`` on the same local port with
+    bounded exponential backoff if the child exits before ``stop()`` runs.
     """
 
     def __init__(
@@ -483,34 +668,45 @@ class PortForward:
         self.remote_port: int = remote_port
         self.namespace: str | None = namespace
         self.context: str | None = context
-        self.process: subprocess.Popen[str] | None = None
         self.address: str | None = None
+        self._state: _PortForwardState | None = None
         self._finalizer: Any = None
 
+    @property
+    def process(self) -> subprocess.Popen[str] | None:
+        """Returns the active kubectl child process, or None when stopped."""
+        state = self._state
+        if state is None:
+            return None
+        with state.lock:
+            return state.process
+
     def start(self) -> str:
-        if self.process is not None:
+        if self._state is not None:
             self.stop()
-        cmd = ["kubectl", "port-forward", self.target,
-               f":{self.remote_port}"]
-        if self.namespace:
-            cmd += ["-n", self.namespace]
-        if self.context:
-            cmd.append(f"--context={self.context}")
+        cmd = _port_forward_cmd(
+            self.target, None, self.remote_port, self.namespace, self.context
+        )
         try:
             proc = subprocess.Popen(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True)
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
         except OSError as e:
             raise RuntimeError(
                 f"port-forward to {self.target} failed to launch kubectl: {e}"
             ) from e
-        drain_threads: list[threading.Thread] = []
-        self.process = proc
-        self._finalizer = weakref.finalize(
-            self, _terminate_process, proc, drain_threads
+        state = _PortForwardState(
+            self.target,
+            self.remote_port,
+            self.namespace,
+            self.context,
+            proc,
         )
-        pattern = re.compile(
-            r"Forwarding from (?:127\.0\.0\.1|\[::1\]):(\d+)")
+        self._state = state
+        self._finalizer = weakref.finalize(self, _stop_state, state)
         output_lines: list[str] = []
         try:
             stdout = proc.stdout
@@ -519,17 +715,20 @@ class PortForward:
                 stripped = line.strip()
                 if stripped:
                     output_lines.append(stripped)
-                m = pattern.search(line)
+                m = _FORWARDING_RE.search(line)
                 if m:
-                    self.address = f"127.0.0.1:{m.group(1)}"
-                    drain = threading.Thread(
-                        target=_drain_stdout,
-                        args=(stdout,),
-                        name="vxpu-port-forward-drain",
+                    local_port = int(m.group(1))
+                    state.local_port = local_port
+                    self.address = f"127.0.0.1:{local_port}"
+                    supervisor = threading.Thread(
+                        target=_supervise_port_forward,
+                        args=(state, proc),
+                        name="vxpu-port-forward-supervisor",
                         daemon=True,
                     )
-                    drain.start()
-                    drain_threads.append(drain)
+                    supervisor.start()
+                    with state.lock:
+                        state.thread = supervisor
                     return self.address
                 if proc.poll() is not None:
                     break
@@ -547,12 +746,12 @@ class PortForward:
     def stop(self) -> None:
         finalizer = self._finalizer
         self._finalizer = None
-        proc = self.process
-        self.process = None
+        state = self._state
+        self._state = None
         if finalizer is not None:
             finalizer()
-        elif proc is not None:
-            _terminate_process(proc)
+        elif state is not None:
+            _stop_state(state)
 
     def __enter__(self) -> "PortForward":
         self.start()

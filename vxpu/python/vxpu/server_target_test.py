@@ -18,14 +18,18 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import gc
 import importlib.util
 import io
 import json
 import os
+import queue
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from typing import TYPE_CHECKING, Any
 import unittest
 from unittest import mock
@@ -430,17 +434,83 @@ class TestStartK8sPortForward(unittest.TestCase):
         self.assertEqual(calls, [("pod/router-0", 50055, "ml", "c1")])
 
 
+class _FakeStdout:
+    """Thread-safe line queue emulating a subprocess stdout pipe."""
+
+    def __init__(self) -> None:
+        self._queue: queue.Queue[str | None] = queue.Queue()
+        self.closed: bool = False
+
+    def feed(self, line: str) -> None:
+        self._queue.put(line)
+
+    def eof(self) -> None:
+        self._queue.put(None)
+
+    def __iter__(self) -> _FakeStdout:
+        return self
+
+    def __next__(self) -> str:
+        item = self._queue.get()
+        if item is None:
+            raise StopIteration
+        return item
+
+    def close(self) -> None:
+        self.closed = True
+        self._queue.put(None)
+
+
+class _FakePopen:
+    """Controllable subprocess.Popen stub synchronized through events."""
+
+    def __init__(
+        self,
+        initial_lines: Sequence[str] = (),
+        *,
+        exit_immediately: int | None = None,
+    ) -> None:
+        self.stdout: _FakeStdout = _FakeStdout()
+        self.returncode: int | None = None
+        self.kill_count: int = 0
+        self.wait_count: int = 0
+        self.killed: threading.Event = threading.Event()
+        self._exited: threading.Event = threading.Event()
+        for line in initial_lines:
+            self.stdout.feed(line)
+        if exit_immediately is not None:
+            self.emit_exit(exit_immediately)
+
+    def emit_exit(self, returncode: int = 1) -> None:
+        self.returncode = returncode
+        self.stdout.eof()
+        self._exited.set()
+
+    def poll(self) -> int | None:
+        return self.returncode
+
+    def kill(self) -> None:
+        self.kill_count += 1
+        if self.returncode is None:
+            self.returncode = -9
+        self.killed.set()
+        self.stdout.eof()
+        self._exited.set()
+
+    def wait(self, timeout: float | None = None) -> int:
+        self.wait_count += 1
+        self._exited.wait(timeout=timeout)
+        return self.returncode if self.returncode is not None else 0
+
+
 @unittest.skipUnless(_has_grpc, "requires grpc")
 class TestPortForwardAndClientDispatch(unittest.TestCase):
     def test_port_forward_passes_context_namespace_and_port(self) -> None:
         for ctx_name in ("prod-ctx", "--kubeconfig=/tmp/evil"):
             with self.subTest(context=ctx_name):
-                fake_proc = mock.MagicMock()
-                fake_stdout = io.StringIO(
-                    "Forwarding from 127.0.0.1:42123 -> 50052" + os.linesep
+                fake_proc = _FakePopen(
+                    ["Forwarding from 127.0.0.1:42123 -> 50052" + os.linesep]
                 )
-                fake_proc.stdout = fake_stdout
-                fake_proc.poll.return_value = None
 
                 with mock.patch(
                     "subprocess.Popen", return_value=fake_proc
@@ -453,7 +523,7 @@ class TestPortForwardAndClientDispatch(unittest.TestCase):
                     ) as pf:
                         self.assertEqual(pf.address, "127.0.0.1:42123")
                     self.assertIsNone(pf.process)
-                    self.assertTrue(fake_stdout.closed)
+                    self.assertTrue(fake_proc.stdout.closed)
                     # Finalizer was disarmed by stop(); GC must not kill/wait again.
                     del pf
                     gc.collect()
@@ -471,8 +541,221 @@ class TestPortForwardAndClientDispatch(unittest.TestCase):
                         stderr=subprocess.STDOUT,
                         text=True,
                     )
-                    fake_proc.kill.assert_called_once()
-                    fake_proc.wait.assert_called_once()
+                    self.assertEqual(fake_proc.kill_count, 1)
+                    self.assertEqual(fake_proc.wait_count, 1)
+
+    def test_port_forward_restarts_on_same_local_port_after_unexpected_exit(
+        self,
+    ) -> None:
+        proc1 = _FakePopen(
+            ["Forwarding from 127.0.0.1:42123 -> 50052" + os.linesep]
+        )
+        proc2 = _FakePopen(
+            ["Forwarding from 127.0.0.1:42123 -> 50052" + os.linesep]
+        )
+        cmds: list[list[str]] = []
+        restarted = threading.Event()
+
+        def fake_popen(cmd: list[str], **kwargs: Any) -> _FakePopen:
+            del kwargs
+            cmds.append(list(cmd))
+            if len(cmds) == 1:
+                return proc1
+            restarted.set()
+            return proc2
+
+        def instant_wait(stop_event: threading.Event, timeout: float) -> bool:
+            del timeout
+            return stop_event.is_set()
+
+        with (
+            mock.patch("subprocess.Popen", side_effect=fake_popen),
+            mock.patch.object(client, "_wait_for_stop", side_effect=instant_wait),
+            self.assertLogs("vxpu.client", level="WARNING") as logs,
+        ):
+            pf = client.PortForward(
+                "svc/my-router",
+                remote_port=50052,
+                namespace="ml-prod",
+                context="prod-ctx",
+            )
+            try:
+                self.assertEqual(pf.start(), "127.0.0.1:42123")
+                self.assertIs(pf.process, proc1)
+                proc1.emit_exit(returncode=1)
+                self.assertTrue(restarted.wait(timeout=5))
+                self.assertEqual(pf.address, "127.0.0.1:42123")
+                self.assertIs(pf.process, proc2)
+            finally:
+                pf.stop()
+
+        self.assertEqual(
+            cmds,
+            [
+                [
+                    "kubectl",
+                    "port-forward",
+                    "svc/my-router",
+                    ":50052",
+                    "-n",
+                    "ml-prod",
+                    "--context=prod-ctx",
+                ],
+                [
+                    "kubectl",
+                    "port-forward",
+                    "svc/my-router",
+                    "42123:50052",
+                    "-n",
+                    "ml-prod",
+                    "--context=prod-ctx",
+                ],
+            ],
+        )
+        self.assertTrue(proc1.stdout.closed)
+        self.assertEqual(proc1.wait_count, 1)
+        self.assertEqual(proc2.kill_count, 1)
+        self.assertEqual(proc2.wait_count, 1)
+        self.assertTrue(proc2.stdout.closed)
+        self.assertIsNone(pf.process)
+        self.assertTrue(
+            any("exited unexpectedly" in msg for msg in logs.output)
+        )
+
+    def test_port_forward_backoff_grows_caps_and_resets_after_reconnect(
+        self,
+    ) -> None:
+        proc_init = _FakePopen(
+            ["Forwarding from 127.0.0.1:42200 -> 50051" + os.linesep]
+        )
+        proc_final = _FakePopen(
+            ["Forwarding from 127.0.0.1:42200 -> 50051" + os.linesep]
+        )
+        outcomes: list[_FakePopen | BaseException] = [
+            proc_init,
+            _FakePopen(["lost connection" + os.linesep], exit_immediately=1),
+            OSError("kubectl exec failed"),
+            _FakePopen(exit_immediately=1),
+            _FakePopen(exit_immediately=1),
+            _FakePopen(exit_immediately=1),
+            _FakePopen(exit_immediately=1),
+            # Emits Forwarding from (resetting backoff), then exits unexpectedly.
+            _FakePopen(
+                ["Forwarding from 127.0.0.1:42200 -> 50051" + os.linesep],
+                exit_immediately=1,
+            ),
+            proc_final,
+        ]
+        waits: list[float] = []
+        final_started = threading.Event()
+        spawn_index = 0
+
+        def fake_popen(cmd: list[str], **kwargs: Any) -> _FakePopen:
+            nonlocal spawn_index
+            del cmd, kwargs
+            outcome = outcomes[spawn_index]
+            spawn_index += 1
+            if isinstance(outcome, BaseException):
+                raise outcome
+            if outcome is proc_final:
+                final_started.set()
+            return outcome
+
+        def record_wait(stop_event: threading.Event, timeout: float) -> bool:
+            waits.append(timeout)
+            return stop_event.is_set()
+
+        with (
+            mock.patch("subprocess.Popen", side_effect=fake_popen),
+            mock.patch.object(client, "_wait_for_stop", side_effect=record_wait),
+            self.assertLogs("vxpu.client", level="WARNING"),
+        ):
+            pf = client.PortForward("svc/my-router")
+            try:
+                self.assertEqual(pf.start(), "127.0.0.1:42200")
+                proc_init.emit_exit(returncode=1)
+                self.assertTrue(final_started.wait(timeout=5))
+                self.assertIs(pf.process, proc_final)
+            finally:
+                pf.stop()
+
+        self.assertEqual(waits, [0.5, 1.0, 2.0, 4.0, 8.0, 10.0, 10.0, 0.5])
+        self.assertEqual(proc_final.kill_count, 1)
+        self.assertTrue(proc_final.stdout.closed)
+        self.assertIsNone(pf.process)
+
+    def test_port_forward_stop_interrupts_backoff_and_gc_kills_restarted_child(
+        self,
+    ) -> None:
+        # Part 1: stop() interrupts an active backoff wait immediately and prevents restarts.
+        proc_backoff = _FakePopen(
+            ["Forwarding from 127.0.0.1:42300 -> 50051" + os.linesep]
+        )
+        entered_backoff = threading.Event()
+
+        def spy_wait(stop_event: threading.Event, timeout: float) -> bool:
+            entered_backoff.set()
+            return stop_event.wait(timeout)
+
+        with (
+            mock.patch("subprocess.Popen", return_value=proc_backoff) as popen,
+            mock.patch.object(client, "_PORT_FORWARD_INITIAL_BACKOFF_S", 10.0),
+            mock.patch.object(client, "_wait_for_stop", side_effect=spy_wait),
+            self.assertLogs("vxpu.client", level="WARNING"),
+        ):
+            pf = client.PortForward("svc/my-router")
+            self.assertEqual(pf.start(), "127.0.0.1:42300")
+            proc_backoff.emit_exit(returncode=1)
+            self.assertTrue(entered_backoff.wait(timeout=5))
+            started_stop = time.monotonic()
+            pf.stop()
+            elapsed = time.monotonic() - started_stop
+            self.assertLess(elapsed, 2.0)
+            self.assertEqual(popen.call_count, 1)
+            self.assertIsNone(pf.process)
+
+        # Part 2: GC finalization terminates the latest restarted child and prevents more restarts.
+        proc1 = _FakePopen(
+            ["Forwarding from 127.0.0.1:42301 -> 50051" + os.linesep]
+        )
+        proc2 = _FakePopen(
+            ["Forwarding from 127.0.0.1:42301 -> 50051" + os.linesep]
+        )
+        restarted = threading.Event()
+        spawn_count = 0
+
+        def spawn_pair(cmd: list[str], **kwargs: Any) -> _FakePopen:
+            nonlocal spawn_count
+            del cmd, kwargs
+            spawn_count += 1
+            if spawn_count == 1:
+                return proc1
+            restarted.set()
+            return proc2
+
+        def instant_wait(stop_event: threading.Event, timeout: float) -> bool:
+            del timeout
+            return stop_event.is_set()
+
+        with (
+            mock.patch("subprocess.Popen", side_effect=spawn_pair),
+            mock.patch.object(client, "_wait_for_stop", side_effect=instant_wait),
+            self.assertLogs("vxpu.client", level="WARNING"),
+        ):
+            pf_gc: client.PortForward | None = client.PortForward(
+                "svc/my-router"
+            )
+            self.assertEqual(pf_gc.start(), "127.0.0.1:42301")
+            proc1.emit_exit(returncode=1)
+            self.assertTrue(restarted.wait(timeout=5))
+            self.assertIs(pf_gc.process, proc2)
+            pf_gc = None
+            gc.collect()
+
+        self.assertTrue(proc2.killed.wait(timeout=5))
+        self.assertEqual(proc2.kill_count, 1)
+        self.assertTrue(proc2.stdout.closed)
+        self.assertEqual(spawn_count, 2)
 
     def test_port_forward_start_oserror_reports_launch_failure(self) -> None:
         with mock.patch(
@@ -553,16 +836,30 @@ class TestPortForwardAndClientDispatch(unittest.TestCase):
             "sys.stdout.write('x' * 200000); "
             "sys.stdout.flush()"
         )
+        spawned: list[subprocess.Popen[str]] = []
 
         def spawn_writer(*args: Any, **kwargs: Any) -> subprocess.Popen[str]:
             del args
-            return real_popen([sys.executable, "-c", script], **kwargs)
+            proc = real_popen([sys.executable, "-c", script], **kwargs)
+            spawned.append(proc)
+            return proc
 
-        with mock.patch("subprocess.Popen", side_effect=spawn_writer):
+        def wait_until_stopped(
+            stop_event: threading.Event, timeout: float
+        ) -> bool:
+            del timeout
+            return stop_event.wait(timeout=5.0)
+
+        with (
+            mock.patch("subprocess.Popen", side_effect=spawn_writer),
+            mock.patch.object(
+                client, "_wait_for_stop", side_effect=wait_until_stopped
+            ),
+        ):
             pf = client.PortForward("svc/my-router")
             addr = pf.start()
-            proc = pf.process
-            assert proc is not None
+            self.assertEqual(len(spawned), 1)
+            proc = spawned[0]
             stdout = proc.stdout
             assert stdout is not None
             try:
@@ -571,6 +868,7 @@ class TestPortForwardAndClientDispatch(unittest.TestCase):
                 self.assertEqual(proc.wait(timeout=5), 0)
             finally:
                 pf.stop()
+            self.assertEqual(len(spawned), 1)
             self.assertIsNone(pf.process)
             self.assertTrue(stdout.closed)
             # Finalizer was disarmed by stop(); GC must not fail or re-run it.
