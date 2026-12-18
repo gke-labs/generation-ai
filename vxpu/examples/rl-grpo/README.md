@@ -25,10 +25,10 @@ vxpu.remote.save_model_weights(OUTPUT_ARTIFACT, export_tensors, files=metadata_f
 the session on a serving pod that already holds the base weights. When
 `VXPU_RL_COMPILE=1`, `torch.compile(..., backend=vxpu.remote.compiled_backend)`
 lowers `StaticCache` rollout prefill and decode steps, frozen-reference
-log-probabilities, LoRA policy forward/backward passes, and `AdamW` updates
-into compiled `TensorWorker` functions. Toggling the LoRA adapters off runs the
-compiled reference KL pass over the same frozen `bfloat16` base weights in
-device memory without duplicating the model. Finally,
+log-probabilities, LoRA policy forward/backward passes, gradient clipping, and
+`AdamW` updates into compiled `TensorWorker` functions. Toggling the LoRA
+adapters off runs the compiled reference KL pass over the same frozen
+`bfloat16` base weights in device memory without duplicating the model. Finally,
 `vxpu.remote.save_model_weights(...)` streams the merged `model.safetensors`
 blob directly from the worker into `modelstore`.
 
@@ -72,7 +72,7 @@ Environment variables override the defaults:
 - `VXPU_RL_ARTIFACT`: target `modelstore` repository and tag (default
   `local/qwen2.5-0.5b-grpo:main`).
 - `VXPU_RL_STEPS`: number of GRPO optimization steps (default `20`).
-- `VXPU_RL_GROUP_SIZE`: number of rollouts sampled per prompt (default `4`).
+- `VXPU_RL_GROUP_SIZE`: number of rollouts sampled per prompt (default `8`).
 - `VXPU_RL_COMPILE`: set to `0` to disable `torch.compile` and run eager remote
   dispatch (default `1`).
 
