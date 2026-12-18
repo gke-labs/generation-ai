@@ -888,10 +888,16 @@ class _CompiledGraphCacheEntry:
 class _CompiledGraphCache:
     """Bounded thread-safe LRU cache of compiled DefineFunction op graphs."""
 
-    def __init__(self, max_entries: int = DEFAULT_MAX_COMPILED_FUNCTIONS) -> None:
+    def __init__(
+        self,
+        max_entries: int = DEFAULT_MAX_COMPILED_FUNCTIONS,
+        *,
+        inductor_cache_dir: str = "",
+    ) -> None:
         if max_entries < 0:
             raise ValueError(f"max_compiled_functions must be >= 0, got {max_entries}")
         self._max_entries: int = max_entries
+        self._inductor_cache_dir: str = inductor_cache_dir
         self._lock = threading.Lock()
         self._entries: OrderedDict[tuple[str, str], _CompiledGraphCacheEntry] = OrderedDict()
 
@@ -909,7 +915,9 @@ class _CompiledGraphCache:
             return None
         key = _compiled_graph_cache_key(fn, device)
         if self._max_entries == 0:
-            compiled, backend = _compile_op_graph(fn, device)
+            compiled, backend = _compile_op_graph(
+                fn, device, inductor_cache_dir=self._inductor_cache_dir
+            )
             if compiled is None:
                 return None
             return _CompiledGraphCacheEntry(key=key, compiled=compiled, backend=backend)
@@ -922,7 +930,9 @@ class _CompiledGraphCache:
             if existing is not None:
                 del self._entries[key]
 
-            compiled, backend = _compile_op_graph(fn, device)
+            compiled, backend = _compile_op_graph(
+                fn, device, inductor_cache_dir=self._inductor_cache_dir
+            )
             if compiled is None:
                 return None
 
@@ -972,12 +982,19 @@ class _CompiledFunction:
     def num_outputs(self) -> int:
         return len(self.output_slots)
 
-    def compile(self, compiled_cache: _CompiledGraphCache | None = None) -> None:
+    def compile(
+        self,
+        compiled_cache: _CompiledGraphCache | None = None,
+        *,
+        inductor_cache_dir: str = "",
+    ) -> None:
         """Compiles the op graph for self.device, reusing compiled_cache when provided."""
         if compiled_cache is not None:
             self._compiled_entry = compiled_cache.get_or_compile(self, self.device)
             return
-        compiled, backend = _compile_op_graph(self, self.device)
+        compiled, backend = _compile_op_graph(
+            self, self.device, inductor_cache_dir=inductor_cache_dir
+        )
         if compiled is None:
             self._compiled_entry = None
             return
@@ -2213,6 +2230,7 @@ def compile_function(
     device: torch.device,
     *,
     compiled_cache: _CompiledGraphCache | None = None,
+    inductor_cache_dir: str = "",
 ) -> _CompiledFunction:
     """Validates and compiles a DefineFunctionRequest into an executable op graph."""
     num_inputs = int(request.num_inputs)
@@ -2361,7 +2379,7 @@ def compile_function(
         device=device,
     )
     if request.compile:
-        fn.compile(compiled_cache)
+        fn.compile(compiled_cache, inductor_cache_dir=inductor_cache_dir)
     return fn
 
 
@@ -2503,9 +2521,56 @@ def _build_op_graph_module(fn: _CompiledFunction) -> torch.nn.Module:
     return _OpGraphModule(torch.fx.GraphModule(torch.nn.Module(), graph))
 
 
+_inductor_cache_lock = threading.Lock()
+
+
+def _resolve_inductor_cache_dir(package_dir: str, inductor_cache_dir: str) -> str:
+    """Resolves the worker's persistent Inductor cache directory."""
+    if inductor_cache_dir:
+        return inductor_cache_dir
+    if package_dir and not plan.env_text("TORCHINDUCTOR_CACHE_DIR", "")[0]:
+        return os.path.join(package_dir, "inductor")
+    return ""
+
+
+def _configure_inductor_cache(inductor_cache_dir: str) -> None:
+    """Enables Inductor's FX graph cache and points it at inductor_cache_dir when unset.
+
+    Preserves explicit TORCHINDUCTOR_FX_GRAPH_CACHE and TORCHINDUCTOR_CACHE_DIR
+    overrides, as well as any active keyed directory set by lower.key_cache_dir().
+    Creates the resolved directory on demand and falls back to Inductor's default
+    cache with a warning if the path is not writable.
+    """
+    with _inductor_cache_lock:
+        import torch._inductor.config as inductor_config
+
+        if not plan.env_text("TORCHINDUCTOR_FX_GRAPH_CACHE", "")[0]:
+            inductor_config.fx_graph_cache = True
+        if not inductor_cache_dir:
+            return
+        if plan.env_text("TORCHINDUCTOR_CACHE_DIR", "")[0]:
+            return
+        abs_dir = os.path.abspath(inductor_cache_dir)
+        try:
+            os.makedirs(abs_dir, exist_ok=True)
+            if not os.path.isdir(abs_dir) or not os.access(abs_dir, os.W_OK):
+                raise PermissionError(f"directory {abs_dir!r} is not writable")
+        except OSError as exc:
+            _LOG.warning(
+                "Inductor persistent cache directory is not writable; using Inductor default cache "
+                "path=%s error=%s",
+                abs_dir,
+                exc,
+            )
+            return
+        plan.set_env_if_unset("TORCHINDUCTOR_CACHE_DIR", abs_dir)
+
+
 def _compile_op_graph(
     fn: _CompiledFunction,
     device: torch.device,
+    *,
+    inductor_cache_dir: str = "",
 ) -> tuple[Callable[..., object] | None, str]:
     """Compiles a DefineFunction op graph with Inductor on CUDA/CPU or OpenXLA on XLA/TPU.
 
@@ -2523,6 +2588,7 @@ def _compile_op_graph(
         if backend_name == "openxla":
             compiled: Callable[..., object] = xla_runtime.compile_module(module)
         else:
+            _configure_inductor_cache(inductor_cache_dir)
             compiled = torch.compile(module, backend="inductor", fullgraph=True)
         return compiled, backend_name
     except Exception as exc:
@@ -3013,6 +3079,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         package_dir: str = "",
         modelstore_url: str = "",
         max_compiled_functions: int = DEFAULT_MAX_COMPILED_FUNCTIONS,
+        inductor_cache_dir: str = "",
     ) -> None:
         self._default_device_spec: str = default_device
         self._default_device_resolved: torch.device | None = None
@@ -3021,8 +3088,14 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         self._idle_spill_s: float = self._memory.config.idle_spill_s
         self._blob_dir: str = blob_dir
         self._package_dir: str = package_dir
+        self._inductor_cache_dir: str = _resolve_inductor_cache_dir(
+            package_dir, inductor_cache_dir
+        )
         self._modelstore_url: str = modelstore_url
-        self._compiled_graph_cache = _CompiledGraphCache(max_compiled_functions)
+        self._compiled_graph_cache = _CompiledGraphCache(
+            max_compiled_functions,
+            inductor_cache_dir=self._inductor_cache_dir,
+        )
         self._lock = threading.Lock()
         self._sessions: dict[str, _Session] = {}
         self._last_rpc_activity: float = 0.0
@@ -3509,6 +3582,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                     request,
                     session.device,
                     compiled_cache=self._compiled_graph_cache,
+                    inductor_cache_dir=self._inductor_cache_dir,
                 )
             except ValueError as e:
                 context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
@@ -4325,6 +4399,7 @@ def create_server(
     package_dir: str = "",
     modelstore_url: str = "",
     max_compiled_functions: int = DEFAULT_MAX_COMPILED_FUNCTIONS,
+    inductor_cache_dir: str = "",
 ) -> tuple[grpc.Server, TensorWorkerServicer]:
     """Creates a configured gRPC server with the TensorWorker and Health services."""
     servicer = TensorWorkerServicer(
@@ -4335,6 +4410,7 @@ def create_server(
         package_dir=package_dir,
         modelstore_url=modelstore_url,
         max_compiled_functions=max_compiled_functions,
+        inductor_cache_dir=inductor_cache_dir,
     )
     server = mtls.new_grpc_server(max_workers, MAX_MESSAGE_BYTES, server_mtls)
     worker_pb2_grpc.add_TensorWorkerServicer_to_server(servicer, server)

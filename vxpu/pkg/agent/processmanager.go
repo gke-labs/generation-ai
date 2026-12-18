@@ -70,7 +70,9 @@ type ProcessConfig struct {
 	// AcceptsArtifact indicates whether this process takes a staged artifact directory (--artifact).
 	AcceptsArtifact bool
 
-	// AcceptsPackageDir indicates whether this process receives VXPU_AOTI_CACHE_DIR pointing to the agent's staged package directory.
+	// AcceptsPackageDir indicates whether this process receives VXPU_AOTI_CACHE_DIR
+	// pointing to the agent's staged package directory, along with default
+	// TORCHINDUCTOR_CACHE_DIR and TORCHINDUCTOR_FX_GRAPH_CACHE values when unset.
 	AcceptsPackageDir bool
 
 	// AcceptsBlobDir indicates whether this process takes the agent's staged blob directory (--blob-dir).
@@ -335,6 +337,8 @@ func (m *processManager) StartProcess(ctx context.Context, req *pb.StartProcessR
 	env := os.Environ()
 	if cfg.AcceptsPackageDir && m.packageDir != "" {
 		env = append(env, "VXPU_AOTI_CACHE_DIR="+m.packageDir)
+		env = appendEnvIfUnset(env, "TORCHINDUCTOR_CACHE_DIR", filepath.Join(m.packageDir, "inductor"))
+		env = appendEnvIfUnset(env, "TORCHINDUCTOR_FX_GRAPH_CACHE", "1")
 	}
 	if m.tpuChipCount != nil {
 		if chips := m.tpuChipCount(ctx); chips > 0 {

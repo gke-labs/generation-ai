@@ -1622,7 +1622,11 @@ class TestWorkerServicerGRPC(unittest.TestCase):
             def _fake_compile(
                 _fn: object,
                 _dev: torch.device,
+                *,
+                inductor_cache_dir: str = "",
             ) -> tuple[Callable[[torch.Tensor], tuple[torch.Tensor]], str]:
+                del inductor_cache_dir
+
                 def _run(x: torch.Tensor) -> tuple[torch.Tensor]:
                     return (x,)
 
@@ -1649,6 +1653,197 @@ class TestWorkerServicerGRPC(unittest.TestCase):
             lru_server.stop(grace=1)
             lru_servicer.close()
         self.assertEqual(len(lru_servicer._compiled_graph_cache), 0)  # pyright: ignore[reportPrivateUsage]
+
+    def test_define_function_persistent_inductor_fx_graph_cache(self) -> None:
+        from torch._dynamo.utils import counters
+        from torch._inductor import config as inductor_config, utils as inductor_utils
+
+        def run_once(
+            *,
+            package_dir: str = "",
+            inductor_cache_dir: str = "",
+            x: torch.Tensor,
+        ) -> torch.Tensor:
+            srv, servicer = worker_server.create_server(
+                device="cpu",
+                keep_alive_s=0,
+                package_dir=package_dir,
+                inductor_cache_dir=inductor_cache_dir,
+            )
+            port = srv.add_insecure_port("127.0.0.1:0")
+            srv.start()
+            channel = grpc.insecure_channel(f"127.0.0.1:{port}")
+            try:
+                stub = worker_pb2_grpc.TensorWorkerStub(channel)
+                sid = stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+                put_resp = stub.PutTensor(
+                    worker_pb2.PutTensorRequest(
+                        session_id=sid,
+                        shape=list(x.shape),
+                        dtype=worker_server.dtype_to_name(x.dtype),
+                        data=worker_server.tensor_to_bytes(x),
+                    )
+                )
+                fn_resp = stub.DefineFunction(
+                    worker_pb2.DefineFunctionRequest(
+                        session_id=sid,
+                        name="persist_scale",
+                        num_inputs=1,
+                        ops=[
+                            worker_pb2.FunctionOp(
+                                op="aten.mul.Scalar",
+                                args=[
+                                    worker_pb2.OpArg(value_slot=0),
+                                    worker_pb2.OpArg(float_val=3.5),
+                                ],
+                            ),
+                            worker_pb2.FunctionOp(
+                                op="aten.add.Scalar",
+                                args=[
+                                    worker_pb2.OpArg(value_slot=1),
+                                    worker_pb2.OpArg(float_val=2.0),
+                                ],
+                            ),
+                        ],
+                        output_slots=[2],
+                        compile=True,
+                    )
+                )
+                call_resp = stub.CallFunction(
+                    worker_pb2.CallFunctionRequest(
+                        session_id=sid,
+                        handle=fn_resp.handle,
+                        input_handles=[put_resp.tensor.handle],
+                    )
+                )
+                got = stub.GetTensor(
+                    worker_pb2.GetTensorRequest(
+                        session_id=sid, handle=call_resp.outputs[0].handle
+                    )
+                )
+                return worker_server.bytes_to_tensor(
+                    got.data, list(got.tensor.shape), got.tensor.dtype, torch.device("cpu")
+                )
+            finally:
+                channel.close()
+                srv.stop(grace=1)
+                servicer.close()
+
+        prev_fx_graph_cache = inductor_config.fx_graph_cache
+        with tempfile.TemporaryDirectory(prefix="vxpu-inductor-cache-") as td:
+            pkg_dir = os.path.join(td, "packages")
+            expected_cache_dir = os.path.abspath(os.path.join(pkg_dir, "inductor"))
+            explicit_dir = os.path.abspath(os.path.join(td, "explicit-inductor"))
+            other_pkg_dir = os.path.join(td, "other-packages")
+            blocked_path = os.path.join(td, "not-a-dir")
+            with open(blocked_path, "w", encoding="utf-8") as f:
+                f.write("blocked")
+
+            base_env = {
+                k: v
+                for k, v in os.environ.items()
+                if k not in ("TORCHINDUCTOR_CACHE_DIR", "TORCHINDUCTOR_FX_GRAPH_CACHE")
+            }
+            define_req = worker_pb2.DefineFunctionRequest(
+                session_id="fx-cache-check",
+                name="persist_scale",
+                num_inputs=1,
+                ops=[
+                    worker_pb2.FunctionOp(
+                        op="aten.mul.Scalar",
+                        args=[
+                            worker_pb2.OpArg(value_slot=0),
+                            worker_pb2.OpArg(float_val=3.5),
+                        ],
+                    ),
+                    worker_pb2.FunctionOp(
+                        op="aten.add.Scalar",
+                        args=[
+                            worker_pb2.OpArg(value_slot=1),
+                            worker_pb2.OpArg(float_val=2.0),
+                        ],
+                    ),
+                ],
+                output_slots=[2],
+                compile=True,
+            )
+            x1 = torch.tensor([1.0, -2.0, 4.0], dtype=torch.float32)
+            x2 = torch.tensor([0.5, 3.0, -1.5], dtype=torch.float32)
+            try:
+                # 1. Cold worker populates <package_dir>/inductor and restarted worker hits it.
+                with mock.patch.dict(os.environ, base_env, clear=True):
+                    torch.compiler.reset()
+                    inductor_utils.clear_caches()
+                    counters.clear()
+
+                    out1 = run_once(package_dir=pkg_dir, x=x1)
+                    torch.testing.assert_close(out1, x1 * 3.5 + 2.0)
+                    self.assertEqual(os.environ.get("TORCHINDUCTOR_CACHE_DIR"), expected_cache_dir)
+                    fxgraph_dir = os.path.join(expected_cache_dir, "fxgraph")
+                    self.assertTrue(os.path.isdir(fxgraph_dir))
+                    cached_files = [
+                        os.path.join(root, fname)
+                        for root, _dirs, files in os.walk(fxgraph_dir)
+                        for fname in files
+                    ]
+                    self.assertGreater(len(cached_files), 0)
+                    self.assertGreaterEqual(counters["inductor"]["fxgraph_cache_miss"], 1)
+
+                    # Simulate a fresh worker restart against the same package_dir.
+                    os.environ.pop("TORCHINDUCTOR_CACHE_DIR", None)
+                    torch.compiler.reset()
+                    inductor_utils.clear_caches()
+                    counters.clear()
+
+                    out2 = run_once(package_dir=pkg_dir, x=x2)
+                    torch.testing.assert_close(out2, x2 * 3.5 + 2.0)
+                    self.assertEqual(os.environ.get("TORCHINDUCTOR_CACHE_DIR"), expected_cache_dir)
+                    self.assertGreaterEqual(counters["inductor"]["fxgraph_cache_hit"], 1)
+                    self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], 0)
+
+                # 2. Explicit TORCHINDUCTOR_CACHE_DIR override is preserved and never clobbered.
+                override_env = dict(base_env, TORCHINDUCTOR_CACHE_DIR=explicit_dir)
+                with mock.patch.dict(os.environ, override_env, clear=True):
+                    torch.compiler.reset()
+                    inductor_utils.clear_caches()
+                    out3 = run_once(package_dir=other_pkg_dir, x=x1)
+                    torch.testing.assert_close(out3, x1 * 3.5 + 2.0)
+                    self.assertEqual(os.environ.get("TORCHINDUCTOR_CACHE_DIR"), explicit_dir)
+                    self.assertFalse(os.path.exists(os.path.join(other_pkg_dir, "inductor")))
+
+                # 3. Explicit TORCHINDUCTOR_FX_GRAPH_CACHE=0 keeps fx_graph_cache disabled,
+                # whereas unsetting it re-enables fx_graph_cache on the compiling thread.
+                disabled_env = dict(base_env, TORCHINDUCTOR_FX_GRAPH_CACHE="0")
+                with mock.patch.dict(os.environ, disabled_env, clear=True):
+                    inductor_config.fx_graph_cache = False
+                    worker_server.compile_function(
+                        define_req, torch.device("cpu"), inductor_cache_dir=expected_cache_dir
+                    )
+                    self.assertFalse(inductor_config.fx_graph_cache)
+                with mock.patch.dict(os.environ, base_env, clear=True):
+                    inductor_config.fx_graph_cache = False
+                    worker_server.compile_function(
+                        define_req, torch.device("cpu"), inductor_cache_dir=expected_cache_dir
+                    )
+                    self.assertTrue(inductor_config.fx_graph_cache)
+
+                # 4. Unwritable cache path logs a warning and degrades cleanly.
+                with mock.patch.dict(os.environ, base_env, clear=True):
+                    torch.compiler.reset()
+                    inductor_utils.clear_caches()
+                    with self.assertLogs("vxpu.worker_server", level="WARNING") as cm:
+                        out4 = run_once(inductor_cache_dir=blocked_path, x=x2)
+                    torch.testing.assert_close(out4, x2 * 3.5 + 2.0)
+                    self.assertNotEqual(os.environ.get("TORCHINDUCTOR_CACHE_DIR"), blocked_path)
+                    self.assertTrue(
+                        any("not writable" in msg for msg in cm.output),
+                        f"expected unwritable cache warning, got: {cm.output}",
+                    )
+            finally:
+                inductor_config.fx_graph_cache = prev_fx_graph_cache
+                torch.compiler.reset()
+                inductor_utils.clear_caches()
+                counters.clear()
 
     def test_cuda_event_stats_drain_without_stalls_or_double_count(self) -> None:
         sync_count = query_count = 0
