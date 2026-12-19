@@ -145,6 +145,7 @@ if TYPE_CHECKING or _has_torch:
                 "PutTensor": 0,
                 "GetTensor": 0,
                 "RunOp": 0,
+                "RunOps": 0,
                 "FreeTensors": 0,
                 "DefineFunction": 0,
                 "CallFunction": 0,
@@ -184,6 +185,18 @@ if TYPE_CHECKING or _has_torch:
             self.counts["RunOp"] += 1
             self.piggybacked_frees += len(request.free_handles)
             return super().RunOp(request, context)
+
+        def RunOps(
+            self, request: worker_pb2.RunOpsRequest, context: grpc.ServicerContext
+        ) -> worker_pb2.RunOpsResponse:
+            self.counts["RunOps"] += 1
+            self.piggybacked_frees += sum(len(op.free_handles) for op in request.ops) + len(request.free_handles)
+            return super().RunOps(request, context)
+
+        def put_read_only(self, session_id: str, tensor: torch.Tensor) -> worker_pb2.TensorMeta:
+            session = self._sessions[session_id]  # pyright: ignore[reportPrivateUsage]
+            with session.lock:
+                return session.store_tensor(tensor, read_only=True)
 
         def FreeTensors(
             self, request: worker_pb2.FreeTensorsRequest, context: grpc.ServicerContext
@@ -375,6 +388,7 @@ class TestRemoteFrontend(unittest.TestCase):
                 torch.cuda.set_rng_state_all(all_states)
                 torch.cuda.seed_all()
                 tmp = torch.zeros((2, 2), device="cuda")
+                sess.flush_ops()
                 del tmp
                 gc.collect()
                 torch.cuda.empty_cache()
@@ -446,9 +460,11 @@ class TestRemoteFrontend(unittest.TestCase):
                 del tmp
             gc.collect()
             _ = live * 2.0
+            sess.flush_ops()
             self.assertGreater(self.servicer.piggybacked_frees, 0)
 
             more = [torch.zeros((2, 2), device="cuda") for _ in range(5)]
+            sess.flush_ops()
             del more
             gc.collect()
             self.assertGreaterEqual(sess.flush_frees(), 5)
@@ -465,6 +481,7 @@ class TestRemoteFrontend(unittest.TestCase):
         with remote.enable(router=self.addr, device="cpu") as sess:
             live = torch.ones((2, 2), device="cuda")
             temps = [live + float(i) for i in range(65)]
+            sess.flush_ops()
             del temps
             gc.collect()
             # Finalizers only append to the lock-free deque without issuing RPCs.
@@ -1471,6 +1488,140 @@ class TestRemoteFrontend(unittest.TestCase):
             self.assertGreaterEqual(st.functions[0].total_ms, 0.0)
             del y
 
+    def test_async_run_ops_batching_parity_and_sync_boundaries(self) -> None:
+        _manual_seed(23)
+        base = torch.nn.Sequential(torch.nn.Linear(8, 16), torch.nn.SiLU(), torch.nn.Linear(16, 4))
+        x_cpu = torch.randn((4, 8))
+        y_cpu = torch.randint(0, 4, (4,))
+
+        def _run_mlp_step(sync_ops: bool) -> tuple[float, list[torch.Tensor], int, int]:
+            env = {"VXPU_SYNC_OPS": "1" if sync_ops else "0"}
+            with mock.patch.dict(os.environ, env):
+                with remote.enable(router=self.addr, device="cpu"):
+                    model = copy.deepcopy(base).to("cuda")
+                    opt = torch.optim.AdamW(model.parameters(), lr=1e-2, capturable=True)
+                    x, y = x_cpu.to("cuda"), y_cpu.to("cuda")
+                    run_op_before = self.servicer.counts["RunOp"]
+                    run_ops_before = self.servicer.counts["RunOps"]
+
+                    opt.zero_grad(set_to_none=True)
+                    loss = torch.nn.functional.cross_entropy(model(x), y)
+                    _backward(loss)
+                    _step(opt)
+                    loss_val = float(loss.item())
+
+                    run_op_delta = self.servicer.counts["RunOp"] - run_op_before
+                    run_ops_delta = self.servicer.counts["RunOps"] - run_ops_before
+                    params = [p.detach().cpu() for p in model.parameters()]
+                    return loss_val, params, run_op_delta, run_ops_delta
+
+        sync_loss, sync_params, sync_run_ops, sync_batches = _run_mlp_step(sync_ops=True)
+        async_loss, async_params, async_run_ops, async_batches = _run_mlp_step(sync_ops=False)
+        self.assertEqual(sync_batches, 0)
+        self.assertGreater(sync_run_ops, 30)
+        self.assertEqual(async_batches, 1)
+        self.assertEqual(async_run_ops, 1)  # Only loss.item() (_local_scalar_dense) uses RunOp.
+        self.assertEqual(async_loss, sync_loss)
+        for got_p, want_p in zip(async_params, sync_params, strict=True):
+            self.assertTrue(torch.equal(got_p, want_p))
+
+        with remote.enable(router=self.addr, device="cpu") as sess:
+            # 1. Data-dependent op (torch.nonzero) flushes queued ops first, then runs via RunOp.
+            vals = torch.tensor([0.0, 2.0, 0.0, 4.0], device="cuda")
+            batches_before = self.servicer.counts["RunOps"]
+            run_op_before = self.servicer.counts["RunOp"]
+            mask = vals > 0.0
+            self.assertEqual(self.servicer.counts["RunOps"], batches_before)
+            nz = torch.nonzero(mask)
+            self.assertEqual(self.servicer.counts["RunOps"], batches_before + 1)
+            self.assertEqual(self.servicer.counts["RunOp"], run_op_before + 1)
+            self.assertTrue(torch.equal(nz.cpu(), torch.tensor([[1], [3]])))
+
+            # 2. In-place mutations stay queued, preserve identity, and free discarded aliases.
+            buf = torch.ones((2, 2), device="cuda")
+            batches_before = self.servicer.counts["RunOps"]
+            run_op_before = self.servicer.counts["RunOp"]
+            self.assertIs(buf.add_(2.0).mul_(3.0), buf)
+            self.assertEqual(self.servicer.counts["RunOps"], batches_before)
+            self.assertEqual(self.servicer.counts["RunOp"], run_op_before)
+            self.assertTrue(torch.equal(buf.cpu(), torch.full((2, 2), 9.0)))
+            self.assertEqual(self.servicer.counts["RunOps"], batches_before + 1)
+            self.assertEqual(self.servicer.counts["RunOp"], run_op_before)
+
+            # 3. GC'd temporaries inside a queued chain are reclaimed on flush without leaking.
+            live_before = sess.stats().live_tensors
+            piggy_before = self.servicer.piggybacked_frees
+            for _ in range(12):
+                tmp = buf + 1.0
+                del tmp
+            gc.collect()
+            self.assertEqual(sess.stats().live_tensors, live_before)
+            self.assertGreater(self.servicer.piggybacked_frees, piggy_before)
+
+            # 4. CallFunction flushes queued producer ops before replaying the captured function.
+            @remote.capture(name="scale_add")
+            def scale_add(t: torch.Tensor) -> torch.Tensor:
+                return t * 2.0 + 1.0
+
+            with scale_add:
+                _ = scale_add(buf)
+                batches_before = self.servicer.counts["RunOps"]
+                calls_before = self.servicer.counts["CallFunction"]
+                queued_arg = buf + 1.0
+                self.assertEqual(self.servicer.counts["RunOps"], batches_before)
+                out = scale_add(queued_arg)
+                self.assertEqual(self.servicer.counts["RunOps"], batches_before + 1)
+                self.assertEqual(self.servicer.counts["CallFunction"], calls_before + 1)
+                self.assertTrue(torch.equal(out.cpu(), torch.full((2, 2), 21.0)))
+
+            # 5. Queued ops auto-flush when reaching the batch-size ceiling.
+            sess.flush_ops()
+            batches_before = self.servicer.counts["RunOps"]
+            acc = torch.zeros((2,), device="cuda")
+            for _ in range(260):
+                acc = acc + 1.0
+            self.assertEqual(self.servicer.counts["RunOps"], batches_before + 1)
+            self.assertTrue(torch.equal(acc.cpu(), torch.full((2,), 260.0)))
+
+            # 6. Worker errors inside a queued batch surface on flush and leave the session healthy.
+            bad_idx = torch.tensor([99], dtype=torch.int64, device="cuda")
+            bad = acc[bad_idx]
+            with self.assertRaises(grpc.RpcError):
+                _ = bad.cpu()
+            self.assertTrue(torch.equal((torch.ones((2,), device="cuda") + 1.0).cpu(), torch.full((2,), 2.0)))
+
+            # 7. Non-default dtype falls back to RunOp so client and worker dtypes stay aligned.
+            prev_dtype = torch.get_default_dtype()
+            try:
+                torch.set_default_dtype(torch.bfloat16)
+                batches_before = self.servicer.counts["RunOps"]
+                run_op_before = self.servicer.counts["RunOp"]
+                z_bf = torch.zeros((2, 2), device="cuda")
+                promoted = torch.tensor([1, 2], device="cuda") + 1.0
+                self.assertEqual(self.servicer.counts["RunOps"], batches_before)
+                self.assertGreaterEqual(self.servicer.counts["RunOp"], run_op_before + 2)
+                self.assertEqual(z_bf.dtype, z_bf.cpu().dtype)
+                self.assertEqual(promoted.dtype, promoted.cpu().dtype)
+            finally:
+                torch.set_default_dtype(prev_dtype)
+
+            # 8. Queued views of read-only weights keep read_only=True and reject writes immediately.
+            ro_meta = self.servicer.put_read_only(sess.session_id, torch.ones((4, 4), dtype=torch.float32))
+            ro_w = remote.RemoteTensor.from_meta(sess, ro_meta)
+            batches_before = self.servicer.counts["RunOps"]
+            ro_view = ro_w.t()[:2]
+            assert isinstance(ro_view, remote.RemoteTensor)
+            self.assertTrue(ro_view.handle_ref.read_only)
+            self.assertEqual(self.servicer.counts["RunOps"], batches_before)
+            with self.assertRaises(grpc.RpcError) as exc_view:
+                ro_view.add_(1.0)
+            self.assertEqual(exc_view.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+            # Non-out write kwargs (aten.sort.values: values=/indices=) also reject immediately.
+            idx_out = torch.empty((2, 4), dtype=torch.int64, device="cuda")
+            with self.assertRaises(grpc.RpcError) as exc_sort:
+                torch.sort(torch.ones((2, 4), device="cuda"), out=(ro_view, idx_out))
+            self.assertEqual(exc_sort.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+
 
 @unittest.skipUnless(_has_torch, "requires torch and grpc")
 class TestRemoteFrontendXLA(unittest.TestCase):
@@ -1530,6 +1681,7 @@ class TestRemoteFrontendXLA(unittest.TestCase):
 
             # Drop a temporary remote tensor and verify sync() flushes frees and calls Sync(wait=True).
             tmp = torch.ones((2, 2), device="xla")
+            sess.flush_ops()
             del tmp
             gc.collect()
             sess.sync()
@@ -1539,6 +1691,7 @@ class TestRemoteFrontendXLA(unittest.TestCase):
             # Verify non-blocking step barriers flush frees and pass wait=False.
             frees_before = self.servicer.counts["FreeTensors"]
             tmp2 = torch.ones((2, 2), device="xla")
+            sess.flush_ops()
             del tmp2
             gc.collect()
             sess.sync(wait=False)

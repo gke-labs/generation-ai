@@ -1356,7 +1356,15 @@ compatibility so seeding and checkpoint helpers do not fail on GPU-less hosts;
 it does not seed random ops executed on the remote worker. XLA sessions omit
 the `torch.cuda` shim so libraries do not mistake a TPU worker for CUDA.
 Garbage-collected `RemoteTensor` handles piggyback onto `RunOp.free_handles`
-and flush in batches via `FreeTensors`. Callers can wrap repeated evaluation
+and `RunOps` free lists, and flush in batches via `FreeTensors`. For eager
+execution outside `vxpu.remote.capture`, `RemoteSession` infers output shapes,
+dtypes, and strides locally on `meta` tensors, allocates conflict-free client
+handles (`>= 2^63`), and queues statically shaped ops for batched execution in
+one `TensorWorker.RunOps` RPC. The session flushes queued ops before host
+readbacks, data-dependent ops (such as `torch.nonzero`), other session RPCs,
+and whenever the queue reaches its bounded batch ceiling. Set
+`VXPU_SYNC_OPS=1` to bypass queueing and dispatch every op synchronously via
+`RunOp` for debugging. Callers can wrap repeated evaluation
 or training steps with `vxpu.remote.capture` to trace the first step's remote
 ops into a `TensorWorker.DefineFunction` DAG. Subsequent matching calls replay
 through a single `CallFunction` RPC that also piggybacks pending tensor frees.

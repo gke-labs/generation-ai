@@ -49,6 +49,10 @@ from . import client, plan, server_target, worker_pb2, worker_pb2_grpc, worker_s
 _REMOTE_CUDA_DEVICE = torch.device("cuda", 0)
 _REMOTE_XLA_DEVICE = torch.device("xla", 0)
 _FREE_BATCH_LIMIT = 64
+_OP_BATCH_LIMIT = 256
+# Client-assigned handles occupy the upper half of uint64 (>= 2^63) so they
+# never collide with server-allocated handles in [1, 2^63).
+_CLIENT_HANDLE_START = 1 << 63
 _GRPC_OPTIONS = [
     ("grpc.max_send_message_length", worker_server.MAX_MESSAGE_BYTES),
     ("grpc.max_receive_message_length", worker_server.MAX_MESSAGE_BYTES),
@@ -495,10 +499,10 @@ def _dispatch_aten(session: RemoteSession, func: Any, args: tuple[object, ...], 
 
 
 class _Handle:
-    __slots__ = ("session", "handle")
+    __slots__ = ("session", "handle", "read_only")
 
-    def __init__(self, session: RemoteSession, handle: int) -> None:
-        self.session, self.handle = session, handle
+    def __init__(self, session: RemoteSession, handle: int, read_only: bool = False) -> None:
+        self.session, self.handle, self.read_only = session, handle, read_only
 
     def __del__(self) -> None:
         if self.handle:
@@ -711,7 +715,8 @@ class RemoteTensor(torch.Tensor):
     def from_meta(cls, session: RemoteSession, meta: worker_pb2.TensorMeta) -> RemoteTensor:
         shape = tuple(int(d) for d in meta.shape)
         stride = tuple(int(s) for s in meta.stride) if len(meta.stride) == len(shape) else None
-        return cls(_Handle(session, int(meta.handle)), shape, worker_server.resolve_dtype(meta.dtype), stride=stride)
+        handle_ref = _Handle(session, int(meta.handle), read_only=bool(meta.read_only))
+        return cls(handle_ref, shape, worker_server.resolve_dtype(meta.dtype), stride=stride)
 
     def __repr__(self, *, tensor_contents: object = None) -> str:
         del tensor_contents
@@ -1231,6 +1236,166 @@ def _compile_shim(session: RemoteSession) -> Generator[None, None, None]:
                 _installed_torch_compile = None
 
 
+_META_UNSUPPORTED = object()
+_META_PASS_TYPES = (
+    type(None), bool, int, float, str, torch.dtype, torch.memory_format, torch.layout,
+)
+
+
+@dataclass(slots=True)
+class _MetaResult:
+    output: object
+    ro_metas: tuple[torch.Tensor, ...]
+
+
+def _sync_ops_enabled() -> bool:
+    """Returns True when VXPU_SYNC_OPS forces synchronous per-op RunOp execution."""
+    return plan.env_flag("VXPU_SYNC_OPS", False)[0]
+
+
+def _meta_storage_id(tensor: torch.Tensor) -> int:
+    return int(tensor.untyped_storage()._cdata)  # pyright: ignore[reportPrivateUsage]
+
+
+def _aliases_read_only_meta(tensor: torch.Tensor, ro_metas: Sequence[torch.Tensor]) -> bool:
+    if not ro_metas:
+        return False
+    base = tensor._base  # pyright: ignore[reportPrivateUsage]
+    storage_id = _meta_storage_id(tensor)
+    return any(
+        tensor is ro or base is ro or storage_id == _meta_storage_id(ro)
+        for ro in ro_metas
+    )
+
+
+def _has_read_only_write(
+    op_fn: object,
+    op_name: str,
+    args: tuple[object, ...],
+    kwargs: Mapping[str, object],
+    mutated_target: RemoteTensor | None,
+) -> bool:
+    """Returns True when op_fn may mutate any read-only RemoteTensor argument."""
+    if not any(t.handle_ref.read_only for t in iter_remote_tensors((args, kwargs))):
+        return False
+    if op_name == "aten.set_" or op_name.startswith("aten.set_."):
+        return True
+    tags = getattr(op_fn, "tags", ())
+    if torch.Tag.maybe_aliasing_or_mutating in tags:
+        return True
+    mut_values: list[object] = []
+    if mutated_target is not None:
+        mut_values.append(mutated_target)
+    schema = getattr(op_fn, "_schema", None)
+    if schema is not None:
+        pos_idx = 0
+        for param in schema.arguments:
+            is_write = param.alias_info is not None and param.alias_info.is_write
+            if not param.kwarg_only:
+                if pos_idx < len(args):
+                    if is_write:
+                        mut_values.append(args[pos_idx])
+                elif is_write and param.name in kwargs:
+                    mut_values.append(kwargs[param.name])
+                pos_idx += 1
+            elif is_write and param.name in kwargs:
+                mut_values.append(kwargs[param.name])
+    else:
+        parts = op_name.split(".")
+        if len(parts) >= 2 and parts[1].endswith("_") and args:
+            mut_values.append(args[0])
+        if "out" in kwargs:
+            mut_values.append(kwargs["out"])
+    return any(t.handle_ref.read_only for t in iter_remote_tensors(mut_values))
+
+
+def _to_meta_arg(
+    value: object,
+    session: RemoteSession,
+    cache: dict[int, torch.Tensor],
+    ro_metas: list[torch.Tensor],
+) -> object:
+    """Converts RemoteTensors, 0-d CPU scalars, and session devices into meta equivalents."""
+    if isinstance(value, RemoteTensor):
+        if value.session is not session:
+            return _META_UNSUPPORTED
+        if (cached := cache.get(id(value))) is None:
+            cached = torch.empty_strided(tuple(value.shape), tuple(value.stride()), dtype=value.dtype, device="meta")
+            cache[id(value)] = cached
+            if value.handle_ref.read_only:
+                ro_metas.append(cached)
+        return cached
+    if isinstance(value, torch.Tensor):
+        return _META_UNSUPPORTED if value.ndim != 0 else torch.empty((), dtype=value.dtype, device="meta")
+    if isinstance(value, torch.device):
+        return torch.device("meta") if _check_remote_device(session, value) else _META_UNSUPPORTED
+    if _is_seq(value):
+        items = [_to_meta_arg(item, session, cache, ro_metas) for item in value]
+        if any(item is _META_UNSUPPORTED for item in items):
+            return _META_UNSUPPORTED
+        return tuple(items) if isinstance(value, tuple) else items
+    return value if isinstance(value, _META_PASS_TYPES) else _META_UNSUPPORTED
+
+
+def _validate_meta_output(value: object) -> bool:
+    """Returns True when value holds only concrete strided meta tensors, None, or sequences thereof."""
+    if value is None:
+        return True
+    if isinstance(value, torch.Tensor):
+        return (
+            value.device.type == "meta"
+            and value.layout == torch.strided
+            and all(type(d) is int for d in value.shape)
+            and all(type(s) is int for s in value.stride())
+        )
+    if _is_seq(value):
+        return all(_validate_meta_output(item) for item in value)
+    return False
+
+
+def _infer_meta_output(
+    session: RemoteSession,
+    op_name: str,
+    args: tuple[object, ...],
+    kwargs: Mapping[str, object],
+    mutated_target: RemoteTensor | None,
+) -> _MetaResult | None:
+    """Runs op_name on meta tensors to infer output metadata, or returns None to run synchronously."""
+    # Worker ops execute under float32 default dtype; fall back to RunOp when client differs.
+    if torch.get_default_dtype() != torch.float32:
+        return None
+    try:
+        op_fn = worker_server.resolve_op(op_name)
+    except ValueError:
+        return None
+    if _has_read_only_write(op_fn, op_name, args, kwargs, mutated_target):
+        return None
+    cache: dict[int, torch.Tensor] = {}
+    ro_metas: list[torch.Tensor] = []
+    with torch.no_grad(), no_dispatch():
+        try:
+            meta_args = _to_meta_arg(args, session, cache, ro_metas)
+            if meta_args is _META_UNSUPPORTED:
+                return None
+            meta_kwargs = {k: _to_meta_arg(v, session, cache, ro_metas) for k, v in kwargs.items()}
+            if any(v is _META_UNSUPPORTED for v in meta_kwargs.values()):
+                return None
+            meta_out = op_fn(*cast(tuple[object, ...], meta_args), **meta_kwargs)
+        except (RuntimeError, TypeError, ValueError, NotImplementedError, IndexError):
+            return None
+    if not _validate_meta_output(meta_out):
+        return None
+    if mutated_target is not None and not (
+        meta_out is cache.get(id(mutated_target))
+        and isinstance(meta_out, torch.Tensor)
+        and tuple(meta_out.shape) == tuple(mutated_target.shape)
+        and tuple(meta_out.stride()) == tuple(mutated_target.stride())
+        and meta_out.dtype == mutated_target.dtype
+    ):
+        return None
+    return _MetaResult(meta_out, tuple(ro_metas))
+
+
 class RemoteSession:
     """Manages a TensorWorker gRPC session and active PyTorch dispatch modes."""
 
@@ -1269,6 +1434,8 @@ class RemoteSession:
         self.router_address = address
         self._pending_frees: collections.deque[int] = collections.deque()
         self._pending_fn_frees: collections.deque[int] = collections.deque()
+        self._pending_ops: list[worker_pb2.BatchOp] = []
+        self._next_client_handle = _CLIENT_HANDLE_START
         self._recorder: _StepRecorder | None = None
         self.cuda_shimmed: bool = False
         self._closed, self._stack = False, contextlib.ExitStack()
@@ -1343,6 +1510,7 @@ class RemoteSession:
 
     @contextlib.contextmanager
     def recording(self, recorder: _StepRecorder) -> Generator[None, None, None]:
+        self.flush_ops()
         prev, self._recorder = self._recorder, recorder
         try:
             yield
@@ -1354,6 +1522,54 @@ class RemoteSession:
             raise RuntimeError("remote session is closed")
         if flush and max(len(self._pending_frees), len(self._pending_fn_frees)) >= _FREE_BATCH_LIMIT:
             self.flush_frees()
+
+    def _alloc_client_handle(self) -> int:
+        handle = self._next_client_handle
+        self._next_client_handle += 1
+        return handle
+
+    def _wrap_meta_output(
+        self,
+        value: object,
+        output_handles: list[int],
+        ro_metas: Sequence[torch.Tensor],
+    ) -> object:
+        if value is None:
+            return None
+        if isinstance(value, torch.Tensor):
+            handle = self._alloc_client_handle()
+            output_handles.append(handle)
+            shape = tuple(int(d) for d in value.shape)
+            stride = tuple(int(s) for s in value.stride())
+            read_only = _aliases_read_only_meta(value, ro_metas)
+            return RemoteTensor(_Handle(self, handle, read_only=read_only), shape, value.dtype, stride=stride)
+        if isinstance(value, tuple):
+            return tuple(
+                self._wrap_meta_output(item, output_handles, ro_metas)
+                for item in cast(tuple[object, ...], value)
+            )
+        if isinstance(value, list):
+            return [
+                self._wrap_meta_output(item, output_handles, ro_metas)
+                for item in cast(list[object], value)
+            ]
+        raise TypeError(f"unsupported meta output type {type(value).__name__}")
+
+    def flush_ops(self) -> None:
+        """Executes all queued eager ops on the worker in a single RunOps RPC."""
+        if self._closed or not self._pending_ops:
+            return
+        ops, self._pending_ops = self._pending_ops, []
+        free_handles = self._drain(self._pending_frees)
+        try:
+            req = worker_pb2.RunOpsRequest(session_id=self.session_id, ops=ops, free_handles=free_handles)
+            self._stub.RunOps(req, timeout=self._timeout)
+        except BaseException:
+            if not self._closed:
+                for op in ops:
+                    self._pending_frees.extend(int(h) for h in op.free_handles)
+                self._pending_frees.extend(free_handles)
+            raise
 
     def enqueue_free(self, handle: int) -> None:
         if not self._closed:
@@ -1398,6 +1614,7 @@ class RemoteSession:
         compile: bool = False,
     ) -> _FunctionHandle:
         self._require_open(flush=False)
+        self.flush_ops()
         self._flush_fn_frees()
         req = worker_pb2.DefineFunctionRequest(
             session_id=self.session_id,
@@ -1411,6 +1628,7 @@ class RemoteSession:
 
     def call_function(self, handle: int, input_handles: Sequence[int]) -> list[RemoteTensor]:
         self._require_open(flush=False)
+        self.flush_ops()
         free_handles = self._drain(self._pending_frees)
         try:
             req = worker_pb2.CallFunctionRequest(
@@ -1431,6 +1649,7 @@ class RemoteSession:
         return CapturedFunction(fn, name=name, session=self, warmup=warmup)
 
     def flush_frees(self) -> int:
+        self.flush_ops()
         self._flush_fn_frees()
         if self._closed or not (handles := self._drain(self._pending_frees)):
             return 0
@@ -1448,6 +1667,7 @@ class RemoteSession:
         partition_spec: Sequence[str | None] = (),
     ) -> RemoteTensor:
         self._require_open()
+        self.flush_ops()
         self.abort_capture("host tensor upload via PutTensor")
         req = worker_pb2.PutTensorRequest(
             session_id=self.session_id,
@@ -1467,6 +1687,7 @@ class RemoteSession:
         self._require_open()
         if tensor.session is not self:
             raise ValueError("cannot shard tensor belonging to a different remote session")
+        self.flush_ops()
         self.abort_capture("tensor sharding via ShardTensor")
         req = worker_pb2.ShardTensorRequest(
             session_id=self.session_id,
@@ -1478,12 +1699,13 @@ class RemoteSession:
 
     def get_tensor(self, tensor: RemoteTensor) -> torch.Tensor:
         self._require_open()
+        self.flush_ops()
         self.abort_capture("host readback via GetTensor")
         resp = self._stub.GetTensor(worker_pb2.GetTensorRequest(session_id=self.session_id, handle=tensor.handle), timeout=self._timeout)
         return worker_server.bytes_to_tensor(resp.data, list(resp.tensor.shape), resp.tensor.dtype, torch.device("cpu"))
 
     def sync(self, wait: bool = True) -> None:
-        """Flushes pending tensor frees and triggers an execution barrier on the worker.
+        """Flushes pending ops and tensor frees, then triggers an execution barrier on the worker.
 
         When wait is True, the worker blocks until queued device work completes.
         When wait is False, the worker issues a non-blocking step barrier such
@@ -1497,7 +1719,7 @@ class RemoteSession:
         self._stub.Sync(req, timeout=self._timeout)
 
     def mark_step(self) -> None:
-        """Flushes pending tensor frees and triggers a non-blocking step barrier."""
+        """Flushes pending ops and tensor frees, then triggers a non-blocking step barrier."""
         self.sync(wait=False)
 
     def stats(self) -> SessionStats:
@@ -1541,6 +1763,7 @@ class RemoteSession:
     ) -> dict[str, RemoteTensor]:
         """Loads safetensors weights from a modelstore artifact into read-only worker handles."""
         self._require_open()
+        self.flush_ops()
         self.abort_capture("load_model_weights inside captured step")
         req = worker_pb2.LoadModelWeightsRequest(
             session_id=self.session_id,
@@ -1566,6 +1789,7 @@ class RemoteSession:
     ) -> SavedArtifact:
         """Publishes named session tensors and metadata directly from the worker to modelstore."""
         self._require_open()
+        self.flush_ops()
         self.abort_capture("save_model_weights inside captured step")
         named_handles: list[worker_pb2.NamedTensorHandle] = []
         for name in sorted(tensors):
@@ -1615,7 +1839,35 @@ class RemoteSession:
         self, op_name: str, args: tuple[object, ...], kwargs: Mapping[str, object], mutated_target: RemoteTensor | None = None
     ) -> object:
         self._require_open(flush=False)
-        temp_tensors: list[RemoteTensor] = []
+        if self._recorder is None and not _sync_ops_enabled():
+            if (meta := _infer_meta_output(self, op_name, args, kwargs, mutated_target)) is not None:
+                temp_tensors: list[RemoteTensor] = []
+                enc_args = [_encode_arg(item, self, temp_tensors) for item in args]
+                enc_kwargs = [worker_pb2.NamedOpArg(name=k, value=_encode_arg(v, self, temp_tensors)) for k, v in kwargs.items()]
+                op_frees = self._drain(self._pending_frees)
+                output_handles: list[int] = []
+                discard_handle = 0
+                if mutated_target is not None:
+                    discard_handle = self._alloc_client_handle()
+                    output_handles.append(discard_handle)
+                    result: object = mutated_target
+                else:
+                    result = self._wrap_meta_output(meta.output, output_handles, meta.ro_metas)
+                self._pending_ops.append(
+                    worker_pb2.BatchOp(
+                        op=op_name, args=enc_args, kwargs=enc_kwargs,
+                        free_handles=op_frees, output_handles=output_handles,
+                    )
+                )
+                if discard_handle:
+                    self._pending_frees.append(discard_handle)
+                del temp_tensors
+                if len(self._pending_ops) >= _OP_BATCH_LIMIT:
+                    self.flush_ops()
+                return result
+
+        self.flush_ops()
+        temp_tensors = []
         enc_args = [_encode_arg(item, self, temp_tensors) for item in args]
         enc_kwargs = [worker_pb2.NamedOpArg(name=k, value=_encode_arg(v, self, temp_tensors)) for k, v in kwargs.items()]
         free_handles = self._drain(self._pending_frees)
@@ -1647,7 +1899,13 @@ class RemoteSession:
         self._stack.close()
         if self._closed:
             return
+        try:
+            if hasattr(self, "session_id"):
+                self.flush_ops()
+        except grpc.RpcError:
+            pass
         self._closed = True
+        self._pending_ops.clear()
         self._pending_frees.clear()
         self._pending_fn_frees.clear()
         with _active_lock:
