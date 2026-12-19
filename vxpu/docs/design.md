@@ -1355,6 +1355,19 @@ every attribute on `vxpu.remote.disable()`. The RNG shim provides client-local
 compatibility so seeding and checkpoint helpers do not fail on GPU-less hosts;
 it does not seed random ops executed on the remote worker. XLA sessions omit
 the `torch.cuda` shim so libraries do not mistake a TPU worker for CUDA.
+While a remote session is active on the calling thread and
+`VXPU_REMOTE_PRETRAINED` is not `0`, `vxpu.remote` intercepts Hugging Face
+checkpoint downloads and safetensors reads (`vxpu/python/vxpu/remote_pretrained.py`)
+during `PreTrainedModel.from_pretrained` calls that target the remote device for
+a remote repository ID. On the first `.safetensors` request, the hook loads
+weights directly on the worker via `LoadModelWeights`, returns minimal temporary
+stub files (partitioned per shard when an index is present), and serves worker
+`RemoteTensor` handles through a virtual `safe_open` reader so `transformers`'s
+own loading pipeline runs unmodified with zero client weight uploads. Local
+paths, non-remote `device_map` targets, `VXPU_REMOTE_PRETRAINED=0`, and
+unavailable `LoadModelWeights` responses fall straight through to stock
+downloads. Exiting `from_pretrained` removes temporary stubs and flushes freed
+handles, and closing the last active session restores all patched hooks.
 Garbage-collected `RemoteTensor` handles piggyback onto `RunOp.free_handles`
 and `RunOps` free lists, and flush in batches via `FreeTensors`. For eager
 execution outside `vxpu.remote.capture`, `RemoteSession` infers output shapes,

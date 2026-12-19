@@ -18,15 +18,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from concurrent import futures
 import copy
 import gc
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 import os
 import tempfile
 import threading
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 import unittest
 from unittest import mock
 from urllib.parse import parse_qs, urlparse
@@ -1807,6 +1809,459 @@ class TestRemoteFrontendXLA(unittest.TestCase):
                 self.assertTrue(torch.equal(res.cpu(), torch.full((2, 4), 2.0)))
             self.assertEqual(self.servicer.counts["DefineFunction"], 0)
             self.assertEqual(self.servicer.counts["ShardTensor"], 3)
+
+
+@unittest.skipUnless(_has_torch, "requires torch and grpc")
+class TestRemotePretrainedHydration(unittest.TestCase):
+    @staticmethod
+    def _passthrough_revision(_path: object, rev: str | None = None, **_kwargs: object) -> str | None:
+        return rev
+
+    def _require_transformers(self) -> tuple[Any, ...]:
+        try:
+            import huggingface_hub
+            import safetensors
+            import safetensors.torch
+            from transformers import (
+                AutoModelForCausalLM,
+                Qwen2Config,
+                Qwen2ForCausalLM,
+                Qwen3MoeConfig,
+                Qwen3MoeForCausalLM,
+                modeling_utils,
+            )
+            from transformers.utils import hub as tf_hub
+        except ImportError:
+            self.skipTest("requires transformers")
+        return (
+            AutoModelForCausalLM,
+            Qwen2Config,
+            Qwen2ForCausalLM,
+            Qwen3MoeConfig,
+            Qwen3MoeForCausalLM,
+            modeling_utils,
+            tf_hub,
+            huggingface_hub,
+            safetensors,
+            safetensors.torch,
+        )
+
+    def _stage_blob(self, blob_dir: str, path: str) -> str:
+        with open(path, "rb") as f:
+            raw = f.read()
+        sha = hashlib.sha256(raw).hexdigest()
+        with open(os.path.join(blob_dir, sha), "wb") as f:
+            f.write(raw)
+        return sha
+
+    def _setup_fixtures(
+        self, tmp: str
+    ) -> tuple[
+        dict[str, str], grpc.Server, Any, str, torch.Tensor, torch.Tensor, torch.Tensor, dict[str, torch.Tensor]
+    ]:
+        (
+            AutoModelForCausalLM, Qwen2Config, Qwen2ForCausalLM,
+            Qwen3MoeConfig, Qwen3MoeForCausalLM, _, _, _, safetensors, st_torch,
+        ) = self._require_transformers()
+        auto_load: Callable[..., Any] = getattr(AutoModelForCausalLM, "from_pretrained")
+        blob_dir = os.path.join(tmp, "blobs")
+        os.makedirs(blob_dir)
+
+        _manual_seed(0)
+        qwen_cfg = Qwen2Config(
+            vocab_size=64, hidden_size=32, intermediate_size=64,
+            num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2,
+            max_position_embeddings=64, tie_word_embeddings=True,
+        )
+        single_dir = os.path.join(tmp, "single")
+        getattr(Qwen2ForCausalLM(qwen_cfg), "save_pretrained")(single_dir)
+        single_sha = self._stage_blob(blob_dir, os.path.join(single_dir, "model.safetensors"))
+
+        stock_qwen: Any = auto_load(single_dir, dtype=torch.bfloat16)
+        stock_qwen.eval()
+        ids = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
+        with torch.no_grad():
+            qwen_logits: torch.Tensor = stock_qwen(ids).logits
+        qwen_inv_freq: torch.Tensor = stock_qwen.model.rotary_emb.inv_freq.clone()
+
+        # Build a 2-shard checkpoint with model.safetensors.index.json and explicit transformers_weights.
+        sharded_dir = os.path.join(tmp, "sharded")
+        os.makedirs(sharded_dir)
+        for cfg_name in ("config.json", "generation_config.json"):
+            src = os.path.join(single_dir, cfg_name)
+            if os.path.isfile(src):
+                with open(src, encoding="utf-8") as f:
+                    data = json.load(f)
+                if cfg_name == "config.json":
+                    data["transformers_weights"] = "model.safetensors.index.json"
+                with open(os.path.join(sharded_dir, cfg_name), "w", encoding="utf-8") as f:
+                    json.dump(data, f)
+        with getattr(safetensors, "safe_open")(os.path.join(single_dir, "model.safetensors"), framework="pt") as sf:
+            all_sd = {k: sf.get_tensor(k) for k in sf.keys()}
+        keys = sorted(all_sd)
+        mid = len(keys) // 2
+        shard1, shard2 = "model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"
+        getattr(st_torch, "save_file")({k: all_sd[k] for k in keys[:mid]}, os.path.join(sharded_dir, shard1))
+        getattr(st_torch, "save_file")({k: all_sd[k] for k in keys[mid:]}, os.path.join(sharded_dir, shard2))
+        weight_map = {k: (shard1 if i < mid else shard2) for i, k in enumerate(keys)}
+        with open(os.path.join(sharded_dir, "model.safetensors.index.json"), "w", encoding="utf-8") as f:
+            json.dump({"metadata": {"total_size": 0}, "weight_map": weight_map}, f)
+        sharded_blobs = [
+            (shard1, self._stage_blob(blob_dir, os.path.join(sharded_dir, shard1))),
+            (shard2, self._stage_blob(blob_dir, os.path.join(sharded_dir, shard2))),
+        ]
+
+        # Build a Qwen3Moe checkpoint with unfused per-expert keys requiring transformers's WeightConverter.
+        _manual_seed(1)
+        moe_cfg = Qwen3MoeConfig(
+            vocab_size=64, hidden_size=32, intermediate_size=64, moe_intermediate_size=32,
+            num_hidden_layers=1, num_attention_heads=4, num_key_value_heads=2,
+            num_experts=4, num_experts_per_tok=2, max_position_embeddings=64,
+        )
+        moe_dir = os.path.join(tmp, "moe")
+        getattr(Qwen3MoeForCausalLM(moe_cfg), "save_pretrained")(moe_dir)
+        moe_sha = self._stage_blob(blob_dir, os.path.join(moe_dir, "model.safetensors"))
+        stock_moe: Any = auto_load(moe_dir, dtype=torch.bfloat16, experts_implementation="eager")
+        stock_moe.eval()
+        moe_state: dict[str, torch.Tensor] = {k: v.detach().clone() for k, v in stock_moe.state_dict().items()}
+
+        artifacts: dict[str, list[tuple[str, str]]] = {
+            "org/model:main": [("model.safetensors", single_sha)],
+            "org/model:v2": [("model.safetensors", single_sha)],
+            "org/sharded:main": sharded_blobs,
+            "org/moe:main": [("model.safetensors", moe_sha)],
+        }
+
+        class _PretrainedServicer(_CountingServicer):
+            def __init__(self) -> None:
+                super().__init__(device="cpu", blob_dir=blob_dir)
+                self.loaded_artifacts: list[str] = []
+                self.put_bytes = 0
+                self.put_shapes: list[tuple[int, ...]] = []
+                self.fail_load_code: grpc.StatusCode | None = None
+
+            def PutTensor(
+                self, request: worker_pb2.PutTensorRequest, context: grpc.ServicerContext
+            ) -> worker_pb2.PutTensorResponse:
+                self.put_bytes += len(request.data)
+                self.put_shapes.append(tuple(int(d) for d in request.shape))
+                return super().PutTensor(request, context)
+
+            def LoadModelWeights(
+                self, request: worker_pb2.LoadModelWeightsRequest, context: grpc.ServicerContext
+            ) -> worker_pb2.LoadModelWeightsResponse:
+                self.loaded_artifacts.append(request.artifact)
+                if self.fail_load_code is not None:
+                    context.abort(self.fail_load_code, "LoadModelWeights unavailable")
+                blobs = artifacts.get(request.artifact)
+                if blobs is None:
+                    context.abort(grpc.StatusCode.NOT_FOUND, f"unknown artifact {request.artifact}")
+                staged = worker_pb2.LoadModelWeightsRequest(
+                    session_id=request.session_id,
+                    artifact=request.artifact,
+                    tensor_names=list(request.tensor_names),
+                    blobs=[worker_pb2.WeightBlob(sha256=sha, filename=fn) for fn, sha in blobs],
+                )
+                return super().LoadModelWeights(staged, context)
+
+        servicer = _PretrainedServicer()
+        server = grpc.server(futures.ThreadPoolExecutor(max_workers=4))
+        worker_pb2_grpc.add_TensorWorkerServicer_to_server(servicer, server)
+        port = server.add_insecure_port("127.0.0.1:0")
+        server.start()
+        repos = {"org/model": single_dir, "org/sharded": sharded_dir, "org/moe": moe_dir}
+        return repos, server, servicer, f"127.0.0.1:{port}", ids, qwen_logits, qwen_inv_freq, moe_state
+
+    def _redirect_hub(
+        self, tf_hub: Any, repos: Mapping[str, str]
+    ) -> tuple[Callable[..., Any], list[tuple[object, tuple[str, ...]]], Callable[..., Any]]:
+        orig_cached_files: Callable[..., Any] = getattr(tf_hub, "cached_files")
+        stock_calls: list[tuple[object, tuple[str, ...]]] = []
+
+        def _redirect(path_or_repo_id: object, filenames: object, *args: object, **kwargs: object) -> Any:
+            if isinstance(filenames, (list, tuple)):
+                stock_calls.append(
+                    (path_or_repo_id, tuple(str(f) for f in cast(list[object] | tuple[object, ...], filenames)))
+                )
+            target: object = (
+                repos[path_or_repo_id]
+                if isinstance(path_or_repo_id, str) and path_or_repo_id in repos
+                else path_or_repo_id
+            )
+            return orig_cached_files(target, filenames, *args, **kwargs)
+
+        return orig_cached_files, stock_calls, _redirect
+
+    def test_single_shard_multi_shard_and_weight_converter_hydration(self) -> None:
+        from vxpu import remote_pretrained
+
+        AutoModelForCausalLM, _, _, _, _, _, tf_hub, _, _, _ = self._require_transformers()
+        auto_load: Callable[..., Any] = getattr(AutoModelForCausalLM, "from_pretrained")
+        with tempfile.TemporaryDirectory() as tmp:
+            repos, server, servicer, addr, ids, qwen_logits, qwen_inv_freq, moe_state = self._setup_fixtures(tmp)
+            orig_cached_files, stock_calls, redirect = self._redirect_hub(tf_hub, repos)
+            try:
+                setattr(tf_hub, "cached_files", redirect)
+                with (
+                    mock.patch("transformers.models.auto.auto_factory.resolve_revision", side_effect=self._passthrough_revision),
+                    remote.enable(router=addr, device="cpu") as sess,
+                ):
+                    # 1. Single-shard Qwen2ForCausalLM hydrates with zero weight PutTensor uploads.
+                    model: Any = auto_load("org/model", dtype=torch.bfloat16, device_map="cuda")
+                    self.assertEqual(servicer.loaded_artifacts, ["org/model:main"])
+                    self.assertFalse(any(f.endswith(".safetensors") for _, fs in stock_calls for f in fs))
+                    self.assertLess(servicer.put_bytes, 128)
+                    param_shapes = {tuple(int(d) for d in p.shape) for p in model.parameters()}
+                    self.assertFalse(any(shape in param_shapes for shape in servicer.put_shapes))
+                    self.assertIs(model.lm_head.weight, model.model.embed_tokens.weight)
+                    q_proj = model.model.layers[0].self_attn.q_proj.weight
+                    self.assertIsInstance(q_proj, remote.RemoteTensor)
+                    self.assertEqual(q_proj.dtype, torch.bfloat16)
+                    inv_freq = model.model.rotary_emb.inv_freq
+                    self.assertIsInstance(inv_freq, remote.RemoteTensor)
+                    self.assertTrue(torch.equal(inv_freq.cpu(), qwen_inv_freq))
+                    self.assertEqual(len(remote_pretrained._stub_registry), 0)  # pyright: ignore[reportPrivateUsage]
+                    sess.flush_frees()
+                    bound_handles = {
+                        t.handle for t in (*model.parameters(), *model.buffers()) if isinstance(t, remote.RemoteTensor)
+                    }
+                    self.assertEqual(sess.stats().live_tensors, len(bound_handles))
+                    with torch.no_grad():
+                        self.assertTrue(torch.equal(model(ids.to("cuda")).logits.cpu(), qwen_logits))
+
+                    # Explicit revision is forwarded as artifact tag.
+                    _ = auto_load("org/model", revision="v2", dtype=torch.bfloat16, device_map="auto")
+                    self.assertEqual(servicer.loaded_artifacts, ["org/model:main", "org/model:v2"])
+
+                    # 2. Multi-shard checkpoint downloads index JSON normally and serves both shards from stubs.
+                    stock_calls.clear()
+                    put_bytes_before = servicer.put_bytes
+                    sharded_model: Any = auto_load("org/sharded", dtype=torch.bfloat16, device_map="cuda")
+                    self.assertEqual(servicer.loaded_artifacts[-1], "org/sharded:main")
+                    self.assertTrue(any(f.endswith(".safetensors.index.json") for _, fs in stock_calls for f in fs))
+                    self.assertFalse(any(f.endswith(".safetensors") for _, fs in stock_calls for f in fs))
+                    self.assertLess(servicer.put_bytes - put_bytes_before, 128)
+                    with torch.no_grad():
+                        self.assertTrue(torch.equal(sharded_model(ids.to("cuda")).logits.cpu(), qwen_logits))
+
+                    # 3. WeightConverter model (Qwen3Moe expert fusion) runs on worker with zero weight uploads.
+                    stock_calls.clear()
+                    put_bytes_before = servicer.put_bytes
+                    moe_model: Any = auto_load(
+                        "org/moe", dtype=torch.bfloat16, device_map="cuda", experts_implementation="eager"
+                    )
+                    self.assertEqual(servicer.loaded_artifacts[-1], "org/moe:main")
+                    self.assertFalse(any(f.endswith(".safetensors") for _, fs in stock_calls for f in fs))
+                    self.assertLess(servicer.put_bytes - put_bytes_before, 128)
+                    gate_up = moe_model.model.layers[0].mlp.experts.gate_up_proj
+                    self.assertIsInstance(gate_up, remote.RemoteTensor)
+                    self.assertEqual(gate_up.dtype, torch.bfloat16)
+                    for key, want in moe_state.items():
+                        got = moe_model.state_dict()[key]
+                        self.assertIsInstance(got, remote.RemoteTensor)
+                        self.assertTrue(torch.equal(got.cpu(), want), f"mismatch on {key}")
+
+                    # 4. Sequential per-shard hf_hub_download calls after downloading an index file
+                    #    must cleanly partition shard keys without duplication and resolve symlinked stubs.
+                    idx_file = os.path.join(repos["org/sharded"], "model.safetensors.index.json")
+                    with open(idx_file, encoding="utf-8") as f:
+                        idx_weight_map: dict[str, str] = json.load(f)["weight_map"]
+                    s1_want = {k for k, s in idx_weight_map.items() if s == "model-00001-of-00002.safetensors"}
+                    s2_want = {k for k, s in idx_weight_map.items() if s == "model-00002-of-00002.safetensors"}
+                    _, _, _, _, _, _, _, _, st_pkg, _ = self._require_transformers()
+
+                    def _fake_download(repo_id: str, filename: str, **_kw: object) -> str:
+                        if repo_id == "org/sharded" and filename == "model.safetensors.index.json":
+                            return idx_file
+                        raise AssertionError(f"unexpected stock download {repo_id}/{filename}")
+
+                    wrapped_dl = remote_pretrained._make_hub_wrapper(  # pyright: ignore[reportPrivateUsage]
+                        _fake_download, repo_param="repo_id", files_param="filename", multi=False
+                    )
+                    with remote_pretrained._hydration_scope(sess, "org/sharded", "main"):  # pyright: ignore[reportPrivateUsage]
+                        self.assertEqual(wrapped_dl("org/sharded", "model.safetensors.index.json"), idx_file)
+                        stub1: str = wrapped_dl("org/sharded", "model-00001-of-00002.safetensors")
+                        stub2: str = wrapped_dl("org/sharded", "model-00002-of-00002.safetensors")
+                        link1 = os.path.join(tmp, "symlink-shard1.safetensors")
+                        os.symlink(stub1, link1)
+                        with getattr(st_pkg, "safe_open")(link1, framework="pt") as sf1:
+                            s1_keys = set(sf1.keys())
+                        with getattr(st_pkg, "safe_open")(stub2, framework="pt") as sf2:
+                            s2_keys = set(sf2.keys())
+                        self.assertEqual(s1_keys, s1_want)
+                        self.assertEqual(s2_keys, s2_want)
+                        self.assertEqual(s1_keys & s2_keys, set())
+            finally:
+                remote.disable()
+                setattr(tf_hub, "cached_files", orig_cached_files)
+                server.stop(grace=1)
+                servicer.close()
+
+    def test_fallbacks_disable_unhook_and_stub_cleanup(self) -> None:
+        from vxpu import remote_pretrained
+
+        (
+            AutoModelForCausalLM, _, _, _, _, modeling_utils, tf_hub, hf_hub, safetensors, st_torch
+        ) = self._require_transformers()
+        auto_load: Callable[..., Any] = getattr(AutoModelForCausalLM, "from_pretrained")
+        pretrained_cls = modeling_utils.PreTrainedModel
+        _ = getattr(hf_hub, "hf_hub_download")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repos, server, servicer, addr, ids, qwen_logits, _, _ = self._setup_fixtures(tmp)
+            orig_cached_files, stock_calls, redirect = self._redirect_hub(tf_hub, repos)
+            try:
+                setattr(tf_hub, "cached_files", redirect)
+                saved_hooks = [
+                    (pretrained_cls, "from_pretrained", pretrained_cls.__dict__["from_pretrained"]),
+                    (tf_hub, "cached_files", tf_hub.__dict__["cached_files"]),
+                    (tf_hub, "hf_hub_download", tf_hub.__dict__["hf_hub_download"]),
+                    (modeling_utils, "safe_open", modeling_utils.__dict__["safe_open"]),
+                    (safetensors, "safe_open", safetensors.__dict__["safe_open"]),
+                    (st_torch, "load_file", st_torch.__dict__["load_file"]),
+                ]
+                pre_hf_download = getattr(hf_hub, "hf_hub_download")
+                with mock.patch("transformers.models.auto.auto_factory.resolve_revision", side_effect=self._passthrough_revision):
+                    with remote.enable(router=addr, device="cpu"):
+                        for owner, attr, pre in saved_hooks:
+                            self.assertIsNot(owner.__dict__[attr], pre)
+                        self.assertIsNot(getattr(hf_hub, "hf_hub_download"), pre_hf_download)
+
+                        # Local directory bypasses LoadModelWeights and uploads via PutTensor.
+                        local_model: Any = auto_load(repos["org/model"], dtype=torch.bfloat16, device_map="cuda")
+                        self.assertEqual(servicer.loaded_artifacts, [])
+                        self.assertGreater(servicer.put_bytes, 1024)
+                        with torch.no_grad():
+                            self.assertTrue(torch.equal(local_model(ids.to("cuda")).logits.cpu(), qwen_logits))
+
+                        # Non-remote device_map ("cpu" and None) bypasses LoadModelWeights.
+                        cpu_model: Any = auto_load("org/model", dtype=torch.bfloat16, device_map="cpu")
+                        none_model: Any = auto_load("org/model", dtype=torch.bfloat16)
+                        self.assertEqual(servicer.loaded_artifacts, [])
+                        self.assertNotIsInstance(cpu_model.model.embed_tokens.weight, remote.RemoteTensor)
+                        self.assertNotIsInstance(none_model.model.embed_tokens.weight, remote.RemoteTensor)
+
+                        # FAILED_PRECONDITION logs warning and falls straight through to stock download.
+                        servicer.fail_load_code = grpc.StatusCode.FAILED_PRECONDITION
+                        stock_calls.clear()
+                        bytes_before = servicer.put_bytes
+                        with self.assertLogs("vxpu.remote_pretrained", level="WARNING") as logs:
+                            fb_model: Any = auto_load("org/model", dtype=torch.bfloat16, device_map="cuda")
+                        self.assertEqual(servicer.loaded_artifacts, ["org/model:main"])
+                        self.assertTrue(any("FAILED_PRECONDITION" in m for m in logs.output))
+                        self.assertTrue(any(f.endswith(".safetensors") for _, fs in stock_calls for f in fs))
+                        self.assertGreater(servicer.put_bytes - bytes_before, 1024)
+                        self.assertEqual(len(remote_pretrained._stub_registry), 0)  # pyright: ignore[reportPrivateUsage]
+                        with torch.no_grad():
+                            self.assertTrue(torch.equal(fb_model(ids.to("cuda")).logits.cpu(), qwen_logits))
+                        servicer.fail_load_code = None
+
+                    # disable() restores every patched attribute cleanly.
+                    for owner, attr, pre in saved_hooks:
+                        self.assertIs(owner.__dict__[attr], pre)
+                    self.assertIs(getattr(hf_hub, "hf_hub_download"), pre_hf_download)
+
+                    # VXPU_REMOTE_PRETRAINED=0 disables all hooks.
+                    servicer.loaded_artifacts.clear()
+                    with (
+                        mock.patch.dict(os.environ, {"VXPU_REMOTE_PRETRAINED": "0"}),
+                        remote.enable(router=addr, device="cpu"),
+                    ):
+                        for owner, attr, pre in saved_hooks:
+                            self.assertIs(owner.__dict__[attr], pre)
+                        self.assertIs(getattr(hf_hub, "hf_hub_download"), pre_hf_download)
+                        _ = auto_load("org/model", dtype=torch.bfloat16, device_map="cuda")
+                        self.assertEqual(servicer.loaded_artifacts, [])
+            finally:
+                remote.disable()
+                setattr(tf_hub, "cached_files", orig_cached_files)
+                server.stop(grace=1)
+                servicer.close()
+
+    def test_overlapping_sessions_and_thread_isolation(self) -> None:
+        AutoModelForCausalLM, _, _, _, _, modeling_utils, tf_hub, _, _, _ = self._require_transformers()
+        auto_load: Callable[..., Any] = getattr(AutoModelForCausalLM, "from_pretrained")
+        pretrained_cls = modeling_utils.PreTrainedModel
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repos, server, servicer, addr, ids, qwen_logits, _, _ = self._setup_fixtures(tmp)
+            orig_cached_files, stock_calls, redirect = self._redirect_hub(tf_hub, repos)
+            s1: remote.RemoteSession | None = None
+            s2: remote.RemoteSession | None = None
+            try:
+                setattr(tf_hub, "cached_files", redirect)
+                pre_from_pretrained = pretrained_cls.__dict__["from_pretrained"]
+                pre_cached_files = tf_hub.__dict__["cached_files"]
+                with mock.patch("transformers.models.auto.auto_factory.resolve_revision", side_effect=self._passthrough_revision):
+                    s1_ready = threading.Event()
+                    s1_release = threading.Event()
+                    s1_err: list[BaseException] = []
+
+                    def _bg_session() -> None:
+                        bg: remote.RemoteSession | None = None
+                        try:
+                            bg = remote.RemoteSession(router=addr, device="cpu", target="", namespace="", timeout=30.0)
+                            s1_ready.set()
+                            s1_release.wait(timeout=30.0)
+                        except BaseException as exc:
+                            s1_err.append(exc)
+                            s1_ready.set()
+                        finally:
+                            if bg is not None:
+                                bg.close()
+
+                    bg_thread = threading.Thread(target=_bg_session)
+                    bg_thread.start()
+                    self.assertTrue(s1_ready.wait(timeout=30.0))
+                    self.assertEqual(s1_err, [])
+                    self.assertIsNot(pretrained_cls.__dict__["from_pretrained"], pre_from_pretrained)
+
+                    # Main thread has no session yet, so bg_thread must not hijack it.
+                    _ = auto_load("org/model", dtype=torch.bfloat16, device_map="cpu")
+                    self.assertEqual(servicer.loaded_artifacts, [])
+                    self.assertTrue(any(f.endswith(".safetensors") for _, fs in stock_calls for f in fs))
+
+                    # Open direct RemoteSession s2 on main thread, hydrate while s1 is active,
+                    # then close s1 first (out of order) and verify hooks stay installed until s2 closes.
+                    s2 = remote.RemoteSession(router=addr, device="cpu", target="", namespace="", timeout=30.0)
+                    stock_calls.clear()
+                    model: Any = auto_load("org/model", dtype=torch.bfloat16, device_map="cuda")
+                    self.assertEqual(servicer.loaded_artifacts, ["org/model:main"])
+                    self.assertFalse(any(f.endswith(".safetensors") for _, fs in stock_calls for f in fs))
+                    self.assertLess(servicer.put_bytes, 128)
+                    with torch.no_grad():
+                        self.assertTrue(torch.equal(model(ids.to("cuda")).logits.cpu(), qwen_logits))
+
+                    s1_release.set()
+                    bg_thread.join(timeout=30.0)
+                    self.assertEqual(s1_err, [])
+                    self.assertIsNot(pretrained_cls.__dict__["from_pretrained"], pre_from_pretrained)
+                    self.assertIsNot(tf_hub.__dict__["cached_files"], pre_cached_files)
+
+                    s2.close()
+                    s2 = None
+                    self.assertIs(pretrained_cls.__dict__["from_pretrained"], pre_from_pretrained)
+                    self.assertIs(tf_hub.__dict__["cached_files"], pre_cached_files)
+
+                    # Same-thread overlapping sessions closed out of order also restore cleanly.
+                    s1 = remote.RemoteSession(router=addr, device="cpu", target="", namespace="", timeout=30.0)
+                    s2 = remote.RemoteSession(router=addr, device="cpu", target="", namespace="", timeout=30.0)
+                    s1.close()
+                    s1 = None
+                    self.assertIsNot(pretrained_cls.__dict__["from_pretrained"], pre_from_pretrained)
+                    s2.close()
+                    s2 = None
+                    self.assertIs(pretrained_cls.__dict__["from_pretrained"], pre_from_pretrained)
+                    self.assertIs(tf_hub.__dict__["cached_files"], pre_cached_files)
+            finally:
+                if s1 is not None:
+                    s1.close()
+                if s2 is not None:
+                    s2.close()
+                remote.disable()
+                setattr(tf_hub, "cached_files", orig_cached_files)
+                server.stop(grace=1)
+                servicer.close()
 
 
 def _apply_requires_cuda(cls: type[unittest.TestCase]) -> type[unittest.TestCase]:
