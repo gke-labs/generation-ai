@@ -2739,6 +2739,250 @@ class TestWorkerServicerGRPC(unittest.TestCase):
             httpd.shutdown()
             httpd.server_close()
 
+    def test_run_ops_chain_client_handles_and_mid_batch_free(self) -> None:
+        sid = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+        session = self.servicer._sessions[sid]  # pyright: ignore[reportPrivateUsage]
+        a = torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], dtype=torch.float32)
+        w = torch.tensor([[1.0, 0.5], [-1.0, 2.0], [0.5, -0.5]], dtype=torch.float32)
+        b = torch.tensor([[0.25, -0.25], [1.0, 2.0]], dtype=torch.float32)
+        h_a = self._put_tensor(sid, a).handle
+        h_w = self._put_tensor(sid, w).handle
+        h_b = self._put_tensor(sid, b).handle
+
+        # High-bit client-assigned handles plus one handle matching next_handle to verify
+        # subsequent server allocations skip live client handles without colliding.
+        h_mm = (1 << 63) | 1
+        h_add = (1 << 63) | 2
+        h_vals = session.next_handle
+        h_idx = (1 << 63) | 3
+
+        resp = self.stub.RunOps(
+            worker_pb2.RunOpsRequest(
+                session_id=sid,
+                ops=[
+                    worker_pb2.BatchOp(
+                        op="aten.mm.default",
+                        args=[
+                            worker_pb2.OpArg(tensor_handle=h_a),
+                            worker_pb2.OpArg(tensor_handle=h_w),
+                        ],
+                        output_handles=[h_mm],
+                    ),
+                    worker_pb2.BatchOp(
+                        op="aten.add.Tensor",
+                        args=[
+                            worker_pb2.OpArg(tensor_handle=h_mm),
+                            worker_pb2.OpArg(tensor_handle=h_b),
+                        ],
+                        free_handles=[h_a],
+                        output_handles=[h_add],
+                    ),
+                    worker_pb2.BatchOp(
+                        op="aten.max.dim",
+                        args=[
+                            worker_pb2.OpArg(tensor_handle=h_add),
+                            worker_pb2.OpArg(int_val=1),
+                        ],
+                        free_handles=[h_mm],
+                        output_handles=[h_vals, h_idx],
+                    ),
+                    worker_pb2.BatchOp(
+                        op="aten.equal.default",
+                        args=[
+                            worker_pb2.OpArg(tensor_handle=h_add),
+                            worker_pb2.OpArg(tensor_handle=h_add),
+                        ],
+                    ),
+                ],
+                free_handles=[h_b],
+            )
+        )
+        self.assertEqual(len(resp.results), 4)
+        self.assertEqual(resp.results[0].tensor.handle, h_mm)
+        self.assertEqual(resp.results[1].tensor.handle, h_add)
+        self.assertEqual(resp.results[2].sequence_val.items[0].tensor.handle, h_vals)
+        self.assertEqual(resp.results[2].sequence_val.items[1].tensor.handle, h_idx)
+        self.assertTrue(resp.results[3].bool_val)
+
+        # Freed mid-batch and end-of-batch handles are gone.
+        for freed in (h_a, h_mm, h_b):
+            with self.assertRaises(grpc.RpcError) as err_ctx:
+                self.stub.GetTensor(worker_pb2.GetTensorRequest(session_id=sid, handle=freed))
+            self.assertEqual(err_ctx.exception.code(), grpc.StatusCode.NOT_FOUND)
+
+        # Final outputs match exact PyTorch numerics.
+        expected_add = a @ w + b
+        expected_vals, expected_idx = expected_add.max(dim=1)
+        torch.testing.assert_close(self._get_tensor(sid, h_add), expected_add)
+        torch.testing.assert_close(self._get_tensor(sid, h_vals), expected_vals)
+        self.assertTrue(torch.equal(self._get_tensor(sid, h_idx), expected_idx))
+
+        # Subsequent server allocation skips h_vals rather than colliding with it.
+        extra = self._put_tensor(sid, torch.tensor([9.0], dtype=torch.float32))
+        self.assertNotEqual(extra.handle, h_vals)
+        self.assertLess(extra.handle, 1 << 63)
+        torch.testing.assert_close(self._get_tensor(sid, h_vals), expected_vals)
+
+    def test_run_ops_errors_collisions_arity_and_read_only(self) -> None:
+        sid = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+        session = self.servicer._sessions[sid]  # pyright: ignore[reportPrivateUsage]
+        x = torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch.float32)
+        h_x = self._put_tensor(sid, x).handle
+        with session.lock:
+            h_ro = session.store_tensor(x.clone(), read_only=True).handle
+            h_prot = session.store_tensor(x.clone(), read_only=True).handle
+            session.protected_handles.add(h_prot)
+
+        # 1. Collision with live handle from PutTensor.
+        with self.assertRaises(grpc.RpcError) as err_ctx:
+            self.stub.RunOps(
+                worker_pb2.RunOpsRequest(
+                    session_id=sid,
+                    ops=[
+                        worker_pb2.BatchOp(
+                            op="aten.add.Tensor",
+                            args=[
+                                worker_pb2.OpArg(tensor_handle=h_x),
+                                worker_pb2.OpArg(tensor_handle=h_x),
+                            ],
+                            output_handles=[h_x],
+                        )
+                    ],
+                )
+            )
+        self.assertEqual(err_ctx.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
+        self.assertIn("op[0] (aten.add.Tensor)", err_ctx.exception.details() or "")
+
+        # 2. Collision with protected handle and zero/duplicate handles.
+        for bad_handles in ([h_prot], [0], [(1 << 63) | 9, (1 << 63) | 9]):
+            with self.assertRaises(grpc.RpcError) as err_ctx:
+                self.stub.RunOps(
+                    worker_pb2.RunOpsRequest(
+                        session_id=sid,
+                        ops=[
+                            worker_pb2.BatchOp(
+                                op="aten.add.Tensor",
+                                args=[
+                                    worker_pb2.OpArg(tensor_handle=h_x),
+                                    worker_pb2.OpArg(tensor_handle=h_x),
+                                ],
+                                output_handles=bad_handles,
+                            )
+                        ],
+                    )
+                )
+            self.assertEqual(err_ctx.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
+
+        # 3. Protected handle in per-op or end-of-batch free_handles is rejected.
+        with self.assertRaises(grpc.RpcError) as err_ctx:
+            self.stub.RunOps(
+                worker_pb2.RunOpsRequest(
+                    session_id=sid,
+                    ops=[
+                        worker_pb2.BatchOp(
+                            op="aten.add.Tensor",
+                            args=[
+                                worker_pb2.OpArg(tensor_handle=h_x),
+                                worker_pb2.OpArg(tensor_handle=h_x),
+                            ],
+                            free_handles=[h_prot],
+                        )
+                    ],
+                )
+            )
+        self.assertEqual(err_ctx.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+        self.assertIn("op[0] (aten.add.Tensor)", err_ctx.exception.details() or "")
+
+        # 4. Arity mismatches (single-output, multi-output, and non-tensor op) roll back cleanly.
+        handles_before = set(session.tensor_handles())
+        arity_cases = [
+            (
+                "aten.add.Tensor",
+                [worker_pb2.OpArg(tensor_handle=h_x), worker_pb2.OpArg(tensor_handle=h_x)],
+                [(1 << 63) | 20, (1 << 63) | 21],
+            ),
+            (
+                "aten.max.dim",
+                [worker_pb2.OpArg(tensor_handle=h_x), worker_pb2.OpArg(int_val=0)],
+                [(1 << 63) | 22],
+            ),
+            (
+                "aten.equal.default",
+                [worker_pb2.OpArg(tensor_handle=h_x), worker_pb2.OpArg(tensor_handle=h_x)],
+                [(1 << 63) | 23],
+            ),
+        ]
+        for op_name, op_args, out_handles in arity_cases:
+            with self.assertRaises(grpc.RpcError) as err_ctx:
+                self.stub.RunOps(
+                    worker_pb2.RunOpsRequest(
+                        session_id=sid,
+                        ops=[
+                            worker_pb2.BatchOp(
+                                op=op_name, args=op_args, output_handles=out_handles
+                            )
+                        ],
+                    )
+                )
+            self.assertEqual(err_ctx.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
+            self.assertIn(f"op[0] ({op_name})", err_ctx.exception.details() or "")
+        self.assertEqual(set(session.tensor_handles()), handles_before)
+
+        # 5. Read-only protection extends through views created earlier in the same batch.
+        h_view = (1 << 63) | 30
+        h_mut_out = (1 << 63) | 31
+        with self.assertRaises(grpc.RpcError) as err_ctx:
+            self.stub.RunOps(
+                worker_pb2.RunOpsRequest(
+                    session_id=sid,
+                    ops=[
+                        worker_pb2.BatchOp(
+                            op="aten.view.default",
+                            args=[
+                                worker_pb2.OpArg(tensor_handle=h_ro),
+                                worker_pb2.OpArg(
+                                    sequence_val=worker_pb2.OpArgList(
+                                        items=[worker_pb2.OpArg(int_val=4)]
+                                    )
+                                ),
+                            ],
+                            output_handles=[h_view],
+                        ),
+                        worker_pb2.BatchOp(
+                            op="aten.add_.Tensor",
+                            args=[
+                                worker_pb2.OpArg(tensor_handle=h_view),
+                                worker_pb2.OpArg(tensor_handle=h_x),
+                            ],
+                            output_handles=[h_mut_out],
+                        ),
+                    ],
+                )
+            )
+        self.assertEqual(err_ctx.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+        self.assertIn("op[1] (aten.add_.Tensor)", err_ctx.exception.details() or "")
+        # Read-only tensor is unmodified, failing op's handle was not leaked, and session stays usable.
+        torch.testing.assert_close(self._get_tensor(sid, h_ro), x)
+        self.assertNotIn(h_mut_out, session.tensor_handles())
+        h_ok = (1 << 63) | 32
+        ok_resp = self.stub.RunOps(
+            worker_pb2.RunOpsRequest(
+                session_id=sid,
+                ops=[
+                    worker_pb2.BatchOp(
+                        op="aten.add.Tensor",
+                        args=[
+                            worker_pb2.OpArg(tensor_handle=h_view),
+                            worker_pb2.OpArg(tensor_handle=h_x),
+                        ],
+                        output_handles=[h_ok],
+                    )
+                ],
+            )
+        )
+        self.assertEqual(ok_resp.results[0].tensor.handle, h_ok)
+        torch.testing.assert_close(self._get_tensor(sid, h_ok), x + x)
+
 
 @unittest.skipUnless(_has_torch, "requires torch")
 class TestWorkerServicerXLA(unittest.TestCase):
