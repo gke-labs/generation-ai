@@ -426,42 +426,89 @@ class MaxCacheLenClampingTest(unittest.TestCase):
 
     def test_compile_records_effective_max_cache_len_annotation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            cases = [
-                ("clamped", 256, 256),
-                ("default_ceiling", 16384, 8192),
+            sliding_cfg = transformers.Qwen2Config(
+                vocab_size=256,
+                hidden_size=32,
+                intermediate_size=64,
+                num_hidden_layers=2,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                max_position_embeddings=16384,
+                use_sliding_window=True,
+                sliding_window=64,
+                dtype=torch.bfloat16,
+            )
+            sliding_dir = os.path.join(td, "sliding_qwen2")
+            sliding_model: Any = getattr(transformers.AutoModelForCausalLM, "from_config")(sliding_cfg)
+            os.makedirs(sliding_dir, exist_ok=True)
+            getattr(sliding_model, "save_pretrained")(sliding_dir, safe_serialization=True)
+            with open(os.path.join(sliding_dir, "generation_config.json"), "w") as f:
+                json.dump({"do_sample": False}, f)
+
+            cases: list[tuple[str, str, list[str], int, bool]] = [
+                (
+                    "auto_paged_kv",
+                    _write_tiny_llama(os.path.join(td, "auto_paged"), max_position_embeddings=16384),
+                    [],
+                    16384,
+                    True,
+                ),
+                (
+                    "static_kv_clamped",
+                    _write_tiny_llama(os.path.join(td, "clamped"), max_position_embeddings=256),
+                    ["--static-kv"],
+                    256,
+                    False,
+                ),
+                (
+                    "static_kv_default_ceiling",
+                    _write_tiny_llama(os.path.join(td, "default_ceiling"), max_position_embeddings=16384),
+                    ["--static-kv"],
+                    8192,
+                    False,
+                ),
+                (
+                    "ineligible_sliding_window_fallback",
+                    sliding_dir,
+                    [],
+                    8192,
+                    False,
+                ),
             ]
-            for name, model_limit, want in cases:
-                model_dir = _write_tiny_llama(os.path.join(td, name), max_position_embeddings=model_limit)
-                captured: dict[str, Any] = {}
+            for name, model_dir, extra_args, want, want_paged in cases:
+                with self.subTest(case=name):
+                    captured: dict[str, Any] = {}
 
-                def fake_push(
-                    base_url: str,
-                    repo_name: str,
-                    tag: str,
-                    directory: str,
-                    annotations: Mapping[str, str] | None = None,
-                    artifact_type: str = modelstore.ARTIFACT_TYPE,
-                ) -> str:
-                    captured["annotations"] = dict(annotations or {})
-                    with open(os.path.join(directory, "binding.json")) as f:
-                        captured["binding"] = json.load(f)
-                    return "sha256:test"
+                    def fake_push(
+                        base_url: str,
+                        repo_name: str,
+                        tag: str,
+                        directory: str,
+                        annotations: Mapping[str, str] | None = None,
+                        artifact_type: str = modelstore.ARTIFACT_TYPE,
+                    ) -> str:
+                        captured["annotations"] = dict(annotations or {})
+                        with open(os.path.join(directory, "binding.json")) as f:
+                            captured["binding"] = json.load(f)
+                        return "sha256:test"
 
-                with (
-                    mock.patch.dict(os.environ, {}, clear=False),
-                    mock.patch.object(modelstore, "push_directory", side_effect=fake_push),
-                    mock.patch("sys.stdout", new=io.StringIO()),
-                ):
-                    rc = compile_mod.main([
-                        model_dir,
-                        "--modelstore",
-                        "http://127.0.0.1:1",
-                        "--tag",
-                        "test-tag",
-                    ])
+                    with (
+                        mock.patch.dict(os.environ, {}, clear=False),
+                        mock.patch.object(modelstore, "push_directory", side_effect=fake_push),
+                        mock.patch("sys.stdout", new=io.StringIO()),
+                    ):
+                        rc = compile_mod.main([
+                            model_dir,
+                            "--modelstore",
+                            "http://127.0.0.1:1",
+                            "--tag",
+                            "test-tag",
+                            *extra_args,
+                        ])
 
-                self.assertEqual(rc, 0)
-                annotations = cast(dict[str, str], captured["annotations"])
-                binding = cast(dict[str, Any], captured["binding"])
-                self.assertEqual(binding["max_cache_len"], want)
-                self.assertEqual(annotations["vnd.gke-labs.vxpu.max-cache-len"], str(want))
+                    self.assertEqual(rc, 0)
+                    annotations = cast(dict[str, str], captured["annotations"])
+                    binding = cast(dict[str, Any], captured["binding"])
+                    self.assertEqual(binding["max_cache_len"], want)
+                    self.assertEqual(annotations["vnd.gke-labs.vxpu.max-cache-len"], str(want))
+                    self.assertEqual("paged_kv" in binding, want_paged)

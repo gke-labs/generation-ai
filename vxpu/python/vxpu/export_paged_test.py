@@ -15,21 +15,27 @@
 
 """Tests for opt-in paged KV cache export (--paged-kv) of uniform GQA Hugging Face models."""
 
+from collections.abc import Mapping
+import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 from typing import Any, cast
 import unittest
+from unittest import mock
 
 import torch
 import transformers
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
+from . import compile as compile_mod
 from . import engine as engine_mod
 from . import export as export_mod
-from . import export_paged, lower, paged_kv
+from . import export_paged, lower, modelstore, paged_kv
+from . import plan as plan_mod
 from .engine import SamplingParams
 
 
@@ -310,6 +316,109 @@ class ExportPagedTest(unittest.TestCase):
             self.assertIn("paged_kv", disk_binding)
             self.assertEqual(disk_binding["max_cache_len"], 256)
             self.assertEqual(disk_binding["state"], [])
+
+    def test_compile_auto_paged_kv_lowering_serving_and_fallback(self) -> None:
+        llama_cfg = transformers.LlamaConfig(
+            vocab_size=128,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            max_position_embeddings=16384,
+            dtype=torch.float32,
+        )
+        sliding_cfg = transformers.Qwen2Config(
+            vocab_size=128,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            max_position_embeddings=16384,
+            use_sliding_window=True,
+            sliding_window=64,
+            dtype=torch.float32,
+        )
+
+        def run_compile(model_dir: str, dest_dir: str, extra_args: list[str]) -> tuple[dict[str, Any], dict[str, str]]:
+            captured_annotations: dict[str, str] = {}
+
+            def fake_push(
+                base_url: str,
+                repo_name: str,
+                tag: str,
+                directory: str,
+                annotations: Mapping[str, str] | None = None,
+                artifact_type: str = modelstore.ARTIFACT_TYPE,
+            ) -> str:
+                shutil.copytree(directory, dest_dir)
+                captured_annotations.update(annotations or {})
+                return "sha256:compiled"
+
+            with (
+                mock.patch.dict(os.environ, {}, clear=False),
+                mock.patch.object(modelstore, "push_directory", side_effect=fake_push),
+                mock.patch("sys.stdout", new=io.StringIO()),
+            ):
+                rc = compile_mod.main([
+                    model_dir,
+                    "--modelstore",
+                    "http://127.0.0.1:1",
+                    "--tag",
+                    "test-tag",
+                    *extra_args,
+                ])
+            self.assertEqual(rc, 0)
+            with open(os.path.join(dest_dir, "binding.json")) as f:
+                return cast(dict[str, Any], json.load(f)), captured_annotations
+
+        with tempfile.TemporaryDirectory() as td:
+            llama_dir = _write_checkpoint(os.path.join(td, "llama"), llama_cfg, seed=23)
+            paged_art = os.path.join(td, "llama_paged_art")
+            binding, annotations = run_compile(llama_dir, paged_art, [])
+            self.assertIn("paged_kv", binding)
+            self.assertEqual(binding["max_cache_len"], 16384)
+            self.assertEqual(annotations["vnd.gke-labs.vxpu.max-cache-len"], "16384")
+
+            # Lower both exported graphs through vxpu.lower.
+            for pt2_name in ("prefill.pt2", "decode.pt2"):
+                ep: Any = torch.export.load(os.path.join(paged_art, pt2_name))
+                report = lower.lower(ep.graph_module, plan_mod.Plan("cpu"))
+                self.assertIn("vxpu::paged_kv_write", report)
+                self.assertIn("vxpu::paged_gqa_attention", report)
+
+            # Serve compiled paged-KV artifact through Engine and match eager HF parity.
+            prompt = [3, 11, 27, 42, 5, 19, 63, 7, 29, 81, 14, 52, 9, 33, 71, 22, 48, 61]
+            eng: Any = engine_mod.Engine(paged_art, device="cpu")
+            sid = cast(str, eng.new_session())
+            self.assertEqual(_engine_greedy(eng, sid, prompt, 5), _hf_greedy(llama_dir, prompt, 5))
+            eng.close_session(sid)
+            eng.close()
+
+            # Explicit --static-kv escape hatch produces a static-KV artifact.
+            static_art = os.path.join(td, "llama_static_art")
+            static_binding, static_ann = run_compile(llama_dir, static_art, ["--max-cache-len", "64", "--static-kv"])
+            self.assertNotIn("paged_kv", static_binding)
+            self.assertEqual(static_binding["max_cache_len"], 64)
+            self.assertEqual(static_ann["vnd.gke-labs.vxpu.max-cache-len"], "64")
+
+            # Ineligible sliding-window model falls back to static KV cleanly and serves accurately.
+            sliding_dir = _write_checkpoint(os.path.join(td, "sliding"), sliding_cfg, seed=29)
+            sliding_art = os.path.join(td, "sliding_art")
+            sliding_binding, sliding_ann = run_compile(sliding_dir, sliding_art, ["--max-cache-len", "64"])
+            self.assertNotIn("paged_kv", sliding_binding)
+            self.assertEqual(sliding_binding["max_cache_len"], 64)
+            self.assertEqual(sliding_ann["vnd.gke-labs.vxpu.max-cache-len"], "64")
+
+            sliding_eng: Any = engine_mod.Engine(sliding_art, device="cpu")
+            sliding_sid = cast(str, sliding_eng.new_session())
+            self.assertEqual(
+                _engine_greedy(sliding_eng, sliding_sid, prompt, 5),
+                _hf_greedy(sliding_dir, prompt, 5),
+            )
+            sliding_eng.close_session(sliding_sid)
+            sliding_eng.close()
 
 
 if __name__ == "__main__":

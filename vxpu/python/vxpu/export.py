@@ -559,6 +559,7 @@ def export_artifact(
     step_tokens: int | None = None,
     draft: bool = False,
     paged_kv: bool = False,
+    auto_paged_kv: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Build the complete artifact directory for repo_id."""
     os.makedirs(out_dir, exist_ok=True)
@@ -577,8 +578,11 @@ def export_artifact(
         return export_qwen3_moe(
             out_dir, manifest, max_cache_len, step_tokens=step_tokens)
     config = AutoConfig.from_pretrained(repo_id, revision=revision)
+    use_paged_kv = paged_kv
     if paged_kv:
         export_paged.require_paged_kv(config)
+    elif auto_paged_kv:
+        use_paged_kv = export_paged.supports_paged_kv(config)
 
     quantization = fp8_config(config)
     # Size-oblivious reasoning for the prefill's symbolic length: without
@@ -610,7 +614,7 @@ def export_artifact(
         view = checkpoint_view(model, manifest["tensors"])
         swapped = (apply_fp8(model, config, view, manifest["tensors"])
                    if quantization else 0)
-        if paged_kv:
+        if use_paged_kv:
             exportable, prefill, decode, paged_geom = export_paged.export_graphs(
                 model,
                 config,

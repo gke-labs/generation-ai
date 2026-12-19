@@ -1164,6 +1164,36 @@ func emitBaseProgram(
 	}, nil
 }
 
+// hasCatalogKernelsForDevice reports whether any call site has a non-reference
+// kernel body in cat for device, or any call site when targeting TPU (where XLA
+// lowers the graph without compiled packages).
+func hasCatalogKernelsForDevice(callSites []*planpb.CallSite, cat *planpb.KernelCatalog, device string) bool {
+	if len(callSites) == 0 {
+		return false
+	}
+	normDev := NormalizeDeviceType(device)
+	if normDev == "tpu" {
+		return true
+	}
+	opsPresent := make(map[string]bool, len(callSites))
+	for _, cs := range callSites {
+		if cs != nil && cs.Op != "" {
+			opsPresent[cs.Op] = true
+		}
+	}
+	for _, body := range cat.GetBodies() {
+		if body == nil || !opsPresent[body.GetOp()] || body.GetName() == "reference" {
+			continue
+		}
+		for _, d := range body.GetDevices() {
+			if NormalizeDeviceType(d) == normDev {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func planProgram(
 	ctx context.Context,
 	in programInput,
@@ -1189,12 +1219,6 @@ func planProgram(
 			callSites = append(callSites, seg.CallSites...)
 		}
 	}
-	hasCustomOps := len(callSites) > 0
-	for _, seg := range segments {
-		if seg != nil {
-			seg.Run = decideSegmentRunForDevice(seg, hasCustomOps, device, opts.Goal)
-		}
-	}
 	if len(in.rowCounts) > 0 {
 		rowCounts32 := toInt32Slice(in.rowCounts)
 		for _, cs := range callSites {
@@ -1206,6 +1230,12 @@ func planProgram(
 		cat, err = DefaultKernelCatalog()
 		if err != nil {
 			return nil, false, fmt.Errorf("default kernel catalog: %w", err)
+		}
+	}
+	hasKernels := hasCatalogKernelsForDevice(callSites, cat, device)
+	for _, seg := range segments {
+		if seg != nil {
+			seg.Run = decideSegmentRunForDevice(seg, hasKernels, device, opts.Goal)
 		}
 	}
 	sites, err := PlanSites(ctx, callSites, cat, in.table, device, PlanOptions{
