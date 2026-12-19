@@ -152,6 +152,43 @@ def resolve_device(device_str: str) -> torch.device:
     raise ValueError(f"unsupported device type {device.type!r}; expected cpu, cuda, xla, or tpu")
 
 
+def _non_neg_int(value: object) -> int:
+    """Converts an integer attribute to a non-negative int, returning 0 for other types."""
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, int):
+        return max(0, value)
+    return 0
+
+
+def _cuda_device_properties(device: torch.device) -> worker_pb2.DeviceProperties | None:
+    """Queries CUDA hardware properties and free VRAM for a bound CUDA device."""
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return None
+    get_props: Callable[[torch.device], object] = getattr(torch.cuda, "get_device_properties")
+    props = get_props(device)
+    free_memory = 0
+    try:
+        free_val, _ = torch.cuda.mem_get_info(device)
+        free_memory = max(0, int(free_val))
+    except (RuntimeError, AssertionError, AttributeError):
+        free_memory = 0
+    return worker_pb2.DeviceProperties(
+        name=str(getattr(props, "name", "")),
+        major=_non_neg_int(getattr(props, "major", 0)),
+        minor=_non_neg_int(getattr(props, "minor", 0)),
+        total_memory_bytes=_non_neg_int(getattr(props, "total_memory", 0)),
+        free_memory_bytes=free_memory,
+        multi_processor_count=_non_neg_int(getattr(props, "multi_processor_count", 0)),
+        memory_clock_rate_khz=_non_neg_int(getattr(props, "memory_clock_rate", 0)),
+        memory_bus_width_bits=_non_neg_int(getattr(props, "memory_bus_width", 0)),
+        clock_rate_khz=_non_neg_int(getattr(props, "clock_rate", 0)),
+        l2_cache_size_bytes=_non_neg_int(getattr(props, "L2_cache_size", 0)),
+        is_integrated=bool(getattr(props, "is_integrated", False)),
+        warp_size=_non_neg_int(getattr(props, "warp_size", 0)),
+    )
+
+
 class _ReadOnlyTensorError(Exception):
     """Raised when an operator attempts to mutate a read-only tensor handle in place."""
 
@@ -3657,6 +3694,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                     self._default_device_resolved = device
                 else:
                     device = self._resolve_default_device_locked()
+                device_props = _cuda_device_properties(device)
             except ValueError as e:
                 context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
             except RuntimeError as e:
@@ -3675,6 +3713,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
             session_id=session_id,
             device=str(device),
             mesh=resp_mesh,
+            device_properties=device_props,
         )
 
     def CloseSession(

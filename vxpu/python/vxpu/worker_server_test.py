@@ -454,6 +454,91 @@ class TestWorkerServicerGRPC(unittest.TestCase):
             self.stub.GetTensor(worker_pb2.GetTensorRequest(session_id=sid, handle=out_handle))
         self.assertEqual(ctx_closed.exception.code(), grpc.StatusCode.NOT_FOUND)
 
+    def test_create_session_device_properties(self) -> None:
+        cpu_sess = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu"))
+        self.assertFalse(cpu_sess.HasField("device_properties"))
+
+        l4_total = 24 * 1024**3
+        l4_free = 18 * 1024**3
+        l4_l2 = 48 * 1024**2
+        fake_props = types.SimpleNamespace(
+            name="NVIDIA L4",
+            major=8,
+            minor=9,
+            total_memory=l4_total,
+            multi_processor_count=58,
+            memory_clock_rate=6251000,
+            memory_bus_width=192,
+            clock_rate=2040000,
+            L2_cache_size=l4_l2,
+            is_integrated=False,
+            warp_size=32,
+        )
+        with (
+            mock.patch.object(torch.cuda, "is_available", return_value=True),
+            mock.patch.object(torch.cuda, "current_device", return_value=0),
+            mock.patch.object(torch.cuda, "device_count", return_value=1),
+            mock.patch.object(torch.cuda, "get_device_properties", return_value=fake_props) as mock_props,
+            mock.patch.object(torch.cuda, "mem_get_info", return_value=(l4_free, l4_total)) as mock_mem,
+        ):
+            cuda_sess = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cuda"))
+        mock_props.assert_called_once_with(torch.device("cuda", 0))
+        mock_mem.assert_called_once_with(torch.device("cuda", 0))
+        self.assertEqual(cuda_sess.device, "cuda:0")
+        self.assertTrue(cuda_sess.HasField("device_properties"))
+        dp = cuda_sess.device_properties
+        self.assertEqual(dp.name, "NVIDIA L4")
+        self.assertEqual((dp.major, dp.minor), (8, 9))
+        self.assertEqual(dp.total_memory_bytes, l4_total)
+        self.assertEqual(dp.free_memory_bytes, l4_free)
+        self.assertEqual(dp.multi_processor_count, 58)
+        self.assertEqual(dp.memory_clock_rate_khz, 6251000)
+        self.assertEqual(dp.memory_bus_width_bits, 192)
+        self.assertEqual(dp.clock_rate_khz, 2040000)
+        self.assertEqual(dp.l2_cache_size_bytes, l4_l2)
+        self.assertFalse(dp.is_integrated)
+        self.assertEqual(dp.warp_size, 32)
+
+        # Missing version-dependent attributes and mem_get_info errors fall back to 0/False.
+        minimal_props = types.SimpleNamespace(name="Minimal GPU", major=9, minor=0, total_memory=l4_total)
+        with (
+            mock.patch.object(torch.cuda, "is_available", return_value=True),
+            mock.patch.object(torch.cuda, "current_device", return_value=0),
+            mock.patch.object(torch.cuda, "device_count", return_value=1),
+            mock.patch.object(torch.cuda, "get_device_properties", return_value=minimal_props),
+            mock.patch.object(torch.cuda, "mem_get_info", side_effect=RuntimeError("no driver")),
+        ):
+            min_sess = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cuda"))
+        mdp = min_sess.device_properties
+        self.assertEqual(mdp.name, "Minimal GPU")
+        self.assertEqual(mdp.free_memory_bytes, 0)
+        self.assertEqual(mdp.memory_clock_rate_khz, 0)
+        self.assertEqual(mdp.memory_bus_width_bits, 0)
+        self.assertEqual(mdp.clock_rate_khz, 0)
+        self.assertEqual(mdp.l2_cache_size_bytes, 0)
+        self.assertFalse(mdp.is_integrated)
+        self.assertEqual(mdp.warp_size, 0)
+
+        # A failing get_device_properties call must abort without leaking a session.
+        active_before = self.stub.GetWorkerStatus(worker_pb2.GetWorkerStatusRequest()).active_sessions
+        with (
+            mock.patch.object(torch.cuda, "is_available", return_value=True),
+            mock.patch.object(torch.cuda, "current_device", return_value=0),
+            mock.patch.object(torch.cuda, "device_count", return_value=1),
+            mock.patch.object(
+                torch.cuda, "get_device_properties", side_effect=RuntimeError("cuda query failed")
+            ),
+        ):
+            with self.assertRaises(grpc.RpcError) as err_ctx:
+                self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cuda"))
+        self.assertEqual(err_ctx.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+        active_after = self.stub.GetWorkerStatus(worker_pb2.GetWorkerStatusRequest()).active_sessions
+        self.assertEqual(active_after, active_before)
+
+        self.stub.CloseSession(worker_pb2.CloseSessionRequest(session_id=min_sess.session_id))
+        self.stub.CloseSession(worker_pb2.CloseSessionRequest(session_id=cuda_sess.session_id))
+        self.stub.CloseSession(worker_pb2.CloseSessionRequest(session_id=cpu_sess.session_id))
+
     def test_idle_session_reaper(self) -> None:
         srv, svc = worker_server.create_server(device="cpu", keep_alive_s=1)
         port = srv.add_insecure_port("127.0.0.1:0")
@@ -4098,6 +4183,22 @@ if _has_torch:
                 stub = worker_pb2_grpc.TensorWorkerStub(channel)
                 sess = stub.CreateSession(worker_pb2.CreateSessionRequest(device="cuda"))
                 self.assertTrue(sess.device.startswith("cuda:"))
+                self.assertTrue(sess.HasField("device_properties"))
+                dev = torch.device(sess.device)
+                get_props: Callable[[torch.device], object] = getattr(
+                    torch.cuda, "get_device_properties"
+                )
+                cuda_props = get_props(dev)
+                dp = sess.device_properties
+                self.assertEqual(dp.name, getattr(cuda_props, "name"))
+                self.assertEqual((dp.major, dp.minor), torch.cuda.get_device_capability(dev))
+                self.assertEqual(dp.total_memory_bytes, getattr(cuda_props, "total_memory"))
+                self.assertGreater(dp.free_memory_bytes, 0)
+                self.assertLessEqual(dp.free_memory_bytes, dp.total_memory_bytes)
+                self.assertEqual(dp.multi_processor_count, getattr(cuda_props, "multi_processor_count"))
+                self.assertEqual(dp.memory_bus_width_bits, getattr(cuda_props, "memory_bus_width", 0))
+                self.assertEqual(dp.l2_cache_size_bytes, getattr(cuda_props, "L2_cache_size", 0))
+                self.assertEqual(dp.warp_size, getattr(cuda_props, "warp_size", 0))
                 sid = sess.session_id
 
                 a = torch.randn((512, 512), dtype=torch.float32)
