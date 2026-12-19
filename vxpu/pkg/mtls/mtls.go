@@ -359,6 +359,10 @@ func (c *serverCreds) ServerHandshake(rawConn net.Conn) (net.Conn, credentials.A
 		if rawConn.RemoteAddr() != nil {
 			peerAddr = rawConn.RemoteAddr().String()
 		}
+		// Kubelet TCP readiness probes open a connection and close it immediately
+		// without sending a TLS ClientHello, which causes ServerHandshake to return
+		// io.EOF every few seconds. Log these closes at V(4) so probes do not flood
+		// agent logs while real mTLS refusals stay at default verbosity.
 		if errors.Is(err, io.EOF) {
 			c.log.V(4).Info("Peer closed agent mTLS connection before handshake", "peer", peerAddr, "reason", err.Error())
 			return nil, nil, err
