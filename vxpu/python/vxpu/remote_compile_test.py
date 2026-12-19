@@ -1536,6 +1536,54 @@ class TestRemoteCompileBackend(unittest.TestCase):
             s1.close()
         self.assertIs(getattr(torch, "compile"), orig_compile)
 
+    def test_hf_generate_static_cache_greedy_and_sampling(self) -> None:
+        """Verifies unmodified AutoModelForCausalLM.generate with static cache compiles and replays decode."""
+        try:
+            from transformers import AutoModelForCausalLM, Qwen2Config
+        except ImportError:
+            self.skipTest("requires transformers")
+
+        _manual_seed(0)
+        cfg = Qwen2Config(
+            vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=1,
+            num_attention_heads=4, num_key_value_heads=2, bos_token_id=1, eos_token_id=None, pad_token_id=0,
+        )
+        auto_cls: Any = AutoModelForCausalLM
+        ref_model: Any = auto_cls.from_config(cfg).eval()
+        rem_model: Any = auto_cls.from_config(cfg).eval()
+        rem_model.load_state_dict(ref_model.state_dict())
+        ids = torch.tensor([[1, 5, 9, 13]], dtype=torch.long)
+        ref_greedy: torch.Tensor = ref_model.generate(ids, max_new_tokens=4, do_sample=False)
+
+        with mock.patch.object(torch.cuda, "is_available", return_value=False):
+            with remote.enable(router=self.address, device="cpu"):
+                rem_model.to("cuda")
+                ids_rem = ids.to("cuda")
+
+                self.servicer.reset_counts()
+                rem_greedy_1: torch.Tensor = rem_model.generate(
+                    ids_rem, max_new_tokens=4, cache_implementation="static", do_sample=False
+                )
+                self.assertTrue(torch.equal(rem_greedy_1.cpu(), ref_greedy))
+                self.assertEqual(self.servicer.define_compiles, [True])
+                self.assertEqual(len(self.servicer.call_handles), 3)
+
+                self.servicer.reset_counts()
+                rem_sample: torch.Tensor = rem_model.generate(
+                    ids_rem, max_new_tokens=4, cache_implementation="static", do_sample=True, top_p=0.9, top_k=10
+                )
+                self.assertEqual(tuple(rem_sample.shape), (1, ids.shape[1] + 4))
+                self.assertEqual(self.servicer.define_compiles, [])
+                self.assertEqual(len(self.servicer.call_handles), 3)
+
+                self.servicer.reset_counts()
+                rem_greedy_2: torch.Tensor = rem_model.generate(
+                    ids_rem, max_new_tokens=4, cache_implementation="static", do_sample=False
+                )
+                self.assertTrue(torch.equal(rem_greedy_2.cpu(), ref_greedy))
+                self.assertEqual(self.servicer.define_compiles, [])
+                self.assertEqual(len(self.servicer.call_handles), 3)
+
 
 if __name__ == "__main__":
     unittest.main()
