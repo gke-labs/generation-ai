@@ -73,8 +73,34 @@ esac
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 cd "${REPO_ROOT}"
 
+# Retry a submodule checkout with exponential backoff so transient GitHub 5xx
+# errors do not abort the GPU shard before tests run.
+checkout_submodule_with_retry() {
+  local submodule_path="$1"
+  local max_attempts=5
+  local delay_secs=5
+  local attempt=1
+  local status
+
+  while true; do
+    status=0
+    git submodule update --init "${submodule_path}" || status=$?
+    if [ "${status}" -eq 0 ]; then
+      return 0
+    fi
+    if [ "${attempt}" -ge "${max_attempts}" ]; then
+      echo "Error: git submodule update --init ${submodule_path} failed after ${max_attempts} attempts (exit ${status})" >&2
+      return "${status}"
+    fi
+    echo "Warning: git submodule update --init ${submodule_path} failed with exit ${status} (attempt ${attempt}/${max_attempts}); retrying in ${delay_secs}s..." >&2
+    sleep "${delay_secs}"
+    attempt=$((attempt + 1))
+    delay_secs=$((delay_secs * 2))
+  done
+}
+
 # Check out the pinned deepseek_v41 submodule for tests that use tiny DeepSeek.
-git submodule update --init vxpu/third_party/deepseek_v41
+checkout_submodule_with_retry "vxpu/third_party/deepseek_v41"
 
 # Fail if the model source is absent instead of skipping tests that need it.
 if [ ! -f "vxpu/third_party/deepseek_v41/inference/model.py" ]; then
