@@ -1008,7 +1008,11 @@ first `TensorWorker` session, and a pod can serve `TensorWorker` sessions before
 any `LoadModel` call. `TensorWorker` (`proto/worker.proto`) provides
 session-scoped remote tensor storage and on-demand `torch.ops.aten.*` and
 `torch.ops.vxpu.*` execution under `torch.no_grad()` for passthrough workloads
-(#1037). Each session owns a tensor table and a function table on its target
+(#1037). For uncompiled eager workloads that cannot amortize per-op RPC latency
+through compiled functions, `RunOps` executes an ordered batch of operators in
+one unary RPC with optional client-assigned output handles (partitioned above
+server-allocated `< 2^63` handles) and mid-batch or end-of-batch handle cleanup.
+Each session owns a tensor table and a function table on its target
 device (CUDA, XLA/TPU, or CPU) and reclaims device memory and functions when
 handles are freed, when the session closes, or when an idle session expires.
 Because `TensorWorker` mediates every tensor handle, operator call, and function
@@ -1274,7 +1278,7 @@ clients to existing worker pods and tensors. A single background reconciliation
 loop periodically flushes activity timestamps and prunes closed, expired, or
 dead-pod sessions. Local `--agent` development mode keeps sessions in memory
 without requiring a Kubernetes API server. The router forwards `PutTensor`,
-`GetTensor`, `RunOp`, `FreeTensors`, `Sync`, `DefineFunction`, `CallFunction`,
+`GetTensor`, `RunOp`, `RunOps`, `FreeTensors`, `Sync`, `DefineFunction`, `CallFunction`,
 `FreeFunctions`, `GetSessionStats`, and `CloseSession` directly over a pooled
 gRPC connection, using mTLS when configured. For routed serving session IDs
 (`modelKey:backendSessionID`), `GetSessionStats` dispatches directly to the

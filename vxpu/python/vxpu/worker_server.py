@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import argparse
 from collections import OrderedDict
-from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 import contextlib
 import ctypes
 from dataclasses import dataclass, field, replace
@@ -69,6 +69,9 @@ from . import aoti, modelstore, mtls, plan, rehydrate, worker_memory, worker_pb2
 _LOG = logging.getLogger(__name__)
 MAX_MESSAGE_BYTES: int = 1024 * 1024 * 1024
 DEFAULT_MAX_COMPILED_FUNCTIONS: int = 64
+# Server-allocated tensor handles stay in the lower half of uint64 so clients
+# can assign conflict-free handles in the upper half (>= _SERVER_HANDLE_LIMIT).
+_SERVER_HANDLE_LIMIT: int = 1 << 63
 
 _OP_SEGMENT_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9_]+$")
 SHA256_RE: re.Pattern[str] = re.compile(r"[0-9a-f]{64}")
@@ -1657,20 +1660,39 @@ class _Session:
     def enforce_budgets(self) -> None:
         self.memory.enforce_budgets()
 
+    def has_handle(self, handle: int) -> bool:
+        return self.memory.handle_tier(self.session_id, handle) is not None
+
+    def _allocate_handle(self) -> int:
+        while self.has_handle(self.next_handle) or self.next_handle in self.protected_handles:
+            self.next_handle += 1
+        if self.next_handle >= _SERVER_HANDLE_LIMIT:
+            raise RuntimeError("session tensor handle space exhausted")
+        handle = self.next_handle
+        self.next_handle += 1
+        return handle
+
     def store_tensor(
         self,
         tensor: torch.Tensor,
         *,
+        handle: int | None = None,
         enforce_budget: bool = True,
         read_only: bool = False,
         lineage: worker_memory.Lineage | None = None,
         pin: bool = False,
         shared_aliases: Sequence[int] = (),
     ) -> worker_pb2.TensorMeta:
-        handle = self.next_handle
-        self.next_handle += 1
+        if handle is None:
+            assigned = self._allocate_handle()
+        else:
+            assigned = int(handle)
+            if assigned <= 0:
+                raise ValueError(f"output handle must be non-zero, got {assigned}")
+            if assigned in self.protected_handles or self.has_handle(assigned):
+                raise ValueError(f"output handle {assigned} already exists in session")
         meta = worker_pb2.TensorMeta(
-            handle=handle,
+            handle=assigned,
             shape=list(tensor.shape),
             dtype=dtype_to_name(tensor.dtype),
             stride=list(tensor.stride()),
@@ -1678,7 +1700,7 @@ class _Session:
         )
         self.memory.store(
             self.session_id,
-            handle,
+            assigned,
             tensor,
             enforce_budget=enforce_budget,
             read_only=read_only,
@@ -1695,8 +1717,7 @@ class _Session:
         enforce_budget: bool = True,
         pin: bool = False,
     ) -> tuple[worker_pb2.TensorMeta, torch.Tensor, int]:
-        handle = self.next_handle
-        self.next_handle += 1
+        handle = self._allocate_handle()
         tensor, loaded_bytes = self.memory.store_shared_weight(
             self.session_id,
             handle,
@@ -1791,7 +1812,8 @@ def _compile_run_op_arg(
 
 
 def _prepare_run_op_args(
-    request: worker_pb2.RunOpRequest,
+    args: Sequence[worker_pb2.OpArg],
+    kwargs: Sequence[worker_pb2.NamedOpArg],
     traits: _OpTraits,
     device: torch.device,
 ) -> tuple[
@@ -1808,11 +1830,11 @@ def _prepare_run_op_args(
         _compile_run_op_arg(
             arg, device, handle_to_slot, mutated if idx in traits.write_arg_indices else None
         )
-        for idx, arg in enumerate(request.args)
+        for idx, arg in enumerate(args)
     )
     compiled_kwargs_list: list[tuple[str, _CompiledArg]] = []
     has_write_kwarg = False
-    for named in request.kwargs:
+    for named in kwargs:
         if not named.name:
             raise ValueError("kwarg name must not be empty")
         is_write = named.name in traits.write_kwarg_names
@@ -1830,6 +1852,133 @@ def _prepare_run_op_args(
         bool(mutated) or traits.always_mutating or traits.mutates_all_inputs or has_write_kwarg
     )
     return compiled_args, tuple(compiled_kwargs_list), ordered_inputs, mutated, is_mutating
+
+
+@dataclass(frozen=True)
+class _PreparedOp:
+    op_name: str
+    op_fn: Callable[..., object]
+    traits: _OpTraits
+    compiled_args: tuple[_CompiledArg, ...]
+    compiled_kwargs: tuple[tuple[str, _CompiledArg], ...]
+    ordered_inputs: tuple[int, ...]
+    mutated_handles: list[int]
+    is_mutating: bool
+    free_handles: tuple[int, ...]
+    output_handles: tuple[int, ...]
+
+
+def _prepare_op(
+    op_name: str,
+    args: Sequence[worker_pb2.OpArg],
+    kwargs: Sequence[worker_pb2.NamedOpArg],
+    free_handles: Sequence[int],
+    output_handles: Sequence[int],
+    device: torch.device,
+) -> _PreparedOp:
+    """Resolves and validates one RunOp or BatchOp outside the session lock."""
+    if not op_name:
+        raise ValueError("op is required")
+    op_fn = resolve_op(op_name)
+    traits = _inspect_op(op_name, op_fn)
+    compiled_args, compiled_kwargs, ordered_inputs, mutated_handles, is_mutating = (
+        _prepare_run_op_args(args, kwargs, traits, device)
+    )
+    out_handles = tuple(int(h) for h in output_handles)
+    seen_out: set[int] = set()
+    for h in out_handles:
+        if h <= 0:
+            raise ValueError(f"output handle must be non-zero, got {h}")
+        if h in seen_out:
+            raise ValueError(f"duplicate output handle {h}")
+        seen_out.add(h)
+    return _PreparedOp(
+        op_name=op_name,
+        op_fn=op_fn,
+        traits=traits,
+        compiled_args=compiled_args,
+        compiled_kwargs=compiled_kwargs,
+        ordered_inputs=ordered_inputs,
+        mutated_handles=mutated_handles,
+        is_mutating=is_mutating,
+        free_handles=tuple(int(h) for h in free_handles),
+        output_handles=out_handles,
+    )
+
+
+def _run_prepared_op(
+    session: _Session,
+    op: _PreparedOp,
+    context: grpc.ServicerContext,
+    *,
+    error_prefix: str = "",
+) -> worker_pb2.OpResult:
+    """Executes one prepared op under session.lock with free/collision checks and gRPC error mapping."""
+    prefix = f"{error_prefix}: " if error_prefix else ""
+    op_prefix = prefix or f"{op.op_name}: "
+    if op.free_handles:
+        blocked = [h for h in op.free_handles if h in session.protected_handles]
+        if blocked:
+            context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"{prefix}cannot free engine-managed tensor handles {blocked}",
+            )
+    if op.output_handles:
+        free_set = set(op.free_handles)
+        for h in op.output_handles:
+            if h in session.protected_handles:
+                context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    f"{prefix}output handle {h} collides with a protected tensor handle",
+                )
+            if h not in free_set and session.has_handle(h):
+                context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    f"{prefix}output handle {h} already exists in session",
+                )
+    if op.free_handles:
+        try:
+            session.free_handles(op.free_handles)
+        except (OSError, RuntimeError) as e:
+            context.abort(grpc.StatusCode.INTERNAL, f"{prefix}{e}")
+    can_record = (
+        op.traits.deterministic
+        and not op.traits.may_alias
+        and not op.is_mutating
+        and session.can_rematerialize()
+    )
+    try:
+        with _rollback_handles(session) as created, session.pin_handles(op.ordered_inputs):
+            return _execute_run_op(
+                session,
+                op.op_name,
+                op.op_fn,
+                op.traits,
+                op.compiled_args,
+                op.compiled_kwargs,
+                op.ordered_inputs,
+                op.mutated_handles,
+                can_record,
+                created,
+                output_handles=op.output_handles,
+            )
+    except KeyError as e:
+        context.abort(grpc.StatusCode.NOT_FOUND, f"{prefix}{e}")
+    except _ReadOnlyTensorError as e:
+        context.abort(grpc.StatusCode.FAILED_PRECONDITION, f"{prefix}{e}")
+    except (TypeError, ValueError, IndexError) as e:
+        context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"{op_prefix}{e}")
+    except (OSError, RuntimeError) as e:
+        context.abort(grpc.StatusCode.INTERNAL, f"{op_prefix}{e}")
+
+
+def _count_result_tensors(value: object) -> int:
+    """Counts torch.Tensor leaves in an operator return value."""
+    if isinstance(value, torch.Tensor):
+        return 1
+    if _is_object_tuple(value) or _is_object_list(value):
+        return sum(_count_result_tensors(item) for item in value)
+    return 0
 
 
 def _make_lineage_builder(
@@ -2058,6 +2207,8 @@ def _execute_run_op(
     mutated_handles: list[int],
     can_record: bool,
     created: list[int],
+    *,
+    output_handles: Sequence[int] = (),
 ) -> worker_pb2.OpResult:
     """Runs one resolved operator on pinned session inputs and encodes its outputs with optional lineage."""
     slots: list[_SlotValue] = []
@@ -2088,6 +2239,15 @@ def _execute_run_op(
             raw_out = op_fn(*args, **kwargs)
         if timer is not None:
             timer.stop()
+        output_iter: Iterator[int] | None = None
+        if output_handles:
+            actual_tensors = _count_result_tensors(raw_out)
+            if actual_tensors != len(output_handles):
+                raise ValueError(
+                    f"expected {len(output_handles)} output tensor(s) for output_handles, "
+                    f"got {actual_tensors}"
+                )
+            output_iter = iter(output_handles)
         lineage_factory = (
             _make_lineage_builder(
                 timer, op_name, input_versions, input_skeys, raw_out,
@@ -2100,6 +2260,7 @@ def _execute_run_op(
             raw_out, session, enforce_budget=False, created_handles=created,
             ro_sources=ro_tensors, shared_sources=shared_sources,
             return_aliasing=return_aliasing, lineage_factory=lineage_factory,
+            output_handles=output_iter,
         )
         if traits.may_alias and not worker_memory.supports_storage_key(session.device):
             _link_op_aliases(
@@ -3119,6 +3280,7 @@ def encode_result(
     return_aliasing: _ReturnAliasing = _NO_RETURN_ALIASING,
     lineage_factory: Callable[[torch.Tensor, tuple[int, ...]], worker_memory.Lineage | None]
     | None = None,
+    output_handles: Iterator[int] | None = None,
     _path: tuple[int, ...] = (),
 ) -> worker_pb2.OpResult:
     """Encodes a PyTorch operator output into a proto OpResult, storing any tensors."""
@@ -3129,8 +3291,10 @@ def encode_result(
         is_ro = _aliases_read_only(value, ro_sources, may_alias)
         shared_ids = _aliased_shared_ids(value, shared_sources, may_alias)
         lineage = None if is_ro else (lineage_factory(value, _path) if lineage_factory is not None else None)
+        assigned_handle = next(output_handles) if output_handles is not None else None
         meta = session.store_tensor(
             value,
+            handle=assigned_handle,
             enforce_budget=enforce_budget,
             read_only=is_ro,
             lineage=lineage,
@@ -3158,6 +3322,7 @@ def encode_result(
                 shared_sources=shared_sources,
                 return_aliasing=_ReturnAliasing(single=return_aliasing.for_item(idx)),
                 lineage_factory=lineage_factory,
+                output_handles=output_handles,
                 _path=(*_path, idx),
             )
             for idx, item in enumerate(value)
@@ -3176,6 +3341,7 @@ def encode_result(
                 shared_sources=shared_sources,
                 return_aliasing=_ReturnAliasing(single=return_aliasing.for_item(idx)),
                 lineage_factory=lineage_factory,
+                output_handles=output_handles,
                 _path=(*_path, idx),
             )
             for idx, item in enumerate(value)
@@ -3629,53 +3795,72 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
     ) -> worker_pb2.RunOpResponse:
         """Executes a torch.ops.aten or torch.ops.vxpu operator on session tensors under torch.no_grad()."""
         with self._use_session(request.session_id, context) as session:
-            if not request.op:
-                context.abort(grpc.StatusCode.INVALID_ARGUMENT, "op is required")
             try:
-                op_fn = resolve_op(request.op)
+                op = _prepare_op(
+                    request.op, request.args, request.kwargs, request.free_handles, (), session.device
+                )
             except ValueError as e:
                 context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
-            traits = _inspect_op(request.op, op_fn)
+            except RuntimeError as e:
+                context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(e))
             with session.lock:
                 if session.closed:
-                    context.abort(grpc.StatusCode.NOT_FOUND, f"session {session.session_id!r} not found")
+                    context.abort(
+                        grpc.StatusCode.NOT_FOUND,
+                        f"session {session.session_id!r} not found",
+                    )
+                encoded = _run_prepared_op(session, op, context)
+        return worker_pb2.RunOpResponse(result=encoded)
+
+    def RunOps(
+        self,
+        request: worker_pb2.RunOpsRequest,
+        context: grpc.ServicerContext,
+    ) -> worker_pb2.RunOpsResponse:
+        """Executes an ordered batch of aten or vxpu operators under torch.no_grad() in one RPC."""
+        with self._use_session(request.session_id, context) as session:
+            prepared: list[_PreparedOp] = []
+            for op_idx, op_req in enumerate(request.ops):
+                op_label = f"op[{op_idx}] ({op_req.op})" if op_req.op else f"op[{op_idx}]"
+                try:
+                    prepared.append(
+                        _prepare_op(
+                            op_req.op,
+                            op_req.args,
+                            op_req.kwargs,
+                            op_req.free_handles,
+                            op_req.output_handles,
+                            session.device,
+                        )
+                    )
+                except ValueError as e:
+                    context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"{op_label}: {e}")
+                except RuntimeError as e:
+                    context.abort(grpc.StatusCode.FAILED_PRECONDITION, f"{op_label}: {e}")
+
+            results: list[worker_pb2.OpResult] = []
+            with session.lock:
+                if session.closed:
+                    context.abort(
+                        grpc.StatusCode.NOT_FOUND,
+                        f"session {session.session_id!r} not found",
+                    )
                 if request.free_handles:
                     _abort_if_protected(
                         request.free_handles, session.protected_handles, "tensor", context
                     )
+                for op_idx, op in enumerate(prepared):
+                    results.append(
+                        _run_prepared_op(
+                            session, op, context, error_prefix=f"op[{op_idx}] ({op.op_name})"
+                        )
+                    )
+                if request.free_handles:
                     try:
                         session.free_handles(list(request.free_handles))
                     except (OSError, RuntimeError) as e:
                         context.abort(grpc.StatusCode.INTERNAL, str(e))
-                try:
-                    compiled_args, compiled_kwargs, ordered_inputs, mutated_handles, is_mutating = (
-                        _prepare_run_op_args(request, traits, session.device)
-                    )
-                except ValueError as e:
-                    context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
-                except RuntimeError as e:
-                    context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(e))
-                can_record = (
-                    traits.deterministic
-                    and not traits.may_alias
-                    and not is_mutating
-                    and session.can_rematerialize()
-                )
-                try:
-                    with _rollback_handles(session) as created, session.pin_handles(ordered_inputs):
-                        encoded = _execute_run_op(
-                            session, request.op, op_fn, traits, compiled_args, compiled_kwargs,
-                            ordered_inputs, mutated_handles, can_record, created,
-                        )
-                except KeyError as e:
-                    context.abort(grpc.StatusCode.NOT_FOUND, str(e))
-                except _ReadOnlyTensorError as e:
-                    context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(e))
-                except (TypeError, ValueError, IndexError) as e:
-                    context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"{request.op}: {e}")
-                except (OSError, RuntimeError) as e:
-                    context.abort(grpc.StatusCode.INTERNAL, f"{request.op}: {e}")
-        return worker_pb2.RunOpResponse(result=encoded)
+        return worker_pb2.RunOpsResponse(results=results)
 
     def FreeTensors(
         self,

@@ -925,6 +925,72 @@ class TestWorkerTieredSwapping(unittest.TestCase):
             server.stop(grace=1)
             servicer.close()
 
+    def test_protect_dependents_non_monotonic_client_handles_and_reuse(self) -> None:
+        a = torch.arange(64 * 64, dtype=torch.float32).reshape(64, 64)
+        nbytes = a.numel() * a.element_size()
+        cfg = worker_memory.SwapConfig(
+            device_budget_bytes=nbytes,
+            host_swap_bandwidth_bps=1e6,
+            disk_swap_bandwidth_bps=5e5,
+            max_remat_depth=2,
+        )
+        server, servicer, channel, stub = _start_worker("cpu", cfg)
+        try:
+            sid = stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+            h_a = _put(stub, sid, a)
+            h_b = (1 << 63) | 1
+            stub.RunOps(
+                worker_pb2.RunOpsRequest(
+                    session_id=sid,
+                    ops=[
+                        worker_pb2.BatchOp(
+                            op="aten.add.Scalar",
+                            args=[_h(h_a), _f(1.0)],
+                            output_handles=[h_b],
+                        )
+                    ],
+                )
+            )
+            # Server-allocated child handle is smaller than client-assigned parent h_b.
+            h_c = _run_op(stub, sid, "aten.add.Tensor", _h(h_a), _h(h_b))
+            self.assertLess(h_c, h_b)
+
+            # Drop both dependents, then free their shared source h_a.
+            servicer.memory.spill_session(sid)
+            self.assertEqual(servicer.memory.handle_tier(sid, h_b), worker_memory.Tier.DROPPED)
+            self.assertEqual(servicer.memory.handle_tier(sid, h_c), worker_memory.Tier.DROPPED)
+            stub.FreeTensors(worker_pb2.FreeTensorsRequest(session_id=sid, handles=[h_a]))
+            self.assertFalse(servicer.memory.has_lineage())
+
+            # Reuse freed handle h_a with unrelated values and spill again; h_b must not
+            # retain stale lineage pointing at (h_a, 0) or recompute from the new tensor.
+            stub.RunOps(
+                worker_pb2.RunOpsRequest(
+                    session_id=sid,
+                    ops=[
+                        worker_pb2.BatchOp(
+                            op="aten.full.default",
+                            args=[_seq(64, 64), _f(100.0)],
+                            kwargs=[
+                                worker_pb2.NamedOpArg(
+                                    name="dtype", value=worker_pb2.OpArg(dtype_val="float32")
+                                )
+                            ],
+                            output_handles=[h_a],
+                        )
+                    ],
+                )
+            )
+            servicer.memory.spill_session(sid)
+            self.assertEqual(servicer.memory.handle_tier(sid, h_b), worker_memory.Tier.HOST)
+            self.assertEqual(servicer.memory.handle_tier(sid, h_c), worker_memory.Tier.HOST)
+            torch.testing.assert_close(_get(stub, sid, h_b), a + 1.0)
+            torch.testing.assert_close(_get(stub, sid, h_c), a + (a + 1.0))
+        finally:
+            channel.close()
+            server.stop(grace=1)
+            servicer.close()
+
     def test_inplace_mutation_and_view_alias_protect_dependents(self) -> None:
         base = torch.linspace(-4.0, 4.0, 64 * 64, dtype=torch.float32).reshape(64, 64)
         nbytes = base.numel() * base.element_size()

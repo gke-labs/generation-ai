@@ -38,6 +38,7 @@ const (
 	TensorWorker_PutTensor_FullMethodName            = "/vxpu.TensorWorker/PutTensor"
 	TensorWorker_GetTensor_FullMethodName            = "/vxpu.TensorWorker/GetTensor"
 	TensorWorker_RunOp_FullMethodName                = "/vxpu.TensorWorker/RunOp"
+	TensorWorker_RunOps_FullMethodName               = "/vxpu.TensorWorker/RunOps"
 	TensorWorker_FreeTensors_FullMethodName          = "/vxpu.TensorWorker/FreeTensors"
 	TensorWorker_Sync_FullMethodName                 = "/vxpu.TensorWorker/Sync"
 	TensorWorker_DefineFunction_FullMethodName       = "/vxpu.TensorWorker/DefineFunction"
@@ -75,6 +76,12 @@ type TensorWorkerClient interface {
 	// torch.no_grad(), stores any returned tensors as new handles in the session,
 	// and returns the structured result.
 	RunOp(ctx context.Context, in *RunOpRequest, opts ...grpc.CallOption) (*RunOpResponse, error)
+	// RunOps executes an ordered sequence of torch.ops.aten or torch.ops.vxpu
+	// operators under torch.no_grad() in a single RPC. Callers may supply
+	// client-assigned output tensor handles on each op so later ops in the same
+	// batch and subsequent RPCs can reference those tensors without waiting for
+	// server-allocated IDs.
+	RunOps(ctx context.Context, in *RunOpsRequest, opts ...grpc.CallOption) (*RunOpsResponse, error)
 	// FreeTensors releases one or more tensor handles from a session so their
 	// device memory can be reclaimed. Unknown handles within an existing session
 	// are ignored.
@@ -176,6 +183,16 @@ func (c *tensorWorkerClient) RunOp(ctx context.Context, in *RunOpRequest, opts .
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(RunOpResponse)
 	err := c.cc.Invoke(ctx, TensorWorker_RunOp_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *tensorWorkerClient) RunOps(ctx context.Context, in *RunOpsRequest, opts ...grpc.CallOption) (*RunOpsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(RunOpsResponse)
+	err := c.cc.Invoke(ctx, TensorWorker_RunOps_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -316,6 +333,12 @@ type TensorWorkerServer interface {
 	// torch.no_grad(), stores any returned tensors as new handles in the session,
 	// and returns the structured result.
 	RunOp(context.Context, *RunOpRequest) (*RunOpResponse, error)
+	// RunOps executes an ordered sequence of torch.ops.aten or torch.ops.vxpu
+	// operators under torch.no_grad() in a single RPC. Callers may supply
+	// client-assigned output tensor handles on each op so later ops in the same
+	// batch and subsequent RPCs can reference those tensors without waiting for
+	// server-allocated IDs.
+	RunOps(context.Context, *RunOpsRequest) (*RunOpsResponse, error)
 	// FreeTensors releases one or more tensor handles from a session so their
 	// device memory can be reclaimed. Unknown handles within an existing session
 	// are ignored.
@@ -387,6 +410,9 @@ func (UnimplementedTensorWorkerServer) GetTensor(context.Context, *GetTensorRequ
 }
 func (UnimplementedTensorWorkerServer) RunOp(context.Context, *RunOpRequest) (*RunOpResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method RunOp not implemented")
+}
+func (UnimplementedTensorWorkerServer) RunOps(context.Context, *RunOpsRequest) (*RunOpsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method RunOps not implemented")
 }
 func (UnimplementedTensorWorkerServer) FreeTensors(context.Context, *FreeTensorsRequest) (*FreeTensorsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method FreeTensors not implemented")
@@ -528,6 +554,24 @@ func _TensorWorker_RunOp_Handler(srv interface{}, ctx context.Context, dec func(
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(TensorWorkerServer).RunOp(ctx, req.(*RunOpRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _TensorWorker_RunOps_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RunOpsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(TensorWorkerServer).RunOps(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: TensorWorker_RunOps_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(TensorWorkerServer).RunOps(ctx, req.(*RunOpsRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -756,6 +800,10 @@ var TensorWorker_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "RunOp",
 			Handler:    _TensorWorker_RunOp_Handler,
+		},
+		{
+			MethodName: "RunOps",
+			Handler:    _TensorWorker_RunOps_Handler,
 		},
 		{
 			MethodName: "FreeTensors",

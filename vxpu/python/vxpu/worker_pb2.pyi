@@ -218,6 +218,36 @@ class RunOpResponse(_message.Message):
     result: OpResult
     def __init__(self, result: _Optional[_Union[OpResult, _Mapping[_Any, _Any]]] = ...) -> None: ...
 
+class BatchOp(_message.Message):
+    __slots__ = ("op", "args", "kwargs", "free_handles", "output_handles")
+    OP_FIELD_NUMBER: _ClassVar[int]
+    ARGS_FIELD_NUMBER: _ClassVar[int]
+    KWARGS_FIELD_NUMBER: _ClassVar[int]
+    FREE_HANDLES_FIELD_NUMBER: _ClassVar[int]
+    OUTPUT_HANDLES_FIELD_NUMBER: _ClassVar[int]
+    op: str
+    args: _containers.RepeatedCompositeFieldContainer[OpArg]
+    kwargs: _containers.RepeatedCompositeFieldContainer[NamedOpArg]
+    free_handles: _containers.RepeatedScalarFieldContainer[int]
+    output_handles: _containers.RepeatedScalarFieldContainer[int]
+    def __init__(self, op: _Optional[str] = ..., args: _Optional[_Iterable[_Union[OpArg, _Mapping[_Any, _Any]]]] = ..., kwargs: _Optional[_Iterable[_Union[NamedOpArg, _Mapping[_Any, _Any]]]] = ..., free_handles: _Optional[_Iterable[int]] = ..., output_handles: _Optional[_Iterable[int]] = ...) -> None: ...
+
+class RunOpsRequest(_message.Message):
+    __slots__ = ("session_id", "ops", "free_handles")
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    OPS_FIELD_NUMBER: _ClassVar[int]
+    FREE_HANDLES_FIELD_NUMBER: _ClassVar[int]
+    session_id: str
+    ops: _containers.RepeatedCompositeFieldContainer[BatchOp]
+    free_handles: _containers.RepeatedScalarFieldContainer[int]
+    def __init__(self, session_id: _Optional[str] = ..., ops: _Optional[_Iterable[_Union[BatchOp, _Mapping[_Any, _Any]]]] = ..., free_handles: _Optional[_Iterable[int]] = ...) -> None: ...
+
+class RunOpsResponse(_message.Message):
+    __slots__ = ("results",)
+    RESULTS_FIELD_NUMBER: _ClassVar[int]
+    results: _containers.RepeatedCompositeFieldContainer[OpResult]
+    def __init__(self, results: _Optional[_Iterable[_Union[OpResult, _Mapping[_Any, _Any]]]] = ...) -> None: ...
+
 class FreeTensorsRequest(_message.Message):
     __slots__ = ("session_id", "handles")
     SESSION_ID_FIELD_NUMBER: _ClassVar[int]

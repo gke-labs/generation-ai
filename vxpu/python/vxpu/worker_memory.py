@@ -199,6 +199,7 @@ class _HandleEntry:
     read_only: bool = False
     shared: _SharedWeight | None = None
     shared_aliases: tuple[int, ...] = ()
+    created_seq: int = 0
     last_used: int = 0
     version: int = 0
     lineage: Lineage | None = None
@@ -426,6 +427,7 @@ class TensorMemoryManager:
         self._faults_from_host = self._faults_from_disk = self._faults_from_blob = 0
         self._rematerializations = self._prefetches = 0
         self._lineage_entries = 0
+        self._created_seq = 0
         self._use_seq = 0
         # Maps each live swappable device storage to (refcount, tracked_nbytes).
         # Each resident _SharedWeight holds one ref regardless of how many session
@@ -633,6 +635,7 @@ class TensorMemoryManager:
                 sw = self._shared_by_id.get(sid)
                 if sw is not None:
                     sw.alias_handles.add(key)
+            self._created_seq += 1
             entry = _HandleEntry(
                 key=key,
                 device=tensor.device,
@@ -645,6 +648,7 @@ class TensorMemoryManager:
                 pin_count=1 if pin else 0,
                 read_only=read_only,
                 shared_aliases=aliases,
+                created_seq=self._created_seq,
             )
             self._entries[key] = entry
             self._touch_entry_locked(entry)
@@ -719,6 +723,7 @@ class TensorMemoryManager:
                     shared.ready_event = None
                     shared.handles.add(key)
                 self._acquire_device_bytes_locked(skey, source.nbytes)
+            self._created_seq += 1
             self._entries[key] = _HandleEntry(
                 key=key,
                 device=device,
@@ -730,6 +735,7 @@ class TensorMemoryManager:
                 pin_count=1 if pin else 0,
                 read_only=True,
                 shared=shared,
+                created_seq=self._created_seq,
             )
             if pin:
                 shared.pin_count += 1
@@ -1400,12 +1406,19 @@ class TensorMemoryManager:
             if (dep := self._entries.get(dep_key)) is not None and dep.tier != Tier.DROPPED:
                 self._clear_lineage_locked(dep)
         materialized = False
-        # Ascending handle IDs visit parents before children.
-        for dep_key in sorted(dep_keys, key=lambda k: k[1]):
-            if (dep := self._entries.get(dep_key)) is not None and dep.tier == Tier.DROPPED:
+
+        def created_order(key: HandleKey) -> int:
+            entry = self._entries.get(key)
+            return entry.created_seq if entry is not None else 0
+
+        # Ascending creation sequence visits parents before children regardless of handle IDs.
+        for dep_key in sorted(dep_keys, key=created_order):
+            if (dep := self._entries.get(dep_key)) is None:
+                continue
+            if dep.tier == Tier.DROPPED:
                 self._fault_to_device_locked(dep)
-                self._clear_lineage_locked(dep)
                 materialized = True
+            self._clear_lineage_locked(dep)
         return materialized
 
     def _acquire_device_bytes_locked(self, skey: StorageKey | None, nbytes: int) -> None:

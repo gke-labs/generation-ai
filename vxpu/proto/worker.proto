@@ -43,6 +43,13 @@ service TensorWorker {
   // and returns the structured result.
   rpc RunOp(RunOpRequest) returns (RunOpResponse);
 
+  // RunOps executes an ordered sequence of torch.ops.aten or torch.ops.vxpu
+  // operators under torch.no_grad() in a single RPC. Callers may supply
+  // client-assigned output tensor handles on each op so later ops in the same
+  // batch and subsequent RPCs can reference those tensors without waiting for
+  // server-allocated IDs.
+  rpc RunOps(RunOpsRequest) returns (RunOpsResponse);
+
   // FreeTensors releases one or more tensor handles from a session so their
   // device memory can be reclaimed. Unknown handles within an existing session
   // are ignored.
@@ -315,6 +322,47 @@ message OpResultList {
 message RunOpResponse {
   // Result is the structured return value of the operator.
   OpResult result = 1;
+}
+
+// BatchOp describes one operator invocation inside a RunOpsRequest batch.
+message BatchOp {
+  // Op is the operator name under torch.ops.aten or torch.ops.vxpu (for
+  // example "aten.mm.default", "aten.add.Tensor", or
+  // "vxpu.fused_add_rmsnorm.default").
+  string op = 1;
+  // Args are the positional arguments passed to the operator.
+  repeated OpArg args = 2;
+  // Kwargs are the keyword arguments passed to the operator.
+  repeated NamedOpArg kwargs = 3;
+  // FreeHandles lists session tensor handles to drop before running this
+  // operator so dead temporaries release device memory mid-batch.
+  repeated uint64 free_handles = 4;
+  // OutputHandles optionally assigns handle IDs to the tensors returned by this
+  // operator in depth-first traversal order of its return value. Leave it empty
+  // to let the worker allocate fresh server handles from the lower half of
+  // uint64 (< 2^63). Clients may assign handles from the upper half (>= 2^63)
+  // to guarantee conflict-free partitioning with server-allocated handles. When
+  // non-empty, every handle must be non-zero, unique within the op, and not
+  // collide with any live or protected handle in the session, and the list
+  // length must equal the number of returned tensors.
+  repeated uint64 output_handles = 5;
+}
+
+// RunOpsRequest executes an ordered batch of operators within a session in one RPC.
+message RunOpsRequest {
+  // SessionId identifies the owning session.
+  string session_id = 1;
+  // Ops is the ordered sequence of operators to execute.
+  repeated BatchOp ops = 2;
+  // FreeHandles lists session tensor handles to drop after all ops in the batch
+  // complete.
+  repeated uint64 free_handles = 3;
+}
+
+// RunOpsResponse returns the structured output of each operator in a RunOps batch.
+message RunOpsResponse {
+  // Results holds one OpResult per op in RunOpsRequest.ops, in request order.
+  repeated OpResult results = 1;
 }
 
 // FreeTensorsRequest releases tensor handles owned by a session.

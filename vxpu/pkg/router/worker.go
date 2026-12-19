@@ -950,6 +950,13 @@ func (s *Server) RunOp(ctx context.Context, req *pb.RunOpRequest) (*pb.RunOpResp
 	})
 }
 
+// RunOps forwards a batched operator invocation directly to the session's backend worker.
+func (s *Server) RunOps(ctx context.Context, req *pb.RunOpsRequest) (*pb.RunOpsResponse, error) {
+	return forwardSessionRPC(ctx, s, req.GetSessionId(), req, func(r *pb.RunOpsRequest, sid string) { r.SessionId = sid }, false, func(c pb.TensorWorkerClient, r *pb.RunOpsRequest) (*pb.RunOpsResponse, error) {
+		return c.RunOps(ctx, r)
+	})
+}
+
 // FreeTensors forwards tensor handle release directly to the session's backend worker.
 func (s *Server) FreeTensors(ctx context.Context, req *pb.FreeTensorsRequest) (*pb.FreeTensorsResponse, error) {
 	return forwardSessionRPC(ctx, s, req.GetSessionId(), req, func(r *pb.FreeTensorsRequest, sid string) { r.SessionId = sid }, true, func(c pb.TensorWorkerClient, r *pb.FreeTensorsRequest) (*pb.FreeTensorsResponse, error) {
