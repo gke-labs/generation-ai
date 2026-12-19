@@ -23,6 +23,8 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
+	"io"
 	"math/big"
 	"net"
 	"net/url"
@@ -548,4 +550,68 @@ func TestPerVMLeafMTLS(t *testing.T) {
 		t.Fatalf("expected vm-alpha agent to reject non-coordinator ClientAuth cert")
 	}
 	waitForLogContains(t, serverLogs, "spiffe://cluster.local/ns/default/vm/vm-beta")
+}
+
+func TestServerHandshakeEOFVerbosity(t *testing.T) {
+	pkiDir := t.TempDir()
+	if err := pki.EnsureDir(t.Context(), pkiDir, pki.Options{}); err != nil {
+		t.Fatalf("pki.EnsureDir: %v", err)
+	}
+	agentDir := filepath.Join(pkiDir, "agent")
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	defer func() { _ = lis.Close() }()
+
+	tcpEOF := func(creds credentials.TransportCredentials) {
+		t.Helper()
+		cli, err := net.Dial("tcp", lis.Addr().String())
+		if err != nil {
+			t.Fatalf("net.Dial: %v", err)
+		}
+		srv, err := lis.Accept()
+		if err != nil {
+			_ = cli.Close()
+			t.Fatalf("lis.Accept: %v", err)
+		}
+		defer func() { _ = srv.Close() }()
+		_ = cli.Close()
+
+		if _, _, err := creds.ServerHandshake(srv); !errors.Is(err, io.EOF) {
+			t.Fatalf("ServerHandshake error = %v, want io.EOF", err)
+		}
+	}
+
+	// Default verbosity suppresses bare io.EOF probes while still logging real refusals.
+	infoCtx, infoLogs := newLogContext(t)
+	infoCreds, err := mtls.LoadAgentServerCredentials(infoCtx, agentDir)
+	if err != nil {
+		t.Fatalf("LoadAgentServerCredentials: %v", err)
+	}
+	infoLogs.Reset()
+	tcpEOF(infoCreds)
+	if got := infoLogs.String(); got != "" {
+		t.Fatalf("expected no Info log on bare io.EOF, got: %s", got)
+	}
+
+	addr := startAgentGRPC(t, infoCreds)
+	if err := dialAndCallDescribe(t, addr, insecure.NewCredentials()); err == nil {
+		t.Fatalf("expected plaintext client to be rejected")
+	}
+	waitForLogContains(t, infoLogs, "Refused agent mTLS connection")
+
+	// Debug verbosity (V(4)) records bare io.EOF handshake closes.
+	var debugLogs lockedBuffer
+	debugCtx := klog.NewContext(t.Context(), textlogger.NewLogger(textlogger.NewConfig(textlogger.Output(&debugLogs), textlogger.Verbosity(4))))
+	debugCreds, err := mtls.LoadAgentServerCredentials(debugCtx, agentDir)
+	if err != nil {
+		t.Fatalf("LoadAgentServerCredentials(debug): %v", err)
+	}
+	debugLogs.Reset()
+	tcpEOF(debugCreds)
+	if got := debugLogs.String(); !strings.Contains(got, "Peer closed agent mTLS connection before handshake") {
+		t.Fatalf("expected V(4) log for bare io.EOF, got: %s", got)
+	}
 }

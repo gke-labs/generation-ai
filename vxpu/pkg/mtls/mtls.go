@@ -22,6 +22,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"os"
@@ -357,6 +358,10 @@ func (c *serverCreds) ServerHandshake(rawConn net.Conn) (net.Conn, credentials.A
 		peerAddr := "unknown"
 		if rawConn.RemoteAddr() != nil {
 			peerAddr = rawConn.RemoteAddr().String()
+		}
+		if errors.Is(err, io.EOF) {
+			c.log.V(4).Info("Peer closed agent mTLS connection before handshake", "peer", peerAddr, "reason", err.Error())
+			return nil, nil, err
 		}
 		uri := "none"
 		var pe *peerIdentityError
