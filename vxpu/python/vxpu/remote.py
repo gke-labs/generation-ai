@@ -825,7 +825,12 @@ class _RemoteFunctionMode(TorchFunctionMode):
     def dispatch_eager(self, func: Any, args: tuple[object, ...], kw: dict[str, object]) -> object:
         first = args[0] if args else None
         if self._session.cuda_shimmed:
-            if func is torch.Tensor.pin_memory and isinstance(first, torch.Tensor):
+            if (
+                func is torch.Tensor.pin_memory
+                and isinstance(first, torch.Tensor)
+                and not isinstance(first, RemoteTensor)
+                and first.device.type == "cpu"
+            ):
                 pin_dev = args[1] if len(args) > 1 else kw.get("device")
                 if pin_dev is None or _check_remote_device(self._session, pin_dev):
                     return first
@@ -959,6 +964,7 @@ class _RemoteDispatchMode(TorchDispatchMode):
                 func == torch.ops.aten._pin_memory.default
                 and len(args) >= 1
                 and isinstance(args[0], torch.Tensor)
+                and args[0].device.type == "cpu"
                 and (len(args) < 2 or args[1] is None or _check_remote_device(self._session, args[1]))
             ):
                 return args[0]
@@ -1198,19 +1204,30 @@ def _cuda_shim(session: RemoteSession) -> Generator[None, None, None]:
             if self._recorded_ns is not None:
                 session.sync()
 
-        def elapsed_time(self, end_event: _RemoteEvent) -> float:
+        def elapsed_time(self, end_event: object) -> float:
+            if not isinstance(end_event, _RemoteEvent):
+                raise TypeError(f"elapsed_time expected a CUDA Event, got {type(end_event).__name__}")
+            if not self._enable_timing or not end_event._enable_timing:
+                raise RuntimeError("elapsed_time requires both events to be created with enable_timing=True")
             if self._recorded_ns is None or end_event._recorded_ns is None:
                 raise RuntimeError("both events must be recorded before calling elapsed_time")
             return (end_event._recorded_ns - self._recorded_ns) / 1e6
 
-    class _RemoteTorchEvent:
+    class _RemoteTorchEventMeta(type):
+        def __instancecheck__(cls, instance: object) -> bool:
+            return isinstance(instance, (_RemoteEvent, orig_torch_event))
+
+        def __subclasscheck__(cls, subclass: type) -> bool:
+            return issubclass(subclass, (_RemoteEvent, orig_torch_event))
+
+    class _RemoteTorchEvent(metaclass=_RemoteTorchEventMeta):
         def __new__(
             cls, device: object = None, *, enable_timing: bool = False, blocking: bool = False, interprocess: bool = False
         ) -> Any:
             kw = {"enable_timing": enable_timing, "blocking": blocking, "interprocess": interprocess}
-            if device is not None and _check_remote_device(session, device):
+            if device is None or _check_remote_device(session, device):
                 return _RemoteEvent(**kw)
-            return orig_torch_event(**kw) if device is None else orig_torch_event(device, **kw)
+            return orig_torch_event(device, **kw)
 
     def _current_stream(device: object = None, /) -> _RemoteStream:
         _set_dev(device)

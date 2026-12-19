@@ -1546,7 +1546,7 @@ class TestRemoteCompileBackend(unittest.TestCase):
         _manual_seed(0)
         cfg = Qwen2Config(
             vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=1,
-            num_attention_heads=4, num_key_value_heads=2, bos_token_id=1, eos_token_id=None, pad_token_id=0,
+            num_attention_heads=4, num_key_value_heads=2, bos_token_id=1, eos_token_id=63, pad_token_id=0,
         )
         auto_cls: Any = AutoModelForCausalLM
         ref_model: Any = auto_cls.from_config(cfg).eval()
@@ -1569,6 +1569,7 @@ class TestRemoteCompileBackend(unittest.TestCase):
                 self.assertEqual(len(self.servicer.call_handles), 3)
 
                 self.servicer.reset_counts()
+                _manual_seed(0)
                 rem_sample: torch.Tensor = rem_model.generate(
                     ids_rem, max_new_tokens=4, cache_implementation="static", do_sample=True, top_p=0.9, top_k=10
                 )

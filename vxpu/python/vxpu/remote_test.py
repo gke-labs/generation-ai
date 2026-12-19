@@ -406,20 +406,37 @@ class TestRemoteFrontend(unittest.TestCase):
                 cpu_t = torch.tensor([1.0, 2.0])
                 self.assertIs(cpu_t.pin_memory(), cpu_t)
                 self.assertIs(cpu_t.pin_memory("cuda"), cpu_t)
+                with self.assertRaises((RuntimeError, NotImplementedError)):
+                    torch.empty((2,), device="meta").pin_memory()
 
-                # Shimmed torch.Event and torch.cuda.Event handle CUDA devices and delegate CPU devices.
+                # Shimmed torch.Event and torch.cuda.Event handle CUDA/default devices and delegate CPU devices.
+                ev_default = torch.Event()
                 ev_start = torch.Event(device="cuda", enable_timing=True)
                 ev_end = torch.cuda.Event(enable_timing=True, blocking=True)
+                ev_cpu = torch.Event(device="cpu")
+                self.assertEqual(ev_default.device, torch.device("cuda", 0))
                 self.assertEqual(ev_start.device, torch.device("cuda", 0))
-                self.assertIsInstance(ev_start, torch.cuda.Event)
-                self.assertIsInstance(ev_end, torch.cuda.Event)
+                cuda_event_cls: type = torch.cuda.Event
+                torch_event_cls: type = torch.Event
+                self.assertTrue(issubclass(cuda_event_cls, torch_event_cls))
+                for ev in (ev_default, ev_start, ev_end, ev_cpu):
+                    self.assertIsInstance(ev, torch.Event)
+                for ev in (ev_default, ev_start, ev_end):
+                    self.assertIsInstance(ev, torch.cuda.Event)
+                self.assertIsInstance(ev_cpu, orig_torch_event)
+                with self.assertRaises(RuntimeError):
+                    ev_start.elapsed_time(ev_end)
+                ev_default.record()
                 ev_start.record()
                 ev_end.record()
                 ev_end.wait()
                 self.assertTrue(ev_end.query())
                 ev_end.synchronize()
                 self.assertGreaterEqual(ev_start.elapsed_time(ev_end), 0.0)
-                self.assertIsInstance(torch.Event(device="cpu"), orig_torch_event)
+                with self.assertRaises(RuntimeError):
+                    ev_default.elapsed_time(ev_end)
+                with self.assertRaises(TypeError):
+                    ev_start.elapsed_time(ev_cpu)
                 with self.assertRaises(ValueError):
                     torch.Event(device="cuda:1")
 
