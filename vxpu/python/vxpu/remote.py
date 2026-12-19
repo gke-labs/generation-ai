@@ -1147,6 +1147,50 @@ def _cuda_shim(session: RemoteSession) -> Generator[None, None, None]:
             setattr(torch.accelerator, k, v)
 
 
+@contextlib.contextmanager
+def _compile_shim(session: RemoteSession) -> Generator[None, None, None]:
+    """Routes default torch.compile() calls on the session thread through remote auto-routing."""
+    orig_compile: Callable[..., Any] = getattr(torch, "compile")
+    thread_id = threading.get_ident()
+
+    @functools.wraps(orig_compile)
+    def _remote_compile(model: Callable[..., Any] | None = None, *args: Any, **kwargs: Any) -> Any:
+        backend_arg = kwargs.get("backend")
+        if (
+            threading.get_ident() != thread_id
+            or session.closed
+            or kwargs.get("disable")
+            or (backend_arg is not None and backend_arg != "inductor")
+        ):
+            return orig_compile(model, *args, **kwargs)
+        if model is None:
+            def _decorator(target: Callable[..., Any]) -> Any:
+                if target is None:
+                    raise RuntimeError("Model can't be None")
+                return _remote_compile(target, *args, **kwargs)
+            return _decorator
+        from . import remote_compile
+
+        raw_opts = kwargs.get("options")
+        opts = cast(dict[str, Any], raw_opts) if isinstance(raw_opts, dict) else None
+        forwarded = dict(kwargs)
+        if opts is not None:
+            forwarded["options"] = dict(opts)
+        forwarded["backend"] = remote_compile.make_auto_backend(
+            session,
+            dynamic=cast(bool | None, kwargs.get("dynamic")),
+            name=cast(str | None, kwargs.get("name")),
+            use_aoti=bool(opts.get("use_aoti", False)) if opts is not None else False,
+        )
+        return orig_compile(model, *args, **forwarded)
+
+    setattr(torch, "compile", _remote_compile)
+    try:
+        yield
+    finally:
+        setattr(torch, "compile", orig_compile)
+
+
 class RemoteSession:
     """Manages a TensorWorker gRPC session and active PyTorch dispatch modes."""
 
@@ -1227,7 +1271,9 @@ class RemoteSession:
             if self.device.type == "cuda":
                 contexts.append(_cuda_shim(self))
             self._dynamo_callbacks: _DynamoFactoryCallbacks = _DynamoFactoryCallbacks(self)
-            contexts.extend((_RemoteDispatchMode(self), _RemoteFunctionMode(self), self._dynamo_callbacks))
+            contexts.extend(
+                (_RemoteDispatchMode(self), _RemoteFunctionMode(self), self._dynamo_callbacks, _compile_shim(self))
+            )
             for ctx in contexts:
                 self._stack.enter_context(ctx)
         except BaseException:

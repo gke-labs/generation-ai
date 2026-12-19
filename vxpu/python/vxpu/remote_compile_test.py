@@ -1311,6 +1311,120 @@ class TestRemoteCompileBackend(unittest.TestCase):
                 if step == 1:
                     self.assertEqual(self.servicer.run_ops, [])
 
+    def test_default_torch_compile_auto_routes_remote_cpu_explicit_and_restores(self) -> None:
+        """Verifies plain torch.compile() routes remote graphs to compiled_backend and preserves CPU/explicit backends."""
+        orig_compile: Callable[..., Any] = getattr(torch, "compile")
+        _manual_seed(1337)
+        ref_model = nn.Sequential(nn.Linear(4, 6), nn.GELU(), nn.Linear(6, 2))
+        ref_opt = torch.optim.AdamW(ref_model.parameters(), lr=1e-2)
+
+        remote.enable(router=self.address, device="cpu")
+        try:
+            self.assertIsNot(getattr(torch, "compile"), orig_compile)
+
+            # 1. Plain torch.compile(module) and torch.compile(optimizer.step) compile forward,
+            # backward, and optimizer graphs with DefineFunction(compile=True) and eager parity.
+            rem_model = copy.deepcopy(ref_model).to("cuda")
+            rem_opt = torch.optim.AdamW(rem_model.parameters(), lr=1e-2, capturable=True)
+            compiled_model = torch.compile(rem_model)
+            step_fn: Callable[[], object] = getattr(rem_opt, "step")
+            compiled_step = torch.compile(step_fn)
+
+            for step in range(2):
+                x_cpu, grad_cpu = torch.randn(3, 4), torch.randn(3, 2)
+                ref_opt.zero_grad()
+                ref_out = ref_model(x_cpu)
+                _backward(ref_out, grad_cpu)
+                _opt_step(ref_opt)
+
+                x_rem, grad_rem = x_cpu.to("cuda"), grad_cpu.to("cuda")
+                rem_opt.zero_grad()
+                self.servicer.reset_counts()
+                rem_out = compiled_model(x_rem)
+                _backward(rem_out, grad_rem)
+                self.assertEqual(self.servicer.define_compiles, [True, True] if step == 0 else [])
+                self.assertEqual(len(self.servicer.call_handles), 2)
+                if step == 1:
+                    self.assertEqual(self.servicer.run_ops, [])
+                torch.testing.assert_close(rem_out.cpu(), ref_out, atol=1e-5, rtol=1e-4)
+
+                self.servicer.reset_counts()
+                compiled_step()
+                self.assertEqual(self.servicer.define_compiles, [True] if step == 0 else [])
+                self.assertEqual(len(self.servicer.call_handles), 1)
+                if step == 1:
+                    self.assertEqual(self.servicer.run_ops, [])
+                for p_rem, p_ref in zip(rem_model.parameters(), ref_model.parameters(), strict=True):
+                    torch.testing.assert_close(p_rem.cpu(), p_ref, atol=1e-5, rtol=1e-4)
+
+            # 2. Explicit backend="inductor" and decorator mode kwargs route remotely; explicit
+            # non-default backends ("eager", remote.backend, custom) stay unchanged.
+            def affine(t: torch.Tensor) -> torch.Tensor:
+                return torch.relu(t * 2.0 + 1.0)
+
+            @torch.compile(mode="reduce-overhead")
+            def decorated(t: torch.Tensor) -> torch.Tensor:
+                return torch.tanh(t - 0.5)
+
+            x_val = torch.randn(2, 4, device="cuda")
+            with torch.no_grad():
+                self.servicer.reset_counts()
+                torch.testing.assert_close(
+                    torch.compile(affine, backend="inductor")(x_val).cpu(), affine(x_val.cpu())
+                )
+                self.assertEqual(self.servicer.define_compiles, [True])
+
+                self.servicer.reset_counts()
+                torch.testing.assert_close(decorated(x_val).cpu(), torch.tanh(x_val.cpu() - 0.5))
+                self.assertEqual(self.servicer.define_compiles, [True])
+
+                self.servicer.reset_counts()
+                torch.testing.assert_close(
+                    torch.compile(affine, backend="eager")(x_val).cpu(), affine(x_val.cpu())
+                )
+                self.assertEqual(self.servicer.define_ops, [])
+                self.assertNotEqual(self.servicer.run_ops, [])
+
+                self.servicer.reset_counts()
+                torch.testing.assert_close(
+                    torch.compile(affine, backend=remote.backend)(x_val).cpu(), affine(x_val.cpu())
+                )
+                self.assertEqual(self.servicer.define_compiles, [False])
+
+                custom_calls = 0
+
+                def custom_backend(gm: torch.fx.GraphModule, example_inputs: list[object]) -> Callable[..., Any]:
+                    nonlocal custom_calls
+                    del example_inputs
+                    custom_calls += 1
+                    return gm.forward
+
+                self.servicer.reset_counts()
+                torch.testing.assert_close(
+                    torch.compile(affine, backend=custom_backend)(x_val).cpu(), affine(x_val.cpu())
+                )
+                self.assertEqual(custom_calls, 1)
+                self.assertEqual(self.servicer.define_ops, [])
+
+                # 3. Purely local CPU functions and modules run cleanly with zero remote RPCs.
+                cpu_x, cpu_mod = torch.randn(2, 4), nn.Linear(4, 2)
+                self.servicer.reset_counts()
+                torch.testing.assert_close(torch.compile(affine)(cpu_x), affine(cpu_x))
+                torch.testing.assert_close(torch.compile(affine, mode="reduce-overhead")(cpu_x), affine(cpu_x))
+                torch.testing.assert_close(torch.compile(cpu_mod)(cpu_x), cpu_mod(cpu_x))
+                self.assertEqual(self.servicer.define_ops, [])
+                self.assertEqual(self.servicer.call_handles, [])
+                self.assertEqual(self.servicer.run_ops, [])
+                self.assertEqual((self.servicer.put_count, self.servicer.get_count), (0, 0))
+        finally:
+            remote.disable()
+
+        # 4. disable() and context manager exit cleanly restore original torch.compile.
+        self.assertIs(getattr(torch, "compile"), orig_compile)
+        with remote.enable(router=self.address, device="cpu"):
+            self.assertIsNot(getattr(torch, "compile"), orig_compile)
+        self.assertIs(getattr(torch, "compile"), orig_compile)
+
 
 if __name__ == "__main__":
     unittest.main()

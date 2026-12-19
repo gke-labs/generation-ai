@@ -1379,9 +1379,15 @@ and parameter mutations handled by `AOTAutograd`. A weak-referenced registry in
 introducing reference cycles. Callers who want fused accelerator kernels on the
 worker can pass `backend=vxpu.remote.compiled_backend` or
 `backend=vxpu.remote.make_backend(compile=True)` so lowered forward and backward
-graphs set `DefineFunctionRequest.compile` on `TensorWorker`. Unsupported ops,
-host transfers, and mixed-session or non-remote inputs fall back cleanly to
-eager execution.
+graphs set `DefineFunctionRequest.compile` on `TensorWorker`. While a remote
+session is active, `vxpu.remote` intercepts default `torch.compile(...)` calls
+on the session thread when the caller omits `backend` or passes
+`backend="inductor"`. The auto-routing backend sends FX graphs that touch
+`RemoteTensor` values or the remote device to `vxpu.remote.compiled_backend`,
+and delegates local CPU graphs to Inductor. Explicit non-default backends pass
+through unchanged. Closing the session or calling `vxpu.remote.disable()`
+restores the original `torch.compile`. Unsupported ops, host transfers, and
+mixed-session or non-remote inputs fall back cleanly to eager execution.
 
 **TPU executor container image.** Cloud TPU workloads use a dedicated executor
 image (`vxpu/images/executor-tpu/Dockerfile`, built with
