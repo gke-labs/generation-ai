@@ -59,7 +59,8 @@ import (
 // and returns a retryable loading status until the artifact appears or
 // the Job fails.
 
-// compileMaxCacheLen is the default KV cache length ceiling the router passes to compile jobs.
+// compileMaxCacheLen is the fallback static KV cache length ceiling the router
+// passes to compile jobs for models that do not use paged KV.
 const compileMaxCacheLen = 8192
 
 // defaultCompileFailureTTL is the duration for which loadByName reports a

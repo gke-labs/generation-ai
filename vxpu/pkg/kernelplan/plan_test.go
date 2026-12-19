@@ -2125,3 +2125,168 @@ func TestPlanArtifact_MultiChipTPUSharding(t *testing.T) {
 		}
 	}
 }
+
+func TestPlanArtifact_PagedKVDenseCPUvsGPU(t *testing.T) {
+	ctx := t.Context()
+
+	// Build a minimal decode.pt2 archive representing a uniform-GQA dense model
+	// exported with paged KV (only vxpu::paged_kv_write and vxpu::paged_gqa_attention).
+	const graphJSON = `{
+		"schema_version": {"major": 8, "minor": 20},
+		"graph_module": {
+			"graph": {
+				"inputs": [{"as_tensor": {"name": "x"}}],
+				"outputs": [{"as_tensor": {"name": "paged_attn_0"}}],
+				"nodes": [
+					{
+						"name": "kv_write_0",
+						"target": "torch.ops.vxpu.paged_kv_write.default",
+						"inputs": [],
+						"outputs": [],
+						"metadata": {"nn_module_stack": "L['self'].model.layers[0].self_attn,model.layers.0.self_attn"}
+					},
+					{
+						"name": "paged_attn_0",
+						"target": "torch.ops.vxpu.paged_gqa_attention.default",
+						"inputs": [],
+						"outputs": [{"as_tensor": {"name": "paged_attn_0"}}],
+						"metadata": {"nn_module_stack": "L['self'].model.layers[0].self_attn,model.layers.0.self_attn"}
+					}
+				],
+				"tensor_values": {
+					"x": {"dtype": 15, "sizes": [{"as_int": 1}, {"as_int": 1}, {"as_int": 32}]},
+					"paged_attn_0": {"dtype": 15, "sizes": [{"as_int": 1}, {"as_int": 4}, {"as_int": 1}, {"as_int": 8}]}
+				}
+			},
+			"signature": {
+				"input_specs": [
+					{"user_input": {"arg": {"as_tensor": {"name": "x"}}}}
+				],
+				"output_specs": [
+					{"user_output": {"arg": {"as_tensor": {"name": "paged_attn_0"}}}}
+				]
+			}
+		}
+	}`
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for name, content := range map[string]string{
+		"archive_format":    ExpectedArchiveFormat,
+		"archive_version":   ExpectedArchiveVersion,
+		"models/model.json": graphJSON,
+	} {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatalf("zip create %s: %v", name, err)
+		}
+		if _, err := w.Write([]byte(content)); err != nil {
+			t.Fatalf("zip write %s: %v", name, err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("zip close: %v", err)
+	}
+
+	manifestBytes := []byte(`{"source":{"repo":"org/tiny-llama"},"tensors":{"w":{"dtype":"BF16","shape":[32,32],"length":2048}}}`)
+	bindingBytes := []byte(`{
+		"bound": {"w": {"shape": [32, 32], "dtype": "bfloat16"}},
+		"max_cache_len": 16384,
+		"max_position_embeddings": 16384,
+		"paged_kv": {
+			"page_size": 16,
+			"num_layers": 2,
+			"num_kv_heads": 2,
+			"head_dim": 8,
+			"dtype": "bfloat16",
+			"max_blocks": 1024
+		}
+	}`)
+
+	cpuKind, err := MachineKindFromName("c3d-standard-60")
+	if err != nil {
+		t.Fatalf("MachineKindFromName(cpu): %v", err)
+	}
+	gpuKind, err := MachineKindFromName("g2-standard-48")
+	if err != nil {
+		t.Fatalf("MachineKindFromName(gpu): %v", err)
+	}
+
+	// CPU pass-through: paged KV ops have only reference bodies on CPU, so
+	// segments run as plain torch with no compiled packages (and no TreeCommit
+	// required, matching external CPU executors).
+	cpuPass, err := PlanArtifact(ctx, EmitOptions{
+		ManifestBytes: manifestBytes,
+		BindingBytes:  bindingBytes,
+		DecodeGraph:   buf.Bytes(),
+		MachineKind:   cpuKind,
+		Goal:          planpb.PlanGoal_PLAN_GOAL_PASS_THROUGH,
+	})
+	if err != nil {
+		t.Fatalf("PlanArtifact(cpu pass-through): %v", err)
+	}
+	if cpuPass.GetKvPagePool().GetNumPages() <= 0 {
+		t.Fatalf("cpu pass-through KvPagePool = %+v, want positive num_pages", cpuPass.GetKvPagePool())
+	}
+	cpuProg := PrimaryProgram(cpuPass)
+	if len(cpuProg.GetSegments()) != 1 {
+		t.Fatalf("cpu pass-through segments = %d, want 1", len(cpuProg.GetSegments()))
+	}
+	if got := cpuProg.Segments[0].GetRun(); got != planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH {
+		t.Errorf("cpu pass-through segment run = %v, want SEGMENT_RUN_PLAIN_TORCH", got)
+	}
+	if got := cpuProg.Segments[0].GetPackageKey(); got != "" {
+		t.Errorf("cpu pass-through segment package_key = %q, want empty", got)
+	}
+	if pkgs, err := RequiredPackages(cpuPass, cpuProg.Segments, cpuKind); err != nil || len(pkgs) != 0 {
+		t.Errorf("cpu pass-through RequiredPackages = (%v, %v), want empty", pkgs, err)
+	}
+
+	// CPU speed: explicitly compiles packages on CPU.
+	cpuSpeed, err := PlanArtifact(ctx, EmitOptions{
+		ManifestBytes: manifestBytes,
+		BindingBytes:  bindingBytes,
+		DecodeGraph:   buf.Bytes(),
+		MachineKind:   cpuKind,
+		TreeCommit:    testTreeCommit,
+		Goal:          planpb.PlanGoal_PLAN_GOAL_SPEED,
+	})
+	if err != nil {
+		t.Fatalf("PlanArtifact(cpu speed): %v", err)
+	}
+	if got := PrimaryProgram(cpuSpeed).Segments[0].GetRun(); got != planpb.SegmentRun_SEGMENT_RUN_PACKAGE {
+		t.Errorf("cpu speed segment run = %v, want SEGMENT_RUN_PACKAGE", got)
+	}
+
+	// GPU pass-through: catalog provides gpu_triton kernels for paged KV ops,
+	// so segments compile and capture into CUDA graphs.
+	gpuPass, err := PlanArtifact(ctx, EmitOptions{
+		ManifestBytes: manifestBytes,
+		BindingBytes:  bindingBytes,
+		DecodeGraph:   buf.Bytes(),
+		MachineKind:   gpuKind,
+		TreeCommit:    testTreeCommit,
+		Goal:          planpb.PlanGoal_PLAN_GOAL_PASS_THROUGH,
+	})
+	if err != nil {
+		t.Fatalf("PlanArtifact(gpu pass-through): %v", err)
+	}
+	if gpuPass.GetKvPagePool().GetNumPages() <= 0 {
+		t.Fatalf("gpu pass-through KvPagePool = %+v, want positive num_pages", gpuPass.GetKvPagePool())
+	}
+	gpuProg := PrimaryProgram(gpuPass)
+	if got := gpuProg.Segments[0].GetRun(); got != planpb.SegmentRun_SEGMENT_RUN_CAPTURED {
+		t.Errorf("gpu pass-through segment run = %v, want SEGMENT_RUN_CAPTURED", got)
+	}
+	if gpuProg.Segments[0].GetPackageKey() == "" {
+		t.Errorf("gpu pass-through segment package_key is empty, want non-empty")
+	}
+	siteByID := make(map[string]string, len(gpuProg.Sites))
+	for _, s := range gpuProg.Sites {
+		siteByID[s.Id] = s.Body
+	}
+	for _, id := range []string{"kv_write_0", "paged_attn_0"} {
+		if siteByID[id] != "gpu_triton" {
+			t.Errorf("gpu pass-through site %q body = %q, want gpu_triton", id, siteByID[id])
+		}
+	}
+}

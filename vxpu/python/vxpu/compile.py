@@ -32,7 +32,7 @@ executor image, and the manifest's annotations record the source model,
 revision and commit (when the endpoint names one), and the compiler's
 versions.
 
-    python -m vxpu.compile REPO --modelstore URL --tag TAG [--revision main] [--max-cache-len 8192]
+    python -m vxpu.compile REPO --modelstore URL --tag TAG [--revision main] [--max-cache-len 8192] [--static-kv]
 
 The last line printed is a JSON summary (reference, digest, commit).
 """
@@ -75,7 +75,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--modelstore", required=True, help="modelstore base URL (its Hub API is read, its registry written)")
     p.add_argument("--tag", required=True, help="tag for the compiled artifact (the router's catalog entry)")
     p.add_argument("--revision", default="main")
-    p.add_argument("--max-cache-len", type=int, default=DEFAULT_MAX_CACHE_LEN)
+    p.add_argument(
+        "--max-cache-len",
+        type=int,
+        default=DEFAULT_MAX_CACHE_LEN,
+        help="Static KV cache ceiling in tokens for models that do not use paged KV.",
+    )
+    p.add_argument(
+        "--static-kv",
+        action="store_true",
+        help="Disable automatic paged KV export and force a static KV cache capped at --max-cache-len.",
+    )
     args = p.parse_args(argv)
 
     # read the model through modelstore; huggingface_hub reads the
@@ -88,7 +98,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not modelstore.TAG_RE.fullmatch(args.tag):
         raise SystemExit(f"--tag {args.tag!r} is not a valid tag")
     with tempfile.TemporaryDirectory(prefix="vxpu-compile-") as out:
-        manifest, binding = export_artifact(args.repo_id, out, args.max_cache_len, args.revision)
+        manifest, binding = export_artifact(
+            args.repo_id,
+            out,
+            args.max_cache_len,
+            args.revision,
+            auto_paged_kv=not args.static_kv,
+        )
         source = manifest["source"]
         effective_max_cache_len = int(binding["max_cache_len"])
         annotations = {
