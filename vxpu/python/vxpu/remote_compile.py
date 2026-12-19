@@ -21,6 +21,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 import contextlib
 from dataclasses import dataclass
+import logging
 from typing import Any, Literal, Protocol, cast
 
 import grpc
@@ -34,6 +35,7 @@ from torch.utils._python_dispatch import TorchDispatchMode
 
 from . import remote, worker_pb2
 
+_LOG = logging.getLogger(__name__)
 _ALLOWED_NAMESPACES = ("aten", "vxpu")
 _STATIC_OUT_TYPES = (bool, int, float, str, bytes)
 _PASSTHROUGH_ARG_TYPES = (bool, int, float, str, torch.dtype, torch.device, torch.memory_format, torch.layout)
@@ -656,3 +658,88 @@ def backend(gm: torch.fx.GraphModule, example_inputs: Sequence[object]) -> Calla
 def compiled_backend(gm: torch.fx.GraphModule, example_inputs: Sequence[object]) -> Callable[..., Any]:
     """Lowers a TorchDynamo FX GraphModule and requests worker-side Inductor or OpenXLA compilation."""
     return _run_backend(gm, example_inputs, compile=True)
+
+
+def _classify_graph(
+    gm: torch.fx.GraphModule, example_inputs: Sequence[object], session: remote.RemoteSession
+) -> Literal["remote", "local", "empty"]:
+    """Classifies an FX graph as remote, local-tensor, or tensor-free."""
+    saw_tensor = False
+    check_device, remote_dev = not session.closed, session.device.type
+
+    def _scan(value: object) -> bool:
+        nonlocal saw_tensor
+        for leaf in pytree.tree_leaves(value):
+            if isinstance(leaf, remote.RemoteTensor):
+                return True
+            if isinstance(leaf, torch.Tensor):
+                if check_device and leaf.device.type == remote_dev:
+                    return True
+                saw_tensor = True
+        return False
+
+    if _scan((example_inputs, list(gm.parameters()), list(gm.buffers()))):
+        return "remote"
+    for node in gm.graph.nodes:
+        if node.op == "get_attr" and isinstance(node.target, str):
+            obj: object = gm
+            for atom in node.target.split("."):
+                obj = getattr(obj, atom, None)
+            if _scan(obj):
+                return "remote"
+        if _scan((node.meta.get("example_value"), node.meta.get("val"))):
+            return "remote"
+    return "local" if saw_tensor else "empty"
+
+
+class _AutoRemoteBackend:
+    """Routes remote FX graphs to compiled_backend and local CPU graphs to Inductor."""
+
+    __name__ = "vxpu_remote_auto"
+
+    def __init__(
+        self, session: remote.RemoteSession, dynamic: bool | None, name: str | None, use_aoti: bool
+    ) -> None:
+        self._session, self._dynamic, self._name, self._use_aoti = session, dynamic, name, use_aoti
+        self._local: Callable[[torch.fx.GraphModule, Sequence[object]], Callable[..., Any]] | None = None
+
+    def __call__(
+        self,
+        gm: torch.fx.GraphModule,
+        example_inputs: Sequence[object],
+        *,
+        mode: str | None = None,
+        options: dict[str, Any] | None = None,
+        name: str | None = None,
+    ) -> Callable[..., Any]:
+        kind = _classify_graph(gm, example_inputs, self._session)
+        if kind == "remote":
+            return _run_backend(gm, example_inputs, compile=True)
+        if kind == "empty":
+            return gm.forward
+        try:
+            if self._local is None:
+                cls_name = "_TorchCompileAOTInductorWrapper" if self._use_aoti else "_TorchCompileInductorWrapper"
+                wrapper_cls: Callable[..., Any] = getattr(torch, cls_name)
+                compile_name = name if name is not None else self._name
+                self._local = cast(
+                    Callable[[torch.fx.GraphModule, Sequence[object]], Callable[..., Any]],
+                    wrapper_cls(mode, options, self._dynamic, compile_name),
+                )
+            return self._local(gm, example_inputs)
+        except Exception as exc:
+            _LOG.warning("Local Inductor compilation failed under vxpu.remote; falling back to eager: %s", exc)
+            return gm.forward
+
+    def reset(self) -> None:
+        if self._local is not None and (reset_fn := getattr(self._local, "reset", None)) is not None:
+            reset_fn()
+
+
+def make_auto_backend(
+    session: remote.RemoteSession, *, dynamic: bool | None = None, name: str | None = None, use_aoti: bool = False
+) -> Callable[..., Callable[..., Any]]:
+    """Returns a backend that routes remote graphs to compiled_backend and local CPU graphs to Inductor."""
+    if not session.closed:
+        session.ensure_dynamo_callbacks()
+    return _AutoRemoteBackend(session, dynamic, name, use_aoti)
