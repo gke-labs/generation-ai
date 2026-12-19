@@ -160,7 +160,49 @@ message CreateSessionRequest {
   MeshSpec mesh = 3;
 }
 
-// CreateSessionResponse returns the created session identity and device.
+// DeviceProperties describes hardware properties and memory availability
+// reported by a session's CUDA device at session creation time.
+message DeviceProperties {
+  // Name is the hardware name reported by the CUDA device (for example
+  // "NVIDIA L4").
+  string name = 1;
+  // Major is the CUDA compute capability major version (for example 8 for
+  // SM 8.9).
+  uint32 major = 2;
+  // Minor is the CUDA compute capability minor version (for example 9 for
+  // SM 8.9).
+  uint32 minor = 3;
+  // TotalMemoryBytes is the total device memory in bytes.
+  uint64 total_memory_bytes = 4;
+  // FreeMemoryBytes is the free device memory in bytes sampled via
+  // torch.cuda.mem_get_info when the session is created, or 0 when unavailable.
+  uint64 free_memory_bytes = 5;
+  // MultiProcessorCount is the number of streaming multiprocessors on the
+  // device.
+  uint32 multi_processor_count = 6;
+  // MemoryClockRateKhz is the peak global memory clock frequency in kilohertz
+  // (kHz), matching torch.cuda.get_device_properties(device).memory_clock_rate,
+  // or 0 when unavailable.
+  uint32 memory_clock_rate_khz = 7;
+  // MemoryBusWidthBits is the global memory bus width in bits, matching
+  // memory_bus_width, or 0 when unavailable.
+  uint32 memory_bus_width_bits = 8;
+  // ClockRateKhz is the core GPU clock frequency in kilohertz (kHz), matching
+  // clock_rate, or 0 when unavailable.
+  uint32 clock_rate_khz = 9;
+  // L2CacheSizeBytes is the size of the L2 cache in bytes, matching
+  // L2_cache_size, or 0 when unavailable.
+  uint64 l2_cache_size_bytes = 10;
+  // IsIntegrated reports whether the GPU shares host memory (true) rather than
+  // using dedicated discrete VRAM (false).
+  bool is_integrated = 11;
+  // WarpSize is the number of threads per warp (for example 32 on NVIDIA
+  // GPUs), or 0 when unavailable.
+  uint32 warp_size = 12;
+}
+
+// CreateSessionResponse returns the created session identity, device, and
+// optional accelerator properties.
 message CreateSessionResponse {
   // SessionId uniquely identifies the session for subsequent RPCs.
   string session_id = 1;
@@ -169,6 +211,9 @@ message CreateSessionResponse {
   // Mesh echoes the active XLA SPMD device mesh when the session runs in
   // multi-chip SPMD mode.
   MeshSpec mesh = 3;
+  // DeviceProperties carries CUDA hardware properties reported by the session's
+  // GPU. Unset for CPU, XLA, or older workers.
+  DeviceProperties device_properties = 4;
 }
 
 // CloseSessionRequest identifies the session to close.
