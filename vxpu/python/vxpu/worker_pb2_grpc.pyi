@@ -38,6 +38,9 @@ class TensorWorkerStub:
     RunOp: _UnaryCall[
         worker_pb2.RunOpRequest, worker_pb2.RunOpResponse
     ]
+    RunOps: _UnaryCall[
+        worker_pb2.RunOpsRequest, worker_pb2.RunOpsResponse
+    ]
     FreeTensors: _UnaryCall[
         worker_pb2.FreeTensorsRequest, worker_pb2.FreeTensorsResponse
     ]
@@ -98,6 +101,11 @@ class TensorWorkerServicer:
         request: worker_pb2.RunOpRequest,
         context: grpc.ServicerContext,
     ) -> worker_pb2.RunOpResponse: ...
+    def RunOps(
+        self,
+        request: worker_pb2.RunOpsRequest,
+        context: grpc.ServicerContext,
+    ) -> worker_pb2.RunOpsResponse: ...
     def FreeTensors(
         self,
         request: worker_pb2.FreeTensorsRequest,

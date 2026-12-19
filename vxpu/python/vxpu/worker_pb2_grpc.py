@@ -76,6 +76,11 @@ class TensorWorkerStub:
                 request_serializer=worker__pb2.RunOpRequest.SerializeToString,
                 response_deserializer=worker__pb2.RunOpResponse.FromString,
                 _registered_method=True)
+        self.RunOps = channel.unary_unary(
+                '/vxpu.TensorWorker/RunOps',
+                request_serializer=worker__pb2.RunOpsRequest.SerializeToString,
+                response_deserializer=worker__pb2.RunOpsResponse.FromString,
+                _registered_method=True)
         self.FreeTensors = channel.unary_unary(
                 '/vxpu.TensorWorker/FreeTensors',
                 request_serializer=worker__pb2.FreeTensorsRequest.SerializeToString,
@@ -175,6 +180,17 @@ class TensorWorkerServicer:
         """RunOp resolves and runs a torch.ops.aten or torch.ops.vxpu operator under
         torch.no_grad(), stores any returned tensors as new handles in the session,
         and returns the structured result.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def RunOps(self, request, context):
+        """RunOps executes an ordered sequence of torch.ops.aten or torch.ops.vxpu
+        operators under torch.no_grad() in a single RPC. Callers may supply
+        client-assigned output tensor handles on each op so later ops in the same
+        batch and subsequent RPCs can reference those tensors without waiting for
+        server-allocated IDs.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -307,6 +323,11 @@ def add_TensorWorkerServicer_to_server(servicer, server):
                     servicer.RunOp,
                     request_deserializer=worker__pb2.RunOpRequest.FromString,
                     response_serializer=worker__pb2.RunOpResponse.SerializeToString,
+            ),
+            'RunOps': grpc.unary_unary_rpc_method_handler(
+                    servicer.RunOps,
+                    request_deserializer=worker__pb2.RunOpsRequest.FromString,
+                    response_serializer=worker__pb2.RunOpsResponse.SerializeToString,
             ),
             'FreeTensors': grpc.unary_unary_rpc_method_handler(
                     servicer.FreeTensors,
@@ -502,6 +523,33 @@ class TensorWorker:
             '/vxpu.TensorWorker/RunOp',
             worker__pb2.RunOpRequest.SerializeToString,
             worker__pb2.RunOpResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def RunOps(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/vxpu.TensorWorker/RunOps',
+            worker__pb2.RunOpsRequest.SerializeToString,
+            worker__pb2.RunOpsResponse.FromString,
             options,
             channel_credentials,
             insecure,
