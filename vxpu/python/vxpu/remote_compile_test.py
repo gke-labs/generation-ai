@@ -89,6 +89,8 @@ class _CountingServicer(worker_server.TensorWorkerServicer):
         self.get_count = 0
 
     def reset_counts(self) -> None:
+        if (sess := remote.active_session()) is not None:
+            sess.flush_ops()
         self.run_ops.clear()
         self.define_ops.clear()
         self.define_compiles.clear()
@@ -114,6 +116,12 @@ class _CountingServicer(worker_server.TensorWorkerServicer):
     ) -> worker_pb2.RunOpResponse:
         self.run_ops.append(request.op)
         return super().RunOp(request, context)
+
+    def RunOps(
+        self, request: worker_pb2.RunOpsRequest, context: grpc.ServicerContext
+    ) -> worker_pb2.RunOpsResponse:
+        self.run_ops.extend(op.op for op in request.ops)
+        return super().RunOps(request, context)
 
     def DefineFunction(
         self, request: worker_pb2.DefineFunctionRequest, context: grpc.ServicerContext
@@ -371,9 +379,9 @@ class TestRemoteCompileBackend(unittest.TestCase):
             compiled_rejected = torch.compile(add_relu, backend=remote.backend)
             with torch.no_grad():
                 got_rejected = compiled_rejected(x)
+            torch.testing.assert_close(got_rejected.cpu(), want)
             self.assertEqual(self.servicer.call_handles, [])
             self.assertGreater(len(self.servicer.run_ops), 0)
-            torch.testing.assert_close(got_rejected.cpu(), want)
             self.servicer.reject_define = False
 
             # 2. Unsupported FX op (non-tensor output or non-aten/vxpu namespace) falls back to eager.
