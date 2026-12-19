@@ -1147,18 +1147,30 @@ def _cuda_shim(session: RemoteSession) -> Generator[None, None, None]:
             setattr(torch.accelerator, k, v)
 
 
-@contextlib.contextmanager
-def _compile_shim(session: RemoteSession) -> Generator[None, None, None]:
-    """Routes default torch.compile() calls on the session thread through remote auto-routing."""
-    orig_compile: Callable[..., Any] = getattr(torch, "compile")
-    thread_id = threading.get_ident()
+_compile_shim_lock = threading.Lock()
+_compile_shim_sessions: dict[int, list[RemoteSession]] = {}
+_orig_torch_compile: Callable[..., Any] | None = None
+_installed_torch_compile: Callable[..., Any] | None = None
 
+
+def _active_compile_session() -> RemoteSession | None:
+    with _compile_shim_lock:
+        sessions = _compile_shim_sessions.get(threading.get_ident())
+        if not sessions:
+            return None
+        for session in reversed(sessions):
+            if not session.closed:
+                return session
+        return None
+
+
+def _make_remote_compile(orig_compile: Callable[..., Any]) -> Callable[..., Any]:
     @functools.wraps(orig_compile)
     def _remote_compile(model: Callable[..., Any] | None = None, *args: Any, **kwargs: Any) -> Any:
+        session = _active_compile_session()
         backend_arg = kwargs.get("backend")
         if (
-            threading.get_ident() != thread_id
-            or session.closed
+            session is None
             or kwargs.get("disable")
             or (backend_arg is not None and backend_arg != "inductor")
         ):
@@ -1184,11 +1196,39 @@ def _compile_shim(session: RemoteSession) -> Generator[None, None, None]:
         )
         return orig_compile(model, *args, **forwarded)
 
-    setattr(torch, "compile", _remote_compile)
+    return _remote_compile
+
+
+@contextlib.contextmanager
+def _compile_shim(session: RemoteSession) -> Generator[None, None, None]:
+    """Routes default torch.compile() calls on the session thread through remote auto-routing."""
+    global _orig_torch_compile, _installed_torch_compile
+    thread_id = threading.get_ident()
+    with _compile_shim_lock:
+        if not _compile_shim_sessions:
+            orig_compile: Callable[..., Any] = getattr(torch, "compile")
+            wrapper = _make_remote_compile(orig_compile)
+            _orig_torch_compile = orig_compile
+            _installed_torch_compile = wrapper
+            setattr(torch, "compile", wrapper)
+        _compile_shim_sessions.setdefault(thread_id, []).append(session)
     try:
         yield
     finally:
-        setattr(torch, "compile", orig_compile)
+        with _compile_shim_lock:
+            sessions = _compile_shim_sessions.get(thread_id)
+            if sessions is not None:
+                try:
+                    sessions.remove(session)
+                except ValueError:
+                    pass
+                if not sessions:
+                    del _compile_shim_sessions[thread_id]
+            if not _compile_shim_sessions and _orig_torch_compile is not None:
+                if getattr(torch, "compile") is _installed_torch_compile:
+                    setattr(torch, "compile", _orig_torch_compile)
+                _orig_torch_compile = None
+                _installed_torch_compile = None
 
 
 class RemoteSession:

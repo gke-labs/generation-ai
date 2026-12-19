@@ -1370,7 +1370,8 @@ class TestRemoteCompileBackend(unittest.TestCase):
             with torch.no_grad():
                 self.servicer.reset_counts()
                 torch.testing.assert_close(
-                    torch.compile(affine, backend="inductor")(x_val).cpu(), affine(x_val.cpu())
+                    torch.compile(affine, backend="inductor", name="remote_region")(x_val).cpu(),
+                    affine(x_val.cpu()),
                 )
                 self.assertEqual(self.servicer.define_compiles, [True])
 
@@ -1409,7 +1410,7 @@ class TestRemoteCompileBackend(unittest.TestCase):
                 # 3. Purely local CPU functions and modules run cleanly with zero remote RPCs.
                 cpu_x, cpu_mod = torch.randn(2, 4), nn.Linear(4, 2)
                 self.servicer.reset_counts()
-                torch.testing.assert_close(torch.compile(affine)(cpu_x), affine(cpu_x))
+                torch.testing.assert_close(torch.compile(affine, name="cpu_region")(cpu_x), affine(cpu_x))
                 torch.testing.assert_close(torch.compile(affine, mode="reduce-overhead")(cpu_x), affine(cpu_x))
                 torch.testing.assert_close(torch.compile(cpu_mod)(cpu_x), cpu_mod(cpu_x))
                 self.assertEqual(self.servicer.define_ops, [])
@@ -1419,10 +1420,26 @@ class TestRemoteCompileBackend(unittest.TestCase):
         finally:
             remote.disable()
 
-        # 4. disable() and context manager exit cleanly restore original torch.compile.
+        # 4. disable(), context manager exit, and out-of-order closes restore original torch.compile.
         self.assertIs(getattr(torch, "compile"), orig_compile)
         with remote.enable(router=self.address, device="cpu"):
             self.assertIsNot(getattr(torch, "compile"), orig_compile)
+        self.assertIs(getattr(torch, "compile"), orig_compile)
+
+        s1 = remote.RemoteSession(self.address, "cpu", "", "", 30.0)
+        s2 = remote.RemoteSession(self.address, "cpu", "", "", 30.0)
+        try:
+            self.assertIsNot(getattr(torch, "compile"), orig_compile)
+            s1.close()
+            self.assertIsNot(getattr(torch, "compile"), orig_compile)
+            with torch.no_grad():
+                self.servicer.reset_counts()
+                x_s2 = s2.put_tensor(torch.randn(2, 4))
+                torch.testing.assert_close(torch.compile(affine)(x_s2).cpu(), affine(x_s2.cpu()))
+                self.assertEqual(self.servicer.define_compiles, [True])
+        finally:
+            s2.close()
+            s1.close()
         self.assertIs(getattr(torch, "compile"), orig_compile)
 
 

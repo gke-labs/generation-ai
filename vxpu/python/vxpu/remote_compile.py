@@ -710,6 +710,7 @@ class _AutoRemoteBackend:
         *,
         mode: str | None = None,
         options: dict[str, Any] | None = None,
+        name: str | None = None,
     ) -> Callable[..., Any]:
         kind = _classify_graph(gm, example_inputs, self._session)
         if kind == "remote":
@@ -720,9 +721,10 @@ class _AutoRemoteBackend:
             if self._local is None:
                 cls_name = "_TorchCompileAOTInductorWrapper" if self._use_aoti else "_TorchCompileInductorWrapper"
                 wrapper_cls: Callable[..., Any] = getattr(torch, cls_name)
+                compile_name = name if name is not None else self._name
                 self._local = cast(
                     Callable[[torch.fx.GraphModule, Sequence[object]], Callable[..., Any]],
-                    wrapper_cls(mode, options, self._dynamic, self._name),
+                    wrapper_cls(mode, options, self._dynamic, compile_name),
                 )
             return self._local(gm, example_inputs)
         except Exception as exc:
