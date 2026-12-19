@@ -1242,12 +1242,79 @@ _META_PASS_TYPES = (
 )
 
 
+@dataclass(slots=True)
+class _MetaResult:
+    output: object
+    ro_metas: tuple[torch.Tensor, ...]
+
+
 def _sync_ops_enabled() -> bool:
     """Returns True when VXPU_SYNC_OPS forces synchronous per-op RunOp execution."""
     return plan.env_flag("VXPU_SYNC_OPS", False)[0]
 
 
-def _to_meta_arg(value: object, session: RemoteSession, cache: dict[int, torch.Tensor]) -> object:
+def _meta_storage_id(tensor: torch.Tensor) -> int:
+    return int(tensor.untyped_storage()._cdata)  # pyright: ignore[reportPrivateUsage]
+
+
+def _aliases_read_only_meta(tensor: torch.Tensor, ro_metas: Sequence[torch.Tensor]) -> bool:
+    if not ro_metas:
+        return False
+    base = tensor._base  # pyright: ignore[reportPrivateUsage]
+    storage_id = _meta_storage_id(tensor)
+    return any(
+        tensor is ro or base is ro or storage_id == _meta_storage_id(ro)
+        for ro in ro_metas
+    )
+
+
+def _has_read_only_write(
+    op_fn: object,
+    op_name: str,
+    args: tuple[object, ...],
+    kwargs: Mapping[str, object],
+    mutated_target: RemoteTensor | None,
+) -> bool:
+    """Returns True when op_fn may mutate any read-only RemoteTensor argument."""
+    if not any(t.handle_ref.read_only for t in iter_remote_tensors((args, kwargs))):
+        return False
+    if op_name == "aten.set_" or op_name.startswith("aten.set_."):
+        return True
+    tags = getattr(op_fn, "tags", ())
+    if torch.Tag.maybe_aliasing_or_mutating in tags:
+        return True
+    mut_values: list[object] = []
+    if mutated_target is not None:
+        mut_values.append(mutated_target)
+    schema = getattr(op_fn, "_schema", None)
+    if schema is not None:
+        pos_idx = 0
+        for param in schema.arguments:
+            is_write = param.alias_info is not None and param.alias_info.is_write
+            if not param.kwarg_only:
+                if pos_idx < len(args):
+                    if is_write:
+                        mut_values.append(args[pos_idx])
+                elif is_write and param.name in kwargs:
+                    mut_values.append(kwargs[param.name])
+                pos_idx += 1
+            elif is_write and param.name in kwargs:
+                mut_values.append(kwargs[param.name])
+    else:
+        parts = op_name.split(".")
+        if len(parts) >= 2 and parts[1].endswith("_") and args:
+            mut_values.append(args[0])
+        if "out" in kwargs:
+            mut_values.append(kwargs["out"])
+    return any(t.handle_ref.read_only for t in iter_remote_tensors(mut_values))
+
+
+def _to_meta_arg(
+    value: object,
+    session: RemoteSession,
+    cache: dict[int, torch.Tensor],
+    ro_metas: list[torch.Tensor],
+) -> object:
     """Converts RemoteTensors, 0-d CPU scalars, and session devices into meta equivalents."""
     if isinstance(value, RemoteTensor):
         if value.session is not session:
@@ -1255,13 +1322,15 @@ def _to_meta_arg(value: object, session: RemoteSession, cache: dict[int, torch.T
         if (cached := cache.get(id(value))) is None:
             cached = torch.empty_strided(tuple(value.shape), tuple(value.stride()), dtype=value.dtype, device="meta")
             cache[id(value)] = cached
+            if value.handle_ref.read_only:
+                ro_metas.append(cached)
         return cached
     if isinstance(value, torch.Tensor):
         return _META_UNSUPPORTED if value.ndim != 0 else torch.empty((), dtype=value.dtype, device="meta")
     if isinstance(value, torch.device):
-        return torch.device("meta") if _check_remote_device(session, value) else value
+        return torch.device("meta") if _check_remote_device(session, value) else _META_UNSUPPORTED
     if _is_seq(value):
-        items = [_to_meta_arg(item, session, cache) for item in value]
+        items = [_to_meta_arg(item, session, cache, ro_metas) for item in value]
         if any(item is _META_UNSUPPORTED for item in items):
             return _META_UNSUPPORTED
         return tuple(items) if isinstance(value, tuple) else items
@@ -1290,44 +1359,41 @@ def _infer_meta_output(
     args: tuple[object, ...],
     kwargs: Mapping[str, object],
     mutated_target: RemoteTensor | None,
-) -> tuple[bool, object]:
-    """Runs op_name on meta tensors to infer output metadata; returns (ok, meta_out)."""
-    parts = op_name.split(".")
-    mut_candidates: list[object] = []
-    if mutated_target is not None:
-        mut_candidates.append(mutated_target)
-    elif len(parts) >= 2 and parts[1].endswith("_") and args:
-        mut_candidates.append(args[0])
-    if "out" in kwargs:
-        mut_candidates.append(kwargs["out"])
-    if any(t.handle_ref.read_only for t in iter_remote_tensors(mut_candidates)):
-        return False, None
+) -> _MetaResult | None:
+    """Runs op_name on meta tensors to infer output metadata, or returns None to run synchronously."""
+    # Worker ops execute under float32 default dtype; fall back to RunOp when client differs.
+    if torch.get_default_dtype() != torch.float32:
+        return None
     try:
         op_fn = worker_server.resolve_op(op_name)
     except ValueError:
-        return False, None
+        return None
+    if _has_read_only_write(op_fn, op_name, args, kwargs, mutated_target):
+        return None
     cache: dict[int, torch.Tensor] = {}
+    ro_metas: list[torch.Tensor] = []
     with torch.no_grad(), no_dispatch():
         try:
-            meta_args = _to_meta_arg(args, session, cache)
+            meta_args = _to_meta_arg(args, session, cache, ro_metas)
             if meta_args is _META_UNSUPPORTED:
-                return False, None
-            meta_kwargs = {k: _to_meta_arg(v, session, cache) for k, v in kwargs.items()}
+                return None
+            meta_kwargs = {k: _to_meta_arg(v, session, cache, ro_metas) for k, v in kwargs.items()}
             if any(v is _META_UNSUPPORTED for v in meta_kwargs.values()):
-                return False, None
+                return None
             meta_out = op_fn(*cast(tuple[object, ...], meta_args), **meta_kwargs)
         except (RuntimeError, TypeError, ValueError, NotImplementedError, IndexError):
-            return False, None
+            return None
     if not _validate_meta_output(meta_out):
-        return False, None
+        return None
     if mutated_target is not None and not (
-        isinstance(meta_out, torch.Tensor)
+        meta_out is cache.get(id(mutated_target))
+        and isinstance(meta_out, torch.Tensor)
         and tuple(meta_out.shape) == tuple(mutated_target.shape)
         and tuple(meta_out.stride()) == tuple(mutated_target.stride())
         and meta_out.dtype == mutated_target.dtype
     ):
-        return False, None
-    return True, meta_out
+        return None
+    return _MetaResult(meta_out, tuple(ro_metas))
 
 
 class RemoteSession:
@@ -1462,7 +1528,12 @@ class RemoteSession:
         self._next_client_handle += 1
         return handle
 
-    def _wrap_meta_output(self, value: object, output_handles: list[int]) -> object:
+    def _wrap_meta_output(
+        self,
+        value: object,
+        output_handles: list[int],
+        ro_metas: Sequence[torch.Tensor],
+    ) -> object:
         if value is None:
             return None
         if isinstance(value, torch.Tensor):
@@ -1470,11 +1541,18 @@ class RemoteSession:
             output_handles.append(handle)
             shape = tuple(int(d) for d in value.shape)
             stride = tuple(int(s) for s in value.stride())
-            return RemoteTensor(_Handle(self, handle), shape, value.dtype, stride=stride)
+            read_only = _aliases_read_only_meta(value, ro_metas)
+            return RemoteTensor(_Handle(self, handle, read_only=read_only), shape, value.dtype, stride=stride)
         if isinstance(value, tuple):
-            return tuple(self._wrap_meta_output(item, output_handles) for item in cast(tuple[object, ...], value))
+            return tuple(
+                self._wrap_meta_output(item, output_handles, ro_metas)
+                for item in cast(tuple[object, ...], value)
+            )
         if isinstance(value, list):
-            return [self._wrap_meta_output(item, output_handles) for item in cast(list[object], value)]
+            return [
+                self._wrap_meta_output(item, output_handles, ro_metas)
+                for item in cast(list[object], value)
+            ]
         raise TypeError(f"unsupported meta output type {type(value).__name__}")
 
     def flush_ops(self) -> None:
@@ -1762,8 +1840,7 @@ class RemoteSession:
     ) -> object:
         self._require_open(flush=False)
         if self._recorder is None and not _sync_ops_enabled():
-            ok, meta_out = _infer_meta_output(self, op_name, args, kwargs, mutated_target)
-            if ok:
+            if (meta := _infer_meta_output(self, op_name, args, kwargs, mutated_target)) is not None:
                 temp_tensors: list[RemoteTensor] = []
                 enc_args = [_encode_arg(item, self, temp_tensors) for item in args]
                 enc_kwargs = [worker_pb2.NamedOpArg(name=k, value=_encode_arg(v, self, temp_tensors)) for k, v in kwargs.items()]
@@ -1775,7 +1852,7 @@ class RemoteSession:
                     output_handles.append(discard_handle)
                     result: object = mutated_target
                 else:
-                    result = self._wrap_meta_output(meta_out, output_handles)
+                    result = self._wrap_meta_output(meta.output, output_handles, meta.ro_metas)
                 self._pending_ops.append(
                     worker_pb2.BatchOp(
                         op=op_name, args=enc_args, kwargs=enc_kwargs,

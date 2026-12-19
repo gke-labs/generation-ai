@@ -193,6 +193,11 @@ if TYPE_CHECKING or _has_torch:
             self.piggybacked_frees += sum(len(op.free_handles) for op in request.ops) + len(request.free_handles)
             return super().RunOps(request, context)
 
+        def put_read_only(self, session_id: str, tensor: torch.Tensor) -> worker_pb2.TensorMeta:
+            session = self._sessions[session_id]  # pyright: ignore[reportPrivateUsage]
+            with session.lock:
+                return session.store_tensor(tensor, read_only=True)
+
         def FreeTensors(
             self, request: worker_pb2.FreeTensorsRequest, context: grpc.ServicerContext
         ) -> worker_pb2.FreeTensorsResponse:
@@ -1584,6 +1589,38 @@ class TestRemoteFrontend(unittest.TestCase):
             with self.assertRaises(grpc.RpcError):
                 _ = bad.cpu()
             self.assertTrue(torch.equal((torch.ones((2,), device="cuda") + 1.0).cpu(), torch.full((2,), 2.0)))
+
+            # 7. Non-default dtype falls back to RunOp so client and worker dtypes stay aligned.
+            prev_dtype = torch.get_default_dtype()
+            try:
+                torch.set_default_dtype(torch.bfloat16)
+                batches_before = self.servicer.counts["RunOps"]
+                run_op_before = self.servicer.counts["RunOp"]
+                z_bf = torch.zeros((2, 2), device="cuda")
+                promoted = torch.tensor([1, 2], device="cuda") + 1.0
+                self.assertEqual(self.servicer.counts["RunOps"], batches_before)
+                self.assertGreaterEqual(self.servicer.counts["RunOp"], run_op_before + 2)
+                self.assertEqual(z_bf.dtype, z_bf.cpu().dtype)
+                self.assertEqual(promoted.dtype, promoted.cpu().dtype)
+            finally:
+                torch.set_default_dtype(prev_dtype)
+
+            # 8. Queued views of read-only weights keep read_only=True and reject writes immediately.
+            ro_meta = self.servicer.put_read_only(sess.session_id, torch.ones((4, 4), dtype=torch.float32))
+            ro_w = remote.RemoteTensor.from_meta(sess, ro_meta)
+            batches_before = self.servicer.counts["RunOps"]
+            ro_view = ro_w.t()[:2]
+            assert isinstance(ro_view, remote.RemoteTensor)
+            self.assertTrue(ro_view.handle_ref.read_only)
+            self.assertEqual(self.servicer.counts["RunOps"], batches_before)
+            with self.assertRaises(grpc.RpcError) as exc_view:
+                ro_view.add_(1.0)
+            self.assertEqual(exc_view.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+            # Non-out write kwargs (aten.sort.values: values=/indices=) also reject immediately.
+            idx_out = torch.empty((2, 4), dtype=torch.int64, device="cuda")
+            with self.assertRaises(grpc.RpcError) as exc_sort:
+                torch.sort(torch.ones((2, 4), device="cuda"), out=(ro_view, idx_out))
+            self.assertEqual(exc_sort.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
 
 
 @unittest.skipUnless(_has_torch, "requires torch and grpc")
