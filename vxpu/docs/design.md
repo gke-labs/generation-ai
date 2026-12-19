@@ -1086,13 +1086,15 @@ per-function stats on `RouterStatus` and `ExplainTree` so operators inspect
 serving and interactive workloads through the same representation.
 
 Clients load model weights through `LoadModelWeights` by naming a `modelstore`
-artifact instead of streaming weight bytes through `vxpu-router`. `vxpu-router`
-resolves the required weight blobs from `modelstore`, stages them on the worker
-host via `vxpu-agent`, and forwards the blob descriptors to `TensorWorker`.
-`TensorWorker` inspects the staged safetensors headers and registers read-only
-session handles backed by those local blobs. `RunOp` and `CallFunction` reject
-in-place mutations against read-only handles and propagate read-only protection
-to aliased views, while leaving newly allocated outputs and clones mutable.
+artifact or Hugging Face repository ID instead of streaming weight bytes through
+`vxpu-router`. Bare repository IDs default to the `main` tag, and `vxpu-router`
+auto-imports missing non-local repositories into `modelstore` before staging
+their weight blobs on the worker host via `vxpu-agent` and forwarding the blob
+descriptors to `TensorWorker`. `TensorWorker` inspects the staged safetensors
+headers and registers read-only session handles backed by those local blobs.
+`RunOp` and `CallFunction` reject in-place mutations against read-only handles
+and propagate read-only protection to aliased views, while leaving newly
+allocated outputs and clones mutable.
 
 **Content-addressed weight sharing and clean eviction (#1181).**
 `TensorMemoryManager` deduplicates read-only `modelstore` weights across

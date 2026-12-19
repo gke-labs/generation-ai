@@ -70,19 +70,20 @@ type fakeWorkerSession struct {
 type fakeTensorWorker struct {
 	pb.UnimplementedTensorWorkerServer
 
-	mu            sync.Mutex
-	sessionPrefix string
-	nextSessID    int
-	sessions      map[string]*fakeWorkerSession
-	calls         map[string]int
-	nextErr       map[string]error
-	statusResp    *pb.GetWorkerStatusResponse
-	statusBlock   <-chan struct{}
-	createHook    func(context.Context)
-	statsResp     map[string]*pb.GetSessionStatsResponse
-	statsStarted  chan struct{}
-	statsBlock    <-chan struct{}
-	syncWaits     []*bool
+	mu               sync.Mutex
+	sessionPrefix    string
+	nextSessID       int
+	sessions         map[string]*fakeWorkerSession
+	calls            map[string]int
+	nextErr          map[string]error
+	statusResp       *pb.GetWorkerStatusResponse
+	statusBlock      <-chan struct{}
+	createHook       func(context.Context)
+	statsResp        map[string]*pb.GetSessionStatsResponse
+	statsStarted     chan struct{}
+	statsBlock       <-chan struct{}
+	syncWaits        []*bool
+	loadWeightsCalls []*pb.LoadModelWeightsRequest
 }
 
 func newFakeTensorWorker() *fakeTensorWorker {
@@ -442,6 +443,33 @@ func (w *fakeTensorWorker) FreeFunctions(_ context.Context, req *pb.FreeFunction
 	return &pb.FreeFunctionsResponse{}, nil
 }
 
+func (w *fakeTensorWorker) LoadModelWeights(_ context.Context, req *pb.LoadModelWeightsRequest) (*pb.LoadModelWeightsResponse, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if err := w.recordCallLocked("LoadModelWeights"); err != nil {
+		return nil, err
+	}
+	sess, ok := w.sessions[req.GetSessionId()]
+	if !ok {
+		return nil, status.Errorf(codes.NotFound, "session %q not found", req.GetSessionId())
+	}
+	w.loadWeightsCalls = append(w.loadWeightsCalls, proto.CloneOf(req))
+	weights := make([]*pb.NamedTensorMeta, 0, len(req.GetBlobs()))
+	for _, b := range req.GetBlobs() {
+		sess.nextHandle++
+		weights = append(weights, &pb.NamedTensorMeta{
+			Name: b.GetFilename(),
+			Tensor: &pb.TensorMeta{
+				Handle:   sess.nextHandle,
+				Shape:    []int64{1},
+				Dtype:    "float32",
+				ReadOnly: true,
+			},
+		})
+	}
+	return &pb.LoadModelWeightsResponse{Weights: weights}, nil
+}
+
 func (w *fakeTensorWorker) GetSessionStats(ctx context.Context, req *pb.GetSessionStatsRequest) (*pb.GetSessionStatsResponse, error) {
 	w.mu.Lock()
 	started := w.statsStarted
@@ -784,7 +812,7 @@ func TestResolveModelWeightBlobs(t *testing.T) {
 		{"vxpu narrowed", "vxpu-artifacts/org/compiled", "v1", []string{"embed.weight"}, []string{sha1}, codes.OK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			blobs, err := srv.resolveModelWeightBlobs(ctx, tc.repo+":"+tc.tag, tc.repo, tc.tag, tc.tensorNames)
+			blobs, _, err := srv.resolveModelWeightBlobs(ctx, tc.repo+":"+tc.tag, tc.repo, tc.tag, tc.tensorNames, nil)
 			if status.Code(err) != tc.wantCode {
 				t.Fatalf("code = %v, want %v (err=%v)", status.Code(err), tc.wantCode, err)
 			}
@@ -800,6 +828,389 @@ func TestResolveModelWeightBlobs(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLoadModelWeights_HubRefAndAutoImport(t *testing.T) {
+	ctx := t.Context()
+	shaCached, shaImported := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	weightsManifest := func(sha string) weightstore.Manifest {
+		return weightstore.Manifest{
+			SchemaVersion: 2,
+			Layers: []weightstore.Layer{{
+				Digest:      "sha256:" + sha,
+				Annotations: map[string]string{weightstore.AnnotationTitle: "model.safetensors"},
+			}},
+		}
+	}
+
+	type importReq struct {
+		Repo     string `json:"repo"`
+		Revision string `json:"revision"`
+	}
+	var (
+		mu          sync.Mutex
+		importCalls []importReq
+		statusCalls = map[string]int{}
+		manifests   = map[string]weightstore.Manifest{
+			"qwen/qwen2.5-0.5b-instruct:main": weightsManifest(shaCached),
+		}
+		importSteps = map[string][]weightstore.ModelStatus{
+			"qwen/qwen2.5-1.5b-instruct": {{Phase: "Importing"}, {Phase: "Ready"}},
+			"qwen/private-model":         {{Phase: "Importing"}, {Phase: "Failed", Message: "401 Unauthorized"}},
+			"qwen/slow-model":            {{Phase: "Importing"}},
+		}
+	)
+
+	storeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/models/import":
+			var req importReq
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			importCalls = append(importCalls, req)
+			mu.Unlock()
+			w.WriteHeader(http.StatusAccepted)
+			_ = json.NewEncoder(w).Encode(map[string]any{"metadata": map[string]string{"name": weightstore.RepositoryName(req.Repo)}})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/models/"):
+			name := strings.TrimPrefix(r.URL.Path, "/models/")
+			mu.Lock()
+			steps := importSteps[name]
+			idx := min(statusCalls[name], max(len(steps)-1, 0))
+			statusCalls[name]++
+			var st weightstore.ModelStatus
+			if len(steps) > 0 {
+				st = steps[idx]
+			}
+			if st.Phase == "Ready" && name == "qwen/qwen2.5-1.5b-instruct" {
+				manifests[name+":main"] = weightsManifest(shaImported)
+			}
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": st})
+		case strings.HasPrefix(r.URL.Path, "/v2/"):
+			if repo, tag, ok := strings.Cut(strings.TrimPrefix(r.URL.Path, "/v2/"), "/manifests/"); ok {
+				mu.Lock()
+				m, found := manifests[repo+":"+tag]
+				mu.Unlock()
+				if found {
+					w.Header().Set("Content-Type", "application/vnd.oci.image.manifest.v1+json")
+					_ = json.NewEncoder(w).Encode(m)
+					return
+				}
+			}
+			http.NotFound(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(storeSrv.Close)
+
+	worker := newFakeTensorWorker()
+	agentSrv := &fakeAgent{endpoint: startFakeWorkerServer(t, worker)}
+	routerSrv := NewServer(nil, "", "", "")
+	routerSrv.weightImportPoll = 10 * time.Millisecond
+	routerSrv.UseLocalAgent(startAgent(t, agentSrv))
+	routerSrv.UseWeightStore(weightstore.New(storeSrv.URL))
+	client := startRouterGRPC(t, routerSrv)
+
+	sess, err := client.CreateSession(ctx, &pb.CreateSessionRequest{})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	sid := sess.GetSessionId()
+
+	// 1. Bare Hub model ID defaults to :main and uses the cached manifest with zero ImportRepo calls.
+	resp, err := client.LoadModelWeights(ctx, &pb.LoadModelWeightsRequest{SessionId: sid, Artifact: "Qwen/Qwen2.5-0.5B-Instruct"})
+	if err != nil || len(resp.GetWeights()) != 1 {
+		t.Fatalf("LoadModelWeights(cached bare ref) = (%+v, %v)", resp, err)
+	}
+	mu.Lock()
+	if len(importCalls) != 0 {
+		t.Fatalf("cached bare ref triggered %d ImportRepo calls, want 0", len(importCalls))
+	}
+	mu.Unlock()
+
+	// 2. Missing Hub repo triggers ImportRepo, polls Importing -> Ready, stages blobs, and loads weights.
+	resp, err = client.LoadModelWeights(ctx, &pb.LoadModelWeightsRequest{SessionId: sid, Artifact: "Qwen/Qwen2.5-1.5B-Instruct"})
+	if err != nil || len(resp.GetWeights()) != 1 {
+		t.Fatalf("LoadModelWeights(auto-import) = (%+v, %v)", resp, err)
+	}
+	mu.Lock()
+	if len(importCalls) != 1 || importCalls[0] != (importReq{Repo: "Qwen/Qwen2.5-1.5B-Instruct", Revision: "main"}) || statusCalls["qwen/qwen2.5-1.5b-instruct"] < 2 {
+		t.Fatalf("importCalls=%+v polls=%d, want 1 import and >=2 polls", importCalls, statusCalls["qwen/qwen2.5-1.5b-instruct"])
+	}
+	mu.Unlock()
+	agentSrv.mu.Lock()
+	if len(agentSrv.stageBlobCalls) != 2 || agentSrv.stageBlobCalls[0].GetNames()[0] != shaCached || agentSrv.stageBlobCalls[1].GetNames()[0] != shaImported {
+		t.Fatalf("StageBlobs calls = %+v, want [%s], [%s]", agentSrv.stageBlobCalls, shaCached, shaImported)
+	}
+	agentSrv.mu.Unlock()
+	worker.mu.Lock()
+	if len(worker.loadWeightsCalls) != 2 || worker.loadWeightsCalls[1].GetBlobs()[0].GetSha256() != shaImported {
+		t.Fatalf("worker LoadModelWeights calls = %+v, want second blob %s", worker.loadWeightsCalls, shaImported)
+	}
+	worker.mu.Unlock()
+
+	// 3. Missing local/ artifacts return NotFound without calling ImportRepo.
+	for _, ref := range []string{"local/missing-lora:main", "local/missing-lora"} {
+		if _, err := client.LoadModelWeights(ctx, &pb.LoadModelWeightsRequest{SessionId: sid, Artifact: ref}); status.Code(err) != codes.NotFound {
+			t.Fatalf("LoadModelWeights(%q) code = %v, want NotFound", ref, status.Code(err))
+		}
+	}
+	mu.Lock()
+	if len(importCalls) != 1 {
+		t.Fatalf("missing local/ artifacts triggered ImportRepo: %+v", importCalls)
+	}
+	mu.Unlock()
+
+	// 4. Failed modelstore import returns an error carrying the failure message.
+	if _, err := client.LoadModelWeights(ctx, &pb.LoadModelWeightsRequest{SessionId: sid, Artifact: "Qwen/Private-Model"}); status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "401 Unauthorized") {
+		t.Fatalf("LoadModelWeights(failed import) = %v, want Unavailable containing 401 Unauthorized", err)
+	}
+
+	// 5. Context deadline cancels polling an in-progress import.
+	shortCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	if _, err := client.LoadModelWeights(shortCtx, &pb.LoadModelWeightsRequest{SessionId: sid, Artifact: "Qwen/Slow-Model"}); status.Code(err) != codes.DeadlineExceeded {
+		t.Fatalf("LoadModelWeights(timeout) code = %v, want DeadlineExceeded", status.Code(err))
+	}
+
+	// 6. Invalid, malformed, and whitespace-containing refs return InvalidArgument.
+	for _, bad := range []string{"", "   ", " Qwen/Qwen2.5", "Qwen/Qwen 2.5", ":main", "org/model:", "a:b:c", "/local/path", "Invalid!!Repo"} {
+		if _, err := client.LoadModelWeights(ctx, &pb.LoadModelWeightsRequest{SessionId: sid, Artifact: bad}); status.Code(err) != codes.InvalidArgument {
+			t.Fatalf("LoadModelWeights(%q) code = %v, want InvalidArgument", bad, status.Code(err))
+		}
+	}
+}
+
+func TestLoadModelWeights_CrossRevisionImportRace(t *testing.T) {
+	ctx := t.Context()
+	shaRev1 := strings.Repeat("c", 64)
+	rev1Manifest := weightstore.Manifest{
+		SchemaVersion: 2,
+		Layers: []weightstore.Layer{{
+			Digest:      "sha256:" + shaRev1,
+			Annotations: map[string]string{weightstore.AnnotationTitle: "model.safetensors"},
+		}},
+	}
+
+	var (
+		mu        sync.Mutex
+		polls     int
+		manifests = map[string]weightstore.Manifest{}
+		steps     = []weightstore.ModelStatus{
+			{Phase: "Importing", Revision: "rev1"},
+			{Phase: "Failed", Revision: "rev2", Message: "404 rev2 not found"},
+		}
+	)
+	storeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/models/import":
+			w.WriteHeader(http.StatusAccepted)
+			_ = json.NewEncoder(w).Encode(map[string]any{"metadata": map[string]string{"name": "org/model"}})
+		case r.Method == http.MethodGet && r.URL.Path == "/models/org/model":
+			mu.Lock()
+			idx := min(polls, len(steps)-1)
+			polls++
+			st := steps[idx]
+			if idx == 1 {
+				// rev1 finished writing its manifest just before rev2 overwrote the status slot.
+				manifests["org/model:rev1"] = rev1Manifest
+			}
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": st})
+		case strings.HasPrefix(r.URL.Path, "/v2/"):
+			if repo, tag, ok := strings.Cut(strings.TrimPrefix(r.URL.Path, "/v2/"), "/manifests/"); ok {
+				mu.Lock()
+				m, found := manifests[repo+":"+tag]
+				mu.Unlock()
+				if found {
+					w.Header().Set("Content-Type", "application/vnd.oci.image.manifest.v1+json")
+					_ = json.NewEncoder(w).Encode(m)
+					return
+				}
+			}
+			http.NotFound(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(storeSrv.Close)
+
+	worker := newFakeTensorWorker()
+	agentSrv := &fakeAgent{endpoint: startFakeWorkerServer(t, worker)}
+	routerSrv := NewServer(nil, "", "", "")
+	routerSrv.weightImportPoll = 10 * time.Millisecond
+	routerSrv.UseLocalAgent(startAgent(t, agentSrv))
+	routerSrv.UseWeightStore(weightstore.New(storeSrv.URL))
+	client := startRouterGRPC(t, routerSrv)
+
+	sess, err := client.CreateSession(ctx, &pb.CreateSessionRequest{})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	sid := sess.GetSessionId()
+
+	// rev1 finishes and writes its manifest just before GET /models/org/model switches to rev2 (Failed).
+	resp, err := client.LoadModelWeights(ctx, &pb.LoadModelWeightsRequest{SessionId: sid, Artifact: "org/model:rev1"})
+	if err != nil || len(resp.GetWeights()) != 1 {
+		t.Fatalf("LoadModelWeights(rev1 race) = (%+v, %v), want 1 loaded weight", resp, err)
+	}
+	agentSrv.mu.Lock()
+	if len(agentSrv.stageBlobCalls) != 1 || agentSrv.stageBlobCalls[0].GetNames()[0] != shaRev1 {
+		t.Fatalf("StageBlobs calls = %+v, want [%s]", agentSrv.stageBlobCalls, shaRev1)
+	}
+	agentSrv.mu.Unlock()
+
+	// Superseded revision whose manifest never became available fails cleanly instead of blocking on rev2.
+	mu.Lock()
+	steps = []weightstore.ModelStatus{{Phase: "Importing", Revision: "rev2"}}
+	polls = 0
+	mu.Unlock()
+	if _, err := client.LoadModelWeights(ctx, &pb.LoadModelWeightsRequest{SessionId: sid, Artifact: "org/model:rev-missing"}); status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "superseded") {
+		t.Fatalf("LoadModelWeights(superseded) = %v, want Unavailable mentioning superseded", err)
+	}
+}
+
+func TestLoadModelWeights_SessionKeepAliveAndMidImportClose(t *testing.T) {
+	ctx := t.Context()
+	sha := strings.Repeat("d", 64)
+	weightsManifest := weightstore.Manifest{
+		SchemaVersion: 2,
+		Layers: []weightstore.Layer{{
+			Digest:      "sha256:" + sha,
+			Annotations: map[string]string{weightstore.AnnotationTitle: "model.safetensors"},
+		}},
+	}
+
+	var (
+		mu              sync.Mutex
+		manifests       = map[string]weightstore.Manifest{}
+		importStart     time.Time
+		keepAlivePruned bool
+		closeImportHit  = make(chan struct{})
+		releaseClose    = make(chan struct{})
+		closeHitOnce    sync.Once
+		routerSrv       *Server
+	)
+	storeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/models/import":
+			var req struct {
+				Repo string `json:"repo"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			name := weightstore.RepositoryName(req.Repo)
+			mu.Lock()
+			if name == "org/slow-keepalive" {
+				importStart = time.Now()
+			}
+			mu.Unlock()
+			w.WriteHeader(http.StatusAccepted)
+			_ = json.NewEncoder(w).Encode(map[string]any{"metadata": map[string]string{"name": name}})
+		case r.Method == http.MethodGet && r.URL.Path == "/models/org/slow-keepalive":
+			mu.Lock()
+			elapsed := time.Since(importStart)
+			mu.Unlock()
+			if elapsed >= 150*time.Millisecond {
+				// Run idle session pruning well past keepAlive; polling must have kept the session fresh.
+				routerSrv.snapshotLiveWorkerSessionCounts("", 0)
+				mu.Lock()
+				keepAlivePruned = true
+				manifests["org/slow-keepalive:main"] = weightsManifest
+				mu.Unlock()
+				_ = json.NewEncoder(w).Encode(map[string]any{"status": weightstore.ModelStatus{Phase: "Ready", Revision: "main"}})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": weightstore.ModelStatus{Phase: "Importing", Revision: "main"}})
+		case r.Method == http.MethodGet && r.URL.Path == "/models/org/close-mid-import":
+			closeHitOnce.Do(func() { close(closeImportHit) })
+			select {
+			case <-releaseClose:
+				mu.Lock()
+				manifests["org/close-mid-import:main"] = weightsManifest
+				mu.Unlock()
+				_ = json.NewEncoder(w).Encode(map[string]any{"status": weightstore.ModelStatus{Phase: "Ready", Revision: "main"}})
+			case <-r.Context().Done():
+			}
+		case strings.HasPrefix(r.URL.Path, "/v2/"):
+			if repo, tag, ok := strings.Cut(strings.TrimPrefix(r.URL.Path, "/v2/"), "/manifests/"); ok {
+				mu.Lock()
+				m, found := manifests[repo+":"+tag]
+				mu.Unlock()
+				if found {
+					w.Header().Set("Content-Type", "application/vnd.oci.image.manifest.v1+json")
+					_ = json.NewEncoder(w).Encode(m)
+					return
+				}
+			}
+			http.NotFound(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(storeSrv.Close)
+
+	worker := newFakeTensorWorker()
+	agentSrv := &fakeAgent{endpoint: startFakeWorkerServer(t, worker)}
+	routerSrv = NewServer(nil, "", "", "")
+	routerSrv.workerSessionKeepAlive = 100 * time.Millisecond
+	routerSrv.weightImportPoll = 15 * time.Millisecond
+	routerSrv.UseLocalAgent(startAgent(t, agentSrv))
+	routerSrv.UseWeightStore(weightstore.New(storeSrv.URL))
+	client := startRouterGRPC(t, routerSrv)
+
+	// 1. Active import polling refreshes a short-keep-alive session so idle pruning does not evict it.
+	sess1, err := client.CreateSession(ctx, &pb.CreateSessionRequest{})
+	if err != nil {
+		t.Fatalf("CreateSession(1): %v", err)
+	}
+	if _, err := client.LoadModelWeights(ctx, &pb.LoadModelWeightsRequest{
+		SessionId: sess1.GetSessionId(),
+		Artifact:  "org/slow-keepalive",
+	}); err != nil {
+		t.Fatalf("LoadModelWeights(slow-keepalive): %v", err)
+	}
+	mu.Lock()
+	pruned := keepAlivePruned
+	mu.Unlock()
+	if !pruned {
+		t.Fatal("expected idle-session prune check to run during import")
+	}
+	if _, err := client.Sync(ctx, &pb.SyncRequest{SessionId: sess1.GetSessionId()}); err != nil {
+		t.Fatalf("Sync after slow import failed (session evicted): %v", err)
+	}
+
+	// 2. Closing a session mid-import returns NotFound without staging blobs or calling the worker.
+	sess2, err := client.CreateSession(ctx, &pb.CreateSessionRequest{})
+	if err != nil {
+		t.Fatalf("CreateSession(2): %v", err)
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		_, loadErr := client.LoadModelWeights(ctx, &pb.LoadModelWeightsRequest{
+			SessionId: sess2.GetSessionId(),
+			Artifact:  "org/close-mid-import",
+		})
+		errCh <- loadErr
+	}()
+	<-closeImportHit
+	if _, err := client.CloseSession(ctx, &pb.CloseSessionRequest{SessionId: sess2.GetSessionId()}); err != nil {
+		t.Fatalf("CloseSession mid-import: %v", err)
+	}
+	close(releaseClose)
+	if err := <-errCh; status.Code(err) != codes.NotFound {
+		t.Fatalf("LoadModelWeights(closed mid-import) code = %v, want NotFound (err=%v)", status.Code(err), err)
+	}
+	agentSrv.mu.Lock()
+	if len(agentSrv.stageBlobCalls) != 1 {
+		t.Fatalf("StageBlobs calls = %d, want 1 (must not stage for closed session)", len(agentSrv.stageBlobCalls))
+	}
+	agentSrv.mu.Unlock()
+	worker.mu.Lock()
+	if len(worker.loadWeightsCalls) != 1 {
+		t.Fatalf("worker LoadModelWeights calls = %d, want 1 (must not load for closed session)", len(worker.loadWeightsCalls))
+	}
+	worker.mu.Unlock()
 }
 
 func encodeFloat32Slice(vals []float32) []byte {

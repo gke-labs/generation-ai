@@ -137,6 +137,9 @@ type Server struct {
 	compileResources corev1.ResourceRequirements
 	// compilePoll is how often RegisterModel polls a compilation job.
 	compilePoll time.Duration
+	// weightImportPoll is how often LoadModelWeights polls modelstore while
+	// waiting for an auto-triggered Hub import.
+	weightImportPoll time.Duration
 	// compileUnschedulable is how long a compile pod may stay unschedulable
 	// before RegisterModel gives up and says why.
 	compileUnschedulable time.Duration

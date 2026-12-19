@@ -130,6 +130,7 @@ type fakeAgent struct {
 	getProcessCalls     int
 	failGetProcessAfter int
 	stagePkgCalls       []*pb.StagePackagesRequest
+	stageBlobCalls      []*pb.StageBlobsRequest
 	stagePkgErr         error
 	stagePkgErrors      []error
 	onStart             func(context.Context, *pb.StartProcessRequest) error
@@ -250,6 +251,13 @@ func (f *fakeAgent) StagePackages(_ context.Context, req *pb.StagePackagesReques
 		}
 	}
 	return &pb.StagePackagesResponse{}, nil
+}
+
+func (f *fakeAgent) StageBlobs(_ context.Context, req *pb.StageBlobsRequest) (*pb.StageBlobsResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.stageBlobCalls = append(f.stageBlobCalls, req)
+	return &pb.StageBlobsResponse{}, nil
 }
 
 const (
