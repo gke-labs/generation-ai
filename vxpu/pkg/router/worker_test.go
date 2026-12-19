@@ -288,6 +288,65 @@ func (w *fakeTensorWorker) RunOp(_ context.Context, req *pb.RunOpRequest) (*pb.R
 	}, nil
 }
 
+func (w *fakeTensorWorker) RunOps(_ context.Context, req *pb.RunOpsRequest) (*pb.RunOpsResponse, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if err := w.recordCallLocked("RunOps"); err != nil {
+		return nil, err
+	}
+	sess, ok := w.sessions[req.GetSessionId()]
+	if !ok {
+		return nil, status.Errorf(codes.NotFound, "session %q not found", req.GetSessionId())
+	}
+	results := make([]*pb.OpResult, 0, len(req.GetOps()))
+	for i, op := range req.GetOps() {
+		for _, h := range op.GetFreeHandles() {
+			delete(sess.tensors, h)
+		}
+		if op.GetOp() != "aten.add.Tensor" || len(op.GetArgs()) != 2 {
+			return nil, status.Errorf(codes.InvalidArgument, "op[%d] (%s): unsupported fake op", i, op.GetOp())
+		}
+		a, okA := sess.tensors[op.GetArgs()[0].GetTensorHandle()]
+		b, okB := sess.tensors[op.GetArgs()[1].GetTensorHandle()]
+		if !okA || !okB {
+			return nil, status.Errorf(codes.NotFound, "op[%d] (%s): input tensor handle not found", i, op.GetOp())
+		}
+		aVals := decodeFloat32Slice(a.data)
+		bVals := decodeFloat32Slice(b.data)
+		outVals := make([]float32, len(aVals))
+		for j := range outVals {
+			outVals[j] = aVals[j] + bVals[j]
+		}
+		var h uint64
+		if len(op.GetOutputHandles()) > 0 {
+			if len(op.GetOutputHandles()) != 1 {
+				return nil, status.Errorf(codes.InvalidArgument, "op[%d] (%s): arity mismatch", i, op.GetOp())
+			}
+			h = op.GetOutputHandles()[0]
+			if _, exists := sess.tensors[h]; exists {
+				return nil, status.Errorf(codes.InvalidArgument, "op[%d] (%s): output handle %d already exists", i, op.GetOp(), h)
+			}
+		} else {
+			sess.nextHandle++
+			h = sess.nextHandle
+		}
+		sess.tensors[h] = fakeTensor{
+			shape: append([]int64(nil), a.shape...),
+			dtype: a.dtype,
+			data:  encodeFloat32Slice(outVals),
+		}
+		results = append(results, &pb.OpResult{
+			Kind: &pb.OpResult_Tensor{
+				Tensor: &pb.TensorMeta{Handle: h, Shape: a.shape, Dtype: a.dtype},
+			},
+		})
+	}
+	for _, h := range req.GetFreeHandles() {
+		delete(sess.tensors, h)
+	}
+	return &pb.RunOpsResponse{Results: results}, nil
+}
+
 func (w *fakeTensorWorker) FreeTensors(_ context.Context, req *pb.FreeTensorsRequest) (*pb.FreeTensorsResponse, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -2899,5 +2958,104 @@ func TestTensorWorker_ColocateAndDirectServingSession(t *testing.T) {
 	}
 	if _, err := extClient.LoadCompiledFunction(ctx, &pb.LoadCompiledFunctionRequest{SessionId: "ext-key:ext-1", PackageKey: "decode_pkg"}); status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("LoadCompiledFunction(external serving session) code = %v, want FailedPrecondition", status.Code(err))
+	}
+}
+
+func TestTensorWorker_RunOpsForwarding(t *testing.T) {
+	ctx := t.Context()
+	worker := newFakeTensorWorker()
+	workerAddr := startFakeWorkerServer(t, worker)
+
+	agentSrv := &fakeAgent{endpoint: workerAddr}
+	agentAddr := startAgent(t, agentSrv)
+
+	srv := NewServer(nil, "", "", "")
+	srv.UseLocalAgent(agentAddr)
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	srv.workerSessionNow = func() time.Time { return now }
+	client := startRouterGRPC(t, srv)
+
+	sess, err := client.CreateSession(ctx, &pb.CreateSessionRequest{Device: "cpu"})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	sid := sess.GetSessionId()
+
+	putA, err := client.PutTensor(ctx, &pb.PutTensorRequest{
+		SessionId: sid, Shape: []int64{2}, Dtype: "float32", Data: encodeFloat32Slice([]float32{1, 2}),
+	})
+	if err != nil {
+		t.Fatalf("PutTensor(a): %v", err)
+	}
+	putB, err := client.PutTensor(ctx, &pb.PutTensorRequest{
+		SessionId: sid, Shape: []int64{2}, Dtype: "float32", Data: encodeFloat32Slice([]float32{3, 4}),
+	})
+	if err != nil {
+		t.Fatalf("PutTensor(b): %v", err)
+	}
+
+	const hMid uint64 = (1 << 63) | 1
+	const hOut uint64 = (1 << 63) | 2
+	now = now.Add(5 * time.Minute)
+	resp, err := client.RunOps(ctx, &pb.RunOpsRequest{
+		SessionId: sid,
+		Ops: []*pb.BatchOp{
+			{
+				Op: "aten.add.Tensor",
+				Args: []*pb.OpArg{
+					{Kind: &pb.OpArg_TensorHandle{TensorHandle: putA.GetTensor().GetHandle()}},
+					{Kind: &pb.OpArg_TensorHandle{TensorHandle: putB.GetTensor().GetHandle()}},
+				},
+				OutputHandles: []uint64{hMid},
+			},
+			{
+				Op: "aten.add.Tensor",
+				Args: []*pb.OpArg{
+					{Kind: &pb.OpArg_TensorHandle{TensorHandle: hMid}},
+					{Kind: &pb.OpArg_TensorHandle{TensorHandle: putB.GetTensor().GetHandle()}},
+				},
+				FreeHandles:   []uint64{putA.GetTensor().GetHandle()},
+				OutputHandles: []uint64{hOut},
+			},
+		},
+		FreeHandles: []uint64{hMid},
+	})
+	if err != nil {
+		t.Fatalf("RunOps: %v", err)
+	}
+	if len(resp.GetResults()) != 2 {
+		t.Fatalf("len(results) = %d, want 2", len(resp.GetResults()))
+	}
+	if got := resp.GetResults()[1].GetTensor().GetHandle(); got != hOut {
+		t.Fatalf("final handle = %d, want %d", got, hOut)
+	}
+	afterTouch, ok := srv.workerSessions.Get(sid)
+	if !ok || !afterTouch.lastUsed().Equal(now) {
+		t.Fatalf("session activity not touched after RunOps: got=%v want=%v ok=%v", afterTouch.lastUsed(), now, ok)
+	}
+
+	got, err := client.GetTensor(ctx, &pb.GetTensorRequest{SessionId: sid, Handle: hOut})
+	if err != nil {
+		t.Fatalf("GetTensor(out): %v", err)
+	}
+	if vals := decodeFloat32Slice(got.GetData()); len(vals) != 2 || vals[0] != 7 || vals[1] != 10 {
+		t.Fatalf("GetTensor values = %v, want [7 10]", vals)
+	}
+
+	// Missing input handle returns NotFound without evicting the router's session mapping.
+	if _, err := client.RunOps(ctx, &pb.RunOpsRequest{
+		SessionId: sid,
+		Ops: []*pb.BatchOp{{
+			Op: "aten.add.Tensor",
+			Args: []*pb.OpArg{
+				{Kind: &pb.OpArg_TensorHandle{TensorHandle: hMid}},
+				{Kind: &pb.OpArg_TensorHandle{TensorHandle: hOut}},
+			},
+		}},
+	}); status.Code(err) != codes.NotFound {
+		t.Fatalf("RunOps(missing input) code = %v, want NotFound", status.Code(err))
+	}
+	if _, ok := srv.workerSessions.Get(sid); !ok {
+		t.Fatalf("router evicted session %q on RunOps handle NotFound", sid)
 	}
 }
