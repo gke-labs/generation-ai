@@ -4,22 +4,23 @@
 fine-tuning loop against `Qwen/Qwen2.5-0.5B-Instruct` from a CPU-only notebook,
 merges the trained adapters on the remote accelerator, and publishes the
 fine-tuned model directly to `modelstore`. The training code stays standard
-PyTorch and Hugging Face `transformers` around three vXPU calls:
+PyTorch and Hugging Face `transformers` around two vXPU calls:
 
 ```python
 import vxpu
 
 session = vxpu.remote.enable(model=MODEL_ID)
-train_model = torch.compile(model, backend=vxpu.remote.compiled_backend)
+train_model = torch.compile(model)
 # ... attach LoRA adapters, train with AdamW, and merge ...
 vxpu.remote.save_model_weights(OUTPUT_ARTIFACT, export_tensors, files=metadata_files)
 ```
 
 `vxpu.remote.enable(model=MODEL_ID)` opens a `TensorWorker` session through
-`vxpu-router` and installs PyTorch's `TorchDispatchMode`. The `model` argument
+`vxpu-router`, installs PyTorch's `TorchDispatchMode`, and intercepts default
+`torch.compile(...)` calls for remote graphs. The `model` argument
 is an advisory affinity hint. When a ready serving pod already holds `MODEL_ID`,
 `vxpu-router` co-locates the session onto that pod. Wrapping the training model
-with `torch.compile(model, backend=vxpu.remote.compiled_backend)` lowers the
+with standard `torch.compile(model)` lowers the
 LoRA forward and backward passes into remote `DefineFunction` graphs compiled
 with Inductor (on CUDA/CPU) or OpenXLA (on TPU), and replays them through
 `CallFunction` instead of per-op eager RPCs. Keeping `model` itself unwrapped
@@ -62,9 +63,8 @@ Environment variables override the defaults:
 - `VXPU_FINETUNE_ARTIFACT`: target `modelstore` repository and tag (default
   `local/qwen2.5-0.5b-lora:main`).
 - `VXPU_FINETUNE_STEPS`: number of `AdamW` steps (default `16`).
-- `VXPU_FINETUNE_COMPILE`: set to `0` to disable
-  `torch.compile(..., backend=vxpu.remote.compiled_backend)` and execute per-op
-  eager RPCs instead (default `1`).
+- `VXPU_FINETUNE_COMPILE`: set to `0` to disable `torch.compile(...)` and
+  execute per-op eager RPCs instead (default `1`).
 
 ## Serve the published model
 
