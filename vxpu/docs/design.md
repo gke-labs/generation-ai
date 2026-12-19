@@ -295,7 +295,12 @@ active `block_table` entries during `kernel-check` and `kernel-score`.
 **Paged KV Graph Contract and Session Page Lifecycle.**
 The `qwen3_moe` exporter emits `prefill.pt2`, `decode.pt2`, and optional
 `verify.pt2` with explicit `k_pool`, `v_pool`, and `block_table` graph inputs
-instead of per-layer static KV cache buffers. The page-count dimension stays
+instead of per-layer static KV cache buffers. The Hugging Face exporter in
+`export.py` supports the same `(input_ids, cache_position, k_pool, v_pool,
+block_table)` contract through the opt-in `--paged-kv` flag for uniform
+full-attention GQA models, including Llama, Qwen2, Qwen3, and non-sliding
+Mistral. During export, `export_paged.py` wraps the model with a paged cache
+adapter and a scoped `vxpu_paged` attention interface. The page-count dimension stays
 symbolic through lowering and AOTInductor compilation, while `block_table` spans
 the model's full `max_position_embeddings`. This lets one exported artifact and
 one compiled package serve any context length up to `max_position_embeddings`
