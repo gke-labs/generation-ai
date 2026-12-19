@@ -29,6 +29,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -59,6 +60,10 @@ const (
 	// defaultWorkerStatusTimeout bounds each live GetWorkerStatus RPC made while
 	// assembling RouterStatus so slow or unreachable workers degrade gracefully.
 	defaultWorkerStatusTimeout = 2 * time.Second
+
+	// defaultWeightImportPoll is how often LoadModelWeights polls modelstore
+	// while waiting for an auto-triggered Hub import to reach Ready.
+	defaultWeightImportPoll = 500 * time.Millisecond
 )
 
 // workerSession records the backend worker target and metadata for an active TensorWorker session.
@@ -1076,17 +1081,19 @@ func (s *Server) ShardTensor(ctx context.Context, req *pb.ShardTensorRequest) (*
 	})
 }
 
-// LoadModelWeights resolves a modelstore artifact's safetensors weight blobs,
-// stages them on the session's worker host via vxpu-agent StageBlobs, and
-// forwards the staged blob descriptors to TensorWorker without transferring
-// weight bytes through the client RPC or router.
+// LoadModelWeights resolves a modelstore artifact or Hugging Face model ID and
+// loads its safetensors weights into a worker session. Bare repository IDs
+// default to the "main" tag. When a non-local Hugging Face repository is absent
+// from modelstore, LoadModelWeights imports it into modelstore before staging
+// the blobs on the worker host via vxpu-agent StageBlobs and forwarding the
+// blob descriptors to TensorWorker.
 func (s *Server) LoadModelWeights(ctx context.Context, req *pb.LoadModelWeightsRequest) (*pb.LoadModelWeightsResponse, error) {
 	rs, err := s.resolveWorkerSession(ctx, req.GetSessionId())
 	if err != nil {
 		return nil, err
 	}
-	artifact := strings.TrimSpace(req.GetArtifact())
-	if artifact == "" {
+	artifact := req.GetArtifact()
+	if strings.TrimSpace(artifact) == "" {
 		return nil, status.Error(codes.InvalidArgument, "artifact is required")
 	}
 	if len(req.GetBlobs()) > 0 {
@@ -1099,13 +1106,25 @@ func (s *Server) LoadModelWeights(ctx context.Context, req *pb.LoadModelWeightsR
 		return nil, status.Error(codes.FailedPrecondition, "modelstore is not configured on router")
 	}
 
-	_, repo, tag, err := parseOCIArtifactRef(artifact)
+	repo, tag, err := parseLoadModelWeightsRef(artifact)
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	blobs, err := s.resolveModelWeightBlobs(ctx, artifact, repo, tag, req.GetTensorNames())
+	rs.touch(s)
+	blobs, imported, err := s.resolveModelWeightBlobs(ctx, artifact, repo, tag, req.GetTensorNames(), func() {
+		rs.touch(s)
+	})
 	if err != nil {
 		return nil, err
+	}
+	if imported {
+		rs, err = s.resolveWorkerSession(ctx, req.GetSessionId())
+		if err != nil {
+			return nil, err
+		}
+		if rs.agentHost == "" {
+			return nil, status.Error(codes.FailedPrecondition, "session runs on an external executor without a supervising vxpu-agent")
+		}
 	}
 
 	shas := make([]string, 0, len(blobs))
@@ -1146,19 +1165,130 @@ func (s *Server) LoadModelWeights(ctx context.Context, req *pb.LoadModelWeightsR
 	return resp, nil
 }
 
+func (s *Server) weightImportPollInterval() time.Duration {
+	if s.weightImportPoll > 0 {
+		return s.weightImportPoll
+	}
+	return defaultWeightImportPoll
+}
+
+// resolveOrImportWeightsManifest fetches the OCI manifest for repo and tag
+// from modelstore. When the manifest is missing for a non-local, non-internal
+// repository, it asks modelstore to import the repository from the Hub, waits
+// until the import reaches Ready, and fetches the resulting manifest. It
+// reports whether an import was triggered.
+func (s *Server) resolveOrImportWeightsManifest(
+	ctx context.Context,
+	artifact, repo, tag string,
+	onPoll func(),
+) (string, *weightstore.Manifest, bool, error) {
+	storeErr := func(format string, args ...any) error {
+		if ctx.Err() != nil {
+			return status.FromContextError(ctx.Err()).Err()
+		}
+		return status.Errorf(codes.Unavailable, format, args...)
+	}
+
+	storeRepo := weightstore.RepositoryName(repo)
+	manifest, err := s.weightStore.GetManifest(ctx, storeRepo, tag)
+	if err == nil {
+		return storeRepo, manifest, false, nil
+	}
+	if !errors.Is(err, weightstore.ErrNotFound) {
+		return "", nil, false, storeErr("fetching manifest for %q: %v", artifact, err)
+	}
+	if strings.HasPrefix(storeRepo, "local/") || weightstore.IsInternalRepository(storeRepo) {
+		return "", nil, false, status.Errorf(codes.NotFound, "artifact %q not found in modelstore", artifact)
+	}
+
+	klog.FromContext(ctx).Info("Importing missing model into modelstore for LoadModelWeights",
+		"artifact", artifact, "repo", repo, "revision", tag)
+	storeName, err := s.weightStore.ImportRepo(ctx, repo, tag)
+	if err != nil {
+		return "", nil, false, storeErr("importing %q into modelstore: %v", artifact, err)
+	}
+	if storeName == "" {
+		storeName = storeRepo
+	}
+	manifest, err = s.waitForWeightsImport(ctx, artifact, storeName, tag, onPoll)
+	if err != nil {
+		return "", nil, false, err
+	}
+	return storeName, manifest, true, nil
+}
+
+// waitForWeightsImport polls modelstore's status for storeName until tag's
+// manifest is ready, the import fails, or ctx ends. When another revision
+// replaces modelstore's single per-repository import status slot, it checks
+// whether tag's manifest is already present instead of waiting on or failing
+// with the other revision's status.
+func (s *Server) waitForWeightsImport(
+	ctx context.Context,
+	artifact, storeName, tag string,
+	onPoll func(),
+) (*weightstore.Manifest, error) {
+	storeErr := func(format string, args ...any) error {
+		if ctx.Err() != nil {
+			return status.FromContextError(ctx.Err()).Err()
+		}
+		return status.Errorf(codes.Unavailable, format, args...)
+	}
+
+	poll := s.weightImportPollInterval()
+	for {
+		if onPoll != nil {
+			onPoll()
+		}
+		ms, err := s.weightStore.GetModelStatus(ctx, storeName)
+		if err != nil {
+			return nil, storeErr("waiting for modelstore import of %q: %v", artifact, err)
+		}
+		if ms.Revision != "" && ms.Revision != tag {
+			manifest, err := s.weightStore.GetManifest(ctx, storeName, tag)
+			if err == nil {
+				return manifest, nil
+			}
+			if errors.Is(err, weightstore.ErrNotFound) {
+				return nil, status.Errorf(codes.Unavailable, "modelstore import of %q was superseded by revision %q before its manifest became available", artifact, ms.Revision)
+			}
+			return nil, storeErr("fetching manifest for %q: %v", artifact, err)
+		}
+		switch ms.Phase {
+		case "Ready":
+			manifest, err := s.weightStore.GetManifest(ctx, storeName, tag)
+			if errors.Is(err, weightstore.ErrNotFound) {
+				return nil, status.Errorf(codes.NotFound, "artifact %q not found in modelstore after import", artifact)
+			}
+			if err != nil {
+				return nil, storeErr("fetching manifest for %q after import: %v", artifact, err)
+			}
+			return manifest, nil
+		case "Failed":
+			msg := strings.TrimSpace(ms.Message)
+			if msg == "" {
+				msg = "unknown modelstore import error"
+			}
+			return nil, status.Errorf(codes.Unavailable, "modelstore import of %q failed: %s", artifact, msg)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, status.FromContextError(ctx.Err()).Err()
+		case <-time.After(poll):
+		}
+	}
+}
+
 // resolveModelWeightBlobs reads an artifact's OCI manifest from modelstore and
 // returns the staged safetensors WeightBlob descriptors required for tensorNames.
 func (s *Server) resolveModelWeightBlobs(
 	ctx context.Context,
 	artifact, repo, tag string,
 	tensorNames []string,
-) ([]*pb.WeightBlob, error) {
-	manifest, err := s.weightStore.GetManifest(ctx, repo, tag)
-	if errors.Is(err, weightstore.ErrNotFound) {
-		return nil, status.Errorf(codes.NotFound, "artifact %q not found in modelstore", artifact)
-	}
+	onPoll func(),
+) ([]*pb.WeightBlob, bool, error) {
+	storeRepo, manifest, imported, err := s.resolveOrImportWeightsManifest(ctx, artifact, repo, tag, onPoll)
 	if err != nil {
-		return nil, status.Errorf(codes.Unavailable, "fetching manifest for %q: %v", artifact, err)
+		return nil, false, err
 	}
 
 	byFilename := make(map[string]string)
@@ -1169,7 +1299,7 @@ func (s *Server) resolveModelWeightBlobs(
 		case strings.HasSuffix(title, ".safetensors"):
 			sha, ok := parseSHA256Digest(layer.Digest)
 			if !ok {
-				return nil, status.Errorf(codes.FailedPrecondition, "artifact %q layer %q has invalid digest %q", artifact, title, layer.Digest)
+				return nil, imported, status.Errorf(codes.FailedPrecondition, "artifact %q layer %q has invalid digest %q", artifact, title, layer.Digest)
 			}
 			byFilename[title] = sha
 		case title == "model.safetensors.index.json":
@@ -1180,12 +1310,14 @@ func (s *Server) resolveModelWeightBlobs(
 	}
 
 	if len(byFilename) > 0 {
-		return s.selectSafetensorsLayers(ctx, artifact, repo, byFilename, indexDigest, tensorNames)
+		blobs, err := s.selectSafetensorsLayers(ctx, artifact, storeRepo, byFilename, indexDigest, tensorNames)
+		return blobs, imported, err
 	}
 	if vxpuManifestDigest != "" {
-		return s.selectVXPUManifestBlobs(ctx, artifact, repo, vxpuManifestDigest, tensorNames)
+		blobs, err := s.selectVXPUManifestBlobs(ctx, artifact, storeRepo, vxpuManifestDigest, tensorNames)
+		return blobs, imported, err
 	}
-	return nil, status.Errorf(codes.FailedPrecondition, "artifact %q contains no safetensors weight blobs", artifact)
+	return nil, imported, status.Errorf(codes.FailedPrecondition, "artifact %q contains no safetensors weight blobs", artifact)
 }
 
 func (s *Server) selectSafetensorsLayers(
@@ -1414,6 +1546,24 @@ func (s *Server) SaveModelWeights(ctx context.Context, req *pb.SaveModelWeightsR
 		WeightsDigest: workerResp.GetWeightsDigest(),
 		WeightsBytes:  workerResp.GetWeightsBytes(),
 	}, nil
+}
+
+// parseLoadModelWeightsRef parses a LoadModelWeights artifact reference.
+// It accepts either an explicit "repository:tag" reference or a bare model
+// repository ID, defaulting the tag to "main".
+func parseLoadModelWeightsRef(ref string) (repo, tag string, err error) {
+	if strings.IndexFunc(ref, unicode.IsSpace) >= 0 {
+		return "", "", fmt.Errorf("invalid artifact reference %q: whitespace is not allowed", ref)
+	}
+	if strings.Contains(ref, ":") {
+		repo, _, tag, err = parseOCIArtifactRef(ref)
+		return repo, tag, err
+	}
+	storeRepo := weightstore.RepositoryName(ref)
+	if !weightstore.ValidRepositoryName(storeRepo) {
+		return "", "", fmt.Errorf("invalid modelstore repository name %q", ref)
+	}
+	return ref, "main", nil
 }
 
 func parseOCIArtifactRef(ref string) (repo, storeRepo, tag string, err error) {
