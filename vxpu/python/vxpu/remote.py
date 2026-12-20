@@ -32,6 +32,11 @@ import weakref
 
 import grpc
 import torch
+from torch._C._dynamo.eval_frame import (
+    _FrameAction as _DynamoFrameAction,  # pyright: ignore[reportPrivateUsage]
+    _FrameExecStrategy as _DynamoFrameExecStrategy,  # pyright: ignore[reportPrivateUsage]
+    set_code_exec_strategy as _set_code_exec_strategy,
+)
 from torch._dynamo.callback import CallbackArgs, CallbackTrigger, callback_handler
 from torch._guards import detect_fake_mode
 from torch._subclasses.fake_tensor import FakeTensorMode, is_fake_tensor, maybe_get_fake_mode
@@ -779,6 +784,20 @@ def _unavailable_remote_indexing(session: RemoteSession, func: object, args: tup
     return (dev_type == "cuda" and session.cuda_shimmed) or dev_type == "xla"
 
 
+def _skip_top_level_dynamo_frame(code: types.CodeType) -> None:
+    """Marks a code object so TorchDynamo skips top-level PEP 523 frame entry.
+
+    TorchDynamo still inlines the function when tracing compiled user code, so
+    in-graph host-transfer, factory, indexing, and autocast checks stay active.
+    Skipping top-level entry avoids recompiling the mode hook when pre-graph
+    bytecode evaluates tensor attributes such as ``param.grad`` while
+    ``eval_frame`` is active.
+    """
+    _set_code_exec_strategy(
+        code, _DynamoFrameExecStrategy(_DynamoFrameAction.SKIP, _DynamoFrameAction.SKIP)
+    )
+
+
 class _RemoteFunctionMode(TorchFunctionMode):
     def __init__(self, session: RemoteSession) -> None:
         super().__init__()
@@ -853,6 +872,9 @@ class _RemoteFunctionMode(TorchFunctionMode):
             if func is torch.nn.functional.scaled_dot_product_attention:
                 return _dispatch_sdpa(self._session, func, args, kw)
         return func(*args, **kw)
+
+
+_skip_top_level_dynamo_frame(_RemoteFunctionMode.__torch_function__.__code__)
 
 
 def _copy_meta_elem(dst: torch.Tensor, src: torch.Tensor, src_ref: _Handle) -> torch.Tensor:
@@ -984,6 +1006,7 @@ class _DynamoFactoryCallbacks:
     def ensure_registered(self) -> None:
         if self._session.closed:
             return
+        _skip_top_level_dynamo_frame(_RemoteFunctionMode.__torch_function__.__code__)
         if self._on_start not in callback_handler.start_callbacks:
             callback_handler.register_start_callback(self._on_start)
         if self._on_end not in callback_handler.end_callbacks:

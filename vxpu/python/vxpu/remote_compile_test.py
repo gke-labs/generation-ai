@@ -22,6 +22,7 @@ from collections.abc import Callable, Iterable
 from concurrent import futures
 import copy
 import gc
+import logging
 import operator
 import threading
 from typing import Any
@@ -31,6 +32,9 @@ from unittest import mock
 import grpc
 import torch
 from torch import nn
+from torch._C._dynamo import eval_frame as _dynamo_eval_frame
+from torch._dynamo import convert_frame as _dynamo_convert_frame
+from torch._dynamo.utils import counters as _dynamo_counters
 import torch.nn.functional as F
 from torch.utils._python_dispatch import (
     _get_current_dispatch_mode_stack,  # pyright: ignore[reportPrivateUsage]
@@ -1186,6 +1190,88 @@ class TestRemoteCompileBackend(unittest.TestCase):
                         for val in state.values():
                             if isinstance(val, torch.Tensor):
                                 self.assertIsInstance(val, remote.RemoteTensor)
+
+    def test_multi_parameter_compile_avoids_torch_function_recompile_limit(self) -> None:
+        """Compiles 18-parameter module + clip_grad_norm_ + AdamW.step with zero __torch_function__ recompiles."""
+        remote.disable()
+        torch.compiler.reset()
+        _dynamo_counters.clear()
+
+        _manual_seed(2026)
+        base_model = nn.Sequential(*[nn.Linear(4, 4) for _ in range(9)])
+        batches = [(torch.randn(3, 4), torch.randn(3, 4)) for _ in range(3)]
+        ref_model = copy.deepcopy(base_model)
+        ref_opt = torch.optim.AdamW(ref_model.parameters(), lr=1e-2, foreach=True)
+
+        recompile_warnings: list[str] = []
+
+        class _RecompileWarningCollector(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                msg = record.getMessage()
+                if "recompile_limit" in msg:
+                    recompile_warnings.append(msg)
+
+        dynamo_logger = logging.getLogger("torch._dynamo")
+        handler = _RecompileWarningCollector(level=logging.WARNING)
+        dynamo_logger.addHandler(handler)
+        try:
+            with remote.enable(router=self.address, device="cpu"):
+                rem_model = copy.deepcopy(base_model).to("cuda")
+                rem_params = list(rem_model.parameters())
+                self.assertEqual(len(rem_params), 18)
+                for p in rem_params:
+                    self.assertIsInstance(p, remote.RemoteTensor)
+                rem_opt = torch.optim.AdamW(rem_params, lr=1e-2, capturable=True, foreach=True)
+
+                def rem_loss_fn(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+                    return F.mse_loss(rem_model(x), t)
+
+                compiled_loss = torch.compile(rem_loss_fn, backend=remote.compiled_backend)
+                compiled_clip: Callable[..., torch.Tensor] = torch.compile(
+                    torch.nn.utils.clip_grad_norm_, backend=remote.compiled_backend
+                )
+                step_fn: Callable[[], object] = getattr(rem_opt, "step")
+                compiled_step: Callable[[], object] = torch.compile(
+                    step_fn, backend=remote.compiled_backend
+                )
+
+                for step, (bx, bt) in enumerate(batches):
+                    ref_opt.zero_grad()
+                    ref_loss = F.mse_loss(ref_model(bx), bt)
+                    _backward(ref_loss)
+                    ref_norm = torch.nn.utils.clip_grad_norm_(ref_model.parameters(), max_norm=0.5)
+                    _opt_step(ref_opt)
+
+                    rem_opt.zero_grad()
+                    bx_rem, bt_rem = bx.to("cuda"), bt.to("cuda")
+                    rem_loss = compiled_loss(bx_rem, bt_rem)
+                    _backward(rem_loss)
+
+                    self.servicer.reset_counts()
+                    rem_norm = compiled_clip(rem_params, max_norm=0.5)
+                    self.assertEqual(self.servicer.run_ops, [])
+                    self.assertEqual(len(self.servicer.call_handles), 1)
+
+                    self.servicer.reset_counts()
+                    compiled_step()
+                    self.assertEqual(len(self.servicer.call_handles), 1)
+                    if step >= 2:
+                        self.assertEqual(self.servicer.define_ops, [])
+                        self.assertEqual(self.servicer.run_ops, [])
+
+                    torch.testing.assert_close(rem_loss.cpu(), ref_loss, atol=1e-5, rtol=1e-4)
+                    torch.testing.assert_close(rem_norm.cpu(), ref_norm, atol=1e-5, rtol=1e-4)
+                    for p_rem, p_ref in zip(rem_model.parameters(), ref_model.parameters(), strict=True):
+                        torch.testing.assert_close(p_rem.cpu(), p_ref, atol=1e-5, rtol=1e-4)
+        finally:
+            dynamo_logger.removeHandler(handler)
+
+        tf_code = remote._RemoteFunctionMode.__torch_function__.__code__  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(recompile_warnings, [])
+        self.assertEqual(_dynamo_eval_frame._get_total_cache_entry_count(tf_code), 0)  # pyright: ignore[reportPrivateUsage]
+        self.assertNotIn(tf_code, {ref() for ref in _dynamo_convert_frame.input_codes.seen})
+        self.assertEqual(_dynamo_counters["graph_break"].get("Dynamo recompile limit exceeded", 0), 0)
+        self.assertEqual(_dynamo_counters["unimplemented"].get("Dynamo recompile limit exceeded", 0), 0)
 
     def test_zero_output_inplace_foreach_graphs_and_handle_stability(self) -> None:
         """Verifies zero-output _foreach_*_ and mixed in-place graphs preserve values and handles."""
