@@ -28,6 +28,7 @@ import json
 import os
 import tempfile
 import threading
+import types
 from typing import TYPE_CHECKING, Any, cast
 import unittest
 from unittest import mock
@@ -2088,6 +2089,136 @@ class TestRemoteFrontend(unittest.TestCase):
 
         with self.assertRaises(RuntimeError):
             sess.put_tensor(torch.ones((1,)))
+
+    def test_finegrained_fp8_reference_hook_lifecycle(self) -> None:
+        try:
+            from transformers.integrations import finegrained_fp8
+        except ImportError:
+            self.skipTest("requires transformers")
+
+        prev_disable_dg = os.environ.get("TRANSFORMERS_DISABLE_DEEPGEMM_LINEAR")
+        orig_present = hasattr(finegrained_fp8, "_use_reference_path")
+        orig_fn: Any = getattr(finegrained_fp8, "_use_reference_path", None)
+        if orig_present:
+            delattr(finegrained_fp8, "_use_reference_path")
+        try:
+            with remote.enable(router=self.addr, device="cpu"):
+                self.assertFalse(hasattr(finegrained_fp8, "_use_reference_path"))
+                self.assertEqual(os.environ.get("TRANSFORMERS_DISABLE_DEEPGEMM_LINEAR"), "1")
+            self.assertEqual(os.environ.get("TRANSFORMERS_DISABLE_DEEPGEMM_LINEAR"), prev_disable_dg)
+        finally:
+            if orig_present:
+                setattr(finegrained_fp8, "_use_reference_path", orig_fn)
+
+        def fake_use_ref(tensor: torch.Tensor) -> bool:
+            return tensor.device.type != "cuda"
+
+        with (
+            mock.patch.dict(os.environ, {}, clear=False),
+            mock.patch.object(finegrained_fp8, "_use_reference_path", fake_use_ref, create=True),
+        ):
+            s1 = remote.RemoteSession(router=self.addr, device="cpu", target="", namespace="", timeout=30.0)
+            s2: remote.RemoteSession | None = None
+            try:
+                wrapped: Any = getattr(finegrained_fp8, "_use_reference_path")
+                self.assertIsNot(wrapped, fake_use_ref)
+                rem_t = torch.zeros((2, 2), device="cuda")
+                self.assertIsInstance(rem_t, remote.RemoteTensor)
+                self.assertTrue(wrapped(rem_t))
+                self.assertTrue(wrapped(torch.zeros((2, 2))))
+                self.assertFalse(wrapped(types.SimpleNamespace(device=torch.device("cuda", 0))))
+                s2 = remote.RemoteSession(router=self.addr, device="cpu", target="", namespace="", timeout=30.0)
+                self.assertIs(getattr(finegrained_fp8, "_use_reference_path"), wrapped)
+                s1.close()
+                self.assertIs(getattr(finegrained_fp8, "_use_reference_path"), wrapped)
+            finally:
+                if s2 is not None:
+                    s2.close()
+                s1.close()
+            self.assertIs(getattr(finegrained_fp8, "_use_reference_path"), fake_use_ref)
+
+    def test_finegrained_fp8_modules_eager_and_compiled(self) -> None:
+        try:
+            from transformers.integrations import finegrained_fp8
+            from transformers.integrations.moe import use_experts_implementation
+        except ImportError:
+            self.skipTest("requires transformers")
+        if not hasattr(finegrained_fp8, "_use_reference_path"):
+            self.skipTest("requires third_party/transformers with finegrained_fp8._use_reference_path")
+
+        _manual_seed(0)
+        fp8_linear_cls: Any = getattr(finegrained_fp8, "FP8Linear")
+        fp8_grouped_cls: Any = getattr(finegrained_fp8, "FP8GroupedLinear")
+        fp8_experts_cls: Any = getattr(finegrained_fp8, "FP8Experts")
+        fp8_experts_if: Any = getattr(finegrained_fp8, "ALL_FP8_EXPERTS_FUNCTIONS")
+
+        lin_ref: Any = fp8_linear_cls(128, 256, block_size=(128, 128), has_bias=True)
+        glin_ref: Any = fp8_grouped_cls(128, 256, n_groups=2, block_size=(128, 128), has_bias=True)
+        exp_cfg = types.SimpleNamespace(
+            hidden_size=128,
+            moe_intermediate_size=128,
+            num_experts=4,
+            hidden_act="silu",
+            _experts_implementation="batched_mm",
+        )
+        experts_wrapped_cls: Any = use_experts_implementation(
+            experts_class=fp8_experts_cls,
+            experts_interface=fp8_experts_if,
+            has_bias=False,
+            has_gate=True,
+        )
+        exp_ref: Any = experts_wrapped_cls(exp_cfg, block_size=(128, 128))
+        with torch.no_grad():
+            for mod in (lin_ref, glin_ref):
+                mod.weight.copy_(torch.randn(256, 128).to(torch.float8_e4m3fn))
+                mod.weight_scale_inv.fill_(0.05)
+                mod.bias.copy_(torch.randn(256) * 0.1)
+            exp_ref.gate_up_proj.copy_(torch.randn_like(exp_ref.gate_up_proj.float()).to(torch.float8_e4m3fn))
+            exp_ref.gate_up_proj_scale_inv.fill_(0.05)
+            exp_ref.down_proj.copy_(torch.randn_like(exp_ref.down_proj.float()).to(torch.float8_e4m3fn))
+            exp_ref.down_proj_scale_inv.fill_(0.05)
+
+        x_lin = torch.randn(4, 128, dtype=torch.bfloat16)
+        x_glin = torch.randn(3, 2, 128, dtype=torch.bfloat16)
+        h_exp = torch.randn(4, 128, dtype=torch.bfloat16)
+        idx_exp = torch.tensor([[0, 1], [1, 2], [2, 3], [3, 0]], dtype=torch.long)
+        w_exp = torch.tensor([[0.6, 0.4], [0.7, 0.3], [0.5, 0.5], [0.8, 0.2]], dtype=torch.bfloat16)
+        with torch.no_grad():
+            want_lin: torch.Tensor = lin_ref(x_lin)
+            want_glin: torch.Tensor = glin_ref(x_glin)
+            want_exp: torch.Tensor = exp_ref(h_exp, idx_exp, w_exp)
+
+        # Report SM89 capability so FP8GroupedLinear takes aten._grouped_mm rather than transformers' custom fallback op.
+        self.servicer.reported_device_props = remote.RemoteDeviceProperties(name="Fake L4", major=8, minor=9)
+        torch.compiler.reset()
+        with (
+            mock.patch.object(
+                finegrained_fp8,
+                "load_finegrained_fp8_kernel",
+                side_effect=AssertionError("local finegrained_fp8 kernel must not be loaded"),
+            ),
+            remote.enable(router=self.addr, device="cpu"),
+        ):
+            lin_rem: Any = copy.deepcopy(lin_ref).to("cuda")
+            glin_rem: Any = copy.deepcopy(glin_ref).to("cuda")
+            exp_rem: Any = copy.deepcopy(exp_ref).to("cuda")
+            x_lin_r, x_glin_r = x_lin.to("cuda"), x_glin.to("cuda")
+            h_exp_r, idx_exp_r, w_exp_r = h_exp.to("cuda"), idx_exp.to("cuda"), w_exp.to("cuda")
+
+            with torch.no_grad():
+                torch.testing.assert_close(lin_rem(x_lin_r).cpu(), want_lin, rtol=1e-2, atol=1e-2)
+                torch.testing.assert_close(glin_rem(x_glin_r).cpu(), want_glin, rtol=1e-2, atol=1e-2)
+                torch.testing.assert_close(exp_rem(h_exp_r, idx_exp_r, w_exp_r).cpu(), want_exp, rtol=1e-2, atol=1e-2)
+
+                lin_comp: Any = torch.compile(lin_rem, fullgraph=True)
+                glin_comp: Any = torch.compile(glin_rem, fullgraph=True)
+                exp_comp: Any = torch.compile(exp_rem, fullgraph=True)
+                torch.testing.assert_close(lin_comp(x_lin_r).cpu(), want_lin, rtol=1e-2, atol=1e-2)
+                torch.testing.assert_close(glin_comp(x_glin_r).cpu(), want_glin, rtol=1e-2, atol=1e-2)
+                torch.testing.assert_close(exp_comp(h_exp_r, idx_exp_r, w_exp_r).cpu(), want_exp, rtol=1e-2, atol=1e-2)
+
+            self.assertGreaterEqual(self.servicer.counts["DefineFunction"], 3)
+            self.assertGreaterEqual(self.servicer.counts["CallFunction"], 3)
 
 
 @unittest.skipUnless(_has_torch, "requires torch and grpc")
