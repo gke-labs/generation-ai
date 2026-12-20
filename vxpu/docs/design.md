@@ -1368,6 +1368,13 @@ paths, non-remote `device_map` targets, `VXPU_REMOTE_PRETRAINED=0`, and
 unavailable `LoadModelWeights` responses fall straight through to stock
 downloads. Exiting `from_pretrained` removes temporary stubs and flushes freed
 handles, and closing the last active session restores all patched hooks.
+While a remote session is active, `vxpu.remote` routes `transformers`
+`FineGrainedFP8` linear and MoE expert ops on `RemoteTensor` inputs through
+`vxpu/python/vxpu/remote_fp8.py`. The helper emits pure logical ATen
+block-scale dequantization followed by linear, grouped matmul, or batched
+matmul instead of loading client-side CUDA or Triton kernels. Non-remote
+tensors pass through untouched, and closing the last active session restores
+all patched hooks.
 Garbage-collected `RemoteTensor` handles piggyback onto `RunOp.free_handles`
 and `RunOps` free lists, and flush in batches via `FreeTensors`. For eager
 execution outside `vxpu.remote.capture`, `RemoteSession` infers output shapes,

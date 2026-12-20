@@ -1565,6 +1565,9 @@ def _infer_meta_output(
 _pretrained_hook_lock = threading.Lock()
 _pretrained_hook_sessions: dict[int, list[RemoteSession]] = {}
 _pretrained_hook_patches: list[tuple[object, str, Any, Any, bool]] = []
+_fp8_hook_lock = threading.Lock()
+_fp8_hook_sessions: list[RemoteSession] = []
+_fp8_hook_bundle: Any = None
 
 
 def _active_pretrained_session() -> RemoteSession | None:
@@ -1610,6 +1613,37 @@ def _pretrained_hook(session: RemoteSession) -> Generator[None, None, None]:
             if not _pretrained_hook_sessions and _pretrained_hook_patches:
                 remote_pretrained.restore_hooks(_pretrained_hook_patches)
                 _pretrained_hook_patches.clear()
+
+
+@contextlib.contextmanager
+def _fp8_hook(session: RemoteSession) -> Generator[None, None, None]:
+    """Routes transformers FineGrainedFP8 ops on RemoteTensors to logical ATen ops."""
+    global _fp8_hook_bundle
+    from . import remote_fp8
+
+    specs = remote_fp8.collect_hook_specs()
+    if specs is None:
+        yield
+        return
+    with _fp8_hook_lock:
+        if not _fp8_hook_sessions:
+            _fp8_hook_bundle = remote_fp8.install_hooks(specs)
+        _fp8_hook_sessions.append(session)
+        remote_fp8.set_remote_is_cuda(all(s.remote_device.startswith("cuda") for s in _fp8_hook_sessions))
+    try:
+        yield
+    finally:
+        with _fp8_hook_lock:
+            try:
+                _fp8_hook_sessions.remove(session)
+            except ValueError:
+                pass
+            remote_fp8.set_remote_is_cuda(
+                bool(_fp8_hook_sessions) and all(s.remote_device.startswith("cuda") for s in _fp8_hook_sessions)
+            )
+            if not _fp8_hook_sessions and _fp8_hook_bundle is not None:
+                remote_fp8.restore_hooks(_fp8_hook_bundle)
+                _fp8_hook_bundle = None
 
 
 class RemoteSession:
@@ -1711,6 +1745,7 @@ class RemoteSession:
                 # thread-local TorchDispatchMode intercepts device_map="cuda".
                 plan.override_env("HF_DEACTIVATE_ASYNC_LOAD", "1"),
                 _pretrained_hook(self),
+                _fp8_hook(self),
             ]
             if self.device.type == "cuda":
                 contexts.append(_cuda_shim(self))
