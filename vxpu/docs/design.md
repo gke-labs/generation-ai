@@ -1012,6 +1012,10 @@ session-scoped remote tensor storage and on-demand `torch.ops.aten.*` and
 through compiled functions, `RunOps` executes an ordered batch of operators in
 one unary RPC with optional client-assigned output handles (partitioned above
 server-allocated `< 2^63` handles) and mid-batch or end-of-batch handle cleanup.
+`CallFunctionRequest` and `GetTensorRequest` also accept optional `prefix_ops`
+in the same `BatchOp` format, and `GetTensorRequest` accepts `free_handles`.
+The worker executes queued eager ops inline before resolving function inputs or
+reading back a tensor without an extra `RunOps` round-trip.
 Each session owns a tensor table and a function table on its target
 device (CUDA, XLA/TPU, or CPU) and reclaims device memory and functions when
 handles are freed, when the session closes, or when an idle session expires.
@@ -1368,19 +1372,21 @@ paths, non-remote `device_map` targets, `VXPU_REMOTE_PRETRAINED=0`, and
 unavailable `LoadModelWeights` responses fall straight through to stock
 downloads. Exiting `from_pretrained` removes temporary stubs and flushes freed
 handles, and closing the last active session restores all patched hooks.
-Garbage-collected `RemoteTensor` handles piggyback onto `RunOp.free_handles`
-and `RunOps` free lists, and flush in batches via `FreeTensors`. For eager
-execution outside `vxpu.remote.capture`, `RemoteSession` infers output shapes,
-dtypes, and strides locally on `meta` tensors, allocates conflict-free client
-handles (`>= 2^63`), and queues statically shaped ops for batched execution in
-one `TensorWorker.RunOps` RPC. The session flushes queued ops before host
-readbacks, data-dependent ops (such as `torch.nonzero`), other session RPCs,
-and whenever the queue reaches its bounded batch ceiling. Set
-`VXPU_SYNC_OPS=1` to bypass queueing and dispatch every op synchronously via
-`RunOp` for debugging. Callers can wrap repeated evaluation
-or training steps with `vxpu.remote.capture` to trace the first step's remote
-ops into a `TensorWorker.DefineFunction` DAG. Subsequent matching calls replay
-through a single `CallFunction` RPC that also piggybacks pending tensor frees.
+Garbage-collected `RemoteTensor` handles piggyback onto `RunOp`, `RunOps`,
+`CallFunction`, and `GetTensor` free lists, and flush in batches via
+`FreeTensors`. For eager execution outside `vxpu.remote.capture`,
+`RemoteSession` infers output shapes, dtypes, and strides locally on `meta`
+tensors, allocates conflict-free client handles (`>= 2^63`), and queues
+statically shaped ops for batched execution. The session piggybacks queued ops
+directly onto `CallFunction` and `GetTensor` RPCs. It flushes via `RunOps`
+before data-dependent ops such as `torch.nonzero`, before other session RPCs,
+and whenever the queue reaches its bounded batch ceiling.
+Set `VXPU_SYNC_OPS=1` to bypass queueing and dispatch every op synchronously
+via `RunOp` for debugging. Callers can wrap repeated evaluation or training
+steps with `vxpu.remote.capture` to trace the first step's remote ops into a
+`TensorWorker.DefineFunction` DAG. Subsequent matching calls replay through a
+single `CallFunction` RPC that also piggybacks queued eager ops and pending
+tensor frees.
 Replaying a step in one `CallFunction` RPC avoids per-op gRPC overhead and
 keeps each XLA step contiguous on the worker. Stateful optimizers that lazily
 allocate device state on their first step, such as `SGD` with momentum or
