@@ -418,6 +418,7 @@ class TestRemoteFrontend(unittest.TestCase):
                 self.assertEqual(ev_start.device, torch.device("cuda", 0))
                 cuda_event_cls: type = torch.cuda.Event
                 torch_event_cls: type = torch.Event
+                self.assertTrue(issubclass(torch_event_cls, torch_event_cls))
                 self.assertTrue(issubclass(cuda_event_cls, torch_event_cls))
                 for ev in (ev_default, ev_start, ev_end, ev_cpu):
                     self.assertIsInstance(ev, torch.Event)

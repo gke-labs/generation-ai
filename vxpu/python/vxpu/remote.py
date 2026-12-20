@@ -1215,10 +1215,10 @@ def _cuda_shim(session: RemoteSession) -> Generator[None, None, None]:
 
     class _RemoteTorchEventMeta(type):
         def __instancecheck__(cls, instance: object) -> bool:
-            return isinstance(instance, (_RemoteEvent, orig_torch_event))
+            return super().__instancecheck__(instance) or isinstance(instance, (_RemoteEvent, orig_torch_event))
 
         def __subclasscheck__(cls, subclass: type) -> bool:
-            return issubclass(subclass, (_RemoteEvent, orig_torch_event))
+            return super().__subclasscheck__(subclass) or issubclass(subclass, (_RemoteEvent, orig_torch_event))
 
     class _RemoteTorchEvent(metaclass=_RemoteTorchEventMeta):
         def __new__(
