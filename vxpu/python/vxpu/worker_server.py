@@ -983,11 +983,13 @@ class _CompiledGraphCache:
         max_entries: int = DEFAULT_MAX_COMPILED_FUNCTIONS,
         *,
         inductor_cache_dir: str = "",
+        xla_cache_dir: str = "",
     ) -> None:
         if max_entries < 0:
             raise ValueError(f"max_compiled_functions must be >= 0, got {max_entries}")
         self._max_entries: int = max_entries
         self._inductor_cache_dir: str = inductor_cache_dir
+        self._xla_cache_dir: str = xla_cache_dir
         self._lock = threading.Lock()
         self._entries: OrderedDict[tuple[str, str], _CompiledGraphCacheEntry] = OrderedDict()
 
@@ -1006,7 +1008,10 @@ class _CompiledGraphCache:
         key = _compiled_graph_cache_key(fn, device)
         if self._max_entries == 0:
             compiled_graph = _compile_op_graph(
-                fn, device, inductor_cache_dir=self._inductor_cache_dir
+                fn,
+                device,
+                inductor_cache_dir=self._inductor_cache_dir,
+                xla_cache_dir=self._xla_cache_dir,
             )
             if compiled_graph is None:
                 return None
@@ -1031,7 +1036,10 @@ class _CompiledGraphCache:
                     evicted.append(existing)
 
                 compiled_graph = _compile_op_graph(
-                    fn, device, inductor_cache_dir=self._inductor_cache_dir
+                    fn,
+                    device,
+                    inductor_cache_dir=self._inductor_cache_dir,
+                    xla_cache_dir=self._xla_cache_dir,
                 )
                 if compiled_graph is None:
                     return None
@@ -1108,6 +1116,7 @@ class _CompiledFunction:
         compiled_cache: _CompiledGraphCache | None = None,
         *,
         inductor_cache_dir: str = "",
+        xla_cache_dir: str = "",
     ) -> None:
         """Compiles the op graph for self.device, reusing compiled_cache when provided."""
         self._detach_compiled_entry()
@@ -1115,7 +1124,10 @@ class _CompiledFunction:
             self._compiled_entry = compiled_cache.get_or_compile(self, self.device)
             return
         compiled_graph = _compile_op_graph(
-            self, self.device, inductor_cache_dir=inductor_cache_dir
+            self,
+            self.device,
+            inductor_cache_dir=inductor_cache_dir,
+            xla_cache_dir=xla_cache_dir,
         )
         if compiled_graph is None:
             return
@@ -2557,6 +2569,7 @@ def compile_function(
     *,
     compiled_cache: _CompiledGraphCache | None = None,
     inductor_cache_dir: str = "",
+    xla_cache_dir: str = "",
 ) -> _CompiledFunction:
     """Validates and compiles a DefineFunctionRequest into an executable op graph."""
     num_inputs = int(request.num_inputs)
@@ -2705,7 +2718,11 @@ def compile_function(
         device=device,
     )
     if request.compile:
-        fn.compile(compiled_cache, inductor_cache_dir=inductor_cache_dir)
+        fn.compile(
+            compiled_cache,
+            inductor_cache_dir=inductor_cache_dir,
+            xla_cache_dir=xla_cache_dir,
+        )
     return fn
 
 
@@ -2965,11 +2982,30 @@ def _effective_inductor_prologue_fusion(
     return bool(inductor_config.prologue_fusion)
 
 
+def _resolve_xla_cache_dir(package_dir: str, xla_cache_dir: str = "") -> str:
+    """Resolves the worker's persistent XLA compilation cache directory."""
+    if xla_cache_dir:
+        return xla_cache_dir
+    if package_dir and not plan.env_text("XLA_PERSISTENT_CACHE_PATH", "")[0]:
+        return os.path.join(package_dir, "xla")
+    return ""
+
+
+def _configure_xla_cache(xla_cache_dir: str) -> None:
+    """Initializes PyTorch/XLA's persistent compilation cache unless overridden by env."""
+    if not xla_cache_dir:
+        return
+    if plan.env_text("XLA_PERSISTENT_CACHE_PATH", "")[0]:
+        return
+    xla_runtime.initialize_cache(xla_cache_dir)
+
+
 def _compile_op_graph(
     fn: _CompiledFunction,
     device: torch.device,
     *,
     inductor_cache_dir: str = "",
+    xla_cache_dir: str = "",
 ) -> _CompiledOpGraph | None:
     """Compiles a DefineFunction op graph with Inductor on CUDA/CPU or OpenXLA on XLA/TPU.
 
@@ -2987,6 +3023,7 @@ def _compile_op_graph(
     try:
         module = _build_op_graph_module(fn)
         if backend_name == "openxla":
+            _configure_xla_cache(xla_cache_dir)
             compiled: Callable[..., object] = xla_runtime.compile_module(module)
         else:
             _configure_inductor_cache(inductor_cache_dir)
@@ -3342,6 +3379,8 @@ def load_compiled_function(
     package_key: str,
     name: str,
     device: torch.device,
+    *,
+    xla_cache_dir: str = "",
 ) -> CompiledPackageFunction:
     """Loads a compiled .pt2 package from package_dir for a CPU, CUDA, or XLA session."""
     if not PACKAGE_KEY_RE.fullmatch(package_key):
@@ -3362,6 +3401,7 @@ def load_compiled_function(
             )
         if kind != "exported":
             raise ValueError(f"invalid compiled package {package_key!r}: archive does not contain an exported program")
+        _configure_xla_cache(_resolve_xla_cache_dir(package_dir, xla_cache_dir))
         return _load_xla_compiled_function(pt2_path, package_key, name, device)
     if kind == "exported":
         raise _PackageDeviceError(
@@ -3513,6 +3553,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         modelstore_url: str = "",
         max_compiled_functions: int = DEFAULT_MAX_COMPILED_FUNCTIONS,
         inductor_cache_dir: str = "",
+        xla_cache_dir: str = "",
     ) -> None:
         self._default_device_spec: str = default_device
         self._default_device_resolved: torch.device | None = None
@@ -3524,10 +3565,12 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         self._inductor_cache_dir: str = _resolve_inductor_cache_dir(
             package_dir, inductor_cache_dir
         )
+        self._xla_cache_dir: str = _resolve_xla_cache_dir(package_dir, xla_cache_dir)
         self._modelstore_url: str = modelstore_url
         self._compiled_graph_cache = _CompiledGraphCache(
             max_compiled_functions,
             inductor_cache_dir=self._inductor_cache_dir,
+            xla_cache_dir=self._xla_cache_dir,
         )
         self._lock = threading.Lock()
         self._sessions: dict[str, _Session] = {}
@@ -3553,11 +3596,15 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         if self._default_device_resolved is not None:
             return self._default_device_resolved
         if spec := self._default_device_spec.strip():
+            if xla_runtime.is_xla_device_name(spec):
+                _configure_xla_cache(self._xla_cache_dir)
             dev = resolve_device(spec)
         elif torch.cuda.is_available():
             dev = resolve_device("cuda")
-        elif (xla_dev := xla_runtime.try_default_xla_device()) is not None:
-            dev = xla_dev
+        elif xla_runtime.is_torch_xla_available():
+            _configure_xla_cache(self._xla_cache_dir)
+            xla_dev = xla_runtime.try_default_xla_device()
+            dev = xla_dev if xla_dev is not None else torch.device("cpu")
         else:
             dev = torch.device("cpu")
         self._default_device_resolved = dev
@@ -3755,6 +3802,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                         def _mark_spmd() -> None:
                             self._xla_mode = "spmd"
 
+                        _configure_xla_cache(self._xla_cache_dir)
                         try:
                             spmd = xla_runtime.activate_spmd_mesh(
                                 shape, axes, on_spmd_enabled=_mark_spmd
@@ -3774,6 +3822,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                         grpc.StatusCode.FAILED_PRECONDITION,
                         "cannot open a non-SPMD XLA session after XLA SPMD mode is enabled",
                     )
+                _configure_xla_cache(self._xla_cache_dir)
             try:
                 if request.device:
                     device = resolve_device(request.device)
@@ -4028,6 +4077,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                     session.device,
                     compiled_cache=self._compiled_graph_cache,
                     inductor_cache_dir=self._inductor_cache_dir,
+                    xla_cache_dir=self._xla_cache_dir,
                 )
             except ValueError as e:
                 context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
@@ -4063,6 +4113,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                     request.package_key.strip(),
                     request.name,
                     session.device,
+                    xla_cache_dir=self._xla_cache_dir,
                 )
             except ValueError as e:
                 context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
@@ -4302,6 +4353,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                             f"SPMD mesh {list(spmd.mesh_shape)}/{list(spmd.mesh_axes)} conflicts with "
                             f"active session mesh {list(active.spmd.mesh_shape)}/{list(active.spmd.mesh_axes)}"
                         )
+                _configure_xla_cache(self._xla_cache_dir)
                 if device:
                     dev = resolve_device(device)
                 else:
@@ -4314,6 +4366,8 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                     raise RuntimeError(
                         "cannot open a non-SPMD XLA session after XLA SPMD mode is enabled"
                     )
+                if xla_runtime.is_xla_device_name(target_spec):
+                    _configure_xla_cache(self._xla_cache_dir)
                 dev = resolve_device(device) if device else self._resolve_default_device_locked()
                 if dev.type == "xla" and self._xla_mode is None:
                     self._xla_mode = "non_spmd"
@@ -4434,7 +4488,13 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
     ) -> int:
         """Loads a compiled .pt2 package and registers it as a session function handle."""
         with self._use_session_local(session_id) as session:
-            fn = load_compiled_function(package_dir, package_key.strip(), name, session.device)
+            fn = load_compiled_function(
+                package_dir,
+                package_key.strip(),
+                name,
+                session.device,
+                xla_cache_dir=self._xla_cache_dir,
+            )
             with session.lock:
                 if session.closed:
                     fn.close()
@@ -4855,6 +4915,7 @@ def create_server(
     modelstore_url: str = "",
     max_compiled_functions: int = DEFAULT_MAX_COMPILED_FUNCTIONS,
     inductor_cache_dir: str = "",
+    xla_cache_dir: str = "",
 ) -> tuple[grpc.Server, TensorWorkerServicer]:
     """Creates a configured gRPC server with the TensorWorker and Health services."""
     servicer = TensorWorkerServicer(
@@ -4866,6 +4927,7 @@ def create_server(
         modelstore_url=modelstore_url,
         max_compiled_functions=max_compiled_functions,
         inductor_cache_dir=inductor_cache_dir,
+        xla_cache_dir=xla_cache_dir,
     )
     server = mtls.new_grpc_server(max_workers, MAX_MESSAGE_BYTES, server_mtls)
     worker_pb2_grpc.add_TensorWorkerServicer_to_server(servicer, server)

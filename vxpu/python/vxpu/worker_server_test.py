@@ -1709,8 +1709,9 @@ class TestWorkerServicerGRPC(unittest.TestCase):
                 _dev: torch.device,
                 *,
                 inductor_cache_dir: str = "",
+                xla_cache_dir: str = "",
             ) -> worker_server._CompiledOpGraph:  # pyright: ignore[reportPrivateUsage]
-                del inductor_cache_dir
+                del inductor_cache_dir, xla_cache_dir
 
                 def _run(x: torch.Tensor) -> tuple[torch.Tensor]:
                     return (x,)
@@ -2079,6 +2080,163 @@ class TestWorkerServicerGRPC(unittest.TestCase):
                 torch.compiler.reset()
                 inductor_utils.clear_caches()
                 counters.clear()
+
+    def test_persistent_xla_hlo_cache(self) -> None:
+        events: list[tuple[object, ...]] = []
+        init_calls: list[tuple[str, bool]] = []
+        init_error: list[Exception | None] = [None]
+
+        stub_xla = types.ModuleType("torch_xla")
+
+        def _fake_device(index: int | None = None) -> torch.device:
+            events.append(("device", index))
+            return torch.device(f"xla:{0 if index is None else index}")
+
+        def _fake_sync(wait: bool = False) -> None:
+            del wait
+
+        setattr(stub_xla, "device", _fake_device)
+        setattr(stub_xla, "sync", _fake_sync)
+
+        runtime_mod = types.ModuleType("torch_xla.runtime")
+
+        def _fake_init_cache(path: str, readonly: bool = False) -> None:
+            events.append(("init_cache", path, readonly))
+            init_calls.append((path, readonly))
+            if init_error[0] is not None:
+                raise init_error[0]
+
+        setattr(runtime_mod, "initialize_cache", _fake_init_cache)
+        setattr(stub_xla, "runtime", runtime_mod)
+
+        def _fake_compile(
+            mod: torch.nn.Module, *, backend: str = "inductor", **kwargs: object
+        ) -> torch.nn.Module:
+            del kwargs
+            events.append(("compile", backend))
+            return mod
+
+        define_ops = [
+            worker_pb2.FunctionOp(
+                op="aten.add.Scalar",
+                args=[worker_pb2.OpArg(value_slot=0), worker_pb2.OpArg(float_val=1.0)],
+            )
+        ]
+
+        def open_and_compile(
+            *,
+            device: str,
+            package_dir: str = "",
+            xla_cache_dir: str = "",
+            sessions: int = 1,
+        ) -> None:
+            srv, servicer = worker_server.create_server(
+                device=device,
+                keep_alive_s=0,
+                package_dir=package_dir,
+                xla_cache_dir=xla_cache_dir,
+            )
+            port = srv.add_insecure_port("127.0.0.1:0")
+            srv.start()
+            channel = grpc.insecure_channel(f"127.0.0.1:{port}")
+            try:
+                stub = worker_pb2_grpc.TensorWorkerStub(channel)
+                for idx in range(sessions):
+                    sid = stub.CreateSession(
+                        worker_pb2.CreateSessionRequest(device=device)
+                    ).session_id
+                    stub.DefineFunction(
+                        worker_pb2.DefineFunctionRequest(
+                            session_id=sid,
+                            name=f"xla_fn_{idx}",
+                            num_inputs=1,
+                            ops=define_ops,
+                            output_slots=[1],
+                            compile=True,
+                        )
+                    )
+            finally:
+                channel.close()
+                srv.stop(grace=1)
+                servicer.close()
+
+        base_env = {
+            k: v for k, v in os.environ.items() if k != "XLA_PERSISTENT_CACHE_PATH"
+        }
+        mods = {"torch_xla": stub_xla, "torch_xla.runtime": runtime_mod}
+
+        with (
+            tempfile.TemporaryDirectory(prefix="vxpu-xla-cache-") as td,
+            mock.patch.dict(sys.modules, mods),
+            mock.patch.object(torch, "compile", side_effect=_fake_compile),
+            mock.patch.object(xla_runtime, "_cache_state", None),
+        ):
+            pkg_dir = os.path.join(td, "packages")
+            expected_cache = os.path.abspath(os.path.join(pkg_dir, "xla"))
+            explicit_dir = os.path.abspath(os.path.join(td, "explicit-xla"))
+            other_pkg_dir = os.path.join(td, "other-packages")
+            fail_pkg_dir = os.path.join(td, "fail-packages")
+            cpu_pkg_dir = os.path.join(td, "cpu-packages")
+            blocked_path = os.path.join(td, "not-a-dir")
+            with open(blocked_path, "w", encoding="utf-8") as f:
+                f.write("blocked")
+
+            # 1. Default <package_dir>/xla initializes once before XLA device/compile.
+            with mock.patch.dict(os.environ, base_env, clear=True):
+                open_and_compile(device="tpu", package_dir=pkg_dir, sessions=2)
+                self.assertEqual(init_calls, [(expected_cache, False)])
+                self.assertTrue(os.path.isdir(expected_cache))
+                self.assertEqual(events[0], ("init_cache", expected_cache, False))
+                self.assertEqual(events[1], ("device", None))
+                self.assertIn(("compile", "openxla"), events)
+
+                # Idempotent across subsequent workers and direct calls in the same process.
+                self.assertTrue(xla_runtime.initialize_cache(os.path.join(td, "second")))
+                self.assertEqual(len(init_calls), 1)
+
+            # 2. Explicit XLA_PERSISTENT_CACHE_PATH override is preserved.
+            init_calls.clear()
+            override_env = dict(base_env, XLA_PERSISTENT_CACHE_PATH=explicit_dir)
+            with (
+                mock.patch.object(xla_runtime, "_cache_state", None),
+                mock.patch.dict(os.environ, override_env, clear=True),
+            ):
+                open_and_compile(device="tpu", package_dir=other_pkg_dir)
+                self.assertEqual(init_calls, [])
+                self.assertEqual(os.environ.get("XLA_PERSISTENT_CACHE_PATH"), explicit_dir)
+                self.assertFalse(os.path.exists(os.path.join(other_pkg_dir, "xla")))
+
+            # 3. Unwritable cache path logs a warning and degrades cleanly.
+            with (
+                mock.patch.object(xla_runtime, "_cache_state", None),
+                mock.patch.dict(os.environ, base_env, clear=True),
+                self.assertLogs("vxpu.xla_runtime", level="WARNING") as cm_unwritable,
+            ):
+                open_and_compile(device="tpu", xla_cache_dir=blocked_path)
+            self.assertEqual(init_calls, [])
+            self.assertTrue(any("not writable" in msg for msg in cm_unwritable.output))
+
+            # 4. initialize_cache exception logs a warning and degrades cleanly.
+            init_error[0] = RuntimeError("cache init boom")
+            with (
+                mock.patch.object(xla_runtime, "_cache_state", None),
+                mock.patch.dict(os.environ, base_env, clear=True),
+                self.assertLogs("vxpu.xla_runtime", level="WARNING") as cm_err,
+            ):
+                open_and_compile(device="tpu", package_dir=fail_pkg_dir)
+            self.assertEqual(len(init_calls), 1)
+            self.assertTrue(any("initialization failed" in msg for msg in cm_err.output))
+            init_error[0] = None
+
+            # 5. CPU workers never invoke XLA cache initialization.
+            init_calls.clear()
+            with (
+                mock.patch.object(xla_runtime, "_cache_state", None),
+                mock.patch.dict(os.environ, base_env, clear=True),
+            ):
+                open_and_compile(device="cpu", package_dir=cpu_pkg_dir)
+            self.assertEqual(init_calls, [])
+            self.assertFalse(os.path.exists(os.path.join(cpu_pkg_dir, "xla")))
 
     def test_define_function_many_distinct_compiled_graphs_and_dynamo_cleanup(self) -> None:
         from torch._dynamo import config as dynamo_config, eval_frame as dynamo_eval_frame

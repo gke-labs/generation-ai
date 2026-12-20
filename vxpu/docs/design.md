@@ -1051,7 +1051,11 @@ enables Inductor's persistent FX graph cache when `TORCHINDUCTOR_FX_GRAPH_CACHE`
 is unset, and points `TORCHINDUCTOR_CACHE_DIR` at `<package_dir>/inductor` or an
 explicit `inductor_cache_dir` when `TORCHINDUCTOR_CACHE_DIR` is unset. Compiled
 Inductor graphs then persist across worker restarts without clobbering explicit
-user overrides or `lower.py`'s keyed cache directory. Before invoking a compiled op graph,
+user overrides or `lower.py`'s keyed cache directory. On XLA and Cloud TPU,
+`TensorWorkerServicer` initializes PyTorch/XLA's persistent HLO compilation
+cache once per process at `<package_dir>/xla` (or an explicit `xla_cache_dir`)
+before initializing the XLA device or compiling with OpenXLA, unless
+`XLA_PERSISTENT_CACHE_PATH` is already set in the environment. Before invoking a compiled op graph,
 `CallFunction` synchronizes any async-prefetched input `ready_event`s and
 enforces the same read-only mutation checks, output alias propagation, and
 `GetSessionStats` accounting as eager execution. If compilation fails at define
