@@ -44,6 +44,7 @@ import math
 import operator
 import os
 import re
+import shutil
 import struct
 import tempfile
 import threading
@@ -69,6 +70,9 @@ from . import aoti, modelstore, mtls, plan, rehydrate, worker_memory, worker_pb2
 _LOG = logging.getLogger(__name__)
 MAX_MESSAGE_BYTES: int = 1024 * 1024 * 1024
 DEFAULT_MAX_COMPILED_FUNCTIONS: int = 64
+_DEFINE_AOTI_FORMAT: str = "vxpu-define-aoti/1"
+_DEFAULT_MAX_AOTI_SPECIALIZATIONS: int = 16
+_define_aoti_compile_lock = threading.Lock()
 # Server-allocated tensor handles stay in the lower half of uint64 so clients
 # can assign conflict-free handles in the upper half (>= _SERVER_HANDLE_LIMIT).
 _SERVER_HANDLE_LIMIT: int = 1 << 63
@@ -922,6 +926,14 @@ class _CompiledOpGraph:
     linecache_key: str | None = None
 
 
+def _new_aoti_package_map() -> OrderedDict[str, CompiledPackageFunction]:
+    return OrderedDict()
+
+
+def _new_aoti_package_list() -> list[CompiledPackageFunction]:
+    return []
+
+
 @dataclass
 class _CompiledGraphCacheEntry:
     """Shared compiled op-graph callable cached across TensorWorker sessions."""
@@ -931,11 +943,25 @@ class _CompiledGraphCacheEntry:
     backend: str
     forward_code: types.CodeType | None = None
     linecache_key: str | None = None
+    define_aoti_dir: str = ""
+    inductor_cache_dir: str = ""
+    aoti_packages: OrderedDict[str, CompiledPackageFunction] = field(
+        default_factory=_new_aoti_package_map
+    )
+    aoti_retired: list[CompiledPackageFunction] = field(default_factory=_new_aoti_package_list)
+    aoti_active: int = 0
+    aoti_disabled: bool = False
+    aoti_kernel_digest: str = ""
     lock: threading.Lock = field(default_factory=threading.Lock)
     warmed: bool = False
     on_invalidate: Callable[[_CompiledGraphCacheEntry], None] | None = None
     _ref_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _holders: int = 1
+
+    @property
+    def is_active(self) -> bool:
+        """Reports whether this entry can still execute via AOTInductor or Inductor/OpenXLA."""
+        return self.compiled is not None or bool(self.define_aoti_dir)
 
     def acquire_holder(self) -> None:
         """Records an additional cache or _CompiledFunction holder for this entry."""
@@ -943,9 +969,10 @@ class _CompiledGraphCacheEntry:
             self._holders += 1
 
     def release_holder(self) -> None:
-        """Drops one holder and releases Dynamo cache state when the last holder leaves."""
+        """Drops one holder and releases Dynamo and AOTInductor state when the last holder leaves."""
         code: types.CodeType | None = None
         linecache_key: str | None = None
+        aoti_packages: list[CompiledPackageFunction] = []
         with self._ref_lock:
             self._holders -= 1
             if self._holders != 0:
@@ -956,23 +983,71 @@ class _CompiledGraphCacheEntry:
             self.linecache_key = None
             self.compiled = None
             self.warmed = False
+            self.define_aoti_dir = ""
+            self.aoti_disabled = False
+            aoti_packages = [*self.aoti_packages.values(), *self.aoti_retired]
+            self.aoti_packages.clear()
+            self.aoti_retired.clear()
             self.on_invalidate = None
+        for pkg in aoti_packages:
+            pkg.close()
         if code is not None:
             _release_compiled_code(code, linecache_key=linecache_key)
 
     def invalidate(self) -> None:
         """Clears the compiled callable and evicts this entry from its owning cache.
 
-        Dynamo cache state stays intact until release_holder() sees zero active
-        holders so in-flight CallFunction executions on other sessions cannot
-        race with _dynamo_reset_code.
+        Dynamo cache state and loaded AOTInductor packages stay intact until
+        release_holder() sees zero active holders so in-flight CallFunction
+        executions on other sessions cannot race with cleanup.
         """
         self.compiled = None
         self.warmed = False
+        self.define_aoti_dir = ""
         cb = self.on_invalidate
         self.on_invalidate = None
         if cb is not None:
             cb(self)
+
+
+def _build_compiled_graph_entry(
+    fn: _CompiledFunction,
+    device: torch.device,
+    key: tuple[str, str],
+    *,
+    inductor_cache_dir: str,
+    xla_cache_dir: str = "",
+    active_aoti_dir: str,
+    on_invalidate: Callable[[_CompiledGraphCacheEntry], None] | None = None,
+    holders: int = 1,
+) -> _CompiledGraphCacheEntry | None:
+    if active_aoti_dir:
+        return _CompiledGraphCacheEntry(
+            key=key,
+            compiled=None,
+            backend="aoti",
+            define_aoti_dir=active_aoti_dir,
+            inductor_cache_dir=inductor_cache_dir,
+            on_invalidate=on_invalidate,
+            _holders=holders,
+        )
+    compiled_graph = _compile_op_graph(
+        fn,
+        device,
+        inductor_cache_dir=inductor_cache_dir,
+        xla_cache_dir=xla_cache_dir,
+    )
+    if compiled_graph is None:
+        return None
+    return _CompiledGraphCacheEntry(
+        key=key,
+        compiled=compiled_graph.compiled,
+        backend=compiled_graph.backend,
+        forward_code=compiled_graph.forward_code,
+        linecache_key=compiled_graph.linecache_key,
+        on_invalidate=on_invalidate,
+        _holders=holders,
+    )
 
 
 class _CompiledGraphCache:
@@ -1001,33 +1076,34 @@ class _CompiledGraphCache:
         self,
         fn: _CompiledFunction,
         device: torch.device,
+        *,
+        define_aoti_dir: str = "",
     ) -> _CompiledGraphCacheEntry | None:
         """Returns a cached compiled entry for fn on device, compiling on a miss."""
-        if not fn.ops or not _compile_backend_for_device(device):
+        backend = _compile_backend_for_device(device)
+        if not fn.ops or not backend:
             return None
+        active_aoti_dir = define_aoti_dir if backend == "inductor" else ""
         key = _compiled_graph_cache_key(fn, device)
         if self._max_entries == 0:
-            compiled_graph = _compile_op_graph(
+            return _build_compiled_graph_entry(
                 fn,
                 device,
+                key,
                 inductor_cache_dir=self._inductor_cache_dir,
                 xla_cache_dir=self._xla_cache_dir,
-            )
-            if compiled_graph is None:
-                return None
-            return _CompiledGraphCacheEntry(
-                key=key,
-                compiled=compiled_graph.compiled,
-                backend=compiled_graph.backend,
-                forward_code=compiled_graph.forward_code,
-                linecache_key=compiled_graph.linecache_key,
+                active_aoti_dir=active_aoti_dir,
             )
 
         evicted: list[_CompiledGraphCacheEntry] = []
         try:
             with self._lock:
                 existing = self._entries.get(key)
-                if existing is not None and existing.compiled is not None:
+                if (
+                    existing is not None
+                    and existing.is_active
+                    and existing.define_aoti_dir == active_aoti_dir
+                ):
                     existing.acquire_holder()
                     self._entries.move_to_end(key)
                     return existing
@@ -1035,24 +1111,18 @@ class _CompiledGraphCache:
                     del self._entries[key]
                     evicted.append(existing)
 
-                compiled_graph = _compile_op_graph(
+                entry = _build_compiled_graph_entry(
                     fn,
                     device,
+                    key,
                     inductor_cache_dir=self._inductor_cache_dir,
                     xla_cache_dir=self._xla_cache_dir,
-                )
-                if compiled_graph is None:
-                    return None
-
-                entry = _CompiledGraphCacheEntry(
-                    key=key,
-                    compiled=compiled_graph.compiled,
-                    backend=compiled_graph.backend,
-                    forward_code=compiled_graph.forward_code,
-                    linecache_key=compiled_graph.linecache_key,
+                    active_aoti_dir=active_aoti_dir,
                     on_invalidate=self.evict,
-                    _holders=2,
+                    holders=2,
                 )
+                if entry is None:
+                    return None
                 self._entries[key] = entry
                 self._entries.move_to_end(key)
                 while len(self._entries) > self._max_entries:
@@ -1117,26 +1187,25 @@ class _CompiledFunction:
         *,
         inductor_cache_dir: str = "",
         xla_cache_dir: str = "",
+        define_aoti_dir: str = "",
     ) -> None:
         """Compiles the op graph for self.device, reusing compiled_cache when provided."""
         self._detach_compiled_entry()
         if compiled_cache is not None:
-            self._compiled_entry = compiled_cache.get_or_compile(self, self.device)
+            self._compiled_entry = compiled_cache.get_or_compile(
+                self, self.device, define_aoti_dir=define_aoti_dir
+            )
             return
-        compiled_graph = _compile_op_graph(
+        backend = _compile_backend_for_device(self.device)
+        if not self.ops or not backend:
+            return
+        self._compiled_entry = _build_compiled_graph_entry(
             self,
             self.device,
+            _compiled_graph_cache_key(self, self.device),
             inductor_cache_dir=inductor_cache_dir,
             xla_cache_dir=xla_cache_dir,
-        )
-        if compiled_graph is None:
-            return
-        self._compiled_entry = _CompiledGraphCacheEntry(
-            key=_compiled_graph_cache_key(self, self.device),
-            compiled=compiled_graph.compiled,
-            backend=compiled_graph.backend,
-            forward_code=compiled_graph.forward_code,
-            linecache_key=compiled_graph.linecache_key,
+            active_aoti_dir=define_aoti_dir if backend == "inductor" else "",
         )
 
     def validate_inputs(
@@ -1178,17 +1247,126 @@ class _CompiledFunction:
         inputs: Sequence[worker_memory.ResidentTensor],
     ) -> list[worker_memory.ResidentTensor]:
         entry = self._compiled_entry
-        if entry is None or entry.compiled is None:
+        if entry is None or not entry.is_active:
             self._detach_compiled_entry()
             return execute_function(self, inputs)
         self.validate_inputs(inputs)
         return self._execute_compiled(entry, inputs)
+
+    def _try_execute_aoti(
+        self,
+        entry: _CompiledGraphCacheEntry,
+        inputs: Sequence[worker_memory.ResidentTensor],
+    ) -> list[worker_memory.ResidentTensor] | None:
+        """Executes inputs via a persistent AOTInductor .pt2 package, returning None to fall back."""
+        define_aoti_dir = entry.define_aoti_dir
+        if not define_aoti_dir or entry.aoti_disabled:
+            return None
+        input_tensors = [e.tensor for e in inputs]
+        if self.mutates_input_slots and _has_aliased_tensors(input_tensors):
+            return None
+        pkg: CompiledPackageFunction | None = None
+        package_key = ""
+        evicted_to_close: list[CompiledPackageFunction] = []
+        with entry.lock:
+            if not entry.aoti_disabled:
+                if not entry.aoti_kernel_digest:
+                    from . import lower
+
+                    entry.aoti_kernel_digest = lower.kernel_digest()
+                package_key = _define_aoti_package_key(
+                    entry.key[1], self.device, input_tensors, entry.aoti_kernel_digest
+                )
+                pkg = entry.aoti_packages.get(package_key)
+                if pkg is not None:
+                    entry.aoti_packages.move_to_end(package_key)
+                else:
+                    try:
+                        pkg = _load_or_compile_define_aoti_package(
+                            self, define_aoti_dir, package_key, input_tensors
+                        )
+                    except Exception as exc:
+                        entry.aoti_disabled = True
+                        _LOG.warning(
+                            "DefineFunction AOTInductor compile/load failed; falling back to Inductor "
+                            "function=%s device=%s key=%s error=%s",
+                            self.name or "<unnamed>",
+                            self.device,
+                            package_key,
+                            exc,
+                        )
+                    else:
+                        entry.aoti_packages[package_key] = pkg
+                        entry.aoti_packages.move_to_end(package_key)
+                        while len(entry.aoti_packages) > _DEFAULT_MAX_AOTI_SPECIALIZATIONS:
+                            _, dropped = entry.aoti_packages.popitem(last=False)
+                            if entry.aoti_active == 0:
+                                evicted_to_close.append(dropped)
+                            else:
+                                entry.aoti_retired.append(dropped)
+                if pkg is not None:
+                    entry.aoti_active += 1
+        for dropped in evicted_to_close:
+            dropped.close()
+        if pkg is None:
+            return None
+        try:
+            outputs = pkg.execute(inputs)
+        except _ReadOnlyTensorError:
+            raise
+        except Exception as exc:
+            if self.mutates_input_slots and self._compiled_succeeded:
+                raise
+            with entry.lock:
+                entry.aoti_disabled = True
+                dropped_pkg = entry.aoti_packages.pop(package_key, None)
+                if dropped_pkg is not None:
+                    entry.aoti_retired.append(dropped_pkg)
+            _LOG.warning(
+                "DefineFunction AOTInductor execution failed; falling back to Inductor "
+                "function=%s device=%s key=%s error=%s",
+                self.name or "<unnamed>",
+                self.device,
+                package_key,
+                exc,
+            )
+            return None
+        finally:
+            retired_to_close: list[CompiledPackageFunction] = []
+            with entry.lock:
+                entry.aoti_active -= 1
+                if entry.aoti_active == 0 and entry.aoti_retired:
+                    retired_to_close = list(entry.aoti_retired)
+                    entry.aoti_retired.clear()
+            for retired in retired_to_close:
+                retired.close()
+        self._compiled_succeeded = True
+        return outputs
 
     def _execute_compiled(
         self,
         entry: _CompiledGraphCacheEntry,
         inputs: Sequence[worker_memory.ResidentTensor],
     ) -> list[worker_memory.ResidentTensor]:
+        if entry.define_aoti_dir:
+            aoti_outputs = self._try_execute_aoti(entry, inputs)
+            if aoti_outputs is not None:
+                return aoti_outputs
+            if entry.compiled is None:
+                with entry.lock:
+                    if entry.compiled is None and entry.define_aoti_dir:
+                        compiled_graph = _compile_op_graph(
+                            self, self.device, inductor_cache_dir=entry.inductor_cache_dir
+                        )
+                        if compiled_graph is not None:
+                            entry.compiled = compiled_graph.compiled
+                            entry.backend = compiled_graph.backend
+                            entry.forward_code = compiled_graph.forward_code
+                            entry.linecache_key = compiled_graph.linecache_key
+                        else:
+                            self._detach_compiled_entry()
+                            return execute_function(self, inputs)
+
         def _fallback(exc: Exception, *, already_warmed: bool) -> list[worker_memory.ResidentTensor]:
             if (
                 (self._compiled_succeeded or already_warmed)
@@ -1274,7 +1452,7 @@ class _CompiledFunction:
     ) -> list[worker_memory.ResidentTensor]:
         entry = self._compiled_entry
         if entry is not None:
-            if entry.compiled is not None:
+            if entry.is_active:
                 return _execute_all_inputs_with_prefetch(self, input_handles, prefetcher, input_skeys)
             self._detach_compiled_entry()
         slots: list[_SlotValue] = [_EMPTY_SLOT] * self.num_slots
@@ -1461,6 +1639,7 @@ class _AOTIPackageFunction:
     aliased_output_indices: frozenset[int] = frozenset()
     output_origins: tuple[frozenset[int], ...] = ()
     input_alias_groups: tuple[frozenset[int], ...] = ()
+    output_input_aliases: tuple[frozenset[int], ...] = ()
 
     @property
     def mutates_input_slots(self) -> tuple[int, ...]:
@@ -1491,7 +1670,9 @@ class _AOTIPackageFunction:
         self.validate_inputs(inputs)
         with torch.no_grad():
             raw_outputs = loader.run([entry.tensor for entry in inputs])
-        return _wrap_package_outputs(self.name, self.num_outputs, raw_outputs, inputs)
+        return _wrap_package_outputs(
+            self.name, self.num_outputs, raw_outputs, inputs, self.output_input_aliases
+        )
 
     def execute_with_prefetch(
         self,
@@ -2582,6 +2763,7 @@ def compile_function(
     compiled_cache: _CompiledGraphCache | None = None,
     inductor_cache_dir: str = "",
     xla_cache_dir: str = "",
+    define_aoti_dir: str = "",
 ) -> _CompiledFunction:
     """Validates and compiles a DefineFunctionRequest into an executable op graph."""
     num_inputs = int(request.num_inputs)
@@ -2734,6 +2916,7 @@ def compile_function(
             compiled_cache,
             inductor_cache_dir=inductor_cache_dir,
             xla_cache_dir=xla_cache_dir,
+            define_aoti_dir=define_aoti_dir,
         )
     return fn
 
@@ -2879,7 +3062,7 @@ class _OpGraphModule(torch.nn.Module):
 
     def __init__(self, graph_module: torch.fx.GraphModule) -> None:
         super().__init__()
-        self._graph_module = graph_module
+        self.graph_module = graph_module
 
         def _forward(*args: torch.Tensor) -> object:
             return graph_module(*args)
@@ -2929,6 +3112,132 @@ def _resolve_inductor_cache_dir(package_dir: str, inductor_cache_dir: str) -> st
     if package_dir and not plan.env_text("TORCHINDUCTOR_CACHE_DIR", "")[0]:
         return os.path.join(package_dir, "inductor")
     return ""
+
+
+def _resolve_define_aoti_dir(package_dir: str) -> str:
+    """Resolves the opt-in persistent AOTInductor cache directory for DefineFunction graphs."""
+    if not package_dir or not plan.env_flag("VXPU_WORKER_DEFINE_AOTI", False)[0]:
+        return ""
+    return os.path.join(os.path.abspath(package_dir), "define_aoti")
+
+
+def _define_aoti_package_key(
+    graph_digest: str,
+    device: torch.device,
+    tensors: Sequence[torch.Tensor],
+    kernel_digest: str,
+) -> str:
+    """Computes a content-addressed .pt2 key from graph hash, inputs, kernels, and runtime."""
+    import torch._inductor.config as inductor_config
+
+    numerics: list[object] = [
+        getattr(inductor_config, name, None) for name in aoti.NUMERICS_CONFIG
+    ]
+    payload: list[object] = [
+        _DEFINE_AOTI_FORMAT,
+        aoti.FORMAT,
+        graph_digest,
+        kernel_digest,
+        torch.__version__,
+        numerics,
+        aoti.target_device(device),
+        [[list(t.shape), list(t.stride()), str(t.dtype), t.device.type] for t in tensors],
+    ]
+    return hashlib.sha256(json.dumps(payload, separators=(",", ":")).encode("utf-8")).hexdigest()[:32]
+
+
+def _has_aliased_tensors(tensors: Sequence[torch.Tensor]) -> bool:
+    """Reports whether any two tensors in tensors share underlying storage."""
+    seen: set[worker_memory.StorageKey] = set()
+    for t in tensors:
+        skey = worker_memory.storage_key(t)
+        if skey is not None:
+            if skey in seen:
+                return True
+            seen.add(skey)
+    return False
+
+
+def _clone_distinct_storage(t: torch.Tensor) -> torch.Tensor:
+    """Copies t's backing storage into fresh storage and restores its exact strided view."""
+    src = t.untyped_storage()
+    dst = torch.UntypedStorage(src.nbytes(), device=t.device)
+    dst.copy_(src)
+    flat = torch.empty(0, dtype=t.dtype, device=t.device).set_(dst)
+    return flat.as_strided(t.shape, t.stride(), t.storage_offset())
+
+
+def _export_example_inputs(tensors: Sequence[torch.Tensor]) -> tuple[torch.Tensor, ...]:
+    """Returns distinct detached example tensors for torch.export without mutating inputs."""
+    seen: set[worker_memory.StorageKey] = set()
+    examples: list[torch.Tensor] = []
+    for t in tensors:
+        detached = t.detach()
+        skey = worker_memory.storage_key(detached)
+        if skey is not None and skey in seen:
+            # Duplicate storage would make torch.export alias distinct input slots permanently.
+            examples.append(_clone_distinct_storage(detached))
+        else:
+            if skey is not None:
+                seen.add(skey)
+            examples.append(detached)
+    return tuple(examples)
+
+
+def _remove_cached_aoti_package(pt2_path: str) -> None:
+    """Removes a corrupt .pt2 archive and its extracted .d directory so it can be rebuilt."""
+    shutil.rmtree(pt2_path[: -len(".pt2")] + ".d", ignore_errors=True)
+    try:
+        os.unlink(pt2_path)
+    except OSError:
+        pass
+
+
+def _load_or_compile_define_aoti_package(
+    fn: _CompiledFunction,
+    define_aoti_dir: str,
+    package_key: str,
+    tensors: Sequence[torch.Tensor],
+) -> CompiledPackageFunction:
+    """Loads a cached DefineFunction .pt2 package or exports and compiles it with AOTInductor."""
+    pt2_path = os.path.join(define_aoti_dir, f"{package_key}.pt2")
+    if os.path.isfile(pt2_path):
+        try:
+            pkg = load_compiled_function(
+                define_aoti_dir, package_key, fn.name or package_key, fn.device
+            )
+        except (ValueError, OSError, RuntimeError) as exc:
+            _LOG.warning(
+                "DefineFunction cached AOTInductor package is corrupt; rebuilding "
+                "function=%s key=%s error=%s",
+                fn.name or "<unnamed>",
+                package_key,
+                exc,
+            )
+            with _define_aoti_compile_lock:
+                _remove_cached_aoti_package(pt2_path)
+        else:
+            if isinstance(pkg, _AOTIPackageFunction):
+                pkg.output_input_aliases = fn.output_input_aliases
+            return pkg
+
+    # Serialize compile_package process-wide because it patches global inductor_config metadata.
+    with _define_aoti_compile_lock:
+        if not os.path.isfile(pt2_path):
+            os.makedirs(define_aoti_dir, exist_ok=True)
+            module = _build_op_graph_module(fn)
+            try:
+                example_inputs = _export_example_inputs(tensors)
+                with torch.no_grad():
+                    ep = torch.export.export(module.graph_module, example_inputs, strict=False)
+                aoti.compile_package(ep, pt2_path)
+            finally:
+                if module.graph_linecache_key:
+                    linecache.cache.pop(module.graph_linecache_key, None)
+    pkg = load_compiled_function(define_aoti_dir, package_key, fn.name or package_key, fn.device)
+    if isinstance(pkg, _AOTIPackageFunction):
+        pkg.output_input_aliases = fn.output_input_aliases
+    return pkg
 
 
 def _configure_inductor_cache(inductor_cache_dir: str) -> None:
@@ -3578,6 +3887,9 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
             package_dir, inductor_cache_dir
         )
         self._xla_cache_dir: str = _resolve_xla_cache_dir(package_dir, xla_cache_dir)
+        self._define_aoti_dir: str = _resolve_define_aoti_dir(package_dir)
+        if self._define_aoti_dir:
+            aoti.clean_cache_strays(self._define_aoti_dir)
         self._modelstore_url: str = modelstore_url
         self._compiled_graph_cache = _CompiledGraphCache(
             max_compiled_functions,
@@ -4090,6 +4402,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                     compiled_cache=self._compiled_graph_cache,
                     inductor_cache_dir=self._inductor_cache_dir,
                     xla_cache_dir=self._xla_cache_dir,
+                    define_aoti_dir=self._define_aoti_dir,
                 )
             except ValueError as e:
                 context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))

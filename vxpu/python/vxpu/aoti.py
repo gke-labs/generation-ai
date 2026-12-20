@@ -53,6 +53,7 @@ segments read them within the step, and the step's result is cloned
 
 import collections
 from collections.abc import Mapping, Sequence
+import functools
 import hashlib
 import multiprocessing as mp
 import os
@@ -68,11 +69,11 @@ from . import triton_ops
 from .localblobs import _alive
 from .plan import env_text
 
-FORMAT = "vxpu-aoti/1"  # in the cache key: a change here invalidates every package
-NUMERICS_CONFIG = ("deterministic", "prologue_fusion", "emulate_precision_casts")
+FORMAT: str = "vxpu-aoti/1"  # in the cache key: a change here invalidates every package
+NUMERICS_CONFIG: tuple[str, ...] = ("deterministic", "prologue_fusion", "emulate_precision_casts")
 
 
-def clean_cache_strays(cache_dir):
+def clean_cache_strays(cache_dir: str) -> None:
     """Remove temporary files and directories left in cache_dir by dead processes."""
     if not os.path.exists(cache_dir):
         return
@@ -212,21 +213,29 @@ def canonical_code(sub, args_of=None):
     return "\n".join(lines)
 
 
-def _target_device(args):
+@functools.lru_cache(maxsize=16)
+def target_device(device: torch.device) -> str:
+    """Returns the AOTInductor target identity for device (GPU model/capability/CUDA or CPU flags)."""
+    if device.type == "cuda":
+        props = torch.cuda.get_device_properties(device)
+        return f"{props.name} {props.major}.{props.minor} cuda {torch.version.cuda}"
+    try:
+        with open("/proc/cpuinfo", encoding="utf-8") as f:
+            flags = next((line for line in f if line.startswith(("flags", "Features"))), "")
+    except OSError:
+        import platform
+        flags = platform.processor() or platform.machine()
+    return "cpu " + " ".join(sorted(flags.split(":", 1)[-1].split()))
+
+
+def _target_device(args: Sequence[object]) -> str:
     """What a package is compiled for: the GPU (its name, compute
     capability, CUDA version) when it runs on one, else the CPU, which
     inductor compiles for natively (-march=native): its feature flags."""
     for a in args:
         if isinstance(a, torch.Tensor) and a.is_cuda:
-            props = torch.cuda.get_device_properties(a.device)
-            return f"{props.name} {props.major}.{props.minor} cuda {torch.version.cuda}"
-    try:
-        with open("/proc/cpuinfo") as f:
-            flags = next((line for line in f if line.startswith(("flags", "Features"))), "")
-    except OSError:
-        import platform
-        flags = platform.processor()
-    return "cpu " + " ".join(sorted(flags.split(":", 1)[-1].split()))
+            return target_device(a.device)
+    return target_device(torch.device("cpu"))
 
 
 def cache_key(sub, args, extra="", code=None):

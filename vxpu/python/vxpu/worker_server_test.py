@@ -2242,6 +2242,304 @@ class TestWorkerServicerGRPC(unittest.TestCase):
             self.assertEqual(init_calls, [])
             self.assertFalse(os.path.exists(os.path.join(cpu_pkg_dir, "xla")))
 
+    @staticmethod
+    def _run_define_aoti_calls(
+        package_dir: str,
+        ops_list: list[worker_pb2.FunctionOp],
+        output_slots: list[int],
+        inputs_seq: list[torch.Tensor],
+        *,
+        name: str = "aoti_scale",
+        device_str: str = "cpu",
+    ) -> list[torch.Tensor]:
+        srv, servicer = worker_server.create_server(
+            device=device_str, keep_alive_s=0, package_dir=package_dir
+        )
+        port = srv.add_insecure_port("127.0.0.1:0")
+        srv.start()
+        channel = grpc.insecure_channel(f"127.0.0.1:{port}")
+        try:
+            stub = worker_pb2_grpc.TensorWorkerStub(channel)
+            sid = stub.CreateSession(
+                worker_pb2.CreateSessionRequest(device=device_str)
+            ).session_id
+            fn_h = stub.DefineFunction(
+                worker_pb2.DefineFunctionRequest(
+                    session_id=sid,
+                    name=name,
+                    num_inputs=1,
+                    ops=ops_list,
+                    output_slots=output_slots,
+                    compile=True,
+                )
+            ).handle
+            results: list[torch.Tensor] = []
+            for x in inputs_seq:
+                in_h = stub.PutTensor(
+                    worker_pb2.PutTensorRequest(
+                        session_id=sid,
+                        shape=list(x.shape),
+                        dtype=worker_server.dtype_to_name(x.dtype),
+                        data=worker_server.tensor_to_bytes(x),
+                    )
+                ).tensor.handle
+                out_h = stub.CallFunction(
+                    worker_pb2.CallFunctionRequest(
+                        session_id=sid, handle=fn_h, input_handles=[in_h]
+                    )
+                ).outputs[0].handle
+                got = stub.GetTensor(worker_pb2.GetTensorRequest(session_id=sid, handle=out_h))
+                results.append(
+                    worker_server.bytes_to_tensor(
+                        got.data, list(got.tensor.shape), got.tensor.dtype, torch.device("cpu")
+                    )
+                )
+            return results
+        finally:
+            channel.close()
+            srv.stop(grace=1)
+            servicer.close()
+
+    def test_define_function_persistent_aoti_package_cache_and_fallback(self) -> None:
+        scale_ops = [
+            worker_pb2.FunctionOp(
+                op="aten.mul.Scalar",
+                args=[worker_pb2.OpArg(value_slot=0), worker_pb2.OpArg(float_val=3.5)],
+            ),
+            worker_pb2.FunctionOp(
+                op="aten.add.Scalar",
+                args=[worker_pb2.OpArg(value_slot=1), worker_pb2.OpArg(float_val=2.0)],
+            ),
+        ]
+
+        with tempfile.TemporaryDirectory(prefix="vxpu-define-aoti-") as td:
+            pkg_dir = os.path.join(td, "packages")
+            aoti_dir = os.path.join(pkg_dir, "define_aoti")
+            x1 = torch.tensor([1.0, -2.0, 4.0], dtype=torch.float32)
+            x2 = torch.tensor([0.5, 3.0, -1.5], dtype=torch.float32)
+            x_other = torch.tensor([1.0, 2.0, 3.0, 4.0, 5.0], dtype=torch.float32)
+            base_env = {k: v for k, v in os.environ.items() if k != "VXPU_WORKER_DEFINE_AOTI"}
+            aoti_env = dict(base_env, VXPU_WORKER_DEFINE_AOTI="1")
+
+            # 1. Invalid VXPU_WORKER_DEFINE_AOTI fails at servicer startup, not per RPC;
+            # default off keeps Inductor behavior and writes no define_aoti files.
+            with (
+                mock.patch.dict(os.environ, dict(base_env, VXPU_WORKER_DEFINE_AOTI="maybe"), clear=True),
+                self.assertRaises(worker_server.plan.ConfigError),
+            ):
+                worker_server.TensorWorkerServicer(
+                    default_device="cpu", keep_alive_s=0, package_dir=pkg_dir
+                )
+            with (
+                mock.patch.dict(os.environ, base_env, clear=True),
+                mock.patch.object(aoti, "compile_package", wraps=aoti.compile_package) as comp_spy,
+            ):
+                torch.testing.assert_close(
+                    self._run_define_aoti_calls(pkg_dir, scale_ops, [2], [x1])[0], x1 * 3.5 + 2.0
+                )
+                self.assertEqual(comp_spy.call_count, 0)
+                self.assertFalse(os.path.exists(aoti_dir))
+
+            # 2. Cold opt-in compile writes one .pt2 under define_aoti and reuses it in memory.
+            with (
+                mock.patch.dict(os.environ, aoti_env, clear=True),
+                mock.patch.object(aoti, "compile_package", wraps=aoti.compile_package) as comp_spy,
+                mock.patch.object(worker_server, "load_compiled_function", wraps=worker_server.load_compiled_function) as load_spy,
+                mock.patch.object(worker_server, "_compile_op_graph", wraps=worker_server._compile_op_graph) as ind_spy,  # pyright: ignore[reportPrivateUsage]
+            ):
+                outs = self._run_define_aoti_calls(pkg_dir, scale_ops, [2], [x1, x2], name="cold_scale")
+                torch.testing.assert_close(outs[0], x1 * 3.5 + 2.0)
+                torch.testing.assert_close(outs[1], x2 * 3.5 + 2.0)
+                self.assertEqual((comp_spy.call_count, load_spy.call_count, ind_spy.call_count), (1, 1, 0))
+                pt2_files = sorted(f for f in os.listdir(aoti_dir) if f.endswith(".pt2"))
+                self.assertEqual(len(pt2_files), 1)
+
+            # 3. Warm reload in a brand-new worker hits the cached .pt2 with zero recompile;
+            # corrupting the cached .pt2 triggers clean rebuild; a new shape compiles a second package.
+            with (
+                mock.patch.dict(os.environ, aoti_env, clear=True),
+                mock.patch.object(torch.export, "export", wraps=torch.export.export) as exp_spy,
+                mock.patch.object(aoti, "compile_package", wraps=aoti.compile_package) as comp_spy,
+                mock.patch.object(worker_server, "load_compiled_function", wraps=worker_server.load_compiled_function) as load_spy,
+                mock.patch.object(worker_server, "_compile_op_graph", wraps=worker_server._compile_op_graph) as ind_spy,  # pyright: ignore[reportPrivateUsage]
+            ):
+                torch.testing.assert_close(
+                    self._run_define_aoti_calls(pkg_dir, scale_ops, [2], [x2], name="warm_scale")[0],
+                    x2 * 3.5 + 2.0,
+                )
+                self.assertEqual((exp_spy.call_count, comp_spy.call_count, load_spy.call_count, ind_spy.call_count), (0, 0, 1, 0))
+                torch.testing.assert_close(
+                    self._run_define_aoti_calls(pkg_dir, scale_ops, [2], [x_other])[0],
+                    x_other * 3.5 + 2.0,
+                )
+                self.assertEqual(comp_spy.call_count, 1)
+                self.assertEqual(len([f for f in os.listdir(aoti_dir) if f.endswith(".pt2")]), 2)
+
+            corrupt_pt2 = os.path.join(aoti_dir, pt2_files[0])
+            with open(corrupt_pt2, "wb") as f:
+                f.write(b"not-a-valid-pt2")
+            with (
+                mock.patch.dict(os.environ, aoti_env, clear=True),
+                mock.patch.object(aoti, "compile_package", wraps=aoti.compile_package) as comp_spy,
+                self.assertLogs("vxpu.worker_server", level="WARNING") as cm,
+            ):
+                torch.testing.assert_close(
+                    self._run_define_aoti_calls(pkg_dir, scale_ops, [2], [x2], name="rebuild_scale")[0],
+                    x2 * 3.5 + 2.0,
+                )
+                self.assertEqual(comp_spy.call_count, 1)
+                self.assertTrue(any("corrupt; rebuilding" in msg for msg in cm.output))
+
+            # 4. Non-AOTI-compatible op logs a warning, falls back cleanly to Inductor, and stays
+            # disabled even when called with a new unseen shape (no repeated export retries).
+            resize_ops = [
+                worker_pb2.FunctionOp(
+                    op="aten.resize_.default",
+                    args=[
+                        worker_pb2.OpArg(value_slot=0),
+                        worker_pb2.OpArg(sequence_val=worker_pb2.OpArgList(items=[worker_pb2.OpArg(int_val=6)])),
+                    ],
+                )
+            ]
+            r1 = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+            r2 = torch.arange(6, 12, dtype=torch.float32).reshape(3, 2)
+            with (
+                mock.patch.dict(os.environ, aoti_env, clear=True),
+                mock.patch.object(torch.export, "export", wraps=torch.export.export) as exp_spy,
+                mock.patch.object(worker_server, "_compile_op_graph", wraps=worker_server._compile_op_graph) as ind_spy,  # pyright: ignore[reportPrivateUsage]
+                self.assertLogs("vxpu.worker_server", level="WARNING") as cm,
+            ):
+                outs_fb = self._run_define_aoti_calls(pkg_dir, resize_ops, [1], [r1, r2], name="resize_fb")
+                torch.testing.assert_close(outs_fb[0], r1.reshape(6))
+                torch.testing.assert_close(outs_fb[1], r2.reshape(6))
+                self.assertEqual((exp_spy.call_count, ind_spy.call_count), (1, 1))
+                self.assertTrue(any("falling back to Inductor" in msg for msg in cm.output))
+
+            # 5. Aliased inputs with overlapping stride-0 views export cleanly without RuntimeError.
+            add_fn = worker_server.compile_function(
+                worker_pb2.DefineFunctionRequest(
+                    name="add_alias_stride0",
+                    num_inputs=2,
+                    ops=[
+                        worker_pb2.FunctionOp(
+                            op="aten.add.Tensor",
+                            args=[worker_pb2.OpArg(value_slot=0), worker_pb2.OpArg(value_slot=1)],
+                        )
+                    ],
+                    output_slots=[2],
+                    compile=True,
+                ),
+                torch.device("cpu"),
+                define_aoti_dir=aoti_dir,
+            )
+            base = torch.tensor([1.0, 2.0, 3.0], dtype=torch.float32)
+            expanded = base.expand(4, 3)
+            with self.assertNoLogs("vxpu.worker_server", level="WARNING"):
+                out_exp = add_fn.execute(
+                    [worker_memory.ResidentTensor(base), worker_memory.ResidentTensor(expanded)]
+                )
+            torch.testing.assert_close(out_exp[0].tensor, base + expanded)
+            add_fn.close()
+
+            # 6. Concurrent compiles of distinct graphs serialize aoti.compile_package so global
+            # inductor_config.aot_inductor.metadata (VXPU_MUTATED_INPUTS) cannot be poisoned.
+            conc_dir = os.path.join(td, "conc_aoti")
+            mut_fn = worker_server.compile_function(
+                worker_pb2.DefineFunctionRequest(
+                    name="conc_mut",
+                    num_inputs=1,
+                    ops=[
+                        worker_pb2.FunctionOp(
+                            op="aten.add_.Scalar",
+                            args=[worker_pb2.OpArg(value_slot=0), worker_pb2.OpArg(float_val=1.0)],
+                        )
+                    ],
+                    output_slots=[1],
+                    compile=True,
+                ),
+                torch.device("cpu"),
+                define_aoti_dir=conc_dir,
+            )
+            pure_fn = worker_server.compile_function(
+                worker_pb2.DefineFunctionRequest(
+                    name="conc_pure",
+                    num_inputs=1,
+                    ops=[
+                        worker_pb2.FunctionOp(
+                            op="aten.mul.Scalar",
+                            args=[worker_pb2.OpArg(value_slot=0), worker_pb2.OpArg(float_val=2.0)],
+                        )
+                    ],
+                    output_slots=[1],
+                    compile=True,
+                ),
+                torch.device("cpu"),
+                define_aoti_dir=conc_dir,
+            )
+            orig_compile = aoti.compile_package
+            in_compile = 0
+            max_concurrent = 0
+            probe_lock = threading.Lock()
+            errors: list[Exception] = []
+
+            def tracking_compile(
+                ep: torch.export.ExportedProgram,
+                pt2_path: str,
+                max_compile_threads: int | None = None,
+            ) -> None:
+                nonlocal in_compile, max_concurrent
+                with probe_lock:
+                    in_compile += 1
+                    max_concurrent = max(max_concurrent, in_compile)
+                try:
+                    time.sleep(0.05)
+                    orig_compile(ep, pt2_path, max_compile_threads)
+                finally:
+                    with probe_lock:
+                        in_compile -= 1
+
+            def run_fn(fn_obj: worker_server._CompiledFunction, val: float) -> None:  # pyright: ignore[reportPrivateUsage]
+                try:
+                    fn_obj.execute([worker_memory.ResidentTensor(torch.full((4,), val))])
+                except Exception as exc:
+                    errors.append(exc)
+
+            with mock.patch.object(aoti, "compile_package", side_effect=tracking_compile):
+                t1 = threading.Thread(target=run_fn, args=(mut_fn, 1.0))
+                t2 = threading.Thread(target=run_fn, args=(pure_fn, 3.0))
+                t1.start()
+                t2.start()
+                t1.join()
+                t2.join()
+            self.assertEqual(errors, [])
+            self.assertEqual(max_concurrent, 1)
+            ro_out = pure_fn.execute([worker_memory.ResidentTensor(torch.ones(4), read_only=True)])
+            torch.testing.assert_close(ro_out[0].tensor, torch.full((4,), 2.0))
+            with self.assertRaises(worker_server._ReadOnlyTensorError):  # pyright: ignore[reportPrivateUsage]
+                mut_fn.execute([worker_memory.ResidentTensor(torch.ones(4), read_only=True)])
+            mut_fn.close()
+            pure_fn.close()
+
+            # 7. XLA/TPU devices bypass AOTInductor and stay on OpenXLA even when opted in.
+            def fake_xla_run(t: torch.Tensor) -> tuple[torch.Tensor]:
+                return (t * 3.5 + 2.0,)
+
+            with mock.patch.object(
+                worker_server.xla_runtime, "compile_module", return_value=fake_xla_run
+            ) as xla_compile:
+                xla_fn = worker_server.compile_function(
+                    worker_pb2.DefineFunctionRequest(
+                        name="xla_scale", num_inputs=1, ops=scale_ops, output_slots=[2], compile=True
+                    ),
+                    torch.device("xla:0"),
+                    define_aoti_dir=aoti_dir,
+                )
+                self.assertEqual(xla_compile.call_count, 1)
+                self.assertIsNotNone(xla_fn._compiled_entry)  # pyright: ignore[reportPrivateUsage]
+                assert xla_fn._compiled_entry is not None  # pyright: ignore[reportPrivateUsage]
+                self.assertEqual(xla_fn._compiled_entry.backend, "openxla")  # pyright: ignore[reportPrivateUsage]
+                self.assertEqual(xla_fn._compiled_entry.define_aoti_dir, "")  # pyright: ignore[reportPrivateUsage]
+
     def test_define_function_many_distinct_compiled_graphs_and_dynamo_cleanup(self) -> None:
         from torch._dynamo import config as dynamo_config, eval_frame as dynamo_eval_frame
         from torch._dynamo.utils import counters
@@ -5089,6 +5387,47 @@ if _has_torch:
                     channel.close()
                     server.stop(grace=1)
                     servicer.close()
+
+        def test_define_function_persistent_aoti_package_cache_cuda(self) -> None:
+            scale_ops = [
+                worker_pb2.FunctionOp(
+                    op="aten.mul.Scalar",
+                    args=[worker_pb2.OpArg(value_slot=0), worker_pb2.OpArg(float_val=3.5)],
+                ),
+                worker_pb2.FunctionOp(
+                    op="aten.add.Scalar",
+                    args=[worker_pb2.OpArg(value_slot=1), worker_pb2.OpArg(float_val=2.0)],
+                ),
+            ]
+            with tempfile.TemporaryDirectory(prefix="vxpu-define-aoti-cuda-") as td:
+                pkg_dir = os.path.join(td, "packages")
+                aoti_dir = os.path.join(pkg_dir, "define_aoti")
+                x1 = torch.tensor([1.0, -2.0, 4.0], dtype=torch.float32)
+                x2 = torch.tensor([0.5, 3.0, -1.5], dtype=torch.float32)
+                aoti_env = dict(os.environ, VXPU_WORKER_DEFINE_AOTI="1")
+
+                with (
+                    mock.patch.dict(os.environ, aoti_env, clear=True),
+                    mock.patch.object(aoti, "compile_package", wraps=aoti.compile_package) as comp_spy,
+                ):
+                    outs1 = TestWorkerServicerGRPC._run_define_aoti_calls(  # pyright: ignore[reportPrivateUsage]
+                        pkg_dir, scale_ops, [2], [x1, x2], name="cuda_scale", device_str="cuda"
+                    )
+                    torch.testing.assert_close(outs1[0], x1 * 3.5 + 2.0)
+                    torch.testing.assert_close(outs1[1], x2 * 3.5 + 2.0)
+                    self.assertEqual(comp_spy.call_count, 1)
+                    self.assertEqual(len([f for f in os.listdir(aoti_dir) if f.endswith(".pt2")]), 1)
+
+                with (
+                    mock.patch.dict(os.environ, aoti_env, clear=True),
+                    mock.patch.object(torch.export, "export", wraps=torch.export.export) as exp_spy,
+                    mock.patch.object(aoti, "compile_package", wraps=aoti.compile_package) as comp_spy,
+                ):
+                    outs2 = TestWorkerServicerGRPC._run_define_aoti_calls(  # pyright: ignore[reportPrivateUsage]
+                        pkg_dir, scale_ops, [2], [x2], name="cuda_scale", device_str="cuda"
+                    )
+                    torch.testing.assert_close(outs2[0], x2 * 3.5 + 2.0)
+                    self.assertEqual((exp_spy.call_count, comp_spy.call_count), (0, 0))
 
 
 @unittest.skipUnless(_has_torch, "requires torch")
