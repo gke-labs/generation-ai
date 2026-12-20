@@ -58,6 +58,7 @@ import zipfile
 import grpc
 import torch
 from torch._C._dynamo.eval_frame import reset_code as _dynamo_reset_code
+from torch._dynamo import mark_static_address as _dynamo_mark_static_address
 from torch._dynamo.code_context import code_context as _dynamo_code_context
 from torch._dynamo.eval_frame import OptimizedModule as _OptimizedModule
 import torch._dynamo.exc as _dynamo_exc
@@ -933,12 +934,111 @@ def _is_compiler_error(exc: Exception) -> bool:
     )
 
 
+def _is_cudagraph_error(exc: Exception) -> bool:
+    """Reports whether exc indicates a CUDA graph capture or replay failure."""
+    msg = str(exc).lower()
+    return (
+        "cudagraph" in msg
+        or "cuda graph" in msg
+        or "stream is capturing" in msg
+        or "stream capture" in msg
+    )
+
+
+def _mark_static_cudagraph_inputs(
+    inputs: Sequence[worker_memory.ResidentTensor],
+    mutated_slots: frozenset[int],
+) -> None:
+    """Marks mutated buffers and read-only weights static so Inductor captures CUDA graphs in place."""
+    for idx, entry in enumerate(inputs):
+        if entry.tensor.device.type != "cuda":
+            continue
+        if entry.read_only or idx in mutated_slots:
+            _dynamo_mark_static_address(entry.tensor, guard=False)
+
+
+def _clone_cudagraph_outputs(
+    raw_outputs: Sequence[object],
+    inputs: Sequence[worker_memory.ResidentTensor],
+) -> list[object]:
+    """Clones CUDA-graph-owned outputs that do not alias inputs into standard allocator storage."""
+    input_skeys = {
+        skey
+        for entry in inputs
+        if (skey := worker_memory.storage_key(entry.tensor)) is not None
+    }
+    cloned: list[object] = []
+    with torch.no_grad():
+        for value in raw_outputs:
+            if not isinstance(value, torch.Tensor) or value.device.type != "cuda":
+                cloned.append(value)
+                continue
+            skey = worker_memory.storage_key(value)
+            if skey is None or skey in input_skeys:
+                cloned.append(value)
+                continue
+            cloned.append(value.clone())
+    return cloned
+
+
+_CUDA_GRAPH_LOCKS_GUARD = threading.Lock()
+_CUDA_GRAPH_DEVICE_LOCKS: dict[int, threading.Lock] = {}
+
+
+def _cuda_graph_device_lock(device: torch.device) -> threading.Lock:
+    """Returns the process-wide CUDA graph serialization lock for device."""
+    idx = (
+        device.index
+        if ":" in str(device)
+        else (torch.cuda.current_device() if torch.cuda.is_available() else 0)
+    )
+    with _CUDA_GRAPH_LOCKS_GUARD:
+        lock = _CUDA_GRAPH_DEVICE_LOCKS.get(idx)
+        if lock is None:
+            lock = threading.Lock()
+            _CUDA_GRAPH_DEVICE_LOCKS[idx] = lock
+        return lock
+
+
+def _invoke_compiled(
+    graph: _CompiledOpGraph,
+    device: torch.device,
+    inputs: Sequence[worker_memory.ResidentTensor],
+    mutated_slots: frozenset[int],
+) -> Sequence[object]:
+    """Executes graph on inputs, serializing CUDA graph steps and cloning graph-owned outputs."""
+    if graph.cuda_graphs:
+        with _cuda_graph_device_lock(device):
+            _mark_static_cudagraph_inputs(inputs, mutated_slots)
+            torch.compiler.cudagraph_mark_step_begin()
+            with torch.no_grad():
+                raw_out = graph.compiled(*(e.tensor for e in inputs))
+            raw_outputs: Sequence[object] = (
+                raw_out if (_is_object_tuple(raw_out) or _is_object_list(raw_out)) else (raw_out,)
+            )
+            cloned = _clone_cudagraph_outputs(raw_outputs, inputs)
+            del raw_out, raw_outputs
+            return cloned
+    use_xla_barrier = graph.backend == "openxla"
+    # Materialize pending lazy XLA IR inputs before entering OpenXLA and
+    # submit the compiled HLO step afterward so surrounding eager ops do
+    # not alter the graph signature and trigger recompilation.
+    if use_xla_barrier:
+        xla_step_barrier(wait=False)
+    with torch.no_grad():
+        raw_out = graph.compiled(*(e.tensor for e in inputs))
+    if use_xla_barrier:
+        xla_step_barrier(wait=False)
+    return raw_out if (_is_object_tuple(raw_out) or _is_object_list(raw_out)) else (raw_out,)
+
+
 @dataclass(frozen=True)
 class _CompiledOpGraph:
     """Result of compiling a DefineFunction op graph."""
 
     compiled: Callable[..., object]
     backend: str
+    cuda_graphs: bool = False
     forward_code: types.CodeType | None = None
     linecache_key: str | None = None
 
@@ -951,21 +1051,25 @@ def _new_aoti_package_list() -> list[CompiledPackageFunction]:
     return []
 
 
+def _new_retired_code_list() -> list[tuple[types.CodeType, str | None]]:
+    return []
+
+
 @dataclass
 class _CompiledGraphCacheEntry:
     """Shared compiled op-graph callable cached across TensorWorker sessions."""
 
     key: tuple[str, str]
-    compiled: Callable[..., object] | None
-    backend: str
-    forward_code: types.CodeType | None = None
-    linecache_key: str | None = None
+    graph: _CompiledOpGraph | None
     define_aoti_dir: str = ""
     inductor_cache_dir: str = ""
     aoti_packages: OrderedDict[str, CompiledPackageFunction] = field(
         default_factory=_new_aoti_package_map
     )
     aoti_retired: list[CompiledPackageFunction] = field(default_factory=_new_aoti_package_list)
+    retired_codes: list[tuple[types.CodeType, str | None]] = field(
+        default_factory=_new_retired_code_list
+    )
     aoti_active: int = 0
     aoti_disabled: bool = False
     aoti_kernel_digest: str = ""
@@ -976,29 +1080,43 @@ class _CompiledGraphCacheEntry:
     _holders: int = 1
 
     @property
+    def backend(self) -> str:
+        """Returns the active compilation backend name for diagnostics."""
+        if self.graph is not None:
+            return self.graph.backend
+        return "aoti" if self.define_aoti_dir else ""
+
+    @property
     def is_active(self) -> bool:
         """Reports whether this entry can still execute via AOTInductor or Inductor/OpenXLA."""
-        return self.compiled is not None or bool(self.define_aoti_dir)
+        return self.graph is not None or bool(self.define_aoti_dir)
 
     def acquire_holder(self) -> None:
         """Records an additional cache or _CompiledFunction holder for this entry."""
         with self._ref_lock:
             self._holders += 1
 
+    def retire_graph_code(self, graph: _CompiledOpGraph | None) -> None:
+        """Schedules graph's Dynamo code object for release once all entry holders leave."""
+        if graph is None or graph.forward_code is None:
+            return
+        with self._ref_lock:
+            self.retired_codes.append((graph.forward_code, graph.linecache_key))
+
     def release_holder(self) -> None:
         """Drops one holder and releases Dynamo and AOTInductor state when the last holder leaves."""
-        code: types.CodeType | None = None
-        linecache_key: str | None = None
+        codes_to_release: list[tuple[types.CodeType, str | None]] = []
         aoti_packages: list[CompiledPackageFunction] = []
         with self._ref_lock:
             self._holders -= 1
             if self._holders != 0:
                 return
-            code = self.forward_code
-            linecache_key = self.linecache_key
-            self.forward_code = None
-            self.linecache_key = None
-            self.compiled = None
+            graph = self.graph
+            if graph is not None and graph.forward_code is not None:
+                codes_to_release.append((graph.forward_code, graph.linecache_key))
+            codes_to_release.extend(self.retired_codes)
+            self.retired_codes.clear()
+            self.graph = None
             self.warmed = False
             self.define_aoti_dir = ""
             self.aoti_disabled = False
@@ -1008,7 +1126,7 @@ class _CompiledGraphCacheEntry:
             self.on_invalidate = None
         for pkg in aoti_packages:
             pkg.close()
-        if code is not None:
+        for code, linecache_key in codes_to_release:
             _release_compiled_code(code, linecache_key=linecache_key)
 
     def invalidate(self) -> None:
@@ -1018,7 +1136,11 @@ class _CompiledGraphCacheEntry:
         release_holder() sees zero active holders so in-flight CallFunction
         executions on other sessions cannot race with cleanup.
         """
-        self.compiled = None
+        with self._ref_lock:
+            old_graph = self.graph
+            if old_graph is not None and old_graph.forward_code is not None:
+                self.retired_codes.append((old_graph.forward_code, old_graph.linecache_key))
+            self.graph = None
         self.warmed = False
         self.define_aoti_dir = ""
         cb = self.on_invalidate
@@ -1042,8 +1164,7 @@ def _build_compiled_graph_entry(
     if active_aoti_dir:
         return _CompiledGraphCacheEntry(
             key=key,
-            compiled=None,
-            backend="aoti",
+            graph=None,
             define_aoti_dir=active_aoti_dir,
             inductor_cache_dir=inductor_cache_dir,
             on_invalidate=on_invalidate,
@@ -1060,10 +1181,8 @@ def _build_compiled_graph_entry(
         return None
     return _CompiledGraphCacheEntry(
         key=key,
-        compiled=compiled_graph.compiled,
-        backend=compiled_graph.backend,
-        forward_code=compiled_graph.forward_code,
-        linecache_key=compiled_graph.linecache_key,
+        graph=compiled_graph,
+        inductor_cache_dir=inductor_cache_dir,
         on_invalidate=on_invalidate,
         _holders=holders,
     )
@@ -1375,6 +1494,117 @@ class _CompiledFunction:
         self._compiled_succeeded = True
         return outputs
 
+    def _can_fallback_compiled(
+        self, exc: Exception, *, already_warmed: bool, cuda_graphs: bool
+    ) -> bool:
+        if not self.mutates_input_slots:
+            return True
+        if not (self._compiled_succeeded or already_warmed):
+            return True
+        if _is_compiler_error(exc):
+            return True
+        return cuda_graphs and _is_cudagraph_error(exc)
+
+    def _wrap_compiled_outputs(
+        self,
+        raw_outputs: Sequence[object],
+        inputs: Sequence[worker_memory.ResidentTensor],
+    ) -> list[worker_memory.ResidentTensor]:
+        self._compiled_succeeded = True
+        return _wrap_package_outputs(
+            self.name or "<unnamed>",
+            self.num_outputs,
+            raw_outputs,
+            inputs,
+            self.output_input_aliases,
+        )
+
+    def _fallback_to_eager(
+        self,
+        entry: _CompiledGraphCacheEntry,
+        inputs: Sequence[worker_memory.ResidentTensor],
+        exc: Exception,
+        *,
+        already_warmed: bool,
+    ) -> list[worker_memory.ResidentTensor]:
+        if not self._can_fallback_compiled(exc, already_warmed=already_warmed, cuda_graphs=False):
+            raise exc
+        outputs = execute_function(self, inputs)
+        _LOG.warning(
+            "DefineFunction compiled execution failed; falling back to eager execution "
+            "function=%s device=%s backend=%s error=%s",
+            self.name or "<unnamed>",
+            self.device,
+            entry.backend,
+            exc,
+        )
+        self._detach_compiled_entry()
+        return outputs
+
+    def _fallback_from_cuda_graphs_locked(
+        self,
+        entry: _CompiledGraphCacheEntry,
+        inputs: Sequence[worker_memory.ResidentTensor],
+        mutated_slots: frozenset[int],
+        exc: Exception,
+        *,
+        already_warmed: bool,
+    ) -> list[worker_memory.ResidentTensor]:
+        if not self._can_fallback_compiled(exc, already_warmed=already_warmed, cuda_graphs=True):
+            raise exc
+        current = entry.graph
+        if current is None:
+            self._detach_compiled_entry()
+            return execute_function(self, inputs)
+        if not current.cuda_graphs:
+            # Another thread already downgraded and warmed this shared entry.
+            try:
+                raw_outputs = _invoke_compiled(current, self.device, inputs, mutated_slots)
+            except Exception as retry_exc:
+                outputs = self._fallback_to_eager(
+                    entry, inputs, retry_exc, already_warmed=entry.warmed
+                )
+                entry.invalidate()
+                return outputs
+            entry.warmed = True
+            return self._wrap_compiled_outputs(raw_outputs, inputs)
+
+        fallback_graph = _compile_op_graph(
+            self,
+            self.device,
+            inductor_cache_dir=entry.inductor_cache_dir,
+            cuda_graphs=False,
+        )
+        if fallback_graph is None:
+            outputs = execute_function(self, inputs)
+            self._detach_compiled_entry()
+            entry.invalidate()
+            return outputs
+        # Warm the replacement graph before publishing so concurrent warm
+        # readers never trace an unwarmed callable or see a torn graph/flag.
+        try:
+            raw_outputs = _invoke_compiled(fallback_graph, self.device, inputs, mutated_slots)
+        except Exception as fallback_exc:
+            if fallback_graph.forward_code is not None:
+                _release_compiled_code(
+                    fallback_graph.forward_code,
+                    linecache_key=fallback_graph.linecache_key,
+                )
+            outputs = self._fallback_to_eager(entry, inputs, fallback_exc, already_warmed=False)
+            entry.invalidate()
+            return outputs
+        entry.retire_graph_code(current)
+        entry.graph = fallback_graph
+        entry.warmed = True
+        _LOG.warning(
+            "DefineFunction CUDA graph execution failed; falling back to Inductor without CUDA graphs "
+            "function=%s device=%s error=%s",
+            self.name or "<unnamed>",
+            self.device,
+            exc,
+        )
+        return self._wrap_compiled_outputs(raw_outputs, inputs)
+
     def _execute_compiled(
         self,
         entry: _CompiledGraphCacheEntry,
@@ -1384,96 +1614,55 @@ class _CompiledFunction:
             aoti_outputs = self._try_execute_aoti(entry, inputs)
             if aoti_outputs is not None:
                 return aoti_outputs
-            if entry.compiled is None:
+            if entry.graph is None:
                 with entry.lock:
-                    if entry.compiled is None and entry.define_aoti_dir:
+                    if entry.graph is None and entry.define_aoti_dir:
                         compiled_graph = _compile_op_graph(
                             self, self.device, inductor_cache_dir=entry.inductor_cache_dir
                         )
-                        if compiled_graph is not None:
-                            entry.compiled = compiled_graph.compiled
-                            entry.backend = compiled_graph.backend
-                            entry.forward_code = compiled_graph.forward_code
-                            entry.linecache_key = compiled_graph.linecache_key
-                        else:
+                        if compiled_graph is None:
                             self._detach_compiled_entry()
                             return execute_function(self, inputs)
+                        entry.graph = compiled_graph
 
-        def _fallback(exc: Exception, *, already_warmed: bool) -> list[worker_memory.ResidentTensor]:
-            if (
-                (self._compiled_succeeded or already_warmed)
-                and self.mutates_input_slots
-                and not _is_compiler_error(exc)
-            ):
-                raise exc
-            outputs = execute_function(self, inputs)
-            _LOG.warning(
-                "DefineFunction compiled execution failed; falling back to eager execution "
-                "function=%s device=%s backend=%s error=%s",
-                self.name or "<unnamed>",
-                self.device,
-                entry.backend,
-                exc,
-            )
-            self._detach_compiled_entry()
-            return outputs
-
-        use_xla_barrier = entry.backend == "openxla"
-
-        def _invoke(compiled: Callable[..., object]) -> object:
-            # Materialize pending lazy XLA IR inputs before entering OpenXLA and
-            # submit the compiled HLO step afterward so surrounding eager ops do
-            # not alter the graph signature and trigger recompilation.
-            if use_xla_barrier:
-                xla_step_barrier(wait=False)
-            with torch.no_grad():
-                out = compiled(*(e.tensor for e in inputs))
-            if use_xla_barrier:
-                xla_step_barrier(wait=False)
-            return out
-
-        ran_cold = False
-        raw_out: object = None
+        mutated_slots = frozenset(self.mutates_input_slots)
         if not entry.warmed:
             with entry.lock:
-                compiled = entry.compiled
-                if compiled is None:
+                graph = entry.graph
+                if graph is None:
                     self._detach_compiled_entry()
                     return execute_function(self, inputs)
                 if not entry.warmed:
                     try:
-                        raw_out = _invoke(compiled)
+                        raw_outputs = _invoke_compiled(graph, self.device, inputs, mutated_slots)
                     except Exception as exc:
-                        outputs = _fallback(exc, already_warmed=False)
+                        if graph.cuda_graphs:
+                            return self._fallback_from_cuda_graphs_locked(
+                                entry, inputs, mutated_slots, exc, already_warmed=False
+                            )
+                        outputs = self._fallback_to_eager(entry, inputs, exc, already_warmed=False)
                         entry.invalidate()
                         return outputs
                     entry.warmed = True
-                    ran_cold = True
+                    return self._wrap_compiled_outputs(raw_outputs, inputs)
 
-        if not ran_cold:
-            compiled = entry.compiled
-            if compiled is None:
-                self._detach_compiled_entry()
-                return execute_function(self, inputs)
-            try:
-                raw_out = _invoke(compiled)
-            except Exception as exc:
-                outputs = _fallback(exc, already_warmed=True)
+        graph = entry.graph
+        if graph is None:
+            self._detach_compiled_entry()
+            return execute_function(self, inputs)
+        try:
+            raw_outputs = _invoke_compiled(graph, self.device, inputs, mutated_slots)
+        except Exception as exc:
+            if graph.cuda_graphs:
                 with entry.lock:
-                    entry.invalidate()
-                return outputs
-
-        self._compiled_succeeded = True
-        raw_outputs: Sequence[object] = (
-            raw_out if (_is_object_tuple(raw_out) or _is_object_list(raw_out)) else (raw_out,)
-        )
-        return _wrap_package_outputs(
-            self.name or "<unnamed>",
-            self.num_outputs,
-            raw_outputs,
-            inputs,
-            self.output_input_aliases,
-        )
+                    return self._fallback_from_cuda_graphs_locked(
+                        entry, inputs, mutated_slots, exc, already_warmed=True
+                    )
+            outputs = self._fallback_to_eager(entry, inputs, exc, already_warmed=True)
+            with entry.lock:
+                entry.invalidate()
+            return outputs
+        return self._wrap_compiled_outputs(raw_outputs, inputs)
 
     def execute_with_prefetch(
         self,
@@ -3003,10 +3192,10 @@ def _compiled_graph_cache_key(
 ) -> tuple[str, str]:
     """Computes a canonical cache key for fn's op graph on device.
 
-    The key covers the device, backend, effective Inductor prologue_fusion
-    setting, input count, operator definitions, and output slots. It excludes
-    session_id and function name so sessions running identical graphs share one
-    compiled callable.
+    The key covers the device, backend, effective Inductor prologue_fusion and
+    CUDA graph settings, input count, operator definitions, and output slots. It
+    excludes session_id and function name so sessions running identical graphs
+    share one compiled callable.
     """
     hasher = hashlib.sha256()
 
@@ -3056,11 +3245,13 @@ def _compiled_graph_cache_key(
             raise TypeError(f"unsupported literal argument type {type(lit).__name__}")
 
     update_str(_compile_backend_for_device(device))
-    prologue_fusion = _effective_inductor_prologue_fusion(
-        device, _inductor_compile_options(device)
-    )
+    compile_options = _inductor_compile_options(device)
+    prologue_fusion = _effective_inductor_prologue_fusion(device, compile_options)
     if prologue_fusion is not None:
         hasher.update(b"P1" if prologue_fusion else b"P0")
+    cuda_graphs = _effective_inductor_cuda_graphs(device, compile_options)
+    if cuda_graphs is not None:
+        hasher.update(b"G1" if cuda_graphs else b"G0")
     hasher.update(struct.pack("!QQ", fn.num_inputs, len(fn.ops)))
     for op in fn.ops:
         update_str(op.op_name)
@@ -3341,20 +3532,35 @@ def _configure_inductor_cache(inductor_cache_dir: str) -> None:
         plan.set_env_if_unset("TORCHINDUCTOR_CACHE_DIR", abs_dir)
 
 
+def _define_cuda_graphs_enabled(device: torch.device) -> bool:
+    """Reports whether opt-in Inductor CUDA graph replay is enabled for device."""
+    if device.type != "cuda":
+        return False
+    return plan.env_flag("VXPU_DEFINE_CUDA_GRAPHS", False)[0]
+
+
 def _inductor_compile_options(
     device: torch.device,
+    *,
+    cuda_graphs: bool | None = None,
 ) -> dict[str, str | int | bool | Callable[..., object]] | None:
     """Returns per-compile Inductor config overrides for device, or None.
 
     On CUDA, enables prologue_fusion unless TORCHINDUCTOR_PROLOGUE_FUSION sets
-    an explicit override, matching compiled serving segments. Leaves CPU
-    compilation on Inductor's defaults.
+    an explicit override, matching compiled serving segments. Enables
+    triton.cudagraphs when VXPU_DEFINE_CUDA_GRAPHS is set or when cuda_graphs is
+    explicitly provided. Leaves CPU compilation on Inductor's defaults.
     """
     if device.type != "cuda":
         return None
-    if plan.env_text("TORCHINDUCTOR_PROLOGUE_FUSION", "")[0]:
-        return None
-    return {"prologue_fusion": True}
+    options: dict[str, str | int | bool | Callable[..., object]] = {}
+    if not plan.env_text("TORCHINDUCTOR_PROLOGUE_FUSION", "")[0]:
+        options["prologue_fusion"] = True
+    if cuda_graphs is not None:
+        options["triton.cudagraphs"] = cuda_graphs
+    elif _define_cuda_graphs_enabled(device):
+        options["triton.cudagraphs"] = True
+    return options or None
 
 
 def _effective_inductor_prologue_fusion(
@@ -3369,6 +3575,20 @@ def _effective_inductor_prologue_fusion(
     import torch._inductor.config as inductor_config
 
     return bool(inductor_config.prologue_fusion)
+
+
+def _effective_inductor_cuda_graphs(
+    device: torch.device,
+    options: Mapping[str, object] | None,
+) -> bool | None:
+    """Returns the effective Inductor triton.cudagraphs setting for CUDA, or None."""
+    if _compile_backend_for_device(device) != "inductor" or device.type != "cuda":
+        return None
+    if options is not None and "triton.cudagraphs" in options:
+        return bool(options["triton.cudagraphs"])
+    import torch._inductor.config as inductor_config
+
+    return bool(inductor_config.triton.cudagraphs)
 
 
 def _resolve_xla_cache_dir(package_dir: str, xla_cache_dir: str = "") -> str:
@@ -3401,12 +3621,14 @@ def _compile_op_graph(
     inductor_cache_dir: str = "",
     xla_cache_dir: str = "",
     torchtpu_cache_dir: str = "",
+    cuda_graphs: bool | None = None,
 ) -> _CompiledOpGraph | None:
     """Compiles a DefineFunction op graph for CPU/CUDA Inductor, TorchTPU, or OpenXLA.
 
-    Uses Inductor without fixed-address CUDA graphs so dynamic tensor handles
-    never alias across calls. On CUDA, enables prologue_fusion via per-compile
-    options unless TORCHINDUCTOR_PROLOGUE_FUSION overrides it. Returns None on
+    On CUDA, enables prologue_fusion via per-compile options unless
+    TORCHINDUCTOR_PROLOGUE_FUSION overrides it, and enables Inductor CUDA graph
+    replay (triton.cudagraphs) when VXPU_DEFINE_CUDA_GRAPHS is set unless
+    cuda_graphs=False requests a non-cudagraph fallback. Returns None on
     compilation failure so CallFunction falls back cleanly to eager execution.
     """
     if not fn.ops:
@@ -3415,6 +3637,7 @@ def _compile_op_graph(
     if not backend_name:
         return None
     module: _OpGraphModule | None = None
+    use_cuda_graphs = False
     try:
         module = _build_op_graph_module(fn)
         if backend_name == "openxla":
@@ -3425,7 +3648,8 @@ def _compile_op_graph(
             compiled = torchtpu_runtime.compile_module(module)
         else:
             _configure_inductor_cache(inductor_cache_dir)
-            compile_options = _inductor_compile_options(device)
+            compile_options = _inductor_compile_options(device, cuda_graphs=cuda_graphs)
+            use_cuda_graphs = bool(_effective_inductor_cuda_graphs(device, compile_options))
             if compile_options is not None:
                 compiled = torch.compile(
                     module, backend="inductor", fullgraph=True, options=compile_options
@@ -3446,15 +3670,42 @@ def _compile_op_graph(
         return _CompiledOpGraph(
             compiled=compiled,
             backend=backend_name,
+            cuda_graphs=use_cuda_graphs,
             forward_code=forward_code,
             linecache_key=linecache_key,
         )
+    except plan.ConfigError:
+        if module is not None:
+            _release_compiled_code(
+                module.forward_code,
+                linecache_key=module.graph_linecache_key,
+            )
+        raise
     except Exception as exc:
         if module is not None:
             _release_compiled_code(
                 module.forward_code,
                 linecache_key=module.graph_linecache_key,
             )
+        if use_cuda_graphs and cuda_graphs is None:
+            fallback = _compile_op_graph(
+                fn,
+                device,
+                inductor_cache_dir=inductor_cache_dir,
+                xla_cache_dir=xla_cache_dir,
+                torchtpu_cache_dir=torchtpu_cache_dir,
+                cuda_graphs=False,
+            )
+            if fallback is not None:
+                _LOG.warning(
+                    "DefineFunction CUDA graph compilation failed; falling back to Inductor without CUDA graphs "
+                    "function=%s device=%s error=%s",
+                    fn.name or "<unnamed>",
+                    device,
+                    exc,
+                )
+                return fallback
+            return None
         _LOG.warning(
             "DefineFunction compilation failed; falling back to eager execution "
             "function=%s device=%s backend=%s error=%s",
@@ -3986,6 +4237,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         self._define_aoti_dir: str = _resolve_define_aoti_dir(package_dir)
         if self._define_aoti_dir:
             aoti.clean_cache_strays(self._define_aoti_dir)
+        plan.env_flag("VXPU_DEFINE_CUDA_GRAPHS", False)
         self._modelstore_url: str = modelstore_url
         self._compiled_graph_cache = _CompiledGraphCache(
             max_compiled_functions,

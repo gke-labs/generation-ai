@@ -1041,10 +1041,26 @@ device with PyTorch Inductor on CUDA or CPU, or with OpenXLA on XLA/TPU. On
 CUDA, the worker passes `prologue_fusion=True` in per-compile `torch.compile`
 options unless `TORCHINDUCTOR_PROLOGUE_FUSION` sets an explicit override. That
 folds dequantization into GEMM operand loads for logical quantized op graphs
-without altering CPU or XLA/TPU compilation. `TensorWorkerServicer` caches
-compiled op graphs across sessions in a bounded LRU cache keyed by device,
-effective Inductor `prologue_fusion` setting, and a canonical digest of the
-validated op graph. The digest excludes `session_id` and function `name` so
+without altering CPU or XLA/TPU compilation. When `VXPU_DEFINE_CUDA_GRAPHS=1`
+is set on a CUDA worker, the worker also passes `triton.cudagraphs=True` in
+per-compile `torch.compile` options to enable Inductor CUDA graph replay
+(`reduce-overhead`) alongside `prologue_fusion`. Each CUDA-graph-compiled
+`CallFunction` invocation acquires a per-CUDA-device lock across static-address
+marking (`torch._dynamo.mark_static_address(..., guard=False)` on mutated input
+buffers and read-only weights), `torch.compiler.cudagraph_mark_step_begin()`,
+graph execution, and cloning of non-input-aliasing CUDA outputs into standard
+allocator storage. That serialization prevents concurrent sessions on the same
+GPU from racing on CUDA graph capture or overwriting graph-owned outputs before
+they are cloned while preserving in-place buffer mutations and read-only input
+aliasing. If a compiled function fails CUDA graph compilation or capture, the
+worker compiles and warms a replacement Inductor graph without CUDA graphs
+under the entry lock before swapping it into the cache entry atomically,
+retires the replaced Dynamo code object for release when all holders leave, and
+logs one warning (falling back to eager execution if plain Inductor also fails)
+without failing the session. `TensorWorkerServicer` caches compiled op graphs
+across sessions in a bounded LRU cache keyed by device, effective Inductor
+`prologue_fusion` and `triton.cudagraphs` settings, and a canonical digest of
+the validated op graph. The digest excludes `session_id` and function `name` so
 sessions running identical graphs share one compiled callable. Each cached entry
 serializes its first cold invocation under a per-entry lock so concurrent
 sessions do not race inside lazy tracing. On CUDA and CPU, `TensorWorkerServicer`

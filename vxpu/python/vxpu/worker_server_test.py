@@ -18,7 +18,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 import contextlib
 import gc
 import hashlib
@@ -2274,6 +2274,361 @@ class TestWorkerServicerGRPC(unittest.TestCase):
                 inductor_utils.clear_caches()
                 counters.clear()
 
+    @staticmethod
+    def _cuda_graph_test_requests() -> tuple[
+        worker_pb2.DefineFunctionRequest, worker_pb2.DefineFunctionRequest
+    ]:
+        slot0 = worker_pb2.OpArg(value_slot=0)
+        scale_req = worker_pb2.DefineFunctionRequest(
+            session_id="cuda-graphs-check",
+            name="scale_add",
+            num_inputs=1,
+            ops=[
+                worker_pb2.FunctionOp(op="aten.mul.Scalar", args=[slot0, worker_pb2.OpArg(float_val=2.0)]),
+                worker_pb2.FunctionOp(
+                    op="aten.add.Scalar", args=[worker_pb2.OpArg(value_slot=1), worker_pb2.OpArg(float_val=1.0)]
+                ),
+            ],
+            output_slots=[2],
+            compile=True,
+        )
+        mutate_req = worker_pb2.DefineFunctionRequest(
+            session_id="cuda-graphs-mutate",
+            name="kv_add_inplace",
+            num_inputs=1,
+            ops=[worker_pb2.FunctionOp(op="aten.add_.Scalar", args=[slot0, worker_pb2.OpArg(float_val=1.0)])],
+            output_slots=[1],
+            compile=True,
+        )
+        return scale_req, mutate_req
+
+    @staticmethod
+    def _clean_cuda_graph_env(**overrides: str) -> dict[str, str]:
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("VXPU_DEFINE_CUDA_GRAPHS", "TORCHINDUCTOR_PROLOGUE_FUSION", "VXPU_WORKER_DEFINE_AOTI")
+        }
+        env.update(overrides)
+        return env
+
+    def test_define_function_cuda_graphs_config_and_step_marking(self) -> None:
+        from torch._inductor import config as inductor_config
+
+        scale_req, mutate_req = self._cuda_graph_test_requests()
+        x = torch.tensor([1.0, -2.0, 4.0], dtype=torch.float32)
+        expected = x * 2.0 + 1.0
+        cg_env = self._clean_cuda_graph_env(VXPU_DEFINE_CUDA_GRAPHS="1")
+
+        def _passthrough(mod: torch.nn.Module, **_kwargs: object) -> Callable[..., object]:
+            return lambda *args: mod(*args)
+
+        with (
+            mock.patch.object(inductor_config.triton, "cudagraphs", False),
+            mock.patch.object(torch, "compile", side_effect=_passthrough) as compile_spy,
+            mock.patch.object(torch.compiler, "cudagraph_mark_step_begin") as mark_spy,
+        ):
+            with (
+                mock.patch.dict(os.environ, self._clean_cuda_graph_env(VXPU_DEFINE_CUDA_GRAPHS="maybe"), clear=True),
+                self.assertRaises(worker_server.plan.ConfigError),
+            ):
+                worker_server.TensorWorkerServicer(default_device="cpu", keep_alive_s=0)
+
+            with mock.patch.dict(os.environ, self._clean_cuda_graph_env(), clear=True):
+                fn_off = worker_server.compile_function(scale_req, torch.device("cuda:0"))
+                self.assertEqual(compile_spy.call_args.kwargs.get("options"), {"prologue_fusion": True})
+                assert fn_off._compiled_entry is not None and fn_off._compiled_entry.graph is not None  # pyright: ignore[reportPrivateUsage]
+                self.assertFalse(fn_off._compiled_entry.graph.cuda_graphs)  # pyright: ignore[reportPrivateUsage]
+                key_off = fn_off._compiled_entry.key  # pyright: ignore[reportPrivateUsage]
+                torch.testing.assert_close(fn_off.execute([worker_memory.ResidentTensor(x)])[0].tensor, expected)
+                self.assertEqual(mark_spy.call_count, 0)
+                fn_off.close()
+
+            with mock.patch.dict(os.environ, cg_env, clear=True):
+                fn_on = worker_server.compile_function(scale_req, torch.device("cuda:0"))
+                self.assertEqual(
+                    compile_spy.call_args.kwargs.get("options"),
+                    {"prologue_fusion": True, "triton.cudagraphs": True},
+                )
+                assert fn_on._compiled_entry is not None and fn_on._compiled_entry.graph is not None  # pyright: ignore[reportPrivateUsage]
+                self.assertTrue(fn_on._compiled_entry.graph.cuda_graphs)  # pyright: ignore[reportPrivateUsage]
+                self.assertNotEqual(fn_on._compiled_entry.key, key_off)  # pyright: ignore[reportPrivateUsage]
+                for _ in range(2):
+                    torch.testing.assert_close(fn_on.execute([worker_memory.ResidentTensor(x)])[0].tensor, expected)
+                self.assertEqual(mark_spy.call_count, 2)
+                fn_on.close()
+
+                with mock.patch.dict(os.environ, dict(cg_env, TORCHINDUCTOR_PROLOGUE_FUSION="0"), clear=True):
+                    fn_no_pf = worker_server.compile_function(scale_req, torch.device("cuda:0"))
+                    self.assertEqual(compile_spy.call_args.kwargs.get("options"), {"triton.cudagraphs": True})
+                    fn_no_pf.close()
+
+                mark_spy.reset_mock()
+                fn_cpu = worker_server.compile_function(scale_req, torch.device("cpu"))
+                self.assertIsNone(compile_spy.call_args.kwargs.get("options"))
+                fn_cpu.execute([worker_memory.ResidentTensor(x)])
+                fn_cpu.close()
+
+                fn_ro = worker_server.compile_function(mutate_req, torch.device("cuda:0"))
+                ro_buf = x.clone()
+                with self.assertRaises(worker_server._ReadOnlyTensorError):  # pyright: ignore[reportPrivateUsage]
+                    fn_ro.execute([worker_memory.ResidentTensor(ro_buf, read_only=True)])
+                self.assertEqual(mark_spy.call_count, 0)
+                torch.testing.assert_close(ro_buf, x)
+                fn_ro.close()
+
+                with (
+                    tempfile.TemporaryDirectory(prefix="vxpu-aoti-cg-") as td,
+                    mock.patch.dict(os.environ, dict(cg_env, VXPU_WORKER_DEFINE_AOTI="1"), clear=True),
+                    mock.patch.object(aoti, "target_device", return_value="cuda:sm89"),
+                    mock.patch.object(torch.export, "export", side_effect=RuntimeError("export unsupported")),
+                    self.assertLogs("vxpu.worker_server", level="WARNING"),
+                ):
+                    fn_aoti = worker_server.compile_function(scale_req, torch.device("cuda:0"), define_aoti_dir=td)
+                    torch.testing.assert_close(fn_aoti.execute([worker_memory.ResidentTensor(x)])[0].tensor, expected)
+                    self.assertEqual(mark_spy.call_count, 1)
+                    fn_aoti.close()
+
+    def test_define_function_cuda_graphs_fallback(self) -> None:
+        from torch._inductor import config as inductor_config
+
+        scale_req, mutate_req = self._cuda_graph_test_requests()
+        x = torch.tensor([1.0, -2.0, 4.0], dtype=torch.float32)
+        expected = x * 2.0 + 1.0
+        cg_env = self._clean_cuda_graph_env(VXPU_DEFINE_CUDA_GRAPHS="1")
+        mode = {"kind": "define_fail", "fail_msg": "CUDA error: operation not permitted when stream is capturing"}
+        counts = {"cg": 0, "plain": 0}
+        seen_opts: list[object] = []
+
+        def _compile_stub(
+            mod: torch.nn.Module,
+            *,
+            options: Mapping[str, object] | None = None,
+            **_kwargs: object,
+        ) -> Callable[..., object]:
+            seen_opts.append(options)
+            is_cg = options is not None and options.get("triton.cudagraphs") is True
+            if mode["kind"] == "define_fail" and is_cg:
+                raise RuntimeError("cudagraph compile unsupported")
+            if mode["kind"] == "always_fail":
+                return lambda *_args: (_ for _ in ()).throw(RuntimeError("cudagraph capture boom"))
+
+            def _runner(*args: object) -> object:
+                key = "cg" if is_cg else "plain"
+                counts[key] += 1
+                if mode["kind"] == "warm_fail" and is_cg and counts["cg"] == 2:
+                    raise RuntimeError(mode["fail_msg"])
+                return mod(*args)
+
+            return _runner
+
+        with (
+            mock.patch.object(inductor_config.triton, "cudagraphs", False),
+            mock.patch.dict(os.environ, cg_env, clear=True),
+            mock.patch.object(torch, "compile", side_effect=_compile_stub),
+            mock.patch.object(torch.compiler, "cudagraph_mark_step_begin") as mark_spy,
+            mock.patch.object(
+                worker_server, "_release_compiled_code", wraps=worker_server._release_compiled_code  # pyright: ignore[reportPrivateUsage]
+            ) as release_spy,
+        ):
+            # 1. Define-time CUDA graph compile failure falls back to non-cudagraph Inductor.
+            with self.assertLogs("vxpu.worker_server", level="WARNING") as cm_def:
+                fn_def = worker_server.compile_function(scale_req, torch.device("cuda:0"))
+            self.assertEqual(len(cm_def.output), 1)
+            self.assertEqual(
+                seen_opts,
+                [
+                    {"prologue_fusion": True, "triton.cudagraphs": True},
+                    {"prologue_fusion": True, "triton.cudagraphs": False},
+                ],
+            )
+            assert fn_def._compiled_entry is not None and fn_def._compiled_entry.graph is not None  # pyright: ignore[reportPrivateUsage]
+            self.assertFalse(fn_def._compiled_entry.graph.cuda_graphs)  # pyright: ignore[reportPrivateUsage]
+            torch.testing.assert_close(fn_def.execute([worker_memory.ResidentTensor(x)])[0].tensor, expected)
+            self.assertEqual(mark_spy.call_count, 0)
+            fn_def.close()
+
+            # 2. Warm capture failure on a mutating function downgrades once and retires old code.
+            mode["kind"] = "warm_fail"
+            counts["cg"] = counts["plain"] = 0
+            fn_mut = worker_server.compile_function(mutate_req, torch.device("cuda:0"))
+            assert fn_mut._compiled_entry is not None and fn_mut._compiled_entry.graph is not None  # pyright: ignore[reportPrivateUsage]
+            old_code = (lambda: None).__code__
+            fn_mut._compiled_entry.graph = worker_server._CompiledOpGraph(  # pyright: ignore[reportPrivateUsage]
+                compiled=fn_mut._compiled_entry.graph.compiled,  # pyright: ignore[reportPrivateUsage]
+                backend="inductor",
+                cuda_graphs=True,
+                forward_code=old_code,
+                linecache_key="<retired-cg-test>",
+            )
+            buf = torch.zeros(3, dtype=torch.float32)
+            fn_mut.execute([worker_memory.ResidentTensor(buf)])
+            with self.assertLogs("vxpu.worker_server", level="WARNING") as cm_cap:
+                fn_mut.execute([worker_memory.ResidentTensor(buf)])
+            self.assertEqual(len(cm_cap.output), 1)
+            with self.assertNoLogs("vxpu.worker_server", level="WARNING"):
+                fn_mut.execute([worker_memory.ResidentTensor(buf)])
+            torch.testing.assert_close(buf, torch.full((3,), 3.0))
+            self.assertEqual((counts["cg"], counts["plain"], mark_spy.call_count), (2, 2, 2))
+            fn_mut.close()
+            self.assertIn(old_code, [c.args[0] for c in release_spy.call_args_list])
+
+            # Non-cudagraph warm runtime error on a mutating function still raises without retry.
+            counts["cg"] = 0
+            mode["fail_msg"] = "index out of bounds"
+            fn_err = worker_server.compile_function(mutate_req, torch.device("cuda:0"))
+            buf2 = torch.zeros(3, dtype=torch.float32)
+            fn_err.execute([worker_memory.ResidentTensor(buf2)])
+            with self.assertRaisesRegex(RuntimeError, "index out of bounds"):
+                fn_err.execute([worker_memory.ResidentTensor(buf2)])
+            fn_err.close()
+
+            # 3. If both CUDA-graph and plain Inductor fail at call time, fall back to eager.
+            mode["kind"] = "always_fail"
+            with self.assertLogs("vxpu.worker_server", level="WARNING") as cm_eager:
+                fn_eager = worker_server.compile_function(scale_req, torch.device("cuda:0"))
+                torch.testing.assert_close(fn_eager.execute([worker_memory.ResidentTensor(x)])[0].tensor, expected)
+                self.assertIsNone(fn_eager._compiled_entry)  # pyright: ignore[reportPrivateUsage]
+            self.assertTrue(any("falling back to eager execution" in m for m in cm_eager.output))
+
+    def test_define_function_cuda_graphs_concurrent_serialization_and_fallback(self) -> None:
+        from torch._inductor import config as inductor_config
+
+        scale_req, _ = self._cuda_graph_test_requests()
+        x = torch.tensor([1.0, 2.0, 3.0], dtype=torch.float32)
+        expected = x * 2.0 + 1.0
+        cg_env = self._clean_cuda_graph_env(VXPU_DEFINE_CUDA_GRAPHS="1")
+        orig_clone = worker_server._clone_cudagraph_outputs  # pyright: ignore[reportPrivateUsage]
+
+        with (
+            mock.patch.object(inductor_config.triton, "cudagraphs", False),
+            mock.patch.dict(os.environ, cg_env, clear=True),
+        ):
+            # 1. Independent CUDA-graph functions on cuda:0 serialize mark_step_begin, call, and clone.
+            state_lock = threading.Lock()
+            active = max_active = 0
+            barrier = threading.Barrier(2)
+
+            def _mark_enter() -> None:
+                nonlocal active, max_active
+                with state_lock:
+                    active += 1
+                    max_active = max(max_active, active)
+
+            def _clone_exit(
+                raw_outputs: Sequence[object], inputs: Sequence[worker_memory.ResidentTensor]
+            ) -> list[object]:
+                nonlocal active
+                time.sleep(0.015)
+                res = orig_clone(raw_outputs, inputs)
+                with state_lock:
+                    active -= 1
+                return res
+
+            def _slow_compile(mod: torch.nn.Module, **_kwargs: object) -> Callable[..., object]:
+                return lambda *args: (time.sleep(0.015), mod(*args))[1]
+
+            with (
+                mock.patch.object(torch, "compile", side_effect=_slow_compile),
+                mock.patch.object(torch.compiler, "cudagraph_mark_step_begin", side_effect=_mark_enter),
+                mock.patch.object(worker_server, "_clone_cudagraph_outputs", side_effect=_clone_exit),
+            ):
+                fn_a = worker_server.compile_function(scale_req, torch.device("cuda:0"))
+                fn_b = worker_server.compile_function(scale_req, torch.device("cuda:0"))
+                fn_a.execute([worker_memory.ResidentTensor(x)])
+                fn_b.execute([worker_memory.ResidentTensor(x)])
+                max_active = 0
+                errors: list[BaseException] = []
+
+                def _worker(fn: worker_server._CompiledFunction) -> None:  # pyright: ignore[reportPrivateUsage]
+                    try:
+                        barrier.wait(timeout=5.0)
+                        for _ in range(3):
+                            torch.testing.assert_close(fn.execute([worker_memory.ResidentTensor(x)])[0].tensor, expected)
+                    except BaseException as exc:
+                        errors.append(exc)
+
+                threads = [threading.Thread(target=_worker, args=(fn,)) for fn in (fn_a, fn_b)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(timeout=10.0)
+                fn_a.close()
+                fn_b.close()
+                self.assertEqual((errors, max_active), ([], 1))
+
+            # 2. Concurrent warm capture failures warm the replacement once before atomic publish.
+            cache = worker_server._CompiledGraphCache(4)  # pyright: ignore[reportPrivateUsage]
+            plain_compiles = cg_calls = unwarmed_reads = 0
+            plain_warming = threading.Event()
+            plain_warmed = threading.Event()
+            race_barrier = threading.Barrier(2)
+
+            def _atomic_compile(
+                mod: torch.nn.Module,
+                *,
+                options: Mapping[str, object] | None = None,
+                **_kwargs: object,
+            ) -> Callable[..., object]:
+                nonlocal plain_compiles
+                if options is not None and options.get("triton.cudagraphs") is True:
+                    def _cg_run(*args: object) -> object:
+                        nonlocal cg_calls
+                        cg_calls += 1
+                        if cg_calls == 1:
+                            return mod(*args)
+                        raise RuntimeError("CUDA error: operation not permitted when stream is capturing")
+
+                    return _cg_run
+
+                plain_compiles += 1
+
+                def _plain_run(*args: object) -> object:
+                    nonlocal unwarmed_reads
+                    if not plain_warming.is_set():
+                        plain_warming.set()
+                        time.sleep(0.03)
+                        out = mod(*args)
+                        plain_warmed.set()
+                        return out
+                    if not plain_warmed.is_set():
+                        unwarmed_reads += 1
+                    return mod(*args)
+
+                return _plain_run
+
+            with (
+                mock.patch.object(torch, "compile", side_effect=_atomic_compile),
+                mock.patch.object(torch.compiler, "cudagraph_mark_step_begin"),
+                self.assertLogs("vxpu.worker_server", level="WARNING") as cm_conc,
+            ):
+                fn1 = worker_server.compile_function(scale_req, torch.device("cuda:0"), compiled_cache=cache)
+                fn2 = worker_server.compile_function(scale_req, torch.device("cuda:0"), compiled_cache=cache)
+                torch.testing.assert_close(fn1.execute([worker_memory.ResidentTensor(x)])[0].tensor, expected)
+                conc_errors: list[BaseException] = []
+
+                def _run_after(wait_fn: Callable[[], object], fn: worker_server._CompiledFunction) -> None:  # pyright: ignore[reportPrivateUsage]
+                    try:
+                        wait_fn()
+                        torch.testing.assert_close(fn.execute([worker_memory.ResidentTensor(x)])[0].tensor, expected)
+                    except BaseException as exc:
+                        conc_errors.append(exc)
+
+                threads = [
+                    threading.Thread(target=_run_after, args=(lambda: race_barrier.wait(timeout=5.0), fn1)),
+                    threading.Thread(target=_run_after, args=(lambda: race_barrier.wait(timeout=5.0), fn2)),
+                    threading.Thread(target=_run_after, args=(lambda: self.assertTrue(plain_warming.wait(timeout=5.0)), fn2)),
+                ]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(timeout=10.0)
+                fn1.close()
+                fn2.close()
+                cache.clear()
+                self.assertEqual((conc_errors, plain_compiles, unwarmed_reads), ([], 1, 0))
+            self.assertEqual(len(cm_conc.output), 1)
+
     def test_persistent_xla_hlo_cache(self) -> None:
         events: list[tuple[object, ...]] = []
         init_calls: list[tuple[str, bool]] = []
@@ -2899,8 +3254,8 @@ class TestWorkerServicerGRPC(unittest.TestCase):
                 self.assertIsInstance(fn_obj, worker_server._CompiledFunction)  # pyright: ignore[reportPrivateUsage]
                 assert isinstance(fn_obj, worker_server._CompiledFunction)  # pyright: ignore[reportPrivateUsage]
                 entry = fn_obj._compiled_entry  # pyright: ignore[reportPrivateUsage]
-                assert entry is not None and entry.forward_code is not None
-                return handle, entry.forward_code
+                assert entry is not None and entry.graph is not None and entry.graph.forward_code is not None
+                return handle, entry.graph.forward_code
 
             with self.assertNoLogs("vxpu.worker_server", level="WARNING"):
                 h_fn0, code0 = define_and_call(2.0, "evict_0")
@@ -5617,6 +5972,187 @@ if _has_torch:
                     )
                     torch.testing.assert_close(outs2[0], x2 * 3.5 + 2.0)
                     self.assertEqual((exp_spy.call_count, comp_spy.call_count), (0, 0))
+
+        def test_cuda_define_function_cuda_graphs_kv_cache_replay(self) -> None:
+            """Verifies CUDA Graph replay on a static-shape mutating DefineFunction across calls."""
+            from torch._dynamo.utils import counters
+            from torch._inductor import (
+                config as inductor_config,
+                graph as inductor_graph,
+                utils as inductor_utils,
+            )
+
+            prev_prologue = inductor_config.prologue_fusion
+            prev_cg = inductor_config.triton.cudagraphs
+            cg_env = {
+                k: v
+                for k, v in os.environ.items()
+                if k not in ("TORCHINDUCTOR_CACHE_DIR", "TORCHINDUCTOR_PROLOGUE_FUSION", "VXPU_DEFINE_CUDA_GRAPHS")
+            }
+            cg_env["VXPU_DEFINE_CUDA_GRAPHS"] = "1"
+            observed: list[tuple[bool, bool]] = []
+            orig_run = inductor_graph.GraphLowering.run
+
+            def spy_run(
+                self_graph: inductor_graph.GraphLowering, *args: object, **kwargs: object
+            ) -> object:
+                observed.append(
+                    (bool(inductor_config.triton.cudagraphs), bool(inductor_config.prologue_fusion))
+                )
+                return orig_run(self_graph, *args, **kwargs)  # pyright: ignore[reportArgumentType]
+
+            with tempfile.TemporaryDirectory(prefix="vxpu-cuda-graphs-") as td:
+                server, servicer = worker_server.create_server(
+                    max_workers=2, device="cuda", keep_alive_s=0, inductor_cache_dir=td
+                )
+                port = server.add_insecure_port("127.0.0.1:0")
+                server.start()
+                channel = grpc.insecure_channel(f"127.0.0.1:{port}")
+                try:
+                    stub = worker_pb2_grpc.TensorWorkerStub(channel)
+                    sid = stub.CreateSession(worker_pb2.CreateSessionRequest(device="cuda")).session_id
+
+                    def put(t: torch.Tensor) -> int:
+                        return stub.PutTensor(
+                            worker_pb2.PutTensorRequest(
+                                session_id=sid,
+                                shape=list(t.shape),
+                                dtype=worker_server.dtype_to_name(t.dtype),
+                                data=worker_server.tensor_to_bytes(t),
+                            )
+                        ).tensor.handle
+
+                    def fetch(handle: int) -> torch.Tensor:
+                        got = stub.GetTensor(worker_pb2.GetTensorRequest(session_id=sid, handle=handle))
+                        return worker_server.bytes_to_tensor(
+                            got.data, list(got.tensor.shape), got.tensor.dtype, torch.device("cpu")
+                        )
+
+                    # Static-shape KV-cache update (in-place index_copy_) plus derived output.
+                    ops = [
+                        worker_pb2.FunctionOp(
+                            op="aten.index_copy_.default",
+                            args=[
+                                worker_pb2.OpArg(value_slot=0),
+                                worker_pb2.OpArg(int_val=2),
+                                worker_pb2.OpArg(value_slot=1),
+                                worker_pb2.OpArg(value_slot=2),
+                            ],
+                        ),
+                        worker_pb2.FunctionOp(
+                            op="aten.sum.dim_IntList",
+                            args=[
+                                worker_pb2.OpArg(value_slot=3),
+                                worker_pb2.OpArg(
+                                    sequence_val=worker_pb2.OpArgList(
+                                        items=[worker_pb2.OpArg(int_val=2)]
+                                    )
+                                ),
+                            ],
+                        ),
+                    ]
+
+                    eager_fn = stub.DefineFunction(
+                        worker_pb2.DefineFunctionRequest(
+                            session_id=sid,
+                            name="kv_cache_step_eager",
+                            num_inputs=3,
+                            ops=ops,
+                            output_slots=[3, 4],
+                            compile=False,
+                        )
+                    ).handle
+
+                    cache_init = torch.zeros((1, 2, 8, 16), dtype=torch.float32)
+                    h_cache_eager = put(cache_init)
+                    h_cache_compiled = put(cache_init)
+
+                    steps = 5
+                    step_inputs = [
+                        (
+                            torch.tensor([step], dtype=torch.int64),
+                            torch.arange(1, 33, dtype=torch.float32).reshape(1, 2, 1, 16)
+                            * float(step + 1),
+                        )
+                        for step in range(steps)
+                    ]
+
+                    eager_out_handles: list[int] = []
+                    for pos, val in step_inputs:
+                        resp = stub.CallFunction(
+                            worker_pb2.CallFunctionRequest(
+                                session_id=sid,
+                                handle=eager_fn,
+                                input_handles=[h_cache_eager, put(pos), put(val)],
+                            )
+                        )
+                        eager_out_handles.append(resp.outputs[1].handle)
+
+                    compiled_out_handles: list[int] = []
+                    with (
+                        mock.patch.dict(os.environ, cg_env, clear=True),
+                        mock.patch.object(inductor_graph.GraphLowering, "run", spy_run),
+                        mock.patch.object(
+                            torch.compiler,
+                            "cudagraph_mark_step_begin",
+                            wraps=torch.compiler.cudagraph_mark_step_begin,
+                        ) as mark_spy,
+                    ):
+                        torch.compiler.reset()
+                        inductor_utils.clear_caches()
+                        counters.clear()
+                        inductor_config.prologue_fusion = False
+                        inductor_config.triton.cudagraphs = False
+
+                        compiled_fn = stub.DefineFunction(
+                            worker_pb2.DefineFunctionRequest(
+                                session_id=sid,
+                                name="kv_cache_step_compiled",
+                                num_inputs=3,
+                                ops=ops,
+                                output_slots=[3, 4],
+                                compile=True,
+                            )
+                        ).handle
+                        self.assertFalse(inductor_config.triton.cudagraphs)
+
+                        for pos, val in step_inputs:
+                            resp = stub.CallFunction(
+                                worker_pb2.CallFunctionRequest(
+                                    session_id=sid,
+                                    handle=compiled_fn,
+                                    input_handles=[h_cache_compiled, put(pos), put(val)],
+                                )
+                            )
+                            # Keep every step's output handle alive across later replays.
+                            compiled_out_handles.append(resp.outputs[1].handle)
+
+                        self.assertEqual(mark_spy.call_count, steps)
+
+                    self.assertEqual(observed, [(True, True)])
+                    self.assertEqual(counters["inductor"]["cudagraph_skips"], 0)
+                    for step in range(steps):
+                        torch.testing.assert_close(
+                            fetch(compiled_out_handles[step]),
+                            fetch(eager_out_handles[step]),
+                            rtol=0.0,
+                            atol=0.0,
+                        )
+                    torch.testing.assert_close(
+                        fetch(h_cache_compiled),
+                        fetch(h_cache_eager),
+                        rtol=0.0,
+                        atol=0.0,
+                    )
+                    stub.CloseSession(worker_pb2.CloseSessionRequest(session_id=sid))
+                finally:
+                    inductor_config.prologue_fusion = prev_prologue
+                    inductor_config.triton.cudagraphs = prev_cg
+                    torch.compiler.reset()
+                    inductor_utils.clear_caches()
+                    channel.close()
+                    server.stop(grace=1)
+                    servicer.close()
 
 
 @unittest.skipUnless(_has_torch, "requires torch")
