@@ -625,6 +625,8 @@ type resolvedWorkerSession struct {
 	agentHost string
 	// servingModelKey is the serving instance key to touch on RPC activity, if any.
 	servingModelKey string
+	// device is the target worker device string (for example "cuda:0" or "cpu"), or empty when unknown.
+	device string
 	// isServingSession reports whether the caller passed a routed "modelKey:backendSessionID".
 	isServingSession bool
 }
@@ -670,6 +672,7 @@ func (s *Server) resolveWorkerSession(ctx context.Context, sessionID string) (re
 			backendSessionID: backendSessionID,
 			agentHost:        target.agentHost,
 			servingModelKey:  target.modelKey,
+			device:           s.servingTargetDevice(ctx, target),
 			isServingSession: true,
 		}, nil
 	}
@@ -690,6 +693,7 @@ func (s *Server) resolveWorkerSession(ctx context.Context, sessionID string) (re
 		backendSessionID: sessionID,
 		agentHost:        sess.agentHost,
 		servingModelKey:  sess.servingModelKey,
+		device:           sess.device,
 	}, nil
 }
 
@@ -977,12 +981,39 @@ func (s *Server) Sync(ctx context.Context, req *pb.SyncRequest) (*pb.SyncRespons
 	})
 }
 
-// DefineFunction forwards a straight-line op-graph function definition directly
-// to the session's backend worker.
+// DefineFunction applies sound typed fusion rewrites when supported by the
+// session's target worker hardware and forwards the function definition to the
+// backend worker.
 func (s *Server) DefineFunction(ctx context.Context, req *pb.DefineFunctionRequest) (*pb.DefineFunctionResponse, error) {
-	return forwardSessionRPC(ctx, s, req.GetSessionId(), req, func(r *pb.DefineFunctionRequest, sid string) { r.SessionId = sid }, true, func(c pb.TensorWorkerClient, r *pb.DefineFunctionRequest) (*pb.DefineFunctionResponse, error) {
-		return c.DefineFunction(ctx, r)
-	})
+	sessionID := req.GetSessionId()
+	rs, err := s.resolveWorkerSession(ctx, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	fwd := req
+	if rs.isServingSession {
+		fwd = proto.CloneOf(req)
+		fwd.SessionId = rs.backendSessionID
+	}
+	if rewritten, fused := rewriteDefineFunction(fwd, rs.device); fused > 0 {
+		klog.FromContext(ctx).V(1).Info(
+			"Fused DefineFunction op graph",
+			"session_id", sessionID,
+			"device", rs.device,
+			"name", fwd.GetName(),
+			"fused_ops", fused,
+		)
+		fwd = rewritten
+	}
+	resp, err := rs.client.DefineFunction(ctx, fwd)
+	if err != nil {
+		if status.Code(err) == codes.NotFound {
+			rs.onNotFound(ctx, s, sessionID)
+		}
+		return nil, err
+	}
+	rs.touch(s)
+	return resp, nil
 }
 
 // workerPackageKeyPattern validates compiled package keys before staging or

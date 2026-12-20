@@ -1298,7 +1298,19 @@ dead-pod sessions. Local `--agent` development mode keeps sessions in memory
 without requiring a Kubernetes API server. The router forwards `PutTensor`,
 `GetTensor`, `RunOp`, `RunOps`, `FreeTensors`, `Sync`, `DefineFunction`, `CallFunction`,
 `FreeFunctions`, `GetSessionStats`, and `CloseSession` directly over a pooled
-gRPC connection, using mTLS when configured. For routed serving session IDs
+gRPC connection, using mTLS when configured. Before forwarding `DefineFunction`,
+the router runs a sound, shape- and dtype-checked Go fusion pass when
+`DefineFunctionRequest.slot_meta` is present and `kernel_catalog.json` provides
+a non-reference kernel body for the session's target device. It currently fuses
+residual addition (`aten.add.Tensor` with matching shapes, matching dtypes, and
+`alpha == 1`) feeding RMSNorm (`aten.rms_norm.default`) into
+`vxpu.fused_add_rmsnorm.default` (`unpack_outputs=2`), allowing reordering only
+across an explicit allowlist of known-pure intervening ops and leaving untyped
+or unsupported graphs untouched. Because `slot_meta` is advisory and
+`CallFunction` does not re-check it at runtime, mislabeled graphs rely on
+`validate_fused_add_rmsnorm_args` failing closed with `ValueError` at runtime,
+and hoisting RMSNorm across pure intervening ops can shift runtime error
+ordering. For routed serving session IDs
 (`modelKey:backendSessionID`), `GetSessionStats` dispatches directly to the
 serving executor's `TensorWorker` endpoint without querying Kubernetes
 `WorkerSession` objects. For `LoadModelWeights`, the router resolves the
