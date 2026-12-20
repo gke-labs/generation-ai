@@ -34,7 +34,7 @@ import threading
 
 import torch
 
-from . import xla_runtime
+from . import torchtpu_runtime, xla_runtime
 
 HandleKey = tuple[str, int]
 StorageKey = tuple[torch.device, int]
@@ -220,7 +220,7 @@ def _entry_tier(entry: _HandleEntry) -> Tier:
 
 def is_swappable_device(device: torch.device) -> bool:
     """Reports whether tensors on device support tiered swapping."""
-    return device.type in ("cuda", "cpu", "xla")
+    return device.type in ("cuda", "cpu", "xla", "tpu")
 
 
 def supports_storage_key(device: torch.device) -> bool:
@@ -278,6 +278,8 @@ def _copy_to_host(tensor: torch.Tensor) -> torch.Tensor:
         return src.contiguous()
     if src.device.type == "xla":
         xla_runtime.sync(wait=True)
+    elif src.device.type == "tpu":
+        torchtpu_runtime.sync(src.device)
     return src.to(device="cpu").contiguous()
 
 
@@ -909,7 +911,10 @@ class TensorMemoryManager:
                         self._touch_shared_locked(entry.shared)
                     else:
                         self._touch_entry_locked(entry)
-                elif tier in (Tier.HOST, Tier.DISK, Tier.BLOB) and entry.device.type != "xla":
+                elif tier in (Tier.HOST, Tier.DISK, Tier.BLOB) and entry.device.type not in (
+                    "xla",
+                    "tpu",
+                ):
                     to_prefetch.append((h, entry.key))
             if to_prefetch and self._config.prefetch_ops > 0 and not self._closed:
                 if self._prefetch_executor is None:

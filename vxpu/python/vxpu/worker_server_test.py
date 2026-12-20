@@ -1902,8 +1902,9 @@ class TestWorkerServicerGRPC(unittest.TestCase):
                 *,
                 inductor_cache_dir: str = "",
                 xla_cache_dir: str = "",
+                torchtpu_cache_dir: str = "",
             ) -> worker_server._CompiledOpGraph:  # pyright: ignore[reportPrivateUsage]
-                del inductor_cache_dir, xla_cache_dir
+                del inductor_cache_dir, xla_cache_dir, torchtpu_cache_dir
 
                 def _run(x: torch.Tensor) -> tuple[torch.Tensor]:
                     return (x,)

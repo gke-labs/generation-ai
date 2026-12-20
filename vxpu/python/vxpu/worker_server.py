@@ -65,7 +65,19 @@ from torch.export.graph_signature import InputKind, OutputKind, TensorArgument
 from torch.fx.node import Argument as FxArgument
 from torch.utils import _pytree as pytree
 
-from . import aoti, modelstore, mtls, plan, rehydrate, worker_memory, worker_pb2, worker_pb2_grpc, worker_stats, xla_runtime
+from . import (
+    aoti,
+    modelstore,
+    mtls,
+    plan,
+    rehydrate,
+    torchtpu_runtime,
+    worker_memory,
+    worker_pb2,
+    worker_pb2_grpc,
+    worker_stats,
+    xla_runtime,
+)
 
 _LOG = logging.getLogger(__name__)
 MAX_MESSAGE_BYTES: int = 1024 * 1024 * 1024
@@ -126,17 +138,22 @@ def sync_device(device: torch.device, *, wait: bool = True) -> None:
     """Triggers an execution barrier on device when required by its backend.
 
     On XLA/TPU sessions, passes wait directly to xla_runtime.sync so wait=False
-    issues a non-blocking step barrier. On CUDA sessions, synchronizes only
-    when wait is True so non-blocking barriers do not stall the caller.
+    issues a non-blocking step barrier. On CUDA and TorchTPU sessions,
+    synchronizes only when wait is True so non-blocking barriers do not stall
+    the caller.
     """
     if device.type == "xla":
         xla_runtime.sync(wait=wait)
+    elif wait and device.type == "tpu":
+        torchtpu_runtime.sync(device)
     elif wait and device.type == "cuda" and torch.cuda.is_available():
         torch.cuda.synchronize(device)
 
 
 def resolve_device(device_str: str) -> torch.device:
     """Validates and resolves a requested PyTorch device string."""
+    if torchtpu_runtime.should_use_torch_tpu(device_str):
+        return torchtpu_runtime.resolve_device(device_str)
     if xla_runtime.is_xla_device_name(device_str):
         return xla_runtime.resolve_device(device_str)
     try:
@@ -1017,6 +1034,7 @@ def _build_compiled_graph_entry(
     *,
     inductor_cache_dir: str,
     xla_cache_dir: str = "",
+    torchtpu_cache_dir: str = "",
     active_aoti_dir: str,
     on_invalidate: Callable[[_CompiledGraphCacheEntry], None] | None = None,
     holders: int = 1,
@@ -1036,6 +1054,7 @@ def _build_compiled_graph_entry(
         device,
         inductor_cache_dir=inductor_cache_dir,
         xla_cache_dir=xla_cache_dir,
+        torchtpu_cache_dir=torchtpu_cache_dir,
     )
     if compiled_graph is None:
         return None
@@ -1059,12 +1078,14 @@ class _CompiledGraphCache:
         *,
         inductor_cache_dir: str = "",
         xla_cache_dir: str = "",
+        torchtpu_cache_dir: str = "",
     ) -> None:
         if max_entries < 0:
             raise ValueError(f"max_compiled_functions must be >= 0, got {max_entries}")
         self._max_entries: int = max_entries
         self._inductor_cache_dir: str = inductor_cache_dir
         self._xla_cache_dir: str = xla_cache_dir
+        self._torchtpu_cache_dir: str = torchtpu_cache_dir
         self._lock = threading.Lock()
         self._entries: OrderedDict[tuple[str, str], _CompiledGraphCacheEntry] = OrderedDict()
 
@@ -1092,6 +1113,7 @@ class _CompiledGraphCache:
                 key,
                 inductor_cache_dir=self._inductor_cache_dir,
                 xla_cache_dir=self._xla_cache_dir,
+                torchtpu_cache_dir=self._torchtpu_cache_dir,
                 active_aoti_dir=active_aoti_dir,
             )
 
@@ -1117,6 +1139,7 @@ class _CompiledGraphCache:
                     key,
                     inductor_cache_dir=self._inductor_cache_dir,
                     xla_cache_dir=self._xla_cache_dir,
+                    torchtpu_cache_dir=self._torchtpu_cache_dir,
                     active_aoti_dir=active_aoti_dir,
                     on_invalidate=self.evict,
                     holders=2,
@@ -1194,6 +1217,7 @@ class _CompiledFunction:
         *,
         inductor_cache_dir: str = "",
         xla_cache_dir: str = "",
+        torchtpu_cache_dir: str = "",
         define_aoti_dir: str = "",
     ) -> None:
         """Compiles the op graph for self.device, reusing compiled_cache when provided."""
@@ -1212,6 +1236,7 @@ class _CompiledFunction:
             _compiled_graph_cache_key(self, self.device),
             inductor_cache_dir=inductor_cache_dir,
             xla_cache_dir=xla_cache_dir,
+            torchtpu_cache_dir=torchtpu_cache_dir,
             active_aoti_dir=define_aoti_dir if backend == "inductor" else "",
         )
 
@@ -2800,6 +2825,7 @@ def compile_function(
     compiled_cache: _CompiledGraphCache | None = None,
     inductor_cache_dir: str = "",
     xla_cache_dir: str = "",
+    torchtpu_cache_dir: str = "",
     define_aoti_dir: str = "",
 ) -> _CompiledFunction:
     """Validates and compiles a DefineFunctionRequest into an executable op graph."""
@@ -2955,6 +2981,7 @@ def compile_function(
             compiled_cache,
             inductor_cache_dir=inductor_cache_dir,
             xla_cache_dir=xla_cache_dir,
+            torchtpu_cache_dir=torchtpu_cache_dir,
             define_aoti_dir=define_aoti_dir,
         )
     return fn
@@ -2963,6 +2990,8 @@ def compile_function(
 def _compile_backend_for_device(device: torch.device) -> str:
     if device.type in ("cpu", "cuda"):
         return "inductor"
+    if device.type == "tpu":
+        return "tpu"
     if device.type == "xla":
         return "openxla"
     return ""
@@ -3360,14 +3389,20 @@ def _configure_xla_cache(xla_cache_dir: str) -> None:
     xla_runtime.initialize_cache(xla_cache_dir)
 
 
+def _resolve_torchtpu_cache_dir(package_dir: str, torchtpu_cache_dir: str = "") -> str:
+    """Resolves the worker's persistent TorchTPU Tier-3 compilation cache directory."""
+    return torchtpu_cache_dir or (os.path.join(package_dir, "torchtpu") if package_dir else "")
+
+
 def _compile_op_graph(
     fn: _CompiledFunction,
     device: torch.device,
     *,
     inductor_cache_dir: str = "",
     xla_cache_dir: str = "",
+    torchtpu_cache_dir: str = "",
 ) -> _CompiledOpGraph | None:
-    """Compiles a DefineFunction op graph with Inductor on CUDA/CPU or OpenXLA on XLA/TPU.
+    """Compiles a DefineFunction op graph for CPU/CUDA Inductor, TorchTPU, or OpenXLA.
 
     Uses Inductor without fixed-address CUDA graphs so dynamic tensor handles
     never alias across calls. On CUDA, enables prologue_fusion via per-compile
@@ -3385,6 +3420,9 @@ def _compile_op_graph(
         if backend_name == "openxla":
             _configure_xla_cache(xla_cache_dir)
             compiled: Callable[..., object] = xla_runtime.compile_module(module)
+        elif backend_name == "tpu":
+            torchtpu_runtime.initialize_cache(torchtpu_cache_dir)
+            compiled = torchtpu_runtime.compile_module(module)
         else:
             _configure_inductor_cache(inductor_cache_dir)
             compile_options = _inductor_compile_options(device)
@@ -3693,19 +3731,22 @@ def _compile_xla_exported_program(
     from . import lower
 
     ep = rehydrate.move_exported_program(ep, device)
-    embedded = [
-        val
-        for table in (ep.state_dict, ep.constants)
-        for val in table.values()
-        if isinstance(val, torch.Tensor)
-    ]
-    if embedded:
-        xla_runtime.replicate_if_spmd(embedded)
+    if device.type == "xla":
+        embedded = [
+            val
+            for table in (ep.state_dict, ep.constants)
+            for val in table.values()
+            if isinstance(val, torch.Tensor)
+        ]
+        if embedded:
+            xla_runtime.replicate_if_spmd(embedded)
     gm = ep.module()
     if any(n.op == "call_function" and str(n.target).startswith("vxpu.") for n in gm.graph.nodes):
         tpu_plan = plan.Plan(str(device), triton_available=False, apply_process_knobs=False)
         lower.lower(gm, tpu_plan, reset_sites=False, write_record=False)
     rehydrate.strip_asserts(gm)
+    if device.type == "tpu":
+        return torchtpu_runtime.compile_module(gm)
     return xla_runtime.compile_module(gm)
 
 
@@ -3715,7 +3756,7 @@ def _load_xla_compiled_function(
     name: str,
     device: torch.device,
 ) -> _XLAPackageFunction:
-    """Loads an exported .pt2 program and compiles it for an XLA session."""
+    """Loads an exported .pt2 program and compiles it for an XLA or TorchTPU session."""
     _ensure_vxpu_ops_loaded()
     extra_files: dict[str, object] = {aoti.MUTATED_INPUTS_METADATA_KEY: None}
     ep = torch.export.load(pt2_path, extra_files=extra_files)
@@ -3741,11 +3782,12 @@ def load_compiled_function(
     device: torch.device,
     *,
     xla_cache_dir: str = "",
+    torchtpu_cache_dir: str = "",
 ) -> CompiledPackageFunction:
-    """Loads a compiled .pt2 package from package_dir for a CPU, CUDA, or XLA session."""
+    """Loads a compiled .pt2 package from package_dir for a CPU, CUDA, XLA, or TPU session."""
     if not PACKAGE_KEY_RE.fullmatch(package_key):
         raise ValueError(f"invalid package_key {package_key!r}")
-    if device.type not in ("cpu", "cuda", "xla"):
+    if device.type not in ("cpu", "cuda", "xla", "tpu"):
         raise _PackageDeviceError(f"compiled packages are not supported on device {device}")
     pt2_path = os.path.join(os.path.abspath(package_dir), f"{package_key}.pt2")
     if not os.path.isfile(pt2_path):
@@ -3754,14 +3796,19 @@ def load_compiled_function(
         kind = _classify_pt2_archive(pt2_path)
     except zipfile.BadZipFile as e:
         raise ValueError(f"invalid compiled package {package_key!r}: {e}") from e
-    if device.type == "xla":
+    if device.type in ("xla", "tpu"):
         if kind == "aoti":
             raise _PackageDeviceError(
                 f"compiled package {package_key!r} is an AOTInductor native package and cannot run on device {device}"
             )
         if kind != "exported":
             raise ValueError(f"invalid compiled package {package_key!r}: archive does not contain an exported program")
-        _configure_xla_cache(_resolve_xla_cache_dir(package_dir, xla_cache_dir))
+        if device.type == "tpu":
+            torchtpu_runtime.initialize_cache(
+                _resolve_torchtpu_cache_dir(package_dir, torchtpu_cache_dir)
+            )
+        else:
+            _configure_xla_cache(_resolve_xla_cache_dir(package_dir, xla_cache_dir))
         return _load_xla_compiled_function(pt2_path, package_key, name, device)
     if kind == "exported":
         raise _PackageDeviceError(
@@ -3889,6 +3936,12 @@ def _release_device_memory(device: torch.device) -> None:
 def _normalize_device_label(spec: str) -> str:
     """Normalizes a device specifier to canonical torch.device form without initializing PJRT."""
     trimmed = spec.strip().lower()
+    if torchtpu_runtime.should_use_torch_tpu(trimmed):
+        try:
+            idx = torchtpu_runtime.parse_tpu_device_index(trimmed)
+        except ValueError:
+            return trimmed
+        return f"tpu:{0 if idx is None else idx}"
     if xla_runtime.is_xla_device_name(trimmed):
         try:
             idx = xla_runtime.parse_xla_device_index(trimmed)
@@ -3914,6 +3967,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         max_compiled_functions: int = DEFAULT_MAX_COMPILED_FUNCTIONS,
         inductor_cache_dir: str = "",
         xla_cache_dir: str = "",
+        torchtpu_cache_dir: str = "",
     ) -> None:
         self._default_device_spec: str = default_device
         self._default_device_resolved: torch.device | None = None
@@ -3926,6 +3980,9 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
             package_dir, inductor_cache_dir
         )
         self._xla_cache_dir: str = _resolve_xla_cache_dir(package_dir, xla_cache_dir)
+        self._torchtpu_cache_dir: str = _resolve_torchtpu_cache_dir(
+            package_dir, torchtpu_cache_dir
+        )
         self._define_aoti_dir: str = _resolve_define_aoti_dir(package_dir)
         if self._define_aoti_dir:
             aoti.clean_cache_strays(self._define_aoti_dir)
@@ -3934,6 +3991,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
             max_compiled_functions,
             inductor_cache_dir=self._inductor_cache_dir,
             xla_cache_dir=self._xla_cache_dir,
+            torchtpu_cache_dir=self._torchtpu_cache_dir,
         )
         self._lock = threading.Lock()
         self._sessions: dict[str, _Session] = {}
@@ -3951,7 +4009,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
             return spec
         if torch.cuda.is_available():
             return "cuda"
-        if xla_runtime.is_torch_xla_available():
+        if torchtpu_runtime.is_torch_tpu_available() or xla_runtime.is_torch_xla_available():
             return "tpu"
         return "cpu"
 
@@ -3959,11 +4017,24 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         if self._default_device_resolved is not None:
             return self._default_device_resolved
         if spec := self._default_device_spec.strip():
-            if xla_runtime.is_xla_device_name(spec):
+            if torchtpu_runtime.should_use_torch_tpu(spec):
+                torchtpu_runtime.initialize_cache(self._torchtpu_cache_dir)
+            elif xla_runtime.is_xla_device_name(spec):
                 _configure_xla_cache(self._xla_cache_dir)
             dev = resolve_device(spec)
         elif torch.cuda.is_available():
             dev = resolve_device("cuda")
+        elif torchtpu_runtime.is_torch_tpu_available():
+            torchtpu_runtime.initialize_cache(self._torchtpu_cache_dir)
+            tpu_dev = torchtpu_runtime.try_default_tpu_device()
+            if tpu_dev is not None:
+                dev = tpu_dev
+            elif xla_runtime.is_torch_xla_available():
+                _configure_xla_cache(self._xla_cache_dir)
+                xla_dev = xla_runtime.try_default_xla_device()
+                dev = xla_dev if xla_dev is not None else torch.device("cpu")
+            else:
+                dev = torch.device("cpu")
         elif xla_runtime.is_torch_xla_available():
             _configure_xla_cache(self._xla_cache_dir)
             xla_dev = xla_runtime.try_default_xla_device()
@@ -4126,6 +4197,11 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         with self._lock:
             target_spec = request.device or self._default_device_spec_locked()
             if request.HasField("mesh"):
+                if torchtpu_runtime.should_use_torch_tpu(target_spec):
+                    context.abort(
+                        grpc.StatusCode.FAILED_PRECONDITION,
+                        "SPMD mesh sessions require PyTorch/XLA (device='xla') and are not supported on TorchTPU",
+                    )
                 try:
                     xla_runtime.validate_spmd_device(target_spec)
                     shape, axes, _ = xla_runtime.validate_mesh_spec(
@@ -4175,6 +4251,12 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                         except RuntimeError as e:
                             context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(e))
                         self._active_spmd = spmd
+            elif torchtpu_runtime.should_use_torch_tpu(target_spec):
+                try:
+                    torchtpu_runtime.parse_tpu_device_index(target_spec)
+                except ValueError as e:
+                    context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
+                torchtpu_runtime.initialize_cache(self._torchtpu_cache_dir)
             elif xla_runtime.is_xla_device_name(target_spec):
                 try:
                     xla_runtime.parse_xla_device_index(target_spec)
@@ -4441,6 +4523,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                     compiled_cache=self._compiled_graph_cache,
                     inductor_cache_dir=self._inductor_cache_dir,
                     xla_cache_dir=self._xla_cache_dir,
+                    torchtpu_cache_dir=self._torchtpu_cache_dir,
                     define_aoti_dir=self._define_aoti_dir,
                 )
             except ValueError as e:
@@ -4478,6 +4561,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                     request.name,
                     session.device,
                     xla_cache_dir=self._xla_cache_dir,
+                    torchtpu_cache_dir=self._torchtpu_cache_dir,
                 )
             except ValueError as e:
                 context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
@@ -4698,6 +4782,10 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         with self._lock:
             target_spec = device or self._default_device_spec_locked()
             if spmd is not None:
+                if torchtpu_runtime.should_use_torch_tpu(target_spec):
+                    raise RuntimeError(
+                        "SPMD mesh sessions require PyTorch/XLA (device='xla') and are not supported on TorchTPU"
+                    )
                 if self._xla_mode == "non_spmd":
                     raise RuntimeError(
                         "cannot open an XLA SPMD session after PJRT initialized in non-SPMD mode"
@@ -4726,11 +4814,14 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                 self._xla_mode = "spmd"
                 self._active_spmd = spmd
             else:
-                if xla_runtime.is_xla_device_name(target_spec) and self._xla_mode == "spmd":
-                    raise RuntimeError(
-                        "cannot open a non-SPMD XLA session after XLA SPMD mode is enabled"
-                    )
-                if xla_runtime.is_xla_device_name(target_spec):
+                if torchtpu_runtime.should_use_torch_tpu(target_spec):
+                    torchtpu_runtime.parse_tpu_device_index(target_spec)
+                    torchtpu_runtime.initialize_cache(self._torchtpu_cache_dir)
+                elif xla_runtime.is_xla_device_name(target_spec):
+                    if self._xla_mode == "spmd":
+                        raise RuntimeError(
+                            "cannot open a non-SPMD XLA session after XLA SPMD mode is enabled"
+                        )
                     _configure_xla_cache(self._xla_cache_dir)
                 dev = resolve_device(device) if device else self._resolve_default_device_locked()
                 if dev.type == "xla" and self._xla_mode is None:
@@ -4858,6 +4949,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                 name,
                 session.device,
                 xla_cache_dir=self._xla_cache_dir,
+                torchtpu_cache_dir=self._torchtpu_cache_dir,
             )
             with session.lock:
                 if session.closed:
@@ -5002,6 +5094,12 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
             if self._default_device_resolved is not None:
                 return str(self._default_device_resolved)
             spec = self._default_device_spec
+        if torchtpu_runtime.should_use_torch_tpu(spec) or (
+            not spec
+            and not torch.cuda.is_available()
+            and torchtpu_runtime.is_torch_tpu_available()
+        ):
+            return torchtpu_runtime.format_tpu_device_name(spec)
         if xla_runtime.is_xla_device_name(spec) or (
             not spec
             and not torch.cuda.is_available()
@@ -5280,6 +5378,7 @@ def create_server(
     max_compiled_functions: int = DEFAULT_MAX_COMPILED_FUNCTIONS,
     inductor_cache_dir: str = "",
     xla_cache_dir: str = "",
+    torchtpu_cache_dir: str = "",
 ) -> tuple[grpc.Server, TensorWorkerServicer]:
     """Creates a configured gRPC server with the TensorWorker and Health services."""
     servicer = TensorWorkerServicer(
@@ -5292,6 +5391,7 @@ def create_server(
         max_compiled_functions=max_compiled_functions,
         inductor_cache_dir=inductor_cache_dir,
         xla_cache_dir=xla_cache_dir,
+        torchtpu_cache_dir=torchtpu_cache_dir,
     )
     server = mtls.new_grpc_server(max_workers, MAX_MESSAGE_BYTES, server_mtls)
     worker_pb2_grpc.add_TensorWorkerServicer_to_server(servicer, server)
