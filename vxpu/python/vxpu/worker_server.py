@@ -1196,6 +1196,20 @@ class _CompiledFunction:
             self._detach_compiled_entry()
             return outputs
 
+        use_xla_barrier = entry.backend == "openxla"
+
+        def _invoke(compiled: Callable[..., object]) -> object:
+            # Materialize pending lazy XLA IR inputs before entering OpenXLA and
+            # submit the compiled HLO step afterward so surrounding eager ops do
+            # not alter the graph signature and trigger recompilation.
+            if use_xla_barrier:
+                xla_step_barrier(wait=False)
+            with torch.no_grad():
+                out = compiled(*(e.tensor for e in inputs))
+            if use_xla_barrier:
+                xla_step_barrier(wait=False)
+            return out
+
         ran_cold = False
         raw_out: object = None
         if not entry.warmed:
@@ -1206,8 +1220,7 @@ class _CompiledFunction:
                     return execute_function(self, inputs)
                 if not entry.warmed:
                     try:
-                        with torch.no_grad():
-                            raw_out = compiled(*(e.tensor for e in inputs))
+                        raw_out = _invoke(compiled)
                     except Exception as exc:
                         outputs = _fallback(exc, already_warmed=False)
                         entry.invalidate()
@@ -1221,8 +1234,7 @@ class _CompiledFunction:
                 self._detach_compiled_entry()
                 return execute_function(self, inputs)
             try:
-                with torch.no_grad():
-                    raw_out = compiled(*(e.tensor for e in inputs))
+                raw_out = _invoke(compiled)
             except Exception as exc:
                 outputs = _fallback(exc, already_warmed=True)
                 with entry.lock:

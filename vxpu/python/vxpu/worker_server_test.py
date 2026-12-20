@@ -1469,9 +1469,12 @@ class TestWorkerServicerGRPC(unittest.TestCase):
         def _identity_module(mod: torch.nn.Module) -> torch.nn.Module:
             return mod
 
-        with mock.patch.object(
-            worker_server.xla_runtime, "compile_module", side_effect=_identity_module
-        ) as xla_compile:
+        with (
+            mock.patch.object(
+                worker_server.xla_runtime, "compile_module", side_effect=_identity_module
+            ) as xla_compile,
+            mock.patch.object(worker_server.xla_runtime, "sync") as xla_sync,
+        ):
             worker_server.compile_function(xla_req_eager, torch.device("xla:0"))
             self.assertEqual(xla_compile.call_count, 0)
             compiled_xla_fn = worker_server.compile_function(xla_req_compiled, torch.device("xla:0"))
@@ -1479,6 +1482,7 @@ class TestWorkerServicerGRPC(unittest.TestCase):
             self.assertIsInstance(xla_compile.call_args.args[0], torch.nn.Module)
             xla_out = compiled_xla_fn.execute([worker_memory.ResidentTensor(ro_src)])
             torch.testing.assert_close(xla_out[0].tensor, ro_src + 3.0)
+            self.assertEqual(xla_sync.call_args_list, [mock.call(wait=False), mock.call(wait=False)])
 
         with (
             mock.patch.object(
@@ -3262,6 +3266,117 @@ class TestWorkerServicerXLA(unittest.TestCase):
             worker_server.sync_device(torch.device("cpu"), wait=True)
             worker_server.sync_device(torch.device("cpu"), wait=False)
         self.assertEqual(cuda_sync_devices, [torch.device("cuda", 0)])
+
+    def test_openxla_define_function_step_barriers(self) -> None:
+        events: list[str] = []
+        compile_backends: list[str] = []
+        stub_mod = self._make_xla_stub([])
+
+        def _recording_sync(wait: bool = False) -> None:
+            events.append(f"sync:{wait}")
+
+        setattr(stub_mod, "sync", _recording_sync)
+
+        orig_bytes_to_tensor = worker_server.bytes_to_tensor
+
+        def _cpu_bytes(
+            data: bytes, shape: Sequence[int], dtype_name: str, device: torch.device
+        ) -> torch.Tensor:
+            target = torch.device("cpu") if device.type == "xla" else device
+            return orig_bytes_to_tensor(data, shape, dtype_name, target)
+
+        def _fake_compile(
+            mod: torch.nn.Module, *, backend: str = "inductor", **kwargs: object
+        ) -> Callable[..., object]:
+            del kwargs
+            compile_backends.append(backend)
+
+            def _wrapped(*args: object) -> object:
+                events.append(f"compiled:{backend}")
+                return mod(*args)
+
+            return _wrapped
+
+        add_ops = [
+            worker_pb2.FunctionOp(
+                op="aten.add.Scalar",
+                args=[worker_pb2.OpArg(value_slot=0), worker_pb2.OpArg(float_val=2.0)],
+            )
+        ]
+        src = torch.tensor([1.0, 2.0, 3.0], dtype=torch.float32)
+
+        with (
+            mock.patch.dict(sys.modules, {"torch_xla": stub_mod}),
+            mock.patch.object(worker_server, "bytes_to_tensor", side_effect=_cpu_bytes),
+            mock.patch.object(torch, "compile", side_effect=_fake_compile),
+        ):
+            server, servicer = worker_server.create_server(max_workers=2, device="tpu", keep_alive_s=0)
+            port = server.add_insecure_port("127.0.0.1:0")
+            server.start()
+            channel = grpc.insecure_channel(f"127.0.0.1:{port}")
+            try:
+                stub = worker_pb2_grpc.TensorWorkerStub(channel)
+
+                def _define_req(sid: str, name: str, *, compile_fn: bool) -> worker_pb2.DefineFunctionRequest:
+                    return worker_pb2.DefineFunctionRequest(
+                        session_id=sid, name=name, num_inputs=1, ops=add_ops, output_slots=[1], compile=compile_fn
+                    )
+
+                xla_sid = stub.CreateSession(worker_pb2.CreateSessionRequest(device="tpu")).session_id
+                h_xla = self._put_tensor(stub, xla_sid, src)
+                xla_compiled = stub.DefineFunction(_define_req(xla_sid, "xla_add", compile_fn=True)).handle
+                xla_eager = stub.DefineFunction(_define_req(xla_sid, "xla_eager", compile_fn=False)).handle
+                self.assertEqual(compile_backends, ["openxla"])
+                self.assertEqual(events, [])
+
+                # Cold and warm openxla calls both bracket execution with non-blocking barriers.
+                for _ in range(2):
+                    events.clear()
+                    out = stub.CallFunction(
+                        worker_pb2.CallFunctionRequest(
+                            session_id=xla_sid, handle=xla_compiled, input_handles=[h_xla]
+                        )
+                    ).outputs[0]
+                    self.assertEqual(events, ["sync:False", "compiled:openxla", "sync:False"])
+                    torch.testing.assert_close(self._get_tensor(stub, xla_sid, out.handle), src + 2.0)
+
+                # Eager DefineFunction on XLA does not trigger step barriers.
+                events.clear()
+                eager_out = stub.CallFunction(
+                    worker_pb2.CallFunctionRequest(
+                        session_id=xla_sid, handle=xla_eager, input_handles=[h_xla]
+                    )
+                ).outputs[0]
+                self.assertEqual(events, [])
+                torch.testing.assert_close(self._get_tensor(stub, xla_sid, eager_out.handle), src + 2.0)
+
+                # CPU compiled DefineFunction never triggers XLA step barriers.
+                cpu_sid = stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+                h_cpu = self._put_tensor(stub, cpu_sid, src)
+                cpu_compiled = stub.DefineFunction(_define_req(cpu_sid, "cpu_add", compile_fn=True)).handle
+                events.clear()
+                for _ in range(2):
+                    cpu_out = stub.CallFunction(
+                        worker_pb2.CallFunctionRequest(
+                            session_id=cpu_sid, handle=cpu_compiled, input_handles=[h_cpu]
+                        )
+                    ).outputs[0]
+                    torch.testing.assert_close(self._get_tensor(stub, cpu_sid, cpu_out.handle), src + 2.0)
+                self.assertEqual(events, ["compiled:inductor", "compiled:inductor"])
+
+                # CUDA compiled DefineFunction never triggers XLA step barriers.
+                cuda_fn = worker_server.compile_function(
+                    _define_req(cpu_sid, "cuda_add", compile_fn=True), torch.device("cuda", 0)
+                )
+                events.clear()
+                for _ in range(2):
+                    cuda_out = cuda_fn.execute([worker_memory.ResidentTensor(src)])
+                    torch.testing.assert_close(cuda_out[0].tensor, src + 2.0)
+                self.assertEqual(events, ["compiled:inductor", "compiled:inductor"])
+            finally:
+                channel.close()
+                server.stop(grace=1)
+                servicer.close()
 
     def _put_tensor(
         self, stub: worker_pb2_grpc.TensorWorkerStub, sid: str, tensor: torch.Tensor
