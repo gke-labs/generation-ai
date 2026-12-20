@@ -24,14 +24,21 @@ import dataclasses
 import fnmatch
 import importlib
 import importlib.util
+import logging
 import math
+import os
 import sys
+import threading
 from typing import Any, Protocol, cast
 import weakref
 
 import torch
 
 from . import plan_pb2
+
+_LOG = logging.getLogger(__name__)
+_cache_lock = threading.Lock()
+_cache_state: bool | None = None
 
 
 class _TorchXLA(Protocol):
@@ -43,13 +50,15 @@ class _TorchXLA(Protocol):
 
 
 class _TorchXLARuntime(Protocol):
-    """Minimal protocol for torch_xla.runtime SPMD helpers."""
+    """Minimal protocol for torch_xla.runtime helpers."""
 
     def is_spmd(self) -> bool: ...
 
     def use_spmd(self) -> None: ...
 
     def global_runtime_device_count(self) -> int: ...
+
+    def initialize_cache(self, path: str, readonly: bool = False) -> None: ...
 
 
 class _TorchXLASPMD(Protocol):
@@ -177,6 +186,56 @@ def try_default_xla_device() -> torch.device | None:
 def sync(*, wait: bool = True) -> None:
     """Triggers a PyTorch/XLA step barrier to materialize queued TPU ops."""
     _import_torch_xla().sync(wait=wait)
+
+
+def initialize_cache(path: str, readonly: bool = False) -> bool:
+    """Initializes PyTorch/XLA's persistent HLO compilation cache once per process.
+
+    Creates path on demand when readonly is False. Logs a warning and returns
+    False if path is unwritable or torch_xla.runtime.initialize_cache fails so
+    execution continues without a persistent cache.
+    """
+    global _cache_state
+    if not path:
+        return False
+    with _cache_lock:
+        if _cache_state is not None:
+            return _cache_state
+        abs_path = os.path.abspath(path)
+        try:
+            if readonly:
+                if not os.path.isdir(abs_path):
+                    raise FileNotFoundError(f"directory {abs_path!r} does not exist")
+            else:
+                os.makedirs(abs_path, exist_ok=True)
+                if not os.path.isdir(abs_path) or not os.access(abs_path, os.W_OK):
+                    raise PermissionError(f"directory {abs_path!r} is not writable")
+        except OSError as exc:
+            _LOG.warning(
+                "XLA persistent cache directory is not writable; continuing without persistent cache "
+                "path=%s error=%s",
+                abs_path,
+                exc,
+            )
+            _cache_state = False
+            return False
+        try:
+            xr = cast(
+                _TorchXLARuntime,
+                _import_xla_module("torch_xla.runtime", "XLA/TPU persistent cache"),
+            )
+            xr.initialize_cache(abs_path, readonly=readonly)
+        except Exception as exc:
+            _LOG.warning(
+                "XLA persistent cache initialization failed; continuing without persistent cache "
+                "path=%s error=%s",
+                abs_path,
+                exc,
+            )
+            _cache_state = False
+            return False
+        _cache_state = True
+        return True
 
 
 def compile_module(module: torch.nn.Module) -> Callable[..., Any]:
