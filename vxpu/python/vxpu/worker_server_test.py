@@ -1061,6 +1061,114 @@ class TestWorkerServicerGRPC(unittest.TestCase):
         self.assertEqual(len(session.functions), fn_count_before)
         self.assertEqual(session.next_function_handle, next_fn_before)
 
+    @testutil.gpu_test
+    def test_define_function_fused_add_rmsnorm_equivalence(self) -> None:
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        server, servicer = worker_server.create_server(max_workers=1, device=device, keep_alive_s=0)
+        port = server.add_insecure_port("127.0.0.1:0")
+        server.start()
+        channel = grpc.insecure_channel(f"127.0.0.1:{port}")
+        try:
+            stub = worker_pb2_grpc.TensorWorkerStub(channel)
+            sid = stub.CreateSession(worker_pb2.CreateSessionRequest(device=device)).session_id
+
+            def slot(idx: int) -> worker_pb2.OpArg:
+                return worker_pb2.OpArg(value_slot=idx)
+
+            def put(t: torch.Tensor) -> int:
+                return int(
+                    stub.PutTensor(
+                        worker_pb2.PutTensorRequest(
+                            session_id=sid,
+                            shape=list(t.shape),
+                            dtype=worker_server.dtype_to_name(t.dtype),
+                            data=worker_server.tensor_to_bytes(t),
+                        )
+                    ).tensor.handle
+                )
+
+            def get(handle: int) -> torch.Tensor:
+                resp = stub.GetTensor(worker_pb2.GetTensorRequest(session_id=sid, handle=handle))
+                return worker_server.bytes_to_tensor(
+                    resp.data, list(resp.tensor.shape), resp.tensor.dtype, torch.device("cpu")
+                )
+
+            gen = torch.Generator(device="cpu").manual_seed(17)
+            for dtype, atol, rtol in ((torch.float32, 1e-5, 1e-5), (torch.bfloat16, 2e-2, 2e-2)):
+                dtype_name = worker_server.dtype_to_name(dtype)
+                x = torch.randn((4, 32), generator=gen, dtype=torch.float32).to(dtype)
+                res = torch.randn((4, 32), generator=gen, dtype=torch.float32).to(dtype)
+                w = (1.0 + 0.1 * torch.randn((32,), generator=gen, dtype=torch.float32)).to(dtype)
+                handles = [put(x), put(res), put(w)]
+                t_meta = worker_pb2.SlotMeta(shape=[4, 32], dtype=dtype_name)
+                w_meta = worker_pb2.SlotMeta(shape=[32], dtype=dtype_name)
+                slot_meta = [t_meta, t_meta, w_meta, t_meta, t_meta, t_meta]
+
+                aten_fn = stub.DefineFunction(
+                    worker_pb2.DefineFunctionRequest(
+                        session_id=sid,
+                        name=f"aten_add_rmsnorm_{dtype_name}",
+                        num_inputs=3,
+                        ops=[
+                            worker_pb2.FunctionOp(op="aten.add.Tensor", args=[slot(0), slot(1)]),
+                            worker_pb2.FunctionOp(
+                                op="aten.rms_norm.default",
+                                args=[
+                                    slot(3),
+                                    worker_pb2.OpArg(
+                                        sequence_val=worker_pb2.OpArgList(
+                                            items=[worker_pb2.OpArg(int_val=32)]
+                                        )
+                                    ),
+                                    slot(2),
+                                    worker_pb2.OpArg(float_val=1e-6),
+                                ],
+                            ),
+                            worker_pb2.FunctionOp(op="aten.mul.Tensor", args=[slot(4), slot(3)]),
+                        ],
+                        output_slots=[4, 3, 5],
+                        slot_meta=slot_meta,
+                    )
+                )
+                fused_fn = stub.DefineFunction(
+                    worker_pb2.DefineFunctionRequest(
+                        session_id=sid,
+                        name=f"fused_add_rmsnorm_{dtype_name}",
+                        num_inputs=3,
+                        ops=[
+                            worker_pb2.FunctionOp(
+                                op="vxpu.fused_add_rmsnorm.default",
+                                args=[slot(0), slot(1), slot(2), worker_pb2.OpArg(float_val=1e-6)],
+                                unpack_outputs=2,
+                            ),
+                            worker_pb2.FunctionOp(op="aten.mul.Tensor", args=[slot(3), slot(4)]),
+                        ],
+                        output_slots=[3, 4, 5],
+                        slot_meta=slot_meta,
+                    )
+                )
+                aten_outs = stub.CallFunction(
+                    worker_pb2.CallFunctionRequest(
+                        session_id=sid, handle=aten_fn.handle, input_handles=handles
+                    )
+                ).outputs
+                fused_outs = stub.CallFunction(
+                    worker_pb2.CallFunctionRequest(
+                        session_id=sid, handle=fused_fn.handle, input_handles=handles
+                    )
+                ).outputs
+                self.assertEqual(len(aten_outs), 3)
+                self.assertEqual(len(fused_outs), 3)
+                for idx in range(3):
+                    torch.testing.assert_close(
+                        get(fused_outs[idx].handle), get(aten_outs[idx].handle), atol=atol, rtol=rtol
+                    )
+            stub.CloseSession(worker_pb2.CloseSessionRequest(session_id=sid))
+        finally:
+            channel.close()
+            server.stop(grace=1)
+            servicer.close()
+
     def test_read_only_spill_aliasing_and_function_enforcement(self) -> None:
         w = torch.tensor([[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]], dtype=torch.float32)
         sid = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
