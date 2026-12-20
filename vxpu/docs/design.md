@@ -1459,6 +1459,19 @@ and NVIDIA library paths. Separating the images keeps CUDA and CPU builds free
 of XLA and `libtpu` dependencies while preserving the same `vxpu-agent` process
 contract.
 
+**Prototype TorchTPU executor backend (#1393).** PyTorch/XLA is deprecated,
+and its final `2.9.0` release pins an older PyTorch version whose persistent
+compilation cache fails to deserialize executables on restart. The repository
+therefore carries a prototype TorchTPU (`torch_tpu`) worker backend and
+container image (`vxpu/images/executor-torchtpu/Dockerfile`, built with
+`vxpu/cloudbuild-torchtpu.yaml`) alongside the legacy PyTorch/XLA path. The
+worker detects `torch_tpu` lazily, prefers it for `tpu` sessions while leaving
+explicit `xla` and SPMD mesh sessions on PyTorch/XLA, persists Tier-3 compiled
+artifacts under `<package_dir>/torchtpu`, and compiles `DefineFunction` graphs
+with TorchTPU's `tpu` backend without OpenXLA step barriers. Remote clients on
+CPU-only hosts accept `tpu` sessions without requiring `torch_tpu` locally or
+enabling the CUDA shim.
+
 **Compiled model serving on Cloud TPUs (#1145).** Single-host Cloud TPU serving
 runs through the same kernel catalog, Go planner, and Python executor pipeline
 as CPU and GPU serving. The kernel catalog marks portable pure-PyTorch
