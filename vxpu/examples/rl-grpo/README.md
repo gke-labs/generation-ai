@@ -15,8 +15,9 @@ two vXPU entry points:
 import vxpu
 
 vxpu.remote.enable(model=MODEL_ID)
+sequences = model.generate(**inputs, cache_implementation="static", do_sample=True)
 compiled_fn = torch.compile(module)
-# ... sample static-KV rollouts, score rewards on CPU, update LoRA weights, merge ...
+# ... score rewards on CPU, update LoRA weights, merge ...
 vxpu.remote.save_model_weights(OUTPUT_ARTIFACT, export_tensors, files=metadata_files)
 ```
 
@@ -24,12 +25,13 @@ vxpu.remote.save_model_weights(OUTPUT_ARTIFACT, export_tensors, files=metadata_f
 `vxpu-router` with an advisory model affinity hint so the router can co-locate
 the session on a serving pod that already holds the base weights. While the
 session is active and `VXPU_RL_COMPILE=1`, standard `torch.compile(...)`
-automatically routes remote graphs to the worker and lowers `StaticCache`
-rollout prefill and decode steps, frozen-reference log-probabilities, LoRA
-policy forward/backward passes, gradient clipping, and `AdamW` updates into
-compiled `TensorWorker` functions. Toggling the LoRA adapters off runs the
-compiled reference KL pass over the same frozen `bfloat16` base weights in
-device memory without duplicating the model. Finally,
+automatically routes remote graphs to the worker. Hugging Face
+`model.generate(..., cache_implementation="static")` auto-compiles its decode
+step into a remote `TensorWorker` function, and `torch.compile(...)` lowers
+frozen-reference log-probabilities, LoRA policy forward/backward passes,
+gradient clipping, and `AdamW` updates the same way. Toggling the LoRA adapters
+off runs the compiled reference KL pass over the same frozen `bfloat16` base
+weights in device memory without duplicating the model. Finally,
 `vxpu.remote.save_model_weights(...)` streams the merged `model.safetensors`
 blob directly from the worker into `modelstore`.
 
@@ -114,9 +116,11 @@ calling `vxpu.remote.disable()`.
 
 ## What is and is not covered
 
-- Single-accelerator GRPO RL with verifiable CPU rewards, LoRA adapters with a
-  shared frozen reference policy, default `torch.compile(...)` remote
-  compilation, adapter merging, direct worker-to-`modelstore` publishing, and
-  artifact reload verification run end-to-end.
+- Single-accelerator GRPO RL with native
+  `model.generate(..., cache_implementation="static")` rollouts, verifiable CPU
+  rewards, LoRA adapters with a shared frozen reference policy, default
+  `torch.compile(...)` remote compilation, adapter merging, direct
+  worker-to-`modelstore` publishing, and artifact reload verification run
+  end-to-end.
 - Multi-GPU distributed RL rollouts (FSDP / vLLM rollout pools) and multi-epoch
   clipped PPO off-policy mini-batches are out of scope for this example.
