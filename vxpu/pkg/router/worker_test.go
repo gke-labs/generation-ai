@@ -2186,9 +2186,23 @@ aoti.compile_package(ep, sys.argv[1])
 				},
 			},
 			OutputSlots: []uint32{4},
+			SlotMeta: []*pb.SlotMeta{
+				{Shape: []int64{2, 3}, Dtype: "float32"},
+				{Shape: []int64{3, 2}, Dtype: "float32"},
+				{Shape: []int64{2, 2}, Dtype: "float32"},
+				{Shape: []int64{2, 2}, Dtype: "float32"},
+				{Shape: []int64{2, 2}, Dtype: "float32"},
+			},
 		})
 		if err != nil {
 			t.Fatalf("DefineFunction: %v", err)
+		}
+		if _, err := client.DefineFunction(ctx, &pb.DefineFunctionRequest{
+			SessionId: sid,
+			NumInputs: 1,
+			SlotMeta:  []*pb.SlotMeta{{Shape: []int64{-1}, Dtype: "float32"}},
+		}); status.Code(err) != codes.InvalidArgument {
+			t.Fatalf("DefineFunction(invalid slot_meta) err = %v, want InvalidArgument", err)
 		}
 		fnCall, err := client.CallFunction(ctx, &pb.CallFunctionRequest{
 			SessionId: sid,
