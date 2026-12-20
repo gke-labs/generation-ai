@@ -30,6 +30,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -70,21 +71,22 @@ type fakeWorkerSession struct {
 type fakeTensorWorker struct {
 	pb.UnimplementedTensorWorkerServer
 
-	mu               sync.Mutex
-	sessionPrefix    string
-	nextSessID       int
-	sessions         map[string]*fakeWorkerSession
-	calls            map[string]int
-	nextErr          map[string]error
-	statusResp       *pb.GetWorkerStatusResponse
-	statusBlock      <-chan struct{}
-	createHook       func(context.Context)
-	deviceProps      *pb.DeviceProperties
-	statsResp        map[string]*pb.GetSessionStatsResponse
-	statsStarted     chan struct{}
-	statsBlock       <-chan struct{}
-	syncWaits        []*bool
-	loadWeightsCalls []*pb.LoadModelWeightsRequest
+	mu                 sync.Mutex
+	sessionPrefix      string
+	nextSessID         int
+	sessions           map[string]*fakeWorkerSession
+	calls              map[string]int
+	nextErr            map[string]error
+	statusResp         *pb.GetWorkerStatusResponse
+	statusBlock        <-chan struct{}
+	createHook         func(context.Context)
+	deviceProps        *pb.DeviceProperties
+	statsResp          map[string]*pb.GetSessionStatsResponse
+	statsStarted       chan struct{}
+	statsBlock         <-chan struct{}
+	syncWaits          []*bool
+	loadWeightsCalls   []*pb.LoadModelWeightsRequest
+	lastDefineFunction *pb.DefineFunctionRequest
 }
 
 func newFakeTensorWorker() *fakeTensorWorker {
@@ -400,6 +402,7 @@ func (w *fakeTensorWorker) DefineFunction(_ context.Context, req *pb.DefineFunct
 	if _, ok := w.sessions[req.GetSessionId()]; !ok {
 		return nil, status.Errorf(codes.NotFound, "session %q not found", req.GetSessionId())
 	}
+	w.lastDefineFunction = proto.CloneOf(req)
 	return &pb.DefineFunctionResponse{}, nil
 }
 
@@ -3490,5 +3493,80 @@ func TestTensorWorker_RunOpsForwarding(t *testing.T) {
 	}
 	if _, ok := srv.workerSessions.Get(sid); !ok {
 		t.Fatalf("router evicted session %q on RunOps handle NotFound", sid)
+	}
+}
+
+func TestTensorWorker_DefineFunctionRewrite(t *testing.T) {
+	ctx := t.Context()
+	worker := newFakeTensorWorker()
+	workerAddr := startFakeWorkerServer(t, worker)
+	agentAddr := startAgent(t, &fakeAgent{endpoint: workerAddr})
+
+	routerSrv := NewServer(nil, "", "", "")
+	routerSrv.UseLocalAgent(agentAddr)
+	client := startRouterGRPC(t, routerSrv)
+
+	slot := func(s uint32) *pb.OpArg { return &pb.OpArg{Kind: &pb.OpArg_ValueSlot{ValueSlot: s}} }
+	makeReq := func(sid string) *pb.DefineFunctionRequest {
+		return &pb.DefineFunctionRequest{
+			SessionId: sid,
+			Name:      "res_rmsnorm",
+			NumInputs: 3,
+			Ops: []*pb.FunctionOp{
+				{Op: "aten.add.Tensor", Args: []*pb.OpArg{slot(0), slot(1)}},
+				{Op: "aten.rms_norm.default", Args: []*pb.OpArg{
+					slot(3),
+					{Kind: &pb.OpArg_SequenceVal{SequenceVal: &pb.OpArgList{Items: []*pb.OpArg{{Kind: &pb.OpArg_IntVal{IntVal: 4}}}}}},
+					slot(2),
+					{Kind: &pb.OpArg_FloatVal{FloatVal: 1e-5}},
+				}},
+			},
+			OutputSlots: []uint32{4, 3},
+		}
+	}
+
+	// 1. CUDA session rewrites aten.add + aten.rms_norm into vxpu.fused_add_rmsnorm.default.
+	cudaSess, err := client.CreateSession(ctx, &pb.CreateSessionRequest{Device: "cuda:0"})
+	if err != nil {
+		t.Fatalf("CreateSession(cuda:0): %v", err)
+	}
+	if _, err := client.DefineFunction(ctx, makeReq(cudaSess.GetSessionId())); err != nil {
+		t.Fatalf("DefineFunction(cuda:0): %v", err)
+	}
+	worker.mu.Lock()
+	gotCUDA := proto.CloneOf(worker.lastDefineFunction)
+	worker.mu.Unlock()
+	if len(gotCUDA.GetOps()) != 1 || gotCUDA.GetOps()[0].GetOp() != "vxpu.fused_add_rmsnorm.default" || gotCUDA.GetOps()[0].GetUnpackOutputs() != 2 {
+		t.Fatalf("forwarded CUDA ops = %v, want single vxpu.fused_add_rmsnorm.default (unpack=2)", gotCUDA.GetOps())
+	}
+	if !slices.Equal(gotCUDA.GetOutputSlots(), []uint32{3, 4}) {
+		t.Fatalf("forwarded CUDA output_slots = %v, want [3 4]", gotCUDA.GetOutputSlots())
+	}
+
+	// 2. CPU session forwards the original aten.* ops untouched (catalog has reference only).
+	cpuSess, err := client.CreateSession(ctx, &pb.CreateSessionRequest{Device: "cpu"})
+	if err != nil {
+		t.Fatalf("CreateSession(cpu): %v", err)
+	}
+	if _, err := client.DefineFunction(ctx, makeReq(cpuSess.GetSessionId())); err != nil {
+		t.Fatalf("DefineFunction(cpu): %v", err)
+	}
+	worker.mu.Lock()
+	gotCPU := proto.CloneOf(worker.lastDefineFunction)
+	worker.mu.Unlock()
+	if len(gotCPU.GetOps()) != 2 || gotCPU.GetOps()[0].GetOp() != "aten.add.Tensor" || gotCPU.GetOps()[1].GetOp() != "aten.rms_norm.default" {
+		t.Fatalf("forwarded CPU ops = %v, want original aten.* ops", gotCPU.GetOps())
+	}
+
+	// 3. VXPU_DISABLE_FUNCTION_REWRITE=1 disables rewriting even on CUDA.
+	t.Setenv("VXPU_DISABLE_FUNCTION_REWRITE", "1")
+	if _, err := client.DefineFunction(ctx, makeReq(cudaSess.GetSessionId())); err != nil {
+		t.Fatalf("DefineFunction(cuda:0 disabled): %v", err)
+	}
+	worker.mu.Lock()
+	gotDisabled := proto.CloneOf(worker.lastDefineFunction)
+	worker.mu.Unlock()
+	if len(gotDisabled.GetOps()) != 2 || gotDisabled.GetOps()[0].GetOp() != "aten.add.Tensor" {
+		t.Fatalf("forwarded disabled CUDA ops = %v, want original aten.* ops", gotDisabled.GetOps())
 	}
 }

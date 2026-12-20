@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"maps"
 	"net"
+	"os"
 	"regexp"
 	"slices"
 	"sort"
@@ -38,6 +39,7 @@ import (
 	"k8s.io/klog/v2"
 
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/kernelplan"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/weightstore"
 )
 
@@ -621,12 +623,24 @@ type resolvedWorkerSession struct {
 	session *workerSession
 	// backendSessionID is the unwrapped session ID expected by the backend TensorWorker.
 	backendSessionID string
+	// device is the session's target PyTorch device (such as "cuda:0" or "cpu"), or empty when unknown.
+	device string
 	// agentHost is the supervising vxpu-agent host, or empty for external executors.
 	agentHost string
 	// servingModelKey is the serving instance key to touch on RPC activity, if any.
 	servingModelKey string
 	// isServingSession reports whether the caller passed a routed "modelKey:backendSessionID".
 	isServingSession bool
+}
+
+func (s *Server) executorDevice(endpoint string) string {
+	s.mu.RLock()
+	info, ok := s.executors[endpoint]
+	s.mu.RUnlock()
+	if !ok {
+		return ""
+	}
+	return info.Probe.GetDevice()
 }
 
 func (r resolvedWorkerSession) touch(s *Server) {
@@ -668,6 +682,7 @@ func (s *Server) resolveWorkerSession(ctx context.Context, sessionID string) (re
 		return resolvedWorkerSession{
 			client:           pb.NewTensorWorkerClient(conn),
 			backendSessionID: backendSessionID,
+			device:           s.executorDevice(target.endpoint),
 			agentHost:        target.agentHost,
 			servingModelKey:  target.modelKey,
 			isServingSession: true,
@@ -688,6 +703,7 @@ func (s *Server) resolveWorkerSession(ctx context.Context, sessionID string) (re
 		client:           pb.NewTensorWorkerClient(conn),
 		session:          sess,
 		backendSessionID: sessionID,
+		device:           sess.device,
 		agentHost:        sess.agentHost,
 		servingModelKey:  sess.servingModelKey,
 	}, nil
@@ -977,12 +993,56 @@ func (s *Server) Sync(ctx context.Context, req *pb.SyncRequest) (*pb.SyncRespons
 	})
 }
 
-// DefineFunction forwards a straight-line op-graph function definition directly
+func functionRewriteDisabled() bool {
+	v := strings.TrimSpace(os.Getenv("VXPU_DISABLE_FUNCTION_REWRITE"))
+	return v == "1" || strings.EqualFold(v, "true")
+}
+
+// DefineFunction applies hardware-gated op-fusion rewrites from the kernel
+// catalog for the session's target device and forwards the function definition
 // to the session's backend worker.
 func (s *Server) DefineFunction(ctx context.Context, req *pb.DefineFunctionRequest) (*pb.DefineFunctionResponse, error) {
-	return forwardSessionRPC(ctx, s, req.GetSessionId(), req, func(r *pb.DefineFunctionRequest, sid string) { r.SessionId = sid }, true, func(c pb.TensorWorkerClient, r *pb.DefineFunctionRequest) (*pb.DefineFunctionResponse, error) {
-		return c.DefineFunction(ctx, r)
-	})
+	sessionID := req.GetSessionId()
+	rs, err := s.resolveWorkerSession(ctx, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	fwd := req
+	rewritten := false
+	if !functionRewriteDisabled() && rs.device != "" {
+		opt, changed, err := kernelplan.RewriteDefineFunction(req, rs.device, nil)
+		if err != nil {
+			klog.FromContext(ctx).Error(err, "Skipping DefineFunction op-fusion rewrite; failed to load default kernel catalog")
+		} else if changed {
+			fwd = opt
+			rewritten = true
+		}
+	}
+	if rs.isServingSession {
+		if !rewritten {
+			fwd = proto.CloneOf(req)
+		}
+		fwd.SessionId = rs.backendSessionID
+	}
+	if rewritten {
+		klog.FromContext(ctx).V(1).Info(
+			"Rewrote DefineFunction op graph for target hardware",
+			"session_id", sessionID,
+			"name", req.GetName(),
+			"device", rs.device,
+			"ops_before", len(req.GetOps()),
+			"ops_after", len(fwd.GetOps()),
+		)
+	}
+	resp, err := rs.client.DefineFunction(ctx, fwd)
+	if err != nil {
+		if status.Code(err) == codes.NotFound {
+			rs.onNotFound(ctx, s, sessionID)
+		}
+		return nil, err
+	}
+	rs.touch(s)
+	return resp, nil
 }
 
 // workerPackageKeyPattern validates compiled package keys before staging or

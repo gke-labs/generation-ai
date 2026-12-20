@@ -1282,7 +1282,12 @@ dead-pod sessions. Local `--agent` development mode keeps sessions in memory
 without requiring a Kubernetes API server. The router forwards `PutTensor`,
 `GetTensor`, `RunOp`, `RunOps`, `FreeTensors`, `Sync`, `DefineFunction`, `CallFunction`,
 `FreeFunctions`, `GetSessionStats`, and `CloseSession` directly over a pooled
-gRPC connection, using mTLS when configured. For routed serving session IDs
+gRPC connection, using mTLS when configured. Before forwarding `DefineFunction`,
+the router runs `kernelplan.RewriteDefineFunction` against `kernel_catalog.json`
+for the session's target device, fusing safe `aten.add` plus `aten.rms_norm`
+subgraphs into `vxpu.fused_add_rmsnorm.default` when the target device has a
+non-reference kernel body. Setting `VXPU_DISABLE_FUNCTION_REWRITE=1` disables
+this rewrite pass. For routed serving session IDs
 (`modelKey:backendSessionID`), `GetSessionStats` dispatches directly to the
 serving executor's `TensorWorker` endpoint without querying Kubernetes
 `WorkerSession` objects. For `LoadModelWeights`, the router resolves the
