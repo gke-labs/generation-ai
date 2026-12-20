@@ -368,6 +368,8 @@ class TestRemoteFrontend(unittest.TestCase):
             orig_cap = torch.cuda.get_device_capability
             orig_mem = torch.cuda.mem_get_info
             orig_capturing = torch.cuda.is_current_stream_capturing
+            orig_cuda_event = torch.cuda.Event
+            orig_torch_event = torch.Event
             orig_seed = torch.cuda.manual_seed
             orig_rand_seed = torch.cuda.random.manual_seed
             orig_accel_idx = torch.accelerator.current_device_index
@@ -390,6 +392,69 @@ class TestRemoteFrontend(unittest.TestCase):
                 stream.synchronize()
                 torch.accelerator.synchronize()
                 torch.accelerator.empty_cache()
+
+                # Pinned-memory host factories and Tensor.pin_memory() degrade cleanly without a local GPU.
+                for pinned_t in (
+                    torch.zeros((2, 3), dtype=torch.bool, pin_memory=True),
+                    torch.empty((2,), pin_memory=True),
+                    torch.ones((2,), pin_memory=True),
+                    torch.full((2,), 3.0, pin_memory=True),
+                    torch.tensor([1, 2], pin_memory=True),
+                ):
+                    self.assertEqual(pinned_t.device.type, "cpu")
+                    self.assertFalse(pinned_t.is_pinned())
+                cpu_t = torch.tensor([1.0, 2.0])
+                self.assertIs(cpu_t.pin_memory(), cpu_t)
+                self.assertIs(cpu_t.pin_memory("cuda"), cpu_t)
+                with self.assertRaises((RuntimeError, NotImplementedError)):
+                    torch.empty((2,), device="meta").pin_memory()
+
+                # Shimmed torch.Event and torch.cuda.Event handle CUDA/default devices and delegate CPU devices.
+                ev_default = torch.Event()
+                ev_start = torch.Event(device="cuda", enable_timing=True)
+                ev_end = torch.cuda.Event(enable_timing=True, blocking=True)
+                ev_cpu = torch.Event(device="cpu")
+                self.assertEqual(ev_default.device, torch.device("cuda", 0))
+                self.assertEqual(ev_start.device, torch.device("cuda", 0))
+                cuda_event_cls: type = torch.cuda.Event
+                torch_event_cls: type = torch.Event
+                self.assertTrue(issubclass(torch_event_cls, torch_event_cls))
+                self.assertTrue(issubclass(cuda_event_cls, torch_event_cls))
+                for ev in (ev_default, ev_start, ev_end, ev_cpu):
+                    self.assertIsInstance(ev, torch.Event)
+                for ev in (ev_default, ev_start, ev_end):
+                    self.assertIsInstance(ev, torch.cuda.Event)
+                self.assertIsInstance(ev_cpu, orig_torch_event)
+                with self.assertRaises(RuntimeError):
+                    ev_start.elapsed_time(ev_end)
+                ev_default.record()
+                ev_start.record()
+                ev_end.record()
+                ev_end.wait()
+                self.assertTrue(ev_end.query())
+                ev_end.synchronize()
+                self.assertGreaterEqual(ev_start.elapsed_time(ev_end), 0.0)
+                with self.assertRaises(RuntimeError):
+                    ev_default.elapsed_time(ev_end)
+                with self.assertRaises(TypeError):
+                    ev_start.elapsed_time(ev_cpu)
+                with self.assertRaises(ValueError):
+                    torch.Event(device="cuda:1")
+
+                # Scalar slice and index assignment on RemoteTensor matches local PyTorch.
+                mask_ref = torch.ones((2, 4), dtype=torch.bool)
+                mask_rem = mask_ref.to("cuda")
+                mask_ref[..., -1:], mask_rem[..., -1:] = 0, 0
+                self.assertTrue(torch.equal(mask_rem.cpu(), mask_ref))
+                flags_ref = torch.zeros((3,), dtype=torch.bool)
+                flags_rem = flags_ref.to("cuda")
+                flags_ref[0], flags_rem[0] = True, True
+                self.assertTrue(torch.equal(flags_rem.cpu(), flags_ref))
+                vals_ref = torch.zeros((2, 4), dtype=torch.float32)
+                vals_rem = vals_ref.to("cuda")
+                vals_ref[:, 1:3], vals_rem[:, 1:3] = 2.5, 2.5
+                self.assertTrue(torch.equal(vals_rem.cpu(), vals_ref))
+
                 # Simulate a CUDA-built PyTorch wheel with CUDA_VISIBLE_DEVICES="" where
                 # torch.optim runs _accelerator_graph_capture_health_check().
                 p = torch.nn.Parameter(torch.ones((2, 2), device="cuda"))
@@ -448,6 +513,8 @@ class TestRemoteFrontend(unittest.TestCase):
             self.assertIs(torch.cuda.get_device_capability, orig_cap)
             self.assertIs(torch.cuda.mem_get_info, orig_mem)
             self.assertIs(torch.cuda.is_current_stream_capturing, orig_capturing)
+            self.assertIs(torch.cuda.Event, orig_cuda_event)
+            self.assertIs(torch.Event, orig_torch_event)
             self.assertIs(torch.cuda.manual_seed, orig_seed)
             self.assertIs(torch.cuda.random.manual_seed, orig_rand_seed)
             self.assertIs(torch.accelerator.current_device_index, orig_accel_idx)

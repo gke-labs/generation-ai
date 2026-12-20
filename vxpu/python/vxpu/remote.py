@@ -26,6 +26,7 @@ from dataclasses import dataclass
 import functools
 import math
 import threading
+import time
 import types
 from typing import Any, TypeGuard, cast, overload
 import weakref
@@ -823,6 +824,32 @@ class _RemoteFunctionMode(TorchFunctionMode):
 
     def dispatch_eager(self, func: Any, args: tuple[object, ...], kw: dict[str, object]) -> object:
         first = args[0] if args else None
+        if self._session.cuda_shimmed:
+            if (
+                func is torch.Tensor.pin_memory
+                and isinstance(first, torch.Tensor)
+                and not isinstance(first, RemoteTensor)
+                and first.device.type == "cpu"
+            ):
+                pin_dev = args[1] if len(args) > 1 else kw.get("device")
+                if pin_dev is None or _check_remote_device(self._session, pin_dev):
+                    return first
+            if (
+                kw.get("pin_memory")
+                and not _check_remote_device(self._session, kw.get("device"))
+                and not (kw.get("device") is None and isinstance(first, RemoteTensor))
+            ):
+                kw["pin_memory"] = False
+        if (
+            func is torch.Tensor.__setitem__
+            and len(args) == 3
+            and isinstance(first, RemoteTensor)
+            and isinstance(args[2], (bool, int, float))
+        ):
+            scalar = first.session.run_op(
+                "aten.full.default", ((), args[2]), {"dtype": first.dtype, "device": first.session.device}
+            )
+            return func(first, args[1], scalar, **kw)
         if func is torch.Tensor.to and isinstance(first, torch.Tensor):
             dev, dt, copy, mf = _parse_to_args(args[1:], kw)
             if (moved := _move_tensor(self._session, first, dev, dt, copy, mf)) is not None:
@@ -932,6 +959,17 @@ class _RemoteDispatchMode(TorchDispatchMode):
             and (src_ref := elem_handle_ref(src)) is not None
         ):
             return _copy_meta_elem(dst, src, src_ref)
+        if self._session.cuda_shimmed:
+            if (
+                func == torch.ops.aten._pin_memory.default
+                and len(args) >= 1
+                and isinstance(args[0], torch.Tensor)
+                and args[0].device.type == "cpu"
+                and (len(args) < 2 or args[1] is None or _check_remote_device(self._session, args[1]))
+            ):
+                return args[0]
+            if kw.get("pin_memory"):
+                kw = {**kw, "pin_memory": False}
         if not str(func).startswith("profiler."):
             self._session.abort_capture(f"local host op {func}")
         return func(*args, **kw)
@@ -1052,9 +1090,10 @@ class RemoteDeviceProperties:
 def _cuda_shim(session: RemoteSession) -> Generator[None, None, None]:
     """Installs a narrowly scoped, reversible torch.cuda and torch.accelerator shim on GPU-less hosts only.
 
-    The shim overrides torch.cuda device/stream queries and torch.accelerator
-    stream/device queries so CUDA-built PyTorch wheels do not query a local GPU
-    when none is visible. The RNG shims back torch.cuda seed and state calls
+    The shim overrides torch.cuda device, stream, and event queries, torch.Event
+    for CUDA devices, and torch.accelerator stream and device queries so
+    CUDA-built PyTorch wheels do not query a local GPU when none is visible. The
+    RNG shims back torch.cuda seed and state calls
     with a client-local torch.Generator for compatibility on GPU-less hosts;
     they do not seed or synchronize random ops executed on the remote
     TensorWorker.
@@ -1138,6 +1177,58 @@ def _cuda_shim(session: RemoteSession) -> Generator[None, None, None]:
         def query(self) -> bool:
             return True
 
+    orig_torch_event: Any = torch.Event
+
+    class _RemoteEvent:
+        def __init__(
+            self, enable_timing: bool = False, blocking: bool = False, interprocess: bool = False, external: bool = False
+        ) -> None:
+            del blocking, interprocess, external
+            self.device, self.event_id = _REMOTE_CUDA_DEVICE, 0
+            self._enable_timing = bool(enable_timing)
+            self._recorded_ns: int | None = None
+
+        def record(self, stream: object = None) -> None:
+            del stream
+            if self._enable_timing:
+                session.sync()
+            self._recorded_ns = time.perf_counter_ns()
+
+        def wait(self, stream: object = None) -> None:
+            del stream
+
+        def query(self) -> bool:
+            return True
+
+        def synchronize(self) -> None:
+            if self._recorded_ns is not None:
+                session.sync()
+
+        def elapsed_time(self, end_event: object) -> float:
+            if not isinstance(end_event, _RemoteEvent):
+                raise TypeError(f"elapsed_time expected a CUDA Event, got {type(end_event).__name__}")
+            if not self._enable_timing or not end_event._enable_timing:
+                raise RuntimeError("elapsed_time requires both events to be created with enable_timing=True")
+            if self._recorded_ns is None or end_event._recorded_ns is None:
+                raise RuntimeError("both events must be recorded before calling elapsed_time")
+            return (end_event._recorded_ns - self._recorded_ns) / 1e6
+
+    class _RemoteTorchEventMeta(type):
+        def __instancecheck__(cls, instance: object) -> bool:
+            return super().__instancecheck__(instance) or isinstance(instance, (_RemoteEvent, orig_torch_event))
+
+        def __subclasscheck__(cls, subclass: type) -> bool:
+            return super().__subclasscheck__(subclass) or issubclass(subclass, (_RemoteEvent, orig_torch_event))
+
+    class _RemoteTorchEvent(metaclass=_RemoteTorchEventMeta):
+        def __new__(
+            cls, device: object = None, *, enable_timing: bool = False, blocking: bool = False, interprocess: bool = False
+        ) -> Any:
+            kw = {"enable_timing": enable_timing, "blocking": blocking, "interprocess": interprocess}
+            if device is None or _check_remote_device(session, device):
+                return _RemoteEvent(**kw)
+            return orig_torch_event(device, **kw)
+
     def _current_stream(device: object = None, /) -> _RemoteStream:
         _set_dev(device)
         return _RemoteStream()
@@ -1165,7 +1256,8 @@ def _cuda_shim(session: RemoteSession) -> Generator[None, None, None]:
         "is_bf16_supported": _bf16_supported,
         "is_current_stream_capturing": lambda: False,
         "device_count": lambda: 1, "current_device": lambda: 0, "set_device": _set_dev,
-        "device": _RemoteCudaDevice, "synchronize": _sync, "empty_cache": lambda: session.flush_frees(),
+        "device": _RemoteCudaDevice, "Event": _RemoteEvent, "synchronize": _sync,
+        "empty_cache": lambda: session.flush_frees(),
         "get_device_capability": _capability, "get_device_name": _name,
         "get_device_properties": _props, **rng_overrides,
     }
@@ -1188,11 +1280,13 @@ def _cuda_shim(session: RemoteSession) -> Generator[None, None, None]:
         setattr(cuda_random, k, rng_overrides[k])
     for k, v in accel_overrides.items():
         setattr(torch.accelerator, k, v)
+    setattr(torch, "Event", _RemoteTorchEvent)
     session.cuda_shimmed = True
     try:
         yield
     finally:
         session.cuda_shimmed = False
+        setattr(torch, "Event", orig_torch_event)
         for k, v in saved.items():
             setattr(torch.cuda, k, v)
         for k, v in saved_rng.items():
