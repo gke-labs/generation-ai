@@ -50,7 +50,16 @@ from torch.utils._python_dispatch import (
     _get_current_dispatch_mode_stack,  # pyright: ignore[reportPrivateUsage]
 )
 
-from . import client, plan, server_target, worker_pb2, worker_pb2_grpc, worker_server, xla_runtime
+from . import (
+    client,
+    plan,
+    server_target,
+    torchtpu_runtime,
+    worker_pb2,
+    worker_pb2_grpc,
+    worker_server,
+    xla_runtime,
+)
 
 _REMOTE_CUDA_DEVICE = torch.device("cuda", 0)
 _REMOTE_XLA_DEVICE = torch.device("xla", 0)
@@ -133,6 +142,7 @@ def _to_device(value: object) -> torch.device | None:
 def _check_remote_device(session: RemoteSession, value: object) -> bool:
     if not isinstance(value, (torch.device, str, int)) or isinstance(value, bool):
         return False
+    value = _normalize_tpu_device_str(session, value)
     dev = _to_device(value)
     if dev is None or dev.type != session.device.type:
         return False
@@ -776,14 +786,49 @@ def is_host_transfer(session: RemoteSession, func: Any, args: tuple[object, ...]
     if func is torch.Tensor.cpu and isinstance(first, RemoteTensor) and session.device.type != "cpu":
         return True
     if func is torch.Tensor.to and isinstance(first, RemoteTensor):
-        dev_type = _device_type_hint(kw.get("device"))
-        if dev_type is None and len(args) > 1:
-            dev_type = _device_type_hint(args[1])
-            if dev_type is None and isinstance(args[1], torch.Tensor):
-                dev_type = args[1].device.type
+        dev_arg = kw.get("device")
+        if dev_arg is None and len(args) > 1:
+            dev_arg = args[1]
+        dev_type = _device_type_hint(_normalize_tpu_device_str(session, dev_arg))
+        if dev_type is None and isinstance(dev_arg, torch.Tensor):
+            dev_type = dev_arg.device.type
         if dev_type is not None and dev_type != session.device.type and dev_type != "meta":
             return True
     return False
+
+
+def _resolve_client_device(remote_device: str) -> torch.device:
+    """Maps a worker's reported device string to a client-side torch.device.
+
+    When a TorchTPU worker reports 'tpu' or 'tpu:N', uses torch.device('tpu', 0)
+    if the client's PyTorch runtime registered the 'tpu' PrivateUse1 backend.
+    CPU-only clients without torch_tpu fall back to _REMOTE_XLA_DEVICE so
+    RemoteTensor and autocast queries use a valid local torch.device type while
+    preserving session.remote_device == 'tpu:N'.
+    """
+    prefix = remote_device.strip().lower().split(":", 1)[0]
+    if prefix == "tpu":
+        try:
+            return torch.device("tpu", 0)
+        except RuntimeError:
+            return _REMOTE_XLA_DEVICE
+    if prefix == "xla":
+        return _REMOTE_XLA_DEVICE
+    return _REMOTE_CUDA_DEVICE
+
+
+def _normalize_tpu_device_str(session: RemoteSession, value: object) -> object:
+    """Maps 'tpu' and 'tpu:0' strings to session.device on CPU-only TPU sessions."""
+    if (
+        not isinstance(value, str)
+        or session.device.type != "xla"
+        or not torchtpu_runtime.is_tpu_device_name(value)
+    ):
+        return value
+    idx = torchtpu_runtime.parse_tpu_device_index(value)
+    if idx not in (None, 0):
+        raise ValueError(f"remote TPU device index {idx} out of range (available: 1)")
+    return session.device
 
 
 def _unavailable_remote_indexing(session: RemoteSession, func: object, args: tuple[object, ...]) -> bool:
@@ -795,7 +840,7 @@ def _unavailable_remote_indexing(session: RemoteSession, func: object, args: tup
     dev_type = args[0].device.type
     if dev_type != session.device.type:
         return False
-    return (dev_type == "cuda" and session.cuda_shimmed) or dev_type == "xla"
+    return (dev_type == "cuda" and session.cuda_shimmed) or dev_type in ("xla", "tpu")
 
 
 def _skip_top_level_dynamo_frame(code: types.CodeType) -> None:
@@ -821,6 +866,12 @@ class _RemoteFunctionMode(TorchFunctionMode):
         self, func: Any, types: tuple[type, ...], args: tuple[object, ...] = (), kwargs: Mapping[str, object] | None = None
     ) -> object:
         kw = dict(kwargs) if kwargs else {}
+        if "device" in kw:
+            kw["device"] = _normalize_tpu_device_str(self._session, kw["device"])
+        if func is torch.Tensor.to and len(args) >= 2 and isinstance(args[1], str):
+            norm_dev = _normalize_tpu_device_str(self._session, args[1])
+            if norm_dev is not args[1]:
+                args = (args[0], norm_dev, *args[2:])
         if torch.compiler.is_compiling():
             if (
                 (func in (torch.tensor, torch.as_tensor) and kw.get("device") is not None)
@@ -1773,9 +1824,7 @@ class RemoteSession:
             self.mesh_axes: tuple[str, ...] = (
                 tuple(resp.mesh.axes) if resp.HasField("mesh") else ()
             )
-            self.device: torch.device = (
-                _REMOTE_XLA_DEVICE if self.remote_device.startswith("xla") else _REMOTE_CUDA_DEVICE
-            )
+            self.device: torch.device = _resolve_client_device(self.remote_device)
             with _active_lock:
                 _sessions_by_id[self.session_id] = self
             contexts: list[contextlib.AbstractContextManager[object]] = [

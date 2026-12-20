@@ -1,0 +1,33 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Prototype Cloud TPU executor image (PyTorch CPU + torch_tpu + libtpu + vxpu-agent).
+# The legacy PyTorch/XLA TPU executor image is cloudbuild-tpu.yaml and the
+# CUDA/CPU executor image is cloudbuild.yaml.
+steps:
+  - name: gcr.io/cloud-builders/docker
+    entrypoint: sh
+    args:
+      - -ec
+      - |
+        commit="${_TREE_COMMIT}"
+        if [ -z "$$commit" ]; then commit="${COMMIT_SHA}"; fi
+        exec docker build -f vxpu/images/executor-torchtpu/Dockerfile --build-arg "TREE_COMMIT=$$commit" -t "${_IMAGE}" .
+images:
+  - ${_IMAGE}
+options:
+  machineType: E2_HIGHCPU_8
+substitutions:
+  _IMAGE: gcr.io/example/vxpu-executor-torchtpu:dev
+  _TREE_COMMIT: ""
