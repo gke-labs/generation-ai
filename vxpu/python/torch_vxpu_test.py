@@ -28,6 +28,7 @@ import subprocess
 import sys
 import time
 import unittest
+from collections.abc import Callable
 from concurrent import futures
 from typing import Any
 
@@ -100,6 +101,7 @@ def _run_in_subprocess() -> int:
             self.call_calls: int = 0
             self.free_handles_count: int = 0
             self.freed_handles: list[int] = []
+            self.executed_ops: list[str] = []
 
         def DefineFunction(
             self,
@@ -123,6 +125,7 @@ def _run_in_subprocess() -> int:
             context: grpc.ServicerContext,
         ) -> worker_pb2.RunOpsResponse:
             for op in request.ops:
+                self.executed_ops.append(op.op)
                 self.free_handles_count += len(op.free_handles)
                 self.freed_handles.extend(int(h) for h in op.free_handles)
             return super().RunOps(request, context)
@@ -135,6 +138,14 @@ def _run_in_subprocess() -> int:
             self.free_handles_count += len(request.handles)
             self.freed_handles.extend(int(h) for h in request.handles)
             return super().FreeTensors(request, context)
+
+        def get_worker_tensor(self, handle: int) -> torch.Tensor:
+            for sid, sess in self._sessions.items():
+                try:
+                    return sess.memory.get_resident(sid, handle)
+                except KeyError:
+                    continue
+            raise KeyError(f"handle {handle} not found in worker sessions")
 
     class _IsolatedSuite(unittest.TestCase):
         servicer: _CountingServicer
@@ -497,7 +508,7 @@ def _run_in_subprocess() -> int:
             import hashlib
             import shutil
             import tempfile
-            from collections.abc import Callable, Generator
+            from collections.abc import Generator
             from dataclasses import dataclass
             from unittest import mock
 
@@ -788,6 +799,476 @@ def _run_in_subprocess() -> int:
                         self.assertNotEqual(m_auto.model.embed_tokens.weight.device.type, "vxpu")
                 self.assertIs(fx.pretrained_cls.__dict__["from_pretrained"], fx.pre_fp)
                 self.assertIs(fx.tf_hub.__dict__["cached_files"], fx.pre_cf)
+
+        def test_lazy_out_fusion_and_cpp_shape_fast_path_op_counts(self) -> None:
+            with torch_vxpu.connect(self.addr, device="cpu"):
+                torch_vxpu.set_batch_limit(2000)
+                a = torch.ones((16, 16)).to("vxpu")
+                b = torch.ones((16, 16)).to("vxpu")
+
+                # 1. 500x out-of-place add queues 500 functional ops (not 1,000).
+                x = a.clone()
+                torch_vxpu.flush()
+                self.servicer.executed_ops.clear()
+                torch_vxpu.reset_stats()
+                for _ in range(500):
+                    x = x + b
+                st = torch_vxpu.stats()
+                self.assertEqual(st["flushes"], 0)
+                self.assertEqual(st["queued_ops"], 500)
+                self.assertEqual(st["fused_out_calls"], 500)
+                self.assertEqual(st["cpp_shape_fast_path_calls"], 500)
+                self.assertEqual(st["meta_fast_path_calls"], 0)
+                self.assertEqual(st["sync_fallback_calls"], 0)
+                out_add = x.cpu()
+                self.assertAlmostEqual(float(out_add[0, 0].item()), 501.0, places=4)
+                self.assertEqual(self.servicer.executed_ops, ["aten.add.Tensor"] * 500)
+
+                # 2. 500x relu uses pure-C++ shape inference with zero Meta bounces.
+                x = a.clone()
+                torch_vxpu.flush()
+                self.servicer.executed_ops.clear()
+                torch_vxpu.reset_stats()
+                for _ in range(500):
+                    x = x.relu()
+                st = torch_vxpu.stats()
+                self.assertEqual(st["queued_ops"], 500)
+                self.assertEqual(st["cpp_shape_fast_path_calls"], 500)
+                self.assertEqual(st["meta_fast_path_calls"], 0)
+                self.assertEqual(st["sync_fallback_calls"], 0)
+                self.assertTrue(torch.allclose(x.cpu(), torch.ones((16, 16))))
+                self.assertEqual(self.servicer.executed_ops, ["aten.relu.default"] * 500)
+
+                # 3. 250x (add + relu) queues 500 ops total with zero empty_strided ops.
+                x = a.clone()
+                torch_vxpu.flush()
+                self.servicer.executed_ops.clear()
+                torch_vxpu.reset_stats()
+                for _ in range(250):
+                    x = (x + b).relu()
+                st = torch_vxpu.stats()
+                self.assertEqual(st["queued_ops"], 500)
+                self.assertEqual(st["fused_out_calls"], 250)
+                self.assertEqual(st["cpp_shape_fast_path_calls"], 500)
+                self.assertEqual(st["meta_fast_path_calls"], 0)
+                self.assertAlmostEqual(float(x.cpu()[0, 0].item()), 251.0, places=4)
+                self.assertNotIn("aten.empty_strided.default", self.servicer.executed_ops)
+                self.assertEqual(len(self.servicer.executed_ops), 500)
+
+                # 4. Common unary, binary, and matmul ops fuse without empty_strided.
+                pos = torch.full((4, 4), 2.0).to("vxpu")
+                pos3 = torch.full((2, 4, 4), 2.0).to("vxpu")
+                bias = torch.ones((4,)).to("vxpu")
+                torch_vxpu.flush()
+                self.servicer.executed_ops.clear()
+                torch_vxpu.reset_stats()
+                _ = (
+                    pos - pos,
+                    pos * pos,
+                    pos / pos,
+                    pos @ pos,
+                    torch.bmm(pos3, pos3),
+                    torch.addmm(bias, pos, pos),
+                    nn.functional.silu(pos),
+                    nn.functional.gelu(pos),
+                    pos.sigmoid(),
+                    pos.tanh(),
+                    -pos,
+                    pos.abs(),
+                    pos.exp(),
+                    pos.log(),
+                    pos.sqrt(),
+                    pos.rsqrt(),
+                    pos.sin(),
+                    pos.cos(),
+                    pos == pos,
+                    pos < pos,
+                    pos > pos,
+                )
+                torch_vxpu.flush()
+                st = torch_vxpu.stats()
+                self.assertEqual(st["meta_fast_path_calls"], 0)
+                self.assertEqual(st["sync_fallback_calls"], 0)
+                self.assertNotIn("aten.empty_strided.default", self.servicer.executed_ops)
+
+        def test_cpp_shape_fast_path_parity_and_edge_cases(self) -> None:
+            ext = torch_vxpu.ensure_registered()
+
+            def _assert_parity(got: torch.Tensor, ref: torch.Tensor, label: str) -> None:
+                self.assertEqual(tuple(got.shape), tuple(ref.shape), f"{label}: shape")
+                self.assertEqual(tuple(got.stride()), tuple(ref.stride()), f"{label}: stride")
+                self.assertEqual(got.dtype, ref.dtype, f"{label}: dtype")
+                torch_vxpu.flush()
+                worker_t = self.servicer.get_worker_tensor(ext.get_handle(got))
+                self.assertEqual(worker_t.dtype, ref.dtype, f"{label}: actual worker dtype")
+                self.assertEqual(tuple(worker_t.shape), tuple(ref.shape), f"{label}: actual worker shape")
+                got_cpu = got.cpu()
+                self.assertEqual(got_cpu.dtype, ref.dtype, f"{label}: downloaded dtype")
+                if ref.numel() == 0:
+                    self.assertEqual(tuple(got_cpu.shape), tuple(ref.shape), f"{label}: empty shape")
+                elif ref.dtype == torch.bool or not ref.is_floating_point():
+                    self.assertTrue(torch.equal(got_cpu, ref), f"{label}: exact values")
+                else:
+                    atol = 1e-2 if ref.dtype in (torch.float16, torch.bfloat16) else 1e-5
+                    self.assertTrue(torch.allclose(got_cpu, ref, atol=atol, rtol=atol), f"{label}: values")
+
+            with torch_vxpu.connect(self.addr, device="cpu"):
+                _seed(29)
+
+                # 1. Unary ops: floats, int/bool promotion, zero-size, 0-D, and non-contiguous.
+                def _gelu_none(t: torch.Tensor) -> torch.Tensor:
+                    return nn.functional.gelu(t, approximate="none")
+
+                def _gelu_tanh(t: torch.Tensor) -> torch.Tensor:
+                    return nn.functional.gelu(t, approximate="tanh")
+
+                unary_specs: list[tuple[str, Callable[[torch.Tensor], torch.Tensor]]] = [
+                    ("relu", torch.relu),
+                    ("silu", nn.functional.silu),
+                    ("gelu_none", _gelu_none),
+                    ("gelu_tanh", _gelu_tanh),
+                    ("sigmoid", torch.sigmoid),
+                    ("tanh", torch.tanh),
+                    ("neg", torch.neg),
+                    ("abs", torch.abs),
+                    ("exp", torch.exp),
+                    ("log", torch.log),
+                    ("sqrt", torch.sqrt),
+                    ("rsqrt", torch.rsqrt),
+                    ("sin", torch.sin),
+                    ("cos", torch.cos),
+                ]
+                for dt in (torch.float32, torch.float64, torch.float16, torch.bfloat16):
+                    x_cpu = torch.rand((3, 4), dtype=dt) + 0.5
+                    x_v = x_cpu.to("vxpu")
+                    for name, fn in unary_specs:
+                        _assert_parity(fn(x_v), fn(x_cpu), f"{name}[{dt}]")
+
+                # Integer / bool unary promotion and same-dtype checks.
+                x_i32 = torch.tensor([[1, 2], [3, 4]], dtype=torch.int32)
+                x_bool = torch.tensor([[True, False], [False, True]], dtype=torch.bool)
+                int_unary_specs: list[tuple[str, Callable[[torch.Tensor], torch.Tensor]]] = [
+                    ("relu_i32", torch.relu),
+                    ("neg_i32", torch.neg),
+                    ("abs_i32", torch.abs),
+                    ("sigmoid_i32", torch.sigmoid),
+                    ("tanh_i32", torch.tanh),
+                    ("exp_i32", torch.exp),
+                    ("log_i32", torch.log),
+                    ("sqrt_i32", torch.sqrt),
+                    ("rsqrt_i32", torch.rsqrt),
+                    ("sin_i32", torch.sin),
+                    ("cos_i32", torch.cos),
+                ]
+                for name, fn in int_unary_specs:
+                    _assert_parity(fn(x_i32.to("vxpu")), fn(x_i32), name)
+                _assert_parity(torch.sigmoid(x_bool.to("vxpu")), torch.sigmoid(x_bool), "sigmoid_bool")
+
+                # Zero-size and 0-D tensors.
+                for shape in ((), (0,), (0, 4), (2, 0, 3)):
+                    z_cpu = torch.full(shape, 1.5, dtype=torch.float32)
+                    z_v = z_cpu.to("vxpu")
+                    _assert_parity(z_v.relu(), z_cpu.relu(), f"relu{shape}")
+                    _assert_parity(z_v + z_v, z_cpu + z_cpu, f"add{shape}")
+
+                # Non-contiguous and ambiguous channels_last inputs fall back to Meta for exact stride parity.
+                nc_base = torch.rand((4, 6)) + 0.5
+                cl_cpu = (torch.rand((2, 3, 4, 5)) + 0.5).to(memory_format=torch.channels_last)
+                for label, inp_cpu in (
+                    ("transpose", nc_base.t()),
+                    ("slice_step", nc_base[:, ::2]),
+                    ("expand_0stride", torch.rand((4, 1)).expand(4, 6) + 0.5),
+                    ("channels_last", cl_cpu),
+                ):
+                    if label == "transpose":
+                        inp_v = nc_base.to("vxpu").t()
+                    elif label == "slice_step":
+                        inp_v = nc_base.to("vxpu")[:, ::2]
+                    elif label == "expand_0stride":
+                        inp_v = (inp_cpu[:, :1]).contiguous().to("vxpu").expand(4, 6)
+                    else:
+                        inp_v = inp_cpu.contiguous().to("vxpu").to(memory_format=torch.channels_last)
+                    _assert_parity(inp_v.relu(), inp_cpu.relu(), f"relu[{label}]")
+                    _assert_parity(inp_v.sigmoid(), inp_cpu.sigmoid(), f"sigmoid[{label}]")
+
+                # Ambiguous channels_last shapes (C=1 or H=W=1) have is_contiguous()==True
+                # yet suggest_memory_format()==channels_last; verify they bypass the C++
+                # fast path and keep exact stride/value parity.
+                for label, shape in (("channels_last_c1", (2, 1, 4, 4)), ("channels_last_hw1", (2, 3, 1, 1))):
+                    amb_cpu = (torch.rand(shape) + 0.5).to(memory_format=torch.channels_last)
+                    amb_meta = torch.empty(shape, device="meta").to(memory_format=torch.channels_last)
+                    amb_v = amb_cpu.contiguous().to("vxpu").to(memory_format=torch.channels_last)
+                    torch_vxpu.flush()
+                    torch_vxpu.reset_stats()
+                    got_relu = amb_v.relu()
+                    self.assertEqual(torch_vxpu.stats()["cpp_shape_fast_path_calls"], 0, f"relu[{label}]: bypassed fast path")
+                    self.assertEqual(tuple(got_relu.stride()), tuple(amb_meta.relu().stride()), f"relu[{label}]: stride")
+                    self.assertTrue(torch.allclose(got_relu.cpu(), amb_cpu.relu(), atol=1e-5), f"relu[{label}]: values")
+
+                    torch_vxpu.reset_stats()
+                    got_sig = amb_v.sigmoid()
+                    got_add = amb_v + amb_v
+                    self.assertEqual(torch_vxpu.stats()["cpp_shape_fast_path_calls"], 0, f"sig/add[{label}]: bypassed fast path")
+                    _assert_parity(got_sig, amb_cpu.sigmoid(), f"sigmoid[{label}]")
+                    _assert_parity(got_add, amb_cpu + amb_cpu, f"add[{label}]")
+
+                # 2. Binary ops: broadcasting, mixed dtypes, rounding_mode, wrapped scalars, non-contiguous.
+                a_bcast = torch.randn((4, 1))
+                b_bcast = torch.randn((1, 5))
+                _assert_parity(a_bcast.to("vxpu") + b_bcast.to("vxpu"), a_bcast + b_bcast, "add_bcast")
+                _assert_parity(
+                    torch.add(a_bcast.to("vxpu"), b_bcast.to("vxpu"), alpha=2.5),
+                    torch.add(a_bcast, b_bcast, alpha=2.5),
+                    "add_alpha_bcast",
+                )
+                _assert_parity(a_bcast.to("vxpu") - b_bcast.to("vxpu"), a_bcast - b_bcast, "sub_bcast")
+                _assert_parity(a_bcast.to("vxpu") * b_bcast.to("vxpu"), a_bcast * b_bcast, "mul_bcast")
+                _assert_parity(
+                    a_bcast.to("vxpu") / (b_bcast.abs() + 0.5).to("vxpu"),
+                    a_bcast / (b_bcast.abs() + 0.5),
+                    "div_bcast",
+                )
+                _assert_parity(a_bcast.to("vxpu") > b_bcast.to("vxpu"), a_bcast > b_bcast, "gt_bcast")
+
+                # Mixed dtypes & division modes.
+                ai = torch.tensor([[7, 8], [9, 10]], dtype=torch.int32)
+                bi = torch.tensor([[2, 3], [4, 5]], dtype=torch.int32)
+                bf = torch.tensor([[0.5, 1.5], [2.5, 3.5]], dtype=torch.float32)
+                _assert_parity(ai.to("vxpu") + bf.to("vxpu"), ai + bf, "add_i32_f32")
+                _assert_parity(ai.to("vxpu") / bi.to("vxpu"), ai / bi, "div_i32_true")
+                _assert_parity(
+                    torch.div(ai.to("vxpu"), bi.to("vxpu"), rounding_mode="trunc"),
+                    torch.div(ai, bi, rounding_mode="trunc"),
+                    "div_i32_trunc",
+                )
+                _assert_parity(
+                    torch.div(ai.to("vxpu"), bi.to("vxpu"), rounding_mode="floor"),
+                    torch.div(ai, bi, rounding_mode="floor"),
+                    "div_i32_floor",
+                )
+
+                # Wrapped 0-D scalar promotion on float16 (2-D and 0-D) and int32/bool + Python float.
+                h2 = torch.ones((2, 2), dtype=torch.float16)
+                _assert_parity(h2.to("vxpu") + 1.5, h2 + 1.5, "f16_2d_plus_scalar")
+                h0 = torch.tensor(1.0, dtype=torch.float16)
+                _assert_parity(h0.to("vxpu") + 1.5, h0 + 1.5, "f16_0d_plus_scalar")
+                _assert_parity(ai.to("vxpu") + 1.5, ai + 1.5, "i32_2d_plus_float_scalar")
+                _assert_parity(ai.to("vxpu") * 1.5, ai * 1.5, "i32_2d_mul_float_scalar")
+                _assert_parity(x_bool.to("vxpu") + 1.5, x_bool + 1.5, "bool_2d_plus_float_scalar")
+                _assert_parity(x_bool.to("vxpu") * 1.5, x_bool * 1.5, "bool_2d_mul_float_scalar")
+                _assert_parity(
+                    torch.div(ai.to("vxpu"), 1.5, rounding_mode="trunc"),
+                    torch.div(ai, 1.5, rounding_mode="trunc"),
+                    "div_i32_float_scalar_trunc",
+                )
+                _assert_parity(
+                    torch.div(ai.to("vxpu"), 1.5, rounding_mode="floor"),
+                    torch.div(ai, 1.5, rounding_mode="floor"),
+                    "div_i32_float_scalar_floor",
+                )
+
+                # Direct functional ATen binary/scalar ops also preserve exact client and worker dtypes.
+                ai_v = ai.to("vxpu")
+                ab_v = x_bool.to("vxpu")
+                h0_v = h0.to("vxpu")
+                f64_0d = torch.tensor(1.5, dtype=torch.float64)
+                _assert_parity(
+                    torch.ops.aten.add.Scalar(ai_v, 1.5),
+                    torch.ops.aten.add.Scalar(ai, 1.5),
+                    "aten_add_scalar_i32_float",
+                )
+                _assert_parity(
+                    torch.ops.aten.mul.Scalar(ai_v, 1.5),
+                    torch.ops.aten.mul.Scalar(ai, 1.5),
+                    "aten_mul_scalar_i32_float",
+                )
+                _assert_parity(
+                    torch.ops.aten.mul.Scalar(ab_v, 1.5),
+                    torch.ops.aten.mul.Scalar(x_bool, 1.5),
+                    "aten_mul_scalar_bool_float",
+                )
+                _assert_parity(
+                    torch.ops.aten.add.Scalar(h0_v, 1.5),
+                    torch.ops.aten.add.Scalar(h0, 1.5),
+                    "aten_add_scalar_f16_0d_float",
+                )
+                _assert_parity(
+                    torch.ops.aten.add.Tensor(ai_v, f64_0d),
+                    torch.ops.aten.add.Tensor(ai, f64_0d),
+                    "aten_add_tensor_i32_f64_0d",
+                )
+                _assert_parity(
+                    torch.ops.aten.mul.Tensor(ai_v, f64_0d),
+                    torch.ops.aten.mul.Tensor(ai, f64_0d),
+                    "aten_mul_tensor_i32_f64_0d",
+                )
+
+                # 4. _unsafe_view preserves strided layout, storage_offset, and rejects invalid views synchronously.
+                uv_base_cpu = torch.arange(24, dtype=torch.float32).reshape(4, 6)
+                uv_base_v = uv_base_cpu.to("vxpu")
+                unsafe_view_op: Any = torch.ops.aten._unsafe_view.default
+                uv_strided_cpu = unsafe_view_op(uv_base_cpu[:, :4], [4, 2, 2])
+                uv_strided_v = unsafe_view_op(uv_base_v[:, :4], [4, 2, 2])
+                self.assertEqual(uv_strided_v.storage_offset(), uv_strided_cpu.storage_offset())
+                _assert_parity(uv_strided_v, uv_strided_cpu, "unsafe_view_strided")
+                _assert_parity(
+                    uv_strided_v.as_strided((4, 2), (6, 1), uv_strided_v.storage_offset()),
+                    uv_strided_cpu.as_strided((4, 2), (6, 1), uv_strided_cpu.storage_offset()),
+                    "unsafe_view_strided_as_strided",
+                )
+
+                uv_off_cpu = unsafe_view_op(uv_base_cpu[1:, :4], [3, 2, 2])
+                uv_off_v = unsafe_view_op(uv_base_v[1:, :4], [3, 2, 2])
+                self.assertEqual(uv_off_v.storage_offset(), uv_off_cpu.storage_offset())
+                self.assertGreater(uv_off_v.storage_offset(), 0)
+                _assert_parity(uv_off_v, uv_off_cpu, "unsafe_view_offset")
+                _assert_parity(
+                    uv_off_v.as_strided((3, 2), (6, 1), uv_off_v.storage_offset()),
+                    uv_off_cpu.as_strided((3, 2), (6, 1), uv_off_cpu.storage_offset()),
+                    "unsafe_view_offset_as_strided",
+                )
+
+                uv_bad_v = torch.randn((4, 4)).to("vxpu").t()
+                torch_vxpu.flush()
+                torch_vxpu.reset_stats()
+                with self.assertRaises(RuntimeError):
+                    unsafe_view_op(uv_bad_v, [16])
+                self.assertEqual(torch_vxpu.stats()["queued_ops"], 0)
+
+                # Non-contiguous binary inputs.
+                t1 = torch.randn((4, 4))
+                t2 = torch.randn((4, 4))
+                _assert_parity(t1.to("vxpu").t() + t2.to("vxpu").t(), t1.t() + t2.t(), "add_t_t")
+                _assert_parity(t1.to("vxpu").t() + t2.to("vxpu"), t1.t() + t2, "add_t_c")
+
+                # 3. Matmul / bmm / addmm / linear (including non-contiguous & zero-size).
+                m1 = torch.randn((4, 3))
+                m2 = torch.randn((5, 4))
+                _assert_parity(torch.mm(m1.to("vxpu").t(), m2.to("vxpu").t()), torch.mm(m1.t(), m2.t()), "mm_t_t")
+                _assert_parity(
+                    torch.mm(torch.empty((0, 4)).to("vxpu"), torch.empty((4, 5)).to("vxpu")),
+                    torch.mm(torch.empty((0, 4)), torch.empty((4, 5))),
+                    "mm_0x4",
+                )
+                _assert_parity(
+                    torch.mm(torch.empty((3, 0)).to("vxpu"), torch.empty((0, 5)).to("vxpu")),
+                    torch.mm(torch.empty((3, 0)), torch.empty((0, 5))),
+                    "mm_3x0",
+                )
+                bm1 = torch.randn((2, 4, 3))
+                bm2 = torch.randn((2, 5, 4))
+                _assert_parity(
+                    torch.bmm(bm1.to("vxpu").transpose(1, 2), bm2.to("vxpu").transpose(1, 2)),
+                    torch.bmm(bm1.transpose(1, 2), bm2.transpose(1, 2)),
+                    "bmm_t",
+                )
+                for bshape in ((5,), (1, 5), (3, 1), (), (3, 5)):
+                    bias_cpu = torch.randn(bshape)
+                    _assert_parity(
+                        torch.addmm(bias_cpu.to("vxpu"), m1.to("vxpu").t(), m2.to("vxpu").t(), beta=0.5, alpha=2.0),
+                        torch.addmm(bias_cpu, m1.t(), m2.t(), beta=0.5, alpha=2.0),
+                        f"addmm_bias{bshape}",
+                    )
+                w_lin = torch.randn((5, 4))
+                b_lin = torch.randn((5,))
+                for in_shape in ((4,), (3, 4), (2, 3, 4), (0, 4)):
+                    lin_in = torch.randn(in_shape)
+                    _assert_parity(
+                        nn.functional.linear(lin_in.to("vxpu"), w_lin.to("vxpu"), b_lin.to("vxpu")),
+                        nn.functional.linear(lin_in, w_lin, b_lin),
+                        f"linear_bias{in_shape}",
+                    )
+                    _assert_parity(
+                        nn.functional.linear(lin_in.to("vxpu"), w_lin.to("vxpu"), None),
+                        nn.functional.linear(lin_in, w_lin, None),
+                        f"linear_nobias{in_shape}",
+                    )
+
+        def test_lazy_out_fusion_fallback_soundness(self) -> None:
+            with torch_vxpu.connect(self.addr, device="cpu"):
+                ext = torch_vxpu.ensure_registered()
+                _seed(37)
+                a_cpu = torch.randn((4, 4))
+                b_cpu = torch.randn((4, 4))
+                a_v = a_cpu.to("vxpu")
+                b_v = b_cpu.to("vxpu")
+
+                # 1. Pre-existing materialized out= tensor mutates in-place without fusing.
+                out_mat = torch.zeros((4, 4), device="vxpu")
+                mat_h = ext.get_handle(out_mat)
+                torch_vxpu.flush()
+                torch_vxpu.reset_stats()
+                torch.add(a_v, b_v, out=out_mat)
+                self.assertEqual(torch_vxpu.stats()["fused_out_calls"], 0)
+                self.assertEqual(ext.get_handle(out_mat), mat_h)
+                self.assertTrue(torch.allclose(out_mat.cpu(), a_cpu + b_cpu, atol=1e-5))
+
+                # 2. Slice/view out= updates the backing tensor without fusing.
+                base_cpu = torch.zeros((4, 4))
+                base_v = base_cpu.to("vxpu")
+                sub_a = torch.randn((2, 2))
+                sub_b = torch.randn((2, 2))
+                torch_vxpu.flush()
+                torch_vxpu.reset_stats()
+                torch.add(sub_a.to("vxpu"), sub_b.to("vxpu"), out=base_v[1:3, 1:3])
+                self.assertEqual(torch_vxpu.stats()["fused_out_calls"], 0)
+                base_cpu[1:3, 1:3] = sub_a + sub_b
+                self.assertTrue(torch.allclose(base_v.cpu(), base_cpu, atol=1e-5))
+
+                # 3. Lazy out= also passed as an input materializes cleanly and does not fuse.
+                z = torch.empty((4, 4), device="vxpu")
+                zeros_v = torch.zeros((4, 4)).to("vxpu")
+                torch_vxpu.flush()
+                torch_vxpu.reset_stats()
+                torch.mul(z, zeros_v, out=z)
+                self.assertEqual(torch_vxpu.stats()["fused_out_calls"], 0)
+                self.assertEqual(tuple(z.cpu().shape), (4, 4))
+
+                # 4. Lazy out= with different dtype does not fuse and preserves out.dtype on worker.
+                out_f64 = torch.empty((4, 4), dtype=torch.float64, device="vxpu")
+                torch_vxpu.flush()
+                torch_vxpu.reset_stats()
+                torch.add(a_v, b_v, out=out_f64)
+                self.assertEqual(torch_vxpu.stats()["fused_out_calls"], 0)
+                self.assertEqual(out_f64.dtype, torch.float64)
+                torch_vxpu.flush()
+                self.assertEqual(self.servicer.get_worker_tensor(ext.get_handle(out_f64)).dtype, torch.float64)
+                out_f64_cpu = out_f64.cpu()
+                self.assertEqual(out_f64_cpu.dtype, torch.float64)
+                self.assertTrue(torch.allclose(out_f64_cpu, (a_cpu + b_cpu).to(torch.float64), atol=1e-5))
+
+                # 5. Lazy channels_last out= with contiguous inputs does not fuse and preserves strides.
+                c1 = torch.randn((1, 2, 3, 4))
+                c2 = torch.randn((1, 2, 3, 4))
+                out_cl = torch.empty((1, 2, 3, 4), device="vxpu", memory_format=torch.channels_last)
+                ref_cl = torch.empty((1, 2, 3, 4), memory_format=torch.channels_last)
+                torch.add(c1, c2, out=ref_cl)
+                torch_vxpu.flush()
+                torch_vxpu.reset_stats()
+                torch.add(c1.to("vxpu"), c2.to("vxpu"), out=out_cl)
+                self.assertEqual(torch_vxpu.stats()["fused_out_calls"], 0)
+                self.assertEqual(tuple(out_cl.stride()), tuple(ref_cl.stride()))
+                self.assertTrue(torch.allclose(out_cl.cpu(), ref_cl, atol=1e-5))
+
+                # 6. Lazy contiguous out= with transposed inputs does not fuse and stays contiguous.
+                out_c = torch.empty((4, 4), device="vxpu")
+                torch_vxpu.flush()
+                torch_vxpu.reset_stats()
+                torch.add(a_v.t(), b_v.t(), out=out_c)
+                self.assertEqual(torch_vxpu.stats()["fused_out_calls"], 0)
+                self.assertEqual(tuple(out_c.stride()), (4, 1))
+                self.assertTrue(torch.allclose(out_c.cpu(), a_cpu.t() + b_cpu.t(), atol=1e-5))
+
+                # 7. Lazy out= resized smaller than its initial storage does not fuse and keeps worker storage capacity.
+                out_shrink = torch.empty((4, 4), device="vxpu")
+                torch_vxpu.flush()
+                torch_vxpu.reset_stats()
+                torch.add(sub_a.to("vxpu"), sub_b.to("vxpu"), out=out_shrink)
+                self.assertEqual(torch_vxpu.stats()["fused_out_calls"], 0)
+                self.assertEqual(tuple(out_shrink.shape), (2, 2))
+                self.assertEqual(out_shrink.untyped_storage().nbytes(), 64)
+                self.assertTrue(torch.allclose(out_shrink.cpu(), sub_a + sub_b, atol=1e-5))
+                self.assertEqual(tuple(out_shrink.as_strided((4, 4), (4, 1), 0).cpu().shape), (4, 4))
 
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(_IsolatedSuite)
     result = unittest.TextTestRunner(verbosity=2).run(suite)
