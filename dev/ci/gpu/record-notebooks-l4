@@ -36,7 +36,7 @@ errors, and writes *.recording.json artifacts to --output-dir.
 Options:
   --output-dir <dir>  Output directory for recordings (default: /tmp/notebook-recordings).
   --timeout <secs>    Per-cell execution timeout in seconds (default: 900).
-  --model <id-or-dir> Override VXPU_QUANTIZE_MODEL and VXPU_FINETUNE_MODEL for example notebooks.
+  --model <id-or-dir> Override VXPU_QUANTIZE_MODEL, VXPU_FINETUNE_MODEL, and VXPU_RL_MODEL for example notebooks.
   --tiny              Synthesize a tiny local Qwen2 model for fast presubmit verification.
   --skip-setup        Reuse the active Python venv and Go binaries already on PATH.
   -h, --help          Show this help text.
@@ -141,6 +141,7 @@ if [ "${#NOTEBOOKS[@]}" -eq 0 ]; then
   NOTEBOOKS=(
     "vxpu/examples/quantize/quantize-on-vxpu.ipynb"
     "vxpu/examples/finetune/finetune-on-vxpu.ipynb"
+    "vxpu/examples/rl-grpo/rl-grpo-on-vxpu.ipynb"
   )
 fi
 
@@ -368,10 +369,15 @@ for nb in "${NOTEBOOKS[@]}"; do
     nb_env+=(
       "VXPU_QUANTIZE_MODEL=${MODEL_OVERRIDE}"
       "VXPU_FINETUNE_MODEL=${MODEL_OVERRIDE}"
+      "VXPU_RL_MODEL=${MODEL_OVERRIDE}"
     )
   fi
   if [ "${TINY_MODE}" -eq 1 ]; then
-    nb_env+=("VXPU_FINETUNE_STEPS=${VXPU_FINETUNE_STEPS:-4}")
+    nb_env+=(
+      "VXPU_FINETUNE_STEPS=${VXPU_FINETUNE_STEPS:-4}"
+      "VXPU_RL_STEPS=${VXPU_RL_STEPS:-2}"
+      "VXPU_RL_GROUP_SIZE=${VXPU_RL_GROUP_SIZE:-2}"
+    )
   fi
 
   if ! env "${nb_env[@]}" python vxpu/dev/tasks/record-notebook-run "${nb}" --out "${OUTPUT_DIR}" --timeout "${CELL_TIMEOUT}" --kernel python3 --stop-on-error; then
@@ -430,6 +436,16 @@ elif nb_name == "finetune-on-vxpu.ipynb":
         "CUDA available on this machine: False",
         "CUDA available now: True",
         "Attached LoRA adapters",
+        "Merged ",
+        "CUDA available after disable: False",
+    ):
+        assert expected in stdout_all, f"expected {expected!r} in recorded stdout: {stdout_all!r}"
+elif nb_name == "rl-grpo-on-vxpu.ipynb":
+    for expected in (
+        "CUDA available on this machine: False",
+        "CUDA available now: True",
+        "Attached LoRA adapters",
+        "Finished ",
         "Merged ",
         "CUDA available after disable: False",
     ):
