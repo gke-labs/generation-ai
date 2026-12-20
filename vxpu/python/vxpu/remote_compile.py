@@ -288,7 +288,7 @@ class _LoweringFunctionMode(TorchFunctionMode):
         ):
             raise _LoweringAbort(f"unsupported lowering op {func}")
         if next(remote.iter_remote_tensors((args, kw)), None) is not None:
-            args, kw = remote.apply_autocast(func, args, kw)
+            args, kw = remote.apply_autocast(func, args, kw, self._lowerer.session.device.type)
             if func is torch.nn.functional.scaled_dot_product_attention:
                 return self._lowerer.dispatch_sdpa(args, kw)
         return func(*args, **kw)

@@ -50,7 +50,7 @@ from torch.utils._python_dispatch import (
     _get_current_dispatch_mode_stack,  # pyright: ignore[reportPrivateUsage]
 )
 
-from . import client, plan, server_target, worker_pb2, worker_pb2_grpc, worker_server, xla_runtime
+from . import client, plan, remote_logical, server_target, worker_pb2, worker_pb2_grpc, worker_server, xla_runtime
 
 _REMOTE_CUDA_DEVICE = torch.device("cuda", 0)
 _REMOTE_XLA_DEVICE = torch.device("xla", 0)
@@ -215,12 +215,12 @@ def _cast_remote_floats(value: object, target_dtype: torch.dtype, from_dtypes: t
 
 
 def _apply_autocast(
-    func: object, args: tuple[object, ...], kw: dict[str, object]
+    func: object, args: tuple[object, ...], kw: dict[str, object], device_type: str = "cuda"
 ) -> tuple[tuple[object, ...], dict[str, object]]:
-    if not torch.is_autocast_enabled("cuda") or kw.get("out") is not None:
+    if not torch.is_autocast_enabled(device_type) or kw.get("out") is not None:
         return args, kw
     if func in _AUTOCAST_LOW_PRECISION:
-        target = torch.get_autocast_dtype("cuda")
+        target = torch.get_autocast_dtype(device_type)
         from_dtypes: tuple[torch.dtype, ...] = (torch.float32,)
     elif func in _AUTOCAST_FP32 and kw.get("dtype") is None and not any(isinstance(a, torch.dtype) for a in args):
         target = torch.float32
@@ -815,10 +815,10 @@ class _RemoteFunctionMode(TorchFunctionMode):
                 or _unavailable_remote_indexing(self._session, func, args)
             ):
                 return _call_eager_tf_disabled(self, func, args, kw)
-            args, kw = _apply_autocast(func, args, kw)
+            args, kw = _apply_autocast(func, args, kw, self._session.device.type)
             return func(*args, **kw)
         if _active_fake_mode() is not None or _first_fake_remote((args, kw)) is not None:
-            args, kw = _apply_autocast(func, args, kw)
+            args, kw = _apply_autocast(func, args, kw, self._session.device.type)
             return func(*args, **kw)
         return self.dispatch_eager(func, args, kw)
 
@@ -860,6 +860,20 @@ class _RemoteFunctionMode(TorchFunctionMode):
             moved = _move_tensor(self._session, first, dev, None, False, mf if isinstance(mf, torch.memory_format) else None)
             if moved is not None:
                 return moved
+        if (
+            self._session.logical
+            and func is getattr(torch.Tensor, remote_logical.LOGICAL_DEVICE_TYPE, None)
+            and isinstance(first, torch.Tensor)
+        ):
+            raw_dev = args[1] if len(args) >= 2 else kw.get("device")
+            if isinstance(raw_dev, int) and not isinstance(raw_dev, bool):
+                dev = torch.device(remote_logical.LOGICAL_DEVICE_TYPE, raw_dev)
+            else:
+                dev = _to_device(raw_dev) or self._session.device
+            mf = kw.get("memory_format")
+            moved = _move_tensor(self._session, first, dev, None, False, mf if isinstance(mf, torch.memory_format) else None)
+            if moved is not None:
+                return moved
         if func is torch.Tensor.cpu and isinstance(first, RemoteTensor):
             mf = kw.get("memory_format")
             moved = _move_tensor(
@@ -895,7 +909,7 @@ class _RemoteFunctionMode(TorchFunctionMode):
         if _find_session((args, kw)) is self._session:
             if func is getattr(torch.Tensor, "backward") or func is getattr(torch.autograd, "backward"):
                 self._session.record_backward(args, kw)
-            args, kw = _apply_autocast(func, args, kw)
+            args, kw = _apply_autocast(func, args, kw, self._session.device.type)
             if func is torch.nn.functional.scaled_dot_product_attention:
                 return _dispatch_sdpa(self._session, func, args, kw)
         return func(*args, **kw)
@@ -1625,7 +1639,10 @@ class RemoteSession:
         mesh_shape: Sequence[int] = (),
         mesh_axes: Sequence[str] = (),
         model: str = "",
+        logical: bool = False,
     ) -> None:
+        device, logical = remote_logical.parse_logical_request(device, logical)
+        self.logical: bool = logical
         mesh_proto: worker_pb2.MeshSpec | None = None
         if mesh_shape or mesh_axes:
             shape, axes, _ = xla_runtime.validate_mesh_spec(mesh_shape, mesh_axes)
@@ -1701,18 +1718,22 @@ class RemoteSession:
                 tuple(resp.mesh.axes) if resp.HasField("mesh") else ()
             )
             self.device: torch.device = (
-                _REMOTE_XLA_DEVICE if self.remote_device.startswith("xla") else _REMOTE_CUDA_DEVICE
+                remote_logical.logical_device()
+                if self.logical
+                else (_REMOTE_XLA_DEVICE if self.remote_device.startswith("xla") else _REMOTE_CUDA_DEVICE)
             )
             with _active_lock:
                 _sessions_by_id[self.session_id] = self
             contexts: list[contextlib.AbstractContextManager[object]] = [
                 plan.override_env("USE_HUB_KERNELS", "0"),
                 # Keep transformers checkpoint loading on the session thread so
-                # thread-local TorchDispatchMode intercepts device_map="cuda".
+                # thread-local TorchDispatchMode intercepts device_map="cuda"/"vxpu".
                 plan.override_env("HF_DEACTIVATE_ASYNC_LOAD", "1"),
                 _pretrained_hook(self),
             ]
-            if self.device.type == "cuda":
+            if self.logical:
+                contexts.append(remote_logical.logical_context(self))
+            elif self.device.type == "cuda":
                 contexts.append(_cuda_shim(self))
             self._dynamo_callbacks: _DynamoFactoryCallbacks = _DynamoFactoryCallbacks(self)
             contexts.extend(
@@ -2271,8 +2292,9 @@ def _call_signature(
             leaves.append((type(leaf), leaf))
         else:
             return None, [], f"unsupported argument type {type(leaf).__name__}"
-    ac = torch.is_autocast_enabled("cuda")
-    mode = (torch.is_grad_enabled(), ac, torch.get_autocast_dtype("cuda") if ac else None)
+    ac_dev = session.device.type
+    ac = torch.is_autocast_enabled(ac_dev)
+    mode = (torch.is_grad_enabled(), ac, torch.get_autocast_dtype(ac_dev) if ac else None)
     return (spec, mode, tuple(leaves), tuple(aliases)), arg_tensors, None
 
 
@@ -2566,12 +2588,14 @@ def enable(
     mesh_shape: Sequence[int] = (),
     mesh_axes: Sequence[str] = (),
     model: str = "",
+    logical: bool = False,
 ) -> RemoteSession:
     """Opens a remote TensorWorker session and activates PyTorch dispatch.
 
     Pass model as an optional advisory affinity hint naming a model or instance
     key so vxpu-router can co-locate the session onto a ready serving pod
-    holding that model's weights.
+    holding that model's weights. Pass logical=True (or device='vxpu') to expose
+    a hardware-agnostic PrivateUse1 'vxpu' device without shimming torch.cuda.
     """
     global _active_session
     disable()
@@ -2584,6 +2608,7 @@ def enable(
         mesh_shape=mesh_shape,
         mesh_axes=mesh_axes,
         model=model,
+        logical=logical,
     )
     with _active_lock:
         _active_session = session
