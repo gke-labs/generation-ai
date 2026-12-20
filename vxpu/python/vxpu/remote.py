@@ -214,13 +214,22 @@ def _cast_remote_floats(value: object, target_dtype: torch.dtype, from_dtypes: t
     return value
 
 
+def _autocast_dtype(device_type: str) -> torch.dtype | None:
+    try:
+        if not torch.is_autocast_enabled(device_type):
+            return None
+        return torch.get_autocast_dtype(device_type)
+    except (RuntimeError, ValueError):
+        return None
+
+
 def _apply_autocast(
-    func: object, args: tuple[object, ...], kw: dict[str, object]
+    session: RemoteSession, func: object, args: tuple[object, ...], kw: dict[str, object]
 ) -> tuple[tuple[object, ...], dict[str, object]]:
-    if not torch.is_autocast_enabled("cuda") or kw.get("out") is not None:
+    if kw.get("out") is not None or (autocast_dtype := _autocast_dtype(session.device.type)) is None:
         return args, kw
     if func in _AUTOCAST_LOW_PRECISION:
-        target = torch.get_autocast_dtype("cuda")
+        target = autocast_dtype
         from_dtypes: tuple[torch.dtype, ...] = (torch.float32,)
     elif func in _AUTOCAST_FP32 and kw.get("dtype") is None and not any(isinstance(a, torch.dtype) for a in args):
         target = torch.float32
@@ -815,10 +824,10 @@ class _RemoteFunctionMode(TorchFunctionMode):
                 or _unavailable_remote_indexing(self._session, func, args)
             ):
                 return _call_eager_tf_disabled(self, func, args, kw)
-            args, kw = _apply_autocast(func, args, kw)
+            args, kw = _apply_autocast(self._session, func, args, kw)
             return func(*args, **kw)
         if _active_fake_mode() is not None or _first_fake_remote((args, kw)) is not None:
-            args, kw = _apply_autocast(func, args, kw)
+            args, kw = _apply_autocast(self._session, func, args, kw)
             return func(*args, **kw)
         return self.dispatch_eager(func, args, kw)
 
@@ -895,7 +904,7 @@ class _RemoteFunctionMode(TorchFunctionMode):
         if _find_session((args, kw)) is self._session:
             if func is getattr(torch.Tensor, "backward") or func is getattr(torch.autograd, "backward"):
                 self._session.record_backward(args, kw)
-            args, kw = _apply_autocast(func, args, kw)
+            args, kw = _apply_autocast(self._session, func, args, kw)
             if func is torch.nn.functional.scaled_dot_product_attention:
                 return _dispatch_sdpa(self._session, func, args, kw)
         return func(*args, **kw)
@@ -2290,8 +2299,8 @@ def _call_signature(
             leaves.append((type(leaf), leaf))
         else:
             return None, [], f"unsupported argument type {type(leaf).__name__}"
-    ac = torch.is_autocast_enabled("cuda")
-    mode = (torch.is_grad_enabled(), ac, torch.get_autocast_dtype("cuda") if ac else None)
+    ac_dtype = _autocast_dtype(session.device.type)
+    mode = (torch.is_grad_enabled(), ac_dtype is not None, ac_dtype)
     return (spec, mode, tuple(leaves), tuple(aliases)), arg_tensors, None
 
 
