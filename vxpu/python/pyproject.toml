@@ -30,3 +30,9 @@ dependencies = [
     "pillow",
     "ninja",
 ]
+
+[tool.setuptools.packages.find]
+include = ["vxpu*", "torch_vxpu*"]
+
+[tool.setuptools.package-data]
+torch_vxpu = ["_C.cpp"]
