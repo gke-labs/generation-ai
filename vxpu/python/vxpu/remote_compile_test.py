@@ -113,6 +113,7 @@ class _CountingServicer(worker_server.TensorWorkerServicer):
         self, request: worker_pb2.GetTensorRequest, context: grpc.ServicerContext
     ) -> worker_pb2.GetTensorResponse:
         self.get_count += 1
+        self.run_ops.extend(op.op for op in request.prefix_ops)
         return super().GetTensor(request, context)
 
     def RunOp(
@@ -140,6 +141,7 @@ class _CountingServicer(worker_server.TensorWorkerServicer):
         self, request: worker_pb2.CallFunctionRequest, context: grpc.ServicerContext
     ) -> worker_pb2.CallFunctionResponse:
         self.call_handles.append(int(request.handle))
+        self.run_ops.extend(op.op for op in request.prefix_ops)
         return super().CallFunction(request, context)
 
     def FreeFunctions(

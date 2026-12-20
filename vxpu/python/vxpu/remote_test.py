@@ -157,6 +157,7 @@ if TYPE_CHECKING or _has_torch:
                 "CloseSession": 0,
             }
             self.piggybacked_frees: int = 0
+            self.piggybacked_prefix_ops: dict[str, int] = {"GetTensor": 0, "CallFunction": 0}
             self.fail_next_free: bool = False
             self.sync_waits: list[bool | None] = []
             self.create_models: list[str] = []
@@ -202,6 +203,10 @@ if TYPE_CHECKING or _has_torch:
             self, request: worker_pb2.GetTensorRequest, context: grpc.ServicerContext
         ) -> worker_pb2.GetTensorResponse:
             self.counts["GetTensor"] += 1
+            self.piggybacked_prefix_ops["GetTensor"] += len(request.prefix_ops)
+            self.piggybacked_frees += (
+                sum(len(op.free_handles) for op in request.prefix_ops) + len(request.free_handles)
+            )
             return super().GetTensor(request, context)
 
         def RunOp(
@@ -245,7 +250,10 @@ if TYPE_CHECKING or _has_torch:
             self, request: worker_pb2.CallFunctionRequest, context: grpc.ServicerContext
         ) -> worker_pb2.CallFunctionResponse:
             self.counts["CallFunction"] += 1
-            self.piggybacked_frees += len(request.free_handles)
+            self.piggybacked_prefix_ops["CallFunction"] += len(request.prefix_ops)
+            self.piggybacked_frees += (
+                sum(len(op.free_handles) for op in request.prefix_ops) + len(request.free_handles)
+            )
             return super().CallFunction(request, context)
 
         def FreeFunctions(
@@ -1722,16 +1730,19 @@ class TestRemoteFrontend(unittest.TestCase):
             self.assertEqual(self.servicer.counts["RunOp"], run_op_before + 1)
             self.assertTrue(torch.equal(nz.cpu(), torch.tensor([[1], [3]])))
 
-            # 2. In-place mutations stay queued, preserve identity, and free discarded aliases.
+            # 2. In-place mutations stay queued, preserve identity, and piggyback onto GetTensor.
             buf = torch.ones((2, 2), device="cuda")
+            sess.flush_ops()
             batches_before = self.servicer.counts["RunOps"]
             run_op_before = self.servicer.counts["RunOp"]
+            get_prefix_before = self.servicer.piggybacked_prefix_ops["GetTensor"]
             self.assertIs(buf.add_(2.0).mul_(3.0), buf)
             self.assertEqual(self.servicer.counts["RunOps"], batches_before)
             self.assertEqual(self.servicer.counts["RunOp"], run_op_before)
             self.assertTrue(torch.equal(buf.cpu(), torch.full((2, 2), 9.0)))
-            self.assertEqual(self.servicer.counts["RunOps"], batches_before + 1)
+            self.assertEqual(self.servicer.counts["RunOps"], batches_before)
             self.assertEqual(self.servicer.counts["RunOp"], run_op_before)
+            self.assertEqual(self.servicer.piggybacked_prefix_ops["GetTensor"], get_prefix_before + 2)
 
             # 3. GC'd temporaries inside a queued chain are reclaimed on flush without leaking.
             live_before = sess.stats().live_tensors
@@ -1743,7 +1754,7 @@ class TestRemoteFrontend(unittest.TestCase):
             self.assertEqual(sess.stats().live_tensors, live_before)
             self.assertGreater(self.servicer.piggybacked_frees, piggy_before)
 
-            # 4. CallFunction flushes queued producer ops before replaying the captured function.
+            # 4. CallFunction piggybacks queued producer ops inline without a separate RunOps RPC.
             @remote.capture(name="scale_add")
             def scale_add(t: torch.Tensor) -> torch.Tensor:
                 return t * 2.0 + 1.0
@@ -1752,11 +1763,13 @@ class TestRemoteFrontend(unittest.TestCase):
                 _ = scale_add(buf)
                 batches_before = self.servicer.counts["RunOps"]
                 calls_before = self.servicer.counts["CallFunction"]
+                call_prefix_before = self.servicer.piggybacked_prefix_ops["CallFunction"]
                 queued_arg = buf + 1.0
                 self.assertEqual(self.servicer.counts["RunOps"], batches_before)
                 out = scale_add(queued_arg)
-                self.assertEqual(self.servicer.counts["RunOps"], batches_before + 1)
+                self.assertEqual(self.servicer.counts["RunOps"], batches_before)
                 self.assertEqual(self.servicer.counts["CallFunction"], calls_before + 1)
+                self.assertEqual(self.servicer.piggybacked_prefix_ops["CallFunction"], call_prefix_before + 1)
                 self.assertTrue(torch.equal(out.cpu(), torch.full((2, 2), 21.0)))
 
             # 5. Queued ops auto-flush when reaching the batch-size ceiling.
@@ -1806,6 +1819,100 @@ class TestRemoteFrontend(unittest.TestCase):
             with self.assertRaises(grpc.RpcError) as exc_sort:
                 torch.sort(torch.ones((2, 4), device="cuda"), out=(ro_view, idx_out))
             self.assertEqual(exc_sort.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+
+    def test_prefix_ops_piggybacking_and_error_recovery(self) -> None:
+        with remote.enable(router=self.addr, device="cpu") as sess:
+            base = torch.ones((4,), device="cuda")
+            sess.flush_ops()
+
+            @remote.capture(name="add_ten")
+            def add_ten(t: torch.Tensor) -> torch.Tensor:
+                return t + 10.0
+
+            with add_ten:
+                _ = add_ten(base)
+                sess.flush_frees()
+
+                # 1. Single-RPC piggybacking of queued ops and pending frees onto CallFunction and GetTensor.
+                for _ in range(70):
+                    dead = base + 1.0
+                    del dead
+                gc.collect()
+                run_ops_before = self.servicer.counts["RunOps"]
+                frees_before = self.servicer.counts["FreeTensors"]
+                calls_before = self.servicer.counts["CallFunction"]
+                gets_before = self.servicer.counts["GetTensor"]
+
+                arg = (base + 2.0) * 3.0
+                out = add_ten(arg)
+                self.assertEqual(self.servicer.counts["RunOps"], run_ops_before)
+                self.assertEqual(self.servicer.counts["FreeTensors"], frees_before)
+                self.assertEqual(self.servicer.counts["CallFunction"], calls_before + 1)
+
+                res = (out + 1.0).cpu()
+                self.assertEqual(self.servicer.counts["RunOps"], run_ops_before)
+                self.assertEqual(self.servicer.counts["FreeTensors"], frees_before)
+                self.assertEqual(self.servicer.counts["GetTensor"], gets_before + 1)
+                torch.testing.assert_close(res, torch.full((4,), 20.0))
+
+                # 2. Queued eager ops and in-place mutations stay committed on early CallFunction / GetTensor rejects.
+                assert isinstance(base, remote.RemoteTensor)
+                mut = torch.ones((4,), device="cuda")
+                sess.flush_ops()
+                queued_val = mut + 2.0
+                mut.add_(5.0)
+                with self.assertRaises(grpc.RpcError) as err_fn:
+                    sess.call_function(999999, [base.handle])
+                self.assertEqual(err_fn.exception.code(), grpc.StatusCode.NOT_FOUND)
+                torch.testing.assert_close(queued_val.cpu(), torch.full((4,), 3.0))
+                torch.testing.assert_close(mut.cpu(), torch.full((4,), 6.0))
+
+                worker_sess = self.servicer._sessions[sess.session_id]  # pyright: ignore[reportPrivateUsage]
+                with worker_sess.lock:
+                    h_prot = worker_sess.store_tensor(torch.ones((4,)), read_only=True).handle
+                    worker_sess.protected_handles.add(h_prot)
+                queued_val2 = mut + 4.0
+                mut.add_(1.0)
+                sess._pending_frees.append(h_prot)  # pyright: ignore[reportPrivateUsage]
+                with self.assertRaises(grpc.RpcError) as err_get:
+                    _ = base.cpu()
+                self.assertEqual(err_get.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+                sess._pending_frees.remove(h_prot)  # pyright: ignore[reportPrivateUsage]
+                torch.testing.assert_close(queued_val2.cpu(), torch.full((4,), 10.0))
+                torch.testing.assert_close(mut.cpu(), torch.full((4,), 7.0))
+
+                # 3. Errors during piggybacked GetTensor and CallFunction restore pending frees cleanly.
+                dead1 = base + 5.0
+                dead2 = base + 6.0
+                assert isinstance(dead1, remote.RemoteTensor) and isinstance(dead2, remote.RemoteTensor)
+                dead1_h, dead2_h = dead1.handle, dead2.handle
+                sess.flush_ops()
+                del dead1
+                gc.collect()
+                self.assertIn(dead1_h, sess._pending_frees)  # pyright: ignore[reportPrivateUsage]
+
+                bad_idx = torch.tensor([99, 0, 0, 0], dtype=torch.int64, device="cuda")
+                bad = base[bad_idx]
+                del dead2
+                gc.collect()
+                self.assertIn(dead2_h, sess._pending_frees)  # pyright: ignore[reportPrivateUsage]
+                with self.assertRaises(grpc.RpcError):
+                    _ = bad.cpu()
+                self.assertIn(dead1_h, sess._pending_frees)  # pyright: ignore[reportPrivateUsage]
+                self.assertIn(dead2_h, sess._pending_frees)  # pyright: ignore[reportPrivateUsage]
+
+                calls_before = self.servicer.counts["CallFunction"]
+                bad2 = base[bad_idx]
+                with self.assertRaises(grpc.RpcError):
+                    _ = add_ten(bad2)
+                self.assertEqual(self.servicer.counts["CallFunction"], calls_before + 1)
+                self.assertIn(dead1_h, sess._pending_frees)  # pyright: ignore[reportPrivateUsage]
+                self.assertIn(dead2_h, sess._pending_frees)  # pyright: ignore[reportPrivateUsage]
+
+                # Subsequent healthy call drains the restored frees and succeeds.
+                torch.testing.assert_close((base + 1.0).cpu(), torch.full((4,), 2.0))
+                self.assertNotIn(dead1_h, sess._pending_frees)  # pyright: ignore[reportPrivateUsage]
+                self.assertNotIn(dead2_h, sess._pending_frees)  # pyright: ignore[reportPrivateUsage]
 
 
 @unittest.skipUnless(_has_torch, "requires torch and grpc")
