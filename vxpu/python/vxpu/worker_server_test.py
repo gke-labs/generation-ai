@@ -882,6 +882,104 @@ class TestWorkerServicerGRPC(unittest.TestCase):
         self.assertEqual(len(session.functions), 0)
         self.assertEqual(len(session.tensor_handles()), 0)
 
+    def test_define_function_fused_add_rmsnorm_equivalence(self) -> None:
+        sid = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+
+        def slot(idx: int) -> worker_pb2.OpArg:
+            return worker_pb2.OpArg(value_slot=idx)
+
+        eps = 1e-5
+        orig_ops = [
+            worker_pb2.FunctionOp(op="aten.add.Tensor", args=[slot(0), slot(1)]),
+            worker_pb2.FunctionOp(
+                op="aten.rms_norm.default",
+                args=[
+                    slot(3),
+                    worker_pb2.OpArg(
+                        sequence_val=worker_pb2.OpArgList(items=[worker_pb2.OpArg(int_val=4)])
+                    ),
+                    slot(2),
+                    worker_pb2.OpArg(float_val=eps),
+                ],
+            ),
+            worker_pb2.FunctionOp(
+                op="aten.mul.Scalar",
+                args=[slot(4), worker_pb2.OpArg(float_val=0.5)],
+            ),
+        ]
+        rewritten_ops = [
+            worker_pb2.FunctionOp(
+                op="vxpu.fused_add_rmsnorm.default",
+                args=[slot(0), slot(1), slot(2)],
+                kwargs=[
+                    worker_pb2.NamedOpArg(name="eps", value=worker_pb2.OpArg(float_val=eps))
+                ],
+                unpack_outputs=2,
+            ),
+            worker_pb2.FunctionOp(
+                op="aten.mul.Scalar",
+                args=[slot(3), worker_pb2.OpArg(float_val=0.5)],
+            ),
+        ]
+
+        for compile_flag in (False, True):
+            orig_fn = self.stub.DefineFunction(
+                worker_pb2.DefineFunctionRequest(
+                    session_id=sid,
+                    name=f"orig_compile_{compile_flag}",
+                    num_inputs=3,
+                    ops=orig_ops,
+                    output_slots=[5, 3],
+                    compile=compile_flag,
+                )
+            ).handle
+            fused_fn = self.stub.DefineFunction(
+                worker_pb2.DefineFunctionRequest(
+                    session_id=sid,
+                    name=f"fused_compile_{compile_flag}",
+                    num_inputs=3,
+                    ops=rewritten_ops,
+                    output_slots=[5, 4],
+                    compile=compile_flag,
+                )
+            ).handle
+
+            for dtype in (torch.float32, torch.bfloat16):
+                x = torch.tensor([[1.0, -2.0, 3.0, 4.0], [0.5, 1.5, -0.5, 2.5]], dtype=dtype)
+                res = torch.tensor([[0.25, 0.5, -1.0, 0.0], [1.0, -0.5, 2.0, -1.0]], dtype=dtype)
+                w = torch.tensor([1.0, 0.5, 2.0, 1.5], dtype=dtype)
+                handles = [
+                    self._put_tensor(sid, x).handle,
+                    self._put_tensor(sid, res).handle,
+                    self._put_tensor(sid, w).handle,
+                ]
+                orig_out = self.stub.CallFunction(
+                    worker_pb2.CallFunctionRequest(
+                        session_id=sid, handle=orig_fn, input_handles=handles
+                    )
+                ).outputs
+                fused_out = self.stub.CallFunction(
+                    worker_pb2.CallFunctionRequest(
+                        session_id=sid, handle=fused_fn, input_handles=handles
+                    )
+                ).outputs
+                self.assertEqual(len(orig_out), 2)
+                self.assertEqual(len(fused_out), 2)
+                for idx in range(2):
+                    torch.testing.assert_close(
+                        self._get_tensor(sid, fused_out[idx].handle),
+                        self._get_tensor(sid, orig_out[idx].handle),
+                        msg=f"compile={compile_flag} dtype={dtype} output={idx}",
+                    )
+                self.stub.FreeTensors(
+                    worker_pb2.FreeTensorsRequest(
+                        session_id=sid,
+                        handles=handles
+                        + [o.handle for o in orig_out]
+                        + [o.handle for o in fused_out],
+                    )
+                )
+
     def test_op_graph_function_errors_preserve_session_state(self) -> None:
         sid = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
         session = self.servicer._sessions[sid]  # pyright: ignore[reportPrivateUsage]
