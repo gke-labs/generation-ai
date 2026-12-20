@@ -470,6 +470,19 @@ message SyncRequest {
 // SyncResponse confirms that the session's synchronization or step barrier request completed.
 message SyncResponse {}
 
+// SlotMeta describes the static tensor shape and dtype of one value slot in a
+// DefineFunctionRequest op graph. Leave Shape and Dtype empty when the slot's
+// static tensor type is unknown or the slot holds a non-tensor value.
+message SlotMeta {
+  // Shape lists the static size of each dimension. Empty denotes a 0-D scalar
+  // tensor when Dtype is non-empty, or an untyped slot when Dtype is empty.
+  repeated int64 shape = 1;
+  // Dtype is the canonical PyTorch dtype name without the "torch." prefix
+  // (for example "float32", "bfloat16", or "int64"). Empty marks an untyped or
+  // non-tensor slot.
+  string dtype = 2;
+}
+
 // FunctionOp describes one operator invocation inside a straight-line op graph.
 message FunctionOp {
   // Op is the operator name under torch.ops.aten or torch.ops.vxpu (for
@@ -507,6 +520,18 @@ message DefineFunctionRequest {
   // target accelerator with PyTorch Inductor on CUDA or CPU, or with OpenXLA
   // on XLA/TPU. When false, CallFunction runs the recorded operators eagerly.
   bool compile = 6;
+  // SlotMeta optionally carries static tensor shape and dtype metadata for
+  // every value slot in the graph, aligned with slot indices 0 through
+  // total_slots - 1 (inputs first, then each op's output slots in order).
+  // Leave empty when callers do not supply slot metadata. When non-empty, its
+  // length must equal the total number of value slots in the graph. Each entry
+  // with a non-empty Dtype must carry a valid PyTorch dtype name and
+  // non-negative dimensions; entries with an empty Dtype denote unknown or
+  // non-tensor slots and must leave Shape empty. TensorWorker validates
+  // SlotMeta at DefineFunction time, but treats it as advisory. CallFunction
+  // runs against runtime tensor shapes and dtypes without enforcing SlotMeta as
+  // a guard.
+  repeated SlotMeta slot_meta = 7;
 }
 
 // DefineFunctionResponse returns the handle and signature of a defined function.

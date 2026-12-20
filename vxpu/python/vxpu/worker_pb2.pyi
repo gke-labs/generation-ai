@@ -308,6 +308,14 @@ class SyncResponse(_message.Message):
     __slots__ = ()
     def __init__(self) -> None: ...
 
+class SlotMeta(_message.Message):
+    __slots__ = ("shape", "dtype")
+    SHAPE_FIELD_NUMBER: _ClassVar[int]
+    DTYPE_FIELD_NUMBER: _ClassVar[int]
+    shape: _containers.RepeatedScalarFieldContainer[int]
+    dtype: str
+    def __init__(self, shape: _Optional[_Iterable[int]] = ..., dtype: _Optional[str] = ...) -> None: ...
+
 class FunctionOp(_message.Message):
     __slots__ = ("op", "args", "kwargs", "unpack_outputs")
     OP_FIELD_NUMBER: _ClassVar[int]
@@ -321,20 +329,22 @@ class FunctionOp(_message.Message):
     def __init__(self, op: _Optional[str] = ..., args: _Optional[_Iterable[_Union[OpArg, _Mapping[_Any, _Any]]]] = ..., kwargs: _Optional[_Iterable[_Union[NamedOpArg, _Mapping[_Any, _Any]]]] = ..., unpack_outputs: _Optional[int] = ...) -> None: ...
 
 class DefineFunctionRequest(_message.Message):
-    __slots__ = ("session_id", "name", "num_inputs", "ops", "output_slots", "compile")
+    __slots__ = ("session_id", "name", "num_inputs", "ops", "output_slots", "compile", "slot_meta")
     SESSION_ID_FIELD_NUMBER: _ClassVar[int]
     NAME_FIELD_NUMBER: _ClassVar[int]
     NUM_INPUTS_FIELD_NUMBER: _ClassVar[int]
     OPS_FIELD_NUMBER: _ClassVar[int]
     OUTPUT_SLOTS_FIELD_NUMBER: _ClassVar[int]
     COMPILE_FIELD_NUMBER: _ClassVar[int]
+    SLOT_META_FIELD_NUMBER: _ClassVar[int]
     session_id: str
     name: str
     num_inputs: int
     ops: _containers.RepeatedCompositeFieldContainer[FunctionOp]
     output_slots: _containers.RepeatedScalarFieldContainer[int]
     compile: bool
-    def __init__(self, session_id: _Optional[str] = ..., name: _Optional[str] = ..., num_inputs: _Optional[int] = ..., ops: _Optional[_Iterable[_Union[FunctionOp, _Mapping[_Any, _Any]]]] = ..., output_slots: _Optional[_Iterable[int]] = ..., compile: _Optional[bool] = ...) -> None: ...
+    slot_meta: _containers.RepeatedCompositeFieldContainer[SlotMeta]
+    def __init__(self, session_id: _Optional[str] = ..., name: _Optional[str] = ..., num_inputs: _Optional[int] = ..., ops: _Optional[_Iterable[_Union[FunctionOp, _Mapping[_Any, _Any]]]] = ..., output_slots: _Optional[_Iterable[int]] = ..., compile: _Optional[bool] = ..., slot_meta: _Optional[_Iterable[_Union[SlotMeta, _Mapping[_Any, _Any]]]] = ...) -> None: ...
 
 class DefineFunctionResponse(_message.Message):
     __slots__ = ("handle", "name", "num_inputs", "num_outputs")
