@@ -1930,6 +1930,156 @@ class TestWorkerServicerGRPC(unittest.TestCase):
                 inductor_utils.clear_caches()
                 counters.clear()
 
+    def test_define_function_cuda_inductor_prologue_fusion(self) -> None:
+        from torch._dynamo.utils import counters
+        from torch._inductor import (
+            config as inductor_config,
+            graph as inductor_graph,
+            utils as inductor_utils,
+        )
+
+        req = worker_pb2.DefineFunctionRequest(
+            session_id="prologue-fusion-check",
+            name="scale_add",
+            num_inputs=1,
+            ops=[
+                worker_pb2.FunctionOp(
+                    op="aten.mul.Scalar",
+                    args=[worker_pb2.OpArg(value_slot=0), worker_pb2.OpArg(float_val=2.5)],
+                ),
+                worker_pb2.FunctionOp(
+                    op="aten.add.Scalar",
+                    args=[worker_pb2.OpArg(value_slot=1), worker_pb2.OpArg(float_val=1.25)],
+                ),
+            ],
+            output_slots=[2],
+            compile=True,
+        )
+        x = torch.tensor([1.0, -2.0, 4.0], dtype=torch.float32)
+        expected = x * 2.5 + 1.25
+        prev_prologue = inductor_config.prologue_fusion
+        prev_fx_cache = inductor_config.fx_graph_cache
+        base_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("TORCHINDUCTOR_CACHE_DIR", "TORCHINDUCTOR_FX_GRAPH_CACHE", "TORCHINDUCTOR_PROLOGUE_FUSION")
+        }
+        observed: list[bool] = []
+        orig_run = inductor_graph.GraphLowering.run
+
+        def spy_run(self_graph: inductor_graph.GraphLowering, *args: object, **kwargs: object) -> object:
+            observed.append(bool(inductor_config.prologue_fusion))
+            return orig_run(self_graph, *args, **kwargs)  # pyright: ignore[reportArgumentType]
+
+        def reset_inductor() -> None:
+            torch.compiler.reset()
+            inductor_utils.clear_caches()
+            counters.clear()
+            observed.clear()
+            inductor_config.prologue_fusion = False
+
+        def run_on_worker_thread(
+            fn: worker_server._CompiledFunction,  # pyright: ignore[reportPrivateUsage]
+        ) -> torch.Tensor:
+            out_holder: list[torch.Tensor] = []
+            err_holder: list[BaseException] = []
+
+            def _target() -> None:
+                try:
+                    inductor_config.prologue_fusion = False
+                    out_holder.append(fn.execute([worker_memory.ResidentTensor(x)])[0].tensor)
+                except BaseException as exc:
+                    err_holder.append(exc)
+
+            t = threading.Thread(target=_target)
+            t.start()
+            t.join(timeout=60.0)
+            self.assertEqual(err_holder, [])
+            return out_holder[0]
+
+        with tempfile.TemporaryDirectory(prefix="vxpu-prologue-cache-") as td:
+            try:
+                # 1. CUDA enables prologue_fusion via per-compile options without mutating global config.
+                with (
+                    mock.patch.dict(os.environ, base_env, clear=True),
+                    mock.patch.object(inductor_graph.GraphLowering, "run", spy_run),
+                    mock.patch.object(torch, "compile", wraps=torch.compile) as compile_spy,
+                ):
+                    reset_inductor()
+                    cuda_fn = worker_server.compile_function(req, torch.device("cuda:0"), inductor_cache_dir=td)
+                    self.assertEqual(compile_spy.call_args.kwargs.get("options"), {"prologue_fusion": True})
+                    self.assertFalse(inductor_config.prologue_fusion)
+                    cuda_key_on = cuda_fn._compiled_entry.key  # pyright: ignore[reportOptionalMemberAccess, reportPrivateUsage]
+
+                    torch.testing.assert_close(run_on_worker_thread(cuda_fn), expected)
+                    self.assertEqual(observed, [True])
+                    self.assertGreaterEqual(counters["inductor"]["fxgraph_cache_miss"], 1)
+
+                    # Warm persistent cache hit with prologue_fusion active.
+                    reset_inductor()
+                    cuda_fn_warm = worker_server.compile_function(req, torch.device("cuda:0"), inductor_cache_dir=td)
+                    self.assertEqual(
+                        cuda_fn_warm._compiled_entry.key,  # pyright: ignore[reportOptionalMemberAccess, reportPrivateUsage]
+                        cuda_key_on,
+                    )
+                    torch.testing.assert_close(run_on_worker_thread(cuda_fn_warm), expected)
+                    self.assertGreaterEqual(counters["inductor"]["fxgraph_cache_hit"], 1)
+                    self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], 0)
+
+                # 2. Explicit TORCHINDUCTOR_PROLOGUE_FUSION=0 is preserved and gets distinct cache keys.
+                with (
+                    mock.patch.dict(os.environ, dict(base_env, TORCHINDUCTOR_PROLOGUE_FUSION="0"), clear=True),
+                    mock.patch.object(inductor_graph.GraphLowering, "run", spy_run),
+                    mock.patch.object(torch, "compile", wraps=torch.compile) as compile_spy,
+                ):
+                    reset_inductor()
+                    cuda_fn_off = worker_server.compile_function(req, torch.device("cuda:0"), inductor_cache_dir=td)
+                    self.assertIsNone(compile_spy.call_args.kwargs.get("options"))
+                    self.assertFalse(inductor_config.prologue_fusion)
+                    self.assertNotEqual(
+                        cuda_fn_off._compiled_entry.key,  # pyright: ignore[reportOptionalMemberAccess, reportPrivateUsage]
+                        cuda_key_on,
+                    )
+                    torch.testing.assert_close(run_on_worker_thread(cuda_fn_off), expected)
+                    self.assertEqual(observed, [False])
+                    self.assertGreaterEqual(counters["inductor"]["fxgraph_cache_miss"], 1)
+
+                # 3. CPU compilation leaves prologue_fusion untouched.
+                with (
+                    mock.patch.dict(os.environ, base_env, clear=True),
+                    mock.patch.object(inductor_graph.GraphLowering, "run", spy_run),
+                    mock.patch.object(torch, "compile", wraps=torch.compile) as compile_spy,
+                ):
+                    reset_inductor()
+                    cpu_fn = worker_server.compile_function(
+                        req, torch.device("cpu"), inductor_cache_dir=os.path.join(td, "cpu")
+                    )
+                    self.assertIsNone(compile_spy.call_args.kwargs.get("options"))
+                    self.assertFalse(inductor_config.prologue_fusion)
+                    torch.testing.assert_close(run_on_worker_thread(cpu_fn), expected)
+                    self.assertEqual(observed, [False])
+
+                # 4. XLA compilation dispatches to OpenXLA and never touches Inductor prologue_fusion.
+                def _identity_module(mod: torch.nn.Module) -> torch.nn.Module:
+                    return mod
+
+                with (
+                    mock.patch.dict(os.environ, base_env, clear=True),
+                    mock.patch.object(worker_server.xla_runtime, "compile_module", side_effect=_identity_module) as xla_compile,
+                    mock.patch.object(torch, "compile", wraps=torch.compile) as compile_spy,
+                ):
+                    inductor_config.prologue_fusion = False
+                    worker_server.compile_function(req, torch.device("xla:0"))
+                    self.assertEqual(xla_compile.call_count, 1)
+                    self.assertEqual(compile_spy.call_count, 0)
+                    self.assertFalse(inductor_config.prologue_fusion)
+            finally:
+                inductor_config.prologue_fusion = prev_prologue
+                inductor_config.fx_graph_cache = prev_fx_cache
+                torch.compiler.reset()
+                inductor_utils.clear_caches()
+                counters.clear()
+
     def test_define_function_many_distinct_compiled_graphs_and_dynamo_cleanup(self) -> None:
         from torch._dynamo import config as dynamo_config, eval_frame as dynamo_eval_frame
         from torch._dynamo.utils import counters
@@ -4530,6 +4680,142 @@ if _has_torch:
                 channel.close()
                 server.stop(grace=1)
                 servicer.close()
+
+        def test_cuda_define_function_prologue_fusion(self) -> None:
+            """Verifies CUDA DefineFunction compiles cast+scale+matmul with prologue_fusion=True."""
+            from torch._inductor import (
+                config as inductor_config,
+                graph as inductor_graph,
+                utils as inductor_utils,
+            )
+
+            prev_prologue = inductor_config.prologue_fusion
+            base_env = {
+                k: v
+                for k, v in os.environ.items()
+                if k not in ("TORCHINDUCTOR_CACHE_DIR", "TORCHINDUCTOR_PROLOGUE_FUSION")
+            }
+            observed: list[bool] = []
+            orig_run = inductor_graph.GraphLowering.run
+
+            def spy_run(
+                self_graph: inductor_graph.GraphLowering, *args: object, **kwargs: object
+            ) -> object:
+                observed.append(bool(inductor_config.prologue_fusion))
+                return orig_run(self_graph, *args, **kwargs)  # pyright: ignore[reportArgumentType]
+
+            with tempfile.TemporaryDirectory(prefix="vxpu-cuda-prologue-") as td:
+                server, servicer = worker_server.create_server(
+                    max_workers=2, device="cuda", keep_alive_s=0, inductor_cache_dir=td
+                )
+                port = server.add_insecure_port("127.0.0.1:0")
+                server.start()
+                channel = grpc.insecure_channel(f"127.0.0.1:{port}")
+                try:
+                    stub = worker_pb2_grpc.TensorWorkerStub(channel)
+                    sid = stub.CreateSession(worker_pb2.CreateSessionRequest(device="cuda")).session_id
+
+                    gen = torch.Generator().manual_seed(7)
+                    x = torch.randn((16, 128), generator=gen, dtype=torch.bfloat16)
+                    w_q = torch.randn((128, 64), generator=gen, dtype=torch.float32).clamp(-4.0, 4.0).to(
+                        torch.float8_e4m3fn
+                    )
+                    scale = (torch.rand((1, 64), generator=gen, dtype=torch.float32) * 0.5 + 0.25).to(
+                        torch.bfloat16
+                    )
+
+                    def put(t: torch.Tensor) -> int:
+                        return stub.PutTensor(
+                            worker_pb2.PutTensorRequest(
+                                session_id=sid,
+                                shape=list(t.shape),
+                                dtype=worker_server.dtype_to_name(t.dtype),
+                                data=worker_server.tensor_to_bytes(t),
+                            )
+                        ).tensor.handle
+
+                    h_x, h_w, h_s = put(x), put(w_q), put(scale)
+                    ops = [
+                        worker_pb2.FunctionOp(
+                            op="aten._to_copy.default",
+                            args=[worker_pb2.OpArg(value_slot=1)],
+                            kwargs=[
+                                worker_pb2.NamedOpArg(
+                                    name="dtype", value=worker_pb2.OpArg(dtype_val="bfloat16")
+                                )
+                            ],
+                        ),
+                        worker_pb2.FunctionOp(
+                            op="aten.mul.Tensor",
+                            args=[worker_pb2.OpArg(value_slot=3), worker_pb2.OpArg(value_slot=2)],
+                        ),
+                        worker_pb2.FunctionOp(
+                            op="aten.mm.default",
+                            args=[worker_pb2.OpArg(value_slot=0), worker_pb2.OpArg(value_slot=4)],
+                        ),
+                    ]
+
+                    eager_fn = stub.DefineFunction(
+                        worker_pb2.DefineFunctionRequest(
+                            session_id=sid,
+                            name="fp8_dequant_mm_eager",
+                            num_inputs=3,
+                            ops=ops,
+                            output_slots=[5],
+                            compile=False,
+                        )
+                    ).handle
+
+                    with (
+                        mock.patch.dict(os.environ, base_env, clear=True),
+                        mock.patch.object(inductor_graph.GraphLowering, "run", spy_run),
+                    ):
+                        torch.compiler.reset()
+                        inductor_utils.clear_caches()
+                        inductor_config.prologue_fusion = False
+
+                        compiled_fn = stub.DefineFunction(
+                            worker_pb2.DefineFunctionRequest(
+                                session_id=sid,
+                                name="fp8_dequant_mm_compiled",
+                                num_inputs=3,
+                                ops=ops,
+                                output_slots=[5],
+                                compile=True,
+                            )
+                        ).handle
+                        self.assertFalse(inductor_config.prologue_fusion)
+
+                        eager_out_h = stub.CallFunction(
+                            worker_pb2.CallFunctionRequest(
+                                session_id=sid, handle=eager_fn, input_handles=[h_x, h_w, h_s]
+                            )
+                        ).outputs[0].handle
+                        compiled_out_h = stub.CallFunction(
+                            worker_pb2.CallFunctionRequest(
+                                session_id=sid, handle=compiled_fn, input_handles=[h_x, h_w, h_s]
+                            )
+                        ).outputs[0].handle
+
+                    self.assertEqual(observed, [True])
+
+                    def fetch(handle: int) -> torch.Tensor:
+                        got = stub.GetTensor(worker_pb2.GetTensorRequest(session_id=sid, handle=handle))
+                        return worker_server.bytes_to_tensor(
+                            got.data, list(got.tensor.shape), got.tensor.dtype, torch.device("cpu")
+                        )
+
+                    torch.testing.assert_close(
+                        fetch(compiled_out_h), fetch(eager_out_h), rtol=1e-2, atol=1e-2
+                    )
+                    stub.CloseSession(worker_pb2.CloseSessionRequest(session_id=sid))
+                finally:
+                    inductor_config.prologue_fusion = prev_prologue
+                    torch.compiler.reset()
+                    inductor_utils.clear_caches()
+                    channel.close()
+                    server.stop(grace=1)
+                    servicer.close()
 
 
 @unittest.skipUnless(_has_torch, "requires torch")
