@@ -1069,7 +1069,26 @@ class _DynamoFactoryCallbacks:
 
 @dataclass(frozen=True)
 class RemoteDeviceProperties:
-    """CUDA device properties reported by TensorWorker for a remote session."""
+    """Physical CUDA device properties reported by TensorWorker for a remote session.
+
+    TensorWorker populates CreateSessionResponse.device_properties for CUDA
+    sessions, and interpreted vxpu.remote sessions expose these fields through
+    _cuda_shim. Unmodified client libraries such as Hugging Face transformers,
+    torchao, and accelerate query torch.cuda.get_device_capability(),
+    get_device_properties(), and mem_get_info() before they emit operators. For
+    example, choosing BF16 dequantization over native FP8 doubles weight memory
+    when capability reads (0, 0). In addition, transformers computes MoE memory
+    bandwidth in transformers/integrations/moe.py:_cuda_strategy from memory
+    clock rate and bus width.
+
+    The server-side compiled serving path in vxpu/pkg/planner does not depend on
+    CreateSessionResponse.device_properties. The long-term goal is a virtualized
+    accelerator where interpreted mode expresses and compiles the logical model
+    without tying the client to a specific physical GPU. In that model, the
+    server owns hardware selection and quantization lowering. Until then,
+    interpreted sessions expose the active GPU's real properties so unmodified
+    client libraries run.
+    """
 
     name: str
     major: int = 0
@@ -1092,11 +1111,15 @@ def _cuda_shim(session: RemoteSession) -> Generator[None, None, None]:
 
     The shim overrides torch.cuda device, stream, and event queries, torch.Event
     for CUDA devices, and torch.accelerator stream and device queries so
-    CUDA-built PyTorch wheels do not query a local GPU when none is visible. The
-    RNG shims back torch.cuda seed and state calls
-    with a client-local torch.Generator for compatibility on GPU-less hosts;
-    they do not seed or synchronize random ops executed on the remote
-    TensorWorker.
+    CUDA-built PyTorch wheels do not query a local GPU when none is visible. It
+    returns session.remote_device_properties fields from
+    get_device_capability(), get_device_properties(), and mem_get_info() so
+    unmodified client libraries that branch on physical CUDA properties can run
+    in interpreted passthrough sessions. See RemoteDeviceProperties for the
+    boundary with server-side compiled serving and the long-term virtualization
+    direction. The RNG shims back torch.cuda seed and state calls with a
+    client-local torch.Generator for compatibility on GPU-less hosts; they do
+    not seed or synchronize random ops executed on the remote TensorWorker.
     """
     if torch.cuda.is_available():
         yield

@@ -326,6 +326,25 @@ func (x *CreateSessionRequest) GetMesh() *MeshSpec {
 
 // DeviceProperties describes hardware properties and memory availability
 // reported by a session's CUDA device at session creation time.
+//
+// TensorWorker populates this message for CUDA sessions when CUDA is available,
+// and only interpreted vxpu.remote sessions expose these physical GPU details
+// to client libraries through _cuda_shim. Unmodified client libraries such as
+// Hugging Face transformers, torchao, and accelerate query
+// torch.cuda.get_device_capability(), get_device_properties(), and
+// mem_get_info() before they emit operators. For example, choosing BF16
+// dequantization over native FP8 doubles weight memory when capability reads
+// (0, 0). In addition, transformers computes MoE memory bandwidth in
+// transformers/integrations/moe.py:_cuda_strategy from memory clock rate and
+// bus width.
+//
+// The server-side compiled serving path in vxpu/pkg/planner does not depend on
+// CreateSessionResponse.device_properties. The long-term goal is a virtualized
+// accelerator where interpreted mode expresses and compiles the logical model
+// without tying the client to a specific physical GPU. In that model, the
+// server owns hardware selection and quantization lowering. Until then,
+// interpreted sessions expose the active GPU's real properties so unmodified
+// client libraries run.
 type DeviceProperties struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Name is the hardware name reported by the CUDA device (for example
@@ -493,8 +512,10 @@ type CreateSessionResponse struct {
 	// Mesh echoes the active XLA SPMD device mesh when the session runs in
 	// multi-chip SPMD mode.
 	Mesh *MeshSpec `protobuf:"bytes,3,opt,name=mesh,proto3" json:"mesh,omitempty"`
-	// DeviceProperties carries CUDA hardware properties reported by the session's
-	// GPU. Unset for CPU, XLA, or older workers.
+	// DeviceProperties carries CUDA hardware properties populated by
+	// TensorWorker for CUDA sessions. Interpreted vxpu.remote sessions expose
+	// these fields to client libraries through _cuda_shim. Unset for CPU, XLA,
+	// or older workers.
 	DeviceProperties *DeviceProperties `protobuf:"bytes,4,opt,name=device_properties,json=deviceProperties,proto3" json:"device_properties,omitempty"`
 	unknownFields    protoimpl.UnknownFields
 	sizeCache        protoimpl.SizeCache
