@@ -29,7 +29,7 @@ FROM python:3.13-slim
 WORKDIR /app
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    gcc g++ libc6-dev procps \
+    gcc g++ libc6-dev libtcmalloc-minimal4 procps \
     && rm -rf /var/lib/apt/lists/*
 
 # Install CPU-only PyTorch alongside torch_tpu so the image carries no CUDA
@@ -50,10 +50,22 @@ RUN pip install --no-cache-dir --extra-index-url https://download.pytorch.org/wh
 COPY vxpu/python/vxpu/ /app/vxpu/
 COPY vxpu/pkg/kernelplan/catalog/kernel_catalog.json /app/vxpu/kernel_catalog.json
 ENV PYTHONPATH=/app
+# Preload tcmalloc to avoid glibc ptmalloc contention in TorchTPU worker processes.
+# vxpu-agent passes its environment through to supervised worker processes.
+ENV LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.so.4
 
-# Verify TorchTPU, libtpu, and the worker module import cleanly without
-# requiring attached TPU hardware at image build time.
-RUN python -c "import libtpu, torch, torch_tpu, vxpu.torchtpu_runtime, vxpu.worker_server; assert torch.__version__.startswith('2.14.1') and torch.version.cuda is None and vxpu.torchtpu_runtime.is_torch_tpu_available(), (torch.__version__, torch.version.cuda)"
+# Verify libtcmalloc is present and TorchTPU, libtpu, and the server modules
+# import cleanly without attached TPU hardware or a TcMalloc preload warning.
+RUN test -f "${LD_PRELOAD}" \
+    && python -c "import warnings; \
+w_ctx = warnings.catch_warnings(record=True); \
+caught = w_ctx.__enter__(); \
+warnings.simplefilter('always'); \
+import libtpu, torch, torch_tpu, vxpu.server, vxpu.torchtpu_runtime, vxpu.worker_server; \
+w_ctx.__exit__(None, None, None); \
+tcmalloc_warnings = [str(w.message) for w in caught if 'tcmalloc' in str(w.message).lower()]; \
+assert not tcmalloc_warnings, tcmalloc_warnings; \
+assert torch.__version__.startswith('2.14.1') and torch.version.cuda is None and vxpu.torchtpu_runtime.is_torch_tpu_available() and vxpu.server.default_device() == 'tpu', (torch.__version__, torch.version.cuda, vxpu.server.default_device())"
 
 COPY --from=builder /app/vxpu-agent /usr/local/bin/vxpu-agent
 RUN mkdir -p /mnt/ssd /mnt/vxpu-weights

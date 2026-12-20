@@ -36,7 +36,7 @@ import time
 import grpc
 import torch
 
-from . import mtls, paged_kv, physplan, plan_pb2, segments, speculation, vxpu_pb2, vxpu_pb2_grpc, worker_memory, worker_pb2, worker_pb2_grpc, worker_server, xla_runtime
+from . import mtls, paged_kv, physplan, plan_pb2, segments, speculation, torchtpu_runtime, vxpu_pb2, vxpu_pb2_grpc, worker_memory, worker_pb2, worker_pb2_grpc, worker_server, xla_runtime
 from .engine import Engine, SamplingParams
 from .paged_kv import KVPoolExhaustedError
 from .plan import ConfigError, Plan, env_text, probe_hardware
@@ -213,6 +213,17 @@ class ExecutorServicer(vxpu_pb2_grpc.ExecutorServicer):
             if not request.HasField("plan_file"):
                 context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
                 context.set_details("LoadModel requires plan_file; unplanned loads are not supported")
+                return vxpu_pb2.LoadModelResponse(success=False)
+
+            if (
+                torchtpu_runtime.should_use_torch_tpu(self.device)
+                and not xla_runtime.is_torch_xla_available()
+            ):
+                context.set_code(grpc.StatusCode.FAILED_PRECONDITION)
+                context.set_details(
+                    "ExecutorServicer.LoadModel requires PyTorch/XLA for TPU serving and "
+                    "does not support TorchTPU-only hosts. Use TensorWorker sessions on TorchTPU."
+                )
                 return vxpu_pb2.LoadModelResponse(success=False)
 
             # the coordinator's plan is part of what is loaded: the same
@@ -733,7 +744,7 @@ class ExecutorServicer(vxpu_pb2_grpc.ExecutorServicer):
 def default_device() -> str:
     if torch.cuda.is_available():
         return "cuda"
-    if xla_runtime.is_torch_xla_available():
+    if torchtpu_runtime.is_torch_tpu_available() or xla_runtime.is_torch_xla_available():
         return "tpu"
     return "cpu"
 
