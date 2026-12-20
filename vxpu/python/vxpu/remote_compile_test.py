@@ -87,6 +87,7 @@ class _CountingServicer(worker_server.TensorWorkerServicer):
         self.run_ops: list[str] = []
         self.define_ops: list[list[str]] = []
         self.define_compiles: list[bool] = []
+        self.define_requests: list[worker_pb2.DefineFunctionRequest] = []
         self.call_handles: list[int] = []
         self.freed_functions: list[int] = []
         self.put_count = 0
@@ -98,6 +99,7 @@ class _CountingServicer(worker_server.TensorWorkerServicer):
         self.run_ops.clear()
         self.define_ops.clear()
         self.define_compiles.clear()
+        self.define_requests.clear()
         self.call_handles.clear()
         self.freed_functions.clear()
         self.put_count = 0
@@ -135,6 +137,7 @@ class _CountingServicer(worker_server.TensorWorkerServicer):
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, "injected DefineFunction rejection")
         self.define_ops.append([op.op for op in request.ops])
         self.define_compiles.append(bool(request.compile))
+        self.define_requests.append(request)
         return super().DefineFunction(request, context)
 
     def CallFunction(
@@ -1586,6 +1589,102 @@ class TestRemoteCompileBackend(unittest.TestCase):
                 self.assertTrue(torch.equal(rem_greedy_2.cpu(), ref_greedy))
                 self.assertEqual(self.servicer.define_compiles, [])
                 self.assertEqual(len(self.servicer.call_handles), 3)
+
+    def test_define_function_slot_meta_dynamo_aot_and_dynamic(self) -> None:
+        """Verifies DefineFunctionRequest.slot_meta on Dynamo, AOTAutograd, and dynamic graphs."""
+        _manual_seed(41)
+
+        def _meta_tuples(req: worker_pb2.DefineFunctionRequest) -> list[tuple[tuple[int, ...], str]]:
+            return [(tuple(m.shape), m.dtype) for m in req.slot_meta]
+
+        def _total_slots(req: worker_pb2.DefineFunctionRequest) -> int:
+            return int(req.num_inputs) + sum(max(int(op.unpack_outputs), 1) for op in req.ops)
+
+        with remote.enable(router=self.address, device="cpu"):
+            # 1. Dynamo graph with inputs, captured tensors, unpacked custom op, cast, and 0-D scalar output.
+            gamma = torch.ones(4, dtype=torch.bfloat16, device="cuda")
+            weight = torch.randn(4, 3, dtype=torch.bfloat16, device="cuda")
+
+            def norm_proj_sum(x: torch.Tensor, res: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                normed, _ = torch.ops.vxpu.fused_add_rmsnorm.default(x, res, gamma, eps=1e-5)
+                out = (normed @ weight).to(torch.float32)
+                return out, out.sum()
+
+            x = torch.randn(2, 4, dtype=torch.bfloat16, device="cuda")
+            res = torch.randn(2, 4, dtype=torch.bfloat16, device="cuda")
+            compiled = torch.compile(norm_proj_sum, backend=remote.backend)
+            self.servicer.reset_counts()
+            with torch.no_grad():
+                out, total = compiled(x, res)
+            self.assertEqual(len(self.servicer.define_requests), 1)
+            req = self.servicer.define_requests[0]
+            metas = _meta_tuples(req)
+            self.assertEqual(len(metas), _total_slots(req))
+            # Slots 0, 1 are inputs (x, res); slots 2, 3 are captures (gamma, weight).
+            self.assertEqual(
+                metas[:4],
+                [((2, 4), "bfloat16"), ((2, 4), "bfloat16"), ((4,), "bfloat16"), ((4, 3), "bfloat16")],
+            )
+            # First op is fused_add_rmsnorm with unpack_outputs=2 -> slots 4, 5.
+            self.assertEqual(req.ops[0].op, "vxpu.fused_add_rmsnorm.default")
+            self.assertEqual(req.ops[0].unpack_outputs, 2)
+            self.assertEqual(metas[4:6], [((2, 4), "bfloat16"), ((2, 4), "bfloat16")])
+            # Output slots match returned (2, 3) float32 tensor and 0-D () float32 scalar.
+            self.assertEqual(
+                [metas[s] for s in req.output_slots],
+                [((2, 3), "float32"), ((), "float32")],
+            )
+            self.assertEqual((tuple(out.shape), out.dtype), ((2, 3), torch.float32))
+            self.assertEqual((tuple(total.shape), total.dtype), ((), torch.float32))
+
+            # 2. AOTAutograd forward + backward graphs carry accurate slot_meta including None tuple slots.
+            model = nn.Sequential(nn.LayerNorm(4, bias=False), nn.Linear(4, 3)).to("cuda")
+            x_grad = torch.randn(2, 4, device="cuda", requires_grad=True)
+
+            def train_loss(t: torch.Tensor) -> torch.Tensor:
+                out_t: torch.Tensor = model(t)
+                return out_t.sum()
+
+            compiled_train = torch.compile(train_loss, backend=remote.backend)
+            self.servicer.reset_counts()
+            loss = compiled_train(x_grad)
+            _backward(loss)
+            self.assertEqual(len(self.servicer.define_requests), 2)
+            fw_req, bw_req = self.servicer.define_requests
+            for sub_req in (fw_req, bw_req):
+                self.assertEqual(len(sub_req.slot_meta), _total_slots(sub_req))
+            fw_metas = _meta_tuples(fw_req)
+            bw_metas = _meta_tuples(bw_req)
+            self.assertIn(((2, 4), "float32"), fw_metas[: fw_req.num_inputs])
+            self.assertEqual(fw_metas[fw_req.output_slots[0]], ((), "float32"))
+            self.assertIn(((2, 4), "float32"), [bw_metas[s] for s in bw_req.output_slots])
+            self.assertIn(((), ""), bw_metas)
+
+            # 3. Dynamic shapes leave symbolic slots empty while preserving static slot metadata,
+            # and omit slot_meta completely when every slot is dynamic.
+            def dyn_sum(t: torch.Tensor) -> torch.Tensor:
+                return t.sum()
+
+            compiled_dyn_sum = torch.compile(dyn_sum, backend=remote.backend, dynamic=True)
+            self.servicer.reset_counts()
+            with torch.no_grad():
+                _ = compiled_dyn_sum(torch.randn(2, 4, device="cuda"))
+            self.assertEqual(len(self.servicer.define_requests), 1)
+            dyn_sum_req = self.servicer.define_requests[0]
+            dyn_sum_metas = _meta_tuples(dyn_sum_req)
+            self.assertEqual(len(dyn_sum_metas), _total_slots(dyn_sum_req))
+            self.assertEqual(dyn_sum_metas[0], ((), ""))
+            self.assertEqual(dyn_sum_metas[dyn_sum_req.output_slots[0]], ((), "float32"))
+
+            def dyn_add(t: torch.Tensor) -> torch.Tensor:
+                return t + 1.0
+
+            compiled_dyn_add = torch.compile(dyn_add, backend=remote.backend, dynamic=True)
+            self.servicer.reset_counts()
+            with torch.no_grad():
+                _ = compiled_dyn_add(torch.randn(2, 4, device="cuda"))
+            self.assertEqual(len(self.servicer.define_requests), 1)
+            self.assertEqual(len(self.servicer.define_requests[0].slot_meta), 0)
 
 
 if __name__ == "__main__":

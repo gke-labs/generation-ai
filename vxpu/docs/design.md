@@ -1029,10 +1029,11 @@ quantization and fine-tuning, `TensorWorker` supports straight-line op-graph
 functions within a session (`DefineFunction`, `CallFunction`, and
 `FreeFunctions`). `DefineFunction` validates an ordered DAG of `aten.*` and
 `vxpu.*` operators over positional value slots (`OpArg.value_slot`), checks all
-slot references and argument types up front, and assigns a session-scoped
-function handle. `CallFunction` runs the entire op graph in one RPC over
-session tensor handles, drops dead intermediate slots as soon as their final
-consumer finishes without adding intermediates to the session tensor table, and
+slot references, argument types, and optional per-slot static shape and dtype
+metadata (`DefineFunctionRequest.slot_meta`) up front, and assigns a
+session-scoped function handle. `CallFunction` runs the entire op graph in one
+RPC over session tensor handles, drops dead intermediate slots as soon as their
+final consumer finishes without adding intermediates to the session tensor table, and
 stores only the declared output tensors on success. When a caller sets
 `DefineFunctionRequest.compile`, the worker builds a straight-line FX
 `GraphModule` from the validated op graph and compiles it on the session's
@@ -1413,11 +1414,12 @@ can pass `backend=vxpu.remote.backend` (`vxpu/python/vxpu/remote_compile.py`) to
 protocol backed by a `meta` tensor so TorchDynamo traces functions and
 `nn.Module`s under `FakeTensorMode` without sending `RunOp` RPCs. For inference
 graphs, the backend lowers each Dynamo FX `GraphModule` directly into `aten.*`
-and `vxpu.*` ops via `TensorWorker.DefineFunction` and replays matching calls
-through `CallFunction`. When autograd is active and at least one remote input or
-`nn.Parameter` requires gradients, the backend wraps lowering with PyTorch's
-`aot_autograd` (`fw_compiler` and `bw_compiler`, with
-`keep_inference_input_mutations=True`) so both the forward and backward graphs
+and `vxpu.*` ops via `TensorWorker.DefineFunction`, attaches static per-slot
+shapes and dtypes from `FakeTensorMode` as `DefineFunctionRequest.slot_meta`,
+and replays matching calls through `CallFunction`. When autograd is active and
+at least one remote input or `nn.Parameter` requires gradients, the backend
+wraps lowering with PyTorch's `aot_autograd` (`fw_compiler` and `bw_compiler`,
+with `keep_inference_input_mutations=True`) so both the forward and backward graphs
 compile into `TensorWorker.DefineFunction` callables, including in-place buffer
 and parameter mutations handled by `AOTAutograd`. A weak-referenced registry in
 `vxpu/python/vxpu/remote.py` tracks the worker handle backing each unwrapped

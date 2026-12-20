@@ -33,7 +33,7 @@ from torch.overrides import TorchFunctionMode
 from torch.utils import _pytree as pytree
 from torch.utils._python_dispatch import TorchDispatchMode
 
-from . import remote, worker_pb2
+from . import remote, worker_pb2, worker_server
 
 _LOG = logging.getLogger(__name__)
 _ALLOWED_NAMESPACES = ("aten", "vxpu")
@@ -46,6 +46,16 @@ _HOST_FUNCS = frozenset((
     torch.Tensor.numpy,
     getattr(torch.Tensor, "tolist"),
 ))
+
+
+def _tensor_slot_meta(tensor: torch.Tensor) -> worker_pb2.SlotMeta:
+    """Encodes static non-negative integer shape and dtype, or an empty SlotMeta for dynamic shapes."""
+    dims: list[int] = []
+    for dim in cast(Sequence[object], tensor.shape):
+        if isinstance(dim, bool) or not isinstance(dim, int) or dim < 0:
+            return worker_pb2.SlotMeta()
+        dims.append(dim)
+    return worker_pb2.SlotMeta(shape=dims, dtype=worker_server.dtype_to_name(tensor.dtype))
 
 
 class _LoweringAbort(Exception):
@@ -105,9 +115,11 @@ class _FXLowerer:
         self.meta_as_remote = meta_as_remote
         self.slot_refs: dict[int, _SlotRef] = {}
         self.cap_refs: list[_HandleLike] = []
+        self.cap_slot_meta: list[worker_pb2.SlotMeta] = []
         self._cap_fakes: dict[int, remote.RemoteTensor] = {}
         self.cap_fake_to_real: dict[int, remote.RemoteTensor] = {}
         self.ops: list[tuple[str, tuple[object, ...], tuple[tuple[str, object], ...], int]] = []
+        self.op_slot_meta: list[worker_pb2.SlotMeta] = []
         self.next_op_slot = 0
         self.bypass_dispatch = False
 
@@ -125,6 +137,7 @@ class _FXLowerer:
         with self.fake_mode:
             elem = torch.empty_strided(tuple(tensor.shape), tuple(tensor.stride()), dtype=tensor.dtype, device="meta")
             fake_t = remote.RemoteTensor.from_fake(self.session, elem)
+        self.cap_slot_meta.append(_tensor_slot_meta(elem))
         self._cap_fakes[tensor.handle] = fake_t
         self.cap_fake_to_real[id(fake_t)] = tensor
         self.slot_refs[id(fake_t)] = _SlotRef("capture", cap_idx)
@@ -172,6 +185,7 @@ class _FXLowerer:
             slot_idx = self.next_op_slot
             self.next_op_slot += 1
             self.ops.append((op_name, enc_args, enc_kwargs, 0))
+            self.op_slot_meta.append(_tensor_slot_meta(raw_out))
             if mutated is not None:
                 if (
                     tuple(raw_out.shape) != tuple(mutated.shape)
@@ -185,20 +199,27 @@ class _FXLowerer:
         if raw_out is None:
             self.next_op_slot += 1
             self.ops.append((op_name, enc_args, enc_kwargs, 0))
+            self.op_slot_meta.append(worker_pb2.SlotMeta())
             return None
         if isinstance(raw_out, (tuple, list)):
             seq = cast(Sequence[object], raw_out)
             unpack, start = len(seq), self.next_op_slot
             self.next_op_slot += max(unpack, 1)
             items: list[object] = []
+            seq_meta: list[worker_pb2.SlotMeta] = []
             for offset, item in enumerate(seq):
                 if isinstance(item, torch.Tensor):
                     items.append(self._wrap_meta(item, op_name, start + offset))
+                    seq_meta.append(_tensor_slot_meta(item))
                 elif item is None:
                     items.append(None)
+                    seq_meta.append(worker_pb2.SlotMeta())
                 else:
                     raise _LoweringAbort(f"unsupported sequence output {type(item).__name__} from {op_name}")
+            if unpack == 0:
+                seq_meta.append(worker_pb2.SlotMeta())
             self.ops.append((op_name, enc_args, enc_kwargs, unpack))
+            self.op_slot_meta.extend(seq_meta)
             return tuple(items) if isinstance(raw_out, tuple) else items
         raise _LoweringAbort(f"non-tensor output {type(raw_out).__name__} from {op_name}")
 
@@ -466,6 +487,7 @@ def _lower_graph(
     lowerer = _FXLowerer(session, fake_mode, grad_enabled, meta_as_remote=meta_as_remote)
     placeholder_arg_by_id: dict[int, int] = {}
     tensor_slot_by_arg = {arg_idx: slot_idx for slot_idx, (arg_idx, _) in enumerate(tensor_inputs)}
+    input_slot_meta: list[worker_pb2.SlotMeta] = [worker_pb2.SlotMeta() for _ in tensor_inputs]
     try:
         with torch.no_grad(), fake_mode:
             fake_inputs: list[object] = []
@@ -476,7 +498,9 @@ def _lower_graph(
                     src = meta_t if isinstance(meta_t, torch.Tensor) else item
                     elem = torch.empty_strided(tuple(src.shape), tuple(src.stride()), dtype=src.dtype, device="meta")
                     fake_t = remote.RemoteTensor.from_fake(session, elem)
-                    lowerer.slot_refs[id(fake_t)] = _SlotRef("input", tensor_slot_by_arg[arg_idx])
+                    slot_idx = tensor_slot_by_arg[arg_idx]
+                    lowerer.slot_refs[id(fake_t)] = _SlotRef("input", slot_idx)
+                    input_slot_meta[slot_idx] = _tensor_slot_meta(elem)
                     placeholder_arg_by_id[id(fake_t)] = arg_idx
                     fake_inputs.append(fake_t)
                 else:
@@ -530,12 +554,14 @@ def _lower_graph(
                 )
                 for op_name, op_args, op_kwargs, unpack in lowerer.ops
             ]
+            slot_meta = [*input_slot_meta, *lowerer.cap_slot_meta, *lowerer.op_slot_meta]
             fn_handle = session.define_function(
                 name=str(getattr(gm, "_name", "") or fn_name),
                 num_inputs=num_inputs + num_captures,
                 ops=fn_ops,
                 output_slots=output_slots,
                 compile=compile,
+                slot_meta=slot_meta if any(m.dtype for m in slot_meta) else (),
             )
     except (_LoweringAbort, grpc.RpcError, ValueError, RuntimeError):
         return None

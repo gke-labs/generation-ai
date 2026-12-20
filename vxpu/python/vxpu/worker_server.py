@@ -1082,6 +1082,12 @@ class _CompiledGraphCache:
             entry.release_holder()
 
 
+@dataclass(frozen=True, slots=True)
+class _SlotMeta:
+    shape: tuple[int, ...]
+    dtype: torch.dtype
+
+
 @dataclass
 class _CompiledFunction:
     name: str
@@ -1089,6 +1095,7 @@ class _CompiledFunction:
     num_slots: int
     ops: tuple[_CompiledOp, ...]
     output_slots: tuple[int, ...]
+    slot_meta: tuple[_SlotMeta | None, ...] = ()
     deterministic: bool = False
     mutates_input_slots: tuple[int, ...] = ()
     aliased_output_indices: frozenset[int] = frozenset()
@@ -2575,6 +2582,36 @@ def _merge_slot_origins(slot_origins: list[frozenset[int]], slots: Iterable[int]
             slot_origins[idx] = origins | merged
 
 
+def _validate_slot_meta(
+    slot_meta_protos: Sequence[worker_pb2.SlotMeta],
+    num_slots: int,
+) -> tuple[_SlotMeta | None, ...]:
+    if not slot_meta_protos:
+        return ()
+    if len(slot_meta_protos) != num_slots:
+        raise ValueError(
+            f"slot_meta length {len(slot_meta_protos)} does not match total slot count {num_slots}"
+        )
+    validated: list[_SlotMeta | None] = []
+    for slot_idx, meta in enumerate(slot_meta_protos):
+        if not meta.dtype:
+            if meta.shape:
+                raise ValueError(f"slot_meta[{slot_idx}] sets shape without dtype")
+            validated.append(None)
+            continue
+        try:
+            dtype = resolve_dtype(meta.dtype)
+        except ValueError as e:
+            raise ValueError(f"slot_meta[{slot_idx}]: {e}") from e
+        dims = tuple(int(d) for d in meta.shape)
+        if any(d < 0 for d in dims):
+            raise ValueError(
+                f"slot_meta[{slot_idx}] shape {list(dims)} must not contain negative dimensions"
+            )
+        validated.append(_SlotMeta(shape=dims, dtype=dtype))
+    return tuple(validated)
+
+
 def compile_function(
     request: worker_pb2.DefineFunctionRequest,
     device: torch.device,
@@ -2687,6 +2724,7 @@ def compile_function(
             raise ValueError(
                 f"output_slots[{out_idx}]={slot} out of range (available slots: {avail})"
             )
+    slot_meta = _validate_slot_meta(request.slot_meta, num_slots)
 
     # Release each non-output intermediate slot right after its final consumer
     # (or right after its defining op if unused) so dead tensors free early.
@@ -2720,6 +2758,7 @@ def compile_function(
         num_slots=num_slots,
         ops=compiled_ops,
         output_slots=output_slots,
+        slot_meta=slot_meta,
         deterministic=all_ops_deterministic and not mutated_inputs,
         mutates_input_slots=tuple(sorted(mutated_inputs)),
         aliased_output_indices=aliased_outputs,

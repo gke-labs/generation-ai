@@ -981,6 +981,86 @@ class TestWorkerServicerGRPC(unittest.TestCase):
         self.assertEqual(set(session.tensor_handles()), tensors_before)
         self.assertEqual(session.next_handle, next_handle_before)
 
+    def test_op_graph_function_slot_meta_validation(self) -> None:
+        sid = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+        session = self.servicer._sessions[sid]  # pyright: ignore[reportPrivateUsage]
+
+        def slot(idx: int) -> worker_pb2.OpArg:
+            return worker_pb2.OpArg(value_slot=idx)
+
+        ops = [
+            worker_pb2.FunctionOp(
+                op="aten.max.dim", args=[slot(0), worker_pb2.OpArg(int_val=1)], unpack_outputs=2
+            ),
+            worker_pb2.FunctionOp(op="aten.sum.default", args=[slot(1)]),
+        ]
+
+        # Omitting slot_meta remains accepted.
+        omitted_h = self.stub.DefineFunction(
+            worker_pb2.DefineFunctionRequest(
+                session_id=sid, name="omitted_meta", num_inputs=1, ops=ops, output_slots=[3]
+            )
+        ).handle
+        omitted_fn = session.functions[omitted_h]
+        self.assertIsInstance(omitted_fn, worker_server._CompiledFunction)  # pyright: ignore[reportPrivateUsage]
+        assert isinstance(omitted_fn, worker_server._CompiledFunction)  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(omitted_fn.slot_meta, ())
+
+        # Valid slot_meta covers tensor, 0-D scalar, 0-size dim, unpacked outputs, and untyped slot.
+        valid_meta = [
+            worker_pb2.SlotMeta(shape=[0, 4], dtype="bfloat16"),
+            worker_pb2.SlotMeta(shape=[0], dtype="bfloat16"),
+            worker_pb2.SlotMeta(),
+            worker_pb2.SlotMeta(shape=[], dtype="bfloat16"),
+        ]
+        typed_h = self.stub.DefineFunction(
+            worker_pb2.DefineFunctionRequest(
+                session_id=sid,
+                name="typed_meta",
+                num_inputs=1,
+                ops=ops,
+                output_slots=[3],
+                slot_meta=valid_meta,
+            )
+        ).handle
+        typed_fn = session.functions[typed_h]
+        self.assertIsInstance(typed_fn, worker_server._CompiledFunction)  # pyright: ignore[reportPrivateUsage]
+        assert isinstance(typed_fn, worker_server._CompiledFunction)  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(
+            typed_fn.slot_meta,
+            (
+                worker_server._SlotMeta(shape=(0, 4), dtype=torch.bfloat16),  # pyright: ignore[reportPrivateUsage]
+                worker_server._SlotMeta(shape=(0,), dtype=torch.bfloat16),  # pyright: ignore[reportPrivateUsage]
+                None,
+                worker_server._SlotMeta(shape=(), dtype=torch.bfloat16),  # pyright: ignore[reportPrivateUsage]
+            ),
+        )
+        # CallFunction runs with runtime shapes independent of advisory slot_meta.
+        h_in = self._put_tensor(sid, torch.tensor([[1.0, 3.0], [2.0, 4.0]], dtype=torch.bfloat16)).handle
+        call_resp = self.stub.CallFunction(
+            worker_pb2.CallFunctionRequest(session_id=sid, handle=typed_h, input_handles=[h_in])
+        )
+        self.assertEqual(float(self._get_tensor(sid, call_resp.outputs[0].handle).item()), 7.0)
+
+        fn_count_before = len(session.functions)
+        next_fn_before = session.next_function_handle
+        bad_cases: list[tuple[str, list[worker_pb2.SlotMeta]]] = [
+            ("wrong length", valid_meta[:-1]),
+            ("unknown dtype", [worker_pb2.SlotMeta(shape=[2, 4], dtype="float99"), *valid_meta[1:]]),
+            ("negative dim", [worker_pb2.SlotMeta(shape=[2, -1], dtype="float32"), *valid_meta[1:]]),
+            ("shape without dtype", [worker_pb2.SlotMeta(shape=[2, 4]), *valid_meta[1:]]),
+        ]
+        for case, bad_meta in bad_cases:
+            with self.assertRaises(grpc.RpcError, msg=case) as ctx:
+                self.stub.DefineFunction(
+                    worker_pb2.DefineFunctionRequest(
+                        session_id=sid, num_inputs=1, ops=ops, output_slots=[3], slot_meta=bad_meta
+                    )
+                )
+            self.assertEqual(ctx.exception.code(), grpc.StatusCode.INVALID_ARGUMENT, msg=case)
+        self.assertEqual(len(session.functions), fn_count_before)
+        self.assertEqual(session.next_function_handle, next_fn_before)
+
     def test_read_only_spill_aliasing_and_function_enforcement(self) -> None:
         w = torch.tensor([[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]], dtype=torch.float32)
         sid = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
