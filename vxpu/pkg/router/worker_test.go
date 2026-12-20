@@ -85,6 +85,7 @@ type fakeTensorWorker struct {
 	statsBlock       <-chan struct{}
 	syncWaits        []*bool
 	loadWeightsCalls []*pb.LoadModelWeightsRequest
+	definedReqs      []*pb.DefineFunctionRequest
 }
 
 func newFakeTensorWorker() *fakeTensorWorker {
@@ -400,6 +401,7 @@ func (w *fakeTensorWorker) DefineFunction(_ context.Context, req *pb.DefineFunct
 	if _, ok := w.sessions[req.GetSessionId()]; !ok {
 		return nil, status.Errorf(codes.NotFound, "session %q not found", req.GetSessionId())
 	}
+	w.definedReqs = append(w.definedReqs, proto.CloneOf(req))
 	return &pb.DefineFunctionResponse{}, nil
 }
 
