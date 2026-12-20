@@ -1627,6 +1627,62 @@ def _pretrained_hook(session: RemoteSession) -> Generator[None, None, None]:
                 _pretrained_hook_patches.clear()
 
 
+_fp8_hook_lock = threading.Lock()
+_fp8_hook_refs: int = 0
+_fp8_hook_module: object | None = None
+_orig_fp8_use_reference_path: Callable[[torch.Tensor], bool] | None = None
+_installed_fp8_use_reference_path: Callable[[torch.Tensor], bool] | None = None
+
+
+def _wrap_fp8_use_reference_path(orig: Callable[[torch.Tensor], bool]) -> Callable[[torch.Tensor], bool]:
+    @functools.wraps(orig)
+    def _wrapped(tensor: torch.Tensor) -> bool:
+        if isinstance(tensor, RemoteTensor):
+            return True
+        return orig(tensor)
+
+    return _wrapped
+
+
+@contextlib.contextmanager
+def _fp8_reference_hook() -> Generator[None, None, None]:
+    """Routes finegrained_fp8._use_reference_path to True for RemoteTensor inputs while a session is active."""
+    global _fp8_hook_refs, _fp8_hook_module, _orig_fp8_use_reference_path, _installed_fp8_use_reference_path
+    try:
+        from transformers.integrations import finegrained_fp8
+    except ImportError:
+        yield
+        return
+    if not callable(getattr(finegrained_fp8, "_use_reference_path", None)):
+        yield
+        return
+    with _fp8_hook_lock:
+        if _fp8_hook_refs == 0:
+            raw_orig: object = getattr(finegrained_fp8, "_use_reference_path", None)
+            if callable(raw_orig):
+                orig = cast(Callable[[torch.Tensor], bool], raw_orig)
+                wrapped = _wrap_fp8_use_reference_path(orig)
+                setattr(finegrained_fp8, "_use_reference_path", wrapped)
+                _fp8_hook_module = finegrained_fp8
+                _orig_fp8_use_reference_path = orig
+                _installed_fp8_use_reference_path = wrapped
+        acquired = _installed_fp8_use_reference_path is not None
+        if acquired:
+            _fp8_hook_refs += 1
+    try:
+        yield
+    finally:
+        if acquired:
+            with _fp8_hook_lock:
+                _fp8_hook_refs -= 1
+                if _fp8_hook_refs == 0 and _fp8_hook_module is not None and _orig_fp8_use_reference_path is not None:
+                    if getattr(_fp8_hook_module, "_use_reference_path", None) is _installed_fp8_use_reference_path:
+                        setattr(_fp8_hook_module, "_use_reference_path", _orig_fp8_use_reference_path)
+                    _fp8_hook_module = None
+                    _orig_fp8_use_reference_path = None
+                    _installed_fp8_use_reference_path = None
+
+
 class RemoteSession:
     """Manages a TensorWorker gRPC session and active PyTorch dispatch modes."""
 
@@ -1727,6 +1783,10 @@ class RemoteSession:
                 # Keep transformers checkpoint loading on the session thread so
                 # thread-local TorchDispatchMode intercepts device_map="cuda".
                 plan.override_env("HF_DEACTIVATE_ASYNC_LOAD", "1"),
+                # Disable local DeepGEMM so FP8 linear ops dispatch through the
+                # plain-ATen reference path on RemoteTensor inputs.
+                plan.override_env("TRANSFORMERS_DISABLE_DEEPGEMM_LINEAR", "1"),
+                _fp8_reference_hook(),
                 _pretrained_hook(self),
             ]
             if self.device.type == "cuda":
