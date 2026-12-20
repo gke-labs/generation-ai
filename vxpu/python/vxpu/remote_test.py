@@ -533,6 +533,112 @@ class TestRemoteFrontend(unittest.TestCase):
         self.assertEqual(self.servicer.counts["CloseSession"], 1)
         remote.disable()
 
+    def test_remote_event_sync_skips_completed_work(self) -> None:
+        with mock.patch.object(torch.cuda, "is_available", return_value=False):
+            with remote.enable(router=self.addr, device="cpu") as sess:
+                # Unrecorded and idle non-timing events do not trigger Sync or FreeTensors.
+                ev = torch.Event()
+                ev.synchronize()
+                ev.record()
+                ev.synchronize()
+                self.assertEqual(self.servicer.counts["Sync"], 0)
+                self.assertEqual(self.servicer.counts["FreeTensors"], 0)
+
+                # Queued eager work requires Sync once, then repeated synchronize() skips it.
+                x = torch.ones((2, 2), device="cuda")
+                ev.record()
+                ev.synchronize()
+                self.assertEqual(self.servicer.counts["Sync"], 1)
+                ev.synchronize()
+                self.assertEqual(self.servicer.counts["Sync"], 1)
+
+                # Flushed eager work (RunOps) without GetTensor/Sync still requires Sync.
+                y = x + 1.0
+                sess.flush_ops()
+                ev.record()
+                ev.synchronize()
+                self.assertEqual(self.servicer.counts["Sync"], 2)
+
+                # Direct RunOp work (VXPU_SYNC_OPS=1) still requires Sync.
+                with mock.patch.dict(os.environ, {"VXPU_SYNC_OPS": "1"}):
+                    y = y + 1.0
+                ev.record()
+                ev.synchronize()
+                self.assertEqual(self.servicer.counts["Sync"], 3)
+
+                # Non-blocking mark_step (Sync(wait=False)) does not satisfy event synchronization.
+                y = y + 1.0
+                ev.record()
+                sess.mark_step()
+                self.assertEqual(self.servicer.counts["Sync"], 4)
+                ev.synchronize()
+                self.assertEqual(self.servicer.counts["Sync"], 5)
+                self.assertEqual(self.servicer.sync_waits[-2:], [False, True])
+
+                # Blocking Sync(wait=True) satisfies an earlier non-timing event even if newer work follows.
+                y = y + 1.0
+                ev.record()
+                sess.sync(wait=True)
+                self.assertEqual(self.servicer.counts["Sync"], 6)
+                y = y + 1.0
+                ev.synchronize()
+                self.assertEqual(self.servicer.counts["Sync"], 6)
+                ev.record()
+                ev.synchronize()
+                self.assertEqual(self.servicer.counts["Sync"], 7)
+
+                # GetTensor completes all work up through the readback. Earlier events skip Sync even
+                # when more work is queued later.
+                y = y + 1.0
+                ev.record()
+                _ = y.cpu()
+                y = y + 1.0
+                ev.synchronize()
+                self.assertEqual(self.servicer.counts["Sync"], 7)
+
+                # CallFunction work without an intervening GetTensor still requires Sync.
+                @remote.capture(name="inc_flag", session=sess)
+                def _step(t: torch.Tensor) -> torch.Tensor:
+                    return (t + 1.0).sum() > 0
+
+                _ = _step(x)
+                _ = _step(x)
+                self.assertGreaterEqual(self.servicer.counts["CallFunction"], 1)
+                ev.record()
+                ev.synchronize()
+                self.assertEqual(self.servicer.counts["Sync"], 8)
+
+                # Simulate the 2-slot DeferredStopCheck loop from transformers. Reading the stop flag
+                # via copy_ synchronizes the worker, so synchronizing the previous event skips both
+                # Sync and standalone FreeTensors RPCs across steps.
+                sync_before = self.servicer.counts["Sync"]
+                frees_before = self.servicer.counts["FreeTensors"]
+                slots = [torch.zeros((), dtype=torch.bool), torch.zeros((), dtype=torch.bool)]
+                events = [torch.Event(), torch.Event()]
+                for step_idx in range(6):
+                    dev_flag = _step(x)
+                    tmp = torch.ones((2, 2), device="cuda")
+                    del tmp
+                    gc.collect()
+                    slots[step_idx % 2].copy_(dev_flag, non_blocking=True)
+                    events[step_idx % 2].record()
+                    events[(step_idx + 1) % 2].synchronize()
+                    self.assertTrue(bool(slots[step_idx % 2].item()))
+                self.assertEqual(self.servicer.counts["Sync"], sync_before)
+                self.assertEqual(self.servicer.counts["FreeTensors"], frees_before)
+
+                # Timing events still synchronize at record() so elapsed_time() reflects device execution.
+                ev_start = torch.cuda.Event(enable_timing=True)
+                ev_end = torch.cuda.Event(enable_timing=True)
+                sync_before = self.servicer.counts["Sync"]
+                ev_start.record()
+                _ = _step(x)
+                ev_end.record()
+                self.assertEqual(self.servicer.counts["Sync"], sync_before + 2)
+                ev_end.synchronize()
+                self.assertEqual(self.servicer.counts["Sync"], sync_before + 2)
+                self.assertGreaterEqual(ev_start.elapsed_time(ev_end), 0.0)
+
     def test_cuda_shim_reports_remote_device_properties(self) -> None:
         l4_total = 24 * 1024**3
         l4_free = 18 * 1024**3

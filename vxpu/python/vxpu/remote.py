@@ -1210,12 +1210,14 @@ def _cuda_shim(session: RemoteSession) -> Generator[None, None, None]:
             self.device, self.event_id = _REMOTE_CUDA_DEVICE, 0
             self._enable_timing = bool(enable_timing)
             self._recorded_ns: int | None = None
+            self._recorded_work_seq: int | None = None
 
         def record(self, stream: object = None) -> None:
             del stream
             if self._enable_timing:
                 session.sync()
-            self._recorded_ns = time.perf_counter_ns()
+                self._recorded_ns = time.perf_counter_ns()
+            self._recorded_work_seq = session.work_seq
 
         def wait(self, stream: object = None) -> None:
             del stream
@@ -1224,8 +1226,8 @@ def _cuda_shim(session: RemoteSession) -> Generator[None, None, None]:
             return True
 
         def synchronize(self) -> None:
-            if self._recorded_ns is not None:
-                session.sync()
+            if self._recorded_work_seq is not None:
+                session.sync_work_seq(self._recorded_work_seq)
 
         def elapsed_time(self, end_event: object) -> float:
             if not isinstance(end_event, _RemoteEvent):
@@ -1651,6 +1653,8 @@ class RemoteSession:
         self._pending_frees: collections.deque[int] = collections.deque()
         self._pending_fn_frees: collections.deque[int] = collections.deque()
         self._pending_ops: list[worker_pb2.BatchOp] = []
+        self._work_seq = 0
+        self._synced_work_seq = 0
         self._next_client_handle = _CLIENT_HANDLE_START
         self._recorder: _StepRecorder | None = None
         self.cuda_shimmed: bool = False
@@ -1736,6 +1740,16 @@ class RemoteSession:
     @property
     def capturing(self) -> bool:
         return self._recorder is not None
+
+    @property
+    def work_seq(self) -> int:
+        """Returns the sequence number of the latest remote device work."""
+        return self._work_seq
+
+    def sync_work_seq(self, seq: int) -> None:
+        """Synchronizes the worker if remote device work up to seq has not completed."""
+        if seq > self._synced_work_seq:
+            self.sync()
 
     def abort_capture(self, reason: str) -> None:
         if self._recorder is not None:
@@ -1884,6 +1898,7 @@ class RemoteSession:
                 free_handles=free_handles,
                 prefix_ops=prefix_ops,
             )
+            self._work_seq += 1
             resp = self._stub.CallFunction(req, timeout=self._timeout)
         except BaseException:
             self._restore_pending_frees(prefix_ops, free_handles)
@@ -1922,6 +1937,7 @@ class RemoteSession:
             data=worker_server.tensor_to_bytes(tensor),
             partition_spec=[axis or "" for axis in partition_spec],
         )
+        self._work_seq += 1
         return RemoteTensor.from_meta(self, self._stub.PutTensor(req, timeout=self._timeout).tensor)
 
     def shard(
@@ -1940,6 +1956,7 @@ class RemoteSession:
             handle=tensor.handle,
             partition_spec=[axis or "" for axis in partition_spec],
         )
+        self._work_seq += 1
         self._stub.ShardTensor(req, timeout=self._timeout)
         return tensor
 
@@ -1947,6 +1964,7 @@ class RemoteSession:
         self._require_open(flush=False)
         self.abort_capture("host readback via GetTensor")
         prefix_ops, free_handles = self._take_prefix_ops()
+        sync_seq = self._work_seq
         try:
             req = worker_pb2.GetTensorRequest(
                 session_id=self.session_id,
@@ -1958,6 +1976,8 @@ class RemoteSession:
         except BaseException:
             self._restore_pending_frees(prefix_ops, free_handles)
             raise
+        if sync_seq > self._synced_work_seq:
+            self._synced_work_seq = sync_seq
         return worker_server.bytes_to_tensor(resp.data, list(resp.tensor.shape), resp.tensor.dtype, torch.device("cpu"))
 
     def sync(self, wait: bool = True) -> None:
@@ -1971,8 +1991,11 @@ class RemoteSession:
         self._require_open(flush=False)
         self.abort_capture("device sync inside captured step")
         self.flush_frees()
+        sync_seq = self._work_seq
         req = worker_pb2.SyncRequest(session_id=self.session_id, wait=wait)
         self._stub.Sync(req, timeout=self._timeout)
+        if wait and sync_seq > self._synced_work_seq:
+            self._synced_work_seq = sync_seq
 
     def mark_step(self) -> None:
         """Flushes pending ops and tensor frees, then triggers a non-blocking step barrier."""
@@ -2026,6 +2049,7 @@ class RemoteSession:
             artifact=artifact,
             tensor_names=list(tensor_names or ()),
         )
+        self._work_seq += 1
         resp = self._stub.LoadModelWeights(req, timeout=self._timeout)
         return {
             item.name: RemoteTensor.from_meta(self, item.tensor)
@@ -2115,6 +2139,7 @@ class RemoteSession:
                         free_handles=op_frees, output_handles=output_handles,
                     )
                 )
+                self._work_seq += 1
                 if discard_handle:
                     self._pending_frees.append(discard_handle)
                 del temp_tensors
@@ -2131,6 +2156,7 @@ class RemoteSession:
             req = worker_pb2.RunOpRequest(
                 session_id=self.session_id, op=op_name, args=enc_args, kwargs=enc_kwargs, free_handles=free_handles
             )
+            self._work_seq += 1
             resp = self._stub.RunOp(req, timeout=self._timeout)
         except BaseException:
             if free_handles and not self._closed:
