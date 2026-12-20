@@ -1993,6 +1993,54 @@ class TestRemoteFrontendXLA(unittest.TestCase):
             self.assertEqual(self.servicer.counts["DefineFunction"], 0)
             self.assertEqual(self.servicer.counts["ShardTensor"], 3)
 
+    def test_remote_tpu_xla_autocast_casts_low_precision_and_fp32_ops(self) -> None:
+        _manual_seed(13)
+        x_cpu = torch.randn((2, 4), dtype=torch.float32)
+        w_cpu = torch.randn((4, 4), dtype=torch.float32)
+        b_cpu = torch.randn((4,), dtype=torch.float32)
+        want_lin = torch.nn.functional.linear(x_cpu.bfloat16(), w_cpu.bfloat16(), b_cpu.bfloat16())
+        want_probs = torch.nn.functional.softmax(want_lin.float(), dim=-1)
+
+        def _linear_and_softmax(
+            x: torch.Tensor, w: torch.Tensor, b: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            y = torch.nn.functional.linear(x, w, b)
+            return y, torch.nn.functional.softmax(y, dim=-1)
+
+        with remote.enable(router=self.addr, device="tpu") as sess:
+            x, w, b = x_cpu.to("xla"), w_cpu.to("xla"), b_cpu.to("xla")
+            with torch.no_grad(), torch.autocast(device_type="xla", dtype=torch.bfloat16):
+                got_lin, got_probs = _linear_and_softmax(x, w, b)
+            self.assertEqual(got_lin.dtype, torch.bfloat16)
+            self.assertEqual(got_probs.dtype, torch.float32)
+            torch.testing.assert_close(got_lin.cpu(), want_lin)
+            torch.testing.assert_close(got_probs.cpu(), want_probs)
+
+            with torch.no_grad():
+                plain_lin, _ = _linear_and_softmax(x, w, b)
+            self.assertEqual(plain_lin.dtype, torch.float32)
+
+            def_before = self.servicer.counts["DefineFunction"]
+            call_before = self.servicer.counts["CallFunction"]
+            compiled = torch.compile(_linear_and_softmax, backend=remote.backend, fullgraph=True)
+            with torch.no_grad(), torch.autocast(device_type="xla", dtype=torch.bfloat16):
+                comp_lin, comp_probs = compiled(x, w, b)
+            self.assertEqual(self.servicer.counts["DefineFunction"], def_before + 1)
+            self.assertEqual(self.servicer.counts["CallFunction"], call_before + 1)
+            self.assertEqual(comp_lin.dtype, torch.bfloat16)
+            self.assertEqual(comp_probs.dtype, torch.float32)
+            torch.testing.assert_close(comp_lin.cpu(), want_lin)
+            torch.testing.assert_close(comp_probs.cpu(), want_probs)
+
+            orig_device = sess.device
+            try:
+                sess.device = torch.device("meta")
+                out_args, out_kw = remote.apply_autocast(sess, torch.nn.functional.linear, (x, w, b), {})
+                self.assertEqual(out_args, (x, w, b))
+                self.assertEqual(out_kw, {})
+            finally:
+                sess.device = orig_device
+
 
 @unittest.skipUnless(_has_torch, "requires torch and grpc")
 class TestRemotePretrainedHydration(unittest.TestCase):
