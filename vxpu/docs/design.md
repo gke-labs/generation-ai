@@ -1058,7 +1058,10 @@ before initializing the XLA device or compiling with OpenXLA, unless
 `XLA_PERSISTENT_CACHE_PATH` is already set in the environment. Before invoking a compiled op graph,
 `CallFunction` synchronizes any async-prefetched input `ready_event`s and
 enforces the same read-only mutation checks, output alias propagation, and
-`GetSessionStats` accounting as eager execution. If compilation fails at define
+`GetSessionStats` accounting as eager execution. On XLA/TPU sessions,
+`CallFunction` also issues a non-blocking XLA step barrier (`wait=False`) before
+and after calling an OpenXLA-compiled op graph so lazy IR from surrounding eager
+`RunOp` or `RunOps` calls does not trigger per-step recompilation. If compilation fails at define
 time or call time, the worker evicts the broken cache entry, logs a warning, and
 falls back to eager op execution without failing `DefineFunction` or
 `CallFunction`. Errors during definition or execution fail without mutating the
