@@ -1757,8 +1757,11 @@ class RemoteSession:
     def _require_open(self, flush: bool = True) -> None:
         if self._closed:
             raise RuntimeError("remote session is closed")
-        if flush and max(len(self._pending_frees), len(self._pending_fn_frees)) >= _FREE_BATCH_LIMIT:
-            self.flush_frees()
+        if flush:
+            if len(self._pending_frees) >= _FREE_BATCH_LIMIT:
+                self.flush_frees()
+            elif len(self._pending_fn_frees) >= _FREE_BATCH_LIMIT:
+                self._flush_fn_frees()
 
     def _alloc_client_handle(self) -> int:
         handle = self._next_client_handle
@@ -1913,7 +1916,6 @@ class RemoteSession:
         partition_spec: Sequence[str | None] = (),
     ) -> RemoteTensor:
         self._require_open()
-        self.flush_ops()
         self.abort_capture("host tensor upload via PutTensor")
         req = worker_pb2.PutTensorRequest(
             session_id=self.session_id,
