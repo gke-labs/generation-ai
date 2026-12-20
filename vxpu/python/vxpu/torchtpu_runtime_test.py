@@ -31,9 +31,12 @@ import torch
 
 from . import (
     plan,
+    plan_pb2,
     remote,
+    segments,
     server,
     torchtpu_runtime,
+    vxpu_pb2,
     worker_memory,
     worker_pb2,
     worker_pb2_grpc,
@@ -221,10 +224,8 @@ class TorchTPURuntimeTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "out of range"):
                 worker_server.resolve_device("tpu:4")
 
-        # When only torch_tpu is installed (no torch_xla), server.default_device()
-        # stays "cpu" so ExecutorServicer.LoadModel does not route into legacy XLA,
-        # while TensorWorkerServicer still prefers TorchTPU and falls back to CPU
-        # when no TPU hardware is attached.
+        # When only torch_tpu is installed without attached TPU hardware,
+        # TensorWorkerServicer prefers TorchTPU and falls back to CPU.
         with (
             mock.patch.dict("sys.modules", {"torch_tpu": fake_mod}),
             mock.patch.object(torch.accelerator, "current_accelerator", return_value=None),
@@ -232,7 +233,6 @@ class TorchTPURuntimeTest(unittest.TestCase):
             mock.patch.object(torch.cuda, "is_available", return_value=False),
             mock.patch.object(xla_runtime, "is_torch_xla_available", return_value=False),
         ):
-            self.assertEqual(server.default_device(), "cpu")
             self.assertIsNone(torchtpu_runtime.try_default_tpu_device())
             with self.assertRaisesRegex(RuntimeError, "no TPU accelerator detected"):
                 worker_server.resolve_device("tpu")
@@ -241,6 +241,81 @@ class TorchTPURuntimeTest(unittest.TestCase):
                 self.assertEqual(servicer._status_device_name(), "tpu:0")  # pyright: ignore[reportPrivateUsage]
                 self.assertEqual(servicer.default_device, torch.device("cpu"))
             finally:
+                servicer.close()
+
+    def test_server_default_device_and_load_model_refusal_on_torchtpu(self) -> None:
+        with (
+            mock.patch.object(torch.cuda, "is_available", return_value=True),
+            mock.patch.object(torchtpu_runtime, "is_torch_tpu_available", return_value=True),
+            mock.patch.object(xla_runtime, "is_torch_xla_available", return_value=False),
+        ):
+            self.assertEqual(server.default_device(), "cuda")
+
+        with (
+            mock.patch.object(torch.cuda, "is_available", return_value=False),
+            mock.patch.object(torchtpu_runtime, "is_torch_tpu_available", return_value=False),
+            mock.patch.object(xla_runtime, "is_torch_xla_available", return_value=False),
+        ):
+            self.assertEqual(server.default_device(), "cpu")
+
+        # On a TorchTPU-only host, default_device() resolves to "tpu" and
+        # ExecutorServicer.LoadModel refuses cleanly before hitting XLA-only
+        # plan checks or Engine initialization.
+        xla_plan = plan_pb2.PlanFile(
+            programs=[
+                plan_pb2.Program(
+                    name="decode",
+                    graph="decode.pt2",
+                    segments=[
+                        plan_pb2.Segment(name="submod_0", run=plan_pb2.SEGMENT_RUN_XLA),
+                    ],
+                )
+            ],
+            sharding=plan_pb2.ShardingPlan(
+                strategy=plan_pb2.SHARDING_STRATEGY_TENSOR_PARALLEL,
+                chip_count=4,
+                topology="2x2",
+                mesh_shape=[4],
+                mesh_axes=["model"],
+                tensor_parallel_degree=4,
+            ),
+        )
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch.object(torch.cuda, "is_available", return_value=False),
+            mock.patch.object(torchtpu_runtime, "is_torch_tpu_available", return_value=True),
+            mock.patch.object(xla_runtime, "is_torch_xla_available", return_value=False),
+            mock.patch.object(segments, "check_plan") as mock_check_plan,
+            mock.patch.object(xla_runtime, "check_sharding_plan") as mock_check_sharding,
+            mock.patch.object(server, "Engine") as mock_engine,
+        ):
+            self.assertEqual(server.default_device(), "tpu")
+            grpc_server, servicer = server.create_server(
+                device="",
+                keep_alive_s=0,
+                work_dir=tmpdir,
+                max_workers=2,
+            )
+            self.assertEqual(servicer.device, "tpu")
+            port = grpc_server.add_insecure_port("127.0.0.1:0")
+            grpc_server.start()
+            channel = grpc.insecure_channel(f"127.0.0.1:{port}")
+            load_model = channel.unary_unary(
+                "/vxpu.Executor/LoadModel",
+                request_serializer=vxpu_pb2.LoadModelRequest.SerializeToString,
+                response_deserializer=vxpu_pb2.LoadModelResponse.FromString,
+            )
+            try:
+                with self.assertRaises(grpc.RpcError) as ctx:
+                    load_model(vxpu_pb2.LoadModelRequest(plan_file=xla_plan))
+                self.assertEqual(ctx.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+                self.assertIn("TorchTPU", ctx.exception.details() or "")
+                mock_check_plan.assert_not_called()
+                mock_check_sharding.assert_not_called()
+                mock_engine.assert_not_called()
+            finally:
+                channel.close()
+                grpc_server.stop(grace=1)
                 servicer.close()
 
     def test_spmd_mesh_rejected_on_torchtpu(self) -> None:
