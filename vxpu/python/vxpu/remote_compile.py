@@ -22,6 +22,7 @@ from collections.abc import Callable, Mapping, Sequence
 import contextlib
 from dataclasses import dataclass
 import logging
+import sys
 from typing import Any, Literal, Protocol, cast
 
 import grpc
@@ -66,6 +67,86 @@ class _HandleLike(Protocol):
     handle: int
 
 
+class _VxpuSession(Protocol):
+    device: torch.device
+
+    @property
+    def closed(self) -> bool: ...
+    def supports_dtype(self, dtype: torch.dtype) -> bool: ...
+    def ensure_dynamo_callbacks(self) -> None: ...
+    def extract_handle(self, tensor: torch.Tensor) -> int: ...
+    def define_function(
+        self,
+        *,
+        name: str,
+        num_inputs: int,
+        ops: Sequence[worker_pb2.FunctionOp],
+        output_slots: Sequence[int],
+        compile: bool = False,
+        slot_meta: Sequence[worker_pb2.SlotMeta] = (),
+    ) -> _HandleLike: ...
+    def call_function(self, handle: int, input_handles: Sequence[int]) -> list[torch.Tensor]: ...
+
+
+_CompileSession = remote.RemoteSession | _VxpuSession
+
+
+@dataclass(slots=True)
+class _VxpuCaptureRef:
+    handle: int
+    tensor: torch.Tensor
+
+
+def _active_vxpu_session() -> _VxpuSession | None:
+    """Returns the active torch_vxpu session without importing torch_vxpu."""
+    mod = sys.modules.get("torch_vxpu")
+    if mod is None:
+        return None
+    getter = getattr(mod, "active_session", None)
+    if not callable(getter):
+        return None
+    sess = cast(_VxpuSession | None, getter())
+    return sess if sess is not None and not sess.closed else None
+
+
+def _is_vxpu_tensor(value: object) -> bool:
+    return isinstance(value, torch.Tensor) and not isinstance(value, remote.RemoteTensor) and value.device.type == "vxpu"
+
+
+def _has_vxpu_tensor(value: object) -> bool:
+    return any(_is_vxpu_tensor(leaf) for leaf in pytree.tree_leaves(value))
+
+
+def _is_vxpu_host_transfer(func: Any, args: tuple[object, ...], kw: Mapping[str, object]) -> bool:
+    first = args[0] if args else None
+    if not _is_vxpu_tensor(first):
+        return False
+    if func is torch.Tensor.cpu:
+        return True
+    if func is torch.Tensor.to:
+        dev: object = kw.get("device")
+        if dev is None and len(args) > 1:
+            dev = args[1]
+        if isinstance(dev, torch.device):
+            return dev.type != "vxpu"
+        if isinstance(dev, str):
+            return dev.split(":", 1)[0] != "vxpu"
+        if isinstance(dev, torch.Tensor):
+            return dev.device.type != "vxpu"
+    return False
+
+
+def _mutated_vxpu_target(func: object, args: tuple[object, ...], kwargs: Mapping[str, object]) -> torch.Tensor | None:
+    out_kw = kwargs.get("out")
+    if isinstance(out_kw, torch.Tensor) and _is_vxpu_tensor(out_kw):
+        return out_kw
+    if not (args and isinstance(args[0], torch.Tensor) and _is_vxpu_tensor(args[0]) and isinstance(func, torch._ops.OpOverload)):  # pyright: ignore[reportPrivateUsage]
+        return None
+    schema = func._schema  # pyright: ignore[reportPrivateUsage]
+    alias = schema.arguments[0].alias_info if schema.is_mutable and schema.arguments else None
+    return args[0] if alias is not None and alias.is_write else None
+
+
 @dataclass(frozen=True, slots=True)
 class _SlotRef:
     kind: Literal["input", "capture", "op"]
@@ -84,9 +165,44 @@ def _resolve_slot(ref: _SlotRef, num_inputs: int, num_captures: int) -> int:
     return num_inputs + ref.index if ref.kind == "capture" else num_inputs + num_captures + ref.index
 
 
+def _encode_vxpu_arg(value: object, num_inputs: int, num_captures: int) -> worker_pb2.OpArg:
+    if isinstance(value, _SlotRef):
+        return worker_pb2.OpArg(value_slot=_resolve_slot(value, num_inputs, num_captures))
+    if value is None:
+        return worker_pb2.OpArg(none_val=True)
+    if isinstance(value, bool):
+        return worker_pb2.OpArg(bool_val=value)
+    if isinstance(value, int):
+        return worker_pb2.OpArg(int_val=value)
+    if isinstance(value, float):
+        return worker_pb2.OpArg(float_val=value)
+    if isinstance(value, str):
+        return worker_pb2.OpArg(string_val=value)
+    if isinstance(value, torch.dtype):
+        return worker_pb2.OpArg(dtype_val=worker_server.dtype_to_name(value))
+    if isinstance(value, torch.device):
+        return worker_pb2.OpArg(device_val="" if value.type == "vxpu" else str(value))
+    if isinstance(value, torch.memory_format):
+        return worker_pb2.OpArg(memory_format_val=str(value).removeprefix("torch."))
+    if isinstance(value, torch.layout):
+        return worker_pb2.OpArg(layout_val=str(value).removeprefix("torch."))
+    if isinstance(value, (list, tuple)):
+        seq = cast(Sequence[object], value)
+        return worker_pb2.OpArg(
+            sequence_val=worker_pb2.OpArgList(
+                items=[_encode_vxpu_arg(item, num_inputs, num_captures) for item in seq],
+                is_tuple=isinstance(value, tuple),
+            )
+        )
+    raise _LoweringAbort(f"unsupported remote ATen argument type {type(value).__name__}")
+
+
 def _encode_fn_arg(
-    value: object, session: remote.RemoteSession, num_inputs: int, num_captures: int
+    value: object, session: _CompileSession, num_inputs: int, num_captures: int
 ) -> worker_pb2.OpArg:
+    if not isinstance(session, remote.RemoteSession):
+        return _encode_vxpu_arg(value, num_inputs, num_captures)
+
     def _encode_ref(item: object) -> worker_pb2.OpArg | None:
         return (
             worker_pb2.OpArg(value_slot=_resolve_slot(item, num_inputs, num_captures))
@@ -105,19 +221,20 @@ class _FXLowerer:
 
     def __init__(
         self,
-        session: remote.RemoteSession,
+        session: _CompileSession,
         fake_mode: FakeTensorMode,
         grad_enabled: bool,
         *,
         meta_as_remote: bool = False,
     ) -> None:
         self.session, self.fake_mode, self.grad_enabled = session, fake_mode, grad_enabled
+        self.privateuse1 = not isinstance(session, remote.RemoteSession)
         self.meta_as_remote = meta_as_remote
         self.slot_refs: dict[int, _SlotRef] = {}
         self.cap_refs: list[_HandleLike] = []
         self.cap_slot_meta: list[worker_pb2.SlotMeta] = []
-        self._cap_fakes: dict[int, remote.RemoteTensor] = {}
-        self.cap_fake_to_real: dict[int, remote.RemoteTensor] = {}
+        self._cap_fakes: dict[int, torch.Tensor] = {}
+        self.cap_fake_to_real: dict[int, torch.Tensor] = {}
         self.ops: list[tuple[str, tuple[object, ...], tuple[tuple[str, object], ...], int]] = []
         self.op_slot_meta: list[worker_pb2.SlotMeta] = []
         self.next_op_slot = 0
@@ -131,7 +248,9 @@ class _FXLowerer:
         if tensor.is_fake:
             return tensor
         if (cached := self._cap_fakes.get(tensor.handle)) is not None:
+            assert isinstance(cached, remote.RemoteTensor)
             return cached
+        assert isinstance(self.session, remote.RemoteSession)
         cap_idx = len(self.cap_refs)
         self.cap_refs.append(tensor.handle_ref)
         with self.fake_mode:
@@ -143,12 +262,39 @@ class _FXLowerer:
         self.slot_refs[id(fake_t)] = _SlotRef("capture", cap_idx)
         return fake_t
 
+    def _track_vxpu(self, tensor: torch.Tensor) -> torch.Tensor:
+        if not _is_vxpu_tensor(tensor):
+            raise _LoweringAbort(f"expected vxpu tensor, got {tensor.device}")
+        if self.grad_enabled and tensor.requires_grad:
+            raise _LoweringAbort("grad-enabled vxpu tensor requires eager autograd")
+        if is_fake_tensor(tensor):
+            return tensor
+        assert not isinstance(self.session, remote.RemoteSession)
+        handle = self.session.extract_handle(tensor)
+        if (cached := self._cap_fakes.get(handle)) is not None:
+            return cached
+        cap_idx = len(self.cap_refs)
+        self.cap_refs.append(_VxpuCaptureRef(handle=handle, tensor=tensor))
+        with self.fake_mode:
+            fake_t = torch.empty_strided(tuple(tensor.shape), tuple(tensor.stride()), dtype=tensor.dtype, device="vxpu")
+        self.cap_slot_meta.append(_tensor_slot_meta(fake_t))
+        self._cap_fakes[handle] = fake_t
+        self.cap_fake_to_real[id(fake_t)] = tensor
+        self.slot_refs[id(fake_t)] = _SlotRef("capture", cap_idx)
+        return fake_t
+
     def _encode_arg(self, value: object) -> object:
         def _leaf(item: object) -> object:
-            if isinstance(item, remote.RemoteTensor):
+            if not self.privateuse1 and isinstance(item, remote.RemoteTensor):
                 tracked = self._track_remote(item)
                 if (ref := self.slot_refs.get(id(tracked))) is None:
                     raise _LoweringAbort("untracked RemoteTensor argument")
+                return ref
+            if self.privateuse1 and _is_vxpu_tensor(item):
+                assert isinstance(item, torch.Tensor)
+                tracked_t = self._track_vxpu(item)
+                if (ref := self.slot_refs.get(id(tracked_t))) is None:
+                    raise _LoweringAbort("untracked vxpu tensor argument")
                 return ref
             if isinstance(item, torch.Tensor):
                 raise _LoweringAbort(f"non-remote tensor argument on {item.device}")
@@ -159,14 +305,32 @@ class _FXLowerer:
         return pytree.tree_map(_leaf, value)
 
     def _unwrap_fake(self, value: object) -> object:
+        if self.privateuse1:
+            def _vxpu_leaf(item: object) -> object:
+                if _is_vxpu_tensor(item):
+                    assert isinstance(item, torch.Tensor)
+                    return self._track_vxpu(item)
+                return item
+
+            return pytree.tree_map(_vxpu_leaf, value)
+
         def _leaf(item: object) -> object:
             return self._track_remote(item).fake_elem if isinstance(item, remote.RemoteTensor) else item
 
         return pytree.tree_map(_leaf, value)
 
-    def _wrap_meta(self, item: torch.Tensor, op_name: str, slot_idx: int) -> remote.RemoteTensor:
+    def _wrap_output_tensor(self, item: torch.Tensor, op_name: str, slot_idx: int) -> torch.Tensor:
+        if self.privateuse1:
+            assert not isinstance(self.session, remote.RemoteSession)
+            if item.device.type != "vxpu":
+                raise _LoweringAbort(f"op {op_name} produced non-vxpu tensor on {item.device}")
+            if not self.session.supports_dtype(item.dtype):
+                raise _LoweringAbort(f"op {op_name} produced unsupported vxpu dtype {item.dtype}")
+            self.slot_refs[id(item)] = _SlotRef("op", slot_idx)
+            return item
         if item.device.type != "meta":
             raise _LoweringAbort(f"op {op_name} produced non-remote tensor on {item.device}")
+        assert isinstance(self.session, remote.RemoteSession)
         wrapped = remote.RemoteTensor.from_fake(self.session, item)
         self.slot_refs[id(wrapped)] = _SlotRef("op", slot_idx)
         return wrapped
@@ -177,11 +341,16 @@ class _FXLowerer:
         enc_args: tuple[object, ...],
         enc_kwargs: tuple[tuple[str, object], ...],
         raw_out: object,
-        mutated: remote.RemoteTensor | None,
+        mutated: torch.Tensor | None,
     ) -> object:
         if isinstance(raw_out, torch.Tensor):
-            if raw_out.device.type != "meta":
+            expected_dev = "vxpu" if self.privateuse1 else "meta"
+            if raw_out.device.type != expected_dev:
                 raise _LoweringAbort(f"op {op_name} produced non-remote tensor on {raw_out.device}")
+            if self.privateuse1:
+                assert not isinstance(self.session, remote.RemoteSession)
+                if not self.session.supports_dtype(raw_out.dtype):
+                    raise _LoweringAbort(f"op {op_name} produced unsupported vxpu dtype {raw_out.dtype}")
             slot_idx = self.next_op_slot
             self.next_op_slot += 1
             self.ops.append((op_name, enc_args, enc_kwargs, 0))
@@ -195,7 +364,7 @@ class _FXLowerer:
                     raise _LoweringAbort(f"in-place metadata change in {op_name}")
                 self.slot_refs[id(mutated)] = _SlotRef("op", slot_idx)
                 return mutated
-            return self._wrap_meta(raw_out, op_name, slot_idx)
+            return self._wrap_output_tensor(raw_out, op_name, slot_idx)
         if raw_out is None:
             self.next_op_slot += 1
             self.ops.append((op_name, enc_args, enc_kwargs, 0))
@@ -209,7 +378,7 @@ class _FXLowerer:
             seq_meta: list[worker_pb2.SlotMeta] = []
             for offset, item in enumerate(seq):
                 if isinstance(item, torch.Tensor):
-                    items.append(self._wrap_meta(item, op_name, start + offset))
+                    items.append(self._wrap_output_tensor(item, op_name, start + offset))
                     seq_meta.append(_tensor_slot_meta(item))
                 elif item is None:
                     items.append(None)
@@ -237,9 +406,25 @@ class _FXLowerer:
         if self.grad_enabled and kwargs.get("requires_grad"):
             raise _LoweringAbort(f"grad-enabled op {op_name}")
 
-        has_remote = next(remote.iter_remote_tensors((args, kwargs)), None) is not None
         enc_pos, enc_kw = args, dict(kwargs)
         target_dev = remote.target_device(func, args, kwargs)
+        if self.privateuse1:
+            has_vxpu = _has_vxpu_tensor((args, kwargs))
+            if has_vxpu:
+                if target_dev is not None and target_dev.type != "vxpu":
+                    raise _LoweringAbort(f"non-vxpu target device {target_dev} in {op_name}")
+            elif target_dev is None or target_dev.type != "vxpu":
+                raise _LoweringAbort(f"local host op {op_name}")
+            enc_args = cast(tuple[object, ...], self._encode_arg(enc_pos))
+            enc_kwargs = tuple((k, self._encode_arg(v)) for k, v in enc_kw.items())
+            u_args = cast(tuple[object, ...], self._unwrap_fake(args))
+            u_kw = cast(dict[str, object], self._unwrap_fake(dict(kwargs)))
+            raw_mutated = _mutated_vxpu_target(func, args, kwargs)
+            mutated: torch.Tensor | None = self._track_vxpu(raw_mutated) if raw_mutated is not None else None
+            return self._record_outputs(op_name, enc_args, enc_kwargs, func(*u_args, **u_kw), mutated)
+
+        assert isinstance(self.session, remote.RemoteSession)
+        has_remote = next(remote.iter_remote_tensors((args, kwargs)), None) is not None
         if has_remote:
             if target_dev is not None and target_dev.type == "meta":
                 enc_pos, enc_kw = remote.rewrite_device_arg(func, enc_pos, enc_kw, self.session.device)
@@ -263,9 +448,9 @@ class _FXLowerer:
         ):
             u_args, u_kw = remote.rewrite_device_arg(func, u_args, u_kw, torch.device("meta"))
 
-        raw_mutated = remote.mutated_target(func, args, kwargs)
-        mutated = self._track_remote(raw_mutated) if raw_mutated is not None else None
-        return self._record_outputs(op_name, enc_args, enc_kwargs, func(*u_args, **u_kw), mutated)
+        raw_mutated_r = remote.mutated_target(func, args, kwargs)
+        mutated_r: torch.Tensor | None = self._track_remote(raw_mutated_r) if raw_mutated_r is not None else None
+        return self._record_outputs(op_name, enc_args, enc_kwargs, func(*u_args, **u_kw), mutated_r)
 
     def dispatch_sdpa(self, args: tuple[object, ...], kwargs: Mapping[str, object]) -> object:
         enc_args = cast(tuple[object, ...], self._encode_arg(args))
@@ -290,7 +475,11 @@ class _LoweringDispatchMode(TorchDispatchMode):
         self, func: Any, types: tuple[type, ...], args: tuple[object, ...] = (), kwargs: Mapping[str, object] | None = None
     ) -> object:
         kw = kwargs or {}
-        return func(*args, **kw) if self._lowerer.bypass_dispatch else self._lowerer.dispatch_aten(func, args, kw)
+        if self._lowerer.bypass_dispatch or (
+            self._lowerer.privateuse1 and func is torch.ops.prim.device.default
+        ):
+            return func(*args, **kw)
+        return self._lowerer.dispatch_aten(func, args, kw)
 
 
 class _LoweringFunctionMode(TorchFunctionMode):
@@ -302,6 +491,17 @@ class _LoweringFunctionMode(TorchFunctionMode):
         self, func: Any, types: tuple[type, ...], args: tuple[object, ...] = (), kwargs: Mapping[str, object] | None = None
     ) -> object:
         kw = dict(kwargs) if kwargs else {}
+        if self._lowerer.privateuse1:
+            if (
+                func in _HOST_FUNCS
+                or (func is torch.Tensor.requires_grad_ and self._lowerer.grad_enabled)
+                or _is_vxpu_host_transfer(func, args, kw)
+            ):
+                raise _LoweringAbort(f"unsupported lowering op {func}")
+            if func is torch.nn.functional.scaled_dot_product_attention and _has_vxpu_tensor((args, kw)):
+                return self._lowerer.dispatch_sdpa(args, kw)
+            return func(*args, **kw)
+        assert isinstance(self._lowerer.session, remote.RemoteSession)
         if (
             func in _HOST_FUNCS
             or (func is torch.Tensor.requires_grad_ and self._lowerer.grad_enabled)
@@ -351,7 +551,15 @@ def _box_callable(fn: Callable[[list[object]], object]) -> Callable[[list[object
     return _boxed
 
 
-def _make_aot_fallback(gm: torch.fx.GraphModule, session: remote.RemoteSession) -> Callable[[list[object]], object]:
+def _make_aot_fallback(gm: torch.fx.GraphModule, session: _CompileSession) -> Callable[[list[object]], object]:
+    if not isinstance(session, remote.RemoteSession):
+        def _run_vxpu(args: list[object]) -> object:
+            raw = list(args)
+            args.clear()
+            return gm(*raw)
+
+        return _box_callable(_run_vxpu)
+
     rewritten = _rewrite_meta_device(gm, session.device)
 
     def _run(args: list[object]) -> object:
@@ -376,7 +584,7 @@ class _CompiledFXGraph:
 
     def __init__(
         self,
-        session: remote.RemoteSession,
+        session: _CompileSession,
         plan: _LoweredPlan,
         num_args: int,
         fallback: Callable[..., Any],
@@ -384,6 +592,7 @@ class _CompiledFXGraph:
         aot: bool = False,
     ) -> None:
         self._session, self._fn_handle, self._aot = session, plan.fn_handle, aot
+        self._privateuse1 = not isinstance(session, remote.RemoteSession)
         self._num_args, self._tensor_arg_indices = num_args, plan.tensor_arg_indices
         self._cap_refs, self._out_spec, self._out_plan = plan.cap_refs, plan.out_spec, plan.out_plan
         self._passthrough = tuple(dict.fromkeys(cast(int, e.value) for e in plan.out_plan if e.kind == "input"))
@@ -392,26 +601,41 @@ class _CompiledFXGraph:
     def _replay(self, args: Sequence[object], *, clear_box: list[object] | None = None) -> object:
         if self._session.closed or len(args) != self._num_args:
             return self._fallback(clear_box) if clear_box is not None else self._fallback(*args)
-        input_refs: list[_HandleLike] = []
+        input_refs: list[object] = []
         input_handles: list[int] = []
         if self._fn_handle is not None:
-            for idx in self._tensor_arg_indices:
-                arg = args[idx]
-                if isinstance(arg, remote.RemoteTensor):
-                    ref = arg.handle_ref
-                elif self._aot and isinstance(arg, torch.Tensor):
-                    ref = remote.elem_handle_ref(arg)
-                else:
-                    ref = None
-                if ref is None or ref.session is not self._session:
-                    return self._fallback(clear_box) if clear_box is not None else self._fallback(*args)
-                input_refs.append(ref)
-                input_handles.append(ref.handle)
+            if self._privateuse1:
+                assert not isinstance(self._session, remote.RemoteSession)
+                for idx in self._tensor_arg_indices:
+                    arg = args[idx]
+                    if not (isinstance(arg, torch.Tensor) and _is_vxpu_tensor(arg)):
+                        return self._fallback(clear_box) if clear_box is not None else self._fallback(*args)
+                    input_refs.append(arg)
+                    input_handles.append(self._session.extract_handle(arg))
+            else:
+                for idx in self._tensor_arg_indices:
+                    arg = args[idx]
+                    if isinstance(arg, remote.RemoteTensor):
+                        ref = arg.handle_ref
+                    elif self._aot and isinstance(arg, torch.Tensor):
+                        ref = remote.elem_handle_ref(arg)
+                    else:
+                        ref = None
+                    if ref is None or ref.session is not self._session:
+                        return self._fallback(clear_box) if clear_box is not None else self._fallback(*args)
+                    input_refs.append(ref)
+                    input_handles.append(ref.handle)
             input_handles.extend(ref.handle for ref in self._cap_refs)
         saved_inputs = {idx: args[idx] for idx in self._passthrough}
-        if clear_box is not None:
+        if clear_box is not None and not self._privateuse1:
             clear_box.clear()
-        outputs = self._session.call_function(self._fn_handle.handle, input_handles) if self._fn_handle is not None else []
+        outputs: Sequence[object] = (
+            self._session.call_function(self._fn_handle.handle, input_handles)
+            if self._fn_handle is not None
+            else ()
+        )
+        if clear_box is not None and self._privateuse1:
+            clear_box.clear()
         del input_refs
         raw_out = [
             outputs[cast(int, e.value)]
@@ -421,7 +645,7 @@ class _CompiledFXGraph:
             else e.value
             for e in self._out_plan
         ]
-        flat = [_unwrap_remote_elem(v) for v in raw_out] if self._aot else raw_out
+        flat = [_unwrap_remote_elem(v) for v in raw_out] if (self._aot and not self._privateuse1) else raw_out
         return pytree.tree_unflatten(flat, self._out_spec)
 
     def __call__(self, *args: object) -> object:
@@ -433,27 +657,43 @@ class _CompiledFXGraph:
 
 def _resolve_inputs(
     example_inputs: Sequence[object],
-) -> tuple[remote.RemoteSession | None, list[tuple[int, remote.RemoteTensor]]]:
-    tensor_inputs: list[tuple[int, remote.RemoteTensor]] = []
+) -> tuple[_CompileSession | None, list[tuple[int, torch.Tensor]]]:
+    remote_inputs: list[tuple[int, torch.Tensor]] = []
+    vxpu_inputs: list[tuple[int, torch.Tensor]] = []
     session: remote.RemoteSession | None = None
     for idx, item in enumerate(example_inputs):
         if isinstance(item, remote.RemoteTensor):
+            if vxpu_inputs:
+                return None, []
             if session is None:
                 session = item.session
             elif item.session is not session:
                 return None, []
-            tensor_inputs.append((idx, item))
+            remote_inputs.append((idx, item))
+        elif _is_vxpu_tensor(item):
+            if remote_inputs:
+                return None, []
+            assert isinstance(item, torch.Tensor)
+            vxpu_inputs.append((idx, item))
         elif not isinstance(item, torch.SymInt):
             return None, []
+    if vxpu_inputs:
+        vxpu_session = _active_vxpu_session()
+        return (None, []) if vxpu_session is None else (vxpu_session, vxpu_inputs)
     session = session if session is not None else remote.active_session()
-    return (None, []) if session is None or session.closed else (session, tensor_inputs)
+    if session is not None and not session.closed:
+        return session, remote_inputs
+    vxpu_session = _active_vxpu_session()
+    return (vxpu_session, []) if vxpu_session is not None else (None, [])
 
 
-def _resolve_aot_inputs(example_inputs: Sequence[object]) -> list[tuple[int, torch.Tensor]] | None:
+def _resolve_aot_inputs(
+    example_inputs: Sequence[object], *, expected_device_type: str = "meta"
+) -> list[tuple[int, torch.Tensor]] | None:
     tensor_inputs: list[tuple[int, torch.Tensor]] = []
     for idx, item in enumerate(example_inputs):
         if isinstance(item, torch.Tensor):
-            if not is_fake_tensor(item) or item.device.type != "meta":
+            if not is_fake_tensor(item) or item.device.type != expected_device_type:
                 return None
             tensor_inputs.append((idx, item))
         elif not isinstance(item, torch.SymInt):
@@ -464,7 +704,7 @@ def _resolve_aot_inputs(example_inputs: Sequence[object]) -> list[tuple[int, tor
 def _lower_graph(
     gm: torch.fx.GraphModule,
     example_inputs: Sequence[object],
-    session: remote.RemoteSession,
+    session: _CompileSession,
     tensor_inputs: Sequence[tuple[int, torch.Tensor]],
     *,
     grad_enabled: bool,
@@ -473,6 +713,7 @@ def _lower_graph(
     fn_name: str,
     compile: bool = False,
 ) -> _LoweredPlan | None:
+    privateuse1 = not isinstance(session, remote.RemoteSession)
     placeholders = [n for n in gm.graph.nodes if n.op == "placeholder"]
     meta_values = [n.meta.get("example_value") for n in placeholders] if len(placeholders) == len(example_inputs) else [None] * len(example_inputs)
     graph_fake_mode = next(
@@ -496,11 +737,20 @@ def _lower_graph(
                     assert isinstance(item, torch.Tensor)
                     meta_t = meta_values[arg_idx]
                     src = meta_t if isinstance(meta_t, torch.Tensor) else item
-                    elem = torch.empty_strided(tuple(src.shape), tuple(src.stride()), dtype=src.dtype, device="meta")
-                    fake_t = remote.RemoteTensor.from_fake(session, elem)
+                    if privateuse1:
+                        fake_t: torch.Tensor = torch.empty_strided(
+                            tuple(src.shape), tuple(src.stride()), dtype=src.dtype, device="vxpu"
+                        )
+                        elem_meta = fake_t
+                    else:
+                        assert isinstance(session, remote.RemoteSession)
+                        elem_meta = torch.empty_strided(
+                            tuple(src.shape), tuple(src.stride()), dtype=src.dtype, device="meta"
+                        )
+                        fake_t = remote.RemoteTensor.from_fake(session, elem_meta)
                     slot_idx = tensor_slot_by_arg[arg_idx]
                     lowerer.slot_refs[id(fake_t)] = _SlotRef("input", slot_idx)
-                    input_slot_meta[slot_idx] = _tensor_slot_meta(elem)
+                    input_slot_meta[slot_idx] = _tensor_slot_meta(elem_meta)
                     placeholder_arg_by_id[id(fake_t)] = arg_idx
                     fake_inputs.append(fake_t)
                 else:
@@ -521,13 +771,22 @@ def _lower_graph(
         for leaf in flat_out:
             if leaf is None or isinstance(leaf, _STATIC_OUT_TYPES):
                 out_plan.append(_OutSlot("static", leaf))
-            elif isinstance(leaf, remote.RemoteTensor):
+            elif (not privateuse1 and isinstance(leaf, remote.RemoteTensor)) or (privateuse1 and _is_vxpu_tensor(leaf)):
+                assert isinstance(leaf, torch.Tensor)
+                if privateuse1:
+                    assert not isinstance(session, remote.RemoteSession)
+                    if not session.supports_dtype(leaf.dtype):
+                        return None
                 if (arg_idx := placeholder_arg_by_id.get(id(leaf))) is not None:
                     out_plan.append(_OutSlot("input", arg_idx))
                 elif (cap_real := lowerer.cap_fake_to_real.get(id(leaf))) is not None:
                     out_plan.append(_OutSlot("static", cap_real))
-                elif not leaf.is_fake:
+                elif isinstance(leaf, remote.RemoteTensor) and not leaf.is_fake:
                     if leaf.session is not session or (grad_enabled and leaf.requires_grad):
+                        return None
+                    out_plan.append(_OutSlot("static", leaf))
+                elif privateuse1 and not is_fake_tensor(leaf):
+                    if grad_enabled and leaf.requires_grad:
                         return None
                     out_plan.append(_OutSlot("static", leaf))
                 elif (ref := lowerer.slot_refs.get(id(leaf))) is not None:
@@ -563,7 +822,7 @@ def _lower_graph(
                 compile=compile,
                 slot_meta=slot_meta if any(m.dtype for m in slot_meta) else (),
             )
-    except (_LoweringAbort, grpc.RpcError, ValueError, RuntimeError):
+    except (_LoweringAbort, grpc.RpcError, ValueError, RuntimeError, KeyError):
         return None
     return _LoweredPlan(
         fn_handle=fn_handle,
@@ -577,18 +836,20 @@ def _lower_graph(
 def _compile_aot_subgraph(
     gm: torch.fx.GraphModule,
     example_inputs: Sequence[object],
-    session: remote.RemoteSession,
+    session: _CompileSession,
     fn_name: str,
     *,
     compile: bool = False,
 ) -> Callable[..., Any]:
     fallback = _make_aot_fallback(gm, session)
-    tensor_inputs = _resolve_aot_inputs(example_inputs)
+    expected_dev = "vxpu" if not isinstance(session, remote.RemoteSession) else "meta"
+    tensor_inputs = _resolve_aot_inputs(example_inputs, expected_device_type=expected_dev)
     if tensor_inputs is None:
         return fallback
     plan = _lower_graph(
         gm, example_inputs, session, tensor_inputs,
-        grad_enabled=False, meta_as_remote=True, allow_empty_ops=True, fn_name=fn_name, compile=compile,
+        grad_enabled=False, meta_as_remote=isinstance(session, remote.RemoteSession),
+        allow_empty_ops=True, fn_name=fn_name, compile=compile,
     )
     if plan is None:
         return fallback
@@ -598,7 +859,7 @@ def _compile_aot_subgraph(
 def _compile_aot(
     gm: torch.fx.GraphModule,
     example_inputs: Sequence[object],
-    session: remote.RemoteSession,
+    session: _CompileSession,
     *,
     compile: bool = False,
 ) -> Callable[..., Any]:
@@ -692,6 +953,7 @@ def _classify_graph(
     """Classifies an FX graph as remote, local-tensor, or tensor-free."""
     saw_tensor = False
     check_device, remote_dev = not session.closed, session.device.type
+    check_vxpu = _active_vxpu_session() is not None
 
     def _scan(value: object) -> bool:
         nonlocal saw_tensor
@@ -699,7 +961,7 @@ def _classify_graph(
             if isinstance(leaf, remote.RemoteTensor):
                 return True
             if isinstance(leaf, torch.Tensor):
-                if check_device and leaf.device.type == remote_dev:
+                if (check_device and leaf.device.type == remote_dev) or (check_vxpu and leaf.device.type == "vxpu"):
                     return True
                 saw_tensor = True
         return False

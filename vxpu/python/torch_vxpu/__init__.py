@@ -1,0 +1,700 @@
+# pyright: strict
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Exploratory C++ PrivateUse1 backend prototype for vxpu.
+
+Registers ``vxpu`` as a native PyTorch ``PrivateUse1`` device backed by remote
+``TensorWorker`` handles. Registration is explicit (via ``register()``,
+``connect()``, or ``use_session()``) so importing this package does not mutate
+process-global PyTorch device state or modify default ``vxpu.remote`` behavior.
+"""
+
+from __future__ import annotations
+
+import atexit
+import hashlib
+import os
+import sys
+import tempfile
+import threading
+import weakref
+from collections.abc import Callable, Sequence
+from types import ModuleType, TracebackType
+from typing import Any, Protocol, TypeGuard
+
+import grpc
+import torch
+from torch.utils.backend_registration import (
+    generate_methods_for_privateuse1_backend,
+    rename_privateuse1_backend,
+)
+
+from vxpu import remote, worker_pb2, worker_pb2_grpc, worker_server
+
+_CPP_SOURCE: str = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_C.cpp")
+
+# Disjoint upper-half client handle range when sharing a vxpu.remote.RemoteSession.
+_SHARED_SESSION_HANDLE_START: int = (1 << 63) + (1 << 61)
+_DEFAULT_CLIENT_HANDLE_START: int = 1 << 63
+_GRPC_OPTIONS: tuple[tuple[str, int], ...] = (
+    ("grpc.max_send_message_length", worker_server.MAX_MESSAGE_BYTES),
+    ("grpc.max_receive_message_length", worker_server.MAX_MESSAGE_BYTES),
+)
+
+# Maps PyTorch dtype to c10::ScalarType enum integer values for _C.wrap_handle.
+_DTYPE_TO_SCALAR_TYPE_INT: dict[torch.dtype, int] = {
+    torch.uint8: 0,
+    torch.int8: 1,
+    torch.int16: 2,
+    torch.int32: 3,
+    torch.int64: 4,
+    torch.float16: 5,
+    torch.float32: 6,
+    torch.float64: 7,
+    torch.complex32: 8,
+    torch.complex64: 9,
+    torch.complex128: 10,
+    torch.bool: 11,
+    torch.bfloat16: 15,
+    torch.float8_e5m2: 23,
+    torch.float8_e4m3fn: 24,
+}
+
+
+_TaggedArg = tuple[object, ...]
+_QueuedOp = tuple[
+    str,
+    list[_TaggedArg],
+    list[tuple[str, _TaggedArg]],
+    list[int],
+    list[int],
+]
+
+
+class _NativeExt(Protocol):
+    def set_callbacks(
+        self,
+        put_tensor: Callable[[torch.Tensor], int],
+        get_tensor: Callable[[int], torch.Tensor],
+        flush_ops: Callable[[list[_QueuedOp], list[int]], None],
+        run_op_sync: Callable[[str, list[_TaggedArg], list[tuple[str, _TaggedArg]]], object],
+        free_tensors: Callable[[list[int]], None],
+        sync_fn: Callable[[], None],
+        next_handle: int,
+    ) -> None: ...
+    def clear_callbacks(self) -> list[int]: ...
+    def flush(self) -> None: ...
+    def sync(self) -> None: ...
+    def get_handle(self, tensor: torch.Tensor) -> int: ...
+    def wrap_handle(
+        self,
+        handle: int,
+        sizes: list[int],
+        strides: list[int],
+        dtype_int: int,
+    ) -> torch.Tensor: ...
+    def stats(self) -> dict[str, int]: ...
+    def reset_stats(self) -> None: ...
+    def set_batch_limit(self, limit: int) -> None: ...
+    def next_client_handle(self) -> int: ...
+
+
+_init_lock = threading.Lock()
+_ext: _NativeExt | None = None
+_registered: bool = False
+_active_session: VxpuSession | None = None
+_next_shared_handle: int = _SHARED_SESSION_HANDLE_START
+
+
+def _build_cache_dir() -> str:
+    with open(_CPP_SOURCE, "rb") as f:
+        src_hash = hashlib.sha256(f.read()).hexdigest()[:16]
+    py_tag = f"py{sys.version_info.major}{sys.version_info.minor}"
+    torch_tag = torch.__version__.replace("+", "_")
+    path = os.path.join(
+        tempfile.gettempdir(),
+        f"torch_vxpu_build_{py_tag}_{torch_tag}_{src_hash}",
+    )
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def _load_extension() -> _NativeExt:
+    global _ext
+    if _ext is not None:
+        return _ext
+    with _init_lock:
+        if _ext is not None:
+            return _ext
+        import torch.utils.cpp_extension as cpp_extension
+
+        loader: Any = cpp_extension
+        mod: _NativeExt = loader.load(
+            name="_torch_vxpu_C",
+            sources=[_CPP_SOURCE],
+            extra_cflags=["-O3"],
+            build_directory=_build_cache_dir(),
+            verbose=False,
+        )
+        _ext = mod
+        return mod
+
+
+class _VxpuDeviceModule:
+    """Device module registered at torch.vxpu via torch._register_device_module."""
+
+    @staticmethod
+    def is_available() -> bool:
+        return True
+
+    @staticmethod
+    def is_initialized() -> bool:
+        return _registered
+
+    @staticmethod
+    def device_count() -> int:
+        return 1
+
+    @staticmethod
+    def current_device() -> int:
+        return 0
+
+    @staticmethod
+    def set_device(device: int | torch.device | str) -> None:
+        if isinstance(device, bool):
+            raise TypeError(f"expected int, str, or torch.device, got bool: {device!r}")
+        if isinstance(device, int):
+            d = torch.device("vxpu", device)
+        else:
+            d = torch.device(device)
+        if d.type != "vxpu" or d.index not in (0, None):
+            raise ValueError(f"torch_vxpu prototype supports only vxpu:0, got {device!r}")
+
+    @staticmethod
+    def synchronize(device: int | torch.device | str | None = None) -> None:
+        del device
+        synchronize()
+
+    @staticmethod
+    def manual_seed(seed: int) -> None:
+        del seed
+
+    @staticmethod
+    def manual_seed_all(seed: int) -> None:
+        del seed
+
+    @staticmethod
+    def get_rng_state(device: int | torch.device | str = 0) -> torch.Tensor:
+        del device
+        return torch.zeros(8, dtype=torch.uint8)
+
+    @staticmethod
+    def set_rng_state(new_state: torch.Tensor, device: int | torch.device | str = 0) -> None:
+        del new_state, device
+
+    @staticmethod
+    def _is_in_bad_fork() -> bool:
+        return False
+
+    @staticmethod
+    def get_amp_supported_dtype() -> list[torch.dtype]:
+        return [torch.float16, torch.bfloat16]
+
+
+def _make_device_module() -> ModuleType:
+    mod = ModuleType("torch.vxpu")
+    for name in (
+        "is_available",
+        "is_initialized",
+        "device_count",
+        "current_device",
+        "set_device",
+        "synchronize",
+        "manual_seed",
+        "manual_seed_all",
+        "get_rng_state",
+        "set_rng_state",
+        "_is_in_bad_fork",
+        "get_amp_supported_dtype",
+    ):
+        setattr(mod, name, getattr(_VxpuDeviceModule, name))
+    return mod
+
+
+def ensure_registered() -> _NativeExt:
+    """Compiles (if needed), loads _C, and registers the vxpu PrivateUse1 device."""
+    global _registered
+    ext = _load_extension()
+    if _registered:
+        return ext
+    with _init_lock:
+        if _registered:
+            return ext
+        rename_privateuse1_backend("vxpu")
+        generate_methods_for_privateuse1_backend(
+            for_tensor=True,
+            for_module=True,
+            for_packed_sequence=False,
+            for_storage=False,
+        )
+        torch._register_device_module("vxpu", _make_device_module())  # pyright: ignore[reportPrivateUsage]
+        _registered = True
+    return ext
+
+
+def register() -> None:
+    """Explicitly registers the vxpu PrivateUse1 device backend."""
+    ensure_registered()
+
+
+def _as_int(val: object) -> int:
+    assert isinstance(val, int)
+    return val
+
+
+def _as_float(val: object) -> float:
+    assert isinstance(val, (int, float))
+    return float(val)
+
+
+def _is_object_list(val: object) -> TypeGuard[list[object]]:
+    return isinstance(val, list)
+
+
+def _is_tagged_arg(val: object) -> TypeGuard[_TaggedArg]:
+    return isinstance(val, tuple)
+
+
+def _encode_tagged_arg(item: _TaggedArg) -> worker_pb2.OpArg:
+    tag = _as_int(item[0])
+    if tag == 0:
+        return worker_pb2.OpArg(none_val=True)
+    if tag == 1:
+        return worker_pb2.OpArg(bool_val=bool(item[1]))
+    if tag == 2:
+        return worker_pb2.OpArg(int_val=_as_int(item[1]))
+    if tag == 3:
+        return worker_pb2.OpArg(float_val=_as_float(item[1]))
+    if tag == 4:
+        return worker_pb2.OpArg(string_val=str(item[1]))
+    if tag == 5:
+        return worker_pb2.OpArg(dtype_val=str(item[1]))
+    if tag == 6:
+        return worker_pb2.OpArg(device_val=str(item[1]))
+    if tag == 7:
+        return worker_pb2.OpArg(memory_format_val=str(item[1]))
+    if tag == 8:
+        return worker_pb2.OpArg(layout_val=str(item[1]))
+    if tag == 9:
+        return worker_pb2.OpArg(tensor_handle=_as_int(item[1]))
+    if tag == 10:
+        is_tuple = bool(item[1])
+        raw_items = item[2]
+        assert _is_object_list(raw_items)
+        seq_items: list[worker_pb2.OpArg] = []
+        for sub in raw_items:
+            assert _is_tagged_arg(sub)
+            seq_items.append(_encode_tagged_arg(sub))
+        return worker_pb2.OpArg(
+            sequence_val=worker_pb2.OpArgList(
+                is_tuple=is_tuple,
+                items=seq_items,
+            )
+        )
+    raise ValueError(f"unknown C++ encoded arg tag: {tag}")
+
+
+def _contiguous_strides(shape: Sequence[int]) -> list[int]:
+    strides = [1] * len(shape)
+    acc = 1
+    for i in range(len(shape) - 1, -1, -1):
+        strides[i] = acc
+        acc *= max(int(shape[i]), 1)
+    return strides
+
+
+def _decode_op_result_to_tagged(res: worker_pb2.OpResult) -> object:
+    kind = res.WhichOneof("kind")
+    if kind is None or kind == "none_val":
+        return (0, None)
+    if kind == "bool_val":
+        return (1, bool(res.bool_val))
+    if kind == "int_val":
+        return (2, int(res.int_val))
+    if kind == "float_val":
+        return (3, float(res.float_val))
+    if kind == "string_val":
+        return (4, str(res.string_val))
+    if kind == "tensor":
+        meta = res.tensor
+        shape = [int(d) for d in meta.shape]
+        strides = [int(s) for s in meta.stride] if meta.stride else _contiguous_strides(shape)
+        dtype = worker_server.resolve_dtype(meta.dtype)
+        return (5, int(meta.handle), shape, strides, _DTYPE_TO_SCALAR_TYPE_INT[dtype])
+    if kind == "sequence_val":
+        items = [_decode_op_result_to_tagged(item) for item in res.sequence_val.items]
+        return (6, bool(res.sequence_val.is_tuple), items)
+    raise ValueError(f"unsupported OpResult kind: {kind!r}")
+
+
+class _VxpuFunctionHandle:
+    """Owns a DefineFunction handle on TensorWorker and frees it on GC."""
+
+    def __init__(self, session: VxpuSession, handle: int) -> None:
+        self.handle = handle
+        self._session_ref = weakref.ref(session)
+
+    def __del__(self) -> None:
+        session = self._session_ref()
+        if session is not None and not session.closed:
+            session.enqueue_free_function(self.handle)
+
+
+class VxpuSession:
+    """Connects the C++ PrivateUse1 vxpu backend to a TensorWorker gRPC session."""
+
+    def __init__(
+        self,
+        stub: worker_pb2_grpc.TensorWorkerStub,
+        session_id: str,
+        remote_device: str,
+        timeout: float,
+        *,
+        channel: grpc.Channel | None = None,
+        owns_session: bool = True,
+        next_client_handle: int = _DEFAULT_CLIENT_HANDLE_START,
+    ) -> None:
+        self._stub = stub
+        self.session_id = session_id
+        self.remote_device = remote_device
+        self._timeout = timeout
+        self._channel = channel
+        self._owns_session = owns_session
+        self._closed = False
+        self._pending_fn_frees: list[int] = []
+        self._ext = ensure_registered()
+        self.device = torch.device("vxpu:0")
+        self._ext.set_callbacks(
+            self._put_tensor,
+            self._get_tensor,
+            self._flush_ops,
+            self._run_op_sync,
+            self._free_tensors,
+            self._sync_rpc,
+            next_client_handle,
+        )
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    @staticmethod
+    def supports_dtype(dtype: torch.dtype) -> bool:
+        return dtype in _DTYPE_TO_SCALAR_TYPE_INT
+
+    def ensure_dynamo_callbacks(self) -> None:
+        return
+
+    def extract_handle(self, tensor: torch.Tensor) -> int:
+        return self._ext.get_handle(tensor)
+
+    def enqueue_free_function(self, handle: int) -> None:
+        if not self._closed:
+            self._pending_fn_frees.append(handle)
+
+    def _flush_fn_frees(self) -> None:
+        if self._closed or not self._pending_fn_frees:
+            return
+        handles = self._pending_fn_frees
+        self._pending_fn_frees = []
+        try:
+            self._stub.FreeFunctions(
+                worker_pb2.FreeFunctionsRequest(session_id=self.session_id, handles=handles),
+                timeout=self._timeout,
+            )
+        except BaseException:
+            if not self._closed:
+                self._pending_fn_frees.extend(handles)
+            raise
+
+    def define_function(
+        self,
+        *,
+        name: str,
+        num_inputs: int,
+        ops: Sequence[worker_pb2.FunctionOp],
+        output_slots: Sequence[int],
+        compile: bool = False,
+        slot_meta: Sequence[worker_pb2.SlotMeta] = (),
+    ) -> _VxpuFunctionHandle:
+        self._ext.flush()
+        self._flush_fn_frees()
+        req = worker_pb2.DefineFunctionRequest(
+            session_id=self.session_id,
+            name=name,
+            num_inputs=num_inputs,
+            ops=list(ops),
+            output_slots=list(output_slots),
+            compile=compile,
+            slot_meta=list(slot_meta),
+        )
+        resp = self._stub.DefineFunction(req, timeout=self._timeout)
+        return _VxpuFunctionHandle(self, int(resp.handle))
+
+    def call_function(self, handle: int, input_handles: Sequence[int]) -> list[torch.Tensor]:
+        self._ext.flush()
+        resp = self._stub.CallFunction(
+            worker_pb2.CallFunctionRequest(
+                session_id=self.session_id,
+                handle=handle,
+                input_handles=list(input_handles),
+            ),
+            timeout=self._timeout,
+        )
+        outputs: list[torch.Tensor] = []
+        for meta in resp.outputs:
+            shape = [int(d) for d in meta.shape]
+            strides = [int(s) for s in meta.stride] if meta.stride else _contiguous_strides(shape)
+            dtype = worker_server.resolve_dtype(meta.dtype)
+            outputs.append(
+                self._ext.wrap_handle(int(meta.handle), shape, strides, _DTYPE_TO_SCALAR_TYPE_INT[dtype])
+            )
+        return outputs
+
+    def _put_tensor(self, cpu_tensor: torch.Tensor) -> int:
+        raw = worker_server.tensor_to_bytes(cpu_tensor)
+        req = worker_pb2.PutTensorRequest(
+            session_id=self.session_id,
+            shape=[int(d) for d in cpu_tensor.shape],
+            dtype=worker_server.dtype_to_name(cpu_tensor.dtype),
+            data=raw,
+        )
+        resp = self._stub.PutTensor(req, timeout=self._timeout)
+        return int(resp.tensor.handle)
+
+    def _get_tensor(self, handle: int) -> torch.Tensor:
+        req = worker_pb2.GetTensorRequest(session_id=self.session_id, handle=handle)
+        resp = self._stub.GetTensor(req, timeout=self._timeout)
+        shape = [int(d) for d in resp.tensor.shape]
+        return worker_server.bytes_to_tensor(
+            resp.data, shape, resp.tensor.dtype, torch.device("cpu")
+        )
+
+    def _flush_ops(self, py_ops: list[_QueuedOp], py_frees: list[int]) -> None:
+        del py_frees
+        batch_ops: list[worker_pb2.BatchOp] = []
+        for op_name, raw_args, raw_kwargs, raw_frees, raw_outs in py_ops:
+            batch_ops.append(
+                worker_pb2.BatchOp(
+                    op=op_name,
+                    args=[_encode_tagged_arg(a) for a in raw_args],
+                    kwargs=[
+                        worker_pb2.NamedOpArg(name=k, value=_encode_tagged_arg(v))
+                        for k, v in raw_kwargs
+                    ],
+                    free_handles=raw_frees,
+                    output_handles=raw_outs,
+                )
+            )
+        if batch_ops:
+            self._stub.RunOps(
+                worker_pb2.RunOpsRequest(session_id=self.session_id, ops=batch_ops),
+                timeout=self._timeout,
+            )
+
+    def _run_op_sync(
+        self,
+        op_name: str,
+        py_args: list[_TaggedArg],
+        py_kwargs: list[tuple[str, _TaggedArg]],
+    ) -> object:
+        req = worker_pb2.RunOpRequest(
+            session_id=self.session_id,
+            op=op_name,
+            args=[_encode_tagged_arg(a) for a in py_args],
+            kwargs=[
+                worker_pb2.NamedOpArg(name=k, value=_encode_tagged_arg(v))
+                for k, v in py_kwargs
+            ],
+        )
+        resp = self._stub.RunOp(req, timeout=self._timeout)
+        return _decode_op_result_to_tagged(resp.result)
+
+    def _free_tensors(self, handles: list[int]) -> None:
+        if not handles or self._closed:
+            return
+        self._stub.FreeTensors(
+            worker_pb2.FreeTensorsRequest(session_id=self.session_id, handles=handles),
+            timeout=self._timeout,
+        )
+
+    def _sync_rpc(self) -> None:
+        if self._closed:
+            return
+        self._stub.Sync(
+            worker_pb2.SyncRequest(session_id=self.session_id, wait=True),
+            timeout=self._timeout,
+        )
+
+    def flush(self) -> None:
+        if not self._closed:
+            self._ext.flush()
+
+    def synchronize(self) -> None:
+        if not self._closed:
+            self._ext.sync()
+
+    def close(self) -> None:
+        global _active_session, _next_shared_handle
+        if self._closed:
+            return
+        flush_failed = False
+        try:
+            self._ext.flush()
+            self._flush_fn_frees()
+        except grpc.RpcError:
+            flush_failed = True
+        if not self._owns_session:
+            _next_shared_handle = max(_next_shared_handle, self._ext.next_client_handle())
+        abandoned_frees: list[int] = []
+        if _active_session is self:
+            abandoned_frees = self._ext.clear_callbacks()
+            _active_session = None
+        if flush_failed and not self._owns_session and abandoned_frees:
+            try:
+                self._free_tensors(abandoned_frees)
+            except grpc.RpcError:
+                pass
+        self._closed = True
+        if self._owns_session:
+            try:
+                self._stub.CloseSession(
+                    worker_pb2.CloseSessionRequest(session_id=self.session_id),
+                    timeout=self._timeout,
+                )
+            except grpc.RpcError:
+                pass
+        if self._channel is not None:
+            self._channel.close()
+            self._channel = None
+
+    def __enter__(self) -> VxpuSession:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        del exc_type, exc, tb
+        self.close()
+
+
+def connect(
+    router: str,
+    *,
+    device: str = "cpu",
+    timeout: float = 30.0,
+) -> VxpuSession:
+    """Opens a direct TensorWorker session for the C++ PrivateUse1 vxpu backend.
+
+    Unlike vxpu.remote.enable(), this installs no Python TorchDispatchMode or
+    TorchFunctionMode hooks, letting eager ops stay entirely in C++ until flush.
+    """
+    global _active_session
+    disconnect()
+    ensure_registered()
+    channel = grpc.insecure_channel(router, options=_GRPC_OPTIONS)
+    stub = worker_pb2_grpc.TensorWorkerStub(channel)
+    try:
+        resp = stub.CreateSession(
+            worker_pb2.CreateSessionRequest(device=device),
+            timeout=timeout,
+        )
+    except BaseException:
+        channel.close()
+        raise
+    session = VxpuSession(
+        stub,
+        resp.session_id,
+        resp.device,
+        timeout,
+        channel=channel,
+        owns_session=True,
+    )
+    _active_session = session
+    return session
+
+
+def use_session(session: remote.RemoteSession) -> VxpuSession:
+    """Attaches the C++ PrivateUse1 vxpu backend to an existing vxpu.remote.RemoteSession."""
+    global _active_session, _next_shared_handle
+    disconnect()
+    ensure_registered()
+    stub: worker_pb2_grpc.TensorWorkerStub = getattr(session, "_stub")
+    timeout: float = float(getattr(session, "_timeout"))
+    attached = VxpuSession(
+        stub,
+        session.session_id,
+        session.remote_device,
+        timeout,
+        channel=None,
+        owns_session=False,
+        next_client_handle=_next_shared_handle,
+    )
+    _active_session = attached
+    return attached
+
+
+def active_session() -> VxpuSession | None:
+    """Returns the currently attached VxpuSession, if any."""
+    return _active_session
+
+
+def disconnect() -> None:
+    """Flushes and detaches the active VxpuSession, closing it if owned."""
+    if _active_session is not None:
+        _active_session.close()
+
+
+def flush() -> None:
+    """Flushes queued C++ ops and handle frees to TensorWorker."""
+    if _ext is not None:
+        _ext.flush()
+
+
+def synchronize() -> None:
+    """Flushes queued ops and waits for TensorWorker completion."""
+    if _ext is not None:
+        _ext.sync()
+
+
+def stats() -> dict[str, int]:
+    """Returns C++ dispatch and batching counters."""
+    return ensure_registered().stats()
+
+
+def reset_stats() -> None:
+    """Resets C++ dispatch and batching counters."""
+    ensure_registered().reset_stats()
+
+
+def set_batch_limit(limit: int) -> None:
+    """Sets the C++ pending-op batch limit before auto-flushing."""
+    ensure_registered().set_batch_limit(limit)
+
+
+atexit.register(disconnect)
