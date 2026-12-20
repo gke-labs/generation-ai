@@ -4031,6 +4031,613 @@ class TestWorkerServicerGRPC(unittest.TestCase):
         self.assertEqual(err_ctx.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
         torch.testing.assert_close(self._get_tensor(sid, h_arity_ok), x + 3.0)
 
+    def test_tensor_stream_pipeline(self) -> None:
+        sid = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+
+        # Define fn(x, y) = (x + y) * y for pipelined StreamCallFunction.
+        fn_h = self.stub.DefineFunction(
+            worker_pb2.DefineFunctionRequest(
+                session_id=sid,
+                name="add_mul",
+                num_inputs=2,
+                ops=[
+                    worker_pb2.FunctionOp(
+                        op="aten.add.Tensor",
+                        args=[
+                            worker_pb2.OpArg(value_slot=0),
+                            worker_pb2.OpArg(value_slot=1),
+                        ],
+                    ),
+                    worker_pb2.FunctionOp(
+                        op="aten.mul.Tensor",
+                        args=[
+                            worker_pb2.OpArg(value_slot=2),
+                            worker_pb2.OpArg(value_slot=1),
+                        ],
+                    ),
+                ],
+                output_slots=[3],
+            )
+        ).handle
+
+        a = torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], dtype=torch.float32)
+        w = torch.tensor([[1.0, 0.5], [-1.0, 2.0], [0.5, -0.5]], dtype=torch.float32)
+        b = torch.tensor([[0.25, -0.25], [1.0, 2.0]], dtype=torch.float32)
+
+        base = 1 << 63
+        h_a, h_w, h_b = base + 1, base + 2, base + 3
+        h_mm, h_add, h_vals, h_idx, h_fn_out = base + 4, base + 5, base + 6, base + 7, base + 8
+
+        requests = [
+            worker_pb2.StreamRequest(open_stream=worker_pb2.StreamOpen(session_id=sid)),
+            worker_pb2.StreamRequest(
+                intern_op=worker_pb2.StreamInternOp(op_id=1, op_name="aten.mm.default")
+            ),
+            worker_pb2.StreamRequest(
+                intern_op=worker_pb2.StreamInternOp(op_id=2, op_name="aten.add.Tensor")
+            ),
+            worker_pb2.StreamRequest(
+                intern_op=worker_pb2.StreamInternOp(op_id=3, op_name="aten.add_.Tensor")
+            ),
+            # Idempotent re-intern with identical name succeeds.
+            worker_pb2.StreamRequest(
+                intern_op=worker_pb2.StreamInternOp(op_id=1, op_name="aten.mm.default")
+            ),
+            worker_pb2.StreamRequest(
+                put_tensor=worker_pb2.StreamPutTensor(
+                    handle=h_a,
+                    shape=list(a.shape),
+                    dtype="float32",
+                    data=worker_server.tensor_to_bytes(a),
+                )
+            ),
+            worker_pb2.StreamRequest(
+                put_tensor=worker_pb2.StreamPutTensor(
+                    handle=h_w,
+                    shape=list(w.shape),
+                    dtype="float32",
+                    data=worker_server.tensor_to_bytes(w),
+                )
+            ),
+            worker_pb2.StreamRequest(
+                put_tensor=worker_pb2.StreamPutTensor(
+                    handle=h_b,
+                    shape=list(b.shape),
+                    dtype="float32",
+                    data=worker_server.tensor_to_bytes(b),
+                )
+            ),
+            worker_pb2.StreamRequest(
+                run_op=worker_pb2.StreamRunOp(
+                    op_id=1,
+                    args=[
+                        worker_pb2.OpArg(tensor_handle=h_a),
+                        worker_pb2.OpArg(tensor_handle=h_w),
+                    ],
+                    output_handles=[h_mm],
+                )
+            ),
+            worker_pb2.StreamRequest(
+                run_ops_batch=worker_pb2.StreamRunOpsBatch(
+                    ops=[
+                        worker_pb2.StreamRunOp(
+                            op_id=2,
+                            args=[
+                                worker_pb2.OpArg(tensor_handle=h_mm),
+                                worker_pb2.OpArg(tensor_handle=h_b),
+                            ],
+                            free_handles=[h_a],
+                            output_handles=[h_add],
+                        ),
+                        worker_pb2.StreamRunOp(
+                            op="aten.max.dim",
+                            args=[
+                                worker_pb2.OpArg(tensor_handle=h_add),
+                                worker_pb2.OpArg(int_val=1),
+                            ],
+                            output_handles=[h_vals, h_idx],
+                        ),
+                    ],
+                    free_handles=[h_mm],
+                )
+            ),
+            # In-place mutation with empty output_handles mutates h_add without leaking handles.
+            worker_pb2.StreamRequest(
+                run_op=worker_pb2.StreamRunOp(
+                    op_id=3,
+                    args=[
+                        worker_pb2.OpArg(tensor_handle=h_add),
+                        worker_pb2.OpArg(tensor_handle=h_b),
+                    ],
+                )
+            ),
+            worker_pb2.StreamRequest(
+                call_function=worker_pb2.StreamCallFunction(
+                    function_handle=fn_h,
+                    input_handles=[h_add, h_b],
+                    output_handles=[h_fn_out],
+                    free_handles=[h_b],
+                )
+            ),
+            worker_pb2.StreamRequest(
+                free_handles=worker_pb2.StreamFreeHandles(handles=[h_w])
+            ),
+            worker_pb2.StreamRequest(
+                sync=worker_pb2.StreamSync(request_id=10, wait=True)
+            ),
+            worker_pb2.StreamRequest(
+                get_tensor=worker_pb2.StreamGetTensor(request_id=11, handle=h_fn_out)
+            ),
+            worker_pb2.StreamRequest(
+                get_tensor=worker_pb2.StreamGetTensor(request_id=12, handle=h_vals)
+            ),
+        ]
+
+        responses = list(self.stub.TensorStream(iter(requests)))
+        self.assertEqual(len(responses), 4)
+        self.assertEqual(responses[0].WhichOneof("frame"), "stream_opened")
+        self.assertEqual(responses[0].stream_opened.session_id, sid)
+        self.assertEqual(responses[0].stream_opened.device, "cpu")
+
+        self.assertEqual(responses[1].WhichOneof("frame"), "sync_reply")
+        self.assertEqual(responses[1].sync_reply.request_id, 10)
+
+        self.assertEqual(responses[2].WhichOneof("frame"), "get_tensor_reply")
+        self.assertEqual(responses[2].get_tensor_reply.request_id, 11)
+        self.assertEqual(responses[2].get_tensor_reply.tensor.handle, h_fn_out)
+        got_fn_out = worker_server.bytes_to_tensor(
+            responses[2].get_tensor_reply.data,
+            list(responses[2].get_tensor_reply.tensor.shape),
+            responses[2].get_tensor_reply.tensor.dtype,
+            torch.device("cpu"),
+        )
+
+        self.assertEqual(responses[3].WhichOneof("frame"), "get_tensor_reply")
+        self.assertEqual(responses[3].get_tensor_reply.request_id, 12)
+        got_vals = worker_server.bytes_to_tensor(
+            responses[3].get_tensor_reply.data,
+            list(responses[3].get_tensor_reply.tensor.shape),
+            responses[3].get_tensor_reply.tensor.dtype,
+            torch.device("cpu"),
+        )
+
+        expected_pre_inplace = a @ w + b
+        expected_vals, expected_idx = expected_pre_inplace.max(dim=1)
+        expected_post_inplace = expected_pre_inplace + b
+        expected_fn_out = (expected_post_inplace + b) * b
+
+        torch.testing.assert_close(got_vals, expected_vals)
+        torch.testing.assert_close(got_fn_out, expected_fn_out)
+        torch.testing.assert_close(self._get_tensor(sid, h_idx), expected_idx)
+
+        # Freed handles are gone and no stray handles were leaked by empty output_handles.
+        session = self.servicer._sessions[sid]  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(set(session.tensor_handles()), {h_add, h_vals, h_idx, h_fn_out})
+
+        # StreamCallFunction committed per-function stats.
+        stats_resp = self.stub.GetSessionStats(
+            worker_pb2.GetSessionStatsRequest(session_id=sid)
+        )
+        self.assertEqual(len(stats_resp.functions), 1)
+        self.assertEqual(stats_resp.functions[0].handle, fn_h)
+        self.assertEqual(stats_resp.functions[0].call_count, 1)
+
+    def test_tensor_stream_errors_handles_and_op_ids(self) -> None:
+        sid = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+        fn_h = self.stub.DefineFunction(
+            worker_pb2.DefineFunctionRequest(
+                session_id=sid,
+                name="ident",
+                num_inputs=1,
+                ops=[
+                    worker_pb2.FunctionOp(
+                        op="aten.clone.default",
+                        args=[worker_pb2.OpArg(value_slot=0)],
+                    )
+                ],
+                output_slots=[1],
+            )
+        ).handle
+        x = torch.tensor([1.0, 2.0], dtype=torch.float32)
+        base = 1 << 63
+        h_live = base + 100
+        self.assertEqual(
+            list(
+                self.stub.TensorStream(
+                    iter(
+                        [
+                            worker_pb2.StreamRequest(
+                                open_stream=worker_pb2.StreamOpen(session_id=sid)
+                            ),
+                            worker_pb2.StreamRequest(
+                                put_tensor=worker_pb2.StreamPutTensor(
+                                    handle=h_live,
+                                    shape=[2],
+                                    dtype="float32",
+                                    data=worker_server.tensor_to_bytes(x),
+                                )
+                            ),
+                        ]
+                    )
+                )
+            )[0].WhichOneof("frame"),
+            "stream_opened",
+        )
+
+        # 1. Non-OpenStream first frame.
+        resps = list(
+            self.stub.TensorStream(
+                iter([worker_pb2.StreamRequest(sync=worker_pb2.StreamSync(request_id=1))])
+            )
+        )
+        self.assertEqual(len(resps), 1)
+        self.assertEqual(resps[0].WhichOneof("frame"), "error_reply")
+        self.assertEqual(resps[0].error_reply.frame_index, 0)
+        self.assertEqual(
+            resps[0].error_reply.code, int(grpc.StatusCode.INVALID_ARGUMENT.value[0])
+        )
+
+        # 2. Unknown session on OpenStream.
+        resps = list(
+            self.stub.TensorStream(
+                iter(
+                    [
+                        worker_pb2.StreamRequest(
+                            open_stream=worker_pb2.StreamOpen(session_id="missing")
+                        )
+                    ]
+                )
+            )
+        )
+        self.assertEqual(len(resps), 1)
+        self.assertEqual(
+            resps[0].error_reply.code, int(grpc.StatusCode.NOT_FOUND.value[0])
+        )
+        self.assertEqual(resps[0].error_reply.frame_index, 0)
+
+        # 3. Error cases after StreamOpened; trailing Sync must never execute.
+        cases: list[tuple[str, list[worker_pb2.StreamRequest], grpc.StatusCode, int, int]] = [
+            (
+                "duplicate open_stream",
+                [
+                    worker_pb2.StreamRequest(
+                        open_stream=worker_pb2.StreamOpen(session_id=sid)
+                    )
+                ],
+                grpc.StatusCode.INVALID_ARGUMENT,
+                1,
+                0,
+            ),
+            (
+                "zero op_id",
+                [
+                    worker_pb2.StreamRequest(
+                        intern_op=worker_pb2.StreamInternOp(op_id=0, op_name="aten.add.Tensor")
+                    )
+                ],
+                grpc.StatusCode.INVALID_ARGUMENT,
+                1,
+                0,
+            ),
+            (
+                "rebind op_id to different op",
+                [
+                    worker_pb2.StreamRequest(
+                        intern_op=worker_pb2.StreamInternOp(op_id=7, op_name="aten.add.Tensor")
+                    ),
+                    worker_pb2.StreamRequest(
+                        intern_op=worker_pb2.StreamInternOp(op_id=7, op_name="aten.mul.Tensor")
+                    ),
+                ],
+                grpc.StatusCode.INVALID_ARGUMENT,
+                2,
+                0,
+            ),
+            (
+                "unknown interned op_id",
+                [
+                    worker_pb2.StreamRequest(
+                        run_op=worker_pb2.StreamRunOp(
+                            op_id=99,
+                            args=[
+                                worker_pb2.OpArg(tensor_handle=h_live),
+                                worker_pb2.OpArg(tensor_handle=h_live),
+                            ],
+                            output_handles=[base + 200],
+                        )
+                    )
+                ],
+                grpc.StatusCode.INVALID_ARGUMENT,
+                1,
+                0,
+            ),
+            (
+                "put_tensor handle below 2^63",
+                [
+                    worker_pb2.StreamRequest(
+                        put_tensor=worker_pb2.StreamPutTensor(
+                            handle=42,
+                            shape=[2],
+                            dtype="float32",
+                            data=worker_server.tensor_to_bytes(x),
+                        )
+                    )
+                ],
+                grpc.StatusCode.INVALID_ARGUMENT,
+                1,
+                0,
+            ),
+            (
+                "put_tensor colliding live handle",
+                [
+                    worker_pb2.StreamRequest(
+                        put_tensor=worker_pb2.StreamPutTensor(
+                            handle=h_live,
+                            shape=[2],
+                            dtype="float32",
+                            data=worker_server.tensor_to_bytes(x),
+                        )
+                    )
+                ],
+                grpc.StatusCode.INVALID_ARGUMENT,
+                1,
+                0,
+            ),
+            (
+                "run_op output handle below 2^63",
+                [
+                    worker_pb2.StreamRequest(
+                        run_op=worker_pb2.StreamRunOp(
+                            op="aten.add.Tensor",
+                            args=[
+                                worker_pb2.OpArg(tensor_handle=h_live),
+                                worker_pb2.OpArg(tensor_handle=h_live),
+                            ],
+                            output_handles=[123],
+                        )
+                    )
+                ],
+                grpc.StatusCode.INVALID_ARGUMENT,
+                1,
+                0,
+            ),
+            (
+                "run_op output arity mismatch",
+                [
+                    worker_pb2.StreamRequest(
+                        run_op=worker_pb2.StreamRunOp(
+                            op="aten.add.Tensor",
+                            args=[
+                                worker_pb2.OpArg(tensor_handle=h_live),
+                                worker_pb2.OpArg(tensor_handle=h_live),
+                            ],
+                            output_handles=[base + 201, base + 202],
+                        )
+                    )
+                ],
+                grpc.StatusCode.INVALID_ARGUMENT,
+                1,
+                0,
+            ),
+            (
+                "call_function handle below 2^63",
+                [
+                    worker_pb2.StreamRequest(
+                        call_function=worker_pb2.StreamCallFunction(
+                            function_handle=fn_h,
+                            input_handles=[h_live],
+                            output_handles=[5],
+                        )
+                    )
+                ],
+                grpc.StatusCode.INVALID_ARGUMENT,
+                1,
+                0,
+            ),
+            (
+                "call_function output arity mismatch",
+                [
+                    worker_pb2.StreamRequest(
+                        call_function=worker_pb2.StreamCallFunction(
+                            function_handle=fn_h,
+                            input_handles=[h_live],
+                            output_handles=[],
+                        )
+                    )
+                ],
+                grpc.StatusCode.INVALID_ARGUMENT,
+                1,
+                0,
+            ),
+            (
+                "get_tensor missing handle echoes request_id",
+                [
+                    worker_pb2.StreamRequest(
+                        get_tensor=worker_pb2.StreamGetTensor(
+                            request_id=77, handle=base + 9999
+                        )
+                    )
+                ],
+                grpc.StatusCode.NOT_FOUND,
+                1,
+                77,
+            ),
+        ]
+
+        for name, body, want_code, want_frame_idx, want_req_id in cases:
+            with self.subTest(name=name):
+                stream_reqs = [
+                    worker_pb2.StreamRequest(
+                        open_stream=worker_pb2.StreamOpen(session_id=sid)
+                    ),
+                    *body,
+                    worker_pb2.StreamRequest(
+                        sync=worker_pb2.StreamSync(request_id=999)
+                    ),
+                ]
+                resps = list(self.stub.TensorStream(iter(stream_reqs)))
+                self.assertEqual(len(resps), 2)
+                self.assertEqual(resps[0].WhichOneof("frame"), "stream_opened")
+                self.assertEqual(resps[1].WhichOneof("frame"), "error_reply")
+                self.assertEqual(resps[1].error_reply.code, int(want_code.value[0]))
+                self.assertEqual(resps[1].error_reply.frame_index, want_frame_idx)
+                self.assertEqual(resps[1].error_reply.request_id, want_req_id)
+
+    def test_tensor_stream_read_only_mutation_rejected(self) -> None:
+        sid = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+        session = self.servicer._sessions[sid]  # pyright: ignore[reportPrivateUsage]
+        x = torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch.float32)
+        with session.lock:
+            h_ro = session.store_tensor(x.clone(), read_only=True).handle
+        h_x = self._put_tensor(sid, x).handle
+
+        base = 1 << 63
+        h_view = base + 300
+        h_mut = base + 301
+        resps = list(
+            self.stub.TensorStream(
+                iter(
+                    [
+                        worker_pb2.StreamRequest(
+                            open_stream=worker_pb2.StreamOpen(session_id=sid)
+                        ),
+                        worker_pb2.StreamRequest(
+                            run_op=worker_pb2.StreamRunOp(
+                                op="aten.view.default",
+                                args=[
+                                    worker_pb2.OpArg(tensor_handle=h_ro),
+                                    worker_pb2.OpArg(
+                                        sequence_val=worker_pb2.OpArgList(
+                                            items=[worker_pb2.OpArg(int_val=4)]
+                                        )
+                                    ),
+                                ],
+                                output_handles=[h_view],
+                            )
+                        ),
+                        worker_pb2.StreamRequest(
+                            run_op=worker_pb2.StreamRunOp(
+                                op="aten.add_.Tensor",
+                                args=[
+                                    worker_pb2.OpArg(tensor_handle=h_view),
+                                    worker_pb2.OpArg(tensor_handle=h_x),
+                                ],
+                                output_handles=[h_mut],
+                            )
+                        ),
+                        worker_pb2.StreamRequest(
+                            sync=worker_pb2.StreamSync(request_id=55)
+                        ),
+                    ]
+                )
+            )
+        )
+        self.assertEqual(len(resps), 2)
+        self.assertEqual(resps[0].WhichOneof("frame"), "stream_opened")
+        self.assertEqual(resps[1].WhichOneof("frame"), "error_reply")
+        self.assertEqual(
+            resps[1].error_reply.code,
+            int(grpc.StatusCode.FAILED_PRECONDITION.value[0]),
+        )
+        self.assertEqual(resps[1].error_reply.frame_index, 2)
+        torch.testing.assert_close(self._get_tensor(sid, h_ro), x)
+        self.assertNotIn(h_mut, session.tensor_handles())
+
+        # Empty output_handles in-place mutation on read-only view is also rejected.
+        resps2 = list(
+            self.stub.TensorStream(
+                iter(
+                    [
+                        worker_pb2.StreamRequest(
+                            open_stream=worker_pb2.StreamOpen(session_id=sid)
+                        ),
+                        worker_pb2.StreamRequest(
+                            run_op=worker_pb2.StreamRunOp(
+                                op="aten.add_.Tensor",
+                                args=[
+                                    worker_pb2.OpArg(tensor_handle=h_view),
+                                    worker_pb2.OpArg(tensor_handle=h_x),
+                                ],
+                            )
+                        ),
+                    ]
+                )
+            )
+        )
+        self.assertEqual(len(resps2), 2)
+        self.assertEqual(
+            resps2[1].error_reply.code,
+            int(grpc.StatusCode.FAILED_PRECONDITION.value[0]),
+        )
+        torch.testing.assert_close(self._get_tensor(sid, h_ro), x)
+
+    def test_tensor_stream_interned_ops_cap_and_closed_session(self) -> None:
+        sid = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+
+        # Interned op table enforces _MAX_STREAM_INTERNED_OPS with RESOURCE_EXHAUSTED
+        # while still permitting idempotent re-interning of an existing op_id at the cap.
+        with mock.patch.object(worker_server, "_MAX_STREAM_INTERNED_OPS", 2):
+            resps = list(
+                self.stub.TensorStream(
+                    iter(
+                        [
+                            worker_pb2.StreamRequest(
+                                open_stream=worker_pb2.StreamOpen(session_id=sid)
+                            ),
+                            worker_pb2.StreamRequest(
+                                intern_op=worker_pb2.StreamInternOp(
+                                    op_id=1, op_name="aten.add.Tensor"
+                                )
+                            ),
+                            worker_pb2.StreamRequest(
+                                intern_op=worker_pb2.StreamInternOp(
+                                    op_id=2, op_name="aten.mul.Tensor"
+                                )
+                            ),
+                            worker_pb2.StreamRequest(
+                                intern_op=worker_pb2.StreamInternOp(
+                                    op_id=1, op_name="aten.add.Tensor"
+                                )
+                            ),
+                            worker_pb2.StreamRequest(
+                                intern_op=worker_pb2.StreamInternOp(
+                                    op_id=3, op_name="aten.sub.Tensor"
+                                )
+                            ),
+                        ]
+                    )
+                )
+            )
+        self.assertEqual(len(resps), 2)
+        self.assertEqual(resps[0].WhichOneof("frame"), "stream_opened")
+        self.assertEqual(resps[1].WhichOneof("frame"), "error_reply")
+        self.assertEqual(
+            resps[1].error_reply.code,
+            int(grpc.StatusCode.RESOURCE_EXHAUSTED.value[0]),
+        )
+        self.assertEqual(resps[1].error_reply.frame_index, 4)
+
+        # Closing the session mid-stream reports NOT_FOUND even when the next frame
+        # carries an unknown op_id (session liveness is checked before op preparation).
+        def closed_mid_stream() -> Generator[worker_pb2.StreamRequest]:
+            yield worker_pb2.StreamRequest(
+                open_stream=worker_pb2.StreamOpen(session_id=sid)
+            )
+            self.stub.CloseSession(worker_pb2.CloseSessionRequest(session_id=sid))
+            yield worker_pb2.StreamRequest(
+                run_op=worker_pb2.StreamRunOp(op_id=999, output_handles=[(1 << 63) + 1])
+            )
+
+        resps_closed = list(self.stub.TensorStream(closed_mid_stream()))
+        self.assertEqual(len(resps_closed), 2)
+        self.assertEqual(resps_closed[0].WhichOneof("frame"), "stream_opened")
+        self.assertEqual(resps_closed[1].WhichOneof("frame"), "error_reply")
+        self.assertEqual(
+            resps_closed[1].error_reply.code,
+            int(grpc.StatusCode.NOT_FOUND.value[0]),
+        )
+        self.assertEqual(resps_closed[1].error_reply.frame_index, 1)
+
 
 @unittest.skipUnless(_has_torch, "requires torch")
 class TestWorkerServicerXLA(unittest.TestCase):
