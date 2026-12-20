@@ -1032,9 +1032,13 @@ consumer finishes without adding intermediates to the session tensor table, and
 stores only the declared output tensors on success. When a caller sets
 `DefineFunctionRequest.compile`, the worker builds a straight-line FX
 `GraphModule` from the validated op graph and compiles it on the session's
-device with PyTorch Inductor in default fusion mode on CUDA or CPU, or with
-OpenXLA on XLA/TPU. `TensorWorkerServicer` caches compiled op graphs across
-sessions in a bounded LRU cache keyed by device and a canonical digest of the
+device with PyTorch Inductor on CUDA or CPU, or with OpenXLA on XLA/TPU. On
+CUDA, the worker passes `prologue_fusion=True` in per-compile `torch.compile`
+options unless `TORCHINDUCTOR_PROLOGUE_FUSION` sets an explicit override. That
+folds dequantization into GEMM operand loads for logical quantized op graphs
+without altering CPU or XLA/TPU compilation. `TensorWorkerServicer` caches
+compiled op graphs across sessions in a bounded LRU cache keyed by device,
+effective Inductor `prologue_fusion` setting, and a canonical digest of the
 validated op graph. The digest excludes `session_id` and function `name` so
 sessions running identical graphs share one compiled callable. Each cached entry
 serializes its first cold invocation under a per-entry lock so concurrent

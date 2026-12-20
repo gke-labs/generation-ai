@@ -2678,9 +2678,10 @@ def _compiled_graph_cache_key(
 ) -> tuple[str, str]:
     """Computes a canonical cache key for fn's op graph on device.
 
-    The key covers the device, backend, input count, operator definitions, and
-    output slots. It excludes session_id and function name so sessions running
-    identical graphs share one compiled callable.
+    The key covers the device, backend, effective Inductor prologue_fusion
+    setting, input count, operator definitions, and output slots. It excludes
+    session_id and function name so sessions running identical graphs share one
+    compiled callable.
     """
     hasher = hashlib.sha256()
 
@@ -2730,6 +2731,11 @@ def _compiled_graph_cache_key(
             raise TypeError(f"unsupported literal argument type {type(lit).__name__}")
 
     update_str(_compile_backend_for_device(device))
+    prologue_fusion = _effective_inductor_prologue_fusion(
+        device, _inductor_compile_options(device)
+    )
+    if prologue_fusion is not None:
+        hasher.update(b"P1" if prologue_fusion else b"P0")
     hasher.update(struct.pack("!QQ", fn.num_inputs, len(fn.ops)))
     for op in fn.ops:
         update_str(op.op_name)
@@ -2884,6 +2890,36 @@ def _configure_inductor_cache(inductor_cache_dir: str) -> None:
         plan.set_env_if_unset("TORCHINDUCTOR_CACHE_DIR", abs_dir)
 
 
+def _inductor_compile_options(
+    device: torch.device,
+) -> dict[str, str | int | bool | Callable[..., object]] | None:
+    """Returns per-compile Inductor config overrides for device, or None.
+
+    On CUDA, enables prologue_fusion unless TORCHINDUCTOR_PROLOGUE_FUSION sets
+    an explicit override, matching compiled serving segments. Leaves CPU
+    compilation on Inductor's defaults.
+    """
+    if device.type != "cuda":
+        return None
+    if plan.env_text("TORCHINDUCTOR_PROLOGUE_FUSION", "")[0]:
+        return None
+    return {"prologue_fusion": True}
+
+
+def _effective_inductor_prologue_fusion(
+    device: torch.device,
+    options: Mapping[str, object] | None,
+) -> bool | None:
+    """Returns the effective Inductor prologue_fusion setting for device, or None."""
+    if _compile_backend_for_device(device) != "inductor":
+        return None
+    if options is not None and "prologue_fusion" in options:
+        return bool(options["prologue_fusion"])
+    import torch._inductor.config as inductor_config
+
+    return bool(inductor_config.prologue_fusion)
+
+
 def _compile_op_graph(
     fn: _CompiledFunction,
     device: torch.device,
@@ -2892,8 +2928,9 @@ def _compile_op_graph(
 ) -> _CompiledOpGraph | None:
     """Compiles a DefineFunction op graph with Inductor on CUDA/CPU or OpenXLA on XLA/TPU.
 
-    Uses Inductor's default fusion mode without fixed-address CUDA graphs so
-    dynamic tensor handles never alias across calls. Returns None on
+    Uses Inductor without fixed-address CUDA graphs so dynamic tensor handles
+    never alias across calls. On CUDA, enables prologue_fusion via per-compile
+    options unless TORCHINDUCTOR_PROLOGUE_FUSION overrides it. Returns None on
     compilation failure so CallFunction falls back cleanly to eager execution.
     """
     if not fn.ops:
@@ -2908,7 +2945,13 @@ def _compile_op_graph(
             compiled: Callable[..., object] = xla_runtime.compile_module(module)
         else:
             _configure_inductor_cache(inductor_cache_dir)
-            compiled = torch.compile(module, backend="inductor", fullgraph=True)
+            compile_options = _inductor_compile_options(device)
+            if compile_options is not None:
+                compiled = torch.compile(
+                    module, backend="inductor", fullgraph=True, options=compile_options
+                )
+            else:
+                compiled = torch.compile(module, backend="inductor", fullgraph=True)
         forward_code: types.CodeType | None = None
         linecache_key: str | None = None
         if isinstance(compiled, _OptimizedModule):
