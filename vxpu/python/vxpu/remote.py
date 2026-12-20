@@ -1792,20 +1792,30 @@ class RemoteSession:
             ]
         raise TypeError(f"unsupported meta output type {type(value).__name__}")
 
+    def _restore_pending_frees(
+        self, ops: Sequence[worker_pb2.BatchOp], free_handles: Sequence[int]
+    ) -> None:
+        if self._closed:
+            return
+        for op in ops:
+            self._pending_frees.extend(int(h) for h in op.free_handles)
+        self._pending_frees.extend(free_handles)
+
+    def _take_prefix_ops(self) -> tuple[list[worker_pb2.BatchOp], list[int]]:
+        """Drains queued ops and pending frees for inline execution on the next RPC."""
+        ops, self._pending_ops = self._pending_ops, []
+        return ops, self._drain(self._pending_frees)
+
     def flush_ops(self) -> None:
         """Executes all queued eager ops on the worker in a single RunOps RPC."""
         if self._closed or not self._pending_ops:
             return
-        ops, self._pending_ops = self._pending_ops, []
-        free_handles = self._drain(self._pending_frees)
+        ops, free_handles = self._take_prefix_ops()
         try:
             req = worker_pb2.RunOpsRequest(session_id=self.session_id, ops=ops, free_handles=free_handles)
             self._stub.RunOps(req, timeout=self._timeout)
         except BaseException:
-            if not self._closed:
-                for op in ops:
-                    self._pending_frees.extend(int(h) for h in op.free_handles)
-                self._pending_frees.extend(free_handles)
+            self._restore_pending_frees(ops, free_handles)
             raise
 
     def enqueue_free(self, handle: int) -> None:
@@ -1865,19 +1875,18 @@ class RemoteSession:
 
     def call_function(self, handle: int, input_handles: Sequence[int]) -> list[RemoteTensor]:
         self._require_open(flush=False)
-        self.flush_ops()
-        free_handles = self._drain(self._pending_frees)
+        prefix_ops, free_handles = self._take_prefix_ops()
         try:
             req = worker_pb2.CallFunctionRequest(
                 session_id=self.session_id,
                 handle=handle,
                 input_handles=list(input_handles),
                 free_handles=free_handles,
+                prefix_ops=prefix_ops,
             )
             resp = self._stub.CallFunction(req, timeout=self._timeout)
         except BaseException:
-            if free_handles and not self._closed:
-                self._pending_frees.extend(free_handles)
+            self._restore_pending_frees(prefix_ops, free_handles)
             raise
         return [RemoteTensor.from_meta(self, meta) for meta in resp.outputs]
 
@@ -1935,10 +1944,20 @@ class RemoteSession:
         return tensor
 
     def get_tensor(self, tensor: RemoteTensor) -> torch.Tensor:
-        self._require_open()
-        self.flush_ops()
+        self._require_open(flush=False)
         self.abort_capture("host readback via GetTensor")
-        resp = self._stub.GetTensor(worker_pb2.GetTensorRequest(session_id=self.session_id, handle=tensor.handle), timeout=self._timeout)
+        prefix_ops, free_handles = self._take_prefix_ops()
+        try:
+            req = worker_pb2.GetTensorRequest(
+                session_id=self.session_id,
+                handle=tensor.handle,
+                prefix_ops=prefix_ops,
+                free_handles=free_handles,
+            )
+            resp = self._stub.GetTensor(req, timeout=self._timeout)
+        except BaseException:
+            self._restore_pending_frees(prefix_ops, free_handles)
+            raise
         return worker_server.bytes_to_tensor(resp.data, list(resp.tensor.shape), resp.tensor.dtype, torch.device("cpu"))
 
     def sync(self, wait: bool = True) -> None:

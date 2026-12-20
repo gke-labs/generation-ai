@@ -3068,6 +3068,170 @@ class TestWorkerServicerGRPC(unittest.TestCase):
         self.assertEqual(ok_resp.results[0].tensor.handle, h_ok)
         torch.testing.assert_close(self._get_tensor(sid, h_ok), x + x)
 
+    def test_call_function_and_get_tensor_prefix_ops(self) -> None:
+        sid = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+        session = self.servicer._sessions[sid]  # pyright: ignore[reportPrivateUsage]
+        x = torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch.float32)
+        h_x = self._put_tensor(sid, x).handle
+        h_tmp = self._put_tensor(sid, torch.tensor([10.0, 10.0, 10.0, 10.0], dtype=torch.float32)).handle
+        with session.lock:
+            h_ro = session.store_tensor(x.clone(), read_only=True).handle
+            h_prot = session.store_tensor(x.clone(), read_only=True).handle
+            session.protected_handles.add(h_prot)
+
+        # Define f(t) = t * 2.0.
+        fn_h = self.stub.DefineFunction(
+            worker_pb2.DefineFunctionRequest(
+                session_id=sid,
+                name="double",
+                num_inputs=1,
+                ops=[
+                    worker_pb2.FunctionOp(
+                        op="aten.mul.Scalar",
+                        args=[worker_pb2.OpArg(value_slot=0), worker_pb2.OpArg(float_val=2.0)],
+                    )
+                ],
+                output_slots=[1],
+            )
+        ).handle
+
+        # 1. CallFunction runs chained prefix_ops (with client handles + mid-batch free) before resolving inputs.
+        h_dead = self._put_tensor(sid, torch.tensor([1.0, 1.0, 1.0, 1.0], dtype=torch.float32)).handle
+        h_mid = (1 << 63) | 101
+        h_arg = (1 << 63) | 102
+        call_resp = self.stub.CallFunction(
+            worker_pb2.CallFunctionRequest(
+                session_id=sid,
+                handle=fn_h,
+                input_handles=[h_arg],
+                prefix_ops=[
+                    worker_pb2.BatchOp(
+                        op="aten.add.Tensor",
+                        args=[worker_pb2.OpArg(tensor_handle=h_x), worker_pb2.OpArg(tensor_handle=h_dead)],
+                        output_handles=[h_mid],
+                    ),
+                    worker_pb2.BatchOp(
+                        op="aten.add.Tensor",
+                        args=[worker_pb2.OpArg(tensor_handle=h_mid), worker_pb2.OpArg(tensor_handle=h_tmp)],
+                        free_handles=[h_dead],
+                        output_handles=[h_arg],
+                    ),
+                ],
+                free_handles=[h_tmp, h_mid, h_arg],
+            )
+        )
+        self.assertEqual(len(call_resp.outputs), 1)
+        h_fn_out = call_resp.outputs[0].handle
+        for freed in (h_dead, h_tmp, h_mid, h_arg):
+            self.assertNotIn(freed, session.tensor_handles())
+
+        # 2. GetTensor runs prefix_ops before readback and drops free_handles (including readback handle) after.
+        h_final = (1 << 63) | 103
+        get_resp = self.stub.GetTensor(
+            worker_pb2.GetTensorRequest(
+                session_id=sid,
+                handle=h_final,
+                prefix_ops=[
+                    worker_pb2.BatchOp(
+                        op="aten.add.Scalar",
+                        args=[worker_pb2.OpArg(tensor_handle=h_fn_out), worker_pb2.OpArg(float_val=3.0)],
+                        output_handles=[h_final],
+                    )
+                ],
+                free_handles=[h_fn_out, h_final],
+            )
+        )
+        got = worker_server.bytes_to_tensor(
+            get_resp.data, list(get_resp.tensor.shape), get_resp.tensor.dtype, torch.device("cpu")
+        )
+        torch.testing.assert_close(got, ((x + 1.0) + 10.0) * 2.0 + 3.0)
+        self.assertNotIn(h_fn_out, session.tensor_handles())
+        self.assertNotIn(h_final, session.tensor_handles())
+
+        # 3. Prefix op read-only violation aborts without invoking CallFunction or freeing request.free_handles.
+        h_keep = self._put_tensor(sid, x).handle
+        h_leak = (1 << 63) | 104
+        with self.assertRaises(grpc.RpcError) as err_ctx:
+            self.stub.CallFunction(
+                worker_pb2.CallFunctionRequest(
+                    session_id=sid,
+                    handle=fn_h,
+                    input_handles=[h_x],
+                    prefix_ops=[
+                        worker_pb2.BatchOp(
+                            op="aten.add_.Tensor",
+                            args=[worker_pb2.OpArg(tensor_handle=h_ro), worker_pb2.OpArg(tensor_handle=h_x)],
+                            output_handles=[h_leak],
+                        )
+                    ],
+                    free_handles=[h_keep],
+                )
+            )
+        self.assertEqual(err_ctx.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+        self.assertIn("prefix_op[0] (aten.add_.Tensor)", err_ctx.exception.details() or "")
+        self.assertIn(h_keep, session.tensor_handles())
+        self.assertNotIn(h_leak, session.tensor_handles())
+        torch.testing.assert_close(self._get_tensor(sid, h_ro), x)
+
+        # 4. Prefix ops commit before protected free_handles or CallFunction metadata rejections.
+        h_get_ok = (1 << 63) | 105
+        with self.assertRaises(grpc.RpcError) as err_ctx:
+            self.stub.GetTensor(
+                worker_pb2.GetTensorRequest(
+                    session_id=sid,
+                    handle=h_x,
+                    prefix_ops=[
+                        worker_pb2.BatchOp(
+                            op="aten.add.Scalar",
+                            args=[worker_pb2.OpArg(tensor_handle=h_x), worker_pb2.OpArg(float_val=1.0)],
+                            output_handles=[h_get_ok],
+                        )
+                    ],
+                    free_handles=[h_prot],
+                )
+            )
+        self.assertEqual(err_ctx.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+        self.assertIn(h_prot, session.tensor_handles())
+        torch.testing.assert_close(self._get_tensor(sid, h_get_ok), x + 1.0)
+
+        h_call_ok = (1 << 63) | 106
+        with self.assertRaises(grpc.RpcError) as err_ctx:
+            self.stub.CallFunction(
+                worker_pb2.CallFunctionRequest(
+                    session_id=sid,
+                    handle=999999,
+                    input_handles=[h_x],
+                    prefix_ops=[
+                        worker_pb2.BatchOp(
+                            op="aten.add.Scalar",
+                            args=[worker_pb2.OpArg(tensor_handle=h_x), worker_pb2.OpArg(float_val=2.0)],
+                            output_handles=[h_call_ok],
+                        )
+                    ],
+                )
+            )
+        self.assertEqual(err_ctx.exception.code(), grpc.StatusCode.NOT_FOUND)
+        torch.testing.assert_close(self._get_tensor(sid, h_call_ok), x + 2.0)
+
+        h_arity_ok = (1 << 63) | 107
+        with self.assertRaises(grpc.RpcError) as err_ctx:
+            self.stub.CallFunction(
+                worker_pb2.CallFunctionRequest(
+                    session_id=sid,
+                    handle=fn_h,
+                    input_handles=[h_x, h_x],
+                    prefix_ops=[
+                        worker_pb2.BatchOp(
+                            op="aten.add.Scalar",
+                            args=[worker_pb2.OpArg(tensor_handle=h_x), worker_pb2.OpArg(float_val=3.0)],
+                            output_handles=[h_arity_ok],
+                        )
+                    ],
+                )
+            )
+        self.assertEqual(err_ctx.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
+        torch.testing.assert_close(self._get_tensor(sid, h_arity_ok), x + 3.0)
+
 
 @unittest.skipUnless(_has_torch, "requires torch")
 class TestWorkerServicerXLA(unittest.TestCase):

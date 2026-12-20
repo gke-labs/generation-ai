@@ -281,6 +281,15 @@ message GetTensorRequest {
   string session_id = 1;
   // Handle identifies the tensor to download.
   uint64 handle = 2;
+  // PrefixOps is an optional ordered sequence of operators that the worker
+  // executes before checking FreeHandles or reading back Handle. Each op runs
+  // with the same handle validation, read-only guards, and client-assigned
+  // output handle rules as RunOpsRequest, and completed prefix ops remain
+  // committed in the session if Handle lookup or FreeHandles validation fails.
+  repeated BatchOp prefix_ops = 3;
+  // FreeHandles lists session tensor handles to drop after PrefixOps and
+  // Handle readback succeed, enabling batched cleanup without an extra RPC.
+  repeated uint64 free_handles = 4;
 }
 
 // GetTensorResponse returns the downloaded tensor metadata and raw bytes.
@@ -390,7 +399,8 @@ message RunOpResponse {
   OpResult result = 1;
 }
 
-// BatchOp describes one operator invocation inside a RunOpsRequest batch.
+// BatchOp describes one operator invocation inside a RunOpsRequest batch or a
+// prefix_ops list on CallFunctionRequest or GetTensorRequest.
 message BatchOp {
   // Op is the operator name under torch.ops.aten or torch.ops.vxpu (for
   // example "aten.mm.default", "aten.add.Tensor", or
@@ -524,6 +534,13 @@ message CallFunctionRequest {
   // FreeHandles lists tensor handles to drop from the session after the call
   // succeeds, enabling batched cleanup without an extra RPC.
   repeated uint64 free_handles = 4;
+  // PrefixOps is an optional ordered sequence of operators that the worker
+  // executes before validating Handle, InputHandles, or FreeHandles. Each op
+  // runs with the same handle validation, read-only guards, and
+  // client-assigned output handle rules as RunOpsRequest, and completed prefix
+  // ops remain committed in the session if function validation or invocation
+  // fails.
+  repeated BatchOp prefix_ops = 5;
 }
 
 // CallFunctionResponse returns metadata for each output tensor produced by the call.

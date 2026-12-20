@@ -143,12 +143,16 @@ class PutTensorResponse(_message.Message):
     def __init__(self, tensor: _Optional[_Union[TensorMeta, _Mapping[_Any, _Any]]] = ...) -> None: ...
 
 class GetTensorRequest(_message.Message):
-    __slots__ = ("session_id", "handle")
+    __slots__ = ("session_id", "handle", "prefix_ops", "free_handles")
     SESSION_ID_FIELD_NUMBER: _ClassVar[int]
     HANDLE_FIELD_NUMBER: _ClassVar[int]
+    PREFIX_OPS_FIELD_NUMBER: _ClassVar[int]
+    FREE_HANDLES_FIELD_NUMBER: _ClassVar[int]
     session_id: str
     handle: int
-    def __init__(self, session_id: _Optional[str] = ..., handle: _Optional[int] = ...) -> None: ...
+    prefix_ops: _containers.RepeatedCompositeFieldContainer[BatchOp]
+    free_handles: _containers.RepeatedScalarFieldContainer[int]
+    def __init__(self, session_id: _Optional[str] = ..., handle: _Optional[int] = ..., prefix_ops: _Optional[_Iterable[_Union[BatchOp, _Mapping[_Any, _Any]]]] = ..., free_handles: _Optional[_Iterable[int]] = ...) -> None: ...
 
 class GetTensorResponse(_message.Message):
     __slots__ = ("tensor", "data")
@@ -345,16 +349,18 @@ class DefineFunctionResponse(_message.Message):
     def __init__(self, handle: _Optional[int] = ..., name: _Optional[str] = ..., num_inputs: _Optional[int] = ..., num_outputs: _Optional[int] = ...) -> None: ...
 
 class CallFunctionRequest(_message.Message):
-    __slots__ = ("session_id", "handle", "input_handles", "free_handles")
+    __slots__ = ("session_id", "handle", "input_handles", "free_handles", "prefix_ops")
     SESSION_ID_FIELD_NUMBER: _ClassVar[int]
     HANDLE_FIELD_NUMBER: _ClassVar[int]
     INPUT_HANDLES_FIELD_NUMBER: _ClassVar[int]
     FREE_HANDLES_FIELD_NUMBER: _ClassVar[int]
+    PREFIX_OPS_FIELD_NUMBER: _ClassVar[int]
     session_id: str
     handle: int
     input_handles: _containers.RepeatedScalarFieldContainer[int]
     free_handles: _containers.RepeatedScalarFieldContainer[int]
-    def __init__(self, session_id: _Optional[str] = ..., handle: _Optional[int] = ..., input_handles: _Optional[_Iterable[int]] = ..., free_handles: _Optional[_Iterable[int]] = ...) -> None: ...
+    prefix_ops: _containers.RepeatedCompositeFieldContainer[BatchOp]
+    def __init__(self, session_id: _Optional[str] = ..., handle: _Optional[int] = ..., input_handles: _Optional[_Iterable[int]] = ..., free_handles: _Optional[_Iterable[int]] = ..., prefix_ops: _Optional[_Iterable[_Union[BatchOp, _Mapping[_Any, _Any]]]] = ...) -> None: ...
 
 class CallFunctionResponse(_message.Message):
     __slots__ = ("outputs",)

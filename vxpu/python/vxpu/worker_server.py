@@ -1943,6 +1943,51 @@ def _prepare_op(
     )
 
 
+def _prepare_batch_ops(
+    ops: Sequence[worker_pb2.BatchOp],
+    device: torch.device,
+    context: grpc.ServicerContext,
+    *,
+    label_prefix: str = "op",
+) -> list[_PreparedOp]:
+    """Resolves and validates an ordered sequence of BatchOps outside session.lock."""
+    prepared: list[_PreparedOp] = []
+    for op_idx, op_req in enumerate(ops):
+        op_label = f"{label_prefix}[{op_idx}] ({op_req.op})" if op_req.op else f"{label_prefix}[{op_idx}]"
+        try:
+            prepared.append(
+                _prepare_op(
+                    op_req.op,
+                    op_req.args,
+                    op_req.kwargs,
+                    op_req.free_handles,
+                    op_req.output_handles,
+                    device,
+                )
+            )
+        except ValueError as e:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"{op_label}: {e}")
+        except RuntimeError as e:
+            context.abort(grpc.StatusCode.FAILED_PRECONDITION, f"{op_label}: {e}")
+    return prepared
+
+
+def _run_prepared_ops(
+    session: _Session,
+    prepared: Sequence[_PreparedOp],
+    context: grpc.ServicerContext,
+    *,
+    label_prefix: str = "op",
+) -> list[worker_pb2.OpResult]:
+    """Executes prepared BatchOps in order under session.lock and returns their encoded results."""
+    return [
+        _run_prepared_op(
+            session, op, context, error_prefix=f"{label_prefix}[{op_idx}] ({op.op_name})"
+        )
+        for op_idx, op in enumerate(prepared)
+    ]
+
+
 def _run_prepared_op(
     session: _Session,
     op: _PreparedOp,
@@ -3801,9 +3846,22 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
     ) -> worker_pb2.GetTensorResponse:
         """Downloads a tensor from the session to host memory as raw bytes."""
         with self._use_session(request.session_id, context) as session:
+            prepared_prefix = (
+                _prepare_batch_ops(
+                    request.prefix_ops, session.device, context, label_prefix="prefix_op"
+                )
+                if request.prefix_ops
+                else []
+            )
             with session.lock:
                 if session.closed:
                     context.abort(grpc.StatusCode.NOT_FOUND, f"session {session.session_id!r} not found")
+                if prepared_prefix:
+                    _run_prepared_ops(session, prepared_prefix, context, label_prefix="prefix_op")
+                if request.free_handles:
+                    _abort_if_protected(
+                        request.free_handles, session.protected_handles, "tensor", context
+                    )
                 handle = int(request.handle)
                 try:
                     with session.pin_handles([handle]):
@@ -3821,6 +3879,8 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                             data = tensor_to_bytes(entry.tensor)
                         finally:
                             entry = None
+                    if request.free_handles:
+                        session.free_handles(list(request.free_handles))
                 except KeyError as e:
                     context.abort(grpc.StatusCode.NOT_FOUND, str(e))
                 except (OSError, RuntimeError) as e:
@@ -3858,26 +3918,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
     ) -> worker_pb2.RunOpsResponse:
         """Executes an ordered batch of aten or vxpu operators under torch.no_grad() in one RPC."""
         with self._use_session(request.session_id, context) as session:
-            prepared: list[_PreparedOp] = []
-            for op_idx, op_req in enumerate(request.ops):
-                op_label = f"op[{op_idx}] ({op_req.op})" if op_req.op else f"op[{op_idx}]"
-                try:
-                    prepared.append(
-                        _prepare_op(
-                            op_req.op,
-                            op_req.args,
-                            op_req.kwargs,
-                            op_req.free_handles,
-                            op_req.output_handles,
-                            session.device,
-                        )
-                    )
-                except ValueError as e:
-                    context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"{op_label}: {e}")
-                except RuntimeError as e:
-                    context.abort(grpc.StatusCode.FAILED_PRECONDITION, f"{op_label}: {e}")
-
-            results: list[worker_pb2.OpResult] = []
+            prepared = _prepare_batch_ops(request.ops, session.device, context)
             with session.lock:
                 if session.closed:
                     context.abort(
@@ -3888,12 +3929,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                     _abort_if_protected(
                         request.free_handles, session.protected_handles, "tensor", context
                     )
-                for op_idx, op in enumerate(prepared):
-                    results.append(
-                        _run_prepared_op(
-                            session, op, context, error_prefix=f"op[{op_idx}] ({op.op_name})"
-                        )
-                    )
+                results = _run_prepared_ops(session, prepared, context)
                 if request.free_handles:
                     try:
                         session.free_handles(list(request.free_handles))
@@ -4015,9 +4051,18 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
     ) -> worker_pb2.CallFunctionResponse:
         """Executes a defined, compiled, or serving step function on session tensor handles in one RPC."""
         with self._use_session(request.session_id, context) as session:
+            prepared_prefix = (
+                _prepare_batch_ops(
+                    request.prefix_ops, session.device, context, label_prefix="prefix_op"
+                )
+                if request.prefix_ops
+                else []
+            )
             with session.lock:
                 if session.closed:
                     context.abort(grpc.StatusCode.NOT_FOUND, f"session {session.session_id!r} not found")
+                if prepared_prefix:
+                    _run_prepared_ops(session, prepared_prefix, context, label_prefix="prefix_op")
                 fn = session.functions.get(int(request.handle))
                 if fn is None:
                     context.abort(
