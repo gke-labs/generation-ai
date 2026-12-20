@@ -1914,6 +1914,75 @@ class TestRemoteFrontend(unittest.TestCase):
                 self.assertNotIn(dead1_h, sess._pending_frees)  # pyright: ignore[reportPrivateUsage]
                 self.assertNotIn(dead2_h, sess._pending_frees)  # pyright: ignore[reportPrivateUsage]
 
+    def test_put_tensor_skips_flushing_queued_ops(self) -> None:
+        with remote.enable(router=self.addr, device="cpu") as sess:
+            # 1. PutTensor uploads interleaved with queued ops stay queued without
+            #    forcing RunOps flushes and preserve order across in-place mutations and consumers.
+            buf = torch.ones((2,), device="cuda")
+            sess.flush_ops()
+            batches_before = self.servicer.counts["RunOps"]
+            puts_before = self.servicer.counts["PutTensor"]
+            get_prefix_before = self.servicer.piggybacked_prefix_ops["GetTensor"]
+
+            buf.mul_(3.0)
+            direct = sess.put_tensor(torch.tensor([2.0, 4.0]))
+            via_to = torch.tensor([10.0, 20.0]).to("cuda")
+            via_factory = torch.tensor([1.0, 1.0], device="cuda")
+            self.assertEqual(self.servicer.counts["RunOps"], batches_before)
+            self.assertEqual(self.servicer.counts["PutTensor"], puts_before + 3)
+
+            buf.add_(direct)
+            copied = torch.empty((2,), device="cuda")
+            copied.copy_(torch.tensor([100.0, 200.0]))
+            out = (buf * 2.0) + via_to + via_factory + copied + torch.tensor(0.5)
+            self.assertEqual(self.servicer.counts["RunOps"], batches_before)
+            self.assertGreaterEqual(self.servicer.counts["PutTensor"], puts_before + 5)
+
+            torch.testing.assert_close(out.cpu(), torch.tensor([121.5, 235.5]))
+            self.assertEqual(self.servicer.counts["RunOps"], batches_before)
+            self.assertGreaterEqual(self.servicer.piggybacked_prefix_ops["GetTensor"], get_prefix_before + 9)
+
+            # 2. PutTensor still aborts active capture.
+            host_bias = torch.tensor([3.0, 4.0])
+
+            @remote.capture(name="put_inside_capture")
+            def put_step(t: torch.Tensor) -> torch.Tensor:
+                return t + sess.put_tensor(host_bias)
+
+            torch.testing.assert_close(put_step(buf).cpu(), torch.tensor([8.0, 11.0]))
+            self.assertFalse(put_step.captured)
+            self.assertIn("PutTensor", put_step.fallback_reason or "")
+
+            # 3. Pending function frees at the batch limit flush without flushing queued ops.
+            sess.flush_frees()
+            batches_before = self.servicer.counts["RunOps"]
+            fn_frees_before = self.servicer.counts["FreeFunctions"]
+            get_prefix_before = self.servicer.piggybacked_prefix_ops["GetTensor"]
+            queued = buf + 1.0
+            for fn_handle in range(1000, 1065):
+                sess.enqueue_free_function(fn_handle)
+            extra = sess.put_tensor(torch.tensor([2.0, 3.0]))
+            self.assertEqual(self.servicer.counts["RunOps"], batches_before)
+            self.assertEqual(self.servicer.counts["FreeFunctions"], fn_frees_before + 1)
+            torch.testing.assert_close((queued + extra).cpu(), torch.tensor([8.0, 11.0]))
+            self.assertEqual(self.servicer.counts["RunOps"], batches_before)
+            self.assertEqual(self.servicer.piggybacked_prefix_ops["GetTensor"], get_prefix_before + 2)
+
+            # 4. Pending tensor frees at the batch limit flush cleanly while keeping queued ops intact.
+            temps = [buf + float(i) for i in range(65)]
+            sess.flush_ops()
+            piggy_before = self.servicer.piggybacked_frees
+            kept = buf + 5.0
+            del temps
+            gc.collect()
+            uploaded = sess.put_tensor(torch.tensor([1.0, 2.0]))
+            self.assertGreater(self.servicer.piggybacked_frees, piggy_before)
+            self.assertEqual(sess.flush_frees(), 0)
+            torch.testing.assert_close((kept + uploaded).cpu(), torch.tensor([11.0, 14.0]))
+
+        with self.assertRaises(RuntimeError):
+            sess.put_tensor(torch.ones((1,)))
+
 
 @unittest.skipUnless(_has_torch, "requires torch and grpc")
 class TestRemoteFrontendXLA(unittest.TestCase):

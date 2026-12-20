@@ -1387,11 +1387,13 @@ Garbage-collected `RemoteTensor` handles piggyback onto `RunOp`, `RunOps`,
 tensors, allocates conflict-free client handles (`>= 2^63`), and queues
 statically shaped ops for batched execution. The session piggybacks queued ops
 directly onto `CallFunction` and `GetTensor` RPCs. It flushes via `RunOps`
-before data-dependent ops such as `torch.nonzero`, before other session RPCs,
-and whenever the queue reaches its bounded batch ceiling.
-Set `VXPU_SYNC_OPS=1` to bypass queueing and dispatch every op synchronously
-via `RunOp` for debugging. Callers can wrap repeated evaluation or training
-steps with `vxpu.remote.capture` to trace the first step's remote ops into a
+before data-dependent ops such as `torch.nonzero`, before dependent session
+RPCs, and whenever the queue reaches its bounded batch ceiling. Independent
+`PutTensor` uploads allocate fresh server handles and skip flushing queued ops
+unless pending tensor frees reach the free-batch limit. Set `VXPU_SYNC_OPS=1`
+to bypass queueing and dispatch every op synchronously via `RunOp` for
+debugging. Callers can wrap repeated evaluation or training steps with
+`vxpu.remote.capture` to trace the first step's remote ops into a
 `TensorWorker.DefineFunction` DAG. Subsequent matching calls replay through a
 single `CallFunction` RPC that also piggybacks queued eager ops and pending
 tensor frees.
