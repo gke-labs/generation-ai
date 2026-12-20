@@ -107,6 +107,14 @@ service TensorWorker {
   // ShardTensor applies an XLA SPMD partition specification to a tensor handle
   // in an active multi-chip SPMD session.
   rpc ShardTensor(ShardTensorRequest) returns (ShardTensorResponse);
+
+  // TensorStream opens a bidirectional imperative execution stream bound to an
+  // active session. Clients open the stream with StreamOpen, then pipeline
+  // operator interning, client-handle tensor uploads, operator executions,
+  // compiled function calls, and handle frees without per-op replies.
+  // StreamGetTensor and StreamSync act as ordered synchronization points that
+  // emit replies after all prior frames complete.
+  rpc TensorStream(stream StreamRequest) returns (stream StreamResponse);
 }
 
 // MeshSpec configures an XLA SPMD device mesh for a multi-chip TPU session.
@@ -940,4 +948,221 @@ message ShardTensorResponse {
   // Tensor describes the sharded tensor handle, shape, dtype, stride, and
   // read-only status.
   TensorMeta tensor = 1;
+}
+
+// StreamOpen binds a TensorStream RPC to an active worker session. Clients must
+// send StreamOpen as the first frame on the stream, and the worker rejects any
+// subsequent StreamOpen frame.
+message StreamOpen {
+  // SessionId identifies the active TensorWorker session bound to this stream.
+  string session_id = 1;
+}
+
+// StreamInternOp registers a stream-scoped numeric alias for an operator name
+// so later StreamRunOp frames can reference OpId instead of repeating strings.
+// It produces no reply frame on success.
+message StreamInternOp {
+  // OpId is a client-chosen non-zero identifier for this operator within the
+  // current stream. Re-registering an existing OpId with a different OpName is
+  // rejected as INVALID_ARGUMENT.
+  uint32 op_id = 1;
+  // OpName is the operator name under torch.ops.aten or torch.ops.vxpu, such
+  // as "aten.add.Tensor" or "vxpu.fused_add_rmsnorm.default".
+  string op_name = 2;
+}
+
+// StreamPutTensor uploads a contiguous tensor into the session under a
+// client-assigned handle from the upper half of uint64 (>= 2^63). It produces
+// no reply frame on success.
+message StreamPutTensor {
+  // Handle is the client-assigned tensor handle (>= 2^63). It must not collide
+  // with any live or protected handle in the session.
+  uint64 handle = 1;
+  // Shape lists the size of each dimension; empty denotes a 0-D scalar tensor.
+  repeated int64 shape = 2;
+  // Dtype is the canonical PyTorch dtype name without the "torch." prefix.
+  string dtype = 3;
+  // Data holds contiguous little-endian raw bytes matching Shape and Dtype.
+  bytes data = 4;
+  // PartitionSpec optionally applies an XLA SPMD partition specification to the
+  // uploaded tensor in a multi-chip SPMD session. Leave it empty to skip
+  // sharding.
+  repeated string partition_spec = 5;
+}
+
+// StreamRunOp executes one torch.ops.aten or torch.ops.vxpu operator under
+// torch.no_grad() on the bound session. It produces no reply frame on success.
+message StreamRunOp {
+  // Target selects either a previously interned operator ID or an inline
+  // operator name.
+  oneof target {
+    // OpId references a non-zero operator ID registered by an earlier
+    // StreamInternOp frame on this stream.
+    uint32 op_id = 1;
+    // Op names an operator under torch.ops.aten or torch.ops.vxpu directly
+    // without prior interning.
+    string op = 2;
+  }
+  // Args are the positional arguments passed to the operator.
+  repeated OpArg args = 3;
+  // Kwargs are the keyword arguments passed to the operator.
+  repeated NamedOpArg kwargs = 4;
+  // OutputHandles assigns client handle IDs (>= 2^63) to returned tensors in
+  // depth-first traversal order of the operator's return value. When non-empty,
+  // every handle must be >= 2^63, unique within the op, and unused in the
+  // session after applying FreeHandles, and its length must equal the number of
+  // returned tensors. When empty, the worker discards any returned tensor
+  // references without allocating handles, which avoids temporary handles for
+  // in-place and out-variant operators.
+  repeated uint64 output_handles = 5;
+  // FreeHandles lists session tensor handles to drop before executing this
+  // operator.
+  repeated uint64 free_handles = 6;
+}
+
+// StreamRunOpsBatch executes an ordered sequence of StreamRunOp entries in one
+// stream frame to amortize framing and lock overhead. It produces no reply
+// frame on success.
+message StreamRunOpsBatch {
+  // Ops is the ordered sequence of operators to execute.
+  repeated StreamRunOp ops = 1;
+  // FreeHandles lists session tensor handles to drop after all ops in the batch
+  // complete.
+  repeated uint64 free_handles = 2;
+}
+
+// StreamFreeHandles releases one or more tensor handles owned by the bound
+// session. Unknown handles are ignored, protected handles are rejected with
+// FAILED_PRECONDITION, and no reply frame is emitted on success.
+message StreamFreeHandles {
+  // Handles lists the session tensor handles to release.
+  repeated uint64 handles = 1;
+}
+
+// StreamCallFunction invokes a defined op-graph function or loaded compiled
+// package function over session tensor handles and binds each output tensor to
+// a client-assigned handle (>= 2^63). It produces no reply frame on success.
+message StreamCallFunction {
+  // FunctionHandle identifies the function registered in the bound session.
+  uint64 function_handle = 1;
+  // InputHandles lists the session tensor handles bound to the function's
+  // positional inputs. Its length must match the function's num_inputs.
+  repeated uint64 input_handles = 2;
+  // OutputHandles assigns client handle IDs (>= 2^63) to the function's output
+  // tensors in declared output order. Its length must match the function's
+  // num_outputs, and every handle must be >= 2^63, unique within the call, and
+  // unused in the session.
+  repeated uint64 output_handles = 3;
+  // FreeHandles lists session tensor handles to drop after the function call
+  // succeeds.
+  repeated uint64 free_handles = 4;
+}
+
+// StreamGetTensor is an ordered synchronization point that flushes all prior
+// frames on the stream and reads a session tensor back to the client in a
+// StreamGetTensorReply frame.
+message StreamGetTensor {
+  // RequestId is a client-chosen correlation ID echoed in StreamGetTensorReply
+  // or StreamErrorReply.
+  uint64 request_id = 1;
+  // Handle identifies the session tensor to download.
+  uint64 handle = 2;
+}
+
+// StreamSync is an ordered synchronization point that flushes all prior frames
+// on the stream, runs the session's device synchronization barrier, and emits a
+// StreamSyncReply frame.
+message StreamSync {
+  // RequestId is a client-chosen correlation ID echoed in StreamSyncReply or
+  // StreamErrorReply.
+  uint64 request_id = 1;
+  // Wait controls whether StreamSync blocks until queued device work completes.
+  // When unset or true, StreamSync blocks until device completion. When false,
+  // StreamSync issues a non-blocking step barrier such as
+  // torch_xla.sync(wait=False) on XLA/TPU.
+  optional bool wait = 2;
+}
+
+// StreamRequest carries one client-to-server frame on a TensorStream RPC.
+message StreamRequest {
+  // Frame selects the stream operation to execute in arrival order.
+  oneof frame {
+    // OpenStream binds the stream to an active session. It must be frame 0.
+    StreamOpen open_stream = 1;
+    // InternOp registers an op_id alias for an operator name on this stream.
+    StreamInternOp intern_op = 2;
+    // PutTensor uploads a host tensor under a client-assigned handle.
+    StreamPutTensor put_tensor = 3;
+    // RunOp executes one operator without emitting a reply frame.
+    StreamRunOp run_op = 4;
+    // RunOpsBatch executes a batch of operators in one frame without a reply.
+    StreamRunOpsBatch run_ops_batch = 5;
+    // FreeHandles releases session tensor handles without a reply frame.
+    StreamFreeHandles free_handles = 6;
+    // CallFunction invokes a session function with client-assigned outputs.
+    StreamCallFunction call_function = 7;
+    // GetTensor flushes prior frames and replies with the tensor metadata and bytes.
+    StreamGetTensor get_tensor = 8;
+    // Sync flushes prior frames, runs a device barrier, and replies with StreamSyncReply.
+    StreamSync sync = 9;
+  }
+}
+
+// StreamOpened confirms that TensorStream bound to the requested session.
+message StreamOpened {
+  // SessionId echoes the bound session ID.
+  string session_id = 1;
+  // Device names the PyTorch device assigned to the bound session.
+  string device = 2;
+}
+
+// StreamGetTensorReply returns the metadata and contiguous raw bytes for a
+// StreamGetTensor synchronization point.
+message StreamGetTensorReply {
+  // RequestId echoes StreamGetTensor.request_id.
+  uint64 request_id = 1;
+  // Tensor describes the downloaded tensor's handle, shape, dtype, stride, and
+  // read-only status.
+  TensorMeta tensor = 2;
+  // Data holds the contiguous little-endian raw bytes of the tensor.
+  bytes data = 3;
+}
+
+// StreamSyncReply confirms that a StreamSync barrier completed after all prior
+// frames on the stream.
+message StreamSyncReply {
+  // RequestId echoes StreamSync.request_id.
+  uint64 request_id = 1;
+}
+
+// StreamErrorReply reports a structured failure for the first failing frame on
+// a TensorStream before the server closes the stream cleanly.
+message StreamErrorReply {
+  // RequestId echoes the failing StreamGetTensor or StreamSync request_id, or 0
+  // when a fire-and-forget frame or OpenStream failed.
+  uint64 request_id = 1;
+  // FrameIndex is the zero-based sequence index of the failing StreamRequest
+  // frame on this stream, with StreamOpen at index 0.
+  uint64 frame_index = 2;
+  // Code is the canonical gRPC status code integer, such as 3 for
+  // INVALID_ARGUMENT, 5 for NOT_FOUND, 9 for FAILED_PRECONDITION, or 13 for
+  // INTERNAL.
+  int32 code = 3;
+  // Message describes why the frame failed.
+  string message = 4;
+}
+
+// StreamResponse carries one server-to-client frame on a TensorStream RPC.
+message StreamResponse {
+  // Frame selects the server reply payload.
+  oneof frame {
+    // StreamOpened confirms that the stream bound to the requested session.
+    StreamOpened stream_opened = 1;
+    // GetTensorReply returns the result of a StreamGetTensor sync point.
+    StreamGetTensorReply get_tensor_reply = 2;
+    // SyncReply confirms completion of a StreamSync sync point.
+    StreamSyncReply sync_reply = 3;
+    // ErrorReply reports a structured failure before the server closes the stream.
+    StreamErrorReply error_reply = 4;
+  }
 }

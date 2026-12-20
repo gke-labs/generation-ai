@@ -4171,6 +4171,1213 @@ func (x *ShardTensorResponse) GetTensor() *TensorMeta {
 	return nil
 }
 
+// StreamOpen binds a TensorStream RPC to an active worker session. Clients must
+// send StreamOpen as the first frame on the stream, and the worker rejects any
+// subsequent StreamOpen frame.
+type StreamOpen struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// SessionId identifies the active TensorWorker session bound to this stream.
+	SessionId     string `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *StreamOpen) Reset() {
+	*x = StreamOpen{}
+	mi := &file_proto_worker_proto_msgTypes[54]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *StreamOpen) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*StreamOpen) ProtoMessage() {}
+
+func (x *StreamOpen) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_worker_proto_msgTypes[54]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use StreamOpen.ProtoReflect.Descriptor instead.
+func (*StreamOpen) Descriptor() ([]byte, []int) {
+	return file_proto_worker_proto_rawDescGZIP(), []int{54}
+}
+
+func (x *StreamOpen) GetSessionId() string {
+	if x != nil {
+		return x.SessionId
+	}
+	return ""
+}
+
+// StreamInternOp registers a stream-scoped numeric alias for an operator name
+// so later StreamRunOp frames can reference OpId instead of repeating strings.
+// It produces no reply frame on success.
+type StreamInternOp struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// OpId is a client-chosen non-zero identifier for this operator within the
+	// current stream. Re-registering an existing OpId with a different OpName is
+	// rejected as INVALID_ARGUMENT.
+	OpId uint32 `protobuf:"varint,1,opt,name=op_id,json=opId,proto3" json:"op_id,omitempty"`
+	// OpName is the operator name under torch.ops.aten or torch.ops.vxpu, such
+	// as "aten.add.Tensor" or "vxpu.fused_add_rmsnorm.default".
+	OpName        string `protobuf:"bytes,2,opt,name=op_name,json=opName,proto3" json:"op_name,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *StreamInternOp) Reset() {
+	*x = StreamInternOp{}
+	mi := &file_proto_worker_proto_msgTypes[55]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *StreamInternOp) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*StreamInternOp) ProtoMessage() {}
+
+func (x *StreamInternOp) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_worker_proto_msgTypes[55]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use StreamInternOp.ProtoReflect.Descriptor instead.
+func (*StreamInternOp) Descriptor() ([]byte, []int) {
+	return file_proto_worker_proto_rawDescGZIP(), []int{55}
+}
+
+func (x *StreamInternOp) GetOpId() uint32 {
+	if x != nil {
+		return x.OpId
+	}
+	return 0
+}
+
+func (x *StreamInternOp) GetOpName() string {
+	if x != nil {
+		return x.OpName
+	}
+	return ""
+}
+
+// StreamPutTensor uploads a contiguous tensor into the session under a
+// client-assigned handle from the upper half of uint64 (>= 2^63). It produces
+// no reply frame on success.
+type StreamPutTensor struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Handle is the client-assigned tensor handle (>= 2^63). It must not collide
+	// with any live or protected handle in the session.
+	Handle uint64 `protobuf:"varint,1,opt,name=handle,proto3" json:"handle,omitempty"`
+	// Shape lists the size of each dimension; empty denotes a 0-D scalar tensor.
+	Shape []int64 `protobuf:"varint,2,rep,packed,name=shape,proto3" json:"shape,omitempty"`
+	// Dtype is the canonical PyTorch dtype name without the "torch." prefix.
+	Dtype string `protobuf:"bytes,3,opt,name=dtype,proto3" json:"dtype,omitempty"`
+	// Data holds contiguous little-endian raw bytes matching Shape and Dtype.
+	Data []byte `protobuf:"bytes,4,opt,name=data,proto3" json:"data,omitempty"`
+	// PartitionSpec optionally applies an XLA SPMD partition specification to the
+	// uploaded tensor in a multi-chip SPMD session. Leave it empty to skip
+	// sharding.
+	PartitionSpec []string `protobuf:"bytes,5,rep,name=partition_spec,json=partitionSpec,proto3" json:"partition_spec,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *StreamPutTensor) Reset() {
+	*x = StreamPutTensor{}
+	mi := &file_proto_worker_proto_msgTypes[56]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *StreamPutTensor) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*StreamPutTensor) ProtoMessage() {}
+
+func (x *StreamPutTensor) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_worker_proto_msgTypes[56]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use StreamPutTensor.ProtoReflect.Descriptor instead.
+func (*StreamPutTensor) Descriptor() ([]byte, []int) {
+	return file_proto_worker_proto_rawDescGZIP(), []int{56}
+}
+
+func (x *StreamPutTensor) GetHandle() uint64 {
+	if x != nil {
+		return x.Handle
+	}
+	return 0
+}
+
+func (x *StreamPutTensor) GetShape() []int64 {
+	if x != nil {
+		return x.Shape
+	}
+	return nil
+}
+
+func (x *StreamPutTensor) GetDtype() string {
+	if x != nil {
+		return x.Dtype
+	}
+	return ""
+}
+
+func (x *StreamPutTensor) GetData() []byte {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+func (x *StreamPutTensor) GetPartitionSpec() []string {
+	if x != nil {
+		return x.PartitionSpec
+	}
+	return nil
+}
+
+// StreamRunOp executes one torch.ops.aten or torch.ops.vxpu operator under
+// torch.no_grad() on the bound session. It produces no reply frame on success.
+type StreamRunOp struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Target selects either a previously interned operator ID or an inline
+	// operator name.
+	//
+	// Types that are valid to be assigned to Target:
+	//
+	//	*StreamRunOp_OpId
+	//	*StreamRunOp_Op
+	Target isStreamRunOp_Target `protobuf_oneof:"target"`
+	// Args are the positional arguments passed to the operator.
+	Args []*OpArg `protobuf:"bytes,3,rep,name=args,proto3" json:"args,omitempty"`
+	// Kwargs are the keyword arguments passed to the operator.
+	Kwargs []*NamedOpArg `protobuf:"bytes,4,rep,name=kwargs,proto3" json:"kwargs,omitempty"`
+	// OutputHandles assigns client handle IDs (>= 2^63) to returned tensors in
+	// depth-first traversal order of the operator's return value. When non-empty,
+	// every handle must be >= 2^63, unique within the op, and unused in the
+	// session after applying FreeHandles, and its length must equal the number of
+	// returned tensors. When empty, the worker discards any returned tensor
+	// references without allocating handles, which avoids temporary handles for
+	// in-place and out-variant operators.
+	OutputHandles []uint64 `protobuf:"varint,5,rep,packed,name=output_handles,json=outputHandles,proto3" json:"output_handles,omitempty"`
+	// FreeHandles lists session tensor handles to drop before executing this
+	// operator.
+	FreeHandles   []uint64 `protobuf:"varint,6,rep,packed,name=free_handles,json=freeHandles,proto3" json:"free_handles,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *StreamRunOp) Reset() {
+	*x = StreamRunOp{}
+	mi := &file_proto_worker_proto_msgTypes[57]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *StreamRunOp) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*StreamRunOp) ProtoMessage() {}
+
+func (x *StreamRunOp) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_worker_proto_msgTypes[57]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use StreamRunOp.ProtoReflect.Descriptor instead.
+func (*StreamRunOp) Descriptor() ([]byte, []int) {
+	return file_proto_worker_proto_rawDescGZIP(), []int{57}
+}
+
+func (x *StreamRunOp) GetTarget() isStreamRunOp_Target {
+	if x != nil {
+		return x.Target
+	}
+	return nil
+}
+
+func (x *StreamRunOp) GetOpId() uint32 {
+	if x != nil {
+		if x, ok := x.Target.(*StreamRunOp_OpId); ok {
+			return x.OpId
+		}
+	}
+	return 0
+}
+
+func (x *StreamRunOp) GetOp() string {
+	if x != nil {
+		if x, ok := x.Target.(*StreamRunOp_Op); ok {
+			return x.Op
+		}
+	}
+	return ""
+}
+
+func (x *StreamRunOp) GetArgs() []*OpArg {
+	if x != nil {
+		return x.Args
+	}
+	return nil
+}
+
+func (x *StreamRunOp) GetKwargs() []*NamedOpArg {
+	if x != nil {
+		return x.Kwargs
+	}
+	return nil
+}
+
+func (x *StreamRunOp) GetOutputHandles() []uint64 {
+	if x != nil {
+		return x.OutputHandles
+	}
+	return nil
+}
+
+func (x *StreamRunOp) GetFreeHandles() []uint64 {
+	if x != nil {
+		return x.FreeHandles
+	}
+	return nil
+}
+
+type isStreamRunOp_Target interface {
+	isStreamRunOp_Target()
+}
+
+type StreamRunOp_OpId struct {
+	// OpId references a non-zero operator ID registered by an earlier
+	// StreamInternOp frame on this stream.
+	OpId uint32 `protobuf:"varint,1,opt,name=op_id,json=opId,proto3,oneof"`
+}
+
+type StreamRunOp_Op struct {
+	// Op names an operator under torch.ops.aten or torch.ops.vxpu directly
+	// without prior interning.
+	Op string `protobuf:"bytes,2,opt,name=op,proto3,oneof"`
+}
+
+func (*StreamRunOp_OpId) isStreamRunOp_Target() {}
+
+func (*StreamRunOp_Op) isStreamRunOp_Target() {}
+
+// StreamRunOpsBatch executes an ordered sequence of StreamRunOp entries in one
+// stream frame to amortize framing and lock overhead. It produces no reply
+// frame on success.
+type StreamRunOpsBatch struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Ops is the ordered sequence of operators to execute.
+	Ops []*StreamRunOp `protobuf:"bytes,1,rep,name=ops,proto3" json:"ops,omitempty"`
+	// FreeHandles lists session tensor handles to drop after all ops in the batch
+	// complete.
+	FreeHandles   []uint64 `protobuf:"varint,2,rep,packed,name=free_handles,json=freeHandles,proto3" json:"free_handles,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *StreamRunOpsBatch) Reset() {
+	*x = StreamRunOpsBatch{}
+	mi := &file_proto_worker_proto_msgTypes[58]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *StreamRunOpsBatch) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*StreamRunOpsBatch) ProtoMessage() {}
+
+func (x *StreamRunOpsBatch) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_worker_proto_msgTypes[58]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use StreamRunOpsBatch.ProtoReflect.Descriptor instead.
+func (*StreamRunOpsBatch) Descriptor() ([]byte, []int) {
+	return file_proto_worker_proto_rawDescGZIP(), []int{58}
+}
+
+func (x *StreamRunOpsBatch) GetOps() []*StreamRunOp {
+	if x != nil {
+		return x.Ops
+	}
+	return nil
+}
+
+func (x *StreamRunOpsBatch) GetFreeHandles() []uint64 {
+	if x != nil {
+		return x.FreeHandles
+	}
+	return nil
+}
+
+// StreamFreeHandles releases one or more tensor handles owned by the bound
+// session. Unknown handles are ignored, protected handles are rejected with
+// FAILED_PRECONDITION, and no reply frame is emitted on success.
+type StreamFreeHandles struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Handles lists the session tensor handles to release.
+	Handles       []uint64 `protobuf:"varint,1,rep,packed,name=handles,proto3" json:"handles,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *StreamFreeHandles) Reset() {
+	*x = StreamFreeHandles{}
+	mi := &file_proto_worker_proto_msgTypes[59]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *StreamFreeHandles) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*StreamFreeHandles) ProtoMessage() {}
+
+func (x *StreamFreeHandles) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_worker_proto_msgTypes[59]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use StreamFreeHandles.ProtoReflect.Descriptor instead.
+func (*StreamFreeHandles) Descriptor() ([]byte, []int) {
+	return file_proto_worker_proto_rawDescGZIP(), []int{59}
+}
+
+func (x *StreamFreeHandles) GetHandles() []uint64 {
+	if x != nil {
+		return x.Handles
+	}
+	return nil
+}
+
+// StreamCallFunction invokes a defined op-graph function or loaded compiled
+// package function over session tensor handles and binds each output tensor to
+// a client-assigned handle (>= 2^63). It produces no reply frame on success.
+type StreamCallFunction struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// FunctionHandle identifies the function registered in the bound session.
+	FunctionHandle uint64 `protobuf:"varint,1,opt,name=function_handle,json=functionHandle,proto3" json:"function_handle,omitempty"`
+	// InputHandles lists the session tensor handles bound to the function's
+	// positional inputs. Its length must match the function's num_inputs.
+	InputHandles []uint64 `protobuf:"varint,2,rep,packed,name=input_handles,json=inputHandles,proto3" json:"input_handles,omitempty"`
+	// OutputHandles assigns client handle IDs (>= 2^63) to the function's output
+	// tensors in declared output order. Its length must match the function's
+	// num_outputs, and every handle must be >= 2^63, unique within the call, and
+	// unused in the session.
+	OutputHandles []uint64 `protobuf:"varint,3,rep,packed,name=output_handles,json=outputHandles,proto3" json:"output_handles,omitempty"`
+	// FreeHandles lists session tensor handles to drop after the function call
+	// succeeds.
+	FreeHandles   []uint64 `protobuf:"varint,4,rep,packed,name=free_handles,json=freeHandles,proto3" json:"free_handles,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *StreamCallFunction) Reset() {
+	*x = StreamCallFunction{}
+	mi := &file_proto_worker_proto_msgTypes[60]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *StreamCallFunction) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*StreamCallFunction) ProtoMessage() {}
+
+func (x *StreamCallFunction) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_worker_proto_msgTypes[60]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use StreamCallFunction.ProtoReflect.Descriptor instead.
+func (*StreamCallFunction) Descriptor() ([]byte, []int) {
+	return file_proto_worker_proto_rawDescGZIP(), []int{60}
+}
+
+func (x *StreamCallFunction) GetFunctionHandle() uint64 {
+	if x != nil {
+		return x.FunctionHandle
+	}
+	return 0
+}
+
+func (x *StreamCallFunction) GetInputHandles() []uint64 {
+	if x != nil {
+		return x.InputHandles
+	}
+	return nil
+}
+
+func (x *StreamCallFunction) GetOutputHandles() []uint64 {
+	if x != nil {
+		return x.OutputHandles
+	}
+	return nil
+}
+
+func (x *StreamCallFunction) GetFreeHandles() []uint64 {
+	if x != nil {
+		return x.FreeHandles
+	}
+	return nil
+}
+
+// StreamGetTensor is an ordered synchronization point that flushes all prior
+// frames on the stream and reads a session tensor back to the client in a
+// StreamGetTensorReply frame.
+type StreamGetTensor struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// RequestId is a client-chosen correlation ID echoed in StreamGetTensorReply
+	// or StreamErrorReply.
+	RequestId uint64 `protobuf:"varint,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	// Handle identifies the session tensor to download.
+	Handle        uint64 `protobuf:"varint,2,opt,name=handle,proto3" json:"handle,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *StreamGetTensor) Reset() {
+	*x = StreamGetTensor{}
+	mi := &file_proto_worker_proto_msgTypes[61]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *StreamGetTensor) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*StreamGetTensor) ProtoMessage() {}
+
+func (x *StreamGetTensor) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_worker_proto_msgTypes[61]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use StreamGetTensor.ProtoReflect.Descriptor instead.
+func (*StreamGetTensor) Descriptor() ([]byte, []int) {
+	return file_proto_worker_proto_rawDescGZIP(), []int{61}
+}
+
+func (x *StreamGetTensor) GetRequestId() uint64 {
+	if x != nil {
+		return x.RequestId
+	}
+	return 0
+}
+
+func (x *StreamGetTensor) GetHandle() uint64 {
+	if x != nil {
+		return x.Handle
+	}
+	return 0
+}
+
+// StreamSync is an ordered synchronization point that flushes all prior frames
+// on the stream, runs the session's device synchronization barrier, and emits a
+// StreamSyncReply frame.
+type StreamSync struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// RequestId is a client-chosen correlation ID echoed in StreamSyncReply or
+	// StreamErrorReply.
+	RequestId uint64 `protobuf:"varint,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	// Wait controls whether StreamSync blocks until queued device work completes.
+	// When unset or true, StreamSync blocks until device completion. When false,
+	// StreamSync issues a non-blocking step barrier such as
+	// torch_xla.sync(wait=False) on XLA/TPU.
+	Wait          *bool `protobuf:"varint,2,opt,name=wait,proto3,oneof" json:"wait,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *StreamSync) Reset() {
+	*x = StreamSync{}
+	mi := &file_proto_worker_proto_msgTypes[62]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *StreamSync) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*StreamSync) ProtoMessage() {}
+
+func (x *StreamSync) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_worker_proto_msgTypes[62]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use StreamSync.ProtoReflect.Descriptor instead.
+func (*StreamSync) Descriptor() ([]byte, []int) {
+	return file_proto_worker_proto_rawDescGZIP(), []int{62}
+}
+
+func (x *StreamSync) GetRequestId() uint64 {
+	if x != nil {
+		return x.RequestId
+	}
+	return 0
+}
+
+func (x *StreamSync) GetWait() bool {
+	if x != nil && x.Wait != nil {
+		return *x.Wait
+	}
+	return false
+}
+
+// StreamRequest carries one client-to-server frame on a TensorStream RPC.
+type StreamRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Frame selects the stream operation to execute in arrival order.
+	//
+	// Types that are valid to be assigned to Frame:
+	//
+	//	*StreamRequest_OpenStream
+	//	*StreamRequest_InternOp
+	//	*StreamRequest_PutTensor
+	//	*StreamRequest_RunOp
+	//	*StreamRequest_RunOpsBatch
+	//	*StreamRequest_FreeHandles
+	//	*StreamRequest_CallFunction
+	//	*StreamRequest_GetTensor
+	//	*StreamRequest_Sync
+	Frame         isStreamRequest_Frame `protobuf_oneof:"frame"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *StreamRequest) Reset() {
+	*x = StreamRequest{}
+	mi := &file_proto_worker_proto_msgTypes[63]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *StreamRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*StreamRequest) ProtoMessage() {}
+
+func (x *StreamRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_worker_proto_msgTypes[63]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use StreamRequest.ProtoReflect.Descriptor instead.
+func (*StreamRequest) Descriptor() ([]byte, []int) {
+	return file_proto_worker_proto_rawDescGZIP(), []int{63}
+}
+
+func (x *StreamRequest) GetFrame() isStreamRequest_Frame {
+	if x != nil {
+		return x.Frame
+	}
+	return nil
+}
+
+func (x *StreamRequest) GetOpenStream() *StreamOpen {
+	if x != nil {
+		if x, ok := x.Frame.(*StreamRequest_OpenStream); ok {
+			return x.OpenStream
+		}
+	}
+	return nil
+}
+
+func (x *StreamRequest) GetInternOp() *StreamInternOp {
+	if x != nil {
+		if x, ok := x.Frame.(*StreamRequest_InternOp); ok {
+			return x.InternOp
+		}
+	}
+	return nil
+}
+
+func (x *StreamRequest) GetPutTensor() *StreamPutTensor {
+	if x != nil {
+		if x, ok := x.Frame.(*StreamRequest_PutTensor); ok {
+			return x.PutTensor
+		}
+	}
+	return nil
+}
+
+func (x *StreamRequest) GetRunOp() *StreamRunOp {
+	if x != nil {
+		if x, ok := x.Frame.(*StreamRequest_RunOp); ok {
+			return x.RunOp
+		}
+	}
+	return nil
+}
+
+func (x *StreamRequest) GetRunOpsBatch() *StreamRunOpsBatch {
+	if x != nil {
+		if x, ok := x.Frame.(*StreamRequest_RunOpsBatch); ok {
+			return x.RunOpsBatch
+		}
+	}
+	return nil
+}
+
+func (x *StreamRequest) GetFreeHandles() *StreamFreeHandles {
+	if x != nil {
+		if x, ok := x.Frame.(*StreamRequest_FreeHandles); ok {
+			return x.FreeHandles
+		}
+	}
+	return nil
+}
+
+func (x *StreamRequest) GetCallFunction() *StreamCallFunction {
+	if x != nil {
+		if x, ok := x.Frame.(*StreamRequest_CallFunction); ok {
+			return x.CallFunction
+		}
+	}
+	return nil
+}
+
+func (x *StreamRequest) GetGetTensor() *StreamGetTensor {
+	if x != nil {
+		if x, ok := x.Frame.(*StreamRequest_GetTensor); ok {
+			return x.GetTensor
+		}
+	}
+	return nil
+}
+
+func (x *StreamRequest) GetSync() *StreamSync {
+	if x != nil {
+		if x, ok := x.Frame.(*StreamRequest_Sync); ok {
+			return x.Sync
+		}
+	}
+	return nil
+}
+
+type isStreamRequest_Frame interface {
+	isStreamRequest_Frame()
+}
+
+type StreamRequest_OpenStream struct {
+	// OpenStream binds the stream to an active session. It must be frame 0.
+	OpenStream *StreamOpen `protobuf:"bytes,1,opt,name=open_stream,json=openStream,proto3,oneof"`
+}
+
+type StreamRequest_InternOp struct {
+	// InternOp registers an op_id alias for an operator name on this stream.
+	InternOp *StreamInternOp `protobuf:"bytes,2,opt,name=intern_op,json=internOp,proto3,oneof"`
+}
+
+type StreamRequest_PutTensor struct {
+	// PutTensor uploads a host tensor under a client-assigned handle.
+	PutTensor *StreamPutTensor `protobuf:"bytes,3,opt,name=put_tensor,json=putTensor,proto3,oneof"`
+}
+
+type StreamRequest_RunOp struct {
+	// RunOp executes one operator without emitting a reply frame.
+	RunOp *StreamRunOp `protobuf:"bytes,4,opt,name=run_op,json=runOp,proto3,oneof"`
+}
+
+type StreamRequest_RunOpsBatch struct {
+	// RunOpsBatch executes a batch of operators in one frame without a reply.
+	RunOpsBatch *StreamRunOpsBatch `protobuf:"bytes,5,opt,name=run_ops_batch,json=runOpsBatch,proto3,oneof"`
+}
+
+type StreamRequest_FreeHandles struct {
+	// FreeHandles releases session tensor handles without a reply frame.
+	FreeHandles *StreamFreeHandles `protobuf:"bytes,6,opt,name=free_handles,json=freeHandles,proto3,oneof"`
+}
+
+type StreamRequest_CallFunction struct {
+	// CallFunction invokes a session function with client-assigned outputs.
+	CallFunction *StreamCallFunction `protobuf:"bytes,7,opt,name=call_function,json=callFunction,proto3,oneof"`
+}
+
+type StreamRequest_GetTensor struct {
+	// GetTensor flushes prior frames and replies with the tensor metadata and bytes.
+	GetTensor *StreamGetTensor `protobuf:"bytes,8,opt,name=get_tensor,json=getTensor,proto3,oneof"`
+}
+
+type StreamRequest_Sync struct {
+	// Sync flushes prior frames, runs a device barrier, and replies with StreamSyncReply.
+	Sync *StreamSync `protobuf:"bytes,9,opt,name=sync,proto3,oneof"`
+}
+
+func (*StreamRequest_OpenStream) isStreamRequest_Frame() {}
+
+func (*StreamRequest_InternOp) isStreamRequest_Frame() {}
+
+func (*StreamRequest_PutTensor) isStreamRequest_Frame() {}
+
+func (*StreamRequest_RunOp) isStreamRequest_Frame() {}
+
+func (*StreamRequest_RunOpsBatch) isStreamRequest_Frame() {}
+
+func (*StreamRequest_FreeHandles) isStreamRequest_Frame() {}
+
+func (*StreamRequest_CallFunction) isStreamRequest_Frame() {}
+
+func (*StreamRequest_GetTensor) isStreamRequest_Frame() {}
+
+func (*StreamRequest_Sync) isStreamRequest_Frame() {}
+
+// StreamOpened confirms that TensorStream bound to the requested session.
+type StreamOpened struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// SessionId echoes the bound session ID.
+	SessionId string `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	// Device names the PyTorch device assigned to the bound session.
+	Device        string `protobuf:"bytes,2,opt,name=device,proto3" json:"device,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *StreamOpened) Reset() {
+	*x = StreamOpened{}
+	mi := &file_proto_worker_proto_msgTypes[64]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *StreamOpened) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*StreamOpened) ProtoMessage() {}
+
+func (x *StreamOpened) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_worker_proto_msgTypes[64]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use StreamOpened.ProtoReflect.Descriptor instead.
+func (*StreamOpened) Descriptor() ([]byte, []int) {
+	return file_proto_worker_proto_rawDescGZIP(), []int{64}
+}
+
+func (x *StreamOpened) GetSessionId() string {
+	if x != nil {
+		return x.SessionId
+	}
+	return ""
+}
+
+func (x *StreamOpened) GetDevice() string {
+	if x != nil {
+		return x.Device
+	}
+	return ""
+}
+
+// StreamGetTensorReply returns the metadata and contiguous raw bytes for a
+// StreamGetTensor synchronization point.
+type StreamGetTensorReply struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// RequestId echoes StreamGetTensor.request_id.
+	RequestId uint64 `protobuf:"varint,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	// Tensor describes the downloaded tensor's handle, shape, dtype, stride, and
+	// read-only status.
+	Tensor *TensorMeta `protobuf:"bytes,2,opt,name=tensor,proto3" json:"tensor,omitempty"`
+	// Data holds the contiguous little-endian raw bytes of the tensor.
+	Data          []byte `protobuf:"bytes,3,opt,name=data,proto3" json:"data,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *StreamGetTensorReply) Reset() {
+	*x = StreamGetTensorReply{}
+	mi := &file_proto_worker_proto_msgTypes[65]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *StreamGetTensorReply) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*StreamGetTensorReply) ProtoMessage() {}
+
+func (x *StreamGetTensorReply) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_worker_proto_msgTypes[65]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use StreamGetTensorReply.ProtoReflect.Descriptor instead.
+func (*StreamGetTensorReply) Descriptor() ([]byte, []int) {
+	return file_proto_worker_proto_rawDescGZIP(), []int{65}
+}
+
+func (x *StreamGetTensorReply) GetRequestId() uint64 {
+	if x != nil {
+		return x.RequestId
+	}
+	return 0
+}
+
+func (x *StreamGetTensorReply) GetTensor() *TensorMeta {
+	if x != nil {
+		return x.Tensor
+	}
+	return nil
+}
+
+func (x *StreamGetTensorReply) GetData() []byte {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+// StreamSyncReply confirms that a StreamSync barrier completed after all prior
+// frames on the stream.
+type StreamSyncReply struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// RequestId echoes StreamSync.request_id.
+	RequestId     uint64 `protobuf:"varint,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *StreamSyncReply) Reset() {
+	*x = StreamSyncReply{}
+	mi := &file_proto_worker_proto_msgTypes[66]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *StreamSyncReply) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*StreamSyncReply) ProtoMessage() {}
+
+func (x *StreamSyncReply) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_worker_proto_msgTypes[66]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use StreamSyncReply.ProtoReflect.Descriptor instead.
+func (*StreamSyncReply) Descriptor() ([]byte, []int) {
+	return file_proto_worker_proto_rawDescGZIP(), []int{66}
+}
+
+func (x *StreamSyncReply) GetRequestId() uint64 {
+	if x != nil {
+		return x.RequestId
+	}
+	return 0
+}
+
+// StreamErrorReply reports a structured failure for the first failing frame on
+// a TensorStream before the server closes the stream cleanly.
+type StreamErrorReply struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// RequestId echoes the failing StreamGetTensor or StreamSync request_id, or 0
+	// when a fire-and-forget frame or OpenStream failed.
+	RequestId uint64 `protobuf:"varint,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	// FrameIndex is the zero-based sequence index of the failing StreamRequest
+	// frame on this stream, with StreamOpen at index 0.
+	FrameIndex uint64 `protobuf:"varint,2,opt,name=frame_index,json=frameIndex,proto3" json:"frame_index,omitempty"`
+	// Code is the canonical gRPC status code integer, such as 3 for
+	// INVALID_ARGUMENT, 5 for NOT_FOUND, 9 for FAILED_PRECONDITION, or 13 for
+	// INTERNAL.
+	Code int32 `protobuf:"varint,3,opt,name=code,proto3" json:"code,omitempty"`
+	// Message describes why the frame failed.
+	Message       string `protobuf:"bytes,4,opt,name=message,proto3" json:"message,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *StreamErrorReply) Reset() {
+	*x = StreamErrorReply{}
+	mi := &file_proto_worker_proto_msgTypes[67]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *StreamErrorReply) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*StreamErrorReply) ProtoMessage() {}
+
+func (x *StreamErrorReply) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_worker_proto_msgTypes[67]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use StreamErrorReply.ProtoReflect.Descriptor instead.
+func (*StreamErrorReply) Descriptor() ([]byte, []int) {
+	return file_proto_worker_proto_rawDescGZIP(), []int{67}
+}
+
+func (x *StreamErrorReply) GetRequestId() uint64 {
+	if x != nil {
+		return x.RequestId
+	}
+	return 0
+}
+
+func (x *StreamErrorReply) GetFrameIndex() uint64 {
+	if x != nil {
+		return x.FrameIndex
+	}
+	return 0
+}
+
+func (x *StreamErrorReply) GetCode() int32 {
+	if x != nil {
+		return x.Code
+	}
+	return 0
+}
+
+func (x *StreamErrorReply) GetMessage() string {
+	if x != nil {
+		return x.Message
+	}
+	return ""
+}
+
+// StreamResponse carries one server-to-client frame on a TensorStream RPC.
+type StreamResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Frame selects the server reply payload.
+	//
+	// Types that are valid to be assigned to Frame:
+	//
+	//	*StreamResponse_StreamOpened
+	//	*StreamResponse_GetTensorReply
+	//	*StreamResponse_SyncReply
+	//	*StreamResponse_ErrorReply
+	Frame         isStreamResponse_Frame `protobuf_oneof:"frame"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *StreamResponse) Reset() {
+	*x = StreamResponse{}
+	mi := &file_proto_worker_proto_msgTypes[68]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *StreamResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*StreamResponse) ProtoMessage() {}
+
+func (x *StreamResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_worker_proto_msgTypes[68]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use StreamResponse.ProtoReflect.Descriptor instead.
+func (*StreamResponse) Descriptor() ([]byte, []int) {
+	return file_proto_worker_proto_rawDescGZIP(), []int{68}
+}
+
+func (x *StreamResponse) GetFrame() isStreamResponse_Frame {
+	if x != nil {
+		return x.Frame
+	}
+	return nil
+}
+
+func (x *StreamResponse) GetStreamOpened() *StreamOpened {
+	if x != nil {
+		if x, ok := x.Frame.(*StreamResponse_StreamOpened); ok {
+			return x.StreamOpened
+		}
+	}
+	return nil
+}
+
+func (x *StreamResponse) GetGetTensorReply() *StreamGetTensorReply {
+	if x != nil {
+		if x, ok := x.Frame.(*StreamResponse_GetTensorReply); ok {
+			return x.GetTensorReply
+		}
+	}
+	return nil
+}
+
+func (x *StreamResponse) GetSyncReply() *StreamSyncReply {
+	if x != nil {
+		if x, ok := x.Frame.(*StreamResponse_SyncReply); ok {
+			return x.SyncReply
+		}
+	}
+	return nil
+}
+
+func (x *StreamResponse) GetErrorReply() *StreamErrorReply {
+	if x != nil {
+		if x, ok := x.Frame.(*StreamResponse_ErrorReply); ok {
+			return x.ErrorReply
+		}
+	}
+	return nil
+}
+
+type isStreamResponse_Frame interface {
+	isStreamResponse_Frame()
+}
+
+type StreamResponse_StreamOpened struct {
+	// StreamOpened confirms that the stream bound to the requested session.
+	StreamOpened *StreamOpened `protobuf:"bytes,1,opt,name=stream_opened,json=streamOpened,proto3,oneof"`
+}
+
+type StreamResponse_GetTensorReply struct {
+	// GetTensorReply returns the result of a StreamGetTensor sync point.
+	GetTensorReply *StreamGetTensorReply `protobuf:"bytes,2,opt,name=get_tensor_reply,json=getTensorReply,proto3,oneof"`
+}
+
+type StreamResponse_SyncReply struct {
+	// SyncReply confirms completion of a StreamSync sync point.
+	SyncReply *StreamSyncReply `protobuf:"bytes,3,opt,name=sync_reply,json=syncReply,proto3,oneof"`
+}
+
+type StreamResponse_ErrorReply struct {
+	// ErrorReply reports a structured failure before the server closes the stream.
+	ErrorReply *StreamErrorReply `protobuf:"bytes,4,opt,name=error_reply,json=errorReply,proto3,oneof"`
+}
+
+func (*StreamResponse_StreamOpened) isStreamResponse_Frame() {}
+
+func (*StreamResponse_GetTensorReply) isStreamResponse_Frame() {}
+
+func (*StreamResponse_SyncReply) isStreamResponse_Frame() {}
+
+func (*StreamResponse_ErrorReply) isStreamResponse_Frame() {}
+
 var File_proto_worker_proto protoreflect.FileDescriptor
 
 const file_proto_worker_proto_rawDesc = "" +
@@ -4461,7 +5668,89 @@ const file_proto_worker_proto_rawDesc = "" +
 	"\x06handle\x18\x02 \x01(\x04R\x06handle\x12%\n" +
 	"\x0epartition_spec\x18\x03 \x03(\tR\rpartitionSpec\"?\n" +
 	"\x13ShardTensorResponse\x12(\n" +
-	"\x06tensor\x18\x01 \x01(\v2\x10.vxpu.TensorMetaR\x06tensor*\x9c\x01\n" +
+	"\x06tensor\x18\x01 \x01(\v2\x10.vxpu.TensorMetaR\x06tensor\"+\n" +
+	"\n" +
+	"StreamOpen\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\">\n" +
+	"\x0eStreamInternOp\x12\x13\n" +
+	"\x05op_id\x18\x01 \x01(\rR\x04opId\x12\x17\n" +
+	"\aop_name\x18\x02 \x01(\tR\x06opName\"\x90\x01\n" +
+	"\x0fStreamPutTensor\x12\x16\n" +
+	"\x06handle\x18\x01 \x01(\x04R\x06handle\x12\x14\n" +
+	"\x05shape\x18\x02 \x03(\x03R\x05shape\x12\x14\n" +
+	"\x05dtype\x18\x03 \x01(\tR\x05dtype\x12\x12\n" +
+	"\x04data\x18\x04 \x01(\fR\x04data\x12%\n" +
+	"\x0epartition_spec\x18\x05 \x03(\tR\rpartitionSpec\"\xd5\x01\n" +
+	"\vStreamRunOp\x12\x15\n" +
+	"\x05op_id\x18\x01 \x01(\rH\x00R\x04opId\x12\x10\n" +
+	"\x02op\x18\x02 \x01(\tH\x00R\x02op\x12\x1f\n" +
+	"\x04args\x18\x03 \x03(\v2\v.vxpu.OpArgR\x04args\x12(\n" +
+	"\x06kwargs\x18\x04 \x03(\v2\x10.vxpu.NamedOpArgR\x06kwargs\x12%\n" +
+	"\x0eoutput_handles\x18\x05 \x03(\x04R\routputHandles\x12!\n" +
+	"\ffree_handles\x18\x06 \x03(\x04R\vfreeHandlesB\b\n" +
+	"\x06target\"[\n" +
+	"\x11StreamRunOpsBatch\x12#\n" +
+	"\x03ops\x18\x01 \x03(\v2\x11.vxpu.StreamRunOpR\x03ops\x12!\n" +
+	"\ffree_handles\x18\x02 \x03(\x04R\vfreeHandles\"-\n" +
+	"\x11StreamFreeHandles\x12\x18\n" +
+	"\ahandles\x18\x01 \x03(\x04R\ahandles\"\xac\x01\n" +
+	"\x12StreamCallFunction\x12'\n" +
+	"\x0ffunction_handle\x18\x01 \x01(\x04R\x0efunctionHandle\x12#\n" +
+	"\rinput_handles\x18\x02 \x03(\x04R\finputHandles\x12%\n" +
+	"\x0eoutput_handles\x18\x03 \x03(\x04R\routputHandles\x12!\n" +
+	"\ffree_handles\x18\x04 \x03(\x04R\vfreeHandles\"H\n" +
+	"\x0fStreamGetTensor\x12\x1d\n" +
+	"\n" +
+	"request_id\x18\x01 \x01(\x04R\trequestId\x12\x16\n" +
+	"\x06handle\x18\x02 \x01(\x04R\x06handle\"M\n" +
+	"\n" +
+	"StreamSync\x12\x1d\n" +
+	"\n" +
+	"request_id\x18\x01 \x01(\x04R\trequestId\x12\x17\n" +
+	"\x04wait\x18\x02 \x01(\bH\x00R\x04wait\x88\x01\x01B\a\n" +
+	"\x05_wait\"\x84\x04\n" +
+	"\rStreamRequest\x123\n" +
+	"\vopen_stream\x18\x01 \x01(\v2\x10.vxpu.StreamOpenH\x00R\n" +
+	"openStream\x123\n" +
+	"\tintern_op\x18\x02 \x01(\v2\x14.vxpu.StreamInternOpH\x00R\binternOp\x126\n" +
+	"\n" +
+	"put_tensor\x18\x03 \x01(\v2\x15.vxpu.StreamPutTensorH\x00R\tputTensor\x12*\n" +
+	"\x06run_op\x18\x04 \x01(\v2\x11.vxpu.StreamRunOpH\x00R\x05runOp\x12=\n" +
+	"\rrun_ops_batch\x18\x05 \x01(\v2\x17.vxpu.StreamRunOpsBatchH\x00R\vrunOpsBatch\x12<\n" +
+	"\ffree_handles\x18\x06 \x01(\v2\x17.vxpu.StreamFreeHandlesH\x00R\vfreeHandles\x12?\n" +
+	"\rcall_function\x18\a \x01(\v2\x18.vxpu.StreamCallFunctionH\x00R\fcallFunction\x126\n" +
+	"\n" +
+	"get_tensor\x18\b \x01(\v2\x15.vxpu.StreamGetTensorH\x00R\tgetTensor\x12&\n" +
+	"\x04sync\x18\t \x01(\v2\x10.vxpu.StreamSyncH\x00R\x04syncB\a\n" +
+	"\x05frame\"E\n" +
+	"\fStreamOpened\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x16\n" +
+	"\x06device\x18\x02 \x01(\tR\x06device\"s\n" +
+	"\x14StreamGetTensorReply\x12\x1d\n" +
+	"\n" +
+	"request_id\x18\x01 \x01(\x04R\trequestId\x12(\n" +
+	"\x06tensor\x18\x02 \x01(\v2\x10.vxpu.TensorMetaR\x06tensor\x12\x12\n" +
+	"\x04data\x18\x03 \x01(\fR\x04data\"0\n" +
+	"\x0fStreamSyncReply\x12\x1d\n" +
+	"\n" +
+	"request_id\x18\x01 \x01(\x04R\trequestId\"\x80\x01\n" +
+	"\x10StreamErrorReply\x12\x1d\n" +
+	"\n" +
+	"request_id\x18\x01 \x01(\x04R\trequestId\x12\x1f\n" +
+	"\vframe_index\x18\x02 \x01(\x04R\n" +
+	"frameIndex\x12\x12\n" +
+	"\x04code\x18\x03 \x01(\x05R\x04code\x12\x18\n" +
+	"\amessage\x18\x04 \x01(\tR\amessage\"\x8f\x02\n" +
+	"\x0eStreamResponse\x129\n" +
+	"\rstream_opened\x18\x01 \x01(\v2\x12.vxpu.StreamOpenedH\x00R\fstreamOpened\x12F\n" +
+	"\x10get_tensor_reply\x18\x02 \x01(\v2\x1a.vxpu.StreamGetTensorReplyH\x00R\x0egetTensorReply\x126\n" +
+	"\n" +
+	"sync_reply\x18\x03 \x01(\v2\x15.vxpu.StreamSyncReplyH\x00R\tsyncReply\x129\n" +
+	"\verror_reply\x18\x04 \x01(\v2\x16.vxpu.StreamErrorReplyH\x00R\n" +
+	"errorReplyB\a\n" +
+	"\x05frame*\x9c\x01\n" +
 	"\n" +
 	"MemoryTier\x12\x1b\n" +
 	"\x17MEMORY_TIER_UNSPECIFIED\x10\x00\x12\x16\n" +
@@ -4469,7 +5758,7 @@ const file_proto_worker_proto_rawDesc = "" +
 	"\x10MEMORY_TIER_HOST\x10\x02\x12\x14\n" +
 	"\x10MEMORY_TIER_DISK\x10\x03\x12\x14\n" +
 	"\x10MEMORY_TIER_BLOB\x10\x04\x12\x17\n" +
-	"\x13MEMORY_TIER_DROPPED\x10\x052\xbc\t\n" +
+	"\x13MEMORY_TIER_DROPPED\x10\x052\xfb\t\n" +
 	"\fTensorWorker\x12H\n" +
 	"\rCreateSession\x12\x1a.vxpu.CreateSessionRequest\x1a\x1b.vxpu.CreateSessionResponse\x12E\n" +
 	"\fCloseSession\x12\x19.vxpu.CloseSessionRequest\x1a\x1a.vxpu.CloseSessionResponse\x12<\n" +
@@ -4487,7 +5776,8 @@ const file_proto_worker_proto_rawDesc = "" +
 	"\x0fGetSessionStats\x12\x1c.vxpu.GetSessionStatsRequest\x1a\x1d.vxpu.GetSessionStatsResponse\x12N\n" +
 	"\x0fGetWorkerStatus\x12\x1c.vxpu.GetWorkerStatusRequest\x1a\x1d.vxpu.GetWorkerStatusResponse\x12Q\n" +
 	"\x10SaveModelWeights\x12\x1d.vxpu.SaveModelWeightsRequest\x1a\x1e.vxpu.SaveModelWeightsResponse\x12B\n" +
-	"\vShardTensor\x12\x18.vxpu.ShardTensorRequest\x1a\x19.vxpu.ShardTensorResponseBBZ@github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1;v1alpha1b\x06proto3"
+	"\vShardTensor\x12\x18.vxpu.ShardTensorRequest\x1a\x19.vxpu.ShardTensorResponse\x12=\n" +
+	"\fTensorStream\x12\x13.vxpu.StreamRequest\x1a\x14.vxpu.StreamResponse(\x010\x01BBZ@github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1;v1alpha1b\x06proto3"
 
 var (
 	file_proto_worker_proto_rawDescOnce sync.Once
@@ -4502,7 +5792,7 @@ func file_proto_worker_proto_rawDescGZIP() []byte {
 }
 
 var file_proto_worker_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_proto_worker_proto_msgTypes = make([]protoimpl.MessageInfo, 54)
+var file_proto_worker_proto_msgTypes = make([]protoimpl.MessageInfo, 69)
 var file_proto_worker_proto_goTypes = []any{
 	(MemoryTier)(0),                      // 0: vxpu.MemoryTier
 	(*MeshSpec)(nil),                     // 1: vxpu.MeshSpec
@@ -4559,6 +5849,21 @@ var file_proto_worker_proto_goTypes = []any{
 	(*SaveModelWeightsResponse)(nil),     // 52: vxpu.SaveModelWeightsResponse
 	(*ShardTensorRequest)(nil),           // 53: vxpu.ShardTensorRequest
 	(*ShardTensorResponse)(nil),          // 54: vxpu.ShardTensorResponse
+	(*StreamOpen)(nil),                   // 55: vxpu.StreamOpen
+	(*StreamInternOp)(nil),               // 56: vxpu.StreamInternOp
+	(*StreamPutTensor)(nil),              // 57: vxpu.StreamPutTensor
+	(*StreamRunOp)(nil),                  // 58: vxpu.StreamRunOp
+	(*StreamRunOpsBatch)(nil),            // 59: vxpu.StreamRunOpsBatch
+	(*StreamFreeHandles)(nil),            // 60: vxpu.StreamFreeHandles
+	(*StreamCallFunction)(nil),           // 61: vxpu.StreamCallFunction
+	(*StreamGetTensor)(nil),              // 62: vxpu.StreamGetTensor
+	(*StreamSync)(nil),                   // 63: vxpu.StreamSync
+	(*StreamRequest)(nil),                // 64: vxpu.StreamRequest
+	(*StreamOpened)(nil),                 // 65: vxpu.StreamOpened
+	(*StreamGetTensorReply)(nil),         // 66: vxpu.StreamGetTensorReply
+	(*StreamSyncReply)(nil),              // 67: vxpu.StreamSyncReply
+	(*StreamErrorReply)(nil),             // 68: vxpu.StreamErrorReply
+	(*StreamResponse)(nil),               // 69: vxpu.StreamResponse
 }
 var file_proto_worker_proto_depIdxs = []int32{
 	1,  // 0: vxpu.CreateSessionRequest.mesh:type_name -> vxpu.MeshSpec
@@ -4598,45 +5903,64 @@ var file_proto_worker_proto_depIdxs = []int32{
 	50, // 34: vxpu.SaveModelWeightsRequest.safetensors_metadata:type_name -> vxpu.ArtifactAnnotation
 	50, // 35: vxpu.SaveModelWeightsRequest.annotations:type_name -> vxpu.ArtifactAnnotation
 	2,  // 36: vxpu.ShardTensorResponse.tensor:type_name -> vxpu.TensorMeta
-	3,  // 37: vxpu.TensorWorker.CreateSession:input_type -> vxpu.CreateSessionRequest
-	6,  // 38: vxpu.TensorWorker.CloseSession:input_type -> vxpu.CloseSessionRequest
-	8,  // 39: vxpu.TensorWorker.PutTensor:input_type -> vxpu.PutTensorRequest
-	10, // 40: vxpu.TensorWorker.GetTensor:input_type -> vxpu.GetTensorRequest
-	15, // 41: vxpu.TensorWorker.RunOp:input_type -> vxpu.RunOpRequest
-	20, // 42: vxpu.TensorWorker.RunOps:input_type -> vxpu.RunOpsRequest
-	22, // 43: vxpu.TensorWorker.FreeTensors:input_type -> vxpu.FreeTensorsRequest
-	24, // 44: vxpu.TensorWorker.Sync:input_type -> vxpu.SyncRequest
-	28, // 45: vxpu.TensorWorker.DefineFunction:input_type -> vxpu.DefineFunctionRequest
-	32, // 46: vxpu.TensorWorker.LoadCompiledFunction:input_type -> vxpu.LoadCompiledFunctionRequest
-	30, // 47: vxpu.TensorWorker.CallFunction:input_type -> vxpu.CallFunctionRequest
-	34, // 48: vxpu.TensorWorker.FreeFunctions:input_type -> vxpu.FreeFunctionsRequest
-	39, // 49: vxpu.TensorWorker.LoadModelWeights:input_type -> vxpu.LoadModelWeightsRequest
-	41, // 50: vxpu.TensorWorker.GetSessionStats:input_type -> vxpu.GetSessionStatsRequest
-	46, // 51: vxpu.TensorWorker.GetWorkerStatus:input_type -> vxpu.GetWorkerStatusRequest
-	51, // 52: vxpu.TensorWorker.SaveModelWeights:input_type -> vxpu.SaveModelWeightsRequest
-	53, // 53: vxpu.TensorWorker.ShardTensor:input_type -> vxpu.ShardTensorRequest
-	5,  // 54: vxpu.TensorWorker.CreateSession:output_type -> vxpu.CreateSessionResponse
-	7,  // 55: vxpu.TensorWorker.CloseSession:output_type -> vxpu.CloseSessionResponse
-	9,  // 56: vxpu.TensorWorker.PutTensor:output_type -> vxpu.PutTensorResponse
-	11, // 57: vxpu.TensorWorker.GetTensor:output_type -> vxpu.GetTensorResponse
-	18, // 58: vxpu.TensorWorker.RunOp:output_type -> vxpu.RunOpResponse
-	21, // 59: vxpu.TensorWorker.RunOps:output_type -> vxpu.RunOpsResponse
-	23, // 60: vxpu.TensorWorker.FreeTensors:output_type -> vxpu.FreeTensorsResponse
-	25, // 61: vxpu.TensorWorker.Sync:output_type -> vxpu.SyncResponse
-	29, // 62: vxpu.TensorWorker.DefineFunction:output_type -> vxpu.DefineFunctionResponse
-	33, // 63: vxpu.TensorWorker.LoadCompiledFunction:output_type -> vxpu.LoadCompiledFunctionResponse
-	31, // 64: vxpu.TensorWorker.CallFunction:output_type -> vxpu.CallFunctionResponse
-	35, // 65: vxpu.TensorWorker.FreeFunctions:output_type -> vxpu.FreeFunctionsResponse
-	40, // 66: vxpu.TensorWorker.LoadModelWeights:output_type -> vxpu.LoadModelWeightsResponse
-	44, // 67: vxpu.TensorWorker.GetSessionStats:output_type -> vxpu.GetSessionStatsResponse
-	47, // 68: vxpu.TensorWorker.GetWorkerStatus:output_type -> vxpu.GetWorkerStatusResponse
-	52, // 69: vxpu.TensorWorker.SaveModelWeights:output_type -> vxpu.SaveModelWeightsResponse
-	54, // 70: vxpu.TensorWorker.ShardTensor:output_type -> vxpu.ShardTensorResponse
-	54, // [54:71] is the sub-list for method output_type
-	37, // [37:54] is the sub-list for method input_type
-	37, // [37:37] is the sub-list for extension type_name
-	37, // [37:37] is the sub-list for extension extendee
-	0,  // [0:37] is the sub-list for field type_name
+	12, // 37: vxpu.StreamRunOp.args:type_name -> vxpu.OpArg
+	14, // 38: vxpu.StreamRunOp.kwargs:type_name -> vxpu.NamedOpArg
+	58, // 39: vxpu.StreamRunOpsBatch.ops:type_name -> vxpu.StreamRunOp
+	55, // 40: vxpu.StreamRequest.open_stream:type_name -> vxpu.StreamOpen
+	56, // 41: vxpu.StreamRequest.intern_op:type_name -> vxpu.StreamInternOp
+	57, // 42: vxpu.StreamRequest.put_tensor:type_name -> vxpu.StreamPutTensor
+	58, // 43: vxpu.StreamRequest.run_op:type_name -> vxpu.StreamRunOp
+	59, // 44: vxpu.StreamRequest.run_ops_batch:type_name -> vxpu.StreamRunOpsBatch
+	60, // 45: vxpu.StreamRequest.free_handles:type_name -> vxpu.StreamFreeHandles
+	61, // 46: vxpu.StreamRequest.call_function:type_name -> vxpu.StreamCallFunction
+	62, // 47: vxpu.StreamRequest.get_tensor:type_name -> vxpu.StreamGetTensor
+	63, // 48: vxpu.StreamRequest.sync:type_name -> vxpu.StreamSync
+	2,  // 49: vxpu.StreamGetTensorReply.tensor:type_name -> vxpu.TensorMeta
+	65, // 50: vxpu.StreamResponse.stream_opened:type_name -> vxpu.StreamOpened
+	66, // 51: vxpu.StreamResponse.get_tensor_reply:type_name -> vxpu.StreamGetTensorReply
+	67, // 52: vxpu.StreamResponse.sync_reply:type_name -> vxpu.StreamSyncReply
+	68, // 53: vxpu.StreamResponse.error_reply:type_name -> vxpu.StreamErrorReply
+	3,  // 54: vxpu.TensorWorker.CreateSession:input_type -> vxpu.CreateSessionRequest
+	6,  // 55: vxpu.TensorWorker.CloseSession:input_type -> vxpu.CloseSessionRequest
+	8,  // 56: vxpu.TensorWorker.PutTensor:input_type -> vxpu.PutTensorRequest
+	10, // 57: vxpu.TensorWorker.GetTensor:input_type -> vxpu.GetTensorRequest
+	15, // 58: vxpu.TensorWorker.RunOp:input_type -> vxpu.RunOpRequest
+	20, // 59: vxpu.TensorWorker.RunOps:input_type -> vxpu.RunOpsRequest
+	22, // 60: vxpu.TensorWorker.FreeTensors:input_type -> vxpu.FreeTensorsRequest
+	24, // 61: vxpu.TensorWorker.Sync:input_type -> vxpu.SyncRequest
+	28, // 62: vxpu.TensorWorker.DefineFunction:input_type -> vxpu.DefineFunctionRequest
+	32, // 63: vxpu.TensorWorker.LoadCompiledFunction:input_type -> vxpu.LoadCompiledFunctionRequest
+	30, // 64: vxpu.TensorWorker.CallFunction:input_type -> vxpu.CallFunctionRequest
+	34, // 65: vxpu.TensorWorker.FreeFunctions:input_type -> vxpu.FreeFunctionsRequest
+	39, // 66: vxpu.TensorWorker.LoadModelWeights:input_type -> vxpu.LoadModelWeightsRequest
+	41, // 67: vxpu.TensorWorker.GetSessionStats:input_type -> vxpu.GetSessionStatsRequest
+	46, // 68: vxpu.TensorWorker.GetWorkerStatus:input_type -> vxpu.GetWorkerStatusRequest
+	51, // 69: vxpu.TensorWorker.SaveModelWeights:input_type -> vxpu.SaveModelWeightsRequest
+	53, // 70: vxpu.TensorWorker.ShardTensor:input_type -> vxpu.ShardTensorRequest
+	64, // 71: vxpu.TensorWorker.TensorStream:input_type -> vxpu.StreamRequest
+	5,  // 72: vxpu.TensorWorker.CreateSession:output_type -> vxpu.CreateSessionResponse
+	7,  // 73: vxpu.TensorWorker.CloseSession:output_type -> vxpu.CloseSessionResponse
+	9,  // 74: vxpu.TensorWorker.PutTensor:output_type -> vxpu.PutTensorResponse
+	11, // 75: vxpu.TensorWorker.GetTensor:output_type -> vxpu.GetTensorResponse
+	18, // 76: vxpu.TensorWorker.RunOp:output_type -> vxpu.RunOpResponse
+	21, // 77: vxpu.TensorWorker.RunOps:output_type -> vxpu.RunOpsResponse
+	23, // 78: vxpu.TensorWorker.FreeTensors:output_type -> vxpu.FreeTensorsResponse
+	25, // 79: vxpu.TensorWorker.Sync:output_type -> vxpu.SyncResponse
+	29, // 80: vxpu.TensorWorker.DefineFunction:output_type -> vxpu.DefineFunctionResponse
+	33, // 81: vxpu.TensorWorker.LoadCompiledFunction:output_type -> vxpu.LoadCompiledFunctionResponse
+	31, // 82: vxpu.TensorWorker.CallFunction:output_type -> vxpu.CallFunctionResponse
+	35, // 83: vxpu.TensorWorker.FreeFunctions:output_type -> vxpu.FreeFunctionsResponse
+	40, // 84: vxpu.TensorWorker.LoadModelWeights:output_type -> vxpu.LoadModelWeightsResponse
+	44, // 85: vxpu.TensorWorker.GetSessionStats:output_type -> vxpu.GetSessionStatsResponse
+	47, // 86: vxpu.TensorWorker.GetWorkerStatus:output_type -> vxpu.GetWorkerStatusResponse
+	52, // 87: vxpu.TensorWorker.SaveModelWeights:output_type -> vxpu.SaveModelWeightsResponse
+	54, // 88: vxpu.TensorWorker.ShardTensor:output_type -> vxpu.ShardTensorResponse
+	69, // 89: vxpu.TensorWorker.TensorStream:output_type -> vxpu.StreamResponse
+	72, // [72:90] is the sub-list for method output_type
+	54, // [54:72] is the sub-list for method input_type
+	54, // [54:54] is the sub-list for extension type_name
+	54, // [54:54] is the sub-list for extension extendee
+	0,  // [0:54] is the sub-list for field type_name
 }
 
 func init() { file_proto_worker_proto_init() }
@@ -4669,13 +5993,35 @@ func file_proto_worker_proto_init() {
 	}
 	file_proto_worker_proto_msgTypes[23].OneofWrappers = []any{}
 	file_proto_worker_proto_msgTypes[44].OneofWrappers = []any{}
+	file_proto_worker_proto_msgTypes[57].OneofWrappers = []any{
+		(*StreamRunOp_OpId)(nil),
+		(*StreamRunOp_Op)(nil),
+	}
+	file_proto_worker_proto_msgTypes[62].OneofWrappers = []any{}
+	file_proto_worker_proto_msgTypes[63].OneofWrappers = []any{
+		(*StreamRequest_OpenStream)(nil),
+		(*StreamRequest_InternOp)(nil),
+		(*StreamRequest_PutTensor)(nil),
+		(*StreamRequest_RunOp)(nil),
+		(*StreamRequest_RunOpsBatch)(nil),
+		(*StreamRequest_FreeHandles)(nil),
+		(*StreamRequest_CallFunction)(nil),
+		(*StreamRequest_GetTensor)(nil),
+		(*StreamRequest_Sync)(nil),
+	}
+	file_proto_worker_proto_msgTypes[68].OneofWrappers = []any{
+		(*StreamResponse_StreamOpened)(nil),
+		(*StreamResponse_GetTensorReply)(nil),
+		(*StreamResponse_SyncReply)(nil),
+		(*StreamResponse_ErrorReply)(nil),
+	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_worker_proto_rawDesc), len(file_proto_worker_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   54,
+			NumMessages:   69,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
