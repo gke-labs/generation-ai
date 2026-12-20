@@ -1029,6 +1029,25 @@ class _DynamoFactoryCallbacks:
             self._mode_stacks.clear()
 
 
+@dataclass(frozen=True)
+class RemoteDeviceProperties:
+    """CUDA device properties reported by TensorWorker for a remote session."""
+
+    name: str
+    major: int = 0
+    minor: int = 0
+    total_memory: int = 0
+    free_memory: int = 0
+    multi_processor_count: int = 0
+    memory_clock_rate: int = 0
+    memory_bus_width: int = 0
+    clock_rate: int = 0
+    L2_cache_size: int = 0
+    is_integrated: bool = False
+    warp_size: int = 0
+    gcnArchName: str = ""
+
+
 @contextlib.contextmanager
 def _cuda_shim(session: RemoteSession) -> Generator[None, None, None]:
     """Installs a narrowly scoped, reversible torch.cuda and torch.accelerator shim on GPU-less hosts only.
@@ -1045,6 +1064,7 @@ def _cuda_shim(session: RemoteSession) -> Generator[None, None, None]:
         return
 
     rng = torch.Generator()
+    props = session.remote_device_properties
 
     def _set_dev(device: object = None) -> None:
         if device is not None:
@@ -1067,19 +1087,20 @@ def _cuda_shim(session: RemoteSession) -> Generator[None, None, None]:
 
     def _name(device: object = None) -> str:
         _set_dev(device)
-        return f"vXPU Remote ({session.remote_device})"
+        return props.name
 
-    class _RemoteDeviceProperties:
-        def __init__(self, name: str) -> None:
-            self.name = name
-            self.major = 0
-            self.minor = 0
-            self.total_memory = 0
-            self.multi_processor_count = 0
-            self.gcnArchName = ""
+    def _props(device: object = None) -> RemoteDeviceProperties:
+        _set_dev(device)
+        return props
 
-    def _props(device: object = None) -> _RemoteDeviceProperties:
-        return _RemoteDeviceProperties(_name(device))
+    def _capability(device: object = None) -> tuple[int, int]:
+        _set_dev(device)
+        return (props.major, props.minor)
+
+    def _mem_get_info(device: object = None) -> tuple[int, int]:
+        _set_dev(device)
+        free = props.free_memory if props.free_memory > 0 else props.total_memory
+        return (free, props.total_memory)
 
     def _manual_seed(seed: int) -> None:
         rng.manual_seed(int(seed))
@@ -1098,6 +1119,8 @@ def _cuda_shim(session: RemoteSession) -> Generator[None, None, None]:
 
     def _bf16_supported(including_emulation: bool = True) -> bool:
         del including_emulation
+        if props.major > 0:
+            return props.major >= 8
         return True
 
     class _RemoteStream:
@@ -1143,8 +1166,11 @@ def _cuda_shim(session: RemoteSession) -> Generator[None, None, None]:
         "is_current_stream_capturing": lambda: False,
         "device_count": lambda: 1, "current_device": lambda: 0, "set_device": _set_dev,
         "device": _RemoteCudaDevice, "synchronize": _sync, "empty_cache": lambda: session.flush_frees(),
-        "get_device_name": _name, "get_device_properties": _props, **rng_overrides,
+        "get_device_capability": _capability, "get_device_name": _name,
+        "get_device_properties": _props, **rng_overrides,
     }
+    if props.total_memory > 0:
+        overrides["mem_get_info"] = _mem_get_info
     accel_overrides: dict[str, object] = {
         "current_device_index": lambda: 0,
         "set_device_index": _accel_set_dev,
@@ -1531,6 +1557,26 @@ class RemoteSession:
             req = worker_pb2.CreateSessionRequest(device=device, model=model, mesh=mesh_proto)
             resp = self._stub.CreateSession(req, timeout=timeout)
             self.session_id, self.remote_device = resp.session_id, resp.device
+            if resp.HasField("device_properties"):
+                dp = resp.device_properties
+                self.remote_device_properties: RemoteDeviceProperties = RemoteDeviceProperties(
+                    name=dp.name or f"vXPU Remote ({resp.device})",
+                    major=int(dp.major),
+                    minor=int(dp.minor),
+                    total_memory=int(dp.total_memory_bytes),
+                    free_memory=int(dp.free_memory_bytes),
+                    multi_processor_count=int(dp.multi_processor_count),
+                    memory_clock_rate=int(dp.memory_clock_rate_khz),
+                    memory_bus_width=int(dp.memory_bus_width_bits),
+                    clock_rate=int(dp.clock_rate_khz),
+                    L2_cache_size=int(dp.l2_cache_size_bytes),
+                    is_integrated=bool(dp.is_integrated),
+                    warp_size=int(dp.warp_size),
+                )
+            else:
+                self.remote_device_properties = RemoteDeviceProperties(
+                    name=f"vXPU Remote ({resp.device})",
+                )
             self.mesh_shape: tuple[int, ...] = (
                 tuple(int(d) for d in resp.mesh.shape) if resp.HasField("mesh") else ()
             )

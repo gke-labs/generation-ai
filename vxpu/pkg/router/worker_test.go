@@ -79,6 +79,7 @@ type fakeTensorWorker struct {
 	statusResp       *pb.GetWorkerStatusResponse
 	statusBlock      <-chan struct{}
 	createHook       func(context.Context)
+	deviceProps      *pb.DeviceProperties
 	statsResp        map[string]*pb.GetSessionStatsResponse
 	statsStarted     chan struct{}
 	statsBlock       <-chan struct{}
@@ -174,7 +175,11 @@ func (w *fakeTensorWorker) CreateSession(ctx context.Context, req *pb.CreateSess
 		device:  dev,
 		tensors: make(map[uint64]fakeTensor),
 	}
-	return &pb.CreateSessionResponse{SessionId: sid, Device: dev}, nil
+	return &pb.CreateSessionResponse{
+		SessionId:        sid,
+		Device:           dev,
+		DeviceProperties: proto.CloneOf(w.deviceProps),
+	}, nil
 }
 
 func (w *fakeTensorWorker) addManagedSession(sid, device string, tensors map[uint64]fakeTensor) {
@@ -1255,6 +1260,20 @@ func startRouterGRPC(t *testing.T, routerSrv *Server) pb.TensorWorkerClient {
 func TestTensorWorker_EndToEnd_FakeAgentAndWorker(t *testing.T) {
 	ctx := t.Context()
 	worker := newFakeTensorWorker()
+	worker.deviceProps = &pb.DeviceProperties{
+		Name:                "NVIDIA L4",
+		Major:               8,
+		Minor:               9,
+		TotalMemoryBytes:    24 << 30,
+		FreeMemoryBytes:     18 << 30,
+		MultiProcessorCount: 58,
+		MemoryClockRateKhz:  6251000,
+		MemoryBusWidthBits:  192,
+		ClockRateKhz:        2040000,
+		L2CacheSizeBytes:    48 << 20,
+		IsIntegrated:        false,
+		WarpSize:            32,
+	}
 	workerAddr := startFakeWorkerServer(t, worker)
 
 	agentSrv := &fakeAgent{endpoint: workerAddr}
@@ -1272,6 +1291,9 @@ func TestTensorWorker_EndToEnd_FakeAgentAndWorker(t *testing.T) {
 	sid := sessResp.GetSessionId()
 	if sid == "" || sessResp.GetDevice() != "cuda:0" {
 		t.Fatalf("unexpected CreateSession response: %+v", sessResp)
+	}
+	if !proto.Equal(sessResp.GetDeviceProperties(), worker.deviceProps) {
+		t.Fatalf("CreateSession device_properties = %+v, want %+v", sessResp.GetDeviceProperties(), worker.deviceProps)
 	}
 	if len(agentSrv.startCalls) != 1 || agentSrv.startCalls[0].GetId() != "executor" || agentSrv.startCalls[0].GetProcess() != "executor" {
 		t.Fatalf("unexpected StartProcess calls: %+v", agentSrv.startCalls)

@@ -162,12 +162,35 @@ if TYPE_CHECKING or _has_torch:
             self.create_models: list[str] = []
             self.fail_next_define: bool = False
             self.fail_next_free_fn: bool = False
+            self.reported_device_props: remote.RemoteDeviceProperties | None = None
 
         def CreateSession(
             self, request: worker_pb2.CreateSessionRequest, context: grpc.ServicerContext
         ) -> worker_pb2.CreateSessionResponse:
             self.create_models.append(request.model)
-            return super().CreateSession(request, context)
+            resp = super().CreateSession(request, context)
+            if self.reported_device_props is not None:
+                p = self.reported_device_props
+                return worker_pb2.CreateSessionResponse(
+                    session_id=resp.session_id,
+                    device=resp.device,
+                    mesh=resp.mesh if resp.HasField("mesh") else None,
+                    device_properties=worker_pb2.DeviceProperties(
+                        name=p.name,
+                        major=p.major,
+                        minor=p.minor,
+                        total_memory_bytes=p.total_memory,
+                        free_memory_bytes=p.free_memory,
+                        multi_processor_count=p.multi_processor_count,
+                        memory_clock_rate_khz=p.memory_clock_rate,
+                        memory_bus_width_bits=p.memory_bus_width,
+                        clock_rate_khz=p.clock_rate,
+                        l2_cache_size_bytes=p.L2_cache_size,
+                        is_integrated=p.is_integrated,
+                        warp_size=p.warp_size,
+                    ),
+                )
+            return resp
 
         def PutTensor(
             self, request: worker_pb2.PutTensorRequest, context: grpc.ServicerContext
@@ -342,6 +365,8 @@ class TestRemoteFrontend(unittest.TestCase):
             orig_count = torch.cuda.device_count
             orig_lazy = getattr(torch.cuda, "_lazy_init")
             orig_bf16 = torch.cuda.is_bf16_supported
+            orig_cap = torch.cuda.get_device_capability
+            orig_mem = torch.cuda.mem_get_info
             orig_capturing = torch.cuda.is_current_stream_capturing
             orig_seed = torch.cuda.manual_seed
             orig_rand_seed = torch.cuda.random.manual_seed
@@ -376,7 +401,19 @@ class TestRemoteFrontend(unittest.TestCase):
                 self.assertIn("vXPU Remote", torch.cuda.get_device_name(0))
                 props: Any = getattr(torch.cuda, "get_device_properties")(0)
                 self.assertEqual(props.major, 0)
+                self.assertEqual(props.minor, 0)
+                self.assertEqual(props.total_memory, 0)
+                self.assertEqual(props.free_memory, 0)
+                self.assertEqual(props.multi_processor_count, 0)
+                self.assertEqual(props.memory_clock_rate, 0)
+                self.assertEqual(props.memory_bus_width, 0)
+                self.assertEqual(props.clock_rate, 0)
+                self.assertEqual(props.L2_cache_size, 0)
+                self.assertFalse(props.is_integrated)
+                self.assertEqual(props.warp_size, 0)
+                self.assertTrue(torch.cuda.is_bf16_supported(including_emulation=False))
                 self.assertEqual(torch.cuda.get_device_capability(0), (0, 0))
+                self.assertIs(torch.cuda.mem_get_info, orig_mem)
                 torch.cuda.set_device(0)
                 torch.cuda.synchronize()
                 _manual_seed(42)
@@ -408,6 +445,8 @@ class TestRemoteFrontend(unittest.TestCase):
             self.assertIs(torch.cuda.device_count, orig_count)
             self.assertIs(getattr(torch.cuda, "_lazy_init"), orig_lazy)
             self.assertIs(torch.cuda.is_bf16_supported, orig_bf16)
+            self.assertIs(torch.cuda.get_device_capability, orig_cap)
+            self.assertIs(torch.cuda.mem_get_info, orig_mem)
             self.assertIs(torch.cuda.is_current_stream_capturing, orig_capturing)
             self.assertIs(torch.cuda.manual_seed, orig_seed)
             self.assertIs(torch.cuda.random.manual_seed, orig_rand_seed)
@@ -418,6 +457,83 @@ class TestRemoteFrontend(unittest.TestCase):
             self.assertIs(torch.accelerator.empty_cache, orig_accel_empty)
         self.assertEqual(self.servicer.counts["CloseSession"], 1)
         remote.disable()
+
+    def test_cuda_shim_reports_remote_device_properties(self) -> None:
+        l4_total = 24 * 1024**3
+        l4_free = 18 * 1024**3
+        l4_l2 = 48 * 1024**2
+        t4_total = 16 * 1024**3
+        with mock.patch.object(torch.cuda, "is_available", return_value=False):
+            orig_cap = torch.cuda.get_device_capability
+            orig_name = torch.cuda.get_device_name
+            orig_props = getattr(torch.cuda, "get_device_properties")
+            orig_bf16 = torch.cuda.is_bf16_supported
+            orig_mem = torch.cuda.mem_get_info
+
+            self.servicer.reported_device_props = remote.RemoteDeviceProperties(
+                name="NVIDIA L4",
+                major=8,
+                minor=9,
+                total_memory=l4_total,
+                free_memory=l4_free,
+                multi_processor_count=58,
+                memory_clock_rate=6251000,
+                memory_bus_width=192,
+                clock_rate=2040000,
+                L2_cache_size=l4_l2,
+                is_integrated=False,
+                warp_size=32,
+            )
+            with remote.enable(router=self.addr, device="cpu") as sess:
+                self.assertEqual(sess.remote_device_properties.name, "NVIDIA L4")
+                self.assertEqual(torch.cuda.get_device_name(), "NVIDIA L4")
+                self.assertEqual(torch.cuda.get_device_name(0), "NVIDIA L4")
+                self.assertEqual(torch.cuda.get_device_capability(), (8, 9))
+                self.assertEqual(torch.cuda.get_device_capability(0), (8, 9))
+                props: Any = getattr(torch.cuda, "get_device_properties")(0)
+                self.assertEqual(props.name, "NVIDIA L4")
+                self.assertEqual(props.major, 8)
+                self.assertEqual(props.minor, 9)
+                self.assertEqual(props.total_memory, l4_total)
+                self.assertEqual(props.free_memory, l4_free)
+                self.assertEqual(props.multi_processor_count, 58)
+                self.assertEqual(props.memory_clock_rate, 6251000)
+                self.assertEqual(props.memory_bus_width, 192)
+                self.assertEqual(props.clock_rate, 2040000)
+                self.assertEqual(props.L2_cache_size, l4_l2)
+                self.assertFalse(props.is_integrated)
+                self.assertEqual(props.warp_size, 32)
+                self.assertTrue(torch.cuda.is_bf16_supported())
+                self.assertTrue(torch.cuda.is_bf16_supported(including_emulation=False))
+                self.assertEqual(torch.cuda.mem_get_info(), (l4_free, l4_total))
+                self.assertEqual(torch.cuda.mem_get_info(0), (l4_free, l4_total))
+                with self.assertRaises(ValueError):
+                    torch.cuda.get_device_capability(1)
+                with self.assertRaises(ValueError):
+                    torch.cuda.mem_get_info(1)
+
+            # Pre-Ampere GPU with free_memory unset (0) falls back to (total, total).
+            self.servicer.reported_device_props = remote.RemoteDeviceProperties(
+                name="Tesla T4",
+                major=7,
+                minor=5,
+                total_memory=t4_total,
+                free_memory=0,
+                multi_processor_count=40,
+                warp_size=32,
+            )
+            with remote.enable(router=self.addr, device="cpu"):
+                self.assertEqual(torch.cuda.get_device_name(), "Tesla T4")
+                self.assertEqual(torch.cuda.get_device_capability(), (7, 5))
+                self.assertFalse(torch.cuda.is_bf16_supported())
+                self.assertFalse(torch.cuda.is_bf16_supported(including_emulation=False))
+                self.assertEqual(torch.cuda.mem_get_info(), (t4_total, t4_total))
+
+            self.assertIs(torch.cuda.get_device_capability, orig_cap)
+            self.assertIs(torch.cuda.get_device_name, orig_name)
+            self.assertIs(getattr(torch.cuda, "get_device_properties"), orig_props)
+            self.assertIs(torch.cuda.is_bf16_supported, orig_bf16)
+            self.assertIs(torch.cuda.mem_get_info, orig_mem)
 
     def test_factory_ops_compute_no_roundtrip_and_materialization(self) -> None:
         with remote.enable(router=self.addr, device="cpu"):
@@ -2299,6 +2415,30 @@ class TestRemoteFrontendCUDA(unittest.TestCase):
                 self.assertIs(torch.cuda.is_available, orig_avail)
                 self.assertIs(torch.cuda.empty_cache, orig_empty_cache)
                 self.assertTrue(sess.remote_device.startswith("cuda:"))
+                dev = torch.device(sess.remote_device)
+                cuda_props: Any = getattr(torch.cuda, "get_device_properties")(dev)
+                self.assertEqual(sess.remote_device_properties.name, cuda_props.name)
+                self.assertEqual(
+                    (sess.remote_device_properties.major, sess.remote_device_properties.minor),
+                    torch.cuda.get_device_capability(dev),
+                )
+                self.assertEqual(sess.remote_device_properties.total_memory, cuda_props.total_memory)
+                self.assertGreater(sess.remote_device_properties.free_memory, 0)
+                self.assertLessEqual(
+                    sess.remote_device_properties.free_memory, sess.remote_device_properties.total_memory
+                )
+                self.assertEqual(
+                    sess.remote_device_properties.multi_processor_count, cuda_props.multi_processor_count
+                )
+                self.assertEqual(
+                    sess.remote_device_properties.memory_bus_width, getattr(cuda_props, "memory_bus_width", 0)
+                )
+                self.assertEqual(
+                    sess.remote_device_properties.L2_cache_size, getattr(cuda_props, "L2_cache_size", 0)
+                )
+                self.assertEqual(
+                    sess.remote_device_properties.warp_size, getattr(cuda_props, "warp_size", 0)
+                )
                 rem_mlp.to("cuda")
                 with torch.no_grad():
                     rem_out: torch.Tensor = rem_mlp(x.to("cuda"))

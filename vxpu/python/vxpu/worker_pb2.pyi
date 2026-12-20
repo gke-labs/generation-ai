@@ -68,15 +68,45 @@ class CreateSessionRequest(_message.Message):
     mesh: MeshSpec
     def __init__(self, device: _Optional[str] = ..., model: _Optional[str] = ..., mesh: _Optional[_Union[MeshSpec, _Mapping[_Any, _Any]]] = ...) -> None: ...
 
+class DeviceProperties(_message.Message):
+    __slots__ = ("name", "major", "minor", "total_memory_bytes", "free_memory_bytes", "multi_processor_count", "memory_clock_rate_khz", "memory_bus_width_bits", "clock_rate_khz", "l2_cache_size_bytes", "is_integrated", "warp_size")
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    MAJOR_FIELD_NUMBER: _ClassVar[int]
+    MINOR_FIELD_NUMBER: _ClassVar[int]
+    TOTAL_MEMORY_BYTES_FIELD_NUMBER: _ClassVar[int]
+    FREE_MEMORY_BYTES_FIELD_NUMBER: _ClassVar[int]
+    MULTI_PROCESSOR_COUNT_FIELD_NUMBER: _ClassVar[int]
+    MEMORY_CLOCK_RATE_KHZ_FIELD_NUMBER: _ClassVar[int]
+    MEMORY_BUS_WIDTH_BITS_FIELD_NUMBER: _ClassVar[int]
+    CLOCK_RATE_KHZ_FIELD_NUMBER: _ClassVar[int]
+    L2_CACHE_SIZE_BYTES_FIELD_NUMBER: _ClassVar[int]
+    IS_INTEGRATED_FIELD_NUMBER: _ClassVar[int]
+    WARP_SIZE_FIELD_NUMBER: _ClassVar[int]
+    name: str
+    major: int
+    minor: int
+    total_memory_bytes: int
+    free_memory_bytes: int
+    multi_processor_count: int
+    memory_clock_rate_khz: int
+    memory_bus_width_bits: int
+    clock_rate_khz: int
+    l2_cache_size_bytes: int
+    is_integrated: bool
+    warp_size: int
+    def __init__(self, name: _Optional[str] = ..., major: _Optional[int] = ..., minor: _Optional[int] = ..., total_memory_bytes: _Optional[int] = ..., free_memory_bytes: _Optional[int] = ..., multi_processor_count: _Optional[int] = ..., memory_clock_rate_khz: _Optional[int] = ..., memory_bus_width_bits: _Optional[int] = ..., clock_rate_khz: _Optional[int] = ..., l2_cache_size_bytes: _Optional[int] = ..., is_integrated: _Optional[bool] = ..., warp_size: _Optional[int] = ...) -> None: ...
+
 class CreateSessionResponse(_message.Message):
-    __slots__ = ("session_id", "device", "mesh")
+    __slots__ = ("session_id", "device", "mesh", "device_properties")
     SESSION_ID_FIELD_NUMBER: _ClassVar[int]
     DEVICE_FIELD_NUMBER: _ClassVar[int]
     MESH_FIELD_NUMBER: _ClassVar[int]
+    DEVICE_PROPERTIES_FIELD_NUMBER: _ClassVar[int]
     session_id: str
     device: str
     mesh: MeshSpec
-    def __init__(self, session_id: _Optional[str] = ..., device: _Optional[str] = ..., mesh: _Optional[_Union[MeshSpec, _Mapping[_Any, _Any]]] = ...) -> None: ...
+    device_properties: DeviceProperties
+    def __init__(self, session_id: _Optional[str] = ..., device: _Optional[str] = ..., mesh: _Optional[_Union[MeshSpec, _Mapping[_Any, _Any]]] = ..., device_properties: _Optional[_Union[DeviceProperties, _Mapping[_Any, _Any]]] = ...) -> None: ...
 
 class CloseSessionRequest(_message.Message):
     __slots__ = ("session_id",)
