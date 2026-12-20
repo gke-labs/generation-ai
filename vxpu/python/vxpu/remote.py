@@ -555,8 +555,8 @@ def _dispatch_fake(
         dev.type == session.device.type
         or (
             dev.type == "cpu"
-            and not torch.is_grad_enabled()
             and isinstance(first._elem, FunctionalTensor)  # pyright: ignore[reportPrivateUsage]
+            and (not torch.is_grad_enabled() or func == torch.ops.aten._to_copy.default)
         )
     ):
         u_args, u_kw = rewrite_device_arg(func, u_args, u_kw, torch.device("meta"))
@@ -665,9 +665,13 @@ class RemoteTensor(torch.Tensor):
         make_sub: Callable[..., RemoteTensor] = getattr(torch.Tensor, "_make_wrapper_subclass")
         size = tuple(outer_size) if outer_size is not None else tuple(elem.shape)
         stride = tuple(outer_stride) if outer_stride is not None else tuple(elem.stride())
-        # Use device="cpu" on the zero-storage wrapper so AutogradCPU decomposes CompositeImplicitAutograd ops.
+        # Use device="cpu" only for FunctionalTensor wrappers inside AOTAutograd so AutogradCPU
+        # decomposes CompositeImplicitAutograd ops such as F.cross_entropy. Keep FakeTensor
+        # wrappers on device="meta" so C++ kernels reading self.options() pass device="meta"
+        # rather than device="cpu" during Dynamo tracing and FX lowering.
+        wrapper_device = "cpu" if isinstance(elem, FunctionalTensor) else "meta"
         tensor = make_sub(
-            cls, size, strides=stride, dtype=elem.dtype, device="cpu", requires_grad=elem.requires_grad
+            cls, size, strides=stride, dtype=elem.dtype, device=wrapper_device, requires_grad=elem.requires_grad
         )
         tensor._elem = elem
         tensor.handle_ref, tensor.handle, tensor.session = _Handle(session, 0), 0, session

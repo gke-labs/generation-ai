@@ -1686,6 +1686,145 @@ class TestRemoteCompileBackend(unittest.TestCase):
             self.assertEqual(len(self.servicer.define_requests), 1)
             self.assertEqual(len(self.servicer.define_requests[0].slot_meta), 0)
 
+    def test_softmax_dtype_cast_keeps_remote_device_in_dynamo_and_aot(self) -> None:
+        """Verifies C++ dtype-casting softmax ops stay remote during Dynamo tracing and AOTAutograd."""
+        _manual_seed(43)
+
+        def softmax_mul(x: torch.Tensor) -> torch.Tensor:
+            probs = F.softmax(x, dim=-1, dtype=torch.float32)
+            log_probs = F.log_softmax(x, dim=-1, dtype=torch.float32)
+            return x * (probs + log_probs).to(x.dtype)
+
+        x_ref = torch.randn(4, 8, dtype=torch.bfloat16, requires_grad=True)
+        want = softmax_mul(x_ref)
+        _backward(want.sum())
+        assert x_ref.grad is not None
+
+        with (
+            mock.patch.object(torch.version, "cuda", "13.0"),
+            mock.patch.object(torch.cuda, "is_available", return_value=False),
+            remote.enable(router=self.address, device="cpu") as sess,
+        ):
+            self.assertTrue(sess.cuda_shimmed)
+            x_rem = x_ref.detach().to("cuda")
+
+            for fullgraph in (False, True):
+                torch.compiler.reset()
+                compiled_infer = torch.compile(softmax_mul, backend=remote.backend, fullgraph=fullgraph)
+                self.servicer.reset_counts()
+                with torch.no_grad():
+                    got = compiled_infer(x_rem)
+                self.assertEqual(len(self.servicer.define_ops), 1)
+                self.assertEqual(len(self.servicer.call_handles), 1)
+                self.assertEqual(self.servicer.run_ops, [])
+                torch.testing.assert_close(got.cpu(), want.detach(), rtol=1e-2, atol=1e-2)
+
+            torch.compiler.reset()
+            x_grad = x_ref.detach().to("cuda").requires_grad_(True)
+            grad_out = torch.ones_like(x_rem)
+            compiled_train = torch.compile(softmax_mul, backend=remote.backend)
+            self.servicer.reset_counts()
+            got_grad = compiled_train(x_grad)
+            _backward(got_grad, grad_out)
+            self.assertEqual(len(self.servicer.define_ops), 2)
+            self.assertEqual(len(self.servicer.call_handles), 2)
+            self.assertEqual(self.servicer.run_ops, [])
+            torch.testing.assert_close(got_grad.cpu(), want.detach(), rtol=1e-2, atol=1e-2)
+            assert x_grad.grad is not None
+            torch.testing.assert_close(x_grad.grad.cpu(), x_ref.grad, rtol=1e-2, atol=1e-2)
+
+    def test_qwen3_moe_fp8_experts_compile_cuda_shimmed(self) -> None:
+        """Verifies compiled Qwen3MoeSparseMoeBlock with FP8Experts lowers cleanly under cuda_shimmed=True."""
+        try:
+            from transformers.integrations import finegrained_fp8
+            from transformers.integrations.moe import use_experts_implementation
+            from transformers.models.qwen3_moe.configuration_qwen3_moe import Qwen3MoeConfig
+            from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeSparseMoeBlock
+        except ImportError:
+            self.skipTest("requires transformers with qwen3_moe and finegrained_fp8")
+        if not hasattr(finegrained_fp8, "_use_reference_path"):
+            self.skipTest("requires third_party/transformers with finegrained_fp8._use_reference_path")
+
+        _manual_seed(47)
+        cfg: Any = Qwen3MoeConfig(
+            hidden_size=128,
+            intermediate_size=128,
+            moe_intermediate_size=128,
+            num_experts=4,
+            num_experts_per_tok=2,
+            norm_topk_prob=True,
+            hidden_act="silu",
+            num_hidden_layers=1,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+        )
+        cfg._experts_implementation = "batched_mm"
+        block_ref: Any = Qwen3MoeSparseMoeBlock(cfg)
+        fp8_experts_cls: Any = getattr(finegrained_fp8, "FP8Experts")
+        fp8_experts_if: Any = getattr(finegrained_fp8, "ALL_FP8_EXPERTS_FUNCTIONS")
+        experts_wrapped_cls: Any = use_experts_implementation(
+            experts_class=fp8_experts_cls,
+            experts_interface=fp8_experts_if,
+            has_bias=False,
+            has_gate=True,
+        )
+        block_ref.experts = experts_wrapped_cls(cfg, block_size=(128, 128), activation_scheme="dynamic")
+        with torch.no_grad():
+            block_ref.gate.weight.copy_(torch.randn_like(block_ref.gate.weight))
+            block_ref.experts.gate_up_proj.copy_(
+                torch.randn_like(block_ref.experts.gate_up_proj.float()).to(torch.float8_e4m3fn)
+            )
+            block_ref.experts.gate_up_proj_scale_inv.fill_(0.05)
+            block_ref.experts.down_proj.copy_(
+                torch.randn_like(block_ref.experts.down_proj.float()).to(torch.float8_e4m3fn)
+            )
+            block_ref.experts.down_proj_scale_inv.fill_(0.05)
+        block_ref.gate.to(torch.bfloat16)
+
+        x_cpu = torch.randn(1, 4, 128, dtype=torch.bfloat16)
+        with torch.no_grad():
+            want: torch.Tensor = block_ref(x_cpu)
+
+        with (
+            mock.patch.object(
+                finegrained_fp8,
+                "load_finegrained_fp8_kernel",
+                side_effect=AssertionError("local finegrained_fp8 kernel must not be loaded"),
+            ),
+            mock.patch.object(torch.version, "cuda", "13.0"),
+            mock.patch.object(torch.cuda, "is_available", return_value=False),
+            remote.enable(router=self.address, device="cpu") as sess,
+        ):
+            self.assertTrue(sess.cuda_shimmed)
+            x_rem = x_cpu.to("cuda")
+            orig_use_ref: Callable[[torch.Tensor], bool] = getattr(finegrained_fp8, "_use_reference_path")
+
+            def _use_ref_for_remote(tensor: torch.Tensor) -> bool:
+                return True if isinstance(tensor, remote.RemoteTensor) else orig_use_ref(tensor)
+
+            ref_patch: Any = (
+                mock.patch.object(finegrained_fp8, "_use_reference_path", _use_ref_for_remote)
+                if not orig_use_ref(x_rem)
+                else mock.patch.object(finegrained_fp8, "_use_reference_path", orig_use_ref)
+            )
+            with ref_patch:
+                block_rem: Any = copy.deepcopy(block_ref).to("cuda")
+                with torch.no_grad():
+                    eager_out: torch.Tensor = block_rem(x_rem)
+                torch.testing.assert_close(eager_out.cpu(), want, rtol=1e-2, atol=1e-2)
+
+                for fullgraph in (False, True):
+                    torch.compiler.reset()
+                    compiled_block: Any = torch.compile(block_rem, backend=remote.backend, fullgraph=fullgraph)
+                    self.servicer.reset_counts()
+                    with torch.no_grad():
+                        got: torch.Tensor = compiled_block(x_rem)
+                    self.assertEqual(len(self.servicer.define_ops), 1)
+                    self.assertEqual(len(self.servicer.call_handles), 1)
+                    self.assertEqual(self.servicer.run_ops, [])
+                    torch.testing.assert_close(got.cpu(), want, rtol=1e-2, atol=1e-2)
+                    torch.testing.assert_close(got.cpu(), eager_out.cpu(), rtol=1e-2, atol=1e-2)
+
 
 if __name__ == "__main__":
     unittest.main()
