@@ -298,6 +298,139 @@ class TestWorkerCodec(unittest.TestCase):
         self.assertEqual(run_fn([split_op], [(ro, True)], [1, 2]), [True, True])
         self.assertEqual(run_fn([sort_op], [(ro, True), (mut, False), (mut_i, False)], [3, 4]), [False, False])
 
+    def test_wrap_package_outputs_alias_index_parity_and_scaling(self) -> None:
+        w_base = torch.arange(16, dtype=torch.float32).reshape(4, 4)
+        sib_base = torch.arange(16, dtype=torch.float32)
+        sib_in_ro = sib_base[:8]
+        sib_in_shared = sib_base[2:6]
+        sib_out = sib_base[8:]
+
+        zero_base = torch.empty(0, dtype=torch.float32)
+        zero_sib_base = torch.empty(0, dtype=torch.float32)
+        zero_sib_in = zero_sib_base.view(0, 1)
+        zero_sib_out = zero_sib_base.view(1, 0)
+
+        meta_ro = torch.empty((2, 4), dtype=torch.float32, device="meta")
+        meta_mut = torch.empty((2, 4), dtype=torch.float32, device="meta")
+        disjoint_in = torch.ones(4, dtype=torch.float32)
+
+        inputs = [
+            worker_memory.ResidentTensor(tensor=w_base, read_only=True, shared_weight_ids=(10,)),
+            worker_memory.ResidentTensor(tensor=sib_in_ro, read_only=True, shared_weight_ids=(20,)),
+            worker_memory.ResidentTensor(tensor=sib_in_shared, read_only=False, shared_weight_ids=(21,)),
+            worker_memory.ResidentTensor(tensor=zero_base, read_only=True, shared_weight_ids=(30,)),
+            worker_memory.ResidentTensor(tensor=zero_sib_in, read_only=True, shared_weight_ids=(40,)),
+            worker_memory.ResidentTensor(tensor=meta_ro, read_only=True, shared_weight_ids=(50,)),
+            worker_memory.ResidentTensor(tensor=disjoint_in, read_only=False, shared_weight_ids=()),
+        ]
+        raw_outputs = [
+            torch.zeros(4, dtype=torch.float32),  # disjoint fresh tensor
+            w_base,  # direct identity passthrough
+            w_base.t(),  # transpose view sharing storage and _base
+            w_base.as_strided((2, 2), (2, 1), storage_offset=4),  # strided offset view
+            w_base[1:1],  # zero-numel slice with non-zero backing storage
+            sib_out,  # sibling view merging multiple inputs on the same backing storage
+            zero_base,  # zero-byte identity passthrough
+            zero_base.view(0, 1),  # zero-byte view of input base
+            zero_sib_out,  # zero-byte sibling view sharing _base
+            torch.empty(0, dtype=torch.float32),  # unrelated zero-byte tensor
+            meta_ro,  # non-CPU/CUDA identity passthrough
+            meta_ro.view(4, 2),  # non-CPU/CUDA view with static alias hint
+            meta_ro.view(8),  # non-CPU/CUDA view without static alias hint
+            meta_mut,  # non-CPU/CUDA disjoint tensor
+        ]
+        output_input_aliases: tuple[frozenset[int], ...] = tuple(
+            frozenset({5}) if i == 11 else frozenset() for i in range(len(raw_outputs))
+        )
+
+        got = worker_server._wrap_package_outputs(  # pyright: ignore[reportPrivateUsage]
+            "parity_fn", len(raw_outputs), raw_outputs, inputs, output_input_aliases
+        )
+        ro_tensors = [entry.tensor for entry in inputs if entry.read_only]
+        shared_sources = [(entry.tensor, entry.shared_weight_ids) for entry in inputs if entry.shared_weight_ids]
+        for out_idx, (res, out_t) in enumerate(zip(got, raw_outputs, strict=True)):
+            alias_indices = output_input_aliases[out_idx]
+            ref_ro = any(inputs[in_idx].read_only for in_idx in alias_indices) or (
+                worker_server._aliases_read_only(  # pyright: ignore[reportPrivateUsage]
+                    out_t, ro_tensors, op_may_alias=False
+                )
+            )
+            ref_sids: list[int] = []
+            for in_idx in sorted(alias_indices):
+                for sid in inputs[in_idx].shared_weight_ids:
+                    if sid not in ref_sids:
+                        ref_sids.append(sid)
+            for sid in worker_server._aliased_shared_ids(  # pyright: ignore[reportPrivateUsage]
+                out_t, shared_sources, op_may_alias=False
+            ):
+                if sid not in ref_sids:
+                    ref_sids.append(sid)
+            self.assertEqual(res.read_only, ref_ro, msg=f"read_only mismatch at output[{out_idx}]")
+            self.assertEqual(res.shared_weight_ids, tuple(ref_sids), msg=f"shared_weight_ids mismatch at output[{out_idx}]")
+
+        # Verify key semantics explicitly, including the all-mutable fast path.
+        self.assertEqual((got[0].read_only, got[0].shared_weight_ids), (False, ()))
+        self.assertEqual((got[3].read_only, got[3].shared_weight_ids), (True, (10,)))
+        self.assertEqual((got[4].read_only, got[4].shared_weight_ids), (True, (10,)))
+        self.assertEqual((got[5].read_only, got[5].shared_weight_ids), (True, (20, 21)))
+        self.assertEqual((got[8].read_only, got[8].shared_weight_ids), (True, (40,)))
+        self.assertEqual((got[9].read_only, got[9].shared_weight_ids), (False, ()))
+        self.assertEqual((got[10].read_only, got[10].shared_weight_ids), (True, (50,)))
+        self.assertEqual((got[11].read_only, got[11].shared_weight_ids), (True, (50,)))
+        self.assertEqual((got[12].read_only, got[12].shared_weight_ids), (False, ()))
+
+        mut_only = worker_server._wrap_package_outputs(  # pyright: ignore[reportPrivateUsage]
+            "mut_only", 1, [disjoint_in], [worker_memory.ResidentTensor(tensor=disjoint_in)]
+        )
+        self.assertEqual((mut_only[0].read_only, mut_only[0].shared_weight_ids), (False, ()))
+
+        # Exercise a 7B-scale LoRA forward shape with 350 read-only shared inputs and 300 outputs.
+        scale_inputs = [
+            worker_memory.ResidentTensor(
+                tensor=torch.empty(64, dtype=torch.float32),
+                read_only=True,
+                shared_weight_ids=(i + 1,),
+            )
+            for i in range(350)
+        ]
+        scale_outputs: list[torch.Tensor] = [torch.empty(64, dtype=torch.float32) for _ in range(280)]
+        scale_outputs.extend(scale_inputs[i].tensor for i in range(10))
+        scale_outputs.extend(scale_inputs[10 + i].tensor[4:20] for i in range(10))
+
+        # Warm up and verify wrapped outputs, then assert O(N+M) latency well below quadratic cost.
+        wrapped = worker_server._wrap_package_outputs(  # pyright: ignore[reportPrivateUsage]
+            "aot_forward_scale", len(scale_outputs), scale_outputs, scale_inputs
+        )
+        self.assertTrue(all(not e.read_only and not e.shared_weight_ids for e in wrapped[:280]))
+        for i in range(20):
+            self.assertTrue(wrapped[280 + i].read_only)
+            self.assertEqual(wrapped[280 + i].shared_weight_ids, (i + 1,))
+
+        best_ms = float("inf")
+        for _ in range(3):
+            t0 = time.perf_counter()
+            worker_server._wrap_package_outputs(  # pyright: ignore[reportPrivateUsage]
+                "aot_forward_scale", len(scale_outputs), scale_outputs, scale_inputs
+            )
+            best_ms = min(best_ms, (time.perf_counter() - t0) * 1000.0)
+        self.assertLess(best_ms, 50.0, msg=f"_wrap_package_outputs took {best_ms:.2f} ms for 350x300")
+
+        # Verify many distinct shared-weight IDs on one backing storage merge in linear time.
+        shared_buf = torch.empty(1024, dtype=torch.float32)
+        shared_views = [
+            worker_memory.ResidentTensor(
+                tensor=shared_buf[i : i + 2],
+                read_only=True,
+                shared_weight_ids=(i + 1,),
+            )
+            for i in range(500)
+        ]
+        merged_res = worker_server._wrap_package_outputs(  # pyright: ignore[reportPrivateUsage]
+            "shared_storage_merge", 1, [shared_buf[500:504]], shared_views
+        )
+        self.assertTrue(merged_res[0].read_only)
+        self.assertEqual(merged_res[0].shared_weight_ids, tuple(range(1, 501)))
+
 
 @unittest.skipUnless(_has_torch, "requires torch")
 class TestWorkerServicerGRPC(unittest.TestCase):
