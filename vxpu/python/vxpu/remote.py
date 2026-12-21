@@ -1628,22 +1628,6 @@ def _infer_meta_output(
     return _MetaResult(meta_out, tuple(ro_metas))
 
 
-_pretrained_hook_lock = threading.Lock()
-_pretrained_hook_sessions: dict[int, list[RemoteSession]] = {}
-_pretrained_hook_patches: list[tuple[object, str, Any, Any, bool]] = []
-
-
-def _active_pretrained_session() -> RemoteSession | None:
-    with _pretrained_hook_lock:
-        sessions = _pretrained_hook_sessions.get(threading.get_ident())
-        if not sessions:
-            return None
-        for session in reversed(sessions):
-            if not session.closed:
-                return session
-        return None
-
-
 @contextlib.contextmanager
 def _pretrained_hook(session: RemoteSession) -> Generator[None, None, None]:
     """Hooks PreTrainedModel.from_pretrained, hub downloads, and safetensors on the session thread."""
@@ -1652,30 +1636,8 @@ def _pretrained_hook(session: RemoteSession) -> Generator[None, None, None]:
         return
     from . import remote_pretrained
 
-    specs = remote_pretrained.collect_hook_specs(_active_pretrained_session)
-    if specs is None:
+    with remote_pretrained.session_hooks(session):
         yield
-        return
-    thread_id = threading.get_ident()
-    with _pretrained_hook_lock:
-        if not _pretrained_hook_sessions:
-            _pretrained_hook_patches.extend(remote_pretrained.install_hooks(specs))
-        _pretrained_hook_sessions.setdefault(thread_id, []).append(session)
-    try:
-        yield
-    finally:
-        with _pretrained_hook_lock:
-            sessions = _pretrained_hook_sessions.get(thread_id)
-            if sessions is not None:
-                try:
-                    sessions.remove(session)
-                except ValueError:
-                    pass
-                if not sessions:
-                    del _pretrained_hook_sessions[thread_id]
-            if not _pretrained_hook_sessions and _pretrained_hook_patches:
-                remote_pretrained.restore_hooks(_pretrained_hook_patches)
-                _pretrained_hook_patches.clear()
 
 
 _fp8_hook_lock = threading.Lock()

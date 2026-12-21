@@ -24,6 +24,7 @@ process-global PyTorch device state or modify default ``vxpu.remote`` behavior.
 from __future__ import annotations
 
 import atexit
+import contextlib
 import hashlib
 import os
 import sys
@@ -41,7 +42,7 @@ from torch.utils.backend_registration import (
     rename_privateuse1_backend,
 )
 
-from vxpu import remote, worker_pb2, worker_pb2_grpc, worker_server
+from vxpu import plan, remote, worker_pb2, worker_pb2_grpc, worker_server
 
 _CPP_SOURCE: str = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_C.cpp")
 
@@ -384,6 +385,7 @@ class VxpuSession:
         self._owns_session = owns_session
         self._closed = False
         self._pending_fn_frees: list[int] = []
+        self._stack = contextlib.ExitStack()
         self._ext = ensure_registered()
         self.device = torch.device("vxpu:0")
         self._ext.set_callbacks(
@@ -395,6 +397,17 @@ class VxpuSession:
             self._sync_rpc,
             next_client_handle,
         )
+        try:
+            self._stack.enter_context(plan.override_env("USE_HUB_KERNELS", "0"))
+            self._stack.enter_context(plan.override_env("HF_DEACTIVATE_ASYNC_LOAD", "1"))
+            if plan.env_flag("VXPU_REMOTE_PRETRAINED", True)[0]:
+                from vxpu import remote_pretrained
+
+                self._stack.enter_context(remote_pretrained.session_hooks(self))
+        except BaseException:
+            self._stack.close()
+            self._ext.clear_callbacks()
+            raise
 
     @property
     def closed(self) -> bool:
@@ -453,6 +466,67 @@ class VxpuSession:
         resp = self._stub.DefineFunction(req, timeout=self._timeout)
         return _VxpuFunctionHandle(self, int(resp.handle))
 
+    def _wrap_tensor_meta(
+        self, meta: worker_pb2.TensorMeta, scalar_type: int | None = None
+    ) -> torch.Tensor:
+        shape = [int(d) for d in meta.shape]
+        strides = [int(s) for s in meta.stride] if meta.stride else _contiguous_strides(shape)
+        if scalar_type is None:
+            dtype = worker_server.resolve_dtype(meta.dtype)
+            scalar_type = _DTYPE_TO_SCALAR_TYPE_INT.get(dtype)
+            if scalar_type is None:
+                raise ValueError(f"unsupported vxpu tensor dtype {dtype} ({meta.dtype!r})")
+        return self._ext.wrap_handle(int(meta.handle), shape, strides, scalar_type)
+
+    def load_model_weights(
+        self,
+        artifact: str,
+        *,
+        tensor_names: Sequence[str] | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """Loads safetensors weights from a modelstore artifact into vxpu tensors."""
+        if self._closed:
+            raise RuntimeError("vxpu session is closed")
+        self._ext.flush()
+        req = worker_pb2.LoadModelWeightsRequest(
+            session_id=self.session_id,
+            artifact=artifact,
+            tensor_names=list(tensor_names or ()),
+        )
+        resp = self._stub.LoadModelWeights(req, timeout=self._timeout)
+        all_handles = [int(item.tensor.handle) for item in resp.weights]
+        resolved: list[tuple[str, worker_pb2.TensorMeta, int]] = []
+        try:
+            for item in resp.weights:
+                dtype = worker_server.resolve_dtype(item.tensor.dtype)
+                scalar_type = _DTYPE_TO_SCALAR_TYPE_INT.get(dtype)
+                if scalar_type is None:
+                    raise ValueError(
+                        f"unsupported vxpu weight dtype {dtype} for {item.name!r} ({item.tensor.dtype!r})"
+                    )
+                resolved.append((item.name, item.tensor, scalar_type))
+        except BaseException:
+            if all_handles:
+                with contextlib.suppress(grpc.RpcError):
+                    self._free_tensors(all_handles)
+            raise
+        wrapped: dict[str, torch.Tensor] = {}
+        wrapped_handles: set[int] = set()
+        try:
+            for name, meta, scalar_type in resolved:
+                wrapped[name] = self._wrap_tensor_meta(meta, scalar_type)
+                wrapped_handles.add(int(meta.handle))
+        except BaseException:
+            wrapped.clear()
+            unwrapped = [h for h in all_handles if h not in wrapped_handles]
+            if unwrapped:
+                with contextlib.suppress(grpc.RpcError):
+                    self._free_tensors(unwrapped)
+            with contextlib.suppress(grpc.RpcError):
+                self._ext.flush()
+            raise
+        return wrapped
+
     def call_function(self, handle: int, input_handles: Sequence[int]) -> list[torch.Tensor]:
         self._ext.flush()
         resp = self._stub.CallFunction(
@@ -463,15 +537,7 @@ class VxpuSession:
             ),
             timeout=self._timeout,
         )
-        outputs: list[torch.Tensor] = []
-        for meta in resp.outputs:
-            shape = [int(d) for d in meta.shape]
-            strides = [int(s) for s in meta.stride] if meta.stride else _contiguous_strides(shape)
-            dtype = worker_server.resolve_dtype(meta.dtype)
-            outputs.append(
-                self._ext.wrap_handle(int(meta.handle), shape, strides, _DTYPE_TO_SCALAR_TYPE_INT[dtype])
-            )
-        return outputs
+        return [self._wrap_tensor_meta(meta) for meta in resp.outputs]
 
     def _put_tensor(self, cpu_tensor: torch.Tensor) -> int:
         raw = worker_server.tensor_to_bytes(cpu_tensor)
@@ -552,6 +618,11 @@ class VxpuSession:
         if not self._closed:
             self._ext.flush()
 
+    def flush_frees(self) -> None:
+        if not self._closed:
+            self._ext.flush()
+            self._flush_fn_frees()
+
     def synchronize(self) -> None:
         if not self._closed:
             self._ext.sync()
@@ -560,35 +631,39 @@ class VxpuSession:
         global _active_session, _next_shared_handle
         if self._closed:
             return
-        flush_failed = False
         try:
-            self._ext.flush()
-            self._flush_fn_frees()
-        except grpc.RpcError:
-            flush_failed = True
-        if not self._owns_session:
-            _next_shared_handle = max(_next_shared_handle, self._ext.next_client_handle())
-        abandoned_frees: list[int] = []
-        if _active_session is self:
-            abandoned_frees = self._ext.clear_callbacks()
-            _active_session = None
-        if flush_failed and not self._owns_session and abandoned_frees:
+            flush_failed = False
             try:
-                self._free_tensors(abandoned_frees)
+                self._ext.flush()
+                self._flush_fn_frees()
             except grpc.RpcError:
-                pass
-        self._closed = True
-        if self._owns_session:
-            try:
-                self._stub.CloseSession(
-                    worker_pb2.CloseSessionRequest(session_id=self.session_id),
-                    timeout=self._timeout,
-                )
-            except grpc.RpcError:
-                pass
-        if self._channel is not None:
-            self._channel.close()
-            self._channel = None
+                flush_failed = True
+            if not self._owns_session:
+                _next_shared_handle = max(_next_shared_handle, self._ext.next_client_handle())
+            abandoned_frees: list[int] = []
+            if _active_session is self:
+                abandoned_frees = self._ext.clear_callbacks()
+                _active_session = None
+            if flush_failed and not self._owns_session and abandoned_frees:
+                try:
+                    self._free_tensors(abandoned_frees)
+                except grpc.RpcError:
+                    pass
+            self._closed = True
+            if self._owns_session:
+                try:
+                    self._stub.CloseSession(
+                        worker_pb2.CloseSessionRequest(session_id=self.session_id),
+                        timeout=self._timeout,
+                    )
+                except grpc.RpcError:
+                    pass
+            if self._channel is not None:
+                self._channel.close()
+                self._channel = None
+        finally:
+            self._closed = True
+            self._stack.close()
 
     def __enter__(self) -> VxpuSession:
         return self
@@ -619,22 +694,30 @@ def connect(
     ensure_registered()
     channel = grpc.insecure_channel(router, options=_GRPC_OPTIONS)
     stub = worker_pb2_grpc.TensorWorkerStub(channel)
+    session_id: str | None = None
     try:
         resp = stub.CreateSession(
             worker_pb2.CreateSessionRequest(device=device),
             timeout=timeout,
         )
+        session_id = resp.session_id
+        session = VxpuSession(
+            stub,
+            resp.session_id,
+            resp.device,
+            timeout,
+            channel=channel,
+            owns_session=True,
+        )
     except BaseException:
+        if session_id is not None:
+            with contextlib.suppress(grpc.RpcError):
+                stub.CloseSession(
+                    worker_pb2.CloseSessionRequest(session_id=session_id),
+                    timeout=timeout,
+                )
         channel.close()
         raise
-    session = VxpuSession(
-        stub,
-        resp.session_id,
-        resp.device,
-        timeout,
-        channel=channel,
-        owns_session=True,
-    )
     _active_session = session
     return session
 

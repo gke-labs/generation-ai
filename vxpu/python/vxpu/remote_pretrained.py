@@ -30,12 +30,12 @@ import shutil
 import struct
 import tempfile
 import threading
-from typing import Any, TypeGuard, cast
+from typing import Any, Protocol, TypeGuard, cast
 
 import grpc
 import torch
 
-from . import plan, rehydrate, remote
+from . import plan, rehydrate, torchtpu_runtime
 
 _LOG = logging.getLogger(__name__)
 _FALLBACK_CODES: frozenset[grpc.StatusCode] = frozenset({
@@ -45,13 +45,27 @@ _FALLBACK_CODES: frozenset[grpc.StatusCode] = frozenset({
 _SAFETENSORS_DTYPE: dict[torch.dtype, str] = {dtype: tag for tag, dtype in rehydrate.DTYPES.items()}
 _state_lock = threading.Lock()
 _hydration_contexts: dict[int, list[_HydrationContext]] = {}
-_stub_registry: dict[str, Mapping[str, remote.RemoteTensor]] = {}
+_stub_registry: dict[str, Mapping[str, torch.Tensor]] = {}
 HookSpec = tuple[object, str, Callable[[Any], Any]]
 HookPatch = tuple[object, str, Any, Any, bool]
+_hook_lock = threading.Lock()
+_hook_sessions: dict[int, list[PretrainedSession]] = {}
+_hook_patches: list[HookPatch] = []
+
+
+class PretrainedSession(Protocol):
+    """Minimal session interface required for worker-side from_pretrained hydration."""
+
+    device: torch.device
+
+    @property
+    def closed(self) -> bool: ...
+    def load_model_weights(self, artifact: str) -> Mapping[str, torch.Tensor]: ...
+    def flush_frees(self) -> object: ...
 
 
 class _RemoteSlice:
-    def __init__(self, tensor: remote.RemoteTensor) -> None:
+    def __init__(self, tensor: torch.Tensor) -> None:
         self._tensor = tensor
 
     def get_shape(self) -> list[int]:
@@ -65,7 +79,7 @@ class _RemoteSlice:
 
 
 class _RemoteSafeOpen:
-    def __init__(self, tensors: Mapping[str, remote.RemoteTensor]) -> None:
+    def __init__(self, tensors: Mapping[str, torch.Tensor]) -> None:
         self._tensors = tensors
 
     def __enter__(self) -> _RemoteSafeOpen:
@@ -80,7 +94,7 @@ class _RemoteSafeOpen:
     def metadata(self) -> dict[str, str]:
         return {"format": "pt"}
 
-    def get_tensor(self, key: str) -> remote.RemoteTensor:
+    def get_tensor(self, key: str) -> torch.Tensor:
         return self._tensors[key]
 
     def get_slice(self, key: str) -> _RemoteSlice:
@@ -94,10 +108,10 @@ def _norm_revision(revision: object) -> str:
 class _HydrationContext:
     """Per-from_pretrained-call cache for worker weights and temporary stub files."""
 
-    def __init__(self, session: remote.RemoteSession, repo_id: str, revision: str) -> None:
+    def __init__(self, session: PretrainedSession, repo_id: str, revision: str) -> None:
         self.session, self.repo_id, self.revision = session, repo_id, revision
         self.enabled, self.remainder_attached = True, False
-        self.loaded: dict[str, remote.RemoteTensor] | None = None
+        self.loaded: dict[str, torch.Tensor] | None = None
         self.shard_keys: dict[str, list[str]] = {}
         self.assigned_keys: set[str] = set()
         self.stub_paths: dict[str, str] = {}
@@ -127,18 +141,22 @@ class _HydrationContext:
                     by_shard.setdefault(shard, []).append(key)
             self.shard_keys = by_shard
 
-    def _ensure_loaded(self) -> dict[str, remote.RemoteTensor] | None:
+    def _ensure_loaded(self) -> dict[str, torch.Tensor] | None:
         if not self.enabled or self.loaded is not None:
             return self.loaded if self.enabled else None
         artifact = f"{self.repo_id}:{self.revision}"
         try:
-            loaded = self.session.load_model_weights(artifact)
+            loaded = dict(self.session.load_model_weights(artifact))
         except grpc.RpcError as exc:
             if exc.code() in _FALLBACK_CODES:
                 _LOG.warning("Falling back to stock hf_hub_download for %s: LoadModelWeights %s (%s)", artifact, exc.code().name, exc.details())
                 self.enabled = False
                 return None
             raise
+        except ValueError as exc:
+            _LOG.warning("Falling back to stock hf_hub_download for %s: %s", artifact, exc)
+            self.enabled = False
+            return None
         if not loaded:
             _LOG.warning("Falling back to stock hf_hub_download for %s: LoadModelWeights returned no weights", artifact)
             self.enabled = False
@@ -155,7 +173,7 @@ class _HydrationContext:
         pending = [name for name in filenames if name not in self.stub_paths]
         if pending:
             indexed = {k for ks in self.shard_keys.values() for k in ks}
-            new_maps: list[tuple[str, dict[str, remote.RemoteTensor]]] = []
+            new_maps: list[tuple[str, dict[str, torch.Tensor]]] = []
             for idx, name in enumerate(pending):
                 if self.shard_keys:
                     shard_map = {k: loaded[k] for k in self.shard_keys.get(name, ()) if k in loaded and k not in self.assigned_keys}
@@ -209,18 +227,32 @@ def _current_context() -> _HydrationContext | None:
         return stack[-1] if stack else None
 
 
-def _targets_remote_device(session: remote.RemoteSession, device_map: object) -> bool:
+def _targets_remote_device(session: PretrainedSession, device_map: object) -> bool:
     if isinstance(device_map, Mapping):
         dm = cast(Mapping[object, object], device_map)
         if len(dm) != 1 or "" not in dm:
             return False
         device_map = dm[""]
     if device_map == "auto":
-        return True
-    try:
-        return remote.is_remote_device(session, device_map)
-    except (TypeError, ValueError, RuntimeError):
+        # vxpu does not implement PrivateUse1 memory queries, so accelerate resolves
+        # "auto" to CPU or local CUDA rather than vxpu:0.
+        return session.device.type != "vxpu"
+    if isinstance(device_map, bool):
         return False
+    if isinstance(device_map, int):
+        return session.device.type == "cuda" and device_map == 0
+    if isinstance(device_map, str):
+        try:
+            if session.device.type == "xla" and torchtpu_runtime.is_tpu_device_name(device_map):
+                return torchtpu_runtime.parse_tpu_device_index(device_map) in (None, 0)
+            dev = torch.device(device_map)
+        except (TypeError, ValueError, RuntimeError):
+            return False
+    elif isinstance(device_map, torch.device):
+        dev = device_map
+    else:
+        return False
+    return dev.type == session.device.type and dev.index in (None, 0)
 
 
 def _is_remote_repo_id(value: object) -> TypeGuard[str]:
@@ -230,7 +262,7 @@ def _is_remote_repo_id(value: object) -> TypeGuard[str]:
     return bool(s) and ":" not in s and not any(ch.isspace() for ch in s) and not s.startswith(("/", "./", "../", "~")) and not os.path.exists(s)
 
 
-def _should_intercept_pretrained(session: remote.RemoteSession, path: object, kwargs: Mapping[str, object]) -> tuple[str, str] | None:
+def _should_intercept_pretrained(session: PretrainedSession, path: object, kwargs: Mapping[str, object]) -> tuple[str, str] | None:
     if (
         not _is_remote_repo_id(path) or not _targets_remote_device(session, kwargs.get("device_map"))
         or kwargs.get("state_dict") is not None or kwargs.get("use_safetensors") is False
@@ -245,7 +277,7 @@ def _should_intercept_pretrained(session: remote.RemoteSession, path: object, kw
 
 
 @contextlib.contextmanager
-def _hydration_scope(session: remote.RemoteSession, repo_id: str, revision: str) -> Generator[None, None, None]:
+def _hydration_scope(session: PretrainedSession, repo_id: str, revision: str) -> Generator[None, None, None]:
     ctx, thread_id, had_error = _HydrationContext(session, repo_id, revision), threading.get_ident(), False
     with _state_lock:
         _hydration_contexts.setdefault(thread_id, []).append(ctx)
@@ -264,15 +296,18 @@ def _hydration_scope(session: remote.RemoteSession, repo_id: str, revision: str)
         ctx.close(had_error=had_error)
 
 
-def _make_from_pretrained_wrapper(orig_func: Callable[..., Any], active_session_fn: Callable[[], remote.RemoteSession | None]) -> Any:
+def _make_from_pretrained_wrapper(
+    orig_func: Callable[..., Any],
+    active_sessions_fn: Callable[[], Sequence[PretrainedSession]],
+) -> Any:
     @functools.wraps(orig_func)
     def _wrapped(cls: type[Any], path: object, *model_args: object, **kwargs: object) -> Any:
-        session = active_session_fn()
-        if session is not None and plan.env_flag("VXPU_REMOTE_PRETRAINED", True)[0]:
-            target = _should_intercept_pretrained(session, path, kwargs)
-            if target is not None:
-                with _hydration_scope(session, target[0], target[1]):
-                    return orig_func(cls, path, *model_args, **kwargs)
+        if plan.env_flag("VXPU_REMOTE_PRETRAINED", True)[0]:
+            for session in active_sessions_fn():
+                target = _should_intercept_pretrained(session, path, kwargs)
+                if target is not None:
+                    with _hydration_scope(session, target[0], target[1]):
+                        return orig_func(cls, path, *model_args, **kwargs)
         return orig_func(cls, path, *model_args, **kwargs)
 
     return classmethod(_wrapped)
@@ -318,7 +353,7 @@ def _make_stub_reader(orig: Callable[..., Any], *, as_dict: bool) -> Callable[..
     @functools.wraps(orig)
     def _wrapped(filename: object, *args: Any, **kwargs: Any) -> Any:
         key: object = os.fspath(cast(os.PathLike[Any], filename)) if isinstance(filename, os.PathLike) else filename
-        tensors: Mapping[str, remote.RemoteTensor] | None = None
+        tensors: Mapping[str, torch.Tensor] | None = None
         if isinstance(key, str):
             with _state_lock:
                 if _stub_registry:
@@ -332,7 +367,9 @@ def _make_stub_reader(orig: Callable[..., Any], *, as_dict: bool) -> Callable[..
     return _wrapped
 
 
-def collect_hook_specs(active_session_fn: Callable[[], remote.RemoteSession | None]) -> list[HookSpec] | None:
+def collect_hook_specs(
+    active_sessions_fn: Callable[[], Sequence[PretrainedSession]],
+) -> list[HookSpec] | None:
     """Imports hook target modules outside any lock and returns (owner, attr, wrap) specs."""
     try:
         from transformers import modeling_utils
@@ -344,7 +381,7 @@ def collect_hook_specs(active_session_fn: Callable[[], remote.RemoteSession | No
     wrap_open: Callable[[Any], Any] = functools.partial(_make_stub_reader, as_dict=False)
     wrap_load: Callable[[Any], Any] = functools.partial(_make_stub_reader, as_dict=True)
     specs: list[HookSpec] = [
-        (modeling_utils.PreTrainedModel, "from_pretrained", lambda d: _make_from_pretrained_wrapper(d.__func__, active_session_fn)),
+        (modeling_utils.PreTrainedModel, "from_pretrained", lambda d: _make_from_pretrained_wrapper(d.__func__, active_sessions_fn)),
         (tf_hub, "cached_files", wrap_cf),
         (tf_hub, "hf_hub_download", wrap_dl),
         (modeling_utils, "safe_open", wrap_open),
@@ -388,3 +425,41 @@ def restore_hooks(patches: Sequence[HookPatch]) -> None:
                 setattr(owner, attr, orig)
             else:
                 delattr(owner, attr)
+
+
+def _active_sessions_for_thread() -> list[PretrainedSession]:
+    with _hook_lock:
+        sessions = _hook_sessions.get(threading.get_ident())
+        if not sessions:
+            return []
+        return [s for s in reversed(sessions) if not s.closed]
+
+
+@contextlib.contextmanager
+def session_hooks(session: PretrainedSession) -> Generator[None, None, None]:
+    """Installs from_pretrained hydration hooks while session is active on this thread."""
+    if not plan.env_flag("VXPU_REMOTE_PRETRAINED", True)[0]:
+        yield
+        return
+    specs = collect_hook_specs(_active_sessions_for_thread)
+    if specs is None:
+        yield
+        return
+    thread_id = threading.get_ident()
+    with _hook_lock:
+        if not _hook_sessions:
+            _hook_patches.extend(install_hooks(specs))
+        _hook_sessions.setdefault(thread_id, []).append(session)
+    try:
+        yield
+    finally:
+        with _hook_lock:
+            sessions = _hook_sessions.get(thread_id)
+            if sessions is not None:
+                with contextlib.suppress(ValueError):
+                    sessions.remove(session)
+                if not sessions:
+                    del _hook_sessions[thread_id]
+            if not _hook_sessions and _hook_patches:
+                restore_hooks(_hook_patches)
+                _hook_patches.clear()
