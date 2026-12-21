@@ -1374,6 +1374,11 @@ serving executor's `TensorWorker` endpoint without querying Kubernetes
 `WorkerSession` objects. For `LoadModelWeights`, the router resolves the
 artifact in `modelstore`, stages its blobs through `vxpu-agent` `StageBlobs`,
 and forwards the staged blob descriptors to the session's worker. For
+multi-shard artifacts, the router stages and loads weight shards in bounded
+chunks of two shards by default so large checkpoints do not require every shard
+to fit in the agent's local blob directory simultaneously. When a chunk fails
+mid-load, the router best-effort frees any handles created by earlier chunks
+through `FreeTensors`. For
 `LoadCompiledFunction`, the router stages `<package_key>.pt2` through
 `vxpu-agent` `StagePackages` and forwards the load request to the session's
 worker. Each forwarded RPC makes one attempt and returns

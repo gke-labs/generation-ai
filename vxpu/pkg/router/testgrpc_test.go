@@ -135,6 +135,7 @@ type fakeAgent struct {
 	stagePkgErrors      []error
 	onStart             func(context.Context, *pb.StartProcessRequest) error
 	onStage             func(*pb.StagePackagesRequest) error
+	onStageBlobs        func(*pb.StageBlobsRequest) error
 }
 
 func (f *fakeAgent) setEndpoint(ep string) {
@@ -255,8 +256,14 @@ func (f *fakeAgent) StagePackages(_ context.Context, req *pb.StagePackagesReques
 
 func (f *fakeAgent) StageBlobs(_ context.Context, req *pb.StageBlobsRequest) (*pb.StageBlobsResponse, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.stageBlobCalls = append(f.stageBlobCalls, req)
+	onStageBlobs := f.onStageBlobs
+	f.mu.Unlock()
+	if onStageBlobs != nil {
+		if err := onStageBlobs(req); err != nil {
+			return nil, err
+		}
+	}
 	return &pb.StageBlobsResponse{}, nil
 }
 

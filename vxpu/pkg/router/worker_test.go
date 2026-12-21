@@ -31,6 +31,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -86,6 +87,8 @@ type fakeTensorWorker struct {
 	statsBlock       <-chan struct{}
 	syncWaits        []*bool
 	loadWeightsCalls []*pb.LoadModelWeightsRequest
+	onLoadWeights    func(*pb.LoadModelWeightsRequest, func() uint64) (*pb.LoadModelWeightsResponse, error)
+	freeTensorCalls  []*pb.FreeTensorsRequest
 	definedReqs      []*pb.DefineFunctionRequest
 }
 
@@ -365,6 +368,7 @@ func (w *fakeTensorWorker) FreeTensors(_ context.Context, req *pb.FreeTensorsReq
 	if !ok {
 		return nil, status.Errorf(codes.NotFound, "session %q not found", req.GetSessionId())
 	}
+	w.freeTensorCalls = append(w.freeTensorCalls, proto.CloneOf(req))
 	var freed uint64
 	for _, h := range req.GetHandles() {
 		if _, exists := sess.tensors[h]; exists {
@@ -705,13 +709,21 @@ func (w *fakeTensorWorker) LoadModelWeights(_ context.Context, req *pb.LoadModel
 		return nil, status.Errorf(codes.NotFound, "session %q not found", req.GetSessionId())
 	}
 	w.loadWeightsCalls = append(w.loadWeightsCalls, proto.CloneOf(req))
+	allocHandle := func() uint64 {
+		sess.nextHandle++
+		sess.tensors[sess.nextHandle] = fakeTensor{shape: []int64{1}, dtype: "float32"}
+		return sess.nextHandle
+	}
+	if w.onLoadWeights != nil {
+		return w.onLoadWeights(req, allocHandle)
+	}
 	weights := make([]*pb.NamedTensorMeta, 0, len(req.GetBlobs()))
 	for _, b := range req.GetBlobs() {
-		sess.nextHandle++
+		h := allocHandle()
 		weights = append(weights, &pb.NamedTensorMeta{
 			Name: b.GetFilename(),
 			Tensor: &pb.TensorMeta{
-				Handle:   sess.nextHandle,
+				Handle:   h,
 				Shape:    []int64{1},
 				Dtype:    "float32",
 				ReadOnly: true,
@@ -1063,19 +1075,27 @@ func TestResolveModelWeightBlobs(t *testing.T) {
 		{"vxpu narrowed", "vxpu-artifacts/org/compiled", "v1", []string{"embed.weight"}, []string{sha1}, codes.OK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			blobs, _, err := srv.resolveModelWeightBlobs(ctx, tc.repo+":"+tc.tag, tc.repo, tc.tag, tc.tensorNames, nil)
+			resolved, _, err := srv.resolveModelWeightBlobs(ctx, tc.repo+":"+tc.tag, tc.repo, tc.tag, tc.tensorNames, nil)
 			if status.Code(err) != tc.wantCode {
 				t.Fatalf("code = %v, want %v (err=%v)", status.Code(err), tc.wantCode, err)
 			}
 			if tc.wantCode != codes.OK {
 				return
 			}
-			got := make([]string, len(blobs))
-			for i, b := range blobs {
-				got[i] = b.GetSha256()
+			got := make([]string, len(resolved.blobs))
+			for i, b := range resolved.blobs {
+				got[i] = b.blob.GetSha256()
 			}
 			if strings.Join(got, ",") != strings.Join(tc.wantSHAs, ",") {
 				t.Fatalf("blobs = %v, want %v", got, tc.wantSHAs)
+			}
+			if len(tc.tensorNames) > 0 {
+				if !resolved.hasTensorMap {
+					t.Fatalf("hasTensorMap = false, want true for indexed filtered load")
+				}
+				if strings.Join(resolved.blobs[0].tensorNames, ",") != strings.Join(tc.tensorNames, ",") {
+					t.Fatalf("blob[0].tensorNames = %v, want %v", resolved.blobs[0].tensorNames, tc.tensorNames)
+				}
 			}
 		})
 	}
@@ -1462,6 +1482,463 @@ func TestLoadModelWeights_SessionKeepAliveAndMidImportClose(t *testing.T) {
 		t.Fatalf("worker LoadModelWeights calls = %d, want 1 (must not load for closed session)", len(worker.loadWeightsCalls))
 	}
 	worker.mu.Unlock()
+}
+
+func TestLoadModelWeights_ChunkedShardsAndKeepAlive(t *testing.T) {
+	ctx := t.Context()
+	shas := []string{
+		strings.Repeat("1", 64),
+		strings.Repeat("2", 64),
+		strings.Repeat("3", 64),
+		strings.Repeat("4", 64),
+		strings.Repeat("5", 64),
+	}
+	shardTensors := map[string][]string{
+		shas[0]: {"z.weight", "m.weight"},
+		shas[1]: {"d.weight"},
+		shas[2]: {"c.weight"},
+		shas[3]: {"b.weight"},
+		shas[4]: {"a.weight"},
+	}
+	weightMap := make(map[string]string)
+	layers := make([]weightstore.Layer, 0, len(shas)+1)
+	for i, sha := range shas {
+		filename := fmt.Sprintf("model-%05d-of-%05d.safetensors", i+1, len(shas))
+		layers = append(layers, weightstore.Layer{
+			Digest:      "sha256:" + sha,
+			Annotations: map[string]string{weightstore.AnnotationTitle: filename},
+		})
+		for _, name := range shardTensors[sha] {
+			weightMap[name] = filename
+		}
+	}
+	idxBody, err := json.Marshal(map[string]any{"weight_map": weightMap})
+	if err != nil {
+		t.Fatalf("marshal index: %v", err)
+	}
+	idxSum := sha256.Sum256(idxBody)
+	idxSha := hex.EncodeToString(idxSum[:])
+	layers = append(layers, weightstore.Layer{
+		Digest:      "sha256:" + idxSha,
+		Annotations: map[string]string{weightstore.AnnotationTitle: "model.safetensors.index.json"},
+	})
+
+	storeSrv := startFakeModelstoreForWeights(t, map[string]weightstore.Manifest{
+		"org/sharded-5:main": {SchemaVersion: 2, Layers: layers},
+	}, map[string][]byte{idxSha: idxBody})
+
+	worker := newFakeTensorWorker()
+	workerAddr := startFakeWorkerServer(t, worker)
+	agentSrv := &fakeAgent{endpoint: workerAddr}
+
+	var (
+		mu      sync.Mutex
+		now     = time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+		events  []string
+		routerS *Server
+	)
+	routerSrv := NewServer(nil, "", "", "")
+	routerS = routerSrv
+	routerSrv.workerSessionKeepAlive = 30 * time.Second
+	routerSrv.workerSessionNow = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	routerSrv.weightStageChunkSize = 2
+	routerSrv.UseLocalAgent(startAgent(t, agentSrv))
+	routerSrv.UseWeightStore(weightstore.New(storeSrv.URL))
+
+	agentSrv.onStageBlobs = func(req *pb.StageBlobsRequest) error {
+		mu.Lock()
+		events = append(events, fmt.Sprintf("stage:%d", len(req.GetNames())))
+		// Advance past half the keep-alive window per stage; without per-chunk touch the session would expire.
+		now = now.Add(20 * time.Second)
+		mu.Unlock()
+		return nil
+	}
+	worker.onLoadWeights = func(req *pb.LoadModelWeightsRequest, alloc func() uint64) (*pb.LoadModelWeightsResponse, error) {
+		mu.Lock()
+		events = append(events, fmt.Sprintf("load:%d", len(req.GetBlobs())))
+		mu.Unlock()
+		// Exercise idle pruning mid-load; rs.touch(s) after StageBlobs must keep the session live.
+		routerS.snapshotLiveWorkerSessionCounts("", 0)
+
+		var weights []*pb.NamedTensorMeta
+		for _, b := range req.GetBlobs() {
+			for _, name := range shardTensors[b.GetSha256()] {
+				weights = append(weights, &pb.NamedTensorMeta{
+					Name:   name,
+					Tensor: &pb.TensorMeta{Handle: alloc(), Shape: []int64{1}, Dtype: "float32", ReadOnly: true},
+				})
+			}
+		}
+		return &pb.LoadModelWeightsResponse{Weights: weights}, nil
+	}
+
+	client := startRouterGRPC(t, routerSrv)
+	sess, err := client.CreateSession(ctx, &pb.CreateSessionRequest{})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	sid := sess.GetSessionId()
+
+	resp, err := client.LoadModelWeights(ctx, &pb.LoadModelWeightsRequest{
+		SessionId: sid,
+		Artifact:  "org/sharded-5:main",
+	})
+	if err != nil {
+		t.Fatalf("LoadModelWeights: %v", err)
+	}
+
+	// Verify StageBlobs never received more than chunkSize shards and strictly interleaved with LoadModelWeights.
+	agentSrv.mu.Lock()
+	if len(agentSrv.stageBlobCalls) != 3 {
+		t.Fatalf("StageBlobs calls = %d, want 3", len(agentSrv.stageBlobCalls))
+	}
+	wantStageBatches := [][]string{{shas[0], shas[1]}, {shas[2], shas[3]}, {shas[4]}}
+	for i, want := range wantStageBatches {
+		got := agentSrv.stageBlobCalls[i].GetNames()
+		if len(got) > routerSrv.weightStageChunkSize {
+			t.Fatalf("StageBlobs[%d] staged %d blobs, exceeds chunk size %d", i, len(got), routerSrv.weightStageChunkSize)
+		}
+		if strings.Join(got, ",") != strings.Join(want, ",") {
+			t.Fatalf("StageBlobs[%d] = %v, want %v", i, got, want)
+		}
+	}
+	agentSrv.mu.Unlock()
+
+	mu.Lock()
+	gotEvents := strings.Join(events, ",")
+	mu.Unlock()
+	wantEvents := "stage:2,load:2,stage:2,load:2,stage:1,load:1"
+	if gotEvents != wantEvents {
+		t.Fatalf("event order = %q, want %q", gotEvents, wantEvents)
+	}
+
+	gotNames := make([]string, len(resp.GetWeights()))
+	for i, w := range resp.GetWeights() {
+		gotNames[i] = w.GetName()
+	}
+	wantNames := []string{"a.weight", "b.weight", "c.weight", "d.weight", "m.weight", "z.weight"}
+	if strings.Join(gotNames, ",") != strings.Join(wantNames, ",") {
+		t.Fatalf("merged weights = %v, want %v", gotNames, wantNames)
+	}
+
+	if _, err := client.Sync(ctx, &pb.SyncRequest{SessionId: sid}); err != nil {
+		t.Fatalf("Sync after multi-chunk load failed (session expired): %v", err)
+	}
+}
+
+func TestLoadModelWeights_ChunkedFilteredTensorNames(t *testing.T) {
+	ctx := t.Context()
+	shas := []string{
+		strings.Repeat("a", 64),
+		strings.Repeat("b", 64),
+		strings.Repeat("c", 64),
+		strings.Repeat("d", 64),
+	}
+	shardTensors := map[string][]string{
+		shas[0]: {"layer0.q", "layer0.k"},
+		shas[1]: {"layer1.q"},
+		shas[2]: {"layer2.q", "layer2.v"},
+		shas[3]: {"head.w"},
+	}
+	idxBody := []byte(`{"weight_map":{` +
+		`"layer0.q":"model-00001-of-00004.safetensors",` +
+		`"layer0.k":"model-00001-of-00004.safetensors",` +
+		`"layer1.q":"model-00002-of-00004.safetensors",` +
+		`"layer2.q":"model-00003-of-00004.safetensors",` +
+		`"layer2.v":"model-00003-of-00004.safetensors",` +
+		`"head.w":"model-00004-of-00004.safetensors"}}`)
+	idxSum := sha256.Sum256(idxBody)
+	idxSha := hex.EncodeToString(idxSum[:])
+
+	storeSrv := startFakeModelstoreForWeights(t, map[string]weightstore.Manifest{
+		"org/indexed:main": {
+			SchemaVersion: 2,
+			Layers: []weightstore.Layer{
+				{Digest: "sha256:" + shas[0], Annotations: map[string]string{weightstore.AnnotationTitle: "model-00001-of-00004.safetensors"}},
+				{Digest: "sha256:" + shas[1], Annotations: map[string]string{weightstore.AnnotationTitle: "model-00002-of-00004.safetensors"}},
+				{Digest: "sha256:" + shas[2], Annotations: map[string]string{weightstore.AnnotationTitle: "model-00003-of-00004.safetensors"}},
+				{Digest: "sha256:" + shas[3], Annotations: map[string]string{weightstore.AnnotationTitle: "model-00004-of-00004.safetensors"}},
+				{Digest: "sha256:" + idxSha, Annotations: map[string]string{weightstore.AnnotationTitle: "model.safetensors.index.json"}},
+			},
+		},
+		"org/unindexed:main": {
+			SchemaVersion: 2,
+			Layers: []weightstore.Layer{
+				{Digest: "sha256:" + shas[0], Annotations: map[string]string{weightstore.AnnotationTitle: "part1.safetensors"}},
+				{Digest: "sha256:" + shas[1], Annotations: map[string]string{weightstore.AnnotationTitle: "part2.safetensors"}},
+				{Digest: "sha256:" + shas[2], Annotations: map[string]string{weightstore.AnnotationTitle: "part3.safetensors"}},
+			},
+		},
+	}, map[string][]byte{idxSha: idxBody})
+
+	worker := newFakeTensorWorker()
+	worker.onLoadWeights = func(req *pb.LoadModelWeightsRequest, alloc func() uint64) (*pb.LoadModelWeightsResponse, error) {
+		available := make(map[string]bool)
+		for _, b := range req.GetBlobs() {
+			for _, name := range shardTensors[b.GetSha256()] {
+				available[name] = true
+			}
+		}
+		var names []string
+		if len(req.GetTensorNames()) > 0 {
+			for _, name := range req.GetTensorNames() {
+				if !available[name] {
+					return nil, status.Errorf(codes.NotFound, "requested tensor(s) not found in weight blobs: %s", name)
+				}
+				names = append(names, name)
+			}
+		} else {
+			for name := range available {
+				names = append(names, name)
+			}
+		}
+		slices.Sort(names)
+		weights := make([]*pb.NamedTensorMeta, 0, len(names))
+		for _, name := range names {
+			weights = append(weights, &pb.NamedTensorMeta{
+				Name:   name,
+				Tensor: &pb.TensorMeta{Handle: alloc(), Shape: []int64{1}, Dtype: "float32", ReadOnly: true},
+			})
+		}
+		return &pb.LoadModelWeightsResponse{Weights: weights}, nil
+	}
+	workerAddr := startFakeWorkerServer(t, worker)
+	agentSrv := &fakeAgent{endpoint: workerAddr}
+
+	routerSrv := NewServer(nil, "", "", "")
+	routerSrv.weightStageChunkSize = 2
+	routerSrv.UseLocalAgent(startAgent(t, agentSrv))
+	routerSrv.UseWeightStore(weightstore.New(storeSrv.URL))
+	client := startRouterGRPC(t, routerSrv)
+
+	sess, err := client.CreateSession(ctx, &pb.CreateSessionRequest{})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	sid := sess.GetSessionId()
+
+	// 1. Indexed filtered load routes each requested tensor to the chunk holding its shard and skips unreferenced shards.
+	resp, err := client.LoadModelWeights(ctx, &pb.LoadModelWeightsRequest{
+		SessionId:   sid,
+		Artifact:    "org/indexed:main",
+		TensorNames: []string{"head.w", "layer2.v", "layer0.q", "layer0.q"},
+	})
+	if err != nil {
+		t.Fatalf("LoadModelWeights(indexed filtered): %v", err)
+	}
+	worker.mu.Lock()
+	if len(worker.loadWeightsCalls) != 2 {
+		t.Fatalf("worker calls = %d, want 2", len(worker.loadWeightsCalls))
+	}
+	call0 := worker.loadWeightsCalls[0]
+	call1 := worker.loadWeightsCalls[1]
+	worker.mu.Unlock()
+	if got := strings.Join(call0.GetTensorNames(), ","); got != "layer0.q,layer2.v" {
+		t.Fatalf("chunk 0 tensor_names = %q, want layer0.q,layer2.v", got)
+	}
+	if got := strings.Join(call1.GetTensorNames(), ","); got != "head.w" {
+		t.Fatalf("chunk 1 tensor_names = %q, want head.w", got)
+	}
+	agentSrv.mu.Lock()
+	if len(agentSrv.stageBlobCalls) != 2 ||
+		strings.Join(agentSrv.stageBlobCalls[0].GetNames(), ",") != shas[0]+","+shas[2] ||
+		strings.Join(agentSrv.stageBlobCalls[1].GetNames(), ",") != shas[3] {
+		t.Fatalf("StageBlobs calls = %+v, want [%s,%s] and [%s]", agentSrv.stageBlobCalls, shas[0], shas[2], shas[3])
+	}
+	agentSrv.mu.Unlock()
+
+	gotNames := make([]string, len(resp.GetWeights()))
+	for i, w := range resp.GetWeights() {
+		gotNames[i] = w.GetName()
+	}
+	if strings.Join(gotNames, ",") != "head.w,layer0.q,layer2.v" {
+		t.Fatalf("returned weights = %v, want [head.w layer0.q layer2.v]", gotNames)
+	}
+
+	// 2. Missing tensor on an indexed artifact fails with NotFound before staging or calling the worker.
+	if _, err := client.LoadModelWeights(ctx, &pb.LoadModelWeightsRequest{
+		SessionId:   sid,
+		Artifact:    "org/indexed:main",
+		TensorNames: []string{"layer0.q", "does.not.exist"},
+	}); status.Code(err) != codes.NotFound {
+		t.Fatalf("LoadModelWeights(missing indexed tensor) code = %v, want NotFound (err=%v)", status.Code(err), err)
+	}
+	agentSrv.mu.Lock()
+	if len(agentSrv.stageBlobCalls) != 2 {
+		t.Fatalf("StageBlobs calls after missing tensor = %d, want 2", len(agentSrv.stageBlobCalls))
+	}
+	agentSrv.mu.Unlock()
+
+	// 3. Unindexed multi-shard filtered load falls back to a single batch so the worker resolves or rejects names.
+	unindexedResp, err := client.LoadModelWeights(ctx, &pb.LoadModelWeightsRequest{
+		SessionId:   sid,
+		Artifact:    "org/unindexed:main",
+		TensorNames: []string{"layer0.k", "layer2.q"},
+	})
+	if err != nil {
+		t.Fatalf("LoadModelWeights(unindexed filtered): %v", err)
+	}
+	if len(unindexedResp.GetWeights()) != 2 {
+		t.Fatalf("unindexed filtered weights = %d, want 2", len(unindexedResp.GetWeights()))
+	}
+	agentSrv.mu.Lock()
+	lastStage := agentSrv.stageBlobCalls[len(agentSrv.stageBlobCalls)-1].GetNames()
+	agentSrv.mu.Unlock()
+	if strings.Join(lastStage, ",") != shas[0]+","+shas[1]+","+shas[2] {
+		t.Fatalf("unindexed filtered StageBlobs = %v, want all 3 shards", lastStage)
+	}
+	if _, err := client.LoadModelWeights(ctx, &pb.LoadModelWeightsRequest{
+		SessionId:   sid,
+		Artifact:    "org/unindexed:main",
+		TensorNames: []string{"layer0.k", "missing.w"},
+	}); status.Code(err) != codes.NotFound {
+		t.Fatalf("LoadModelWeights(missing unindexed tensor) code = %v, want NotFound (err=%v)", status.Code(err), err)
+	}
+}
+
+func TestLoadModelWeights_ChunkFailureFreesEarlierHandles(t *testing.T) {
+	ctx := t.Context()
+	shas := []string{
+		strings.Repeat("1", 64),
+		strings.Repeat("2", 64),
+		strings.Repeat("3", 64),
+		strings.Repeat("4", 64),
+		strings.Repeat("5", 64),
+	}
+	layers := make([]weightstore.Layer, len(shas))
+	for i, sha := range shas {
+		layers[i] = weightstore.Layer{
+			Digest:      "sha256:" + sha,
+			Annotations: map[string]string{weightstore.AnnotationTitle: fmt.Sprintf("shard-%d.safetensors", i+1)},
+		}
+	}
+	storeSrv := startFakeModelstoreForWeights(t, map[string]weightstore.Manifest{
+		"org/five-shards:main": {SchemaVersion: 2, Layers: layers},
+	}, nil)
+
+	newHarness := func(t *testing.T) (pb.TensorWorkerClient, string, *fakeAgent, *fakeTensorWorker) {
+		t.Helper()
+		worker := newFakeTensorWorker()
+		workerAddr := startFakeWorkerServer(t, worker)
+		agentSrv := &fakeAgent{endpoint: workerAddr}
+		routerSrv := NewServer(nil, "", "", "")
+		routerSrv.weightStageChunkSize = 2
+		routerSrv.UseLocalAgent(startAgent(t, agentSrv))
+		routerSrv.UseWeightStore(weightstore.New(storeSrv.URL))
+		client := startRouterGRPC(t, routerSrv)
+		sess, err := client.CreateSession(ctx, &pb.CreateSessionRequest{})
+		if err != nil {
+			t.Fatalf("CreateSession: %v", err)
+		}
+		return client, sess.GetSessionId(), agentSrv, worker
+	}
+
+	t.Run("worker error on third chunk frees chunks 0 and 1", func(t *testing.T) {
+		client, sid, _, worker := newHarness(t)
+		var chunkCalls int
+		worker.onLoadWeights = func(req *pb.LoadModelWeightsRequest, alloc func() uint64) (*pb.LoadModelWeightsResponse, error) {
+			chunkCalls++
+			if chunkCalls == 3 {
+				return nil, status.Error(codes.ResourceExhausted, "simulated CUDA OOM on chunk 2")
+			}
+			weights := make([]*pb.NamedTensorMeta, 0, len(req.GetBlobs()))
+			for _, b := range req.GetBlobs() {
+				weights = append(weights, &pb.NamedTensorMeta{
+					Name:   b.GetFilename(),
+					Tensor: &pb.TensorMeta{Handle: alloc(), Shape: []int64{1}, Dtype: "float32", ReadOnly: true},
+				})
+			}
+			return &pb.LoadModelWeightsResponse{Weights: weights}, nil
+		}
+
+		_, err := client.LoadModelWeights(ctx, &pb.LoadModelWeightsRequest{
+			SessionId: sid,
+			Artifact:  "org/five-shards:main",
+		})
+		if status.Code(err) != codes.ResourceExhausted {
+			t.Fatalf("code = %v, want ResourceExhausted (err=%v)", status.Code(err), err)
+		}
+		worker.mu.Lock()
+		defer worker.mu.Unlock()
+		if len(worker.freeTensorCalls) != 1 || len(worker.freeTensorCalls[0].GetHandles()) != 4 {
+			t.Fatalf("FreeTensors calls = %+v, want 1 call freeing 4 handles", worker.freeTensorCalls)
+		}
+		if live := len(worker.sessions[sid].tensors); live != 0 {
+			t.Fatalf("leaked tensors in worker session = %d, want 0", live)
+		}
+	})
+
+	t.Run("stage error on second chunk frees chunk 0", func(t *testing.T) {
+		client, sid, agentSrv, worker := newHarness(t)
+		var stageCalls int
+		agentSrv.onStageBlobs = func(_ *pb.StageBlobsRequest) error {
+			stageCalls++
+			if stageCalls == 2 {
+				return status.Error(codes.Unavailable, "simulated modelstore disconnect")
+			}
+			return nil
+		}
+
+		_, err := client.LoadModelWeights(ctx, &pb.LoadModelWeightsRequest{
+			SessionId: sid,
+			Artifact:  "org/five-shards:main",
+		})
+		if status.Code(err) != codes.Unavailable {
+			t.Fatalf("code = %v, want Unavailable (err=%v)", status.Code(err), err)
+		}
+		worker.mu.Lock()
+		defer worker.mu.Unlock()
+		if len(worker.freeTensorCalls) != 1 || len(worker.freeTensorCalls[0].GetHandles()) != 2 {
+			t.Fatalf("FreeTensors calls = %+v, want 1 call freeing 2 handles", worker.freeTensorCalls)
+		}
+		if live := len(worker.sessions[sid].tensors); live != 0 {
+			t.Fatalf("leaked tensors in worker session = %d, want 0", live)
+		}
+	})
+
+	t.Run("duplicate tensor across chunks fails and frees all handles", func(t *testing.T) {
+		client, sid, _, worker := newHarness(t)
+		var chunkCalls int
+		worker.onLoadWeights = func(req *pb.LoadModelWeightsRequest, alloc func() uint64) (*pb.LoadModelWeightsResponse, error) {
+			chunkCalls++
+			if chunkCalls == 2 {
+				return &pb.LoadModelWeightsResponse{
+					Weights: []*pb.NamedTensorMeta{
+						{Name: "unique.w", Tensor: &pb.TensorMeta{Handle: alloc(), Shape: []int64{1}, Dtype: "float32", ReadOnly: true}},
+						{Name: "shard-1.safetensors", Tensor: &pb.TensorMeta{Handle: alloc(), Shape: []int64{1}, Dtype: "float32", ReadOnly: true}},
+					},
+				}, nil
+			}
+			weights := make([]*pb.NamedTensorMeta, 0, len(req.GetBlobs()))
+			for _, b := range req.GetBlobs() {
+				weights = append(weights, &pb.NamedTensorMeta{
+					Name:   b.GetFilename(),
+					Tensor: &pb.TensorMeta{Handle: alloc(), Shape: []int64{1}, Dtype: "float32", ReadOnly: true},
+				})
+			}
+			return &pb.LoadModelWeightsResponse{Weights: weights}, nil
+		}
+
+		_, err := client.LoadModelWeights(ctx, &pb.LoadModelWeightsRequest{
+			SessionId: sid,
+			Artifact:  "org/five-shards:main",
+		})
+		if status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), "duplicate tensor") {
+			t.Fatalf("err = %v, want InvalidArgument mentioning duplicate tensor", err)
+		}
+		worker.mu.Lock()
+		defer worker.mu.Unlock()
+		if len(worker.freeTensorCalls) != 1 || len(worker.freeTensorCalls[0].GetHandles()) != 4 {
+			t.Fatalf("FreeTensors calls = %+v, want 1 call freeing all 4 handles", worker.freeTensorCalls)
+		}
+		if live := len(worker.sessions[sid].tensors); live != 0 {
+			t.Fatalf("leaked tensors in worker session = %d, want 0", live)
+		}
+	})
 }
 
 func encodeFloat32Slice(vals []float32) []byte {
