@@ -376,22 +376,23 @@ func (s *Server) stageOneBlob(ctx context.Context, blobDir, sha string) (int64, 
 }
 
 // stageArtifact fetches an artifact's manifest from the store, stages its layer
-// blobs via StageBlobs, and links each named file into destDir.
-func (s *Server) stageArtifact(ctx context.Context, ref, destDir string) error {
+// blobs via StageBlobs, and links each named file into destDir. On success it
+// returns a function that releases the blob pins once the consumer process exits.
+func (s *Server) stageArtifact(ctx context.Context, ref, destDir string) (func(), error) {
 	repo, tag, err := weightstore.ParseArtifactRef(ref)
 	if err != nil {
-		return status.Errorf(codes.InvalidArgument, "staging artifact %q: %v", ref, err)
+		return nil, status.Errorf(codes.InvalidArgument, "staging artifact %q: %v", ref, err)
 	}
 	if s.Store == nil {
-		return status.Errorf(codes.FailedPrecondition, "staging artifact %q: no store configured on agent", ref)
+		return nil, status.Errorf(codes.FailedPrecondition, "staging artifact %q: no store configured on agent", ref)
 	}
 	blobDir := s.BlobDir
 	if blobDir == "" {
-		return status.Errorf(codes.FailedPrecondition, "staging artifact %q: agent has no blob directory configured", ref)
+		return nil, status.Errorf(codes.FailedPrecondition, "staging artifact %q: agent has no blob directory configured", ref)
 	}
 	manifest, err := s.Store.GetManifest(ctx, repo, tag)
 	if err != nil {
-		return status.Errorf(codes.Unavailable, "staging artifact %q: %v", ref, err)
+		return nil, status.Errorf(codes.Unavailable, "staging artifact %q: %v", ref, err)
 	}
 	type layerLink struct {
 		title string
@@ -406,38 +407,45 @@ func (s *Server) stageArtifact(ctx context.Context, ref, destDir string) error {
 		}
 		cleanTitle := filepath.Clean(title)
 		if strings.HasPrefix(cleanTitle, "..") || filepath.IsAbs(cleanTitle) {
-			return status.Errorf(codes.InvalidArgument, "staging artifact %q: layer title %q escapes destination", ref, title)
+			return nil, status.Errorf(codes.InvalidArgument, "staging artifact %q: layer title %q escapes destination", ref, title)
 		}
 		sha, ok := strings.CutPrefix(layer.Digest, "sha256:")
 		if !ok {
-			return status.Errorf(codes.InvalidArgument, "staging artifact %q: unsupported digest %q for %s", ref, layer.Digest, cleanTitle)
+			return nil, status.Errorf(codes.InvalidArgument, "staging artifact %q: unsupported digest %q for %s", ref, layer.Digest, cleanTitle)
 		}
 		links = append(links, layerLink{title: cleanTitle, sha: sha})
 		shas = append(shas, sha)
 	}
 	if len(links) == 0 {
-		return status.Errorf(codes.Unavailable, "staging artifact %q: manifest has no named layers", ref)
+		return nil, status.Errorf(codes.Unavailable, "staging artifact %q: manifest has no named layers", ref)
 	}
-	defer s.blobCache.pin(shas)()
+	unpin := s.blobCache.pin(shas)
+	ok := false
+	defer func() {
+		if !ok {
+			unpin()
+		}
+	}()
 	if _, err := s.StageBlobs(ctx, &pb.StageBlobsRequest{Names: shas}); err != nil {
-		return status.Errorf(status.Code(err), "staging artifact %q: %v", ref, status.Convert(err).Message())
+		return nil, status.Errorf(status.Code(err), "staging artifact %q: %v", ref, status.Convert(err).Message())
 	}
 	if err := os.RemoveAll(destDir); err != nil {
-		return status.Errorf(codes.Internal, "staging artifact %q: resetting directory: %v", ref, err)
+		return nil, status.Errorf(codes.Internal, "staging artifact %q: resetting directory: %v", ref, err)
 	}
 	if err := os.MkdirAll(destDir, 0o755); err != nil {
-		return status.Errorf(codes.Internal, "staging artifact %q: creating directory: %v", ref, err)
+		return nil, status.Errorf(codes.Internal, "staging artifact %q: creating directory: %v", ref, err)
 	}
 	for _, l := range links {
 		linkPath := filepath.Join(destDir, l.title)
 		if err := os.MkdirAll(filepath.Dir(linkPath), 0o755); err != nil {
-			return status.Errorf(codes.Internal, "staging artifact %q: creating parent directory for %s: %v", ref, l.title, err)
+			return nil, status.Errorf(codes.Internal, "staging artifact %q: creating parent directory for %s: %v", ref, l.title, err)
 		}
 		if err := os.Symlink(filepath.Join(blobDir, l.sha), linkPath); err != nil {
-			return status.Errorf(codes.Internal, "staging artifact %q: linking %s: %v", ref, l.title, err)
+			return nil, status.Errorf(codes.Internal, "staging artifact %q: linking %s: %v", ref, l.title, err)
 		}
 	}
-	return nil
+	ok = true
+	return unpin, nil
 }
 
 func (s *Server) downloadBlob(ctx context.Context, blobDir, sha string) (int64, error) {
@@ -477,7 +485,7 @@ func (s *Server) downloadBlob(ctx context.Context, blobDir, sha string) (int64, 
 	defer tmp.Cleanup()
 
 	h := sha256.New()
-	w := io.MultiWriter(tmp, h)
+	w := io.MultiWriter(tmp, h, &res.written)
 	buf := make([]byte, 1<<20)
 	n, copyErr := io.CopyBuffer(w, rc, buf)
 	if cerr := rc.Close(); cerr != nil {
@@ -505,13 +513,12 @@ func (s *Server) downloadBlob(ctx context.Context, blobDir, sha string) (int64, 
 		return 0, err
 	}
 
-	if err := tmp.Rename(target); err != nil {
+	if err := res.commit(func() error { return tmp.Rename(target) }); err != nil {
 		if ctx.Err() != nil {
 			return 0, status.FromContextError(ctx.Err()).Err()
 		}
 		return 0, status.Errorf(codes.Internal, "placing blob %s: %v", sha, err)
 	}
-	res.commit()
 	return n, nil
 }
 
@@ -656,7 +663,7 @@ func cleanStaleTempBlobs(blobDir string) {
 }
 
 func stagedBlobs(blobDir string) ([]*pb.BlobInfo, error) {
-	entries, _, _, err := scanBlobDir(blobDir)
+	entries, _, err := scanBlobDir(blobDir)
 	if err != nil {
 		return nil, err
 	}

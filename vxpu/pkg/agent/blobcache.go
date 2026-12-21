@@ -22,8 +22,8 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -39,23 +39,23 @@ const defaultBlobFreeHeadroomPercent = 15
 
 // blobState tracks in-flight pins and LRU access order for one staged blob.
 type blobState struct {
-	// pins is the number of active StageBlobs or stageArtifact calls holding this blob.
+	// pins is the number of active requests or processes holding this blob.
 	pins int
-	// lastUsed is the monotonic sequence number of the most recent cache hit or download.
+	// lastUsed is the monotonic sequence number of the most recent hit or download.
 	lastUsed uint64
 }
 
 // blobCache coordinates pinning, recency tracking, space reservations, and
 // LRU eviction for staged blobs in BlobDir. Its zero value is ready to use.
 type blobCache struct {
-	// mu serializes pin updates, recency updates, space reservations, and eviction.
+	// mu serializes pin updates, recency updates, space reservations, renames, and eviction.
 	mu sync.Mutex
 	// entries maps blob sha256 to its pin count and last-used sequence number.
 	entries map[string]*blobState
+	// active holds in-flight blob download reservations.
+	active map[*blobReservation]struct{}
 	// accessSeq monotonically increments on each cache hit or completed download.
 	accessSeq uint64
-	// reservedBytes is the total bytes reserved by in-flight blob downloads.
-	reservedBytes int64
 }
 
 type stagedBlobEntry struct {
@@ -69,38 +69,40 @@ type stagedBlobEntry struct {
 	lastUsed uint64
 }
 
-// blobReservation tracks bytes reserved for a single in-flight blob download.
+type byteCounter atomic.Int64
+
+func (c *byteCounter) Write(p []byte) (int, error) {
+	(*atomic.Int64)(c).Add(int64(len(p)))
+	return len(p), nil
+}
+
+// blobReservation tracks reserved and written bytes for one in-flight download.
 type blobReservation struct {
 	// server is the owning agent server.
 	server *Server
 	// sha is the sha256 of the downloading blob.
 	sha string
-	// reserved is the number of bytes currently held in reservedBytes.
+	// reserved is the byte budget held for this download.
 	reserved int64
-	// done reports whether the reservation has been released or committed.
+	// written counts bytes already written to this download's temporary file on disk.
+	written byteCounter
+	// done reports whether the reservation has been committed or released.
 	done bool
 }
 
-// pin increments the pin count for each unique sha in shas and returns a
+// pin increments the pin count for each sha in shas and returns an idempotent
 // function that releases those pins.
 func (c *blobCache) pin(shas []string) func() {
 	if len(shas) == 0 {
 		return func() {}
 	}
-	unique := make([]string, 0, len(shas))
-	seen := make(map[string]bool, len(shas))
-	for _, sha := range shas {
-		if !seen[sha] {
-			seen[sha] = true
-			unique = append(unique, sha)
-		}
-	}
+	pinned := append([]string(nil), shas...)
 
 	c.mu.Lock()
 	if c.entries == nil {
 		c.entries = make(map[string]*blobState)
 	}
-	for _, sha := range unique {
+	for _, sha := range pinned {
 		e := c.entries[sha]
 		if e == nil {
 			e = &blobState{}
@@ -114,7 +116,7 @@ func (c *blobCache) pin(shas []string) func() {
 	return func() {
 		once.Do(func() {
 			c.mu.Lock()
-			for _, sha := range unique {
+			for _, sha := range pinned {
 				e := c.entries[sha]
 				if e == nil {
 					continue
@@ -140,6 +142,20 @@ func (c *blobCache) touchLocked(sha string) {
 		c.entries[sha] = e
 	}
 	e.lastUsed = c.accessSeq
+}
+
+// inFlightLocked sums reserved and still-unwritten bytes across all active
+// downloads except exclude, capping each download's written progress at its
+// own reservation so chunked downloads cannot mask another download's writes.
+func (c *blobCache) inFlightLocked(exclude *blobReservation) (reserved, unwritten int64) {
+	for r := range c.active {
+		if r == exclude {
+			continue
+		}
+		reserved += r.reserved
+		unwritten += max(int64(0), r.reserved-(*atomic.Int64)(&r.written).Load())
+	}
+	return reserved, unwritten
 }
 
 func (s *Server) blobFreeHeadroomPercent() int {
@@ -172,14 +188,19 @@ func (s *Server) touchBlob(ctx context.Context, path, sha string) {
 // blobs, reserveBlobSpace returns ResourceExhausted.
 func (s *Server) reserveBlobSpace(ctx context.Context, blobDir, sha string, size int64) (*blobReservation, error) {
 	size = max(int64(0), size)
-	s.blobCache.mu.Lock()
-	defer s.blobCache.mu.Unlock()
+	c := &s.blobCache
+	c.mu.Lock()
+	defer c.mu.Unlock()
 
-	if err := s.makeSpaceLocked(ctx, blobDir, sha, size, size, s.blobCache.reservedBytes, 0); err != nil {
+	if err := s.makeSpaceLocked(ctx, blobDir, sha, size, size, nil); err != nil {
 		return nil, err
 	}
-	s.blobCache.reservedBytes += size
-	return &blobReservation{server: s, sha: sha, reserved: size}, nil
+	res := &blobReservation{server: s, sha: sha, reserved: size}
+	if c.active == nil {
+		c.active = make(map[*blobReservation]struct{})
+	}
+	c.active[res] = struct{}{}
+	return res, nil
 }
 
 // expand ensures an already-written temporary file of actualSize bytes fits
@@ -193,43 +214,44 @@ func (r *blobReservation) expand(ctx context.Context, blobDir string, actualSize
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	otherReserved := max(int64(0), c.reservedBytes-r.reserved)
-	if err := r.server.makeSpaceLocked(ctx, blobDir, r.sha, actualSize, 0, otherReserved, actualSize); err != nil {
+	if err := r.server.makeSpaceLocked(ctx, blobDir, r.sha, actualSize, 0, r); err != nil {
 		return err
 	}
-	c.reservedBytes += actualSize - r.reserved
 	r.reserved = actualSize
 	return nil
 }
 
-func (r *blobReservation) finish(recordAccess bool) {
-	if r == nil || r.done {
+// commit runs place under the cache lock so renaming the blob into BlobDir,
+// releasing the reservation, and recording recency happen atomically.
+func (r *blobReservation) commit(place func() error) error {
+	c := &r.server.blobCache
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := place(); err != nil {
+		return err
+	}
+	delete(c.active, r)
+	r.done = true
+	c.touchLocked(r.sha)
+	return nil
+}
+
+// release cancels the reservation on download failure without updating recency.
+func (r *blobReservation) release() {
+	if r == nil {
 		return
 	}
 	c := &r.server.blobCache
 	c.mu.Lock()
-	c.reservedBytes = max(int64(0), c.reservedBytes-r.reserved)
-	if recordAccess {
-		c.touchLocked(r.sha)
+	if !r.done {
+		delete(c.active, r)
+		r.done = true
 	}
-	r.done = true
 	c.mu.Unlock()
 }
 
-// commit releases the reservation after the blob is renamed into place and
-// records the blob as most recently used.
-func (r *blobReservation) commit() { r.finish(true) }
-
-// release cancels the reservation on download failure without updating recency.
-func (r *blobReservation) release() { r.finish(false) }
-
-// makeSpaceLocked checks both MaxBlobCacheBytes and filesystem free-space
-// headroom for a blob requiring additionalCacheBytes in the cache and
-// additionalDiskBytes of new writes on disk. It evicts unpinned blobs in LRU
-// order until both bounds are satisfied, or returns ResourceExhausted if the
-// blob still cannot fit. The caller must hold s.blobCache.mu.
-func (s *Server) makeSpaceLocked(ctx context.Context, blobDir, sha string, additionalCacheBytes, additionalDiskBytes, otherReserved, selfTempBytes int64) error {
-	blobs, stagedBytes, tempBytes, err := scanBlobDir(blobDir)
+func (s *Server) makeSpaceLocked(ctx context.Context, blobDir, sha string, additionalCache, additionalDisk int64, self *blobReservation) error {
+	blobs, stagedBytes, err := scanBlobDir(blobDir)
 	if err != nil {
 		return status.Errorf(codes.Internal, "scanning blob directory %s: %v", blobDir, err)
 	}
@@ -239,19 +261,38 @@ func (s *Server) makeSpaceLocked(ctx context.Context, blobDir, sha string, addit
 	}
 
 	minFreeBytes := freeHeadroomBytes(totalBytes, s.blobFreeHeadroomPercent())
-	otherUnwritten := max(int64(0), otherReserved-max(int64(0), tempBytes-selfTempBytes))
+	otherReserved, otherUnwritten := s.blobCache.inFlightLocked(self)
 
 	var byteCapDeficit int64
 	if s.MaxBlobCacheBytes > 0 {
-		byteCapDeficit = max(int64(0), stagedBytes+otherReserved+additionalCacheBytes-s.MaxBlobCacheBytes)
+		byteCapDeficit = max(int64(0), stagedBytes+otherReserved+additionalCache-s.MaxBlobCacheBytes)
 	}
-	headroomDeficit := max(int64(0), minFreeBytes-(availBytes-otherUnwritten-additionalDiskBytes))
+	headroomDeficit := max(int64(0), minFreeBytes-(availBytes-otherUnwritten-additionalDisk))
 
 	needToFree := max(byteCapDeficit, headroomDeficit)
 	if needToFree <= 0 {
 		return nil
 	}
 
+	freed := s.evictUnpinnedLocked(ctx, blobDir, blobs, needToFree)
+	if freed >= needToFree {
+		return nil
+	}
+	if byteCapDeficit >= headroomDeficit && s.MaxBlobCacheBytes > 0 {
+		return status.Errorf(
+			codes.ResourceExhausted,
+			"blob %s (%d bytes) exceeds blob cache cap (%d bytes) after evicting all unpinned blobs (%d bytes staged, %d bytes in flight)",
+			sha, additionalCache, s.MaxBlobCacheBytes, stagedBytes-freed, otherReserved,
+		)
+	}
+	return status.Errorf(
+		codes.ResourceExhausted,
+		"blob %s (%d bytes) does not fit within filesystem free-space headroom on %s (%d bytes available after eviction, %d bytes required free out of %d total)",
+		sha, additionalCache, blobDir, availBytes+freed-otherUnwritten, minFreeBytes, totalBytes,
+	)
+}
+
+func (s *Server) evictUnpinnedLocked(ctx context.Context, blobDir string, blobs []stagedBlobEntry, needToFree int64) int64 {
 	candidates := make([]stagedBlobEntry, 0, len(blobs))
 	for _, b := range blobs {
 		if st := s.blobCache.entries[b.name]; st != nil {
@@ -294,53 +335,33 @@ func (s *Server) makeSpaceLocked(ctx context.Context, blobDir, sha string, addit
 		freed += victim.size
 		log.Info("Evicted staged blob", "blob", victim.name, "size", victim.size)
 	}
-
-	if freed >= needToFree {
-		return nil
-	}
-	if byteCapDeficit >= headroomDeficit && s.MaxBlobCacheBytes > 0 {
-		return status.Errorf(
-			codes.ResourceExhausted,
-			"blob %s (%d bytes) exceeds blob cache cap (%d bytes) after evicting all unpinned blobs (%d bytes staged, %d bytes in flight)",
-			sha, additionalCacheBytes, s.MaxBlobCacheBytes, stagedBytes-freed, otherReserved,
-		)
-	}
-	return status.Errorf(
-		codes.ResourceExhausted,
-		"blob %s (%d bytes) does not fit within filesystem free-space headroom on %s (%d bytes available after eviction, %d bytes required free out of %d total)",
-		sha, additionalCacheBytes, blobDir, availBytes+freed-otherUnwritten, minFreeBytes, totalBytes,
-	)
+	return freed
 }
 
-func scanBlobDir(blobDir string) (blobs []stagedBlobEntry, stagedBytes, tempBytes int64, err error) {
+func scanBlobDir(blobDir string) ([]stagedBlobEntry, int64, error) {
 	entries, err := os.ReadDir(blobDir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, 0, 0, nil
+			return nil, 0, nil
 		}
-		return nil, 0, 0, err
+		return nil, 0, err
 	}
+	var (
+		blobs       []stagedBlobEntry
+		stagedBytes int64
+	)
 	for _, entry := range entries {
-		if !entry.Type().IsRegular() {
+		if !entry.Type().IsRegular() || !sha256Pattern.MatchString(entry.Name()) {
 			continue
 		}
-		name := entry.Name()
-		if sha256Pattern.MatchString(name) {
-			info, err := entry.Info()
-			if err != nil {
-				continue
-			}
-			blobs = append(blobs, stagedBlobEntry{name: name, size: info.Size(), modTime: info.ModTime()})
-			stagedBytes += info.Size()
-		} else if strings.HasPrefix(name, ".") && strings.Contains(name, ".tmp-") {
-			info, err := entry.Info()
-			if err != nil {
-				continue
-			}
-			tempBytes += info.Size()
+		info, err := entry.Info()
+		if err != nil {
+			continue
 		}
+		blobs = append(blobs, stagedBlobEntry{name: entry.Name(), size: info.Size(), modTime: info.ModTime()})
+		stagedBytes += info.Size()
 	}
-	return blobs, stagedBytes, tempBytes, nil
+	return blobs, stagedBytes, nil
 }
 
 func freeHeadroomBytes(totalBytes int64, percent int) int64 {

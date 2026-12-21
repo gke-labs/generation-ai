@@ -1983,7 +1983,10 @@ func TestStageBlobs_InFlightBatchPinned(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(blobDir, shaB)); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("expected oversized blob %s not to be placed on disk, stat err: %v", shaB, err)
 	}
-	entries, _ := os.ReadDir(blobDir)
+	entries, err := os.ReadDir(blobDir)
+	if err != nil {
+		t.Fatalf("ReadDir(%s): %v", blobDir, err)
+	}
 	for _, entry := range entries {
 		if strings.HasPrefix(entry.Name(), ".") {
 			t.Errorf("found leftover temp file %s", entry.Name())
@@ -2020,7 +2023,11 @@ func TestStageBlobs_CannotFitReturnsResourceExhausted(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(blobDir, shaHuge)); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("expected huge blob not to exist on disk, stat err: %v", err)
 		}
-		if entries, _ := os.ReadDir(blobDir); len(entries) != 0 {
+		entries, err := os.ReadDir(blobDir)
+		if err != nil {
+			t.Fatalf("ReadDir(%s): %v", blobDir, err)
+		}
+		if len(entries) != 0 {
 			t.Errorf("expected empty blobDir after evicting unpinned blobs and rejecting huge blob, found %d entries", len(entries))
 		}
 	})
@@ -2054,7 +2061,11 @@ func TestStageBlobs_CannotFitReturnsResourceExhausted(t *testing.T) {
 		if status.Code(err) != codes.ResourceExhausted {
 			t.Fatalf("StageBlobs(toobig) code = %v, want ResourceExhausted (err: %v)", status.Code(err), err)
 		}
-		if entries, _ := os.ReadDir(blobDir); len(entries) != 0 {
+		entries, err := os.ReadDir(blobDir)
+		if err != nil {
+			t.Fatalf("ReadDir(%s): %v", blobDir, err)
+		}
+		if len(entries) != 0 {
 			t.Errorf("expected empty blobDir after evicting unpinned blobs and failing headroom check, found %d entries", len(entries))
 		}
 	})
@@ -2087,8 +2098,197 @@ func TestStageBlobs_CannotFitReturnsResourceExhausted(t *testing.T) {
 		if status.Code(err) != codes.ResourceExhausted {
 			t.Fatalf("StageBlobs(chunked) code = %v, want ResourceExhausted (err: %v)", status.Code(err), err)
 		}
-		if entries, _ := os.ReadDir(blobDir); len(entries) != 0 {
+		entries, err := os.ReadDir(blobDir)
+		if err != nil {
+			t.Fatalf("ReadDir(%s): %v", blobDir, err)
+		}
+		if len(entries) != 0 {
 			t.Errorf("expected no leftover files after rejected chunked blob, found %d entries", len(entries))
 		}
 	})
+}
+
+func TestStageBlobs_ChunkedDownloadDoesNotMaskConcurrentReservation(t *testing.T) {
+	ctx := t.Context()
+	shaChunked, blobChunked := makeSizedBlob("chunked-", 300)
+	shaSized, blobSized := makeSizedBlob("sized-", 200)
+	shaThird, blobThird := makeSizedBlob("third-", 100)
+
+	releaseDownloads := make(chan struct{})
+	chunkedWrote := make(chan struct{})
+	sizedHeadersSent := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/blobs/" + shaChunked:
+			// Stream 200 bytes without Content-Length (reserved=0), then pause.
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(blobChunked[:200])
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			close(chunkedWrote)
+			<-releaseDownloads
+			_, _ = w.Write(blobChunked[200:])
+		case "/blobs/" + shaSized:
+			// Send Content-Length=200 (reserved=200, written=0), then pause before body.
+			w.Header().Set("Content-Length", strconv.Itoa(len(blobSized)))
+			w.WriteHeader(http.StatusOK)
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			close(sizedHeadersSent)
+			<-releaseDownloads
+			_, _ = w.Write(blobSized)
+		case "/blobs/" + shaThird:
+			w.Header().Set("Content-Length", strconv.Itoa(len(blobThird)))
+			_, _ = w.Write(blobThird)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	blobDir := t.TempDir()
+	// 1000B total, 400B base used -> 600B available initially (headroom 150B -> 450B usable).
+	// After chunked writes 200B to disk, 400B remains available.
+	// Sized reserves 200B (unwritten=200B), leaving 200B projected free.
+	// Third needs 100B, which would leave 100B < 150B headroom and must be rejected.
+	const (
+		totalFSBytes = int64(1000)
+		baseUsed     = int64(400)
+	)
+	server := newStageServer(blobDir, weightstore.New(srv.URL))
+	server.BlobFSUsage = func(dir string) (int64, int64, error) {
+		used := baseUsed + dirRegularBytes(dir)
+		return max(int64(0), totalFSBytes-used), totalFSBytes, nil
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, _ = server.StageBlobs(ctx, &pb.StageBlobsRequest{Names: []string{shaChunked}})
+	}()
+	// Wait until chunked has written its 200B chunk to its temp file on disk.
+	<-chunkedWrote
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if dirRegularBytes(blobDir) >= 200 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := dirRegularBytes(blobDir); got < 200 {
+		t.Fatalf("timed out waiting for chunked temp file bytes, got %d", got)
+	}
+
+	go func() {
+		defer wg.Done()
+		_, _ = server.StageBlobs(ctx, &pb.StageBlobsRequest{Names: []string{shaSized}})
+	}()
+	<-sizedHeadersSent
+	// Wait until shaSized has registered its 200B reservation.
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		server.blobCache.mu.Lock()
+		reserved, _ := server.blobCache.inFlightLocked(nil)
+		server.blobCache.mu.Unlock()
+		if reserved >= 200 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	_, err := server.StageBlobs(ctx, &pb.StageBlobsRequest{Names: []string{shaThird}})
+	close(releaseDownloads)
+	wg.Wait()
+
+	if status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("StageBlobs(third) code = %v, want ResourceExhausted (err: %v)", status.Code(err), err)
+	}
+}
+
+func TestStageBlobs_ExactFitConcurrentCommitNoDoubleCount(t *testing.T) {
+	ctx := t.Context()
+	for i := range 20 {
+		shaA, blobA := makeSizedBlob(fmt.Sprintf("fit-a-%d-", i), 60)
+		shaB, blobB := makeSizedBlob(fmt.Sprintf("fit-b-%d-", i), 40)
+		srv := newBlobMapServer(t, map[string][]byte{shaA: blobA, shaB: blobB})
+
+		blobDir := t.TempDir()
+		server := newStageServer(blobDir, weightstore.New(srv.URL))
+		server.MaxBlobCacheBytes = 100
+		server.BlobFSUsage = func(string) (int64, int64, error) {
+			return 8 << 30, 10 << 30, nil
+		}
+
+		if _, err := server.StageBlobs(ctx, &pb.StageBlobsRequest{Names: []string{shaA, shaB}}); err != nil {
+			t.Fatalf("iter %d: StageBlobs([60B, 40B]) under 100B cap failed: %v", i, err)
+		}
+	}
+}
+
+func TestStartProcess_ArtifactBlobsPinnedUntilExit(t *testing.T) {
+	ctx := t.Context()
+	srcDir := t.TempDir()
+	artData := []byte(strings.Repeat("a", 60))
+	if err := os.WriteFile(filepath.Join(srcDir, "manifest.json"), []byte(`{"model":"tiny"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "decode.pt2"), artData, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ts := weightstoretest.NewServer(t)
+	artRef := ts.PutArtifact(t, "vxpu-artifacts/pinned-test", "v1", srcDir)
+	otherData := []byte(strings.Repeat("b", 60))
+	otherSha := sha256Hex(otherData)
+	ts.PutFiles("vxpu-artifacts/other", "v1", map[string][]byte{"other.bin": otherData})
+
+	workRoot := t.TempDir()
+	srv, err := NewServer("", workRoot, weightstore.New(ts.URL))
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer srv.Stop()
+	srv.Host = "127.0.0.1"
+	srv.MaxBlobCacheBytes = 100
+	srv.BlobFSUsage = func(string) (int64, int64, error) {
+		return 8 << 30, 10 << 30, nil
+	}
+	srv.Processes = map[string]ProcessConfig{
+		"compiler": {
+			Binary:          "sh",
+			Args:            []string{"-c", "sleep 30"},
+			AcceptsArtifact: true,
+			Serves:          true,
+		},
+	}
+
+	if _, err := srv.StartProcess(ctx, &pb.StartProcessRequest{
+		Id:       "comp-pin",
+		Process:  "compiler",
+		Artifact: artRef,
+	}); err != nil {
+		t.Fatalf("StartProcess: %v", err)
+	}
+
+	// While the process is running, its artifact blobs (76B total) stay pinned so
+	// staging another 60B blob under a 100B cap fails rather than breaking symlinks.
+	if _, err := srv.StageBlobs(ctx, &pb.StageBlobsRequest{Names: []string{otherSha}}); status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("StageBlobs while artifact process running: code = %v, want ResourceExhausted (err: %v)", status.Code(err), err)
+	}
+	artFile := filepath.Join(workRoot, "processes", "comp-pin", "artifact", "decode.pt2")
+	if got, err := os.ReadFile(artFile); err != nil || string(got) != string(artData) {
+		t.Fatalf("artifact symlink broken while process running: err=%v len=%d", err, len(got))
+	}
+
+	// Stopping the process releases the artifact pins so the blobs can be evicted.
+	if _, err := srv.StopProcess(ctx, &pb.StopProcessRequest{Id: "comp-pin"}); err != nil {
+		t.Fatalf("StopProcess: %v", err)
+	}
+	if _, err := srv.StageBlobs(ctx, &pb.StageBlobsRequest{Names: []string{otherSha}}); err != nil {
+		t.Fatalf("StageBlobs after process stopped: %v", err)
+	}
 }

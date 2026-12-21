@@ -1692,10 +1692,11 @@ the agent evicts unpinned blobs from oldest to newest until the cache stays
 within `--max-blob-cache-bytes` (when set) and keeps at least 15% of the
 underlying filesystem free, staying above kubelet's 10% `nodefs.available`
 eviction threshold. Both cache hits and new downloads update blob recency. The
-agent pins every blob in an active `StageBlobs` or artifact-staging request so
-concurrent downloads in a batch never evict each other. If a blob still cannot
-fit after the agent evicts all unpinned blobs, `StageBlobs` returns
-`ResourceExhausted` rather than filling the disk.
+agent pins every blob in an active `StageBlobs` request and keeps an artifact's
+blobs pinned until the process using that artifact exits, so concurrent
+downloads and running artifact-backed processes never have their blobs evicted.
+If a blob still cannot fit after the agent evicts all unpinned blobs,
+`StageBlobs` returns `ResourceExhausted` rather than filling the disk.
 
 The agent only reports facts; decisions belong to the coordinator.
 
