@@ -100,6 +100,7 @@ def _run_in_subprocess() -> int:
             super().__init__(default_device="cpu")
             self.define_calls: int = 0
             self.define_compiles: list[bool] = []
+            self.define_requests: list[worker_pb2.DefineFunctionRequest] = []
             self.call_calls: int = 0
             self.free_handles_count: int = 0
             self.freed_handles: list[int] = []
@@ -173,6 +174,7 @@ def _run_in_subprocess() -> int:
         def reset_counts(self) -> None:
             self.define_calls = 0
             self.define_compiles.clear()
+            self.define_requests.clear()
             self.call_calls = 0
             self.unary_put_calls = 0
             self.unary_get_calls = 0
@@ -201,6 +203,7 @@ def _run_in_subprocess() -> int:
         ) -> worker_pb2.DefineFunctionResponse:
             self.define_calls += 1
             self.define_compiles.append(bool(request.compile))
+            self.define_requests.append(request)
             return super().DefineFunction(request, context)
 
         def CallFunction(
@@ -2052,6 +2055,19 @@ def _run_in_subprocess() -> int:
                 )
                 self.assertTrue(torch.equal(vx_out.sequences.cpu(), ref_out.sequences))
                 self.assertEqual((self.servicer.define_compiles, self.servicer.total_fn_calls()), ([True], 3))
+                self.assertEqual(len(self.servicer.define_requests), 1)
+                def_req = self.servicer.define_requests[0]
+                self.assertTrue(def_req.HasField("provenance"))
+                self.assertTrue(
+                    {"LlamaAttention", "LlamaMLP", "Linear"}.issubset(
+                        set(def_req.provenance.module_types)
+                    )
+                )
+                self.assertTrue(
+                    any("self_attn" in p for p in def_req.provenance.module_paths)
+                )
+                self.assertTrue(any(":" in loc for loc in def_req.provenance.source_locations))
+                self.assertTrue(any(op.provenance_id > 0 for op in def_req.ops))
                 self.assertEqual(len(vx_out.scores), len(ref_out.scores))
                 for vx_score, ref_score in zip(vx_out.scores, ref_out.scores, strict=True):
                     self.assertTrue(torch.allclose(vx_score.cpu(), ref_score, atol=1e-4, rtol=1e-4))
