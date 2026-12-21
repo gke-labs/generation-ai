@@ -227,6 +227,50 @@ jobs:
           name: artifacts-ap-verify-generate
           path: /tmp/artifacts
           if-no-files-found: ignore
+  test-vxpu-go-planner:
+    runs-on: ubuntu-latest
+    env:
+      ARTIFACTS: /tmp/artifacts
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7.0.1
+        with:
+          # Presubmit scripts never push; don't leave the token in
+          # .git/config (zizmor: artipacked).
+          persist-credentials: false
+
+      - name: Run test-vxpu-go-planner
+        run: ./dev/ci/presubmits/test-vxpu-go-planner
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # ratchet:actions/upload-artifact@v7.0.2
+        with:
+          name: artifacts-test-vxpu-go-planner
+          path: /tmp/artifacts
+          if-no-files-found: ignore
+  test-vxpu-go-router:
+    runs-on: ubuntu-latest
+    env:
+      ARTIFACTS: /tmp/artifacts
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7.0.1
+        with:
+          # Presubmit scripts never push; don't leave the token in
+          # .git/config (zizmor: artipacked).
+          persist-credentials: false
+
+      - name: Run test-vxpu-go-router
+        run: ./dev/ci/presubmits/test-vxpu-go-router
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # ratchet:actions/upload-artifact@v7.0.2
+        with:
+          name: artifacts-test-vxpu-go-router
+          path: /tmp/artifacts
+          if-no-files-found: ignore
   test-vxpu-image:
     runs-on: ubuntu-latest
     env:
@@ -249,7 +293,7 @@ jobs:
           name: artifacts-test-vxpu-image
           path: /tmp/artifacts
           if-no-files-found: ignore
-  test-vxpu-python:
+  test-vxpu-python-compiler:
     runs-on: ubuntu-latest
     env:
       ARTIFACTS: /tmp/artifacts
@@ -261,13 +305,35 @@ jobs:
           # .git/config (zizmor: artipacked).
           persist-credentials: false
 
-      - name: Run test-vxpu-python
-        run: ./dev/ci/presubmits/test-vxpu-python
+      - name: Run test-vxpu-python-compiler
+        run: ./dev/ci/presubmits/test-vxpu-python-compiler
 
       - name: Upload artifacts
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # ratchet:actions/upload-artifact@v7.0.2
         with:
-          name: artifacts-test-vxpu-python
+          name: artifacts-test-vxpu-python-compiler
+          path: /tmp/artifacts
+          if-no-files-found: ignore
+  test-vxpu-python-worker:
+    runs-on: ubuntu-latest
+    env:
+      ARTIFACTS: /tmp/artifacts
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7.0.1
+        with:
+          # Presubmit scripts never push; don't leave the token in
+          # .git/config (zizmor: artipacked).
+          persist-credentials: false
+
+      - name: Run test-vxpu-python-worker
+        run: ./dev/ci/presubmits/test-vxpu-python-worker
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # ratchet:actions/upload-artifact@v7.0.2
+        with:
+          name: artifacts-test-vxpu-python-worker
           path: /tmp/artifacts
           if-no-files-found: ignore
