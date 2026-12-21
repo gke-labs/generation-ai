@@ -39,7 +39,11 @@ class TestTorchVxpuPrototype(unittest.TestCase):
 
     def test_import_has_no_global_privateuse1_side_effect(self) -> None:
         code = "; ".join([
-            "import torch, torch_vxpu",
+            "import sys, torch",
+            "from vxpu import remote, remote_pretrained",
+            "assert 'torch_vxpu' not in sys.modules, 'importing vxpu.remote/remote_pretrained imported torch_vxpu'",
+            "assert not hasattr(torch, 'vxpu'), 'vxpu.remote_pretrained registered torch.vxpu'",
+            "import torch_vxpu",
             "assert not hasattr(torch, 'vxpu'), 'import torch_vxpu registered torch.vxpu'",
             "acc = torch.accelerator.current_accelerator(check_available=False)",
             "assert acc is None or acc.type != 'vxpu', f'unexpected accelerator: {acc}'",
@@ -487,6 +491,303 @@ def _run_in_subprocess() -> int:
                 self.assertEqual(st["sync_fallback_calls"], 0)
                 out = x.cpu()
                 self.assertAlmostEqual(float(out[0, 0].item()), 501.0, places=4)
+
+        def _pretrained_fixture(self) -> Any:
+            import contextlib
+            import hashlib
+            import shutil
+            import tempfile
+            from collections.abc import Callable, Generator
+            from dataclasses import dataclass
+            from unittest import mock
+
+            from transformers import AutoModelForCausalLM, Qwen2Config, Qwen2ForCausalLM
+            from transformers import modeling_utils
+            from transformers.utils import hub as tf_hub
+
+            class _PretrainedServicer(worker_server.TensorWorkerServicer):
+                def __init__(self, blob_dir: str, sha: str) -> None:
+                    super().__init__(default_device="cpu", blob_dir=blob_dir)
+                    self._sha = sha
+                    self.loaded_artifacts: list[str] = []
+                    self.put_bytes: int = 0
+                    self.put_shapes: list[tuple[int, ...]] = []
+                    self.created_sessions: list[str] = []
+                    self.closed_sessions: list[str] = []
+                    self.fail_load_code: grpc.StatusCode | None = None
+                    self.inject_unsupported_dtype: bool = False
+
+                def reset_counters(self) -> None:
+                    self.loaded_artifacts.clear()
+                    self.put_bytes = 0
+                    self.put_shapes.clear()
+
+                def live_tensors(self, session_id: str) -> int:
+                    sessions: dict[str, Any] = getattr(self, "_sessions")
+                    sess = sessions.get(session_id)
+                    if sess is None:
+                        return 0
+                    return sum(int(t.handle_count) for t in sess.memory.session_occupancy(session_id))
+
+                def CreateSession(
+                    self, request: worker_pb2.CreateSessionRequest, context: grpc.ServicerContext
+                ) -> worker_pb2.CreateSessionResponse:
+                    resp = super().CreateSession(request, context)
+                    self.created_sessions.append(resp.session_id)
+                    return resp
+
+                def CloseSession(
+                    self, request: worker_pb2.CloseSessionRequest, context: grpc.ServicerContext
+                ) -> worker_pb2.CloseSessionResponse:
+                    resp = super().CloseSession(request, context)
+                    self.closed_sessions.append(request.session_id)
+                    return resp
+
+                def PutTensor(
+                    self, request: worker_pb2.PutTensorRequest, context: grpc.ServicerContext
+                ) -> worker_pb2.PutTensorResponse:
+                    self.put_bytes += len(request.data)
+                    self.put_shapes.append(tuple(int(d) for d in request.shape))
+                    return super().PutTensor(request, context)
+
+                def LoadModelWeights(
+                    self, request: worker_pb2.LoadModelWeightsRequest, context: grpc.ServicerContext
+                ) -> worker_pb2.LoadModelWeightsResponse:
+                    self.loaded_artifacts.append(request.artifact)
+                    if self.fail_load_code is not None:
+                        context.abort(self.fail_load_code, "simulated LoadModelWeights failure")
+                    if request.artifact != "org/model:main":
+                        context.abort(grpc.StatusCode.NOT_FOUND, f"unknown artifact {request.artifact}")
+                    req = worker_pb2.LoadModelWeightsRequest(
+                        session_id=request.session_id,
+                        artifact=request.artifact,
+                        blobs=[worker_pb2.WeightBlob(sha256=self._sha, filename="model.safetensors")],
+                        tensor_names=list(request.tensor_names),
+                    )
+                    resp = super().LoadModelWeights(req, context)
+                    if self.inject_unsupported_dtype:
+                        sess = getattr(self, "_sessions")[request.session_id]
+                        bad_meta = sess.store_tensor(torch.zeros((2,), dtype=torch.uint16))
+                        resp.weights.append(
+                            worker_pb2.NamedTensorMeta(name="unsupported.scale", tensor=bad_meta)
+                        )
+                    return resp
+
+            @dataclass
+            class _Fixture:
+                addr: str
+                model_dir: str
+                servicer: _PretrainedServicer
+                stock_calls: list[tuple[str, list[str]]]
+                auto_load: Callable[..., Any]
+                ids: torch.Tensor
+                ref_logits: torch.Tensor
+                pretrained_cls: Any
+                tf_hub: Any
+                pre_fp: Any
+                pre_cf: Any
+
+            @contextlib.contextmanager
+            def _open() -> Generator[_Fixture, None, None]:
+                auto_load: Callable[..., Any] = getattr(AutoModelForCausalLM, "from_pretrained")
+                with tempfile.TemporaryDirectory() as tmp:
+                    blob_dir = os.path.join(tmp, "blobs")
+                    model_dir = os.path.join(tmp, "model")
+                    os.makedirs(blob_dir)
+                    _seed(0)
+                    cfg = Qwen2Config(
+                        vocab_size=64, hidden_size=32, intermediate_size=64,
+                        num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2,
+                        max_position_embeddings=64, tie_word_embeddings=True,
+                    )
+                    getattr(Qwen2ForCausalLM(cfg), "save_pretrained")(model_dir)
+                    st_path = os.path.join(model_dir, "model.safetensors")
+                    with open(st_path, "rb") as f:
+                        sha = hashlib.sha256(f.read()).hexdigest()
+                    shutil.copyfile(st_path, os.path.join(blob_dir, sha))
+
+                    ref_model: Any = auto_load(model_dir, dtype=torch.bfloat16).eval()
+                    ids = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
+                    with torch.no_grad():
+                        ref_logits: torch.Tensor = ref_model(ids).logits
+
+                    servicer = _PretrainedServicer(blob_dir, sha)
+                    server = grpc.server(futures.ThreadPoolExecutor(max_workers=4))
+                    worker_pb2_grpc.add_TensorWorkerServicer_to_server(servicer, server)
+                    port = server.add_insecure_port("127.0.0.1:0")
+                    server.start()
+                    orig_cached_files: Any = getattr(tf_hub, "cached_files")
+                    stock_calls: list[tuple[str, list[str]]] = []
+
+                    def _redirect(path_or_repo_id: str, filenames: list[str], **kwargs: Any) -> Any:
+                        if path_or_repo_id == "org/model":
+                            stock_calls.append((path_or_repo_id, list(filenames)))
+                            return [os.path.join(model_dir, name) for name in filenames]
+                        return orig_cached_files(path_or_repo_id, filenames, **kwargs)
+
+                    pretrained_cls: Any = modeling_utils.PreTrainedModel
+                    try:
+                        setattr(tf_hub, "cached_files", _redirect)
+                        pre_fp = pretrained_cls.__dict__["from_pretrained"]
+                        pre_cf = tf_hub.__dict__["cached_files"]
+                        with mock.patch("transformers.models.auto.auto_factory.resolve_revision", return_value="main"):
+                            yield _Fixture(
+                                addr=f"127.0.0.1:{port}",
+                                model_dir=model_dir,
+                                servicer=servicer,
+                                stock_calls=stock_calls,
+                                auto_load=auto_load,
+                                ids=ids,
+                                ref_logits=ref_logits,
+                                pretrained_cls=pretrained_cls,
+                                tf_hub=tf_hub,
+                                pre_fp=pre_fp,
+                                pre_cf=pre_cf,
+                            )
+                    finally:
+                        torch_vxpu.disconnect()
+                        remote.disable()
+                        setattr(tf_hub, "cached_files", orig_cached_files)
+                        server.stop(grace=1)
+                        servicer.close()
+
+            return _open()
+
+        def test_from_pretrained_zero_upload_hydration(self) -> None:
+            from vxpu import remote_pretrained
+
+            with self._pretrained_fixture() as fx:
+                with torch_vxpu.connect(fx.addr, device="cpu") as vsess:
+                    self.assertIsNot(fx.pretrained_cls.__dict__["from_pretrained"], fx.pre_fp)
+                    for dm in ({"": "vxpu"}, "vxpu", "vxpu:0", torch.device("vxpu")):
+                        fx.servicer.reset_counters()
+                        fx.stock_calls.clear()
+                        model: Any = fx.auto_load("org/model", dtype=torch.bfloat16, device_map=dm).eval()
+                        self.assertEqual(fx.servicer.loaded_artifacts, ["org/model:main"])
+                        self.assertFalse(any(f.endswith(".safetensors") for _, fs in fx.stock_calls for f in fs))
+                        self.assertLess(fx.servicer.put_bytes, 128)
+                        param_shapes = {tuple(int(d) for d in p.shape) for p in model.parameters()}
+                        self.assertFalse(any(s in param_shapes for s in fx.servicer.put_shapes))
+                        self.assertEqual(model.model.embed_tokens.weight.device, torch.device("vxpu:0"))
+                        self.assertIs(model.lm_head.weight, model.model.embed_tokens.weight)
+                        self.assertEqual(len(remote_pretrained._stub_registry), 0)  # pyright: ignore[reportPrivateUsage]
+                        with torch.no_grad():
+                            out: torch.Tensor = model(fx.ids.to("vxpu")).logits.cpu()
+                        torch.testing.assert_close(out, fx.ref_logits, atol=1e-2, rtol=1e-2)
+                        del model
+                        gc.collect()
+                        vsess.flush_frees()
+                        self.assertEqual(fx.servicer.live_tensors(vsess.session_id), 0)
+
+                self.assertIs(fx.pretrained_cls.__dict__["from_pretrained"], fx.pre_fp)
+                self.assertIs(fx.tf_hub.__dict__["cached_files"], fx.pre_cf)
+
+        def test_from_pretrained_fallbacks_and_unsupported_dtypes(self) -> None:
+            from vxpu import remote_pretrained
+
+            with self._pretrained_fixture() as fx:
+                with torch_vxpu.connect(fx.addr, device="cpu") as vsess:
+                    # Standalone device_map="auto", device_map="cpu", and local paths skip LoadModelWeights.
+                    for path, dm in (("org/model", "auto"), ("org/model", "cpu"), (fx.model_dir, {"": "vxpu"})):
+                        fx.servicer.reset_counters()
+                        fx.stock_calls.clear()
+                        m_skip: Any = fx.auto_load(path, dtype=torch.bfloat16, device_map=dm)
+                        self.assertEqual(fx.servicer.loaded_artifacts, [])
+                        del m_skip
+
+                    # LoadModelWeights RPC failure falls back cleanly to stock download.
+                    fx.servicer.fail_load_code = grpc.StatusCode.FAILED_PRECONDITION
+                    fx.servicer.reset_counters()
+                    fx.stock_calls.clear()
+                    fb: Any = fx.auto_load("org/model", dtype=torch.bfloat16, device_map={"": "vxpu"}).eval()
+                    self.assertEqual(fx.servicer.loaded_artifacts, ["org/model:main"])
+                    self.assertTrue(any(f.endswith(".safetensors") for _, fs in fx.stock_calls for f in fs))
+                    self.assertEqual(fb.model.embed_tokens.weight.device, torch.device("vxpu:0"))
+                    with torch.no_grad():
+                        torch.testing.assert_close(fb(fx.ids.to("vxpu")).logits.cpu(), fx.ref_logits, atol=1e-2, rtol=1e-2)
+                    del fb
+                    gc.collect()
+                    vsess.flush_frees()
+                    fx.servicer.fail_load_code = None
+
+                    # Unsupported weight dtype frees all worker handles and falls back cleanly.
+                    fx.servicer.inject_unsupported_dtype = True
+                    with self.assertRaises(ValueError):
+                        vsess.load_model_weights("org/model:main")
+                    self.assertEqual(fx.servicer.live_tensors(vsess.session_id), 0)
+
+                    fx.servicer.reset_counters()
+                    fx.stock_calls.clear()
+                    fb2: Any = fx.auto_load("org/model", dtype=torch.bfloat16, device_map={"": "vxpu"}).eval()
+                    self.assertEqual(fx.servicer.loaded_artifacts, ["org/model:main"])
+                    self.assertTrue(any(f.endswith(".safetensors") for _, fs in fx.stock_calls for f in fs))
+                    with torch.no_grad():
+                        torch.testing.assert_close(fb2(fx.ids.to("vxpu")).logits.cpu(), fx.ref_logits, atol=1e-2, rtol=1e-2)
+
+            # Malformed "tpu:..." strings on an XLA session return False instead of raising ValueError.
+            class _FakeXlaSession:
+                device = torch.device("xla:0")
+                closed = False
+
+                def load_model_weights(self, artifact: str) -> dict[str, torch.Tensor]:
+                    del artifact
+                    return {}
+
+                def flush_frees(self) -> None:
+                    return
+
+            xla_sess = _FakeXlaSession()
+            self.assertTrue(remote_pretrained._targets_remote_device(xla_sess, "tpu:0"))  # pyright: ignore[reportPrivateUsage]
+            for bad_tpu in ("tpu:abc", "tpu:", "tpu:-1", "tpu:1"):
+                self.assertFalse(remote_pretrained._targets_remote_device(xla_sess, bad_tpu))  # pyright: ignore[reportPrivateUsage]
+
+        def test_from_pretrained_env_config_and_coexistence(self) -> None:
+            from vxpu import plan
+
+            with self._pretrained_fixture() as fx:
+                # VXPU_REMOTE_PRETRAINED=0 skips hook installation and LoadModelWeights.
+                with plan.override_env("VXPU_REMOTE_PRETRAINED", "0"):
+                    with torch_vxpu.connect(fx.addr, device="cpu"):
+                        self.assertIs(fx.pretrained_cls.__dict__["from_pretrained"], fx.pre_fp)
+                        fx.servicer.reset_counters()
+                        fx.stock_calls.clear()
+                        _ = fx.auto_load("org/model", dtype=torch.bfloat16, device_map={"": "vxpu"})
+                        self.assertEqual(fx.servicer.loaded_artifacts, [])
+                        self.assertTrue(any(f.endswith(".safetensors") for _, fs in fx.stock_calls for f in fs))
+
+                # Invalid VXPU_REMOTE_PRETRAINED closes the newly created worker session without leaking.
+                fx.servicer.created_sessions.clear()
+                fx.servicer.closed_sessions.clear()
+                with plan.override_env("VXPU_REMOTE_PRETRAINED", "invalid"):
+                    with self.assertRaises(plan.ConfigError):
+                        torch_vxpu.connect(fx.addr, device="cpu")
+                self.assertEqual(len(fx.servicer.created_sessions), 1)
+                self.assertEqual(fx.servicer.closed_sessions, fx.servicer.created_sessions)
+                self.assertIs(fx.pretrained_cls.__dict__["from_pretrained"], fx.pre_fp)
+
+                # Coexistence via use_session(): vxpu targets hydrate on VxpuSession; cuda/auto stay on RemoteSession.
+                with remote.enable(router=fx.addr, device="cpu") as rsess:
+                    with torch_vxpu.use_session(rsess):
+                        fx.servicer.reset_counters()
+                        fx.stock_calls.clear()
+                        m_vxpu: Any = fx.auto_load("org/model", dtype=torch.bfloat16, device_map={"": "vxpu"}).eval()
+                        self.assertEqual(m_vxpu.model.embed_tokens.weight.device, torch.device("vxpu:0"))
+                        self.assertEqual(fx.servicer.loaded_artifacts, ["org/model:main"])
+                        self.assertFalse(any(f.endswith(".safetensors") for _, fs in fx.stock_calls for f in fs))
+
+                        fx.servicer.reset_counters()
+                        fx.stock_calls.clear()
+                        m_rem: Any = fx.auto_load("org/model", dtype=torch.bfloat16, device_map="cuda").eval()
+                        self.assertIsInstance(m_rem.model.embed_tokens.weight, remote.RemoteTensor)
+                        self.assertEqual(fx.servicer.loaded_artifacts, ["org/model:main"])
+                        self.assertFalse(any(f.endswith(".safetensors") for _, fs in fx.stock_calls for f in fs))
+
+                        # device_map="auto" does not get hijacked by VxpuSession.
+                        fx.servicer.reset_counters()
+                        m_auto: Any = fx.auto_load("org/model", dtype=torch.bfloat16, device_map="auto").eval()
+                        self.assertNotEqual(m_auto.model.embed_tokens.weight.device.type, "vxpu")
+                self.assertIs(fx.pretrained_cls.__dict__["from_pretrained"], fx.pre_fp)
+                self.assertIs(fx.tf_hub.__dict__["cached_files"], fx.pre_cf)
 
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(_IsolatedSuite)
     result = unittest.TextTestRunner(verbosity=2).run(suite)
