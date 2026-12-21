@@ -124,13 +124,6 @@ class StreamExecModule(Protocol):
         raw_frame: bytes,
     ) -> ExecResult: ...
 
-    def execute_batch_payload(
-        self,
-        sess: SessionHandleTable,
-        op_table: StreamOpTable,
-        raw_batch: bytes,
-    ) -> ExecResult: ...
-
 
 _lock = threading.Lock()
 _module: StreamExecModule | None = None

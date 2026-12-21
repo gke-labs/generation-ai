@@ -460,6 +460,320 @@ class TestStreamExecCPP(unittest.TestCase):
         got_w = torch.frombuffer(bytearray(get_w.data), dtype=torch.float32).reshape(2, 2)
         self.assertTrue(torch.equal(got_w, weight))
 
+    def test_read_only_foreach_container_mutation_and_copy_or_view_ops(self) -> None:
+        """Verifies container Tensor(a!)[] mutation rejection and writable copies from to/reshape."""
+        weight = torch.tensor([[1.0, 2.0], [3.0, 4.0]], dtype=torch.float32)
+        sha = _write_safetensors_blob(self._tmpdir.name, "w", weight)
+        sid = self._create_session()
+        load_resp = self.stub.LoadModelWeights(
+            worker_pb2.LoadModelWeightsRequest(
+                session_id=sid,
+                blobs=[worker_pb2.WeightBlob(sha256=sha, filename="model.safetensors")],
+            )
+        )
+        h_w = int(load_resp.weights[0].tensor.handle)
+        h_cast = _CLIENT_H0 + 1
+        h_t = _CLIENT_H0 + 2
+        h_reshaped = _CLIENT_H0 + 3
+
+        # 1. Container in-place op (aten._foreach_add_.Scalar) on a read-only weight must fail.
+        bad_foreach = self._run_stream(
+            [
+                worker_pb2.StreamRequest(open_stream=worker_pb2.StreamOpen(session_id=sid)),
+                worker_pb2.StreamRequest(
+                    run_ops_batch=worker_pb2.StreamRunOpsBatch(
+                        ops=[
+                            worker_pb2.StreamRunOp(
+                                op="aten._foreach_add_.Scalar",
+                                args=[_arg_seq([_arg_h(h_w)]), _arg_float(1.0)],
+                                output_handles=[],
+                            )
+                        ]
+                    )
+                ),
+            ]
+        )
+        self.assertEqual(bad_foreach[1].WhichOneof("frame"), "error_reply")
+        self.assertEqual(
+            bad_foreach[1].error_reply.code,
+            int(grpc.StatusCode.FAILED_PRECONDITION.value[0]),
+        )
+        self.assertIn("read-only", bad_foreach[1].error_reply.message)
+
+        # 2. Freshly allocated outputs from may-alias ops (to.dtype_layout casting dtype and
+        # reshape on a non-contiguous transpose) must be writable, not over-tainted read_only.
+        replies = self._run_stream(
+            [
+                worker_pb2.StreamRequest(open_stream=worker_pb2.StreamOpen(session_id=sid)),
+                worker_pb2.StreamRequest(
+                    run_ops_batch=worker_pb2.StreamRunOpsBatch(
+                        ops=[
+                            worker_pb2.StreamRunOp(
+                                op="aten.to.dtype_layout",
+                                args=[_arg_h(h_w)],
+                                kwargs=[_kw("dtype", _arg_dtype("float64"))],
+                                output_handles=[h_cast],
+                            ),
+                            worker_pb2.StreamRunOp(
+                                op="aten.fill_.Scalar",
+                                args=[_arg_h(h_cast), _arg_float(9.0)],
+                                output_handles=[],
+                            ),
+                            worker_pb2.StreamRunOp(
+                                op="aten.transpose.int",
+                                args=[_arg_h(h_w), _arg_int(0), _arg_int(1)],
+                                output_handles=[h_t],
+                            ),
+                            worker_pb2.StreamRunOp(
+                                op="aten.reshape.default",
+                                args=[_arg_h(h_t), _arg_seq([_arg_int(4)])],
+                                output_handles=[h_reshaped],
+                            ),
+                            worker_pb2.StreamRunOp(
+                                op="aten.fill_.Scalar",
+                                args=[_arg_h(h_reshaped), _arg_float(11.0)],
+                                output_handles=[],
+                            ),
+                        ]
+                    )
+                ),
+                worker_pb2.StreamRequest(
+                    get_tensor=worker_pb2.StreamGetTensor(request_id=1, handle=h_cast)
+                ),
+                worker_pb2.StreamRequest(
+                    get_tensor=worker_pb2.StreamGetTensor(request_id=2, handle=h_reshaped)
+                ),
+            ]
+        )
+        self.assertEqual(replies[1].WhichOneof("frame"), "get_tensor_reply", msg=str(replies[1]))
+        self.assertEqual(replies[2].WhichOneof("frame"), "get_tensor_reply", msg=str(replies[2]))
+        self.assertTrue(
+            torch.equal(
+                _decode_tensor_reply(replies[1].get_tensor_reply),
+                torch.full((2, 2), 9.0, dtype=torch.float64),
+            )
+        )
+        self.assertTrue(
+            torch.equal(
+                _decode_tensor_reply(replies[2].get_tensor_reply),
+                torch.full((4,), 11.0, dtype=torch.float32),
+            )
+        )
+        # Original shared weight remains untouched.
+        get_w = self.stub.GetTensor(worker_pb2.GetTensorRequest(session_id=sid, handle=h_w))
+        got_w = torch.frombuffer(bytearray(get_w.data), dtype=torch.float32).reshape(2, 2)
+        self.assertTrue(torch.equal(got_w, weight))
+
+    def test_backward_undefined_output_mask_parity(self) -> None:
+        """Verifies backward ops with disabled output_mask slots skip undefined tensors like Python."""
+        grad_out = torch.tensor([[0.5, -0.25, 1.0, 0.75]], dtype=torch.float32)
+        inp = torch.tensor([[1.0, 2.0, 3.0, 4.0]], dtype=torch.float32)
+        weight = torch.tensor([1.0, 1.5, 0.5, 2.0], dtype=torch.float32)
+        bias = torch.zeros(4, dtype=torch.float32)
+        _, mean, rstd = torch.ops.aten.native_layer_norm.default(inp, [4], weight, bias, 1e-5)
+
+        def _run_ln_bwd(cpp_enabled: bool) -> tuple[torch.Tensor, torch.Tensor]:
+            stream_exec.set_enabled(cpp_enabled)
+            sid = self._create_session()
+            # Use a read-only shared weight so step 7 exercises aliasing checks too.
+            sha = _write_safetensors_blob(self._tmpdir.name, "ln_w", weight)
+            load_resp = self.stub.LoadModelWeights(
+                worker_pb2.LoadModelWeightsRequest(
+                    session_id=sid,
+                    blobs=[worker_pb2.WeightBlob(sha256=sha, filename="ln.safetensors")],
+                )
+            )
+            h_w = int(load_resp.weights[0].tensor.handle)
+            h_go = _CLIENT_H0 + 1
+            h_in = _CLIENT_H0 + 2
+            h_mean = _CLIENT_H0 + 3
+            h_rstd = _CLIENT_H0 + 4
+            h_b = _CLIENT_H0 + 5
+            h_dx = _CLIENT_H0 + 10
+            h_db = _CLIENT_H0 + 11
+            replies = self._run_stream(
+                [
+                    worker_pb2.StreamRequest(open_stream=worker_pb2.StreamOpen(session_id=sid)),
+                    worker_pb2.StreamRequest(
+                        put_tensor=worker_pb2.StreamPutTensor(
+                            handle=h_go, shape=list(grad_out.shape), dtype="float32", data=_tensor_bytes(grad_out)
+                        )
+                    ),
+                    worker_pb2.StreamRequest(
+                        put_tensor=worker_pb2.StreamPutTensor(
+                            handle=h_in, shape=list(inp.shape), dtype="float32", data=_tensor_bytes(inp)
+                        )
+                    ),
+                    worker_pb2.StreamRequest(
+                        put_tensor=worker_pb2.StreamPutTensor(
+                            handle=h_mean, shape=list(mean.shape), dtype="float32", data=_tensor_bytes(mean)
+                        )
+                    ),
+                    worker_pb2.StreamRequest(
+                        put_tensor=worker_pb2.StreamPutTensor(
+                            handle=h_rstd, shape=list(rstd.shape), dtype="float32", data=_tensor_bytes(rstd)
+                        )
+                    ),
+                    worker_pb2.StreamRequest(
+                        put_tensor=worker_pb2.StreamPutTensor(
+                            handle=h_b, shape=list(bias.shape), dtype="float32", data=_tensor_bytes(bias)
+                        )
+                    ),
+                    worker_pb2.StreamRequest(
+                        run_ops_batch=worker_pb2.StreamRunOpsBatch(
+                            ops=[
+                                worker_pb2.StreamRunOp(
+                                    op="aten.native_layer_norm_backward.default",
+                                    args=[
+                                        _arg_h(h_go),
+                                        _arg_h(h_in),
+                                        _arg_seq([_arg_int(4)]),
+                                        _arg_h(h_mean),
+                                        _arg_h(h_rstd),
+                                        _arg_h(h_w),
+                                        _arg_h(h_b),
+                                        _arg_seq([_arg_bool(True), _arg_bool(False), _arg_bool(True)]),
+                                    ],
+                                    output_handles=[h_dx, h_db],
+                                )
+                            ]
+                        )
+                    ),
+                    worker_pb2.StreamRequest(
+                        get_tensor=worker_pb2.StreamGetTensor(request_id=1, handle=h_dx)
+                    ),
+                    worker_pb2.StreamRequest(
+                        get_tensor=worker_pb2.StreamGetTensor(request_id=2, handle=h_db)
+                    ),
+                ]
+            )
+            self.assertEqual(replies[1].WhichOneof("frame"), "get_tensor_reply", msg=str(replies[1]))
+            self.assertEqual(replies[2].WhichOneof("frame"), "get_tensor_reply", msg=str(replies[2]))
+            dx = _decode_tensor_reply(replies[1].get_tensor_reply)
+            db = _decode_tensor_reply(replies[2].get_tensor_reply)
+            self.stub.CloseSession(worker_pb2.CloseSessionRequest(session_id=sid))
+            return dx, db
+
+        cpp_dx, cpp_db = _run_ln_bwd(True)
+        py_dx, py_db = _run_ln_bwd(False)
+        self.assertTrue(torch.equal(cpp_dx, py_dx))
+        self.assertTrue(torch.equal(cpp_db, py_db))
+
+    def test_invalid_utf8_rebind_sync_and_resize_fallback(self) -> None:
+        """Verifies invalid UTF-8 proto3 strings, stale flush after rebind, and resize_ fallback."""
+        sid = self._create_session()
+        x = torch.tensor([1.0, 2.0], dtype=torch.float32)
+        h_x = _CLIENT_H0 + 1
+        h_y = _CLIENT_H0 + 2
+        h_z = _CLIENT_H0 + 3
+
+        # 1. Invalid UTF-8 inside a proto3 string field must return INVALID_ARGUMENT StreamErrorReply,
+        # never an uncaught UnicodeDecodeError across pybind11.
+        open_raw = worker_pb2.StreamRequest(
+            open_stream=worker_pb2.StreamOpen(session_id=sid)
+        ).SerializeToString()
+        # StreamRequest.run_ops_batch (tag 0x2a) -> StreamRunOpsBatch.ops (tag 0x0a) ->
+        # StreamRunOp.op (tag 0x12) with 2 invalid UTF-8 bytes (0xff, 0xfe).
+        bad_op = b"\x12\x02\xff\xfe"
+        bad_batch = b"\x0a" + bytes([len(bad_op)]) + bad_op
+        bad_frame = b"\x2a" + bytes([len(bad_batch)]) + bad_batch
+        raw_stream = self.channel.stream_stream(
+            "/vxpu.TensorWorker/TensorStream",
+            request_serializer=bytes,
+            response_deserializer=worker_pb2.StreamResponse.FromString,
+        )
+        raw_replies = list(raw_stream(iter([open_raw, bad_frame])))
+        self.assertEqual(raw_replies[1].WhichOneof("frame"), "error_reply")
+        self.assertEqual(
+            raw_replies[1].error_reply.code,
+            int(grpc.StatusCode.INVALID_ARGUMENT.value[0]),
+        )
+
+        # 2. Stale fast-table flush after out-of-band rebind_tensor must force re-seed.
+        self._run_stream(
+            [
+                worker_pb2.StreamRequest(open_stream=worker_pb2.StreamOpen(session_id=sid)),
+                worker_pb2.StreamRequest(
+                    put_tensor=worker_pb2.StreamPutTensor(
+                        handle=h_x, shape=[2], dtype="float32", data=_tensor_bytes(x)
+                    )
+                ),
+                worker_pb2.StreamRequest(
+                    run_ops_batch=worker_pb2.StreamRunOpsBatch(
+                        ops=[
+                            worker_pb2.StreamRunOp(
+                                op="aten.add.Scalar",
+                                args=[_arg_h(h_x), _arg_float(1.0)],
+                                output_handles=[h_y],
+                            )
+                        ]
+                    )
+                ),
+            ]
+        )
+        # Rebind h_x to [10.0, 20.0] and verify next C++ batch observes the rebound tensor.
+        self.servicer.rebind_tensor(sid, h_x, torch.tensor([10.0, 20.0], dtype=torch.float32))
+        # Also test direct memory.rebind_tensor while fast_table has pending C++ creates.
+        session = self.servicer._sessions[sid]  # pyright: ignore[reportPrivateUsage]
+        ext = stream_exec.load()
+        assert ext is not None
+        with session.lock:
+            fast_tbl = session.ensure_fast_table(ext)
+            assert fast_tbl is not None
+            op_tbl = ext.StreamOpTable()
+            frame_z = worker_pb2.StreamRequest(
+                run_ops_batch=worker_pb2.StreamRunOpsBatch(
+                    ops=[
+                        worker_pb2.StreamRunOp(
+                            op="aten.add.Scalar",
+                            args=[_arg_h(h_x), _arg_float(5.0)],
+                            output_handles=[h_z],
+                        )
+                    ]
+                )
+            ).SerializeToString()
+            res = ext.execute_stream_frame(fast_tbl, op_tbl, frame_z)
+            self.assertEqual(res.status, stream_exec.STATUS_OK)
+            # Mutate memory out-of-band while h_z is pending, then flush_fast_table().
+            session.memory.rebind_tensor(sid, h_x, torch.tensor([100.0, 200.0], dtype=torch.float32))
+            session.flush_fast_table()
+        # Next C++ batch must see h_x == [100.0, 200.0], NOT stale [10.0, 20.0].
+        rebound_replies = self._run_stream(
+            [
+                worker_pb2.StreamRequest(open_stream=worker_pb2.StreamOpen(session_id=sid)),
+                worker_pb2.StreamRequest(
+                    run_ops_batch=worker_pb2.StreamRunOpsBatch(
+                        ops=[
+                            worker_pb2.StreamRunOp(
+                                op="aten.add.Scalar",
+                                args=[_arg_h(h_x), _arg_float(1.0)],
+                                output_handles=[_CLIENT_H0 + 4],
+                            ),
+                            # 3. aten.resize_.default falls back to Python and refreshes memory stats.
+                            worker_pb2.StreamRunOp(
+                                op="aten.resize_.default",
+                                args=[_arg_h(h_y), _arg_seq([_arg_int(8)])],
+                                output_handles=[],
+                            ),
+                        ]
+                    )
+                ),
+                worker_pb2.StreamRequest(
+                    get_tensor=worker_pb2.StreamGetTensor(request_id=1, handle=_CLIENT_H0 + 4)
+                ),
+            ]
+        )
+        self.assertEqual(rebound_replies[1].WhichOneof("frame"), "get_tensor_reply")
+        self.assertTrue(
+            torch.equal(
+                _decode_tensor_reply(rebound_replies[1].get_tensor_reply),
+                torch.tensor([101.0, 201.0], dtype=torch.float32),
+            )
+        )
+        shape, _, nbytes = session.tensor_meta(h_y)
+        self.assertEqual(shape, (8,))
+        self.assertEqual(nbytes, 32)
+
     def test_handle_frees_collisions_and_batch_rollback(self) -> None:
         """Verifies handle reuse via free_handles, collision rejection, and rollback on failure."""
         sid = self._create_session()

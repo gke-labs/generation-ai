@@ -14,19 +14,16 @@
 
 // Native C++ executor for TensorWorker.TensorStream op batches.
 //
-// Decodes raw proto3 wire bytes for StreamRequest (run_ops_batch / run_op) and
-// StreamRunOpsBatch without libprotobuf, resolves ATen operators via
-// c10::Dispatcher, and dispatches via c10::OperatorHandle::callBoxed under
-// c10::NoGradGuard against a per-session C++ tensor handle table.
+// Decodes raw proto3 wire bytes for StreamRequest (run_ops_batch / run_op)
+// without libprotobuf, resolves ATen operators via c10::Dispatcher, and
+// dispatches via c10::OperatorHandle::callBoxed under c10::NoGradGuard
+// against a per-session C++ tensor handle table.
 
 #include <ATen/ATen.h>
-#include <ATen/core/Formatting.h>
-#include <ATen/core/IListRef.h>
 #include <ATen/core/dispatch/Dispatcher.h>
 #include <ATen/core/function_schema.h>
 #include <ATen/core/ivalue.h>
 #include <ATen/core/jit_type.h>
-#include <c10/core/AutogradState.h>
 #include <c10/core/Device.h>
 #include <c10/core/GradMode.h>
 #include <c10/core/Layout.h>
@@ -130,6 +127,47 @@ void init_enums(
 // Minimal zero-copy proto3 wire reader for worker.proto StreamRunOpsBatch.
 // ---------------------------------------------------------------------------
 
+// Validates UTF-8 according to RFC 3629 so proto3 string fields never smuggle
+// invalid bytes into pybind11 std::string conversions.
+bool is_valid_utf8(const uint8_t* data, size_t len) {
+  size_t i = 0;
+  while (i < len) {
+    uint8_t c = data[i];
+    if (c < 0x80) {
+      ++i;
+      continue;
+    }
+    if ((c & 0xE0) == 0xC0) {
+      if (i + 1 >= len) return false;
+      uint8_t c1 = data[i + 1];
+      if ((c1 & 0xC0) != 0x80 || c < 0xC2) return false;
+      i += 2;
+    } else if ((c & 0xF0) == 0xE0) {
+      if (i + 2 >= len) return false;
+      uint8_t c1 = data[i + 1];
+      uint8_t c2 = data[i + 2];
+      if ((c1 & 0xC0) != 0x80 || (c2 & 0xC0) != 0x80) return false;
+      if (c == 0xE0 && c1 < 0xA0) return false;       // overlong
+      if (c == 0xED && c1 >= 0xA0) return false;      // UTF-16 surrogates
+      i += 3;
+    } else if ((c & 0xF8) == 0xF0) {
+      if (i + 3 >= len) return false;
+      uint8_t c1 = data[i + 1];
+      uint8_t c2 = data[i + 2];
+      uint8_t c3 = data[i + 3];
+      if ((c1 & 0xC0) != 0x80 || (c2 & 0xC0) != 0x80 || (c3 & 0xC0) != 0x80) {
+        return false;
+      }
+      if (c == 0xF0 && c1 < 0x90) return false;       // overlong
+      if (c > 0xF4 || (c == 0xF4 && c1 >= 0x90)) return false;  // > U+10FFFF
+      i += 4;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
 class ProtoReader {
  public:
   ProtoReader(const uint8_t* data, size_t len) : ptr_(data), end_(data + len) {}
@@ -194,6 +232,9 @@ class ProtoReader {
     const uint8_t* data = nullptr;
     size_t len = 0;
     if (!read_length_delimited(data, len)) {
+      return false;
+    }
+    if (!is_valid_utf8(data, len)) {
       return false;
     }
     out.assign(reinterpret_cast<const char*>(data), len);
@@ -640,7 +681,6 @@ enum class LeafType : uint8_t {
   MemoryFormat,
   Generator,
   List,
-  Tuple,
 };
 
 struct SchemaTypeSpec {
@@ -649,7 +689,6 @@ struct SchemaTypeSpec {
   LeafType elem_kind = LeafType::Unsupported;
   bool elem_optional = false;
   std::optional<int32_t> fixed_len;
-  std::vector<SchemaTypeSpec> tuple_elems;
 };
 
 struct AliasSpec {
@@ -670,9 +709,6 @@ struct ArgSpec {
 struct CompiledOp {
   std::string op_name;
   bool supported = false;
-  bool mutates_all = false;
-  bool op_may_alias = false;
-  bool is_set_op = false;
   std::optional<c10::OperatorHandle> handle;
   size_t positional_count = 0;
   std::vector<ArgSpec> args;
@@ -723,44 +759,34 @@ SchemaTypeSpec parse_schema_type(
     inner = inner->castRaw<c10::OptionalType>()->getElementType();
   }
   if (inner->kind() == c10::TypeKind::ListType) {
-    spec.kind = LeafType::List;
     c10::TypePtr elem = inner->castRaw<c10::ListType>()->getElementType();
     if (elem->kind() == c10::TypeKind::OptionalType) {
       spec.elem_optional = true;
       elem = elem->castRaw<c10::OptionalType>()->getElementType();
     }
     spec.elem_kind = map_leaf_kind(elem->kind());
-    if (spec.elem_kind == LeafType::Unsupported ||
-        spec.elem_kind == LeafType::Generator) {
-      spec.kind = LeafType::Unsupported;
-    }
-    return spec;
-  }
-  if (inner->kind() == c10::TypeKind::TupleType) {
-    spec.kind = LeafType::Tuple;
-    const auto& elems = inner->castRaw<c10::TupleType>()->elements();
-    spec.tuple_elems.reserve(elems.size());
-    for (const auto& e : elems) {
-      SchemaTypeSpec es = parse_schema_type(e, std::nullopt);
-      if (es.kind == LeafType::Unsupported) {
-        spec.kind = LeafType::Unsupported;
-        return spec;
-      }
-      spec.tuple_elems.push_back(std::move(es));
-    }
+    // Support typed c10::List<T> element shapes only; rare optional scalar/str
+    // lists or enum/device lists fall back cleanly to Python.
+    bool elem_supported =
+        (spec.elem_kind == LeafType::Tensor ||
+         spec.elem_kind == LeafType::Int ||
+         spec.elem_kind == LeafType::Float ||
+         spec.elem_kind == LeafType::Bool ||
+         (!spec.elem_optional &&
+          (spec.elem_kind == LeafType::Number ||
+           spec.elem_kind == LeafType::String)));
+    spec.kind = elem_supported ? LeafType::List : LeafType::Unsupported;
     return spec;
   }
   spec.kind = map_leaf_kind(inner->kind());
   return spec;
 }
 
-AliasSpec parse_alias_info(const c10::AliasInfo* ai) {
-  AliasSpec spec;
-  if (ai == nullptr) {
-    return spec;
-  }
+void collect_alias_info(const c10::AliasInfo& ai, AliasSpec& spec) {
   spec.has_alias = true;
-  spec.is_write = ai->isWrite();
+  if (ai.isWrite()) {
+    spec.is_write = true;
+  }
   auto add_sets = [&](const std::unordered_set<c10::Symbol>& s) {
     for (const auto& sym : s) {
       if (sym == c10::AliasInfo::wildcardSet()) {
@@ -772,10 +798,22 @@ AliasSpec parse_alias_info(const c10::AliasInfo* ai) {
       }
     }
   };
-  add_sets(ai->beforeSets());
-  add_sets(ai->afterSets());
+  add_sets(ai.beforeSets());
+  add_sets(ai.afterSets());
+  // Recurse into container element annotations such as Tensor(a!)[] on
+  // aten._foreach_*_ mutating ops where outer isWrite() is false.
+  for (const auto& contained : ai.containedTypes()) {
+    collect_alias_info(contained, spec);
+  }
+}
+
+AliasSpec parse_alias_info(const c10::AliasInfo* ai) {
+  AliasSpec spec;
+  if (ai == nullptr) {
+    return spec;
+  }
+  collect_alias_info(*ai, spec);
   if (!spec.wildcard && spec.sets.empty()) {
-    // Container parameters may omit element alias sets; treat conservatively.
     spec.wildcard = true;
   }
   return spec;
@@ -803,15 +841,24 @@ std::shared_ptr<const CompiledOp> compile_op_uncached(
 
   std::string_view ns(op_name.data(), dot1);
   std::string_view base(op_name.data() + dot1 + 1, dot2 - dot1 - 1);
-  std::string_view overload(op_name.data() + dot2 + 1, op_name.size() - dot2 - 1);
+  std::string_view overload(
+      op_name.data() + dot2 + 1, op_name.size() - dot2 - 1);
   if (ns != "aten" || !is_valid_op_segment(base) ||
       !is_valid_op_segment(overload)) {
     return out;
   }
 
+  // Storage- and shape-mutating ops (resize_, resize_as_, set_) require
+  // TensorMemoryManager metadata refreshes and special read-only set_ guards;
+  // route them through the Python fallback cleanly.
+  if (base == "resize_" || base == "resize_as_" || base == "set_") {
+    return out;
+  }
+
   std::string qualified = "aten::";
   qualified.append(base.data(), base.size());
-  std::string ov_str = (overload == "default") ? std::string() : std::string(overload);
+  std::string ov_str =
+      (overload == "default") ? std::string() : std::string(overload);
 
   auto maybe_handle =
       c10::Dispatcher::singleton().findOp({qualified, ov_str});
@@ -819,17 +866,18 @@ std::shared_ptr<const CompiledOp> compile_op_uncached(
     return out;
   }
 
-  out->handle = *maybe_handle;
-  out->is_set_op = (base == "set_");
-  out->mutates_all =
-      maybe_handle->hasTag(at::Tag::maybe_aliasing_or_mutating);
-  out->op_may_alias = out->mutates_all;
+  // Ops tagged maybe_aliasing_or_mutating fall back to Python for full
+  // aliasing and mutation checks.
+  if (maybe_handle->hasTag(at::Tag::maybe_aliasing_or_mutating)) {
+    return out;
+  }
 
   const c10::FunctionSchema& schema = maybe_handle->schema();
   if (schema.is_vararg() || schema.is_varret()) {
     return out;
   }
 
+  out->handle = *maybe_handle;
   const auto& s_args = schema.arguments();
   out->args.reserve(s_args.size());
   size_t pos_count = 0;
@@ -852,11 +900,7 @@ std::shared_ptr<const CompiledOp> compile_op_uncached(
   const auto& s_rets = schema.returns();
   out->returns.reserve(s_rets.size());
   for (const auto& r : s_rets) {
-    AliasSpec as = parse_alias_info(r.alias_info());
-    if (as.has_alias) {
-      out->op_may_alias = true;
-    }
-    out->returns.push_back(std::move(as));
+    out->returns.push_back(parse_alias_info(r.alias_info()));
   }
 
   out->supported = true;
@@ -866,7 +910,8 @@ std::shared_ptr<const CompiledOp> compile_op_uncached(
 std::shared_ptr<const CompiledOp> get_or_compile_op(
     const std::string& op_name) {
   static std::mutex cache_mu;
-  static std::unordered_map<std::string, std::shared_ptr<const CompiledOp>> cache;
+  static std::unordered_map<std::string, std::shared_ptr<const CompiledOp>>
+      cache;
   {
     std::lock_guard<std::mutex> lock(cache_mu);
     auto it = cache.find(op_name);
@@ -875,6 +920,11 @@ std::shared_ptr<const CompiledOp> get_or_compile_op(
     }
   }
   auto compiled = compile_op_uncached(op_name);
+  // Only cache resolved supported ops so arbitrary inline op strings cannot
+  // grow the process-wide map unboundedly.
+  if (!compiled->supported) {
+    return compiled;
+  }
   std::lock_guard<std::mutex> lock(cache_mu);
   auto [it, inserted] = cache.emplace(op_name, compiled);
   return it->second;
@@ -1008,7 +1058,6 @@ class SessionHandleTable {
     return py::make_tuple(std::move(frees), std::move(creates));
   }
 
-  // Internal C++ accessors used during batch execution.
   bool is_protected(uint64_t handle) const {
     return protected_handles_.find(handle) != protected_handles_.end();
   }
@@ -1132,7 +1181,6 @@ std::optional<c10::Device> try_resolve_device_arg(
     return c10::Device(c10::kCPU);
   }
   if (spec.rfind("cpu:", 0) == 0) {
-    // Check non-negative integer index; match resolve_device("cpu:0") -> cpu.
     const std::string idx_str = spec.substr(4);
     if (idx_str.empty()) return std::nullopt;
     for (unsigned char c : idx_str) {
@@ -1169,11 +1217,17 @@ bool tensor_aliases_source(
     const at::Tensor& tensor,
     const at::Tensor& src,
     bool op_may_alias) {
+  if (!tensor.defined() || !src.defined()) {
+    return false;
+  }
   if (tensor.is_same(src)) {
     return true;
   }
   if (tensor.device() != src.device()) {
     return false;
+  }
+  if (!tensor.has_storage() || !src.has_storage()) {
+    return op_may_alias;
   }
   const auto& t_stor = tensor.storage();
   const auto& s_stor = src.storage();
@@ -1221,10 +1275,7 @@ std::string format_handle_list(const std::vector<uint64_t>& handles) {
 
 struct PlannedOp {
   std::shared_ptr<const CompiledOp> compiled;
-  // For each schema argument index, pointer into ParsedOp::args or kwargs
-  // (nullptr means use schema default_value).
   std::vector<const ParsedArg*> bound_args;
-  // Whether each bound arg was passed as a kwarg (for exact error messaging).
   std::vector<bool> bound_is_kwarg;
 };
 
@@ -1255,10 +1306,8 @@ CheckResult check_leaf_arg(
         err_prefix + "value_slot is only valid inside DefineFunction"};
   }
   if (arg.kind == ParsedArg::Kind::None) {
-    if (allow_optional) {
-      return {CheckOutcome::Ok, 0, {}};
-    }
-    return {CheckOutcome::Fallback, 0, {}};
+    return allow_optional ? CheckResult{CheckOutcome::Ok, 0, {}}
+                          : CheckResult{CheckOutcome::Fallback, 0, {}};
   }
   // Validate literal enum lookups even before schema compatibility so invalid
   // dtype/layout/memory_format names return exact INVALID_ARGUMENT errors.
@@ -1336,8 +1385,6 @@ CheckResult check_leaf_arg(
           ? CheckResult{CheckOutcome::Ok, 0, {}}
           : CheckResult{CheckOutcome::Fallback, 0, {}};
     case LeafType::Generator:
-      // Only None is supported for Optional[Generator] (handled above).
-      return {CheckOutcome::Fallback, 0, {}};
     default:
       return {CheckOutcome::Fallback, 0, {}};
   }
@@ -1361,10 +1408,8 @@ CheckResult check_arg_against_spec(
         err_prefix + "value_slot is only valid inside DefineFunction"};
   }
   if (arg.kind == ParsedArg::Kind::None) {
-    if (spec.is_optional) {
-      return {CheckOutcome::Ok, 0, {}};
-    }
-    return {CheckOutcome::Fallback, 0, {}};
+    return spec.is_optional ? CheckResult{CheckOutcome::Ok, 0, {}}
+                            : CheckResult{CheckOutcome::Fallback, 0, {}};
   }
   if (spec.kind == LeafType::Unsupported) {
     return {CheckOutcome::Fallback, 0, {}};
@@ -1389,18 +1434,6 @@ CheckResult check_arg_against_spec(
           arg, spec.elem_kind, spec.elem_optional, session_device, err_prefix);
     }
     return {CheckOutcome::Fallback, 0, {}};
-  }
-  if (spec.kind == LeafType::Tuple) {
-    if (arg.kind != ParsedArg::Kind::Sequence ||
-        arg.seq_items.size() != spec.tuple_elems.size()) {
-      return {CheckOutcome::Fallback, 0, {}};
-    }
-    for (size_t i = 0; i < arg.seq_items.size(); ++i) {
-      auto r = check_arg_against_spec(
-          arg.seq_items[i], spec.tuple_elems[i], session_device, err_prefix);
-      if (r.outcome != CheckOutcome::Ok) return r;
-    }
-    return {CheckOutcome::Ok, 0, {}};
   }
   return check_leaf_arg(
       arg, spec.kind, spec.is_optional, session_device, err_prefix);
@@ -1621,21 +1654,11 @@ c10::IValue convert_list_arg(
     return c10::IValue(std::move(lst));
   }
 
-  if (spec.elem_kind == LeafType::String) {
-    c10::List<std::string> lst;
-    lst.reserve(items.size());
-    for (const auto& it : items) {
-      lst.push_back(it.str_val);
-    }
-    return c10::IValue(std::move(lst));
-  }
-
-  // Fallback generic list for rare element types (ScalarType/Layout/Device/MF).
-  c10::impl::GenericList lst(c10::AnyType::get());
+  // Remaining supported list element type: non-optional String.
+  c10::List<std::string> lst;
   lst.reserve(items.size());
   for (const auto& it : items) {
-    lst.push_back(
-        convert_leaf_arg(it, spec.elem_kind, sess, tracker, param_has_ro));
+    lst.push_back(it.str_val);
   }
   return c10::IValue(std::move(lst));
 }
@@ -1652,15 +1675,6 @@ c10::IValue convert_arg(
   if (spec.kind == LeafType::List) {
     return convert_list_arg(arg, spec, sess, tracker, param_has_ro);
   }
-  if (spec.kind == LeafType::Tuple) {
-    std::vector<c10::IValue> elems;
-    elems.reserve(arg.seq_items.size());
-    for (size_t i = 0; i < arg.seq_items.size(); ++i) {
-      elems.push_back(convert_arg(
-          arg.seq_items[i], spec.tuple_elems[i], sess, tracker, param_has_ro));
-    }
-    return c10::ivalue::Tuple::create(std::move(elems));
-  }
   return convert_leaf_arg(arg, spec.kind, sess, tracker, param_has_ro);
 }
 
@@ -1674,10 +1688,18 @@ void collect_output_tensors(
     size_t ret_idx,
     std::vector<CollectedTensor>& out) {
   if (val.isTensor()) {
-    out.push_back(CollectedTensor{val.toTensor(), ret_idx});
-  } else if (val.isTensorList()) {
-    for (const auto& t : val.toTensorList()) {
+    // Backward ops with disabled output_mask slots return undefined at::Tensor()
+    // values that Python surfaces as None and omits from output_handles.
+    const at::Tensor& t = val.toTensor();
+    if (t.defined()) {
       out.push_back(CollectedTensor{t, ret_idx});
+    }
+  } else if (val.isTensorList()) {
+    for (const auto& elem : val.toTensorList()) {
+      at::Tensor tt = elem;
+      if (tt.defined()) {
+        out.push_back(CollectedTensor{std::move(tt), ret_idx});
+      }
     }
   } else if (val.isList()) {
     for (const c10::IValue& elem : val.toListRef()) {
@@ -1706,15 +1728,15 @@ bool return_aliases_ro(
 }
 
 // ---------------------------------------------------------------------------
-// Core Batch Execution Engine.
+// Core Batch Execution Engine (Phase A: plan_batch, Phase B: execute_planned_op).
 // ---------------------------------------------------------------------------
 
-ExecResult execute_parsed_batch(
-    SessionHandleTable& sess,
+std::optional<ExecResult> plan_batch(
+    const SessionHandleTable& sess,
     const StreamOpTable& op_table,
-    const ParsedBatch& batch) {
-  // Phase A: validate and plan every op in the batch before mutating state.
-  std::vector<PlannedOp> planned;
+    const ParsedBatch& batch,
+    std::vector<PlannedOp>& planned) {
+  planned.clear();
   planned.reserve(batch.ops.size());
 
   for (size_t op_idx = 0; op_idx < batch.ops.size(); ++op_idx) {
@@ -1737,8 +1759,7 @@ ExecResult execute_parsed_batch(
       }
     } else if (pop.target == ParsedOp::TargetKind::OpName) {
       if (pop.op_name.empty()) {
-        return make_error(
-            kGrpcInvalidArgument, prep_prefix + "op is required");
+        return make_error(kGrpcInvalidArgument, prep_prefix + "op is required");
       }
       compiled = get_or_compile_op(pop.op_name);
       if (!compiled->supported) {
@@ -1750,26 +1771,23 @@ ExecResult execute_parsed_batch(
     }
 
     // Validate client-assigned output handles (>= 2^63, unique within op).
-    if (!pop.output_handles.empty()) {
-      for (size_t i = 0; i < pop.output_handles.size(); ++i) {
-        uint64_t h = pop.output_handles[i];
-        if (h < kClientHandleStart) {
+    for (size_t i = 0; i < pop.output_handles.size(); ++i) {
+      uint64_t h = pop.output_handles[i];
+      if (h < kClientHandleStart) {
+        return make_error(
+            kGrpcInvalidArgument,
+            prep_prefix + "output handle " + std::to_string(h) +
+                " must be >= " + std::to_string(kClientHandleStart));
+      }
+      for (size_t j = 0; j < i; ++j) {
+        if (pop.output_handles[j] == h) {
           return make_error(
               kGrpcInvalidArgument,
-              prep_prefix + "output handle " + std::to_string(h) +
-                  " must be >= " + std::to_string(kClientHandleStart));
-        }
-        for (size_t j = 0; j < i; ++j) {
-          if (pop.output_handles[j] == h) {
-            return make_error(
-                kGrpcInvalidArgument,
-                prep_prefix + "duplicate output handle " + std::to_string(h));
-          }
+              prep_prefix + "duplicate output handle " + std::to_string(h));
         }
       }
     }
 
-    // Bind positional args and kwargs to schema slots.
     if (pop.args.size() > compiled->positional_count) {
       return make_fallback();
     }
@@ -1815,7 +1833,6 @@ ExecResult execute_parsed_batch(
       plan.bound_is_kwarg[slot] = true;
     }
 
-    // Verify every unbound argument has a schema default value.
     for (size_t i = 0; i < compiled->args.size(); ++i) {
       if (plan.bound_args[i] == nullptr &&
           !compiled->args[i].default_value.has_value()) {
@@ -1842,201 +1859,169 @@ ExecResult execute_parsed_batch(
     }
   }
 
-  // Phase B: execute ops under NoGradGuard with atomic handle-table rollback.
-  c10::NoGradGuard no_grad;
-  std::vector<SessionHandleTable::UndoRecord> undo;
-  undo.reserve(batch.ops.size() * 2);
+  return std::nullopt;
+}
 
+struct ExecScratch {
   torch::jit::Stack stack;
-  stack.reserve(16);
   std::vector<CollectedTensor> collected_outputs;
-  collected_outputs.reserve(4);
   std::vector<bool> param_has_ro;
   std::vector<c10::Symbol> ro_alias_sets;
   std::vector<bool> ret_may_alias_ro;
 
-  for (size_t op_idx = 0; op_idx < batch.ops.size(); ++op_idx) {
-    const ParsedOp& pop = batch.ops[op_idx];
-    const PlannedOp& plan = planned[op_idx];
-    const CompiledOp& op = *plan.compiled;
+  ExecScratch() {
+    stack.reserve(16);
+    collected_outputs.reserve(4);
+  }
+};
 
-    auto make_err_prefix = [&]() -> std::string {
-      if (!batch.is_batch) return {};
-      return "batch_op[" + std::to_string(op_idx) + "] (" + op.op_name + "): ";
-    };
-    auto make_op_prefix = [&]() -> std::string {
-      if (!batch.is_batch) return op.op_name + ": ";
-      return "batch_op[" + std::to_string(op_idx) + "] (" + op.op_name + "): ";
-    };
+std::optional<ExecResult> execute_planned_op(
+    SessionHandleTable& sess,
+    const ParsedOp& pop,
+    const PlannedOp& plan,
+    size_t op_idx,
+    bool is_batch,
+    std::vector<SessionHandleTable::UndoRecord>& undo,
+    ExecScratch& scratch) {
+  const CompiledOp& op = *plan.compiled;
+  auto make_err_prefix = [&]() -> std::string {
+    if (!is_batch) return {};
+    return "batch_op[" + std::to_string(op_idx) + "] (" + op.op_name + "): ";
+  };
+  auto make_op_prefix = [&]() -> std::string {
+    if (!is_batch) return op.op_name + ": ";
+    return "batch_op[" + std::to_string(op_idx) + "] (" + op.op_name + "): ";
+  };
 
-    // 1. Check per-op protected free handles.
-    if (!pop.free_handles.empty() && sess.has_protected()) {
-      std::vector<uint64_t> blocked;
-      for (uint64_t h : pop.free_handles) {
-        if (sess.is_protected(h)) blocked.push_back(h);
-      }
-      if (!blocked.empty()) {
-        sess.rollback(undo);
-        return make_error(
-            kGrpcFailedPrecondition,
-            make_err_prefix() + "cannot free engine-managed tensor handles " +
-                format_handle_list(blocked));
-      }
-    }
-
-    // 2. Check output handle collisions against protected & surviving handles.
-    if (!pop.output_handles.empty()) {
-      for (uint64_t h : pop.output_handles) {
-        if (sess.is_protected(h)) {
-          sess.rollback(undo);
-          return make_error(
-              kGrpcInvalidArgument,
-              make_err_prefix() + "output handle " + std::to_string(h) +
-                  " collides with a protected tensor handle");
-        }
-        bool freed_first =
-            std::find(pop.free_handles.begin(), pop.free_handles.end(), h) !=
-            pop.free_handles.end();
-        if (!freed_first && sess.find(h) != nullptr) {
-          sess.rollback(undo);
-          return make_error(
-              kGrpcInvalidArgument,
-              make_err_prefix() + "output handle " + std::to_string(h) +
-                  " already exists in session");
-        }
-      }
-    }
-
-    // 3. Apply per-op free_handles before executing the op.
+  // 1. Check per-op protected free handles.
+  if (!pop.free_handles.empty() && sess.has_protected()) {
+    std::vector<uint64_t> blocked;
     for (uint64_t h : pop.free_handles) {
-      sess.erase_with_undo(h, undo);
+      if (sess.is_protected(h)) blocked.push_back(h);
     }
+    if (!blocked.empty()) {
+      return make_error(
+          kGrpcFailedPrecondition,
+          make_err_prefix() + "cannot free engine-managed tensor handles " +
+              format_handle_list(blocked));
+    }
+  }
 
-    // 4. Populate torch::jit::Stack and track read-only & shared inputs.
-    stack.clear();
-    InputTracker tracker;
-    param_has_ro.assign(op.args.size(), false);
-    for (size_t i = 0; i < op.args.size(); ++i) {
-      const ParsedArg* bound = plan.bound_args[i];
-      if (bound == nullptr) {
-        stack.push_back(*op.args[i].default_value);
-      } else {
-        bool has_ro = false;
-        stack.push_back(
-            convert_arg(*bound, op.args[i].type, sess, tracker, has_ro));
-        param_has_ro[i] = has_ro;
-        if (tracker.missing) {
-          sess.rollback(undo);
-          return make_error(
-              kGrpcNotFound,
-              make_err_prefix() + "tensor handle " +
-                  std::to_string(tracker.missing_handle) + " not found");
-        }
+  // 2. Check output handle collisions against protected & surviving handles.
+  for (uint64_t h : pop.output_handles) {
+    if (sess.is_protected(h)) {
+      return make_error(
+          kGrpcInvalidArgument,
+          make_err_prefix() + "output handle " + std::to_string(h) +
+              " collides with a protected tensor handle");
+    }
+    bool freed_first =
+        std::find(pop.free_handles.begin(), pop.free_handles.end(), h) !=
+        pop.free_handles.end();
+    if (!freed_first && sess.find(h) != nullptr) {
+      return make_error(
+          kGrpcInvalidArgument,
+          make_err_prefix() + "output handle " + std::to_string(h) +
+              " already exists in session");
+    }
+  }
+
+  // 3. Apply per-op free_handles before executing the op.
+  for (uint64_t h : pop.free_handles) {
+    sess.erase_with_undo(h, undo);
+  }
+
+  // 4. Populate torch::jit::Stack and track read-only & shared inputs.
+  scratch.stack.clear();
+  InputTracker tracker;
+  scratch.param_has_ro.assign(op.args.size(), false);
+  for (size_t i = 0; i < op.args.size(); ++i) {
+    const ParsedArg* bound = plan.bound_args[i];
+    if (bound == nullptr) {
+      scratch.stack.push_back(*op.args[i].default_value);
+    } else {
+      bool has_ro = false;
+      scratch.stack.push_back(
+          convert_arg(*bound, op.args[i].type, sess, tracker, has_ro));
+      scratch.param_has_ro[i] = has_ro;
+      if (tracker.missing) {
+        return make_error(
+            kGrpcNotFound,
+            make_err_prefix() + "tensor handle " +
+                std::to_string(tracker.missing_handle) + " not found");
       }
     }
+  }
 
-    // 5. Read-only mutation guard & return-aliasing computation.
-    bool ro_wildcard = false;
-    ro_alias_sets.clear();
-    ret_may_alias_ro.assign(op.returns.size(), false);
-    if (!tracker.ro_inputs.empty()) {
-      if (op.is_set_op) {
-        sess.rollback(undo);
+  // 5. Read-only mutation guard & per-return aliasing computation.
+  bool ro_wildcard = false;
+  scratch.ro_alias_sets.clear();
+  scratch.ret_may_alias_ro.assign(op.returns.size(), false);
+  if (!tracker.ro_inputs.empty()) {
+    for (size_t i = 0; i < op.args.size(); ++i) {
+      if (!scratch.param_has_ro[i]) continue;
+      const AliasSpec& ai = op.args[i].alias;
+      if (!ai.has_alias) continue;
+      if (ai.is_write) {
+        const char* label = plan.bound_is_kwarg[i] ? "kwarg" : "arg";
         return make_error(
             kGrpcFailedPrecondition,
-            make_err_prefix() + "cannot use " + op.op_name +
-                " with a read-only tensor");
+            make_err_prefix() + "cannot mutate read-only tensor with " +
+                op.op_name + " (" + label + " '" + op.args[i].name + "')");
       }
-      for (size_t i = 0; i < op.args.size(); ++i) {
-        if (!param_has_ro[i]) continue;
-        const AliasSpec& ai = op.args[i].alias;
-        if (!ai.has_alias) continue;
-        if (ai.is_write) {
-          sess.rollback(undo);
-          const char* label = plan.bound_is_kwarg[i] ? "kwarg" : "arg";
-          return make_error(
-              kGrpcFailedPrecondition,
-              make_err_prefix() + "cannot mutate read-only tensor with " +
-                  op.op_name + " (" + label + " '" + op.args[i].name + "')");
-        }
-        if (ai.wildcard) {
-          ro_wildcard = true;
-        } else {
-          for (const auto& sym : ai.sets) {
-            ro_alias_sets.push_back(sym);
-          }
+      if (ai.wildcard) {
+        ro_wildcard = true;
+      } else {
+        for (const auto& sym : ai.sets) {
+          scratch.ro_alias_sets.push_back(sym);
         }
       }
-      for (size_t r = 0; r < op.returns.size(); ++r) {
-        ret_may_alias_ro[r] =
-            return_aliases_ro(op.returns[r], ro_wildcard, ro_alias_sets);
-      }
     }
-
-    // 6. Dispatch via c10::Dispatcher::callBoxed.
-    try {
-      op.handle->callBoxed(&stack);
-    } catch (const c10::TypeError& e) {
-      sess.rollback(undo);
-      return make_error(
-          kGrpcInvalidArgument, make_op_prefix() + e.what_without_backtrace());
-    } catch (const c10::ValueError& e) {
-      sess.rollback(undo);
-      return make_error(
-          kGrpcInvalidArgument, make_op_prefix() + e.what_without_backtrace());
-    } catch (const c10::IndexError& e) {
-      sess.rollback(undo);
-      return make_error(
-          kGrpcInvalidArgument, make_op_prefix() + e.what_without_backtrace());
-    } catch (const c10::Error& e) {
-      sess.rollback(undo);
-      return make_error(
-          kGrpcInternal, make_op_prefix() + e.what_without_backtrace());
-    } catch (const std::exception& e) {
-      sess.rollback(undo);
-      return make_error(kGrpcInternal, make_op_prefix() + e.what());
+    for (size_t r = 0; r < op.returns.size(); ++r) {
+      scratch.ret_may_alias_ro[r] =
+          return_aliases_ro(op.returns[r], ro_wildcard, scratch.ro_alias_sets);
     }
+  }
 
-    // 7. Store output tensors under client-assigned handles (or discard).
+  // 6. Dispatch via c10::Dispatcher::callBoxed and collect outputs under one
+  // exception guard so any c10::Error triggers clean batch rollback.
+  try {
+    op.handle->callBoxed(&scratch.stack);
+
     if (!pop.output_handles.empty()) {
-      collected_outputs.clear();
-      for (size_t r = 0; r < stack.size(); ++r) {
-        collect_output_tensors(stack[r], r, collected_outputs);
+      scratch.collected_outputs.clear();
+      for (size_t r = 0; r < scratch.stack.size(); ++r) {
+        collect_output_tensors(scratch.stack[r], r, scratch.collected_outputs);
       }
-      if (collected_outputs.size() != pop.output_handles.size()) {
-        sess.rollback(undo);
+      if (scratch.collected_outputs.size() != pop.output_handles.size()) {
         return make_error(
             kGrpcInvalidArgument,
             make_op_prefix() + "expected " +
                 std::to_string(pop.output_handles.size()) +
                 " output tensor(s) for output_handles, got " +
-                std::to_string(collected_outputs.size()));
+                std::to_string(scratch.collected_outputs.size()));
       }
 
-      for (size_t i = 0; i < collected_outputs.size(); ++i) {
-        auto& co = collected_outputs[i];
+      for (size_t i = 0; i < scratch.collected_outputs.size(); ++i) {
+        auto& co = scratch.collected_outputs[i];
         bool out_ro = false;
         if (!tracker.ro_inputs.empty()) {
           bool may_alias_this =
-              (co.ret_idx < ret_may_alias_ro.size() &&
-               ret_may_alias_ro[co.ret_idx]);
-          if (may_alias_this) {
-            out_ro = true;
-          } else {
-            for (const HandleEntry* src : tracker.ro_inputs) {
-              if (tensor_aliases_source(
-                      co.tensor, src->tensor, op.op_may_alias)) {
-                out_ro = true;
-                break;
-              }
+              (co.ret_idx < scratch.ret_may_alias_ro.size() &&
+               scratch.ret_may_alias_ro[co.ret_idx]);
+          for (const HandleEntry* src : tracker.ro_inputs) {
+            if (tensor_aliases_source(co.tensor, src->tensor, may_alias_this)) {
+              out_ro = true;
+              break;
             }
           }
         }
         std::vector<int64_t> out_shared_ids;
         if (!tracker.shared_inputs.empty()) {
+          bool may_alias_ret =
+              (co.ret_idx < op.returns.size() && op.returns[co.ret_idx].has_alias);
           for (const HandleEntry* src : tracker.shared_inputs) {
-            if (tensor_aliases_source(
-                    co.tensor, src->tensor, op.op_may_alias)) {
+            if (tensor_aliases_source(co.tensor, src->tensor, may_alias_ret)) {
               for (int64_t sid : src->shared_weight_ids) {
                 if (std::find(
                         out_shared_ids.begin(), out_shared_ids.end(), sid) ==
@@ -2056,12 +2041,58 @@ ExecResult execute_parsed_batch(
                 false},
             undo);
       }
-      collected_outputs.clear();
+      scratch.collected_outputs.clear();
     }
-    stack.clear();
+  } catch (const c10::TypeError& e) {
+    return make_error(
+        kGrpcInvalidArgument, make_op_prefix() + e.what_without_backtrace());
+  } catch (const c10::ValueError& e) {
+    return make_error(
+        kGrpcInvalidArgument, make_op_prefix() + e.what_without_backtrace());
+  } catch (const c10::IndexError& e) {
+    return make_error(
+        kGrpcInvalidArgument, make_op_prefix() + e.what_without_backtrace());
+  } catch (const c10::Error& e) {
+    return make_error(
+        kGrpcInternal, make_op_prefix() + e.what_without_backtrace());
+  } catch (const std::exception& e) {
+    return make_error(kGrpcInternal, make_op_prefix() + e.what());
   }
 
-  // 8. Apply batch-level trailing free_handles.
+  scratch.stack.clear();
+  return std::nullopt;
+}
+
+ExecResult execute_parsed_batch(
+    SessionHandleTable& sess,
+    const StreamOpTable& op_table,
+    const ParsedBatch& batch) {
+  std::vector<PlannedOp> planned;
+  if (auto early = plan_batch(sess, op_table, batch, planned);
+      early.has_value()) {
+    return std::move(*early);
+  }
+
+  c10::NoGradGuard no_grad;
+  std::vector<SessionHandleTable::UndoRecord> undo;
+  undo.reserve(batch.ops.size() * 2);
+  ExecScratch scratch;
+
+  for (size_t op_idx = 0; op_idx < batch.ops.size(); ++op_idx) {
+    if (auto err = execute_planned_op(
+            sess,
+            batch.ops[op_idx],
+            planned[op_idx],
+            op_idx,
+            batch.is_batch,
+            undo,
+            scratch);
+        err.has_value()) {
+      sess.rollback(undo);
+      return std::move(*err);
+    }
+  }
+
   for (uint64_t h : batch.free_handles) {
     sess.erase_with_undo(h, undo);
   }
@@ -2089,38 +2120,20 @@ ExecResult execute_stream_frame_bytes(
   return execute_parsed_batch(sess, op_table, batch);
 }
 
-ExecResult execute_batch_payload_bytes(
-    SessionHandleTable& sess,
-    const StreamOpTable& op_table,
-    const py::bytes& raw_batch) {
-  char* buf = nullptr;
-  Py_ssize_t len = 0;
-  if (PyBytes_AsStringAndSize(raw_batch.ptr(), &buf, &len) != 0) {
-    throw py::error_already_set();
-  }
-  const auto* data = reinterpret_cast<const uint8_t*>(buf);
-  const size_t size = static_cast<size_t>(len);
-
-  py::gil_scoped_release release;
-  ProtoReader r(data, size);
-  ParsedBatch batch;
-  if (!decode_stream_run_ops_batch(r, batch)) {
-    return make_fallback();
-  }
-  return execute_parsed_batch(sess, op_table, batch);
-}
-
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-  m.doc() = "C++ TensorStream batch decoder and c10::Dispatcher::callBoxed executor";
+  m.doc() =
+      "C++ TensorStream batch decoder and c10::Dispatcher::callBoxed executor";
 
   m.attr("STATUS_OK") = kStatusOk;
   m.attr("STATUS_FALLBACK") = kStatusFallback;
   m.attr("STATUS_ERROR") = kStatusError;
 
-  m.def("init_enums", &init_enums,
-        "Populate dtype, layout, and memory_format lookup tables from Python.");
+  m.def(
+      "init_enums",
+      &init_enums,
+      "Populate dtype, layout, and memory_format lookup tables from Python.");
 
   py::class_<ExecResult>(m, "ExecResult")
       .def_readonly("status", &ExecResult::status)
@@ -2144,10 +2157,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def("take_pending_changes", &SessionHandleTable::take_pending_changes)
       .def("size", &SessionHandleTable::size);
 
-  m.def("execute_stream_frame", &execute_stream_frame_bytes,
-        "Decode a raw StreamRequest proto3 frame and execute run_ops_batch/run_op in C++.");
-  m.def("execute_batch_payload", &execute_batch_payload_bytes,
-        "Decode a raw StreamRunOpsBatch proto3 payload and execute in C++.");
+  m.def(
+      "execute_stream_frame",
+      &execute_stream_frame_bytes,
+      "Decode a raw StreamRequest proto3 frame and execute run_ops_batch/run_op in C++.");
 }
 
 }  // namespace vxpu_stream_exec

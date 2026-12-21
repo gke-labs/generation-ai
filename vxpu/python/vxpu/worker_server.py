@@ -1892,26 +1892,33 @@ class _Session:
             and self.memory.config.idle_spill_s == 0.0
         )
 
-    def has_pending_fast_changes(self) -> bool:
-        """Reports whether the C++ handle table holds unflushed creates or frees."""
-        return self._fast_table is not None and self._fast_table.has_pending_changes()
-
     def flush_fast_table(self) -> None:
-        """Applies pending C++ handle creates and frees into TensorMemoryManager."""
+        """Applies pending C++ handle creates and frees into TensorMemoryManager.
+
+        Must be called with self.lock held.
+        """
         table = self._fast_table
         if table is None or not table.has_pending_changes():
             return
+        was_synced = self._fast_table_epoch == self.memory.session_epoch(self.session_id)
         pending_frees, pending_creates = table.take_pending_changes()
         create_handles = {h for h, _, _, _ in pending_creates}
         colliding_frees = [h for h in pending_frees if h in create_handles]
         other_frees = [h for h in pending_frees if h not in create_handles]
-        if colliding_frees:
-            self.memory.free_handles(self.session_id, colliding_frees)
-        if pending_creates:
-            self.memory.store_batch(self.session_id, pending_creates)
-        if other_frees:
-            self.memory.free_handles(self.session_id, other_frees)
-        self._fast_table_epoch = self.memory.session_epoch(self.session_id)
+        try:
+            if colliding_frees:
+                self.memory.free_handles(self.session_id, colliding_frees)
+            if pending_creates:
+                self.memory.store_batch(self.session_id, pending_creates)
+            if other_frees:
+                self.memory.free_handles(self.session_id, other_frees)
+        except Exception:
+            self._fast_table_epoch = -1
+            raise
+        if was_synced:
+            self._fast_table_epoch = self.memory.session_epoch(self.session_id)
+        else:
+            self._fast_table_epoch = -1
 
     def invalidate_fast_table(self) -> None:
         """Drops all cached C++ handle entries and forces a fresh re-seed on next batch."""
@@ -2052,10 +2059,8 @@ class _Session:
                 raise ValueError(f"output handle must be non-zero, got {assigned}")
             if assigned in self.protected_handles or self.has_handle(assigned):
                 raise ValueError(f"output handle {assigned} already exists in session")
-        fast_synced = (
-            self._fast_table is not None
-            and self._fast_table_epoch == self.memory.session_epoch(self.session_id)
-        )
+        pre_epoch = self.memory.session_epoch(self.session_id)
+        fast_synced = self._fast_table is not None and self._fast_table_epoch == pre_epoch
         self.memory.store(
             self.session_id,
             assigned,
@@ -2066,15 +2071,19 @@ class _Session:
             pin=pin,
             shared_aliases=shared_aliases,
         )
-        if (
-            fast_synced
-            and self._fast_table is not None
-            and self.memory.handle_tier(self.session_id, assigned) == worker_memory.Tier.DEVICE
-        ):
-            self._fast_table.put_from_python(
-                assigned, tensor, read_only, [int(sid) for sid in shared_aliases]
-            )
-            self._fast_table_epoch = self.memory.session_epoch(self.session_id)
+        if fast_synced and self._fast_table is not None:
+            sync_info = self.memory.resident_sync_info(self.session_id, assigned)
+            if sync_info is not None:
+                post_epoch, stored_aliases = sync_info
+                if post_epoch == pre_epoch + 1:
+                    self._fast_table.put_from_python(
+                        assigned, tensor, read_only, [int(sid) for sid in stored_aliases]
+                    )
+                    self._fast_table_epoch = post_epoch
+                else:
+                    self._fast_table_epoch = -1
+            else:
+                self._fast_table_epoch = -1
         return assigned
 
     def store_tensor(
@@ -2157,14 +2166,17 @@ class _Session:
 
     def free_handles(self, handles: Sequence[int]) -> int:
         self.flush_fast_table()
-        fast_synced = (
-            self._fast_table is not None
-            and self._fast_table_epoch == self.memory.session_epoch(self.session_id)
-        )
+        pre_epoch = self.memory.session_epoch(self.session_id)
+        fast_synced = self._fast_table is not None and self._fast_table_epoch == pre_epoch
         freed = self.memory.free_handles(self.session_id, handles)
         if fast_synced and self._fast_table is not None:
-            self._fast_table.erase_from_python([int(h) for h in handles])
-            self._fast_table_epoch = self.memory.session_epoch(self.session_id)
+            post_epoch = self.memory.session_epoch(self.session_id)
+            expected_epoch = pre_epoch + (1 if freed else 0)
+            if post_epoch == expected_epoch:
+                self._fast_table.erase_from_python([int(h) for h in handles])
+                self._fast_table_epoch = post_epoch
+            else:
+                self._fast_table_epoch = -1
         return freed
 
     def clear_tensors(self) -> int:
@@ -5483,7 +5495,8 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         allow_read_only: bool = False,
     ) -> None:
         """Repoints a live tensor handle to an updated device buffer."""
-        with self._locked_session_local(session_id):
+        with self._locked_session_local(session_id) as session:
+            session.flush_fast_table()
             self._memory.rebind_tensor(
                 session_id, handle, tensor, allow_read_only=allow_read_only
             )
@@ -5538,6 +5551,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         synchronization so callers can capture the invocation into a CUDA graph.
         """
         with self._locked_session_local(session_id) as session:
+            session.flush_fast_table()
             fn = session.functions.get(int(handle))
             if not isinstance(fn, (_AOTIPackageFunction, _XLAPackageFunction)):
                 raise KeyError(
@@ -5682,10 +5696,9 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
             sessions = list(self._sessions.values())
             active_sessions = sum(1 for s in sessions if not s.managed)
         for session in sessions:
-            if session.has_pending_fast_changes():
-                with session.lock:
-                    if not session.closed:
-                        session.flush_fast_table()
+            with session.lock:
+                if not session.closed:
+                    session.flush_fast_table()
         stats = self._memory.stats()
         cfg = self._memory.config
         tiers = [
@@ -5995,10 +6008,9 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         raise _RPCError(grpc.StatusCode.INVALID_ARGUMENT, "StreamRequest frame is required")
 
     def _flush_stream_session(self, session: _Session) -> None:
-        if session.has_pending_fast_changes():
-            with session.lock:
-                if not session.closed:
-                    session.flush_fast_table()
+        with session.lock:
+            if not session.closed:
+                session.flush_fast_table()
 
     def TensorStream(
         self,

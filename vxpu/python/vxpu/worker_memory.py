@@ -481,6 +481,22 @@ class TensorMemoryManager:
                     out.append((key[1], entry.tensor, entry.read_only, entry.shared_aliases))
             return self._session_epochs.get(session_id, 0), out
 
+    def resident_sync_info(
+        self, session_id: str, handle: int
+    ) -> tuple[int, tuple[int, ...]] | None:
+        """Returns (epoch, shared_aliases) if (session_id, handle) is resident on device."""
+        with self._lock:
+            entry = self._entries.get((session_id, int(handle)))
+            if entry is None:
+                return None
+            if entry.shared is not None:
+                if entry.shared.tensor is None or entry.shared.ready_event is not None:
+                    return None
+                return self._session_epochs.get(session_id, 0), (entry.shared.shared_id,)
+            if entry.tier != Tier.DEVICE or entry.tensor is None or entry.ready_event is not None:
+                return None
+            return self._session_epochs.get(session_id, 0), entry.shared_aliases
+
     @contextlib.contextmanager
     def _locked_flush(self) -> Generator[None]:
         """Holds self._lock, drains pending device flushes before unlocking, and flushes outside the lock."""
@@ -1151,6 +1167,8 @@ class TensorMemoryManager:
                 self._faults_from_blob += 1
                 if count_prefetch:
                     self._prefetches += 1
+                for key in shared.handles:
+                    self._bump_session_epoch_locked(key[0])
             self._touch_shared_locked(shared)
             assert shared.tensor is not None
             return (
@@ -1187,6 +1205,7 @@ class TensorMemoryManager:
         entry.tier = Tier.DEVICE
         self._touch_entry_locked(entry)
         self._acquire_device_bytes_locked(skey, entry.nbytes)
+        self._bump_session_epoch_locked(entry.key[0])
         if count_prefetch:
             self._prefetches += 1
         return (
@@ -1907,6 +1926,7 @@ class TensorMemoryManager:
         )
         self._touch_entry_locked(entry)
         self._acquire_device_bytes_locked(skey, nbytes)
+        self._bump_session_epoch_locked(entry.key[0])
         self._rematerializations += 1
         # Keep the target resident while evicting any temporary input pressure.
         self._pin_entry_locked(entry)

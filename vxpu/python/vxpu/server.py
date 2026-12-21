@@ -36,7 +36,7 @@ import time
 import grpc
 import torch
 
-from . import mtls, paged_kv, physplan, plan_pb2, segments, speculation, torchtpu_runtime, vxpu_pb2, vxpu_pb2_grpc, worker_memory, worker_pb2, worker_pb2_grpc, worker_server, xla_runtime
+from . import mtls, paged_kv, physplan, plan_pb2, segments, speculation, torchtpu_runtime, vxpu_pb2, vxpu_pb2_grpc, worker_memory, worker_pb2, worker_server, xla_runtime
 from .engine import Engine, SamplingParams
 from .paged_kv import KVPoolExhaustedError
 from .plan import ConfigError, Plan, env_text, probe_hardware
