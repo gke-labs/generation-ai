@@ -804,7 +804,7 @@ def create_server(
     )
     server = mtls.new_grpc_server(max_workers, MAX_MESSAGE_BYTES, server_mtls)
     vxpu_pb2_grpc.add_ExecutorServicer_to_server(servicer, server)
-    worker_pb2_grpc.add_TensorWorkerServicer_to_server(servicer.worker, server)
+    worker_server.register_tensor_worker_servicer(servicer.worker, server)
     return server, servicer
 
 

@@ -50,11 +50,12 @@ import tempfile
 import threading
 import time
 import types
-from typing import Literal, Protocol, TypeGuard, TypeVar
+from typing import Any, Literal, Protocol, TypeGuard, TypeVar, runtime_checkable
 import uuid
 import weakref
 import zipfile
 
+from google.protobuf.message import DecodeError as _ProtoDecodeError
 import grpc
 import torch
 from torch._C._dynamo.eval_frame import reset_code as _dynamo_reset_code
@@ -71,6 +72,7 @@ from . import (
     mtls,
     plan,
     rehydrate,
+    stream_exec,
     torchtpu_runtime,
     worker_memory,
     worker_pb2,
@@ -1875,11 +1877,79 @@ class _Session:
     active_rpcs: int = 0
     closed: bool = False
     lock: threading.RLock = field(default_factory=threading.RLock)
+    _fast_table: stream_exec.SessionHandleTable | None = None
+    _fast_table_epoch: int = -1
+    _fast_protected_snapshot: tuple[int, ...] = ()
 
     def touch(self) -> None:
         self.last_used = time.monotonic()
 
+    def can_use_fast_exec(self) -> bool:
+        """Reports whether this session's device and swap settings allow C++ stream execution."""
+        return (
+            self.device.type in ("cpu", "cuda")
+            and self.memory.config.device_budget_bytes is None
+            and self.memory.config.idle_spill_s == 0.0
+        )
+
+    def has_pending_fast_changes(self) -> bool:
+        """Reports whether the C++ handle table holds unflushed creates or frees."""
+        return self._fast_table is not None and self._fast_table.has_pending_changes()
+
+    def flush_fast_table(self) -> None:
+        """Applies pending C++ handle creates and frees into TensorMemoryManager."""
+        table = self._fast_table
+        if table is None or not table.has_pending_changes():
+            return
+        pending_frees, pending_creates = table.take_pending_changes()
+        create_handles = {h for h, _, _, _ in pending_creates}
+        colliding_frees = [h for h in pending_frees if h in create_handles]
+        other_frees = [h for h in pending_frees if h not in create_handles]
+        if colliding_frees:
+            self.memory.free_handles(self.session_id, colliding_frees)
+        if pending_creates:
+            self.memory.store_batch(self.session_id, pending_creates)
+        if other_frees:
+            self.memory.free_handles(self.session_id, other_frees)
+        self._fast_table_epoch = self.memory.session_epoch(self.session_id)
+
+    def invalidate_fast_table(self) -> None:
+        """Drops all cached C++ handle entries and forces a fresh re-seed on next batch."""
+        if self._fast_table is not None:
+            self._fast_table.clear()
+        self._fast_table_epoch = -1
+        self._fast_protected_snapshot = ()
+
+    def ensure_fast_table(
+        self, ext: stream_exec.StreamExecModule
+    ) -> stream_exec.SessionHandleTable | None:
+        """Returns an up-to-date C++ handle table for this session, or None when fallback is required."""
+        if self.memory.has_lineage():
+            return None
+        current_epoch = self.memory.session_epoch(self.session_id)
+        if self._fast_table is None:
+            self._fast_table = ext.SessionHandleTable(str(self.device))
+            self._fast_table_epoch = -1
+        if self._fast_table_epoch != current_epoch:
+            if self._fast_table.has_pending_changes():
+                self.flush_fast_table()
+            exported = self.memory.export_resident_entries(self.session_id)
+            if exported is None:
+                return None
+            epoch, entries = exported
+            prot = tuple(sorted(self.protected_handles))
+            self._fast_table.reset_from_python(stream_exec.seed_entries(entries), list(prot))
+            self._fast_table_epoch = epoch
+            self._fast_protected_snapshot = prot
+        elif self.protected_handles or self._fast_protected_snapshot:
+            prot = tuple(sorted(self.protected_handles))
+            if prot != self._fast_protected_snapshot:
+                self._fast_table.set_protected_handles(list(prot))
+                self._fast_protected_snapshot = prot
+        return self._fast_table
+
     def tensor_handles(self) -> list[int]:
+        self.flush_fast_table()
         return self.memory.session_handles(self.session_id)
 
     def can_rematerialize(self) -> bool:
@@ -1889,9 +1959,11 @@ class _Session:
         )
 
     def handle_versions(self, handles: Sequence[int]) -> tuple[tuple[int, int], ...]:
+        self.flush_fast_table()
         return self.memory.handle_versions(self.session_id, handles)
 
     def prepare_mutation(self, handles: Sequence[int]) -> None:
+        self.flush_fast_table()
         self.memory.prepare_mutation(self.session_id, handles)
 
     def prepare_device_allocation(self, nbytes: int) -> None:
@@ -1903,6 +1975,7 @@ class _Session:
         *,
         enforce_on_exit: bool = True,
     ) -> contextlib.AbstractContextManager[None]:
+        self.flush_fast_table()
         return self.memory.pin_and_fault(
             self.session_id,
             handles,
@@ -1915,6 +1988,7 @@ class _Session:
         *,
         enforce_on_exit: bool = True,
     ) -> contextlib.AbstractContextManager[worker_memory.CallPrefetcher]:
+        self.flush_fast_table()
         return self.memory.call_prefetcher(
             self.session_id,
             handles,
@@ -1922,21 +1996,26 @@ class _Session:
         )
 
     def get_tensor_entry(self, handle: int) -> worker_memory.ResidentTensor:
+        self.flush_fast_table()
         return self.memory.get_resident_entry(self.session_id, handle)
 
     def get_tensor(self, handle: int) -> torch.Tensor:
+        self.flush_fast_table()
         return self.memory.get_resident(self.session_id, handle)
 
     def tensor_meta(self, handle: int) -> tuple[tuple[int, ...], torch.dtype, int]:
+        self.flush_fast_table()
         return self.memory.tensor_meta(self.session_id, handle)
 
     def read_host_tensor(self, handle: int) -> torch.Tensor:
+        self.flush_fast_table()
         return self.memory.read_host_tensor(self.session_id, handle)
 
     def enforce_budgets(self) -> None:
         self.memory.enforce_budgets()
 
     def has_handle(self, handle: int) -> bool:
+        self.flush_fast_table()
         return self.memory.handle_tier(self.session_id, handle) is not None
 
     def _allocate_handle(self) -> int:
@@ -1960,6 +2039,7 @@ class _Session:
         pin: bool,
         shared_aliases: Sequence[int],
     ) -> int:
+        self.flush_fast_table()
         if handle is None:
             assigned = self._allocate_handle()
         else:
@@ -1972,6 +2052,10 @@ class _Session:
                 raise ValueError(f"output handle must be non-zero, got {assigned}")
             if assigned in self.protected_handles or self.has_handle(assigned):
                 raise ValueError(f"output handle {assigned} already exists in session")
+        fast_synced = (
+            self._fast_table is not None
+            and self._fast_table_epoch == self.memory.session_epoch(self.session_id)
+        )
         self.memory.store(
             self.session_id,
             assigned,
@@ -1982,6 +2066,15 @@ class _Session:
             pin=pin,
             shared_aliases=shared_aliases,
         )
+        if (
+            fast_synced
+            and self._fast_table is not None
+            and self.memory.handle_tier(self.session_id, assigned) == worker_memory.Tier.DEVICE
+        ):
+            self._fast_table.put_from_python(
+                assigned, tensor, read_only, [int(sid) for sid in shared_aliases]
+            )
+            self._fast_table_epoch = self.memory.session_epoch(self.session_id)
         return assigned
 
     def store_tensor(
@@ -2043,6 +2136,7 @@ class _Session:
         enforce_budget: bool = True,
         pin: bool = False,
     ) -> tuple[worker_pb2.TensorMeta, torch.Tensor, int]:
+        self.flush_fast_table()
         handle = self._allocate_handle()
         tensor, loaded_bytes = self.memory.store_shared_weight(
             self.session_id,
@@ -2062,10 +2156,22 @@ class _Session:
         return meta, tensor, loaded_bytes
 
     def free_handles(self, handles: Sequence[int]) -> int:
-        return self.memory.free_handles(self.session_id, handles)
+        self.flush_fast_table()
+        fast_synced = (
+            self._fast_table is not None
+            and self._fast_table_epoch == self.memory.session_epoch(self.session_id)
+        )
+        freed = self.memory.free_handles(self.session_id, handles)
+        if fast_synced and self._fast_table is not None:
+            self._fast_table.erase_from_python([int(h) for h in handles])
+            self._fast_table_epoch = self.memory.session_epoch(self.session_id)
+        return freed
 
     def clear_tensors(self) -> int:
-        return self.memory.free_session(self.session_id)
+        self.flush_fast_table()
+        freed = self.memory.free_session(self.session_id)
+        self.invalidate_fast_table()
+        return freed
 
     def store_function(self, fn: _SessionFunction) -> int:
         handle = self.next_function_handle
@@ -4409,6 +4515,8 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         with session.lock:
             if session.closed or session.managed:
                 return 0
+            session.flush_fast_table()
+            session.invalidate_fast_table()
             return self._memory.spill_session(session_id, to_disk=to_disk)
 
     def close(self) -> None:
@@ -4807,6 +4915,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
             raise _RPCError(grpc.StatusCode.INTERNAL, str(e)) from e
 
     def _sync_core(self, session: _Session, wait: bool, *, request_id: int = 0) -> None:
+        session.flush_fast_table()
         try:
             sync_device(session.device, wait=wait)
             session.stats.drain(wait=False)
@@ -5195,6 +5304,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                 fn_stats = session.stats.snapshot()
             except RuntimeError as e:
                 context.abort(grpc.StatusCode.INTERNAL, str(e))
+            session.flush_fast_table()
             tiers = session.memory.session_occupancy(session.session_id)
             live_functions = len(session.functions)
             device_str = str(session.device)
@@ -5569,7 +5679,13 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         """Reports the worker's unmanaged session count and live per-tier tensor occupancy."""
         del request, context
         with self._lock:
-            active_sessions = sum(1 for s in self._sessions.values() if not s.managed)
+            sessions = list(self._sessions.values())
+            active_sessions = sum(1 for s in sessions if not s.managed)
+        for session in sessions:
+            if session.has_pending_fast_changes():
+                with session.lock:
+                    if not session.closed:
+                        session.flush_fast_table()
         stats = self._memory.stats()
         cfg = self._memory.config
         tiers = [
@@ -5670,6 +5786,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         self,
         frame: worker_pb2.StreamInternOp,
         interned_ops: dict[int, _InternedOp],
+        cpp_op_table: stream_exec.StreamOpTable | None = None,
     ) -> None:
         op_id = int(frame.op_id)
         if op_id <= 0:
@@ -5697,6 +5814,48 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         except RuntimeError as e:
             raise _RPCError(grpc.StatusCode.FAILED_PRECONDITION, str(e)) from e
         interned_ops[op_id] = _InternedOp(op_name=op_name, op_fn=op_fn, traits=_inspect_op(op_name, op_fn))
+        if cpp_op_table is not None:
+            cpp_op_table.intern(op_id, op_name)
+
+    def _try_stream_run_frame_cpp(
+        self,
+        session: _Session,
+        raw_frame: bytes,
+        interned_ops: Mapping[int, _InternedOp],
+        cpp_op_table_box: list[stream_exec.StreamOpTable | None],
+    ) -> bool:
+        """Attempts to execute a raw StreamRequest run_ops_batch/run_op frame in C++.
+
+        Returns True when C++ executed the frame completely, False when the
+        caller must fall back to the Python execution path, and raises _RPCError
+        when the frame failed with a structured stream error.
+        """
+        if not session.can_use_fast_exec():
+            return False
+        ext = stream_exec.load()
+        if ext is None:
+            return False
+        cpp_op_table = cpp_op_table_box[0]
+        if cpp_op_table is None:
+            cpp_op_table = ext.StreamOpTable()
+            for op_id, entry in interned_ops.items():
+                cpp_op_table.intern(op_id, entry.op_name)
+            cpp_op_table_box[0] = cpp_op_table
+
+        with self._use_session_core(
+            session.session_id, expected_session=session, lock_session=True
+        ):
+            fast_table = session.ensure_fast_table(ext)
+            if fast_table is None:
+                return False
+            res = ext.execute_stream_frame(fast_table, cpp_op_table, raw_frame)
+            if res.status == stream_exec.STATUS_OK:
+                return True
+            if res.status == stream_exec.STATUS_FALLBACK:
+                session.flush_fast_table()
+                return False
+            code = _GRPC_STATUS_BY_INT.get(res.grpc_code, grpc.StatusCode.INTERNAL)
+            raise _RPCError(code, res.message)
 
     def _stream_run_ops_batch(
         self,
@@ -5764,6 +5923,9 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         session: _Session,
         req: worker_pb2.StreamRequest,
         interned_ops: dict[int, _InternedOp],
+        cpp_op_table_box: list[stream_exec.StreamOpTable | None],
+        *,
+        try_cpp: bool = True,
     ) -> worker_pb2.StreamResponse | None:
         kind = req.WhichOneof("frame")
         req_id = (
@@ -5778,7 +5940,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                 "open_stream may only be sent as the first frame",
             )
         if kind == "intern_op":
-            self._stream_intern_op(req.intern_op, interned_ops)
+            self._stream_intern_op(req.intern_op, interned_ops, cpp_op_table_box[0])
             return None
         if kind == "put_tensor":
             f = req.put_tensor
@@ -5788,9 +5950,17 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                 )
             return None
         if kind == "run_op":
+            if try_cpp and self._try_stream_run_frame_cpp(
+                session, req.SerializeToString(), interned_ops, cpp_op_table_box
+            ):
+                return None
             self._stream_run_ops_batch(session, [req.run_op], (), interned_ops, is_batch=False)
             return None
         if kind == "run_ops_batch":
+            if try_cpp and self._try_stream_run_frame_cpp(
+                session, req.SerializeToString(), interned_ops, cpp_op_table_box
+            ):
+                return None
             b = req.run_ops_batch
             self._stream_run_ops_batch(session, b.ops, b.free_handles, interned_ops, is_batch=True)
             return None
@@ -5824,6 +5994,12 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
             )
         raise _RPCError(grpc.StatusCode.INVALID_ARGUMENT, "StreamRequest frame is required")
 
+    def _flush_stream_session(self, session: _Session) -> None:
+        if session.has_pending_fast_changes():
+            with session.lock:
+                if not session.closed:
+                    session.flush_fast_table()
+
     def TensorStream(
         self,
         request_iterator: Iterator[worker_pb2.StreamRequest],
@@ -5845,16 +6021,83 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
             stream_opened=worker_pb2.StreamOpened(session_id=session.session_id, device=device_str)
         )
         interned_ops: dict[int, _InternedOp] = {}
-        for frame_index, req in enumerate(request_iterator, start=1):
-            try:
-                reply = self._dispatch_stream_frame(session, req, interned_ops)
-            except _RPCError as err:
-                yield _stream_error_response(
-                    err.code, err.message, frame_index=frame_index, request_id=err.request_id
-                )
-                return
-            if reply is not None:
-                yield reply
+        cpp_op_table_box: list[stream_exec.StreamOpTable | None] = [None]
+        try:
+            for frame_index, req in enumerate(request_iterator, start=1):
+                try:
+                    reply = self._dispatch_stream_frame(
+                        session, req, interned_ops, cpp_op_table_box
+                    )
+                except _RPCError as err:
+                    yield _stream_error_response(
+                        err.code, err.message, frame_index=frame_index, request_id=err.request_id
+                    )
+                    return
+                if reply is not None:
+                    yield reply
+        finally:
+            self._flush_stream_session(session)
+
+    def TensorStreamRaw(
+        self,
+        request_iterator: Iterator[bytes],
+        context: grpc.ServicerContext,
+    ) -> Iterator[worker_pb2.StreamResponse]:
+        """Executes TensorStream from raw proto3 bytes so eligible op batches skip Python protobuf."""
+        del context
+        first_raw = next(request_iterator, None)
+        if first_raw is None:
+            return
+        try:
+            first_req = worker_pb2.StreamRequest.FromString(first_raw)
+        except _ProtoDecodeError as e:
+            yield _stream_error_response(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                f"invalid StreamRequest wire payload: {e}",
+                frame_index=0,
+            )
+            return
+        try:
+            session, device_str = self._open_tensor_stream(first_req)
+        except _RPCError as err:
+            yield _stream_error_response(
+                err.code, err.message, frame_index=0, request_id=err.request_id
+            )
+            return
+        yield worker_pb2.StreamResponse(
+            stream_opened=worker_pb2.StreamOpened(session_id=session.session_id, device=device_str)
+        )
+        interned_ops: dict[int, _InternedOp] = {}
+        cpp_op_table_box: list[stream_exec.StreamOpTable | None] = [None]
+        try:
+            for frame_index, raw in enumerate(request_iterator, start=1):
+                try:
+                    # Proto3 tags 0x2a (field 5, run_ops_batch) and 0x22 (field 4, run_op)
+                    # enter C++ directly without constructing Python protobuf wrappers.
+                    if raw and raw[0] in (0x2A, 0x22):
+                        if self._try_stream_run_frame_cpp(
+                            session, raw, interned_ops, cpp_op_table_box
+                        ):
+                            continue
+                    try:
+                        req = worker_pb2.StreamRequest.FromString(raw)
+                    except _ProtoDecodeError as e:
+                        raise _RPCError(
+                            grpc.StatusCode.INVALID_ARGUMENT,
+                            f"invalid StreamRequest wire payload: {e}",
+                        ) from e
+                    reply = self._dispatch_stream_frame(
+                        session, req, interned_ops, cpp_op_table_box, try_cpp=False
+                    )
+                except _RPCError as err:
+                    yield _stream_error_response(
+                        err.code, err.message, frame_index=frame_index, request_id=err.request_id
+                    )
+                    return
+                if reply is not None:
+                    yield reply
+        finally:
+            self._flush_stream_session(session)
 
     def _export_scratch_dir(self) -> str | None:
         if self._memory.config.spill_dir:
@@ -6009,6 +6252,101 @@ def write_safetensors_file(
             del cpu_tensor
 
 
+_GRPC_STATUS_BY_INT: dict[int, grpc.StatusCode] = {
+    int(code.value[0]): code for code in grpc.StatusCode
+}
+
+
+@runtime_checkable
+class _RegisteredMethodServer(Protocol):
+    def add_registered_method_handlers(
+        self,
+        service_name: str,
+        method_handlers: Mapping[str, grpc.RpcMethodHandler[Any, Any]],
+    ) -> None: ...
+
+
+class _RawTensorStreamGenericHandler(grpc.GenericRpcHandler):
+    """Routes TensorStream to the raw-bytes handler and delegates all other methods."""
+
+    def __init__(
+        self,
+        inner: grpc.GenericRpcHandler,
+        raw_handler: grpc.RpcMethodHandler[Any, Any],
+    ) -> None:
+        self._inner = inner
+        self._raw_handler = raw_handler
+
+    def service(
+        self, handler_call_details: grpc.HandlerCallDetails
+    ) -> grpc.RpcMethodHandler[Any, Any] | None:
+        if handler_call_details.method == "/vxpu.TensorWorker/TensorStream":
+            return self._raw_handler
+        return self._inner.service(handler_call_details)
+
+
+class _RawTensorStreamServerAdapter(grpc.Server):
+    """Delegates gRPC server registration while wiring TensorStream to raw-bytes frames."""
+
+    def __init__(
+        self,
+        server: grpc.Server,
+        raw_handler: grpc.RpcMethodHandler[Any, Any],
+    ) -> None:
+        self._server = server
+        self._raw_handler = raw_handler
+
+    def add_generic_rpc_handlers(
+        self, generic_rpc_handlers: Iterable[grpc.GenericRpcHandler]
+    ) -> None:
+        wrapped = tuple(
+            _RawTensorStreamGenericHandler(h, self._raw_handler) for h in generic_rpc_handlers
+        )
+        self._server.add_generic_rpc_handlers(wrapped)
+
+    def add_registered_method_handlers(
+        self,
+        service_name: str,
+        method_handlers: Mapping[str, grpc.RpcMethodHandler[Any, Any]],
+    ) -> None:
+        updated: dict[str, grpc.RpcMethodHandler[Any, Any]] = dict(method_handlers)
+        if "TensorStream" in updated:
+            updated["TensorStream"] = self._raw_handler
+        if isinstance(self._server, _RegisteredMethodServer):
+            self._server.add_registered_method_handlers(service_name, updated)
+
+    def add_insecure_port(self, address: str) -> int:
+        return self._server.add_insecure_port(address)
+
+    def add_secure_port(
+        self, address: str, server_credentials: grpc.ServerCredentials
+    ) -> int:
+        return self._server.add_secure_port(address, server_credentials)
+
+    def start(self) -> None:
+        self._server.start()
+
+    def stop(self, grace: float | None) -> threading.Event:
+        return self._server.stop(grace)
+
+    def wait_for_termination(self, timeout: float | None = None) -> bool:
+        return self._server.wait_for_termination(timeout=timeout)
+
+
+def register_tensor_worker_servicer(
+    servicer: TensorWorkerServicer,
+    server: grpc.Server,
+) -> None:
+    """Registers servicer on server using raw-bytes TensorStream deserialization."""
+    raw_handler: grpc.RpcMethodHandler[Any, Any] = grpc.stream_stream_rpc_method_handler(
+        servicer.TensorStreamRaw,
+        request_deserializer=None,
+        response_serializer=worker_pb2.StreamResponse.SerializeToString,
+    )
+    adapter = _RawTensorStreamServerAdapter(server, raw_handler)
+    worker_pb2_grpc.add_TensorWorkerServicer_to_server(servicer, adapter)
+
+
 def create_server(
     max_workers: int = 10,
     device: str = "",
@@ -6037,7 +6375,7 @@ def create_server(
         torchtpu_cache_dir=torchtpu_cache_dir,
     )
     server = mtls.new_grpc_server(max_workers, MAX_MESSAGE_BYTES, server_mtls)
-    worker_pb2_grpc.add_TensorWorkerServicer_to_server(servicer, server)
+    register_tensor_worker_servicer(servicer, server)
     return server, servicer
 
 

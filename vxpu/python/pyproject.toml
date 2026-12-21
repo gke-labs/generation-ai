@@ -36,3 +36,4 @@ include = ["vxpu*", "torch_vxpu*"]
 
 [tool.setuptools.package-data]
 torch_vxpu = ["_C.cpp"]
+vxpu = ["csrc/*.cpp", "csrc/*.h"]
