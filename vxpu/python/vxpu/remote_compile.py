@@ -525,6 +525,22 @@ class _LoweringFunctionMode(TorchFunctionMode):
             ):
                 raise _LoweringAbort(f"unsupported lowering op {func}")
             if func is torch.nn.functional.scaled_dot_product_attention and _has_vxpu_tensor((args, kw)):
+                if torch.is_autocast_enabled("vxpu"):
+                    target = torch.get_autocast_dtype("vxpu")
+
+                    def _cast_sdpa_arg(item: object) -> object:
+                        if (
+                            isinstance(item, torch.Tensor)
+                            and _is_vxpu_tensor(item)
+                            and item.is_floating_point()
+                            and item.dtype != torch.float64
+                            and item.dtype != target
+                        ):
+                            return item.to(target)
+                        return item
+
+                    args = cast(tuple[object, ...], pytree.tree_map(_cast_sdpa_arg, args))
+                    kw = {k: pytree.tree_map(_cast_sdpa_arg, v) for k, v in kw.items()}
                 return self._lowerer.dispatch_sdpa(args, kw)
             return func(*args, **kw)
         assert isinstance(self._lowerer.session, remote.RemoteSession)
@@ -978,7 +994,7 @@ def _run_backend(
 def make_backend(
     *,
     compile: bool = False,
-) -> Callable[[torch.fx.GraphModule, Sequence[object]], Callable[..., Any]]:
+) -> Callable[..., Callable[..., Any]]:
     """Returns a TorchDynamo backend that lowers FX graphs into TensorWorker.DefineFunction.
 
     When compile is True, the backend requests Inductor (CUDA/CPU) or OpenXLA
@@ -987,13 +1003,26 @@ def make_backend(
     if (session := remote.active_session()) is not None and not session.closed:
         session.ensure_dynamo_callbacks()
 
-    def _backend(gm: torch.fx.GraphModule, example_inputs: Sequence[object]) -> Callable[..., Any]:
+    def _backend(
+        gm: torch.fx.GraphModule,
+        example_inputs: Sequence[object],
+        *,
+        mode: str | None = None,
+        options: Mapping[str, object] | None = None,
+    ) -> Callable[..., Any]:
+        del mode, options
         return _run_backend(gm, example_inputs, compile=compile)
 
     return _backend
 
 
-def backend(gm: torch.fx.GraphModule, example_inputs: Sequence[object]) -> Callable[..., Any]:
+def backend(
+    gm: torch.fx.GraphModule,
+    example_inputs: Sequence[object],
+    *,
+    mode: str | None = None,
+    options: Mapping[str, object] | None = None,
+) -> Callable[..., Any]:
     """Lowers a TorchDynamo FX GraphModule into TensorWorker.DefineFunction callables.
 
     When autograd is active and at least one remote input requires gradients,
@@ -1001,11 +1030,19 @@ def backend(gm: torch.fx.GraphModule, example_inputs: Sequence[object]) -> Calla
     subgraphs into TensorWorker functions. Unsupported ops, host transfers,
     and mixed-session or non-remote inputs fall back cleanly to eager execution.
     """
+    del mode, options
     return _run_backend(gm, example_inputs, compile=False)
 
 
-def compiled_backend(gm: torch.fx.GraphModule, example_inputs: Sequence[object]) -> Callable[..., Any]:
+def compiled_backend(
+    gm: torch.fx.GraphModule,
+    example_inputs: Sequence[object],
+    *,
+    mode: str | None = None,
+    options: Mapping[str, object] | None = None,
+) -> Callable[..., Any]:
     """Lowers a TorchDynamo FX GraphModule and requests worker-side Inductor or OpenXLA compilation."""
+    del mode, options
     return _run_backend(gm, example_inputs, compile=True)
 
 
