@@ -2082,6 +2082,41 @@ def _run_in_subprocess() -> int:
                 self.assertTrue(torch.equal(cpu_static, ref_out.sequences))
                 self.assertEqual(self.servicer.rpc_summary(), (0, 0, 0, 0, 0, {}, []))
 
+        def test_hf_valid_auto_compile_criteria_cache_keys(self) -> None:
+            from transformers import DynamicCache, GenerationConfig, StaticCache
+            from transformers.generation import utils as gen_utils
+
+            _, _, vx = self._tiny_llama_pair(dtype=torch.float32)
+            static_cache = StaticCache(config=vx.config, max_cache_len=16)
+            dynamic_cache = DynamicCache(config=vx.config)
+
+            def _criteria_for(key: str) -> Callable[..., bool]:
+                def _orig(model: Any, model_kwargs: dict[str, Any], gen_cfg: Any) -> bool:
+                    cache = model_kwargs.get(key)
+                    valid_hw = model.device.type in ("cuda", "xpu", "neuron", "tpu", "mps") or bool(
+                        gen_cfg.compile_config is not None and gen_cfg.compile_config._compile_all_devices
+                    )
+                    can_compile = (
+                        valid_hw and cache is not None and cache.is_compileable and type(cache) is not DynamicCache
+                    )
+                    if gen_cfg.compile_config is not None and not can_compile:
+                        gen_utils.logger.warning("unable to meet the criteria for compilation")
+                    return can_compile
+
+                return torch_vxpu._wrap_hf_valid_auto_compile(_orig)  # pyright: ignore[reportPrivateUsage]
+
+            with torch_vxpu.connect(self.addr, device="cpu"):
+                vx.to("vxpu")
+                for key in ("cache", "past_key_values", "cache_params"):
+                    criteria = _criteria_for(key)
+                    gen_cfg: Any = GenerationConfig()
+                    with self.assertNoLogs("transformers.generation.utils", level="WARNING"):
+                        self.assertTrue(criteria(vx, {key: static_cache}, gen_cfg))
+                        self.assertIsNone(gen_cfg.compile_config)
+                        self.assertFalse(criteria(vx, {key: dynamic_cache}, gen_cfg))
+                        self.assertIsNone(gen_cfg.compile_config)
+                        self.assertFalse(vx._valid_auto_compile_criteria({key: dynamic_cache}, gen_cfg))
+
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(_IsolatedSuite)
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     return 0 if result.wasSuccessful() else 1

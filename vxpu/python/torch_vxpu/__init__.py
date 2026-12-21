@@ -724,6 +724,10 @@ def _wrap_hf_valid_auto_compile(orig: Callable[..., bool]) -> Callable[..., bool
             finally:
                 compile_cfg._compile_all_devices = prev
         cache: object = model_kwargs.get("cache")
+        if cache is None:
+            cache = model_kwargs.get("past_key_values")
+        if cache is None:
+            cache = model_kwargs.get("cache_params")
         decoder_cache: object = getattr(cache, "self_attention_cache", cache)
         if cache is None or not getattr(cache, "is_compileable", False) or type(decoder_cache).__name__ == "DynamicCache":
             return orig(model, model_kwargs, generation_config)
