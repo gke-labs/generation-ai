@@ -18,7 +18,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 import contextlib
 from dataclasses import dataclass
 import logging
@@ -719,6 +719,7 @@ class _CompiledFXGraph:
 
 def _resolve_inputs(
     example_inputs: Sequence[object],
+    gm: torch.fx.GraphModule | None = None,
 ) -> tuple[_CompileSession | None, list[tuple[int, torch.Tensor]]]:
     remote_inputs: list[tuple[int, torch.Tensor]] = []
     vxpu_inputs: list[tuple[int, torch.Tensor]] = []
@@ -742,10 +743,14 @@ def _resolve_inputs(
     if vxpu_inputs:
         vxpu_session = _active_vxpu_session()
         return (None, []) if vxpu_session is None else (vxpu_session, vxpu_inputs)
-    session = session if session is not None else remote.active_session()
-    if session is not None and not session.closed:
-        return session, remote_inputs
+    if remote_inputs:
+        return (session, remote_inputs) if session is not None and not session.closed else (None, [])
+    active_remote = remote.active_session()
     vxpu_session = _active_vxpu_session()
+    if active_remote is not None and not active_remote.closed:
+        if vxpu_session is not None and gm is not None and _graph_only_targets_vxpu(gm):
+            return vxpu_session, []
+        return active_remote, []
     return (vxpu_session, []) if vxpu_session is not None else (None, [])
 
 
@@ -967,7 +972,7 @@ def _run_backend(
     *,
     compile: bool,
 ) -> Callable[..., Any]:
-    session, tensor_inputs = _resolve_inputs(example_inputs)
+    session, tensor_inputs = _resolve_inputs(example_inputs, gm)
     if session is None:
         return gm.forward
     session.ensure_dynamo_callbacks()
@@ -1046,36 +1051,55 @@ def compiled_backend(
     return _run_backend(gm, example_inputs, compile=True)
 
 
-def _classify_graph(
-    gm: torch.fx.GraphModule, example_inputs: Sequence[object], session: remote.RemoteSession
-) -> Literal["remote", "local", "empty"]:
-    """Classifies an FX graph as remote, local-tensor, or tensor-free."""
-    saw_tensor = False
-    check_device, remote_dev = not session.closed, session.device.type
-    check_vxpu = _active_vxpu_session() is not None
-
-    def _scan(value: object) -> bool:
-        nonlocal saw_tensor
-        for leaf in pytree.tree_leaves(value):
-            if isinstance(leaf, remote.RemoteTensor):
-                return True
-            if isinstance(leaf, torch.Tensor):
-                if (check_device and leaf.device.type == remote_dev) or (check_vxpu and leaf.device.type == "vxpu"):
-                    return True
-                saw_tensor = True
-        return False
-
-    if _scan((example_inputs, list(gm.parameters()), list(gm.buffers()))):
-        return "remote"
+def _graph_values(gm: torch.fx.GraphModule, example_inputs: Sequence[object]) -> Iterator[object]:
+    yield example_inputs
+    yield list(gm.parameters())
+    yield list(gm.buffers())
     for node in gm.graph.nodes:
         if node.op == "get_attr" and isinstance(node.target, str):
             obj: object = gm
             for atom in node.target.split("."):
                 obj = getattr(obj, atom, None)
-            if _scan(obj):
+            yield obj
+        yield node.meta.get("example_value")
+        yield node.meta.get("val")
+
+
+def _graph_only_targets_vxpu(gm: torch.fx.GraphModule) -> bool:
+    saw_vxpu = False
+    for value in _graph_values(gm, ()):
+        for leaf in pytree.tree_leaves(value):
+            if isinstance(leaf, remote.RemoteTensor):
+                return False
+            if isinstance(leaf, torch.Tensor) and leaf.device.type == "vxpu":
+                saw_vxpu = True
+    return saw_vxpu
+
+
+def _classify_graph(
+    gm: torch.fx.GraphModule, example_inputs: Sequence[object], session: remote.CompileShimSession
+) -> Literal["remote", "local", "empty"]:
+    """Classifies an FX graph as remote, local-tensor, or tensor-free."""
+    saw_tensor = False
+    check_device, remote_dev = not session.closed, session.device.type
+    active_remote = remote.active_session()
+    active_remote_dev = (
+        active_remote.device.type if active_remote is not None and not active_remote.closed else ""
+    )
+    check_vxpu = _active_vxpu_session() is not None
+
+    for value in _graph_values(gm, example_inputs):
+        for leaf in pytree.tree_leaves(value):
+            if isinstance(leaf, remote.RemoteTensor):
                 return "remote"
-        if _scan((node.meta.get("example_value"), node.meta.get("val"))):
-            return "remote"
+            if isinstance(leaf, torch.Tensor):
+                if (
+                    (check_device and leaf.device.type == remote_dev)
+                    or (active_remote_dev and leaf.device.type == active_remote_dev)
+                    or (check_vxpu and leaf.device.type == "vxpu")
+                ):
+                    return "remote"
+                saw_tensor = True
     return "local" if saw_tensor else "empty"
 
 
@@ -1085,7 +1109,7 @@ class _AutoRemoteBackend:
     __name__ = "vxpu_remote_auto"
 
     def __init__(
-        self, session: remote.RemoteSession, dynamic: bool | None, name: str | None, use_aoti: bool
+        self, session: remote.CompileShimSession, dynamic: bool | None, name: str | None, use_aoti: bool
     ) -> None:
         self._session, self._dynamic, self._name, self._use_aoti = session, dynamic, name, use_aoti
         self._local: Callable[[torch.fx.GraphModule, Sequence[object]], Callable[..., Any]] | None = None
@@ -1124,7 +1148,11 @@ class _AutoRemoteBackend:
 
 
 def make_auto_backend(
-    session: remote.RemoteSession, *, dynamic: bool | None = None, name: str | None = None, use_aoti: bool = False
+    session: remote.CompileShimSession,
+    *,
+    dynamic: bool | None = None,
+    name: str | None = None,
+    use_aoti: bool = False,
 ) -> Callable[..., Callable[..., Any]]:
     """Returns a backend that routes remote graphs to compiled_backend and local CPU graphs to Inductor."""
     if not session.closed:

@@ -28,7 +28,7 @@ import math
 import threading
 import time
 import types
-from typing import Any, TypeGuard, cast, overload
+from typing import Any, Protocol, TypeGuard, cast, overload
 import weakref
 
 import grpc
@@ -1384,13 +1384,23 @@ def _cuda_shim(session: RemoteSession) -> Generator[None, None, None]:
             setattr(torch.accelerator, k, v)
 
 
+class CompileShimSession(Protocol):
+    """Minimal session surface required by compile_shim and auto-routing backends."""
+
+    device: torch.device
+
+    @property
+    def closed(self) -> bool: ...
+    def ensure_dynamo_callbacks(self) -> None: ...
+
+
 _compile_shim_lock = threading.Lock()
-_compile_shim_sessions: dict[int, list[RemoteSession]] = {}
+_compile_shim_sessions: dict[int, list[CompileShimSession]] = {}
 _orig_torch_compile: Callable[..., Any] | None = None
 _installed_torch_compile: Callable[..., Any] | None = None
 
 
-def _active_compile_session() -> RemoteSession | None:
+def _active_compile_session() -> CompileShimSession | None:
     with _compile_shim_lock:
         sessions = _compile_shim_sessions.get(threading.get_ident())
         if not sessions:
@@ -1437,7 +1447,7 @@ def _make_remote_compile(orig_compile: Callable[..., Any]) -> Callable[..., Any]
 
 
 @contextlib.contextmanager
-def _compile_shim(session: RemoteSession) -> Generator[None, None, None]:
+def compile_shim(session: CompileShimSession) -> Generator[None, None, None]:
     """Routes default torch.compile() calls on the session thread through remote auto-routing."""
     global _orig_torch_compile, _installed_torch_compile
     thread_id = threading.get_ident()
@@ -1466,6 +1476,9 @@ def _compile_shim(session: RemoteSession) -> Generator[None, None, None]:
                     setattr(torch, "compile", _orig_torch_compile)
                 _orig_torch_compile = None
                 _installed_torch_compile = None
+
+
+_compile_shim = compile_shim
 
 
 _META_UNSUPPORTED = object()

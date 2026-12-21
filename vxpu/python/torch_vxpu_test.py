@@ -31,7 +31,7 @@ import time
 import unittest
 from collections.abc import Callable, Iterator, Sequence
 from concurrent import futures
-from typing import Any
+from typing import Any, cast
 
 import grpc
 
@@ -42,9 +42,9 @@ class TestTorchVxpuPrototype(unittest.TestCase):
     def test_import_has_no_global_privateuse1_side_effect(self) -> None:
         code = "; ".join([
             "import sys, torch",
-            "from vxpu import remote, remote_pretrained",
-            "assert 'torch_vxpu' not in sys.modules, 'importing vxpu.remote/remote_pretrained imported torch_vxpu'",
-            "assert not hasattr(torch, 'vxpu'), 'vxpu.remote_pretrained registered torch.vxpu'",
+            "from vxpu import remote, remote_compile, remote_pretrained",
+            "assert 'torch_vxpu' not in sys.modules, 'importing vxpu.remote/remote_compile/remote_pretrained imported torch_vxpu'",
+            "assert not hasattr(torch, 'vxpu'), 'vxpu imports registered torch.vxpu'",
             "import torch_vxpu",
             "assert not hasattr(torch, 'vxpu'), 'import torch_vxpu registered torch.vxpu'",
             "acc = torch.accelerator.current_accelerator(check_available=False)",
@@ -99,6 +99,7 @@ def _run_in_subprocess() -> int:
         def __init__(self) -> None:
             super().__init__(default_device="cpu")
             self.define_calls: int = 0
+            self.define_compiles: list[bool] = []
             self.call_calls: int = 0
             self.free_handles_count: int = 0
             self.freed_handles: list[int] = []
@@ -169,12 +170,37 @@ def _run_in_subprocess() -> int:
 
             yield from super().TensorStream(_counting_iter(), context)
 
+        def reset_counts(self) -> None:
+            self.define_calls = 0
+            self.define_compiles.clear()
+            self.call_calls = 0
+            self.unary_put_calls = 0
+            self.unary_get_calls = 0
+            self.unary_run_ops_calls = 0
+            self.executed_ops.clear()
+            self.stream_frame_counts.clear()
+
+        def total_fn_calls(self) -> int:
+            return self.call_calls + self.stream_frame_counts.get("call_function", 0)
+
+        def rpc_summary(self) -> tuple[int, int, int, int, int, dict[str, int], list[str]]:
+            return (
+                self.define_calls,
+                self.call_calls,
+                self.unary_put_calls,
+                self.unary_get_calls,
+                self.unary_run_ops_calls,
+                dict(self.stream_frame_counts),
+                list(self.executed_ops),
+            )
+
         def DefineFunction(
             self,
             request: worker_pb2.DefineFunctionRequest,
             context: grpc.ServicerContext,
         ) -> worker_pb2.DefineFunctionResponse:
             self.define_calls += 1
+            self.define_compiles.append(bool(request.compile))
             return super().DefineFunction(request, context)
 
         def CallFunction(
@@ -1917,6 +1943,144 @@ def _run_in_subprocess() -> int:
                 ):
                     ref_init_loss = float(ref_c(input_ids=ids, labels=ids, use_cache=False).loss.item())
                 self.assertAlmostEqual(c_losses[0], ref_init_loss, places=3)
+
+        def test_default_torch_compile_auto_routing_and_hook_restoration(self) -> None:
+            from transformers.generation.utils import GenerationMixin
+            from vxpu import remote_compile
+
+            orig_compile: Callable[..., Any] = getattr(torch, "compile")
+            orig_hf_gate: Callable[..., Any] = getattr(GenerationMixin, "_valid_auto_compile_criteria")
+            torch._dynamo.reset()  # pyright: ignore[reportPrivateUsage]
+
+            def affine(t: torch.Tensor) -> torch.Tensor:
+                return torch.relu(t * 2.0 + 1.0)
+
+            torch_vxpu.connect(self.addr, device="cpu")
+            try:
+                self.assertIsNot(getattr(torch, "compile"), orig_compile)
+                self.assertIsNot(getattr(GenerationMixin, "_valid_auto_compile_criteria"), orig_hf_gate)
+
+                x_cpu = torch.randn(3, 4)
+                x_vx = x_cpu.to("vxpu")
+                want = affine(x_cpu)
+                torch_vxpu.synchronize()
+
+                # Single default torch.compile(fn) routes vxpu remotely and CPU locally.
+                compiled_affine: Any = torch.compile(affine)
+                with torch.no_grad():
+                    self.servicer.reset_counts()
+                    y_vx: torch.Tensor = compiled_affine(x_vx)
+                    self.assertTrue(torch.allclose(y_vx.cpu(), want, atol=1e-5, rtol=1e-5))
+                    self.assertEqual((self.servicer.define_compiles, self.servicer.total_fn_calls()), ([True], 1))
+
+                    self.servicer.reset_counts()
+                    with self.assertNoLogs("vxpu.remote_compile", level="WARNING"):
+                        y_cpu: torch.Tensor = compiled_affine(x_cpu)
+                    self.assertEqual(y_cpu.device.type, "cpu")
+                    self.assertTrue(torch.allclose(y_cpu, want, atol=1e-5, rtol=1e-5))
+                    self.assertEqual(self.servicer.rpc_summary(), (0, 0, 0, 0, 0, {}, []))
+
+                    # backend="inductor" with mode/options and decorator route remotely; explicit backends stay unchanged.
+                    @torch.compile(mode="reduce-overhead")
+                    def decorated(t: torch.Tensor) -> torch.Tensor:
+                        return torch.tanh(t - 0.5)
+
+                    for fn_call, expected_compiles, target in (
+                        (torch.compile(affine, backend="inductor", mode="reduce-overhead"), [True], want),
+                        (torch.compile(affine, backend="inductor", options={"fallback_random": True}), [True], want),
+                        (decorated, [True], torch.tanh(x_cpu - 0.5)),
+                        (torch.compile(affine, backend="eager"), [], want),
+                        (torch.compile(affine, backend=remote_compile.backend), [False], want),
+                    ):
+                        self.servicer.reset_counts()
+                        out: torch.Tensor = cast(Any, fn_call)(x_vx)
+                        self.assertEqual(self.servicer.define_compiles, expected_compiles)
+                        self.assertTrue(torch.allclose(out.cpu(), target, atol=1e-5, rtol=1e-5))
+            finally:
+                torch_vxpu.disconnect()
+
+            self.assertIs(getattr(torch, "compile"), orig_compile)
+            self.assertIs(getattr(GenerationMixin, "_valid_auto_compile_criteria"), orig_hf_gate)
+
+            # Nesting torch_vxpu.use_session() inside remote.enable() preserves both sessions and restores cleanly.
+            torch._dynamo.reset()  # pyright: ignore[reportPrivateUsage]
+            with remote.enable(router=self.addr, device="cpu") as rsess:
+                shim_compile: Callable[..., Any] = getattr(torch, "compile")
+                self.assertIsNot(shim_compile, orig_compile)
+                self.assertIs(getattr(GenerationMixin, "_valid_auto_compile_criteria"), orig_hf_gate)
+                with torch_vxpu.use_session(rsess):
+                    self.assertIs(getattr(torch, "compile"), shim_compile)
+                    self.assertIsNot(getattr(GenerationMixin, "_valid_auto_compile_criteria"), orig_hf_gate)
+                    x_ref = torch.randn(2, 4)
+                    with torch.no_grad():
+                        for dev in ("vxpu", "cuda"):
+                            self.servicer.reset_counts()
+                            out_dev: torch.Tensor = torch.compile(affine)(x_ref.to(dev))
+                            self.assertEqual(self.servicer.define_compiles, [True])
+                            self.assertTrue(torch.allclose(out_dev.cpu(), affine(x_ref), atol=1e-5, rtol=1e-5))
+                self.assertIs(getattr(torch, "compile"), shim_compile)
+                self.assertIs(getattr(GenerationMixin, "_valid_auto_compile_criteria"), orig_hf_gate)
+                with torch.no_grad():
+                    x_after = torch.randn(2, 4)
+                    self.servicer.reset_counts()
+                    out_after: torch.Tensor = torch.compile(affine)(x_after.to("cuda"))
+                    self.assertEqual(self.servicer.define_compiles, [True])
+                    self.assertTrue(torch.allclose(out_after.cpu(), affine(x_after), atol=1e-5, rtol=1e-5))
+            self.assertIs(getattr(torch, "compile"), orig_compile)
+            self.assertIs(getattr(GenerationMixin, "_valid_auto_compile_criteria"), orig_hf_gate)
+
+        def test_hf_generate_static_cache_auto_compile(self) -> None:
+            torch._dynamo.reset()  # pyright: ignore[reportPrivateUsage]
+            _, ref, vx = self._tiny_llama_pair(dtype=torch.float32)
+            batch_ids = torch.tensor([[0, 0, 1, 5, 9], [1, 7, 11, 13, 17]], dtype=torch.long)
+            batch_mask = torch.tensor([[0, 0, 1, 1, 1], [1, 1, 1, 1, 1]], dtype=torch.long)
+            ref_out: Any = ref.generate(
+                batch_ids, attention_mask=batch_mask, max_new_tokens=4, do_sample=False,
+                output_scores=True, return_dict_in_generate=True,
+            )
+
+            with torch_vxpu.connect(self.addr, device="cpu"):
+                vx.to("vxpu")
+                vx_ids, vx_mask = batch_ids.to("vxpu"), batch_mask.to("vxpu")
+                torch_vxpu.synchronize()
+
+                # Unmodified HF generate(cache_implementation="static") compiles decode via DefineFunction.
+                self.servicer.reset_counts()
+                vx_out: Any = vx.generate(
+                    vx_ids, attention_mask=vx_mask, max_new_tokens=4, cache_implementation="static",
+                    do_sample=False, output_scores=True, return_dict_in_generate=True,
+                )
+                self.assertTrue(torch.equal(vx_out.sequences.cpu(), ref_out.sequences))
+                self.assertEqual((self.servicer.define_compiles, self.servicer.total_fn_calls()), ([True], 3))
+                self.assertEqual(len(vx_out.scores), len(ref_out.scores))
+                for vx_score, ref_score in zip(vx_out.scores, ref_out.scores, strict=True):
+                    self.assertTrue(torch.allclose(vx_score.cpu(), ref_score, atol=1e-4, rtol=1e-4))
+
+                # Second generate() reuses compiled graph; disable_compile=True skips compilation.
+                self.servicer.reset_counts()
+                vx_out_2: torch.Tensor = vx.generate(
+                    vx_ids, attention_mask=vx_mask, max_new_tokens=4, cache_implementation="static", do_sample=False
+                )
+                self.assertTrue(torch.equal(vx_out_2.cpu(), ref_out.sequences))
+                self.assertEqual((self.servicer.define_compiles, self.servicer.total_fn_calls()), ([], 3))
+
+                self.servicer.reset_counts()
+                vx_eager: torch.Tensor = vx.generate(
+                    vx_ids, attention_mask=vx_mask, max_new_tokens=4, cache_implementation="static",
+                    do_sample=False, disable_compile=True,
+                )
+                self.assertTrue(torch.equal(vx_eager.cpu(), ref_out.sequences))
+                self.assertEqual((self.servicer.define_compiles, self.servicer.total_fn_calls()), ([], 0))
+
+                # Local CPU model.generate(..., cache_implementation="static") incurs zero remote RPCs.
+                torch_vxpu.synchronize()
+                self.servicer.reset_counts()
+                cpu_static: torch.Tensor = ref.generate(
+                    batch_ids, attention_mask=batch_mask, max_new_tokens=4,
+                    cache_implementation="static", do_sample=False,
+                )
+                self.assertTrue(torch.equal(cpu_static, ref_out.sequences))
+                self.assertEqual(self.servicer.rpc_summary(), (0, 0, 0, 0, 0, {}, []))
 
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(_IsolatedSuite)
     result = unittest.TextTestRunner(verbosity=2).run(suite)

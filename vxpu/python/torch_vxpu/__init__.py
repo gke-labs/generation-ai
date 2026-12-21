@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import atexit
 import contextlib
+import functools
 import hashlib
 import itertools
 import os
@@ -33,9 +34,9 @@ import sys
 import tempfile
 import threading
 import weakref
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterator, Sequence
 from types import ModuleType, TracebackType
-from typing import Any, Protocol, TypeGuard
+from typing import Any, Protocol, TypeGuard, cast
 
 import grpc
 import torch
@@ -685,6 +686,96 @@ class _TensorStreamClient:
             self._call = None
 
 
+_hf_compile_hook_lock = threading.Lock()
+_hf_compile_hook_refs: int = 0
+_hf_compile_hook_cls: type[Any] | None = None
+_orig_hf_valid_auto_compile: Callable[..., bool] | None = None
+_installed_hf_valid_auto_compile: Callable[..., bool] | None = None
+
+
+class _AllowAllDevicesCompileConfig:
+    """Sentinel enabling GenerationMixin._valid_auto_compile_criteria on vxpu."""
+
+    _compile_all_devices: bool = True
+    fullgraph: bool = False
+
+
+def _wrap_hf_valid_auto_compile(orig: Callable[..., bool]) -> Callable[..., bool]:
+    @functools.wraps(orig)
+    def _wrapped(model: Any, model_kwargs: dict[str, Any], generation_config: Any) -> bool:
+        device: object = getattr(model, "device", None)
+        if (
+            _active_session is None
+            or _active_session.closed
+            or _active_session.thread_id != threading.get_ident()
+            or not isinstance(device, torch.device)
+            or device.type != "vxpu"
+            or getattr(generation_config, "disable_compile", False)
+        ):
+            return orig(model, model_kwargs, generation_config)
+        compile_cfg: Any = getattr(generation_config, "compile_config", None)
+        if compile_cfg is not None:
+            prev: object = getattr(compile_cfg, "_compile_all_devices", None)
+            if prev:
+                return orig(model, model_kwargs, generation_config)
+            compile_cfg._compile_all_devices = True
+            try:
+                return orig(model, model_kwargs, generation_config)
+            finally:
+                compile_cfg._compile_all_devices = prev
+        cache: object = model_kwargs.get("cache")
+        decoder_cache: object = getattr(cache, "self_attention_cache", cache)
+        if cache is None or not getattr(cache, "is_compileable", False) or type(decoder_cache).__name__ == "DynamicCache":
+            return orig(model, model_kwargs, generation_config)
+        generation_config.compile_config = _AllowAllDevicesCompileConfig()
+        try:
+            return orig(model, model_kwargs, generation_config)
+        finally:
+            generation_config.compile_config = None
+
+    return _wrapped
+
+
+@contextlib.contextmanager
+def _hf_auto_compile_hook() -> Generator[None, None, None]:
+    """Allows Hugging Face GenerationMixin auto-compilation on device='vxpu' while a session is active."""
+    global _hf_compile_hook_refs, _hf_compile_hook_cls
+    global _orig_hf_valid_auto_compile, _installed_hf_valid_auto_compile
+    try:
+        from transformers.generation.utils import GenerationMixin
+    except ImportError:
+        yield
+        return
+    if not callable(getattr(GenerationMixin, "_valid_auto_compile_criteria", None)):
+        yield
+        return
+    with _hf_compile_hook_lock:
+        if _hf_compile_hook_refs == 0:
+            raw_orig: object = getattr(GenerationMixin, "_valid_auto_compile_criteria", None)
+            if callable(raw_orig):
+                orig = cast(Callable[..., bool], raw_orig)
+                wrapped = _wrap_hf_valid_auto_compile(orig)
+                setattr(GenerationMixin, "_valid_auto_compile_criteria", wrapped)
+                _hf_compile_hook_cls = GenerationMixin
+                _orig_hf_valid_auto_compile = orig
+                _installed_hf_valid_auto_compile = wrapped
+        acquired = _installed_hf_valid_auto_compile is not None
+        if acquired:
+            _hf_compile_hook_refs += 1
+    try:
+        yield
+    finally:
+        if acquired:
+            with _hf_compile_hook_lock:
+                _hf_compile_hook_refs -= 1
+                if _hf_compile_hook_refs == 0 and _hf_compile_hook_cls is not None and _orig_hf_valid_auto_compile is not None:
+                    if getattr(_hf_compile_hook_cls, "_valid_auto_compile_criteria", None) is _installed_hf_valid_auto_compile:
+                        setattr(_hf_compile_hook_cls, "_valid_auto_compile_criteria", _orig_hf_valid_auto_compile)
+                    _hf_compile_hook_cls = None
+                    _orig_hf_valid_auto_compile = None
+                    _installed_hf_valid_auto_compile = None
+
+
 class _VxpuFunctionHandle:
     """Owns a DefineFunction handle on TensorWorker and frees it on GC."""
 
@@ -723,6 +814,7 @@ class VxpuSession:
         self._stack = contextlib.ExitStack()
         self._ext = ensure_registered()
         self.device = torch.device("vxpu:0")
+        self.thread_id = threading.get_ident()
         stream = _TensorStreamClient(stub, session_id, timeout)
         self._stream: _TensorStreamClient | None = stream if stream.open() else None
         try:
@@ -741,6 +833,8 @@ class VxpuSession:
                 from vxpu import remote_pretrained
 
                 self._stack.enter_context(remote_pretrained.session_hooks(self))
+            self._stack.enter_context(remote.compile_shim(self))
+            self._stack.enter_context(_hf_auto_compile_hook())
         except BaseException:
             self._stack.close()
             self._ext.clear_callbacks()
