@@ -1072,8 +1072,10 @@ quantization and fine-tuning, `TensorWorker` supports straight-line op-graph
 functions within a session (`DefineFunction`, `CallFunction`, and
 `FreeFunctions`). `DefineFunction` validates an ordered DAG of `aten.*` and
 `vxpu.*` operators over positional value slots (`OpArg.value_slot`), checks all
-slot references, argument types, and optional per-slot static shape and dtype
-metadata (`DefineFunctionRequest.slot_meta`) up front, and assigns a
+slot references, argument types, optional per-slot static shape and dtype
+metadata (`DefineFunctionRequest.slot_meta`), and optional interned FX module
+and source provenance tables (`DefineFunctionRequest.provenance` and
+`FunctionOp.provenance_id`) up front, and assigns a
 session-scoped function handle. `CallFunction` runs the entire op graph in one
 RPC over session tensor handles, drops dead intermediate slots as soon as their
 final consumer finishes without adding intermediates to the session tensor table, and
@@ -1354,7 +1356,15 @@ residual addition (`aten.add.Tensor` with matching shapes, matching dtypes, and
 `alpha == 1`) feeding RMSNorm (`aten.rms_norm.default`) into
 `vxpu.fused_add_rmsnorm.default` (`unpack_outputs=2`), allowing reordering only
 across an explicit allowlist of known-pure intervening ops and leaving untyped
-or unsupported graphs untouched. Because `slot_meta` is advisory and
+or unsupported graphs untouched. When rewriting, the pass clones
+`DefineFunctionRequest.provenance` and assigns the fused op the RMSNorm op's
+`provenance_id`, or the add op's `provenance_id` when RMSNorm has none. The pass
+skips fusion when any provenance index is out of range or cyclic so
+`TensorWorker` rejects the request with `INVALID_ARGUMENT`. `TensorWorker`
+treats provenance as advisory metadata. It validates all 1-based indices and
+scope acyclicity at `DefineFunction` time, excludes provenance from
+compiled-graph cache keys, and does not read provenance during `CallFunction`.
+Because `slot_meta` is advisory and
 `CallFunction` does not re-check it at runtime, mislabeled graphs rely on
 `validate_fused_add_rmsnorm_args` failing closed with `ValueError` at runtime,
 and hoisting RMSNorm across pure intervening ops can shift runtime error

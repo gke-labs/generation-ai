@@ -22,6 +22,8 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 import contextlib
 from dataclasses import dataclass
 import logging
+import os
+import re
 import sys
 from typing import Any, Literal, Protocol, cast
 
@@ -47,9 +49,143 @@ _HOST_FUNCS = frozenset((
     torch.Tensor.numpy,
     getattr(torch.Tensor, "tolist"),
 ))
+_TORCH_PKG_DIR = os.path.dirname(os.path.abspath(torch.__file__)) + os.sep
+_REMOTE_PY_FILE = os.path.abspath(remote.__file__)
+_STACK_FRAME_RE = re.compile(r'File "([^"]+)", line (\d+)')
+_MODULE_ROOT_RE = re.compile(r"^[LG]\['([^']+)'\](?:\.(.*))?$")
+_MODULE_INDEX_RE = re.compile(r"\[(?:'([^']+)'|\"([^\"]+)\"|(\d+))\]")
 
 
 _StaticTensorMeta = tuple[tuple[int, ...], tuple[int, ...], torch.dtype]
+
+
+def _normalize_module_path(raw: str) -> str:
+    """Strips Dynamo local/global root wrappers and normalizes indexed module paths."""
+    path = raw.strip()
+    if not path:
+        return ""
+    if (m := _MODULE_ROOT_RE.match(path)) is not None:
+        root, rest = m.group(1), m.group(2) or ""
+        path = rest if root == "self" else (f"{root}.{rest}" if rest else root)
+    return _MODULE_INDEX_RE.sub(
+        lambda match: "." + (match.group(1) or match.group(2) or match.group(3)), path
+    )
+
+
+def _module_type_name(raw_cls: object) -> str:
+    if isinstance(raw_cls, type):
+        return raw_cls.__name__
+    if isinstance(raw_cls, str):
+        return raw_cls.strip()
+    return ""
+
+
+def _extract_source_location(stack_trace: object) -> str:
+    """Extracts the innermost user Python file:line from an FX node stack trace."""
+    if not isinstance(stack_trace, str) or not stack_trace:
+        return ""
+    matches = [(m.group(1), m.group(2)) for m in _STACK_FRAME_RE.finditer(stack_trace)]
+    if not matches:
+        return ""
+    for filepath, lineno in reversed(matches):
+        if not filepath.startswith(_TORCH_PKG_DIR) and os.path.abspath(filepath) != _REMOTE_PY_FILE:
+            return f"{filepath}:{lineno}"
+    filepath, lineno = matches[-1]
+    return f"{filepath}:{lineno}"
+
+
+def _extract_module_frames(
+    node: torch.fx.Node,
+    submodules: Mapping[str, torch.nn.Module],
+) -> list[tuple[str, str]]:
+    """Extracts ordered (module_path, module_type) frames from an FX node's metadata."""
+    raw_stack: object = node.meta.get("nn_module_stack") or node.meta.get("fwd_nn_module_stack")
+    frames: list[tuple[str, str]] = []
+    if isinstance(raw_stack, Mapping):
+        stack_map = cast(Mapping[object, object], raw_stack)
+        for value in stack_map.values():
+            if isinstance(value, tuple):
+                items = cast(tuple[object, ...], value)
+                if len(items) >= 2:
+                    path = _normalize_module_path(items[0]) if isinstance(items[0], str) else ""
+                    type_name = _module_type_name(items[1])
+                    if path or type_name:
+                        frames.append((path, type_name))
+            elif isinstance(value, str):
+                path = _normalize_module_path(value)
+                if path:
+                    frames.append((path, ""))
+    elif node.op == "call_module" and isinstance(node.target, str):
+        submod = submodules.get(node.target)
+        type_name = type(submod).__name__ if submod is not None else ""
+        path = _normalize_module_path(node.target)
+        if path or type_name:
+            frames.append((path, type_name))
+    return frames
+
+
+class _ProvenanceBuilder:
+    """Interns FX nn.Module hierarchies and Python file:line locations into FunctionProvenance."""
+
+    def __init__(self) -> None:
+        self._paths: list[str] = []
+        self._path_ids: dict[str, int] = {}
+        self._types: list[str] = []
+        self._type_ids: dict[str, int] = {}
+        self._sources: list[str] = []
+        self._source_ids: dict[str, int] = {}
+        self._modules: list[worker_pb2.ModuleScope] = []
+        self._module_ids: dict[tuple[int, int, int], int] = {}
+        self._entries: list[worker_pb2.OpProvenance] = []
+        self._entry_ids: dict[tuple[int, int], int] = {}
+
+    def _intern_str(self, value: str, table: list[str], index: dict[str, int]) -> int:
+        if not value:
+            return 0
+        if (existing := index.get(value)) is not None:
+            return existing
+        table.append(value)
+        new_id = len(table)
+        index[value] = new_id
+        return new_id
+
+    def intern(self, frames: Sequence[tuple[str, str]], source: str) -> int:
+        module_id = 0
+        for path, type_name in frames:
+            path_id = self._intern_str(path, self._paths, self._path_ids)
+            type_id = self._intern_str(type_name, self._types, self._type_ids)
+            if not path_id and not type_id:
+                continue
+            key = (module_id, path_id, type_id)
+            if (existing := self._module_ids.get(key)) is not None:
+                module_id = existing
+            else:
+                self._modules.append(
+                    worker_pb2.ModuleScope(parent_id=module_id, path_id=path_id, type_id=type_id)
+                )
+                module_id = len(self._modules)
+                self._module_ids[key] = module_id
+        source_id = self._intern_str(source, self._sources, self._source_ids)
+        if not module_id and not source_id:
+            return 0
+        entry_key = (module_id, source_id)
+        if (existing := self._entry_ids.get(entry_key)) is not None:
+            return existing
+        self._entries.append(worker_pb2.OpProvenance(module_id=module_id, source_id=source_id))
+        entry_id = len(self._entries)
+        self._entry_ids[entry_key] = entry_id
+        return entry_id
+
+    def build(self) -> worker_pb2.FunctionProvenance | None:
+        if not self._entries:
+            return None
+        return worker_pb2.FunctionProvenance(
+            module_paths=self._paths,
+            module_types=self._types,
+            source_locations=self._sources,
+            modules=self._modules,
+            entries=self._entries,
+        )
 
 
 def _tensor_slot_meta(tensor: torch.Tensor) -> worker_pb2.SlotMeta:
@@ -104,6 +240,7 @@ class _VxpuSession(Protocol):
         output_slots: Sequence[int],
         compile: bool = False,
         slot_meta: Sequence[worker_pb2.SlotMeta] = (),
+        provenance: worker_pb2.FunctionProvenance | None = None,
     ) -> _HandleLike: ...
     def call_function(
         self,
@@ -261,10 +398,28 @@ class _FXLowerer:
         self.cap_slot_meta: list[worker_pb2.SlotMeta] = []
         self._cap_fakes: dict[int, torch.Tensor] = {}
         self.cap_fake_to_real: dict[int, torch.Tensor] = {}
-        self.ops: list[tuple[str, tuple[object, ...], tuple[tuple[str, object], ...], int]] = []
+        self.ops: list[tuple[str, tuple[object, ...], tuple[tuple[str, object], ...], int, int]] = []
         self.op_slot_meta: list[worker_pb2.SlotMeta] = []
+        self.provenance = _ProvenanceBuilder()
+        self.current_node: torch.fx.Node | None = None
+        self.current_submodules: Mapping[str, torch.nn.Module] = {}
+        self._cached_prov_node: torch.fx.Node | None = None
+        self._cached_prov_id = 0
         self.next_op_slot = 0
         self.bypass_dispatch = False
+
+    def _current_provenance_id(self) -> int:
+        node = self.current_node
+        if node is None:
+            return 0
+        if node is self._cached_prov_node:
+            return self._cached_prov_id
+        frames = _extract_module_frames(node, self.current_submodules)
+        source = _extract_source_location(node.meta.get("stack_trace"))
+        prov_id = self.provenance.intern(frames, source)
+        self._cached_prov_node = node
+        self._cached_prov_id = prov_id
+        return prov_id
 
     def _track_remote(self, tensor: remote.RemoteTensor) -> remote.RemoteTensor:
         if tensor.session is not self.session:
@@ -379,7 +534,7 @@ class _FXLowerer:
                     raise _LoweringAbort(f"op {op_name} produced unsupported vxpu dtype {raw_out.dtype}")
             slot_idx = self.next_op_slot
             self.next_op_slot += 1
-            self.ops.append((op_name, enc_args, enc_kwargs, 0))
+            self.ops.append((op_name, enc_args, enc_kwargs, 0, self._current_provenance_id()))
             self.op_slot_meta.append(_tensor_slot_meta(raw_out))
             if mutated is not None:
                 if (
@@ -393,7 +548,7 @@ class _FXLowerer:
             return self._wrap_output_tensor(raw_out, op_name, slot_idx)
         if raw_out is None:
             self.next_op_slot += 1
-            self.ops.append((op_name, enc_args, enc_kwargs, 0))
+            self.ops.append((op_name, enc_args, enc_kwargs, 0, self._current_provenance_id()))
             self.op_slot_meta.append(worker_pb2.SlotMeta())
             return None
         if isinstance(raw_out, (tuple, list)):
@@ -413,7 +568,7 @@ class _FXLowerer:
                     raise _LoweringAbort(f"unsupported sequence output {type(item).__name__} from {op_name}")
             if unpack == 0:
                 seq_meta.append(worker_pb2.SlotMeta())
-            self.ops.append((op_name, enc_args, enc_kwargs, unpack))
+            self.ops.append((op_name, enc_args, enc_kwargs, unpack, self._current_provenance_id()))
             self.op_slot_meta.extend(seq_meta)
             return tuple(items) if isinstance(raw_out, tuple) else items
         raise _LoweringAbort(f"non-tensor output {type(raw_out).__name__} from {op_name}")
@@ -768,6 +923,28 @@ def _resolve_aot_inputs(
     return tensor_inputs
 
 
+class _ProvenanceInterpreter(torch.fx.Interpreter):
+    """Executes an FX GraphModule while exposing each active FX node to _FXLowerer."""
+
+    def __init__(self, module: torch.fx.GraphModule, lowerer: _FXLowerer) -> None:
+        super().__init__(module, garbage_collect_values=False)
+        self.extra_traceback = False
+        self._lowerer = lowerer
+
+    def run_node(self, n: torch.fx.Node) -> Any:
+        if n.op not in ("call_function", "call_method", "call_module"):
+            return super().run_node(n)
+        prev_node = self._lowerer.current_node
+        prev_submodules = self._lowerer.current_submodules
+        self._lowerer.current_node = n
+        self._lowerer.current_submodules = self.submodules
+        try:
+            return super().run_node(n)
+        finally:
+            self._lowerer.current_node = prev_node
+            self._lowerer.current_submodules = prev_submodules
+
+
 def _lower_graph(
     gm: torch.fx.GraphModule,
     example_inputs: Sequence[object],
@@ -828,7 +1005,7 @@ def _lower_graph(
                 else:
                     fake_inputs.append(item)
             with _LoweringDispatchMode(lowerer), _LoweringFunctionMode(lowerer):
-                fake_out = gm(*fake_inputs)
+                fake_out = _ProvenanceInterpreter(gm, lowerer).run(*fake_inputs)
     except (_LoweringAbort, RuntimeError, TypeError, ValueError):
         return None
     if not lowerer.ops and not allow_empty_ops:
@@ -890,8 +1067,9 @@ def _lower_graph(
                         for k, v in op_kwargs
                     ],
                     unpack_outputs=unpack,
+                    provenance_id=prov_id,
                 )
-                for op_name, op_args, op_kwargs, unpack in lowerer.ops
+                for op_name, op_args, op_kwargs, unpack, prov_id in lowerer.ops
             ]
             slot_meta = [*input_slot_meta, *lowerer.cap_slot_meta, *lowerer.op_slot_meta]
             fn_handle = session.define_function(
@@ -901,6 +1079,7 @@ def _lower_graph(
                 output_slots=output_slots,
                 compile=compile,
                 slot_meta=slot_meta if any(m.dtype for m in slot_meta) else (),
+                provenance=lowerer.provenance.build(),
             )
     except (_LoweringAbort, grpc.RpcError, ValueError, RuntimeError, KeyError):
         return None

@@ -872,6 +872,7 @@ class _CompiledOp:
     unpack_outputs: int
     release_slots: tuple[int, ...] = ()
     input_slots: tuple[int, ...] = ()
+    provenance_id: int = 0
 
 
 class _PackageDeviceError(Exception):
@@ -1183,6 +1184,28 @@ class _SlotMeta:
     dtype: torch.dtype
 
 
+@dataclass(frozen=True, slots=True)
+class _ModuleScope:
+    parent_id: int
+    path_id: int
+    type_id: int
+
+
+@dataclass(frozen=True, slots=True)
+class _OpProvenance:
+    module_id: int
+    source_id: int
+
+
+@dataclass(frozen=True, slots=True)
+class _FunctionProvenance:
+    module_paths: tuple[str, ...]
+    module_types: tuple[str, ...]
+    source_locations: tuple[str, ...]
+    modules: tuple[_ModuleScope, ...]
+    entries: tuple[_OpProvenance, ...]
+
+
 @dataclass
 class _CompiledFunction:
     name: str
@@ -1191,6 +1214,7 @@ class _CompiledFunction:
     ops: tuple[_CompiledOp, ...]
     output_slots: tuple[int, ...]
     slot_meta: tuple[_SlotMeta | None, ...] = ()
+    provenance: _FunctionProvenance | None = None
     deterministic: bool = False
     mutates_input_slots: tuple[int, ...] = ()
     aliased_output_indices: frozenset[int] = frozenset()
@@ -3102,6 +3126,7 @@ def _compile_op(
         kwargs=tuple(kwargs_list),
         output_start=num_slots,
         unpack_outputs=int(op_proto.unpack_outputs),
+        provenance_id=int(op_proto.provenance_id),
     )
 
 
@@ -3142,6 +3167,70 @@ def _validate_slot_meta(
             )
         validated.append(_SlotMeta(shape=dims, dtype=dtype))
     return tuple(validated)
+
+
+def _validate_provenance(
+    request: worker_pb2.DefineFunctionRequest,
+) -> _FunctionProvenance | None:
+    has_prov = request.HasField("provenance")
+    prov = request.provenance if has_prov else None
+    num_paths = len(prov.module_paths) if prov is not None else 0
+    num_types = len(prov.module_types) if prov is not None else 0
+    num_sources = len(prov.source_locations) if prov is not None else 0
+    num_modules = len(prov.modules) if prov is not None else 0
+    num_entries = len(prov.entries) if prov is not None else 0
+
+    modules: list[_ModuleScope] = []
+    entries: list[_OpProvenance] = []
+    if prov is not None:
+        for idx, scope in enumerate(prov.modules):
+            scope_id = idx + 1
+            parent_id = int(scope.parent_id)
+            path_id = int(scope.path_id)
+            type_id = int(scope.type_id)
+            if parent_id >= scope_id:
+                raise ValueError(
+                    f"provenance.modules[{idx}].parent_id={parent_id} must be < {scope_id}"
+                )
+            if path_id > num_paths:
+                raise ValueError(
+                    f"provenance.modules[{idx}].path_id={path_id} out of range (max {num_paths})"
+                )
+            if type_id > num_types:
+                raise ValueError(
+                    f"provenance.modules[{idx}].type_id={type_id} out of range (max {num_types})"
+                )
+            modules.append(_ModuleScope(parent_id=parent_id, path_id=path_id, type_id=type_id))
+
+        for idx, entry in enumerate(prov.entries):
+            module_id = int(entry.module_id)
+            source_id = int(entry.source_id)
+            if module_id > num_modules:
+                raise ValueError(
+                    f"provenance.entries[{idx}].module_id={module_id} out of range (max {num_modules})"
+                )
+            if source_id > num_sources:
+                raise ValueError(
+                    f"provenance.entries[{idx}].source_id={source_id} out of range (max {num_sources})"
+                )
+            entries.append(_OpProvenance(module_id=module_id, source_id=source_id))
+
+    for op_idx, op_proto in enumerate(request.ops):
+        prov_id = int(op_proto.provenance_id)
+        if prov_id > num_entries:
+            raise ValueError(
+                f"ops[{op_idx}].provenance_id={prov_id} out of range (max {num_entries})"
+            )
+
+    if prov is None or not (num_paths or num_types or num_sources or num_modules or num_entries):
+        return None
+    return _FunctionProvenance(
+        module_paths=tuple(prov.module_paths),
+        module_types=tuple(prov.module_types),
+        source_locations=tuple(prov.source_locations),
+        modules=tuple(modules),
+        entries=tuple(entries),
+    )
 
 
 def compile_function(
@@ -3259,6 +3348,7 @@ def compile_function(
                 f"output_slots[{out_idx}]={slot} out of range (available slots: {avail})"
             )
     slot_meta = _validate_slot_meta(request.slot_meta, num_slots)
+    provenance = _validate_provenance(request)
 
     # Release each non-output intermediate slot right after its final consumer
     # (or right after its defining op if unused) so dead tensors free early.
@@ -3293,6 +3383,7 @@ def compile_function(
         ops=compiled_ops,
         output_slots=output_slots,
         slot_meta=slot_meta,
+        provenance=provenance,
         deterministic=all_ops_deterministic and not mutated_inputs,
         mutates_input_slots=tuple(sorted(mutated_inputs)),
         aliased_output_indices=aliased_outputs,

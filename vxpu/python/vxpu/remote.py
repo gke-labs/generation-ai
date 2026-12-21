@@ -1974,6 +1974,7 @@ class RemoteSession:
         output_slots: Sequence[int],
         compile: bool = False,
         slot_meta: Sequence[worker_pb2.SlotMeta] = (),
+        provenance: worker_pb2.FunctionProvenance | None = None,
     ) -> _FunctionHandle:
         self._require_open(flush=False)
         self.flush_ops()
@@ -1986,6 +1987,7 @@ class RemoteSession:
             output_slots=list(output_slots),
             compile=compile,
             slot_meta=list(slot_meta),
+            provenance=provenance,
         )
         return _FunctionHandle(self, int(self._stub.DefineFunction(req, timeout=self._timeout).handle))
 
