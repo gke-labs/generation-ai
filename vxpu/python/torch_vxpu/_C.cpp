@@ -24,6 +24,7 @@
 #include <ATen/EmptyTensor.h>
 #include <ATen/InferSize.h>
 #include <ATen/TensorUtils.h>
+#include <ATen/autocast_mode.h>
 #include <ATen/core/dispatch/Dispatcher.h>
 #include <ATen/detail/PrivateUse1HooksInterface.h>
 #include <c10/core/Allocator.h>
@@ -2181,6 +2182,35 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
 TORCH_LIBRARY_IMPL(_, PrivateUse1, m) {
   m.fallback(torch::CppFunction::makeFromBoxedFunction<&vxpu_fallback>());
 }
+
+#define VXPU_AUTOCAST_LOWER_PRECISION(...) \
+  KERNEL_PRIVATEUSEONE(__VA_ARGS__, lower_precision_fp)
+#define VXPU_AUTOCAST_FP32(...) KERNEL_PRIVATEUSEONE(__VA_ARGS__, fp32)
+#define VXPU_AUTOCAST_FP32_SET_OPT_DTYPE(...) \
+  KERNEL_PRIVATEUSEONE(__VA_ARGS__, fp32_set_opt_dtype)
+#define VXPU_AUTOCAST_PROMOTE(...) KERNEL_PRIVATEUSEONE(__VA_ARGS__, promote)
+
+TORCH_LIBRARY_IMPL(_, AutocastPrivateUse1, m) {
+  m.fallback(torch::CppFunction::makeFallthrough());
+}
+
+TORCH_LIBRARY_IMPL(aten, AutocastPrivateUse1, m) {
+  using at::IntArrayRef;
+  using at::Scalar;
+  using at::ScalarType;
+  using at::Tensor;
+  AT_FORALL_LOWER_PRECISION_FP(VXPU_AUTOCAST_LOWER_PRECISION)
+  AT_FORALL_FP32(VXPU_AUTOCAST_FP32)
+  AT_FORALL_FP32_SET_OPT_DTYPE(VXPU_AUTOCAST_FP32_SET_OPT_DTYPE)
+  AT_FORALL_DIFFERENT_REDISPATCH_SIGNATURE(
+      KERNEL_DIFFERENT_REDISPATCH_SIGNATURE_PRIVATEUSEONE)
+  AT_FORALL_PROMOTE(VXPU_AUTOCAST_PROMOTE)
+}
+
+#undef VXPU_AUTOCAST_LOWER_PRECISION
+#undef VXPU_AUTOCAST_FP32
+#undef VXPU_AUTOCAST_FP32_SET_OPT_DTYPE
+#undef VXPU_AUTOCAST_PROMOTE
 
 void set_callbacks(
     py::object put_tensor,

@@ -1644,6 +1644,280 @@ def _run_in_subprocess() -> int:
             self.assertEqual(self.servicer.stream_opens, 0)
             self.assertGreaterEqual(self.servicer.call_calls, 1)
 
+        def _tiny_llama_pair(self, dtype: torch.dtype = torch.float32) -> tuple[Any, Any, Any]:
+            from transformers import LlamaConfig, LlamaForCausalLM
+
+            cfg: Any = LlamaConfig(
+                vocab_size=64,
+                hidden_size=32,
+                intermediate_size=64,
+                num_hidden_layers=2,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                max_position_embeddings=64,
+                bos_token_id=1,
+                eos_token_id=2,
+                pad_token_id=0,
+            )
+            _seed(41)
+            llama_cls: Any = LlamaForCausalLM
+            ref: Any = llama_cls(cfg).to(dtype=dtype).eval()
+            vx: Any = llama_cls(cfg).to(dtype=dtype).eval()
+            vx.load_state_dict(ref.state_dict())
+            return cfg, ref, vx
+
+        def test_hf_llama_eager_forward_and_static_cache_decode(self) -> None:
+            from transformers import CompileConfig, StaticCache
+            from vxpu import remote_compile
+
+            with torch_vxpu.connect(self.addr, device="cpu"):
+                # 1. Eager forward logits parity (fp32 and bfloat16).
+                ids = torch.tensor([[1, 5, 9, 13]], dtype=torch.long)
+                for dtype in (torch.float32, torch.bfloat16):
+                    _, ref, vx = self._tiny_llama_pair(dtype=dtype)
+                    vx.to("vxpu")
+                    torch_vxpu.flush()
+                    torch_vxpu.reset_stats()
+                    with torch.no_grad():
+                        with torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.MATH):
+                            ref_logits: torch.Tensor = ref(input_ids=ids, use_cache=False).logits
+                        vx_logits: torch.Tensor = vx(input_ids=ids.to("vxpu"), use_cache=False).logits.cpu()
+                    self.assertEqual(vx_logits.dtype, dtype)
+                    self.assertEqual(torch_vxpu.stats()["sync_fallback_calls"], 0)
+                    atol = 1e-5 if dtype == torch.float32 else 1e-2
+                    self.assertTrue(torch.allclose(vx_logits, ref_logits, atol=atol, rtol=atol))
+
+                # 2. StaticCache prefill + compiled multi-step decode (index_copy_ + remote_compile).
+                torch._dynamo.reset()  # pyright: ignore[reportPrivateUsage]
+                cfg, ref, vx = self._tiny_llama_pair(dtype=torch.float32)
+                vx.to("vxpu")
+                ref_cache: Any = StaticCache(config=cfg, max_cache_len=16)
+                vx_cache: Any = StaticCache(config=cfg, max_cache_len=16)
+
+                def _decode_step(token_ids: torch.Tensor, cache_pos: torch.Tensor) -> torch.Tensor:
+                    return vx(
+                        input_ids=token_ids,
+                        cache=vx_cache,
+                        cache_position=cache_pos,
+                        use_cache=True,
+                    ).logits
+
+                compiled_decode: Any = torch.compile(_decode_step, backend=remote_compile.compiled_backend)
+                with torch.no_grad():
+                    prefill_pos = torch.arange(ids.shape[1], dtype=torch.long)
+                    ref_prefill: torch.Tensor = ref(
+                        input_ids=ids, cache=ref_cache, cache_position=prefill_pos, use_cache=True
+                    ).logits
+                    vx_prefill: torch.Tensor = vx(
+                        input_ids=ids.to("vxpu"),
+                        cache=vx_cache,
+                        cache_position=prefill_pos.to("vxpu"),
+                        use_cache=True,
+                    ).logits
+                    self.assertTrue(torch.allclose(vx_prefill.cpu(), ref_prefill, atol=1e-4, rtol=1e-4))
+                    tok = int(ref_prefill[:, -1].argmax(dim=-1).item())
+                    self.servicer.define_calls = 0
+                    self.servicer.call_calls = 0
+                    before_stream_call = self.servicer.stream_frame_counts.get("call_function", 0)
+                    for step in range(4):
+                        cpos = torch.tensor([ids.shape[1] + step], dtype=torch.long)
+                        nxt = torch.tensor([[tok]], dtype=torch.long)
+                        ref_step: torch.Tensor = ref(
+                            input_ids=nxt, cache=ref_cache, cache_position=cpos, use_cache=True
+                        ).logits
+                        vx_step: torch.Tensor = compiled_decode(nxt.to("vxpu"), cpos.to("vxpu"))
+                        self.assertTrue(torch.allclose(vx_step.cpu(), ref_step, atol=1e-4, rtol=1e-4))
+                        tok = int(ref_step[:, -1].argmax(dim=-1).item())
+                self.assertEqual(self.servicer.define_calls, 1)
+                self.assertEqual(self.servicer.call_calls, 0)
+                self.assertEqual(
+                    self.servicer.stream_frame_counts.get("call_function", 0) - before_stream_call,
+                    4,
+                )
+
+                # 3. Batched left-padded HF model.generate with static cache and CompileConfig.
+                torch._dynamo.reset()  # pyright: ignore[reportPrivateUsage]
+                _, ref, vx = self._tiny_llama_pair(dtype=torch.float32)
+                vx.to("vxpu")
+                batch_ids = torch.tensor([[0, 0, 1, 5, 9], [1, 7, 11, 13, 17]], dtype=torch.long)
+                batch_mask = torch.tensor([[0, 0, 1, 1, 1], [1, 1, 1, 1, 1]], dtype=torch.long)
+                ref_gen: torch.Tensor = ref.generate(
+                    batch_ids, attention_mask=batch_mask, max_new_tokens=4, do_sample=False
+                )
+                compile_cfg: Any = CompileConfig(backend=remote_compile.compiled_backend)
+                compile_cfg._compile_all_devices = True
+                self.servicer.define_calls = 0
+                self.servicer.call_calls = 0
+                before_stream_call = self.servicer.stream_frame_counts.get("call_function", 0)
+                vx_gen: torch.Tensor = vx.generate(
+                    batch_ids.to("vxpu"),
+                    attention_mask=batch_mask.to("vxpu"),
+                    max_new_tokens=4,
+                    cache_implementation="static",
+                    do_sample=False,
+                    compile_config=compile_cfg,
+                )
+                self.assertTrue(torch.equal(vx_gen.cpu(), ref_gen))
+                self.assertEqual(self.servicer.define_calls, 1)
+                self.assertEqual(self.servicer.call_calls, 0)
+                self.assertEqual(
+                    self.servicer.stream_frame_counts.get("call_function", 0) - before_stream_call,
+                    3,
+                )
+
+        def test_hf_llama_lora_training_and_autocast(self) -> None:
+            from vxpu import remote_compile
+
+            class _LoRALinear(nn.Module):
+                def __init__(self, base: nn.Linear, rank: int = 4, alpha: float = 8.0) -> None:
+                    super().__init__()  # pyright: ignore[reportUnknownMemberType]
+                    self.base = base
+                    self.scale = alpha / rank
+                    self.lora_a = nn.Parameter(torch.randn(rank, base.in_features, dtype=torch.float32) * 0.05)
+                    self.lora_b = nn.Parameter(torch.randn(base.out_features, rank, dtype=torch.float32) * 0.05)
+                    for param in self.base.parameters():
+                        param.requires_grad_(False)
+
+                def forward(self, x: torch.Tensor) -> torch.Tensor:
+                    out = self.base(x)
+                    delta = nn.functional.linear(nn.functional.linear(x.float(), self.lora_a), self.lora_b) * self.scale
+                    return out + delta.to(out.dtype)
+
+            def _make_lora_pair() -> tuple[Any, Any]:
+                _, ref, vx = self._tiny_llama_pair(dtype=torch.float32)
+                for model in (ref, vx):
+                    for p in model.parameters():
+                        p.requires_grad_(False)
+                    _seed(53)
+                    for name, child in list(model.named_modules()):
+                        if isinstance(child, nn.Linear) and name.split(".")[-1] in ("q_proj", "v_proj"):
+                            parent_name, _, attr = name.rpartition(".")
+                            parent = model.get_submodule(parent_name) if parent_name else model
+                            setattr(parent, attr, _LoRALinear(child))
+                vx.load_state_dict(ref.state_dict())
+                ref.train()
+                vx.train()
+                return ref, vx
+
+            ids = torch.tensor([[1, 5, 9, 13, 17]], dtype=torch.long)
+
+            with torch_vxpu.connect(self.addr, device="cpu"):
+                # 1. Eager fp32 LoRA forward + backward + AdamW parity against CPU.
+                ref, vx = _make_lora_pair()
+                vx.to("vxpu")
+                base_before = vx.model.layers[0].self_attn.k_proj.weight.detach().cpu().clone()
+                ref_params = [p for p in ref.parameters() if p.requires_grad]
+                vx_params = [p for p in vx.parameters() if p.requires_grad]
+                opt_ref = torch.optim.AdamW(ref_params, lr=1e-2)
+                opt_vx = torch.optim.AdamW(vx_params, lr=1e-2)
+                ids_v = ids.to("vxpu")
+                losses_vx: list[float] = []
+                for _ in range(2):
+                    opt_ref.zero_grad()
+                    loss_ref: torch.Tensor = ref(input_ids=ids, labels=ids, use_cache=False).loss
+                    _backward(loss_ref)
+                    _step(opt_ref)
+
+                    opt_vx.zero_grad()
+                    loss_vx: torch.Tensor = vx(input_ids=ids_v, labels=ids_v, use_cache=False).loss
+                    _backward(loss_vx)
+                    _step(opt_vx)
+                    self.assertAlmostEqual(float(loss_vx.item()), float(loss_ref.item()), places=5)
+                    losses_vx.append(float(loss_vx.item()))
+                self.assertLess(losses_vx[-1], losses_vx[0])
+                for p_ref, p_vx in zip(ref_params, vx_params):
+                    self.assertTrue(torch.allclose(p_vx.detach().cpu(), p_ref.detach(), atol=1e-5, rtol=1e-5))
+                self.assertTrue(torch.equal(vx.model.layers[0].self_attn.k_proj.weight.detach().cpu(), base_before))
+
+                # 2. Eager bfloat16 autocast("vxpu") forward, gradients, and AdamW step parity.
+                ref_ac, vx_ac = _make_lora_pair()
+                vx_ac.to("vxpu")
+                ref_ac_params = [p for p in ref_ac.parameters() if p.requires_grad]
+                vx_ac_params = [p for p in vx_ac.parameters() if p.requires_grad]
+                opt_ac = torch.optim.AdamW(vx_ac_params, lr=1e-2)
+                with (
+                    torch.amp.autocast("cpu", dtype=torch.bfloat16),
+                    torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.MATH),
+                ):
+                    out_ref_ac = ref_ac(input_ids=ids, labels=ids, use_cache=False)
+                _backward(out_ref_ac.loss)
+
+                with torch.amp.autocast("vxpu", dtype=torch.bfloat16):
+                    out_vx_ac = vx_ac(input_ids=ids_v, labels=ids_v, use_cache=False)
+                self.assertEqual(out_vx_ac.logits.dtype, torch.bfloat16)
+                self.assertEqual(out_vx_ac.loss.dtype, torch.float32)
+                self.assertTrue(torch.allclose(out_vx_ac.logits.detach().cpu(), out_ref_ac.logits.detach(), atol=1e-2))
+                self.assertAlmostEqual(float(out_vx_ac.loss.item()), float(out_ref_ac.loss.item()), places=4)
+                _backward(out_vx_ac.loss)
+                for p_ref, p_vx in zip(ref_ac_params, vx_ac_params):
+                    assert p_ref.grad is not None and p_vx.grad is not None
+                    self.assertTrue(torch.allclose(p_vx.grad.cpu(), p_ref.grad, atol=2e-3, rtol=2e-2))
+                _step(opt_ac)
+                for p_vx in vx_ac_params:
+                    self.assertTrue(torch.isfinite(p_vx.detach().cpu()).all().item())
+
+                # 3. Compiled SDPA and compiled LoRA training under autocast("vxpu", bfloat16).
+                torch._dynamo.reset()  # pyright: ignore[reportPrivateUsage]
+                q = torch.randn((1, 4, 5, 8), dtype=torch.float32)
+                k = torch.randn((1, 4, 5, 8), dtype=torch.float32)
+                v = torch.randn((1, 4, 5, 8), dtype=torch.float32)
+
+                def _sdpa(qt: torch.Tensor, kt: torch.Tensor, vt: torch.Tensor) -> torch.Tensor:
+                    with torch.amp.autocast("vxpu", dtype=torch.bfloat16):
+                        return nn.functional.scaled_dot_product_attention(qt, kt, vt, is_causal=True)
+
+                c_sdpa: Any = torch.compile(_sdpa, backend=remote_compile.compiled_backend, mode="reduce-overhead")
+                self.servicer.define_calls = 0
+                self.servicer.call_calls = 0
+                before_stream_call = self.servicer.stream_frame_counts.get("call_function", 0)
+                with torch.no_grad():
+                    sdpa_v: torch.Tensor = c_sdpa(q.to("vxpu"), k.to("vxpu"), v.to("vxpu"))
+                self.assertEqual(sdpa_v.dtype, torch.bfloat16)
+                self.assertEqual(sdpa_v.cpu().dtype, torch.bfloat16)
+                self.assertEqual(self.servicer.define_calls, 1)
+                self.assertEqual(self.servicer.call_calls, 0)
+                self.assertEqual(
+                    self.servicer.stream_frame_counts.get("call_function", 0) - before_stream_call,
+                    1,
+                )
+
+                torch._dynamo.reset()  # pyright: ignore[reportPrivateUsage]
+                ref_c, vx_c = _make_lora_pair()
+                vx_c.to("vxpu")
+                vx_c_params = [p for p in vx_c.parameters() if p.requires_grad]
+                opt_vx_c = torch.optim.AdamW(vx_c_params, lr=1e-2, capturable=True)
+
+                def _compiled_loss(x: torch.Tensor) -> torch.Tensor:
+                    with torch.amp.autocast("vxpu", dtype=torch.bfloat16):
+                        return vx_c(input_ids=x, labels=x, use_cache=False).loss
+
+                c_loss: Any = torch.compile(_compiled_loss, backend=remote_compile.compiled_backend)
+                self.servicer.define_calls = 0
+                self.servicer.call_calls = 0
+                before_stream_call = self.servicer.stream_frame_counts.get("call_function", 0)
+                c_losses: list[float] = []
+                for _ in range(2):
+                    opt_vx_c.zero_grad()
+                    loss_c: torch.Tensor = c_loss(ids_v)
+                    self.assertEqual(loss_c.dtype, torch.float32)
+                    _backward(loss_c)
+                    _step(opt_vx_c)
+                    c_losses.append(float(loss_c.item()))
+                self.assertEqual(self.servicer.define_calls, 2)
+                self.assertEqual(self.servicer.call_calls, 0)
+                self.assertEqual(
+                    self.servicer.stream_frame_counts.get("call_function", 0) - before_stream_call,
+                    4,
+                )
+                self.assertLess(c_losses[-1], c_losses[0])
+                with (
+                    torch.no_grad(),
+                    torch.amp.autocast("cpu", dtype=torch.bfloat16),
+                    torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.MATH),
+                ):
+                    ref_init_loss = float(ref_c(input_ids=ids, labels=ids, use_cache=False).loss.item())
+                self.assertAlmostEqual(c_losses[0], ref_init_loss, places=3)
+
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(_IsolatedSuite)
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     return 0 if result.wasSuccessful() else 1
