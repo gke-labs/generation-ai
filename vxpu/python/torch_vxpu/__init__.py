@@ -107,6 +107,8 @@ class _NativeExt(Protocol):
         free_tensors: Callable[[list[int]], None],
         sync_fn: Callable[[], None],
         next_handle: int,
+        flush_stream_frames: Callable[[list[bytes]], None] | None = None,
+        max_stream_interned_ops: int = _MAX_STREAM_INTERNED_OPS,
     ) -> None: ...
     def clear_callbacks(self) -> list[int]: ...
     def flush(self) -> None: ...
@@ -122,6 +124,15 @@ class _NativeExt(Protocol):
     def stats(self) -> dict[str, int]: ...
     def reset_stats(self) -> None: ...
     def set_batch_limit(self, limit: int) -> None: ...
+    def set_stream_max_interned_ops(self, limit: int) -> None: ...
+    def stream_interned_op_count(self) -> int: ...
+    def encode_stream_frames_for_test(
+        self,
+        ops: list[_QueuedOp],
+        op_ids: list[int],
+        batch_frees: list[int],
+        interns: list[tuple[int, str]],
+    ) -> list[bytes]: ...
     def next_client_handle(self) -> int: ...
 
 
@@ -437,6 +448,15 @@ def _format_stream_error(err: worker_pb2.StreamErrorReply) -> TensorStreamError:
     )
 
 
+_StreamFrame = worker_pb2.StreamRequest | bytes
+
+
+def _serialize_stream_frame(frame: _StreamFrame) -> bytes:
+    if isinstance(frame, bytes):
+        return frame
+    return frame.SerializeToString()
+
+
 class _TensorStreamClient:
     """Manages one bidirectional TensorWorker.TensorStream RPC."""
 
@@ -446,14 +466,26 @@ class _TensorStreamClient:
         session_id: str,
         timeout: float,
         *,
-        max_interned_ops: int = _MAX_STREAM_INTERNED_OPS,
+        channel: grpc.Channel | None = None,
     ) -> None:
         self._stub = stub
         self._session_id = session_id
         self._timeout = timeout
-        self._max_interned_ops = max_interned_ops
+        self._supports_raw_frames = channel is not None
+        self._raw_stream_rpc: Callable[[Iterator[_StreamFrame]], _StreamCall] | None = (
+            cast(
+                Callable[[Iterator[_StreamFrame]], _StreamCall],
+                channel.stream_stream(
+                    "/vxpu.TensorWorker/TensorStream",
+                    request_serializer=_serialize_stream_frame,
+                    response_deserializer=worker_pb2.StreamResponse.FromString,
+                ),
+            )
+            if channel is not None
+            else None
+        )
         self._lock = threading.Lock()
-        self._req_q: queue.Queue[worker_pb2.StreamRequest | None] = queue.Queue()
+        self._req_q: queue.Queue[_StreamFrame | None] = queue.Queue()
         self._open_event = threading.Event()
         self._opened = False
         self._closed = False
@@ -463,7 +495,6 @@ class _TensorStreamClient:
         self._next_req_id = 1
         self._send_seq = 0
         self._acked_seq = 0
-        self._interned_ops: dict[str, int] = {}
         self._call: _StreamCall | None = None
         self._reader: threading.Thread | None = None
 
@@ -473,7 +504,13 @@ class _TensorStreamClient:
             worker_pb2.StreamRequest(open_stream=worker_pb2.StreamOpen(session_id=self._session_id))
         )
         try:
-            self._call = self._stub.TensorStream(iter(self._req_q.get, None))
+            if self._raw_stream_rpc is not None:
+                self._call = self._raw_stream_rpc(iter(self._req_q.get, None))
+            else:
+                req_iter = cast(
+                    Iterator[worker_pb2.StreamRequest], iter(self._req_q.get, None)
+                )
+                self._call = self._stub.TensorStream(req_iter)
         except grpc.RpcError as err:
             self.close()
             if err.code() == grpc.StatusCode.UNIMPLEMENTED:
@@ -577,33 +614,18 @@ class _TensorStreamClient:
             self._send_seq += 1
             self._req_q.put_nowait(req)
 
-    def send_ops_batch(self, ops: Sequence[tuple[str, worker_pb2.StreamRunOp]]) -> None:
-        """Atomically interns new op names (up to cap) and enqueues a StreamRunOpsBatch."""
+    def send_raw_frames(self, frames: Sequence[bytes]) -> None:
+        """Atomically enqueues pre-serialized StreamRequest wire frames onto the stream."""
+        if not frames:
+            return
         with self._lock:
             self._check_open_locked()
-            stream_ops: list[worker_pb2.StreamRunOp] = []
-            for op_name, op_msg in ops:
-                op_id = self._interned_ops.get(op_name)
-                if op_id is None and len(self._interned_ops) < self._max_interned_ops:
-                    op_id = len(self._interned_ops) + 1
-                    self._send_seq += 1
-                    self._req_q.put_nowait(
-                        worker_pb2.StreamRequest(
-                            intern_op=worker_pb2.StreamInternOp(op_id=op_id, op_name=op_name)
-                        )
-                    )
-                    self._interned_ops[op_name] = op_id
-                if op_id is not None:
-                    op_msg.op_id = op_id
+            for raw in frames:
+                self._send_seq += 1
+                if self._supports_raw_frames:
+                    self._req_q.put_nowait(raw)
                 else:
-                    op_msg.op = op_name
-                stream_ops.append(op_msg)
-            self._send_seq += 1
-            self._req_q.put_nowait(
-                worker_pb2.StreamRequest(
-                    run_ops_batch=worker_pb2.StreamRunOpsBatch(ops=stream_ops)
-                )
-            )
+                    self._req_q.put_nowait(worker_pb2.StreamRequest.FromString(raw))
 
     def _round_trip(
         self,
@@ -804,6 +826,7 @@ class VxpuSession:
         timeout: float,
         *,
         channel: grpc.Channel | None = None,
+        stream_channel: grpc.Channel | None = None,
         owns_session: bool = True,
         next_client_handle: int = _DEFAULT_CLIENT_HANDLE_START,
     ) -> None:
@@ -819,7 +842,12 @@ class VxpuSession:
         self._ext = ensure_registered()
         self.device = torch.device("vxpu:0")
         self.thread_id = threading.get_ident()
-        stream = _TensorStreamClient(stub, session_id, timeout)
+        stream = _TensorStreamClient(
+            stub,
+            session_id,
+            timeout,
+            channel=stream_channel if stream_channel is not None else channel,
+        )
         self._stream: _TensorStreamClient | None = stream if stream.open() else None
         try:
             self._ext.set_callbacks(
@@ -830,6 +858,8 @@ class VxpuSession:
                 self._free_tensors,
                 self._sync_rpc,
                 next_client_handle,
+                self._flush_stream_frames if self._stream is not None else None,
+                _MAX_STREAM_INTERNED_OPS,
             )
             self._stack.enter_context(plan.override_env("USE_HUB_KERNELS", "0"))
             self._stack.enter_context(plan.override_env("HF_DEACTIVATE_ASYNC_LOAD", "1"))
@@ -1049,26 +1079,13 @@ class VxpuSession:
             data, [int(d) for d in meta.shape], meta.dtype, torch.device("cpu")
         )
 
+    def _flush_stream_frames(self, frames: list[bytes]) -> None:
+        assert self._stream is not None
+        self._stream.send_raw_frames(frames)
+
     def _flush_ops(self, py_ops: list[_QueuedOp], py_frees: list[int]) -> None:
         del py_frees
         if not py_ops:
-            return
-        if self._stream is not None:
-            encoded: list[tuple[str, worker_pb2.StreamRunOp]] = []
-            for op_name, raw_args, raw_kwargs, raw_frees, raw_outs in py_ops:
-                args, kwargs = _encode_op_args(raw_args, raw_kwargs)
-                encoded.append(
-                    (
-                        op_name,
-                        worker_pb2.StreamRunOp(
-                            args=args,
-                            kwargs=kwargs,
-                            free_handles=raw_frees,
-                            output_handles=raw_outs,
-                        ),
-                    )
-                )
-            self._stream.send_ops_batch(encoded)
             return
         batch_ops: list[worker_pb2.BatchOp] = []
         for op_name, raw_args, raw_kwargs, raw_frees, raw_outs in py_ops:
@@ -1253,6 +1270,7 @@ def use_session(session: remote.RemoteSession) -> VxpuSession:
     disconnect()
     ensure_registered()
     stub: worker_pb2_grpc.TensorWorkerStub = getattr(session, "_stub")
+    stream_channel: grpc.Channel | None = getattr(session, "_channel", None)
     timeout: float = float(getattr(session, "_timeout"))
     attached = VxpuSession(
         stub,
@@ -1260,6 +1278,7 @@ def use_session(session: remote.RemoteSession) -> VxpuSession:
         session.remote_device,
         timeout,
         channel=None,
+        stream_channel=stream_channel,
         owns_session=False,
         next_client_handle=_next_shared_handle,
     )
