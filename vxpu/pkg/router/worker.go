@@ -1390,9 +1390,30 @@ func (s *Server) LoadModelWeights(ctx context.Context, req *pb.LoadModelWeightsR
 	if err != nil {
 		return nil, err
 	}
-	agentClient := pb.NewAgentClient(agentConn)
 	chunks := buildWeightLoadChunks(resolved, req.GetTensorNames(), s.effectiveWeightStageChunkSize())
+	mergedWeights, err := s.loadModelWeightChunks(ctx, rs, artifact, pb.NewAgentClient(agentConn), chunks)
+	if err != nil {
+		return nil, err
+	}
 
+	klog.FromContext(ctx).Info(
+		"Loaded modelstore weights into TensorWorker session",
+		"session_id", req.GetSessionId(),
+		"artifact", artifact,
+		"blobs", len(resolved.blobs),
+		"chunks", len(chunks),
+		"tensors", len(mergedWeights),
+	)
+	return &pb.LoadModelWeightsResponse{Weights: mergedWeights}, nil
+}
+
+func (s *Server) loadModelWeightChunks(
+	ctx context.Context,
+	rs resolvedWorkerSession,
+	artifact string,
+	agentClient pb.AgentClient,
+	chunks []resolvedWeightChunk,
+) ([]*pb.NamedTensorMeta, error) {
 	var (
 		mergedWeights []*pb.NamedTensorMeta
 		loadedHandles []uint64
@@ -1405,13 +1426,12 @@ func (s *Server) LoadModelWeights(ctx context.Context, req *pb.LoadModelWeightsR
 		}
 		rs.touch(s)
 
-		fwd := &pb.LoadModelWeightsRequest{
+		chunkResp, err := rs.client.LoadModelWeights(ctx, &pb.LoadModelWeightsRequest{
 			SessionId:   rs.backendSessionID,
 			Artifact:    artifact,
 			TensorNames: chunk.tensorNames,
 			Blobs:       chunk.blobs,
-		}
-		chunkResp, err := rs.client.LoadModelWeights(ctx, fwd)
+		})
 		if err != nil {
 			freeLoadedWeightHandlesBestEffort(ctx, rs, artifact, loadedHandles)
 			return nil, err
@@ -1433,19 +1453,10 @@ func (s *Server) LoadModelWeights(ctx context.Context, req *pb.LoadModelWeightsR
 			mergedWeights = append(mergedWeights, w)
 		}
 	}
-
 	slices.SortFunc(mergedWeights, func(a, b *pb.NamedTensorMeta) int {
 		return cmp.Compare(a.GetName(), b.GetName())
 	})
-	klog.FromContext(ctx).Info(
-		"Loaded modelstore weights into TensorWorker session",
-		"session_id", req.GetSessionId(),
-		"artifact", artifact,
-		"blobs", len(resolved.blobs),
-		"chunks", len(chunks),
-		"tensors", len(mergedWeights),
-	)
-	return &pb.LoadModelWeightsResponse{Weights: mergedWeights}, nil
+	return mergedWeights, nil
 }
 
 func (s *Server) weightImportPollInterval() time.Duration {
@@ -1510,10 +1521,10 @@ func buildWeightLoadChunks(resolved resolvedModelWeights, requestedTensorNames [
 }
 
 func freeLoadedWeightHandlesBestEffort(ctx context.Context, rs resolvedWorkerSession, artifact string, handles []uint64) {
-	if len(handles) == 0 || ctx.Err() != nil {
+	if len(handles) == 0 {
 		return
 	}
-	freeCtx, cancel := context.WithTimeout(ctx, workerDiagnosticTimeout)
+	freeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), workerDiagnosticTimeout)
 	defer cancel()
 	if _, err := rs.client.FreeTensors(freeCtx, &pb.FreeTensorsRequest{
 		SessionId: rs.backendSessionID,
@@ -1683,8 +1694,7 @@ func (s *Server) selectSafetensorsLayers(
 	indexDigest string,
 	tensorNames []string,
 ) (resolvedModelWeights, error) {
-	selected := byFilename
-	var tensorsByShard map[string][]string
+	selected := make(map[string]*resolvedWeightBlob, len(byFilename))
 	hasTensorMap := false
 	if indexDigest != "" {
 		data, err := s.weightStore.FetchBlob(ctx, repo, indexDigest)
@@ -1698,21 +1708,20 @@ func (s *Server) selectSafetensorsLayers(
 			return resolvedModelWeights{}, status.Errorf(codes.FailedPrecondition, "parsing safetensors index for %q: %v", artifact, err)
 		}
 		if len(idx.WeightMap) > 0 {
-			selected = make(map[string]string)
-			addShard := func(shard string) error {
-				if _, already := selected[shard]; already {
-					return nil
+			addShard := func(shard string) (*resolvedWeightBlob, error) {
+				if entry, already := selected[shard]; already {
+					return entry, nil
 				}
 				sha, ok := byFilename[shard]
 				if !ok {
-					return status.Errorf(codes.FailedPrecondition, "artifact %q index references missing shard %q", artifact, shard)
+					return nil, status.Errorf(codes.FailedPrecondition, "artifact %q index references missing shard %q", artifact, shard)
 				}
-				selected[shard] = sha
-				return nil
+				entry := &resolvedWeightBlob{blob: &pb.WeightBlob{Sha256: sha, Filename: shard}}
+				selected[shard] = entry
+				return entry, nil
 			}
 			if len(tensorNames) > 0 {
 				hasTensorMap = true
-				tensorsByShard = make(map[string][]string)
 				seenRequested := make(map[string]struct{}, len(tensorNames))
 				for _, name := range tensorNames {
 					if _, dup := seenRequested[name]; dup {
@@ -1723,26 +1732,29 @@ func (s *Server) selectSafetensorsLayers(
 					if !ok {
 						return resolvedModelWeights{}, status.Errorf(codes.NotFound, "tensor %q not found in artifact %q", name, artifact)
 					}
-					if err := addShard(shard); err != nil {
+					entry, err := addShard(shard)
+					if err != nil {
 						return resolvedModelWeights{}, err
 					}
-					tensorsByShard[shard] = append(tensorsByShard[shard], name)
+					entry.tensorNames = append(entry.tensorNames, name)
 				}
 			} else {
 				for _, shard := range idx.WeightMap {
-					if err := addShard(shard); err != nil {
+					if _, err := addShard(shard); err != nil {
 						return resolvedModelWeights{}, err
 					}
 				}
 			}
 		}
 	}
+	if len(selected) == 0 {
+		for filename, sha := range byFilename {
+			selected[filename] = &resolvedWeightBlob{blob: &pb.WeightBlob{Sha256: sha, Filename: filename}}
+		}
+	}
 	items := make([]resolvedWeightBlob, 0, len(selected))
-	for filename, sha := range selected {
-		items = append(items, resolvedWeightBlob{
-			blob:        &pb.WeightBlob{Sha256: sha, Filename: filename},
-			tensorNames: tensorsByShard[filename],
-		})
+	for _, entry := range selected {
+		items = append(items, *entry)
 	}
 	return resolvedModelWeights{
 		blobs:        sortAndDedupeResolvedBlobs(items),
@@ -1771,12 +1783,21 @@ func (s *Server) selectVXPUManifestBlobs(
 		return resolvedModelWeights{}, status.Errorf(codes.FailedPrecondition, "parsing manifest.json for %q: %v", artifact, err)
 	}
 
-	selected := make(map[string]string)
-	var tensorsBySHA map[string][]string
+	selected := make(map[string]*resolvedWeightBlob)
+	addFile := func(sha, filename string) *resolvedWeightBlob {
+		if entry, already := selected[sha]; already {
+			return entry
+		}
+		if filename == "" {
+			filename = sha
+		}
+		entry := &resolvedWeightBlob{blob: &pb.WeightBlob{Sha256: sha, Filename: filename}}
+		selected[sha] = entry
+		return entry
+	}
 	hasTensorMap := false
 	if len(tensorNames) > 0 && len(wm.Tensors) > 0 {
 		hasTensorMap = true
-		tensorsBySHA = make(map[string][]string)
 		seenRequested := make(map[string]struct{}, len(tensorNames))
 		for _, name := range tensorNames {
 			if _, dup := seenRequested[name]; dup {
@@ -1790,34 +1811,23 @@ func (s *Server) selectVXPUManifestBlobs(
 			if !isValidSHA256Hex(t.FileSHA256) {
 				return resolvedModelWeights{}, status.Errorf(codes.FailedPrecondition, "artifact %q tensor %q has invalid file_sha256 %q", artifact, name, t.FileSHA256)
 			}
-			filename := wm.Files[t.FileSHA256].Name
-			if filename == "" {
-				filename = t.FileSHA256
-			}
-			selected[t.FileSHA256] = filename
-			tensorsBySHA[t.FileSHA256] = append(tensorsBySHA[t.FileSHA256], name)
+			entry := addFile(t.FileSHA256, wm.Files[t.FileSHA256].Name)
+			entry.tensorNames = append(entry.tensorNames, name)
 		}
 	} else {
 		for sha, info := range wm.Files {
 			if !isValidSHA256Hex(sha) {
 				return resolvedModelWeights{}, status.Errorf(codes.FailedPrecondition, "artifact %q manifest has invalid file sha256 %q", artifact, sha)
 			}
-			filename := info.Name
-			if filename == "" {
-				filename = sha
-			}
-			selected[sha] = filename
+			addFile(sha, info.Name)
 		}
 	}
 	if len(selected) == 0 {
 		return resolvedModelWeights{}, status.Errorf(codes.FailedPrecondition, "artifact %q contains no safetensors weight blobs", artifact)
 	}
 	items := make([]resolvedWeightBlob, 0, len(selected))
-	for sha, filename := range selected {
-		items = append(items, resolvedWeightBlob{
-			blob:        &pb.WeightBlob{Sha256: sha, Filename: filename},
-			tensorNames: tensorsBySHA[sha],
-		})
+	for _, entry := range selected {
+		items = append(items, *entry)
 	}
 	return resolvedModelWeights{
 		blobs:        sortAndDedupeResolvedBlobs(items),
