@@ -1973,6 +1973,7 @@ class RemoteSession:
         ops: Sequence[worker_pb2.FunctionOp],
         output_slots: Sequence[int],
         compile: bool = False,
+        compile_mode: str = "",
         slot_meta: Sequence[worker_pb2.SlotMeta] = (),
         provenance: worker_pb2.FunctionProvenance | None = None,
     ) -> _FunctionHandle:
@@ -1986,6 +1987,7 @@ class RemoteSession:
             ops=list(ops),
             output_slots=list(output_slots),
             compile=compile,
+            compile_mode=compile_mode,
             slot_meta=list(slot_meta),
             provenance=provenance,
         )
@@ -2876,7 +2878,7 @@ mutated_target = _mutated_target
 def make_backend(
     *,
     compile: bool = False,
-) -> Callable[[torch.fx.GraphModule, Sequence[object]], Callable[..., Any]]:
+) -> Callable[..., Callable[..., Any]]:
     """Returns a TorchDynamo backend that lowers FX graphs into TensorWorker.DefineFunction.
 
     When compile is True, the backend requests Inductor (CUDA/CPU) or OpenXLA
@@ -2890,21 +2892,27 @@ def make_backend(
 def backend(
     gm: torch.fx.GraphModule,
     example_inputs: Sequence[object],
+    *,
+    mode: str | None = None,
+    options: Mapping[str, object] | None = None,
 ) -> Callable[..., Any]:
     """TorchDynamo backend that lowers FX graphs into TensorWorker.DefineFunction."""
     from . import remote_compile
 
-    return remote_compile.backend(gm, example_inputs)
+    return remote_compile.backend(gm, example_inputs, mode=mode, options=options)
 
 
 def compiled_backend(
     gm: torch.fx.GraphModule,
     example_inputs: Sequence[object],
+    *,
+    mode: str | None = None,
+    options: Mapping[str, object] | None = None,
 ) -> Callable[..., Any]:
     """TorchDynamo backend that lowers FX graphs and compiles them on TensorWorker."""
     from . import remote_compile
 
-    return remote_compile.compiled_backend(gm, example_inputs)
+    return remote_compile.compiled_backend(gm, example_inputs, mode=mode, options=options)
 
 
 atexit.register(disable)

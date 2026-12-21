@@ -926,6 +926,7 @@ class VxpuSession:
         ops: Sequence[worker_pb2.FunctionOp],
         output_slots: Sequence[int],
         compile: bool = False,
+        compile_mode: str = "",
         slot_meta: Sequence[worker_pb2.SlotMeta] = (),
         provenance: worker_pb2.FunctionProvenance | None = None,
     ) -> _VxpuFunctionHandle:
@@ -939,6 +940,7 @@ class VxpuSession:
             ops=list(ops),
             output_slots=list(output_slots),
             compile=compile,
+            compile_mode=compile_mode,
             slot_meta=list(slot_meta),
             provenance=provenance,
         )

@@ -1473,10 +1473,44 @@ class TestRemoteCompileBackend(unittest.TestCase):
                     affine(x_val.cpu()),
                 )
                 self.assertEqual(self.servicer.define_compiles, [True])
+                self.assertEqual([r.compile_mode for r in self.servicer.define_requests], [""])
 
                 self.servicer.reset_counts()
                 torch.testing.assert_close(decorated(x_val).cpu(), torch.tanh(x_val.cpu() - 0.5))
                 self.assertEqual(self.servicer.define_compiles, [True])
+                self.assertEqual(
+                    [r.compile_mode for r in self.servicer.define_requests], ["reduce-overhead"]
+                )
+
+                self.servicer.reset_counts()
+                torch.testing.assert_close(
+                    torch.compile(affine, options={"triton.cudagraphs": True})(x_val).cpu(),
+                    affine(x_val.cpu()),
+                )
+                self.assertEqual(self.servicer.define_compiles, [True])
+                self.assertEqual(
+                    [r.compile_mode for r in self.servicer.define_requests], ["reduce-overhead"]
+                )
+
+                self.servicer.reset_counts()
+                torch.testing.assert_close(
+                    torch.compile(affine, options={"triton.cudagraphs": False})(x_val).cpu(),
+                    affine(x_val.cpu()),
+                )
+                self.assertEqual(self.servicer.define_compiles, [True])
+                self.assertEqual([r.compile_mode for r in self.servicer.define_requests], [""])
+
+                self.servicer.reset_counts()
+                torch.testing.assert_close(
+                    torch.compile(
+                        affine, backend=remote.compiled_backend, mode="reduce-overhead"
+                    )(x_val).cpu(),
+                    affine(x_val.cpu()),
+                )
+                self.assertEqual(self.servicer.define_compiles, [True])
+                self.assertEqual(
+                    [r.compile_mode for r in self.servicer.define_requests], ["reduce-overhead"]
+                )
 
                 self.servicer.reset_counts()
                 torch.testing.assert_close(
@@ -1487,9 +1521,11 @@ class TestRemoteCompileBackend(unittest.TestCase):
 
                 self.servicer.reset_counts()
                 torch.testing.assert_close(
-                    torch.compile(affine, backend=remote.backend)(x_val).cpu(), affine(x_val.cpu())
+                    torch.compile(affine, backend=remote.backend, mode="reduce-overhead")(x_val).cpu(),
+                    affine(x_val.cpu()),
                 )
                 self.assertEqual(self.servicer.define_compiles, [False])
+                self.assertEqual([r.compile_mode for r in self.servicer.define_requests], [""])
 
                 custom_calls = 0
 
@@ -1525,6 +1561,7 @@ class TestRemoteCompileBackend(unittest.TestCase):
             self.assertIsNot(getattr(torch, "compile"), orig_compile)
         self.assertIs(getattr(torch, "compile"), orig_compile)
 
+        torch._dynamo.reset()  # pyright: ignore[reportPrivateUsage]
         s1 = remote.RemoteSession(self.address, "cpu", "", "", 30.0)
         s2 = remote.RemoteSession(self.address, "cpu", "", "", 30.0)
         try:
