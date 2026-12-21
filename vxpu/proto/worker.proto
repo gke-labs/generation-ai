@@ -491,6 +491,58 @@ message SlotMeta {
   string dtype = 2;
 }
 
+// ModuleScope identifies one nn.Module instance in a function's module
+// hierarchy.
+message ModuleScope {
+  // ParentId is a 1-based index into FunctionProvenance.modules identifying the
+  // enclosing nn.Module scope, or 0 for a top-level scope. When non-zero,
+  // ParentId must be less than this scope's 1-based index so scopes form an
+  // acyclic tree.
+  uint32 parent_id = 1;
+  // PathId is a 1-based index into FunctionProvenance.module_paths naming this
+  // module's hierarchical path, such as "model.layers.0.self_attn". Zero means
+  // the path is empty or unavailable.
+  uint32 path_id = 2;
+  // TypeId is a 1-based index into FunctionProvenance.module_types naming this
+  // module's Python class, such as "Qwen2Attention" or "Linear". Zero means the
+  // class name is unavailable.
+  uint32 type_id = 3;
+}
+
+// OpProvenance binds a FunctionOp to an interned nn.Module scope and Python
+// source location in FunctionProvenance.
+message OpProvenance {
+  // ModuleId is a 1-based index into FunctionProvenance.modules identifying the
+  // innermost enclosing nn.Module scope, or 0 when the operator has no module
+  // provenance. Walk ModuleScope.parent_id to recover ancestor scopes.
+  uint32 module_id = 1;
+  // SourceId is a 1-based index into FunctionProvenance.source_locations
+  // identifying the Python "file:line" call site, or 0 when unavailable.
+  uint32 source_id = 2;
+}
+
+// FunctionProvenance stores interned nn.Module hierarchy and Python source
+// location tables shared across all operators in a DefineFunctionRequest. Every
+// reference field in this message and in FunctionOp.provenance_id uses a
+// 1-based index where 0 means unset.
+message FunctionProvenance {
+  // ModulePaths stores deduplicated module path strings referenced by
+  // ModuleScope.path_id.
+  repeated string module_paths = 1;
+  // ModuleTypes stores deduplicated Python nn.Module class names referenced by
+  // ModuleScope.type_id.
+  repeated string module_types = 2;
+  // SourceLocations stores deduplicated Python "file:line" call sites
+  // referenced by OpProvenance.source_id.
+  repeated string source_locations = 3;
+  // Modules stores deduplicated nn.Module scopes referenced by
+  // ModuleScope.parent_id and OpProvenance.module_id.
+  repeated ModuleScope modules = 4;
+  // Entries stores deduplicated per-op provenance bindings referenced by
+  // FunctionOp.provenance_id.
+  repeated OpProvenance entries = 5;
+}
+
 // FunctionOp describes one operator invocation inside a straight-line op graph.
 message FunctionOp {
   // Op is the operator name under torch.ops.aten or torch.ops.vxpu (for
@@ -506,6 +558,10 @@ message FunctionOp {
   // than zero, the operator must return a tuple or list with that exact length,
   // and its elements bind to consecutive value slots in order.
   uint32 unpack_outputs = 4;
+  // ProvenanceId is an optional 1-based index into
+  // DefineFunctionRequest.provenance.entries identifying the FX module scope
+  // and Python source location that produced this operator. Zero means unset.
+  uint32 provenance_id = 5;
 }
 
 // DefineFunctionRequest registers a straight-line op-graph function in a session.
@@ -540,6 +596,13 @@ message DefineFunctionRequest {
   // runs against runtime tensor shapes and dtypes without enforcing SlotMeta as
   // a guard.
   repeated SlotMeta slot_meta = 7;
+  // Provenance optionally carries interned FX nn.Module hierarchy and Python
+  // source location tables referenced by FunctionOp.provenance_id. Leave unset
+  // when callers do not supply provenance. TensorWorker validates all indices
+  // at DefineFunction time and rejects out-of-range references with
+  // INVALID_ARGUMENT, but treats provenance as advisory metadata that does not
+  // affect CallFunction execution or compiled-graph cache keys.
+  FunctionProvenance provenance = 8;
 }
 
 // DefineFunctionResponse returns the handle and signature of a defined function.
