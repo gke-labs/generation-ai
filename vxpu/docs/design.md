@@ -1686,6 +1686,17 @@ whether a blob is already present, it trusts any regular file at
 from disk on every call. The runtime places files there checked by size, and
 once placed, the agent treats the file as the complete blob.
 
+The agent bounds `<work-root>/blobs` with least-recently-used eviction so
+sequential model loads do not fill local storage. Before writing a missing blob,
+the agent evicts unpinned blobs from oldest to newest until the cache stays
+within `--max-blob-cache-bytes` (when set) and keeps at least 15% of the
+underlying filesystem free, staying above kubelet's 10% `nodefs.available`
+eviction threshold. Both cache hits and new downloads update blob recency. The
+agent pins every blob in an active `StageBlobs` or artifact-staging request so
+concurrent downloads in a batch never evict each other. If a blob still cannot
+fit after the agent evicts all unpinned blobs, `StageBlobs` returns
+`ResourceExhausted` rather than filling the disk.
+
 The agent only reports facts; decisions belong to the coordinator.
 
 **Trust model and mutual TLS (#662).** Only the coordinator may call

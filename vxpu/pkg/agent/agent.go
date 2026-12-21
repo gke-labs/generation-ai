@@ -98,6 +98,21 @@ type Server struct {
 	// is used.
 	MaxConcurrentTransfers int
 
+	// MaxBlobCacheBytes is the maximum total size in bytes of staged blobs
+	// retained in BlobDir. When zero or negative, no explicit byte cap is
+	// applied and only the filesystem free-space headroom check bounds the cache.
+	MaxBlobCacheBytes int64
+
+	// BlobFreeHeadroomPercent is the minimum percentage of filesystem capacity
+	// kept free on BlobDir so eviction runs before kubelet's 10%
+	// nodefs.available threshold. When zero or negative, a default of 15 is used.
+	BlobFreeHeadroomPercent int
+
+	// BlobFSUsage returns the available and total bytes of the filesystem
+	// backing dir. When nil, the server queries the filesystem with statfs.
+	// Tests replace it to simulate disk pressure.
+	BlobFSUsage func(dir string) (availBytes, totalBytes int64, err error)
+
 	// SysRoot is the root directory for reading system facts (/proc, /sys, /dev).
 	// When empty, "/" is used. Tests set it to point to synthetic system facts.
 	SysRoot string
@@ -128,6 +143,9 @@ type Server struct {
 
 	// stageDedup deduplicates concurrent blob downloads by sha256.
 	stageDedup *collections.Deduplicator[string, int64]
+
+	// blobCache tracks in-flight pins, LRU recency, and space reservations for BlobDir.
+	blobCache blobCache
 
 	// procMu synchronizes access to procs.
 	procMu sync.Mutex
@@ -288,6 +306,8 @@ func (s *Server) StageBlobs(ctx context.Context, req *pb.StageBlobsRequest) (*pb
 		}
 	}
 
+	defer s.blobCache.pin(unique)()
+
 	sizes := collections.NewConcurrentHashMap[string, int64]()
 
 	tasks := make([]Task, len(unique))
@@ -337,11 +357,13 @@ func (s *Server) ListBlobs(ctx context.Context, _ *pb.ListBlobsRequest) (*pb.Lis
 func (s *Server) stageOneBlob(ctx context.Context, blobDir, sha string) (int64, error) {
 	target := filepath.Join(blobDir, sha)
 	if fi, err := os.Lstat(target); err == nil && fi.Mode().IsRegular() {
+		s.touchBlob(ctx, target, sha)
 		return fi.Size(), nil
 	}
 
 	size, err := s.stageDedup.Do(ctx, sha, func() (int64, bool, error) {
 		if fi, err := os.Lstat(target); err == nil && fi.Mode().IsRegular() {
+			s.touchBlob(ctx, target, sha)
 			return fi.Size(), true, nil
 		}
 		n, err := s.downloadBlob(ctx, blobDir, sha)
@@ -396,6 +418,7 @@ func (s *Server) stageArtifact(ctx context.Context, ref, destDir string) error {
 	if len(links) == 0 {
 		return status.Errorf(codes.Unavailable, "staging artifact %q: manifest has no named layers", ref)
 	}
+	defer s.blobCache.pin(shas)()
 	if _, err := s.StageBlobs(ctx, &pb.StageBlobsRequest{Names: shas}); err != nil {
 		return status.Errorf(status.Code(err), "staging artifact %q: %v", ref, status.Convert(err).Message())
 	}
@@ -423,7 +446,7 @@ func (s *Server) downloadBlob(ctx context.Context, blobDir, sha string) (int64, 
 		return 0, status.Errorf(codes.FailedPrecondition, "no store configured on this agent to fetch blob %s", sha)
 	}
 
-	rc, _, err := s.Store.OpenBlob(ctx, sha)
+	rc, contentLength, err := s.Store.OpenBlob(ctx, sha)
 	if err != nil {
 		if ctx.Err() != nil {
 			return 0, status.FromContextError(ctx.Err()).Err()
@@ -440,6 +463,12 @@ func (s *Server) downloadBlob(ctx context.Context, blobDir, sha string) (int64, 
 			}
 		}
 	}()
+
+	res, err := s.reserveBlobSpace(ctx, blobDir, sha, contentLength)
+	if err != nil {
+		return 0, err
+	}
+	defer res.release()
 
 	tmp, err := fileutil.CreateTemp(blobDir, "."+sha+".tmp-*")
 	if err != nil {
@@ -472,12 +501,17 @@ func (s *Server) downloadBlob(ctx context.Context, blobDir, sha string) (int64, 
 		return 0, status.Errorf(codes.DataLoss, "blob %s: sha256 mismatch: got %s, want %s", sha, got, sha)
 	}
 
+	if err := res.expand(ctx, blobDir, n); err != nil {
+		return 0, err
+	}
+
 	if err := tmp.Rename(target); err != nil {
 		if ctx.Err() != nil {
 			return 0, status.FromContextError(ctx.Err()).Err()
 		}
 		return 0, status.Errorf(codes.Internal, "placing blob %s: %v", sha, err)
 	}
+	res.commit()
 	return n, nil
 }
 
@@ -622,30 +656,16 @@ func cleanStaleTempBlobs(blobDir string) {
 }
 
 func stagedBlobs(blobDir string) ([]*pb.BlobInfo, error) {
-	entries, err := os.ReadDir(blobDir)
+	entries, _, _, err := scanBlobDir(blobDir)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
-		}
 		return nil, err
 	}
-	var blobs []*pb.BlobInfo
-	for _, entry := range entries {
-		if !entry.Type().IsRegular() {
-			continue
+	blobs := make([]*pb.BlobInfo, len(entries))
+	for i, entry := range entries {
+		blobs[i] = &pb.BlobInfo{
+			Name: entry.name,
+			Size: entry.size,
 		}
-		name := entry.Name()
-		if !sha256Pattern.MatchString(name) {
-			continue
-		}
-		info, err := entry.Info()
-		if err != nil {
-			continue
-		}
-		blobs = append(blobs, &pb.BlobInfo{
-			Name: name,
-			Size: info.Size(),
-		})
 	}
 	sort.Slice(blobs, func(i, j int) bool {
 		return blobs[i].Name < blobs[j].Name
