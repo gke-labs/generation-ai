@@ -39,6 +39,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <iterator>
 #include <mutex>
 #include <optional>
@@ -53,6 +54,7 @@ namespace {
 
 constexpr uint64_t kClientHandleStart = uint64_t{1} << 63;
 constexpr size_t kDefaultOpBatchLimit = 256;
+constexpr size_t kDefaultMaxStreamInternedOps = 4096;
 
 struct HandleContext {
   std::mutex mu;
@@ -140,9 +142,10 @@ struct RuntimeStats {
 };
 
 struct RuntimeState {
+  // Lock order: stream_flush_mu -> Python GIL -> cb_mu / queue_mu / frees_mu.
+  std::mutex stream_flush_mu;
   std::mutex queue_mu;
   std::mutex frees_mu;
-  // Lock order: always acquire Python GIL before cb_mu.
   std::mutex cb_mu;
   std::atomic<uint64_t> session_epoch{0};
   // Monotonically increasing across sessions; never reset on disconnect.
@@ -153,11 +156,16 @@ struct RuntimeState {
 
   std::vector<QueuedOp> pending_ops;
   std::vector<std::pair<uint64_t, uint64_t>> pending_frees;
+  // Guarded by stream_flush_mu.
+  std::unordered_map<std::string, uint32_t> stream_interned_ops;
+  size_t stream_max_interned_ops = kDefaultMaxStreamInternedOps;
+  bool use_stream_wire = false;
   RuntimeStats stats;
 
   py::object put_tensor_cb = py::none();
   py::object get_tensor_cb = py::none();
   py::object flush_ops_cb = py::none();
+  py::object flush_stream_frames_cb = py::none();
   py::object run_op_sync_cb = py::none();
   py::object free_tensors_cb = py::none();
   py::object sync_cb = py::none();
@@ -342,8 +350,228 @@ py::object queued_op_to_py(const QueuedOp& op) {
   return py::make_tuple(py::str(op.op_name), std::move(args), std::move(kwargs), std::move(frees), std::move(outs));
 }
 
+// Releases the Python GIL on entry when held and restores it on scope exit so
+// stream_flush_mu is always acquired outside the GIL.
+struct OptionalGilRelease {
+  PyThreadState* saved = nullptr;
+  OptionalGilRelease() {
+    if (Py_IsInitialized() && PyGILState_Check()) {
+      saved = PyEval_SaveThread();
+    }
+  }
+  ~OptionalGilRelease() {
+    if (saved != nullptr) {
+      PyEval_RestoreThread(saved);
+    }
+  }
+  OptionalGilRelease(const OptionalGilRelease&) = delete;
+  OptionalGilRelease& operator=(const OptionalGilRelease&) = delete;
+};
+
+size_t encode_varint_raw(uint64_t val, uint8_t out[10]) {
+  size_t n = 0;
+  while (val >= 0x80) {
+    out[n++] = static_cast<uint8_t>((val & 0x7F) | 0x80);
+    val >>= 7;
+  }
+  out[n++] = static_cast<uint8_t>(val);
+  return n;
+}
+
+void write_varint(std::string& out, uint64_t val) {
+  uint8_t buf[10];
+  const size_t n = encode_varint_raw(val, buf);
+  out.append(reinterpret_cast<const char*>(buf), n);
+}
+
+void write_tag(std::string& out, uint32_t field_number, uint32_t wire_type) {
+  write_varint(out, (static_cast<uint64_t>(field_number) << 3) | wire_type);
+}
+
+void write_fixed64_double(std::string& out, double val) {
+  uint64_t bits = 0;
+  std::memcpy(&bits, &val, sizeof(bits));
+  char buf[8];
+  for (int i = 0; i < 8; ++i) {
+    buf[i] = static_cast<char>((bits >> (8 * i)) & 0xFF);
+  }
+  out.append(buf, 8);
+}
+
+void write_string_field(std::string& out, uint32_t field_number, const std::string& s) {
+  write_tag(out, field_number, 2);
+  write_varint(out, s.size());
+  out.append(s.data(), s.size());
+}
+
+template <typename Fn>
+void write_submessage(std::string& out, uint32_t field_number, Fn&& write_body) {
+  write_tag(out, field_number, 2);
+  const size_t len_pos = out.size();
+  out.push_back('\0');
+  const size_t body_start = out.size();
+  write_body(out);
+  const size_t body_len = out.size() - body_start;
+  if (body_len < 128) {
+    out[len_pos] = static_cast<char>(body_len);
+    return;
+  }
+  uint8_t len_buf[10];
+  const size_t len_bytes = encode_varint_raw(body_len, len_buf);
+  out.resize(out.size() + (len_bytes - 1));
+  std::memmove(out.data() + body_start + (len_bytes - 1), out.data() + body_start, body_len);
+  std::memcpy(out.data() + len_pos, len_buf, len_bytes);
+}
+
+void write_packed_u64(std::string& out, uint32_t field_number, const std::vector<uint64_t>& vals) {
+  if (vals.empty()) {
+    return;
+  }
+  write_submessage(out, field_number, [&](std::string& b) {
+    for (uint64_t v : vals) {
+      write_varint(b, v);
+    }
+  });
+}
+
+void write_op_arg(std::string& out, const EncodedArg& arg);
+
+void write_op_arg_list(std::string& out, const EncodedSeq& seq) {
+  for (const auto& item : seq.items) {
+    write_submessage(out, /*items=*/1, [&](std::string& b) { write_op_arg(b, item); });
+  }
+  if (seq.is_tuple) {
+    write_tag(out, /*is_tuple=*/2, 0);
+    write_varint(out, 1);
+  }
+}
+
+void write_op_arg(std::string& out, const EncodedArg& arg) {
+  // All OpArg fields belong to `oneof kind`, so every branch writes its tag
+  // even for default scalar values (0, false, 0.0, "") to preserve presence.
+  switch (arg.kind) {
+    case EncodedArg::Kind::TensorHandle:
+      write_tag(out, /*tensor_handle=*/1, 0);
+      write_varint(out, arg.handle_val);
+      return;
+    case EncodedArg::Kind::Bool:
+      write_tag(out, /*bool_val=*/2, 0);
+      write_varint(out, arg.bool_val ? 1 : 0);
+      return;
+    case EncodedArg::Kind::Int:
+      write_tag(out, /*int_val=*/3, 0);
+      write_varint(out, static_cast<uint64_t>(arg.int_val));
+      return;
+    case EncodedArg::Kind::Double:
+      write_tag(out, /*float_val=*/4, 1);
+      write_fixed64_double(out, arg.double_val);
+      return;
+    case EncodedArg::Kind::String:
+      write_string_field(out, /*string_val=*/5, arg.str_val);
+      return;
+    case EncodedArg::Kind::None:
+      write_tag(out, /*none_val=*/6, 0);
+      write_varint(out, 1);
+      return;
+    case EncodedArg::Kind::Dtype:
+      write_string_field(out, /*dtype_val=*/7, arg.str_val);
+      return;
+    case EncodedArg::Kind::Device:
+      write_string_field(out, /*device_val=*/8, arg.str_val);
+      return;
+    case EncodedArg::Kind::MemoryFormat:
+      write_string_field(out, /*memory_format_val=*/9, arg.str_val);
+      return;
+    case EncodedArg::Kind::Layout:
+      write_string_field(out, /*layout_val=*/10, arg.str_val);
+      return;
+    case EncodedArg::Kind::Seq:
+      write_submessage(out, /*sequence_val=*/11, [&](std::string& b) {
+        if (arg.seq_val) {
+          write_op_arg_list(b, *arg.seq_val);
+        }
+      });
+      return;
+  }
+}
+
+void write_named_op_arg(std::string& out, const std::string& name, const EncodedArg& val) {
+  if (!name.empty()) {
+    write_string_field(out, /*name=*/1, name);
+  }
+  write_submessage(out, /*value=*/2, [&](std::string& b) { write_op_arg(b, val); });
+}
+
+void write_stream_run_op(std::string& out, const QueuedOp& op, uint32_t op_id) {
+  if (op_id != 0) {
+    write_tag(out, /*op_id=*/1, 0);
+    write_varint(out, op_id);
+  } else {
+    write_string_field(out, /*op=*/2, op.op_name);
+  }
+  for (const auto& a : op.args) {
+    write_submessage(out, /*args=*/3, [&](std::string& b) { write_op_arg(b, a); });
+  }
+  for (const auto& [k, v] : op.kwargs) {
+    write_submessage(out, /*kwargs=*/4, [&](std::string& b) { write_named_op_arg(b, k, v); });
+  }
+  write_packed_u64(out, /*output_handles=*/5, op.output_handles);
+  write_packed_u64(out, /*free_handles=*/6, op.free_handles);
+}
+
+std::string encode_stream_intern_op_frame(uint32_t op_id, const std::string& op_name) {
+  std::string out;
+  out.reserve(op_name.size() + 16);
+  write_submessage(out, /*StreamRequest.intern_op=*/2, [&](std::string& b) {
+    if (op_id != 0) {
+      write_tag(b, /*op_id=*/1, 0);
+      write_varint(b, op_id);
+    }
+    if (!op_name.empty()) {
+      write_string_field(b, /*op_name=*/2, op_name);
+    }
+  });
+  return out;
+}
+
+std::string encode_stream_run_ops_batch_frame(
+    const std::vector<QueuedOp>& ops,
+    const std::vector<uint32_t>& op_ids,
+    const std::vector<uint64_t>& frees) {
+  TORCH_CHECK(ops.size() == op_ids.size(), "ops and op_ids length mismatch");
+  std::string out;
+  out.reserve(ops.size() * 64 + frees.size() * 12 + 32);
+  write_submessage(out, /*StreamRequest.run_ops_batch=*/5, [&](std::string& b) {
+    for (size_t i = 0; i < ops.size(); ++i) {
+      write_submessage(b, /*ops=*/1, [&](std::string& op_b) {
+        write_stream_run_op(op_b, ops[i], op_ids[i]);
+      });
+    }
+    write_packed_u64(b, /*free_handles=*/2, frees);
+  });
+  return out;
+}
+
+void restore_ops_and_frees(
+    uint64_t epoch,
+    std::vector<QueuedOp>& ops,
+    const std::vector<uint64_t>& frees) {
+  auto& st = state();
+  if (!ops.empty() && st.session_epoch.load(std::memory_order_acquire) == epoch) {
+    std::lock_guard<std::mutex> lock(st.queue_mu);
+    st.pending_ops.insert(
+        st.pending_ops.begin(),
+        std::make_move_iterator(ops.begin()),
+        std::make_move_iterator(ops.end()));
+  }
+  restore_pending_frees(epoch, frees);
+}
+
 void flush_pending_ops() {
   auto& st = state();
+  OptionalGilRelease release_gil;
+  std::lock_guard<std::mutex> flush_lock(st.stream_flush_mu);
+
   uint64_t epoch = st.session_epoch.load(std::memory_order_acquire);
   std::vector<QueuedOp> ops;
   {
@@ -358,6 +586,74 @@ void flush_pending_ops() {
     TORCH_CHECK(false, "torch_vxpu has no active session; call torch_vxpu.connect() first");
   }
 
+  if (st.use_stream_wire && !ops.empty()) {
+    // Plan op interning and encode StreamRequest wire frames without holding the GIL.
+    // New intern IDs commit only after flush_stream_frames_cb succeeds so failed
+    // flushes can safely retry without losing StreamInternOp frames.
+    std::vector<uint32_t> op_ids;
+    op_ids.reserve(ops.size());
+    std::vector<std::pair<std::string, uint32_t>> new_interns;
+    std::unordered_map<std::string, uint32_t> pending_interns;
+    size_t total_interned = st.stream_interned_ops.size();
+    for (const auto& op : ops) {
+      auto it = st.stream_interned_ops.find(op.op_name);
+      if (it != st.stream_interned_ops.end()) {
+        op_ids.push_back(it->second);
+        continue;
+      }
+      if (!pending_interns.empty()) {
+        auto pit = pending_interns.find(op.op_name);
+        if (pit != pending_interns.end()) {
+          op_ids.push_back(pit->second);
+          continue;
+        }
+      }
+      if (total_interned < st.stream_max_interned_ops) {
+        uint32_t op_id = static_cast<uint32_t>(++total_interned);
+        pending_interns.emplace(op.op_name, op_id);
+        new_interns.emplace_back(op.op_name, op_id);
+        op_ids.push_back(op_id);
+      } else {
+        op_ids.push_back(0);
+      }
+    }
+
+    std::vector<std::string> raw_frames;
+    raw_frames.reserve(new_interns.size() + 1);
+    for (const auto& [name, op_id] : new_interns) {
+      raw_frames.push_back(encode_stream_intern_op_frame(op_id, name));
+    }
+    raw_frames.push_back(encode_stream_run_ops_batch_frame(ops, op_ids, frees));
+
+    py::gil_scoped_acquire gil;
+    py::object stream_cb;
+    {
+      std::lock_guard<std::mutex> lock(st.cb_mu);
+      stream_cb = st.flush_stream_frames_cb;
+    }
+    if (stream_cb.is_none()) {
+      restore_ops_and_frees(epoch, ops, frees);
+      TORCH_CHECK(false, "torch_vxpu flush_stream_frames callback is not set");
+    }
+    py::list py_frames(raw_frames.size());
+    for (size_t i = 0; i < raw_frames.size(); ++i) {
+      py_frames[i] = py::bytes(raw_frames[i]);
+    }
+    st.stats.flushes.fetch_add(1, std::memory_order_relaxed);
+    try {
+      stream_cb(py_frames);
+    } catch (...) {
+      restore_ops_and_frees(epoch, ops, frees);
+      throw;
+    }
+    if (st.session_epoch.load(std::memory_order_acquire) == epoch) {
+      for (auto& [name, op_id] : new_interns) {
+        st.stream_interned_ops.emplace(std::move(name), op_id);
+      }
+    }
+    return;
+  }
+
   py::gil_scoped_acquire gil;
   py::object flush_cb;
   py::object free_cb;
@@ -369,14 +665,7 @@ void flush_pending_ops() {
 
   if (!ops.empty()) {
     if (flush_cb.is_none()) {
-      if (st.session_epoch.load(std::memory_order_acquire) == epoch) {
-        std::lock_guard<std::mutex> lock(st.queue_mu);
-        st.pending_ops.insert(
-            st.pending_ops.begin(),
-            std::make_move_iterator(ops.begin()),
-            std::make_move_iterator(ops.end()));
-      }
-      restore_pending_frees(epoch, frees);
+      restore_ops_and_frees(epoch, ops, frees);
       TORCH_CHECK(false, "torch_vxpu flush_ops callback is not set");
     }
     py::list py_ops;
@@ -387,14 +676,7 @@ void flush_pending_ops() {
     try {
       flush_cb(py_ops, py_frees);
     } catch (...) {
-      if (st.session_epoch.load(std::memory_order_acquire) == epoch) {
-        std::lock_guard<std::mutex> lock(st.queue_mu);
-        st.pending_ops.insert(
-            st.pending_ops.begin(),
-            std::make_move_iterator(ops.begin()),
-            std::make_move_iterator(ops.end()));
-      }
-      restore_pending_frees(epoch, frees);
+      restore_ops_and_frees(epoch, ops, frees);
       throw;
     }
     if (!frees.empty() && !free_cb.is_none()) {
@@ -2692,25 +2974,37 @@ void set_callbacks(
     py::object run_op_sync,
     py::object free_tensors,
     py::object sync_fn,
-    uint64_t next_handle) {
+    uint64_t next_handle,
+    py::object flush_stream_frames,
+    size_t max_stream_interned_ops) {
   auto& st = state();
-  { std::lock_guard<std::mutex> lock(st.queue_mu); st.pending_ops.clear(); }
-  { std::lock_guard<std::mutex> lock(st.frees_mu); st.pending_frees.clear(); }
+  const bool use_stream_wire = !flush_stream_frames.is_none();
   {
-    std::lock_guard<std::mutex> lock(st.cb_mu);
-    st.put_tensor_cb = std::move(put_tensor);
-    st.get_tensor_cb = std::move(get_tensor);
-    st.flush_ops_cb = std::move(flush_ops);
-    st.run_op_sync_cb = std::move(run_op_sync);
-    st.free_tensors_cb = std::move(free_tensors);
-    st.sync_cb = std::move(sync_fn);
+    OptionalGilRelease release_gil;
+    std::lock_guard<std::mutex> flush_lock(st.stream_flush_mu);
+    st.stream_interned_ops.clear();
+    st.stream_max_interned_ops = max_stream_interned_ops;
+    st.use_stream_wire = use_stream_wire;
+    { std::lock_guard<std::mutex> lock(st.queue_mu); st.pending_ops.clear(); }
+    { std::lock_guard<std::mutex> lock(st.frees_mu); st.pending_frees.clear(); }
+    {
+      py::gil_scoped_acquire gil;
+      std::lock_guard<std::mutex> lock(st.cb_mu);
+      st.put_tensor_cb = std::move(put_tensor);
+      st.get_tensor_cb = std::move(get_tensor);
+      st.flush_ops_cb = std::move(flush_ops);
+      st.flush_stream_frames_cb = std::move(flush_stream_frames);
+      st.run_op_sync_cb = std::move(run_op_sync);
+      st.free_tensors_cb = std::move(free_tensors);
+      st.sync_cb = std::move(sync_fn);
+    }
+    st.next_client_handle.store(std::max(next_handle, kClientHandleStart), std::memory_order_relaxed);
+    uint64_t new_epoch = st.next_session_epoch.fetch_add(1, std::memory_order_relaxed);
+    if (new_epoch == 0) {
+      new_epoch = st.next_session_epoch.fetch_add(1, std::memory_order_relaxed);
+    }
+    st.session_epoch.store(new_epoch, std::memory_order_release);
   }
-  st.next_client_handle.store(std::max(next_handle, kClientHandleStart), std::memory_order_relaxed);
-  uint64_t new_epoch = st.next_session_epoch.fetch_add(1, std::memory_order_relaxed);
-  if (new_epoch == 0) {
-    new_epoch = st.next_session_epoch.fetch_add(1, std::memory_order_relaxed);
-  }
-  st.session_epoch.store(new_epoch, std::memory_order_release);
 }
 
 py::list clear_callbacks() {
@@ -2718,16 +3012,25 @@ py::list clear_callbacks() {
   uint64_t prev_epoch = st.session_epoch.exchange(0, std::memory_order_acq_rel);
   std::vector<QueuedOp> ops;
   std::vector<std::pair<uint64_t, uint64_t>> frees;
-  { std::lock_guard<std::mutex> lock(st.queue_mu); ops.swap(st.pending_ops); }
-  { std::lock_guard<std::mutex> lock(st.frees_mu); frees.swap(st.pending_frees); }
   {
-    std::lock_guard<std::mutex> lock(st.cb_mu);
-    st.put_tensor_cb = py::none();
-    st.get_tensor_cb = py::none();
-    st.flush_ops_cb = py::none();
-    st.run_op_sync_cb = py::none();
-    st.free_tensors_cb = py::none();
-    st.sync_cb = py::none();
+    OptionalGilRelease release_gil;
+    std::lock_guard<std::mutex> flush_lock(st.stream_flush_mu);
+    st.stream_interned_ops.clear();
+    st.stream_max_interned_ops = kDefaultMaxStreamInternedOps;
+    st.use_stream_wire = false;
+    { std::lock_guard<std::mutex> lock(st.queue_mu); ops.swap(st.pending_ops); }
+    { std::lock_guard<std::mutex> lock(st.frees_mu); frees.swap(st.pending_frees); }
+    {
+      py::gil_scoped_acquire gil;
+      std::lock_guard<std::mutex> lock(st.cb_mu);
+      st.put_tensor_cb = py::none();
+      st.get_tensor_cb = py::none();
+      st.flush_ops_cb = py::none();
+      st.flush_stream_frames_cb = py::none();
+      st.run_op_sync_cb = py::none();
+      st.free_tensors_cb = py::none();
+      st.sync_cb = py::none();
+    }
   }
   py::list abandoned;
   for (const auto& op : ops) {
@@ -2739,6 +3042,68 @@ py::list clear_callbacks() {
     if (epoch == prev_epoch && h != 0) abandoned.append(py::int_(h));
   }
   return abandoned;
+}
+
+EncodedArg py_to_encoded_arg(const py::object& obj) {
+  py::tuple tup = py::cast<py::tuple>(obj);
+  const int tag = py::cast<int>(tup[0]);
+  switch (static_cast<EncodedArg::Kind>(tag)) {
+    case EncodedArg::Kind::None: return EncodedArg::none();
+    case EncodedArg::Kind::Bool: return EncodedArg::of_bool(py::cast<bool>(tup[1]));
+    case EncodedArg::Kind::Int: return EncodedArg::of_int(py::cast<int64_t>(tup[1]));
+    case EncodedArg::Kind::Double: return EncodedArg::of_double(py::cast<double>(tup[1]));
+    case EncodedArg::Kind::String:
+    case EncodedArg::Kind::Dtype:
+    case EncodedArg::Kind::Device:
+    case EncodedArg::Kind::MemoryFormat:
+    case EncodedArg::Kind::Layout:
+      return EncodedArg::of_str(static_cast<EncodedArg::Kind>(tag), py::cast<std::string>(tup[1]));
+    case EncodedArg::Kind::TensorHandle:
+      return EncodedArg::of_handle(py::cast<uint64_t>(tup[1]));
+    case EncodedArg::Kind::Seq: {
+      const bool is_tuple = py::cast<bool>(tup[1]);
+      py::sequence raw_items = py::cast<py::sequence>(tup[2]);
+      std::vector<EncodedArg> items;
+      items.reserve(raw_items.size());
+      for (const auto& item : raw_items) {
+        items.push_back(py_to_encoded_arg(py::reinterpret_borrow<py::object>(item)));
+      }
+      return EncodedArg::of_seq(is_tuple, std::move(items));
+    }
+  }
+  TORCH_CHECK(false, "unknown EncodedArg tag: ", tag);
+}
+
+py::list encode_stream_frames_for_test(
+    const py::list& py_ops,
+    const std::vector<uint32_t>& op_ids,
+    const std::vector<uint64_t>& batch_frees,
+    const std::vector<std::pair<uint32_t, std::string>>& interns) {
+  std::vector<QueuedOp> ops;
+  ops.reserve(py_ops.size());
+  for (const auto& item : py_ops) {
+    py::tuple t = py::cast<py::tuple>(item);
+    QueuedOp op;
+    op.op_name = py::cast<std::string>(t[0]);
+    for (const auto& a : py::cast<py::sequence>(t[1])) {
+      op.args.push_back(py_to_encoded_arg(py::reinterpret_borrow<py::object>(a)));
+    }
+    for (const auto& kv : py::cast<py::sequence>(t[2])) {
+      py::tuple pair = py::cast<py::tuple>(kv);
+      op.kwargs.emplace_back(
+          py::cast<std::string>(pair[0]),
+          py_to_encoded_arg(py::reinterpret_borrow<py::object>(pair[1])));
+    }
+    op.free_handles = py::cast<std::vector<uint64_t>>(t[3]);
+    op.output_handles = py::cast<std::vector<uint64_t>>(t[4]);
+    ops.push_back(std::move(op));
+  }
+  py::list out;
+  for (const auto& [op_id, op_name] : interns) {
+    out.append(py::bytes(encode_stream_intern_op_frame(op_id, op_name)));
+  }
+  out.append(py::bytes(encode_stream_run_ops_batch_frame(ops, op_ids, batch_frees)));
+  return out;
 }
 
 py::dict py_stats() {
@@ -2765,7 +3130,18 @@ py::dict py_stats() {
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.doc() = "Minimal C++ PrivateUse1 backend extension for vxpu";
-  m.def("set_callbacks", &vxpu_ext::set_callbacks);
+  m.def(
+      "set_callbacks",
+      &vxpu_ext::set_callbacks,
+      py::arg("put_tensor"),
+      py::arg("get_tensor"),
+      py::arg("flush_ops"),
+      py::arg("run_op_sync"),
+      py::arg("free_tensors"),
+      py::arg("sync_fn"),
+      py::arg("next_handle"),
+      py::arg("flush_stream_frames") = py::none(),
+      py::arg("max_stream_interned_ops") = vxpu_ext::kDefaultMaxStreamInternedOps);
   m.def("clear_callbacks", &vxpu_ext::clear_callbacks);
   m.def("flush", &vxpu_ext::flush_pending_ops);
   m.def("sync", &vxpu_ext::sync_remote);
@@ -2779,6 +3155,17 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     TORCH_CHECK(limit > 0, "batch_limit must be positive");
     vxpu_ext::state().batch_limit.store(limit, std::memory_order_relaxed);
   });
+  m.def("set_stream_max_interned_ops", [](size_t limit) {
+    vxpu_ext::OptionalGilRelease release_gil;
+    std::lock_guard<std::mutex> flush_lock(vxpu_ext::state().stream_flush_mu);
+    vxpu_ext::state().stream_max_interned_ops = limit;
+  });
+  m.def("stream_interned_op_count", []() {
+    vxpu_ext::OptionalGilRelease release_gil;
+    std::lock_guard<std::mutex> flush_lock(vxpu_ext::state().stream_flush_mu);
+    return vxpu_ext::state().stream_interned_ops.size();
+  });
+  m.def("encode_stream_frames_for_test", &vxpu_ext::encode_stream_frames_for_test);
   m.def("next_client_handle", []() {
     return vxpu_ext::state().next_client_handle.load(std::memory_order_relaxed);
   });

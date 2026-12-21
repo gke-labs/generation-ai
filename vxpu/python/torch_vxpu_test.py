@@ -23,6 +23,7 @@ in the same test runner process.
 from __future__ import annotations
 
 import gc
+import math
 import os
 import subprocess
 import sys
@@ -418,34 +419,37 @@ def _run_in_subprocess() -> int:
                 gc.collect()
 
                 # Queue an op and simulate a batch send failure on the stream.
-                y = x + 2.0
+                y = x.sin() + 2.0
                 stream = sess._stream  # pyright: ignore[reportPrivateUsage]
                 assert stream is not None
-                orig_send: Any = getattr(stream, "send_ops_batch")
+                orig_send: Any = getattr(stream, "send_raw_frames")
                 before_len = len(self.servicer.freed_handles)
 
                 def _fail_send(*args: object, **kwargs: object) -> object:
                     del args, kwargs
                     raise RuntimeError("injected stream send failure")
 
-                setattr(stream, "send_ops_batch", _fail_send)
+                setattr(stream, "send_raw_frames", _fail_send)
                 try:
                     with self.assertRaises(RuntimeError):
                         torch_vxpu.flush()
                 finally:
-                    setattr(stream, "send_ops_batch", orig_send)
+                    setattr(stream, "send_raw_frames", orig_send)
 
                 # No handles were eagerly freed while batch flush failed.
                 stream.sync(wait=False)
                 self.assertEqual(len(self.servicer.freed_handles), before_len)
 
-                # Retried flush() runs the preserved batch and frees each handle once.
+                # Retried flush() runs the preserved batch (re-emitting uncommitted
+                # StreamInternOp frames) and frees each handle once.
                 torch_vxpu.flush()
                 torch_vxpu.synchronize()
                 freed_after_retry = self.servicer.freed_handles[before_len:]
                 self.assertGreater(len(freed_after_retry), 0)
                 self.assertEqual(len(freed_after_retry), len(set(freed_after_retry)))
-                self.assertTrue(torch.allclose(y.cpu(), torch.full((2, 2), 3.0)))
+                self.assertTrue(
+                    torch.allclose(y.cpu(), torch.ones((2, 2)).sin() + 2.0, atol=1e-5)
+                )
 
             # 2. Abandon path: if the caller disconnects instead of retrying flush(),
             #    preserved handles are freed on disconnect().
@@ -459,19 +463,19 @@ def _run_in_subprocess() -> int:
                 _ = x2 + 2.0
                 stream2 = sess2._stream  # pyright: ignore[reportPrivateUsage]
                 assert stream2 is not None
-                orig_send2: Any = getattr(stream2, "send_ops_batch")
+                orig_send2: Any = getattr(stream2, "send_raw_frames")
                 before_disconnect_len = len(self.servicer.freed_handles)
 
                 def _fail_send2(*args: object, **kwargs: object) -> object:
                     del args, kwargs
                     raise RuntimeError("injected stream send failure")
 
-                setattr(stream2, "send_ops_batch", _fail_send2)
+                setattr(stream2, "send_raw_frames", _fail_send2)
                 try:
                     with self.assertRaises(RuntimeError):
                         torch_vxpu.flush()
                 finally:
-                    setattr(stream2, "send_ops_batch", orig_send2)
+                    setattr(stream2, "send_raw_frames", orig_send2)
 
                 self.assertEqual(len(self.servicer.freed_handles), before_disconnect_len)
                 torch_vxpu.disconnect()
@@ -1427,6 +1431,7 @@ def _run_in_subprocess() -> int:
                 self.assertEqual(tuple(out_shrink.as_strided((4, 4), (4, 1), 0).cpu().shape), (4, 4))
 
         def test_stream_op_interning_and_cap(self) -> None:
+            ext = torch_vxpu.ensure_registered()
             with torch_vxpu.connect(self.addr, device="cpu") as sess:
                 self.assertTrue(sess.using_stream)
                 x = torch.ones((4, 4)).to("vxpu")
@@ -1447,15 +1452,204 @@ def _run_in_subprocess() -> int:
                 self.assertEqual(self.servicer.unary_free_calls, 0)
                 self.assertEqual(self.servicer.unary_sync_calls, 0)
 
-                # Once the intern cap is reached, new ops fall back to inline names.
-                stream = sess._stream  # pyright: ignore[reportPrivateUsage]
-                assert stream is not None
+                # Once the C++ intern cap is reached, new ops fall back to inline names.
                 before_interned = len(self.servicer.interned_op_names)
-                stream._max_interned_ops = before_interned  # pyright: ignore[reportPrivateUsage]
+                self.assertEqual(ext.stream_interned_op_count(), before_interned)
+                ext.set_stream_max_interned_ops(before_interned)
                 y = x.sin().cpu()
                 self.assertTrue(torch.allclose(y, torch.full((4, 4), 5.0).sin(), atol=1e-5))
                 self.assertEqual(len(self.servicer.interned_op_names), before_interned)
+                self.assertEqual(ext.stream_interned_op_count(), before_interned)
                 self.assertIn("aten.sin.default", self.servicer.inline_op_names)
+
+            # Disconnecting resets the C++ intern table cleanly for the next session.
+            self.assertEqual(ext.stream_interned_op_count(), 0)
+            self.servicer.interned_op_names.clear()
+            with torch_vxpu.connect(self.addr, device="cpu") as sess2:
+                self.assertTrue(sess2.using_stream)
+                z = torch.ones((2, 2)).to("vxpu")
+                z.add_(2.0)
+                self.assertTrue(torch.allclose(z.cpu(), torch.full((2, 2), 3.0), atol=1e-5))
+                self.assertIn("aten.add.out", self.servicer.interned_op_names)
+            self.assertEqual(ext.stream_interned_op_count(), 0)
+
+        def test_cpp_stream_wire_encoding_round_trip_and_e2e(self) -> None:
+            ext = torch_vxpu.ensure_registered()
+            h1 = (1 << 63) + 1
+            h2 = (1 << 63) + 999_999
+            h3 = (1 << 63) + 123_456
+            long_str = "x" * 160
+            raw_args: list[tuple[object, ...]] = [
+                (0, None),
+                (1, False),
+                (1, True),
+                (2, 0),
+                (2, 1),
+                (2, -1),
+                (2, -(1 << 63)),
+                (2, (1 << 63) - 1),
+                (3, 0.0),
+                (3, -0.0),
+                (3, 1.5),
+                (3, -3.25),
+                (3, float("inf")),
+                (3, float("-inf")),
+                (4, ""),
+                (4, "tanh"),
+                (4, long_str),
+                (5, "bfloat16"),
+                (6, ""),
+                (6, "cpu"),
+                (7, "contiguous_format"),
+                (8, "strided"),
+                (9, h1),
+                (10, False, []),
+                (10, True, []),
+                (
+                    10,
+                    False,
+                    [
+                        (2, -7),
+                        (10, True, [(1, False), (3, -0.5), (4, "nested"), (0, None)]),
+                        (9, h2),
+                    ],
+                ),
+            ]
+            raw_kwargs: list[tuple[str, tuple[object, ...]]] = [
+                ("dtype", (5, "float32")),
+                ("device", (6, "")),
+                ("layout", (8, "strided")),
+                ("memory_format", (7, "preserve_format")),
+                ("nested", (10, True, [(2, 4), (2, -2)])),
+            ]
+            # Op 0 uses interned op_id=130 (multi-byte varint); Op 1 uses inline name.
+            py_ops: list[
+                tuple[
+                    str,
+                    list[tuple[object, ...]],
+                    list[tuple[str, tuple[object, ...]]],
+                    list[int],
+                    list[int],
+                ]
+            ] = [
+                ("aten.test_interned.default", raw_args, raw_kwargs, [h2], [h1, h3]),
+                ("aten.test_inline.default", [(9, h1), (2, -5)], [], [], [h2]),
+            ]
+            interns = [(1, "aten.first.default"), (130, "aten.test_interned.default")]
+            batch_frees = [h1, h2, h3]
+            cpp_frames = ext.encode_stream_frames_for_test(
+                py_ops, [130, 0], batch_frees, interns
+            )
+
+            expected_frames = [
+                worker_pb2.StreamRequest(
+                    intern_op=worker_pb2.StreamInternOp(op_id=op_id, op_name=op_name)
+                )
+                for op_id, op_name in interns
+            ]
+            pb_args0, pb_kwargs0 = torch_vxpu._encode_op_args(  # pyright: ignore[reportPrivateUsage]
+                raw_args, raw_kwargs
+            )
+            pb_args1, pb_kwargs1 = torch_vxpu._encode_op_args(  # pyright: ignore[reportPrivateUsage]
+                [(9, h1), (2, -5)], []
+            )
+            expected_frames.append(
+                worker_pb2.StreamRequest(
+                    run_ops_batch=worker_pb2.StreamRunOpsBatch(
+                        ops=[
+                            worker_pb2.StreamRunOp(
+                                op_id=130,
+                                args=pb_args0,
+                                kwargs=pb_kwargs0,
+                                output_handles=[h1, h3],
+                                free_handles=[h2],
+                            ),
+                            worker_pb2.StreamRunOp(
+                                op="aten.test_inline.default",
+                                args=pb_args1,
+                                kwargs=pb_kwargs1,
+                                output_handles=[h2],
+                            ),
+                        ],
+                        free_handles=batch_frees,
+                    )
+                )
+            )
+            self.assertEqual(len(cpp_frames), len(expected_frames))
+            for raw, expected in zip(cpp_frames, expected_frames):
+                self.assertIsInstance(raw, bytes)
+                self.assertEqual(raw, expected.SerializeToString())
+                parsed = worker_pb2.StreamRequest.FromString(raw)
+                self.assertEqual(parsed, expected)
+
+            # NaN double round-trip (checked separately because NaN != NaN).
+            nan_frames = ext.encode_stream_frames_for_test(
+                [("aten.nan_check.default", [(3, float("nan"))], [], [], [])], [1], [], []
+            )
+            parsed_nan = worker_pb2.StreamRequest.FromString(nan_frames[0])
+            self.assertTrue(
+                math.isnan(parsed_nan.run_ops_batch.ops[0].args[0].float_val)
+            )
+
+            # Live end-to-end execution: verify raw bytes frames flow through TensorStream
+            # across diverse PyTorch ops (kwargs, negative ints, floats, strings, dtypes,
+            # devices, layouts, memory formats, sequences, and frees).
+            with torch_vxpu.connect(self.addr, device="cpu") as sess:
+                stream = sess._stream  # pyright: ignore[reportPrivateUsage]
+                assert stream is not None
+                self.assertTrue(stream._supports_raw_frames)  # pyright: ignore[reportPrivateUsage]
+                captured: list[object] = []
+                orig_put: Any = stream._req_q.put_nowait  # pyright: ignore[reportPrivateUsage]
+
+                def _spy_put(item: object) -> None:
+                    captured.append(item)
+                    orig_put(item)
+
+                setattr(stream._req_q, "put_nowait", _spy_put)  # pyright: ignore[reportPrivateUsage]
+                try:
+                    x_cpu = torch.tensor([[1.0, -2.0, 3.0], [0.5, -0.5, 2.0]])
+                    x = x_cpu.to("vxpu")
+                    tmp = torch.empty(
+                        (2, 3), dtype=torch.float32, layout=torch.strided, device="vxpu"
+                    )
+                    tmp.fill_(-2.5)
+                    y = x + tmp
+                    del tmp
+                    gc.collect()
+                    y = torch.nn.functional.gelu(y + 1.5, approximate="tanh")
+                    y_bf16 = y.to(dtype=torch.bfloat16, memory_format=torch.contiguous_format)
+                    y_sum = y_bf16.float().sum(dim=-1, keepdim=True)
+                    idx = torch.tensor([1, 0], dtype=torch.int64).to("vxpu")
+                    y_idx = y_sum[idx, None]
+                    out = y_idx.cpu()
+                finally:
+                    setattr(stream._req_q, "put_nowait", orig_put)  # pyright: ignore[reportPrivateUsage]
+
+                ref_tmp = torch.full((2, 3), -2.5, dtype=torch.float32)
+                ref = torch.nn.functional.gelu(x_cpu + ref_tmp + 1.5, approximate="tanh")
+                ref = ref.to(dtype=torch.bfloat16).float().sum(dim=-1, keepdim=True)
+                ref = ref[torch.tensor([1, 0], dtype=torch.int64), None]
+                self.assertTrue(torch.allclose(out, ref, atol=1e-2))
+
+                raw_wire = [f for f in captured if isinstance(f, bytes)]
+                self.assertGreaterEqual(len(raw_wire), 2)
+                parsed_kinds = {
+                    worker_pb2.StreamRequest.FromString(f).WhichOneof("frame")
+                    for f in raw_wire
+                }
+                self.assertEqual(parsed_kinds, {"intern_op", "run_ops_batch"})
+
+            # Attached RemoteSession also uses raw bytes frames and resets interning on detach.
+            self.assertEqual(ext.stream_interned_op_count(), 0)
+            with remote.enable(router=self.addr, device="cpu") as rsess:
+                with torch_vxpu.use_session(rsess) as attached:
+                    attached_stream = attached._stream  # pyright: ignore[reportPrivateUsage]
+                    assert attached_stream is not None
+                    self.assertTrue(attached_stream._supports_raw_frames)  # pyright: ignore[reportPrivateUsage]
+                    a = torch.ones((2, 2)).to("vxpu")
+                    self.assertTrue(torch.allclose((a * 3.0).cpu(), torch.full((2, 2), 3.0)))
+                    self.assertGreater(ext.stream_interned_op_count(), 0)
+            self.assertEqual(ext.stream_interned_op_count(), 0)
 
         def test_stream_pipelined_multi_batch_without_round_trips(self) -> None:
             with torch_vxpu.connect(self.addr, device="cpu") as sess:
