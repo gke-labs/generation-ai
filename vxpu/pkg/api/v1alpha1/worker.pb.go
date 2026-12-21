@@ -2478,7 +2478,14 @@ type DefineFunctionRequest struct {
 	// at DefineFunction time and rejects out-of-range references with
 	// INVALID_ARGUMENT, but treats provenance as advisory metadata that does not
 	// affect CallFunction execution or compiled-graph cache keys.
-	Provenance    *FunctionProvenance `protobuf:"bytes,8,opt,name=provenance,proto3" json:"provenance,omitempty"`
+	Provenance *FunctionProvenance `protobuf:"bytes,8,opt,name=provenance,proto3" json:"provenance,omitempty"`
+	// CompileMode selects optional worker-side compilation behavior when Compile
+	// is true. Supported values are "" and "default" for standard compilation,
+	// and "reduce-overhead" to enable PyTorch Inductor CUDA graphs on CUDA
+	// workers. Non-CUDA workers ignore "reduce-overhead" and keep their standard
+	// compilation behavior. TensorWorker rejects unknown values with
+	// INVALID_ARGUMENT.
+	CompileMode   string `protobuf:"bytes,9,opt,name=compile_mode,json=compileMode,proto3" json:"compile_mode,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2567,6 +2574,13 @@ func (x *DefineFunctionRequest) GetProvenance() *FunctionProvenance {
 		return x.Provenance
 	}
 	return nil
+}
+
+func (x *DefineFunctionRequest) GetCompileMode() string {
+	if x != nil {
+		return x.CompileMode
+	}
+	return ""
 }
 
 // DefineFunctionResponse returns the handle and signature of a defined function.
@@ -5784,7 +5798,7 @@ const file_proto_worker_proto_rawDesc = "" +
 	"\x04args\x18\x02 \x03(\v2\v.vxpu.OpArgR\x04args\x12(\n" +
 	"\x06kwargs\x18\x03 \x03(\v2\x10.vxpu.NamedOpArgR\x06kwargs\x12%\n" +
 	"\x0eunpack_outputs\x18\x04 \x01(\rR\runpackOutputs\x12#\n" +
-	"\rprovenance_id\x18\x05 \x01(\rR\fprovenanceId\"\xb1\x02\n" +
+	"\rprovenance_id\x18\x05 \x01(\rR\fprovenanceId\"\xd4\x02\n" +
 	"\x15DefineFunctionRequest\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x12\n" +
@@ -5797,7 +5811,8 @@ const file_proto_worker_proto_rawDesc = "" +
 	"\tslot_meta\x18\a \x03(\v2\x0e.vxpu.SlotMetaR\bslotMeta\x128\n" +
 	"\n" +
 	"provenance\x18\b \x01(\v2\x18.vxpu.FunctionProvenanceR\n" +
-	"provenance\"\x84\x01\n" +
+	"provenance\x12!\n" +
+	"\fcompile_mode\x18\t \x01(\tR\vcompileMode\"\x84\x01\n" +
 	"\x16DefineFunctionResponse\x12\x16\n" +
 	"\x06handle\x18\x01 \x01(\x04R\x06handle\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x1d\n" +
