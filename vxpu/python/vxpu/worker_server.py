@@ -1238,6 +1238,18 @@ class _FunctionProvenance:
     entries: tuple[_OpProvenance, ...]
 
 
+_CudagraphInputIdentity = tuple[weakref.ReferenceType[torch.UntypedStorage], int]
+
+
+def _capture_cudagraph_input_identities(
+    inputs: Sequence[worker_memory.ResidentTensor],
+) -> tuple[_CudagraphInputIdentity, ...]:
+    """Captures each input's live storage weakref and data pointer for persistence detection."""
+    return tuple(
+        (weakref.ref(inp.tensor.untyped_storage()), inp.tensor.data_ptr()) for inp in inputs
+    )
+
+
 @dataclass
 class _CompiledFunction:
     name: str
@@ -1258,17 +1270,61 @@ class _CompiledFunction:
     compile_mode: str = _COMPILE_MODE_DEFAULT
     _compiled_entry: _CompiledGraphCacheEntry | None = None
     _compiled_succeeded: bool = False
+    _prev_cudagraph_inputs: tuple[_CudagraphInputIdentity, ...] | None = None
 
     @property
     def num_outputs(self) -> int:
         return len(self.output_slots)
 
     def _detach_compiled_entry(self) -> None:
+        self._prev_cudagraph_inputs = None
         entry = self._compiled_entry
         if entry is None:
             return
         self._compiled_entry = None
         entry.release_holder()
+
+    def _has_unclassified_cudagraph_inputs(
+        self,
+        inputs: Sequence[worker_memory.ResidentTensor],
+    ) -> bool:
+        """Reports whether any non-mutated writable input lacks a static-address mark."""
+        mutated = frozenset(self.mutates_input_slots)
+        for idx, inp in enumerate(inputs):
+            if (
+                idx not in mutated
+                and not inp.read_only
+                and getattr(inp.tensor, "_dynamo_static_input_type", None) is None
+            ):
+                return True
+        return False
+
+    def _mark_cudagraph_static_inputs(
+        self,
+        inputs: Sequence[worker_memory.ResidentTensor],
+        prev_inputs: tuple[_CudagraphInputIdentity, ...] | None,
+    ) -> None:
+        """Marks mutated, read-only, and persistent inputs as unguarded static addresses."""
+        for idx in self.mutates_input_slots:
+            tensor = inputs[idx].tensor
+            if getattr(tensor, "_dynamo_static_input_type", None) is None:
+                torch._dynamo.mark_static_address(tensor, guard=False)  # pyright: ignore[reportPrivateUsage]
+        for idx, inp in enumerate(inputs):
+            tensor = inp.tensor
+            if getattr(tensor, "_dynamo_static_input_type", None) is not None:
+                continue
+            if inp.read_only:
+                torch._dynamo.mark_static_address(tensor, guard=False)  # pyright: ignore[reportPrivateUsage]
+                continue
+            if prev_inputs is not None:
+                prev_storage_ref, prev_ptr = prev_inputs[idx]
+                cur_ptr = tensor.data_ptr()
+                if (
+                    cur_ptr != 0
+                    and cur_ptr == prev_ptr
+                    and prev_storage_ref() is tensor.untyped_storage()
+                ):
+                    torch._dynamo.mark_static_address(tensor, guard=False)  # pyright: ignore[reportPrivateUsage]
 
     def compile(
         self,
@@ -1482,6 +1538,21 @@ class _CompiledFunction:
         use_xla_barrier = entry.backend == "openxla"
         use_cudagraphs = entry.use_cudagraphs
 
+        # TorchInductor freezes static_input_idxs during Dynamo tracing on the
+        # first compiled call. When a reduce-overhead graph has writable
+        # non-mutated inputs (such as LoRA parameters or PutTensor-uploaded
+        # weights), run the first call eagerly to observe which input storages
+        # persist across calls before Dynamo traces.
+        if (
+            use_cudagraphs
+            and not entry.warmed
+            and self._prev_cudagraph_inputs is None
+            and self._has_unclassified_cudagraph_inputs(inputs)
+        ):
+            outputs = execute_function(self, inputs)
+            self._prev_cudagraph_inputs = _capture_cudagraph_input_identities(inputs)
+            return outputs
+
         def _invoke(compiled: Callable[..., object]) -> object:
             # Materialize pending lazy XLA IR inputs before entering OpenXLA and
             # submit the compiled HLO step afterward so surrounding eager ops do
@@ -1490,20 +1561,11 @@ class _CompiledFunction:
                 xla_step_barrier(wait=False)
             with torch.no_grad():
                 if use_cudagraphs:
-                    # Mark mutated buffers (such as StaticCache KV tensors) and
-                    # read-only weights with unguarded static addresses so
-                    # Inductor cudagraph_trees captures in-place mutations and
-                    # avoids duplicating read-only weights in the graph pool.
-                    for idx in self.mutates_input_slots:
-                        tensor = inputs[idx].tensor
-                        if getattr(tensor, "_dynamo_static_input_type", None) is None:
-                            torch._dynamo.mark_static_address(tensor, guard=False)  # pyright: ignore[reportPrivateUsage]
-                    for inp in inputs:
-                        if (
-                            inp.read_only
-                            and getattr(inp.tensor, "_dynamo_static_input_type", None) is None
-                        ):
-                            torch._dynamo.mark_static_address(inp.tensor, guard=False)  # pyright: ignore[reportPrivateUsage]
+                    # Mark mutated buffers (such as StaticCache KV tensors),
+                    # read-only weights, and persistent writable inputs with
+                    # unguarded static addresses so Inductor cudagraph_trees
+                    # captures in-place mutations and avoids per-step copies.
+                    self._mark_cudagraph_static_inputs(inputs, self._prev_cudagraph_inputs)
                     with _CUDAGRAPH_LOCK:
                         torch.compiler.cudagraph_mark_step_begin()
                         out = compiled(*(e.tensor for e in inputs))
@@ -1545,6 +1607,7 @@ class _CompiledFunction:
                 return outputs
 
         self._compiled_succeeded = True
+        self._prev_cudagraph_inputs = None
         raw_outputs: Sequence[object] = (
             raw_out if (_is_object_tuple(raw_out) or _is_object_list(raw_out)) else (raw_out,)
         )

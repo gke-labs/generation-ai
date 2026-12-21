@@ -2703,6 +2703,9 @@ def _run_cuda_in_subprocess() -> int:
                     for vx_score, ref_score in zip(vx_scores, ref_scores, strict=True):
                         torch.testing.assert_close(vx_score.cpu(), ref_score.cpu(), atol=1e-4, rtol=1e-4)
                     self.assertEqual(counters["inductor"]["cudagraph_skips"], 0)
+                    non_static = counters["inductor"]["cudagraph_recorded_non_static_inputs"]
+                    self.assertGreater(non_static, 0)
+                    self.assertLess(non_static, len(list(vx.parameters())))
             finally:
                 torch.compiler.reset()
                 inductor_utils.clear_caches()

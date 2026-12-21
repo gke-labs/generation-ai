@@ -1093,12 +1093,19 @@ TorchInductor CUDA graphs on CUDA workers, or leave it empty or set it to
 with `INVALID_ARGUMENT`. On CUDA, `"reduce-overhead"` sets
 `triton.cudagraphs=True` with user-visible generation cloning and bypasses
 AOTInductor `.pt2` packaging so repeated calls replay through Inductor
-`cudagraph_trees`. Before each CUDA-graphed invocation, the worker marks mutated
-inputs such as `StaticCache` KV buffers and read-only weights as unguarded
+`cudagraph_trees`. When a cold `"reduce-overhead"` graph has writable non-mutated inputs, such as
+LoRA parameters or `PutTensor`-uploaded weights, the worker runs the first call
+eagerly to record each input's live storage and data pointer. Before Dynamo
+traces the second call and fixes Inductor's `static_input_idxs`, the worker
+marks mutated inputs, read-only weights, and writable inputs whose storage and
+data pointer persisted across calls as unguarded static addresses. Changing
+per-step activation inputs stay non-static. Before each CUDA-graphed
+invocation, the worker marks any new mutated or read-only inputs as unguarded
 static addresses and calls `torch.compiler.cudagraph_mark_step_begin()`. This
-keeps retained `TensorTable` outputs and in-place mutations safe across calls.
-Non-CUDA workers ignore `"reduce-overhead"` and keep their standard compilation
-behavior. `TensorWorkerServicer` caches compiled op graphs across sessions in a
+keeps retained `TensorTable` outputs, in-place mutations, and re-recording
+after static buffer reallocation safe across calls while avoiding per-step
+copies of persistent weights. Non-CUDA workers ignore `"reduce-overhead"` and keep their standard
+compilation behavior. `TensorWorkerServicer` caches compiled op graphs across sessions in a
 bounded LRU cache keyed by device, effective Inductor `prologue_fusion` setting,
 whether Inductor CUDA graphs are enabled, and a canonical digest of the
 validated op graph. The digest excludes `session_id` and function `name` so

@@ -2757,6 +2757,105 @@ class TestWorkerServicerGRPC(unittest.TestCase):
                 out_fb = fn_fail.execute([worker_memory.ResidentTensor(x_fb)])
                 torch.testing.assert_close(out_fb[0].tensor, x_fb * 2.0 + 1.0)
 
+    def test_reduce_overhead_marks_persistent_inputs_static_before_trace(self) -> None:
+        # Graph: kv.add_(x); out = (kv + w_persist) + w_ro
+        # Inputs: 0=kv (mutated), 1=x (transient), 2=w_persist (writable persistent), 3=w_ro (read_only)
+        ops = [
+            worker_pb2.FunctionOp(
+                op="aten.add_.Tensor",
+                args=[worker_pb2.OpArg(value_slot=0), worker_pb2.OpArg(value_slot=1)],
+            ),
+            worker_pb2.FunctionOp(
+                op="aten.add.Tensor",
+                args=[worker_pb2.OpArg(value_slot=4), worker_pb2.OpArg(value_slot=2)],
+            ),
+            worker_pb2.FunctionOp(
+                op="aten.add.Tensor",
+                args=[worker_pb2.OpArg(value_slot=5), worker_pb2.OpArg(value_slot=3)],
+            ),
+        ]
+        req = worker_pb2.DefineFunctionRequest(
+            name="lora_step",
+            num_inputs=4,
+            ops=ops,
+            output_slots=[6],
+            compile=True,
+            compile_mode="reduce-overhead",
+        )
+        observed_static_marks: list[tuple[object, ...]] = []
+
+        def _spy_compile(mod: torch.nn.Module, **_kw: object) -> Callable[..., object]:
+            def _wrapped(*args: torch.Tensor) -> object:
+                observed_static_marks.append(
+                    tuple(getattr(t, "_dynamo_static_input_type", None) for t in args)
+                )
+                return mod(*args)
+
+            return _wrapped
+
+        with mock.patch.object(torch, "compile", side_effect=_spy_compile):
+            fn = worker_server.compile_function(req, torch.device("cuda:0"))
+
+        assert fn._compiled_entry is not None  # pyright: ignore[reportPrivateUsage]
+        kv = torch.zeros(4, dtype=torch.float32)
+        w_persist = torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch.float32)
+        w_ro = torch.tensor([10.0, 20.0, 30.0, 40.0], dtype=torch.float32)
+
+        with mock.patch.object(torch.compiler, "cudagraph_mark_step_begin") as mark_spy:
+            # Call #1: runs eagerly to record initial storages before Dynamo traces.
+            x1 = torch.ones(4, dtype=torch.float32)
+            out1 = fn.execute([
+                worker_memory.ResidentTensor(kv),
+                worker_memory.ResidentTensor(x1),
+                worker_memory.ResidentTensor(w_persist),
+                worker_memory.ResidentTensor(w_ro, read_only=True),
+            ])
+            self.assertEqual(mark_spy.call_count, 0)
+            self.assertEqual(observed_static_marks, [])
+            self.assertFalse(fn._compiled_entry.warmed)  # pyright: ignore[reportPrivateUsage]
+            self.assertIsNone(getattr(w_persist, "_dynamo_static_input_type", None))
+            self.assertIsNone(getattr(x1, "_dynamo_static_input_type", None))
+            torch.testing.assert_close(out1[0].tensor, torch.tensor([12.0, 23.0, 34.0, 45.0]))
+
+            # Free x1 before call #2; even if an allocator recycles its raw data_ptr,
+            # the dead storage weakref must prevent marking the new transient tensor static.
+            x1_ptr = x1.data_ptr()
+            del x1
+            gc.collect()
+            x2 = torch.full((4,), 2.0, dtype=torch.float32)
+            orig_data_ptr = torch.Tensor.data_ptr
+
+            def _colliding_data_ptr(t: torch.Tensor) -> int:
+                return x1_ptr if t is x2 else orig_data_ptr(t)
+
+            with mock.patch.object(torch.Tensor, "data_ptr", new=_colliding_data_ptr):
+                out2 = fn.execute([
+                    worker_memory.ResidentTensor(kv),
+                    worker_memory.ResidentTensor(x2),
+                    worker_memory.ResidentTensor(w_persist),
+                    worker_memory.ResidentTensor(w_ro, read_only=True),
+                ])
+
+            # Call #2: traces with kv, w_persist, and w_ro marked static; x2 stays non-static.
+            self.assertEqual(mark_spy.call_count, 1)
+            self.assertTrue(fn._compiled_entry.warmed)  # pyright: ignore[reportPrivateUsage]
+            self.assertEqual(observed_static_marks, [("unguarded", None, "unguarded", "unguarded")])
+            self.assertIsNone(getattr(x2, "_dynamo_static_input_type", None))
+            torch.testing.assert_close(out2[0].tensor, torch.tensor([14.0, 25.0, 36.0, 47.0]))
+
+            # Call #3: hot path runs compiled directly and leaves fresh transient input unmarked.
+            x3 = torch.full((4,), 3.0, dtype=torch.float32)
+            out3 = fn.execute([
+                worker_memory.ResidentTensor(kv),
+                worker_memory.ResidentTensor(x3),
+                worker_memory.ResidentTensor(w_persist),
+                worker_memory.ResidentTensor(w_ro, read_only=True),
+            ])
+            self.assertEqual(mark_spy.call_count, 2)
+            self.assertEqual(len(observed_static_marks), 2)
+            self.assertIsNone(getattr(x3, "_dynamo_static_input_type", None))
+            torch.testing.assert_close(out3[0].tensor, torch.tensor([17.0, 28.0, 39.0, 50.0]))
+
     def test_persistent_xla_hlo_cache(self) -> None:
         events: list[tuple[object, ...]] = []
         init_calls: list[tuple[str, bool]] = []
@@ -6846,6 +6945,203 @@ if _has_torch:
                         channel.close()
                         server.stop(grace=1)
                         servicer.close()
+
+        def test_define_function_reduce_overhead_persistent_weights_static_cudagraph(self) -> None:
+            from torch._dynamo.utils import counters
+            import torch._inductor.utils as inductor_utils
+
+            # Verify persistent PutTensor weights (read_only=False, e.g. LoRA parameters) are
+            # marked static before Dynamo traces, so cudagraph_recorded_non_static_inputs only
+            # counts the changing per-step activation inputs, in-place weight updates replay
+            # without re-recording, and replacing a persistent tensor re-records cleanly.
+            num_lora_pairs = 8
+            # Input slots: 0=kv (mutated), 1=pos (transient), 2=new_kv (transient),
+            # 3..(3 + 2*num_lora_pairs - 1) = persistent writable LoRA (a, b) matrices.
+            num_inputs = 3 + 2 * num_lora_pairs
+            ops: list[worker_pb2.FunctionOp] = [
+                worker_pb2.FunctionOp(
+                    op="aten.index_copy_.default",
+                    args=[
+                        worker_pb2.OpArg(value_slot=0),
+                        worker_pb2.OpArg(int_val=2),
+                        worker_pb2.OpArg(value_slot=1),
+                        worker_pb2.OpArg(value_slot=2),
+                    ],
+                ),
+                worker_pb2.FunctionOp(
+                    op="aten.sum.dim_IntList",
+                    args=[
+                        worker_pb2.OpArg(value_slot=num_inputs),
+                        worker_pb2.OpArg(
+                            sequence_val=worker_pb2.OpArgList(items=[worker_pb2.OpArg(int_val=2)])
+                        ),
+                    ],
+                ),
+            ]
+            # sum_slot holds kv.sum(dim=2) with shape (1, 4, 4).
+            sum_slot = num_inputs + 1
+            acc_slot: int | None = None
+            next_slot = num_inputs + 2
+            for i in range(num_lora_pairs):
+                a_slot = 3 + 2 * i
+                b_slot = a_slot + 1
+                ops.append(
+                    worker_pb2.FunctionOp(
+                        op="aten.matmul.default",
+                        args=[worker_pb2.OpArg(value_slot=sum_slot), worker_pb2.OpArg(value_slot=a_slot)],
+                    )
+                )
+                mid_slot = next_slot
+                next_slot += 1
+                ops.append(
+                    worker_pb2.FunctionOp(
+                        op="aten.matmul.default",
+                        args=[worker_pb2.OpArg(value_slot=mid_slot), worker_pb2.OpArg(value_slot=b_slot)],
+                    )
+                )
+                prod_slot = next_slot
+                next_slot += 1
+                if acc_slot is None:
+                    acc_slot = prod_slot
+                else:
+                    ops.append(
+                        worker_pb2.FunctionOp(
+                            op="aten.add.Tensor",
+                            args=[worker_pb2.OpArg(value_slot=acc_slot), worker_pb2.OpArg(value_slot=prod_slot)],
+                        )
+                    )
+                    acc_slot = next_slot
+                    next_slot += 1
+            assert acc_slot is not None
+
+            with tempfile.TemporaryDirectory(prefix="vxpu-ro-persistent-") as td:
+                server, servicer = worker_server.create_server(
+                    max_workers=2, device="cuda", keep_alive_s=0, package_dir=td
+                )
+                port = server.add_insecure_port("127.0.0.1:0")
+                server.start()
+                channel = grpc.insecure_channel(f"127.0.0.1:{port}")
+                try:
+                    torch.compiler.reset()
+                    inductor_utils.clear_caches()
+                    counters["inductor"].clear()
+                    stub = worker_pb2_grpc.TensorWorkerStub(channel)
+                    sid = stub.CreateSession(
+                        worker_pb2.CreateSessionRequest(device="cuda")
+                    ).session_id
+                    fn_resp = stub.DefineFunction(
+                        worker_pb2.DefineFunctionRequest(
+                            session_id=sid,
+                            name="lora_static_step",
+                            num_inputs=num_inputs,
+                            ops=ops,
+                            output_slots=[acc_slot],
+                            compile=True,
+                            compile_mode="reduce-overhead",
+                        )
+                    )
+
+                    def _put(t: torch.Tensor) -> int:
+                        return int(
+                            stub.PutTensor(
+                                worker_pb2.PutTensorRequest(
+                                    session_id=sid,
+                                    shape=list(t.shape),
+                                    dtype=worker_server.dtype_to_name(t.dtype),
+                                    data=worker_server.tensor_to_bytes(t),
+                                )
+                            ).tensor.handle
+                        )
+
+                    def _get(handle: int) -> torch.Tensor:
+                        got_resp = stub.GetTensor(
+                            worker_pb2.GetTensorRequest(session_id=sid, handle=handle)
+                        )
+                        return worker_server.bytes_to_tensor(
+                            got_resp.data,
+                            list(got_resp.tensor.shape),
+                            got_resp.tensor.dtype,
+                            torch.device("cpu"),
+                        )
+
+                    gen = torch.Generator().manual_seed(42)
+                    kv_ref = torch.zeros((1, 4, 16, 4), dtype=torch.float32)
+                    lora_pairs = [
+                        (
+                            torch.randn((4, 2), dtype=torch.float32, generator=gen),
+                            torch.randn((2, 4), dtype=torch.float32, generator=gen),
+                        )
+                        for _ in range(num_lora_pairs)
+                    ]
+                    h_kv = _put(kv_ref)
+                    lora_handles = [(_put(a), _put(b)) for a, b in lora_pairs]
+
+                    def _run_step(step_idx: int) -> torch.Tensor:
+                        pos = torch.tensor([step_idx], dtype=torch.int64)
+                        new_kv = torch.randn((1, 4, 1, 4), dtype=torch.float32, generator=gen)
+                        kv_ref.index_copy_(2, pos, new_kv)
+                        x = kv_ref.sum(dim=2)
+                        want = sum((x @ a) @ b for a, b in lora_pairs)
+                        assert isinstance(want, torch.Tensor)
+
+                        h_pos = _put(pos)
+                        h_new = _put(new_kv)
+                        flat_lora = [h for pair in lora_handles for h in pair]
+                        resp = stub.CallFunction(
+                            worker_pb2.CallFunctionRequest(
+                                session_id=sid,
+                                handle=fn_resp.handle,
+                                input_handles=[h_kv, h_pos, h_new, *flat_lora],
+                                free_handles=[h_pos, h_new],
+                            )
+                        )
+                        got = _get(int(resp.outputs[0].handle))
+                        torch.testing.assert_close(got, want, atol=1e-4, rtol=1e-4)
+                        return got
+
+                    # Steps 0..4: eager probe -> warmup -> CUDA graph record -> 2 replays.
+                    for step in range(5):
+                        _run_step(step)
+                    self.assertEqual(counters["inductor"]["cudagraph_skips"], 0)
+                    self.assertEqual(counters["inductor"]["cudagraph_recorded_non_static_inputs"], 2)
+
+                    # Simulate an in-place optimizer step modifying lora_a[0] in place:
+                    # outputs reflect the new weights without re-recording the CUDA graph.
+                    delta = torch.full((4, 2), 0.25, dtype=torch.float32)
+                    lora_pairs[0][0].add_(delta)
+                    h_delta = _put(delta)
+                    stub.RunOp(
+                        worker_pb2.RunOpRequest(
+                            session_id=sid,
+                            op="aten.add_.Tensor",
+                            args=[
+                                worker_pb2.OpArg(tensor_handle=lora_handles[0][0]),
+                                worker_pb2.OpArg(tensor_handle=h_delta),
+                            ],
+                        )
+                    )
+                    for step in range(5, 7):
+                        _run_step(step)
+                    self.assertEqual(counters["inductor"]["cudagraph_skips"], 0)
+                    self.assertEqual(counters["inductor"]["cudagraph_recorded_non_static_inputs"], 2)
+
+                    # Replace both a persistent weight and the KV buffer with fresh tensors
+                    # (new data_ptr values); cudagraph_trees re-records cleanly with exact parity.
+                    new_a0 = torch.randn((4, 2), dtype=torch.float32, generator=gen)
+                    lora_pairs[0] = (new_a0, lora_pairs[0][1])
+                    lora_handles[0] = (_put(new_a0), lora_handles[0][1])
+                    kv_ref = torch.zeros((1, 4, 16, 4), dtype=torch.float32)
+                    h_kv = _put(kv_ref)
+                    for step in range(2):
+                        _run_step(step)
+                    self.assertEqual(counters["inductor"]["cudagraph_skips"], 0)
+                    self.assertEqual(counters["inductor"]["cudagraph_recorded_non_static_inputs"], 4)
+                finally:
+                    torch.compiler.reset()
+                    inductor_utils.clear_caches()
+                    channel.close()
+                    server.stop(grace=1)
+                    servicer.close()
 
 
 @unittest.skipUnless(_has_torch, "requires torch")
