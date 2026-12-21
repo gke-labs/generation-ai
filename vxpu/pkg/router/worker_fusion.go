@@ -138,6 +138,9 @@ func rewriteDefineFunction(req *pb.DefineFunctionRequest, device string) (*pb.De
 	if len(req.GetOps()) < 2 || len(req.GetSlotMeta()) == 0 || !deviceSupportsFusedAddRMSNorm(device) {
 		return req, 0
 	}
+	if !provenanceValid(req) {
+		return req, 0
+	}
 	opStart, ok := computeSlotStarts(req)
 	if !ok {
 		return req, 0
@@ -147,6 +150,35 @@ func rewriteDefineFunction(req *pb.DefineFunctionRequest, device string) (*pb.De
 		return req, 0
 	}
 	return rebuildFusedFunction(req, opStart, removed, fusedAt)
+}
+
+// provenanceValid reports whether all 1-based provenance references in req are
+// within bounds and acyclic so malformed requests pass through untouched for
+// TensorWorker to reject.
+func provenanceValid(req *pb.DefineFunctionRequest) bool {
+	prov := req.GetProvenance()
+	numPaths := uint32(len(prov.GetModulePaths()))
+	numTypes := uint32(len(prov.GetModuleTypes()))
+	numSources := uint32(len(prov.GetSourceLocations()))
+	numModules := uint32(len(prov.GetModules()))
+	numEntries := uint32(len(prov.GetEntries()))
+	for i, scope := range prov.GetModules() {
+		scopeID := uint32(i + 1)
+		if scope.GetParentId() >= scopeID || scope.GetPathId() > numPaths || scope.GetTypeId() > numTypes {
+			return false
+		}
+	}
+	for _, entry := range prov.GetEntries() {
+		if entry.GetModuleId() > numModules || entry.GetSourceId() > numSources {
+			return false
+		}
+	}
+	for _, op := range req.GetOps() {
+		if op.GetProvenanceId() > numEntries {
+			return false
+		}
+	}
+	return true
 }
 
 // computeSlotStarts computes each op's starting value slot while bounding all
@@ -182,6 +214,10 @@ func findFusedAddRMSNorms(ops []*pb.FunctionOp, opStart []int, slotMeta []*pb.Sl
 				int(wSlot) < opStart[cand.idx] &&
 				metaMatches(slotMeta[opStart[i]], cand.shape, cand.dtype) &&
 				metaMatches(slotMeta[wSlot], []int64{normDim}, cand.dtype) {
+				provID := op.GetProvenanceId()
+				if provID == 0 {
+					provID = ops[cand.idx].GetProvenanceId()
+				}
 				removed[i] = true
 				fusedAt[cand.idx] = fusedMatch{normIdx: i, op: &pb.FunctionOp{
 					Op: fusedAddRMSNormWorkerOp, UnpackOutputs: 2,
@@ -191,6 +227,7 @@ func findFusedAddRMSNorms(ops []*pb.FunctionOp, opStart []int, slotMeta []*pb.Sl
 						{Kind: &pb.OpArg_ValueSlot{ValueSlot: wSlot}},
 						{Kind: &pb.OpArg_FloatVal{FloatVal: eps}},
 					},
+					ProvenanceId: provID,
 				}}
 				delete(pendingAdds, inSlot)
 				continue
@@ -262,6 +299,7 @@ func rebuildFusedFunction(req *pb.DefineFunctionRequest, opStart []int, removed 
 	return &pb.DefineFunctionRequest{
 		SessionId: req.GetSessionId(), Name: req.GetName(), NumInputs: req.GetNumInputs(),
 		Ops: newOps, OutputSlots: newOutputs, Compile: req.GetCompile(), SlotMeta: newMeta,
+		Provenance: proto.CloneOf(req.GetProvenance()),
 	}, len(fusedAt)
 }
 

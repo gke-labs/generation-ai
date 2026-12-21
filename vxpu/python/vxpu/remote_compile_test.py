@@ -1825,6 +1825,162 @@ class TestRemoteCompileBackend(unittest.TestCase):
                     torch.testing.assert_close(got.cpu(), want, rtol=1e-2, atol=1e-2)
                     torch.testing.assert_close(got.cpu(), eager_out.cpu(), rtol=1e-2, atol=1e-2)
 
+    def test_define_function_provenance_dynamo_aot_and_cache_sharing(self) -> None:
+        """Verifies interned FX module/source provenance on Dynamo and AOT graphs and cache sharing."""
+        _manual_seed(53)
+
+        class AttentionBlock(torch.nn.Module):
+            def __init__(self, dim: int) -> None:
+                super().__init__()
+                self.q_proj = torch.nn.Linear(dim, dim, bias=False)
+                self.o_proj = torch.nn.Linear(dim, dim, bias=False)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                q = self.q_proj(x)
+                return self.o_proj(torch.relu(q))
+
+        class LayerBlock(torch.nn.Module):
+            def __init__(self, dim: int) -> None:
+                super().__init__()
+                self.norm = torch.nn.RMSNorm(dim)
+                self.self_attn = AttentionBlock(dim)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return x + self.self_attn(self.norm(x))
+
+        class MultiLayerModel(torch.nn.Module):
+            def __init__(self, dim: int) -> None:
+                super().__init__()
+                self.layers = torch.nn.ModuleList([LayerBlock(dim), LayerBlock(dim)])
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                for layer in self.layers:
+                    x = layer(x)
+                return x
+
+        def _resolve_op_stacks(
+            req: worker_pb2.DefineFunctionRequest,
+        ) -> list[tuple[str, list[tuple[str, str]], str]]:
+            self.assertTrue(req.HasField("provenance"))
+            prov = req.provenance
+            # Every interned table must deduplicate strings.
+            self.assertEqual(len(prov.module_paths), len(set(prov.module_paths)))
+            self.assertEqual(len(prov.module_types), len(set(prov.module_types)))
+            self.assertEqual(len(prov.source_locations), len(set(prov.source_locations)))
+            resolved: list[tuple[str, list[tuple[str, str]], str]] = []
+            for op in req.ops:
+                if op.provenance_id == 0:
+                    resolved.append((op.op, [], ""))
+                    continue
+                entry = prov.entries[op.provenance_id - 1]
+                stack: list[tuple[str, str]] = []
+                mid = int(entry.module_id)
+                while mid > 0:
+                    scope = prov.modules[mid - 1]
+                    path = prov.module_paths[scope.path_id - 1] if scope.path_id > 0 else ""
+                    typ = prov.module_types[scope.type_id - 1] if scope.type_id > 0 else ""
+                    stack.append((path, typ))
+                    mid = int(scope.parent_id)
+                stack.reverse()
+                src = prov.source_locations[entry.source_id - 1] if entry.source_id > 0 else ""
+                resolved.append((op.op, stack, src))
+            return resolved
+
+        ref = MultiLayerModel(8)
+        x_ref = torch.randn(3, 8, requires_grad=True)
+        want = ref(x_ref)
+        _backward(want.sum())
+        assert x_ref.grad is not None
+
+        with remote.enable(router=self.address, device="cpu") as sess:
+            model = copy.deepcopy(ref).to("cuda")
+            x_rem = x_ref.detach().to("cuda")
+
+            # 1. Direct Dynamo no_grad graph carries interned hierarchy and file:line provenance.
+            torch.compiler.reset()
+            self.servicer.reset_counts()
+            compiled_infer = torch.compile(model, backend=remote.backend)
+            with torch.no_grad():
+                got_infer = compiled_infer(x_rem)
+            torch.testing.assert_close(got_infer.cpu(), want.detach(), atol=1e-5, rtol=1e-5)
+            self.assertEqual(len(self.servicer.define_requests), 1)
+            infer_req = self.servicer.define_requests[0]
+            infer_resolved = _resolve_op_stacks(infer_req)
+            self.assertTrue(
+                {"LayerBlock", "AttentionBlock", "Linear", "RMSNorm"}.issubset(
+                    set(infer_req.provenance.module_types)
+                )
+            )
+            self.assertTrue(
+                {
+                    "layers.0",
+                    "layers.0.norm",
+                    "layers.0.self_attn",
+                    "layers.0.self_attn.q_proj",
+                    "layers.1.self_attn.o_proj",
+                }.issubset(set(infer_req.provenance.module_paths))
+            )
+            self.assertTrue(
+                any("remote_compile_test.py:" in loc for loc in infer_req.provenance.source_locations)
+            )
+            self.assertTrue(
+                any(
+                    stack == [
+                        ("layers.0", "LayerBlock"),
+                        ("layers.0.self_attn", "AttentionBlock"),
+                        ("layers.0.self_attn.q_proj", "Linear"),
+                    ]
+                    and "remote_compile_test.py:" in src
+                    for _, stack, src in infer_resolved
+                )
+            )
+
+            # 2. AOTAutograd forward and backward graphs both carry interned module and source provenance.
+            torch.compiler.reset()
+            self.servicer.reset_counts()
+            x_grad = x_ref.detach().to("cuda").requires_grad_(True)
+            compiled_train = torch.compile(model, backend=remote.backend)
+            got_train = compiled_train(x_grad)
+            _backward(got_train.sum())
+            assert x_grad.grad is not None
+            torch.testing.assert_close(got_train.detach().cpu(), want.detach(), atol=1e-5, rtol=1e-5)
+            torch.testing.assert_close(x_grad.grad.cpu(), x_ref.grad, atol=1e-5, rtol=1e-5)
+            self.assertEqual(len(self.servicer.define_requests), 2)
+            for req in self.servicer.define_requests:
+                resolved = _resolve_op_stacks(req)
+                self.assertIn("AttentionBlock", req.provenance.module_types)
+                self.assertIn("layers.0.self_attn.q_proj", req.provenance.module_paths)
+                self.assertTrue(
+                    any("remote_compile_test.py:" in src for _, _, src in resolved)
+                )
+
+            # 3. Identical op graphs from distinct modules/call sites share one compiled-graph cache entry.
+            class ScaleA(torch.nn.Module):
+                def forward(self, t: torch.Tensor) -> torch.Tensor:
+                    return torch.relu(t + 1.0)
+
+            class ScaleB(torch.nn.Module):
+                def forward(self, t: torch.Tensor) -> torch.Tensor:
+                    return torch.relu(t + 1.0)
+
+            cache = self.servicer._compiled_graph_cache  # pyright: ignore[reportPrivateUsage]
+            cache_before = len(cache)
+            torch.compiler.reset()
+            self.servicer.reset_counts()
+            c_a = torch.compile(ScaleA(), backend=remote.compiled_backend)
+            c_b = torch.compile(ScaleB(), backend=remote.compiled_backend)
+            with torch.no_grad():
+                out_a = c_a(x_rem)
+                out_b = c_b(x_rem)
+            torch.testing.assert_close(out_a.cpu(), out_b.cpu(), atol=1e-5, rtol=1e-5)
+            self.assertEqual(len(self.servicer.define_requests), 2)
+            self.assertNotEqual(
+                list(self.servicer.define_requests[0].provenance.source_locations),
+                list(self.servicer.define_requests[1].provenance.source_locations),
+            )
+            self.assertEqual(len(cache) - cache_before, 1)
+            self.assertFalse(sess.closed)
+
 
 if __name__ == "__main__":
     unittest.main()

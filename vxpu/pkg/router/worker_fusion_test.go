@@ -271,3 +271,64 @@ func TestTensorWorker_DefineFunctionFusionForwarding(t *testing.T) {
 		t.Fatalf("cpu typed ops = %v, want untouched aten.add.Tensor", reqs[2].GetOps())
 	}
 }
+
+func TestRewriteDefineFunction_PreservesProvenance(t *testing.T) {
+	prov := &pb.FunctionProvenance{
+		ModulePaths:     []string{"layers.0", "layers.0.post_norm", "layers.0.mlp"},
+		ModuleTypes:     []string{"DecoderLayer", "RMSNorm", "MLP"},
+		SourceLocations: []string{"model.py:10", "model.py:11", "model.py:12"},
+		Modules: []*pb.ModuleScope{
+			{ParentId: 0, PathId: 1, TypeId: 1},
+			{ParentId: 1, PathId: 2, TypeId: 2},
+			{ParentId: 1, PathId: 3, TypeId: 3},
+		},
+		Entries: []*pb.OpProvenance{
+			{ModuleId: 1, SourceId: 1},
+			{ModuleId: 2, SourceId: 2},
+			{ModuleId: 3, SourceId: 3},
+		},
+	}
+
+	req := baseAddRMSNormReq()
+	req.Provenance = proto.CloneOf(prov)
+	req.Ops[0].ProvenanceId = 1 // aten.add.Tensor
+	req.Ops[1].ProvenanceId = 2 // aten.rms_norm.default
+	req.Ops[2].ProvenanceId = 3 // downstream aten.add.Tensor
+	orig := proto.CloneOf(req)
+
+	got, fused := rewriteDefineFunction(req, "cuda:0")
+	if fused != 1 {
+		t.Fatalf("fused = %d, want 1", fused)
+	}
+	if !proto.Equal(req, orig) {
+		t.Fatalf("rewriteDefineFunction mutated caller request")
+	}
+	if !proto.Equal(got.GetProvenance(), prov) {
+		t.Fatalf("provenance table not preserved: got %v, want %v", got.GetProvenance(), prov)
+	}
+	if got.GetOps()[0].GetProvenanceId() != 2 {
+		t.Fatalf("fused op provenance_id = %d, want 2 (from rms_norm)", got.GetOps()[0].GetProvenanceId())
+	}
+	if got.GetOps()[1].GetProvenanceId() != 3 {
+		t.Fatalf("downstream op provenance_id = %d, want 3", got.GetOps()[1].GetProvenanceId())
+	}
+
+	// When rms_norm has unset provenance_id, fused op falls back to add's provenance_id.
+	fallbackReq := baseAddRMSNormReq()
+	fallbackReq.Provenance = proto.CloneOf(prov)
+	fallbackReq.Ops[0].ProvenanceId = 1
+	fallbackReq.Ops[1].ProvenanceId = 0
+	fallbackReq.Ops[2].ProvenanceId = 3
+	gotFallback, fusedFallback := rewriteDefineFunction(fallbackReq, "cuda:0")
+	if fusedFallback != 1 || gotFallback.GetOps()[0].GetProvenanceId() != 1 {
+		t.Fatalf("fallback fused=%d prov=%d, want fused=1 prov=1", fusedFallback, gotFallback.GetOps()[0].GetProvenanceId())
+	}
+
+	// Out-of-range provenance skips fusion so TensorWorker rejects it cleanly.
+	badReq := baseAddRMSNormReq()
+	badReq.Provenance = proto.CloneOf(prov)
+	badReq.Ops[0].ProvenanceId = 99
+	if gotBad, fusedBad := rewriteDefineFunction(badReq, "cuda:0"); fusedBad != 0 || gotBad != badReq {
+		t.Fatalf("invalid provenance fused=%d, want 0 and untouched request", fusedBad)
+	}
+}

@@ -316,20 +316,54 @@ class SlotMeta(_message.Message):
     dtype: str
     def __init__(self, shape: _Optional[_Iterable[int]] = ..., dtype: _Optional[str] = ...) -> None: ...
 
+class ModuleScope(_message.Message):
+    __slots__ = ("parent_id", "path_id", "type_id")
+    PARENT_ID_FIELD_NUMBER: _ClassVar[int]
+    PATH_ID_FIELD_NUMBER: _ClassVar[int]
+    TYPE_ID_FIELD_NUMBER: _ClassVar[int]
+    parent_id: int
+    path_id: int
+    type_id: int
+    def __init__(self, parent_id: _Optional[int] = ..., path_id: _Optional[int] = ..., type_id: _Optional[int] = ...) -> None: ...
+
+class OpProvenance(_message.Message):
+    __slots__ = ("module_id", "source_id")
+    MODULE_ID_FIELD_NUMBER: _ClassVar[int]
+    SOURCE_ID_FIELD_NUMBER: _ClassVar[int]
+    module_id: int
+    source_id: int
+    def __init__(self, module_id: _Optional[int] = ..., source_id: _Optional[int] = ...) -> None: ...
+
+class FunctionProvenance(_message.Message):
+    __slots__ = ("module_paths", "module_types", "source_locations", "modules", "entries")
+    MODULE_PATHS_FIELD_NUMBER: _ClassVar[int]
+    MODULE_TYPES_FIELD_NUMBER: _ClassVar[int]
+    SOURCE_LOCATIONS_FIELD_NUMBER: _ClassVar[int]
+    MODULES_FIELD_NUMBER: _ClassVar[int]
+    ENTRIES_FIELD_NUMBER: _ClassVar[int]
+    module_paths: _containers.RepeatedScalarFieldContainer[str]
+    module_types: _containers.RepeatedScalarFieldContainer[str]
+    source_locations: _containers.RepeatedScalarFieldContainer[str]
+    modules: _containers.RepeatedCompositeFieldContainer[ModuleScope]
+    entries: _containers.RepeatedCompositeFieldContainer[OpProvenance]
+    def __init__(self, module_paths: _Optional[_Iterable[str]] = ..., module_types: _Optional[_Iterable[str]] = ..., source_locations: _Optional[_Iterable[str]] = ..., modules: _Optional[_Iterable[_Union[ModuleScope, _Mapping[_Any, _Any]]]] = ..., entries: _Optional[_Iterable[_Union[OpProvenance, _Mapping[_Any, _Any]]]] = ...) -> None: ...
+
 class FunctionOp(_message.Message):
-    __slots__ = ("op", "args", "kwargs", "unpack_outputs")
+    __slots__ = ("op", "args", "kwargs", "unpack_outputs", "provenance_id")
     OP_FIELD_NUMBER: _ClassVar[int]
     ARGS_FIELD_NUMBER: _ClassVar[int]
     KWARGS_FIELD_NUMBER: _ClassVar[int]
     UNPACK_OUTPUTS_FIELD_NUMBER: _ClassVar[int]
+    PROVENANCE_ID_FIELD_NUMBER: _ClassVar[int]
     op: str
     args: _containers.RepeatedCompositeFieldContainer[OpArg]
     kwargs: _containers.RepeatedCompositeFieldContainer[NamedOpArg]
     unpack_outputs: int
-    def __init__(self, op: _Optional[str] = ..., args: _Optional[_Iterable[_Union[OpArg, _Mapping[_Any, _Any]]]] = ..., kwargs: _Optional[_Iterable[_Union[NamedOpArg, _Mapping[_Any, _Any]]]] = ..., unpack_outputs: _Optional[int] = ...) -> None: ...
+    provenance_id: int
+    def __init__(self, op: _Optional[str] = ..., args: _Optional[_Iterable[_Union[OpArg, _Mapping[_Any, _Any]]]] = ..., kwargs: _Optional[_Iterable[_Union[NamedOpArg, _Mapping[_Any, _Any]]]] = ..., unpack_outputs: _Optional[int] = ..., provenance_id: _Optional[int] = ...) -> None: ...
 
 class DefineFunctionRequest(_message.Message):
-    __slots__ = ("session_id", "name", "num_inputs", "ops", "output_slots", "compile", "slot_meta")
+    __slots__ = ("session_id", "name", "num_inputs", "ops", "output_slots", "compile", "slot_meta", "provenance")
     SESSION_ID_FIELD_NUMBER: _ClassVar[int]
     NAME_FIELD_NUMBER: _ClassVar[int]
     NUM_INPUTS_FIELD_NUMBER: _ClassVar[int]
@@ -337,6 +371,7 @@ class DefineFunctionRequest(_message.Message):
     OUTPUT_SLOTS_FIELD_NUMBER: _ClassVar[int]
     COMPILE_FIELD_NUMBER: _ClassVar[int]
     SLOT_META_FIELD_NUMBER: _ClassVar[int]
+    PROVENANCE_FIELD_NUMBER: _ClassVar[int]
     session_id: str
     name: str
     num_inputs: int
@@ -344,7 +379,8 @@ class DefineFunctionRequest(_message.Message):
     output_slots: _containers.RepeatedScalarFieldContainer[int]
     compile: bool
     slot_meta: _containers.RepeatedCompositeFieldContainer[SlotMeta]
-    def __init__(self, session_id: _Optional[str] = ..., name: _Optional[str] = ..., num_inputs: _Optional[int] = ..., ops: _Optional[_Iterable[_Union[FunctionOp, _Mapping[_Any, _Any]]]] = ..., output_slots: _Optional[_Iterable[int]] = ..., compile: _Optional[bool] = ..., slot_meta: _Optional[_Iterable[_Union[SlotMeta, _Mapping[_Any, _Any]]]] = ...) -> None: ...
+    provenance: FunctionProvenance
+    def __init__(self, session_id: _Optional[str] = ..., name: _Optional[str] = ..., num_inputs: _Optional[int] = ..., ops: _Optional[_Iterable[_Union[FunctionOp, _Mapping[_Any, _Any]]]] = ..., output_slots: _Optional[_Iterable[int]] = ..., compile: _Optional[bool] = ..., slot_meta: _Optional[_Iterable[_Union[SlotMeta, _Mapping[_Any, _Any]]]] = ..., provenance: _Optional[_Union[FunctionProvenance, _Mapping[_Any, _Any]]] = ...) -> None: ...
 
 class DefineFunctionResponse(_message.Message):
     __slots__ = ("handle", "name", "num_inputs", "num_outputs")

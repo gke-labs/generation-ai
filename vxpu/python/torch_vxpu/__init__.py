@@ -897,6 +897,7 @@ class VxpuSession:
         output_slots: Sequence[int],
         compile: bool = False,
         slot_meta: Sequence[worker_pb2.SlotMeta] = (),
+        provenance: worker_pb2.FunctionProvenance | None = None,
     ) -> _VxpuFunctionHandle:
         self._ext.flush()
         self._drain_stream()
@@ -909,6 +910,7 @@ class VxpuSession:
             output_slots=list(output_slots),
             compile=compile,
             slot_meta=list(slot_meta),
+            provenance=provenance,
         )
         resp = self._stub.DefineFunction(req, timeout=self._timeout)
         return _VxpuFunctionHandle(self, int(resp.handle))

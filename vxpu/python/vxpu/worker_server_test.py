@@ -1194,6 +1194,216 @@ class TestWorkerServicerGRPC(unittest.TestCase):
         self.assertEqual(len(session.functions), fn_count_before)
         self.assertEqual(session.next_function_handle, next_fn_before)
 
+    def test_op_graph_function_provenance_validation_and_cache_sharing(self) -> None:
+        sid = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+        session = self.servicer._sessions[sid]  # pyright: ignore[reportPrivateUsage]
+
+        def slot(idx: int) -> worker_pb2.OpArg:
+            return worker_pb2.OpArg(value_slot=idx)
+
+        base_ops = [
+            worker_pb2.FunctionOp(op="aten.add.Scalar", args=[slot(0), worker_pb2.OpArg(float_val=1.0)]),
+            worker_pb2.FunctionOp(op="aten.relu.default", args=[slot(1)]),
+        ]
+
+        # Existing callers omitting provenance remain accepted and share cache keys.
+        h_plain = self.stub.DefineFunction(
+            worker_pb2.DefineFunctionRequest(
+                session_id=sid, name="plain", num_inputs=1, ops=base_ops, output_slots=[2], compile=True
+            )
+        ).handle
+        fn_plain = session.functions[h_plain]
+        assert isinstance(fn_plain, worker_server._CompiledFunction)  # pyright: ignore[reportPrivateUsage]
+        self.assertIsNone(fn_plain.provenance)
+        self.assertEqual([op.provenance_id for op in fn_plain.ops], [0, 0])
+
+        prov_a = worker_pb2.FunctionProvenance(
+            module_paths=["layers.0", "layers.0.mlp"],
+            module_types=["DecoderLayer", "MLP"],
+            source_locations=["model.py:42", "model.py:43"],
+            modules=[
+                worker_pb2.ModuleScope(parent_id=0, path_id=1, type_id=1),
+                worker_pb2.ModuleScope(parent_id=1, path_id=2, type_id=2),
+            ],
+            entries=[
+                worker_pb2.OpProvenance(module_id=1, source_id=1),
+                worker_pb2.OpProvenance(module_id=2, source_id=2),
+            ],
+        )
+        ops_a = [
+            worker_pb2.FunctionOp(
+                op="aten.add.Scalar", args=[slot(0), worker_pb2.OpArg(float_val=1.0)], provenance_id=1
+            ),
+            worker_pb2.FunctionOp(op="aten.relu.default", args=[slot(1)], provenance_id=2),
+        ]
+        prov_b = worker_pb2.FunctionProvenance(
+            module_paths=["other.block"],
+            module_types=["OtherBlock"],
+            source_locations=["other.py:99"],
+            modules=[worker_pb2.ModuleScope(parent_id=0, path_id=1, type_id=1)],
+            entries=[worker_pb2.OpProvenance(module_id=1, source_id=1)],
+        )
+        ops_b = [
+            worker_pb2.FunctionOp(
+                op="aten.add.Scalar", args=[slot(0), worker_pb2.OpArg(float_val=1.0)], provenance_id=1
+            ),
+            worker_pb2.FunctionOp(op="aten.relu.default", args=[slot(1)], provenance_id=1),
+        ]
+
+        cache = self.servicer._compiled_graph_cache  # pyright: ignore[reportPrivateUsage]
+        cache_size_after_plain = len(cache)
+        h_a = self.stub.DefineFunction(
+            worker_pb2.DefineFunctionRequest(
+                session_id=sid,
+                name="prov_a",
+                num_inputs=1,
+                ops=ops_a,
+                output_slots=[2],
+                compile=True,
+                provenance=prov_a,
+            )
+        ).handle
+        h_b = self.stub.DefineFunction(
+            worker_pb2.DefineFunctionRequest(
+                session_id=sid,
+                name="prov_b",
+                num_inputs=1,
+                ops=ops_b,
+                output_slots=[2],
+                compile=True,
+                provenance=prov_b,
+            )
+        ).handle
+        fn_a = session.functions[h_a]
+        fn_b = session.functions[h_b]
+        assert isinstance(fn_a, worker_server._CompiledFunction)  # pyright: ignore[reportPrivateUsage]
+        assert isinstance(fn_b, worker_server._CompiledFunction)  # pyright: ignore[reportPrivateUsage]
+        assert fn_a.provenance is not None
+        self.assertEqual(fn_a.provenance.module_paths, ("layers.0", "layers.0.mlp"))
+        self.assertEqual(fn_a.provenance.module_types, ("DecoderLayer", "MLP"))
+        self.assertEqual(fn_a.provenance.source_locations, ("model.py:42", "model.py:43"))
+        self.assertEqual([op.provenance_id for op in fn_a.ops], [1, 2])
+        # Provenance must not affect compiled-graph cache keys or shareability.
+        self.assertEqual(
+            worker_server._compiled_graph_cache_key(fn_plain, torch.device("cpu")),  # pyright: ignore[reportPrivateUsage]
+            worker_server._compiled_graph_cache_key(fn_a, torch.device("cpu")),  # pyright: ignore[reportPrivateUsage]
+        )
+        self.assertEqual(
+            worker_server._compiled_graph_cache_key(fn_a, torch.device("cpu")),  # pyright: ignore[reportPrivateUsage]
+            worker_server._compiled_graph_cache_key(fn_b, torch.device("cpu")),  # pyright: ignore[reportPrivateUsage]
+        )
+        self.assertEqual(len(cache), cache_size_after_plain)
+
+        h_in = self._put_tensor(sid, torch.tensor([-2.0, 0.5, 3.0])).handle
+        out_plain = self._get_tensor(
+            sid,
+            self.stub.CallFunction(
+                worker_pb2.CallFunctionRequest(session_id=sid, handle=h_plain, input_handles=[h_in])
+            ).outputs[0].handle,
+        )
+        out_a = self._get_tensor(
+            sid,
+            self.stub.CallFunction(
+                worker_pb2.CallFunctionRequest(session_id=sid, handle=h_a, input_handles=[h_in])
+            ).outputs[0].handle,
+        )
+        torch.testing.assert_close(out_a, out_plain)
+
+        fn_count_before = len(session.functions)
+        next_fn_before = session.next_function_handle
+        bad_reqs: list[tuple[str, worker_pb2.DefineFunctionRequest]] = [
+            (
+                "op provenance_id without table",
+                worker_pb2.DefineFunctionRequest(
+                    session_id=sid, num_inputs=1, ops=ops_a, output_slots=[2]
+                ),
+            ),
+            (
+                "op provenance_id out of range",
+                worker_pb2.DefineFunctionRequest(
+                    session_id=sid,
+                    num_inputs=1,
+                    ops=[
+                        worker_pb2.FunctionOp(
+                            op="aten.add.Scalar",
+                            args=[slot(0), worker_pb2.OpArg(float_val=1.0)],
+                            provenance_id=3,
+                        ),
+                        base_ops[1],
+                    ],
+                    output_slots=[2],
+                    provenance=prov_a,
+                ),
+            ),
+            (
+                "module parent_id self-cycle",
+                worker_pb2.DefineFunctionRequest(
+                    session_id=sid,
+                    num_inputs=1,
+                    ops=base_ops,
+                    output_slots=[2],
+                    provenance=worker_pb2.FunctionProvenance(
+                        modules=[worker_pb2.ModuleScope(parent_id=1)]
+                    ),
+                ),
+            ),
+            (
+                "module path_id out of range",
+                worker_pb2.DefineFunctionRequest(
+                    session_id=sid,
+                    num_inputs=1,
+                    ops=base_ops,
+                    output_slots=[2],
+                    provenance=worker_pb2.FunctionProvenance(
+                        modules=[worker_pb2.ModuleScope(path_id=1)]
+                    ),
+                ),
+            ),
+            (
+                "module type_id out of range",
+                worker_pb2.DefineFunctionRequest(
+                    session_id=sid,
+                    num_inputs=1,
+                    ops=base_ops,
+                    output_slots=[2],
+                    provenance=worker_pb2.FunctionProvenance(
+                        modules=[worker_pb2.ModuleScope(type_id=1)]
+                    ),
+                ),
+            ),
+            (
+                "entry module_id out of range",
+                worker_pb2.DefineFunctionRequest(
+                    session_id=sid,
+                    num_inputs=1,
+                    ops=base_ops,
+                    output_slots=[2],
+                    provenance=worker_pb2.FunctionProvenance(
+                        entries=[worker_pb2.OpProvenance(module_id=1)]
+                    ),
+                ),
+            ),
+            (
+                "entry source_id out of range",
+                worker_pb2.DefineFunctionRequest(
+                    session_id=sid,
+                    num_inputs=1,
+                    ops=base_ops,
+                    output_slots=[2],
+                    provenance=worker_pb2.FunctionProvenance(
+                        entries=[worker_pb2.OpProvenance(source_id=1)]
+                    ),
+                ),
+            ),
+        ]
+        for case, bad_req in bad_reqs:
+            with self.assertRaises(grpc.RpcError, msg=case) as ctx:
+                self.stub.DefineFunction(bad_req)
+            self.assertEqual(ctx.exception.code(), grpc.StatusCode.INVALID_ARGUMENT, msg=case)
+
+        self.assertEqual(len(session.functions), fn_count_before)
+        self.assertEqual(session.next_function_handle, next_fn_before)
+
     @testutil.gpu_test
     def test_define_function_fused_add_rmsnorm_equivalence(self) -> None:
         device = "cuda" if torch.cuda.is_available() else "cpu"
