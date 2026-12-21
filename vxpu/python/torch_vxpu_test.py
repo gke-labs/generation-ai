@@ -2703,6 +2703,26 @@ def _run_cuda_in_subprocess() -> int:
                     for vx_score, ref_score in zip(vx_scores, ref_scores, strict=True):
                         torch.testing.assert_close(vx_score.cpu(), ref_score.cpu(), atol=1e-4, rtol=1e-4)
                     self.assertEqual(counters["inductor"]["cudagraph_skips"], 0)
+                    num_model_params = sum(1 for _ in vx.parameters())
+                    recorded_non_static = counters["inductor"]["cudagraph_recorded_non_static_inputs"]
+                    self.assertGreater(recorded_non_static, 0)
+                    self.assertLess(recorded_non_static, num_model_params)
+
+                    # A second generate() call allocates a fresh StaticCache (new KV data_ptr()s);
+                    # verify cudagraph_trees re-records cleanly with exact parity.
+                    vx_out2: Any = vx.generate(
+                        vx_ids,
+                        attention_mask=vx_mask,
+                        max_new_tokens=6,
+                        cache_implementation="static",
+                        do_sample=False,
+                        output_scores=True,
+                        return_dict_in_generate=True,
+                    )
+                    self.assertTrue(torch.equal(vx_out2.sequences.cpu(), ref_seq))
+                    for vx_score, ref_score in zip(vx_out2.scores, ref_scores, strict=True):
+                        torch.testing.assert_close(vx_score.cpu(), ref_score.cpu(), atol=1e-4, rtol=1e-4)
+                    self.assertEqual(counters["inductor"]["cudagraph_skips"], 0)
             finally:
                 torch.compiler.reset()
                 inductor_utils.clear_caches()
