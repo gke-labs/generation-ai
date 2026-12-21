@@ -49,6 +49,9 @@ _HOST_FUNCS = frozenset((
 ))
 
 
+_StaticTensorMeta = tuple[tuple[int, ...], tuple[int, ...], torch.dtype]
+
+
 def _tensor_slot_meta(tensor: torch.Tensor) -> worker_pb2.SlotMeta:
     """Encodes static non-negative integer shape and dtype, or an empty SlotMeta for dynamic shapes."""
     dims: list[int] = []
@@ -57,6 +60,23 @@ def _tensor_slot_meta(tensor: torch.Tensor) -> worker_pb2.SlotMeta:
             return worker_pb2.SlotMeta()
         dims.append(dim)
     return worker_pb2.SlotMeta(shape=dims, dtype=worker_server.dtype_to_name(tensor.dtype))
+
+
+def _static_tensor_meta(tensor: torch.Tensor) -> _StaticTensorMeta | None:
+    """Returns concrete (shape, stride, dtype) for a tensor, or None when any dim or stride is symbolic."""
+    dims: list[int] = []
+    for dim in cast(Sequence[object], tensor.shape):
+        if isinstance(dim, bool) or not isinstance(dim, int) or dim < 0:
+            return None
+        dims.append(dim)
+    strides: list[int] = []
+    for stride in cast(Sequence[object], tensor.stride()):
+        if isinstance(stride, bool) or not isinstance(stride, int) or stride < 0:
+            return None
+        strides.append(stride)
+    if len(dims) != len(strides):
+        return None
+    return (tuple(dims), tuple(strides), tensor.dtype)
 
 
 class _LoweringAbort(Exception):
@@ -85,7 +105,13 @@ class _VxpuSession(Protocol):
         compile: bool = False,
         slot_meta: Sequence[worker_pb2.SlotMeta] = (),
     ) -> _HandleLike: ...
-    def call_function(self, handle: int, input_handles: Sequence[int]) -> list[torch.Tensor]: ...
+    def call_function(
+        self,
+        handle: int,
+        input_handles: Sequence[int],
+        *,
+        output_meta: Sequence[_StaticTensorMeta] | None = None,
+    ) -> list[torch.Tensor]: ...
 
 
 _CompileSession = remote.RemoteSession | _VxpuSession
@@ -522,6 +548,9 @@ class _LoweredPlan:
     cap_refs: tuple[_HandleLike, ...]
     out_spec: pytree.TreeSpec
     out_plan: tuple[_OutSlot, ...]
+    input_meta: tuple[_StaticTensorMeta | None, ...] = ()
+    input_dtypes: tuple[torch.dtype, ...] = ()
+    output_meta: tuple[_StaticTensorMeta, ...] | None = None
 
 
 def _rewrite_meta_device(gm: torch.fx.GraphModule, device: torch.device) -> torch.fx.GraphModule:
@@ -595,6 +624,8 @@ class _CompiledFXGraph:
         self._privateuse1 = not isinstance(session, remote.RemoteSession)
         self._num_args, self._tensor_arg_indices = num_args, plan.tensor_arg_indices
         self._cap_refs, self._out_spec, self._out_plan = plan.cap_refs, plan.out_spec, plan.out_plan
+        self._input_meta, self._input_dtypes = plan.input_meta, plan.input_dtypes
+        self._output_meta = plan.output_meta
         self._passthrough = tuple(dict.fromkeys(cast(int, e.value) for e in plan.out_plan if e.kind == "input"))
         self._fallback = fallback
 
@@ -603,13 +634,21 @@ class _CompiledFXGraph:
             return self._fallback(clear_box) if clear_box is not None else self._fallback(*args)
         input_refs: list[object] = []
         input_handles: list[int] = []
+        static_meta = self._output_meta
         if self._fn_handle is not None:
             if self._privateuse1:
                 assert not isinstance(self._session, remote.RemoteSession)
-                for idx in self._tensor_arg_indices:
+                for pos, idx in enumerate(self._tensor_arg_indices):
                     arg = args[idx]
                     if not (isinstance(arg, torch.Tensor) and _is_vxpu_tensor(arg)):
                         return self._fallback(clear_box) if clear_box is not None else self._fallback(*args)
+                    if static_meta is not None:
+                        exp_meta = self._input_meta[pos]
+                        if exp_meta is not None:
+                            if (tuple(arg.shape), tuple(arg.stride()), arg.dtype) != exp_meta:
+                                static_meta = None
+                        elif arg.dtype != self._input_dtypes[pos]:
+                            static_meta = None
                     input_refs.append(arg)
                     input_handles.append(self._session.extract_handle(arg))
             else:
@@ -629,11 +668,18 @@ class _CompiledFXGraph:
         saved_inputs = {idx: args[idx] for idx in self._passthrough}
         if clear_box is not None and not self._privateuse1:
             clear_box.clear()
-        outputs: Sequence[object] = (
-            self._session.call_function(self._fn_handle.handle, input_handles)
-            if self._fn_handle is not None
-            else ()
-        )
+        outputs: Sequence[object]
+        if self._fn_handle is not None:
+            if self._privateuse1:
+                assert not isinstance(self._session, remote.RemoteSession)
+                outputs = self._session.call_function(
+                    self._fn_handle.handle, input_handles, output_meta=static_meta
+                )
+            else:
+                assert isinstance(self._session, remote.RemoteSession)
+                outputs = self._session.call_function(self._fn_handle.handle, input_handles)
+        else:
+            outputs = ()
         if clear_box is not None and self._privateuse1:
             clear_box.clear()
         del input_refs
@@ -729,6 +775,8 @@ def _lower_graph(
     placeholder_arg_by_id: dict[int, int] = {}
     tensor_slot_by_arg = {arg_idx: slot_idx for slot_idx, (arg_idx, _) in enumerate(tensor_inputs)}
     input_slot_meta: list[worker_pb2.SlotMeta] = [worker_pb2.SlotMeta() for _ in tensor_inputs]
+    input_static_meta: list[_StaticTensorMeta | None] = [None] * len(tensor_inputs)
+    input_dtypes: list[torch.dtype] = [torch.float32] * len(tensor_inputs)
     try:
         with torch.no_grad(), fake_mode:
             fake_inputs: list[object] = []
@@ -751,6 +799,9 @@ def _lower_graph(
                     slot_idx = tensor_slot_by_arg[arg_idx]
                     lowerer.slot_refs[id(fake_t)] = _SlotRef("input", slot_idx)
                     input_slot_meta[slot_idx] = _tensor_slot_meta(elem_meta)
+                    if privateuse1:
+                        input_static_meta[slot_idx] = _static_tensor_meta(elem_meta)
+                        input_dtypes[slot_idx] = elem_meta.dtype
                     placeholder_arg_by_id[id(fake_t)] = arg_idx
                     fake_inputs.append(fake_t)
                 else:
@@ -768,6 +819,8 @@ def _lower_graph(
         output_slots: list[int] = []
         slot_to_out: dict[int, int] = {}
         out_plan: list[_OutSlot] = []
+        output_meta_list: list[_StaticTensorMeta] = []
+        outputs_static = privateuse1
         for leaf in flat_out:
             if leaf is None or isinstance(leaf, _STATIC_OUT_TYPES):
                 out_plan.append(_OutSlot("static", leaf))
@@ -794,6 +847,12 @@ def _lower_graph(
                     if (out_idx := slot_to_out.get(slot)) is None:
                         slot_to_out[slot] = out_idx = len(output_slots)
                         output_slots.append(slot)
+                        if outputs_static:
+                            static_out = _static_tensor_meta(leaf)
+                            if static_out is None:
+                                outputs_static = False
+                            else:
+                                output_meta_list.append(static_out)
                     out_plan.append(_OutSlot("result", out_idx))
                 else:
                     return None
@@ -830,6 +889,9 @@ def _lower_graph(
         cap_refs=tuple(lowerer.cap_refs),
         out_spec=out_spec,
         out_plan=tuple(out_plan),
+        input_meta=tuple(input_static_meta),
+        input_dtypes=tuple(input_dtypes),
+        output_meta=tuple(output_meta_list) if outputs_static else None,
     )
 
 

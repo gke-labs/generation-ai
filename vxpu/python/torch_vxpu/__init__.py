@@ -51,10 +51,11 @@ _CPP_SOURCE: str = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_C.
 # Disjoint upper-half client handle ranges:
 # - RemoteSession uses [2^63, 2^63 + 2^61).
 # - _C.cpp uses [2^63, ...) when owned and [2^63 + 2^61, 2^63 + 2^62) when attached.
-# - StreamPutTensor uses [2^63 + 2^62, 2^64) monotonically across attachments.
+# - Python stream frames (StreamPutTensor and StreamCallFunction) use
+#   [2^63 + 2^62, 2^64) monotonically across attachments.
 _DEFAULT_CLIENT_HANDLE_START: int = 1 << 63
 _SHARED_SESSION_HANDLE_START: int = (1 << 63) + (1 << 61)
-_PUT_HANDLE_START: int = (1 << 63) + (1 << 62)
+_STREAM_HANDLE_START: int = (1 << 63) + (1 << 62)
 _MAX_STREAM_INTERNED_OPS: int = 4096
 _STATUS_CODE_NAMES: dict[int, str] = {
     int(code.value[0]): code.name for code in grpc.StatusCode
@@ -84,6 +85,7 @@ _DTYPE_TO_SCALAR_TYPE_INT: dict[torch.dtype, int] = {
 }
 
 
+StaticTensorMeta = tuple[tuple[int, ...], tuple[int, ...], torch.dtype]
 _TaggedArg = tuple[object, ...]
 _QueuedOp = tuple[
     str,
@@ -127,7 +129,7 @@ _ext: _NativeExt | None = None
 _registered: bool = False
 _active_session: VxpuSession | None = None
 _next_shared_handle: int = _SHARED_SESSION_HANDLE_START
-_put_handle_counter: Iterator[int] = itertools.count(_PUT_HANDLE_START)
+_stream_handle_counter: Iterator[int] = itertools.count(_STREAM_HANDLE_START)
 
 
 def _build_cache_dir() -> str:
@@ -345,6 +347,29 @@ def _contiguous_strides(shape: Sequence[int]) -> list[int]:
         strides[i] = acc
         acc *= max(int(shape[i]), 1)
     return strides
+
+
+def _resolve_static_output_meta(
+    output_meta: Sequence[StaticTensorMeta],
+) -> list[tuple[list[int], list[int], int]] | None:
+    """Validates static (shape, stride, dtype) entries for StreamCallFunction wrapping."""
+    resolved: list[tuple[list[int], list[int], int]] = []
+    for shape, strides, dtype in output_meta:
+        scalar_type = _DTYPE_TO_SCALAR_TYPE_INT.get(dtype)
+        if scalar_type is None or len(shape) != len(strides):
+            return None
+        dims: list[int] = []
+        for dim in shape:
+            if isinstance(dim, bool) or dim < 0:
+                return None
+            dims.append(int(dim))
+        stride_vals: list[int] = []
+        for stride in strides:
+            if isinstance(stride, bool) or stride < 0:
+                return None
+            stride_vals.append(int(stride))
+        resolved.append((dims, stride_vals, scalar_type))
+    return resolved
 
 
 def _decode_op_result_to_tagged(res: worker_pb2.OpResult) -> object:
@@ -854,7 +879,33 @@ class VxpuSession:
             raise
         return wrapped
 
-    def call_function(self, handle: int, input_handles: Sequence[int]) -> list[torch.Tensor]:
+    def call_function(
+        self,
+        handle: int,
+        input_handles: Sequence[int],
+        *,
+        output_meta: Sequence[StaticTensorMeta] | None = None,
+    ) -> list[torch.Tensor]:
+        if output_meta is not None and self._stream is not None:
+            resolved = _resolve_static_output_meta(output_meta)
+            if resolved is not None:
+                self._ext.flush()
+                output_handles = [next(_stream_handle_counter) for _ in resolved]
+                self._stream.send(
+                    worker_pb2.StreamRequest(
+                        call_function=worker_pb2.StreamCallFunction(
+                            function_handle=handle,
+                            input_handles=list(input_handles),
+                            output_handles=output_handles,
+                        )
+                    )
+                )
+                return [
+                    self._ext.wrap_handle(out_h, dims, stride_vals, scalar_type)
+                    for out_h, (dims, stride_vals, scalar_type) in zip(
+                        output_handles, resolved
+                    )
+                ]
         self._ext.flush()
         self._drain_stream()
         resp = self._stub.CallFunction(
@@ -872,7 +923,7 @@ class VxpuSession:
         shape = [int(d) for d in cpu_tensor.shape]
         dtype_name = worker_server.dtype_to_name(cpu_tensor.dtype)
         if self._stream is not None:
-            handle = next(_put_handle_counter)
+            handle = next(_stream_handle_counter)
             self._stream.send(
                 worker_pb2.StreamRequest(
                     put_tensor=worker_pb2.StreamPutTensor(

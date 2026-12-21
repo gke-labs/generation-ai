@@ -105,6 +105,7 @@ def _run_in_subprocess() -> int:
             self.executed_ops: list[str] = []
             self.stream_opens: int = 0
             self.stream_frame_counts: dict[str, int] = {}
+            self.stream_call_output_handles: list[int] = []
             self.interned_op_names: list[str] = []
             self.inline_op_names: list[str] = []
             self.unary_put_calls: int = 0
@@ -159,6 +160,11 @@ def _run_in_subprocess() -> int:
                         self._record_frees(req.run_ops_batch.free_handles)
                     elif kind == "free_handles":
                         self._record_frees(req.free_handles.handles)
+                    elif kind == "call_function":
+                        self.stream_call_output_handles.extend(
+                            int(h) for h in req.call_function.output_handles
+                        )
+                        self._record_frees(req.call_function.free_handles)
                     yield req
 
             yield from super().TensorStream(_counting_iter(), context)
@@ -544,10 +550,11 @@ def _run_in_subprocess() -> int:
                 self.assertTrue(torch.allclose(a_vg.grad.cpu(), a_ref_g.grad, atol=1e-5))
                 self.assertTrue(torch.allclose(b_vg.grad.cpu(), b_ref_g.grad, atol=1e-5))
 
-                # 3. Shared vxpu.remote.backend lowers PrivateUse1 fwd+bwd to DefineFunction/CallFunction
+                # 3. Shared vxpu.remote.backend lowers PrivateUse1 fwd+bwd to DefineFunction/StreamCallFunction
                 torch._dynamo.reset()  # pyright: ignore[reportPrivateUsage]
                 before_define = self.servicer.define_calls
                 before_call = self.servicer.call_calls
+                before_stream_call = self.servicer.stream_frame_counts.get("call_function", 0)
                 c_rem = torch.compile(fn, backend=remote.backend)
                 a_vg2 = a_cpu.to("vxpu").requires_grad_(True)
                 b_vg2 = b_cpu.to("vxpu").requires_grad_(True)
@@ -558,7 +565,12 @@ def _run_in_subprocess() -> int:
                 self.assertTrue(torch.allclose(a_vg2.grad.cpu(), a_ref_g.grad, atol=1e-5))
                 self.assertTrue(torch.allclose(b_vg2.grad.cpu(), b_ref_g.grad, atol=1e-5))
                 self.assertGreaterEqual(self.servicer.define_calls - before_define, 2)
-                self.assertGreaterEqual(self.servicer.call_calls - before_call, 2)
+                self.assertEqual(self.servicer.call_calls - before_call, 0)
+                self.assertGreaterEqual(
+                    self.servicer.stream_frame_counts.get("call_function", 0)
+                    - before_stream_call,
+                    2,
+                )
 
                 # 4. nn.Sequential with shared vxpu.remote.backend (both no_grad and grad)
                 torch._dynamo.reset()  # pyright: ignore[reportPrivateUsage]
@@ -1501,6 +1513,136 @@ def _run_in_subprocess() -> int:
                     self.assertTrue(torch.allclose(z, torch.full((2, 2), 4.0)))
             leaked = [t.name for t in threading.enumerate() if t.name.startswith("vxpu-stream-")]
             self.assertEqual(leaked, [])
+
+        def test_stream_call_function_pipelined_multi_step(self) -> None:
+            with torch_vxpu.connect(self.addr, device="cpu") as sess:
+                self.assertTrue(sess.using_stream)
+                _seed(23)
+                block_cpu = nn.Sequential(nn.Linear(8, 16), nn.SiLU(), nn.Linear(16, 8)).eval()
+                block_vxpu = nn.Sequential(nn.Linear(8, 16), nn.SiLU(), nn.Linear(16, 8)).eval()
+                block_vxpu.load_state_dict(block_cpu.state_dict())
+                block_vxpu.to("vxpu")
+
+                def step_fn(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                    y = block_vxpu(x)
+                    return y, y.T
+
+                def ref_step_fn(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                    y = block_cpu(x)
+                    return y, y.T
+
+                torch._dynamo.reset()  # pyright: ignore[reportPrivateUsage]
+                compiled_step = torch.compile(step_fn, backend=remote.backend)
+                x0_cpu = torch.randn(4, 8)
+                bias_cpu = torch.randn(4, 8) * 0.1
+                x_v = x0_cpu.to("vxpu")
+                bias_v = bias_cpu.to("vxpu")
+
+                with torch.no_grad():
+                    # Warm up compilation and drain setup frames before measuring.
+                    warm_y, warm_yt = compiled_step(x_v + bias_v)
+                    self.assertEqual(tuple(warm_yt.stride()), (1, 8))
+                    _ = warm_y.cpu()
+                    torch_vxpu.synchronize()
+                    self.servicer.stream_frame_counts.clear()
+                    self.servicer.stream_call_output_handles.clear()
+                    self.servicer.call_calls = 0
+                    self.servicer.define_calls = 0
+
+                    x_ref = x0_cpu.clone()
+                    x_cur = x_v.clone()
+                    for _ in range(5):
+                        x_ref = x_ref + bias_cpu
+                        y_ref, yt_ref = ref_step_fn(x_ref)
+                        x_ref = (y_ref * 0.5 + yt_ref.T * 0.5).relu()
+                        y_ref2, _ = ref_step_fn(x_ref)
+                        x_ref = y_ref2 + bias_cpu
+
+                        x_cur = x_cur + bias_v
+                        y_v, yt_v = compiled_step(x_cur)
+                        x_cur = (y_v * 0.5 + yt_v.T * 0.5).relu()
+                        y_v2, _ = compiled_step(x_cur)
+                        x_cur = y_v2 + bias_v
+
+                    self.assertEqual(self.servicer.define_calls, 0)
+                    self.assertEqual(self.servicer.call_calls, 0)
+                    self.assertEqual(self.servicer.stream_frame_counts.get("sync", 0), 0)
+                    self.assertEqual(self.servicer.stream_frame_counts.get("get_tensor", 0), 0)
+
+                    got = x_cur.cpu()
+
+                self.assertTrue(torch.allclose(got, x_ref, atol=1e-5))
+                self.assertEqual(self.servicer.call_calls, 0)
+                self.assertEqual(self.servicer.stream_frame_counts.get("sync", 0), 0)
+                self.assertEqual(self.servicer.stream_frame_counts.get("call_function", 0), 10)
+                self.assertEqual(self.servicer.stream_frame_counts.get("get_tensor", 0), 1)
+                out_handles = self.servicer.stream_call_output_handles
+                self.assertEqual(len(out_handles), 20)
+                self.assertEqual(len(set(out_handles)), 20)
+                self.assertTrue(all(h >= (1 << 63) for h in out_handles))
+
+        def test_stream_call_function_fallback_and_errors(self) -> None:
+            # 1. Dynamic output shapes fall back to unary CallFunction while static outputs
+            #    under dynamic=True still pipeline over StreamCallFunction.
+            with torch_vxpu.connect(self.addr, device="cpu") as sess:
+                self.assertTrue(sess.using_stream)
+
+                def dyn_add(t: torch.Tensor) -> torch.Tensor:
+                    return t + 1.0
+
+                def dyn_sum(t: torch.Tensor) -> torch.Tensor:
+                    return t.sum()
+
+                torch._dynamo.reset()  # pyright: ignore[reportPrivateUsage]
+                c_add = torch.compile(dyn_add, backend=remote.backend, dynamic=True)
+                c_sum = torch.compile(dyn_sum, backend=remote.backend, dynamic=True)
+                a_cpu = torch.randn(2, 4)
+                b_cpu = torch.randn(3, 5)
+                with torch.no_grad():
+                    self.servicer.stream_frame_counts.clear()
+                    self.servicer.call_calls = 0
+                    self.assertTrue(torch.allclose(c_add(a_cpu.to("vxpu")).cpu(), a_cpu + 1.0))
+                    self.assertTrue(torch.allclose(c_add(b_cpu.to("vxpu")).cpu(), b_cpu + 1.0))
+                    self.assertEqual(self.servicer.call_calls, 2)
+                    self.assertEqual(self.servicer.stream_frame_counts.get("call_function", 0), 0)
+
+                    self.servicer.stream_frame_counts.clear()
+                    self.servicer.call_calls = 0
+                    self.assertTrue(torch.allclose(c_sum(a_cpu.to("vxpu")).cpu(), a_cpu.sum()))
+                    self.assertTrue(torch.allclose(c_sum(b_cpu.to("vxpu")).cpu(), b_cpu.sum()))
+                    self.assertEqual(self.servicer.call_calls, 0)
+                    self.assertEqual(self.servicer.stream_frame_counts.get("call_function", 0), 2)
+
+                # 2. StreamErrorReply from a failing StreamCallFunction propagates cleanly.
+                x = torch.ones((2, 2)).to("vxpu")
+                h = sess.extract_handle(x)
+                bad_outs = sess.call_function(
+                    999999, [h], output_meta=[((2, 2), (2, 1), torch.float32)]
+                )
+                with self.assertRaises(torch_vxpu.TensorStreamError) as ctx:
+                    _ = bad_outs[0].cpu()
+                self.assertEqual(ctx.exception.code, int(grpc.StatusCode.NOT_FOUND.value[0]))
+            leaked = [t.name for t in threading.enumerate() if t.name.startswith("vxpu-stream-")]
+            self.assertEqual(leaked, [])
+
+            # 3. UNIMPLEMENTED TensorStream falls back cleanly to unary CallFunction.
+            self.servicer.unimplemented_stream = True
+            self.servicer.call_calls = 0
+            self.servicer.stream_opens = 0
+            with torch_vxpu.connect(self.addr, device="cpu") as sess:
+                self.assertFalse(sess.using_stream)
+
+                def static_fn(t: torch.Tensor) -> torch.Tensor:
+                    return (t * 2.0 + 1.0).relu()
+
+                torch._dynamo.reset()  # pyright: ignore[reportPrivateUsage]
+                c_static = torch.compile(static_fn, backend=remote.backend)
+                inp = torch.randn(3, 4)
+                with torch.no_grad():
+                    got = c_static(inp.to("vxpu")).cpu()
+                self.assertTrue(torch.allclose(got, (inp * 2.0 + 1.0).relu(), atol=1e-5))
+            self.assertEqual(self.servicer.stream_opens, 0)
+            self.assertGreaterEqual(self.servicer.call_calls, 1)
 
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(_IsolatedSuite)
     result = unittest.TextTestRunner(verbosity=2).run(suite)
