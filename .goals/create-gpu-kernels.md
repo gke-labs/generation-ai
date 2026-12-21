@@ -6,7 +6,7 @@ metric:
   minImprovement: 0.05
   runs: 3
   timeout: 30m
-verify: ./dev/ci/presubmits/test-vxpu-python
+verify: ./dev/ci/presubmits/test-vxpu-python-compiler && ./dev/ci/presubmits/test-vxpu-python-worker
 budget:
   maxDuration: 2h
   maxCostUSD: 20
