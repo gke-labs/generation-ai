@@ -79,6 +79,23 @@ def is_gpu_test(test: unittest.TestCase) -> bool:
     return any(bool(getattr(c, GPU_TEST_ATTR, False)) for c in type(test).__mro__)
 
 
+def test_module_name(test: unittest.TestCase) -> str:
+    """Returns the dotted Python module name that defines test."""
+    setup_cls = _resolve_setup_class(test)
+    if setup_cls is not None:
+        return setup_cls.__module__
+    return type(test).__module__
+
+
+def _parse_module_list(values: list[str] | None) -> frozenset[str]:
+    if not values:
+        return frozenset()
+    modules = frozenset(m.strip() for v in values for m in v.split(",") if m.strip())
+    if not modules:
+        raise ValueError("module filter must name at least one module")
+    return modules
+
+
 def iter_tests(suite: unittest.TestSuite) -> list[unittest.TestCase]:
     """Flattens a unittest.TestSuite into its leaf TestCase instances in order."""
     out: list[unittest.TestCase] = []
@@ -148,12 +165,14 @@ class SummaryTextTestResult(_BaseResult):
 
 
 class SummaryTextTestRunner(unittest.TextTestRunner):
-    """Text test runner with optional GPU filtering and skip enforcement."""
+    """Text test runner with optional module/GPU filtering and skip enforcement."""
 
     resultclass = SummaryTextTestResult
     gpu_only: bool = False
     fail_on_skip: bool = False
     require_skipped_gpu: bool = False
+    include_modules: frozenset[str] = frozenset()
+    exclude_modules: frozenset[str] = frozenset()
 
     def _makeResult(self) -> SummaryTextTestResult:
         result = SummaryTextTestResult(self.stream, self.descriptions, self.verbosity)
@@ -162,7 +181,7 @@ class SummaryTextTestRunner(unittest.TextTestRunner):
         return result
 
     def run(self, test: unittest.TestSuite | unittest.TestCase) -> _BaseResult:
-        if not self.gpu_only:
+        if not self.gpu_only and not self.include_modules and not self.exclude_modules:
             return super().run(test)
 
         suite = test if isinstance(test, unittest.TestSuite) else unittest.TestSuite([test])
@@ -170,31 +189,63 @@ class SummaryTextTestRunner(unittest.TextTestRunner):
         selected = 0
         excluded = 0
         load_failures = 0
+        seen_modules: set[str] = set()
         for case in iter_tests(suite):
             if is_load_failure(case):
                 kept.append(case)
                 load_failures += 1
-            elif is_gpu_test(case):
-                kept.append(case)
-                selected += 1
-            else:
+                continue
+            mod = test_module_name(case)
+            seen_modules.add(mod)
+            if self.include_modules and mod not in self.include_modules:
                 excluded += 1
+                continue
+            if self.exclude_modules and mod in self.exclude_modules:
+                excluded += 1
+                continue
+            if self.gpu_only and not is_gpu_test(case):
+                excluded += 1
+                continue
+            kept.append(case)
+            selected += 1
 
         total = selected + excluded
         extra = f", {load_failures} load failure(s) retained" if load_failures else ""
-        self.stream.writeln(
-            f"GPU test filter: selected {selected} of {total} discovered tests "
-            f"({excluded} CPU-only excluded{extra})"
-        )
+        if self.gpu_only:
+            self.stream.writeln(
+                f"GPU test filter: selected {selected} of {total} discovered tests "
+                f"({excluded} CPU-only excluded{extra})"
+            )
+        else:
+            self.stream.writeln(
+                f"Module test filter: selected {selected} of {total} discovered tests ({excluded} excluded{extra})"
+            )
         self.stream.flush()
 
-        if selected == 0 and load_failures == 0:
-            result = self._makeResult()
-            result.policy_errors.append(f"--gpu-only selected 0 GPU tests out of {total} discovered tests")
-            result.printErrors()
-            self.stream.writeln("FAILED (policy violations=1)")
-            self.stream.flush()
-            return result
+        if load_failures == 0:
+            policy_errors: list[str] = []
+            missing_include = sorted(self.include_modules - seen_modules)
+            if missing_include:
+                policy_errors.append(
+                    f"--include-modules matched no discovered tests for: {', '.join(missing_include)}"
+                )
+            missing_exclude = sorted(self.exclude_modules - seen_modules)
+            if missing_exclude:
+                policy_errors.append(
+                    f"--exclude-modules matched no discovered tests for: {', '.join(missing_exclude)}"
+                )
+            if selected == 0:
+                if self.gpu_only:
+                    policy_errors.append(f"--gpu-only selected 0 GPU tests out of {total} discovered tests")
+                else:
+                    policy_errors.append(f"module filter selected 0 tests out of {total} discovered tests")
+            if policy_errors:
+                result = self._makeResult()
+                result.policy_errors.extend(policy_errors)
+                result.printErrors()
+                self.stream.writeln(f"FAILED (policy violations={len(policy_errors)})")
+                self.stream.flush()
+                return result
 
         return super().run(unittest.TestSuite(kept))
 
@@ -209,7 +260,25 @@ def main(argv: list[str] | None = None) -> None:
         action="store_true",
         help="Fail if any test skips for CUDA, GPU, or Triton without a GPU test decorator.",
     )
+    parser.add_argument(
+        "--include-modules",
+        action="append",
+        help="Comma-separated dotted module names to include.",
+    )
+    parser.add_argument(
+        "--exclude-modules",
+        action="append",
+        help="Comma-separated dotted module names to exclude.",
+    )
     opts, remaining = parser.parse_known_args(sys.argv[1:] if argv is None else argv)
+
+    try:
+        parsed_include = _parse_module_list(opts.include_modules)
+        parsed_exclude = _parse_module_list(opts.exclude_modules)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if parsed_include and parsed_exclude:
+        parser.error("--include-modules and --exclude-modules cannot be used together")
 
     if not remaining:
         args = ["discover", "-s", "vxpu/python", "-p", "*_test.py", "-v"]
@@ -222,6 +291,8 @@ def main(argv: list[str] | None = None) -> None:
         gpu_only = bool(opts.gpu_only)
         fail_on_skip = bool(opts.fail_on_skip)
         require_skipped_gpu = bool(opts.require_skipped_gpu)
+        include_modules = parsed_include
+        exclude_modules = parsed_exclude
 
     prog = unittest.TestProgram(
         module=None,

@@ -63,7 +63,7 @@ class TestutilTest(unittest.TestCase):
     """Verifies GPU test coverage completeness and negative runner policy paths."""
 
     def test_discovered_suite_has_no_gpu_coverage_gap(self) -> None:
-        """Verifies test-vxpu-python and test-vxpu-gpu cover 100% of discovered tests."""
+        """Verifies the CPU Python presubmits and test-vxpu-gpu cover 100% of discovered tests."""
         python_root = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
         suite = unittest.TestLoader().discover(start_dir=python_root, pattern="*_test.py", top_level_dir=python_root)
         failed_cls: object = getattr(unittest.loader, "_FailedTest", None)
@@ -156,6 +156,41 @@ class TestutilTest(unittest.TestCase):
             broken = run_case(broken_dir, "--gpu-only")
             self.assertNotEqual(broken.returncode, 0, broken.stdout + broken.stderr)
             self.assertIn("load failure(s) retained", broken.stdout + broken.stderr)
+            broken_mod = run_case(broken_dir, "--include-modules", "other_test")
+            self.assertNotEqual(broken_mod.returncode, 0, broken_mod.stdout + broken_mod.stderr)
+            self.assertIn("load failure(s) retained", broken_mod.stdout + broken_mod.stderr)
+
+            part_dir = os.path.join(tmp, "part")
+            os.makedirs(part_dir)
+            with open(os.path.join(part_dir, "alpha_test.py"), "w", encoding="utf-8") as f:
+                f.write(textwrap.dedent("""
+                    import unittest
+                    class AlphaTest(unittest.TestCase):
+                        def test_alpha(self) -> None:
+                            self.assertTrue(True)
+                """))
+            with open(os.path.join(part_dir, "beta_test.py"), "w", encoding="utf-8") as f:
+                f.write(textwrap.dedent("""
+                    import unittest
+                    class BetaTest(unittest.TestCase):
+                        def test_beta(self) -> None:
+                            self.assertTrue(True)
+                """))
+            inc = run_case(part_dir, "--include-modules", "alpha_test")
+            self.assertEqual(inc.returncode, 0, inc.stdout + inc.stderr)
+            self.assertIn("selected 1 of 2 discovered tests", inc.stdout + inc.stderr)
+            exc = run_case(part_dir, "--exclude-modules", "alpha_test")
+            self.assertEqual(exc.returncode, 0, exc.stdout + exc.stderr)
+            self.assertIn("selected 1 of 2 discovered tests", exc.stdout + exc.stderr)
+            missing_inc = run_case(part_dir, "--include-modules", "missing_test")
+            self.assertNotEqual(missing_inc.returncode, 0, missing_inc.stdout + missing_inc.stderr)
+            self.assertIn("matched no discovered tests", missing_inc.stdout + missing_inc.stderr)
+            missing_exc = run_case(part_dir, "--exclude-modules", "missing_test")
+            self.assertNotEqual(missing_exc.returncode, 0, missing_exc.stdout + missing_exc.stderr)
+            self.assertIn("matched no discovered tests", missing_exc.stdout + missing_exc.stderr)
+            both = run_case(part_dir, "--include-modules", "alpha_test", "--exclude-modules", "beta_test")
+            self.assertNotEqual(both.returncode, 0, both.stdout + both.stderr)
+            self.assertIn("cannot be used together", both.stdout + both.stderr)
 
 
 if __name__ == "__main__":
