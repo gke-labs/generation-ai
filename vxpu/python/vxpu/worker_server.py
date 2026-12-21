@@ -938,6 +938,32 @@ def _is_compiler_error(exc: Exception) -> bool:
     )
 
 
+_COMPILE_MODE_DEFAULT = ""
+_COMPILE_MODE_REDUCE_OVERHEAD = "reduce-overhead"
+_VALID_COMPILE_MODES = frozenset(
+    (_COMPILE_MODE_DEFAULT, "default", _COMPILE_MODE_REDUCE_OVERHEAD)
+)
+_CUDAGRAPH_LOCK = threading.Lock()
+
+
+def _normalize_compile_mode(raw: str) -> str:
+    """Validates and normalizes DefineFunctionRequest.compile_mode."""
+    if raw not in _VALID_COMPILE_MODES:
+        raise ValueError(
+            f"unsupported compile_mode {raw!r}; expected '', 'default', or 'reduce-overhead'"
+        )
+    return (
+        _COMPILE_MODE_REDUCE_OVERHEAD
+        if raw == _COMPILE_MODE_REDUCE_OVERHEAD
+        else _COMPILE_MODE_DEFAULT
+    )
+
+
+def _uses_inductor_cudagraphs(device: torch.device, compile_mode: str) -> bool:
+    """Reports whether device and compile_mode enable Inductor CUDA graphs."""
+    return device.type == "cuda" and compile_mode == _COMPILE_MODE_REDUCE_OVERHEAD
+
+
 @dataclass(frozen=True)
 class _CompiledOpGraph:
     """Result of compiling a DefineFunction op graph."""
@@ -946,6 +972,7 @@ class _CompiledOpGraph:
     backend: str
     forward_code: types.CodeType | None = None
     linecache_key: str | None = None
+    use_cudagraphs: bool = False
 
 
 def _new_aoti_package_map() -> OrderedDict[str, CompiledPackageFunction]:
@@ -965,6 +992,7 @@ class _CompiledGraphCacheEntry:
     backend: str
     forward_code: types.CodeType | None = None
     linecache_key: str | None = None
+    use_cudagraphs: bool = False
     define_aoti_dir: str = ""
     inductor_cache_dir: str = ""
     aoti_packages: OrderedDict[str, CompiledPackageFunction] = field(
@@ -1069,6 +1097,7 @@ def _build_compiled_graph_entry(
         backend=compiled_graph.backend,
         forward_code=compiled_graph.forward_code,
         linecache_key=compiled_graph.linecache_key,
+        use_cudagraphs=compiled_graph.use_cudagraphs,
         on_invalidate=on_invalidate,
         _holders=holders,
     )
@@ -1109,7 +1138,8 @@ class _CompiledGraphCache:
         backend = _compile_backend_for_device(device)
         if not fn.ops or not backend:
             return None
-        active_aoti_dir = define_aoti_dir if backend == "inductor" else ""
+        use_cudagraphs = _uses_inductor_cudagraphs(device, fn.compile_mode)
+        active_aoti_dir = define_aoti_dir if backend == "inductor" and not use_cudagraphs else ""
         key = _compiled_graph_cache_key(fn, device)
         if self._max_entries == 0:
             return _build_compiled_graph_entry(
@@ -1225,6 +1255,7 @@ class _CompiledFunction:
     input_alias_groups: tuple[frozenset[int], ...] = ()
     passthrough_input_slots: tuple[int, ...] = ()
     device: torch.device = field(default_factory=_default_cpu_device)
+    compile_mode: str = _COMPILE_MODE_DEFAULT
     _compiled_entry: _CompiledGraphCacheEntry | None = None
     _compiled_succeeded: bool = False
 
@@ -1258,6 +1289,7 @@ class _CompiledFunction:
         backend = _compile_backend_for_device(self.device)
         if not self.ops or not backend:
             return
+        use_cudagraphs = _uses_inductor_cudagraphs(self.device, self.compile_mode)
         self._compiled_entry = _build_compiled_graph_entry(
             self,
             self.device,
@@ -1265,7 +1297,7 @@ class _CompiledFunction:
             inductor_cache_dir=inductor_cache_dir,
             xla_cache_dir=xla_cache_dir,
             torchtpu_cache_dir=torchtpu_cache_dir,
-            active_aoti_dir=define_aoti_dir if backend == "inductor" else "",
+            active_aoti_dir=define_aoti_dir if backend == "inductor" and not use_cudagraphs else "",
         )
 
     def validate_inputs(
@@ -1423,6 +1455,7 @@ class _CompiledFunction:
                             entry.backend = compiled_graph.backend
                             entry.forward_code = compiled_graph.forward_code
                             entry.linecache_key = compiled_graph.linecache_key
+                            entry.use_cudagraphs = compiled_graph.use_cudagraphs
                         else:
                             self._detach_compiled_entry()
                             return execute_function(self, inputs)
@@ -1447,6 +1480,7 @@ class _CompiledFunction:
             return outputs
 
         use_xla_barrier = entry.backend == "openxla"
+        use_cudagraphs = entry.use_cudagraphs
 
         def _invoke(compiled: Callable[..., object]) -> object:
             # Materialize pending lazy XLA IR inputs before entering OpenXLA and
@@ -1455,7 +1489,26 @@ class _CompiledFunction:
             if use_xla_barrier:
                 xla_step_barrier(wait=False)
             with torch.no_grad():
-                out = compiled(*(e.tensor for e in inputs))
+                if use_cudagraphs:
+                    # Mark mutated buffers (such as StaticCache KV tensors) and
+                    # read-only weights with unguarded static addresses so
+                    # Inductor cudagraph_trees captures in-place mutations and
+                    # avoids duplicating read-only weights in the graph pool.
+                    for idx in self.mutates_input_slots:
+                        tensor = inputs[idx].tensor
+                        if getattr(tensor, "_dynamo_static_input_type", None) is None:
+                            torch._dynamo.mark_static_address(tensor, guard=False)  # pyright: ignore[reportPrivateUsage]
+                    for inp in inputs:
+                        if (
+                            inp.read_only
+                            and getattr(inp.tensor, "_dynamo_static_input_type", None) is None
+                        ):
+                            torch._dynamo.mark_static_address(inp.tensor, guard=False)  # pyright: ignore[reportPrivateUsage]
+                    with _CUDAGRAPH_LOCK:
+                        torch.compiler.cudagraph_mark_step_begin()
+                        out = compiled(*(e.tensor for e in inputs))
+                else:
+                    out = compiled(*(e.tensor for e in inputs))
             if use_xla_barrier:
                 xla_step_barrier(wait=False)
             return out
@@ -3433,6 +3486,7 @@ def compile_function(
     define_aoti_dir: str = "",
 ) -> _CompiledFunction:
     """Validates and compiles a DefineFunctionRequest into an executable op graph."""
+    compile_mode = _normalize_compile_mode(request.compile_mode)
     num_inputs = int(request.num_inputs)
     num_slots = num_inputs
     defined_at: dict[int, int] = {}
@@ -3581,6 +3635,7 @@ def compile_function(
         input_alias_groups=input_alias_groups,
         passthrough_input_slots=passthrough_inputs,
         device=device,
+        compile_mode=compile_mode,
     )
     if request.compile:
         fn.compile(
@@ -3663,10 +3718,12 @@ def _compiled_graph_cache_key(
 
     update_str(_compile_backend_for_device(device))
     prologue_fusion = _effective_inductor_prologue_fusion(
-        device, _inductor_compile_options(device)
+        device, _inductor_compile_options(device, fn.compile_mode)
     )
     if prologue_fusion is not None:
         hasher.update(b"P1" if prologue_fusion else b"P0")
+    if _uses_inductor_cudagraphs(device, fn.compile_mode):
+        hasher.update(b"CG1")
     hasher.update(struct.pack("!QQ", fn.num_inputs, len(fn.ops)))
     for op in fn.ops:
         update_str(op.op_name)
@@ -3949,18 +4006,28 @@ def _configure_inductor_cache(inductor_cache_dir: str) -> None:
 
 def _inductor_compile_options(
     device: torch.device,
+    compile_mode: str = _COMPILE_MODE_DEFAULT,
 ) -> dict[str, str | int | bool | Callable[..., object]] | None:
-    """Returns per-compile Inductor config overrides for device, or None.
+    """Returns per-compile Inductor config overrides for device and compile_mode, or None.
 
     On CUDA, enables prologue_fusion unless TORCHINDUCTOR_PROLOGUE_FUSION sets
-    an explicit override, matching compiled serving segments. Leaves CPU
-    compilation on Inductor's defaults.
+    an explicit override, matching compiled serving segments. When compile_mode
+    is "reduce-overhead" on CUDA, also enables Inductor CUDA graphs with
+    user-visible generation cloning so retained TensorTable outputs survive
+    subsequent calls. Leaves CPU compilation on Inductor's defaults.
     """
     if device.type != "cuda":
         return None
-    if plan.env_text("TORCHINDUCTOR_PROLOGUE_FUSION", "")[0]:
-        return None
-    return {"prologue_fusion": True}
+    options: dict[str, str | int | bool | Callable[..., object]] = {}
+    if not plan.env_text("TORCHINDUCTOR_PROLOGUE_FUSION", "")[0]:
+        options["prologue_fusion"] = True
+    if compile_mode == _COMPILE_MODE_REDUCE_OVERHEAD:
+        import torch._inductor.config as inductor_config
+
+        options["triton.cudagraphs"] = True
+        if hasattr(inductor_config.triton, "cudagraph_trees_generation_cloning"):
+            options["triton.cudagraph_trees_generation_cloning"] = "user_visible"
+    return options or None
 
 
 def _effective_inductor_prologue_fusion(
@@ -4010,16 +4077,18 @@ def _compile_op_graph(
 ) -> _CompiledOpGraph | None:
     """Compiles a DefineFunction op graph for CPU/CUDA Inductor, TorchTPU, or OpenXLA.
 
-    Uses Inductor without fixed-address CUDA graphs so dynamic tensor handles
-    never alias across calls. On CUDA, enables prologue_fusion via per-compile
-    options unless TORCHINDUCTOR_PROLOGUE_FUSION overrides it. Returns None on
-    compilation failure so CallFunction falls back cleanly to eager execution.
+    On CUDA, enables prologue_fusion via per-compile options unless
+    TORCHINDUCTOR_PROLOGUE_FUSION overrides it, and enables Inductor CUDA graphs
+    (triton.cudagraphs=True) when fn.compile_mode requests "reduce-overhead".
+    Returns None on compilation failure so CallFunction falls back cleanly to
+    eager execution.
     """
     if not fn.ops:
         return None
     backend_name = _compile_backend_for_device(device)
     if not backend_name:
         return None
+    use_cudagraphs = _uses_inductor_cudagraphs(device, fn.compile_mode)
     module: _OpGraphModule | None = None
     try:
         module = _build_op_graph_module(fn)
@@ -4031,7 +4100,7 @@ def _compile_op_graph(
             compiled = torchtpu_runtime.compile_module(module)
         else:
             _configure_inductor_cache(inductor_cache_dir)
-            compile_options = _inductor_compile_options(device)
+            compile_options = _inductor_compile_options(device, fn.compile_mode)
             if compile_options is not None:
                 compiled = torch.compile(
                     module, backend="inductor", fullgraph=True, options=compile_options
@@ -4054,6 +4123,7 @@ def _compile_op_graph(
             backend=backend_name,
             forward_code=forward_code,
             linecache_key=linecache_key,
+            use_cudagraphs=use_cudagraphs,
         )
     except Exception as exc:
         if module is not None:

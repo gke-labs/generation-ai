@@ -239,6 +239,7 @@ class _VxpuSession(Protocol):
         ops: Sequence[worker_pb2.FunctionOp],
         output_slots: Sequence[int],
         compile: bool = False,
+        compile_mode: str = "",
         slot_meta: Sequence[worker_pb2.SlotMeta] = (),
         provenance: worker_pb2.FunctionProvenance | None = None,
     ) -> _HandleLike: ...
@@ -945,6 +946,17 @@ class _ProvenanceInterpreter(torch.fx.Interpreter):
             self._lowerer.current_submodules = prev_submodules
 
 
+def _resolve_compile_mode(
+    mode: str | None, options: Mapping[str, object] | None
+) -> str:
+    """Maps torch.compile mode/options to DefineFunctionRequest.compile_mode."""
+    if mode == "reduce-overhead":
+        return "reduce-overhead"
+    if options is not None and bool(options.get("triton.cudagraphs", False)):
+        return "reduce-overhead"
+    return ""
+
+
 def _lower_graph(
     gm: torch.fx.GraphModule,
     example_inputs: Sequence[object],
@@ -956,6 +968,7 @@ def _lower_graph(
     allow_empty_ops: bool,
     fn_name: str,
     compile: bool = False,
+    compile_mode: str = "",
 ) -> _LoweredPlan | None:
     privateuse1 = not isinstance(session, remote.RemoteSession)
     placeholders = [n for n in gm.graph.nodes if n.op == "placeholder"]
@@ -1078,6 +1091,7 @@ def _lower_graph(
                 ops=fn_ops,
                 output_slots=output_slots,
                 compile=compile,
+                compile_mode=compile_mode,
                 slot_meta=slot_meta if any(m.dtype for m in slot_meta) else (),
                 provenance=lowerer.provenance.build(),
             )
@@ -1102,6 +1116,7 @@ def _compile_aot_subgraph(
     fn_name: str,
     *,
     compile: bool = False,
+    compile_mode: str = "",
 ) -> Callable[..., Any]:
     fallback = _make_aot_fallback(gm, session)
     expected_dev = "vxpu" if not isinstance(session, remote.RemoteSession) else "meta"
@@ -1111,7 +1126,7 @@ def _compile_aot_subgraph(
     plan = _lower_graph(
         gm, example_inputs, session, tensor_inputs,
         grad_enabled=False, meta_as_remote=isinstance(session, remote.RemoteSession),
-        allow_empty_ops=True, fn_name=fn_name, compile=compile,
+        allow_empty_ops=True, fn_name=fn_name, compile=compile, compile_mode=compile_mode,
     )
     if plan is None:
         return fallback
@@ -1124,12 +1139,17 @@ def _compile_aot(
     session: _CompileSession,
     *,
     compile: bool = False,
+    compile_mode: str = "",
 ) -> Callable[..., Any]:
     def _fw(sub_gm: torch.fx.GraphModule, sub_in: Sequence[object]) -> Callable[..., Any]:
-        return _compile_aot_subgraph(sub_gm, sub_in, session, "aot_forward", compile=compile)
+        return _compile_aot_subgraph(
+            sub_gm, sub_in, session, "aot_forward", compile=compile, compile_mode=compile_mode
+        )
 
     def _bw(sub_gm: torch.fx.GraphModule, sub_in: Sequence[object]) -> Callable[..., Any]:
-        return _compile_aot_subgraph(sub_gm, sub_in, session, "aot_backward", compile=compile)
+        return _compile_aot_subgraph(
+            sub_gm, sub_in, session, "aot_backward", compile=compile, compile_mode=compile_mode
+        )
 
     patch_config: Callable[..., contextlib.AbstractContextManager[None]] = getattr(functorch_config, "patch")
     try:
@@ -1150,6 +1170,7 @@ def _run_backend(
     example_inputs: Sequence[object],
     *,
     compile: bool,
+    compile_mode: str = "",
 ) -> Callable[..., Any]:
     session, tensor_inputs = _resolve_inputs(example_inputs, gm)
     if session is None:
@@ -1157,7 +1178,7 @@ def _run_backend(
     session.ensure_dynamo_callbacks()
     grad_enabled = torch.is_grad_enabled()
     if grad_enabled and any(t.requires_grad for _, t in tensor_inputs):
-        return _compile_aot(gm, example_inputs, session, compile=compile)
+        return _compile_aot(gm, example_inputs, session, compile=compile, compile_mode=compile_mode)
 
     plan = _lower_graph(
         gm,
@@ -1169,6 +1190,7 @@ def _run_backend(
         allow_empty_ops=False,
         fn_name="dynamo_graph",
         compile=compile,
+        compile_mode=compile_mode,
     )
     if plan is None:
         return gm.forward
@@ -1194,8 +1216,8 @@ def make_backend(
         mode: str | None = None,
         options: Mapping[str, object] | None = None,
     ) -> Callable[..., Any]:
-        del mode, options
-        return _run_backend(gm, example_inputs, compile=compile)
+        compile_mode = _resolve_compile_mode(mode, options) if compile else ""
+        return _run_backend(gm, example_inputs, compile=compile, compile_mode=compile_mode)
 
     return _backend
 
@@ -1226,8 +1248,12 @@ def compiled_backend(
     options: Mapping[str, object] | None = None,
 ) -> Callable[..., Any]:
     """Lowers a TorchDynamo FX GraphModule and requests worker-side Inductor or OpenXLA compilation."""
-    del mode, options
-    return _run_backend(gm, example_inputs, compile=True)
+    return _run_backend(
+        gm,
+        example_inputs,
+        compile=True,
+        compile_mode=_resolve_compile_mode(mode, options),
+    )
 
 
 def _graph_values(gm: torch.fx.GraphModule, example_inputs: Sequence[object]) -> Iterator[object]:
@@ -1304,7 +1330,12 @@ class _AutoRemoteBackend:
     ) -> Callable[..., Any]:
         kind = _classify_graph(gm, example_inputs, self._session)
         if kind == "remote":
-            return _run_backend(gm, example_inputs, compile=True)
+            return _run_backend(
+                gm,
+                example_inputs,
+                compile=True,
+                compile_mode=_resolve_compile_mode(mode, options),
+            )
         if kind == "empty":
             return gm.forward
         try:

@@ -36,6 +36,8 @@ from typing import Any, cast
 
 import grpc
 
+from vxpu import testutil
+
 
 class TestTorchVxpuPrototype(unittest.TestCase):
     """Runs torch_vxpu tests inside isolated subprocesses."""
@@ -73,6 +75,20 @@ class TestTorchVxpuPrototype(unittest.TestCase):
         if proc.returncode != 0:
             self.fail(
                 f"isolated torch_vxpu subprocess failed (rc={proc.returncode}):\n"
+                f"--- stdout ---\n{proc.stdout}\n--- stderr ---\n{proc.stderr}"
+            )
+
+    @testutil.requires_cuda
+    def test_torch_vxpu_static_cache_reduce_overhead_cuda(self) -> None:
+        proc = subprocess.run(
+            [sys.executable, os.path.abspath(__file__), "--run-cuda-suite"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            self.fail(
+                f"isolated torch_vxpu CUDA subprocess failed (rc={proc.returncode}):\n"
                 f"--- stdout ---\n{proc.stdout}\n--- stderr ---\n{proc.stderr}"
             )
 
@@ -2428,16 +2444,35 @@ def _run_in_subprocess() -> int:
                     def decorated(t: torch.Tensor) -> torch.Tensor:
                         return torch.tanh(t - 0.5)
 
-                    for fn_call, expected_compiles, target in (
-                        (torch.compile(affine, backend="inductor", mode="reduce-overhead"), [True], want),
-                        (torch.compile(affine, backend="inductor", options={"fallback_random": True}), [True], want),
-                        (decorated, [True], torch.tanh(x_cpu - 0.5)),
-                        (torch.compile(affine, backend="eager"), [], want),
-                        (torch.compile(affine, backend=remote_compile.backend), [False], want),
+                    for fn_call, expected_compiles, expected_modes, target in (
+                        (
+                            torch.compile(affine, backend="inductor", mode="reduce-overhead"),
+                            [True],
+                            ["reduce-overhead"],
+                            want,
+                        ),
+                        (
+                            torch.compile(affine, backend="inductor", options={"triton.cudagraphs": True}),
+                            [True],
+                            ["reduce-overhead"],
+                            want,
+                        ),
+                        (
+                            torch.compile(affine, backend="inductor", options={"fallback_random": True}),
+                            [True],
+                            [""],
+                            want,
+                        ),
+                        (decorated, [True], ["reduce-overhead"], torch.tanh(x_cpu - 0.5)),
+                        (torch.compile(affine, backend="eager"), [], [], want),
+                        (torch.compile(affine, backend=remote_compile.backend), [False], [""], want),
                     ):
                         self.servicer.reset_counts()
                         out: torch.Tensor = cast(Any, fn_call)(x_vx)
                         self.assertEqual(self.servicer.define_compiles, expected_compiles)
+                        self.assertEqual(
+                            [r.compile_mode for r in self.servicer.define_requests], expected_modes
+                        )
                         self.assertTrue(torch.allclose(out.cpu(), target, atol=1e-5, rtol=1e-5))
             finally:
                 torch_vxpu.disconnect()
@@ -2497,6 +2532,7 @@ def _run_in_subprocess() -> int:
                 self.assertEqual((self.servicer.define_compiles, self.servicer.total_fn_calls()), ([True], 3))
                 self.assertEqual(len(self.servicer.define_requests), 1)
                 def_req = self.servicer.define_requests[0]
+                self.assertEqual(def_req.compile_mode, "reduce-overhead")
                 self.assertTrue(def_req.HasField("provenance"))
                 self.assertTrue(
                     {"LlamaAttention", "LlamaMLP", "Linear"}.issubset(
@@ -2574,6 +2610,106 @@ def _run_in_subprocess() -> int:
                         self.assertFalse(vx._valid_auto_compile_criteria({key: dynamic_cache}, gen_cfg))
 
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(_IsolatedSuite)
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    return 0 if result.wasSuccessful() else 1
+
+
+def _run_cuda_in_subprocess() -> int:
+    import torch
+    from torch._dynamo.utils import counters
+    import torch._inductor.utils as inductor_utils
+    from transformers import LlamaConfig, LlamaForCausalLM
+
+    import torch_vxpu
+    from vxpu import worker_pb2, worker_pb2_grpc, worker_server
+
+    class _CudaDefineServicer(worker_server.TensorWorkerServicer):
+        def __init__(self) -> None:
+            super().__init__(default_device="cuda", keep_alive_s=0)
+            self.define_requests: list[worker_pb2.DefineFunctionRequest] = []
+
+        def DefineFunction(
+            self,
+            request: worker_pb2.DefineFunctionRequest,
+            context: grpc.ServicerContext,
+        ) -> worker_pb2.DefineFunctionResponse:
+            self.define_requests.append(request)
+            return super().DefineFunction(request, context)
+
+    class _IsolatedCudaSuite(unittest.TestCase):
+        def test_hf_generate_static_cache_reduce_overhead_cuda_parity(self) -> None:
+            torch.compiler.reset()
+            inductor_utils.clear_caches()
+            counters.clear()
+
+            servicer = _CudaDefineServicer()
+            server = grpc.server(futures.ThreadPoolExecutor(max_workers=4))
+            worker_pb2_grpc.add_TensorWorkerServicer_to_server(servicer, server)
+            port = server.add_insecure_port("127.0.0.1:0")
+            server.start()
+            try:
+                seed_fn: Any = getattr(torch, "manual_seed")
+                seed_fn(0)
+                cfg: Any = LlamaConfig(
+                    vocab_size=32,
+                    hidden_size=32,
+                    intermediate_size=64,
+                    num_hidden_layers=2,
+                    num_attention_heads=4,
+                    num_key_value_heads=2,
+                    max_position_embeddings=32,
+                    pad_token_id=0,
+                    eos_token_id=31,
+                )
+                ref_mod: Any = LlamaForCausalLM(cfg)
+                ref: Any = ref_mod.to(dtype=torch.float32, device="cuda").eval()
+                vx_mod: Any = LlamaForCausalLM(cfg)
+                vx: Any = vx_mod.to(dtype=torch.float32).eval()
+                vx.load_state_dict({k: v.cpu() for k, v in ref.state_dict().items()})
+
+                batch_ids = torch.tensor([[0, 0, 1, 5, 9], [1, 7, 11, 13, 17]], dtype=torch.long)
+                batch_mask = torch.tensor([[0, 0, 1, 1, 1], [1, 1, 1, 1, 1]], dtype=torch.long)
+                ref_out: Any = ref.generate(
+                    batch_ids.cuda(),
+                    attention_mask=batch_mask.cuda(),
+                    max_new_tokens=6,
+                    do_sample=False,
+                    output_scores=True,
+                    return_dict_in_generate=True,
+                )
+
+                with torch_vxpu.connect(f"127.0.0.1:{port}", device="cuda", timeout=120.0):
+                    vx.to("vxpu")
+                    vx_ids, vx_mask = batch_ids.to("vxpu"), batch_mask.to("vxpu")
+                    torch_vxpu.synchronize()
+                    vx_out: Any = vx.generate(
+                        vx_ids,
+                        attention_mask=vx_mask,
+                        max_new_tokens=6,
+                        cache_implementation="static",
+                        do_sample=False,
+                        output_scores=True,
+                        return_dict_in_generate=True,
+                    )
+                    vx_seq: torch.Tensor = vx_out.sequences.cpu()
+                    ref_seq: torch.Tensor = ref_out.sequences.cpu()
+                    self.assertTrue(torch.equal(vx_seq, ref_seq))
+                    self.assertEqual(len(servicer.define_requests), 1)
+                    self.assertTrue(servicer.define_requests[0].compile)
+                    self.assertEqual(servicer.define_requests[0].compile_mode, "reduce-overhead")
+                    vx_scores: Sequence[torch.Tensor] = vx_out.scores
+                    ref_scores: Sequence[torch.Tensor] = ref_out.scores
+                    self.assertEqual(len(vx_scores), len(ref_scores))
+                    for vx_score, ref_score in zip(vx_scores, ref_scores, strict=True):
+                        torch.testing.assert_close(vx_score.cpu(), ref_score.cpu(), atol=1e-4, rtol=1e-4)
+                    self.assertEqual(counters["inductor"]["cudagraph_skips"], 0)
+            finally:
+                torch.compiler.reset()
+                inductor_utils.clear_caches()
+                server.stop(grace=1)
+                servicer.close()
+
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(_IsolatedCudaSuite)
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     return 0 if result.wasSuccessful() else 1
 
@@ -2660,6 +2796,8 @@ def _run_benchmarks() -> int:
 if __name__ == "__main__":
     if "--run-suite" in sys.argv:
         sys.exit(_run_in_subprocess())
+    if "--run-cuda-suite" in sys.argv:
+        sys.exit(_run_cuda_in_subprocess())
     if "--benchmark" in sys.argv:
         sys.exit(_run_benchmarks())
     unittest.main()

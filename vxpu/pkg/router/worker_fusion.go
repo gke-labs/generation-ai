@@ -299,7 +299,8 @@ func rebuildFusedFunction(req *pb.DefineFunctionRequest, opStart []int, removed 
 	return &pb.DefineFunctionRequest{
 		SessionId: req.GetSessionId(), Name: req.GetName(), NumInputs: req.GetNumInputs(),
 		Ops: newOps, OutputSlots: newOutputs, Compile: req.GetCompile(), SlotMeta: newMeta,
-		Provenance: proto.CloneOf(req.GetProvenance()),
+		Provenance:  proto.CloneOf(req.GetProvenance()),
+		CompileMode: req.GetCompileMode(),
 	}, len(fusedAt)
 }
 

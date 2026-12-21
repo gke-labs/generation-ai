@@ -603,6 +603,13 @@ message DefineFunctionRequest {
   // INVALID_ARGUMENT, but treats provenance as advisory metadata that does not
   // affect CallFunction execution or compiled-graph cache keys.
   FunctionProvenance provenance = 8;
+  // CompileMode selects optional worker-side compilation behavior when Compile
+  // is true. Supported values are "" and "default" for standard compilation,
+  // and "reduce-overhead" to enable PyTorch Inductor CUDA graphs on CUDA
+  // workers. Non-CUDA workers ignore "reduce-overhead" and keep their standard
+  // compilation behavior. TensorWorker rejects unknown values with
+  // INVALID_ARGUMENT.
+  string compile_mode = 9;
 }
 
 // DefineFunctionResponse returns the handle and signature of a defined function.

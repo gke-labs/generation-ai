@@ -332,3 +332,21 @@ func TestRewriteDefineFunction_PreservesProvenance(t *testing.T) {
 		t.Fatalf("invalid provenance fused=%d, want 0 and untouched request", fusedBad)
 	}
 }
+
+func TestRewriteDefineFunction_PreservesCompileMode(t *testing.T) {
+	req := baseAddRMSNormReq()
+	req.Compile = true
+	req.CompileMode = "reduce-overhead"
+	orig := proto.CloneOf(req)
+
+	got, fused := rewriteDefineFunction(req, "cuda:0")
+	if fused != 1 {
+		t.Fatalf("fused = %d, want 1", fused)
+	}
+	if !proto.Equal(req, orig) {
+		t.Fatalf("rewriteDefineFunction mutated caller request")
+	}
+	if got.GetCompileMode() != "reduce-overhead" {
+		t.Fatalf("CompileMode = %q, want %q", got.GetCompileMode(), "reduce-overhead")
+	}
+}

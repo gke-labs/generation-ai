@@ -1086,9 +1086,21 @@ device with PyTorch Inductor on CUDA or CPU, or with OpenXLA on XLA/TPU. On
 CUDA, the worker passes `prologue_fusion=True` in per-compile `torch.compile`
 options unless `TORCHINDUCTOR_PROLOGUE_FUSION` sets an explicit override. That
 folds dequantization into GEMM operand loads for logical quantized op graphs
-without altering CPU or XLA/TPU compilation. `TensorWorkerServicer` caches
-compiled op graphs across sessions in a bounded LRU cache keyed by device,
-effective Inductor `prologue_fusion` setting, and a canonical digest of the
+without altering CPU or XLA/TPU compilation. Callers can set
+`DefineFunctionRequest.compile_mode` to `"reduce-overhead"` to enable
+TorchInductor CUDA graphs on CUDA workers, or leave it empty or set it to
+`"default"` for standard compilation. `TensorWorker` rejects any other value
+with `INVALID_ARGUMENT`. On CUDA, `"reduce-overhead"` sets
+`triton.cudagraphs=True` with user-visible generation cloning and bypasses
+AOTInductor `.pt2` packaging so repeated calls replay through Inductor
+`cudagraph_trees`. Before each CUDA-graphed invocation, the worker marks mutated
+inputs such as `StaticCache` KV buffers and read-only weights as unguarded
+static addresses and calls `torch.compiler.cudagraph_mark_step_begin()`. This
+keeps retained `TensorTable` outputs and in-place mutations safe across calls.
+Non-CUDA workers ignore `"reduce-overhead"` and keep their standard compilation
+behavior. `TensorWorkerServicer` caches compiled op graphs across sessions in a
+bounded LRU cache keyed by device, effective Inductor `prologue_fusion` setting,
+whether Inductor CUDA graphs are enabled, and a canonical digest of the
 validated op graph. The digest excludes `session_id` and function `name` so
 sessions running identical graphs share one compiled callable. Each cached entry
 serializes its first cold invocation under a per-entry lock so concurrent
