@@ -21,6 +21,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -390,6 +391,249 @@ func (w *fakeTensorWorker) Sync(_ context.Context, req *pb.SyncRequest) (*pb.Syn
 	}
 	w.syncWaits = append(w.syncWaits, waitCopy)
 	return &pb.SyncResponse{}, nil
+}
+
+func (w *fakeTensorWorker) TensorStream(stream grpc.BidiStreamingServer[pb.StreamRequest, pb.StreamResponse]) error {
+	const clientHandleMin = uint64(1) << 63
+	sendErr := func(frameIdx, reqID uint64, code codes.Code, msg string) error {
+		return stream.Send(&pb.StreamResponse{
+			Frame: &pb.StreamResponse_ErrorReply{
+				ErrorReply: &pb.StreamErrorReply{
+					RequestId:  reqID,
+					FrameIndex: frameIdx,
+					Code:       int32(code),
+					Message:    msg,
+				},
+			},
+		})
+	}
+
+	first, err := stream.Recv()
+	if errors.Is(err, io.EOF) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	open := first.GetOpenStream()
+	if open == nil {
+		return sendErr(0, 0, codes.InvalidArgument, "first TensorStream frame must be open_stream")
+	}
+	sid := open.GetSessionId()
+	w.mu.Lock()
+	if recErr := w.recordCallLocked("TensorStream"); recErr != nil {
+		w.mu.Unlock()
+		return recErr
+	}
+	sess, ok := w.sessions[sid]
+	if !ok {
+		w.mu.Unlock()
+		return sendErr(0, 0, codes.NotFound, fmt.Sprintf("session %q not found", sid))
+	}
+	device := sess.device
+	w.mu.Unlock()
+
+	if err := stream.Send(&pb.StreamResponse{
+		Frame: &pb.StreamResponse_StreamOpened{
+			StreamOpened: &pb.StreamOpened{SessionId: sid, Device: device},
+		},
+	}); err != nil {
+		return err
+	}
+
+	interned := make(map[uint32]string)
+	runFakeOp := func(sess *fakeWorkerSession, op *pb.StreamRunOp) (codes.Code, string) {
+		var opName string
+		switch tgt := op.GetTarget().(type) {
+		case *pb.StreamRunOp_OpId:
+			name, exists := interned[tgt.OpId]
+			if !exists {
+				return codes.InvalidArgument, fmt.Sprintf("unknown interned op_id %d", tgt.OpId)
+			}
+			opName = name
+		case *pb.StreamRunOp_Op:
+			opName = tgt.Op
+		default:
+			return codes.InvalidArgument, "StreamRunOp requires op_id or op"
+		}
+		for _, h := range op.GetFreeHandles() {
+			delete(sess.tensors, h)
+		}
+		if opName != "aten.add.Tensor" {
+			return codes.InvalidArgument, fmt.Sprintf("unsupported fake op %q", opName)
+		}
+		if len(op.GetArgs()) != 2 {
+			return codes.InvalidArgument, "aten.add.Tensor requires 2 args"
+		}
+		a, okA := sess.tensors[op.GetArgs()[0].GetTensorHandle()]
+		b, okB := sess.tensors[op.GetArgs()[1].GetTensorHandle()]
+		if !okA || !okB {
+			return codes.NotFound, "input tensor handle not found"
+		}
+		aVals := decodeFloat32Slice(a.data)
+		bVals := decodeFloat32Slice(b.data)
+		outVals := make([]float32, len(aVals))
+		for i := range outVals {
+			outVals[i] = aVals[i] + bVals[i]
+		}
+		if len(op.GetOutputHandles()) == 0 {
+			return codes.OK, ""
+		}
+		if len(op.GetOutputHandles()) != 1 {
+			return codes.InvalidArgument, "expected 1 output handle"
+		}
+		h := op.GetOutputHandles()[0]
+		if h < clientHandleMin {
+			return codes.InvalidArgument, fmt.Sprintf("output handle %d must be >= 2^63", h)
+		}
+		if _, exists := sess.tensors[h]; exists {
+			return codes.InvalidArgument, fmt.Sprintf("output handle %d already exists", h)
+		}
+		sess.tensors[h] = fakeTensor{
+			shape: append([]int64(nil), a.shape...),
+			dtype: a.dtype,
+			data:  encodeFloat32Slice(outVals),
+		}
+		return codes.OK, ""
+	}
+
+	for frameIdx := uint64(1); ; frameIdx++ {
+		req, recvErr := stream.Recv()
+		if errors.Is(recvErr, io.EOF) {
+			return nil
+		}
+		if recvErr != nil {
+			return recvErr
+		}
+		switch f := req.GetFrame().(type) {
+		case *pb.StreamRequest_OpenStream:
+			return sendErr(frameIdx, 0, codes.InvalidArgument, "open_stream may only be sent as the first frame")
+		case *pb.StreamRequest_InternOp:
+			if f.InternOp.GetOpId() == 0 || f.InternOp.GetOpName() == "" {
+				return sendErr(frameIdx, 0, codes.InvalidArgument, "invalid intern_op")
+			}
+			interned[f.InternOp.GetOpId()] = f.InternOp.GetOpName()
+		case *pb.StreamRequest_PutTensor:
+			h := f.PutTensor.GetHandle()
+			if h < clientHandleMin {
+				return sendErr(frameIdx, 0, codes.InvalidArgument, fmt.Sprintf("handle %d must be >= 2^63", h))
+			}
+			w.mu.Lock()
+			sess, ok := w.sessions[sid]
+			if !ok {
+				w.mu.Unlock()
+				return sendErr(frameIdx, 0, codes.NotFound, fmt.Sprintf("session %q not found", sid))
+			}
+			if _, exists := sess.tensors[h]; exists {
+				w.mu.Unlock()
+				return sendErr(frameIdx, 0, codes.InvalidArgument, fmt.Sprintf("handle %d already exists", h))
+			}
+			sess.tensors[h] = fakeTensor{
+				shape: append([]int64(nil), f.PutTensor.GetShape()...),
+				dtype: f.PutTensor.GetDtype(),
+				data:  append([]byte(nil), f.PutTensor.GetData()...),
+			}
+			w.mu.Unlock()
+		case *pb.StreamRequest_RunOp:
+			w.mu.Lock()
+			sess, ok := w.sessions[sid]
+			if !ok {
+				w.mu.Unlock()
+				return sendErr(frameIdx, 0, codes.NotFound, fmt.Sprintf("session %q not found", sid))
+			}
+			code, msg := runFakeOp(sess, f.RunOp)
+			w.mu.Unlock()
+			if code != codes.OK {
+				return sendErr(frameIdx, 0, code, msg)
+			}
+		case *pb.StreamRequest_RunOpsBatch:
+			w.mu.Lock()
+			sess, ok := w.sessions[sid]
+			if !ok {
+				w.mu.Unlock()
+				return sendErr(frameIdx, 0, codes.NotFound, fmt.Sprintf("session %q not found", sid))
+			}
+			var failCode codes.Code
+			var failMsg string
+			for _, op := range f.RunOpsBatch.GetOps() {
+				if c, m := runFakeOp(sess, op); c != codes.OK {
+					failCode, failMsg = c, m
+					break
+				}
+			}
+			if failCode == codes.OK {
+				for _, h := range f.RunOpsBatch.GetFreeHandles() {
+					delete(sess.tensors, h)
+				}
+			}
+			w.mu.Unlock()
+			if failCode != codes.OK {
+				return sendErr(frameIdx, 0, failCode, failMsg)
+			}
+		case *pb.StreamRequest_FreeHandles:
+			w.mu.Lock()
+			sess, ok := w.sessions[sid]
+			if !ok {
+				w.mu.Unlock()
+				return sendErr(frameIdx, 0, codes.NotFound, fmt.Sprintf("session %q not found", sid))
+			}
+			for _, h := range f.FreeHandles.GetHandles() {
+				delete(sess.tensors, h)
+			}
+			w.mu.Unlock()
+		case *pb.StreamRequest_GetTensor:
+			reqID := f.GetTensor.GetRequestId()
+			w.mu.Lock()
+			sess, ok := w.sessions[sid]
+			if !ok {
+				w.mu.Unlock()
+				return sendErr(frameIdx, reqID, codes.NotFound, fmt.Sprintf("session %q not found", sid))
+			}
+			t, exists := sess.tensors[f.GetTensor.GetHandle()]
+			w.mu.Unlock()
+			if !exists {
+				return sendErr(frameIdx, reqID, codes.NotFound, fmt.Sprintf("tensor handle %d not found", f.GetTensor.GetHandle()))
+			}
+			if err := stream.Send(&pb.StreamResponse{
+				Frame: &pb.StreamResponse_GetTensorReply{
+					GetTensorReply: &pb.StreamGetTensorReply{
+						RequestId: reqID,
+						Tensor: &pb.TensorMeta{
+							Handle: f.GetTensor.GetHandle(),
+							Shape:  t.shape,
+							Dtype:  t.dtype,
+						},
+						Data: t.data,
+					},
+				},
+			}); err != nil {
+				return err
+			}
+		case *pb.StreamRequest_Sync:
+			reqID := f.Sync.GetRequestId()
+			w.mu.Lock()
+			if _, ok := w.sessions[sid]; !ok {
+				w.mu.Unlock()
+				return sendErr(frameIdx, reqID, codes.NotFound, fmt.Sprintf("session %q not found", sid))
+			}
+			var waitCopy *bool
+			if f.Sync.Wait != nil {
+				v := *f.Sync.Wait
+				waitCopy = &v
+			}
+			w.syncWaits = append(w.syncWaits, waitCopy)
+			w.mu.Unlock()
+			if err := stream.Send(&pb.StreamResponse{
+				Frame: &pb.StreamResponse_SyncReply{
+					SyncReply: &pb.StreamSyncReply{RequestId: reqID},
+				},
+			}); err != nil {
+				return err
+			}
+		default:
+			return sendErr(frameIdx, 0, codes.InvalidArgument, "unsupported stream frame")
+		}
+	}
 }
 
 func (w *fakeTensorWorker) DefineFunction(_ context.Context, req *pb.DefineFunctionRequest) (*pb.DefineFunctionResponse, error) {
@@ -3506,5 +3750,274 @@ func TestTensorWorker_RunOpsForwarding(t *testing.T) {
 	}
 	if _, ok := srv.workerSessions.Get(sid); !ok {
 		t.Fatalf("router evicted session %q on RunOps handle NotFound", sid)
+	}
+}
+
+func TestTensorWorker_TensorStreamProxy(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	worker := newFakeTensorWorker()
+	workerAddr := startFakeWorkerServer(t, worker)
+
+	agentSrv := &fakeAgent{endpoint: workerAddr}
+	agentAddr := startAgent(t, agentSrv)
+
+	srv := NewServer(nil, "", "", "")
+	srv.UseLocalAgent(agentAddr)
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	srv.workerSessionNow = func() time.Time { return now }
+	client := startRouterGRPC(t, srv)
+
+	sess, err := client.CreateSession(ctx, &pb.CreateSessionRequest{Device: "cpu"})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	sid := sess.GetSessionId()
+
+	const (
+		hA   uint64 = (1 << 63) + 1
+		hB   uint64 = (1 << 63) + 2
+		hC   uint64 = (1 << 63) + 3
+		hOut uint64 = (1 << 63) + 4
+	)
+
+	// Pipeline OpenStream, InternOp, PutTensor, RunOp, RunOpsBatch, FreeHandles, Sync, GetTensor.
+	now = now.Add(5 * time.Minute)
+	stream, err := client.TensorStream(ctx)
+	if err != nil {
+		t.Fatalf("TensorStream: %v", err)
+	}
+	frames := []*pb.StreamRequest{
+		{Frame: &pb.StreamRequest_OpenStream{OpenStream: &pb.StreamOpen{SessionId: sid}}},
+		{Frame: &pb.StreamRequest_InternOp{InternOp: &pb.StreamInternOp{OpId: 1, OpName: "aten.add.Tensor"}}},
+		{Frame: &pb.StreamRequest_PutTensor{PutTensor: &pb.StreamPutTensor{
+			Handle: hA, Shape: []int64{3}, Dtype: "float32", Data: encodeFloat32Slice([]float32{1, 2, 3}),
+		}}},
+		{Frame: &pb.StreamRequest_PutTensor{PutTensor: &pb.StreamPutTensor{
+			Handle: hB, Shape: []int64{3}, Dtype: "float32", Data: encodeFloat32Slice([]float32{10, 20, 30}),
+		}}},
+		{Frame: &pb.StreamRequest_RunOp{RunOp: &pb.StreamRunOp{
+			Target: &pb.StreamRunOp_OpId{OpId: 1},
+			Args: []*pb.OpArg{
+				{Kind: &pb.OpArg_TensorHandle{TensorHandle: hA}},
+				{Kind: &pb.OpArg_TensorHandle{TensorHandle: hB}},
+			},
+			OutputHandles: []uint64{hC},
+		}}},
+		{Frame: &pb.StreamRequest_RunOpsBatch{RunOpsBatch: &pb.StreamRunOpsBatch{
+			Ops: []*pb.StreamRunOp{{
+				Target: &pb.StreamRunOp_OpId{OpId: 1},
+				Args: []*pb.OpArg{
+					{Kind: &pb.OpArg_TensorHandle{TensorHandle: hC}},
+					{Kind: &pb.OpArg_TensorHandle{TensorHandle: hA}},
+				},
+				OutputHandles: []uint64{hOut},
+			}},
+			FreeHandles: []uint64{hB},
+		}}},
+		{Frame: &pb.StreamRequest_FreeHandles{FreeHandles: &pb.StreamFreeHandles{Handles: []uint64{hC}}}},
+		{Frame: &pb.StreamRequest_Sync{Sync: &pb.StreamSync{RequestId: 41, Wait: proto.Bool(true)}}},
+		{Frame: &pb.StreamRequest_GetTensor{GetTensor: &pb.StreamGetTensor{RequestId: 42, Handle: hOut}}},
+	}
+	for i, f := range frames {
+		if err := stream.Send(f); err != nil {
+			t.Fatalf("Send(frame %d): %v", i, err)
+		}
+	}
+	if err := stream.CloseSend(); err != nil {
+		t.Fatalf("CloseSend: %v", err)
+	}
+
+	resp0, err := stream.Recv()
+	if err != nil {
+		t.Fatalf("Recv(StreamOpened): %v", err)
+	}
+	opened := resp0.GetStreamOpened()
+	if opened == nil || opened.GetSessionId() != sid || opened.GetDevice() != "cpu" {
+		t.Fatalf("StreamOpened = %v, want session=%q device=cpu", resp0, sid)
+	}
+
+	resp1, err := stream.Recv()
+	if err != nil {
+		t.Fatalf("Recv(SyncReply): %v", err)
+	}
+	if syncReply := resp1.GetSyncReply(); syncReply == nil || syncReply.GetRequestId() != 41 {
+		t.Fatalf("SyncReply = %v, want request_id=41", resp1)
+	}
+
+	resp2, err := stream.Recv()
+	if err != nil {
+		t.Fatalf("Recv(GetTensorReply): %v", err)
+	}
+	getReply := resp2.GetGetTensorReply()
+	if getReply == nil || getReply.GetRequestId() != 42 || getReply.GetTensor().GetHandle() != hOut {
+		t.Fatalf("GetTensorReply = %v, want request_id=42 handle=%d", resp2, hOut)
+	}
+	gotVals := decodeFloat32Slice(getReply.GetData())
+	wantVals := []float32{12, 24, 36}
+	for i, want := range wantVals {
+		if gotVals[i] != want {
+			t.Fatalf("got[%d] = %v, want %v (all=%v)", i, gotVals[i], want, gotVals)
+		}
+	}
+	if resp3, err := stream.Recv(); !errors.Is(err, io.EOF) {
+		t.Fatalf("expected EOF after stream close, got resp=%v err=%v", resp3, err)
+	}
+	if afterTouch, ok := srv.workerSessions.Get(sid); !ok || !afterTouch.lastUsed().Equal(now) {
+		t.Fatalf("session activity not touched after TensorStream: got=%v want=%v ok=%v", afterTouch.lastUsed(), now, ok)
+	}
+
+	// Second OpenStream mid-stream is rejected without switching sessions.
+	dupOpen, err := client.TensorStream(ctx)
+	if err != nil {
+		t.Fatalf("TensorStream(dup open): %v", err)
+	}
+	if err := dupOpen.Send(&pb.StreamRequest{
+		Frame: &pb.StreamRequest_OpenStream{OpenStream: &pb.StreamOpen{SessionId: sid}},
+	}); err != nil {
+		t.Fatalf("Send(OpenStream): %v", err)
+	}
+	if resp, err := dupOpen.Recv(); err != nil || resp.GetStreamOpened() == nil {
+		t.Fatalf("Recv(StreamOpened) = (%v, %v)", resp, err)
+	}
+	if err := dupOpen.Send(&pb.StreamRequest{
+		Frame: &pb.StreamRequest_OpenStream{OpenStream: &pb.StreamOpen{SessionId: "other-session"}},
+	}); err != nil {
+		t.Fatalf("Send(second OpenStream): %v", err)
+	}
+	errResp, err := dupOpen.Recv()
+	if err != nil {
+		t.Fatalf("Recv(dup open ErrorReply): %v", err)
+	}
+	if er := errResp.GetErrorReply(); er == nil || codes.Code(er.GetCode()) != codes.InvalidArgument || er.GetFrameIndex() != 1 {
+		t.Fatalf("dup open ErrorReply = %v, want InvalidArgument at frame 1", errResp)
+	}
+	if _, err := dupOpen.Recv(); !errors.Is(err, io.EOF) {
+		t.Fatalf("expected EOF after dup open ErrorReply, got %v", err)
+	}
+
+	// Routed serving session IDs ("modelKey:backendSessionID") rewrite OpenStream/StreamOpened cleanly.
+	worker.addManagedSession("srv-1", "cpu", map[uint64]fakeTensor{
+		1: {shape: []int64{2}, dtype: "float32", data: encodeFloat32Slice([]float32{7, 8})},
+	})
+	srv.mu.Lock()
+	srv.keyModel["srv-key"] = modelRef{Model: "org/srv"}
+	srv.mu.Unlock()
+	srv.setModelStanding("srv-key", standingPassed, nil)
+	srv.placedExternally("srv-key", workerAddr)
+
+	servingStream, err := client.TensorStream(ctx)
+	if err != nil {
+		t.Fatalf("TensorStream(serving): %v", err)
+	}
+	routedSID := "srv-key:srv-1"
+	if err := servingStream.Send(&pb.StreamRequest{
+		Frame: &pb.StreamRequest_OpenStream{OpenStream: &pb.StreamOpen{SessionId: routedSID}},
+	}); err != nil {
+		t.Fatalf("Send(serving OpenStream): %v", err)
+	}
+	if err := servingStream.Send(&pb.StreamRequest{
+		Frame: &pb.StreamRequest_GetTensor{GetTensor: &pb.StreamGetTensor{RequestId: 7, Handle: 1}},
+	}); err != nil {
+		t.Fatalf("Send(serving GetTensor): %v", err)
+	}
+	if err := servingStream.CloseSend(); err != nil {
+		t.Fatalf("CloseSend(serving): %v", err)
+	}
+	srvResp0, err := servingStream.Recv()
+	if err != nil {
+		t.Fatalf("Recv(serving StreamOpened): %v", err)
+	}
+	if gotSID := srvResp0.GetStreamOpened().GetSessionId(); gotSID != routedSID {
+		t.Fatalf("serving StreamOpened.SessionId = %q, want %q", gotSID, routedSID)
+	}
+	srvResp1, err := servingStream.Recv()
+	if err != nil {
+		t.Fatalf("Recv(serving GetTensorReply): %v", err)
+	}
+	if got := decodeFloat32Slice(srvResp1.GetGetTensorReply().GetData()); len(got) != 2 || got[0] != 7 || got[1] != 8 {
+		t.Fatalf("serving GetTensor values = %v, want [7 8]", got)
+	}
+	if _, err := servingStream.Recv(); !errors.Is(err, io.EOF) {
+		t.Fatalf("expected EOF after serving stream close, got %v", err)
+	}
+
+	// Non-OpenStream first frame returns ErrorReply(frame_index=0, InvalidArgument) and closes cleanly.
+	badFirst, err := client.TensorStream(ctx)
+	if err != nil {
+		t.Fatalf("TensorStream(bad first): %v", err)
+	}
+	if err := badFirst.Send(&pb.StreamRequest{
+		Frame: &pb.StreamRequest_Sync{Sync: &pb.StreamSync{RequestId: 1}},
+	}); err != nil {
+		t.Fatalf("Send(bad first): %v", err)
+	}
+	errResp, err = badFirst.Recv()
+	if err != nil {
+		t.Fatalf("Recv(bad first): %v", err)
+	}
+	if er := errResp.GetErrorReply(); er == nil || codes.Code(er.GetCode()) != codes.InvalidArgument || er.GetFrameIndex() != 0 {
+		t.Fatalf("bad first ErrorReply = %v, want InvalidArgument at frame 0", errResp)
+	}
+	if _, err := badFirst.Recv(); !errors.Is(err, io.EOF) {
+		t.Fatalf("expected EOF after ErrorReply, got %v", err)
+	}
+
+	// Missing tensor handle mid-stream returns ErrorReply(NotFound) without evicting the session.
+	missingStream, err := client.TensorStream(ctx)
+	if err != nil {
+		t.Fatalf("TensorStream(missing handle): %v", err)
+	}
+	if err := missingStream.Send(&pb.StreamRequest{
+		Frame: &pb.StreamRequest_OpenStream{OpenStream: &pb.StreamOpen{SessionId: sid}},
+	}); err != nil {
+		t.Fatalf("Send(OpenStream): %v", err)
+	}
+	if resp, err := missingStream.Recv(); err != nil || resp.GetStreamOpened() == nil {
+		t.Fatalf("Recv(StreamOpened) = (%v, %v)", resp, err)
+	}
+	if err := missingStream.Send(&pb.StreamRequest{
+		Frame: &pb.StreamRequest_GetTensor{GetTensor: &pb.StreamGetTensor{RequestId: 99, Handle: hC}},
+	}); err != nil {
+		t.Fatalf("Send(GetTensor freed): %v", err)
+	}
+	errResp, err = missingStream.Recv()
+	if err != nil {
+		t.Fatalf("Recv(ErrorReply): %v", err)
+	}
+	if er := errResp.GetErrorReply(); er == nil || codes.Code(er.GetCode()) != codes.NotFound || er.GetRequestId() != 99 || er.GetFrameIndex() != 1 {
+		t.Fatalf("missing handle ErrorReply = %v, want NotFound req=99 frame=1", errResp)
+	}
+	if _, err := missingStream.Recv(); !errors.Is(err, io.EOF) {
+		t.Fatalf("expected EOF after mid-stream ErrorReply, got %v", err)
+	}
+	if _, ok := srv.workerSessions.Get(sid); !ok {
+		t.Fatalf("router evicted session %q on mid-stream handle NotFound", sid)
+	}
+
+	// Backend session disappearance on frame 0 evicts the stale session from router.
+	worker.mu.Lock()
+	delete(worker.sessions, sid)
+	worker.mu.Unlock()
+
+	staleStream, err := client.TensorStream(ctx)
+	if err != nil {
+		t.Fatalf("TensorStream(stale): %v", err)
+	}
+	if err := staleStream.Send(&pb.StreamRequest{
+		Frame: &pb.StreamRequest_OpenStream{OpenStream: &pb.StreamOpen{SessionId: sid}},
+	}); err != nil {
+		t.Fatalf("Send(stale OpenStream): %v", err)
+	}
+	errResp, err = staleStream.Recv()
+	if err != nil {
+		t.Fatalf("Recv(stale ErrorReply): %v", err)
+	}
+	if er := errResp.GetErrorReply(); er == nil || codes.Code(er.GetCode()) != codes.NotFound || er.GetFrameIndex() != 0 {
+		t.Fatalf("stale session ErrorReply = %v, want NotFound at frame 0", errResp)
+	}
+	if _, ok := srv.workerSessions.Get(sid); ok {
+		t.Fatalf("router did not evict stale session %q on frame-0 NotFound", sid)
 	}
 }

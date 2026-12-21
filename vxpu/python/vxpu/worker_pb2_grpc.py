@@ -136,6 +136,11 @@ class TensorWorkerStub:
                 request_serializer=worker__pb2.ShardTensorRequest.SerializeToString,
                 response_deserializer=worker__pb2.ShardTensorResponse.FromString,
                 _registered_method=True)
+        self.TensorStream = channel.stream_stream(
+                '/vxpu.TensorWorker/TensorStream',
+                request_serializer=worker__pb2.StreamRequest.SerializeToString,
+                response_deserializer=worker__pb2.StreamResponse.FromString,
+                _registered_method=True)
 
 
 class TensorWorkerServicer:
@@ -296,6 +301,18 @@ class TensorWorkerServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def TensorStream(self, request_iterator, context):
+        """TensorStream opens a bidirectional imperative execution stream bound to an
+        active session. Clients open the stream with StreamOpen, then pipeline
+        operator interning, client-handle tensor uploads, operator executions,
+        compiled function calls, and handle frees without per-op replies.
+        StreamGetTensor and StreamSync act as ordered synchronization points that
+        emit replies after all prior frames complete.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_TensorWorkerServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -383,6 +400,11 @@ def add_TensorWorkerServicer_to_server(servicer, server):
                     servicer.ShardTensor,
                     request_deserializer=worker__pb2.ShardTensorRequest.FromString,
                     response_serializer=worker__pb2.ShardTensorResponse.SerializeToString,
+            ),
+            'TensorStream': grpc.stream_stream_rpc_method_handler(
+                    servicer.TensorStream,
+                    request_deserializer=worker__pb2.StreamRequest.FromString,
+                    response_serializer=worker__pb2.StreamResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -847,6 +869,33 @@ class TensorWorker:
             '/vxpu.TensorWorker/ShardTensor',
             worker__pb2.ShardTensorRequest.SerializeToString,
             worker__pb2.ShardTensorResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def TensorStream(request_iterator,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.stream_stream(
+            request_iterator,
+            target,
+            '/vxpu.TensorWorker/TensorStream',
+            worker__pb2.StreamRequest.SerializeToString,
+            worker__pb2.StreamResponse.FromString,
             options,
             channel_credentials,
             insecure,

@@ -1016,6 +1016,49 @@ server-allocated `< 2^63` handles) and mid-batch or end-of-batch handle cleanup.
 in the same `BatchOp` format, and `GetTensorRequest` accepts `free_handles`.
 The worker executes queued eager ops inline before resolving function inputs or
 reading back a tensor without an extra `RunOps` round-trip.
+
+**Bidirectional `TensorStream` imperative protocol (#1402).** For high-rate
+eager workloads driven by `PrivateUse1` (`torch_vxpu`), `TensorWorker` also
+exposes a bidirectional `TensorStream(stream StreamRequest) returns (stream
+StreamResponse)` RPC alongside the existing unary RPCs. A client sends
+`StreamOpen` as frame 0 to bind the stream to an active session, and the worker
+replies with `StreamOpened`. After opening the stream, the client pipelines
+fire-and-forget frames without per-op replies:
+
+- `StreamInternOp` registers a stream-scoped non-zero `uint32 op_id` for an
+  `aten.*` or `vxpu.*` operator name. The worker resolves the callable and its
+  static mutation and aliasing traits once per stream so later ops avoid string
+  parsing and attribute lookup on the hot path. Each stream caps its interned
+  operator table at 4,096 distinct entries and rejects further new `op_id`
+  registrations with `RESOURCE_EXHAUSTED`.
+- `StreamPutTensor` uploads a contiguous host tensor under a client-assigned
+  handle (`>= 2^63`) with optional XLA SPMD `partition_spec` sharding.
+- `StreamRunOp` and `StreamRunOpsBatch` execute operators by interned `op_id`
+  or inline name with client-assigned `output_handles` (`>= 2^63`) and
+  pre-op or post-batch `free_handles`. The worker stores outputs without
+  constructing `TensorMeta` or `OpResult` replies. When `output_handles` is
+  empty on `StreamRunOp`, the worker discards returned tensor references so
+  in-place and `out=` operators do not require temporary handles.
+- `StreamCallFunction` invokes a defined or compiled session function with
+  client-assigned `output_handles` (`>= 2^63`) and post-call `free_handles`,
+  reusing prefetching, read-only guards, and `GetSessionStats` accounting.
+- `StreamFreeHandles` releases session tensor handles without a reply frame.
+
+`StreamGetTensor` and `StreamSync` act as ordered synchronization points. Because
+the worker executes frames strictly in arrival order and acquires session locks
+per frame, each synchronization point reflects all preceding frames and returns
+`StreamGetTensorReply` or `StreamSyncReply` echoing the caller's `request_id`.
+If any frame fails, the worker emits one `StreamErrorReply` carrying the
+failing `frame_index`, `request_id` (when applicable), gRPC status code, and
+error message, then closes the stream cleanly without executing queued trailing
+frames.
+
+Because the Python worker runs a synchronous gRPC server configured with
+`max_workers=10`, each open `TensorStream` pins one server worker thread even
+while idle waiting for the next client frame. Opening 10 concurrent streams on
+one worker starves unary RPCs until a stream closes or the worker migrates to
+async gRPC.
+
 Each session owns a tensor table and a function table on its target
 device (CUDA, XLA/TPU, or CPU) and reclaims device memory and functions when
 handles are freed, when the session closes, or when an idle session expires.
@@ -1298,7 +1341,12 @@ dead-pod sessions. Local `--agent` development mode keeps sessions in memory
 without requiring a Kubernetes API server. The router forwards `PutTensor`,
 `GetTensor`, `RunOp`, `RunOps`, `FreeTensors`, `Sync`, `DefineFunction`, `CallFunction`,
 `FreeFunctions`, `GetSessionStats`, and `CloseSession` directly over a pooled
-gRPC connection, using mTLS when configured. Before forwarding `DefineFunction`,
+gRPC connection, using mTLS when configured. It also proxies bidirectional
+`TensorStream` RPCs by resolving the session from frame 0 (`StreamOpen`),
+rewriting routed serving session IDs (`modelKey:backendSessionID`) on
+`StreamOpen` and `StreamOpened`, enforcing session ownership for the life of
+the stream, updating session activity timestamps, and tearing down both
+directions cleanly when either side closes or fails. Before forwarding `DefineFunction`,
 the router runs a sound, shape- and dtype-checked Go fusion pass when
 `DefineFunctionRequest.slot_meta` is present and `kernel_catalog.json` provides
 a non-reference kernel body for the session's target device. It currently fuses
@@ -1320,10 +1368,11 @@ and forwards the staged blob descriptors to the session's worker. For
 `vxpu-agent` `StagePackages` and forwards the load request to the session's
 worker. Each forwarded RPC makes one attempt and returns
 worker errors without request-level retries. When `CloseSession` completes,
-when a worker restarts on a new endpoint, or when `PutTensor`, `FreeTensors`,
+when a worker restarts on a new endpoint, when `PutTensor`, `FreeTensors`,
 `Sync`, `DefineFunction`, `FreeFunctions`, or `GetSessionStats` reports
-`NotFound`, the router drops the stale session mapping and deletes its
-`WorkerSession` object.
+`NotFound`, or when `TensorStream` reports `NotFound` on frame 0 (`StreamOpen`),
+the router drops the stale session mapping and deletes its `WorkerSession`
+object.
 
 **Multi-session GPU multiplexing and overcommit (#1213).** Operators enable
 `TensorWorker` pod packing and scale-out with `--worker-max-sessions-per-pod`,

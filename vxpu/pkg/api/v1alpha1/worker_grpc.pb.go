@@ -50,6 +50,7 @@ const (
 	TensorWorker_GetWorkerStatus_FullMethodName      = "/vxpu.TensorWorker/GetWorkerStatus"
 	TensorWorker_SaveModelWeights_FullMethodName     = "/vxpu.TensorWorker/SaveModelWeights"
 	TensorWorker_ShardTensor_FullMethodName          = "/vxpu.TensorWorker/ShardTensor"
+	TensorWorker_TensorStream_FullMethodName         = "/vxpu.TensorWorker/TensorStream"
 )
 
 // TensorWorkerClient is the client API for TensorWorker service.
@@ -129,6 +130,13 @@ type TensorWorkerClient interface {
 	// ShardTensor applies an XLA SPMD partition specification to a tensor handle
 	// in an active multi-chip SPMD session.
 	ShardTensor(ctx context.Context, in *ShardTensorRequest, opts ...grpc.CallOption) (*ShardTensorResponse, error)
+	// TensorStream opens a bidirectional imperative execution stream bound to an
+	// active session. Clients open the stream with StreamOpen, then pipeline
+	// operator interning, client-handle tensor uploads, operator executions,
+	// compiled function calls, and handle frees without per-op replies.
+	// StreamGetTensor and StreamSync act as ordered synchronization points that
+	// emit replies after all prior frames complete.
+	TensorStream(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[StreamRequest, StreamResponse], error)
 }
 
 type tensorWorkerClient struct {
@@ -309,6 +317,19 @@ func (c *tensorWorkerClient) ShardTensor(ctx context.Context, in *ShardTensorReq
 	return out, nil
 }
 
+func (c *tensorWorkerClient) TensorStream(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[StreamRequest, StreamResponse], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &TensorWorker_ServiceDesc.Streams[0], TensorWorker_TensorStream_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[StreamRequest, StreamResponse]{ClientStream: stream}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type TensorWorker_TensorStreamClient = grpc.BidiStreamingClient[StreamRequest, StreamResponse]
+
 // TensorWorkerServer is the server API for TensorWorker service.
 // All implementations must embed UnimplementedTensorWorkerServer
 // for forward compatibility.
@@ -386,6 +407,13 @@ type TensorWorkerServer interface {
 	// ShardTensor applies an XLA SPMD partition specification to a tensor handle
 	// in an active multi-chip SPMD session.
 	ShardTensor(context.Context, *ShardTensorRequest) (*ShardTensorResponse, error)
+	// TensorStream opens a bidirectional imperative execution stream bound to an
+	// active session. Clients open the stream with StreamOpen, then pipeline
+	// operator interning, client-handle tensor uploads, operator executions,
+	// compiled function calls, and handle frees without per-op replies.
+	// StreamGetTensor and StreamSync act as ordered synchronization points that
+	// emit replies after all prior frames complete.
+	TensorStream(grpc.BidiStreamingServer[StreamRequest, StreamResponse]) error
 	mustEmbedUnimplementedTensorWorkerServer()
 }
 
@@ -446,6 +474,9 @@ func (UnimplementedTensorWorkerServer) SaveModelWeights(context.Context, *SaveMo
 }
 func (UnimplementedTensorWorkerServer) ShardTensor(context.Context, *ShardTensorRequest) (*ShardTensorResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ShardTensor not implemented")
+}
+func (UnimplementedTensorWorkerServer) TensorStream(grpc.BidiStreamingServer[StreamRequest, StreamResponse]) error {
+	return status.Error(codes.Unimplemented, "method TensorStream not implemented")
 }
 func (UnimplementedTensorWorkerServer) mustEmbedUnimplementedTensorWorkerServer() {}
 func (UnimplementedTensorWorkerServer) testEmbeddedByValue()                      {}
@@ -774,6 +805,13 @@ func _TensorWorker_ShardTensor_Handler(srv interface{}, ctx context.Context, dec
 	return interceptor(ctx, in, info, handler)
 }
 
+func _TensorWorker_TensorStream_Handler(srv interface{}, stream grpc.ServerStream) error {
+	return srv.(TensorWorkerServer).TensorStream(&grpc.GenericServerStream[StreamRequest, StreamResponse]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type TensorWorker_TensorStreamServer = grpc.BidiStreamingServer[StreamRequest, StreamResponse]
+
 // TensorWorker_ServiceDesc is the grpc.ServiceDesc for TensorWorker service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -850,6 +888,13 @@ var TensorWorker_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _TensorWorker_ShardTensor_Handler,
 		},
 	},
-	Streams:  []grpc.StreamDesc{},
+	Streams: []grpc.StreamDesc{
+		{
+			StreamName:    "TensorStream",
+			Handler:       _TensorWorker_TensorStream_Handler,
+			ServerStreams: true,
+			ClientStreams: true,
+		},
+	},
 	Metadata: "proto/worker.proto",
 }

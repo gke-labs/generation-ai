@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net"
 	"regexp"
@@ -1117,6 +1118,189 @@ func (s *Server) ShardTensor(ctx context.Context, req *pb.ShardTensorRequest) (*
 	return forwardSessionRPC(ctx, s, req.GetSessionId(), req, func(r *pb.ShardTensorRequest, sid string) { r.SessionId = sid }, false, func(c pb.TensorWorkerClient, r *pb.ShardTensorRequest) (*pb.ShardTensorResponse, error) {
 		return c.ShardTensor(ctx, r)
 	})
+}
+
+func sendStreamErrorReply(
+	stream grpc.BidiStreamingServer[pb.StreamRequest, pb.StreamResponse],
+	frameIndex uint64,
+	code codes.Code,
+	message string,
+) error {
+	return stream.Send(&pb.StreamResponse{
+		Frame: &pb.StreamResponse_ErrorReply{
+			ErrorReply: &pb.StreamErrorReply{
+				FrameIndex: frameIndex,
+				Code:       int32(code),
+				Message:    message,
+			},
+		},
+	})
+}
+
+type openedTensorStream struct {
+	rs            resolvedWorkerSession
+	backendStream pb.TensorWorker_TensorStreamClient
+	cancel        context.CancelFunc
+}
+
+func (s *Server) openBackendTensorStream(
+	stream grpc.BidiStreamingServer[pb.StreamRequest, pb.StreamResponse],
+) (*openedTensorStream, error) {
+	ctx := stream.Context()
+	firstReq, err := stream.Recv()
+	if errors.Is(err, io.EOF) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	open := firstReq.GetOpenStream()
+	if open == nil {
+		return nil, sendStreamErrorReply(stream, 0, codes.InvalidArgument, "first TensorStream frame must be open_stream")
+	}
+
+	sessionID := open.GetSessionId()
+	rs, err := s.resolveWorkerSession(ctx, sessionID)
+	if err != nil {
+		st := status.Convert(err)
+		return nil, sendStreamErrorReply(stream, 0, st.Code(), st.Message())
+	}
+
+	backendCtx, backendCancel := context.WithCancel(ctx)
+	backendStream, err := rs.client.TensorStream(backendCtx)
+	if err != nil {
+		backendCancel()
+		return nil, err
+	}
+
+	fwdOpen := firstReq
+	if rs.isServingSession {
+		fwdOpen = &pb.StreamRequest{
+			Frame: &pb.StreamRequest_OpenStream{
+				OpenStream: &pb.StreamOpen{SessionId: rs.backendSessionID},
+			},
+		}
+	}
+	if err := backendStream.Send(fwdOpen); err != nil && !errors.Is(err, io.EOF) {
+		backendCancel()
+		return nil, err
+	}
+
+	firstResp, err := backendStream.Recv()
+	if errors.Is(err, io.EOF) {
+		backendCancel()
+		return nil, nil
+	}
+	if err != nil {
+		backendCancel()
+		if status.Code(err) == codes.NotFound {
+			rs.onNotFound(ctx, s, sessionID)
+		}
+		return nil, err
+	}
+	if errReply := firstResp.GetErrorReply(); errReply != nil {
+		backendCancel()
+		if errReply.GetFrameIndex() == 0 && codes.Code(errReply.GetCode()) == codes.NotFound {
+			rs.onNotFound(ctx, s, sessionID)
+		}
+		return nil, stream.Send(firstResp)
+	}
+	if opened := firstResp.GetStreamOpened(); opened != nil && rs.isServingSession {
+		opened.SessionId = sessionID
+	}
+	rs.touch(s)
+	if err := stream.Send(firstResp); err != nil {
+		backendCancel()
+		return nil, err
+	}
+	return &openedTensorStream{
+		rs:            rs,
+		backendStream: backendStream,
+		cancel:        backendCancel,
+	}, nil
+}
+
+// TensorStream proxies a bidirectional imperative tensor stream between a
+// client and the session's assigned backend TensorWorker. It resolves the
+// session from the initial StreamOpen frame, enforces session ownership for the
+// lifetime of the stream, and tears down both directions cleanly when either
+// side closes or fails.
+func (s *Server) TensorStream(stream grpc.BidiStreamingServer[pb.StreamRequest, pb.StreamResponse]) error {
+	opened, err := s.openBackendTensorStream(stream)
+	if err != nil || opened == nil {
+		return err
+	}
+	defer opened.cancel()
+
+	done := make(chan struct{})
+	defer close(done)
+
+	var forwarderExiting atomic.Bool
+	sendErrCh := make(chan error, 1)
+	go func() {
+		for {
+			req, recvErr := stream.Recv()
+			select {
+			case <-done:
+				sendErrCh <- nil
+				return
+			default:
+			}
+			if errors.Is(recvErr, io.EOF) {
+				forwarderExiting.Store(true)
+				if closeErr := opened.backendStream.CloseSend(); closeErr != nil && !errors.Is(closeErr, io.EOF) {
+					sendErrCh <- closeErr
+					return
+				}
+				sendErrCh <- nil
+				return
+			}
+			if recvErr != nil {
+				forwarderExiting.Store(true)
+				opened.cancel()
+				sendErrCh <- recvErr
+				return
+			}
+			opened.rs.touch(s)
+			if sendErr := opened.backendStream.Send(req); sendErr != nil {
+				forwarderExiting.Store(true)
+				if errors.Is(sendErr, io.EOF) {
+					sendErrCh <- nil
+					return
+				}
+				opened.cancel()
+				sendErrCh <- sendErr
+				return
+			}
+		}
+	}()
+
+	for {
+		resp, recvErr := opened.backendStream.Recv()
+		if errors.Is(recvErr, io.EOF) {
+			if forwarderExiting.Load() {
+				return <-sendErrCh
+			}
+			select {
+			case sendErr := <-sendErrCh:
+				return sendErr
+			default:
+				return nil
+			}
+		}
+		if recvErr != nil {
+			if forwarderExiting.Load() {
+				if sendErr := <-sendErrCh; sendErr != nil {
+					return sendErr
+				}
+			}
+			return recvErr
+		}
+		opened.rs.touch(s)
+		if err := stream.Send(resp); err != nil {
+			return err
+		}
+	}
 }
 
 // LoadModelWeights resolves a modelstore artifact or Hugging Face model ID and

@@ -621,3 +621,159 @@ class ShardTensorResponse(_message.Message):
     TENSOR_FIELD_NUMBER: _ClassVar[int]
     tensor: TensorMeta
     def __init__(self, tensor: _Optional[_Union[TensorMeta, _Mapping[_Any, _Any]]] = ...) -> None: ...
+
+class StreamOpen(_message.Message):
+    __slots__ = ("session_id",)
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    session_id: str
+    def __init__(self, session_id: _Optional[str] = ...) -> None: ...
+
+class StreamInternOp(_message.Message):
+    __slots__ = ("op_id", "op_name")
+    OP_ID_FIELD_NUMBER: _ClassVar[int]
+    OP_NAME_FIELD_NUMBER: _ClassVar[int]
+    op_id: int
+    op_name: str
+    def __init__(self, op_id: _Optional[int] = ..., op_name: _Optional[str] = ...) -> None: ...
+
+class StreamPutTensor(_message.Message):
+    __slots__ = ("handle", "shape", "dtype", "data", "partition_spec")
+    HANDLE_FIELD_NUMBER: _ClassVar[int]
+    SHAPE_FIELD_NUMBER: _ClassVar[int]
+    DTYPE_FIELD_NUMBER: _ClassVar[int]
+    DATA_FIELD_NUMBER: _ClassVar[int]
+    PARTITION_SPEC_FIELD_NUMBER: _ClassVar[int]
+    handle: int
+    shape: _containers.RepeatedScalarFieldContainer[int]
+    dtype: str
+    data: bytes
+    partition_spec: _containers.RepeatedScalarFieldContainer[str]
+    def __init__(self, handle: _Optional[int] = ..., shape: _Optional[_Iterable[int]] = ..., dtype: _Optional[str] = ..., data: _Optional[bytes] = ..., partition_spec: _Optional[_Iterable[str]] = ...) -> None: ...
+
+class StreamRunOp(_message.Message):
+    __slots__ = ("op_id", "op", "args", "kwargs", "output_handles", "free_handles")
+    OP_ID_FIELD_NUMBER: _ClassVar[int]
+    OP_FIELD_NUMBER: _ClassVar[int]
+    ARGS_FIELD_NUMBER: _ClassVar[int]
+    KWARGS_FIELD_NUMBER: _ClassVar[int]
+    OUTPUT_HANDLES_FIELD_NUMBER: _ClassVar[int]
+    FREE_HANDLES_FIELD_NUMBER: _ClassVar[int]
+    op_id: int
+    op: str
+    args: _containers.RepeatedCompositeFieldContainer[OpArg]
+    kwargs: _containers.RepeatedCompositeFieldContainer[NamedOpArg]
+    output_handles: _containers.RepeatedScalarFieldContainer[int]
+    free_handles: _containers.RepeatedScalarFieldContainer[int]
+    def __init__(self, op_id: _Optional[int] = ..., op: _Optional[str] = ..., args: _Optional[_Iterable[_Union[OpArg, _Mapping[_Any, _Any]]]] = ..., kwargs: _Optional[_Iterable[_Union[NamedOpArg, _Mapping[_Any, _Any]]]] = ..., output_handles: _Optional[_Iterable[int]] = ..., free_handles: _Optional[_Iterable[int]] = ...) -> None: ...
+
+class StreamRunOpsBatch(_message.Message):
+    __slots__ = ("ops", "free_handles")
+    OPS_FIELD_NUMBER: _ClassVar[int]
+    FREE_HANDLES_FIELD_NUMBER: _ClassVar[int]
+    ops: _containers.RepeatedCompositeFieldContainer[StreamRunOp]
+    free_handles: _containers.RepeatedScalarFieldContainer[int]
+    def __init__(self, ops: _Optional[_Iterable[_Union[StreamRunOp, _Mapping[_Any, _Any]]]] = ..., free_handles: _Optional[_Iterable[int]] = ...) -> None: ...
+
+class StreamFreeHandles(_message.Message):
+    __slots__ = ("handles",)
+    HANDLES_FIELD_NUMBER: _ClassVar[int]
+    handles: _containers.RepeatedScalarFieldContainer[int]
+    def __init__(self, handles: _Optional[_Iterable[int]] = ...) -> None: ...
+
+class StreamCallFunction(_message.Message):
+    __slots__ = ("function_handle", "input_handles", "output_handles", "free_handles")
+    FUNCTION_HANDLE_FIELD_NUMBER: _ClassVar[int]
+    INPUT_HANDLES_FIELD_NUMBER: _ClassVar[int]
+    OUTPUT_HANDLES_FIELD_NUMBER: _ClassVar[int]
+    FREE_HANDLES_FIELD_NUMBER: _ClassVar[int]
+    function_handle: int
+    input_handles: _containers.RepeatedScalarFieldContainer[int]
+    output_handles: _containers.RepeatedScalarFieldContainer[int]
+    free_handles: _containers.RepeatedScalarFieldContainer[int]
+    def __init__(self, function_handle: _Optional[int] = ..., input_handles: _Optional[_Iterable[int]] = ..., output_handles: _Optional[_Iterable[int]] = ..., free_handles: _Optional[_Iterable[int]] = ...) -> None: ...
+
+class StreamGetTensor(_message.Message):
+    __slots__ = ("request_id", "handle")
+    REQUEST_ID_FIELD_NUMBER: _ClassVar[int]
+    HANDLE_FIELD_NUMBER: _ClassVar[int]
+    request_id: int
+    handle: int
+    def __init__(self, request_id: _Optional[int] = ..., handle: _Optional[int] = ...) -> None: ...
+
+class StreamSync(_message.Message):
+    __slots__ = ("request_id", "wait")
+    REQUEST_ID_FIELD_NUMBER: _ClassVar[int]
+    WAIT_FIELD_NUMBER: _ClassVar[int]
+    request_id: int
+    wait: bool
+    def __init__(self, request_id: _Optional[int] = ..., wait: _Optional[bool] = ...) -> None: ...
+
+class StreamRequest(_message.Message):
+    __slots__ = ("open_stream", "intern_op", "put_tensor", "run_op", "run_ops_batch", "free_handles", "call_function", "get_tensor", "sync")
+    OPEN_STREAM_FIELD_NUMBER: _ClassVar[int]
+    INTERN_OP_FIELD_NUMBER: _ClassVar[int]
+    PUT_TENSOR_FIELD_NUMBER: _ClassVar[int]
+    RUN_OP_FIELD_NUMBER: _ClassVar[int]
+    RUN_OPS_BATCH_FIELD_NUMBER: _ClassVar[int]
+    FREE_HANDLES_FIELD_NUMBER: _ClassVar[int]
+    CALL_FUNCTION_FIELD_NUMBER: _ClassVar[int]
+    GET_TENSOR_FIELD_NUMBER: _ClassVar[int]
+    SYNC_FIELD_NUMBER: _ClassVar[int]
+    open_stream: StreamOpen
+    intern_op: StreamInternOp
+    put_tensor: StreamPutTensor
+    run_op: StreamRunOp
+    run_ops_batch: StreamRunOpsBatch
+    free_handles: StreamFreeHandles
+    call_function: StreamCallFunction
+    get_tensor: StreamGetTensor
+    sync: StreamSync
+    def __init__(self, open_stream: _Optional[_Union[StreamOpen, _Mapping[_Any, _Any]]] = ..., intern_op: _Optional[_Union[StreamInternOp, _Mapping[_Any, _Any]]] = ..., put_tensor: _Optional[_Union[StreamPutTensor, _Mapping[_Any, _Any]]] = ..., run_op: _Optional[_Union[StreamRunOp, _Mapping[_Any, _Any]]] = ..., run_ops_batch: _Optional[_Union[StreamRunOpsBatch, _Mapping[_Any, _Any]]] = ..., free_handles: _Optional[_Union[StreamFreeHandles, _Mapping[_Any, _Any]]] = ..., call_function: _Optional[_Union[StreamCallFunction, _Mapping[_Any, _Any]]] = ..., get_tensor: _Optional[_Union[StreamGetTensor, _Mapping[_Any, _Any]]] = ..., sync: _Optional[_Union[StreamSync, _Mapping[_Any, _Any]]] = ...) -> None: ...
+
+class StreamOpened(_message.Message):
+    __slots__ = ("session_id", "device")
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    DEVICE_FIELD_NUMBER: _ClassVar[int]
+    session_id: str
+    device: str
+    def __init__(self, session_id: _Optional[str] = ..., device: _Optional[str] = ...) -> None: ...
+
+class StreamGetTensorReply(_message.Message):
+    __slots__ = ("request_id", "tensor", "data")
+    REQUEST_ID_FIELD_NUMBER: _ClassVar[int]
+    TENSOR_FIELD_NUMBER: _ClassVar[int]
+    DATA_FIELD_NUMBER: _ClassVar[int]
+    request_id: int
+    tensor: TensorMeta
+    data: bytes
+    def __init__(self, request_id: _Optional[int] = ..., tensor: _Optional[_Union[TensorMeta, _Mapping[_Any, _Any]]] = ..., data: _Optional[bytes] = ...) -> None: ...
+
+class StreamSyncReply(_message.Message):
+    __slots__ = ("request_id",)
+    REQUEST_ID_FIELD_NUMBER: _ClassVar[int]
+    request_id: int
+    def __init__(self, request_id: _Optional[int] = ...) -> None: ...
+
+class StreamErrorReply(_message.Message):
+    __slots__ = ("request_id", "frame_index", "code", "message")
+    REQUEST_ID_FIELD_NUMBER: _ClassVar[int]
+    FRAME_INDEX_FIELD_NUMBER: _ClassVar[int]
+    CODE_FIELD_NUMBER: _ClassVar[int]
+    MESSAGE_FIELD_NUMBER: _ClassVar[int]
+    request_id: int
+    frame_index: int
+    code: int
+    message: str
+    def __init__(self, request_id: _Optional[int] = ..., frame_index: _Optional[int] = ..., code: _Optional[int] = ..., message: _Optional[str] = ...) -> None: ...
+
+class StreamResponse(_message.Message):
+    __slots__ = ("stream_opened", "get_tensor_reply", "sync_reply", "error_reply")
+    STREAM_OPENED_FIELD_NUMBER: _ClassVar[int]
+    GET_TENSOR_REPLY_FIELD_NUMBER: _ClassVar[int]
+    SYNC_REPLY_FIELD_NUMBER: _ClassVar[int]
+    ERROR_REPLY_FIELD_NUMBER: _ClassVar[int]
+    stream_opened: StreamOpened
+    get_tensor_reply: StreamGetTensorReply
+    sync_reply: StreamSyncReply
+    error_reply: StreamErrorReply
+    def __init__(self, stream_opened: _Optional[_Union[StreamOpened, _Mapping[_Any, _Any]]] = ..., get_tensor_reply: _Optional[_Union[StreamGetTensorReply, _Mapping[_Any, _Any]]] = ..., sync_reply: _Optional[_Union[StreamSyncReply, _Mapping[_Any, _Any]]] = ..., error_reply: _Optional[_Union[StreamErrorReply, _Mapping[_Any, _Any]]] = ...) -> None: ...

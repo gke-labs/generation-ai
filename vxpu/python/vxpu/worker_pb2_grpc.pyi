@@ -14,12 +14,23 @@
 
 """Type stubs for generated worker_pb2_grpc module."""
 
+from collections.abc import Iterable, Iterator
 from typing import Protocol
 import grpc
 from . import worker_pb2
 
 class _UnaryCall[Req, Resp](Protocol):
     def __call__(self, request: Req, timeout: float | None = None) -> Resp: ...
+
+class _StreamResponse[Resp](Iterator[Resp], Protocol):
+    def cancel(self) -> bool: ...
+
+class _StreamStreamCall[Req, Resp](Protocol):
+    def __call__(
+        self,
+        request_iterator: Iterable[Req],
+        timeout: float | None = None,
+    ) -> _StreamResponse[Resp]: ...
 
 class TensorWorkerStub:
     def __init__(self, channel: grpc.Channel) -> None: ...
@@ -73,6 +84,9 @@ class TensorWorkerStub:
     ]
     ShardTensor: _UnaryCall[
         worker_pb2.ShardTensorRequest, worker_pb2.ShardTensorResponse
+    ]
+    TensorStream: _StreamStreamCall[
+        worker_pb2.StreamRequest, worker_pb2.StreamResponse
     ]
 
 class TensorWorkerServicer:
@@ -161,6 +175,11 @@ class TensorWorkerServicer:
         request: worker_pb2.ShardTensorRequest,
         context: grpc.ServicerContext,
     ) -> worker_pb2.ShardTensorResponse: ...
+    def TensorStream(
+        self,
+        request_iterator: Iterator[worker_pb2.StreamRequest],
+        context: grpc.ServicerContext,
+    ) -> Iterator[worker_pb2.StreamResponse]: ...
 
 def add_TensorWorkerServicer_to_server(
     servicer: TensorWorkerServicer,
