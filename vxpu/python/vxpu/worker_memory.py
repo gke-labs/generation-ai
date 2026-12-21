@@ -444,6 +444,58 @@ class TensorMemoryManager:
         self._prefetch_executor: concurrent.futures.ThreadPoolExecutor | None = None
         self._cuda_streams: dict[int, torch.cuda.Stream] = {}
         self._pending_flush = _FlushMask.NONE
+        self._session_epochs: dict[str, int] = {}
+
+    def _bump_session_epoch_locked(self, session_id: str) -> None:
+        self._session_epochs[session_id] = self._session_epochs.get(session_id, 0) + 1
+
+    def session_epoch(self, session_id: str) -> int:
+        """Returns a monotonic mutation counter for session_id's handle table."""
+        return self._session_epochs.get(session_id, 0)
+
+    def export_resident_entries(
+        self, session_id: str
+    ) -> tuple[int, list[tuple[int, torch.Tensor, bool, tuple[int, ...]]]] | None:
+        """Returns (epoch, entries) when every handle in session_id is resident on device.
+
+        Returns None when any handle is swapped, evicted, dropped, or waiting on
+        an asynchronous device transfer event.
+        """
+        with self._lock:
+            out: list[tuple[int, torch.Tensor, bool, tuple[int, ...]]] = []
+            for key, entry in self._entries.items():
+                if key[0] != session_id:
+                    continue
+                if entry.shared is not None:
+                    shared = entry.shared
+                    if shared.tensor is None or shared.ready_event is not None:
+                        return None
+                    out.append((key[1], shared.tensor, True, (shared.shared_id,)))
+                else:
+                    if (
+                        entry.tier != Tier.DEVICE
+                        or entry.tensor is None
+                        or entry.ready_event is not None
+                    ):
+                        return None
+                    out.append((key[1], entry.tensor, entry.read_only, entry.shared_aliases))
+            return self._session_epochs.get(session_id, 0), out
+
+    def resident_sync_info(
+        self, session_id: str, handle: int
+    ) -> tuple[int, tuple[int, ...]] | None:
+        """Returns (epoch, shared_aliases) if (session_id, handle) is resident on device."""
+        with self._lock:
+            entry = self._entries.get((session_id, int(handle)))
+            if entry is None:
+                return None
+            if entry.shared is not None:
+                if entry.shared.tensor is None or entry.shared.ready_event is not None:
+                    return None
+                return self._session_epochs.get(session_id, 0), (entry.shared.shared_id,)
+            if entry.tier != Tier.DEVICE or entry.tensor is None or entry.ready_event is not None:
+                return None
+            return self._session_epochs.get(session_id, 0), entry.shared_aliases
 
     @contextlib.contextmanager
     def _locked_flush(self) -> Generator[None]:
@@ -598,6 +650,7 @@ class TensorMemoryManager:
             entry.ready_event = None
             self._touch_entry_locked(entry)
             self._acquire_device_bytes_locked(skey, nbytes)
+            self._bump_session_epoch_locked(session_id)
             if materialized:
                 self._evict_device_for_locked(0)
 
@@ -607,6 +660,60 @@ class TensorMemoryManager:
             return
         with self._locked_flush():
             self._evict_device_for_locked(nbytes)
+
+    def _store_locked(
+        self,
+        session_id: str,
+        handle: int,
+        tensor: torch.Tensor,
+        *,
+        read_only: bool,
+        lineage: Lineage | None,
+        pin: bool,
+        shared_aliases: Sequence[int],
+    ) -> None:
+        self._spilled_sessions.discard(session_id)
+        nbytes = tensor.numel() * tensor.element_size()
+        skey = storage_key(tensor)
+        key: HandleKey = (session_id, handle)
+        alias_list: list[int] = list(dict.fromkeys(shared_aliases))
+        for sw in self._shared_by_id.values():
+            if sw.shared_id in alias_list:
+                continue
+            if sw.tensor is tensor or (skey is not None and sw.storage_key == skey):
+                alias_list.append(sw.shared_id)
+        aliases = tuple(alias_list)
+        for sid in aliases:
+            sw = self._shared_by_id.get(sid)
+            if sw is not None:
+                sw.alias_handles.add(key)
+        self._created_seq += 1
+        entry = _HandleEntry(
+            key=key,
+            device=tensor.device,
+            shape=tuple(tensor.shape),
+            dtype=tensor.dtype,
+            nbytes=nbytes,
+            tier=Tier.DEVICE,
+            tensor=tensor,
+            storage_key=skey,
+            pin_count=1 if pin else 0,
+            read_only=read_only,
+            shared_aliases=aliases,
+            created_seq=self._created_seq,
+        )
+        self._entries[key] = entry
+        self._touch_entry_locked(entry)
+        self._acquire_device_bytes_locked(skey, nbytes)
+        self._bump_session_epoch_locked(session_id)
+        if (
+            lineage is not None
+            and not read_only
+            and nbytes > 0
+            and supports_storage_key(tensor.device)
+            and not self._is_entry_aliased_locked(entry)
+        ):
+            self._attach_lineage_locked(entry, lineage)
 
     def store(
         self,
@@ -622,49 +729,37 @@ class TensorMemoryManager:
     ) -> None:
         """Registers a new device tensor handle with optional producer lineage."""
         with self._locked_flush():
-            self._spilled_sessions.discard(session_id)
-            nbytes = tensor.numel() * tensor.element_size()
-            skey = storage_key(tensor)
-            key: HandleKey = (session_id, handle)
-            alias_list: list[int] = list(dict.fromkeys(shared_aliases))
-            for sw in self._shared_by_id.values():
-                if sw.shared_id in alias_list:
-                    continue
-                if sw.tensor is tensor or (skey is not None and sw.storage_key == skey):
-                    alias_list.append(sw.shared_id)
-            aliases = tuple(alias_list)
-            for sid in aliases:
-                sw = self._shared_by_id.get(sid)
-                if sw is not None:
-                    sw.alias_handles.add(key)
-            self._created_seq += 1
-            entry = _HandleEntry(
-                key=key,
-                device=tensor.device,
-                shape=tuple(tensor.shape),
-                dtype=tensor.dtype,
-                nbytes=nbytes,
-                tier=Tier.DEVICE,
-                tensor=tensor,
-                storage_key=skey,
-                pin_count=1 if pin else 0,
+            self._store_locked(
+                session_id,
+                handle,
+                tensor,
                 read_only=read_only,
-                shared_aliases=aliases,
-                created_seq=self._created_seq,
+                lineage=lineage,
+                pin=pin,
+                shared_aliases=shared_aliases,
             )
-            self._entries[key] = entry
-            self._touch_entry_locked(entry)
-            self._acquire_device_bytes_locked(skey, nbytes)
-            if (
-                lineage is not None
-                and not read_only
-                and nbytes > 0
-                and supports_storage_key(tensor.device)
-                and not self._is_entry_aliased_locked(entry)
-            ):
-                self._attach_lineage_locked(entry, lineage)
             if enforce_budget:
                 self._evict_device_for_locked(0)
+
+    def store_batch(
+        self,
+        session_id: str,
+        entries: Sequence[tuple[int, torch.Tensor, bool, Sequence[int]]],
+    ) -> None:
+        """Registers multiple device tensor handles for session_id under one lock."""
+        if not entries:
+            return
+        with self._locked_flush():
+            for handle, tensor, read_only, shared_aliases in entries:
+                self._store_locked(
+                    session_id,
+                    handle,
+                    tensor,
+                    read_only=read_only,
+                    lineage=None,
+                    pin=False,
+                    shared_aliases=shared_aliases,
+                )
 
     def link_aliases(self, session_id: str, handles: Sequence[int]) -> None:
         """Links live handles that may share device storage when raw storage pointers are unavailable."""
@@ -742,6 +837,7 @@ class TensorMemoryManager:
             if pin:
                 shared.pin_count += 1
             self._touch_shared_locked(shared)
+            self._bump_session_epoch_locked(session_id)
             if enforce_budget:
                 self._evict_device_for_locked(0)
         if ready_event is not None and not ready_event.query():
@@ -1071,6 +1167,8 @@ class TensorMemoryManager:
                 self._faults_from_blob += 1
                 if count_prefetch:
                     self._prefetches += 1
+                for key in shared.handles:
+                    self._bump_session_epoch_locked(key[0])
             self._touch_shared_locked(shared)
             assert shared.tensor is not None
             return (
@@ -1107,6 +1205,7 @@ class TensorMemoryManager:
         entry.tier = Tier.DEVICE
         self._touch_entry_locked(entry)
         self._acquire_device_bytes_locked(skey, entry.nbytes)
+        self._bump_session_epoch_locked(entry.key[0])
         if count_prefetch:
             self._prefetches += 1
         return (
@@ -1250,6 +1349,7 @@ class TensorMemoryManager:
             entry.tensor = target
             entry.storage_key = target_skey
             self._touch_entry_locked(entry)
+            self._bump_session_epoch_locked(session_id)
             return ResidentTensor(tensor=target, read_only=entry.read_only)
 
     def enforce_budgets(self) -> None:
@@ -1309,6 +1409,8 @@ class TensorMemoryManager:
             for key in free_keys:
                 if self._remove_entry_locked(key):
                     freed += 1
+            if freed:
+                self._bump_session_epoch_locked(session_id)
             if materialized:
                 self._evict_device_for_locked(0)
         return freed
@@ -1318,7 +1420,9 @@ class TensorMemoryManager:
         with self._lock:
             self._spilled_sessions.discard(session_id)
             keys = [key for key in self._entries if key[0] == session_id]
-            return sum(1 for key in keys if self._remove_entry_locked(key))
+            freed = sum(1 for key in keys if self._remove_entry_locked(key))
+            self._session_epochs.pop(session_id, None)
+            return freed
 
     def close(self) -> None:
         """Releases all tracked handles across every tier and cleans up owned spill directories."""
@@ -1681,6 +1785,7 @@ class TensorMemoryManager:
         entry.tensor = None
         entry.tier = Tier.DROPPED
         self._evictions_by_drop += 1
+        self._bump_session_epoch_locked(entry.key[0])
 
     def _evict_device_for_locked(self, needed_bytes: int) -> None:
         budget = self._config.device_budget_bytes
@@ -1725,6 +1830,8 @@ class TensorMemoryManager:
         shared.ready_event = None
         self._pending_flush |= _flush_for_device(shared.device)
         self._clean_evictions += 1
+        for key in shared.handles:
+            self._bump_session_epoch_locked(key[0])
 
     def _fault_shared_weight_locked(self, shared: _SharedWeight) -> None:
         self._evict_device_for_locked(shared.nbytes)
@@ -1736,6 +1843,8 @@ class TensorMemoryManager:
         self._acquire_device_bytes_locked(skey, shared.nbytes)
         self._touch_shared_locked(shared)
         self._faults_from_blob += 1
+        for key in shared.handles:
+            self._bump_session_epoch_locked(key[0])
 
     def _evict_from_device_locked(self, entry: _HandleEntry, *, to_disk: bool = False) -> None:
         assert entry.tier == Tier.DEVICE and entry.tensor is not None
@@ -1757,6 +1866,7 @@ class TensorMemoryManager:
         self._entries.move_to_end(entry.key)
         self._host_bytes += entry.nbytes
         self._evictions_to_host += 1
+        self._bump_session_epoch_locked(entry.key[0])
 
     def _evict_to_disk_locked(self, entry: _HandleEntry) -> None:
         assert entry.tier in (Tier.DEVICE, Tier.HOST) and entry.tensor is not None
@@ -1775,6 +1885,7 @@ class TensorMemoryManager:
         entry.tier = Tier.DISK
         self._disk_bytes += entry.nbytes
         self._evictions_to_disk += 1
+        self._bump_session_epoch_locked(entry.key[0])
 
     def _rematerialize_to_device_locked(self, entry: _HandleEntry) -> None:
         lineage = entry.lineage
@@ -1815,6 +1926,7 @@ class TensorMemoryManager:
         )
         self._touch_entry_locked(entry)
         self._acquire_device_bytes_locked(skey, nbytes)
+        self._bump_session_epoch_locked(entry.key[0])
         self._rematerializations += 1
         # Keep the target resident while evicting any temporary input pressure.
         self._pin_entry_locked(entry)

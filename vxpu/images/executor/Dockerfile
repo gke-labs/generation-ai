@@ -117,6 +117,7 @@ ENV PYTHONPATH=/app
 # sources' hash, so a changed kernel rebuilds at image build time.
 ENV TORCH_EXTENSIONS_DIR=/app/.torch_extensions
 RUN cd /app && python -c "import vxpu.kernels as k; assert k.available(), k.why_not()"
+RUN cd /app && python -c "import vxpu.stream_exec as se; assert se.available(), se.why_not()"
 
 COPY --from=agent /bin/vxpu-agent /usr/local/bin/vxpu-agent
 
