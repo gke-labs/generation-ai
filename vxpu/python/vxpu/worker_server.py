@@ -1619,6 +1619,30 @@ def _unflatten_call_args(
     return args_obj, kwargs_obj
 
 
+@dataclass(slots=True)
+class _AliasEntry:
+    """Mutable alias metadata aggregated per tensor ID, _base ID, or storage pointer."""
+
+    read_only: bool
+    shared_ids: dict[int, None]
+
+
+def _record_alias(
+    table: dict[_T, _AliasEntry],
+    key: _T,
+    read_only: bool,
+    shared_weight_ids: tuple[int, ...],
+) -> None:
+    entry = table.get(key)
+    if entry is None:
+        table[key] = _AliasEntry(read_only=read_only, shared_ids=dict.fromkeys(shared_weight_ids))
+        return
+    if read_only:
+        entry.read_only = True
+    for sid in shared_weight_ids:
+        entry.shared_ids[sid] = None
+
+
 def _wrap_package_outputs(
     name: str,
     num_outputs: int,
@@ -1631,33 +1655,80 @@ def _wrap_package_outputs(
         raise RuntimeError(
             f"compiled function {name!r} returned {len(raw_outputs)} outputs, expected {num_outputs}"
         )
-    ro_tensors = [entry.tensor for entry in inputs if entry.read_only]
-    shared_sources: list[_SharedSource] = [
-        (entry.tensor, entry.shared_weight_ids) for entry in inputs if entry.shared_weight_ids
-    ]
+    by_id: dict[int, _AliasEntry] = {}
+    by_base: dict[int, _AliasEntry] = {}
+    by_storage: dict[tuple[torch.device, int], _AliasEntry] = {}
+    # Pin referenced _base tensors so Python cannot recycle their IDs during this call.
+    pinned_bases: list[torch.Tensor] = []
+    for entry in inputs:
+        if not entry.read_only and not entry.shared_weight_ids:
+            continue
+        src = entry.tensor
+        _record_alias(by_id, id(src), entry.read_only, entry.shared_weight_ids)
+        dev = src.device
+        if dev.type not in ("cpu", "cuda"):
+            continue
+        s_base = src._base
+        if s_base is not None:
+            pinned_bases.append(s_base)
+            _record_alias(by_base, id(s_base), entry.read_only, entry.shared_weight_ids)
+        s_storage = src.untyped_storage()
+        s_ptr = s_storage.data_ptr()
+        if s_ptr != 0 and s_storage.nbytes() > 0:
+            _record_alias(by_storage, (dev, s_ptr), entry.read_only, entry.shared_weight_ids)
+
     outputs: list[worker_memory.ResidentTensor] = []
     for out_idx, value in enumerate(raw_outputs):
         if not isinstance(value, torch.Tensor):
             raise TypeError(f"output[{out_idx}] produced {type(value).__name__}, expected torch.Tensor")
+        if not by_id:
+            outputs.append(worker_memory.ResidentTensor(tensor=value))
+            continue
+        ro = False
+        merged_sids: dict[int, None] | None = None
         alias_indices: frozenset[int] = (
             output_input_aliases[out_idx] if out_idx < len(output_input_aliases) else frozenset()
         )
-        may_alias_ro = any(inputs[in_idx].read_only for in_idx in alias_indices)
-        shared_ids: list[int] = []
-        for in_idx in sorted(alias_indices):
-            for sid in inputs[in_idx].shared_weight_ids:
-                if sid not in shared_ids:
-                    shared_ids.append(sid)
-        for sid in _aliased_shared_ids(value, shared_sources, op_may_alias=False):
-            if sid not in shared_ids:
-                shared_ids.append(sid)
+        if alias_indices:
+            for in_idx in sorted(alias_indices):
+                in_entry = inputs[in_idx]
+                ro = ro or in_entry.read_only
+                if in_entry.shared_weight_ids:
+                    if merged_sids is None:
+                        merged_sids = {}
+                    for sid in in_entry.shared_weight_ids:
+                        merged_sids[sid] = None
+        dev = value.device
+        is_host_or_cuda = dev.type in ("cpu", "cuda")
+        t_base = value._base if is_host_or_cuda else None
+        storage_match: _AliasEntry | None = None
+        if is_host_or_cuda and by_storage:
+            t_storage = value.untyped_storage()
+            t_ptr = t_storage.data_ptr()
+            if t_ptr != 0 and t_storage.nbytes() > 0:
+                storage_match = by_storage.get((dev, t_ptr))
+        for match in (
+            by_id.get(id(value)),
+            by_id.get(id(t_base)) if t_base is not None else None,
+            by_base.get(id(t_base)) if (t_base is not None and by_base) else None,
+            storage_match,
+        ):
+            if match is None:
+                continue
+            ro = ro or match.read_only
+            if match.shared_ids:
+                if merged_sids is None:
+                    merged_sids = dict(match.shared_ids)
+                else:
+                    merged_sids.update(match.shared_ids)
         outputs.append(
             worker_memory.ResidentTensor(
                 tensor=value,
-                read_only=may_alias_ro or _aliases_read_only(value, ro_tensors, op_may_alias=False),
-                shared_weight_ids=tuple(shared_ids),
+                read_only=ro,
+                shared_weight_ids=tuple(merged_sids) if merged_sids else (),
             )
         )
+    pinned_bases.clear()
     return outputs
 
 
