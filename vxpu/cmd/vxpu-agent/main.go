@@ -54,6 +54,8 @@ type agentOptions struct {
 	mountRoot string
 	// workRoot is the root directory for process work directories and staged blobs.
 	workRoot string
+	// maxBlobCacheBytes is the maximum total size in bytes of staged blobs retained in BlobDir, or 0 for no explicit byte cap.
+	maxBlobCacheBytes int64
 	// storeURL is the URL of the content-addressed store (modelstore).
 	storeURL string
 	// tlsDir is the directory containing ca.crt, tls.crt, and tls.key for mTLS, or empty for plaintext.
@@ -72,6 +74,7 @@ func main() {
 	flag.StringVar(&opts.host, "host", "", "hostname or IP address published in process endpoints")
 	flag.StringVar(&opts.mountRoot, "mount-root", "/mnt/vxpu-weights", "where weights disks are mounted, one directory per device name")
 	flag.StringVar(&opts.workRoot, "work-root", "/mnt/ssd", "root directory for process work directories and plan files")
+	flag.Int64Var(&opts.maxBlobCacheBytes, "max-blob-cache-bytes", 0, "maximum total bytes of staged blobs retained in <work-root>/blobs; 0 disables the explicit byte cap")
 	flag.StringVar(&opts.storeURL, "store", "", "URL of the content-addressed store (modelstore)")
 	flag.StringVar(&opts.tlsDir, "tls-dir", "", "directory containing ca.crt, tls.crt, and tls.key for agent mTLS; empty serves plaintext")
 	flag.StringVar(&opts.compileRequest, "compile-request", "", "modelstore reference (repository:tag) of a CompileRequest to build once and exit")
@@ -128,6 +131,7 @@ func run(ctx context.Context, opts agentOptions) error {
 	srv.Host = opts.host
 	srv.SoftwareVersion = version
 	srv.TLSDir = opts.tlsDir
+	srv.MaxBlobCacheBytes = opts.maxBlobCacheBytes
 	if err := srv.Start(); err != nil {
 		return err
 	}
@@ -142,7 +146,7 @@ func run(ctx context.Context, opts agentOptions) error {
 
 	srv.StartReaper()
 
-	log.Info("vxpu-agent serving", "address", lis.Addr().String(), "mountRoot", opts.mountRoot, "workRoot", srv.WorkRoot, "softwareVersion", version, "mtls", opts.tlsDir != "")
+	log.Info("vxpu-agent serving", "address", lis.Addr().String(), "mountRoot", opts.mountRoot, "workRoot", srv.WorkRoot, "maxBlobCacheBytes", srv.MaxBlobCacheBytes, "softwareVersion", version, "mtls", opts.tlsDir != "")
 	return s.Serve(lis)
 }
 
@@ -157,6 +161,7 @@ func runCompile(ctx context.Context, opts agentOptions) error {
 	}
 	srv.Host = "127.0.0.1"
 	srv.SoftwareVersion = strings.TrimSpace(softwareVersion)
+	srv.MaxBlobCacheBytes = opts.maxBlobCacheBytes
 	if err := srv.Start(); err != nil {
 		return err
 	}

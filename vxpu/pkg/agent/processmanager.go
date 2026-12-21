@@ -149,8 +149,9 @@ type processManager struct {
 	// blobDir is the local staged blob directory passed via --blob-dir to processes that accept it.
 	blobDir string
 
-	// stageArtifact stages a store artifact reference into a local directory.
-	stageArtifact func(ctx context.Context, ref, destDir string) error
+	// stageArtifact stages a store artifact reference into a local directory and
+	// returns a callback that releases its blob pins once the process exits.
+	stageArtifact func(ctx context.Context, ref, destDir string) (func(), error)
 
 	// tpuChipCount returns the number of Cloud TPU chips accessible to the agent.
 	tpuChipCount func(ctx context.Context) int32
@@ -268,7 +269,15 @@ func (m *processManager) StartProcess(ctx context.Context, req *pb.StartProcessR
 		return nil, status.Errorf(codes.Internal, "creating process directory: %v", err)
 	}
 
-	var stagedArtifactDir string
+	var (
+		stagedArtifactDir string
+		unpinArtifact     func()
+	)
+	defer func() {
+		if unpinArtifact != nil {
+			unpinArtifact()
+		}
+	}()
 	if req.GetArtifact() != "" {
 		if !cfg.AcceptsArtifact {
 			return nil, status.Errorf(codes.InvalidArgument, "process %q does not accept artifact", req.GetProcess())
@@ -283,9 +292,11 @@ func (m *processManager) StartProcess(ctx context.Context, req *pb.StartProcessR
 			return resp, err
 		}
 		stagedArtifactDir = filepath.Join(runDir, "artifact")
-		if err := m.stageArtifact(ctx, req.GetArtifact(), stagedArtifactDir); err != nil {
+		unpin, err := m.stageArtifact(ctx, req.GetArtifact(), stagedArtifactDir)
+		if err != nil {
 			return nil, err
 		}
+		unpinArtifact = unpin
 	}
 
 	m.mu.Lock()
@@ -388,11 +399,13 @@ func (m *processManager) StartProcess(ctx context.Context, req *pb.StartProcessR
 		cmd:      cmd,
 		output:   tb,
 		done:     make(chan struct{}),
+		onExit:   unpinArtifact,
 		state:    "running",
 		pid:      cmd.Process.Pid,
 		port:     assignedPort,
 		endpoint: endpoint,
 	}
+	unpinArtifact = nil
 	m.processes[id] = proc
 	if m.pids == nil {
 		m.pids = make(map[int]*trackedProcess)
@@ -845,6 +858,9 @@ type trackedProcess struct {
 	// done is closed when the process exits.
 	done chan struct{}
 
+	// onExit releases resources held while the process is running, such as staged artifact blob pins.
+	onExit func()
+
 	// mu synchronizes access to mutable state fields.
 	mu sync.Mutex
 
@@ -922,6 +938,9 @@ func (p *trackedProcess) recordExit(ws syscall.WaitStatus) {
 		}
 	}
 	p.mu.Unlock()
+	if p.onExit != nil {
+		p.onExit()
+	}
 	close(p.done)
 	go func() {
 		if err := p.cmd.Wait(); err != nil && !errors.Is(err, syscall.ECHILD) {
@@ -959,6 +978,9 @@ func (p *trackedProcess) wait() {
 		}
 	}
 	p.mu.Unlock()
+	if p.onExit != nil {
+		p.onExit()
+	}
 	close(p.done)
 }
 
