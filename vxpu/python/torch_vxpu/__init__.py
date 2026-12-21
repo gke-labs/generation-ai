@@ -26,12 +26,14 @@ from __future__ import annotations
 import atexit
 import contextlib
 import hashlib
+import itertools
 import os
+import queue
 import sys
 import tempfile
 import threading
 import weakref
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from types import ModuleType, TracebackType
 from typing import Any, Protocol, TypeGuard
 
@@ -46,9 +48,17 @@ from vxpu import plan, remote, worker_pb2, worker_pb2_grpc, worker_server
 
 _CPP_SOURCE: str = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_C.cpp")
 
-# Disjoint upper-half client handle range when sharing a vxpu.remote.RemoteSession.
-_SHARED_SESSION_HANDLE_START: int = (1 << 63) + (1 << 61)
+# Disjoint upper-half client handle ranges:
+# - RemoteSession uses [2^63, 2^63 + 2^61).
+# - _C.cpp uses [2^63, ...) when owned and [2^63 + 2^61, 2^63 + 2^62) when attached.
+# - StreamPutTensor uses [2^63 + 2^62, 2^64) monotonically across attachments.
 _DEFAULT_CLIENT_HANDLE_START: int = 1 << 63
+_SHARED_SESSION_HANDLE_START: int = (1 << 63) + (1 << 61)
+_PUT_HANDLE_START: int = (1 << 63) + (1 << 62)
+_MAX_STREAM_INTERNED_OPS: int = 4096
+_STATUS_CODE_NAMES: dict[int, str] = {
+    int(code.value[0]): code.name for code in grpc.StatusCode
+}
 _GRPC_OPTIONS: tuple[tuple[str, int], ...] = (
     ("grpc.max_send_message_length", worker_server.MAX_MESSAGE_BYTES),
     ("grpc.max_receive_message_length", worker_server.MAX_MESSAGE_BYTES),
@@ -117,6 +127,7 @@ _ext: _NativeExt | None = None
 _registered: bool = False
 _active_session: VxpuSession | None = None
 _next_shared_handle: int = _SHARED_SESSION_HANDLE_START
+_put_handle_counter: Iterator[int] = itertools.count(_PUT_HANDLE_START)
 
 
 def _build_cache_dir() -> str:
@@ -317,6 +328,16 @@ def _encode_tagged_arg(item: _TaggedArg) -> worker_pb2.OpArg:
     raise ValueError(f"unknown C++ encoded arg tag: {tag}")
 
 
+def _encode_op_args(
+    raw_args: Sequence[_TaggedArg],
+    raw_kwargs: Sequence[tuple[str, _TaggedArg]],
+) -> tuple[list[worker_pb2.OpArg], list[worker_pb2.NamedOpArg]]:
+    return (
+        [_encode_tagged_arg(a) for a in raw_args],
+        [worker_pb2.NamedOpArg(name=k, value=_encode_tagged_arg(v)) for k, v in raw_kwargs],
+    )
+
+
 def _contiguous_strides(shape: Sequence[int]) -> list[int]:
     strides = [1] * len(shape)
     acc = 1
@@ -348,6 +369,295 @@ def _decode_op_result_to_tagged(res: worker_pb2.OpResult) -> object:
         items = [_decode_op_result_to_tagged(item) for item in res.sequence_val.items]
         return (6, bool(res.sequence_val.is_tuple), items)
     raise ValueError(f"unsupported OpResult kind: {kind!r}")
+
+
+class TensorStreamError(RuntimeError):
+    """Raised when TensorWorker reports a StreamErrorReply or stream failure."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: int = 0,
+        frame_index: int = 0,
+        request_id: int = 0,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.frame_index = frame_index
+        self.request_id = request_id
+
+
+class _StreamCall(Iterator[worker_pb2.StreamResponse], Protocol):
+    def cancel(self) -> bool: ...
+
+
+class _PendingReply:
+    __slots__ = ("event", "response")
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.response: worker_pb2.StreamResponse | None = None
+
+
+def _format_stream_error(err: worker_pb2.StreamErrorReply) -> TensorStreamError:
+    code = int(err.code)
+    name = _STATUS_CODE_NAMES.get(code, str(code))
+    return TensorStreamError(
+        f"TensorStream error ({name}, frame={err.frame_index}, request_id={err.request_id}): {err.message}",
+        code=code,
+        frame_index=int(err.frame_index),
+        request_id=int(err.request_id),
+    )
+
+
+class _TensorStreamClient:
+    """Manages one bidirectional TensorWorker.TensorStream RPC."""
+
+    def __init__(
+        self,
+        stub: worker_pb2_grpc.TensorWorkerStub,
+        session_id: str,
+        timeout: float,
+        *,
+        max_interned_ops: int = _MAX_STREAM_INTERNED_OPS,
+    ) -> None:
+        self._stub = stub
+        self._session_id = session_id
+        self._timeout = timeout
+        self._max_interned_ops = max_interned_ops
+        self._lock = threading.Lock()
+        self._req_q: queue.Queue[worker_pb2.StreamRequest | None] = queue.Queue()
+        self._open_event = threading.Event()
+        self._opened = False
+        self._closed = False
+        self._sentinel_sent = False
+        self._error: BaseException | None = None
+        self._waiters: dict[int, _PendingReply] = {}
+        self._next_req_id = 1
+        self._send_seq = 0
+        self._acked_seq = 0
+        self._interned_ops: dict[str, int] = {}
+        self._call: _StreamCall | None = None
+        self._reader: threading.Thread | None = None
+
+    def open(self) -> bool:
+        """Opens the stream; returns False if the server returns UNIMPLEMENTED."""
+        self._req_q.put_nowait(
+            worker_pb2.StreamRequest(open_stream=worker_pb2.StreamOpen(session_id=self._session_id))
+        )
+        try:
+            self._call = self._stub.TensorStream(iter(self._req_q.get, None))
+        except grpc.RpcError as err:
+            self.close()
+            if err.code() == grpc.StatusCode.UNIMPLEMENTED:
+                return False
+            raise
+        except BaseException:
+            self.close()
+            raise
+
+        self._reader = threading.Thread(
+            target=self._reader_loop,
+            name=f"vxpu-stream-{self._session_id[:8]}",
+            daemon=True,
+        )
+        self._reader.start()
+
+        if not self._open_event.wait(timeout=self._timeout):
+            self.close(cancel=True)
+            raise TensorStreamError(f"timed out opening TensorStream for {self._session_id!r}")
+
+        with self._lock:
+            opened, err = self._opened, self._error
+        if opened and err is None:
+            return True
+        self.close()
+        if isinstance(err, grpc.RpcError) and err.code() == grpc.StatusCode.UNIMPLEMENTED:
+            return False
+        raise err if err is not None else TensorStreamError("TensorStream closed before StreamOpened")
+
+    def _drain_waiters_locked(self, *, send_sentinel: bool) -> list[_PendingReply]:
+        waiters = list(self._waiters.values())
+        self._waiters.clear()
+        if send_sentinel and not self._sentinel_sent:
+            self._sentinel_sent = True
+            self._req_q.put_nowait(None)
+        return waiters
+
+    def _wake(self, waiters: Sequence[_PendingReply]) -> None:
+        self._open_event.set()
+        for waiter in waiters:
+            waiter.event.set()
+
+    def _fail(self, err: BaseException, *, cancel_call: bool = False) -> None:
+        with self._lock:
+            if self._error is None:
+                self._error = err
+            call = self._call
+            waiters = self._drain_waiters_locked(send_sentinel=True)
+        self._wake(waiters)
+        if cancel_call and call is not None:
+            call.cancel()
+
+    def _reader_loop(self) -> None:
+        call = self._call
+        assert call is not None
+        try:
+            for resp in call:
+                kind = resp.WhichOneof("frame")
+                if kind == "stream_opened":
+                    with self._lock:
+                        self._opened = True
+                    self._open_event.set()
+                elif kind == "get_tensor_reply":
+                    self._complete_waiter(int(resp.get_tensor_reply.request_id), resp)
+                elif kind == "sync_reply":
+                    self._complete_waiter(int(resp.sync_reply.request_id), resp)
+                elif kind == "error_reply":
+                    self._fail(_format_stream_error(resp.error_reply), cancel_call=True)
+                    return
+                else:
+                    self._fail(
+                        TensorStreamError(f"unexpected TensorStream frame: {kind!r}"),
+                        cancel_call=True,
+                    )
+                    return
+            with self._lock:
+                unexpected = not self._closed
+                if unexpected and self._error is None:
+                    self._error = TensorStreamError("TensorStream closed unexpectedly by server")
+                waiters = self._drain_waiters_locked(send_sentinel=unexpected)
+            self._wake(waiters)
+        except BaseException as err:
+            self._fail(err, cancel_call=True)
+
+    def _complete_waiter(self, req_id: int, resp: worker_pb2.StreamResponse) -> None:
+        with self._lock:
+            waiter = self._waiters.pop(req_id, None)
+        if waiter is not None:
+            waiter.response = resp
+            waiter.event.set()
+
+    def _check_open_locked(self) -> None:
+        if self._error is not None:
+            raise self._error
+        if self._closed:
+            raise TensorStreamError("TensorStream is closed")
+
+    def send(self, req: worker_pb2.StreamRequest) -> None:
+        with self._lock:
+            self._check_open_locked()
+            self._send_seq += 1
+            self._req_q.put_nowait(req)
+
+    def send_ops_batch(self, ops: Sequence[tuple[str, worker_pb2.StreamRunOp]]) -> None:
+        """Atomically interns new op names (up to cap) and enqueues a StreamRunOpsBatch."""
+        with self._lock:
+            self._check_open_locked()
+            stream_ops: list[worker_pb2.StreamRunOp] = []
+            for op_name, op_msg in ops:
+                op_id = self._interned_ops.get(op_name)
+                if op_id is None and len(self._interned_ops) < self._max_interned_ops:
+                    op_id = len(self._interned_ops) + 1
+                    self._send_seq += 1
+                    self._req_q.put_nowait(
+                        worker_pb2.StreamRequest(
+                            intern_op=worker_pb2.StreamInternOp(op_id=op_id, op_name=op_name)
+                        )
+                    )
+                    self._interned_ops[op_name] = op_id
+                if op_id is not None:
+                    op_msg.op_id = op_id
+                else:
+                    op_msg.op = op_name
+                stream_ops.append(op_msg)
+            self._send_seq += 1
+            self._req_q.put_nowait(
+                worker_pb2.StreamRequest(
+                    run_ops_batch=worker_pb2.StreamRunOpsBatch(ops=stream_ops)
+                )
+            )
+
+    def _round_trip(
+        self,
+        make_req: Callable[[int], worker_pb2.StreamRequest],
+        expected_frame: str,
+    ) -> worker_pb2.StreamResponse:
+        waiter = _PendingReply()
+        with self._lock:
+            self._check_open_locked()
+            req_id = self._next_req_id
+            self._next_req_id += 1
+            seq = self._send_seq
+            self._waiters[req_id] = waiter
+            self._req_q.put_nowait(make_req(req_id))
+
+        if not waiter.event.wait(timeout=self._timeout):
+            err = TensorStreamError(
+                f"timed out waiting for TensorStream reply (request_id={req_id})",
+                request_id=req_id,
+            )
+            self._fail(err, cancel_call=True)
+            raise err
+
+        if waiter.response is not None:
+            with self._lock:
+                self._acked_seq = max(self._acked_seq, seq)
+            if waiter.response.WhichOneof("frame") != expected_frame:
+                raise TensorStreamError(
+                    f"expected {expected_frame}, got {waiter.response.WhichOneof('frame')!r}"
+                )
+            return waiter.response
+
+        with self._lock:
+            err = self._error
+        raise err if err is not None else TensorStreamError(
+            f"TensorStream closed while awaiting reply (request_id={req_id})",
+            request_id=req_id,
+        )
+
+    def get_tensor(self, handle: int) -> worker_pb2.StreamGetTensorReply:
+        return self._round_trip(
+            lambda rid: worker_pb2.StreamRequest(
+                get_tensor=worker_pb2.StreamGetTensor(request_id=rid, handle=handle)
+            ),
+            "get_tensor_reply",
+        ).get_tensor_reply
+
+    def sync(self, *, wait: bool = True) -> None:
+        self._round_trip(
+            lambda rid: worker_pb2.StreamRequest(
+                sync=worker_pb2.StreamSync(request_id=rid, wait=wait)
+            ),
+            "sync_reply",
+        )
+
+    def drain(self) -> None:
+        """Waits for all prior fire-and-forget frames to finish on the worker."""
+        with self._lock:
+            self._check_open_locked()
+            needs_drain = self._acked_seq < self._send_seq
+        if needs_drain:
+            self.sync(wait=False)
+
+    def close(self, *, cancel: bool = False) -> None:
+        with self._lock:
+            was_closed = self._closed
+            self._closed = True
+            should_cancel = cancel or self._error is not None
+            call, reader = self._call, self._reader
+            waiters = self._drain_waiters_locked(send_sentinel=True)
+        self._wake(waiters)
+        if should_cancel and call is not None:
+            call.cancel()
+        if reader is not None and reader is not threading.current_thread() and not was_closed:
+            reader.join(timeout=min(self._timeout, 5.0))
+            if reader.is_alive() and call is not None:
+                call.cancel()
+                reader.join(timeout=1.0)
+        with self._lock:
+            self._call = None
 
 
 class _VxpuFunctionHandle:
@@ -388,16 +698,18 @@ class VxpuSession:
         self._stack = contextlib.ExitStack()
         self._ext = ensure_registered()
         self.device = torch.device("vxpu:0")
-        self._ext.set_callbacks(
-            self._put_tensor,
-            self._get_tensor,
-            self._flush_ops,
-            self._run_op_sync,
-            self._free_tensors,
-            self._sync_rpc,
-            next_client_handle,
-        )
+        stream = _TensorStreamClient(stub, session_id, timeout)
+        self._stream: _TensorStreamClient | None = stream if stream.open() else None
         try:
+            self._ext.set_callbacks(
+                self._put_tensor,
+                self._get_tensor,
+                self._flush_ops,
+                self._run_op_sync,
+                self._free_tensors,
+                self._sync_rpc,
+                next_client_handle,
+            )
             self._stack.enter_context(plan.override_env("USE_HUB_KERNELS", "0"))
             self._stack.enter_context(plan.override_env("HF_DEACTIVATE_ASYNC_LOAD", "1"))
             if plan.env_flag("VXPU_REMOTE_PRETRAINED", True)[0]:
@@ -407,11 +719,18 @@ class VxpuSession:
         except BaseException:
             self._stack.close()
             self._ext.clear_callbacks()
+            if self._stream is not None:
+                self._stream.close(cancel=True)
+                self._stream = None
             raise
 
     @property
     def closed(self) -> bool:
         return self._closed
+
+    @property
+    def using_stream(self) -> bool:
+        return self._stream is not None
 
     @staticmethod
     def supports_dtype(dtype: torch.dtype) -> bool:
@@ -426,6 +745,10 @@ class VxpuSession:
     def enqueue_free_function(self, handle: int) -> None:
         if not self._closed:
             self._pending_fn_frees.append(handle)
+
+    def _drain_stream(self) -> None:
+        if self._stream is not None:
+            self._stream.drain()
 
     def _flush_fn_frees(self) -> None:
         if self._closed or not self._pending_fn_frees:
@@ -453,6 +776,7 @@ class VxpuSession:
         slot_meta: Sequence[worker_pb2.SlotMeta] = (),
     ) -> _VxpuFunctionHandle:
         self._ext.flush()
+        self._drain_stream()
         self._flush_fn_frees()
         req = worker_pb2.DefineFunctionRequest(
             session_id=self.session_id,
@@ -488,6 +812,7 @@ class VxpuSession:
         if self._closed:
             raise RuntimeError("vxpu session is closed")
         self._ext.flush()
+        self._drain_stream()
         req = worker_pb2.LoadModelWeightsRequest(
             session_id=self.session_id,
             artifact=artifact,
@@ -507,8 +832,9 @@ class VxpuSession:
                 resolved.append((item.name, item.tensor, scalar_type))
         except BaseException:
             if all_handles:
-                with contextlib.suppress(grpc.RpcError):
+                with contextlib.suppress(grpc.RpcError, TensorStreamError):
                     self._free_tensors(all_handles)
+                    self._drain_stream()
             raise
         wrapped: dict[str, torch.Tensor] = {}
         wrapped_handles: set[int] = set()
@@ -520,15 +846,17 @@ class VxpuSession:
             wrapped.clear()
             unwrapped = [h for h in all_handles if h not in wrapped_handles]
             if unwrapped:
-                with contextlib.suppress(grpc.RpcError):
+                with contextlib.suppress(grpc.RpcError, TensorStreamError):
                     self._free_tensors(unwrapped)
-            with contextlib.suppress(grpc.RpcError):
+            with contextlib.suppress(grpc.RpcError, TensorStreamError):
                 self._ext.flush()
+                self._drain_stream()
             raise
         return wrapped
 
     def call_function(self, handle: int, input_handles: Sequence[int]) -> list[torch.Tensor]:
         self._ext.flush()
+        self._drain_stream()
         resp = self._stub.CallFunction(
             worker_pb2.CallFunctionRequest(
                 session_id=self.session_id,
@@ -541,44 +869,74 @@ class VxpuSession:
 
     def _put_tensor(self, cpu_tensor: torch.Tensor) -> int:
         raw = worker_server.tensor_to_bytes(cpu_tensor)
+        shape = [int(d) for d in cpu_tensor.shape]
+        dtype_name = worker_server.dtype_to_name(cpu_tensor.dtype)
+        if self._stream is not None:
+            handle = next(_put_handle_counter)
+            self._stream.send(
+                worker_pb2.StreamRequest(
+                    put_tensor=worker_pb2.StreamPutTensor(
+                        handle=handle, shape=shape, dtype=dtype_name, data=raw
+                    )
+                )
+            )
+            return handle
         req = worker_pb2.PutTensorRequest(
-            session_id=self.session_id,
-            shape=[int(d) for d in cpu_tensor.shape],
-            dtype=worker_server.dtype_to_name(cpu_tensor.dtype),
-            data=raw,
+            session_id=self.session_id, shape=shape, dtype=dtype_name, data=raw
         )
-        resp = self._stub.PutTensor(req, timeout=self._timeout)
-        return int(resp.tensor.handle)
+        return int(self._stub.PutTensor(req, timeout=self._timeout).tensor.handle)
 
     def _get_tensor(self, handle: int) -> torch.Tensor:
-        req = worker_pb2.GetTensorRequest(session_id=self.session_id, handle=handle)
-        resp = self._stub.GetTensor(req, timeout=self._timeout)
-        shape = [int(d) for d in resp.tensor.shape]
+        if self._stream is not None:
+            reply = self._stream.get_tensor(handle)
+            meta, data = reply.tensor, reply.data
+        else:
+            resp = self._stub.GetTensor(
+                worker_pb2.GetTensorRequest(session_id=self.session_id, handle=handle),
+                timeout=self._timeout,
+            )
+            meta, data = resp.tensor, resp.data
         return worker_server.bytes_to_tensor(
-            resp.data, shape, resp.tensor.dtype, torch.device("cpu")
+            data, [int(d) for d in meta.shape], meta.dtype, torch.device("cpu")
         )
 
     def _flush_ops(self, py_ops: list[_QueuedOp], py_frees: list[int]) -> None:
         del py_frees
+        if not py_ops:
+            return
+        if self._stream is not None:
+            encoded: list[tuple[str, worker_pb2.StreamRunOp]] = []
+            for op_name, raw_args, raw_kwargs, raw_frees, raw_outs in py_ops:
+                args, kwargs = _encode_op_args(raw_args, raw_kwargs)
+                encoded.append(
+                    (
+                        op_name,
+                        worker_pb2.StreamRunOp(
+                            args=args,
+                            kwargs=kwargs,
+                            free_handles=raw_frees,
+                            output_handles=raw_outs,
+                        ),
+                    )
+                )
+            self._stream.send_ops_batch(encoded)
+            return
         batch_ops: list[worker_pb2.BatchOp] = []
         for op_name, raw_args, raw_kwargs, raw_frees, raw_outs in py_ops:
+            args, kwargs = _encode_op_args(raw_args, raw_kwargs)
             batch_ops.append(
                 worker_pb2.BatchOp(
                     op=op_name,
-                    args=[_encode_tagged_arg(a) for a in raw_args],
-                    kwargs=[
-                        worker_pb2.NamedOpArg(name=k, value=_encode_tagged_arg(v))
-                        for k, v in raw_kwargs
-                    ],
+                    args=args,
+                    kwargs=kwargs,
                     free_handles=raw_frees,
                     output_handles=raw_outs,
                 )
             )
-        if batch_ops:
-            self._stub.RunOps(
-                worker_pb2.RunOpsRequest(session_id=self.session_id, ops=batch_ops),
-                timeout=self._timeout,
-            )
+        self._stub.RunOps(
+            worker_pb2.RunOpsRequest(session_id=self.session_id, ops=batch_ops),
+            timeout=self._timeout,
+        )
 
     def _run_op_sync(
         self,
@@ -586,28 +944,36 @@ class VxpuSession:
         py_args: list[_TaggedArg],
         py_kwargs: list[tuple[str, _TaggedArg]],
     ) -> object:
+        self._drain_stream()
+        args, kwargs = _encode_op_args(py_args, py_kwargs)
         req = worker_pb2.RunOpRequest(
-            session_id=self.session_id,
-            op=op_name,
-            args=[_encode_tagged_arg(a) for a in py_args],
-            kwargs=[
-                worker_pb2.NamedOpArg(name=k, value=_encode_tagged_arg(v))
-                for k, v in py_kwargs
-            ],
+            session_id=self.session_id, op=op_name, args=args, kwargs=kwargs
         )
-        resp = self._stub.RunOp(req, timeout=self._timeout)
-        return _decode_op_result_to_tagged(resp.result)
+        return _decode_op_result_to_tagged(self._stub.RunOp(req, timeout=self._timeout).result)
 
-    def _free_tensors(self, handles: list[int]) -> None:
-        if not handles or self._closed:
-            return
+    def _free_tensors_unary(self, handles: list[int]) -> None:
         self._stub.FreeTensors(
             worker_pb2.FreeTensorsRequest(session_id=self.session_id, handles=handles),
             timeout=self._timeout,
         )
 
+    def _free_tensors(self, handles: list[int]) -> None:
+        if not handles or self._closed:
+            return
+        if self._stream is not None:
+            self._stream.send(
+                worker_pb2.StreamRequest(
+                    free_handles=worker_pb2.StreamFreeHandles(handles=handles)
+                )
+            )
+            return
+        self._free_tensors_unary(handles)
+
     def _sync_rpc(self) -> None:
         if self._closed:
+            return
+        if self._stream is not None:
+            self._stream.sync(wait=True)
             return
         self._stub.Sync(
             worker_pb2.SyncRequest(session_id=self.session_id, wait=True),
@@ -621,6 +987,7 @@ class VxpuSession:
     def flush_frees(self) -> None:
         if not self._closed:
             self._ext.flush()
+            self._drain_stream()
             self._flush_fn_frees()
 
     def synchronize(self) -> None:
@@ -635,8 +1002,10 @@ class VxpuSession:
             flush_failed = False
             try:
                 self._ext.flush()
+                if not self._owns_session:
+                    self._drain_stream()
                 self._flush_fn_frees()
-            except grpc.RpcError:
+            except (grpc.RpcError, TensorStreamError):
                 flush_failed = True
             if not self._owns_session:
                 _next_shared_handle = max(_next_shared_handle, self._ext.next_client_handle())
@@ -644,9 +1013,13 @@ class VxpuSession:
             if _active_session is self:
                 abandoned_frees = self._ext.clear_callbacks()
                 _active_session = None
+            stream = self._stream
+            self._stream = None
+            if stream is not None:
+                stream.close()
             if flush_failed and not self._owns_session and abandoned_frees:
                 try:
-                    self._free_tensors(abandoned_frees)
+                    self._free_tensors_unary(abandoned_frees)
                 except grpc.RpcError:
                     pass
             self._closed = True
@@ -662,6 +1035,9 @@ class VxpuSession:
                 self._channel.close()
                 self._channel = None
         finally:
+            if self._stream is not None:
+                self._stream.close(cancel=True)
+                self._stream = None
             self._closed = True
             self._stack.close()
 

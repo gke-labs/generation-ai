@@ -26,9 +26,10 @@ import gc
 import os
 import subprocess
 import sys
+import threading
 import time
 import unittest
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Sequence
 from concurrent import futures
 from typing import Any
 
@@ -102,6 +103,65 @@ def _run_in_subprocess() -> int:
             self.free_handles_count: int = 0
             self.freed_handles: list[int] = []
             self.executed_ops: list[str] = []
+            self.stream_opens: int = 0
+            self.stream_frame_counts: dict[str, int] = {}
+            self.interned_op_names: list[str] = []
+            self.inline_op_names: list[str] = []
+            self.unary_put_calls: int = 0
+            self.unary_get_calls: int = 0
+            self.unary_run_ops_calls: int = 0
+            self.unary_free_calls: int = 0
+            self.unary_sync_calls: int = 0
+            self.unimplemented_stream: bool = False
+            self.drop_on_sync: bool = False
+
+        def _record_frees(self, handles: Sequence[int]) -> None:
+            self.free_handles_count += len(handles)
+            self.freed_handles.extend(int(h) for h in handles)
+
+        def TensorStream(
+            self,
+            request_iterator: Iterator[worker_pb2.StreamRequest],
+            context: grpc.ServicerContext,
+        ) -> Iterator[worker_pb2.StreamResponse]:
+            if self.unimplemented_stream:
+                context.abort(grpc.StatusCode.UNIMPLEMENTED, "TensorStream disabled in test")
+            self.stream_opens += 1
+
+            def _counting_iter() -> Iterator[worker_pb2.StreamRequest]:
+                id_to_name: dict[int, str] = {}
+                for req in request_iterator:
+                    kind = req.WhichOneof("frame")
+                    if kind is not None:
+                        self.stream_frame_counts[kind] = (
+                            self.stream_frame_counts.get(kind, 0) + 1
+                        )
+                    if kind == "sync" and self.drop_on_sync:
+                        return
+                    if kind == "intern_op":
+                        id_to_name[int(req.intern_op.op_id)] = req.intern_op.op_name
+                        self.interned_op_names.append(req.intern_op.op_name)
+                    elif kind == "run_op":
+                        if req.run_op.WhichOneof("target") == "op":
+                            self.inline_op_names.append(req.run_op.op)
+                            self.executed_ops.append(req.run_op.op)
+                        else:
+                            self.executed_ops.append(id_to_name.get(int(req.run_op.op_id), ""))
+                        self._record_frees(req.run_op.free_handles)
+                    elif kind == "run_ops_batch":
+                        for op in req.run_ops_batch.ops:
+                            if op.WhichOneof("target") == "op":
+                                self.inline_op_names.append(op.op)
+                                self.executed_ops.append(op.op)
+                            else:
+                                self.executed_ops.append(id_to_name.get(int(op.op_id), ""))
+                            self._record_frees(op.free_handles)
+                        self._record_frees(req.run_ops_batch.free_handles)
+                    elif kind == "free_handles":
+                        self._record_frees(req.free_handles.handles)
+                    yield req
+
+            yield from super().TensorStream(_counting_iter(), context)
 
         def DefineFunction(
             self,
@@ -119,15 +179,31 @@ def _run_in_subprocess() -> int:
             self.call_calls += 1
             return super().CallFunction(request, context)
 
+        def PutTensor(
+            self,
+            request: worker_pb2.PutTensorRequest,
+            context: grpc.ServicerContext,
+        ) -> worker_pb2.PutTensorResponse:
+            self.unary_put_calls += 1
+            return super().PutTensor(request, context)
+
+        def GetTensor(
+            self,
+            request: worker_pb2.GetTensorRequest,
+            context: grpc.ServicerContext,
+        ) -> worker_pb2.GetTensorResponse:
+            self.unary_get_calls += 1
+            return super().GetTensor(request, context)
+
         def RunOps(
             self,
             request: worker_pb2.RunOpsRequest,
             context: grpc.ServicerContext,
         ) -> worker_pb2.RunOpsResponse:
+            self.unary_run_ops_calls += 1
             for op in request.ops:
                 self.executed_ops.append(op.op)
-                self.free_handles_count += len(op.free_handles)
-                self.freed_handles.extend(int(h) for h in op.free_handles)
+                self._record_frees(op.free_handles)
             return super().RunOps(request, context)
 
         def FreeTensors(
@@ -135,9 +211,17 @@ def _run_in_subprocess() -> int:
             request: worker_pb2.FreeTensorsRequest,
             context: grpc.ServicerContext,
         ) -> worker_pb2.FreeTensorsResponse:
-            self.free_handles_count += len(request.handles)
-            self.freed_handles.extend(int(h) for h in request.handles)
+            self.unary_free_calls += 1
+            self._record_frees(request.handles)
             return super().FreeTensors(request, context)
+
+        def Sync(
+            self,
+            request: worker_pb2.SyncRequest,
+            context: grpc.ServicerContext,
+        ) -> worker_pb2.SyncResponse:
+            self.unary_sync_calls += 1
+            return super().Sync(request, context)
 
         def get_worker_tensor(self, handle: int) -> torch.Tensor:
             for sid, sess in self._sessions.items():
@@ -215,13 +299,17 @@ def _run_in_subprocess() -> int:
                 self.assertAlmostEqual(float(x.sum().item()), float(x_cpu.sum().item()), places=4)
 
                 # Verify storage destruction queues handle frees without leaking.
+                torch_vxpu.synchronize()
                 before_frees = self.servicer.free_handles_count
                 tmp = (x + 2.0) * 3.0
                 _ = tmp.shape
                 del tmp
                 gc.collect()
                 torch_vxpu.flush()
+                torch_vxpu.synchronize()
                 self.assertGreater(self.servicer.free_handles_count, before_frees)
+                self.assertGreater(self.servicer.stream_opens, 0)
+                self.assertEqual(self.servicer.unary_run_ops_calls, 0)
 
         def test_session_epoch_isolation_and_stale_handle_safety(self) -> None:
             with torch_vxpu.connect(self.addr, device="cpu"):
@@ -285,36 +373,40 @@ def _run_in_subprocess() -> int:
                     ext.wrap_handle(1, [2], [1], 9999)
 
         def test_flush_ops_failure_still_frees_drained_handles(self) -> None:
-            # 1. Retry path: RunOps failure restores ops and frees without eager freeing;
+            # 1. Retry path: flush failure restores ops and frees without eager freeing;
             #    the retried flush() frees each drained handle exactly once.
             with torch_vxpu.connect(self.addr, device="cpu") as sess:
                 x = torch.ones((2, 2)).to("vxpu")
                 tmp = x + 1.0
-                torch_vxpu.flush()
+                torch_vxpu.synchronize()
                 del tmp
                 gc.collect()
 
-                # Queue an op and simulate a RunOps failure on the stub.
+                # Queue an op and simulate a batch send failure on the stream.
                 y = x + 2.0
-                orig_run_ops: Any = getattr(sess._stub, "RunOps")  # pyright: ignore[reportPrivateUsage]
+                stream = sess._stream  # pyright: ignore[reportPrivateUsage]
+                assert stream is not None
+                orig_send: Any = getattr(stream, "send_ops_batch")
                 before_len = len(self.servicer.freed_handles)
 
-                def _fail_run_ops(*args: object, **kwargs: object) -> object:
+                def _fail_send(*args: object, **kwargs: object) -> object:
                     del args, kwargs
-                    raise RuntimeError("injected RunOps failure")
+                    raise RuntimeError("injected stream send failure")
 
-                setattr(sess._stub, "RunOps", _fail_run_ops)  # pyright: ignore[reportPrivateUsage]
+                setattr(stream, "send_ops_batch", _fail_send)
                 try:
                     with self.assertRaises(RuntimeError):
                         torch_vxpu.flush()
                 finally:
-                    setattr(sess._stub, "RunOps", orig_run_ops)  # pyright: ignore[reportPrivateUsage]
+                    setattr(stream, "send_ops_batch", orig_send)
 
-                # No handles were eagerly freed while RunOps failed.
+                # No handles were eagerly freed while batch flush failed.
+                stream.sync(wait=False)
                 self.assertEqual(len(self.servicer.freed_handles), before_len)
 
                 # Retried flush() runs the preserved batch and frees each handle once.
                 torch_vxpu.flush()
+                torch_vxpu.synchronize()
                 freed_after_retry = self.servicer.freed_handles[before_len:]
                 self.assertGreater(len(freed_after_retry), 0)
                 self.assertEqual(len(freed_after_retry), len(set(freed_after_retry)))
@@ -325,24 +417,26 @@ def _run_in_subprocess() -> int:
             with torch_vxpu.connect(self.addr, device="cpu") as sess2:
                 x2 = torch.ones((2, 2)).to("vxpu")
                 tmp2 = x2 + 1.0
-                torch_vxpu.flush()
+                torch_vxpu.synchronize()
                 del tmp2
                 gc.collect()
 
                 _ = x2 + 2.0
-                orig_run_ops2: Any = getattr(sess2._stub, "RunOps")  # pyright: ignore[reportPrivateUsage]
+                stream2 = sess2._stream  # pyright: ignore[reportPrivateUsage]
+                assert stream2 is not None
+                orig_send2: Any = getattr(stream2, "send_ops_batch")
                 before_disconnect_len = len(self.servicer.freed_handles)
 
-                def _fail_run_ops2(*args: object, **kwargs: object) -> object:
+                def _fail_send2(*args: object, **kwargs: object) -> object:
                     del args, kwargs
-                    raise RuntimeError("injected RunOps failure")
+                    raise RuntimeError("injected stream send failure")
 
-                setattr(sess2._stub, "RunOps", _fail_run_ops2)  # pyright: ignore[reportPrivateUsage]
+                setattr(stream2, "send_ops_batch", _fail_send2)
                 try:
                     with self.assertRaises(RuntimeError):
                         torch_vxpu.flush()
                 finally:
-                    setattr(sess2._stub, "RunOps", orig_run_ops2)  # pyright: ignore[reportPrivateUsage]
+                    setattr(stream2, "send_ops_batch", orig_send2)
 
                 self.assertEqual(len(self.servicer.freed_handles), before_disconnect_len)
                 torch_vxpu.disconnect()
@@ -397,11 +491,15 @@ def _run_in_subprocess() -> int:
         def test_attach_and_reattach_existing_remote_session(self) -> None:
             with remote.enable(router=self.addr, device="cpu") as rsess:
                 a_cpu = torch.randn(4, 4)
+                syncs_before = self.servicer.stream_frame_counts.get("sync", 0)
                 with torch_vxpu.use_session(rsess):
                     # Keep a client-allocated vxpu tensor alive across detach.
                     kept = a_cpu.to("vxpu") + 1.0
                     torch_vxpu.flush()
                 self.assertFalse(rsess.closed)
+                self.assertGreater(
+                    self.servicer.stream_frame_counts.get("sync", 0), syncs_before
+                )
 
                 # Re-attaching must continue allocating monotonic handles without colliding.
                 with torch_vxpu.use_session(rsess):
@@ -561,6 +659,22 @@ def _run_in_subprocess() -> int:
                     self.put_shapes.append(tuple(int(d) for d in request.shape))
                     return super().PutTensor(request, context)
 
+                def TensorStream(
+                    self,
+                    request_iterator: Iterator[worker_pb2.StreamRequest],
+                    context: grpc.ServicerContext,
+                ) -> Iterator[worker_pb2.StreamResponse]:
+                    def _counting_iter() -> Iterator[worker_pb2.StreamRequest]:
+                        for req in request_iterator:
+                            if req.WhichOneof("frame") == "put_tensor":
+                                self.put_bytes += len(req.put_tensor.data)
+                                self.put_shapes.append(
+                                    tuple(int(d) for d in req.put_tensor.shape)
+                                )
+                            yield req
+
+                    yield from super().TensorStream(_counting_iter(), context)
+
                 def LoadModelWeights(
                     self, request: worker_pb2.LoadModelWeightsRequest, context: grpc.ServicerContext
                 ) -> worker_pb2.LoadModelWeightsResponse:
@@ -674,6 +788,7 @@ def _run_in_subprocess() -> int:
                         fx.servicer.reset_counters()
                         fx.stock_calls.clear()
                         model: Any = fx.auto_load("org/model", dtype=torch.bfloat16, device_map=dm).eval()
+                        torch_vxpu.synchronize()
                         self.assertEqual(fx.servicer.loaded_artifacts, ["org/model:main"])
                         self.assertFalse(any(f.endswith(".safetensors") for _, fs in fx.stock_calls for f in fs))
                         self.assertLess(fx.servicer.put_bytes, 128)
@@ -808,7 +923,7 @@ def _run_in_subprocess() -> int:
 
                 # 1. 500x out-of-place add queues 500 functional ops (not 1,000).
                 x = a.clone()
-                torch_vxpu.flush()
+                torch_vxpu.synchronize()
                 self.servicer.executed_ops.clear()
                 torch_vxpu.reset_stats()
                 for _ in range(500):
@@ -826,7 +941,7 @@ def _run_in_subprocess() -> int:
 
                 # 2. 500x relu uses pure-C++ shape inference with zero Meta bounces.
                 x = a.clone()
-                torch_vxpu.flush()
+                torch_vxpu.synchronize()
                 self.servicer.executed_ops.clear()
                 torch_vxpu.reset_stats()
                 for _ in range(500):
@@ -841,7 +956,7 @@ def _run_in_subprocess() -> int:
 
                 # 3. 250x (add + relu) queues 500 ops total with zero empty_strided ops.
                 x = a.clone()
-                torch_vxpu.flush()
+                torch_vxpu.synchronize()
                 self.servicer.executed_ops.clear()
                 torch_vxpu.reset_stats()
                 for _ in range(250):
@@ -859,7 +974,7 @@ def _run_in_subprocess() -> int:
                 pos = torch.full((4, 4), 2.0).to("vxpu")
                 pos3 = torch.full((2, 4, 4), 2.0).to("vxpu")
                 bias = torch.ones((4,)).to("vxpu")
-                torch_vxpu.flush()
+                torch_vxpu.synchronize()
                 self.servicer.executed_ops.clear()
                 torch_vxpu.reset_stats()
                 _ = (
@@ -885,7 +1000,7 @@ def _run_in_subprocess() -> int:
                     pos < pos,
                     pos > pos,
                 )
-                torch_vxpu.flush()
+                torch_vxpu.synchronize()
                 st = torch_vxpu.stats()
                 self.assertEqual(st["meta_fast_path_calls"], 0)
                 self.assertEqual(st["sync_fallback_calls"], 0)
@@ -898,7 +1013,7 @@ def _run_in_subprocess() -> int:
                 self.assertEqual(tuple(got.shape), tuple(ref.shape), f"{label}: shape")
                 self.assertEqual(tuple(got.stride()), tuple(ref.stride()), f"{label}: stride")
                 self.assertEqual(got.dtype, ref.dtype, f"{label}: dtype")
-                torch_vxpu.flush()
+                torch_vxpu.synchronize()
                 worker_t = self.servicer.get_worker_tensor(ext.get_handle(got))
                 self.assertEqual(worker_t.dtype, ref.dtype, f"{label}: actual worker dtype")
                 self.assertEqual(tuple(worker_t.shape), tuple(ref.shape), f"{label}: actual worker shape")
@@ -1231,7 +1346,7 @@ def _run_in_subprocess() -> int:
                 torch.add(a_v, b_v, out=out_f64)
                 self.assertEqual(torch_vxpu.stats()["fused_out_calls"], 0)
                 self.assertEqual(out_f64.dtype, torch.float64)
-                torch_vxpu.flush()
+                torch_vxpu.synchronize()
                 self.assertEqual(self.servicer.get_worker_tensor(ext.get_handle(out_f64)).dtype, torch.float64)
                 out_f64_cpu = out_f64.cpu()
                 self.assertEqual(out_f64_cpu.dtype, torch.float64)
@@ -1269,6 +1384,123 @@ def _run_in_subprocess() -> int:
                 self.assertEqual(out_shrink.untyped_storage().nbytes(), 64)
                 self.assertTrue(torch.allclose(out_shrink.cpu(), sub_a + sub_b, atol=1e-5))
                 self.assertEqual(tuple(out_shrink.as_strided((4, 4), (4, 1), 0).cpu().shape), (4, 4))
+
+        def test_stream_op_interning_and_cap(self) -> None:
+            with torch_vxpu.connect(self.addr, device="cpu") as sess:
+                self.assertTrue(sess.using_stream)
+                x = torch.ones((4, 4)).to("vxpu")
+                for _ in range(4):
+                    x.add_(1.0)
+                    x.mul_(1.0)
+                    torch_vxpu.flush()
+                torch_vxpu.synchronize()
+                self.assertEqual(
+                    len(self.servicer.interned_op_names),
+                    len(set(self.servicer.interned_op_names)),
+                )
+                self.assertIn("aten.add.out", self.servicer.interned_op_names)
+                self.assertEqual(self.servicer.inline_op_names, [])
+                self.assertEqual(self.servicer.unary_put_calls, 0)
+                self.assertEqual(self.servicer.unary_run_ops_calls, 0)
+                self.assertEqual(self.servicer.unary_get_calls, 0)
+                self.assertEqual(self.servicer.unary_free_calls, 0)
+                self.assertEqual(self.servicer.unary_sync_calls, 0)
+
+                # Once the intern cap is reached, new ops fall back to inline names.
+                stream = sess._stream  # pyright: ignore[reportPrivateUsage]
+                assert stream is not None
+                before_interned = len(self.servicer.interned_op_names)
+                stream._max_interned_ops = before_interned  # pyright: ignore[reportPrivateUsage]
+                y = x.sin().cpu()
+                self.assertTrue(torch.allclose(y, torch.full((4, 4), 5.0).sin(), atol=1e-5))
+                self.assertEqual(len(self.servicer.interned_op_names), before_interned)
+                self.assertIn("aten.sin.default", self.servicer.inline_op_names)
+
+        def test_stream_pipelined_multi_batch_without_round_trips(self) -> None:
+            with torch_vxpu.connect(self.addr, device="cpu") as sess:
+                self.assertTrue(sess.using_stream)
+                torch_vxpu.set_batch_limit(64)
+                try:
+                    a = torch.ones((8, 8)).to("vxpu")
+                    b = torch.ones((8, 8)).to("vxpu")
+                    x = a.clone()
+                    torch_vxpu.synchronize()
+                    self.servicer.stream_frame_counts.clear()
+                    torch_vxpu.reset_stats()
+                    for _ in range(600):
+                        x.add_(b)
+                    st = torch_vxpu.stats()
+                    self.assertGreaterEqual(st["flushes"], 9)
+                    self.assertEqual(self.servicer.stream_frame_counts.get("get_tensor", 0), 0)
+                    self.assertEqual(self.servicer.stream_frame_counts.get("sync", 0), 0)
+                    self.assertEqual(self.servicer.unary_run_ops_calls, 0)
+                    out = x.cpu()
+                    self.assertAlmostEqual(float(out[0, 0].item()), 601.0, places=4)
+                    self.assertGreaterEqual(
+                        self.servicer.stream_frame_counts.get("run_ops_batch", 0), 9
+                    )
+                    self.assertEqual(self.servicer.stream_frame_counts.get("get_tensor", 0), 1)
+                    self.assertEqual(
+                        self.servicer.interned_op_names.count("aten.add.out"), 1
+                    )
+                finally:
+                    torch_vxpu.set_batch_limit(256)
+
+        def test_stream_error_reply_propagation_and_clean_close(self) -> None:
+            def _stream_threads() -> list[str]:
+                return [t.name for t in threading.enumerate() if t.name.startswith("vxpu-stream-")]
+
+            self.assertEqual(_stream_threads(), [])
+            with torch_vxpu.connect(self.addr, device="cpu") as sess:
+                self.assertTrue(sess.using_stream)
+                x = torch.ones((2, 2)).to("vxpu")
+                torch_vxpu.synchronize()
+                # Force a server-side StreamErrorReply (NOT_FOUND) on a fire-and-forget op.
+                handle = sess.extract_handle(x)
+                worker_sess = self.servicer._sessions[sess.session_id]  # pyright: ignore[reportPrivateUsage]
+                worker_sess.free_handles([handle])
+                x.add_(1.0)
+                torch_vxpu.flush()
+                with self.assertRaises(torch_vxpu.TensorStreamError) as ctx:
+                    torch_vxpu.synchronize()
+                self.assertEqual(ctx.exception.code, int(grpc.StatusCode.NOT_FOUND.value[0]))
+            self.assertEqual(_stream_threads(), [])
+
+        def test_stream_unexpected_eof_wakes_waiter_promptly(self) -> None:
+            with torch_vxpu.connect(self.addr, device="cpu", timeout=10.0) as sess:
+                self.assertTrue(sess.using_stream)
+                self.servicer.drop_on_sync = True
+                t0 = time.perf_counter()
+                with self.assertRaisesRegex(
+                    torch_vxpu.TensorStreamError, "closed unexpectedly"
+                ):
+                    torch_vxpu.synchronize()
+                elapsed = time.perf_counter() - t0
+                self.assertLess(elapsed, 2.0)
+            leaked = [t.name for t in threading.enumerate() if t.name.startswith("vxpu-stream-")]
+            self.assertEqual(leaked, [])
+
+        def test_stream_unimplemented_fallback_to_unary(self) -> None:
+            self.servicer.unimplemented_stream = True
+            with torch_vxpu.connect(self.addr, device="cpu") as sess:
+                self.assertFalse(sess.using_stream)
+                x = torch.ones((2, 3)).to("vxpu")
+                y = (x + 2.0).relu()
+                torch_vxpu.synchronize()
+                self.assertTrue(torch.allclose(y.cpu(), torch.full((2, 3), 3.0)))
+            self.assertEqual(self.servicer.stream_opens, 0)
+            self.assertGreater(self.servicer.unary_put_calls, 0)
+            self.assertGreater(self.servicer.unary_run_ops_calls, 0)
+            self.assertGreater(self.servicer.unary_get_calls, 0)
+            self.assertGreater(self.servicer.unary_sync_calls, 0)
+
+            with remote.enable(router=self.addr, device="cpu") as rsess:
+                with torch_vxpu.use_session(rsess) as attached:
+                    self.assertFalse(attached.using_stream)
+                    z = (torch.ones((2, 2)).to("vxpu") * 4.0).cpu()
+                    self.assertTrue(torch.allclose(z, torch.full((2, 2), 4.0)))
+            leaked = [t.name for t in threading.enumerate() if t.name.startswith("vxpu-stream-")]
+            self.assertEqual(leaked, [])
 
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(_IsolatedSuite)
     result = unittest.TextTestRunner(verbosity=2).run(suite)
