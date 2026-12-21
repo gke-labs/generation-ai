@@ -140,6 +140,9 @@ type Server struct {
 	// weightImportPoll is how often LoadModelWeights polls modelstore while
 	// waiting for an auto-triggered Hub import.
 	weightImportPoll time.Duration
+	// weightStageChunkSize overrides the maximum number of weight shard blobs
+	// staged and loaded per chunk in LoadModelWeights when positive.
+	weightStageChunkSize int
 	// compileUnschedulable is how long a compile pod may stay unschedulable
 	// before RegisterModel gives up and says why.
 	compileUnschedulable time.Duration
