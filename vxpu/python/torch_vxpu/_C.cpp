@@ -672,6 +672,7 @@ bool is_lazy_contiguous_target(const at::Tensor& t) {
 }
 
 bool try_fuse_lazy_target_op(const at::Tensor& target, QueuedOp& qop, uint64_t epoch) {
+  TORCH_CHECK(epoch != 0, "torch_vxpu has no active session; call torch_vxpu.connect() first");
   auto* ctx = get_handle_ctx(target);
   bool should_flush = false;
   {
@@ -928,6 +929,7 @@ at::Tensor vxpu_reshape_alias(
     at::IntArrayRef stride) {
   TORCH_CHECK(size.size() == stride.size(), "_reshape_alias: size and stride rank mismatch");
   for (int64_t s : size) TORCH_CHECK(s >= 0, "_reshape_alias: negative size ", s);
+  for (int64_t st : stride) TORCH_CHECK(st >= 0, "_reshape_alias: negative stride ", st);
   TORCH_CHECK(c10::multiply_integers(size) == self.numel(), "_reshape_alias: invalid shape for numel ", self.numel());
   uint64_t src_h = materialize_if_lazy(self);
   uint64_t out_h = alloc_client_handle();
@@ -1010,13 +1012,7 @@ const c10::TypePtr& unwrap_optional_type(const c10::TypePtr& t) {
 uint64_t queue_scalar_tensor_from_cpu(const at::Tensor& cpu_scalar, std::vector<uint64_t>& temp_handles) {
   c10::Scalar s = cpu_scalar.item();
   EncodedArg val_arg;
-  if (s.isBoolean()) {
-    val_arg = EncodedArg::of_bool(s.toBool());
-  } else if (s.isIntegral(false)) {
-    val_arg = EncodedArg::of_int(s.toLong());
-  } else if (s.isFloatingPoint()) {
-    val_arg = EncodedArg::of_double(s.toDouble());
-  } else {
+  if (!try_encode_scalar(s, val_arg)) {
     uint64_t h = upload_cpu_tensor(cpu_scalar.contiguous());
     temp_handles.push_back(h);
     return h;
@@ -1808,51 +1804,56 @@ bool try_infer_binary_or_scalar_meta(
   return true;
 }
 
-bool try_infer_hf_op_meta(
+bool try_infer_cat_meta(
+    const torch::jit::Stack& stack,
+    size_t stack_base,
+    size_t skip_idx,
+    InferredTensorMeta& out_meta) {
+  const c10::IValue& arg0 = stack_arg_skipping(stack, stack_base, skip_idx, 0);
+  const c10::IValue& dim_iv = stack_arg_skipping(stack, stack_base, skip_idx, 1);
+  if (!arg0.isTensorList() || !dim_iv.isInt()) return false;
+  auto tensors = arg0.toTensorList();
+  if (tensors.empty()) return false;
+  const at::Tensor& first = tensors[0];
+  if (!is_fast_tensor_input(first) || !is_contiguous_memory_format(first) ||
+      !is_fast_real_or_bool_dtype(first.scalar_type())) {
+    return false;
+  }
+  const int64_t rank = first.dim();
+  if (rank < 1 || (rank == 1 && first.numel() == 0)) return false;
+  int64_t dim = dim_iv.toInt();
+  if (dim < 0) dim += rank;
+  if (dim < 0 || dim >= rank) return false;
+  out_meta.sizes.assign(first.sizes().begin(), first.sizes().end());
+  c10::ScalarType dt = first.scalar_type();
+  for (size_t i = 1; i < tensors.size(); ++i) {
+    const at::Tensor& t = tensors[i];
+    if (!is_fast_tensor_input(t) || !is_contiguous_memory_format(t) ||
+        !is_fast_real_or_bool_dtype(t.scalar_type()) ||
+        t.dim() != rank || (rank == 1 && t.numel() == 0)) {
+      return false;
+    }
+    for (int64_t d = 0; d < rank; ++d) {
+      if (d == dim) {
+        out_meta.sizes[static_cast<size_t>(d)] += t.size(d);
+      } else if (t.size(d) != out_meta.sizes[static_cast<size_t>(d)]) {
+        return false;
+      }
+    }
+    dt = c10::promoteTypes(dt, t.scalar_type());
+  }
+  out_meta.strides = compute_contiguous_strides(out_meta.sizes);
+  out_meta.dtype = dt;
+  return true;
+}
+
+bool try_infer_where_or_index_select_meta(
     FastShapeKind kind,
     const torch::jit::Stack& stack,
     size_t stack_base,
     size_t skip_idx,
     InferredTensorMeta& out_meta) {
   const c10::IValue& arg0 = stack_arg_skipping(stack, stack_base, skip_idx, 0);
-  if (kind == FastShapeKind::Cat) {
-    const c10::IValue& dim_iv = stack_arg_skipping(stack, stack_base, skip_idx, 1);
-    if (!arg0.isTensorList() || !dim_iv.isInt()) return false;
-    auto tensors = arg0.toTensorList();
-    if (tensors.empty()) return false;
-    const at::Tensor& first = tensors[0];
-    if (!is_fast_tensor_input(first) || !is_contiguous_memory_format(first) ||
-        !is_fast_real_or_bool_dtype(first.scalar_type())) {
-      return false;
-    }
-    const int64_t rank = first.dim();
-    if (rank < 1 || (rank == 1 && first.numel() == 0)) return false;
-    int64_t dim = dim_iv.toInt();
-    if (dim < 0) dim += rank;
-    if (dim < 0 || dim >= rank) return false;
-    out_meta.sizes.assign(first.sizes().begin(), first.sizes().end());
-    c10::ScalarType dt = first.scalar_type();
-    for (size_t i = 1; i < tensors.size(); ++i) {
-      const at::Tensor& t = tensors[i];
-      if (!is_fast_tensor_input(t) || !is_contiguous_memory_format(t) ||
-          !is_fast_real_or_bool_dtype(t.scalar_type()) ||
-          t.dim() != rank || (rank == 1 && t.numel() == 0)) {
-        return false;
-      }
-      for (int64_t d = 0; d < rank; ++d) {
-        if (d == dim) {
-          out_meta.sizes[static_cast<size_t>(d)] += t.size(d);
-        } else if (t.size(d) != out_meta.sizes[static_cast<size_t>(d)]) {
-          return false;
-        }
-      }
-      dt = c10::promoteTypes(dt, t.scalar_type());
-    }
-    out_meta.strides = compute_contiguous_strides(out_meta.sizes);
-    out_meta.dtype = dt;
-    return true;
-  }
-
   if (!arg0.isTensor()) return false;
   const at::Tensor& self = arg0.toTensor();
   if (!is_fast_tensor_input(self)) return false;
@@ -1879,28 +1880,37 @@ bool try_infer_hf_op_meta(
     return true;
   }
 
-  if (kind == FastShapeKind::IndexSelect) {
-    const c10::IValue& dim_iv = stack_arg_skipping(stack, stack_base, skip_idx, 1);
-    const c10::IValue& idx_iv = stack_arg_skipping(stack, stack_base, skip_idx, 2);
-    if (!dim_iv.isInt() || !idx_iv.isTensor()) return false;
-    const at::Tensor& idx = idx_iv.toTensor();
-    if (!is_fast_tensor_input(idx) || self.suggest_memory_format() != c10::MemoryFormat::Contiguous ||
-        !is_fast_real_or_bool_dtype(self.scalar_type()) || self.dim() < 1 || idx.dim() > 1 ||
-        (idx.scalar_type() != c10::ScalarType::Int && idx.scalar_type() != c10::ScalarType::Long)) {
-      return false;
-    }
-    int64_t dim = dim_iv.toInt();
-    if (dim < 0) dim += self.dim();
-    if (dim < 0 || dim >= self.dim()) return false;
-    out_meta.sizes.assign(self.sizes().begin(), self.sizes().end());
-    out_meta.sizes[static_cast<size_t>(dim)] = idx.numel();
-    out_meta.strides = compute_contiguous_strides(out_meta.sizes);
-    out_meta.dtype = self.scalar_type();
-    return true;
+  const c10::IValue& dim_iv = stack_arg_skipping(stack, stack_base, skip_idx, 1);
+  const c10::IValue& idx_iv = stack_arg_skipping(stack, stack_base, skip_idx, 2);
+  if (!dim_iv.isInt() || !idx_iv.isTensor()) return false;
+  const at::Tensor& idx = idx_iv.toTensor();
+  if (!is_fast_tensor_input(idx) || self.suggest_memory_format() != c10::MemoryFormat::Contiguous ||
+      !is_fast_real_or_bool_dtype(self.scalar_type()) || self.dim() < 1 || idx.dim() > 1 ||
+      (idx.scalar_type() != c10::ScalarType::Int && idx.scalar_type() != c10::ScalarType::Long)) {
+    return false;
   }
+  int64_t dim = dim_iv.toInt();
+  if (dim < 0) dim += self.dim();
+  if (dim < 0 || dim >= self.dim()) return false;
+  out_meta.sizes.assign(self.sizes().begin(), self.sizes().end());
+  out_meta.sizes[static_cast<size_t>(dim)] = idx.numel();
+  out_meta.strides = compute_contiguous_strides(out_meta.sizes);
+  out_meta.dtype = self.scalar_type();
+  return true;
+}
+
+bool try_infer_reduce_meta(
+    FastShapeKind kind,
+    const torch::jit::Stack& stack,
+    size_t stack_base,
+    size_t skip_idx,
+    InferredTensorMeta& out_meta) {
+  const c10::IValue& arg0 = stack_arg_skipping(stack, stack_base, skip_idx, 0);
+  if (!arg0.isTensor()) return false;
+  const at::Tensor& self = arg0.toTensor();
+  if (!is_fast_tensor_input(self) || !is_fast_real_or_bool_dtype(self.scalar_type())) return false;
 
   if (kind == FastShapeKind::AllReduceSame || kind == FastShapeKind::AllReduceBool) {
-    if (!is_fast_real_or_bool_dtype(self.scalar_type())) return false;
     if (kind == FastShapeKind::AllReduceSame && self.numel() == 0) return false;
     out_meta.sizes.clear();
     out_meta.strides.clear();
@@ -1914,67 +1924,66 @@ bool try_infer_hf_op_meta(
     return true;
   }
 
-  if (kind == FastShapeKind::MeanDim || kind == FastShapeKind::BoolReduceDim || kind == FastShapeKind::Argmax) {
-    const c10::IValue& dim_iv = stack_arg_skipping(stack, stack_base, skip_idx, 1);
-    const c10::IValue& keepdim_iv = stack_arg_skipping(stack, stack_base, skip_idx, 2);
-    if (!keepdim_iv.isBool() || self.suggest_memory_format() != c10::MemoryFormat::Contiguous ||
-        !is_fast_real_or_bool_dtype(self.scalar_type())) {
-      return false;
-    }
-    const bool keepdim = keepdim_iv.toBool();
-    const int64_t rank = self.dim();
-    c10::ScalarType out_dt = self.scalar_type();
-    if (kind == FastShapeKind::MeanDim) {
-      const c10::IValue& dtype_iv = stack_arg_skipping(stack, stack_base, skip_idx, 3);
-      if (!dtype_iv.isNone()) {
-        if (!dtype_iv.isInt()) return false;
-        out_dt = dtype_iv.toScalarType();
-      }
-      if (!is_fast_float_dtype(out_dt)) return false;
-    } else if (kind == FastShapeKind::Argmax) {
-      if (self.numel() == 0) return false;
-      out_dt = c10::ScalarType::Long;
-    } else {
-      out_dt = self.scalar_type() == c10::ScalarType::Byte ? c10::ScalarType::Byte : c10::ScalarType::Bool;
-    }
-
-    const bool reduce_all =
-        (kind != FastShapeKind::BoolReduceDim && dim_iv.isNone()) ||
-        (kind == FastShapeKind::MeanDim && dim_iv.isIntList() && dim_iv.toIntList().empty());
-    if (reduce_all) {
-      out_meta.sizes.assign(keepdim ? static_cast<size_t>(rank) : 0, 1);
-    } else if (rank > 0 && ((kind == FastShapeKind::MeanDim && dim_iv.isIntList()) ||
-                            (kind != FastShapeKind::MeanDim && dim_iv.isInt()))) {
-      std::vector<bool> reduced(static_cast<size_t>(rank), false);
-      auto mark_dim = [&](int64_t d) {
-        if (d < 0) d += rank;
-        if (d < 0 || d >= rank || reduced[static_cast<size_t>(d)]) return false;
-        reduced[static_cast<size_t>(d)] = true;
-        return true;
-      };
-      if (kind == FastShapeKind::MeanDim) {
-        for (int64_t d : dim_iv.toIntList()) {
-          if (!mark_dim(d)) return false;
-        }
-      } else if (!mark_dim(dim_iv.toInt())) {
-        return false;
-      }
-      out_meta.sizes.clear();
-      for (int64_t i = 0; i < rank; ++i) {
-        if (!reduced[static_cast<size_t>(i)]) {
-          out_meta.sizes.push_back(self.size(i));
-        } else if (keepdim) {
-          out_meta.sizes.push_back(1);
-        }
-      }
-    } else {
-      return false;
-    }
-    out_meta.strides = compute_contiguous_strides(out_meta.sizes);
-    out_meta.dtype = out_dt;
-    return true;
+  const c10::IValue& dim_iv = stack_arg_skipping(stack, stack_base, skip_idx, 1);
+  const c10::IValue& keepdim_iv = stack_arg_skipping(stack, stack_base, skip_idx, 2);
+  if (!keepdim_iv.isBool() || self.suggest_memory_format() != c10::MemoryFormat::Contiguous) {
+    return false;
   }
-  return false;
+  const bool keepdim = keepdim_iv.toBool();
+  const int64_t rank = self.dim();
+  c10::ScalarType out_dt = self.scalar_type();
+  if (kind == FastShapeKind::MeanDim) {
+    const c10::IValue& dtype_iv = stack_arg_skipping(stack, stack_base, skip_idx, 3);
+    if (!dtype_iv.isNone()) {
+      if (!dtype_iv.isInt()) return false;
+      out_dt = dtype_iv.toScalarType();
+    }
+    if (!is_fast_float_dtype(out_dt)) return false;
+  } else if (kind == FastShapeKind::Argmax) {
+    if (self.numel() == 0) return false;
+    out_dt = c10::ScalarType::Long;
+  } else {
+    out_dt = self.scalar_type() == c10::ScalarType::Byte ? c10::ScalarType::Byte : c10::ScalarType::Bool;
+  }
+
+  const bool reduce_all =
+      (kind != FastShapeKind::BoolReduceDim && dim_iv.isNone()) ||
+      (kind == FastShapeKind::MeanDim && dim_iv.isIntList() && dim_iv.toIntList().empty());
+  if (reduce_all) {
+    out_meta.sizes.assign(keepdim ? static_cast<size_t>(rank) : 0, 1);
+  } else if (rank > 0 && ((kind == FastShapeKind::MeanDim && dim_iv.isIntList()) ||
+                          (kind != FastShapeKind::MeanDim && dim_iv.isInt()))) {
+    std::vector<bool> reduced(static_cast<size_t>(rank), false);
+    auto mark_dim = [&](int64_t d) {
+      if (d < 0) d += rank;
+      if (d < 0 || d >= rank || reduced[static_cast<size_t>(d)]) return false;
+      reduced[static_cast<size_t>(d)] = true;
+      return true;
+    };
+    if (kind == FastShapeKind::MeanDim) {
+      for (int64_t d : dim_iv.toIntList()) {
+        if (!mark_dim(d)) return false;
+      }
+    } else if (!mark_dim(dim_iv.toInt())) {
+      return false;
+    }
+    out_meta.sizes.clear();
+    for (int64_t i = 0; i < rank; ++i) {
+      if (!reduced[static_cast<size_t>(i)]) {
+        out_meta.sizes.push_back(self.size(i));
+      } else if (keepdim) {
+        out_meta.sizes.push_back(1);
+      }
+    }
+  } else {
+    return false;
+  }
+  // TensorIterator reductions on non-contiguous inputs can preserve the input's
+  // non-reduced dimension stride order; fall back to Meta for >= 2D outputs.
+  if (!is_contiguous_memory_format(self) && out_meta.sizes.size() > 1) return false;
+  out_meta.strides = compute_contiguous_strides(out_meta.sizes);
+  out_meta.dtype = out_dt;
+  return true;
 }
 
 bool try_infer_matmul_or_threshold_meta(
@@ -2070,15 +2079,17 @@ bool try_infer_common_op_meta(
     case FastShapeKind::ScalarCompare:
     case FastShapeKind::PowScalar:
       return try_infer_binary_or_scalar_meta(kind, stack, stack_base, skip_idx, out_meta);
-    case FastShapeKind::WhereSelf:
     case FastShapeKind::Cat:
+      return try_infer_cat_meta(stack, stack_base, skip_idx, out_meta);
+    case FastShapeKind::WhereSelf:
     case FastShapeKind::IndexSelect:
+      return try_infer_where_or_index_select_meta(kind, stack, stack_base, skip_idx, out_meta);
     case FastShapeKind::AllReduceSame:
     case FastShapeKind::AllReduceBool:
     case FastShapeKind::MeanDim:
     case FastShapeKind::BoolReduceDim:
     case FastShapeKind::Argmax:
-      return try_infer_hf_op_meta(kind, stack, stack_base, skip_idx, out_meta);
+      return try_infer_reduce_meta(kind, stack, stack_base, skip_idx, out_meta);
     case FastShapeKind::Mm:
     case FastShapeKind::Bmm:
     case FastShapeKind::Addmm:
@@ -2299,7 +2310,7 @@ bool try_dispatch_arange_start_out(
     size_t stack_base,
     uint64_t epoch) {
   const auto& schema_args = op.schema().arguments();
-  if (schema_args.size() != 4) return false;
+  if (schema_args.size() != 4 || info.out_arg_idx != 3) return false;
   const c10::IValue& start_iv = (*stack)[stack_base + 0];
   const c10::IValue& end_iv = (*stack)[stack_base + 1];
   const c10::IValue& step_iv = (*stack)[stack_base + 2];

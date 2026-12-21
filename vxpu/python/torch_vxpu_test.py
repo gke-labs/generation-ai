@@ -1990,6 +1990,53 @@ def _run_in_subprocess() -> int:
                 bcast_dst_v.copy_(torch.tensor(7.0, device="vxpu"))
                 _assert_parity(bcast_dst_v, torch.full((2, 3), 7.0), "copy_broadcast_fallback")
 
+                # Pre-enqueue validation: negative stride in _reshape_alias fails before queuing.
+                torch_vxpu.synchronize()
+                torch_vxpu.reset_stats()
+                with self.assertRaises(RuntimeError):
+                    _ = torch.ops.aten._reshape_alias.default(base_v, [4, 6], [6, -1])
+                self.assertEqual(torch_vxpu.stats()["queued_ops"], 0)
+
+                # Non-contiguous >=2D reductions fall back to Meta and preserve exact worker strides
+                # (including downstream .reshape() / .contiguous() and lazy torch.mean(..., out=...)).
+                t3_c = torch.arange(24, dtype=torch.float32).reshape(2, 3, 4).transpose(0, 1)
+                t3_v = torch.arange(24, dtype=torch.float32, device="vxpu").reshape(2, 3, 4).transpose(0, 1)
+                b3_c = (torch.arange(24, dtype=torch.float32).reshape(2, 3, 4) > 5).transpose(0, 1)
+                b3_v = (torch.arange(24, dtype=torch.float32, device="vxpu").reshape(2, 3, 4) > 5).transpose(0, 1)
+                self.assertEqual(tuple(t3_v.stride()), (4, 12, 1))
+                self.assertEqual(tuple(b3_v.stride()), (4, 12, 1))
+
+                torch_vxpu.synchronize()
+                torch_vxpu.reset_stats()
+                m_v = t3_v.mean(dim=-1)
+                am_v = t3_v.argmax(dim=-1)
+                al_v = b3_v.all(dim=-1)
+                an_v = b3_v.any(dim=-1)
+                self.assertEqual(torch_vxpu.stats()["cpp_shape_fast_path_calls"], 0)
+                _assert_parity(m_v, t3_c.mean(dim=-1), "noncontig_3d_mean")
+                _assert_parity(am_v, t3_c.argmax(dim=-1), "noncontig_3d_argmax")
+                _assert_parity(al_v, b3_c.all(dim=-1), "noncontig_3d_all")
+                _assert_parity(an_v, b3_c.any(dim=-1), "noncontig_3d_any")
+                _assert_parity(m_v.reshape(-1), t3_c.mean(dim=-1).reshape(-1), "noncontig_3d_mean_reshape")
+                _assert_parity(m_v.contiguous(), t3_c.mean(dim=-1).contiguous(), "noncontig_3d_mean_contig")
+
+                lazy_mean_out_v = torch.empty((3, 2), dtype=torch.float32, device="vxpu")
+                lazy_mean_out_c = torch.empty((3, 2), dtype=torch.float32)
+                torch.mean(t3_v, dim=-1, out=lazy_mean_out_v)
+                torch.mean(t3_c, dim=-1, out=lazy_mean_out_c)
+                _assert_parity(lazy_mean_out_v, lazy_mean_out_c, "noncontig_3d_mean_out")
+                _assert_parity(lazy_mean_out_v.reshape(-1), lazy_mean_out_c.reshape(-1), "noncontig_3d_mean_out_reshape")
+                _assert_parity(lazy_mean_out_v.contiguous(), lazy_mean_out_c.contiguous(), "noncontig_3d_mean_out_contig")
+
+                # Non-contiguous 1-D reduction output still uses the C++ fast path.
+                s2_c = t3_c[0]
+                s2_v = t3_v[0]
+                torch_vxpu.synchronize()
+                torch_vxpu.reset_stats()
+                am1_v = s2_v.argmax(dim=-1)
+                self.assertEqual(torch_vxpu.stats()["cpp_shape_fast_path_calls"], 1)
+                _assert_parity(am1_v, s2_c.argmax(dim=-1), "noncontig_1d_argmax_fast")
+
         def test_hf_llama_lora_training_and_autocast(self) -> None:
             from vxpu import remote_compile
 
