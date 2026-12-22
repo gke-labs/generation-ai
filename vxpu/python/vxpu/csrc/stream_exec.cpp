@@ -978,6 +978,7 @@ class SessionHandleTable {
     table_.clear();
     pending_creates_.clear();
     pending_frees_.clear();
+    pending_free_bytes_ = 0;
     table_.reserve(entries.size() + 64);
     for (auto item : entries) {
       py::tuple tup = py::cast<py::tuple>(item);
@@ -1000,7 +1001,7 @@ class SessionHandleTable {
       bool read_only,
       std::vector<int64_t> shared_ids) {
     pending_creates_.erase(handle);
-    pending_frees_.erase(handle);
+    clear_pending_free(handle);
     table_[handle] = HandleEntry{
         std::move(tensor), read_only, std::move(shared_ids), true};
   }
@@ -1009,7 +1010,7 @@ class SessionHandleTable {
     for (uint64_t h : handles) {
       table_.erase(h);
       pending_creates_.erase(h);
-      pending_frees_.erase(h);
+      clear_pending_free(h);
     }
   }
 
@@ -1025,11 +1026,16 @@ class SessionHandleTable {
     table_.clear();
     pending_creates_.clear();
     pending_frees_.clear();
+    pending_free_bytes_ = 0;
   }
 
   bool has_pending_changes() const {
     return !pending_creates_.empty() || !pending_frees_.empty();
   }
+
+  size_t pending_free_count() const { return pending_frees_.size(); }
+
+  size_t pending_free_bytes() const { return pending_free_bytes_; }
 
   size_t size() const { return table_.size(); }
 
@@ -1037,8 +1043,8 @@ class SessionHandleTable {
   // back into Python TensorMemoryManager, flipping synced creates to in_python.
   py::tuple take_pending_changes() {
     py::list frees;
-    for (uint64_t h : pending_frees_) {
-      frees.append(py::int_(h));
+    for (const auto& kv : pending_frees_) {
+      frees.append(py::int_(kv.first));
     }
     py::list creates;
     for (uint64_t h : pending_creates_) {
@@ -1054,6 +1060,7 @@ class SessionHandleTable {
           it->second.shared_weight_ids));
     }
     pending_frees_.clear();
+    pending_free_bytes_ = 0;
     pending_creates_.clear();
     return py::make_tuple(std::move(frees), std::move(creates));
   }
@@ -1078,11 +1085,12 @@ class SessionHandleTable {
     bool was_in_pending_frees = false;
   };
 
-  void erase_with_undo(uint64_t handle, std::vector<UndoRecord>& undo) {
+  size_t erase_with_undo(uint64_t handle, std::vector<UndoRecord>& undo) {
     auto it = table_.find(handle);
     if (it == table_.end()) {
-      return;
+      return 0;
     }
+    const size_t nbytes = tensor_nbytes(it->second.tensor);
     UndoRecord rec;
     rec.kind = UndoRecord::Kind::Erase;
     rec.handle = handle;
@@ -1090,11 +1098,12 @@ class SessionHandleTable {
     rec.was_in_pending_frees =
         (pending_frees_.find(handle) != pending_frees_.end());
     if (it->second.in_python) {
-      pending_frees_.insert(handle);
+      record_pending_free(handle, nbytes);
     }
     rec.prev_entry = std::move(it->second);
     table_.erase(it);
     undo.push_back(std::move(rec));
+    return nbytes;
   }
 
   void insert_with_undo(
@@ -1125,7 +1134,7 @@ class SessionHandleTable {
           pending_creates_.insert(it->handle);
         }
         if (!it->was_in_pending_frees) {
-          pending_frees_.erase(it->handle);
+          clear_pending_free(it->handle);
         }
       }
     }
@@ -1133,6 +1142,25 @@ class SessionHandleTable {
   }
 
  private:
+  static size_t tensor_nbytes(const at::Tensor& t) {
+    return t.defined() ? t.nbytes() : 0;
+  }
+
+  void record_pending_free(uint64_t handle, size_t nbytes) {
+    auto [it, inserted] = pending_frees_.emplace(handle, nbytes);
+    if (inserted) {
+      pending_free_bytes_ += nbytes;
+    }
+  }
+
+  void clear_pending_free(uint64_t handle) {
+    auto it = pending_frees_.find(handle);
+    if (it != pending_frees_.end()) {
+      pending_free_bytes_ -= it->second;
+      pending_frees_.erase(it);
+    }
+  }
+
   static c10::Device parse_device_str(const std::string& s) {
     if (s == "cpu" || s == "cpu:0") {
       return c10::Device(c10::kCPU);
@@ -1144,7 +1172,8 @@ class SessionHandleTable {
   std::unordered_map<uint64_t, HandleEntry> table_;
   std::unordered_set<uint64_t> protected_handles_;
   std::unordered_set<uint64_t> pending_creates_;
-  std::unordered_set<uint64_t> pending_frees_;
+  std::unordered_map<uint64_t, size_t> pending_frees_;
+  size_t pending_free_bytes_ = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -1875,6 +1904,33 @@ struct ExecScratch {
   }
 };
 
+struct ExecFlushOptions {
+  const py::object* flush_cb = nullptr;
+  const py::object* oom_reclaim_cb = nullptr;
+  size_t flush_free_count = 0;
+  size_t flush_free_bytes = 0;
+};
+
+std::optional<ExecResult> invoke_python_cb(
+    const py::object* cb,
+    const std::string& err_prefix) {
+  if (cb == nullptr) {
+    return std::nullopt;
+  }
+  py::gil_scoped_acquire acquire;
+  try {
+    (*cb)();
+  } catch (py::error_already_set& e) {
+    std::string msg = e.what();
+    e.restore();
+    PyErr_Clear();
+    return make_error(kGrpcInternal, err_prefix + msg);
+  } catch (const std::exception& e) {
+    return make_error(kGrpcInternal, err_prefix + e.what());
+  }
+  return std::nullopt;
+}
+
 std::optional<ExecResult> execute_planned_op(
     SessionHandleTable& sess,
     const ParsedOp& pop,
@@ -1882,7 +1938,9 @@ std::optional<ExecResult> execute_planned_op(
     size_t op_idx,
     bool is_batch,
     std::vector<SessionHandleTable::UndoRecord>& undo,
-    ExecScratch& scratch) {
+    size_t& undo_erased_bytes,
+    ExecScratch& scratch,
+    const ExecFlushOptions& flush_opts) {
   const CompiledOp& op = *plan.compiled;
   auto make_err_prefix = [&]() -> std::string {
     if (!is_batch) return {};
@@ -1928,135 +1986,186 @@ std::optional<ExecResult> execute_planned_op(
 
   // 3. Apply per-op free_handles before executing the op.
   for (uint64_t h : pop.free_handles) {
-    sess.erase_with_undo(h, undo);
+    undo_erased_bytes += sess.erase_with_undo(h, undo);
   }
 
-  // 4. Populate torch::jit::Stack and track read-only & shared inputs.
-  scratch.stack.clear();
-  InputTracker tracker;
-  scratch.param_has_ro.assign(op.args.size(), false);
-  for (size_t i = 0; i < op.args.size(); ++i) {
-    const ParsedArg* bound = plan.bound_args[i];
-    if (bound == nullptr) {
-      scratch.stack.push_back(*op.args[i].default_value);
-    } else {
-      bool has_ro = false;
-      scratch.stack.push_back(
-          convert_arg(*bound, op.args[i].type, sess, tracker, has_ro));
-      scratch.param_has_ro[i] = has_ro;
-      if (tracker.missing) {
-        return make_error(
-            kGrpcNotFound,
-            make_err_prefix() + "tensor handle " +
-                std::to_string(tracker.missing_handle) + " not found");
-      }
-    }
-  }
-
-  // 5. Read-only mutation guard & per-return aliasing computation.
-  bool ro_wildcard = false;
-  scratch.ro_alias_sets.clear();
-  scratch.ret_may_alias_ro.assign(op.returns.size(), false);
-  if (!tracker.ro_inputs.empty()) {
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    // 4. Populate torch::jit::Stack and track read-only & shared inputs.
+    scratch.stack.clear();
+    InputTracker tracker;
+    scratch.param_has_ro.assign(op.args.size(), false);
     for (size_t i = 0; i < op.args.size(); ++i) {
-      if (!scratch.param_has_ro[i]) continue;
-      const AliasSpec& ai = op.args[i].alias;
-      if (!ai.has_alias) continue;
-      if (ai.is_write) {
-        const char* label = plan.bound_is_kwarg[i] ? "kwarg" : "arg";
-        return make_error(
-            kGrpcFailedPrecondition,
-            make_err_prefix() + "cannot mutate read-only tensor with " +
-                op.op_name + " (" + label + " '" + op.args[i].name + "')");
-      }
-      if (ai.wildcard) {
-        ro_wildcard = true;
+      const ParsedArg* bound = plan.bound_args[i];
+      if (bound == nullptr) {
+        scratch.stack.push_back(*op.args[i].default_value);
       } else {
-        for (const auto& sym : ai.sets) {
-          scratch.ro_alias_sets.push_back(sym);
+        bool has_ro = false;
+        scratch.stack.push_back(
+            convert_arg(*bound, op.args[i].type, sess, tracker, has_ro));
+        scratch.param_has_ro[i] = has_ro;
+        if (tracker.missing) {
+          return make_error(
+              kGrpcNotFound,
+              make_err_prefix() + "tensor handle " +
+                  std::to_string(tracker.missing_handle) + " not found");
         }
       }
     }
-    for (size_t r = 0; r < op.returns.size(); ++r) {
-      scratch.ret_may_alias_ro[r] =
-          return_aliases_ro(op.returns[r], ro_wildcard, scratch.ro_alias_sets);
-    }
-  }
 
-  // 6. Dispatch via c10::Dispatcher::callBoxed and collect outputs under one
-  // exception guard so any c10::Error triggers clean batch rollback.
-  try {
-    op.handle->callBoxed(&scratch.stack);
-
-    if (!pop.output_handles.empty()) {
-      scratch.collected_outputs.clear();
-      for (size_t r = 0; r < scratch.stack.size(); ++r) {
-        collect_output_tensors(scratch.stack[r], r, scratch.collected_outputs);
-      }
-      if (scratch.collected_outputs.size() != pop.output_handles.size()) {
-        return make_error(
-            kGrpcInvalidArgument,
-            make_op_prefix() + "expected " +
-                std::to_string(pop.output_handles.size()) +
-                " output tensor(s) for output_handles, got " +
-                std::to_string(scratch.collected_outputs.size()));
-      }
-
-      for (size_t i = 0; i < scratch.collected_outputs.size(); ++i) {
-        auto& co = scratch.collected_outputs[i];
-        bool out_ro = false;
-        if (!tracker.ro_inputs.empty()) {
-          bool may_alias_this =
-              (co.ret_idx < scratch.ret_may_alias_ro.size() &&
-               scratch.ret_may_alias_ro[co.ret_idx]);
-          for (const HandleEntry* src : tracker.ro_inputs) {
-            if (tensor_aliases_source(co.tensor, src->tensor, may_alias_this)) {
-              out_ro = true;
-              break;
-            }
+    // 5. Read-only mutation guard & per-return aliasing computation.
+    bool ro_wildcard = false;
+    scratch.ro_alias_sets.clear();
+    scratch.ret_may_alias_ro.assign(op.returns.size(), false);
+    if (!tracker.ro_inputs.empty()) {
+      for (size_t i = 0; i < op.args.size(); ++i) {
+        if (!scratch.param_has_ro[i]) continue;
+        const AliasSpec& ai = op.args[i].alias;
+        if (!ai.has_alias) continue;
+        if (ai.is_write) {
+          const char* label = plan.bound_is_kwarg[i] ? "kwarg" : "arg";
+          return make_error(
+              kGrpcFailedPrecondition,
+              make_err_prefix() + "cannot mutate read-only tensor with " +
+                  op.op_name + " (" + label + " '" + op.args[i].name + "')");
+        }
+        if (ai.wildcard) {
+          ro_wildcard = true;
+        } else {
+          for (const auto& sym : ai.sets) {
+            scratch.ro_alias_sets.push_back(sym);
           }
         }
-        std::vector<int64_t> out_shared_ids;
-        if (!tracker.shared_inputs.empty()) {
-          bool may_alias_ret =
-              (co.ret_idx < op.returns.size() && op.returns[co.ret_idx].has_alias);
-          for (const HandleEntry* src : tracker.shared_inputs) {
-            if (tensor_aliases_source(co.tensor, src->tensor, may_alias_ret)) {
-              for (int64_t sid : src->shared_weight_ids) {
-                if (std::find(
-                        out_shared_ids.begin(), out_shared_ids.end(), sid) ==
-                    out_shared_ids.end()) {
-                  out_shared_ids.push_back(sid);
+      }
+      for (size_t r = 0; r < op.returns.size(); ++r) {
+        scratch.ret_may_alias_ro[r] = return_aliases_ro(
+            op.returns[r], ro_wildcard, scratch.ro_alias_sets);
+      }
+    }
+
+    // Flush deferred frees mid-batch after validating this op's inputs and
+    // read-only constraints, before callBoxed allocates the output tensor.
+    if (attempt == 0 && !pop.free_handles.empty() &&
+        flush_opts.flush_cb != nullptr) {
+      const bool count_hit =
+          flush_opts.flush_free_count > 0 &&
+          sess.pending_free_count() >= flush_opts.flush_free_count;
+      const bool bytes_hit =
+          flush_opts.flush_free_bytes > 0 &&
+          (sess.pending_free_bytes() >= flush_opts.flush_free_bytes ||
+           undo_erased_bytes >= flush_opts.flush_free_bytes);
+      if (count_hit || bytes_hit) {
+        undo.clear();
+        undo_erased_bytes = 0;
+        if (sess.pending_free_count() > 0) {
+          if (auto err =
+                  invoke_python_cb(flush_opts.flush_cb, make_err_prefix());
+              err.has_value()) {
+            return err;
+          }
+        }
+      }
+    }
+
+    // 6. Dispatch via c10::Dispatcher::callBoxed and collect outputs under one
+    // exception guard so any c10::Error rolls back uncommitted ops since the
+    // last mid-batch flush.
+    try {
+      op.handle->callBoxed(&scratch.stack);
+
+      if (!pop.output_handles.empty()) {
+        scratch.collected_outputs.clear();
+        for (size_t r = 0; r < scratch.stack.size(); ++r) {
+          collect_output_tensors(
+              scratch.stack[r], r, scratch.collected_outputs);
+        }
+        if (scratch.collected_outputs.size() != pop.output_handles.size()) {
+          return make_error(
+              kGrpcInvalidArgument,
+              make_op_prefix() + "expected " +
+                  std::to_string(pop.output_handles.size()) +
+                  " output tensor(s) for output_handles, got " +
+                  std::to_string(scratch.collected_outputs.size()));
+        }
+
+        for (size_t i = 0; i < scratch.collected_outputs.size(); ++i) {
+          auto& co = scratch.collected_outputs[i];
+          bool out_ro = false;
+          if (!tracker.ro_inputs.empty()) {
+            bool may_alias_this =
+                (co.ret_idx < scratch.ret_may_alias_ro.size() &&
+                 scratch.ret_may_alias_ro[co.ret_idx]);
+            for (const HandleEntry* src : tracker.ro_inputs) {
+              if (tensor_aliases_source(
+                      co.tensor, src->tensor, may_alias_this)) {
+                out_ro = true;
+                break;
+              }
+            }
+          }
+          std::vector<int64_t> out_shared_ids;
+          if (!tracker.shared_inputs.empty()) {
+            bool may_alias_ret =
+                (co.ret_idx < op.returns.size() &&
+                 op.returns[co.ret_idx].has_alias);
+            for (const HandleEntry* src : tracker.shared_inputs) {
+              if (tensor_aliases_source(
+                      co.tensor, src->tensor, may_alias_ret)) {
+                for (int64_t sid : src->shared_weight_ids) {
+                  if (std::find(
+                          out_shared_ids.begin(), out_shared_ids.end(), sid) ==
+                      out_shared_ids.end()) {
+                    out_shared_ids.push_back(sid);
+                  }
                 }
               }
             }
           }
+          sess.insert_with_undo(
+              pop.output_handles[i],
+              HandleEntry{
+                  std::move(co.tensor),
+                  out_ro,
+                  std::move(out_shared_ids),
+                  false},
+              undo);
         }
-        sess.insert_with_undo(
-            pop.output_handles[i],
-            HandleEntry{
-                std::move(co.tensor),
-                out_ro,
-                std::move(out_shared_ids),
-                false},
-            undo);
+        scratch.collected_outputs.clear();
       }
+      break;
+    } catch (const c10::OutOfMemoryError& e) {
+      scratch.stack.clear();
       scratch.collected_outputs.clear();
+      const bool has_reclaimable =
+          sess.pending_free_count() > 0 || undo_erased_bytes > 0 ||
+          sess.device().is_cuda();
+      if (attempt == 0 && has_reclaimable &&
+          flush_opts.oom_reclaim_cb != nullptr) {
+        undo.clear();
+        undo_erased_bytes = 0;
+        if (auto err = invoke_python_cb(
+                flush_opts.oom_reclaim_cb, make_err_prefix());
+            err.has_value()) {
+          return err;
+        }
+        continue;
+      }
+      return make_error(
+          kGrpcInternal, make_op_prefix() + e.what_without_backtrace());
+    } catch (const c10::TypeError& e) {
+      return make_error(
+          kGrpcInvalidArgument, make_op_prefix() + e.what_without_backtrace());
+    } catch (const c10::ValueError& e) {
+      return make_error(
+          kGrpcInvalidArgument, make_op_prefix() + e.what_without_backtrace());
+    } catch (const c10::IndexError& e) {
+      return make_error(
+          kGrpcInvalidArgument, make_op_prefix() + e.what_without_backtrace());
+    } catch (const c10::Error& e) {
+      return make_error(
+          kGrpcInternal, make_op_prefix() + e.what_without_backtrace());
+    } catch (const std::exception& e) {
+      return make_error(kGrpcInternal, make_op_prefix() + e.what());
     }
-  } catch (const c10::TypeError& e) {
-    return make_error(
-        kGrpcInvalidArgument, make_op_prefix() + e.what_without_backtrace());
-  } catch (const c10::ValueError& e) {
-    return make_error(
-        kGrpcInvalidArgument, make_op_prefix() + e.what_without_backtrace());
-  } catch (const c10::IndexError& e) {
-    return make_error(
-        kGrpcInvalidArgument, make_op_prefix() + e.what_without_backtrace());
-  } catch (const c10::Error& e) {
-    return make_error(
-        kGrpcInternal, make_op_prefix() + e.what_without_backtrace());
-  } catch (const std::exception& e) {
-    return make_error(kGrpcInternal, make_op_prefix() + e.what());
   }
 
   scratch.stack.clear();
@@ -2066,7 +2175,8 @@ std::optional<ExecResult> execute_planned_op(
 ExecResult execute_parsed_batch(
     SessionHandleTable& sess,
     const StreamOpTable& op_table,
-    const ParsedBatch& batch) {
+    const ParsedBatch& batch,
+    const ExecFlushOptions& flush_opts) {
   std::vector<PlannedOp> planned;
   if (auto early = plan_batch(sess, op_table, batch, planned);
       early.has_value()) {
@@ -2076,6 +2186,7 @@ ExecResult execute_parsed_batch(
   c10::NoGradGuard no_grad;
   std::vector<SessionHandleTable::UndoRecord> undo;
   undo.reserve(batch.ops.size() * 2);
+  size_t undo_erased_bytes = 0;
   ExecScratch scratch;
 
   for (size_t op_idx = 0; op_idx < batch.ops.size(); ++op_idx) {
@@ -2086,7 +2197,9 @@ ExecResult execute_parsed_batch(
             op_idx,
             batch.is_batch,
             undo,
-            scratch);
+            undo_erased_bytes,
+            scratch,
+            flush_opts);
         err.has_value()) {
       sess.rollback(undo);
       return std::move(*err);
@@ -2103,7 +2216,11 @@ ExecResult execute_parsed_batch(
 ExecResult execute_stream_frame_bytes(
     SessionHandleTable& sess,
     const StreamOpTable& op_table,
-    const py::bytes& raw_frame) {
+    const py::bytes& raw_frame,
+    const py::object& flush_cb,
+    const py::object& oom_reclaim_cb,
+    size_t flush_free_count,
+    size_t flush_free_bytes) {
   char* buf = nullptr;
   Py_ssize_t len = 0;
   if (PyBytes_AsStringAndSize(raw_frame.ptr(), &buf, &len) != 0) {
@@ -2111,13 +2228,19 @@ ExecResult execute_stream_frame_bytes(
   }
   const auto* data = reinterpret_cast<const uint8_t*>(buf);
   const size_t size = static_cast<size_t>(len);
+  ExecFlushOptions flush_opts;
+  flush_opts.flush_cb = flush_cb.is_none() ? nullptr : &flush_cb;
+  flush_opts.oom_reclaim_cb =
+      oom_reclaim_cb.is_none() ? nullptr : &oom_reclaim_cb;
+  flush_opts.flush_free_count = flush_free_count;
+  flush_opts.flush_free_bytes = flush_free_bytes;
 
   py::gil_scoped_release release;
   ParsedBatch batch;
   if (!decode_stream_request_frame(data, size, batch)) {
     return make_fallback();
   }
-  return execute_parsed_batch(sess, op_table, batch);
+  return execute_parsed_batch(sess, op_table, batch, flush_opts);
 }
 
 }  // namespace
@@ -2154,12 +2277,21 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def("set_protected_handles", &SessionHandleTable::set_protected_handles)
       .def("clear", &SessionHandleTable::clear)
       .def("has_pending_changes", &SessionHandleTable::has_pending_changes)
+      .def("pending_free_count", &SessionHandleTable::pending_free_count)
+      .def("pending_free_bytes", &SessionHandleTable::pending_free_bytes)
       .def("take_pending_changes", &SessionHandleTable::take_pending_changes)
       .def("size", &SessionHandleTable::size);
 
   m.def(
       "execute_stream_frame",
       &execute_stream_frame_bytes,
+      py::arg("sess"),
+      py::arg("op_table"),
+      py::arg("raw_frame"),
+      py::arg("flush_cb") = py::none(),
+      py::arg("oom_reclaim_cb") = py::none(),
+      py::arg("flush_free_count") = static_cast<size_t>(0),
+      py::arg("flush_free_bytes") = static_cast<size_t>(0),
       "Decode a raw StreamRequest proto3 frame and execute run_ops_batch/run_op in C++.");
 }
 

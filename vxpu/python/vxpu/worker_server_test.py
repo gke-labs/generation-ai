@@ -35,6 +35,7 @@ from typing import TYPE_CHECKING
 import unittest
 from unittest import mock
 from urllib.parse import parse_qs, urlparse
+import weakref
 import zipfile
 
 if TYPE_CHECKING:
@@ -45,6 +46,7 @@ if TYPE_CHECKING:
         aoti,
         ops,
         rehydrate,
+        stream_exec,
         testutil,
         worker_memory,
         worker_pb2,
@@ -68,6 +70,7 @@ if _has_torch:
         aoti,
         ops,
         rehydrate,
+        stream_exec,
         testutil,
         worker_memory,
         worker_pb2,
@@ -7233,6 +7236,425 @@ class TestUnifiedServer(unittest.TestCase):
                     channel.close()
                     grpc_server.stop(grace=1)
                     servicer.close()
+
+
+@unittest.skipUnless(_has_torch, "requires torch")
+class TestFastTableFlushAndOOMRetry(unittest.TestCase):
+    """Tests mid-batch fast-table flushing and OOM reclaim+retry in worker execution."""
+
+    def setUp(self) -> None:
+        self.server, self.servicer = worker_server.create_server(
+            max_workers=2,
+            device="cpu",
+            keep_alive_s=0,
+        )
+        port = self.server.add_insecure_port("127.0.0.1:0")
+        self.server.start()
+        self.channel = grpc.insecure_channel(f"127.0.0.1:{port}")
+        self.stub = worker_pb2_grpc.TensorWorkerStub(self.channel)
+
+    def tearDown(self) -> None:
+        self.channel.close()
+        self.server.stop(grace=0)
+        self.servicer.close()
+
+    def _run_stream(
+        self, frames: Sequence[worker_pb2.StreamRequest]
+    ) -> list[worker_pb2.StreamResponse]:
+        return list(self.stub.TensorStream(iter(frames)))
+
+    def test_cpp_stream_batch_flushes_pending_frees_mid_batch(self) -> None:
+        if not stream_exec.available():
+            self.skipTest(f"C++ stream_exec unavailable: {stream_exec.why_not()}")
+        stream_exec.set_enabled(True)
+        sid = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+        session = self.servicer._sessions[sid]  # pyright: ignore[reportPrivateUsage]
+        client_h0 = 1 << 63
+        h_a = client_h0 + 1
+        h_b = client_h0 + 2
+        h_keep = client_h0 + 3
+        h_out0 = client_h0 + 4
+        h_out1 = client_h0 + 5
+
+        t_a = torch.full((4, 4), 1.0, dtype=torch.float32)
+        t_b = torch.full((4, 4), 2.0, dtype=torch.float32)
+        t_keep = torch.full((4, 4), 3.0, dtype=torch.float32)
+        wref_a = weakref.ref(t_a)
+        wref_b = weakref.ref(t_b)
+        with session.lock:
+            session.store_tensor_no_meta(t_a, handle=h_a)
+            session.store_tensor_no_meta(t_b, handle=h_b)
+            session.store_tensor_no_meta(t_keep, handle=h_keep)
+        del t_a, t_b, t_keep
+
+        orig_flush = session.flush_fast_table
+        flush_calls = 0
+        handles_after_flush: list[set[int]] = []
+
+        def _tracking_flush() -> None:
+            nonlocal flush_calls
+            flush_calls += 1
+            orig_flush()
+            handles_after_flush.append(set(session.memory.session_handles(sid)))
+
+        # 1. Count-threshold mid-batch flush.
+        with (
+            mock.patch.object(worker_server, "_FAST_TABLE_FLUSH_FREE_COUNT", 2),
+            mock.patch.object(session, "flush_fast_table", side_effect=_tracking_flush),
+        ):
+            # Single batch where op 0 frees two handles (crossing threshold=2) before op 1 runs.
+            replies = self._run_stream(
+                [
+                    worker_pb2.StreamRequest(open_stream=worker_pb2.StreamOpen(session_id=sid)),
+                    worker_pb2.StreamRequest(
+                        run_ops_batch=worker_pb2.StreamRunOpsBatch(
+                            ops=[
+                                worker_pb2.StreamRunOp(
+                                    op="aten.add.Scalar",
+                                    args=[
+                                        worker_pb2.OpArg(tensor_handle=h_keep),
+                                        worker_pb2.OpArg(float_val=1.0),
+                                    ],
+                                    output_handles=[h_out0],
+                                    free_handles=[h_a, h_b],
+                                ),
+                                worker_pb2.StreamRunOp(
+                                    op="aten.add.Scalar",
+                                    args=[
+                                        worker_pb2.OpArg(tensor_handle=h_out0),
+                                        worker_pb2.OpArg(float_val=2.0),
+                                    ],
+                                    output_handles=[h_out1],
+                                ),
+                            ]
+                        )
+                    ),
+                ]
+            )
+            self.assertEqual(len(replies), 1)
+            self.assertEqual(replies[0].WhichOneof("frame"), "stream_opened")
+            # Mid-batch flush already ran inside op 0 before op 1 completed (so h_out1 was not
+            # in memory yet at the first flush, while h_a and h_b were already freed).
+            self.assertGreaterEqual(flush_calls, 1)
+            self.assertNotIn(h_a, handles_after_flush[0])
+            self.assertNotIn(h_b, handles_after_flush[0])
+            self.assertNotIn(h_out1, handles_after_flush[0])
+
+        gc.collect()
+        self.assertIsNone(wref_a())
+        self.assertIsNone(wref_b())
+
+        got = self.stub.GetTensor(worker_pb2.GetTensorRequest(session_id=sid, handle=h_out1))
+        out_t = worker_server.bytes_to_tensor(
+            got.data, list(got.tensor.shape), got.tensor.dtype, torch.device("cpu")
+        )
+        self.assertTrue(torch.equal(out_t, torch.full((4, 4), 6.0, dtype=torch.float32)))
+
+        # 2. Byte-threshold mid-batch flush (single large handle crosses byte limit).
+        h_big = client_h0 + 10
+        h_out2 = client_h0 + 11
+        h_out3 = client_h0 + 12
+        t_big = torch.full((16, 16), 5.0, dtype=torch.float32)  # 1024 bytes
+        wref_big = weakref.ref(t_big)
+        with session.lock:
+            session.store_tensor_no_meta(t_big, handle=h_big)
+        del t_big
+
+        flush_calls = 0
+        handles_after_flush.clear()
+        with (
+            mock.patch.object(worker_server, "_FAST_TABLE_FLUSH_FREE_COUNT", 1000),
+            mock.patch.object(worker_server, "_FAST_TABLE_FLUSH_FREE_BYTES", 512),
+            mock.patch.object(session, "flush_fast_table", side_effect=_tracking_flush),
+        ):
+            replies = self._run_stream(
+                [
+                    worker_pb2.StreamRequest(open_stream=worker_pb2.StreamOpen(session_id=sid)),
+                    worker_pb2.StreamRequest(
+                        run_ops_batch=worker_pb2.StreamRunOpsBatch(
+                            ops=[
+                                worker_pb2.StreamRunOp(
+                                    op="aten.add.Scalar",
+                                    args=[
+                                        worker_pb2.OpArg(tensor_handle=h_keep),
+                                        worker_pb2.OpArg(float_val=1.0),
+                                    ],
+                                    output_handles=[h_out2],
+                                    free_handles=[h_big],
+                                ),
+                                worker_pb2.StreamRunOp(
+                                    op="aten.add.Scalar",
+                                    args=[
+                                        worker_pb2.OpArg(tensor_handle=h_out2),
+                                        worker_pb2.OpArg(float_val=1.0),
+                                    ],
+                                    output_handles=[h_out3],
+                                ),
+                            ]
+                        )
+                    ),
+                ]
+            )
+            self.assertEqual(len(replies), 1)
+            self.assertEqual(replies[0].WhichOneof("frame"), "stream_opened")
+            self.assertGreaterEqual(flush_calls, 1)
+            self.assertNotIn(h_big, handles_after_flush[0])
+            self.assertNotIn(h_out3, handles_after_flush[0])
+
+        gc.collect()
+        self.assertIsNone(wref_big())
+
+        # 3. Post-batch batch.free_handles flush after STATUS_OK.
+        h_post = client_h0 + 20
+        h_out4 = client_h0 + 21
+        t_post = torch.full((16, 16), 9.0, dtype=torch.float32)  # 1024 bytes
+        wref_post = weakref.ref(t_post)
+        with session.lock:
+            session.store_tensor_no_meta(t_post, handle=h_post)
+        del t_post
+
+        # Keep the stream open while inspecting session.memory right after the batch frame
+        # completes (before stream close triggers its final flush_fast_table).
+        post_batch_observed = threading.Event()
+        release_stream = threading.Event()
+        post_handles: list[set[int]] = []
+
+        def _post_batch_frames() -> Generator[worker_pb2.StreamRequest, None, None]:
+            yield worker_pb2.StreamRequest(open_stream=worker_pb2.StreamOpen(session_id=sid))
+            yield worker_pb2.StreamRequest(
+                run_ops_batch=worker_pb2.StreamRunOpsBatch(
+                    ops=[
+                        worker_pb2.StreamRunOp(
+                            op="aten.add.Scalar",
+                            args=[
+                                worker_pb2.OpArg(tensor_handle=h_keep),
+                                worker_pb2.OpArg(float_val=1.0),
+                            ],
+                            output_handles=[h_out4],
+                        )
+                    ],
+                    free_handles=[h_post],
+                )
+            )
+            # Wait until the post-batch flush has run on the worker while stream is still open.
+            self.assertTrue(post_batch_observed.wait(timeout=5.0))
+            release_stream.set()
+
+        def _post_tracking_flush() -> None:
+            orig_flush()
+            post_handles.append(set(session.memory.session_handles(sid)))
+            post_batch_observed.set()
+
+        with (
+            mock.patch.object(worker_server, "_FAST_TABLE_FLUSH_FREE_COUNT", 1000),
+            mock.patch.object(worker_server, "_FAST_TABLE_FLUSH_FREE_BYTES", 512),
+            mock.patch.object(session, "flush_fast_table", side_effect=_post_tracking_flush),
+        ):
+            replies = list(self.stub.TensorStream(_post_batch_frames()))
+            self.assertTrue(release_stream.is_set())
+            self.assertEqual(len(replies), 1)
+            self.assertEqual(replies[0].WhichOneof("frame"), "stream_opened")
+            self.assertGreaterEqual(len(post_handles), 1)
+            self.assertNotIn(h_post, post_handles[0])
+
+        gc.collect()
+        self.assertIsNone(wref_post())
+
+        # 4. Validation failure (NOT_FOUND) rolls back op's free_handles even above threshold.
+        h_rollback = client_h0 + 30
+        h_missing = client_h0 + 31
+        h_out5 = client_h0 + 32
+        with session.lock:
+            session.store_tensor_no_meta(
+                torch.full((16, 16), 4.0, dtype=torch.float32), handle=h_rollback
+            )
+        with (
+            mock.patch.object(worker_server, "_FAST_TABLE_FLUSH_FREE_COUNT", 1),
+            mock.patch.object(worker_server, "_FAST_TABLE_FLUSH_FREE_BYTES", 64),
+        ):
+            replies = self._run_stream(
+                [
+                    worker_pb2.StreamRequest(open_stream=worker_pb2.StreamOpen(session_id=sid)),
+                    worker_pb2.StreamRequest(
+                        run_ops_batch=worker_pb2.StreamRunOpsBatch(
+                            ops=[
+                                worker_pb2.StreamRunOp(
+                                    op="aten.add.Scalar",
+                                    args=[
+                                        worker_pb2.OpArg(tensor_handle=h_missing),
+                                        worker_pb2.OpArg(float_val=1.0),
+                                    ],
+                                    output_handles=[h_out5],
+                                    free_handles=[h_rollback],
+                                )
+                            ]
+                        )
+                    ),
+                ]
+            )
+        self.assertEqual(len(replies), 2)
+        self.assertEqual(replies[1].WhichOneof("frame"), "error_reply")
+        self.assertEqual(replies[1].error_reply.code, int(grpc.StatusCode.NOT_FOUND.value[0]))
+        self.assertIn(h_rollback, session.memory.session_handles(sid))
+
+    def test_python_run_ops_oom_reclaims_and_retries_once(self) -> None:
+        sid = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+        session = self.servicer._sessions[sid]  # pyright: ignore[reportPrivateUsage]
+        t_in = torch.tensor([1.0, 2.0, 3.0], dtype=torch.float32)
+        with session.lock:
+            h_in = session.store_tensor(t_in).handle
+
+        # 1. On CPU with nothing reclaimable, OOM must propagate immediately without retrying.
+        no_reclaim_calls = 0
+
+        def _always_oom_no_reclaim(*_args: object, **_kwargs: object) -> object:
+            nonlocal no_reclaim_calls
+            no_reclaim_calls += 1
+            raise torch.OutOfMemoryError("unreclaimable CPU OOM")
+
+        with mock.patch.object(worker_server, "resolve_op", return_value=_always_oom_no_reclaim):
+            with self.assertRaises(grpc.RpcError) as err_ctx:
+                self.stub.RunOps(
+                    worker_pb2.RunOpsRequest(
+                        session_id=sid,
+                        ops=[
+                            worker_pb2.BatchOp(
+                                op="aten.add.Scalar",
+                                args=[
+                                    worker_pb2.OpArg(tensor_handle=h_in),
+                                    worker_pb2.OpArg(float_val=1.0),
+                                ],
+                            )
+                        ],
+                    )
+                )
+        self.assertEqual(err_ctx.exception.code(), grpc.StatusCode.INTERNAL)
+        self.assertEqual(no_reclaim_calls, 1)
+
+        # 2. _reclaim_on_oom flushes pending C++ fast-table frees and releases session.memory refs.
+        if stream_exec.available():
+            ext = stream_exec.load()
+            assert ext is not None
+            client_h0 = 1 << 63
+            h_freed = client_h0 + 101
+            h_tmp = client_h0 + 102
+            t_freed = torch.full((8, 8), 7.0, dtype=torch.float32)
+            wref_freed = weakref.ref(t_freed)
+            with session.lock:
+                session.store_tensor_no_meta(t_freed, handle=h_freed)
+            del t_freed
+            with session.lock:
+                fast_table = session.ensure_fast_table(ext)
+                assert fast_table is not None
+                op_table = ext.StreamOpTable()
+                frame = worker_pb2.StreamRequest(
+                    run_ops_batch=worker_pb2.StreamRunOpsBatch(
+                        ops=[
+                            worker_pb2.StreamRunOp(
+                                op="aten.add.Scalar",
+                                args=[
+                                    worker_pb2.OpArg(tensor_handle=h_in),
+                                    worker_pb2.OpArg(float_val=1.0),
+                                ],
+                                output_handles=[h_tmp],
+                                free_handles=[h_freed],
+                            )
+                        ]
+                    )
+                ).SerializeToString()
+                res = ext.execute_stream_frame(fast_table, op_table, frame)
+                self.assertEqual(res.status, stream_exec.STATUS_OK)
+                self.assertIn(h_freed, session.memory.session_handles(sid))
+                self.assertTrue(worker_server._reclaim_on_oom(session))  # pyright: ignore[reportPrivateUsage]
+                self.assertNotIn(h_freed, session.memory.session_handles(sid))
+                self.assertFalse(worker_server._reclaim_on_oom(session))  # pyright: ignore[reportPrivateUsage]
+            gc.collect()
+            self.assertIsNone(wref_freed())
+
+        # 3. When CUDA cache is reclaimable, RunOps reclaims and retries once on OOM.
+        real_add = worker_server.resolve_op("aten.add.Scalar", torch.device("cpu"))
+        calls = 0
+        empty_cache_calls = 0
+
+        def _oom_once(*args: object, **kwargs: object) -> object:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise torch.OutOfMemoryError("simulated CUDA OOM")
+            return real_add(*args, **kwargs)
+
+        def _count_empty_cache() -> None:
+            nonlocal empty_cache_calls
+            empty_cache_calls += 1
+
+        orig_device = session.device
+        session.device = torch.device("cuda", 0)
+        try:
+            with (
+                mock.patch.object(worker_server, "resolve_op", return_value=_oom_once),
+                mock.patch.object(torch.cuda, "is_available", return_value=True),
+                mock.patch.object(torch.cuda, "empty_cache", side_effect=_count_empty_cache),
+            ):
+                resp = self.stub.RunOps(
+                    worker_pb2.RunOpsRequest(
+                        session_id=sid,
+                        ops=[
+                            worker_pb2.BatchOp(
+                                op="aten.add.Scalar",
+                                args=[
+                                    worker_pb2.OpArg(tensor_handle=h_in),
+                                    worker_pb2.OpArg(float_val=4.0),
+                                ],
+                            )
+                        ],
+                    )
+                )
+
+            self.assertEqual(calls, 2)
+            self.assertEqual(empty_cache_calls, 1)
+            out_handle = resp.results[0].tensor.handle
+            got = self.stub.GetTensor(
+                worker_pb2.GetTensorRequest(session_id=sid, handle=out_handle)
+            )
+            out_t = worker_server.bytes_to_tensor(
+                got.data, list(got.tensor.shape), got.tensor.dtype, torch.device("cpu")
+            )
+            self.assertTrue(torch.equal(out_t, torch.tensor([5.0, 6.0, 7.0], dtype=torch.float32)))
+
+            # Persistent OOM fails after one retry without looping.
+            persistent_calls = 0
+            empty_cache_calls = 0
+
+            def _always_oom(*_args: object, **_kwargs: object) -> object:
+                nonlocal persistent_calls
+                persistent_calls += 1
+                raise torch.OutOfMemoryError("persistent CUDA OOM")
+
+            with (
+                mock.patch.object(worker_server, "resolve_op", return_value=_always_oom),
+                mock.patch.object(torch.cuda, "is_available", return_value=True),
+                mock.patch.object(torch.cuda, "empty_cache", side_effect=_count_empty_cache),
+            ):
+                with self.assertRaises(grpc.RpcError) as err_ctx:
+                    self.stub.RunOps(
+                        worker_pb2.RunOpsRequest(
+                            session_id=sid,
+                            ops=[
+                                worker_pb2.BatchOp(
+                                    op="aten.add.Scalar",
+                                    args=[
+                                        worker_pb2.OpArg(tensor_handle=h_in),
+                                        worker_pb2.OpArg(float_val=1.0),
+                                    ],
+                                )
+                            ],
+                        )
+                    )
+            self.assertEqual(err_ctx.exception.code(), grpc.StatusCode.INTERNAL)
+            self.assertEqual(persistent_calls, 2)
+            self.assertEqual(empty_cache_calls, 1)
+        finally:
+            session.device = orig_device
 
 
 if __name__ == "__main__":

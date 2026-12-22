@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import os
 import threading
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any, Protocol
 
 import torch
@@ -92,6 +92,10 @@ class SessionHandleTable(Protocol):
 
     def has_pending_changes(self) -> bool: ...
 
+    def pending_free_count(self) -> int: ...
+
+    def pending_free_bytes(self) -> int: ...
+
     def take_pending_changes(
         self,
     ) -> tuple[list[int], list[PendingCreateEntry]]: ...
@@ -122,6 +126,10 @@ class StreamExecModule(Protocol):
         sess: SessionHandleTable,
         op_table: StreamOpTable,
         raw_frame: bytes,
+        flush_cb: Callable[[], object] | None = None,
+        oom_reclaim_cb: Callable[[], object] | None = None,
+        flush_free_count: int = 0,
+        flush_free_bytes: int = 0,
     ) -> ExecResult: ...
 
 
