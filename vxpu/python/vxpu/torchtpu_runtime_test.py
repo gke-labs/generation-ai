@@ -15,8 +15,9 @@
 
 """Unit tests for the prototype TorchTPU (torch_tpu) executor backend."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Generator, Sequence
 from concurrent import futures
+import contextlib
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -28,6 +29,7 @@ from unittest import mock
 
 import grpc
 import torch
+import torch.fx
 
 from . import (
     plan,
@@ -98,6 +100,8 @@ class _FakeTpuTensor(torch.Tensor):
         kwargs: dict[str, object] | None = None,
     ) -> object:
         del types_
+        if func in (torch.ops.aten.nansum.default, torch.ops.aten.nansum.out):
+            raise RuntimeError("operator 'aten::nansum' is not implemented for TPU")
         kw = dict(kwargs or {})
         if func is torch.ops.aten._to_copy.default:
             target = kw.get("device")
@@ -105,9 +109,12 @@ class _FakeTpuTensor(torch.Tensor):
             assert isinstance(src, _FakeTpuTensor)
             if isinstance(target, torch.device) and target.type == "cpu":
                 return src._inner.detach().clone()
+        out_arg = kw.get("out")
         unwrapped_args = tuple(a._inner if isinstance(a, _FakeTpuTensor) else a for a in args)
         unwrapped_kw = {k: (v._inner if isinstance(v, _FakeTpuTensor) else v) for k, v in kw.items()}
         out = func(*unwrapped_args, **unwrapped_kw)
+        if isinstance(out_arg, _FakeTpuTensor) and out is out_arg._inner:
+            return out_arg
         if isinstance(out, torch.Tensor):
             return _FakeTpuTensor(out, _FakeTpuDevice(0))
         return out
@@ -585,6 +592,457 @@ class TorchTPURuntimeTest(unittest.TestCase):
             remote.disable()
             grpc_server.stop(grace=1)
             servicer.close()
+
+
+    def _assert_nansum_parity(self, got: torch.Tensor, want: torch.Tensor) -> None:
+        self.assertEqual(got.dtype, want.dtype)
+        self.assertEqual(got.shape, want.shape)
+        if want.is_floating_point():
+            self.assertTrue(torch.equal(torch.isnan(got), torch.isnan(want)))
+            got_clean = torch.where(torch.isnan(got), torch.zeros_like(got), got)
+            want_clean = torch.where(torch.isnan(want), torch.zeros_like(want), want)
+            self.assertTrue(torch.equal(got_clean, want_clean), f"got={got} want={want}")
+            self.assertTrue(
+                torch.equal(torch.signbit(got_clean), torch.signbit(want_clean)),
+                f"signbit mismatch got={got} want={want}",
+            )
+        else:
+            self.assertTrue(torch.equal(got, want), f"got={got} want={want}")
+
+    def test_tpu_nansum_decomposition_matches_torch_nansum(self) -> None:
+        float_cases: list[tuple[str, torch.Tensor]] = []
+        for dt in (torch.float32, torch.bfloat16):
+            float_cases.extend([
+                (
+                    f"{dt}_mixed_nans_infs",
+                    torch.tensor(
+                        [
+                            [[1.0, float("nan"), -0.0], [float("inf"), 2.5, float("-inf")]],
+                            [[float("nan"), float("nan"), -3.0], [4.0, -0.0, 0.5]],
+                        ],
+                        dtype=dt,
+                    ),
+                ),
+                (f"{dt}_all_nans", torch.full((2, 3), float("nan"), dtype=dt)),
+                (f"{dt}_neg_zeros", torch.tensor([[-0.0, -0.0], [-0.0, float("nan")]], dtype=dt)),
+                (f"{dt}_empty_1d", torch.empty((0,), dtype=dt)),
+                (f"{dt}_empty_3d", torch.empty((2, 0, 3), dtype=dt)),
+                (f"{dt}_scalar_nan", torch.tensor(float("nan"), dtype=dt)),
+                (f"{dt}_scalar_neg_zero", torch.tensor(-0.0, dtype=dt)),
+            ])
+        int_bool_cases: list[tuple[str, torch.Tensor]] = [
+            ("int64_3d", torch.tensor([[[1, -2, 3], [4, 5, -6]], [[7, 8, 9], [-1, 0, 2]]], dtype=torch.int64)),
+            ("int64_empty", torch.empty((2, 0, 3), dtype=torch.int64)),
+            ("int64_scalar", torch.tensor(7, dtype=torch.int64)),
+            ("bool_3d", torch.tensor([[[True, False, True], [False, False, True]], [[True, True, False], [False, True, True]]], dtype=torch.bool)),
+            ("bool_empty", torch.empty((2, 0, 3), dtype=torch.bool)),
+            ("bool_scalar", torch.tensor(True, dtype=torch.bool)),
+        ]
+
+        for name, x in (*float_cases, *int_bool_cases):
+            dim_options: list[int | list[int] | tuple[int, ...] | None] = [None, []]
+            if x.ndim >= 1:
+                dim_options.extend([0, [0], [-1]])
+            if x.ndim >= 2:
+                dim_options.append([0, 1])
+            if x.ndim >= 3:
+                dim_options.append((0, 2))
+
+            dtype_options: list[torch.dtype | None] = [None, torch.float32]
+            if x.dtype == torch.float32:
+                dtype_options.append(torch.float64)
+            elif x.dtype == torch.bfloat16:
+                dtype_options.append(torch.bfloat16)
+            elif x.dtype == torch.bool:
+                dtype_options.append(torch.int64)
+
+            for dim in dim_options:
+                for keepdim in (False, True):
+                    for dtype in dtype_options:
+                        with self.subTest(case=name, dim=dim, keepdim=keepdim, dtype=dtype):
+                            want = torch.nansum(x, dim=dim, keepdim=keepdim, dtype=dtype)
+                            got_default = torchtpu_runtime.tpu_nansum_default(
+                                x, dim=dim, keepdim=keepdim, dtype=dtype
+                            )
+                            got_packet = torchtpu_runtime.tpu_nansum(
+                                x, dim=dim, keepdim=keepdim, dtype=dtype
+                            )
+                            self._assert_nansum_parity(got_default, want)
+                            self._assert_nansum_parity(got_packet, want)
+
+                            out_ref = torch.empty(want.shape, dtype=want.dtype)
+                            out_dec = torch.empty(want.shape, dtype=want.dtype)
+                            out_pkt = torch.empty(want.shape, dtype=want.dtype)
+                            ret_ref = torch.ops.aten.nansum.out(
+                                x, dim, keepdim, dtype=dtype, out=out_ref
+                            )
+                            ret_dec = torchtpu_runtime.tpu_nansum_out(
+                                x, dim=dim, keepdim=keepdim, dtype=dtype, out=out_dec
+                            )
+                            ret_pkt = torchtpu_runtime.tpu_nansum(
+                                x, dim=dim, keepdim=keepdim, dtype=dtype, out=out_pkt
+                            )
+                            self.assertIs(ret_ref, out_ref)
+                            self.assertIs(ret_dec, out_dec)
+                            self.assertIs(ret_pkt, out_pkt)
+                            self._assert_nansum_parity(out_dec, out_ref)
+                            self._assert_nansum_parity(out_pkt, out_ref)
+
+        x_1d = torch.tensor([1.0, float("nan")])
+        out_1d = torch.empty(())
+        with self.assertRaises(TypeError):
+            torchtpu_runtime.tpu_nansum_out(x_1d, out=None)
+        with self.assertRaises(TypeError):
+            torchtpu_runtime.tpu_nansum_out(x_1d, out=cast(Any, 123))
+        for bad_dim in (
+            True,
+            "0",
+            "",
+            b"0",
+            bytearray(b"0"),
+            [1.9],
+            ["1"],
+            [True],
+            torch.tensor([0]),
+            {0},
+            1.5,
+        ):
+            with self.subTest(bad_dim=bad_dim):
+                with self.assertRaises(TypeError):
+                    torchtpu_runtime.tpu_nansum_default(x_1d, dim=cast(Any, bad_dim))
+                with self.assertRaises(TypeError):
+                    torchtpu_runtime.tpu_nansum_out(x_1d, dim=cast(Any, bad_dim), out=out_1d)
+        for bad_keepdim in (0, 1, "", None):
+            with self.subTest(bad_keepdim=bad_keepdim):
+                with self.assertRaises(TypeError):
+                    torchtpu_runtime.tpu_nansum_default(x_1d, keepdim=cast(Any, bad_keepdim))
+                with self.assertRaises(TypeError):
+                    torchtpu_runtime.tpu_nansum_out(
+                        x_1d, keepdim=cast(Any, bad_keepdim), out=out_1d
+                    )
+        with self.assertRaisesRegex(RuntimeError, "complex"):
+            torchtpu_runtime.tpu_nansum_default(torch.tensor([1.0 + 2.0j]))
+
+    @staticmethod
+    def _int_list_arg(*vals: int) -> worker_pb2.OpArg:
+        return worker_pb2.OpArg(
+            sequence_val=worker_pb2.OpArgList(
+                items=[worker_pb2.OpArg(int_val=v) for v in vals]
+            )
+        )
+
+    @contextlib.contextmanager
+    def _fake_tpu_worker_session(self) -> Generator["_FakeTpuWorkerSession", None, None]:
+        tpu_dev = cast(torch.device, _FakeTpuDevice(0))
+        fake_mod = types.ModuleType("torch_tpu")
+        servicer = worker_server.TensorWorkerServicer(default_device="tpu:0")
+        orig_bytes_to_tensor = worker_server.bytes_to_tensor
+
+        def _fake_bytes_to_tensor(
+            data: bytes,
+            shape: Sequence[int],
+            dtype_name: str,
+            device: torch.device,
+        ) -> torch.Tensor:
+            cpu_t = orig_bytes_to_tensor(data, shape, dtype_name, torch.device("cpu"))
+            return _FakeTpuTensor(cpu_t, _FakeTpuDevice(0)) if device.type == "tpu" else cpu_t
+
+        class _ContextStub:
+            def abort(self, code: grpc.StatusCode, details: str) -> None:
+                raise AssertionError(f"unexpected gRPC abort ({code}): {details}")
+
+            def is_active(self) -> bool:
+                return True
+
+        ctx = cast(grpc.ServicerContext, _ContextStub())
+        with (
+            mock.patch.dict("sys.modules", {"torch_tpu": fake_mod}),
+            mock.patch.object(torchtpu_runtime, "resolve_device", return_value=tpu_dev),
+            mock.patch.object(torchtpu_runtime, "sync"),
+            mock.patch.object(worker_server, "bytes_to_tensor", side_effect=_fake_bytes_to_tensor),
+        ):
+            try:
+                resp = servicer.CreateSession(
+                    worker_pb2.CreateSessionRequest(device="tpu:0"), ctx
+                )
+                yield _FakeTpuWorkerSession(
+                    servicer=servicer,
+                    ctx=ctx,
+                    sid=resp.session_id,
+                    device=tpu_dev,
+                    decode_cpu=orig_bytes_to_tensor,
+                )
+            finally:
+                servicer.close()
+
+    def test_worker_tpu_nansum_resolution_and_schema_traits(self) -> None:
+        tpu_dev = cast(torch.device, _FakeTpuDevice(0))
+        expected_tpu = (
+            ("aten.nansum", torchtpu_runtime.tpu_nansum, torch.ops.aten.nansum),
+            ("aten.nansum.default", torchtpu_runtime.tpu_nansum_default, torch.ops.aten.nansum.default),
+            ("aten.nansum.out", torchtpu_runtime.tpu_nansum_out, torch.ops.aten.nansum.out),
+        )
+        for name, tpu_fn, native_fn in expected_tpu:
+            self.assertIs(worker_server.resolve_op(name, tpu_dev), tpu_fn)
+            for non_tpu in (None, torch.device("cpu"), torch.device("cuda", 0)):
+                self.assertIs(worker_server.resolve_op(name, non_tpu), native_fn)
+
+        default_traits = worker_server._inspect_op(  # pyright: ignore[reportPrivateUsage]
+            "aten.nansum.default", torchtpu_runtime.tpu_nansum_default
+        )
+        out_traits = worker_server._inspect_op(  # pyright: ignore[reportPrivateUsage]
+            "aten.nansum.out", torchtpu_runtime.tpu_nansum_out
+        )
+        self.assertTrue(default_traits.deterministic)
+        self.assertFalse(default_traits.always_mutating)
+        self.assertFalse(default_traits.may_alias)
+        self.assertTrue(out_traits.deterministic)
+        self.assertTrue(out_traits.always_mutating)
+        self.assertIn("out", out_traits.write_kwarg_names)
+
+        ro_tensor = torch.zeros((2,))
+        with self.assertRaises(worker_server._ReadOnlyTensorError):  # pyright: ignore[reportPrivateUsage]
+            worker_server._reject_read_only_mutation(  # pyright: ignore[reportPrivateUsage]
+                "aten.nansum.out",
+                torchtpu_runtime.tpu_nansum_out,
+                [torch.tensor([[1.0, float("nan")], [2.0, 3.0]]), [1]],
+                {"out": ro_tensor},
+                [ro_tensor],
+            )
+
+        sample = torch.tensor([[1.0, float("nan")], [2.0, 3.0]])
+        with self.assertRaisesRegex(RuntimeError, "aten::nansum"):
+            torch.ops.aten.nansum.default(_FakeTpuTensor(sample, _FakeTpuDevice(0)))
+
+    def test_worker_tpu_nansum_eager_run_op_and_batch(self) -> None:
+        sample = torch.tensor([[1.0, float("nan"), 2.0], [float("nan"), float("nan"), 3.0]])
+        with self._fake_tpu_worker_session() as s:
+            h_x = s.put(sample)
+            h_out = s.put(torch.zeros((2,), dtype=torch.float32))
+
+            r_def = s.servicer.RunOp(
+                worker_pb2.RunOpRequest(
+                    session_id=s.sid,
+                    op="aten.nansum.default",
+                    args=[
+                        worker_pb2.OpArg(tensor_handle=h_x),
+                        self._int_list_arg(1),
+                        worker_pb2.OpArg(bool_val=True),
+                    ],
+                    kwargs=[
+                        worker_pb2.NamedOpArg(
+                            name="dtype", value=worker_pb2.OpArg(dtype_val="float64")
+                        )
+                    ],
+                ),
+                s.ctx,
+            )
+            self._assert_nansum_parity(
+                s.get(int(r_def.result.tensor.handle)),
+                torch.nansum(sample, dim=[1], keepdim=True, dtype=torch.float64),
+            )
+
+            r_out = s.servicer.RunOp(
+                worker_pb2.RunOpRequest(
+                    session_id=s.sid,
+                    op="aten.nansum.out",
+                    args=[worker_pb2.OpArg(tensor_handle=h_x), self._int_list_arg(1)],
+                    kwargs=[
+                        worker_pb2.NamedOpArg(
+                            name="out", value=worker_pb2.OpArg(tensor_handle=h_out)
+                        )
+                    ],
+                ),
+                s.ctx,
+            )
+            want_dim1 = torch.nansum(sample, dim=[1])
+            self._assert_nansum_parity(s.get(h_out), want_dim1)
+            self._assert_nansum_parity(s.get(int(r_out.result.tensor.handle)), want_dim1)
+
+            h_batch_out = s.put(torch.zeros((), dtype=torch.float32))
+            batch = s.servicer.RunOps(
+                worker_pb2.RunOpsRequest(
+                    session_id=s.sid,
+                    ops=[
+                        worker_pb2.BatchOp(
+                            op="aten.nansum.default",
+                            args=[worker_pb2.OpArg(tensor_handle=h_x)],
+                        ),
+                        worker_pb2.BatchOp(
+                            op="aten.nansum.out",
+                            args=[worker_pb2.OpArg(tensor_handle=h_x)],
+                            kwargs=[
+                                worker_pb2.NamedOpArg(
+                                    name="out", value=worker_pb2.OpArg(tensor_handle=h_batch_out)
+                                )
+                            ],
+                        ),
+                    ],
+                ),
+                s.ctx,
+            )
+            want_all = torch.nansum(sample)
+            self._assert_nansum_parity(s.get(int(batch.results[0].tensor.handle)), want_all)
+            self._assert_nansum_parity(s.get(h_batch_out), want_all)
+
+    def test_worker_tpu_nansum_tensor_stream(self) -> None:
+        sample = torch.tensor([[1.0, float("nan"), 2.0], [float("nan"), float("nan"), 3.0]])
+        with self._fake_tpu_worker_session() as s:
+            h_x = s.put(sample)
+            h_buf = s.put(torch.zeros((2,), dtype=torch.float32))
+            h_stream_out, h_stream_ret = (1 << 63) + 1, (1 << 63) + 2
+            reqs = [
+                worker_pb2.StreamRequest(open_stream=worker_pb2.StreamOpen(session_id=s.sid)),
+                worker_pb2.StreamRequest(
+                    intern_op=worker_pb2.StreamInternOp(op_id=1, op_name="aten.nansum.default")
+                ),
+                worker_pb2.StreamRequest(
+                    run_op=worker_pb2.StreamRunOp(
+                        op_id=1,
+                        args=[worker_pb2.OpArg(tensor_handle=h_x)],
+                        output_handles=[h_stream_out],
+                    )
+                ),
+                worker_pb2.StreamRequest(
+                    run_op=worker_pb2.StreamRunOp(
+                        op="aten.nansum.out",
+                        args=[worker_pb2.OpArg(tensor_handle=h_x), self._int_list_arg(1)],
+                        kwargs=[
+                            worker_pb2.NamedOpArg(
+                                name="out", value=worker_pb2.OpArg(tensor_handle=h_buf)
+                            )
+                        ],
+                        output_handles=[h_stream_ret],
+                    )
+                ),
+                worker_pb2.StreamRequest(
+                    get_tensor=worker_pb2.StreamGetTensor(request_id=1, handle=h_stream_out)
+                ),
+                worker_pb2.StreamRequest(
+                    get_tensor=worker_pb2.StreamGetTensor(request_id=2, handle=h_buf)
+                ),
+            ]
+            resps = list(s.servicer.TensorStream(iter(reqs), s.ctx))
+            self.assertEqual(len(resps), 3)
+            self.assertEqual(resps[0].WhichOneof("frame"), "stream_opened")
+            self._assert_nansum_parity(s.decode_reply(resps[1].get_tensor_reply), torch.nansum(sample))
+            self._assert_nansum_parity(
+                s.decode_reply(resps[2].get_tensor_reply), torch.nansum(sample, dim=[1])
+            )
+
+    def test_worker_tpu_nansum_define_function_eager_and_compiled(self) -> None:
+        sample = torch.tensor([[1.0, float("nan"), 2.0], [float("nan"), float("nan"), 3.0]])
+        tpu_dev = cast(torch.device, _FakeTpuDevice(0))
+        traced_targets: list[str] = []
+
+        def _recording_backend(
+            gm: torch.fx.GraphModule, example_inputs: list[torch.Tensor]
+        ) -> Callable[..., Any]:
+            del example_inputs
+            traced_targets.extend(str(n.target) for n in gm.graph.nodes if n.op == "call_function")
+            return gm.forward
+
+        ops = [
+            worker_pb2.FunctionOp(
+                op="aten.nansum.default", args=[worker_pb2.OpArg(value_slot=0)]
+            ),
+            worker_pb2.FunctionOp(
+                op="aten.nansum.out",
+                args=[worker_pb2.OpArg(value_slot=0), self._int_list_arg(1)],
+                kwargs=[
+                    worker_pb2.NamedOpArg(name="out", value=worker_pb2.OpArg(value_slot=1))
+                ],
+            ),
+        ]
+
+        def _compile_mod(mod: torch.nn.Module) -> Callable[..., Any]:
+            return torch.compile(mod, backend=_recording_backend, fullgraph=True)
+
+        with mock.patch.object(
+            torchtpu_runtime,
+            "compile_module",
+            side_effect=_compile_mod,
+        ):
+            def_req = worker_pb2.DefineFunctionRequest(
+                name="nansum_fn", num_inputs=2, ops=ops, output_slots=[2, 3], compile=True
+            )
+            fn_compiled = worker_server.compile_function(def_req, tpu_dev)
+            self.assertIsNotNone(fn_compiled._compiled_entry)  # pyright: ignore[reportPrivateUsage]
+            buf = torch.zeros((2,), dtype=torch.float32)
+            outs = fn_compiled.execute([
+                worker_memory.ResidentTensor(tensor=sample, read_only=False),
+                worker_memory.ResidentTensor(tensor=buf, read_only=False),
+            ])
+            self._assert_nansum_parity(outs[0].tensor, torch.nansum(sample))
+            self._assert_nansum_parity(outs[1].tensor, torch.nansum(sample, dim=[1]))
+            self._assert_nansum_parity(buf, torch.nansum(sample, dim=[1]))
+            self.assertTrue(traced_targets)
+            self.assertFalse(any("nansum" in t for t in traced_targets), traced_targets)
+
+            # Int64 input compiles directly to torch.sum without isnan/where.
+            traced_targets.clear()
+            int_req = worker_pb2.DefineFunctionRequest(
+                name="nansum_int_fn",
+                num_inputs=1,
+                ops=[ops[0]],
+                output_slots=[1],
+                compile=True,
+            )
+            int_x = torch.tensor([[1, 2], [3, 4]], dtype=torch.int64)
+            outs_int = worker_server.compile_function(int_req, tpu_dev).execute(
+                [worker_memory.ResidentTensor(tensor=int_x, read_only=False)]
+            )
+            self._assert_nansum_parity(outs_int[0].tensor, torch.nansum(int_x))
+            self.assertFalse(any("nansum" in t or "isnan" in t for t in traced_targets), traced_targets)
+
+        eager_req = worker_pb2.DefineFunctionRequest(
+            name="nansum_eager_fn", num_inputs=2, ops=ops, output_slots=[2, 3], compile=False
+        )
+        outs_eager = worker_server.compile_function(eager_req, tpu_dev).execute([
+            worker_memory.ResidentTensor(
+                tensor=_FakeTpuTensor(sample, _FakeTpuDevice(0)), read_only=False
+            ),
+            worker_memory.ResidentTensor(
+                tensor=_FakeTpuTensor(torch.zeros((2,), dtype=torch.float32), _FakeTpuDevice(0)),
+                read_only=False,
+            ),
+        ])
+        self._assert_nansum_parity(outs_eager[0].tensor.to("cpu"), torch.nansum(sample))
+        self._assert_nansum_parity(outs_eager[1].tensor.to("cpu"), torch.nansum(sample, dim=[1]))
+
+
+@dataclass
+class _FakeTpuWorkerSession:
+    """Thin test handle around a patched TPU TensorWorkerServicer session."""
+
+    servicer: worker_server.TensorWorkerServicer
+    ctx: grpc.ServicerContext
+    sid: str
+    device: torch.device
+    decode_cpu: Callable[[bytes, Sequence[int], str, torch.device], torch.Tensor]
+
+    def put(self, tensor: torch.Tensor) -> int:
+        resp = self.servicer.PutTensor(
+            worker_pb2.PutTensorRequest(
+                session_id=self.sid,
+                shape=list(tensor.shape),
+                dtype=worker_server.dtype_to_name(tensor.dtype),
+                data=worker_server.tensor_to_bytes(tensor),
+            ),
+            self.ctx,
+        )
+        return int(resp.tensor.handle)
+
+    def get(self, handle: int) -> torch.Tensor:
+        resp = self.servicer.GetTensor(
+            worker_pb2.GetTensorRequest(session_id=self.sid, handle=handle), self.ctx
+        )
+        return self.decode_cpu(resp.data, resp.tensor.shape, resp.tensor.dtype, torch.device("cpu"))
+
+    def decode_reply(self, reply: worker_pb2.StreamGetTensorReply) -> torch.Tensor:
+        return self.decode_cpu(
+            reply.data, reply.tensor.shape, reply.tensor.dtype, torch.device("cpu")
+        )
 
 
 if __name__ == "__main__":
