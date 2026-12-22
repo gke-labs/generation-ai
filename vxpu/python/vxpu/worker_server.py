@@ -2087,6 +2087,22 @@ class _ServingStepFunction:
         self.step_fn = None
 
 
+_FAST_TABLE_FLUSH_FREE_COUNT = 64
+_FAST_TABLE_FLUSH_FREE_BYTES = 64 * 1024 * 1024
+
+
+def _reclaim_on_oom(session: _Session) -> bool:
+    """Flushes deferred fast-table frees and clears CUDA cache; returns True if anything was reclaimed."""
+    reclaimed = False
+    if session.has_pending_fast_table_frees():
+        session.flush_fast_table()
+        reclaimed = True
+    if session.device.type == "cuda" and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+        reclaimed = True
+    return reclaimed
+
+
 @dataclass
 class _Session:
     """Per-session tensor and function tables bound to a single target device."""
@@ -2126,6 +2142,20 @@ class _Session:
             and self.memory.config.idle_spill_s == 0.0
         )
 
+    def has_pending_fast_table_frees(self) -> bool:
+        """Reports whether the C++ handle table has erased handles still held in memory."""
+        return self._fast_table is not None and self._fast_table.pending_free_count() > 0
+
+    def should_flush_fast_table(self) -> bool:
+        """Reports whether pending C++ frees exceed the mid-stream flush thresholds."""
+        table = self._fast_table
+        if table is None:
+            return False
+        return (
+            table.pending_free_count() >= _FAST_TABLE_FLUSH_FREE_COUNT
+            or table.pending_free_bytes() >= _FAST_TABLE_FLUSH_FREE_BYTES
+        )
+
     def flush_fast_table(self) -> None:
         """Applies pending C++ handle creates and frees into TensorMemoryManager.
 
@@ -2136,16 +2166,11 @@ class _Session:
             return
         was_synced = self._fast_table_epoch == self.memory.session_epoch(self.session_id)
         pending_frees, pending_creates = table.take_pending_changes()
-        create_handles = {h for h, _, _, _ in pending_creates}
-        colliding_frees = [h for h in pending_frees if h in create_handles]
-        other_frees = [h for h in pending_frees if h not in create_handles]
         try:
-            if colliding_frees:
-                self.memory.free_handles(self.session_id, colliding_frees)
+            if pending_frees:
+                self.memory.free_handles(self.session_id, pending_frees)
             if pending_creates:
                 self.memory.store_batch(self.session_id, pending_creates)
-            if other_frees:
-                self.memory.free_handles(self.session_id, other_frees)
         except Exception:
             self._fast_table_epoch = -1
             raise
@@ -2790,22 +2815,30 @@ def _run_prepared_op_core(
         and not op.is_mutating
         and session.can_rematerialize()
     )
+    attempt = 0
     try:
-        with _rollback_handles(session) as created, session.pin_handles(op.ordered_inputs):
-            return _execute_run_op(
-                session,
-                op.op_name,
-                op.op_fn,
-                op.traits,
-                op.compiled_args,
-                op.compiled_kwargs,
-                op.ordered_inputs,
-                op.mutated_handles,
-                can_record,
-                created,
-                output_handles=op.output_handles,
-                build_result=build_result,
-            )
+        while True:
+            try:
+                with _rollback_handles(session) as created, session.pin_handles(op.ordered_inputs):
+                    return _execute_run_op(
+                        session,
+                        op.op_name,
+                        op.op_fn,
+                        op.traits,
+                        op.compiled_args,
+                        op.compiled_kwargs,
+                        op.ordered_inputs,
+                        op.mutated_handles,
+                        can_record,
+                        created,
+                        output_handles=op.output_handles,
+                        build_result=build_result,
+                    )
+            except torch.OutOfMemoryError:
+                if attempt == 0 and _reclaim_on_oom(session):
+                    attempt += 1
+                    continue
+                raise
     except KeyError as e:
         raise _RPCError(grpc.StatusCode.NOT_FOUND, f"{prefix}{e}") from e
     except _ReadOnlyTensorError as e:
@@ -6181,8 +6214,18 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
             fast_table = session.ensure_fast_table(ext)
             if fast_table is None:
                 return False
-            res = ext.execute_stream_frame(fast_table, cpp_op_table, raw_frame)
+            res = ext.execute_stream_frame(
+                fast_table,
+                cpp_op_table,
+                raw_frame,
+                session.flush_fast_table,
+                functools.partial(_reclaim_on_oom, session),
+                _FAST_TABLE_FLUSH_FREE_COUNT,
+                _FAST_TABLE_FLUSH_FREE_BYTES,
+            )
             if res.status == stream_exec.STATUS_OK:
+                if session.should_flush_fast_table():
+                    session.flush_fast_table()
                 return True
             if res.status == stream_exec.STATUS_FALLBACK:
                 session.flush_fast_table()
