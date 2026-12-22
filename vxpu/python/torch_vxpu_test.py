@@ -3447,6 +3447,100 @@ def _run_in_subprocess() -> int:
                     sess._free_tensors([keep_h])  # pyright: ignore[reportPrivateUsage]
                     self.assertEqual(sess.get_session_stats().live_tensors, 0)
 
+        def test_convolution_forward_and_backward_eager_and_compiled(self) -> None:
+            def _check_conv(
+                fn: Callable[[torch.Tensor, torch.Tensor, torch.Tensor | None], torch.Tensor],
+                x_init: torch.Tensor,
+                w_init: torch.Tensor,
+                b_init: torch.Tensor | None,
+                *,
+                compiled: bool,
+            ) -> None:
+                x_ref = x_init.detach().clone().requires_grad_(True)
+                w_ref = w_init.detach().clone().requires_grad_(True)
+                b_ref = b_init.detach().clone().requires_grad_(True) if b_init is not None else None
+                out_ref = fn(x_ref, w_ref, b_ref)
+                grad_out = torch.randn_like(out_ref)
+                _backward((out_ref * grad_out).sum())
+                assert x_ref.grad is not None and w_ref.grad is not None
+
+                x_vx = x_init.detach().to("vxpu").requires_grad_(True)
+                w_vx = w_init.detach().to("vxpu").requires_grad_(True)
+                b_vx = (
+                    b_init.detach().to("vxpu").requires_grad_(True)
+                    if b_init is not None
+                    else None
+                )
+                grad_out_vx = grad_out.to("vxpu")
+                torch_vxpu.synchronize()
+                torch_vxpu.reset_stats()
+                self.servicer.reset_counts()
+
+                if compiled:
+                    torch._dynamo.reset()  # pyright: ignore[reportPrivateUsage]
+                    run_fn: Callable[[torch.Tensor, torch.Tensor, torch.Tensor | None], torch.Tensor] = (
+                        torch.compile(fn)
+                    )
+                else:
+                    run_fn = fn
+
+                out_vx = run_fn(x_vx, w_vx, b_vx)
+                _backward((out_vx * grad_out_vx).sum())
+                torch_vxpu.synchronize()
+
+                assert x_vx.grad is not None and w_vx.grad is not None
+                self.assertTrue(torch.allclose(out_vx.detach().cpu(), out_ref.detach(), atol=1e-5, rtol=1e-5))
+                self.assertTrue(torch.allclose(x_vx.grad.cpu(), x_ref.grad, atol=1e-5, rtol=1e-5))
+                self.assertTrue(torch.allclose(w_vx.grad.cpu(), w_ref.grad, atol=1e-5, rtol=1e-5))
+                if b_ref is not None:
+                    assert b_vx is not None and b_vx.grad is not None and b_ref.grad is not None
+                    self.assertTrue(torch.allclose(b_vx.grad.cpu(), b_ref.grad, atol=1e-5, rtol=1e-5))
+
+                self.assertEqual(torch_vxpu.stats()["sync_fallback_calls"], 0)
+                if compiled:
+                    self.assertGreaterEqual(self.servicer.define_calls, 2)
+                    self.assertGreaterEqual(self.servicer.total_fn_calls(), 2)
+                else:
+                    self.assertIn("aten.convolution.default", self.servicer.executed_ops)
+                    self.assertIn("aten.convolution_backward.default", self.servicer.executed_ops)
+
+            with torch_vxpu.connect(self.addr, device="cpu"):
+                _seed(67)
+                # Verify depthwise causal conv1d with groups equal to channels, padding 3, and optional bias.
+                channels = 8
+                seq_len = 12
+                x1d = torch.randn(2, channels, seq_len)
+                w1d = torch.randn(channels, 1, 4)
+                b1d = torch.randn(channels)
+
+                def _depthwise_causal_conv1d(
+                    x: torch.Tensor,
+                    w: torch.Tensor,
+                    b: torch.Tensor | None,
+                ) -> torch.Tensor:
+                    return nn.functional.conv1d(x, w, b, padding=3, groups=channels)[..., :seq_len]
+
+                for bias in (None, b1d):
+                    for compiled in (False, True):
+                        _check_conv(_depthwise_causal_conv1d, x1d, w1d, bias, compiled=compiled)
+
+                # Verify standard conv2d with stride, padding, dilation, and bias.
+                x2d = torch.randn(2, 4, 10, 12)
+                w2d = torch.randn(6, 4, 3, 3)
+                b2d = torch.randn(6)
+
+                def _standard_conv2d(
+                    x: torch.Tensor,
+                    w: torch.Tensor,
+                    b: torch.Tensor | None,
+                ) -> torch.Tensor:
+                    return nn.functional.conv2d(
+                        x, w, b, stride=(2, 1), padding=(1, 2), dilation=(2, 1)
+                    )
+
+                for compiled in (False, True):
+                    _check_conv(_standard_conv2d, x2d, w2d, b2d, compiled=compiled)
+
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(_IsolatedSuite)
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     return 0 if result.wasSuccessful() else 1
