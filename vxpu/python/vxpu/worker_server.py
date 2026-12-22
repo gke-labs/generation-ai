@@ -3038,10 +3038,23 @@ def _link_function_aliases(
     input_handles: Sequence[int],
     out_entries: Sequence[worker_memory.ResidentTensor],
     output_handles: Sequence[int],
+    *,
+    input_slot_origins: Sequence[frozenset[int]] | None = None,
 ) -> None:
     """Links live handles that may share storage after a function call on devices without storage pointers."""
     for input_group in fn.input_alias_groups:
-        handles = [input_handles[i] for i in input_group if i < len(input_handles)]
+        if input_slot_origins is None:
+            handles = [input_handles[i] for i in input_group if i < len(input_handles)]
+        else:
+            handles = list(
+                dict.fromkeys(
+                    input_handles[orig]
+                    for i in input_group
+                    if i < len(input_slot_origins)
+                    for orig in input_slot_origins[i]
+                    if orig < len(input_handles)
+                )
+            )
         if len(handles) >= 2:
             session.memory.link_aliases(session.session_id, handles)
     origin_groups: dict[int, list[int]] = {}
@@ -3050,15 +3063,22 @@ def _link_function_aliases(
         if idx < len(output_origins):
             for origin in output_origins[idx]:
                 group = origin_groups.setdefault(origin, [])
-                if origin < len(input_handles) and not group:
-                    group.append(input_handles[origin])
+                if not group:
+                    if input_slot_origins is None:
+                        if origin < len(input_handles):
+                            group.append(input_handles[origin])
+                    elif origin < len(input_slot_origins):
+                        for orig in sorted(input_slot_origins[origin]):
+                            if orig < len(input_handles):
+                                group.append(input_handles[orig])
                 group.append(out_handle)
     by_tensor_id: dict[int, list[int]] = {}
     for entry, out_handle in zip(out_entries, output_handles, strict=True):
         by_tensor_id.setdefault(id(entry.tensor), []).append(out_handle)
     for group in (*origin_groups.values(), *by_tensor_id.values()):
-        if len(group) >= 2:
-            session.memory.link_aliases(session.session_id, group)
+        deduped = list(dict.fromkeys(group))
+        if len(deduped) >= 2:
+            session.memory.link_aliases(session.session_id, deduped)
 
 
 def _store_stream_outputs(
@@ -5518,6 +5538,297 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                         request.free_handles,
                     )
                 return worker_pb2.CallFunctionResponse(outputs=outputs)
+
+    def _call_function_loop_core(
+        self,
+        session: _Session,
+        request: worker_pb2.CallFunctionLoopRequest,
+        context: grpc.ServicerContext,
+    ) -> worker_pb2.CallFunctionLoopResponse:
+        function_handle = int(request.function_handle)
+        fn = session.functions.get(function_handle)
+        if fn is None:
+            raise _RPCError(
+                grpc.StatusCode.NOT_FOUND,
+                f"function handle {function_handle} not found in session {session.session_id!r}",
+            )
+        label = fn.name or f"handle={function_handle}"
+        max_iterations = int(request.max_iterations)
+        if max_iterations <= 0:
+            raise _RPCError(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                f"max_iterations must be > 0, got {max_iterations}",
+            )
+        if len(request.input_handles) != fn.num_inputs:
+            raise _RPCError(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                f"function {label} expects {fn.num_inputs} inputs, got {len(request.input_handles)}",
+            )
+
+        carried_pairs: list[tuple[int, int]] = []
+        seen_carried_inputs: set[int] = set()
+        for binding in request.loop_carried:
+            out_idx = int(binding.output_index)
+            in_idx = int(binding.input_index)
+            if out_idx >= fn.num_outputs:
+                raise _RPCError(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    f"loop_carried output_index {out_idx} out of range for function {label} "
+                    f"({fn.num_outputs} outputs)",
+                )
+            if in_idx >= fn.num_inputs:
+                raise _RPCError(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    f"loop_carried input_index {in_idx} out of range for function {label} "
+                    f"({fn.num_inputs} inputs)",
+                )
+            if in_idx in seen_carried_inputs:
+                raise _RPCError(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    f"duplicate loop_carried input_index {in_idx} for function {label}",
+                )
+            seen_carried_inputs.add(in_idx)
+            carried_pairs.append((out_idx, in_idx))
+
+        collect_indices = [int(idx) for idx in request.collect_output_indices]
+        for out_idx in collect_indices:
+            if out_idx >= fn.num_outputs:
+                raise _RPCError(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    f"collect_output_indices entry {out_idx} out of range for function {label} "
+                    f"({fn.num_outputs} outputs)",
+                )
+
+        stop_output_index: int | None = None
+        if request.HasField("stop_output_index"):
+            stop_output_index = int(request.stop_output_index)
+            if stop_output_index >= fn.num_outputs:
+                raise _RPCError(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    f"stop_output_index {stop_output_index} out of range for function {label} "
+                    f"({fn.num_outputs} outputs)",
+                )
+        stop_check_interval = int(request.stop_check_interval) or 1
+
+        free_handles = [int(h) for h in request.free_handles]
+        if free_handles:
+            _check_not_protected(free_handles, session.protected_handles, "tensor")
+        input_handles = [int(h) for h in request.input_handles]
+
+        clone_collected = bool(fn.mutates_input_slots) or (
+            session.device.type == "cuda"
+            and isinstance(fn, _CompiledFunction)
+            and fn.compile_mode == _COMPILE_MODE_REDUCE_OVERHEAD
+        )
+
+        try:
+            with _rollback_handles(session) as created:
+                with session.pin_handles(input_handles):
+                    current_inputs: list[worker_memory.ResidentTensor] = [
+                        session.get_tensor_entry(h) for h in input_handles
+                    ]
+                    slot_input_origins: list[frozenset[int]] = [
+                        frozenset({i}) for i in range(fn.num_inputs)
+                    ]
+                    prepared_mutated_origs: set[int] = set()
+                    merged_input_alias_groups: list[frozenset[int]] = []
+                    collected_lists: list[list[torch.Tensor]] = [[] for _ in collect_indices]
+                    last_outputs: list[worker_memory.ResidentTensor] = []
+                    out_entries: list[worker_memory.ResidentTensor] = []
+                    iterations_run = 0
+                    try:
+                        for step in range(1, max_iterations + 1):
+                            if not context.is_active():
+                                raise _RPCError(
+                                    grpc.StatusCode.CANCELLED,
+                                    f"CallFunctionLoop for function {label} cancelled before "
+                                    f"iteration {step}",
+                                )
+                            if fn.mutates_input_slots:
+                                if any(current_inputs[s].read_only for s in fn.mutates_input_slots):
+                                    fn.validate_inputs(current_inputs)
+                                newly_mutated_origs: set[int] = set()
+                                for s in fn.mutates_input_slots:
+                                    if not current_inputs[s].read_only:
+                                        newly_mutated_origs.update(
+                                            slot_input_origins[s] - prepared_mutated_origs
+                                        )
+                                if newly_mutated_origs:
+                                    prepared_mutated_origs.update(newly_mutated_origs)
+                                    session.prepare_mutation(
+                                        list(
+                                            dict.fromkeys(
+                                                input_handles[orig]
+                                                for orig in sorted(newly_mutated_origs)
+                                            )
+                                        )
+                                    )
+                            timer = worker_stats.OpTimer(session.device)
+                            out_entries = fn.execute(current_inputs)
+                            timer.stop()
+                            session.stats.commit_call(function_handle, fn.name, timer)
+                            iterations_run = step
+
+                            if stop_output_index is not None:
+                                stop_t = out_entries[stop_output_index].tensor
+                                if stop_t.dtype != torch.bool or stop_t.numel() != 1:
+                                    raise ValueError(
+                                        f"stop_output_index {stop_output_index} must produce a scalar "
+                                        f"bool tensor, got shape={list(stop_t.shape)} "
+                                        f"dtype={dtype_to_name(stop_t.dtype)}"
+                                    )
+
+                            should_stop = step == max_iterations
+                            if (
+                                not should_stop
+                                and stop_output_index is not None
+                                and step % stop_check_interval == 0
+                            ):
+                                should_stop = bool(out_entries[stop_output_index].tensor.item())
+
+                            for col_pos, out_idx in enumerate(collect_indices):
+                                t = out_entries[out_idx].tensor
+                                if collected_lists[col_pos]:
+                                    first = collected_lists[col_pos][0]
+                                    if t.shape != first.shape or t.dtype != first.dtype:
+                                        raise ValueError(
+                                            f"collect_output_indices entry {out_idx} changed "
+                                            f"shape/dtype across iterations: expected "
+                                            f"shape={list(first.shape)} dtype={dtype_to_name(first.dtype)}, "
+                                            f"got shape={list(t.shape)} dtype={dtype_to_name(t.dtype)}"
+                                        )
+                                # Clone intermediate collected tensors when mutations or CUDA graphs
+                                # may reuse output storage on subsequent iterations.
+                                if not should_stop and clone_collected:
+                                    t = t.clone()
+                                collected_lists[col_pos].append(t)
+
+                            if should_stop:
+                                last_outputs = out_entries
+                                out_entries = []
+                                break
+
+                            if fn.input_alias_groups:
+                                merged_origins = list(slot_input_origins)
+                                for group in fn.input_alias_groups:
+                                    combined = frozenset[int]().union(
+                                        *(
+                                            slot_input_origins[i]
+                                            for i in group
+                                            if i < fn.num_inputs
+                                        )
+                                    )
+                                    for i in group:
+                                        if i < fn.num_inputs:
+                                            merged_origins[i] = combined
+                                    if (
+                                        not worker_memory.supports_storage_key(session.device)
+                                        and len(combined) >= 2
+                                    ):
+                                        merged_input_alias_groups.append(combined)
+                                slot_input_origins = merged_origins
+
+                            next_slot_origins = list(slot_input_origins)
+                            for out_idx, in_idx in carried_pairs:
+                                current_inputs[in_idx] = out_entries[out_idx]
+                                out_origs = (
+                                    fn.output_origins[out_idx]
+                                    if out_idx < len(fn.output_origins)
+                                    else frozenset[int]()
+                                )
+                                resolved: set[int] = set()
+                                for orig_slot in out_origs:
+                                    if orig_slot < fn.num_inputs:
+                                        resolved.update(slot_input_origins[orig_slot])
+                                next_slot_origins[in_idx] = frozenset(resolved)
+                            slot_input_origins = next_slot_origins
+                            out_entries = []
+
+                        if not context.is_active():
+                            raise _RPCError(
+                                grpc.StatusCode.CANCELLED,
+                                f"CallFunctionLoop for function {label} cancelled after "
+                                f"{iterations_run} iterations",
+                            )
+
+                        final_metas = [
+                            session.store_tensor(
+                                entry.tensor,
+                                enforce_budget=False,
+                                read_only=entry.read_only,
+                                shared_aliases=entry.shared_weight_ids,
+                            )
+                            for entry in last_outputs
+                        ]
+                        assigned_handles = [int(meta.handle) for meta in final_metas]
+                        created.extend(assigned_handles)
+                        if not worker_memory.supports_storage_key(session.device):
+                            for orig_group in merged_input_alias_groups:
+                                alias_handles = list(
+                                    dict.fromkeys(
+                                        input_handles[orig]
+                                        for orig in sorted(orig_group)
+                                        if orig < len(input_handles)
+                                    )
+                                )
+                                if len(alias_handles) >= 2:
+                                    session.memory.link_aliases(session.session_id, alias_handles)
+                            _link_function_aliases(
+                                session,
+                                fn,
+                                input_handles,
+                                last_outputs,
+                                assigned_handles,
+                                input_slot_origins=slot_input_origins,
+                            )
+
+                        collected_metas: list[worker_pb2.TensorMeta] = []
+                        for col_tensors in collected_lists:
+                            stacked = torch.stack(col_tensors, dim=0)
+                            meta = session.store_tensor(
+                                stacked,
+                                enforce_budget=False,
+                            )
+                            created.append(int(meta.handle))
+                            collected_metas.append(meta)
+
+                        if free_handles:
+                            session.free_handles(free_handles)
+                    finally:
+                        out_entries.clear()
+                        last_outputs.clear()
+                        current_inputs.clear()
+                        collected_lists.clear()
+        except KeyError as e:
+            raise _RPCError(grpc.StatusCode.NOT_FOUND, str(e)) from e
+        except _ReadOnlyTensorError as e:
+            raise _RPCError(grpc.StatusCode.FAILED_PRECONDITION, f"function {label}: {e}") from e
+        except (TypeError, ValueError, IndexError) as e:
+            raise _RPCError(grpc.StatusCode.INVALID_ARGUMENT, f"function {label}: {e}") from e
+        except (OSError, RuntimeError) as e:
+            raise _RPCError(grpc.StatusCode.INTERNAL, f"function {label}: {e}") from e
+
+        return worker_pb2.CallFunctionLoopResponse(
+            iterations_run=iterations_run,
+            outputs=final_metas,
+            collected_outputs=collected_metas,
+        )
+
+    def CallFunctionLoop(
+        self,
+        request: worker_pb2.CallFunctionLoopRequest,
+        context: grpc.ServicerContext,
+    ) -> worker_pb2.CallFunctionLoopResponse:
+        """Executes a session function iteratively on the worker with optional loop-carried state and early exit."""
+        with self._use_session(request.session_id, context) as session:
+            with session.lock:
+                if session.closed:
+                    context.abort(
+                        grpc.StatusCode.NOT_FOUND,
+                        f"session {session.session_id!r} not found",
+                    )
+                with _abort_on_rpc_error(context):
+                    return self._call_function_loop_core(session, request, context)
 
     def FreeFunctions(
         self,

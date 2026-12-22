@@ -1150,6 +1150,21 @@ metadata on AOTInductor packages and from the exported graph signature on XLA
 programs, rejecting read-only handles in mutated positions and failing closed
 when an AOTInductor package lacks mutation metadata.
 
+`TensorWorker` also provides a generic `CallFunctionLoop` RPC for iterative
+workloads. A caller invokes any defined or compiled session function up to
+`max_iterations` times in a single RPC. `loop_carried` maps selected outputs of
+iteration `t` directly into inputs of iteration `t + 1` on the worker, and the
+worker releases intermediate carried and uncollected tensors after each step so
+live tensor occupancy does not grow with `max_iterations`. `collect_output_indices`
+gathers chosen outputs from every executed iteration and stores one tensor per
+index stacked along leading dimension `0`. An optional `stop_output_index`
+designates a scalar boolean output that exits the loop early when it evaluates
+to `true`. `stop_check_interval` defaults to `1` and lets the worker run
+multiple iterations between local host `.item()` checks to avoid per-step
+device synchronization. `CallFunctionLoop` reuses the existing function
+execution path, including `reduce-overhead` Inductor CUDA graphs, and records
+one call and timing per executed iteration in `GetSessionStats`.
+
 `TensorWorker` records per-function call counts and execution latencies inside
 each session (for op-graph functions, compiled `.pt2` packages, and serving step
 functions) and exposes them alongside live tensor handle and per-tier memory
@@ -1360,9 +1375,9 @@ clients to existing worker pods and tensors. A single background reconciliation
 loop periodically flushes activity timestamps and prunes closed, expired, or
 dead-pod sessions. Local `--agent` development mode keeps sessions in memory
 without requiring a Kubernetes API server. The router forwards `PutTensor`,
-`GetTensor`, `RunOp`, `RunOps`, `FreeTensors`, `Sync`, `DefineFunction`, `CallFunction`,
-`FreeFunctions`, `GetSessionStats`, and `CloseSession` directly over a pooled
-gRPC connection, using mTLS when configured. It also proxies bidirectional
+`GetTensor`, `RunOp`, `RunOps`, `FreeTensors`, `Sync`, `DefineFunction`,
+`CallFunction`, `CallFunctionLoop`, `FreeFunctions`, `GetSessionStats`, and
+`CloseSession` directly over a pooled gRPC connection, using mTLS when configured. It also proxies bidirectional
 `TensorStream` RPCs by resolving the session from frame 0 (`StreamOpen`),
 rewriting routed serving session IDs (`modelKey:backendSessionID`) on
 `StreamOpen` and `StreamOpened`, enforcing session ownership for the life of

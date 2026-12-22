@@ -4574,6 +4574,605 @@ class TestWorkerServicerGRPC(unittest.TestCase):
         self.assertEqual(err_ctx.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
         torch.testing.assert_close(self._get_tensor(sid, h_arity_ok), x + 3.0)
 
+    def test_call_function_loop_counted_carried_collect_and_stats(self) -> None:
+        sid = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+
+        # step(state, delta, scale) -> (state + delta, (state + delta) * scale)
+        fn_h = self.stub.DefineFunction(
+            worker_pb2.DefineFunctionRequest(
+                session_id=sid,
+                name="loop_affine",
+                num_inputs=3,
+                ops=[
+                    worker_pb2.FunctionOp(
+                        op="aten.add.Tensor",
+                        args=[worker_pb2.OpArg(value_slot=0), worker_pb2.OpArg(value_slot=1)],
+                    ),
+                    worker_pb2.FunctionOp(
+                        op="aten.mul.Tensor",
+                        args=[worker_pb2.OpArg(value_slot=3), worker_pb2.OpArg(value_slot=2)],
+                    ),
+                ],
+                output_slots=[3, 4],
+                compile=True,
+            )
+        ).handle
+
+        state = torch.tensor([1.0, -2.0, 0.5], dtype=torch.float32)
+        delta = torch.tensor([0.5, 1.0, -0.25], dtype=torch.float32)
+        scale = torch.tensor([2.0, 0.5, 4.0], dtype=torch.float32)
+        h_state = self._put_tensor(sid, state).handle
+        h_delta = self._put_tensor(sid, delta).handle
+        h_scale = self._put_tensor(sid, scale).handle
+
+        steps = 8
+        resp = self.stub.CallFunctionLoop(
+            worker_pb2.CallFunctionLoopRequest(
+                session_id=sid,
+                function_handle=fn_h,
+                input_handles=[h_state, h_delta, h_scale],
+                max_iterations=steps,
+                loop_carried=[worker_pb2.LoopCarriedBinding(output_index=0, input_index=0)],
+                collect_output_indices=[1, 0],
+                free_handles=[h_state],
+            )
+        )
+        self.assertEqual(resp.iterations_run, steps)
+        self.assertEqual(len(resp.outputs), 2)
+        self.assertEqual(len(resp.collected_outputs), 2)
+
+        cur = state.clone()
+        expected_states: list[torch.Tensor] = []
+        expected_scaled: list[torch.Tensor] = []
+        for _ in range(steps):
+            cur = cur + delta
+            expected_states.append(cur)
+            expected_scaled.append(cur * scale)
+
+        torch.testing.assert_close(self._get_tensor(sid, resp.outputs[0].handle), expected_states[-1])
+        torch.testing.assert_close(self._get_tensor(sid, resp.outputs[1].handle), expected_scaled[-1])
+        torch.testing.assert_close(
+            self._get_tensor(sid, resp.collected_outputs[0].handle),
+            torch.stack(expected_scaled, dim=0),
+        )
+        torch.testing.assert_close(
+            self._get_tensor(sid, resp.collected_outputs[1].handle),
+            torch.stack(expected_states, dim=0),
+        )
+
+        # free_handles drops h_state after the loop succeeds.
+        with self.assertRaises(grpc.RpcError) as err_ctx:
+            self.stub.GetTensor(worker_pb2.GetTensorRequest(session_id=sid, handle=h_state))
+        self.assertEqual(err_ctx.exception.code(), grpc.StatusCode.NOT_FOUND)
+
+        stats = self.stub.GetSessionStats(worker_pb2.GetSessionStatsRequest(session_id=sid))
+        fn_stats = {f.handle: f for f in stats.functions}[fn_h]
+        self.assertEqual(fn_stats.call_count, steps)
+        self.assertGreaterEqual(fn_stats.total_ms, 0.0)
+
+        # Mutated buffer outputs collected across steps preserve each iteration's value.
+        mut_fn_h = self.stub.DefineFunction(
+            worker_pb2.DefineFunctionRequest(
+                session_id=sid,
+                name="inplace_counter",
+                num_inputs=1,
+                ops=[
+                    worker_pb2.FunctionOp(
+                        op="aten.add_.Scalar",
+                        args=[worker_pb2.OpArg(value_slot=0), worker_pb2.OpArg(float_val=1.0)],
+                    ),
+                ],
+                output_slots=[1],
+            )
+        ).handle
+        h_buf = self._put_tensor(sid, torch.zeros((2,), dtype=torch.float32)).handle
+        mut_resp = self.stub.CallFunctionLoop(
+            worker_pb2.CallFunctionLoopRequest(
+                session_id=sid,
+                function_handle=mut_fn_h,
+                input_handles=[h_buf],
+                max_iterations=5,
+                collect_output_indices=[0],
+            )
+        )
+        self.assertEqual(mut_resp.iterations_run, 5)
+        expected_mut = torch.tensor(
+            [[1.0, 1.0], [2.0, 2.0], [3.0, 3.0], [4.0, 4.0], [5.0, 5.0]],
+            dtype=torch.float32,
+        )
+        torch.testing.assert_close(
+            self._get_tensor(sid, mut_resp.collected_outputs[0].handle),
+            expected_mut,
+        )
+
+    def test_call_function_loop_early_exit_and_check_interval(self) -> None:
+        sid = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+
+        # step(counter, limit) -> (counter + 1, (counter + 1) >= limit)
+        fn_h = self.stub.DefineFunction(
+            worker_pb2.DefineFunctionRequest(
+                session_id=sid,
+                name="count_until",
+                num_inputs=2,
+                ops=[
+                    worker_pb2.FunctionOp(
+                        op="aten.add.Scalar",
+                        args=[worker_pb2.OpArg(value_slot=0), worker_pb2.OpArg(int_val=1)],
+                    ),
+                    worker_pb2.FunctionOp(
+                        op="aten.ge.Tensor",
+                        args=[worker_pb2.OpArg(value_slot=2), worker_pb2.OpArg(value_slot=1)],
+                    ),
+                ],
+                output_slots=[2, 3],
+            )
+        ).handle
+
+        h_zero = self._put_tensor(sid, torch.tensor(0, dtype=torch.int64)).handle
+        h_limit = self._put_tensor(sid, torch.tensor(5, dtype=torch.int64)).handle
+
+        # stop_check_interval=1 (and default 0) exits on the exact iteration where done flips True.
+        for interval in (0, 1):
+            resp = self.stub.CallFunctionLoop(
+                worker_pb2.CallFunctionLoopRequest(
+                    session_id=sid,
+                    function_handle=fn_h,
+                    input_handles=[h_zero, h_limit],
+                    max_iterations=12,
+                    loop_carried=[worker_pb2.LoopCarriedBinding(output_index=0, input_index=0)],
+                    collect_output_indices=[0],
+                    stop_output_index=1,
+                    stop_check_interval=interval,
+                )
+            )
+            self.assertEqual(resp.iterations_run, 5)
+            self.assertEqual(int(self._get_tensor(sid, resp.outputs[0].handle).item()), 5)
+            self.assertTrue(bool(self._get_tensor(sid, resp.outputs[1].handle).item()))
+            torch.testing.assert_close(
+                self._get_tensor(sid, resp.collected_outputs[0].handle),
+                torch.tensor([1, 2, 3, 4, 5], dtype=torch.int64),
+            )
+
+        # stop_check_interval=4 checks at iterations 4 (False) and 8 (True), stopping at 8.
+        resp_k4 = self.stub.CallFunctionLoop(
+            worker_pb2.CallFunctionLoopRequest(
+                session_id=sid,
+                function_handle=fn_h,
+                input_handles=[h_zero, h_limit],
+                max_iterations=12,
+                loop_carried=[worker_pb2.LoopCarriedBinding(output_index=0, input_index=0)],
+                collect_output_indices=[0],
+                stop_output_index=1,
+                stop_check_interval=4,
+            )
+        )
+        self.assertEqual(resp_k4.iterations_run, 8)
+        self.assertEqual(int(self._get_tensor(sid, resp_k4.outputs[0].handle).item()), 8)
+        self.assertTrue(bool(self._get_tensor(sid, resp_k4.outputs[1].handle).item()))
+        torch.testing.assert_close(
+            self._get_tensor(sid, resp_k4.collected_outputs[0].handle),
+            torch.tensor([1, 2, 3, 4, 5, 6, 7, 8], dtype=torch.int64),
+        )
+
+    def test_call_function_loop_frees_intermediate_carried_tensors(self) -> None:
+        sid = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+
+        fn_h = self.stub.DefineFunction(
+            worker_pb2.DefineFunctionRequest(
+                session_id=sid,
+                name="accum_pair",
+                num_inputs=2,
+                ops=[
+                    worker_pb2.FunctionOp(
+                        op="aten.add.Tensor",
+                        args=[worker_pb2.OpArg(value_slot=0), worker_pb2.OpArg(value_slot=1)],
+                    ),
+                    worker_pb2.FunctionOp(
+                        op="aten.mul.Scalar",
+                        args=[worker_pb2.OpArg(value_slot=2), worker_pb2.OpArg(float_val=2.0)],
+                    ),
+                ],
+                output_slots=[2, 3],
+            )
+        ).handle
+
+        h_x = self._put_tensor(sid, torch.zeros((4,), dtype=torch.float32)).handle
+        h_one = self._put_tensor(sid, torch.ones((4,), dtype=torch.float32)).handle
+        self.assertEqual(
+            self.stub.GetSessionStats(worker_pb2.GetSessionStatsRequest(session_id=sid)).live_tensors,
+            2,
+        )
+
+        resp_50 = self.stub.CallFunctionLoop(
+            worker_pb2.CallFunctionLoopRequest(
+                session_id=sid,
+                function_handle=fn_h,
+                input_handles=[h_x, h_one],
+                max_iterations=50,
+                loop_carried=[worker_pb2.LoopCarriedBinding(output_index=0, input_index=0)],
+            )
+        )
+        self.assertEqual(resp_50.iterations_run, 50)
+        torch.testing.assert_close(
+            self._get_tensor(sid, resp_50.outputs[0].handle),
+            torch.full((4,), 50.0, dtype=torch.float32),
+        )
+        # Only the 2 initial inputs and 2 final outputs live in the session tensor table.
+        self.assertEqual(
+            self.stub.GetSessionStats(worker_pb2.GetSessionStatsRequest(session_id=sid)).live_tensors,
+            4,
+        )
+
+        # Running 100 iterations with one collected output adds only 3 handles (2 final + 1 stacked).
+        resp_100 = self.stub.CallFunctionLoop(
+            worker_pb2.CallFunctionLoopRequest(
+                session_id=sid,
+                function_handle=fn_h,
+                input_handles=[h_x, h_one],
+                max_iterations=100,
+                loop_carried=[worker_pb2.LoopCarriedBinding(output_index=0, input_index=0)],
+                collect_output_indices=[1],
+            )
+        )
+        self.assertEqual(resp_100.iterations_run, 100)
+        self.assertEqual(list(resp_100.collected_outputs[0].shape), [100, 4])
+        self.assertEqual(
+            self.stub.GetSessionStats(worker_pb2.GetSessionStatsRequest(session_id=sid)).live_tensors,
+            7,
+        )
+
+    def test_call_function_loop_validation_errors(self) -> None:
+        sid = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+
+        # fn(x, mask) -> (x + 1, mask) where output 0 is float32 and output 1 is bool[2].
+        fn_h = self.stub.DefineFunction(
+            worker_pb2.DefineFunctionRequest(
+                session_id=sid,
+                name="val_fn",
+                num_inputs=2,
+                ops=[
+                    worker_pb2.FunctionOp(
+                        op="aten.add.Scalar",
+                        args=[worker_pb2.OpArg(value_slot=0), worker_pb2.OpArg(float_val=1.0)],
+                    ),
+                ],
+                output_slots=[2, 1],
+            )
+        ).handle
+        h_x = self._put_tensor(sid, torch.tensor(1.0, dtype=torch.float32)).handle
+        h_vec_bool = self._put_tensor(sid, torch.tensor([True, False], dtype=torch.bool)).handle
+
+        invalid_cases: list[tuple[str, worker_pb2.CallFunctionLoopRequest, grpc.StatusCode]] = [
+            (
+                "empty_session_id",
+                worker_pb2.CallFunctionLoopRequest(
+                    session_id="", function_handle=fn_h, input_handles=[h_x, h_vec_bool], max_iterations=1
+                ),
+                grpc.StatusCode.INVALID_ARGUMENT,
+            ),
+            (
+                "unknown_session_id",
+                worker_pb2.CallFunctionLoopRequest(
+                    session_id="missing-session",
+                    function_handle=fn_h,
+                    input_handles=[h_x, h_vec_bool],
+                    max_iterations=1,
+                ),
+                grpc.StatusCode.NOT_FOUND,
+            ),
+            (
+                "unknown_function_handle",
+                worker_pb2.CallFunctionLoopRequest(
+                    session_id=sid, function_handle=999, input_handles=[h_x, h_vec_bool], max_iterations=1
+                ),
+                grpc.StatusCode.NOT_FOUND,
+            ),
+            (
+                "unknown_input_handle",
+                worker_pb2.CallFunctionLoopRequest(
+                    session_id=sid, function_handle=fn_h, input_handles=[h_x, 999], max_iterations=1
+                ),
+                grpc.StatusCode.NOT_FOUND,
+            ),
+            (
+                "zero_max_iterations",
+                worker_pb2.CallFunctionLoopRequest(
+                    session_id=sid, function_handle=fn_h, input_handles=[h_x, h_vec_bool], max_iterations=0
+                ),
+                grpc.StatusCode.INVALID_ARGUMENT,
+            ),
+            (
+                "wrong_input_arity",
+                worker_pb2.CallFunctionLoopRequest(
+                    session_id=sid, function_handle=fn_h, input_handles=[h_x], max_iterations=1
+                ),
+                grpc.StatusCode.INVALID_ARGUMENT,
+            ),
+            (
+                "carried_output_out_of_range",
+                worker_pb2.CallFunctionLoopRequest(
+                    session_id=sid,
+                    function_handle=fn_h,
+                    input_handles=[h_x, h_vec_bool],
+                    max_iterations=2,
+                    loop_carried=[worker_pb2.LoopCarriedBinding(output_index=2, input_index=0)],
+                ),
+                grpc.StatusCode.INVALID_ARGUMENT,
+            ),
+            (
+                "carried_input_out_of_range",
+                worker_pb2.CallFunctionLoopRequest(
+                    session_id=sid,
+                    function_handle=fn_h,
+                    input_handles=[h_x, h_vec_bool],
+                    max_iterations=2,
+                    loop_carried=[worker_pb2.LoopCarriedBinding(output_index=0, input_index=2)],
+                ),
+                grpc.StatusCode.INVALID_ARGUMENT,
+            ),
+            (
+                "duplicate_carried_input",
+                worker_pb2.CallFunctionLoopRequest(
+                    session_id=sid,
+                    function_handle=fn_h,
+                    input_handles=[h_x, h_vec_bool],
+                    max_iterations=2,
+                    loop_carried=[
+                        worker_pb2.LoopCarriedBinding(output_index=0, input_index=0),
+                        worker_pb2.LoopCarriedBinding(output_index=1, input_index=0),
+                    ],
+                ),
+                grpc.StatusCode.INVALID_ARGUMENT,
+            ),
+            (
+                "collect_index_out_of_range",
+                worker_pb2.CallFunctionLoopRequest(
+                    session_id=sid,
+                    function_handle=fn_h,
+                    input_handles=[h_x, h_vec_bool],
+                    max_iterations=2,
+                    collect_output_indices=[2],
+                ),
+                grpc.StatusCode.INVALID_ARGUMENT,
+            ),
+            (
+                "stop_index_out_of_range",
+                worker_pb2.CallFunctionLoopRequest(
+                    session_id=sid,
+                    function_handle=fn_h,
+                    input_handles=[h_x, h_vec_bool],
+                    max_iterations=2,
+                    stop_output_index=2,
+                ),
+                grpc.StatusCode.INVALID_ARGUMENT,
+            ),
+            (
+                "non_bool_stop_tensor",
+                worker_pb2.CallFunctionLoopRequest(
+                    session_id=sid,
+                    function_handle=fn_h,
+                    input_handles=[h_x, h_vec_bool],
+                    max_iterations=2,
+                    stop_output_index=0,
+                ),
+                grpc.StatusCode.INVALID_ARGUMENT,
+            ),
+            (
+                "non_scalar_bool_stop_tensor",
+                worker_pb2.CallFunctionLoopRequest(
+                    session_id=sid,
+                    function_handle=fn_h,
+                    input_handles=[h_x, h_vec_bool],
+                    max_iterations=2,
+                    stop_output_index=1,
+                ),
+                grpc.StatusCode.INVALID_ARGUMENT,
+            ),
+        ]
+        for name, req, expected_code in invalid_cases:
+            with self.subTest(case=name):
+                with self.assertRaises(grpc.RpcError) as err_ctx:
+                    self.stub.CallFunctionLoop(req)
+                self.assertEqual(err_ctx.exception.code(), expected_code)
+
+        # Failed calls must not leak handles into the session tensor table.
+        self.assertEqual(
+            self.stub.GetSessionStats(worker_pb2.GetSessionStatsRequest(session_id=sid)).live_tensors,
+            2,
+        )
+
+    def test_call_function_loop_respects_cancellation(self) -> None:
+        sid = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+        fn_h = self.stub.DefineFunction(
+            worker_pb2.DefineFunctionRequest(
+                session_id=sid,
+                name="cancel_inc",
+                num_inputs=1,
+                ops=[
+                    worker_pb2.FunctionOp(
+                        op="aten.add.Scalar",
+                        args=[worker_pb2.OpArg(value_slot=0), worker_pb2.OpArg(float_val=1.0)],
+                    ),
+                ],
+                output_slots=[1],
+            )
+        ).handle
+        h_x = self._put_tensor(sid, torch.tensor([1.0, 2.0], dtype=torch.float32)).handle
+
+        session = self.servicer._sessions[sid]  # pyright: ignore[reportPrivateUsage]
+        fn = session.functions[fn_h]
+        orig_execute = fn.execute
+        iter2_entered = threading.Event()
+        release_iter2 = threading.Event()
+        calls = 0
+
+        def gated_execute(
+            inputs: Sequence[worker_memory.ResidentTensor],
+        ) -> list[worker_memory.ResidentTensor]:
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                iter2_entered.set()
+                release_iter2.wait(timeout=5.0)
+            return orig_execute(inputs)
+
+        with mock.patch.object(fn, "execute", side_effect=gated_execute):
+            future = self.stub.CallFunctionLoop.future(
+                worker_pb2.CallFunctionLoopRequest(
+                    session_id=sid,
+                    function_handle=fn_h,
+                    input_handles=[h_x],
+                    max_iterations=50,
+                    loop_carried=[worker_pb2.LoopCarriedBinding(output_index=0, input_index=0)],
+                    collect_output_indices=[0],
+                    free_handles=[h_x],
+                )
+            )
+            self.assertTrue(iter2_entered.wait(timeout=5.0))
+            future.cancel()
+            # Give the loopback transport a moment to deliver cancellation before iter 2 exits.
+            time.sleep(0.05)
+            release_iter2.set()
+            with self.assertRaises(grpc.FutureCancelledError):
+                future.result(timeout=5.0)
+
+        # Wait for the cancelled RPC to finish unwinding and release session.lock.
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            with self.servicer._lock:  # pyright: ignore[reportPrivateUsage]
+                if session.active_rpcs == 0:
+                    break
+            time.sleep(0.01)
+
+        self.assertGreaterEqual(calls, 2)
+        self.assertLess(calls, 50)
+        stats = self.stub.GetSessionStats(worker_pb2.GetSessionStatsRequest(session_id=sid))
+        # No outputs or collected tensors committed, and free_handles was not applied.
+        self.assertEqual(stats.live_tensors, 1)
+        torch.testing.assert_close(
+            self._get_tensor(sid, h_x), torch.tensor([1.0, 2.0], dtype=torch.float32)
+        )
+
+    def test_call_function_loop_carried_origin_mutation_and_aliasing(self) -> None:
+        sid = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+        session = self.servicer._sessions[sid]  # pyright: ignore[reportPrivateUsage]
+
+        # fn(a, b) mutates slot 0 in place and returns slot 1; carrying output 0 -> input 0
+        # mutates original handle h_a on iteration 1 and original handle h_b on iteration 2.
+        mut_fn_h = self.stub.DefineFunction(
+            worker_pb2.DefineFunctionRequest(
+                session_id=sid,
+                name="mutate_then_carry_other",
+                num_inputs=2,
+                ops=[
+                    worker_pb2.FunctionOp(
+                        op="aten.add_.Scalar",
+                        args=[worker_pb2.OpArg(value_slot=0), worker_pb2.OpArg(float_val=1.0)],
+                    ),
+                ],
+                output_slots=[1],
+            )
+        ).handle
+        h_a = self._put_tensor(sid, torch.tensor([1.0, 2.0], dtype=torch.float32)).handle
+        h_b = self._put_tensor(sid, torch.tensor([10.0, 20.0], dtype=torch.float32)).handle
+
+        prepared_calls: list[list[int]] = []
+        orig_prepare = session.prepare_mutation
+
+        def spy_prepare(handles: Sequence[int]) -> None:
+            prepared_calls.append(list(handles))
+            orig_prepare(handles)
+
+        with mock.patch.object(session, "prepare_mutation", side_effect=spy_prepare):
+            resp = self.stub.CallFunctionLoop(
+                worker_pb2.CallFunctionLoopRequest(
+                    session_id=sid,
+                    function_handle=mut_fn_h,
+                    input_handles=[h_a, h_b],
+                    max_iterations=2,
+                    loop_carried=[worker_pb2.LoopCarriedBinding(output_index=0, input_index=0)],
+                )
+            )
+        self.assertEqual(resp.iterations_run, 2)
+        self.assertEqual(prepared_calls, [[h_a], [h_b]])
+        torch.testing.assert_close(
+            self._get_tensor(sid, h_a), torch.tensor([2.0, 3.0], dtype=torch.float32)
+        )
+        torch.testing.assert_close(
+            self._get_tensor(sid, h_b), torch.tensor([11.0, 21.0], dtype=torch.float32)
+        )
+
+        # On devices without storage keys, carrying an aliasing view or swapping inputs
+        # must still link the final output handle(s) with the original input handle(s).
+        view_fn_h = self.stub.DefineFunction(
+            worker_pb2.DefineFunctionRequest(
+                session_id=sid,
+                name="carried_view",
+                num_inputs=1,
+                ops=[
+                    worker_pb2.FunctionOp(
+                        op="aten.view.default",
+                        args=[
+                            worker_pb2.OpArg(value_slot=0),
+                            worker_pb2.OpArg(
+                                sequence_val=worker_pb2.OpArgList(
+                                    items=[worker_pb2.OpArg(int_val=-1)]
+                                )
+                            ),
+                        ],
+                    ),
+                ],
+                output_slots=[1],
+            )
+        ).handle
+        swap_fn_h = self.stub.DefineFunction(
+            worker_pb2.DefineFunctionRequest(
+                session_id=sid,
+                name="carried_swap",
+                num_inputs=2,
+                ops=[],
+                output_slots=[1, 0],
+            )
+        ).handle
+
+        linked_groups: list[set[int]] = []
+        orig_link = session.memory.link_aliases
+
+        def spy_link(session_id: str, handles: Sequence[int]) -> None:
+            linked_groups.append(set(handles))
+            orig_link(session_id, handles)
+
+        with (
+            mock.patch.object(worker_memory, "supports_storage_key", return_value=False),
+            mock.patch.object(session.memory, "link_aliases", side_effect=spy_link),
+        ):
+            view_resp = self.stub.CallFunctionLoop(
+                worker_pb2.CallFunctionLoopRequest(
+                    session_id=sid,
+                    function_handle=view_fn_h,
+                    input_handles=[h_a],
+                    max_iterations=3,
+                    loop_carried=[worker_pb2.LoopCarriedBinding(output_index=0, input_index=0)],
+                )
+            )
+            self.assertIn({h_a, view_resp.outputs[0].handle}, linked_groups)
+
+            linked_groups.clear()
+            swap_resp = self.stub.CallFunctionLoop(
+                worker_pb2.CallFunctionLoopRequest(
+                    session_id=sid,
+                    function_handle=swap_fn_h,
+                    input_handles=[h_a, h_b],
+                    max_iterations=2,
+                    loop_carried=[
+                        worker_pb2.LoopCarriedBinding(output_index=0, input_index=0),
+                        worker_pb2.LoopCarriedBinding(output_index=1, input_index=1),
+                    ],
+                )
+            )
+            self.assertIn({h_a, swap_resp.outputs[0].handle}, linked_groups)
+            self.assertIn({h_b, swap_resp.outputs[1].handle}, linked_groups)
+
     def test_tensor_stream_pipeline(self) -> None:
         sid = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
 
