@@ -94,11 +94,13 @@ class TestTorchVxpuPrototype(unittest.TestCase):
 
 
 def _run_in_subprocess() -> int:
+    from unittest import mock
+
     import torch
     import torch.nn as nn
 
     import torch_vxpu
-    from vxpu import remote, worker_pb2, worker_pb2_grpc, worker_server
+    from vxpu import client, plan, remote, server_target, worker_pb2, worker_pb2_grpc, worker_server
 
     def _seed(val: int) -> None:
         seed_fn: Any = getattr(torch, "manual_seed")
@@ -134,6 +136,9 @@ def _run_in_subprocess() -> int:
             self.unary_sync_calls: int = 0
             self.unimplemented_stream: bool = False
             self.drop_on_sync: bool = False
+            self.fail_create_session: bool = False
+            self.save_requests: list[worker_pb2.SaveModelWeightsRequest] = []
+            self.saved_tensors: list[dict[str, torch.Tensor]] = []
 
         def _record_frees(self, handles: Sequence[int]) -> None:
             self.free_handles_count += len(handles)
@@ -257,6 +262,41 @@ def _run_in_subprocess() -> int:
                 self.executed_ops.append(op.op)
                 self._record_frees(op.free_handles)
             return super().RunOps(request, context)
+
+        def CreateSession(
+            self,
+            request: worker_pb2.CreateSessionRequest,
+            context: grpc.ServicerContext,
+        ) -> worker_pb2.CreateSessionResponse:
+            if self.fail_create_session:
+                context.abort(grpc.StatusCode.UNAVAILABLE, "simulated CreateSession failure")
+            return super().CreateSession(request, context)
+
+        def SaveModelWeights(
+            self,
+            request: worker_pb2.SaveModelWeightsRequest,
+            context: grpc.ServicerContext,
+        ) -> worker_pb2.SaveModelWeightsResponse:
+            self.save_requests.append(request)
+            snapshot: dict[str, torch.Tensor] = {}
+            weights_bytes = 0
+            with self._use_session(request.session_id, context) as session:
+                with session.lock:
+                    for item in request.tensors:
+                        tensor = session.read_host_tensor(int(item.handle)).clone()
+                        snapshot[item.name] = tensor
+                        weights_bytes += tensor.numel() * tensor.element_size()
+            self.saved_tensors.append(snapshot)
+            total_bytes = weights_bytes + sum(len(f.data) for f in request.files)
+            return worker_pb2.SaveModelWeightsResponse(
+                artifact=request.artifact,
+                digest="sha256:artifact-digest",
+                commit="commit-1234567890",
+                tensor_count=len(request.tensors),
+                total_bytes=total_bytes,
+                weights_digest="sha256:weights-digest",
+                weights_bytes=weights_bytes,
+            )
 
         def FreeTensors(
             self,
@@ -2608,6 +2648,158 @@ def _run_in_subprocess() -> int:
                         self.assertFalse(criteria(vx, {key: dynamic_cache}, gen_cfg))
                         self.assertIsNone(gen_cfg.compile_config)
                         self.assertFalse(vx._valid_auto_compile_criteria({key: dynamic_cache}, gen_cfg))
+
+        def test_connect_k8s_target_and_port_forward_lifecycle(self) -> None:
+            class _FakeForward:
+                def __init__(self, address: str) -> None:
+                    self._address = address
+                    self.stop_calls = 0
+
+                def start(self) -> str:
+                    return self._address
+
+                def stop(self) -> None:
+                    self.stop_calls += 1
+
+            calls: list[tuple[server_target.ServerTarget, object, _FakeForward]] = []
+
+            def _fake_start(
+                target: server_target.ServerTarget,
+                factory: object,
+            ) -> tuple[str, _FakeForward]:
+                pf = _FakeForward(self.addr)
+                calls.append((target, factory, pf))
+                return self.addr, pf
+
+            with mock.patch.object(server_target, "start_k8s_port_forward", side_effect=_fake_start):
+                # Explicit k8s:// URI starts a PortForward and stops it once on close().
+                with torch_vxpu.connect("k8s://ml/svc/router:50055?context=prod", device="cpu") as sess:
+                    self.assertEqual(len(calls), 1)
+                    target, factory, pf = calls[0]
+                    self.assertEqual(
+                        (target.kind, target.namespace, target.resource_kind, target.name, target.port, target.context),
+                        ("k8s", "ml", "svc", "router", 50055, "prod"),
+                    )
+                    self.assertIs(factory, client.PortForward)
+                    self.assertEqual(sess.router_address, self.addr)
+                    self.assertEqual(pf.stop_calls, 0)
+                    out = torch.tensor([1.0, 2.0], device="vxpu") + 3.0
+                    self.assertTrue(torch.equal(out.cpu(), torch.tensor([4.0, 5.0])))
+                self.assertEqual(calls[0][2].stop_calls, 1)
+                sess.close()
+                self.assertEqual(calls[0][2].stop_calls, 1)
+
+                # Omitting router resolves VXPU_SERVER and stops the PortForward on disconnect().
+                with plan.override_env("VXPU_SERVER", "k8s://staging/vxpu-router"):
+                    sess2 = torch_vxpu.connect(device="cpu")
+                    try:
+                        self.assertEqual(len(calls), 2)
+                        target2, _, pf2 = calls[1]
+                        self.assertEqual((target2.namespace, target2.name), ("staging", "vxpu-router"))
+                        self.assertEqual(sess2.router_address, self.addr)
+                        self.assertEqual(pf2.stop_calls, 0)
+                    finally:
+                        torch_vxpu.disconnect()
+                    self.assertEqual(calls[1][2].stop_calls, 1)
+
+                # CreateSession failure still closes the PortForward and leaves no active session.
+                self.servicer.fail_create_session = True
+                try:
+                    with self.assertRaises(grpc.RpcError):
+                        torch_vxpu.connect("k8s://ml/vxpu-router", device="cpu")
+                finally:
+                    self.servicer.fail_create_session = False
+                self.assertEqual(len(calls), 3)
+                self.assertEqual(calls[2][2].stop_calls, 1)
+                self.assertIsNone(torch_vxpu.active_session())
+
+        def test_save_model_weights_flushes_ops_and_rejects_non_vxpu(self) -> None:
+            with torch_vxpu.connect(self.addr, device="cpu") as sess:
+                torch_vxpu.set_batch_limit(2000)
+                w = torch.tensor([[1.0, 2.0], [3.0, 4.0]], device="vxpu")
+                w_updated = (w * 3.0) + 1.0
+                b = torch.empty((2,), device="vxpu")
+                b.fill_(5.0)
+                self.assertGreater(torch_vxpu.stats()["queued_ops"], 0)
+
+                saved = torch_vxpu.save_model_weights(
+                    "org/demo:main",
+                    {"weight": w_updated, "bias": b},
+                    files={"config.json": b'{"layers":1}'},
+                    safetensors_metadata={"format": "pt", "algorithm": "grpo"},
+                    annotations={"source": "unit-test"},
+                    base_artifact="org/base:main",
+                )
+                self.assertEqual(saved.artifact, "org/demo:main")
+                self.assertEqual(saved.digest, "sha256:artifact-digest")
+                self.assertEqual(saved.commit, "commit-1234567890")
+                self.assertEqual(saved.tensor_count, 2)
+                self.assertEqual(saved.weights_digest, "sha256:weights-digest")
+                self.assertEqual(saved.weights_bytes, 6 * 4)
+
+                self.assertEqual(len(self.servicer.save_requests), 1)
+                req = self.servicer.save_requests[0]
+                self.assertEqual(req.session_id, sess.session_id)
+                self.assertEqual(req.base_artifact, "org/base:main")
+                self.assertEqual(
+                    [(t.name, int(t.handle)) for t in req.tensors],
+                    [("bias", sess.extract_handle(b)), ("weight", sess.extract_handle(w_updated))],
+                )
+                self.assertEqual([(f.path, f.data) for f in req.files], [("config.json", b'{"layers":1}')])
+                self.assertEqual(
+                    [(m.key, m.value) for m in req.safetensors_metadata],
+                    [("algorithm", "grpo"), ("format", "pt")],
+                )
+                self.assertEqual([(a.key, a.value) for a in req.annotations], [("source", "unit-test")])
+                self.assertTrue(torch.equal(self.servicer.saved_tensors[0]["bias"], torch.tensor([5.0, 5.0])))
+                self.assertTrue(
+                    torch.equal(
+                        self.servicer.saved_tensors[0]["weight"],
+                        torch.tensor([[4.0, 7.0], [10.0, 13.0]]),
+                    )
+                )
+
+                # Accepts nn.Module directly by reading its state_dict().
+                linear = nn.Linear(3, 2).to("vxpu")
+                saved_mod = sess.save_model_weights("org/mod:main", linear)
+                self.assertEqual(saved_mod.tensor_count, 2)
+                self.assertEqual([t.name for t in self.servicer.save_requests[1].tensors], ["bias", "weight"])
+
+                # Rejects non-vxpu tensors clearly before making an RPC.
+                with self.assertRaisesRegex(ValueError, "must be on device 'vxpu'"):
+                    torch_vxpu.save_model_weights("org/bad:main", {"cpu_w": torch.zeros(2)})
+                self.assertEqual(len(self.servicer.save_requests), 2)
+
+            with self.assertRaisesRegex(RuntimeError, "no active vxpu session"):
+                torch_vxpu.save_model_weights("org/none:main", {})
+
+        def test_get_session_stats_and_worker_stats(self) -> None:
+            torch._dynamo.reset()  # pyright: ignore[reportPrivateUsage]
+            with torch_vxpu.connect(self.addr, device="cpu") as sess:
+                torch_vxpu.set_batch_limit(2000)
+                x = torch.arange(8, dtype=torch.float32, device="vxpu")
+                y = (x * 2.0) + 1.0
+
+                def _scale_shift(t: torch.Tensor) -> torch.Tensor:
+                    return (t * 0.5) - 1.0
+
+                compiled: Any = torch.compile(_scale_shift)
+                out = compiled(y)
+
+                st = sess.get_session_stats()
+                self.assertEqual(st.session_id, sess.session_id)
+                self.assertEqual(st.device, "cpu")
+                self.assertGreaterEqual(st.live_tensors, 3)
+                self.assertGreaterEqual(st.live_functions, 1)
+                self.assertTrue(any(tier.handle_count >= 3 and tier.bytes > 0 for tier in st.tiers))
+                self.assertTrue(any(fn.call_count >= 1 and fn.total_ms >= 0.0 for fn in st.functions))
+                self.assertEqual(torch_vxpu.worker_stats(), st)
+                del out
+
+            with self.assertRaisesRegex(RuntimeError, "vxpu session is closed"):
+                sess.get_session_stats()
+            with self.assertRaisesRegex(RuntimeError, "no active vxpu session"):
+                torch_vxpu.worker_stats()
 
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(_IsolatedSuite)
     result = unittest.TextTestRunner(verbosity=2).run(suite)

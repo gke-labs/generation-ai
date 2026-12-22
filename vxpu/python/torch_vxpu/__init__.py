@@ -34,7 +34,7 @@ import sys
 import tempfile
 import threading
 import weakref
-from collections.abc import Callable, Generator, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from types import ModuleType, TracebackType
 from typing import Any, Protocol, TypeGuard, cast
 
@@ -45,7 +45,8 @@ from torch.utils.backend_registration import (
     rename_privateuse1_backend,
 )
 
-from vxpu import plan, remote, worker_pb2, worker_pb2_grpc, worker_server
+from vxpu import client, plan, remote, server_target, worker_pb2, worker_pb2_grpc, worker_server
+from vxpu.remote import SavedArtifact, SessionStats
 
 _CPP_SOURCE: str = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_C.cpp")
 
@@ -829,12 +830,16 @@ class VxpuSession:
         stream_channel: grpc.Channel | None = None,
         owns_session: bool = True,
         next_client_handle: int = _DEFAULT_CLIENT_HANDLE_START,
+        forward: server_target.PortForwardHandle | None = None,
+        router_address: str = "",
     ) -> None:
         self._stub = stub
         self.session_id = session_id
         self.remote_device = remote_device
+        self.router_address = router_address
         self._timeout = timeout
         self._channel = channel
+        self._forward = forward
         self._owns_session = owns_session
         self._closed = False
         self._pending_fn_frees: list[int] = []
@@ -1010,6 +1015,63 @@ class VxpuSession:
                 self._drain_stream()
             raise
         return wrapped
+
+    def save_model_weights(
+        self,
+        artifact: str,
+        tensors: Mapping[str, torch.Tensor] | torch.nn.Module,
+        *,
+        weights_filename: str = "model.safetensors",
+        files: Mapping[str, bytes] | None = None,
+        safetensors_metadata: Mapping[str, str] | None = None,
+        annotations: Mapping[str, str] | None = None,
+        base_artifact: str = "",
+    ) -> SavedArtifact:
+        """Publishes named vxpu tensors and metadata directly from the worker to modelstore."""
+        if self._closed:
+            raise RuntimeError("vxpu session is closed")
+        tensor_map: Mapping[str, object] = (
+            tensors.state_dict() if isinstance(tensors, torch.nn.Module) else tensors
+        )
+        checked: list[tuple[str, torch.Tensor]] = []
+        for name in sorted(tensor_map):
+            tensor = tensor_map[name]
+            if not isinstance(tensor, torch.Tensor):
+                raise TypeError(
+                    f"tensor {name!r} must be a vxpu torch.Tensor, got {type(tensor).__name__}"
+                )
+            if tensor.device.type != "vxpu":
+                raise ValueError(
+                    f"tensor {name!r} must be on device 'vxpu', got {tensor.device}"
+                )
+            checked.append((name, tensor))
+        named_handles = [
+            worker_pb2.NamedTensorHandle(name=name, handle=self.extract_handle(tensor))
+            for name, tensor in checked
+        ]
+        self._ext.flush()
+        self._drain_stream()
+        return remote.save_model_weights_rpc(
+            self._stub,
+            session_id=self.session_id,
+            artifact=artifact,
+            named_handles=named_handles,
+            timeout=self._timeout,
+            weights_filename=weights_filename,
+            files=files,
+            safetensors_metadata=safetensors_metadata,
+            annotations=annotations,
+            base_artifact=base_artifact,
+        )
+
+    def get_session_stats(self) -> SessionStats:
+        """Flushes queued work and returns live handle counts, tier occupancy, and function stats."""
+        if self._closed:
+            raise RuntimeError("vxpu session is closed")
+        self.flush_frees()
+        req = worker_pb2.GetSessionStatsRequest(session_id=self.session_id)
+        resp = self._stub.GetSessionStats(req, timeout=self._timeout)
+        return remote.session_stats_from_proto(resp)
 
     def call_function(
         self,
@@ -1201,15 +1263,26 @@ class VxpuSession:
                     )
                 except grpc.RpcError:
                     pass
-            if self._channel is not None:
-                self._channel.close()
-                self._channel = None
         finally:
-            if self._stream is not None:
-                self._stream.close(cancel=True)
-                self._stream = None
-            self._closed = True
-            self._stack.close()
+            try:
+                if self._stream is not None:
+                    self._stream.close(cancel=True)
+                    self._stream = None
+            finally:
+                try:
+                    if self._channel is not None:
+                        channel = self._channel
+                        self._channel = None
+                        channel.close()
+                finally:
+                    try:
+                        if self._forward is not None:
+                            forward = self._forward
+                            self._forward = None
+                            forward.stop()
+                    finally:
+                        self._closed = True
+                        self._stack.close()
 
     def __enter__(self) -> VxpuSession:
         return self
@@ -1224,26 +1297,59 @@ class VxpuSession:
         self.close()
 
 
+def _open_router_target(
+    router: str | None,
+    *,
+    target: str,
+    namespace: str,
+) -> tuple[str, server_target.PortForwardHandle | None]:
+    """Resolves router (or VXPU_SERVER / default k8s target) into a dialable address."""
+    spec = server_target.resolve_server_spec(router or "")
+    if spec:
+        return client.open_server_target(server_target.parse_server_target(spec))
+    forward = client.PortForward(target, namespace=namespace or None)
+    try:
+        return forward.start(), forward
+    except RuntimeError as e:
+        forward.stop()
+        raise RuntimeError(
+            "no vxpu-router reachable: pass router='host:port', "
+            "set VXPU_SERVER, or run `vxpu up`"
+        ) from e
+    except BaseException:
+        forward.stop()
+        raise
+
+
 def connect(
-    router: str,
+    router: str | None = None,
     *,
     device: str = "cpu",
+    target: str = "pod/vxpu-router",
+    namespace: str = "",
     timeout: float = 30.0,
+    model: str = "",
 ) -> VxpuSession:
     """Opens a direct TensorWorker session for the C++ PrivateUse1 vxpu backend.
 
-    Unlike vxpu.remote.enable(), this installs no Python TorchDispatchMode or
+    Resolves ``router`` (or ``VXPU_SERVER`` / ``VXPU_ROUTER`` when omitted)
+    through ``vxpu.server_target`` and opens a Kubernetes ``PortForward`` for
+    ``k8s://`` targets or when no router address is configured. Unlike
+    ``vxpu.remote.enable()``, this installs no Python TorchDispatchMode or
     TorchFunctionMode hooks, letting eager ops stay entirely in C++ until flush.
     """
     global _active_session
     disconnect()
     ensure_registered()
-    channel = grpc.insecure_channel(router, options=_GRPC_OPTIONS)
-    stub = worker_pb2_grpc.TensorWorkerStub(channel)
+    address, forward = _open_router_target(router, target=target, namespace=namespace)
+    channel: grpc.Channel | None = None
+    stub: worker_pb2_grpc.TensorWorkerStub | None = None
     session_id: str | None = None
     try:
+        channel = grpc.insecure_channel(address, options=_GRPC_OPTIONS)
+        stub = worker_pb2_grpc.TensorWorkerStub(channel)
         resp = stub.CreateSession(
-            worker_pb2.CreateSessionRequest(device=device),
+            worker_pb2.CreateSessionRequest(device=device, model=model),
             timeout=timeout,
         )
         session_id = resp.session_id
@@ -1254,15 +1360,24 @@ def connect(
             timeout,
             channel=channel,
             owns_session=True,
+            forward=forward,
+            router_address=address,
         )
     except BaseException:
-        if session_id is not None:
-            with contextlib.suppress(grpc.RpcError):
-                stub.CloseSession(
-                    worker_pb2.CloseSessionRequest(session_id=session_id),
-                    timeout=timeout,
-                )
-        channel.close()
+        try:
+            if session_id is not None and stub is not None:
+                with contextlib.suppress(grpc.RpcError):
+                    stub.CloseSession(
+                        worker_pb2.CloseSessionRequest(session_id=session_id),
+                        timeout=timeout,
+                    )
+        finally:
+            try:
+                if channel is not None:
+                    channel.close()
+            finally:
+                if forward is not None:
+                    forward.stop()
         raise
     _active_session = session
     return session
@@ -1285,6 +1400,7 @@ def use_session(session: remote.RemoteSession) -> VxpuSession:
         stream_channel=stream_channel,
         owns_session=False,
         next_client_handle=_next_shared_handle,
+        router_address=session.router_address,
     )
     _active_session = attached
     return attached
@@ -1311,6 +1427,39 @@ def synchronize() -> None:
     """Flushes queued ops and waits for TensorWorker completion."""
     if _ext is not None:
         _ext.sync()
+
+
+def save_model_weights(
+    artifact: str,
+    tensors: Mapping[str, torch.Tensor] | torch.nn.Module,
+    *,
+    weights_filename: str = "model.safetensors",
+    files: Mapping[str, bytes] | None = None,
+    safetensors_metadata: Mapping[str, str] | None = None,
+    annotations: Mapping[str, str] | None = None,
+    base_artifact: str = "",
+) -> SavedArtifact:
+    """Publishes named vxpu tensors and metadata to modelstore from the active session."""
+    session = active_session()
+    if session is None:
+        raise RuntimeError("no active vxpu session")
+    return session.save_model_weights(
+        artifact,
+        tensors,
+        weights_filename=weights_filename,
+        files=files,
+        safetensors_metadata=safetensors_metadata,
+        annotations=annotations,
+        base_artifact=base_artifact,
+    )
+
+
+def worker_stats() -> SessionStats:
+    """Returns live worker tensor, tier, and function stats for the active session."""
+    session = active_session()
+    if session is None:
+        raise RuntimeError("no active vxpu session")
+    return session.get_session_stats()
 
 
 def stats() -> dict[str, int]:
