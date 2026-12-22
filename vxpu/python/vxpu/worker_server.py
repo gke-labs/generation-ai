@@ -65,6 +65,7 @@ import torch._dynamo.exc as _dynamo_exc
 from torch.export.graph_signature import InputKind, OutputKind, TensorArgument
 from torch.fx.node import Argument as FxArgument
 from torch.utils import _pytree as pytree
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from . import (
     aoti,
@@ -239,15 +240,18 @@ class _SchemaArgument(Protocol):
 
 class _SchemaReturn(Protocol):
     alias_info: _AliasInfo | None
+    type: _SchemaType
 
 
 class _FunctionSchema(Protocol):
     is_mutable: bool
+    overload_name: str
     arguments: Sequence[_SchemaArgument]
     returns: Sequence[_SchemaReturn]
 
 
 class _OpOverload(Protocol):
+    namespace: str
     tags: Sequence[object]
     _schema: _FunctionSchema
     def __call__(self, *args: object, **kwargs: object) -> object: ...
@@ -285,22 +289,13 @@ class _OpTraits:
     may_alias: bool
 
 
-def _schema_target(op_fn: Callable[..., object]) -> Callable[..., object]:
-    """Maps a TPU fallback callable back to its canonical ATen operator for schema inspection."""
-    canonical = torchtpu_runtime.fallback_op_name(op_fn)
-    if canonical is not None:
-        return resolve_op(canonical)
-    return op_fn
-
-
 @functools.lru_cache(maxsize=512)
 def _inspect_op(op_name: str, op_fn: Callable[..., object]) -> _OpTraits:
-    target = _schema_target(op_fn)
     overloads: list[_OpOverload] = (
-        [target]
-        if _is_op_overload(target)
-        else [ov for n in target.overloads() if _is_op_overload(ov := getattr(target, n, None))]
-        if _is_op_packet(target)
+        [op_fn]
+        if _is_op_overload(op_fn)
+        else [ov for n in op_fn.overloads() if _is_op_overload(ov := getattr(op_fn, n, None))]
+        if _is_op_packet(op_fn)
         else []
     )
     if not overloads:
@@ -384,21 +379,9 @@ def resolve_aten_op(op_name: str) -> Callable[..., object]:
     return _resolve_op_in_namespaces(op_name, ("aten",))
 
 
-def resolve_op(
-    op_name: str,
-    device: torch.device | None = None,
-) -> Callable[..., object]:
-    """Resolves an operator under torch.ops.aten or torch.ops.vxpu.
-
-    When device targets a TPU, returns any registered TorchTPU decomposition
-    fallback for op_name after validating that the canonical operator exists.
-    """
-    resolved = _resolve_op_in_namespaces(op_name, _ALLOWED_OP_NAMESPACES)
-    if device is not None and device.type == "tpu":
-        fallback = torchtpu_runtime.fallback_op(op_name)
-        if fallback is not None:
-            return fallback
-    return resolved
+def resolve_op(op_name: str) -> Callable[..., object]:
+    """Resolves an operator under torch.ops.aten or torch.ops.vxpu."""
+    return _resolve_op_in_namespaces(op_name, _ALLOWED_OP_NAMESPACES)
 
 
 def tensor_to_bytes(tensor: torch.Tensor) -> bytes:
@@ -515,18 +498,313 @@ def _candidate_schemas(
     args: Sequence[object],
     kwargs: Mapping[str, object],
 ) -> list[_FunctionSchema]:
-    target = _schema_target(op_fn)
-    if _is_op_overload(target):
-        return [_get_op_schema(target)]
-    if _is_op_packet(target):
+    if _is_op_overload(op_fn):
+        return [_get_op_schema(op_fn)]
+    if _is_op_packet(op_fn):
         all_schemas: list[_FunctionSchema] = []
-        for ov_name in target.overloads():
-            ov: object = getattr(target, ov_name, None)
+        for ov_name in op_fn.overloads():
+            ov: object = getattr(op_fn, ov_name, None)
             if _is_op_overload(ov):
                 all_schemas.append(_get_op_schema(ov))
         matched = [s for s in all_schemas if _schema_matches_call(s, args, kwargs)]
         return matched if matched else all_schemas
     return []
+
+
+_core_aten_decomps_lock = threading.Lock()
+_core_aten_decomps: dict[object, Callable[..., object]] | None = None
+_decomposed_ops_lock = threading.Lock()
+_decomposed_overloads: dict[tuple[str, object], Callable[..., object]] = {}
+_lowered_op_names: set[tuple[str, str]] = set()
+
+
+class _DecompTable(Protocol):
+    def items(self) -> Iterable[tuple[object, object]]: ...
+
+
+def _is_decomp_table(obj: object) -> TypeGuard[_DecompTable]:
+    return isinstance(obj, Mapping)
+
+
+def _is_decomp_callable(obj: object) -> TypeGuard[Callable[..., object]]:
+    return callable(obj)
+
+
+def _get_core_aten_decompositions() -> dict[object, Callable[..., object]]:
+    """Lazily materializes and caches PyTorch's core_aten_decompositions table."""
+    global _core_aten_decomps
+    table = _core_aten_decomps
+    if table is not None:
+        return table
+    with _core_aten_decomps_lock:
+        if _core_aten_decomps is None:
+            decomp_mod = importlib.import_module("torch._decomp")
+            loader: object = getattr(decomp_mod, "core_aten_decompositions")
+            if not _is_decomp_callable(loader):
+                raise RuntimeError("torch._decomp.core_aten_decompositions is not callable")
+            # core_aten_decompositions() returns CustomDecompTable, which overrides
+            # __getitem__ and items() without overriding dict.get().
+            raw_table = loader()
+            if not _is_decomp_table(raw_table):
+                raise RuntimeError(
+                    "expected mapping from core_aten_decompositions(), "
+                    f"got {type(raw_table).__name__}"
+                )
+            materialized: dict[object, Callable[..., object]] = {}
+            for op, fn in raw_table.items():
+                if _is_decomp_callable(fn):
+                    materialized[op] = fn
+            _core_aten_decomps = materialized
+        return _core_aten_decomps
+
+
+def _is_unimplemented_op_error(exc: Exception, device_type: str) -> bool:
+    """Reports whether exc indicates a missing ATen backend kernel for device_type."""
+    if not isinstance(exc, RuntimeError):
+        return False
+    dev = device_type.lower()
+    if not dev:
+        return False
+    msg = str(exc).lower()
+    backends = (dev, "privateuse1") if dev == "tpu" else (dev,)
+    if "could not run 'aten::" in msg and any(f"'{b}' backend" in msg for b in backends):
+        return True
+    pattern = (
+        r"is not implemented for\s+['\"]?(?:"
+        + "|".join(re.escape(b) for b in backends)
+        + r")\b"
+    )
+    return re.search(pattern, msg) is not None
+
+
+def _has_single_tensor_out_kwarg(schema: _FunctionSchema) -> bool:
+    """Reports whether schema has exactly one writable argument, a kwarg-only Tensor named 'out'."""
+    write_args = [
+        arg for arg in schema.arguments if arg.alias_info is not None and arg.alias_info.is_write
+    ]
+    return (
+        len(write_args) == 1
+        and write_args[0].name == "out"
+        and write_args[0].kwarg_only
+        and write_args[0].type.kind() == "TensorType"
+    )
+
+
+def _schema_param_signature(
+    schema: _FunctionSchema,
+    *,
+    drop_out: bool = False,
+) -> tuple[tuple[str, bool, str], ...]:
+    """Returns a comparable parameter signature tuple for schema."""
+    return tuple(
+        (arg.name, arg.kwarg_only, str(arg.type))
+        for arg in schema.arguments
+        if not (
+            drop_out
+            and arg.name == "out"
+            and arg.kwarg_only
+            and arg.alias_info is not None
+            and arg.alias_info.is_write
+        )
+    )
+
+
+def _wrap_out_decomposition(
+    func_decomp: Callable[..., object],
+) -> Callable[..., object]:
+    """Adapts a functional decomposition for a single-tensor '.out' overload."""
+
+    def _out_decomp(*args: object, **kwargs: object) -> object:
+        out = kwargs.get("out")
+        if not isinstance(out, torch.Tensor):
+            raise TypeError(f"out must be a torch.Tensor, got {type(out).__name__}")
+        call_kwargs = {k: v for k, v in kwargs.items() if k != "out"}
+        res = func_decomp(*args, **call_kwargs)
+        if res is NotImplemented:
+            return NotImplemented
+        if not isinstance(res, torch.Tensor):
+            raise TypeError(
+                f"out decomposition expected torch.Tensor result, got {type(res).__name__}"
+            )
+        if out.shape != res.shape:
+            out.resize_(res.shape)
+        return out.copy_(res)
+
+    return _out_decomp
+
+
+def _lookup_overload_decomposition(
+    overload: _OpOverload,
+) -> Callable[..., object] | None:
+    """Returns a core ATen decomposition for overload, adapting '.out' overloads by schema."""
+    table = _get_core_aten_decompositions()
+    direct = table.get(overload)
+    if direct is not None:
+        return direct
+    schema = _get_op_schema(overload)
+    ov_name = schema.overload_name
+    if (ov_name != "out" and not ov_name.endswith("_out")) or not _has_single_tensor_out_kwarg(
+        schema
+    ):
+        return None
+    packet: object = getattr(overload, "overloadpacket", None)
+    if not _is_op_packet(packet):
+        return None
+    target_sig = _schema_param_signature(schema, drop_out=True)
+    for cand_name in packet.overloads():
+        cand: object = getattr(packet, cand_name, None)
+        if not _is_op_overload(cand):
+            continue
+        cand_schema = _get_op_schema(cand)
+        if cand_schema.is_mutable:
+            continue
+        if len(cand_schema.returns) != 1 or cand_schema.returns[0].type.kind() != "TensorType":
+            continue
+        if _schema_param_signature(cand_schema) != target_sig:
+            continue
+        func_decomp = table.get(cand)
+        if func_decomp is not None:
+            return _wrap_out_decomposition(func_decomp)
+    return None
+
+
+class _CoreAtenDecompMode(TorchDispatchMode):
+    """Fallback-path TorchDispatchMode that lowers unimplemented ATen overloads recursively."""
+
+    def __init__(
+        self,
+        device_type: str,
+        *,
+        outer_op_name: str | None = None,
+        outer_op_fn: Callable[..., object] | None = None,
+        active: set[object] | None = None,
+        initial_error: RuntimeError | None = None,
+    ) -> None:
+        super().__init__()  # pyright: ignore[reportUnknownMemberType]
+        self._device_type = device_type
+        self._outer_op_name = outer_op_name
+        self._outer_op_fn = outer_op_fn
+        self._active: set[object] = active if active is not None else set()
+        self._initial_error = initial_error
+
+    def _run_decomp(
+        self,
+        func: _OpOverload,
+        decomp: Callable[..., object],
+        args: tuple[object, ...],
+        kwargs: Mapping[str, object],
+    ) -> object:
+        self._active.add(func)
+        try:
+            with _CoreAtenDecompMode(self._device_type, active=self._active):
+                return decomp(*args, **kwargs)
+        finally:
+            self._active.discard(func)
+
+    def _record_lowered(
+        self,
+        func: _OpOverload,
+        decomp: Callable[..., object] | None = None,
+    ) -> None:
+        key = (self._device_type, func)
+        with _decomposed_ops_lock:
+            if decomp is not None and key not in _decomposed_overloads:
+                _decomposed_overloads[key] = decomp
+                _LOG.info(
+                    "Lowering unsupported eager operator via core_aten_decompositions "
+                    "op=%s device=%s",
+                    func,
+                    self._device_type,
+                )
+            if self._outer_op_name is not None:
+                _lowered_op_names.add((self._device_type, self._outer_op_name))
+
+    def _lower_with_error(
+        self,
+        func: _OpOverload,
+        args: tuple[object, ...],
+        kwargs: Mapping[str, object],
+        exc: RuntimeError,
+    ) -> object:
+        if func.namespace != "aten":
+            raise exc
+        decomp = _lookup_overload_decomposition(func)
+        if decomp is None:
+            raise exc
+        res = self._run_decomp(func, decomp, args, kwargs)
+        if res is NotImplemented:
+            raise exc
+        self._record_lowered(func, decomp)
+        return res
+
+    def __torch_dispatch__(  # pyright: ignore[reportIncompatibleMethodOverride]
+        self,
+        func: object,
+        types: tuple[type, ...],
+        args: tuple[object, ...] = (),
+        kwargs: Mapping[str, object] | None = None,
+    ) -> object:
+        del types
+        kw: Mapping[str, object] = kwargs if kwargs is not None else {}
+        if not _is_op_overload(func):
+            raise TypeError(f"expected OpOverload in TorchDispatchMode, got {type(func).__name__}")
+        initial_error: RuntimeError | None = None
+        if self._initial_error is not None and (
+            func is self._outer_op_fn or getattr(func, "overloadpacket", None) is self._outer_op_fn
+        ):
+            initial_error = self._initial_error
+            self._initial_error = None
+        if func in self._active:
+            return func(*args, **kw)
+        cached = _decomposed_overloads.get((self._device_type, func))
+        if cached is not None:
+            res = self._run_decomp(func, cached, args, kw)
+            if res is not NotImplemented:
+                if self._outer_op_name is not None:
+                    self._record_lowered(func)
+                return res
+            if initial_error is not None:
+                raise initial_error
+            return func(*args, **kw)
+        if initial_error is not None:
+            return self._lower_with_error(func, args, kw, initial_error)
+        try:
+            return func(*args, **kw)
+        except RuntimeError as exc:
+            if not _is_unimplemented_op_error(exc, self._device_type):
+                raise
+            return self._lower_with_error(func, args, kw, exc)
+
+
+def _call_op(
+    device: torch.device,
+    op_name: str,
+    op_fn: Callable[..., object],
+    args: Sequence[object],
+    kwargs: Mapping[str, object],
+) -> object:
+    """Executes op_fn eagerly and lowers unimplemented aten.* ops via core_aten_decompositions.
+
+    Native operators run on the zero-overhead fast path. Once an aten.* op
+    raises a backend-unimplemented error, execution enters _CoreAtenDecompMode
+    to lower recursively and caches decompositions by (device.type, OpOverload).
+    """
+    cache_key = (device.type, op_name)
+    if _lowered_op_names and cache_key in _lowered_op_names:
+        with _CoreAtenDecompMode(device.type):
+            return op_fn(*args, **kwargs)
+    try:
+        return op_fn(*args, **kwargs)
+    except RuntimeError as exc:
+        if not op_name.startswith("aten.") or not _is_unimplemented_op_error(exc, device.type):
+            raise
+        with _CoreAtenDecompMode(
+            device.type,
+            outer_op_name=op_name,
+            outer_op_fn=op_fn,
+            initial_error=exc,
+        ):
+            return op_fn(*args, **kwargs)
 
 
 @dataclass(frozen=True)
@@ -2647,7 +2925,7 @@ def _prepare_stream_op(
         op_name = op_req.op
         if not op_name:
             raise ValueError("op is required")
-        op_fn = resolve_op(op_name, device)
+        op_fn = resolve_op(op_name)
         traits = _inspect_op(op_name, op_fn)
     else:
         raise ValueError("StreamRunOp requires op_id or op")
@@ -2681,7 +2959,7 @@ def _prepare_op(
     """Resolves and validates one RunOp or BatchOp outside the session lock."""
     if not op_name:
         raise ValueError("op is required")
-    op_fn = resolve_op(op_name, device)
+    op_fn = resolve_op(op_name)
     traits = _inspect_op(op_name, op_fn)
     compiled_args, compiled_kwargs, ordered_inputs, mutated_handles, is_mutating = (
         _prepare_run_op_args(args, kwargs, traits, device)
@@ -2866,6 +3144,8 @@ def _make_lineage_builder(
 
 
 def _make_op_recomputer(
+    device: torch.device,
+    op_name: str,
     op_fn: Callable[..., object],
     compiled_args: tuple[_CompiledArg, ...],
     compiled_kwargs: tuple[tuple[str, _CompiledArg], ...],
@@ -2874,9 +3154,12 @@ def _make_op_recomputer(
     def recompute(input_tensors: Sequence[torch.Tensor]) -> torch.Tensor:
         slots = [_SlotValue(t) for t in input_tensors]
         ro_unused: list[torch.Tensor] = []
-        raw: object = op_fn(
-            *[a.eval_with_ro(slots, ro_unused) for a in compiled_args],
-            **{k: v.eval_with_ro(slots, ro_unused) for k, v in compiled_kwargs},
+        raw: object = _call_op(
+            device,
+            op_name,
+            op_fn,
+            [a.eval_with_ro(slots, ro_unused) for a in compiled_args],
+            {k: v.eval_with_ro(slots, ro_unused) for k, v in compiled_kwargs},
         )
         for idx in output_path:
             if not (_is_object_tuple(raw) or _is_object_list(raw)):
@@ -2908,15 +3191,14 @@ def _compiled_candidate_schemas(
     compiled_kwargs: tuple[tuple[str, _CompiledArg], ...],
 ) -> list[_FunctionSchema]:
     """Returns candidate ATen schemas matching compiled call arity, kwargs, and container shape."""
-    target = _schema_target(op_fn)
-    if _is_op_overload(target):
-        return [_get_op_schema(target)]
-    if not _is_op_packet(target):
+    if _is_op_overload(op_fn):
+        return [_get_op_schema(op_fn)]
+    if not _is_op_packet(op_fn):
         return []
     all_schemas = [
         _get_op_schema(ov)
-        for ov_name in target.overloads()
-        if _is_op_overload(ov := getattr(target, ov_name, None))
+        for ov_name in op_fn.overloads()
+        if _is_op_overload(ov := getattr(op_fn, ov_name, None))
     ]
     kw_names = {k for k, _ in compiled_kwargs}
     matched: list[_FunctionSchema] = []
@@ -3180,7 +3462,7 @@ def _execute_run_op(
         input_entries.clear()
         timer = worker_stats.OpTimer(session.device) if can_record else None
         with torch.no_grad():
-            raw_out = op_fn(*args, **kwargs)
+            raw_out = _call_op(session.device, op_name, op_fn, args, kwargs)
         if timer is not None:
             timer.stop()
         output_iter: Iterator[int] | None = None
@@ -3195,7 +3477,9 @@ def _execute_run_op(
         lineage_factory = (
             _make_lineage_builder(
                 timer, op_name, input_versions, input_skeys, raw_out,
-                lambda path: _make_op_recomputer(op_fn, compiled_args, compiled_kwargs, path),
+                lambda path: _make_op_recomputer(
+                    session.device, op_name, op_fn, compiled_args, compiled_kwargs, path
+                ),
             )
             if timer is not None and (build_result or output_iter is not None)
             else None
@@ -3432,7 +3716,7 @@ def _compile_op(
 ) -> _CompiledOp:
     if not op_proto.op:
         raise ValueError(f"op[{op_idx}]: op is required")
-    op_fn = resolve_op(op_proto.op, device)
+    op_fn = resolve_op(op_proto.op)
     try:
         args = tuple(_compile_arg(arg, num_slots, device, used_slots) for arg in op_proto.args)
         kwargs_list: list[tuple[str, _CompiledArg]] = []
@@ -4252,7 +4536,7 @@ def _run_function_ops(
             except _ReadOnlyTensorError as e:
                 raise _ReadOnlyTensorError(f"op[{op_idx}] ({op.op_name}): {e}") from e
             try:
-                raw_out = op.fn(*args, **kwargs)
+                raw_out = _call_op(fn.device, op.op_name, op.fn, args, kwargs)
             except (TypeError, ValueError, IndexError) as e:
                 raise ValueError(f"op[{op_idx}] ({op.op_name}): {e}") from e
             except RuntimeError as e:
@@ -6118,7 +6402,6 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         self,
         frame: worker_pb2.StreamInternOp,
         interned_ops: dict[int, _InternedOp],
-        device: torch.device,
         cpp_op_table: stream_exec.StreamOpTable | None = None,
     ) -> None:
         op_id = int(frame.op_id)
@@ -6141,7 +6424,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                 f"interned op limit ({_MAX_STREAM_INTERNED_OPS}) exceeded",
             )
         try:
-            op_fn = resolve_op(op_name, device)
+            op_fn = resolve_op(op_name)
         except ValueError as e:
             raise _RPCError(grpc.StatusCode.INVALID_ARGUMENT, str(e)) from e
         except RuntimeError as e:
@@ -6273,9 +6556,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                 "open_stream may only be sent as the first frame",
             )
         if kind == "intern_op":
-            self._stream_intern_op(
-                req.intern_op, interned_ops, session.device, cpp_op_table_box[0]
-            )
+            self._stream_intern_op(req.intern_op, interned_ops, cpp_op_table_box[0])
             return None
         if kind == "put_tensor":
             f = req.put_tensor
