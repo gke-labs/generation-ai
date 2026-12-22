@@ -27,7 +27,7 @@ import logging
 import os
 import sys
 import threading
-from typing import Any
+from typing import Any, TypeGuard
 
 import torch
 
@@ -198,19 +198,32 @@ def _prepare_nansum_input(tensor: torch.Tensor) -> torch.Tensor:
     return tensor
 
 
-def _normalize_nansum_dims(dim: int | Sequence[int] | None) -> list[int] | None:
-    """Normalizes dim into an explicit axis list, or None for a full-tensor reduction."""
+def _validate_nansum_keepdim(keepdim: object) -> bool:
+    """Validates that keepdim is strictly a bool before delegating to torch.sum."""
+    if not isinstance(keepdim, bool):
+        raise TypeError("keepdim must be a bool")
+    return keepdim
+
+
+def _is_dim_sequence(value: object) -> TypeGuard[Sequence[object]]:
+    return isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray))
+
+
+def _normalize_nansum_dims(dim: object) -> list[int] | None:
+    """Validates and normalizes dim into an axis list, or None for full reduction."""
     if dim is None:
         return None
     if isinstance(dim, bool):
         raise TypeError("dim must be an int or sequence of ints, not bool")
     if isinstance(dim, int):
         return [dim]
+    if not _is_dim_sequence(dim):
+        raise TypeError("dim must be an int or sequence of ints")
     dims: list[int] = []
     for axis in dim:
-        if isinstance(axis, bool):
-            raise TypeError("dim must contain ints, not bool")
-        dims.append(int(axis))
+        if not isinstance(axis, int) or isinstance(axis, bool):
+            raise TypeError("dim must contain ints, not bool or non-int values")
+        dims.append(axis)
     return dims or None
 
 
@@ -222,13 +235,14 @@ def tpu_nansum_default(
     dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     """Decomposes aten.nansum.default into TorchTPU-supported reduction ops."""
+    keepdim_flag = _validate_nansum_keepdim(keepdim)
     src = _prepare_nansum_input(self)
     dims = _normalize_nansum_dims(dim)
     if dims is None:
-        if not keepdim:
+        if not keepdim_flag:
             return torch.sum(src, dtype=dtype)
         dims = list(range(src.ndim))
-    return torch.sum(src, dim=dims, keepdim=keepdim, dtype=dtype)
+    return torch.sum(src, dim=dims, keepdim=keepdim_flag, dtype=dtype)
 
 
 def tpu_nansum_out(
@@ -240,13 +254,14 @@ def tpu_nansum_out(
     out: torch.Tensor | None,
 ) -> torch.Tensor:
     """Decomposes aten.nansum.out into TorchTPU-supported reduction ops."""
-    if out is None:
+    if not isinstance(out, torch.Tensor):
         raise TypeError("out must be a torch.Tensor")
+    keepdim_flag = _validate_nansum_keepdim(keepdim)
     src = _prepare_nansum_input(self)
     dims = _normalize_nansum_dims(dim)
     if dims is None:
         dims = list(range(src.ndim))
-    return torch.sum(src, dim=dims, keepdim=keepdim, dtype=dtype, out=out)
+    return torch.sum(src, dim=dims, keepdim=keepdim_flag, dtype=dtype, out=out)
 
 
 def tpu_nansum(
