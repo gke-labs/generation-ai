@@ -42,6 +42,7 @@ from torch.utils.backend_registration import (
     rename_privateuse1_backend,
 )
 
+from torch_vxpu import chunk_jit as chunk_jit_mod
 from vxpu import client, plan, remote, server_target, worker_pb2, worker_pb2_grpc, worker_server
 from vxpu.remote import SavedArtifact, SessionStats
 
@@ -56,6 +57,7 @@ _DEFAULT_CLIENT_HANDLE_START: int = 1 << 63
 _SHARED_SESSION_HANDLE_START: int = (1 << 63) + (1 << 61)
 _STREAM_HANDLE_START: int = (1 << 63) + (1 << 62)
 _MAX_STREAM_INTERNED_OPS: int = 4096
+_DEFAULT_OP_BATCH_LIMIT: int = 256
 _STATUS_CODE_NAMES: dict[int, str] = {
     int(code.value[0]): code.name for code in grpc.StatusCode
 }
@@ -85,14 +87,8 @@ _DTYPE_TO_SCALAR_TYPE_INT: dict[torch.dtype, int] = {
 
 
 StaticTensorMeta = tuple[tuple[int, ...], tuple[int, ...], torch.dtype]
-_TaggedArg = tuple[object, ...]
-_QueuedOp = tuple[
-    str,
-    list[_TaggedArg],
-    list[tuple[str, _TaggedArg]],
-    list[int],
-    list[int],
-]
+_TaggedArg = chunk_jit_mod.TaggedArg
+_QueuedOp = chunk_jit_mod.QueuedOp
 
 
 class _NativeExt(Protocol):
@@ -140,6 +136,11 @@ _registered: bool = False
 _active_session: VxpuSession | None = None
 _next_shared_handle: int = _SHARED_SESSION_HANDLE_START
 _stream_handle_counter: Iterator[int] = itertools.count(_STREAM_HANDLE_START)
+_current_batch_limit: int = _DEFAULT_OP_BATCH_LIMIT
+_default_chunk_jit_enabled: bool = False
+_default_chunk_jit_batch_limit: int = chunk_jit_mod.DEFAULT_BATCH_LIMIT
+_default_chunk_jit_min_ops: int = chunk_jit_mod.DEFAULT_MIN_OPS
+_default_chunk_jit_cache_size: int = chunk_jit_mod.DEFAULT_CACHE_SIZE
 
 
 def _load_extension() -> _NativeExt:
@@ -598,6 +599,16 @@ class _TensorStreamClient:
             self._send_seq += 1
             self._req_q.put_nowait(req)
 
+    def send_many(self, reqs: Sequence[worker_pb2.StreamRequest]) -> None:
+        """Atomically enqueues StreamRequest frames onto the stream."""
+        if not reqs:
+            return
+        with self._lock:
+            self._check_open_locked()
+            for req in reqs:
+                self._send_seq += 1
+                self._req_q.put_nowait(req)
+
     def send_raw_frames(self, frames: Sequence[bytes]) -> None:
         """Atomically enqueues pre-serialized StreamRequest wire frames onto the stream."""
         if not frames:
@@ -787,16 +798,24 @@ def _hf_auto_compile_hook() -> Generator[None, None, None]:
 
 
 class _VxpuFunctionHandle:
-    """Owns a DefineFunction handle on TensorWorker and frees it on GC."""
+    """Owns a DefineFunction handle on TensorWorker and frees it on release or GC."""
 
     def __init__(self, session: VxpuSession, handle: int) -> None:
         self.handle = handle
         self._session_ref = weakref.ref(session)
+        self._released = False
 
-    def __del__(self) -> None:
+    def release(self) -> None:
+        """Schedules immediate FreeFunctions cleanup on the owning session."""
+        if self._released:
+            return
+        self._released = True
         session = self._session_ref()
         if session is not None and not session.closed:
             session.enqueue_free_function(self.handle)
+
+    def __del__(self) -> None:
+        self.release()
 
 
 class VxpuSession:
@@ -815,7 +834,15 @@ class VxpuSession:
         next_client_handle: int = _DEFAULT_CLIENT_HANDLE_START,
         forward: server_target.PortForwardHandle | None = None,
         router_address: str = "",
+        chunk_jit: bool = False,
+        chunk_jit_batch_limit: int = chunk_jit_mod.DEFAULT_BATCH_LIMIT,
+        chunk_jit_min_ops: int = chunk_jit_mod.DEFAULT_MIN_OPS,
+        chunk_jit_cache_size: int = chunk_jit_mod.DEFAULT_CACHE_SIZE,
     ) -> None:
+        if chunk_jit_batch_limit <= 0:
+            raise ValueError(
+                f"chunk_jit batch_limit must be positive, got {chunk_jit_batch_limit}"
+            )
         self._stub = stub
         self.session_id = session_id
         self.remote_device = remote_device
@@ -826,6 +853,20 @@ class VxpuSession:
         self._owns_session = owns_session
         self._closed = False
         self._pending_fn_frees: list[int] = []
+        self._py_stream_interned_ops: dict[str, int] = {}
+        self._chunk_jit: chunk_jit_mod.ChunkJit | None = None
+        self._chunk_jit_batch_limit = chunk_jit_batch_limit
+        self._saved_batch_limit: int | None = None
+        if chunk_jit:
+            self._chunk_jit = chunk_jit_mod.ChunkJit(
+                define_fn=self._define_chunk_function,
+                call_fn=self._call_chunk_function,
+                run_eager_fn=self._flush_ops_stream,
+                non_fallback_errors=(TensorStreamError,),
+                enabled=True,
+                min_ops=chunk_jit_min_ops,
+                cache_size=chunk_jit_cache_size,
+            )
         self._stack = contextlib.ExitStack()
         self._ext = ensure_registered()
         self.device = torch.device("vxpu:0")
@@ -837,6 +878,7 @@ class VxpuSession:
             channel=stream_channel if stream_channel is not None else channel,
         )
         self._stream: _TensorStreamClient | None = stream if stream.open() else None
+        use_cpp_stream_wire = self._stream is not None and not chunk_jit
         try:
             self._ext.set_callbacks(
                 self._put_tensor,
@@ -846,9 +888,12 @@ class VxpuSession:
                 self._free_tensors,
                 self._sync_rpc,
                 next_client_handle,
-                self._flush_stream_frames if self._stream is not None else None,
+                self._flush_stream_frames if use_cpp_stream_wire else None,
                 _MAX_STREAM_INTERNED_OPS,
             )
+            if chunk_jit:
+                self._saved_batch_limit = _current_batch_limit
+                self._ext.set_batch_limit(chunk_jit_batch_limit)
             self._stack.enter_context(plan.override_env("USE_HUB_KERNELS", "0"))
             self._stack.enter_context(plan.override_env("HF_DEACTIVATE_ASYNC_LOAD", "1"))
             if plan.env_flag("VXPU_REMOTE_PRETRAINED", True)[0]:
@@ -860,6 +905,9 @@ class VxpuSession:
         except BaseException:
             self._stack.close()
             self._ext.clear_callbacks()
+            if self._saved_batch_limit is not None:
+                self._ext.set_batch_limit(self._saved_batch_limit)
+                self._saved_batch_limit = None
             if self._stream is not None:
                 self._stream.close(cancel=True)
                 self._stream = None
@@ -872,6 +920,58 @@ class VxpuSession:
     @property
     def using_stream(self) -> bool:
         return self._stream is not None
+
+    @property
+    def chunk_jit_enabled(self) -> bool:
+        return self._chunk_jit is not None and self._chunk_jit.enabled and self._stream is not None
+
+    def chunk_jit_stats(self) -> dict[str, int]:
+        """Returns chunk-JIT compile, hit, elided-op, and fallback counters."""
+        if self._chunk_jit is None:
+            return {
+                "chunk_jit_compiles": 0,
+                "chunk_jit_hits": 0,
+                "chunk_jit_ops_elided": 0,
+                "chunk_jit_fallbacks": 0,
+            }
+        return self._chunk_jit.stats()
+
+    def reset_chunk_jit_stats(self) -> None:
+        """Resets chunk-JIT counters on this session without clearing cached functions."""
+        if self._chunk_jit is not None:
+            self._chunk_jit.reset_stats()
+
+    def set_chunk_jit(
+        self,
+        enabled: bool,
+        *,
+        batch_limit: int | None = None,
+        min_ops: int | None = None,
+        cache_size: int | None = None,
+    ) -> None:
+        """Configures chunk-JIT on this session."""
+        if batch_limit is not None and batch_limit <= 0:
+            raise ValueError(f"chunk_jit batch_limit must be positive, got {batch_limit}")
+        if self._chunk_jit is None:
+            if enabled:
+                raise RuntimeError(
+                    "cannot enable chunk_jit on an active session connected with chunk_jit=False; "
+                    "pass chunk_jit=True to connect() or call set_chunk_jit(True) before connect()"
+                )
+            return
+        self._ext.flush()
+        self._chunk_jit.configure(enabled=enabled, min_ops=min_ops, cache_size=cache_size)
+        if batch_limit is not None:
+            self._chunk_jit_batch_limit = batch_limit
+        if enabled:
+            self._ext.set_batch_limit(self._chunk_jit_batch_limit)
+        else:
+            restore = (
+                self._saved_batch_limit
+                if self._saved_batch_limit is not None
+                else _DEFAULT_OP_BATCH_LIMIT
+            )
+            self._ext.set_batch_limit(restore)
 
     @staticmethod
     def supports_dtype(dtype: torch.dtype) -> bool:
@@ -1132,10 +1232,103 @@ class VxpuSession:
         assert self._stream is not None
         self._stream.send_raw_frames(frames)
 
+    def _define_chunk_function(
+        self,
+        name: str,
+        num_inputs: int,
+        ops: Sequence[worker_pb2.FunctionOp],
+        output_slots: Sequence[int],
+        compile_mode: str,
+    ) -> _VxpuFunctionHandle:
+        # Called inside _ext.flush() while _C.cpp holds stream_flush_mu; do not re-enter _ext.flush().
+        self._drain_stream()
+        self._flush_fn_frees()
+        req = worker_pb2.DefineFunctionRequest(
+            session_id=self.session_id,
+            name=name,
+            num_inputs=num_inputs,
+            ops=ops,
+            output_slots=output_slots,
+            compile=True,
+            compile_mode=compile_mode,
+        )
+        resp = self._stub.DefineFunction(req, timeout=self._timeout)
+        return _VxpuFunctionHandle(self, int(resp.handle))
+
+    def _call_chunk_function(
+        self,
+        fn_handle: int,
+        input_handles: Sequence[int],
+        output_handles: Sequence[int],
+        free_handles: Sequence[int],
+    ) -> None:
+        assert self._stream is not None
+        self._stream.send(
+            worker_pb2.StreamRequest(
+                call_function=worker_pb2.StreamCallFunction(
+                    function_handle=fn_handle,
+                    input_handles=list(input_handles),
+                    output_handles=list(output_handles),
+                    free_handles=list(free_handles),
+                )
+            )
+        )
+
+    def _flush_ops_stream(self, py_ops: list[_QueuedOp], py_frees: list[int]) -> None:
+        assert self._stream is not None
+        new_interns: list[tuple[str, int]] = []
+        pending_interns: dict[str, int] = {}
+        total_interned = len(self._py_stream_interned_ops)
+        stream_ops: list[worker_pb2.StreamRunOp] = []
+        for op_name, raw_args, raw_kwargs, raw_frees, raw_outs in py_ops:
+            op_id = self._py_stream_interned_ops.get(op_name)
+            if op_id is None:
+                op_id = pending_interns.get(op_name)
+            if op_id is None and total_interned < _MAX_STREAM_INTERNED_OPS:
+                total_interned += 1
+                op_id = total_interned
+                pending_interns[op_name] = op_id
+                new_interns.append((op_name, op_id))
+            args, kwargs = _encode_op_args(raw_args, raw_kwargs)
+            stream_ops.append(
+                worker_pb2.StreamRunOp(
+                    op="" if op_id is not None else op_name,
+                    op_id=op_id if op_id is not None else 0,
+                    args=args,
+                    kwargs=kwargs,
+                    free_handles=raw_frees,
+                    output_handles=raw_outs,
+                )
+            )
+        frames: list[worker_pb2.StreamRequest] = [
+            worker_pb2.StreamRequest(
+                intern_op=worker_pb2.StreamInternOp(op_id=op_id, op_name=op_name)
+            )
+            for op_name, op_id in new_interns
+        ]
+        frames.append(
+            worker_pb2.StreamRequest(
+                run_ops_batch=worker_pb2.StreamRunOpsBatch(
+                    ops=stream_ops,
+                    free_handles=list(py_frees),
+                )
+            )
+        )
+        self._stream.send_many(frames)
+        for op_name, op_id in new_interns:
+            self._py_stream_interned_ops[op_name] = op_id
+        py_frees.clear()
+
     def _flush_ops(self, py_ops: list[_QueuedOp], py_frees: list[int]) -> None:
-        del py_frees
         if not py_ops:
             return
+        if self._stream is not None:
+            if self._chunk_jit is not None:
+                self._chunk_jit.flush(py_ops, py_frees)
+            else:
+                self._flush_ops_stream(py_ops, py_frees)
+            return
+        del py_frees
         batch_ops: list[worker_pb2.BatchOp] = []
         for op_name, raw_args, raw_kwargs, raw_frees, raw_outs in py_ops:
             args, kwargs = _encode_op_args(raw_args, raw_kwargs)
@@ -1217,7 +1410,9 @@ class VxpuSession:
             flush_failed = False
             try:
                 self._ext.flush()
-                if not self._owns_session:
+                if self._chunk_jit is not None:
+                    self._chunk_jit.clear()
+                if not self._owns_session or self._pending_fn_frees:
                     self._drain_stream()
                 self._flush_fn_frees()
             except (grpc.RpcError, TensorStreamError):
@@ -1248,24 +1443,31 @@ class VxpuSession:
                     pass
         finally:
             try:
-                if self._stream is not None:
-                    self._stream.close(cancel=True)
-                    self._stream = None
+                if self._chunk_jit is not None:
+                    self._chunk_jit.clear()
+                if self._saved_batch_limit is not None:
+                    self._ext.set_batch_limit(self._saved_batch_limit)
+                    self._saved_batch_limit = None
             finally:
                 try:
-                    if self._channel is not None:
-                        channel = self._channel
-                        self._channel = None
-                        channel.close()
+                    if self._stream is not None:
+                        self._stream.close(cancel=True)
+                        self._stream = None
                 finally:
                     try:
-                        if self._forward is not None:
-                            forward = self._forward
-                            self._forward = None
-                            forward.stop()
+                        if self._channel is not None:
+                            channel = self._channel
+                            self._channel = None
+                            channel.close()
                     finally:
-                        self._closed = True
-                        self._stack.close()
+                        try:
+                            if self._forward is not None:
+                                forward = self._forward
+                                self._forward = None
+                                forward.stop()
+                        finally:
+                            self._closed = True
+                            self._stack.close()
 
     def __enter__(self) -> VxpuSession:
         return self
@@ -1304,6 +1506,20 @@ def _open_router_target(
         raise
 
 
+def _resolve_chunk_jit_options(
+    chunk_jit: bool | None,
+    chunk_jit_batch_limit: int | None,
+    chunk_jit_min_ops: int | None,
+    chunk_jit_cache_size: int | None,
+) -> tuple[bool, int, int, int]:
+    return (
+        _default_chunk_jit_enabled if chunk_jit is None else chunk_jit,
+        _default_chunk_jit_batch_limit if chunk_jit_batch_limit is None else chunk_jit_batch_limit,
+        _default_chunk_jit_min_ops if chunk_jit_min_ops is None else chunk_jit_min_ops,
+        _default_chunk_jit_cache_size if chunk_jit_cache_size is None else chunk_jit_cache_size,
+    )
+
+
 def connect(
     router: str | None = None,
     *,
@@ -1312,6 +1528,10 @@ def connect(
     namespace: str = "",
     timeout: float = 30.0,
     model: str = "",
+    chunk_jit: bool | None = None,
+    chunk_jit_batch_limit: int | None = None,
+    chunk_jit_min_ops: int | None = None,
+    chunk_jit_cache_size: int | None = None,
 ) -> VxpuSession:
     """Opens a direct TensorWorker session for the C++ PrivateUse1 vxpu backend.
 
@@ -1322,6 +1542,9 @@ def connect(
     TorchFunctionMode hooks, letting eager ops stay entirely in C++ until flush.
     """
     global _active_session
+    use_chunk_jit, cj_batch_limit, cj_min_ops, cj_cache_size = _resolve_chunk_jit_options(
+        chunk_jit, chunk_jit_batch_limit, chunk_jit_min_ops, chunk_jit_cache_size
+    )
     disconnect()
     ensure_registered()
     address, forward = _open_router_target(router, target=target, namespace=namespace)
@@ -1345,6 +1568,10 @@ def connect(
             owns_session=True,
             forward=forward,
             router_address=address,
+            chunk_jit=use_chunk_jit,
+            chunk_jit_batch_limit=cj_batch_limit,
+            chunk_jit_min_ops=cj_min_ops,
+            chunk_jit_cache_size=cj_cache_size,
         )
     except BaseException:
         try:
@@ -1366,9 +1593,19 @@ def connect(
     return session
 
 
-def use_session(session: remote.RemoteSession) -> VxpuSession:
+def use_session(
+    session: remote.RemoteSession,
+    *,
+    chunk_jit: bool | None = None,
+    chunk_jit_batch_limit: int | None = None,
+    chunk_jit_min_ops: int | None = None,
+    chunk_jit_cache_size: int | None = None,
+) -> VxpuSession:
     """Attaches the C++ PrivateUse1 vxpu backend to an existing vxpu.remote.RemoteSession."""
     global _active_session, _next_shared_handle
+    use_chunk_jit, cj_batch_limit, cj_min_ops, cj_cache_size = _resolve_chunk_jit_options(
+        chunk_jit, chunk_jit_batch_limit, chunk_jit_min_ops, chunk_jit_cache_size
+    )
     disconnect()
     ensure_registered()
     stub: worker_pb2_grpc.TensorWorkerStub = getattr(session, "_stub")
@@ -1384,6 +1621,10 @@ def use_session(session: remote.RemoteSession) -> VxpuSession:
         owns_session=False,
         next_client_handle=_next_shared_handle,
         router_address=session.router_address,
+        chunk_jit=use_chunk_jit,
+        chunk_jit_batch_limit=cj_batch_limit,
+        chunk_jit_min_ops=cj_min_ops,
+        chunk_jit_cache_size=cj_cache_size,
     )
     _active_session = attached
     return attached
@@ -1445,19 +1686,67 @@ def worker_stats() -> SessionStats:
     return session.get_session_stats()
 
 
+def set_chunk_jit(
+    enabled: bool,
+    *,
+    batch_limit: int | None = None,
+    min_ops: int | None = None,
+    cache_size: int | None = None,
+) -> None:
+    """Configures opt-in chunk-JIT for future connections and the active session."""
+    global _default_chunk_jit_enabled, _default_chunk_jit_batch_limit
+    global _default_chunk_jit_min_ops, _default_chunk_jit_cache_size
+    if batch_limit is not None and batch_limit <= 0:
+        raise ValueError(f"chunk_jit batch_limit must be positive, got {batch_limit}")
+    if min_ops is not None and min_ops <= 0:
+        raise ValueError(f"chunk_jit min_ops must be positive, got {min_ops}")
+    if cache_size is not None and cache_size <= 0:
+        raise ValueError(f"chunk_jit cache_size must be positive, got {cache_size}")
+    if _active_session is not None and not _active_session.closed:
+        _active_session.set_chunk_jit(
+            enabled,
+            batch_limit=batch_limit,
+            min_ops=min_ops,
+            cache_size=cache_size,
+        )
+    _default_chunk_jit_enabled = enabled
+    if batch_limit is not None:
+        _default_chunk_jit_batch_limit = batch_limit
+    if min_ops is not None:
+        _default_chunk_jit_min_ops = min_ops
+    if cache_size is not None:
+        _default_chunk_jit_cache_size = cache_size
+
+
 def stats() -> dict[str, int]:
-    """Returns C++ dispatch and batching counters."""
-    return ensure_registered().stats()
+    """Returns C++ dispatch, batching, and chunk-JIT counters."""
+    out = ensure_registered().stats()
+    if _active_session is not None and not _active_session.closed:
+        out.update(_active_session.chunk_jit_stats())
+    else:
+        out.update(
+            {
+                "chunk_jit_compiles": 0,
+                "chunk_jit_hits": 0,
+                "chunk_jit_ops_elided": 0,
+                "chunk_jit_fallbacks": 0,
+            }
+        )
+    return out
 
 
 def reset_stats() -> None:
-    """Resets C++ dispatch and batching counters."""
+    """Resets C++ dispatch, batching, and active chunk-JIT counters."""
     ensure_registered().reset_stats()
+    if _active_session is not None and not _active_session.closed:
+        _active_session.reset_chunk_jit_stats()
 
 
 def set_batch_limit(limit: int) -> None:
     """Sets the C++ pending-op batch limit before auto-flushing."""
+    global _current_batch_limit
     ensure_registered().set_batch_limit(limit)
+    _current_batch_limit = limit
 
 
 atexit.register(disconnect)

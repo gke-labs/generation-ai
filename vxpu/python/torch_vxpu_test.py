@@ -137,6 +137,7 @@ def _run_in_subprocess() -> int:
             self.unimplemented_stream: bool = False
             self.drop_on_sync: bool = False
             self.fail_create_session: bool = False
+            self.fail_define_function: bool = False
             self.save_requests: list[worker_pb2.SaveModelWeightsRequest] = []
             self.saved_tensors: list[dict[str, torch.Tensor]] = []
 
@@ -226,6 +227,8 @@ def _run_in_subprocess() -> int:
             self.define_calls += 1
             self.define_compiles.append(bool(request.compile))
             self.define_requests.append(request)
+            if self.fail_define_function:
+                context.abort(grpc.StatusCode.INVALID_ARGUMENT, "injected DefineFunction failure")
             return super().DefineFunction(request, context)
 
         def CallFunction(
@@ -2800,6 +2803,292 @@ def _run_in_subprocess() -> int:
                 sess.get_session_stats()
             with self.assertRaisesRegex(RuntimeError, "no active vxpu session"):
                 torch_vxpu.worker_stats()
+
+        def test_chunk_jit_mlp_promotion_parity_and_handle_stability(self) -> None:
+            import gc
+
+            class _DeepBlock(nn.Module):
+                def __init__(self, dim: int) -> None:
+                    super().__init__()
+                    self.layers = nn.ModuleList(
+                        [
+                            nn.Sequential(
+                                nn.LayerNorm(dim),
+                                nn.Linear(dim, dim * 2),
+                                nn.GELU(),
+                                nn.Linear(dim * 2, dim),
+                            )
+                            for _ in range(3)
+                        ]
+                    )
+
+                def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                    h = x
+                    mid = x
+                    for idx, layer in enumerate(self.layers):
+                        h = h + layer(h)
+                        if idx == 1:
+                            mid = h
+                    return h, mid
+
+            seed_fn: Any = getattr(torch, "manual_seed")
+            seed_fn(42)
+            ref_model = _DeepBlock(16).eval()
+            vx_model = _DeepBlock(16).eval()
+            vx_model.load_state_dict(ref_model.state_dict())
+
+            inputs_cpu = [torch.randn(4, 16) for _ in range(4)]
+            with torch.no_grad():
+                refs = [ref_model(inp) for inp in inputs_cpu]
+
+            with torch_vxpu.connect(self.addr, device="cpu", chunk_jit=True) as sess:
+                self.assertTrue(sess.chunk_jit_enabled)
+                vx_model.to("vxpu")
+                inputs_vx = [inp.to("vxpu") for inp in inputs_cpu]
+                torch_vxpu.synchronize()
+                self.servicer.reset_counts()
+                torch_vxpu.reset_stats()
+
+                with torch.no_grad():
+                    # Call 1: runs eagerly via StreamRunOpsBatch.
+                    out1, mid1 = vx_model(inputs_vx[0])
+                    out1_cpu, mid1_cpu = out1.cpu(), mid1.cpu()
+                    torch.testing.assert_close(out1_cpu, refs[0][0], atol=1e-4, rtol=1e-4)
+                    torch.testing.assert_close(mid1_cpu, refs[0][1], atol=1e-4, rtol=1e-4)
+                    st1 = torch_vxpu.stats()
+                    self.assertEqual(st1["chunk_jit_compiles"], 0)
+                    self.assertEqual(st1["chunk_jit_hits"], 0)
+                    self.assertEqual(st1["chunk_jit_ops_elided"], 0)
+                    self.assertEqual(self.servicer.define_calls, 0)
+                    self.assertGreaterEqual(self.servicer.stream_frame_counts.get("run_ops_batch", 0), 1)
+                    self.assertEqual(self.servicer.stream_frame_counts.get("call_function", 0), 0)
+                    del out1, mid1
+                    gc.collect()
+                    sess.flush_frees()
+                    baseline_tensors = sess.get_session_stats().live_tensors
+
+                    # Call 2: compiles once via DefineFunction(compile=True) and runs 1 StreamCallFunction.
+                    batch_before_2 = self.servicer.stream_frame_counts.get("run_ops_batch", 0)
+                    out2, mid2 = vx_model(inputs_vx[1])
+                    out2_cpu, mid2_cpu = out2.cpu(), mid2.cpu()
+                    torch.testing.assert_close(out2_cpu, refs[1][0], atol=1e-4, rtol=1e-4)
+                    torch.testing.assert_close(mid2_cpu, refs[1][1], atol=1e-4, rtol=1e-4)
+                    st2 = torch_vxpu.stats()
+                    self.assertEqual(st2["chunk_jit_compiles"], 1)
+                    self.assertEqual(st2["chunk_jit_hits"], 0)
+                    self.assertGreater(st2["chunk_jit_ops_elided"], 0)
+                    self.assertEqual(st2["chunk_jit_fallbacks"], 0)
+                    self.assertEqual(self.servicer.define_calls, 1)
+                    self.assertEqual(self.servicer.define_compiles, [True])
+                    self.assertEqual(self.servicer.stream_frame_counts.get("run_ops_batch", 0), batch_before_2)
+                    self.assertEqual(self.servicer.stream_frame_counts.get("call_function", 0), 1)
+                    del out2, mid2
+                    gc.collect()
+                    sess.flush_frees()
+
+                    # Call 3 & 4: hit the cached DefineFunction with zero new compiles or op batches.
+                    ops_elided_prev = st2["chunk_jit_ops_elided"]
+                    for call_idx, inp_vx in enumerate(inputs_vx[2:], start=2):
+                        out_k, mid_k = vx_model(inp_vx)
+                        out_k_cpu, mid_k_cpu = out_k.cpu(), mid_k.cpu()
+                        torch.testing.assert_close(out_k_cpu, refs[call_idx][0], atol=1e-4, rtol=1e-4)
+                        torch.testing.assert_close(mid_k_cpu, refs[call_idx][1], atol=1e-4, rtol=1e-4)
+                        del out_k, mid_k
+                        gc.collect()
+                        sess.flush_frees()
+                        st_k = torch_vxpu.stats()
+                        self.assertEqual(st_k["chunk_jit_compiles"], 1)
+                        self.assertEqual(st_k["chunk_jit_hits"], call_idx - 1)
+                        self.assertGreater(st_k["chunk_jit_ops_elided"], ops_elided_prev)
+                        ops_elided_prev = st_k["chunk_jit_ops_elided"]
+                        ws = sess.get_session_stats()
+                        self.assertEqual(ws.live_tensors, baseline_tensors)
+                        self.assertEqual(ws.live_functions, 1)
+
+                    self.assertEqual(self.servicer.define_calls, 1)
+                    self.assertEqual(self.servicer.stream_frame_counts.get("run_ops_batch", 0), batch_before_2)
+                    self.assertEqual(self.servicer.stream_frame_counts.get("call_function", 0), 3)
+
+        def test_chunk_jit_tiny_llama_static_cache_prefill_parity(self) -> None:
+            import gc
+            from transformers import LlamaConfig, LlamaForCausalLM, StaticCache
+
+            seed_fn: Any = getattr(torch, "manual_seed")
+            seed_fn(7)
+            cfg: Any = LlamaConfig(
+                vocab_size=32,
+                hidden_size=32,
+                intermediate_size=64,
+                num_hidden_layers=2,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                max_position_embeddings=32,
+                pad_token_id=0,
+                eos_token_id=31,
+            )
+            ref_mod: Any = LlamaForCausalLM(cfg)
+            ref: Any = ref_mod.to(dtype=torch.float32).eval()
+            vx_mod: Any = LlamaForCausalLM(cfg)
+            vx: Any = vx_mod.to(dtype=torch.float32).eval()
+            vx.load_state_dict(ref.state_dict())
+
+            prompts_cpu = [
+                torch.tensor([[1, 5, 9, 13]], dtype=torch.long),
+                torch.tensor([[2, 6, 10, 14]], dtype=torch.long),
+                torch.tensor([[3, 7, 11, 15]], dtype=torch.long),
+            ]
+            cache_pos_cpu = torch.arange(4, dtype=torch.long)
+
+            def _cache_kv(cache: Any) -> list[tuple[torch.Tensor, torch.Tensor]]:
+                pairs: list[tuple[torch.Tensor, torch.Tensor]] = []
+                for layer in cache.layers:
+                    pairs.append((layer.keys.detach().cpu().clone(), layer.values.detach().cpu().clone()))
+                return pairs
+
+            ref_logits: list[torch.Tensor] = []
+            ref_kvs: list[list[tuple[torch.Tensor, torch.Tensor]]] = []
+            with torch.no_grad():
+                for prompt in prompts_cpu:
+                    ref_cache: Any = StaticCache(config=cfg, max_cache_len=16)
+                    out = ref(
+                        input_ids=prompt,
+                        cache_position=cache_pos_cpu,
+                        past_key_values=ref_cache,
+                        use_cache=True,
+                    )
+                    ref_logits.append(out.logits.detach().clone())
+                    ref_kvs.append(_cache_kv(ref_cache))
+
+            with torch_vxpu.connect(self.addr, device="cpu", chunk_jit=True, timeout=120.0) as sess:
+                vx.to("vxpu")
+                prompts_vx = [p.to("vxpu") for p in prompts_cpu]
+                cache_pos_vx = cache_pos_cpu.to("vxpu")
+                # Pre-allocate StaticCache on vxpu by running a warmup allocation or direct initialization.
+                vx_cache: Any = StaticCache(config=cfg, max_cache_len=16)
+                with torch.no_grad():
+                    # Initialize StaticCache lazy layer buffers once before measuring steady-state prefill.
+                    _ = vx(
+                        input_ids=prompts_vx[0],
+                        cache_position=cache_pos_vx,
+                        past_key_values=vx_cache,
+                        use_cache=True,
+                    ).logits.cpu()
+                    gc.collect()
+                    sess.flush_frees()
+                    self.servicer.reset_counts()
+                    torch_vxpu.reset_stats()
+                    baseline_tensors = sess.get_session_stats().live_tensors
+
+                    for idx, prompt_vx in enumerate(prompts_vx):
+                        vx_cache.reset()
+                        out_vx = vx(
+                            input_ids=prompt_vx,
+                            cache_position=cache_pos_vx,
+                            past_key_values=vx_cache,
+                            use_cache=True,
+                        )
+                        logits_cpu = out_vx.logits.cpu()
+                        torch.testing.assert_close(logits_cpu, ref_logits[idx], atol=1e-4, rtol=1e-4)
+                        vx_kv = _cache_kv(vx_cache)
+                        for (vk, vv), (rk, rv) in zip(vx_kv, ref_kvs[idx], strict=True):
+                            torch.testing.assert_close(vk[:, :, :4, :], rk[:, :, :4, :], atol=1e-4, rtol=1e-4)
+                            torch.testing.assert_close(vv[:, :, :4, :], rv[:, :, :4, :], atol=1e-4, rtol=1e-4)
+                        del out_vx
+                        gc.collect()
+                        sess.flush_frees()
+
+                        st = torch_vxpu.stats()
+                        if idx == 0:
+                            self.assertEqual(st["chunk_jit_compiles"], 0)
+                        elif idx == 1:
+                            self.assertGreaterEqual(st["chunk_jit_compiles"], 1)
+                        else:
+                            self.assertGreaterEqual(st["chunk_jit_hits"], 1)
+                            self.assertGreater(st["chunk_jit_ops_elided"], 0)
+                            self.assertEqual(sess.get_session_stats().live_tensors, baseline_tensors)
+
+        def test_chunk_jit_lru_eviction_fallback_and_set_chunk_jit(self) -> None:
+            import gc
+
+            def _work(x: torch.Tensor, scale: float) -> torch.Tensor:
+                y = x
+                for _ in range(10):
+                    y = (y * scale) + 0.1
+                return y
+
+            # 1. Verify LRU eviction frees evicted DefineFunction handles cleanly.
+            with torch_vxpu.connect(
+                self.addr,
+                device="cpu",
+                chunk_jit=True,
+                chunk_jit_min_ops=8,
+                chunk_jit_cache_size=1,
+            ) as sess:
+                x1 = torch.ones((4, 4), device="vxpu")
+                x2 = torch.ones((4, 4), device="vxpu")
+                torch_vxpu.synchronize()
+                torch_vxpu.reset_stats()
+
+                for _ in range(2):
+                    torch.testing.assert_close(_work(x1, 1.05).cpu(), _work(torch.ones((4, 4)), 1.05))
+                gc.collect()
+                sess.flush_frees()
+                self.assertEqual(torch_vxpu.stats()["chunk_jit_compiles"], 1)
+                self.assertEqual(sess.get_session_stats().live_functions, 1)
+
+                # Different literal scale produces a second trace key and evicts the first.
+                for _ in range(2):
+                    torch.testing.assert_close(_work(x2, 1.15).cpu(), _work(torch.ones((4, 4)), 1.15))
+                gc.collect()
+                sess.flush_frees()
+                self.assertEqual(torch_vxpu.stats()["chunk_jit_compiles"], 2)
+                self.assertEqual(sess.get_session_stats().live_functions, 1)
+
+            # 2. Verify graceful fallback to StreamRunOpsBatch when DefineFunction fails.
+            self.servicer.fail_define_function = True
+            try:
+                with torch_vxpu.connect(
+                    self.addr,
+                    device="cpu",
+                    chunk_jit=True,
+                    chunk_jit_min_ops=8,
+                ) as sess:
+                    x = torch.ones((4, 4), device="vxpu")
+                    torch_vxpu.synchronize()
+                    self.servicer.reset_counts()
+                    torch_vxpu.reset_stats()
+                    expected = _work(torch.ones((4, 4)), 1.05)
+
+                    for _ in range(3):
+                        torch.testing.assert_close(_work(x, 1.05).cpu(), expected, atol=1e-4, rtol=1e-4)
+
+                    st = torch_vxpu.stats()
+                    self.assertEqual(st["chunk_jit_compiles"], 0)
+                    self.assertEqual(st["chunk_jit_hits"], 0)
+                    self.assertEqual(st["chunk_jit_fallbacks"], 1)
+                    # Call 2 attempted DefineFunction once; Call 3 skipped retrying the failed key.
+                    self.assertEqual(self.servicer.define_calls, 1)
+                    self.assertEqual(self.servicer.stream_frame_counts.get("call_function", 0), 0)
+                    self.assertGreaterEqual(self.servicer.stream_frame_counts.get("run_ops_batch", 0), 3)
+            finally:
+                self.servicer.fail_define_function = False
+
+            # 3. Verify set_chunk_jit() before connect() and runtime toggle behavior.
+            torch_vxpu.set_chunk_jit(True, batch_limit=4096, min_ops=8, cache_size=4)
+            try:
+                with torch_vxpu.connect(self.addr, device="cpu") as sess:
+                    self.assertTrue(sess.chunk_jit_enabled)
+                    torch_vxpu.set_chunk_jit(False)
+                    self.assertFalse(sess.chunk_jit_enabled)
+                    torch_vxpu.set_chunk_jit(True)
+                    self.assertTrue(sess.chunk_jit_enabled)
+            finally:
+                torch_vxpu.set_chunk_jit(False)
+
+            with torch_vxpu.connect(self.addr, device="cpu") as sess:
+                self.assertFalse(sess.chunk_jit_enabled)
+                with self.assertRaisesRegex(RuntimeError, "cannot enable chunk_jit"):
+                    torch_vxpu.set_chunk_jit(True)
 
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(_IsolatedSuite)
     result = unittest.TextTestRunner(verbosity=2).run(suite)
