@@ -3180,6 +3180,10 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("fill_.Scalar", &vxpu_fill_scalar);
   m.impl("zero_", &vxpu_zero_);
   m.impl("_local_scalar_dense", &vxpu_local_scalar_dense);
+  // Route convolution ops directly to vxpu_fallback before CompositeExplicitAutograd
+  // delegates them to the unimplemented *_overrideable stubs.
+  m.impl("convolution", torch::CppFunction::makeFromBoxedFunction<&vxpu_fallback>());
+  m.impl("convolution_backward", torch::CppFunction::makeFromBoxedFunction<&vxpu_fallback>());
 }
 
 TORCH_LIBRARY_IMPL(_, PrivateUse1, m) {
