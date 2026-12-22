@@ -42,11 +42,17 @@ type Importer struct {
 	hfEndpoint string
 	hfToken    string
 	client     *http.Client
+	// concurrency is the maximum number of files ImportRepo downloads at once.
+	concurrency int
 
 	mu     sync.Mutex
 	jobs   map[string]*job    // by sha
 	failed map[string]failure // last failed import by sha, for failureTTL
 }
+
+// defaultImportConcurrency is the maximum number of files ImportRepo downloads
+// at once.
+const defaultImportConcurrency = 8
 
 type job struct {
 	url  string
@@ -79,14 +85,16 @@ func New(store blobstore.Store, hfEndpoint string) *Importer {
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.ResponseHeaderTimeout = 60 * time.Second
+	transport.MaxIdleConnsPerHost = defaultImportConcurrency * 2
 	return &Importer{
 		store:      store,
 		hfEndpoint: strings.TrimSuffix(hfEndpoint, "/"),
 		hfToken:    os.Getenv("HF_TOKEN"),
 		// No overall timeout (multi-GB downloads); a stalled body is
 		// caught by the per-job progress watchdog in fetch.
-		client: &http.Client{Transport: transport},
-		jobs:   map[string]*job{},
+		client:      &http.Client{Transport: transport},
+		concurrency: defaultImportConcurrency,
+		jobs:        map[string]*job{},
 	}
 }
 
@@ -400,46 +408,116 @@ type Progress struct {
 	BytesImported             int64
 }
 
-// ImportRepo brings every file of a Hub repository revision into the
-// store and returns the imported files with their digests. LFS files
-// are fetched by their published sha256 and verified; other files
-// (configs, tokenizers) are hashed as they stream. report, if set, is
-// called after each file.
+// ImportRepo downloads every file of a Hub repository revision into the
+// store and returns the imported files in the order ListRepo returns
+// them. It downloads files concurrently with a bounded worker pool.
+// ImportRepo fetches LFS files by their published sha256 and verifies
+// the digest. It hashes non-LFS files, such as configs and tokenizers,
+// as they stream. When report is non-nil, ImportRepo calls it serially
+// after each file completes.
 func (im *Importer) ImportRepo(ctx context.Context, repo, revision string, report func(Progress)) (string, []File, error) {
 	commit, files, err := im.ListRepo(ctx, repo, revision)
 	if err != nil {
 		return "", nil, err
 	}
-	var out []File
-	prog := Progress{FilesTotal: len(files)}
-	for _, f := range files {
-		sha := f.SHA256
-		var n int64
-		if sha != "" {
-			if _, err := im.EnsureBlob(ctx, sha, f.URL); err != nil {
-				return commit, out, err
-			}
-			var err error
-			if n, err = im.WaitFor(ctx, sha, f.URL); err != nil {
-				return commit, out, fmt.Errorf("%s: %w", f.Path, err)
-			}
-		} else {
-			got, fetched, err := im.fetch(ctx, "", f.URL)
-			if err != nil {
-				return commit, out, fmt.Errorf("%s: %w", f.Path, err)
-			}
-			sha, n = got, fetched
+	if len(files) == 0 {
+		return commit, nil, nil
+	}
+
+	workers := im.concurrency
+	if workers <= 0 {
+		workers = defaultImportConcurrency
+	}
+	if workers > len(files) {
+		workers = len(files)
+	}
+
+	workCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	out := make([]File, len(files))
+	var (
+		nextIdx  atomic.Int64
+		progMu   sync.Mutex
+		prog     = Progress{FilesTotal: len(files)}
+		errMu    sync.Mutex
+		firstErr error
+		wg       sync.WaitGroup
+	)
+	recordErr := func(err error) {
+		errMu.Lock()
+		if firstErr == nil {
+			firstErr = err
 		}
-		prog.BytesImported += n
-		size := f.Size
-		if size == 0 {
-			size = n
-		}
-		out = append(out, File{Path: f.Path, SHA256: sha, Size: size})
-		prog.FilesImported++
-		if report != nil {
-			report(prog)
-		}
+		errMu.Unlock()
+		cancel()
+	}
+
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for {
+				if workCtx.Err() != nil {
+					return
+				}
+				i := int(nextIdx.Add(1) - 1)
+				if i >= len(files) {
+					return
+				}
+				file, n, err := im.importFile(workCtx, files[i])
+				if err != nil {
+					recordErr(err)
+					return
+				}
+				out[i] = file
+				progMu.Lock()
+				if workCtx.Err() == nil {
+					prog.BytesImported += n
+					prog.FilesImported++
+					if report != nil {
+						report(prog)
+					}
+				}
+				progMu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+
+	if firstErr != nil {
+		return commit, nil, firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		return commit, nil, err
 	}
 	return commit, out, nil
+}
+
+func (im *Importer) importFile(ctx context.Context, f HubFile) (File, int64, error) {
+	if err := ctx.Err(); err != nil {
+		return File{}, 0, err
+	}
+	sha := f.SHA256
+	var n int64
+	if sha != "" {
+		if _, err := im.EnsureBlob(ctx, sha, f.URL); err != nil {
+			return File{}, 0, fmt.Errorf("%s: %w", f.Path, err)
+		}
+		var err error
+		if n, err = im.WaitFor(ctx, sha, f.URL); err != nil {
+			return File{}, 0, fmt.Errorf("%s: %w", f.Path, err)
+		}
+	} else {
+		got, fetched, err := im.fetch(ctx, "", f.URL)
+		if err != nil {
+			return File{}, 0, fmt.Errorf("%s: %w", f.Path, err)
+		}
+		sha, n = got, fetched
+	}
+	size := f.Size
+	if size == 0 {
+		size = n
+	}
+	return File{Path: f.Path, SHA256: sha, Size: size}, n, nil
 }
