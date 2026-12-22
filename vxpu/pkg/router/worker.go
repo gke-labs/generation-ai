@@ -1082,6 +1082,14 @@ func (s *Server) CallFunction(ctx context.Context, req *pb.CallFunctionRequest) 
 	})
 }
 
+// CallFunctionLoop forwards an iterative function loop invocation directly to
+// the session's backend worker.
+func (s *Server) CallFunctionLoop(ctx context.Context, req *pb.CallFunctionLoopRequest) (*pb.CallFunctionLoopResponse, error) {
+	return forwardSessionRPC(ctx, s, req.GetSessionId(), req, func(r *pb.CallFunctionLoopRequest, sid string) { r.SessionId = sid }, false, func(c pb.TensorWorkerClient, r *pb.CallFunctionLoopRequest) (*pb.CallFunctionLoopResponse, error) {
+		return c.CallFunctionLoop(ctx, r)
+	})
+}
+
 // FreeFunctions forwards function handle release directly to the session's backend worker.
 func (s *Server) FreeFunctions(ctx context.Context, req *pb.FreeFunctionsRequest) (*pb.FreeFunctionsResponse, error) {
 	return forwardSessionRPC(ctx, s, req.GetSessionId(), req, func(r *pb.FreeFunctionsRequest, sid string) { r.SessionId = sid }, true, func(c pb.TensorWorkerClient, r *pb.FreeFunctionsRequest) (*pb.FreeFunctionsResponse, error) {

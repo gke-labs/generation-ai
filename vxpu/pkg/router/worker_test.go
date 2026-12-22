@@ -90,6 +90,7 @@ type fakeTensorWorker struct {
 	onLoadWeights    func(*pb.LoadModelWeightsRequest, func() uint64) (*pb.LoadModelWeightsResponse, error)
 	freeTensorCalls  []*pb.FreeTensorsRequest
 	definedReqs      []*pb.DefineFunctionRequest
+	callLoopCalls    []*pb.CallFunctionLoopRequest
 }
 
 func newFakeTensorWorker() *fakeTensorWorker {
@@ -684,6 +685,42 @@ func (w *fakeTensorWorker) CallFunction(_ context.Context, req *pb.CallFunctionR
 		return nil, status.Errorf(codes.NotFound, "session %q not found", req.GetSessionId())
 	}
 	return nil, status.Errorf(codes.NotFound, "function handle %d not found", req.GetHandle())
+}
+
+func (w *fakeTensorWorker) CallFunctionLoop(_ context.Context, req *pb.CallFunctionLoopRequest) (*pb.CallFunctionLoopResponse, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if err := w.recordCallLocked("CallFunctionLoop"); err != nil {
+		return nil, err
+	}
+	sess, ok := w.sessions[req.GetSessionId()]
+	if !ok {
+		return nil, status.Errorf(codes.NotFound, "session %q not found", req.GetSessionId())
+	}
+	w.callLoopCalls = append(w.callLoopCalls, proto.CloneOf(req))
+	sess.nextHandle++
+	outHandle := sess.nextHandle
+	sess.tensors[outHandle] = fakeTensor{shape: []int64{1}, dtype: "float32"}
+	collected := make([]*pb.TensorMeta, 0, len(req.GetCollectOutputIndices()))
+	for range req.GetCollectOutputIndices() {
+		sess.nextHandle++
+		ch := sess.nextHandle
+		sess.tensors[ch] = fakeTensor{shape: []int64{int64(req.GetMaxIterations()), 1}, dtype: "float32"}
+		collected = append(collected, &pb.TensorMeta{
+			Handle: ch,
+			Shape:  []int64{int64(req.GetMaxIterations()), 1},
+			Dtype:  "float32",
+		})
+	}
+	return &pb.CallFunctionLoopResponse{
+		IterationsRun: req.GetMaxIterations(),
+		Outputs: []*pb.TensorMeta{{
+			Handle: outHandle,
+			Shape:  []int64{1},
+			Dtype:  "float32",
+		}},
+		CollectedOutputs: collected,
+	}, nil
 }
 
 func (w *fakeTensorWorker) FreeFunctions(_ context.Context, req *pb.FreeFunctionsRequest) (*pb.FreeFunctionsResponse, error) {
@@ -2058,6 +2095,53 @@ func TestTensorWorker_EndToEnd_FakeAgentAndWorker(t *testing.T) {
 		t.Fatalf("forwarded Sync wait flags = %v, want [nil, false]", gotSyncWaits)
 	}
 
+	// Verify CallFunctionLoop forwards request fields, returns response, and touches session activity.
+	sessBeforeLoop, ok := routerSrv.workerSessions.Get(sid)
+	if !ok {
+		t.Fatalf("expected tracked session %q", sid)
+	}
+	staleUnixNano := time.Now().Add(-time.Minute).UnixNano()
+	sessBeforeLoop.lastUsedUnixNano.Store(staleUnixNano)
+	stopIdx := uint32(1)
+	loopResp, err := client.CallFunctionLoop(ctx, &pb.CallFunctionLoopRequest{
+		SessionId:            sid,
+		FunctionHandle:       7,
+		InputHandles:         []uint64{sumHandle},
+		MaxIterations:        4,
+		LoopCarried:          []*pb.LoopCarriedBinding{{OutputIndex: 0, InputIndex: 0}},
+		CollectOutputIndices: []uint32{0},
+		StopOutputIndex:      &stopIdx,
+		StopCheckInterval:    2,
+		FreeHandles:          []uint64{99},
+	})
+	if err != nil {
+		t.Fatalf("CallFunctionLoop: %v", err)
+	}
+	if loopResp.GetIterationsRun() != 4 || len(loopResp.GetOutputs()) != 1 || len(loopResp.GetCollectedOutputs()) != 1 {
+		t.Fatalf("CallFunctionLoop = %+v, want iterations_run=4, 1 output, 1 collected", loopResp)
+	}
+	worker.mu.Lock()
+	var gotLoopReq *pb.CallFunctionLoopRequest
+	if len(worker.callLoopCalls) == 1 {
+		gotLoopReq = worker.callLoopCalls[0]
+	}
+	worker.mu.Unlock()
+	if gotLoopReq == nil || gotLoopReq.GetFunctionHandle() != 7 || gotLoopReq.GetMaxIterations() != 4 || gotLoopReq.GetStopOutputIndex() != 1 || gotLoopReq.GetStopCheckInterval() != 2 {
+		t.Fatalf("forwarded CallFunctionLoop request = %+v, want handle=7 max_iterations=4 stop=1 interval=2", gotLoopReq)
+	}
+	if gotLastUsed := sessBeforeLoop.lastUsedUnixNano.Load(); gotLastUsed <= staleUnixNano {
+		t.Fatalf("expected CallFunctionLoop to touch session lastUsedUnixNano (%d <= %d)", gotLastUsed, staleUnixNano)
+	}
+	if _, err := client.FreeTensors(ctx, &pb.FreeTensorsRequest{
+		SessionId: sid,
+		Handles: []uint64{
+			loopResp.GetOutputs()[0].GetHandle(),
+			loopResp.GetCollectedOutputs()[0].GetHandle(),
+		},
+	}); err != nil {
+		t.Fatalf("FreeTensors(CallFunctionLoop outputs): %v", err)
+	}
+
 	// Verify callee errors pass through directly with one attempt (no retries).
 	for _, tc := range []struct {
 		method string
@@ -2097,6 +2181,10 @@ func TestTensorWorker_EndToEnd_FakeAgentAndWorker(t *testing.T) {
 		}},
 		{"CallFunction", func() error {
 			_, err := client.CallFunction(ctx, &pb.CallFunctionRequest{SessionId: sid, Handle: 1})
+			return err
+		}},
+		{"CallFunctionLoop", func() error {
+			_, err := client.CallFunctionLoop(ctx, &pb.CallFunctionLoopRequest{SessionId: sid, FunctionHandle: 1, MaxIterations: 1})
 			return err
 		}},
 		{"FreeFunctions", func() error {
@@ -2163,6 +2251,9 @@ func TestTensorWorker_EndToEnd_FakeAgentAndWorker(t *testing.T) {
 		if _, err := client.CallFunction(ctx, &pb.CallFunctionRequest{SessionId: badSID}); status.Code(err) != codes.NotFound {
 			t.Errorf("CallFunction(%q) code = %v, want NotFound", badSID, status.Code(err))
 		}
+		if _, err := client.CallFunctionLoop(ctx, &pb.CallFunctionLoopRequest{SessionId: badSID}); status.Code(err) != codes.NotFound {
+			t.Errorf("CallFunctionLoop(%q) code = %v, want NotFound", badSID, status.Code(err))
+		}
 		if _, err := client.FreeFunctions(ctx, &pb.FreeFunctionsRequest{SessionId: badSID}); status.Code(err) != codes.NotFound {
 			t.Errorf("FreeFunctions(%q) code = %v, want NotFound", badSID, status.Code(err))
 		}
@@ -2191,6 +2282,9 @@ func TestTensorWorker_EndToEnd_FakeAgentAndWorker(t *testing.T) {
 	}
 	if _, err := client.CallFunction(ctx, &pb.CallFunctionRequest{}); status.Code(err) != codes.InvalidArgument {
 		t.Errorf("CallFunction(empty) code = %v, want InvalidArgument", status.Code(err))
+	}
+	if _, err := client.CallFunctionLoop(ctx, &pb.CallFunctionLoopRequest{}); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("CallFunctionLoop(empty) code = %v, want InvalidArgument", status.Code(err))
 	}
 	if _, err := client.FreeFunctions(ctx, &pb.FreeFunctionsRequest{}); status.Code(err) != codes.InvalidArgument {
 		t.Errorf("FreeFunctions(empty) code = %v, want InvalidArgument", status.Code(err))
