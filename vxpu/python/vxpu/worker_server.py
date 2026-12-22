@@ -285,13 +285,22 @@ class _OpTraits:
     may_alias: bool
 
 
+def _schema_target(op_fn: Callable[..., object]) -> Callable[..., object]:
+    """Maps a TPU fallback callable back to its canonical ATen operator for schema inspection."""
+    canonical = torchtpu_runtime.fallback_op_name(op_fn)
+    if canonical is not None:
+        return resolve_op(canonical)
+    return op_fn
+
+
 @functools.lru_cache(maxsize=512)
 def _inspect_op(op_name: str, op_fn: Callable[..., object]) -> _OpTraits:
+    target = _schema_target(op_fn)
     overloads: list[_OpOverload] = (
-        [op_fn]
-        if _is_op_overload(op_fn)
-        else [ov for n in op_fn.overloads() if _is_op_overload(ov := getattr(op_fn, n, None))]
-        if _is_op_packet(op_fn)
+        [target]
+        if _is_op_overload(target)
+        else [ov for n in target.overloads() if _is_op_overload(ov := getattr(target, n, None))]
+        if _is_op_packet(target)
         else []
     )
     if not overloads:
@@ -375,9 +384,21 @@ def resolve_aten_op(op_name: str) -> Callable[..., object]:
     return _resolve_op_in_namespaces(op_name, ("aten",))
 
 
-def resolve_op(op_name: str) -> Callable[..., object]:
-    """Resolves an operator under torch.ops.aten or torch.ops.vxpu."""
-    return _resolve_op_in_namespaces(op_name, _ALLOWED_OP_NAMESPACES)
+def resolve_op(
+    op_name: str,
+    device: torch.device | None = None,
+) -> Callable[..., object]:
+    """Resolves an operator under torch.ops.aten or torch.ops.vxpu.
+
+    When device targets a TPU, returns any registered TorchTPU decomposition
+    fallback for op_name after validating that the canonical operator exists.
+    """
+    resolved = _resolve_op_in_namespaces(op_name, _ALLOWED_OP_NAMESPACES)
+    if device is not None and device.type == "tpu":
+        fallback = torchtpu_runtime.fallback_op(op_name)
+        if fallback is not None:
+            return fallback
+    return resolved
 
 
 def tensor_to_bytes(tensor: torch.Tensor) -> bytes:
@@ -490,12 +511,13 @@ def _candidate_schemas(
     args: Sequence[object],
     kwargs: Mapping[str, object],
 ) -> list[_FunctionSchema]:
-    if _is_op_overload(op_fn):
-        return [_get_op_schema(op_fn)]
-    if _is_op_packet(op_fn):
+    target = _schema_target(op_fn)
+    if _is_op_overload(target):
+        return [_get_op_schema(target)]
+    if _is_op_packet(target):
         all_schemas: list[_FunctionSchema] = []
-        for ov_name in op_fn.overloads():
-            ov: object = getattr(op_fn, ov_name, None)
+        for ov_name in target.overloads():
+            ov: object = getattr(target, ov_name, None)
             if _is_op_overload(ov):
                 all_schemas.append(_get_op_schema(ov))
         matched = [s for s in all_schemas if _schema_matches_call(s, args, kwargs)]
@@ -2621,7 +2643,7 @@ def _prepare_stream_op(
         op_name = op_req.op
         if not op_name:
             raise ValueError("op is required")
-        op_fn = resolve_op(op_name)
+        op_fn = resolve_op(op_name, device)
         traits = _inspect_op(op_name, op_fn)
     else:
         raise ValueError("StreamRunOp requires op_id or op")
@@ -2655,7 +2677,7 @@ def _prepare_op(
     """Resolves and validates one RunOp or BatchOp outside the session lock."""
     if not op_name:
         raise ValueError("op is required")
-    op_fn = resolve_op(op_name)
+    op_fn = resolve_op(op_name, device)
     traits = _inspect_op(op_name, op_fn)
     compiled_args, compiled_kwargs, ordered_inputs, mutated_handles, is_mutating = (
         _prepare_run_op_args(args, kwargs, traits, device)
@@ -2882,14 +2904,15 @@ def _compiled_candidate_schemas(
     compiled_kwargs: tuple[tuple[str, _CompiledArg], ...],
 ) -> list[_FunctionSchema]:
     """Returns candidate ATen schemas matching compiled call arity, kwargs, and container shape."""
-    if _is_op_overload(op_fn):
-        return [_get_op_schema(op_fn)]
-    if not _is_op_packet(op_fn):
+    target = _schema_target(op_fn)
+    if _is_op_overload(target):
+        return [_get_op_schema(target)]
+    if not _is_op_packet(target):
         return []
     all_schemas = [
         _get_op_schema(ov)
-        for ov_name in op_fn.overloads()
-        if _is_op_overload(ov := getattr(op_fn, ov_name, None))
+        for ov_name in target.overloads()
+        if _is_op_overload(ov := getattr(target, ov_name, None))
     ]
     kw_names = {k for k, _ in compiled_kwargs}
     matched: list[_FunctionSchema] = []
@@ -3405,7 +3428,7 @@ def _compile_op(
 ) -> _CompiledOp:
     if not op_proto.op:
         raise ValueError(f"op[{op_idx}]: op is required")
-    op_fn = resolve_op(op_proto.op)
+    op_fn = resolve_op(op_proto.op, device)
     try:
         args = tuple(_compile_arg(arg, num_slots, device, used_slots) for arg in op_proto.args)
         kwargs_list: list[tuple[str, _CompiledArg]] = []
@@ -6091,6 +6114,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         self,
         frame: worker_pb2.StreamInternOp,
         interned_ops: dict[int, _InternedOp],
+        device: torch.device,
         cpp_op_table: stream_exec.StreamOpTable | None = None,
     ) -> None:
         op_id = int(frame.op_id)
@@ -6113,7 +6137,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                 f"interned op limit ({_MAX_STREAM_INTERNED_OPS}) exceeded",
             )
         try:
-            op_fn = resolve_op(op_name)
+            op_fn = resolve_op(op_name, device)
         except ValueError as e:
             raise _RPCError(grpc.StatusCode.INVALID_ARGUMENT, str(e)) from e
         except RuntimeError as e:
@@ -6245,7 +6269,9 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                 "open_stream may only be sent as the first frame",
             )
         if kind == "intern_op":
-            self._stream_intern_op(req.intern_op, interned_ops, cpp_op_table_box[0])
+            self._stream_intern_op(
+                req.intern_op, interned_ops, session.device, cpp_op_table_box[0]
+            )
             return None
         if kind == "put_tensor":
             f = req.put_tensor

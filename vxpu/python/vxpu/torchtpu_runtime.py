@@ -20,7 +20,7 @@ and legacy PyTorch/XLA hosts incur zero TorchTPU dependencies at module import
 or runtime.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 import importlib
 import importlib.util
 import logging
@@ -187,3 +187,97 @@ def compile_module(module: torch.nn.Module) -> Callable[..., Any]:
     """Compiles module for TPU execution using TorchTPU's 'tpu' torch.compile backend."""
     _import_torch_tpu()
     return torch.compile(module, backend="tpu")
+
+
+def _prepare_nansum_input(tensor: torch.Tensor) -> torch.Tensor:
+    """Replaces NaN values with zero for floating-point inputs and rejects complex inputs."""
+    if tensor.is_complex():
+        raise RuntimeError("nansum does not support complex inputs")
+    if tensor.is_floating_point():
+        return torch.where(torch.isnan(tensor), torch.zeros_like(tensor), tensor)
+    return tensor
+
+
+def _normalize_nansum_dims(dim: int | Sequence[int] | None) -> list[int] | None:
+    """Normalizes dim into an explicit axis list, or None for a full-tensor reduction."""
+    if dim is None:
+        return None
+    if isinstance(dim, bool):
+        raise TypeError("dim must be an int or sequence of ints, not bool")
+    if isinstance(dim, int):
+        return [dim]
+    dims: list[int] = []
+    for axis in dim:
+        if isinstance(axis, bool):
+            raise TypeError("dim must contain ints, not bool")
+        dims.append(int(axis))
+    return dims or None
+
+
+def tpu_nansum_default(
+    self: torch.Tensor,
+    dim: int | Sequence[int] | None = None,
+    keepdim: bool = False,
+    *,
+    dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """Decomposes aten.nansum.default into TorchTPU-supported reduction ops."""
+    src = _prepare_nansum_input(self)
+    dims = _normalize_nansum_dims(dim)
+    if dims is None:
+        if not keepdim:
+            return torch.sum(src, dtype=dtype)
+        dims = list(range(src.ndim))
+    return torch.sum(src, dim=dims, keepdim=keepdim, dtype=dtype)
+
+
+def tpu_nansum_out(
+    self: torch.Tensor,
+    dim: int | Sequence[int] | None = None,
+    keepdim: bool = False,
+    *,
+    dtype: torch.dtype | None = None,
+    out: torch.Tensor | None,
+) -> torch.Tensor:
+    """Decomposes aten.nansum.out into TorchTPU-supported reduction ops."""
+    if out is None:
+        raise TypeError("out must be a torch.Tensor")
+    src = _prepare_nansum_input(self)
+    dims = _normalize_nansum_dims(dim)
+    if dims is None:
+        dims = list(range(src.ndim))
+    return torch.sum(src, dim=dims, keepdim=keepdim, dtype=dtype, out=out)
+
+
+def tpu_nansum(
+    self: torch.Tensor,
+    dim: int | Sequence[int] | None = None,
+    keepdim: bool = False,
+    *,
+    dtype: torch.dtype | None = None,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Decomposes aten.nansum into TorchTPU-supported reduction ops."""
+    if out is not None:
+        return tpu_nansum_out(self, dim=dim, keepdim=keepdim, dtype=dtype, out=out)
+    return tpu_nansum_default(self, dim=dim, keepdim=keepdim, dtype=dtype)
+
+
+_FALLBACK_OPS: dict[str, Callable[..., object]] = {
+    "aten.nansum": tpu_nansum,
+    "aten.nansum.default": tpu_nansum_default,
+    "aten.nansum.out": tpu_nansum_out,
+}
+_FALLBACK_OP_NAMES: dict[Callable[..., object], str] = {
+    fn: name for name, fn in _FALLBACK_OPS.items()
+}
+
+
+def fallback_op(op_name: str) -> Callable[..., object] | None:
+    """Returns the TPU decomposition callable for op_name, or None for native dispatch."""
+    return _FALLBACK_OPS.get(op_name)
+
+
+def fallback_op_name(op_fn: Callable[..., object]) -> str | None:
+    """Returns the canonical ATen operator name for a TPU fallback callable, or None."""
+    return _FALLBACK_OP_NAMES.get(op_fn)
