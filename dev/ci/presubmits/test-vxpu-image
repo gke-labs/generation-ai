@@ -106,6 +106,30 @@ st = os.stat(loaded)
 assert (st.st_ino, st.st_mtime_ns) == before[loaded], f"prebuilt extension {loaded} was rebuilt at runtime"
 print(f"Prebuilt C++ kernels loaded without compiling: {loaded}")
 '
+
+# Verify torch_vxpu is importable without side effects and its prebuilt _C
+# extension loads from TORCH_EXTENSIONS_DIR without compiling.
+echo "Running the prebuilt-torch_vxpu smoke check in the executor image"
+docker run --rm --entrypoint python vxpu-executor:e2e -c '
+import glob, os, tempfile
+import torch, torch_vxpu
+
+assert not hasattr(torch, "vxpu"), "import torch_vxpu registered torch.vxpu unexpectedly"
+ext_dir = os.environ["TORCH_EXTENSIONS_DIR"]
+prebuilt = sorted(glob.glob(os.path.join(ext_dir, "**", "_torch_vxpu_C*.so"), recursive=True))
+assert prebuilt, f"no prebuilt _torch_vxpu_C .so under {ext_dir}"
+before = {os.path.realpath(p): (os.stat(p).st_ino, os.stat(p).st_mtime_ns) for p in prebuilt}
+leftover = glob.glob(os.path.join(tempfile.gettempdir(), "torch_vxpu_build_*"))
+assert not leftover, f"unexpected temporary torch_vxpu build dirs in tempdir: {leftover}"
+
+ext = torch_vxpu.ensure_registered()
+loaded = os.path.realpath(ext.__file__)
+assert loaded in before, f"loaded extension {loaded} was not in prebuilt set {sorted(before)}"
+st = os.stat(loaded)
+assert (st.st_ino, st.st_mtime_ns) == before[loaded], f"prebuilt extension {loaded} was rebuilt at runtime"
+assert torch.vxpu.is_initialized(), "torch.vxpu was not initialized after ensure_registered()"
+print(f"Prebuilt torch_vxpu loaded without compiling: {loaded}")
+'
 docker run --rm --entrypoint python vxpu-executor:e2e \
   -m unittest -v vxpu.allreduce_test vxpu.rotary_test vxpu.kernels.read.read_test vxpu.kernels_test
 
