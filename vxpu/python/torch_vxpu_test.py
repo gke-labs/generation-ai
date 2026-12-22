@@ -3220,6 +3220,140 @@ def _run_in_subprocess() -> int:
                     c = torch.full((2, 2), 9.0, device="vxpu")
                     self.assertTrue(torch.allclose(c.cpu(), torch.full((2, 2), 9.0)))
 
+        def test_remote_slice_device(self) -> None:
+            from vxpu import remote_pretrained
+
+            cpu_t = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+            with torch_vxpu.connect(self.addr, device="cpu"):
+                vxpu_t = cpu_t.to("vxpu")
+                with remote_pretrained._RemoteSafeOpen(  # pyright: ignore[reportPrivateUsage]
+                    {"cpu_w": cpu_t, "vxpu_w": vxpu_t}
+                ) as sf:
+                    cpu_slice = sf.get_slice("cpu_w")
+                    vxpu_slice = sf.get_slice("vxpu_w")
+                    self.assertEqual(cpu_slice.device, torch.device("cpu"))
+                    self.assertEqual(vxpu_slice.device, torch.device("vxpu:0"))
+                    self.assertEqual(vxpu_slice.get_shape(), [2, 3])
+                    self.assertEqual(vxpu_slice.get_dtype(), "F32")
+
+        def test_chunked_put_and_get_roundtrip_and_cleanup(self) -> None:
+            chunk_bytes = 64
+            samples: list[torch.Tensor] = [
+                torch.arange(35, dtype=torch.float32).reshape(5, 7),
+                torch.arange(65, dtype=torch.bfloat16),
+                torch.arange(15, dtype=torch.int64).reshape(3, 5),
+                (torch.arange(81) % 2 == 0).reshape(9, 9),
+            ]
+            if hasattr(torch, "float8_e4m3fn"):
+                samples.append(
+                    torch.arange(143, dtype=torch.uint8)
+                    .view(torch.float8_e4m3fn)
+                    .reshape(11, 13)
+                )
+
+            def _assert_tensor_bytes_equal(got: torch.Tensor, want: torch.Tensor) -> None:
+                self.assertEqual(list(got.shape), list(want.shape))
+                self.assertEqual(got.dtype, want.dtype)
+                self.assertEqual(
+                    worker_server.tensor_to_bytes(got),
+                    worker_server.tensor_to_bytes(want),
+                )
+
+            for unary_mode in (False, True):
+                self.servicer.unimplemented_stream = unary_mode
+                with (
+                    mock.patch.object(torch_vxpu, "_MAX_TENSOR_CHUNK_BYTES", chunk_bytes),
+                    torch_vxpu.connect(self.addr, device="cpu") as sess,
+                ):
+                    self.assertEqual(sess.using_stream, not unary_mode)
+
+                    for orig in samples:
+                        self.servicer.reset_counts()
+                        remote_t = orig.to("vxpu")
+                        torch_vxpu.synchronize()
+                        self.assertEqual(sess.get_session_stats().live_tensors, 1)
+                        if unary_mode:
+                            self.assertGreater(self.servicer.unary_put_calls, 1)
+                        else:
+                            self.assertGreater(
+                                self.servicer.stream_frame_counts.get("put_tensor", 0), 1
+                            )
+
+                        got = remote_t.cpu()
+                        _assert_tensor_bytes_equal(got, orig)
+                        self.assertEqual(sess.get_session_stats().live_tensors, 1)
+                        if unary_mode:
+                            self.assertGreater(self.servicer.unary_get_calls, 1)
+                        else:
+                            self.assertGreater(
+                                self.servicer.stream_frame_counts.get("get_tensor", 0), 1
+                            )
+
+                        # Non-blocking D2H on a >chunk_bytes tensor falls back cleanly to chunked sync.
+                        nb_dst = torch.empty_like(orig)
+                        nb_dst.copy_(remote_t, non_blocking=True)
+                        torch_vxpu.synchronize()
+                        _assert_tensor_bytes_equal(nb_dst, orig)
+                        self.assertEqual(sess.get_session_stats().live_tensors, 1)
+
+                        # Non-contiguous remote view also round-trips cleanly.
+                        if orig.ndim == 2:
+                            _assert_tensor_bytes_equal(remote_t.t().cpu(), orig.t().contiguous())
+                            gc.collect()
+                            self.assertEqual(sess.get_session_stats().live_tensors, 1)
+
+                        del remote_t
+                        gc.collect()
+                        self.assertEqual(sess.get_session_stats().live_tensors, 0)
+
+                    # Direct _put_tensor / _get_tensor (expected_nbytes=None) round-trips cleanly.
+                    direct_src = samples[0]
+                    h = sess._put_tensor(direct_src)  # pyright: ignore[reportPrivateUsage]
+                    self.assertEqual(sess.get_session_stats().live_tensors, 1)
+                    _assert_tensor_bytes_equal(
+                        sess._get_tensor(h),  # pyright: ignore[reportPrivateUsage]
+                        direct_src,
+                    )
+                    self.assertEqual(sess.get_session_stats().live_tensors, 1)
+                    sess._free_tensors([h])  # pyright: ignore[reportPrivateUsage]
+                    self.assertEqual(sess.get_session_stats().live_tensors, 0)
+
+                    # Mid-upload failure frees flat destination and in-flight chunk handles.
+                    orig_put_single = sess._put_tensor_single  # pyright: ignore[reportPrivateUsage]
+                    put_calls = 0
+
+                    def _fail_second_put(t: torch.Tensor) -> int:
+                        nonlocal put_calls
+                        put_calls += 1
+                        if put_calls == 2:
+                            raise RuntimeError("injected put failure")
+                        return orig_put_single(t)
+
+                    with mock.patch.object(sess, "_put_tensor_single", side_effect=_fail_second_put):
+                        with self.assertRaisesRegex(RuntimeError, "injected put failure"):
+                            sess._put_tensor(direct_src)  # pyright: ignore[reportPrivateUsage]
+                    self.assertEqual(sess.get_session_stats().live_tensors, 0)
+
+                    # Mid-download failure frees flat and slice temporary handles while keeping source.
+                    keep_h = sess._put_tensor(direct_src)  # pyright: ignore[reportPrivateUsage]
+                    self.assertEqual(sess.get_session_stats().live_tensors, 1)
+                    orig_get_single = sess._get_tensor_single  # pyright: ignore[reportPrivateUsage]
+                    get_calls = 0
+
+                    def _fail_second_get(handle: int) -> torch.Tensor:
+                        nonlocal get_calls
+                        get_calls += 1
+                        if get_calls == 2:
+                            raise RuntimeError("injected get failure")
+                        return orig_get_single(handle)
+
+                    with mock.patch.object(sess, "_get_tensor_single", side_effect=_fail_second_get):
+                        with self.assertRaisesRegex(RuntimeError, "injected get failure"):
+                            sess._get_tensor(keep_h)  # pyright: ignore[reportPrivateUsage]
+                    self.assertEqual(sess.get_session_stats().live_tensors, 1)
+                    sess._free_tensors([keep_h])  # pyright: ignore[reportPrivateUsage]
+                    self.assertEqual(sess.get_session_stats().live_tensors, 0)
+
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(_IsolatedSuite)
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     return 0 if result.wasSuccessful() else 1
