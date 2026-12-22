@@ -1,8 +1,131 @@
 # vXPU: run PyTorch models on remote accelerators
 
-vXPU lets you take a PyTorch model, export it on a machine with **no
-GPU, no CUDA, and no downloaded weights**, and run it on a Kubernetes
-cluster that has the accelerators — shipping only a small, portable,
+vXPU runs unmodified PyTorch workloads on remote NVIDIA GPUs and Google
+Cloud TPUs from a CPU-only machine with **no local accelerator and no
+locally downloaded weights**.
+
+vXPU separates logical PyTorch execution from physical accelerator
+execution:
+
+- **Logical layer (`transformers`, `TRL`, `vLLM`, and standard PyTorch
+  code).** Frameworks and user scripts express inference, evaluation,
+  fine-tuning, and reinforcement learning as ordinary PyTorch operations
+  on `device="vxpu"` through the native `PrivateUse1` backend. Callers
+  wrap coarse-grained regions such as prefill, decode steps, and
+  forward, backward, and optimizer steps with `torch.compile`, and
+  coordinate host readbacks with `torch.Event` and `non_blocking=True`
+  copies. Workloads run without a custom export step or a
+  trainer-to-serving weight-sync split.
+- **Physical layer (`vxpu-router`, the Go planner, `TensorWorker`, and
+  `modelstore`).** vXPU receives logical operator graphs through
+  `DefineFunction` and shared read-only weight references through
+  `LoadModelWeights`, then owns physical execution underneath. It
+  targets CUDA through Inductor and CUDA graphs or Cloud TPU through
+  `torch_tpu` and OpenXLA, chooses single-accelerator or
+  multi-accelerator placement and parallelism, selects FP8 and custom-op
+  kernels, caches compiled artifacts across sessions, and manages where
+  large weights live across accelerator HBM, worker host RAM, local
+  disk, and staged `modelstore` blobs.
+
+## PyTorch-first workflow (`torch_vxpu`)
+
+Connect to a remote `vxpu-router` session and place models and tensors
+on `device="vxpu"`. The same client code targets remote NVIDIA GPUs
+(`device="cuda"`), Cloud TPUs (`device="tpu"`), or the worker's
+configured default device (`device=""`).
+
+```python
+import torch
+import torch_vxpu
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+with torch_vxpu.connect(device="cuda"):  # or device="tpu", or device=""
+    model = AutoModelForCausalLM.from_pretrained(
+        "Qwen/Qwen2.5-0.5B-Instruct",
+        dtype=torch.bfloat16,
+        device_map="vxpu",
+    )
+    tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen2.5-0.5B-Instruct")
+    inputs = tokenizer("Is the sky blue?", return_tensors="pt").to("vxpu")
+    out = model.generate(
+        **inputs,
+        max_new_tokens=30,
+        cache_implementation="static",
+    )
+    print(tokenizer.batch_decode(out.cpu(), skip_special_tokens=True)[0])
+```
+
+Training and reinforcement-learning loops use the same session, standard
+`torch.compile`, and direct worker-to-`modelstore` checkpoint
+publishing.
+
+```python
+import torch
+import torch_vxpu
+
+with torch_vxpu.connect(device="cuda"):
+    model = torch.nn.Sequential(
+        torch.nn.Linear(1024, 1024),
+        torch.nn.SiLU(),
+        torch.nn.Linear(1024, 1024),
+    ).to("vxpu")
+    compiled_model = torch.compile(model)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4)
+
+    x = torch.randn(8, 1024, device="vxpu")
+    loss = compiled_model(x).pow(2).mean()
+    loss.backward()
+    optimizer.step()
+    optimizer.zero_grad(set_to_none=True)
+
+    # Stream updated parameters directly from the worker to modelstore.
+    torch_vxpu.save_model_weights("local/demo-mlp:main", model)
+```
+
+Underneath these calls, `torch_vxpu` and `TensorWorker` handle remote
+execution automatically:
+
+- **`torch_vxpu.connect(...)`** registers `vxpu` as a C++ PyTorch
+  `PrivateUse1` backend, opens a `TensorWorker` session via `VXPU_SERVER`
+  or `kubectl port-forward`, and pipelines eager ops, compiled calls,
+  and handle frees over a bidirectional `TensorStream` RPC.
+- **Zero-upload checkpoints.** `from_pretrained(..., device_map="vxpu")`
+  intercepts `.safetensors` reads and loads shared read-only weights
+  directly on the worker from `modelstore` via `LoadModelWeights`, so
+  multi-gigabyte weights never pass through the client.
+- **Remote `torch.compile`.** Default `torch.compile(...)` calls lower
+  `vxpu` forward and backward graphs through `DefineFunction` and
+  `AOTAutograd`. `TensorWorker` compiles those graphs on the target
+  accelerator with Inductor and CUDA graphs on GPUs or `torch_tpu` and
+  OpenXLA on Cloud TPUs, then replays them through `StreamCallFunction`
+  or `CallFunction`.
+- **Standard async primitives.** `torch.Event(device="vxpu")` and
+  `copy_(..., non_blocking=True)` pipeline device-to-host token and
+  metric readbacks behind queued remote compute.
+- **Shared sessions across inference, fine-tuning, and RL.** Generation,
+  LoRA adapter updates, and checkpoint publishing via
+  `torch_vxpu.save_model_weights(...)` share one live session without a
+  separate serving deployment or trainer-to-serving weight-sync split.
+
+See the end-to-end notebooks for complete PyTorch-first workflows:
+
+- [examples/finetune](examples/finetune/) for LoRA fine-tuning and
+  publishing merged checkpoints directly to `modelstore`.
+- [examples/rl-grpo](examples/rl-grpo/) for GRPO reinforcement learning
+  with remote rollouts, CPU rewards, and LoRA updates in one session.
+- [examples/quantize](examples/quantize/) for Hugging Face
+  `TorchAoConfig` INT8 quantization on a remote GPU.
+
+See [docs/concepts/unification.md](docs/concepts/unification.md) and
+[docs/design.md](docs/design.md) for the unified runtime and physical
+planner architecture.
+
+## Standalone export and serving
+
+For standalone serving without a Python training or generation client,
+vXPU also supports exporting a PyTorch model on a machine with **no GPU,
+no CUDA, and no downloaded weights**, and running it on a Kubernetes
+cluster that has the accelerators by shipping a small, portable,
 content-addressed artifact.
 
 ```sh
@@ -14,11 +137,12 @@ python -m vxpu.export google/gemma-4-E4B-it -o gemma-e4b/
 vxpu ask --artifact gemma-e4b/ "Is the sky blue?"
 ```
 
-From Python, transformers code runs unchanged except for one import:
+From Python, `vxpu.AutoModelForCausalLM` wraps the standalone export and
+serving path behind a `transformers`-shaped interface:
 
 ```python
 from transformers import AutoTokenizer
-from vxpu import AutoModelForCausalLM   # instead of transformers
+from vxpu import AutoModelForCausalLM   # standalone export/serving client
 
 model = AutoModelForCausalLM.from_pretrained("google/gemma-4-E4B-it")
 tokenizer = AutoTokenizer.from_pretrained("google/gemma-4-E4B-it")
@@ -41,7 +165,7 @@ The exported artifact for a 16 GB model is ~60 MB. For a 689 GB model
 it is ~25 MB of manifest — the artifact size scales with the
 *architecture*, not the weights.
 
-## How it works
+### How standalone export works
 
 ```
  thin client (laptop, CI)                 executor pod (GPU/CPU node)
@@ -558,21 +682,18 @@ this table, not an invisible rewrite.
 ## Layout
 
 ```
-proto/        Engine (client) and Executor (internal) gRPC APIs
-python/vxpu/  export (thin client), client (thin client, no torch),
-              modeling (transformers-shaped from_pretrained/generate),
-              vectors_test (test vectors: record with any producer, compare),
-              server (executor): manifest, export, rehydrate, engine
-cmd/vxpu/     Go CLI: no Python/torch — ships artifacts, creates the
-              router pod on demand, port-forwards, chats
-              (`vxpu up` brings up just the router for other clients)
-cmd/vxpu-router/  in-cluster router: keeps weights in modelstore (or
-              caches them itself), places and creates executor pods,
-              proxies the Engine API to executors
-images/       executor and router container images
-examples/     notebooks (Gemma 4 on vXPU)
-third_party/  forked dependencies as submodules (transformers)
-docs/         design notes (design.md: vXPU as a database engine for LLMs, today and where it is heading; representation.md: why the artifact is pt2)
+proto/            Engine, Executor, Agent, and TensorWorker gRPC APIs
+python/torch_vxpu/  C++ PrivateUse1 PyTorch backend (device="vxpu") over TensorStream
+python/vxpu/      worker_server (TensorWorker), remote_compile (torch.compile
+                  lowering), export, client, modeling, vectors_test, and engine
+cmd/vxpu/         Go CLI: ships artifacts, creates the router pod on demand,
+                  port-forwards, and chats (`vxpu up` brings up the router)
+cmd/vxpu-router/  in-cluster router: manages modelstore weights, places and
+                  creates executor pods, and proxies Engine and TensorWorker RPCs
+images/           CUDA, Cloud TPU (XLA and TorchTPU), and router container images
+examples/         notebooks (finetune, rl-grpo, quantize, and gemma4)
+third_party/      forked dependencies as submodules (transformers)
+docs/             design notes (design.md, representation.md, concepts/unification.md)
 ```
 
 ## Building
@@ -599,11 +720,12 @@ clients.
 ### Connecting with `VXPU_SERVER`
 
 Every `vxpu` subcommand that talks to `vxpu-router` (`ask`, `register`,
-`stats`, and `explain`) and every Python client (`vxpu.client.Client`,
-`vxpu.AutoModelForCausalLM`, and `vxpu.remote.enable`) read
-`VXPU_SERVER` so you do not need to run `kubectl port-forward` or pass
-`--router` / `router=...` on every invocation. An explicit `--router`
-flag or `router=...` argument takes precedence over `VXPU_SERVER`.
+`stats`, and `explain`) and every Python client (`torch_vxpu.connect`,
+`vxpu.client.Client`, `vxpu.AutoModelForCausalLM`, and
+`vxpu.remote.enable`) read `VXPU_SERVER` so you do not need to run
+`kubectl port-forward` or pass `--router` / `router=...` on every
+invocation. An explicit `--router` flag or `router=...` argument takes
+precedence over `VXPU_SERVER`.
 Python clients also accept `VXPU_ROUTER` as a fallback when
 `VXPU_SERVER` is unset.
 

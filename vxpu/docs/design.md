@@ -9,23 +9,47 @@ predicting their cost from statistics the database keeps about its
 tables, and the executor runs it. When the data grows or the hardware
 changes, the query stays the same. Only the physical plan changes.
 
-vXPU does the same for LLMs. An LLM compiles once into its logical plan:
-its computation as a graph (see [representation.md](representation.md)).
-vXPU then chooses the physical plan for each machine: which device runs
-each part of the graph, where each weight lives (GPU memory, RAM, local
-SSD, another machine), and which kernel computes each op. Like a
-database, it measures what it runs and feeds those statistics back into
-the next choice.
+vXPU applies this same split to PyTorch workloads and LLM serving. Two
+logical graph inputs feed one shared physical engine.
 
-The abstraction that makes this work is the mailbox. vXPU breaks an
-LLM's execution graph into subgraphs. Each subgraph receives its inputs
-in inboxes and writes its output to the mailbox of the next subgraph. A
-subgraph might run on a GPU, the CPU or another machine; the mailbox
-abstraction lets them intercommunicate and makes them interchangeable.
-In databases, the Volcano model gave every operator the same interface,
-and its exchange operator turned parallelism into a plan choice instead
-of operator code. Mailboxes do the same for placement, so the planner
-can put each subgraph wherever it costs least (§6).
+- **PyTorch-first workloads through `torch_vxpu` and `torch.compile`.**
+  Upper-layer frameworks such as `transformers`, `TRL`, and `vLLM`,
+  along with ordinary PyTorch scripts, run unmodified PyTorch code on
+  the `vxpu` `PrivateUse1` device. Callers wrap coarse-grained regions
+  such as prefill, decode steps, and forward, backward, and optimizer
+  steps with `torch.compile`. They coordinate host transfers with
+  `torch.Event` and `non_blocking=True` copies. `torch_vxpu` sends each
+  logical operator graph through `TensorWorker.DefineFunction` and binds
+  shared read-only checkpoints through `LoadModelWeights`. Inference,
+  evaluation, fine-tuning, and reinforcement learning run without a
+  custom export step or a trainer-to-serving weight-sync split.
+- **Standalone exported artifacts through `vxpu.export`.** For
+  standalone serving, `vxpu.export` compiles a model once into a
+  hardware-agnostic logical plan containing prefill and decode graphs
+  and a content-addressed weight manifest. See
+  [representation.md](representation.md) for the artifact format.
+
+Both logical inputs share `modelstore`, `vxpu-router`, the Go planner,
+and the unified worker runtime. Underneath the logical boundary, vXPU
+owns physical execution transparently. It targets NVIDIA GPUs through
+Inductor and CUDA graphs or Cloud TPUs through `torch_tpu` and OpenXLA.
+It chooses single-accelerator or multi-accelerator placement and
+parallelism, selects FP8 and custom-op kernels, caches compiled
+artifacts across sessions, and decides where weights and tensors live
+across accelerator HBM, worker host RAM, local disk, and staged
+`modelstore` blobs. Like a database, vXPU measures what it runs and
+feeds those statistics back into the next plan choice.
+
+The abstraction that makes multi-device graph placement work is the
+mailbox. vXPU breaks an LLM's execution graph into subgraphs. Each
+subgraph receives its inputs in inboxes and writes its output to the
+mailbox of the next subgraph. A subgraph might run on a GPU, the CPU, or
+another machine, and the mailbox abstraction lets them intercommunicate
+and makes them interchangeable. In databases, the Volcano model gave
+every operator the same interface, and its exchange operator turned
+parallelism into a plan choice instead of operator code. Mailboxes do
+the same for placement, so the planner can put each subgraph wherever it
+costs least (§6).
 
 This note describes the choices vXPU makes today and, section by section,
 where the design is heading. A PR that changes the design updates this
