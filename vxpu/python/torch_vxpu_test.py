@@ -3090,6 +3090,28 @@ def _run_in_subprocess() -> int:
                 with self.assertRaisesRegex(RuntimeError, "cannot enable chunk_jit"):
                     torch_vxpu.set_chunk_jit(True)
 
+            # 4. Verify unary fallback when TensorStream is unavailable keeps chunk_jit off
+            #    and does not raise the C++ 256-op batch limit.
+            self.servicer.unimplemented_stream = True
+            try:
+                with torch_vxpu.connect(self.addr, device="cpu", chunk_jit=True) as sess:
+                    self.assertFalse(sess.using_stream)
+                    self.assertFalse(sess.chunk_jit_enabled)
+                    sess.set_chunk_jit(True, batch_limit=16384)
+                    self.assertFalse(sess.chunk_jit_enabled)
+                    x = torch.ones((4, 4), device="vxpu")
+                    torch_vxpu.synchronize()
+                    self.servicer.reset_counts()
+                    y = x
+                    for _ in range(300):
+                        y = y + 1.0
+                    # Must have auto-flushed at 256 ops before .cpu().
+                    self.assertGreaterEqual(self.servicer.unary_run_ops_calls, 1)
+                    self.assertEqual(self.servicer.define_calls, 0)
+                    torch.testing.assert_close(y.cpu(), torch.full((4, 4), 301.0))
+            finally:
+                self.servicer.unimplemented_stream = False
+
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(_IsolatedSuite)
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     return 0 if result.wasSuccessful() else 1
