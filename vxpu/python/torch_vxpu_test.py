@@ -2801,6 +2801,302 @@ def _run_in_subprocess() -> int:
             with self.assertRaisesRegex(RuntimeError, "no active vxpu session"):
                 torch_vxpu.worker_stats()
 
+        def test_compiled_generate_greedy_parity_and_eos(self) -> None:
+            from transformers import StaticCache
+
+            from torch_vxpu.generate import generate
+
+            torch._dynamo.reset()  # pyright: ignore[reportPrivateUsage]
+            cfg, ref, vx = self._tiny_llama_pair(dtype=torch.float32)
+            batch_ids = torch.tensor([[0, 0, 1, 5, 9], [1, 7, 11, 13, 17]], dtype=torch.long)
+            batch_mask = torch.tensor([[0, 0, 1, 1, 1], [1, 1, 1, 1, 1]], dtype=torch.long)
+            alt_ids = torch.tensor([[1, 3, 5, 7, 9, 11, 13], [1, 2, 4, 6, 8, 10, 12]], dtype=torch.long)
+            alt_mask = torch.ones_like(alt_ids)
+            with torch.no_grad():
+                ref_full: torch.Tensor = ref.generate(
+                    batch_ids, attention_mask=batch_mask, max_new_tokens=12, do_sample=False,
+                    eos_token_id=63, pad_token_id=0, cache_implementation="static",
+                )
+                early_eos = [int(ref_full[0, 7].item()), int(ref_full[1, 9].item())]
+                prefill_eos = [int(ref_full[0, 5].item()), int(ref_full[1, 5].item())]
+                ref_early: torch.Tensor = ref.generate(
+                    batch_ids, attention_mask=batch_mask, max_new_tokens=12, do_sample=False,
+                    eos_token_id=early_eos, pad_token_id=0, cache_implementation="static",
+                )
+                ref_prefill_eos: torch.Tensor = ref.generate(
+                    batch_ids, attention_mask=batch_mask, max_new_tokens=12, do_sample=False,
+                    eos_token_id=prefill_eos, pad_token_id=0, cache_implementation="static",
+                )
+                ref_alt: torch.Tensor = ref.generate(
+                    alt_ids, attention_mask=alt_mask, max_new_tokens=8, do_sample=False,
+                    eos_token_id=63, pad_token_id=0, cache_implementation="static",
+                )
+
+            with torch_vxpu.connect(self.addr, device="cpu", timeout=60.0):
+                vx.to("vxpu")
+                vx_ids, vx_mask = batch_ids.to("vxpu"), batch_mask.to("vxpu")
+                cache = StaticCache(config=cfg, max_cache_len=32)
+                torch_vxpu.synchronize()
+
+                self.servicer.reset_counts()
+                out_full = generate(
+                    vx, vx_ids, vx_mask, max_new_tokens=12, do_sample=False,
+                    eos_token_id=63, pad_token_id=0, cache=cache, eos_check_interval=6,
+                )
+                self.assertTrue(torch.equal(out_full.cpu(), ref_full))
+                self.assertEqual((self.servicer.define_compiles, self.servicer.total_fn_calls()), ([True], 11))
+                self.assertEqual(self.servicer.define_requests[0].compile_mode, "reduce-overhead")
+
+                # Reuse compiled decode step across a different prompt length without recompilation.
+                self.servicer.reset_counts()
+                out_alt = generate(
+                    vx, alt_ids.to("vxpu"), alt_mask.to("vxpu"), max_new_tokens=8, do_sample=False,
+                    eos_token_id=63, pad_token_id=0, cache=cache, eos_check_interval=4,
+                )
+                self.assertTrue(torch.equal(out_alt.cpu(), ref_alt))
+                self.assertEqual((self.servicer.define_compiles, self.servicer.total_fn_calls()), ([], 7))
+
+                # Early-EOS and prefill-EOS exact parity when speculative K-step pipelining runs past EOS.
+                for eos_ids, expected, interval in (
+                    (early_eos, ref_early, 6),
+                    (early_eos, ref_early, 1),
+                    (prefill_eos, ref_prefill_eos, 6),
+                ):
+                    out = generate(
+                        vx, vx_ids, vx_mask, max_new_tokens=12, do_sample=False,
+                        eos_token_id=eos_ids, pad_token_id=0, cache=cache, eos_check_interval=interval,
+                    )
+                    self.assertTrue(torch.equal(out.cpu(), expected))
+
+        def test_compiled_generate_overhead_and_compiled_prefill(self) -> None:
+            from transformers import StaticCache
+
+            from torch_vxpu.generate import generate
+
+            torch._dynamo.reset()  # pyright: ignore[reportPrivateUsage]
+            cfg, ref, vx = self._tiny_llama_pair(dtype=torch.float32)
+            batch_ids = torch.tensor([[0, 0, 1, 5, 9], [1, 7, 11, 13, 17]], dtype=torch.long)
+            batch_mask = torch.tensor([[0, 0, 1, 1, 1], [1, 1, 1, 1, 1]], dtype=torch.long)
+            with torch.no_grad():
+                ref_full: torch.Tensor = ref.generate(
+                    batch_ids, attention_mask=batch_mask, max_new_tokens=12, do_sample=False,
+                    eos_token_id=63, pad_token_id=0, cache_implementation="static",
+                )
+
+            with torch_vxpu.connect(self.addr, device="cpu", timeout=60.0):
+                vx.to("vxpu")
+                vx_ids, vx_mask = batch_ids.to("vxpu"), batch_mask.to("vxpu")
+                cache = StaticCache(config=cfg, max_cache_len=32)
+                common: dict[str, Any] = dict(do_sample=False, eos_token_id=63, pad_token_id=0, cache=cache, eos_check_interval=6)
+
+                _ = generate(vx, vx_ids, vx_mask, max_new_tokens=12, **common)
+                torch_vxpu.synchronize()
+                torch_vxpu.reset_stats()
+                _ = generate(vx, vx_ids, vx_mask, max_new_tokens=1, **common)
+                st_prefill = torch_vxpu.stats()
+
+                torch_vxpu.synchronize()
+                self.servicer.reset_counts()
+                torch_vxpu.reset_stats()
+                out_full = generate(vx, vx_ids, vx_mask, max_new_tokens=12, **common)
+                st_full = torch_vxpu.stats()
+                self.assertTrue(torch.equal(out_full.cpu(), ref_full))
+                self.assertEqual((self.servicer.define_compiles, self.servicer.total_fn_calls()), ([], 11))
+                self.assertEqual(st_full["sync_fallback_calls"], 0)
+                self.assertLessEqual(st_full["queued_ops"] - st_prefill["queued_ops"], 10)
+                self.assertLessEqual(st_full["get_calls"], 3)
+
+                # Compare get_calls against stock HF generate(cache_implementation="static").
+                hf_kw: dict[str, Any] = dict(
+                    attention_mask=vx_mask, max_new_tokens=12, cache_implementation="static",
+                    do_sample=False, eos_token_id=63, pad_token_id=0,
+                )
+                _ = vx.generate(vx_ids, **hf_kw)
+                torch_vxpu.synchronize()
+                torch_vxpu.reset_stats()
+                _ = vx.generate(vx_ids, **hf_kw)
+                st_hf = torch_vxpu.stats()
+                self.assertGreaterEqual(st_hf["get_calls"], 12)
+                self.assertLess(st_full["get_calls"], st_hf["get_calls"])
+
+                # Compiled prefill path matches exact parity with minimal total eager ops.
+                _ = generate(vx, vx_ids, vx_mask, max_new_tokens=12, compile_prefill=True, **common)
+                torch_vxpu.synchronize()
+                torch_vxpu.reset_stats()
+                out_cp = generate(vx, vx_ids, vx_mask, max_new_tokens=12, compile_prefill=True, **common)
+                st_cp = torch_vxpu.stats()
+                self.assertTrue(torch.equal(out_cp.cpu(), ref_full))
+                self.assertEqual(st_cp["sync_fallback_calls"], 0)
+                self.assertLessEqual(st_cp["queued_ops"], 30)
+                self.assertLessEqual(st_cp["get_calls"], 3)
+
+        def test_compiled_generate_sampling_validation_and_cache_lifecycle(self) -> None:
+            import gc
+            import weakref
+            from transformers import StaticCache
+
+            from torch_vxpu import generate as gen_mod
+            from torch_vxpu.generate import generate
+
+            torch._dynamo.reset()  # pyright: ignore[reportPrivateUsage]
+            cfg, _, vx = self._tiny_llama_pair(dtype=torch.float32)
+            batch_ids = torch.tensor([[1, 3 + i, 5 + i, 7 + i, 9 + i] for i in range(8)], dtype=torch.long)
+            batch_mask = torch.ones_like(batch_ids)
+            eos_set = set(range(1, 33))
+            pad_id = 0
+
+            for bad_temp in (0.0, -0.5, float("nan"), float("inf"), float("-inf")):
+                with self.assertRaises(ValueError):
+                    generate(vx, batch_ids, batch_mask, max_new_tokens=2, do_sample=True, temperature=bad_temp)
+            with self.assertRaises(ValueError):
+                generate(vx, batch_ids, batch_mask, max_new_tokens=2, do_sample=True, top_p=float("nan"))
+
+            # Verify per-model cache enforces LRU cap and evicts entries from stale sessions.
+            dummy_registry: gen_mod._Registry = weakref.WeakKeyDictionary()  # pyright: ignore[reportPrivateUsage]
+            for i in range(gen_mod._MAX_CACHE_ENTRIES + 3):  # pyright: ignore[reportPrivateUsage]
+                key = gen_mod._StepKey(True, 0.5 + 0.1 * i, 1.0, (2,), 0, "cpu", "sess-1", "cache", True, False)  # pyright: ignore[reportPrivateUsage]
+                gen_mod._get_compiled_step(dummy_registry, gen_mod._build_decode_step, vx, key)  # pyright: ignore[reportPrivateUsage]
+            self.assertEqual(len(dummy_registry[vx]), gen_mod._MAX_CACHE_ENTRIES)  # pyright: ignore[reportPrivateUsage]
+            new_sess_key = gen_mod._StepKey(False, 1.0, 1.0, (2,), 0, "cpu", "sess-2", "cache", True, False)  # pyright: ignore[reportPrivateUsage]
+            gen_mod._get_compiled_step(dummy_registry, gen_mod._build_decode_step, vx, new_sess_key)  # pyright: ignore[reportPrivateUsage]
+            self.assertEqual(list(dummy_registry[vx].keys()), [new_sess_key])
+
+            with torch_vxpu.connect(self.addr, device="cpu", timeout=60.0):
+                vx.to("vxpu")
+                vx_ids, vx_mask = batch_ids.to("vxpu"), batch_mask.to("vxpu")
+                cache = StaticCache(config=cfg, max_cache_len=32)
+                torch_vxpu.synchronize()
+
+                self.servicer.reset_counts()
+                torch_vxpu.reset_stats()
+                out = generate(
+                    vx, vx_ids, vx_mask, max_new_tokens=12, do_sample=True, temperature=0.8, top_p=0.9,
+                    eos_token_id=sorted(eos_set), pad_token_id=pad_id, cache=cache, eos_check_interval=4,
+                )
+                st = torch_vxpu.stats()
+                out_cpu = out.cpu()
+                self.assertEqual(st["sync_fallback_calls"], 0)
+                self.assertEqual(self.servicer.define_compiles, [True])
+                self.assertEqual(self.servicer.define_requests[0].compile_mode, "reduce-overhead")
+                self.assertEqual(out_cpu.shape[0], 8)
+                self.assertTrue(5 < out_cpu.shape[1] <= 17)
+                self.assertTrue(torch.equal(out_cpu[:, :5], batch_ids))
+                self.assertTrue(0 <= int(out_cpu.min().item()) and int(out_cpu.max().item()) < cfg.vocab_size)
+
+                gen = out_cpu[:, 5:]
+                gen_rows = [[int(gen[r, c].item()) for c in range(gen.shape[1])] for r in range(gen.shape[0])]
+                saw_post_eos_pad = False
+                for row in gen_rows:
+                    eos_idx = next((idx for idx, tok in enumerate(row) if tok in eos_set), None)
+                    if eos_idx is not None and eos_idx + 1 < len(row):
+                        saw_post_eos_pad = True
+                        self.assertEqual(row[eos_idx + 1 :], [pad_id] * (len(row) - eos_idx - 1))
+                if not saw_post_eos_pad:
+                    self.assertTrue(all(row[-1] in eos_set for row in gen_rows))
+
+                out_all_eos = generate(
+                    vx, vx_ids, vx_mask, max_new_tokens=8, do_sample=True, temperature=0.8,
+                    eos_token_id=list(range(cfg.vocab_size)), pad_token_id=pad_id, cache=cache, eos_check_interval=4,
+                )
+                self.assertEqual(tuple(out_all_eos.shape), (8, 6))
+
+                # Dropping a model releases it from WeakKeyDictionary caches on gc.collect().
+                _, _, tmp_vx = self._tiny_llama_pair(dtype=torch.float32)
+                tmp_vx.to("vxpu")
+                tmp_ref = weakref.ref(tmp_vx)
+                _ = generate(
+                    tmp_vx, vx_ids[:1], vx_mask[:1], max_new_tokens=3, do_sample=False,
+                    eos_token_id=63, pad_token_id=0, eos_check_interval=2, compile_prefill=True,
+                ).cpu()
+                self.assertIn(tmp_vx, gen_mod._DECODE_CACHE)  # pyright: ignore[reportPrivateUsage]
+                self.assertIn(tmp_vx, gen_mod._PREFILL_CACHE)  # pyright: ignore[reportPrivateUsage]
+                del tmp_vx
+                gc.collect()
+                self.assertIsNone(tmp_ref())
+
+        def test_compiled_generate_past_key_values_and_left_padded_batch(self) -> None:
+            from transformers import Qwen2Config, Qwen2ForCausalLM, StaticCache
+
+            from torch_vxpu.generate import generate
+
+            class _PastKeyValuesQwen2(Qwen2ForCausalLM):
+                """Simulates transformers forks whose forward accepts past_key_values and cache_position."""
+
+                def forward(  # type: ignore[override]
+                    self,
+                    input_ids: torch.LongTensor | None = None,
+                    attention_mask: torch.Tensor | None = None,
+                    position_ids: torch.LongTensor | None = None,
+                    past_key_values: Any = None,
+                    cache_position: torch.LongTensor | None = None,
+                    use_cache: bool | None = None,
+                    logits_to_keep: int | torch.Tensor = 0,
+                    **kwargs: Any,
+                ) -> Any:
+                    if "cache" in kwargs:
+                        raise AssertionError("expected past_key_values kwarg, not cache")
+                    if past_key_values is None:
+                        raise AssertionError("expected non-None past_key_values")
+                    if cache_position is None:
+                        raise AssertionError("expected explicit cache_position")
+                    return super().forward(
+                        input_ids=input_ids,
+                        attention_mask=attention_mask,
+                        position_ids=position_ids,
+                        cache=past_key_values,
+                        use_cache=use_cache,
+                        logits_to_keep=logits_to_keep,
+                        **kwargs,
+                    )
+
+            torch._dynamo.reset()  # pyright: ignore[reportPrivateUsage]
+            cfg = Qwen2Config(
+                vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=2,
+                num_attention_heads=4, num_key_value_heads=2, max_position_embeddings=64,
+                bos_token_id=1, eos_token_id=2, pad_token_id=0,
+            )
+            _seed(43)
+            ref: Any = Qwen2ForCausalLM(cfg).eval()
+            vx: Any = _PastKeyValuesQwen2(cfg).eval()
+            vx.load_state_dict(ref.state_dict())
+
+            # Left-padded batch: row 0 has 3 leading pad tokens, row 1 has none.
+            batch_ids = torch.tensor([[0, 0, 0, 1, 5, 9], [1, 7, 11, 13, 17, 19]], dtype=torch.long)
+            batch_mask = torch.tensor([[0, 0, 0, 1, 1, 1], [1, 1, 1, 1, 1, 1]], dtype=torch.long)
+            with torch.no_grad():
+                ref_out: torch.Tensor = ref.generate(
+                    batch_ids, attention_mask=batch_mask, max_new_tokens=10, do_sample=False,
+                    eos_token_id=63, pad_token_id=0, cache_implementation="static",
+                )
+
+            with torch_vxpu.connect(self.addr, device="cpu", timeout=60.0):
+                vx.to("vxpu")
+                vx_ids, vx_mask = batch_ids.to("vxpu"), batch_mask.to("vxpu")
+                cache = StaticCache(config=cfg, max_cache_len=32)
+                common: dict[str, Any] = dict(do_sample=False, eos_token_id=63, pad_token_id=0, cache=cache, eos_check_interval=5)
+
+                self.servicer.reset_counts()
+                out_warm = generate(vx, vx_ids, vx_mask, max_new_tokens=10, **common)
+                self.assertTrue(torch.equal(out_warm.cpu(), ref_out))
+                self.assertEqual((self.servicer.define_compiles, self.servicer.total_fn_calls()), ([True], 9))
+                self.assertEqual(self.servicer.define_requests[0].compile_mode, "reduce-overhead")
+
+                torch_vxpu.synchronize()
+                torch_vxpu.reset_stats()
+                _ = generate(vx, vx_ids, vx_mask, max_new_tokens=1, **common)
+                st_prefill = torch_vxpu.stats()
+
+                torch_vxpu.synchronize()
+                self.servicer.reset_counts()
+                torch_vxpu.reset_stats()
+                out = generate(vx, vx_ids, vx_mask, max_new_tokens=10, **common)
+                st = torch_vxpu.stats()
+                self.assertTrue(torch.equal(out.cpu(), ref_out))
+                self.assertEqual((self.servicer.define_compiles, self.servicer.total_fn_calls()), ([], 9))
+                self.assertEqual(st["sync_fallback_calls"], 0)
+                self.assertLessEqual(st["queued_ops"] - st_prefill["queued_ops"], 10)
+                self.assertLessEqual(st["get_calls"], 3)
+
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(_IsolatedSuite)
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     return 0 if result.wasSuccessful() else 1
