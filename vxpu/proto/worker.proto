@@ -78,6 +78,12 @@ service TensorWorker {
   // for the output tensors.
   rpc CallFunction(CallFunctionRequest) returns (CallFunctionResponse);
 
+  // CallFunctionLoop invokes a defined or compiled session function up to
+  // max_iterations times in one RPC, feeding selected outputs from each
+  // iteration into the next iteration's inputs and optionally stopping early
+  // when a scalar boolean output becomes true.
+  rpc CallFunctionLoop(CallFunctionLoopRequest) returns (CallFunctionLoopResponse);
+
   // FreeFunctions releases one or more function handles from a session.
   // Unknown handles within an existing session are ignored.
   rpc FreeFunctions(FreeFunctionsRequest) returns (FreeFunctionsResponse);
@@ -651,6 +657,71 @@ message CallFunctionResponse {
   // Outputs describes the output tensors stored in the session, in the
   // function's declared output order.
   repeated TensorMeta outputs = 1;
+}
+
+// LoopCarriedBinding maps one function output from iteration t to one function
+// input of iteration t + 1 inside CallFunctionLoop.
+message LoopCarriedBinding {
+  // OutputIndex is the 0-based index into the function's outputs from
+  // iteration t.
+  uint32 output_index = 1;
+  // InputIndex is the 0-based index into the function's inputs for
+  // iteration t + 1. Each input_index must appear at most once in a
+  // CallFunctionLoopRequest.
+  uint32 input_index = 2;
+}
+
+// CallFunctionLoopRequest executes a defined or compiled function iteratively
+// on the worker in a single RPC.
+message CallFunctionLoopRequest {
+  // SessionId identifies the owning session.
+  string session_id = 1;
+  // FunctionHandle identifies the session function to invoke on each iteration.
+  uint64 function_handle = 2;
+  // InputHandles lists the initial session tensor handles bound to the
+  // function's positional inputs for iteration 0. Its length must match the
+  // function's num_inputs.
+  repeated uint64 input_handles = 3;
+  // MaxIterations is the maximum number of iterations to execute. It must be
+  // greater than zero.
+  uint32 max_iterations = 4;
+  // LoopCarried maps outputs of iteration t to inputs of iteration t + 1.
+  // The worker releases intermediate carried tensors from earlier iterations
+  // without storing them in the session tensor table.
+  repeated LoopCarriedBinding loop_carried = 5;
+  // CollectOutputIndices lists 0-based function output indices to gather across
+  // all executed iterations. After the loop completes, the worker stacks each
+  // collected output along a new leading dimension 0 and stores the stacked
+  // tensor in the session.
+  repeated uint32 collect_output_indices = 6;
+  // StopOutputIndex optionally selects a 0-based function output index whose
+  // tensor signals early loop termination. When set, the selected output must
+  // be a scalar (1-element) boolean tensor. The loop stops once a checked stop
+  // tensor evaluates to true.
+  optional uint32 stop_output_index = 7;
+  // StopCheckInterval controls how many iterations run between local host
+  // checks of StopOutputIndex. Zero or unset defaults to 1, checking every
+  // iteration. Values greater than 1 run stop_check_interval iterations between
+  // checks to avoid per-iteration device synchronization.
+  uint32 stop_check_interval = 8;
+  // FreeHandles lists session tensor handles to drop after the loop succeeds,
+  // enabling batched cleanup without an extra RPC.
+  repeated uint64 free_handles = 9;
+}
+
+// CallFunctionLoopResponse returns the executed iteration count and stored
+// output tensors from CallFunctionLoop.
+message CallFunctionLoopResponse {
+  // IterationsRun is the number of iterations executed, from 1 through
+  // max_iterations inclusive.
+  uint32 iterations_run = 1;
+  // Outputs describes the output tensors from the final executed iteration,
+  // stored in the session in the function's declared output order.
+  repeated TensorMeta outputs = 2;
+  // CollectedOutputs describes the stacked tensors for
+  // CallFunctionLoopRequest.collect_output_indices in request order. Each
+  // tensor has shape [iterations_run, ...output_shape].
+  repeated TensorMeta collected_outputs = 3;
 }
 
 // LoadCompiledFunctionRequest loads a compiled AOTInductor .pt2 graph package

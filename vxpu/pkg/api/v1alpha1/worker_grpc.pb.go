@@ -44,6 +44,7 @@ const (
 	TensorWorker_DefineFunction_FullMethodName       = "/vxpu.TensorWorker/DefineFunction"
 	TensorWorker_LoadCompiledFunction_FullMethodName = "/vxpu.TensorWorker/LoadCompiledFunction"
 	TensorWorker_CallFunction_FullMethodName         = "/vxpu.TensorWorker/CallFunction"
+	TensorWorker_CallFunctionLoop_FullMethodName     = "/vxpu.TensorWorker/CallFunctionLoop"
 	TensorWorker_FreeFunctions_FullMethodName        = "/vxpu.TensorWorker/FreeFunctions"
 	TensorWorker_LoadModelWeights_FullMethodName     = "/vxpu.TensorWorker/LoadModelWeights"
 	TensorWorker_GetSessionStats_FullMethodName      = "/vxpu.TensorWorker/GetSessionStats"
@@ -106,6 +107,11 @@ type TensorWorkerClient interface {
 	// package function over session tensor handles in one RPC and returns handles
 	// for the output tensors.
 	CallFunction(ctx context.Context, in *CallFunctionRequest, opts ...grpc.CallOption) (*CallFunctionResponse, error)
+	// CallFunctionLoop invokes a defined or compiled session function up to
+	// max_iterations times in one RPC, feeding selected outputs from each
+	// iteration into the next iteration's inputs and optionally stopping early
+	// when a scalar boolean output becomes true.
+	CallFunctionLoop(ctx context.Context, in *CallFunctionLoopRequest, opts ...grpc.CallOption) (*CallFunctionLoopResponse, error)
 	// FreeFunctions releases one or more function handles from a session.
 	// Unknown handles within an existing session are ignored.
 	FreeFunctions(ctx context.Context, in *FreeFunctionsRequest, opts ...grpc.CallOption) (*FreeFunctionsResponse, error)
@@ -257,6 +263,16 @@ func (c *tensorWorkerClient) CallFunction(ctx context.Context, in *CallFunctionR
 	return out, nil
 }
 
+func (c *tensorWorkerClient) CallFunctionLoop(ctx context.Context, in *CallFunctionLoopRequest, opts ...grpc.CallOption) (*CallFunctionLoopResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(CallFunctionLoopResponse)
+	err := c.cc.Invoke(ctx, TensorWorker_CallFunctionLoop_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *tensorWorkerClient) FreeFunctions(ctx context.Context, in *FreeFunctionsRequest, opts ...grpc.CallOption) (*FreeFunctionsResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(FreeFunctionsResponse)
@@ -383,6 +399,11 @@ type TensorWorkerServer interface {
 	// package function over session tensor handles in one RPC and returns handles
 	// for the output tensors.
 	CallFunction(context.Context, *CallFunctionRequest) (*CallFunctionResponse, error)
+	// CallFunctionLoop invokes a defined or compiled session function up to
+	// max_iterations times in one RPC, feeding selected outputs from each
+	// iteration into the next iteration's inputs and optionally stopping early
+	// when a scalar boolean output becomes true.
+	CallFunctionLoop(context.Context, *CallFunctionLoopRequest) (*CallFunctionLoopResponse, error)
 	// FreeFunctions releases one or more function handles from a session.
 	// Unknown handles within an existing session are ignored.
 	FreeFunctions(context.Context, *FreeFunctionsRequest) (*FreeFunctionsResponse, error)
@@ -456,6 +477,9 @@ func (UnimplementedTensorWorkerServer) LoadCompiledFunction(context.Context, *Lo
 }
 func (UnimplementedTensorWorkerServer) CallFunction(context.Context, *CallFunctionRequest) (*CallFunctionResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method CallFunction not implemented")
+}
+func (UnimplementedTensorWorkerServer) CallFunctionLoop(context.Context, *CallFunctionLoopRequest) (*CallFunctionLoopResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method CallFunctionLoop not implemented")
 }
 func (UnimplementedTensorWorkerServer) FreeFunctions(context.Context, *FreeFunctionsRequest) (*FreeFunctionsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method FreeFunctions not implemented")
@@ -697,6 +721,24 @@ func _TensorWorker_CallFunction_Handler(srv interface{}, ctx context.Context, de
 	return interceptor(ctx, in, info, handler)
 }
 
+func _TensorWorker_CallFunctionLoop_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CallFunctionLoopRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(TensorWorkerServer).CallFunctionLoop(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: TensorWorker_CallFunctionLoop_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(TensorWorkerServer).CallFunctionLoop(ctx, req.(*CallFunctionLoopRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _TensorWorker_FreeFunctions_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(FreeFunctionsRequest)
 	if err := dec(in); err != nil {
@@ -862,6 +904,10 @@ var TensorWorker_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "CallFunction",
 			Handler:    _TensorWorker_CallFunction_Handler,
+		},
+		{
+			MethodName: "CallFunctionLoop",
+			Handler:    _TensorWorker_CallFunctionLoop_Handler,
 		},
 		{
 			MethodName: "FreeFunctions",

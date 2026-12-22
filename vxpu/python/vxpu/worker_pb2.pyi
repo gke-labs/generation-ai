@@ -416,6 +416,46 @@ class CallFunctionResponse(_message.Message):
     outputs: _containers.RepeatedCompositeFieldContainer[TensorMeta]
     def __init__(self, outputs: _Optional[_Iterable[_Union[TensorMeta, _Mapping[_Any, _Any]]]] = ...) -> None: ...
 
+class LoopCarriedBinding(_message.Message):
+    __slots__ = ("output_index", "input_index")
+    OUTPUT_INDEX_FIELD_NUMBER: _ClassVar[int]
+    INPUT_INDEX_FIELD_NUMBER: _ClassVar[int]
+    output_index: int
+    input_index: int
+    def __init__(self, output_index: _Optional[int] = ..., input_index: _Optional[int] = ...) -> None: ...
+
+class CallFunctionLoopRequest(_message.Message):
+    __slots__ = ("session_id", "function_handle", "input_handles", "max_iterations", "loop_carried", "collect_output_indices", "stop_output_index", "stop_check_interval", "free_handles")
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    FUNCTION_HANDLE_FIELD_NUMBER: _ClassVar[int]
+    INPUT_HANDLES_FIELD_NUMBER: _ClassVar[int]
+    MAX_ITERATIONS_FIELD_NUMBER: _ClassVar[int]
+    LOOP_CARRIED_FIELD_NUMBER: _ClassVar[int]
+    COLLECT_OUTPUT_INDICES_FIELD_NUMBER: _ClassVar[int]
+    STOP_OUTPUT_INDEX_FIELD_NUMBER: _ClassVar[int]
+    STOP_CHECK_INTERVAL_FIELD_NUMBER: _ClassVar[int]
+    FREE_HANDLES_FIELD_NUMBER: _ClassVar[int]
+    session_id: str
+    function_handle: int
+    input_handles: _containers.RepeatedScalarFieldContainer[int]
+    max_iterations: int
+    loop_carried: _containers.RepeatedCompositeFieldContainer[LoopCarriedBinding]
+    collect_output_indices: _containers.RepeatedScalarFieldContainer[int]
+    stop_output_index: int
+    stop_check_interval: int
+    free_handles: _containers.RepeatedScalarFieldContainer[int]
+    def __init__(self, session_id: _Optional[str] = ..., function_handle: _Optional[int] = ..., input_handles: _Optional[_Iterable[int]] = ..., max_iterations: _Optional[int] = ..., loop_carried: _Optional[_Iterable[_Union[LoopCarriedBinding, _Mapping[_Any, _Any]]]] = ..., collect_output_indices: _Optional[_Iterable[int]] = ..., stop_output_index: _Optional[int] = ..., stop_check_interval: _Optional[int] = ..., free_handles: _Optional[_Iterable[int]] = ...) -> None: ...
+
+class CallFunctionLoopResponse(_message.Message):
+    __slots__ = ("iterations_run", "outputs", "collected_outputs")
+    ITERATIONS_RUN_FIELD_NUMBER: _ClassVar[int]
+    OUTPUTS_FIELD_NUMBER: _ClassVar[int]
+    COLLECTED_OUTPUTS_FIELD_NUMBER: _ClassVar[int]
+    iterations_run: int
+    outputs: _containers.RepeatedCompositeFieldContainer[TensorMeta]
+    collected_outputs: _containers.RepeatedCompositeFieldContainer[TensorMeta]
+    def __init__(self, iterations_run: _Optional[int] = ..., outputs: _Optional[_Iterable[_Union[TensorMeta, _Mapping[_Any, _Any]]]] = ..., collected_outputs: _Optional[_Iterable[_Union[TensorMeta, _Mapping[_Any, _Any]]]] = ...) -> None: ...
+
 class LoadCompiledFunctionRequest(_message.Message):
     __slots__ = ("session_id", "name", "model", "package_key")
     SESSION_ID_FIELD_NUMBER: _ClassVar[int]

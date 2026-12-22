@@ -106,6 +106,11 @@ class TensorWorkerStub:
                 request_serializer=worker__pb2.CallFunctionRequest.SerializeToString,
                 response_deserializer=worker__pb2.CallFunctionResponse.FromString,
                 _registered_method=True)
+        self.CallFunctionLoop = channel.unary_unary(
+                '/vxpu.TensorWorker/CallFunctionLoop',
+                request_serializer=worker__pb2.CallFunctionLoopRequest.SerializeToString,
+                response_deserializer=worker__pb2.CallFunctionLoopResponse.FromString,
+                _registered_method=True)
         self.FreeFunctions = channel.unary_unary(
                 '/vxpu.TensorWorker/FreeFunctions',
                 request_serializer=worker__pb2.FreeFunctionsRequest.SerializeToString,
@@ -247,6 +252,16 @@ class TensorWorkerServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def CallFunctionLoop(self, request, context):
+        """CallFunctionLoop invokes a defined or compiled session function up to
+        max_iterations times in one RPC, feeding selected outputs from each
+        iteration into the next iteration's inputs and optionally stopping early
+        when a scalar boolean output becomes true.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
     def FreeFunctions(self, request, context):
         """FreeFunctions releases one or more function handles from a session.
         Unknown handles within an existing session are ignored.
@@ -370,6 +385,11 @@ def add_TensorWorkerServicer_to_server(servicer, server):
                     servicer.CallFunction,
                     request_deserializer=worker__pb2.CallFunctionRequest.FromString,
                     response_serializer=worker__pb2.CallFunctionResponse.SerializeToString,
+            ),
+            'CallFunctionLoop': grpc.unary_unary_rpc_method_handler(
+                    servicer.CallFunctionLoop,
+                    request_deserializer=worker__pb2.CallFunctionLoopRequest.FromString,
+                    response_serializer=worker__pb2.CallFunctionLoopResponse.SerializeToString,
             ),
             'FreeFunctions': grpc.unary_unary_rpc_method_handler(
                     servicer.FreeFunctions,
@@ -680,6 +700,33 @@ class TensorWorker:
             '/vxpu.TensorWorker/CallFunction',
             worker__pb2.CallFunctionRequest.SerializeToString,
             worker__pb2.CallFunctionResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def CallFunctionLoop(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/vxpu.TensorWorker/CallFunctionLoop',
+            worker__pb2.CallFunctionLoopRequest.SerializeToString,
+            worker__pb2.CallFunctionLoopResponse.FromString,
             options,
             channel_credentials,
             insecure,

@@ -19,8 +19,13 @@ from typing import Protocol
 import grpc
 from . import worker_pb2
 
+class _UnaryFuture[Resp](Protocol):
+    def result(self, timeout: float | None = None) -> Resp: ...
+    def cancel(self) -> bool: ...
+
 class _UnaryCall[Req, Resp](Protocol):
     def __call__(self, request: Req, timeout: float | None = None) -> Resp: ...
+    def future(self, request: Req, timeout: float | None = None) -> _UnaryFuture[Resp]: ...
 
 class _StreamResponse[Resp](Iterator[Resp], Protocol):
     def cancel(self) -> bool: ...
@@ -66,6 +71,9 @@ class TensorWorkerStub:
     ]
     CallFunction: _UnaryCall[
         worker_pb2.CallFunctionRequest, worker_pb2.CallFunctionResponse
+    ]
+    CallFunctionLoop: _UnaryCall[
+        worker_pb2.CallFunctionLoopRequest, worker_pb2.CallFunctionLoopResponse
     ]
     FreeFunctions: _UnaryCall[
         worker_pb2.FreeFunctionsRequest, worker_pb2.FreeFunctionsResponse
@@ -145,6 +153,11 @@ class TensorWorkerServicer:
         request: worker_pb2.CallFunctionRequest,
         context: grpc.ServicerContext,
     ) -> worker_pb2.CallFunctionResponse: ...
+    def CallFunctionLoop(
+        self,
+        request: worker_pb2.CallFunctionLoopRequest,
+        context: grpc.ServicerContext,
+    ) -> worker_pb2.CallFunctionLoopResponse: ...
     def FreeFunctions(
         self,
         request: worker_pb2.FreeFunctionsRequest,
