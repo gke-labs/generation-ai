@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Generator, Mapping, Sequence
 import contextlib
+from dataclasses import dataclass
 import functools
 import gc
 import inspect
@@ -45,7 +46,15 @@ _FALLBACK_CODES: frozenset[grpc.StatusCode] = frozenset({
 _SAFETENSORS_DTYPE: dict[torch.dtype, str] = {dtype: tag for tag, dtype in rehydrate.DTYPES.items()}
 _state_lock = threading.Lock()
 _hydration_contexts: dict[int, list[_HydrationContext]] = {}
-_stub_registry: dict[str, Mapping[str, torch.Tensor]] = {}
+
+
+@dataclass
+class _StubEntry:
+    tensors: dict[str, torch.Tensor]
+    on_consume: Callable[[str], None] | None = None
+
+
+_stub_registry: dict[str, _StubEntry] = {}
 HookSpec = tuple[object, str, Callable[[Any], Any]]
 HookPatch = tuple[object, str, Any, Any, bool]
 _hook_lock = threading.Lock()
@@ -65,26 +74,51 @@ class PretrainedSession(Protocol):
 
 
 class _RemoteSlice:
-    def __init__(self, tensor: torch.Tensor) -> None:
-        self._tensor = tensor
+    def __init__(
+        self,
+        tensor: torch.Tensor,
+        *,
+        on_consume: Callable[[], None] | None = None,
+    ) -> None:
+        self._tensor: torch.Tensor | None = tensor
+        self._shape: list[int] = list(tensor.shape)
+        self._dtype_str: str = _SAFETENSORS_DTYPE.get(tensor.dtype, "F32")
+        self._device: torch.device = tensor.device
+        self._on_consume = on_consume
 
     @property
     def device(self) -> torch.device:
-        return self._tensor.device
+        return self._device
 
     def get_shape(self) -> list[int]:
-        return list(self._tensor.shape)
+        return list(self._shape)
 
     def get_dtype(self) -> str:
-        return _SAFETENSORS_DTYPE.get(self._tensor.dtype, "F32")
+        return self._dtype_str
 
     def __getitem__(self, key: Any) -> torch.Tensor:
-        return self._tensor if key is Ellipsis or key == slice(None) else self._tensor[key]
+        tensor = self._tensor
+        if tensor is None:
+            raise RuntimeError("remote tensor slice has already been consumed")
+        if key is Ellipsis or (isinstance(key, slice) and key == slice(None)):
+            self._tensor = None
+            on_consume = self._on_consume
+            self._on_consume = None
+            if on_consume is not None:
+                on_consume()
+            return tensor
+        return tensor[key]
 
 
 class _RemoteSafeOpen:
-    def __init__(self, tensors: Mapping[str, torch.Tensor]) -> None:
+    def __init__(
+        self,
+        tensors: dict[str, torch.Tensor],
+        *,
+        on_consume: Callable[[str], None] | None = None,
+    ) -> None:
         self._tensors = tensors
+        self._on_consume = on_consume
 
     def __enter__(self) -> _RemoteSafeOpen:
         return self
@@ -98,11 +132,22 @@ class _RemoteSafeOpen:
     def metadata(self) -> dict[str, str]:
         return {"format": "pt"}
 
+    def _consume_key(self, key: str) -> None:
+        self._tensors.pop(key, None)
+        if self._on_consume is not None:
+            self._on_consume(key)
+
     def get_tensor(self, key: str) -> torch.Tensor:
-        return self._tensors[key]
+        tensor = self._tensors.pop(key)
+        if self._on_consume is not None:
+            self._on_consume(key)
+        return tensor
 
     def get_slice(self, key: str) -> _RemoteSlice:
-        return _RemoteSlice(self._tensors[key])
+        return _RemoteSlice(
+            self._tensors[key],
+            on_consume=functools.partial(self._consume_key, key),
+        )
 
 
 def _norm_revision(revision: object) -> str:
@@ -200,9 +245,17 @@ class _HydrationContext:
                 with open(stub_path, "wb") as f:
                     f.write(struct.pack("<Q", len(raw)) + raw)
                 with _state_lock:
-                    _stub_registry[stub_path] = shard_map
+                    _stub_registry[stub_path] = _StubEntry(
+                        tensors=shard_map,
+                        on_consume=self._consume_key,
+                    )
                 self.stub_paths[name] = stub_path
         return [self.stub_paths[name] for name in filenames]
+
+    def _consume_key(self, key: str) -> None:
+        loaded = self.loaded
+        if loaded is not None:
+            loaded.pop(key, None)
 
     def close(self, had_error: bool) -> None:
         had_loaded = self.loaded is not None
@@ -357,15 +410,22 @@ def _make_stub_reader(orig: Callable[..., Any], *, as_dict: bool) -> Callable[..
     @functools.wraps(orig)
     def _wrapped(filename: object, *args: Any, **kwargs: Any) -> Any:
         key: object = os.fspath(cast(os.PathLike[Any], filename)) if isinstance(filename, os.PathLike) else filename
-        tensors: Mapping[str, torch.Tensor] | None = None
+        entry: _StubEntry | None = None
         if isinstance(key, str):
             with _state_lock:
                 if _stub_registry:
-                    tensors = _stub_registry.get(key)
-                    if tensors is None:
-                        tensors = _stub_registry.get(os.path.realpath(key))
-        if tensors is not None:
-            return dict(tensors) if as_dict else _RemoteSafeOpen(tensors)
+                    entry = _stub_registry.get(key)
+                    if entry is None:
+                        entry = _stub_registry.get(os.path.realpath(key))
+        if entry is not None:
+            if as_dict:
+                result = dict(entry.tensors)
+                entry.tensors.clear()
+                if entry.on_consume is not None:
+                    for tensor_key in result:
+                        entry.on_consume(tensor_key)
+                return result
+            return _RemoteSafeOpen(entry.tensors, on_consume=entry.on_consume)
         return orig(filename, *args, **kwargs)
 
     return _wrapped
