@@ -14,7 +14,7 @@
 
 # Multi-stage executor build:
 #   --target runtime  builds vxpu-runtime (Python, torch, CUDA toolkit, transformers, deepseek_v41)
-#   --target agent    builds vxpu-agent (lightweight scratch overlay with /bin/vxpu-agent, /python/vxpu/, kernel_catalog.json)
+#   --target agent    builds vxpu-agent (lightweight scratch overlay with /bin/vxpu-agent, /python/vxpu/, /python/torch_vxpu/, kernel_catalog.json)
 #   default target    builds the combined single-image executor for dev and CI
 
 FROM python:3.13-slim AS runtime
@@ -105,19 +105,22 @@ RUN CGO_ENABLED=0 go build -ldflags "-X main.softwareVersion=${TREE_COMMIT}" -o 
 FROM scratch AS agent
 COPY --from=agent-builder /app/vxpu-agent /bin/vxpu-agent
 COPY vxpu/python/vxpu/ /python/vxpu/
+COPY vxpu/python/torch_vxpu/ /python/torch_vxpu/
 COPY vxpu/pkg/kernelplan/catalog/kernel_catalog.json /python/vxpu/kernel_catalog.json
 ENTRYPOINT ["/bin/vxpu-agent"]
 
 FROM runtime AS executor
 COPY --from=agent /python/vxpu/ /app/vxpu/
+COPY --from=agent /python/torch_vxpu/ /app/torch_vxpu/
 ENV PYTHONPATH=/app
 
-# The CPU kernels (vxpu/csrc) are a C++ extension torch builds on first
-# use; build it here so a pod never compiles. The cache is keyed by the
-# sources' hash, so a changed kernel rebuilds at image build time.
+# Pre-build the native C++ extensions (CPU kernels, stream executor, and
+# torch_vxpu) into TORCH_EXTENSIONS_DIR so pods never invoke a compiler at
+# runtime.
 ENV TORCH_EXTENSIONS_DIR=/app/.torch_extensions
 RUN cd /app && python -c "import vxpu.kernels as k; assert k.available(), k.why_not()"
 RUN cd /app && python -c "import vxpu.stream_exec as se; assert se.available(), se.why_not()"
+RUN cd /app && python -c "import torch_vxpu; torch_vxpu.ensure_registered()"
 
 COPY --from=agent /bin/vxpu-agent /usr/local/bin/vxpu-agent
 

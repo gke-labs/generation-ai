@@ -815,8 +815,9 @@ targets from one source of truth:
   dependencies.
 - `agent` (`vxpu-agent`): a lightweight `FROM scratch` overlay image. It holds
   the static `vxpu-agent` Go binary at `/bin/vxpu-agent`, the `vxpu` Python
-  package (including `csrc/`) at `/python/vxpu/`, and `kernel_catalog.json` at
-  `/python/vxpu/kernel_catalog.json`.
+  package (including `csrc/`) at `/python/vxpu/`, the `torch_vxpu` Python
+  package (including `_C.cpp`) at `/python/torch_vxpu/`, and
+  `kernel_catalog.json` at `/python/vxpu/kernel_catalog.json`.
 - `executor` (the default target): a single combined image built on top of
   `runtime` and `agent` with pre-warmed C++ extensions, keeping single-image
   dev and CI builds working unchanged.

@@ -26,12 +26,9 @@ from __future__ import annotations
 import atexit
 import contextlib
 import functools
-import hashlib
 import itertools
 import os
 import queue
-import sys
-import tempfile
 import threading
 import weakref
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
@@ -145,19 +142,6 @@ _next_shared_handle: int = _SHARED_SESSION_HANDLE_START
 _stream_handle_counter: Iterator[int] = itertools.count(_STREAM_HANDLE_START)
 
 
-def _build_cache_dir() -> str:
-    with open(_CPP_SOURCE, "rb") as f:
-        src_hash = hashlib.sha256(f.read()).hexdigest()[:16]
-    py_tag = f"py{sys.version_info.major}{sys.version_info.minor}"
-    torch_tag = torch.__version__.replace("+", "_")
-    path = os.path.join(
-        tempfile.gettempdir(),
-        f"torch_vxpu_build_{py_tag}_{torch_tag}_{src_hash}",
-    )
-    os.makedirs(path, exist_ok=True)
-    return path
-
-
 def _load_extension() -> _NativeExt:
     global _ext
     if _ext is not None:
@@ -172,7 +156,6 @@ def _load_extension() -> _NativeExt:
             name="_torch_vxpu_C",
             sources=[_CPP_SOURCE],
             extra_cflags=["-O3"],
-            build_directory=_build_cache_dir(),
             verbose=False,
         )
         _ext = mod
