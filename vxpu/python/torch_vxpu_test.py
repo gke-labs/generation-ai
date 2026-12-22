@@ -137,6 +137,7 @@ def _run_in_subprocess() -> int:
             self.unimplemented_stream: bool = False
             self.drop_on_sync: bool = False
             self.fail_create_session: bool = False
+            self.on_stream_frame: Callable[[worker_pb2.StreamRequest], None] | None = None
             self.save_requests: list[worker_pb2.SaveModelWeightsRequest] = []
             self.saved_tensors: list[dict[str, torch.Tensor]] = []
 
@@ -189,6 +190,8 @@ def _run_in_subprocess() -> int:
                             int(h) for h in req.call_function.output_handles
                         )
                         self._record_frees(req.call_function.free_handles)
+                    if self.on_stream_frame is not None:
+                        self.on_stream_frame(req)
                     yield req
 
             yield from super().TensorStream(_counting_iter(), context)
@@ -2800,6 +2803,422 @@ def _run_in_subprocess() -> int:
                 sess.get_session_stats()
             with self.assertRaisesRegex(RuntimeError, "no active vxpu session"):
                 torch_vxpu.worker_stats()
+
+        def test_torch_event_lifecycle(self) -> None:
+            # Events work with blocking=True and blocking=False even without an active session.
+            for blocking in (True, False):
+                ev = torch.Event(device="vxpu", blocking=blocking)
+                self.assertTrue(ev.query())
+                ev.synchronize()
+                ev.wait()
+                ev.record()
+                self.assertTrue(ev.query())
+                ev.synchronize()
+                ev.wait()
+                del ev
+
+            # On a streaming session, Event.record() after pure vxpu ops waits for those
+            # ops without blocking on work enqueued after record().
+            sync_arrived = threading.Event()
+            sync_release = threading.Event()
+
+            def _gate_sync(req: worker_pb2.StreamRequest) -> None:
+                if req.WhichOneof("frame") == "sync":
+                    sync_arrived.set()
+                    sync_release.wait(timeout=5.0)
+
+            self.servicer.on_stream_frame = _gate_sync
+            stale_ev = torch.Event(device="vxpu", blocking=True)
+            with torch_vxpu.connect(self.addr, device="cpu"):
+                x = torch.ones((2, 2), device="vxpu")
+                y = x + 3.0
+                ev = torch.Event(device="vxpu", blocking=True)
+                ev.record()
+                self.assertTrue(sync_arrived.wait(timeout=5.0))
+                self.assertFalse(ev.query())
+                # Enqueue more work and wait() on the default stream while ev is in flight.
+                ev.wait()
+                z = y * 2.0
+                self.assertFalse(ev.query())
+                sync_release.set()
+                ev.synchronize()
+                self.assertTrue(ev.query())
+                self.assertTrue(torch.allclose(z.cpu(), torch.full((2, 2), 8.0)))
+                stale_ev.record()
+
+            # Stale event from a closed session remains safe after disconnect and reconnect.
+            self.assertTrue(stale_ev.query())
+            stale_ev.synchronize()
+            self.servicer.on_stream_frame = None
+            with torch_vxpu.connect(self.addr, device="cpu"):
+                self.assertTrue(stale_ev.query())
+                stale_ev.synchronize()
+                # Re-recording an existing event in a new session works cleanly.
+                a = torch.ones((2,), device="vxpu") + 1.0
+                stale_ev.record()
+                stale_ev.synchronize()
+                self.assertTrue(torch.allclose(a.cpu(), torch.full((2,), 2.0)))
+
+            # Non-streaming (unary) sessions also support torch.Event cleanly.
+            self.servicer.unimplemented_stream = True
+            with torch_vxpu.connect(self.addr, device="cpu") as sess:
+                self.assertFalse(sess.using_stream)
+                ev_unary = torch.Event(device="vxpu", blocking=True)
+                u = torch.ones((2,), device="vxpu") + 4.0
+                ev_unary.record()
+                self.assertTrue(ev_unary.query())
+                ev_unary.wait()
+                ev_unary.synchronize()
+                self.assertGreaterEqual(self.servicer.unary_sync_calls, 1)
+                self.assertTrue(torch.allclose(u.cpu(), torch.full((2,), 5.0)))
+
+        def test_non_blocking_d2h_pipelined_two_slot_events(self) -> None:
+            torch._dynamo.reset()  # pyright: ignore[reportPrivateUsage]
+            get_arrived = [threading.Event(), threading.Event(), threading.Event(), threading.Event()]
+            get_release = [threading.Event(), threading.Event(), threading.Event(), threading.Event()]
+            get_idx = 0
+            gate_lock = threading.Lock()
+
+            def _gate_gets(req: worker_pb2.StreamRequest) -> None:
+                nonlocal get_idx
+                if req.WhichOneof("frame") == "get_tensor":
+                    with gate_lock:
+                        idx = get_idx
+                        get_idx += 1
+                    if idx < len(get_arrived):
+                        get_arrived[idx].set()
+                        get_release[idx].wait(timeout=5.0)
+
+            with torch_vxpu.connect(self.addr, device="cpu") as sess:
+                self.assertTrue(sess.using_stream)
+
+                def _step_fn(state: torch.Tensor) -> torch.Tensor:
+                    return state + 1
+
+                compiled_step: Any = torch.compile(_step_fn)
+                # Warm up compilation so decode steps use StreamCallFunction.
+                state = torch.tensor([0, 1], dtype=torch.int64, device="vxpu")
+                state = compiled_step(state)
+                torch_vxpu.synchronize()
+                self.servicer.reset_counts()
+                self.servicer.on_stream_frame = _gate_gets
+
+                slots = [
+                    (
+                        torch.zeros((), dtype=torch.bool),
+                        torch.zeros((2,), dtype=torch.int64),
+                        torch.Event(device="vxpu", blocking=True),
+                    ),
+                    (
+                        torch.zeros((), dtype=torch.bool),
+                        torch.zeros((2,), dtype=torch.int64),
+                        torch.Event(device="vxpu", blocking=True),
+                    ),
+                ]
+
+                # Step 0: run compiled step + non-blocking D2H copies into slot 0.
+                state = compiled_step(state)  # [1, 2] -> [2, 3]
+                stop0 = (state.max() >= 4)
+                slots[0][0].copy_(stop0, non_blocking=True)
+                slots[0][1].copy_(state, non_blocking=True)
+                slots[0][2].record()
+
+                # Slot 0's first get_tensor arrived on the server and is held by the gate.
+                self.assertTrue(get_arrived[0].wait(timeout=5.0))
+                self.assertFalse(slots[0][2].query())
+                # Event.record() right after non-blocking copy_() sends zero StreamSync frames.
+                self.assertEqual(self.servicer.stream_frame_counts.get("sync", 0), 0)
+
+                # While slot 0 is still in flight, dispatch step 1 (compiled call + ops + slot 1 copies).
+                state = compiled_step(state)  # [2, 3] -> [3, 4]
+                stop1 = (state.max() >= 4)
+                slots[1][0].copy_(stop1, non_blocking=True)
+                slots[1][1].copy_(state, non_blocking=True)
+                slots[1][2].record()
+                self.assertFalse(slots[0][2].query())
+                self.assertFalse(slots[1][2].query())
+
+                # Release slot 0 copies while holding slot 1's first copy gate.
+                get_release[0].set()
+                get_release[1].set()
+                self.assertTrue(get_arrived[2].wait(timeout=5.0))
+
+                # Synchronizing slot 0 completes without waiting on slot 1!
+                slots[0][2].synchronize()
+                self.assertTrue(slots[0][2].query())
+                self.assertFalse(slots[1][2].query())
+                self.assertFalse(bool(slots[0][0].item()))
+                self.assertTrue(torch.equal(slots[0][1], torch.tensor([2, 3], dtype=torch.int64)))
+
+                # Now release slot 1 copies and synchronize slot 1.
+                get_release[2].set()
+                get_release[3].set()
+                slots[1][2].synchronize()
+                self.assertTrue(slots[1][2].query())
+                self.assertTrue(bool(slots[1][0].item()))
+                self.assertTrue(torch.equal(slots[1][1], torch.tensor([3, 4], dtype=torch.int64)))
+
+                # Non-contiguous view, dtype cast, and broadcast non-blocking D2H copies.
+                self.servicer.on_stream_frame = None
+                buf = torch.zeros((4,), dtype=torch.float32)
+                src_bf16 = torch.tensor([1.5, 2.5], dtype=torch.bfloat16, device="vxpu")
+                buf[::2].copy_(src_bf16, non_blocking=True)
+                bcast_dst = torch.zeros((2, 3), dtype=torch.float32)
+                bcast_src = torch.tensor([[1.0, 2.0, 3.0]], dtype=torch.float32, device="vxpu")
+                bcast_dst.copy_(bcast_src, non_blocking=True)
+                ev = torch.Event(device="vxpu")
+                ev.record()
+                ev.synchronize()
+                self.assertTrue(torch.allclose(buf, torch.tensor([1.5, 0.0, 2.5, 0.0])))
+                self.assertTrue(
+                    torch.allclose(bcast_dst, torch.tensor([[1.0, 2.0, 3.0], [1.0, 2.0, 3.0]]))
+                )
+
+                # Incompatible shape raises immediately on non_blocking=True.
+                with self.assertRaises(RuntimeError):
+                    torch.zeros((2, 3)).copy_(torch.ones((4, 5), device="vxpu"), non_blocking=True)
+
+                # Non-blocking D2H copies into torch.inference_mode() tensors succeed on the reader thread.
+                with torch.inference_mode():
+                    inf_src = torch.tensor([3.0, 5.0, 7.0], device="vxpu")
+                    inf_dst = torch.zeros((3,))
+                    self.assertTrue(inf_dst.is_inference())
+                    inf_dst.copy_(inf_src, non_blocking=True)
+                    inf_to_cpu = inf_src.to("cpu", non_blocking=True)
+                    self.assertTrue(inf_to_cpu.is_inference())
+                    inf_ev = torch.Event(device="vxpu", blocking=True)
+                    inf_ev.record()
+                    inf_ev.synchronize()
+                    self.assertTrue(torch.allclose(inf_dst, torch.tensor([3.0, 5.0, 7.0])))
+                    self.assertTrue(torch.allclose(inf_to_cpu, torch.tensor([3.0, 5.0, 7.0])))
+
+                # Event.record() after drain() (sync wait=False) and after unary fallback work
+                # emits a StreamSync(wait=True) instead of reusing an earlier non-waiting marker.
+                sync_waits: list[bool] = []
+
+                def _record_sync_waits(req: worker_pb2.StreamRequest) -> None:
+                    if req.WhichOneof("frame") == "sync":
+                        sync_waits.append(bool(req.sync.wait))
+
+                self.servicer.on_stream_frame = _record_sync_waits
+                # 1. After drain(): flush_frees() sends sync(wait=False); record() must send sync(wait=True).
+                x = torch.ones((2, 2), device="vxpu")
+                y = x + 1.0
+                sess.flush_frees()
+                self.assertIn(False, sync_waits)
+                sync_waits.clear()
+                ev_drain = torch.Event(device="vxpu", blocking=True)
+                ev_drain.record()
+                ev_drain.synchronize()
+                self.assertEqual(sync_waits, [True])
+
+                # 2. After unary CallFunction fallback (no output_meta): record() must send sync(wait=True).
+                fn_h = sess.define_function(
+                    name="unary_add_one",
+                    num_inputs=1,
+                    ops=[
+                        worker_pb2.FunctionOp(
+                            op="aten.add.Tensor",
+                            args=[
+                                worker_pb2.OpArg(value_slot=0),
+                                worker_pb2.OpArg(float_val=1.0),
+                            ],
+                        )
+                    ],
+                    output_slots=[1],
+                )
+                sync_waits.clear()
+                _ = sess.call_function(fn_h.handle, [sess.extract_handle(y)])
+                sync_waits.clear()
+                ev_call = torch.Event(device="vxpu", blocking=True)
+                ev_call.record()
+                ev_call.synchronize()
+                self.assertEqual(sync_waits, [True])
+
+                # 3. After unary RunOp fallback (_run_op_sync): record() must send sync(wait=True).
+                _ = torch.nonzero(y)
+                sync_waits.clear()
+                ev_op = torch.Event(device="vxpu", blocking=True)
+                ev_op.record()
+                ev_op.synchronize()
+                self.assertEqual(sync_waits, [True])
+                self.servicer.on_stream_frame = None
+
+        def test_non_blocking_d2h_drain_on_sync_blocking_copy_and_close(self) -> None:
+            # 1. torch_vxpu.synchronize() and torch.vxpu.synchronize() drain pending async copies.
+            gate_arrived = threading.Event()
+            gate_release = threading.Event()
+
+            def _gate_once(req: worker_pb2.StreamRequest) -> None:
+                if req.WhichOneof("frame") == "get_tensor" and not gate_arrived.is_set():
+                    gate_arrived.set()
+                    gate_release.wait(timeout=5.0)
+
+            with torch_vxpu.connect(self.addr, device="cpu"):
+                self.servicer.on_stream_frame = _gate_once
+                src1 = torch.full((2, 2), 7.0, device="vxpu")
+                dst1 = torch.zeros((2, 2))
+                dst1.copy_(src1, non_blocking=True)
+                self.assertTrue(gate_arrived.wait(timeout=5.0))
+                self.assertTrue(torch.equal(dst1, torch.zeros((2, 2))))
+                t = threading.Timer(0.05, gate_release.set)
+                t.start()
+                try:
+                    torch_vxpu.synchronize()
+                finally:
+                    t.join(timeout=5.0)
+                self.assertTrue(torch.allclose(dst1, torch.full((2, 2), 7.0)))
+
+                # torch.vxpu.synchronize() drains pending async copies too.
+                self.servicer.on_stream_frame = None
+                src2 = torch.full((2, 2), 11.0, device="vxpu")
+                dst2 = torch.zeros((2, 2))
+                dst2.copy_(src2, non_blocking=True)
+                torch.vxpu.synchronize()  # type: ignore[attr-defined]
+                self.assertTrue(torch.allclose(dst2, torch.full((2, 2), 11.0)))
+
+                # 2. Blocking D2H copy (non_blocking=False) drains prior async copies.
+                gate_arrived.clear()
+                gate_release.clear()
+                self.servicer.on_stream_frame = _gate_once
+                src3 = torch.full((2, 2), 13.0, device="vxpu")
+                src4 = torch.full((2, 2), 17.0, device="vxpu")
+                dst3 = torch.zeros((2, 2))
+                dst3.copy_(src3, non_blocking=True)
+                self.assertTrue(gate_arrived.wait(timeout=5.0))
+                t2 = threading.Timer(0.05, gate_release.set)
+                t2.start()
+                try:
+                    out4 = src4.cpu()
+                finally:
+                    t2.join(timeout=5.0)
+                self.assertTrue(torch.allclose(dst3, torch.full((2, 2), 13.0)))
+                self.assertTrue(torch.allclose(out4, torch.full((2, 2), 17.0)))
+
+            # 3. Closing/disconnecting the session drains pending async copies before CloseSession.
+            gate_arrived.clear()
+            gate_release.clear()
+            dst_close = torch.zeros((2, 2))
+            self.servicer.on_stream_frame = _gate_once
+            sess_close = torch_vxpu.connect(self.addr, device="cpu")
+            src_close = torch.full((2, 2), 23.0, device="vxpu")
+            dst_close.copy_(src_close, non_blocking=True)
+            self.assertTrue(gate_arrived.wait(timeout=5.0))
+            t3 = threading.Timer(0.05, gate_release.set)
+            t3.start()
+            try:
+                torch_vxpu.disconnect()
+            finally:
+                t3.join(timeout=5.0)
+            self.assertTrue(sess_close.closed)
+            self.assertTrue(torch.allclose(dst_close, torch.full((2, 2), 23.0)))
+
+            # 4. Unary fallback (no TensorStream) completes copy_(..., non_blocking=True) safely.
+            self.servicer.on_stream_frame = None
+            self.servicer.unimplemented_stream = True
+            with torch_vxpu.connect(self.addr, device="cpu") as unary_sess:
+                self.assertFalse(unary_sess.using_stream)
+                u_src = torch.full((2, 2), 29.0, device="vxpu")
+                u_dst = torch.zeros((2, 2))
+                u_dst.copy_(u_src, non_blocking=True)
+                self.assertTrue(torch.allclose(u_dst, torch.full((2, 2), 29.0)))
+                self.assertGreaterEqual(self.servicer.unary_get_calls, 1)
+
+        def test_non_blocking_d2h_error_propagation(self) -> None:
+            def _stream_threads() -> list[str]:
+                return [t.name for t in threading.enumerate() if t.name.startswith("vxpu-stream-")]
+
+            # 1. Worker StreamErrorReply surfaces on Event.synchronize(); closing does not double-raise.
+            with torch_vxpu.connect(self.addr, device="cpu") as sess:
+                x = torch.ones((2, 2), device="vxpu")
+                torch_vxpu.synchronize()
+                h = sess.extract_handle(x)
+                self.servicer._sessions[sess.session_id].free_handles([h])  # pyright: ignore[reportPrivateUsage]
+                dst = torch.zeros((2, 2))
+                dst.copy_(x, non_blocking=True)
+                ev = torch.Event(device="vxpu", blocking=True)
+                ev.record()
+                with self.assertRaises(torch_vxpu.TensorStreamError) as ctx:
+                    ev.synchronize()
+                self.assertEqual(ctx.exception.code, int(grpc.StatusCode.NOT_FOUND.value[0]))
+            self.assertEqual(_stream_threads(), [])
+
+            # 2. Unobserved worker error surfaces on torch_vxpu.synchronize().
+            with torch_vxpu.connect(self.addr, device="cpu") as sess:
+                x = torch.ones((2, 2), device="vxpu")
+                torch_vxpu.synchronize()
+                h = sess.extract_handle(x)
+                self.servicer._sessions[sess.session_id].free_handles([h])  # pyright: ignore[reportPrivateUsage]
+                torch.zeros((2, 2)).copy_(x, non_blocking=True)
+                with self.assertRaises(torch_vxpu.TensorStreamError) as ctx:
+                    torch_vxpu.synchronize()
+                self.assertEqual(ctx.exception.code, int(grpc.StatusCode.NOT_FOUND.value[0]))
+            self.assertEqual(_stream_threads(), [])
+
+            # 3. Unobserved worker error surfaces on blocking D2H copy (non_blocking=False).
+            with torch_vxpu.connect(self.addr, device="cpu") as sess:
+                bad = torch.ones((2, 2), device="vxpu")
+                good = torch.full((2, 2), 2.0, device="vxpu")
+                torch_vxpu.synchronize()
+                h_bad = sess.extract_handle(bad)
+                self.servicer._sessions[sess.session_id].free_handles([h_bad])  # pyright: ignore[reportPrivateUsage]
+                torch.zeros((2, 2)).copy_(bad, non_blocking=True)
+                with self.assertRaises(torch_vxpu.TensorStreamError) as ctx:
+                    _ = good.cpu()
+                self.assertEqual(ctx.exception.code, int(grpc.StatusCode.NOT_FOUND.value[0]))
+            self.assertEqual(_stream_threads(), [])
+
+            # 4. Unobserved worker error surfaces on close()/disconnect() while still cleaning up.
+            sess_err = torch_vxpu.connect(self.addr, device="cpu")
+            x = torch.ones((2, 2), device="vxpu")
+            torch_vxpu.synchronize()
+            h = sess_err.extract_handle(x)
+            self.servicer._sessions[sess_err.session_id].free_handles([h])  # pyright: ignore[reportPrivateUsage]
+            torch.zeros((2, 2)).copy_(x, non_blocking=True)
+            with self.assertRaises(torch_vxpu.TensorStreamError) as ctx:
+                torch_vxpu.disconnect()
+            self.assertEqual(ctx.exception.code, int(grpc.StatusCode.NOT_FOUND.value[0]))
+            self.assertTrue(sess_err.closed)
+            self.assertIsNone(torch_vxpu.active_session())
+            self.assertEqual(_stream_threads(), [])
+
+            # 5. Local async copy error (worker dtype mismatch) surfaces on synchronize().
+            with torch_vxpu.connect(self.addr, device="cpu") as sess:
+                x = torch.ones((2, 2), dtype=torch.float32, device="vxpu")
+                torch_vxpu.synchronize()
+                h = sess.extract_handle(x)
+                worker_sess = self.servicer._sessions[sess.session_id]  # pyright: ignore[reportPrivateUsage]
+                worker_sess.free_handles([h])
+                worker_sess.store_tensor(torch.ones((2, 2), dtype=torch.int64), handle=h)
+                torch.zeros((2, 2), dtype=torch.float32).copy_(x, non_blocking=True)
+                with self.assertRaisesRegex(RuntimeError, "does not match client tensor dtype"):
+                    torch_vxpu.synchronize()
+            self.assertEqual(_stream_threads(), [])
+
+            # 6. Shared session close with two failing local async copies still detaches
+            #    callbacks, clears _active_session, and advances handle allocation.
+            with remote.enable(router=self.addr, device="cpu") as rsess:
+                shared_sess: torch_vxpu.VxpuSession | None = None
+                with self.assertRaisesRegex(RuntimeError, "does not match client tensor dtype"):
+                    with torch_vxpu.use_session(rsess) as shared_sess:
+                        a = torch.ones((2, 2), dtype=torch.float32, device="vxpu")
+                        b = torch.ones((2, 2), dtype=torch.float32, device="vxpu")
+                        torch_vxpu.synchronize()
+                        worker_sess = self.servicer._sessions[shared_sess.session_id]  # pyright: ignore[reportPrivateUsage]
+                        for t in (a, b):
+                            h = shared_sess.extract_handle(t)
+                            worker_sess.free_handles([h])
+                            worker_sess.store_tensor(torch.ones((2, 2), dtype=torch.int64), handle=h)
+                        torch.zeros((2, 2), dtype=torch.float32).copy_(a, non_blocking=True)
+                        torch.zeros((2, 2), dtype=torch.float32).copy_(b, non_blocking=True)
+                assert shared_sess is not None
+                self.assertTrue(shared_sess.closed)
+                self.assertIsNone(torch_vxpu.active_session())
+                self.assertEqual(_stream_threads(), [])
+                # Re-attaching works cleanly without stale callbacks or handle collisions.
+                with torch_vxpu.use_session(rsess):
+                    c = torch.full((2, 2), 9.0, device="vxpu")
+                    self.assertTrue(torch.allclose(c.cpu(), torch.full((2, 2), 9.0)))
 
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(_IsolatedSuite)
     result = unittest.TextTestRunner(verbosity=2).run(suite)

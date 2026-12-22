@@ -30,6 +30,7 @@ import itertools
 import os
 import queue
 import threading
+import time
 import weakref
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from types import ModuleType, TracebackType
@@ -82,6 +83,9 @@ _DTYPE_TO_SCALAR_TYPE_INT: dict[torch.dtype, int] = {
     torch.float8_e5m2: 23,
     torch.float8_e4m3fn: 24,
 }
+_SCALAR_TYPE_INT_TO_DTYPE: dict[int, torch.dtype] = {
+    val: dtype for dtype, val in _DTYPE_TO_SCALAR_TYPE_INT.items()
+}
 
 
 StaticTensorMeta = tuple[tuple[int, ...], tuple[int, ...], torch.dtype]
@@ -107,6 +111,10 @@ class _NativeExt(Protocol):
         next_handle: int,
         flush_stream_frames: Callable[[list[bytes]], None] | None = None,
         max_stream_interned_ops: int = _MAX_STREAM_INTERNED_OPS,
+        get_tensor_async: Callable[[int, torch.Tensor, int], bool] | None = None,
+        record_event: Callable[[], int] | None = None,
+        query_event: Callable[[int], bool] | None = None,
+        sync_event: Callable[[int], None] | None = None,
     ) -> None: ...
     def clear_callbacks(self) -> list[int]: ...
     def flush(self) -> None: ...
@@ -413,11 +421,21 @@ class _StreamCall(Iterator[worker_pb2.StreamResponse], Protocol):
     def cancel(self) -> bool: ...
 
 
-class _PendingReply:
-    __slots__ = ("event", "response")
+class _PendingRequest:
+    __slots__ = ("send_seq", "wants_reply", "dst", "expected_dtype", "response")
 
-    def __init__(self) -> None:
-        self.event = threading.Event()
+    def __init__(
+        self,
+        send_seq: int,
+        *,
+        wants_reply: bool = False,
+        dst: torch.Tensor | None = None,
+        expected_dtype: torch.dtype | None = None,
+    ) -> None:
+        self.send_seq = send_seq
+        self.wants_reply = wants_reply
+        self.dst = dst
+        self.expected_dtype = expected_dtype
         self.response: worker_pb2.StreamResponse | None = None
 
 
@@ -469,16 +487,24 @@ class _TensorStreamClient:
             else None
         )
         self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
         self._req_q: queue.Queue[_StreamFrame | None] = queue.Queue()
         self._open_event = threading.Event()
         self._opened = False
         self._closed = False
         self._sentinel_sent = False
         self._error: BaseException | None = None
-        self._waiters: dict[int, _PendingReply] = {}
-        self._next_req_id = 1
-        self._send_seq = 0
-        self._acked_seq = 0
+        self._error_observed = False
+        self._pending: dict[int, _PendingRequest] = {}
+        self._async_errors: dict[int, BaseException] = {}
+        self._next_req_id: int = 1
+        self._send_seq: int = 0
+        self._acked_seq: int = 0
+        self._work_seq: int = 0
+        self._last_reply_req_id: int = 0
+        self._last_reply_work_seq: int = 0
+        self._last_async_copy_req_id: int = 0
+        self._completed_req_id: int = 0
         self._call: _StreamCall | None = None
         self._reader: threading.Thread | None = None
 
@@ -524,26 +550,20 @@ class _TensorStreamClient:
             return False
         raise err if err is not None else TensorStreamError("TensorStream closed before StreamOpened")
 
-    def _drain_waiters_locked(self, *, send_sentinel: bool) -> list[_PendingReply]:
-        waiters = list(self._waiters.values())
-        self._waiters.clear()
+    def _clear_pending_locked(self, *, send_sentinel: bool) -> None:
+        self._pending.clear()
         if send_sentinel and not self._sentinel_sent:
             self._sentinel_sent = True
             self._req_q.put_nowait(None)
-        return waiters
-
-    def _wake(self, waiters: Sequence[_PendingReply]) -> None:
-        self._open_event.set()
-        for waiter in waiters:
-            waiter.event.set()
+        self._cond.notify_all()
 
     def _fail(self, err: BaseException, *, cancel_call: bool = False) -> None:
         with self._lock:
             if self._error is None:
                 self._error = err
             call = self._call
-            waiters = self._drain_waiters_locked(send_sentinel=True)
-        self._wake(waiters)
+            self._clear_pending_locked(send_sentinel=True)
+        self._open_event.set()
         if cancel_call and call is not None:
             call.cancel()
 
@@ -558,9 +578,9 @@ class _TensorStreamClient:
                         self._opened = True
                     self._open_event.set()
                 elif kind == "get_tensor_reply":
-                    self._complete_waiter(int(resp.get_tensor_reply.request_id), resp)
+                    self._complete_reply(int(resp.get_tensor_reply.request_id), resp)
                 elif kind == "sync_reply":
-                    self._complete_waiter(int(resp.sync_reply.request_id), resp)
+                    self._complete_reply(int(resp.sync_reply.request_id), resp)
                 elif kind == "error_reply":
                     self._fail(_format_stream_error(resp.error_reply), cancel_call=True)
                     return
@@ -574,28 +594,91 @@ class _TensorStreamClient:
                 unexpected = not self._closed
                 if unexpected and self._error is None:
                     self._error = TensorStreamError("TensorStream closed unexpectedly by server")
-                waiters = self._drain_waiters_locked(send_sentinel=unexpected)
-            self._wake(waiters)
+                self._clear_pending_locked(send_sentinel=unexpected)
+            self._open_event.set()
         except BaseException as err:
             self._fail(err, cancel_call=True)
 
-    def _complete_waiter(self, req_id: int, resp: worker_pb2.StreamResponse) -> None:
+    def _complete_reply(self, req_id: int, resp: worker_pb2.StreamResponse) -> None:
         with self._lock:
-            waiter = self._waiters.pop(req_id, None)
-        if waiter is not None:
-            waiter.response = resp
-            waiter.event.set()
+            pending = self._pending.get(req_id)
+            if pending is None:
+                self._completed_req_id = max(self._completed_req_id, req_id)
+                self._cond.notify_all()
+                return
+            dst = pending.dst
+            expected_dtype = pending.expected_dtype
+            pending.dst = None
+
+        copy_err: BaseException | None = None
+        if dst is not None:
+            if resp.WhichOneof("frame") != "get_tensor_reply":
+                copy_err = TensorStreamError(
+                    f"expected get_tensor_reply, got {resp.WhichOneof('frame')!r}",
+                    request_id=req_id,
+                )
+            else:
+                reply = resp.get_tensor_reply
+                meta = reply.tensor
+                try:
+                    copy_ctx = (
+                        torch.inference_mode()
+                        if dst.is_inference()
+                        else torch.no_grad()
+                    )
+                    with copy_ctx:
+                        downloaded = worker_server.bytes_to_tensor(
+                            reply.data,
+                            [int(d) for d in meta.shape],
+                            meta.dtype,
+                            torch.device("cpu"),
+                        )
+                        if downloaded.dtype != expected_dtype:
+                            raise RuntimeError(
+                                f"vxpu worker tensor dtype {downloaded.dtype} does not match "
+                                f"client tensor dtype {expected_dtype}"
+                            )
+                        dst.copy_(downloaded)
+                except BaseException as err:
+                    copy_err = err
+
+        with self._lock:
+            if self._pending.get(req_id) is pending:
+                if pending.wants_reply:
+                    pending.response = resp
+                else:
+                    self._pending.pop(req_id, None)
+            if copy_err is not None:
+                self._async_errors[req_id] = copy_err
+            self._acked_seq = max(self._acked_seq, pending.send_seq)
+            self._completed_req_id = max(self._completed_req_id, req_id)
+            self._cond.notify_all()
 
     def _check_open_locked(self) -> None:
         if self._error is not None:
+            self._error_observed = True
             raise self._error
         if self._closed:
             raise TensorStreamError("TensorStream is closed")
 
+    def _pop_async_error_locked(self, max_req_id: int) -> BaseException | None:
+        matching = [rid for rid in self._async_errors if rid <= max_req_id]
+        if not matching:
+            return None
+        return self._async_errors.pop(min(matching))
+
+    def mark_external_work(self) -> None:
+        """Records device work submitted via unary RPCs so Event.record() synchronizes it."""
+        with self._lock:
+            self._work_seq += 1
+
     def send(self, req: worker_pb2.StreamRequest) -> None:
+        is_work = req.WhichOneof("frame") not in ("free_handles", "intern_op")
         with self._lock:
             self._check_open_locked()
             self._send_seq += 1
+            if is_work:
+                self._work_seq += 1
             self._req_q.put_nowait(req)
 
     def send_raw_frames(self, frames: Sequence[bytes]) -> None:
@@ -606,48 +689,157 @@ class _TensorStreamClient:
             self._check_open_locked()
             for raw in frames:
                 self._send_seq += 1
+                self._work_seq += 1
                 if self._supports_raw_frames:
                     self._req_q.put_nowait(raw)
                 else:
                     self._req_q.put_nowait(worker_pb2.StreamRequest.FromString(raw))
 
+    def _alloc_req_locked(
+        self,
+        *,
+        syncs_device: bool = True,
+        wants_reply: bool = False,
+        dst: torch.Tensor | None = None,
+        expected_dtype: torch.dtype | None = None,
+    ) -> int:
+        req_id = self._next_req_id
+        self._next_req_id += 1
+        self._pending[req_id] = _PendingRequest(
+            self._send_seq,
+            wants_reply=wants_reply,
+            dst=dst,
+            expected_dtype=expected_dtype,
+        )
+        if syncs_device:
+            self._last_reply_req_id = req_id
+            self._last_reply_work_seq = self._work_seq
+        return req_id
+
+    def get_tensor_async(
+        self,
+        handle: int,
+        dst: torch.Tensor,
+        expected_dtype: torch.dtype,
+    ) -> int:
+        """Enqueues a non-blocking StreamGetTensor that copies into dst upon reply."""
+        with self._lock:
+            self._check_open_locked()
+            req_id = self._alloc_req_locked(dst=dst, expected_dtype=expected_dtype)
+            self._last_async_copy_req_id = req_id
+            self._req_q.put_nowait(
+                worker_pb2.StreamRequest(
+                    get_tensor=worker_pb2.StreamGetTensor(request_id=req_id, handle=handle)
+                )
+            )
+            return req_id
+
+    def record_event(self) -> int:
+        """Returns a stream marker covering all work and async copies enqueued so far."""
+        with self._lock:
+            if self._error is not None:
+                return max(self._last_reply_req_id, 1)
+            if self._closed:
+                return 0
+            if self._work_seq == self._last_reply_work_seq:
+                return self._last_reply_req_id
+            req_id = self._alloc_req_locked()
+            self._req_q.put_nowait(
+                worker_pb2.StreamRequest(
+                    sync=worker_pb2.StreamSync(request_id=req_id, wait=True)
+                )
+            )
+            return req_id
+
+    def query_event(self, req_id: int) -> bool:
+        """Reports whether all work up to req_id has completed."""
+        if req_id <= 0:
+            return True
+        with self._lock:
+            return (
+                self._completed_req_id >= req_id
+                or self._error is not None
+                or self._closed
+            )
+
+    def wait_for(
+        self,
+        req_id: int,
+        *,
+        ignore_observed_stream_error: bool = False,
+    ) -> None:
+        """Blocks until req_id completes and propagates any stream or copy error."""
+        if req_id <= 0:
+            return
+        deadline = time.monotonic() + self._timeout
+        timed_out = False
+        with self._cond:
+            while (
+                self._completed_req_id < req_id
+                and self._error is None
+                and not self._closed
+            ):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    break
+                self._cond.wait(timeout=remaining)
+
+            if not timed_out:
+                if self._error is not None:
+                    if ignore_observed_stream_error and self._error_observed:
+                        return
+                    self._error_observed = True
+                    raise self._error
+                copy_err = self._pop_async_error_locked(req_id)
+                if copy_err is not None:
+                    raise copy_err
+                if self._completed_req_id < req_id:
+                    raise TensorStreamError(
+                        f"TensorStream closed while awaiting reply (request_id={req_id})",
+                        request_id=req_id,
+                    )
+                return
+
+        err = TensorStreamError(
+            f"timed out waiting for TensorStream reply (request_id={req_id})",
+            request_id=req_id,
+        )
+        self._fail(err, cancel_call=True)
+        with self._lock:
+            self._error_observed = True
+            raise self._error if self._error is not None else err
+
     def _round_trip(
         self,
         make_req: Callable[[int], worker_pb2.StreamRequest],
         expected_frame: str,
+        *,
+        syncs_device: bool = True,
     ) -> worker_pb2.StreamResponse:
-        waiter = _PendingReply()
         with self._lock:
             self._check_open_locked()
-            req_id = self._next_req_id
-            self._next_req_id += 1
-            seq = self._send_seq
-            self._waiters[req_id] = waiter
+            req_id = self._alloc_req_locked(syncs_device=syncs_device, wants_reply=True)
             self._req_q.put_nowait(make_req(req_id))
 
-        if not waiter.event.wait(timeout=self._timeout):
-            err = TensorStreamError(
-                f"timed out waiting for TensorStream reply (request_id={req_id})",
+        resp: worker_pb2.StreamResponse | None = None
+        try:
+            self.wait_for(req_id)
+        finally:
+            with self._lock:
+                pending = self._pending.pop(req_id, None)
+                resp = pending.response if pending is not None else None
+
+        if resp is None:
+            raise TensorStreamError(
+                f"TensorStream closed while awaiting reply (request_id={req_id})",
                 request_id=req_id,
             )
-            self._fail(err, cancel_call=True)
-            raise err
-
-        if waiter.response is not None:
-            with self._lock:
-                self._acked_seq = max(self._acked_seq, seq)
-            if waiter.response.WhichOneof("frame") != expected_frame:
-                raise TensorStreamError(
-                    f"expected {expected_frame}, got {waiter.response.WhichOneof('frame')!r}"
-                )
-            return waiter.response
-
-        with self._lock:
-            err = self._error
-        raise err if err is not None else TensorStreamError(
-            f"TensorStream closed while awaiting reply (request_id={req_id})",
-            request_id=req_id,
-        )
+        if resp.WhichOneof("frame") != expected_frame:
+            raise TensorStreamError(
+                f"expected {expected_frame}, got {resp.WhichOneof('frame')!r}"
+            )
+        return resp
 
     def get_tensor(self, handle: int) -> worker_pb2.StreamGetTensorReply:
         return self._round_trip(
@@ -663,15 +855,45 @@ class _TensorStreamClient:
                 sync=worker_pb2.StreamSync(request_id=rid, wait=wait)
             ),
             "sync_reply",
+            syncs_device=wait,
         )
 
+    def drain_async_copies(
+        self,
+        *,
+        ignore_observed_stream_error: bool = False,
+        clear_remaining_errors: bool = False,
+    ) -> None:
+        """Waits for all in-flight non-blocking D2H copies and raises any pending error."""
+        with self._lock:
+            target = max(self._last_async_copy_req_id, max(self._async_errors, default=0))
+            if target <= 0:
+                return
+            wait_target = max(target, self._completed_req_id)
+        try:
+            self.wait_for(
+                wait_target,
+                ignore_observed_stream_error=ignore_observed_stream_error,
+            )
+        finally:
+            if clear_remaining_errors:
+                with self._lock:
+                    self._async_errors.clear()
+
     def drain(self) -> None:
-        """Waits for all prior fire-and-forget frames to finish on the worker."""
+        """Waits for all prior fire-and-forget frames and async copies to finish on the worker."""
         with self._lock:
             self._check_open_locked()
             needs_drain = self._acked_seq < self._send_seq
+            pending_copy = self._last_async_copy_req_id
+            has_pending_copy = (
+                self._completed_req_id < pending_copy
+                or bool(self._async_errors)
+            )
         if needs_drain:
             self.sync(wait=False)
+        elif has_pending_copy:
+            self.wait_for(max(pending_copy, self._completed_req_id))
 
     def close(self, *, cancel: bool = False) -> None:
         with self._lock:
@@ -679,8 +901,8 @@ class _TensorStreamClient:
             self._closed = True
             should_cancel = cancel or self._error is not None
             call, reader = self._call, self._reader
-            waiters = self._drain_waiters_locked(send_sentinel=True)
-        self._wake(waiters)
+            self._clear_pending_locked(send_sentinel=True)
+        self._open_event.set()
         if should_cancel and call is not None:
             call.cancel()
         if reader is not None and reader is not threading.current_thread() and not was_closed:
@@ -825,6 +1047,8 @@ class VxpuSession:
         self._forward = forward
         self._owns_session = owns_session
         self._closed = False
+        self._unary_event_seq = 0
+        self._unary_synced_seq = 0
         self._pending_fn_frees: list[int] = []
         self._stack = contextlib.ExitStack()
         self._ext = ensure_registered()
@@ -848,6 +1072,10 @@ class VxpuSession:
                 next_client_handle,
                 self._flush_stream_frames if self._stream is not None else None,
                 _MAX_STREAM_INTERNED_OPS,
+                self._get_tensor_async if self._stream is not None else None,
+                self._record_event,
+                self._query_event,
+                self._sync_event,
             )
             self._stack.enter_context(plan.override_env("USE_HUB_KERNELS", "0"))
             self._stack.enter_context(plan.override_env("HF_DEACTIVATE_ASYNC_LOAD", "1"))
@@ -1093,6 +1321,8 @@ class VxpuSession:
             ),
             timeout=self._timeout,
         )
+        if self._stream is not None:
+            self._stream.mark_external_work()
         return [self._wrap_tensor_meta(meta) for meta in resp.outputs]
 
     def _put_tensor(self, cpu_tensor: torch.Tensor) -> int:
@@ -1164,7 +1394,10 @@ class VxpuSession:
         req = worker_pb2.RunOpRequest(
             session_id=self.session_id, op=op_name, args=args, kwargs=kwargs
         )
-        return _decode_op_result_to_tagged(self._stub.RunOp(req, timeout=self._timeout).result)
+        result = _decode_op_result_to_tagged(self._stub.RunOp(req, timeout=self._timeout).result)
+        if self._stream is not None:
+            self._stream.mark_external_work()
+        return result
 
     def _free_tensors_unary(self, handles: list[int]) -> None:
         self._stub.FreeTensors(
@@ -1195,6 +1428,42 @@ class VxpuSession:
             timeout=self._timeout,
         )
 
+    def _get_tensor_async(
+        self, handle: int, dst: torch.Tensor, scalar_type: int
+    ) -> bool:
+        if self._stream is None:
+            return False
+        expected_dtype = _SCALAR_TYPE_INT_TO_DTYPE.get(scalar_type)
+        if expected_dtype is None:
+            return False
+        self._stream.get_tensor_async(handle, dst, expected_dtype)
+        return True
+
+    def _record_event(self) -> int:
+        if self._closed:
+            return 0
+        if self._stream is not None:
+            return self._stream.record_event()
+        self._unary_event_seq += 1
+        return self._unary_event_seq
+
+    def _query_event(self, marker: int) -> bool:
+        if self._closed or marker <= 0:
+            return True
+        if self._stream is not None:
+            return self._stream.query_event(marker)
+        return True
+
+    def _sync_event(self, marker: int) -> None:
+        if self._closed or marker <= 0:
+            return
+        if self._stream is not None:
+            self._stream.wait_for(marker)
+            return
+        if marker > self._unary_synced_seq:
+            self._sync_rpc()
+            self._unary_synced_seq = marker
+
     def flush(self) -> None:
         if not self._closed:
             self._ext.flush()
@@ -1213,7 +1482,16 @@ class VxpuSession:
         global _active_session, _next_shared_handle
         if self._closed:
             return
+        close_err: BaseException | None = None
         try:
+            if self._stream is not None:
+                try:
+                    self._stream.drain_async_copies(
+                        ignore_observed_stream_error=True,
+                        clear_remaining_errors=True,
+                    )
+                except BaseException as err:
+                    close_err = err
             flush_failed = False
             try:
                 self._ext.flush()
@@ -1222,6 +1500,10 @@ class VxpuSession:
                 self._flush_fn_frees()
             except (grpc.RpcError, TensorStreamError):
                 flush_failed = True
+            except Exception as err:
+                flush_failed = True
+                if close_err is None:
+                    close_err = err
             if not self._owns_session:
                 _next_shared_handle = max(_next_shared_handle, self._ext.next_client_handle())
             abandoned_frees: list[int] = []
@@ -1248,6 +1530,9 @@ class VxpuSession:
                     pass
         finally:
             try:
+                if _active_session is self:
+                    self._ext.clear_callbacks()
+                    _active_session = None
                 if self._stream is not None:
                     self._stream.close(cancel=True)
                     self._stream = None
@@ -1266,6 +1551,8 @@ class VxpuSession:
                     finally:
                         self._closed = True
                         self._stack.close()
+        if close_err is not None:
+            raise close_err
 
     def __enter__(self) -> VxpuSession:
         return self
@@ -1276,7 +1563,11 @@ class VxpuSession:
         exc: BaseException | None,
         tb: TracebackType | None,
     ) -> None:
-        del exc_type, exc, tb
+        del exc_type, tb
+        if exc is not None:
+            with contextlib.suppress(Exception):
+                self.close()
+            return
         self.close()
 
 
