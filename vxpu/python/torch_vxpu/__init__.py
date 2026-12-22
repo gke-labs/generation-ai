@@ -118,6 +118,7 @@ class _NativeExt(Protocol):
     ) -> None: ...
     def clear_callbacks(self) -> list[int]: ...
     def flush(self) -> None: ...
+    def empty_cache(self) -> None: ...
     def sync(self) -> None: ...
     def get_handle(self, tensor: torch.Tensor) -> int: ...
     def wrap_handle(
@@ -206,6 +207,10 @@ class _VxpuDeviceModule:
         synchronize()
 
     @staticmethod
+    def empty_cache() -> None:
+        empty_cache()
+
+    @staticmethod
     def manual_seed(seed: int) -> None:
         del seed
 
@@ -240,6 +245,7 @@ def _make_device_module() -> ModuleType:
         "current_device",
         "set_device",
         "synchronize",
+        "empty_cache",
         "manual_seed",
         "manual_seed_all",
         "get_rng_state",
@@ -1695,6 +1701,12 @@ def flush() -> None:
     """Flushes queued C++ ops and handle frees to TensorWorker."""
     if _ext is not None:
         _ext.flush()
+
+
+def empty_cache() -> None:
+    """Flushes deferred handle frees to TensorWorker when a session is active."""
+    if _ext is not None:
+        _ext.empty_cache()
 
 
 def synchronize() -> None:

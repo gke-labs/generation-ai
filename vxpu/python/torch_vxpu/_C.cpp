@@ -15,7 +15,7 @@
 // Exploratory C++ PrivateUse1 backend extension for vxpu (torch_vxpu).
 //
 // Registers "vxpu" on PyTorch's PrivateUse1 dispatch key with a zero-byte
-// handle-backed c10::Allocator, a minimal DeviceGuardImplInterface and
+// handle-backed c10::DeviceAllocator, a minimal DeviceGuardImplInterface and
 // PrivateUse1HooksInterface, minimal ATen kernels (empty, empty_strided,
 // _copy_from, resize_, as_strided, _local_scalar_dense), and a boxed catch-all
 // fallback that batches ops in C++ and flushes them via Python RPC callbacks.
@@ -29,6 +29,7 @@
 #include <ATen/core/dispatch/Dispatcher.h>
 #include <ATen/detail/PrivateUse1HooksInterface.h>
 #include <c10/core/Allocator.h>
+#include <c10/core/CachingDeviceAllocator.h>
 #include <c10/core/DeviceType.h>
 #include <c10/core/GeneratorImpl.h>
 #include <c10/core/MemoryFormat.h>
@@ -61,6 +62,7 @@ struct HandleContext {
   std::mutex mu;
   uint64_t handle = 0;
   uint64_t session_epoch = 0;
+  size_t nbytes = 0;
   std::vector<int64_t> lazy_sizes;
   std::vector<int64_t> lazy_strides;
   c10::ScalarType lazy_dtype = c10::ScalarType::Undefined;
@@ -228,33 +230,136 @@ void restore_pending_frees(uint64_t epoch, const std::vector<uint64_t>& frees) {
   }
 }
 
-void vxpu_handle_deleter(void* ptr) {
-  if (ptr == nullptr) {
-    return;
-  }
-  auto* ctx = static_cast<HandleContext*>(ptr);
-  enqueue_free_handle(ctx->session_epoch, ctx->handle);
-  delete ctx;
-  state().live_contexts.fetch_sub(1, std::memory_order_relaxed);
-}
+constexpr size_t kSmallPoolCutoff = size_t{1} << 20;
 
-struct VxpuAllocator final : public c10::Allocator {
-  c10::DataPtr allocate(size_t /*nbytes*/) override {
+void flush_pending_ops();
+void vxpu_handle_deleter(void* ptr);
+
+struct VxpuAllocator final : public c10::DeviceAllocator {
+  c10::DataPtr allocate(size_t nbytes) override {
     auto& st = state();
     auto* ctx = new HandleContext();
     ctx->session_epoch = st.session_epoch.load(std::memory_order_acquire);
+    ctx->nbytes = nbytes;
     st.live_contexts.fetch_add(1, std::memory_order_relaxed);
+    record_alloc(nbytes);
     return c10::DataPtr(ctx, ctx, &vxpu_handle_deleter, c10::Device(c10::DeviceType::PrivateUse1, 0));
   }
   c10::DeleterFnPtr raw_deleter() const override { return &vxpu_handle_deleter; }
   void copy_data(void*, const void*, std::size_t) const override {
     TORCH_CHECK(false, "VxpuAllocator::copy_data is not supported");
   }
+  bool initialized() override { return true; }
+  void emptyCache(c10::MempoolId_t /*mempool_id*/ = {0, 0}) override {
+    if (!state().has_session()) {
+      return;
+    }
+    flush_pending_ops();
+  }
+  void recordStream(const c10::DataPtr& /*ptr*/, c10::Stream stream) override {
+    TORCH_CHECK(stream.device().is_privateuseone(), "expected vxpu stream, got ", stream.device());
+    TORCH_CHECK(stream.device_index() == 0, "vxpu prototype supports only device index 0");
+  }
+  c10::CachingDeviceAllocator::DeviceStats getDeviceStats(c10::DeviceIndex device) override {
+    TORCH_CHECK(device == 0, "vxpu prototype supports only device index 0");
+    std::lock_guard<std::mutex> lock(stats_mu_);
+    return stats_;
+  }
+  void resetAccumulatedStats(c10::DeviceIndex device) override {
+    TORCH_CHECK(device == 0, "vxpu prototype supports only device index 0");
+    std::lock_guard<std::mutex> lock(stats_mu_);
+    for_each_stat_array([](c10::CachingAllocator::Stat& s) { s.reset_accumulated(); });
+    stats_.oversize_allocations.reset_accumulated();
+    stats_.oversize_segments.reset_accumulated();
+    stats_.num_alloc_retries = 0;
+    stats_.num_ooms = 0;
+    stats_.num_sync_all_streams = 0;
+    stats_.num_device_alloc = 0;
+    stats_.num_device_free = 0;
+    stats_.num_oom_rejections = 0;
+  }
+  void resetPeakStats(c10::DeviceIndex device) override {
+    TORCH_CHECK(device == 0, "vxpu prototype supports only device index 0");
+    std::lock_guard<std::mutex> lock(stats_mu_);
+    for_each_stat_array([](c10::CachingAllocator::Stat& s) { s.reset_peak(); });
+    stats_.oversize_allocations.reset_peak();
+    stats_.oversize_segments.reset_peak();
+  }
+
+  void record_alloc(size_t nbytes) {
+    const size_t agg = static_cast<size_t>(c10::CachingAllocator::StatType::AGGREGATE);
+    const size_t pool = static_cast<size_t>(
+        nbytes < kSmallPoolCutoff
+            ? c10::CachingAllocator::StatType::SMALL_POOL
+            : c10::CachingAllocator::StatType::LARGE_POOL);
+    std::lock_guard<std::mutex> lock(stats_mu_);
+    for (size_t idx : {agg, pool}) {
+      stats_.allocation[idx].increase(1);
+      stats_.active[idx].increase(1);
+      stats_.allocated_bytes[idx].increase(nbytes);
+      stats_.reserved_bytes[idx].increase(nbytes);
+      stats_.active_bytes[idx].increase(nbytes);
+      stats_.requested_bytes[idx].increase(nbytes);
+    }
+    stats_.num_device_alloc += 1;
+  }
+
+  void record_free(size_t nbytes) {
+    const size_t agg = static_cast<size_t>(c10::CachingAllocator::StatType::AGGREGATE);
+    const size_t pool = static_cast<size_t>(
+        nbytes < kSmallPoolCutoff
+            ? c10::CachingAllocator::StatType::SMALL_POOL
+            : c10::CachingAllocator::StatType::LARGE_POOL);
+    std::lock_guard<std::mutex> lock(stats_mu_);
+    for (size_t idx : {agg, pool}) {
+      stats_.allocation[idx].decrease(1);
+      stats_.active[idx].decrease(1);
+      stats_.allocated_bytes[idx].decrease(nbytes);
+      stats_.reserved_bytes[idx].decrease(nbytes);
+      stats_.active_bytes[idx].decrease(nbytes);
+      stats_.requested_bytes[idx].decrease(nbytes);
+    }
+    stats_.num_device_free += 1;
+  }
+
+ private:
+  template <typename Fn>
+  void for_each_stat_array(Fn&& fn) {
+    for (auto* arr : {
+             &stats_.allocation,
+             &stats_.segment,
+             &stats_.active,
+             &stats_.inactive_split,
+             &stats_.allocated_bytes,
+             &stats_.reserved_bytes,
+             &stats_.active_bytes,
+             &stats_.inactive_split_bytes,
+             &stats_.requested_bytes}) {
+      for (auto& s : *arr) {
+        fn(s);
+      }
+    }
+  }
+
+  std::mutex stats_mu_;
+  c10::CachingDeviceAllocator::DeviceStats stats_;
 };
 
 VxpuAllocator& vxpu_allocator() {
   static auto* alloc = new VxpuAllocator();
   return *alloc;
+}
+
+void vxpu_handle_deleter(void* ptr) {
+  if (ptr == nullptr) {
+    return;
+  }
+  auto* ctx = static_cast<HandleContext*>(ptr);
+  enqueue_free_handle(ctx->session_epoch, ctx->handle);
+  const size_t nbytes = ctx->nbytes;
+  delete ctx;
+  vxpu_allocator().record_free(nbytes);
+  state().live_contexts.fetch_sub(1, std::memory_order_relaxed);
 }
 
 HandleContext* get_handle_ctx(const at::Tensor& t) {
@@ -3304,6 +3409,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       py::arg("sync_event") = py::none());
   m.def("clear_callbacks", &vxpu_ext::clear_callbacks);
   m.def("flush", &vxpu_ext::flush_pending_ops);
+  m.def("empty_cache", []() { vxpu_ext::vxpu_allocator().emptyCache(); });
   m.def("sync", &vxpu_ext::sync_remote);
   m.def("get_handle", &vxpu_ext::materialize_if_lazy);
   m.def("wrap_handle", [](uint64_t h, std::vector<int64_t> sz, std::vector<int64_t> st, int dt) {
