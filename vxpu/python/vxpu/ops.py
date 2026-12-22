@@ -38,7 +38,7 @@ from typing import Any
 import torch
 from torch.library import custom_op
 
-from . import experts_cpu, kernels, triton_ops
+from . import experts_cpu, fp8_ops, kernels, triton_ops
 from .kernels.fused_add_rmsnorm import validate_fused_add_rmsnorm_args
 from .kernels.fused_qk_norm_rope import validate_fused_qk_norm_rope_args
 from .kernels.gqa_attention import validate_gqa_attention_args
@@ -49,6 +49,8 @@ from .kernels.moe_topk_softmax import validate_moe_topk_softmax_args
 from .kernels.paged_gqa_attention import validate_paged_gqa_attention_args
 from .kernels.paged_kv_write import validate_paged_kv_write_args
 from .plan import Impl, Plan, default_plan, implementation
+
+fp8_ops.ensure_registered()
 
 
 class External:

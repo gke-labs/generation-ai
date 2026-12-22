@@ -53,6 +53,7 @@ RUN if [ -f /src/transformers/pyproject.toml ]; then \
         "cuda-toolkit[nvcc,cccl,nvml]" \
         torchao==0.18.0 \
         "${TRANSFORMERS}" \
+        kernels \
         grpcio \
         grpcio-health-checking \
         "protobuf>=7.37.0" \

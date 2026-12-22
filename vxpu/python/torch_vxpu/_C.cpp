@@ -282,6 +282,7 @@ std::string scalar_type_to_name(c10::ScalarType st) {
     case c10::ScalarType::ComplexDouble: return "complex128";
     case c10::ScalarType::Float8_e4m3fn: return "float8_e4m3fn";
     case c10::ScalarType::Float8_e5m2: return "float8_e5m2";
+    case c10::ScalarType::Float8_e8m0fnu: return "float8_e8m0fnu";
     default: TORCH_CHECK(false, "unsupported vxpu dtype: ", c10::toString(st));
   }
 }

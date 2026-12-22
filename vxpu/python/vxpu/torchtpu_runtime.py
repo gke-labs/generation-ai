@@ -31,7 +31,7 @@ from typing import Any
 
 import torch
 
-from . import plan
+from . import fp8_ops, plan
 
 CACHE_ENV_VAR = "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT"
 
@@ -85,11 +85,13 @@ def format_tpu_device_name(device_str: str) -> str:
 def _import_torch_tpu() -> Any:
     """Lazily imports the optional torch_tpu package."""
     try:
-        return importlib.import_module("torch_tpu")
+        mod = importlib.import_module("torch_tpu")
     except ImportError as exc:
         raise RuntimeError(
             "TorchTPU device requested but torch_tpu is not installed"
         ) from exc
+    fp8_ops.ensure_registered()
+    return mod
 
 
 def _tpu_device_count() -> int:

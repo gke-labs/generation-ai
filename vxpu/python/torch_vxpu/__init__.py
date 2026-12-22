@@ -43,8 +43,10 @@ from torch.utils.backend_registration import (
     rename_privateuse1_backend,
 )
 
-from vxpu import client, plan, remote, server_target, worker_pb2, worker_pb2_grpc, worker_server
+from vxpu import client, fp8_ops, plan, remote, server_target, worker_pb2, worker_pb2_grpc, worker_server
 from vxpu.remote import SavedArtifact, SessionStats
+
+fp8_ops.ensure_registered()
 
 _CPP_SOURCE: str = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_C.cpp")
 
@@ -82,6 +84,7 @@ _DTYPE_TO_SCALAR_TYPE_INT: dict[torch.dtype, int] = {
     torch.bfloat16: 15,
     torch.float8_e5m2: 23,
     torch.float8_e4m3fn: 24,
+    torch.float8_e8m0fnu: 44,
 }
 _SCALAR_TYPE_INT_TO_DTYPE: dict[int, torch.dtype] = {
     val: dtype for dtype, val in _DTYPE_TO_SCALAR_TYPE_INT.items()

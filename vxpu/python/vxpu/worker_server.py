@@ -36,6 +36,7 @@ import functools
 import gc
 import hashlib
 import importlib
+import inspect
 import itertools
 import json
 import linecache
@@ -4127,6 +4128,215 @@ def _resolve_torchtpu_cache_dir(package_dir: str, torchtpu_cache_dir: str = "") 
     return torchtpu_cache_dir or (os.path.join(package_dir, "torchtpu") if package_dir else "")
 
 
+_triton_wrap_patch_lock = threading.Lock()
+_UNMEMOIZED_TRITON_DFS_MARKERS: tuple[str, ...] = (
+    "def _find_arg_access_count(",
+    "elif isinstance(arg, Intermediate) and not arg.fake():",
+    "stack.extend(op.args)",
+)
+_TRITON_POINTER_ONLY_OPS: frozenset[str] = frozenset((
+    "tt.make_tensor_ptr",
+    "tt.advance",
+    "tt.make_tensor_descriptor",
+))
+
+
+def _needs_triton_access_count_patch(fn: Callable[..., object]) -> bool:
+    """Reports whether fn matches PyTorch 2.14.1's un-memoized _find_arg_access_count DFS."""
+    try:
+        source = inspect.getsource(fn)
+    except (OSError, TypeError):
+        return False
+    if not all(marker in source for marker in _UNMEMOIZED_TRITON_DFS_MARKERS):
+        return False
+    dfs_start = source.find("def _find_arg_access_count(")
+    dfs_end = source.find("return access_count", dfs_start)
+    if dfs_start < 0 or dfs_end < 0:
+        return False
+    dfs_body = source[dfs_start:dfs_end]
+    return "visited" not in dfs_body and "visit_count" not in dfs_body
+
+
+def _collect_triton_kernel_stacks(
+    tkw: Any,
+    functions: Mapping[str, Mapping[Any, Sequence[Any]]],
+    fn_name: str,
+) -> tuple[list[Any], list[Any]]:
+    """Collects initial write and read SSA roots for a Triton kernel function."""
+    kernel_access_ops: Mapping[str, Any] = tkw._KERNEL_ACCESS_OPS
+    ops = functions[fn_name]
+    tma_stores = tkw.get_tma_stores(functions, fn_name)
+    write_stack: list[Any] = []
+    read_stack: list[Any] = []
+    for op_list in ops.values():
+        for op in op_list:
+            op_info = kernel_access_ops.get(op.name)
+            if op_info is not None and op_info.ignore_if is not None:
+                if op_info.ignore_if(op):
+                    continue
+                raise RuntimeError(
+                    f"ttir analysis hit an op we do not know how to analyze: {op.name}"
+                )
+            if op.name == "tt.experimental_tensormap_create":
+                if len(op.args) < 2:
+                    raise AssertionError(
+                        f"tt.experimental_tensormap_create expected at least 2 args, "
+                        f"got {len(op.args)}"
+                    )
+                if op.args[0] in tma_stores:
+                    write_stack.append(op.args[1])
+            if op.name == "tt.call":
+                if op.fn_call_name not in functions:
+                    raise AssertionError(
+                        f"Function {op.fn_call_name} not found in functions dict"
+                    )
+                nested_names = tuple(f"_arg{i}" for i in range(len(op.args)))
+                accesses = tkw.analyze_kernel_access(
+                    functions, op.fn_call_name, len(op.args), nested_names, None
+                )
+                written = {dep.name for dep in accesses.read_writes.writes}
+                read = {dep.name for dep in accesses.read_writes.reads}
+                for arg, name in zip(op.args, nested_names):
+                    if name in written:
+                        write_stack.append(arg)
+                    if name in read:
+                        read_stack.append(arg)
+                continue
+            if op_info is not None and op_info.write_indexes is not None:
+                write_stack.extend(op.args[idx] for idx in op_info.write_indexes(op))
+            if op_info is not None and op_info.read_indexes is not None:
+                read_stack.extend(op.args[idx] for idx in op_info.read_indexes(op))
+    return write_stack, read_stack
+
+
+def _bounded_triton_arg_access_count(
+    tkw: Any,
+    ops: Mapping[Any, Sequence[Any]],
+    initial_stack: list[Any],
+    num_args: int,
+    tensor_arg_indices: frozenset[int] | None,
+    *,
+    skip_loads: bool,
+) -> dict[int, int]:
+    """Counts parameter accesses in linear time by capping Intermediate visits at 2."""
+    param_cls: type[Any] = tkw.Param
+    intermediate_cls: type[Any] = tkw.Intermediate
+    access_count: dict[int, int] = {}
+    visit_count: dict[Any, int] = {}
+    stack = initial_stack[:]
+    while stack:
+        arg = stack.pop()
+        if isinstance(arg, param_cls):
+            if arg.idx >= num_args:
+                continue
+            if tensor_arg_indices is not None and arg.idx not in tensor_arg_indices:
+                continue
+            access_count[arg.idx] = access_count.get(arg.idx, 0) + 1
+        elif isinstance(arg, intermediate_cls) and not arg.fake():
+            seen = visit_count.get(arg, 0)
+            if seen >= 2:
+                continue
+            visit_count[arg] = seen + 1
+            for op in ops.get(arg, ()):
+                if skip_loads and op.name == "tt.load":
+                    continue
+                if op.name in _TRITON_POINTER_ONLY_OPS:
+                    stack.append(op.args[0])
+                else:
+                    stack.extend(op.args)
+    return access_count
+
+
+def _build_triton_tensor_accesses(
+    tkw: Any,
+    write_count: Mapping[int, int],
+    read_count: Mapping[int, int],
+    tensor_names: tuple[str, ...],
+) -> Any:
+    """Builds TensorAccesses and epilogue-fusion eligibility from access counts."""
+    from torch._inductor.dependencies import ReadWrites, StarDep
+
+    ordered_set_cls: Any = tkw.OrderedSet
+    writes = ordered_set_cls(StarDep(tensor_names[i]) for i in sorted(write_count.keys()))
+    reads = ordered_set_cls(StarDep(tensor_names[i]) for i in sorted(read_count.keys()))
+    read_writes = ReadWrites(reads=reads, writes=writes, index_exprs=ordered_set_cls())
+
+    can_fuse_epilogue = False
+    if len(write_count) == 1:
+        written_idx = next(iter(write_count))
+        if write_count[written_idx] == 1:
+            written_name = next(iter(writes)).name
+            can_fuse_epilogue = not any(dep.name == written_name for dep in reads)
+    return tkw.TensorAccesses(read_writes=read_writes, can_fuse_epilogue=can_fuse_epilogue)
+
+
+def _make_bounded_analyze_kernel_access(tkw: Any) -> Callable[..., Any]:
+    """Builds a visit-capped analyze_kernel_access implementation bound to tkw."""
+
+    def _analyze_kernel_access(
+        functions: Mapping[str, Mapping[Any, Sequence[Any]]],
+        fn_name: str,
+        num_args: int,
+        tensor_names: tuple[str, ...],
+        tensor_arg_indices: frozenset[int] | None,
+    ) -> Any:
+        ops = functions[fn_name]
+        write_stack, read_stack = _collect_triton_kernel_stacks(tkw, functions, fn_name)
+        write_count = _bounded_triton_arg_access_count(
+            tkw, ops, write_stack, num_args, tensor_arg_indices, skip_loads=True
+        )
+        read_count = _bounded_triton_arg_access_count(
+            tkw, ops, read_stack, num_args, tensor_arg_indices, skip_loads=False
+        )
+        return _build_triton_tensor_accesses(tkw, write_count, read_count, tensor_names)
+
+    return _analyze_kernel_access
+
+
+def _patch_triton_kernel_wrap_access_count(tkw_module: Any | None = None) -> bool:
+    """Caps Intermediate DFS visits in triton_kernel_wrap.analyze_kernel_access at 2.
+
+    PyTorch 2.14.1 traverses Triton SSA IR without a visit guard, which causes
+    exponential compile hangs on kernels-community/finegrained-fp8. Capping each
+    Intermediate node to two visits makes traversal linear while preserving
+    exact {0, 1, >=2} access counts for epilogue fusion. Returns True when the
+    patch is applied and False when already patched or not applicable.
+    """
+    with _triton_wrap_patch_lock:
+        if tkw_module is None:
+            try:
+                tkw_module = importlib.import_module(
+                    "torch._higher_order_ops.triton_kernel_wrap"
+                )
+            except Exception:
+                return False
+        wrapper = getattr(tkw_module, "analyze_kernel_access", None)
+        if wrapper is None or getattr(wrapper, "_vxpu_visit_cap_patched", False):
+            return False
+        orig_fn = getattr(wrapper, "fn", None)
+        if not callable(orig_fn):
+            return False
+        required_attrs = (
+            "Intermediate",
+            "Param",
+            "OrderedSet",
+            "TensorAccesses",
+            "_KERNEL_ACCESS_OPS",
+            "get_tma_stores",
+        )
+        if not all(hasattr(tkw_module, attr) for attr in required_attrs):
+            return False
+        if not _needs_triton_access_count_patch(orig_fn):
+            return False
+        wrapper.fn = _make_bounded_analyze_kernel_access(tkw_module)
+        reset_fn = getattr(wrapper, "reset", None)
+        if callable(reset_fn):
+            reset_fn()
+        setattr(wrapper, "_vxpu_visit_cap_patched", True)
+        _LOG.info("Applied visit-cap guard to triton_kernel_wrap.analyze_kernel_access")
+        return True
+
+
 def _compile_op_graph(
     fn: _CompiledFunction,
     device: torch.device,
@@ -4159,6 +4369,8 @@ def _compile_op_graph(
             torchtpu_runtime.initialize_cache(torchtpu_cache_dir)
             compiled = torchtpu_runtime.compile_module(module)
         else:
+            if device.type == "cuda":
+                _patch_triton_kernel_wrap_access_count()
             _configure_inductor_cache(inductor_cache_dir)
             compile_options = _inductor_compile_options(device, fn.compile_mode)
             if compile_options is not None:

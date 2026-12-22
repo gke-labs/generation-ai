@@ -688,6 +688,91 @@ def _run_in_subprocess() -> int:
                 self.assertEqual(out_cpu.device.type, "cpu")
                 self.assertTrue(torch.allclose(out_cpu, a_cpu + 1.0, atol=1e-5))
 
+        def test_finegrained_fp8_ops_eager_and_compiled(self) -> None:
+            with torch_vxpu.connect(self.addr, device="cpu"):
+                _seed(41)
+                x_lin = torch.randn((2, 128), dtype=torch.bfloat16)
+                w_lin = torch.randn((192, 128)).to(torch.float8_e4m3fn)
+                s_lin_f32 = torch.full((2, 1), 0.25, dtype=torch.float32)
+                s_lin_e8m0 = s_lin_f32.to(torch.float8_e8m0fnu)
+
+                x_moe = torch.randn((4, 128), dtype=torch.bfloat16)
+                w_moe = torch.randn((3, 192, 128)).to(torch.float8_e4m3fn)
+                s_moe_f32 = torch.full((3, 2, 1), 0.5, dtype=torch.float32)
+                s_moe_e8m0 = s_moe_f32.to(torch.float8_e8m0fnu)
+                eids = torch.tensor([0, 2, 1, 0], dtype=torch.int32)
+                tpe = torch.tensor([2, 1, 1], dtype=torch.int32)
+                offs = torch.tensor([2, 3, 4], dtype=torch.int32)
+
+                refs = (
+                    torch.ops.vxpu.finegrained_fp8_linear(x_lin, w_lin, s_lin_f32, [128, 128]),
+                    torch.ops.vxpu.finegrained_fp8_linear(x_lin, w_lin, s_lin_e8m0, [128, 128]),
+                    torch.ops.vxpu.finegrained_fp8_batched_mm(x_moe, w_moe, s_moe_f32, eids, [128, 128]),
+                    torch.ops.vxpu.finegrained_fp8_grouped_mm(x_moe, w_moe, s_moe_e8m0, offs, tpe, [128, 128]),
+                )
+                xl_v, wl_v, sl32_v, sl8_v = (t.to("vxpu") for t in (x_lin, w_lin, s_lin_f32, s_lin_e8m0))
+                xm_v, wm_v, sm32_v, sm8_v = (t.to("vxpu") for t in (x_moe, w_moe, s_moe_f32, s_moe_e8m0))
+                eids_v, tpe_v, offs_v = (t.to("vxpu") for t in (eids, tpe, offs))
+                torch_vxpu.synchronize()
+
+                # Eager calls forward each op as a single remote vxpu op with zero local fallback.
+                self.servicer.reset_counts()
+                eager_outs = (
+                    torch.ops.vxpu.finegrained_fp8_linear(xl_v, wl_v, sl32_v, [128, 128]),
+                    torch.ops.vxpu.finegrained_fp8_linear(xl_v, wl_v, sl8_v, [128, 128]),
+                    torch.ops.vxpu.finegrained_fp8_batched_mm(xm_v, wm_v, sm32_v, eids_v, [128, 128]),
+                    torch.ops.vxpu.finegrained_fp8_grouped_mm(xm_v, wm_v, sm8_v, offs_v, tpe_v, [128, 128]),
+                )
+                torch_vxpu.synchronize()
+                self.assertEqual(
+                    self.servicer.executed_ops,
+                    [
+                        "vxpu.finegrained_fp8_linear.default",
+                        "vxpu.finegrained_fp8_linear.default",
+                        "vxpu.finegrained_fp8_batched_mm.default",
+                        "vxpu.finegrained_fp8_grouped_mm.default",
+                    ],
+                )
+                for got, ref in zip(eager_outs, refs):
+                    torch.testing.assert_close(got.cpu(), ref, atol=1e-2, rtol=1e-2)
+
+                # torch.compile lowers each call into a single logical op in DefineFunction.
+                def _c_lin(x: torch.Tensor, w: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+                    return torch.ops.vxpu.finegrained_fp8_linear(x, w, s, [128, 128])
+
+                def _c_bat(
+                    x: torch.Tensor, w: torch.Tensor, s: torch.Tensor, ids: torch.Tensor
+                ) -> torch.Tensor:
+                    return torch.ops.vxpu.finegrained_fp8_batched_mm(x, w, s, ids, [128, 128])
+
+                def _c_grp(
+                    x: torch.Tensor,
+                    w: torch.Tensor,
+                    s: torch.Tensor,
+                    o: torch.Tensor,
+                    c: torch.Tensor,
+                ) -> torch.Tensor:
+                    return torch.ops.vxpu.finegrained_fp8_grouped_mm(x, w, s, o, c, [128, 128])
+
+                torch._dynamo.reset()  # pyright: ignore[reportPrivateUsage]
+                self.servicer.reset_counts()
+                compiled_outs = (
+                    torch.compile(_c_lin, backend=remote.backend)(xl_v, wl_v, sl32_v),
+                    torch.compile(_c_bat, backend=remote.backend)(xm_v, wm_v, sm32_v, eids_v),
+                    torch.compile(_c_grp, backend=remote.backend)(xm_v, wm_v, sm8_v, offs_v, tpe_v),
+                )
+                self.assertEqual(self.servicer.define_calls, 3)
+                self.assertEqual(
+                    [[op.op for op in req.ops] for req in self.servicer.define_requests],
+                    [
+                        ["vxpu.finegrained_fp8_linear.default"],
+                        ["vxpu.finegrained_fp8_batched_mm.default"],
+                        ["vxpu.finegrained_fp8_grouped_mm.default"],
+                    ],
+                )
+                for got, ref in zip(compiled_outs, (refs[0], refs[2], refs[3])):
+                    torch.testing.assert_close(got.cpu(), ref, atol=1e-2, rtol=1e-2)
+
         def test_queued_500_op_batch(self) -> None:
             with torch_vxpu.connect(self.addr, device="cpu"):
                 torch_vxpu.set_batch_limit(2000)

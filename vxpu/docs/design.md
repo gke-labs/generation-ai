@@ -810,8 +810,8 @@ serve imported models by name with `vxpu ask --model REPO[@REVISION]`.
 definition in `vxpu/images/executor/Dockerfile` defines three multi-stage build
 targets from one source of truth:
 - `runtime` (`vxpu-runtime`): the heavy, slow-changing ML base image. It holds
-  Python, `torch`, the CUDA toolkit, `torchao`, the `transformers` and
-  `deepseek_v41` forks, `ninja`, C/C++ build tools, and runtime Python
+  Python, `torch`, the CUDA toolkit, `torchao`, `kernels`, the `transformers`
+  and `deepseek_v41` forks, `ninja`, C/C++ build tools, and runtime Python
   dependencies.
 - `agent` (`vxpu-agent`): a lightweight `FROM scratch` overlay image. It holds
   the static `vxpu-agent` Go binary at `/bin/vxpu-agent`, the `vxpu` Python
