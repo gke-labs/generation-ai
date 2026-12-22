@@ -22,6 +22,7 @@
 
 #include <ATen/ATen.h>
 #include <ATen/EmptyTensor.h>
+#include <ATen/ExpandUtils.h>
 #include <ATen/InferSize.h>
 #include <ATen/TensorUtils.h>
 #include <ATen/autocast_mode.h>
@@ -153,6 +154,7 @@ struct RuntimeState {
   std::atomic<uint64_t> next_client_handle{kClientHandleStart};
   std::atomic<size_t> batch_limit{kDefaultOpBatchLimit};
   std::atomic<uint64_t> live_contexts{0};
+  std::atomic<bool> has_async_get{false};
 
   std::vector<QueuedOp> pending_ops;
   std::vector<std::pair<uint64_t, uint64_t>> pending_frees;
@@ -164,11 +166,15 @@ struct RuntimeState {
 
   py::object put_tensor_cb = py::none();
   py::object get_tensor_cb = py::none();
+  py::object get_tensor_async_cb = py::none();
   py::object flush_ops_cb = py::none();
   py::object flush_stream_frames_cb = py::none();
   py::object run_op_sync_cb = py::none();
   py::object free_tensors_cb = py::none();
   py::object sync_cb = py::none();
+  py::object record_event_cb = py::none();
+  py::object query_event_cb = py::none();
+  py::object sync_event_cb = py::none();
 
   bool has_session() const { return session_epoch.load(std::memory_order_acquire) != 0; }
 };
@@ -811,6 +817,26 @@ at::Tensor download_vxpu_tensor(uint64_t handle) {
   return get_cb(py::int_(handle)).cast<at::Tensor>();
 }
 
+bool try_download_vxpu_tensor_async(
+    uint64_t handle,
+    const at::Tensor& dst,
+    c10::ScalarType expected_dtype) {
+  auto& st = state();
+  TORCH_CHECK(st.has_session(), "torch_vxpu has no active session; call torch_vxpu.connect() first");
+  if (!st.has_async_get.load(std::memory_order_acquire)) return false;
+  flush_pending_ops();
+  py::gil_scoped_acquire gil;
+  py::object async_get_cb;
+  {
+    std::lock_guard<std::mutex> lock(st.cb_mu);
+    async_get_cb = st.get_tensor_async_cb;
+  }
+  if (async_get_cb.is_none()) return false;
+  bool ok = async_get_cb(py::int_(handle), dst, py::int_(static_cast<int>(expected_dtype))).cast<bool>();
+  if (ok) st.stats.get_calls.fetch_add(1, std::memory_order_relaxed);
+  return ok;
+}
+
 void sync_remote() {
   auto& st = state();
   if (!st.has_session()) return;
@@ -822,6 +848,57 @@ void sync_remote() {
     sync_cb = st.sync_cb;
   }
   if (!sync_cb.is_none()) sync_cb();
+}
+
+bool has_pending_ops() {
+  auto& st = state();
+  std::lock_guard<std::mutex> lock(st.queue_mu);
+  return !st.pending_ops.empty();
+}
+
+struct VxpuEvent {
+  std::mutex mu;
+  uint64_t session_epoch = 0;
+  uint64_t marker_id = 0;
+};
+
+bool read_event_marker(void* event, uint64_t& epoch, uint64_t& marker) {
+  if (event == nullptr) return false;
+  auto* ev = static_cast<VxpuEvent*>(event);
+  std::lock_guard<std::mutex> lock(ev->mu);
+  epoch = ev->session_epoch;
+  marker = ev->marker_id;
+  return epoch != 0 && marker != 0;
+}
+
+// Acquires a Python event callback if the session epoch still matches.
+// Caller must hold the Python GIL.
+py::object get_epoch_cb_gil(uint64_t epoch, py::object RuntimeState::*member) {
+  auto& st = state();
+  std::lock_guard<std::mutex> lock(st.cb_mu);
+  if (st.session_epoch.load(std::memory_order_acquire) != epoch) return py::none();
+  return st.*member;
+}
+
+void record_event_marker(uint64_t& out_epoch, uint64_t& out_marker) {
+  auto& st = state();
+  out_epoch = 0;
+  out_marker = 0;
+  if (!st.has_session()) return;
+  // Flush only pending ops so dead-handle frees from a just-issued async copy
+  // do not inject a frame between StreamGetTensor and Event.record().
+  if (has_pending_ops()) flush_pending_ops();
+  py::gil_scoped_acquire gil;
+  py::object cb;
+  uint64_t epoch = 0;
+  {
+    std::lock_guard<std::mutex> lock(st.cb_mu);
+    epoch = st.session_epoch.load(std::memory_order_acquire);
+    cb = st.record_event_cb;
+  }
+  if (epoch == 0 || cb.is_none()) return;
+  out_epoch = epoch;
+  out_marker = cb().cast<uint64_t>();
 }
 
 // ---------------------------------------------------------------------------
@@ -870,6 +947,51 @@ struct VxpuGuardImpl final : public c10::impl::DeviceGuardImplInterface {
   c10::Stream getDefaultStream(c10::Device d) const override { return getStream(d); }
   c10::Stream exchangeStream(c10::Stream s) const noexcept override { return s; }
   c10::DeviceIndex deviceCount() const noexcept override { return 1; }
+  void record(
+      void** event,
+      const c10::Stream& stream,
+      const c10::DeviceIndex device_index,
+      const c10::EventFlag flag) const override {
+    (void)flag;
+    TORCH_CHECK(stream.device().is_privateuseone(), "expected vxpu stream, got ", stream.device());
+    TORCH_CHECK(
+        stream.device_index() == 0 && (device_index == -1 || device_index == 0),
+        "vxpu prototype supports only device index 0");
+    uint64_t epoch = 0, marker = 0;
+    record_event_marker(epoch, marker);
+    auto* ev = static_cast<VxpuEvent*>(*event);
+    if (ev == nullptr) {
+      ev = new VxpuEvent();
+      *event = ev;
+    }
+    std::lock_guard<std::mutex> lock(ev->mu);
+    ev->session_epoch = epoch;
+    ev->marker_id = marker;
+  }
+  void block(void* event, const c10::Stream& stream) const override {
+    (void)event;
+    TORCH_CHECK(stream.device().is_privateuseone(), "expected vxpu stream, got ", stream.device());
+    TORCH_CHECK(stream.device_index() == 0, "vxpu prototype supports only device index 0");
+  }
+  bool queryEvent(void* event) const override {
+    uint64_t epoch = 0, marker = 0;
+    if (!read_event_marker(event, epoch, marker)) return true;
+    if (state().session_epoch.load(std::memory_order_acquire) != epoch) return true;
+    py::gil_scoped_acquire gil;
+    py::object cb = get_epoch_cb_gil(epoch, &RuntimeState::query_event_cb);
+    return cb.is_none() ? true : cb(py::int_(marker)).cast<bool>();
+  }
+  void synchronizeEvent(void* event) const override {
+    uint64_t epoch = 0, marker = 0;
+    if (!read_event_marker(event, epoch, marker)) return;
+    if (state().session_epoch.load(std::memory_order_acquire) != epoch) return;
+    py::gil_scoped_acquire gil;
+    py::object cb = get_epoch_cb_gil(epoch, &RuntimeState::sync_event_cb);
+    if (!cb.is_none()) cb(py::int_(marker));
+  }
+  void destroyEvent(void* event, const c10::DeviceIndex) const noexcept override {
+    delete static_cast<VxpuEvent*>(event);
+  }
   bool queryStream(const c10::Stream&) const override { return true; }
   void synchronizeStream(const c10::Stream&) const override { sync_remote(); }
   void synchronizeDevice(const c10::DeviceIndex) const override { sync_remote(); }
@@ -885,6 +1007,9 @@ struct VxpuHooksInterface final : public at::PrivateUse1HooksInterface {
   }
   at::Generator getNewGenerator(c10::DeviceIndex idx = -1) const override {
     return at::make_generator<VxpuGeneratorImpl>(idx < 0 ? 0 : idx);
+  }
+  c10::Allocator* getPinnedMemoryAllocator() const override {
+    return c10::GetAllocator(c10::DeviceType::CPU);
   }
 };
 
@@ -1017,7 +1142,19 @@ at::Tensor vxpu_copy_from(const at::Tensor& self, const at::Tensor& dst, bool no
     return dst;
   }
   if (self.device().is_privateuseone() && dst.device().is_cpu()) {
-    at::Tensor downloaded = download_vxpu_tensor(materialize_if_lazy(self));
+    uint64_t src_h = materialize_if_lazy(self);
+    if (non_blocking) {
+      if (dst.sizes() != self.sizes()) {
+        auto bcast = at::infer_size(dst.sizes(), self.sizes());
+        TORCH_CHECK(
+            at::IntArrayRef(bcast) == dst.sizes(),
+            "output with shape ", dst.sizes(), " doesn't match the broadcast shape ", bcast);
+      }
+      if (try_download_vxpu_tensor_async(src_h, dst, self.scalar_type())) {
+        return dst;
+      }
+    }
+    at::Tensor downloaded = download_vxpu_tensor(src_h);
     TORCH_CHECK(
         downloaded.scalar_type() == self.scalar_type(),
         "vxpu worker tensor dtype ", downloaded.scalar_type(),
@@ -2976,15 +3113,21 @@ void set_callbacks(
     py::object sync_fn,
     uint64_t next_handle,
     py::object flush_stream_frames,
-    size_t max_stream_interned_ops) {
+    size_t max_stream_interned_ops,
+    py::object get_tensor_async,
+    py::object record_event,
+    py::object query_event,
+    py::object sync_event) {
   auto& st = state();
   const bool use_stream_wire = !flush_stream_frames.is_none();
+  const bool has_async_get = !get_tensor_async.is_none();
   {
     OptionalGilRelease release_gil;
     std::lock_guard<std::mutex> flush_lock(st.stream_flush_mu);
     st.stream_interned_ops.clear();
     st.stream_max_interned_ops = max_stream_interned_ops;
     st.use_stream_wire = use_stream_wire;
+    st.has_async_get.store(has_async_get, std::memory_order_release);
     { std::lock_guard<std::mutex> lock(st.queue_mu); st.pending_ops.clear(); }
     { std::lock_guard<std::mutex> lock(st.frees_mu); st.pending_frees.clear(); }
     {
@@ -2992,11 +3135,15 @@ void set_callbacks(
       std::lock_guard<std::mutex> lock(st.cb_mu);
       st.put_tensor_cb = std::move(put_tensor);
       st.get_tensor_cb = std::move(get_tensor);
+      st.get_tensor_async_cb = std::move(get_tensor_async);
       st.flush_ops_cb = std::move(flush_ops);
       st.flush_stream_frames_cb = std::move(flush_stream_frames);
       st.run_op_sync_cb = std::move(run_op_sync);
       st.free_tensors_cb = std::move(free_tensors);
       st.sync_cb = std::move(sync_fn);
+      st.record_event_cb = std::move(record_event);
+      st.query_event_cb = std::move(query_event);
+      st.sync_event_cb = std::move(sync_event);
     }
     st.next_client_handle.store(std::max(next_handle, kClientHandleStart), std::memory_order_relaxed);
     uint64_t new_epoch = st.next_session_epoch.fetch_add(1, std::memory_order_relaxed);
@@ -3010,6 +3157,7 @@ void set_callbacks(
 py::list clear_callbacks() {
   auto& st = state();
   uint64_t prev_epoch = st.session_epoch.exchange(0, std::memory_order_acq_rel);
+  st.has_async_get.store(false, std::memory_order_release);
   std::vector<QueuedOp> ops;
   std::vector<std::pair<uint64_t, uint64_t>> frees;
   {
@@ -3025,11 +3173,15 @@ py::list clear_callbacks() {
       std::lock_guard<std::mutex> lock(st.cb_mu);
       st.put_tensor_cb = py::none();
       st.get_tensor_cb = py::none();
+      st.get_tensor_async_cb = py::none();
       st.flush_ops_cb = py::none();
       st.flush_stream_frames_cb = py::none();
       st.run_op_sync_cb = py::none();
       st.free_tensors_cb = py::none();
       st.sync_cb = py::none();
+      st.record_event_cb = py::none();
+      st.query_event_cb = py::none();
+      st.sync_event_cb = py::none();
     }
   }
   py::list abandoned;
@@ -3130,6 +3282,10 @@ py::dict py_stats() {
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.doc() = "Minimal C++ PrivateUse1 backend extension for vxpu";
+  // Construct RuntimeState while holding the GIL so subsequent no-GIL calls
+  // (such as torch.Event or torch.empty before connect()) never run py::none()
+  // initializers without the GIL.
+  (void)vxpu_ext::state();
   m.def(
       "set_callbacks",
       &vxpu_ext::set_callbacks,
@@ -3141,7 +3297,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       py::arg("sync_fn"),
       py::arg("next_handle"),
       py::arg("flush_stream_frames") = py::none(),
-      py::arg("max_stream_interned_ops") = vxpu_ext::kDefaultMaxStreamInternedOps);
+      py::arg("max_stream_interned_ops") = vxpu_ext::kDefaultMaxStreamInternedOps,
+      py::arg("get_tensor_async") = py::none(),
+      py::arg("record_event") = py::none(),
+      py::arg("query_event") = py::none(),
+      py::arg("sync_event") = py::none());
   m.def("clear_callbacks", &vxpu_ext::clear_callbacks);
   m.def("flush", &vxpu_ext::flush_pending_ops);
   m.def("sync", &vxpu_ext::sync_remote);
