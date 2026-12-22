@@ -27,6 +27,7 @@ import atexit
 import contextlib
 import functools
 import itertools
+import math
 import os
 import queue
 import threading
@@ -57,6 +58,10 @@ _DEFAULT_CLIENT_HANDLE_START: int = 1 << 63
 _SHARED_SESSION_HANDLE_START: int = (1 << 63) + (1 << 61)
 _STREAM_HANDLE_START: int = (1 << 63) + (1 << 62)
 _MAX_STREAM_INTERNED_OPS: int = 4096
+# _put_tensor and _get_tensor split transfers larger than 512 MiB into
+# element-aligned chunks so gRPC payloads stay below
+# worker_server.MAX_MESSAGE_BYTES.
+_MAX_TENSOR_CHUNK_BYTES: int = 512 * 1024 * 1024
 _STATUS_CODE_NAMES: dict[int, str] = {
     int(code.value[0]): code.name for code in grpc.StatusCode
 }
@@ -97,13 +102,42 @@ _QueuedOp = tuple[
     list[int],
     list[int],
 ]
+_InternalOp = tuple[
+    str,
+    Sequence[worker_pb2.OpArg],
+    Sequence[worker_pb2.NamedOpArg],
+    Sequence[int],
+]
+
+
+def _int_list_arg(values: Sequence[int]) -> worker_pb2.OpArg:
+    return worker_pb2.OpArg(
+        sequence_val=worker_pb2.OpArgList(
+            items=[worker_pb2.OpArg(int_val=v) for v in values]
+        )
+    )
+
+
+def _slice_1d_op(tensor_handle: int, start: int, end: int, out_handle: int) -> _InternalOp:
+    return (
+        "aten.slice.Tensor",
+        [
+            worker_pb2.OpArg(tensor_handle=tensor_handle),
+            worker_pb2.OpArg(int_val=0),
+            worker_pb2.OpArg(int_val=start),
+            worker_pb2.OpArg(int_val=end),
+            worker_pb2.OpArg(int_val=1),
+        ],
+        [],
+        [out_handle],
+    )
 
 
 class _NativeExt(Protocol):
     def set_callbacks(
         self,
         put_tensor: Callable[[torch.Tensor], int],
-        get_tensor: Callable[[int], torch.Tensor],
+        get_tensor: Callable[[int, int], torch.Tensor],
         flush_ops: Callable[[list[_QueuedOp], list[int]], None],
         run_op_sync: Callable[[str, list[_TaggedArg], list[tuple[str, _TaggedArg]]], object],
         free_tensors: Callable[[list[int]], None],
@@ -111,7 +145,7 @@ class _NativeExt(Protocol):
         next_handle: int,
         flush_stream_frames: Callable[[list[bytes]], None] | None = None,
         max_stream_interned_ops: int = _MAX_STREAM_INTERNED_OPS,
-        get_tensor_async: Callable[[int, torch.Tensor, int], bool] | None = None,
+        get_tensor_async: Callable[[int, torch.Tensor, int, int], bool] | None = None,
         record_event: Callable[[], int] | None = None,
         query_event: Callable[[int], bool] | None = None,
         sync_event: Callable[[int], None] | None = None,
@@ -1331,7 +1365,66 @@ class VxpuSession:
             self._stream.mark_external_work()
         return [self._wrap_tensor_meta(meta) for meta in resp.outputs]
 
-    def _put_tensor(self, cpu_tensor: torch.Tensor) -> int:
+    def _free_temp_handles(self, handles: Sequence[int]) -> None:
+        if not handles or self._closed:
+            return
+        handle_list = list(handles)
+        if self._stream is not None:
+            try:
+                self._stream.send(
+                    worker_pb2.StreamRequest(
+                        free_handles=worker_pb2.StreamFreeHandles(handles=handle_list)
+                    )
+                )
+                self._stream.drain()
+                return
+            except (grpc.RpcError, TensorStreamError):
+                pass
+        with contextlib.suppress(grpc.RpcError):
+            self._free_tensors_unary(handle_list)
+
+    def _run_internal_ops(
+        self,
+        ops: Sequence[_InternalOp],
+        *,
+        free_handles: Sequence[int] = (),
+    ) -> None:
+        if self._stream is not None:
+            self._stream.send(
+                worker_pb2.StreamRequest(
+                    run_ops_batch=worker_pb2.StreamRunOpsBatch(
+                        ops=[
+                            worker_pb2.StreamRunOp(
+                                op=op_name,
+                                args=list(args),
+                                kwargs=list(kwargs),
+                                output_handles=list(output_handles),
+                            )
+                            for op_name, args, kwargs, output_handles in ops
+                        ],
+                        free_handles=list(free_handles),
+                    )
+                )
+            )
+            return
+        self._stub.RunOps(
+            worker_pb2.RunOpsRequest(
+                session_id=self.session_id,
+                ops=[
+                    worker_pb2.BatchOp(
+                        op=op_name,
+                        args=list(args),
+                        kwargs=list(kwargs),
+                        output_handles=list(output_handles),
+                    )
+                    for op_name, args, kwargs, output_handles in ops
+                ],
+                free_handles=list(free_handles),
+            ),
+            timeout=self._timeout,
+        )
+
+    def _put_tensor_single(self, cpu_tensor: torch.Tensor) -> int:
         raw = worker_server.tensor_to_bytes(cpu_tensor)
         shape = [int(d) for d in cpu_tensor.shape]
         dtype_name = worker_server.dtype_to_name(cpu_tensor.dtype)
@@ -1350,7 +1443,96 @@ class VxpuSession:
         )
         return int(self._stub.PutTensor(req, timeout=self._timeout).tensor.handle)
 
-    def _get_tensor(self, handle: int) -> torch.Tensor:
+    def _put_tensor_chunked(self, cpu_contig: torch.Tensor, chunk_elems: int) -> int:
+        shape = [int(d) for d in cpu_contig.shape]
+        dtype_name = worker_server.dtype_to_name(cpu_contig.dtype)
+        flat = cpu_contig.reshape(-1)
+        numel = flat.numel()
+        flat_out_h = next(_stream_handle_counter)
+        active_temps: list[int] = []
+        try:
+            self._run_internal_ops(
+                [
+                    (
+                        "aten.empty.memory_format",
+                        [_int_list_arg([numel])],
+                        [
+                            worker_pb2.NamedOpArg(
+                                name="dtype", value=worker_pb2.OpArg(dtype_val=dtype_name)
+                            ),
+                            worker_pb2.NamedOpArg(
+                                name="device", value=worker_pb2.OpArg(device_val="")
+                            ),
+                        ],
+                        [flat_out_h],
+                    )
+                ]
+            )
+            for offset in range(0, numel, chunk_elems):
+                end = min(offset + chunk_elems, numel)
+                chunk_h = self._put_tensor_single(flat[offset:end])
+                slice_h = next(_stream_handle_counter)
+                copy_h = next(_stream_handle_counter)
+                active_temps = [copy_h, slice_h, chunk_h]
+                self._run_internal_ops(
+                    [
+                        _slice_1d_op(flat_out_h, offset, end, slice_h),
+                        (
+                            "aten.copy_.default",
+                            [
+                                worker_pb2.OpArg(tensor_handle=slice_h),
+                                worker_pb2.OpArg(tensor_handle=chunk_h),
+                            ],
+                            [],
+                            [copy_h],
+                        ),
+                    ],
+                    free_handles=[copy_h, slice_h, chunk_h],
+                )
+                if self._stream is not None:
+                    # Wait for the worker to copy and free each chunk so peak
+                    # client queue memory and worker scratch VRAM stay bounded
+                    # to one chunk.
+                    self._stream.sync(wait=False)
+                active_temps = []
+            if len(shape) == 1:
+                if self._stream is not None:
+                    self._stream.drain()
+                return flat_out_h
+            out_h = next(_stream_handle_counter)
+            active_temps = [out_h]
+            self._run_internal_ops(
+                [
+                    (
+                        "aten.view.default",
+                        [worker_pb2.OpArg(tensor_handle=flat_out_h), _int_list_arg(shape)],
+                        [],
+                        [out_h],
+                    )
+                ],
+                free_handles=[flat_out_h],
+            )
+            if self._stream is not None:
+                self._stream.drain()
+            return out_h
+        except BaseException:
+            self._free_temp_handles([*active_temps, flat_out_h])
+            raise
+
+    def _put_tensor(self, cpu_tensor: torch.Tensor) -> int:
+        chunk_bytes = _MAX_TENSOR_CHUNK_BYTES
+        if chunk_bytes <= 0:
+            raise ValueError(f"_MAX_TENSOR_CHUNK_BYTES must be positive, got {chunk_bytes}")
+        numel = cpu_tensor.numel()
+        elem_size = cpu_tensor.element_size()
+        nbytes = numel * elem_size
+        chunk_elems = max(1, chunk_bytes // elem_size)
+        if nbytes <= chunk_bytes or chunk_elems >= numel:
+            return self._put_tensor_single(cpu_tensor)
+        cpu_contig = cpu_tensor.detach().to(device="cpu").contiguous()
+        return self._put_tensor_chunked(cpu_contig, chunk_elems)
+
+    def _get_tensor_single(self, handle: int) -> torch.Tensor:
         if self._stream is not None:
             reply = self._stream.get_tensor(handle)
             meta, data = reply.tensor, reply.data
@@ -1363,6 +1545,85 @@ class VxpuSession:
         return worker_server.bytes_to_tensor(
             data, [int(d) for d in meta.shape], meta.dtype, torch.device("cpu")
         )
+
+    def _probe_tensor_meta(self, handle: int) -> tuple[list[int], torch.dtype]:
+        self._drain_stream()
+        resp = self._stub.RunOp(
+            worker_pb2.RunOpRequest(
+                session_id=self.session_id,
+                op="aten.alias.default",
+                args=[worker_pb2.OpArg(tensor_handle=handle)],
+            ),
+            timeout=self._timeout,
+        )
+        if resp.result.WhichOneof("kind") != "tensor":
+            raise RuntimeError(
+                f"expected tensor metadata for handle {handle}, "
+                f"got {resp.result.WhichOneof('kind')!r}"
+            )
+        meta = resp.result.tensor
+        alias_handle = int(meta.handle)
+        try:
+            shape = [int(d) for d in meta.shape]
+            dtype = worker_server.resolve_dtype(meta.dtype)
+        finally:
+            with contextlib.suppress(grpc.RpcError):
+                self._free_tensors_unary([alias_handle])
+        return shape, dtype
+
+    def _get_tensor_chunked(
+        self,
+        handle: int,
+        shape: list[int],
+        dtype: torch.dtype,
+        numel: int,
+        chunk_elems: int,
+    ) -> torch.Tensor:
+        flat_h = next(_stream_handle_counter)
+        active_slice_h: int | None = None
+        try:
+            self._run_internal_ops(
+                [
+                    (
+                        "aten.reshape.default",
+                        [worker_pb2.OpArg(tensor_handle=handle), _int_list_arg([-1])],
+                        [],
+                        [flat_h],
+                    )
+                ]
+            )
+            out = torch.empty(numel, dtype=dtype, device="cpu")
+            for offset in range(0, numel, chunk_elems):
+                end = min(offset + chunk_elems, numel)
+                slice_h = next(_stream_handle_counter)
+                active_slice_h = slice_h
+                self._run_internal_ops([_slice_1d_op(flat_h, offset, end, slice_h)])
+                chunk_cpu = self._get_tensor_single(slice_h)
+                with torch.no_grad():
+                    out[offset:end].copy_(chunk_cpu)
+                self._free_tensors([slice_h])
+                active_slice_h = None
+        finally:
+            cleanup = [flat_h] if active_slice_h is None else [active_slice_h, flat_h]
+            self._free_temp_handles(cleanup)
+        return out.reshape(shape)
+
+    def _get_tensor(
+        self, handle: int, expected_nbytes: int | None = None
+    ) -> torch.Tensor:
+        chunk_bytes = _MAX_TENSOR_CHUNK_BYTES
+        if chunk_bytes <= 0:
+            raise ValueError(f"_MAX_TENSOR_CHUNK_BYTES must be positive, got {chunk_bytes}")
+        if expected_nbytes is not None and expected_nbytes <= chunk_bytes:
+            return self._get_tensor_single(handle)
+        shape, dtype = self._probe_tensor_meta(handle)
+        numel = math.prod(shape)
+        elem_size = torch.empty((), dtype=dtype).element_size()
+        nbytes = numel * elem_size
+        chunk_elems = max(1, chunk_bytes // elem_size)
+        if nbytes <= chunk_bytes or chunk_elems >= numel:
+            return self._get_tensor_single(handle)
+        return self._get_tensor_chunked(handle, shape, dtype, numel, chunk_elems)
 
     def _flush_stream_frames(self, frames: list[bytes]) -> None:
         assert self._stream is not None
@@ -1435,9 +1696,15 @@ class VxpuSession:
         )
 
     def _get_tensor_async(
-        self, handle: int, dst: torch.Tensor, scalar_type: int
+        self,
+        handle: int,
+        dst: torch.Tensor,
+        scalar_type: int,
+        expected_nbytes: int = 0,
     ) -> bool:
         if self._stream is None:
+            return False
+        if expected_nbytes > _MAX_TENSOR_CHUNK_BYTES:
             return False
         expected_dtype = _SCALAR_TYPE_INT_TO_DTYPE.get(scalar_type)
         if expected_dtype is None:

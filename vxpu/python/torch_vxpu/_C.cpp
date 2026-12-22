@@ -907,7 +907,7 @@ uint64_t upload_cpu_tensor(const at::Tensor& cpu_tensor) {
   return put_cb(cpu_tensor).cast<uint64_t>();
 }
 
-at::Tensor download_vxpu_tensor(uint64_t handle) {
+at::Tensor download_vxpu_tensor(uint64_t handle, int64_t expected_nbytes) {
   auto& st = state();
   TORCH_CHECK(st.has_session(), "torch_vxpu has no active session; call torch_vxpu.connect() first");
   flush_pending_ops();
@@ -919,13 +919,14 @@ at::Tensor download_vxpu_tensor(uint64_t handle) {
   }
   TORCH_CHECK(!get_cb.is_none(), "torch_vxpu get_tensor callback is not set");
   st.stats.get_calls.fetch_add(1, std::memory_order_relaxed);
-  return get_cb(py::int_(handle)).cast<at::Tensor>();
+  return get_cb(py::int_(handle), py::int_(expected_nbytes)).cast<at::Tensor>();
 }
 
 bool try_download_vxpu_tensor_async(
     uint64_t handle,
     const at::Tensor& dst,
-    c10::ScalarType expected_dtype) {
+    c10::ScalarType expected_dtype,
+    int64_t expected_nbytes) {
   auto& st = state();
   TORCH_CHECK(st.has_session(), "torch_vxpu has no active session; call torch_vxpu.connect() first");
   if (!st.has_async_get.load(std::memory_order_acquire)) return false;
@@ -937,7 +938,11 @@ bool try_download_vxpu_tensor_async(
     async_get_cb = st.get_tensor_async_cb;
   }
   if (async_get_cb.is_none()) return false;
-  bool ok = async_get_cb(py::int_(handle), dst, py::int_(static_cast<int>(expected_dtype))).cast<bool>();
+  bool ok = async_get_cb(
+      py::int_(handle),
+      dst,
+      py::int_(static_cast<int>(expected_dtype)),
+      py::int_(expected_nbytes)).cast<bool>();
   if (ok) st.stats.get_calls.fetch_add(1, std::memory_order_relaxed);
   return ok;
 }
@@ -1248,6 +1253,7 @@ at::Tensor vxpu_copy_from(const at::Tensor& self, const at::Tensor& dst, bool no
   }
   if (self.device().is_privateuseone() && dst.device().is_cpu()) {
     uint64_t src_h = materialize_if_lazy(self);
+    const int64_t src_nbytes = static_cast<int64_t>(self.nbytes());
     if (non_blocking) {
       if (dst.sizes() != self.sizes()) {
         auto bcast = at::infer_size(dst.sizes(), self.sizes());
@@ -1255,11 +1261,11 @@ at::Tensor vxpu_copy_from(const at::Tensor& self, const at::Tensor& dst, bool no
             at::IntArrayRef(bcast) == dst.sizes(),
             "output with shape ", dst.sizes(), " doesn't match the broadcast shape ", bcast);
       }
-      if (try_download_vxpu_tensor_async(src_h, dst, self.scalar_type())) {
+      if (try_download_vxpu_tensor_async(src_h, dst, self.scalar_type(), src_nbytes)) {
         return dst;
       }
     }
-    at::Tensor downloaded = download_vxpu_tensor(src_h);
+    at::Tensor downloaded = download_vxpu_tensor(src_h, src_nbytes);
     TORCH_CHECK(
         downloaded.scalar_type() == self.scalar_type(),
         "vxpu worker tensor dtype ", downloaded.scalar_type(),
@@ -1511,7 +1517,7 @@ at::Tensor& vxpu_zero_(at::Tensor& self) {
 }
 
 at::Scalar vxpu_local_scalar_dense(const at::Tensor& self) {
-  return download_vxpu_tensor(materialize_if_lazy(self)).item();
+  return download_vxpu_tensor(materialize_if_lazy(self), static_cast<int64_t>(self.nbytes())).item();
 }
 
 // ---------------------------------------------------------------------------

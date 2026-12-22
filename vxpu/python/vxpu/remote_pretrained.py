@@ -68,6 +68,10 @@ class _RemoteSlice:
     def __init__(self, tensor: torch.Tensor) -> None:
         self._tensor = tensor
 
+    @property
+    def device(self) -> torch.device:
+        return self._tensor.device
+
     def get_shape(self) -> list[int]:
         return list(self._tensor.shape)
 
