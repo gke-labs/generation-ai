@@ -386,7 +386,11 @@ def tensor_to_bytes(tensor: torch.Tensor) -> bytes:
     nbytes = cpu_tensor.numel() * cpu_tensor.element_size()
     if nbytes == 0:
         return b""
-    return ctypes.string_at(cpu_tensor.data_ptr(), nbytes)
+    offset_bytes = int(cpu_tensor.storage_offset()) * cpu_tensor.element_size()
+    raw_u8 = torch.empty(0, dtype=torch.uint8).set_(
+        cpu_tensor.untyped_storage(), offset_bytes, (nbytes,), (1,)
+    )
+    return memoryview(raw_u8.numpy()).tobytes()
 
 
 def _validated_tensor_nbytes(

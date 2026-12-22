@@ -92,20 +92,29 @@ class TestWorkerCodec(unittest.TestCase):
             torch.tensor([0, 42, 255], dtype=torch.uint8),
             torch.tensor([-(2**40), 0, 2**40], dtype=torch.int64),
             torch.tensor([True, False, True], dtype=torch.bool),
+            torch.tensor([1.5 - 2.0j, -0.25 + 4.5j], dtype=torch.complex64),
+            torch.tensor([1.5 - 2.0j, -0.25 + 4.5j], dtype=torch.complex128),
             torch.tensor(7.5, dtype=torch.float32),
             torch.empty((0, 4), dtype=torch.float32),
             torch.arange(12, dtype=torch.float32).reshape(4, 3)[1:3],
+            torch.arange(12, dtype=torch.float32).reshape(4, 3).t(),
         ]
         if hasattr(torch, "float8_e4m3fn"):
             samples.append(torch.tensor([1.0, -0.5, 2.0], dtype=torch.float8_e4m3fn))
+        if hasattr(torch, "float8_e8m0fnu"):
+            samples.append(torch.tensor([1, 2, 3, 4], dtype=torch.uint8).view(torch.float8_e8m0fnu))
 
-        for orig in samples:
-            raw = worker_server.tensor_to_bytes(orig)
-            dtype_name = worker_server.dtype_to_name(orig.dtype)
-            restored = worker_server.bytes_to_tensor(raw, list(orig.shape), dtype_name, cpu)
-            self.assertEqual(list(restored.shape), list(orig.shape))
-            self.assertEqual(restored.dtype, orig.dtype)
-            self.assertEqual(worker_server.tensor_to_bytes(restored), raw)
+        with mock.patch(
+            "ctypes.string_at",
+            side_effect=AssertionError("ctypes.string_at must not be called"),
+        ):
+            for orig in samples:
+                raw = worker_server.tensor_to_bytes(orig)
+                dtype_name = worker_server.dtype_to_name(orig.dtype)
+                restored = worker_server.bytes_to_tensor(raw, list(orig.shape), dtype_name, cpu)
+                self.assertEqual(list(restored.shape), list(orig.shape))
+                self.assertEqual(restored.dtype, orig.dtype)
+                self.assertEqual(worker_server.tensor_to_bytes(restored), raw)
 
     def test_bytes_to_tensor_validation(self) -> None:
         cpu = torch.device("cpu")
