@@ -1,5 +1,21 @@
 # GRPO + LoRA RL fine-tuning on a remote GPU with vXPU
 
+This directory contains two GRPO + LoRA reinforcement learning notebooks that
+share the same verifiable XML arithmetic task
+(`<reasoning>...</reasoning><answer>INT</answer>`) and run from a CPU-only
+notebook with no local GPU:
+
+- [`rl-grpo-on-vxpu.ipynb`](rl-grpo-on-vxpu.ipynb) runs a pure-PyTorch GRPO
+  loop with custom LoRA adapters over `vxpu.remote.enable(...)`, merges the
+  adapters on device, publishes the weights directly to `modelstore`, and
+  verifies reloading.
+- [`trl-grpo-on-vxpu.ipynb`](trl-grpo-on-vxpu.ipynb) runs unmodified Hugging
+  Face **TRL `GRPOTrainer`** and **PEFT `LoraConfig`** over `torch_vxpu`
+  (`PrivateUse1`, `device="vxpu"`), using a verified single-compile decode
+  recipe (`live_functions=1`, zero recompiles).
+
+## Pure-PyTorch notebook (`rl-grpo-on-vxpu.ipynb`)
+
 [`rl-grpo-on-vxpu.ipynb`](rl-grpo-on-vxpu.ipynb) runs a pure-PyTorch Group
 Relative Policy Optimization (GRPO) reinforcement learning loop with LoRA
 adapters against `Qwen/Qwen2.5-0.5B-Instruct` from a CPU-only notebook. The
@@ -35,13 +51,13 @@ weights in device memory without duplicating the model. Finally,
 `vxpu.remote.save_model_weights(...)` streams the merged `model.safetensors`
 blob directly from the worker into `modelstore`.
 
-## Prerequisites
+### Prerequisites
 
 - A running `vxpu-router` connected to `modelstore`, reachable via
   `VXPU_SERVER=host:port` or `kubectl` (`vxpu up`).
 - A CPU-only Python 3.13 environment with `vxpu` and `jupyter` installed.
 
-## Run it
+### Run it
 
 ```sh
 # 1. Start the router connected to an existing modelstore (for example via `vxpu up`,
@@ -79,7 +95,7 @@ Environment variables override the defaults:
 - `VXPU_RL_COMPILE`: set to `0` to disable `torch.compile` and run eager remote
   dispatch (default `1`).
 
-## Serve the published model
+### Serve the published model
 
 After the notebook publishes the merged weights artifact to `modelstore`, `vxpu`
 can compile and serve it immediately:
@@ -89,7 +105,7 @@ bin/vxpu ask --model local/qwen2.5-0.5b-grpo \
     "Compute (7 * 8) + 12. Reply using <reasoning>...</reasoning><answer>INT</answer>."
 ```
 
-## What you should see
+### What you should see
 
 The committed notebook contains no outputs. On a GPU-less notebook connected to
 a remote NVIDIA L4 through `vxpu-router`, the run prints:
@@ -114,13 +130,91 @@ tensor and compiled function call counts, merges and publishes the weights to
 `vxpu.remote.load_model_weights(...)`, and verifies greedy generation before
 calling `vxpu.remote.disable()`.
 
+## TRL `GRPOTrainer` notebook (`trl-grpo-on-vxpu.ipynb`)
+
+[`trl-grpo-on-vxpu.ipynb`](trl-grpo-on-vxpu.ipynb) runs unmodified Hugging Face
+**TRL `GRPOTrainer`** and **PEFT `LoraConfig`** against
+`Qwen/Qwen2.5-1.5B-Instruct` over `torch_vxpu`'s C++ `PrivateUse1` backend
+(`device="vxpu"`). It uses the same verifiable XML arithmetic dataset and CPU
+reward function as `rl-grpo-on-vxpu.ipynb` so the two approaches are directly
+comparable.
+
+```python
+import torch_vxpu
+
+session = torch_vxpu.connect(SERVER, device="cuda", model=MODEL_ID)
+model = AutoModelForCausalLM.from_pretrained(MODEL_ID, dtype=torch.bfloat16, device_map={"": "vxpu"})
+trainer = GRPOTrainer(model=model, reward_funcs=xml_arithmetic_reward, args=grpo_config, ...)
+trainer.generation_config.disable_compile = False
+trainer.generation_config.compile_config = compile_config
+trainer.train()
+torch_vxpu.disconnect()
+```
+
+Two TRL and `transformers` settings keep rollout generation fast on a remote
+accelerator with a single compiled decode function (`live_functions=1`, zero
+recompiles):
+
+1. **Override TRL's hardcoded `disable_compile=True`**: `GRPOTrainer.__init__`
+   constructs `self.generation_config` with `disable_compile=True`, which turns
+   off `StaticCache` auto-compilation even when `cache_implementation="static"`
+   is configured. Setting `trainer.generation_config.disable_compile = False`
+   after constructing `GRPOTrainer` re-enables compiled decode.
+2. **Pin `max_cache_len` and compile only the decode step**: Passing
+   `"max_cache_len"` (a power-of-2 ceiling at least
+   `max_prompt_len + max_completion_length`, minimum `128`) in
+   `GRPOConfig.generation_kwargs` prevents `StaticCache` reallocation across
+   prompts of varying lengths. Pairing `torch_compile=False` with
+   `CompileConfig(mode="reduce-overhead" if remote_is_cuda else "default", dynamic=False, compile_prefill=False, compile_decode_step=True)`
+   compiles the fixed-shape decode step into one worker function while avoiding
+   dynamic-shape recompiles on TRL's variable-length prefill and `compute_loss`
+   batches.
+
+### Prerequisites and run commands for `trl-grpo-on-vxpu.ipynb`
+
+Install the extra Hugging Face RL dependencies (`trl`, `peft`, `datasets`) in
+the same CPU-only notebook environment:
+
+```sh
+cd vxpu
+uv pip install -e python/ jupyter trl peft datasets
+.venv/bin/jupyter lab examples/rl-grpo/trl-grpo-on-vxpu.ipynb
+```
+
+Or execute it headless with `nbconvert`:
+
+```sh
+.venv/bin/jupyter nbconvert --to notebook --execute \
+    --ExecutePreprocessor.timeout=900 examples/rl-grpo/trl-grpo-on-vxpu.ipynb \
+    --output /tmp/trl-grpo-on-vxpu.executed.ipynb
+```
+
+Environment variables override the defaults:
+
+- `VXPU_SERVER`: optional `host:port` for an existing `vxpu-router` (when
+  omitted, `torch_vxpu.connect` port-forwards to `pod/vxpu-router`).
+- `VXPU_TRL_DEVICE`: remote accelerator requested from `TensorWorker` (default
+  `cuda`).
+- `VXPU_TRL_MODEL`: base model ID or local path (default
+  `Qwen/Qwen2.5-1.5B-Instruct`).
+- `VXPU_TRL_STEPS`: number of GRPO optimization steps (default `12`).
+- `VXPU_TRL_GROUP_SIZE`: number of rollouts sampled per prompt (default `8`).
+- `VXPU_TRL_COMPILE`: set to `0` to disable `StaticCache` decode compilation
+  and run eager remote dispatch (default `1`).
+
+During training, a lightweight `TrainerCallback` prints per-step wall time and
+warm-step mean/min alongside TRL's reward, KL, and loss logs. After training,
+the notebook prints `torch_vxpu.stats()` client dispatch counters and worker
+`GetSessionStats` (showing `live_functions` and mean `ms/tok`), compares base
+vs. RL-trained completions on held-out arithmetic prompts, and disconnects
+cleanly via `torch_vxpu.disconnect()`.
+
 ## What is and is not covered
 
-- Single-accelerator GRPO RL with native
-  `model.generate(..., cache_implementation="static")` rollouts, verifiable CPU
-  rewards, LoRA adapters with a shared frozen reference policy, default
-  `torch.compile(...)` remote compilation, adapter merging, direct
-  worker-to-`modelstore` publishing, and artifact reload verification run
-  end-to-end.
+- Single-accelerator GRPO RL runs end-to-end both in pure PyTorch
+  (`rl-grpo-on-vxpu.ipynb`, including adapter merging, worker-to-`modelstore`
+  publishing, and artifact reload verification) and with unmodified Hugging Face
+  TRL `GRPOTrainer` + PEFT LoRA (`trl-grpo-on-vxpu.ipynb`, over `torch_vxpu`
+  `PrivateUse1` with single-compile decode).
 - Multi-GPU distributed RL rollouts (FSDP / vLLM rollout pools) and multi-epoch
   clipped PPO off-policy mini-batches are out of scope for this example.
