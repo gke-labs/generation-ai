@@ -377,6 +377,99 @@ def _run_in_subprocess() -> int:
                 self.assertTrue(bool(getattr(t, "is_vxpu")))
                 self.assertTrue(torch.allclose(t.cpu(), torch.ones((2, 3))))
 
+        def test_device_allocator_and_accelerator_memory_apis(self) -> None:
+            torch_vxpu.register()
+            torch_vxpu.disconnect()
+            vxpu_mod: Any = getattr(torch, "vxpu")
+
+            # Without an active session, empty_cache is a safe no-op and memory stats work.
+            torch.accelerator.empty_cache()
+            vxpu_mod.empty_cache()
+            torch.accelerator.reset_peak_memory_stats()
+            torch.accelerator.reset_accumulated_memory_stats()
+            idle_stats = torch.accelerator.memory_stats()
+            self.assertIn("allocated_bytes.all.current", idle_stats)
+            self.assertIn("reserved_bytes.all.current", idle_stats)
+            self.assertGreaterEqual(torch.accelerator.memory_allocated(), 0)
+            self.assertGreaterEqual(torch.accelerator.memory_reserved(), 0)
+            self.assertGreaterEqual(torch.accelerator.max_memory_allocated(), 0)
+            self.assertGreaterEqual(torch.accelerator.max_memory_reserved(), 0)
+            with self.assertRaises(RuntimeError):
+                torch.accelerator.memory_stats(1)
+            with self.assertRaises(RuntimeError):
+                torch.accelerator.reset_peak_memory_stats(1)
+            with self.assertRaises(RuntimeError):
+                torch.accelerator.reset_accumulated_memory_stats(1)
+
+            with torch_vxpu.connect(self.addr, device="cpu") as sess:
+                gc.collect()
+                torch.accelerator.reset_peak_memory_stats()
+                torch.accelerator.reset_accumulated_memory_stats()
+                base_alloc = torch.accelerator.memory_allocated()
+
+                # Local byte accounting tracks allocations, frees, peaks, and resets.
+                a = torch.ones((64, 64), dtype=torch.float32, device="vxpu")
+                torch_vxpu.synchronize()
+                nbytes_a = 64 * 64 * 4
+                self.assertGreaterEqual(torch.accelerator.memory_allocated(), base_alloc + nbytes_a)
+                self.assertGreaterEqual(torch.accelerator.memory_reserved(), base_alloc + nbytes_a)
+                self.assertGreaterEqual(torch.accelerator.max_memory_allocated(), base_alloc + nbytes_a)
+                self.assertGreaterEqual(
+                    torch.accelerator.memory_stats()["allocated_bytes.all.allocated"],
+                    nbytes_a,
+                )
+
+                # torch.accelerator.empty_cache() flushes deferred handle frees to the worker.
+                h_a = sess.extract_handle(a)
+                freed_a = threading.Event()
+
+                def _watch_free(target: int, ev: threading.Event) -> Callable[[worker_pb2.StreamRequest], None]:
+                    def _cb(req: worker_pb2.StreamRequest) -> None:
+                        if req.WhichOneof("frame") == "free_handles" and target in req.free_handles.handles:
+                            ev.set()
+
+                    return _cb
+
+                self.servicer.on_stream_frame = _watch_free(h_a, freed_a)
+                del a
+                gc.collect()
+                self.assertEqual(torch.accelerator.memory_allocated(), base_alloc)
+                self.assertGreaterEqual(torch.accelerator.max_memory_allocated(), base_alloc + nbytes_a)
+                self.assertFalse(freed_a.is_set())
+                torch.accelerator.empty_cache()
+                self.assertTrue(freed_a.wait(timeout=5.0))
+                self.assertIn(h_a, self.servicer.freed_handles)
+
+                # torch.vxpu.empty_cache() also flushes deferred handle frees.
+                b = torch.ones((32, 32), dtype=torch.float32, device="vxpu")
+                torch_vxpu.synchronize()
+                h_b = sess.extract_handle(b)
+                freed_b = threading.Event()
+                self.servicer.on_stream_frame = _watch_free(h_b, freed_b)
+                del b
+                gc.collect()
+                self.assertFalse(freed_b.is_set())
+                vxpu_mod.empty_cache()
+                self.assertTrue(freed_b.wait(timeout=5.0))
+                self.assertIn(h_b, self.servicer.freed_handles)
+                self.servicer.on_stream_frame = None
+
+                # Peak and accumulated reset helpers update the reported DeviceStats.
+                torch.accelerator.reset_peak_memory_stats()
+                self.assertEqual(
+                    torch.accelerator.max_memory_allocated(),
+                    torch.accelerator.memory_allocated(),
+                )
+                torch.accelerator.reset_accumulated_memory_stats()
+                after_reset = torch.accelerator.memory_stats()
+                self.assertEqual(after_reset["allocated_bytes.all.allocated"], 0)
+                self.assertEqual(after_reset["allocated_bytes.all.freed"], 0)
+
+            # After disconnect, empty_cache is a safe no-op and stats remain readable.
+            torch.accelerator.empty_cache()
+            vxpu_mod.empty_cache()
+            self.assertIn("allocated_bytes.all.current", torch.accelerator.memory_stats())
+
         def test_tensor_transfer_ops_views_and_handle_cleanup(self) -> None:
             with torch_vxpu.connect(self.addr, device="cpu"):
                 _seed(7)
