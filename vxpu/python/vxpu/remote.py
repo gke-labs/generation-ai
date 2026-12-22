@@ -2112,32 +2112,7 @@ class RemoteSession:
         self.flush_frees()
         req = worker_pb2.GetSessionStatsRequest(session_id=self.session_id)
         resp = self._stub.GetSessionStats(req, timeout=self._timeout)
-        return SessionStats(
-            session_id=resp.session_id,
-            device=resp.device,
-            live_tensors=int(resp.live_tensors),
-            live_functions=int(resp.live_functions),
-            tiers=tuple(
-                TierOccupancy(
-                    tier=t.tier,
-                    handle_count=int(t.handle_count),
-                    bytes=int(t.bytes),
-                )
-                for t in resp.tiers
-            ),
-            functions=tuple(
-                FunctionStats(
-                    handle=int(fn.handle),
-                    name=fn.name,
-                    call_count=int(fn.call_count),
-                    total_ms=float(fn.total_ms),
-                    mean_ms=float(fn.mean_ms),
-                    last_ms=float(fn.last_ms),
-                    freed=bool(fn.freed),
-                )
-                for fn in resp.functions
-            ),
-        )
+        return session_stats_from_proto(resp)
 
     def load_model_weights(
         self,
@@ -2188,36 +2163,17 @@ class RemoteSession:
             named_handles.append(
                 worker_pb2.NamedTensorHandle(name=name, handle=tensor.handle)
             )
-
-        bundled = files or {}
-        req = worker_pb2.SaveModelWeightsRequest(
+        return save_model_weights_rpc(
+            self._stub,
             session_id=self.session_id,
             artifact=artifact,
-            tensors=named_handles,
+            named_handles=named_handles,
+            timeout=self._timeout,
             weights_filename=weights_filename,
-            files=[
-                worker_pb2.ArtifactFile(path=path, data=bundled[path])
-                for path in sorted(bundled)
-            ],
-            safetensors_metadata=[
-                worker_pb2.ArtifactAnnotation(key=k, value=v)
-                for k, v in sorted((safetensors_metadata or {}).items())
-            ],
-            annotations=[
-                worker_pb2.ArtifactAnnotation(key=k, value=v)
-                for k, v in sorted((annotations or {}).items())
-            ],
+            files=files,
+            safetensors_metadata=safetensors_metadata,
+            annotations=annotations,
             base_artifact=base_artifact,
-        )
-        resp = self._stub.SaveModelWeights(req, timeout=self._timeout)
-        return SavedArtifact(
-            artifact=resp.artifact,
-            digest=resp.digest,
-            commit=resp.commit,
-            tensor_count=int(resp.tensor_count),
-            total_bytes=int(resp.total_bytes),
-            weights_digest=resp.weights_digest,
-            weights_bytes=int(resp.weights_bytes),
         )
 
     def run_op(
@@ -2805,6 +2761,36 @@ class SessionStats:
     functions: tuple[FunctionStats, ...]
 
 
+def session_stats_from_proto(resp: worker_pb2.GetSessionStatsResponse) -> SessionStats:
+    """Converts a GetSessionStatsResponse protobuf into a SessionStats summary."""
+    return SessionStats(
+        session_id=resp.session_id,
+        device=resp.device,
+        live_tensors=int(resp.live_tensors),
+        live_functions=int(resp.live_functions),
+        tiers=tuple(
+            TierOccupancy(
+                tier=t.tier,
+                handle_count=int(t.handle_count),
+                bytes=int(t.bytes),
+            )
+            for t in resp.tiers
+        ),
+        functions=tuple(
+            FunctionStats(
+                handle=int(fn.handle),
+                name=fn.name,
+                call_count=int(fn.call_count),
+                total_ms=float(fn.total_ms),
+                mean_ms=float(fn.mean_ms),
+                last_ms=float(fn.last_ms),
+                freed=bool(fn.freed),
+            )
+            for fn in resp.functions
+        ),
+    )
+
+
 def stats() -> SessionStats:
     """Returns live handle counts, tier occupancy, and CallFunction stats for the active session."""
     session = active_session()
@@ -2831,6 +2817,52 @@ class SavedArtifact:
     total_bytes: int
     weights_digest: str
     weights_bytes: int
+
+
+def save_model_weights_rpc(
+    stub: worker_pb2_grpc.TensorWorkerStub,
+    *,
+    session_id: str,
+    artifact: str,
+    named_handles: Sequence[worker_pb2.NamedTensorHandle],
+    timeout: float,
+    weights_filename: str = "model.safetensors",
+    files: Mapping[str, bytes] | None = None,
+    safetensors_metadata: Mapping[str, str] | None = None,
+    annotations: Mapping[str, str] | None = None,
+    base_artifact: str = "",
+) -> SavedArtifact:
+    """Invokes SaveModelWeights on a TensorWorker stub and returns a SavedArtifact."""
+    bundled = files or {}
+    req = worker_pb2.SaveModelWeightsRequest(
+        session_id=session_id,
+        artifact=artifact,
+        tensors=list(named_handles),
+        weights_filename=weights_filename,
+        files=[
+            worker_pb2.ArtifactFile(path=path, data=bundled[path])
+            for path in sorted(bundled)
+        ],
+        safetensors_metadata=[
+            worker_pb2.ArtifactAnnotation(key=k, value=v)
+            for k, v in sorted((safetensors_metadata or {}).items())
+        ],
+        annotations=[
+            worker_pb2.ArtifactAnnotation(key=k, value=v)
+            for k, v in sorted((annotations or {}).items())
+        ],
+        base_artifact=base_artifact,
+    )
+    resp = stub.SaveModelWeights(req, timeout=timeout)
+    return SavedArtifact(
+        artifact=resp.artifact,
+        digest=resp.digest,
+        commit=resp.commit,
+        tensor_count=int(resp.tensor_count),
+        total_bytes=int(resp.total_bytes),
+        weights_digest=resp.weights_digest,
+        weights_bytes=int(resp.weights_bytes),
+    )
 
 
 def load_model_weights(
