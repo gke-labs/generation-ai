@@ -44,6 +44,11 @@ jobs:
           # .git/config (zizmor: artipacked).
           persist-credentials: false
 
+      - name: Setup ap
+        uses: gke-labs/gke-labs-infra/actions/setup-ap@8a72d6f18a0e8a1adef93c1d402cc0fac3082107 # ratchet:gke-labs/gke-labs-infra/actions/setup-ap@main
+        with:
+          version: latest
+
       - name: Free disk space
         run: ./dev/tasks/free-disk-space-on-github-actions-runner
 
@@ -85,6 +90,11 @@ jobs:
           # .git/config (zizmor: artipacked).
           persist-credentials: false
 
+      - name: Setup ap
+        uses: gke-labs/gke-labs-infra/actions/setup-ap@8a72d6f18a0e8a1adef93c1d402cc0fac3082107 # ratchet:gke-labs/gke-labs-infra/actions/setup-ap@main
+        with:
+          version: latest
+
       - name: Run ap-e2e-experiments-finetuning
         run: ./dev/ci/presubmits/ap-e2e-experiments-finetuning
 
@@ -106,6 +116,11 @@ jobs:
           # Presubmit scripts never push; don't leave the token in
           # .git/config (zizmor: artipacked).
           persist-credentials: false
+
+      - name: Setup ap
+        uses: gke-labs/gke-labs-infra/actions/setup-ap@8a72d6f18a0e8a1adef93c1d402cc0fac3082107 # ratchet:gke-labs/gke-labs-infra/actions/setup-ap@main
+        with:
+          version: latest
 
       - name: Run ap-e2e-experiments-inference-test
         run: ./dev/ci/presubmits/ap-e2e-experiments-inference-test
@@ -129,6 +144,11 @@ jobs:
           # .git/config (zizmor: artipacked).
           persist-credentials: false
 
+      - name: Setup ap
+        uses: gke-labs/gke-labs-infra/actions/setup-ap@8a72d6f18a0e8a1adef93c1d402cc0fac3082107 # ratchet:gke-labs/gke-labs-infra/actions/setup-ap@main
+        with:
+          version: latest
+
       - name: Run ap-e2e-experiments-scalingpolicy
         run: ./dev/ci/presubmits/ap-e2e-experiments-scalingpolicy
 
@@ -150,6 +170,11 @@ jobs:
           # Presubmit scripts never push; don't leave the token in
           # .git/config (zizmor: artipacked).
           persist-credentials: false
+
+      - name: Setup ap
+        uses: gke-labs/gke-labs-infra/actions/setup-ap@8a72d6f18a0e8a1adef93c1d402cc0fac3082107 # ratchet:gke-labs/gke-labs-infra/actions/setup-ap@main
+        with:
+          version: latest
 
       - name: Run ap-e2e-vxpu
         run: ./dev/ci/presubmits/ap-e2e-vxpu
@@ -173,6 +198,11 @@ jobs:
           # .git/config (zizmor: artipacked).
           persist-credentials: false
 
+      - name: Setup ap
+        uses: gke-labs/gke-labs-infra/actions/setup-ap@8a72d6f18a0e8a1adef93c1d402cc0fac3082107 # ratchet:gke-labs/gke-labs-infra/actions/setup-ap@main
+        with:
+          version: latest
+
       - name: Run ap-lint
         run: ./dev/ci/presubmits/ap-lint
 
@@ -194,6 +224,11 @@ jobs:
           # Presubmit scripts never push; don't leave the token in
           # .git/config (zizmor: artipacked).
           persist-credentials: false
+
+      - name: Setup ap
+        uses: gke-labs/gke-labs-infra/actions/setup-ap@8a72d6f18a0e8a1adef93c1d402cc0fac3082107 # ratchet:gke-labs/gke-labs-infra/actions/setup-ap@main
+        with:
+          version: latest
 
       - name: Run ap-test
         run: ./dev/ci/presubmits/ap-test
@@ -217,6 +252,11 @@ jobs:
           # .git/config (zizmor: artipacked).
           persist-credentials: false
 
+      - name: Setup ap
+        uses: gke-labs/gke-labs-infra/actions/setup-ap@8a72d6f18a0e8a1adef93c1d402cc0fac3082107 # ratchet:gke-labs/gke-labs-infra/actions/setup-ap@main
+        with:
+          version: latest
+
       - name: Run ap-verify-generate
         run: ./dev/ci/presubmits/ap-verify-generate
 
@@ -238,6 +278,11 @@ jobs:
           # Presubmit scripts never push; don't leave the token in
           # .git/config (zizmor: artipacked).
           persist-credentials: false
+
+      - name: Setup ap
+        uses: gke-labs/gke-labs-infra/actions/setup-ap@8a72d6f18a0e8a1adef93c1d402cc0fac3082107 # ratchet:gke-labs/gke-labs-infra/actions/setup-ap@main
+        with:
+          version: latest
 
       - name: Run test-vxpu-go-planner
         run: ./dev/ci/presubmits/test-vxpu-go-planner
@@ -261,6 +306,11 @@ jobs:
           # .git/config (zizmor: artipacked).
           persist-credentials: false
 
+      - name: Setup ap
+        uses: gke-labs/gke-labs-infra/actions/setup-ap@8a72d6f18a0e8a1adef93c1d402cc0fac3082107 # ratchet:gke-labs/gke-labs-infra/actions/setup-ap@main
+        with:
+          version: latest
+
       - name: Run test-vxpu-go-router
         run: ./dev/ci/presubmits/test-vxpu-go-router
 
@@ -282,6 +332,11 @@ jobs:
           # Presubmit scripts never push; don't leave the token in
           # .git/config (zizmor: artipacked).
           persist-credentials: false
+
+      - name: Setup ap
+        uses: gke-labs/gke-labs-infra/actions/setup-ap@8a72d6f18a0e8a1adef93c1d402cc0fac3082107 # ratchet:gke-labs/gke-labs-infra/actions/setup-ap@main
+        with:
+          version: latest
 
       - name: Run test-vxpu-image
         run: ./dev/ci/presubmits/test-vxpu-image
@@ -305,6 +360,11 @@ jobs:
           # .git/config (zizmor: artipacked).
           persist-credentials: false
 
+      - name: Setup ap
+        uses: gke-labs/gke-labs-infra/actions/setup-ap@8a72d6f18a0e8a1adef93c1d402cc0fac3082107 # ratchet:gke-labs/gke-labs-infra/actions/setup-ap@main
+        with:
+          version: latest
+
       - name: Run test-vxpu-python-compiler
         run: ./dev/ci/presubmits/test-vxpu-python-compiler
 
@@ -326,6 +386,11 @@ jobs:
           # Presubmit scripts never push; don't leave the token in
           # .git/config (zizmor: artipacked).
           persist-credentials: false
+
+      - name: Setup ap
+        uses: gke-labs/gke-labs-infra/actions/setup-ap@8a72d6f18a0e8a1adef93c1d402cc0fac3082107 # ratchet:gke-labs/gke-labs-infra/actions/setup-ap@main
+        with:
+          version: latest
 
       - name: Run test-vxpu-python-worker
         run: ./dev/ci/presubmits/test-vxpu-python-worker
