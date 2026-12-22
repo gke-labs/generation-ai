@@ -63,6 +63,22 @@ class _FakeTpuTensor(torch.Tensor):
 
     _inner: torch.Tensor
     _fake_device: _FakeTpuDevice
+    unimplemented_errors: dict[object, Exception] = {
+        torch.ops.aten.nansum.default: RuntimeError("operator 'aten::nansum' is not implemented for TPU"),
+        torch.ops.aten.nansum.out: RuntimeError("operator 'aten::nansum' is not implemented for TPU"),
+        torch.ops.aten.logsumexp.default: RuntimeError(
+            "operator 'aten::logsumexp' is not implemented for TPU"
+        ),
+        torch.ops.aten.logsumexp.out: RuntimeError(
+            "operator 'aten::logsumexp' is not implemented for TPU"
+        ),
+        torch.ops.aten.hardswish.default: NotImplementedError(
+            "Could not run 'aten::hardswish' with arguments from the 'TPU' backend."
+        ),
+    }
+    extra_unimplemented_errors: dict[object, Exception] = {}
+    unimplemented_calls: list[object] = []
+    native_calls: list[object] = []
 
     @staticmethod
     def __new__(cls: type["_FakeTpuTensor"], data: torch.Tensor, dev: _FakeTpuDevice) -> "_FakeTpuTensor":
@@ -100,8 +116,11 @@ class _FakeTpuTensor(torch.Tensor):
         kwargs: dict[str, object] | None = None,
     ) -> object:
         del types_
-        if func in (torch.ops.aten.nansum.default, torch.ops.aten.nansum.out):
-            raise RuntimeError("operator 'aten::nansum' is not implemented for TPU")
+        exc = cls.extra_unimplemented_errors.get(func) or cls.unimplemented_errors.get(func)
+        if exc is not None:
+            cls.unimplemented_calls.append(func)
+            raise exc
+        cls.native_calls.append(func)
         kw = dict(kwargs or {})
         if func is torch.ops.aten._to_copy.default:
             target = kw.get("device")
@@ -158,6 +177,11 @@ class _StubTorchTPUServicer(worker_server.TensorWorkerServicer):
 
 def _reset_torchtpu_cache_state() -> None:
     torchtpu_runtime._cache_state = None  # pyright: ignore[reportPrivateUsage]
+    worker_server._decomposed_overloads.clear()  # pyright: ignore[reportPrivateUsage]
+    worker_server._lowered_op_names.clear()  # pyright: ignore[reportPrivateUsage]
+    _FakeTpuTensor.unimplemented_calls.clear()
+    _FakeTpuTensor.native_calls.clear()
+    _FakeTpuTensor.extra_unimplemented_errors.clear()
 
 
 class TorchTPURuntimeTest(unittest.TestCase):
@@ -609,7 +633,8 @@ class TorchTPURuntimeTest(unittest.TestCase):
         else:
             self.assertTrue(torch.equal(got, want), f"got={got} want={want}")
 
-    def test_tpu_nansum_decomposition_matches_torch_nansum(self) -> None:
+    def test_core_aten_decomposition_nansum_parity_and_caching(self) -> None:
+        tpu_dev = cast(torch.device, _FakeTpuDevice(0))
         float_cases: list[tuple[str, torch.Tensor]] = []
         for dt in (torch.float32, torch.bfloat16):
             float_cases.extend([
@@ -639,6 +664,10 @@ class TorchTPURuntimeTest(unittest.TestCase):
             ("bool_scalar", torch.tensor(True, dtype=torch.bool)),
         ]
 
+        op_def = worker_server.resolve_op("aten.nansum.default")
+        op_out = worker_server.resolve_op("aten.nansum.out")
+        op_pkt = worker_server.resolve_op("aten.nansum")
+
         for name, x in (*float_cases, *int_bool_cases):
             dim_options: list[int | list[int] | tuple[int, ...] | None] = [None, []]
             if x.ndim >= 1:
@@ -656,72 +685,465 @@ class TorchTPURuntimeTest(unittest.TestCase):
             elif x.dtype == torch.bool:
                 dtype_options.append(torch.int64)
 
+            x_tpu = _FakeTpuTensor(x, _FakeTpuDevice(0))
             for dim in dim_options:
                 for keepdim in (False, True):
                     for dtype in dtype_options:
                         with self.subTest(case=name, dim=dim, keepdim=keepdim, dtype=dtype):
                             want = torch.nansum(x, dim=dim, keepdim=keepdim, dtype=dtype)
-                            got_default = torchtpu_runtime.tpu_nansum_default(
-                                x, dim=dim, keepdim=keepdim, dtype=dtype
+                            got_default = cast(
+                                torch.Tensor,
+                                worker_server._call_op(  # pyright: ignore[reportPrivateUsage]
+                                    tpu_dev,
+                                    "aten.nansum.default",
+                                    op_def,
+                                    (x_tpu, dim, keepdim),
+                                    {"dtype": dtype},
+                                ),
                             )
-                            got_packet = torchtpu_runtime.tpu_nansum(
-                                x, dim=dim, keepdim=keepdim, dtype=dtype
+                            got_packet = cast(
+                                torch.Tensor,
+                                worker_server._call_op(  # pyright: ignore[reportPrivateUsage]
+                                    tpu_dev,
+                                    "aten.nansum",
+                                    op_pkt,
+                                    (x_tpu, dim, keepdim),
+                                    {"dtype": dtype},
+                                ),
                             )
-                            self._assert_nansum_parity(got_default, want)
-                            self._assert_nansum_parity(got_packet, want)
+                            self._assert_nansum_parity(got_default.to("cpu"), want)
+                            self._assert_nansum_parity(got_packet.to("cpu"), want)
 
                             out_ref = torch.empty(want.shape, dtype=want.dtype)
-                            out_dec = torch.empty(want.shape, dtype=want.dtype)
-                            out_pkt = torch.empty(want.shape, dtype=want.dtype)
+                            out_dec = _FakeTpuTensor(
+                                torch.empty(want.shape, dtype=want.dtype), _FakeTpuDevice(0)
+                            )
+                            out_pkt = _FakeTpuTensor(
+                                torch.empty(want.shape, dtype=want.dtype), _FakeTpuDevice(0)
+                            )
                             ret_ref = torch.ops.aten.nansum.out(
                                 x, dim, keepdim, dtype=dtype, out=out_ref
                             )
-                            ret_dec = torchtpu_runtime.tpu_nansum_out(
-                                x, dim=dim, keepdim=keepdim, dtype=dtype, out=out_dec
+                            ret_dec = worker_server._call_op(  # pyright: ignore[reportPrivateUsage]
+                                tpu_dev,
+                                "aten.nansum.out",
+                                op_out,
+                                (x_tpu, dim, keepdim),
+                                {"dtype": dtype, "out": out_dec},
                             )
-                            ret_pkt = torchtpu_runtime.tpu_nansum(
-                                x, dim=dim, keepdim=keepdim, dtype=dtype, out=out_pkt
+                            ret_pkt = worker_server._call_op(  # pyright: ignore[reportPrivateUsage]
+                                tpu_dev,
+                                "aten.nansum",
+                                op_pkt,
+                                (x_tpu, dim, keepdim),
+                                {"dtype": dtype, "out": out_pkt},
                             )
                             self.assertIs(ret_ref, out_ref)
                             self.assertIs(ret_dec, out_dec)
                             self.assertIs(ret_pkt, out_pkt)
-                            self._assert_nansum_parity(out_dec, out_ref)
-                            self._assert_nansum_parity(out_pkt, out_ref)
+                            self._assert_nansum_parity(out_dec.to("cpu"), out_ref)
+                            self._assert_nansum_parity(out_pkt.to("cpu"), out_ref)
 
-        x_1d = torch.tensor([1.0, float("nan")])
-        out_1d = torch.empty(())
-        with self.assertRaises(TypeError):
-            torchtpu_runtime.tpu_nansum_out(x_1d, out=None)
-        with self.assertRaises(TypeError):
-            torchtpu_runtime.tpu_nansum_out(x_1d, out=cast(Any, 123))
-        for bad_dim in (
-            True,
-            "0",
-            "",
-            b"0",
-            bytearray(b"0"),
-            [1.9],
-            ["1"],
-            [True],
-            torch.tensor([0]),
-            {0},
-            1.5,
+        # Each unimplemented OpOverload fails at most once per entry point, then lowers from cache.
+        self.assertEqual(
+            _FakeTpuTensor.unimplemented_calls.count(torch.ops.aten.nansum.default), 2
+        )
+        self.assertEqual(
+            _FakeTpuTensor.unimplemented_calls.count(torch.ops.aten.nansum.out), 1
+        )
+        self.assertIn(
+            ("tpu", torch.ops.aten.nansum.default),
+            worker_server._decomposed_overloads,  # pyright: ignore[reportPrivateUsage]
+        )
+        self.assertIn(
+            ("tpu", torch.ops.aten.nansum.out),
+            worker_server._decomposed_overloads,  # pyright: ignore[reportPrivateUsage]
+        )
+        self.assertIn(("tpu", "aten.nansum.default"), worker_server._lowered_op_names)  # pyright: ignore[reportPrivateUsage]
+        self.assertIn(("tpu", "aten.nansum.out"), worker_server._lowered_op_names)  # pyright: ignore[reportPrivateUsage]
+        self.assertIn(("tpu", "aten.nansum"), worker_server._lowered_op_names)  # pyright: ignore[reportPrivateUsage]
+
+    def test_core_aten_decomposition_general_ops_and_out_synthesis(self) -> None:
+        tpu_dev = cast(torch.device, _FakeTpuDevice(0))
+        x = torch.tensor([[-2.0, 0.5, 3.0], [1.0, -4.0, 2.0]], dtype=torch.float32)
+        x_tpu = _FakeTpuTensor(x, _FakeTpuDevice(0))
+
+        # aten.logsumexp.default is directly in core_aten_decompositions(); aten.logsumexp.out is not
+        # and exercises schema-based functional-to-out wrapper synthesis.
+        table = worker_server._get_core_aten_decompositions()  # pyright: ignore[reportPrivateUsage]
+        self.assertIn(torch.ops.aten.logsumexp.default, table)
+        self.assertNotIn(torch.ops.aten.logsumexp.out, table)
+
+        lse_def = worker_server.resolve_op("aten.logsumexp.default")
+        lse_out = worker_server.resolve_op("aten.logsumexp.out")
+        want_lse = torch.logsumexp(x, dim=[1], keepdim=True)
+        for _ in range(2):
+            got_lse = cast(
+                torch.Tensor,
+                worker_server._call_op(  # pyright: ignore[reportPrivateUsage]
+                    tpu_dev, "aten.logsumexp.default", lse_def, (x_tpu, [1], True), {}
+                ),
+            )
+            torch.testing.assert_close(got_lse.to("cpu"), want_lse)
+        self.assertEqual(
+            _FakeTpuTensor.unimplemented_calls.count(torch.ops.aten.logsumexp.default), 1
+        )
+
+        # Matching-shape '.out' calls do not dispatch an unnecessary aten.resize_.
+        _FakeTpuTensor.native_calls.clear()
+        for _ in range(2):
+            buf = _FakeTpuTensor(torch.zeros((2, 1), dtype=torch.float32), _FakeTpuDevice(0))
+            ret = worker_server._call_op(  # pyright: ignore[reportPrivateUsage]
+                tpu_dev, "aten.logsumexp.out", lse_out, (x_tpu, [1], True), {"out": buf}
+            )
+            self.assertIs(ret, buf)
+            torch.testing.assert_close(buf.to("cpu"), want_lse)
+        self.assertEqual(
+            _FakeTpuTensor.unimplemented_calls.count(torch.ops.aten.logsumexp.out), 1
+        )
+        self.assertNotIn(torch.ops.aten.resize_.default, _FakeTpuTensor.native_calls)
+
+        # Verify synthesized '.out' wrapper resizes mismatched output buffers.
+        out_decomp = worker_server._lookup_overload_decomposition(  # pyright: ignore[reportPrivateUsage]
+            cast(Any, lse_out)
+        )
+        assert out_decomp is not None
+        empty_buf = torch.empty((0,), dtype=torch.float32)
+        resized = out_decomp(x, [1], True, out=empty_buf)
+        self.assertIs(resized, empty_buf)
+        self.assertEqual(tuple(empty_buf.shape), (2, 1))
+        torch.testing.assert_close(empty_buf, want_lse)
+
+        # Schema matching binds aten.var.out -> aten.var.dim (not aten.var.default) and avoids
+        # misbinding aten.mean.out -> aten.mean.default.
+        self.assertIsNone(
+            worker_server._lookup_overload_decomposition(  # pyright: ignore[reportPrivateUsage]
+                cast(Any, torch.ops.aten.mean.out)
+            )
+        )
+        _FakeTpuTensor.extra_unimplemented_errors[torch.ops.aten.var.out] = RuntimeError(
+            "operator 'aten::var' is not implemented for PrivateUse1"
+        )
+        var_buf = _FakeTpuTensor(torch.zeros((2,), dtype=torch.float32), _FakeTpuDevice(0))
+        var_ret = worker_server._call_op(  # pyright: ignore[reportPrivateUsage]
+            tpu_dev,
+            "aten.var.out",
+            worker_server.resolve_op("aten.var.out"),
+            (x_tpu, [1]),
+            {"out": var_buf},
+        )
+        self.assertIs(var_ret, var_buf)
+        torch.testing.assert_close(var_buf.to("cpu"), torch.var(x, dim=[1]))
+
+        # Verify NotImplementedError triggers lowering and caching for another non-core op.
+        hs_op = worker_server.resolve_op("aten.hardswish.default")
+        want_hs = torch.nn.functional.hardswish(x)
+        for _ in range(2):
+            got_hs = cast(
+                torch.Tensor,
+                worker_server._call_op(  # pyright: ignore[reportPrivateUsage]
+                    tpu_dev, "aten.hardswish.default", hs_op, (x_tpu,), {}
+                ),
+            )
+            torch.testing.assert_close(got_hs.to("cpu"), want_hs)
+        self.assertEqual(
+            _FakeTpuTensor.unimplemented_calls.count(torch.ops.aten.hardswish.default), 1
+        )
+
+    def test_core_aten_decomposition_recursive_packet_siblings_and_not_implemented(self) -> None:
+        tpu_dev = cast(torch.device, _FakeTpuDevice(0))
+        x = torch.tensor([[-2.0, 0.5, 3.0], [1.0, -4.0, 2.0]], dtype=torch.float32)
+        y = torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], dtype=torch.float32)
+        x_tpu = _FakeTpuTensor(x, _FakeTpuDevice(0))
+        y_tpu = _FakeTpuTensor(y, _FakeTpuDevice(0))
+
+        # Multi-hop recursive lowering: aten.logsumexp.default calls aten.masked_fill.Scalar,
+        # and both are unimplemented on TPU.
+        _FakeTpuTensor.extra_unimplemented_errors[torch.ops.aten.masked_fill.Scalar] = RuntimeError(
+            "operator 'aten::masked_fill' is not implemented for TPU"
+        )
+        lse_def = worker_server.resolve_op("aten.logsumexp.default")
+        want_lse = torch.logsumexp(x, dim=[1], keepdim=True)
+        for _ in range(2):
+            got = cast(
+                torch.Tensor,
+                worker_server._call_op(  # pyright: ignore[reportPrivateUsage]
+                    tpu_dev, "aten.logsumexp.default", lse_def, (x_tpu, [1], True), {}
+                ),
+            )
+            torch.testing.assert_close(got.to("cpu"), want_lse)
+        self.assertEqual(
+            _FakeTpuTensor.unimplemented_calls.count(torch.ops.aten.logsumexp.default), 1
+        )
+        self.assertEqual(
+            _FakeTpuTensor.unimplemented_calls.count(torch.ops.aten.masked_fill.Scalar), 1
+        )
+        self.assertIn(
+            ("tpu", torch.ops.aten.masked_fill.Scalar),
+            worker_server._decomposed_overloads,  # pyright: ignore[reportPrivateUsage]
+        )
+
+        # Packet sibling isolation: lowering aten.xlogy.Tensor via packet "aten.xlogy" leaves
+        # natively supported sibling aten.xlogy.Scalar_Other on native dispatch.
+        _FakeTpuTensor.extra_unimplemented_errors[torch.ops.aten.xlogy.Tensor] = RuntimeError(
+            "operator 'aten::xlogy' is not implemented for TPU"
+        )
+        xlogy_pkt = worker_server.resolve_op("aten.xlogy")
+        for _ in range(2):
+            got_t = cast(
+                torch.Tensor,
+                worker_server._call_op(  # pyright: ignore[reportPrivateUsage]
+                    tpu_dev, "aten.xlogy", xlogy_pkt, (x_tpu, y_tpu), {}
+                ),
+            )
+            torch.testing.assert_close(got_t.to("cpu"), torch.xlogy(x, y))
+        self.assertEqual(
+            _FakeTpuTensor.unimplemented_calls.count(torch.ops.aten.xlogy.Tensor), 1
+        )
+        self.assertNotIn(
+            ("tpu", torch.ops.aten.xlogy.Scalar_Other),
+            worker_server._decomposed_overloads,  # pyright: ignore[reportPrivateUsage]
+        )
+        _FakeTpuTensor.native_calls.clear()
+        got_s_pos = cast(
+            torch.Tensor,
+            worker_server._call_op(  # pyright: ignore[reportPrivateUsage]
+                tpu_dev, "aten.xlogy", xlogy_pkt, (x_tpu, 2.0), {}
+            ),
+        )
+        got_s_kw = cast(
+            torch.Tensor,
+            worker_server._call_op(  # pyright: ignore[reportPrivateUsage]
+                tpu_dev, "aten.xlogy", xlogy_pkt, (x_tpu,), {"other": 2.0}
+            ),
+        )
+        torch.testing.assert_close(got_s_pos.to("cpu"), torch.xlogy(x, 2.0))
+        torch.testing.assert_close(got_s_kw.to("cpu"), torch.xlogy(x, 2.0))
+        self.assertEqual(
+            _FakeTpuTensor.native_calls.count(torch.ops.aten.xlogy.Scalar_Other), 2
+        )
+
+        # NotImplemented returned on first failure re-raises original error without caching.
+        def _return_not_implemented(*args: object, **kwargs: object) -> object:
+            del args, kwargs
+            return NotImplemented
+
+        def _self_calling_silu(*args: object, **kwargs: object) -> object:
+            del kwargs
+            return torch.ops.aten.silu.default(cast(torch.Tensor, args[0]))
+
+        _FakeTpuTensor.extra_unimplemented_errors[torch.ops.aten.silu.default] = RuntimeError(
+            "operator 'aten::silu' is not implemented for TPU"
+        )
+        silu_op = worker_server.resolve_op("aten.silu.default")
+        with mock.patch.object(
+            worker_server,
+            "_lookup_overload_decomposition",
+            return_value=_return_not_implemented,
         ):
-            with self.subTest(bad_dim=bad_dim):
-                with self.assertRaises(TypeError):
-                    torchtpu_runtime.tpu_nansum_default(x_1d, dim=cast(Any, bad_dim))
-                with self.assertRaises(TypeError):
-                    torchtpu_runtime.tpu_nansum_out(x_1d, dim=cast(Any, bad_dim), out=out_1d)
-        for bad_keepdim in (0, 1, "", None):
-            with self.subTest(bad_keepdim=bad_keepdim):
-                with self.assertRaises(TypeError):
-                    torchtpu_runtime.tpu_nansum_default(x_1d, keepdim=cast(Any, bad_keepdim))
-                with self.assertRaises(TypeError):
-                    torchtpu_runtime.tpu_nansum_out(
-                        x_1d, keepdim=cast(Any, bad_keepdim), out=out_1d
-                    )
+            with self.assertRaisesRegex(RuntimeError, "aten::silu"):
+                worker_server._call_op(  # pyright: ignore[reportPrivateUsage]
+                    tpu_dev, "aten.silu.default", silu_op, (x_tpu,), {}
+                )
+        self.assertNotIn(
+            ("tpu", torch.ops.aten.silu.default),
+            worker_server._decomposed_overloads,  # pyright: ignore[reportPrivateUsage]
+        )
+        self.assertNotIn(("tpu", "aten.silu.default"), worker_server._lowered_op_names)  # pyright: ignore[reportPrivateUsage]
+
+        # _wrap_out_decomposition propagates NotImplemented instead of turning it into TypeError.
+        wrapped_ni = worker_server._wrap_out_decomposition(  # pyright: ignore[reportPrivateUsage]
+            _return_not_implemented
+        )
+        self.assertIs(wrapped_ni(x, out=torch.empty_like(x)), NotImplemented)
+
+        # Cached decomposition returning NotImplemented falls back to native func(*args, **kwargs).
+        _FakeTpuTensor.extra_unimplemented_errors.pop(torch.ops.aten.silu.default, None)
+        worker_server._decomposed_overloads[("tpu", torch.ops.aten.silu.default)] = (  # pyright: ignore[reportPrivateUsage]
+            _return_not_implemented
+        )
+        worker_server._lowered_op_names.add(("tpu", "aten.silu.default"))  # pyright: ignore[reportPrivateUsage]
+        _FakeTpuTensor.native_calls.clear()
+        got_silu = cast(
+            torch.Tensor,
+            worker_server._call_op(  # pyright: ignore[reportPrivateUsage]
+                tpu_dev, "aten.silu.default", silu_op, (x_tpu,), {}
+            ),
+        )
+        torch.testing.assert_close(got_silu.to("cpu"), torch.nn.functional.silu(x))
+        self.assertIn(torch.ops.aten.silu.default, _FakeTpuTensor.native_calls)
+
+        # Cycle guard prevents infinite recursion if a decomposition re-invokes its own overload.
+        worker_server._decomposed_overloads[("tpu", torch.ops.aten.silu.default)] = (  # pyright: ignore[reportPrivateUsage]
+            _self_calling_silu
+        )
+        _FakeTpuTensor.native_calls.clear()
+        got_self_call = cast(
+            torch.Tensor,
+            worker_server._call_op(  # pyright: ignore[reportPrivateUsage]
+                tpu_dev, "aten.silu.default", silu_op, (x_tpu,), {}
+            ),
+        )
+        torch.testing.assert_close(got_self_call.to("cpu"), torch.nn.functional.silu(x))
+        self.assertEqual(
+            _FakeTpuTensor.native_calls.count(torch.ops.aten.silu.default), 1
+        )
+
+    def test_core_aten_decomposition_errors_and_native_devices(self) -> None:
+        tpu_dev = cast(torch.device, _FakeTpuDevice(0))
+        cpu_dev = torch.device("cpu")
+        x_cpu = torch.tensor([[1.0, float("nan")], [2.0, 3.0]])
+        x_tpu = _FakeTpuTensor(x_cpu, _FakeTpuDevice(0))
+
+        # Dtype/feature NotImplementedError and non-backend "is not implemented for ..." errors
+        # must not be lowered or cached.
+        for dev_type, exc in (
+            ("cpu", NotImplementedError('"hardswish_cpu" not implemented for \'Long\'')),
+            ("tpu", NotImplementedError('"hardswish_tpu" not implemented for \'Long\'')),
+            ("tpu", RuntimeError("operator 'aten::nansum' is not implemented for sparse tensors")),
+            (
+                "cpu",
+                NotImplementedError(
+                    "Could not run 'aten::hardswish' with arguments from the 'SparseCPU' backend."
+                ),
+            ),
+            ("cpu", RuntimeError("operator 'aten::nansum' is not implemented for TPU")),
+        ):
+            with self.subTest(dev_type=dev_type, msg=str(exc)):
+                self.assertFalse(
+                    worker_server._is_unimplemented_op_error(exc, dev_type)  # pyright: ignore[reportPrivateUsage]
+                )
+        for dev_type, exc in (
+            ("tpu", RuntimeError("operator 'aten::nansum' is not implemented for TPU")),
+            ("tpu", RuntimeError("operator 'aten::nansum' is not implemented for PrivateUse1")),
+            (
+                "tpu",
+                NotImplementedError(
+                    "Could not run 'aten::hardswish' with arguments from the 'TPU' backend."
+                ),
+            ),
+            (
+                "tpu",
+                NotImplementedError(
+                    "Could not run 'aten::hardswish' with arguments from the 'PrivateUse1' backend."
+                ),
+            ),
+        ):
+            with self.subTest(dev_type=dev_type, msg=str(exc)):
+                self.assertTrue(
+                    worker_server._is_unimplemented_op_error(exc, dev_type)  # pyright: ignore[reportPrivateUsage]
+                )
+
+        _FakeTpuTensor.extra_unimplemented_errors[torch.ops.aten.silu.default] = (
+            NotImplementedError('"silu_tpu" not implemented for \'Long\'')
+        )
+        with self.assertRaisesRegex(NotImplementedError, "Long"):
+            worker_server._call_op(  # pyright: ignore[reportPrivateUsage]
+                tpu_dev,
+                "aten.silu.default",
+                worker_server.resolve_op("aten.silu.default"),
+                (x_tpu,),
+                {},
+            )
+        self.assertNotIn(
+            ("tpu", torch.ops.aten.silu.default),
+            worker_server._decomposed_overloads,  # pyright: ignore[reportPrivateUsage]
+        )
+
+        # Shape mismatch RuntimeError is not swallowed or cached.
+        add_op = worker_server.resolve_op("aten.add.Tensor")
+        with self.assertRaises(RuntimeError):
+            worker_server._call_op(  # pyright: ignore[reportPrivateUsage]
+                tpu_dev,
+                "aten.add.Tensor",
+                add_op,
+                (x_tpu, _FakeTpuTensor(torch.zeros((3, 3)), _FakeTpuDevice(0))),
+                {},
+            )
+        self.assertNotIn(("tpu", "aten.add.Tensor"), worker_server._lowered_op_names)  # pyright: ignore[reportPrivateUsage]
+
+        # Argument-type, missing-argument, and unknown-keyword errors are not swallowed or cached.
+        nansum_def = worker_server.resolve_op("aten.nansum.default")
+        nansum_out = worker_server.resolve_op("aten.nansum.out")
+        with self.assertRaisesRegex(RuntimeError, "Expected a value of type"):
+            worker_server._call_op(  # pyright: ignore[reportPrivateUsage]
+                tpu_dev, "aten.nansum.default", nansum_def, (x_tpu, "0"), {}
+            )
+        with self.assertRaisesRegex(RuntimeError, "Unknown keyword argument"):
+            worker_server._call_op(  # pyright: ignore[reportPrivateUsage]
+                tpu_dev, "aten.nansum.default", nansum_def, (x_tpu,), {"bogus_kwarg": 1}
+            )
+        with self.assertRaisesRegex(RuntimeError, "missing value for argument 'self'"):
+            worker_server._call_op(  # pyright: ignore[reportPrivateUsage]
+                tpu_dev, "aten.nansum.default", nansum_def, (), {}
+            )
+        with self.assertRaises((TypeError, RuntimeError)):
+            worker_server._call_op(  # pyright: ignore[reportPrivateUsage]
+                tpu_dev, "aten.nansum.out", nansum_out, (x_tpu,), {"out": None}
+            )
+        self.assertNotIn(("tpu", "aten.nansum.default"), worker_server._lowered_op_names)  # pyright: ignore[reportPrivateUsage]
+        self.assertNotIn(("tpu", "aten.nansum.out"), worker_server._lowered_op_names)  # pyright: ignore[reportPrivateUsage]
+
+        # Even after caching a '.out' decomposition, C++ schema validation rejects invalid out=.
+        buf = _FakeTpuTensor(torch.zeros((2,)), _FakeTpuDevice(0))
+        worker_server._call_op(  # pyright: ignore[reportPrivateUsage]
+            tpu_dev, "aten.nansum.out", nansum_out, (x_tpu, [1]), {"out": buf}
+        )
+        with self.assertRaises((TypeError, RuntimeError)):
+            worker_server._call_op(  # pyright: ignore[reportPrivateUsage]
+                tpu_dev, "aten.nansum.out", nansum_out, (x_tpu, [1]), {"out": None}
+            )
+        with self.assertRaises((TypeError, RuntimeError)):
+            worker_server._call_op(  # pyright: ignore[reportPrivateUsage]
+                tpu_dev, "aten.nansum.out", nansum_out, (x_tpu, [1]), {"out": 123}
+            )
+
+        # Complex-input RuntimeError on CPU is not misclassified as backend-unimplemented.
         with self.assertRaisesRegex(RuntimeError, "complex"):
-            torchtpu_runtime.tpu_nansum_default(torch.tensor([1.0 + 2.0j]))
+            worker_server._call_op(  # pyright: ignore[reportPrivateUsage]
+                cpu_dev,
+                "aten.nansum.default",
+                nansum_def,
+                (torch.tensor([1.0 + 2.0j]),),
+                {},
+            )
+        self.assertNotIn(("cpu", "aten.nansum.default"), worker_server._lowered_op_names)  # pyright: ignore[reportPrivateUsage]
+
+        # An unimplemented op without a core ATen decomposition propagates its error unchanged.
+        _FakeTpuTensor.extra_unimplemented_errors[torch.ops.aten.mm.default] = RuntimeError(
+            "operator 'aten::mm' is not implemented for TPU"
+        )
+        mm_op = worker_server.resolve_op("aten.mm.default")
+        with self.assertRaisesRegex(RuntimeError, "aten::mm"):
+            worker_server._call_op(  # pyright: ignore[reportPrivateUsage]
+                tpu_dev, "aten.mm.default", mm_op, (x_tpu, x_tpu), {}
+            )
+        self.assertNotIn(("tpu", "aten.mm.default"), worker_server._lowered_op_names)  # pyright: ignore[reportPrivateUsage]
+
+        # Native CPU (and CUDA when available) execution succeeds natively and stays uncached,
+        # even when ('tpu', op_name) is already cached.
+        worker_server._call_op(  # pyright: ignore[reportPrivateUsage]
+            tpu_dev, "aten.nansum.default", nansum_def, (x_tpu,), {}
+        )
+        self.assertIn(("tpu", "aten.nansum.default"), worker_server._lowered_op_names)  # pyright: ignore[reportPrivateUsage]
+        cpu_got = cast(
+            torch.Tensor,
+            worker_server._call_op(  # pyright: ignore[reportPrivateUsage]
+                cpu_dev, "aten.nansum.default", nansum_def, (x_cpu,), {}
+            ),
+        )
+        self._assert_nansum_parity(cpu_got, torch.nansum(x_cpu))
+        self.assertNotIn(("cpu", "aten.nansum.default"), worker_server._lowered_op_names)  # pyright: ignore[reportPrivateUsage]
+        if torch.cuda.is_available():
+            cuda_dev = torch.device("cuda", 0)
+            cuda_got = cast(
+                torch.Tensor,
+                worker_server._call_op(  # pyright: ignore[reportPrivateUsage]
+                    cuda_dev, "aten.nansum.default", nansum_def, (x_cpu.to(cuda_dev),), {}
+                ),
+            )
+            self._assert_nansum_parity(cuda_got.cpu(), torch.nansum(x_cpu))
+            self.assertNotIn(("cuda", "aten.nansum.default"), worker_server._lowered_op_names)  # pyright: ignore[reportPrivateUsage]
 
     @staticmethod
     def _int_list_arg(*vals: int) -> worker_pb2.OpArg:
@@ -775,23 +1197,21 @@ class TorchTPURuntimeTest(unittest.TestCase):
             finally:
                 servicer.close()
 
-    def test_worker_tpu_nansum_resolution_and_schema_traits(self) -> None:
-        tpu_dev = cast(torch.device, _FakeTpuDevice(0))
-        expected_tpu = (
-            ("aten.nansum", torchtpu_runtime.tpu_nansum, torch.ops.aten.nansum),
-            ("aten.nansum.default", torchtpu_runtime.tpu_nansum_default, torch.ops.aten.nansum.default),
-            ("aten.nansum.out", torchtpu_runtime.tpu_nansum_out, torch.ops.aten.nansum.out),
+    def test_worker_canonical_resolution_and_schema_traits(self) -> None:
+        expected = (
+            ("aten.nansum", torch.ops.aten.nansum),
+            ("aten.nansum.default", torch.ops.aten.nansum.default),
+            ("aten.nansum.out", torch.ops.aten.nansum.out),
+            ("aten.logsumexp.out", torch.ops.aten.logsumexp.out),
         )
-        for name, tpu_fn, native_fn in expected_tpu:
-            self.assertIs(worker_server.resolve_op(name, tpu_dev), tpu_fn)
-            for non_tpu in (None, torch.device("cpu"), torch.device("cuda", 0)):
-                self.assertIs(worker_server.resolve_op(name, non_tpu), native_fn)
+        for name, native_fn in expected:
+            self.assertIs(worker_server.resolve_op(name), native_fn)
 
         default_traits = worker_server._inspect_op(  # pyright: ignore[reportPrivateUsage]
-            "aten.nansum.default", torchtpu_runtime.tpu_nansum_default
+            "aten.nansum.default", torch.ops.aten.nansum.default
         )
         out_traits = worker_server._inspect_op(  # pyright: ignore[reportPrivateUsage]
-            "aten.nansum.out", torchtpu_runtime.tpu_nansum_out
+            "aten.nansum.out", torch.ops.aten.nansum.out
         )
         self.assertTrue(default_traits.deterministic)
         self.assertFalse(default_traits.always_mutating)
@@ -804,7 +1224,7 @@ class TorchTPURuntimeTest(unittest.TestCase):
         with self.assertRaises(worker_server._ReadOnlyTensorError):  # pyright: ignore[reportPrivateUsage]
             worker_server._reject_read_only_mutation(  # pyright: ignore[reportPrivateUsage]
                 "aten.nansum.out",
-                torchtpu_runtime.tpu_nansum_out,
+                torch.ops.aten.nansum.out,
                 [torch.tensor([[1.0, float("nan")], [2.0, 3.0]]), [1]],
                 {"out": ro_tensor},
                 [ro_tensor],
@@ -814,11 +1234,14 @@ class TorchTPURuntimeTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "aten::nansum"):
             torch.ops.aten.nansum.default(_FakeTpuTensor(sample, _FakeTpuDevice(0)))
 
-    def test_worker_tpu_nansum_eager_run_op_and_batch(self) -> None:
+    def test_worker_tpu_decomp_eager_run_op_and_batch(self) -> None:
         sample = torch.tensor([[1.0, float("nan"), 2.0], [float("nan"), float("nan"), 3.0]])
+        finite = torch.tensor([[-2.0, 0.5, 3.0], [1.0, -4.0, 2.0]])
         with self._fake_tpu_worker_session() as s:
             h_x = s.put(sample)
+            h_f = s.put(finite)
             h_out = s.put(torch.zeros((2,), dtype=torch.float32))
+            h_lse_out = s.put(torch.zeros((2,), dtype=torch.float32))
 
             r_def = s.servicer.RunOp(
                 worker_pb2.RunOpRequest(
@@ -877,6 +1300,19 @@ class TorchTPURuntimeTest(unittest.TestCase):
                                 )
                             ],
                         ),
+                        worker_pb2.BatchOp(
+                            op="aten.logsumexp.out",
+                            args=[worker_pb2.OpArg(tensor_handle=h_f), self._int_list_arg(1)],
+                            kwargs=[
+                                worker_pb2.NamedOpArg(
+                                    name="out", value=worker_pb2.OpArg(tensor_handle=h_lse_out)
+                                )
+                            ],
+                        ),
+                        worker_pb2.BatchOp(
+                            op="aten.hardswish.default",
+                            args=[worker_pb2.OpArg(tensor_handle=h_f)],
+                        ),
                     ],
                 ),
                 s.ctx,
@@ -884,13 +1320,30 @@ class TorchTPURuntimeTest(unittest.TestCase):
             want_all = torch.nansum(sample)
             self._assert_nansum_parity(s.get(int(batch.results[0].tensor.handle)), want_all)
             self._assert_nansum_parity(s.get(h_batch_out), want_all)
+            torch.testing.assert_close(s.get(h_lse_out), torch.logsumexp(finite, dim=[1]))
+            torch.testing.assert_close(
+                s.get(int(batch.results[3].tensor.handle)),
+                torch.nn.functional.hardswish(finite),
+            )
+            # Subsequent RunOps invocations hit the cached decompositions without re-raising.
+            self.assertEqual(
+                _FakeTpuTensor.unimplemented_calls.count(torch.ops.aten.nansum.default), 1
+            )
+            self.assertEqual(
+                _FakeTpuTensor.unimplemented_calls.count(torch.ops.aten.nansum.out), 1
+            )
 
-    def test_worker_tpu_nansum_tensor_stream(self) -> None:
+    def test_worker_tpu_decomp_tensor_stream(self) -> None:
         sample = torch.tensor([[1.0, float("nan"), 2.0], [float("nan"), float("nan"), 3.0]])
+        finite = torch.tensor([[-2.0, 0.5, 3.0], [1.0, -4.0, 2.0]])
         with self._fake_tpu_worker_session() as s:
             h_x = s.put(sample)
+            h_f = s.put(finite)
             h_buf = s.put(torch.zeros((2,), dtype=torch.float32))
-            h_stream_out, h_stream_ret = (1 << 63) + 1, (1 << 63) + 2
+            h_lse_buf = s.put(torch.zeros((2,), dtype=torch.float32))
+            h_stream_out = (1 << 63) + 1
+            h_stream_ret = (1 << 63) + 2
+            h_stream_lse = (1 << 63) + 3
             reqs = [
                 worker_pb2.StreamRequest(open_stream=worker_pb2.StreamOpen(session_id=s.sid)),
                 worker_pb2.StreamRequest(
@@ -916,21 +1369,39 @@ class TorchTPURuntimeTest(unittest.TestCase):
                     )
                 ),
                 worker_pb2.StreamRequest(
+                    run_op=worker_pb2.StreamRunOp(
+                        op="aten.logsumexp.out",
+                        args=[worker_pb2.OpArg(tensor_handle=h_f), self._int_list_arg(1)],
+                        kwargs=[
+                            worker_pb2.NamedOpArg(
+                                name="out", value=worker_pb2.OpArg(tensor_handle=h_lse_buf)
+                            )
+                        ],
+                        output_handles=[h_stream_lse],
+                    )
+                ),
+                worker_pb2.StreamRequest(
                     get_tensor=worker_pb2.StreamGetTensor(request_id=1, handle=h_stream_out)
                 ),
                 worker_pb2.StreamRequest(
                     get_tensor=worker_pb2.StreamGetTensor(request_id=2, handle=h_buf)
                 ),
+                worker_pb2.StreamRequest(
+                    get_tensor=worker_pb2.StreamGetTensor(request_id=3, handle=h_lse_buf)
+                ),
             ]
             resps = list(s.servicer.TensorStream(iter(reqs), s.ctx))
-            self.assertEqual(len(resps), 3)
+            self.assertEqual(len(resps), 4)
             self.assertEqual(resps[0].WhichOneof("frame"), "stream_opened")
             self._assert_nansum_parity(s.decode_reply(resps[1].get_tensor_reply), torch.nansum(sample))
             self._assert_nansum_parity(
                 s.decode_reply(resps[2].get_tensor_reply), torch.nansum(sample, dim=[1])
             )
+            torch.testing.assert_close(
+                s.decode_reply(resps[3].get_tensor_reply), torch.logsumexp(finite, dim=[1])
+            )
 
-    def test_worker_tpu_nansum_define_function_eager_and_compiled(self) -> None:
+    def test_worker_tpu_decomp_define_function_eager_and_compiled(self) -> None:
         sample = torch.tensor([[1.0, float("nan"), 2.0], [float("nan"), float("nan"), 3.0]])
         tpu_dev = cast(torch.device, _FakeTpuDevice(0))
         traced_targets: list[str] = []
@@ -958,6 +1429,7 @@ class TorchTPURuntimeTest(unittest.TestCase):
         def _compile_mod(mod: torch.nn.Module) -> Callable[..., Any]:
             return torch.compile(mod, backend=_recording_backend, fullgraph=True)
 
+        # Compiled DefineFunction keeps canonical ATen ops so the compiler runs decompositions.
         with mock.patch.object(
             torchtpu_runtime,
             "compile_module",
@@ -976,25 +1448,10 @@ class TorchTPURuntimeTest(unittest.TestCase):
             self._assert_nansum_parity(outs[0].tensor, torch.nansum(sample))
             self._assert_nansum_parity(outs[1].tensor, torch.nansum(sample, dim=[1]))
             self._assert_nansum_parity(buf, torch.nansum(sample, dim=[1]))
-            self.assertTrue(traced_targets)
-            self.assertFalse(any("nansum" in t for t in traced_targets), traced_targets)
+            self.assertIn("aten.nansum.default", traced_targets)
+            self.assertIn("aten.nansum.out", traced_targets)
 
-            # Int64 input compiles directly to torch.sum without isnan/where.
-            traced_targets.clear()
-            int_req = worker_pb2.DefineFunctionRequest(
-                name="nansum_int_fn",
-                num_inputs=1,
-                ops=[ops[0]],
-                output_slots=[1],
-                compile=True,
-            )
-            int_x = torch.tensor([[1, 2], [3, 4]], dtype=torch.int64)
-            outs_int = worker_server.compile_function(int_req, tpu_dev).execute(
-                [worker_memory.ResidentTensor(tensor=int_x, read_only=False)]
-            )
-            self._assert_nansum_parity(outs_int[0].tensor, torch.nansum(int_x))
-            self.assertFalse(any("nansum" in t or "isnan" in t for t in traced_targets), traced_targets)
-
+        # Eager DefineFunction (compile=False) lowers unimplemented ops via core_aten_decompositions.
         eager_req = worker_pb2.DefineFunctionRequest(
             name="nansum_eager_fn", num_inputs=2, ops=ops, output_slots=[2, 3], compile=False
         )
@@ -1009,6 +1466,32 @@ class TorchTPURuntimeTest(unittest.TestCase):
         ])
         self._assert_nansum_parity(outs_eager[0].tensor.to("cpu"), torch.nansum(sample))
         self._assert_nansum_parity(outs_eager[1].tensor.to("cpu"), torch.nansum(sample, dim=[1]))
+
+        # Compiled DefineFunction falling back to eager also lowers via core_aten_decompositions.
+        worker_server._decomposed_overloads.clear()  # pyright: ignore[reportPrivateUsage]
+        worker_server._lowered_op_names.clear()  # pyright: ignore[reportPrivateUsage]
+        with mock.patch.object(
+            torchtpu_runtime,
+            "compile_module",
+            side_effect=RuntimeError("tpu compile boom"),
+        ):
+            fallback_req = worker_pb2.DefineFunctionRequest(
+                name="nansum_fallback_fn", num_inputs=2, ops=ops, output_slots=[2, 3], compile=True
+            )
+            with self.assertLogs(worker_server.__name__, level="WARNING"):
+                fn_fallback = worker_server.compile_function(fallback_req, tpu_dev)
+            self.assertIsNone(fn_fallback._compiled_entry)  # pyright: ignore[reportPrivateUsage]
+            outs_fb = fn_fallback.execute([
+                worker_memory.ResidentTensor(
+                    tensor=_FakeTpuTensor(sample, _FakeTpuDevice(0)), read_only=False
+                ),
+                worker_memory.ResidentTensor(
+                    tensor=_FakeTpuTensor(torch.zeros((2,), dtype=torch.float32), _FakeTpuDevice(0)),
+                    read_only=False,
+                ),
+            ])
+            self._assert_nansum_parity(outs_fb[0].tensor.to("cpu"), torch.nansum(sample))
+            self._assert_nansum_parity(outs_fb[1].tensor.to("cpu"), torch.nansum(sample, dim=[1]))
 
 
 @dataclass
