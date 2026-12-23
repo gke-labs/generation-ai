@@ -156,7 +156,7 @@ def variant(
 
 
 def discover() -> list[str]:
-    """Imports every variant module under vxpu.kernels.<op>.<variant> in sorted order."""
+    """Imports every kernel package and non-private module under vxpu.kernels.<op> in sorted order."""
     imported: list[str] = []
     for op_info in sorted(pkgutil.iter_modules(__path__), key=lambda info: info.name):
         if not op_info.ispkg or op_info.name.startswith("_"):
