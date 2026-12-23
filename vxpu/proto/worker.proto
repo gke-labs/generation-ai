@@ -1267,3 +1267,59 @@ message StreamResponse {
     StreamErrorReply error_reply = 4;
   }
 }
+
+// FunctionRewriteRuleInfo summarizes how many times one router rewrite rule
+// fired on a DefineFunction op graph.
+message FunctionRewriteRuleInfo {
+  // Rule identifies the router fusion or rewrite rule that applied, such as
+  // "fused_add_rmsnorm".
+  string rule = 1;
+  // AppliedCount is the number of matches rewritten by this rule in the
+  // function graph.
+  uint32 applied_count = 2;
+}
+
+// FunctionTraceArtifact captures one DefineFunction op graph before and after
+// router rewrites together with its target hardware context and observed
+// execution statistics. The router serializes each artifact as protojson when
+// opt-in trace capture is enabled.
+message FunctionTraceArtifact {
+  // SessionId identifies the owning TensorWorker session.
+  string session_id = 1;
+  // FunctionHandle is the handle assigned to the function by DefineFunction.
+  uint64 function_handle = 2;
+  // Name holds the optional human-readable function label from DefineFunction.
+  string name = 3;
+  // Device names the PyTorch device bound to the session, such as "cuda:0",
+  // "tpu", or "cpu".
+  string device = 4;
+  // Hardware identifies the target accelerator or machine label when known,
+  // such as the GPU product name from DeviceProperties, the matched executor
+  // machine kind, or the router's configured accelerator label.
+  string hardware = 5;
+  // DeviceProperties holds the CUDA device properties reported when the
+  // session was created, when available.
+  DeviceProperties device_properties = 6;
+  // Compile reports whether DefineFunctionRequest.compile was set.
+  bool compile = 7;
+  // CompileMode echoes DefineFunctionRequest.compile_mode.
+  string compile_mode = 8;
+  // PreRewrite holds the original DefineFunctionRequest before router rewrites
+  // ran, including ops, num_inputs, output_slots, slot_meta, and provenance.
+  DefineFunctionRequest pre_rewrite = 9;
+  // PostRewrite holds the DefineFunctionRequest forwarded to TensorWorker after
+  // router rewrites ran. When no rule fires, PostRewrite matches PreRewrite.
+  DefineFunctionRequest post_rewrite = 10;
+  // Rewrites lists each router rewrite rule that fired on PreRewrite to produce
+  // PostRewrite, in deterministic rule order.
+  repeated FunctionRewriteRuleInfo rewrites = 11;
+  // Stats holds the most recent FunctionStatsInfo observed for this function
+  // from GetSessionStats or session close, when available.
+  FunctionStatsInfo stats = 12;
+  // CapturedAt is the UTC RFC 3339 timestamp when DefineFunction captured this
+  // artifact.
+  string captured_at = 13;
+  // StatsUpdatedAt is the UTC RFC 3339 timestamp when Stats was last updated,
+  // or empty when no execution statistics have been recorded yet.
+  string stats_updated_at = 14;
+}
