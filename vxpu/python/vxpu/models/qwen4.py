@@ -25,18 +25,36 @@ decode, and training forward+backward across CPU, CUDA, and torch_vxpu.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
-from contextlib import ExitStack
 from dataclasses import dataclass, fields
 import json
 import math
 import os
 import re
-from typing import Any, Protocol, cast
+from typing import Any, cast
 
-from safetensors import safe_open
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+from .hf_loader import (
+    DEFAULT_SCALE_ATTRS,
+    HF_DTYPES,
+    TensorSource,
+    cast_weight,
+    load_direct_tensors,
+    open_tensor_source,
+    set_module_tensor,
+    verify_no_meta_tensors,
+)
+from .layers import (
+    Linear as Linear,
+    RMSNorm as RMSNorm,
+    RotaryEmbedding as RotaryEmbedding,
+    SwiGLUMLP as SwiGLUMLP,
+    apply_rotary_pos_emb as apply_rotary_pos_emb,
+    dequantize_fp8 as dequantize_fp8,
+    fp8_linear,
+)
 
 _SUPPORTED_MODEL_TYPES: frozenset[str] = frozenset({
     "qwen4_moe",
@@ -49,7 +67,10 @@ _NGRAM_SHARD_RE = re.compile(r"^(.+\.ple\.ple_embedding\.ngram_embedding)\.shard
 _EXPERT_WEIGHT_RE = re.compile(
     r"^(.+\.mlp\.experts)\.(\d+)\.(gate_proj|up_proj|down_proj)\.(weight|weight_scale_inv)$"
 )
-_DTYPES: dict[str, torch.dtype] = {"bfloat16": torch.bfloat16, "float16": torch.float16, "float32": torch.float32}
+_QWEN4_SCALE_ATTRS: frozenset[str] = DEFAULT_SCALE_ATTRS | frozenset({
+    "gate_up_proj_scale_inv",
+    "down_proj_scale_inv",
+})
 _SOLVE_TRIANGULAR = cast(Callable[..., torch.Tensor], getattr(torch.linalg, "solve_triangular"))
 _GROUPED_MM = cast(Callable[..., torch.Tensor], getattr(F, "grouped_mm"))
 
@@ -192,7 +213,7 @@ class Qwen4Config:
                     kwargs["fp8_block_size"] = (int(wbs_seq[0]), int(wbs_seq[1]))
 
         dtype_name = str(text.get("dtype") or text.get("torch_dtype") or raw.get("dtype") or raw.get("torch_dtype") or "bfloat16")
-        kwargs["dtype"] = _DTYPES.get(dtype_name, torch.bfloat16)
+        kwargs["dtype"] = HF_DTYPES.get(dtype_name, torch.bfloat16)
         return cls(**kwargs)
 
     @classmethod
@@ -203,25 +224,6 @@ class Qwen4Config:
             return cls.from_dict(cast(Mapping[str, Any], json.load(f)))
 
 
-def dequantize_fp8(
-    weight: torch.Tensor, scale_inv: torch.Tensor, block_size: tuple[int, int], dtype: torch.dtype
-) -> torch.Tensor:
-    """Dequantizes a block-scaled FP8 weight tensor of shape (..., N, K) to dtype."""
-    scale = scale_inv.to(dtype)
-    if scale.ndim <= 1:
-        return weight.to(dtype) * scale
-    *lead, n, k = weight.shape
-    bn, bk = block_size
-    sn, sk = scale.shape[-2], scale.shape[-1]
-    if n % bn == 0 and k % bk == 0 and sn == n // bn and sk == k // bk:
-        w = weight.to(dtype).reshape(*lead, sn, bn, sk, bk)
-        return (w * scale.reshape(*lead, sn, 1, sk, 1)).reshape(*lead, n, k)
-    if sn == math.ceil(n / bn) and sk == math.ceil(k / bk):
-        scale = scale.repeat_interleave(bn, dim=-2)[..., :n, :].repeat_interleave(bk, dim=-1)[..., :k]
-        return weight.to(dtype) * scale
-    return weight.to(dtype) * scale
-
-
 def _dequant_expert_weight(
     weight: torch.Tensor, scale_inv: torch.Tensor, bn: int, bk: int, split_halves: bool, dtype: torch.dtype
 ) -> torch.Tensor:
@@ -230,40 +232,6 @@ def _dequant_expert_weight(
         sg, su = scale_inv.chunk(2, dim=-2)
         return torch.cat((dequantize_fp8(wg, sg, (bn, bk), dtype), dequantize_fp8(wu, su, (bn, bk), dtype)), dim=-2)
     return dequantize_fp8(weight, scale_inv, (bn, bk), dtype)
-
-
-class _FP8LinearFunction(torch.autograd.Function):
-    """Linear op with frozen FP8 weights that recomputes dequantization during backward."""
-
-    @staticmethod
-    def forward(
-        ctx: Any,
-        x: torch.Tensor,
-        weight: torch.Tensor,
-        scale_inv: torch.Tensor,
-        bias: torch.Tensor | None,
-        bn: int,
-        bk: int,
-        split_halves: bool,
-    ) -> torch.Tensor:
-        ctx.save_for_backward(weight, scale_inv)
-        ctx.bn = bn
-        ctx.bk = bk
-        ctx.split_halves = split_halves
-        ctx.has_bias = bias is not None
-        w = _dequant_expert_weight(weight, scale_inv, bn, bk, split_halves, x.dtype)
-        return F.linear(x, w, bias)
-
-    @staticmethod
-    def backward(
-        ctx: Any, *grad_outputs: torch.Tensor
-    ) -> tuple[torch.Tensor | None, None, None, torch.Tensor | None, None, None, None]:
-        grad_out = grad_outputs[0]
-        weight, scale_inv = cast(tuple[torch.Tensor, torch.Tensor], ctx.saved_tensors)
-        w = _dequant_expert_weight(weight, scale_inv, int(ctx.bn), int(ctx.bk), bool(ctx.split_halves), grad_out.dtype)
-        grad_x = grad_out @ w
-        grad_bias = grad_out.reshape(-1, grad_out.shape[-1]).sum(dim=0) if bool(ctx.has_bias) else None
-        return grad_x, None, None, grad_bias, None, None, None
 
 
 class _FP8BatchedMMFunction(torch.autograd.Function):
@@ -332,51 +300,8 @@ class _FP8GroupedMMFunction(torch.autograd.Function):
         return grad_x, None, None, None, None, None, None
 
 
-_FP8_LINEAR_APPLY = cast(Callable[..., torch.Tensor], getattr(_FP8LinearFunction, "apply"))
 _FP8_BMM_APPLY = cast(Callable[..., torch.Tensor], getattr(_FP8BatchedMMFunction, "apply"))
 _FP8_GROUPED_MM_APPLY = cast(Callable[..., torch.Tensor], getattr(_FP8GroupedMMFunction, "apply"))
-
-
-class Linear(nn.Module):
-    """Linear layer supporting both BF16/FP32 weights and block-scaled FP8 weights."""
-
-    def __init__(
-        self, in_features: int, out_features: int, *, bias: bool = False, block_size: tuple[int, int] = (128, 128)
-    ) -> None:
-        super().__init__()
-        self.block_size = block_size
-        self.weight = nn.Parameter(torch.empty(out_features, in_features))
-        self.weight_scale_inv: nn.Parameter | None = None
-        self.bias: nn.Parameter | None = nn.Parameter(torch.zeros(out_features)) if bias else None
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if self.weight_scale_inv is not None:
-            if not self.weight.requires_grad and not self.weight_scale_inv.requires_grad:
-                return _FP8_LINEAR_APPLY(
-                    x, self.weight, self.weight_scale_inv, self.bias, self.block_size[0], self.block_size[1], False
-                )
-            w = dequantize_fp8(self.weight, self.weight_scale_inv, self.block_size, x.dtype)
-            return F.linear(x, w, self.bias)
-        return F.linear(x, self.weight, self.bias)
-
-
-class RMSNorm(nn.Module):
-    """Zero-centered RMSNorm using (1 + weight), with optional grouped normalization."""
-
-    def __init__(self, dim: int, group_size: int | None = None, eps: float = 1e-6) -> None:
-        super().__init__()
-        self.eps = eps
-        self.group_size = group_size
-        self.weight = nn.Parameter(torch.zeros(dim))
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        h = x.float()
-        if self.group_size is not None:
-            h = h.reshape(*h.shape[:-1], -1, self.group_size)
-        h = h * torch.rsqrt(h.pow(2).mean(-1, keepdim=True) + self.eps)
-        if self.group_size is not None:
-            h = h.flatten(-2)
-        return (h * (1.0 + self.weight.float())).to(x.dtype)
 
 
 class RMSNormGated(nn.Module):
@@ -393,35 +318,6 @@ class RMSNormGated(nn.Module):
         h = self.weight * (h * torch.rsqrt(h.pow(2).mean(-1, keepdim=True) + self.eps)).to(hidden_states.dtype)
         act = F.silu(gate.float()) if self.activation == "silu" else torch.sigmoid(gate.float())
         return (h * act).to(hidden_states.dtype)
-
-
-class RotaryEmbedding(nn.Module):
-    """Partial rotary position embedding for 1D text positions."""
-
-    inv_freq: torch.Tensor
-
-    def __init__(self, config: Qwen4Config) -> None:
-        super().__init__()
-        dim = int(config.head_dim * config.partial_rotary_factor)
-        inv_freq = 1.0 / (config.rope_theta ** (torch.arange(0, dim, 2, dtype=torch.float32) / dim))
-        self.register_buffer("inv_freq", inv_freq, persistent=False)
-
-    def forward(self, position_ids: torch.Tensor, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
-        freqs = position_ids.float().unsqueeze(-1) * self.inv_freq
-        emb = torch.cat((freqs, freqs), dim=-1)
-        return emb.cos().to(dtype), emb.sin().to(dtype)
-
-
-def apply_rotary_pos_emb(
-    x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, unsqueeze_dim: int = 1
-) -> torch.Tensor:
-    """Applies partial rotary embeddings to the leading rotary_dim channels of x."""
-    c, s = cos.unsqueeze(unsqueeze_dim), sin.unsqueeze(unsqueeze_dim)
-    r = c.shape[-1]
-    x_rope, x_nope = x[..., :r], x[..., r:]
-    x1, x2 = x_rope.chunk(2, dim=-1)
-    x_rope = x_rope * c + torch.cat((-x2, x1), dim=-1) * s
-    return torch.cat((x_rope, x_nope), dim=-1)
 
 
 def _l2norm(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
@@ -998,19 +894,6 @@ class PLELayer(nn.Module):
         return gated_val + F.silu(self.conv1d(conv_in.to(self.conv1d.weight.dtype))).to(hidden_states.dtype).transpose(1, 2)
 
 
-class SwiGLUMLP(nn.Module):
-    """Gated SwiGLU MLP used for the shared MoE expert."""
-
-    def __init__(self, hidden_size: int, intermediate_size: int, block_size: tuple[int, int]) -> None:
-        super().__init__()
-        self.gate_proj = Linear(hidden_size, intermediate_size, block_size=block_size)
-        self.up_proj = Linear(hidden_size, intermediate_size, block_size=block_size)
-        self.down_proj = Linear(intermediate_size, hidden_size, block_size=block_size)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
-
-
 class RoutedExperts(nn.Module):
     """Pure-ATen MoE experts using torch.bmm for small-batch decode and grouped dispatch for prefill/training."""
 
@@ -1131,7 +1014,7 @@ class RoutedExperts(nn.Module):
         bn, bk = self.block_size
         if self._use_frozen_fp8(weight, scale):
             assert scale is not None
-            return _FP8_LINEAR_APPLY(inp, weight[expert_idx], scale[expert_idx], None, bn, bk, split_halves)
+            return fp8_linear(inp, weight[expert_idx], scale[expert_idx], None, self.block_size, split_halves=split_halves)
         w = _dequant_expert_weight(weight[expert_idx], scale[expert_idx], bn, bk, split_halves, inp.dtype) if scale is not None else weight[expert_idx]
         return F.linear(inp, w)
 
@@ -1272,7 +1155,7 @@ class Qwen4TextModel(nn.Module):
         self.config = config
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size, config.pad_token_id)
         self.layers = nn.ModuleList([DecoderLayer(config, i) for i in range(config.num_hidden_layers)])
-        self.rotary_emb = RotaryEmbedding(config)
+        self.rotary_emb = RotaryEmbedding(config.head_dim, config.rope_theta, config.partial_rotary_factor)
         self.hyper_connection_mixer = GatedResidual(config, use_combine=False)
 
     def forward(
@@ -1350,18 +1233,6 @@ class Qwen4ForCausalLM(nn.Module):
         return self.lm_head(self.model(input_ids, cache=cache, cache_position=cache_position, attention_mask=attention_mask))
 
 
-class _SafeSlice(Protocol):
-    def get_shape(self) -> list[int]: ...
-
-
-class _SafeOpenHandle(Protocol):
-    def __enter__(self) -> _SafeOpenHandle: ...
-    def __exit__(self, *args: object) -> None: ...
-    def keys(self) -> Iterable[str]: ...
-    def get_slice(self, key: str) -> _SafeSlice: ...
-    def get_tensor(self, key: str) -> torch.Tensor: ...
-
-
 def _normalize_hf_key(key: str) -> str | None:
     if key.startswith(_SKIP_PREFIXES):
         return None
@@ -1377,123 +1248,6 @@ def _normalize_hf_key(key: str) -> str | None:
         elif key.endswith(f".experts.{proj}.weight_scale_inv"):
             key = key[: -len(".weight_scale_inv")] + "_scale_inv"
     return key
-
-
-def _cast_weight(tensor: torch.Tensor, device: torch.device, dtype: torch.dtype | None) -> torch.Tensor:
-    if dtype is not None and tensor.is_floating_point() and tensor.element_size() > 1:
-        return tensor.to(device=device, dtype=dtype)
-    return tensor.to(device=device)
-
-
-_OPTIONAL_SCALE_ATTRS: frozenset[str] = frozenset({
-    "weight_scale_inv",
-    "weight_scale",
-    "gate_up_proj_scale_inv",
-    "down_proj_scale_inv",
-})
-
-
-def _set_module_tensor(model: nn.Module, key: str, tensor: torch.Tensor) -> None:
-    parent_path, _, attr = key.rpartition(".")
-    try:
-        module = model.get_submodule(parent_path) if parent_path else model
-    except AttributeError as exc:
-        raise ValueError(f"Unexpected checkpoint key {key!r}: {exc}") from exc
-
-    buffers = dict(module.named_buffers(recurse=False))
-    if attr in buffers:
-        expected_shape = tuple(buffers[attr].shape)
-        if tuple(tensor.shape) != expected_shape:
-            raise ValueError(f"Shape mismatch for buffer {key!r}: expected {expected_shape}, got {tuple(tensor.shape)}")
-        module.register_buffer(attr, tensor)
-        return
-
-    params = dict(module.named_parameters(recurse=False))
-    if attr in params:
-        expected_shape = tuple(params[attr].shape)
-        if tuple(tensor.shape) != expected_shape:
-            raise ValueError(
-                f"Shape mismatch for parameter {key!r}: expected {expected_shape}, got {tuple(tensor.shape)}"
-            )
-        requires_grad = tensor.is_floating_point() and tensor.element_size() > 1
-        setattr(module, attr, nn.Parameter(tensor, requires_grad=requires_grad))
-        return
-
-    if attr in _OPTIONAL_SCALE_ATTRS and attr in module.__dict__:
-        setattr(module, attr, nn.Parameter(tensor, requires_grad=False))
-        return
-
-    raise ValueError(f"Unexpected checkpoint key {key!r}: {type(module).__name__} has no parameter or buffer {attr!r}")
-
-
-class _TensorSource(Protocol):
-    def keys(self) -> list[str]: ...
-    def shape(self, key: str) -> tuple[int, ...]: ...
-    def pop_tensor(self, key: str) -> torch.Tensor: ...
-    def close(self) -> None: ...
-
-
-class _MappingTensorSource:
-    """In-memory tensor reader releasing normalized references as keys are consumed."""
-
-    def __init__(self, tensors: Mapping[str, torch.Tensor]) -> None:
-        self._tensors: dict[str, torch.Tensor] = {}
-        for raw_key, tensor in tensors.items():
-            if (norm := _normalize_hf_key(raw_key)) is not None:
-                self._tensors[norm] = tensor
-
-    def keys(self) -> list[str]:
-        return list(self._tensors.keys())
-
-    def shape(self, key: str) -> tuple[int, ...]:
-        return tuple(self._tensors[key].shape)
-
-    def pop_tensor(self, key: str) -> torch.Tensor:
-        return self._tensors.pop(key)
-
-    def close(self) -> None:
-        self._tensors.clear()
-
-
-class _FileTensorSource:
-    """Streaming safetensors shard reader managing file handles via ExitStack."""
-
-    def __init__(self, path: str) -> None:
-        self._stack = ExitStack()
-        self._file_map: dict[str, tuple[_SafeOpenHandle, str]] = {}
-        files = [os.path.join(path, fn) for fn in sorted(os.listdir(path)) if fn.endswith(".safetensors")] if os.path.isdir(path) else [path]
-        if not files:
-            raise FileNotFoundError(f"No .safetensors files found in {path!r}")
-        try:
-            for fp in files:
-                handle = self._stack.enter_context(cast(_SafeOpenHandle, safe_open(fp, framework="pt", device="cpu")))
-                for raw_key in handle.keys():
-                    if (norm := _normalize_hf_key(raw_key)) is not None:
-                        self._file_map[norm] = (handle, raw_key)
-        except Exception:
-            self.close()
-            raise
-
-    def keys(self) -> list[str]:
-        return list(self._file_map.keys())
-
-    def shape(self, key: str) -> tuple[int, ...]:
-        handle, raw_key = self._file_map[key]
-        return tuple(int(d) for d in handle.get_slice(raw_key).get_shape())
-
-    def pop_tensor(self, key: str) -> torch.Tensor:
-        handle, raw_key = self._file_map.pop(key)
-        return handle.get_tensor(raw_key)
-
-    def close(self) -> None:
-        self._file_map.clear()
-        self._stack.close()
-
-
-def _open_tensor_source(path_or_tensors: str | os.PathLike[str] | Mapping[str, torch.Tensor]) -> _TensorSource:
-    if isinstance(path_or_tensors, Mapping):
-        return _MappingTensorSource(path_or_tensors)
-    return _FileTensorSource(os.fspath(path_or_tensors))
 
 
 def _partition_checkpoint_keys(
@@ -1515,7 +1269,7 @@ def _partition_checkpoint_keys(
 
 def _pack_ngram_shards(
     model: nn.Module,
-    source: _TensorSource,
+    source: TensorSource,
     ngram_groups: dict[str, list[tuple[int, str]]],
     device: torch.device,
     dtype: torch.dtype | None,
@@ -1526,20 +1280,20 @@ def _pack_ngram_shards(
         if indices != list(range(len(shards))):
             raise ValueError(f"Non-contiguous n-gram shards for {prefix!r}: got indices {indices}")
         total_rows = sum(source.shape(k)[0] for _, k in shards)
-        first = _cast_weight(source.pop_tensor(shards[0][1]), device, dtype)
+        first = cast_weight(source.pop_tensor(shards[0][1]), device, dtype)
         if len(shards) == 1:
-            _set_module_tensor(model, f"{prefix}.weight", first)
+            set_module_tensor(model, f"{prefix}.weight", first, optional_scale_attrs=_QWEN4_SCALE_ATTRS)
             continue
         packed = torch.empty((total_rows, first.shape[1]), dtype=first.dtype, device=device)
         row = first.shape[0]
         packed[:row].copy_(first)
         del first
         for _, shard_key in shards[1:]:
-            part = _cast_weight(source.pop_tensor(shard_key), device, dtype)
+            part = cast_weight(source.pop_tensor(shard_key), device, dtype)
             packed[row : row + part.shape[0]].copy_(part)
             row += part.shape[0]
             del part
-        _set_module_tensor(model, f"{prefix}.weight", packed)
+        set_module_tensor(model, f"{prefix}.weight", packed, optional_scale_attrs=_QWEN4_SCALE_ATTRS)
 
 
 def _validate_expert_indices(
@@ -1556,7 +1310,7 @@ def _validate_expert_indices(
 
 
 def _pack_expert_bank(
-    source: _TensorSource,
+    source: TensorSource,
     prefix: str,
     kind: str,
     num_experts: int,
@@ -1572,7 +1326,7 @@ def _pack_expert_bank(
         assert secondary_proj is not None
         _validate_expert_indices(secondary_map, num_experts, prefix, secondary_proj, kind)
 
-    first_a = _cast_weight(source.pop_tensor(primary_map[0]), device, dtype)
+    first_a = cast_weight(source.pop_tensor(primary_map[0]), device, dtype)
     rows_a, cols = first_a.shape
     if secondary_map is None:
         packed = torch.empty((num_experts, rows_a, cols), dtype=first_a.dtype, device=device)
@@ -1580,28 +1334,28 @@ def _pack_expert_bank(
         del first_a
         for i in range(1, num_experts):
             raw = source.pop_tensor(primary_map[i])
-            packed[i].copy_(_cast_weight(raw, device, dtype))
+            packed[i].copy_(cast_weight(raw, device, dtype))
             del raw
         return packed
 
-    first_b = _cast_weight(source.pop_tensor(secondary_map[0]), device, dtype)
+    first_b = cast_weight(source.pop_tensor(secondary_map[0]), device, dtype)
     packed = torch.empty((num_experts, rows_a + first_b.shape[0], cols), dtype=first_a.dtype, device=device)
     packed[0, :rows_a].copy_(first_a)
     packed[0, rows_a:].copy_(first_b)
     del first_a, first_b
     for i in range(1, num_experts):
         raw_a = source.pop_tensor(primary_map[i])
-        packed[i, :rows_a].copy_(_cast_weight(raw_a, device, dtype))
+        packed[i, :rows_a].copy_(cast_weight(raw_a, device, dtype))
         del raw_a
         raw_b = source.pop_tensor(secondary_map[i])
-        packed[i, rows_a:].copy_(_cast_weight(raw_b, device, dtype))
+        packed[i, rows_a:].copy_(cast_weight(raw_b, device, dtype))
         del raw_b
     return packed
 
 
 def _load_expert_groups(
     model: nn.Module,
-    source: _TensorSource,
+    source: TensorSource,
     expert_groups: dict[tuple[str, str, str], dict[int, str]],
     num_experts: int,
     device: torch.device,
@@ -1618,33 +1372,23 @@ def _load_expert_groups(
                 missing = "up_proj" if gate_map is not None else "gate_proj"
                 raise ValueError(f"Asymmetric expert {kind} for {prefix!r}: found {present} without {missing}")
             if gate_map is not None and up_map is not None:
-                _set_module_tensor(
+                set_module_tensor(
                     model,
                     f"{prefix}.gate_up_proj{suffix}",
                     _pack_expert_bank(
                         source, prefix, kind, num_experts, "gate_proj", gate_map, "up_proj", up_map, device, target_dtype
                     ),
+                    optional_scale_attrs=_QWEN4_SCALE_ATTRS,
                 )
             if (down_map := expert_groups.get((prefix, "down_proj", kind))) is not None:
-                _set_module_tensor(
+                set_module_tensor(
                     model,
                     f"{prefix}.down_proj{suffix}",
                     _pack_expert_bank(
                         source, prefix, kind, num_experts, "down_proj", down_map, None, None, device, target_dtype
                     ),
+                    optional_scale_attrs=_QWEN4_SCALE_ATTRS,
                 )
-
-
-def _verify_no_meta_tensors(model: nn.Module) -> None:
-    meta_names = [
-        name
-        for name, tensor in (*model.named_parameters(), *model.named_buffers())
-        if tensor.device.type == "meta"
-    ]
-    if meta_names:
-        preview = ", ".join(meta_names[:5])
-        extra = f" (+{len(meta_names) - 5} more)" if len(meta_names) > 5 else ""
-        raise ValueError(f"Checkpoint is missing required weights: {preview}{extra}")
 
 
 def load_qwen4_from_hf(
@@ -1668,28 +1412,28 @@ def load_qwen4_from_hf(
     with torch.device("meta"):
         model = Qwen4ForCausalLM(config)
 
-    model.model.rotary_emb = RotaryEmbedding(config).to(dev)
+    model.model.rotary_emb = RotaryEmbedding(config.head_dim, config.rope_theta, config.partial_rotary_factor).to(dev)
     for layer in model.model.layers:
         dec = cast(DecoderLayer, layer)
         if dec.ple is not None:
             dec.ple.ple_embedding.init_buffers(dev)
 
-    source = _open_tensor_source(path_or_tensors)
+    source = open_tensor_source(path_or_tensors, _normalize_hf_key)
     del path_or_tensors
     try:
         ngram_groups, expert_groups, direct_keys = _partition_checkpoint_keys(source.keys())
         _pack_ngram_shards(model, source, ngram_groups, dev, dtype)
         _load_expert_groups(model, source, expert_groups, config.num_experts, dev, dtype)
+        loaded = load_direct_tensors(
+            model,
+            source,
+            direct_keys,
+            dev,
+            dtype,
+            optional_scale_attrs=_QWEN4_SCALE_ATTRS,
+        )
 
-        loaded_lm_head = False
-        for key in direct_keys:
-            target_dtype = None if key.endswith(("_scale_inv", "weight_scale")) else dtype
-            raw = source.pop_tensor(key)
-            _set_module_tensor(model, key, _cast_weight(raw, dev, target_dtype))
-            del raw
-            loaded_lm_head = loaded_lm_head or (key == "lm_head.weight")
-
-        if config.tie_word_embeddings and not loaded_lm_head:
+        if config.tie_word_embeddings and "lm_head.weight" not in loaded:
             model.lm_head.weight = cast(nn.Parameter, model.model.embed_tokens.weight)
         leftover = source.keys()
         if leftover:
@@ -1698,5 +1442,5 @@ def load_qwen4_from_hf(
     finally:
         source.close()
 
-    _verify_no_meta_tensors(model)
+    verify_no_meta_tensors(model)
     return model
