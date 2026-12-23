@@ -1598,6 +1598,92 @@ class _FunctionProvenance:
     entries: tuple[_OpProvenance, ...]
 
 
+_FOLDABLE_WEIGHT_PACK_OPS: frozenset[str] = frozenset({
+    "alias", "cat", "chunk", "clone", "contiguous", "detach", "flatten", "movedim",
+    "narrow", "permute", "reshape", "select", "slice", "split", "split_with_sizes",
+    "squeeze", "stack", "swapaxes", "swapdims", "t", "to", "_to_copy", "transpose",
+    "type_as", "unbind", "unflatten", "unsqueeze", "view", "_unsafe_view",
+})
+_FOLDABLE_SEQUENCE_OPS: frozenset[str] = frozenset({"chunk", "split", "split_with_sizes", "unbind"})
+_MAX_FOLD_SOURCE_MULTIPLICITY = 2
+_FoldSourceRef = tuple[weakref.ref[torch.Tensor], int, int]
+_FoldCache = tuple[
+    tuple[worker_memory.ResidentTensor, ...],
+    tuple[_FoldSourceRef, ...],
+    frozenset[worker_memory.StorageKey],
+    frozenset[int],
+]
+
+
+def _fold_source_ptr(tensor: torch.Tensor) -> int:
+    return tensor.data_ptr() if worker_memory.supports_storage_key(tensor.device) else 0
+
+
+@dataclass
+class _ConstantFoldPlan:
+    """Splits pure bound-weight packing ops into a version-cached fold step and residual graph."""
+
+    fold_fn: _CompiledFunction
+    residual_fn: _CompiledFunction
+    source_bound_slots: tuple[int, ...]
+    kept_bound_slots: tuple[int, ...]
+    source_bound_handles: frozenset[int] = frozenset()
+    _cache: _FoldCache | None = field(default=None, init=False, repr=False)
+
+    @property
+    def cached_folded(self) -> tuple[worker_memory.ResidentTensor, ...] | None:
+        entry = self._cache
+        return entry[0] if entry is not None else None
+
+    def resolve_folded(
+        self,
+        source_entries: Sequence[worker_memory.ResidentTensor],
+        *,
+        check_mutated: bool = False,
+        mutated_entries: Sequence[worker_memory.ResidentTensor] = (),
+        mutated_handles: Sequence[int] = (),
+    ) -> tuple[worker_memory.ResidentTensor, ...] | None:
+        """Returns folded constants, or None when a mutated input aliases a folded source."""
+        entry = self._cache
+        cache_hit = entry is not None and len(entry[1]) == len(source_entries) and all(
+            ref() is e.tensor and _fold_source_ptr(e.tensor) == ptr and int(e.tensor._version) == ver  # pyright: ignore[reportPrivateUsage]
+            for (ref, ptr, ver), e in zip(entry[1], source_entries, strict=True)
+        )
+        source_skeys: frozenset[worker_memory.StorageKey] = frozenset()
+        source_ids: frozenset[int] = frozenset()
+        if check_mutated:
+            if cache_hit and entry is not None:
+                source_skeys, source_ids = entry[2], entry[3]
+            else:
+                source_skeys = frozenset(k for e in source_entries if (k := worker_memory.storage_key(e.tensor)) is not None)
+                source_ids = frozenset(id(e.tensor) for e in source_entries)
+            if (self.source_bound_handles and any(h in self.source_bound_handles for h in mutated_handles)) or any(
+                id(m.tensor) in source_ids or ((k := worker_memory.storage_key(m.tensor)) is not None and k in source_skeys)
+                for m in mutated_entries
+            ):
+                self._cache = None
+                return None
+        if cache_hit and entry is not None:
+            return entry[0]
+        # Drop stale folded tensors before refolding so memory usage does not double.
+        self._cache = None
+        folded = tuple(
+            worker_memory.ResidentTensor(e.tensor, read_only=True, shared_weight_ids=e.shared_weight_ids)
+            for e in execute_function(self.fold_fn, source_entries)
+        )
+        sig = tuple((weakref.ref(e.tensor), _fold_source_ptr(e.tensor), int(e.tensor._version)) for e in source_entries)  # pyright: ignore[reportPrivateUsage]
+        self._cache = (folded, sig, source_skeys, source_ids)
+        return folded
+
+    def clear_cache(self) -> None:
+        self._cache = None
+
+    def close(self) -> None:
+        self._cache = None
+        self.fold_fn.close()
+        self.residual_fn.close()
+
+
 @dataclass
 class _CompiledFunction:
     name: str
@@ -1606,6 +1692,7 @@ class _CompiledFunction:
     ops: tuple[_CompiledOp, ...]
     output_slots: tuple[int, ...]
     bound_input_handles: tuple[int, ...] = ()
+    num_static_inputs: int = 0
     slot_meta: tuple[_SlotMeta | None, ...] = ()
     provenance: _FunctionProvenance | None = None
     deterministic: bool = False
@@ -1621,6 +1708,7 @@ class _CompiledFunction:
     has_while_loop: bool = False
     dynamic_input_slots: frozenset[int] = frozenset()
     static_input_slots: frozenset[int] = frozenset()
+    fold_plan: _ConstantFoldPlan | None = None
     _compiled_entry: _CompiledGraphCacheEntry | None = None
     _compiled_succeeded: bool = False
     _compiled_while_subgraphs: bool = field(default=False, init=False, repr=False)
@@ -1645,7 +1733,7 @@ class _CompiledFunction:
 
     @property
     def total_inputs(self) -> int:
-        return self.num_inputs + len(self.bound_input_handles)
+        return self.num_inputs + len(self.bound_input_handles) + self.num_static_inputs
 
     @property
     def bound_handle_set(self) -> frozenset[int]:
@@ -1661,6 +1749,8 @@ class _CompiledFunction:
 
     @property
     def compile_outcome(self) -> worker_stats.CompileOutcome:
+        if self.fold_plan is not None:
+            return self.fold_plan.residual_fn.compile_outcome
         entry = self._compiled_entry
         if entry is not None and entry.fallback_outcome is not None:
             return entry.fallback_outcome
@@ -1811,6 +1901,13 @@ class _CompiledFunction:
     ) -> None:
         """Compiles the op graph for self.device, reusing compiled_cache when provided."""
         self._detach_compiled_entry()
+        if self.fold_plan is not None:
+            self.fold_plan.residual_fn.compile(
+                compiled_cache, inductor_cache_dir=inductor_cache_dir,
+                xla_cache_dir=xla_cache_dir, torchtpu_cache_dir=torchtpu_cache_dir,
+                define_aoti_dir=define_aoti_dir,
+            )
+            return
         self._compiled_while_subgraphs = False
         self._compile_outcome = worker_stats.CompileOutcome(worker_stats.CompileStatus.DISABLED)
         backend = _compile_backend_for_device(self.device)
@@ -1951,6 +2048,24 @@ class _CompiledFunction:
         update_cudagraph_snapshot: bool = True,
         deferred_snapshots: _DeferredCudagraphSnapshots | None = None,
     ) -> tuple[list[worker_memory.ResidentTensor], bool]:
+        if (fold_plan := self.fold_plan) is not None:
+            if len(inputs) != self.total_inputs:
+                raise ValueError(f"function {self.name or '<unnamed>'!r} expects {self.total_inputs} inputs, got {len(inputs)}")
+            check_mutated = bool(self.mutates_input_slots)
+            mutated_entries = [inputs[s] for s in self.mutates_input_slots] if check_mutated else ()
+            folded = fold_plan.resolve_folded(
+                [inputs[s] for s in fold_plan.source_bound_slots],
+                check_mutated=check_mutated,
+                mutated_entries=mutated_entries,
+            )
+            if folded is None:
+                return execute_function(self, inputs), False
+            residual_inputs = [*inputs[: self.num_inputs], *(inputs[s] for s in fold_plan.kept_bound_slots), *folded]
+            return fold_plan.residual_fn.execute_with_compile_info(
+                residual_inputs,
+                update_cudagraph_snapshot=update_cudagraph_snapshot,
+                deferred_snapshots=deferred_snapshots,
+            )
         entry = self._compiled_entry
         if entry is None or not entry.is_active:
             self._detach_compiled_entry()
@@ -2246,6 +2361,47 @@ class _CompiledFunction:
             compiled_or_waited,
         )
 
+    def _execute_folded_with_prefetch(
+        self,
+        fold_plan: _ConstantFoldPlan,
+        input_handles: Sequence[int],
+        prefetcher: worker_memory.CallPrefetcher,
+        lookahead: int,
+        input_skeys: set[worker_memory.StorageKey] | None,
+        bound_entries: Sequence[worker_memory.ResidentTensor],
+    ) -> tuple[list[worker_memory.ResidentTensor], bool]:
+        has_bound = bool(bound_entries)
+        if has_bound:
+            source_entries = [bound_entries[s - self.num_inputs] for s in fold_plan.source_bound_slots]
+        else:
+            src_h = [input_handles[s] for s in fold_plan.source_bound_slots]
+            prefetcher.schedule(src_h)
+            source_entries = [prefetcher.await_handle(h) for h in src_h]
+        check_mutated = bool(self.mutates_input_slots)
+        mut_entries: list[worker_memory.ResidentTensor] = []
+        mut_handles: list[int] = []
+        if check_mutated:
+            mut_handles = [input_handles[s] for s in self.mutates_input_slots]
+            mut_entries = [
+                bound_entries[s - self.num_inputs] if (has_bound and s >= self.num_inputs)
+                else prefetcher.await_handle(input_handles[s])
+                for s in self.mutates_input_slots
+            ]
+        folded = fold_plan.resolve_folded(
+            source_entries, check_mutated=check_mutated, mutated_entries=mut_entries, mutated_handles=mut_handles
+        )
+        if folded is None:
+            def run_eager(xs: Sequence[worker_memory.ResidentTensor]) -> tuple[list[worker_memory.ResidentTensor], bool]:
+                return execute_function(self, xs), False
+            if has_bound:
+                return _execute_with_bound_entries(run_eager, input_handles[: self.num_inputs], bound_entries, prefetcher, input_skeys)
+            return _execute_all_inputs_with_prefetch(run_eager, input_handles, prefetcher, input_skeys)
+        if input_skeys is not None:
+            input_skeys.update(k for e in source_entries if (k := worker_memory.storage_key(e.tensor)) is not None)
+        res_bound = (*(bound_entries[s - self.num_inputs] for s in fold_plan.kept_bound_slots), *folded) if has_bound else folded
+        res_handles = [*input_handles[: self.num_inputs], *(input_handles[s] for s in fold_plan.kept_bound_slots), *([0] * fold_plan.fold_fn.num_outputs)]
+        return fold_plan.residual_fn.execute_with_prefetch(res_handles, prefetcher, lookahead, input_skeys, res_bound)
+
     def execute_with_prefetch(
         self,
         input_handles: Sequence[int],
@@ -2254,14 +2410,19 @@ class _CompiledFunction:
         input_skeys: set[worker_memory.StorageKey] | None,
         bound_entries: Sequence[worker_memory.ResidentTensor] = (),
     ) -> tuple[list[worker_memory.ResidentTensor], bool]:
+        if (fold_plan := self.fold_plan) is not None:
+            return self._execute_folded_with_prefetch(
+                fold_plan, input_handles, prefetcher, lookahead, input_skeys, bound_entries
+            )
         has_bound_cache = bool(bound_entries)
+        bound_start = self.total_inputs - len(bound_entries) if has_bound_cache else self.total_inputs
         entry = self._compiled_entry
         if entry is not None:
             if entry.is_active:
                 if has_bound_cache:
                     return _execute_with_bound_entries(
                         self.execute_with_compile_info,
-                        input_handles[: self.num_inputs],
+                        input_handles[:bound_start],
                         bound_entries,
                         prefetcher,
                         input_skeys,
@@ -2282,14 +2443,14 @@ class _CompiledFunction:
             else:
                 return []
             if has_bound_cache:
-                return [input_handles[s] for s in slot_indices if s < self.num_inputs]
+                return [input_handles[s] for s in slot_indices if s < bound_start]
             return [input_handles[s] for s in slot_indices]
 
         def load_input_slots(slot_indices: Sequence[int]) -> None:
             for slot in slot_indices:
                 if slot not in loaded_inputs:
-                    if has_bound_cache and slot >= self.num_inputs:
-                        resident = bound_entries[slot - self.num_inputs]
+                    if has_bound_cache and slot >= bound_start:
+                        resident = bound_entries[slot - bound_start]
                     else:
                         resident = prefetcher.await_handle(input_handles[slot])
                     slots[slot] = _SlotValue(
@@ -2328,6 +2489,8 @@ class _CompiledFunction:
     def close(self) -> None:
         self._detach_bound_cache()
         self._detach_compiled_entry()
+        if self.fold_plan is not None:
+            self.fold_plan.close()
         for op in self.ops:
             if op.while_loop is not None:
                 op.while_loop.cond.close()
@@ -4660,6 +4823,226 @@ def _apply_while_loop_dataflow(
     return op, num_slots + num_carried, wl.cond.deterministic and wl.body.deterministic
 
 
+def _remap_compiled_arg(arg: _CompiledArg, slot_map: Mapping[int, int]) -> _CompiledArg:
+    if arg.slot is not None:
+        return _CompiledArg(slot=slot_map[arg.slot])
+    if arg.items is not None:
+        return _CompiledArg(
+            items=tuple(_remap_compiled_arg(item, slot_map) for item in arg.items),
+            is_tuple=arg.is_tuple,
+        )
+    return arg
+
+
+def _attach_release_slots(
+    ops: Sequence[_CompiledOp],
+    output_slots: Sequence[int],
+    defined_at: Mapping[int, int],
+    last_use: Mapping[int, int],
+) -> tuple[_CompiledOp, ...]:
+    release_after: list[list[int]] = [[] for _ in range(len(ops))]
+    output_slot_set = set(output_slots)
+    for slot, def_idx in defined_at.items():
+        if slot not in output_slot_set:
+            release_after[last_use.get(slot, def_idx)].append(slot)
+    return tuple(replace(op, release_slots=tuple(release_after[idx])) for idx, op in enumerate(ops))
+
+
+def _is_foldable_weight_pack_op(op: _CompiledOp, has_writes: bool) -> tuple[bool, bool]:
+    if has_writes or op.fn is None:
+        return False, False
+    parts = op.op_name.split(".")
+    if len(parts) < 2 or parts[0] != "aten" or parts[1] not in _FOLDABLE_WEIGHT_PACK_OPS:
+        return False, False
+    if parts[1] in _FOLDABLE_SEQUENCE_OPS and op.unpack_outputs == 0:
+        return False, False
+    traits = _inspect_op(op.op_name, op.fn)
+    if not traits.deterministic or traits.always_mutating or traits.mutates_all_inputs:
+        return False, False
+    return True, parts[1] in ("cat", "stack")
+
+
+def _build_remapped_subgraph(
+    src: _CompiledFunction,
+    op_used_slots: Sequence[tuple[int, ...]],
+    *,
+    name: str,
+    num_inputs: int,
+    input_slots: Sequence[int],
+    selected_indices: Sequence[int],
+    orig_output_slots: Sequence[int],
+    is_residual: bool,
+) -> _CompiledFunction:
+    """Remaps a subset of ops from src into a standalone _CompiledFunction."""
+    total_inputs = len(input_slots)
+    slot_map = {old_s: new_s for new_s, old_s in enumerate(input_slots)}
+    next_slot = total_inputs
+    defined_at: dict[int, int] = {}
+    last_use: dict[int, int] = {}
+    new_ops: list[_CompiledOp] = []
+    old_to_new: dict[int, int] = {}
+    slot_meta: list[_SlotMeta | None] = [src.slot_meta[s] for s in input_slots] if (is_residual and src.slot_meta) else []
+    for new_idx, old_idx in enumerate(selected_indices):
+        op = src.ops[old_idx]
+        old_to_new[old_idx] = new_idx
+        used = {slot_map[s] for s in op_used_slots[old_idx]}
+        for s in used:
+            last_use[s] = new_idx
+        produced = op.unpack_outputs or 1
+        out_start = next_slot
+        for offset in range(produced):
+            slot_map[op.output_start + offset] = out_start + offset
+            defined_at[out_start + offset] = new_idx
+            if slot_meta:
+                slot_meta.append(src.slot_meta[op.output_start + offset])
+        next_slot += produced
+        new_ops.append(_CompiledOp(
+            op_name=op.op_name, fn=op.fn,
+            args=tuple(_remap_compiled_arg(a, slot_map) for a in op.args),
+            kwargs=tuple((k, _remap_compiled_arg(v, slot_map)) for k, v in op.kwargs),
+            output_start=out_start, unpack_outputs=op.unpack_outputs,
+            input_slots=tuple(sorted(s for s in used if s < total_inputs)), provenance_id=op.provenance_id,
+        ))
+    out_slots = tuple(slot_map[s] for s in orig_output_slots)
+    compiled_ops = _attach_release_slots(new_ops, out_slots, defined_at, last_use)
+    if not is_residual:
+        return _CompiledFunction(
+            name=name, num_inputs=num_inputs, num_slots=next_slot, ops=compiled_ops,
+            output_slots=out_slots, deterministic=True, device=src.device,
+        )
+    out_aliases = tuple(frozenset(slot_map[s] for s in a if s in slot_map) for a in src.output_input_aliases)
+    return _CompiledFunction(
+        name=name, num_inputs=num_inputs, num_slots=next_slot, ops=compiled_ops, output_slots=out_slots,
+        num_static_inputs=total_inputs - num_inputs, slot_meta=tuple(slot_meta), deterministic=src.deterministic,
+        mutates_input_slots=tuple(sorted(slot_map[s] for s in src.mutates_input_slots if s in slot_map)),
+        aliased_output_indices=frozenset(i for i, srcs in enumerate(out_aliases) if srcs),
+        output_input_aliases=out_aliases,
+        passthrough_input_slots=tuple(dict.fromkeys(s for s in out_slots if s < total_inputs)),
+        safe_reshape_ops=frozenset(old_to_new[i] for i in src.safe_reshape_ops if i in old_to_new),
+        device=src.device, compile_mode=src.compile_mode, dynamic_input_slots=src.dynamic_input_slots,
+        static_input_slots=frozenset(slot_map[s] for s in src.static_input_slots if s in slot_map),
+    )
+
+
+def _partition_folded_ops(
+    fn: _CompiledFunction,
+    candidate_ops: set[int],
+    op_used_slots: Sequence[tuple[int, ...]],
+    defined_at: Mapping[int, int],
+) -> tuple[list[int], list[int], set[int], tuple[int, ...]] | None:
+    """Partitions candidate_ops into ops feeding residual ops and their boundary slots."""
+    total_inputs = fn.total_inputs
+    work = [
+        s for i in range(len(fn.ops)) if i not in candidate_ops
+        for s in op_used_slots[i] if s >= total_inputs and defined_at[s] in candidate_ops
+    ]
+    if not work:
+        return None
+    folded_set: set[int] = set()
+    while work:
+        def_idx = defined_at.get(work.pop())
+        if def_idx is not None and def_idx in candidate_ops and def_idx not in folded_set:
+            folded_set.add(def_idx)
+            work.extend(s for s in op_used_slots[def_idx] if s >= total_inputs)
+    folded_ops = sorted(folded_set)
+    residual_ops = [i for i in range(len(fn.ops)) if i not in folded_set]
+    residual_used = set(fn.output_slots).union(*(op_used_slots[i] for i in residual_ops))
+    boundary_slots = tuple(sorted(s for s in residual_used if s >= total_inputs and defined_at.get(s) in folded_set))
+    return folded_ops, residual_ops, residual_used, boundary_slots
+
+
+def _select_foldable_ops(
+    fn: _CompiledFunction,
+    op_used_slots: Sequence[tuple[int, ...]],
+    op_has_writes: Sequence[bool],
+    defined_at: Mapping[int, int],
+    alias_children: Sequence[Sequence[int]],
+    all_written_slots: set[int],
+) -> tuple[list[int], list[int], set[int], tuple[int, ...]] | None:
+    """Selects pure bound-weight packing ops while bounding total boundary duplication."""
+    total_inputs = fn.total_inputs
+    # Keep slots aliasing any mutated slot or function output in the per-step graph so folded
+    # tensors are never mutated in place or returned directly to callers.
+    alias_parents: list[list[int]] = [[] for _ in range(fn.num_slots)]
+    for parent, children in enumerate(alias_children):
+        for child in children:
+            alias_parents[child].append(parent)
+    unsafe_slots: set[int] = set(all_written_slots) | set(fn.output_slots)
+    stack = list(unsafe_slots)
+    while stack:
+        for parent in alias_parents[stack.pop()]:
+            if parent not in unsafe_slots:
+                unsafe_slots.add(parent)
+                stack.append(parent)
+    mutated_bound = {fn.bound_input_handles[s - fn.num_inputs] for s in fn.mutates_input_slots if s >= fn.num_inputs}
+    slot_mult: dict[int, dict[int, int]] = {
+        s: {s: 1} for s in range(fn.num_inputs, total_inputs)
+        if fn.bound_input_handles[s - fn.num_inputs] not in mutated_bound
+    }
+    candidate_ops: set[int] = set()
+    for op_idx, op in enumerate(fn.ops):
+        foldable, is_concat = _is_foldable_weight_pack_op(op, op_has_writes[op_idx])
+        used = op_used_slots[op_idx]
+        out_range = range(op.output_start, op.output_start + (op.unpack_outputs or 1))
+        if not foldable or not used or any(s not in slot_mult for s in used) or any(s in unsafe_slots for s in out_range):
+            continue
+        out_mult: dict[int, int] = {}
+        for s in used:
+            for src, count in slot_mult[s].items():
+                out_mult[src] = out_mult.get(src, 0) + count if is_concat else max(out_mult.get(src, 0), count)
+        if max(out_mult.values()) > _MAX_FOLD_SOURCE_MULTIPLICITY:
+            continue
+        candidate_ops.add(op_idx)
+        for out_slot in out_range:
+            slot_mult[out_slot] = out_mult
+    while True:
+        part = _partition_folded_ops(fn, candidate_ops, op_used_slots, defined_at)
+        if part is None:
+            return None
+        total_mult: dict[int, int] = {}
+        for s in part[3]:
+            for src, count in slot_mult[s].items():
+                total_mult[src] = total_mult.get(src, 0) + count
+        excess = {src for src, count in total_mult.items() if count > _MAX_FOLD_SOURCE_MULTIPLICITY}
+        if not excess:
+            return part
+        candidate_ops = {i for i in candidate_ops if not any(src in excess for src in slot_mult[fn.ops[i].output_start])}
+
+
+def _build_constant_fold_plan(
+    fn: _CompiledFunction,
+    op_used_slots: Sequence[tuple[int, ...]],
+    op_has_writes: Sequence[bool],
+    defined_at: Mapping[int, int],
+    alias_children: Sequence[Sequence[int]],
+    all_written_slots: set[int],
+) -> _ConstantFoldPlan | None:
+    """Identifies pure bound-weight packing ops and splits them from the per-step graph."""
+    if fn.has_while_loop or not fn.bound_input_handles or not fn.ops:
+        return None
+    part = _select_foldable_ops(fn, op_used_slots, op_has_writes, defined_at, alias_children, all_written_slots)
+    if part is None:
+        return None
+    folded_ops, residual_ops, residual_used, boundary_slots = part
+    total_inputs = fn.total_inputs
+    source_bound_slots = tuple(
+        sorted({s for i in folded_ops for s in op_used_slots[i] if fn.num_inputs <= s < total_inputs})
+    )
+    kept_bound_slots = tuple(sorted(s for s in residual_used if fn.num_inputs <= s < total_inputs))
+    source_bound_handles = frozenset(fn.bound_input_handles[s - fn.num_inputs] for s in source_bound_slots)
+    fold_fn = _build_remapped_subgraph(
+        fn, op_used_slots, name=f"{fn.name}$fold" if fn.name else "$fold",
+        num_inputs=len(source_bound_slots), input_slots=source_bound_slots,
+        selected_indices=folded_ops, orig_output_slots=boundary_slots, is_residual=False,
+    )
+    residual_fn = _build_remapped_subgraph(
+        fn, op_used_slots, name=fn.name, num_inputs=fn.num_inputs,
+        input_slots=(*range(fn.num_inputs), *kept_bound_slots, *boundary_slots),
+        selected_indices=residual_ops, orig_output_slots=fn.output_slots, is_residual=True,
+    )
+    return _ConstantFoldPlan(fold_fn, residual_fn, source_bound_slots, kept_bound_slots, source_bound_handles)
+
+
 def _compile_subgraph(
     *,
     name: str,
@@ -4679,6 +5062,8 @@ def _compile_subgraph(
     defined_at: dict[int, int] = {}
     last_use: dict[int, int] = {}
     ops: list[_CompiledOp] = []
+    op_used_slots: list[tuple[int, ...]] = []
+    op_has_writes: list[bool] = []
     # Track slot origins so writes through views taint inputs and XLA outputs link aliases.
     slot_origins: list[frozenset[int]] = [frozenset({i}) for i in range(total_inputs)]
     alias_children: list[list[int]] = [[] for _ in range(total_inputs)]
@@ -4716,6 +5101,8 @@ def _compile_subgraph(
             if not loop_det:
                 all_ops_deterministic = False
             ops.append(op)
+            op_used_slots.append(())
+            op_has_writes.append(False)
             continue
 
         used_slots: list[int] = []
@@ -4742,6 +5129,8 @@ def _compile_subgraph(
                 if kw_name in traits.write_kwarg_names:
                     _collect_compiled_arg_slots(kw_arg, written_slots)
         all_written_slots.update(written_slots)
+        op_used_slots.append(tuple(used_slots))
+        op_has_writes.append(bool(written_slots))
         produced = op.unpack_outputs if op.unpack_outputs > 0 else 1
         alias_children.extend([] for _ in range(produced))
         if (
@@ -4829,18 +5218,7 @@ def _compile_subgraph(
                 f"output_slots[{out_idx}]={slot} out of range (available slots: {avail})"
             )
     slot_meta = _validate_slot_meta(slot_meta_protos, num_slots)
-
-    # Release each non-output intermediate slot right after its final consumer
-    # (or right after its defining op if unused) so dead tensors free early.
-    release_after: list[list[int]] = [[] for _ in range(len(ops))]
-    output_slot_set = set(output_slots)
-    for slot, def_idx in defined_at.items():
-        if slot not in output_slot_set:
-            release_after[last_use.get(slot, def_idx)].append(slot)
-
-    compiled_ops = tuple(
-        replace(op, release_slots=tuple(release_after[idx])) for idx, op in enumerate(ops)
-    )
+    compiled_ops = _attach_release_slots(ops, output_slots, defined_at, last_use)
     output_origins = tuple(slot_origins[slot] for slot in output_slots)
     input_alias_groups = tuple(
         dict.fromkeys(
@@ -4859,7 +5237,7 @@ def _compile_subgraph(
     safe_reshape_ops = _safe_reshape_op_indices(
         compiled_ops, output_slots, total_inputs, slot_origins, alias_children, all_written_slots
     )
-    return _CompiledFunction(
+    fn = _CompiledFunction(
         name=name,
         num_inputs=num_inputs,
         num_slots=num_slots,
@@ -4879,6 +5257,10 @@ def _compile_subgraph(
         compile_mode=compile_mode,
         has_while_loop=has_while_loop,
     )
+    fn.fold_plan = _build_constant_fold_plan(
+        fn, op_used_slots, op_has_writes, defined_at, alias_children, all_written_slots
+    )
+    return fn
 
 
 def compile_function(
@@ -6901,9 +7283,13 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                             grpc.StatusCode.NOT_FOUND,
                             f"bound tensor handle {missing} not found in session {session.session_id!r}",
                         )
+                    fold_plan = fn.fold_plan
                     fn.attach_bound_cache(
                         session.memory.register_bound_cache(
-                            session.session_id, fn.bound_input_handles
+                            session.session_id,
+                            fn.bound_input_handles,
+                            watched_handles=fold_plan.source_bound_handles if fold_plan is not None else frozenset(),
+                            on_invalidate=fold_plan.clear_cache if fold_plan is not None else None,
                         ),
                         session.memory.unregister_bound_cache,
                     )
@@ -7368,8 +7754,10 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
             )
 
     def prepare_mutation_local(self, session_id: str, handles: Sequence[int]) -> None:
-        """Protects lineage dependents before in-place engine writes, skipping fast when no lineage exists."""
-        if not handles or not self._memory.has_lineage():
+        """Protects lineage dependents and watched fold caches before in-place engine writes."""
+        if not handles or not (
+            self._memory.has_lineage() or self._memory.has_watched_bound_caches(session_id)
+        ):
             return
         with self._locked_session_local(session_id) as session:
             session.prepare_mutation(handles)
@@ -7440,7 +7828,9 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                 for h in pinned_handles
             ]
             fn.validate_inputs(inputs)
-            if fn.mutates_input_slots and self._memory.has_lineage():
+            if fn.mutates_input_slots and (
+                self._memory.has_lineage() or self._memory.has_watched_bound_caches(session_id)
+            ):
                 mutated = [
                     pinned_handles[slot]
                     for slot in fn.mutates_input_slots
