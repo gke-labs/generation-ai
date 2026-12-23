@@ -2633,6 +2633,16 @@ class _Session:
         self.next_handle += 1
         return handle
 
+    def _validate_output_handle(self, handle: int, *, require_client_range: bool) -> int:
+        assigned = int(handle)
+        if require_client_range and assigned < _SERVER_HANDLE_LIMIT:
+            raise ValueError(f"client handle {assigned} must be >= {_SERVER_HANDLE_LIMIT}")
+        if assigned <= 0:
+            raise ValueError(f"output handle must be non-zero, got {assigned}")
+        if assigned in self.protected_handles:
+            raise ValueError(f"output handle {assigned} already exists in session")
+        return assigned
+
     def _store_tensor_entry(
         self,
         tensor: torch.Tensor,
@@ -2649,14 +2659,10 @@ class _Session:
         if handle is None:
             assigned = self._allocate_handle()
         else:
-            assigned = int(handle)
-            if require_client_range and assigned < _SERVER_HANDLE_LIMIT:
-                raise ValueError(
-                    f"client handle {assigned} must be >= {_SERVER_HANDLE_LIMIT}"
-                )
-            if assigned <= 0:
-                raise ValueError(f"output handle must be non-zero, got {assigned}")
-            if assigned in self.protected_handles or self.has_handle(assigned):
+            assigned = self._validate_output_handle(
+                handle, require_client_range=require_client_range
+            )
+            if self.has_handle(assigned):
                 raise ValueError(f"output handle {assigned} already exists in session")
         pre_epoch = self.memory.session_epoch(self.session_id)
         fast_synced = self._fast_table is not None and self._fast_table_epoch == pre_epoch
@@ -2736,6 +2742,66 @@ class _Session:
             pin=pin,
             shared_aliases=shared_aliases,
         )
+
+    def store_tensors(
+        self,
+        entries: Sequence[worker_memory.ResidentTensor],
+        *,
+        handles: Sequence[int] = (),
+        require_client_range: bool = False,
+        lineages: Sequence[worker_memory.Lineage | None] = (),
+    ) -> list[int]:
+        """Stores multiple tensors under one memory lock without enforcing budgets."""
+        if not entries:
+            return []
+        if lineages and len(lineages) != len(entries):
+            raise ValueError(f"expected {len(entries)} lineage entry(ies), got {len(lineages)}")
+        self.flush_fast_table()
+        if handles:
+            if len(handles) != len(entries):
+                raise ValueError(f"expected {len(entries)} output handle(s), got {len(handles)}")
+            assigned: list[int] = []
+            seen: set[int] = set()
+            for raw_h in handles:
+                h = self._validate_output_handle(raw_h, require_client_range=require_client_range)
+                if h in seen:
+                    raise ValueError(f"output handle {h} already exists in session")
+                seen.add(h)
+                assigned.append(h)
+        else:
+            assigned, self.next_handle = self.memory.allocate_handles(
+                self.session_id,
+                self.next_handle,
+                len(entries),
+                self.protected_handles,
+                _SERVER_HANDLE_LIMIT,
+            )
+        pre_epoch = self.memory.session_epoch(self.session_id)
+        fast_synced = self._fast_table is not None and self._fast_table_epoch == pre_epoch
+        post_epoch, stored_aliases = self.memory.store_many(
+            self.session_id,
+            [
+                (
+                    assigned[i],
+                    e.tensor,
+                    e.read_only,
+                    lineages[i] if lineages else None,
+                    e.shared_weight_ids,
+                )
+                for i, e in enumerate(entries)
+            ],
+            check_unique=bool(handles),
+        )
+        if fast_synced and self._fast_table is not None:
+            if not self.memory.has_lineage() and post_epoch == pre_epoch + len(assigned):
+                for h, entry, aliases in zip(assigned, entries, stored_aliases, strict=True):
+                    self._fast_table.put_from_python(
+                        h, entry.tensor, entry.read_only, [int(sid) for sid in aliases]
+                    )
+                self._fast_table_epoch = post_epoch
+            else:
+                self._fast_table_epoch = -1
+        return assigned
 
     def store_shared_weight(
         self,
@@ -3226,6 +3292,11 @@ def _make_lineage_builder(
     # OpTimer resolves CPU/XLA durations eagerly and CUDA stream events lazily.
     eager_s = timer.resolved_s
     lazy_timer = None if eager_s is not None else timer.elapsed_s
+    group = worker_memory.LineageGroup(
+        inputs=input_versions,
+        compute_s=eager_s,
+        compute_timer=lazy_timer,
+    )
 
     def build(tensor: torch.Tensor, path: tuple[int, ...]) -> worker_memory.Lineage | None:
         if len(path) == 1 and path[0] in skip_indices:
@@ -3233,7 +3304,7 @@ def _make_lineage_builder(
         skey = worker_memory.storage_key(tensor)
         if skey is None or skey in input_skeys or out_skeys.get(skey, 0) > 1:
             return None
-        return worker_memory.Lineage(producer, input_versions, make_recompute(path), eager_s, lazy_timer)
+        return worker_memory.Lineage(producer, input_versions, make_recompute(path), group=group)
 
     return build
 
@@ -3654,7 +3725,8 @@ def _execute_call_function(
             if mutated:
                 session.prepare_mutation(mutated)
         unique_inputs = list(dict.fromkeys(input_handles)) if can_record else []
-        slot_map = tuple(unique_inputs.index(h) for h in input_handles) if can_record else ()
+        input_pos = {h: i for i, h in enumerate(unique_inputs)}
+        slot_map = tuple(input_pos[h] for h in input_handles) if can_record else ()
         input_versions = session.handle_versions(unique_inputs) if can_record else ()
 
         timer = worker_stats.OpTimer(session.device)
@@ -3681,37 +3753,35 @@ def _execute_call_function(
             if can_record
             else None
         )
-        outputs: list[worker_pb2.TensorMeta] = []
-        assigned_handles: list[int] = []
-        if build_meta:
-            outputs = [
-                session.store_tensor(
-                    entry.tensor,
-                    handle=output_handles[idx] if output_handles else None,
-                    enforce_budget=False,
-                    read_only=entry.read_only,
-                    lineage=None
-                    if entry.read_only
-                    else (build_lineage(entry.tensor, (idx,)) if build_lineage else None),
-                    shared_aliases=entry.shared_weight_ids,
-                )
+        lineages: list[worker_memory.Lineage | None] = (
+            [
+                None if entry.read_only else build_lineage(entry.tensor, (idx,))
                 for idx, entry in enumerate(out_entries)
             ]
-            assigned_handles = [int(meta.handle) for meta in outputs]
-        else:
-            for idx, entry in enumerate(out_entries):
-                h = session.store_tensor_no_meta(
-                    entry.tensor,
-                    handle=output_handles[idx],
-                    enforce_budget=False,
-                    read_only=entry.read_only,
-                    lineage=None
-                    if entry.read_only
-                    else (build_lineage(entry.tensor, (idx,)) if build_lineage else None),
-                    shared_aliases=entry.shared_weight_ids,
-                )
-                assigned_handles.append(h)
+            if build_lineage is not None
+            else []
+        )
+        assigned_handles = session.store_tensors(
+            out_entries,
+            handles=output_handles,
+            require_client_range=not build_meta,
+            lineages=lineages,
+        )
         created.extend(assigned_handles)
+        outputs: list[worker_pb2.TensorMeta] = (
+            [
+                worker_pb2.TensorMeta(
+                    handle=h,
+                    shape=list(entry.tensor.shape),
+                    dtype=dtype_to_name(entry.tensor.dtype),
+                    stride=list(entry.tensor.stride()),
+                    read_only=entry.read_only,
+                )
+                for h, entry in zip(assigned_handles, out_entries, strict=True)
+            ]
+            if build_meta
+            else []
+        )
         if not worker_memory.supports_storage_key(session.device):
             _link_function_aliases(session, fn, input_handles, out_entries, assigned_handles)
         if free_handles:
