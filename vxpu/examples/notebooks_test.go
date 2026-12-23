@@ -82,8 +82,13 @@ func TestExampleNotebooksStructureClearedOutputsAndPythonSyntax(t *testing.T) {
 	}
 	slices.Sort(notebooks)
 
-	if !slices.Contains(notebooks, "rl-grpo/trl-grpo-on-vxpu.ipynb") {
-		t.Fatalf("expected rl-grpo/trl-grpo-on-vxpu.ipynb in discovered notebooks %v", notebooks)
+	for _, required := range []string{
+		"rl-grpo/pure-qwen25-grpo-on-vxpu.ipynb",
+		"rl-grpo/trl-grpo-on-vxpu.ipynb",
+	} {
+		if !slices.Contains(notebooks, required) {
+			t.Fatalf("expected %s in discovered notebooks %v", required, notebooks)
+		}
 	}
 
 	type syntaxPayload struct {
@@ -134,7 +139,9 @@ func TestExampleNotebooksStructureClearedOutputsAndPythonSyntax(t *testing.T) {
 				if cell.ExecutionCount != nil {
 					t.Errorf("%s: cell %d has execution_count=%d, want null", relPath, i, *cell.ExecutionCount)
 				}
-				if len(cell.Outputs) != 0 {
+				if cell.Outputs == nil {
+					t.Errorf("%s: cell %d is missing required outputs array", relPath, i)
+				} else if len(cell.Outputs) != 0 {
 					t.Errorf("%s: cell %d has %d saved outputs, want 0", relPath, i, len(cell.Outputs))
 				}
 				codeSources = append(codeSources, src)

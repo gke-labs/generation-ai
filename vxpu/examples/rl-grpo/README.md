@@ -1,14 +1,20 @@
-# GRPO + LoRA RL fine-tuning on a remote GPU with vXPU
+# GRPO + LoRA RL fine-tuning on a remote GPU or TPU with vXPU
 
-This directory contains two GRPO + LoRA reinforcement learning notebooks that
+This directory contains three GRPO + LoRA reinforcement learning notebooks that
 share the same verifiable XML arithmetic task
 (`<reasoning>...</reasoning><answer>INT</answer>`) and run from a CPU-only
 notebook with no local GPU:
 
+- [`pure-qwen25-grpo-on-vxpu.ipynb`](pure-qwen25-grpo-on-vxpu.ipynb) runs a
+  pure-PyTorch `vxpu.models.qwen2_5` model with custom LoRA adapters over
+  `torch_vxpu` (`PrivateUse1`, `device="vxpu"`), lowering rollout decoding into
+  a worker-local `WhileLoop` with zero per-token client round-trips, bound
+  static weight handles, and compiled `aot_forward`/`aot_backward` updates on
+  both GPU and TPU.
 - [`rl-grpo-on-vxpu.ipynb`](rl-grpo-on-vxpu.ipynb) runs a pure-PyTorch GRPO
-  loop with custom LoRA adapters over `vxpu.remote.enable(...)`, merges the
-  adapters on device, publishes the weights directly to `modelstore`, and
-  verifies reloading.
+  loop with Hugging Face `transformers` (`AutoModelForCausalLM`) and custom LoRA
+  adapters over `vxpu.remote.enable(...)`, merges the adapters on device,
+  publishes the weights directly to `modelstore`, and verifies reloading.
 - [`trl-grpo-on-vxpu.ipynb`](trl-grpo-on-vxpu.ipynb) runs unmodified Hugging
   Face **TRL `GRPOTrainer`** and **PEFT `LoraConfig`** over `torch_vxpu`
   (`PrivateUse1`, `device="vxpu"`), using a verified single-compile decode
@@ -209,12 +215,94 @@ the notebook prints `torch_vxpu.stats()` client dispatch counters and worker
 vs. RL-trained completions on held-out arithmetic prompts, and disconnects
 cleanly via `torch_vxpu.disconnect()`.
 
+## Pure-PyTorch `vxpu.models.qwen2_5` notebook (`pure-qwen25-grpo-on-vxpu.ipynb`)
+
+[`pure-qwen25-grpo-on-vxpu.ipynb`](pure-qwen25-grpo-on-vxpu.ipynb) runs a
+compact pure-PyTorch `vxpu.models.qwen2_5.Qwen2_5ForCausalLM` model with LoRA
+adapters against `Qwen/Qwen2.5-1.5B-Instruct` over `torch_vxpu`'s C++
+`PrivateUse1` backend (`device="vxpu"`). Unlike the `transformers` and TRL
+notebooks, it requires no `AutoModelForCausalLM`, `StaticCache` monkeypatches,
+PEFT, or TRL dependencies, and exercises the full PyTorch-first `vxpu` stack on
+both GPU and TPU:
+
+```python
+import torch_vxpu
+from vxpu.models.qwen2_5 import load_qwen2_5_from_hf
+
+session = torch_vxpu.connect(SERVER, device="cuda", model=MODEL_ID)
+weights = session.load_model_weights(MODEL_ID)
+model = load_qwen2_5_from_hf(weights, config=model_config, device=session.device, dtype=torch.bfloat16)
+rollout_fn = torch.compile(CompiledRollout(model, cache, MAX_NEW_TOKENS, eos_ids), mode=rollout_mode, fullgraph=True)
+# ... score XML arithmetic rewards on CPU, run compiled ref/policy/AdamW updates, merge & reload ...
+torch_vxpu.save_model_weights(OUTPUT_ARTIFACT, export_tensors, files=metadata_files)
+torch_vxpu.disconnect()
+```
+
+Key architectural pieces showcased in this notebook:
+
+1. **Direct safetensors loading into `vxpu.models.qwen2_5`**: Loads weights
+   directly onto the remote worker via `session.load_model_weights(...)` when
+   `modelstore` is configured, and falls back to standard Hugging Face
+   `.safetensors` files when `modelstore` is absent or a local directory is
+   passed.
+2. **Worker-local `WhileLoop` rollouts**: `CompiledRollout` wraps prefill and
+   autoregressive decoding with `torch._higher_order_ops.while_loop` and pure
+   functional Gumbel-max sampling so an entire rollout batch executes in one
+   `CallFunction` RPC after one-time `DefineFunction` registration, with zero
+   per-token client round-trips (using Inductor CUDA graphs on GPUs and OpenXLA
+   `stablehlo.while` on TPUs).
+3. **Bound invariant handles and compiled autograd**: Static model weights bind
+   once at `DefineFunction` time, while `policy_fn`, `ref_fn`, gradient
+   clipping, and `AdamW.step` compile on the remote worker (`aot_forward` /
+   `aot_backward` under Inductor on GPU or OpenXLA on TPU).
+
+### Run commands and environment variables for `pure-qwen25-grpo-on-vxpu.ipynb`
+
+```sh
+cd vxpu
+.venv/bin/jupyter lab examples/rl-grpo/pure-qwen25-grpo-on-vxpu.ipynb
+```
+
+Or execute it headless with `nbconvert`:
+
+```sh
+.venv/bin/jupyter nbconvert --to notebook --execute \
+    --ExecutePreprocessor.timeout=900 examples/rl-grpo/pure-qwen25-grpo-on-vxpu.ipynb \
+    --output /tmp/pure-qwen25-grpo-on-vxpu.executed.ipynb
+```
+
+Environment variables override the defaults:
+
+- `VXPU_SERVER`: optional `host:port` for an existing `vxpu-router` (when
+  omitted, `torch_vxpu.connect` port-forwards to `pod/vxpu-router`).
+- `VXPU_PURE_RL_DEVICE`: remote accelerator requested from `TensorWorker`, such
+  as `cuda` or `tpu` (default `cuda`).
+- `VXPU_PURE_RL_MODEL`: base model ID or local path (default
+  `Qwen/Qwen2.5-1.5B-Instruct`).
+- `VXPU_PURE_RL_ARTIFACT`: target `modelstore` repository and tag for merged
+  weights (default `local/qwen2.5-1.5b-pure-grpo:main`).
+- `VXPU_PURE_RL_STEPS`: number of GRPO optimization steps (default `12`).
+- `VXPU_PURE_RL_GROUP_SIZE`: number of rollouts sampled per prompt (default `8`).
+- `VXPU_PURE_RL_COMPILE`: set to `0` to disable `torch.compile` and run eager
+  remote dispatch (default `1`).
+- `VXPU_PURE_RL_TIMEOUT`: gRPC/stream timeout in seconds (default `300`).
+
+During training, the notebook prints per-step rollout and training wall times,
+warm-step averages, reward progression, `torch_vxpu.stats()` client dispatch
+counters, and worker `GetSessionStats` (verifying compiled execution and
+`live_functions`). After training, it compares base vs. RL-trained completions
+on held-out arithmetic prompts, merges the LoRA adapters into `bfloat16` base
+weights, publishes to `modelstore` (or saves a local safetensors directory when
+`modelstore` is unavailable), reloads the merged model in a fresh session, and
+verifies greedy generation before disconnecting cleanly.
+
 ## What is and is not covered
 
-- Single-accelerator GRPO RL runs end-to-end both in pure PyTorch
-  (`rl-grpo-on-vxpu.ipynb`, including adapter merging, worker-to-`modelstore`
-  publishing, and artifact reload verification) and with unmodified Hugging Face
-  TRL `GRPOTrainer` + PEFT LoRA (`trl-grpo-on-vxpu.ipynb`, over `torch_vxpu`
-  `PrivateUse1` with single-compile decode).
+- Single-accelerator GRPO RL runs end-to-end across three styles: compact
+  pure-PyTorch `vxpu.models.qwen2_5` with `WhileLoop` rollouts and compiled
+  autograd over `torch_vxpu` (`pure-qwen25-grpo-on-vxpu.ipynb`), pure-PyTorch
+  GRPO with `transformers` over `vxpu.remote` (`rl-grpo-on-vxpu.ipynb`), and
+  unmodified Hugging Face TRL `GRPOTrainer` + PEFT LoRA over `torch_vxpu`
+  (`trl-grpo-on-vxpu.ipynb`).
 - Multi-GPU distributed RL rollouts (FSDP / vLLM rollout pools) and multi-epoch
   clipped PPO off-policy mini-batches are out of scope for this example.
