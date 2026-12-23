@@ -824,3 +824,514 @@ func TestSSARewriter_IsolatedAliasOfFresh(t *testing.T) {
 		t.Fatalf("merging two escaping isolated fresh aliases into one slot must be rejected, got rewrites=%d", n)
 	}
 }
+
+func makeNestedWhileLoopReq(depth int, matchAtDepth int) *pb.DefineFunctionRequest {
+	m := testSlotMeta("bfloat16", 2, 4)
+	boolMeta := testSlotMeta("bool")
+	condSub := func() *pb.FunctionSubgraph {
+		return &pb.FunctionSubgraph{
+			NumInputs: 2,
+			Ops: []*pb.FunctionOp{
+				{Op: "aten.lt.Tensor", Args: []*pb.OpArg{slotArg(1), slotArg(1)}},
+			},
+			OutputSlots: []uint32{2},
+			SlotMeta:    []*pb.SlotMeta{m, boolMeta, boolMeta},
+		}
+	}
+	var buildBody func(curDepth int) *pb.FunctionSubgraph
+	buildBody = func(curDepth int) *pb.FunctionSubgraph {
+		ops := []*pb.FunctionOp{}
+		meta := []*pb.SlotMeta{m, boolMeta}
+		cur := uint32(0)
+		if curDepth == matchAtDepth || matchAtDepth < 0 {
+			ops = append(ops, &pb.FunctionOp{Op: "aten.neg.default", Args: []*pb.OpArg{slotArg(cur)}})
+			cur = uint32(len(meta))
+			meta = append(meta, m)
+		}
+		if curDepth < depth {
+			ops = append(ops, &pb.FunctionOp{
+				WhileLoop: &pb.WhileLoopOp{
+					Cond:           condSub(),
+					Body:           buildBody(curDepth + 1),
+					CarriedSlots:   []uint32{cur},
+					InvariantSlots: []uint32{1},
+				},
+			})
+			cur = uint32(len(meta))
+			meta = append(meta, m)
+		}
+		return &pb.FunctionSubgraph{
+			NumInputs:   2,
+			Ops:         ops,
+			OutputSlots: []uint32{cur},
+			SlotMeta:    meta,
+		}
+	}
+	return &pb.DefineFunctionRequest{
+		SessionId: "sess-while-nested",
+		Name:      "nested_while",
+		NumInputs: 2,
+		Ops: []*pb.FunctionOp{
+			{
+				WhileLoop: &pb.WhileLoopOp{
+					Cond:           condSub(),
+					Body:           buildBody(1),
+					CarriedSlots:   []uint32{0},
+					InvariantSlots: []uint32{1},
+				},
+			},
+		},
+		OutputSlots: []uint32{2},
+		SlotMeta:    []*pb.SlotMeta{m, boolMeta, m},
+	}
+}
+
+func TestSSARewriter_WhileLoopSubgraphs(t *testing.T) {
+	t.Run("rewrites_body_gqa_moe_and_fp8_preserving_loop_and_bound_inputs", func(t *testing.T) {
+		// Build a loop body containing GQA attention, MoE topk+softmax, and
+		// FP8 block-indexed matvec patterns using carried and bound-invariant slots.
+		body := newGQAGraphBuilder("decode_body")
+		// Carried inputs (0..3): step, q, moe_weights, fp8_out.
+		bStep := body.input("int64", 1)
+		bQ := body.input("bfloat16", 1, 8, 1, 64)
+		body.input("bfloat16", 4, 4)
+		body.input("bfloat16", 4, 128)
+		// Invariant inputs (4..11): k_cache, v_cache, limit, logits, x, bound(w_fp8, w_scale, expert_ids).
+		bK := body.input("bfloat16", 1, 2, 16, 64)
+		bV := body.input("bfloat16", 1, 2, 16, 64)
+		body.input("int64", 1)
+		bLogits := body.input("bfloat16", 4, 16)
+		bX := body.input("bfloat16", 4, 256)
+		bW := body.input("float8_e4m3fn", 8, 128, 256)
+		bScale := body.input("float32", 8, 1, 2)
+		bExpertIDs := body.input("int64", 4)
+
+		stepNext := body.op("aten.add.Scalar", testSlotMeta("int64", 1), []*pb.OpArg{slotArg(bStep), intArg(1)})
+
+		// GQA attention pattern (provenance 1).
+		mask := body.causalMask(bStep, 1, 16)
+		qNext := body.op("aten.scaled_dot_product_attention.default", testSlotMeta("bfloat16", 1, 8, 1, 64),
+			[]*pb.OpArg{slotArg(bQ), slotArg(bK), slotArg(bV)},
+			&pb.NamedOpArg{Name: "attn_mask", Value: slotArg(mask)},
+			&pb.NamedOpArg{Name: "dropout_p", Value: fltArg(0)},
+			&pb.NamedOpArg{Name: "is_causal", Value: boolArg(false)},
+			&pb.NamedOpArg{Name: "enable_gqa", Value: boolArg(true)},
+		)
+		body.req.Ops[len(body.req.Ops)-1].ProvenanceId = 1
+
+		// MoE topk+softmax pattern (provenance 2).
+		logitsFP32 := body.op("aten._to_copy.default", testSlotMeta("float32", 4, 16),
+			[]*pb.OpArg{slotArg(bLogits)}, &pb.NamedOpArg{Name: "dtype", Value: dtArg("float32")})
+		probs := body.op("aten._softmax.default", testSlotMeta("float32", 4, 16),
+			[]*pb.OpArg{slotArg(logitsFP32), intArg(-1), boolArg(false)})
+		topkSlot := uint32(len(body.req.SlotMeta))
+		body.req.Ops = append(body.req.Ops, &pb.FunctionOp{
+			Op:            "aten.topk.default",
+			UnpackOutputs: 2,
+			Args:          []*pb.OpArg{slotArg(probs), intArg(4), intArg(-1)},
+			ProvenanceId:  2,
+		})
+		body.req.SlotMeta = append(body.req.SlotMeta, testSlotMeta("float32", 4, 4), testSlotMeta("int64", 4, 4))
+		denom := body.op("aten.sum.dim_IntList", testSlotMeta("float32", 4, 1),
+			[]*pb.OpArg{slotArg(topkSlot), seqArg(intArg(-1)), boolArg(true)})
+		normW := body.op("aten.div.Tensor", testSlotMeta("float32", 4, 4),
+			[]*pb.OpArg{slotArg(topkSlot), slotArg(denom)})
+		moeNext := body.op("aten.to.dtype", testSlotMeta("bfloat16", 4, 4),
+			[]*pb.OpArg{slotArg(normW), dtArg("bfloat16")})
+
+		// FP8 block-indexed matvec pattern (provenance 3).
+		wCast := body.op("aten._to_copy.default", testSlotMeta("bfloat16", 8, 128, 256),
+			[]*pb.OpArg{slotArg(bW)}, &pb.NamedOpArg{Name: "dtype", Value: dtArg("bfloat16")})
+		wView := body.op("aten.reshape.default", testSlotMeta("bfloat16", 8, 1, 128, 2, 128),
+			[]*pb.OpArg{slotArg(wCast), intSeqArg(8, 1, 128, 2, 128)})
+		sCast := body.op("aten._to_copy.default", testSlotMeta("bfloat16", 8, 1, 2),
+			[]*pb.OpArg{slotArg(bScale)}, &pb.NamedOpArg{Name: "dtype", Value: dtArg("bfloat16")})
+		sView := body.op("aten.reshape.default", testSlotMeta("bfloat16", 8, 1, 1, 2, 1),
+			[]*pb.OpArg{slotArg(sCast), intSeqArg(8, 1, 1, 2, 1)})
+		wScaled := body.op("aten.mul.Tensor", testSlotMeta("bfloat16", 8, 1, 128, 2, 128),
+			[]*pb.OpArg{slotArg(wView), slotArg(sView)})
+		wAll := body.op("aten.reshape.default", testSlotMeta("bfloat16", 8, 128, 256),
+			[]*pb.OpArg{slotArg(wScaled), intSeqArg(8, 128, 256)})
+		wSel := body.op("aten.index.Tensor", testSlotMeta("bfloat16", 4, 128, 256),
+			[]*pb.OpArg{slotArg(wAll), seqArg(slotArg(bExpertIDs))})
+		wT := body.op("aten.transpose.int", testSlotMeta("bfloat16", 4, 256, 128),
+			[]*pb.OpArg{slotArg(wSel), intArg(1), intArg(2)})
+		x3 := body.op("aten.unsqueeze.default", testSlotMeta("bfloat16", 4, 1, 256),
+			[]*pb.OpArg{slotArg(bX), intArg(1)})
+		bm := body.op("aten.bmm.default", testSlotMeta("bfloat16", 4, 1, 128),
+			[]*pb.OpArg{slotArg(x3), slotArg(wT)})
+		body.req.Ops[len(body.req.Ops)-1].ProvenanceId = 3
+		fp8Next := body.op("aten.squeeze.dim", testSlotMeta("bfloat16", 4, 128),
+			[]*pb.OpArg{slotArg(bm), intArg(1)})
+
+		bodySub := &pb.FunctionSubgraph{
+			NumInputs:   12,
+			Ops:         body.req.Ops,
+			OutputSlots: []uint32{stepNext, qNext, moeNext, fp8Next},
+			SlotMeta:    body.req.SlotMeta,
+		}
+		condMeta := append(slices.Clone(body.req.SlotMeta[:12]), testSlotMeta("bool", 1), testSlotMeta("bool"))
+		condSub := &pb.FunctionSubgraph{
+			NumInputs: 12,
+			Ops: []*pb.FunctionOp{
+				{Op: "aten.lt.Tensor", Args: []*pb.OpArg{slotArg(0), slotArg(6)}},
+				{Op: "aten.squeeze.dim", Args: []*pb.OpArg{slotArg(12), intArg(0)}},
+			},
+			OutputSlots: []uint32{13},
+			SlotMeta:    condMeta,
+		}
+
+		// Outer graph has 9 dynamic inputs + 3 bound input handles = 12 input slots,
+		// followed by the WhileLoopOp producing 4 carried outputs (slots 12..15).
+		outerMeta := append(slices.Clone(body.req.SlotMeta[:12]),
+			body.req.SlotMeta[0], body.req.SlotMeta[1], body.req.SlotMeta[2], body.req.SlotMeta[3])
+		req := &pb.DefineFunctionRequest{
+			SessionId:         "sess-while-decode",
+			Name:              "while_decode",
+			NumInputs:         9,
+			BoundInputHandles: []uint64{101, 102, 103},
+			Ops: []*pb.FunctionOp{
+				{
+					WhileLoop: &pb.WhileLoopOp{
+						Cond:           condSub,
+						Body:           bodySub,
+						CarriedSlots:   []uint32{0, 1, 2, 3},
+						InvariantSlots: []uint32{4, 5, 6, 7, 8, 9, 10, 11},
+						MaxIterations:  64,
+					},
+				},
+			},
+			OutputSlots: []uint32{12, 13, 14, 15},
+			Compile:     true,
+			CompileMode: "reduce-overhead",
+			SlotMeta:    outerMeta,
+			Provenance:  testProvenance(),
+		}
+		orig := proto.CloneOf(req)
+
+		got, summary := rewriteDefineFunctionForDevice(req, "cuda:0")
+		if !proto.Equal(req, orig) {
+			t.Fatalf("rewriteDefineFunctionForDevice mutated caller request")
+		}
+		wantSummary := []*pb.FunctionRewriteRuleInfo{
+			{Rule: fp8BlockIndexedMatvecRuleName, AppliedCount: 1},
+			{Rule: gqaAttentionRuleName, AppliedCount: 1},
+			{Rule: moeTopKSoftmaxRuleName, AppliedCount: 1},
+		}
+		if len(summary) != len(wantSummary) {
+			t.Fatalf("summary = %v, want %v", summary, wantSummary)
+		}
+		for i := range wantSummary {
+			if !proto.Equal(summary[i], wantSummary[i]) {
+				t.Fatalf("summary[%d] = %v, want %v", i, summary[i], wantSummary[i])
+			}
+		}
+		if !slices.Equal(got.GetBoundInputHandles(), []uint64{101, 102, 103}) ||
+			!slices.Equal(got.GetOutputSlots(), []uint32{12, 13, 14, 15}) ||
+			got.GetCompileMode() != "reduce-overhead" {
+			t.Fatalf("outer metadata changed: bound=%v outputs=%v mode=%q",
+				got.GetBoundInputHandles(), got.GetOutputSlots(), got.GetCompileMode())
+		}
+		wl := got.GetOps()[0].GetWhileLoop()
+		if !slices.Equal(wl.GetCarriedSlots(), []uint32{0, 1, 2, 3}) ||
+			!slices.Equal(wl.GetInvariantSlots(), []uint32{4, 5, 6, 7, 8, 9, 10, 11}) ||
+			wl.GetMaxIterations() != 64 {
+			t.Fatalf("while_loop attributes changed: carried=%v invariant=%v max_iter=%d",
+				wl.GetCarriedSlots(), wl.GetInvariantSlots(), wl.GetMaxIterations())
+		}
+		gotBody := wl.GetBody()
+		wantBodyOps := []string{"aten.add.Scalar", gqaAttentionWorkerOp, moeTopKSoftmaxWorkerOp, fp8BlockIndexedMatvecWorkerOp}
+		if len(gotBody.GetOps()) != len(wantBodyOps) {
+			t.Fatalf("rewritten body ops = %v, want %v", gotBody.GetOps(), wantBodyOps)
+		}
+		for i, wantOp := range wantBodyOps {
+			if gotBody.GetOps()[i].GetOp() != wantOp {
+				t.Fatalf("body.ops[%d] = %q, want %q", i, gotBody.GetOps()[i].GetOp(), wantOp)
+			}
+		}
+		if gotBody.GetOps()[1].GetProvenanceId() != 1 ||
+			gotBody.GetOps()[2].GetProvenanceId() != 2 ||
+			gotBody.GetOps()[3].GetProvenanceId() != 3 {
+			t.Fatalf("body provenance IDs = (%d, %d, %d), want (1, 2, 3)",
+				gotBody.GetOps()[1].GetProvenanceId(),
+				gotBody.GetOps()[2].GetProvenanceId(),
+				gotBody.GetOps()[3].GetProvenanceId())
+		}
+		// 12 inputs + 1 (add) + 1 (gqa) + 2 (moe unpack=2) + 1 (fp8) = 17 local slots.
+		if len(gotBody.GetSlotMeta()) != 17 || !slices.Equal(gotBody.GetOutputSlots(), []uint32{12, 13, 14, 16}) {
+			t.Fatalf("body slot_meta=%d outputs=%v, want 17 and [12 13 14 16]",
+				len(gotBody.GetSlotMeta()), gotBody.GetOutputSlots())
+		}
+	})
+
+	t.Run("rewrites_outer_cond_and_body_remapping_loop_slots_across_barrier", func(t *testing.T) {
+		m := testSlotMeta("bfloat16", 2, 4)
+		w := testSlotMeta("bfloat16", 4)
+		bMeta := testSlotMeta("bool")
+		// Outer: add(0, 1) -> 4; rms_norm(4, 2) -> 5; while_loop(carried=[5], inv=[3, 2]) -> 6;
+		// add(6, 4) -> 7 (does NOT fuse with op 0 across loop); rms_norm(7, 2) -> 8.
+		req := &pb.DefineFunctionRequest{
+			NumInputs: 4, // 0: x, 1: res, 2: weight, 3: flag
+			Ops: []*pb.FunctionOp{
+				{Op: "aten.add.Tensor", Args: []*pb.OpArg{slotArg(0), slotArg(1)}}, // 4
+				rmsNormOp(4, 2, 1e-6), // 5
+				{
+					WhileLoop: &pb.WhileLoopOp{
+						Cond: &pb.FunctionSubgraph{
+							NumInputs: 3,
+							Ops: []*pb.FunctionOp{
+								{Op: "aten.neg.default", Args: []*pb.OpArg{slotArg(0)}},          // 3
+								{Op: "aten.gt.Scalar", Args: []*pb.OpArg{slotArg(3), intArg(0)}}, // 4
+							},
+							OutputSlots: []uint32{4},
+							SlotMeta:    []*pb.SlotMeta{m, bMeta, w, m, bMeta},
+						},
+						Body: &pb.FunctionSubgraph{
+							NumInputs: 3,
+							Ops: []*pb.FunctionOp{
+								{Op: "aten.add.Tensor", Args: []*pb.OpArg{slotArg(0), slotArg(0)}}, // 3
+								rmsNormOp(3, 2, 1e-6), // 4
+							},
+							OutputSlots: []uint32{4},
+							SlotMeta:    []*pb.SlotMeta{m, bMeta, w, m, m},
+						},
+						CarriedSlots:   []uint32{5},
+						InvariantSlots: []uint32{3, 2},
+					},
+				}, // 6
+				{Op: "aten.add.Tensor", Args: []*pb.OpArg{slotArg(6), slotArg(4)}}, // 7
+				rmsNormOp(7, 2, 1e-6), // 8
+			},
+			OutputSlots: []uint32{8},
+			SlotMeta:    []*pb.SlotMeta{m, m, w, bMeta, m, m, m, m, m},
+		}
+		idx := slices.IndexFunc(defaultRewriteRules, func(r ssaRewriteRule) bool { return r.name == fusedAddRMSNormRuleName })
+		if idx < 0 {
+			t.Fatalf("missing built-in rule %q", fusedAddRMSNormRuleName)
+		}
+		negRule := unaryReplaceRule("aten.neg.default", "aten.relu.default")
+		negRule.name = "neg_to_relu"
+		rules := []ssaRewriteRule{defaultRewriteRules[idx], negRule}
+
+		got, summary := rewriteDefineFunctionWithRuleSummary(req, rules)
+		wantSummary := []*pb.FunctionRewriteRuleInfo{
+			{Rule: fusedAddRMSNormRuleName, AppliedCount: 3},
+			{Rule: "neg_to_relu", AppliedCount: 1},
+		}
+		if len(summary) != len(wantSummary) || !proto.Equal(summary[0], wantSummary[0]) || !proto.Equal(summary[1], wantSummary[1]) {
+			t.Fatalf("summary = %v, want %v", summary, wantSummary)
+		}
+		// Pre-loop fused_add_rmsnorm outputs (normed=4, hidden=5), so WhileLoopOp's
+		// carried_slots must remap from 5 -> 4, and post-loop fused_add_rmsnorm must
+		// read (loopOut=6, hidden=5).
+		if len(got.GetOps()) != 3 || got.GetOps()[0].GetOp() != fusedAddRMSNormWorkerOp ||
+			got.GetOps()[2].GetOp() != fusedAddRMSNormWorkerOp {
+			t.Fatalf("outer ops = %v", got.GetOps())
+		}
+		wl := got.GetOps()[1].GetWhileLoop()
+		if !slices.Equal(wl.GetCarriedSlots(), []uint32{4}) || !slices.Equal(wl.GetInvariantSlots(), []uint32{3, 2}) {
+			t.Fatalf("remapped loop slots = (carried=%v, inv=%v), want ([4], [3 2])",
+				wl.GetCarriedSlots(), wl.GetInvariantSlots())
+		}
+		if wl.GetCond().GetOps()[0].GetOp() != "aten.relu.default" ||
+			len(wl.GetBody().GetOps()) != 1 || wl.GetBody().GetOps()[0].GetOp() != fusedAddRMSNormWorkerOp {
+			t.Fatalf("unexpected rewritten subgraphs: cond=%v body=%v", wl.GetCond().GetOps(), wl.GetBody().GetOps())
+		}
+		if got.GetOps()[2].GetArgs()[0].GetValueSlot() != 6 || got.GetOps()[2].GetArgs()[1].GetValueSlot() != 5 {
+			t.Fatalf("post-loop args = %v, want [6, 5]", got.GetOps()[2].GetArgs())
+		}
+
+		// Verify WhileLoopOp acts as a mutation barrier preventing fusion across it.
+		acrossBarrier := &pb.DefineFunctionRequest{
+			NumInputs: 4,
+			Ops: []*pb.FunctionOp{
+				{Op: "aten.add.Tensor", Args: []*pb.OpArg{slotArg(0), slotArg(1)}}, // 4
+				{
+					WhileLoop: &pb.WhileLoopOp{
+						Cond: &pb.FunctionSubgraph{
+							NumInputs:   2,
+							Ops:         []*pb.FunctionOp{{Op: "aten.lt.Tensor", Args: []*pb.OpArg{slotArg(1), slotArg(1)}}},
+							OutputSlots: []uint32{2},
+							SlotMeta:    []*pb.SlotMeta{m, bMeta, bMeta},
+						},
+						Body: &pb.FunctionSubgraph{
+							NumInputs:   2,
+							OutputSlots: []uint32{0},
+							SlotMeta:    []*pb.SlotMeta{m, bMeta},
+						},
+						CarriedSlots:   []uint32{0},
+						InvariantSlots: []uint32{3},
+					},
+				}, // 5
+				rmsNormOp(4, 2, 1e-6), // 6
+			},
+			OutputSlots: []uint32{5, 6},
+			SlotMeta:    []*pb.SlotMeta{m, m, w, bMeta, m, m, m},
+		}
+		if gotBarrier, n := rewriteDefineFunctionWithRules(acrossBarrier, []ssaRewriteRule{defaultRewriteRules[idx]}); n != 0 || gotBarrier != acrossBarrier {
+			t.Fatalf("fusion across WhileLoopOp barrier = %d, want 0", n)
+		}
+	})
+
+	t.Run("nested_while_loops_and_max_depth_16", func(t *testing.T) {
+		rule := unaryReplaceRule("aten.neg.default", "aten.relu.default")
+		rule.name = "neg_to_relu"
+		rules := []ssaRewriteRule{rule}
+
+		// Nested depth=2 with rewrites at both depth 1 and depth 2.
+		got2, summary2 := rewriteDefineFunctionWithRuleSummary(makeNestedWhileLoopReq(2, -1), rules)
+		if countRewrites(summary2) != 2 {
+			t.Fatalf("depth=2 rewrites = %d, want 2", countRewrites(summary2))
+		}
+		innerBody := got2.GetOps()[0].GetWhileLoop().GetBody().GetOps()[1].GetWhileLoop().GetBody()
+		if innerBody.GetOps()[0].GetOp() != "aten.relu.default" {
+			t.Fatalf("nested depth=2 body op = %q, want aten.relu.default", innerBody.GetOps()[0].GetOp())
+		}
+
+		// Exactly maxSubgraphDepth (16) rewrites the innermost body cleanly.
+		got16, n16 := rewriteDefineFunctionWithRules(makeNestedWhileLoopReq(maxSubgraphDepth, maxSubgraphDepth), rules)
+		if n16 != 1 || got16 == nil {
+			t.Fatalf("depth=%d rewrites = %d, want 1", maxSubgraphDepth, n16)
+		}
+
+		// Depth > maxSubgraphDepth (17) fails closed safely on the too-deep subgraph.
+		req17 := makeNestedWhileLoopReq(maxSubgraphDepth+1, maxSubgraphDepth+1)
+		orig17 := proto.CloneOf(req17)
+		if got17, n17 := rewriteDefineFunctionWithRules(req17, rules); n17 != 0 || got17 != req17 || !proto.Equal(req17, orig17) {
+			t.Fatalf("depth=%d rewrites = %d samePtr=%v, want 0 and untouched", maxSubgraphDepth+1, n17, got17 == req17)
+		}
+	})
+
+	t.Run("invalid_subgraphs_fail_closed_without_aborting_valid_siblings", func(t *testing.T) {
+		m := testSlotMeta("bfloat16", 2, 4)
+		bMeta := testSlotMeta("bool")
+		rule := unaryReplaceRule("aten.neg.default", "aten.relu.default")
+		rule.name = "neg_to_relu"
+		rules := []ssaRewriteRule{rule}
+
+		validCond := func() *pb.FunctionSubgraph {
+			return &pb.FunctionSubgraph{
+				NumInputs:   2,
+				Ops:         []*pb.FunctionOp{{Op: "aten.lt.Tensor", Args: []*pb.OpArg{slotArg(1), slotArg(1)}}},
+				OutputSlots: []uint32{2},
+				SlotMeta:    []*pb.SlotMeta{m, bMeta, bMeta},
+			}
+		}
+		validBody := func() *pb.FunctionSubgraph {
+			return &pb.FunctionSubgraph{
+				NumInputs:   2,
+				Ops:         []*pb.FunctionOp{{Op: "aten.neg.default", Args: []*pb.OpArg{slotArg(0)}}},
+				OutputSlots: []uint32{2},
+				SlotMeta:    []*pb.SlotMeta{m, bMeta, m},
+			}
+		}
+
+		// Invalid cond (wrong SlotMeta length) + valid body: cond stays untouched, body rewrites.
+		invalidCond := &pb.FunctionSubgraph{
+			NumInputs:   2,
+			Ops:         []*pb.FunctionOp{{Op: "aten.neg.default", Args: []*pb.OpArg{slotArg(0)}}},
+			OutputSlots: []uint32{2},
+			SlotMeta:    []*pb.SlotMeta{m}, // truncated
+		}
+		reqMixed := &pb.DefineFunctionRequest{
+			NumInputs: 2,
+			Ops: []*pb.FunctionOp{{
+				WhileLoop: &pb.WhileLoopOp{
+					Cond:           invalidCond,
+					Body:           validBody(),
+					CarriedSlots:   []uint32{0},
+					InvariantSlots: []uint32{1},
+				},
+			}},
+			OutputSlots: []uint32{2},
+			SlotMeta:    []*pb.SlotMeta{m, bMeta, m},
+		}
+		origMixed := proto.CloneOf(reqMixed)
+		gotMixed, nMixed := rewriteDefineFunctionWithRules(reqMixed, rules)
+		if nMixed != 1 || !proto.Equal(reqMixed, origMixed) {
+			t.Fatalf("mixed invalid cond + valid body: rewrites=%d, want 1", nMixed)
+		}
+		gotWL := gotMixed.GetOps()[0].GetWhileLoop()
+		if !proto.Equal(gotWL.GetCond(), invalidCond) || gotWL.GetBody().GetOps()[0].GetOp() != "aten.relu.default" {
+			t.Fatalf("expected invalid cond untouched and valid body rewritten: cond=%v body=%v", gotWL.GetCond(), gotWL.GetBody())
+		}
+
+		// Two sibling WhileLoopOps: first has invalid body (out-of-range provenance), second is valid.
+		invalidProvBody := validBody()
+		invalidProvBody.Ops[0].ProvenanceId = 99
+		reqSiblings := &pb.DefineFunctionRequest{
+			NumInputs: 2,
+			Ops: []*pb.FunctionOp{
+				{
+					WhileLoop: &pb.WhileLoopOp{
+						Cond:           validCond(),
+						Body:           invalidProvBody,
+						CarriedSlots:   []uint32{0},
+						InvariantSlots: []uint32{1},
+					},
+				},
+				{
+					WhileLoop: &pb.WhileLoopOp{
+						Cond:           validCond(),
+						Body:           validBody(),
+						CarriedSlots:   []uint32{2},
+						InvariantSlots: []uint32{1},
+					},
+				},
+			},
+			OutputSlots: []uint32{3},
+			SlotMeta:    []*pb.SlotMeta{m, bMeta, m, m},
+		}
+		gotSib, nSib := rewriteDefineFunctionWithRules(reqSiblings, rules)
+		if nSib != 1 ||
+			!proto.Equal(gotSib.GetOps()[0].GetWhileLoop().GetBody(), invalidProvBody) ||
+			gotSib.GetOps()[1].GetWhileLoop().GetBody().GetOps()[0].GetOp() != "aten.relu.default" {
+			t.Fatalf("sibling isolation failed: n=%d op0=%v op1=%v",
+				nSib, gotSib.GetOps()[0].GetWhileLoop().GetBody(), gotSib.GetOps()[1].GetWhileLoop().GetBody())
+		}
+
+		// Invalid body alone (wrong output count, out-of-range slot, or malformed loop header) passes through untouched.
+		badCases := []struct {
+			name   string
+			mutate func(*pb.DefineFunctionRequest)
+		}{
+			{"body_wrong_output_count", func(r *pb.DefineFunctionRequest) {
+				r.Ops[0].WhileLoop.Body.OutputSlots = []uint32{2, 0}
+			}},
+			{"body_out_of_range_slot", func(r *pb.DefineFunctionRequest) {
+				r.Ops[0].WhileLoop.Body.Ops[0].Args[0] = slotArg(9)
+			}},
+			{"empty_carried_slots", func(r *pb.DefineFunctionRequest) {
+				r.Ops[0].WhileLoop.CarriedSlots = nil
+			}},
+			{"while_loop_with_op_name", func(r *pb.DefineFunctionRequest) {
+				r.Ops[0].Op = "aten.neg.default"
+			}},
+			{"while_loop_unpack_mismatch", func(r *pb.DefineFunctionRequest) {
+				r.Ops[0].UnpackOutputs = 2
+			}},
+		}
+		for _, tc := range badCases {
+			t.Run(tc.name, func(t *testing.T) {
+				bad := &pb.DefineFunctionRequest{
+					NumInputs: 2,
+					Ops: []*pb.FunctionOp{{
+						WhileLoop: &pb.WhileLoopOp{
+							Cond:           validCond(),
+							Body:           validBody(),
+							CarriedSlots:   []uint32{0},
+							InvariantSlots: []uint32{1},
+						},
+					}},
+					OutputSlots: []uint32{2},
+					SlotMeta:    []*pb.SlotMeta{m, bMeta, m},
+				}
+				tc.mutate(bad)
+				orig := proto.CloneOf(bad)
+				if got, n := rewriteDefineFunctionWithRules(bad, rules); n != 0 || got != bad || !proto.Equal(bad, orig) {
+					t.Fatalf("%s: rewrites=%d samePtr=%v, want 0 and untouched", tc.name, n, got == bad)
+				}
+			})
+		}
+	})
+}

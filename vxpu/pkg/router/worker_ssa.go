@@ -15,6 +15,7 @@
 package router
 
 import (
+	"math"
 	"slices"
 
 	"google.golang.org/protobuf/proto"
@@ -25,6 +26,7 @@ import (
 const (
 	maxFusionArgDepth = 32
 	maxRewritePasses  = 8
+	maxSubgraphDepth  = 16
 )
 
 type ssaPeelMode uint8
@@ -215,23 +217,24 @@ type slotPassState struct {
 
 // newSSAGraph validates provenance, slot bounds, and SSA dominance, then builds
 // an immutable ssaGraph with def-use links and mutation barrier epochs.
-// Requests containing while_loop ops fail closed and pass through untouched.
+// WhileLoopOp nodes act as opaque mutation barriers in the enclosing graph.
 func newSSAGraph(req *pb.DefineFunctionRequest) (*ssaGraph, bool) {
 	ops, slotMeta := req.GetOps(), req.GetSlotMeta()
-	if len(ops) == 0 || len(slotMeta) == 0 || hasWhileLoop(ops) || slices.Contains(req.GetBoundInputHandles(), 0) || !provenanceValid(req) {
+	if len(ops) == 0 || len(slotMeta) == 0 || slices.Contains(req.GetBoundInputHandles(), 0) || !provenanceValid(req) {
 		return nil, false
 	}
 	totalInputs := int64(req.GetNumInputs()) + int64(len(req.GetBoundInputHandles()))
 	if totalInputs > int64(len(slotMeta)) {
 		return nil, false
 	}
-	total, opStart := totalInputs, make([]int, len(ops))
+	total, opStart, opOuts := totalInputs, make([]int, len(ops)), make([]int, len(ops))
 	for i, op := range ops {
-		if total > int64(len(slotMeta)) {
+		outCount, ok := opOutputCount(op)
+		if !ok || outCount > int64(len(slotMeta))-total {
 			return nil, false
 		}
-		opStart[i] = int(total)
-		total += max(int64(op.GetUnpackOutputs()), 1)
+		opStart[i], opOuts[i] = int(total), int(outCount)
+		total += outCount
 	}
 	if total != int64(len(slotMeta)) {
 		return nil, false
@@ -250,7 +253,7 @@ func newSSAGraph(req *pb.DefineFunctionRequest) (*ssaGraph, bool) {
 		if !pure {
 			epoch++
 		}
-		outs := make([]uint32, max(int(op.GetUnpackOutputs()), 1))
+		outs := make([]uint32, opOuts[i])
 		for off := range outs {
 			outs[off] = uint32(opStart[i] + off)
 			g.slots[outs[off]].producer = i
@@ -270,6 +273,40 @@ func newSSAGraph(req *pb.DefineFunctionRequest) (*ssaGraph, bool) {
 		g.slots[s].outputCount++
 	}
 	return g, true
+}
+
+func opOutputCount(op *pb.FunctionOp) (int64, bool) {
+	if op == nil {
+		return 0, false
+	}
+	if wl := op.GetWhileLoop(); wl != nil {
+		n := int64(len(wl.GetCarriedSlots()))
+		unpack := int64(op.GetUnpackOutputs())
+		if op.GetOp() != "" || len(op.GetArgs()) != 0 || len(op.GetKwargs()) != 0 ||
+			wl.GetCond() == nil || wl.GetBody() == nil || n == 0 || (unpack != 0 && unpack != n) {
+			return 0, false
+		}
+		return n, true
+	}
+	return max(int64(op.GetUnpackOutputs()), 1), true
+}
+
+func validWithoutSlotMeta(req *pb.DefineFunctionRequest) bool {
+	total := int64(req.GetNumInputs()) + int64(len(req.GetBoundInputHandles()))
+	if total > math.MaxUint32 {
+		return false
+	}
+	for _, op := range req.GetOps() {
+		outCount, ok := opOutputCount(op)
+		if !ok || outCount > math.MaxUint32-total {
+			return false
+		}
+		if _, ok := collectOpValueSlots(op, uint32(total)); !ok {
+			return false
+		}
+		total += outCount
+	}
+	return !slices.ContainsFunc(req.GetOutputSlots(), func(s uint32) bool { return int64(s) >= total })
 }
 
 func hasWhileLoop(ops []*pb.FunctionOp) bool {
@@ -527,7 +564,7 @@ func (g *ssaGraph) validateRewrite(rw *ssaRewrite) bool {
 	existingSlots, maxProv := uint32(len(g.slots)), uint32(len(g.req.GetProvenance().GetEntries()))
 	rw.extReads = rw.extReads[:0]
 	for _, spec := range rw.ops {
-		if spec.op == nil || len(spec.outputMeta) != max(int(spec.op.GetUnpackOutputs()), 1) || spec.op.GetProvenanceId() > maxProv {
+		if spec.op == nil || spec.op.GetWhileLoop() != nil || len(spec.outputMeta) != max(int(spec.op.GetUnpackOutputs()), 1) || spec.op.GetProvenanceId() > maxProv {
 			return false
 		}
 		inputs, ok := collectOpValueSlots(spec.op, spec.tempStart)
@@ -644,35 +681,18 @@ func countRewrites(summary []*pb.FunctionRewriteRuleInfo) int {
 	return total
 }
 
-// rewriteDefineFunctionWithRuleSummary runs rules over req until convergence
-// (bounded by maxRewritePasses) and returns per-rule match counts in
-// deterministic rule registration order. It leaves req untouched and returns
-// nil when validation fails, rebuildGraph fails, or no rule fires.
+// rewriteDefineFunctionWithRuleSummary runs rules over req and any nested
+// WhileLoopOp subgraphs until convergence (bounded by maxRewritePasses and
+// maxSubgraphDepth) and returns per-rule match counts in deterministic rule
+// registration order. It leaves req untouched and returns nil when validation
+// fails, rebuildGraph fails, or no rule fires.
 func rewriteDefineFunctionWithRuleSummary(req *pb.DefineFunctionRequest, rules []ssaRewriteRule) (*pb.DefineFunctionRequest, []*pb.FunctionRewriteRuleInfo) {
 	if len(rules) == 0 {
 		return req, nil
 	}
 	counts := make([]uint32, len(rules))
-	cur, total := req, 0
-	for range maxRewritePasses {
-		g, ok := newSSAGraph(cur)
-		if !ok {
-			break
-		}
-		applied := collectPassRewrites(g, rules)
-		if len(applied) == 0 {
-			break
-		}
-		next, ok := rebuildGraph(g, applied)
-		if !ok {
-			return req, nil
-		}
-		for _, rw := range applied {
-			counts[rw.ruleIdx]++
-		}
-		cur, total = next, total+len(applied)
-	}
-	if total == 0 {
+	rewritten, changed := rewriteDefineFunctionAtDepth(req, rules, 0, counts)
+	if !changed {
 		return req, nil
 	}
 	indexByName := make(map[string]int, len(rules))
@@ -692,7 +712,121 @@ func rewriteDefineFunctionWithRuleSummary(req *pb.DefineFunctionRequest, rules [
 			AppliedCount: count,
 		})
 	}
-	return cur, summary
+	return rewritten, summary
+}
+
+func rewriteDefineFunctionAtDepth(
+	req *pb.DefineFunctionRequest,
+	rules []ssaRewriteRule,
+	depth int,
+	counts []uint32,
+) (*pb.DefineFunctionRequest, bool) {
+	if depth > maxSubgraphDepth || len(req.GetOps()) == 0 || slices.Contains(req.GetBoundInputHandles(), 0) || !provenanceValid(req) {
+		return req, false
+	}
+	localCounts := make([]uint32, len(rules))
+	cur, changed := req, false
+	if len(req.GetSlotMeta()) > 0 {
+		for pass := range maxRewritePasses {
+			g, ok := newSSAGraph(cur)
+			if !ok {
+				if pass == 0 {
+					return req, false
+				}
+				break
+			}
+			applied := collectPassRewrites(g, rules)
+			if len(applied) == 0 {
+				break
+			}
+			next, ok := rebuildGraph(g, applied)
+			if !ok {
+				return req, false
+			}
+			for _, rw := range applied {
+				localCounts[rw.ruleIdx]++
+			}
+			cur, changed = next, true
+		}
+	} else if !hasWhileLoop(req.GetOps()) || !validWithoutSlotMeta(req) {
+		return req, false
+	}
+	if depth < maxSubgraphDepth && hasWhileLoop(cur.GetOps()) {
+		var subChanged bool
+		cur, subChanged = rewriteWhileLoopSubgraphs(cur, changed, rules, depth+1, localCounts)
+		changed = changed || subChanged
+	}
+	if !changed {
+		return req, false
+	}
+	for i, c := range localCounts {
+		counts[i] += c
+	}
+	return cur, true
+}
+
+func rewriteWhileLoopSubgraphs(
+	req *pb.DefineFunctionRequest,
+	owned bool,
+	rules []ssaRewriteRule,
+	childDepth int,
+	counts []uint32,
+) (*pb.DefineFunctionRequest, bool) {
+	out, changed := req, false
+	ensureOwned := func() *pb.DefineFunctionRequest {
+		if !owned {
+			out = proto.CloneOf(out)
+			owned = true
+		}
+		return out
+	}
+	prov := req.GetProvenance()
+	for i, op := range req.GetOps() {
+		wl := op.GetWhileLoop()
+		if wl == nil {
+			continue
+		}
+		expectedInputs := int64(len(wl.GetCarriedSlots())) + int64(len(wl.GetInvariantSlots()))
+		if cond := wl.GetCond(); int64(cond.GetNumInputs()) == expectedInputs && len(cond.GetOutputSlots()) == 1 {
+			if rewritten, ok := rewriteSubgraph(cond, prov, rules, childDepth, counts); ok {
+				ensureOwned().Ops[i].WhileLoop.Cond = rewritten
+				changed = true
+			}
+		}
+		if body := wl.GetBody(); int64(body.GetNumInputs()) == expectedInputs && len(body.GetOutputSlots()) == len(wl.GetCarriedSlots()) {
+			if rewritten, ok := rewriteSubgraph(body, prov, rules, childDepth, counts); ok {
+				ensureOwned().Ops[i].WhileLoop.Body = rewritten
+				changed = true
+			}
+		}
+	}
+	return out, changed
+}
+
+func rewriteSubgraph(
+	sub *pb.FunctionSubgraph,
+	prov *pb.FunctionProvenance,
+	rules []ssaRewriteRule,
+	depth int,
+	counts []uint32,
+) (*pb.FunctionSubgraph, bool) {
+	subReq := &pb.DefineFunctionRequest{
+		NumInputs:   sub.GetNumInputs(),
+		Ops:         sub.GetOps(),
+		OutputSlots: sub.GetOutputSlots(),
+		SlotMeta:    sub.GetSlotMeta(),
+		Provenance:  prov,
+	}
+	rewritten, changed := rewriteDefineFunctionAtDepth(subReq, rules, depth, counts)
+	if !changed {
+		return sub, false
+	}
+	return &pb.FunctionSubgraph{
+		NumInputs:   sub.GetNumInputs(),
+		Ops:         rewritten.GetOps(),
+		OutputSlots: rewritten.GetOutputSlots(),
+		SlotMeta:    rewritten.GetSlotMeta(),
+	}, true
 }
 
 func collectPassRewrites(g *ssaGraph, rules []ssaRewriteRule) []*ssaRewrite {
@@ -918,6 +1052,19 @@ func collectOpValueSlots(op *pb.FunctionOp, limit uint32) ([]uint32, bool) {
 }
 
 func visitOpValueSlots(op *pb.FunctionOp, fn func(*uint32) bool) bool {
+	if wl := op.GetWhileLoop(); wl != nil {
+		for i := range wl.CarriedSlots {
+			if !fn(&wl.CarriedSlots[i]) {
+				return false
+			}
+		}
+		for i := range wl.InvariantSlots {
+			if !fn(&wl.InvariantSlots[i]) {
+				return false
+			}
+		}
+		return true
+	}
 	var walk func(*pb.OpArg, int) bool
 	walk = func(arg *pb.OpArg, depth int) bool {
 		if arg == nil {
