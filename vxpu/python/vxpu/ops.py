@@ -39,6 +39,7 @@ import torch
 from torch.library import custom_op
 
 from . import experts_cpu, kernels, triton_ops
+from .kernels.fp8_block_grouped_mm import validate_fp8_block_grouped_mm_args
 from .kernels.fused_add_rmsnorm import validate_fused_add_rmsnorm_args
 from .kernels.fused_qk_norm_rope import validate_fused_qk_norm_rope_args
 from .kernels.gqa_attention import validate_gqa_attention_args
@@ -1862,6 +1863,154 @@ def _(
     return q.new_empty(q.shape)
 
 
+# ---------------------------------------------------------------------------
+# fp8_block_grouped_mm: grouped matmul over block-scaled FP8 expert banks
+
+
+def _dequant_fp8_block(
+    weight: torch.Tensor,
+    scale_inv: torch.Tensor,
+    b0: int,
+    b1: int,
+) -> torch.Tensor:
+    """Dequantizes 2D or 3D block-scaled float8_e4m3fn weights to float32."""
+    d0, d1 = weight.shape[-2], weight.shape[-1]
+    scale = (
+        scale_inv.repeat_interleave(b0, dim=-2)[..., :d0, :]
+        .repeat_interleave(b1, dim=-1)[..., :d1]
+    )
+    return weight.to(torch.float32) * scale
+
+
+@custom_op("vxpu::fp8_block_grouped_mm", mutates_args=())  # pure tensor work on every device: capturable
+def fp8_block_grouped_mm(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale_inv: torch.Tensor,
+    offs: torch.Tensor,
+    block_n: int,
+    block_k: int,
+    transpose_b: bool = True,
+) -> torch.Tensor:
+    """Computes grouped matmul over a 3D bank of block-scaled float8_e4m3fn expert weights.
+
+    Accepts x [M, K] in bfloat16/float16/float32, offs [E] int32 monotonically
+    non-decreasing cumulative end offsets in [0, M], and 3D expert weights/scales.
+    When transpose_b is True, weight is [E, N, K] and weight_scale_inv is
+    [E, ceil(N / block_n), ceil(K / block_k)], computing x_e @ W_e.T. When
+    transpose_b is False, weight is [E, K, N] and weight_scale_inv is
+    [E, ceil(K / block_k), ceil(N / block_n)], computing x_e @ W_e.
+    Returns [M, N] in x.dtype.
+    """
+    _, _, n = validate_fp8_block_grouped_mm_args(
+        x, weight, weight_scale_inv, offs, block_n, block_k, transpose_b
+    )
+    if x.is_meta:
+        return x.new_empty((x.shape[0], n))
+    return select(
+        "vxpu::fp8_block_grouped_mm",
+        x,
+        weight,
+        weight_scale_inv,
+        offs,
+        block_n,
+        block_k,
+        transpose_b,
+    ).fn(x, weight, weight_scale_inv, offs, block_n, block_k, transpose_b)
+
+
+def _fp8_block_grouped_mm_context(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale_inv: torch.Tensor,
+    offs: torch.Tensor,
+    block_n: int,
+    block_k: int,
+    transpose_b: bool = True,
+) -> tuple[str, str, dict[str, Any]]:
+    """Extracts device type, shape summary, and row count for vxpu::fp8_block_grouped_mm."""
+    m, k = int(x.shape[0]), int(x.shape[1])
+    e = int(weight.shape[0])
+    n = int(weight.shape[1]) if transpose_b else int(weight.shape[2])
+    tb = "T" if transpose_b else "N"
+    return (
+        x.device.type,
+        f"{m}x{k}->{n} e={e} bn={block_n} bk={block_k} {tb}",
+        {"rows": m, "dtype": x.dtype},
+    )
+
+
+@implementation(
+    "vxpu::fp8_block_grouped_mm",
+    "reference",
+    when="pure-PyTorch per-group block-scaled FP8 dequantization and float32 matmul",
+    reference=True,
+)
+def _fp8_block_grouped_mm_reference(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale_inv: torch.Tensor,
+    offs: torch.Tensor,
+    block_n: int,
+    block_k: int,
+    transpose_b: bool = True,
+    *,
+    tk: Any = None,
+) -> torch.Tensor:
+    e, _, n = validate_fp8_block_grouped_mm_args(
+        x, weight, weight_scale_inv, offs, block_n, block_k, transpose_b
+    )
+    m = x.shape[0]
+    if type(m) is int and m == 0:
+        return x.new_empty((0, n))
+
+    b0, b1 = (block_n, block_k) if transpose_b else (block_k, block_n)
+
+    if tk is not None or x.device.type in ("xla", "tpu") or torch.compiler.is_compiling():
+        row_idx = torch.arange(m, device=x.device, dtype=offs.dtype)
+        expert_ids = torch.searchsorted(offs, row_idx, right=True)
+        valid = expert_ids < e
+        safe_ids = expert_ids.clamp(0, e - 1).to(torch.int64)
+        w_sel = _dequant_fp8_block(
+            torch.index_select(weight, 0, safe_ids),
+            torch.index_select(weight_scale_inv, 0, safe_ids),
+            b0,
+            b1,
+        )
+        rhs = w_sel.transpose(1, 2) if transpose_b else w_sel
+        out_f32 = torch.bmm(x.to(torch.float32).unsqueeze(1), rhs).squeeze(1)
+        out_f32 = torch.where(valid.unsqueeze(-1), out_f32, torch.zeros((), dtype=torch.float32, device=x.device))
+        return out_f32.to(x.dtype)
+
+    out = torch.zeros((m, n), dtype=x.dtype, device=x.device)
+    offs_cpu: list[int] = offs.to(device="cpu", dtype=torch.int64).tolist()
+    prev = 0
+    for idx, raw_end in enumerate(offs_cpu):
+        end = min(max(raw_end, prev), m)
+        if end > prev:
+            w_e = _dequant_fp8_block(weight[idx], weight_scale_inv[idx], b0, b1)
+            rhs_e = w_e.transpose(0, 1) if transpose_b else w_e
+            out[prev:end] = torch.matmul(x[prev:end].to(torch.float32), rhs_e).to(x.dtype)
+        prev = end
+    return out
+
+
+@fp8_block_grouped_mm.register_fake
+def _(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale_inv: torch.Tensor,
+    offs: torch.Tensor,
+    block_n: int,
+    block_k: int,
+    transpose_b: bool = True,
+) -> torch.Tensor:
+    _, _, n = validate_fp8_block_grouped_mm_args(
+        x, weight, weight_scale_inv, offs, block_n, block_k, transpose_b
+    )
+    return x.new_empty((x.shape[0], n))
+
+
 @implementation("vxpu::read", "reference",
                 when="reads every byte into registers and sums to a scalar", reference=True)
 def _read_reference(x):
@@ -1905,6 +2054,7 @@ def default_context(*args: Any) -> tuple[str, str, dict[str, Any]]:
 SELECTION = {
     "vxpu::fp8_linear": _fp8_linear_context,
     "vxpu::fp8_grouped_linear": _grouped_context,
+    "vxpu::fp8_block_grouped_mm": _fp8_block_grouped_mm_context,
     "vxpu::fused_qk_norm_rope": _fused_qk_norm_rope_context,
     "vxpu::gqa_attention": _gqa_attention_context,
     "vxpu::paged_kv_write": _paged_kv_write_context,
