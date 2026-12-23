@@ -344,6 +344,55 @@ func TestSSAGraph_MutationBarrierAndAliasingSafety(t *testing.T) {
 		if got, n := rewriteDefineFunctionWithRules(transitiveMutated, []ssaRewriteRule{forwardFirstArgRule("aten.clone.default")}); n != 0 || got != transitiveMutated {
 			t.Fatalf("transitive mutated clone forwarding = %d, want 0", n)
 		}
+		// Transitive select.int view mutated in-place must reject forwarding clone(x) -> x.
+		selectMutated := &pb.DefineFunctionRequest{
+			NumInputs: 1,
+			Ops: []*pb.FunctionOp{
+				{Op: "aten.clone.default", Args: []*pb.OpArg{slotArg(0)}},                    // 1
+				{Op: "aten.select.int", Args: []*pb.OpArg{slotArg(1), intArg(0), intArg(0)}}, // 2
+				{Op: "aten.add_.Tensor", Args: []*pb.OpArg{slotArg(2), slotArg(2)}},          // 3
+			},
+			OutputSlots: []uint32{0},
+			SlotMeta:    []*pb.SlotMeta{m, m, testSlotMeta("bfloat16", 4), testSlotMeta("bfloat16", 4)},
+		}
+		if got, n := rewriteDefineFunctionWithRules(selectMutated, []ssaRewriteRule{forwardFirstArgRule("aten.clone.default")}); n != 0 || got != selectMutated {
+			t.Fatalf("select mutated clone forwarding = %d, want 0", n)
+		}
+		// Mutating the second output of aten.split.Tensor on a clone must also reject forwarding clone(x) -> x.
+		splitMutated := &pb.DefineFunctionRequest{
+			NumInputs: 1,
+			Ops: []*pb.FunctionOp{
+				{Op: "aten.clone.default", Args: []*pb.OpArg{slotArg(0)}},                                         // 1
+				{Op: "aten.split.Tensor", UnpackOutputs: 2, Args: []*pb.OpArg{slotArg(1), intArg(2), intArg(-1)}}, // 2, 3
+				{Op: "aten.add_.Tensor", Args: []*pb.OpArg{slotArg(3), slotArg(3)}},                               // 4 (mutates second chunk)
+			},
+			OutputSlots: []uint32{0},
+			SlotMeta: []*pb.SlotMeta{
+				m, m, testSlotMeta("bfloat16", 2, 2), testSlotMeta("bfloat16", 2, 2), testSlotMeta("bfloat16", 2, 2),
+			},
+		}
+		if got, n := rewriteDefineFunctionWithRules(splitMutated, []ssaRewriteRule{forwardFirstArgRule("aten.clone.default")}); n != 0 || got != splitMutated {
+			t.Fatalf("split mutated clone forwarding = %d, want 0", n)
+		}
+		// Replacing a mutated select.int view of an input with a fresh clone must be rejected.
+		selectToClone := &pb.DefineFunctionRequest{
+			NumInputs: 1,
+			Ops: []*pb.FunctionOp{
+				{Op: "aten.select.int", Args: []*pb.OpArg{slotArg(0), intArg(0), intArg(0)}}, // 1
+				{Op: "aten.add_.Tensor", Args: []*pb.OpArg{slotArg(1), slotArg(1)}},          // 2
+			},
+			OutputSlots: []uint32{0},
+			SlotMeta:    []*pb.SlotMeta{m, testSlotMeta("bfloat16", 4), testSlotMeta("bfloat16", 4)},
+		}
+		if got, n := rewriteDefineFunctionWithRules(selectToClone, []ssaRewriteRule{unaryReplaceRule("aten.select.int", "aten.clone.default")}); n != 0 || got != selectToClone {
+			t.Fatalf("mutated select_to_clone = %d, want 0", n)
+		}
+		// In-place mutators must remain non-pure barriers.
+		for _, opName := range []string{"aten.index_copy_.default", "aten.copy_.default", "aten.scatter_add_.default"} {
+			if isPureOp(&pb.FunctionOp{Op: opName}) {
+				t.Fatalf("expected mutator %q to remain impure", opName)
+			}
+		}
 	})
 
 	t.Run("rejects forward-slot forwarding to later producer", func(t *testing.T) {
