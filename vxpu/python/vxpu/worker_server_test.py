@@ -3769,6 +3769,697 @@ class TestWorkerServicerGRPC(unittest.TestCase):
                 _call(torch.tensor([1.5, -0.5, 0.25], dtype=torch.float32), wb=w_b_new)
                 self.assertEqual(observed[-1], ["unguarded"] * 4 + [None])
 
+    def _build_counter_while_loop_req(
+        self,
+        sid: str,
+        *,
+        name: str = "counter_loop",
+        compile_fn: bool = False,
+        max_iterations: int = 0,
+    ) -> worker_pb2.DefineFunctionRequest:
+        """Builds a DefineFunctionRequest with multi-tensor carried state (step, acc) and invariants (limit, delta)."""
+        arg, op = worker_pb2.OpArg, worker_pb2.FunctionOp
+        # Outer inputs: 0=step (scalar int64), 1=acc (float32 [3]), 2=limit (scalar int64), 3=delta (float32 [3])
+        # Subgraph inputs: 0=step, 1=acc, 2=limit, 3=delta
+        cond = worker_pb2.FunctionSubgraph(
+            num_inputs=4,
+            ops=[op(op="aten.lt.Tensor", args=[arg(value_slot=0), arg(value_slot=2)])],
+            output_slots=[4],
+        )
+        body = worker_pb2.FunctionSubgraph(
+            num_inputs=4,
+            ops=[
+                op(op="aten.add.Scalar", args=[arg(value_slot=0), arg(int_val=1)]),
+                op(op="aten.add.Tensor", args=[arg(value_slot=1), arg(value_slot=3)]),
+            ],
+            output_slots=[4, 5],
+        )
+        # Op 0: while_loop -> slots 4 (final_step), 5 (final_acc)
+        # Op 1: post-loop scaling on final_acc -> slot 6
+        return worker_pb2.DefineFunctionRequest(
+            session_id=sid,
+            name=name,
+            num_inputs=4,
+            ops=[
+                op(
+                    while_loop=worker_pb2.WhileLoopOp(
+                        cond=cond,
+                        body=body,
+                        carried_slots=[0, 1],
+                        invariant_slots=[2, 3],
+                        max_iterations=max_iterations,
+                    )
+                ),
+                op(op="aten.mul.Scalar", args=[arg(value_slot=5), arg(float_val=2.0)]),
+            ],
+            output_slots=[4, 6],
+            compile=compile_fn,
+        )
+
+    def test_define_function_while_loop_eager_compiled_stream_and_bounds(self) -> None:
+        sid = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+
+        eager_fn = self.stub.DefineFunction(
+            self._build_counter_while_loop_req(sid, name="eager_loop", compile_fn=False)
+        ).handle
+        compiled_fn = self.stub.DefineFunction(
+            self._build_counter_while_loop_req(sid, name="compiled_loop", compile_fn=True)
+        ).handle
+        bounded_fn = self.stub.DefineFunction(
+            self._build_counter_while_loop_req(
+                sid, name="bounded_loop", compile_fn=True, max_iterations=3
+            )
+        ).handle
+
+        # On CPU, compiled while_loop compiles cond and body individually and drives loop on host.
+        sess = self.servicer._sessions[sid]  # pyright: ignore[reportPrivateUsage]
+        c_fn = sess.functions[compiled_fn]
+        assert isinstance(c_fn, worker_server._CompiledFunction)  # pyright: ignore[reportPrivateUsage]
+        self.assertIsNone(c_fn._compiled_entry)  # pyright: ignore[reportPrivateUsage]
+        wl = c_fn.ops[0].while_loop
+        assert wl is not None
+        self.assertIsNotNone(wl.cond._compiled_entry)  # pyright: ignore[reportPrivateUsage]
+        self.assertIsNotNone(wl.body._compiled_entry)  # pyright: ignore[reportPrivateUsage]
+
+        init_acc = torch.tensor([1.0, 2.0, 3.0], dtype=torch.float32)
+        delta = torch.tensor([0.5, 1.5, -1.0], dtype=torch.float32)
+        h_acc = int(self._put_tensor(sid, init_acc).handle)
+        h_delta = int(self._put_tensor(sid, delta).handle)
+
+        def _run_case(fn_handle: int, start: int, limit: int) -> tuple[torch.Tensor, torch.Tensor]:
+            h_step = int(self._put_tensor(sid, torch.tensor(start, dtype=torch.int64)).handle)
+            h_lim = int(self._put_tensor(sid, torch.tensor(limit, dtype=torch.int64)).handle)
+            resp = self.stub.CallFunction(
+                worker_pb2.CallFunctionRequest(
+                    session_id=sid,
+                    handle=fn_handle,
+                    input_handles=[h_step, h_acc, h_lim, h_delta],
+                    free_handles=[h_step, h_lim],
+                )
+            )
+            return (
+                self._get_tensor(sid, int(resp.outputs[0].handle)),
+                self._get_tensor(sid, int(resp.outputs[1].handle)),
+            )
+
+        # Early exit (4 iterations) and zero-iteration (cond initially false) parity across eager & compiled.
+        for fn_handle in (eager_fn, compiled_fn):
+            step_out, acc_out = _run_case(fn_handle, start=0, limit=4)
+            torch.testing.assert_close(step_out, torch.tensor(4, dtype=torch.int64))
+            torch.testing.assert_close(acc_out, (init_acc + 4.0 * delta) * 2.0)
+
+            step_zero, acc_zero = _run_case(fn_handle, start=5, limit=5)
+            torch.testing.assert_close(step_zero, torch.tensor(5, dtype=torch.int64))
+            torch.testing.assert_close(acc_zero, init_acc * 2.0)
+
+        # max_iterations caps execution cleanly when cond stays true, and allows earlier cond exit.
+        step_cap, acc_cap = _run_case(bounded_fn, start=0, limit=10)
+        torch.testing.assert_close(step_cap, torch.tensor(3, dtype=torch.int64))
+        torch.testing.assert_close(acc_cap, (init_acc + 3.0 * delta) * 2.0)
+
+        step_early, acc_early = _run_case(bounded_fn, start=0, limit=2)
+        torch.testing.assert_close(step_early, torch.tensor(2, dtype=torch.int64))
+        torch.testing.assert_close(acc_early, (init_acc + 2.0 * delta) * 2.0)
+
+        # Verify GetSessionStats separates cold compile from warm calls on host-driven compiled loops.
+        stats = self.stub.GetSessionStats(worker_pb2.GetSessionStatsRequest(session_id=sid))
+        by_name = {f.name: f for f in stats.functions}
+        self.assertEqual(by_name["compiled_loop"].call_count, 2)
+        self.assertGreater(by_name["compiled_loop"].compile_ms, 0.0)
+        self.assertEqual(by_name["compiled_loop"].warm_call_count, 1)
+
+        # StreamCallFunction also executes while_loop functions cleanly.
+        h_step_s = int(self._put_tensor(sid, torch.tensor(0, dtype=torch.int64)).handle)
+        h_lim_s = int(self._put_tensor(sid, torch.tensor(3, dtype=torch.int64)).handle)
+        out_step_h = (1 << 63) | 1
+        out_acc_h = (1 << 63) | 2
+        stream_replies = list(
+            self.stub.TensorStream(
+                iter(
+                    [
+                        worker_pb2.StreamRequest(
+                            open_stream=worker_pb2.StreamOpen(session_id=sid)
+                        ),
+                        worker_pb2.StreamRequest(
+                            call_function=worker_pb2.StreamCallFunction(
+                                function_handle=compiled_fn,
+                                input_handles=[h_step_s, h_acc, h_lim_s, h_delta],
+                                output_handles=[out_step_h, out_acc_h],
+                                free_handles=[h_step_s, h_lim_s],
+                            )
+                        ),
+                        worker_pb2.StreamRequest(sync=worker_pb2.StreamSync(request_id=1)),
+                    ]
+                )
+            )
+        )
+        self.assertEqual(len(stream_replies), 2)
+        self.assertEqual(stream_replies[0].WhichOneof("frame"), "stream_opened")
+        self.assertEqual(stream_replies[1].WhichOneof("frame"), "sync_reply")
+        torch.testing.assert_close(self._get_tensor(sid, out_step_h), torch.tensor(3, dtype=torch.int64))
+        torch.testing.assert_close(self._get_tensor(sid, out_acc_h), (init_acc + 3.0 * delta) * 2.0)
+
+        # FreeFunctions closes child cond/body compiled entries without error.
+        freed = self.stub.FreeFunctions(
+            worker_pb2.FreeFunctionsRequest(
+                session_id=sid, handles=[eager_fn, compiled_fn, bounded_fn]
+            )
+        )
+        self.assertEqual(freed.freed_count, 3)
+
+    def test_define_function_while_loop_validation_and_readonly_protection(self) -> None:
+        sid = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+        arg, op = worker_pb2.OpArg, worker_pb2.FunctionOp
+        valid_cond = worker_pb2.FunctionSubgraph(
+            num_inputs=2,
+            ops=[op(op="aten.lt.Tensor", args=[arg(value_slot=0), arg(value_slot=1)])],
+            output_slots=[2],
+        )
+        valid_body = worker_pb2.FunctionSubgraph(
+            num_inputs=2,
+            ops=[op(op="aten.add.Scalar", args=[arg(value_slot=0), arg(int_val=1)])],
+            output_slots=[2],
+        )
+
+        def _loop_req(
+            *,
+            num_inputs: int = 2,
+            output_slots: Sequence[int] = (2,),
+            op_name: str = "",
+            unpack_outputs: int = 0,
+            cond: worker_pb2.FunctionSubgraph | None = valid_cond,
+            body: worker_pb2.FunctionSubgraph | None = valid_body,
+            carried_slots: Sequence[int] = (0,),
+            invariant_slots: Sequence[int] = (1,),
+        ) -> worker_pb2.DefineFunctionRequest:
+            wl = worker_pb2.WhileLoopOp(
+                carried_slots=list(carried_slots), invariant_slots=list(invariant_slots)
+            )
+            if cond is not None:
+                wl.cond.CopyFrom(cond)
+            if body is not None:
+                wl.body.CopyFrom(body)
+            return worker_pb2.DefineFunctionRequest(
+                session_id=sid,
+                num_inputs=num_inputs,
+                ops=[op(op=op_name, unpack_outputs=unpack_outputs, while_loop=wl)],
+                output_slots=list(output_slots),
+            )
+
+        invalid_reqs: list[tuple[str, worker_pb2.DefineFunctionRequest]] = [
+            ("missing cond", _loop_req(cond=None)),
+            ("missing body", _loop_req(body=None)),
+            (
+                "empty carried_slots",
+                _loop_req(
+                    num_inputs=1,
+                    output_slots=(0,),
+                    cond=worker_pb2.FunctionSubgraph(num_inputs=1, output_slots=[0]),
+                    body=worker_pb2.FunctionSubgraph(num_inputs=1),
+                    carried_slots=(),
+                    invariant_slots=(0,),
+                ),
+            ),
+            ("op combined with while_loop", _loop_req(op_name="aten.add.Scalar")),
+            ("out-of-range carried_slot", _loop_req(carried_slots=(5,))),
+            ("out-of-range invariant_slot", _loop_req(invariant_slots=(5,))),
+            ("unpack_outputs mismatch", _loop_req(unpack_outputs=2)),
+            (
+                "cond num_inputs mismatch",
+                _loop_req(cond=worker_pb2.FunctionSubgraph(num_inputs=1, output_slots=[0])),
+            ),
+            (
+                "cond output_slots length != 1",
+                _loop_req(cond=worker_pb2.FunctionSubgraph(num_inputs=2, output_slots=[0, 1])),
+            ),
+            (
+                "body output_slots length != carried",
+                _loop_req(body=worker_pb2.FunctionSubgraph(num_inputs=2, output_slots=[0, 1])),
+            ),
+            (
+                "cond mutates input",
+                _loop_req(
+                    cond=worker_pb2.FunctionSubgraph(
+                        num_inputs=2,
+                        ops=[
+                            op(op="aten.add_.Scalar", args=[arg(value_slot=0), arg(int_val=1)]),
+                            op(op="aten.lt.Tensor", args=[arg(value_slot=2), arg(value_slot=1)]),
+                        ],
+                        output_slots=[3],
+                    )
+                ),
+            ),
+            (
+                "nested provenance_id out of range",
+                _loop_req(
+                    body=worker_pb2.FunctionSubgraph(
+                        num_inputs=2,
+                        ops=[
+                            op(
+                                op="aten.add.Scalar",
+                                args=[arg(value_slot=0), arg(int_val=1)],
+                                provenance_id=9,
+                            )
+                        ],
+                        output_slots=[2],
+                    )
+                ),
+            ),
+        ]
+        for label, bad_req in invalid_reqs:
+            with self.subTest(case=label):
+                with self.assertRaises(grpc.RpcError) as ctx:
+                    self.stub.DefineFunction(bad_req)
+                self.assertEqual(ctx.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
+
+        # Runtime rejection when cond returns a non-scalar or non-bool tensor.
+        bad_cond_fn = self.stub.DefineFunction(
+            _loop_req(
+                num_inputs=1,
+                output_slots=(1,),
+                cond=worker_pb2.FunctionSubgraph(num_inputs=1, output_slots=[0]),
+                body=worker_pb2.FunctionSubgraph(num_inputs=1, output_slots=[0]),
+                carried_slots=(0,),
+                invariant_slots=(),
+            )
+        ).handle
+        h_vec_bool = int(self._put_tensor(sid, torch.tensor([True], dtype=torch.bool)).handle)
+        with self.assertRaises(grpc.RpcError) as ctx_shape:
+            self.stub.CallFunction(
+                worker_pb2.CallFunctionRequest(
+                    session_id=sid, handle=bad_cond_fn, input_handles=[h_vec_bool]
+                )
+            )
+        self.assertEqual(ctx_shape.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
+
+        # Read-only tensor passed into a mutated loop body invariant fails with FAILED_PRECONDITION.
+        mut_loop_fn = self.stub.DefineFunction(
+            _loop_req(
+                cond=worker_pb2.FunctionSubgraph(
+                    num_inputs=2,
+                    ops=[op(op="aten.lt.Scalar", args=[arg(value_slot=0), arg(int_val=2)])],
+                    output_slots=[2],
+                ),
+                body=worker_pb2.FunctionSubgraph(
+                    num_inputs=2,
+                    ops=[
+                        op(op="aten.add_.Scalar", args=[arg(value_slot=1), arg(float_val=1.0)]),
+                        op(op="aten.add.Scalar", args=[arg(value_slot=0), arg(int_val=1)]),
+                    ],
+                    output_slots=[3],
+                ),
+            )
+        ).handle
+        sess = self.servicer._sessions[sid]  # pyright: ignore[reportPrivateUsage]
+        ro_handle = sess.store_tensor(torch.zeros(3, dtype=torch.float32), read_only=True).handle
+        h_step = int(self._put_tensor(sid, torch.tensor(0, dtype=torch.int64)).handle)
+        with self.assertRaises(grpc.RpcError) as ctx_ro:
+            self.stub.CallFunction(
+                worker_pb2.CallFunctionRequest(
+                    session_id=sid, handle=mut_loop_fn, input_handles=[h_step, int(ro_handle)]
+                )
+            )
+        self.assertEqual(ctx_ro.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+
+        # Cross-iteration carried-state aliasing: body mutates carried slot 0 (buf) and
+        # returns an alias to invariant slot 2 (ro_buf) in position 0. Both buf and ro_buf
+        # must appear in fn.mutates_input_slots so read-only checks and prepare_mutation run.
+        swap_loop_fn = self.stub.DefineFunction(
+            _loop_req(
+                num_inputs=3,
+                output_slots=(3, 4),
+                cond=worker_pb2.FunctionSubgraph(
+                    num_inputs=3,
+                    ops=[op(op="aten.lt.Scalar", args=[arg(value_slot=1), arg(int_val=2)])],
+                    output_slots=[3],
+                ),
+                body=worker_pb2.FunctionSubgraph(
+                    num_inputs=3,
+                    ops=[
+                        op(op="aten.add_.Scalar", args=[arg(value_slot=0), arg(float_val=1.0)]),
+                        op(op="aten.add.Scalar", args=[arg(value_slot=1), arg(int_val=1)]),
+                    ],
+                    output_slots=[2, 4],
+                ),
+                carried_slots=(0, 1),
+                invariant_slots=(2,),
+            )
+        ).handle
+        compiled_swap = sess.functions[swap_loop_fn]
+        assert isinstance(compiled_swap, worker_server._CompiledFunction)  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(compiled_swap.mutates_input_slots, (0, 2))
+        h_mut_buf = int(self._put_tensor(sid, torch.zeros(3, dtype=torch.float32)).handle)
+        with self.assertRaises(grpc.RpcError) as ctx_swap_ro:
+            self.stub.CallFunction(
+                worker_pb2.CallFunctionRequest(
+                    session_id=sid,
+                    handle=swap_loop_fn,
+                    input_handles=[h_mut_buf, h_step, int(ro_handle)],
+                )
+            )
+        self.assertEqual(ctx_swap_ro.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+
+        # Mutable pre-loop intermediate mutated inside body alongside a read-only invariant
+        # must not trigger a false _ReadOnlyTensorError in validate_inputs when another op
+        # causes validate_inputs to walk the graph.
+        pre_mut_fn = self.stub.DefineFunction(
+            worker_pb2.DefineFunctionRequest(
+                session_id=sid,
+                num_inputs=3,
+                ops=[
+                    # slot 3: mutable pre-loop clone of read-only input 1 (_EMPTY_SLOT in validate_inputs)
+                    op(op="aten.clone.default", args=[arg(value_slot=1)]),
+                    op(
+                        while_loop=worker_pb2.WhileLoopOp(
+                            cond=worker_pb2.FunctionSubgraph(
+                                num_inputs=3,
+                                ops=[op(op="aten.lt.Scalar", args=[arg(value_slot=0), arg(int_val=2)])],
+                                output_slots=[3],
+                            ),
+                            body=worker_pb2.FunctionSubgraph(
+                                num_inputs=3,
+                                ops=[
+                                    op(op="aten.add_.Tensor", args=[arg(value_slot=1), arg(value_slot=2)]),
+                                    op(op="aten.add.Scalar", args=[arg(value_slot=0), arg(int_val=1)]),
+                                ],
+                                output_slots=[4, 3],
+                            ),
+                            carried_slots=[0, 3],
+                            invariant_slots=[1],
+                        )
+                    ),
+                    # slot 6: mutates input 2 (forces validate_inputs to walk ops[0..2] when input 2 is read-only)
+                    op(op="aten.add_.Scalar", args=[arg(value_slot=2), arg(float_val=1.0)]),
+                ],
+                output_slots=[4, 5, 6],
+            )
+        ).handle
+        ro_ones = sess.store_tensor(torch.ones(3, dtype=torch.float32), read_only=True).handle
+        h_step0 = int(self._put_tensor(sid, torch.tensor(0, dtype=torch.int64)).handle)
+        h_mut_tail = int(self._put_tensor(sid, torch.zeros(3, dtype=torch.float32)).handle)
+        resp_pre = self.stub.CallFunction(
+            worker_pb2.CallFunctionRequest(
+                session_id=sid,
+                handle=pre_mut_fn,
+                input_handles=[h_step0, int(ro_ones), h_mut_tail],
+                free_handles=[h_mut_tail],
+            )
+        )
+        torch.testing.assert_close(
+            self._get_tensor(sid, int(resp_pre.outputs[1].handle)),
+            torch.full((3,), 3.0, dtype=torch.float32),
+        )
+        with self.assertRaises(grpc.RpcError) as ctx_tail_ro:
+            self.stub.CallFunction(
+                worker_pb2.CallFunctionRequest(
+                    session_id=sid,
+                    handle=pre_mut_fn,
+                    input_handles=[h_step0, int(ro_ones), int(ro_handle)],
+                    free_handles=[h_step0],
+                )
+            )
+        self.assertEqual(ctx_tail_ro.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+        self.assertIn("op[2] (aten.add_.Scalar)", ctx_tail_ro.exception.details() or "")
+
+    def test_define_function_while_loop_cuda_reduce_overhead_wiring_and_cache_key(self) -> None:
+        arg, op = worker_pb2.OpArg, worker_pb2.FunctionOp
+        # Outer inputs: 0=step, 1=acc, 2=limit (per-call), 3=buf (mutated), 4=w (persistent), 5=ro_w (read-only).
+        # Pre-loop op 0 -> slot 6 = clone(acc) passed as an invariant (must be marked dynamic at compile time).
+        # Loop subgraph inputs: 0=step, 1=acc, 2=limit, 3=buf, 4=w, 5=ro_w, 6=pre_inv.
+        cond = worker_pb2.FunctionSubgraph(
+            num_inputs=7,
+            ops=[op(op="aten.lt.Tensor", args=[arg(value_slot=0), arg(value_slot=2)])],
+            output_slots=[7],
+        )
+        body = worker_pb2.FunctionSubgraph(
+            num_inputs=7,
+            ops=[
+                op(op="aten.add_.Tensor", args=[arg(value_slot=3), arg(value_slot=4)]),
+                op(op="aten.add.Tensor", args=[arg(value_slot=1), arg(value_slot=7)]),
+                op(op="aten.add.Tensor", args=[arg(value_slot=8), arg(value_slot=5)]),
+                op(op="aten.add.Tensor", args=[arg(value_slot=9), arg(value_slot=6)]),
+                op(op="aten.add.Scalar", args=[arg(value_slot=0), arg(int_val=1)]),
+            ],
+            output_slots=[11, 10],
+        )
+        req_ro = worker_pb2.DefineFunctionRequest(
+            name="cuda_decode_loop",
+            num_inputs=6,
+            ops=[
+                op(op="aten.clone.default", args=[arg(value_slot=1)]),
+                op(
+                    while_loop=worker_pb2.WhileLoopOp(
+                        cond=cond,
+                        body=body,
+                        carried_slots=[0, 1],
+                        invariant_slots=[2, 3, 4, 5, 6],
+                        max_iterations=8,
+                    )
+                ),
+            ],
+            output_slots=[7, 8],
+            compile=True,
+            compile_mode="reduce-overhead",
+        )
+        req_other_bound = worker_pb2.DefineFunctionRequest()
+        req_other_bound.CopyFrom(req_ro)
+        req_other_bound.ops[1].while_loop.max_iterations = 4
+
+        compile_options: list[dict[str, object]] = []
+        observed_body_static: list[list[object]] = []
+
+        def _spy_compile(
+            mod: torch.nn.Module,
+            *,
+            options: dict[str, object] | None = None,
+            **_kwargs: object,
+        ) -> Callable[..., object]:
+            opts = dict(options) if options is not None else {}
+            compile_options.append(opts)
+            is_cg = bool(opts.get("triton.cudagraphs"))
+
+            def _wrapped(*args: torch.Tensor) -> object:
+                if is_cg:
+                    observed_body_static.append(
+                        [getattr(t, "_dynamo_static_input_type", None) for t in args]
+                    )
+                return mod(*args)
+
+            return _wrapped
+
+        cuda_dev = torch.device("cuda:0")
+        with mock.patch.object(torch, "compile", side_effect=_spy_compile):
+            fn = worker_server.compile_function(req_ro, cuda_dev)
+            fn_other = worker_server.compile_function(req_other_bound, cuda_dev)
+
+        # Outer function stays host-driven; cond compiles without CUDA graphs; body enables CUDA graphs.
+        self.assertIsNone(fn._compiled_entry)  # pyright: ignore[reportPrivateUsage]
+        wl = fn.ops[1].while_loop
+        assert wl is not None
+        assert wl.cond._compiled_entry is not None  # pyright: ignore[reportPrivateUsage]
+        assert wl.body._compiled_entry is not None  # pyright: ignore[reportPrivateUsage]
+        self.assertFalse(wl.cond._compiled_entry.use_cudagraphs)  # pyright: ignore[reportPrivateUsage]
+        self.assertTrue(wl.body._compiled_entry.use_cudagraphs)  # pyright: ignore[reportPrivateUsage]
+        # Carried slots (0, 1) and pre-loop op invariant slot (6) stay dynamic; mutated slot (3) is static.
+        self.assertEqual(wl.body.dynamic_input_slots, frozenset({0, 1, 6}))
+        self.assertEqual(wl.body.mutates_input_slots, (3,))
+        self.assertEqual(fn.mutates_input_slots, (3,))
+        self.assertNotIn("triton.cudagraphs", compile_options[0])
+        self.assertIs(compile_options[1].get("triton.cudagraphs"), True)
+        self.assertNotEqual(
+            worker_server._compiled_graph_cache_key(fn, cuda_dev),  # pyright: ignore[reportPrivateUsage]
+            worker_server._compiled_graph_cache_key(fn_other, cuda_dev),  # pyright: ignore[reportPrivateUsage]
+        )
+
+        # Verify cross-call invariant classification: across multi-iteration Call #1, Call #2, Call #3,
+        # per-call changing limit (idx 2) and pre-loop invariant (idx 6) must stay dynamic (None),
+        # while mutated buf (idx 3), persistent w (idx 4), and read-only ro_w (idx 5) are marked static.
+        buf = torch.zeros(3, dtype=torch.float32)
+        w = torch.ones(3, dtype=torch.float32)
+        ro_w = torch.full((3,), 0.5, dtype=torch.float32)
+
+        def _call_outer(limit_val: int) -> None:
+            fn.execute(
+                [
+                    worker_memory.ResidentTensor(torch.tensor(0, dtype=torch.int64)),
+                    worker_memory.ResidentTensor(torch.zeros(3, dtype=torch.float32)),
+                    worker_memory.ResidentTensor(torch.tensor(limit_val, dtype=torch.int64)),
+                    worker_memory.ResidentTensor(buf),
+                    worker_memory.ResidentTensor(w),
+                    worker_memory.ResidentTensor(ro_w, read_only=True),
+                ]
+            )
+
+        with mock.patch.object(torch.compiler, "cudagraph_mark_step_begin"):
+            # Call #1 (3 iters): runs eagerly without marking per-call limit static mid-loop.
+            _call_outer(3)
+            self.assertEqual(observed_body_static, [])
+            # Call #2 (3 iters) and Call #3 (2 iters) with fresh per-call limit tensors:
+            # limit (idx 2) and pre_inv (idx 6) stay None on every iteration; buf/w/ro_w are unguarded.
+            _call_outer(3)
+            _call_outer(2)
+        self.assertEqual(len(observed_body_static), 5)
+        for snap in observed_body_static:
+            self.assertEqual(snap, [None, None, None, "unguarded", "unguarded", "unguarded", None])
+        fn.close()
+        fn_other.close()
+
+    def test_define_function_while_loop_with_bound_input_handles(self) -> None:
+        sid = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+        sess = self.servicer._sessions[sid]  # pyright: ignore[reportPrivateUsage]
+        arg, op = worker_pb2.OpArg, worker_pb2.FunctionOp
+
+        h_buf = int(self._put_tensor(sid, torch.zeros(3, dtype=torch.float32)).handle)
+        h_delta = int(self._put_tensor(sid, torch.tensor([1.0, 2.0, 3.0], dtype=torch.float32)).handle)
+        h_ro = int(sess.store_tensor(torch.ones(3, dtype=torch.float32), read_only=True).handle)
+
+        # Dynamic inputs: 0=step, 1=acc. Bound inputs: 2=buf (mutated), 3=delta (read).
+        # Pre-loop op 0 -> slot 4 = clone(acc) (dynamic invariant).
+        # Loop inputs: 0=step, 1=acc, 2=buf, 3=delta, 4=pre_inv.
+        cond = worker_pb2.FunctionSubgraph(
+            num_inputs=5,
+            ops=[op(op="aten.lt.Scalar", args=[arg(value_slot=0), arg(int_val=3)])],
+            output_slots=[5],
+        )
+        body = worker_pb2.FunctionSubgraph(
+            num_inputs=5,
+            ops=[
+                op(op="aten.add_.Tensor", args=[arg(value_slot=2), arg(value_slot=3)]),
+                op(op="aten.add.Tensor", args=[arg(value_slot=1), arg(value_slot=4)]),
+                op(op="aten.add.Scalar", args=[arg(value_slot=0), arg(int_val=1)]),
+            ],
+            output_slots=[7, 6],
+        )
+        req = worker_pb2.DefineFunctionRequest(
+            session_id=sid,
+            name="bound_while",
+            num_inputs=2,
+            bound_input_handles=[h_buf, h_delta],
+            ops=[
+                op(op="aten.clone.default", args=[arg(value_slot=1)]),
+                op(
+                    while_loop=worker_pb2.WhileLoopOp(
+                        cond=cond,
+                        body=body,
+                        carried_slots=[0, 1],
+                        invariant_slots=[2, 3, 4],
+                    )
+                ),
+            ],
+            output_slots=[5, 6],
+        )
+        fn_handle = self.stub.DefineFunction(req).handle
+        fn_obj = sess.functions[fn_handle]
+        assert isinstance(fn_obj, worker_server._CompiledFunction)  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(fn_obj.mutates_input_slots, (2,))
+        h_step = int(self._put_tensor(sid, torch.tensor(0, dtype=torch.int64)).handle)
+        h_acc = int(self._put_tensor(sid, torch.full((3,), 2.0, dtype=torch.float32)).handle)
+        resp = self.stub.CallFunction(
+            worker_pb2.CallFunctionRequest(
+                session_id=sid,
+                handle=fn_handle,
+                input_handles=[h_step, h_acc],
+                free_handles=[h_step, h_acc],
+            )
+        )
+        torch.testing.assert_close(self._get_tensor(sid, int(resp.outputs[0].handle)), torch.tensor(3))
+        torch.testing.assert_close(
+            self._get_tensor(sid, int(resp.outputs[1].handle)),
+            torch.full((3,), 8.0, dtype=torch.float32),
+        )
+        torch.testing.assert_close(
+            self._get_tensor(sid, h_buf), torch.tensor([3.0, 6.0, 9.0], dtype=torch.float32)
+        )
+
+        # Read-only bound handle aliased into a mutated carried slot fails with FAILED_PRECONDITION.
+        ro_swap_req = worker_pb2.DefineFunctionRequest(
+            session_id=sid,
+            name="bound_ro_swap",
+            num_inputs=2,
+            bound_input_handles=[h_ro],
+            ops=[
+                op(
+                    while_loop=worker_pb2.WhileLoopOp(
+                        cond=worker_pb2.FunctionSubgraph(
+                            num_inputs=3,
+                            ops=[op(op="aten.lt.Scalar", args=[arg(value_slot=1), arg(int_val=2)])],
+                            output_slots=[3],
+                        ),
+                        body=worker_pb2.FunctionSubgraph(
+                            num_inputs=3,
+                            ops=[
+                                op(op="aten.add_.Scalar", args=[arg(value_slot=0), arg(float_val=1.0)]),
+                                op(op="aten.add.Scalar", args=[arg(value_slot=1), arg(int_val=1)]),
+                            ],
+                            output_slots=[2, 4],
+                        ),
+                        carried_slots=[0, 1],
+                        invariant_slots=[2],
+                    )
+                )
+            ],
+            output_slots=[3, 4],
+        )
+        ro_swap_h = self.stub.DefineFunction(ro_swap_req).handle
+        ro_swap_fn = sess.functions[ro_swap_h]
+        assert isinstance(ro_swap_fn, worker_server._CompiledFunction)  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(ro_swap_fn.mutates_input_slots, (0, 2))
+        h_s0 = int(self._put_tensor(sid, torch.tensor(0, dtype=torch.int64)).handle)
+        h_m0 = int(self._put_tensor(sid, torch.zeros(3, dtype=torch.float32)).handle)
+        with self.assertRaises(grpc.RpcError) as ctx_ro:
+            self.stub.CallFunction(
+                worker_pb2.CallFunctionRequest(
+                    session_id=sid, handle=ro_swap_h, input_handles=[h_m0, h_s0]
+                )
+            )
+        self.assertEqual(ctx_ro.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+
+        # Under CUDA reduce-overhead, bound invariants are marked static immediately on Call #1
+        # while carried slots and pre-loop op invariants stay dynamic.
+        cuda_req = worker_pb2.DefineFunctionRequest()
+        cuda_req.CopyFrom(req)
+        cuda_req.compile = True
+        cuda_req.compile_mode = "reduce-overhead"
+        observed_static: list[list[object]] = []
+
+        def _spy_compile(
+            mod: torch.nn.Module,
+            *,
+            options: dict[str, object] | None = None,
+            **_kwargs: object,
+        ) -> Callable[..., object]:
+            is_cg = bool(options and options.get("triton.cudagraphs"))
+
+            def _wrapped(*args: torch.Tensor) -> object:
+                if is_cg:
+                    observed_static.append(
+                        [getattr(t, "_dynamo_static_input_type", None) for t in args]
+                    )
+                return mod(*args)
+
+            return _wrapped
+
+        with mock.patch.object(torch, "compile", side_effect=_spy_compile):
+            cuda_fn = worker_server.compile_function(cuda_req, torch.device("cuda:0"))
+        wl = cuda_fn.ops[1].while_loop
+        assert wl is not None
+        self.assertEqual(wl.body.dynamic_input_slots, frozenset({0, 1, 4}))
+        self.assertEqual(wl.body.static_input_slots, frozenset({2, 3}))
+        with mock.patch.object(torch.compiler, "cudagraph_mark_step_begin"):
+            cuda_fn.execute(
+                [
+                    worker_memory.ResidentTensor(torch.tensor(0, dtype=torch.int64)),
+                    worker_memory.ResidentTensor(torch.ones(3, dtype=torch.float32)),
+                    worker_memory.ResidentTensor(torch.zeros(3, dtype=torch.float32)),
+                    worker_memory.ResidentTensor(torch.ones(3, dtype=torch.float32)),
+                ]
+            )
+        # No eager warmup call needed: all 3 iterations compile immediately with bound slots 2 & 3 static.
+        self.assertEqual(len(observed_static), 3)
+        for snap in observed_static:
+            self.assertEqual(snap, [None, None, "unguarded", "unguarded", None])
+        cuda_fn.close()
+
     def test_persistent_xla_hlo_cache(self) -> None:
         events: list[tuple[object, ...]] = []
         init_calls: list[tuple[str, bool]] = []
@@ -6966,6 +7657,130 @@ class TestWorkerServicerXLA(unittest.TestCase):
                 server.stop(grace=1)
                 servicer.close()
 
+    def test_openxla_define_function_while_loop_lowering(self) -> None:
+        events: list[str] = []
+        captured_graphs: list[str] = []
+        stub_mod = self._make_xla_stub([])
+
+        def _recording_sync(wait: bool = False) -> None:
+            events.append(f"sync:{wait}")
+
+        setattr(stub_mod, "sync", _recording_sync)
+        orig_bytes_to_tensor = worker_server.bytes_to_tensor
+
+        def _cpu_bytes(
+            data: bytes, shape: Sequence[int], dtype_name: str, device: torch.device
+        ) -> torch.Tensor:
+            target = torch.device("cpu") if device.type == "xla" else device
+            return orig_bytes_to_tensor(data, shape, dtype_name, target)
+
+        def _fake_compile(
+            mod: torch.nn.Module, *, backend: str = "inductor", **kwargs: object
+        ) -> Callable[..., object]:
+            del kwargs
+            assert backend == "openxla"
+            gm = getattr(mod, "graph_module", None)
+            if isinstance(gm, torch.fx.GraphModule):
+                captured_graphs.append(gm.code)
+
+            def _wrapped(*args: object) -> object:
+                events.append(f"compiled:{backend}")
+                return mod(*args)
+
+            return _wrapped
+
+        arg, op = worker_pb2.OpArg, worker_pb2.FunctionOp
+        cond = worker_pb2.FunctionSubgraph(
+            num_inputs=4,
+            ops=[op(op="aten.lt.Tensor", args=[arg(value_slot=0), arg(value_slot=2)])],
+            output_slots=[4],
+        )
+        body = worker_pb2.FunctionSubgraph(
+            num_inputs=4,
+            ops=[
+                op(op="aten.add.Scalar", args=[arg(value_slot=0), arg(int_val=1)]),
+                op(op="aten.add.Tensor", args=[arg(value_slot=1), arg(value_slot=3)]),
+            ],
+            output_slots=[4, 5],
+        )
+
+        def _loop_req(sid: str, name: str, *, max_iterations: int) -> worker_pb2.DefineFunctionRequest:
+            return worker_pb2.DefineFunctionRequest(
+                session_id=sid,
+                name=name,
+                num_inputs=4,
+                ops=[
+                    op(
+                        while_loop=worker_pb2.WhileLoopOp(
+                            cond=cond,
+                            body=body,
+                            carried_slots=[0, 1],
+                            invariant_slots=[2, 3],
+                            max_iterations=max_iterations,
+                        )
+                    )
+                ],
+                output_slots=[4, 5],
+                compile=True,
+            )
+
+        with (
+            mock.patch.dict(sys.modules, {"torch_xla": stub_mod}),
+            mock.patch.object(worker_server, "bytes_to_tensor", side_effect=_cpu_bytes),
+            mock.patch.object(torch, "compile", side_effect=_fake_compile),
+        ):
+            server, servicer = worker_server.create_server(max_workers=2, device="tpu", keep_alive_s=0)
+            port = server.add_insecure_port("127.0.0.1:0")
+            server.start()
+            channel = grpc.insecure_channel(f"127.0.0.1:{port}")
+            try:
+                stub = worker_pb2_grpc.TensorWorkerStub(channel)
+                sid = stub.CreateSession(worker_pb2.CreateSessionRequest(device="tpu")).session_id
+                unbounded = stub.DefineFunction(_loop_req(sid, "xla_loop", max_iterations=0)).handle
+                bounded = stub.DefineFunction(_loop_req(sid, "xla_loop_cap", max_iterations=3)).handle
+
+                # Both OpenXLA graphs lower directly to torch.ops.higher_order.while_loop.
+                self.assertEqual(len(captured_graphs), 2)
+                self.assertIn("torch.ops.higher_order.while_loop", captured_graphs[0])
+                self.assertIn("torch.ops.higher_order.while_loop", captured_graphs[1])
+                self.assertIn("new_zeros", captured_graphs[1])
+
+                acc0 = torch.tensor([1.0, -2.0], dtype=torch.float32)
+                delta = torch.tensor([0.5, 1.0], dtype=torch.float32)
+                h_acc = self._put_tensor(stub, sid, acc0)
+                h_delta = self._put_tensor(stub, sid, delta)
+
+                for fn_handle, limit, want_steps in (
+                    (unbounded, 4, 4),
+                    (unbounded, 0, 0),
+                    (bounded, 10, 3),
+                    (bounded, 2, 2),
+                ):
+                    events.clear()
+                    h_step = self._put_tensor(stub, sid, torch.tensor(0, dtype=torch.int64))
+                    h_lim = self._put_tensor(stub, sid, torch.tensor(limit, dtype=torch.int64))
+                    resp = stub.CallFunction(
+                        worker_pb2.CallFunctionRequest(
+                            session_id=sid,
+                            handle=fn_handle,
+                            input_handles=[h_step, h_acc, h_lim, h_delta],
+                            free_handles=[h_step, h_lim],
+                        )
+                    )
+                    self.assertEqual(events, ["sync:False", "compiled:openxla", "sync:False"])
+                    torch.testing.assert_close(
+                        self._get_tensor(stub, sid, int(resp.outputs[0].handle)),
+                        torch.tensor(want_steps, dtype=torch.int64),
+                    )
+                    torch.testing.assert_close(
+                        self._get_tensor(stub, sid, int(resp.outputs[1].handle)),
+                        acc0 + float(want_steps) * delta,
+                    )
+            finally:
+                channel.close()
+                server.stop(grace=1)
+                servicer.close()
+
     def _put_tensor(
         self, stub: worker_pb2_grpc.TensorWorkerStub, sid: str, tensor: torch.Tensor
     ) -> int:
@@ -8500,6 +9315,175 @@ if _has_torch:
                 h_kv = self._put_tensor(stub, sid, kv_ref)
                 _run_steps((0, 1))
                 torch.testing.assert_close(self._get_tensor(stub, sid, h_kv), kv_ref, atol=1e-5, rtol=1e-5)
+                self.assertEqual(counters["inductor"]["cudagraph_skips"], 0)
+            finally:
+                torch.compiler.reset()
+                inductor_utils.clear_caches()
+                channel.close()
+                server.stop(grace=1)
+                servicer.close()
+
+        def test_define_function_while_loop_reduce_overhead_cudagraph_cuda(self) -> None:
+            from torch._dynamo.utils import counters
+            import torch._inductor.utils as inductor_utils
+
+            server, servicer = worker_server.create_server(
+                max_workers=2, device="cuda", keep_alive_s=0
+            )
+            port = server.add_insecure_port("127.0.0.1:0")
+            server.start()
+            channel = grpc.insecure_channel(f"127.0.0.1:{port}")
+            try:
+                torch.compiler.reset()
+                inductor_utils.clear_caches()
+                counters.clear()
+
+                stub = worker_pb2_grpc.TensorWorkerStub(channel)
+                sid = stub.CreateSession(worker_pb2.CreateSessionRequest(device="cuda")).session_id
+
+                # Decode-style while_loop with KV-cache in-place update and a per-call changing
+                # invariant tensor inside body:
+                # inputs: 0=step ([1] int64), 1=acc ([1, 4, 4] float32),
+                #         2=limit ([1] int64), 3=kv_cache ([1, 4, 8, 4] float32, mutated),
+                #         4=weight ([4, 4] float32, persistent),
+                #         5=bias ([1, 4, 4] float32, per-call changing invariant).
+                arg, op = worker_pb2.OpArg, worker_pb2.FunctionOp
+                dim2 = arg(sequence_val=worker_pb2.OpArgList(items=[arg(int_val=2)]))
+                cond = worker_pb2.FunctionSubgraph(
+                    num_inputs=6,
+                    ops=[
+                        op(op="aten.lt.Tensor", args=[arg(value_slot=0), arg(value_slot=2)]),
+                        op(op="aten.squeeze.dim", args=[arg(value_slot=6), arg(int_val=0)]),
+                    ],
+                    output_slots=[7],
+                )
+                body = worker_pb2.FunctionSubgraph(
+                    num_inputs=6,
+                    ops=[
+                        # slot 6: new_kv = unsqueeze(acc, 2) -> [1, 4, 1, 4]
+                        op(op="aten.unsqueeze.default", args=[arg(value_slot=1), arg(int_val=2)]),
+                        # slot 7: kv_cache.index_copy_(2, step, new_kv)
+                        op(
+                            op="aten.index_copy_.default",
+                            args=[
+                                arg(value_slot=3),
+                                arg(int_val=2),
+                                arg(value_slot=0),
+                                arg(value_slot=6),
+                            ],
+                        ),
+                        # slot 8: sum(kv_cache, [2]) -> [1, 4, 4]
+                        op(op="aten.sum.dim_IntList", args=[arg(value_slot=7), dim2]),
+                        # slot 9: biased = slot8 + bias (reads per-call changing invariant)
+                        op(op="aten.add.Tensor", args=[arg(value_slot=8), arg(value_slot=5)]),
+                        # slot 10: next_acc = biased @ weight
+                        op(op="aten.matmul.default", args=[arg(value_slot=9), arg(value_slot=4)]),
+                        # slot 11: next_step = step + 1
+                        op(op="aten.add.Scalar", args=[arg(value_slot=0), arg(int_val=1)]),
+                    ],
+                    output_slots=[11, 10],
+                )
+                fn_resp = stub.DefineFunction(
+                    worker_pb2.DefineFunctionRequest(
+                        session_id=sid,
+                        name="cuda_while_decode",
+                        num_inputs=6,
+                        ops=[
+                            op(
+                                while_loop=worker_pb2.WhileLoopOp(
+                                    cond=cond,
+                                    body=body,
+                                    carried_slots=[0, 1],
+                                    invariant_slots=[2, 3, 4, 5],
+                                    max_iterations=6,
+                                )
+                            )
+                        ],
+                        output_slots=[6, 7],
+                        compile=True,
+                        compile_mode="reduce-overhead",
+                    )
+                )
+                sess = servicer._sessions[sid]  # pyright: ignore[reportPrivateUsage]
+                compiled_fn = sess.functions[fn_resp.handle]
+                assert isinstance(compiled_fn, worker_server._CompiledFunction)  # pyright: ignore[reportPrivateUsage]
+                wl = compiled_fn.ops[0].while_loop
+                assert wl is not None
+                assert wl.cond._compiled_entry is not None  # pyright: ignore[reportPrivateUsage]
+                assert wl.body._compiled_entry is not None  # pyright: ignore[reportPrivateUsage]
+                self.assertFalse(wl.cond._compiled_entry.use_cudagraphs)  # pyright: ignore[reportPrivateUsage]
+                self.assertTrue(wl.body._compiled_entry.use_cudagraphs)  # pyright: ignore[reportPrivateUsage]
+
+                gen = torch.Generator().manual_seed(7)
+                w_ref = torch.randn((4, 4), dtype=torch.float32, generator=gen) * 0.2
+                kv_ref = torch.zeros((1, 4, 8, 4), dtype=torch.float32)
+                acc_ref = torch.randn((1, 4, 4), dtype=torch.float32, generator=gen) * 0.5
+                h_w = self._put_tensor(stub, sid, w_ref)
+                h_kv = self._put_tensor(stub, sid, kv_ref)
+
+                def _call_loop(
+                    start: int, limit: int, h_acc_in: int, bias_t: torch.Tensor, *, free_acc: bool
+                ) -> worker_pb2.CallFunctionResponse:
+                    h_s = self._put_tensor(stub, sid, torch.tensor([start], dtype=torch.int64))
+                    h_l = self._put_tensor(stub, sid, torch.tensor([limit], dtype=torch.int64))
+                    h_b = self._put_tensor(stub, sid, bias_t)
+                    free = [h_s, h_l, h_b] + ([h_acc_in] if free_acc else [])
+                    return stub.CallFunction(
+                        worker_pb2.CallFunctionRequest(
+                            session_id=sid,
+                            handle=fn_resp.handle,
+                            input_handles=[h_s, h_acc_in, h_l, h_kv, h_w, h_b],
+                            free_handles=free,
+                        )
+                    )
+
+                # Call 1: 4 iterations (eagerly snapshots cross-call invariant identities).
+                bias1 = torch.randn((1, 4, 4), dtype=torch.float32, generator=gen) * 0.1
+                h_acc0 = self._put_tensor(stub, sid, acc_ref)
+                resp1 = _call_loop(0, 4, h_acc0, bias1, free_acc=True)
+                for s in range(4):
+                    kv_ref.index_copy_(2, torch.tensor([s], dtype=torch.int64), acc_ref.unsqueeze(2))
+                    acc_ref = (kv_ref.sum(dim=2) + bias1) @ w_ref
+                want_acc1 = acc_ref.clone()
+
+                # Call 2: zero iterations (cond initially false).
+                bias2 = torch.randn((1, 4, 4), dtype=torch.float32, generator=gen) * 0.1
+                resp2 = _call_loop(4, 4, int(resp1.outputs[1].handle), bias2, free_acc=False)
+
+                # Call 3: 2 steps (4 -> 6) with fresh per-call bias (traces+records CUDA graph).
+                bias3 = torch.randn((1, 4, 4), dtype=torch.float32, generator=gen) * 0.1
+                resp3 = _call_loop(4, 6, int(resp1.outputs[1].handle), bias3, free_acc=False)
+                for s in (4, 5):
+                    kv_ref.index_copy_(2, torch.tensor([s], dtype=torch.int64), acc_ref.unsqueeze(2))
+                    acc_ref = (kv_ref.sum(dim=2) + bias3) @ w_ref
+                want_acc3 = acc_ref.clone()
+
+                # Call 4: 2 steps (6 -> 8) with another fresh per-call bias (replays CUDA graph).
+                bias4 = torch.randn((1, 4, 4), dtype=torch.float32, generator=gen) * 0.1
+                resp4 = _call_loop(6, 8, int(resp3.outputs[1].handle), bias4, free_acc=False)
+                for s in (6, 7):
+                    kv_ref.index_copy_(2, torch.tensor([s], dtype=torch.int64), acc_ref.unsqueeze(2))
+                    acc_ref = (kv_ref.sum(dim=2) + bias4) @ w_ref
+
+                for resp, want_step, want_acc in (
+                    (resp1, 4, want_acc1),
+                    (resp2, 4, want_acc1),
+                    (resp3, 6, want_acc3),
+                    (resp4, 8, acc_ref),
+                ):
+                    torch.testing.assert_close(
+                        self._get_tensor(stub, sid, int(resp.outputs[0].handle)),
+                        torch.tensor([want_step], dtype=torch.int64),
+                    )
+                    torch.testing.assert_close(
+                        self._get_tensor(stub, sid, int(resp.outputs[1].handle)),
+                        want_acc,
+                        atol=1e-4,
+                        rtol=1e-4,
+                    )
+                torch.testing.assert_close(
+                    self._get_tensor(stub, sid, h_kv), kv_ref, atol=1e-4, rtol=1e-4
+                )
                 self.assertEqual(counters["inductor"]["cudagraph_skips"], 0)
             finally:
                 torch.compiler.reset()

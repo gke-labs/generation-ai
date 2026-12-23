@@ -173,9 +173,10 @@ type slotPassState struct {
 
 // newSSAGraph validates provenance, slot bounds, and SSA dominance, then builds
 // an immutable ssaGraph with def-use links and mutation barrier epochs.
+// Requests containing while_loop ops fail closed and pass through untouched.
 func newSSAGraph(req *pb.DefineFunctionRequest) (*ssaGraph, bool) {
 	ops, slotMeta := req.GetOps(), req.GetSlotMeta()
-	if len(ops) == 0 || len(slotMeta) == 0 || slices.Contains(req.GetBoundInputHandles(), 0) || !provenanceValid(req) {
+	if len(ops) == 0 || len(slotMeta) == 0 || hasWhileLoop(ops) || slices.Contains(req.GetBoundInputHandles(), 0) || !provenanceValid(req) {
 		return nil, false
 	}
 	totalInputs := int64(req.GetNumInputs()) + int64(len(req.GetBoundInputHandles()))
@@ -227,6 +228,12 @@ func newSSAGraph(req *pb.DefineFunctionRequest) (*ssaGraph, bool) {
 		g.slots[s].outputCount++
 	}
 	return g, true
+}
+
+func hasWhileLoop(ops []*pb.FunctionOp) bool {
+	return slices.ContainsFunc(ops, func(op *pb.FunctionOp) bool {
+		return op.GetWhileLoop() != nil
+	})
 }
 
 func provenanceValid(req *pb.DefineFunctionRequest) bool {
