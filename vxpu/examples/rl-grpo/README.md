@@ -227,32 +227,40 @@ both GPU and TPU:
 
 ```python
 import torch_vxpu
-from vxpu.models.qwen2_5 import load_qwen2_5_from_hf
+from vxpu.models.generate import WhileLoopGenerator
+from vxpu.models.hf_loader import load_pretrained, save_pretrained
+from vxpu.models.lora import attach_lora, disable_lora, merge_lora
 
 session = torch_vxpu.connect(SERVER, device="cuda", model=MODEL_ID)
-weights = session.load_model_weights(MODEL_ID)
-model = load_qwen2_5_from_hf(weights, config=model_config, device=session.device, dtype=torch.bfloat16)
-rollout_fn = torch.compile(CompiledRollout(model, cache, MAX_NEW_TOKENS, eos_ids), mode=rollout_mode, fullgraph=True)
+loaded = load_pretrained(MODEL_ID, session=session, dtype=torch.bfloat16)
+attach_lora(loaded.model, rank=8, alpha=16.0)
+rollout_gen = WhileLoopGenerator(loaded.model, MAX_NEW_TOKENS, loaded.eos_token_ids, batch_size=GROUP_SIZE, max_cache_len=MAX_CACHE_LEN)
 # ... score XML arithmetic rewards on CPU, run compiled ref/policy/AdamW updates, merge & reload ...
-torch_vxpu.save_model_weights(OUTPUT_ARTIFACT, export_tensors, files=metadata_files)
+merge_lora(loaded.model)
+save_pretrained(loaded.model, OUTPUT_ARTIFACT, session=session, tokenizer=tokenizer, files=loaded.config_files)
 torch_vxpu.disconnect()
 ```
 
 Key architectural pieces showcased in this notebook:
 
-1. **Direct safetensors loading into `vxpu.models.qwen2_5`**: Loads weights
-   directly onto the remote worker via `session.load_model_weights(...)` when
-   `modelstore` is configured, and falls back to standard Hugging Face
-   `.safetensors` files when `modelstore` is absent or a local directory is
-   passed.
-2. **Worker-local `WhileLoop` rollouts**: `CompiledRollout` wraps prefill and
-   autoregressive decoding with `torch._higher_order_ops.while_loop` and pure
-   functional Gumbel-max sampling so an entire rollout batch executes in one
-   `CallFunction` RPC after one-time `DefineFunction` registration, with zero
-   per-token client round-trips (using Inductor CUDA graphs on GPUs and OpenXLA
-   `stablehlo.while` on TPUs).
-3. **Bound invariant handles and compiled autograd**: Static model weights bind
-   once at `DefineFunction` time, while `policy_fn`, `ref_fn`, gradient
+1. **Unified checkpoint loading and saving with `vxpu.models.hf_loader`**:
+   `load_pretrained` hydrates weights directly on the remote worker via
+   `session.load_model_weights(...)` when `modelstore` is configured and falls
+   back to standard Hugging Face `.safetensors` files otherwise, while
+   `save_pretrained` strips tied `lm_head.weight` tensors and publishes merged
+   checkpoints with local fallback.
+2. **Worker-local `WhileLoop` rollouts**: `WhileLoopGenerator` wraps prefill
+   and autoregressive decoding with `torch._higher_order_ops.while_loop` and
+   pure-functional Gumbel-max sampling so an entire rollout batch executes in
+   one `CallFunction` RPC after one-time `DefineFunction` registration, with
+   zero per-token client round-trips (using Inductor CUDA graphs on GPUs and
+   OpenXLA `stablehlo.while` on TPUs). Uniform `MAX_PROMPT_LEN` left-padding
+   shares one fixed-shape compiled rollout graph across baseline eval, every
+   GRPO step, and post-RL eval with zero recompiles.
+3. **Lightweight LoRA and compiled autograd**: `vxpu.models.lora` wraps
+   attention projections with trainable `float32` adapters and provides
+   `disable_lora` for frozen base reference KL evaluation, while static weights
+   bind once at `DefineFunction` time and `policy_fn`, `ref_fn`, gradient
    clipping, and `AdamW.step` compile on the remote worker (`aot_forward` /
    `aot_backward` under Inductor on GPU or OpenXLA on TPU).
 
