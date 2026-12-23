@@ -24,6 +24,7 @@ import (
 
 	"k8s.io/klog/v2"
 
+	planpb "github.com/gke-labs/generation-ai/vxpu/pkg/api/plan/v1alpha1"
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/kernelplan"
 )
@@ -73,6 +74,24 @@ var (
 			opNames:      []string{"aten.topk.default"},
 			matchBounded: matchMoETopKSoftmax,
 		},
+		{
+			name:      fp8BlockLinearRuleName,
+			catalogOp: fp8BlockLinearCatalogOp,
+			opNames:   []string{"aten.linear.default", "aten.mm.default", "aten.addmm.default"},
+			match:     matchFP8BlockLinear,
+		},
+		{
+			name:      fp8BlockIndexedMatvecRuleName,
+			catalogOp: fp8BlockIndexedMatvecCatalogOp,
+			opNames:   []string{"aten.bmm.default"},
+			match:     matchFP8BlockIndexedMatvec,
+		},
+		{
+			name:      fp8BlockGroupedMMRuleName,
+			catalogOp: fp8BlockGroupedMMCatalogOp,
+			opNames:   []string{"aten._grouped_mm.default"},
+			match:     matchFP8BlockGroupedMM,
+		},
 	}
 )
 
@@ -107,7 +126,14 @@ func executorDevice(info *executorInfo) (string, error) {
 
 func catalogOpMaxRows(device, catalogOp string) (maxRows int64, hasMaxRows, supported bool) {
 	cat, err := defaultKernelCatalog()
-	if strings.TrimSpace(device) == "" || err != nil {
+	if err != nil {
+		return 0, false, false
+	}
+	return catalogOpMaxRowsForCatalog(cat, device, catalogOp)
+}
+
+func catalogOpMaxRowsForCatalog(cat *planpb.KernelCatalog, device, catalogOp string) (maxRows int64, hasMaxRows, supported bool) {
+	if cat == nil || strings.TrimSpace(device) == "" {
 		return 0, false, false
 	}
 	target, unbounded := kernelplan.NormalizeDeviceType(device), false
@@ -129,10 +155,14 @@ func catalogOpMaxRows(device, catalogOp string) (maxRows int64, hasMaxRows, supp
 }
 
 func activeRewriteRulesForDevice(device string, rules []ssaRewriteRule) []ssaRewriteRule {
+	return activeRewriteRulesWithLookup(device, rules, catalogOpMaxRows)
+}
+
+func activeRewriteRulesWithLookup(device string, rules []ssaRewriteRule, lookup func(device, catalogOp string) (int64, bool, bool)) []ssaRewriteRule {
 	var active []ssaRewriteRule
 	for _, rule := range rules {
 		if rule.catalogOp != "" {
-			maxRows, hasMaxRows, ok := catalogOpMaxRows(device, rule.catalogOp)
+			maxRows, hasMaxRows, ok := lookup(device, rule.catalogOp)
 			if !ok {
 				continue
 			}

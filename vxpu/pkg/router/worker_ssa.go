@@ -42,18 +42,19 @@ var (
 	// pureOps allowlists pure, deterministic, non-mutating ops. Unlisted ops and
 	// ops carrying an "out" kwarg act as mutation barriers.
 	pureOps = map[string]bool{
-		"aten._softmax.default": true, "aten._to_copy.default": true, "aten.add.Scalar": true,
-		"aten.add.Tensor": true, "aten.addmm.default": true, "aten.alias.default": true,
-		"aten.arange.default": true, "aten.arange.start": true, "aten.arange.start_step": true,
-		"aten.bmm.default": true, "aten.cat.default": true, "aten.clone.default": true,
-		"aten.contiguous.default": true, "aten.cos.default": true, "aten.detach.default": true,
-		"aten.div.Scalar": true, "aten.div.Tensor": true, "aten.div.Tensor_mode": true,
-		"aten.embedding.default": true, "aten.expand.default": true, "aten.ge.Tensor": true,
-		"aten.gelu.default": true, "aten.index.Tensor": true, "aten.index_select.default": true,
-		"aten.layer_norm.default": true, "aten.le.Tensor": true, "aten.linear.default": true,
-		"aten.mean.dim": true, "aten.mm.default": true, "aten.mul.Scalar": true,
-		"aten.mul.Tensor": true, "aten.neg.default": true, "aten.permute.default": true,
-		"aten.pow.Tensor_Scalar": true, "aten.relu.default": true, "aten.reshape.default": true,
+		"aten._grouped_mm.default": true, "aten._softmax.default": true, "aten._to_copy.default": true,
+		"aten._unsafe_view.default": true, "aten.add.Scalar": true, "aten.add.Tensor": true,
+		"aten.addmm.default": true, "aten.alias.default": true, "aten.arange.default": true,
+		"aten.arange.start": true, "aten.arange.start_step": true, "aten.bmm.default": true,
+		"aten.cat.default": true, "aten.clone.default": true, "aten.contiguous.default": true,
+		"aten.cos.default": true, "aten.detach.default": true, "aten.div.Scalar": true,
+		"aten.div.Tensor": true, "aten.div.Tensor_mode": true, "aten.embedding.default": true,
+		"aten.expand.default": true, "aten.ge.Tensor": true, "aten.gelu.default": true,
+		"aten.index.Tensor": true, "aten.index_select.default": true, "aten.layer_norm.default": true,
+		"aten.le.Tensor": true, "aten.linear.default": true, "aten.mean.dim": true,
+		"aten.mm.default": true, "aten.mul.Scalar": true, "aten.mul.Tensor": true,
+		"aten.neg.default": true, "aten.permute.default": true, "aten.pow.Tensor_Scalar": true,
+		"aten.relu.default": true, "aten.repeat_interleave.self_int": true, "aten.reshape.default": true,
 		"aten.rms_norm.default": true, "aten.rsqrt.default": true,
 		"aten.scaled_dot_product_attention.default": true, "aten.sigmoid.default": true,
 		"aten.silu.default": true, "aten.sin.default": true, "aten.slice.Tensor": true,
@@ -62,8 +63,10 @@ var (
 		"aten.sum.dim_IntList": true, "aten.t.default": true, "aten.to.dtype": true,
 		"aten.to.dtype_layout": true, "aten.topk.default": true, "aten.transpose.int": true,
 		"aten.unsqueeze.default": true, "aten.view.default": true,
-		"vxpu.fused_add_rmsnorm.default": true, "vxpu.fused_qk_norm_rope.default": true,
-		"vxpu.gqa_attention.default": true, "vxpu.moe_topk_softmax.default": true,
+		"vxpu.fp8_block_grouped_mm.default": true, "vxpu.fp8_block_indexed_matvec.default": true,
+		"vxpu.fp8_block_linear.default": true, "vxpu.fused_add_rmsnorm.default": true,
+		"vxpu.fused_qk_norm_rope.default": true, "vxpu.gqa_attention.default": true,
+		"vxpu.moe_topk_softmax.default": true,
 	}
 
 	// alwaysAliasOps lists pure ops that always share storage with arg 0 and never copy.
@@ -258,7 +261,8 @@ func isMayAliasOp(op *pb.FunctionOp) bool {
 		return false
 	}
 	n := op.GetOp()
-	return alwaysAliasOps[n] || n == "aten.contiguous.default" || n == "aten.reshape.default" || n == "aten.to.dtype" || n == "aten.to.dtype_layout"
+	return alwaysAliasOps[n] || n == "aten._unsafe_view.default" || n == "aten.contiguous.default" ||
+		n == "aten.reshape.default" || n == "aten.to.dtype" || n == "aten.to.dtype_layout"
 }
 
 func (g *ssaGraph) mayAliasNode(n *ssaNode) bool {
@@ -456,6 +460,16 @@ func (rw *ssaRewrite) replaceIndex(oldSlot uint32) int {
 	return slices.IndexFunc(rw.replacements, func(r slotReplacement) bool { return r.oldSlot == oldSlot })
 }
 
+func (rw *ssaRewrite) opDefining(slot uint32) *pb.FunctionOp {
+	for _, spec := range rw.ops {
+		n := uint32(max(int(spec.op.GetUnpackOutputs()), 1))
+		if slot >= spec.tempStart && slot < spec.tempStart+n {
+			return spec.op
+		}
+	}
+	return nil
+}
+
 func (g *ssaGraph) validateRewrite(rw *ssaRewrite) bool {
 	if rw == nil || rw.anchor == nil || !rw.anchor.pure || len(rw.replacements) == 0 {
 		return false
@@ -513,11 +527,39 @@ func (g *ssaGraph) validateReplacements(rw *ssaRewrite, existingSlots uint32, ep
 			}
 			preservesAlias = g.alwaysAliases(r.oldSlot, r.newSlot)
 		}
-		if (g.mayAliasNode(prod) || r.newSlot < existingSlots || targetCount[r.newSlot] > 1) && !preservesAlias && !g.safeToBreakAlias(r.oldSlot, rw) {
+		if (g.mayAliasNode(prod) || r.newSlot < existingSlots || targetCount[r.newSlot] > 1) && !preservesAlias &&
+			!g.safeToBreakAlias(r.oldSlot, rw) &&
+			(targetCount[r.newSlot] != 1 || !g.isolatedAliasOfFresh(r.oldSlot, r.newSlot, existingSlots, rw, epoch)) {
 			return false
 		}
 	}
 	return true
+}
+
+func (g *ssaGraph) isolatedAliasOfFresh(oldSlot, newSlot, existingSlots uint32, rw *ssaRewrite, epoch int) bool {
+	if newSlot < existingSlots {
+		return false
+	}
+	if newOp := rw.opDefining(newSlot); newOp == nil || !isPureOp(newOp) || isMayAliasOp(newOp) {
+		return false
+	}
+	for cur := oldSlot; ; {
+		p := g.producer(cur)
+		if p == nil || !p.pure || p.barrierEpoch != epoch || p.op.GetUnpackOutputs() != 0 {
+			return false
+		}
+		if !g.mayAliasNode(p) {
+			return true
+		}
+		src, ok := firstSlotArg(p.op)
+		if !ok || src < g.numInputs || g.isGraphOutput(src) || slices.Contains(rw.extReads, src) {
+			return false
+		}
+		if len(g.slots[src].uses) != 1 || g.slots[src].uses[0] != p.idx {
+			return false
+		}
+		cur = src
+	}
 }
 
 func (g *ssaGraph) safeToBreakAlias(slot uint32, rw *ssaRewrite) bool {
