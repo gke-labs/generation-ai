@@ -43,35 +43,72 @@ var (
 	// ops carrying an "out" kwarg act as mutation barriers. Self-registered rewrite
 	// rules add the pure ops they produce through ssaRewriteRule.pureOps.
 	pureOps = map[string]bool{
-		"aten._grouped_mm.default": true, "aten._softmax.default": true, "aten._to_copy.default": true,
-		"aten._unsafe_view.default": true, "aten.add.Scalar": true, "aten.add.Tensor": true,
-		"aten.addmm.default": true, "aten.alias.default": true, "aten.arange.default": true,
-		"aten.arange.start": true, "aten.arange.start_step": true, "aten.bmm.default": true,
-		"aten.cat.default": true, "aten.clone.default": true, "aten.contiguous.default": true,
-		"aten.cos.default": true, "aten.detach.default": true, "aten.div.Scalar": true,
-		"aten.div.Tensor": true, "aten.div.Tensor_mode": true, "aten.embedding.default": true,
-		"aten.expand.default": true, "aten.ge.Tensor": true, "aten.gelu.default": true,
-		"aten.index.Tensor": true, "aten.index_select.default": true, "aten.layer_norm.default": true,
-		"aten.le.Tensor": true, "aten.linear.default": true, "aten.mean.dim": true,
-		"aten.mm.default": true, "aten.mul.Scalar": true, "aten.mul.Tensor": true,
-		"aten.neg.default": true, "aten.permute.default": true, "aten.pow.Tensor_Scalar": true,
-		"aten.relu.default": true, "aten.repeat_interleave.self_int": true, "aten.reshape.default": true,
-		"aten.rms_norm.default": true, "aten.rsqrt.default": true,
-		"aten.scaled_dot_product_attention.default": true, "aten.sigmoid.default": true,
-		"aten.silu.default": true, "aten.sin.default": true, "aten.slice.Tensor": true,
-		"aten.softmax.int": true, "aten.sqrt.default": true, "aten.squeeze.default": true,
-		"aten.squeeze.dim": true, "aten.squeeze.dims": true, "aten.sub.Tensor": true,
-		"aten.sum.dim_IntList": true, "aten.t.default": true, "aten.to.dtype": true,
+		"aten._grouped_mm.default": true, "aten._reshape_alias.default": true, "aten._softmax.default": true,
+		"aten._to_copy.default": true, "aten._unsafe_view.default": true, "aten.abs.default": true,
+		"aten.add.Scalar": true, "aten.add.Tensor": true, "aten.addmm.default": true,
+		"aten.alias.default": true, "aten.all.default": true, "aten.all.dim": true,
+		"aten.amax.default": true, "aten.amin.default": true, "aten.any.default": true,
+		"aten.any.dim": true, "aten.arange.default": true, "aten.arange.start": true,
+		"aten.arange.start_step": true, "aten.argmax.default": true, "aten.argmin.default": true,
+		"aten.as_strided.default": true, "aten.bitwise_and.Scalar": true, "aten.bitwise_and.Tensor": true,
+		"aten.bitwise_not.default": true, "aten.bitwise_or.Scalar": true, "aten.bitwise_or.Tensor": true,
+		"aten.bitwise_xor.Scalar": true, "aten.bitwise_xor.Tensor": true, "aten.bmm.default": true,
+		"aten.cat.default": true, "aten.chunk.default": true, "aten.clamp.default": true,
+		"aten.clamp_max.default": true, "aten.clamp_min.default": true, "aten.clone.default": true,
+		"aten.constant_pad_nd.default": true, "aten.contiguous.default": true, "aten.convolution.default": true,
+		"aten.cos.default": true, "aten.cummax.default": true, "aten.cumsum.default": true,
+		"aten.detach.default": true, "aten.diagonal.default": true, "aten.div.Scalar": true,
+		"aten.div.Scalar_mode": true, "aten.div.Tensor": true, "aten.div.Tensor_mode": true,
+		"aten.embedding.default": true, "aten.eq.Scalar": true, "aten.eq.Tensor": true,
+		"aten.exp.default": true, "aten.expand.default": true, "aten.expand_as.default": true,
+		"aten.flatten.using_ints": true, "aten.floor_divide.Scalar": true, "aten.floor_divide.default": true,
+		"aten.full.default": true, "aten.full_like.default": true, "aten.gather.default": true,
+		"aten.ge.Scalar": true, "aten.ge.Tensor": true, "aten.gelu.default": true,
+		"aten.gt.Scalar": true, "aten.gt.Tensor": true, "aten.index.Tensor": true,
+		"aten.index_add.default": true, "aten.index_select.default": true, "aten.layer_norm.default": true,
+		"aten.le.Scalar": true, "aten.le.Tensor": true, "aten.linalg_solve_triangular.default": true,
+		"aten.linear.default": true, "aten.log.default": true, "aten.logical_and.default": true,
+		"aten.logical_not.default": true, "aten.logical_or.default": true, "aten.lt.Scalar": true,
+		"aten.lt.Tensor": true, "aten.masked_fill.Scalar": true, "aten.masked_fill.Tensor": true,
+		"aten.matmul.default": true, "aten.max.default": true, "aten.max.dim": true,
+		"aten.mean.default": true, "aten.mean.dim": true, "aten.min.default": true,
+		"aten.min.dim": true, "aten.mm.default": true, "aten.movedim.int": true,
+		"aten.mul.Scalar": true, "aten.mul.Tensor": true, "aten.narrow.default": true,
+		"aten.ne.Scalar": true, "aten.ne.Tensor": true, "aten.neg.default": true,
+		"aten.new_full.default": true, "aten.new_ones.default": true, "aten.new_zeros.default": true,
+		"aten.ones.default": true, "aten.ones_like.default": true, "aten.permute.default": true,
+		"aten.pow.Tensor_Scalar": true, "aten.pow.Tensor_Tensor": true, "aten.prod.default": true,
+		"aten.prod.dim_int": true, "aten.reciprocal.default": true, "aten.relu.default": true,
+		"aten.remainder.Scalar": true, "aten.remainder.Tensor": true, "aten.repeat.default": true,
+		"aten.repeat_interleave.self_int": true, "aten.reshape.default": true, "aten.rms_norm.default": true,
+		"aten.rsqrt.default": true, "aten.rsub.Scalar": true, "aten.rsub.Tensor": true,
+		"aten.scalar_tensor.default": true, "aten.scaled_dot_product_attention.default": true,
+		"aten.scatter.src": true, "aten.scatter.value": true, "aten.select.int": true,
+		"aten.sigmoid.default": true, "aten.sign.default": true, "aten.silu.default": true,
+		"aten.sin.default": true, "aten.slice.Tensor": true, "aten.softmax.int": true,
+		"aten.softplus.default": true, "aten.split.Tensor": true, "aten.split_with_sizes.default": true,
+		"aten.sqrt.default": true, "aten.squeeze.default": true, "aten.squeeze.dim": true,
+		"aten.squeeze.dims": true, "aten.stack.default": true, "aten.sub.Scalar": true,
+		"aten.sub.Tensor": true, "aten.sum.default": true, "aten.sum.dim_IntList": true,
+		"aten.t.default": true, "aten.tanh.default": true, "aten.to.dtype": true,
 		"aten.to.dtype_layout": true, "aten.topk.default": true, "aten.transpose.int": true,
-		"aten.unsqueeze.default": true, "aten.view.default": true,
+		"aten.tril.default": true, "aten.triu.default": true, "aten.unbind.int": true,
+		"aten.unflatten.int": true, "aten.unsqueeze.default": true, "aten.view.default": true,
+		"aten.view.dtype": true, "aten.view_as.default": true, "aten.where.self": true,
+		"aten.zeros.default": true, "aten.zeros_like.default": true,
 	}
 
 	// alwaysAliasOps lists pure ops that always share storage with arg 0 and never copy.
 	alwaysAliasOps = map[string]bool{
-		"aten.alias.default": true, "aten.detach.default": true, "aten.expand.default": true,
-		"aten.permute.default": true, "aten.slice.Tensor": true, "aten.squeeze.default": true,
-		"aten.squeeze.dim": true, "aten.squeeze.dims": true, "aten.t.default": true,
-		"aten.transpose.int": true, "aten.unsqueeze.default": true, "aten.view.default": true,
+		"aten._reshape_alias.default": true, "aten.alias.default": true, "aten.as_strided.default": true,
+		"aten.chunk.default": true, "aten.detach.default": true, "aten.diagonal.default": true,
+		"aten.expand.default": true, "aten.expand_as.default": true, "aten.movedim.int": true,
+		"aten.narrow.default": true, "aten.permute.default": true, "aten.select.int": true,
+		"aten.slice.Tensor": true, "aten.split.Tensor": true, "aten.split_with_sizes.default": true,
+		"aten.squeeze.default": true, "aten.squeeze.dim": true, "aten.squeeze.dims": true,
+		"aten.t.default": true, "aten.transpose.int": true, "aten.unbind.int": true,
+		"aten.unflatten.int": true, "aten.unsqueeze.default": true, "aten.view.default": true,
+		"aten.view.dtype": true, "aten.view_as.default": true,
 	}
 
 	pureCastKwargs = map[string]bool{"dtype": true, "non_blocking": true, "copy": true, "memory_format": true}
@@ -271,7 +308,7 @@ func isMayAliasOp(op *pb.FunctionOp) bool {
 	}
 	n := op.GetOp()
 	return alwaysAliasOps[n] || n == "aten._unsafe_view.default" || n == "aten.contiguous.default" ||
-		n == "aten.reshape.default" || n == "aten.to.dtype" || n == "aten.to.dtype_layout"
+		n == "aten.flatten.using_ints" || n == "aten.reshape.default" || n == "aten.to.dtype" || n == "aten.to.dtype_layout"
 }
 
 func (g *ssaGraph) mayAliasNode(n *ssaNode) bool {
@@ -367,7 +404,7 @@ func (g *ssaGraph) matchTransparentStep(op *pb.FunctionOp, cur uint32, mode ssaP
 	}
 	if mode&peelViews != 0 {
 		n := op.GetOp()
-		if alwaysAliasOps[n] || n == "aten.contiguous.default" || n == "aten.reshape.default" {
+		if alwaysAliasOps[n] || n == "aten.contiguous.default" || n == "aten.flatten.using_ints" || n == "aten.reshape.default" {
 			return firstSlotArg(op)
 		}
 	}
@@ -586,9 +623,13 @@ func (g *ssaGraph) safeToBreakAlias(slot uint32, rw *ssaRewrite) bool {
 			if !u.pure || u.barrierEpoch != rw.anchor.barrierEpoch {
 				return false
 			}
-			if g.mayAliasNode(u) && len(u.outputs) > 0 && !seen[u.outputs[0]] {
-				seen[u.outputs[0]] = true
-				queue = append(queue, u.outputs[0])
+			if g.mayAliasNode(u) {
+				for _, out := range u.outputs {
+					if !seen[out] {
+						seen[out] = true
+						queue = append(queue, out)
+					}
+				}
 			}
 		}
 	}

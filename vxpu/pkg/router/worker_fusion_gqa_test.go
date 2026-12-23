@@ -50,6 +50,17 @@ func (b *gqaGraphBuilder) op(name string, meta *pb.SlotMeta, args []*pb.OpArg, k
 	return slot
 }
 
+func (b *gqaGraphBuilder) opMulti(name string, metas []*pb.SlotMeta, args []*pb.OpArg, kwargs ...*pb.NamedOpArg) []uint32 {
+	start := uint32(len(b.req.SlotMeta))
+	b.req.Ops = append(b.req.Ops, &pb.FunctionOp{Op: name, UnpackOutputs: uint32(len(metas)), Args: args, Kwargs: kwargs})
+	b.req.SlotMeta = append(b.req.SlotMeta, metas...)
+	outs := make([]uint32, len(metas))
+	for i := range outs {
+		outs[i] = start + uint32(i)
+	}
+	return outs
+}
+
 func (b *gqaGraphBuilder) causalMask(cp uint32, m, sMax int64) uint32 {
 	pos := b.op("aten.arange.default", testSlotMeta("int64", sMax), []*pb.OpArg{intArg(sMax)}, &pb.NamedOpArg{Name: "device", Value: devArg("cuda:0")})
 	pos2 := b.op("aten.unsqueeze.default", testSlotMeta("int64", 1, sMax), []*pb.OpArg{slotArg(pos), intArg(0)})
@@ -246,6 +257,46 @@ func TestRewriteDefineFunction_GQAAttention_AcrossKVUpdateBarriers(t *testing.T)
 		gotMixed.GetOps()[12].GetOp() != "aten.scaled_dot_product_attention.default" {
 		t.Fatalf("mixed layers: fused=%d len(Ops)=%d", fusedMixed, len(gotMixed.GetOps()))
 	}
+
+	// Intervening RoPE split.Tensor (from chunk(2, dim=-1)) and select.int must not create barriers.
+	b := newGQAGraphBuilder("decode_rope_split_and_select")
+	qRaw := b.input("bfloat16", 1, 16, 1, 64)
+	cos, sin := b.input("bfloat16", 1, 1, 1, 64), b.input("bfloat16", 1, 1, 1, 64)
+	kCache, vCache := b.input("bfloat16", 1, 4, 1024, 64), b.input("bfloat16", 1, 4, 1024, 64)
+	kNew, vNew := b.input("bfloat16", 1, 4, 1, 64), b.input("bfloat16", 1, 4, 1, 64)
+	cp := b.input("int64", 1)
+	mask := b.causalMask(cp, 1, 1024)
+	halfMeta := testSlotMeta("bfloat16", 1, 16, 1, 32)
+	qHalves := b.opMulti("aten.split.Tensor", []*pb.SlotMeta{halfMeta, halfMeta}, []*pb.OpArg{slotArg(qRaw), intArg(32), intArg(-1)})
+	negQ2 := b.op("aten.neg.default", halfMeta, []*pb.OpArg{slotArg(qHalves[1])})
+	qRot := b.op("aten.cat.default", testSlotMeta("bfloat16", 1, 16, 1, 64), []*pb.OpArg{seqArg(slotArg(negQ2), slotArg(qHalves[0])), intArg(-1)})
+	qCos := b.op("aten.mul.Tensor", testSlotMeta("bfloat16", 1, 16, 1, 64), []*pb.OpArg{slotArg(qRaw), slotArg(cos)})
+	qSin := b.op("aten.mul.Tensor", testSlotMeta("bfloat16", 1, 16, 1, 64), []*pb.OpArg{slotArg(qRot), slotArg(sin)})
+	q := b.op("aten.add.Tensor", testSlotMeta("bfloat16", 1, 16, 1, 64), []*pb.OpArg{slotArg(qCos), slotArg(qSin)})
+	_ = b.op("aten.select.int", testSlotMeta("bfloat16", 16, 1, 64), []*pb.OpArg{slotArg(q), intArg(0), intArg(0)})
+	b.op("aten.index_copy_.default", testSlotMeta("bfloat16", 1, 4, 1024, 64), []*pb.OpArg{slotArg(kCache), intArg(2), slotArg(cp), slotArg(kNew)})
+	b.op("aten.index_copy_.default", testSlotMeta("bfloat16", 1, 4, 1024, 64), []*pb.OpArg{slotArg(vCache), intArg(2), slotArg(cp), slotArg(vNew)})
+	attnOut := b.op("aten.scaled_dot_product_attention.default", testSlotMeta("bfloat16", 1, 16, 1, 64),
+		[]*pb.OpArg{slotArg(q), slotArg(kCache), slotArg(vCache), slotArg(mask)}, &pb.NamedOpArg{Name: "enable_gqa", Value: boolArg(true)})
+	last := b.op("aten.select.int", testSlotMeta("bfloat16", 1, 16, 64), []*pb.OpArg{slotArg(attnOut), intArg(2), intArg(-1)})
+	top := b.op("aten.argmax.default", testSlotMeta("int64", 1, 16), []*pb.OpArg{slotArg(last), intArg(-1)})
+
+	gotRoPE, fusedRoPE := rewriteDefineFunction(b.build(top), "cuda:0")
+	if fusedRoPE != 1 {
+		t.Fatalf("rope split+select: fused=%d ops=%v, want 1", fusedRoPE, gotRoPE.GetOps())
+	}
+	var gqaCount int
+	for _, op := range gotRoPE.GetOps() {
+		if op.GetOp() == gqaAttentionWorkerOp {
+			gqaCount++
+		}
+		if op.GetOp() == "aten.scaled_dot_product_attention.default" {
+			t.Fatalf("unexpected unrewritten SDPA in %v", gotRoPE.GetOps())
+		}
+	}
+	if gqaCount != 1 {
+		t.Fatalf("gqa_attention count = %d, want 1", gqaCount)
+	}
 }
 
 func TestRewriteDefineFunction_GQAAttention_SoundRejections(t *testing.T) {
@@ -405,6 +456,37 @@ func TestRewriteDefineFunction_GQAAttention_SoundRejections(t *testing.T) {
 			q, k, v, cp := b.input("bfloat16", 1, 32, 1, 128), b.input("bfloat16", 1, 4, 2048, 128), b.input("bfloat16", 1, 4, 2048, 128), b.input("int64", 1)
 			m := b.causalMask(cp, 1, 2048)
 			b.op("aten.fill_.Scalar", testSlotMeta("bool", 1, 1, 1, 2048), []*pb.OpArg{slotArg(m), boolArg(true)})
+			out := b.op("aten.scaled_dot_product_attention.default", testSlotMeta("bfloat16", 1, 32, 1, 128),
+				[]*pb.OpArg{slotArg(q), slotArg(k), slotArg(v), slotArg(m)}, &pb.NamedOpArg{Name: "enable_gqa", Value: boolArg(true)})
+			return b.build(out)
+		}},
+		{"intervening mutation to select.int view of cache_position", "cuda:0", func() *pb.DefineFunctionRequest {
+			b := newGQAGraphBuilder("mut_cp_select_view")
+			q, k, v, cp := b.input("bfloat16", 1, 32, 1, 128), b.input("bfloat16", 1, 4, 2048, 128), b.input("bfloat16", 1, 4, 2048, 128), b.input("int64", 1)
+			m := b.causalMask(cp, 1, 2048)
+			cpView := b.op("aten.select.int", testSlotMeta("int64"), []*pb.OpArg{slotArg(cp), intArg(0), intArg(0)})
+			b.op("aten.fill_.Scalar", testSlotMeta("int64"), []*pb.OpArg{slotArg(cpView), intArg(0)})
+			out := b.op("aten.scaled_dot_product_attention.default", testSlotMeta("bfloat16", 1, 32, 1, 128),
+				[]*pb.OpArg{slotArg(q), slotArg(k), slotArg(v), slotArg(m)}, &pb.NamedOpArg{Name: "enable_gqa", Value: boolArg(true)})
+			return b.build(out)
+		}},
+		{"intervening mutation to split.Tensor view of cache_position", "cuda:0", func() *pb.DefineFunctionRequest {
+			b := newGQAGraphBuilder("mut_cp_split_view")
+			q, k, v, cp := b.input("bfloat16", 1, 32, 2, 128), b.input("bfloat16", 1, 4, 2048, 128), b.input("bfloat16", 1, 4, 2048, 128), b.input("int64", 2)
+			m := b.causalMask(cp, 2, 2048)
+			cpParts := b.opMulti("aten.split.Tensor", []*pb.SlotMeta{testSlotMeta("int64", 1), testSlotMeta("int64", 1)}, []*pb.OpArg{slotArg(cp), intArg(1), intArg(0)})
+			b.op("aten.fill_.Scalar", testSlotMeta("int64", 1), []*pb.OpArg{slotArg(cpParts[1]), intArg(0)})
+			out := b.op("aten.scaled_dot_product_attention.default", testSlotMeta("bfloat16", 1, 32, 2, 128),
+				[]*pb.OpArg{slotArg(q), slotArg(k), slotArg(v), slotArg(m)}, &pb.NamedOpArg{Name: "enable_gqa", Value: boolArg(true)})
+			return b.build(out)
+		}},
+		{"intervening mutation to split.Tensor view of mask", "cuda:0", func() *pb.DefineFunctionRequest {
+			b := newGQAGraphBuilder("mut_mask_split_view")
+			q, k, v, cp := b.input("bfloat16", 1, 32, 1, 128), b.input("bfloat16", 1, 4, 2048, 128), b.input("bfloat16", 1, 4, 2048, 128), b.input("int64", 1)
+			m := b.causalMask(cp, 1, 2048)
+			half := testSlotMeta("bool", 1, 1, 1, 1024)
+			mParts := b.opMulti("aten.split.Tensor", []*pb.SlotMeta{half, half}, []*pb.OpArg{slotArg(m), intArg(1024), intArg(-1)})
+			b.op("aten.fill_.Scalar", half, []*pb.OpArg{slotArg(mParts[1]), boolArg(true)})
 			out := b.op("aten.scaled_dot_product_attention.default", testSlotMeta("bfloat16", 1, 32, 1, 128),
 				[]*pb.OpArg{slotArg(q), slotArg(k), slotArg(v), slotArg(m)}, &pb.NamedOpArg{Name: "enable_gqa", Value: boolArg(true)})
 			return b.build(out)
