@@ -1,0 +1,28 @@
+{
+  "bodies": [
+    {
+      "op": "vxpu::hc_sinkhorn",
+      "name": "gpu-triton",
+      "devices": [
+        "cuda"
+      ],
+      "numerics": "rounding",
+      "lowerable": true,
+      "kind": "SITE_KIND_ATTENTION",
+      "condition": {
+        "require_sinkhorn_supported": true
+      }
+    },
+    {
+      "op": "vxpu::hc_sinkhorn",
+      "name": "reference",
+      "devices": [
+        "cpu",
+        "cuda",
+        "tpu"
+      ],
+      "numerics": "bit-identical",
+      "kind": "SITE_KIND_ATTENTION"
+    }
+  ]
+}

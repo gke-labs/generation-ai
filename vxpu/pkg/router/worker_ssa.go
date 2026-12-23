@@ -80,7 +80,7 @@ var (
 type ssaRewriteRule struct {
 	// name identifies this rewrite rule in trace summaries and diagnostics.
 	name string
-	// catalogOp names the kernel_catalog.json op required on the target device, or empty.
+	// catalogOp names the kernel catalog op required on the target device, or empty.
 	catalogOp string
 	// opNames restricts match calls to listed ops, or empty for all pure ops.
 	opNames []string

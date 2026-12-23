@@ -163,8 +163,7 @@ class LowerTest(unittest.TestCase):
 
     def test_kernel_digest_covers_lowerable_int4_modules(self) -> None:
         """Verifies kernel_digest covers every lowerable kernel module discovered under vxpu.kernels."""
-        catalog = plan_pb2.KernelCatalog()
-        json_format.Parse(plan._default_catalog_path().read_text(encoding="utf-8"), catalog)
+        catalog = plan.read_catalog_dir(plan._default_catalog_path())
         lowerable_bodies = {(body.op, body.name) for body in catalog.bodies if body.lowerable}
 
         kernels_dir = os.path.join(os.path.dirname(__file__), "kernels")
@@ -407,24 +406,20 @@ def throwaway_test_cand(x: torch.Tensor, weight: torch.Tensor, scale: torch.Tens
             self.assertEqual(go_sites, py_seg["sites"])
 
     def test_checked_in_kernel_catalog_fixture(self):
+        from pathlib import Path
         from . import plan
         from google.protobuf import json_format
 
-        fixture_path = os.path.normpath(
-            os.path.join(os.path.dirname(__file__), "..", "..", "pkg", "kernelplan", "catalog", "kernel_catalog.json")
-        )
-        if not os.path.exists(fixture_path):
-            self.skipTest(f"kernel catalog fixture not found at {fixture_path}")
+        fixture_dir = Path(__file__).resolve().parent.parent.parent / "pkg" / "kernelplan" / "catalog"
+        if not fixture_dir.is_dir():
+            self.skipTest(f"kernel catalog fixture directory not found at {fixture_dir}")
 
-        with open(fixture_path, "r", encoding="utf-8") as f:
-            expected = plan_pb2.KernelCatalog()
-            json_format.Parse(f.read(), expected)
-
+        expected = plan.read_catalog_dir(fixture_dir)
         current = plan.build_catalog()
         self.assertEqual(
             json_format.MessageToDict(current),
             json_format.MessageToDict(expected),
-            "registered Python implementations do not match vxpu/pkg/kernelplan/catalog/kernel_catalog.json; "
+            "registered Python implementations do not match vxpu/pkg/kernelplan/catalog/; "
             "ensure every catalog entry has a bound Python implementation and vice versa",
         )
 

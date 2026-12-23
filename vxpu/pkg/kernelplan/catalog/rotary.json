@@ -1,0 +1,25 @@
+{
+  "bodies": [
+    {
+      "op": "vxpu::rotary",
+      "name": "gpu-triton",
+      "devices": [
+        "cuda"
+      ],
+      "numerics": "rounding",
+      "lowerable": true,
+      "kind": "SITE_KIND_ATTENTION"
+    },
+    {
+      "op": "vxpu::rotary",
+      "name": "reference",
+      "devices": [
+        "cpu",
+        "cuda",
+        "tpu"
+      ],
+      "numerics": "bit-identical",
+      "kind": "SITE_KIND_ATTENTION"
+    }
+  ]
+}

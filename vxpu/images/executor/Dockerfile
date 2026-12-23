@@ -14,7 +14,7 @@
 
 # Multi-stage executor build:
 #   --target runtime  builds vxpu-runtime (Python, torch, CUDA toolkit, transformers, deepseek_v41)
-#   --target agent    builds vxpu-agent (lightweight scratch overlay with /bin/vxpu-agent, /python/vxpu/, /python/torch_vxpu/, kernel_catalog.json)
+#   --target agent    builds vxpu-agent (lightweight scratch overlay with /bin/vxpu-agent, /python/vxpu/, /python/torch_vxpu/, kernel_catalog/)
 #   default target    builds the combined single-image executor for dev and CI
 
 FROM python:3.13-slim AS runtime
@@ -106,7 +106,7 @@ FROM scratch AS agent
 COPY --from=agent-builder /app/vxpu-agent /bin/vxpu-agent
 COPY vxpu/python/vxpu/ /python/vxpu/
 COPY vxpu/python/torch_vxpu/ /python/torch_vxpu/
-COPY vxpu/pkg/kernelplan/catalog/kernel_catalog.json /python/vxpu/kernel_catalog.json
+COPY vxpu/pkg/kernelplan/catalog/ /python/vxpu/kernel_catalog/
 ENTRYPOINT ["/bin/vxpu-agent"]
 
 FROM runtime AS executor

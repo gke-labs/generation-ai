@@ -79,7 +79,7 @@ as this:
     - **Vertical-slice optimization PRs**: Once the shared rewrite engine is in place, prefer shipping a new optimization as one focused PR. Include the declarative rewrite rule, its optional custom op or kernel, and both correctness and performance evidence. Avoid splitting a single optimization into disconnected PRs that cannot show a standalone benchmark win.
     - Well-structured commits (see Commit Messages and PR Descriptions below).
     - Reference issues in the commit body.
-    - **Design changes in vxpu**: Update `vxpu/docs/design.md` in the same PR for architecture, protocol, and system design changes. GitHub issues hold the backlog, and the design itself lives in the repo. Do not use `vxpu/docs/design.md` as an inventory of individual specialized ops or rewrite rules. Document individual ops and rewrite rules in `vxpu/pkg/kernelplan/catalog/kernel_catalog.json`, `vxpu/python/vxpu/ops.py`, and their kernel or rule modules.
+    - **Design changes in vxpu**: Update `vxpu/docs/design.md` in the same PR for architecture, protocol, and system design changes. GitHub issues hold the backlog, and the design itself lives in the repo. Do not use `vxpu/docs/design.md` as an inventory of individual specialized ops or rewrite rules. Document individual ops and rewrite rules in `vxpu/pkg/kernelplan/catalog/`, `vxpu/python/vxpu/ops.py`, and their kernel or rule modules.
     - **Binary Files**: Do not check in binary files or large data files into the repository. Agents MUST confirm they have not checked in any binaries before sending a PR!
 
 ### Commit Messages and PR Descriptions

@@ -21,12 +21,14 @@ import (
 	"context"
 	"crypto/md5"
 	"crypto/sha256"
-	_ "embed"
+	"embed"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -501,25 +503,93 @@ func ReadKernelRecord(path string) (*planpb.KernelRecord, error) {
 	return &kr, nil
 }
 
-// ReadKernelCatalog reads and unmarshals a KernelCatalog from a binary or JSON file.
-func ReadKernelCatalog(path string) (*planpb.KernelCatalog, error) {
+func validateKernelCatalog(cat *planpb.KernelCatalog) error {
+	seen := make(map[opBodyKey]bool, len(cat.Bodies))
+	kindByOp := make(map[string]planpb.SiteKind)
+	for _, b := range cat.Bodies {
+		if b.Op == "" || b.Name == "" {
+			return fmt.Errorf("kernel catalog: body requires op and name")
+		}
+		k := opBodyKey{op: b.Op, body: b.Name}
+		if seen[k] {
+			return fmt.Errorf("kernel catalog: duplicate body (%q, %q)", b.Op, b.Name)
+		}
+		seen[k] = true
+		if b.Kind != planpb.SiteKind_SITE_KIND_UNSPECIFIED {
+			if prev, ok := kindByOp[b.Op]; ok && prev != b.Kind {
+				return fmt.Errorf("kernel catalog: conflicting SiteKind for %q (%v vs %v)", b.Op, prev, b.Kind)
+			}
+			kindByOp[b.Op] = b.Kind
+		}
+	}
+	return nil
+}
+
+func readKernelCatalogFS(fsys fs.FS, dir string) (*planpb.KernelCatalog, error) {
+	entries, err := fs.ReadDir(fsys, dir)
+	if err != nil {
+		return nil, err
+	}
 	var cat planpb.KernelCatalog
-	if err := ReadDocument(path, &cat); err != nil {
-		return nil, fmt.Errorf("read kernel catalog: %w", err)
+	jsonCount := 0
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(strings.ToLower(entry.Name()), ".json") {
+			continue
+		}
+		data, err := fs.ReadFile(fsys, path.Join(dir, entry.Name()))
+		if err != nil {
+			return nil, fmt.Errorf("read %s: %w", entry.Name(), err)
+		}
+		var part planpb.KernelCatalog
+		if err := (protojson.UnmarshalOptions{DiscardUnknown: false}).Unmarshal(data, &part); err != nil {
+			return nil, fmt.Errorf("unmarshal %s as JSON: %w", entry.Name(), err)
+		}
+		cat.Bodies = append(cat.Bodies, part.Bodies...)
+		jsonCount++
+	}
+	if jsonCount == 0 {
+		return nil, fmt.Errorf("no .json files found in catalog directory")
+	}
+	if err := validateKernelCatalog(&cat); err != nil {
+		return nil, err
 	}
 	return &cat, nil
 }
 
-//go:embed catalog/kernel_catalog.json
-var defaultKernelCatalogJSON []byte
+// ReadKernelCatalog reads and unmarshals a KernelCatalog from a binary file,
+// a JSON file, or a directory of per-op JSON files.
+func ReadKernelCatalog(catalogPath string) (*planpb.KernelCatalog, error) {
+	info, err := os.Stat(catalogPath)
+	if err != nil {
+		return nil, fmt.Errorf("read kernel catalog: %w", err)
+	}
+	if info.IsDir() {
+		cat, err := readKernelCatalogFS(os.DirFS(catalogPath), ".")
+		if err != nil {
+			return nil, fmt.Errorf("read kernel catalog %s: %w", catalogPath, err)
+		}
+		return cat, nil
+	}
+	var cat planpb.KernelCatalog
+	if err := ReadDocument(catalogPath, &cat); err != nil {
+		return nil, fmt.Errorf("read kernel catalog: %w", err)
+	}
+	if err := validateKernelCatalog(&cat); err != nil {
+		return nil, fmt.Errorf("read kernel catalog %s: %w", catalogPath, err)
+	}
+	return &cat, nil
+}
+
+//go:embed catalog/*.json
+var defaultKernelCatalogFS embed.FS
 
 // DefaultKernelCatalog returns the built-in catalog of kernel bodies.
 func DefaultKernelCatalog() (*planpb.KernelCatalog, error) {
-	var cat planpb.KernelCatalog
-	if err := protojson.Unmarshal(defaultKernelCatalogJSON, &cat); err != nil {
-		return nil, fmt.Errorf("unmarshal default kernel catalog: %w", err)
+	cat, err := readKernelCatalogFS(defaultKernelCatalogFS, "catalog")
+	if err != nil {
+		return nil, fmt.Errorf("load default kernel catalog: %w", err)
 	}
-	return &cat, nil
+	return cat, nil
 }
 
 // ReadJSON reads and unmarshals a JSON file into a protobuf message.

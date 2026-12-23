@@ -74,8 +74,8 @@ An engine builds a physical plan when it loads an artifact
 
 **The kernel library.** Physical kernel variants live under
 `kernels/<op>/<variant>.py`. Each variant self-registers by its module path,
-binding its callable to metadata declared in the shared kernel catalog
-(`vxpu/pkg/kernelplan/catalog/kernel_catalog.json`). The catalog is the single
+binding its callable to metadata declared in the shared per-op kernel catalog
+files under `vxpu/pkg/kernelplan/catalog/`. The catalog is the single
 source of truth for each body's device targets, numerics class, execution kind,
 lowerability, applicability conditions, and preference order across Go and
 Python. The kernel table names a variant by its file stem. Every variant
@@ -840,8 +840,8 @@ targets from one source of truth:
 - `agent` (`vxpu-agent`): a lightweight `FROM scratch` overlay image. It holds
   the static `vxpu-agent` Go binary at `/bin/vxpu-agent`, the `vxpu` Python
   package (including `csrc/`) at `/python/vxpu/`, the `torch_vxpu` Python
-  package (including `_C.cpp`) at `/python/torch_vxpu/`, and
-  `kernel_catalog.json` at `/python/vxpu/kernel_catalog.json`.
+  package (including `_C.cpp`) at `/python/torch_vxpu/`, and the per-op kernel
+  catalog files at `/python/vxpu/kernel_catalog/`.
 - `executor` (the default target): a single combined image built on top of
   `runtime` and `agent` with pre-warmed C++ extensions, keeping single-image
   dev and CI builds working unchanged.
@@ -1443,7 +1443,7 @@ rewriting routed serving session IDs (`modelKey:backendSessionID`) on
 the stream, updating session activity timestamps, and tearing down both
 directions cleanly when either side closes or fails. Before forwarding `DefineFunction`,
 the router runs a rule-driven Go SSA pattern-rewriting engine when
-`DefineFunctionRequest.slot_meta` is present and `kernel_catalog.json` provides
+`DefineFunctionRequest.slot_meta` is present and the kernel catalog provides
 a non-reference kernel body for the session's target device. The engine
 validates provenance indices, non-zero bound handles, slot counts (accounting
 for `num_inputs + len(bound_input_handles)` input slots), and SSA dominance up

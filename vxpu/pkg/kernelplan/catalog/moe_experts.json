@@ -1,0 +1,86 @@
+{
+  "bodies": [
+    {
+      "op": "vxpu::moe_experts",
+      "name": "mailboxes",
+      "devices": [
+        "cpu"
+      ],
+      "numerics": "rounding",
+      "kind": "SITE_KIND_EXPERT_OP",
+      "condition": {
+        "max_rows": 8,
+        "require_external_fact": "layer_mailboxes"
+      },
+      "host": true
+    },
+    {
+      "op": "vxpu::moe_experts",
+      "name": "gpu-hot+cpu",
+      "devices": [
+        "cpu"
+      ],
+      "numerics": "rounding",
+      "kind": "SITE_KIND_EXPERT_OP",
+      "condition": {
+        "max_rows": 8,
+        "require_external_fact": "layer_hot_experts"
+      },
+      "host": true
+    },
+    {
+      "op": "vxpu::moe_experts",
+      "name": "cpu-fused",
+      "devices": [
+        "cpu"
+      ],
+      "numerics": "rounding",
+      "kind": "SITE_KIND_EXPERT_OP",
+      "condition": {
+        "exact_rows": 1,
+        "require_external_fact": "fused_experts"
+      },
+      "host": true
+    },
+    {
+      "op": "vxpu::moe_experts",
+      "name": "cpu-three-call",
+      "devices": [
+        "cpu"
+      ],
+      "numerics": "rounding",
+      "kind": "SITE_KIND_EXPERT_OP",
+      "condition": {
+        "exact_rows": 1,
+        "require_external_fact": "cpu_experts"
+      },
+      "host": true
+    },
+    {
+      "op": "vxpu::moe_experts",
+      "name": "cpu-grouped",
+      "devices": [
+        "cpu"
+      ],
+      "numerics": "rounding",
+      "kind": "SITE_KIND_EXPERT_OP",
+      "condition": {
+        "min_rows": 2,
+        "require_external_fact": "cpu_experts"
+      },
+      "host": true
+    },
+    {
+      "op": "vxpu::moe_experts",
+      "name": "reference",
+      "devices": [
+        "cpu",
+        "cuda",
+        "tpu"
+      ],
+      "numerics": "bit-identical",
+      "kind": "SITE_KIND_EXPERT_OP",
+      "host": true
+    }
+  ]
+}

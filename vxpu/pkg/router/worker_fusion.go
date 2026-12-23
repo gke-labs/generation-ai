@@ -147,7 +147,7 @@ func activeRewriteRulesForDevice(device string, rules []ssaRewriteRule) []ssaRew
 }
 
 // rewriteDefineFunctionForDevice runs registered SSA rewrite rules gated by
-// device capabilities from kernel_catalog.json and returns the rewritten
+// device capabilities from the kernel catalog and returns the rewritten
 // request alongside per-rule match counts in deterministic rule order.
 // DefineFunctionRequest.slot_meta is advisory and is not re-checked by
 // CallFunction, so mislabeled graphs rely on kernel argument validators failing

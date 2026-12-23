@@ -128,7 +128,7 @@ def variant(
     """Decorates a kernel variant function to bind it to the op registry.
 
     Derives the op and variant name from the decorated function's module path
-    (vxpu.kernels.<op>.<variant>). Metadata declared in kernel_catalog.json is
+    (vxpu.kernels.<op>.<variant>). Metadata declared in the kernel catalog is
     read automatically by plan.implementation().
     """
     def register(fn: F) -> F:
