@@ -115,25 +115,41 @@ def fp8_linear(
     return _FP8_LINEAR_APPLY(x, weight, scale_inv, bias, block_size[0], block_size[1], split_halves)
 
 
-class Linear(nn.Module):
+class Linear(nn.Linear):
     """Linear layer supporting both BF16/FP32 weights and block-scaled FP8 weights."""
 
-    def __init__(
-        self, in_features: int, out_features: int, *, bias: bool = False, block_size: tuple[int, int] = (128, 128)
-    ) -> None:
-        super().__init__()
-        self.block_size = block_size
-        self.weight = nn.Parameter(torch.empty(out_features, in_features))
-        self.weight_scale_inv: nn.Parameter | None = None
-        self.bias: nn.Parameter | None = nn.Parameter(torch.zeros(out_features)) if bias else None
+    weight_scale_inv: nn.Parameter | None
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        bias: bool = False,
+        device: torch.device | str | None = None,
+        dtype: torch.dtype | None = None,
+        *,
+        block_size: tuple[int, int] = (128, 128),
+    ) -> None:
+        nn.Module.__init__(self)
+        self.in_features = in_features
+        self.out_features = out_features
+        self.block_size = block_size
+        self.weight = nn.Parameter(torch.empty((out_features, in_features), device=device, dtype=dtype))
+        self.weight_scale_inv = None
+        if bias:
+            self.bias = nn.Parameter(torch.empty(out_features, device=device, dtype=dtype))
+        else:
+            self.register_parameter("bias", None)
+        if self.weight.device.type != "meta":
+            self.reset_parameters()
+
+    def forward(self, input: torch.Tensor) -> torch.Tensor:
         if self.weight_scale_inv is not None:
             if not self.weight.requires_grad and not self.weight_scale_inv.requires_grad:
-                return fp8_linear(x, self.weight, self.weight_scale_inv, self.bias, self.block_size)
-            w = dequantize_fp8(self.weight, self.weight_scale_inv, self.block_size, x.dtype)
-            return F.linear(x, w, self.bias)
-        return F.linear(x, self.weight, self.bias)
+                return fp8_linear(input, self.weight, self.weight_scale_inv, self.bias, self.block_size)
+            w = dequantize_fp8(self.weight, self.weight_scale_inv, self.block_size, input.dtype)
+            return F.linear(input, w, self.bias)
+        return F.linear(input, self.weight, self.bias)
 
 
 class RMSNorm(nn.Module):
