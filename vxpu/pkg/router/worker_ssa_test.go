@@ -244,7 +244,12 @@ func TestSSAGraph_MutationBarrierAndAliasingSafety(t *testing.T) {
 			}
 		}
 		negToImpure := unaryReplaceRule("aten.neg.default", "aten.custom_impure.default")
-		got, n := rewriteDefineFunctionWithRules(mkReq(), []ssaRewriteRule{negToImpure, defaultRewriteRules[0]})
+		idx := slices.IndexFunc(defaultRewriteRules, func(r ssaRewriteRule) bool { return r.name == fusedAddRMSNormRuleName })
+		if idx < 0 {
+			t.Fatalf("missing built-in rule %q", fusedAddRMSNormRuleName)
+		}
+		fusedRule := defaultRewriteRules[idx]
+		got, n := rewriteDefineFunctionWithRules(mkReq(), []ssaRewriteRule{negToImpure, fusedRule})
 		if n != 1 || len(got.GetOps()) != 3 || got.GetOps()[1].GetOp() != "aten.custom_impure.default" ||
 			got.GetOps()[2].GetOp() != "aten.rms_norm.default" {
 			t.Fatalf("impure-first got n=%d ops=%v", n, got.GetOps())
@@ -253,7 +258,7 @@ func TestSSAGraph_MutationBarrierAndAliasingSafety(t *testing.T) {
 		if !ok {
 			t.Fatalf("newSSAGraph failed")
 		}
-		if pass1 := collectPassRewrites(g, []ssaRewriteRule{defaultRewriteRules[0], negToImpure}); len(pass1) != 1 ||
+		if pass1 := collectPassRewrites(g, []ssaRewriteRule{fusedRule, negToImpure}); len(pass1) != 1 ||
 			pass1[0].ops[0].op.GetOp() != fusedAddRMSNormWorkerOp {
 			t.Fatalf("pass1 rewrites = %d, want only pure fusion (impure deferred to next pass)", len(pass1))
 		}

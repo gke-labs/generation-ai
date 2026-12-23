@@ -41,6 +41,30 @@ const (
 	fp8ScaleDtype                  = "float32"
 )
 
+func init() {
+	registerRewriteRule(ssaRewriteRule{
+		name:      fp8BlockLinearRuleName,
+		catalogOp: fp8BlockLinearCatalogOp,
+		opNames:   []string{"aten.linear.default", "aten.mm.default", "aten.addmm.default"},
+		pureOps:   []string{fp8BlockLinearWorkerOp},
+		match:     matchFP8BlockLinear,
+	})
+	registerRewriteRule(ssaRewriteRule{
+		name:      fp8BlockIndexedMatvecRuleName,
+		catalogOp: fp8BlockIndexedMatvecCatalogOp,
+		opNames:   []string{"aten.bmm.default"},
+		pureOps:   []string{fp8BlockIndexedMatvecWorkerOp},
+		match:     matchFP8BlockIndexedMatvec,
+	})
+	registerRewriteRule(ssaRewriteRule{
+		name:      fp8BlockGroupedMMRuleName,
+		catalogOp: fp8BlockGroupedMMCatalogOp,
+		opNames:   []string{"aten._grouped_mm.default"},
+		pureOps:   []string{fp8BlockGroupedMMWorkerOp},
+		match:     matchFP8BlockGroupedMM,
+	})
+}
+
 type fp8CastMode uint8
 
 const (

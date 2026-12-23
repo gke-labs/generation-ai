@@ -22,11 +22,22 @@ import (
 )
 
 const (
+	gqaAttentionRuleName   = "gqa_attention"
 	gqaAttentionCatalogOp  = "vxpu::gqa_attention"
 	gqaAttentionWorkerOp   = "vxpu.gqa_attention.default"
 	gqaAttentionMaxRows    = 8
 	gqaAttentionMaxHeadDim = 256
 )
+
+func init() {
+	registerRewriteRule(ssaRewriteRule{
+		name:      gqaAttentionRuleName,
+		catalogOp: gqaAttentionCatalogOp,
+		opNames:   []string{"aten.scaled_dot_product_attention.default"},
+		pureOps:   []string{gqaAttentionWorkerOp},
+		match:     matchGQAAttentionDecode,
+	})
+}
 
 var (
 	sdpaArgNames   = []string{"query", "key", "value", "attn_mask", "dropout_p", "is_causal", "scale", "enable_gqa"}
