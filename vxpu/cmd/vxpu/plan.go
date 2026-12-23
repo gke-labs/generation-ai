@@ -850,7 +850,7 @@ func applyTorchCompile(plan *planpb.PlanFile, cat *planpb.KernelCatalog, machine
 func cmdPlanEmit(ctx context.Context, args []string) error {
 	flags := flag.NewFlagSet("plan emit", flag.ContinueOnError)
 	flags.Usage = func() {
-		if _, err := fmt.Fprintf(flags.Output(), "Usage: vxpu plan emit --artifact DIR [--out FILE] [--rows N,...] [--tree-commit COMMIT] [--catalog FILE] [--table FILE] [--machine NAME | --machine-kind KIND] [--goal pass-through|speed] [--plain-torch | --torch-compile] [--modelstore URL] [--draft-artifact DIR] [--run-record FILE] [--speculation-depth N] [--kv-concurrency N] [--json]\n\nEmit a physical execution plan (EXPLAIN) for an artifact before execution.\n\nFlags:\n"); err != nil {
+		if _, err := fmt.Fprintf(flags.Output(), "Usage: vxpu plan emit --artifact DIR [--out FILE] [--rows N,...] [--tree-commit COMMIT] [--catalog PATH] [--table FILE] [--machine NAME | --machine-kind KIND] [--goal pass-through|speed] [--plain-torch | --torch-compile] [--modelstore URL] [--draft-artifact DIR] [--run-record FILE] [--speculation-depth N] [--kv-concurrency N] [--json]\n\nEmit a physical execution plan (EXPLAIN) for an artifact before execution.\n\nFlags:\n"); err != nil {
 			return
 		}
 		flags.PrintDefaults()
@@ -859,7 +859,7 @@ func cmdPlanEmit(ctx context.Context, args []string) error {
 	out := flags.String("out", "plan.pb", "output plan file")
 	rowsStr := flags.String("rows", "", "comma-separated row counts to plan for")
 	treeCommitFlag := flags.String("tree-commit", buildTreeCommit, "git tree commit")
-	catalogPath := flags.String("catalog", "", "path to kernel catalog file")
+	catalogPath := flags.String("catalog", "", "path to kernel catalog file or directory")
 	tablePath := flags.String("table", "", "path to kernel table JSON file")
 	machine := flags.String("machine", "c3d-standard-60", "target machine kind name (catalog machine)")
 	machineKind := flags.String("machine-kind", "", "explicit target machine kind (for example, cpu:...:avx512 or gpu:nvidia l4)")

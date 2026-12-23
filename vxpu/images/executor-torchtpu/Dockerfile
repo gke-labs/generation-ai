@@ -48,7 +48,7 @@ RUN pip install --no-cache-dir --extra-index-url https://download.pytorch.org/wh
         transformers
 
 COPY vxpu/python/vxpu/ /app/vxpu/
-COPY vxpu/pkg/kernelplan/catalog/kernel_catalog.json /app/vxpu/kernel_catalog.json
+COPY vxpu/pkg/kernelplan/catalog/ /app/vxpu/kernel_catalog/
 ENV PYTHONPATH=/app
 # Preload tcmalloc to avoid glibc ptmalloc contention in TorchTPU worker processes.
 # vxpu-agent passes its environment through to supervised worker processes.

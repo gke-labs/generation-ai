@@ -291,12 +291,39 @@ _CATALOG_CACHE: tuple[dict[tuple[str, str], tuple[int, plan_pb2.KernelBody]], di
 
 
 def _default_catalog_path() -> Path:
-    """Returns the path to the canonical kernel_catalog.json (packaged or in-tree)."""
+    """Returns the path to the canonical kernel catalog directory (packaged or in-tree)."""
     pkg_dir = Path(__file__).resolve().parent
-    packaged = pkg_dir / "kernel_catalog.json"
-    if packaged.is_file():
+    packaged = pkg_dir / "kernel_catalog"
+    if packaged.is_dir():
         return packaged
-    return pkg_dir.parent.parent / "pkg" / "kernelplan" / "catalog" / "kernel_catalog.json"
+    return pkg_dir.parent.parent / "pkg" / "kernelplan" / "catalog"
+
+
+def read_catalog_dir(catalog_dir: Path) -> plan_pb2.KernelCatalog:
+    """Reads and validates all per-op JSON catalog files from catalog_dir in sorted filename order."""
+    files = sorted(p for p in catalog_dir.iterdir() if p.is_file() and p.suffix.lower() == ".json")
+    if not files:
+        raise ValueError(f"no .json files found in kernel catalog directory {str(catalog_dir)!r}")
+    cat = plan_pb2.KernelCatalog()
+    seen: set[tuple[str, str]] = set()
+    op_kinds: dict[str, int] = {}
+    for file_path in files:
+        part = plan_pb2.KernelCatalog()
+        json_format.Parse(file_path.read_text(encoding="utf-8"), part)
+        for body in part.bodies:
+            if not body.op or not body.name:
+                raise ValueError(f"kernel catalog body in {file_path.name!r} requires op and name")
+            key = (body.op, body.name)
+            if key in seen:
+                raise ValueError(f"duplicate catalog body {key!r}")
+            seen.add(key)
+            if body.kind != plan_pb2.SITE_KIND_UNSPECIFIED:
+                existing_kind = op_kinds.get(body.op)
+                if existing_kind is not None and existing_kind != body.kind:
+                    raise ValueError(f"conflicting SiteKind in kernel catalog for {body.op!r}")
+                op_kinds[body.op] = body.kind
+            cat.bodies.append(body)
+    return cat
 
 
 def _load_default_catalog() -> tuple[
@@ -307,22 +334,15 @@ def _load_default_catalog() -> tuple[
     """Loads and caches the canonical kernel catalog shared with Go."""
     global _CATALOG_CACHE
     if _CATALOG_CACHE is None:
-        cat = plan_pb2.KernelCatalog()
-        json_format.Parse(_default_catalog_path().read_text(encoding="utf-8"), cat)
+        cat = read_catalog_dir(_default_catalog_path())
         bodies: dict[tuple[str, str], tuple[int, plan_pb2.KernelBody]] = {}
         op_kinds: dict[str, int] = {}
         op_order: list[str] = []
         for idx, body in enumerate(cat.bodies):
-            key = (body.op, body.name)
-            if key in bodies:
-                raise ValueError(f"duplicate catalog body {key!r}")
-            bodies[key] = (idx, body)
+            bodies[(body.op, body.name)] = (idx, body)
             if body.op not in op_order:
                 op_order.append(body.op)
             if body.kind != plan_pb2.SITE_KIND_UNSPECIFIED:
-                existing_kind = op_kinds.get(body.op)
-                if existing_kind is not None and existing_kind != body.kind:
-                    raise ValueError(f"conflicting SiteKind in kernel_catalog.json for {body.op!r}")
                 op_kinds[body.op] = body.kind
         _CATALOG_CACHE = (bodies, op_kinds, op_order)
     return _CATALOG_CACHE
@@ -371,7 +391,7 @@ def implementation(
 ) -> Callable[[F], F]:
     """Binds fn as an implementation of op.
 
-    When (op, name) is declared in kernel_catalog.json, devices, numerics,
+    When (op, name) is declared in the kernel catalog, devices, numerics,
     host, lowerable, kind, condition, and preference order are read directly
     from the catalog. Dynamic or test-only bodies absent from the catalog
     supply devices and numerics explicitly.
@@ -403,11 +423,11 @@ def implementation(
         if lowerable is not None and lowerable != resolved_lowerable:
             raise ValueError(f"{op}:{name}: lowerable {lowerable!r} contradicts catalog {resolved_lowerable!r}")
         if explicit_cond is not None and explicit_cond != (cond_msg or plan_pb2.KernelCondition()):
-            raise ValueError(f"{op}:{name}: condition contradicts kernel_catalog.json")
+            raise ValueError(f"{op}:{name}: condition contradicts kernel catalog")
     else:
         cat_idx = None
         if devices is None or numerics is None:
-            raise ValueError(f"{op}:{name} is not in kernel_catalog.json; devices and numerics are required")
+            raise ValueError(f"{op}:{name} is not in kernel catalog; devices and numerics are required")
         resolved_devices = tuple(devices)
         resolved_numerics = numerics
         resolved_host = bool(host) if host is not None else False

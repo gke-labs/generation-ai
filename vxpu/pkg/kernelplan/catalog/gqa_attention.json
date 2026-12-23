@@ -1,0 +1,29 @@
+{
+  "bodies": [
+    {
+      "op": "vxpu::gqa_attention",
+      "name": "gpu_triton",
+      "devices": [
+        "cuda"
+      ],
+      "numerics": "rounding",
+      "lowerable": true,
+      "kind": "SITE_KIND_ATTENTION",
+      "condition": {
+        "max_rows": 8
+      }
+    },
+    {
+      "op": "vxpu::gqa_attention",
+      "name": "reference",
+      "devices": [
+        "cpu",
+        "cuda",
+        "tpu"
+      ],
+      "numerics": "bit-identical",
+      "lowerable": true,
+      "kind": "SITE_KIND_ATTENTION"
+    }
+  ]
+}

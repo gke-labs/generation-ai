@@ -1,0 +1,26 @@
+{
+  "bodies": [
+    {
+      "op": "vxpu::paged_kv_write",
+      "name": "gpu_triton",
+      "devices": [
+        "cuda"
+      ],
+      "numerics": "bit-identical",
+      "lowerable": true,
+      "kind": "SITE_KIND_ATTENTION"
+    },
+    {
+      "op": "vxpu::paged_kv_write",
+      "name": "reference",
+      "devices": [
+        "cpu",
+        "cuda",
+        "tpu"
+      ],
+      "numerics": "bit-identical",
+      "lowerable": true,
+      "kind": "SITE_KIND_ATTENTION"
+    }
+  ]
+}

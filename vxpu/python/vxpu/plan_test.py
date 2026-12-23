@@ -333,6 +333,47 @@ class PlanTableTest(unittest.TestCase):
             plan.write_catalog("catalog.json", plan_pb2.KernelCatalog())
         self.assertIn("must not end in .json", str(ctx.exception))
 
+    def test_read_catalog_dir(self):
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / "b.json").write_text(
+                '{"bodies":[{"op":"vxpu::rotary","name":"reference","devices":["cpu"],"numerics":"bit-identical","kind":"SITE_KIND_ATTENTION"}]}',
+                encoding="utf-8",
+            )
+            (d / "a.json").write_text(
+                '{"bodies":[{"op":"vxpu::allreduce","name":"reference","devices":["cpu"],"numerics":"bit-identical","kind":"SITE_KIND_SUM_SITE"}]}',
+                encoding="utf-8",
+            )
+            cat = plan.read_catalog_dir(d)
+            self.assertEqual([b.op for b in cat.bodies], ["vxpu::allreduce", "vxpu::rotary"])
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            body = '{"bodies":[{"op":"vxpu::read","name":"reference","devices":["cpu"],"numerics":"bit-identical"}]}'
+            (d / "a.json").write_text(body, encoding="utf-8")
+            (d / "b.json").write_text(body, encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "duplicate catalog body"):
+                plan.read_catalog_dir(d)
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / "a.json").write_text(
+                '{"bodies":[{"op":"vxpu::rotary","name":"gpu","devices":["cuda"],"numerics":"rounding","kind":"SITE_KIND_ATTENTION"}]}',
+                encoding="utf-8",
+            )
+            (d / "b.json").write_text(
+                '{"bodies":[{"op":"vxpu::rotary","name":"reference","devices":["cpu"],"numerics":"bit-identical","kind":"SITE_KIND_DENSE_GEMV"}]}',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "conflicting SiteKind"):
+                plan.read_catalog_dir(d)
+
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaisesRegex(ValueError, "no \\.json files"):
+                plan.read_catalog_dir(Path(td))
+
     def test_require_model_source(self):
         """require_model_source reads VXPU_REQUIRE_MODEL_SOURCE."""
         with unittest.mock.patch.dict(os.environ, {}, clear=False):

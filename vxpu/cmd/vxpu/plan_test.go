@@ -520,12 +520,12 @@ func TestCmdPlanEmitBinaryCatalog(t *testing.T) {
 	tmpDir := t.TempDir()
 	fixtureDir := filepath.Join("..", "..", "pkg", "kernelplan", "testdata")
 
-	var cat planpb.KernelCatalog
-	catFile := filepath.Join("..", "..", "pkg", "kernelplan", "catalog", "kernel_catalog.json")
-	if err := kernelplan.ReadJSON(catFile, &cat); err != nil {
-		t.Fatalf("ReadJSON kernel_catalog.json: %v", err)
+	catDir := filepath.Join("..", "..", "pkg", "kernelplan", "catalog")
+	cat, err := kernelplan.ReadKernelCatalog(catDir)
+	if err != nil {
+		t.Fatalf("ReadKernelCatalog: %v", err)
 	}
-	catData, err := proto.Marshal(&cat)
+	catData, err := proto.Marshal(cat)
 	if err != nil {
 		t.Fatalf("proto.Marshal catalog: %v", err)
 	}
@@ -558,7 +558,7 @@ func TestCmdPlanEmit_TinyDeepSeek(t *testing.T) {
 	ctx := t.Context()
 
 	fixtureDir := filepath.Join("..", "..", "pkg", "kernelplan", "testdata")
-	catPath := filepath.Join("..", "..", "pkg", "kernelplan", "catalog", "kernel_catalog.json")
+	catPath := filepath.Join("..", "..", "pkg", "kernelplan", "catalog")
 	tablePath := filepath.Join(fixtureDir, "kernel_table.json")
 
 	// 1. Emit plan with no description from Python
@@ -1382,7 +1382,7 @@ func TestCmdPlanTree_TinyDeepSeek(t *testing.T) {
 		"emit",
 		"--artifact", artifactDir,
 		"--tree-commit", "0123456789abcdef0123456789abcdef01234567",
-		"--catalog", filepath.Join(catalogDir, "kernel_catalog.json"),
+		"--catalog", catalogDir,
 		"--table", filepath.Join(fixtureDir, "kernel_table.json"),
 		"--out", planPath,
 		"--json",
@@ -3040,7 +3040,7 @@ func TestCmdPlanPackages_BuildThroughService(t *testing.T) {
 
 	// Emit plan for tiny DeepSeek
 	fixtureDir := filepath.Join("..", "..", "pkg", "kernelplan", "testdata")
-	catPath := filepath.Join("..", "..", "pkg", "kernelplan", "catalog", "kernel_catalog.json")
+	catPath := filepath.Join("..", "..", "pkg", "kernelplan", "catalog")
 	tablePath := filepath.Join(fixtureDir, "kernel_table.json")
 	planPath := filepath.Join(tmpDir, "plan.pb")
 
@@ -3730,7 +3730,7 @@ func TestCmdPlanEmit_DefaultGoalMatchesPassThroughAndOmitsGoal(t *testing.T) {
 	t.Run("tiny_deepseek", func(t *testing.T) {
 		artifactDir := testenv.TinyDeepSeekArtifactDir(t)
 		tmpDir := t.TempDir()
-		catPath := filepath.Join("..", "..", "pkg", "kernelplan", "catalog", "kernel_catalog.json")
+		catPath := filepath.Join("..", "..", "pkg", "kernelplan", "catalog")
 		tablePath := filepath.Join(fixtureDir, "kernel_table.json")
 		defaultOut := filepath.Join(tmpDir, "deepseek_default.json")
 		ptOut := filepath.Join(tmpDir, "deepseek_pt.json")

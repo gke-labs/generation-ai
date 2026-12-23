@@ -1,0 +1,51 @@
+{
+  "bodies": [
+    {
+      "op": "vxpu::allreduce",
+      "name": "reference",
+      "devices": [
+        "cpu",
+        "cuda",
+        "tpu"
+      ],
+      "numerics": "bit-identical",
+      "kind": "SITE_KIND_SUM_SITE"
+    },
+    {
+      "op": "vxpu::allreduce",
+      "name": "narrow",
+      "devices": [
+        "cpu",
+        "cuda",
+        "tpu"
+      ],
+      "numerics": "rounding",
+      "kind": "SITE_KIND_SUM_SITE",
+      "condition": {
+        "require_external_fact": "approximate"
+      }
+    },
+    {
+      "op": "vxpu::allreduce",
+      "name": "one_shot",
+      "devices": [
+        "cpu",
+        "cuda",
+        "tpu"
+      ],
+      "numerics": "rounding",
+      "kind": "SITE_KIND_SUM_SITE"
+    },
+    {
+      "op": "vxpu::allreduce",
+      "name": "scatter_gather",
+      "devices": [
+        "cpu",
+        "cuda",
+        "tpu"
+      ],
+      "numerics": "bit-identical",
+      "kind": "SITE_KIND_SUM_SITE"
+    }
+  ]
+}

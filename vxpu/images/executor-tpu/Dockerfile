@@ -52,7 +52,7 @@ RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu 
         transformers
 
 COPY vxpu/python/vxpu/ /app/vxpu/
-COPY vxpu/pkg/kernelplan/catalog/kernel_catalog.json /app/vxpu/kernel_catalog.json
+COPY vxpu/pkg/kernelplan/catalog/ /app/vxpu/kernel_catalog/
 ENV PYTHONPATH=/app
 
 # Verify the TPU runtime packages and worker module import cleanly before

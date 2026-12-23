@@ -1,0 +1,42 @@
+{
+  "bodies": [
+    {
+      "op": "vxpu::engram_rows",
+      "name": "host-file",
+      "devices": [
+        "cpu"
+      ],
+      "numerics": "bit-identical",
+      "kind": "SITE_KIND_DRAFTER",
+      "condition": {
+        "require_external_fact": "file_backed_table"
+      },
+      "host": true
+    },
+    {
+      "op": "vxpu::engram_rows",
+      "name": "host-parallel",
+      "devices": [
+        "cpu"
+      ],
+      "numerics": "bit-identical",
+      "kind": "SITE_KIND_DRAFTER",
+      "condition": {
+        "require_external_fact": "parallel_placement"
+      },
+      "host": true
+    },
+    {
+      "op": "vxpu::engram_rows",
+      "name": "host-lookup",
+      "devices": [
+        "cpu",
+        "cuda",
+        "tpu"
+      ],
+      "numerics": "bit-identical",
+      "kind": "SITE_KIND_DRAFTER",
+      "host": true
+    }
+  ]
+}

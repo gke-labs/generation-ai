@@ -37,7 +37,7 @@ func TestCopyOverlay(t *testing.T) {
 
 	writeFile("bin/vxpu-agent", "agent-binary-v1", 0o755)
 	writeFile("python/vxpu/__init__.py", "# init", 0o644)
-	writeFile("python/vxpu/kernel_catalog.json", `{"entries":[]}`, 0o644)
+	writeFile("python/vxpu/kernel_catalog/read.json", `{"bodies":[]}`, 0o644)
 	writeFile("python/vxpu/csrc/fp4_kernels.cpp", "// kernel", 0o644)
 
 	if err := copyOverlay(src, dst); err != nil {
@@ -52,12 +52,12 @@ func TestCopyOverlay(t *testing.T) {
 	if info.Mode().Perm()&0o111 == 0 {
 		t.Errorf("copied binary mode = %o, want executable bits set", info.Mode().Perm())
 	}
-	got, err := os.ReadFile(filepath.Join(dst, "python", "vxpu", "kernel_catalog.json"))
+	got, err := os.ReadFile(filepath.Join(dst, "python", "vxpu", "kernel_catalog", "read.json"))
 	if err != nil {
-		t.Fatalf("read copied kernel_catalog.json: %v", err)
+		t.Fatalf("read copied kernel_catalog/read.json: %v", err)
 	}
-	if string(got) != `{"entries":[]}` {
-		t.Errorf("kernel_catalog.json = %q, want %q", got, `{"entries":[]}`)
+	if string(got) != `{"bodies":[]}` {
+		t.Errorf("kernel_catalog/read.json = %q, want %q", got, `{"bodies":[]}`)
 	}
 
 	// Re-running copyOverlay overwrites existing files cleanly for initContainer retries.

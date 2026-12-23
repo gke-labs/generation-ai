@@ -472,13 +472,59 @@ func TestReadKernelRecord(t *testing.T) {
 }
 
 func TestReadKernelCatalogFixture(t *testing.T) {
-	fixturePath := filepath.Join("catalog", "kernel_catalog.json")
-	cat, err := ReadKernelCatalog(fixturePath)
+	cat, err := ReadKernelCatalog("catalog")
 	if err != nil {
-		t.Fatalf("ReadKernelCatalog failed: %v", err)
+		t.Fatalf("ReadKernelCatalog(catalog) failed: %v", err)
 	}
 	if len(cat.Bodies) == 0 {
 		t.Fatalf("len(cat.Bodies) = 0, want > 0")
+	}
+
+	defCat, err := DefaultKernelCatalog()
+	if err != nil {
+		t.Fatalf("DefaultKernelCatalog failed: %v", err)
+	}
+	if !proto.Equal(cat, defCat) {
+		t.Fatalf("DefaultKernelCatalog differs from ReadKernelCatalog(catalog)")
+	}
+
+	entries, err := os.ReadDir("catalog")
+	if err != nil {
+		t.Fatalf("ReadDir(catalog) failed: %v", err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		wantOp := "vxpu::" + strings.TrimSuffix(entry.Name(), ".json")
+		fileCat, err := ReadKernelCatalog(filepath.Join("catalog", entry.Name()))
+		if err != nil {
+			t.Fatalf("ReadKernelCatalog(%s) failed: %v", entry.Name(), err)
+		}
+		if len(fileCat.Bodies) == 0 {
+			t.Errorf("catalog/%s has no bodies", entry.Name())
+		}
+		for _, b := range fileCat.Bodies {
+			if b.Op != wantOp {
+				t.Errorf("catalog/%s has body for op %q, want %q", entry.Name(), b.Op, wantOp)
+			}
+		}
+	}
+
+	jsonData, err := MarshalAsJSON(cat)
+	if err != nil {
+		t.Fatalf("MarshalAsJSON failed: %v", err)
+	}
+	tmpJSON := filepath.Join(t.TempDir(), "catalog.json")
+	if err := os.WriteFile(tmpJSON, jsonData, 0644); err != nil {
+		t.Fatalf("WriteFile json failed: %v", err)
+	}
+	jsonCat, err := ReadKernelCatalog(tmpJSON)
+	if err != nil {
+		t.Fatalf("ReadKernelCatalog single JSON failed: %v", err)
+	}
+	if !proto.Equal(jsonCat, cat) {
+		t.Fatalf("single JSON catalog differs from directory catalog")
 	}
 
 	binData, err := proto.Marshal(cat)
@@ -532,6 +578,46 @@ func TestReadKernelCatalogFixture(t *testing.T) {
 	if sinkhorn.Condition == nil || !sinkhorn.Condition.GetRequireSinkhornSupported() {
 		t.Errorf("sinkhorn condition = %+v, want require_sinkhorn_supported: true", sinkhorn.Condition)
 	}
+}
+
+func TestReadKernelCatalogValidation(t *testing.T) {
+	t.Run("duplicate_body_across_files", func(t *testing.T) {
+		dir := t.TempDir()
+		content := `{"bodies":[{"op":"vxpu::read","name":"reference","devices":["cpu"],"numerics":"bit-identical"}]}`
+		if err := os.WriteFile(filepath.Join(dir, "a.json"), []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "b.json"), []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+		_, err := ReadKernelCatalog(dir)
+		if err == nil || !strings.Contains(err.Error(), "duplicate body") {
+			t.Fatalf("ReadKernelCatalog error = %v, want duplicate body error", err)
+		}
+	})
+
+	t.Run("conflicting_site_kind", func(t *testing.T) {
+		dir := t.TempDir()
+		a := `{"bodies":[{"op":"vxpu::rotary","name":"gpu","devices":["cuda"],"numerics":"rounding","kind":"SITE_KIND_ATTENTION"}]}`
+		b := `{"bodies":[{"op":"vxpu::rotary","name":"reference","devices":["cpu"],"numerics":"bit-identical","kind":"SITE_KIND_DENSE_GEMV"}]}`
+		if err := os.WriteFile(filepath.Join(dir, "a.json"), []byte(a), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "b.json"), []byte(b), 0644); err != nil {
+			t.Fatal(err)
+		}
+		_, err := ReadKernelCatalog(dir)
+		if err == nil || !strings.Contains(err.Error(), "conflicting SiteKind") {
+			t.Fatalf("ReadKernelCatalog error = %v, want conflicting SiteKind error", err)
+		}
+	})
+
+	t.Run("empty_dir", func(t *testing.T) {
+		_, err := ReadKernelCatalog(t.TempDir())
+		if err == nil || !strings.Contains(err.Error(), "no .json files") {
+			t.Fatalf("ReadKernelCatalog(empty) error = %v, want no .json files error", err)
+		}
+	})
 }
 
 func TestKernelBodySelectionPrecedence(t *testing.T) {
@@ -868,9 +954,9 @@ func TestTinyDeepSeekPlanSitesGolden(t *testing.T) {
 		cs.RowCounts = []int32{1}
 	}
 
-	var cat planpb.KernelCatalog
-	if err := ReadJSON(filepath.Join("catalog", "kernel_catalog.json"), &cat); err != nil {
-		t.Fatalf("ReadJSON kernel_catalog.json: %v", err)
+	cat, err := ReadKernelCatalog("catalog")
+	if err != nil {
+		t.Fatalf("ReadKernelCatalog: %v", err)
 	}
 
 	var kt planpb.KernelTable
@@ -878,7 +964,7 @@ func TestTinyDeepSeekPlanSitesGolden(t *testing.T) {
 		t.Fatalf("ReadJSON kernel_table.json: %v", err)
 	}
 
-	sites, err := PlanSites(t.Context(), callSites, &cat, &kt, "cpu", PlanOptions{})
+	sites, err := PlanSites(t.Context(), callSites, cat, &kt, "cpu", PlanOptions{})
 	if err != nil {
 		t.Fatalf("PlanSites: %v", err)
 	}
@@ -993,12 +1079,12 @@ func TestTinyDeepSeekPlanSitesNoTable(t *testing.T) {
 		cs.RowCounts = []int32{1}
 	}
 
-	var cat planpb.KernelCatalog
-	if err := ReadJSON(filepath.Join("catalog", "kernel_catalog.json"), &cat); err != nil {
-		t.Fatalf("ReadJSON kernel_catalog.json: %v", err)
+	cat, err := ReadKernelCatalog("catalog")
+	if err != nil {
+		t.Fatalf("ReadKernelCatalog: %v", err)
 	}
 
-	sites, err := PlanSites(t.Context(), callSites, &cat, nil, "cpu", PlanOptions{})
+	sites, err := PlanSites(t.Context(), callSites, cat, nil, "cpu", PlanOptions{})
 	if err != nil {
 		t.Fatalf("PlanSites with nil table: %v", err)
 	}
@@ -1028,14 +1114,14 @@ func TestTinyDeepSeekPlanSitesGPU(t *testing.T) {
 		cs.RowCounts = []int32{1}
 	}
 
-	var cat planpb.KernelCatalog
-	if err := ReadJSON(filepath.Join("catalog", "kernel_catalog.json"), &cat); err != nil {
-		t.Fatalf("ReadJSON kernel_catalog.json: %v", err)
+	cat, err := ReadKernelCatalog("catalog")
+	if err != nil {
+		t.Fatalf("ReadKernelCatalog: %v", err)
 	}
 
 	// 1. Single row decode on CUDA: conditions on rows (<=4, <=8), dtype (bfloat16),
 	// and sinkhorn_supported match the GPU variants. Compare against checked-in golden GPU plan.
-	sites, err := PlanSites(t.Context(), callSites, &cat, nil, "cuda", PlanOptions{})
+	sites, err := PlanSites(t.Context(), callSites, cat, nil, "cuda", PlanOptions{})
 	if err != nil {
 		t.Fatalf("PlanSites on cuda: %v", err)
 	}
@@ -1072,7 +1158,7 @@ func TestTinyDeepSeekPlanSitesGPU(t *testing.T) {
 		clone.RowCounts = []int32{16}
 		wideSites[i] = clone
 	}
-	sitesWide, err := PlanSites(t.Context(), wideSites, &cat, nil, "cuda", PlanOptions{})
+	sitesWide, err := PlanSites(t.Context(), wideSites, cat, nil, "cuda", PlanOptions{})
 	if err != nil {
 		t.Fatalf("PlanSites on cuda (rows=16): %v", err)
 	}

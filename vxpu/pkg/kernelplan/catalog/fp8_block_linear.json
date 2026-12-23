@@ -1,0 +1,26 @@
+{
+  "bodies": [
+    {
+      "op": "vxpu::fp8_block_linear",
+      "name": "gpu_triton",
+      "devices": [
+        "cuda"
+      ],
+      "numerics": "rounding",
+      "lowerable": true,
+      "kind": "SITE_KIND_DENSE_GEMV"
+    },
+    {
+      "op": "vxpu::fp8_block_linear",
+      "name": "reference",
+      "devices": [
+        "cpu",
+        "cuda",
+        "tpu"
+      ],
+      "numerics": "bit-identical",
+      "lowerable": true,
+      "kind": "SITE_KIND_DENSE_GEMV"
+    }
+  ]
+}

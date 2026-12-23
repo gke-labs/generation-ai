@@ -1,0 +1,29 @@
+{
+  "bodies": [
+    {
+      "op": "vxpu::head_linear",
+      "name": "gpu-triton-bf16",
+      "devices": [
+        "cuda"
+      ],
+      "numerics": "rounding",
+      "lowerable": true,
+      "kind": "SITE_KIND_DENSE_GEMV",
+      "condition": {
+        "max_rows": 8,
+        "dtype": "bfloat16"
+      }
+    },
+    {
+      "op": "vxpu::head_linear",
+      "name": "f32-copy",
+      "devices": [
+        "cpu",
+        "cuda",
+        "tpu"
+      ],
+      "numerics": "bit-identical",
+      "kind": "SITE_KIND_DENSE_GEMV"
+    }
+  ]
+}
