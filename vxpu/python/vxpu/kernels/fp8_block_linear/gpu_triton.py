@@ -45,10 +45,12 @@ def _applies(plan: Any, **ctx: Any) -> bool:
 
 
 def _select_gemm_blocks(
-    M: int, block_n: int, block_k: int, is_fp32: bool
+    M: int | torch.SymInt, block_n: int, block_k: int, is_fp32: bool
 ) -> tuple[int, int, int, bool, int]:
     """Selects (BM, BN, BK, uniform_scale, num_stages) for tiled FP8 GEMM."""
-    if M <= 16:
+    if type(M) is not int:
+        bm = 32 if is_fp32 else 64
+    elif M <= 16:
         bm = 16
     elif M <= 32 or is_fp32:
         bm = 32
@@ -79,7 +81,7 @@ def _launch_fp8_block_linear(
     sc_c: torch.Tensor,
     bias_c: torch.Tensor | None,
     y: torch.Tensor,
-    M: int,
+    M: int | torch.SymInt,
     N: int,
     K: int,
     sk: int,
@@ -140,9 +142,9 @@ def _run_fp8_block_linear(
     x2 = x if is_2d else x.reshape(-1, K)
     if not x2.is_contiguous():
         x2 = x2.contiguous()
-    M = int(x2.shape[0])
+    M: int | torch.SymInt = x2.shape[0]
     y = torch.empty((M, N), dtype=x.dtype, device=x.device)
-    if M == 0:
+    if type(M) is int and M == 0:
         return y if is_2d else y.reshape(tuple(x.shape[:-1]) + (N,))
 
     w_c = weight if weight.is_contiguous() else weight.contiguous()

@@ -2181,6 +2181,19 @@ def _(
     return x.new_empty(tuple(x.shape[:-1]) + (N,))
 
 
+def _fp8_block_linear_context(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale_inv: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+    block_n: int = _FP8_BLOCK_N,
+    block_k: int = _FP8_BLOCK_K,
+) -> tuple[str, str, dict[str, Any]]:
+    rows: int | torch.SymInt = x.numel() // x.shape[-1]
+    ctx: dict[str, Any] = {"rows": rows} if type(rows) is int else {}
+    return x.device.type, f"{rows}x{x.shape[-1]}->{weight.shape[0]}", ctx
+
+
 @implementation("vxpu::read", "reference",
                 when="reads every byte into registers and sums to a scalar", reference=True)
 def _read_reference(x):
@@ -2223,6 +2236,7 @@ def default_context(*args: Any) -> tuple[str, str, dict[str, Any]]:
 # and, where it is not fn(*args), how the op calls the implementation.
 SELECTION = {
     "vxpu::fp8_linear": _fp8_linear_context,
+    "vxpu::fp8_block_linear": _fp8_block_linear_context,
     "vxpu::fp8_grouped_linear": _grouped_context,
     "vxpu::fp8_block_grouped_mm": _fp8_block_grouped_mm_context,
     "vxpu::fp8_block_indexed_matvec": _fp8_block_indexed_matvec_context,

@@ -253,6 +253,80 @@ class FP8BlockLinearKernelTest(unittest.TestCase):
         self.assertEqual(res.deviation, 0.0)
         self.assertGreater(res.bytes, 0)
 
+    def test_selection_context_and_shape_scoped_table(self) -> None:
+        """Verifies ops.context formats {rows}x{K}->{N}, stays symbolic-safe, and matches shape tables."""
+        from torch._subclasses.fake_tensor import FakeTensorMode
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        x, w, sc, bias, bn, bk = fp8_block_mod.inputs("2x256->128 bias", "cpu", seed=7)
+        dev, key, ctx = ops.context("vxpu::fp8_block_linear", x, w, sc, bias, bn, bk)
+        self.assertEqual((dev, key, ctx), ("cpu", "2x256->128", {"rows": 2}))
+
+        x3, w3, sc3, _, bn3, bk3 = fp8_block_mod.inputs("2x3x256->128", "cpu", seed=8)
+        dev3, key3, ctx3 = ops.context("vxpu::fp8_block_linear", x3, w3, sc3, None, bn3, bk3)
+        self.assertEqual((dev3, key3, ctx3), ("cpu", "6x256->128", {"rows": 6}))
+
+        # Symbolic leading dimension must not specialize and must omit "rows" from ctx.
+        shape_env = ShapeEnv()
+        with FakeTensorMode(shape_env=shape_env):
+            s0 = shape_env.create_unbacked_symint()
+            fx = torch.empty((s0, 256), dtype=torch.bfloat16)
+            fw = torch.empty((128, 256), dtype=torch.float8_e4m3fn)
+            fsc = torch.empty((1, 2), dtype=torch.float32)
+            s_dev, s_key, s_ctx = ops.context("vxpu::fp8_block_linear", fx, fw, fsc, None, 128, 128)
+            self.assertEqual(s_dev, "cpu")
+            self.assertEqual(s_key, f"{s0}x256->128")
+            self.assertEqual(s_ctx, {})
+
+        # A shape-scoped plan-table entry matches {rows}x{K}->{N} without colliding on K.
+        table_json = json.dumps(
+            {
+                "sites": [
+                    {
+                        "op": "vxpu::fp8_block_linear",
+                        "shapes": "1x256->128",
+                        "impl": "gpu_triton",
+                    }
+                ]
+            }
+        )
+        table = plan.load_table(table_json)
+        plan_mod: Any = plan
+        matched: Any = plan_mod.table_entry(table, "vxpu::fp8_block_linear", None, "1x256->128")
+        self.assertIsNotNone(matched)
+        self.assertEqual(matched["impl"], "gpu_triton")
+        self.assertIsNone(plan_mod.table_entry(table, "vxpu::fp8_block_linear", None, "1x256->256"))
+
+        # Verify ops.select uses {rows}x{K}->{N}: 1x256->128 matches the GPU-only entry (raising
+        # ConfigError on CPU lowering), while 1x256->256 does not collide and selects reference.
+        p = plan.Plan("cpu", triton_available=False, given={"VXPU_PLAN_TABLE": table_json})
+        x1, w1, sc1, _, bn1, bk1 = fp8_block_mod.inputs("1x256->128", "cpu", seed=9)
+        with self.assertRaises(plan.ConfigError):
+            ops.select(
+                "vxpu::fp8_block_linear", x1, w1, sc1, None, bn1, bk1, plan=p, lowering=True
+            )
+        x2, w2, sc2, _, bn2, bk2 = fp8_block_mod.inputs("1x256->256", "cpu", seed=10)
+        chosen = ops.select(
+            "vxpu::fp8_block_linear", x2, w2, sc2, None, bn2, bk2, plan=p, lowering=True
+        )
+        self.assertEqual(chosen.name, "reference")
+
+        # Dynamic-shape export + CPU lowering succeeds without specializing symbolic rows.
+        x_dyn, w_dyn, sc_dyn, b_dyn, bn_dyn, bk_dyn = fp8_block_mod.inputs(
+            "4x256->128 bias", "cpu", seed=11
+        )
+        mod = _FP8BlockLinearModule(w_dyn, sc_dyn, b_dyn, bn_dyn, bk_dyn).eval()
+        seq = torch.export.Dim("seq", min=1, max=64)
+        gm = torch.export.export(mod, (x_dyn,), dynamic_shapes={"x": {0: seq}}).module()
+        rep = lower.lower(gm, plan.Plan("cpu"))
+        self.assertEqual(rep["vxpu::fp8_block_linear"]["lowered"]["reference"], 1)
+        for rows in (1, 13):
+            nx = torch.randn((rows, 256), dtype=torch.bfloat16)
+            got = cast(torch.Tensor, gm(nx))
+            want = _explicit_reference(nx, w_dyn, sc_dyn, b_dyn, bn_dyn, bk_dyn)
+            self.assertEqual(got.shape, (rows, 128))
+            self.assertTrue(torch.equal(got, want))
+
     @testutil.requires_cuda
     def test_cuda_gpu_triton_parity_and_check(self) -> None:
         """Verifies gpu_triton matches reference across decode, prefill, non-pow2, bias, and empty inputs."""
@@ -369,6 +443,46 @@ class FP8BlockLinearKernelTest(unittest.TestCase):
                     ops_mod.call("vxpu::fp8_block_linear", ref_impl.fn, nx, w, sc, bias, bn, bk),
                 )
                 torch.testing.assert_close(out_g, want, rtol=2e-2, atol=2e-2)
+
+    @testutil.requires_cuda
+    def test_cuda_dynamic_shape_export_and_lower(self) -> None:
+        """Verifies dynamic-shape export and gpu_triton lowering preserve symbolic M."""
+        triton_impl = next(im for im in plan.REGISTRY["vxpu::fp8_block_linear"] if im.name == "gpu_triton")
+        plan_mod: Any = plan
+        if triton_impl.applies is None or not triton_impl.applies(plan_mod.default_plan("cuda"), rows=1):
+            self.skipTest("gpu_triton requires Triton and CUDA SM >= 8.9")
+
+        ref_impl = plan.reference_of("vxpu::fp8_block_linear")
+        assert ref_impl is not None
+        ops_mod: Any = ops
+
+        # Test both 2D (seq, K) and 3D (1, seq, K) dynamic shapes lowered to gpu_triton.
+        for example_shape, dyn_axis in (("4x256->128 bias", 0), ("1x4x195->130", 1)):
+            x, w, sc, bias, bn, bk = fp8_block_mod.inputs(example_shape, device="cuda", seed=31)
+            mod = _FP8BlockLinearModule(w, sc, bias, bn, bk).eval()
+            seq = torch.export.Dim("seq", min=1, max=128)
+            gm = torch.export.export(mod, (x,), dynamic_shapes={"x": {dyn_axis: seq}}).module()
+            rep = lower.lower(gm, plan.Plan("cuda"))
+            self.assertEqual(rep["vxpu::fp8_block_linear"]["lowered"]["gpu_triton"], 1)
+
+            compiled_gm = torch.compile(gm)
+            for rows in (1, 37):
+                nx_shape = (rows, x.shape[-1]) if dyn_axis == 0 else (1, rows, x.shape[-1])
+                gen = torch.Generator(device="cpu").manual_seed(100 + rows)
+                nx = torch.randn(nx_shape, generator=gen, dtype=torch.float32).to(
+                    device="cuda", dtype=x.dtype
+                )
+                want = cast(
+                    torch.Tensor,
+                    ops_mod.call("vxpu::fp8_block_linear", ref_impl.fn, nx, w, sc, bias, bn, bk),
+                )
+                got_eager = cast(torch.Tensor, gm(nx))
+                self.assertEqual(got_eager.shape, want.shape)
+                torch.testing.assert_close(got_eager, want, rtol=2e-2, atol=2e-2)
+
+                got_compiled = cast(torch.Tensor, compiled_gm(nx))
+                self.assertEqual(got_compiled.shape, want.shape)
+                torch.testing.assert_close(got_compiled, want, rtol=2e-2, atol=2e-2)
 
 
 if __name__ == "__main__":
