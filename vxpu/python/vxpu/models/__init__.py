@@ -15,6 +15,27 @@
 
 """Pure-PyTorch model implementations compatible with Hugging Face checkpoints."""
 
+from .hf_loader import (
+    DEFAULT_SCALE_ATTRS,
+    FileTensorSource,
+    HF_DTYPES,
+    MappingTensorSource,
+    TensorSource,
+    cast_weight,
+    load_direct_tensors,
+    open_tensor_source,
+    set_module_tensor,
+    verify_no_meta_tensors,
+)
+from .layers import (
+    Linear,
+    RMSNorm,
+    RotaryEmbedding,
+    SwiGLUMLP,
+    apply_rotary_pos_emb,
+    dequantize_fp8,
+    fp8_linear,
+)
 from .qwen4 import (
     FullAttention,
     GatedDeltaNet,
@@ -27,18 +48,21 @@ from .qwen4 import (
     Qwen4Config,
     Qwen4ForCausalLM,
     Qwen4TextModel,
-    RMSNorm,
     RMSNormGated,
-    RotaryEmbedding,
     SparseMoE,
     load_qwen4_from_hf,
 )
 
 __all__ = [
+    "DEFAULT_SCALE_ATTRS",
+    "FileTensorSource",
     "FullAttention",
     "GatedDeltaNet",
     "GatedResidual",
+    "HF_DTYPES",
     "IndexerSelector",
+    "Linear",
+    "MappingTensorSource",
     "NGramEmbedding",
     "PLELayer",
     "QSAIndexer",
@@ -50,5 +74,15 @@ __all__ = [
     "RMSNormGated",
     "RotaryEmbedding",
     "SparseMoE",
+    "SwiGLUMLP",
+    "TensorSource",
+    "apply_rotary_pos_emb",
+    "cast_weight",
+    "dequantize_fp8",
+    "fp8_linear",
+    "load_direct_tensors",
     "load_qwen4_from_hf",
+    "open_tensor_source",
+    "set_module_tensor",
+    "verify_no_meta_tensors",
 ]

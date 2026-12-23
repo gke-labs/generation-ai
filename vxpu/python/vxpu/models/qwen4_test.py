@@ -36,7 +36,7 @@ import torch.nn.functional as F
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from vxpu.fixtures import tiny_qwen4
-from vxpu.models import qwen4
+from vxpu.models import hf_loader, layers, qwen4
 
 
 class _ShapeRecorder(TorchDispatchMode):
@@ -144,16 +144,27 @@ class Qwen4Test(unittest.TestCase):
         cls._tmpdir.cleanup()
 
     def test_no_vxpu_imports(self) -> None:
-        src = inspect.getsource(qwen4)
-        tree = ast.parse(src)
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    self.assertFalse(alias.name.startswith("vxpu"), f"Unexpected vxpu import: {alias.name}")
-            elif isinstance(node, ast.ImportFrom):
-                self.assertEqual(node.level, 0, f"Unexpected relative import in qwen4.py: {node.module}")
-                mod = node.module or ""
-                self.assertFalse(mod.startswith("vxpu"), f"Unexpected vxpu import: {mod}")
+        sibling_modules = {"hf_loader", "layers"}
+        for mod_obj in (qwen4, layers, hf_loader):
+            src = inspect.getsource(mod_obj)
+            tree = ast.parse(src)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        self.assertFalse(alias.name.startswith("vxpu"), f"Unexpected vxpu import: {alias.name}")
+                elif isinstance(node, ast.ImportFrom):
+                    mod = node.module or ""
+                    if node.level == 1:
+                        self.assertIn(
+                            mod,
+                            sibling_modules,
+                            f"Unexpected relative import in {mod_obj.__name__}: .{mod}",
+                        )
+                    else:
+                        self.assertEqual(
+                            node.level, 0, f"Unexpected relative import in {mod_obj.__name__}: {mod}"
+                        )
+                        self.assertFalse(mod.startswith("vxpu"), f"Unexpected vxpu import: {mod}")
 
     def test_numerical_equivalence_prefill_and_decode_against_hf(self) -> None:
         from transformers import StaticCache
