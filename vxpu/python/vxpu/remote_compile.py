@@ -31,6 +31,7 @@ import grpc
 import torch
 from torch._dynamo.backends.common import aot_autograd
 import torch._functorch.config as functorch_config
+from torch._ops import HigherOrderOperator
 from torch._subclasses.fake_tensor import FakeTensorMode, is_fake_tensor, maybe_get_fake_mode
 from torch.overrides import TorchFunctionMode
 from torch.utils import _pytree as pytree
@@ -40,6 +41,8 @@ from . import remote, worker_pb2, worker_server
 
 _LOG = logging.getLogger(__name__)
 _ALLOWED_NAMESPACES = ("aten", "vxpu")
+_MAX_SUBGRAPH_DEPTH = 16
+_WHILE_LOOP_OP: Any = torch.ops.higher_order.while_loop
 _STATIC_OUT_TYPES = (bool, int, float, str, bytes)
 _PASSTHROUGH_ARG_TYPES = (bool, int, float, str, torch.dtype, torch.device, torch.memory_format, torch.layout)
 _HOST_FUNCS = frozenset((
@@ -332,9 +335,45 @@ class _SlotRef:
 
 
 @dataclass(frozen=True, slots=True)
+class _RecordedAtenOp:
+    op_name: str
+    args: tuple[object, ...]
+    kwargs: tuple[tuple[str, object], ...]
+    unpack_outputs: int
+    provenance_id: int
+
+
+@dataclass(frozen=True, slots=True)
+class _RecordedWhileLoopOp:
+    cond: worker_pb2.FunctionSubgraph
+    body: worker_pb2.FunctionSubgraph
+    carried_refs: tuple[_SlotRef, ...]
+    invariant_refs: tuple[_SlotRef, ...]
+    provenance_id: int
+
+
+_RecordedOp = _RecordedAtenOp | _RecordedWhileLoopOp
+
+
+@dataclass(frozen=True, slots=True)
 class _OutSlot:
     kind: Literal["input", "result", "static"]
     value: object
+
+
+@dataclass(slots=True)
+class _WhileLoopState:
+    carried: list[tuple[torch.Tensor, _SlotRef, worker_pb2.SlotMeta]]
+    invariants: list[tuple[_SlotRef, worker_pb2.SlotMeta]]
+    inv_slot_by_ref: dict[_SlotRef, int]
+    additional_tensors: dict[int, tuple[int, torch.Tensor]]
+    additional_scalars: dict[int, object]
+    num_additional: int
+
+
+def _tensor_storage_id(tensor: torch.Tensor) -> int:
+    elem = tensor.fake_elem if isinstance(tensor, remote.RemoteTensor) else tensor
+    return int(elem.untyped_storage()._cdata)  # pyright: ignore[reportPrivateUsage]
 
 
 def _resolve_slot(ref: _SlotRef, input_slot_map: Sequence[int], num_captures: int) -> int:
@@ -342,6 +381,39 @@ def _resolve_slot(ref: _SlotRef, input_slot_map: Sequence[int], num_captures: in
         return input_slot_map[ref.index]
     num_inputs = len(input_slot_map)
     return num_inputs + ref.index if ref.kind == "capture" else num_inputs + num_captures + ref.index
+
+
+def _build_function_ops(
+    ops: Sequence[_RecordedOp], session: _CompileSession, input_slot_map: Sequence[int], num_captures: int
+) -> list[worker_pb2.FunctionOp]:
+    fn_ops: list[worker_pb2.FunctionOp] = []
+    for rec in ops:
+        if isinstance(rec, _RecordedWhileLoopOp):
+            fn_ops.append(
+                worker_pb2.FunctionOp(
+                    while_loop=worker_pb2.WhileLoopOp(
+                        cond=rec.cond,
+                        body=rec.body,
+                        carried_slots=[_resolve_slot(r, input_slot_map, num_captures) for r in rec.carried_refs],
+                        invariant_slots=[_resolve_slot(r, input_slot_map, num_captures) for r in rec.invariant_refs],
+                    ),
+                    provenance_id=rec.provenance_id,
+                )
+            )
+            continue
+        fn_ops.append(
+            worker_pb2.FunctionOp(
+                op=rec.op_name,
+                args=[_encode_fn_arg(a, session, input_slot_map, num_captures) for a in rec.args],
+                kwargs=[
+                    worker_pb2.NamedOpArg(name=k, value=_encode_fn_arg(v, session, input_slot_map, num_captures))
+                    for k, v in rec.kwargs
+                ],
+                unpack_outputs=rec.unpack_outputs,
+                provenance_id=rec.provenance_id,
+            )
+        )
+    return fn_ops
 
 
 def _encode_vxpu_arg(value: object, input_slot_map: Sequence[int], num_captures: int) -> worker_pb2.OpArg:
@@ -405,10 +477,19 @@ class _FXLowerer:
         grad_enabled: bool,
         *,
         meta_as_remote: bool = False,
+        provenance: _ProvenanceBuilder | None = None,
+        root: _FXLowerer | None = None,
+        depth: int = 0,
+        capture_promoter: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> None:
         self.session, self.fake_mode, self.grad_enabled = session, fake_mode, grad_enabled
         self.privateuse1 = not isinstance(session, remote.RemoteSession)
         self.meta_as_remote = meta_as_remote
+        self.root: _FXLowerer = root if root is not None else self
+        self.active_lowerer: _FXLowerer = self
+        self._depth = depth
+        self._capture_promoter = capture_promoter
+        self._protected_storages: set[int] = set()
         self.slot_refs: dict[int, _SlotRef] = {}
         self.slot_input_origins: dict[_SlotRef, frozenset[int]] = {}
         self.mutated_input_slots: set[int] = set()
@@ -416,9 +497,9 @@ class _FXLowerer:
         self.cap_slot_meta: list[worker_pb2.SlotMeta] = []
         self._cap_fakes: dict[int, torch.Tensor] = {}
         self.cap_fake_to_real: dict[int, torch.Tensor] = {}
-        self.ops: list[tuple[str, tuple[object, ...], tuple[tuple[str, object], ...], int, int]] = []
+        self.ops: list[_RecordedOp] = []
         self.op_slot_meta: list[worker_pb2.SlotMeta] = []
-        self.provenance = _ProvenanceBuilder()
+        self.provenance = provenance if provenance is not None else _ProvenanceBuilder()
         self.current_node: torch.fx.Node | None = None
         self.current_submodules: Mapping[str, torch.nn.Module] = {}
         self._cached_prov_node: torch.fx.Node | None = None
@@ -496,6 +577,23 @@ class _FXLowerer:
         self._cached_prov_id = prov_id
         return prov_id
 
+    def _create_fake_tensor(
+        self, shape: Sequence[int | torch.SymInt], stride: Sequence[int | torch.SymInt], dtype: torch.dtype
+    ) -> tuple[torch.Tensor, worker_pb2.SlotMeta]:
+        active = self.root.active_lowerer
+        prev = active.bypass_dispatch
+        active.bypass_dispatch = True
+        try:
+            with self.fake_mode:
+                if self.privateuse1:
+                    fake_t = torch.empty_strided(tuple(shape), tuple(stride), dtype=dtype, device="vxpu")
+                    return fake_t, _tensor_slot_meta(fake_t)
+                assert isinstance(self.session, remote.RemoteSession)
+                elem = torch.empty_strided(tuple(shape), tuple(stride), dtype=dtype, device="meta")
+                return remote.RemoteTensor.from_fake(self.session, elem), _tensor_slot_meta(elem)
+        finally:
+            active.bypass_dispatch = prev
+
     def _track_remote(self, tensor: remote.RemoteTensor) -> remote.RemoteTensor:
         if tensor.session is not self.session:
             raise _LoweringAbort("cannot mix RemoteTensors from different sessions")
@@ -503,16 +601,19 @@ class _FXLowerer:
             raise _LoweringAbort("grad-enabled RemoteTensor requires eager autograd")
         if tensor.is_fake:
             return tensor
+        if self._capture_promoter is not None:
+            promoted = self._capture_promoter(tensor)
+            assert isinstance(promoted, remote.RemoteTensor)
+            return promoted
         if (cached := self._cap_fakes.get(tensor.handle)) is not None:
             assert isinstance(cached, remote.RemoteTensor)
             return cached
         assert isinstance(self.session, remote.RemoteSession)
         cap_idx = len(self.cap_refs)
         self.cap_refs.append(tensor.handle_ref)
-        with self.fake_mode:
-            elem = torch.empty_strided(tuple(tensor.shape), tuple(tensor.stride()), dtype=tensor.dtype, device="meta")
-            fake_t = remote.RemoteTensor.from_fake(self.session, elem)
-        self.cap_slot_meta.append(_tensor_slot_meta(elem))
+        fake_t, meta = self._create_fake_tensor(tensor.shape, tensor.stride(), tensor.dtype)
+        assert isinstance(fake_t, remote.RemoteTensor)
+        self.cap_slot_meta.append(meta)
         self._cap_fakes[tensor.handle] = fake_t
         self.cap_fake_to_real[id(fake_t)] = tensor
         self.slot_refs[id(fake_t)] = _SlotRef("capture", cap_idx)
@@ -525,15 +626,16 @@ class _FXLowerer:
             raise _LoweringAbort("grad-enabled vxpu tensor requires eager autograd")
         if is_fake_tensor(tensor):
             return tensor
+        if self._capture_promoter is not None:
+            return self._capture_promoter(tensor)
         assert not isinstance(self.session, remote.RemoteSession)
         handle = self.session.extract_handle(tensor)
         if (cached := self._cap_fakes.get(handle)) is not None:
             return cached
         cap_idx = len(self.cap_refs)
         self.cap_refs.append(_VxpuCaptureRef(handle=handle, tensor=tensor, storage=tensor.untyped_storage()))
-        with self.fake_mode:
-            fake_t = torch.empty_strided(tuple(tensor.shape), tuple(tensor.stride()), dtype=tensor.dtype, device="vxpu")
-        self.cap_slot_meta.append(_tensor_slot_meta(fake_t))
+        fake_t, meta = self._create_fake_tensor(tensor.shape, tensor.stride(), tensor.dtype)
+        self.cap_slot_meta.append(meta)
         self._cap_fakes[handle] = fake_t
         self.cap_fake_to_real[id(fake_t)] = tensor
         self.slot_refs[id(fake_t)] = _SlotRef("capture", cap_idx)
@@ -608,10 +710,12 @@ class _FXLowerer:
                 assert not isinstance(self.session, remote.RemoteSession)
                 if not self.session.supports_dtype(raw_out.dtype):
                     raise _LoweringAbort(f"op {op_name} produced unsupported vxpu dtype {raw_out.dtype}")
+            if mutated is not None and _tensor_storage_id(mutated) in self._protected_storages:
+                raise _LoweringAbort(f"while_loop cond_fn mutates input in {op_name}")
             slot_idx = self.next_op_slot
             self.next_op_slot += 1
             self._track_op_effects(func, enc_args, enc_kwargs, raw_out, slot_idx, mutated)
-            self.ops.append((op_name, enc_args, enc_kwargs, 0, self._current_provenance_id()))
+            self.ops.append(_RecordedAtenOp(op_name, enc_args, enc_kwargs, 0, self._current_provenance_id()))
             self.op_slot_meta.append(_tensor_slot_meta(raw_out))
             if mutated is not None:
                 if (
@@ -627,7 +731,7 @@ class _FXLowerer:
             slot_idx = self.next_op_slot
             self.next_op_slot += 1
             self._track_op_effects(func, enc_args, enc_kwargs, raw_out, slot_idx, mutated)
-            self.ops.append((op_name, enc_args, enc_kwargs, 0, self._current_provenance_id()))
+            self.ops.append(_RecordedAtenOp(op_name, enc_args, enc_kwargs, 0, self._current_provenance_id()))
             self.op_slot_meta.append(worker_pb2.SlotMeta())
             return None
         if isinstance(raw_out, (tuple, list)):
@@ -648,7 +752,7 @@ class _FXLowerer:
                     raise _LoweringAbort(f"unsupported sequence output {type(item).__name__} from {op_name}")
             if unpack == 0:
                 seq_meta.append(worker_pb2.SlotMeta())
-            self.ops.append((op_name, enc_args, enc_kwargs, unpack, self._current_provenance_id()))
+            self.ops.append(_RecordedAtenOp(op_name, enc_args, enc_kwargs, unpack, self._current_provenance_id()))
             self.op_slot_meta.extend(seq_meta)
             return tuple(items) if isinstance(raw_out, tuple) else items
         raise _LoweringAbort(f"non-tensor output {type(raw_out).__name__} from {op_name}")
@@ -659,7 +763,7 @@ class _FXLowerer:
             # TorchDynamo lowers in-place addcmul_, addcdiv_, and tensor-alpha add_ to prims.fma.
             a, b, c = args
             if isinstance(a, torch.Tensor) and isinstance(b, (torch.Tensor, int, float)) and isinstance(c, torch.Tensor):
-                with _LoweringDispatchMode(self):
+                with _LoweringDispatchMode(self.root):
                     return torch.add(torch.mul(a, b), c)
         parts = op_name.split(".")
         if len(parts) not in (2, 3) or parts[0] not in _ALLOWED_NAMESPACES:
@@ -726,11 +830,204 @@ class _FXLowerer:
             self.bypass_dispatch = prev
         return self._record_outputs("aten.scaled_dot_product_attention.default", enc_args, enc_kwargs, raw_out, None)
 
+    def _track_loop_tensor(self, item: object, role: str) -> tuple[torch.Tensor, _SlotRef, worker_pb2.SlotMeta]:
+        if not self.privateuse1:
+            if not isinstance(item, remote.RemoteTensor):
+                raise _LoweringAbort(f"{role} must be a RemoteTensor, got {type(item).__name__}")
+            tracked_remote = self._track_remote(item)
+            tracked: torch.Tensor = tracked_remote
+            meta = _tensor_slot_meta(tracked_remote.fake_elem)
+        else:
+            if not _is_vxpu_tensor(item):
+                raise _LoweringAbort(f"{role} must be a vxpu tensor, got {type(item).__name__}")
+            assert isinstance(item, torch.Tensor)
+            tracked = self._track_vxpu(item)
+            assert not isinstance(self.session, remote.RemoteSession)
+            if not self.session.supports_dtype(tracked.dtype):
+                raise _LoweringAbort(f"{role} has unsupported vxpu dtype {tracked.dtype}")
+            meta = _tensor_slot_meta(tracked)
+        if (ref := self.slot_refs.get(id(tracked))) is None:
+            raise _LoweringAbort(f"untracked tensor in {role}")
+        return tracked, ref, meta
+
+    def _collect_while_loop_inputs(
+        self, carried_raw: Sequence[object], additional_raw: Sequence[object]
+    ) -> _WhileLoopState:
+        carried = [self._track_loop_tensor(item, "while_loop carried input") for item in carried_raw]
+        invariants: list[tuple[_SlotRef, worker_pb2.SlotMeta]] = []
+        inv_slot_by_ref: dict[_SlotRef, int] = {}
+        additional_tensors: dict[int, tuple[int, torch.Tensor]] = {}
+        additional_scalars: dict[int, object] = {}
+        for idx, item in enumerate(additional_raw):
+            if isinstance(item, torch.Tensor):
+                tensor, ref, meta = self._track_loop_tensor(item, "while_loop additional input")
+                local_slot = len(carried) + len(invariants)
+                invariants.append((ref, meta))
+                inv_slot_by_ref.setdefault(ref, local_slot)
+                additional_tensors[idx] = (local_slot, tensor)
+            elif isinstance(item, (bool, int, float, torch.SymInt)):
+                additional_scalars[idx] = item
+            else:
+                raise _LoweringAbort(f"unsupported while_loop additional input type {type(item).__name__}")
+        return _WhileLoopState(carried, invariants, inv_slot_by_ref, additional_tensors, additional_scalars, len(additional_raw))
+
+    def _trace_while_subgraph(
+        self, sub_gm: torch.fx.GraphModule, state: _WhileLoopState, *, protect_all: bool
+    ) -> tuple[_FXLowerer, object]:
+        sub_cap_fakes: dict[int, torch.Tensor] = {}
+
+        def _bind(parent_t: torch.Tensor, local_slot: int) -> torch.Tensor:
+            sub_fake, _ = self._create_fake_tensor(parent_t.shape, parent_t.stride(), parent_t.dtype)
+            input_ref = _SlotRef("input", local_slot)
+            sub_lowerer.slot_refs[id(sub_fake)] = input_ref
+            sub_lowerer.slot_input_origins[input_ref] = frozenset((local_slot,))
+            if protect_all or _tensor_storage_id(parent_t) in self._protected_storages:
+                sub_lowerer._protected_storages.add(_tensor_storage_id(sub_fake))
+            return sub_fake
+
+        def _promote_capture(tensor: torch.Tensor) -> torch.Tensor:
+            parent_t, parent_ref, parent_meta = self._track_loop_tensor(tensor, "while_loop captured tensor")
+            if (local_slot := state.inv_slot_by_ref.get(parent_ref)) is None:
+                local_slot = len(state.carried) + len(state.invariants)
+                state.invariants.append((parent_ref, parent_meta))
+                state.inv_slot_by_ref[parent_ref] = local_slot
+            if (cached := sub_cap_fakes.get(local_slot)) is not None:
+                return cached
+            sub_cap_fakes[local_slot] = local_fake = _bind(parent_t, local_slot)
+            return local_fake
+
+        sub_lowerer = _FXLowerer(
+            self.session, self.fake_mode, self.grad_enabled,
+            meta_as_remote=self.meta_as_remote, provenance=self.provenance,
+            root=self.root, depth=self._depth + 1, capture_promoter=_promote_capture,
+        )
+        sub_args: list[object] = [_bind(t, idx) for idx, (t, _, _) in enumerate(state.carried)]
+        for idx in range(state.num_additional):
+            if (tensor_spec := state.additional_tensors.get(idx)) is not None:
+                sub_args.append(_bind(tensor_spec[1], tensor_spec[0]))
+            else:
+                sub_args.append(state.additional_scalars[idx])
+        prev_active = self.root.active_lowerer
+        self.root.active_lowerer = sub_lowerer
+        try:
+            sub_out = _ProvenanceInterpreter(sub_gm, sub_lowerer).run(*sub_args)
+        finally:
+            self.root.active_lowerer = prev_active
+        return sub_lowerer, sub_out
+
+    def _build_subgraph(
+        self, sub_lowerer: _FXLowerer, input_meta: Sequence[worker_pb2.SlotMeta], output_refs: Sequence[_SlotRef]
+    ) -> worker_pb2.FunctionSubgraph:
+        total_inputs = len(input_meta)
+        identity_map = range(total_inputs)
+        slot_meta = [*input_meta, *sub_lowerer.op_slot_meta]
+        return worker_pb2.FunctionSubgraph(
+            num_inputs=total_inputs,
+            ops=_build_function_ops(sub_lowerer.ops, self.session, identity_map, 0),
+            output_slots=[_resolve_slot(ref, identity_map, 0) for ref in output_refs],
+            slot_meta=slot_meta if any(m.dtype for m in slot_meta) else (),
+        )
+
+    def _propagate_while_loop_effects(
+        self,
+        state: _WhileLoopState,
+        body_lowerer: _FXLowerer,
+        body_out_refs: Sequence[_SlotRef],
+        out_start: int,
+    ) -> None:
+        num_carried = len(state.carried)
+        carried_origins = [set(self.slot_input_origins.get(ref, ())) for _, ref, _ in state.carried]
+        inv_origins = [self.slot_input_origins.get(ref, frozenset()) for ref, _ in state.invariants]
+        changed = True
+        while changed:
+            changed = False
+            for idx, out_ref in enumerate(body_out_refs):
+                for src_slot in body_lowerer.slot_input_origins.get(out_ref, ()):
+                    src_origins = (
+                        carried_origins[src_slot] if src_slot < num_carried else inv_origins[src_slot - num_carried]
+                    )
+                    if not src_origins.issubset(carried_origins[idx]):
+                        carried_origins[idx].update(src_origins)
+                        changed = True
+        for mut_local in body_lowerer.mutated_input_slots:
+            if mut_local < num_carried:
+                self.mutated_input_slots.update(carried_origins[mut_local])
+            else:
+                self.mutated_input_slots.update(inv_origins[mut_local - num_carried])
+        for offset, origins in enumerate(carried_origins):
+            if origins:
+                self.slot_input_origins[_SlotRef("op", out_start + offset)] = frozenset(origins)
+
+    def lower_while_loop(
+        self, args: tuple[object, ...], kwargs: Mapping[str, object]
+    ) -> tuple[torch.Tensor, ...]:
+        if self._depth >= _MAX_SUBGRAPH_DEPTH:
+            raise _LoweringAbort(f"while_loop nesting depth exceeds {_MAX_SUBGRAPH_DEPTH}")
+        if len(args) != 4 or any(k != "mutated_arg_indices" for k in kwargs):
+            raise _LoweringAbort("unsupported while_loop signature")
+        cond_fn, body_fn, carried_raw, additional_raw = args
+        if not isinstance(cond_fn, torch.fx.GraphModule) or not isinstance(body_fn, torch.fx.GraphModule):
+            raise _LoweringAbort("while_loop cond_fn and body_fn must be FX GraphModules")
+        if not isinstance(carried_raw, (tuple, list)) or not carried_raw or not isinstance(additional_raw, (tuple, list)):
+            raise _LoweringAbort("while_loop requires non-empty carried and sequence additional inputs")
+
+        state = self._collect_while_loop_inputs(
+            cast(Sequence[object], carried_raw), cast(Sequence[object], additional_raw)
+        )
+        cond_lowerer, cond_out = self._trace_while_subgraph(cond_fn, state, protect_all=True)
+        if cond_lowerer.mutated_input_slots:
+            raise _LoweringAbort("while_loop cond_fn mutates input")
+        cond_t, cond_out_ref, _ = cond_lowerer._track_loop_tensor(cond_out, "while_loop cond_fn output")
+        if cond_t.dtype != torch.bool or cond_t.ndim != 0:
+            raise _LoweringAbort(f"while_loop cond_fn must return 0-D bool tensor, got {cond_t.dtype} {tuple(cond_t.shape)}")
+
+        body_lowerer, body_out = self._trace_while_subgraph(body_fn, state, protect_all=False)
+        if not isinstance(body_out, (tuple, list)) or len(cast(Sequence[object], body_out)) != len(state.carried):
+            raise _LoweringAbort("while_loop body_fn must return one tensor per carried input")
+        body_out_refs: list[_SlotRef] = []
+        for idx, item in enumerate(cast(Sequence[object], body_out)):
+            out_t, out_ref, _ = body_lowerer._track_loop_tensor(item, "while_loop body_fn output")
+            expected = state.carried[idx][0]
+            if (
+                tuple(out_t.shape) != tuple(expected.shape)
+                or tuple(out_t.stride()) != tuple(expected.stride())
+                or out_t.dtype != expected.dtype
+            ):
+                raise _LoweringAbort("while_loop body_fn output metadata does not match carried input")
+            body_out_refs.append(out_ref)
+
+        sub_input_meta = [*(m for _, _, m in state.carried), *(m for _, m in state.invariants)]
+        start = self.next_op_slot
+        self.next_op_slot += len(state.carried)
+        self._propagate_while_loop_effects(state, body_lowerer, body_out_refs, start)
+        self.ops.append(
+            _RecordedWhileLoopOp(
+                cond=self._build_subgraph(cond_lowerer, sub_input_meta, [cond_out_ref]),
+                body=self._build_subgraph(body_lowerer, sub_input_meta, body_out_refs),
+                carried_refs=tuple(r for _, r, _ in state.carried),
+                invariant_refs=tuple(r for r, _ in state.invariants),
+                provenance_id=self._current_provenance_id(),
+            )
+        )
+        out_tensors: list[torch.Tensor] = []
+        for offset, (carried_t, _, _) in enumerate(state.carried):
+            out_t, meta = self._create_fake_tensor(carried_t.shape, carried_t.stride(), carried_t.dtype)
+            self.slot_refs[id(out_t)] = _SlotRef("op", start + offset)
+            self.op_slot_meta.append(meta)
+            out_tensors.append(out_t)
+        return tuple(out_tensors)
+
 
 class _LoweringDispatchMode(TorchDispatchMode):
+    supports_higher_order_operators = True
+
     def __init__(self, lowerer: _FXLowerer) -> None:
         super().__init__()  # pyright: ignore[reportUnknownMemberType]
-        self._lowerer = lowerer
+        self._root = lowerer.root
+
+    @property
+    def _lowerer(self) -> _FXLowerer:
+        return self._root.active_lowerer
 
     def __torch_dispatch__(  # pyright: ignore[reportIncompatibleMethodOverride]
         self, func: Any, types: tuple[type, ...], args: tuple[object, ...] = (), kwargs: Mapping[str, object] | None = None
@@ -740,13 +1037,19 @@ class _LoweringDispatchMode(TorchDispatchMode):
             self._lowerer.privateuse1 and func is torch.ops.prim.device.default
         ):
             return func(*args, **kw)
+        if isinstance(func, HigherOrderOperator):
+            raise _LoweringAbort(f"unsupported higher-order op {func}")
         return self._lowerer.dispatch_aten(func, args, kw)
 
 
 class _LoweringFunctionMode(TorchFunctionMode):
     def __init__(self, lowerer: _FXLowerer) -> None:
         super().__init__()
-        self._lowerer = lowerer
+        self._root = lowerer.root
+
+    @property
+    def _lowerer(self) -> _FXLowerer:
+        return self._root.active_lowerer
 
     def __torch_function__(  # pyright: ignore[reportIncompatibleMethodOverride]
         self, func: Any, types: tuple[type, ...], args: tuple[object, ...] = (), kwargs: Mapping[str, object] | None = None
@@ -1054,6 +1357,18 @@ class _ProvenanceInterpreter(torch.fx.Interpreter):
         self.extra_traceback = False
         self._lowerer = lowerer
 
+    def call_function(
+        self,
+        target: Any,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> Any:
+        if target is _WHILE_LOOP_OP:
+            return self._lowerer.lower_while_loop(args, kwargs)
+        if isinstance(target, HigherOrderOperator):
+            raise _LoweringAbort(f"unsupported higher-order op {target}")
+        return super().call_function(target, args, kwargs)
+
     def run_node(self, n: torch.fx.Node) -> Any:
         if n.op not in ("call_function", "call_method", "call_module"):
             return super().run_node(n)
@@ -1279,19 +1594,7 @@ def _lower_graph(
                 return None
         fn_handle: _HandleLike | None = None
         if lowerer.ops:
-            fn_ops = [
-                worker_pb2.FunctionOp(
-                    op=op_name,
-                    args=[_encode_fn_arg(a, session, input_slot_map, num_captures) for a in op_args],
-                    kwargs=[
-                        worker_pb2.NamedOpArg(name=k, value=_encode_fn_arg(v, session, input_slot_map, num_captures))
-                        for k, v in op_kwargs
-                    ],
-                    unpack_outputs=unpack,
-                    provenance_id=prov_id,
-                )
-                for op_name, op_args, op_kwargs, unpack, prov_id in lowerer.ops
-            ]
+            fn_ops = _build_function_ops(lowerer.ops, session, input_slot_map, num_captures)
             slot_meta = [
                 *(input_slot_meta[i] for i in dynamic_slots),
                 *(input_slot_meta[i] for i in bound_slots),
@@ -1481,7 +1784,10 @@ def _graph_values(gm: torch.fx.GraphModule, example_inputs: Sequence[object]) ->
             obj: object = gm
             for atom in node.target.split("."):
                 obj = getattr(obj, atom, None)
-            yield obj
+            if isinstance(obj, torch.fx.GraphModule):
+                yield from _graph_values(obj, ())
+            else:
+                yield obj
         yield node.meta.get("example_value")
         yield node.meta.get("val")
 

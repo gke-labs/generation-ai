@@ -1606,7 +1606,10 @@ protocol backed by a `meta` tensor so TorchDynamo traces functions and
 graphs, the backend lowers each Dynamo FX `GraphModule` directly into `aten.*`
 and `vxpu.*` ops via `TensorWorker.DefineFunction`, attaches static per-slot
 shapes and dtypes from `FakeTensorMode` as `DefineFunctionRequest.slot_meta`,
-and replays matching calls through `CallFunction`. When autograd is active and
+and replays matching calls through `CallFunction`. The backend also lowers
+`torch._higher_order_ops.while_loop` nodes into `WhileLoopOp` subgraphs with
+carried state, invariant inputs, and per-slot metadata so multi-step loops
+execute in a single `CallFunction` or `StreamCallFunction` RPC. When autograd is active and
 at least one remote input or `nn.Parameter` requires gradients, the backend
 wraps lowering with PyTorch's `aot_autograd` (`fw_compiler` and `bw_compiler`,
 with `keep_inference_input_mutations=True`) so both the forward and backward graphs

@@ -37,6 +37,7 @@ from torch import nn
 from torch._C._dynamo import eval_frame as _dynamo_eval_frame
 from torch._dynamo import convert_frame as _dynamo_convert_frame
 from torch._dynamo.utils import counters as _dynamo_counters
+import torch._higher_order_ops as _higher_order_ops
 import torch.nn.functional as F
 from torch.utils._python_dispatch import (
     _get_current_dispatch_mode_stack,  # pyright: ignore[reportPrivateUsage]
@@ -45,6 +46,9 @@ from torch.utils._python_dispatch import (
 from vxpu import ops as _vxpu_ops, remote, worker_pb2, worker_pb2_grpc, worker_server
 
 del _vxpu_ops
+
+_while_loop: Callable[..., Any] = getattr(_higher_order_ops, "while_loop")
+_cond_op: Callable[..., Any] = getattr(torch, "cond")
 
 
 def _backward(loss: torch.Tensor, gradient: torch.Tensor | None = None) -> None:
@@ -172,6 +176,34 @@ class _CountingServicer(worker_server.TensorWorkerServicer):
     ) -> worker_pb2.FreeFunctionsResponse:
         self.freed_functions.extend(int(h) for h in request.handles)
         return super().FreeFunctions(request, context)
+
+
+def _make_while_loop_gm(
+    cond_gm: torch.fx.GraphModule,
+    body_gm: torch.fx.GraphModule,
+    num_carried: int,
+    num_additional: int = 0,
+    *,
+    mutated_arg_indices: str = "",
+    sum_additional_idx: int | None = None,
+) -> torch.fx.GraphModule:
+    root_g = torch.fx.Graph()
+    carried = tuple(root_g.placeholder(f"c{i}") for i in range(num_carried))
+    additional = tuple(root_g.placeholder(f"a{i}") for i in range(num_additional))
+    wl_kw: dict[str, Any] = {"mutated_arg_indices": mutated_arg_indices} if mutated_arg_indices else {}
+    wl_node = root_g.call_function(
+        torch.ops.higher_order.while_loop,
+        (root_g.get_attr("cond_fn"), root_g.get_attr("body_fn"), carried, additional),
+        wl_kw,
+    )
+    outs = [root_g.call_function(operator.getitem, (wl_node, i)) for i in range(num_carried)]
+    if sum_additional_idx is not None:
+        outs.append(root_g.call_method("sum", (additional[sum_additional_idx],), {"dim": 0}))
+    root_g.output(tuple(outs))
+    root_mod = nn.Module()
+    root_mod.add_module("cond_fn", cond_gm)
+    root_mod.add_module("body_fn", body_gm)
+    return torch.fx.GraphModule(root_mod, root_g)
 
 
 class TestRemoteCompileBackend(unittest.TestCase):
@@ -2283,6 +2315,426 @@ with torch_vxpu.connect(addr, device="cpu") as sess:
         # to unary CallFunction with 1 dynamic handle.
         self.assertEqual([len(hs) for hs in self.servicer.stream_call_input_handles], [1, 1, 1, 1])
         self.assertEqual([len(hs) for hs in self.servicer.call_input_handles], [1])
+
+    def test_while_loop_lowering_autoregressive_eos_zero_iter_and_invariants(self) -> None:
+        """Lowers torch._higher_order_ops.while_loop into a single-RPC DefineFunction WhileLoopOp."""
+
+        class MiniDecoder(nn.Module):
+            def __init__(self, vocab: int, hidden: int, max_steps: int, eos_token: int) -> None:
+                super().__init__()
+                self.embed = nn.Embedding(vocab, hidden)
+                self.proj = nn.Linear(hidden, vocab, bias=False)
+                self.max_steps = max_steps
+                self.eos_token = eos_token
+
+            def forward(
+                self, start_token: torch.Tensor, init_done: torch.Tensor
+            ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+                step = torch.zeros((), dtype=torch.int64, device=start_token.device)
+                tokens = torch.zeros((self.max_steps,), dtype=torch.int64, device=start_token.device)
+
+                def cond_fn(
+                    cur_step: torch.Tensor,
+                    cur_tok: torch.Tensor,
+                    out_tokens: torch.Tensor,
+                    is_done: torch.Tensor,
+                ) -> torch.Tensor:
+                    del cur_tok, out_tokens
+                    return (cur_step < self.max_steps) & (~is_done)
+
+                def body_fn(
+                    cur_step: torch.Tensor,
+                    cur_tok: torch.Tensor,
+                    out_tokens: torch.Tensor,
+                    is_done: torch.Tensor,
+                ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+                    logits = self.proj(self.embed(cur_tok.unsqueeze(0))).squeeze(0)
+                    next_tok = torch.argmax(logits, dim=-1)
+                    next_tokens = out_tokens.index_copy(0, cur_step.unsqueeze(0), next_tok.unsqueeze(0))
+                    next_done = is_done | (next_tok == self.eos_token)
+                    return cur_step + 1, next_tok, next_tokens, next_done
+
+                out: Any = _while_loop(cond_fn, body_fn, (step, start_token, tokens, init_done))
+                return out
+
+        def _assert_subgraph_slot_meta(sub: worker_pb2.FunctionSubgraph) -> None:
+            total_slots = int(sub.num_inputs)
+            for op in sub.ops:
+                if op.HasField("while_loop"):
+                    total_slots += len(op.while_loop.carried_slots)
+                else:
+                    total_slots += max(int(op.unpack_outputs), 1)
+            self.assertEqual(len(sub.slot_meta), total_slots)
+            self.assertTrue(all(bool(m.dtype) for m in sub.slot_meta))
+
+        ref = MiniDecoder(vocab=6, hidden=6, max_steps=5, eos_token=3).eval()
+        with torch.no_grad():
+            ref.embed.weight.copy_(torch.eye(6))
+            # Deterministic transitions: 0 -> 1 -> 2 -> 3 (EOS), and 4 -> 5 -> 4 (no EOS).
+            w = torch.zeros(6, 6)
+            w[1, 0] = 10.0
+            w[2, 1] = 10.0
+            w[3, 2] = 10.0
+            w[3, 3] = 10.0
+            w[5, 4] = 10.0
+            w[4, 5] = 10.0
+            ref.proj.weight.copy_(w)
+            want_early = ref(torch.tensor(0, dtype=torch.int64), torch.tensor(False))
+            want_full = ref(torch.tensor(4, dtype=torch.int64), torch.tensor(False))
+            want_zero = ref(torch.tensor(0, dtype=torch.int64), torch.tensor(True))
+
+        with remote.enable(router=self.address, device="cpu") as sess:
+            for backend_fn, expect_compile in (
+                (remote.backend, False),
+                (remote.compiled_backend, True),
+            ):
+                torch.compiler.reset()
+                self.servicer.reset_counts()
+                mod = copy.deepcopy(ref).to("cuda")
+                compiled_mod = torch.compile(mod, backend=backend_fn, fullgraph=True)
+
+                with torch.no_grad():
+                    tok0 = torch.tensor(0, dtype=torch.int64).to("cuda")
+                    tok4 = torch.tensor(4, dtype=torch.int64).to("cuda")
+                    f_flag = torch.tensor(False).to("cuda")
+                    t_flag = torch.tensor(True).to("cuda")
+                    self.servicer.reset_counts()
+
+                    got_early = compiled_mod(tok0, f_flag)
+                    self.assertEqual(len(self.servicer.define_requests), 1)
+                    self.assertEqual(self.servicer.define_compiles, [expect_compile])
+                    self.assertEqual(len(self.servicer.call_handles), 1)
+                    self.assertEqual(self.servicer.run_ops, [])
+
+                    got_full = compiled_mod(tok4, f_flag)
+                    self.assertEqual(len(self.servicer.define_requests), 1)
+                    self.assertEqual(len(self.servicer.call_handles), 2)
+                    self.assertEqual(self.servicer.run_ops, [])
+
+                    got_zero = compiled_mod(tok0, t_flag)
+                    self.assertEqual(len(self.servicer.define_requests), 1)
+                    self.assertEqual(len(self.servicer.call_handles), 3)
+                    self.assertEqual(self.servicer.run_ops, [])
+
+                req = self.servicer.define_requests[0]
+                self.assertEqual(int(req.num_inputs), 2)
+                self.assertEqual(len(req.bound_input_handles), 2)
+                self.assertEqual([len(hs) for hs in self.servicer.call_input_handles], [2, 2, 2])
+                wl_ops = [op for op in req.ops if op.HasField("while_loop")]
+                self.assertEqual(len(wl_ops), 1)
+                wl = wl_ops[0].while_loop
+                self.assertEqual(len(wl.carried_slots), 4)
+                self.assertEqual(list(wl.invariant_slots), [2, 3])
+                self.assertEqual(int(wl.cond.num_inputs), 6)
+                self.assertEqual(int(wl.body.num_inputs), 6)
+                self.assertEqual(len(wl.cond.output_slots), 1)
+                self.assertEqual(len(wl.body.output_slots), 4)
+                _assert_subgraph_slot_meta(wl.cond)
+                _assert_subgraph_slot_meta(wl.body)
+                self.assertGreater(len(req.provenance.entries), 0)
+                self.assertTrue(any(op.provenance_id > 0 for op in wl.body.ops))
+
+                for got_tuple, want_tuple in (
+                    (got_early, want_early),
+                    (got_full, want_full),
+                    (got_zero, want_zero),
+                ):
+                    for g, w_t in zip(got_tuple, want_tuple, strict=True):
+                        torch.testing.assert_close(g.cpu(), w_t)
+                self.assertEqual(int(got_early[0].cpu().item()), 3)
+                self.assertEqual(got_early[2].cpu().tolist(), [1, 2, 3, 0, 0])
+                self.assertEqual(int(got_full[0].cpu().item()), 5)
+                self.assertEqual(got_full[2].cpu().tolist(), [5, 4, 5, 4, 5])
+                self.assertEqual(int(got_zero[0].cpu().item()), 0)
+                self.assertEqual(got_zero[2].cpu().tolist(), [0, 0, 0, 0, 0])
+
+            # In-place invariant buffer mutation keeps a bindable placeholder dynamic while
+            # read-only parameters and captured live tensors bind into bound_input_handles.
+            live_bias = torch.tensor([1.5, -0.5, 2.0, 0.25]).to("cuda")
+            scale_param = nn.Parameter(torch.tensor([2.0, 2.0, 2.0, 2.0]).to("cuda"), requires_grad=False)
+            cache_param = nn.Parameter(torch.zeros(3, 4).to("cuda"), requires_grad=False)
+            cond_g = torch.fx.Graph()
+            c_step = cond_g.placeholder("step")
+            _, _, _ = cond_g.placeholder("state"), cond_g.placeholder("scale"), cond_g.placeholder("cache")
+            cond_g.output(cond_g.call_function(operator.lt, (c_step, 3)))
+            body_g = torch.fx.Graph()
+            b_step, b_state, b_scale, b_cache = (
+                body_g.placeholder("step"),
+                body_g.placeholder("state"),
+                body_g.placeholder("scale"),
+                body_g.placeholder("cache"),
+            )
+            scaled_bias = body_g.call_function(operator.mul, (body_g.get_attr("bias"), b_scale))
+            nxt_state = body_g.call_function(operator.add, (b_state, scaled_bias))
+            body_g.call_method(
+                "index_copy_",
+                (b_cache, 0, body_g.call_method("unsqueeze", (b_step, 0)), body_g.call_method("unsqueeze", (nxt_state, 0))),
+            )
+            body_g.output((body_g.call_function(operator.add, (b_step, 1)), nxt_state))
+            body_root = nn.Module()
+            body_root.register_buffer("bias", live_bias)
+            cap_gm = _make_while_loop_gm(
+                torch.fx.GraphModule({}, cond_g),
+                torch.fx.GraphModule(body_root, body_g),
+                num_carried=2,
+                num_additional=2,
+                mutated_arg_indices="3",
+                sum_additional_idx=1,
+            )
+            step_in = torch.tensor(0, dtype=torch.int64).to("cuda")
+            state_in = torch.zeros(4).to("cuda")
+            self.servicer.reset_counts()
+            with torch.no_grad():
+                lowered_cap = remote.backend(cap_gm, [step_in, state_in, scale_param, cache_param])
+                cap_step, cap_state, cap_cache_sum = lowered_cap(step_in, state_in, scale_param, cache_param)
+            self.assertEqual(len(self.servicer.define_requests), 1)
+            self.assertEqual(len(self.servicer.call_handles), 1)
+            self.assertEqual(self.servicer.run_ops, [])
+            cap_req = self.servicer.define_requests[0]
+            # Dynamic slots: [0: step, 1: state, 2: cache_param (mutated)]; bound slots: [3: scale_param, 4: live_bias].
+            self.assertEqual(int(cap_req.num_inputs), 3)
+            self.assertEqual(len(cap_req.bound_input_handles), 2)
+            self.assertEqual([len(hs) for hs in self.servicer.call_input_handles], [3])
+            cap_wl = cap_req.ops[0].while_loop
+            self.assertEqual(list(cap_wl.carried_slots), [0, 1])
+            self.assertEqual(list(cap_wl.invariant_slots), [3, 2, 4])
+            self.assertEqual(int(cap_step.cpu().item()), 3)
+            delta_ref = torch.tensor([1.5, -0.5, 2.0, 0.25]) * 2.0
+            torch.testing.assert_close(cap_state.cpu(), delta_ref * 3.0)
+            torch.testing.assert_close(cap_cache_sum.cpu(), delta_ref * 6.0)
+            torch.testing.assert_close(
+                cache_param.cpu(), torch.stack([delta_ref, delta_ref * 2.0, delta_ref * 3.0], dim=0)
+            )
+
+            # Nested while_loop + dynamic=True (unused SymInts threaded into additional_inputs).
+            def nested_loop(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                outer_i = torch.zeros((), dtype=torch.int64, device=x.device)
+
+                def outer_cond(i: torch.Tensor, _s: torch.Tensor) -> torch.Tensor:
+                    return i < 2
+
+                def outer_body(i: torch.Tensor, s: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                    inner_j = torch.zeros((), dtype=torch.int64, device=s.device)
+
+                    def inner_cond(j: torch.Tensor, _s: torch.Tensor) -> torch.Tensor:
+                        return j < 3
+
+                    def inner_body(j: torch.Tensor, inner_s: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                        return j + 1, inner_s + 1.0
+
+                    inner_out: tuple[torch.Tensor, torch.Tensor] = _while_loop(
+                        inner_cond, inner_body, (inner_j, s)
+                    )
+                    return i + 1, inner_out[1]
+
+                out: tuple[torch.Tensor, torch.Tensor] = _while_loop(outer_cond, outer_body, (outer_i, x))
+                return out
+
+            torch.compiler.reset()
+            x_nested_ref = torch.randn(2, 4)
+            compiled_nested = torch.compile(nested_loop, backend=remote.backend, dynamic=True, fullgraph=True)
+            self.servicer.reset_counts()
+            with torch.no_grad():
+                got_iters, got_nested = compiled_nested(x_nested_ref.to("cuda"))
+            self.assertEqual(len(self.servicer.define_requests), 1)
+            self.assertEqual(len(self.servicer.call_handles), 1)
+            self.assertEqual(self.servicer.run_ops, [])
+            outer_wl = [op for op in self.servicer.define_requests[0].ops if op.HasField("while_loop")]
+            self.assertEqual(len(outer_wl), 1)
+            self.assertEqual(len([op for op in outer_wl[0].while_loop.body.ops if op.HasField("while_loop")]), 1)
+            self.assertEqual(int(got_iters.cpu().item()), 2)
+            torch.testing.assert_close(got_nested.cpu(), x_nested_ref + 6.0, atol=1e-5, rtol=1e-5)
+            self.assertFalse(sess.closed)
+
+    def test_while_loop_and_higher_order_op_fallbacks(self) -> None:
+        """Falls back cleanly to eager for unsupported higher-order ops and non-remote/mixed subgraphs."""
+        x_ref = torch.randn(2, 4)
+        w_ref = torch.randn(4, 4)
+
+        def _lt_tensor(limit: int) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
+            def _cond(step: torch.Tensor, _s: torch.Tensor) -> torch.Tensor:
+                return step < limit
+
+            return _cond
+
+        def _lt_int(limit: int) -> Callable[[int, torch.Tensor], bool]:
+            def _cond(step: int, _s: torch.Tensor) -> bool:
+                return step < limit
+
+            return _cond
+
+        with remote.enable(router=self.address, device="cpu") as sess:
+            x, w = x_ref.to("cuda"), w_ref.to("cuda")
+
+            # 1. Non-tensor carried input (Python int counter) falls back cleanly to eager.
+            def int_carry_loop(a: torch.Tensor, weight: torch.Tensor) -> tuple[object, torch.Tensor]:
+                def body(step: int, state: torch.Tensor) -> tuple[int, torch.Tensor]:
+                    return step + 1, state @ weight
+
+                out: tuple[object, torch.Tensor] = _while_loop(_lt_int(3), body, (0, a))
+                return out
+
+            torch.compiler.reset()
+            self.servicer.reset_counts()
+            with torch.no_grad():
+                got_step, got_state = torch.compile(int_carry_loop, backend=remote.backend, fullgraph=True)(x, w)
+            self.assertEqual(self.servicer.define_requests, [])
+            self.assertEqual(got_step, 3)
+            torch.testing.assert_close(got_state.cpu(), x_ref @ w_ref @ w_ref @ w_ref, atol=1e-5, rtol=1e-5)
+
+            # 2. Unsupported op, host transfer, and scalar-only loop with remote factory fall back cleanly.
+            def unsupported_body_loop(a: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                step0 = torch.zeros((), dtype=torch.int64, device=a.device)
+
+                def body(step: torch.Tensor, s: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                    return step + 1, _unsupported_scale(s)
+
+                out: tuple[torch.Tensor, torch.Tensor] = _while_loop(_lt_tensor(2), body, (step0, a))
+                return out
+
+            torch.compiler.reset()
+            self.servicer.reset_counts()
+            with torch.no_grad(), self.assertRaises(grpc.RpcError):
+                torch.compile(unsupported_body_loop, backend=remote.backend, fullgraph=True)(x)
+            self.assertEqual(self.servicer.define_requests, [])
+
+            def host_transfer_loop(a: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                step0 = torch.zeros((), dtype=torch.int64, device=a.device)
+
+                def body(step: torch.Tensor, s: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                    return step + 1, (s.cpu() + 1.5).to(s.device)
+
+                out: tuple[torch.Tensor, torch.Tensor] = _while_loop(_lt_tensor(2), body, (step0, a))
+                return out
+
+            torch.compiler.reset()
+            self.servicer.reset_counts()
+            with torch.no_grad():
+                h_step, h_state = torch.compile(host_transfer_loop, backend=remote.backend, fullgraph=True)(x)
+            self.assertEqual(self.servicer.define_requests, [])
+            self.assertEqual(int(h_step.cpu().item()), 2)
+            torch.testing.assert_close(h_state.cpu(), x_ref + 3.0, atol=1e-5, rtol=1e-5)
+
+            def scalar_remote_factory_loop() -> tuple[int, torch.Tensor]:
+                def body(step: int, acc: torch.Tensor) -> tuple[int, torch.Tensor]:
+                    return step + 1, acc + torch.ones(2, device="cuda").cpu()
+
+                out: tuple[int, torch.Tensor] = _while_loop(_lt_int(2), body, (0, torch.zeros(2)))
+                return out
+
+            torch.compiler.reset()
+            self.servicer.reset_counts()
+            with torch.no_grad():
+                sf_step, sf_acc = torch.compile(scalar_remote_factory_loop, backend=remote.backend, fullgraph=True)()
+            self.assertEqual(self.servicer.define_requests, [])
+            self.assertEqual(sf_step, 2)
+            torch.testing.assert_close(sf_acc, torch.full((2,), 2.0))
+
+            # 3. Stride-changing body_fn plus view-aliased and nested-loop cond_fn mutations abort locally.
+            cond_lt1_g = torch.fx.Graph()
+            cl1_s, _ = cond_lt1_g.placeholder("step"), cond_lt1_g.placeholder("state")
+            cond_lt1_g.output(cond_lt1_g.call_function(operator.lt, (cl1_s, 1)))
+            body_t_g = torch.fx.Graph()
+            bt_s, bt_st = body_t_g.placeholder("step"), body_t_g.placeholder("state")
+            body_t_g.output(
+                (body_t_g.call_function(operator.add, (bt_s, 1)), body_t_g.call_method("t", (bt_st,)))
+            )
+            sq_ref = torch.randn(3, 3)
+            sq_rem = sq_ref.to("cuda")
+            step_zero = torch.tensor(0, dtype=torch.int64).to("cuda")
+            self.servicer.reset_counts()
+            with torch.no_grad():
+                st_runner = remote.backend(
+                    _make_while_loop_gm(torch.fx.GraphModule({}, cond_lt1_g), torch.fx.GraphModule({}, body_t_g), 2),
+                    [step_zero, sq_rem],
+                )
+                self.assertEqual(self.servicer.define_requests, [])
+                st_step, st_out = st_runner(step_zero, sq_rem)
+            self.assertEqual(int(st_step.cpu().item()), 1)
+            torch.testing.assert_close(st_out.cpu(), sq_ref.t())
+
+            body_noop_g = torch.fx.Graph()
+            bs, bst = body_noop_g.placeholder("step"), body_noop_g.placeholder("state")
+            body_noop_g.output((body_noop_g.call_function(operator.add, (bs, 1)), bst))
+            body_noop_gm = torch.fx.GraphModule({}, body_noop_g)
+
+            view_cond_g = torch.fx.Graph()
+            vc_step, vc_state = view_cond_g.placeholder("step"), view_cond_g.placeholder("state")
+            view_cond_g.call_method("add_", (view_cond_g.call_method("view", (vc_state, -1)), 0.0))
+            view_cond_g.output(view_cond_g.call_function(operator.lt, (vc_step, 2)))
+
+            inner_cond_g = torch.fx.Graph()
+            ic_s, _ = inner_cond_g.placeholder("k"), inner_cond_g.placeholder("s")
+            inner_cond_g.output(inner_cond_g.call_function(operator.lt, (ic_s, 1)))
+            inner_body_g = torch.fx.Graph()
+            ib_k, ib_s = inner_body_g.placeholder("k"), inner_body_g.placeholder("s")
+            inner_body_g.call_method("add_", (inner_body_g.call_method("view", (ib_s, -1)), 0.0))
+            inner_body_g.output((inner_body_g.call_function(operator.add, (ib_k, 1)), ib_s))
+            nested_cond_g = torch.fx.Graph()
+            nc_step, nc_state = nested_cond_g.placeholder("step"), nested_cond_g.placeholder("state")
+            nested_cond_g.call_function(
+                torch.ops.higher_order.while_loop,
+                (nested_cond_g.get_attr("ic"), nested_cond_g.get_attr("ib"), (nc_step, nc_state), ()),
+            )
+            nested_cond_g.output(nested_cond_g.call_function(operator.lt, (nc_step, 2)))
+            nested_cond_root = nn.Module()
+            nested_cond_root.add_module("ic", torch.fx.GraphModule({}, inner_cond_g))
+            nested_cond_root.add_module("ib", torch.fx.GraphModule({}, inner_body_g))
+
+            for bad_cond_gm in (
+                torch.fx.GraphModule({}, view_cond_g),
+                torch.fx.GraphModule(nested_cond_root, nested_cond_g),
+            ):
+                bad_gm = _make_while_loop_gm(bad_cond_gm, body_noop_gm, num_carried=2)
+                self.servicer.reset_counts()
+                with torch.no_grad():
+                    runner = remote.backend(bad_gm, [step_zero, x])
+                    self.assertEqual(self.servicer.define_requests, [])
+                    res_step, res_state = runner(step_zero, x)
+                self.assertEqual(int(res_step.cpu().item()), 2)
+                torch.testing.assert_close(res_state.cpu(), x_ref)
+
+            # 5. Mixed-session RemoteTensor in while_loop aborts lowering without DefineFunction.
+            other_sess = remote.RemoteSession(self.address, "cpu", "", "", 30.0)
+            try:
+                other_t = other_sess.put_tensor(torch.ones(2, 4))
+
+                def mixed_sess_loop(a: torch.Tensor, foreign: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                    step0 = torch.zeros((), dtype=torch.int64, device=a.device)
+
+                    def body(step: torch.Tensor, s: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                        return step + 1, s + foreign
+
+                    out: tuple[torch.Tensor, torch.Tensor] = _while_loop(_lt_tensor(1), body, (step0, a))
+                    return out
+
+                torch.compiler.reset()
+                self.servicer.reset_counts()
+                with torch.no_grad(), self.assertRaisesRegex(RuntimeError, "different sessions"):
+                    torch.compile(mixed_sess_loop, backend=remote.backend, fullgraph=True)(x, other_t)
+                self.assertEqual(self.servicer.define_requests, [])
+            finally:
+                other_sess.close()
+
+            # 6. Unsupported HigherOrderOperator (torch.cond) falls back cleanly to eager end-to-end.
+            def _add_one(t: torch.Tensor) -> torch.Tensor:
+                return t + 1.0
+
+            def _sub_one(t: torch.Tensor) -> torch.Tensor:
+                return t - 1.0
+
+            def cond_fallback(a: torch.Tensor) -> torch.Tensor:
+                out: torch.Tensor = _cond_op(a.sum() > 0, _add_one, _sub_one, (torch.ones(2, 4),))
+                return out
+
+            torch.compiler.reset()
+            self.servicer.reset_counts()
+            with torch.no_grad():
+                got_cond = torch.compile(cond_fallback, backend=remote.backend, fullgraph=True)(x)
+            self.assertEqual(self.servicer.define_requests, [])
+            want_cond = torch.ones(2, 4) + (1.0 if float(x_ref.sum().item()) > 0 else -1.0)
+            torch.testing.assert_close(got_cond, want_cond)
+            self.assertFalse(sess.closed)
 
 
 if __name__ == "__main__":
