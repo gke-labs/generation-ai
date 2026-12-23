@@ -5704,6 +5704,240 @@ func (*StreamResponse_SyncReply) isStreamResponse_Frame() {}
 
 func (*StreamResponse_ErrorReply) isStreamResponse_Frame() {}
 
+// FunctionRewriteRuleInfo summarizes how many times one router rewrite rule
+// fired on a DefineFunction op graph.
+type FunctionRewriteRuleInfo struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Rule identifies the router fusion or rewrite rule that applied, such as
+	// "fused_add_rmsnorm".
+	Rule string `protobuf:"bytes,1,opt,name=rule,proto3" json:"rule,omitempty"`
+	// AppliedCount is the number of matches rewritten by this rule in the
+	// function graph.
+	AppliedCount  uint32 `protobuf:"varint,2,opt,name=applied_count,json=appliedCount,proto3" json:"applied_count,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *FunctionRewriteRuleInfo) Reset() {
+	*x = FunctionRewriteRuleInfo{}
+	mi := &file_proto_worker_proto_msgTypes[72]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *FunctionRewriteRuleInfo) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*FunctionRewriteRuleInfo) ProtoMessage() {}
+
+func (x *FunctionRewriteRuleInfo) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_worker_proto_msgTypes[72]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use FunctionRewriteRuleInfo.ProtoReflect.Descriptor instead.
+func (*FunctionRewriteRuleInfo) Descriptor() ([]byte, []int) {
+	return file_proto_worker_proto_rawDescGZIP(), []int{72}
+}
+
+func (x *FunctionRewriteRuleInfo) GetRule() string {
+	if x != nil {
+		return x.Rule
+	}
+	return ""
+}
+
+func (x *FunctionRewriteRuleInfo) GetAppliedCount() uint32 {
+	if x != nil {
+		return x.AppliedCount
+	}
+	return 0
+}
+
+// FunctionTraceArtifact captures one DefineFunction op graph before and after
+// router rewrites together with its target hardware context and observed
+// execution statistics. The router serializes each artifact as protojson when
+// opt-in trace capture is enabled.
+type FunctionTraceArtifact struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// SessionId identifies the owning TensorWorker session.
+	SessionId string `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	// FunctionHandle is the handle assigned to the function by DefineFunction.
+	FunctionHandle uint64 `protobuf:"varint,2,opt,name=function_handle,json=functionHandle,proto3" json:"function_handle,omitempty"`
+	// Name holds the optional human-readable function label from DefineFunction.
+	Name string `protobuf:"bytes,3,opt,name=name,proto3" json:"name,omitempty"`
+	// Device names the PyTorch device bound to the session, such as "cuda:0",
+	// "tpu", or "cpu".
+	Device string `protobuf:"bytes,4,opt,name=device,proto3" json:"device,omitempty"`
+	// Hardware identifies the target accelerator or machine label when known,
+	// such as the GPU product name from DeviceProperties, the matched executor
+	// machine kind, or the router's configured accelerator label.
+	Hardware string `protobuf:"bytes,5,opt,name=hardware,proto3" json:"hardware,omitempty"`
+	// DeviceProperties holds the CUDA device properties reported when the
+	// session was created, when available.
+	DeviceProperties *DeviceProperties `protobuf:"bytes,6,opt,name=device_properties,json=deviceProperties,proto3" json:"device_properties,omitempty"`
+	// Compile reports whether DefineFunctionRequest.compile was set.
+	Compile bool `protobuf:"varint,7,opt,name=compile,proto3" json:"compile,omitempty"`
+	// CompileMode echoes DefineFunctionRequest.compile_mode.
+	CompileMode string `protobuf:"bytes,8,opt,name=compile_mode,json=compileMode,proto3" json:"compile_mode,omitempty"`
+	// PreRewrite holds the original DefineFunctionRequest before router rewrites
+	// ran, including ops, num_inputs, output_slots, slot_meta, and provenance.
+	PreRewrite *DefineFunctionRequest `protobuf:"bytes,9,opt,name=pre_rewrite,json=preRewrite,proto3" json:"pre_rewrite,omitempty"`
+	// PostRewrite holds the DefineFunctionRequest forwarded to TensorWorker after
+	// router rewrites ran. When no rule fires, PostRewrite matches PreRewrite.
+	PostRewrite *DefineFunctionRequest `protobuf:"bytes,10,opt,name=post_rewrite,json=postRewrite,proto3" json:"post_rewrite,omitempty"`
+	// Rewrites lists each router rewrite rule that fired on PreRewrite to produce
+	// PostRewrite, in deterministic rule order.
+	Rewrites []*FunctionRewriteRuleInfo `protobuf:"bytes,11,rep,name=rewrites,proto3" json:"rewrites,omitempty"`
+	// Stats holds the most recent FunctionStatsInfo observed for this function
+	// from GetSessionStats or session close, when available.
+	Stats *FunctionStatsInfo `protobuf:"bytes,12,opt,name=stats,proto3" json:"stats,omitempty"`
+	// CapturedAt is the UTC RFC 3339 timestamp when DefineFunction captured this
+	// artifact.
+	CapturedAt string `protobuf:"bytes,13,opt,name=captured_at,json=capturedAt,proto3" json:"captured_at,omitempty"`
+	// StatsUpdatedAt is the UTC RFC 3339 timestamp when Stats was last updated,
+	// or empty when no execution statistics have been recorded yet.
+	StatsUpdatedAt string `protobuf:"bytes,14,opt,name=stats_updated_at,json=statsUpdatedAt,proto3" json:"stats_updated_at,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *FunctionTraceArtifact) Reset() {
+	*x = FunctionTraceArtifact{}
+	mi := &file_proto_worker_proto_msgTypes[73]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *FunctionTraceArtifact) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*FunctionTraceArtifact) ProtoMessage() {}
+
+func (x *FunctionTraceArtifact) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_worker_proto_msgTypes[73]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use FunctionTraceArtifact.ProtoReflect.Descriptor instead.
+func (*FunctionTraceArtifact) Descriptor() ([]byte, []int) {
+	return file_proto_worker_proto_rawDescGZIP(), []int{73}
+}
+
+func (x *FunctionTraceArtifact) GetSessionId() string {
+	if x != nil {
+		return x.SessionId
+	}
+	return ""
+}
+
+func (x *FunctionTraceArtifact) GetFunctionHandle() uint64 {
+	if x != nil {
+		return x.FunctionHandle
+	}
+	return 0
+}
+
+func (x *FunctionTraceArtifact) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *FunctionTraceArtifact) GetDevice() string {
+	if x != nil {
+		return x.Device
+	}
+	return ""
+}
+
+func (x *FunctionTraceArtifact) GetHardware() string {
+	if x != nil {
+		return x.Hardware
+	}
+	return ""
+}
+
+func (x *FunctionTraceArtifact) GetDeviceProperties() *DeviceProperties {
+	if x != nil {
+		return x.DeviceProperties
+	}
+	return nil
+}
+
+func (x *FunctionTraceArtifact) GetCompile() bool {
+	if x != nil {
+		return x.Compile
+	}
+	return false
+}
+
+func (x *FunctionTraceArtifact) GetCompileMode() string {
+	if x != nil {
+		return x.CompileMode
+	}
+	return ""
+}
+
+func (x *FunctionTraceArtifact) GetPreRewrite() *DefineFunctionRequest {
+	if x != nil {
+		return x.PreRewrite
+	}
+	return nil
+}
+
+func (x *FunctionTraceArtifact) GetPostRewrite() *DefineFunctionRequest {
+	if x != nil {
+		return x.PostRewrite
+	}
+	return nil
+}
+
+func (x *FunctionTraceArtifact) GetRewrites() []*FunctionRewriteRuleInfo {
+	if x != nil {
+		return x.Rewrites
+	}
+	return nil
+}
+
+func (x *FunctionTraceArtifact) GetStats() *FunctionStatsInfo {
+	if x != nil {
+		return x.Stats
+	}
+	return nil
+}
+
+func (x *FunctionTraceArtifact) GetCapturedAt() string {
+	if x != nil {
+		return x.CapturedAt
+	}
+	return ""
+}
+
+func (x *FunctionTraceArtifact) GetStatsUpdatedAt() string {
+	if x != nil {
+		return x.StatsUpdatedAt
+	}
+	return ""
+}
+
 var File_proto_worker_proto protoreflect.FileDescriptor
 
 const file_proto_worker_proto_rawDesc = "" +
@@ -6103,7 +6337,29 @@ const file_proto_worker_proto_rawDesc = "" +
 	"sync_reply\x18\x03 \x01(\v2\x15.vxpu.StreamSyncReplyH\x00R\tsyncReply\x129\n" +
 	"\verror_reply\x18\x04 \x01(\v2\x16.vxpu.StreamErrorReplyH\x00R\n" +
 	"errorReplyB\a\n" +
-	"\x05frame*\x9c\x01\n" +
+	"\x05frame\"R\n" +
+	"\x17FunctionRewriteRuleInfo\x12\x12\n" +
+	"\x04rule\x18\x01 \x01(\tR\x04rule\x12#\n" +
+	"\rapplied_count\x18\x02 \x01(\rR\fappliedCount\"\xdc\x04\n" +
+	"\x15FunctionTraceArtifact\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\x12'\n" +
+	"\x0ffunction_handle\x18\x02 \x01(\x04R\x0efunctionHandle\x12\x12\n" +
+	"\x04name\x18\x03 \x01(\tR\x04name\x12\x16\n" +
+	"\x06device\x18\x04 \x01(\tR\x06device\x12\x1a\n" +
+	"\bhardware\x18\x05 \x01(\tR\bhardware\x12C\n" +
+	"\x11device_properties\x18\x06 \x01(\v2\x16.vxpu.DevicePropertiesR\x10deviceProperties\x12\x18\n" +
+	"\acompile\x18\a \x01(\bR\acompile\x12!\n" +
+	"\fcompile_mode\x18\b \x01(\tR\vcompileMode\x12<\n" +
+	"\vpre_rewrite\x18\t \x01(\v2\x1b.vxpu.DefineFunctionRequestR\n" +
+	"preRewrite\x12>\n" +
+	"\fpost_rewrite\x18\n" +
+	" \x01(\v2\x1b.vxpu.DefineFunctionRequestR\vpostRewrite\x129\n" +
+	"\brewrites\x18\v \x03(\v2\x1d.vxpu.FunctionRewriteRuleInfoR\brewrites\x12-\n" +
+	"\x05stats\x18\f \x01(\v2\x17.vxpu.FunctionStatsInfoR\x05stats\x12\x1f\n" +
+	"\vcaptured_at\x18\r \x01(\tR\n" +
+	"capturedAt\x12(\n" +
+	"\x10stats_updated_at\x18\x0e \x01(\tR\x0estatsUpdatedAt*\x9c\x01\n" +
 	"\n" +
 	"MemoryTier\x12\x1b\n" +
 	"\x17MEMORY_TIER_UNSPECIFIED\x10\x00\x12\x16\n" +
@@ -6145,7 +6401,7 @@ func file_proto_worker_proto_rawDescGZIP() []byte {
 }
 
 var file_proto_worker_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_proto_worker_proto_msgTypes = make([]protoimpl.MessageInfo, 72)
+var file_proto_worker_proto_msgTypes = make([]protoimpl.MessageInfo, 74)
 var file_proto_worker_proto_goTypes = []any{
 	(MemoryTier)(0),                      // 0: vxpu.MemoryTier
 	(*MeshSpec)(nil),                     // 1: vxpu.MeshSpec
@@ -6220,6 +6476,8 @@ var file_proto_worker_proto_goTypes = []any{
 	(*StreamSyncReply)(nil),              // 70: vxpu.StreamSyncReply
 	(*StreamErrorReply)(nil),             // 71: vxpu.StreamErrorReply
 	(*StreamResponse)(nil),               // 72: vxpu.StreamResponse
+	(*FunctionRewriteRuleInfo)(nil),      // 73: vxpu.FunctionRewriteRuleInfo
+	(*FunctionTraceArtifact)(nil),        // 74: vxpu.FunctionTraceArtifact
 }
 var file_proto_worker_proto_depIdxs = []int32{
 	1,  // 0: vxpu.CreateSessionRequest.mesh:type_name -> vxpu.MeshSpec
@@ -6279,47 +6537,52 @@ var file_proto_worker_proto_depIdxs = []int32{
 	69, // 54: vxpu.StreamResponse.get_tensor_reply:type_name -> vxpu.StreamGetTensorReply
 	70, // 55: vxpu.StreamResponse.sync_reply:type_name -> vxpu.StreamSyncReply
 	71, // 56: vxpu.StreamResponse.error_reply:type_name -> vxpu.StreamErrorReply
-	3,  // 57: vxpu.TensorWorker.CreateSession:input_type -> vxpu.CreateSessionRequest
-	6,  // 58: vxpu.TensorWorker.CloseSession:input_type -> vxpu.CloseSessionRequest
-	8,  // 59: vxpu.TensorWorker.PutTensor:input_type -> vxpu.PutTensorRequest
-	10, // 60: vxpu.TensorWorker.GetTensor:input_type -> vxpu.GetTensorRequest
-	15, // 61: vxpu.TensorWorker.RunOp:input_type -> vxpu.RunOpRequest
-	20, // 62: vxpu.TensorWorker.RunOps:input_type -> vxpu.RunOpsRequest
-	22, // 63: vxpu.TensorWorker.FreeTensors:input_type -> vxpu.FreeTensorsRequest
-	24, // 64: vxpu.TensorWorker.Sync:input_type -> vxpu.SyncRequest
-	31, // 65: vxpu.TensorWorker.DefineFunction:input_type -> vxpu.DefineFunctionRequest
-	35, // 66: vxpu.TensorWorker.LoadCompiledFunction:input_type -> vxpu.LoadCompiledFunctionRequest
-	33, // 67: vxpu.TensorWorker.CallFunction:input_type -> vxpu.CallFunctionRequest
-	37, // 68: vxpu.TensorWorker.FreeFunctions:input_type -> vxpu.FreeFunctionsRequest
-	42, // 69: vxpu.TensorWorker.LoadModelWeights:input_type -> vxpu.LoadModelWeightsRequest
-	44, // 70: vxpu.TensorWorker.GetSessionStats:input_type -> vxpu.GetSessionStatsRequest
-	49, // 71: vxpu.TensorWorker.GetWorkerStatus:input_type -> vxpu.GetWorkerStatusRequest
-	54, // 72: vxpu.TensorWorker.SaveModelWeights:input_type -> vxpu.SaveModelWeightsRequest
-	56, // 73: vxpu.TensorWorker.ShardTensor:input_type -> vxpu.ShardTensorRequest
-	67, // 74: vxpu.TensorWorker.TensorStream:input_type -> vxpu.StreamRequest
-	5,  // 75: vxpu.TensorWorker.CreateSession:output_type -> vxpu.CreateSessionResponse
-	7,  // 76: vxpu.TensorWorker.CloseSession:output_type -> vxpu.CloseSessionResponse
-	9,  // 77: vxpu.TensorWorker.PutTensor:output_type -> vxpu.PutTensorResponse
-	11, // 78: vxpu.TensorWorker.GetTensor:output_type -> vxpu.GetTensorResponse
-	18, // 79: vxpu.TensorWorker.RunOp:output_type -> vxpu.RunOpResponse
-	21, // 80: vxpu.TensorWorker.RunOps:output_type -> vxpu.RunOpsResponse
-	23, // 81: vxpu.TensorWorker.FreeTensors:output_type -> vxpu.FreeTensorsResponse
-	25, // 82: vxpu.TensorWorker.Sync:output_type -> vxpu.SyncResponse
-	32, // 83: vxpu.TensorWorker.DefineFunction:output_type -> vxpu.DefineFunctionResponse
-	36, // 84: vxpu.TensorWorker.LoadCompiledFunction:output_type -> vxpu.LoadCompiledFunctionResponse
-	34, // 85: vxpu.TensorWorker.CallFunction:output_type -> vxpu.CallFunctionResponse
-	38, // 86: vxpu.TensorWorker.FreeFunctions:output_type -> vxpu.FreeFunctionsResponse
-	43, // 87: vxpu.TensorWorker.LoadModelWeights:output_type -> vxpu.LoadModelWeightsResponse
-	47, // 88: vxpu.TensorWorker.GetSessionStats:output_type -> vxpu.GetSessionStatsResponse
-	50, // 89: vxpu.TensorWorker.GetWorkerStatus:output_type -> vxpu.GetWorkerStatusResponse
-	55, // 90: vxpu.TensorWorker.SaveModelWeights:output_type -> vxpu.SaveModelWeightsResponse
-	57, // 91: vxpu.TensorWorker.ShardTensor:output_type -> vxpu.ShardTensorResponse
-	72, // 92: vxpu.TensorWorker.TensorStream:output_type -> vxpu.StreamResponse
-	75, // [75:93] is the sub-list for method output_type
-	57, // [57:75] is the sub-list for method input_type
-	57, // [57:57] is the sub-list for extension type_name
-	57, // [57:57] is the sub-list for extension extendee
-	0,  // [0:57] is the sub-list for field type_name
+	4,  // 57: vxpu.FunctionTraceArtifact.device_properties:type_name -> vxpu.DeviceProperties
+	31, // 58: vxpu.FunctionTraceArtifact.pre_rewrite:type_name -> vxpu.DefineFunctionRequest
+	31, // 59: vxpu.FunctionTraceArtifact.post_rewrite:type_name -> vxpu.DefineFunctionRequest
+	73, // 60: vxpu.FunctionTraceArtifact.rewrites:type_name -> vxpu.FunctionRewriteRuleInfo
+	45, // 61: vxpu.FunctionTraceArtifact.stats:type_name -> vxpu.FunctionStatsInfo
+	3,  // 62: vxpu.TensorWorker.CreateSession:input_type -> vxpu.CreateSessionRequest
+	6,  // 63: vxpu.TensorWorker.CloseSession:input_type -> vxpu.CloseSessionRequest
+	8,  // 64: vxpu.TensorWorker.PutTensor:input_type -> vxpu.PutTensorRequest
+	10, // 65: vxpu.TensorWorker.GetTensor:input_type -> vxpu.GetTensorRequest
+	15, // 66: vxpu.TensorWorker.RunOp:input_type -> vxpu.RunOpRequest
+	20, // 67: vxpu.TensorWorker.RunOps:input_type -> vxpu.RunOpsRequest
+	22, // 68: vxpu.TensorWorker.FreeTensors:input_type -> vxpu.FreeTensorsRequest
+	24, // 69: vxpu.TensorWorker.Sync:input_type -> vxpu.SyncRequest
+	31, // 70: vxpu.TensorWorker.DefineFunction:input_type -> vxpu.DefineFunctionRequest
+	35, // 71: vxpu.TensorWorker.LoadCompiledFunction:input_type -> vxpu.LoadCompiledFunctionRequest
+	33, // 72: vxpu.TensorWorker.CallFunction:input_type -> vxpu.CallFunctionRequest
+	37, // 73: vxpu.TensorWorker.FreeFunctions:input_type -> vxpu.FreeFunctionsRequest
+	42, // 74: vxpu.TensorWorker.LoadModelWeights:input_type -> vxpu.LoadModelWeightsRequest
+	44, // 75: vxpu.TensorWorker.GetSessionStats:input_type -> vxpu.GetSessionStatsRequest
+	49, // 76: vxpu.TensorWorker.GetWorkerStatus:input_type -> vxpu.GetWorkerStatusRequest
+	54, // 77: vxpu.TensorWorker.SaveModelWeights:input_type -> vxpu.SaveModelWeightsRequest
+	56, // 78: vxpu.TensorWorker.ShardTensor:input_type -> vxpu.ShardTensorRequest
+	67, // 79: vxpu.TensorWorker.TensorStream:input_type -> vxpu.StreamRequest
+	5,  // 80: vxpu.TensorWorker.CreateSession:output_type -> vxpu.CreateSessionResponse
+	7,  // 81: vxpu.TensorWorker.CloseSession:output_type -> vxpu.CloseSessionResponse
+	9,  // 82: vxpu.TensorWorker.PutTensor:output_type -> vxpu.PutTensorResponse
+	11, // 83: vxpu.TensorWorker.GetTensor:output_type -> vxpu.GetTensorResponse
+	18, // 84: vxpu.TensorWorker.RunOp:output_type -> vxpu.RunOpResponse
+	21, // 85: vxpu.TensorWorker.RunOps:output_type -> vxpu.RunOpsResponse
+	23, // 86: vxpu.TensorWorker.FreeTensors:output_type -> vxpu.FreeTensorsResponse
+	25, // 87: vxpu.TensorWorker.Sync:output_type -> vxpu.SyncResponse
+	32, // 88: vxpu.TensorWorker.DefineFunction:output_type -> vxpu.DefineFunctionResponse
+	36, // 89: vxpu.TensorWorker.LoadCompiledFunction:output_type -> vxpu.LoadCompiledFunctionResponse
+	34, // 90: vxpu.TensorWorker.CallFunction:output_type -> vxpu.CallFunctionResponse
+	38, // 91: vxpu.TensorWorker.FreeFunctions:output_type -> vxpu.FreeFunctionsResponse
+	43, // 92: vxpu.TensorWorker.LoadModelWeights:output_type -> vxpu.LoadModelWeightsResponse
+	47, // 93: vxpu.TensorWorker.GetSessionStats:output_type -> vxpu.GetSessionStatsResponse
+	50, // 94: vxpu.TensorWorker.GetWorkerStatus:output_type -> vxpu.GetWorkerStatusResponse
+	55, // 95: vxpu.TensorWorker.SaveModelWeights:output_type -> vxpu.SaveModelWeightsResponse
+	57, // 96: vxpu.TensorWorker.ShardTensor:output_type -> vxpu.ShardTensorResponse
+	72, // 97: vxpu.TensorWorker.TensorStream:output_type -> vxpu.StreamResponse
+	80, // [80:98] is the sub-list for method output_type
+	62, // [62:80] is the sub-list for method input_type
+	62, // [62:62] is the sub-list for extension type_name
+	62, // [62:62] is the sub-list for extension extendee
+	0,  // [0:62] is the sub-list for field type_name
 }
 
 func init() { file_proto_worker_proto_init() }
@@ -6380,7 +6643,7 @@ func file_proto_worker_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_worker_proto_rawDesc), len(file_proto_worker_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   72,
+			NumMessages:   74,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

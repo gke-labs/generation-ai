@@ -825,3 +825,43 @@ class StreamResponse(_message.Message):
     sync_reply: StreamSyncReply
     error_reply: StreamErrorReply
     def __init__(self, stream_opened: _Optional[_Union[StreamOpened, _Mapping[_Any, _Any]]] = ..., get_tensor_reply: _Optional[_Union[StreamGetTensorReply, _Mapping[_Any, _Any]]] = ..., sync_reply: _Optional[_Union[StreamSyncReply, _Mapping[_Any, _Any]]] = ..., error_reply: _Optional[_Union[StreamErrorReply, _Mapping[_Any, _Any]]] = ...) -> None: ...
+
+class FunctionRewriteRuleInfo(_message.Message):
+    __slots__ = ("rule", "applied_count")
+    RULE_FIELD_NUMBER: _ClassVar[int]
+    APPLIED_COUNT_FIELD_NUMBER: _ClassVar[int]
+    rule: str
+    applied_count: int
+    def __init__(self, rule: _Optional[str] = ..., applied_count: _Optional[int] = ...) -> None: ...
+
+class FunctionTraceArtifact(_message.Message):
+    __slots__ = ("session_id", "function_handle", "name", "device", "hardware", "device_properties", "compile", "compile_mode", "pre_rewrite", "post_rewrite", "rewrites", "stats", "captured_at", "stats_updated_at")
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    FUNCTION_HANDLE_FIELD_NUMBER: _ClassVar[int]
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    DEVICE_FIELD_NUMBER: _ClassVar[int]
+    HARDWARE_FIELD_NUMBER: _ClassVar[int]
+    DEVICE_PROPERTIES_FIELD_NUMBER: _ClassVar[int]
+    COMPILE_FIELD_NUMBER: _ClassVar[int]
+    COMPILE_MODE_FIELD_NUMBER: _ClassVar[int]
+    PRE_REWRITE_FIELD_NUMBER: _ClassVar[int]
+    POST_REWRITE_FIELD_NUMBER: _ClassVar[int]
+    REWRITES_FIELD_NUMBER: _ClassVar[int]
+    STATS_FIELD_NUMBER: _ClassVar[int]
+    CAPTURED_AT_FIELD_NUMBER: _ClassVar[int]
+    STATS_UPDATED_AT_FIELD_NUMBER: _ClassVar[int]
+    session_id: str
+    function_handle: int
+    name: str
+    device: str
+    hardware: str
+    device_properties: DeviceProperties
+    compile: bool
+    compile_mode: str
+    pre_rewrite: DefineFunctionRequest
+    post_rewrite: DefineFunctionRequest
+    rewrites: _containers.RepeatedCompositeFieldContainer[FunctionRewriteRuleInfo]
+    stats: FunctionStatsInfo
+    captured_at: str
+    stats_updated_at: str
+    def __init__(self, session_id: _Optional[str] = ..., function_handle: _Optional[int] = ..., name: _Optional[str] = ..., device: _Optional[str] = ..., hardware: _Optional[str] = ..., device_properties: _Optional[_Union[DeviceProperties, _Mapping[_Any, _Any]]] = ..., compile: _Optional[bool] = ..., compile_mode: _Optional[str] = ..., pre_rewrite: _Optional[_Union[DefineFunctionRequest, _Mapping[_Any, _Any]]] = ..., post_rewrite: _Optional[_Union[DefineFunctionRequest, _Mapping[_Any, _Any]]] = ..., rewrites: _Optional[_Iterable[_Union[FunctionRewriteRuleInfo, _Mapping[_Any, _Any]]]] = ..., stats: _Optional[_Union[FunctionStatsInfo, _Mapping[_Any, _Any]]] = ..., captured_at: _Optional[str] = ..., stats_updated_at: _Optional[str] = ...) -> None: ...

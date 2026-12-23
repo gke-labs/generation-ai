@@ -72,6 +72,8 @@ var (
 )
 
 type ssaRewriteRule struct {
+	// name identifies this rewrite rule in trace summaries and diagnostics.
+	name string
 	// catalogOp names the kernel_catalog.json op required on the target device, or empty.
 	catalogOp string
 	// opNames restricts match calls to listed ops, or empty for all pure ops.
@@ -146,6 +148,8 @@ type ssaRewrite struct {
 	extReads []uint32
 	// nextSlot allocates temporary slot IDs starting at len(g.slots).
 	nextSlot uint32
+	// ruleIdx records the index into rules that produced this rewrite during a pass.
+	ruleIdx int
 }
 
 type slotPassState struct {
@@ -505,12 +509,23 @@ func (g *ssaGraph) safeToBreakAlias(slot uint32, rw *ssaRewrite) bool {
 	return true
 }
 
-// rewriteDefineFunctionWithRules runs rules over req until convergence (bounded
-// by maxRewritePasses), leaving req untouched when validation fails or no rule fires.
-func rewriteDefineFunctionWithRules(req *pb.DefineFunctionRequest, rules []ssaRewriteRule) (*pb.DefineFunctionRequest, int) {
-	if len(rules) == 0 {
-		return req, 0
+func countRewrites(summary []*pb.FunctionRewriteRuleInfo) int {
+	total := 0
+	for _, info := range summary {
+		total += int(info.GetAppliedCount())
 	}
+	return total
+}
+
+// rewriteDefineFunctionWithRuleSummary runs rules over req until convergence
+// (bounded by maxRewritePasses) and returns per-rule match counts in
+// deterministic rule registration order. It leaves req untouched and returns
+// nil when validation fails, rebuildGraph fails, or no rule fires.
+func rewriteDefineFunctionWithRuleSummary(req *pb.DefineFunctionRequest, rules []ssaRewriteRule) (*pb.DefineFunctionRequest, []*pb.FunctionRewriteRuleInfo) {
+	if len(rules) == 0 {
+		return req, nil
+	}
+	counts := make([]uint32, len(rules))
 	cur, total := req, 0
 	for range maxRewritePasses {
 		g, ok := newSSAGraph(cur)
@@ -523,14 +538,34 @@ func rewriteDefineFunctionWithRules(req *pb.DefineFunctionRequest, rules []ssaRe
 		}
 		next, ok := rebuildGraph(g, applied)
 		if !ok {
-			return req, 0
+			return req, nil
+		}
+		for _, rw := range applied {
+			counts[rw.ruleIdx]++
 		}
 		cur, total = next, total+len(applied)
 	}
 	if total == 0 {
-		return req, 0
+		return req, nil
 	}
-	return cur, total
+	indexByName := make(map[string]int, len(rules))
+	summary := make([]*pb.FunctionRewriteRuleInfo, 0, len(rules))
+	for i, count := range counts {
+		if count == 0 {
+			continue
+		}
+		name := rules[i].name
+		if idx, exists := indexByName[name]; exists {
+			summary[idx].AppliedCount += count
+			continue
+		}
+		indexByName[name] = len(summary)
+		summary = append(summary, &pb.FunctionRewriteRuleInfo{
+			Rule:         name,
+			AppliedCount: count,
+		})
+	}
+	return cur, summary
 }
 
 func collectPassRewrites(g *ssaGraph, rules []ssaRewriteRule) []*ssaRewrite {
@@ -552,6 +587,7 @@ func collectPassRewrites(g *ssaGraph, rules []ssaRewriteRule) []*ssaRewrite {
 			if (hasImpure && len(applied) > 0) || !tryAcceptPassRewrite(g, rw, existingSlots, state) {
 				continue
 			}
+			rw.ruleIdx = i
 			claimedAnchor[rw.anchor.idx] = true
 			applied = append(applied, rw)
 			if hasImpure {

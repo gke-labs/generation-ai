@@ -327,9 +327,20 @@ func (s *Server) persistWorkerSession(ctx context.Context, sessionID string, ses
 	return nil
 }
 
+func (s *Server) releaseFunctionTraceSession(sessionID string) {
+	if tracer := s.functionTracer.Load(); tracer != nil {
+		tracer.releaseSession(sessionID)
+	}
+}
+
+func (s *Server) deleteCachedWorkerSession(sessionID string) {
+	s.workerSessions.Delete(sessionID)
+	s.releaseFunctionTraceSession(sessionID)
+}
+
 // deleteWorkerSession removes sessionID from memory and deletes its CRD object.
 func (s *Server) deleteWorkerSession(ctx context.Context, sessionID string) {
-	s.workerSessions.Delete(sessionID)
+	s.deleteCachedWorkerSession(sessionID)
 	s.deleteWorkerSessionCR(ctx, sessionID)
 }
 
@@ -581,7 +592,7 @@ func (s *Server) workerSlicePeerPruneReason(ctx context.Context, cr *k8sv1alpha1
 func (s *Server) pruneWorkerSessionCR(ctx context.Context, store *workerSessionStore, cr *k8sv1alpha1.WorkerSession, reason string) {
 	log := klog.FromContext(ctx)
 	if cr.Spec.SessionID != "" {
-		s.workerSessions.Delete(cr.Spec.SessionID)
+		s.deleteCachedWorkerSession(cr.Spec.SessionID)
 	}
 	if err := store.DeleteByName(ctx, cr.Name); err != nil {
 		log.Error(err, "pruning WorkerSession", "name", cr.Name, "session_id", cr.Spec.SessionID, "reason", reason)
@@ -617,7 +628,7 @@ func (s *Server) syncWorkerSessionStatus(ctx context.Context, store *workerSessi
 func (s *Server) reconcileWorkerSessionCR(ctx context.Context, store *workerSessionStore, cr *k8sv1alpha1.WorkerSession, pods *workerSessionPodCache, now time.Time) bool {
 	sid := cr.Spec.SessionID
 	if sid != "" && s.isPendingWorkerSessionDelete(sid) {
-		s.workerSessions.Delete(sid)
+		s.deleteCachedWorkerSession(sid)
 		return false
 	}
 	if reason, podDead := s.workerSessionPruneReason(ctx, cr, pods); reason != "" {
@@ -726,12 +737,20 @@ func (s *Server) reconcileWorkerSessions(ctx context.Context) error {
 	}
 
 	// Evict any cached session whose CRD object was deleted externally.
+	var evicted []string
 	s.workerSessions.DeleteFunc(func(sid string, sess *workerSession) bool {
 		if _, ok := seen[sid]; ok {
 			return false
 		}
-		return sess.cachedGen < listGen
+		if sess.cachedGen < listGen {
+			evicted = append(evicted, sid)
+			return true
+		}
+		return false
 	})
+	for _, sid := range evicted {
+		s.releaseFunctionTraceSession(sid)
+	}
 	s.pruneStaleWorkerEndpoints(ctx, pods)
 	return nil
 }

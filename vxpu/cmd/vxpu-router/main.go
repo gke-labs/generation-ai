@@ -85,6 +85,8 @@ type routerOptions struct {
 	WorkerMemoryOvercommitRatio float64 `desc:"maximum ratio of TensorWorker virtual tensor bytes across tiers to pod reference memory before scaling out; 0 disables memory spill-over (default: VXPU_WORKER_MEMORY_OVERCOMMIT_RATIO, else 0)"`
 	// TLSDir is the directory containing coordinator mTLS credentials.
 	TLSDir string `desc:"directory containing ca.crt, tls.crt, and tls.key for coordinator mTLS when dialing agents and executors; empty dials plaintext"`
+	// FunctionTraceDir is the optional directory where opt-in DefineFunction opstreams and session stats are written as protojson.
+	FunctionTraceDir string `desc:"optional directory where DefineFunction opstreams and observed session stats are captured as protojson; empty disables capture (default: VXPU_FUNCTION_TRACE_DIR)"`
 
 	machines.HardwarePricingOptions
 }
@@ -156,6 +158,7 @@ func parseRouterOptions(flagSet *flag.FlagSet, args []string, lookupEnv func(str
 	opts.AgentImage = strings.TrimSpace(opts.AgentImage)
 	opts.AgentMountMode = strings.TrimSpace(opts.AgentMountMode)
 	opts.Agent = strings.TrimSpace(opts.Agent)
+	opts.FunctionTraceDir = strings.TrimSpace(opts.FunctionTraceDir)
 	mode, err := router.ParseAgentMountMode(opts.AgentMountMode)
 	if err != nil {
 		return routerOptions{}, machines.PricingOptions{}, err
@@ -278,6 +281,9 @@ func run(ctx context.Context) error {
 	if opts.Agent != "" {
 		srv.UseLocalAgent(opts.Agent)
 	}
+	if opts.FunctionTraceDir != "" {
+		srv.UseFunctionTraceDir(opts.FunctionTraceDir)
+	}
 	srv.UseAgentCredentials(agentCreds)
 	if dynamicClient != nil {
 		srv.UseWorkerSessionClient(dynamicClient)
@@ -360,7 +366,8 @@ func run(ctx context.Context) error {
 
 	log.Info("Starting vxpu-router gRPC server", "port", opts.Port, "namespace", namespace,
 		"runtimeImage", runtimeImage, "fallbackRuntimeImage", opts.FallbackRuntimeImage, "agentImage", opts.AgentImage, "agentMountMode", opts.AgentMountMode,
-		"accelerator", opts.Accelerator, "localAgent", opts.Agent, "externalExecutors", opts.ExternalExecutor, "agentMTLS", agentCreds != nil)
+		"accelerator", opts.Accelerator, "localAgent", opts.Agent, "externalExecutors", opts.ExternalExecutor, "agentMTLS", agentCreds != nil,
+		"functionTraceDir", opts.FunctionTraceDir)
 	if err := s.Serve(lis); err != nil {
 		return fmt.Errorf("failed to serve: %w", err)
 	}

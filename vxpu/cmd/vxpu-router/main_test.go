@@ -60,6 +60,9 @@ func TestParseRouterOptionsDefaults(t *testing.T) {
 	if opts.Image != "gcr.io/test/exec:v1" {
 		t.Errorf("Image = %q, want %q", opts.Image, "gcr.io/test/exec:v1")
 	}
+	if opts.FunctionTraceDir != "" {
+		t.Errorf("FunctionTraceDir = %q, want empty", opts.FunctionTraceDir)
+	}
 	if pricing != machines.DefaultPricingOptions() {
 		t.Errorf("pricing = %+v, want %+v", pricing, machines.DefaultPricingOptions())
 	}
@@ -79,6 +82,7 @@ func TestParseRouterOptionsEnv(t *testing.T) {
 		"VXPU_EXTERNAL_EXECUTORS":      "host1:50051, , host2:50051 ",
 		"VXPU_AGENT":                   "  127.0.0.1:60051  ",
 		"VXPU_TLS_DIR":                 "/var/run/vxpu/tls",
+		"VXPU_FUNCTION_TRACE_DIR":      "  /var/lib/vxpu/traces  ",
 		"VXPU_HARDWARE_LIFETIME_YEARS": "4.5",
 		"VXPU_ELECTRICITY_USD_PER_KWH": "0.15",
 	}
@@ -117,6 +121,9 @@ func TestParseRouterOptionsEnv(t *testing.T) {
 	if opts.TLSDir != "/var/run/vxpu/tls" {
 		t.Errorf("TLSDir = %q, want %q", opts.TLSDir, "/var/run/vxpu/tls")
 	}
+	if opts.FunctionTraceDir != "/var/lib/vxpu/traces" {
+		t.Errorf("FunctionTraceDir = %q, want %q", opts.FunctionTraceDir, "/var/lib/vxpu/traces")
+	}
 	if pricing.LifetimeYears != 4.5 || pricing.ElectricityUSDPerKWh != 0.15 {
 		t.Errorf("pricing = %+v, want {LifetimeYears:4.5 ElectricityUSDPerKWh:0.15}", pricing)
 	}
@@ -136,6 +143,7 @@ func TestParseRouterOptionsPrecedence(t *testing.T) {
 		"VXPU_EXTERNAL_EXECUTORS":      "env-host:50051",
 		"VXPU_AGENT":                   "env-agent:50051",
 		"VXPU_TLS_DIR":                 "/env/tls",
+		"VXPU_FUNCTION_TRACE_DIR":      "/env/traces",
 		"VXPU_HARDWARE_LIFETIME_YEARS": "5",
 		"VXPU_ELECTRICITY_USD_PER_KWH": "0.35",
 	}
@@ -155,6 +163,7 @@ func TestParseRouterOptionsPrecedence(t *testing.T) {
 		"--external-executor=cli1:50051, cli2:50051",
 		"--agent=cli-agent:50051",
 		"--tls-dir=/cli/tls",
+		"--function-trace-dir=/cli/traces",
 		"--hardware-lifetime-years=3",
 		"--electricity-usd-per-kwh=0.2",
 	}
@@ -192,6 +201,9 @@ func TestParseRouterOptionsPrecedence(t *testing.T) {
 	}
 	if opts.TLSDir != "/cli/tls" {
 		t.Errorf("TLSDir = %q, want %q", opts.TLSDir, "/cli/tls")
+	}
+	if opts.FunctionTraceDir != "/cli/traces" {
+		t.Errorf("FunctionTraceDir = %q, want %q", opts.FunctionTraceDir, "/cli/traces")
 	}
 	if pricing != machines.DefaultPricingOptions() {
 		t.Errorf("pricing = %+v, want %+v (explicit default CLI flags must override env)", pricing, machines.DefaultPricingOptions())

@@ -415,7 +415,7 @@ func (s *Server) snapshotLiveWorkerSessionCounts(localAgent string, probeGen uin
 		counts[key] = c
 	}
 	for _, sid := range expired {
-		s.workerSessions.Delete(sid)
+		s.deleteCachedWorkerSession(sid)
 	}
 	return counts
 }

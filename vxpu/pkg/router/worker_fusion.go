@@ -28,6 +28,7 @@ import (
 )
 
 const (
+	fusedAddRMSNormRuleName  = "fused_add_rmsnorm"
 	fusedAddRMSNormCatalogOp = "vxpu::fused_add_rmsnorm"
 	fusedAddRMSNormWorkerOp  = "vxpu.fused_add_rmsnorm.default"
 )
@@ -39,6 +40,7 @@ var (
 
 	defaultRewriteRules = []ssaRewriteRule{
 		{
+			name:      fusedAddRMSNormRuleName,
 			catalogOp: fusedAddRMSNormCatalogOp,
 			opNames:   []string{"aten.rms_norm.default"},
 			match:     matchFusedAddRMSNorm,
@@ -103,18 +105,19 @@ func activeRewriteRulesForDevice(device string, rules []ssaRewriteRule) []ssaRew
 	return active
 }
 
-// rewriteDefineFunction runs registered SSA rewrite rules gated by device
-// capabilities from kernel_catalog.json, or returns (req, 0).
+// rewriteDefineFunctionForDevice runs registered SSA rewrite rules gated by
+// device capabilities from kernel_catalog.json and returns the rewritten
+// request alongside per-rule match counts in deterministic rule order.
 // DefineFunctionRequest.slot_meta is advisory and is not re-checked by
 // CallFunction, so mislabeled graphs rely on kernel argument validators failing
 // closed at runtime (and hoisting across pure intervening ops may shift runtime
 // error ordering).
-func rewriteDefineFunction(req *pb.DefineFunctionRequest, device string) (*pb.DefineFunctionRequest, int) {
+func rewriteDefineFunctionForDevice(req *pb.DefineFunctionRequest, device string) (*pb.DefineFunctionRequest, []*pb.FunctionRewriteRuleInfo) {
 	active := activeRewriteRulesForDevice(device, defaultRewriteRules)
 	if len(active) == 0 {
-		return req, 0
+		return req, nil
 	}
-	return rewriteDefineFunctionWithRules(req, active)
+	return rewriteDefineFunctionWithRuleSummary(req, active)
 }
 
 func matchFusedAddRMSNorm(g *ssaGraph, norm *ssaNode) *ssaRewrite {
