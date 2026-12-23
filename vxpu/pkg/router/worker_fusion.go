@@ -43,6 +43,11 @@ var (
 			opNames:   []string{"aten.rms_norm.default"},
 			match:     matchFusedAddRMSNorm,
 		},
+		{
+			catalogOp: gqaAttentionCatalogOp,
+			opNames:   []string{"aten.scaled_dot_product_attention.default"},
+			match:     matchGQAAttentionDecode,
+		},
 	}
 )
 
