@@ -8136,6 +8136,494 @@ class TestWorkerServicerGRPC(unittest.TestCase):
             )
         )
 
+    def _define_packed_qkv_mm(
+        self,
+        sid: str,
+        bound_handles: Sequence[int],
+        *,
+        name: str = "packed_qkv_mm",
+        compile_fn: bool = True,
+    ) -> int:
+        # Slot 0: dynamic x; slots 1..3: bound W_q, W_k, W_v.
+        # Slot 4: cat([W_q, W_k, W_v], 0); slot 5: t(slot 4); slot 6: mm(x, slot 5).
+        resp = self.stub.DefineFunction(
+            worker_pb2.DefineFunctionRequest(
+                session_id=sid,
+                name=name,
+                num_inputs=1,
+                bound_input_handles=list(bound_handles),
+                ops=[
+                    worker_pb2.FunctionOp(
+                        op="aten.cat.default",
+                        args=[
+                            worker_pb2.OpArg(
+                                sequence_val=worker_pb2.OpArgList(
+                                    items=[
+                                        worker_pb2.OpArg(value_slot=1),
+                                        worker_pb2.OpArg(value_slot=2),
+                                        worker_pb2.OpArg(value_slot=3),
+                                    ]
+                                )
+                            ),
+                            worker_pb2.OpArg(int_val=0),
+                        ],
+                    ),
+                    worker_pb2.FunctionOp(
+                        op="aten.t.default",
+                        args=[worker_pb2.OpArg(value_slot=4)],
+                    ),
+                    worker_pb2.FunctionOp(
+                        op="aten.mm.default",
+                        args=[worker_pb2.OpArg(value_slot=0), worker_pb2.OpArg(value_slot=5)],
+                    ),
+                ],
+                output_slots=[6],
+                compile=compile_fn,
+            )
+        )
+        return int(resp.handle)
+
+    def test_constant_fold_bound_cat_and_transpose_reuses_folded_and_compiled_graph(self) -> None:
+        sid1 = self.stub.CreateSession(
+            worker_pb2.CreateSessionRequest(device="cpu")
+        ).session_id
+        sid2 = self.stub.CreateSession(
+            worker_pb2.CreateSessionRequest(device="cpu")
+        ).session_id
+        w_q = torch.tensor([[1.0, 2.0], [3.0, 4.0]], dtype=torch.float32)
+        w_k = torch.tensor([[5.0, 6.0], [7.0, 8.0]], dtype=torch.float32)
+        w_v = torch.tensor([[-1.0, 0.5], [2.0, -3.0]], dtype=torch.float32)
+        h_q = self._put_tensor(sid1, w_q).handle
+        h_k = self._put_tensor(sid1, w_k).handle
+        h_v = self._put_tensor(sid1, w_v).handle
+
+        fn_h1 = self._define_packed_qkv_mm(sid1, [h_q, h_k, h_v], name="qkv_s1", compile_fn=True)
+        fn1 = self.servicer._sessions[sid1].functions[fn_h1]  # pyright: ignore[reportPrivateUsage]
+        assert isinstance(fn1, worker_server._CompiledFunction)  # pyright: ignore[reportPrivateUsage]
+        plan = fn1.fold_plan
+        self.assertIsNotNone(plan)
+        assert plan is not None
+        self.assertEqual([op.op_name for op in plan.fold_fn.ops], ["aten.cat.default", "aten.t.default"])
+        self.assertEqual([op.op_name for op in plan.residual_fn.ops], ["aten.mm.default"])
+        self.assertEqual(plan.kept_bound_slots, ())
+        self.assertEqual(plan.residual_fn.num_inputs, 1)
+        self.assertEqual(plan.residual_fn.total_inputs, 2)
+
+        x1 = torch.tensor([[1.0, -1.0], [0.5, 2.0]], dtype=torch.float32)
+        x2 = torch.tensor([[2.0, 3.0], [-1.5, 0.25]], dtype=torch.float32)
+        h_x1 = self._put_tensor(sid1, x1).handle
+        h_x2 = self._put_tensor(sid1, x2).handle
+
+        out1_resp = self.stub.CallFunction(
+            worker_pb2.CallFunctionRequest(session_id=sid1, handle=fn_h1, input_handles=[h_x1])
+        )
+        self.assertIsNotNone(plan.cached_folded)
+        assert plan.cached_folded is not None
+        self.assertEqual(len(plan.cached_folded), 1)
+        self.assertTrue(plan.cached_folded[0].read_only)
+        folded_first = plan.cached_folded[0].tensor
+
+        out2_resp = self.stub.CallFunction(
+            worker_pb2.CallFunctionRequest(session_id=sid1, handle=fn_h1, input_handles=[h_x2])
+        )
+        assert plan.cached_folded is not None
+        self.assertIs(plan.cached_folded[0].tensor, folded_first)
+
+        packed_t = torch.cat([w_q, w_k, w_v], dim=0).t()
+        torch.testing.assert_close(self._get_tensor(sid1, out1_resp.outputs[0].handle), x1 @ packed_t)
+        torch.testing.assert_close(self._get_tensor(sid1, out2_resp.outputs[0].handle), x2 @ packed_t)
+
+        # A second session with different bound handles shares the compiled residual graph cache entry.
+        w_q2 = w_q * 2.0
+        w_k2 = w_k * 2.0
+        w_v2 = w_v * 2.0
+        h_q2 = self._put_tensor(sid2, w_q2).handle
+        h_k2 = self._put_tensor(sid2, w_k2).handle
+        h_v2 = self._put_tensor(sid2, w_v2).handle
+        fn_h2 = self._define_packed_qkv_mm(sid2, [h_q2, h_k2, h_v2], name="qkv_s2", compile_fn=True)
+        fn2 = self.servicer._sessions[sid2].functions[fn_h2]  # pyright: ignore[reportPrivateUsage]
+        assert isinstance(fn2, worker_server._CompiledFunction)  # pyright: ignore[reportPrivateUsage]
+        assert fn2.fold_plan is not None
+        self.assertIs(
+            plan.residual_fn._compiled_entry,  # pyright: ignore[reportPrivateUsage]
+            fn2.fold_plan.residual_fn._compiled_entry,  # pyright: ignore[reportPrivateUsage]
+        )
+        h_x2_s2 = self._put_tensor(sid2, x1).handle
+        out_s2 = self.stub.CallFunction(
+            worker_pb2.CallFunctionRequest(session_id=sid2, handle=fn_h2, input_handles=[h_x2_s2])
+        )
+        torch.testing.assert_close(
+            self._get_tensor(sid2, out_s2.outputs[0].handle),
+            x1 @ torch.cat([w_q2, w_k2, w_v2], dim=0).t(),
+        )
+
+    def test_constant_fold_invalidates_on_out_of_band_weight_mutation_and_spill(self) -> None:
+        sid = self.stub.CreateSession(
+            worker_pb2.CreateSessionRequest(device="cpu")
+        ).session_id
+        w_q = torch.tensor([[1.0, 0.0], [0.0, 1.0]], dtype=torch.float32)
+        w_k = torch.tensor([[2.0, 1.0], [-1.0, 3.0]], dtype=torch.float32)
+        w_v = torch.tensor([[0.5, -0.5], [1.5, 2.5]], dtype=torch.float32)
+        h_q = self._put_tensor(sid, w_q).handle
+        h_k = self._put_tensor(sid, w_k).handle
+        h_v = self._put_tensor(sid, w_v).handle
+        fn_h = self._define_packed_qkv_mm(sid, [h_q, h_k, h_v], name="qkv_mutate", compile_fn=True)
+        fn = self.servicer._sessions[sid].functions[fn_h]  # pyright: ignore[reportPrivateUsage]
+        assert isinstance(fn, worker_server._CompiledFunction)  # pyright: ignore[reportPrivateUsage]
+        assert fn.fold_plan is not None
+
+        x = torch.tensor([[3.0, -2.0]], dtype=torch.float32)
+        h_x = self._put_tensor(sid, x).handle
+        out_before = self.stub.CallFunction(
+            worker_pb2.CallFunctionRequest(session_id=sid, handle=fn_h, input_handles=[h_x])
+        )
+        torch.testing.assert_close(
+            self._get_tensor(sid, out_before.outputs[0].handle),
+            x @ torch.cat([w_q, w_k, w_v], dim=0).t(),
+        )
+        assert fn.fold_plan.cached_folded is not None
+        folded_before = fn.fold_plan.cached_folded[0].tensor
+
+        # Simulate an optimizer step mutating W_q in place out of band.
+        delta = torch.tensor([[10.0, -4.0], [2.0, 5.0]], dtype=torch.float32)
+        h_delta = self._put_tensor(sid, delta).handle
+        self.stub.RunOp(
+            worker_pb2.RunOpRequest(
+                session_id=sid,
+                op="aten.add_.Tensor",
+                args=[worker_pb2.OpArg(tensor_handle=h_q), worker_pb2.OpArg(tensor_handle=h_delta)],
+            )
+        )
+        out_after = self.stub.CallFunction(
+            worker_pb2.CallFunctionRequest(session_id=sid, handle=fn_h, input_handles=[h_x])
+        )
+        assert fn.fold_plan.cached_folded is not None
+        self.assertIsNot(fn.fold_plan.cached_folded[0].tensor, folded_before)
+        torch.testing.assert_close(
+            self._get_tensor(sid, out_after.outputs[0].handle),
+            x @ torch.cat([w_q + delta, w_k, w_v], dim=0).t(),
+        )
+
+        # Simulate a compiled optimizer step (DefineFunction compile=True) mutating W_q in place.
+        opt_h = self.stub.DefineFunction(
+            worker_pb2.DefineFunctionRequest(
+                session_id=sid,
+                name="compiled_opt_step",
+                num_inputs=2,
+                ops=[
+                    worker_pb2.FunctionOp(
+                        op="aten.add_.Tensor",
+                        args=[worker_pb2.OpArg(value_slot=0), worker_pb2.OpArg(value_slot=1)],
+                    )
+                ],
+                output_slots=[2],
+                compile=True,
+            )
+        ).handle
+        self.stub.CallFunction(
+            worker_pb2.CallFunctionRequest(session_id=sid, handle=opt_h, input_handles=[h_q, h_delta])
+        )
+        self.assertIsNone(fn.fold_plan.cached_folded)
+        out_after_compiled = self.stub.CallFunction(
+            worker_pb2.CallFunctionRequest(session_id=sid, handle=fn_h, input_handles=[h_x])
+        )
+        torch.testing.assert_close(
+            self._get_tensor(sid, out_after_compiled.outputs[0].handle),
+            x @ torch.cat([w_q + 2.0 * delta, w_k, w_v], dim=0).t(),
+        )
+
+        # Direct memory-manager spill (used by _reap_idle) drops cached folded tensor refs too.
+        assert fn.fold_plan.cached_folded is not None
+        folded_ref = weakref.ref(fn.fold_plan.cached_folded[0].tensor)
+        self.servicer.memory.spill_session(sid)
+        self.assertIsNone(fn.fold_plan.cached_folded)
+        gc.collect()
+        self.assertIsNone(folded_ref())
+        out_post_spill = self.stub.CallFunction(
+            worker_pb2.CallFunctionRequest(session_id=sid, handle=fn_h, input_handles=[h_x])
+        )
+        self.assertIsNotNone(fn.fold_plan.cached_folded)
+        torch.testing.assert_close(
+            self._get_tensor(sid, out_post_spill.outputs[0].handle),
+            x @ torch.cat([w_q + 2.0 * delta, w_k, w_v], dim=0).t(),
+        )
+
+    def test_constant_fold_freed_source_handle_not_found_and_close_releases_tensors(self) -> None:
+        sid = self.stub.CreateSession(
+            worker_pb2.CreateSessionRequest(device="cpu")
+        ).session_id
+        w = torch.ones((2, 2), dtype=torch.float32)
+        h_q = self._put_tensor(sid, w).handle
+        h_k = self._put_tensor(sid, w * 2.0).handle
+        h_v = self._put_tensor(sid, w * 3.0).handle
+        h_x = self._put_tensor(sid, torch.ones((1, 2), dtype=torch.float32)).handle
+
+        fn_close_h = self._define_packed_qkv_mm(sid, [h_q, h_k, h_v], name="qkv_close", compile_fn=False)
+        fn_close = self.servicer._sessions[sid].functions[fn_close_h]  # pyright: ignore[reportPrivateUsage]
+        assert isinstance(fn_close, worker_server._CompiledFunction)  # pyright: ignore[reportPrivateUsage]
+        self.stub.CallFunction(
+            worker_pb2.CallFunctionRequest(session_id=sid, handle=fn_close_h, input_handles=[h_x])
+        )
+        assert fn_close.fold_plan is not None and fn_close.fold_plan.cached_folded is not None
+        folded_ref = weakref.ref(fn_close.fold_plan.cached_folded[0].tensor)
+        self.stub.FreeFunctions(
+            worker_pb2.FreeFunctionsRequest(session_id=sid, handles=[fn_close_h])
+        )
+        del fn_close
+        gc.collect()
+        self.assertIsNone(folded_ref())
+
+        fn_free_h = self._define_packed_qkv_mm(sid, [h_q, h_k, h_v], name="qkv_free", compile_fn=True)
+        self.stub.CallFunction(
+            worker_pb2.CallFunctionRequest(session_id=sid, handle=fn_free_h, input_handles=[h_x])
+        )
+        self.stub.FreeTensors(worker_pb2.FreeTensorsRequest(session_id=sid, handles=[h_q]))
+        with self.assertRaises(grpc.RpcError) as ctx:
+            self.stub.CallFunction(
+                worker_pb2.CallFunctionRequest(session_id=sid, handle=fn_free_h, input_handles=[h_x])
+            )
+        self.assertEqual(ctx.exception.code(), grpc.StatusCode.NOT_FOUND)
+
+    def test_constant_fold_skips_memory_expanding_ops_and_mutated_bound_handles(self) -> None:
+        sid = self.stub.CreateSession(
+            worker_pb2.CreateSessionRequest(device="cpu")
+        ).session_id
+        # 1. Memory-expanding op (aten.expand) over a bound handle must not be folded.
+        h_vec = self._put_tensor(sid, torch.tensor([[1.0, 2.0]], dtype=torch.float32)).handle
+        h_x = self._put_tensor(sid, torch.tensor([[3.0, 4.0]], dtype=torch.float32)).handle
+        expand_h = self.stub.DefineFunction(
+            worker_pb2.DefineFunctionRequest(
+                session_id=sid,
+                name="expand_bound",
+                num_inputs=1,
+                bound_input_handles=[h_vec],
+                ops=[
+                    worker_pb2.FunctionOp(
+                        op="aten.expand.default",
+                        args=[
+                            worker_pb2.OpArg(value_slot=1),
+                            worker_pb2.OpArg(
+                                sequence_val=worker_pb2.OpArgList(
+                                    items=[worker_pb2.OpArg(int_val=2), worker_pb2.OpArg(int_val=2)]
+                                )
+                            ),
+                        ],
+                    ),
+                    worker_pb2.FunctionOp(
+                        op="aten.mm.default",
+                        args=[worker_pb2.OpArg(value_slot=0), worker_pb2.OpArg(value_slot=2)],
+                    ),
+                ],
+                output_slots=[3],
+                compile=False,
+            )
+        ).handle
+        expand_fn = self.servicer._sessions[sid].functions[expand_h]  # pyright: ignore[reportPrivateUsage]
+        assert isinstance(expand_fn, worker_server._CompiledFunction)  # pyright: ignore[reportPrivateUsage]
+        self.assertIsNone(expand_fn.fold_plan)
+        expand_out = self.stub.CallFunction(
+            worker_pb2.CallFunctionRequest(session_id=sid, handle=expand_h, input_handles=[h_x])
+        )
+        torch.testing.assert_close(
+            self._get_tensor(sid, expand_out.outputs[0].handle),
+            torch.tensor([[3.0, 4.0]]) @ torch.tensor([[1.0, 2.0]]).expand(2, 2),
+        )
+
+        # 2. Mutated bound handle (KV cache) is not folded, while frozen sibling weights still fold.
+        kv = torch.zeros((2, 2), dtype=torch.float32)
+        w_frozen = torch.tensor([[1.0, 2.0], [3.0, 4.0]], dtype=torch.float32)
+        h_kv = self._put_tensor(sid, kv).handle
+        h_w = self._put_tensor(sid, w_frozen).handle
+        step = torch.tensor([[1.0, 0.5], [0.5, 1.0]], dtype=torch.float32)
+        h_step = self._put_tensor(sid, step).handle
+        # Slot 0: dynamic step; slot 1: mutated bound kv; slot 2: frozen bound w_frozen.
+        # op 0: add_(kv, step) -> 3; op 1: t(kv) -> 4 (must NOT fold);
+        # op 2: t(w_frozen) -> 5 (MUST fold); op 3: mm(slot 4, slot 5) -> 6.
+        kv_fn_h = self.stub.DefineFunction(
+            worker_pb2.DefineFunctionRequest(
+                session_id=sid,
+                name="kv_and_frozen_weight",
+                num_inputs=1,
+                bound_input_handles=[h_kv, h_w],
+                ops=[
+                    worker_pb2.FunctionOp(
+                        op="aten.add_.Tensor",
+                        args=[worker_pb2.OpArg(value_slot=1), worker_pb2.OpArg(value_slot=0)],
+                    ),
+                    worker_pb2.FunctionOp(
+                        op="aten.t.default",
+                        args=[worker_pb2.OpArg(value_slot=1)],
+                    ),
+                    worker_pb2.FunctionOp(
+                        op="aten.t.default",
+                        args=[worker_pb2.OpArg(value_slot=2)],
+                    ),
+                    worker_pb2.FunctionOp(
+                        op="aten.mm.default",
+                        args=[worker_pb2.OpArg(value_slot=4), worker_pb2.OpArg(value_slot=5)],
+                    ),
+                ],
+                output_slots=[6],
+                compile=False,
+            )
+        ).handle
+        kv_fn = self.servicer._sessions[sid].functions[kv_fn_h]  # pyright: ignore[reportPrivateUsage]
+        assert isinstance(kv_fn, worker_server._CompiledFunction)  # pyright: ignore[reportPrivateUsage]
+        assert kv_fn.fold_plan is not None
+        self.assertEqual(kv_fn.fold_plan.source_bound_slots, (2,))
+        self.assertEqual(kv_fn.fold_plan.kept_bound_slots, (1,))
+        self.assertEqual([op.op_name for op in kv_fn.fold_plan.fold_fn.ops], ["aten.t.default"])
+        self.assertEqual(
+            [op.op_name for op in kv_fn.fold_plan.residual_fn.ops],
+            ["aten.add_.Tensor", "aten.t.default", "aten.mm.default"],
+        )
+
+        r1 = self.stub.CallFunction(
+            worker_pb2.CallFunctionRequest(session_id=sid, handle=kv_fn_h, input_handles=[h_step])
+        )
+        assert kv_fn.fold_plan.cached_folded is not None
+        folded_w = kv_fn.fold_plan.cached_folded[0].tensor
+        r2 = self.stub.CallFunction(
+            worker_pb2.CallFunctionRequest(session_id=sid, handle=kv_fn_h, input_handles=[h_step])
+        )
+        # Mutating KV cache across calls must update output without invalidating the frozen weight fold.
+        assert kv_fn.fold_plan.cached_folded is not None
+        self.assertIs(kv_fn.fold_plan.cached_folded[0].tensor, folded_w)
+        torch.testing.assert_close(self._get_tensor(sid, r1.outputs[0].handle), step.t() @ w_frozen.t())
+        torch.testing.assert_close(self._get_tensor(sid, r2.outputs[0].handle), (2.0 * step).t() @ w_frozen.t())
+
+        # 3. Sequence-returning aten.split with unpack_outputs=0 must not fold into fold_fn.
+        split_h = self.stub.DefineFunction(
+            worker_pb2.DefineFunctionRequest(
+                session_id=sid,
+                name="split_unpacked_zero",
+                num_inputs=0,
+                bound_input_handles=[h_w],
+                ops=[
+                    worker_pb2.FunctionOp(
+                        op="aten.split.Tensor",
+                        args=[worker_pb2.OpArg(value_slot=0), worker_pb2.OpArg(int_val=1), worker_pb2.OpArg(int_val=0)],
+                    ),
+                    worker_pb2.FunctionOp(
+                        op="aten.cat.default",
+                        args=[worker_pb2.OpArg(value_slot=1), worker_pb2.OpArg(int_val=0)],
+                    ),
+                ],
+                output_slots=[2],
+                compile=False,
+            )
+        ).handle
+        split_fn = self.servicer._sessions[sid].functions[split_h]  # pyright: ignore[reportPrivateUsage]
+        assert isinstance(split_fn, worker_server._CompiledFunction)  # pyright: ignore[reportPrivateUsage]
+        self.assertIsNone(split_fn.fold_plan)
+        split_out = self.stub.CallFunction(
+            worker_pb2.CallFunctionRequest(session_id=sid, handle=split_h, input_handles=[])
+        )
+        torch.testing.assert_close(self._get_tensor(sid, split_out.outputs[0].handle), w_frozen)
+
+        # 4. Boundary fan-out exceeding _MAX_FOLD_SOURCE_MULTIPLICITY must not materialize N copies.
+        fanout_h = self.stub.DefineFunction(
+            worker_pb2.DefineFunctionRequest(
+                session_id=sid,
+                name="clone_fanout",
+                num_inputs=1,
+                bound_input_handles=[h_w],
+                ops=[
+                    worker_pb2.FunctionOp(op="aten.clone.default", args=[worker_pb2.OpArg(value_slot=1)]),
+                    worker_pb2.FunctionOp(op="aten.clone.default", args=[worker_pb2.OpArg(value_slot=1)]),
+                    worker_pb2.FunctionOp(op="aten.clone.default", args=[worker_pb2.OpArg(value_slot=1)]),
+                    worker_pb2.FunctionOp(op="aten.add.Tensor", args=[worker_pb2.OpArg(value_slot=0), worker_pb2.OpArg(value_slot=2)]),
+                    worker_pb2.FunctionOp(op="aten.add.Tensor", args=[worker_pb2.OpArg(value_slot=5), worker_pb2.OpArg(value_slot=3)]),
+                    worker_pb2.FunctionOp(op="aten.add.Tensor", args=[worker_pb2.OpArg(value_slot=6), worker_pb2.OpArg(value_slot=4)]),
+                ],
+                output_slots=[7],
+                compile=False,
+            )
+        ).handle
+        fanout_fn = self.servicer._sessions[sid].functions[fanout_h]  # pyright: ignore[reportPrivateUsage]
+        assert isinstance(fanout_fn, worker_server._CompiledFunction)  # pyright: ignore[reportPrivateUsage]
+        self.assertIsNone(fanout_fn.fold_plan)
+
+        # 5. Dynamic view-aliased mutation before a hoisted fold op falls back to program order.
+        w_alias = torch.tensor([[1.0, 2.0], [3.0, 4.0]], dtype=torch.float32)
+        h_wa = self._put_tensor(sid, w_alias).handle
+        h_wa_view = self.stub.RunOp(
+            worker_pb2.RunOpRequest(
+                session_id=sid,
+                op="aten.view.default",
+                args=[
+                    worker_pb2.OpArg(tensor_handle=h_wa),
+                    worker_pb2.OpArg(sequence_val=worker_pb2.OpArgList(items=[worker_pb2.OpArg(int_val=2), worker_pb2.OpArg(int_val=2)])),
+                ],
+            )
+        ).result.tensor.handle
+        h_inc = self._put_tensor(sid, torch.ones((2, 2), dtype=torch.float32)).handle
+        h_other = self._put_tensor(sid, torch.zeros((2, 2), dtype=torch.float32)).handle
+        # Slot 0: dynamic target (mutated in op 0); slot 1: bound inc; slot 2: bound w_alias (folded in op 1).
+        hoist_h = self.stub.DefineFunction(
+            worker_pb2.DefineFunctionRequest(
+                session_id=sid,
+                name="hoist_alias_guard",
+                num_inputs=1,
+                bound_input_handles=[h_inc, h_wa],
+                ops=[
+                    worker_pb2.FunctionOp(op="aten.add_.Tensor", args=[worker_pb2.OpArg(value_slot=0), worker_pb2.OpArg(value_slot=1)]),
+                    worker_pb2.FunctionOp(op="aten.clone.default", args=[worker_pb2.OpArg(value_slot=2)]),
+                    worker_pb2.FunctionOp(op="aten.add.Tensor", args=[worker_pb2.OpArg(value_slot=3), worker_pb2.OpArg(value_slot=4)]),
+                ],
+                output_slots=[5],
+                compile=True,
+            )
+        ).handle
+        hoist_fn = self.servicer._sessions[sid].functions[hoist_h]  # pyright: ignore[reportPrivateUsage]
+        assert isinstance(hoist_fn, worker_server._CompiledFunction)  # pyright: ignore[reportPrivateUsage]
+        assert hoist_fn.fold_plan is not None
+        # Non-overlapping dynamic input populates the fold cache.
+        out_non_alias = self.stub.CallFunction(
+            worker_pb2.CallFunctionRequest(session_id=sid, handle=hoist_h, input_handles=[h_other])
+        )
+        torch.testing.assert_close(self._get_tensor(sid, out_non_alias.outputs[0].handle), w_alias + 1.0)
+        self.assertIsNotNone(hoist_fn.fold_plan.cached_folded)
+        # Passing a view aliasing h_wa must see post-add_ values in clone(w_alias) and clear cache.
+        out_aliased = self.stub.CallFunction(
+            worker_pb2.CallFunctionRequest(session_id=sid, handle=hoist_h, input_handles=[h_wa_view])
+        )
+        self.assertIsNone(hoist_fn.fold_plan.cached_folded)
+        torch.testing.assert_close(self._get_tensor(sid, out_aliased.outputs[0].handle), 2.0 * (w_alias + 1.0))
+
+        # 6. Compiled fold-before-mutation with an aliased call must not poison cache for the next call.
+        # Slot 0: dynamic target (mutated in op 1); slot 1: bound inc; slot 2: bound w_alias (folded in op 0).
+        pre_mut_h = self.stub.DefineFunction(
+            worker_pb2.DefineFunctionRequest(
+                session_id=sid,
+                name="fold_before_mut_alias_guard",
+                num_inputs=1,
+                bound_input_handles=[h_inc, h_wa],
+                ops=[
+                    worker_pb2.FunctionOp(op="aten.clone.default", args=[worker_pb2.OpArg(value_slot=2)]),
+                    worker_pb2.FunctionOp(op="aten.add_.Tensor", args=[worker_pb2.OpArg(value_slot=0), worker_pb2.OpArg(value_slot=1)]),
+                    worker_pb2.FunctionOp(op="aten.add.Tensor", args=[worker_pb2.OpArg(value_slot=3), worker_pb2.OpArg(value_slot=4)]),
+                ],
+                output_slots=[5],
+                compile=True,
+            )
+        ).handle
+        pre_mut_fn = self.servicer._sessions[sid].functions[pre_mut_h]  # pyright: ignore[reportPrivateUsage]
+        assert isinstance(pre_mut_fn, worker_server._CompiledFunction)  # pyright: ignore[reportPrivateUsage]
+        assert pre_mut_fn.fold_plan is not None
+        # Call 1 aliases h_wa (now w_alias + 1.0): clone sees w_alias + 1, add_ mutates h_wa to w_alias + 2.
+        out_pre1 = self.stub.CallFunction(
+            worker_pb2.CallFunctionRequest(session_id=sid, handle=pre_mut_h, input_handles=[h_wa_view])
+        )
+        self.assertIsNone(pre_mut_fn.fold_plan.cached_folded)
+        torch.testing.assert_close(self._get_tensor(sid, out_pre1.outputs[0].handle), (w_alias + 1.0) + (w_alias + 2.0))
+        # Call 2 uses non-aliased input (h_other == 1.0 -> becomes 2.0): must fold updated h_wa (w_alias + 2.0).
+        out_pre2 = self.stub.CallFunction(
+            worker_pb2.CallFunctionRequest(session_id=sid, handle=pre_mut_h, input_handles=[h_other])
+        )
+        self.assertIsNotNone(pre_mut_fn.fold_plan.cached_folded)
+        torch.testing.assert_close(self._get_tensor(sid, out_pre2.outputs[0].handle), (w_alias + 2.0) + 2.0)
+
 
 @unittest.skipUnless(_has_torch, "requires torch")
 class TestWorkerServicerXLA(unittest.TestCase):
