@@ -2292,6 +2292,66 @@ class TestWorkerServicerGRPC(unittest.TestCase):
             worker_pb2.FUNCTION_COMPILE_STATUS_EAGER_FALLBACK,
         )
 
+        # 8. Non-Inductor WhileLoop outer-graph fallback (e.g. openxla) must report
+        #    EAGER_FALLBACK with its backend and error rather than DISABLED from
+        #    uncompiled host subgraphs.
+        wl_arg, wl_op = worker_pb2.OpArg, worker_pb2.FunctionOp
+        wl_req = worker_pb2.DefineFunctionRequest(
+            name="xla_while_fallback",
+            num_inputs=2,
+            ops=[
+                wl_op(
+                    while_loop=worker_pb2.WhileLoopOp(
+                        carried_slots=[0],
+                        invariant_slots=[1],
+                        cond=worker_pb2.FunctionSubgraph(
+                            num_inputs=2,
+                            ops=[
+                                wl_op(
+                                    op="aten.lt.Tensor",
+                                    args=[wl_arg(value_slot=0), wl_arg(value_slot=1)],
+                                )
+                            ],
+                            output_slots=[2],
+                        ),
+                        body=worker_pb2.FunctionSubgraph(
+                            num_inputs=2,
+                            ops=[
+                                wl_op(
+                                    op="aten.add.Scalar",
+                                    args=[wl_arg(value_slot=0), wl_arg(int_val=1)],
+                                )
+                            ],
+                            output_slots=[2],
+                        ),
+                    )
+                )
+            ],
+            output_slots=[2],
+            compile=True,
+        )
+        with (
+            mock.patch.object(
+                worker_server, "_compile_backend_for_device", return_value="openxla"
+            ),
+            mock.patch.object(
+                worker_server.xla_runtime,
+                "compile_module",
+                side_effect=RuntimeError("openxla while lowering failed"),
+            ),
+            self.assertLogs("vxpu.worker_server", level="WARNING"),
+        ):
+            wl_fn = worker_server.compile_function(wl_req, device=torch.device("cpu"))
+        self.assertTrue(wl_fn.has_while_loop)
+        self.assertEqual(
+            wl_fn.compile_outcome,
+            worker_stats.CompileOutcome(
+                worker_stats.CompileStatus.EAGER_FALLBACK,
+                "openxla",
+                "RuntimeError: openxla while lowering failed",
+            ),
+        )
+
     def test_concurrent_cold_compile_wait_counts_under_compile_ms(self) -> None:
         class _SignalingLock:
             def __init__(self, inner: threading.Lock, on_contended: threading.Event) -> None:

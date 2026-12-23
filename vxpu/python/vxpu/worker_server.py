@@ -1621,6 +1621,7 @@ class _CompiledFunction:
     static_input_slots: frozenset[int] = frozenset()
     _compiled_entry: _CompiledGraphCacheEntry | None = None
     _compiled_succeeded: bool = False
+    _compiled_while_subgraphs: bool = field(default=False, init=False, repr=False)
     _compile_outcome: worker_stats.CompileOutcome = field(
         default=worker_stats.CompileOutcome(worker_stats.CompileStatus.DISABLED),
         init=False,
@@ -1661,11 +1662,7 @@ class _CompiledFunction:
         entry = self._compiled_entry
         if entry is not None and entry.fallback_outcome is not None:
             return entry.fallback_outcome
-        if (
-            self.has_while_loop
-            and entry is None
-            and self._compile_outcome.status != worker_stats.CompileStatus.DISABLED
-        ):
+        if self._compiled_while_subgraphs:
             return self._while_loop_compile_outcome()
         return self._compile_outcome
 
@@ -1802,6 +1799,7 @@ class _CompiledFunction:
     ) -> None:
         """Compiles the op graph for self.device, reusing compiled_cache when provided."""
         self._detach_compiled_entry()
+        self._compiled_while_subgraphs = False
         self._compile_outcome = worker_stats.CompileOutcome(worker_stats.CompileStatus.DISABLED)
         backend = _compile_backend_for_device(self.device)
         if not self.ops or not backend:
@@ -1828,6 +1826,7 @@ class _CompiledFunction:
                         torchtpu_cache_dir=torchtpu_cache_dir,
                         define_aoti_dir=define_aoti_dir,
                     )
+            self._compiled_while_subgraphs = True
             self._compile_outcome = self._while_loop_compile_outcome()
             return
         if compiled_cache is not None:
