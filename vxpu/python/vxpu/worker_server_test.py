@@ -1802,6 +1802,946 @@ class TestWorkerServicerGRPC(unittest.TestCase):
             self.stub.GetSessionStats(worker_pb2.GetSessionStatsRequest(session_id=sid))
         self.assertEqual(closed_ctx.exception.code(), grpc.StatusCode.NOT_FOUND)
 
+    def test_get_session_stats_separates_compile_ms_from_warm_latency(self) -> None:
+        sid = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+        ops = [
+            worker_pb2.FunctionOp(
+                op="aten.add.Tensor",
+                args=[worker_pb2.OpArg(value_slot=0), worker_pb2.OpArg(value_slot=1)],
+            ),
+            worker_pb2.FunctionOp(
+                op="aten.mul.Scalar",
+                args=[worker_pb2.OpArg(value_slot=2), worker_pb2.OpArg(float_val=0.5)],
+            ),
+        ]
+        h_a = self._put_tensor(sid, torch.ones((4,), dtype=torch.float32)).handle
+        h_b = self._put_tensor(sid, torch.full((4,), 2.0, dtype=torch.float32)).handle
+
+        # 1. Eager (uncompiled) function: compile_ms == 0, warm stats match total stats.
+        eager_fn = self.stub.DefineFunction(
+            worker_pb2.DefineFunctionRequest(
+                session_id=sid,
+                name="eager_add_scale",
+                num_inputs=2,
+                ops=ops,
+                output_slots=[3],
+            )
+        ).handle
+        for _ in range(3):
+            self.stub.CallFunction(
+                worker_pb2.CallFunctionRequest(
+                    session_id=sid, handle=eager_fn, input_handles=[h_a, h_b]
+                )
+            )
+        eager_stats = {
+            f.handle: f
+            for f in self.stub.GetSessionStats(
+                worker_pb2.GetSessionStatsRequest(session_id=sid)
+            ).functions
+        }[eager_fn]
+        self.assertEqual(eager_stats.call_count, 3)
+        self.assertEqual(eager_stats.compile_ms, 0.0)
+        self.assertEqual(eager_stats.warm_call_count, 3)
+        self.assertAlmostEqual(eager_stats.warm_total_ms, eager_stats.total_ms, places=9)
+        self.assertAlmostEqual(eager_stats.warm_mean_ms, eager_stats.mean_ms, places=9)
+
+        # 2. Compiled function invoked multiple times: cold first call goes into
+        #    compile_ms, subsequent warm calls populate warm_* unpolluted by cold latency.
+        compiled_fn = self.stub.DefineFunction(
+            worker_pb2.DefineFunctionRequest(
+                session_id=sid,
+                name="compiled_add_scale",
+                num_inputs=2,
+                ops=ops,
+                output_slots=[3],
+                compile=True,
+            )
+        ).handle
+
+        # Cold compiling call (1st invocation).
+        self.stub.CallFunction(
+            worker_pb2.CallFunctionRequest(
+                session_id=sid, handle=compiled_fn, input_handles=[h_a, h_b]
+            )
+        )
+        after_cold = {
+            f.handle: f
+            for f in self.stub.GetSessionStats(
+                worker_pb2.GetSessionStatsRequest(session_id=sid)
+            ).functions
+        }[compiled_fn]
+        self.assertEqual(after_cold.call_count, 1)
+        self.assertGreater(after_cold.compile_ms, 0.0)
+        self.assertAlmostEqual(after_cold.compile_ms, after_cold.total_ms, places=9)
+        self.assertEqual(after_cold.warm_call_count, 0)
+        self.assertEqual(after_cold.warm_total_ms, 0.0)
+        self.assertEqual(after_cold.warm_mean_ms, 0.0)
+
+        # Two warm steady-state invocations.
+        for _ in range(2):
+            self.stub.CallFunction(
+                worker_pb2.CallFunctionRequest(
+                    session_id=sid, handle=compiled_fn, input_handles=[h_a, h_b]
+                )
+            )
+        after_warm = {
+            f.handle: f
+            for f in self.stub.GetSessionStats(
+                worker_pb2.GetSessionStatsRequest(session_id=sid)
+            ).functions
+        }[compiled_fn]
+        self.assertEqual(after_warm.call_count, 3)
+        self.assertAlmostEqual(after_warm.compile_ms, after_cold.compile_ms, places=9)
+        self.assertEqual(after_warm.warm_call_count, 2)
+        self.assertGreaterEqual(after_warm.warm_total_ms, 0.0)
+        self.assertAlmostEqual(
+            after_warm.warm_mean_ms, after_warm.warm_total_ms / 2.0, places=9
+        )
+        self.assertAlmostEqual(
+            after_warm.compile_ms + after_warm.warm_total_ms, after_warm.total_ms, places=9
+        )
+        self.assertAlmostEqual(after_warm.mean_ms, after_warm.total_ms / 3.0, places=9)
+
+        # 3. Second session hitting the already-warmed shared compiled cache entry
+        #    reports compile_ms == 0 and counts all calls as warm.
+        sid2 = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+        h_a2 = self._put_tensor(sid2, torch.ones((4,), dtype=torch.float32)).handle
+        h_b2 = self._put_tensor(sid2, torch.full((4,), 2.0, dtype=torch.float32)).handle
+        shared_fn = self.stub.DefineFunction(
+            worker_pb2.DefineFunctionRequest(
+                session_id=sid2,
+                name="shared_warm_add_scale",
+                num_inputs=2,
+                ops=ops,
+                output_slots=[3],
+                compile=True,
+            )
+        ).handle
+        for _ in range(2):
+            self.stub.CallFunction(
+                worker_pb2.CallFunctionRequest(
+                    session_id=sid2, handle=shared_fn, input_handles=[h_a2, h_b2]
+                )
+            )
+        shared_stats = self.stub.GetSessionStats(
+            worker_pb2.GetSessionStatsRequest(session_id=sid2)
+        ).functions[0]
+        self.assertEqual(shared_stats.call_count, 2)
+        self.assertEqual(shared_stats.compile_ms, 0.0)
+        self.assertEqual(shared_stats.warm_call_count, 2)
+        self.assertAlmostEqual(shared_stats.warm_total_ms, shared_stats.total_ms, places=9)
+        self.assertAlmostEqual(shared_stats.warm_mean_ms, shared_stats.mean_ms, places=9)
+
+        # 4. Deterministic latency check: a 100s cold compile does not pollute 5ms warm_mean_ms.
+        clock_s = 0.0
+
+        def fake_perf_counter() -> float:
+            return clock_s
+
+        def fake_compile(module: torch.nn.Module, **_kwargs: object) -> Callable[..., object]:
+            compiled_once = False
+
+            def _run(*args: torch.Tensor) -> object:
+                nonlocal clock_s, compiled_once
+                if not compiled_once:
+                    compiled_once = True
+                    clock_s += 100.0
+                else:
+                    clock_s += 0.005
+                return module(*args)
+
+            return _run
+
+        det_ops = [
+            worker_pb2.FunctionOp(
+                op="aten.mul.Scalar",
+                args=[worker_pb2.OpArg(value_slot=0), worker_pb2.OpArg(float_val=3.0)],
+            )
+        ]
+        with (
+            mock.patch.object(torch, "compile", side_effect=fake_compile),
+            mock.patch.object(worker_stats.time, "perf_counter", side_effect=fake_perf_counter),
+        ):
+            det_fn = self.stub.DefineFunction(
+                worker_pb2.DefineFunctionRequest(
+                    session_id=sid,
+                    name="det_compiled",
+                    num_inputs=1,
+                    ops=det_ops,
+                    output_slots=[1],
+                    compile=True,
+                )
+            ).handle
+            for _ in range(4):
+                self.stub.CallFunction(
+                    worker_pb2.CallFunctionRequest(
+                        session_id=sid, handle=det_fn, input_handles=[h_a]
+                    )
+                )
+        det_stats = {
+            f.handle: f
+            for f in self.stub.GetSessionStats(
+                worker_pb2.GetSessionStatsRequest(session_id=sid)
+            ).functions
+        }[det_fn]
+        self.assertEqual(det_stats.call_count, 4)
+        self.assertAlmostEqual(det_stats.compile_ms, 100_000.0, places=6)
+        self.assertEqual(det_stats.warm_call_count, 3)
+        self.assertAlmostEqual(det_stats.warm_total_ms, 15.0, places=6)
+        self.assertAlmostEqual(det_stats.warm_mean_ms, 5.0, places=6)
+        self.assertAlmostEqual(det_stats.total_ms, 100_015.0, places=6)
+        self.assertAlmostEqual(det_stats.mean_ms, 100_015.0 / 4.0, places=6)
+        self.assertAlmostEqual(det_stats.last_ms, 5.0, places=6)
+
+    def test_concurrent_cold_compile_wait_counts_under_compile_ms(self) -> None:
+        class _SignalingLock:
+            def __init__(self, inner: threading.Lock, on_contended: threading.Event) -> None:
+                self._inner = inner
+                self._on_contended = on_contended
+
+            def __enter__(self) -> bool:
+                if self._inner.acquire(blocking=False):
+                    return True
+                self._on_contended.set()
+                return self._inner.acquire()
+
+            def __exit__(self, *_exc: object) -> None:
+                self._inner.release()
+
+        clock_lock = threading.Lock()
+        clock_s = 0.0
+
+        def fake_perf_counter() -> float:
+            with clock_lock:
+                return clock_s
+
+        def advance_clock(delta_s: float) -> None:
+            nonlocal clock_s
+            with clock_lock:
+                clock_s += delta_s
+
+        # 1. Standard compiled graph path (_execute_compiled): Session B waits on
+        #    entry.lock while Session A runs the cold compile.
+        sid_a = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+        sid_b = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+        sid_c = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+        h_a = self._put_tensor(sid_a, torch.ones((4,), dtype=torch.float32)).handle
+        h_b = self._put_tensor(sid_b, torch.ones((4,), dtype=torch.float32)).handle
+        h_c = self._put_tensor(sid_c, torch.ones((4,), dtype=torch.float32)).handle
+
+        ops = [
+            worker_pb2.FunctionOp(
+                op="aten.mul.Scalar",
+                args=[worker_pb2.OpArg(value_slot=0), worker_pb2.OpArg(float_val=4.0)],
+            )
+        ]
+        a_in_compile = threading.Event()
+        b_waiting = threading.Event()
+        compiled_once = False
+
+        def fake_compile(module: torch.nn.Module, **_kwargs: object) -> Callable[..., object]:
+            def _run(*args: torch.Tensor) -> object:
+                nonlocal compiled_once
+                if not compiled_once:
+                    compiled_once = True
+                    a_in_compile.set()
+                    if not b_waiting.wait(timeout=5.0):
+                        raise AssertionError("Session B did not reach entry.lock")
+                    advance_clock(100.0)
+                else:
+                    advance_clock(0.005)
+                return module(*args)
+
+            return _run
+
+        with (
+            mock.patch.object(torch, "compile", side_effect=fake_compile),
+            mock.patch.object(worker_stats.time, "perf_counter", side_effect=fake_perf_counter),
+        ):
+            fn_a = self.stub.DefineFunction(
+                worker_pb2.DefineFunctionRequest(
+                    session_id=sid_a,
+                    name="concurrent_compiled",
+                    num_inputs=1,
+                    ops=ops,
+                    output_slots=[1],
+                    compile=True,
+                )
+            ).handle
+            fn_b = self.stub.DefineFunction(
+                worker_pb2.DefineFunctionRequest(
+                    session_id=sid_b,
+                    name="concurrent_compiled",
+                    num_inputs=1,
+                    ops=ops,
+                    output_slots=[1],
+                    compile=True,
+                )
+            ).handle
+            fn_c = self.stub.DefineFunction(
+                worker_pb2.DefineFunctionRequest(
+                    session_id=sid_c,
+                    name="concurrent_compiled",
+                    num_inputs=1,
+                    ops=ops,
+                    output_slots=[1],
+                    compile=True,
+                )
+            ).handle
+
+            # Wrap the shared cache entry lock to signal deterministically when B blocks.
+            sess_a = self.servicer._sessions[sid_a]  # pyright: ignore[reportPrivateUsage]
+            fn_obj_a = sess_a.functions[fn_a]
+            self.assertIsInstance(fn_obj_a, worker_server._CompiledFunction)  # pyright: ignore[reportPrivateUsage]
+            assert isinstance(fn_obj_a, worker_server._CompiledFunction)  # pyright: ignore[reportPrivateUsage]
+            shared_entry = fn_obj_a._compiled_entry  # pyright: ignore[reportPrivateUsage]
+            assert shared_entry is not None
+            orig_lock = shared_entry.lock
+            setattr(shared_entry, "lock", _SignalingLock(orig_lock, b_waiting))
+
+            errors: list[Exception] = []
+
+            def _call(sid: str, handle: int, inp: int) -> None:
+                try:
+                    self.stub.CallFunction(
+                        worker_pb2.CallFunctionRequest(
+                            session_id=sid, handle=handle, input_handles=[inp]
+                        )
+                    )
+                except Exception as exc:
+                    errors.append(exc)
+
+            try:
+                t_a = threading.Thread(target=_call, args=(sid_a, fn_a, h_a))
+                t_b = threading.Thread(target=_call, args=(sid_b, fn_b, h_b))
+                t_a.start()
+                self.assertTrue(a_in_compile.wait(timeout=5.0))
+                t_b.start()
+                t_a.join(timeout=10.0)
+                t_b.join(timeout=10.0)
+                self.assertFalse(t_a.is_alive())
+                self.assertFalse(t_b.is_alive())
+                self.assertEqual(errors, [])
+
+                # Subsequent warm calls on B and post-warmup calls on C remain warm.
+                for _ in range(2):
+                    self.stub.CallFunction(
+                        worker_pb2.CallFunctionRequest(
+                            session_id=sid_b, handle=fn_b, input_handles=[h_b]
+                        )
+                    )
+                    self.stub.CallFunction(
+                        worker_pb2.CallFunctionRequest(
+                            session_id=sid_c, handle=fn_c, input_handles=[h_c]
+                        )
+                    )
+            finally:
+                setattr(shared_entry, "lock", orig_lock)
+
+        stats_a = self.stub.GetSessionStats(
+            worker_pb2.GetSessionStatsRequest(session_id=sid_a)
+        ).functions[0]
+        stats_b = self.stub.GetSessionStats(
+            worker_pb2.GetSessionStatsRequest(session_id=sid_b)
+        ).functions[0]
+        stats_c = self.stub.GetSessionStats(
+            worker_pb2.GetSessionStatsRequest(session_id=sid_c)
+        ).functions[0]
+
+        self.assertEqual(stats_a.call_count, 1)
+        self.assertGreaterEqual(stats_a.compile_ms, 100_000.0)
+        self.assertAlmostEqual(stats_a.compile_ms, stats_a.total_ms, places=6)
+        self.assertEqual(stats_a.warm_call_count, 0)
+        self.assertEqual(stats_a.warm_mean_ms, 0.0)
+
+        self.assertEqual(stats_b.call_count, 3)
+        self.assertGreaterEqual(stats_b.compile_ms, 100_000.0)
+        self.assertEqual(stats_b.warm_call_count, 2)
+        self.assertAlmostEqual(stats_b.warm_total_ms, 10.0, places=6)
+        self.assertAlmostEqual(stats_b.warm_mean_ms, 5.0, places=6)
+        self.assertAlmostEqual(
+            stats_b.compile_ms + stats_b.warm_total_ms, stats_b.total_ms, places=6
+        )
+
+        self.assertEqual(stats_c.call_count, 2)
+        self.assertEqual(stats_c.compile_ms, 0.0)
+        self.assertEqual(stats_c.warm_call_count, 2)
+        self.assertAlmostEqual(stats_c.warm_total_ms, 10.0, places=6)
+        self.assertAlmostEqual(stats_c.warm_mean_ms, 5.0, places=6)
+
+        # 2. Persistent AOTI package path (_try_execute_aoti): Session B waits on
+        #    entry.lock while Session A compiles/loads the AOTI package.
+        aoti_in_compile = threading.Event()
+        aoti_b_waiting = threading.Event()
+
+        class _FakeAOTIPackage:
+            def execute(
+                self, inputs: Sequence[worker_memory.ResidentTensor]
+            ) -> list[worker_memory.ResidentTensor]:
+                advance_clock(0.005)
+                return [worker_memory.ResidentTensor(inputs[0].tensor * 5.0)]
+
+            def close(self) -> None:
+                pass
+
+        def fake_load_or_compile_aoti(
+            _fn: object,
+            _aoti_dir: str,
+            _pkg_key: str,
+            _input_tensors: Sequence[torch.Tensor],
+        ) -> _FakeAOTIPackage:
+            aoti_in_compile.set()
+            if not aoti_b_waiting.wait(timeout=5.0):
+                raise AssertionError("Session B did not reach AOTI entry.lock")
+            advance_clock(80.0)
+            return _FakeAOTIPackage()
+
+        aoti_ops = [
+            worker_pb2.FunctionOp(
+                op="aten.mul.Scalar",
+                args=[worker_pb2.OpArg(value_slot=0), worker_pb2.OpArg(float_val=5.0)],
+            )
+        ]
+        with (
+            tempfile.TemporaryDirectory() as aoti_dir,
+            mock.patch.dict(os.environ, {"VXPU_WORKER_DEFINE_AOTI": "1"}),
+        ):
+            aoti_server, aoti_servicer = worker_server.create_server(
+                package_dir=aoti_dir,
+            )
+            aoti_port = aoti_server.add_insecure_port("127.0.0.1:0")
+            aoti_server.start()
+            aoti_channel = grpc.insecure_channel(f"127.0.0.1:{aoti_port}")
+            aoti_stub = worker_pb2_grpc.TensorWorkerStub(aoti_channel)
+            try:
+                asid_a = aoti_stub.CreateSession(
+                    worker_pb2.CreateSessionRequest(device="cpu")
+                ).session_id
+                asid_b = aoti_stub.CreateSession(
+                    worker_pb2.CreateSessionRequest(device="cpu")
+                ).session_id
+                asid_c = aoti_stub.CreateSession(
+                    worker_pb2.CreateSessionRequest(device="cpu")
+                ).session_id
+                t_bytes = torch.ones((4,), dtype=torch.float32).numpy().tobytes()
+                put_req_a = worker_pb2.PutTensorRequest(
+                    session_id=asid_a, shape=[4], dtype="float32", data=t_bytes
+                )
+                put_req_b = worker_pb2.PutTensorRequest(
+                    session_id=asid_b, shape=[4], dtype="float32", data=t_bytes
+                )
+                put_req_c = worker_pb2.PutTensorRequest(
+                    session_id=asid_c, shape=[4], dtype="float32", data=t_bytes
+                )
+                ah_a = aoti_stub.PutTensor(put_req_a).tensor.handle
+                ah_b = aoti_stub.PutTensor(put_req_b).tensor.handle
+                ah_c = aoti_stub.PutTensor(put_req_c).tensor.handle
+
+                with (
+                    mock.patch.object(
+                        worker_server,
+                        "_load_or_compile_define_aoti_package",
+                        side_effect=fake_load_or_compile_aoti,
+                    ),
+                    mock.patch.object(
+                        worker_stats.time, "perf_counter", side_effect=fake_perf_counter
+                    ),
+                ):
+                    afn_a = aoti_stub.DefineFunction(
+                        worker_pb2.DefineFunctionRequest(
+                            session_id=asid_a,
+                            name="concurrent_aoti",
+                            num_inputs=1,
+                            ops=aoti_ops,
+                            output_slots=[1],
+                            compile=True,
+                        )
+                    ).handle
+                    afn_b = aoti_stub.DefineFunction(
+                        worker_pb2.DefineFunctionRequest(
+                            session_id=asid_b,
+                            name="concurrent_aoti",
+                            num_inputs=1,
+                            ops=aoti_ops,
+                            output_slots=[1],
+                            compile=True,
+                        )
+                    ).handle
+                    afn_c = aoti_stub.DefineFunction(
+                        worker_pb2.DefineFunctionRequest(
+                            session_id=asid_c,
+                            name="concurrent_aoti",
+                            num_inputs=1,
+                            ops=aoti_ops,
+                            output_slots=[1],
+                            compile=True,
+                        )
+                    ).handle
+
+                    asess_a = aoti_servicer._sessions[asid_a]  # pyright: ignore[reportPrivateUsage]
+                    afn_obj_a = asess_a.functions[afn_a]
+                    assert isinstance(afn_obj_a, worker_server._CompiledFunction)  # pyright: ignore[reportPrivateUsage]
+                    aoti_entry = afn_obj_a._compiled_entry  # pyright: ignore[reportPrivateUsage]
+                    assert aoti_entry is not None
+                    orig_aoti_lock = aoti_entry.lock
+                    setattr(aoti_entry, "lock", _SignalingLock(orig_aoti_lock, aoti_b_waiting))
+
+                    aoti_errors: list[Exception] = []
+
+                    def _call_aoti(sid: str, handle: int, inp: int) -> None:
+                        try:
+                            aoti_stub.CallFunction(
+                                worker_pb2.CallFunctionRequest(
+                                    session_id=sid, handle=handle, input_handles=[inp]
+                                )
+                            )
+                        except Exception as exc:
+                            aoti_errors.append(exc)
+
+                    try:
+                        ta = threading.Thread(target=_call_aoti, args=(asid_a, afn_a, ah_a))
+                        tb = threading.Thread(target=_call_aoti, args=(asid_b, afn_b, ah_b))
+                        ta.start()
+                        self.assertTrue(aoti_in_compile.wait(timeout=5.0))
+                        tb.start()
+                        ta.join(timeout=10.0)
+                        tb.join(timeout=10.0)
+                        self.assertFalse(ta.is_alive())
+                        self.assertFalse(tb.is_alive())
+                        self.assertEqual(aoti_errors, [])
+
+                        for _ in range(2):
+                            aoti_stub.CallFunction(
+                                worker_pb2.CallFunctionRequest(
+                                    session_id=asid_b, handle=afn_b, input_handles=[ah_b]
+                                )
+                            )
+                            aoti_stub.CallFunction(
+                                worker_pb2.CallFunctionRequest(
+                                    session_id=asid_c, handle=afn_c, input_handles=[ah_c]
+                                )
+                            )
+                    finally:
+                        setattr(aoti_entry, "lock", orig_aoti_lock)
+
+                astats_a = aoti_stub.GetSessionStats(
+                    worker_pb2.GetSessionStatsRequest(session_id=asid_a)
+                ).functions[0]
+                astats_b = aoti_stub.GetSessionStats(
+                    worker_pb2.GetSessionStatsRequest(session_id=asid_b)
+                ).functions[0]
+                astats_c = aoti_stub.GetSessionStats(
+                    worker_pb2.GetSessionStatsRequest(session_id=asid_c)
+                ).functions[0]
+
+                self.assertEqual(astats_a.call_count, 1)
+                self.assertGreaterEqual(astats_a.compile_ms, 80_000.0)
+                self.assertAlmostEqual(astats_a.compile_ms, astats_a.total_ms, places=6)
+                self.assertEqual(astats_a.warm_call_count, 0)
+                self.assertEqual(astats_a.warm_mean_ms, 0.0)
+
+                self.assertEqual(astats_b.call_count, 3)
+                self.assertGreaterEqual(astats_b.compile_ms, 80_000.0)
+                self.assertEqual(astats_b.warm_call_count, 2)
+                self.assertAlmostEqual(astats_b.warm_total_ms, 10.0, places=6)
+                self.assertAlmostEqual(astats_b.warm_mean_ms, 5.0, places=6)
+                self.assertAlmostEqual(
+                    astats_b.compile_ms + astats_b.warm_total_ms, astats_b.total_ms, places=6
+                )
+
+                self.assertEqual(astats_c.call_count, 2)
+                self.assertEqual(astats_c.compile_ms, 0.0)
+                self.assertEqual(astats_c.warm_call_count, 2)
+                self.assertAlmostEqual(astats_c.warm_total_ms, 10.0, places=6)
+                self.assertAlmostEqual(astats_c.warm_mean_ms, 5.0, places=6)
+            finally:
+                aoti_channel.close()
+                aoti_server.stop(grace=1).wait()
+
+    def test_failed_cold_compile_and_aoti_fallback_count_under_compile_ms(self) -> None:
+        class _SignalingLock:
+            def __init__(self, inner: threading.Lock, on_contended: threading.Event) -> None:
+                self._inner = inner
+                self._on_contended = on_contended
+
+            def __enter__(self) -> bool:
+                if self._inner.acquire(blocking=False):
+                    return True
+                self._on_contended.set()
+                return self._inner.acquire()
+
+            def __exit__(self, *_exc: object) -> None:
+                self._inner.release()
+
+        clock_lock = threading.Lock()
+        clock_s = 0.0
+
+        def fake_perf_counter() -> float:
+            with clock_lock:
+                return clock_s
+
+        def advance_clock(delta_s: float) -> None:
+            nonlocal clock_s
+            with clock_lock:
+                clock_s += delta_s
+
+        orig_run_ops = worker_server._run_function_ops  # pyright: ignore[reportPrivateUsage]
+
+        def timed_run_ops(
+            fn: worker_server._CompiledFunction,  # pyright: ignore[reportPrivateUsage]
+            slots: list[worker_server._SlotValue],  # pyright: ignore[reportPrivateUsage]
+            before_op: Callable[[int], None] | None = None,
+            after_ops: Callable[[], None] | None = None,
+        ) -> list[worker_memory.ResidentTensor]:
+            advance_clock(0.005)
+            return orig_run_ops(fn, slots, before_op, after_ops)
+
+        def run_concurrent_pair(
+            stub: worker_pb2_grpc.TensorWorkerStub,
+            a_args: tuple[str, int, int],
+            b_args: tuple[str, int, int],
+            a_started: threading.Event,
+        ) -> None:
+            errors: list[Exception] = []
+
+            def _call(sid: str, handle: int, inp: int) -> None:
+                try:
+                    stub.CallFunction(
+                        worker_pb2.CallFunctionRequest(
+                            session_id=sid, handle=handle, input_handles=[inp]
+                        )
+                    )
+                except Exception as exc:
+                    errors.append(exc)
+
+            ta = threading.Thread(target=_call, args=a_args)
+            tb = threading.Thread(target=_call, args=b_args)
+            ta.start()
+            self.assertTrue(a_started.wait(timeout=5.0))
+            tb.start()
+            ta.join(timeout=10.0)
+            tb.join(timeout=10.0)
+            self.assertFalse(ta.is_alive())
+            self.assertFalse(tb.is_alive())
+            self.assertEqual(errors, [])
+
+        # 1. Failed cold Inductor compile + concurrent waiter: both the failing caller
+        #    and the waiter record their compile/wait time in compile_ms, while subsequent
+        #    eager calls remain warm.
+        sid_a = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+        sid_b = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+        h_a = self._put_tensor(sid_a, torch.ones((4,), dtype=torch.float32)).handle
+        h_b = self._put_tensor(sid_b, torch.ones((4,), dtype=torch.float32)).handle
+
+        fail_ops = [
+            worker_pb2.FunctionOp(
+                op="aten.mul.Scalar",
+                args=[worker_pb2.OpArg(value_slot=0), worker_pb2.OpArg(float_val=6.0)],
+            )
+        ]
+        fail_in_compile = threading.Event()
+        fail_b_waiting = threading.Event()
+
+        def failing_compile(_module: torch.nn.Module, **_kwargs: object) -> Callable[..., object]:
+            def _run(*_args: torch.Tensor) -> object:
+                fail_in_compile.set()
+                if not fail_b_waiting.wait(timeout=5.0):
+                    raise AssertionError("Session B did not reach entry.lock")
+                advance_clock(100.0)
+                raise RuntimeError("simulated cold compile failure")
+
+            return _run
+
+        with (
+            mock.patch.object(torch, "compile", side_effect=failing_compile),
+            mock.patch.object(worker_server, "_run_function_ops", side_effect=timed_run_ops),
+            mock.patch.object(worker_stats.time, "perf_counter", side_effect=fake_perf_counter),
+        ):
+            fn_a = self.stub.DefineFunction(
+                worker_pb2.DefineFunctionRequest(
+                    session_id=sid_a,
+                    name="fail_cold_compiled",
+                    num_inputs=1,
+                    ops=fail_ops,
+                    output_slots=[1],
+                    compile=True,
+                )
+            ).handle
+            fn_b = self.stub.DefineFunction(
+                worker_pb2.DefineFunctionRequest(
+                    session_id=sid_b,
+                    name="fail_cold_compiled",
+                    num_inputs=1,
+                    ops=fail_ops,
+                    output_slots=[1],
+                    compile=True,
+                )
+            ).handle
+
+            sess_a = self.servicer._sessions[sid_a]  # pyright: ignore[reportPrivateUsage]
+            fn_obj_a = sess_a.functions[fn_a]
+            assert isinstance(fn_obj_a, worker_server._CompiledFunction)  # pyright: ignore[reportPrivateUsage]
+            shared_entry = fn_obj_a._compiled_entry  # pyright: ignore[reportPrivateUsage]
+            assert shared_entry is not None
+            orig_lock = shared_entry.lock
+            setattr(shared_entry, "lock", _SignalingLock(orig_lock, fail_b_waiting))
+            try:
+                run_concurrent_pair(
+                    self.stub,
+                    (sid_a, fn_a, h_a),
+                    (sid_b, fn_b, h_b),
+                    fail_in_compile,
+                )
+                for _ in range(2):
+                    self.stub.CallFunction(
+                        worker_pb2.CallFunctionRequest(
+                            session_id=sid_a, handle=fn_a, input_handles=[h_a]
+                        )
+                    )
+                    self.stub.CallFunction(
+                        worker_pb2.CallFunctionRequest(
+                            session_id=sid_b, handle=fn_b, input_handles=[h_b]
+                        )
+                    )
+            finally:
+                setattr(shared_entry, "lock", orig_lock)
+
+        for sid in (sid_a, sid_b):
+            st = self.stub.GetSessionStats(
+                worker_pb2.GetSessionStatsRequest(session_id=sid)
+            ).functions[0]
+            self.assertEqual(st.call_count, 3)
+            self.assertGreaterEqual(st.compile_ms, 100_000.0)
+            self.assertEqual(st.warm_call_count, 2)
+            self.assertAlmostEqual(st.warm_total_ms, 10.0, places=6)
+            self.assertAlmostEqual(st.warm_mean_ms, 5.0, places=6)
+            self.assertAlmostEqual(st.compile_ms + st.warm_total_ms, st.total_ms, places=6)
+
+        # 2. Failed AOTI compile fallback:
+        #    (a) AOTI compile fails and _compile_op_graph returns None -> eager fallback
+        #        still charges the failed AOTI compile to compile_ms.
+        #    (b) Concurrent waiter on failing AOTI compile that falls back to Inductor
+        #        keeps its wait in compile_ms while subsequent warm calls stay warm.
+        with (
+            tempfile.TemporaryDirectory() as aoti_dir,
+            mock.patch.dict(os.environ, {"VXPU_WORKER_DEFINE_AOTI": "1"}),
+        ):
+            aoti_server, aoti_servicer = worker_server.create_server(package_dir=aoti_dir)
+            aoti_port = aoti_server.add_insecure_port("127.0.0.1:0")
+            aoti_server.start()
+            aoti_channel = grpc.insecure_channel(f"127.0.0.1:{aoti_port}")
+            aoti_stub = worker_pb2_grpc.TensorWorkerStub(aoti_channel)
+            try:
+                t_bytes = torch.ones((4,), dtype=torch.float32).numpy().tobytes()
+
+                def new_session_with_input() -> tuple[str, int]:
+                    s = aoti_stub.CreateSession(
+                        worker_pb2.CreateSessionRequest(device="cpu")
+                    ).session_id
+                    h = aoti_stub.PutTensor(
+                        worker_pb2.PutTensorRequest(
+                            session_id=s, shape=[4], dtype="float32", data=t_bytes
+                        )
+                    ).tensor.handle
+                    return s, h
+
+                # 2a: Failed AOTI compile + _compile_op_graph returns None (eager fallback).
+                esid, eh = new_session_with_input()
+                e_ops = [
+                    worker_pb2.FunctionOp(
+                        op="aten.mul.Scalar",
+                        args=[worker_pb2.OpArg(value_slot=0), worker_pb2.OpArg(float_val=7.0)],
+                    )
+                ]
+
+                def fail_aoti_eager(
+                    _fn: object,
+                    _dir: str,
+                    _key: str,
+                    _tensors: Sequence[torch.Tensor],
+                ) -> worker_server.CompiledPackageFunction:
+                    advance_clock(80.0)
+                    raise RuntimeError("simulated AOTI export failure")
+
+                with (
+                    mock.patch.object(
+                        worker_server,
+                        "_load_or_compile_define_aoti_package",
+                        side_effect=fail_aoti_eager,
+                    ),
+                    mock.patch.object(worker_server, "_compile_op_graph", return_value=None),
+                    mock.patch.object(
+                        worker_server, "_run_function_ops", side_effect=timed_run_ops
+                    ),
+                    mock.patch.object(
+                        worker_stats.time, "perf_counter", side_effect=fake_perf_counter
+                    ),
+                ):
+                    efn = aoti_stub.DefineFunction(
+                        worker_pb2.DefineFunctionRequest(
+                            session_id=esid,
+                            name="aoti_fail_eager",
+                            num_inputs=1,
+                            ops=e_ops,
+                            output_slots=[1],
+                            compile=True,
+                        )
+                    ).handle
+                    for _ in range(3):
+                        aoti_stub.CallFunction(
+                            worker_pb2.CallFunctionRequest(
+                                session_id=esid, handle=efn, input_handles=[eh]
+                            )
+                        )
+                estats = aoti_stub.GetSessionStats(
+                    worker_pb2.GetSessionStatsRequest(session_id=esid)
+                ).functions[0]
+                self.assertEqual(estats.call_count, 3)
+                self.assertGreaterEqual(estats.compile_ms, 80_000.0)
+                self.assertEqual(estats.warm_call_count, 2)
+                self.assertAlmostEqual(estats.warm_total_ms, 10.0, places=6)
+                self.assertAlmostEqual(estats.warm_mean_ms, 5.0, places=6)
+                self.assertAlmostEqual(
+                    estats.compile_ms + estats.warm_total_ms, estats.total_ms, places=6
+                )
+
+                # 2b: Concurrent waiter on failing AOTI compile falling back to Inductor.
+                asid_a, ah_a = new_session_with_input()
+                asid_b, ah_b = new_session_with_input()
+                asid_c, ah_c = new_session_with_input()
+                fb_ops = [
+                    worker_pb2.FunctionOp(
+                        op="aten.mul.Scalar",
+                        args=[worker_pb2.OpArg(value_slot=0), worker_pb2.OpArg(float_val=8.0)],
+                    )
+                ]
+                aoti_fail_in = threading.Event()
+                aoti_fail_b_wait = threading.Event()
+
+                def fail_aoti_concurrent(
+                    _fn: object,
+                    _dir: str,
+                    _key: str,
+                    _tensors: Sequence[torch.Tensor],
+                ) -> worker_server.CompiledPackageFunction:
+                    aoti_fail_in.set()
+                    if not aoti_fail_b_wait.wait(timeout=5.0):
+                        raise AssertionError("Session B did not reach AOTI entry.lock")
+                    advance_clock(80.0)
+                    raise RuntimeError("simulated AOTI failure with Inductor fallback")
+
+                def fast_inductor_compile(
+                    module: torch.nn.Module, **_kwargs: object
+                ) -> Callable[..., object]:
+                    def _run(*args: torch.Tensor) -> object:
+                        advance_clock(0.005)
+                        return module(*args)
+
+                    return _run
+
+                with (
+                    mock.patch.object(
+                        worker_server,
+                        "_load_or_compile_define_aoti_package",
+                        side_effect=fail_aoti_concurrent,
+                    ),
+                    mock.patch.object(torch, "compile", side_effect=fast_inductor_compile),
+                    mock.patch.object(
+                        worker_stats.time, "perf_counter", side_effect=fake_perf_counter
+                    ),
+                ):
+                    afn_a = aoti_stub.DefineFunction(
+                        worker_pb2.DefineFunctionRequest(
+                            session_id=asid_a,
+                            name="aoti_fail_inductor",
+                            num_inputs=1,
+                            ops=fb_ops,
+                            output_slots=[1],
+                            compile=True,
+                        )
+                    ).handle
+                    afn_b = aoti_stub.DefineFunction(
+                        worker_pb2.DefineFunctionRequest(
+                            session_id=asid_b,
+                            name="aoti_fail_inductor",
+                            num_inputs=1,
+                            ops=fb_ops,
+                            output_slots=[1],
+                            compile=True,
+                        )
+                    ).handle
+                    afn_c = aoti_stub.DefineFunction(
+                        worker_pb2.DefineFunctionRequest(
+                            session_id=asid_c,
+                            name="aoti_fail_inductor",
+                            num_inputs=1,
+                            ops=fb_ops,
+                            output_slots=[1],
+                            compile=True,
+                        )
+                    ).handle
+
+                    asess_a = aoti_servicer._sessions[asid_a]  # pyright: ignore[reportPrivateUsage]
+                    afn_obj_a = asess_a.functions[afn_a]
+                    assert isinstance(afn_obj_a, worker_server._CompiledFunction)  # pyright: ignore[reportPrivateUsage]
+                    aoti_entry = afn_obj_a._compiled_entry  # pyright: ignore[reportPrivateUsage]
+                    assert aoti_entry is not None
+                    orig_aoti_lock = aoti_entry.lock
+                    setattr(aoti_entry, "lock", _SignalingLock(orig_aoti_lock, aoti_fail_b_wait))
+                    try:
+                        run_concurrent_pair(
+                            aoti_stub,
+                            (asid_a, afn_a, ah_a),
+                            (asid_b, afn_b, ah_b),
+                            aoti_fail_in,
+                        )
+                        for _ in range(2):
+                            aoti_stub.CallFunction(
+                                worker_pb2.CallFunctionRequest(
+                                    session_id=asid_b, handle=afn_b, input_handles=[ah_b]
+                                )
+                            )
+                            aoti_stub.CallFunction(
+                                worker_pb2.CallFunctionRequest(
+                                    session_id=asid_c, handle=afn_c, input_handles=[ah_c]
+                                )
+                            )
+                    finally:
+                        setattr(aoti_entry, "lock", orig_aoti_lock)
+
+                fb_a = aoti_stub.GetSessionStats(
+                    worker_pb2.GetSessionStatsRequest(session_id=asid_a)
+                ).functions[0]
+                fb_b = aoti_stub.GetSessionStats(
+                    worker_pb2.GetSessionStatsRequest(session_id=asid_b)
+                ).functions[0]
+                fb_c = aoti_stub.GetSessionStats(
+                    worker_pb2.GetSessionStatsRequest(session_id=asid_c)
+                ).functions[0]
+
+                self.assertEqual(fb_a.call_count, 1)
+                self.assertGreaterEqual(fb_a.compile_ms, 80_000.0)
+                self.assertAlmostEqual(fb_a.compile_ms, fb_a.total_ms, places=6)
+                self.assertEqual(fb_a.warm_call_count, 0)
+
+                self.assertEqual(fb_b.call_count, 3)
+                self.assertGreaterEqual(fb_b.compile_ms, 80_000.0)
+                self.assertEqual(fb_b.warm_call_count, 2)
+                self.assertAlmostEqual(fb_b.warm_total_ms, 10.0, places=6)
+                self.assertAlmostEqual(fb_b.warm_mean_ms, 5.0, places=6)
+                self.assertAlmostEqual(
+                    fb_b.compile_ms + fb_b.warm_total_ms, fb_b.total_ms, places=6
+                )
+
+                self.assertEqual(fb_c.call_count, 2)
+                self.assertEqual(fb_c.compile_ms, 0.0)
+                self.assertEqual(fb_c.warm_call_count, 2)
+                self.assertAlmostEqual(fb_c.warm_total_ms, 10.0, places=6)
+                self.assertAlmostEqual(fb_c.warm_mean_ms, 5.0, places=6)
+            finally:
+                aoti_channel.close()
+                aoti_server.stop(grace=1).wait()
+
     def test_define_function_compile_inductor_parity_fallback_readonly_and_stats(self) -> None:
         sid = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
 
@@ -3584,12 +4524,14 @@ class TestWorkerServicerGRPC(unittest.TestCase):
             tracker.register_function(1, "prefill")
             tracker.register_function(2, "decode")
 
-            def record_call(handle: int, name: str, duration_ms: float) -> worker_stats.OpTimer:
+            def record_call(
+                handle: int, name: str, duration_ms: float, *, compiled: bool = False
+            ) -> worker_stats.OpTimer:
                 nonlocal clock_ms
                 timer = worker_stats.OpTimer(dev)
                 clock_ms += duration_ms
                 timer.stop()
-                tracker.commit_call(handle, name, timer)
+                tracker.commit_call(handle, name, timer, compiled=compiled)
                 return timer
 
             # Uncommitted timer (failed call) must not record an event or count.
@@ -3598,7 +4540,8 @@ class TestWorkerServicerGRPC(unittest.TestCase):
             del failed_timer
 
             # Non-blocking drain at DRAIN_EVERY drains completed events without synchronizing.
-            for _ in range(4):
+            record_call(1, "prefill", 2.0, compiled=True)
+            for _ in range(3):
                 record_call(1, "prefill", 2.0)
             ready_ms = clock_ms
             for _ in range(worker_stats.DRAIN_EVERY - 4):
@@ -3630,9 +4573,16 @@ class TestWorkerServicerGRPC(unittest.TestCase):
             self.assertAlmostEqual(snap1[0].total_ms, 13.0, places=6)
             self.assertAlmostEqual(snap1[0].mean_ms, 13.0 / 6.0, places=6)
             self.assertAlmostEqual(snap1[0].last_ms, 4.0, places=6)
+            self.assertAlmostEqual(snap1[0].compile_ms, 2.0, places=6)
+            self.assertEqual(snap1[0].warm_call_count, 5)
+            self.assertAlmostEqual(snap1[0].warm_total_ms, 11.0, places=6)
+            self.assertAlmostEqual(snap1[0].warm_mean_ms, 11.0 / 5.0, places=6)
             decode_calls = worker_stats.DRAIN_EVERY - 3
             self.assertEqual((snap1[1].call_count, snap1[1].freed), (decode_calls, True))
             self.assertAlmostEqual(snap1[1].total_ms, 1.5 * decode_calls, places=6)
+            self.assertEqual(snap1[1].compile_ms, 0.0)
+            self.assertEqual(snap1[1].warm_call_count, decode_calls)
+            self.assertAlmostEqual(snap1[1].warm_mean_ms, 1.5, places=6)
 
             # Repeated snapshot performs no extra sync and does not double-count; clear drops pending.
             self.assertEqual(tracker.snapshot(), snap1)

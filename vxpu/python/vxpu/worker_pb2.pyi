@@ -507,7 +507,7 @@ class GetSessionStatsRequest(_message.Message):
     def __init__(self, session_id: _Optional[str] = ...) -> None: ...
 
 class FunctionStatsInfo(_message.Message):
-    __slots__ = ("handle", "name", "call_count", "total_ms", "mean_ms", "last_ms", "freed")
+    __slots__ = ("handle", "name", "call_count", "total_ms", "mean_ms", "last_ms", "freed", "compile_ms", "warm_call_count", "warm_total_ms", "warm_mean_ms")
     HANDLE_FIELD_NUMBER: _ClassVar[int]
     NAME_FIELD_NUMBER: _ClassVar[int]
     CALL_COUNT_FIELD_NUMBER: _ClassVar[int]
@@ -515,6 +515,10 @@ class FunctionStatsInfo(_message.Message):
     MEAN_MS_FIELD_NUMBER: _ClassVar[int]
     LAST_MS_FIELD_NUMBER: _ClassVar[int]
     FREED_FIELD_NUMBER: _ClassVar[int]
+    COMPILE_MS_FIELD_NUMBER: _ClassVar[int]
+    WARM_CALL_COUNT_FIELD_NUMBER: _ClassVar[int]
+    WARM_TOTAL_MS_FIELD_NUMBER: _ClassVar[int]
+    WARM_MEAN_MS_FIELD_NUMBER: _ClassVar[int]
     handle: int
     name: str
     call_count: int
@@ -522,7 +526,11 @@ class FunctionStatsInfo(_message.Message):
     mean_ms: float
     last_ms: float
     freed: bool
-    def __init__(self, handle: _Optional[int] = ..., name: _Optional[str] = ..., call_count: _Optional[int] = ..., total_ms: _Optional[float] = ..., mean_ms: _Optional[float] = ..., last_ms: _Optional[float] = ..., freed: _Optional[bool] = ...) -> None: ...
+    compile_ms: float
+    warm_call_count: int
+    warm_total_ms: float
+    warm_mean_ms: float
+    def __init__(self, handle: _Optional[int] = ..., name: _Optional[str] = ..., call_count: _Optional[int] = ..., total_ms: _Optional[float] = ..., mean_ms: _Optional[float] = ..., last_ms: _Optional[float] = ..., freed: _Optional[bool] = ..., compile_ms: _Optional[float] = ..., warm_call_count: _Optional[int] = ..., warm_total_ms: _Optional[float] = ..., warm_mean_ms: _Optional[float] = ...) -> None: ...
 
 class TierOccupancyInfo(_message.Message):
     __slots__ = ("tier", "handle_count", "bytes")

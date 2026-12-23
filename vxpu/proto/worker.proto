@@ -798,6 +798,19 @@ message FunctionStatsInfo {
   // Freed reports whether FreeFunctions released this handle while its
   // recorded statistics remain in the session.
   bool freed = 7;
+  // CompileMs is the cumulative latency in milliseconds of completed cold
+  // compiling calls for this function, or 0 when the function ran eagerly
+  // without compilation or reused an already-warmed compiled cache entry.
+  double compile_ms = 8;
+  // WarmCallCount is the number of completed non-compiling (warm) calls for
+  // this function.
+  uint64 warm_call_count = 9;
+  // WarmTotalMs is the cumulative execution latency in milliseconds across all
+  // completed warm calls.
+  double warm_total_ms = 10;
+  // WarmMeanMs is the mean execution latency in milliseconds across all
+  // completed warm calls, or 0 when WarmCallCount is 0.
+  double warm_mean_ms = 11;
 }
 
 // TierOccupancyInfo reports live tensor handle count and byte occupancy for one

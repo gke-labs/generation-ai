@@ -3443,7 +3443,20 @@ type FunctionStatsInfo struct {
 	LastMs float64 `protobuf:"fixed64,6,opt,name=last_ms,json=lastMs,proto3" json:"last_ms,omitempty"`
 	// Freed reports whether FreeFunctions released this handle while its
 	// recorded statistics remain in the session.
-	Freed         bool `protobuf:"varint,7,opt,name=freed,proto3" json:"freed,omitempty"`
+	Freed bool `protobuf:"varint,7,opt,name=freed,proto3" json:"freed,omitempty"`
+	// CompileMs is the cumulative latency in milliseconds of completed cold
+	// compiling calls for this function, or 0 when the function ran eagerly
+	// without compilation or reused an already-warmed compiled cache entry.
+	CompileMs float64 `protobuf:"fixed64,8,opt,name=compile_ms,json=compileMs,proto3" json:"compile_ms,omitempty"`
+	// WarmCallCount is the number of completed non-compiling (warm) calls for
+	// this function.
+	WarmCallCount uint64 `protobuf:"varint,9,opt,name=warm_call_count,json=warmCallCount,proto3" json:"warm_call_count,omitempty"`
+	// WarmTotalMs is the cumulative execution latency in milliseconds across all
+	// completed warm calls.
+	WarmTotalMs float64 `protobuf:"fixed64,10,opt,name=warm_total_ms,json=warmTotalMs,proto3" json:"warm_total_ms,omitempty"`
+	// WarmMeanMs is the mean execution latency in milliseconds across all
+	// completed warm calls, or 0 when WarmCallCount is 0.
+	WarmMeanMs    float64 `protobuf:"fixed64,11,opt,name=warm_mean_ms,json=warmMeanMs,proto3" json:"warm_mean_ms,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3525,6 +3538,34 @@ func (x *FunctionStatsInfo) GetFreed() bool {
 		return x.Freed
 	}
 	return false
+}
+
+func (x *FunctionStatsInfo) GetCompileMs() float64 {
+	if x != nil {
+		return x.CompileMs
+	}
+	return 0
+}
+
+func (x *FunctionStatsInfo) GetWarmCallCount() uint64 {
+	if x != nil {
+		return x.WarmCallCount
+	}
+	return 0
+}
+
+func (x *FunctionStatsInfo) GetWarmTotalMs() float64 {
+	if x != nil {
+		return x.WarmTotalMs
+	}
+	return 0
+}
+
+func (x *FunctionStatsInfo) GetWarmMeanMs() float64 {
+	if x != nil {
+		return x.WarmMeanMs
+	}
+	return 0
 }
 
 // TierOccupancyInfo reports live tensor handle count and byte occupancy for one
@@ -5875,7 +5916,7 @@ const file_proto_worker_proto_rawDesc = "" +
 	"\aweights\x18\x01 \x03(\v2\x15.vxpu.NamedTensorMetaR\aweights\"7\n" +
 	"\x16GetSessionStatsRequest\x12\x1d\n" +
 	"\n" +
-	"session_id\x18\x01 \x01(\tR\tsessionId\"\xc1\x01\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\"\xce\x02\n" +
 	"\x11FunctionStatsInfo\x12\x16\n" +
 	"\x06handle\x18\x01 \x01(\x04R\x06handle\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x1d\n" +
@@ -5884,7 +5925,14 @@ const file_proto_worker_proto_rawDesc = "" +
 	"\btotal_ms\x18\x04 \x01(\x01R\atotalMs\x12\x17\n" +
 	"\amean_ms\x18\x05 \x01(\x01R\x06meanMs\x12\x17\n" +
 	"\alast_ms\x18\x06 \x01(\x01R\x06lastMs\x12\x14\n" +
-	"\x05freed\x18\a \x01(\bR\x05freed\"`\n" +
+	"\x05freed\x18\a \x01(\bR\x05freed\x12\x1d\n" +
+	"\n" +
+	"compile_ms\x18\b \x01(\x01R\tcompileMs\x12&\n" +
+	"\x0fwarm_call_count\x18\t \x01(\x04R\rwarmCallCount\x12\"\n" +
+	"\rwarm_total_ms\x18\n" +
+	" \x01(\x01R\vwarmTotalMs\x12 \n" +
+	"\fwarm_mean_ms\x18\v \x01(\x01R\n" +
+	"warmMeanMs\"`\n" +
 	"\x11TierOccupancyInfo\x12\x12\n" +
 	"\x04tier\x18\x01 \x01(\tR\x04tier\x12!\n" +
 	"\fhandle_count\x18\x02 \x01(\x04R\vhandleCount\x12\x14\n" +

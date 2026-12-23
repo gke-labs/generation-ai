@@ -2881,6 +2881,7 @@ def _run_in_subprocess() -> int:
 
                 compiled: Any = torch.compile(_scale_shift)
                 out = compiled(y)
+                out2 = compiled(y)
 
                 st = sess.get_session_stats()
                 self.assertEqual(st.session_id, sess.session_id)
@@ -2888,9 +2889,18 @@ def _run_in_subprocess() -> int:
                 self.assertGreaterEqual(st.live_tensors, 3)
                 self.assertGreaterEqual(st.live_functions, 1)
                 self.assertTrue(any(tier.handle_count >= 3 and tier.bytes > 0 for tier in st.tiers))
-                self.assertTrue(any(fn.call_count >= 1 and fn.total_ms >= 0.0 for fn in st.functions))
+                called = [fn for fn in st.functions if fn.call_count >= 2]
+                self.assertTrue(called)
+                for fn in called:
+                    self.assertGreaterEqual(fn.total_ms, 0.0)
+                    self.assertGreaterEqual(fn.compile_ms, 0.0)
+                    self.assertGreaterEqual(fn.warm_call_count, 1)
+                    self.assertAlmostEqual(fn.compile_ms + fn.warm_total_ms, fn.total_ms, places=6)
+                    self.assertAlmostEqual(
+                        fn.warm_mean_ms, fn.warm_total_ms / fn.warm_call_count, places=6
+                    )
                 self.assertEqual(torch_vxpu.worker_stats(), st)
-                del out
+                del out, out2
 
             with self.assertRaisesRegex(RuntimeError, "vxpu session is closed"):
                 sess.get_session_stats()

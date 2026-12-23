@@ -3623,7 +3623,18 @@ func TestTensorWorker_GetSessionStats_RoutingAndEviction(t *testing.T) {
 		Device:        "cuda:0",
 		LiveTensors:   4,
 		LiveFunctions: 1,
-		Functions:     []*pb.FunctionStatsInfo{{Handle: 1, Name: "rmsnorm", CallCount: 3, TotalMs: 1.5, MeanMs: 0.5, LastMs: 0.4}},
+		Functions: []*pb.FunctionStatsInfo{{
+			Handle:        1,
+			Name:          "rmsnorm",
+			CallCount:     3,
+			TotalMs:       101.5,
+			MeanMs:        33.83,
+			LastMs:        0.7,
+			CompileMs:     100.0,
+			WarmCallCount: 2,
+			WarmTotalMs:   1.5,
+			WarmMeanMs:    0.75,
+		}},
 	}
 	worker.mu.Unlock()
 	routerSrv.workerSessions.Put("int-1", &workerSession{endpoint: workerAddr, device: "cuda:0"})
@@ -3632,6 +3643,9 @@ func TestTensorWorker_GetSessionStats_RoutingAndEviction(t *testing.T) {
 	resp, err := routerSrv.GetSessionStats(ctx, &pb.GetSessionStatsRequest{SessionId: "int-1"})
 	if err != nil || resp.GetLiveTensors() != 4 || len(resp.GetFunctions()) != 1 {
 		t.Fatalf("GetSessionStats(interactive) = (%+v, %v)", resp, err)
+	}
+	if fn := resp.GetFunctions()[0]; fn.GetCompileMs() != 100.0 || fn.GetWarmCallCount() != 2 || fn.GetWarmTotalMs() != 1.5 || fn.GetWarmMeanMs() != 0.75 {
+		t.Fatalf("GetSessionStats(interactive).Functions[0] = %+v, want compile/warm stats preserved", fn)
 	}
 	if tracked, ok := routerSrv.workerSessions.Get("int-1"); !ok || !tracked.lastUsed().Equal(now) {
 		t.Fatalf("expected interactive session lastUsed = %v, got ok=%v tracked=%+v", now, ok, tracked)

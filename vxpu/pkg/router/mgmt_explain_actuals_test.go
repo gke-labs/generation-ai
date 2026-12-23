@@ -889,13 +889,23 @@ func TestExplainFunctionStats_AndMgmtStatus(t *testing.T) {
 		LiveFunctions: 2,
 		Tiers:         []*pb.TierOccupancyInfo{{Tier: "device", HandleCount: 24, Bytes: 128 << 20}},
 		Functions: []*pb.FunctionStatsInfo{
-			{Handle: 1, Name: "prefill", CallCount: 1, TotalMs: 18.5, MeanMs: 18.5, LastMs: 18.5},
-			{Handle: 2, Name: "decode", CallCount: 16, TotalMs: 64.0, MeanMs: math.NaN(), LastMs: -1.0},
+			{Handle: 1, Name: "prefill", CallCount: 2, TotalMs: 1218.5, MeanMs: 609.25, LastMs: 18.5, CompileMs: 1200.0, WarmCallCount: 1, WarmTotalMs: 18.5, WarmMeanMs: 18.5},
+			{Handle: 2, Name: "decode", CallCount: 16, TotalMs: 64.0, MeanMs: math.NaN(), LastMs: -1.0, CompileMs: math.Inf(1), WarmCallCount: 15, WarmTotalMs: -2.0, WarmMeanMs: math.NaN()},
 		},
 	})
 	assertExplainTreeActualsInvariant(t, tree, 10.0)
-	if !explainHasFunctionStats(tree) || tree.GetFunctionStats().GetFunctions()[1].GetMeanMs() != 0 {
+	sanitizedFns := tree.GetFunctionStats().GetFunctions()
+	if !explainHasFunctionStats(tree) ||
+		sanitizedFns[0].GetCompileMs() != 1200.0 ||
+		sanitizedFns[0].GetWarmMeanMs() != 18.5 ||
+		sanitizedFns[1].GetMeanMs() != 0 ||
+		sanitizedFns[1].GetCompileMs() != 0 ||
+		sanitizedFns[1].GetWarmTotalMs() != 0 ||
+		sanitizedFns[1].GetWarmMeanMs() != 0 {
 		t.Fatalf("unexpected sanitized ExplainTree.FunctionStats: %+v", tree.GetFunctionStats())
+	}
+	if summary := formatSessionFunctionsSummary(sanitizedFns[:1]); !strings.Contains(summary, "warm mean") || !strings.Contains(summary, "compile") {
+		t.Fatalf("formatSessionFunctionsSummary(%+v) = %q, want warm mean and compile", sanitizedFns[:1], summary)
 	}
 	if _, err := protojson.Marshal(tree); err != nil {
 		t.Fatalf("protojson.Marshal(tree): %v", err)

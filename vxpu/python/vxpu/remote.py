@@ -2738,6 +2738,10 @@ class FunctionStats:
     mean_ms: float
     last_ms: float
     freed: bool
+    compile_ms: float = 0.0
+    warm_call_count: int = 0
+    warm_total_ms: float = 0.0
+    warm_mean_ms: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -2785,6 +2789,10 @@ def session_stats_from_proto(resp: worker_pb2.GetSessionStatsResponse) -> Sessio
                 mean_ms=float(fn.mean_ms),
                 last_ms=float(fn.last_ms),
                 freed=bool(fn.freed),
+                compile_ms=float(fn.compile_ms),
+                warm_call_count=int(fn.warm_call_count),
+                warm_total_ms=float(fn.warm_total_ms),
+                warm_mean_ms=float(fn.warm_mean_ms),
             )
             for fn in resp.functions
         ),

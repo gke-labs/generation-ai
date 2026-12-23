@@ -870,6 +870,8 @@
             <th>Function</th>
             <th>Status</th>
             <th class="num">Calls</th>
+            <th class="num">Compile</th>
+            <th class="num">Warm Mean</th>
             <th class="num">Mean</th>
             <th class="num">Last</th>
             <th class="num">Total</th>
@@ -882,6 +884,8 @@
             <td class="mono">{{if .Name}}{{.Name}}{{else}}#{{.Handle}}{{end}}</td>
             <td>{{if .Freed}}<span class="badge badge-muted">freed</span>{{else}}<span class="badge badge-green">live</span>{{end}}</td>
             <td class="num mono">{{.CallCount}}</td>
+            <td class="num mono">{{if gt .CompileMs 0.0}}{{formatLatency .CompileMs}}{{else}}<span class="muted">&mdash;</span>{{end}}</td>
+            <td class="num mono">{{if gt .WarmCallCount 0}}{{formatLatency .WarmMeanMs}}{{else}}<span class="muted">&mdash;</span>{{end}}</td>
             <td class="num mono">{{if gt .CallCount 0}}{{formatLatency .MeanMs}}{{else}}<span class="muted">&mdash;</span>{{end}}</td>
             <td class="num mono">{{if gt .CallCount 0}}{{formatLatency .LastMs}}{{else}}<span class="muted">&mdash;</span>{{end}}</td>
             <td class="num mono">{{if gt .CallCount 0}}{{formatLatency .TotalMs}}{{else}}<span class="muted">&mdash;</span>{{end}}</td>
