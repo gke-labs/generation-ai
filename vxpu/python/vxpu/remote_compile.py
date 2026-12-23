@@ -238,6 +238,7 @@ class _VxpuSession(Protocol):
         num_inputs: int,
         ops: Sequence[worker_pb2.FunctionOp],
         output_slots: Sequence[int],
+        bound_input_handles: Sequence[int] = (),
         compile: bool = False,
         compile_mode: str = "",
         slot_meta: Sequence[worker_pb2.SlotMeta] = (),
@@ -259,6 +260,19 @@ _CompileSession = remote.RemoteSession | _VxpuSession
 class _VxpuCaptureRef:
     handle: int
     tensor: torch.Tensor
+    storage: object = None
+
+
+def _is_bindable_placeholder(placeholder: torch.fx.Node | None, tensor: torch.Tensor) -> bool:
+    """Returns True when a placeholder tensor is a model parameter or registered module buffer."""
+    if isinstance(tensor, torch.nn.Parameter):
+        return True
+    if placeholder is None:
+        return False
+    grapharg: object = placeholder.meta.get("grapharg")
+    src: object = getattr(grapharg, "source", None)
+    base: object = getattr(src, "base", None)
+    return getattr(base, "member", None) in ("_parameters", "_buffers")
 
 
 def _active_vxpu_session() -> _VxpuSession | None:
@@ -323,15 +337,16 @@ class _OutSlot:
     value: object
 
 
-def _resolve_slot(ref: _SlotRef, num_inputs: int, num_captures: int) -> int:
+def _resolve_slot(ref: _SlotRef, input_slot_map: Sequence[int], num_captures: int) -> int:
     if ref.kind == "input":
-        return ref.index
+        return input_slot_map[ref.index]
+    num_inputs = len(input_slot_map)
     return num_inputs + ref.index if ref.kind == "capture" else num_inputs + num_captures + ref.index
 
 
-def _encode_vxpu_arg(value: object, num_inputs: int, num_captures: int) -> worker_pb2.OpArg:
+def _encode_vxpu_arg(value: object, input_slot_map: Sequence[int], num_captures: int) -> worker_pb2.OpArg:
     if isinstance(value, _SlotRef):
-        return worker_pb2.OpArg(value_slot=_resolve_slot(value, num_inputs, num_captures))
+        return worker_pb2.OpArg(value_slot=_resolve_slot(value, input_slot_map, num_captures))
     if value is None:
         return worker_pb2.OpArg(none_val=True)
     if isinstance(value, bool):
@@ -354,7 +369,7 @@ def _encode_vxpu_arg(value: object, num_inputs: int, num_captures: int) -> worke
         seq = cast(Sequence[object], value)
         return worker_pb2.OpArg(
             sequence_val=worker_pb2.OpArgList(
-                items=[_encode_vxpu_arg(item, num_inputs, num_captures) for item in seq],
+                items=[_encode_vxpu_arg(item, input_slot_map, num_captures) for item in seq],
                 is_tuple=isinstance(value, tuple),
             )
         )
@@ -362,14 +377,14 @@ def _encode_vxpu_arg(value: object, num_inputs: int, num_captures: int) -> worke
 
 
 def _encode_fn_arg(
-    value: object, session: _CompileSession, num_inputs: int, num_captures: int
+    value: object, session: _CompileSession, input_slot_map: Sequence[int], num_captures: int
 ) -> worker_pb2.OpArg:
     if not isinstance(session, remote.RemoteSession):
-        return _encode_vxpu_arg(value, num_inputs, num_captures)
+        return _encode_vxpu_arg(value, input_slot_map, num_captures)
 
     def _encode_ref(item: object) -> worker_pb2.OpArg | None:
         return (
-            worker_pb2.OpArg(value_slot=_resolve_slot(item, num_inputs, num_captures))
+            worker_pb2.OpArg(value_slot=_resolve_slot(item, input_slot_map, num_captures))
             if isinstance(item, _SlotRef)
             else None
         )
@@ -395,6 +410,8 @@ class _FXLowerer:
         self.privateuse1 = not isinstance(session, remote.RemoteSession)
         self.meta_as_remote = meta_as_remote
         self.slot_refs: dict[int, _SlotRef] = {}
+        self.slot_input_origins: dict[_SlotRef, frozenset[int]] = {}
+        self.mutated_input_slots: set[int] = set()
         self.cap_refs: list[_HandleLike] = []
         self.cap_slot_meta: list[worker_pb2.SlotMeta] = []
         self._cap_fakes: dict[int, torch.Tensor] = {}
@@ -408,6 +425,63 @@ class _FXLowerer:
         self._cached_prov_id = 0
         self.next_op_slot = 0
         self.bypass_dispatch = False
+
+    def _origins_in(self, value: object) -> frozenset[int]:
+        if isinstance(value, _SlotRef):
+            return self.slot_input_origins.get(value, frozenset())
+        origins: set[int] = set()
+        for leaf in pytree.tree_leaves(value):
+            if isinstance(leaf, _SlotRef):
+                origins.update(self.slot_input_origins.get(leaf, ()))
+        return frozenset(origins)
+
+    def _track_op_effects(
+        self,
+        func: object,
+        enc_args: tuple[object, ...],
+        enc_kwargs: tuple[tuple[str, object], ...],
+        raw_out: object,
+        out_start_slot: int,
+        mutated: torch.Tensor | None,
+    ) -> None:
+        if mutated is not None and (prev_ref := self.slot_refs.get(id(mutated))) is not None:
+            self.mutated_input_slots.update(self.slot_input_origins.get(prev_ref, ()))
+        if not isinstance(func, torch._ops.OpOverload):  # pyright: ignore[reportPrivateUsage]
+            return
+        schema = func._schema  # pyright: ignore[reportPrivateUsage]
+        kw_map = dict(enc_kwargs) if enc_kwargs else {}
+        if schema.is_mutable:
+            for idx, arg_schema in enumerate(schema.arguments):
+                alias = arg_schema.alias_info
+                if alias is None or not alias.is_write:
+                    continue
+                if idx < len(enc_args):
+                    self.mutated_input_slots.update(self._origins_in(enc_args[idx]))
+                elif arg_schema.name in kw_map:
+                    self.mutated_input_slots.update(self._origins_in(kw_map[arg_schema.name]))
+        if not any(ret.alias_info is not None for ret in schema.returns):
+            return
+        alias_origins: set[int] = set()
+        for idx, arg_schema in enumerate(schema.arguments):
+            if arg_schema.alias_info is None:
+                continue
+            if idx < len(enc_args):
+                alias_origins.update(self._origins_in(enc_args[idx]))
+            elif arg_schema.name in kw_map:
+                alias_origins.update(self._origins_in(kw_map[arg_schema.name]))
+        if not alias_origins:
+            return
+        frozen_origins = frozenset(alias_origins)
+        if isinstance(raw_out, torch.Tensor):
+            self.slot_input_origins[_SlotRef("op", out_start_slot)] = frozen_origins
+        elif isinstance(raw_out, (tuple, list)):
+            single_list_return = len(schema.returns) == 1 and schema.returns[0].alias_info is not None
+            for offset, item in enumerate(cast(Sequence[object], raw_out)):
+                if isinstance(item, torch.Tensor) and (
+                    single_list_return
+                    or (offset < len(schema.returns) and schema.returns[offset].alias_info is not None)
+                ):
+                    self.slot_input_origins[_SlotRef("op", out_start_slot + offset)] = frozen_origins
 
     def _current_provenance_id(self) -> int:
         node = self.current_node
@@ -456,7 +530,7 @@ class _FXLowerer:
         if (cached := self._cap_fakes.get(handle)) is not None:
             return cached
         cap_idx = len(self.cap_refs)
-        self.cap_refs.append(_VxpuCaptureRef(handle=handle, tensor=tensor))
+        self.cap_refs.append(_VxpuCaptureRef(handle=handle, tensor=tensor, storage=tensor.untyped_storage()))
         with self.fake_mode:
             fake_t = torch.empty_strided(tuple(tensor.shape), tuple(tensor.stride()), dtype=tensor.dtype, device="vxpu")
         self.cap_slot_meta.append(_tensor_slot_meta(fake_t))
@@ -524,6 +598,7 @@ class _FXLowerer:
         enc_kwargs: tuple[tuple[str, object], ...],
         raw_out: object,
         mutated: torch.Tensor | None,
+        func: object = None,
     ) -> object:
         if isinstance(raw_out, torch.Tensor):
             expected_dev = "vxpu" if self.privateuse1 else "meta"
@@ -535,6 +610,7 @@ class _FXLowerer:
                     raise _LoweringAbort(f"op {op_name} produced unsupported vxpu dtype {raw_out.dtype}")
             slot_idx = self.next_op_slot
             self.next_op_slot += 1
+            self._track_op_effects(func, enc_args, enc_kwargs, raw_out, slot_idx, mutated)
             self.ops.append((op_name, enc_args, enc_kwargs, 0, self._current_provenance_id()))
             self.op_slot_meta.append(_tensor_slot_meta(raw_out))
             if mutated is not None:
@@ -548,7 +624,9 @@ class _FXLowerer:
                 return mutated
             return self._wrap_output_tensor(raw_out, op_name, slot_idx)
         if raw_out is None:
+            slot_idx = self.next_op_slot
             self.next_op_slot += 1
+            self._track_op_effects(func, enc_args, enc_kwargs, raw_out, slot_idx, mutated)
             self.ops.append((op_name, enc_args, enc_kwargs, 0, self._current_provenance_id()))
             self.op_slot_meta.append(worker_pb2.SlotMeta())
             return None
@@ -556,6 +634,7 @@ class _FXLowerer:
             seq = cast(Sequence[object], raw_out)
             unpack, start = len(seq), self.next_op_slot
             self.next_op_slot += max(unpack, 1)
+            self._track_op_effects(func, enc_args, enc_kwargs, seq, start, mutated)
             items: list[object] = []
             seq_meta: list[worker_pb2.SlotMeta] = []
             for offset, item in enumerate(seq):
@@ -603,7 +682,7 @@ class _FXLowerer:
             u_kw = cast(dict[str, object], self._unwrap_fake(dict(kwargs)))
             raw_mutated = _mutated_vxpu_target(func, args, kwargs)
             mutated: torch.Tensor | None = self._track_vxpu(raw_mutated) if raw_mutated is not None else None
-            return self._record_outputs(op_name, enc_args, enc_kwargs, func(*u_args, **u_kw), mutated)
+            return self._record_outputs(op_name, enc_args, enc_kwargs, func(*u_args, **u_kw), mutated, func)
 
         assert isinstance(self.session, remote.RemoteSession)
         has_remote = next(remote.iter_remote_tensors((args, kwargs)), None) is not None
@@ -632,7 +711,7 @@ class _FXLowerer:
 
         raw_mutated_r = remote.mutated_target(func, args, kwargs)
         mutated_r: torch.Tensor | None = self._track_remote(raw_mutated_r) if raw_mutated_r is not None else None
-        return self._record_outputs(op_name, enc_args, enc_kwargs, func(*u_args, **u_kw), mutated_r)
+        return self._record_outputs(op_name, enc_args, enc_kwargs, func(*u_args, **u_kw), mutated_r, func)
 
     def dispatch_sdpa(self, args: tuple[object, ...], kwargs: Mapping[str, object]) -> object:
         enc_args = cast(tuple[object, ...], self._encode_arg(args))
@@ -714,9 +793,23 @@ class _LoweringFunctionMode(TorchFunctionMode):
 
 
 @dataclass(frozen=True, slots=True)
+class _BoundInputGuard:
+    """Tracks a bound placeholder tensor handle and keeps its session handle alive."""
+
+    arg_idx: int
+    handle: int
+    tensor: torch.Tensor
+    keepalive: object
+    data_ptr: int | None
+    static_meta: _StaticTensorMeta | None
+    dtype: torch.dtype
+
+
+@dataclass(frozen=True, slots=True)
 class _LoweredPlan:
     fn_handle: _HandleLike | None
     tensor_arg_indices: tuple[int, ...]
+    bound_inputs: tuple[_BoundInputGuard, ...]
     cap_refs: tuple[_HandleLike, ...]
     out_spec: pytree.TreeSpec
     out_plan: tuple[_OutSlot, ...]
@@ -795,6 +888,7 @@ class _CompiledFXGraph:
         self._session, self._fn_handle, self._aot = session, plan.fn_handle, aot
         self._privateuse1 = not isinstance(session, remote.RemoteSession)
         self._num_args, self._tensor_arg_indices = num_args, plan.tensor_arg_indices
+        self._bound_inputs = plan.bound_inputs
         self._cap_refs, self._out_spec, self._out_plan = plan.cap_refs, plan.out_spec, plan.out_plan
         self._input_meta, self._input_dtypes = plan.input_meta, plan.input_dtypes
         self._output_meta = plan.output_meta
@@ -810,6 +904,25 @@ class _CompiledFXGraph:
         if self._fn_handle is not None:
             if self._privateuse1:
                 assert not isinstance(self._session, remote.RemoteSession)
+                for guard in self._bound_inputs:
+                    arg = args[guard.arg_idx]
+                    if not isinstance(arg, torch.Tensor):
+                        return self._fallback(clear_box) if clear_box is not None else self._fallback(*args)
+                    if not (
+                        arg is guard.tensor
+                        and guard.data_ptr is not None
+                        and arg.data_ptr() == guard.data_ptr
+                        and arg.storage_offset() == 0
+                    ):
+                        if not (_is_vxpu_tensor(arg) and self._session.extract_handle(arg) == guard.handle):
+                            return self._fallback(clear_box) if clear_box is not None else self._fallback(*args)
+                    if static_meta is not None:
+                        if guard.static_meta is not None:
+                            exp_shape, exp_stride, exp_dtype = guard.static_meta
+                            if arg.shape != exp_shape or arg.stride() != exp_stride or arg.dtype is not exp_dtype:
+                                static_meta = None
+                        elif arg.dtype is not guard.dtype:
+                            static_meta = None
                 for pos, idx in enumerate(self._tensor_arg_indices):
                     arg = args[idx]
                     if not (isinstance(arg, torch.Tensor) and _is_vxpu_tensor(arg)):
@@ -824,6 +937,16 @@ class _CompiledFXGraph:
                     input_refs.append(arg)
                     input_handles.append(self._session.extract_handle(arg))
             else:
+                for guard in self._bound_inputs:
+                    arg = args[guard.arg_idx]
+                    if arg is guard.tensor:
+                        continue
+                    if not (
+                        isinstance(arg, remote.RemoteTensor)
+                        and arg.session is self._session
+                        and arg.handle == guard.handle
+                    ):
+                        return self._fallback(clear_box) if clear_box is not None else self._fallback(*args)
                 for idx in self._tensor_arg_indices:
                     arg = args[idx]
                     if isinstance(arg, remote.RemoteTensor):
@@ -836,7 +959,6 @@ class _CompiledFXGraph:
                         return self._fallback(clear_box) if clear_box is not None else self._fallback(*args)
                     input_refs.append(ref)
                     input_handles.append(ref.handle)
-            input_handles.extend(ref.handle for ref in self._cap_refs)
         saved_inputs = {idx: args[idx] for idx in self._passthrough}
         if clear_box is not None and not self._privateuse1:
             clear_box.clear()
@@ -957,6 +1079,77 @@ def _resolve_compile_mode(
     return ""
 
 
+def _partition_bound_inputs(
+    session: _CompileSession,
+    *,
+    privateuse1: bool,
+    placeholders: Sequence[torch.fx.Node],
+    example_inputs: Sequence[object],
+    tensor_inputs: Sequence[tuple[int, torch.Tensor]],
+    mutated_input_slots: set[int],
+    input_static_meta: Sequence[_StaticTensorMeta | None],
+    input_dtypes: Sequence[torch.dtype],
+    bind_placeholders: bool,
+) -> tuple[list[int], list[int], list[_BoundInputGuard], list[int]]:
+    """Splits placeholder inputs into dynamic and bound slots and builds the slot remap."""
+    dynamic_slots: list[int] = []
+    bound_slots: list[int] = []
+    bound_inputs: list[_BoundInputGuard] = []
+    ph_nodes: list[torch.fx.Node | None] = (
+        list(placeholders) if len(placeholders) == len(example_inputs) else [None] * len(example_inputs)
+    )
+    if bind_placeholders:
+        for slot_idx, (arg_idx, tensor) in enumerate(tensor_inputs):
+            if slot_idx in mutated_input_slots or not _is_bindable_placeholder(ph_nodes[arg_idx], tensor):
+                dynamic_slots.append(slot_idx)
+                continue
+            if privateuse1:
+                assert not isinstance(session, remote.RemoteSession)
+                if is_fake_tensor(tensor) or not _is_vxpu_tensor(tensor):
+                    dynamic_slots.append(slot_idx)
+                    continue
+                handle = session.extract_handle(tensor)
+                if handle == 0:
+                    dynamic_slots.append(slot_idx)
+                    continue
+                data_ptr = tensor.data_ptr() if tensor.storage_offset() == 0 else None
+                keepalive: object = tensor.untyped_storage()
+            else:
+                if (
+                    not isinstance(tensor, remote.RemoteTensor)
+                    or tensor.is_fake
+                    or tensor.session is not session
+                    or tensor.handle == 0
+                ):
+                    dynamic_slots.append(slot_idx)
+                    continue
+                handle = tensor.handle
+                data_ptr = None
+                keepalive = tensor.handle_ref
+            bound_slots.append(slot_idx)
+            bound_inputs.append(
+                _BoundInputGuard(
+                    arg_idx=arg_idx,
+                    handle=handle,
+                    tensor=tensor,
+                    keepalive=keepalive,
+                    data_ptr=data_ptr,
+                    static_meta=input_static_meta[slot_idx],
+                    dtype=input_dtypes[slot_idx],
+                )
+            )
+    else:
+        dynamic_slots = list(range(len(tensor_inputs)))
+
+    input_slot_map = [0] * len(tensor_inputs)
+    for new_idx, orig_idx in enumerate(dynamic_slots):
+        input_slot_map[orig_idx] = new_idx
+    num_dynamic = len(dynamic_slots)
+    for offset, orig_idx in enumerate(bound_slots):
+        input_slot_map[orig_idx] = num_dynamic + offset
+    return dynamic_slots, bound_slots, bound_inputs, input_slot_map
+
+
 def _lower_graph(
     gm: torch.fx.GraphModule,
     example_inputs: Sequence[object],
@@ -1008,7 +1201,9 @@ def _lower_graph(
                         )
                         fake_t = remote.RemoteTensor.from_fake(session, elem_meta)
                     slot_idx = tensor_slot_by_arg[arg_idx]
-                    lowerer.slot_refs[id(fake_t)] = _SlotRef("input", slot_idx)
+                    input_ref = _SlotRef("input", slot_idx)
+                    lowerer.slot_refs[id(fake_t)] = input_ref
+                    lowerer.slot_input_origins[input_ref] = frozenset((slot_idx,))
                     input_slot_meta[slot_idx] = _tensor_slot_meta(elem_meta)
                     if privateuse1:
                         input_static_meta[slot_idx] = _static_tensor_meta(elem_meta)
@@ -1024,8 +1219,21 @@ def _lower_graph(
     if not lowerer.ops and not allow_empty_ops:
         return None
 
-    num_inputs, num_captures = len(tensor_inputs), len(lowerer.cap_refs)
+    num_captures = len(lowerer.cap_refs)
     try:
+        dynamic_slots, bound_slots, bound_inputs, input_slot_map = _partition_bound_inputs(
+            session,
+            privateuse1=privateuse1,
+            placeholders=placeholders,
+            example_inputs=example_inputs,
+            tensor_inputs=tensor_inputs,
+            mutated_input_slots=lowerer.mutated_input_slots,
+            input_static_meta=input_static_meta,
+            input_dtypes=input_dtypes,
+            bind_placeholders=bool(lowerer.ops),
+        )
+        num_dynamic = len(dynamic_slots)
+
         flat_out, out_spec = pytree.tree_flatten(fake_out)
         output_slots: list[int] = []
         slot_to_out: dict[int, int] = {}
@@ -1054,7 +1262,7 @@ def _lower_graph(
                         return None
                     out_plan.append(_OutSlot("static", leaf))
                 elif (ref := lowerer.slot_refs.get(id(leaf))) is not None:
-                    slot = _resolve_slot(ref, num_inputs, num_captures)
+                    slot = _resolve_slot(ref, input_slot_map, num_captures)
                     if (out_idx := slot_to_out.get(slot)) is None:
                         slot_to_out[slot] = out_idx = len(output_slots)
                         output_slots.append(slot)
@@ -1074,9 +1282,9 @@ def _lower_graph(
             fn_ops = [
                 worker_pb2.FunctionOp(
                     op=op_name,
-                    args=[_encode_fn_arg(a, session, num_inputs, num_captures) for a in op_args],
+                    args=[_encode_fn_arg(a, session, input_slot_map, num_captures) for a in op_args],
                     kwargs=[
-                        worker_pb2.NamedOpArg(name=k, value=_encode_fn_arg(v, session, num_inputs, num_captures))
+                        worker_pb2.NamedOpArg(name=k, value=_encode_fn_arg(v, session, input_slot_map, num_captures))
                         for k, v in op_kwargs
                     ],
                     unpack_outputs=unpack,
@@ -1084,10 +1292,17 @@ def _lower_graph(
                 )
                 for op_name, op_args, op_kwargs, unpack, prov_id in lowerer.ops
             ]
-            slot_meta = [*input_slot_meta, *lowerer.cap_slot_meta, *lowerer.op_slot_meta]
+            slot_meta = [
+                *(input_slot_meta[i] for i in dynamic_slots),
+                *(input_slot_meta[i] for i in bound_slots),
+                *lowerer.cap_slot_meta,
+                *lowerer.op_slot_meta,
+            ]
+            bound_handles = [*(g.handle for g in bound_inputs), *(ref.handle for ref in lowerer.cap_refs)]
             fn_handle = session.define_function(
                 name=str(getattr(gm, "_name", "") or fn_name),
-                num_inputs=num_inputs + num_captures,
+                num_inputs=num_dynamic,
+                bound_input_handles=bound_handles,
                 ops=fn_ops,
                 output_slots=output_slots,
                 compile=compile,
@@ -1099,12 +1314,13 @@ def _lower_graph(
         return None
     return _LoweredPlan(
         fn_handle=fn_handle,
-        tensor_arg_indices=tuple(arg_idx for arg_idx, _ in tensor_inputs),
+        tensor_arg_indices=tuple(tensor_inputs[i][0] for i in dynamic_slots),
+        bound_inputs=tuple(bound_inputs),
         cap_refs=tuple(lowerer.cap_refs),
         out_spec=out_spec,
         out_plan=tuple(out_plan),
-        input_meta=tuple(input_static_meta),
-        input_dtypes=tuple(input_dtypes),
+        input_meta=tuple(input_static_meta[i] for i in dynamic_slots),
+        input_dtypes=tuple(input_dtypes[i] for i in dynamic_slots),
         output_meta=tuple(output_meta_list) if outputs_static else None,
     )
 

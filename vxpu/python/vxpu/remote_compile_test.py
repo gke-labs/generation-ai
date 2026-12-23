@@ -24,6 +24,8 @@ import copy
 import gc
 import logging
 import operator
+import subprocess
+import sys
 import threading
 from typing import Any
 import unittest
@@ -89,6 +91,8 @@ class _CountingServicer(worker_server.TensorWorkerServicer):
         self.define_compiles: list[bool] = []
         self.define_requests: list[worker_pb2.DefineFunctionRequest] = []
         self.call_handles: list[int] = []
+        self.call_input_handles: list[list[int]] = []
+        self.stream_call_input_handles: list[list[int]] = []
         self.freed_functions: list[int] = []
         self.put_count = 0
         self.get_count = 0
@@ -101,6 +105,8 @@ class _CountingServicer(worker_server.TensorWorkerServicer):
         self.define_compiles.clear()
         self.define_requests.clear()
         self.call_handles.clear()
+        self.call_input_handles.clear()
+        self.stream_call_input_handles.clear()
         self.freed_functions.clear()
         self.put_count = 0
         self.get_count = 0
@@ -144,8 +150,22 @@ class _CountingServicer(worker_server.TensorWorkerServicer):
         self, request: worker_pb2.CallFunctionRequest, context: grpc.ServicerContext
     ) -> worker_pb2.CallFunctionResponse:
         self.call_handles.append(int(request.handle))
+        self.call_input_handles.append([int(h) for h in request.input_handles])
         self.run_ops.extend(op.op for op in request.prefix_ops)
         return super().CallFunction(request, context)
+
+    def TensorStream(
+        self,
+        request_iterator: Any,
+        context: grpc.ServicerContext,
+    ) -> Any:
+        def _iter() -> Any:
+            for req in request_iterator:
+                if req.WhichOneof("frame") == "call_function":
+                    self.stream_call_input_handles.append([int(h) for h in req.call_function.input_handles])
+                yield req
+
+        yield from super().TensorStream(_iter(), context)
 
     def FreeFunctions(
         self, request: worker_pb2.FreeFunctionsRequest, context: grpc.ServicerContext
@@ -1635,7 +1655,11 @@ class TestRemoteCompileBackend(unittest.TestCase):
             return [(tuple(m.shape), m.dtype) for m in req.slot_meta]
 
         def _total_slots(req: worker_pb2.DefineFunctionRequest) -> int:
-            return int(req.num_inputs) + sum(max(int(op.unpack_outputs), 1) for op in req.ops)
+            return (
+                int(req.num_inputs)
+                + len(req.bound_input_handles)
+                + sum(max(int(op.unpack_outputs), 1) for op in req.ops)
+            )
 
         with remote.enable(router=self.address, device="cpu"):
             # 1. Dynamo graph with inputs, captured tensors, unpacked custom op, cast, and 0-D scalar output.
@@ -2017,6 +2041,248 @@ class TestRemoteCompileBackend(unittest.TestCase):
             )
             self.assertEqual(len(cache) - cache_before, 1)
             self.assertFalse(sess.closed)
+
+    def test_define_function_binds_invariant_handles_and_guards_swaps(self) -> None:
+        """Verifies CallFunction sends only dynamic handles and detects swapped guarded inputs."""
+        _manual_seed(51)
+
+        class ScaledLinear(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.lin = nn.Linear(4, 3)
+                self.register_buffer("scale", torch.tensor([1.5, -0.5, 2.0]))
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                scale = self.get_buffer("scale")
+                return self.lin(x) * scale
+
+        class ViewMutatedBuffer(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.lin = nn.Linear(4, 3, bias=False)
+                self.register_buffer("state", torch.zeros(2, 3))
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                y = self.lin(x)
+                state = self.get_buffer("state")
+                state[0].copy_(y[0])
+                return y + state
+
+        with remote.enable(router=self.address, device="cpu"):
+            ref_mod = ScaledLinear().eval()
+            rem_mod = copy.deepcopy(ref_mod).to("cuda")
+            x1_cpu, x2_cpu = torch.randn(2, 4), torch.randn(2, 4)
+            x1, x2 = x1_cpu.to("cuda"), x2_cpu.to("cuda")
+            assert isinstance(x1, remote.RemoteTensor) and isinstance(x2, remote.RemoteTensor)
+
+            # 1. Parameters and read-only module buffers are bound on DefineFunction; CallFunction sends only x.
+            self.servicer.reset_counts()
+            compiled_mod = torch.compile(rem_mod, backend=remote.backend)
+            with torch.no_grad():
+                out1 = compiled_mod(x1)
+                out2 = compiled_mod(x2)
+            torch.testing.assert_close(out1.cpu(), ref_mod(x1_cpu), atol=1e-5, rtol=1e-5)
+            torch.testing.assert_close(out2.cpu(), ref_mod(x2_cpu), atol=1e-5, rtol=1e-5)
+            self.assertEqual(len(self.servicer.define_requests), 1)
+            def_req = self.servicer.define_requests[0]
+            self.assertEqual(def_req.num_inputs, 1)
+            self.assertEqual(len(def_req.bound_input_handles), 3)
+            self.assertEqual(
+                len(def_req.slot_meta),
+                int(def_req.num_inputs)
+                + len(def_req.bound_input_handles)
+                + sum(max(int(op.unpack_outputs), 1) for op in def_req.ops),
+            )
+            self.assertEqual(self.servicer.call_input_handles, [[x1.handle], [x2.handle]])
+
+            # 2. In-place weight copy_ preserves the bound handle and stays on the bound CallFunction path.
+            w_copy_cpu = torch.randn(3, 4)
+            with torch.no_grad():
+                ref_mod.lin.weight.copy_(w_copy_cpu)
+                rem_mod.lin.weight.copy_(w_copy_cpu.to("cuda"))
+                self.servicer.reset_counts()
+                out_copy = compiled_mod(x1)
+            torch.testing.assert_close(out_copy.cpu(), ref_mod(x1_cpu), atol=1e-5, rtol=1e-5)
+            self.assertEqual(self.servicer.define_requests, [])
+            self.assertEqual(self.servicer.call_input_handles, [[x1.handle]])
+
+            # 3. Replacing a parameter or buffer handle triggers the guard fallback instead of using stale weights.
+            w_swap_cpu = torch.randn(3, 4)
+            s_swap_cpu = torch.tensor([-2.0, 0.25, 3.0])
+            with torch.no_grad():
+                ref_mod.lin.weight = nn.Parameter(w_swap_cpu)
+                rem_mod.lin.weight = nn.Parameter(w_swap_cpu.to("cuda"))
+                self.servicer.reset_counts()
+                out_w_swap = compiled_mod(x1)
+                torch.testing.assert_close(out_w_swap.cpu(), ref_mod(x1_cpu), atol=1e-5, rtol=1e-5)
+                self.assertEqual(self.servicer.call_handles, [])
+
+                ref_mod.register_buffer("scale", s_swap_cpu)
+                rem_mod.register_buffer("scale", s_swap_cpu.to("cuda"))
+                out_s_swap = compiled_mod(x1)
+                torch.testing.assert_close(out_s_swap.cpu(), ref_mod(x1_cpu), atol=1e-5, rtol=1e-5)
+
+            # 4. Compiled function taking an explicit nn.Parameter argument (with passthrough output) guards swaps.
+            torch.compiler.reset()
+            p1_cpu, p2_cpu = torch.randn(3, 4), torch.randn(3, 4)
+            p1 = nn.Parameter(p1_cpu.to("cuda"))
+            p2 = nn.Parameter(p2_cpu.to("cuda"))
+
+            def proj_and_return(t: torch.Tensor, w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                return t @ w.T, w
+
+            compiled_proj = torch.compile(proj_and_return, backend=remote.backend)
+            with torch.no_grad():
+                self.servicer.reset_counts()
+                y_p1, ret_p1 = compiled_proj(x1, p1)
+                torch.testing.assert_close(y_p1.cpu(), x1_cpu @ p1_cpu.T, atol=1e-5, rtol=1e-5)
+                self.assertIs(ret_p1, p1)
+                self.assertEqual(self.servicer.define_requests[0].num_inputs, 1)
+                self.assertEqual(len(self.servicer.define_requests[0].bound_input_handles), 1)
+                self.assertEqual(self.servicer.call_input_handles, [[x1.handle]])
+
+                self.servicer.reset_counts()
+                y_p2, ret_p2 = compiled_proj(x1, p2)
+                torch.testing.assert_close(y_p2.cpu(), x1_cpu @ p2_cpu.T, atol=1e-5, rtol=1e-5)
+                self.assertIs(ret_p2, p2)
+                self.assertEqual(self.servicer.call_handles, [])
+
+            # 5. Captured get_attr tensors (cap_refs) in an FX GraphModule are bound on DefineFunction.
+            self.servicer.reset_counts()
+            cap_mod = copy.deepcopy(ref_mod).to("cuda")
+            gm_cap = torch.fx.symbolic_trace(cap_mod)
+            with torch.no_grad():
+                compiled_cap = remote.backend(gm_cap, [x1])
+                out_cap = compiled_cap(x1)
+            torch.testing.assert_close(out_cap.cpu(), ref_mod(x1_cpu), atol=1e-5, rtol=1e-5)
+            self.assertEqual(len(self.servicer.define_requests), 1)
+            self.assertEqual(self.servicer.define_requests[0].num_inputs, 1)
+            self.assertEqual(len(self.servicer.define_requests[0].bound_input_handles), 3)
+            self.assertEqual(self.servicer.call_input_handles, [[x1.handle]])
+
+            # 6. Zero-dynamic-input graphs send an empty input_handles list on CallFunction.
+            torch.compiler.reset()
+            self.servicer.reset_counts()
+            compiled_zero = torch.compile(lambda: rem_mod.lin.weight.sum() + rem_mod.get_buffer("scale").sum(), backend=remote.backend)
+            with torch.no_grad():
+                out_zero = compiled_zero()
+            want_zero = ref_mod.lin.weight.sum() + ref_mod.get_buffer("scale").sum()
+            torch.testing.assert_close(out_zero.cpu(), want_zero, atol=1e-5, rtol=1e-5)
+            self.assertEqual(self.servicer.define_requests[0].num_inputs, 0)
+            self.assertEqual(len(self.servicer.define_requests[0].bound_input_handles), 2)
+            self.assertEqual(self.servicer.call_input_handles, [[]])
+
+            # 7. Buffers mutated through a view stay dynamic while read-only weights stay bound.
+            torch.compiler.reset()
+            self.servicer.reset_counts()
+            mut_ref = ViewMutatedBuffer().eval()
+            mut_rem = copy.deepcopy(mut_ref).to("cuda")
+            compiled_mut = torch.compile(mut_rem, backend=remote.backend)
+            with torch.no_grad():
+                want_mut = mut_ref(x1_cpu)
+                got_mut = compiled_mut(x1)
+            torch.testing.assert_close(got_mut.cpu(), want_mut, atol=1e-5, rtol=1e-5)
+            self.assertEqual(self.servicer.define_requests[0].num_inputs, 2)
+            self.assertEqual(len(self.servicer.define_requests[0].bound_input_handles), 1)
+            self.assertEqual(len(self.servicer.call_input_handles[0]), 2)
+
+    def test_define_function_binds_invariant_handles_stream_call_function(self) -> None:
+        """Verifies torch_vxpu StreamCallFunction sends only dynamic handles and detects weight swaps."""
+        self.servicer.reset_counts()
+        script = """
+import copy, sys, torch
+from torch import nn
+import torch_vxpu
+from vxpu import remote
+
+addr = sys.argv[1]
+torch.manual_seed(53)
+
+class ScaledLinear(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.lin = nn.Linear(4, 3)
+        self.register_buffer("scale", torch.tensor([1.5, -0.5, 2.0]))
+    def forward(self, x):
+        return self.lin(x) * self.get_buffer("scale")
+
+with torch_vxpu.connect(addr, device="cpu") as sess:
+    assert sess.using_stream, "expected TensorStream fast path"
+    ref = ScaledLinear().eval()
+    vx = copy.deepcopy(ref).to("vxpu")
+    x1_cpu, x2_cpu = torch.randn(2, 4), torch.randn(2, 4)
+    x1, x2 = x1_cpu.to("vxpu"), x2_cpu.to("vxpu")
+
+    compiled = torch.compile(vx, backend=remote.backend)
+    with torch.no_grad():
+        torch.testing.assert_close(compiled(x1).cpu(), ref(x1_cpu), atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(compiled(x2).cpu(), ref(x2_cpu), atol=1e-5, rtol=1e-5)
+
+        # In-place copy_ keeps the bound handle and stays on StreamCallFunction.
+        w_copy = torch.randn(3, 4)
+        ref.lin.weight.copy_(w_copy)
+        vx.lin.weight.copy_(w_copy.to("vxpu"))
+        torch.testing.assert_close(compiled(x1).cpu(), ref(x1_cpu), atol=1e-5, rtol=1e-5)
+
+        # Replacing storage via .data = new_t keeps the Parameter object identity but changes handle/data_ptr.
+        w_data = torch.randn(3, 4)
+        ref.lin.weight.data = w_data
+        vx.lin.weight.data = w_data.to("vxpu")
+        torch.testing.assert_close(compiled(x1).cpu(), ref(x1_cpu), atol=1e-5, rtol=1e-5)
+
+        # Replacing the Parameter object itself also triggers the guard fallback cleanly.
+        w_param = torch.randn(3, 4)
+        ref.lin.weight = nn.Parameter(w_param)
+        vx.lin.weight = nn.Parameter(w_param.to("vxpu"))
+        torch.testing.assert_close(compiled(x1).cpu(), ref(x1_cpu), atol=1e-5, rtol=1e-5)
+
+        # Direct remote.backend(gm, ...) bypasses Dynamo shape guards; in-place as_strided_ on a
+        # bound parameter keeps object identity, storage_offset == 0, and data_ptr unchanged while
+        # changing shape/stride, so the guard must drop stale static output_meta.
+        fx_graph = torch.fx.Graph()
+        n_x = fx_graph.placeholder("x")
+        n_w = fx_graph.placeholder("w")
+        fx_graph.output(fx_graph.call_function(torch.add, (n_x, n_w)))
+        gm = torch.fx.GraphModule(nn.Module(), fx_graph)
+
+        w_ref = nn.Parameter(torch.arange(6, dtype=torch.float32).reshape(2, 3))
+        w_vx = nn.Parameter(w_ref.detach().to("vxpu"))
+        x_scalar_cpu = torch.tensor([1.0], dtype=torch.float32)
+        x_scalar = x_scalar_cpu.to("vxpu")
+        lowered = remote.backend(gm, [x_scalar, w_vx])
+        y_init = lowered(x_scalar, w_vx)
+        assert tuple(y_init.shape) == (2, 3), f"unexpected initial shape {tuple(y_init.shape)}"
+        torch.testing.assert_close(y_init.cpu(), x_scalar_cpu + w_ref, atol=1e-5, rtol=1e-5)
+
+        w_ref.as_strided_((3, 2), (2, 1))
+        w_vx.as_strided_((3, 2), (2, 1))
+        y_restrided = lowered(x_scalar, w_vx)
+        assert tuple(y_restrided.shape) == (3, 2), f"unexpected restrided shape {tuple(y_restrided.shape)}"
+        assert tuple(y_restrided.stride()) == (2, 1), f"unexpected restrided stride {tuple(y_restrided.stride())}"
+        torch.testing.assert_close(y_restrided.cpu(), x_scalar_cpu + w_ref, atol=1e-5, rtol=1e-5)
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", script, self.address],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            self.fail(
+                f"torch_vxpu StreamCallFunction bound-handle subprocess failed (rc={proc.returncode}):\n"
+                f"--- stdout ---\n{proc.stdout}\n--- stderr ---\n{proc.stderr}"
+            )
+        self.assertEqual(len(self.servicer.define_requests), 2)
+        def_req = self.servicer.define_requests[0]
+        self.assertEqual(def_req.num_inputs, 1)
+        self.assertEqual(len(def_req.bound_input_handles), 3)
+        self.assertEqual(self.servicer.define_requests[1].num_inputs, 1)
+        self.assertEqual(len(self.servicer.define_requests[1].bound_input_handles), 1)
+        # First 3 invocations on ScaledLinear plus the initial call on gm take StreamCallFunction
+        # with 1 dynamic handle each; the restrided bound-parameter call drops static output_meta
+        # to unary CallFunction with 1 dynamic handle.
+        self.assertEqual([len(hs) for hs in self.servicer.stream_call_input_handles], [1, 1, 1, 1])
+        self.assertEqual([len(hs) for hs in self.servicer.call_input_handles], [1])
 
 
 if __name__ == "__main__":
