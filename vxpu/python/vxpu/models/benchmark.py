@@ -32,7 +32,7 @@ from typing import Any, Protocol, TypedDict, cast
 import torch
 import torch.nn as nn
 
-from .hf_loader import HF_DTYPES
+from .hf_loader import HF_DTYPES, PretrainedSession, load_pretrained
 
 SCHEMA_VERSION: int = 1
 DEFAULT_VXPU_TIMEOUT_S: float = 600.0
@@ -541,7 +541,7 @@ def _build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
     for name, help_text in (("record", "Record a compressed golden trace."), ("replay", "Replay a golden trace and report roofline metrics.")):
         p = sub.add_parser(name, help=help_text)
-        p.add_argument("--model-dir", required=True, help="Path to a Hugging Face Qwen4 checkpoint directory.")
+        p.add_argument("--model-dir", required=True, help="Local checkpoint directory or Hugging Face repo ID.")
         p.add_argument("--device", default="cpu", help="Target device (cpu, cuda, cuda:N, or vxpu).")
         p.add_argument("--dtype", default="bfloat16", choices=sorted(HF_DTYPES), help="Model compute dtype.")
         p.add_argument("--vxpu-router", default="", help="Optional router address when --device is vxpu.")
@@ -602,13 +602,12 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError(f"--max-steps must be >= 0, got {args.max_steps}")
         loaded_trace = load_trace(str(args.trace))
 
-    from .qwen4 import load_qwen4_from_hf
-
     with ExitStack() as stack:
+        session: PretrainedSession | None = None
         if is_vxpu:
             import torch_vxpu
 
-            stack.enter_context(
+            session = stack.enter_context(
                 torch_vxpu.connect(
                     args.vxpu_router or None,
                     device=str(args.vxpu_remote_device),
@@ -616,8 +615,14 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
         device = torch.device(dev_str)
-        model = load_qwen4_from_hf(str(args.model_dir), device=device, dtype=HF_DTYPES[str(args.dtype)])
-        model.eval()
+        loaded = load_pretrained(
+            str(args.model_dir),
+            device=device,
+            dtype=HF_DTYPES[str(args.dtype)],
+            session=session,
+        )
+        loaded.model.eval()
+        model = cast(CausalLM, loaded.model)
         if args.command == "record":
             assert input_ids is not None
             trace = record_golden(

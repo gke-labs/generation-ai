@@ -32,7 +32,7 @@ import safetensors.torch as safetensors_torch
 import torch
 import torch.nn as nn
 
-from vxpu.models import benchmark, qwen4
+from vxpu.models import benchmark, hf_loader, qwen2_5, qwen4
 
 
 def _save_safetensors(tensors: dict[str, torch.Tensor], path: str) -> None:
@@ -451,6 +451,49 @@ class BenchmarkTest(unittest.TestCase):
             failed_report = cast(dict[str, Any], json.loads(buf.getvalue()))
             self.assertFalse(failed_report["passed"])
             self.assertTrue(any("top5_match_pct" in msg for msg in failed_report["failures"]))
+
+    def test_cli_record_and_replay_qwen2_5(self) -> None:
+        gen = torch.Generator(device="cpu").manual_seed(23)
+        cfg = qwen2_5.Qwen2_5Config(
+            vocab_size=128,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=8,
+            tie_word_embeddings=True,
+            dtype=torch.float32,
+        )
+        model = qwen2_5.Qwen2_5ForCausalLM(cfg).eval()
+        with torch.no_grad():
+            for param in model.parameters():
+                if param.ndim >= 2:
+                    param.copy_(torch.randn(param.shape, generator=gen, dtype=torch.float32) * 0.05)
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt_dir = os.path.join(tmp, "qwen2_5")
+            trace_path = os.path.join(tmp, "trace.json.gz")
+            hf_loader.save_pretrained(model, ckpt_dir)
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc_rec = benchmark.main([
+                    "record", "--model-dir", ckpt_dir, "--output", trace_path,
+                    "--prompt-ids", "3,11,27", "--steps", "6", "--device", "cpu", "--dtype", "float32",
+                ])
+            self.assertEqual(rc_rec, 0)
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc_rep = benchmark.main([
+                    "replay", "--model-dir", ckpt_dir, "--trace", trace_path,
+                    "--device", "cpu", "--dtype", "float32", "--warmup-steps", "1",
+                    "--min-exact-pct", "100", "--min-top5-pct", "100", "--max-bucket-drop-pct", "0",
+                ])
+            self.assertEqual(rc_rep, 0)
+            report = cast(dict[str, Any], json.loads(buf.getvalue()))
+            self.assertTrue(report["passed"])
+            self.assertEqual(report["accuracy"]["exact_match_pct"], 100.0)
 
 
 if __name__ == "__main__":

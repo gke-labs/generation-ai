@@ -19,8 +19,12 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import ExitStack
+from dataclasses import asdict, dataclass, is_dataclass
+import importlib
+import json
 import os
-from typing import Protocol, cast
+import tempfile
+from typing import Any, Literal, Protocol, cast
 
 from safetensors import safe_open
 import torch
@@ -30,11 +34,17 @@ __all__ = [
     "DEFAULT_SCALE_ATTRS",
     "FileTensorSource",
     "HF_DTYPES",
+    "LoadedModel",
     "MappingTensorSource",
+    "PretrainedSession",
+    "SavedModel",
     "TensorSource",
+    "TokenizerSaver",
     "cast_weight",
     "load_direct_tensors",
+    "load_pretrained",
     "open_tensor_source",
+    "save_pretrained",
     "set_module_tensor",
     "verify_no_meta_tensors",
 ]
@@ -49,6 +59,78 @@ DEFAULT_SCALE_ATTRS: frozenset[str] = frozenset({
     "weight_scale_inv",
     "weight_scale",
 })
+
+_MODELSTORE_FALLBACK_CODES: frozenset[str] = frozenset({
+    "FAILED_PRECONDITION", "UNIMPLEMENTED", "NOT_FOUND", "INVALID_ARGUMENT", "UNAVAILABLE",
+})
+_QWEN2_5_SPEC = ("qwen2_5", "Qwen2_5Config", "load_qwen2_5_from_hf")
+_QWEN4_SPEC = ("qwen4", "Qwen4Config", "load_qwen4_from_hf")
+_MODEL_DISPATCH: dict[str, tuple[str, str, str]] = {
+    "qwen2": _QWEN2_5_SPEC, "qwen2_5": _QWEN2_5_SPEC,
+    "qwen4_moe": _QWEN4_SPEC, "qwen4_moe_text": _QWEN4_SPEC,
+    "qwen4_exp": _QWEN4_SPEC, "qwen4_exp_text": _QWEN4_SPEC,
+}
+_CONFIG_MODEL_TYPES: dict[str, str] = {"Qwen2_5Config": "qwen2", "Qwen4Config": "qwen4_moe_text"}
+
+
+class _SavedArtifact(Protocol):
+    @property
+    def artifact(self) -> str: ...
+    @property
+    def digest(self) -> str: ...
+    @property
+    def commit(self) -> str: ...
+    @property
+    def tensor_count(self) -> int: ...
+    @property
+    def weights_bytes(self) -> int: ...
+
+
+class PretrainedSession(Protocol):
+    """Minimal remote session interface for modelstore weight loading and saving."""
+
+    device: torch.device
+
+    def load_model_weights(self, artifact: str) -> Mapping[str, torch.Tensor]: ...
+    def save_model_weights(
+        self, artifact: str, tensors: Mapping[str, torch.Tensor], *,
+        weights_filename: str = "model.safetensors", files: Mapping[str, bytes] | None = None,
+        safetensors_metadata: Mapping[str, str] | None = None,
+        annotations: Mapping[str, str] | None = None, base_artifact: str = "",
+    ) -> _SavedArtifact: ...
+
+
+class TokenizerSaver(Protocol):
+    """Minimal tokenizer interface supporting save_pretrained."""
+
+    def save_pretrained(self, save_directory: str) -> object: ...
+
+
+@dataclass(frozen=True)
+class LoadedModel:
+    """Loaded pure-PyTorch model with its checkpoint config, EOS token IDs, and load source."""
+
+    model: nn.Module
+    config: object
+    raw_config: dict[str, Any]
+    generation_config: dict[str, Any] | None
+    model_type: str
+    eos_token_ids: tuple[int, ...]
+    load_source: Literal["modelstore", "safetensors"]
+    config_files: dict[str, bytes]
+
+
+@dataclass(frozen=True)
+class SavedModel:
+    """Metadata returned after publishing to modelstore or writing local safetensors."""
+
+    target: str
+    save_source: Literal["modelstore", "safetensors"]
+    tensor_count: int
+    artifact: str = ""
+    commit: str = ""
+    digest: str = ""
+    weights_bytes: int = 0
 
 
 class _SafeSlice(Protocol):
@@ -236,3 +318,232 @@ def verify_no_meta_tensors(model: nn.Module) -> None:
         preview = ", ".join(meta_names[:5])
         extra = f" (+{len(meta_names) - 5} more)" if len(meta_names) > 5 else ""
         raise ValueError(f"Checkpoint is missing required weights: {preview}{extra}")
+
+
+def _active_vxpu_session() -> PretrainedSession | None:
+    try:
+        fn = cast(Callable[[], PretrainedSession | None] | None, getattr(importlib.import_module("torch_vxpu"), "active_session", None))
+        return fn() if fn is not None else None
+    except ImportError:
+        return None
+
+
+def _is_modelstore_fallback_error(exc: BaseException) -> bool:
+    try:
+        grpc_mod = cast(Any, importlib.import_module("grpc"))
+    except ImportError:
+        return False
+    code_fn = cast(Callable[[], Any] | None, getattr(exc, "code", None)) if isinstance(exc, grpc_mod.RpcError) else None
+    return getattr(code_fn() if code_fn is not None else None, "name", None) in _MODELSTORE_FALLBACK_CODES
+
+
+def _is_local_path(target: str | os.PathLike[str]) -> bool:
+    return isinstance(target, os.PathLike) or target.startswith(("/", "./", "../", "~")) or os.path.isabs(target) or os.path.exists(os.path.expanduser(target))
+
+
+def _validate_rel_path(rel_path: str) -> str:
+    norm = os.path.normpath(rel_path)
+    if not rel_path or os.path.isabs(norm) or norm in (".", "..") or norm.startswith(".." + os.sep):
+        raise ValueError(f"Invalid relative checkpoint file path: {rel_path!r}")
+    return norm.replace(os.sep, "/")
+
+
+def _load_configs(
+    ref: str, *, is_local: bool, repo_id: str, revision: str | None,
+    raw_config: Mapping[str, Any] | None, generation_config: Mapping[str, Any] | None,
+) -> tuple[dict[str, Any], bytes, dict[str, Any] | None, bytes | None]:
+    def _read_json(filename: str, *, required: bool) -> tuple[dict[str, Any] | None, bytes | None]:
+        if is_local:
+            path = os.path.join(ref, filename)
+            if not os.path.isfile(path):
+                if required:
+                    raise FileNotFoundError(f"{filename} not found in {ref!r}")
+                return None, None
+        else:
+            try:
+                path = cast(str, cast(Any, importlib.import_module("huggingface_hub")).hf_hub_download(repo_id, filename, revision=revision))
+            except Exception:
+                if required:
+                    raise
+                return None, None
+        with open(path, "rb") as f:
+            raw = f.read()
+        return cast(dict[str, Any], json.loads(raw.decode("utf-8"))), raw
+
+    if raw_config is not None:
+        cfg_dict, cfg_bytes = dict(raw_config), json.dumps(dict(raw_config), indent=2).encode("utf-8")
+    else:
+        loaded_cfg, loaded_bytes = _read_json("config.json", required=True)
+        assert loaded_cfg is not None and loaded_bytes is not None
+        cfg_dict, cfg_bytes = loaded_cfg, loaded_bytes
+    if generation_config is not None:
+        gen_dict: dict[str, Any] | None = dict(generation_config)
+        gen_bytes: bytes | None = json.dumps(gen_dict, indent=2).encode("utf-8")
+    else:
+        gen_dict, gen_bytes = _read_json("generation_config.json", required=False) if (is_local or raw_config is None) else (None, None)
+    return cfg_dict, cfg_bytes, gen_dict, gen_bytes
+
+
+def _collect_eos_ids(raw_config: Mapping[str, Any], generation_config: Mapping[str, Any] | None) -> tuple[int, ...]:
+    text_obj = raw_config.get("text_config")
+    sources: tuple[object, ...] = (
+        raw_config.get("eos_token_id"),
+        cast(Mapping[str, Any], text_obj).get("eos_token_id") if isinstance(text_obj, Mapping) else None,
+        generation_config.get("eos_token_id") if generation_config is not None else None,
+    )
+    eos: list[int] = []
+    for src in sources:
+        for item in (cast(list[object] | tuple[object, ...], src) if isinstance(src, (list, tuple)) else (src,)):
+            if isinstance(item, int) and not isinstance(item, bool) and item not in eos:
+                eos.append(item)
+    return tuple(eos)
+
+
+def _resolve_model_loader(cfg_dict: Mapping[str, Any]) -> tuple[str, object, Callable[..., nn.Module]]:
+    text_obj = cfg_dict.get("text_config")
+    mt_val = cfg_dict.get("model_type") or (cast(Mapping[str, Any], text_obj).get("model_type") if isinstance(text_obj, Mapping) else None)
+    if not isinstance(mt_val, str) or not mt_val:
+        raise ValueError("config.json is missing a string 'model_type'")
+    spec = _MODEL_DISPATCH.get(mt_val)
+    if spec is None:
+        raise ValueError(f"Unsupported model_type {mt_val!r}. Supported types: {', '.join(sorted(_MODEL_DISPATCH))}")
+    model_mod = cast(Any, importlib.import_module(f".{spec[0]}", __package__))
+    return mt_val, getattr(model_mod, spec[1]).from_dict(cfg_dict), cast(Callable[..., nn.Module], getattr(model_mod, spec[2]))
+
+
+def _collect_metadata_files(
+    model: nn.Module, *, raw_config: Mapping[str, Any] | None, tokenizer: TokenizerSaver | None, files: Mapping[str, bytes] | None
+) -> dict[str, bytes]:
+    out: dict[str, bytes] = {}
+    if raw_config is not None:
+        out["config.json"] = json.dumps(dict(raw_config), indent=2).encode("utf-8")
+    elif (cfg := getattr(model, "config", None)) is not None and is_dataclass(cfg) and not isinstance(cfg, type):
+        raw = {k: (str(v).removeprefix("torch.") if isinstance(v, torch.dtype) else v) for k, v in asdict(cfg).items()}
+        if "model_type" not in raw and (inferred := _CONFIG_MODEL_TYPES.get(type(cfg).__name__)) is not None:
+            raw["model_type"] = inferred
+        out["config.json"] = json.dumps(raw, indent=2).encode("utf-8")
+    if tokenizer is not None:
+        with tempfile.TemporaryDirectory(prefix="vxpu-tokenizer-") as tmp_tok:
+            tokenizer.save_pretrained(tmp_tok)
+            for root, _, filenames in os.walk(tmp_tok):
+                for fname in sorted(filenames):
+                    full = os.path.join(root, fname)
+                    with open(full, "rb") as f:
+                        out[os.path.relpath(full, tmp_tok).replace(os.sep, "/")] = f.read()
+    if files is not None:
+        out.update(files)
+    return {_validate_rel_path(k): v for k, v in out.items()}
+
+
+def _write_local_checkpoint(
+    out_dir: str, tensors: Mapping[str, torch.Tensor], metadata_files: Mapping[str, bytes], weights_rel: str, st_meta: dict[str, str],
+) -> SavedModel:
+    os.makedirs(out_dir, exist_ok=True)
+    for rel_path, content in metadata_files.items():
+        dest = os.path.join(out_dir, rel_path)
+        os.makedirs(os.path.dirname(dest) or out_dir, exist_ok=True)
+        with open(dest, "wb") as f:
+            f.write(content)
+    weights_path = os.path.join(out_dir, weights_rel)
+    os.makedirs(os.path.dirname(weights_path) or out_dir, exist_ok=True)
+    cast(Callable[..., None], getattr(importlib.import_module("safetensors.torch"), "save_file"))(
+        {name: t.cpu().contiguous() for name, t in tensors.items()}, weights_path, metadata=st_meta
+    )
+    return SavedModel(target=out_dir, save_source="safetensors", tensor_count=len(tensors), weights_bytes=os.path.getsize(weights_path))
+
+
+def load_pretrained(
+    model_id: str | os.PathLike[str], *, device: str | torch.device | None = None, dtype: torch.dtype | None = None,
+    session: PretrainedSession | None = None, revision: str | None = None,
+    raw_config: Mapping[str, Any] | None = None, generation_config: Mapping[str, Any] | None = None,
+) -> LoadedModel:
+    """Loads a pure-PyTorch model from a local directory, Hugging Face Hub repo, or modelstore artifact."""
+    is_local = _is_local_path(model_id)
+    raw_ref: str = os.fspath(model_id)
+    ref = os.path.expanduser(raw_ref) if is_local else raw_ref
+    if is_local and not os.path.isdir(ref):
+        raise FileNotFoundError(f"Checkpoint directory not found: {ref!r}")
+    repo_id, _, tag = ref.partition(":")
+    if not is_local and tag and revision is not None and tag != revision:
+        raise ValueError(f"Conflicting revisions in model_id {ref!r} and revision={revision!r}")
+    hub_rev = revision or (tag or None)
+    artifact = f"{ref}:{revision}" if (revision and not tag) else ref
+
+    cfg_dict, cfg_bytes, gen_dict, gen_bytes = _load_configs(
+        ref, is_local=is_local, repo_id=repo_id, revision=hub_rev, raw_config=raw_config, generation_config=generation_config
+    )
+    mt_val, typed_config, loader_fn = _resolve_model_loader(cfg_dict)
+    active_session = session or (_active_vxpu_session() if device is not None and torch.device(device).type == "vxpu" else None)
+    dev = torch.device(device) if device is not None else (torch.device(active_session.device) if active_session is not None else torch.device("cpu"))
+
+    weight_box: list[Mapping[str, torch.Tensor]] = []
+    if not is_local and active_session is not None and dev.type == torch.device(active_session.device).type:
+        try:
+            loaded_weights = active_session.load_model_weights(artifact)
+            if loaded_weights:
+                weight_box.append(loaded_weights)
+            del loaded_weights
+        except Exception as exc:
+            if not _is_modelstore_fallback_error(exc):
+                raise
+    if weight_box:
+        model = loader_fn(weight_box.pop(), config=typed_config, device=dev, dtype=dtype)
+        load_source: Literal["modelstore", "safetensors"] = "modelstore"
+    else:
+        local_dir = ref if is_local else str(cast(Any, importlib.import_module("huggingface_hub")).snapshot_download(
+            repo_id, revision=hub_rev, allow_patterns=["*.json", "*.safetensors"]
+        ))
+        model = loader_fn(local_dir, config=typed_config, device=dev, dtype=dtype)
+        load_source = "safetensors"
+    config_files: dict[str, bytes] = {"config.json": cfg_bytes}
+    if gen_bytes is not None:
+        config_files["generation_config.json"] = gen_bytes
+    return LoadedModel(
+        model=model, config=typed_config, raw_config=cfg_dict, generation_config=gen_dict,
+        model_type=mt_val, eos_token_ids=_collect_eos_ids(cfg_dict, gen_dict), load_source=load_source, config_files=config_files,
+    )
+
+
+def save_pretrained(
+    model: nn.Module, target: str | os.PathLike[str], *, session: PretrainedSession | None = None,
+    local_fallback_dir: str | os.PathLike[str] | None = None, raw_config: Mapping[str, Any] | None = None,
+    tokenizer: TokenizerSaver | None = None, files: Mapping[str, bytes] | None = None,
+    safetensors_metadata: Mapping[str, str] | None = None, annotations: Mapping[str, str] | None = None,
+    base_artifact: str = "", weights_filename: str = "model.safetensors",
+) -> SavedModel:
+    """Publishes a pure-PyTorch model to modelstore or writes local safetensors and metadata."""
+    weights_rel = _validate_rel_path(weights_filename)
+    metadata_files = _collect_metadata_files(model, raw_config=raw_config, tokenizer=tokenizer, files=files)
+    raw_state = model.state_dict(keep_vars=True)
+    export_tensors: dict[str, torch.Tensor] = {name: t.detach() for name, t in raw_state.items()}
+    text_obj = raw_config.get("text_config") if raw_config is not None else None
+    tied = (
+        bool(getattr(getattr(model, "config", None), "tie_word_embeddings", False))
+        or bool(raw_config.get("tie_word_embeddings", False) if raw_config is not None else False)
+        or (isinstance(text_obj, Mapping) and bool(cast(Mapping[str, Any], text_obj).get("tie_word_embeddings", False)))
+        or ("lm_head.weight" in raw_state and raw_state["lm_head.weight"] is raw_state.get("model.embed_tokens.weight"))
+    )
+    if tied:
+        export_tensors.pop("lm_head.weight", None)
+
+    st_meta: dict[str, str] = {"format": "pt", **(dict(safetensors_metadata) if safetensors_metadata else {})}
+    active_session = session or (_active_vxpu_session() if any(t.device.type == "vxpu" for t in export_tensors.values()) else None)
+    target_str: str = os.fspath(target)
+    if active_session is not None and not _is_local_path(target):
+        try:
+            saved = active_session.save_model_weights(
+                target_str, export_tensors, weights_filename=weights_rel, files=metadata_files,
+                safetensors_metadata=st_meta, annotations=annotations, base_artifact=base_artifact,
+            )
+            return SavedModel(
+                target=saved.artifact, save_source="modelstore", tensor_count=saved.tensor_count,
+                artifact=saved.artifact, commit=saved.commit, digest=saved.digest, weights_bytes=saved.weights_bytes,
+            )
+        except Exception as exc:
+            if not _is_modelstore_fallback_error(exc):
+                raise
+        fallback_str: str = os.fspath(local_fallback_dir) if local_fallback_dir is not None else ""
+        out_dir = os.path.expanduser(fallback_str) if fallback_str else tempfile.mkdtemp(prefix="vxpu-saved-model-")
+    else:
+        out_dir = os.path.expanduser(target_str)
+    return _write_local_checkpoint(out_dir, export_tensors, metadata_files, weights_rel, st_meta)
