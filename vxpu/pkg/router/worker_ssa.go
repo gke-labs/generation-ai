@@ -40,7 +40,8 @@ const (
 
 var (
 	// pureOps allowlists pure, deterministic, non-mutating ops. Unlisted ops and
-	// ops carrying an "out" kwarg act as mutation barriers.
+	// ops carrying an "out" kwarg act as mutation barriers. Self-registered rewrite
+	// rules add the pure ops they produce through ssaRewriteRule.pureOps.
 	pureOps = map[string]bool{
 		"aten._grouped_mm.default": true, "aten._softmax.default": true, "aten._to_copy.default": true,
 		"aten._unsafe_view.default": true, "aten.add.Scalar": true, "aten.add.Tensor": true,
@@ -63,10 +64,6 @@ var (
 		"aten.sum.dim_IntList": true, "aten.t.default": true, "aten.to.dtype": true,
 		"aten.to.dtype_layout": true, "aten.topk.default": true, "aten.transpose.int": true,
 		"aten.unsqueeze.default": true, "aten.view.default": true,
-		"vxpu.fp8_block_grouped_mm.default": true, "vxpu.fp8_block_indexed_matvec.default": true,
-		"vxpu.fp8_block_linear.default": true, "vxpu.fused_add_rmsnorm.default": true,
-		"vxpu.fused_qk_norm_rope.default": true, "vxpu.gqa_attention.default": true,
-		"vxpu.moe_topk_softmax.default": true,
 	}
 
 	// alwaysAliasOps lists pure ops that always share storage with arg 0 and never copy.
@@ -83,10 +80,15 @@ var (
 type ssaRewriteRule struct {
 	// name identifies this rewrite rule in trace summaries and diagnostics.
 	name string
+	// priority orders rule evaluation within each pass. Lower values run first, and name breaks ties.
+	priority int
 	// catalogOp names the kernel catalog op required on the target device, or empty.
 	catalogOp string
 	// opNames restricts match calls to listed ops, or empty for all pure ops.
 	opNames []string
+	// pureOps lists pure, deterministic, non-mutating ops produced by this rule.
+	// Registration adds each op to pureOps so the SSA engine treats it as pure without editing worker_ssa.go.
+	pureOps []string
 	// match inspects node and returns a candidate rewrite, or nil if unmatched.
 	match func(g *ssaGraph, node *ssaNode) *ssaRewrite
 	// matchBounded inspects node with an optional catalog max_rows bound when match is nil.

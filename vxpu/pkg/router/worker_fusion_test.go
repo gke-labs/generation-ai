@@ -973,3 +973,103 @@ func TestRewriteDefineFunction_PreservesWhileLoop(t *testing.T) {
 		t.Fatalf("forwarded while_loop op = %v, want %v", reqs[0].GetOps(), loopOp)
 	}
 }
+
+func TestRegisterRewriteRule(t *testing.T) {
+	noopMatch := func(*ssaGraph, *ssaNode) *ssaRewrite { return nil }
+	noopBounded := func(*ssaGraph, *ssaNode, int64, bool) *ssaRewrite { return nil }
+
+	t.Run("built-in rules self-register in deterministic order with pure ops", func(t *testing.T) {
+		wantNames := []string{
+			fp8BlockGroupedMMRuleName,
+			fp8BlockIndexedMatvecRuleName,
+			fp8BlockLinearRuleName,
+			fusedAddRMSNormRuleName,
+			fusedQKNormRopeRuleName,
+			gqaAttentionRuleName,
+			moeTopKSoftmaxRuleName,
+		}
+		gotNames := make([]string, len(defaultRewriteRules))
+		for i, r := range defaultRewriteRules {
+			gotNames[i] = r.name
+		}
+		if !slices.Equal(gotNames, wantNames) {
+			t.Fatalf("defaultRewriteRules = %v, want %v", gotNames, wantNames)
+		}
+		for _, op := range []string{
+			fp8BlockGroupedMMWorkerOp,
+			fp8BlockIndexedMatvecWorkerOp,
+			fp8BlockLinearWorkerOp,
+			fusedAddRMSNormWorkerOp,
+			fusedQKNormRopeWorkerOp,
+			gqaAttentionWorkerOp,
+			moeTopKSoftmaxWorkerOp,
+		} {
+			if !isPureOp(&pb.FunctionOp{Op: op}) {
+				t.Fatalf("expected self-registered op %q to be pure", op)
+			}
+		}
+	})
+
+	t.Run("ordering is independent of registration order and allowlists pure ops", func(t *testing.T) {
+		input := []ssaRewriteRule{
+			{name: "zeta", priority: 0, pureOps: []string{"vxpu.zeta.default"}, match: noopMatch},
+			{name: "alpha", priority: 10, catalogOp: "vxpu::alpha", pureOps: []string{"vxpu.shared.default"}, matchBounded: noopBounded},
+			{name: "beta", priority: 0, pureOps: []string{"vxpu.beta.default", "vxpu.shared.default"}, match: noopMatch},
+			{name: "early", priority: -5, match: noopMatch},
+		}
+		wantOrder := []string{"early", "beta", "zeta", "alpha"}
+
+		var forward, reverse []ssaRewriteRule
+		pureFwd, pureRev := make(map[string]bool), make(map[string]bool)
+		for _, r := range input {
+			forward = registerRewriteRuleInto(forward, pureFwd, r)
+		}
+		for i := len(input) - 1; i >= 0; i-- {
+			reverse = registerRewriteRuleInto(reverse, pureRev, input[i])
+		}
+
+		for label, got := range map[string][]ssaRewriteRule{"forward": forward, "reverse": reverse} {
+			names := make([]string, len(got))
+			for i, r := range got {
+				names[i] = r.name
+			}
+			if !slices.Equal(names, wantOrder) {
+				t.Fatalf("%s order = %v, want %v", label, names, wantOrder)
+			}
+		}
+		for _, op := range []string{"vxpu.zeta.default", "vxpu.beta.default", "vxpu.shared.default"} {
+			if !pureFwd[op] || !pureRev[op] {
+				t.Fatalf("pure op %q missing after registration (fwd=%v rev=%v)", op, pureFwd[op], pureRev[op])
+			}
+		}
+	})
+
+	t.Run("invalid registrations panic without mutating pure ops", func(t *testing.T) {
+		cases := []struct {
+			name  string
+			setup []ssaRewriteRule
+			rule  ssaRewriteRule
+		}{
+			{"empty name", nil, ssaRewriteRule{name: "  ", match: noopMatch}},
+			{"both match and matchBounded nil", nil, ssaRewriteRule{name: "bad"}},
+			{"both match and matchBounded set", nil, ssaRewriteRule{name: "both", catalogOp: "vxpu::both", match: noopMatch, matchBounded: noopBounded}},
+			{"matchBounded with empty catalogOp", nil, ssaRewriteRule{name: "bounded_no_catalog", catalogOp: " ", matchBounded: noopBounded}},
+			{"duplicate name", []ssaRewriteRule{{name: "dup", match: noopMatch}}, ssaRewriteRule{name: "dup", match: noopMatch}},
+			{"empty pure op after valid pure op", nil, ssaRewriteRule{name: "bad_pure", pureOps: []string{"vxpu.partial.default", " "}, match: noopMatch}},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				pure := make(map[string]bool)
+				defer func() {
+					if recover() == nil {
+						t.Fatalf("expected panic for %s", tc.name)
+					}
+					if len(pure) != 0 {
+						t.Fatalf("panicking registration mutated pure map: %v", pure)
+					}
+				}()
+				registerRewriteRuleInto(tc.setup, pure, tc.rule)
+			})
+		}
+	})
+}

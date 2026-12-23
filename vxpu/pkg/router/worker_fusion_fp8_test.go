@@ -141,7 +141,7 @@ func TestFP8CatalogAndDeviceGating(t *testing.T) {
 
 	fullCat := testFP8Catalog(fp8BlockLinearCatalogOp, fp8BlockIndexedMatvecCatalogOp, fp8BlockGroupedMMCatalogOp)
 	active := activeRewriteRulesForCatalog(fullCat, "cuda:0", defaultRewriteRules)
-	wantNames := []string{fp8BlockLinearRuleName, fp8BlockIndexedMatvecRuleName, fp8BlockGroupedMMRuleName}
+	wantNames := []string{fp8BlockGroupedMMRuleName, fp8BlockIndexedMatvecRuleName, fp8BlockLinearRuleName}
 	if len(active) != len(wantNames) {
 		t.Fatalf("active FP8 rules = %d, want %d", len(active), len(wantNames))
 	}
