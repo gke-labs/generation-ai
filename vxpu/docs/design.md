@@ -1108,6 +1108,16 @@ stores only the declared output tensors on success. When a caller sets
 `DefineFunctionRequest.compile`, the worker builds a straight-line FX
 `GraphModule` from the validated op graph and compiles it on the session's
 device with PyTorch Inductor on CUDA or CPU, or with OpenXLA on XLA/TPU. On
+CUDA GPUs with native FP8 Tensor Core support (compute capability 8.9 or newer),
+the worker also runs an executor-side FX rewrite pass (`vxpu/fx_rewrites/`)
+before Inductor compilation unless `VXPU_DISABLE_FX_REWRITES=1` is set. The pass
+matches pure-ATen 128x128 block-FP8 dequantization subgraphs feeding dense
+linear (`aten.mm` and `aten.addmm`), indexed or batched MoE matvec (`aten.bmm`),
+and grouped MoE matmul (`aten._grouped_mm`), and replaces them with internal
+`vxpu_exec::` custom ops backed by self-contained Triton FP8 kernels. That keeps
+client models on plain ATen ops while avoiding BF16 weight materialization and
+gathered expert copies on CUDA, and leaves CPU, TPU, XLA, and older GPUs
+untouched. On
 CUDA, the worker passes `prologue_fusion=True` in per-compile `torch.compile`
 options unless `TORCHINDUCTOR_PROLOGUE_FUSION` sets an explicit override. That
 folds dequantization into GEMM operand loads for logical quantized op graphs
@@ -1132,7 +1142,8 @@ calls. Non-CUDA workers ignore `"reduce-overhead"` and keep their standard
 compilation
 behavior. `TensorWorkerServicer` caches compiled op graphs across sessions in a
 bounded LRU cache keyed by device, effective Inductor `prologue_fusion` setting,
-whether Inductor CUDA graphs are enabled, and a canonical digest of the
+whether Inductor CUDA graphs are enabled, whether executor FX rewrites are
+enabled (along with `slot_meta` when enabled), and a canonical digest of the
 validated op graph. The digest excludes `session_id` and function `name` so
 sessions running identical graphs share one compiled callable. Each cached entry
 serializes its first cold invocation under a per-entry lock so concurrent

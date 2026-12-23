@@ -69,6 +69,7 @@ from torch.utils._python_dispatch import TorchDispatchMode
 
 from . import (
     aoti,
+    fx_rewrites,
     modelstore,
     mtls,
     plan,
@@ -4120,7 +4121,8 @@ def _compiled_graph_cache_key(
         else:
             raise TypeError(f"unsupported literal argument type {type(lit).__name__}")
 
-    update_str(_compile_backend_for_device(device))
+    backend_name = _compile_backend_for_device(device)
+    update_str(backend_name)
     prologue_fusion = _effective_inductor_prologue_fusion(
         device, _inductor_compile_options(device, fn.compile_mode)
     )
@@ -4128,6 +4130,20 @@ def _compiled_graph_cache_key(
         hasher.update(b"P1" if prologue_fusion else b"P0")
     if _uses_inductor_cudagraphs(device, fn.compile_mode):
         hasher.update(b"CG1")
+    if backend_name == "inductor" and fx_rewrites.fx_rewrites_enabled(device):
+        hasher.update(b"FXR1")
+        if fn.slot_meta:
+            hasher.update(b"SM1")
+            hasher.update(struct.pack("!Q", len(fn.slot_meta)))
+            for meta in fn.slot_meta:
+                if meta is None:
+                    hasher.update(b"0")
+                else:
+                    hasher.update(b"1")
+                    update_str(str(meta.dtype))
+                    hasher.update(struct.pack("!Q", len(meta.shape)))
+                    for dim in meta.shape:
+                        hasher.update(struct.pack("!Q", dim))
     hasher.update(struct.pack("!QQ", fn.num_inputs, len(fn.ops)))
     for op in fn.ops:
         update_str(op.op_name)
@@ -4232,6 +4248,10 @@ def _build_op_graph_module(fn: _CompiledFunction) -> _OpGraphModule:
                 nodes.append(graph.call_function(operator.getitem, args=(unpacked, offset)))
         else:
             nodes.append(node)
+    if fn.slot_meta:
+        for slot_idx, meta in enumerate(fn.slot_meta):
+            if meta is not None:
+                nodes[slot_idx].meta[fx_rewrites.SLOT_META_KEY] = (meta.shape, meta.dtype)
     graph.output(tuple(nodes[slot] for slot in fn.output_slots))
     graph.lint()
     return _OpGraphModule(torch.fx.GraphModule(torch.nn.Module(), graph))
@@ -4503,6 +4523,26 @@ def _compile_op_graph(
             torchtpu_runtime.initialize_cache(torchtpu_cache_dir)
             compiled = torchtpu_runtime.compile_module(module)
         else:
+            if fx_rewrites.fx_rewrites_enabled(device):
+                old_linecache_key = module.graph_linecache_key
+                rewritten = fx_rewrites.rewrite_op_graph(
+                    module.graph_module,
+                    device=device,
+                    slot_meta=fn.slot_meta,
+                )
+                if rewritten:
+                    if old_linecache_key:
+                        linecache.cache.pop(old_linecache_key, None)
+                    gm_code: object = getattr(module.graph_module.forward, "__code__", None)
+                    module.graph_linecache_key = (
+                        gm_code.co_filename if isinstance(gm_code, types.CodeType) else None
+                    )
+                    _LOG.debug(
+                        "DefineFunction applied %d executor FX rewrite(s) function=%s device=%s",
+                        rewritten,
+                        fn.name or "<unnamed>",
+                        device,
+                    )
             _configure_inductor_cache(inductor_cache_dir)
             compile_options = _inductor_compile_options(device, fn.compile_mode)
             if compile_options is not None:
