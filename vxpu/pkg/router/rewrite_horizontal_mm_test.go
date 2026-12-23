@@ -1,0 +1,533 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package router
+
+import (
+	"math"
+	"slices"
+	"testing"
+
+	"google.golang.org/protobuf/proto"
+
+	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
+)
+
+type hmmGraphBuilder struct {
+	dynMeta, boundMeta, opMeta []*pb.SlotMeta
+	boundH                     []uint64
+	ops                        []*pb.FunctionOp
+}
+
+func (b *hmmGraphBuilder) dynInput(dtype string, shape ...int64) uint32 {
+	slot := uint32(len(b.dynMeta))
+	b.dynMeta = append(b.dynMeta, testSlotMeta(dtype, shape...))
+	return slot
+}
+
+func (b *hmmGraphBuilder) boundInput(handle uint64, dtype string, shape ...int64) uint32 {
+	slot := uint32(len(b.dynMeta) + len(b.boundMeta))
+	b.boundH, b.boundMeta = append(b.boundH, handle), append(b.boundMeta, testSlotMeta(dtype, shape...))
+	return slot
+}
+
+func (b *hmmGraphBuilder) emit(op string, args []*pb.OpArg, kwargs []*pb.NamedOpArg, out *pb.SlotMeta, prov uint32) uint32 {
+	slot := uint32(len(b.dynMeta) + len(b.boundMeta) + len(b.opMeta))
+	b.ops = append(b.ops, &pb.FunctionOp{Op: op, Args: args, Kwargs: kwargs, ProvenanceId: prov})
+	b.opMeta = append(b.opMeta, out)
+	return slot
+}
+
+func (b *hmmGraphBuilder) relu(x uint32, dtype string, shape ...int64) uint32 {
+	return b.emit("aten.relu.default", []*pb.OpArg{slotArg(x)}, nil, testSlotMeta(dtype, shape...), 0)
+}
+
+func (b *hmmGraphBuilder) mm(x, w uint32, dtype string, m, n int64, prov uint32) uint32 {
+	return b.emit("aten.mm.default", []*pb.OpArg{slotArg(x), slotArg(w)}, nil, testSlotMeta(dtype, m, n), prov)
+}
+
+func (b *hmmGraphBuilder) mmRelu(x, w uint32, dtype string, m, n int64) uint32 {
+	return b.relu(b.mm(x, w, dtype, m, n, 0), dtype, m, n)
+}
+
+func (b *hmmGraphBuilder) build(outputs ...uint32) *pb.DefineFunctionRequest {
+	meta := slices.Concat(b.dynMeta, b.boundMeta, b.opMeta)
+	return &pb.DefineFunctionRequest{
+		SessionId: "sess-hmm", Name: "hmm_test", NumInputs: uint32(len(b.dynMeta)),
+		BoundInputHandles: slices.Clone(b.boundH), Ops: b.ops, OutputSlots: outputs, SlotMeta: meta,
+		Provenance: &pb.FunctionProvenance{Entries: []*pb.OpProvenance{{}, {}, {}}},
+	}
+}
+
+type testTensor struct {
+	shape []int64
+	data  []float64
+}
+
+func makeTestTensor(seed float64, shape ...int64) testTensor {
+	n := int64(1)
+	for _, d := range shape {
+		n *= d
+	}
+	data := make([]float64, n)
+	for i := range data {
+		data[i] = math.Sin(seed+float64(i)*0.37) * 1.5
+	}
+	return testTensor{shape: slices.Clone(shape), data: data}
+}
+
+func evalTestGraph(t *testing.T, req *pb.DefineFunctionRequest, inputs []testTensor) []testTensor {
+	t.Helper()
+	slots := make([]testTensor, len(inputs))
+	for i, in := range inputs {
+		slots[i] = testTensor{shape: slices.Clone(in.shape), data: slices.Clone(in.data)}
+	}
+	for opIdx, op := range req.GetOps() {
+		args := op.GetArgs()
+		switch op.GetOp() {
+		case "aten.view.default", "aten.reshape.default", "aten._unsafe_view.default",
+			"aten.alias.default", "aten.detach.default", "aten.contiguous.default":
+			src := slots[args[0].GetValueSlot()]
+			slots = append(slots, testTensor{shape: slices.Clone(req.GetSlotMeta()[len(slots)].GetShape()), data: slices.Clone(src.data)})
+		case "aten.t.default", "aten.transpose.int":
+			src := slots[args[0].GetValueSlot()]
+			r, c := src.shape[0], src.shape[1]
+			out := make([]float64, len(src.data))
+			for i := range r {
+				for j := range c {
+					out[j*r+i] = src.data[i*c+j]
+				}
+			}
+			slots = append(slots, testTensor{shape: []int64{c, r}, data: out})
+		case "aten.cat.default":
+			items, dim := args[0].GetSequenceVal().GetItems(), args[1].GetIntVal()
+			parts := make([]testTensor, len(items))
+			for i, it := range items {
+				parts[i] = slots[it.GetValueSlot()]
+			}
+			if dim == 0 {
+				var data []float64
+				var totalR int64
+				for _, p := range parts {
+					totalR += p.shape[0]
+					data = append(data, p.data...)
+				}
+				slots = append(slots, testTensor{shape: []int64{totalR, parts[0].shape[1]}, data: data})
+			} else {
+				m, totalC := parts[0].shape[0], int64(0)
+				for _, p := range parts {
+					totalC += p.shape[1]
+				}
+				data := make([]float64, m*totalC)
+				for r := range m {
+					col := int64(0)
+					for _, p := range parts {
+						copy(data[r*totalC+col:r*totalC+col+p.shape[1]], p.data[r*p.shape[1]:(r+1)*p.shape[1]])
+						col += p.shape[1]
+					}
+				}
+				slots = append(slots, testTensor{shape: []int64{m, totalC}, data: data})
+			}
+		case "aten.mm.default":
+			a, b := slots[args[0].GetValueSlot()], slots[args[1].GetValueSlot()]
+			m, k, n := a.shape[0], a.shape[1], b.shape[1]
+			out := make([]float64, m*n)
+			for i := range m {
+				for j := range n {
+					sum := 0.0
+					for p := range k {
+						sum += a.data[i*k+p] * b.data[p*n+j]
+					}
+					out[i*n+j] = sum
+				}
+			}
+			slots = append(slots, testTensor{shape: []int64{m, n}, data: out})
+		case "aten.split_with_sizes.default":
+			src, sizes := slots[args[0].GetValueSlot()], args[1].GetSequenceVal().GetItems()
+			if args[2].GetIntVal() != 1 || int(op.GetUnpackOutputs()) != len(sizes) {
+				t.Fatalf("op[%d] unexpected split_with_sizes", opIdx)
+			}
+			m, totalC, col := src.shape[0], src.shape[1], int64(0)
+			for _, szArg := range sizes {
+				sz := szArg.GetIntVal()
+				out := make([]float64, m*sz)
+				for r := range m {
+					copy(out[r*sz:(r+1)*sz], src.data[r*totalC+col:r*totalC+col+sz])
+				}
+				col += sz
+				slots = append(slots, testTensor{shape: []int64{m, sz}, data: out})
+			}
+		case "aten.slice.Tensor":
+			src := slots[args[0].GetValueSlot()]
+			start, end := args[2].GetIntVal(), args[3].GetIntVal()
+			m, c, sz := src.shape[0], src.shape[1], end-start
+			out := make([]float64, m*sz)
+			for r := range m {
+				copy(out[r*sz:(r+1)*sz], src.data[r*c+start:r*c+end])
+			}
+			slots = append(slots, testTensor{shape: []int64{m, sz}, data: out})
+		case "aten.copy_.default":
+			dst, src := slots[args[0].GetValueSlot()], slots[args[1].GetValueSlot()]
+			copy(dst.data, src.data)
+			slots = append(slots, dst)
+		case "aten.silu.default", "aten.relu.default":
+			src := slots[args[0].GetValueSlot()]
+			out := make([]float64, len(src.data))
+			for i, v := range src.data {
+				if op.GetOp() == "aten.silu.default" {
+					out[i] = v / (1.0 + math.Exp(-v))
+				} else {
+					out[i] = max(0.0, v)
+				}
+			}
+			slots = append(slots, testTensor{shape: slices.Clone(src.shape), data: out})
+		case "aten.mul.Tensor":
+			a, b := slots[args[0].GetValueSlot()], slots[args[1].GetValueSlot()]
+			out := make([]float64, len(a.data))
+			for i := range out {
+				out[i] = a.data[i] * b.data[i]
+			}
+			slots = append(slots, testTensor{shape: slices.Clone(a.shape), data: out})
+		default:
+			t.Fatalf("op[%d] unsupported test op %q", opIdx, op.GetOp())
+		}
+	}
+	outs := make([]testTensor, len(req.GetOutputSlots()))
+	for i, s := range req.GetOutputSlots() {
+		outs[i] = slots[s]
+	}
+	return outs
+}
+
+func assertGraphEquiv(t *testing.T, orig, rewritten *pb.DefineFunctionRequest, inputs []testTensor) {
+	t.Helper()
+	want, got := evalTestGraph(t, orig, inputs), evalTestGraph(t, rewritten, inputs)
+	if len(got) != len(want) {
+		t.Fatalf("output count = %d, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if !slices.Equal(got[i].shape, want[i].shape) {
+			t.Fatalf("output[%d] shape = %v, want %v", i, got[i].shape, want[i].shape)
+		}
+		for j := range want[i].data {
+			if diff := math.Abs(got[i].data[j] - want[i].data[j]); diff > 1e-11 {
+				t.Fatalf("output[%d][%d] = %g, want %g (diff %g)", i, j, got[i].data[j], want[i].data[j], diff)
+			}
+		}
+	}
+}
+
+func opNamesOf(req *pb.DefineFunctionRequest) []string {
+	names := make([]string, len(req.GetOps()))
+	for i, op := range req.GetOps() {
+		names[i] = op.GetOp()
+	}
+	return names
+}
+
+func TestRewriteHorizontalMM_QKVAndDeviceGating(t *testing.T) {
+	b := &hmmGraphBuilder{}
+	x := b.dynInput("bfloat16", 2, 4, 6)
+	wq := b.boundInput(101, "bfloat16", 8, 6)
+	wk := b.boundInput(102, "bfloat16", 4, 6)
+	wv := b.boundInput(103, "bfloat16", 5, 6)
+
+	xq := b.emit("aten.view.default", []*pb.OpArg{slotArg(x), intSeqArg(8, 6)}, nil, testSlotMeta("bfloat16", 8, 6), 0)
+	wqt := b.emit("aten.t.default", []*pb.OpArg{slotArg(wq)}, nil, testSlotMeta("bfloat16", 6, 8), 0)
+	q2d := b.mm(xq, wqt, "bfloat16", 8, 8, 1)
+	q3d := b.emit("aten.view.default", []*pb.OpArg{slotArg(q2d), intSeqArg(2, 4, 8)}, nil, testSlotMeta("bfloat16", 2, 4, 8), 0)
+
+	xk := b.emit("aten.reshape.default", []*pb.OpArg{slotArg(x), intSeqArg(8, 6)}, nil, testSlotMeta("bfloat16", 8, 6), 0)
+	wkt := b.emit("aten.t.default", []*pb.OpArg{slotArg(wk)}, nil, testSlotMeta("bfloat16", 6, 4), 0)
+	k2d := b.mm(xk, wkt, "bfloat16", 8, 4, 2)
+	// Boundary-crossing view across (M=8, N=4) and direct OutputSlots escape both work for M > 1 via contiguous.
+	kCross := b.emit("aten.view.default", []*pb.OpArg{slotArg(k2d), intSeqArg(4, 8)}, nil, testSlotMeta("bfloat16", 4, 8), 0)
+
+	xv := b.emit("aten._unsafe_view.default", []*pb.OpArg{slotArg(x), intSeqArg(8, 6)}, nil, testSlotMeta("bfloat16", 8, 6), 0)
+	wvt := b.emit("aten.t.default", []*pb.OpArg{slotArg(wv)}, nil, testSlotMeta("bfloat16", 6, 5), 0)
+	v2d := b.mm(xv, wvt, "bfloat16", 8, 5, 0)
+
+	req := b.build(q3d, kCross, v2d)
+	orig := proto.CloneOf(req)
+
+	for _, dev := range []string{"cuda:0", "cuda", "tpu", "xla:0"} {
+		got, summary := rewriteDefineFunctionForDevice(req, dev)
+		if !proto.Equal(req, orig) {
+			t.Fatalf("device %q mutated caller request", dev)
+		}
+		if len(summary) != 1 || summary[0].GetRule() != horizontalMMRuleName || summary[0].GetAppliedCount() != 1 {
+			t.Fatalf("device %q summary = %v, want [{%s 1}]", dev, summary, horizontalMMRuleName)
+		}
+		wantOps := []string{
+			"aten.view.default", "aten.cat.default", "aten.t.default", "aten.mm.default", "aten.split_with_sizes.default",
+			"aten.contiguous.default", "aten.contiguous.default", "aten.contiguous.default",
+			"aten.view.default", "aten.view.default",
+		}
+		if gotOps := opNamesOf(got); !slices.Equal(gotOps, wantOps) {
+			t.Fatalf("device %q ops = %v, want %v", dev, gotOps, wantOps)
+		}
+		if got.GetOps()[1].GetArgs()[1].GetIntVal() != 0 || got.GetOps()[1].GetProvenanceId() != 1 {
+			t.Fatalf("cat op = %v, want dim=0 prov=1", got.GetOps()[1])
+		}
+		if got.GetOps()[4].GetUnpackOutputs() != 3 || got.GetOps()[4].GetArgs()[2].GetIntVal() != 1 {
+			t.Fatalf("split op = %v, want unpack=3 dim=1", got.GetOps()[4])
+		}
+		assertGraphEquiv(t, orig, got, []testTensor{
+			makeTestTensor(1, 2, 4, 6), makeTestTensor(2, 8, 6), makeTestTensor(3, 4, 6), makeTestTensor(4, 5, 6),
+		})
+	}
+	for _, dev := range []string{"cpu", ""} {
+		if got, n := rewriteDefineFunction(req, dev); n != 0 || got != req {
+			t.Fatalf("device %q rewrites = %d, want 0", dev, n)
+		}
+	}
+}
+
+func TestRewriteHorizontalMM_Variants(t *testing.T) {
+	t.Run("m1_decode_omits_contiguous_and_allows_kv_cache_copy", func(t *testing.T) {
+		b := &hmmGraphBuilder{}
+		x, vCache := b.dynInput("bfloat16", 1, 6), b.dynInput("bfloat16", 1, 5)
+		wq, wv := b.boundInput(101, "bfloat16", 8, 6), b.boundInput(102, "bfloat16", 5, 6)
+		wqt := b.emit("aten.t.default", []*pb.OpArg{slotArg(wq)}, nil, testSlotMeta("bfloat16", 6, 8), 0)
+		wvt := b.emit("aten.t.default", []*pb.OpArg{slotArg(wv)}, nil, testSlotMeta("bfloat16", 6, 5), 0)
+		q := b.emit("aten.silu.default", []*pb.OpArg{slotArg(b.mm(x, wqt, "bfloat16", 1, 8, 1))}, nil, testSlotMeta("bfloat16", 1, 8), 0)
+		v := b.emit("aten.copy_.default", []*pb.OpArg{slotArg(vCache), slotArg(b.mm(x, wvt, "bfloat16", 1, 5, 2))}, nil, testSlotMeta("bfloat16", 1, 5), 0)
+
+		req := b.build(q, v)
+		got, n := rewriteDefineFunction(req, "cuda:0")
+		wantOps := []string{"aten.cat.default", "aten.t.default", "aten.mm.default", "aten.split_with_sizes.default", "aten.silu.default", "aten.copy_.default"}
+		if n != 1 || !slices.Equal(opNamesOf(got), wantOps) {
+			t.Fatalf("n=%d ops=%v, want %v", n, opNamesOf(got), wantOps)
+		}
+		assertGraphEquiv(t, req, got, []testTensor{
+			makeTestTensor(1, 1, 6), makeTestTensor(2, 1, 5), makeTestTensor(3, 8, 6), makeTestTensor(4, 5, 6),
+		})
+	})
+
+	t.Run("gate_up_swiglu_with_alias_and_transpose_int", func(t *testing.T) {
+		b := &hmmGraphBuilder{}
+		x := b.dynInput("float32", 4, 5)
+		wg, wu := b.boundInput(201, "float32", 7, 5), b.boundInput(202, "float32", 7, 5)
+		xa := b.emit("aten.alias.default", []*pb.OpArg{slotArg(x)}, nil, testSlotMeta("float32", 4, 5), 0)
+		wgt := b.emit("aten.t.default", []*pb.OpArg{slotArg(wg)}, nil, testSlotMeta("float32", 5, 7), 0)
+		act := b.emit("aten.silu.default", []*pb.OpArg{slotArg(b.mm(xa, wgt, "float32", 4, 7, 1))}, nil, testSlotMeta("float32", 4, 7), 0)
+		wut := b.emit("aten.transpose.int", []*pb.OpArg{slotArg(wu), intArg(0), intArg(1)}, nil, testSlotMeta("float32", 5, 7), 0)
+		up := b.mm(x, wut, "float32", 4, 7, 2)
+		out := b.emit("aten.mul.Tensor", []*pb.OpArg{slotArg(act), slotArg(up)}, nil, testSlotMeta("float32", 4, 7), 0)
+
+		req := b.build(out)
+		got, n := rewriteDefineFunction(req, "cuda:0")
+		wantOps := []string{
+			"aten.cat.default", "aten.t.default", "aten.mm.default", "aten.split_with_sizes.default",
+			"aten.contiguous.default", "aten.contiguous.default", "aten.silu.default", "aten.mul.Tensor",
+		}
+		if n != 1 || !slices.Equal(opNamesOf(got), wantOps) || got.GetOps()[2].GetArgs()[0].GetValueSlot() != 0 {
+			t.Fatalf("n=%d ops=%v, want %v reading slot 0", n, opNamesOf(got), wantOps)
+		}
+		assertGraphEquiv(t, req, got, []testTensor{makeTestTensor(5, 4, 5), makeTestTensor(6, 7, 5), makeTestTensor(7, 7, 5)})
+	})
+
+	t.Run("non_transposed_and_mixed_bound_weights_use_cat_dim1", func(t *testing.T) {
+		for _, mixed := range []bool{false, true} {
+			b := &hmmGraphBuilder{}
+			x := b.dynInput("float32", 3, 4)
+			var w0, w1 uint32
+			if mixed {
+				raw0 := b.boundInput(301, "float32", 5, 4)
+				w1 = b.boundInput(302, "float32", 4, 6)
+				w0 = b.emit("aten.t.default", []*pb.OpArg{slotArg(raw0)}, nil, testSlotMeta("float32", 4, 5), 0)
+			} else {
+				w0, w1 = b.boundInput(301, "float32", 4, 5), b.boundInput(302, "float32", 4, 6)
+			}
+			req := b.build(b.mm(x, w0, "float32", 3, 5, 1), b.mm(x, w1, "float32", 3, 6, 2))
+			got, n := rewriteDefineFunction(req, "tpu:0")
+			wantOps := []string{"aten.cat.default", "aten.mm.default", "aten.split_with_sizes.default", "aten.contiguous.default", "aten.contiguous.default"}
+			catIdx := 0
+			if mixed {
+				wantOps, catIdx = append([]string{"aten.t.default"}, wantOps...), 1
+			}
+			if n != 1 || !slices.Equal(opNamesOf(got), wantOps) || got.GetOps()[catIdx].GetArgs()[1].GetIntVal() != 1 {
+				t.Fatalf("mixed=%v n=%d ops=%v, want %v with cat dim=1", mixed, n, opNamesOf(got), wantOps)
+			}
+			in := []testTensor{makeTestTensor(8, 3, 4), makeTestTensor(9, 4, 5), makeTestTensor(10, 4, 6)}
+			if mixed {
+				in[1] = makeTestTensor(9, 5, 4)
+			}
+			assertGraphEquiv(t, req, got, in)
+		}
+	})
+
+	t.Run("anchor_conflict_and_dynamic_sibling_skip", func(t *testing.T) {
+		b := &hmmGraphBuilder{}
+		x, wDyn := b.dynInput("float32", 3, 4), b.dynInput("float32", 4, 5)
+		wBig := b.boundInput(401, "float32", 4, 9)
+		yDyn := b.mm(x, wDyn, "float32", 3, 5, 0)
+		w0 := b.emit("aten.slice.Tensor", []*pb.OpArg{slotArg(wBig), intArg(1), intArg(0), intArg(3)}, nil, testSlotMeta("float32", 4, 3), 0)
+		r0 := b.mmRelu(x, w0, "float32", 3, 3)
+		w1 := b.emit("aten.slice.Tensor", []*pb.OpArg{slotArg(wBig), intArg(1), intArg(3), intArg(6)}, nil, testSlotMeta("float32", 4, 3), 0)
+		w2 := b.emit("aten.slice.Tensor", []*pb.OpArg{slotArg(wBig), intArg(1), intArg(6), intArg(9)}, nil, testSlotMeta("float32", 4, 3), 0)
+		req := b.build(yDyn, r0, b.mm(x, w1, "float32", 3, 3, 2), b.mm(x, w2, "float32", 3, 3, 2))
+		got, n := rewriteDefineFunction(req, "cuda:0")
+		if n != 1 {
+			t.Fatalf("rewrites = %d, want 1", n)
+		}
+		assertGraphEquiv(t, req, got, []testTensor{makeTestTensor(11, 3, 4), makeTestTensor(12, 4, 5), makeTestTensor(13, 4, 9)})
+	})
+
+	t.Run("unrelated_earlier_barrier_allows_hoisted_bound_transpose", func(t *testing.T) {
+		b := &hmmGraphBuilder{}
+		x, kv := b.dynInput("bfloat16", 1, 6), b.dynInput("bfloat16", 1, 6)
+		w0, w1 := b.boundInput(601, "bfloat16", 8, 6), b.boundInput(602, "bfloat16", 8, 6)
+		w0t := b.emit("aten.t.default", []*pb.OpArg{slotArg(w0)}, nil, testSlotMeta("bfloat16", 6, 8), 0)
+		w1t := b.emit("aten.t.default", []*pb.OpArg{slotArg(w1)}, nil, testSlotMeta("bfloat16", 6, 8), 0)
+		_ = b.emit("aten.add_.Tensor", []*pb.OpArg{slotArg(kv), slotArg(x)}, nil, testSlotMeta("bfloat16", 1, 6), 0)
+		got, n := rewriteDefineFunction(b.build(b.mmRelu(x, w0t, "bfloat16", 1, 8), b.mmRelu(x, w1t, "bfloat16", 1, 8)), "cuda:0")
+		wantOps := []string{"aten.add_.Tensor", "aten.cat.default", "aten.t.default", "aten.mm.default", "aten.split_with_sizes.default", "aten.relu.default", "aten.relu.default"}
+		if n != 1 || !slices.Equal(opNamesOf(got), wantOps) {
+			t.Fatalf("n=%d ops=%v, want %v", n, opNamesOf(got), wantOps)
+		}
+	})
+}
+
+func makeBoundPair(dtype string, m, k, n int64) (*hmmGraphBuilder, uint32, uint32, uint32) {
+	b := &hmmGraphBuilder{}
+	return b, b.dynInput(dtype, m, k), b.boundInput(1, dtype, k, n), b.boundInput(2, dtype, k, n)
+}
+
+func TestRewriteHorizontalMM_SoundRejections(t *testing.T) {
+	cases := []struct {
+		name  string
+		build func() *pb.DefineFunctionRequest
+	}{
+		{"dynamic weights only", func() *pb.DefineFunctionRequest {
+			b := &hmmGraphBuilder{}
+			x, w0, w1 := b.dynInput("bfloat16", 4, 6), b.dynInput("bfloat16", 6, 8), b.dynInput("bfloat16", 6, 8)
+			return b.build(b.mm(x, w0, "bfloat16", 4, 8, 0), b.mm(x, w1, "bfloat16", 4, 8, 0))
+		}},
+		{"zero-row matmul m == 0", func() *pb.DefineFunctionRequest {
+			b, x, w0, w1 := makeBoundPair("bfloat16", 0, 6, 8)
+			return b.build(b.mmRelu(x, w0, "bfloat16", 0, 8), b.mmRelu(x, w1, "bfloat16", 0, 8))
+		}},
+		{"non-foldable weight op", func() *pb.DefineFunctionRequest {
+			b, x, w0, w1 := makeBoundPair("bfloat16", 4, 6, 8)
+			s := b.boundInput(3, "bfloat16", 6, 8)
+			w0s := b.emit("aten.mul.Tensor", []*pb.OpArg{slotArg(w0), slotArg(s)}, nil, testSlotMeta("bfloat16", 6, 8), 0)
+			return b.build(b.mm(x, w0s, "bfloat16", 4, 8, 0), b.mm(x, w1, "bfloat16", 4, 8, 0))
+		}},
+		{"mismatched dtypes", func() *pb.DefineFunctionRequest {
+			b := &hmmGraphBuilder{}
+			x := b.dynInput("bfloat16", 4, 6)
+			w0, w1 := b.boundInput(1, "bfloat16", 6, 8), b.boundInput(2, "float32", 6, 8)
+			x32 := b.emit("aten.to.dtype", []*pb.OpArg{slotArg(x), dtypeArg("float32")}, nil, testSlotMeta("float32", 4, 6), 0)
+			return b.build(b.mm(x, w0, "bfloat16", 4, 8, 0), b.mm(x32, w1, "float32", 4, 8, 0))
+		}},
+		{"non-float integer dtype", func() *pb.DefineFunctionRequest {
+			b, x, w0, w1 := makeBoundPair("int64", 4, 6, 8)
+			return b.build(b.mm(x, w0, "int64", 4, 8, 0), b.mm(x, w1, "int64", 4, 8, 0))
+		}},
+		{"mismatched reshaped 2D dimensions from same base", func() *pb.DefineFunctionRequest {
+			b := &hmmGraphBuilder{}
+			x := b.dynInput("bfloat16", 4, 2, 4)
+			w0, w1 := b.boundInput(1, "bfloat16", 4, 6), b.boundInput(2, "bfloat16", 8, 6)
+			x0 := b.emit("aten.view.default", []*pb.OpArg{slotArg(x), intSeqArg(8, 4)}, nil, testSlotMeta("bfloat16", 8, 4), 0)
+			x1 := b.emit("aten.view.default", []*pb.OpArg{slotArg(x), intSeqArg(4, 8)}, nil, testSlotMeta("bfloat16", 4, 8), 0)
+			return b.build(b.mm(x0, w0, "bfloat16", 8, 6, 0), b.mm(x1, w1, "bfloat16", 4, 6, 0))
+		}},
+		{"activation _reshape_alias with transposed stride is not peeled", func() *pb.DefineFunctionRequest {
+			b, x, w0, w1 := makeBoundPair("bfloat16", 4, 4, 6)
+			xt := b.emit("aten._reshape_alias.default", []*pb.OpArg{slotArg(x), intSeqArg(4, 4), intSeqArg(1, 4)}, nil, testSlotMeta("bfloat16", 4, 4), 0)
+			return b.build(b.mm(x, w0, "bfloat16", 4, 6, 0), b.mm(xt, w1, "bfloat16", 4, 6, 0))
+		}},
+		{"distinct slices of same activation are not shared", func() *pb.DefineFunctionRequest {
+			b := &hmmGraphBuilder{}
+			x := b.dynInput("bfloat16", 8, 4)
+			w0, w1 := b.boundInput(1, "bfloat16", 4, 6), b.boundInput(2, "bfloat16", 4, 6)
+			x0 := b.emit("aten.slice.Tensor", []*pb.OpArg{slotArg(x), intArg(0), intArg(0), intArg(4)}, nil, testSlotMeta("bfloat16", 4, 4), 0)
+			x1 := b.emit("aten.slice.Tensor", []*pb.OpArg{slotArg(x), intArg(0), intArg(4), intArg(8)}, nil, testSlotMeta("bfloat16", 4, 4), 0)
+			return b.build(b.mm(x0, w0, "bfloat16", 4, 6, 0), b.mm(x1, w1, "bfloat16", 4, 6, 0))
+		}},
+		{"barrier between sibling mm ops", func() *pb.DefineFunctionRequest {
+			b := &hmmGraphBuilder{}
+			x, kv := b.dynInput("bfloat16", 4, 6), b.dynInput("bfloat16", 4, 6)
+			w0, w1 := b.boundInput(1, "bfloat16", 6, 8), b.boundInput(2, "bfloat16", 6, 8)
+			y0 := b.mm(x, w0, "bfloat16", 4, 8, 0)
+			_ = b.emit("aten.add_.Tensor", []*pb.OpArg{slotArg(kv), slotArg(x)}, nil, testSlotMeta("bfloat16", 4, 6), 0)
+			return b.build(y0, b.mm(x, w1, "bfloat16", 4, 8, 0))
+		}},
+		{"dependent mm chain mm2 consumes mm1", func() *pb.DefineFunctionRequest {
+			b, x, w0, w1 := makeBoundPair("bfloat16", 4, 4, 4)
+			y0 := b.mm(x, w0, "bfloat16", 4, 4, 0)
+			return b.build(y0, b.mm(y0, w1, "bfloat16", 4, 4, 0))
+		}},
+		{"mutated bound weight via self kwarg and to.dtype", func() *pb.DefineFunctionRequest {
+			b, x, w0, w1 := makeBoundPair("bfloat16", 4, 6, 8)
+			y0, y1 := b.mm(x, w0, "bfloat16", 4, 8, 0), b.mm(x, w1, "bfloat16", 4, 8, 0)
+			// Advisory slot_meta claims float32, yet isMayAliasOp still links aten.to.dtype to w0.
+			w0Cast := b.emit("aten.to.dtype", nil, []*pb.NamedOpArg{kwArg("self", slotArg(w0)), kwArg("dtype", dtypeArg("bfloat16"))}, testSlotMeta("float32", 6, 8), 0)
+			_ = b.emit("aten.zero_.default", []*pb.OpArg{slotArg(w0Cast)}, nil, testSlotMeta("float32", 6, 8), 0)
+			return b.build(y0, y1)
+		}},
+		{"mutated bound weight via duplicate handle and out kwarg", func() *pb.DefineFunctionRequest {
+			b := &hmmGraphBuilder{}
+			x := b.dynInput("bfloat16", 4, 6)
+			w0, w1, w0Dup := b.boundInput(42, "bfloat16", 6, 8), b.boundInput(43, "bfloat16", 6, 8), b.boundInput(42, "bfloat16", 6, 8)
+			y0, y1 := b.mm(x, w0, "bfloat16", 4, 8, 0), b.mm(x, w1, "bfloat16", 4, 8, 0)
+			_ = b.emit("aten.add.Tensor", []*pb.OpArg{slotArg(w1), slotArg(w1)}, []*pb.NamedOpArg{kwArg("out", slotArg(w0Dup))}, testSlotMeta("bfloat16", 6, 8), 0)
+			return b.build(y0, y1)
+		}},
+		{"m1 escaping aliased mm output in OutputSlots", func() *pb.DefineFunctionRequest {
+			b, x, w0, w1 := makeBoundPair("bfloat16", 1, 6, 8)
+			y0 := b.mm(x, w0, "bfloat16", 1, 8, 0)
+			v0 := b.emit("aten.view.default", []*pb.OpArg{slotArg(y0), intSeqArg(1, 1, 8)}, nil, testSlotMeta("bfloat16", 1, 1, 8), 0)
+			return b.build(v0, b.mmRelu(x, w1, "bfloat16", 1, 8))
+		}},
+		{"m1 as_strided on mm output", func() *pb.DefineFunctionRequest {
+			b, x, w0, w1 := makeBoundPair("bfloat16", 1, 6, 8)
+			y0 := b.mm(x, w0, "bfloat16", 1, 8, 0)
+			s0 := b.emit("aten.as_strided.default", []*pb.OpArg{slotArg(y0), intSeqArg(1, 8), intSeqArg(8, 1)}, nil, testSlotMeta("bfloat16", 1, 8), 0)
+			return b.build(b.relu(s0, "bfloat16", 1, 8), b.mmRelu(x, w1, "bfloat16", 1, 8))
+		}},
+		{"m1 in-place mutation of mm output", func() *pb.DefineFunctionRequest {
+			b, x, w0, w1 := makeBoundPair("bfloat16", 1, 6, 8)
+			y0 := b.mm(x, w0, "bfloat16", 1, 8, 0)
+			v0 := b.emit("aten.view.default", []*pb.OpArg{slotArg(y0), intSeqArg(1, 1, 8)}, nil, testSlotMeta("bfloat16", 1, 1, 8), 0)
+			m0 := b.emit("aten.copy_.default", []*pb.OpArg{slotArg(v0), slotArg(v0)}, nil, testSlotMeta("bfloat16", 1, 1, 8), 0)
+			return b.build(b.relu(m0, "bfloat16", 1, 1, 8), b.mmRelu(x, w1, "bfloat16", 1, 8))
+		}},
+		{"function containing a WhileLoopOp", func() *pb.DefineFunctionRequest {
+			b, x, w0, w1 := makeBoundPair("bfloat16", 4, 6, 8)
+			y0, y1 := b.mm(x, w0, "bfloat16", 4, 8, 0), b.mm(x, w1, "bfloat16", 4, 8, 0)
+			loopOut := uint32(len(b.dynMeta) + len(b.boundMeta) + len(b.opMeta))
+			b.ops = append(b.ops, &pb.FunctionOp{
+				WhileLoop: &pb.WhileLoopOp{
+					CarriedSlots: []uint32{y0},
+					Cond:         &pb.FunctionSubgraph{NumInputs: 1, OutputSlots: []uint32{0}, SlotMeta: []*pb.SlotMeta{testSlotMeta("bool")}},
+					Body:         &pb.FunctionSubgraph{NumInputs: 1, OutputSlots: []uint32{0}, SlotMeta: []*pb.SlotMeta{testSlotMeta("bfloat16", 4, 8)}},
+				},
+			})
+			b.opMeta = append(b.opMeta, testSlotMeta("bfloat16", 4, 8))
+			return b.build(loopOut, y1)
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := tc.build()
+			orig := proto.CloneOf(req)
+			got, n := rewriteDefineFunction(req, "cuda:0")
+			if n != 0 || got != req || !proto.Equal(got, orig) {
+				t.Fatalf("expected no rewrite, got n=%d ops=%v", n, opNamesOf(got))
+			}
+		})
+	}
+}

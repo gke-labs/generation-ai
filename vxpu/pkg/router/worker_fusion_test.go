@@ -995,6 +995,7 @@ func TestRegisterRewriteRule(t *testing.T) {
 			fusedQKNormRopeRuleName,
 			gqaAttentionRuleName,
 			moeTopKSoftmaxRuleName,
+			horizontalMMRuleName,
 		}
 		gotNames := make([]string, len(defaultRewriteRules))
 		for i, r := range defaultRewriteRules {
@@ -1063,6 +1064,7 @@ func TestRegisterRewriteRule(t *testing.T) {
 			{"both match and matchBounded set", nil, ssaRewriteRule{name: "both", catalogOp: "vxpu::both", match: noopMatch, matchBounded: noopBounded}},
 			{"matchBounded with empty catalogOp", nil, ssaRewriteRule{name: "bounded_no_catalog", catalogOp: " ", matchBounded: noopBounded}},
 			{"duplicate name", []ssaRewriteRule{{name: "dup", match: noopMatch}}, ssaRewriteRule{name: "dup", match: noopMatch}},
+			{"empty device", nil, ssaRewriteRule{name: "bad_device", devices: []string{"cuda", " "}, match: noopMatch}},
 			{"empty pure op after valid pure op", nil, ssaRewriteRule{name: "bad_pure", pureOps: []string{"vxpu.partial.default", " "}, match: noopMatch}},
 		}
 		for _, tc := range cases {

@@ -141,13 +141,19 @@ func TestFP8CatalogAndDeviceGating(t *testing.T) {
 
 	fullCat := testFP8Catalog(fp8BlockLinearCatalogOp, fp8BlockIndexedMatvecCatalogOp, fp8BlockGroupedMMCatalogOp)
 	active := activeRewriteRulesForCatalog(fullCat, "cuda:0", defaultRewriteRules)
+	var activeCatalog []string
+	for _, r := range active {
+		if r.catalogOp != "" {
+			activeCatalog = append(activeCatalog, r.name)
+		}
+	}
 	wantNames := []string{fp8BlockGroupedMMRuleName, fp8BlockIndexedMatvecRuleName, fp8BlockLinearRuleName}
-	if len(active) != len(wantNames) {
-		t.Fatalf("active FP8 rules = %d, want %d", len(active), len(wantNames))
+	if len(activeCatalog) != len(wantNames) {
+		t.Fatalf("active FP8 rules = %v, want %v", activeCatalog, wantNames)
 	}
 	for i, want := range wantNames {
-		if active[i].name != want {
-			t.Fatalf("active[%d].name = %q, want %q", i, active[i].name, want)
+		if activeCatalog[i] != want {
+			t.Fatalf("activeCatalog[%d] = %q, want %q", i, activeCatalog[i], want)
 		}
 	}
 	if _, summary := rewriteDefineFunctionWithRuleSummary(req, active); len(summary) != 1 || summary[0].GetRule() != fp8BlockLinearRuleName || summary[0].GetAppliedCount() != 1 {

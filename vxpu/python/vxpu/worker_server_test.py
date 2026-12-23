@@ -3494,6 +3494,145 @@ class TestWorkerServicerGRPC(unittest.TestCase):
         self.assertTrue(chain_res.read_only)
         self.assertEqual(chain_res.tensor.untyped_storage().data_ptr(), chain_src.untyped_storage().data_ptr())
 
+    def test_define_function_horizontal_mm_split_contiguous_and_views(self) -> None:
+        def slot(idx: int) -> worker_pb2.OpArg:
+            return worker_pb2.OpArg(value_slot=idx)
+
+        def int_list(vals: Sequence[int]) -> worker_pb2.OpArg:
+            return worker_pb2.OpArg(
+                sequence_val=worker_pb2.OpArgList(items=[worker_pb2.OpArg(int_val=v) for v in vals])
+            )
+
+        def slot_list(vals: Sequence[int]) -> worker_pb2.OpArg:
+            return worker_pb2.OpArg(sequence_val=worker_pb2.OpArgList(items=[slot(v) for v in vals]))
+
+        def fn_op(
+            op: str, *args: worker_pb2.OpArg, unpack_outputs: int = 0
+        ) -> worker_pb2.FunctionOp:
+            return worker_pb2.FunctionOp(op=op, args=list(args), unpack_outputs=unpack_outputs)
+
+        device = torch.device("cpu")
+        gen = torch.Generator().manual_seed(0)
+        wq = torch.randn((8, 6), generator=gen, dtype=torch.float32)
+        wk = torch.randn((4, 6), generator=gen, dtype=torch.float32)
+        wv = torch.randn((5, 6), generator=gen, dtype=torch.float32)
+
+        # 1. M = 8 (B = 2, S = 4): cat -> t -> mm -> split_with_sizes -> contiguous
+        # supports normal (2, 4, N) and boundary-crossing views in both eager and compiled modes.
+        x8 = torch.randn((2, 4, 6), generator=gen, dtype=torch.float32)
+        x8_2d = x8.view(8, 6)
+        want_q8 = torch.mm(x8_2d, wq.t()).view(2, 4, 8)
+        want_k8 = torch.mm(x8_2d, wk.t()).view(4, 8)
+        want_v8 = torch.mm(x8_2d, wv.t()).view(-1)
+        m8_ops = [
+            fn_op("aten.view.default", slot(0), int_list([8, 6])),  # 4
+            fn_op("aten.cat.default", slot_list([1, 2, 3]), worker_pb2.OpArg(int_val=0)),  # 5
+            fn_op("aten.t.default", slot(5)),  # 6
+            fn_op("aten.mm.default", slot(4), slot(6)),  # 7
+            fn_op(
+                "aten.split_with_sizes.default",
+                slot(7),
+                int_list([8, 4, 5]),
+                worker_pb2.OpArg(int_val=1),
+                unpack_outputs=3,
+            ),  # 8, 9, 10
+            fn_op("aten.contiguous.default", slot(8)),  # 11
+            fn_op("aten.contiguous.default", slot(9)),  # 12
+            fn_op("aten.contiguous.default", slot(10)),  # 13
+            fn_op("aten.view.default", slot(11), int_list([2, 4, 8])),  # 14
+            fn_op("aten.view.default", slot(12), int_list([4, 8])),  # 15
+            fn_op("aten.view.default", slot(13), int_list([-1])),  # 16
+        ]
+        m8_inputs = [
+            worker_memory.ResidentTensor(x8),
+            worker_memory.ResidentTensor(wq, read_only=True),
+            worker_memory.ResidentTensor(wk, read_only=True),
+            worker_memory.ResidentTensor(wv, read_only=True),
+        ]
+        for do_compile in (False, True):
+            fn = worker_server.compile_function(
+                worker_pb2.DefineFunctionRequest(
+                    session_id="hmm-test",
+                    name=f"hmm_m8_{int(do_compile)}",
+                    num_inputs=1,
+                    bound_input_handles=[101, 102, 103],
+                    ops=m8_ops,
+                    output_slots=[14, 15, 16],
+                    compile=do_compile,
+                ),
+                device,
+            )
+            with self.assertNoLogs("vxpu.worker_server", level="WARNING"):
+                outs = fn.execute(m8_inputs)
+            for out, want in zip(outs, (want_q8, want_k8, want_v8), strict=True):
+                self.assertTrue(out.tensor.is_contiguous())
+                self.assertEqual(list(out.tensor.shape), list(want.shape))
+                torch.testing.assert_close(out.tensor, want)
+
+        # Without aten.contiguous.default, boundary-crossing view on M = 8 split fails eagerly.
+        fn_uncontig = worker_server.compile_function(
+            worker_pb2.DefineFunctionRequest(
+                session_id="hmm-test",
+                name="hmm_m8_uncontig",
+                num_inputs=1,
+                bound_input_handles=[101, 102, 103],
+                ops=[*m8_ops[:5], fn_op("aten.view.default", slot(9), int_list([4, 8]))],
+                output_slots=[11],
+                compile=False,
+            ),
+            device,
+        )
+        with self.assertRaises(RuntimeError):
+            fn_uncontig.execute(m8_inputs)
+
+        # 2. M = 1 (single-token decode): split_with_sizes outputs are contiguous without
+        # aten.contiguous.default and feed downstream views and activations directly.
+        x1 = torch.randn((1, 1, 6), generator=gen, dtype=torch.float32)
+        x1_2d = x1.view(1, 6)
+        want_q1 = torch.nn.functional.silu(torch.mm(x1_2d, wq.t()).view(1, 1, 8))
+        want_k1 = torch.relu(torch.mm(x1_2d, wk.t()).view(-1))
+        m1_ops = [
+            fn_op("aten.view.default", slot(0), int_list([1, 6])),  # 3
+            fn_op("aten.cat.default", slot_list([1, 2]), worker_pb2.OpArg(int_val=0)),  # 4
+            fn_op("aten.t.default", slot(4)),  # 5
+            fn_op("aten.mm.default", slot(3), slot(5)),  # 6
+            fn_op(
+                "aten.split_with_sizes.default",
+                slot(6),
+                int_list([8, 4]),
+                worker_pb2.OpArg(int_val=1),
+                unpack_outputs=2,
+            ),  # 7, 8
+            fn_op("aten.view.default", slot(7), int_list([1, 1, 8])),  # 9
+            fn_op("aten.silu.default", slot(9)),  # 10
+            fn_op("aten.view.default", slot(8), int_list([-1])),  # 11
+            fn_op("aten.relu.default", slot(11)),  # 12
+        ]
+        m1_inputs = [
+            worker_memory.ResidentTensor(x1),
+            worker_memory.ResidentTensor(wq, read_only=True),
+            worker_memory.ResidentTensor(wk, read_only=True),
+        ]
+        for do_compile in (False, True):
+            fn = worker_server.compile_function(
+                worker_pb2.DefineFunctionRequest(
+                    session_id="hmm-test",
+                    name=f"hmm_m1_{int(do_compile)}",
+                    num_inputs=1,
+                    bound_input_handles=[101, 102],
+                    ops=m1_ops,
+                    output_slots=[10, 12],
+                    compile=do_compile,
+                ),
+                device,
+            )
+            with self.assertNoLogs("vxpu.worker_server", level="WARNING"):
+                outs = fn.execute(m1_inputs)
+            for out, want in zip(outs, (want_q1, want_k1), strict=True):
+                self.assertTrue(out.tensor.is_contiguous())
+                self.assertEqual(list(out.tensor.shape), list(want.shape))
+                torch.testing.assert_close(out.tensor, want)
+
     def test_define_function_compiled_graph_cache_cross_session_lru_and_fallback(self) -> None:
         def define_scale(
             stub: worker_pb2_grpc.TensorWorkerStub,
