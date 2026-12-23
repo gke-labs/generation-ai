@@ -23,6 +23,7 @@ from collections.abc import Callable, Iterable, Sequence
 import dataclasses
 import fnmatch
 import importlib
+import importlib.metadata
 import importlib.util
 import logging
 import math
@@ -242,6 +243,55 @@ def compile_module(module: torch.nn.Module) -> Callable[..., Any]:
     """Compiles module for TPU execution using PyTorch's openxla backend."""
     _import_torch_xla()
     return torch.compile(module, backend="openxla")
+
+
+def target_identity() -> str:
+    """Returns a stable target description for OpenXLA persistent cache keys without eager imports."""
+    from . import plan
+
+    parts: list[str] = ["openxla"]
+    xla_mod = sys.modules.get("torch_xla")
+    xla_ver = getattr(xla_mod, "__version__", "") if xla_mod is not None else ""
+    if not xla_ver:
+        try:
+            xla_ver = importlib.metadata.version("torch_xla")
+        except Exception:
+            xla_ver = ""
+    if xla_ver:
+        parts.append(f"torch_xla={xla_ver}")
+    try:
+        parts.append(f"libtpu={importlib.metadata.version('libtpu')}")
+    except Exception:
+        pass
+    if xla_mod is not None:
+        try:
+            tpu_ver = getattr(getattr(xla_mod, "tpu", None), "version", None)
+            if callable(tpu_ver) and (tv := tpu_ver()):
+                parts.append(f"tpu={tv}")
+        except Exception:
+            pass
+    xr = sys.modules.get("torch_xla.runtime")
+    if xr is not None:
+        try:
+            for label, attr in (("device", "device_type"), ("chips", "global_runtime_device_count")):
+                fn = getattr(xr, attr, None)
+                if callable(fn) and (val := fn()):
+                    parts.append(f"{label}={val}")
+            spmd_fn = getattr(xr, "is_spmd", None)
+            if callable(spmd_fn) and spmd_fn():
+                xs = sys.modules.get("torch_xla.distributed.spmd")
+                mesh = xs.get_global_mesh() if xs is not None and callable(getattr(xs, "get_global_mesh", None)) else None
+                shape_obj: object = getattr(mesh, "mesh_shape", None)
+                if isinstance(shape_obj, (tuple, list)) and shape_obj:
+                    parts.append("spmd=" + "x".join(str(d) for d in cast(Sequence[object], shape_obj)))
+                else:
+                    parts.append("spmd=1")
+        except Exception:
+            pass
+    for label, env_name in (("accel", "TPU_ACCELERATOR_TYPE"), ("pjrt", "PJRT_DEVICE")):
+        if val := plan.env_text(env_name, "")[0]:
+            parts.append(f"{label}={val}")
+    return " ".join(parts)
 
 
 def has_sharding_plan(plan: plan_pb2.PlanFile | None) -> bool:

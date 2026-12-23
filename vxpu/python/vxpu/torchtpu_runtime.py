@@ -22,6 +22,7 @@ or runtime.
 
 from collections.abc import Callable
 import importlib
+import importlib.metadata
 import importlib.util
 import logging
 import os
@@ -187,3 +188,33 @@ def compile_module(module: torch.nn.Module) -> Callable[..., Any]:
     """Compiles module for TPU execution using TorchTPU's 'tpu' torch.compile backend."""
     _import_torch_tpu()
     return torch.compile(module, backend="tpu")
+
+
+def target_identity() -> str:
+    """Returns a stable target description for TorchTPU persistent cache keys without eager imports."""
+    parts: list[str] = ["torchtpu"]
+    tpu_mod = sys.modules.get("torch_tpu")
+    tpu_ver = getattr(tpu_mod, "__version__", "") if tpu_mod is not None else ""
+    if not tpu_ver:
+        try:
+            tpu_ver = importlib.metadata.version("torch_tpu")
+        except Exception:
+            tpu_ver = ""
+    if tpu_ver:
+        parts.append(f"torch_tpu={tpu_ver}")
+    try:
+        parts.append(f"libtpu={importlib.metadata.version('libtpu')}")
+    except Exception:
+        pass
+    if tpu_mod is not None:
+        try:
+            name_fn = getattr(getattr(tpu_mod, "tpu", None), "get_device_name", None)
+            if callable(name_fn) and (dev_name := name_fn(0)):
+                parts.append(f"device={dev_name}")
+            if count := _tpu_device_count():
+                parts.append(f"chips={count}")
+        except Exception:
+            pass
+    if accel := plan.env_text("TPU_ACCELERATOR_TYPE", "")[0]:
+        parts.append(f"accel={accel}")
+    return " ".join(parts)

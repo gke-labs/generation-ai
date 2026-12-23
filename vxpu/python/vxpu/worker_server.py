@@ -45,6 +45,7 @@ import operator
 import os
 import re
 import shutil
+import stat
 import struct
 import tempfile
 import threading
@@ -88,6 +89,8 @@ MAX_MESSAGE_BYTES: int = 1024 * 1024 * 1024
 DEFAULT_MAX_COMPILED_FUNCTIONS: int = 64
 _DEFINE_AOTI_FORMAT: str = "vxpu-define-aoti/1"
 _DEFINE_AOTI_REPO: str = modelstore.package_repository("define-aoti")
+_BACKEND_CACHE_FORMAT: str = "vxpu-backend-cache/1"
+_BACKEND_CACHE_REPO: str = modelstore.package_repository("backend-cache")
 _DEFAULT_MAX_AOTI_SPECIALIZATIONS: int = 16
 _define_aoti_compile_lock = threading.Lock()
 # Server-allocated tensor handles stay in the lower half of uint64 so clients
@@ -1326,6 +1329,25 @@ class _CompiledOpGraph:
     use_cudagraphs: bool = False
 
 
+_InputSig = tuple[tuple[tuple[int, ...], tuple[int, ...], torch.dtype, str], ...]
+_MAX_SYNCED_SIGNATURES: int = 64
+
+
+def _new_sig_map() -> OrderedDict[_InputSig, None]:
+    return OrderedDict()
+
+
+def _input_signature(tensors: Sequence[torch.Tensor]) -> _InputSig:
+    return tuple((tuple(t.shape), tuple(t.stride()), t.dtype, t.device.type) for t in tensors)
+
+
+def _record_synced_signature(sigs: OrderedDict[_InputSig, None], sig: _InputSig) -> None:
+    sigs[sig] = None
+    sigs.move_to_end(sig)
+    if len(sigs) > _MAX_SYNCED_SIGNATURES:
+        sigs.popitem(last=False)
+
+
 def _new_aoti_package_map() -> OrderedDict[str, CompiledPackageFunction]:
     return OrderedDict()
 
@@ -1346,7 +1368,9 @@ class _CompiledGraphCacheEntry:
     use_cudagraphs: bool = False
     define_aoti_dir: str = ""
     define_aoti_cache: modelstore.ArtifactCache | None = None
-    inductor_cache_dir: str = ""
+    backend_cache_dir: str = ""
+    backend_cache: modelstore.ArtifactCache | None = None
+    synced_signatures: OrderedDict[_InputSig, None] = field(default_factory=_new_sig_map)
     aoti_packages: OrderedDict[str, CompiledPackageFunction] = field(
         default_factory=_new_aoti_package_map
     )
@@ -1398,6 +1422,8 @@ class _CompiledGraphCacheEntry:
             self.warmed = False
             self.define_aoti_dir = ""
             self.define_aoti_cache = None
+            self.backend_cache = None
+            self.synced_signatures.clear()
             self.aoti_disabled = False
             aoti_packages = [*self.aoti_packages.values(), *self.aoti_retired]
             self.aoti_packages.clear()
@@ -1417,6 +1443,8 @@ class _CompiledGraphCacheEntry:
         """
         self.define_aoti_dir = ""
         self.define_aoti_cache = None
+        self.backend_cache = None
+        self.synced_signatures.clear()
         self.compiled = None
         self.warmed = False
         cb = self.on_invalidate
@@ -1435,6 +1463,7 @@ def _build_compiled_graph_entry(
     torchtpu_cache_dir: str = "",
     active_aoti_dir: str,
     define_aoti_cache: modelstore.ArtifactCache | None = None,
+    backend_cache: modelstore.ArtifactCache | None = None,
     on_invalidate: Callable[[_CompiledGraphCacheEntry], None] | None = None,
     holders: int = 1,
 ) -> _CompiledGraphCacheEntry | None:
@@ -1446,7 +1475,8 @@ def _build_compiled_graph_entry(
             use_cudagraphs=_uses_inductor_cudagraphs(device, fn.compile_mode),
             define_aoti_dir=active_aoti_dir,
             define_aoti_cache=define_aoti_cache,
-            inductor_cache_dir=inductor_cache_dir,
+            backend_cache_dir=inductor_cache_dir,
+            backend_cache=backend_cache,
             on_invalidate=on_invalidate,
             _holders=holders,
         )
@@ -1459,6 +1489,11 @@ def _build_compiled_graph_entry(
     )
     if compiled_graph is None:
         return None
+    cache_dir = (
+        xla_cache_dir
+        if compiled_graph.backend == "openxla"
+        else (torchtpu_cache_dir if compiled_graph.backend == "tpu" else inductor_cache_dir)
+    )
     return _CompiledGraphCacheEntry(
         key=key,
         compiled=compiled_graph.compiled,
@@ -1466,6 +1501,8 @@ def _build_compiled_graph_entry(
         forward_code=compiled_graph.forward_code,
         linecache_keys=compiled_graph.linecache_keys,
         use_cudagraphs=compiled_graph.use_cudagraphs,
+        backend_cache_dir=cache_dir,
+        backend_cache=backend_cache,
         on_invalidate=on_invalidate,
         _holders=holders,
     )
@@ -1482,6 +1519,7 @@ class _CompiledGraphCache:
         xla_cache_dir: str = "",
         torchtpu_cache_dir: str = "",
         define_aoti_cache: modelstore.ArtifactCache | None = None,
+        backend_cache: modelstore.ArtifactCache | None = None,
     ) -> None:
         if max_entries < 0:
             raise ValueError(f"max_compiled_functions must be >= 0, got {max_entries}")
@@ -1490,6 +1528,7 @@ class _CompiledGraphCache:
         self._xla_cache_dir: str = xla_cache_dir
         self._torchtpu_cache_dir: str = torchtpu_cache_dir
         self._define_aoti_cache: modelstore.ArtifactCache | None = define_aoti_cache
+        self._backend_cache: modelstore.ArtifactCache | None = backend_cache
         self._lock = threading.Lock()
         self._entries: OrderedDict[tuple[str, str], _CompiledGraphCacheEntry] = OrderedDict()
 
@@ -1520,6 +1559,7 @@ class _CompiledGraphCache:
                 torchtpu_cache_dir=self._torchtpu_cache_dir,
                 active_aoti_dir=active_aoti_dir,
                 define_aoti_cache=self._define_aoti_cache,
+                backend_cache=self._backend_cache,
             )
 
         evicted: list[_CompiledGraphCacheEntry] = []
@@ -1547,6 +1587,7 @@ class _CompiledGraphCache:
                     torchtpu_cache_dir=self._torchtpu_cache_dir,
                     active_aoti_dir=active_aoti_dir,
                     define_aoti_cache=self._define_aoti_cache,
+                    backend_cache=self._backend_cache,
                     on_invalidate=self.evict,
                     holders=2,
                 )
@@ -2285,7 +2326,7 @@ class _CompiledFunction:
                         compiled_or_waited = True
                         try:
                             compiled_graph = _compile_op_graph(
-                                self, self.device, inductor_cache_dir=entry.inductor_cache_dir
+                                self, self.device, inductor_cache_dir=entry.backend_cache_dir
                             )
                         finally:
                             entry.compile_generation += 1
@@ -2377,7 +2418,9 @@ class _CompiledFunction:
 
         ran_cold = False
         raw_out: object = None
-        if not entry.warmed:
+        input_tensors = [e.tensor for e in inputs] if (not entry.warmed or entry.backend_cache is not None) else None
+        sig = _input_signature(input_tensors) if (entry.backend_cache is not None and input_tensors is not None) else None
+        if not entry.warmed or (sig is not None and sig not in entry.synced_signatures):
             gen_before = entry.compile_generation
             with entry.lock:
                 if entry.compile_generation != gen_before:
@@ -2386,18 +2429,30 @@ class _CompiledFunction:
                 if compiled is None:
                     self._detach_compiled_entry()
                     return execute_function(self, inputs), compiled_or_waited
-                if not entry.warmed:
+                if not entry.warmed or (sig is not None and sig not in entry.synced_signatures):
+                    was_warmed = entry.warmed
                     compiled_or_waited = True
                     try:
                         try:
-                            raw_out = _invoke(compiled)
+                            raw_out = _run_with_backend_cache_sync(
+                                entry.backend_cache,
+                                entry.backend,
+                                entry.backend_cache_dir,
+                                self.device,
+                                entry.key[1],
+                                input_tensors if input_tensors is not None else [e.tensor for e in inputs],
+                                functools.partial(_invoke, compiled),
+                                compile_mode=self.compile_mode,
+                            )
                         finally:
                             entry.compile_generation += 1
                     except Exception as exc:
-                        outputs = _fallback(exc, already_warmed=False)
+                        outputs = _fallback(exc, already_warmed=was_warmed)
                         entry.invalidate()
                         return outputs, compiled_or_waited
                     entry.warmed = True
+                    if sig is not None:
+                        _record_synced_signature(entry.synced_signatures, sig)
                     ran_cold = True
                 else:
                     compiled_or_waited = True
@@ -3154,7 +3209,12 @@ class _XLAPackageFunction:
     deterministic: bool = False
     input_alias_groups: tuple[frozenset[int], ...] = ()
     compile_backend: str = "openxla"
+    cache_dir: str = ""
+    cache_digest: str = ""
+    device: torch.device | None = None
+    backend_cache: modelstore.ArtifactCache | None = None
     _warmed: bool = field(default=False, init=False, repr=False)
+    _synced_signatures: OrderedDict[_InputSig, None] = field(default_factory=_new_sig_map, init=False, repr=False)
 
     @property
     def compile_outcome(self) -> worker_stats.CompileOutcome:
@@ -3200,7 +3260,24 @@ class _XLAPackageFunction:
         )
         ran_cold = not self._warmed
         with torch.no_grad():
-            raw_out = compiled(*args_obj, **kwargs_obj)
+            if self.backend_cache is not None and self.device is not None:
+                input_tensors = [entry.tensor for entry in inputs]
+                sig = _input_signature(input_tensors)
+                if ran_cold or sig not in self._synced_signatures:
+                    raw_out = _run_with_backend_cache_sync(
+                        self.backend_cache,
+                        self.compile_backend,
+                        self.cache_dir,
+                        self.device,
+                        self.cache_digest or self.name,
+                        input_tensors,
+                        lambda: compiled(*args_obj, **kwargs_obj),
+                    )
+                    _record_synced_signature(self._synced_signatures, sig)
+                else:
+                    raw_out = compiled(*args_obj, **kwargs_obj)
+            else:
+                raw_out = compiled(*args_obj, **kwargs_obj)
         self._warmed = True
         flat_outputs, _ = pytree.tree_flatten(raw_out)
         return (
@@ -3231,6 +3308,8 @@ class _XLAPackageFunction:
 
     def close(self) -> None:
         self._compiled = None
+        self.backend_cache = None
+        self._synced_signatures.clear()
 
 
 CompiledPackageFunction = _AOTIPackageFunction | _XLAPackageFunction
@@ -6273,6 +6352,148 @@ def _resolve_torchtpu_cache_dir(package_dir: str, torchtpu_cache_dir: str = "") 
     return torchtpu_cache_dir or (os.path.join(package_dir, "torchtpu") if package_dir else "")
 
 
+_backend_cache_dir_locks_guard = threading.Lock()
+_backend_cache_dir_locks: dict[str, threading.Lock] = {}
+
+
+def _backend_cache_dir_lock(active_dir: str) -> threading.Lock:
+    key = os.path.realpath(active_dir)
+    with _backend_cache_dir_locks_guard:
+        lock = _backend_cache_dir_locks.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _backend_cache_dir_locks[key] = lock
+        return lock
+
+
+def _snapshot_cache_dir(cache_dir: str) -> dict[str, tuple[int, int]]:
+    """Snapshots regular cache files under cache_dir as relative path -> (size, mtime_ns)."""
+    snapshot: dict[str, tuple[int, int]] = {}
+    for root, dirs, files in os.walk(cache_dir):
+        dirs[:] = [d for d in dirs if d != "locks"]
+        for fname in files:
+            if fname.endswith((".lock", ".tmp")) or ".tmp." in fname:
+                continue
+            full = os.path.join(root, fname)
+            try:
+                st = os.lstat(full)
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode):
+                snapshot[os.path.relpath(full, cache_dir).replace(os.sep, "/")] = (st.st_size, st.st_mtime_ns)
+    return snapshot
+
+
+def _effective_backend_cache_dir(backend: str, configured_dir: str) -> str:
+    """Returns the writable local cache directory active for backend, or empty string."""
+    env_var = {"inductor": "TORCHINDUCTOR_CACHE_DIR", "openxla": "XLA_PERSISTENT_CACHE_PATH", "tpu": torchtpu_runtime.CACHE_ENV_VAR}.get(backend)
+    if env_var is None:
+        return ""
+    if backend == "inductor":
+        import torch._inductor.config as inductor_config
+
+        raw_fx = (plan.env_text("TORCHINDUCTOR_FX_GRAPH_CACHE", "")[0] or "").strip().lower()
+        if not inductor_config.fx_graph_cache or raw_fx in plan.FALSE:
+            return ""
+    cache_dir = plan.env_text(env_var, "")[0] or configured_dir
+    if not cache_dir:
+        return ""
+    abs_dir = os.path.abspath(cache_dir)
+    try:
+        os.makedirs(abs_dir, exist_ok=True)
+    except OSError:
+        return ""
+    return abs_dir if os.path.isdir(abs_dir) and os.access(abs_dir, os.W_OK) else ""
+
+
+def _backend_cache_key(
+    backend: str,
+    device: torch.device,
+    graph_digest: str,
+    tensors: Sequence[torch.Tensor],
+    *,
+    compile_mode: str = _COMPILE_MODE_DEFAULT,
+) -> tuple[str, str]:
+    """Computes (tag, target_desc) for a persistent backend compilation cache bundle."""
+    if backend == "openxla":
+        target_desc = xla_runtime.target_identity()
+    elif backend == "tpu":
+        target_desc = torchtpu_runtime.target_identity()
+    else:
+        target_desc = aoti.target_device(device)
+    payload: list[object] = [
+        _BACKEND_CACHE_FORMAT,
+        backend,
+        target_desc,
+        torch.__version__,
+        graph_digest,
+        [[list(t.shape), list(t.stride()), str(t.dtype), t.device.type] for t in tensors],
+    ]
+    if backend == "inductor":
+        import torch._inductor.config as inductor_config
+
+        from . import lower
+
+        payload.extend([compile_mode, lower.kernel_digest(), [getattr(inductor_config, n, None) for n in aoti.NUMERICS_CONFIG]])
+    digest = hashlib.sha256(json.dumps(payload, separators=(",", ":")).encode("utf-8")).hexdigest()[:32]
+    return f"{backend}-{digest}", target_desc
+
+
+def _run_with_backend_cache_sync(
+    remote_cache: modelstore.ArtifactCache | None,
+    backend: str,
+    configured_dir: str,
+    device: torch.device,
+    graph_digest: str,
+    tensors: Sequence[torch.Tensor],
+    compile_fn: Callable[[], _T],
+    *,
+    compile_mode: str = _COMPILE_MODE_DEFAULT,
+) -> _T:
+    """Pulls cached backend artifacts before cold compile and pushes new files asynchronously."""
+    if remote_cache is None:
+        return compile_fn()
+    try:
+        active_dir = _effective_backend_cache_dir(backend, configured_dir)
+    except Exception as exc:
+        _LOG.warning("backend cache dir resolution failed; continuing cold backend=%s error=%s", backend, exc)
+        return compile_fn()
+    if not active_dir:
+        return compile_fn()
+    with _backend_cache_dir_lock(active_dir):
+        tag = ""
+        target_desc = ""
+        before: dict[str, tuple[int, int]] | None = None
+        try:
+            tag, target_desc = _backend_cache_key(backend, device, graph_digest, tensors, compile_mode=compile_mode)
+            pulled = remote_cache.pull_bundle(tag, active_dir)
+            before = None if pulled else _snapshot_cache_dir(active_dir)
+        except Exception as exc:
+            _LOG.warning("backend cache pre-compile sync failed; continuing cold backend=%s error=%s", backend, exc)
+            tag = ""
+            before = None
+        result = compile_fn()
+        if before is not None and tag:
+            try:
+                if backend in ("openxla", "tpu") or device.type in ("xla", "tpu"):
+                    sync_device(device, wait=True)
+                new_files = [rel for rel, meta in _snapshot_cache_dir(active_dir).items() if before.get(rel) != meta]
+                if new_files:
+                    remote_cache.enqueue_push_files(
+                        tag,
+                        active_dir,
+                        new_files,
+                        annotations={
+                            "vnd.gke-labs.vxpu.cache.backend": backend,
+                            "vnd.gke-labs.vxpu.cache.format": _BACKEND_CACHE_FORMAT,
+                            "vnd.gke-labs.vxpu.cache.target": target_desc[:256],
+                        },
+                    )
+            except Exception as exc:
+                _LOG.warning("backend cache post-compile publish failed backend=%s tag=%s error=%s", backend, tag, exc)
+        return result
+
+
 def _compile_op_graph(
     fn: _CompiledFunction,
     device: torch.device,
@@ -6777,6 +6998,9 @@ def _load_xla_compiled_function(
     package_key: str,
     name: str,
     device: torch.device,
+    *,
+    cache_dir: str = "",
+    backend_cache: modelstore.ArtifactCache | None = None,
 ) -> _XLAPackageFunction:
     """Loads an exported .pt2 program and compiles it for an XLA or TorchTPU session."""
     _ensure_vxpu_ops_loaded()
@@ -6795,6 +7019,10 @@ def _load_xla_compiled_function(
         output_input_aliases=output_aliases,
         _compiled=_compile_xla_exported_program(ep, device),
         compile_backend=_compile_backend_for_device(device) or "openxla",
+        cache_dir=cache_dir,
+        cache_digest=package_key,
+        device=device,
+        backend_cache=backend_cache,
     )
 
 
@@ -6806,6 +7034,7 @@ def load_compiled_function(
     *,
     xla_cache_dir: str = "",
     torchtpu_cache_dir: str = "",
+    backend_cache: modelstore.ArtifactCache | None = None,
 ) -> CompiledPackageFunction:
     """Loads a compiled .pt2 package from package_dir for a CPU, CUDA, XLA, or TPU session."""
     if not PACKAGE_KEY_RE.fullmatch(package_key):
@@ -6827,12 +7056,19 @@ def load_compiled_function(
         if kind != "exported":
             raise ValueError(f"invalid compiled package {package_key!r}: archive does not contain an exported program")
         if device.type == "tpu":
-            torchtpu_runtime.initialize_cache(
-                _resolve_torchtpu_cache_dir(package_dir, torchtpu_cache_dir)
-            )
+            resolved_cache_dir = _resolve_torchtpu_cache_dir(package_dir, torchtpu_cache_dir)
+            torchtpu_runtime.initialize_cache(resolved_cache_dir)
         else:
-            _configure_xla_cache(_resolve_xla_cache_dir(package_dir, xla_cache_dir))
-        return _load_xla_compiled_function(pt2_path, package_key, name, device)
+            resolved_cache_dir = _resolve_xla_cache_dir(package_dir, xla_cache_dir)
+            _configure_xla_cache(resolved_cache_dir)
+        return _load_xla_compiled_function(
+            pt2_path,
+            package_key,
+            name,
+            device,
+            cache_dir=resolved_cache_dir,
+            backend_cache=backend_cache,
+        )
     if kind == "exported":
         raise _PackageDeviceError(
             f"compiled package {package_key!r} is an exported program, not an AOTInductor package for device {device}"
@@ -7015,12 +7251,18 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
             if self._define_aoti_dir and self._modelstore_url
             else None
         )
+        self._backend_cache: modelstore.ArtifactCache | None = (
+            modelstore.ArtifactCache(self._modelstore_url, _BACKEND_CACHE_REPO)
+            if self._modelstore_url
+            else None
+        )
         self._compiled_graph_cache = _CompiledGraphCache(
             max_compiled_functions,
             inductor_cache_dir=self._inductor_cache_dir,
             xla_cache_dir=self._xla_cache_dir,
             torchtpu_cache_dir=self._torchtpu_cache_dir,
             define_aoti_cache=self._define_aoti_cache,
+            backend_cache=self._backend_cache,
         )
         self._lock = threading.Lock()
         self._sessions: dict[str, _Session] = {}
@@ -7121,6 +7363,8 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         self._stop_event.set()
         if self._define_aoti_cache is not None:
             self._define_aoti_cache.close()
+        if self._backend_cache is not None:
+            self._backend_cache.close()
         with self._lock:
             sessions = list(self._sessions.values())
             self._sessions.clear()
@@ -7710,6 +7954,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                     session.device,
                     xla_cache_dir=self._xla_cache_dir,
                     torchtpu_cache_dir=self._torchtpu_cache_dir,
+                    backend_cache=self._backend_cache,
                 )
             except ValueError as e:
                 context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
@@ -8169,6 +8414,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                 session.device,
                 xla_cache_dir=self._xla_cache_dir,
                 torchtpu_cache_dir=self._torchtpu_cache_dir,
+                backend_cache=self._backend_cache,
             )
             with session.lock:
                 if session.closed:
