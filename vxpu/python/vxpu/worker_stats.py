@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, replace
+import enum
 import time
 
 import torch
@@ -28,6 +29,43 @@ import torch
 DRAIN_EVERY: int = 8
 # Hard cap on pending CUDA timers to bound event memory when CPU outruns GPU.
 MAX_PENDING_CUDA_EVENTS: int = 256
+# Maximum character length for recorded compile/fallback error summaries.
+MAX_COMPILE_ERROR_LEN: int = 256
+
+
+class CompileStatus(enum.Enum):
+    """Compilation outcome observed for one session function."""
+
+    UNSPECIFIED = "unspecified"
+    DISABLED = "disabled"
+    UNCOMPILED = "uncompiled"
+    COMPILED = "compiled"
+    EAGER_FALLBACK = "eager_fallback"
+
+
+def format_compile_error(text: str, max_len: int = MAX_COMPILE_ERROR_LEN) -> str:
+    """Normalizes whitespace and truncates a compile or fallback error message."""
+    if max_len <= 0:
+        return ""
+    collapsed = " ".join(text.split())
+    if len(collapsed) <= max_len:
+        return collapsed
+    return collapsed[:max_len] if max_len <= 3 else collapsed[: max_len - 3].rstrip() + "..."
+
+
+def format_compile_exception(exc: BaseException, max_len: int = MAX_COMPILE_ERROR_LEN) -> str:
+    """Formats a compile or fallback exception into a concise single-line summary."""
+    detail = str(exc).strip()
+    return format_compile_error(f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__, max_len)
+
+
+@dataclass(frozen=True, slots=True)
+class CompileOutcome:
+    """Compilation status, backend name, and bounded fallback error for a function."""
+
+    status: CompileStatus = CompileStatus.UNSPECIFIED
+    backend: str = ""
+    error: str = ""
 
 
 class OpTimer:
@@ -109,6 +147,9 @@ class FunctionStats:
     compile_ms: float = 0.0
     warm_call_count: int = 0
     warm_total_ms: float = 0.0
+    compile_status: CompileStatus = CompileStatus.UNSPECIFIED
+    compile_backend: str = ""
+    compile_error: str = ""
 
     @property
     def mean_ms(self) -> float:
@@ -129,8 +170,21 @@ class SessionStatsTracker:
         self._records: dict[int, FunctionStats] = {}
         self._pending: deque[tuple[int, str, OpTimer, bool]] = deque()
 
-    def register_function(self, handle: int, name: str) -> None:
+    def register_function(
+        self, handle: int, name: str, outcome: CompileOutcome = CompileOutcome()
+    ) -> None:
         self._records[handle] = FunctionStats(handle=handle, name=name)
+        self.set_compile_outcome(handle, outcome)
+
+    def set_compile_outcome(self, handle: int, outcome: CompileOutcome) -> None:
+        """Updates the recorded compile status, backend, and bounded error for a function."""
+        rec = self._records.get(handle)
+        if rec is None:
+            return
+        rec.compile_status = outcome.status
+        if outcome.backend:
+            rec.compile_backend = outcome.backend
+        rec.compile_error = format_compile_error(outcome.error) if outcome.error else ""
 
     def mark_freed(self, handle: int) -> None:
         """Marks a freed function while keeping stats for called or pending work."""
