@@ -728,6 +728,7 @@ class ScoreTest(unittest.TestCase):
             discovered,
             {
                 "vxpu::allreduce": ("4x1x5120", "8x3x7_f32"),
+                "vxpu::fp8_block_grouped_mm": ("512x2048->512 e=128 bn=128 bk=128",),
                 "vxpu::fp8_grouped_linear": ("1x8x4096->8x1024",),
                 "vxpu::fp8_linear": ("1x6144->25600",),
                 "vxpu::fused_add_rmsnorm": ("1x2048",),
