@@ -16,12 +16,15 @@
 
 # pyright: strict
 
+import importlib
 import io
 import math
 import os
+from pathlib import Path
 import re
 import statistics
 import sys
+import tempfile
 import types
 from typing import Any, Mapping, Sequence
 import unittest
@@ -29,7 +32,7 @@ import unittest.mock
 
 import torch
 
-from .. import ops, plan
+from .. import kernels, ops, plan
 from . import score
 from .score import discover_scorable_ops, main, score_all
 
@@ -723,37 +726,115 @@ class ScoreTest(unittest.TestCase):
         self.assertAlmostEqual(op_score.speedup, 2.0, places=2)
 
     def test_discover_scorable_ops(self) -> None:
+        """Verifies discovery invariants across all repository kernel packages."""
         discovered = discover_scorable_ops()
-        self.assertEqual(
-            discovered,
-            {
-                "vxpu::allreduce": ("4x1x5120", "8x3x7_f32"),
-                "vxpu::fp8_block_grouped_mm": ("512x2048->512 e=128 bn=128 bk=128",),
-                "vxpu::fp8_block_indexed_matvec": ("8x2048->768 e=128",),
-                "vxpu::fp8_block_linear": ("1x4096->14336",),
-                "vxpu::fp8_grouped_linear": ("1x8x4096->8x1024",),
-                "vxpu::fp8_linear": ("1x6144->25600",),
-                "vxpu::fused_add_rmsnorm": ("1x2048",),
-                "vxpu::fused_qk_norm_rope": ("1x1x32+4x128",),
-                "vxpu::gqa_attention": ("1x1 hq=32 hkv=4 d=128 kv=2048",),
-                "vxpu::hc_sinkhorn": ("tokens=1 hc=4",),
-                "vxpu::head_linear": ("1x5120->129280 bfloat16",),
-                "vxpu::int4_linear": ("1x4096->14336",),
-                "vxpu::int4_moe": ("1x2048->768 e=128 k=8",),
-                "vxpu::int4_moe_swiglu": ("1x2048->768 e=128 k=8",),
-                "vxpu::moe_topk_softmax": ("1x128 k=8",),
-                "vxpu::paged_gqa_attention": ("1x1 hq=32 hkv=4 d=128 pages=256 ps=16 pos=2048",),
-                "vxpu::rotary": ("1x1x64x64",),
-            },
-        )
-        # Ensure no test ops leaked into discovered ops.
-        for op in discovered:
+        self.assertTrue(discovered)
+
+        kernels_dir = Path(kernels.__path__[0])
+        expected_ops: set[str] = set()
+        for entry in sorted(kernels_dir.iterdir()):
+            if not entry.is_dir() or entry.name.startswith("_") or not (entry / "__init__.py").is_file():
+                continue
+            mod: Any = importlib.import_module(f"{kernels.__name__}.{entry.name}")
+            raw_shapes: Any = getattr(mod, "SCORE_SHAPES", None)
+            if raw_shapes is not None:
+                op_name = f"vxpu::{entry.name}"
+                expected_ops.add(op_name)
+                self.assertIn(op_name, discovered)
+                self.assertEqual(discovered[op_name], tuple(str(s) for s in raw_shapes))
+                self.assertTrue(callable(getattr(mod, "inputs", None)))
+
+        self.assertEqual(set(discovered.keys()), expected_ops)
+
+        for op, shapes in discovered.items():
+            self.assertTrue(op.startswith("vxpu::"))
+            # Ensure no synthetic test ops leaked into discovered ops.
             self.assertFalse(op.startswith("vxpu::test_op_"))
+            self.assertIsInstance(shapes, tuple)
+            self.assertGreater(len(shapes), 0)
+            for shape in shapes:
+                self.assertIsInstance(shape, str)
+                self.assertTrue(shape.strip())
+            self.assertIn(op, plan.REGISTRY)
+            self.assertIsNotNone(plan.reference_of(op))
+
         # vxpu::read is an op under the kernel contract used to measure the card's
         # memory read rate rather than a serving kernel. It does not count toward
         # the GPU kernel score because speedup over the reference for a pure read
         # is not a kernel getting faster.
         self.assertNotIn("vxpu::read", discovered)
+
+    def test_discover_scorable_ops_synthetic_package(self) -> None:
+        """Verifies discovery finds a synthetic scorable package and skips non-scorable entries."""
+        stub_op = "vxpu::test_op_discovery_stub"
+        stub_mod_name = "vxpu.kernels.test_op_discovery_stub"
+        self.register_cleanup(stub_op, stub_mod_name)
+        stub_mod = types.ModuleType(stub_mod_name)
+
+        def _stub_inputs(shapes: str, device: str, seed: int = 0) -> tuple[torch.Tensor, ...]:
+            return (torch.ones(1, 8, dtype=torch.float32, device=device),)
+
+        setattr(stub_mod, "inputs", _stub_inputs)
+        setattr(stub_mod, "SCORE_SHAPES", ("1x8",))
+        sys.modules[stub_mod_name] = stub_mod
+
+        @plan.implementation(stub_op, "reference", ("cpu",), "bit-identical", "reference", reference=True)
+        def _stub_ref(x: torch.Tensor) -> torch.Tensor:
+            return x.clone()
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+
+        files: dict[str, str] = {
+            "synth_scorable/__init__.py": (
+                "SCORE_SHAPES = ('1x8', '2x16')\n"
+                "def inputs(shapes: str, device: str, seed: int = 0) -> tuple[()]: return ()\n"
+            ),
+            "synth_scorable/reference.py": (
+                "from vxpu import plan\n"
+                "@plan.implementation('vxpu::synth_scorable', 'reference', ('cpu',), 'bit-identical', 'reference', reference=True)\n"
+                "def reference(x: object) -> object: return x\n"
+            ),
+            "synth_unscored/__init__.py": "SCORE_SHAPES = None\ndef inputs(shapes: str, device: str, seed: int = 0) -> tuple[()]: return ()\n",
+            "synth_no_inputs/__init__.py": "SCORE_SHAPES = ('1x8',)\n",
+            "_synth_private/__init__.py": "SCORE_SHAPES = ('1x8',)\ndef inputs(shapes: str, device: str, seed: int = 0) -> tuple[()]: return ()\n",
+        }
+        for rel_path, content in files.items():
+            path = root / rel_path
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+
+        synth_attrs = ("synth_scorable", "synth_unscored", "synth_no_inputs", "_synth_private")
+        tmp_roots = {tmp.name, os.path.realpath(tmp.name)}
+
+        def _cleanup_synth() -> None:
+            if tmp.name in kernels.__path__:
+                kernels.__path__.remove(tmp.name)
+            for mod_name in list(sys.modules):
+                if mod_name.startswith(("vxpu.kernels.synth_", "vxpu.kernels._synth_")):
+                    sys.modules.pop(mod_name, None)
+            for attr in synth_attrs:
+                if hasattr(kernels, attr):
+                    delattr(kernels, attr)
+            for cache_key in list(sys.path_importer_cache):
+                if any(cache_key == r or cache_key.startswith(r + os.sep) for r in tmp_roots):
+                    sys.path_importer_cache.pop(cache_key, None)
+            plan.REGISTRY.pop("vxpu::synth_scorable", None)
+            importlib.invalidate_caches()
+
+        self.addCleanup(_cleanup_synth)
+        kernels.__path__.append(tmp.name)
+        importlib.invalidate_caches()
+
+        discovered = discover_scorable_ops()
+        self.assertEqual(discovered.get("vxpu::synth_scorable"), ("1x8", "2x16"))
+        self.assertIn("vxpu::synth_scorable", plan.REGISTRY)
+        self.assertIsNotNone(plan.reference_of("vxpu::synth_scorable"))
+        self.assertNotIn("vxpu::synth_unscored", discovered)
+        self.assertNotIn("vxpu::synth_no_inputs", discovered)
+        self.assertNotIn("vxpu::_synth_private", discovered)
+        self.assertNotIn(stub_op, discovered)
 
     def test_main_cli(self) -> None:
         test_op = "vxpu::test_op_cli"
