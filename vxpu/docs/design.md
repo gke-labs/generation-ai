@@ -1098,10 +1098,24 @@ functions within a session (`DefineFunction`, `CallFunction`, and
 `FreeFunctions`). `DefineFunction` validates an ordered DAG of `aten.*` and
 `vxpu.*` operators over positional value slots (`OpArg.value_slot`), checks all
 slot references, argument types, optional per-slot static shape and dtype
-metadata (`DefineFunctionRequest.slot_meta`), and optional interned FX module
-and source provenance tables (`DefineFunctionRequest.provenance` and
-`FunctionOp.provenance_id`) up front, and assigns a
-session-scoped function handle. `CallFunction` runs the entire op graph in one
+metadata (`DefineFunctionRequest.slot_meta`), optional bound session tensor
+handles (`DefineFunctionRequest.bound_input_handles`), and optional interned FX
+module and source provenance tables (`DefineFunctionRequest.provenance` and
+`FunctionOp.provenance_id`) up front, and assigns a session-scoped function
+handle. When callers set `DefineFunctionRequest.bound_input_handles`, the
+worker validates that every bound handle is non-zero and live in the session,
+binds those handles to trailing value slots `num_inputs` through
+`num_inputs + len(bound_input_handles) - 1`, and requires `CallFunction` and
+`StreamCallFunction` to pass only the `num_inputs` dynamic input handles. When
+memory budgets and idle spilling are inactive, `TensorMemoryManager` caches the
+resolved resident bound entries per function and invalidates that cache
+immediately whenever a bound handle is freed, evicted, spilled, rebound, or
+detached, so steady-state decode steps validate and resolve only the dynamic
+inputs. When swapping or rematerialization is active, or when a bound handle
+has been spilled, `CallFunction` and `StreamCallFunction` pin and fault bound
+handles alongside dynamic inputs through `CallPrefetcher`. Freeing a bound
+handle before invocation causes `CallFunction` or `StreamCallFunction` to fail
+with `NOT_FOUND`. `CallFunction` runs the entire op graph in one
 RPC over session tensor handles, drops dead intermediate slots as soon as their
 final consumer finishes without adding intermediates to the session tensor table, and
 stores only the declared output tensors on success. When a caller sets
@@ -1118,13 +1132,13 @@ TorchInductor CUDA graphs on CUDA workers, or leave it empty or set it to
 with `INVALID_ARGUMENT`. On CUDA, `"reduce-overhead"` sets
 `triton.cudagraphs=True` with user-visible generation cloning and bypasses
 AOTInductor `.pt2` packaging so repeated calls replay through Inductor
-`cudagraph_trees`. Some CUDA-graphed functions take inputs that are neither
-mutated nor read-only, such as LoRA `nn.Parameter` tensors, module buffers, or
-`PutTensor` weights. For those functions, the worker runs the first call eagerly
-to snapshot each input's live tensor identity and device address. Before the
-second call traces the graph, the worker marks mutated buffers, read-only
-weights, and inputs whose live tensor and device address stayed unchanged as
-unguarded static addresses. It then calls
+`cudagraph_trees`. Some CUDA-graphed functions take dynamic inputs that are
+neither mutated nor read-only, such as LoRA `nn.Parameter` tensors, module
+buffers, or `PutTensor` weights. For those functions, the worker runs the first
+call eagerly to snapshot each dynamic input's live tensor identity and device
+address. Before the second call traces the graph, the worker marks mutated
+buffers, read-only weights, bound session handles, and dynamic inputs whose
+live tensor and device address stayed unchanged as unguarded static addresses. It then calls
 `torch.compiler.cudagraph_mark_step_begin()`. This avoids per-call `copy_`
 overhead on persistent weights while keeping transient activations dynamic, and
 it keeps retained `TensorTable` outputs and in-place mutations safe across
@@ -1400,14 +1414,15 @@ directions cleanly when either side closes or fails. Before forwarding `DefineFu
 the router runs a rule-driven Go SSA pattern-rewriting engine when
 `DefineFunctionRequest.slot_meta` is present and `kernel_catalog.json` provides
 a non-reference kernel body for the session's target device. The engine
-validates provenance indices, slot counts, and SSA dominance up front so
-malformed or untyped requests pass through untouched for `TensorWorker` to
-reject. It builds producer-consumer def-use links and exposes `SlotMeta` along
-with barrier-aware view, alias, and cast helpers. It enforces mutation barriers
-and aliasing safety centrally using an explicit allowlist of known-pure ops.
-After rewriting, it prunes dead pure intermediate ops, remaps value and output
-slots cleanly, and preserves `Provenance`, `SlotMeta`, `Compile`, and
-`CompileMode`. Its first registered rule
+validates provenance indices, non-zero bound handles, slot counts (accounting
+for `num_inputs + len(bound_input_handles)` input slots), and SSA dominance up
+front so malformed or untyped requests pass through untouched for
+`TensorWorker` to reject. It builds producer-consumer def-use links and exposes
+`SlotMeta` along with barrier-aware view, alias, and cast helpers. It enforces
+mutation barriers and aliasing safety centrally using an explicit allowlist of
+known-pure ops. After rewriting, it prunes dead pure intermediate ops, remaps
+value and output slots cleanly, and preserves `Provenance`, `SlotMeta`,
+`Compile`, `CompileMode`, and `BoundInputHandles`. Its first registered rule
 fuses residual addition (`aten.add.Tensor` with matching shapes, matching dtypes,
 and `alpha == 1`) feeding RMSNorm (`aten.rms_norm.default`) into
 `vxpu.fused_add_rmsnorm.default` (`unpack_outputs=2`). That rule assigns the
@@ -1436,10 +1451,10 @@ the router best-effort frees any handles created by earlier chunks through
 worker. Each forwarded RPC makes one attempt and returns
 worker errors without request-level retries. When `CloseSession` completes,
 when a worker restarts on a new endpoint, when `PutTensor`, `FreeTensors`,
-`Sync`, `DefineFunction`, `FreeFunctions`, or `GetSessionStats` reports
-`NotFound`, or when `TensorStream` reports `NotFound` on frame 0 (`StreamOpen`),
-the router drops the stale session mapping and deletes its `WorkerSession`
-object.
+`Sync`, `DefineFunction` (without `bound_input_handles`), `FreeFunctions`, or
+`GetSessionStats` reports `NotFound`, or when `TensorStream` reports `NotFound`
+on frame 0 (`StreamOpen`), the router drops the stale session mapping and
+deletes its `WorkerSession` object.
 
 **Multi-session GPU multiplexing and overcommit (#1213).** Operators enable
 `TensorWorker` pod packing and scale-out with `--worker-max-sessions-per-pod`,

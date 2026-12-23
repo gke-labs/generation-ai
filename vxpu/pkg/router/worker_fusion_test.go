@@ -350,3 +350,62 @@ func TestRewriteDefineFunction_PreservesCompileMode(t *testing.T) {
 		t.Fatalf("CompileMode = %q, want %q", got.GetCompileMode(), "reduce-overhead")
 	}
 }
+
+func TestRewriteDefineFunction_BoundInputHandles(t *testing.T) {
+	// Move the RMSNorm weight (slot 2) from a dynamic input to a bound input handle:
+	// NumInputs=2 (slots 0..1 dynamic), BoundInputHandles=[42] (slot 2 bound),
+	// op outputs start at slot 3.
+	req := baseAddRMSNormReq()
+	req.NumInputs = 2
+	req.BoundInputHandles = []uint64{42}
+	orig := proto.CloneOf(req)
+
+	got, fused := rewriteDefineFunction(req, "cuda:0")
+	if fused != 1 {
+		t.Fatalf("fused = %d, want 1", fused)
+	}
+	if !proto.Equal(req, orig) {
+		t.Fatalf("rewriteDefineFunction mutated caller request")
+	}
+	if got.GetNumInputs() != 2 {
+		t.Fatalf("NumInputs = %d, want 2", got.GetNumInputs())
+	}
+	if !slices.Equal(got.GetBoundInputHandles(), []uint64{42}) {
+		t.Fatalf("BoundInputHandles = %v, want [42]", got.GetBoundInputHandles())
+	}
+	if len(got.GetOps()) != 2 || got.GetOps()[0].GetOp() != fusedAddRMSNormWorkerOp {
+		t.Fatalf("ops = %v, want fused %s + downstream add", got.GetOps(), fusedAddRMSNormWorkerOp)
+	}
+	// Fused op weight arg remains slot 2 (bound slot); output slots are remapped cleanly.
+	if wSlot := got.GetOps()[0].GetArgs()[2].GetValueSlot(); wSlot != 2 {
+		t.Fatalf("fused weight slot = %d, want 2", wSlot)
+	}
+	if !slices.Equal(got.GetOutputSlots(), []uint32{3, 4, 5}) {
+		t.Fatalf("output_slots = %v, want [3 4 5]", got.GetOutputSlots())
+	}
+	if len(got.GetSlotMeta()) != 6 {
+		t.Fatalf("len(slot_meta) = %d, want 6 (2 dynamic + 1 bound + 3 op slots)", len(got.GetSlotMeta()))
+	}
+
+	// Mutating the returned BoundInputHandles slice must not mutate the caller's request.
+	got.BoundInputHandles[0] = 99
+	if req.GetBoundInputHandles()[0] != 42 {
+		t.Fatalf("BoundInputHandles aliased caller slice")
+	}
+
+	// Zero bound handle skips fusion so TensorWorker rejects it with INVALID_ARGUMENT.
+	zeroReq := baseAddRMSNormReq()
+	zeroReq.NumInputs = 2
+	zeroReq.BoundInputHandles = []uint64{0}
+	if gotZero, fusedZero := rewriteDefineFunction(zeroReq, "cuda:0"); fusedZero != 0 || gotZero != zeroReq {
+		t.Fatalf("zero bound handle fused=%d, want 0 and untouched request", fusedZero)
+	}
+
+	// SlotMeta missing the bound input slot must fail newSSAGraph and skip fusion.
+	shortMetaReq := baseAddRMSNormReq()
+	shortMetaReq.NumInputs = 2
+	shortMetaReq.BoundInputHandles = []uint64{42, 43}
+	if gotShort, fusedShort := rewriteDefineFunction(shortMetaReq, "cuda:0"); fusedShort != 0 || gotShort != shortMetaReq {
+		t.Fatalf("short slot_meta with bound handles fused=%d, want 0 and untouched request", fusedShort)
+	}
+}

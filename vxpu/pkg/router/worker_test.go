@@ -2517,6 +2517,16 @@ func TestTensorWorker_PruneExpiredSessionOnNotFound(t *testing.T) {
 	if _, ok := routerSrv.workerSessions.Get(liveSess.GetSessionId()); !ok {
 		t.Fatalf("CallFunction NotFound for missing handle must not prune live session %q", liveSess.GetSessionId())
 	}
+	worker.setNextError("DefineFunction", status.Error(codes.NotFound, "bound tensor handle 999 not found"))
+	if _, err := client.DefineFunction(ctx, &pb.DefineFunctionRequest{
+		SessionId:         liveSess.GetSessionId(),
+		BoundInputHandles: []uint64{999},
+	}); status.Code(err) != codes.NotFound {
+		t.Fatalf("DefineFunction(missing bound handle) code = %v, want NotFound", status.Code(err))
+	}
+	if _, ok := routerSrv.workerSessions.Get(liveSess.GetSessionId()); !ok {
+		t.Fatalf("DefineFunction NotFound with bound_input_handles must not prune live session %q", liveSess.GetSessionId())
+	}
 
 	// 2. Expired session on PutTensor, FreeTensors, DefineFunction, or FreeFunctions
 	// NotFound is pruned from workerSessions.
