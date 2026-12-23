@@ -116,9 +116,10 @@ See the end-to-end notebooks for complete PyTorch-first workflows:
 - [examples/quantize](examples/quantize/) for Hugging Face
   `TorchAoConfig` INT8 quantization on a remote GPU.
 
-See [docs/concepts/unification.md](docs/concepts/unification.md) and
-[docs/design.md](docs/design.md) for the unified runtime and physical
-planner architecture.
+See [docs/concepts/unification.md](docs/concepts/unification.md),
+[docs/design.md](docs/design.md), and [docs/roadmap.md](docs/roadmap.md)
+for the unified runtime, physical planner architecture, and multi-phase
+roadmap.
 
 ## Standalone export and serving
 
@@ -693,7 +694,8 @@ cmd/vxpu-router/  in-cluster router: manages modelstore weights, places and
 images/           CUDA, Cloud TPU (XLA and TorchTPU), and router container images
 examples/         notebooks (finetune, rl-grpo, quantize, and gemma4)
 third_party/      forked dependencies as submodules (transformers)
-docs/             design notes (design.md, representation.md, concepts/unification.md)
+docs/             design notes (design.md, representation.md, roadmap.md,
+                  concepts/unification.md)
 ```
 
 ## Building
@@ -846,6 +848,10 @@ creates or recreates the router pod.
   lever; see the issue tracker).
 
 ## Status and roadmap
+
+See [docs/roadmap.md](docs/roadmap.md) for the three-phase roadmap covering
+GPU and Cloud TPU parity, unified RL post-training, frontier hybrid/MoE
+serving efficiency, and multi-accelerator production serving.
 
 vXPU started as the `experiments/model-manifest` experiment, which is in
 the git history (removed in #392).
