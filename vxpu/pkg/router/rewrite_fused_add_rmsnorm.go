@@ -26,45 +26,48 @@ const (
 	fusedAddRMSNormWorkerOp  = "vxpu.fused_add_rmsnorm.default"
 )
 
-func init() {
-	registerRewriteRule(ssaRewriteRule{
-		name:      fusedAddRMSNormRuleName,
-		catalogOp: fusedAddRMSNormCatalogOp,
-		opNames:   []string{"aten.rms_norm.default"},
-		pureOps:   []string{fusedAddRMSNormWorkerOp},
-		match:     matchFusedAddRMSNorm,
-	})
+// +ssa:rule=fused_add_rmsnorm,catalog=vxpu::fused_add_rmsnorm,pure=vxpu.fused_add_rmsnorm.default,anchor=Add
+type fusedAddRMSNormMatch struct {
+	// Norm is the root RMSNorm node.
+	Norm *ssaNode `ssa:"root,op=aten.rms_norm.default"`
+	// Add is the residual addition feeding Norm through optional aliases.
+	Add *ssaNode `ssa:"from=Norm.0:input,peel=aliases,op=aten.add.Tensor"`
+	// X is the first residual addition operand.
+	X uint32 `ssa:"arg=Add.0:self,dtype=$T:fp"`
+	// Residual is the second residual addition operand.
+	Residual uint32 `ssa:"arg=Add.1:other,dtype=$T,shape=$X"`
+	// Weight is the RMSNorm weight tensor.
+	Weight uint32 `ssa:"arg=Norm.2:weight,dtype=$T"`
+	// NormOut is the RMSNorm output slot.
+	NormOut uint32 `ssa:"out=Norm.0,dtype=$T,shape=$X"`
+	// AddOut is the residual addition output slot.
+	AddOut uint32 `ssa:"out=Add.0,dtype=$T,shape=$X"`
 }
 
-func matchFusedAddRMSNorm(g *ssaGraph, norm *ssaNode) *ssaRewrite {
-	inSlot, normDim, wSlot, eps, ok := parseRMSNorm(norm.op)
-	if !ok {
-		return nil
+func (m *fusedAddRMSNormMatch) rewrite(g *ssaGraph, rw *ssaRewrite) bool {
+	if !g.definedBefore(m.Weight, m.Add) {
+		return false
 	}
-	baseSlot, aliases := g.stripTransparent(inSlot, norm, peelAliases)
-	add := g.producer(baseSlot)
-	if add == nil || !g.noBarrierBetween(add, norm) || !g.definedBefore(wSlot, add) {
-		return nil
-	}
-	xSlot, resSlot, ok := matchResidualAdd(add.op)
-	if !ok {
-		return nil
-	}
-	xShape, xDtype := g.meta(xSlot).GetShape(), g.meta(xSlot).GetDtype()
-	normOut, addOut := norm.outputs[0], add.outputs[0]
-	if !fusedAddRMSNormDtypes[xDtype] || len(xShape) == 0 || xShape[len(xShape)-1] != normDim ||
+	_, normDim, _, eps, okNorm := parseRMSNorm(m.Norm.op)
+	_, _, okAdd := matchResidualAdd(m.Add.op)
+	xShape := g.meta(m.X).GetShape()
+	if !okNorm || !okAdd || len(xShape) == 0 || xShape[len(xShape)-1] != normDim ||
 		slices.ContainsFunc(xShape, func(d int64) bool { return d < 0 }) ||
-		!metaMatches(g.meta(resSlot), xShape, xDtype) || !metaMatches(g.meta(addOut), xShape, xDtype) ||
-		!metaMatches(g.meta(normOut), xShape, xDtype) || !metaMatches(g.meta(wSlot), []int64{normDim}, xDtype) {
-		return nil
+		!slices.Equal(g.meta(m.Weight).GetShape(), []int64{normDim}) {
+		return false
 	}
-	rw := g.newRewrite(add, append([]*ssaNode{add, norm}, aliases...)...)
 	outs := rw.emit(&pb.FunctionOp{
-		Op: fusedAddRMSNormWorkerOp, UnpackOutputs: 2,
-		Args:         []*pb.OpArg{opSlotArg(xSlot), opSlotArg(resSlot), opSlotArg(wSlot), {Kind: &pb.OpArg_FloatVal{FloatVal: eps}}},
-		ProvenanceId: firstProvenance(norm, add),
-	}, g.meta(normOut), g.meta(addOut))
-	rw.replaceSlot(normOut, outs[0])
-	rw.replaceSlot(addOut, outs[1])
-	return rw
+		Op:            fusedAddRMSNormWorkerOp,
+		UnpackOutputs: 2,
+		Args: []*pb.OpArg{
+			opSlotArg(m.X),
+			opSlotArg(m.Residual),
+			opSlotArg(m.Weight),
+			{Kind: &pb.OpArg_FloatVal{FloatVal: eps}},
+		},
+		ProvenanceId: firstProvenance(m.Norm, m.Add),
+	}, g.meta(m.NormOut), g.meta(m.AddOut))
+	rw.replaceSlot(m.NormOut, outs[0])
+	rw.replaceSlot(m.AddOut, outs[1])
+	return true
 }
