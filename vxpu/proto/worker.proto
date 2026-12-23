@@ -570,10 +570,12 @@ message DefineFunctionRequest {
   string session_id = 1;
   // Name is an optional human-readable label for diagnostics and error messages.
   string name = 2;
-  // NumInputs is the number of tensor inputs accepted by CallFunction.
-  // Inputs occupy value slots 0 through num_inputs - 1.
+  // NumInputs is the number of dynamic tensor inputs accepted by CallFunction
+  // and StreamCallFunction. Dynamic inputs occupy value slots 0 through
+  // num_inputs - 1.
   uint32 num_inputs = 3;
   // Ops is the ordered sequence of operators that forms the straight-line DAG.
+  // The first op writes starting at slot num_inputs + len(bound_input_handles).
   // Each op references only slots produced before it and appends either one
   // slot or unpack_outputs slots to the value table.
   repeated FunctionOp ops = 4;
@@ -586,15 +588,15 @@ message DefineFunctionRequest {
   bool compile = 6;
   // SlotMeta optionally carries static tensor shape and dtype metadata for
   // every value slot in the graph, aligned with slot indices 0 through
-  // total_slots - 1 (inputs first, then each op's output slots in order).
-  // Leave empty when callers do not supply slot metadata. When non-empty, its
-  // length must equal the total number of value slots in the graph. Each entry
-  // with a non-empty Dtype must carry a valid PyTorch dtype name and
-  // non-negative dimensions; entries with an empty Dtype denote unknown or
-  // non-tensor slots and must leave Shape empty. TensorWorker validates
-  // SlotMeta at DefineFunction time, but treats it as advisory. CallFunction
-  // runs against runtime tensor shapes and dtypes without enforcing SlotMeta as
-  // a guard.
+  // total_slots - 1 (dynamic inputs first, then bound inputs, then each op's
+  // output slots in order). Leave empty when callers do not supply slot
+  // metadata. When non-empty, its length must equal the total number of value
+  // slots in the graph. Each entry with a non-empty Dtype must carry a valid
+  // PyTorch dtype name and non-negative dimensions; entries with an empty Dtype
+  // denote unknown or non-tensor slots and must leave Shape empty. TensorWorker
+  // validates SlotMeta at DefineFunction time, but treats it as advisory.
+  // CallFunction runs against runtime tensor shapes and dtypes without
+  // enforcing SlotMeta as a guard.
   repeated SlotMeta slot_meta = 7;
   // Provenance optionally carries interned FX nn.Module hierarchy and Python
   // source location tables referenced by FunctionOp.provenance_id. Leave unset
@@ -610,6 +612,17 @@ message DefineFunctionRequest {
   // compilation behavior. TensorWorker rejects unknown values with
   // INVALID_ARGUMENT.
   string compile_mode = 9;
+  // BoundInputHandles optionally binds existing session tensor handles once at
+  // definition time to trailing value slots num_inputs through
+  // num_inputs + len(bound_input_handles) - 1. CallFunction and
+  // StreamCallFunction pass only the num_inputs dynamic tensor handles for
+  // slots 0 through num_inputs - 1. The worker supplies the bound handles
+  // automatically on each invocation. Every bound handle must be non-zero and
+  // live in the session at DefineFunction time. TensorWorker rejects zero
+  // handles with INVALID_ARGUMENT and unknown handles with NOT_FOUND. Freeing a
+  // bound handle before invocation causes CallFunction or StreamCallFunction to
+  // fail with NOT_FOUND.
+  repeated uint64 bound_input_handles = 10;
 }
 
 // DefineFunctionResponse returns the handle and signature of a defined function.
@@ -618,7 +631,8 @@ message DefineFunctionResponse {
   uint64 handle = 1;
   // Name echoes the optional function label supplied in DefineFunctionRequest.
   string name = 2;
-  // NumInputs is the number of tensor inputs required by CallFunction.
+  // NumInputs is the number of dynamic tensor inputs required by CallFunction
+  // and StreamCallFunction.
   uint32 num_inputs = 3;
   // NumOutputs is the number of output tensors returned by CallFunction.
   uint32 num_outputs = 4;
@@ -631,8 +645,10 @@ message CallFunctionRequest {
   string session_id = 1;
   // Handle identifies the function to invoke.
   uint64 handle = 2;
-  // InputHandles lists the session tensor handles bound to the function's
-  // positional inputs. Its length must match the function's num_inputs.
+  // InputHandles lists the dynamic session tensor handles bound to the
+  // function's positional input slots 0 through num_inputs - 1. Its length must
+  // match the function's num_inputs. Any bound_input_handles registered at
+  // DefineFunction time are supplied automatically by the worker.
   repeated uint64 input_handles = 3;
   // FreeHandles lists tensor handles to drop from the session after the call
   // succeeds, enabling batched cleanup without an extra RPC.
@@ -1128,8 +1144,10 @@ message StreamFreeHandles {
 message StreamCallFunction {
   // FunctionHandle identifies the function registered in the bound session.
   uint64 function_handle = 1;
-  // InputHandles lists the session tensor handles bound to the function's
-  // positional inputs. Its length must match the function's num_inputs.
+  // InputHandles lists the dynamic session tensor handles bound to the
+  // function's positional input slots 0 through num_inputs - 1. Its length must
+  // match the function's num_inputs. Any bound_input_handles registered at
+  // DefineFunction time are supplied automatically by the worker.
   repeated uint64 input_handles = 2;
   // OutputHandles assigns client handle IDs (>= 2^63) to the function's output
   // tensors in declared output order. Its length must match the function's

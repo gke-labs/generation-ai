@@ -83,7 +83,7 @@ type ssaRewriteRule struct {
 type ssaGraph struct {
 	// req is the immutable DefineFunctionRequest for this pass.
 	req *pb.DefineFunctionRequest
-	// numInputs is the count of function input slots occupying 0..numInputs-1.
+	// numInputs is the total count of dynamic and bound input slots occupying 0..numInputs-1.
 	numInputs uint32
 	// nodes holds one ssaNode per op in topological execution order.
 	nodes []ssaNode
@@ -163,10 +163,14 @@ type slotPassState struct {
 // an immutable ssaGraph with def-use links and mutation barrier epochs.
 func newSSAGraph(req *pb.DefineFunctionRequest) (*ssaGraph, bool) {
 	ops, slotMeta := req.GetOps(), req.GetSlotMeta()
-	if len(ops) == 0 || len(slotMeta) == 0 || !provenanceValid(req) {
+	if len(ops) == 0 || len(slotMeta) == 0 || slices.Contains(req.GetBoundInputHandles(), 0) || !provenanceValid(req) {
 		return nil, false
 	}
-	total, opStart := int64(req.GetNumInputs()), make([]int, len(ops))
+	totalInputs := int64(req.GetNumInputs()) + int64(len(req.GetBoundInputHandles()))
+	if totalInputs > int64(len(slotMeta)) {
+		return nil, false
+	}
+	total, opStart := totalInputs, make([]int, len(ops))
 	for i, op := range ops {
 		if total > int64(len(slotMeta)) {
 			return nil, false
@@ -177,7 +181,7 @@ func newSSAGraph(req *pb.DefineFunctionRequest) (*ssaGraph, bool) {
 	if total != int64(len(slotMeta)) {
 		return nil, false
 	}
-	g := &ssaGraph{req: req, numInputs: req.GetNumInputs(), nodes: make([]ssaNode, len(ops)), slots: make([]ssaSlotInfo, len(slotMeta))}
+	g := &ssaGraph{req: req, numInputs: uint32(totalInputs), nodes: make([]ssaNode, len(ops)), slots: make([]ssaSlotInfo, len(slotMeta))}
 	for i, m := range slotMeta {
 		g.slots[i] = ssaSlotInfo{meta: m, producer: -1}
 	}
@@ -648,7 +652,9 @@ func rebuildGraph(g *ssaGraph, applied []*ssaRewrite) (*pb.DefineFunctionRequest
 	return &pb.DefineFunctionRequest{
 		SessionId: g.req.GetSessionId(), Name: g.req.GetName(), NumInputs: g.req.GetNumInputs(),
 		Ops: newOps, OutputSlots: newOutputs, Compile: g.req.GetCompile(), SlotMeta: newMeta,
-		Provenance: proto.CloneOf(g.req.GetProvenance()), CompileMode: g.req.GetCompileMode(),
+		Provenance:        proto.CloneOf(g.req.GetProvenance()),
+		CompileMode:       g.req.GetCompileMode(),
+		BoundInputHandles: slices.Clone(g.req.GetBoundInputHandles()),
 	}, true
 }
 

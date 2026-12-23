@@ -1193,6 +1193,15 @@ class _SessionFunction(Protocol):
     def num_inputs(self) -> int: ...
 
     @property
+    def bound_input_handles(self) -> tuple[int, ...]: ...
+
+    @property
+    def bound_handle_set(self) -> frozenset[int]: ...
+
+    @property
+    def bound_cache(self) -> worker_memory.BoundHandleCache | None: ...
+
+    @property
     def num_outputs(self) -> int: ...
 
     @property
@@ -1226,6 +1235,7 @@ class _SessionFunction(Protocol):
         prefetcher: worker_memory.CallPrefetcher,
         lookahead: int,
         input_skeys: set[worker_memory.StorageKey] | None,
+        bound_entries: Sequence[worker_memory.ResidentTensor] = (),
     ) -> tuple[list[worker_memory.ResidentTensor], bool]: ...
 
     def close(self) -> None: ...
@@ -1564,6 +1574,7 @@ class _CompiledFunction:
     num_slots: int
     ops: tuple[_CompiledOp, ...]
     output_slots: tuple[int, ...]
+    bound_input_handles: tuple[int, ...] = ()
     slot_meta: tuple[_SlotMeta | None, ...] = ()
     provenance: _FunctionProvenance | None = None
     deterministic: bool = False
@@ -1577,13 +1588,56 @@ class _CompiledFunction:
     compile_mode: str = _COMPILE_MODE_DEFAULT
     _compiled_entry: _CompiledGraphCacheEntry | None = None
     _compiled_succeeded: bool = False
+    _bound_handle_set: frozenset[int] = field(default=frozenset(), init=False, repr=False)
+    _bound_cache: worker_memory.BoundHandleCache | None = field(
+        default=None, init=False, repr=False
+    )
+    _bound_cache_unregister: Callable[[worker_memory.BoundHandleCache], None] | None = field(
+        default=None, init=False, repr=False
+    )
     _prev_cudagraph_inputs: tuple[_InputAddressRef, ...] | None = field(
         default=None, init=False, repr=False
     )
 
+    def __post_init__(self) -> None:
+        self._bound_handle_set = frozenset(self.bound_input_handles)
+
+    @property
+    def total_inputs(self) -> int:
+        return self.num_inputs + len(self.bound_input_handles)
+
+    @property
+    def bound_handle_set(self) -> frozenset[int]:
+        return self._bound_handle_set
+
+    @property
+    def bound_cache(self) -> worker_memory.BoundHandleCache | None:
+        return self._bound_cache
+
     @property
     def num_outputs(self) -> int:
         return len(self.output_slots)
+
+    def attach_bound_cache(
+        self,
+        cache: worker_memory.BoundHandleCache,
+        unregister: Callable[[worker_memory.BoundHandleCache], None],
+    ) -> None:
+        """Attaches a memory-manager bound-handle cache to this function."""
+        self._detach_bound_cache()
+        self._bound_cache = cache
+        self._bound_cache_unregister = unregister
+
+    def _detach_bound_cache(self) -> None:
+        cache = self._bound_cache
+        unregister = self._bound_cache_unregister
+        self._bound_cache = None
+        self._bound_cache_unregister = None
+        if cache is not None:
+            if unregister is not None:
+                unregister(cache)
+            else:
+                cache.entries = None
 
     def _detach_compiled_entry(self) -> None:
         self._prev_cudagraph_inputs = None
@@ -1597,9 +1651,10 @@ class _CompiledFunction:
         self,
         inputs: Sequence[worker_memory.ResidentTensor],
     ) -> bool:
-        """Reports whether any input might be a persistent tensor not yet marked static."""
+        """Reports whether any dynamic input might be a persistent tensor not yet marked static."""
         mutated = frozenset(self.mutates_input_slots)
-        for idx, inp in enumerate(inputs):
+        for idx in range(self.num_inputs):
+            inp = inputs[idx]
             if (
                 not inp.read_only
                 and idx not in mutated
@@ -1612,20 +1667,20 @@ class _CompiledFunction:
         self,
         inputs: Sequence[worker_memory.ResidentTensor],
     ) -> None:
-        """Marks mutated, read-only, and persistent inputs as unguarded static addresses."""
+        """Marks mutated, read-only, bound, and persistent inputs as unguarded static addresses."""
         for idx in self.mutates_input_slots:
             _mark_unguarded_static(inputs[idx].tensor)
         prev_inputs = self._prev_cudagraph_inputs
         for idx, inp in enumerate(inputs):
             tensor = inp.tensor
-            if inp.read_only:
+            if inp.read_only or idx >= self.num_inputs:
                 _mark_unguarded_static(tensor)
                 continue
             if prev_inputs is not None and idx < len(prev_inputs):
                 prev_ref, prev_ptr = prev_inputs[idx]
                 if prev_ref() is tensor and prev_ptr == tensor.data_ptr():
                     _mark_unguarded_static(tensor)
-        self._prev_cudagraph_inputs = _snapshot_input_refs(inputs)
+        self._prev_cudagraph_inputs = _snapshot_input_refs(inputs[: self.num_inputs])
 
     def compile(
         self,
@@ -1662,9 +1717,9 @@ class _CompiledFunction:
         inputs: Sequence[worker_memory.ResidentTensor],
     ) -> None:
         """Rejects direct and view-mediated mutations of read-only inputs before prepare_mutation runs."""
-        if len(inputs) != self.num_inputs:
+        if len(inputs) != self.total_inputs:
             raise ValueError(
-                f"function {self.name or '<unnamed>'!r} expects {self.num_inputs} inputs, got {len(inputs)}"
+                f"function {self.name or '<unnamed>'!r} expects {self.total_inputs} inputs, got {len(inputs)}"
             )
         if not any(inputs[s].read_only for s in self.mutates_input_slots):
             return
@@ -1879,7 +1934,7 @@ class _CompiledFunction:
             and self._has_unclassified_cudagraph_inputs(inputs)
         ):
             outputs = execute_function(self, inputs)
-            self._prev_cudagraph_inputs = _snapshot_input_refs(inputs)
+            self._prev_cudagraph_inputs = _snapshot_input_refs(inputs[: self.num_inputs])
             return outputs, compiled_or_waited
 
         def _invoke(compiled: Callable[..., object]) -> object:
@@ -1966,10 +2021,20 @@ class _CompiledFunction:
         prefetcher: worker_memory.CallPrefetcher,
         lookahead: int,
         input_skeys: set[worker_memory.StorageKey] | None,
+        bound_entries: Sequence[worker_memory.ResidentTensor] = (),
     ) -> tuple[list[worker_memory.ResidentTensor], bool]:
+        has_bound_cache = bool(bound_entries)
         entry = self._compiled_entry
         if entry is not None:
             if entry.is_active:
+                if has_bound_cache:
+                    return _execute_with_bound_entries(
+                        self._execute_with_compile_info,
+                        input_handles[: self.num_inputs],
+                        bound_entries,
+                        prefetcher,
+                        input_skeys,
+                    )
                 return _execute_all_inputs_with_prefetch(
                     self._execute_with_compile_info, input_handles, prefetcher, input_skeys
                 )
@@ -1980,24 +2045,31 @@ class _CompiledFunction:
 
         def step_handles(step_idx: int) -> list[int]:
             if step_idx < num_ops:
-                return [input_handles[s] for s in self.ops[step_idx].input_slots]
-            if step_idx == num_ops:
-                return [input_handles[s] for s in self.passthrough_input_slots]
-            return []
+                slot_indices = self.ops[step_idx].input_slots
+            elif step_idx == num_ops:
+                slot_indices = self.passthrough_input_slots
+            else:
+                return []
+            if has_bound_cache:
+                return [input_handles[s] for s in slot_indices if s < self.num_inputs]
+            return [input_handles[s] for s in slot_indices]
 
         def load_input_slots(slot_indices: Sequence[int]) -> None:
             for slot in slot_indices:
                 if slot not in loaded_inputs:
-                    entry = prefetcher.await_handle(input_handles[slot])
+                    if has_bound_cache and slot >= self.num_inputs:
+                        resident = bound_entries[slot - self.num_inputs]
+                    else:
+                        resident = prefetcher.await_handle(input_handles[slot])
                     slots[slot] = _SlotValue(
-                        value=entry.tensor,
-                        read_only=entry.read_only,
-                        shared_keys=entry.shared_weight_ids,
+                        value=resident.tensor,
+                        read_only=resident.read_only,
+                        shared_keys=resident.shared_weight_ids,
                     )
                     loaded_inputs.add(slot)
                     if (
                         input_skeys is not None
-                        and (skey := worker_memory.storage_key(entry.tensor)) is not None
+                        and (skey := worker_memory.storage_key(resident.tensor)) is not None
                     ):
                         input_skeys.add(skey)
 
@@ -2021,6 +2093,7 @@ class _CompiledFunction:
             slots.clear()
 
     def close(self) -> None:
+        self._detach_bound_cache()
         self._detach_compiled_entry()
 
 
@@ -2060,6 +2133,29 @@ def _execute_all_inputs_with_prefetch(
                 and (skey := worker_memory.storage_key(entry.tensor)) is not None
             ):
                 input_skeys.add(skey)
+        return run(inputs)
+    finally:
+        inputs.clear()
+
+
+def _execute_with_bound_entries(
+    run: Callable[[Sequence[worker_memory.ResidentTensor]], _T],
+    dynamic_handles: Sequence[int],
+    bound_entries: Sequence[worker_memory.ResidentTensor],
+    prefetcher: worker_memory.CallPrefetcher,
+    input_skeys: set[worker_memory.StorageKey] | None,
+) -> _T:
+    """Resolves only dynamic handles through prefetcher and appends cached bound entries."""
+    prefetcher.schedule(dynamic_handles)
+    inputs: list[worker_memory.ResidentTensor] = []
+    try:
+        for handle in dynamic_handles:
+            inputs.append(prefetcher.await_handle(handle))
+        inputs.extend(bound_entries)
+        if input_skeys is not None:
+            for entry in inputs:
+                if (skey := worker_memory.storage_key(entry.tensor)) is not None:
+                    input_skeys.add(skey)
         return run(inputs)
     finally:
         inputs.clear()
@@ -2225,6 +2321,9 @@ class _AOTIPackageFunction:
     mutated_inputs: frozenset[int] | None
     _loader: aoti.PackageLoader | None
     _out_spec: pytree.TreeSpec
+    bound_input_handles: tuple[int, ...] = ()
+    bound_handle_set: frozenset[int] = frozenset()
+    bound_cache: worker_memory.BoundHandleCache | None = None
     deterministic: bool = False
     aliased_output_indices: frozenset[int] = frozenset()
     output_origins: tuple[frozenset[int], ...] = ()
@@ -2270,8 +2369,9 @@ class _AOTIPackageFunction:
         prefetcher: worker_memory.CallPrefetcher,
         lookahead: int,
         input_skeys: set[worker_memory.StorageKey] | None,
+        bound_entries: Sequence[worker_memory.ResidentTensor] = (),
     ) -> tuple[list[worker_memory.ResidentTensor], bool]:
-        del lookahead
+        del lookahead, bound_entries
         return (
             _execute_all_inputs_with_prefetch(self.execute, input_handles, prefetcher, input_skeys),
             False,
@@ -2291,6 +2391,9 @@ class _XLAPackageFunction:
     _out_spec: pytree.TreeSpec
     output_input_aliases: tuple[frozenset[int], ...]
     _compiled: Callable[..., object] | None
+    bound_input_handles: tuple[int, ...] = ()
+    bound_handle_set: frozenset[int] = frozenset()
+    bound_cache: worker_memory.BoundHandleCache | None = None
     deterministic: bool = False
     input_alias_groups: tuple[frozenset[int], ...] = ()
     _warmed: bool = field(default=False, init=False, repr=False)
@@ -2352,8 +2455,9 @@ class _XLAPackageFunction:
         prefetcher: worker_memory.CallPrefetcher,
         lookahead: int,
         input_skeys: set[worker_memory.StorageKey] | None,
+        bound_entries: Sequence[worker_memory.ResidentTensor] = (),
     ) -> tuple[list[worker_memory.ResidentTensor], bool]:
-        del lookahead
+        del lookahead, bound_entries
         return _execute_all_inputs_with_prefetch(
             self._execute_with_compile_info, input_handles, prefetcher, input_skeys
         )
@@ -2371,6 +2475,9 @@ class _ServingStepFunction:
 
     name: str
     step_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None
+    bound_input_handles: tuple[int, ...] = ()
+    bound_handle_set: frozenset[int] = frozenset()
+    bound_cache: worker_memory.BoundHandleCache | None = None
     deterministic: bool = False
     mutates_input_slots: tuple[int, ...] = ()
     aliased_output_indices: frozenset[int] = frozenset()
@@ -2416,8 +2523,9 @@ class _ServingStepFunction:
         prefetcher: worker_memory.CallPrefetcher,
         lookahead: int,
         input_skeys: set[worker_memory.StorageKey] | None,
+        bound_entries: Sequence[worker_memory.ResidentTensor] = (),
     ) -> tuple[list[worker_memory.ResidentTensor], bool]:
-        del lookahead
+        del lookahead, bound_entries
         return (
             _execute_all_inputs_with_prefetch(self.execute, input_handles, prefetcher, input_skeys),
             False,
@@ -3707,10 +3815,18 @@ def _execute_call_function(
     *,
     output_handles: Sequence[int] = (),
     build_meta: bool = True,
+    bound_entries: Sequence[worker_memory.ResidentTensor] = (),
 ) -> tuple[list[worker_pb2.TensorMeta], worker_stats.OpTimer, bool]:
     """Runs one session function with lookahead prefetching, returning outputs, timer, and cold-compile flag."""
     input_skeys: set[worker_memory.StorageKey] = set()
     out_entries: list[worker_memory.ResidentTensor] = []
+    has_bound_cache = bool(bound_entries)
+
+    def resolve_slot(slot: int) -> worker_memory.ResidentTensor:
+        if has_bound_cache and slot >= fn.num_inputs:
+            return bound_entries[slot - fn.num_inputs]
+        return prefetcher.await_handle(input_handles[slot])
+
     try:
         if fn.mutates_input_slots:
             prefetcher.schedule([input_handles[s] for s in fn.mutates_input_slots])
@@ -3719,8 +3835,10 @@ def _execute_call_function(
                 for s in fn.mutates_input_slots
             ]
             if any(entry.read_only for _, entry in mutated_entries):
-                prefetcher.schedule(input_handles)
-                fn.validate_inputs([prefetcher.await_handle(h) for h in input_handles])
+                prefetcher.schedule(
+                    input_handles[: fn.num_inputs] if has_bound_cache else input_handles
+                )
+                fn.validate_inputs([resolve_slot(s) for s in range(len(input_handles))])
             mutated = [h for h, entry in mutated_entries if not entry.read_only]
             if mutated:
                 session.prepare_mutation(mutated)
@@ -3735,6 +3853,7 @@ def _execute_call_function(
             prefetcher,
             session.memory.config.prefetch_ops,
             input_skeys if can_record else None,
+            bound_entries,
         )
         timer.stop()
         if not build_meta and len(output_handles) != len(out_entries):
@@ -4024,12 +4143,20 @@ def compile_function(
     """Validates and compiles a DefineFunctionRequest into an executable op graph."""
     compile_mode = _normalize_compile_mode(request.compile_mode)
     num_inputs = int(request.num_inputs)
-    num_slots = num_inputs
+    bound_input_handles_list: list[int] = []
+    for idx, raw_handle in enumerate(request.bound_input_handles):
+        h = int(raw_handle)
+        if h == 0:
+            raise ValueError(f"bound_input_handles[{idx}] must be non-zero")
+        bound_input_handles_list.append(h)
+    bound_input_handles = tuple(bound_input_handles_list)
+    total_inputs = num_inputs + len(bound_input_handles)
+    num_slots = total_inputs
     defined_at: dict[int, int] = {}
     last_use: dict[int, int] = {}
     ops: list[_CompiledOp] = []
     # Track slot origins so writes through views taint inputs and XLA outputs link aliases.
-    slot_origins: list[frozenset[int]] = [frozenset({i}) for i in range(num_inputs)]
+    slot_origins: list[frozenset[int]] = [frozenset({i}) for i in range(total_inputs)]
     mutated_inputs: set[int] = set()
     all_ops_deterministic = True
 
@@ -4038,7 +4165,7 @@ def compile_function(
         op = _compile_op(op_idx, op_proto, num_slots, device, used_slots)
         op = replace(
             op,
-            input_slots=tuple(dict.fromkeys(slot for slot in used_slots if slot < num_inputs)),
+            input_slots=tuple(dict.fromkeys(slot for slot in used_slots if slot < total_inputs)),
         )
         for slot in used_slots:
             last_use[slot] = op_idx
@@ -4059,7 +4186,7 @@ def compile_function(
         if not traits.may_alias:
             if written_slots:
                 mutated_inputs.update(
-                    i for s in written_slots for i in slot_origins[s] if i < num_inputs
+                    i for s in written_slots for i in slot_origins[s] if i < total_inputs
                 )
             for slot in range(op.output_start, op.output_start + produced):
                 defined_at[slot] = op_idx
@@ -4075,7 +4202,7 @@ def compile_function(
             if conservative:
                 if written_slots:
                     mutated_inputs.update(
-                        i for s in used_slots for i in slot_origins[s] if i < num_inputs
+                        i for s in used_slots for i in slot_origins[s] if i < total_inputs
                     )
                     _merge_slot_origins(slot_origins, used_slots)
                 out_origin = (
@@ -4098,7 +4225,7 @@ def compile_function(
                                 _merge_slot_origins(slot_origins, slots_i | slots_j)
                 if written_slots:
                     mutated_inputs.update(
-                        i for s in written_slots for i in slot_origins[s] if i < num_inputs
+                        i for s in written_slots for i in slot_origins[s] if i < total_inputs
                     )
                 for out_idx in range(produced):
                     slot = op.output_start + out_idx
@@ -4144,23 +4271,24 @@ def compile_function(
     input_alias_groups = tuple(
         dict.fromkeys(
             group
-            for origins in slot_origins[:num_inputs]
-            if len(group := frozenset(i for i in origins if i < num_inputs)) >= 2
+            for origins in slot_origins[:total_inputs]
+            if len(group := frozenset(i for i in origins if i < total_inputs)) >= 2
         )
     )
     aliased_outputs = frozenset(
-        idx for idx, origins in enumerate(output_origins) if any(o < num_inputs for o in origins)
+        idx for idx, origins in enumerate(output_origins) if any(o < total_inputs for o in origins)
     )
     output_input_aliases = tuple(
-        frozenset(o for o in origins if o < num_inputs) for origins in output_origins
+        frozenset(o for o in origins if o < total_inputs) for origins in output_origins
     )
-    passthrough_inputs = tuple(dict.fromkeys(slot for slot in output_slots if slot < num_inputs))
+    passthrough_inputs = tuple(dict.fromkeys(slot for slot in output_slots if slot < total_inputs))
     fn = _CompiledFunction(
         name=request.name,
         num_inputs=num_inputs,
         num_slots=num_slots,
         ops=compiled_ops,
         output_slots=output_slots,
+        bound_input_handles=bound_input_handles,
         slot_meta=slot_meta,
         provenance=provenance,
         deterministic=all_ops_deterministic and not mutated_inputs,
@@ -4260,7 +4388,8 @@ def _compiled_graph_cache_key(
         hasher.update(b"P1" if prologue_fusion else b"P0")
     if _uses_inductor_cudagraphs(device, fn.compile_mode):
         hasher.update(b"CG1")
-    hasher.update(struct.pack("!QQ", fn.num_inputs, len(fn.ops)))
+        hasher.update(struct.pack("!Q", fn.num_inputs))
+    hasher.update(struct.pack("!QQ", fn.total_inputs, len(fn.ops)))
     for op in fn.ops:
         update_str(op.op_name)
         hasher.update(struct.pack("!QQ", op.unpack_outputs, len(op.args)))
@@ -4353,7 +4482,7 @@ class _OpGraphModule(torch.nn.Module):
 def _build_op_graph_module(fn: _CompiledFunction) -> _OpGraphModule:
     """Builds a straight-line nn.Module executing fn's validated operator DAG."""
     graph = torch.fx.Graph()
-    nodes: list[torch.fx.Node] = [graph.placeholder(f"in_{i}") for i in range(fn.num_inputs)]
+    nodes: list[torch.fx.Node] = [graph.placeholder(f"in_{i}") for i in range(fn.total_inputs)]
     for op in fn.ops:
         fx_args = tuple(_arg_to_fx(a, nodes) for a in op.args)
         fx_kwargs = {k: _arg_to_fx(v, nodes) for k, v in op.kwargs}
@@ -4764,9 +4893,9 @@ def execute_function(
     inputs: Sequence[worker_memory.ResidentTensor],
 ) -> list[worker_memory.ResidentTensor]:
     """Executes a compiled straight-line op graph under torch.no_grad()."""
-    if len(inputs) != fn.num_inputs:
+    if len(inputs) != fn.total_inputs:
         raise ValueError(
-            f"function {fn.name or '<unnamed>'!r} expects {fn.num_inputs} inputs, got {len(inputs)}"
+            f"function {fn.name or '<unnamed>'!r} expects {fn.total_inputs} inputs, got {len(inputs)}"
         )
     slots: list[_SlotValue] = [_EMPTY_SLOT] * fn.num_slots
     for idx, entry in enumerate(inputs):
@@ -5842,6 +5971,23 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                 if session.closed:
                     fn.close()
                     context.abort(grpc.StatusCode.NOT_FOUND, f"session {session.session_id!r} not found")
+                if fn.bound_input_handles:
+                    session.flush_fast_table()
+                    missing = session.memory.missing_handle(
+                        session.session_id, fn.bound_input_handles
+                    )
+                    if missing is not None:
+                        fn.close()
+                        context.abort(
+                            grpc.StatusCode.NOT_FOUND,
+                            f"bound tensor handle {missing} not found in session {session.session_id!r}",
+                        )
+                    fn.attach_bound_cache(
+                        session.memory.register_bound_cache(
+                            session.session_id, fn.bound_input_handles
+                        ),
+                        session.memory.unregister_bound_cache,
+                    )
                 handle = session.store_function(fn)
         return worker_pb2.DefineFunctionResponse(
             handle=handle,
@@ -5935,26 +6081,49 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                     )
         if free_handles:
             _check_not_protected(free_handles, session.protected_handles, "tensor")
-        input_handles = [int(h) for h in input_handles_raw]
-        can_record = (
-            fn.deterministic
-            and session.can_rematerialize()
-            and not ({int(h) for h in free_handles}.intersection(input_handles))
+        dynamic_handles = [int(h) for h in input_handles_raw]
+        bound_handles = fn.bound_input_handles
+        all_input_handles = (
+            [*dynamic_handles, *bound_handles] if bound_handles else dynamic_handles
         )
+        free_overlap = False
+        if free_handles:
+            dynamic_set = set(dynamic_handles)
+            bound_set = fn.bound_handle_set
+            free_overlap = any(
+                int(h) in dynamic_set or int(h) in bound_set for h in free_handles
+            )
+        can_record = fn.deterministic and session.can_rematerialize() and not free_overlap
         try:
+            bound_entries: tuple[worker_memory.ResidentTensor, ...] = ()
+            prefetch_handles = all_input_handles
+            if (bound_cache := fn.bound_cache) is not None and session.can_use_fast_exec():
+                session.flush_fast_table()
+                cached_bound = session.memory.resolve_bound_cache(bound_cache)
+                if cached_bound is not None:
+                    bound_entries = cached_bound
+                    mutated_bound = [
+                        all_input_handles[s]
+                        for s in fn.mutates_input_slots
+                        if s >= fn.num_inputs
+                    ]
+                    prefetch_handles = (
+                        [*dynamic_handles, *mutated_bound] if mutated_bound else dynamic_handles
+                    )
             with _rollback_handles(session) as created:
-                with session.call_prefetcher(input_handles) as prefetcher:
+                with session.call_prefetcher(prefetch_handles) as prefetcher:
                     outputs, timer, ran_cold = _execute_call_function(
                         session,
                         fn,
                         label,
-                        input_handles,
+                        all_input_handles,
                         free_handles,
                         prefetcher,
                         can_record,
                         created,
                         output_handles=output_handles,
                         build_meta=build_meta,
+                        bound_entries=bound_entries,
                     )
                 session.stats.commit_call(function_handle, fn.name, timer, compiled=ran_cold)
         except KeyError as e:

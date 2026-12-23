@@ -363,7 +363,7 @@ class FunctionOp(_message.Message):
     def __init__(self, op: _Optional[str] = ..., args: _Optional[_Iterable[_Union[OpArg, _Mapping[_Any, _Any]]]] = ..., kwargs: _Optional[_Iterable[_Union[NamedOpArg, _Mapping[_Any, _Any]]]] = ..., unpack_outputs: _Optional[int] = ..., provenance_id: _Optional[int] = ...) -> None: ...
 
 class DefineFunctionRequest(_message.Message):
-    __slots__ = ("session_id", "name", "num_inputs", "ops", "output_slots", "compile", "slot_meta", "provenance", "compile_mode")
+    __slots__ = ("session_id", "name", "num_inputs", "ops", "output_slots", "compile", "slot_meta", "provenance", "compile_mode", "bound_input_handles")
     SESSION_ID_FIELD_NUMBER: _ClassVar[int]
     NAME_FIELD_NUMBER: _ClassVar[int]
     NUM_INPUTS_FIELD_NUMBER: _ClassVar[int]
@@ -373,6 +373,7 @@ class DefineFunctionRequest(_message.Message):
     SLOT_META_FIELD_NUMBER: _ClassVar[int]
     PROVENANCE_FIELD_NUMBER: _ClassVar[int]
     COMPILE_MODE_FIELD_NUMBER: _ClassVar[int]
+    BOUND_INPUT_HANDLES_FIELD_NUMBER: _ClassVar[int]
     session_id: str
     name: str
     num_inputs: int
@@ -382,7 +383,8 @@ class DefineFunctionRequest(_message.Message):
     slot_meta: _containers.RepeatedCompositeFieldContainer[SlotMeta]
     provenance: FunctionProvenance
     compile_mode: str
-    def __init__(self, session_id: _Optional[str] = ..., name: _Optional[str] = ..., num_inputs: _Optional[int] = ..., ops: _Optional[_Iterable[_Union[FunctionOp, _Mapping[_Any, _Any]]]] = ..., output_slots: _Optional[_Iterable[int]] = ..., compile: _Optional[bool] = ..., slot_meta: _Optional[_Iterable[_Union[SlotMeta, _Mapping[_Any, _Any]]]] = ..., provenance: _Optional[_Union[FunctionProvenance, _Mapping[_Any, _Any]]] = ..., compile_mode: _Optional[str] = ...) -> None: ...
+    bound_input_handles: _containers.RepeatedScalarFieldContainer[int]
+    def __init__(self, session_id: _Optional[str] = ..., name: _Optional[str] = ..., num_inputs: _Optional[int] = ..., ops: _Optional[_Iterable[_Union[FunctionOp, _Mapping[_Any, _Any]]]] = ..., output_slots: _Optional[_Iterable[int]] = ..., compile: _Optional[bool] = ..., slot_meta: _Optional[_Iterable[_Union[SlotMeta, _Mapping[_Any, _Any]]]] = ..., provenance: _Optional[_Union[FunctionProvenance, _Mapping[_Any, _Any]]] = ..., compile_mode: _Optional[str] = ..., bound_input_handles: _Optional[_Iterable[int]] = ...) -> None: ...
 
 class DefineFunctionResponse(_message.Message):
     __slots__ = ("handle", "name", "num_inputs", "num_outputs")

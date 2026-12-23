@@ -1011,7 +1011,7 @@ func (s *Server) DefineFunction(ctx context.Context, req *pb.DefineFunctionReque
 	}
 	resp, err := rs.client.DefineFunction(ctx, fwd)
 	if err != nil {
-		if status.Code(err) == codes.NotFound {
+		if len(fwd.GetBoundInputHandles()) == 0 && status.Code(err) == codes.NotFound {
 			rs.onNotFound(ctx, s, sessionID)
 		}
 		return nil, err
