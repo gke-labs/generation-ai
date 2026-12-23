@@ -112,6 +112,8 @@ var (
 		"aten.gt.Tensor":                            true,
 		"aten.index.Tensor":                         true,
 		"aten.index_add.default":                    true,
+		"aten.index_copy.default":                   true,
+		"aten.index_put.default":                    true,
 		"aten.index_select.default":                 true,
 		"aten.layer_norm.default":                   true,
 		"aten.le.Scalar":                            true,
@@ -441,17 +443,23 @@ func hasWhileLoop(ops []*pb.FunctionOp) bool {
 	})
 }
 
-func provenanceValid(req *pb.DefineFunctionRequest) bool {
-	p := req.GetProvenance()
+func validateProvenanceTable(p *pb.FunctionProvenance) (uint32, bool) {
 	nP, nT, nS := uint32(len(p.GetModulePaths())), uint32(len(p.GetModuleTypes())), uint32(len(p.GetSourceLocations()))
 	nM, nE := uint32(len(p.GetModules())), uint32(len(p.GetEntries()))
 	for i, sc := range p.GetModules() {
 		if sc.GetParentId() >= uint32(i+1) || sc.GetPathId() > nP || sc.GetTypeId() > nT {
-			return false
+			return 0, false
 		}
 	}
-	return !slices.ContainsFunc(p.GetEntries(), func(e *pb.OpProvenance) bool { return e.GetModuleId() > nM || e.GetSourceId() > nS }) &&
-		!slices.ContainsFunc(req.GetOps(), func(op *pb.FunctionOp) bool { return op.GetProvenanceId() > nE })
+	if slices.ContainsFunc(p.GetEntries(), func(e *pb.OpProvenance) bool { return e.GetModuleId() > nM || e.GetSourceId() > nS }) {
+		return 0, false
+	}
+	return nE, true
+}
+
+func provenanceValid(req *pb.DefineFunctionRequest) bool {
+	nE, ok := validateProvenanceTable(req.GetProvenance())
+	return ok && !slices.ContainsFunc(req.GetOps(), func(op *pb.FunctionOp) bool { return op.GetProvenanceId() > nE })
 }
 
 func isPureOp(op *pb.FunctionOp) bool {
@@ -1177,6 +1185,26 @@ func collectOpValueSlots(op *pb.FunctionOp, limit uint32) ([]uint32, bool) {
 	})
 }
 
+func visitOpArgSlots(arg *pb.OpArg, fn func(*uint32) bool) bool {
+	var walk func(*pb.OpArg, int) bool
+	walk = func(a *pb.OpArg, depth int) bool {
+		if a == nil {
+			return true
+		}
+		if depth > maxFusionArgDepth {
+			return false
+		}
+		switch k := a.GetKind().(type) {
+		case *pb.OpArg_ValueSlot:
+			return fn(&k.ValueSlot)
+		case *pb.OpArg_SequenceVal:
+			return !slices.ContainsFunc(k.SequenceVal.GetItems(), func(it *pb.OpArg) bool { return !walk(it, depth+1) })
+		}
+		return true
+	}
+	return walk(arg, 0)
+}
+
 func visitOpValueSlots(op *pb.FunctionOp, fn func(*uint32) bool) bool {
 	if wl := op.GetWhileLoop(); wl != nil {
 		for i := range wl.CarriedSlots {
@@ -1191,22 +1219,6 @@ func visitOpValueSlots(op *pb.FunctionOp, fn func(*uint32) bool) bool {
 		}
 		return true
 	}
-	var walk func(*pb.OpArg, int) bool
-	walk = func(arg *pb.OpArg, depth int) bool {
-		if arg == nil {
-			return true
-		}
-		if depth > maxFusionArgDepth {
-			return false
-		}
-		switch k := arg.GetKind().(type) {
-		case *pb.OpArg_ValueSlot:
-			return fn(&k.ValueSlot)
-		case *pb.OpArg_SequenceVal:
-			return !slices.ContainsFunc(k.SequenceVal.GetItems(), func(it *pb.OpArg) bool { return !walk(it, depth+1) })
-		}
-		return true
-	}
-	return !slices.ContainsFunc(op.GetArgs(), func(a *pb.OpArg) bool { return !walk(a, 0) }) &&
-		!slices.ContainsFunc(op.GetKwargs(), func(kw *pb.NamedOpArg) bool { return !walk(kw.GetValue(), 0) })
+	return !slices.ContainsFunc(op.GetArgs(), func(a *pb.OpArg) bool { return !visitOpArgSlots(a, fn) }) &&
+		!slices.ContainsFunc(op.GetKwargs(), func(kw *pb.NamedOpArg) bool { return !visitOpArgSlots(kw.GetValue(), fn) })
 }

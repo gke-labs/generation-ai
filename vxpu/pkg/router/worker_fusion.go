@@ -173,11 +173,25 @@ func activeRewriteRulesWithLookup(device string, rules []ssaRewriteRule, lookup 
 // closed at runtime (and hoisting across pure intervening ops may shift runtime
 // error ordering).
 func rewriteDefineFunctionForDevice(req *pb.DefineFunctionRequest, device string) (*pb.DefineFunctionRequest, []*pb.FunctionRewriteRuleInfo) {
-	active := activeRewriteRulesForDevice(device, defaultRewriteRules)
-	if len(active) == 0 {
-		return req, nil
+	return rewriteDefineFunctionForDeviceWithRules(req, device, activeRewriteRulesForDevice(device, defaultRewriteRules))
+}
+
+func rewriteDefineFunctionForDeviceWithRules(req *pb.DefineFunctionRequest, device string, active []ssaRewriteRule) (*pb.DefineFunctionRequest, []*pb.FunctionRewriteRuleInfo) {
+	cur := req
+	var summary []*pb.FunctionRewriteRuleInfo
+	if len(active) > 0 {
+		cur, summary = rewriteDefineFunctionWithRuleSummary(cur, active)
 	}
-	return rewriteDefineFunctionWithRuleSummary(req, active)
+	if kernelplan.NormalizeDeviceType(device) == "cuda" && hasWhileLoop(cur.GetOps()) {
+		if donated, count := donateWhileLoopBuffers(cur); count > 0 {
+			cur = donated
+			summary = append(summary, &pb.FunctionRewriteRuleInfo{
+				Rule:         whileLoopBufferDonationRuleName,
+				AppliedCount: uint32(count),
+			})
+		}
+	}
+	return cur, summary
 }
 
 func opSlotArg(s uint32) *pb.OpArg { return &pb.OpArg{Kind: &pb.OpArg_ValueSlot{ValueSlot: s}} }

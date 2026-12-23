@@ -564,6 +564,20 @@ if ! grep -F -q -e "--- PASS: TestTensorWorker_RemoteFrontendParity" /tmp/router
 fi
 rm -f /tmp/router_remote_frontend_gpu_test.out
 
+# Run functional torch._higher_order_ops.while_loop KV-cache buffer donation test through vxpu-router to L4 GPU worker.
+# In this job a skip or failure is fatal.
+if ! (cd "${REPO_ROOT}/vxpu" && VXPU_TEST_DEVICE=cuda go test -v -count=1 -run TestTensorWorker_WhileLoopBufferDonation ./pkg/router) > /tmp/router_while_loop_donation_gpu_test.out 2>&1; then
+  cat /tmp/router_while_loop_donation_gpu_test.out
+  echo "Error: TestTensorWorker_WhileLoopBufferDonation on GPU did not pass" >&2
+  exit 1
+fi
+cat /tmp/router_while_loop_donation_gpu_test.out
+if ! grep -F -q -e "--- PASS: TestTensorWorker_WhileLoopBufferDonation" /tmp/router_while_loop_donation_gpu_test.out; then
+  echo "Error: TestTensorWorker_WhileLoopBufferDonation on GPU skipped or did not pass" >&2
+  exit 1
+fi
+rm -f /tmp/router_while_loop_donation_gpu_test.out
+
 # Run TorchAoConfig quantization parity test from a CPU-side client through vxpu-router to L4 GPU worker.
 # In this job a skip or failure is fatal.
 if ! (cd "${REPO_ROOT}/vxpu" && VXPU_TEST_DEVICE=cuda go test -v -count=1 -run TestTensorWorker_TorchAoQuantizationParity ./pkg/router) > /tmp/router_torchao_quant_gpu_test.out 2>&1; then
