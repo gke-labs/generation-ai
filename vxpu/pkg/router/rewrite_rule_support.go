@@ -100,3 +100,13 @@ func bindOpArgs(op *pb.FunctionOp, names ...string) ([]*pb.OpArg, bool) {
 	}
 	return bindOp(op, op.GetOp(), 0, names...)
 }
+
+func validSlotMeta(m *pb.SlotMeta, rank int) bool {
+	return m != nil && m.GetDtype() != "" && len(m.GetShape()) == rank &&
+		!slices.ContainsFunc(m.GetShape(), func(d int64) bool { return d < 0 })
+}
+
+func validSlotMetaMin(m *pb.SlotMeta, minRank int) bool {
+	return m != nil && m.GetDtype() != "" && len(m.GetShape()) >= minRank &&
+		!slices.ContainsFunc(m.GetShape(), func(d int64) bool { return d < 0 })
+}
