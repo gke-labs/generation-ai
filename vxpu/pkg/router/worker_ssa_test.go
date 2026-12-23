@@ -364,6 +364,77 @@ func TestSSAGraph_MutationBarrierAndAliasingSafety(t *testing.T) {
 			t.Fatalf("forward-slot forwarding = %d, want 0", n)
 		}
 	})
+
+	t.Run("enforces alias safety when multiple old slots target one new slot", func(t *testing.T) {
+		mergeRule := []ssaRewriteRule{{
+			opNames: []string{"aten.relu.default"},
+			match: func(g *ssaGraph, n *ssaNode) *ssaRewrite {
+				if n.idx != 0 || len(g.nodes) < 2 || g.nodes[1].op.GetOp() != "aten.relu.default" {
+					return nil
+				}
+				rw := g.newRewrite(n, n, &g.nodes[1])
+				out := rw.emit(&pb.FunctionOp{Op: "aten.silu.default", Args: []*pb.OpArg{slotArg(0)}}, m)[0]
+				rw.replaceSlot(n.outputs[0], out)
+				rw.replaceSlot(g.nodes[1].outputs[0], out)
+				return rw
+			},
+		}}
+		// Escaping both merged slots to OutputSlots must be rejected.
+		escaped := &pb.DefineFunctionRequest{
+			NumInputs: 1,
+			Ops: []*pb.FunctionOp{
+				{Op: "aten.relu.default", Args: []*pb.OpArg{slotArg(0)}},
+				{Op: "aten.relu.default", Args: []*pb.OpArg{slotArg(0)}},
+			},
+			OutputSlots: []uint32{1, 2},
+			SlotMeta:    []*pb.SlotMeta{m, m, m},
+		}
+		if got, n := rewriteDefineFunctionWithRules(escaped, mergeRule); n != 0 || got != escaped {
+			t.Fatalf("escaped multi-target merge = %d, want 0", n)
+		}
+		// Mutating one merged slot in place after a barrier must be rejected.
+		mutated := &pb.DefineFunctionRequest{
+			NumInputs: 1,
+			Ops: []*pb.FunctionOp{
+				{Op: "aten.relu.default", Args: []*pb.OpArg{slotArg(0)}},            // 1
+				{Op: "aten.relu.default", Args: []*pb.OpArg{slotArg(0)}},            // 2
+				{Op: "aten.add_.Tensor", Args: []*pb.OpArg{slotArg(1), slotArg(1)}}, // 3 (mutates 1)
+				{Op: "aten.neg.default", Args: []*pb.OpArg{slotArg(2)}},             // 4 (reads 2)
+			},
+			OutputSlots: []uint32{4},
+			SlotMeta:    []*pb.SlotMeta{m, m, m, m, m},
+		}
+		if got, n := rewriteDefineFunctionWithRules(mutated, mergeRule); n != 0 || got != mutated {
+			t.Fatalf("mutated multi-target merge = %d, want 0", n)
+		}
+		// Pure same-epoch consumers of both merged slots remain safe to merge.
+		pureOnly := &pb.DefineFunctionRequest{
+			NumInputs: 1,
+			Ops: []*pb.FunctionOp{
+				{Op: "aten.relu.default", Args: []*pb.OpArg{slotArg(0)}},           // 1
+				{Op: "aten.relu.default", Args: []*pb.OpArg{slotArg(0)}},           // 2
+				{Op: "aten.add.Tensor", Args: []*pb.OpArg{slotArg(1), slotArg(2)}}, // 3
+			},
+			OutputSlots: []uint32{3},
+			SlotMeta:    []*pb.SlotMeta{m, m, m, m},
+		}
+		if got, n := rewriteDefineFunctionWithRules(pureOnly, mergeRule); n != 1 || len(got.GetOps()) != 2 {
+			t.Fatalf("pure multi-target merge = (%d, len=%d), want (1, 2)", n, len(got.GetOps()))
+		}
+		// Canonical dtype aliases ("float" vs "float32") on aten.to.dtype remain may-alias.
+		floatAlias := &pb.DefineFunctionRequest{
+			NumInputs: 1,
+			Ops: []*pb.FunctionOp{
+				{Op: "aten.to.dtype", Args: []*pb.OpArg{slotArg(0), {Kind: &pb.OpArg_DtypeVal{DtypeVal: "float32"}}}},
+			},
+			OutputSlots: []uint32{1},
+			SlotMeta:    []*pb.SlotMeta{testSlotMeta("float", 2, 4), testSlotMeta("float32", 2, 4)},
+		}
+		g, ok := newSSAGraph(floatAlias)
+		if !ok || !g.mayAliasNode(&g.nodes[0]) {
+			t.Fatalf("expected float->float32 aten.to.dtype to remain mayAliasNode")
+		}
+	})
 }
 
 func TestSSAGraph_MultiOpMultiRuleAndCatalogGating(t *testing.T) {
