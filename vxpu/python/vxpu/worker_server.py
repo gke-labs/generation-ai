@@ -50,7 +50,7 @@ import tempfile
 import threading
 import time
 import types
-from typing import Any, Literal, Protocol, TypeGuard, TypeVar, runtime_checkable
+from typing import Any, Literal, NamedTuple, Protocol, TypeGuard, TypeVar, runtime_checkable
 import uuid
 import weakref
 import zipfile
@@ -1443,6 +1443,7 @@ def _build_compiled_graph_entry(
             key=key,
             compiled=None,
             backend="aoti",
+            use_cudagraphs=_uses_inductor_cudagraphs(device, fn.compile_mode),
             define_aoti_dir=active_aoti_dir,
             define_aoti_cache=define_aoti_cache,
             inductor_cache_dir=inductor_cache_dir,
@@ -1507,8 +1508,7 @@ class _CompiledGraphCache:
         backend = _compile_backend_for_device(device)
         if not fn.ops or not backend:
             return None
-        use_cudagraphs = _uses_inductor_cudagraphs(device, fn.compile_mode)
-        active_aoti_dir = define_aoti_dir if backend == "inductor" and not use_cudagraphs else ""
+        active_aoti_dir = define_aoti_dir if backend == "inductor" else ""
         key = _compiled_graph_cache_key(fn, device)
         if self._max_entries == 0:
             return _build_compiled_graph_entry(
@@ -1738,6 +1738,9 @@ class _CompiledFunction:
     _prev_cudagraph_inputs: tuple[_InputAddressRef, ...] | None = field(
         default=None, init=False, repr=False
     )
+    _aoti_cudagraphs: _AOTICudagraphCache = field(
+        default_factory=lambda: _AOTICudagraphCache(), init=False, repr=False
+    )
 
     def __post_init__(self) -> None:
         self._bound_handle_set = frozenset(self.bound_input_handles)
@@ -1828,6 +1831,7 @@ class _CompiledFunction:
 
     def _detach_compiled_entry(self) -> None:
         self._prev_cudagraph_inputs = None
+        self._aoti_cudagraphs.clear()
         entry = self._compiled_entry
         if entry is None:
             return
@@ -1858,6 +1862,38 @@ class _CompiledFunction:
                 return True
         return False
 
+    def _classify_cudagraph_static_inputs(
+        self,
+        inputs: Sequence[worker_memory.ResidentTensor],
+        mutated_slots: frozenset[int],
+        *,
+        update_snapshot: bool = True,
+    ) -> list[bool]:
+        """Classifies each input as static (live address) or dynamic (copied into a buffer)."""
+        prev_inputs = self._prev_cudagraph_inputs
+        static_mask: list[bool] = []
+        for idx, inp in enumerate(inputs):
+            tensor = inp.tensor
+            if (
+                idx in mutated_slots
+                or inp.read_only
+                or idx >= self.num_inputs
+                or idx in self.static_input_slots
+            ):
+                static_mask.append(True)
+            elif idx in self.dynamic_input_slots:
+                static_mask.append(False)
+            elif getattr(tensor, "_dynamo_static_input_type", None) is not None:
+                static_mask.append(True)
+            elif prev_inputs is not None and idx < len(prev_inputs):
+                prev_ref, prev_ptr = prev_inputs[idx]
+                static_mask.append(prev_ref() is tensor and prev_ptr == tensor.data_ptr())
+            else:
+                static_mask.append(False)
+        if update_snapshot:
+            self._prev_cudagraph_inputs = _snapshot_input_refs(inputs[: self.num_inputs])
+        return static_mask
+
     def _mark_cudagraph_static_inputs(
         self,
         inputs: Sequence[worker_memory.ResidentTensor],
@@ -1865,22 +1901,12 @@ class _CompiledFunction:
         update_snapshot: bool = True,
     ) -> None:
         """Marks mutated, read-only, bound, and persistent inputs as unguarded static addresses."""
-        for idx in self.mutates_input_slots:
-            _mark_unguarded_static(inputs[idx].tensor)
-        prev_inputs = self._prev_cudagraph_inputs
-        for idx, inp in enumerate(inputs):
-            tensor = inp.tensor
-            if inp.read_only or idx >= self.num_inputs or idx in self.static_input_slots:
-                _mark_unguarded_static(tensor)
-                continue
-            if idx in self.dynamic_input_slots:
-                continue
-            if prev_inputs is not None and idx < len(prev_inputs):
-                prev_ref, prev_ptr = prev_inputs[idx]
-                if prev_ref() is tensor and prev_ptr == tensor.data_ptr():
-                    _mark_unguarded_static(tensor)
-        if update_snapshot:
-            self._prev_cudagraph_inputs = _snapshot_input_refs(inputs[: self.num_inputs])
+        static_mask = self._classify_cudagraph_static_inputs(
+            inputs, frozenset(self.mutates_input_slots), update_snapshot=update_snapshot
+        )
+        for inp, is_static in zip(inputs, static_mask, strict=True):
+            if is_static:
+                _mark_unguarded_static(inp.tensor)
 
     def snapshot_cudagraph_inputs(
         self,
@@ -1954,7 +1980,6 @@ class _CompiledFunction:
                 self, self.device, define_aoti_dir=define_aoti_dir
             )
         else:
-            use_cudagraphs = _uses_inductor_cudagraphs(self.device, self.compile_mode)
             entry = _build_compiled_graph_entry(
                 self,
                 self.device,
@@ -1962,7 +1987,7 @@ class _CompiledFunction:
                 inductor_cache_dir=inductor_cache_dir,
                 xla_cache_dir=xla_cache_dir,
                 torchtpu_cache_dir=torchtpu_cache_dir,
-                active_aoti_dir=define_aoti_dir if backend == "inductor" and not use_cudagraphs else "",
+                active_aoti_dir=define_aoti_dir if backend == "inductor" else "",
             )
         self._compiled_entry = entry
         if entry is None:
@@ -2103,6 +2128,8 @@ class _CompiledFunction:
         self,
         entry: _CompiledGraphCacheEntry,
         inputs: Sequence[worker_memory.ResidentTensor],
+        *,
+        update_cudagraph_snapshot: bool = True,
     ) -> tuple[list[worker_memory.ResidentTensor] | None, bool]:
         """Executes inputs via a persistent AOTInductor .pt2 package.
 
@@ -2174,7 +2201,33 @@ class _CompiledFunction:
         if pkg is None:
             return None, compiled_or_waited
         try:
-            outputs = pkg.execute(inputs)
+            if entry.use_cudagraphs and isinstance(pkg, _AOTIPackageFunction):
+                mutated_slots = (
+                    frozenset(self.mutates_input_slots) | pkg.mutated_inputs
+                    if pkg.mutated_inputs is not None
+                    else frozenset(pkg.mutates_input_slots)
+                )
+                allow_capture = not (
+                    self._prev_cudagraph_inputs is None
+                    and self._has_unclassified_cudagraph_inputs(inputs)
+                )
+                static_mask = tuple(
+                    self._classify_cudagraph_static_inputs(
+                        inputs, mutated_slots, update_snapshot=False
+                    )
+                )
+                outputs = self._aoti_cudagraphs.execute(
+                    package_key,
+                    pkg,
+                    self.device,
+                    inputs,
+                    static_mask,
+                    allow_capture=allow_capture,
+                )
+                if update_cudagraph_snapshot:
+                    self._prev_cudagraph_inputs = _snapshot_input_refs(inputs[: self.num_inputs])
+            else:
+                outputs = pkg.execute(inputs)
         except _ReadOnlyTensorError:
             raise
         except Exception as exc:
@@ -2217,7 +2270,9 @@ class _CompiledFunction:
     ) -> tuple[list[worker_memory.ResidentTensor], bool]:
         compiled_or_waited = False
         if entry.define_aoti_dir:
-            aoti_outputs, aoti_compiled = self._try_execute_aoti(entry, inputs)
+            aoti_outputs, aoti_compiled = self._try_execute_aoti(
+                entry, inputs, update_cudagraph_snapshot=update_cudagraph_snapshot
+            )
             compiled_or_waited = compiled_or_waited or aoti_compiled
             if aoti_outputs is not None:
                 return aoti_outputs, compiled_or_waited
@@ -2728,6 +2783,279 @@ def _wrap_package_outputs(
     return outputs
 
 
+_StaticLayout = tuple[tuple[int, ...], tuple[int, ...], int, torch.dtype, torch.device]
+_DynamicLayout = tuple[tuple[int, ...], tuple[int, ...], torch.dtype, torch.device]
+
+
+def _static_layout(t: torch.Tensor) -> _StaticLayout:
+    return (tuple(t.shape), t.stride(), int(t.storage_offset()), t.dtype, t.device)
+
+
+def _dynamic_layout(t: torch.Tensor) -> _DynamicLayout:
+    return (tuple(t.shape), t.stride(), t.dtype, t.device)
+
+
+def _nonempty_storage_key(t: torch.Tensor) -> tuple[torch.device, int] | None:
+    if t.device.type not in ("cpu", "cuda"):
+        return None
+    storage = t.untyped_storage()
+    ptr = storage.data_ptr()
+    return (t.device, ptr) if ptr != 0 and storage.nbytes() > 0 else None
+
+
+class _CudagraphStaticInput(NamedTuple):
+    slot: int
+    ref: weakref.ref[torch.Tensor]
+    data_ptr: int
+    layout: _StaticLayout
+
+
+class _CudagraphDynamicBuffer(NamedTuple):
+    slot: int
+    graph_tensor: torch.Tensor
+    copy_dst: torch.Tensor
+    copy_slices: tuple[slice, ...] | None
+    layout: _DynamicLayout
+
+
+class _CudagraphStaticOutputAlias(NamedTuple):
+    input_index: int
+    shape: tuple[int, ...]
+    stride: tuple[int, ...]
+    storage_offset: int
+    dtype: torch.dtype
+
+
+class _AOTICudagraphState(NamedTuple):
+    pkg_ref: weakref.ref[_AOTIPackageFunction]
+    static_mask: tuple[bool, ...]
+    graph: torch.cuda.CUDAGraph
+    static_inputs: tuple[_CudagraphStaticInput, ...]
+    dynamic_buffers: tuple[_CudagraphDynamicBuffer, ...]
+    outputs: tuple[torch.Tensor | _CudagraphStaticOutputAlias, ...]
+
+
+def _alloc_dynamic_input_buffer(idx: int, tensor: torch.Tensor) -> _CudagraphDynamicBuffer | None:
+    """Allocates a non-overlapping buffer matching tensor's shape and strides, or None if uncopyable."""
+    layout = _dynamic_layout(tensor)
+    if tensor.is_contiguous():
+        buf = tensor.clone()
+        return _CudagraphDynamicBuffer(idx, buf, buf, None, layout)
+    strides = tensor.stride()
+    if any(st < 0 for st in strides):
+        return None
+    has_bcast = any(sz > 1 and st == 0 for sz, st in zip(tensor.shape, strides, strict=True))
+    slices = (
+        tuple(slice(0, 1) if (sz > 1 and st == 0) else slice(None) for sz, st in zip(tensor.shape, strides, strict=True))
+        if has_bcast
+        else None
+    )
+    src = tensor[slices] if slices is not None else tensor
+    if src.numel() > 0:
+        max_off = 0
+        for st, sz in sorted((st, sz) for sz, st in zip(src.shape, src.stride(), strict=True) if sz > 1):
+            if st <= max_off:
+                return None
+            max_off += (sz - 1) * st
+    base_buf = torch.empty_strided(src.shape, src.stride(), dtype=tensor.dtype, device=tensor.device)
+    base_buf.copy_(src)
+    return _CudagraphDynamicBuffer(
+        idx, base_buf.expand(tensor.shape) if slices is not None else base_buf, base_buf, slices, layout
+    )
+
+
+def _matches_cudagraph(
+    state: _AOTICudagraphState,
+    pkg: _AOTIPackageFunction,
+    inputs: Sequence[worker_memory.ResidentTensor],
+    static_mask: tuple[bool, ...],
+) -> bool:
+    """Reports whether inputs match the captured package, static mask, addresses, and layouts."""
+    if state.pkg_ref() is not pkg or state.static_mask != static_mask:
+        return False
+    for spec in state.static_inputs:
+        t = inputs[spec.slot].tensor
+        if spec.ref() is not t or t.data_ptr() != spec.data_ptr or _static_layout(t) != spec.layout:
+            return False
+    return all(_dynamic_layout(inputs[db.slot].tensor) == db.layout for db in state.dynamic_buffers)
+
+
+def _classify_cudagraph_outputs(
+    name: str,
+    expected: int,
+    raw_outputs: Sequence[object],
+    graph_inputs: Sequence[torch.Tensor],
+    static_mask: Sequence[bool],
+) -> tuple[torch.Tensor | _CudagraphStaticOutputAlias, ...]:
+    """Separates graph-owned outputs from outputs that alias a static input."""
+    if len(raw_outputs) != expected:
+        raise RuntimeError(f"compiled function {name!r} returned {len(raw_outputs)} outputs, expected {expected}")
+    static_by_id: dict[int, int] = {}
+    static_by_storage: dict[tuple[torch.device, int], int] = {}
+    for idx, is_static in enumerate(static_mask):
+        if is_static:
+            src = graph_inputs[idx]
+            static_by_id[id(src)] = idx
+            if (skey := _nonempty_storage_key(src)) is not None:
+                static_by_storage.setdefault(skey, idx)
+
+    classified: list[torch.Tensor | _CudagraphStaticOutputAlias] = []
+    for out_idx, value in enumerate(raw_outputs):
+        if not isinstance(value, torch.Tensor):
+            raise TypeError(f"output[{out_idx}] produced {type(value).__name__}, expected torch.Tensor")
+        alias_idx = static_by_id.get(id(value))
+        if alias_idx is None and (skey := _nonempty_storage_key(value)) is not None:
+            alias_idx = static_by_storage.get(skey)
+        if alias_idx is not None and not value.is_conj() and not value.is_neg():
+            classified.append(
+                _CudagraphStaticOutputAlias(
+                    alias_idx, tuple(value.shape), value.stride(), int(value.storage_offset()), value.dtype
+                )
+            )
+        else:
+            classified.append(value)
+    return tuple(classified)
+
+
+def _materialize_cudagraph_outputs(
+    state: _AOTICudagraphState,
+    inputs: Sequence[worker_memory.ResidentTensor],
+) -> list[object]:
+    """Clones graph-owned outputs so later replays cannot overwrite retained TensorTable outputs."""
+    outputs: list[object] = []
+    for out in state.outputs:
+        if isinstance(out, _CudagraphStaticOutputAlias):
+            src = inputs[out.input_index].tensor
+            if (src.dtype, tuple(src.shape), src.stride(), int(src.storage_offset())) == (
+                out.dtype, out.shape, out.stride, out.storage_offset
+            ):
+                outputs.append(src)
+            else:
+                outputs.append(
+                    torch.empty(0, dtype=out.dtype, device=src.device).set_(
+                        src.untyped_storage(), out.storage_offset, out.shape, out.stride
+                    )
+                )
+        else:
+            outputs.append(out.clone())
+    return outputs
+
+
+def _replay_cudagraph(
+    state: _AOTICudagraphState,
+    inputs: Sequence[worker_memory.ResidentTensor],
+) -> list[object]:
+    for db in state.dynamic_buffers:
+        src = inputs[db.slot].tensor
+        db.copy_dst.copy_(src[db.copy_slices] if db.copy_slices is not None else src)
+    state.graph.replay()
+    return _materialize_cudagraph_outputs(state, inputs)
+
+
+class _AOTICudagraphCache:
+    """Per-_CompiledFunction cache of captured CUDA graphs for AOTInductor packages."""
+
+    def __init__(self, max_entries: int = _DEFAULT_MAX_AOTI_SPECIALIZATIONS) -> None:
+        self._max_entries = max_entries
+        self._states: OrderedDict[str, _AOTICudagraphState] = OrderedDict()
+        self._disabled_keys: set[str] = set()
+
+    def clear(self) -> None:
+        with _CUDAGRAPH_LOCK:
+            self._states.clear()
+            self._disabled_keys.clear()
+
+    def _put(self, key: str, state: _AOTICudagraphState) -> None:
+        self._states[key] = state
+        self._states.move_to_end(key)
+        while len(self._states) > self._max_entries:
+            self._states.popitem(last=False)
+
+    def _capture(
+        self,
+        package_key: str,
+        pkg: _AOTIPackageFunction,
+        loader: aoti.PackageLoader,
+        cuda_dev: torch.device | None,
+        inputs: Sequence[worker_memory.ResidentTensor],
+        static_mask: tuple[bool, ...],
+    ) -> _AOTICudagraphState | None:
+        try:
+            graph_inputs: list[torch.Tensor] = []
+            static_specs: list[_CudagraphStaticInput] = []
+            dynamic_buffers: list[_CudagraphDynamicBuffer] = []
+            for idx, (entry, is_static) in enumerate(zip(inputs, static_mask, strict=True)):
+                t = entry.tensor
+                if is_static:
+                    graph_inputs.append(t)
+                    static_specs.append(_CudagraphStaticInput(idx, weakref.ref(t), t.data_ptr(), _static_layout(t)))
+                else:
+                    db = _alloc_dynamic_input_buffer(idx, t)
+                    if db is None:
+                        return None
+                    graph_inputs.append(db.graph_tensor)
+                    dynamic_buffers.append(db)
+            torch.cuda.synchronize(cuda_dev) if cuda_dev is not None else torch.cuda.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                captured = loader.run(graph_inputs)
+            classified = _classify_cudagraph_outputs(pkg.name, pkg.num_outputs, captured, graph_inputs, static_mask)
+            graph_inputs.clear()
+            return _AOTICudagraphState(
+                weakref.ref(pkg), static_mask, graph, tuple(static_specs), tuple(dynamic_buffers), classified
+            )
+        except Exception as exc:
+            self._disabled_keys.add(package_key)
+            _LOG.warning(
+                "AOTInductor CUDA graph capture failed; falling back to eager package execution "
+                "function=%s error=%s",
+                pkg.name,
+                exc,
+            )
+            return None
+
+    def execute(
+        self,
+        package_key: str,
+        pkg: _AOTIPackageFunction,
+        device: torch.device,
+        inputs: Sequence[worker_memory.ResidentTensor],
+        static_mask: tuple[bool, ...],
+        *,
+        allow_capture: bool = True,
+    ) -> list[worker_memory.ResidentTensor]:
+        """Executes pkg in a per-function CUDA graph, warming eagerly on first call."""
+        loader = pkg.require_loader(inputs)
+        if len(static_mask) != len(inputs):
+            raise ValueError(f"compiled function {pkg.name!r} static_mask length {len(static_mask)} != {len(inputs)}")
+        cuda_dev = next((e.tensor.device for e in inputs if e.tensor.is_cuda), None)
+        if cuda_dev is None and device.type == "cuda" and torch.cuda.is_available():
+            cuda_dev = device
+        with torch.no_grad(), _CUDAGRAPH_LOCK:
+            dev_ctx = torch.cuda.device(cuda_dev) if cuda_dev is not None else contextlib.nullcontext()
+            with dev_ctx:
+                if package_key in self._disabled_keys or not allow_capture or not pkg.cg_warmed:
+                    raw_outputs = loader.run([e.tensor for e in inputs])
+                    pkg.cg_warmed = True
+                else:
+                    state = self._states.get(package_key)
+                    if state is not None and _matches_cudagraph(state, pkg, inputs, static_mask):
+                        self._states.move_to_end(package_key)
+                        raw_outputs = _replay_cudagraph(state, inputs)
+                    else:
+                        # Drop both cache and local refs so the old graph pool frees first.
+                        self._states.pop(package_key, None)
+                        state = None
+                        new_state = self._capture(package_key, pkg, loader, cuda_dev, inputs, static_mask)
+                        if new_state is None:
+                            raw_outputs = loader.run([e.tensor for e in inputs])
+                        else:
+                            new_state.graph.replay()
+                            raw_outputs = _materialize_cudagraph_outputs(new_state, inputs)
+                            self._put(package_key, new_state)
+        return _wrap_package_outputs(pkg.name, pkg.num_outputs, raw_outputs, inputs, pkg.output_input_aliases)
+
+
 @dataclass
 class _AOTIPackageFunction:
     name: str
@@ -2747,6 +3075,7 @@ class _AOTIPackageFunction:
     compile_outcome: worker_stats.CompileOutcome = worker_stats.CompileOutcome(
         worker_stats.CompileStatus.COMPILED, "aoti"
     )
+    cg_warmed: bool = field(default=False, init=False, repr=False)
 
     @property
     def mutates_input_slots(self) -> tuple[int, ...]:
@@ -2767,14 +3096,22 @@ class _AOTIPackageFunction:
             raise RuntimeError(f"compiled function {self.name!r} has been closed")
         _check_package_read_only_inputs(self.name, self.num_inputs, self.mutated_inputs, inputs)
 
-    def execute(
+    def require_loader(
         self,
         inputs: Sequence[worker_memory.ResidentTensor],
-    ) -> list[worker_memory.ResidentTensor]:
+    ) -> aoti.PackageLoader:
+        """Validates inputs and returns the active native AOTInductor loader."""
         loader = self._loader
         if loader is None:
             raise RuntimeError(f"compiled function {self.name!r} has been closed")
         self.validate_inputs(inputs)
+        return loader
+
+    def execute(
+        self,
+        inputs: Sequence[worker_memory.ResidentTensor],
+    ) -> list[worker_memory.ResidentTensor]:
+        loader = self.require_loader(inputs)
         with torch.no_grad():
             raw_outputs = loader.run([entry.tensor for entry in inputs])
         return _wrap_package_outputs(
@@ -2796,7 +3133,9 @@ class _AOTIPackageFunction:
         )
 
     def close(self) -> None:
-        self._loader = None
+        with _CUDAGRAPH_LOCK:
+            self.cg_warmed = False
+            self._loader = None
 
 
 @dataclass
