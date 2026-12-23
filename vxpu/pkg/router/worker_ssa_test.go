@@ -669,3 +669,104 @@ func TestSSARewriter_MultiRuleAttribution(t *testing.T) {
 		t.Fatalf("rewritten ops = %v, want gelu + relu + silu", got.GetOps())
 	}
 }
+
+func TestSSARewriter_IsolatedAliasOfFresh(t *testing.T) {
+	rule := ssaRewriteRule{
+		opNames: []string{"aten.squeeze.dim"},
+		match: func(g *ssaGraph, sq *ssaNode) *ssaRewrite {
+			src, ok := firstSlotArg(sq.op)
+			if !ok {
+				return nil
+			}
+			rw := g.newRewrite(sq, sq)
+			out := rw.emit(&pb.FunctionOp{Op: "aten.relu.default", Args: []*pb.OpArg{slotArg(0)}}, g.meta(sq.outputs[0]))[0]
+			rw.replaceSlot(sq.outputs[0], out)
+			_ = src
+			return rw
+		},
+	}
+
+	// Fresh producer (bmm -> slot 2) solely consumed by squeeze (-> slot 3, graph output): allowed.
+	freshReq := &pb.DefineFunctionRequest{
+		NumInputs: 2,
+		Ops: []*pb.FunctionOp{
+			{Op: "aten.bmm.default", Args: []*pb.OpArg{slotArg(0), slotArg(1)}},
+			{Op: "aten.squeeze.dim", Args: []*pb.OpArg{slotArg(2), {Kind: &pb.OpArg_IntVal{IntVal: -1}}}},
+		},
+		OutputSlots: []uint32{3},
+		SlotMeta: []*pb.SlotMeta{
+			testSlotMeta("bfloat16", 4, 8, 16), testSlotMeta("bfloat16", 4, 16, 1),
+			testSlotMeta("bfloat16", 4, 8, 1), testSlotMeta("bfloat16", 4, 8),
+		},
+	}
+	if got, n := rewriteDefineFunctionWithRules(freshReq, []ssaRewriteRule{rule}); n != 1 || len(got.GetOps()) != 1 || got.GetOps()[0].GetOp() != "aten.relu.default" {
+		t.Fatalf("isolated fresh alias: rewrites=%d ops=%v, want 1 relu", n, got.GetOps())
+	}
+
+	// Same graph, but bmm output (slot 2) also escapes as a graph output: rejected to preserve aliasing.
+	escapingReq := proto.CloneOf(freshReq)
+	escapingReq.OutputSlots = []uint32{2, 3}
+	if _, n := rewriteDefineFunctionWithRules(escapingReq, []ssaRewriteRule{rule}); n != 0 {
+		t.Fatalf("escaping fresh producer must reject alias replacement, got rewrites=%d", n)
+	}
+
+	// Squeeze wrapping a function input (slot 0): rejected to preserve input aliasing.
+	inputAliasReq := &pb.DefineFunctionRequest{
+		NumInputs: 1,
+		Ops: []*pb.FunctionOp{
+			{Op: "aten.squeeze.dim", Args: []*pb.OpArg{slotArg(0), {Kind: &pb.OpArg_IntVal{IntVal: -1}}}},
+		},
+		OutputSlots: []uint32{1},
+		SlotMeta:    []*pb.SlotMeta{testSlotMeta("bfloat16", 4, 8, 1), testSlotMeta("bfloat16", 4, 8)},
+	}
+	if _, n := rewriteDefineFunctionWithRules(inputAliasReq, []ssaRewriteRule{rule}); n != 0 {
+		t.Fatalf("input alias at graph output must be rejected, got rewrites=%d", n)
+	}
+
+	// Emitting an impure op (not in pureOps) must be rejected by isolatedAliasOfFresh.
+	impureRule := ssaRewriteRule{
+		opNames: []string{"aten.squeeze.dim"},
+		match: func(g *ssaGraph, sq *ssaNode) *ssaRewrite {
+			rw := g.newRewrite(sq, sq)
+			out := rw.emit(&pb.FunctionOp{Op: "aten.add_.Tensor", Args: []*pb.OpArg{slotArg(0), slotArg(1)}}, g.meta(sq.outputs[0]))[0]
+			rw.replaceSlot(sq.outputs[0], out)
+			return rw
+		},
+	}
+	if _, n := rewriteDefineFunctionWithRules(freshReq, []ssaRewriteRule{impureRule}); n != 0 {
+		t.Fatalf("impure emitted op must be rejected by isolatedAliasOfFresh, got rewrites=%d", n)
+	}
+
+	// Merging two escaping isolated fresh aliases into one newSlot must be rejected (targetCount > 1).
+	twoFreshReq := &pb.DefineFunctionRequest{
+		NumInputs: 2,
+		Ops: []*pb.FunctionOp{
+			{Op: "aten.bmm.default", Args: []*pb.OpArg{slotArg(0), slotArg(1)}},
+			{Op: "aten.squeeze.dim", Args: []*pb.OpArg{slotArg(2), {Kind: &pb.OpArg_IntVal{IntVal: -1}}}},
+			{Op: "aten.bmm.default", Args: []*pb.OpArg{slotArg(0), slotArg(1)}},
+			{Op: "aten.squeeze.dim", Args: []*pb.OpArg{slotArg(4), {Kind: &pb.OpArg_IntVal{IntVal: -1}}}},
+		},
+		OutputSlots: []uint32{3, 5},
+		SlotMeta: []*pb.SlotMeta{
+			testSlotMeta("bfloat16", 4, 8, 16), testSlotMeta("bfloat16", 4, 16, 1),
+			testSlotMeta("bfloat16", 4, 8, 1), testSlotMeta("bfloat16", 4, 8),
+			testSlotMeta("bfloat16", 4, 8, 1), testSlotMeta("bfloat16", 4, 8),
+		},
+	}
+	mergeRule := ssaRewriteRule{
+		opNames: []string{"aten.squeeze.dim"},
+		match: func(g *ssaGraph, sq *ssaNode) *ssaRewrite {
+			if sq.idx != 1 {
+				return nil
+			}
+			rw := g.newRewrite(sq, sq, &g.nodes[3])
+			out := rw.emit(&pb.FunctionOp{Op: "aten.relu.default", Args: []*pb.OpArg{slotArg(0)}}, g.meta(sq.outputs[0]))[0]
+			rw.replaceSlot(sq.outputs[0], out)
+			rw.replaceSlot(g.nodes[3].outputs[0], out)
+			return rw
+		},
+	}
+	if _, n := rewriteDefineFunctionWithRules(twoFreshReq, []ssaRewriteRule{mergeRule}); n != 0 {
+		t.Fatalf("merging two escaping isolated fresh aliases into one slot must be rejected, got rewrites=%d", n)
+	}
+}
