@@ -7572,7 +7572,7 @@ class TestFastTableFlushAndOOMRetry(unittest.TestCase):
             self.assertIsNone(wref_freed())
 
         # 3. When CUDA cache is reclaimable, RunOps reclaims and retries once on OOM.
-        real_add = worker_server.resolve_op("aten.add.Scalar", torch.device("cpu"))
+        real_add = worker_server.resolve_op("aten.add.Scalar")
         calls = 0
         empty_cache_calls = 0
 
