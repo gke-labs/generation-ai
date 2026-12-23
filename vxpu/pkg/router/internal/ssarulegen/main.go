@@ -14,6 +14,13 @@
 
 // Command ssarulegen generates zero-reflection SSA rewrite matchers and static
 // rule descriptors from +ssa:rule and +ssa:pattern Go structs.
+//
+// Use ssarulegen for fixed-arity SSA DAG fusion rules that match a fixed set of
+// named nodes, def-use edges, and transparent alias, view, or cast peels. Do
+// not extend ssarulegen for global or variadic compiler passes that perform
+// unbounded N-way fan-out grouping, arbitrary-depth reachability, or joint
+// multi-member anchor scheduling. Keep those passes in plain Go, as in
+// horizontal_mm and while_loop_buffer_donation.
 package main
 
 import (

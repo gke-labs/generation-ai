@@ -20,6 +20,23 @@ import (
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
 )
 
+// Router graph rewrites use either ssarulegen or plain Go depending on their
+// structure.
+//
+// Define a rewrite with ssarulegen using +ssa:rule and +ssa:pattern struct tags
+// when it matches a fixed-arity SSA DAG of named nodes, def-use edges, and
+// transparent alias, view, or cast peels. Examples include fused_add_rmsnorm,
+// moe_topk_softmax, gqa_attention, and FP8 block matmul rules. The generator
+// emits both the zero-reflection structural matcher and the static
+// SSARuleDescriptor metadata.
+//
+// Keep a rewrite in plain Go when it acts as a global or variadic compiler
+// pass. Such passes start from a single seed op like aten.mm.default or
+// WhileLoopOp and then run unbounded N-way fan-out grouping, arbitrary-depth
+// bound-weight or alias reachability, or joint multi-member anchor scheduling.
+// Examples include horizontal_mm and while_loop_buffer_donation. Plain Go keeps
+// those passes clear without adding one-off variadic machinery to ssarulegen.
+
 //go:generate go run ./internal/ssarulegen -out zz_generated_rewrite_rules.go .
 
 // SSARuleDescriptor describes the static graph structure of a generated SSA

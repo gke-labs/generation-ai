@@ -96,6 +96,10 @@ type loopDonationPlan struct {
 // while_loop bodies into in-place updates whenever unique buffer ownership and
 // non-aliasing can be proved. It returns req untouched on any validation error
 // or when no carried buffer qualifies for donation.
+//
+// This pass stays in plain Go instead of a +ssa:rule struct because it inspects
+// whole-graph WhileLoopOp subgraphs recursively and proves arbitrary-depth
+// ownership and alias safety across variadic carried buffers.
 func donateWhileLoopBuffers(req *pb.DefineFunctionRequest) (*pb.DefineFunctionRequest, int) {
 	if req == nil || len(req.GetOps()) == 0 || slices.Contains(req.GetBoundInputHandles(), 0) {
 		return req, 0
