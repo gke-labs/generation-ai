@@ -1851,21 +1851,9 @@ def _open_router_target(
     namespace: str,
 ) -> tuple[str, server_target.PortForwardHandle | None]:
     """Resolves router (or VXPU_SERVER / default k8s target) into a dialable address."""
-    spec = server_target.resolve_server_spec(router or "")
-    if spec:
-        return client.open_server_target(server_target.parse_server_target(spec))
-    forward = client.PortForward(target, namespace=namespace or None)
-    try:
-        return forward.start(), forward
-    except RuntimeError as e:
-        forward.stop()
-        raise RuntimeError(
-            "no vxpu-router reachable: pass router='host:port', "
-            "set VXPU_SERVER, or run `vxpu up`"
-        ) from e
-    except BaseException:
-        forward.stop()
-        raise
+    return client.open_router_target(
+        router or "", target=target, namespace=namespace
+    )
 
 
 def connect(
@@ -1880,10 +1868,13 @@ def connect(
     """Opens a direct TensorWorker session for the C++ PrivateUse1 vxpu backend.
 
     Resolves ``router`` (or ``VXPU_SERVER`` / ``VXPU_ROUTER`` when omitted)
-    through ``vxpu.server_target`` and opens a Kubernetes ``PortForward`` for
-    ``k8s://`` targets or when no router address is configured. Unlike
-    ``vxpu.remote.enable()``, this installs no Python TorchDispatchMode or
-    TorchFunctionMode hooks, letting eager ops stay entirely in C++ until flush.
+    through ``vxpu.server_target``. Inside a Kubernetes pod with no
+    ``KUBECONFIG`` or ``?context=`` override, default resolution and
+    ``k8s://`` Service targets dial cluster Service DNS directly; otherwise
+    ``k8s://`` targets and the fallback open a Kubernetes ``PortForward``.
+    Unlike ``vxpu.remote.enable()``, this installs no Python TorchDispatchMode
+    or TorchFunctionMode hooks, letting eager ops stay entirely in C++ until
+    flush.
     """
     global _active_session
     disconnect()
