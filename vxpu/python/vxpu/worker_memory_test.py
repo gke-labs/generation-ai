@@ -1062,6 +1062,333 @@ class TestWorkerTieredSwapping(unittest.TestCase):
             server.stop(grace=1)
             servicer.close()
 
+    def test_multi_output_call_function_linear_lineage_scaling(self) -> None:
+        cfg = worker_memory.SwapConfig(
+            host_swap_bandwidth_bps=1e6,
+            disk_swap_bandwidth_bps=5e5,
+            max_remat_depth=4,
+        )
+        server, servicer, channel, stub = _start_worker("cpu", cfg)
+        try:
+            sid = stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+
+            # Exercise a large multi-output CallFunction (600 inputs x 2400 outputs = 1.44M pairs)
+            # over the streaming build_meta=False path and assert O(|inputs| + |outputs|) structure.
+            num_inputs = 600
+            num_outputs = 2400
+            session = servicer._sessions[sid]  # pyright: ignore[reportPrivateUsage]
+            input_handles = session.store_tensors(
+                [
+                    worker_memory.ResidentTensor(torch.full((4,), float(i), dtype=torch.float32))
+                    for i in range(num_inputs)
+                ]
+            )
+            ops = [
+                worker_pb2.FunctionOp(
+                    op="aten.add.Scalar",
+                    args=[worker_pb2.OpArg(value_slot=k % num_inputs), _f(float(k + 1))],
+                )
+                for k in range(num_outputs)
+            ]
+            large_fn = stub.DefineFunction(
+                worker_pb2.DefineFunctionRequest(
+                    session_id=sid,
+                    name="many_outputs",
+                    num_inputs=num_inputs,
+                    ops=ops,
+                    output_slots=list(range(num_inputs, num_inputs + num_outputs)),
+                )
+            ).handle
+
+            def stream_call(out_handles: list[int]) -> None:
+                list(
+                    stub.TensorStream(
+                        iter(
+                            [
+                                worker_pb2.StreamRequest(
+                                    open_stream=worker_pb2.StreamOpen(session_id=sid)
+                                ),
+                                worker_pb2.StreamRequest(
+                                    call_function=worker_pb2.StreamCallFunction(
+                                        function_handle=large_fn,
+                                        input_handles=input_handles,
+                                        output_handles=out_handles,
+                                    )
+                                ),
+                                worker_pb2.StreamRequest(
+                                    sync=worker_pb2.StreamSync(request_id=1, wait=True)
+                                ),
+                            ]
+                        )
+                    )
+                )
+
+            entries = servicer.memory._entries  # pyright: ignore[reportPrivateUsage]
+            client_base = (1 << 63) | 1
+            out_handles = [client_base + k for k in range(num_outputs)]
+            stream_call(out_handles)
+            self.assertTrue(servicer.memory.has_lineage())
+
+            # All inputs share one LineageGroup: total input->group edges == num_inputs, not I * O.
+            total_input_edges = sum(len(entries[(sid, h)].dependent_groups) for h in input_handles)
+            self.assertEqual(total_input_edges, num_inputs)
+            shared_groups = {
+                g for h in input_handles for g in entries[(sid, h)].dependent_groups
+            }
+            self.assertEqual(len(shared_groups), 1)
+            group = next(iter(shared_groups))
+            self.assertEqual(len(group.outputs), num_outputs)
+
+            # Freeing half the outputs shrinks group.outputs; freeing the rest detaches all inputs.
+            half = num_outputs // 2
+            stub.FreeTensors(
+                worker_pb2.FreeTensorsRequest(session_id=sid, handles=out_handles[:half])
+            )
+            self.assertTrue(servicer.memory.has_lineage())
+            self.assertEqual(len(group.outputs), num_outputs - half)
+            self.assertEqual(
+                sum(len(entries[(sid, h)].dependent_groups) for h in input_handles), num_inputs
+            )
+            stub.FreeTensors(
+                worker_pb2.FreeTensorsRequest(session_id=sid, handles=out_handles[half:])
+            )
+            self.assertFalse(servicer.memory.has_lineage())
+            self.assertEqual(
+                sum(len(entries[(sid, h)].dependent_groups) for h in input_handles), 0
+            )
+
+            # Mutating one input detaches all outputs and clears every input edge.
+            out_handles_2 = [client_base + num_outputs + k for k in range(num_outputs)]
+            stream_call(out_handles_2)
+            h_mut_ret = _run_op(stub, sid, "aten.add_.Scalar", _h(input_handles[0]), _f(10.0))
+            self.assertFalse(servicer.memory.has_lineage())
+            self.assertEqual(
+                sum(len(entries[(sid, h)].dependent_groups) for h in input_handles), 0
+            )
+            torch.testing.assert_close(
+                _get(stub, sid, out_handles_2[0]),
+                torch.full((4,), 1.0, dtype=torch.float32),
+            )
+            stub.FreeTensors(
+                worker_pb2.FreeTensorsRequest(
+                    session_id=sid,
+                    handles=[*out_handles_2, h_mut_ret, *input_handles],
+                )
+            )
+
+            # Time pure memory-manager store_many + free_handles + prepare_mutation without op
+            # dispatch or gRPC overhead, and verify lazy timer release and rollback atomicity.
+            in_h = session.store_tensors(
+                [
+                    worker_memory.ResidentTensor(torch.empty((4,), dtype=torch.float32))
+                    for _ in range(num_inputs)
+                ]
+            )
+            in_vers = servicer.memory.handle_versions(sid, in_h)
+            out_tensors = [torch.empty((4,), dtype=torch.float32) for _ in range(num_outputs)]
+            bench_h = [client_base + 2 * num_outputs + k for k in range(num_outputs)]
+            timer_calls = 0
+
+            def lazy_timer() -> float:
+                nonlocal timer_calls
+                timer_calls += 1
+                return 0.05
+
+            bench_group = worker_memory.LineageGroup(inputs=in_vers, compute_timer=lazy_timer)
+            bench_batch = [
+                (
+                    bench_h[k],
+                    out_tensors[k],
+                    False,
+                    worker_memory.Lineage(
+                        "fn:bench", in_vers, lambda xs, i=k: xs[i % num_inputs], group=bench_group
+                    ),
+                    (),
+                )
+                for k in range(num_outputs)
+            ]
+            t0 = time.perf_counter()
+            servicer.memory.store_many(sid, bench_batch, check_unique=True)
+            # Resolving the lazy timer once clears it on the group and leaves none pinned on Lineage.
+            first_lin = entries[(sid, bench_h[0])].lineage
+            assert first_lin is not None
+            self.assertEqual(first_lin.measured_compute_s(), 0.05)
+            self.assertEqual(timer_calls, 1)
+            self.assertIsNone(bench_group.compute_timer)
+            self.assertIsNone(first_lin.compute_timer)
+            servicer.memory.free_handles(sid, bench_h)
+
+            mut_group = worker_memory.LineageGroup(inputs=in_vers, compute_s=0.05)
+            servicer.memory.store_many(
+                sid,
+                [
+                    (
+                        bench_h[k],
+                        out_tensors[k],
+                        False,
+                        worker_memory.Lineage(
+                            "fn:bench", in_vers, lambda xs, i=k: xs[i % num_inputs], group=mut_group
+                        ),
+                        (),
+                    )
+                    for k in range(num_outputs)
+                ],
+                check_unique=True,
+            )
+            servicer.memory.prepare_mutation(sid, [in_h[0]])
+            servicer.memory.free_handles(sid, bench_h)
+            self.assertLess(time.perf_counter() - t0, 2.0)
+
+            # Mid-batch store_many failure rolls back all earlier entries atomically.
+            other_sid = stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+            other_h = _put(stub, other_sid, torch.ones((4,), dtype=torch.float32))
+            foreign_group = worker_memory.LineageGroup(inputs=((other_h, 0),))
+            servicer.memory.store(
+                other_sid,
+                other_h + 1,
+                torch.ones((4,), dtype=torch.float32),
+                lineage=worker_memory.Lineage(
+                    "fn:other", ((other_h, 0),), lambda xs: xs[0], group=foreign_group
+                ),
+            )
+            rollback_h = [client_base + 4 * num_outputs, client_base + 4 * num_outputs + 1]
+            with self.assertRaises(ValueError):
+                servicer.memory.store_many(
+                    sid,
+                    [
+                        (rollback_h[0], torch.ones((4,), dtype=torch.float32), False, None, ()),
+                        (
+                            rollback_h[1],
+                            torch.ones((4,), dtype=torch.float32),
+                            False,
+                            worker_memory.Lineage(
+                                "fn:bad", ((other_h, 0),), lambda xs: xs[0], group=foreign_group
+                            ),
+                            (),
+                        ),
+                    ],
+                    check_unique=True,
+                )
+            self.assertFalse(session.has_handle(rollback_h[0]))
+            self.assertFalse(session.has_handle(rollback_h[1]))
+
+            # Ungrouped Lineage does not copy compute_timer onto its internal LineageGroup,
+            # and mismatched lineages length in store_tensors is rejected.
+            ungrouped_calls = 0
+
+            def ungrouped_timer() -> float:
+                nonlocal ungrouped_calls
+                ungrouped_calls += 1
+                return 0.02
+
+            h_single = client_base + 4 * num_outputs + 2
+            servicer.memory.store(
+                sid,
+                h_single,
+                torch.ones((4,), dtype=torch.float32),
+                lineage=worker_memory.Lineage(
+                    "fn:single", ((in_h[0], 1),), lambda xs: xs[0], compute_timer=ungrouped_timer
+                ),
+            )
+            single_entry = entries[(sid, h_single)]
+            assert single_entry.lineage is not None and single_entry.lineage_group is not None
+            self.assertIsNone(single_entry.lineage_group.compute_timer)
+            self.assertEqual(single_entry.lineage.measured_compute_s(), 0.02)
+            self.assertEqual(ungrouped_calls, 1)
+            self.assertIsNone(single_entry.lineage.compute_timer)
+            with self.assertRaises(ValueError):
+                session.store_tensors(
+                    [worker_memory.ResidentTensor(torch.ones((4,), dtype=torch.float32))],
+                    lineages=[None, None],
+                )
+        finally:
+            channel.close()
+            server.stop(grace=1)
+            servicer.close()
+
+    def test_multi_output_call_function_spill_remat_and_mutation_protection(self) -> None:
+        cfg = worker_memory.SwapConfig(
+            host_swap_bandwidth_bps=1e6,
+            disk_swap_bandwidth_bps=5e5,
+            max_remat_depth=4,
+        )
+        server, servicer, channel, stub = _start_worker("cpu", cfg)
+        try:
+            sid = stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+            n_in = 16
+            n_out = 48
+            src_tensors = [
+                torch.full((1, 1), float(i + 1), dtype=torch.float32) for i in range(n_in)
+            ]
+            h_srcs = [_put(stub, sid, t) for t in src_tensors]
+            drop_ops: list[worker_pb2.FunctionOp] = []
+            out_slots: list[int] = []
+            for k in range(n_out):
+                expanded_slot = n_in + 2 * k
+                drop_ops.append(
+                    worker_pb2.FunctionOp(
+                        op="aten.expand.default",
+                        args=[worker_pb2.OpArg(value_slot=k % n_in), _seq(64, 64)],
+                    )
+                )
+                drop_ops.append(
+                    worker_pb2.FunctionOp(
+                        op="aten.add.Scalar",
+                        args=[worker_pb2.OpArg(value_slot=expanded_slot), _f(float(k + 1))],
+                    )
+                )
+                out_slots.append(expanded_slot + 1)
+            drop_fn = stub.DefineFunction(
+                worker_pb2.DefineFunctionRequest(
+                    session_id=sid,
+                    name="droppable_many_outputs",
+                    num_inputs=n_in,
+                    ops=drop_ops,
+                    output_slots=out_slots,
+                )
+            ).handle
+            call_resp = stub.CallFunction(
+                worker_pb2.CallFunctionRequest(
+                    session_id=sid, handle=drop_fn, input_handles=h_srcs
+                )
+            )
+            drop_outs = [int(meta.handle) for meta in call_resp.outputs]
+            self.assertEqual(len(drop_outs), n_out)
+
+            servicer.memory.spill_session(sid)
+            for h in drop_outs:
+                self.assertEqual(servicer.memory.handle_tier(sid, h), worker_memory.Tier.DROPPED)
+
+            # Freeing one dropped output leaves the rest droppable and rematerializable.
+            stub.FreeTensors(worker_pb2.FreeTensorsRequest(session_id=sid, handles=[drop_outs[0]]))
+            torch.testing.assert_close(
+                _get(stub, sid, drop_outs[1]), src_tensors[1].expand(64, 64) + 2.0
+            )
+            self.assertEqual(
+                servicer.memory.handle_tier(sid, drop_outs[2]), worker_memory.Tier.DROPPED
+            )
+
+            # Mutating one input materializes and detaches all surviving dropped outputs.
+            h_inc = _run_op(stub, sid, "aten.add_.Scalar", _h(h_srcs[0]), _f(100.0))
+            stub.FreeTensors(worker_pb2.FreeTensorsRequest(session_id=sid, handles=[h_inc]))
+            self.assertFalse(servicer.memory.has_lineage())
+            servicer.memory.spill_session(sid)
+            for idx in range(1, n_out):
+                self.assertEqual(
+                    servicer.memory.handle_tier(sid, drop_outs[idx]), worker_memory.Tier.HOST
+                )
+            torch.testing.assert_close(
+                _get(stub, sid, drop_outs[2]), src_tensors[2].expand(64, 64) + 3.0
+            )
+            torch.testing.assert_close(
+                _get(stub, sid, drop_outs[n_in]),
+                src_tensors[0].expand(64, 64) + float(n_in + 1),
+            )
+        finally:
+            channel.close()
+            server.stop(grace=1)
+            servicer.close()
+
     def test_fallback_to_swap_for_expensive_nondet_and_aliasing_ops(self) -> None:
         cfg = worker_memory.SwapConfig(
             device_budget_bytes=4096, host_swap_bandwidth_bps=1e6, disk_swap_bandwidth_bps=5e5

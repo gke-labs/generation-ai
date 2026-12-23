@@ -121,15 +121,22 @@ class MemoryStats:
     prefetches: int = 0
 
 
-@dataclass
-class Lineage:
-    """Producer recipe and measured compute cost for a derived tensor handle."""
+def _new_key_set() -> set[HandleKey]:
+    return set()
 
-    producer: str
+
+@dataclass(eq=False)
+class LineageGroup:
+    """Shared producer input dependency group referenced by all outputs of one call."""
+
     inputs: tuple[tuple[int, int], ...]
-    recompute: Callable[[Sequence[torch.Tensor]], torch.Tensor]
     compute_s: float | None = None
     compute_timer: Callable[[], float] | None = None
+    session_id: str = field(default="", init=False)
+    attached: bool = field(default=False, init=False)
+    invalidated: bool = field(default=False, init=False)
+    outputs: set[HandleKey] = field(default_factory=_new_key_set, init=False)
+    dropped_outputs: set[HandleKey] = field(default_factory=_new_key_set, init=False)
 
     def measured_compute_s(self) -> float:
         """Returns the producer's measured duration in seconds, resolving a lazy timer once."""
@@ -142,8 +149,32 @@ class Lineage:
         return 0.0
 
 
-def _new_key_set() -> set[HandleKey]:
+def _new_group_set() -> set[LineageGroup]:
     return set()
+
+
+@dataclass
+class Lineage:
+    """Producer recipe and measured compute cost for a derived tensor handle."""
+
+    producer: str
+    inputs: tuple[tuple[int, int], ...]
+    recompute: Callable[[Sequence[torch.Tensor]], torch.Tensor]
+    compute_s: float | None = None
+    compute_timer: Callable[[], float] | None = None
+    group: LineageGroup | None = None
+
+    def measured_compute_s(self) -> float:
+        """Returns the producer's measured duration in seconds, resolving a lazy timer once."""
+        if self.group is not None:
+            return self.group.measured_compute_s()
+        if self.compute_s is not None:
+            return self.compute_s
+        if self.compute_timer is not None:
+            self.compute_s = max(0.0, float(self.compute_timer()))
+            self.compute_timer = None
+            return self.compute_s
+        return 0.0
 
 
 @dataclass(frozen=True)
@@ -203,7 +234,8 @@ class _HandleEntry:
     last_used: int = 0
     version: int = 0
     lineage: Lineage | None = None
-    dependents: set[HandleKey] = field(default_factory=_new_key_set)
+    lineage_group: LineageGroup | None = None
+    dependent_groups: set[LineageGroup] = field(default_factory=_new_group_set)
     alias_group: set[HandleKey] | None = None
     ready_event: torch.cuda.Event | None = None
 
@@ -421,6 +453,8 @@ class TensorMemoryManager:
         self._entries: OrderedDict[HandleKey, _HandleEntry] = OrderedDict()
         self._shared_weights: OrderedDict[SharedWeightKey, _SharedWeight] = OrderedDict()
         self._shared_by_id: dict[int, _SharedWeight] = {}
+        self._shared_by_storage: dict[StorageKey, set[int]] = {}
+        self._shared_by_tensor_id: dict[int, set[int]] = {}
         self._next_shared_id = 1
         self._spilled_sessions: set[str] = set()
         self._device_bytes = self._host_bytes = self._disk_bytes = 0
@@ -661,6 +695,27 @@ class TensorMemoryManager:
         with self._locked_flush():
             self._evict_device_for_locked(nbytes)
 
+    def _index_shared_resident_locked(self, shared: _SharedWeight) -> None:
+        if shared.tensor is not None:
+            self._shared_by_tensor_id.setdefault(id(shared.tensor), set()).add(shared.shared_id)
+        if shared.storage_key is not None:
+            self._shared_by_storage.setdefault(shared.storage_key, set()).add(shared.shared_id)
+
+    def _unindex_shared_resident_locked(self, shared: _SharedWeight) -> None:
+        if shared.tensor is not None:
+            tid = id(shared.tensor)
+            ids = self._shared_by_tensor_id.get(tid)
+            if ids is not None:
+                ids.discard(shared.shared_id)
+                if not ids:
+                    self._shared_by_tensor_id.pop(tid, None)
+        if shared.storage_key is not None:
+            ids = self._shared_by_storage.get(shared.storage_key)
+            if ids is not None:
+                ids.discard(shared.shared_id)
+                if not ids:
+                    self._shared_by_storage.pop(shared.storage_key, None)
+
     def _store_locked(
         self,
         session_id: str,
@@ -671,17 +726,21 @@ class TensorMemoryManager:
         lineage: Lineage | None,
         pin: bool,
         shared_aliases: Sequence[int],
-    ) -> None:
+    ) -> tuple[int, ...]:
         self._spilled_sessions.discard(session_id)
         nbytes = tensor.numel() * tensor.element_size()
         skey = storage_key(tensor)
         key: HandleKey = (session_id, handle)
         alias_list: list[int] = list(dict.fromkeys(shared_aliases))
-        for sw in self._shared_by_id.values():
-            if sw.shared_id in alias_list:
-                continue
-            if sw.tensor is tensor or (skey is not None and sw.storage_key == skey):
-                alias_list.append(sw.shared_id)
+        if self._shared_by_id:
+            if (by_tid := self._shared_by_tensor_id.get(id(tensor))) is not None:
+                for sid in by_tid:
+                    if sid not in alias_list:
+                        alias_list.append(sid)
+            if skey is not None and (by_skey := self._shared_by_storage.get(skey)) is not None:
+                for sid in by_skey:
+                    if sid not in alias_list:
+                        alias_list.append(sid)
         aliases = tuple(alias_list)
         for sid in aliases:
             sw = self._shared_by_id.get(sid)
@@ -714,6 +773,7 @@ class TensorMemoryManager:
             and not self._is_entry_aliased_locked(entry)
         ):
             self._attach_lineage_locked(entry, lineage)
+        return aliases
 
     def store(
         self,
@@ -741,25 +801,78 @@ class TensorMemoryManager:
             if enforce_budget:
                 self._evict_device_for_locked(0)
 
+    def allocate_handles(
+        self,
+        session_id: str,
+        start: int,
+        count: int,
+        protected: set[int],
+        limit: int,
+    ) -> tuple[list[int], int]:
+        """Finds count unused handle IDs >= start for session_id under one lock."""
+        handles: list[int] = []
+        nxt = start
+        with self._lock:
+            entries = self._entries
+            while len(handles) < count:
+                while (session_id, nxt) in entries or nxt in protected:
+                    nxt += 1
+                if nxt >= limit:
+                    raise RuntimeError("session tensor handle space exhausted")
+                handles.append(nxt)
+                nxt += 1
+        return handles, nxt
+
+    def store_many(
+        self,
+        session_id: str,
+        entries: Sequence[tuple[int, torch.Tensor, bool, Lineage | None, Sequence[int]]],
+        *,
+        check_unique: bool = False,
+    ) -> tuple[int, list[tuple[int, ...]]]:
+        """Registers multiple device tensor handles with optional lineage under one lock."""
+        if not entries:
+            return self.session_epoch(session_id), []
+        stored_aliases: list[tuple[int, ...]] = []
+        with self._locked_flush():
+            if check_unique:
+                for handle, _, _, _, _ in entries:
+                    if (session_id, handle) in self._entries:
+                        raise ValueError(f"output handle {handle} already exists in session")
+            inserted: list[HandleKey] = []
+            try:
+                for handle, tensor, read_only, lineage, shared_aliases in entries:
+                    key: HandleKey = (session_id, handle)
+                    if key not in self._entries:
+                        inserted.append(key)
+                    stored_aliases.append(
+                        self._store_locked(
+                            session_id,
+                            handle,
+                            tensor,
+                            read_only=read_only,
+                            lineage=lineage,
+                            pin=False,
+                            shared_aliases=shared_aliases,
+                        )
+                    )
+            except BaseException:
+                for key in reversed(inserted):
+                    self._remove_entry_locked(key)
+                raise
+            post_epoch = self._session_epochs.get(session_id, 0)
+        return post_epoch, stored_aliases
+
     def store_batch(
         self,
         session_id: str,
         entries: Sequence[tuple[int, torch.Tensor, bool, Sequence[int]]],
     ) -> None:
         """Registers multiple device tensor handles for session_id under one lock."""
-        if not entries:
-            return
-        with self._locked_flush():
-            for handle, tensor, read_only, shared_aliases in entries:
-                self._store_locked(
-                    session_id,
-                    handle,
-                    tensor,
-                    read_only=read_only,
-                    lineage=None,
-                    pin=False,
-                    shared_aliases=shared_aliases,
-                )
+        self.store_many(
+            session_id,
+            [(h, t, ro, None, sa) for h, t, ro, sa in entries],
+        )
 
     def link_aliases(self, session_id: str, handles: Sequence[int]) -> None:
         """Links live handles that may share device storage when raw storage pointers are unavailable."""
@@ -819,6 +932,7 @@ class TensorMemoryManager:
                     shared.storage_key = skey
                     shared.ready_event = None
                     shared.handles.add(key)
+                self._index_shared_resident_locked(shared)
                 self._acquire_device_bytes_locked(skey, source.nbytes)
             self._created_seq += 1
             self._entries[key] = _HandleEntry(
@@ -862,6 +976,7 @@ class TensorMemoryManager:
                 if (e := self._entries[k]).shared is None
                 and e.tier == Tier.DEVICE
                 and e.storage_key is not None
+                and self._is_storage_aliased_locked(e.storage_key)
             }
             if skeys:
                 mutated.update(
@@ -1163,6 +1278,7 @@ class TensorMemoryManager:
                 shared.tensor = dev_tensor
                 shared.storage_key = skey
                 shared.ready_event = ready_event
+                self._index_shared_resident_locked(shared)
                 self._acquire_device_bytes_locked(skey, shared.nbytes)
                 self._faults_from_blob += 1
                 if count_prefetch:
@@ -1338,6 +1454,7 @@ class TensorMemoryManager:
                     read_only=entry.read_only,
                     shared_weight_ids=entry.shared_aliases,
                 )
+            self._unindex_shared_resident_locked(shared)
             self._shared_weights.pop(shared.key, None)
             self._shared_by_id.pop(shared.shared_id, None)
             shared.handles.discard(key)
@@ -1473,27 +1590,53 @@ class TensorMemoryManager:
 
     def _attach_lineage_locked(self, entry: _HandleEntry, lineage: Lineage) -> None:
         session_id = entry.key[0]
-        inputs: list[_HandleEntry] = []
-        for inp_handle, expected_version in lineage.inputs:
-            inp = self._entries.get((session_id, inp_handle))
-            if inp is None or inp.version != expected_version:
-                return
-            inputs.append(inp)
+        group = lineage.group
+        if group is None:
+            group = LineageGroup(inputs=lineage.inputs)
+        if group.invalidated:
+            return
+        if not group.attached:
+            inputs: list[_HandleEntry] = []
+            for inp_handle, expected_version in group.inputs:
+                inp = self._entries.get((session_id, inp_handle))
+                if inp is None or inp.version != expected_version:
+                    group.invalidated = True
+                    return
+                inputs.append(inp)
+            group.session_id = session_id
+            group.attached = True
+            for inp in inputs:
+                inp.dependent_groups.add(group)
+        elif group.session_id != session_id:
+            raise ValueError(
+                f"lineage group belongs to session {group.session_id!r}, not {session_id!r}"
+            )
         entry.lineage = lineage
+        entry.lineage_group = group
+        group.outputs.add(entry.key)
         self._lineage_entries += 1
-        for inp in inputs:
-            inp.dependents.add(entry.key)
+
+    def _detach_lineage_group_locked(self, group: LineageGroup) -> None:
+        if not group.attached:
+            return
+        group.attached = False
+        session_id = group.session_id
+        for inp_handle, _ in group.inputs:
+            if (inp := self._entries.get((session_id, inp_handle))) is not None:
+                inp.dependent_groups.discard(group)
 
     def _clear_lineage_locked(self, entry: _HandleEntry) -> None:
-        lineage = entry.lineage
-        if lineage is None:
+        if entry.lineage is None:
             return
-        session_id = entry.key[0]
-        for inp_handle, _ in lineage.inputs:
-            if (inp := self._entries.get((session_id, inp_handle))) is not None:
-                inp.dependents.discard(entry.key)
+        group = entry.lineage_group
         entry.lineage = None
+        entry.lineage_group = None
         self._lineage_entries -= 1
+        if group is not None:
+            group.outputs.discard(entry.key)
+            group.dropped_outputs.discard(entry.key)
+            if not group.outputs:
+                self._detach_lineage_group_locked(group)
 
     def _protect_dependents_locked(
         self,
@@ -1501,33 +1644,48 @@ class TensorMemoryManager:
         skip_keys: set[HandleKey],
     ) -> bool:
         """Detaches materialized dependents and rematerializes dropped dependents before mutation or free."""
+        affected_groups: set[LineageGroup] = set()
+        for key in source_keys:
+            if (src := self._entries.get(key)) is not None and src.dependent_groups:
+                affected_groups.update(src.dependent_groups)
+        if not affected_groups:
+            return False
         dep_keys = {
             d
-            for key in source_keys
-            if (src := self._entries.get(key)) is not None
-            for d in src.dependents
+            for group in affected_groups
+            for d in group.outputs
             if d not in skip_keys
         }
         if not dep_keys:
+            for group in affected_groups:
+                group.invalidated = True
             return False
         # Clear lineage on materialized dependents first so later evictions cannot drop them.
+        dropped_keys: list[HandleKey] = []
         for dep_key in dep_keys:
-            if (dep := self._entries.get(dep_key)) is not None and dep.tier != Tier.DROPPED:
-                self._clear_lineage_locked(dep)
-        materialized = False
-
-        def created_order(key: HandleKey) -> int:
-            entry = self._entries.get(key)
-            return entry.created_seq if entry is not None else 0
-
-        # Ascending creation sequence visits parents before children regardless of handle IDs.
-        for dep_key in sorted(dep_keys, key=created_order):
-            if (dep := self._entries.get(dep_key)) is None:
+            dep = self._entries.get(dep_key)
+            if dep is None:
                 continue
-            if dep.tier == Tier.DROPPED:
-                self._fault_to_device_locked(dep)
-                materialized = True
-            self._clear_lineage_locked(dep)
+            if dep.tier != Tier.DROPPED:
+                self._clear_lineage_locked(dep)
+            else:
+                dropped_keys.append(dep_key)
+        materialized = False
+        if dropped_keys:
+            def created_order(key: HandleKey) -> int:
+                entry = self._entries.get(key)
+                return entry.created_seq if entry is not None else 0
+
+            # Ascending creation sequence visits parents before children regardless of handle IDs.
+            for dep_key in sorted(dropped_keys, key=created_order):
+                if (dep := self._entries.get(dep_key)) is None:
+                    continue
+                if dep.tier == Tier.DROPPED:
+                    self._fault_to_device_locked(dep)
+                    materialized = True
+                self._clear_lineage_locked(dep)
+        for group in affected_groups:
+            group.invalidated = True
         return materialized
 
     def _acquire_device_bytes_locked(self, skey: StorageKey | None, nbytes: int) -> None:
@@ -1649,6 +1807,7 @@ class TensorMemoryManager:
                 self._shared_weights.pop(shared.key, None)
                 self._shared_by_id.pop(shared.shared_id, None)
                 if shared.tensor is not None:
+                    self._unindex_shared_resident_locked(shared)
                     self._release_device_bytes_locked(shared.storage_key, shared.nbytes)
                     shared.tensor = None
                     shared.storage_key = None
@@ -1757,7 +1916,12 @@ class TensorMemoryManager:
                 return cached
             cur = self._entries.get(key)
             best = max(
-                (1 + desc_height(d) for d in (cur.dependents if cur else ()) if (de := self._entries.get(d)) and de.tier == Tier.DROPPED),
+                (
+                    1 + desc_height(d)
+                    for g in (cur.dependent_groups if cur else ())
+                    for d in g.dropped_outputs
+                    if (de := self._entries.get(d)) and de.tier == Tier.DROPPED
+                ),
                 default=0,
             )
             memo[key] = best
@@ -1784,6 +1948,8 @@ class TensorMemoryManager:
         entry.ready_event = None
         entry.tensor = None
         entry.tier = Tier.DROPPED
+        if entry.lineage_group is not None:
+            entry.lineage_group.dropped_outputs.add(entry.key)
         self._evictions_by_drop += 1
         self._bump_session_epoch_locked(entry.key[0])
 
@@ -1824,6 +1990,7 @@ class TensorMemoryManager:
 
     def _evict_shared_weight_locked(self, shared: _SharedWeight) -> None:
         assert shared.tensor is not None
+        self._unindex_shared_resident_locked(shared)
         self._release_device_bytes_locked(shared.storage_key, shared.nbytes)
         shared.tensor = None
         shared.storage_key = None
@@ -1840,6 +2007,7 @@ class TensorMemoryManager:
         shared.tensor = dev_tensor
         shared.storage_key = skey
         shared.ready_event = None
+        self._index_shared_resident_locked(shared)
         self._acquire_device_bytes_locked(skey, shared.nbytes)
         self._touch_shared_locked(shared)
         self._faults_from_blob += 1
@@ -1924,6 +2092,8 @@ class TensorMemoryManager:
         entry.shape, entry.dtype, entry.nbytes, entry.tier = (
             tuple(dev_tensor.shape), dev_tensor.dtype, nbytes, Tier.DEVICE
         )
+        if entry.lineage_group is not None:
+            entry.lineage_group.dropped_outputs.discard(entry.key)
         self._touch_entry_locked(entry)
         self._acquire_device_bytes_locked(skey, nbytes)
         self._bump_session_epoch_locked(entry.key[0])
