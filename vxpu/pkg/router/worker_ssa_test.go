@@ -1,0 +1,503 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package router
+
+import (
+	"slices"
+	"testing"
+
+	"google.golang.org/protobuf/proto"
+
+	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
+)
+
+func testSlotMeta(dtype string, shape ...int64) *pb.SlotMeta {
+	return &pb.SlotMeta{Dtype: dtype, Shape: shape}
+}
+
+func rmsNormOp(inSlot, wSlot uint32, eps float64) *pb.FunctionOp {
+	return &pb.FunctionOp{
+		Op:   "aten.rms_norm.default",
+		Args: []*pb.OpArg{slotArg(inSlot), seqArg(intArg(4)), slotArg(wSlot), fltArg(eps)},
+	}
+}
+
+func makeDequantMatmulReq(withSharedUse, outputIntermediate, withBarrier bool) *pb.DefineFunctionRequest {
+	ops := []*pb.FunctionOp{
+		{Op: "aten.t.default", Args: []*pb.OpArg{slotArg(1)}},                                              // 3
+		{Op: "aten.to.dtype", Args: []*pb.OpArg{slotArg(3), {Kind: &pb.OpArg_DtypeVal{DtypeVal: "bf16"}}}}, // 4
+		{Op: "aten.mul.Tensor", Args: []*pb.OpArg{slotArg(4), slotArg(2)}},                                 // 5
+	}
+	meta := []*pb.SlotMeta{
+		testSlotMeta("bfloat16", 2, 4), testSlotMeta("float8_e4m3fn", 4, 4), testSlotMeta("bfloat16", 4, 4),
+		testSlotMeta("float8_e4m3fn", 4, 4), testSlotMeta("bfloat16", 4, 4), testSlotMeta("bfloat16", 4, 4),
+	}
+	mmSlot := uint32(6)
+	if withBarrier {
+		ops = append(ops, &pb.FunctionOp{Op: "aten.add_.Tensor", Args: []*pb.OpArg{slotArg(1), slotArg(1)}})
+		meta = append(meta, testSlotMeta("float8_e4m3fn", 4, 4))
+		mmSlot = 7
+	}
+	ops = append(ops, &pb.FunctionOp{Op: "aten.mm.default", Args: []*pb.OpArg{slotArg(0), slotArg(5)}})
+	meta = append(meta, testSlotMeta("bfloat16", 2, 4))
+	outputs := []uint32{mmSlot}
+	if withSharedUse {
+		ops = append(ops, &pb.FunctionOp{Op: "aten.relu.default", Args: []*pb.OpArg{slotArg(5)}})
+		meta = append(meta, testSlotMeta("bfloat16", 4, 4))
+		outputs = append(outputs, mmSlot+1)
+	}
+	if outputIntermediate {
+		outputs = append(outputs, 5)
+	}
+	return &pb.DefineFunctionRequest{
+		SessionId: "sess-ssa", Name: "dequant_mm", NumInputs: 3, Ops: ops,
+		OutputSlots: outputs, Compile: true, CompileMode: "reduce-overhead", SlotMeta: meta,
+	}
+}
+
+func dequantMatmulTestRule() ssaRewriteRule {
+	return ssaRewriteRule{
+		opNames: []string{"aten.mm.default"},
+		match: func(g *ssaGraph, mm *ssaNode) *ssaRewrite {
+			xSlot, okX := firstSlotArg(mm.op)
+			if !okX || len(mm.op.GetArgs()) != 2 {
+				return nil
+			}
+			rhs, okR := mm.op.GetArgs()[1].GetKind().(*pb.OpArg_ValueSlot)
+			if !okR {
+				return nil
+			}
+			mul := g.producer(rhs.ValueSlot)
+			if mul == nil || mul.op.GetOp() != "aten.mul.Tensor" || len(mul.op.GetArgs()) != 2 {
+				return nil
+			}
+			castIn, okC := firstSlotArg(mul.op)
+			scale, okS := mul.op.GetArgs()[1].GetKind().(*pb.OpArg_ValueSlot)
+			if !okC || !okS {
+				return nil
+			}
+			wTransposed, casts := g.stripTransparent(castIn, mm, peelCasts)
+			if len(casts) != 1 {
+				return nil
+			}
+			wBase, views := g.stripTransparent(wTransposed, mm, peelViews)
+			if len(views) != 1 || views[0].op.GetOp() != "aten.t.default" {
+				return nil
+			}
+			matched := append(append([]*ssaNode{mm, mul}, casts...), views...)
+			rw := g.newRewrite(mm, matched...)
+			outs := rw.emit(&pb.FunctionOp{
+				Op:   "vxpu.test_fp8_mm.default",
+				Args: []*pb.OpArg{slotArg(xSlot), slotArg(wBase), slotArg(scale.ValueSlot)},
+			}, g.meta(mm.outputs[0]))
+			rw.replaceSlot(mm.outputs[0], outs[0])
+			return rw
+		},
+	}
+}
+
+func unaryReplaceRule(fromOp, toOp string) ssaRewriteRule {
+	return ssaRewriteRule{
+		opNames: []string{fromOp},
+		match: func(g *ssaGraph, n *ssaNode) *ssaRewrite {
+			in, _ := firstSlotArg(n.op)
+			rw := g.newRewrite(n, n)
+			outs := rw.emit(&pb.FunctionOp{Op: toOp, Args: []*pb.OpArg{slotArg(in)}}, g.meta(n.outputs[0]))
+			rw.replaceSlot(n.outputs[0], outs[0])
+			return rw
+		},
+	}
+}
+
+func forwardFirstArgRule(fromOp string) ssaRewriteRule {
+	return ssaRewriteRule{
+		opNames: []string{fromOp},
+		match: func(g *ssaGraph, n *ssaNode) *ssaRewrite {
+			src, _ := firstSlotArg(n.op)
+			rw := g.newRewrite(n, n)
+			rw.replaceSlot(n.outputs[0], src)
+			return rw
+		},
+	}
+}
+
+func TestSSAGraph_DeadIntermediatePruningAndSharedPreservation(t *testing.T) {
+	rule := []ssaRewriteRule{dequantMatmulTestRule()}
+
+	t.Run("prunes dead intermediate chain", func(t *testing.T) {
+		req := makeDequantMatmulReq(false, false, false)
+		orig := proto.CloneOf(req)
+		got, n := rewriteDefineFunctionWithRules(req, rule)
+		if n != 1 || !proto.Equal(req, orig) {
+			t.Fatalf("rewrites=%d mutated=%v, want 1 and immutable", n, !proto.Equal(req, orig))
+		}
+		if len(got.GetOps()) != 1 || got.GetOps()[0].GetOp() != "vxpu.test_fp8_mm.default" ||
+			!slices.Equal(got.GetOutputSlots(), []uint32{3}) || len(got.GetSlotMeta()) != 4 ||
+			!got.GetCompile() || got.GetCompileMode() != "reduce-overhead" {
+			t.Fatalf("unexpected rewritten graph: ops=%v outputs=%v meta=%d mode=%q",
+				got.GetOps(), got.GetOutputSlots(), len(got.GetSlotMeta()), got.GetCompileMode())
+		}
+	})
+
+	t.Run("preserves shared intermediate with outside consumer", func(t *testing.T) {
+		got, n := rewriteDefineFunctionWithRules(makeDequantMatmulReq(true, false, false), rule)
+		want := []string{"aten.t.default", "aten.to.dtype", "aten.mul.Tensor", "vxpu.test_fp8_mm.default", "aten.relu.default"}
+		if n != 1 || len(got.GetOps()) != len(want) || !slices.Equal(got.GetOutputSlots(), []uint32{6, 7}) {
+			t.Fatalf("n=%d ops=%v outputs=%v", n, got.GetOps(), got.GetOutputSlots())
+		}
+		for i, w := range want {
+			if got.GetOps()[i].GetOp() != w {
+				t.Fatalf("ops[%d] = %q, want %q", i, got.GetOps()[i].GetOp(), w)
+			}
+		}
+	})
+
+	t.Run("preserves intermediate referenced by output_slots", func(t *testing.T) {
+		got, n := rewriteDefineFunctionWithRules(makeDequantMatmulReq(false, true, false), rule)
+		if n != 1 || len(got.GetOps()) != 4 || got.GetOps()[3].GetOp() != "vxpu.test_fp8_mm.default" ||
+			!slices.Equal(got.GetOutputSlots(), []uint32{6, 5}) {
+			t.Fatalf("n=%d ops=%v outputs=%v", n, got.GetOps(), got.GetOutputSlots())
+		}
+	})
+
+	t.Run("preserves multi-output op only while sibling output is live", func(t *testing.T) {
+		m := testSlotMeta("bfloat16", 2, 4)
+		mkReq := func(outputs []uint32) *pb.DefineFunctionRequest {
+			return &pb.DefineFunctionRequest{
+				NumInputs: 3,
+				Ops: []*pb.FunctionOp{
+					{Op: fusedAddRMSNormWorkerOp, UnpackOutputs: 2, Args: []*pb.OpArg{slotArg(0), slotArg(1), slotArg(2), fltArg(1e-6)}},
+					{Op: "aten.relu.default", Args: []*pb.OpArg{slotArg(3)}},
+				},
+				OutputSlots: outputs,
+				SlotMeta:    []*pb.SlotMeta{m, m, testSlotMeta("bfloat16", 4), m, m, m},
+			}
+		}
+		// Replace relu(slot 3) with silu(slot 0), dropping the only consumer of output 3.
+		dropSlot3 := []ssaRewriteRule{{
+			opNames: []string{"aten.relu.default"},
+			match: func(g *ssaGraph, n *ssaNode) *ssaRewrite {
+				rw := g.newRewrite(n, n)
+				outs := rw.emit(&pb.FunctionOp{Op: "aten.silu.default", Args: []*pb.OpArg{slotArg(0)}}, g.meta(n.outputs[0]))
+				rw.replaceSlot(n.outputs[0], outs[0])
+				return rw
+			},
+		}}
+		// Sibling output 4 is live in output_slots -> multi-output op must stay alive.
+		got, n := rewriteDefineFunctionWithRules(mkReq([]uint32{5, 4}), dropSlot3)
+		if n != 1 || len(got.GetOps()) != 2 || got.GetOps()[0].GetOp() != fusedAddRMSNormWorkerOp ||
+			got.GetOps()[1].GetOp() != "aten.silu.default" || !slices.Equal(got.GetOutputSlots(), []uint32{5, 4}) {
+			t.Fatalf("live sibling: n=%d ops=%v outputs=%v", n, got.GetOps(), got.GetOutputSlots())
+		}
+		// Neither output 3 nor sibling 4 is live -> multi-output op is pruned.
+		gotPruned, n := rewriteDefineFunctionWithRules(mkReq([]uint32{5}), dropSlot3)
+		if n != 1 || len(gotPruned.GetOps()) != 1 || gotPruned.GetOps()[0].GetOp() != "aten.silu.default" ||
+			!slices.Equal(gotPruned.GetOutputSlots(), []uint32{3}) {
+			t.Fatalf("dead sibling: n=%d ops=%v outputs=%v", n, gotPruned.GetOps(), gotPruned.GetOutputSlots())
+		}
+	})
+}
+
+func TestSSAGraph_MutationBarrierAndAliasingSafety(t *testing.T) {
+	m := testSlotMeta("bfloat16", 2, 4)
+
+	t.Run("rejects rewrite across mutation barrier", func(t *testing.T) {
+		req := makeDequantMatmulReq(false, false, true)
+		if got, n := rewriteDefineFunctionWithRules(req, []ssaRewriteRule{dequantMatmulTestRule()}); n != 0 || got != req {
+			t.Fatalf("rewrites = %d, want 0 across mutation barrier", n)
+		}
+	})
+
+	t.Run("impure replacement runs in isolated pass", func(t *testing.T) {
+		mkReq := func() *pb.DefineFunctionRequest {
+			return &pb.DefineFunctionRequest{
+				NumInputs: 3,
+				Ops: []*pb.FunctionOp{
+					{Op: "aten.add.Tensor", Args: []*pb.OpArg{slotArg(0), slotArg(1)}},
+					{Op: "aten.neg.default", Args: []*pb.OpArg{slotArg(0)}},
+					rmsNormOp(3, 2, 1e-6),
+				},
+				OutputSlots: []uint32{5, 4},
+				SlotMeta:    []*pb.SlotMeta{m, m, testSlotMeta("bfloat16", 4), m, m, m},
+			}
+		}
+		negToImpure := unaryReplaceRule("aten.neg.default", "aten.custom_impure.default")
+		got, n := rewriteDefineFunctionWithRules(mkReq(), []ssaRewriteRule{negToImpure, defaultRewriteRules[0]})
+		if n != 1 || len(got.GetOps()) != 3 || got.GetOps()[1].GetOp() != "aten.custom_impure.default" ||
+			got.GetOps()[2].GetOp() != "aten.rms_norm.default" {
+			t.Fatalf("impure-first got n=%d ops=%v", n, got.GetOps())
+		}
+		g, ok := newSSAGraph(mkReq())
+		if !ok {
+			t.Fatalf("newSSAGraph failed")
+		}
+		if pass1 := collectPassRewrites(g, []ssaRewriteRule{defaultRewriteRules[0], negToImpure}); len(pass1) != 1 ||
+			pass1[0].ops[0].op.GetOp() != fusedAddRMSNormWorkerOp {
+			t.Fatalf("pass1 rewrites = %d, want only pure fusion (impure deferred to next pass)", len(pass1))
+		}
+	})
+
+	t.Run("enforces aliasing safety on view, copy-capable, and transitive views", func(t *testing.T) {
+		aliasToClone := []ssaRewriteRule{unaryReplaceRule("aten.alias.default", "aten.clone.default")}
+		escaped := &pb.DefineFunctionRequest{
+			NumInputs:   1,
+			Ops:         []*pb.FunctionOp{{Op: "aten.alias.default", Args: []*pb.OpArg{slotArg(0)}}},
+			OutputSlots: []uint32{1},
+			SlotMeta:    []*pb.SlotMeta{m, m},
+		}
+		if got, n := rewriteDefineFunctionWithRules(escaped, aliasToClone); n != 0 || got != escaped {
+			t.Fatalf("escaped alias_to_clone = %d, want 0", n)
+		}
+		mutated := &pb.DefineFunctionRequest{
+			NumInputs: 1,
+			Ops: []*pb.FunctionOp{
+				{Op: "aten.alias.default", Args: []*pb.OpArg{slotArg(0)}},
+				{Op: "aten.add_.Tensor", Args: []*pb.OpArg{slotArg(1), slotArg(0)}},
+			},
+			OutputSlots: []uint32{0},
+			SlotMeta:    []*pb.SlotMeta{m, m, m},
+		}
+		if got, n := rewriteDefineFunctionWithRules(mutated, aliasToClone); n != 0 || got != mutated {
+			t.Fatalf("mutated alias_to_clone = %d, want 0", n)
+		}
+		got, n := rewriteDefineFunctionWithRules(escaped, []ssaRewriteRule{forwardFirstArgRule("aten.alias.default")})
+		if n != 1 || len(got.GetOps()) != 0 || !slices.Equal(got.GetOutputSlots(), []uint32{0}) {
+			t.Fatalf("elim alias got n=%d ops=%v outputs=%v", n, got.GetOps(), got.GetOutputSlots())
+		}
+		for _, tc := range []struct {
+			name string
+			op   *pb.FunctionOp
+		}{
+			{"clone", &pb.FunctionOp{Op: "aten.clone.default", Args: []*pb.OpArg{slotArg(1)}}},
+			{"contiguous", &pb.FunctionOp{Op: "aten.contiguous.default", Args: []*pb.OpArg{slotArg(1)}}},
+			{"reshape", &pb.FunctionOp{Op: "aten.reshape.default", Args: []*pb.OpArg{slotArg(1), seqArg(intArg(4), intArg(2))}}},
+			{"to_dtype", &pb.FunctionOp{Op: "aten.to.dtype", Args: []*pb.OpArg{slotArg(1), {Kind: &pb.OpArg_DtypeVal{DtypeVal: "bfloat16"}}}}},
+		} {
+			req := &pb.DefineFunctionRequest{
+				NumInputs: 1,
+				Ops: []*pb.FunctionOp{
+					{Op: "aten.t.default", Args: []*pb.OpArg{slotArg(0)}},
+					tc.op,
+					{Op: "aten.add_.Tensor", Args: []*pb.OpArg{slotArg(0), slotArg(0)}},
+					{Op: "aten.relu.default", Args: []*pb.OpArg{slotArg(2)}},
+				},
+				OutputSlots: []uint32{4},
+				SlotMeta:    []*pb.SlotMeta{m, testSlotMeta("bfloat16", 4, 2), testSlotMeta("bfloat16", 4, 2), m, testSlotMeta("bfloat16", 4, 2)},
+			}
+			if got, n := rewriteDefineFunctionWithRules(req, []ssaRewriteRule{forwardFirstArgRule(tc.op.GetOp())}); n != 0 || got != req {
+				t.Fatalf("%s forwarding across barrier = %d, want 0", tc.name, n)
+			}
+		}
+		// Transitive view of a fresh clone outliving a mutation barrier must reject forwarding clone(x) -> x.
+		transitive := &pb.DefineFunctionRequest{
+			NumInputs: 1,
+			Ops: []*pb.FunctionOp{
+				{Op: "aten.clone.default", Args: []*pb.OpArg{slotArg(0)}},           // 1 (fresh copy)
+				{Op: "aten.t.default", Args: []*pb.OpArg{slotArg(1)}},               // 2 (view of copy, same epoch)
+				{Op: "aten.add_.Tensor", Args: []*pb.OpArg{slotArg(0), slotArg(0)}}, // 3 (mutates input 0)
+				{Op: "aten.relu.default", Args: []*pb.OpArg{slotArg(2)}},            // 4 (reads view across barrier)
+			},
+			OutputSlots: []uint32{4},
+			SlotMeta:    []*pb.SlotMeta{m, m, testSlotMeta("bfloat16", 4, 2), m, testSlotMeta("bfloat16", 4, 2)},
+		}
+		if got, n := rewriteDefineFunctionWithRules(transitive, []ssaRewriteRule{forwardFirstArgRule("aten.clone.default")}); n != 0 || got != transitive {
+			t.Fatalf("transitive view clone forwarding = %d, want 0", n)
+		}
+		// Transitive view mutated in-place must also reject forwarding clone(x) -> x.
+		transitiveMutated := &pb.DefineFunctionRequest{
+			NumInputs: 1,
+			Ops: []*pb.FunctionOp{
+				{Op: "aten.clone.default", Args: []*pb.OpArg{slotArg(0)}},           // 1
+				{Op: "aten.alias.default", Args: []*pb.OpArg{slotArg(1)}},           // 2
+				{Op: "aten.add_.Tensor", Args: []*pb.OpArg{slotArg(2), slotArg(2)}}, // 3 (mutates copy's alias)
+			},
+			OutputSlots: []uint32{0},
+			SlotMeta:    []*pb.SlotMeta{m, m, m, m},
+		}
+		if got, n := rewriteDefineFunctionWithRules(transitiveMutated, []ssaRewriteRule{forwardFirstArgRule("aten.clone.default")}); n != 0 || got != transitiveMutated {
+			t.Fatalf("transitive mutated clone forwarding = %d, want 0", n)
+		}
+	})
+
+	t.Run("rejects forward-slot forwarding to later producer", func(t *testing.T) {
+		req := &pb.DefineFunctionRequest{
+			NumInputs: 1,
+			Ops: []*pb.FunctionOp{
+				{Op: "aten.neg.default", Args: []*pb.OpArg{slotArg(0)}},
+				{Op: "aten.relu.default", Args: []*pb.OpArg{slotArg(0)}},
+				{Op: "aten.silu.default", Args: []*pb.OpArg{slotArg(1)}},
+			},
+			OutputSlots: []uint32{3},
+			SlotMeta:    []*pb.SlotMeta{m, m, m, m},
+		}
+		badForward := []ssaRewriteRule{{
+			opNames: []string{"aten.neg.default"},
+			match: func(g *ssaGraph, n *ssaNode) *ssaRewrite {
+				rw := g.newRewrite(n, n)
+				rw.replaceSlot(1, 2)
+				return rw
+			},
+		}}
+		if got, n := rewriteDefineFunctionWithRules(req, badForward); n != 0 || got != req {
+			t.Fatalf("forward-slot forwarding = %d, want 0", n)
+		}
+	})
+}
+
+func TestSSAGraph_MultiOpMultiRuleAndCatalogGating(t *testing.T) {
+	m := testSlotMeta("bfloat16", 2, 4)
+
+	t.Run("multi-op chained replacement", func(t *testing.T) {
+		req := &pb.DefineFunctionRequest{
+			NumInputs:   1,
+			Ops:         []*pb.FunctionOp{{Op: "aten.gelu.default", Args: []*pb.OpArg{slotArg(0)}, ProvenanceId: 1}},
+			OutputSlots: []uint32{1},
+			SlotMeta:    []*pb.SlotMeta{m, m},
+			Provenance:  &pb.FunctionProvenance{Entries: []*pb.OpProvenance{{}}},
+		}
+		expand := []ssaRewriteRule{{
+			opNames: []string{"aten.gelu.default"},
+			match: func(g *ssaGraph, n *ssaNode) *ssaRewrite {
+				in, _ := firstSlotArg(n.op)
+				rw := g.newRewrite(n, n)
+				t1 := rw.emit(&pb.FunctionOp{Op: "aten.silu.default", Args: []*pb.OpArg{slotArg(in)}, ProvenanceId: 1}, m)
+				t2 := rw.emit(&pb.FunctionOp{Op: "aten.mul.Scalar", Args: []*pb.OpArg{slotArg(t1[0]), fltArg(0.5)}, ProvenanceId: 1}, m)
+				rw.replaceSlot(n.outputs[0], t2[0])
+				return rw
+			},
+		}}
+		got, n := rewriteDefineFunctionWithRules(req, expand)
+		if n != 1 || len(got.GetOps()) != 2 || got.GetOps()[1].GetArgs()[0].GetValueSlot() != 1 ||
+			!slices.Equal(got.GetOutputSlots(), []uint32{2}) || len(got.GetSlotMeta()) != 3 {
+			t.Fatalf("n=%d ops=%v outputs=%v meta=%d", n, got.GetOps(), got.GetOutputSlots(), len(got.GetSlotMeta()))
+		}
+	})
+
+	t.Run("chained fused_add_rmsnorm blocks fuse cleanly", func(t *testing.T) {
+		w := testSlotMeta("bfloat16", 4)
+		req := &pb.DefineFunctionRequest{
+			NumInputs: 5,
+			Ops: []*pb.FunctionOp{
+				{Op: "aten.add.Tensor", Args: []*pb.OpArg{slotArg(0), slotArg(1)}},
+				rmsNormOp(5, 2, 1e-6),
+				{Op: "aten.add.Tensor", Args: []*pb.OpArg{slotArg(6), slotArg(3)}},
+				rmsNormOp(7, 4, 1e-6),
+			},
+			OutputSlots: []uint32{8, 7},
+			SlotMeta:    []*pb.SlotMeta{m, m, w, m, w, m, m, m, m},
+		}
+		got, fused := rewriteDefineFunction(req, "cuda:0")
+		if fused != 2 || len(got.GetOps()) != 2 || got.GetOps()[1].GetArgs()[0].GetValueSlot() != 5 ||
+			!slices.Equal(got.GetOutputSlots(), []uint32{7, 8}) {
+			t.Fatalf("fused=%d ops=%v outputs=%v", fused, got.GetOps(), got.GetOutputSlots())
+		}
+	})
+
+	t.Run("multi-rule convergence and catalog gating", func(t *testing.T) {
+		req := &pb.DefineFunctionRequest{
+			NumInputs:   1,
+			Ops:         []*pb.FunctionOp{{Op: "aten.neg.default", Args: []*pb.OpArg{slotArg(0)}}},
+			OutputSlots: []uint32{1},
+			SlotMeta:    []*pb.SlotMeta{m, m},
+		}
+		orig := proto.CloneOf(req)
+		rules := []ssaRewriteRule{
+			unaryReplaceRule("aten.relu.default", "aten.silu.default"),
+			unaryReplaceRule("aten.neg.default", "aten.relu.default"),
+		}
+		got, n := rewriteDefineFunctionWithRules(req, rules)
+		if n != 2 || !proto.Equal(req, orig) || len(got.GetOps()) != 1 || got.GetOps()[0].GetOp() != "aten.silu.default" {
+			t.Fatalf("n=%d ops=%v", n, got.GetOps())
+		}
+		gated := []ssaRewriteRule{{catalogOp: fusedAddRMSNormCatalogOp}, {}}
+		if len(activeRewriteRulesForDevice("cuda:0", gated)) != 2 || len(activeRewriteRulesForDevice("cpu", gated)) != 1 {
+			t.Fatalf("unexpected catalog gating results")
+		}
+	})
+}
+
+func TestSSAGraph_DefUseAndTransparentHelpers(t *testing.T) {
+	fp8 := testSlotMeta("float8_e4m3fn", 4, 2)
+	bf16 := testSlotMeta("bfloat16", 4, 2)
+	req := &pb.DefineFunctionRequest{
+		NumInputs: 2,
+		Ops: []*pb.FunctionOp{
+			{Op: "aten.view.default", Args: []*pb.OpArg{slotArg(0), seqArg(intArg(4), intArg(2))}}, // 2
+			{Op: "aten.contiguous.default", Args: []*pb.OpArg{slotArg(2)}},                         // 3
+			{Op: "aten.alias.default", Args: []*pb.OpArg{slotArg(3)}},                              // 4
+			{Op: "aten.view.default", Args: []*pb.OpArg{slotArg(4), seqArg(intArg(4), intArg(2))}}, // 5
+			{
+				Op: "aten._to_copy.default", Args: []*pb.OpArg{slotArg(5)},
+				Kwargs: []*pb.NamedOpArg{
+					{Name: "dtype", Value: &pb.OpArg{Kind: &pb.OpArg_DtypeVal{DtypeVal: "bfloat16"}}},
+					{Name: "layout", Value: &pb.OpArg{Kind: &pb.OpArg_LayoutVal{LayoutVal: "strided"}}},
+					{Name: "pin_memory", Value: &pb.OpArg{Kind: &pb.OpArg_BoolVal{BoolVal: false}}},
+				},
+			}, // 6: valid cast
+			{
+				Op: "aten._to_copy.default", Args: []*pb.OpArg{slotArg(5)},
+				Kwargs: []*pb.NamedOpArg{
+					{Name: "dtype", Value: &pb.OpArg{Kind: &pb.OpArg_DtypeVal{DtypeVal: "bfloat16"}}},
+					{Name: "pin_memory", Value: &pb.OpArg{Kind: &pb.OpArg_BoolVal{BoolVal: true}}},
+				},
+			}, // 7: pin_memory=true (reject)
+			{
+				Op: "aten._to_copy.default", Args: []*pb.OpArg{slotArg(1)},
+				Kwargs: []*pb.NamedOpArg{{Name: "device", Value: &pb.OpArg{Kind: &pb.OpArg_DeviceVal{DeviceVal: "cpu"}}}},
+			}, // 8: cross-device (reject)
+			{Op: "aten.add_.Tensor", Args: []*pb.OpArg{slotArg(1), slotArg(1)}}, // 9: barrier
+			{Op: "aten.relu.default", Args: []*pb.OpArg{slotArg(6)}},            // 10: post-barrier
+		},
+		OutputSlots: []uint32{7, 8, 10},
+		SlotMeta: []*pb.SlotMeta{
+			testSlotMeta("float8_e4m3fn", 2, 4), testSlotMeta("bfloat16", 2, 4),
+			fp8, fp8, fp8, fp8, bf16, bf16, testSlotMeta("bfloat16", 2, 4), testSlotMeta("bfloat16", 2, 4), bf16,
+		},
+	}
+
+	g, ok := newSSAGraph(req)
+	if !ok {
+		t.Fatalf("newSSAGraph failed")
+	}
+	preBarrier, postBarrier := &g.nodes[4], &g.nodes[8]
+
+	if len(g.uses(5)) != 2 || len(g.uses(4)) != 1 || !g.isGraphOutput(10) || g.isGraphOutput(4) {
+		t.Fatalf("unexpected def-use state")
+	}
+	if src, casts := g.stripTransparent(6, preBarrier, peelCasts); src != 5 || len(casts) != 1 || casts[0].idx != 4 {
+		t.Fatalf("stripTransparent(6, pre, peelCasts) = (%d, len=%d), want (5, len=1)", src, len(casts))
+	}
+	if src, casts := g.stripTransparent(6, postBarrier, peelCasts); src != 6 || len(casts) != 0 {
+		t.Fatalf("stripTransparent(6, post, peelCasts) = (%d, len=%d), want (6, len=0)", src, len(casts))
+	}
+	if _, casts := g.stripTransparent(7, preBarrier, peelCasts); len(casts) != 0 {
+		t.Fatalf("stripTransparent(7, peelCasts) peeled pin_memory=true")
+	}
+	if _, casts := g.stripTransparent(8, preBarrier, peelCasts); len(casts) != 0 {
+		t.Fatalf("stripTransparent(8, peelCasts) peeled cross-device _to_copy")
+	}
+	if base, peeled := g.stripTransparent(5, preBarrier, peelAliases); base != 3 || len(peeled) != 2 {
+		t.Fatalf("stripTransparent(5, pre, peelAliases) = (%d, len=%d), want (3, len=2)", base, len(peeled))
+	}
+	if base, peeled := g.stripTransparent(5, postBarrier, peelAliases); base != 5 || len(peeled) != 0 {
+		t.Fatalf("stripTransparent(5, post, peelAliases) = (%d, len=%d), want (5, len=0)", base, len(peeled))
+	}
+	if base, peeled := g.stripTransparent(5, preBarrier, peelViews); base != 0 || len(peeled) != 4 {
+		t.Fatalf("stripTransparent(5, pre, peelViews) = (%d, len=%d), want (0, len=4)", base, len(peeled))
+	}
+	if base, peeled := g.stripTransparent(5, postBarrier, peelViews); base != 5 || len(peeled) != 0 {
+		t.Fatalf("stripTransparent(5, post, peelViews) = (%d, len=%d), want (5, len=0)", base, len(peeled))
+	}
+}
