@@ -87,6 +87,10 @@ as this:
 **The code and its commit history must stand on their own.** PR descriptions do not become part of the repository; commit messages do. Anything a future reader needs to understand a change belongs in the commit messages, and the PR description should simply repeat them.
 
 - **Titles and subject lines:** Write PR, commit, and issue titles in the active voice describing what the change does. Format them as `area: imperative change`, at most about 72 characters, where `area` is the package or component touched, such as `vxpu/engine`, `vxpu/plan`, `vxpu/proto`, `vxpu/router`, `vxpu/dev/vm`, `modelstore/registry`, or `docs`.
+- **Opening paragraph: start top-down.** Open every non-trivial commit body with a short plain-English paragraph of 2 to 4 sentences before listing implementation details, symbol names, or test coverage. Cover these three points:
+    - State what problem or cost exists today.
+    - When there is a layering choice, explain why this layer owns the change instead of the natural alternative layer, such as the client, router, planner, or worker.
+    - Describe the concrete runtime behavior before and after the change.
 - **Body: explain why, not just what.** Include whatever the diff alone doesn't make obvious:
     - **Bug fixes:** the symptom, the root cause, why the change fixes it, and the test that reproduces it.
     - **Design changes:** the approach taken, and the alternatives considered and why they were rejected.
@@ -96,6 +100,14 @@ as this:
 - **Keep messages true to the final code.** When review changes the approach, rewrite the affected commit messages (amend, or `fixup!` commits squashed with `git rebase --autosquash`) so they describe what the code does now, not the history of attempts. If you add follow-up commits instead, give each one a body explaining what changed and why; a bare `fixup!` subject is not enough. Never leave a message describing code that was later removed.
 - **Reference issues** in the commit body with `Fixes #N` on the commit that completes an issue. Do not write `Part of #N`: a PR that links an issue it does not close makes codebot-robot treat that issue as in progress and leaves nothing to close; split the issue instead so each PR closes one.
 - **PR description = the commit messages**, in order, for multi-commit PRs. If a reviewer would need information that isn't in the commits, add it to the commits rather than only to the PR description.
+
+For example, rewrite this commit opening:
+
+> Add `bound_input_handles` to `DefineFunctionRequest`, add `_partition_bound_inputs` to `_FXLowerer`, and guard cached handles in `_CompiledFXGraph._replay`. Add unit tests in `remote_compile_test.py` for dynamic handle counts and guard fallbacks.
+
+as this:
+
+> Every `CallFunction` request currently resends hundreds of unchanged weight handles on each decode step, adding per-step serialization and RPC overhead. The client owns binding these handles instead of the router or worker because only the client knows which tensors are read-only model parameters and can detect weight swaps. Before this change, every call sent all weight and activation handles. Now the client binds read-only handles once during `DefineFunction` and sends only dynamic inputs on each call.
 
 ### Commands
 
