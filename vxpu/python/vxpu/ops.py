@@ -1873,7 +1873,7 @@ def _dequant_fp8_block(
     b0: int,
     b1: int,
 ) -> torch.Tensor:
-    """Dequantizes 2D or 3D block-scaled float8_e4m3fn weights to float32."""
+    """Dequantizes 2D block-scaled float8_e4m3fn weights to float32."""
     d0, d1 = weight.shape[-2], weight.shape[-1]
     scale = (
         scale_inv.repeat_interleave(b0, dim=-2)[..., :d0, :]
@@ -1929,14 +1929,18 @@ def _fp8_block_grouped_mm_context(
     transpose_b: bool = True,
 ) -> tuple[str, str, dict[str, Any]]:
     """Extracts device type, shape summary, and row count for vxpu::fp8_block_grouped_mm."""
-    m, k = int(x.shape[0]), int(x.shape[1])
+    m = x.shape[0]
+    k = int(x.shape[1])
     e = int(weight.shape[0])
     n = int(weight.shape[1]) if transpose_b else int(weight.shape[2])
     tb = "T" if transpose_b else "N"
+    ctx: dict[str, Any] = {"dtype": x.dtype}
+    if type(m) is int:
+        ctx["rows"] = m
     return (
         x.device.type,
         f"{m}x{k}->{n} e={e} bn={block_n} bk={block_k} {tb}",
-        {"rows": m, "dtype": x.dtype},
+        ctx,
     )
 
 
@@ -1967,19 +1971,17 @@ def _fp8_block_grouped_mm_reference(
     b0, b1 = (block_n, block_k) if transpose_b else (block_k, block_n)
 
     if tk is not None or x.device.type in ("xla", "tpu") or torch.compiler.is_compiling():
-        row_idx = torch.arange(m, device=x.device, dtype=offs.dtype)
-        expert_ids = torch.searchsorted(offs, row_idx, right=True)
-        valid = expert_ids < e
-        safe_ids = expert_ids.clamp(0, e - 1).to(torch.int64)
-        w_sel = _dequant_fp8_block(
-            torch.index_select(weight, 0, safe_ids),
-            torch.index_select(weight_scale_inv, 0, safe_ids),
-            b0,
-            b1,
-        )
-        rhs = w_sel.transpose(1, 2) if transpose_b else w_sel
-        out_f32 = torch.bmm(x.to(torch.float32).unsqueeze(1), rhs).squeeze(1)
-        out_f32 = torch.where(valid.unsqueeze(-1), out_f32, torch.zeros((), dtype=torch.float32, device=x.device))
+        x_f32 = x.to(torch.float32)
+        row_idx = torch.cumsum(torch.ones_like(x[:, 0], dtype=offs.dtype), dim=0, dtype=offs.dtype) - 1
+        out_f32 = torch.zeros_like(x_f32[:, :1]).expand(-1, n)
+        prev = torch.zeros((), dtype=offs.dtype, device=x.device)
+        for idx in range(e):
+            end = torch.maximum(offs[idx], prev)
+            w_e = _dequant_fp8_block(weight[idx], weight_scale_inv[idx], b0, b1)
+            rhs_e = w_e.transpose(0, 1) if transpose_b else w_e
+            in_group = (row_idx >= prev) & (row_idx < end)
+            out_f32 = torch.where(in_group.unsqueeze(-1), torch.matmul(x_f32, rhs_e), out_f32)
+            prev = end
         return out_f32.to(x.dtype)
 
     out = torch.zeros((m, n), dtype=x.dtype, device=x.device)

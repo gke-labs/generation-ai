@@ -15,7 +15,7 @@
 
 """Fused Triton CUDA variant (gpu_triton) of vxpu::fp8_block_grouped_mm."""
 
-from typing import Any, cast
+from typing import Any, Protocol, cast
 
 import torch
 
@@ -38,30 +38,34 @@ _base_applies = make_triton_applies(_kernel)
 _SM_COUNTS: dict[int, int] = {}
 
 
-def _has_fp8_capability(plan: Any) -> bool:
+class _FP8Plan(Protocol):
+    """Plan interface queried by FP8 Triton variant predicates."""
+
+    hardware: dict[str, Any]
+
+    def __getitem__(self, key: str) -> Any: ...
+
+
+def _has_fp8_capability(plan: _FP8Plan) -> bool:
     """Returns True when the target CUDA device supports native FP8 (SM >= 8.9)."""
     if not torch.cuda.is_available():
         return False
-    hw = getattr(plan, "hardware", None)
-    if isinstance(hw, dict):
-        hw_map = cast(dict[str, Any], hw)
-        cap_str: Any = hw_map.get("gpu_capability")
-        if isinstance(cap_str, str) and "." in cap_str:
-            major_s, minor_s = cap_str.split(".", 1)
-            if major_s.isdigit() and minor_s.isdigit():
-                return (int(major_s), int(minor_s)) >= _MIN_FP8_CAPABILITY
+    cap_str: Any = plan.hardware.get("gpu_capability")
+    if isinstance(cap_str, str) and "." in cap_str:
+        major_s, minor_s = cap_str.split(".", 1)
+        if major_s.isdigit() and minor_s.isdigit():
+            return (int(major_s), int(minor_s)) >= _MIN_FP8_CAPABILITY
     return torch.cuda.get_device_capability() >= _MIN_FP8_CAPABILITY
 
 
-def _applies(plan: Any, **ctx: Any) -> bool:
+def _applies(plan: _FP8Plan, **ctx: Any) -> bool:
     """Guards gpu_triton on CUDA, Triton, and SM >= 8.9 FP8 availability."""
     return bool(_base_applies(plan, **ctx) and _has_fp8_capability(plan))
 
 
 def _num_sms(device: torch.device) -> int:
     """Returns the cached SM count for a CUDA device without forcing host sync."""
-    raw_idx: Any = getattr(device, "index", None)
-    idx = int(raw_idx) if isinstance(raw_idx, int) else torch.cuda.current_device()
+    idx = device.index
     count = _SM_COUNTS.get(idx)
     if count is None:
         cuda_mod: Any = torch.cuda

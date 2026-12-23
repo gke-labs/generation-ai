@@ -108,14 +108,16 @@ def validate_fp8_block_grouped_mm_args(
 def active_bytes(args: tuple[Any, ...], out: Any) -> int:
     """Computes HBM bytes read and written for active experts, activations, and offsets."""
     x, weight, weight_scale_inv, offs, _, _, _ = args
+    m = int(x.shape[0])
     e = int(weight.shape[0])
     offs_cpu: list[int] = offs.to(device="cpu", dtype=torch.int64).tolist()
     prev = 0
     active_experts = 0
-    for end in offs_cpu:
+    for raw_end in offs_cpu:
+        end = min(max(raw_end, prev), m)
         if end > prev:
             active_experts += 1
-            prev = end
+        prev = end
 
     per_expert = (
         (weight.numel() // e) * weight.element_size()
@@ -177,7 +179,15 @@ def inputs(
         else:
             raise ValueError(f"unknown fp8_block_grouped_mm modifier {tok!r} in {shapes!r}")
 
-    if num_experts is None or num_experts <= 0 or m < 0 or k <= 0 or n <= 0:
+    if (
+        num_experts is None
+        or num_experts <= 0
+        or m < 0
+        or k <= 0
+        or n <= 0
+        or block_n <= 0
+        or block_k <= 0
+    ):
         raise ValueError(f"invalid fp8_block_grouped_mm dimensions in {shapes!r}")
 
     gen = torch.Generator(device="cpu").manual_seed(seed)

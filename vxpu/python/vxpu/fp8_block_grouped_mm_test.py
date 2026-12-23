@@ -147,13 +147,29 @@ class FP8BlockGroupedMMTest(unittest.TestCase):
             self.assertEqual(got.dtype, torch.bfloat16)
 
     def test_inputs_builder_and_validation(self) -> None:
-        """Verifies synthetic input builder, active_bytes, and invalid argument rejection."""
+        """Verifies synthetic input builder, active_bytes clamping, and invalid argument rejection."""
         args = grouped_mod.inputs("32x64->48 e=6 bn=32 bk=32 transpose_b=false float16", "cpu", seed=11)
         out = cast(torch.Tensor, ops.fp8_block_grouped_mm(*args))
         self.assertEqual(tuple(out.shape), (32, 48))
         self.assertGreater(grouped_mod.active_bytes(args, out), 0)
 
+        for bad_shapes in (
+            "32x64->48 e=4 bn=0 bk=32",
+            "32x64->48 e=4 bn=32 bk=0",
+            "32x64->48 e=4 bn=-32 bk=32",
+            "32x64->48 e=4 bn=32 bk=-16",
+        ):
+            with self.assertRaises(ValueError):
+                grouped_mod.inputs(bad_shapes, "cpu")
+
         x, w, s, offs, bn, bk, tb = args
+        offs_clamped = torch.tensor([0, 32, 32, 32, 32, 32], dtype=torch.int32)
+        offs_exceeding = torch.tensor([0, 40, 50, 60, 70, 80], dtype=torch.int32)
+        self.assertEqual(
+            grouped_mod.active_bytes((x, w, s, offs_exceeding, bn, bk, tb), out),
+            grouped_mod.active_bytes((x, w, s, offs_clamped, bn, bk, tb), out),
+        )
+
         with self.assertRaises(ValueError):
             ops.fp8_block_grouped_mm(x.to(torch.float64), w, s, offs, bn, bk, tb)
         with self.assertRaises(ValueError):
@@ -166,6 +182,29 @@ class FP8BlockGroupedMMTest(unittest.TestCase):
             ops.fp8_block_grouped_mm(x, w, s, offs, 0, bk, tb)
         with self.assertRaises(ValueError):
             ops.fp8_block_grouped_mm(x, w, s[:, :1, :], offs, bn, bk, tb)
+
+    def test_dynamic_m_lowering_preserves_symbolic_m_and_per_expert_weights(self) -> None:
+        """Verifies dynamic-M export/lowering avoids specializing M and never materializes [M, N, K] weights."""
+        x, w, s, offs = _make_inputs(10, 32, 24, [0, 4, 4, 10], 16, 16, True, torch.bfloat16, "cpu", seed=21)
+        mod = _FP8BlockGroupedMMModule(16, 16, True)
+        m_dim = torch.export.Dim("m", min=2, max=64)
+        ep = torch.export.export(mod, (x, w, s, offs), dynamic_shapes=({0: m_dim}, None, None, None))
+        gm = ep.module()
+
+        rep = lower.lower(gm, plan.Plan("cpu"), write_record=False)
+        self.assertEqual(rep["vxpu::fp8_block_grouped_mm"]["lowered"]["reference"], 1)
+
+        # Lowered reference must dequantize one 2D expert matrix at a time, never a 3D [M, N, K] tensor.
+        for node in gm.graph.nodes:
+            val = node.meta.get("val")
+            if isinstance(val, torch.Tensor) and val.ndim >= 3:
+                self.assertTrue(all(type(d) is int for d in val.shape), f"unexpected M-sized 3D tensor: {val.shape}")
+
+        # Run the lowered dynamic-M graph at a different row count to verify M was not specialized.
+        x2, _, _, offs2 = _make_inputs(17, 32, 24, [3, 3, 11, 17], 16, 16, True, torch.bfloat16, "cpu", seed=22)
+        got = cast(torch.Tensor, gm(x2, w, s, offs2))
+        want = _naive_grouped_mm(x2, w, s, offs2, 16, 16, True)
+        torch.testing.assert_close(got, want, rtol=1e-2, atol=1e-2)
 
     def test_applies_guards_sm89_capability(self) -> None:
         """Verifies gpu_triton applies requires SM >= 8.9 FP8 capability."""
