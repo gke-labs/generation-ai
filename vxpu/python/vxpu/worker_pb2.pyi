@@ -21,6 +21,14 @@ from typing import Any as _Any, ClassVar as _ClassVar, Optional as _Optional, Un
 
 DESCRIPTOR: _descriptor.FileDescriptor
 
+class FunctionCompileStatus(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    FUNCTION_COMPILE_STATUS_UNSPECIFIED: _ClassVar[FunctionCompileStatus]
+    FUNCTION_COMPILE_STATUS_DISABLED: _ClassVar[FunctionCompileStatus]
+    FUNCTION_COMPILE_STATUS_UNCOMPILED: _ClassVar[FunctionCompileStatus]
+    FUNCTION_COMPILE_STATUS_COMPILED: _ClassVar[FunctionCompileStatus]
+    FUNCTION_COMPILE_STATUS_EAGER_FALLBACK: _ClassVar[FunctionCompileStatus]
+
 class MemoryTier(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
     MEMORY_TIER_UNSPECIFIED: _ClassVar[MemoryTier]
@@ -29,6 +37,11 @@ class MemoryTier(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     MEMORY_TIER_DISK: _ClassVar[MemoryTier]
     MEMORY_TIER_BLOB: _ClassVar[MemoryTier]
     MEMORY_TIER_DROPPED: _ClassVar[MemoryTier]
+FUNCTION_COMPILE_STATUS_UNSPECIFIED: FunctionCompileStatus
+FUNCTION_COMPILE_STATUS_DISABLED: FunctionCompileStatus
+FUNCTION_COMPILE_STATUS_UNCOMPILED: FunctionCompileStatus
+FUNCTION_COMPILE_STATUS_COMPILED: FunctionCompileStatus
+FUNCTION_COMPILE_STATUS_EAGER_FALLBACK: FunctionCompileStatus
 MEMORY_TIER_UNSPECIFIED: MemoryTier
 MEMORY_TIER_DEVICE: MemoryTier
 MEMORY_TIER_HOST: MemoryTier
@@ -537,7 +550,7 @@ class GetSessionStatsRequest(_message.Message):
     def __init__(self, session_id: _Optional[str] = ...) -> None: ...
 
 class FunctionStatsInfo(_message.Message):
-    __slots__ = ("handle", "name", "call_count", "total_ms", "mean_ms", "last_ms", "freed", "compile_ms", "warm_call_count", "warm_total_ms", "warm_mean_ms")
+    __slots__ = ("handle", "name", "call_count", "total_ms", "mean_ms", "last_ms", "freed", "compile_ms", "warm_call_count", "warm_total_ms", "warm_mean_ms", "compile_status", "compile_backend", "compile_error")
     HANDLE_FIELD_NUMBER: _ClassVar[int]
     NAME_FIELD_NUMBER: _ClassVar[int]
     CALL_COUNT_FIELD_NUMBER: _ClassVar[int]
@@ -549,6 +562,9 @@ class FunctionStatsInfo(_message.Message):
     WARM_CALL_COUNT_FIELD_NUMBER: _ClassVar[int]
     WARM_TOTAL_MS_FIELD_NUMBER: _ClassVar[int]
     WARM_MEAN_MS_FIELD_NUMBER: _ClassVar[int]
+    COMPILE_STATUS_FIELD_NUMBER: _ClassVar[int]
+    COMPILE_BACKEND_FIELD_NUMBER: _ClassVar[int]
+    COMPILE_ERROR_FIELD_NUMBER: _ClassVar[int]
     handle: int
     name: str
     call_count: int
@@ -560,7 +576,10 @@ class FunctionStatsInfo(_message.Message):
     warm_call_count: int
     warm_total_ms: float
     warm_mean_ms: float
-    def __init__(self, handle: _Optional[int] = ..., name: _Optional[str] = ..., call_count: _Optional[int] = ..., total_ms: _Optional[float] = ..., mean_ms: _Optional[float] = ..., last_ms: _Optional[float] = ..., freed: _Optional[bool] = ..., compile_ms: _Optional[float] = ..., warm_call_count: _Optional[int] = ..., warm_total_ms: _Optional[float] = ..., warm_mean_ms: _Optional[float] = ...) -> None: ...
+    compile_status: FunctionCompileStatus
+    compile_backend: str
+    compile_error: str
+    def __init__(self, handle: _Optional[int] = ..., name: _Optional[str] = ..., call_count: _Optional[int] = ..., total_ms: _Optional[float] = ..., mean_ms: _Optional[float] = ..., last_ms: _Optional[float] = ..., freed: _Optional[bool] = ..., compile_ms: _Optional[float] = ..., warm_call_count: _Optional[int] = ..., warm_total_ms: _Optional[float] = ..., warm_mean_ms: _Optional[float] = ..., compile_status: _Optional[_Union[FunctionCompileStatus, str]] = ..., compile_backend: _Optional[str] = ..., compile_error: _Optional[str] = ...) -> None: ...
 
 class TierOccupancyInfo(_message.Message):
     __slots__ = ("tier", "handle_count", "bytes")

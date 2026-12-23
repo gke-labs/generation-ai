@@ -1229,6 +1229,9 @@ class _SessionFunction(Protocol):
     @property
     def input_alias_groups(self) -> tuple[frozenset[int], ...]: ...
 
+    @property
+    def compile_outcome(self) -> worker_stats.CompileOutcome: ...
+
     def validate_inputs(
         self,
         inputs: Sequence[worker_memory.ResidentTensor],
@@ -1267,6 +1270,13 @@ _COMPILE_MODE_REDUCE_OVERHEAD = "reduce-overhead"
 _VALID_COMPILE_MODES = frozenset(
     (_COMPILE_MODE_DEFAULT, "default", _COMPILE_MODE_REDUCE_OVERHEAD)
 )
+_COMPILE_STATUS_TO_PROTO: dict[worker_stats.CompileStatus, worker_pb2.FunctionCompileStatus] = {
+    worker_stats.CompileStatus.UNSPECIFIED: worker_pb2.FUNCTION_COMPILE_STATUS_UNSPECIFIED,
+    worker_stats.CompileStatus.DISABLED: worker_pb2.FUNCTION_COMPILE_STATUS_DISABLED,
+    worker_stats.CompileStatus.UNCOMPILED: worker_pb2.FUNCTION_COMPILE_STATUS_UNCOMPILED,
+    worker_stats.CompileStatus.COMPILED: worker_pb2.FUNCTION_COMPILE_STATUS_COMPILED,
+    worker_stats.CompileStatus.EAGER_FALLBACK: worker_pb2.FUNCTION_COMPILE_STATUS_EAGER_FALLBACK,
+}
 _CUDAGRAPH_LOCK = threading.Lock()
 _InputAddressRef = tuple[weakref.ref[torch.Tensor], int]
 
@@ -1339,7 +1349,9 @@ class _CompiledGraphCacheEntry:
     aoti_retired: list[CompiledPackageFunction] = field(default_factory=_new_aoti_package_list)
     aoti_active: int = 0
     aoti_disabled: bool = False
+    aoti_error: str = ""
     aoti_kernel_digest: str = ""
+    fallback_outcome: worker_stats.CompileOutcome | None = None
     compile_generation: int = 0
     lock: threading.Lock = field(default_factory=threading.Lock)
     warmed: bool = False
@@ -1351,6 +1363,14 @@ class _CompiledGraphCacheEntry:
     def is_active(self) -> bool:
         """Reports whether this entry can still execute via AOTInductor or Inductor/OpenXLA."""
         return self.compiled is not None or bool(self.define_aoti_dir)
+
+    def record_fallback(self, backend: str, error: str) -> None:
+        """Records the fallback outcome shared across entry holders."""
+        self.fallback_outcome = worker_stats.CompileOutcome(
+            worker_stats.CompileStatus.EAGER_FALLBACK,
+            backend,
+            worker_stats.format_compile_error(error) if error else "",
+        )
 
     def acquire_holder(self) -> None:
         """Records an additional cache or _CompiledFunction holder for this entry."""
@@ -1390,9 +1410,9 @@ class _CompiledGraphCacheEntry:
         release_holder() sees zero active holders so in-flight CallFunction
         executions on other sessions cannot race with cleanup.
         """
+        self.define_aoti_dir = ""
         self.compiled = None
         self.warmed = False
-        self.define_aoti_dir = ""
         cb = self.on_invalidate
         self.on_invalidate = None
         if cb is not None:
@@ -1602,6 +1622,12 @@ class _CompiledFunction:
     static_input_slots: frozenset[int] = frozenset()
     _compiled_entry: _CompiledGraphCacheEntry | None = None
     _compiled_succeeded: bool = False
+    _compiled_while_subgraphs: bool = field(default=False, init=False, repr=False)
+    _compile_outcome: worker_stats.CompileOutcome = field(
+        default=worker_stats.CompileOutcome(worker_stats.CompileStatus.DISABLED),
+        init=False,
+        repr=False,
+    )
     _bound_handle_set: frozenset[int] = field(default=frozenset(), init=False, repr=False)
     _bound_cache: worker_memory.BoundHandleCache | None = field(
         default=None, init=False, repr=False
@@ -1632,6 +1658,51 @@ class _CompiledFunction:
     def num_outputs(self) -> int:
         return len(self.output_slots)
 
+    @property
+    def compile_outcome(self) -> worker_stats.CompileOutcome:
+        entry = self._compiled_entry
+        if entry is not None and entry.fallback_outcome is not None:
+            return entry.fallback_outcome
+        if self._compiled_while_subgraphs:
+            return self._while_loop_compile_outcome()
+        return self._compile_outcome
+
+    def _while_loop_compile_outcome(self) -> worker_stats.CompileOutcome:
+        """Aggregates compile outcomes across host-driven while_loop subgraphs."""
+        has_uncompiled = False
+        has_compiled = False
+        backend = ""
+        for op in self.ops:
+            if op.while_loop is None:
+                continue
+            for sub in (op.while_loop.cond, op.while_loop.body):
+                outcome = sub.compile_outcome
+                if outcome.status == worker_stats.CompileStatus.EAGER_FALLBACK:
+                    return outcome
+                if outcome.backend and not backend:
+                    backend = outcome.backend
+                if outcome.status == worker_stats.CompileStatus.UNCOMPILED:
+                    has_uncompiled = True
+                elif outcome.status == worker_stats.CompileStatus.COMPILED:
+                    has_compiled = True
+        if has_uncompiled:
+            return worker_stats.CompileOutcome(worker_stats.CompileStatus.UNCOMPILED, backend)
+        if has_compiled:
+            return worker_stats.CompileOutcome(worker_stats.CompileStatus.COMPILED, backend)
+        return worker_stats.CompileOutcome(worker_stats.CompileStatus.DISABLED)
+
+    def _record_compiled(self, backend: str) -> None:
+        self._compile_outcome = worker_stats.CompileOutcome(
+            worker_stats.CompileStatus.COMPILED, backend
+        )
+
+    def record_eager_fallback(self, backend: str, error: str) -> None:
+        self._compile_outcome = worker_stats.CompileOutcome(
+            worker_stats.CompileStatus.EAGER_FALLBACK,
+            backend,
+            worker_stats.format_compile_error(error) if error else "",
+        )
+
     def attach_bound_cache(
         self,
         cache: worker_memory.BoundHandleCache,
@@ -1658,6 +1729,12 @@ class _CompiledFunction:
         entry = self._compiled_entry
         if entry is None:
             return
+        fb = entry.fallback_outcome
+        if (
+            self._compile_outcome.status != worker_stats.CompileStatus.EAGER_FALLBACK
+            and fb is not None
+        ):
+            self._compile_outcome = fb
         self._compiled_entry = None
         entry.release_holder()
 
@@ -1723,6 +1800,8 @@ class _CompiledFunction:
     ) -> None:
         """Compiles the op graph for self.device, reusing compiled_cache when provided."""
         self._detach_compiled_entry()
+        self._compiled_while_subgraphs = False
+        self._compile_outcome = worker_stats.CompileOutcome(worker_stats.CompileStatus.DISABLED)
         backend = _compile_backend_for_device(self.device)
         if not self.ops or not backend:
             return
@@ -1748,21 +1827,34 @@ class _CompiledFunction:
                         torchtpu_cache_dir=torchtpu_cache_dir,
                         define_aoti_dir=define_aoti_dir,
                     )
+            self._compiled_while_subgraphs = True
+            self._compile_outcome = self._while_loop_compile_outcome()
             return
         if compiled_cache is not None:
-            self._compiled_entry = compiled_cache.get_or_compile(
+            entry = compiled_cache.get_or_compile(
                 self, self.device, define_aoti_dir=define_aoti_dir
             )
+        else:
+            use_cudagraphs = _uses_inductor_cudagraphs(self.device, self.compile_mode)
+            entry = _build_compiled_graph_entry(
+                self,
+                self.device,
+                _compiled_graph_cache_key(self, self.device),
+                inductor_cache_dir=inductor_cache_dir,
+                xla_cache_dir=xla_cache_dir,
+                torchtpu_cache_dir=torchtpu_cache_dir,
+                active_aoti_dir=define_aoti_dir if backend == "inductor" and not use_cudagraphs else "",
+            )
+        self._compiled_entry = entry
+        if entry is None:
+            if self._compile_outcome.status != worker_stats.CompileStatus.EAGER_FALLBACK:
+                self.record_eager_fallback(backend, "")
             return
-        use_cudagraphs = _uses_inductor_cudagraphs(self.device, self.compile_mode)
-        self._compiled_entry = _build_compiled_graph_entry(
-            self,
-            self.device,
-            _compiled_graph_cache_key(self, self.device),
-            inductor_cache_dir=inductor_cache_dir,
-            xla_cache_dir=xla_cache_dir,
-            torchtpu_cache_dir=torchtpu_cache_dir,
-            active_aoti_dir=define_aoti_dir if backend == "inductor" and not use_cudagraphs else "",
+        self._compile_outcome = worker_stats.CompileOutcome(
+            worker_stats.CompileStatus.COMPILED
+            if entry.warmed
+            else worker_stats.CompileStatus.UNCOMPILED,
+            entry.backend,
         )
 
     def validate_inputs(
@@ -1908,6 +2000,7 @@ class _CompiledFunction:
                         )
                     except Exception as exc:
                         entry.aoti_disabled = True
+                        entry.aoti_error = worker_stats.format_compile_exception(exc)
                         _LOG.warning(
                             "DefineFunction AOTInductor compile/load failed; falling back to Inductor "
                             "function=%s device=%s key=%s error=%s",
@@ -1942,6 +2035,7 @@ class _CompiledFunction:
                 raise
             with entry.lock:
                 entry.aoti_disabled = True
+                entry.aoti_error = worker_stats.format_compile_exception(exc)
                 dropped_pkg = entry.aoti_packages.pop(package_key, None)
                 if dropped_pkg is not None:
                     entry.aoti_retired.append(dropped_pkg)
@@ -1964,6 +2058,7 @@ class _CompiledFunction:
             for retired in retired_to_close:
                 retired.close()
         self._compiled_succeeded = True
+        self._record_compiled("aoti")
         return outputs, compiled_or_waited
 
     def _execute_compiled(
@@ -1999,6 +2094,15 @@ class _CompiledFunction:
                             entry.linecache_keys = compiled_graph.linecache_keys
                             entry.use_cudagraphs = compiled_graph.use_cudagraphs
                         else:
+                            fb_backend = (
+                                self._compile_outcome.backend
+                                if self._compile_outcome.error
+                                else entry.backend
+                            )
+                            fb_error = self._compile_outcome.error or entry.aoti_error
+                            entry.record_fallback(fb_backend, fb_error)
+                            entry.invalidate()
+                            self.record_eager_fallback(fb_backend, fb_error)
                             self._detach_compiled_entry()
                             return execute_function(self, inputs), compiled_or_waited
 
@@ -2010,6 +2114,9 @@ class _CompiledFunction:
             ):
                 raise exc
             outputs = execute_function(self, inputs)
+            err_text = worker_stats.format_compile_exception(exc)
+            entry.record_fallback(entry.backend, err_text)
+            self.record_eager_fallback(entry.backend, err_text)
             _LOG.warning(
                 "DefineFunction compiled execution failed; falling back to eager execution "
                 "function=%s device=%s backend=%s error=%s",
@@ -2107,6 +2214,7 @@ class _CompiledFunction:
                 return outputs, compiled_or_waited
 
         self._compiled_succeeded = True
+        self._record_compiled(entry.backend)
         raw_outputs: Sequence[object] = (
             raw_out if (_is_object_tuple(raw_out) or _is_object_list(raw_out)) else (raw_out,)
         )
@@ -2441,6 +2549,9 @@ class _AOTIPackageFunction:
     output_origins: tuple[frozenset[int], ...] = ()
     input_alias_groups: tuple[frozenset[int], ...] = ()
     output_input_aliases: tuple[frozenset[int], ...] = ()
+    compile_outcome: worker_stats.CompileOutcome = worker_stats.CompileOutcome(
+        worker_stats.CompileStatus.COMPILED, "aoti"
+    )
 
     @property
     def mutates_input_slots(self) -> tuple[int, ...]:
@@ -2508,7 +2619,17 @@ class _XLAPackageFunction:
     bound_cache: worker_memory.BoundHandleCache | None = None
     deterministic: bool = False
     input_alias_groups: tuple[frozenset[int], ...] = ()
+    compile_backend: str = "openxla"
     _warmed: bool = field(default=False, init=False, repr=False)
+
+    @property
+    def compile_outcome(self) -> worker_stats.CompileOutcome:
+        return worker_stats.CompileOutcome(
+            worker_stats.CompileStatus.COMPILED
+            if self._warmed
+            else worker_stats.CompileStatus.UNCOMPILED,
+            self.compile_backend,
+        )
 
     @property
     def mutates_input_slots(self) -> tuple[int, ...]:
@@ -2595,6 +2716,7 @@ class _ServingStepFunction:
     aliased_output_indices: frozenset[int] = frozenset()
     output_origins: tuple[frozenset[int], ...] = ()
     input_alias_groups: tuple[frozenset[int], ...] = ()
+    compile_outcome: worker_stats.CompileOutcome = worker_stats.CompileOutcome()
 
     @property
     def num_inputs(self) -> int:
@@ -3074,7 +3196,7 @@ class _Session:
         handle = self.next_function_handle
         self.next_function_handle += 1
         self.functions[handle] = fn
-        self.stats.register_function(handle, fn.name)
+        self.stats.register_function(handle, fn.name, fn.compile_outcome)
         return handle
 
     def free_function_handles(self, handles: Sequence[int]) -> int:
@@ -5380,6 +5502,7 @@ def _compile_op_graph(
                 module.forward_code,
                 linecache_keys=module.graph_linecache_keys,
             )
+        fn.record_eager_fallback(backend_name, worker_stats.format_compile_exception(exc))
         _LOG.warning(
             "DefineFunction compilation failed; falling back to eager execution "
             "function=%s device=%s backend=%s error=%s",
@@ -5802,6 +5925,7 @@ def _load_xla_compiled_function(
         _out_spec=out_spec,
         output_input_aliases=output_aliases,
         _compiled=_compile_xla_exported_program(ep, device),
+        compile_backend=_compile_backend_for_device(device) or "openxla",
     )
 
 
@@ -6814,6 +6938,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                         build_meta=build_meta,
                         bound_entries=bound_entries,
                     )
+                session.stats.set_compile_outcome(function_handle, fn.compile_outcome)
                 session.stats.commit_call(function_handle, fn.name, timer, compiled=ran_cold)
         except KeyError as e:
             raise _RPCError(grpc.StatusCode.NOT_FOUND, str(e)) from e
@@ -6938,6 +7063,8 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                     grpc.StatusCode.NOT_FOUND,
                     f"session {session.session_id!r} not found",
                 )
+            for handle, fn in session.functions.items():
+                session.stats.set_compile_outcome(handle, fn.compile_outcome)
             try:
                 fn_stats = session.stats.snapshot()
             except RuntimeError as e:
@@ -6970,6 +7097,9 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                     warm_call_count=entry.warm_call_count,
                     warm_total_ms=entry.warm_total_ms,
                     warm_mean_ms=entry.warm_mean_ms,
+                    compile_status=_COMPILE_STATUS_TO_PROTO[entry.compile_status],
+                    compile_backend=entry.compile_backend,
+                    compile_error=entry.compile_error,
                 )
                 for entry in fn_stats
             ],

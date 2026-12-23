@@ -1993,6 +1993,365 @@ class TestWorkerServicerGRPC(unittest.TestCase):
         self.assertAlmostEqual(det_stats.mean_ms, 100_015.0 / 4.0, places=6)
         self.assertAlmostEqual(det_stats.last_ms, 5.0, places=6)
 
+    def test_get_session_stats_reports_compile_status_backend_and_fallback_errors(self) -> None:
+        sid = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+        h_x = self._put_tensor(sid, torch.ones((4,), dtype=torch.float32)).handle
+
+        def make_ops(scale: float) -> list[worker_pb2.FunctionOp]:
+            return [
+                worker_pb2.FunctionOp(
+                    op="aten.mul.Scalar",
+                    args=[worker_pb2.OpArg(value_slot=0), worker_pb2.OpArg(float_val=scale)],
+                )
+            ]
+
+        def stats_by_handle(session_id: str) -> dict[int, worker_pb2.FunctionStatsInfo]:
+            resp = self.stub.GetSessionStats(
+                worker_pb2.GetSessionStatsRequest(session_id=session_id)
+            )
+            return {fn.handle: fn for fn in resp.functions}
+
+        # 1. Disabled compilation (compile=False).
+        disabled_fn = self.stub.DefineFunction(
+            worker_pb2.DefineFunctionRequest(
+                session_id=sid,
+                name="disabled_fn",
+                num_inputs=1,
+                ops=make_ops(2.0),
+                output_slots=[1],
+                compile=False,
+            )
+        ).handle
+        self.stub.CallFunction(
+            worker_pb2.CallFunctionRequest(
+                session_id=sid, handle=disabled_fn, input_handles=[h_x]
+            )
+        )
+        st_disabled = stats_by_handle(sid)[disabled_fn]
+        self.assertEqual(st_disabled.compile_status, worker_pb2.FUNCTION_COMPILE_STATUS_DISABLED)
+        self.assertEqual(st_disabled.compile_backend, "")
+        self.assertEqual(st_disabled.compile_error, "")
+
+        # 2. Successful compilation: uncompiled before first call, compiled after execution.
+        compiled_fn = self.stub.DefineFunction(
+            worker_pb2.DefineFunctionRequest(
+                session_id=sid,
+                name="compiled_ok",
+                num_inputs=1,
+                ops=make_ops(3.0),
+                output_slots=[1],
+                compile=True,
+            )
+        ).handle
+        before_call = stats_by_handle(sid)[compiled_fn]
+        self.assertEqual(before_call.compile_status, worker_pb2.FUNCTION_COMPILE_STATUS_UNCOMPILED)
+        self.assertEqual(before_call.compile_backend, "inductor")
+        self.assertEqual(before_call.compile_error, "")
+
+        self.stub.CallFunction(
+            worker_pb2.CallFunctionRequest(
+                session_id=sid, handle=compiled_fn, input_handles=[h_x]
+            )
+        )
+        resp_after = self.stub.GetSessionStats(worker_pb2.GetSessionStatsRequest(session_id=sid))
+        st_compiled = {fn.handle: fn for fn in resp_after.functions}[compiled_fn]
+        self.assertEqual(st_compiled.compile_status, worker_pb2.FUNCTION_COMPILE_STATUS_COMPILED)
+        self.assertEqual(st_compiled.compile_backend, "inductor")
+        self.assertEqual(st_compiled.compile_error, "")
+
+        # Verify remote.session_stats_from_proto maps the new fields cleanly.
+        from vxpu import remote
+
+        decoded = remote.session_stats_from_proto(resp_after)
+        decoded_compiled = {fn.handle: fn for fn in decoded.functions}[compiled_fn]
+        self.assertEqual(decoded_compiled.compile_status, "compiled")
+        self.assertEqual(decoded_compiled.compile_backend, "inductor")
+        self.assertEqual(decoded_compiled.compile_error, "")
+
+        # 3. Compile-time fallback during DefineFunction with long multiline error.
+        noisy_compile_err = "inductor lowering failed\n" + ("trace_frame " * 40)
+        with (
+            mock.patch.object(torch, "compile", side_effect=RuntimeError(noisy_compile_err)),
+            self.assertLogs("vxpu.worker_server", level="WARNING"),
+        ):
+            ct_fb_fn = self.stub.DefineFunction(
+                worker_pb2.DefineFunctionRequest(
+                    session_id=sid,
+                    name="compile_time_fb",
+                    num_inputs=1,
+                    ops=make_ops(4.0),
+                    output_slots=[1],
+                    compile=True,
+                )
+            ).handle
+        st_ct_before = stats_by_handle(sid)[ct_fb_fn]
+        self.assertEqual(
+            st_ct_before.compile_status, worker_pb2.FUNCTION_COMPILE_STATUS_EAGER_FALLBACK
+        )
+        self.assertEqual(st_ct_before.compile_backend, "inductor")
+        self.assertIn("RuntimeError: inductor lowering failed", st_ct_before.compile_error)
+        self.assertNotIn("\n", st_ct_before.compile_error)
+        self.assertTrue(st_ct_before.compile_error.endswith("..."))
+        self.assertLessEqual(len(st_ct_before.compile_error), worker_stats.MAX_COMPILE_ERROR_LEN)
+
+        self.stub.CallFunction(
+            worker_pb2.CallFunctionRequest(session_id=sid, handle=ct_fb_fn, input_handles=[h_x])
+        )
+        st_ct_after = stats_by_handle(sid)[ct_fb_fn]
+        self.assertEqual(
+            st_ct_after.compile_status, worker_pb2.FUNCTION_COMPILE_STATUS_EAGER_FALLBACK
+        )
+        self.assertEqual(st_ct_after.compile_backend, "inductor")
+        self.assertEqual(st_ct_after.compile_error, st_ct_before.compile_error)
+
+        # 4. Runtime cold compiled-execution fallback shared across two sessions.
+        sid_b = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+        h_xb = self._put_tensor(sid_b, torch.ones((4,), dtype=torch.float32)).handle
+        runtime_err = "inductor stride mismatch\n" + ("detail " * 60)
+
+        def fail_on_call(_mod: torch.nn.Module, **_kwargs: object) -> Callable[..., object]:
+            def _run(*_args: torch.Tensor) -> object:
+                raise RuntimeError(runtime_err)
+
+            return _run
+
+        with (
+            mock.patch.object(torch, "compile", side_effect=fail_on_call),
+            self.assertLogs("vxpu.worker_server", level="WARNING"),
+        ):
+            rt_fb_a = self.stub.DefineFunction(
+                worker_pb2.DefineFunctionRequest(
+                    session_id=sid,
+                    name="runtime_fb_a",
+                    num_inputs=1,
+                    ops=make_ops(5.0),
+                    output_slots=[1],
+                    compile=True,
+                )
+            ).handle
+            rt_fb_b = self.stub.DefineFunction(
+                worker_pb2.DefineFunctionRequest(
+                    session_id=sid_b,
+                    name="runtime_fb_b",
+                    num_inputs=1,
+                    ops=make_ops(5.0),
+                    output_slots=[1],
+                    compile=True,
+                )
+            ).handle
+            self.stub.CallFunction(
+                worker_pb2.CallFunctionRequest(
+                    session_id=sid, handle=rt_fb_a, input_handles=[h_x]
+                )
+            )
+            self.stub.CallFunction(
+                worker_pb2.CallFunctionRequest(
+                    session_id=sid, handle=rt_fb_a, input_handles=[h_x]
+                )
+            )
+        for sess_id, handle in ((sid, rt_fb_a), (sid_b, rt_fb_b)):
+            st_rt = stats_by_handle(sess_id)[handle]
+            self.assertEqual(
+                st_rt.compile_status, worker_pb2.FUNCTION_COMPILE_STATUS_EAGER_FALLBACK
+            )
+            self.assertEqual(st_rt.compile_backend, "inductor")
+            self.assertIn("RuntimeError: inductor stride mismatch", st_rt.compile_error)
+            self.assertNotIn("\n", st_rt.compile_error)
+            self.assertLessEqual(len(st_rt.compile_error), worker_stats.MAX_COMPILE_ERROR_LEN)
+
+        # Calling session B after invalidation executes eagerly and retains fallback details.
+        self.stub.CallFunction(
+            worker_pb2.CallFunctionRequest(session_id=sid_b, handle=rt_fb_b, input_handles=[h_xb])
+        )
+        self.stub.FreeFunctions(
+            worker_pb2.FreeFunctionsRequest(session_id=sid, handles=[rt_fb_a])
+        )
+        st_freed = stats_by_handle(sid)[rt_fb_a]
+        self.assertTrue(st_freed.freed)
+        self.assertEqual(
+            st_freed.compile_status, worker_pb2.FUNCTION_COMPILE_STATUS_EAGER_FALLBACK
+        )
+        self.assertIn("inductor stride mismatch", st_freed.compile_error)
+
+        # 5. Runtime warm fallback: first call succeeds (COMPILED), second fails (EAGER_FALLBACK).
+        warm_calls = 0
+
+        def fail_on_second_call(mod: torch.nn.Module, **_kwargs: object) -> Callable[..., object]:
+            def _run(*args: torch.Tensor) -> object:
+                nonlocal warm_calls
+                warm_calls += 1
+                if warm_calls >= 2:
+                    raise RuntimeError("warm backend fault")
+                return mod(*args)
+
+            return _run
+
+        with (
+            mock.patch.object(torch, "compile", side_effect=fail_on_second_call),
+            self.assertLogs("vxpu.worker_server", level="WARNING"),
+        ):
+            warm_fb_fn = self.stub.DefineFunction(
+                worker_pb2.DefineFunctionRequest(
+                    session_id=sid,
+                    name="warm_runtime_fb",
+                    num_inputs=1,
+                    ops=make_ops(6.0),
+                    output_slots=[1],
+                    compile=True,
+                )
+            ).handle
+            self.stub.CallFunction(
+                worker_pb2.CallFunctionRequest(
+                    session_id=sid, handle=warm_fb_fn, input_handles=[h_x]
+                )
+            )
+            self.assertEqual(
+                stats_by_handle(sid)[warm_fb_fn].compile_status,
+                worker_pb2.FUNCTION_COMPILE_STATUS_COMPILED,
+            )
+            self.stub.CallFunction(
+                worker_pb2.CallFunctionRequest(
+                    session_id=sid, handle=warm_fb_fn, input_handles=[h_x]
+                )
+            )
+        st_warm_fb = stats_by_handle(sid)[warm_fb_fn]
+        self.assertEqual(
+            st_warm_fb.compile_status, worker_pb2.FUNCTION_COMPILE_STATUS_EAGER_FALLBACK
+        )
+        self.assertEqual(st_warm_fb.compile_backend, "inductor")
+        self.assertEqual(st_warm_fb.compile_error, "RuntimeError: warm backend fault")
+
+        # 6. Non-positive error length bounds return empty strings without negative slicing.
+        self.assertEqual(worker_stats.format_compile_error("err", 0), "")
+        self.assertEqual(worker_stats.format_compile_error("err", -3), "")
+
+        # 7. Concurrent AOTI->Inductor mid-invalidation: a second session detaching while
+        #    define_aoti_dir is still set must adopt fallback_outcome instead of keeping
+        #    stale COMPILED status.
+        def passthrough_compile(
+            mod: torch.nn.Module, **_kwargs: object
+        ) -> Callable[..., object]:
+            def _run(*args: torch.Tensor) -> object:
+                return mod(*args)
+
+            return _run
+
+        with mock.patch.object(torch, "compile", side_effect=passthrough_compile):
+            race_a = self.stub.DefineFunction(
+                worker_pb2.DefineFunctionRequest(
+                    session_id=sid,
+                    name="race_a",
+                    num_inputs=1,
+                    ops=make_ops(7.0),
+                    output_slots=[1],
+                    compile=True,
+                )
+            ).handle
+            race_b = self.stub.DefineFunction(
+                worker_pb2.DefineFunctionRequest(
+                    session_id=sid_b,
+                    name="race_b",
+                    num_inputs=1,
+                    ops=make_ops(7.0),
+                    output_slots=[1],
+                    compile=True,
+                )
+            ).handle
+        self.stub.CallFunction(
+            worker_pb2.CallFunctionRequest(session_id=sid_b, handle=race_b, input_handles=[h_xb])
+        )
+        self.assertEqual(
+            stats_by_handle(sid_b)[race_b].compile_status,
+            worker_pb2.FUNCTION_COMPILE_STATUS_COMPILED,
+        )
+        fn_obj_b = self.servicer._sessions[sid_b].functions[race_b]  # pyright: ignore[reportPrivateUsage]
+        assert isinstance(fn_obj_b, worker_server._CompiledFunction)  # pyright: ignore[reportPrivateUsage]
+        shared_entry = fn_obj_b._compiled_entry  # pyright: ignore[reportPrivateUsage]
+        assert shared_entry is not None
+        shared_entry.define_aoti_dir = "/tmp/aoti"
+        shared_entry.aoti_disabled = True
+        shared_entry.record_fallback("inductor", "RuntimeError: warm inductor fault")
+        shared_entry.compiled = None
+        self.assertEqual(
+            stats_by_handle(sid_b)[race_b].compile_status,
+            worker_pb2.FUNCTION_COMPILE_STATUS_EAGER_FALLBACK,
+        )
+        self.stub.CallFunction(
+            worker_pb2.CallFunctionRequest(session_id=sid_b, handle=race_b, input_handles=[h_xb])
+        )
+        st_race_b = stats_by_handle(sid_b)[race_b]
+        self.assertEqual(
+            st_race_b.compile_status, worker_pb2.FUNCTION_COMPILE_STATUS_EAGER_FALLBACK
+        )
+        self.assertEqual(st_race_b.compile_backend, "inductor")
+        self.assertEqual(st_race_b.compile_error, "RuntimeError: warm inductor fault")
+        shared_entry.invalidate()
+        self.assertFalse(shared_entry.is_active)
+        self.assertEqual(
+            stats_by_handle(sid)[race_a].compile_status,
+            worker_pb2.FUNCTION_COMPILE_STATUS_EAGER_FALLBACK,
+        )
+
+        # 8. Non-Inductor WhileLoop outer-graph fallback (e.g. openxla) must report
+        #    EAGER_FALLBACK with its backend and error rather than DISABLED from
+        #    uncompiled host subgraphs.
+        wl_arg, wl_op = worker_pb2.OpArg, worker_pb2.FunctionOp
+        wl_req = worker_pb2.DefineFunctionRequest(
+            name="xla_while_fallback",
+            num_inputs=2,
+            ops=[
+                wl_op(
+                    while_loop=worker_pb2.WhileLoopOp(
+                        carried_slots=[0],
+                        invariant_slots=[1],
+                        cond=worker_pb2.FunctionSubgraph(
+                            num_inputs=2,
+                            ops=[
+                                wl_op(
+                                    op="aten.lt.Tensor",
+                                    args=[wl_arg(value_slot=0), wl_arg(value_slot=1)],
+                                )
+                            ],
+                            output_slots=[2],
+                        ),
+                        body=worker_pb2.FunctionSubgraph(
+                            num_inputs=2,
+                            ops=[
+                                wl_op(
+                                    op="aten.add.Scalar",
+                                    args=[wl_arg(value_slot=0), wl_arg(int_val=1)],
+                                )
+                            ],
+                            output_slots=[2],
+                        ),
+                    )
+                )
+            ],
+            output_slots=[2],
+            compile=True,
+        )
+        with (
+            mock.patch.object(
+                worker_server, "_compile_backend_for_device", return_value="openxla"
+            ),
+            mock.patch.object(
+                worker_server.xla_runtime,
+                "compile_module",
+                side_effect=RuntimeError("openxla while lowering failed"),
+            ),
+            self.assertLogs("vxpu.worker_server", level="WARNING"),
+        ):
+            wl_fn = worker_server.compile_function(wl_req, device=torch.device("cpu"))
+        self.assertTrue(wl_fn.has_while_loop)
+        self.assertEqual(
+            wl_fn.compile_outcome,
+            worker_stats.CompileOutcome(
+                worker_stats.CompileStatus.EAGER_FALLBACK,
+                "openxla",
+                "RuntimeError: openxla while lowering failed",
+            ),
+        )
+
     def test_concurrent_cold_compile_wait_counts_under_compile_ms(self) -> None:
         class _SignalingLock:
             def __init__(self, inner: threading.Lock, on_contended: threading.Event) -> None:

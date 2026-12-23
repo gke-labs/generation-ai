@@ -2717,6 +2717,15 @@ def mark_step() -> None:
     sync(wait=False)
 
 
+_COMPILE_STATUS_NAMES: dict[int, str] = {
+    worker_pb2.FUNCTION_COMPILE_STATUS_UNSPECIFIED: "",
+    worker_pb2.FUNCTION_COMPILE_STATUS_DISABLED: "disabled",
+    worker_pb2.FUNCTION_COMPILE_STATUS_UNCOMPILED: "uncompiled",
+    worker_pb2.FUNCTION_COMPILE_STATUS_COMPILED: "compiled",
+    worker_pb2.FUNCTION_COMPILE_STATUS_EAGER_FALLBACK: "eager_fallback",
+}
+
+
 @dataclass(frozen=True)
 class FunctionStats:
     """Per-function CallFunction execution statistics for a remote session."""
@@ -2732,6 +2741,9 @@ class FunctionStats:
     warm_call_count: int = 0
     warm_total_ms: float = 0.0
     warm_mean_ms: float = 0.0
+    compile_status: str = ""
+    compile_backend: str = ""
+    compile_error: str = ""
 
 
 @dataclass(frozen=True)
@@ -2783,6 +2795,9 @@ def session_stats_from_proto(resp: worker_pb2.GetSessionStatsResponse) -> Sessio
                 warm_call_count=int(fn.warm_call_count),
                 warm_total_ms=float(fn.warm_total_ms),
                 warm_mean_ms=float(fn.warm_mean_ms),
+                compile_status=_COMPILE_STATUS_NAMES.get(int(fn.compile_status), ""),
+                compile_backend=fn.compile_backend,
+                compile_error=fn.compile_error,
             )
             for fn in resp.functions
         ),

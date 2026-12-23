@@ -812,6 +812,10 @@
       <span class="badge badge-blue">{{derivationLabel .ExplainTree.Derivation}}</span>
       {{if hasFunctionStats .ExplainTree}}
         <span class="badge badge-purple">TensorWorker stats</span>
+        {{$fb := sessionFallbackCount .ExplainTree.FunctionStats.Functions}}
+        {{if gt $fb 0}}
+          <span class="badge badge-red">{{$fb}} eager {{if eq $fb 1}}fallback{{else}}fallbacks{{end}}</span>
+        {{end}}
       {{end}}
       {{if gt .ExplainTree.LayerCount 0}}
         <span><strong>{{.ExplainTree.LayerCount}}</strong> layers &rarr; <strong>{{.ExplainTree.CollapsedGroupCount}}</strong> {{if eq .ExplainTree.CollapsedGroupCount 1}}group{{else}}groups{{end}}</span>
@@ -856,6 +860,8 @@
           <strong>Session Function Stats</strong>
           {{if $fs.Workload}}<span class="badge badge-blue">{{$fs.Workload}}</span>{{end}}
           {{if $fs.Device}}<span class="badge badge-green mono">{{$fs.Device}}</span>{{end}}
+          {{$fallbacks := sessionFallbackCount $fs.Functions}}
+          {{if gt $fallbacks 0}}<span class="badge badge-red">{{$fallbacks}} eager {{if eq $fallbacks 1}}fallback{{else}}fallbacks{{end}}</span>{{end}}
           <span class="muted mono" title="{{$fs.SessionId}}">session={{shortSessionID $fs.SessionId}}</span>
         </div>
         <div class="muted mono" style="font-size:12px;">
@@ -869,6 +875,7 @@
             <th class="num">Handle</th>
             <th>Function</th>
             <th>Status</th>
+            <th>Compilation</th>
             <th class="num">Calls</th>
             <th class="num">Compile</th>
             <th class="num">Warm Mean</th>
@@ -883,6 +890,15 @@
             <td class="num mono">#{{.Handle}}</td>
             <td class="mono">{{if .Name}}{{.Name}}{{else}}#{{.Handle}}{{end}}</td>
             <td>{{if .Freed}}<span class="badge badge-muted">freed</span>{{else}}<span class="badge badge-green">live</span>{{end}}</td>
+            <td>
+              {{$cl := compileStatusLabel .CompileStatus}}
+              {{if $cl}}
+                <span class="badge {{compileStatusClass .CompileStatus}}">{{$cl}}</span>{{if .CompileBackend}} <span class="muted mono">{{.CompileBackend}}</span>{{end}}
+                {{if .CompileError}}<div class="mono" style="color:var(--red); font-size:11.5px; margin-top:3px; word-break:break-word;">{{.CompileError}}</div>{{end}}
+              {{else}}
+                <span class="muted">&mdash;</span>
+              {{end}}
+            </td>
             <td class="num mono">{{.CallCount}}</td>
             <td class="num mono">{{if gt .CompileMs 0.0}}{{formatLatency .CompileMs}}{{else}}<span class="muted">&mdash;</span>{{end}}</td>
             <td class="num mono">{{if gt .WarmCallCount 0}}{{formatLatency .WarmMeanMs}}{{else}}<span class="muted">&mdash;</span>{{end}}</td>

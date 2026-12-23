@@ -1475,6 +1475,26 @@ func attributionMethodLabel(m pb.ExplainAttributionMethod) string {
 	}
 }
 
+const (
+	maxCompileErrorRunes        = 256
+	maxSummaryCompileErrorRunes = 96
+)
+
+func truncateCompileError(msg string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	collapsed := strings.Join(strings.Fields(msg), " ")
+	runes := []rune(collapsed)
+	if len(runes) <= maxRunes {
+		return collapsed
+	}
+	if maxRunes <= 3 {
+		return string(runes[:maxRunes])
+	}
+	return strings.TrimRight(string(runes[:maxRunes-3]), " ") + "..."
+}
+
 func sanitizeSessionFunctionStatsInPlace(stats *pb.SessionFunctionStats) {
 	for _, fn := range stats.GetFunctions() {
 		if fn == nil {
@@ -1498,7 +1518,49 @@ func sanitizeSessionFunctionStatsInPlace(stats *pb.SessionFunctionStats) {
 		if !isFiniteNonNeg(fn.GetWarmMeanMs()) {
 			fn.WarmMeanMs = 0
 		}
+		fn.CompileBackend = strings.TrimSpace(fn.GetCompileBackend())
+		fn.CompileError = truncateCompileError(fn.GetCompileError(), maxCompileErrorRunes)
 	}
+}
+
+func functionCompileStatusLabel(status pb.FunctionCompileStatus) string {
+	switch status {
+	case pb.FunctionCompileStatus_FUNCTION_COMPILE_STATUS_DISABLED:
+		return "disabled"
+	case pb.FunctionCompileStatus_FUNCTION_COMPILE_STATUS_UNCOMPILED:
+		return "uncompiled"
+	case pb.FunctionCompileStatus_FUNCTION_COMPILE_STATUS_COMPILED:
+		return "compiled"
+	case pb.FunctionCompileStatus_FUNCTION_COMPILE_STATUS_EAGER_FALLBACK:
+		return "eager fallback"
+	default:
+		return ""
+	}
+}
+
+func functionCompileStatusClass(status pb.FunctionCompileStatus) string {
+	switch status {
+	case pb.FunctionCompileStatus_FUNCTION_COMPILE_STATUS_COMPILED:
+		return "badge-green"
+	case pb.FunctionCompileStatus_FUNCTION_COMPILE_STATUS_EAGER_FALLBACK:
+		return "badge-red"
+	case pb.FunctionCompileStatus_FUNCTION_COMPILE_STATUS_UNCOMPILED:
+		return "badge-orange"
+	case pb.FunctionCompileStatus_FUNCTION_COMPILE_STATUS_DISABLED:
+		return "badge-muted"
+	default:
+		return "badge-muted"
+	}
+}
+
+func sessionEagerFallbackCount(fns []*pb.FunctionStatsInfo) int {
+	n := 0
+	for _, fn := range fns {
+		if fn.GetCompileStatus() == pb.FunctionCompileStatus_FUNCTION_COMPILE_STATUS_EAGER_FALLBACK {
+			n++
+		}
+	}
+	return n
 }
 
 // applyExplainFunctionStats attaches unified per-function execution statistics
@@ -1553,19 +1615,33 @@ func formatSessionFunctionsSummary(fns []*pb.FunctionStatsInfo) string {
 		if fn.GetFreed() {
 			name += " [freed]"
 		}
-		if fn.GetCallCount() == 0 {
-			parts = append(parts, fmt.Sprintf("%s (0 calls)", name))
-			continue
-		}
-		if fn.GetCompileMs() > 0 {
-			if fn.GetWarmCallCount() > 0 {
-				parts = append(parts, fmt.Sprintf("%s (%dx, %s warm mean, %s compile)", name, fn.GetCallCount(), formatExplainLatency(fn.GetWarmMeanMs()), formatExplainLatency(fn.GetCompileMs())))
+		isFallback := fn.GetCompileStatus() == pb.FunctionCompileStatus_FUNCTION_COMPILE_STATUS_EAGER_FALLBACK
+		if isFallback {
+			if backend := fn.GetCompileBackend(); backend != "" {
+				name += fmt.Sprintf(" [eager fallback: %s]", backend)
 			} else {
-				parts = append(parts, fmt.Sprintf("%s (%dx, %s compile)", name, fn.GetCallCount(), formatExplainLatency(fn.GetCompileMs())))
+				name += " [eager fallback]"
 			}
-			continue
 		}
-		parts = append(parts, fmt.Sprintf("%s (%dx, %s mean)", name, fn.GetCallCount(), formatExplainLatency(fn.GetMeanMs())))
+		var detail string
+		switch {
+		case fn.GetCallCount() == 0:
+			detail = "0 calls"
+		case fn.GetCompileMs() > 0 && isFallback && fn.GetWarmCallCount() > 0:
+			detail = fmt.Sprintf("%dx, %s eager mean, %s failed compile", fn.GetCallCount(), formatExplainLatency(fn.GetWarmMeanMs()), formatExplainLatency(fn.GetCompileMs()))
+		case fn.GetCompileMs() > 0 && isFallback:
+			detail = fmt.Sprintf("%dx, %s failed compile", fn.GetCallCount(), formatExplainLatency(fn.GetCompileMs()))
+		case fn.GetCompileMs() > 0 && fn.GetWarmCallCount() > 0:
+			detail = fmt.Sprintf("%dx, %s warm mean, %s compile", fn.GetCallCount(), formatExplainLatency(fn.GetWarmMeanMs()), formatExplainLatency(fn.GetCompileMs()))
+		case fn.GetCompileMs() > 0:
+			detail = fmt.Sprintf("%dx, %s compile", fn.GetCallCount(), formatExplainLatency(fn.GetCompileMs()))
+		default:
+			detail = fmt.Sprintf("%dx, %s mean", fn.GetCallCount(), formatExplainLatency(fn.GetMeanMs()))
+		}
+		if isFallback && fn.GetCompileError() != "" {
+			detail += ": " + truncateCompileError(fn.GetCompileError(), maxSummaryCompileErrorRunes)
+		}
+		parts = append(parts, fmt.Sprintf("%s (%s)", name, detail))
 	}
 	return strings.Join(parts, ", ")
 }
