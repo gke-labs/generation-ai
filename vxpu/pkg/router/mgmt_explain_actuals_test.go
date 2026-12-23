@@ -921,6 +921,104 @@ func TestExplainFunctionStats_AndMgmtStatus(t *testing.T) {
 		t.Fatalf("renderModelHardwarePlanHTML: %v", err)
 	}
 
+	// Verify compile status, fallback error truncation, summary formatting, and UI rendering.
+	longErr := "RuntimeError: inductor stride mismatch\n" + strings.Repeat("trace ", 60)
+	fallbackTree := proto.CloneOf(tree)
+	applyExplainFunctionStats(fallbackTree, &pb.SessionFunctionStats{
+		SessionId:     "inst-1:sess-fallback",
+		Workload:      "serving",
+		Model:         "google/gemma-4-E4B-it",
+		InstanceKey:   "inst-1",
+		Device:        "cuda:0",
+		LiveTensors:   16,
+		LiveFunctions: 3,
+		Functions: []*pb.FunctionStatsInfo{
+			{
+				Handle:         1,
+				Name:           "prefill",
+				CallCount:      2,
+				TotalMs:        1218.5,
+				MeanMs:         609.25,
+				LastMs:         18.5,
+				CompileMs:      1200.0,
+				WarmCallCount:  1,
+				WarmTotalMs:    18.5,
+				WarmMeanMs:     18.5,
+				CompileStatus:  pb.FunctionCompileStatus_FUNCTION_COMPILE_STATUS_COMPILED,
+				CompileBackend: "inductor",
+			},
+			{
+				Handle:         2,
+				Name:           "decode",
+				CallCount:      5,
+				TotalMs:        560.0,
+				MeanMs:         112.0,
+				LastMs:         15.0,
+				CompileMs:      500.0,
+				WarmCallCount:  4,
+				WarmTotalMs:    60.0,
+				WarmMeanMs:     15.0,
+				CompileStatus:  pb.FunctionCompileStatus_FUNCTION_COMPILE_STATUS_EAGER_FALLBACK,
+				CompileBackend: " inductor ",
+				CompileError:   longErr,
+			},
+			{
+				Handle:         3,
+				Name:           "xla_init",
+				CallCount:      0,
+				CompileStatus:  pb.FunctionCompileStatus_FUNCTION_COMPILE_STATUS_EAGER_FALLBACK,
+				CompileBackend: "openxla",
+				CompileError:   "RuntimeError: openxla failed",
+			},
+		},
+	})
+	fbFns := fallbackTree.GetFunctionStats().GetFunctions()
+	if got := fbFns[1].GetCompileBackend(); got != "inductor" {
+		t.Fatalf("sanitized CompileBackend = %q, want inductor", got)
+	}
+	if got := fbFns[1].GetCompileError(); strings.Contains(got, "\n") || !strings.HasSuffix(got, "...") || len([]rune(got)) > maxCompileErrorRunes {
+		t.Fatalf("sanitized CompileError = %q (runes=%d), want bounded single-line truncated error", got, len([]rune(got)))
+	}
+	if got := truncateCompileError("err", 0); got != "" {
+		t.Fatalf("truncateCompileError(err, 0) = %q, want empty", got)
+	}
+	if got := truncateCompileError("err", -5); got != "" {
+		t.Fatalf("truncateCompileError(err, -5) = %q, want empty", got)
+	}
+	fbSummary := formatSessionFunctionsSummary(fbFns)
+	for _, want := range []string{
+		"prefill (2x, 18.50 ms warm mean, 1200.0 ms compile)",
+		"decode [eager fallback: inductor] (5x, 15.00 ms eager mean, 500.0 ms failed compile: RuntimeError: inductor stride mismatch",
+		"xla_init [eager fallback: openxla] (0 calls: RuntimeError: openxla failed)",
+	} {
+		if !strings.Contains(fbSummary, want) {
+			t.Errorf("formatSessionFunctionsSummary = %q, want substring %q", fbSummary, want)
+		}
+	}
+	renderedFallback, err := renderModelHardwarePlanHTML(&pb.ModelHardwarePlan{
+		Model:       "google/gemma-4-E4B-it",
+		Slug:        "google-gemma-4-e4b-it",
+		Machine:     m.Name,
+		MachineKind: "gpu:nvidia l4",
+		Estimate:    est,
+		ExplainTree: fallbackTree,
+	}, modelPlanRenderOptions{HomeHref: "/", ModelHref: "/models/google-gemma-4-e4b-it"})
+	if err != nil {
+		t.Fatalf("renderModelHardwarePlanHTML(fallback): %v", err)
+	}
+	renderedFallbackHTML := string(renderedFallback)
+	for _, want := range []string{
+		"2 eager fallbacks",
+		"eager fallback",
+		"compiled",
+		"inductor",
+		"RuntimeError: inductor stride mismatch",
+	} {
+		if !strings.Contains(renderedFallbackHTML, want) {
+			t.Errorf("rendered model_plan.html missing %q", want)
+		}
+	}
+
 	// 2. RouterStatus surfaces serving + interactive sessions, fleetStatus makes no
 	//    RPCs, Server.mu is never held across probes (deterministic channel sync),
 	//    and DeadlineExceeded degrades to StatsUnavailable.
