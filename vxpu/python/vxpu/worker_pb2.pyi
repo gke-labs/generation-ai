@@ -348,19 +348,47 @@ class FunctionProvenance(_message.Message):
     entries: _containers.RepeatedCompositeFieldContainer[OpProvenance]
     def __init__(self, module_paths: _Optional[_Iterable[str]] = ..., module_types: _Optional[_Iterable[str]] = ..., source_locations: _Optional[_Iterable[str]] = ..., modules: _Optional[_Iterable[_Union[ModuleScope, _Mapping[_Any, _Any]]]] = ..., entries: _Optional[_Iterable[_Union[OpProvenance, _Mapping[_Any, _Any]]]] = ...) -> None: ...
 
+class FunctionSubgraph(_message.Message):
+    __slots__ = ("num_inputs", "ops", "output_slots", "slot_meta")
+    NUM_INPUTS_FIELD_NUMBER: _ClassVar[int]
+    OPS_FIELD_NUMBER: _ClassVar[int]
+    OUTPUT_SLOTS_FIELD_NUMBER: _ClassVar[int]
+    SLOT_META_FIELD_NUMBER: _ClassVar[int]
+    num_inputs: int
+    ops: _containers.RepeatedCompositeFieldContainer[FunctionOp]
+    output_slots: _containers.RepeatedScalarFieldContainer[int]
+    slot_meta: _containers.RepeatedCompositeFieldContainer[SlotMeta]
+    def __init__(self, num_inputs: _Optional[int] = ..., ops: _Optional[_Iterable[_Union[FunctionOp, _Mapping[_Any, _Any]]]] = ..., output_slots: _Optional[_Iterable[int]] = ..., slot_meta: _Optional[_Iterable[_Union[SlotMeta, _Mapping[_Any, _Any]]]] = ...) -> None: ...
+
+class WhileLoopOp(_message.Message):
+    __slots__ = ("cond", "body", "carried_slots", "invariant_slots", "max_iterations")
+    COND_FIELD_NUMBER: _ClassVar[int]
+    BODY_FIELD_NUMBER: _ClassVar[int]
+    CARRIED_SLOTS_FIELD_NUMBER: _ClassVar[int]
+    INVARIANT_SLOTS_FIELD_NUMBER: _ClassVar[int]
+    MAX_ITERATIONS_FIELD_NUMBER: _ClassVar[int]
+    cond: FunctionSubgraph
+    body: FunctionSubgraph
+    carried_slots: _containers.RepeatedScalarFieldContainer[int]
+    invariant_slots: _containers.RepeatedScalarFieldContainer[int]
+    max_iterations: int
+    def __init__(self, cond: _Optional[_Union[FunctionSubgraph, _Mapping[_Any, _Any]]] = ..., body: _Optional[_Union[FunctionSubgraph, _Mapping[_Any, _Any]]] = ..., carried_slots: _Optional[_Iterable[int]] = ..., invariant_slots: _Optional[_Iterable[int]] = ..., max_iterations: _Optional[int] = ...) -> None: ...
+
 class FunctionOp(_message.Message):
-    __slots__ = ("op", "args", "kwargs", "unpack_outputs", "provenance_id")
+    __slots__ = ("op", "args", "kwargs", "unpack_outputs", "provenance_id", "while_loop")
     OP_FIELD_NUMBER: _ClassVar[int]
     ARGS_FIELD_NUMBER: _ClassVar[int]
     KWARGS_FIELD_NUMBER: _ClassVar[int]
     UNPACK_OUTPUTS_FIELD_NUMBER: _ClassVar[int]
     PROVENANCE_ID_FIELD_NUMBER: _ClassVar[int]
+    WHILE_LOOP_FIELD_NUMBER: _ClassVar[int]
     op: str
     args: _containers.RepeatedCompositeFieldContainer[OpArg]
     kwargs: _containers.RepeatedCompositeFieldContainer[NamedOpArg]
     unpack_outputs: int
     provenance_id: int
-    def __init__(self, op: _Optional[str] = ..., args: _Optional[_Iterable[_Union[OpArg, _Mapping[_Any, _Any]]]] = ..., kwargs: _Optional[_Iterable[_Union[NamedOpArg, _Mapping[_Any, _Any]]]] = ..., unpack_outputs: _Optional[int] = ..., provenance_id: _Optional[int] = ...) -> None: ...
+    while_loop: WhileLoopOp
+    def __init__(self, op: _Optional[str] = ..., args: _Optional[_Iterable[_Union[OpArg, _Mapping[_Any, _Any]]]] = ..., kwargs: _Optional[_Iterable[_Union[NamedOpArg, _Mapping[_Any, _Any]]]] = ..., unpack_outputs: _Optional[int] = ..., provenance_id: _Optional[int] = ..., while_loop: _Optional[_Union[WhileLoopOp, _Mapping[_Any, _Any]]] = ...) -> None: ...
 
 class DefineFunctionRequest(_message.Message):
     __slots__ = ("session_id", "name", "num_inputs", "ops", "output_slots", "compile", "slot_meta", "provenance", "compile_mode", "bound_input_handles")

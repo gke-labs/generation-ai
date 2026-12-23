@@ -94,8 +94,8 @@ type TensorWorkerClient interface {
 	// and is a no-op on CUDA and CPU so callers can bound lazy XLA graph growth
 	// without stalling.
 	Sync(ctx context.Context, in *SyncRequest, opts ...grpc.CallOption) (*SyncResponse, error)
-	// DefineFunction validates and registers a reusable straight-line op graph
-	// within a session and returns the assigned function handle.
+	// DefineFunction validates and registers a reusable op graph within a
+	// session and returns the assigned function handle.
 	DefineFunction(ctx context.Context, in *DefineFunctionRequest, opts ...grpc.CallOption) (*DefineFunctionResponse, error)
 	// LoadCompiledFunction stages a compiled AOTInductor .pt2 graph package on
 	// the session's worker host through vxpu-agent when requested via
@@ -371,8 +371,8 @@ type TensorWorkerServer interface {
 	// and is a no-op on CUDA and CPU so callers can bound lazy XLA graph growth
 	// without stalling.
 	Sync(context.Context, *SyncRequest) (*SyncResponse, error)
-	// DefineFunction validates and registers a reusable straight-line op graph
-	// within a session and returns the assigned function handle.
+	// DefineFunction validates and registers a reusable op graph within a
+	// session and returns the assigned function handle.
 	DefineFunction(context.Context, *DefineFunctionRequest) (*DefineFunctionResponse, error)
 	// LoadCompiledFunction stages a compiled AOTInductor .pt2 graph package on
 	// the session's worker host through vxpu-agent when requested via
