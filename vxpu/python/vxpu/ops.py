@@ -40,6 +40,7 @@ from torch.library import custom_op
 
 from . import experts_cpu, kernels, triton_ops
 from .kernels.fp8_block_grouped_mm import validate_fp8_block_grouped_mm_args
+from .kernels.fp8_block_indexed_matvec import validate_fp8_block_indexed_matvec_args
 from .kernels.fused_add_rmsnorm import validate_fused_add_rmsnorm_args
 from .kernels.fused_qk_norm_rope import validate_fused_qk_norm_rope_args
 from .kernels.gqa_attention import validate_gqa_attention_args
@@ -1374,6 +1375,93 @@ def _(
 
 
 # ---------------------------------------------------------------------------
+# fp8_block_indexed_matvec: indexed block-scaled FP8 matvec for MoE decode
+
+
+@custom_op("vxpu::fp8_block_indexed_matvec", mutates_args=())  # pure tensor work on every device: capturable
+def fp8_block_indexed_matvec(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale_inv: torch.Tensor,
+    indices: torch.Tensor,
+    block_n: int,
+    block_k: int,
+) -> torch.Tensor:
+    """Computes indexed block-scaled FP8 matvec for MoE decode.
+
+    Multiplies each row x[m] against weight[indices[m]] dequantized by block
+    scales weight_scale_inv[indices[m]] with float32 accumulation, returning
+    shape (M, N) in x.dtype.
+    """
+    _, N, _, _, _ = validate_fp8_block_indexed_matvec_args(
+        x, weight, weight_scale_inv, indices, block_n, block_k
+    )
+    if x.is_meta:
+        return x.new_empty((x.shape[0], N))
+    return select(
+        "vxpu::fp8_block_indexed_matvec", x, weight, weight_scale_inv, indices, block_n, block_k
+    ).fn(x, weight, weight_scale_inv, indices, block_n, block_k)
+
+
+def _fp8_block_indexed_matvec_context(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale_inv: torch.Tensor,
+    indices: torch.Tensor,
+    block_n: int,
+    block_k: int,
+) -> tuple[str, str, dict[str, Any]]:
+    M, K = x.shape[0], x.shape[1]
+    E, N = weight.shape[0], weight.shape[1]
+    return x.device.type, f"{M}x{K}->{N} e={E} bn={block_n} bk={block_k}", {"rows": M}
+
+
+@implementation(
+    "vxpu::fp8_block_indexed_matvec",
+    "reference",
+    when="gathers selected expert FP8 weights, applies float32 block scales, and computes float32 matvec",
+    reference=True,
+)
+def _fp8_block_indexed_matvec_reference(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale_inv: torch.Tensor,
+    indices: torch.Tensor,
+    block_n: int,
+    block_k: int,
+) -> torch.Tensor:
+    E, N, K, sn, sk = validate_fp8_block_indexed_matvec_args(
+        x, weight, weight_scale_inv, indices, block_n, block_k
+    )
+    if x.shape[0] == 0:
+        return x.new_empty((0, N))
+    idx = indices.to(torch.int64).clamp(0, E - 1)
+    w = torch.index_select(weight, 0, idx).to(torch.float32)
+    s = torch.index_select(weight_scale_inv, 0, idx).to(torch.float32)
+    if N % block_n == 0 and K % block_k == 0:
+        w = (w.reshape(-1, sn, block_n, sk, block_k) * s.reshape(-1, sn, 1, sk, 1)).reshape(-1, N, K)
+    else:
+        s_full = s.repeat_interleave(block_n, dim=1)[:, :N, :].repeat_interleave(block_k, dim=2)[:, :, :K]
+        w = w * s_full
+    return torch.bmm(w, x.to(torch.float32).unsqueeze(-1)).squeeze(-1).to(x.dtype)
+
+
+@fp8_block_indexed_matvec.register_fake
+def _(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale_inv: torch.Tensor,
+    indices: torch.Tensor,
+    block_n: int,
+    block_k: int,
+) -> torch.Tensor:
+    _, N, _, _, _ = validate_fp8_block_indexed_matvec_args(
+        x, weight, weight_scale_inv, indices, block_n, block_k
+    )
+    return x.new_empty((x.shape[0], N))
+
+
+# ---------------------------------------------------------------------------
 # fused_add_rmsnorm: fused residual addition and RMSNorm
 
 
@@ -2057,6 +2145,7 @@ SELECTION = {
     "vxpu::fp8_linear": _fp8_linear_context,
     "vxpu::fp8_grouped_linear": _grouped_context,
     "vxpu::fp8_block_grouped_mm": _fp8_block_grouped_mm_context,
+    "vxpu::fp8_block_indexed_matvec": _fp8_block_indexed_matvec_context,
     "vxpu::fused_qk_norm_rope": _fused_qk_norm_rope_context,
     "vxpu::gqa_attention": _gqa_attention_context,
     "vxpu::paged_kv_write": _paged_kv_write_context,
