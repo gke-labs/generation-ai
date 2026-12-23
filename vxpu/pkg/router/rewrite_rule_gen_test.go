@@ -22,8 +22,8 @@ import (
 )
 
 func TestGeneratedRuleDescriptors(t *testing.T) {
-	if got := GeneratedRuleDescriptors(); len(got) != 3 {
-		t.Fatalf("len(GeneratedRuleDescriptors()) = %d, want 3", len(got))
+	if got := GeneratedRuleDescriptors(); len(got) != 6 {
+		t.Fatalf("len(GeneratedRuleDescriptors()) = %d, want 6", len(got))
 	}
 	norm := GeneratedRuleDescriptor(fusedAddRMSNormRuleName)
 	if norm == nil {
@@ -76,6 +76,26 @@ func TestGeneratedRuleDescriptors(t *testing.T) {
 		gqa.Nodes[9].Field != "MaskGE.Cmp" || gqa.Nodes[9].Edge != "from:SDPA.3:attn_mask" ||
 		gqa.Nodes[10].Field != "MaskGE.Arange" || gqa.Nodes[10].Edge != "from:MaskGE.Cmp.1:other" {
 		t.Fatalf("unexpected gqa_attention sub-pattern edges: %+v", gqa.Nodes)
+	}
+
+	lin := GeneratedRuleDescriptor(fp8BlockLinearRuleName)
+	if lin == nil || lin.CatalogOp != fp8BlockLinearCatalogOp || lin.PureOp != fp8BlockLinearWorkerOp ||
+		!slices.Equal(lin.RootOps, []string{"aten.linear.default", "aten.mm.default", "aten.addmm.default"}) {
+		t.Fatalf("unexpected fp8_block_linear descriptor: %+v", lin)
+	}
+
+	mv := GeneratedRuleDescriptor(fp8BlockIndexedMatvecRuleName)
+	if mv == nil || mv.CatalogOp != fp8BlockIndexedMatvecCatalogOp || mv.PureOp != fp8BlockIndexedMatvecWorkerOp ||
+		len(mv.Nodes) != 2 || mv.Nodes[1].Field != "Squeeze.Squeeze" || !mv.Nodes[1].Optional || mv.Nodes[1].Edge != "use:BMM.0" {
+		t.Fatalf("unexpected fp8_block_indexed_matvec descriptor: %+v", mv)
+	}
+
+	gmm := GeneratedRuleDescriptor(fp8BlockGroupedMMRuleName)
+	if gmm == nil || gmm.CatalogOp != fp8BlockGroupedMMCatalogOp || gmm.PureOp != fp8BlockGroupedMMWorkerOp ||
+		len(gmm.Nodes) != 3 ||
+		gmm.Nodes[1].Field != "Trans.Trans" || !gmm.Nodes[1].Optional || gmm.Nodes[1].Edge != "from:Op.1:mat2" || gmm.Nodes[1].Peel != "fp_casts" ||
+		gmm.Nodes[2].Field != "DirectDequant.Root" || !gmm.Nodes[2].Optional || gmm.Nodes[2].Edge != "from:Op.1:mat2" || gmm.Nodes[2].Peel != "fp_casts" {
+		t.Fatalf("unexpected fp8_block_grouped_mm descriptor: %+v", gmm)
 	}
 }
 

@@ -21,6 +21,9 @@ import "slices"
 func init() {
 	registerRewriteRule(ssaRewriteRule{name: "fused_add_rmsnorm", catalogOp: "vxpu::fused_add_rmsnorm", opNames: []string{"aten.rms_norm.default"}, pureOps: []string{"vxpu.fused_add_rmsnorm.default"}, match: matchFusedAddRMSNorm})
 	registerRewriteRule(ssaRewriteRule{name: "moe_topk_softmax", catalogOp: "vxpu::moe_topk_softmax", opNames: []string{"aten.topk.default"}, pureOps: []string{"vxpu.moe_topk_softmax.default"}, matchBounded: matchMoeTopKSoftmax})
+	registerRewriteRule(ssaRewriteRule{name: "fp8_block_linear", catalogOp: "vxpu::fp8_block_linear", opNames: []string{"aten.linear.default", "aten.mm.default", "aten.addmm.default"}, pureOps: []string{"vxpu.fp8_block_linear.default"}, match: matchFp8BlockLinear})
+	registerRewriteRule(ssaRewriteRule{name: "fp8_block_indexed_matvec", catalogOp: "vxpu::fp8_block_indexed_matvec", opNames: []string{"aten.bmm.default"}, pureOps: []string{"vxpu.fp8_block_indexed_matvec.default"}, match: matchFp8BlockIndexedMatvec})
+	registerRewriteRule(ssaRewriteRule{name: "fp8_block_grouped_mm", catalogOp: "vxpu::fp8_block_grouped_mm", opNames: []string{"aten._grouped_mm.default"}, pureOps: []string{"vxpu.fp8_block_grouped_mm.default"}, match: matchFp8BlockGroupedMM})
 	registerRewriteRule(ssaRewriteRule{name: "gqa_attention", catalogOp: "vxpu::gqa_attention", opNames: []string{"aten.scaled_dot_product_attention.default"}, pureOps: []string{"vxpu.gqa_attention.default"}, match: matchGqaAttention})
 }
 
@@ -34,6 +37,18 @@ var generatedRuleDescriptors = []SSARuleDescriptor{
 		{Field: "Softmax", Ops: []string{"aten._softmax.default", "aten.softmax.int"}, Edge: "from:TopK.0:self", Peel: "aliases", Optional: false},
 		{Field: "Renorm.Sum", Ops: []string{"aten.sum.dim_IntList"}, Edge: "use:TopK.0", Peel: "", Optional: true},
 		{Field: "Renorm.Div", Ops: []string{"aten.div.Tensor", "aten.div.Tensor_mode"}, Edge: "use:TopK.0", Peel: "", Optional: true},
+	}},
+	{Name: "fp8_block_linear", CatalogOp: "vxpu::fp8_block_linear", PureOp: "vxpu.fp8_block_linear.default", Anchor: "Op", Bounded: false, RootOps: []string{"aten.linear.default", "aten.mm.default", "aten.addmm.default"}, Nodes: []SSANodeDescriptor{
+		{Field: "Op", Ops: []string{"aten.linear.default", "aten.mm.default", "aten.addmm.default"}, Edge: "root", Peel: "", Optional: false},
+	}},
+	{Name: "fp8_block_indexed_matvec", CatalogOp: "vxpu::fp8_block_indexed_matvec", PureOp: "vxpu.fp8_block_indexed_matvec.default", Anchor: "BMM", Bounded: false, RootOps: []string{"aten.bmm.default"}, Nodes: []SSANodeDescriptor{
+		{Field: "BMM", Ops: []string{"aten.bmm.default"}, Edge: "root", Peel: "", Optional: false},
+		{Field: "Squeeze.Squeeze", Ops: []string{"aten.squeeze.dim", "aten.squeeze.dims", "aten.squeeze.default", "aten.view.default", "aten.reshape.default", "aten._unsafe_view.default"}, Edge: "use:BMM.0", Peel: "", Optional: true},
+	}},
+	{Name: "fp8_block_grouped_mm", CatalogOp: "vxpu::fp8_block_grouped_mm", PureOp: "vxpu.fp8_block_grouped_mm.default", Anchor: "Op", Bounded: false, RootOps: []string{"aten._grouped_mm.default"}, Nodes: []SSANodeDescriptor{
+		{Field: "Op", Ops: []string{"aten._grouped_mm.default"}, Edge: "root", Peel: "", Optional: false},
+		{Field: "Trans.Trans", Ops: []string{"aten.t.default", "aten.transpose.int", "aten.permute.default"}, Edge: "from:Op.1:mat2", Peel: "fp_casts", Optional: true},
+		{Field: "DirectDequant.Root", Ops: []string{"aten.mul.Tensor", "aten.view.default", "aten.reshape.default", "aten._unsafe_view.default"}, Edge: "from:Op.1:mat2", Peel: "fp_casts", Optional: true},
 	}},
 	{Name: "gqa_attention", CatalogOp: "vxpu::gqa_attention", PureOp: "vxpu.gqa_attention.default", Anchor: "SDPA", Bounded: false, RootOps: []string{"aten.scaled_dot_product_attention.default"}, Nodes: []SSANodeDescriptor{
 		{Field: "SDPA", Ops: []string{"aten.scaled_dot_product_attention.default"}, Edge: "root", Peel: "", Optional: false},
@@ -212,6 +227,206 @@ useSum:
 				res := m
 				return &res, append(matched, extra...), true
 			}
+		}
+	}
+	return nil, nil, false
+}
+func matchFp8BlockLinear(g *ssaGraph, root *ssaNode) *ssaRewrite {
+	var m fp8BlockLinearMatch
+	var matched []*ssaNode
+	if !slices.Contains([]string{"aten.linear.default", "aten.mm.default", "aten.addmm.default"}, root.op.GetOp()) || root.op.GetUnpackOutputs() != 0 {
+		return nil
+	}
+	m.Op = root
+	matched = append(matched, root)
+	m.Out = m.Op.outputs[0]
+	if g.meta(m.Out) == nil || !fusedAddRMSNormDtypes[g.meta(m.Out).GetDtype()] || !validSlotMetaMin(g.meta(m.Out), 1) {
+		return nil
+	}
+	rw := g.newRewrite(m.Op, matched...)
+	if m.rewrite(g, rw) {
+		return rw
+	}
+	return nil
+}
+func matchFp8BlockIndexedMatvec(g *ssaGraph, root *ssaNode) *ssaRewrite {
+	var m fp8BlockIndexedMatvecMatch
+	var matched []*ssaNode
+	if root.op.GetOp() != "aten.bmm.default" || root.op.GetUnpackOutputs() != 0 {
+		return nil
+	}
+	m.BMM = root
+	matched = append(matched, root)
+	slotLHS, okSlotLHS := opSlot(m.BMM.op, 0, "self")
+	if !okSlotLHS {
+		return nil
+	}
+	m.LHS = slotLHS
+	if g.meta(m.LHS) == nil || !fusedAddRMSNormDtypes[g.meta(m.LHS).GetDtype()] || !validSlotMeta(g.meta(m.LHS), 3) {
+		return nil
+	}
+	slotRHS, okSlotRHS := opSlot(m.BMM.op, 1, "mat2")
+	if !okSlotRHS {
+		return nil
+	}
+	m.RHS = slotRHS
+	if g.meta(m.RHS) == nil || g.meta(m.LHS) == nil || g.meta(m.RHS).GetDtype() != g.meta(m.LHS).GetDtype() || !validSlotMeta(g.meta(m.RHS), 3) {
+		return nil
+	}
+	m.Out = m.BMM.outputs[0]
+	if g.meta(m.Out) == nil || g.meta(m.LHS) == nil || g.meta(m.Out).GetDtype() != g.meta(m.LHS).GetDtype() || !validSlotMeta(g.meta(m.Out), 3) {
+		return nil
+	}
+	if subSqueeze, snSqueeze, ok := matchFp8Squeeze2D(g, m.Out, root); ok {
+		m.Squeeze = subSqueeze
+		matched = append(matched, snSqueeze...)
+	}
+	rw := g.newRewrite(m.BMM, matched...)
+	if m.rewrite(g, rw) {
+		return rw
+	}
+	return nil
+}
+func matchFp8BlockGroupedMM(g *ssaGraph, root *ssaNode) *ssaRewrite {
+	var m fp8BlockGroupedMMMatch
+	var matched []*ssaNode
+	if root.op.GetOp() != "aten._grouped_mm.default" || root.op.GetUnpackOutputs() != 0 {
+		return nil
+	}
+	m.Op = root
+	matched = append(matched, root)
+	slotX, okSlotX := opSlot(m.Op.op, 0, "self")
+	if !okSlotX {
+		return nil
+	}
+	m.X = slotX
+	if g.meta(m.X) == nil || !fusedAddRMSNormDtypes[g.meta(m.X).GetDtype()] || !validSlotMeta(g.meta(m.X), 2) {
+		return nil
+	}
+	slotMat2, okSlotMat2 := opSlot(m.Op.op, 1, "mat2")
+	if !okSlotMat2 {
+		return nil
+	}
+	m.Mat2 = slotMat2
+	if g.meta(m.Mat2) == nil || g.meta(m.X) == nil || g.meta(m.Mat2).GetDtype() != g.meta(m.X).GetDtype() || !validSlotMeta(g.meta(m.Mat2), 3) {
+		return nil
+	}
+	slotOffs, okSlotOffs := opSlot(m.Op.op, 2, "offs")
+	if !okSlotOffs {
+		return nil
+	}
+	m.Offs = slotOffs
+	if g.meta(m.Offs) == nil || g.meta(m.Offs).GetDtype() != "int32" || !validSlotMeta(g.meta(m.Offs), 1) {
+		return nil
+	}
+	m.Out = m.Op.outputs[0]
+	if g.meta(m.Out) == nil || g.meta(m.X) == nil || g.meta(m.Out).GetDtype() != g.meta(m.X).GetDtype() || !validSlotMeta(g.meta(m.Out), 2) {
+		return nil
+	}
+	if subTrans, snTrans, ok := matchFp8Transpose(g, m.Mat2, root); ok {
+		m.Trans = subTrans
+		matched = append(matched, snTrans...)
+	}
+	if subDirectDequant, snDirectDequant, ok := matchFp8Dequant(g, m.Mat2, root); ok {
+		m.DirectDequant = subDirectDequant
+		matched = append(matched, snDirectDequant...)
+	}
+	rw := g.newRewrite(m.Op, matched...)
+	if m.rewrite(g, rw) {
+		return rw
+	}
+	return nil
+}
+func matchFp8Dequant(g *ssaGraph, inSlot uint32, at *ssaNode) (*fp8DequantMatch, []*ssaNode, bool) {
+	var m fp8DequantMatch
+	var matched []*ssaNode
+	m.In = inSlot
+	baseIn, peelIn := g.stripTransparent(m.In, at, peelFPCasts)
+	matched = append(matched, peelIn...)
+	m.In = baseIn
+	if g.meta(m.In) == nil || !fusedAddRMSNormDtypes[g.meta(m.In).GetDtype()] || !validSlotMetaMin(g.meta(m.In), 2) {
+		return nil, nil, false
+	}
+	nodeRoot := g.producer(m.In)
+	if !g.noBarrierBetween(nodeRoot, at) {
+		return nil, nil, false
+	}
+	if !slices.Contains([]string{"aten.mul.Tensor", "aten.view.default", "aten.reshape.default", "aten._unsafe_view.default"}, nodeRoot.op.GetOp()) || nodeRoot.op.GetUnpackOutputs() != 0 {
+		return nil, nil, false
+	}
+	m.Root = nodeRoot
+	matched = append(matched, nodeRoot)
+	slotArg0, okSlotArg0 := opSlot(m.Root.op, 0, "self")
+	if !okSlotArg0 {
+		return nil, nil, false
+	}
+	m.Arg0 = slotArg0
+	if extra, ok := m.check(g, at); ok {
+		res := m
+		return &res, append(matched, extra...), true
+	}
+	return nil, nil, false
+}
+func matchFp8Transpose(g *ssaGraph, inSlot uint32, at *ssaNode) (*fp8TransposeMatch, []*ssaNode, bool) {
+	var m fp8TransposeMatch
+	var matched []*ssaNode
+	m.In = inSlot
+	baseIn, peelIn := g.stripTransparent(m.In, at, peelFPCasts)
+	matched = append(matched, peelIn...)
+	m.In = baseIn
+	if g.meta(m.In) == nil || !fusedAddRMSNormDtypes[g.meta(m.In).GetDtype()] || !validSlotMetaMin(g.meta(m.In), 2) {
+		return nil, nil, false
+	}
+	nodeTrans := g.producer(m.In)
+	if !g.noBarrierBetween(nodeTrans, at) {
+		return nil, nil, false
+	}
+	if !slices.Contains([]string{"aten.t.default", "aten.transpose.int", "aten.permute.default"}, nodeTrans.op.GetOp()) || nodeTrans.op.GetUnpackOutputs() != 0 {
+		return nil, nil, false
+	}
+	m.Trans = nodeTrans
+	matched = append(matched, nodeTrans)
+	slotSrc, okSlotSrc := opSlot(m.Trans.op, 0, "self")
+	if !okSlotSrc {
+		return nil, nil, false
+	}
+	m.Src = slotSrc
+	if g.meta(m.Src) == nil || g.meta(m.In) == nil || g.meta(m.Src).GetDtype() != g.meta(m.In).GetDtype() || !validSlotMetaMin(g.meta(m.Src), 2) {
+		return nil, nil, false
+	}
+	if extra, ok := m.check(g, at); ok {
+		res := m
+		return &res, append(matched, extra...), true
+	}
+	return nil, nil, false
+}
+func matchFp8Squeeze2D(g *ssaGraph, inSlot uint32, at *ssaNode) (*fp8Squeeze2DMatch, []*ssaNode, bool) {
+	var m fp8Squeeze2DMatch
+	var matched []*ssaNode
+	m.In = inSlot
+	if g.useCount(m.In) != 1 {
+		return nil, nil, false
+	}
+	usesIn := g.uses(m.In)
+	mSqueeze, savedSqueeze := m, len(matched)
+useSqueeze:
+	for _, nodeSqueeze := range usesIn {
+		m, matched = mSqueeze, matched[:savedSqueeze]
+		if !g.noBarrierBetween(nodeSqueeze, at) {
+			continue useSqueeze
+		}
+		if !slices.Contains([]string{"aten.squeeze.dim", "aten.squeeze.dims", "aten.squeeze.default", "aten.view.default", "aten.reshape.default", "aten._unsafe_view.default"}, nodeSqueeze.op.GetOp()) || nodeSqueeze.op.GetUnpackOutputs() != 0 {
+			continue useSqueeze
+		}
+		m.Squeeze = nodeSqueeze
+		matched = append(matched, nodeSqueeze)
+		m.Out = m.Squeeze.outputs[0]
+		if g.meta(m.Out) == nil || g.meta(m.In) == nil || g.meta(m.Out).GetDtype() != g.meta(m.In).GetDtype() || !validSlotMeta(g.meta(m.Out), 2) {
+			continue useSqueeze
+		}
+		if extra, ok := m.check(g, at); ok {
+			res := m
+			return &res, append(matched, extra...), true
 		}
 	}
 	return nil, nil, false

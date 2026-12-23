@@ -609,4 +609,52 @@ func TestRewriteFP8SoundRejections(t *testing.T) {
 			t.Fatalf("rewrites=%d ops=%v, want weight slot 3", n, got.GetOps())
 		}
 	})
+
+	t.Run("rejects_malformed_unsqueeze_dim_and_expand_size_and_supports_unsafe_view", func(t *testing.T) {
+		// Out-of-bounds unsqueeze dim=99 on scale broadcast must be rejected.
+		b := newFP8Graph(testSlotMeta("bfloat16", 4, 256), testSlotMeta("float8_e4m3fn", 128, 256), testSlotMeta("float32", 1, 2))
+		wCast := b.cast(1, "bfloat16", []int64{128, 256})
+		wView := b.emit("aten.view.default", []*pb.OpArg{slotArg(wCast), seqArg(intArg(1), intArg(128), intArg(2), intArg(128))}, nil, testSlotMeta("bfloat16", 1, 128, 2, 128), 0)
+		s1 := b.emit("aten.unsqueeze.default", []*pb.OpArg{slotArg(2), intArg(99)}, nil, testSlotMeta("float32", 1, 1, 2), 0)
+		s2 := b.emit("aten.unsqueeze.default", []*pb.OpArg{slotArg(s1), intArg(3)}, nil, testSlotMeta("float32", 1, 1, 2, 1), 0)
+		sCast := b.cast(s2, "bfloat16", []int64{1, 1, 2, 1})
+		mul := b.emit("aten.mul.Tensor", []*pb.OpArg{slotArg(wView), slotArg(sCast)}, nil, testSlotMeta("bfloat16", 1, 128, 2, 128), 0)
+		wOut := b.emit("aten.reshape.default", []*pb.OpArg{slotArg(mul), seqArg(intArg(128), intArg(256))}, nil, testSlotMeta("bfloat16", 128, 256), 0)
+		out := b.emit("aten.linear.default", []*pb.OpArg{slotArg(0), slotArg(wOut)}, nil, testSlotMeta("bfloat16", 4, 128), 1)
+		if _, n := rewriteDefineFunctionWithCatalog(b.build(out), "cuda:0", cat); n != 0 {
+			t.Fatalf("out-of-bounds unsqueeze dim must not rewrite, got n=%d", n)
+		}
+
+		// Non-int expand size on scale broadcast must be rejected.
+		b2 := newFP8Graph(testSlotMeta("bfloat16", 4, 256), testSlotMeta("float8_e4m3fn", 128, 256), testSlotMeta("float32", 1, 2))
+		wCast2 := b2.cast(1, "bfloat16", []int64{128, 256})
+		wView2 := b2.emit("aten.view.default", []*pb.OpArg{slotArg(wCast2), seqArg(intArg(1), intArg(128), intArg(2), intArg(128))}, nil, testSlotMeta("bfloat16", 1, 128, 2, 128), 0)
+		sBC := b2.emit("aten.view.default", []*pb.OpArg{slotArg(2), seqArg(intArg(1), intArg(1), intArg(2), intArg(1))}, nil, testSlotMeta("float32", 1, 1, 2, 1), 0)
+		sExp := b2.emit("aten.expand.default", []*pb.OpArg{slotArg(sBC), slotArg(0)}, nil, testSlotMeta("float32", 1, 128, 2, 128), 0)
+		sCast2 := b2.cast(sExp, "bfloat16", []int64{1, 128, 2, 128})
+		mul2 := b2.emit("aten.mul.Tensor", []*pb.OpArg{slotArg(wView2), slotArg(sCast2)}, nil, testSlotMeta("bfloat16", 1, 128, 2, 128), 0)
+		wOut2 := b2.emit("aten.reshape.default", []*pb.OpArg{slotArg(mul2), seqArg(intArg(128), intArg(256))}, nil, testSlotMeta("bfloat16", 128, 256), 0)
+		out2 := b2.emit("aten.linear.default", []*pb.OpArg{slotArg(0), slotArg(wOut2)}, nil, testSlotMeta("bfloat16", 4, 128), 1)
+		if _, n := rewriteDefineFunctionWithCatalog(b2.build(out2), "cuda:0", cat); n != 0 {
+			t.Fatalf("non-int expand size must not rewrite, got n=%d", n)
+		}
+
+		// Valid _unsafe_view in scale broadcast and x3d lifting must still rewrite.
+		b3 := newFP8Graph(testSlotMeta("bfloat16", 4, 256), testSlotMeta("float8_e4m3fn", 8, 128, 256), testSlotMeta("float32", 8, 1, 2), testSlotMeta("int64", 4))
+		wSel := b3.emit("aten.index.Tensor", []*pb.OpArg{slotArg(1), seqArg(slotArg(3))}, nil, testSlotMeta("float8_e4m3fn", 4, 128, 256), 0)
+		sSel := b3.emit("aten.index.Tensor", []*pb.OpArg{slotArg(2), seqArg(slotArg(3))}, nil, testSlotMeta("float32", 4, 1, 2), 0)
+		wCast3 := b3.cast(wSel, "bfloat16", []int64{4, 128, 256})
+		wView3 := b3.emit("aten._unsafe_view.default", []*pb.OpArg{slotArg(wCast3), seqArg(intArg(4), intArg(1), intArg(128), intArg(2), intArg(128))}, nil, testSlotMeta("bfloat16", 4, 1, 128, 2, 128), 0)
+		sBC3 := b3.emit("aten._unsafe_view.default", []*pb.OpArg{slotArg(sSel), seqArg(intArg(4), intArg(1), intArg(1), intArg(2), intArg(1))}, nil, testSlotMeta("float32", 4, 1, 1, 2, 1), 0)
+		sCast3 := b3.cast(sBC3, "bfloat16", []int64{4, 1, 1, 2, 1})
+		mul3 := b3.emit("aten.mul.Tensor", []*pb.OpArg{slotArg(wView3), slotArg(sCast3)}, nil, testSlotMeta("bfloat16", 4, 1, 128, 2, 128), 0)
+		wOut3 := b3.emit("aten._unsafe_view.default", []*pb.OpArg{slotArg(mul3), seqArg(intArg(4), intArg(128), intArg(256))}, nil, testSlotMeta("bfloat16", 4, 128, 256), 0)
+		x3 := b3.emit("aten._unsafe_view.default", []*pb.OpArg{slotArg(0), seqArg(intArg(4), intArg(256), intArg(1))}, nil, testSlotMeta("bfloat16", 4, 256, 1), 0)
+		bm := b3.emit("aten.bmm.default", []*pb.OpArg{slotArg(wOut3), slotArg(x3)}, nil, testSlotMeta("bfloat16", 4, 128, 1), 1)
+		sq := b3.emit("aten._unsafe_view.default", []*pb.OpArg{slotArg(bm), seqArg(intArg(4), intArg(128))}, nil, testSlotMeta("bfloat16", 4, 128), 0)
+		got3, n3 := rewriteDefineFunctionWithCatalog(b3.build(sq), "cuda:0", cat)
+		if n3 != 1 || len(got3.GetOps()) != 1 || got3.GetOps()[0].GetOp() != fp8BlockIndexedMatvecWorkerOp || got3.GetOps()[0].GetArgs()[0].GetValueSlot() != 0 {
+			t.Fatalf("valid _unsafe_view chain must rewrite to single op lifting x2d, got n=%d ops=%v", n3, got3.GetOps())
+		}
+	})
 }
