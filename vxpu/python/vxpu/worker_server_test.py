@@ -2977,6 +2977,164 @@ class TestWorkerServicerGRPC(unittest.TestCase):
         xla_fb_out = xla_fb_fn.execute([worker_memory.ResidentTensor(ro_src)])
         torch.testing.assert_close(xla_fb_out[0].tensor, ro_src + 3.0)
 
+    def test_define_function_inductor_view_stride_mismatch_and_alias_preservation(self) -> None:
+        def slot(idx: int) -> worker_pb2.OpArg:
+            return worker_pb2.OpArg(value_slot=idx)
+
+        def int_list(vals: Sequence[int]) -> worker_pb2.OpArg:
+            return worker_pb2.OpArg(
+                sequence_val=worker_pb2.OpArgList(items=[worker_pb2.OpArg(int_val=v) for v in vals])
+            )
+
+        def fn_op(
+            op: str, *args: worker_pb2.OpArg, kwargs: Sequence[worker_pb2.NamedOpArg] = ()
+        ) -> worker_pb2.FunctionOp:
+            return worker_pb2.FunctionOp(op=op, args=list(args), kwargs=list(kwargs))
+
+        device = torch.device("cpu")
+        view_fn = worker_server.resolve_aten_op("aten.view.default")
+        unsafe_view_fn = worker_server.resolve_aten_op("aten._unsafe_view.default")
+        reshape_fn = worker_server.resolve_aten_op("aten.reshape.default")
+
+        def compile_fn(
+            name: str, num_inputs: int, ops: Sequence[worker_pb2.FunctionOp], outs: Sequence[int]
+        ) -> tuple[worker_server._CompiledFunction, list[object]]:  # pyright: ignore[reportPrivateUsage]
+            fn = worker_server.compile_function(
+                worker_pb2.DefineFunctionRequest(
+                    session_id="view-stride",
+                    name=name,
+                    num_inputs=num_inputs,
+                    ops=list(ops),
+                    output_slots=list(outs),
+                    compile=True,
+                ),
+                device,
+            )
+            mod = worker_server._build_op_graph_module(fn)  # pyright: ignore[reportPrivateUsage]
+            return fn, [n.target for n in mod.graph_module.graph.nodes if n.op == "call_function"]
+
+        # 1. cat([non_contig, empty], -1) -> view / _unsafe_view compiles cleanly with Inductor.
+        x = torch.randn(8, 131, 4, 64, dtype=torch.float32).transpose(1, 2)
+        empty = x[..., 64:]
+        self.assertEqual((tuple(x.shape), x.stride()), ((8, 4, 131, 64), (33536, 64, 256, 1)))
+        expected = torch.ops.aten.cat.default([x, empty], -1).view(32, 131, 64)
+        cat_op = fn_op(
+            "aten.cat.default",
+            worker_pb2.OpArg(sequence_val=worker_pb2.OpArgList(items=[slot(0), slot(1)])),
+            worker_pb2.OpArg(int_val=-1),
+        )
+        size_kw = [worker_pb2.NamedOpArg(name="size", value=int_list([32, 131, 64]))]
+        for name, view_op in (
+            ("cat_view", fn_op("aten.view.default", slot(2), int_list([32, 131, 64]))),
+            ("cat_unsafe", fn_op("aten._unsafe_view.default", slot(2), int_list([32, 131, 64]))),
+            ("cat_view_kw", fn_op("aten.view.default", slot(2), kwargs=size_kw)),
+        ):
+            fn, targets = compile_fn(name, 2, [cat_op, view_op], [3])
+            self.assertEqual(targets, [worker_server.resolve_aten_op("aten.cat.default"), reshape_fn])
+            with self.assertNoLogs("vxpu.worker_server", level="WARNING"):
+                out = fn.execute(
+                    [worker_memory.ResidentTensor(x), worker_memory.ResidentTensor(empty)]
+                )[0].tensor
+            torch.testing.assert_close(out, expected)
+            entry = fn._compiled_entry  # pyright: ignore[reportPrivateUsage]
+            assert entry is not None
+            self.assertTrue(entry.warmed and entry.compiled is not None)
+
+        # Returning cat alongside a dead view used only by a read-only op still lowers the view.
+        saved_fn, saved_targets = compile_fn(
+            "cat_saved_and_viewed",
+            2,
+            [
+                cat_op,
+                fn_op("aten.view.default", slot(2), int_list([32, 131, 64])),
+                fn_op("aten.mul.Scalar", slot(3), worker_pb2.OpArg(float_val=2.0)),
+            ],
+            [2, 4],
+        )
+        self.assertIn(reshape_fn, saved_targets)
+        with self.assertNoLogs("vxpu.worker_server", level="WARNING"):
+            saved_cat, scaled = saved_fn.execute(
+                [worker_memory.ResidentTensor(x), worker_memory.ResidentTensor(empty)]
+            )
+        torch.testing.assert_close(saved_cat.tensor, torch.ops.aten.cat.default([x, empty], -1))
+        torch.testing.assert_close(scaled.tensor, expected * 2.0)
+
+        # 2. Mutated views and observably aliased outputs keep their original view op.
+        base = torch.arange(8, dtype=torch.float32).reshape(2, 4)
+        s1, s2 = worker_pb2.OpArg(float_val=1.0), worker_pb2.OpArg(float_val=2.0)
+        v42 = fn_op("aten.view.default", slot(0), int_list([4, 2]))
+        add_in = fn_op("aten.add.Scalar", slot(0), s1)
+
+        preserved: list[tuple[str, list[worker_pb2.FunctionOp], list[int], object]] = [
+            ("mut_in", [v42, fn_op("aten.add_.Scalar", slot(1), s1)], [0], view_fn),
+            ("mut_inter", [add_in, fn_op("aten.view.default", slot(1), int_list([8])), fn_op("aten.add_.Scalar", slot(2), s2)], [1], view_fn),
+            ("mut_after", [fn_op("aten.view.default", slot(0), int_list([8])), fn_op("aten.add_.Scalar", slot(0), s1), fn_op("aten.mul.Scalar", slot(1), s2)], [3], view_fn),
+            ("alias_out", [v42], [1], view_fn),
+            ("co_alias", [add_in, fn_op("aten.view.default", slot(1), int_list([8]))], [1, 2], view_fn),
+            ("mut_unsafe", [fn_op("aten._unsafe_view.default", slot(0), int_list([4, 2])), fn_op("aten.add_.Scalar", slot(1), s1)], [0], unsafe_view_fn),
+            (
+                "mut_chain_unsafe",
+                [
+                    add_in,
+                    fn_op("aten.view.default", slot(1), int_list([4, 2])),
+                    fn_op("aten._unsafe_view.default", slot(2), int_list([8])),
+                    fn_op("aten.add_.Scalar", slot(3), s2),
+                ],
+                [1],
+                view_fn,
+            ),
+            (
+                "alias_chain_unsafe",
+                [
+                    fn_op("aten._unsafe_view.default", slot(0), int_list([4, 2])),
+                    fn_op("aten._unsafe_view.default", slot(1), int_list([8])),
+                ],
+                [2],
+                unsafe_view_fn,
+            ),
+        ]
+        compiled_preserved: dict[str, worker_server._CompiledFunction] = {}  # pyright: ignore[reportPrivateUsage]
+        for name, ops, outs, want_op in preserved:
+            fn, targets = compile_fn(name, 1, ops, outs)
+            self.assertIn(want_op, targets, msg=name)
+            self.assertNotIn(reshape_fn, targets, msg=name)
+            compiled_preserved[name] = fn
+
+        inp_mut = base.clone()
+        compiled_preserved["mut_in"].execute([worker_memory.ResidentTensor(inp_mut)])
+        torch.testing.assert_close(inp_mut, base + 1.0)
+        torch.testing.assert_close(
+            compiled_preserved["mut_inter"].execute([worker_memory.ResidentTensor(base.clone())])[0].tensor,
+            base + 3.0,
+        )
+        torch.testing.assert_close(
+            compiled_preserved["mut_after"].execute([worker_memory.ResidentTensor(base.clone())])[0].tensor,
+            (base.reshape(8) + 1.0) * 2.0,
+        )
+        ro_src = base.clone()
+        alias_res = compiled_preserved["alias_out"].execute(
+            [worker_memory.ResidentTensor(ro_src, read_only=True)]
+        )[0]
+        self.assertTrue(alias_res.read_only)
+        self.assertEqual(alias_res.tensor.untyped_storage().data_ptr(), ro_src.untyped_storage().data_ptr())
+        co_a, co_b = compiled_preserved["co_alias"].execute([worker_memory.ResidentTensor(base.clone())])
+        self.assertEqual(co_a.tensor.untyped_storage().data_ptr(), co_b.tensor.untyped_storage().data_ptr())
+
+        self.assertEqual(compiled_preserved["mut_unsafe"].mutates_input_slots, (0,))
+        unsafe_mut = base.clone()
+        compiled_preserved["mut_unsafe"].execute([worker_memory.ResidentTensor(unsafe_mut)])
+        torch.testing.assert_close(unsafe_mut, base + 1.0)
+        torch.testing.assert_close(
+            compiled_preserved["mut_chain_unsafe"].execute([worker_memory.ResidentTensor(base.clone())])[0].tensor,
+            base + 3.0,
+        )
+        chain_src = base.clone()
+        chain_fn = compiled_preserved["alias_chain_unsafe"]
+        self.assertEqual(chain_fn.aliased_output_indices, frozenset({0}))
+        chain_res = chain_fn.execute([worker_memory.ResidentTensor(chain_src, read_only=True)])[0]
+        self.assertTrue(chain_res.read_only)
+        self.assertEqual(chain_res.tensor.untyped_storage().data_ptr(), chain_src.untyped_storage().data_ptr())
+
     def test_define_function_compiled_graph_cache_cross_session_lru_and_fallback(self) -> None:
         def define_scale(
             stub: worker_pb2_grpc.TensorWorkerStub,
