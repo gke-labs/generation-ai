@@ -2446,10 +2446,12 @@ type DefineFunctionRequest struct {
 	SessionId string `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
 	// Name is an optional human-readable label for diagnostics and error messages.
 	Name string `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
-	// NumInputs is the number of tensor inputs accepted by CallFunction.
-	// Inputs occupy value slots 0 through num_inputs - 1.
+	// NumInputs is the number of dynamic tensor inputs accepted by CallFunction
+	// and StreamCallFunction. Dynamic inputs occupy value slots 0 through
+	// num_inputs - 1.
 	NumInputs uint32 `protobuf:"varint,3,opt,name=num_inputs,json=numInputs,proto3" json:"num_inputs,omitempty"`
 	// Ops is the ordered sequence of operators that forms the straight-line DAG.
+	// The first op writes starting at slot num_inputs + len(bound_input_handles).
 	// Each op references only slots produced before it and appends either one
 	// slot or unpack_outputs slots to the value table.
 	Ops []*FunctionOp `protobuf:"bytes,4,rep,name=ops,proto3" json:"ops,omitempty"`
@@ -2462,15 +2464,15 @@ type DefineFunctionRequest struct {
 	Compile bool `protobuf:"varint,6,opt,name=compile,proto3" json:"compile,omitempty"`
 	// SlotMeta optionally carries static tensor shape and dtype metadata for
 	// every value slot in the graph, aligned with slot indices 0 through
-	// total_slots - 1 (inputs first, then each op's output slots in order).
-	// Leave empty when callers do not supply slot metadata. When non-empty, its
-	// length must equal the total number of value slots in the graph. Each entry
-	// with a non-empty Dtype must carry a valid PyTorch dtype name and
-	// non-negative dimensions; entries with an empty Dtype denote unknown or
-	// non-tensor slots and must leave Shape empty. TensorWorker validates
-	// SlotMeta at DefineFunction time, but treats it as advisory. CallFunction
-	// runs against runtime tensor shapes and dtypes without enforcing SlotMeta as
-	// a guard.
+	// total_slots - 1 (dynamic inputs first, then bound inputs, then each op's
+	// output slots in order). Leave empty when callers do not supply slot
+	// metadata. When non-empty, its length must equal the total number of value
+	// slots in the graph. Each entry with a non-empty Dtype must carry a valid
+	// PyTorch dtype name and non-negative dimensions; entries with an empty Dtype
+	// denote unknown or non-tensor slots and must leave Shape empty. TensorWorker
+	// validates SlotMeta at DefineFunction time, but treats it as advisory.
+	// CallFunction runs against runtime tensor shapes and dtypes without
+	// enforcing SlotMeta as a guard.
 	SlotMeta []*SlotMeta `protobuf:"bytes,7,rep,name=slot_meta,json=slotMeta,proto3" json:"slot_meta,omitempty"`
 	// Provenance optionally carries interned FX nn.Module hierarchy and Python
 	// source location tables referenced by FunctionOp.provenance_id. Leave unset
@@ -2485,9 +2487,20 @@ type DefineFunctionRequest struct {
 	// workers. Non-CUDA workers ignore "reduce-overhead" and keep their standard
 	// compilation behavior. TensorWorker rejects unknown values with
 	// INVALID_ARGUMENT.
-	CompileMode   string `protobuf:"bytes,9,opt,name=compile_mode,json=compileMode,proto3" json:"compile_mode,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	CompileMode string `protobuf:"bytes,9,opt,name=compile_mode,json=compileMode,proto3" json:"compile_mode,omitempty"`
+	// BoundInputHandles optionally binds existing session tensor handles once at
+	// definition time to trailing value slots num_inputs through
+	// num_inputs + len(bound_input_handles) - 1. CallFunction and
+	// StreamCallFunction pass only the num_inputs dynamic tensor handles for
+	// slots 0 through num_inputs - 1. The worker supplies the bound handles
+	// automatically on each invocation. Every bound handle must be non-zero and
+	// live in the session at DefineFunction time. TensorWorker rejects zero
+	// handles with INVALID_ARGUMENT and unknown handles with NOT_FOUND. Freeing a
+	// bound handle before invocation causes CallFunction or StreamCallFunction to
+	// fail with NOT_FOUND.
+	BoundInputHandles []uint64 `protobuf:"varint,10,rep,packed,name=bound_input_handles,json=boundInputHandles,proto3" json:"bound_input_handles,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *DefineFunctionRequest) Reset() {
@@ -2583,6 +2596,13 @@ func (x *DefineFunctionRequest) GetCompileMode() string {
 	return ""
 }
 
+func (x *DefineFunctionRequest) GetBoundInputHandles() []uint64 {
+	if x != nil {
+		return x.BoundInputHandles
+	}
+	return nil
+}
+
 // DefineFunctionResponse returns the handle and signature of a defined function.
 type DefineFunctionResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -2590,7 +2610,8 @@ type DefineFunctionResponse struct {
 	Handle uint64 `protobuf:"varint,1,opt,name=handle,proto3" json:"handle,omitempty"`
 	// Name echoes the optional function label supplied in DefineFunctionRequest.
 	Name string `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
-	// NumInputs is the number of tensor inputs required by CallFunction.
+	// NumInputs is the number of dynamic tensor inputs required by CallFunction
+	// and StreamCallFunction.
 	NumInputs uint32 `protobuf:"varint,3,opt,name=num_inputs,json=numInputs,proto3" json:"num_inputs,omitempty"`
 	// NumOutputs is the number of output tensors returned by CallFunction.
 	NumOutputs    uint32 `protobuf:"varint,4,opt,name=num_outputs,json=numOutputs,proto3" json:"num_outputs,omitempty"`
@@ -2664,8 +2685,10 @@ type CallFunctionRequest struct {
 	SessionId string `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
 	// Handle identifies the function to invoke.
 	Handle uint64 `protobuf:"varint,2,opt,name=handle,proto3" json:"handle,omitempty"`
-	// InputHandles lists the session tensor handles bound to the function's
-	// positional inputs. Its length must match the function's num_inputs.
+	// InputHandles lists the dynamic session tensor handles bound to the
+	// function's positional input slots 0 through num_inputs - 1. Its length must
+	// match the function's num_inputs. Any bound_input_handles registered at
+	// DefineFunction time are supplied automatically by the worker.
 	InputHandles []uint64 `protobuf:"varint,3,rep,packed,name=input_handles,json=inputHandles,proto3" json:"input_handles,omitempty"`
 	// FreeHandles lists tensor handles to drop from the session after the call
 	// succeeds, enabling batched cleanup without an extra RPC.
@@ -4914,8 +4937,10 @@ type StreamCallFunction struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// FunctionHandle identifies the function registered in the bound session.
 	FunctionHandle uint64 `protobuf:"varint,1,opt,name=function_handle,json=functionHandle,proto3" json:"function_handle,omitempty"`
-	// InputHandles lists the session tensor handles bound to the function's
-	// positional inputs. Its length must match the function's num_inputs.
+	// InputHandles lists the dynamic session tensor handles bound to the
+	// function's positional input slots 0 through num_inputs - 1. Its length must
+	// match the function's num_inputs. Any bound_input_handles registered at
+	// DefineFunction time are supplied automatically by the worker.
 	InputHandles []uint64 `protobuf:"varint,2,rep,packed,name=input_handles,json=inputHandles,proto3" json:"input_handles,omitempty"`
 	// OutputHandles assigns client handle IDs (>= 2^63) to the function's output
 	// tensors in declared output order. Its length must match the function's
@@ -5839,7 +5864,7 @@ const file_proto_worker_proto_rawDesc = "" +
 	"\x04args\x18\x02 \x03(\v2\v.vxpu.OpArgR\x04args\x12(\n" +
 	"\x06kwargs\x18\x03 \x03(\v2\x10.vxpu.NamedOpArgR\x06kwargs\x12%\n" +
 	"\x0eunpack_outputs\x18\x04 \x01(\rR\runpackOutputs\x12#\n" +
-	"\rprovenance_id\x18\x05 \x01(\rR\fprovenanceId\"\xd4\x02\n" +
+	"\rprovenance_id\x18\x05 \x01(\rR\fprovenanceId\"\x84\x03\n" +
 	"\x15DefineFunctionRequest\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x12\n" +
@@ -5853,7 +5878,9 @@ const file_proto_worker_proto_rawDesc = "" +
 	"\n" +
 	"provenance\x18\b \x01(\v2\x18.vxpu.FunctionProvenanceR\n" +
 	"provenance\x12!\n" +
-	"\fcompile_mode\x18\t \x01(\tR\vcompileMode\"\x84\x01\n" +
+	"\fcompile_mode\x18\t \x01(\tR\vcompileMode\x12.\n" +
+	"\x13bound_input_handles\x18\n" +
+	" \x03(\x04R\x11boundInputHandles\"\x84\x01\n" +
 	"\x16DefineFunctionResponse\x12\x16\n" +
 	"\x06handle\x18\x01 \x01(\x04R\x06handle\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x1d\n" +
