@@ -655,23 +655,33 @@ func TestSSAGraph_DefUseAndTransparentHelpers(t *testing.T) {
 			{Op: "aten.unsqueeze.default", Args: []*pb.OpArg{slotArg(0), intArg(3)}},                             // 2: out-of-bounds dim (reject)
 			{Op: "aten.expand.default", Args: []*pb.OpArg{slotArg(0), seqArg(intArg(-1), intArg(4), intArg(2))}}, // 3: -1 on leading axis (reject)
 			{Op: "aten.expand.default", Args: []*pb.OpArg{slotArg(0), seqArg(intArg(3), intArg(-1), intArg(2))}}, // 4: valid expand with -1
+			{Op: "aten._unsafe_view.default", Args: []*pb.OpArg{slotArg(0), seqArg(intArg(4), intArg(2))}},       // 5: valid same-shape _unsafe_view
+			{Op: "aten._unsafe_view.default", Args: []*pb.OpArg{slotArg(0), slotArg(0)}},                         // 6: non-sequence shape arg (reject)
+			{Op: "aten._to_copy.default", Args: []*pb.OpArg{slotArg(5)}, Kwargs: []*pb.NamedOpArg{{Name: "dtype", Value: &pb.OpArg{Kind: &pb.OpArg_DtypeVal{DtypeVal: "float32"}}}}},
 		},
-		OutputSlots: []uint32{1, 2, 3, 4},
+		OutputSlots: []uint32{1, 2, 3, 4, 5, 6, 7},
 		SlotMeta: []*pb.SlotMeta{
-			bf16, bf16, testSlotMeta("bfloat16", 4, 2, 1), testSlotMeta("bfloat16", 3, 4, 2), testSlotMeta("bfloat16", 3, 4, 2),
+			bf16, bf16, testSlotMeta("bfloat16", 4, 2, 1), testSlotMeta("bfloat16", 3, 4, 2),
+			testSlotMeta("bfloat16", 3, 4, 2), bf16, bf16, testSlotMeta("float32", 4, 2),
 		},
 	}
 	sg, ok := newSSAGraph(shapeReq)
 	if !ok {
 		t.Fatalf("newSSAGraph(shapeReq) failed")
 	}
-	for _, slot := range []uint32{1, 2, 3} {
+	for _, slot := range []uint32{1, 2, 3, 6} {
 		if base, peeled := sg.stripTransparent(slot, nil, peelShapes|peelCrossBarrier); base != slot || len(peeled) != 0 {
 			t.Fatalf("stripTransparent(slot=%d) = (%d, len=%d), want rejection", slot, base, len(peeled))
 		}
 	}
 	if base, peeled := sg.stripTransparent(4, nil, peelShapes|peelCrossBarrier); base != 0 || len(peeled) != 1 {
 		t.Fatalf("stripTransparent(slot=4) = (%d, len=%d), want (0, len=1)", base, len(peeled))
+	}
+	if base, peeled := sg.stripTransparent(7, &sg.nodes[6], peelFPCasts); base != 0 || len(peeled) != 2 {
+		t.Fatalf("stripTransparent(slot=7, peelFPCasts) = (%d, len=%d), want (0, len=2)", base, len(peeled))
+	}
+	if base, peeled := g.stripTransparent(6, preBarrier, peelFPCasts); base != 6 || len(peeled) != 0 {
+		t.Fatalf("stripTransparent(slot=6, peelFPCasts) = (%d, len=%d), want stop at float8_e4m3fn cast", base, len(peeled))
 	}
 }
 

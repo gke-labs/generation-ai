@@ -52,9 +52,9 @@ type altBoundedMatch struct {
 
 // +ssa:pattern,check
 type tailMatch struct {
-	In   uint32   'ssa:"in,uses=2"'
+	In   uint32   'ssa:"in,uses=2,peel=fp_casts,rank=2+"'
 	Cons *ssaNode 'ssa:"use=In,op=aten.div.Tensor|aten.div.Tensor_mode"'
-	Out  uint32   'ssa:"out=Cons.0,dtype=$In,shape=$In"'
+	Out  uint32   'ssa:"out=Cons.0,dtype=$In,shape=$In,rank=2"'
 }
 
 // +ssa:pattern,crossbarrier
@@ -161,9 +161,12 @@ type ignoredGenMatch struct {
 	// Verify self-contained descriptor edges resolve slot captures and qualify nested sub-patterns.
 	for _, want := range []string{
 		`Edge: "from:Root.0:self", Peel: "aliases"`,
-		`{Field: "Tail.Cons", Ops: []string{"aten.div.Tensor", "aten.div.Tensor_mode"}, Edge: "use:Root.0", Peel: "", Optional: true}`,
+		`{Field: "Tail.Cons", Ops: []string{"aten.div.Tensor", "aten.div.Tensor_mode"}, Edge: "use:Root.0", Peel: "fp_casts", Optional: true}`,
 		`{Field: "Sub.Cmp", Ops: []string{"aten.le.Tensor"}, Edge: "from:N.0:self", Peel: "shapes", Optional: true}`,
 		`{Field: "Sub.Nest.Leaf", Ops: []string{"aten.neg.default"}, Edge: "from:Sub.Cmp.0:self", Peel: "aliases", Optional: true}`,
+		"g.stripTransparent(m.In, at, peelFPCasts)",
+		"validSlotMetaMin(g.meta(m.In), 2)",
+		"validSlotMeta(g.meta(m.Out), 2)",
 		"g.stripTransparent(m.In, nil, peelShapes|peelCrossBarrier)",
 		"m.Peel = peelCmp",
 		"if n.barrierEpoch == root.barrierEpoch",
@@ -475,6 +478,36 @@ type badMatch struct {
 	A *aPat    'ssa:"sub=X,optional"'
 }`),
 			want: `cyclic sub-pattern "aPat"`,
+		},
+		{
+			name: "invalid_rank_negative",
+			src: tick(`package p
+// +ssa:rule=bad,anchor=N
+type badMatch struct {
+	N *ssaNode 'ssa:"root,op=aten.neg.default"'
+	X uint32   'ssa:"arg=N.0:self,rank=-1"'
+}`),
+			want: `invalid rank "-1"`,
+		},
+		{
+			name: "invalid_rank_leading_zero_octal",
+			src: tick(`package p
+// +ssa:rule=bad,anchor=N
+type badMatch struct {
+	N *ssaNode 'ssa:"root,op=aten.neg.default"'
+	X uint32   'ssa:"arg=N.0:self,rank=010"'
+}`),
+			want: `invalid rank "010"`,
+		},
+		{
+			name: "invalid_rank_leading_zero_non_octal",
+			src: tick(`package p
+// +ssa:rule=bad,anchor=N
+type badMatch struct {
+	N *ssaNode 'ssa:"root,op=aten.neg.default"'
+	X uint32   'ssa:"arg=N.0:self,rank=08"'
+}`),
+			want: `invalid rank "08"`,
 		},
 	}
 

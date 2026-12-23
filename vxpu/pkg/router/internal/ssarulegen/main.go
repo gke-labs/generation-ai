@@ -58,7 +58,7 @@ var (
 	patKeys  = map[string]bool{"check": false, "crossbarrier": false}
 	kindKeys = map[string]map[string]bool{
 		"node": {"root": false, "from": true, "use": true, "op": true, "unpack": true, "peel": true},
-		"slot": {"in": false, "arg": true, "out": true, "peel": true, "dtype": true, "shape": true, "uses": true},
+		"slot": {"in": false, "arg": true, "out": true, "peel": true, "dtype": true, "shape": true, "uses": true, "rank": true},
 		"sub":  {"sub": true, "optional": false},
 		"peel": {"peel": true},
 	}
@@ -66,6 +66,7 @@ var (
 		"aliases":  "peelAliases",
 		"identity": "peelIdentity",
 		"copies":   "peelCopies",
+		"fp_casts": "peelFPCasts",
 		"shapes":   "peelShapes",
 	}
 )
@@ -100,6 +101,12 @@ type fieldSpec struct {
 	unpack uint32
 	// uses is the required consumer fan-out count for slot fields, or 0 when unconstrained.
 	uses int
+	// hasRank reports whether this slot field enforces a rank constraint.
+	hasRank bool
+	// rank is the parsed non-negative exact or minimum rank for this slot field.
+	rank int
+	// rankMin reports whether rank is a lower bound (rank=N+) rather than exact (rank=N).
+	rankMin bool
 }
 
 type emitter struct {
@@ -396,6 +403,14 @@ func parseField(name string, expr ast.Expr, tag string) (*fieldSpec, error) {
 	case "slot":
 		if countKeys(fs.tags, "in", "arg", "out") != 1 {
 			return nil, fmt.Errorf("slot requires exactly one of in, arg=, or out=")
+		}
+		if r := fs.tags["rank"]; r != "" {
+			raw, isMin := strings.CutSuffix(r, "+")
+			n, err := strconv.Atoi(raw)
+			if err != nil || n < 0 || raw != strconv.Itoa(n) {
+				return nil, fmt.Errorf("invalid rank %q", r)
+			}
+			fs.hasRank, fs.rank, fs.rankMin = true, n, isMin
 		}
 	}
 	if u := fs.tags["uses"]; u != "" {
@@ -741,7 +756,7 @@ func (e *emitter) emitSlot(f *fieldSpec) error {
 
 func (e *emitter) emitSlotMeta(f *fieldSpec) error {
 	dt, sh := f.tags["dtype"], f.tags["shape"]
-	if dt == "" && sh == "" {
+	if dt == "" && sh == "" && !f.hasRank {
 		return nil
 	}
 	me := fmt.Sprintf("g.meta(m.%s)", f.name)
@@ -783,6 +798,13 @@ func (e *emitter) emitSlotMeta(f *fieldSpec) error {
 		addMeta(ref)
 		e.usesSlices = true
 		conds = append(conds, fmt.Sprintf("!slices.Equal(%s.GetShape(), g.meta(m.%s).GetShape())", me, ref))
+	}
+	if f.hasRank {
+		if f.rankMin {
+			conds = append(conds, fmt.Sprintf("!validSlotMetaMin(%s, %d)", me, f.rank))
+		} else {
+			conds = append(conds, fmt.Sprintf("!validSlotMeta(%s, %d)", me, f.rank))
+		}
 	}
 	e.failIf(strings.Join(conds, " || "))
 	return nil
