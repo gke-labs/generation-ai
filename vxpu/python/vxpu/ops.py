@@ -30,16 +30,17 @@ cudagraph_unsafe and, for torch.compile, kept out of the compiled graph
 (prepare_compile), so CUDA graphs cover the dense segments between.
 """
 
+from collections.abc import Callable, Sequence
 import contextlib
+import keyword
 import threading
 import time
-from typing import Any, Optional
+from typing import Any, Optional, TypeVar
 
 import torch
 from torch.library import custom_op
 
 from . import experts_cpu, kernels, triton_ops
-from .kernels.fp8_block_grouped_mm import validate_fp8_block_grouped_mm_args
 from .kernels.fp8_block_indexed_matvec import validate_fp8_block_indexed_matvec_args
 from .kernels.fp8_block_linear import (
     DEFAULT_BLOCK_K as _FP8_BLOCK_K,
@@ -1957,156 +1958,6 @@ def _(
 
 
 # ---------------------------------------------------------------------------
-# fp8_block_grouped_mm: grouped matmul over block-scaled FP8 expert banks
-
-
-def _dequant_fp8_block(
-    weight: torch.Tensor,
-    scale_inv: torch.Tensor,
-    b0: int,
-    b1: int,
-) -> torch.Tensor:
-    """Dequantizes 2D block-scaled float8_e4m3fn weights to float32."""
-    d0, d1 = weight.shape[-2], weight.shape[-1]
-    scale = (
-        scale_inv.repeat_interleave(b0, dim=-2)[..., :d0, :]
-        .repeat_interleave(b1, dim=-1)[..., :d1]
-    )
-    return weight.to(torch.float32) * scale
-
-
-@custom_op("vxpu::fp8_block_grouped_mm", mutates_args=())  # pure tensor work on every device: capturable
-def fp8_block_grouped_mm(
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    weight_scale_inv: torch.Tensor,
-    offs: torch.Tensor,
-    block_n: int,
-    block_k: int,
-    transpose_b: bool = True,
-) -> torch.Tensor:
-    """Computes grouped matmul over a 3D bank of block-scaled float8_e4m3fn expert weights.
-
-    Accepts x [M, K] in bfloat16/float16/float32, offs [E] int32 monotonically
-    non-decreasing cumulative end offsets in [0, M], and 3D expert weights/scales.
-    When transpose_b is True, weight is [E, N, K] and weight_scale_inv is
-    [E, ceil(N / block_n), ceil(K / block_k)], computing x_e @ W_e.T. When
-    transpose_b is False, weight is [E, K, N] and weight_scale_inv is
-    [E, ceil(K / block_k), ceil(N / block_n)], computing x_e @ W_e.
-    Returns [M, N] in x.dtype.
-    """
-    _, _, n = validate_fp8_block_grouped_mm_args(
-        x, weight, weight_scale_inv, offs, block_n, block_k, transpose_b
-    )
-    if x.is_meta:
-        return x.new_empty((x.shape[0], n))
-    return select(
-        "vxpu::fp8_block_grouped_mm",
-        x,
-        weight,
-        weight_scale_inv,
-        offs,
-        block_n,
-        block_k,
-        transpose_b,
-    ).fn(x, weight, weight_scale_inv, offs, block_n, block_k, transpose_b)
-
-
-def _fp8_block_grouped_mm_context(
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    weight_scale_inv: torch.Tensor,
-    offs: torch.Tensor,
-    block_n: int,
-    block_k: int,
-    transpose_b: bool = True,
-) -> tuple[str, str, dict[str, Any]]:
-    """Extracts device type, shape summary, and row count for vxpu::fp8_block_grouped_mm."""
-    m = x.shape[0]
-    k = int(x.shape[1])
-    e = int(weight.shape[0])
-    n = int(weight.shape[1]) if transpose_b else int(weight.shape[2])
-    tb = "T" if transpose_b else "N"
-    ctx: dict[str, Any] = {"dtype": x.dtype}
-    if type(m) is int:
-        ctx["rows"] = m
-    return (
-        x.device.type,
-        f"{m}x{k}->{n} e={e} bn={block_n} bk={block_k} {tb}",
-        ctx,
-    )
-
-
-@implementation(
-    "vxpu::fp8_block_grouped_mm",
-    "reference",
-    when="pure-PyTorch per-group block-scaled FP8 dequantization and float32 matmul",
-    reference=True,
-)
-def _fp8_block_grouped_mm_reference(
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    weight_scale_inv: torch.Tensor,
-    offs: torch.Tensor,
-    block_n: int,
-    block_k: int,
-    transpose_b: bool = True,
-    *,
-    tk: Any = None,
-) -> torch.Tensor:
-    e, _, n = validate_fp8_block_grouped_mm_args(
-        x, weight, weight_scale_inv, offs, block_n, block_k, transpose_b
-    )
-    m = x.shape[0]
-    if type(m) is int and m == 0:
-        return x.new_empty((0, n))
-
-    b0, b1 = (block_n, block_k) if transpose_b else (block_k, block_n)
-
-    if tk is not None or x.device.type in ("xla", "tpu") or torch.compiler.is_compiling():
-        x_f32 = x.to(torch.float32)
-        row_idx = torch.cumsum(torch.ones_like(x[:, 0], dtype=offs.dtype), dim=0, dtype=offs.dtype) - 1
-        out_f32 = torch.zeros_like(x_f32[:, :1]).expand(-1, n)
-        prev = torch.zeros((), dtype=offs.dtype, device=x.device)
-        for idx in range(e):
-            end = torch.maximum(offs[idx], prev)
-            w_e = _dequant_fp8_block(weight[idx], weight_scale_inv[idx], b0, b1)
-            rhs_e = w_e.transpose(0, 1) if transpose_b else w_e
-            in_group = (row_idx >= prev) & (row_idx < end)
-            out_f32 = torch.where(in_group.unsqueeze(-1), torch.matmul(x_f32, rhs_e), out_f32)
-            prev = end
-        return out_f32.to(x.dtype)
-
-    out = torch.zeros((m, n), dtype=x.dtype, device=x.device)
-    offs_cpu: list[int] = offs.to(device="cpu", dtype=torch.int64).tolist()
-    prev = 0
-    for idx, raw_end in enumerate(offs_cpu):
-        end = min(max(raw_end, prev), m)
-        if end > prev:
-            w_e = _dequant_fp8_block(weight[idx], weight_scale_inv[idx], b0, b1)
-            rhs_e = w_e.transpose(0, 1) if transpose_b else w_e
-            out[prev:end] = torch.matmul(x[prev:end].to(torch.float32), rhs_e).to(x.dtype)
-        prev = end
-    return out
-
-
-@fp8_block_grouped_mm.register_fake
-def _(
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    weight_scale_inv: torch.Tensor,
-    offs: torch.Tensor,
-    block_n: int,
-    block_k: int,
-    transpose_b: bool = True,
-) -> torch.Tensor:
-    _, _, n = validate_fp8_block_grouped_mm_args(
-        x, weight, weight_scale_inv, offs, block_n, block_k, transpose_b
-    )
-    return x.new_empty((x.shape[0], n))
-
-
-# ---------------------------------------------------------------------------
 # fp8_block_linear: block-scaled float8_e4m3fn dense linear with float32 weight_scale_inv
 
 
@@ -2234,11 +2085,10 @@ def default_context(*args: Any) -> tuple[str, str, dict[str, Any]]:
 # Per-op overrides for ops whose selection context cannot be derived from
 # the leading dimensions of the primary activation tensor (default_context);
 # and, where it is not fn(*args), how the op calls the implementation.
-SELECTION = {
+SELECTION: dict[str, Callable[..., tuple[str, str, dict[str, Any]]]] = {
     "vxpu::fp8_linear": _fp8_linear_context,
     "vxpu::fp8_block_linear": _fp8_block_linear_context,
     "vxpu::fp8_grouped_linear": _grouped_context,
-    "vxpu::fp8_block_grouped_mm": _fp8_block_grouped_mm_context,
     "vxpu::fp8_block_indexed_matvec": _fp8_block_indexed_matvec_context,
     "vxpu::fused_qk_norm_rope": _fused_qk_norm_rope_context,
     "vxpu::gqa_attention": _gqa_attention_context,
@@ -2253,6 +2103,84 @@ SELECTION = {
     "vxpu::allreduce": _allreduce_context,
 }
 CALL = {"vxpu::head_linear": _call_head}
+
+_F = TypeVar("_F", bound=Callable[..., Any])
+_OPS: dict[str, Any] = {}
+
+
+def _parse_vxpu_op_name(op: str) -> str:
+    """Validates a 'vxpu::<name>' op name and returns its short attribute name."""
+    prefix = "vxpu::"
+    if not op.startswith(prefix):
+        raise ValueError(f"expected op name 'vxpu::<name>', got {op!r}")
+    short = op[len(prefix):]
+    if not short or not short.isidentifier() or keyword.iskeyword(short):
+        raise ValueError(f"invalid op name {op!r}: {short!r} is not a valid attribute name")
+    return short
+
+
+def register_op(
+    op: str,
+    *,
+    mutates_args: str | Sequence[str] = (),
+    device_types: str | Sequence[str] | None = None,
+    schema: str | None = None,
+    tags: Sequence[torch.Tag] | None = None,
+) -> Callable[[Callable[..., Any]], Any]:
+    """Defines a torch custom op and exposes it as vxpu.ops.<name>."""
+    short = _parse_vxpu_op_name(op)
+
+    def bind(fn: Callable[..., Any]) -> Any:
+        if short in _OPS or short in globals():
+            raise ValueError(f"{op} is already registered on vxpu.ops")
+        op_def = custom_op(
+            op,
+            mutates_args=mutates_args,
+            device_types=device_types,
+            schema=schema,
+            tags=tags,
+        )(fn)
+        _OPS[short] = op_def
+        return op_def
+
+    return bind
+
+
+def register_fake(op: str) -> Callable[[_F], _F]:
+    """Registers a fake-tensor implementation for op with torch.library."""
+    _parse_vxpu_op_name(op)
+
+    def bind(fn: _F) -> _F:
+        torch.library.register_fake(op, fn)
+        return fn
+
+    return bind
+
+
+def register_context(op: str) -> Callable[[_F], _F]:
+    """Registers a custom selection context extractor for op in SELECTION."""
+    _parse_vxpu_op_name(op)
+
+    def bind(extractor: _F) -> _F:
+        if op in SELECTION:
+            raise ValueError(f"selection context for {op} is already registered")
+        SELECTION[op] = extractor
+        return extractor
+
+    return bind
+
+
+def __getattr__(name: str) -> Any:
+    """Resolves custom ops self-registered by kernel packages."""
+    op = _OPS.get(name)
+    if op is not None:
+        return op
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    """Lists module attributes including self-registered custom ops."""
+    return sorted(set(globals()) | set(_OPS))
 
 
 def context(op: str, *args: Any) -> tuple[str, str, dict[str, Any]]:

@@ -81,7 +81,13 @@ lowerability, applicability conditions, and preference order across Go and
 Python. The kernel table names a variant by its file stem. Every variant
 declares its numerics class: *bit-identical* (shape, dtype, and bits match the
 reference via `torch.equal`) or *rounding* (relative deviation at most 0.05 for
-floating outputs, and integer outputs equal).
+floating outputs, and integer outputs equal). A kernel package can also
+self-register its op contract (`@ops.register_op`), fake implementation
+(`@ops.register_fake`), optional selection context extractor
+(`@ops.register_context`), and reference `@implementation` in
+`kernels/<op>/reference.py`. Module discovery (`kernels.discover()`) imports
+those packages automatically and exposes self-registered ops on `vxpu.ops`
+without editing `ops.py`.
 
 **Kernel tooling.** Developer tools for building and measuring kernels live
 apart from the serving path in `kernel_tools/` (`check.py` and `score.py`).
