@@ -26,7 +26,7 @@ from google.protobuf import json_format
 import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
 
-from . import lower, plan, plan_pb2, triton_ops
+from . import kernels, lower, plan, plan_pb2, triton_ops
 
 
 class LowerTest(unittest.TestCase):
@@ -115,8 +115,8 @@ class LowerTest(unittest.TestCase):
         self.assertEqual(os.path.dirname(cache_dir_inherited), "/tmp/ti")
         self.assertTrue(cache_dir_inherited.startswith("/tmp/ti/vxpu-kernels-"))
 
-    def test_kernel_digest_tiny_model_preserved(self):
-        """Verifies that kernel_digest for the tiny model's knobs is preserved."""
+    def test_kernel_digest_tiny_model_preserved(self) -> None:
+        """Verifies kernel_digest determinism, format, knob sensitivity, and source sensitivity."""
         saved = {
             "GEMV_ROWS_MAX": getattr(triton_ops, "GEMV_ROWS_MAX", None),
             "FP4_NATIVE": getattr(triton_ops, "FP4_NATIVE", None),
@@ -128,13 +128,31 @@ class LowerTest(unittest.TestCase):
             triton_ops.GEMV_ROWS_MAX = 16
             triton_ops.FP4_NATIVE = False
             digest = lower.kernel_digest()
-            self.assertEqual(digest, "26e5863ed074dc12")
+            self.assertRegex(digest, r"^[0-9a-f]{16}$")
+            self.assertEqual(lower.kernel_digest(), digest)
 
-            # Outside-segment knobs do not alter the kernel digest.
+            # Outside-segment knobs preserve the kernel digest.
             triton_ops.ALLREDUCE_BLOCK = 1024
             triton_ops.FP4_DIRECT_MAX = 10
             triton_ops.FP4_GU_BN = 64
             self.assertEqual(lower.kernel_digest(), digest)
+
+            # Covered knobs invalidate the kernel digest.
+            triton_ops.GEMV_ROWS_MAX = 32
+            self.assertNotEqual(lower.kernel_digest(), digest)
+            triton_ops.GEMV_ROWS_MAX = 16
+
+            triton_ops.FP4_NATIVE = True
+            self.assertNotEqual(lower.kernel_digest(), digest)
+            triton_ops.FP4_NATIVE = False
+
+            # Mutating a covered kernel module's source content invalidates the digest.
+            sources = lower._lowerable_kernel_sources()
+            self.assertTrue(sources)
+            first_name, first_src = sources[0]
+            mutated = [(first_name, first_src + b"\n# edit\n"), *sources[1:]]
+            with mock.patch.object(lower, "_lowerable_kernel_sources", return_value=mutated):
+                self.assertNotEqual(lower.kernel_digest(), digest)
         finally:
             for k, v in saved.items():
                 if v is None:
@@ -143,39 +161,38 @@ class LowerTest(unittest.TestCase):
                 else:
                     setattr(triton_ops, k, v)
 
-    def test_kernel_digest_covers_lowerable_int4_modules(self):
-        """Verifies kernel_digest includes all lowerable Triton implementation and kernel modules."""
+    def test_kernel_digest_covers_lowerable_int4_modules(self) -> None:
+        """Verifies kernel_digest covers every lowerable kernel module discovered under vxpu.kernels."""
+        catalog = plan_pb2.KernelCatalog()
+        json_format.Parse(plan._default_catalog_path().read_text(encoding="utf-8"), catalog)
+        lowerable_bodies = {(body.op, body.name) for body in catalog.bodies if body.lowerable}
+
+        kernels_dir = os.path.join(os.path.dirname(__file__), "kernels")
+        expected: set[str] = set()
+        for mod_name in kernels.discover():
+            parts = mod_name.split(".")
+            if len(parts) != 4:
+                continue
+            op_dir, variant_name = parts[2], parts[3]
+            if (f"vxpu::{op_dir}", variant_name) not in lowerable_bodies:
+                continue
+            expected.add(mod_name)
+            if os.path.isfile(os.path.join(kernels_dir, op_dir, "_triton_kernel.py")):
+                expected.add(f"vxpu.kernels.{op_dir}._triton_kernel")
+
+        self.assertTrue(expected, "expected at least one lowerable module under vxpu.kernels")
+        expected.add("vxpu.kernels._triton_util")
+
         sources = lower._lowerable_kernel_sources()
         names = [name for name, _ in sources]
         self.assertEqual(names, sorted(names))
-        expected = [
-            "vxpu.kernels._triton_util",
-            "vxpu.kernels.fp8_block_grouped_mm._triton_kernel",
-            "vxpu.kernels.fp8_block_grouped_mm.gpu_triton",
-            "vxpu.kernels.fused_add_rmsnorm._triton_kernel",
-            "vxpu.kernels.fused_add_rmsnorm.gpu_triton",
-            "vxpu.kernels.fused_qk_norm_rope._triton_kernel",
-            "vxpu.kernels.fused_qk_norm_rope.gpu_triton",
-            "vxpu.kernels.gqa_attention._triton_kernel",
-            "vxpu.kernels.gqa_attention.gpu_triton",
-            "vxpu.kernels.int4_linear._triton_kernel",
-            "vxpu.kernels.int4_linear.gpu_triton",
-            "vxpu.kernels.int4_moe._triton_kernel",
-            "vxpu.kernels.int4_moe.gpu_triton",
-            "vxpu.kernels.int4_moe_swiglu._triton_kernel",
-            "vxpu.kernels.int4_moe_swiglu.gpu_triton",
-            "vxpu.kernels.moe_topk_softmax._triton_kernel",
-            "vxpu.kernels.moe_topk_softmax.gpu_triton",
-            "vxpu.kernels.paged_gqa_attention._triton_kernel",
-            "vxpu.kernels.paged_gqa_attention.gpu_triton",
-            "vxpu.kernels.paged_kv_write._triton_kernel",
-            "vxpu.kernels.paged_kv_write.gpu_triton",
-        ]
-        for mod_name in expected:
-            self.assertIn(mod_name, names)
+        self.assertIn("vxpu.kernels._triton_util", names)
+        self.assertEqual(names, sorted(expected))
+        for name, src in sources:
+            self.assertTrue(src, f"{name} has empty source bytes")
 
         base_digest = lower.kernel_digest()
-        for target in expected:
+        for target in names:
             mutated = [(n, src + b"\n# edit\n" if n == target else src) for n, src in sources]
             with mock.patch.object(lower, "_lowerable_kernel_sources", return_value=mutated):
                 self.assertNotEqual(
