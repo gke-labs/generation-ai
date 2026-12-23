@@ -838,6 +838,7 @@ func TestConnectRouter_DirectAndK8sAndCLI(t *testing.T) {
 			}},
 		}
 		stub.mu.Unlock()
+		t.Setenv(k8sServiceHostEnvVar, "")
 		t.Setenv(serverEnvVar, "k8s://ml/vxpu-router")
 
 		// 1. vxpu import (default: weights + compile).
@@ -952,4 +953,96 @@ func TestConnectRouter_DirectAndK8sAndCLI(t *testing.T) {
 			t.Errorf("legacy mirror port-forward context did not carry --timeout deadline")
 		}
 	})
+}
+
+func TestOpenServerTarget_InClusterServiceDNS(t *testing.T) {
+	origK8s, origFwd, origNS := getK8sClientForContext, startPortForward, inClusterNamespacePath
+	t.Cleanup(func() {
+		getK8sClientForContext, startPortForward, inClusterNamespacePath = origK8s, origFwd, origNS
+	})
+
+	nsFile := filepath.Join(t.TempDir(), "namespace")
+	if err := os.WriteFile(nsFile, []byte("team-a\n"), 0o600); err != nil {
+		t.Fatalf("writing namespace file: %v", err)
+	}
+	missingNS := filepath.Join(t.TempDir(), "missing")
+
+	// Direct in-cluster Service DNS cases must not invoke the k8s client or port-forward.
+	for _, tc := range []struct {
+		name, env, flag, nsPath, want string
+	}{
+		{"default_with_sa_ns", "", "", nsFile, "vxpu-router.team-a.svc:50051"},
+		{"default_without_sa_ns", "", "", missingNS, "vxpu-router:50051"},
+		{"k8s_auto_with_ns", "k8s://ml/vxpu-router", "", nsFile, "vxpu-router.ml.svc:50051"},
+		{"k8s_svc_with_port", "", "k8s://ml/svc/router:50052", nsFile, "router.ml.svc:50052"},
+		{"k8s_empty_with_sa_ns", "k8s://", "", nsFile, "vxpu-router.team-a.svc:50051"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(k8sServiceHostEnvVar, "10.0.0.1")
+			t.Setenv(kubeconfigEnvVar, "")
+			t.Setenv(serverEnvVar, tc.env)
+			inClusterNamespacePath = tc.nsPath
+			getK8sClientForContext = func(string) (*k8sClient, error) {
+				t.Fatal("getK8sClientForContext called for in-cluster Service DNS")
+				return nil, nil
+			}
+			startPortForward = func(context.Context, *k8sClient, string, string, int) (string, func(), error) {
+				t.Fatal("startPortForward called for in-cluster Service DNS")
+				return "", nil, nil
+			}
+			addr, stop, err := openServerTarget(t.Context(), tc.flag, defaultRouterName, routerSettings{})
+			if err != nil {
+				t.Fatalf("openServerTarget() error = %v", err)
+			}
+			stop()
+			if addr != tc.want {
+				t.Errorf("openServerTarget() = %q, want %q", addr, tc.want)
+			}
+		})
+	}
+
+	// Explicit pod/, ?context=, KUBECONFIG override, and out-of-cluster targets must still use port-forward.
+	svc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "ml", Name: "router"},
+		Spec: corev1.ServiceSpec{
+			Selector: map[string]string{"app": "router"},
+			Ports:    []corev1.ServicePort{{Port: 50052, TargetPort: intstr.FromInt32(50052)}},
+		},
+	}
+	cs := fake.NewClientset(svc, readyPod("ml", "router-0", map[string]string{"app": "router"}))
+	for _, tc := range []struct {
+		name, k8sHost, kubeconfig, spec, wantCtx string
+		wantPort                                 int
+	}{
+		{"in_cluster_pod", "10.0.0.1", "", "k8s://ml/pod/router-0:50055", "", 50055},
+		{"in_cluster_context", "10.0.0.1", "", "k8s://ml/svc/router:50052?context=other", "other", 50052},
+		{"in_cluster_kubeconfig", "10.0.0.1", "/tmp/other-kubeconfig", "k8s://ml/svc/router:50052", "", 50052},
+		{"out_of_cluster_svc", "", "", "k8s://ml/svc/router:50052", "", 50052},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(k8sServiceHostEnvVar, tc.k8sHost)
+			t.Setenv(kubeconfigEnvVar, tc.kubeconfig)
+			t.Setenv(serverEnvVar, tc.spec)
+			inClusterNamespacePath = nsFile
+			var gotCtx string
+			var gotPort int
+			getK8sClientForContext = func(ctxName string) (*k8sClient, error) {
+				gotCtx = ctxName
+				return &k8sClient{clientset: cs, namespace: "ml"}, nil
+			}
+			startPortForward = func(_ context.Context, _ *k8sClient, _, _ string, port int) (string, func(), error) {
+				gotPort = port
+				return "127.0.0.1:41234", func() {}, nil
+			}
+			addr, stop, err := openServerTarget(t.Context(), "", defaultRouterName, routerSettings{})
+			if err != nil {
+				t.Fatalf("openServerTarget() error = %v", err)
+			}
+			stop()
+			if addr != "127.0.0.1:41234" || gotCtx != tc.wantCtx || gotPort != tc.wantPort {
+				t.Errorf("got (addr=%q ctx=%q port=%d), want (127.0.0.1:41234, %q, %d)",
+					addr, gotCtx, gotPort, tc.wantCtx, tc.wantPort)
+			}
+		})
+	}
 }

@@ -53,7 +53,6 @@ from torch.utils._python_dispatch import (
 from . import (
     client,
     plan,
-    server_target,
     torchtpu_runtime,
     worker_pb2,
     worker_pb2_grpc,
@@ -1730,20 +1729,9 @@ class RemoteSession:
         self.model: str = model
         self._timeout = timeout
         self._forward: client.PortForward | None = None
-        spec = server_target.resolve_server_spec(router)
-        if spec:
-            address, self._forward = client.open_server_target(
-                server_target.parse_server_target(spec)
-            )
-        else:
-            self._forward = client.PortForward(target, namespace=namespace or None)
-            try:
-                address = self._forward.start()
-            except RuntimeError as e:
-                raise RuntimeError(
-                    "no vxpu-router reachable: pass router='host:port', "
-                    "set VXPU_SERVER, or run `vxpu up`"
-                ) from e
+        address, self._forward = client.open_router_target(
+            router, target=target, namespace=namespace
+        )
         self.router_address = address
         self._pending_frees: collections.deque[int] = collections.deque()
         self._pending_fn_frees: collections.deque[int] = collections.deque()

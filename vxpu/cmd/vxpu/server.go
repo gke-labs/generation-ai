@@ -38,10 +38,13 @@ import (
 )
 
 const (
-	serverEnvVar      = "VXPU_SERVER"
-	defaultRouterName = "vxpu-router"
-	defaultRouterPort = 50051
-	routerFlagUsage   = "vxpu-router target (host:port, grpc://host:port, or k8s://[namespace/][svc|pod/]name[:port][?context=CTX]; defaults to $VXPU_SERVER)"
+	serverEnvVar         = "VXPU_SERVER"
+	k8sServiceHostEnvVar = "KUBERNETES_SERVICE_HOST"
+	kubeconfigEnvVar     = "KUBECONFIG"
+	serviceAccountNSPath = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
+	defaultRouterName    = "vxpu-router"
+	defaultRouterPort    = 50051
+	routerFlagUsage      = "vxpu-router target (host:port, grpc://host:port, or k8s://[namespace/][svc|pod/]name[:port][?context=CTX]; defaults to $VXPU_SERVER)"
 )
 
 // serverTargetKind identifies how the CLI connects to vxpu-router.
@@ -97,6 +100,10 @@ type k8sForwardTarget struct {
 // startPortForward establishes a port-forward tunnel to a Kubernetes pod.
 // Tests replace this hook to verify target resolution and cleanup without SPDY.
 var startPortForward = portForwardPod
+
+// inClusterNamespacePath is the mounted service-account namespace file read when running in-cluster.
+// Tests replace this path to exercise namespace lookup without depending on the host filesystem.
+var inClusterNamespacePath = serviceAccountNSPath
 
 // resolveServerSpec chooses the effective router target specification.
 // An explicit --router value takes precedence over VXPU_SERVER.
@@ -273,41 +280,111 @@ func parseTCPPort(s string) (int, error) {
 	return int(p), nil
 }
 
-// connectRouterConn dials vxpu-router using --router or VXPU_SERVER when set.
-// When neither is set, it ensures the router pod exists (creating it with
-// settings if needed) and port-forwards to it.
-// The returned done callback closes the gRPC connection and stops any active port-forward.
-func connectRouterConn(ctx context.Context, routerFlag, pod string, settings routerSettings) (*grpc.ClientConn, func(), error) {
-	log := klog.FromContext(ctx)
-	var addr string
-	stop := func() {}
+// inCluster reports whether the CLI should use in-cluster Kubernetes defaults.
+// It returns true when KUBERNETES_SERVICE_HOST is set and KUBECONFIG is empty,
+// so an explicit kubeconfig targeting another cluster takes precedence.
+func inCluster() bool {
+	return strings.TrimSpace(os.Getenv(k8sServiceHostEnvVar)) != "" &&
+		strings.TrimSpace(os.Getenv(kubeconfigEnvVar)) == ""
+}
 
+// inClusterNamespace reads the pod's namespace from inClusterNamespacePath.
+// It returns an empty string when the file is absent or unreadable.
+func inClusterNamespace() string {
+	data, err := os.ReadFile(inClusterNamespacePath)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(data))
+}
+
+// inClusterServiceAddress returns the Kubernetes Service DNS address for target
+// when running inside a cluster pod with no explicit context or KUBECONFIG override
+// and an auto or Service resource kind. It returns ("", false) when port-forwarding is required.
+func inClusterServiceAddress(target serverTarget) (string, bool) {
+	if target.Kind != serverTargetK8s || target.Context != "" || !inCluster() {
+		return "", false
+	}
+	if target.ResourceKind != k8sResourceAuto && target.ResourceKind != k8sResourceService {
+		return "", false
+	}
+	name := target.Name
+	if name == "" {
+		name = defaultRouterName
+	}
+	port := target.Port
+	if port == 0 {
+		port = defaultRouterPort
+	}
+	namespace := target.Namespace
+	if namespace == "" {
+		namespace = inClusterNamespace()
+	}
+	host := name
+	if namespace != "" {
+		host = fmt.Sprintf("%s.%s.svc", name, namespace)
+	}
+	return net.JoinHostPort(host, strconv.Itoa(port)), true
+}
+
+// openServerTarget resolves routerFlag, VXPU_SERVER, or the default router into
+// a dialable host:port and a stop callback for any active port-forward tunnel.
+// Inside a Kubernetes pod, default resolution and k8s:// auto or svc targets
+// without ?context= dial the Service DNS directly without port-forwarding.
+func openServerTarget(ctx context.Context, routerFlag, pod string, settings routerSettings) (string, func(), error) {
+	log := klog.FromContext(ctx)
 	spec := resolveServerSpec(routerFlag, os.Getenv(serverEnvVar))
 	if spec != "" {
 		target, err := parseServerTarget(spec)
 		if err != nil {
-			return nil, nil, err
+			return "", nil, err
 		}
 		switch target.Kind {
 		case serverTargetDirect:
-			addr = target.Address
+			return target.Address, func() {}, nil
 		case serverTargetK8s:
-			var err error
-			addr, stop, err = connectK8sTarget(ctx, target)
-			if err != nil {
-				return nil, nil, err
+			if addr, ok := inClusterServiceAddress(target); ok {
+				log.V(1).Info("dialing in-cluster vxpu-router Service", "address", addr)
+				return addr, func() {}, nil
 			}
+			return connectK8sTarget(ctx, target)
 		}
-	} else {
-		// A running router is used as it is: its settings were decided
-		// by `vxpu up`; these only apply when the router has to be created.
-		if err := ensurePod(ctx, pod, settings, false); err != nil {
-			return nil, nil, fmt.Errorf("ensuring router pod: %w", err)
-		}
-		var err error
-		if addr, stop, err = portForward(ctx, pod); err != nil {
-			return nil, nil, fmt.Errorf("port-forward: %w", err)
-		}
+	}
+	name := strings.TrimSpace(pod)
+	if name == "" {
+		name = defaultRouterName
+	}
+	defaultTarget := serverTarget{
+		Kind:         serverTargetK8s,
+		ResourceKind: k8sResourceAuto,
+		Name:         name,
+		Port:         defaultRouterPort,
+	}
+	if addr, ok := inClusterServiceAddress(defaultTarget); ok {
+		log.V(1).Info("dialing in-cluster vxpu-router Service", "address", addr)
+		return addr, func() {}, nil
+	}
+	// A running router is used as it is: its settings were decided
+	// by `vxpu up`; these only apply when the router has to be created.
+	if err := ensurePod(ctx, pod, settings, false); err != nil {
+		return "", nil, fmt.Errorf("ensuring router pod: %w", err)
+	}
+	addr, stop, err := portForward(ctx, pod)
+	if err != nil {
+		return "", nil, fmt.Errorf("port-forward: %w", err)
+	}
+	return addr, stop, nil
+}
+
+// connectRouterConn dials vxpu-router using --router or VXPU_SERVER when set.
+// When neither is set, it dials the in-cluster router Service directly inside a
+// Kubernetes pod, or ensures the router pod exists and port-forwards to it out of cluster.
+// The returned done callback closes the gRPC connection and stops any active port-forward.
+func connectRouterConn(ctx context.Context, routerFlag, pod string, settings routerSettings) (*grpc.ClientConn, func(), error) {
+	log := klog.FromContext(ctx)
+	addr, stop, err := openServerTarget(ctx, routerFlag, pod, settings)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	conn, err := grpc.NewClient(addr,
@@ -328,8 +405,8 @@ func connectRouterConn(ctx context.Context, routerFlag, pod string, settings rou
 }
 
 // connectRouter dials vxpu-router using --router or VXPU_SERVER when set.
-// When neither is set, it ensures the router pod exists (creating it with
-// settings if needed) and port-forwards to it.
+// When neither is set, it dials the in-cluster router Service directly inside a
+// Kubernetes pod, or ensures the router pod exists and port-forwards to it out of cluster.
 // The returned done callback closes the gRPC connection and stops any active port-forward.
 func connectRouter(ctx context.Context, routerFlag, pod string, settings routerSettings) (pb.EngineClient, func(), error) {
 	conn, done, err := connectRouterConn(ctx, routerFlag, pod, settings)

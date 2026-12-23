@@ -767,9 +767,43 @@ def open_server_target(
     """Resolves a parsed ServerTarget into a dialable host:port and optional PortForward.
 
     Direct targets return their normalized address without invoking kubectl.
-    Kubernetes targets start a PortForward using the requested context,
-    namespace, resource kind, name, and port.
+    In-cluster Kubernetes targets without an explicit context dial the Service
+    DNS directly for ``auto`` and ``svc`` resource kinds. Other Kubernetes
+    targets start a PortForward using the requested context, namespace,
+    resource kind, name, and port.
     """
     if target.kind == "direct":
         return target.address, None
+    direct = server_target.in_cluster_service_address(target)
+    if direct is not None:
+        return direct, None
     return server_target.start_k8s_port_forward(target, PortForward)
+
+
+def open_router_target(
+    router: str = "",
+    *,
+    target: str = "pod/vxpu-router",
+    namespace: str = "",
+) -> tuple[str, PortForward | None]:
+    """Resolves router (or VXPU_SERVER / default k8s target) into a dialable address."""
+    spec = server_target.resolve_server_spec(router)
+    if spec:
+        return open_server_target(server_target.parse_server_target(spec))
+    direct = server_target.default_in_cluster_address(
+        target=target, namespace=namespace
+    )
+    if direct is not None:
+        return direct, None
+    forward = PortForward(target, namespace=namespace or None)
+    try:
+        return forward.start(), forward
+    except RuntimeError as e:
+        forward.stop()
+        raise RuntimeError(
+            "no vxpu-router reachable: pass router='host:port', "
+            "set VXPU_SERVER, or run `vxpu up`"
+        ) from e
+    except BaseException:
+        forward.stop()
+        raise

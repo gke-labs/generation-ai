@@ -38,6 +38,8 @@ from vxpu.server_target import (
     DEFAULT_ROUTER_NAME,
     DEFAULT_ROUTER_PORT,
     ServerTarget,
+    default_in_cluster_address,
+    in_cluster_service_address,
     parse_server_target,
     resolve_server_spec,
     start_k8s_port_forward,
@@ -920,10 +922,7 @@ class TestPortForwardAndClientDispatch(unittest.TestCase):
         fake_pf = mock.MagicMock(spec=client.PortForward)
         fake_pf.start.return_value = "127.0.0.1:43002"
         with (
-            mock.patch.dict(
-                os.environ,
-                {"VXPU_SERVER": "k8s://svc/my-router", "VXPU_ROUTER": ""},
-            ),
+            mock.patch.dict(os.environ, {"KUBERNETES_SERVICE_HOST": "", "VXPU_SERVER": "k8s://svc/my-router", "VXPU_ROUTER": ""}),
             mock.patch.object(client, "PortForward", return_value=fake_pf),
             mock.patch.object(
                 grpc, "insecure_channel", side_effect=RuntimeError("chan boom")
@@ -939,10 +938,7 @@ class TestPortForwardAndClientDispatch(unittest.TestCase):
         fake_chan = mock.MagicMock()
         fake_chan.close.side_effect = RuntimeError("close boom")
         with (
-            mock.patch.dict(
-                os.environ,
-                {"VXPU_SERVER": "k8s://svc/my-router", "VXPU_ROUTER": ""},
-            ),
+            mock.patch.dict(os.environ, {"KUBERNETES_SERVICE_HOST": "", "VXPU_SERVER": "k8s://svc/my-router", "VXPU_ROUTER": ""}),
             mock.patch.object(client, "PortForward", return_value=fake_pf2),
             mock.patch.object(grpc, "insecure_channel", return_value=fake_chan),
         ):
@@ -1174,10 +1170,7 @@ class TestModelingConnectionDispatch(unittest.TestCase):
             fake_pf = mock.MagicMock(spec=client.PortForward)
             fake_pf.start.return_value = "127.0.0.1:44002"
             with (
-                mock.patch.dict(
-                    os.environ,
-                    {"VXPU_SERVER": "k8s://svc/my-router", "VXPU_ROUTER": ""},
-                ),
+                mock.patch.dict(os.environ, {"KUBERNETES_SERVICE_HOST": "", "VXPU_SERVER": "k8s://svc/my-router", "VXPU_ROUTER": ""}),
                 mock.patch.object(
                     GenerationConfig,
                     "from_pretrained",
@@ -1205,10 +1198,7 @@ class TestModelingConnectionDispatch(unittest.TestCase):
             fake_pf2 = mock.MagicMock(spec=client.PortForward)
             fake_pf2.start.return_value = "127.0.0.1:44003"
             with (
-                mock.patch.dict(
-                    os.environ,
-                    {"VXPU_SERVER": "k8s://svc/my-router", "VXPU_ROUTER": ""},
-                ),
+                mock.patch.dict(os.environ, {"KUBERNETES_SERVICE_HOST": "", "VXPU_SERVER": "k8s://svc/my-router", "VXPU_ROUTER": ""}),
                 mock.patch.object(
                     GenerationConfig,
                     "from_pretrained",
@@ -1239,10 +1229,7 @@ class TestRemoteSessionLifecycle(unittest.TestCase):
         fake_pf = mock.MagicMock(spec=client.PortForward)
         fake_pf.start.return_value = "127.0.0.1:45001"
         with (
-            mock.patch.dict(
-                os.environ,
-                {"VXPU_SERVER": "k8s://svc/my-router", "VXPU_ROUTER": ""},
-            ),
+            mock.patch.dict(os.environ, {"KUBERNETES_SERVICE_HOST": "", "VXPU_SERVER": "k8s://svc/my-router", "VXPU_ROUTER": ""}),
             mock.patch.object(client, "PortForward", return_value=fake_pf),
             mock.patch.object(
                 grpc, "insecure_channel", side_effect=RuntimeError("chan boom")
@@ -1268,10 +1255,7 @@ class TestRemoteSessionLifecycle(unittest.TestCase):
         fake_stub = mock.MagicMock()
         fake_stub.CreateSession.side_effect = RuntimeError("create boom")
         with (
-            mock.patch.dict(
-                os.environ,
-                {"VXPU_SERVER": "k8s://svc/my-router", "VXPU_ROUTER": ""},
-            ),
+            mock.patch.dict(os.environ, {"KUBERNETES_SERVICE_HOST": "", "VXPU_SERVER": "k8s://svc/my-router", "VXPU_ROUTER": ""}),
             mock.patch.object(client, "PortForward", return_value=fake_pf),
             mock.patch.object(grpc, "insecure_channel", return_value=fake_chan),
             mock.patch.object(
@@ -1289,6 +1273,87 @@ class TestRemoteSessionLifecycle(unittest.TestCase):
                     timeout=30.0,
                 )
         fake_pf.stop.assert_called_once()
+
+
+class TestInClusterServiceResolution(unittest.TestCase):
+    def test_in_cluster_service_address_and_fallbacks(self) -> None:
+        in_env = {"KUBERNETES_SERVICE_HOST": "10.0.0.1", "KUBECONFIG": ""}
+        kc_env = {"KUBERNETES_SERVICE_HOST": "10.0.0.1", "KUBECONFIG": "/tmp/other"}
+        out_env = {"KUBERNETES_SERVICE_HOST": "", "KUBECONFIG": ""}
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ns_file = os.path.join(tmpdir, "namespace")
+            with open(ns_file, "w", encoding="utf-8") as f:
+                f.write("team-a\n")
+            missing = os.path.join(tmpdir, "missing")
+            cases = [
+                ("k8s://", in_env, ns_file, "vxpu-router.team-a.svc:50051"),
+                ("k8s://", in_env, missing, "vxpu-router:50051"),
+                ("k8s://ml/svc/router:50052", in_env, ns_file, "router.ml.svc:50052"),
+                ("k8s://ml/pod/router-0", in_env, ns_file, None),
+                ("k8s://ml/svc/router?context=prod", in_env, ns_file, None),
+                ("k8s://ml/svc/router", kc_env, ns_file, None),
+                ("k8s://ml/svc/router", out_env, ns_file, None),
+            ]
+            for raw, env, ns_path, want in cases:
+                with self.subTest(raw=raw, env=env, has_ns=ns_path == ns_file):
+                    self.assertEqual(
+                        in_cluster_service_address(parse_server_target(raw), env=env, namespace_path=ns_path),
+                        want,
+                    )
+            default_cases = [
+                ("pod/vxpu-router", "", in_env, ns_file, "vxpu-router.team-a.svc:50051"),
+                ("pod/vxpu-router", "", in_env, missing, "vxpu-router:50051"),
+                ("svc/my-router", "", in_env, ns_file, "my-router.team-a.svc:50051"),
+                ("service/my-router", "ml", in_env, ns_file, "my-router.ml.svc:50051"),
+                ("deployment/vxpu-router", "", in_env, ns_file, None),
+                ("pod/my-router-0", "", in_env, ns_file, None),
+                ("my-router-0", "", in_env, ns_file, None),
+                ("pod/vxpu-router", "Bad_NS", in_env, ns_file, None),
+                ("pod/vxpu-router", "", kc_env, ns_file, None),
+                ("pod/vxpu-router", "", out_env, ns_file, None),
+            ]
+            for target, ns, env, ns_path, want in default_cases:
+                with self.subTest(target=target, namespace=ns, env=env):
+                    self.assertEqual(
+                        default_in_cluster_address(target=target, namespace=ns, env=env, namespace_path=ns_path),
+                        want,
+                    )
+
+    @unittest.skipUnless(_has_grpc, "requires grpc")
+    def test_open_router_target_in_cluster_vs_port_forward(self) -> None:
+        fake_pf = mock.MagicMock(spec=client.PortForward)
+        fake_pf.start.return_value = "127.0.0.1:46001"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ns_file = os.path.join(tmpdir, "namespace")
+            with open(ns_file, "w", encoding="utf-8") as f:
+                f.write("ml\n")
+            env = {
+                "KUBERNETES_SERVICE_HOST": "10.0.0.1",
+                "KUBECONFIG": "",
+                "VXPU_SERVER": "",
+                "VXPU_ROUTER": "",
+            }
+            with (
+                mock.patch.dict(os.environ, env),
+                mock.patch("vxpu.server_target.SERVICE_ACCOUNT_NAMESPACE_PATH", ns_file),
+                mock.patch.object(client, "PortForward", return_value=fake_pf) as pf_cls,
+            ):
+                self.assertEqual(client.open_router_target(), ("vxpu-router.ml.svc:50051", None))
+                self.assertEqual(
+                    client.open_router_target("k8s://prod/svc/router:50052"),
+                    ("router.prod.svc:50052", None),
+                )
+                pf_cls.assert_not_called()
+                self.assertEqual(client.open_router_target("k8s://ml/pod/router-0"), ("127.0.0.1:46001", fake_pf))
+                self.assertEqual(
+                    client.open_router_target("k8s://ml/svc/router?context=ext"), ("127.0.0.1:46001", fake_pf)
+                )
+                self.assertEqual(
+                    client.open_router_target(target="deployment/vxpu-router"), ("127.0.0.1:46001", fake_pf)
+                )
+                with mock.patch.dict(os.environ, {"KUBECONFIG": "/tmp/other"}):
+                    self.assertEqual(client.open_router_target(), ("127.0.0.1:46001", fake_pf))
+                self.assertEqual(pf_cls.call_count, 4)
 
 
 if __name__ == "__main__":

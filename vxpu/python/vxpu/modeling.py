@@ -119,8 +119,9 @@ class VxpuModelForCausalLM:
 
         router: router target ("host:port", "grpc://host:port", or
         "k8s://[namespace/][svc|pod/]name[:port][?context=CTX]"), or None
-        to read VXPU_SERVER (or VXPU_ROUTER) and otherwise port-forward to
-        pod/vxpu-router with kubectl.
+        to read VXPU_SERVER (or VXPU_ROUTER) and otherwise dial the in-cluster
+        vxpu-router Service directly inside a pod (when KUBECONFIG is unset)
+        or port-forward to pod/vxpu-router with kubectl out of cluster.
         router_admin: "host:port" of a vxpu-router admin port (VXPU_ROUTER_ADMIN overrides).
         artifact_dir: where the exported artifact lives/goes (default
         ~/.cache/vxpu/artifacts/<repo>/<revision>/<max_cache_len>). Only
@@ -196,13 +197,9 @@ class VxpuModelForCausalLM:
                 parsed_target
             )
         else:
-            forward = vxpu_client.PortForward(DEFAULT_ROUTER_TARGET)
-            try:
-                resolved_router = forward.start()
-            except RuntimeError as e:
-                raise RuntimeError(
-                    "no vxpu-router reachable: pass router='host:port', "
-                    "set VXPU_SERVER, or run `vxpu up` first") from e
+            resolved_router, forward = vxpu_client.open_router_target(
+                target=DEFAULT_ROUTER_TARGET
+            )
         client: Client | None = None
         try:
             client = Client(

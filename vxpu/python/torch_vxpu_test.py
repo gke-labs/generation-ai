@@ -2961,7 +2961,10 @@ def _run_in_subprocess() -> int:
                 calls.append((target, factory, pf))
                 return self.addr, pf
 
-            with mock.patch.object(server_target, "start_k8s_port_forward", side_effect=_fake_start):
+            with (
+                plan.override_env("KUBERNETES_SERVICE_HOST", ""),
+                mock.patch.object(server_target, "start_k8s_port_forward", side_effect=_fake_start),
+            ):
                 # Explicit k8s:// URI starts a PortForward and stops it once on close().
                 with torch_vxpu.connect("k8s://ml/svc/router:50055?context=prod", device="cpu") as sess:
                     self.assertEqual(len(calls), 1)
@@ -3002,6 +3005,40 @@ def _run_in_subprocess() -> int:
                 self.assertEqual(len(calls), 3)
                 self.assertEqual(calls[2][2].stop_calls, 1)
                 self.assertIsNone(torch_vxpu.active_session())
+
+            # In-cluster default and k8s://svc targets dial Service DNS directly without PortForward.
+            dialed: list[str] = []
+            orig_channel = grpc.insecure_channel
+
+            def _dial_stub(addr: str, options: Sequence[tuple[str, object]] | None = None) -> grpc.Channel:
+                dialed.append(addr)
+                return orig_channel(self.addr, options=options)
+
+            with (
+                plan.override_env("KUBERNETES_SERVICE_HOST", "10.0.0.1"),
+                plan.override_env("KUBECONFIG", ""),
+                plan.override_env("VXPU_SERVER", ""),
+                plan.override_env("VXPU_ROUTER", ""),
+                mock.patch.object(server_target, "in_cluster_namespace", return_value="team-a"),
+                mock.patch.object(server_target, "start_k8s_port_forward", side_effect=_fake_start),
+                mock.patch.object(client, "PortForward", side_effect=AssertionError("unexpected PortForward")),
+                mock.patch.object(grpc, "insecure_channel", side_effect=_dial_stub),
+            ):
+                with torch_vxpu.connect(device="cpu") as sess:
+                    self.assertEqual(sess.router_address, "vxpu-router.team-a.svc:50051")
+                with torch_vxpu.connect("k8s://ml/svc/router:50052", device="cpu") as sess:
+                    self.assertEqual(sess.router_address, "router.ml.svc:50052")
+                self.assertEqual(
+                    dialed,
+                    ["vxpu-router.team-a.svc:50051", "router.ml.svc:50052"],
+                )
+                self.assertEqual(len(calls), 3)
+                # Explicit pod/ and ?context= still use PortForward in-cluster.
+                with torch_vxpu.connect("k8s://ml/pod/router-0", device="cpu"):
+                    pass
+                with torch_vxpu.connect("k8s://ml/svc/router?context=prod", device="cpu"):
+                    pass
+                self.assertEqual(len(calls), 5)
 
         def test_save_model_weights_flushes_ops_and_rejects_non_vxpu(self) -> None:
             with torch_vxpu.connect(self.addr, device="cpu") as sess:

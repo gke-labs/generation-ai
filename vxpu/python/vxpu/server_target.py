@@ -33,6 +33,9 @@ from . import plan
 
 SERVER_ENV_VAR = "VXPU_SERVER"
 LEGACY_ROUTER_ENV_VAR = "VXPU_ROUTER"
+KUBERNETES_SERVICE_HOST_ENV_VAR = "KUBERNETES_SERVICE_HOST"
+KUBECONFIG_ENV_VAR = "KUBECONFIG"
+SERVICE_ACCOUNT_NAMESPACE_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
 DEFAULT_ROUTER_NAME = "vxpu-router"
 DEFAULT_ROUTER_PORT = 50051
 
@@ -131,6 +134,86 @@ def parse_server_target(raw: str) -> ServerTarget:
             f"invalid grpc server URI {spec!r}: expected grpc://host:port"
         )
     return _parse_direct_server_target(spec, spec)
+
+
+def in_cluster(*, env: Mapping[str, str] | None = None) -> bool:
+    """Reports whether the process should use in-cluster Kubernetes defaults.
+
+    Returns True when ``KUBERNETES_SERVICE_HOST`` is set and ``KUBECONFIG`` is
+    empty, so an explicit kubeconfig targeting another cluster takes precedence.
+    """
+    return bool(
+        plan.env_text(KUBERNETES_SERVICE_HOST_ENV_VAR, "", env=env)[0].strip()
+    ) and not plan.env_text(KUBECONFIG_ENV_VAR, "", env=env)[0].strip()
+
+
+def in_cluster_namespace(path: str | None = None) -> str:
+    """Reads the pod namespace from the mounted Kubernetes service-account file."""
+    try:
+        with open(SERVICE_ACCOUNT_NAMESPACE_PATH if path is None else path, encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def in_cluster_service_address(
+    target: ServerTarget,
+    *,
+    env: Mapping[str, str] | None = None,
+    namespace_path: str | None = None,
+) -> str | None:
+    """Returns cluster Service DNS for an in-cluster k8s target, or None to port-forward."""
+    if (
+        target.kind != "k8s"
+        or target.context
+        or target.resource_kind not in ("auto", "svc")
+        or not in_cluster(env=env)
+    ):
+        return None
+    name = target.name or DEFAULT_ROUTER_NAME
+    port = target.port or DEFAULT_ROUTER_PORT
+    namespace = target.namespace or in_cluster_namespace(namespace_path)
+    return f"{name}.{namespace}.svc:{port}" if namespace else f"{name}:{port}"
+
+
+def default_in_cluster_address(
+    *,
+    target: str = "",
+    namespace: str = "",
+    env: Mapping[str, str] | None = None,
+    namespace_path: str | None = None,
+) -> str | None:
+    """Resolves the default router fallback to Service DNS when running in-cluster."""
+    if not in_cluster(env=env):
+        return None
+    trimmed, ns = target.strip(), namespace.strip()
+    if ns and not _is_dns1123_label(ns):
+        return None
+    if not trimmed or trimmed == f"pod/{DEFAULT_ROUTER_NAME}":
+        parsed = ServerTarget(
+            kind="k8s",
+            namespace=ns,
+            resource_kind="auto",
+            name=DEFAULT_ROUTER_NAME,
+            port=DEFAULT_ROUTER_PORT,
+        )
+    else:
+        kind, sep, name = trimmed.partition("/")
+        if (
+            not sep
+            or "/" in name
+            or _parse_k8s_resource_kind(kind) != "svc"
+            or not _is_dns1123_subdomain(name)
+        ):
+            return None
+        parsed = ServerTarget(
+            kind="k8s",
+            namespace=ns,
+            resource_kind="svc",
+            name=name,
+            port=DEFAULT_ROUTER_PORT,
+        )
+    return in_cluster_service_address(parsed, env=env, namespace_path=namespace_path)
 
 
 def start_k8s_port_forward(

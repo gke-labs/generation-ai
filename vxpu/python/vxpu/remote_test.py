@@ -919,7 +919,10 @@ class TestRemoteFrontend(unittest.TestCase):
         )
         pod_pf = mock.MagicMock(spec=client.PortForward)
         pod_pf.start.return_value = self.addr
-        with mock.patch.dict(os.environ, {"VXPU_SERVER": "k8s://", "VXPU_ROUTER": ""}):
+        with mock.patch.dict(
+            os.environ,
+            {"KUBERNETES_SERVICE_HOST": "", "VXPU_SERVER": "k8s://", "VXPU_ROUTER": ""},
+        ):
             with mock.patch.object(
                 client, "PortForward", side_effect=[missing_svc_pf, pod_pf]
             ) as pf_cls:
@@ -943,7 +946,10 @@ class TestRemoteFrontend(unittest.TestCase):
         # Default PortForward fallback when neither router, VXPU_SERVER, nor VXPU_ROUTER is set.
         fallback_pf = mock.MagicMock(spec=client.PortForward)
         fallback_pf.start.return_value = self.addr
-        with mock.patch.dict(os.environ, {"VXPU_SERVER": "", "VXPU_ROUTER": ""}):
+        with mock.patch.dict(
+            os.environ,
+            {"KUBERNETES_SERVICE_HOST": "", "VXPU_SERVER": "", "VXPU_ROUTER": ""},
+        ):
             with mock.patch.object(client, "PortForward", return_value=fallback_pf) as pf_cls:
                 with remote.enable(device="cpu", target="pod/vxpu-router", namespace="demo") as sess:
                     self.assertEqual(sess.router_address, self.addr)
