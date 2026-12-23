@@ -43,15 +43,19 @@ var (
 	// ops carrying an "out" kwarg act as mutation barriers.
 	pureOps = map[string]bool{
 		"aten._to_copy.default": true, "aten.add.Scalar": true, "aten.add.Tensor": true,
-		"aten.addmm.default": true, "aten.alias.default": true, "aten.bmm.default": true,
+		"aten.addmm.default": true, "aten.alias.default": true, "aten.arange.default": true,
+		"aten.arange.start": true, "aten.arange.start_step": true, "aten.bmm.default": true,
 		"aten.cat.default": true, "aten.clone.default": true, "aten.contiguous.default": true,
-		"aten.detach.default": true, "aten.div.Scalar": true, "aten.div.Tensor": true,
-		"aten.embedding.default": true, "aten.expand.default": true, "aten.gelu.default": true,
-		"aten.layer_norm.default": true, "aten.linear.default": true, "aten.mean.dim": true,
-		"aten.mm.default": true, "aten.mul.Scalar": true, "aten.mul.Tensor": true,
-		"aten.neg.default": true, "aten.permute.default": true, "aten.pow.Tensor_Scalar": true,
-		"aten.relu.default": true, "aten.reshape.default": true, "aten.rms_norm.default": true,
-		"aten.rsqrt.default": true, "aten.silu.default": true, "aten.slice.Tensor": true,
+		"aten.cos.default": true, "aten.detach.default": true, "aten.div.Scalar": true,
+		"aten.div.Tensor": true, "aten.embedding.default": true, "aten.expand.default": true,
+		"aten.ge.Tensor": true, "aten.gelu.default": true, "aten.index.Tensor": true,
+		"aten.index_select.default": true, "aten.layer_norm.default": true, "aten.le.Tensor": true,
+		"aten.linear.default": true, "aten.mean.dim": true, "aten.mm.default": true,
+		"aten.mul.Scalar": true, "aten.mul.Tensor": true, "aten.neg.default": true,
+		"aten.permute.default": true, "aten.pow.Tensor_Scalar": true, "aten.relu.default": true,
+		"aten.reshape.default": true, "aten.rms_norm.default": true, "aten.rsqrt.default": true,
+		"aten.scaled_dot_product_attention.default": true, "aten.sigmoid.default": true,
+		"aten.silu.default": true, "aten.sin.default": true, "aten.slice.Tensor": true,
 		"aten.sqrt.default": true, "aten.squeeze.default": true, "aten.squeeze.dim": true,
 		"aten.squeeze.dims": true, "aten.sub.Tensor": true, "aten.t.default": true,
 		"aten.to.dtype": true, "aten.to.dtype_layout": true, "aten.transpose.int": true,
@@ -235,8 +239,14 @@ func provenanceValid(req *pb.DefineFunctionRequest) bool {
 }
 
 func isPureOp(op *pb.FunctionOp) bool {
-	return op != nil && pureOps[op.GetOp()] &&
-		!slices.ContainsFunc(op.GetKwargs(), func(kw *pb.NamedOpArg) bool { return kw.GetName() == "out" })
+	if op == nil || !pureOps[op.GetOp()] ||
+		slices.ContainsFunc(op.GetKwargs(), func(kw *pb.NamedOpArg) bool { return kw.GetName() == "out" }) {
+		return false
+	}
+	if op.GetOp() == "aten.scaled_dot_product_attention.default" {
+		return sdpaIsPure(op)
+	}
+	return true
 }
 
 func isMayAliasOp(op *pb.FunctionOp) bool {
