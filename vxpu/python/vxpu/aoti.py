@@ -109,9 +109,13 @@ def extract(path: str) -> tuple[str, int]:
     staging_dir = f"{package_dir}.{time.time_ns()}.{os.getpid()}.tmp"
     shutil.rmtree(staging_dir, ignore_errors=True)
     os.makedirs(staging_dir, exist_ok=True)
-    with zipfile.ZipFile(path, "r") as archive:
-        archive.extractall(staging_dir)
-        extracted_bytes = sum(f.file_size for f in archive.infolist())
+    try:
+        with zipfile.ZipFile(path, "r") as archive:
+            archive.extractall(staging_dir)
+            extracted_bytes = sum(f.file_size for f in archive.infolist())
+    except Exception:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        raise
     try:
         os.replace(staging_dir, package_dir)
     except OSError:

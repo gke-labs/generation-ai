@@ -54,6 +54,7 @@ from typing import Any, Literal, Protocol, TypeGuard, TypeVar, runtime_checkable
 import uuid
 import weakref
 import zipfile
+import zlib
 
 from google.protobuf.message import DecodeError as _ProtoDecodeError
 import grpc
@@ -86,6 +87,7 @@ _LOG = logging.getLogger(__name__)
 MAX_MESSAGE_BYTES: int = 1024 * 1024 * 1024
 DEFAULT_MAX_COMPILED_FUNCTIONS: int = 64
 _DEFINE_AOTI_FORMAT: str = "vxpu-define-aoti/1"
+_DEFINE_AOTI_REPO: str = modelstore.package_repository("define-aoti")
 _DEFAULT_MAX_AOTI_SPECIALIZATIONS: int = 16
 _define_aoti_compile_lock = threading.Lock()
 # Server-allocated tensor handles stay in the lower half of uint64 so clients
@@ -1343,6 +1345,7 @@ class _CompiledGraphCacheEntry:
     linecache_keys: tuple[str, ...] = ()
     use_cudagraphs: bool = False
     define_aoti_dir: str = ""
+    define_aoti_cache: modelstore.ArtifactCache | None = None
     inductor_cache_dir: str = ""
     aoti_packages: OrderedDict[str, CompiledPackageFunction] = field(
         default_factory=_new_aoti_package_map
@@ -1394,6 +1397,7 @@ class _CompiledGraphCacheEntry:
             self.compiled = None
             self.warmed = False
             self.define_aoti_dir = ""
+            self.define_aoti_cache = None
             self.aoti_disabled = False
             aoti_packages = [*self.aoti_packages.values(), *self.aoti_retired]
             self.aoti_packages.clear()
@@ -1412,6 +1416,7 @@ class _CompiledGraphCacheEntry:
         executions on other sessions cannot race with cleanup.
         """
         self.define_aoti_dir = ""
+        self.define_aoti_cache = None
         self.compiled = None
         self.warmed = False
         cb = self.on_invalidate
@@ -1429,6 +1434,7 @@ def _build_compiled_graph_entry(
     xla_cache_dir: str = "",
     torchtpu_cache_dir: str = "",
     active_aoti_dir: str,
+    define_aoti_cache: modelstore.ArtifactCache | None = None,
     on_invalidate: Callable[[_CompiledGraphCacheEntry], None] | None = None,
     holders: int = 1,
 ) -> _CompiledGraphCacheEntry | None:
@@ -1438,6 +1444,7 @@ def _build_compiled_graph_entry(
             compiled=None,
             backend="aoti",
             define_aoti_dir=active_aoti_dir,
+            define_aoti_cache=define_aoti_cache,
             inductor_cache_dir=inductor_cache_dir,
             on_invalidate=on_invalidate,
             _holders=holders,
@@ -1473,6 +1480,7 @@ class _CompiledGraphCache:
         inductor_cache_dir: str = "",
         xla_cache_dir: str = "",
         torchtpu_cache_dir: str = "",
+        define_aoti_cache: modelstore.ArtifactCache | None = None,
     ) -> None:
         if max_entries < 0:
             raise ValueError(f"max_compiled_functions must be >= 0, got {max_entries}")
@@ -1480,6 +1488,7 @@ class _CompiledGraphCache:
         self._inductor_cache_dir: str = inductor_cache_dir
         self._xla_cache_dir: str = xla_cache_dir
         self._torchtpu_cache_dir: str = torchtpu_cache_dir
+        self._define_aoti_cache: modelstore.ArtifactCache | None = define_aoti_cache
         self._lock = threading.Lock()
         self._entries: OrderedDict[tuple[str, str], _CompiledGraphCacheEntry] = OrderedDict()
 
@@ -1510,6 +1519,7 @@ class _CompiledGraphCache:
                 xla_cache_dir=self._xla_cache_dir,
                 torchtpu_cache_dir=self._torchtpu_cache_dir,
                 active_aoti_dir=active_aoti_dir,
+                define_aoti_cache=self._define_aoti_cache,
             )
 
         evicted: list[_CompiledGraphCacheEntry] = []
@@ -1536,6 +1546,7 @@ class _CompiledGraphCache:
                     xla_cache_dir=self._xla_cache_dir,
                     torchtpu_cache_dir=self._torchtpu_cache_dir,
                     active_aoti_dir=active_aoti_dir,
+                    define_aoti_cache=self._define_aoti_cache,
                     on_invalidate=self.evict,
                     holders=2,
                 )
@@ -2128,7 +2139,11 @@ class _CompiledFunction:
                     compiled_or_waited = True
                     try:
                         pkg = _load_or_compile_define_aoti_package(
-                            self, define_aoti_dir, package_key, input_tensors
+                            self,
+                            define_aoti_dir,
+                            package_key,
+                            input_tensors,
+                            remote_cache=entry.define_aoti_cache,
                         )
                     except Exception as exc:
                         entry.aoti_disabled = True
@@ -5754,18 +5769,33 @@ def _load_or_compile_define_aoti_package(
     define_aoti_dir: str,
     package_key: str,
     tensors: Sequence[torch.Tensor],
+    *,
+    remote_cache: modelstore.ArtifactCache | None = None,
 ) -> CompiledPackageFunction:
     """Loads a cached DefineFunction .pt2 package or exports and compiles it with AOTInductor."""
-    pt2_path = os.path.join(define_aoti_dir, f"{package_key}.pt2")
+    pt2_name = f"{package_key}.pt2"
+    pt2_path = os.path.join(define_aoti_dir, pt2_name)
+    pulled_from_remote = False
+    if not os.path.isfile(pt2_path) and remote_cache is not None:
+        pulled_from_remote = remote_cache.pull(package_key, pt2_name, pt2_path)
     if os.path.isfile(pt2_path):
         try:
             pkg = load_compiled_function(
                 define_aoti_dir, package_key, fn.name or package_key, fn.device
             )
-        except (ValueError, OSError, RuntimeError) as exc:
+        except (
+            ValueError,
+            OSError,
+            RuntimeError,
+            zipfile.BadZipFile,
+            zlib.error,
+            EOFError,
+            _PackageDeviceError,
+        ) as exc:
             _LOG.warning(
-                "DefineFunction cached AOTInductor package is corrupt; rebuilding "
+                "DefineFunction %s AOTInductor package is corrupt; rebuilding "
                 "function=%s key=%s error=%s",
+                "remote" if pulled_from_remote else "cached",
                 fn.name or "<unnamed>",
                 package_key,
                 exc,
@@ -5778,6 +5808,7 @@ def _load_or_compile_define_aoti_package(
             return pkg
 
     # Serialize compile_package process-wide because it patches global inductor_config metadata.
+    compiled_locally = False
     with _define_aoti_compile_lock:
         if not os.path.isfile(pt2_path):
             os.makedirs(define_aoti_dir, exist_ok=True)
@@ -5787,12 +5818,23 @@ def _load_or_compile_define_aoti_package(
                 with torch.no_grad():
                     ep = torch.export.export(module.graph_module, example_inputs, strict=False)
                 aoti.compile_package(ep, pt2_path)
+                compiled_locally = True
             finally:
                 for key in module.graph_linecache_keys:
                     linecache.cache.pop(key, None)
     pkg = load_compiled_function(define_aoti_dir, package_key, fn.name or package_key, fn.device)
     if isinstance(pkg, _AOTIPackageFunction):
         pkg.output_input_aliases = fn.output_input_aliases
+    if compiled_locally and remote_cache is not None:
+        remote_cache.enqueue_push(
+            package_key,
+            pt2_path,
+            remote_path=pt2_name,
+            annotations={
+                "vnd.gke-labs.vxpu.package.key": package_key,
+                "vnd.gke-labs.vxpu.package.format": _DEFINE_AOTI_FORMAT,
+            },
+        )
     return pkg
 
 
@@ -6628,12 +6670,18 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         self._define_aoti_dir: str = _resolve_define_aoti_dir(package_dir)
         if self._define_aoti_dir:
             aoti.clean_cache_strays(self._define_aoti_dir)
-        self._modelstore_url: str = modelstore_url
+        self._modelstore_url: str = modelstore_url.strip().rstrip("/")
+        self._define_aoti_cache: modelstore.ArtifactCache | None = (
+            modelstore.ArtifactCache(self._modelstore_url, _DEFINE_AOTI_REPO)
+            if self._define_aoti_dir and self._modelstore_url
+            else None
+        )
         self._compiled_graph_cache = _CompiledGraphCache(
             max_compiled_functions,
             inductor_cache_dir=self._inductor_cache_dir,
             xla_cache_dir=self._xla_cache_dir,
             torchtpu_cache_dir=self._torchtpu_cache_dir,
+            define_aoti_cache=self._define_aoti_cache,
         )
         self._lock = threading.Lock()
         self._sessions: dict[str, _Session] = {}
@@ -6732,6 +6780,8 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
     def close(self) -> None:
         """Stops the idle reaper and releases all live sessions, cached graphs, and spill files."""
         self._stop_event.set()
+        if self._define_aoti_cache is not None:
+            self._define_aoti_cache.close()
         with self._lock:
             sessions = list(self._sessions.values())
             self._sessions.clear()
